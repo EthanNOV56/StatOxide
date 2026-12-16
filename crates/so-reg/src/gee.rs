@@ -332,6 +332,11 @@ impl GeeModel {
         col_names: Option<&[String]>,
     ) -> SoResult<GeeFit> {
         let (n, p) = validate_xy("GeeModel::fit", x, y)?;
+        if crate::utils::factor_equilibrated_qr_mat(x, n)?.0.rank() < p {
+            return Err(SoError::SingularMatrix(
+                "GeeModel::fit: design matrix is rank-deficient".to_owned(),
+            ));
+        }
         if groups.len() != n {
             return Err(SoError::DimensionMismatch {
                 context: "GeeModel::fit groups".to_owned(),
@@ -463,6 +468,17 @@ impl GeeModel {
                 converged = true;
                 break;
             }
+        }
+
+        if !converged {
+            return Err(SoError::ConvergenceFailure {
+                algorithm: "GEE".to_owned(),
+                iterations,
+                detail: format!(
+                    "GEE failed to converge within {} iterations",
+                    config.max_iter
+                ),
+            });
         }
 
         // Evaluate final fitted quantities, Liang-Zeger sandwich covariance, and Pan (2001) QIC.

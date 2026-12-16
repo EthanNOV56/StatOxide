@@ -11,12 +11,132 @@ use std::f64::consts::LN_2;
 use crate::beta::{betainc, betaincc, ln_beta_prefactor};
 use crate::erf::{log_ndtr, norm_cdf};
 use crate::gamma::{
-    digamma, gammainc, gammaincc, lgamma, lgamma_sign, ln_gamma_prefactor, ln_poisson_pmf,
+    digamma, gammainc, gammaincc, lbeta, lgamma, lgamma_sign, ln_gamma_prefactor, ln_poisson_pmf,
 };
-use crate::numerics::quad_adaptive;
+use crate::numerics::{logaddexp, quad_adaptive};
+
+/// Strictly non-negative Bregman deviance $z - \ln(1 + z)$ with cancellation-free Taylor series
+/// for $|z| < 10^{-4}$.
+#[inline]
+fn bregman_deviance(z: f64, zp1: f64) -> f64 {
+    if z.abs() < 1e-4 {
+        z * z * (0.5 - z * (1.0 / 3.0 - z * (0.25 - z * (0.2 - z / 6.0))))
+    } else {
+        z - zp1.ln()
+    }
+}
+
+/// Evaluates the saddlepoint log-density $\ln f_{\chi^2_{\nu}(\lambda)}(x)$ for large
+/// $\nu + \lambda \ge 10^8$ and $x > 0$ in $O(1)$ flops without overflow or underflow.
+fn nchisq_log_pdf_large_nc(x: f64, df: f64, nc: f64) -> f64 {
+    if !x.is_finite() || x <= 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    let s = df.max(nc).max(x).max(1.0);
+    let df_s = df / s;
+    let nc_s = nc / s;
+    let x_s = x / s;
+    let disc_s = (df_s * df_s + 4.0 * nc_s * x_s).sqrt();
+    let denom_u = df_s + disc_s;
+    if denom_u <= 0.0 || !denom_u.is_finite() {
+        return f64::NEG_INFINITY;
+    }
+    let dx = if nc >= df {
+        (x - nc) - df
+    } else {
+        (x - df) - nc
+    };
+    let denom_d = 2.0 * nc_s + df_s + disc_s;
+    let d = (2.0 * (dx / s)) / denom_d;
+    let u = if d < -0.5 {
+        (2.0 * x_s) / denom_u
+    } else {
+        1.0 + d
+    };
+    if u <= 0.0 || !u.is_finite() {
+        return f64::NEG_INFINITY;
+    }
+    let half_w2 = 0.5 * nc * (d * d) + 0.5 * df * bregman_deviance(d, u);
+    if !half_w2.is_finite() {
+        return f64::NEG_INFINITY;
+    }
+    let sc = df.max(nc).max(1.0);
+    let k2_sc = 2.0 * (df / sc) + 4.0 * (nc / sc) * u;
+    if k2_sc <= 0.0 || !k2_sc.is_finite() {
+        return f64::NEG_INFINITY;
+    }
+    -half_w2 - 0.5 * ((2.0 * std::f64::consts::PI).ln() + 2.0 * u.ln() + k2_sc.ln() + sc.ln())
+}
+
+/// Evaluates the noncentral $\chi^2$ pair `(cdf, sf)` for large noncentrality (`df + nc >= 1e8`)
+/// via the exact quadratic Lugannani–Rice (1980) saddlepoint expansion in $O(1)$ flops.
+fn nchisq_pair_large_nc(x: f64, df: f64, nc: f64) -> (f64, f64) {
+    let s = df.max(nc).max(x).max(1.0);
+    let df_s = df / s;
+    let nc_s = nc / s;
+    let x_s = x / s;
+    let disc_s = (df_s * df_s + 4.0 * nc_s * x_s).sqrt();
+    let denom_u = df_s + disc_s;
+    if denom_u <= 0.0 || !denom_u.is_finite() {
+        return (0.0, 1.0);
+    }
+    // Cancellation-free d = u - 1 solving nc * d^2 + (2*nc + df) * d = x - nc - df.
+    let dx = if nc >= df {
+        (x - nc) - df
+    } else {
+        (x - df) - nc
+    };
+    let denom_d = 2.0 * nc_s + df_s + disc_s;
+    let d = (2.0 * (dx / s)) / denom_d;
+    let u = if d < -0.5 {
+        (2.0 * x_s) / denom_u
+    } else {
+        1.0 + d
+    };
+    if u <= 0.0 || !u.is_finite() {
+        return (0.0, 1.0);
+    }
+
+    // Strictly non-negative deviance: 0.5 * w^2 = 0.5 * nc * d^2 + 0.5 * df * (d - ln u).
+    let d_minus_lnu = if d.abs() < 1e-4 {
+        d * d * (0.5 - d * (1.0 / 3.0 - d * (0.25 - d * (0.2 - d / 6.0))))
+    } else {
+        d - u.ln()
+    };
+    let half_w2 = 0.5 * nc * (d * d) + 0.5 * df * d_minus_lnu;
+    if !half_w2.is_finite() || half_w2 > 1000.0 {
+        return if d < 0.0 { (0.0, 1.0) } else { (1.0, 0.0) };
+    }
+    let w = (2.0 * half_w2).max(0.0).sqrt().copysign(d);
+
+    let sc = df.max(nc).max(1.0);
+    let df_sc = df / sc;
+    let nc_sc = nc / sc;
+    let k2_sc = 2.0 * df_sc + 4.0 * nc_sc * u;
+    let sqrt_sc = sc.sqrt();
+    let v = 0.5 * d * (k2_sc.sqrt() * sqrt_sc);
+
+    let ln_phi_w = -0.5 * w * w - 0.5 * (2.0 * std::f64::consts::PI).ln();
+    let phi_w = ln_phi_w.exp();
+    let delta = if w.abs() < 1e-4 {
+        let k3 = (8.0 * df_sc + 24.0 * nc_sc * u) / (k2_sc * k2_sc.sqrt() * sqrt_sc);
+        let k4 = (48.0 * df_sc + 192.0 * nc_sc * u) / (k2_sc * k2_sc * sc);
+        phi_w * (k3 / 6.0 + (k3 * k3 - k4) / 24.0 * v)
+    } else {
+        phi_w * (1.0 / w - 1.0 / v)
+    };
+
+    if w <= 0.0 {
+        let cdf = (log_ndtr(w).exp() + delta).clamp(0.0, 1.0);
+        (cdf, (1.0 - cdf).clamp(0.0, 1.0))
+    } else {
+        let sf = (log_ndtr(-w).exp() - delta).clamp(0.0, 1.0);
+        ((1.0 - sf).clamp(0.0, 1.0), sf)
+    }
+}
 
 /// Evaluates the noncentral $\chi^2$ pair `(cdf, sf)` simultaneously via saddlepoint-centered
-/// bidirectional Poisson-Gamma expansion.
+/// bidirectional Poisson-Gamma expansion (or Lugannani–Rice saddlepoint for `nc >= 1e8`).
 fn nchisq_pair(x: f64, df: f64, nc: f64) -> (f64, f64) {
     if x.is_nan() || df.is_nan() || nc.is_nan() || df < 0.0 || nc < 0.0 {
         return (f64::NAN, f64::NAN);
@@ -41,6 +161,14 @@ fn nchisq_pair(x: f64, df: f64, nc: f64) -> (f64, f64) {
         let p = gammainc(0.5 * df, 0.5 * x);
         let q = gammaincc(0.5 * df, 0.5 * x);
         return (p, q);
+    }
+    if df + nc >= 1e8 {
+        return nchisq_pair_large_nc(x, df, nc);
+    }
+    // Exact Chernoff/Markov binary64 underflow guard (df < 1e8, nc < 1e8):
+    // E[exp(X / 3)] = 3^(df/2) * exp(nc) => P(X >= x) <= exp(0.5*ln(3)*df + nc - x/3) < e^-750.
+    if x > 1.65 * df + 3.0 * nc + 2300.0 {
+        return (1.0, 0.0);
     }
 
     let a = 0.5 * df;
@@ -209,13 +337,55 @@ pub fn nchisq_sf(x: f64, df: f64, nc: f64) -> f64 {
     nchisq_pair(x, df, nc).1
 }
 
+/// Overflow-safe and cancellation-free `(y, 1 - y)` for noncentral Student-$t$
+/// where $y = x^2 / (x^2 + \nu)$ and $1 - y = \nu / (x^2 + \nu)$.
+#[inline]
+fn nct_y_pair(x_abs: f64, df: f64) -> (f64, f64) {
+    let t = x_abs / df.sqrt();
+    if !t.is_finite() {
+        return (1.0, 0.0);
+    }
+    let r = t * t;
+    if !r.is_finite() {
+        let inv_t = df.sqrt() / x_abs;
+        let om_y = inv_t * inv_t;
+        (1.0, om_y)
+    } else if r <= 1.0 {
+        (r / (1.0 + r), 1.0 / (1.0 + r))
+    } else {
+        let inv_r = 1.0 / r;
+        (1.0 / (1.0 + inv_r), inv_r / (1.0 + inv_r))
+    }
+}
+
+/// Overflow-safe and cancellation-free `(y, 1 - y)` for noncentral $F$
+/// where $y = (d_1 x) / (d_1 x + d_2)$ and $1 - y = d_2 / (d_1 x + d_2)$.
+#[inline]
+fn ncf_y_pair(x: f64, df1: f64, df2: f64) -> (f64, f64) {
+    let mut r = (df1 / df2) * x;
+    if r == 0.0 {
+        r = df1 * (x / df2);
+    }
+    if !r.is_finite() {
+        let z = (df2 / x) / df1;
+        if z > 0.0 && z.is_finite() {
+            (1.0 / (1.0 + z), z / (1.0 + z))
+        } else {
+            (1.0, 0.0)
+        }
+    } else if r <= 1.0 {
+        (r / (1.0 + r), 1.0 / (1.0 + r))
+    } else {
+        let inv_r = 1.0 / r;
+        (1.0 / (1.0 + inv_r), inv_r / (1.0 + inv_r))
+    }
+}
+
 /// Evaluates the noncentral Student-$t$ CDF in Quadrant 1 ($x > 0, \text{nc} > 0$)
 /// for $y \le \lambda / (\lambda + b)$ using a saddlepoint-centered all-positive
 /// Benton-Krishnamoorthy Poisson-Beta mixture.
 fn nct_cdf_q1_lower(x: f64, df: f64, nc: f64) -> f64 {
-    let x2 = x * x;
-    let y = x2 / (x2 + df);
-    let om_y = df / (x2 + df);
+    let (y, om_y) = nct_y_pair(x, df);
     let b = 0.5 * df;
     let lam = 0.5 * nc * nc;
     let ly = lam * y;
@@ -306,9 +476,10 @@ fn nct_cdf_q1_lower(x: f64, df: f64, nc: f64) -> f64 {
 fn nct_cdf_q3_tail(x: f64, df: f64, nc: f64) -> f64 {
     let xa = -x;
     let na = -nc;
-    let x2 = xa * xa;
-    let y = x2 / (x2 + df);
-    let om_y = df / (x2 + df);
+    let (y, om_y) = nct_y_pair(xa, df);
+    if om_y == 0.0 {
+        return 0.0;
+    }
     let b = 0.5 * df;
     let lam = 0.5 * na * na;
     let ly = lam * y;
@@ -319,8 +490,8 @@ fn nct_cdf_q3_tail(x: f64, df: f64, nc: f64) -> f64 {
     let p0 = ln_poisson_pmf(k0_f, lam).exp();
     let q0 = ln_poisson_pmf(k0_f + 0.5, lam).exp();
 
-    let mut ib_p = betaincc(k0_f + 0.5, b, y);
-    let mut ib_q = betaincc(k0_f + 1.0, b, y);
+    let mut ib_p = betainc(b, k0_f + 0.5, om_y);
+    let mut ib_q = betainc(b, k0_f + 1.0, om_y);
     let mut g_p = (ln_beta_prefactor(k0_f + 0.5, b, y, om_y) - (k0_f + 0.5).ln()).exp();
     let mut g_q = (ln_beta_prefactor(k0_f + 1.0, b, y, om_y) - (k0_f + 1.0).ln()).exp();
 
@@ -364,13 +535,13 @@ fn nct_cdf_q3_tail(x: f64, df: f64, nc: f64) -> f64 {
         g_q = g_q * (jf + 2.0) / (y * (jf + 1.0 + b));
         let mut bp_next = ib_p - g_p;
         if bp_next <= 0.0 || bp_next < 0.5 * bp_anchor {
-            bp_next = betaincc(jf + 0.5, b, y);
+            bp_next = betainc(b, jf + 0.5, om_y);
             g_p = (ln_beta_prefactor(jf + 0.5, b, y, om_y) - (jf + 0.5).ln()).exp();
             bp_anchor = bp_next;
         }
         let mut bq_next = ib_q - g_q;
         if bq_next <= 0.0 || bq_next < 0.5 * bq_anchor {
-            bq_next = betaincc(jf + 1.0, b, y);
+            bq_next = betainc(b, jf + 1.0, om_y);
             g_q = (ln_beta_prefactor(jf + 1.0, b, y, om_y) - (jf + 1.0).ln()).exp();
             bq_anchor = bq_next;
         }
@@ -430,13 +601,21 @@ fn nct_cdf_q2(x: f64, df: f64, nc: f64) -> f64 {
         if log_val < -745.0 { 0.0 } else { log_val.exp() }
     };
 
-    // Approximate mode of log integrand via 10 Newton/secant steps on derivative
-    // d/dt [log Phi(-nc - c*t) + (df-1)*ln(t) - 0.5*t^2] ~ -(nc + c*t)*c + (df-1)/t - t = 0
-    // => (1 + c^2) t^2 + (nc * c) t - (df - 1) = 0
-    let a_q = 1.0 + c * c;
-    let b_q = nc * c;
-    let disc = b_q * b_q + 4.0 * a_q * (df - 1.0);
-    let t_mode = ((-b_q + disc.sqrt()) / (2.0 * a_q)).clamp(0.0, t_hi);
+    // Approximate mode of log integrand solving (1 + c^2) t^2 + (nc * c) t - (df - 1) = 0
+    // scaled by c^2 when c > 1 so c * c never overflows at |x| >= 1e154.
+    let t_mode = if c > 1.0 {
+        let inv_c = 1.0 / c;
+        let inv_c2 = inv_c * inv_c;
+        let a_q = inv_c2 + 1.0;
+        let b_q = nc * inv_c;
+        let disc = b_q * b_q + 4.0 * a_q * (df - 1.0) * inv_c2;
+        ((-b_q + disc.sqrt()) / (2.0 * a_q)).clamp(0.0, t_hi)
+    } else {
+        let a_q = 1.0 + c * c;
+        let b_q = nc * c;
+        let disc = b_q * b_q + 4.0 * a_q * (df - 1.0);
+        ((-b_q + disc.sqrt()) / (2.0 * a_q)).clamp(0.0, t_hi)
+    };
 
     let lo = (t_mode - 10.0).max(0.0);
     let hi = (t_mode + 10.0).min(t_hi);
@@ -467,9 +646,8 @@ pub fn nct_cdf(x: f64, df: f64, nc: f64) -> f64 {
         if x == 0.0 {
             return 0.5;
         }
-        let x2 = x * x;
-        if x2 <= df {
-            let u = x2 / (df + x2);
+        let (u, z) = nct_y_pair(x.abs(), df);
+        if u <= 0.5 {
             return if x < 0.0 {
                 0.5 * betaincc(0.5, 0.5 * df, u)
             } else if u <= 1.5 / (0.5 * df + 2.5) {
@@ -478,7 +656,6 @@ pub fn nct_cdf(x: f64, df: f64, nc: f64) -> f64 {
                 1.0 - 0.5 * betaincc(0.5, 0.5 * df, u)
             };
         }
-        let z = df / (df + x2);
         let half_tail = 0.5 * betainc(0.5 * df, 0.5, z);
         return if x >= 0.0 { 1.0 - half_tail } else { half_tail };
     }
@@ -486,8 +663,7 @@ pub fn nct_cdf(x: f64, df: f64, nc: f64) -> f64 {
         return norm_cdf(-nc);
     }
 
-    let x2 = x * x;
-    let y = x2 / (x2 + df);
+    let (y, _om_y) = nct_y_pair(x.abs(), df);
     let lam = 0.5 * nc * nc;
     let split = lam / (lam + 0.5 * df);
 
@@ -511,11 +687,9 @@ pub fn nct_cdf(x: f64, df: f64, nc: f64) -> f64 {
     }
 }
 
-/// Computes the cumulative distribution function of the noncentral $F$ distribution
-/// with numerator degrees of freedom `df1` ($> 0$), denominator degrees of freedom `df2` ($> 0$),
-/// and noncentrality parameter `nc` ($\ge 0$).
-#[must_use]
-pub fn ncf_cdf(x: f64, df1: f64, df2: f64, nc: f64) -> f64 {
+/// Evaluates the noncentral $F$ `(cdf, sf)` pair simultaneously without upper-tail
+/// cancellation or `df1 * x` overflow.
+fn ncf_pair(x: f64, df1: f64, df2: f64, nc: f64) -> (f64, f64) {
     if x.is_nan()
         || df1.is_nan()
         || df2.is_nan()
@@ -524,39 +698,36 @@ pub fn ncf_cdf(x: f64, df1: f64, df2: f64, nc: f64) -> f64 {
         || df2 <= 0.0
         || nc < 0.0
     {
-        return f64::NAN;
+        return (f64::NAN, f64::NAN);
     }
     if x <= 0.0 {
-        return 0.0;
+        return (0.0, 1.0);
     }
     if x.is_infinite() {
-        return 1.0;
+        return (1.0, 0.0);
+    }
+
+    if nc > 0.0 && df1 + nc >= 1e8 {
+        return ncf_pair_large_nc(x, df1, df2, nc);
     }
 
     let a = 0.5 * df1;
     let b = 0.5 * df2;
-    if nc == 0.0 {
-        let mut r = (df1 / df2) * x;
-        if r == 0.0 {
-            r = df1 * (x / df2);
-        }
-        return if !r.is_finite() {
-            let z = (df2 / x) / df1;
-            if z > 0.0 && z.is_finite() {
-                betaincc(b, a, z / (1.0 + z))
-            } else {
-                1.0
-            }
-        } else if r <= 1.0 {
-            betainc(a, b, r / (1.0 + r))
-        } else {
-            betaincc(b, a, 1.0 / (1.0 + r))
-        };
+    let (y, om_y) = ncf_y_pair(x, df1, df2);
+    if om_y == 0.0 {
+        return (1.0, 0.0);
+    }
+    if y == 0.0 {
+        return (0.0, 1.0);
     }
 
-    let num = df1 * x;
-    let y = num / (num + df2);
-    let om_y = df2 / (num + df2);
+    if nc == 0.0 {
+        return if y <= 0.5 {
+            (betainc(a, b, y), betaincc(a, b, y))
+        } else {
+            (betaincc(b, a, om_y), betainc(b, a, om_y))
+        };
+    }
 
     let m = 0.5 * nc;
     // Saddlepoint mode k* of w_k * g_k: k^2 + (a - m*y)*k - m*y*(a + b - 1) = 0.
@@ -569,7 +740,7 @@ pub fn ncf_cdf(x: f64, df1: f64, df2: f64, nc: f64) -> f64 {
     let w0 = ln_poisson_pmf(k0_f, m).exp();
     let g0 = (ln_beta_prefactor(a + k0_f, b, y, om_y) - (a + k0_f).ln()).exp();
 
-    if y <= (a + m) / (a + b + m) {
+    if (a + m) * om_y >= b * y {
         // Compute CDF directly.
         let p0 = betainc(a + k0_f, b, y);
         let mut total = w0 * p0;
@@ -619,10 +790,11 @@ pub fn ncf_cdf(x: f64, df1: f64, df2: f64, nc: f64) -> f64 {
             }
         }
 
-        total.clamp(0.0, 1.0)
+        let cdf = total.clamp(0.0, 1.0);
+        (cdf, (1.0 - cdf).clamp(0.0, 1.0))
     } else {
-        // Compute upper tail SF directly and return 1 - SF.
-        let q0 = betaincc(a + k0_f, b, y);
+        // Compute upper tail SF directly via I_{1-y}(b, a + k) using exact om_y.
+        let q0 = betainc(b, a + k0_f, om_y);
         let mut total = w0 * q0;
 
         // Forward: I_{1-y}(b, a + k) increases with k (positive additions).
@@ -655,7 +827,7 @@ pub fn ncf_cdf(x: f64, df1: f64, df2: f64, nc: f64) -> f64 {
             g = g * (a + kf + 1.0) / (y * (a + b + kf));
             let mut q_next = q - g;
             if q_next <= 0.0 || q_next < 0.5 * q_anchor {
-                q_next = betaincc(a + kf, b, y);
+                q_next = betainc(b, a + kf, om_y);
                 g = (ln_beta_prefactor(a + kf, b, y, om_y) - (a + kf).ln()).exp();
                 q_anchor = q_next;
             }
@@ -672,8 +844,517 @@ pub fn ncf_cdf(x: f64, df1: f64, df2: f64, nc: f64) -> f64 {
             }
         }
 
-        (1.0 - total.clamp(0.0, 1.0)).clamp(0.0, 1.0)
+        let sf = total.clamp(0.0, 1.0);
+        ((1.0 - sf).clamp(0.0, 1.0), sf)
     }
+}
+
+/// Joint Bregman-deviance saddlepoint quantities for $W = U - \frac{\nu_1 x}{\nu_2} V$
+/// where $U \sim \chi^2_{\nu_1}(\lambda)$ and $V \sim \chi^2_{\nu_2}$ (overflow-free across `f64`).
+struct NcfJointSaddle {
+    d: f64,
+    half_w2: f64,
+    ru: f64,
+    k2_s: f64,
+    m_root: f64,
+    ln_m_root: f64,
+    r1: f64,
+    r2: f64,
+    r3: f64,
+}
+
+fn ncf_joint_saddle(x: f64, df1: f64, df2: f64, nc: f64) -> Option<NcfJointSaddle> {
+    let (y, om_y) = ncf_y_pair(x, df1, df2);
+    if om_y == 0.0 || y == 0.0 {
+        return None;
+    }
+    let sc = nc.max(df1).max(df2).max(1.0);
+    let (nc_s, df1_s, df2_s) = (nc / sc, df1 / sc, df2 / sc);
+    let rhs_s = df2_s * y - (nc_s + df1_s) * om_y;
+    let b_lin_s = nc_s * y + df1_s;
+    let disc_s = (b_lin_s * b_lin_s + 4.0 * nc_s * (df2_s * y)).sqrt();
+    let delta = (2.0 * (df2_s * y)) / (b_lin_s + disc_s);
+    let d = (2.0 * rhs_s) / (nc_s + df1_s + nc_s * om_y + disc_s);
+    let u = if d < -0.5 { y + delta } else { 1.0 + d };
+    if u <= 0.0 || delta <= 0.0 || !u.is_finite() || !delta.is_finite() {
+        return None;
+    }
+    let d_v = -(y * d) / delta;
+    let q_v = 1.0 + d_v;
+    if q_v <= 0.0 || !q_v.is_finite() {
+        return None;
+    }
+    let half_w2 = 0.5 * nc * (d * d)
+        + 0.5 * df1 * bregman_deviance(d, u)
+        + 0.5 * df2 * bregman_deviance(d_v, q_v);
+    let ru = y / delta;
+    let a1 = df1.sqrt();
+    let a2 = nc.sqrt() * u.sqrt();
+    let a3 = df2.sqrt() * ru;
+    let (k2_s, m_root, ln_m_root, r1, r2, r3) = if a3.is_finite() {
+        let mr = a1.max(a2).max(a3).max(1.0);
+        let r1 = a1 / mr;
+        let r2 = a2 / mr;
+        let r3 = a3 / mr;
+        let k2 = 2.0 * r1 * r1 + 4.0 * r2 * r2 + 2.0 * r3 * r3;
+        (k2, mr, mr.ln(), r1, r2, r3)
+    } else {
+        let ln_a3 = 0.5 * df2.ln() + ru.ln();
+        (2.0, f64::INFINITY, ln_a3, 0.0, 0.0, 1.0)
+    };
+    Some(NcfJointSaddle {
+        d,
+        half_w2,
+        ru,
+        k2_s,
+        m_root,
+        ln_m_root,
+        r1,
+        r2,
+        r3,
+    })
+}
+
+/// Evaluates the noncentral $F$ pair `(cdf, sf)` for large numerator parameters (`df1 + nc >= 1e8`,
+/// `nc > 0`) across three scale-separated regimes:
+/// 1. `df1 + nc <= df2 * 1e-15`: denominator converges to 1 within `< 0.5 ULP` -> `nchisq_pair_large_nc`.
+/// 2. `df2 >= 1e12`: 20-flop closed-form joint Bregman-deviance Lugannani–Rice saddlepoint.
+/// 3. `df2 < 1e12`: strictly non-negative window-split $\operatorname{Gamma}(\nu_2/2, 1)$ integral.
+fn ncf_pair_large_nc(x: f64, df1: f64, df2: f64, nc: f64) -> (f64, f64) {
+    // Regime 1: V / df2 = 1 + O_p(df2^-0.5) perturbs CDF by < 0.5 ULP.
+    if df1 + nc <= df2 * 1e-15 {
+        let u_thresh = df1 * x;
+        return if u_thresh.is_finite() {
+            nchisq_pair_large_nc(u_thresh, df1, nc)
+        } else {
+            (1.0, 0.0)
+        };
+    }
+
+    // Regime 2: Both df1 + nc >= 1e8 and df2 >= 1e12 -> closed-form joint Lugannani–Rice.
+    if df2 >= 1e12 {
+        let (y, om_y) = ncf_y_pair(x, df1, df2);
+        if om_y == 0.0 {
+            return (1.0, 0.0);
+        }
+        if y == 0.0 {
+            return (0.0, 1.0);
+        }
+        let Some(sp) = ncf_joint_saddle(x, df1, df2, nc) else {
+            return if df2 * y < (nc + df1) * om_y {
+                (0.0, 1.0)
+            } else {
+                (1.0, 0.0)
+            };
+        };
+        if !sp.half_w2.is_finite() || sp.half_w2 > 1000.0 {
+            return if sp.d < 0.0 { (0.0, 1.0) } else { (1.0, 0.0) };
+        }
+        let w = (2.0 * sp.half_w2).max(0.0).sqrt().copysign(sp.d);
+        let v = 0.5 * sp.d * (sp.k2_s.sqrt() * sp.m_root);
+        let phi_w = (-0.5 * w * w - 0.5 * (2.0 * std::f64::consts::PI).ln()).exp();
+        let delta_lr = if w.abs() < 1e-4 {
+            let k3_num = (8.0 * sp.r1 * sp.r1 + 24.0 * sp.r2 * sp.r2) / sp.m_root
+                - (8.0 * sp.r3 * sp.r3 * sp.r3) / df2.sqrt();
+            let k3 = k3_num / (sp.k2_s * sp.k2_s.sqrt());
+            phi_w * (k3 / 6.0)
+        } else {
+            phi_w * (1.0 / w - 1.0 / v)
+        };
+        return if w <= 0.0 {
+            let cdf = (log_ndtr(w).exp() + delta_lr).clamp(0.0, 1.0);
+            (cdf, (1.0 - cdf).clamp(0.0, 1.0))
+        } else {
+            let sf = (log_ndtr(-w).exp() - delta_lr).clamp(0.0, 1.0);
+            ((1.0 - sf).clamp(0.0, 1.0), sf)
+        };
+    }
+
+    // Regime 3: df2 < 1e12 -> window-split Gamma(b, 1) conditioning integral (b < 5e11 << 2^53).
+    let b = 0.5 * df2;
+    let sc = df1.max(nc).max(1.0);
+    let mu_u = df1 + nc;
+    let sigma_u = (2.0 * (df1 / sc) + 4.0 * (nc / sc)).sqrt() * sc.sqrt();
+    let ln_scale_u = (2.0 * df1).ln() + x.ln() - df2.ln();
+
+    // Direct overflow-ordered scale_u = (2 * df1 * x) / df2 preserves full 53-bit precision
+    // (avoiding ~40-ULP ln/exp drift when df2 is large), falling back to log-space only on
+    // overflow/underflow.
+    let num = 2.0 * df1 * x;
+    let r12 = df1 / df2;
+    let scale_u = if num.is_finite() && num > 0.0 {
+        num / df2
+    } else if r12.is_finite() && r12 > 0.0 {
+        2.0 * r12 * x
+    } else {
+        2.0 * df1 * (x / df2)
+    };
+    let map_u_to_y = |u: f64| -> f64 {
+        if u <= 0.0 {
+            return 0.0;
+        }
+        if scale_u.is_finite() && scale_u > 0.0 {
+            let y_dir = u / scale_u;
+            if y_dir.is_finite() && y_dir > 0.0 {
+                return y_dir;
+            }
+        }
+        (u.ln() - ln_scale_u).exp()
+    };
+
+    let u_lo = (mu_u - 14.0 * sigma_u).max(0.0);
+    let u_hi = mu_u + 14.0 * sigma_u;
+    let y_mid = map_u_to_y(mu_u);
+    let y_lo = map_u_to_y(u_lo);
+    let y_hi = map_u_to_y(u_hi);
+
+    if y_hi == 0.0 {
+        return (1.0, 0.0);
+    }
+    if !y_lo.is_finite() {
+        return (0.0, 1.0);
+    }
+
+    let gamma_pdf = |y: f64| -> f64 {
+        if y <= 0.0 {
+            0.0
+        } else {
+            (ln_gamma_prefactor(b, y) - y.ln()).exp()
+        }
+    };
+    let eval_u = |y: f64| -> f64 {
+        if scale_u.is_finite() && scale_u > 0.0 {
+            let u_dir = scale_u * y;
+            if u_dir.is_finite() && u_dir > 0.0 {
+                return u_dir;
+            }
+        }
+        (ln_scale_u + y.ln()).exp()
+    };
+
+    // Intersect [y_lo, y_hi] with the 14-sigma Gamma(b, 1) support window so quad_adaptive
+    // never misses a narrow Gamma spike when b = df2/2 >> nc.
+    let g_lo = (b - 14.0 * b.sqrt() - 20.0).max(0.0);
+    let g_hi = b + 14.0 * b.sqrt() + 200.0;
+    let int_lo = y_lo.max(g_lo);
+    let int_hi = y_hi.min(g_hi);
+
+    if y_mid >= b {
+        let tail_hi = if y_hi.is_finite() {
+            gammaincc(b, y_hi)
+        } else {
+            0.0
+        };
+        if y_lo > 0.0 && gammaincc(b, y_lo) == 0.0 {
+            return (0.0, 1.0);
+        }
+        let (mid, _) = if int_lo < int_hi {
+            quad_adaptive(
+                |y| {
+                    let g = gamma_pdf(y);
+                    if g == 0.0 {
+                        0.0
+                    } else {
+                        g * nchisq_pair_large_nc(eval_u(y), df1, nc).0
+                    }
+                },
+                int_lo,
+                int_hi,
+                0.0,
+                1e-13,
+                32,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let cdf = (tail_hi + mid).clamp(0.0, 1.0);
+        (cdf, (1.0 - cdf).clamp(0.0, 1.0))
+    } else {
+        let tail_lo = if y_lo > 0.0 { gammainc(b, y_lo) } else { 0.0 };
+        if y_hi.is_finite() && gammainc(b, y_hi) == 0.0 {
+            return (1.0, 0.0);
+        }
+        let (mid, _) = if int_lo < int_hi {
+            quad_adaptive(
+                |y| {
+                    let g = gamma_pdf(y);
+                    if g == 0.0 {
+                        0.0
+                    } else {
+                        g * nchisq_pair_large_nc(eval_u(y), df1, nc).1
+                    }
+                },
+                int_lo,
+                int_hi,
+                0.0,
+                1e-13,
+                32,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let sf = (tail_lo + mid).clamp(0.0, 1.0);
+        ((1.0 - sf).clamp(0.0, 1.0), sf)
+    }
+}
+
+/// Evaluates the noncentral $F$ log-PDF for large numerator parameters (`df1 + nc >= 1e8`, `nc > 0`)
+/// matching the three scale-separated regimes of [`ncf_pair_large_nc`].
+fn ncf_log_pdf_large_nc(x: f64, df1: f64, df2: f64, nc: f64) -> f64 {
+    // Regime 1: V / df2 -> 1 within < 0.5 ULP -> noncentral chi-squared saddlepoint density.
+    if df1 + nc <= df2 * 1e-15 {
+        let u_thresh = df1 * x;
+        return if u_thresh.is_finite() {
+            df1.ln() + nchisq_log_pdf_large_nc(u_thresh, df1, nc)
+        } else {
+            f64::NEG_INFINITY
+        };
+    }
+
+    // Helper for the closed-form Geary–Daniels joint saddlepoint log-density.
+    let joint_saddle_log_pdf = || -> f64 {
+        let Some(sp) = ncf_joint_saddle(x, df1, df2, nc) else {
+            return f64::NEG_INFINITY;
+        };
+        if !sp.half_w2.is_finite() || sp.ru <= 0.0 || !sp.ru.is_finite() {
+            return f64::NEG_INFINITY;
+        }
+        df2.ln() + sp.ru.ln()
+            - x.ln()
+            - 0.5 * ((2.0 * std::f64::consts::PI).ln() + sp.k2_s.ln())
+            - sp.ln_m_root
+            - sp.half_w2
+    };
+
+    // Regime 2: df2 >= 1e12 -> closed-form Geary–Daniels ratio saddlepoint log-density.
+    if df2 >= 1e12 {
+        return joint_saddle_log_pdf();
+    }
+
+    // Regime 3: df2 < 1e12 -> peak-shifted 1D Gamma(b, 1) conditioning quadrature.
+    let b = 0.5 * df2;
+    let sc = df1.max(nc).max(1.0);
+    let mu_u = df1 + nc;
+    let sigma_u = (2.0 * (df1 / sc) + 4.0 * (nc / sc)).sqrt() * sc.sqrt();
+    let ln_scale_u = (2.0 * df1).ln() + x.ln() - df2.ln();
+    let ln_two_r12 = (2.0 * df1).ln() - df2.ln();
+
+    let num = 2.0 * df1 * x;
+    let r12 = df1 / df2;
+    let scale_u = if num.is_finite() && num > 0.0 {
+        num / df2
+    } else if r12.is_finite() && r12 > 0.0 {
+        2.0 * r12 * x
+    } else {
+        2.0 * df1 * (x / df2)
+    };
+    let map_u_to_y = |u: f64| -> f64 {
+        if u <= 0.0 {
+            return 0.0;
+        }
+        if scale_u.is_finite() && scale_u > 0.0 {
+            let y_dir = u / scale_u;
+            if y_dir.is_finite() && y_dir > 0.0 {
+                return y_dir;
+            }
+        }
+        (u.ln() - ln_scale_u).exp()
+    };
+    let eval_u = |y: f64| -> f64 {
+        if scale_u.is_finite() && scale_u > 0.0 {
+            let u_dir = scale_u * y;
+            if u_dir.is_finite() && u_dir > 0.0 {
+                return u_dir;
+            }
+        }
+        (ln_scale_u + y.ln()).exp()
+    };
+
+    let u_lo = (mu_u - 14.0 * sigma_u).max(0.0);
+    let u_hi = mu_u + 14.0 * sigma_u;
+    let y_mid = map_u_to_y(mu_u);
+    let y_lo = map_u_to_y(u_lo);
+    let y_hi = map_u_to_y(u_hi);
+
+    if y_hi == 0.0 || !y_lo.is_finite() {
+        return joint_saddle_log_pdf();
+    }
+
+    let g_lo = (b - 14.0 * b.sqrt() - 20.0).max(0.0);
+    let g_hi = b + 14.0 * b.sqrt() + 200.0;
+    let int_lo = y_lo.max(g_lo);
+    let int_hi = y_hi.min(g_hi);
+
+    // For points outside the 14-sigma Gamma x Chi2 overlap, use narrow [y_lo, y_hi] if well-resolved
+    // or fall back directly to the closed-form joint saddlepoint log-density.
+    let (a_int, b_int) = if int_lo < int_hi {
+        (int_lo, int_hi)
+    } else if y_lo < y_hi && y_hi.is_finite() && (y_hi - y_lo) <= 10.0 * (b.sqrt() + 1.0) {
+        (y_lo, y_hi)
+    } else {
+        return joint_saddle_log_pdf();
+    };
+
+    let log_integrand = |y: f64| -> f64 {
+        if y <= 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        ln_gamma_prefactor(b, y) + ln_two_r12 + nchisq_log_pdf_large_nc(eval_u(y), df1, nc)
+    };
+
+    let y_c = y_mid.clamp(a_int, b_int);
+    let m_peak = [a_int, 0.5 * (a_int + y_c), y_c, 0.5 * (y_c + b_int), b_int]
+        .into_iter()
+        .map(log_integrand)
+        .fold(f64::NEG_INFINITY, f64::max);
+
+    if !m_peak.is_finite() {
+        return joint_saddle_log_pdf();
+    }
+
+    let (integral, _) = quad_adaptive(
+        |y| {
+            let lv = log_integrand(y);
+            if lv.is_finite() {
+                (lv - m_peak).exp()
+            } else {
+                0.0
+            }
+        },
+        a_int,
+        b_int,
+        0.0,
+        1e-12,
+        32,
+    );
+    if integral > 0.0 && integral.is_finite() {
+        m_peak + integral.ln()
+    } else {
+        joint_saddle_log_pdf()
+    }
+}
+
+/// Computes the log-density $\ln f(x; \nu_1, \nu_2, \lambda)$ of the noncentral $F$ distribution
+/// cancellation-free across interior, large-parameter, and extreme-tail regimes.
+#[must_use]
+pub fn ncf_log_pdf(x: f64, df1: f64, df2: f64, nc: f64) -> f64 {
+    if x.is_nan()
+        || df1.is_nan()
+        || df2.is_nan()
+        || nc.is_nan()
+        || df1 <= 0.0
+        || df2 <= 0.0
+        || nc < 0.0
+    {
+        return f64::NAN;
+    }
+    if x < 0.0 || x.is_infinite() {
+        return f64::NEG_INFINITY;
+    }
+    let a = 0.5 * df1;
+    let b = 0.5 * df2;
+    if x == 0.0 {
+        return if a < 1.0 {
+            f64::INFINITY
+        } else if a == 1.0 {
+            (df1 / df2).ln() - 0.5 * nc - lbeta(a, b)
+        } else {
+            f64::NEG_INFINITY
+        };
+    }
+
+    if nc == 0.0 {
+        let (y, om_y) = ncf_y_pair(x, df1, df2);
+        return if y > 0.0 && om_y > 0.0 {
+            ln_beta_prefactor(a, b, y, om_y) - x.ln()
+        } else {
+            a * df1.ln() + b * df2.ln() + (a - 1.0) * x.ln()
+                - (a + b) * logaddexp(df1.ln() + x.ln(), df2.ln())
+                - lbeta(a, b)
+        };
+    }
+
+    if df1 + nc >= 1e8 {
+        return ncf_log_pdf_large_nc(x, df1, df2, nc);
+    }
+
+    let (y, om_y) = ncf_y_pair(x, df1, df2);
+    let m = 0.5 * nc;
+    let ln_x = x.ln();
+
+    // Exact cancellation-free log-term using (df1/df2) * (1-y) / y == 1/x:
+    // ln_term(j) = ln_poisson_pmf(j, m) + ln_beta_prefactor(a + j, b, y, om_y) - ln(x).
+    let (ln_y_fb, ln_om_y_fb) = if y == 0.0 || om_y == 0.0 {
+        let l1 = df1.ln() + ln_x;
+        let l2 = df2.ln();
+        let lsum = logaddexp(l1, l2);
+        (l1 - lsum, l2 - lsum)
+    } else {
+        (0.0, 0.0)
+    };
+    let ln_term = |j: u64| -> f64 {
+        let jf = j as f64;
+        let lp = ln_poisson_pmf(jf, m);
+        if y > 0.0 && om_y > 0.0 {
+            lp + ln_beta_prefactor(a + jf, b, y, om_y) - ln_x
+        } else {
+            lp + (df1 / df2).ln() + (a + jf - 1.0) * ln_y_fb + (b + 1.0) * ln_om_y_fb
+                - lbeta(a + jf, b)
+        }
+    };
+
+    // Mode j* solving (j + 1)(a + j) = m * y * (a + b + j).
+    let lin = a - m * y;
+    let quad_c = m * y * (a + b);
+    let j_star = (0.5 * (-lin + (lin * lin + 4.0 * quad_c).sqrt()))
+        .floor()
+        .max(0.0) as u64;
+
+    let peak = ln_term(j_star);
+    if !peak.is_finite() {
+        return f64::NEG_INFINITY;
+    }
+    if y == 0.0 {
+        return peak;
+    }
+
+    let mut sum = 1.0_f64;
+    let mut ratio = 1.0_f64;
+    let mut j = j_star;
+    while j > 0 {
+        let jf = j as f64;
+        j -= 1;
+        ratio *= (jf / m) * ((a + jf - 1.0) / (a + b + jf - 1.0)) / y;
+        sum += ratio;
+        if ratio <= f64::EPSILON * sum {
+            break;
+        }
+    }
+    let mut ratio = 1.0_f64;
+    for step in 0..200_000u64 {
+        let jf = (j_star + step) as f64;
+        ratio *= (m / (jf + 1.0)) * ((a + b + jf) / (a + jf)) * y;
+        sum += ratio;
+        if ratio <= f64::EPSILON * sum {
+            break;
+        }
+    }
+    peak + sum.ln()
+}
+
+/// Computes the cumulative distribution function of the noncentral $F$ distribution
+/// with numerator degrees of freedom `df1` ($> 0$), denominator degrees of freedom `df2` ($> 0$),
+/// and noncentrality parameter `nc` ($\ge 0$).
+#[must_use]
+pub fn ncf_cdf(x: f64, df1: f64, df2: f64, nc: f64) -> f64 {
+    ncf_pair(x, df1, df2, nc).0
+}
+
+/// Computes the survival function $1 - F(x)$ of the noncentral $F$ distribution
+/// directly without upper-tail cancellation or `df1 * x` overflow.
+#[must_use]
+pub fn ncf_sf(x: f64, df1: f64, df2: f64, nc: f64) -> f64 {
+    ncf_pair(x, df1, df2, nc).1
 }
 
 /// Evaluates $\frac{\Gamma(a_1)\Gamma(a_2)}{\Gamma(b_1)\Gamma(b_2)}$ in log-space with exact signs.

@@ -8,8 +8,8 @@ use so_core::{
 };
 use so_dist::{ChiSquared, ContinuousDist, FisherF, Normal, StudentT};
 use so_linalg::{
-    CholeskySolver, LuSolver, Mat, MatRef, SvdSolver, col_ref_from_slice, mat_from_row_major,
-    mat_to_row_major, validate_finite_mat,
+    CholeskySolver, ColPivQrSolver, Mat, MatRef, SymEigSolver, accurate_mean_and_residuals,
+    col_ref_from_slice, mat_from_row_major, mat_to_row_major, validate_finite_mat,
 };
 use so_special::{log_ndtr, log_norm_sf, norm_ppf, norm_sf};
 
@@ -226,7 +226,149 @@ pub(crate) fn quad_form(v: &[f64], m: MatRef<'_, f64>) -> f64 {
     acc
 }
 
-/// Invert a symmetric information / Hessian matrix with SPD Cholesky -> LU -> SVD pseudoinverse fallback.
+/// Exact power-of-two scale $2^{\lfloor \log_2 v \rfloor}$ for finite $v > 0$
+/// (handles IEEE-754 normals and subnormals with 0-ULP mantissa preservation).
+#[inline]
+pub(crate) fn exact_pow2_scale(v: f64) -> f64 {
+    debug_assert!(v.is_finite() && v > 0.0);
+    if v >= f64::MIN_POSITIVE {
+        f64::from_bits(v.to_bits() & 0x7ff0_0000_0000_0000)
+    } else {
+        let bits = v.to_bits();
+        let highest_bit = 63 - bits.leading_zeros();
+        f64::from_bits(1_u64 << highest_bit)
+    }
+}
+
+/// Result tuple of [`factor_equilibrated_qr_mat`]: `(qr, scales, is_zero, a_eq)`.
+pub(crate) type EquilibratedQrMat = (ColPivQrSolver, Vec<f64>, Vec<bool>, Mat<f64>);
+
+/// Column-equilibrated QR factorization returning `(qr, scales, is_zero, a_eq)` where
+/// `a_eq[(i, j)] = a[(i, j)] / scales[j]` using exact powers of two.
+pub(crate) fn factor_equilibrated_qr_mat(
+    a: MatRef<'_, f64>,
+    rel_tol_rows: usize,
+) -> SoResult<EquilibratedQrMat> {
+    let m = a.nrows();
+    let p = a.ncols();
+    let mut scales = vec![1.0_f64; p];
+    let mut is_zero = vec![false; p];
+    for j in 0..p {
+        let mut max_abs = 0.0_f64;
+        for i in 0..m {
+            max_abs = max_abs.max(a[(i, j)].abs());
+        }
+        if max_abs == 0.0 || !max_abs.is_finite() {
+            is_zero[j] = true;
+            scales[j] = 1.0;
+        } else {
+            scales[j] = exact_pow2_scale(max_abs);
+        }
+    }
+    let a_eq = Mat::from_fn(m, p, |i, j| {
+        if is_zero[j] {
+            0.0
+        } else {
+            a[(i, j)] / scales[j]
+        }
+    });
+    let rel_tol = (rel_tol_rows.max(p) as f64) * f64::EPSILON;
+    let qr = ColPivQrSolver::factor(a_eq.as_ref(), Some(rel_tol))?;
+    Ok((qr, scales, is_zero, a_eq))
+}
+
+/// Standardize non-constant columns of `x`, returning `(x_std, j1, intercept_col)` such that
+/// `X * J1 = X_std` identically and unstandardized coefficients satisfy `beta = J1 * beta_std`
+/// and `Cov(beta) = J1 * Cov(beta_std) * J1^T`.
+pub(crate) fn standardize_design(
+    x: MatRef<'_, f64>,
+) -> SoResult<(Mat<f64>, Mat<f64>, Option<usize>)> {
+    let n = x.nrows();
+    let p = x.ncols();
+    let nf = n as f64;
+    let mut x_std = Mat::<f64>::zeros(n, p);
+    let mut j1 = Mat::<f64>::zeros(p, p);
+    let mut col_buf = vec![0.0_f64; n];
+
+    if let Some((ic, c_val)) = find_constant_column(x) {
+        j1[(ic, ic)] = 1.0 / c_val;
+        for i in 0..n {
+            x_std[(i, ic)] = 1.0;
+        }
+        for j in 0..p {
+            if j == ic {
+                continue;
+            }
+            for (i, slot) in col_buf.iter_mut().enumerate() {
+                *slot = x[(i, j)];
+            }
+            let parts = accurate_mean_and_residuals(&col_buf)?;
+            let max_r = parts
+                .residuals
+                .iter()
+                .fold(0.0_f64, |acc, &r| acc.max(r.abs()));
+            if max_r > 0.0 && max_r.is_finite() {
+                let s = exact_pow2_scale(max_r);
+                let ss: f64 = parts.residuals.iter().map(|&r| (r / s).powi(2)).sum();
+                let std_j = s * (ss / nf).sqrt();
+                if std_j > 0.0 && std_j.is_finite() {
+                    for (i, &r) in parts.residuals.iter().enumerate() {
+                        x_std[(i, j)] = r / std_j;
+                    }
+                    j1[(j, j)] = 1.0 / std_j;
+                    j1[(ic, j)] = -(parts.mean / std_j) / c_val;
+                    continue;
+                }
+            }
+            for i in 0..n {
+                x_std[(i, j)] = x[(i, j)];
+            }
+            j1[(j, j)] = 1.0;
+        }
+        Ok((x_std, j1, Some(ic)))
+    } else {
+        for j in 0..p {
+            let mut max_abs = 0.0_f64;
+            for i in 0..n {
+                max_abs = max_abs.max(x[(i, j)].abs());
+            }
+            if max_abs > 0.0 && max_abs.is_finite() {
+                let s = exact_pow2_scale(max_abs);
+                let mut ss = 0.0_f64;
+                for i in 0..n {
+                    ss += (x[(i, j)] / s).powi(2);
+                }
+                let rms_j = s * (ss / nf).sqrt();
+                if rms_j > 0.0 && rms_j.is_finite() {
+                    for i in 0..n {
+                        x_std[(i, j)] = x[(i, j)] / rms_j;
+                    }
+                    j1[(j, j)] = 1.0 / rms_j;
+                    continue;
+                }
+            }
+            for i in 0..n {
+                x_std[(i, j)] = x[(i, j)];
+            }
+            j1[(j, j)] = 1.0;
+        }
+        Ok((x_std, j1, None))
+    }
+}
+
+/// Compute symmetrized covariance transform $J V J^\top$.
+pub(crate) fn transform_vcov(j_mat: MatRef<'_, f64>, vcov: MatRef<'_, f64>) -> Mat<f64> {
+    let tmp = mat_mul(j_mat, vcov);
+    let mut out = mat_mul_t(tmp.as_ref(), j_mat);
+    symmetrize(&mut out);
+    out
+}
+
+/// Strictly invert a symmetric positive-definite information / Hessian matrix using
+/// diagonal equilibration, Cholesky factorization, and an explicit eigenvalue condition guard.
+///
+/// Rejects indefinite, singular, or rank-deficient matrices with [`SoError::SingularMatrix`]
+/// (never falling back to indefinite LU or pseudoinverse).
 pub(crate) fn invert_symmetric_matrix(a: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
     if a.nrows() != a.ncols() || a.nrows() == 0 {
         return Err(SoError::InvalidInput(
@@ -236,19 +378,52 @@ pub(crate) fn invert_symmetric_matrix(a: MatRef<'_, f64>) -> SoResult<Mat<f64>> 
     validate_finite_mat("information", a)?;
     let d = a.nrows();
     let sym = Mat::from_fn(d, d, |i, j| 0.5 * (a[(i, j)] + a[(j, i)]));
-    if let Ok(chol) = CholeskySolver::factor(sym.as_ref()) {
-        let mut inv = chol.inverse();
-        symmetrize(&mut inv);
-        return Ok(inv);
+    let mut diag_inv_sqrt = Vec::with_capacity(d);
+    for j in 0..d {
+        let dj = sym[(j, j)];
+        if !dj.is_finite() || dj <= 0.0 {
+            return Err(SoError::SingularMatrix(format!(
+                "information/Hessian matrix is not positive definite (diagonal[{j}] = {dj:.3e})"
+            )));
+        }
+        diag_inv_sqrt.push(1.0 / dj.sqrt());
     }
-    if let Ok(lu) = LuSolver::factor(sym.as_ref()) {
-        let mut inv = lu.inverse();
-        symmetrize(&mut inv);
-        return Ok(inv);
+    let corr = Mat::from_fn(d, d, |i, j| {
+        if i == j {
+            1.0
+        } else {
+            sym[(i, j)] * diag_inv_sqrt[i] * diag_inv_sqrt[j]
+        }
+    });
+    if !corr.as_ref().is_all_finite() {
+        return Err(SoError::SingularMatrix(
+            "information/Hessian diagonal equilibration overflowed finite precision".to_owned(),
+        ));
     }
-    let svd = SvdSolver::factor_thin(sym.as_ref())?;
-    let mut inv = svd.pinv(None);
+    let chol = CholeskySolver::factor(corr.as_ref()).map_err(|_| {
+        SoError::SingularMatrix(
+            "information/Hessian matrix is not strictly positive definite".to_owned(),
+        )
+    })?;
+    let eig = SymEigSolver::factor(corr.as_ref())?;
+    let evs = eig.eigenvalues();
+    let lmin = evs[0];
+    let lmax = evs[d - 1];
+    if !lmin.is_finite() || !lmax.is_finite() || lmax <= 0.0 || lmin <= (d as f64) * 1e-12 * lmax {
+        return Err(SoError::SingularMatrix(format!(
+            "information/Hessian matrix is numerically singular (min/max equilibrated eig = {lmin:.3e} / {lmax:.3e})"
+        )));
+    }
+    let corr_inv = chol.inverse();
+    let mut inv = Mat::from_fn(d, d, |i, j| {
+        (diag_inv_sqrt[i] * corr_inv[(i, j)]) * diag_inv_sqrt[j]
+    });
     symmetrize(&mut inv);
+    if !inv.as_ref().is_all_finite() {
+        return Err(SoError::NumericalInstability(
+            "inverted information/Hessian covariance overflowed finite precision".to_owned(),
+        ));
+    }
     Ok(inv)
 }
 
@@ -294,22 +469,55 @@ pub(crate) fn resolve_col_names(p: usize, col_names: Option<&[String]>) -> SoRes
     }
 }
 
-/// Return `true` if any column of `x` is a non-zero constant vector (intercept column).
-pub(crate) fn has_constant_column(x: MatRef<'_, f64>) -> bool {
+/// Return `Some((col_idx, const_val))` for the first non-zero constant column in `x`
+/// (exact equality across all rows so large-offset columns such as `1e15 + O(1)` or tiny
+/// perturbations `1.0 + 1e-13` are never falsely classified as constants, while valid scaled
+/// constant columns such as `1e-15` are recognized).
+pub(crate) fn find_constant_column(x: MatRef<'_, f64>) -> Option<(usize, f64)> {
     let n = x.nrows();
     let p = x.ncols();
     if n == 0 {
-        return false;
+        return None;
     }
     for j in 0..p {
         let first = x[(0, j)];
-        if first.abs() <= 1e-12 {
+        if first == 0.0 || !first.is_finite() {
             continue;
         }
-        let tol = 1e-12 * first.abs().max(1.0);
         let mut is_const = true;
         for i in 1..n {
-            if (x[(i, j)] - first).abs() > tol {
+            if x[(i, j)] != first {
+                is_const = false;
+                break;
+            }
+        }
+        if is_const {
+            return Some((j, first));
+        }
+    }
+    None
+}
+
+/// Return `true` if any column of `x` is a non-zero constant vector (intercept column).
+pub(crate) fn has_constant_column(x: MatRef<'_, f64>) -> bool {
+    find_constant_column(x).is_some()
+}
+
+/// Return `true` if any column of `x` is a non-zero constant across rows with `weights[i] > 0.0`.
+pub(crate) fn has_constant_column_active(x: MatRef<'_, f64>, weights: &[f64]) -> bool {
+    let n = x.nrows();
+    let p = x.ncols();
+    let Some(first_active) = weights.iter().position(|&w| w > 0.0) else {
+        return false;
+    };
+    for j in 0..p {
+        let first = x[(first_active, j)];
+        if first == 0.0 || !first.is_finite() {
+            continue;
+        }
+        let mut is_const = true;
+        for (i, &w) in weights.iter().enumerate().take(n) {
+            if w > 0.0 && x[(i, j)] != first {
                 is_const = false;
                 break;
             }

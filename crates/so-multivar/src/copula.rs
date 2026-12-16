@@ -20,7 +20,8 @@ use so_dist::{ChiSquared, ContinuousDist, StudentT};
 use so_linalg::{CholeskySolver, Mat, MatRef, col_ref_from_slice};
 use so_optim::{brent_min, brent_root};
 use so_special::{
-    digamma, gauss_legendre_nodes_weights, lgamma, norm_cdf, norm_ppf, polygamma, trigamma,
+    digamma, gauss_legendre_nodes_weights, lgamma, logaddexp, norm_cdf, norm_ppf, polygamma,
+    trigamma,
 };
 use so_stats::{KendallVariant, TieMethod, corr_matrix, kendall_tau, rank_data};
 
@@ -271,42 +272,112 @@ fn joe_tau(theta: f64) -> f64 {
     (2.0 - (a * (digamma(a) + EULER_GAMMA)) / (a - 1.0)).clamp(0.0, 1.0)
 }
 
-/// Frank copula log-density for strictly positive $\alpha > 0$.
+/// Subtraction-free Frank denominator factor $B(u, v)$ satisfying
+/// $D = (1 - e^{-\alpha}) - (1 - e^{-\alpha u})(1 - e^{-\alpha v}) = e^{-\alpha a} B(u, v)$
+/// where $a = \min(u, v)$, $b = \max(u, v)$, and every term in $B(u, v)$ is non-negative.
+#[inline]
+fn frank_b_pos(u: f64, v: f64, alpha: f64) -> f64 {
+    let a = u.min(v);
+    let b = u.max(v);
+    let t1 = -(-alpha * (1.0 - a)).exp_m1();
+    let t2 = (-alpha * (b - a)).exp() * (-(-alpha * a).exp_m1());
+    t1 + t2
+}
+
+/// Frank copula log-density for strictly positive $\alpha > 0$, exact up to $|\theta| \sim 10^6$.
 fn frank_log_pdf_pos(u: f64, v: f64, alpha: f64) -> f64 {
     if alpha < 1e-8 {
         return 0.0;
     }
-    let g1 = (-alpha).exp_m1(); // negative
-    let gu = (-alpha * u).exp_m1();
-    let gv = (-alpha * v).exp_m1();
-    let num_log = alpha.ln() + (-g1).ln() - alpha * (u + v);
-    let denom = (g1 + gu * gv).abs().max(1e-300);
-    num_log - 2.0 * denom.ln()
+    let a = u.min(v);
+    let b = u.max(v);
+    let e1 = -(-alpha).exp_m1();
+    let b_val = frank_b_pos(u, v, alpha);
+    alpha.ln() + e1.ln() - alpha * (b - a) - 2.0 * b_val.ln()
 }
 
-/// Frank copula conditional CDF $h(u \mid v)$ for strictly positive $\alpha > 0$.
+/// Frank copula CDF $C_\alpha(u, v)$ for strictly positive $\alpha > 0$, exact up to $\alpha \sim 10^6$.
+fn frank_cdf_pos(u: f64, v: f64, alpha: f64) -> f64 {
+    if alpha <= 1.0 {
+        if alpha < 1e-8 {
+            return u * v;
+        }
+        let g1 = (-alpha).exp_m1();
+        let gu = (-alpha * u).exp_m1();
+        let gv = (-alpha * v).exp_m1();
+        return (-((gu * gv) / g1).ln_1p() / alpha).clamp(0.0, u.min(v));
+    }
+    let a = u.min(v);
+    let e1 = -(-alpha).exp_m1();
+    let b_val = frank_b_pos(u, v, alpha);
+    (a - (b_val.ln() - e1.ln()) / alpha).clamp(0.0, a)
+}
+
+/// Frank copula CDF $C_{-\alpha}(u, v) = u - C_\alpha(u, 1 - v)$ for strictly negative
+/// $\theta = -\alpha < 0$, evaluated without catastrophic cancellation in the lower-left tail.
+fn frank_cdf_neg(u: f64, v: f64, alpha: f64) -> f64 {
+    if alpha <= 1.0 {
+        if alpha < 1e-8 {
+            return u * v;
+        }
+        return (u - frank_cdf_pos(u, 1.0 - v, alpha)).clamp(0.0, u.min(v));
+    }
+    let e1 = -(-alpha).exp_m1();
+    if u + v <= 1.0 {
+        // Exact identity: B(u, 1 - v) = E1 + exp(-alpha*(1 - u - v))*(1 - e^{-alpha*u})*(1 - e^{-alpha*v})
+        let eu = -(-alpha * u).exp_m1();
+        let ev = -(-alpha * v).exp_m1();
+        let ratio = (-alpha * (1.0 - u - v)).exp() * (eu * ev / e1);
+        (ratio.ln_1p() / alpha).clamp(0.0, u.min(v))
+    } else {
+        // u + v > 1: C_{-alpha}(u, v) = (u + v - 1) + (ln B(u, 1 - v) - ln E1) / alpha (both terms > 0)
+        let b_val = frank_b_pos(u, 1.0 - v, alpha);
+        ((u + v - 1.0) + (b_val.ln() - e1.ln()).max(0.0) / alpha).clamp(0.0, u.min(v))
+    }
+}
+
+/// Frank copula conditional CDF $h(u \mid v) = \partial C_\alpha(u, v)/\partial v$ for $\alpha > 0$.
 fn frank_h_pos(u: f64, v: f64, alpha: f64) -> f64 {
     if alpha < 1e-8 {
         return u;
     }
-    let g1 = (-alpha).exp_m1();
-    let gu = (-alpha * u).exp_m1();
-    let gv = (-alpha * v).exp_m1();
-    let ev = (-alpha * v).exp();
-    ((ev * gu) / (g1 + gu * gv)).clamp(U_EPS, 1.0 - U_EPS)
+    if u <= 0.0 {
+        return 0.0;
+    }
+    if u >= 1.0 {
+        return 1.0;
+    }
+    let a = u.min(v);
+    let b_val = frank_b_pos(u, v, alpha);
+    let num = (-alpha * (v - a)).exp() * (-(-alpha * u).exp_m1());
+    (num / b_val).clamp(0.0, 1.0)
 }
 
-/// Frank copula inverse conditional CDF $h^{-1}(p \mid v)$ for strictly positive $\alpha > 0$.
+/// Frank copula inverse conditional CDF $h^{-1}(p \mid v)$ solving $h_\alpha(u \mid v) = p$
+/// in log-space without $e^{\alpha v}$ overflow or `1e-12` tail truncation.
 fn frank_h_inv_pos(p: f64, v: f64, alpha: f64) -> f64 {
     if alpha < 1e-8 {
         return p;
     }
-    let g1 = (-alpha).exp_m1();
-    let ev = (-alpha * v).exp();
-    let denom = p + (1.0 - p) * ev;
-    let ratio = (p * g1) / denom;
-    let u = -(ratio.max(-1.0 + 1e-15).ln_1p()) / alpha;
-    u.clamp(U_EPS, 1.0 - U_EPS)
+    if p <= 0.0 {
+        return 0.0;
+    }
+    if p >= 1.0 {
+        return 1.0;
+    }
+    let ln_p = p.ln();
+    let ln_1m_p = (-p).ln_1p();
+    let l_num = logaddexp(ln_1m_p - alpha * v, ln_p - alpha);
+    let l_den = logaddexp(ln_p, ln_1m_p - alpha * v);
+    let l_e = l_num - l_den;
+    let u = if l_e < -0.1 {
+        -l_e / alpha
+    } else {
+        let e1 = -(-alpha).exp_m1();
+        let term = (ln_p + e1.ln() - l_den).exp();
+        -((-term).max(-1.0 + f64::EPSILON).ln_1p()) / alpha
+    };
+    u.clamp(0.0, 1.0)
 }
 
 impl BivariateCopula {
@@ -579,17 +650,9 @@ impl BivariateCopula {
             }
             Self::Frank { theta } => {
                 if theta > 0.0 {
-                    let g1 = (-theta).exp_m1();
-                    let gu = (-theta * u).exp_m1();
-                    let gv = (-theta * v).exp_m1();
-                    Ok((-((gu * gv) / g1).ln_1p() / theta).clamp(0.0, 1.0))
+                    Ok(frank_cdf_pos(u, v, theta))
                 } else {
-                    let alpha = -theta;
-                    let g1 = (-alpha).exp_m1();
-                    let gu = (-alpha * u).exp_m1();
-                    let gv = (-alpha * (1.0 - v)).exp_m1();
-                    let c_rot = -((gu * gv) / g1).ln_1p() / alpha;
-                    Ok((u - c_rot).clamp(0.0, 1.0))
+                    Ok(frank_cdf_neg(u, v, -theta))
                 }
             }
             Self::Joe { theta } => {
@@ -608,6 +671,31 @@ impl BivariateCopula {
     /// Returns [`SoError::InvalidInput`] or [`SoError::NonFiniteInput`] on invalid inputs.
     pub fn h_func(&self, u: f64, v: f64) -> SoResult<f64> {
         self.validate()?;
+        if matches!(self, Self::Frank { .. }) {
+            if !u.is_finite() {
+                return Err(SoError::NonFiniteInput {
+                    name: "u".to_owned(),
+                    index: 0,
+                });
+            }
+            if !v.is_finite() {
+                return Err(SoError::NonFiniteInput {
+                    name: "v".to_owned(),
+                    index: 0,
+                });
+            }
+            if !(0.0..=1.0).contains(&u) {
+                return Err(SoError::InvalidInput(format!(
+                    "`u` must lie in [0, 1], got {u}"
+                )));
+            }
+            if !(0.0..=1.0).contains(&v) {
+                return Err(SoError::InvalidInput(format!(
+                    "`v` must lie in [0, 1], got {v}"
+                )));
+            }
+            return self.h_func_unchecked(u, v);
+        }
         let u = validate_unit_prob("u", u)?;
         let v = validate_unit_prob("v", v)?;
         self.h_func_unchecked(u, v)
@@ -683,6 +771,31 @@ impl BivariateCopula {
     /// on invalid arguments.
     pub fn h_inv(&self, p: f64, v: f64) -> SoResult<f64> {
         self.validate()?;
+        if matches!(self, Self::Frank { .. }) {
+            if !p.is_finite() {
+                return Err(SoError::NonFiniteInput {
+                    name: "p".to_owned(),
+                    index: 0,
+                });
+            }
+            if !v.is_finite() {
+                return Err(SoError::NonFiniteInput {
+                    name: "v".to_owned(),
+                    index: 0,
+                });
+            }
+            if !(0.0..=1.0).contains(&p) {
+                return Err(SoError::InvalidInput(format!(
+                    "`p` must lie in [0, 1], got {p}"
+                )));
+            }
+            if !(0.0..=1.0).contains(&v) {
+                return Err(SoError::InvalidInput(format!(
+                    "`v` must lie in [0, 1], got {v}"
+                )));
+            }
+            return self.h_inv_unchecked(p, v);
+        }
         let p = validate_unit_prob("p", p)?;
         let v = validate_unit_prob("v", v)?;
         self.h_inv_unchecked(p, v)
@@ -1889,8 +2002,8 @@ impl VineCopula {
                 let mut h_ab = Vec::with_capacity(n);
                 let mut h_ba = Vec::with_capacity(n);
                 for (&x, &y) in ua.iter().zip(ub.iter()) {
-                    h_ab.push(cop.h_func_unchecked(x, y)?);
-                    h_ba.push(cop.h_func_unchecked(y, x)?);
+                    h_ab.push(cop.h_func_unchecked(x, y)?.clamp(U_EPS, 1.0 - U_EPS));
+                    h_ba.push(cop.h_func_unchecked(y, x)?.clamp(U_EPS, 1.0 - U_EPS));
                 }
                 let mut union = BTreeSet::new();
                 union.insert(a);
@@ -2031,8 +2144,8 @@ impl VineCopula {
                     let mut h_ab = Vec::with_capacity(n);
                     let mut h_ba = Vec::with_capacity(n);
                     for (&x, &y) in va.iter().zip(vb.iter()) {
-                        h_ab.push(cop.h_func_unchecked(x, y)?);
-                        h_ba.push(cop.h_func_unchecked(y, x)?);
+                        h_ab.push(cop.h_func_unchecked(x, y)?.clamp(U_EPS, 1.0 - U_EPS));
+                        h_ba.push(cop.h_func_unchecked(y, x)?.clamp(U_EPS, 1.0 - U_EPS));
                     }
                     let mut union = cond.clone();
                     union.insert(*a);
@@ -2137,8 +2250,8 @@ impl VineCopula {
                 };
                 let cop = self.pair_copulas[i][k].unwrap_or(BivariateCopula::Independence);
                 total_ll += cop.log_pdf_unchecked(z1, z2)?;
-                v_direct[i - 1][k] = cop.h_func_unchecked(z1, z2)?;
-                v_indirect[i - 1][k] = cop.h_func_unchecked(z2, z1)?;
+                v_direct[i - 1][k] = cop.h_func_unchecked(z1, z2)?.clamp(U_EPS, 1.0 - U_EPS);
+                v_indirect[i - 1][k] = cop.h_func_unchecked(z2, z1)?.clamp(U_EPS, 1.0 - U_EPS);
             }
         }
         Ok(total_ll)
@@ -2218,8 +2331,10 @@ impl VineCopula {
                             v_indirect[i][col_m]
                         };
                         let cop = self.pair_copulas[i][k].unwrap_or(BivariateCopula::Independence);
-                        v_direct[i - 1][k] = cop.h_func_unchecked(z1, z2)?;
-                        v_indirect[i - 1][k] = cop.h_func_unchecked(z2, z1)?;
+                        v_direct[i - 1][k] =
+                            cop.h_func_unchecked(z1, z2)?.clamp(U_EPS, 1.0 - U_EPS);
+                        v_indirect[i - 1][k] =
+                            cop.h_func_unchecked(z2, z1)?.clamp(U_EPS, 1.0 - U_EPS);
                     }
                 }
             }

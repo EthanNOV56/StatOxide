@@ -327,13 +327,24 @@ pub fn manova(y_mat: MatRef<'_, f64>, groups: &[usize]) -> SoResult<ManovaResult
     let m_df = 0.5 * ((pf - qf).abs() - 1.0);
     let n_df = 0.5 * (ef - pf - 1.0);
 
-    let eval_f_pval = |f_val: f64, df1: f64, df2: f64| -> SoResult<f64> {
-        if df1 > 0.0 && df2 > 0.0 && f_val.is_finite() {
+    let eval_f_pval = |f_val: f64, df1: f64, df2: f64, test_name: &str| -> SoResult<f64> {
+        if df1 <= 0.0 || df2 <= 0.0 || !df1.is_finite() || !df2.is_finite() {
+            return Err(SoError::InsufficientObservations {
+                context: format!(
+                    "manova {test_name} F-approximation requires positive degrees of freedom (got df1 = {df1:.2}, df2 = {df2:.2})"
+                ),
+                required: n_groups + p + 1,
+                actual: n,
+            });
+        }
+        if f_val.is_finite() {
             Ok(FisherF::new(df1, df2)?.sf(f_val.max(0.0)))
         } else if f_val.is_infinite() && f_val > 0.0 {
             Ok(0.0)
         } else {
-            Ok(f64::NAN)
+            Err(SoError::NumericalInstability(format!(
+                "manova {test_name} produced non-finite F-statistic"
+            )))
         }
     };
 
@@ -346,7 +357,7 @@ pub fn manova(y_mat: MatRef<'_, f64>, groups: &[usize]) -> SoResult<ManovaResult
     } else {
         f64::INFINITY
     };
-    let pillai_p = eval_f_pval(pillai_f, pillai_df1, pillai_df2)?;
+    let pillai_p = eval_f_pval(pillai_f, pillai_df1, pillai_df2, "Pillai")?;
 
     // 2. Wilks' Lambda (Rao's F approximation)
     let wilks_val: f64 = eigenvalues[..s_rank]
@@ -367,7 +378,7 @@ pub fn manova(y_mat: MatRef<'_, f64>, groups: &[usize]) -> SoResult<ManovaResult
     } else {
         f64::INFINITY
     };
-    let wilks_p = eval_f_pval(wilks_f, wilks_df1, wilks_df2)?;
+    let wilks_p = eval_f_pval(wilks_f, wilks_df1, wilks_df2, "Wilks")?;
 
     // 3. Hotelling-Lawley Trace (R stats:::HL)
     let hl_val: f64 = eigenvalues[..s_rank].iter().sum();
@@ -376,9 +387,15 @@ pub fn manova(y_mat: MatRef<'_, f64>, groups: &[usize]) -> SoResult<ManovaResult
     let hl_f = if hl_df2 > 0.0 {
         (hl_df2 * hl_val) / (sf * hl_df1)
     } else {
-        f64::NAN
+        return Err(SoError::InsufficientObservations {
+            context: format!(
+                "manova Hotelling-Lawley F-approximation requires positive denominator df (got df2 = {hl_df2:.2}; need N - g >= p + 1 when min(p, g - 1) >= 2)"
+            ),
+            required: n_groups + p + 1,
+            actual: n,
+        });
     };
-    let hl_p = eval_f_pval(hl_f, hl_df1, hl_df2)?;
+    let hl_p = eval_f_pval(hl_f, hl_df1, hl_df2, "Hotelling-Lawley")?;
 
     // 4. Roy's Largest Root (upper-bound F-test matching R summary.manova)
     let roy_val = eigenvalues.first().copied().unwrap_or(0.0);
@@ -388,9 +405,15 @@ pub fn manova(y_mat: MatRef<'_, f64>, groups: &[usize]) -> SoResult<ManovaResult
     let roy_f = if roy_df2 > 0.0 {
         roy_val * (roy_df2 / roy_df1)
     } else {
-        f64::NAN
+        return Err(SoError::InsufficientObservations {
+            context: format!(
+                "manova Roy F-approximation requires positive denominator df (got df2 = {roy_df2:.2})"
+            ),
+            required: n_groups + p + 1,
+            actual: n,
+        });
     };
-    let roy_p = eval_f_pval(roy_f, roy_df1, roy_df2)?;
+    let roy_p = eval_f_pval(roy_f, roy_df1, roy_df2, "Roy")?;
 
     Ok(ManovaResult {
         n_obs: n,
@@ -2151,13 +2174,15 @@ pub fn graphical_lasso(
     }
 
     let p = sample_cov.nrows();
+    let mut max_diag = 0.0_f64;
     for i in 0..p {
-        if sample_cov[(i, i)] <= 0.0 {
+        let di = sample_cov[(i, i)];
+        if di <= 0.0 {
             return Err(SoError::InvalidInput(format!(
-                "graphical_lasso: diagonal entry ({i}, {i}) must be strictly positive, got {}",
-                sample_cov[(i, i)]
+                "graphical_lasso: diagonal entry ({i}, {i}) must be strictly positive, got {di}"
             )));
         }
+        max_diag = max_diag.max(di);
     }
 
     if p == 1 {
@@ -2174,9 +2199,18 @@ pub fn graphical_lasso(
         });
     }
 
+    // Power-of-two covariance equilibration: S_tilde = S / s, alpha_tilde = alpha / s
+    // keeps max_i S_tilde_{ii} in [1, 2) with 0-ULP mantissa loss so thresholds and
+    // precision reconstruction are strictly scale-equivariant across [1e-150, 1e150].
+    let scale = crate::utils::exact_pow2_scale(max_diag);
+    let s_tilde = Mat::from_fn(p, p, |i, j| sample_cov[(i, j)] / scale);
+    let alpha_tilde = alpha / scale;
+
     if alpha == 0.0 {
-        let chol = CholeskySolver::factor(sample_cov)?;
-        let prec = chol.inverse();
+        let chol = CholeskySolver::factor(s_tilde.as_ref())?;
+        let prec_tilde = chol.inverse();
+        let mut prec = Mat::from_fn(p, p, |i, j| prec_tilde[(i, j)] / scale);
+        symmetrize(&mut prec);
         return Ok(GraphicalLassoResult {
             covariance: sample_cov.to_owned(),
             precision: prec,
@@ -2187,17 +2221,16 @@ pub fn graphical_lasso(
         });
     }
 
-    // Initialize W = diag(S) + off-diagonal shrunk by soft-thresholding for guaranteed SPD start
-    let mut w = Mat::from_fn(p, p, |i, j| {
+    // Initialize W_tilde = diag(S_tilde) + soft-thresholded off-diagonals for SPD start
+    let mut w_tilde = Mat::from_fn(p, p, |i, j| {
         if i == j {
-            sample_cov[(i, i)]
+            s_tilde[(i, i)]
         } else {
-            soft_thresh(sample_cov[(i, j)], alpha)
+            soft_thresh(s_tilde[(i, j)], alpha_tilde)
         }
     });
-    // Ensure W is strictly SPD before first sweep
-    if CholeskySolver::factor(w.as_ref()).is_err() {
-        w = Mat::from_fn(p, p, |i, j| if i == j { sample_cov[(i, i)] } else { 0.0 });
+    if CholeskySolver::factor(w_tilde.as_ref()).is_err() {
+        w_tilde = Mat::from_fn(p, p, |i, j| if i == j { s_tilde[(i, i)] } else { 0.0 });
     }
 
     let pm1 = p - 1;
@@ -2210,7 +2243,7 @@ pub fn graphical_lasso(
     let mut off_count = 0usize;
     for j in 0..p {
         for i in (j + 1)..p {
-            off_scale += sample_cov[(i, j)].abs();
+            off_scale += s_tilde[(i, j)].abs();
             off_count += 1;
         }
     }
@@ -2243,26 +2276,26 @@ pub fn graphical_lasso(
                 let mut acc = 0.0_f64;
                 for (l, &idx_l) in others.iter().enumerate() {
                     if beta[l] != 0.0 {
-                        acc += w[(idx_k, idx_l)] * beta[l];
+                        acc += w_tilde[(idx_k, idx_l)] * beta[l];
                     }
                 }
                 w11_beta[k] = acc;
             }
 
-            // Inner coordinate descent on 0.5 * beta^T W11 beta - s12^T beta + alpha * ||beta||_1
+            // Inner coordinate descent on 0.5 * beta^T W11 beta - s12^T beta + alpha_tilde * ||beta||_1
             for _ in 0..500 {
                 let mut inner_max = 0.0_f64;
                 for (k, &idx_k) in others.iter().enumerate() {
-                    let diag_k = w[(idx_k, idx_k)];
+                    let diag_k = w_tilde[(idx_k, idx_k)];
                     let old_bk = beta[k];
-                    let r_k = sample_cov[(idx_k, j)] - (w11_beta[k] - diag_k * old_bk);
-                    let new_bk = soft_thresh(r_k, alpha) / diag_k;
+                    let r_k = s_tilde[(idx_k, j)] - (w11_beta[k] - diag_k * old_bk);
+                    let new_bk = soft_thresh(r_k, alpha_tilde) / diag_k;
                     let delta = new_bk - old_bk;
                     if delta != 0.0 {
                         beta[k] = new_bk;
                         inner_max = inner_max.max(delta.abs());
                         for (l, &idx_l) in others.iter().enumerate() {
-                            w11_beta[l] += w[(idx_l, idx_k)] * delta;
+                            w11_beta[l] += w_tilde[(idx_l, idx_k)] * delta;
                         }
                     }
                 }
@@ -2271,15 +2304,15 @@ pub fn graphical_lasso(
                 }
             }
 
-            // Update column & row j of W: w12 = W11 * beta
+            // Update column & row j of W_tilde: w12 = W11 * beta
             for (k, &idx_k) in others.iter().enumerate() {
                 let new_val = w11_beta[k];
-                let diff = (new_val - w[(idx_k, j)]).abs();
+                let diff = (new_val - w_tilde[(idx_k, j)]).abs();
                 if diff > max_w_diff {
                     max_w_diff = diff;
                 }
-                w[(idx_k, j)] = new_val;
-                w[(j, idx_k)] = new_val;
+                w_tilde[(idx_k, j)] = new_val;
+                w_tilde[(j, idx_k)] = new_val;
             }
         }
 
@@ -2289,8 +2322,8 @@ pub fn graphical_lasso(
         }
     }
 
-    // Reconstruct sparse precision matrix Theta directly from converged (W, betas)
-    let mut precision = Mat::<f64>::zeros(p, p);
+    // Reconstruct sparse precision matrix Theta_tilde in O(1) scaled units
+    let mut prec_tilde = Mat::<f64>::zeros(p, p);
     for (j, beta) in betas.iter().enumerate() {
         others.clear();
         for i in 0..p {
@@ -2300,38 +2333,42 @@ pub fn graphical_lasso(
         }
         let mut dot_wb = 0.0_f64;
         for (k, &idx_k) in others.iter().enumerate() {
-            dot_wb += w[(idx_k, j)] * beta[k];
+            dot_wb += w_tilde[(idx_k, j)] * beta[k];
         }
-        let denom = (w[(j, j)] - dot_wb).max(1e-12);
+        let denom = (w_tilde[(j, j)] - dot_wb).max(1e-12);
         let theta_jj = 1.0 / denom;
-        precision[(j, j)] = theta_jj;
+        prec_tilde[(j, j)] = theta_jj;
         for (k, &idx_k) in others.iter().enumerate() {
-            precision[(idx_k, j)] = -theta_jj * beta[k];
+            prec_tilde[(idx_k, j)] = -theta_jj * beta[k];
         }
     }
-    symmetrize(&mut precision);
-    // Clean exact near-zero symmetrization noise on zero entries
+    symmetrize(&mut prec_tilde);
+    // Clean exact near-zero symmetrization noise in dimensionless O(1) units
     for j in 0..p {
         for i in (j + 1)..p {
-            if precision[(i, j)].abs() < 1e-12 {
-                precision[(i, j)] = 0.0;
-                precision[(j, i)] = 0.0;
+            if prec_tilde[(i, j)].abs() < 1e-12 {
+                prec_tilde[(i, j)] = 0.0;
+                prec_tilde[(j, i)] = 0.0;
             }
         }
     }
 
-    // Exact duality gap: tr(S Theta) + alpha * sum_{i != j} |Theta_{ij}| - p
+    // Exact scale-invariant duality gap: tr(S_tilde Theta_tilde) + alpha_tilde * ||Theta_tilde||_{1,off} - p
     let mut tr_st = 0.0_f64;
     let mut l1_off = 0.0_f64;
     for j in 0..p {
         for i in 0..p {
-            tr_st += sample_cov[(i, j)] * precision[(i, j)];
+            tr_st += s_tilde[(i, j)] * prec_tilde[(i, j)];
             if i != j {
-                l1_off += precision[(i, j)].abs();
+                l1_off += prec_tilde[(i, j)].abs();
             }
         }
     }
-    let dual_gap = (tr_st + alpha * l1_off - (p as f64)).abs();
+    let dual_gap = (tr_st + alpha_tilde * l1_off - (p as f64)).abs();
+
+    // Unscale W = scale * W_tilde and Theta = Theta_tilde / scale
+    let w = Mat::from_fn(p, p, |i, j| w_tilde[(i, j)] * scale);
+    let precision = Mat::from_fn(p, p, |i, j| prec_tilde[(i, j)] / scale);
 
     Ok(GraphicalLassoResult {
         covariance: w,

@@ -28,11 +28,12 @@ use so_linalg::{
 use so_special::{NeumaierSum, norm_isf};
 
 use crate::utils::{
-    CoefTableInput, HALF_LN_2PI, build_summary_table, has_constant_column, mat_mul, mat_mul_t,
-    mat_t_vec_mul, mat_vec_mul, quad_form, resolve_col_names, serde_mat, serde_opt_mat,
-    std_errors_from_vcov, symmetrize, t_inference, validate_xy, wald_linear_test,
+    CoefTableInput, HALF_LN_2PI, build_summary_table, exact_pow2_scale, factor_equilibrated_qr_mat,
+    has_constant_column, mat_mul, mat_mul_t, mat_t_vec_mul, mat_vec_mul, quad_form,
+    resolve_col_names, serde_mat, serde_opt_mat, std_errors_from_vcov, symmetrize, t_inference,
+    validate_xy, wald_linear_test,
 };
-use crate::vcov::{VcovRequest, compute_sandwich_vcov};
+use crate::vcov::{ClusterSpec, VcovRequest, compute_sandwich_vcov};
 
 /// Point predictions paired with $(1 - \alpha)$ mean confidence intervals and
 /// new-observation prediction intervals, returned by [`LinearFit::predict_with_intervals`].
@@ -163,18 +164,85 @@ impl LinearFit {
             scores_storage.as_ref()
         };
 
-        let mut req_eff = req.clone();
-        if req_eff.hat_diag.is_none() {
-            req_eff.hat_diag = Some(&self.hat_diag);
-        }
-        if req_eff.sigma2.is_none() {
-            req_eff.sigma2 = Some(self.sigma * self.sigma);
-        }
-        if req_eff.df_resid <= 0.0 {
-            req_eff.df_resid = self.df_resid;
-        }
+        let has_zero_weight = self.weights.as_ref().is_some_and(|w| w.contains(&0.0));
+        let slice_active = has_zero_weight && !matches!(req.kind, VcovKind::HAC { .. });
 
-        let vcov = compute_sandwich_vcov(self.xtx_pinv.as_ref(), scores_ref, &req_eff)?;
+        let vcov = if slice_active {
+            let weights = self.weights.as_deref().unwrap_or(&[]);
+            let active: Vec<usize> = weights
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &wi)| (wi > 0.0).then_some(i))
+                .collect();
+            let n_act = active.len();
+            let active_scores = Mat::from_fn(n_act, p, |r, j| scores_ref[(active[r], j)]);
+            let hat_src = req.hat_diag.unwrap_or(&self.hat_diag);
+            let active_hat: Vec<f64> = active.iter().map(|&i| hat_src[i]).collect();
+            let active_weights: Option<Vec<f64>> = req
+                .weights
+                .map(|rw| active.iter().map(|&i| rw[i]).collect());
+            let mut active_c1: Vec<usize> = Vec::new();
+            let mut active_cm: Vec<Vec<usize>> = Vec::new();
+            let mut active_tids: Vec<usize> = Vec::new();
+            let mut active_dk_lags: Option<usize> = None;
+            let cluster_tag = match &req.cluster {
+                Some(ClusterSpec::OneWay(c)) => {
+                    active_c1 = active.iter().map(|&i| c[i]).collect();
+                    1u8
+                }
+                Some(ClusterSpec::MultiWay(ways)) => {
+                    active_cm = ways
+                        .iter()
+                        .map(|w| active.iter().map(|&i| w[i]).collect())
+                        .collect();
+                    2u8
+                }
+                Some(ClusterSpec::DriscollKraay { time_ids, lags }) => {
+                    active_tids = active.iter().map(|&i| time_ids[i]).collect();
+                    active_dk_lags = *lags;
+                    3u8
+                }
+                None => 0u8,
+            };
+            let active_cm_refs: Vec<&[usize]> = active_cm.iter().map(Vec::as_slice).collect();
+            let mut req_act = VcovRequest {
+                kind: req.kind,
+                cluster: match cluster_tag {
+                    1 => Some(ClusterSpec::OneWay(&active_c1)),
+                    2 => Some(ClusterSpec::MultiWay(active_cm_refs)),
+                    3 => Some(ClusterSpec::DriscollKraay {
+                        time_ids: &active_tids,
+                        lags: active_dk_lags,
+                    }),
+                    _ => None,
+                },
+                hat_diag: Some(&active_hat),
+                weights: active_weights.as_deref(),
+                df_resid: if req.df_resid <= 0.0 {
+                    self.df_resid
+                } else {
+                    req.df_resid
+                },
+                sigma2: req.sigma2.or(Some(self.sigma * self.sigma)),
+                clip_psd: req.clip_psd,
+            };
+            if req_act.df_resid <= 0.0 {
+                req_act.df_resid = self.df_resid;
+            }
+            compute_sandwich_vcov(self.xtx_pinv.as_ref(), active_scores.as_ref(), &req_act)?
+        } else {
+            let mut req_eff = req.clone();
+            if req_eff.hat_diag.is_none() {
+                req_eff.hat_diag = Some(&self.hat_diag);
+            }
+            if req_eff.sigma2.is_none() {
+                req_eff.sigma2 = Some(self.sigma * self.sigma);
+            }
+            if req_eff.df_resid <= 0.0 {
+                req_eff.df_resid = self.df_resid;
+            }
+            compute_sandwich_vcov(self.xtx_pinv.as_ref(), scores_ref, &req_eff)?
+        };
         let std_errors = std_errors_from_vcov(vcov.as_ref());
         let (t_values, p_values, conf_int) =
             t_inference(&self.coefficients, &std_errors, self.df_resid, self.alpha)?;
@@ -1232,6 +1300,18 @@ fn assemble_linear_fit(comp: LinearFitComponents<'_>) -> SoResult<LinearFit> {
             )
         };
 
+    let n_eff = comp
+        .weights
+        .as_ref()
+        .map_or(n, |w| w.iter().filter(|&&wi| wi > 0.0).count());
+    if n_eff <= rank {
+        return Err(SoError::InsufficientObservations {
+            context: "linear regression residual degrees of freedom".to_owned(),
+            required: rank + 1,
+            actual: n_eff,
+        });
+    }
+
     let resid_eff_storage = if comp.is_unweighted {
         None
     } else {
@@ -1252,8 +1332,12 @@ fn assemble_linear_fit(comp: LinearFitComponents<'_>) -> SoResult<LinearFit> {
         ));
     }
 
-    let has_intercept = has_constant_column(comp.x_orig);
-    let nf = n as f64;
+    let has_intercept = if let Some(w) = &comp.weights {
+        crate::utils::has_constant_column_active(comp.x_orig, w)
+    } else {
+        has_constant_column(comp.x_orig)
+    };
+    let nf = n_eff as f64;
     let rf = rank as f64;
     let df_resid = nf - rf;
     let df_model = if has_intercept {
@@ -1301,7 +1385,7 @@ fn assemble_linear_fit(comp: LinearFitComponents<'_>) -> SoResult<LinearFit> {
         0.0
     };
     let adj_r_squared = if has_intercept {
-        if df_resid > 0.0 && n > 1 {
+        if df_resid > 0.0 && n_eff > 1 {
             1.0 - (1.0 - r_squared) * ((nf - 1.0) / df_resid)
         } else {
             r_squared
@@ -1332,11 +1416,21 @@ fn assemble_linear_fit(comp: LinearFitComponents<'_>) -> SoResult<LinearFit> {
     let (t_values, p_values, conf_int) = t_inference(&coefficients, &std_errors, df_resid, alpha)?;
 
     // Influence diagnostics: Cook's distance, externally studentized residuals, DFFITS.
+    let mut hat_diag = hat_diag;
     let mut cooks_distance = Vec::with_capacity(n);
     let mut studentized_residuals = Vec::with_capacity(n);
     let mut dffits = Vec::with_capacity(n);
 
-    for (&ei, &hi) in resid_eff.iter().zip(hat_diag.iter()) {
+    for i in 0..n {
+        if comp.weights.as_ref().is_some_and(|w| w[i] == 0.0) {
+            hat_diag[i] = 0.0;
+            cooks_distance.push(0.0);
+            studentized_residuals.push(0.0);
+            dffits.push(0.0);
+            continue;
+        }
+        let ei = resid_eff[i];
+        let hi = hat_diag[i];
         let om_h = 1.0 - hi;
         if om_h <= 1e-12 || sigma2 <= 0.0 {
             cooks_distance.push(0.0);
@@ -2531,17 +2625,39 @@ pub(crate) fn solve_ols_local_parts(
     } else {
         #[cfg(test)]
         bump_solver_count(|c| c.qr_fallbacks += 1);
-        let qr = ColPivQrSolver::factor(x, None)?;
-        if qr.rank() < p {
+        let (qr, scales, is_zero, _x_eq) = factor_equilibrated_qr_mat(x, m)?;
+        if qr.rank() < p || is_zero.iter().any(|&z| z) {
             return Err(SoError::SingularMatrix(format!(
                 "OlsModel::estimate requires a full-column-rank design matrix (rank {} < {p} columns)",
                 qr.rank()
             )));
         }
-        let coefficients = col_to_vec(qr.solve_ls(col_ref_from_slice(y_work))?.as_ref());
+        let coeffs_eq = col_to_vec(qr.solve_ls(col_ref_from_slice(y_work))?.as_ref());
+        let mut coefficients = Vec::with_capacity(p);
+        for (&b, &s) in coeffs_eq.iter().zip(scales.iter()) {
+            let unscaled = b / s;
+            if !unscaled.is_finite() || (b != 0.0 && unscaled == 0.0) {
+                return Err(SoError::NumericalInstability(
+                    "OlsModel::estimate: unscaled coefficient overflowed or underflowed binary64"
+                        .to_owned(),
+                ));
+            }
+            coefficients.push(unscaled);
+        }
         let mut e_j = vec![0.0_f64; p];
         e_j[column_index] = 1.0;
-        let proj = qr.solve_x_xtx_inv_contrast(&e_j)?;
+        let s_col = scales[column_index];
+        let mut proj = qr.solve_x_xtx_inv_contrast(&e_j)?;
+        for slot in &mut proj {
+            let orig = *slot;
+            *slot = orig / s_col;
+            if !slot.is_finite() || (orig != 0.0 && *slot == 0.0) {
+                return Err(SoError::NumericalInstability(
+                    "OlsModel::estimate: projection vector overflowed or underflowed binary64"
+                        .to_owned(),
+                ));
+            }
+        }
         let mut h_entries = Vec::with_capacity(gen_col_indices.len());
         let mut h_diag_entries = if need_h_diag {
             Vec::with_capacity(gen_col_indices.len())
@@ -2551,13 +2667,26 @@ pub(crate) fn solve_ols_local_parts(
         for &k in gen_col_indices {
             let mut e_k = vec![0.0_f64; p];
             e_k[k] = 1.0;
-            let h_k = qr.solve_xtx_inv_bilinear(&e_k, &e_j)?;
+            let h_k_eq = qr.solve_xtx_inv_bilinear(&e_k, &e_j)?;
+            let h_k = (h_k_eq / scales[k]) / s_col;
+            if !h_k.is_finite() || (h_k_eq != 0.0 && h_k == 0.0) {
+                return Err(SoError::NumericalInstability(format!(
+                    "OlsModel::estimate: inverse Gram entry ({k}, {column_index}) overflowed or underflowed binary64"
+                )));
+            }
             h_entries.push((k, h_k));
             if need_h_diag {
                 let h_kk = if k == column_index {
                     h_k
                 } else {
-                    qr.solve_xtx_inv_bilinear(&e_k, &e_k)?
+                    let h_kk_eq = qr.solve_xtx_inv_bilinear(&e_k, &e_k)?;
+                    let val = (h_kk_eq / scales[k]) / scales[k];
+                    if !val.is_finite() || (h_kk_eq != 0.0 && val == 0.0) {
+                        return Err(SoError::NumericalInstability(format!(
+                            "OlsModel::estimate: inverse Gram diagonal ({k}, {k}) overflowed or underflowed binary64"
+                        )));
+                    }
+                    val
                 };
                 h_diag_entries.push((k, h_kk));
             }
@@ -3291,6 +3420,68 @@ pub struct GlsarFit {
     pub converged: bool,
 }
 
+/// Exact Schur–Cohn / reverse Levinson–Durbin causal stationarity check for AR($p$)
+/// polynomial $1 - \sum_{k=1}^p \rho_k z^k$, requiring all reflection coefficients $|\kappa_m| < 0.999$.
+fn is_stationary_ar(rho: &[f64]) -> bool {
+    let p = rho.len();
+    if p == 0 || !rho.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    let mut a = rho.to_vec();
+    for m in (1..=p).rev() {
+        let kappa = a[m - 1];
+        if !kappa.is_finite() || kappa.abs() >= 0.999 {
+            return false;
+        }
+        if m > 1 {
+            let denom = 1.0 - kappa * kappa;
+            let mut prev = vec![0.0_f64; m - 1];
+            for k in 0..(m - 1) {
+                prev[k] = (a[k] + kappa * a[m - 2 - k]) / denom;
+            }
+            a = prev;
+        }
+    }
+    true
+}
+
+/// Burg's maximum-entropy AR($p$) estimator guaranteed to produce causally stationary
+/// reflection coefficients $|\kappa_m| \le 0.999 < 1$ for every order $p \ge 1$.
+fn burg_stationary_ar(resid: &[f64], order: usize) -> Vec<f64> {
+    let n = resid.len();
+    let mut ef = resid.to_vec();
+    let mut eb = resid.to_vec();
+    let mut a = Vec::with_capacity(order);
+
+    for m in 1..=order {
+        let mut num = 0.0_f64;
+        let mut den = 0.0_f64;
+        for t in m..n {
+            num += ef[t] * eb[t - 1];
+            den += ef[t] * ef[t] + eb[t - 1] * eb[t - 1];
+        }
+        let kappa = if den > 0.0 && den.is_finite() {
+            (2.0 * num / den).clamp(-0.999, 0.999)
+        } else {
+            0.0
+        };
+        let mut a_new = vec![0.0_f64; m];
+        for k in 0..(m - 1) {
+            a_new[k] = a[k] - kappa * a[m - 2 - k];
+        }
+        a_new[m - 1] = kappa;
+        a = a_new;
+
+        for t in (m..n).rev() {
+            let ef_prev = ef[t];
+            let eb_prev = eb[t - 1];
+            ef[t] = ef_prev - kappa * eb_prev;
+            eb[t] = eb_prev - kappa * ef_prev;
+        }
+    }
+    a
+}
+
 /// Generalized Least Squares with AR($p$) errors via iterated Prais–Winsten ($p = 1$) or
 /// Cochrane–Orcutt ($p \ge 2$).
 #[derive(Debug, Clone, Copy, Default)]
@@ -3342,14 +3533,27 @@ impl GlsarModel {
         for iter in 0..max_iter {
             iterations = iter + 1;
 
-            // Estimate AR(rho_order) on current residuals via ColPivQR.
+            // Estimate AR(rho_order) on current residuals via equilibrated QR, falling back to
+            // Burg's strictly stationary AR(p) estimator whenever raw lag OLS leaves the causal
+            // stationary region (|kappa_m| >= 0.999).
             let m = n - rho_order;
             let lag_x = Mat::from_fn(m, rho_order, |t, k| resid[t + rho_order - 1 - k]);
             let lag_y = &resid[rho_order..];
-            let ar_qr = ColPivQrSolver::factor(lag_x.as_ref(), None)?;
-            let mut rho_new = col_to_vec(ar_qr.solve_ls(col_ref_from_slice(lag_y))?.as_ref());
+            let (ar_qr, ar_scales, ar_zero, _) = factor_equilibrated_qr_mat(lag_x.as_ref(), m)?;
+            let mut rho_new = if ar_qr.rank() == rho_order && !ar_zero.iter().any(|&z| z) {
+                let raw_eq = col_to_vec(ar_qr.solve_ls(col_ref_from_slice(lag_y))?.as_ref());
+                raw_eq
+                    .into_iter()
+                    .zip(ar_scales.iter())
+                    .map(|(v, &s)| v / s)
+                    .collect::<Vec<f64>>()
+            } else {
+                burg_stationary_ar(&resid, rho_order)
+            };
             if rho_order == 1 {
                 rho_new[0] = rho_new[0].clamp(-0.999, 0.999);
+            } else if !is_stationary_ar(&rho_new) {
+                rho_new = burg_stationary_ar(&resid, rho_order);
             }
 
             let diff = rho_new
@@ -3520,24 +3724,15 @@ impl RestrictedLsModel {
         validate_finite_mat("r_mat", r_mat)?;
         validate_finite_slice("q_vec", q_vec)?;
 
-        let (rank, beta_ols, bread) =
-            if let Some((coeffs, xtx_inv, _)) = try_equilibrated_cholesky_ls(x, y, false) {
-                (p, coeffs, xtx_inv)
-            } else {
-                let qr = ColPivQrSolver::factor(x, None)?;
-                let rank = qr.rank();
-                let df_check = (n as f64) - (rank as f64);
-                if df_check <= 0.0 {
-                    return Err(SoError::InsufficientObservations {
-                        context: "RestrictedLsModel::fit unrestricted baseline".to_owned(),
-                        required: rank + 1,
-                        actual: n,
-                    });
-                }
-                let beta = col_to_vec(qr.solve_ls(col_ref_from_slice(y))?.as_ref());
-                let bread = qr.xtx_pinv()?;
-                (rank, beta, bread)
-            };
+        // Column-equilibrate X by exact powers of two and transform constraints R_tilde = R D_X^{-1},
+        // then row-equilibrate R_tilde so X_eq, R_eq, and M_eq = R_eq B_eq R_eq^T stay O(1).
+        let (qr_x, x_scales, x_zero, x_eq) = factor_equilibrated_qr_mat(x, n)?;
+        let rank = qr_x.rank();
+        if rank < p || x_zero.iter().any(|&z| z) {
+            return Err(SoError::SingularMatrix(format!(
+                "RestrictedLsModel::fit requires full-column-rank X (rank {rank} < {p})"
+            )));
+        }
         let df_unres = (n as f64) - (rank as f64);
         if df_unres <= 0.0 {
             return Err(SoError::InsufficientObservations {
@@ -3547,38 +3742,81 @@ impl RestrictedLsModel {
             });
         }
 
-        // M = R B R^T (m x m SPD).
-        let rb = mat_mul(r_mat, bread.as_ref());
-        let mut m_mat = mat_mul_t(rb.as_ref(), r_mat);
-        symmetrize(&mut m_mat);
-        let chol_m = CholeskySolver::factor(m_mat.as_ref())?;
+        let mut r_row_scales = Vec::with_capacity(m);
+        let mut r_eq = Mat::<f64>::zeros(m, p);
+        let mut q_eq = Vec::with_capacity(m);
+        for k in 0..m {
+            let mut row_max = 0.0_f64;
+            for j in 0..p {
+                let v = (r_mat[(k, j)] / x_scales[j]).abs();
+                row_max = row_max.max(v);
+            }
+            if row_max == 0.0 || !row_max.is_finite() {
+                return Err(SoError::SingularMatrix(format!(
+                    "RestrictedLsModel::fit: constraint row {k} is identically zero"
+                )));
+            }
+            let rs = exact_pow2_scale(row_max);
+            r_row_scales.push(rs);
+            for j in 0..p {
+                r_eq[(k, j)] = (r_mat[(k, j)] / x_scales[j]) / rs;
+            }
+            q_eq.push(q_vec[k] / rs);
+        }
+        let r_eq_t = Mat::from_fn(p, m, |j, k| r_eq[(k, j)]);
+        let qr_r = ColPivQrSolver::factor(r_eq_t.as_ref(), Some((p.max(m) as f64) * f64::EPSILON))?;
+        if qr_r.rank() < m {
+            return Err(SoError::SingularMatrix(format!(
+                "RestrictedLsModel::fit: constraint matrix R is rank-deficient (rank {} < {m})",
+                qr_r.rank()
+            )));
+        }
 
-        let r_beta = mat_vec_mul(r_mat, &beta_ols);
-        let gap: Vec<f64> = r_beta
+        let beta_ols_eq = col_to_vec(qr_x.solve_ls(col_ref_from_slice(y))?.as_ref());
+        let bread_eq = qr_x.xtx_pinv()?;
+
+        // M_eq = R_eq B_eq R_eq^T (m x m SPD).
+        let rb_eq = mat_mul(r_eq.as_ref(), bread_eq.as_ref());
+        let mut m_eq = mat_mul_t(rb_eq.as_ref(), r_eq.as_ref());
+        symmetrize(&mut m_eq);
+        let chol_m = CholeskySolver::factor(m_eq.as_ref())?;
+
+        let r_beta_eq = mat_vec_mul(r_eq.as_ref(), &beta_ols_eq);
+        let gap_eq: Vec<f64> = r_beta_eq
             .iter()
-            .zip(q_vec.iter())
+            .zip(q_eq.iter())
             .map(|(&a, &b)| a - b)
             .collect();
-        let lambda = col_to_vec(chol_m.solve(col_ref_from_slice(&gap))?.as_ref());
+        let lambda_eq = col_to_vec(chol_m.solve(col_ref_from_slice(&gap_eq))?.as_ref());
 
-        // beta_R = beta_OLS - B R^T lambda = beta_OLS - (R B)^T lambda.
-        let mut coefficients = beta_ols.clone();
-        for (j, coef) in coefficients.iter_mut().enumerate() {
+        // beta_R_eq = beta_OLS_eq - (R_eq B_eq)^T lambda_eq.
+        let mut beta_r_eq = beta_ols_eq.clone();
+        for (j, coef) in beta_r_eq.iter_mut().enumerate() {
             let mut adj = 0.0_f64;
-            for (k, &lk) in lambda.iter().enumerate() {
-                adj += rb[(k, j)] * lk;
+            for (k, &lk) in lambda_eq.iter().enumerate() {
+                adj += rb_eq[(k, j)] * lk;
             }
             *coef -= adj;
         }
+        let coefficients: Vec<f64> = beta_r_eq
+            .iter()
+            .zip(x_scales.iter())
+            .map(|(&b, &s)| b / s)
+            .collect();
+        let lagrange_multipliers: Vec<f64> = lambda_eq
+            .iter()
+            .zip(r_row_scales.iter())
+            .map(|(&l, &rs)| l / rs)
+            .collect();
 
-        let fitted_u = mat_vec_mul(x, &beta_ols);
+        let fitted_u = mat_vec_mul(x_eq.as_ref(), &beta_ols_eq);
         let rss_u: f64 = y
             .iter()
             .zip(fitted_u.iter())
             .map(|(&yi, &fi)| (yi - fi).powi(2))
             .sum();
 
-        let fitted = mat_vec_mul(x, &coefficients);
+        let fitted = mat_vec_mul(x_eq.as_ref(), &beta_r_eq);
         let residuals: Vec<f64> = y
             .iter()
             .zip(fitted.iter())
@@ -3590,20 +3828,21 @@ impl RestrictedLsModel {
         let sigma2 = rss / df_resid;
         let sigma = sigma2.sqrt();
 
-        // Exact restricted covariance: sigma2 * (B - (R B)^T M^{-1} (R B)).
-        let m_inv_rb = chol_m.solve_mat(rb.as_ref())?;
+        // Exact restricted covariance in equilibrated coordinates, then unscaled via D_X^{-1} V_eq D_X^{-1}.
+        let m_inv_rb = chol_m.solve_mat(rb_eq.as_ref())?;
         let mut vcov = Mat::<f64>::zeros(p, p);
         for i in 0..p {
             for j in i..p {
                 let mut proj = 0.0_f64;
                 for k in 0..m {
-                    proj += rb[(k, i)] * m_inv_rb[(k, j)];
+                    proj += rb_eq[(k, i)] * m_inv_rb[(k, j)];
                 }
-                let val = sigma2 * (bread[(i, j)] - proj);
+                let val = (sigma2 * (bread_eq[(i, j)] - proj)) / (x_scales[i] * x_scales[j]);
                 vcov[(i, j)] = val;
                 vcov[(j, i)] = val;
             }
         }
+        symmetrize(&mut vcov);
 
         let std_errors = std_errors_from_vcov(vcov.as_ref());
         let (t_values, p_values, conf_int) =
@@ -3631,7 +3870,7 @@ impl RestrictedLsModel {
 
         Ok(RestrictedLsFit {
             coefficients,
-            lagrange_multipliers: lambda,
+            lagrange_multipliers,
             vcov,
             std_errors,
             t_values,

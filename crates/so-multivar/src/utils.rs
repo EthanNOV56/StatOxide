@@ -4,8 +4,8 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use so_core::{SoError, SoResult};
 use so_linalg::{
-    CholeskySolver, LuSolver, Mat, MatRef, SvdSolver, SymEigSolver, mat_from_row_major,
-    mat_to_row_major, validate_finite_mat,
+    CholeskySolver, ColPivQrSolver, LuSolver, Mat, MatRef, SvdSolver, SymEigSolver,
+    mat_from_row_major, mat_to_row_major, validate_finite_mat,
 };
 use so_special::NeumaierSum;
 
@@ -364,6 +364,109 @@ pub(crate) fn orthonormal_basis(a: MatRef<'_, f64>) -> Mat<f64> {
         }
     }
     q
+}
+
+/// Exact power-of-two scale $2^{\lfloor \log_2 v \rfloor}$ for finite $v > 0$
+/// (0-ULP mantissa preservation across IEEE-754 normals and subnormals).
+#[inline]
+pub(crate) fn exact_pow2_scale(v: f64) -> f64 {
+    debug_assert!(v.is_finite() && v > 0.0);
+    if v >= f64::MIN_POSITIVE {
+        f64::from_bits(v.to_bits() & 0x7ff0_0000_0000_0000)
+    } else {
+        let bits = v.to_bits();
+        let highest_bit = 63 - bits.leading_zeros();
+        f64::from_bits(1_u64 << highest_bit)
+    }
+}
+
+/// Column-equilibrated rank-revealing QR factorization returning the numerical rank of `a`.
+pub(crate) fn equilibrated_col_rank(a: MatRef<'_, f64>) -> SoResult<usize> {
+    let m = a.nrows();
+    let p = a.ncols();
+    let mut scales = vec![1.0_f64; p];
+    let mut is_zero = vec![false; p];
+    for j in 0..p {
+        let mut max_abs = 0.0_f64;
+        for i in 0..m {
+            max_abs = max_abs.max(a[(i, j)].abs());
+        }
+        if max_abs == 0.0 || !max_abs.is_finite() {
+            is_zero[j] = true;
+        } else {
+            scales[j] = exact_pow2_scale(max_abs);
+        }
+    }
+    let a_eq = Mat::from_fn(m, p, |i, j| {
+        if is_zero[j] {
+            0.0
+        } else {
+            a[(i, j)] / scales[j]
+        }
+    });
+    let rel_tol = (m.max(p) as f64) * f64::EPSILON;
+    let qr = ColPivQrSolver::factor(a_eq.as_ref(), Some(rel_tol))?;
+    Ok(qr.rank())
+}
+
+/// Strictly invert a symmetric positive-definite matrix using diagonal equilibration,
+/// Cholesky factorization, and an explicit eigenvalue condition guard (zero LU/SVD fallback).
+pub(crate) fn invert_symmetric_spd(a: MatRef<'_, f64>, context: &str) -> SoResult<Mat<f64>> {
+    if a.nrows() != a.ncols() || a.nrows() == 0 {
+        return Err(SoError::InvalidInput(format!(
+            "{context}: requires a non-empty square matrix"
+        )));
+    }
+    validate_finite_mat(context, a)?;
+    let d = a.nrows();
+    let sym = Mat::from_fn(d, d, |i, j| 0.5 * (a[(i, j)] + a[(j, i)]));
+    let mut diag_inv_sqrt = Vec::with_capacity(d);
+    for j in 0..d {
+        let dj = sym[(j, j)];
+        if !dj.is_finite() || dj <= 0.0 {
+            return Err(SoError::SingularMatrix(format!(
+                "{context}: matrix is not positive definite (diagonal[{j}] = {dj:.3e})"
+            )));
+        }
+        diag_inv_sqrt.push(1.0 / dj.sqrt());
+    }
+    let corr = Mat::from_fn(d, d, |i, j| {
+        if i == j {
+            1.0
+        } else {
+            sym[(i, j)] * diag_inv_sqrt[i] * diag_inv_sqrt[j]
+        }
+    });
+    if !corr.as_ref().is_all_finite() {
+        return Err(SoError::SingularMatrix(format!(
+            "{context}: diagonal equilibration overflowed finite precision"
+        )));
+    }
+    let chol = CholeskySolver::factor(corr.as_ref()).map_err(|_| {
+        SoError::SingularMatrix(format!(
+            "{context}: Fisher information matrix is rank-deficient or indefinite"
+        ))
+    })?;
+    let eig = SymEigSolver::factor(corr.as_ref())?;
+    let evs = eig.eigenvalues();
+    let lmin = evs[0];
+    let lmax = evs[d - 1];
+    if !lmin.is_finite() || !lmax.is_finite() || lmax <= 0.0 || lmin <= (d as f64) * 1e-12 * lmax {
+        return Err(SoError::SingularMatrix(format!(
+            "{context}: Fisher information matrix is rank-deficient (min/max equilibrated eig = {lmin:.3e} / {lmax:.3e})"
+        )));
+    }
+    let corr_inv = chol.inverse();
+    let mut inv = Mat::from_fn(d, d, |i, j| {
+        (diag_inv_sqrt[i] * corr_inv[(i, j)]) * diag_inv_sqrt[j]
+    });
+    symmetrize(&mut inv);
+    if !inv.as_ref().is_all_finite() {
+        return Err(SoError::NumericalInstability(format!(
+            "{context}: inverted covariance overflowed finite precision"
+        )));
+    }
+    Ok(inv)
 }
 
 /// Invert a symmetric matrix using Cholesky when SPD, falling back to LU or SVD pseudoinverse.

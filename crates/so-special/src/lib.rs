@@ -46,7 +46,9 @@ pub use gamma::{
     beta, digamma, gammainc, gammaincc, gammainccinv, gammaincinv, lbeta, lgamma, lgamma_sign,
     ln_binomial, ln_factorial, polygamma, tgamma, trigamma,
 };
-pub use noncentral::{hyp1f1, hyp2f1, ncf_cdf, nchisq_cdf, nchisq_sf, nct_cdf};
+pub use noncentral::{
+    hyp1f1, hyp2f1, ncf_cdf, ncf_log_pdf, ncf_sf, nchisq_cdf, nchisq_sf, nct_cdf,
+};
 pub use numerics::{
     NeumaierSum, boxcox, boxcox1p, expit, gauss_hermite_nodes_weights,
     gauss_legendre_nodes_weights, log1mexp, logaddexp, logit, logsubexp, logsumexp, quad_adaptive,

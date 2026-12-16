@@ -447,6 +447,11 @@ impl BetaRegModel {
     ) -> SoResult<BetaRegFit> {
         config.validate()?;
         let (n, p) = validate_xy("BetaRegModel::fit", x, y)?;
+        if crate::utils::factor_equilibrated_qr_mat(x, n)?.0.rank() < p {
+            return Err(SoError::SingularMatrix(
+                "BetaRegModel::fit: design matrix is rank-deficient".to_owned(),
+            ));
+        }
         if n <= p + 1 {
             return Err(SoError::InsufficientObservations {
                 context: "BetaRegModel::fit".to_owned(),
@@ -546,6 +551,13 @@ impl BetaRegModel {
         }
         if grad_inf <= config.tol * (n as f64).sqrt().max(1.0) {
             converged = true;
+        }
+        if !converged {
+            return Err(SoError::ConvergenceFailure {
+                algorithm: "BetaReg MLE".to_owned(),
+                iterations,
+                detail: format!("BetaReg MLE failed to converge (grad_inf = {grad_inf:.3e})"),
+            });
         }
 
         let vcov = invert_symmetric_matrix(fisher.as_ref())?;

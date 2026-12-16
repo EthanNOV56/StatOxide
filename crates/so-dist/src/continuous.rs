@@ -14,9 +14,10 @@ use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, SoRng, validate_non_negative, validate_positive};
 use so_special::{
     bessel_i0e, bessel_i1e, bessel_ive, betainc, betaincc, betainccinv, betaincinv, digamma, erf,
-    erfc, erfcinv, erfinv, expit, gammainc, gammaincc, gammainccinv, gammaincinv, lbeta, lgamma,
-    log_ndtr, log_norm_sf, log1mexp, logaddexp, logit, logsubexp, ncf_cdf, nchisq_cdf, nchisq_sf,
-    nct_cdf, norm_cdf, norm_isf, norm_ppf, norm_sf, owens_t, quad_adaptive, softplus, tgamma,
+    erfc, erfcinv, erfcx, erfinv, expit, gammainc, gammaincc, gammainccinv, gammaincinv,
+    gauss_legendre_nodes_weights, lbeta, lgamma, log_ndtr, log_norm_sf, log1mexp, logaddexp, logit,
+    logsubexp, ncf_cdf, ncf_log_pdf, ncf_sf, nchisq_cdf, nchisq_sf, nct_cdf, norm_cdf, norm_isf,
+    norm_ppf, norm_sf, owens_t, quad_adaptive, softplus, tgamma,
 };
 
 use crate::traits::ContinuousDist;
@@ -106,6 +107,174 @@ fn raw_moments_to_skew_ekurt(m1: f64, m2: f64, m3: f64, m4: f64) -> (f64, f64) {
     let skew = mu3 / var.powf(1.5);
     let ekurt = mu4 / (var * var) - 3.0;
     (skew, ekurt)
+}
+
+/// Cancellation-free $w - (e^w - 1) = w - \operatorname{expm1}(w)$ near $w = 0$.
+#[inline]
+fn w_minus_expm1(w: f64) -> f64 {
+    if w.abs() < 1e-4 {
+        -w * w * (0.5 + w * (1.0 / 6.0 + w * (1.0 / 24.0 + w * (1.0 / 120.0 + w / 720.0))))
+    } else {
+        w - w.exp_m1()
+    }
+}
+
+/// Centered `(unit_var, skewness, excess_kurtosis)` for high-shape `LogLogistic(shape, 1.0)`
+/// via split 48-point Gauss-Legendre quadrature on $Z \sim \text{Logistic}(0, 1)$,
+/// evaluating $\operatorname{expm1}(Z / c)$ directly without $1 - 1$ raw-moment cancellation.
+fn log_logistic_centered_moments(shape: f64) -> (f64, f64, f64) {
+    let (xi, wi) = gauss_legendre_nodes_weights(48);
+    let half_span = 22.5_f64;
+    let mut z_vals = Vec::with_capacity(96);
+    let mut q_vals = Vec::with_capacity(96);
+    let mut e_vals = Vec::with_capacity(96);
+    let mut z_norm = 0.0_f64;
+    let mut e_sum = 0.0_f64;
+
+    for sign in [-1.0_f64, 1.0_f64] {
+        for (&x_node, &w_node) in xi.iter().zip(wi.iter()) {
+            let z = half_span * (x_node + sign);
+            let az = z.abs();
+            let em = (-az).exp();
+            let pdf = em / ((1.0 + em) * (1.0 + em));
+            let q = half_span * w_node * pdf;
+            let e = (z / shape).exp_m1();
+            z_vals.push(z);
+            q_vals.push(q);
+            e_vals.push(e);
+            z_norm += q;
+            e_sum += q * e;
+        }
+    }
+    let _ = z_vals;
+    let e_bar = e_sum / z_norm;
+    let mut mu2 = 0.0_f64;
+    let mut mu3 = 0.0_f64;
+    let mut mu4 = 0.0_f64;
+    for (&q, &e) in q_vals.iter().zip(e_vals.iter()) {
+        let d = e - e_bar;
+        let d2 = d * d;
+        mu2 += q * d2;
+        mu3 += q * d2 * d;
+        mu4 += q * d2 * d2;
+    }
+    mu2 /= z_norm;
+    mu3 /= z_norm;
+    mu4 /= z_norm;
+    (mu2, mu3 / mu2.powf(1.5), mu4 / (mu2 * mu2) - 3.0)
+}
+
+/// Centered `(unit_var, skewness, excess_kurtosis)` for $Y = G^{1/p}$ where
+/// $G \sim \text{Gamma}(\alpha, 1)$ (covers both `Weibull` at $\alpha = 1$ and
+/// `GeneralizedGamma` at $\alpha = d / p$) using shifted log-gamma coordinates
+/// $w = \ln(G / \alpha)$ so $\operatorname{expm1}(w / p)$ avoids raw-moment cancellation.
+fn generalized_gamma_centered_moments(alpha: f64, p: f64) -> (f64, f64, f64) {
+    let rhs = 52.0 / alpha;
+    let mut w_lo = -(rhs + (2.0 * rhs).sqrt() + 1.0);
+    let mut w_hi = (rhs + (2.0 * rhs).sqrt()).ln_1p() + 0.5;
+    for _ in 0..5 {
+        let fl = -w_minus_expm1(w_lo) - rhs;
+        let dfl = w_lo.exp_m1();
+        if dfl.abs() > 1e-300 {
+            w_lo -= fl / dfl;
+        }
+        let fr = -w_minus_expm1(w_hi) - rhs;
+        let dfr = w_hi.exp_m1();
+        if dfr.abs() > 1e-300 {
+            w_hi -= fr / dfr;
+        }
+    }
+
+    let w_mid = (-6.0 / alpha.sqrt()).max(0.25 * w_lo);
+    let segs = [(w_lo, w_mid), (w_mid, 0.0), (0.0, w_hi)];
+
+    let (xi, wi) = gauss_legendre_nodes_weights(48);
+    let mut q_vals = Vec::with_capacity(144);
+    let mut e_vals = Vec::with_capacity(144);
+    let mut z_norm = 0.0_f64;
+    let mut e_sum = 0.0_f64;
+
+    for &(seg_a, seg_b) in &segs {
+        let half = 0.5 * (seg_b - seg_a);
+        let center = 0.5 * (seg_a + seg_b);
+        for (&x_node, &w_node) in xi.iter().zip(wi.iter()) {
+            let w = center + half * x_node;
+            let expo = alpha * w_minus_expm1(w);
+            let q = if expo < -745.0 {
+                0.0
+            } else {
+                half * w_node * expo.exp()
+            };
+            let e = (w / p).exp_m1();
+            q_vals.push(q);
+            e_vals.push(e);
+            z_norm += q;
+            e_sum += q * e;
+        }
+    }
+
+    let e_bar = e_sum / z_norm;
+    let mut mu2 = 0.0_f64;
+    let mut mu3 = 0.0_f64;
+    let mut mu4 = 0.0_f64;
+    for (&q, &e) in q_vals.iter().zip(e_vals.iter()) {
+        let d = e - e_bar;
+        let d2 = d * d;
+        mu2 += q * d2;
+        mu3 += q * d2 * d;
+        mu4 += q * d2 * d2;
+    }
+    mu2 /= z_norm;
+    mu3 /= z_norm;
+    mu4 /= z_norm;
+    let scale2 = (2.0 * alpha.ln() / p).exp();
+    (scale2 * mu2, mu3 / mu2.powf(1.5), mu4 / (mu2 * mu2) - 3.0)
+}
+
+/// Cancellation-free positive difference $\operatorname{erfcx}(u) - \operatorname{erfcx}(v)$
+/// for $0 \le u < v$ with exact gap $du = v - u > 0$.
+fn erfcx_diff_pos(u: f64, v: f64, du: f64) -> f64 {
+    const INV_SQRT_PI: f64 = 0.564_189_583_547_756_3;
+    if du <= 0.0 {
+        return 0.0;
+    }
+    if u > 25.0 && du < 0.1 * u {
+        let iu = 1.0 / u;
+        let iv = 1.0 / v;
+        let mut sum = 1.0_f64;
+        let mut coeff = 1.0_f64;
+        for m in 1..=7u32 {
+            coeff *= -0.5 * f64::from(2 * m - 1);
+            let mut pow_sum = 0.0_f64;
+            let mut iu_p = 1.0_f64;
+            let deg = 2 * m;
+            let mut iv_p = iv.powi(deg as i32);
+            for _ in 0..=deg {
+                pow_sum += iu_p * iv_p;
+                iu_p *= iu;
+                iv_p *= v;
+            }
+            let term = coeff * pow_sum;
+            sum += term;
+            if term.abs() <= f64::EPSILON * sum.abs() {
+                break;
+            }
+        }
+        return (INV_SQRT_PI * du * iu * iv * sum).max(0.0);
+    }
+    if u <= 25.0 && du < 1e-3 {
+        let (xi, wi) = gauss_legendre_nodes_weights(4);
+        let mid = u + 0.5 * du;
+        let half = 0.5 * du;
+        let two_inv_sqrt_pi = 2.0 * INV_SQRT_PI;
+        let mut acc = 0.0_f64;
+        for (&x_node, &w_node) in xi.iter().zip(wi.iter()) {
+            let t = mid + half * x_node;
+            acc += w_node * (two_inv_sqrt_pi - 2.0 * t * erfcx(t));
+        }
+        return (half * acc).max(0.0);
+    }
+    (erfcx(u) - erfcx(v)).max(0.0)
 }
 
 /// Safeguarded bracketed Newton-bisection solver for $F(x) = p$ with $F$ increasing.
@@ -1043,6 +1212,95 @@ impl TruncatedNormal {
         };
         (a, b, log_z, alpha, beta)
     }
+
+    /// Midpoint-shifted 16-point Gauss-Legendre central moments `(mean_z, var_z, skew, ekurt)`
+    /// Cancellation-free shifted 32-point Gauss–Legendre quadrature for standardized moments
+    /// on narrow or far-tail finite intervals `[a, b]`, eliminating endpoint subtraction
+    /// cancellation even where $\Phi(a) = 0$ in binary64.
+    fn narrow_tail_moments(&self) -> Option<(f64, f64, f64, f64)> {
+        let (a, b) = self.std_bounds();
+        if !(a.is_finite() && b.is_finite()) {
+            return None;
+        }
+        let width = b - a;
+        let mid = 0.5 * (a + b);
+        let far_tail = a >= 6.0 || b <= -6.0;
+        if !far_tail && width * (1.0 + mid.abs()) >= 0.75 {
+            return None;
+        }
+
+        // Shift coordinates to the maximum-density point t0 in [a, b] so the log-weight
+        // -0.5 * (t^2 - t0^2) <= 0 everywhere (max weight = 1.0, zero overflow/underflow).
+        // On far tails (|t0| >= 6), split at 40 / |t0| so 32-pt GL resolves the exponential
+        // boundary layer to full binary64 precision even for wide intervals [20, 1000].
+        let (t0, sign, lo_s, hi_s) = if a >= 6.0 {
+            (a, 1.0_f64, 0.0_f64, width)
+        } else if b <= -6.0 {
+            // Mirror [-b, -a] -> positive tail, then negate mean and skewness at the end.
+            (-b, -1.0_f64, 0.0_f64, width)
+        } else {
+            (mid, 1.0_f64, -0.5 * width, 0.5 * width)
+        };
+
+        let mut segs: [(f64, f64); 2] = [(lo_s, hi_s), (0.0, 0.0)];
+        let mut n_segs = 1usize;
+        if far_tail {
+            let cut = (40.0 / t0.abs()).min(hi_s);
+            if cut < hi_s {
+                segs[0] = (0.0, cut);
+                segs[1] = (cut, hi_s);
+                n_segs = 2;
+            }
+        }
+
+        let (xi, wi) = gauss_legendre_nodes_weights(32);
+        let mut s_vals = Vec::with_capacity(32 * n_segs);
+        let mut q_vals = Vec::with_capacity(32 * n_segs);
+        let mut z_norm = 0.0_f64;
+        let mut s_sum = 0.0_f64;
+
+        for &(seg_a, seg_b) in &segs[..n_segs] {
+            let half = 0.5 * (seg_b - seg_a);
+            let center = 0.5 * (seg_a + seg_b);
+            for i in 0..32 {
+                let s = center + half * xi[i];
+                let expo = -t0 * s - 0.5 * s * s;
+                let q = if expo < -745.0 {
+                    0.0
+                } else {
+                    half * wi[i] * expo.exp()
+                };
+                s_vals.push(s);
+                q_vals.push(q);
+                z_norm += q;
+                s_sum += q * s;
+            }
+        }
+        if !(z_norm > 0.0 && z_norm.is_finite()) {
+            return None;
+        }
+        let s_bar = s_sum / z_norm;
+        let mut mu2 = 0.0_f64;
+        let mut mu3 = 0.0_f64;
+        let mut mu4 = 0.0_f64;
+        for (&s, &q) in s_vals.iter().zip(q_vals.iter()) {
+            let d = s - s_bar;
+            let d2 = d * d;
+            mu2 += q * d2;
+            mu3 += q * d2 * d;
+            mu4 += q * d2 * d2;
+        }
+        mu2 /= z_norm;
+        mu3 /= z_norm;
+        mu4 /= z_norm;
+        if !(mu2 > 0.0 && mu2.is_finite()) {
+            return None;
+        }
+        let mean_z = sign * (t0 + s_bar);
+        let skew = sign * (mu3 / mu2.powf(1.5));
+        let ekurt = mu4 / (mu2 * mu2) - 3.0;
+        Some((mean_z, mu2, skew, ekurt))
+    }
 }
 
 impl ContinuousDist for TruncatedNormal {
@@ -1260,11 +1518,17 @@ impl ContinuousDist for TruncatedNormal {
     }
 
     fn mean(&self) -> Option<f64> {
+        if let Some((mean_z, _, _, _)) = self.narrow_tail_moments() {
+            return Some(self.mu + self.sigma * mean_z);
+        }
         let (_, _, _, alpha, beta) = self.boundary_ratios();
         Some(self.mu + self.sigma * (alpha - beta))
     }
 
     fn variance(&self) -> Option<f64> {
+        if let Some((_, var_z, _, _)) = self.narrow_tail_moments() {
+            return Some(self.sigma * (self.sigma * var_z));
+        }
         let (a, b, _, alpha, beta) = self.boundary_ratios();
         let a_term = if a.is_finite() { a * alpha } else { 0.0 };
         let b_term = if b.is_finite() { b * beta } else { 0.0 };
@@ -1274,6 +1538,9 @@ impl ContinuousDist for TruncatedNormal {
     }
 
     fn skewness(&self) -> Option<f64> {
+        if let Some((_, _, skew, _)) = self.narrow_tail_moments() {
+            return Some(skew);
+        }
         let (a, b, _, alpha, beta) = self.boundary_ratios();
         let a_p = |p: i32| {
             if a.is_finite() {
@@ -1291,6 +1558,9 @@ impl ContinuousDist for TruncatedNormal {
     }
 
     fn excess_kurtosis(&self) -> Option<f64> {
+        if let Some((_, _, _, ekurt)) = self.narrow_tail_moments() {
+            return Some(ekurt);
+        }
         let (a, b, _, alpha, beta) = self.boundary_ratios();
         let a_p = |p: i32| {
             if a.is_finite() {
@@ -3294,140 +3564,11 @@ impl NoncentralF {
     pub const fn nc(&self) -> f64 {
         self.nc
     }
-
-    /// Saddlepoint-centered strictly positive Poisson-Beta upper-tail series for `sf(x)`.
-    fn sf_upper_series(&self, y: f64) -> f64 {
-        let a = 0.5 * self.df1;
-        let b = 0.5 * self.df2;
-        let m = 0.5 * self.nc;
-        let lin = a - m * y;
-        let quad_c = m * y * (a + b - 1.0).max(0.0);
-        let k_star = 0.5 * (-lin + (lin * lin + 4.0 * quad_c).sqrt());
-        let k0 = k_star.floor().max(0.0) as u64;
-        let ln_w = |k: u64| -> f64 {
-            let kf = k as f64;
-            kf * m.ln() - m - lgamma(kf + 1.0)
-        };
-        let mut total = ln_w(k0).exp() * betaincc(a + (k0 as f64), b, y);
-
-        let mut k = k0;
-        let mut prev = total;
-        while k > 0 {
-            k -= 1;
-            let term = ln_w(k).exp() * betaincc(a + (k as f64), b, y);
-            total += term;
-            if term <= f64::EPSILON * total && term <= prev && (k0 - k) >= 2 {
-                break;
-            }
-            prev = term;
-        }
-
-        let mut prev = total;
-        for step in 1..100_000u64 {
-            let kf = (k0 + step) as f64;
-            let w = ln_w(k0 + step).exp();
-            if w == 0.0 {
-                break;
-            }
-            let term = w * betaincc(a + kf, b, y);
-            total += term;
-            if term <= f64::EPSILON * total && term <= prev && step >= 2 {
-                break;
-            }
-            prev = term;
-        }
-
-        total.clamp(0.0, 1.0)
-    }
 }
 
 impl ContinuousDist for NoncentralF {
     fn log_pdf(&self, x: f64) -> f64 {
-        if x.is_nan() {
-            return f64::NAN;
-        }
-        let a = 0.5 * self.df1;
-        let b = 0.5 * self.df2;
-        if x < 0.0 || x.is_infinite() {
-            return f64::NEG_INFINITY;
-        }
-        if self.nc == 0.0 {
-            return FisherF {
-                df1: self.df1,
-                df2: self.df2,
-            }
-            .log_pdf(x);
-        }
-        if x == 0.0 {
-            return if a < 1.0 {
-                f64::INFINITY
-            } else if a == 1.0 {
-                (self.df1 / self.df2).ln() - 0.5 * self.nc - lbeta(a, b)
-            } else {
-                f64::NEG_INFINITY
-            };
-        }
-
-        let m = 0.5 * self.nc;
-        let (y, ln_y, ln_om_y) = if x >= self.df2 / self.df1 {
-            let ratio = (self.df2 / self.df1) / x;
-            let l1p = ratio.ln_1p();
-            (
-                1.0 / (1.0 + ratio),
-                -l1p,
-                self.df2.ln() - self.df1.ln() - x.ln() - l1p,
-            )
-        } else {
-            let r = (self.df1 / self.df2) * x;
-            let l1p = r.ln_1p();
-            (
-                r / (1.0 + r),
-                self.df1.ln() - self.df2.ln() + x.ln() - l1p,
-                -l1p,
-            )
-        };
-        let ln_m = m.ln();
-
-        // Mode j* solving (j+1)(a+j) = m*y*(a+b+j)
-        let lin = a - m * y;
-        let j_star = (0.5 * (-lin + (lin * lin + 4.0 * m * y * (a + b)).sqrt()))
-            .floor()
-            .max(0.0) as u64;
-        let ln_term = |j: u64| -> f64 {
-            let jf = j as f64;
-            (self.df1 / self.df2).ln()
-                + (jf * ln_m - m - lgamma(jf + 1.0))
-                + (a + jf - 1.0) * ln_y
-                + (b + 1.0) * ln_om_y
-                - lbeta(a + jf, b)
-        };
-
-        let peak = ln_term(j_star);
-        if !peak.is_finite() {
-            return f64::NEG_INFINITY;
-        }
-        let mut sum = 1.0_f64;
-        let mut ratio = 1.0_f64;
-        let mut j = j_star;
-        while j > 0 {
-            let jf = j as f64;
-            j -= 1;
-            ratio *= jf * (a + jf - 1.0) / (m * y * (a + b + jf - 1.0));
-            sum += ratio;
-            if ratio <= f64::EPSILON * sum {
-                break;
-            }
-        }
-        let mut ratio = 1.0_f64;
-        for step in 0..100_000u64 {
-            let jf = (j_star + step) as f64;
-            ratio *= m * y * (a + b + jf) / ((jf + 1.0) * (a + jf));
-            sum += ratio;
-            if ratio <= f64::EPSILON * sum {
-                break;
-            }
-        }
-        peak + sum.ln()
+        ncf_log_pdf(x, self.df1, self.df2, self.nc)
     }
 
     fn cdf(&self, x: f64) -> f64 {
@@ -3435,27 +3576,7 @@ impl ContinuousDist for NoncentralF {
     }
 
     fn sf(&self, x: f64) -> f64 {
-        if x.is_nan() {
-            return f64::NAN;
-        }
-        if x <= 0.0 {
-            return 1.0;
-        }
-        if x.is_infinite() {
-            return 0.0;
-        }
-        let a = 0.5 * self.df1;
-        let b = 0.5 * self.df2;
-        let y = (self.df1 * x) / (self.df1 * x + self.df2);
-        if self.nc == 0.0 {
-            return betaincc(a, b, y);
-        }
-        let m = 0.5 * self.nc;
-        if y <= (a + m) / (a + b + m) {
-            (1.0 - ncf_cdf(x, self.df1, self.df2, self.nc)).clamp(0.0, 1.0)
-        } else {
-            self.sf_upper_series(y)
-        }
+        ncf_sf(x, self.df1, self.df2, self.nc)
     }
 
     fn ppf(&self, p: f64) -> f64 {
@@ -3531,11 +3652,9 @@ impl ContinuousDist for NoncentralF {
             let k1 = d1 + nc;
             let k2 = 2.0 * (d1 + 2.0 * nc);
             let k3 = 8.0 * (d1 + 3.0 * nc);
-            let r = d2 / d1;
-            let m1 = r * k1 / (d2 - 2.0);
-            let m2 = r * r * (k2 + k1 * k1) / ((d2 - 2.0) * (d2 - 4.0));
-            let m3 = r.powi(3) * (k3 + 3.0 * k2 * k1 + k1.powi(3))
-                / ((d2 - 2.0) * (d2 - 4.0) * (d2 - 6.0));
+            let m1 = k1 / (d2 - 2.0);
+            let m2 = (k2 + k1 * k1) / ((d2 - 2.0) * (d2 - 4.0));
+            let m3 = (k3 + 3.0 * k2 * k1 + k1.powi(3)) / ((d2 - 2.0) * (d2 - 4.0) * (d2 - 6.0));
             let var = (m2 - m1 * m1).max(0.0);
             let mu3 = m3 - 3.0 * m1 * m2 + 2.0 * m1.powi(3);
             Some(mu3 / var.powf(1.5))
@@ -3553,16 +3672,14 @@ impl ContinuousDist for NoncentralF {
             let k2 = 2.0 * (d1 + 2.0 * nc);
             let k3 = 8.0 * (d1 + 3.0 * nc);
             let k4 = 48.0 * (d1 + 4.0 * nc);
-            let r = d2 / d1;
             let d22 = d2 - 2.0;
             let d24 = d2 - 4.0;
             let d26 = d2 - 6.0;
             let d28 = d2 - 8.0;
-            let m1 = r * k1 / d22;
-            let m2 = r * r * (k2 + k1 * k1) / (d22 * d24);
-            let m3 = r.powi(3) * (k3 + 3.0 * k2 * k1 + k1.powi(3)) / (d22 * d24 * d26);
-            let m4 = r.powi(4)
-                * (k4 + 4.0 * k3 * k1 + 3.0 * k2 * k2 + 6.0 * k2 * k1 * k1 + k1.powi(4))
+            let m1 = k1 / d22;
+            let m2 = (k2 + k1 * k1) / (d22 * d24);
+            let m3 = (k3 + 3.0 * k2 * k1 + k1.powi(3)) / (d22 * d24 * d26);
+            let m4 = (k4 + 4.0 * k3 * k1 + 3.0 * k2 * k2 + 6.0 * k2 * k1 * k1 + k1.powi(4))
                 / (d22 * d24 * d26 * d28);
             Some(raw_moments_to_skew_ekurt(m1, m2, m3, m4).1)
         } else {
@@ -4725,12 +4842,19 @@ impl ContinuousDist for Weibull {
     }
 
     fn variance(&self) -> Option<f64> {
+        if self.shape > 50.0 {
+            let (unit_var, _, _) = generalized_gamma_centered_moments(1.0, self.shape);
+            return Some(self.scale * (self.scale * unit_var));
+        }
         let g1 = lgamma(1.0 + 1.0 / self.shape).exp();
         let g2 = lgamma(1.0 + 2.0 / self.shape).exp();
-        Some(self.scale * self.scale * (g2 - g1 * g1).max(0.0))
+        Some(self.scale * (self.scale * (g2 - g1 * g1).max(0.0)))
     }
 
     fn skewness(&self) -> Option<f64> {
+        if self.shape > 50.0 {
+            return Some(generalized_gamma_centered_moments(1.0, self.shape).1);
+        }
         let g1 = lgamma(1.0 + 1.0 / self.shape).exp();
         let g2 = lgamma(1.0 + 2.0 / self.shape).exp();
         let g3 = lgamma(1.0 + 3.0 / self.shape).exp();
@@ -4739,6 +4863,9 @@ impl ContinuousDist for Weibull {
     }
 
     fn excess_kurtosis(&self) -> Option<f64> {
+        if self.shape > 50.0 {
+            return Some(generalized_gamma_centered_moments(1.0, self.shape).2);
+        }
         let g1 = lgamma(1.0 + 1.0 / self.shape).exp();
         let g2 = lgamma(1.0 + 2.0 / self.shape).exp();
         let g3 = lgamma(1.0 + 3.0 / self.shape).exp();
@@ -4792,9 +4919,9 @@ impl LogLogistic {
     }
 
     #[inline]
-    fn raw_moment(&self, r: f64) -> f64 {
+    fn unit_raw_moment(&self, r: f64) -> f64 {
         let t = r * PI / self.shape;
-        self.scale.powf(r) * (t / t.sin())
+        t / t.sin()
     }
 }
 
@@ -4899,7 +5026,7 @@ impl ContinuousDist for LogLogistic {
 
     fn mean(&self) -> Option<f64> {
         if self.shape > 1.0 {
-            Some(self.raw_moment(1.0))
+            Some(self.scale * self.unit_raw_moment(1.0))
         } else {
             None
         }
@@ -4907,9 +5034,13 @@ impl ContinuousDist for LogLogistic {
 
     fn variance(&self) -> Option<f64> {
         if self.shape > 2.0 {
-            let m1 = self.raw_moment(1.0);
-            let m2 = self.raw_moment(2.0);
-            Some((m2 - m1 * m1).max(0.0))
+            if self.shape > 50.0 {
+                let (unit_var, _, _) = log_logistic_centered_moments(self.shape);
+                return Some(self.scale * (self.scale * unit_var));
+            }
+            let m1 = self.unit_raw_moment(1.0);
+            let m2 = self.unit_raw_moment(2.0);
+            Some(self.scale * (self.scale * (m2 - m1 * m1).max(0.0)))
         } else {
             None
         }
@@ -4917,9 +5048,12 @@ impl ContinuousDist for LogLogistic {
 
     fn skewness(&self) -> Option<f64> {
         if self.shape > 3.0 {
-            let m1 = self.raw_moment(1.0);
-            let m2 = self.raw_moment(2.0);
-            let m3 = self.raw_moment(3.0);
+            if self.shape > 50.0 {
+                return Some(log_logistic_centered_moments(self.shape).1);
+            }
+            let m1 = self.unit_raw_moment(1.0);
+            let m2 = self.unit_raw_moment(2.0);
+            let m3 = self.unit_raw_moment(3.0);
             let var = (m2 - m1 * m1).max(0.0);
             Some((m3 - 3.0 * m1 * m2 + 2.0 * m1.powi(3)) / var.powf(1.5))
         } else {
@@ -4929,10 +5063,13 @@ impl ContinuousDist for LogLogistic {
 
     fn excess_kurtosis(&self) -> Option<f64> {
         if self.shape > 4.0 {
-            let m1 = self.raw_moment(1.0);
-            let m2 = self.raw_moment(2.0);
-            let m3 = self.raw_moment(3.0);
-            let m4 = self.raw_moment(4.0);
+            if self.shape > 50.0 {
+                return Some(log_logistic_centered_moments(self.shape).2);
+            }
+            let m1 = self.unit_raw_moment(1.0);
+            let m2 = self.unit_raw_moment(2.0);
+            let m3 = self.unit_raw_moment(3.0);
+            let m4 = self.unit_raw_moment(4.0);
             Some(raw_moments_to_skew_ekurt(m1, m2, m3, m4).1)
         } else {
             None
@@ -4985,6 +5122,49 @@ impl InverseGaussian {
     pub const fn lambda(&self) -> f64 {
         self.lambda
     }
+
+    /// Cancellation-free `(log_cdf, log_sf)` pair using $e^{2\lambda/\mu}\Phi(b) = \frac{1}{2} e^{-a^2/2}\operatorname{erfcx}(-b/\sqrt{2})$.
+    fn log_cdf_sf_pair(&self, x: f64) -> (f64, f64) {
+        let s = self.lambda.sqrt() / x.sqrt();
+        let ratio = x / self.mu;
+        let a = s * (ratio - 1.0);
+        let b = -s * (ratio + 1.0);
+        if a > 0.0 {
+            let half_a2 = 0.5 * a * a;
+            if !half_a2.is_finite() {
+                return (0.0, f64::NEG_INFINITY);
+            }
+            let u = a * FRAC_1_SQRT_2;
+            let v = -b * FRAC_1_SQRT_2;
+            let du = SQRT_2 * s;
+            let diff = erfcx_diff_pos(u, v, du);
+            let log_sf = if diff > 0.0 {
+                (-half_a2 + (0.5 * diff).ln()).min(0.0)
+            } else {
+                f64::NEG_INFINITY
+            };
+            (log1mexp(log_sf), log_sf)
+        } else {
+            let half_a2 = 0.5 * a * a;
+            let ln_t2 = if half_a2.is_finite() {
+                let ex = erfcx(-b * FRAC_1_SQRT_2);
+                if ex > 0.0 {
+                    -half_a2 + (0.5 * ex).ln()
+                } else {
+                    f64::NEG_INFINITY
+                }
+            } else {
+                f64::NEG_INFINITY
+            };
+            let log_cdf = logaddexp(log_ndtr(a), ln_t2).min(0.0);
+            let log_sf = if log_cdf < -LN_2 {
+                log1mexp(log_cdf)
+            } else {
+                logsubexp(log_norm_sf(a), ln_t2).min(0.0)
+            };
+            (log_cdf, log_sf)
+        }
+    }
 }
 
 impl ContinuousDist for InverseGaussian {
@@ -5009,17 +5189,7 @@ impl ContinuousDist for InverseGaussian {
         if x.is_infinite() {
             return 1.0;
         }
-        let s = (self.lambda / x).sqrt();
-        let a = s * (x / self.mu - 1.0);
-        let b = -s * (x / self.mu + 1.0);
-        let c = 2.0 * self.lambda / self.mu;
-        if a <= 0.0 {
-            logaddexp(log_ndtr(a), c + log_ndtr(b))
-                .exp()
-                .clamp(0.0, 1.0)
-        } else {
-            (1.0 - self.sf(x)).clamp(0.0, 1.0)
-        }
+        self.log_cdf(x).exp().clamp(0.0, 1.0)
     }
 
     fn sf(&self, x: f64) -> f64 {
@@ -5032,18 +5202,7 @@ impl ContinuousDist for InverseGaussian {
         if x.is_infinite() {
             return 0.0;
         }
-        let s = (self.lambda / x).sqrt();
-        let a = s * (x / self.mu - 1.0);
-        let b = -s * (x / self.mu + 1.0);
-        let c = 2.0 * self.lambda / self.mu;
-        if a >= 0.0 {
-            logsubexp(log_norm_sf(a), c + log_ndtr(b))
-                .exp()
-                .clamp(0.0, 1.0)
-        } else {
-            let t2 = (c + log_ndtr(b)).exp();
-            (norm_sf(a) - t2).clamp(0.0, 1.0)
-        }
+        self.log_sf(x).exp().clamp(0.0, 1.0)
     }
 
     fn log_cdf(&self, x: f64) -> f64 {
@@ -5056,15 +5215,7 @@ impl ContinuousDist for InverseGaussian {
         if x.is_infinite() {
             return 0.0;
         }
-        let s = (self.lambda / x).sqrt();
-        let a = s * (x / self.mu - 1.0);
-        let b = -s * (x / self.mu + 1.0);
-        let c = 2.0 * self.lambda / self.mu;
-        if a <= 0.0 {
-            logaddexp(log_ndtr(a), c + log_ndtr(b)).min(0.0)
-        } else {
-            (-self.sf(x)).ln_1p()
-        }
+        self.log_cdf_sf_pair(x).0
     }
 
     fn log_sf(&self, x: f64) -> f64 {
@@ -5077,15 +5228,7 @@ impl ContinuousDist for InverseGaussian {
         if x.is_infinite() {
             return f64::NEG_INFINITY;
         }
-        let s = (self.lambda / x).sqrt();
-        let a = s * (x / self.mu - 1.0);
-        let b = -s * (x / self.mu + 1.0);
-        let c = 2.0 * self.lambda / self.mu;
-        if a >= 0.0 {
-            logsubexp(log_norm_sf(a), c + log_ndtr(b)).min(0.0)
-        } else {
-            self.sf(x).ln()
-        }
+        self.log_cdf_sf_pair(x).1
     }
 
     fn ppf(&self, p: f64) -> f64 {
@@ -5525,12 +5668,21 @@ impl ContinuousDist for GeneralizedGamma {
     }
 
     fn variance(&self) -> Option<f64> {
+        let alpha = self.d / self.p;
+        if self.d > 50.0 && (self.p > 50.0 || alpha > 1e4) {
+            let (unit_var, _, _) = generalized_gamma_centered_moments(alpha, self.p);
+            return Some(self.scale * (self.scale * unit_var));
+        }
         let m1 = self.raw_moment_unit(1.0);
         let m2 = self.raw_moment_unit(2.0);
-        Some(self.scale * self.scale * (m2 - m1 * m1).max(0.0))
+        Some(self.scale * (self.scale * (m2 - m1 * m1).max(0.0)))
     }
 
     fn skewness(&self) -> Option<f64> {
+        let alpha = self.d / self.p;
+        if self.d > 50.0 && (self.p > 50.0 || alpha > 1e4) {
+            return Some(generalized_gamma_centered_moments(alpha, self.p).1);
+        }
         let m1 = self.raw_moment_unit(1.0);
         let m2 = self.raw_moment_unit(2.0);
         let m3 = self.raw_moment_unit(3.0);
@@ -5539,6 +5691,10 @@ impl ContinuousDist for GeneralizedGamma {
     }
 
     fn excess_kurtosis(&self) -> Option<f64> {
+        let alpha = self.d / self.p;
+        if self.d > 50.0 && (self.p > 50.0 || alpha > 1e4) {
+            return Some(generalized_gamma_centered_moments(alpha, self.p).2);
+        }
         let m1 = self.raw_moment_unit(1.0);
         let m2 = self.raw_moment_unit(2.0);
         let m3 = self.raw_moment_unit(3.0);

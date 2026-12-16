@@ -13,13 +13,13 @@ use so_core::{
 };
 use so_infer::hac_kernel_weight;
 use so_linalg::{
-    ColPivQrSolver, Mat, MatRef, SymEigSolver, col_ref_from_slice, col_to_vec, gram_xtx,
-    group_sum_rows, validate_finite_mat,
+    Mat, MatRef, SymEigSolver, col_ref_from_slice, col_to_vec, gram_xtx, group_sum_rows,
+    validate_finite_mat,
 };
 
 use crate::utils::{
-    mat_mul, mat_mul_t, mat_t_vec_mul, mat_vec_mul, quad_form, serde_mat, std_errors_from_vcov,
-    symmetrize, validate_xy,
+    exact_pow2_scale, factor_equilibrated_qr_mat, mat_mul, mat_mul_t, mat_t_vec_mul, mat_vec_mul,
+    quad_form, serde_mat, std_errors_from_vcov, symmetrize, validate_xy,
 };
 
 /// Grouping and dependence structure for cluster-robust and Driscoll–Kraay covariance estimation.
@@ -777,15 +777,28 @@ pub fn compute_cr2_vcov(
         None => vec![1.0_f64; n],
     };
 
-    // Whitened design X_tilde = W^{1/2} X and residuals e_tilde = W^{1/2} e.
-    let x_tilde = Mat::from_fn(n, p, |i, j| sqrt_w[i] * x[(i, j)]);
-    let qr = ColPivQrSolver::factor(x_tilde.as_ref(), None)?;
-    let bread = qr.xtx_pinv()?;
+    // Exclude zero-weight observations and dead all-zero-weight clusters before forming
+    // whitened design, H_gg, A_g, meat, and Bell-McCaffrey Satterthwaite degrees of freedom.
+    let active: Vec<usize> = (0..n).filter(|&i| sqrt_w[i] > 0.0).collect();
+    let n_act = active.len();
+    if n_act == 0 {
+        return Err(SoError::InsufficientObservations {
+            context: "CR2 covariance active observations".to_owned(),
+            required: 1,
+            actual: 0,
+        });
+    }
 
-    // Group row indices deterministically by cluster id.
+    // Whitened design X_tilde = W^{1/2} X and residuals e_tilde = W^{1/2} e, equilibrated by
+    // exact powers of two so H_gg, A_g, bread, meat, and Satterthwaite df are scale-invariant.
+    let x_tilde = Mat::from_fn(n_act, p, |r, j| sqrt_w[active[r]] * x[(active[r], j)]);
+    let (qr, scales, is_zero, x_eq) = factor_equilibrated_qr_mat(x_tilde.as_ref(), n_act)?;
+    let bread_eq = qr.xtx_pinv()?;
+
+    // Group active local row indices deterministically by cluster id.
     let mut group_rows: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (i, &cid) in clusters.iter().enumerate() {
-        group_rows.entry(cid).or_default().push(i);
+    for (r, &orig_i) in active.iter().enumerate() {
+        group_rows.entry(clusters[orig_i]).or_default().push(r);
     }
     let n_clusters = group_rows.len();
     if n_clusters < 2 {
@@ -796,17 +809,23 @@ pub fn compute_cr2_vcov(
         });
     }
 
-    let mut meat = Mat::<f64>::zeros(p, p);
-    // Store per-cluster A_g and X_tilde_g for exact O(G^2 p) Satterthwaite df calculation.
+    let mut meat_eq = Mat::<f64>::zeros(p, p);
+    // Store per-cluster A_g and X_eq_g for exact O(G^2 p) Satterthwaite df calculation.
     let mut cluster_a_x: Vec<(Mat<f64>, Mat<f64>)> = Vec::with_capacity(n_clusters);
 
     for rows in group_rows.values() {
         let ng = rows.len();
-        let xg = Mat::from_fn(ng, p, |r, j| x_tilde[(rows[r], j)]);
-        let eg: Vec<f64> = rows.iter().map(|&idx| sqrt_w[idx] * resid[idx]).collect();
+        let xg = Mat::from_fn(ng, p, |r, j| x_eq[(rows[r], j)]);
+        let eg: Vec<f64> = rows
+            .iter()
+            .map(|&local_r| {
+                let orig_i = active[local_r];
+                sqrt_w[orig_i] * resid[orig_i]
+            })
+            .collect();
 
-        // H_gg = X_g B X_g^T, I - H_gg symmetric PSD.
-        let xgb = mat_mul(xg.as_ref(), bread.as_ref());
+        // H_gg = X_g_eq B_eq X_g_eq^T, I - H_gg symmetric PSD (exact invariant to column scaling).
+        let xgb = mat_mul(xg.as_ref(), bread_eq.as_ref());
         let h_gg = mat_mul_t(xgb.as_ref(), xg.as_ref());
         let mut imh = Mat::from_fn(ng, ng, |r, c| {
             let eye = if r == c { 1.0 } else { 0.0 };
@@ -830,7 +849,7 @@ pub fn compute_cr2_vcov(
         let mut a_g = mat_mul_t(scaled_u.as_ref(), u);
         symmetrize(&mut a_g);
 
-        // Adjusted cluster score: s_g = X_g^T A_g e_g.
+        // Adjusted cluster score: s_g_eq = X_g_eq^T A_g e_g.
         let a_eg = mat_vec_mul(a_g.as_ref(), &eg);
         let s_g = mat_t_vec_mul(xg.as_ref(), &a_eg);
 
@@ -838,9 +857,9 @@ pub fn compute_cr2_vcov(
             let sgj = s_g[j];
             for i in j..p {
                 let prod = s_g[i] * sgj;
-                meat[(i, j)] += prod;
+                meat_eq[(i, j)] += prod;
                 if i != j {
-                    meat[(j, i)] += prod;
+                    meat_eq[(j, i)] += prod;
                 }
             }
         }
@@ -849,17 +868,26 @@ pub fn compute_cr2_vcov(
         cluster_a_x.push((a_xg, xg));
     }
 
-    let vcov = sandwich_contract(bread.as_ref(), meat.as_ref());
+    let vcov_eq = sandwich_contract(bread_eq.as_ref(), meat_eq.as_ref());
+    let mut vcov = Mat::from_fn(p, p, |i, j| {
+        if is_zero[i] || is_zero[j] {
+            0.0
+        } else {
+            vcov_eq[(i, j)] / (scales[i] * scales[j])
+        }
+    });
+    symmetrize(&mut vcov);
     let std_errors = std_errors_from_vcov(vcov.as_ref());
 
-    // Exact Bell-McCaffrey Satterthwaite degrees of freedom for each coordinate contrast e_j.
+    // Exact Bell-McCaffrey Satterthwaite degrees of freedom for each coordinate contrast e_j
+    // (homogeneous of degree 0 in c, so identical in equilibrated coordinates).
     let mut satterthwaite_df = Vec::with_capacity(p);
     for j in 0..p {
         let mut b_ej = vec![0.0_f64; p];
         for (i, slot) in b_ej.iter_mut().enumerate() {
-            *slot = bread[(i, j)];
+            *slot = bread_eq[(i, j)];
         }
-        let df_j = satterthwaite_df_for_b_contrast(&cluster_a_x, bread.as_ref(), &b_ej);
+        let df_j = satterthwaite_df_for_b_contrast(&cluster_a_x, bread_eq.as_ref(), &b_ej);
         satterthwaite_df.push(df_j);
     }
 
@@ -1053,7 +1081,7 @@ pub fn wild_cluster_bootstrap(
     }
     validate_non_empty("y", y)?;
 
-    let qr = ColPivQrSolver::factor(x, None)?;
+    let (qr, scales, is_zero, x_eq) = factor_equilibrated_qr_mat(x, n)?;
     let rank = qr.rank();
     let df_resid = (n as f64) - (rank as f64);
     if df_resid <= 0.0 {
@@ -1064,31 +1092,76 @@ pub fn wild_cluster_bootstrap(
         });
     }
 
-    let beta_hat = col_to_vec(qr.solve_ls(col_ref_from_slice(y))?.as_ref());
-    let bread = qr.xtx_pinv()?;
-
-    let u = mat_vec_mul(bread.as_ref(), contrast);
-    let c_b_c: f64 = contrast
-        .iter()
-        .zip(u.iter())
-        .map(|(&ci, &ui)| ci * ui)
-        .sum();
-    if !c_b_c.is_finite() || c_b_c <= 1e-18 {
+    // Map contrast into equilibrated coordinates: X beta = X_eq beta_eq => c^T beta = c_eq^T beta_eq
+    // where c_eq[j] = contrast[j] / scales[j], then normalize c_eq by power-of-two c_scale so all
+    // intermediate quantities remain O(1).
+    let mut c_eq = Vec::with_capacity(p);
+    for j in 0..p {
+        if is_zero[j] && contrast[j] != 0.0 {
+            return Err(SoError::SingularMatrix(
+                "wild_cluster_bootstrap: contrast loads on a zero design column".to_owned(),
+            ));
+        }
+        c_eq.push(if is_zero[j] {
+            0.0
+        } else {
+            contrast[j] / scales[j]
+        });
+    }
+    let max_c = c_eq.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    if max_c == 0.0 || !max_c.is_finite() {
         return Err(SoError::SingularMatrix(
             "wild_cluster_bootstrap: contrast lies in null space of design matrix".to_owned(),
         ));
     }
+    let c_scale = exact_pow2_scale(max_c);
+    let c_unit: Vec<f64> = c_eq.iter().map(|&v| v / c_scale).collect();
+    let null_unit = null_value / c_scale;
 
-    let estimate: f64 = contrast
+    let beta_eq = col_to_vec(qr.solve_ls(col_ref_from_slice(y))?.as_ref());
+    let bread_eq = qr.xtx_pinv()?;
+
+    let u_unit = mat_vec_mul(bread_eq.as_ref(), &c_unit);
+    let c_b_c_unit: f64 = c_unit
         .iter()
-        .zip(beta_hat.iter())
+        .zip(u_unit.iter())
+        .map(|(&ci, &ui)| ci * ui)
+        .sum();
+    let c_unit_norm2: f64 = c_unit.iter().map(|&v| v * v).sum();
+    let rel_floor = ((n.max(p) as f64) * f64::EPSILON).powi(2) * c_unit_norm2;
+    if !c_b_c_unit.is_finite() || c_b_c_unit <= rel_floor {
+        return Err(SoError::SingularMatrix(
+            "wild_cluster_bootstrap: contrast lies in null space of design matrix".to_owned(),
+        ));
+    }
+    if rank < p {
+        // Verify estimability in equilibrated coordinates: ||(I - X_eq^+ X_eq) c_unit|| <= 1e-10 ||c_unit||.
+        let x_u = mat_vec_mul(x_eq.as_ref(), &u_unit);
+        let proj_c = mat_t_vec_mul(x_eq.as_ref(), &x_u);
+        let orth_norm2: f64 = c_unit
+            .iter()
+            .zip(proj_c.iter())
+            .map(|(&a, &b)| (a - b).powi(2))
+            .sum();
+        if orth_norm2.sqrt() > 1e-10 * c_unit_norm2.sqrt() {
+            return Err(SoError::SingularMatrix(
+                "wild_cluster_bootstrap: contrast is not estimable in rank-deficient design"
+                    .to_owned(),
+            ));
+        }
+    }
+
+    let estimate_unit: f64 = c_unit
+        .iter()
+        .zip(beta_eq.iter())
         .map(|(&ci, &bi)| ci * bi)
         .sum();
-    let gap = estimate - null_value;
+    let estimate = estimate_unit * c_scale;
+    let gap_unit = estimate_unit - null_unit;
 
-    // Observed unrestricted cluster-robust t-statistic.
-    let fitted_u = mat_vec_mul(x, &beta_hat);
-    let scores_u = Mat::from_fn(n, p, |i, j| x[(i, j)] * (y[i] - fitted_u[i]));
+    // Observed unrestricted cluster-robust t-statistic in equilibrated coordinates.
+    let fitted_u = mat_vec_mul(x_eq.as_ref(), &beta_eq);
+    let scores_u = Mat::from_fn(n, p, |i, j| x_eq[(i, j)] * (y[i] - fitted_u[i]));
     let req_cl = VcovRequest::new(
         VcovKind::Clustered {
             groups: 0,
@@ -1097,30 +1170,30 @@ pub fn wild_cluster_bootstrap(
         df_resid,
     )
     .with_cluster(ClusterSpec::OneWay(clusters));
-    let vcov_obs = compute_sandwich_vcov(bread.as_ref(), scores_u.as_ref(), &req_cl)?;
-    let var_obs = quad_form(contrast, vcov_obs.as_ref());
-    if !var_obs.is_finite() || var_obs <= 0.0 {
+    let vcov_obs_eq = compute_sandwich_vcov(bread_eq.as_ref(), scores_u.as_ref(), &req_cl)?;
+    let var_obs_unit = quad_form(&c_unit, vcov_obs_eq.as_ref());
+    if !var_obs_unit.is_finite() || var_obs_unit <= 0.0 {
         return Err(SoError::NumericalInstability(
             "wild_cluster_bootstrap: observed cluster-robust variance is non-positive".to_owned(),
         ));
     }
-    let t_observed = gap / var_obs.sqrt();
+    let t_observed = gap_unit / var_obs_unit.sqrt();
 
-    // Restricted OLS imposing c^T beta_tilde = null_value.
-    let scale = gap / c_b_c;
-    let beta_tilde: Vec<f64> = beta_hat
+    // Restricted OLS imposing c_unit^T beta_tilde_eq = null_unit.
+    let scale_r = gap_unit / c_b_c_unit;
+    let beta_tilde_eq: Vec<f64> = beta_eq
         .iter()
-        .zip(u.iter())
-        .map(|(&bh, &ui)| bh - scale * ui)
+        .zip(u_unit.iter())
+        .map(|(&bh, &ui)| bh - scale_r * ui)
         .collect();
-    let fitted_r = mat_vec_mul(x, &beta_tilde);
+    let fitted_r = mat_vec_mul(x_eq.as_ref(), &beta_tilde_eq);
     let resid_r: Vec<f64> = y
         .iter()
         .zip(fitted_r.iter())
         .map(|(&yi, &fi)| yi - fi)
         .collect();
 
-    // Precompute cluster sufficient statistics (d_g, a_g = u^T d_g, f_g = M_g u) once.
+    // Precompute cluster sufficient statistics (d_g, a_g = u^T d_g, f_g = M_g u) in equilibrated units.
     let mut group_rows: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (i, &cid) in clusters.iter().enumerate() {
         group_rows.entry(cid).or_default().push(i);
@@ -1148,11 +1221,11 @@ pub fn wild_cluster_bootstrap(
 
     for rows in group_rows.values() {
         let ng = rows.len();
-        let xg = Mat::from_fn(ng, p, |r, j| x[(rows[r], j)]);
+        let xg = Mat::from_fn(ng, p, |r, j| x_eq[(rows[r], j)]);
         let eg: Vec<f64> = rows.iter().map(|&idx| resid_r[idx]).collect();
         let dg = mat_t_vec_mul(xg.as_ref(), &eg);
-        let ag: f64 = u.iter().zip(dg.iter()).map(|(&ui, &di)| ui * di).sum();
-        let xgu = mat_vec_mul(xg.as_ref(), &u);
+        let ag: f64 = u_unit.iter().zip(dg.iter()).map(|(&ui, &di)| ui * di).sum();
+        let xgu = mat_vec_mul(xg.as_ref(), &u_unit);
         let fg = mat_t_vec_mul(xg.as_ref(), &xgu);
         d_vecs.push(dg);
         a_scalars.push(ag);
@@ -1161,6 +1234,7 @@ pub fn wild_cluster_bootstrap(
 
     // Parallel deterministic bootstrap using independent split streams.
     let weight_dist = config.weight;
+    let var_star_floor = 1e-30 * var_obs_unit;
     let streams = SoRng::seed(config.seed).split_streams(config.n_boot);
     let boot_t_stats: Vec<f64> = streams
         .into_par_iter()
@@ -1174,8 +1248,8 @@ pub fn wild_cluster_bootstrap(
                     *slot += vg * dj;
                 }
             }
-            let delta = mat_vec_mul(bread.as_ref(), &s_star);
-            let num: f64 = contrast
+            let delta = mat_vec_mul(bread_eq.as_ref(), &s_star);
+            let num: f64 = c_unit
                 .iter()
                 .zip(delta.iter())
                 .map(|(&ci, &di)| ci * di)
@@ -1188,7 +1262,7 @@ pub fn wild_cluster_bootstrap(
                 sum_sq += u_sg * u_sg;
             }
             let var_star = ssc * sum_sq;
-            if var_star > 1e-30 && var_star.is_finite() {
+            if var_star > var_star_floor && var_star.is_finite() {
                 num / var_star.sqrt()
             } else {
                 0.0

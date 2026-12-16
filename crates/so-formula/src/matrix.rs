@@ -905,10 +905,11 @@ struct RawGroupLabels {
     declared: Option<Vec<String>>,
 }
 
-/// Cache of raw pre-transform numeric slices and label vectors per input table.
+/// Cache of raw pre-transform numeric slices, operand-magnitude reference scales, and label vectors.
 #[derive(Default)]
 struct RawEvalCache {
     numeric: IndexMap<String, Vec<f64>>,
+    numeric_scales: IndexMap<String, Vec<f64>>,
     labels: IndexMap<String, LabelData>,
 }
 
@@ -921,8 +922,9 @@ impl RawEvalCache {
     ) -> SoResult<&[f64]> {
         let key = raw_numeric_key(factor);
         if !self.numeric.contains_key(&key) {
-            let values = compute_raw_numeric_factor(factor, table, nrows)?;
+            let (values, scales) = compute_raw_numeric_factor_with_scale(factor, table, nrows)?;
             self.numeric.insert(key.clone(), values);
+            self.numeric_scales.insert(key.clone(), scales);
         }
         self.numeric
             .get(&key)
@@ -936,6 +938,17 @@ impl RawEvalCache {
             .get(&key)
             .map(Vec::as_slice)
             .ok_or_else(|| SoError::FormulaError(format!("missing cached numeric factor `{key}`")))
+    }
+
+    fn get_numeric_scale(&self, factor: &Factor, kept_rows: &[usize]) -> f64 {
+        let key = raw_numeric_key(factor);
+        self.numeric_scales.get(&key).map_or(0.0, |scales| {
+            kept_rows
+                .iter()
+                .map(|&r| scales[r])
+                .filter(|v| v.is_finite())
+                .fold(0.0_f64, f64::max)
+        })
     }
 
     fn eval_categorical_var(&mut self, var: &str, table: &TableView<'_>) -> SoResult<&LabelData> {
@@ -967,42 +980,57 @@ fn raw_numeric_key(factor: &Factor) -> String {
     }
 }
 
-fn compute_raw_numeric_factor(
+fn compute_raw_numeric_factor_with_scale(
     factor: &Factor,
     table: &TableView<'_>,
     nrows: usize,
-) -> SoResult<Vec<f64>> {
+) -> SoResult<(Vec<f64>, Vec<f64>)> {
     match factor {
-        Factor::Var(name) => column_to_f64_vec(table, name),
+        Factor::Var(name) => {
+            let v = column_to_f64_vec(table, name)?;
+            let s = v.iter().map(|x| x.abs()).collect();
+            Ok((v, s))
+        }
         Factor::Identity(e)
         | Factor::Center(e)
         | Factor::Scale(e)
         | Factor::Poly { expr: e, .. }
         | Factor::BSpline { expr: e, .. }
-        | Factor::NaturalSpline { expr: e, .. } => eval_arith_expr(e, table, nrows),
-        Factor::Log(e) => Ok(eval_arith_expr(e, table, nrows)?
-            .into_iter()
-            .map(f64::ln)
-            .collect()),
-        Factor::Exp(e) => Ok(eval_arith_expr(e, table, nrows)?
-            .into_iter()
-            .map(f64::exp)
-            .collect()),
-        Factor::Sqrt(e) => Ok(eval_arith_expr(e, table, nrows)?
-            .into_iter()
-            .map(f64::sqrt)
-            .collect()),
-        Factor::Abs(e) => Ok(eval_arith_expr(e, table, nrows)?
-            .into_iter()
-            .map(f64::abs)
-            .collect()),
+        | Factor::NaturalSpline { expr: e, .. } => eval_arith_expr_with_scale(e, table, nrows),
+        Factor::Log(e) => {
+            let (v, _) = eval_arith_expr_with_scale(e, table, nrows)?;
+            let out: Vec<f64> = v.into_iter().map(f64::ln).collect();
+            let s = out.iter().map(|x| x.abs()).collect();
+            Ok((out, s))
+        }
+        Factor::Exp(e) => {
+            let (v, _) = eval_arith_expr_with_scale(e, table, nrows)?;
+            let out: Vec<f64> = v.into_iter().map(f64::exp).collect();
+            let s = out.iter().map(|x| x.abs()).collect();
+            Ok((out, s))
+        }
+        Factor::Sqrt(e) => {
+            let (v, _) = eval_arith_expr_with_scale(e, table, nrows)?;
+            let out: Vec<f64> = v.into_iter().map(f64::sqrt).collect();
+            let s = out.iter().map(|x| x.abs()).collect();
+            Ok((out, s))
+        }
+        Factor::Abs(e) => {
+            let (v, s) = eval_arith_expr_with_scale(e, table, nrows)?;
+            let out: Vec<f64> = v.into_iter().map(f64::abs).collect();
+            Ok((out, s))
+        }
         Factor::Lag { var, k } => {
             let base = column_to_f64_vec(table, var)?;
-            Ok(eval_lag_vec(&base, *k))
+            let out = eval_lag_vec(&base, *k);
+            let s = out.iter().map(|x| x.abs()).collect();
+            Ok((out, s))
         }
         Factor::Diff { var, k } => {
             let base = column_to_f64_vec(table, var)?;
-            Ok(eval_diff_vec(&base, *k))
+            let out = eval_diff_vec(&base, *k);
+            let s = base.iter().map(|x| x.abs()).collect();
+            Ok((out, s))
         }
         Factor::Dot | Factor::Categorical { .. } => Err(SoError::FormulaError(format!(
             "`{}` cannot be evaluated as a scalar numeric column",
@@ -1024,12 +1052,24 @@ fn column_to_f64_vec(table: &TableView<'_>, name: &str) -> SoResult<Vec<f64>> {
 }
 
 fn eval_arith_expr(expr: &ArithExpr, table: &TableView<'_>, nrows: usize) -> SoResult<Vec<f64>> {
+    Ok(eval_arith_expr_with_scale(expr, table, nrows)?.0)
+}
+
+fn eval_arith_expr_with_scale(
+    expr: &ArithExpr,
+    table: &TableView<'_>,
+    nrows: usize,
+) -> SoResult<(Vec<f64>, Vec<f64>)> {
     match expr {
-        ArithExpr::Var(name) => column_to_f64_vec(table, name),
-        ArithExpr::Literal(val) => Ok(vec![*val; nrows]),
+        ArithExpr::Var(name) => {
+            let v = column_to_f64_vec(table, name)?;
+            let s = v.iter().map(|x| x.abs()).collect();
+            Ok((v, s))
+        }
+        ArithExpr::Literal(val) => Ok((vec![*val; nrows], vec![val.abs(); nrows])),
         ArithExpr::Unary { op, expr } => {
-            let vals = eval_arith_expr(expr, table, nrows)?;
-            Ok(vals
+            let (vals, inner_s) = eval_arith_expr_with_scale(expr, table, nrows)?;
+            let out: Vec<f64> = vals
                 .into_iter()
                 .map(|x| match op {
                     UnaryArithOp::Neg => -x,
@@ -1038,15 +1078,22 @@ fn eval_arith_expr(expr: &ArithExpr, table: &TableView<'_>, nrows: usize) -> SoR
                     UnaryArithOp::Sqrt => x.sqrt(),
                     UnaryArithOp::Abs => x.abs(),
                 })
-                .collect())
+                .collect();
+            let s = match op {
+                UnaryArithOp::Neg | UnaryArithOp::Abs => inner_s,
+                UnaryArithOp::Log | UnaryArithOp::Exp | UnaryArithOp::Sqrt => {
+                    out.iter().map(|x| x.abs()).collect()
+                }
+            };
+            Ok((out, s))
         }
         ArithExpr::Binary { op, lhs, rhs } => {
-            let lv = eval_arith_expr(lhs, table, nrows)?;
-            let rv = eval_arith_expr(rhs, table, nrows)?;
-            Ok(lv
-                .into_iter()
-                .zip(rv)
-                .map(|(a, b)| match op {
+            let (lv, ls) = eval_arith_expr_with_scale(lhs, table, nrows)?;
+            let (rv, rs) = eval_arith_expr_with_scale(rhs, table, nrows)?;
+            let mut out = Vec::with_capacity(lv.len());
+            let mut scales = Vec::with_capacity(lv.len());
+            for (((a, b), sa), sb) in lv.into_iter().zip(rv).zip(ls).zip(rs) {
+                let val = match op {
                     ArithOp::Add => a + b,
                     ArithOp::Sub => a - b,
                     ArithOp::Mul => a * b,
@@ -1058,8 +1105,23 @@ fn eval_arith_expr(expr: &ArithExpr, table: &TableView<'_>, nrows: usize) -> SoR
                             a.powf(b)
                         }
                     }
-                })
-                .collect())
+                };
+                let sc = match op {
+                    ArithOp::Add | ArithOp::Sub => sa.max(sb).max(val.abs()),
+                    ArithOp::Mul => (sa * sb).max(val.abs()),
+                    ArithOp::Div => {
+                        if b != 0.0 {
+                            (sa / b.abs()).max(val.abs())
+                        } else {
+                            val.abs()
+                        }
+                    }
+                    ArithOp::Pow => val.abs(),
+                };
+                out.push(val);
+                scales.push(sc);
+            }
+            Ok((out, scales))
         }
     }
 }
@@ -1364,7 +1426,7 @@ fn welford_mean(values: &[f64]) -> f64 {
     mean
 }
 
-fn welford_mean_std(values: &[f64], context: &str) -> SoResult<(f64, f64)> {
+fn welford_mean_std(values: &[f64], operand_scale: f64, context: &str) -> SoResult<(f64, f64)> {
     if values.len() < 2 {
         return Err(SoError::InsufficientObservations {
             context: context.to_owned(),
@@ -1372,19 +1434,65 @@ fn welford_mean_std(values: &[f64], context: &str) -> SoResult<(f64, f64)> {
             actual: values.len(),
         });
     }
-    let mut mean = 0.0_f64;
-    let mut m2 = 0.0_f64;
-    for (idx, &x) in values.iter().enumerate() {
-        let k = (idx + 1) as f64;
-        let delta = x - mean;
-        mean += delta / k;
-        let delta2 = x - mean;
-        m2 += delta * delta2;
+    const POW2_NEG_512: f64 = f64::from_bits(((1023 - 512) as u64) << 52);
+    const POW2_POS_512: f64 = f64::from_bits(((1023 + 512) as u64) << 52);
+
+    let max_abs = values.iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
+    let px = if max_abs > 1e300 { POW2_NEG_512 } else { 1.0 };
+    let nf = values.len() as f64;
+
+    let neumaier = |iter: &mut dyn Iterator<Item = f64>| -> f64 {
+        let mut sum = 0.0_f64;
+        let mut c = 0.0_f64;
+        for v in iter {
+            let t = sum + v;
+            if sum.abs() >= v.abs() {
+                c += (sum - t) + v;
+            } else {
+                c += (v - t) + sum;
+            }
+            sum = t;
+        }
+        sum + c
+    };
+
+    let mu0 = neumaier(&mut values.iter().map(|&x| x * px)) / nf;
+    let delta = neumaier(&mut values.iter().map(|&x| x * px - mu0)) / nf;
+    let mean_s = mu0 + delta;
+    let mean = if px == 1.0 {
+        mean_s
+    } else {
+        mean_s * POW2_POS_512
+    };
+
+    let mut max_dev = 0.0_f64;
+    for &x in values {
+        let d = ((x * px - mu0) - delta).abs();
+        if d > max_dev {
+            max_dev = d;
+        }
     }
-    let std = (m2 / ((values.len() - 1) as f64)).sqrt();
-    if !std.is_finite() || std <= 0.0 {
+    let scale_ref = operand_scale.max(max_abs).max(mean.abs());
+    let tol = 64.0 * f64::EPSILON * scale_ref;
+    if !max_dev.is_finite() || max_dev == 0.0 {
         return Err(SoError::InvalidInput(format!(
-            "{context}: cannot standardize constant column (std = {std})"
+            "{context}: cannot apply scale() to a constant or numerically constant column (zero variance within floating-point precision)"
+        )));
+    }
+
+    let s2 = neumaier(&mut values.iter().map(|&x| {
+        let u = ((x * px - mu0) - delta) / max_dev;
+        u * u
+    }));
+    let std_s = max_dev * (s2 / ((values.len() - 1) as f64)).sqrt();
+    let std = if px == 1.0 {
+        std_s
+    } else {
+        std_s * POW2_POS_512
+    };
+    if !std.is_finite() || std <= tol {
+        return Err(SoError::InvalidInput(format!(
+            "{context}: cannot apply scale() to a constant or numerically constant column (std = {std:.3e}, tol = {tol:.3e})"
         )));
     }
     Ok((mean, std))
@@ -1430,7 +1538,8 @@ fn fit_factor_transform(
         Factor::Scale(_) => {
             let raw = raw_cache.get_numeric_factor(factor)?;
             let vals = collect_finite_kept(raw, kept_rows, &key)?;
-            let (mean, std) = welford_mean_std(&vals, &key)?;
+            let op_scale = raw_cache.get_numeric_scale(factor, kept_rows);
+            let (mean, std) = welford_mean_std(&vals, op_scale, &key)?;
             transforms.insert(key, FittedTransform::Scale { mean, std });
         }
         Factor::Poly {

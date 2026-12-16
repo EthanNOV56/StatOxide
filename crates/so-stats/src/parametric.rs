@@ -21,9 +21,9 @@ use so_special::{
 
 use crate::descriptive::{
     QuantileMethod, kurtosis, mean_and_sse, mean_unchecked, quantile_sorted,
-    rank_average_and_tie_sum, skewness, sorted_finite, symmetric_p_value, trimmed_mean,
-    validate_alpha, validate_finite_scalar, validate_min_len_finite, validate_non_empty_finite,
-    validate_same_len_finite,
+    rank_average_and_tie_sum, skewness, sorted_finite, standardize_sorted_sample,
+    symmetric_p_value, trimmed_mean, validate_alpha, validate_finite_scalar,
+    validate_min_len_finite, validate_non_empty_finite, validate_same_len_finite,
 };
 
 /// Centering statistic used in [`levene_test`].
@@ -613,7 +613,7 @@ pub fn shapiro_wilk(x: &[f64]) -> SoResult<HypothesisTest> {
         )));
     }
     let y = sorted_finite("x", x)?;
-    if y[n - 1] - y[0] <= 0.0 {
+    if y[n - 1] <= y[0] {
         return Err(SoError::InvalidInput(
             "shapiro_wilk: sample has zero range".to_owned(),
         ));
@@ -667,13 +667,13 @@ pub fn shapiro_wilk(x: &[f64]) -> SoResult<HypothesisTest> {
         }
     }
 
-    // Center and normalize y to compute 1 - W cancellation-free.
-    let (mu, sse) = mean_and_sse(&y);
-    let norm_y = sse.sqrt();
+    // Center and normalize y overflow/underflow-safely to compute 1 - W cancellation-free.
+    let z_std = standardize_sorted_sample(&y, "shapiro_wilk")?;
+    let inv_sqrt_df = 1.0 / (nf - 1.0).sqrt();
     let mut dot_az = NeumaierSum::new();
     let mut diff_sq = NeumaierSum::new();
-    for (&yi, &ai) in y.iter().zip(a.iter()) {
-        let zi = (yi - mu) / norm_y;
+    for (&zs, &ai) in z_std.iter().zip(a.iter()) {
+        let zi = zs * inv_sqrt_df;
         dot_az.add(ai * zi);
         let d = zi - ai;
         diff_sq.add(d * d);
@@ -814,15 +814,7 @@ pub fn anderson_darling_normal(x: &[f64]) -> SoResult<HypothesisTest> {
     let y = sorted_finite("x", x)?;
     let n = y.len();
     let nf = n as f64;
-    let (mu, sse) = mean_and_sse(&y);
-    let s = (sse / (nf - 1.0)).sqrt();
-    if s <= 0.0 {
-        return Err(SoError::InvalidInput(
-            "anderson_darling_normal: sample has zero variance".to_owned(),
-        ));
-    }
-
-    let z: Vec<f64> = y.iter().map(|&v| (v - mu) / s).collect();
+    let z = standardize_sorted_sample(&y, "anderson_darling_normal")?;
     let mut acc = NeumaierSum::new();
     for i in 0..n {
         let w = (2 * i + 1) as f64;

@@ -445,14 +445,14 @@ pub struct NaturalSplineBasis {
     include_intercept: bool,
     boundary_knots: [f64; 2],
     interior_knots: Vec<f64>,
-    knots: Vec<f64>,
+    unit_knots: Vec<f64>,
     n_full_basis: usize,
     df: usize,
     q2_row_major: Vec<f64>,
     left_val: Vec<f64>,
-    left_deriv: Vec<f64>,
+    left_deriv_unit: Vec<f64>,
     right_val: Vec<f64>,
-    right_deriv: Vec<f64>,
+    right_deriv_unit: Vec<f64>,
 }
 
 impl NaturalSplineBasis {
@@ -492,22 +492,37 @@ impl NaturalSplineBasis {
         interior_knots: Vec<f64>,
         include_intercept: bool,
     ) -> SoResult<Self> {
-        let knots = build_clamped_knots("NaturalSplineBasis", boundary_knots, &interior_knots, 3)?;
+        let _knots = build_clamped_knots("NaturalSplineBasis", boundary_knots, &interior_knots, 3)?;
         let n_full_basis = interior_knots.len() + 4;
         let start_col = usize::from(!include_intercept);
         let n_active = n_full_basis - start_col;
         let df = n_active - 2;
 
         let [b0, b1] = boundary_knots;
-        let (val_l, d1_l, d2_l) = eval_cubic_bspline_with_derivs(&knots, n_full_basis, b0);
-        let (val_r, d1_r, d2_r) = eval_cubic_bspline_with_derivs(&knots, n_full_basis, b1);
+        // Normalize knots to dimensionless unit domain [0, 1] without forming `1 / span`,
+        // so subnormal spans (down to 5e-324) and extreme spans (up to f64::MAX) never overflow.
+        let span = b1 - b0;
+        let unit_interior: Vec<f64> = if span.is_finite() {
+            interior_knots.iter().map(|&k| (k - b0) / span).collect()
+        } else {
+            let half_span = 0.5 * b1 - 0.5 * b0;
+            interior_knots
+                .iter()
+                .map(|&k| (0.5 * k - 0.5 * b0) / half_span)
+                .collect()
+        };
+        let unit_knots = build_clamped_knots("NaturalSplineBasis", [0.0, 1.0], &unit_interior, 3)?;
+        let (val_l, d1_l_u, d2_l_u) =
+            eval_cubic_bspline_with_derivs(&unit_knots, n_full_basis, 0.0);
+        let (val_r, d1_r_u, d2_r_u) =
+            eval_cubic_bspline_with_derivs(&unit_knots, n_full_basis, 1.0);
 
-        let q2_row_major = householder_nullspace_2(&d2_l[start_col..], &d2_r[start_col..])?;
+        let q2_row_major = householder_nullspace_2(&d2_l_u[start_col..], &d2_r_u[start_col..])?;
 
         let left_val = project_row(&val_l[start_col..], &q2_row_major, df);
-        let left_deriv = project_row(&d1_l[start_col..], &q2_row_major, df);
+        let left_deriv_unit = project_row(&d1_l_u[start_col..], &q2_row_major, df);
         let right_val = project_row(&val_r[start_col..], &q2_row_major, df);
-        let right_deriv = project_row(&d1_r[start_col..], &q2_row_major, df);
+        let right_deriv_unit = project_row(&d1_r_u[start_col..], &q2_row_major, df);
 
         let mut sorted_interior = interior_knots;
         sorted_interior.sort_by(f64::total_cmp);
@@ -516,14 +531,14 @@ impl NaturalSplineBasis {
             include_intercept,
             boundary_knots,
             interior_knots: sorted_interior,
-            knots,
+            unit_knots,
             n_full_basis,
             df,
             q2_row_major,
             left_val,
-            left_deriv,
+            left_deriv_unit,
             right_val,
-            right_deriv,
+            right_deriv_unit,
         })
     }
 
@@ -554,25 +569,41 @@ impl NaturalSplineBasis {
     /// Evaluate the natural cubic spline basis at a single finite scalar `x`.
     pub(crate) fn eval_scalar(&self, x: f64) -> Vec<f64> {
         let [b0, b1] = self.boundary_knots;
+        let span = b1 - b0;
+        let ratio = |num_a: f64, num_b: f64| -> f64 {
+            if span == 0.0 {
+                0.0
+            } else if span.is_finite() {
+                let d = num_a - num_b;
+                if d.is_finite() {
+                    d / span
+                } else {
+                    (0.5 * num_a - 0.5 * num_b) / (0.5 * span)
+                }
+            } else {
+                (0.5 * num_a - 0.5 * num_b) / (0.5 * b1 - 0.5 * b0)
+            }
+        };
         if x < b0 {
-            let dx = x - b0;
+            let u = ratio(x, b0);
             return self
                 .left_val
                 .iter()
-                .zip(self.left_deriv.iter())
-                .map(|(&v, &d)| v + d * dx)
+                .zip(self.left_deriv_unit.iter())
+                .map(|(&v, &d)| v + d * u)
                 .collect();
         }
         if x > b1 {
-            let dx = x - b1;
+            let du = ratio(x, b1);
             return self
                 .right_val
                 .iter()
-                .zip(self.right_deriv.iter())
-                .map(|(&v, &d)| v + d * dx)
+                .zip(self.right_deriv_unit.iter())
+                .map(|(&v, &d)| v + d * du)
                 .collect();
         }
-        let full = eval_bspline_row(&self.knots, 3, self.n_full_basis, x);
+        let u = ratio(x, b0).clamp(0.0, 1.0);
+        let full = eval_bspline_row(&self.unit_knots, 3, self.n_full_basis, u);
         let start_col = usize::from(!self.include_intercept);
         project_row(&full[start_col..], &self.q2_row_major, self.df)
     }
@@ -608,16 +639,32 @@ impl NaturalSplineBasis {
         validate_finite_slice("NaturalSplineBasis::eval_second_deriv", x_new)?;
         let n = x_new.len();
         let [b0, b1] = self.boundary_knots;
+        let span = b1 - b0;
         let start_col = usize::from(!self.include_intercept);
         let mut out = Mat::<f64>::zeros(n, self.df);
         for (i, &xi) in x_new.iter().enumerate() {
             if xi < b0 || xi > b1 {
                 continue;
             }
-            let (_, _, d2) = eval_cubic_bspline_with_derivs(&self.knots, self.n_full_basis, xi);
-            let proj = project_row(&d2[start_col..], &self.q2_row_major, self.df);
+            let u = if span == 0.0 {
+                0.0
+            } else if span.is_finite() {
+                ((xi - b0) / span).clamp(0.0, 1.0)
+            } else {
+                ((0.5 * xi - 0.5 * b0) / (0.5 * b1 - 0.5 * b0)).clamp(0.0, 1.0)
+            };
+            let (_, _, d2_u) =
+                eval_cubic_bspline_with_derivs(&self.unit_knots, self.n_full_basis, u);
+            let proj = project_row(&d2_u[start_col..], &self.q2_row_major, self.df);
             for (j, &val) in proj.iter().enumerate() {
-                out[(i, j)] = val;
+                out[(i, j)] = if span == 0.0 {
+                    0.0
+                } else if span.is_finite() {
+                    (val / span) / span
+                } else {
+                    let half_span = 0.5 * b1 - 0.5 * b0;
+                    ((0.25 * val) / half_span) / half_span
+                };
             }
         }
         Ok(out)

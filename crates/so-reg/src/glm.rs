@@ -9,10 +9,11 @@ use so_core::{
 };
 use so_formula::{Formula, FormulaEncoding};
 use so_linalg::{
-    ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, gram_xtx, validate_finite_mat,
+    ColPivQrSolver, Mat, MatRef, SvdSolver, col_ref_from_slice, col_to_vec, gram_xtx,
+    validate_finite_mat,
 };
 use so_optim::{IrlsConfig, IrlsModel, solve_irls};
-use so_special::{expit, lgamma, logit, norm_cdf, norm_ppf};
+use so_special::{expit, lgamma, log_ndtr, log_norm_sf, logit, norm_cdf, norm_ppf};
 
 use crate::linear::{EquilibratedChol, compute_hat_diag_from_lower_inv};
 use crate::utils::{
@@ -284,7 +285,6 @@ impl GlmFamily {
         prior_weights: Option<&[f64]>,
         scale: f64,
     ) -> f64 {
-        let n = y.len() as f64;
         let phi = scale.max(1e-300);
         let mut ll = 0.0_f64;
 
@@ -292,19 +292,26 @@ impl GlmFamily {
             Self::Gaussian => {
                 let mut rss = 0.0_f64;
                 let mut log_w = 0.0_f64;
+                let mut n_eff = 0usize;
                 for (i, (&yi, &mi)) in y.iter().zip(mu.iter()).enumerate() {
                     let wi = prior_weights.map_or(1.0, |w| w[i]);
-                    rss += wi * (yi - mi).powi(2);
-                    if wi > 0.0 {
-                        log_w += wi.ln();
+                    if wi <= 0.0 {
+                        continue;
                     }
+                    n_eff += 1;
+                    rss += wi * (yi - mi).powi(2);
+                    log_w += wi.ln();
                 }
-                let s_mle = (rss / n).max(1e-300);
-                -n * HALF_LN_2PI - 0.5 * n * (1.0 + s_mle.ln()) + 0.5 * log_w
+                let nf = (n_eff.max(1)) as f64;
+                let s_mle = (rss / nf).max(1e-300);
+                -nf * HALF_LN_2PI - 0.5 * nf * (1.0 + s_mle.ln()) + 0.5 * log_w
             }
             Self::Binomial => {
                 for (i, (&yi, &mi)) in y.iter().zip(mu.iter()).enumerate() {
                     let wi = prior_weights.map_or(1.0, |w| w[i]);
+                    if wi <= 0.0 {
+                        continue;
+                    }
                     let m = mi.clamp(1e-15, 1.0 - 1e-15);
                     ll += wi * (yi * m.ln() + (1.0 - yi) * (1.0 - m).ln());
                 }
@@ -313,6 +320,9 @@ impl GlmFamily {
             Self::Poisson => {
                 for (i, (&yi, &mi)) in y.iter().zip(mu.iter()).enumerate() {
                     let wi = prior_weights.map_or(1.0, |w| w[i]);
+                    if wi <= 0.0 {
+                        continue;
+                    }
                     let m = mi.max(1e-15);
                     ll += wi * (yi * m.ln() - m - lgamma(yi + 1.0));
                 }
@@ -321,6 +331,9 @@ impl GlmFamily {
             Self::Gamma => {
                 for (i, (&yi, &mi)) in y.iter().zip(mu.iter()).enumerate() {
                     let wi = prior_weights.map_or(1.0, |w| w[i]);
+                    if wi <= 0.0 {
+                        continue;
+                    }
                     let m = mi.max(1e-15);
                     let k = (wi / phi).max(1e-12);
                     ll += k * (k / m).ln() + (k - 1.0) * yi.ln() - k * yi / m - lgamma(k);
@@ -330,6 +343,9 @@ impl GlmFamily {
             Self::InverseGaussian => {
                 for (i, (&yi, &mi)) in y.iter().zip(mu.iter()).enumerate() {
                     let wi = prior_weights.map_or(1.0, |w| w[i]);
+                    if wi <= 0.0 {
+                        continue;
+                    }
                     let m = mi.max(1e-15);
                     let denom = (phi / wi.max(1e-15)).max(1e-300);
                     ll += -HALF_LN_2PI
@@ -341,6 +357,9 @@ impl GlmFamily {
             Self::NegativeBinomial { alpha } => {
                 for (i, (&yi, &mi)) in y.iter().zip(mu.iter()).enumerate() {
                     let wi = prior_weights.map_or(1.0, |w| w[i]);
+                    if wi <= 0.0 {
+                        continue;
+                    }
                     let m = mi.max(1e-15);
                     if alpha <= 1e-15 {
                         ll += wi * (yi * m.ln() - m - lgamma(yi + 1.0));
@@ -358,6 +377,9 @@ impl GlmFamily {
                 let mut dev = 0.0_f64;
                 for (i, (&yi, &mi)) in y.iter().zip(mu.iter()).enumerate() {
                     let wi = prior_weights.map_or(1.0, |w| w[i]);
+                    if wi <= 0.0 {
+                        continue;
+                    }
                     dev += wi * self.unit_deviance(yi, mi);
                 }
                 -0.5 * dev / phi
@@ -798,7 +820,12 @@ impl IrlsModel for GlmIrlsAdapter<'_> {
         let n = eta.len();
         let mut w = Vec::with_capacity(n);
         let mut z = Vec::with_capacity(n);
-        for (&ei, &yi) in eta.iter().zip(self.y.iter()) {
+        for (i, (&ei, &yi)) in eta.iter().zip(self.y.iter()).enumerate() {
+            if self.prior_weights.is_some_and(|pw| pw[i] <= 0.0) {
+                w.push(0.0);
+                z.push(0.0);
+                continue;
+            }
             let mu = self.link.inv_link(ei);
             let dmu = self.link.dmu_deta(ei);
             let var = self.family.variance(mu).max(1e-15);
@@ -818,16 +845,21 @@ impl IrlsModel for GlmIrlsAdapter<'_> {
     fn deviance(&self, eta: &[f64]) -> SoResult<f64> {
         let mut dev = 0.0_f64;
         for (i, (&ei, &yi)) in eta.iter().zip(self.y.iter()).enumerate() {
-            let mu = self.link.inv_link(ei);
             let wi = self.prior_weights.map_or(1.0, |w| w[i]);
+            if wi <= 0.0 {
+                continue;
+            }
+            let mu = self.link.inv_link(ei);
             dev += wi * self.family.unit_deviance(yi, mu);
         }
         Ok(dev)
     }
 
     fn is_valid_eta(&self, eta: &[f64]) -> bool {
-        eta.iter()
-            .all(|&e| is_valid_eta_pair(self.family, self.link, e))
+        eta.iter().enumerate().all(|(i, &e)| {
+            self.prior_weights.is_some_and(|pw| pw[i] <= 0.0)
+                || is_valid_eta_pair(self.family, self.link, e)
+        })
     }
 }
 
@@ -1300,6 +1332,13 @@ fn solve_glm_irls_fast(
         iterations = iter + 1;
 
         for i in 0..n {
+            let pw = prior_weights.map_or(1.0, |v| v[i]);
+            if pw <= 0.0 {
+                combined_w[i] = 0.0;
+                sqrt_w[i] = 0.0;
+                wz[i] = 0.0;
+                continue;
+            }
             let ei = eta[i];
             let yi = adapter.y[i];
             let mu = adapter.link.inv_link(ei);
@@ -1324,7 +1363,6 @@ fn solve_glm_irls_fast(
                     index: i,
                 });
             }
-            let pw = prior_weights.map_or(1.0, |v| v[i]);
             let cw = ww * pw;
             let sw = cw.sqrt();
             let off = offset.map_or(0.0, |o| o[i]);
@@ -1398,6 +1436,12 @@ fn solve_glm_irls_fast(
     let mut hat_diag = None;
     let mut terminal_valid = true;
     for i in 0..n {
+        let pw = prior_weights.map_or(1.0, |v| v[i]);
+        if pw <= 0.0 {
+            combined_w[i] = 0.0;
+            sqrt_w[i] = 0.0;
+            continue;
+        }
         let ei = eta[i];
         let yi = adapter.y[i];
         let mu = adapter.link.inv_link(ei);
@@ -1414,7 +1458,6 @@ fn solve_glm_irls_fast(
             terminal_valid = false;
             break;
         }
-        let pw = prior_weights.map_or(1.0, |v| v[i]);
         let cw = ww * pw;
         combined_w[i] = cw;
         sqrt_w[i] = cw.sqrt();
@@ -1599,13 +1642,27 @@ fn compute_null_deviance(
         let mut dev = 0.0_f64;
         for (i, &yi) in y.iter().enumerate() {
             let wi = prior_weights.map_or(1.0, |w| w[i]);
+            if wi <= 0.0 {
+                continue;
+            }
             dev += wi * family.unit_deviance(yi, mu0);
         }
         return dev;
     }
 
+    let active_rows: Vec<usize> = match prior_weights {
+        Some(pw) => (0..n).filter(|&i| pw[i] > 0.0).collect(),
+        None => (0..n).collect(),
+    };
     let x_null = Mat::from_fn(n, 1, |_, _| 1.0);
-    let b0 = compute_initial_beta(x_null.as_ref(), y, family, link, offset);
+    let b0 = if active_rows.len() < n && !active_rows.is_empty() {
+        let x_act = Mat::from_fn(active_rows.len(), 1, |_, _| 1.0);
+        let y_act: Vec<f64> = active_rows.iter().map(|&i| y[i]).collect();
+        let off_act: Option<Vec<f64>> = offset.map(|o| active_rows.iter().map(|&i| o[i]).collect());
+        compute_initial_beta(x_act.as_ref(), &y_act, family, link, off_act.as_deref())
+    } else {
+        compute_initial_beta(x_null.as_ref(), y, family, link, offset)
+    };
     let adapter = GlmIrlsAdapter {
         y,
         family,
@@ -1736,7 +1793,34 @@ impl GlmModel {
             }
         }
 
-        let beta_init = compute_initial_beta(x, y, config.family, link, offset);
+        let active_rows: Vec<usize> = match prior_weights {
+            Some(pw) => (0..n).filter(|&i| pw[i] > 0.0).collect(),
+            None => (0..n).collect(),
+        };
+        let n_act = active_rows.len();
+        if n_act == 0 {
+            return Err(SoError::InsufficientObservations {
+                context: "GlmModel::fit active observations".to_owned(),
+                required: 1,
+                actual: 0,
+            });
+        }
+
+        let beta_init = if n_act < n {
+            let x_act = Mat::from_fn(n_act, p, |r, j| x[(active_rows[r], j)]);
+            let y_act: Vec<f64> = active_rows.iter().map(|&i| y[i]).collect();
+            let off_act: Option<Vec<f64>> =
+                offset.map(|o| active_rows.iter().map(|&i| o[i]).collect());
+            compute_initial_beta(
+                x_act.as_ref(),
+                &y_act,
+                config.family,
+                link,
+                off_act.as_deref(),
+            )
+        } else {
+            compute_initial_beta(x, y, config.family, link, offset)
+        };
         let adapter = GlmIrlsAdapter {
             y,
             family: config.family,
@@ -1765,7 +1849,156 @@ impl GlmModel {
         };
 
         let rank = irls_res.rank;
-        let df_resid = ((n as f64) - (rank as f64)).max(0.0);
+        if rank == 0 {
+            return Err(SoError::SingularMatrix(
+                "GlmModel::fit: weighted design matrix has numerical rank 0".to_owned(),
+            ));
+        }
+
+        // Enforce unpenalized Fisher rank & Binomial/QuasiBinomial separation guards
+        // BEFORE convergence failure so complete/quasi separation always raises
+        // NumericalInstability deterministically (enabling caller ridge fallbacks).
+        if config.irls.ridge == 0.0 {
+            let x_act = Mat::from_fn(n_act, p, |r, j| x[(active_rows[r], j)]);
+            let (qr0, scales0, _is_zero0, x_act_eq) =
+                crate::utils::factor_equilibrated_qr_mat(x_act.as_ref(), n_act)?;
+            let rank_x0 = qr0.rank();
+            if rank < rank_x0 {
+                return Err(SoError::NumericalInstability(format!(
+                    "GlmModel::fit: Fisher working weights collapsed design rank ({rank} < {rank_x0}); possible separation"
+                )));
+            }
+
+            if matches!(
+                config.family,
+                GlmFamily::Binomial | GlmFamily::QuasiBinomial
+            ) {
+                let mut max_abs_lin = 0.0_f64;
+                let mut all_binary = true;
+                let mut all_separated = true;
+                for &i in &active_rows {
+                    let off = offset.map_or(0.0, |o| o[i]);
+                    let lin = irls_res.eta[i] - off;
+                    max_abs_lin = max_abs_lin.max(lin.abs());
+                    let yi = y[i];
+                    if yi == 1.0 {
+                        if lin < -1e-9 {
+                            all_separated = false;
+                        }
+                    } else if yi == 0.0 {
+                        if lin > 1e-9 {
+                            all_separated = false;
+                        }
+                    } else {
+                        all_binary = false;
+                        all_separated = false;
+                    }
+                }
+                // Albert & Anderson (1984) exact separating-hyperplane certificate for pure
+                // binary monotone links: if every active observation lies on the correct side
+                // of X beta = 0 (with non-zero linear predictor), no finite MLE exists.
+                if all_binary
+                    && all_separated
+                    && max_abs_lin > 1e-6
+                    && matches!(link, GlmLink::Logit | GlmLink::Probit | GlmLink::CLogLog)
+                {
+                    return Err(SoError::NumericalInstability(format!(
+                        "GlmModel::fit: complete or quasi-complete separation detected (exact separating hyperplane, max |eta - offset| = {max_abs_lin:.2})"
+                    )));
+                }
+                if max_abs_lin >= 20.0 || !irls_res.converged {
+                    // Check true unfloored Fisher curvature ratio sigma_r(W^{1/2} X_eq) / sigma_r(X_eq)
+                    // at index r = rank_x0 - 1 (without the 1e-15 inv_link/dmu_deta clamp) so
+                    // converged aliased designs and interior outliers stay allowed while
+                    // complete/quasi-complete separation fails loudly.
+                    let wx_act_eq = Mat::from_fn(n_act, p, |r, c| {
+                        let i = active_rows[r];
+                        let ei = irls_res.eta[i];
+                        let ww_true = match link {
+                            GlmLink::Logit => {
+                                let p1 = expit(ei);
+                                let p0 = expit(-ei);
+                                p1 * p0
+                            }
+                            GlmLink::Probit => {
+                                let ln_w = -ei * ei
+                                    - (2.0 * std::f64::consts::PI).ln()
+                                    - log_ndtr(ei)
+                                    - log_norm_sf(ei);
+                                if ln_w.is_finite() && ln_w > -745.0 {
+                                    ln_w.exp()
+                                } else {
+                                    0.0
+                                }
+                            }
+                            GlmLink::CLogLog => {
+                                if ei > 30.0 || ei < -300.0 {
+                                    0.0
+                                } else {
+                                    let e = ei.exp();
+                                    let denom = -(-e).exp_m1();
+                                    if denom > 0.0 {
+                                        (e * e * (-e).exp()) / denom
+                                    } else {
+                                        0.0
+                                    }
+                                }
+                            }
+                            _ => {
+                                let mi = link.inv_link(ei);
+                                let dmu = link.dmu_deta(ei);
+                                let var = config.family.variance(mi);
+                                if var > 0.0 && dmu.is_finite() {
+                                    (dmu * dmu) / var
+                                } else {
+                                    0.0
+                                }
+                            }
+                        };
+                        let pw = prior_weights.map_or(1.0, |w| w[i]);
+                        (ww_true * pw).max(0.0).sqrt() * x_act_eq[(r, c)]
+                    });
+                    let svd0 = SvdSolver::factor_thin(x_act_eq.as_ref())?;
+                    let svdw = SvdSolver::factor_thin(wx_act_eq.as_ref())?;
+                    let s0_min = svd0
+                        .singular_values()
+                        .get(rank_x0 - 1)
+                        .copied()
+                        .unwrap_or(0.0);
+                    let sw_min = svdw
+                        .singular_values()
+                        .get(rank_x0 - 1)
+                        .copied()
+                        .unwrap_or(0.0);
+                    let beta_eq_inf = irls_res
+                        .beta
+                        .iter()
+                        .zip(scales0.iter())
+                        .fold(0.0_f64, |acc, (&b, &s)| acc.max((b * s).abs()));
+                    if s0_min > 0.0
+                        && (!sw_min.is_finite() || sw_min <= 1e-5 * s0_min || beta_eq_inf > 200.0)
+                    {
+                        return Err(SoError::NumericalInstability(format!(
+                            "GlmModel::fit: complete or quasi-complete separation detected (Fisher sigma_W/sigma_0 = {:.3e}, max |eta| = {max_abs_lin:.2})",
+                            sw_min / s0_min
+                        )));
+                    }
+                }
+            }
+        }
+
+        if !irls_res.converged {
+            return Err(SoError::ConvergenceFailure {
+                algorithm: "GLM IRLS".to_owned(),
+                iterations: irls_res.iterations,
+                detail: format!(
+                    "GLM IRLS failed to converge within {} iterations",
+                    config.irls.max_iter
+                ),
+            });
+        }
+
+        let df_resid = ((n_act as f64) - (rank as f64)).max(0.0);
         let mu: Vec<f64> = irls_res.eta.iter().map(|&e| link.inv_link(e)).collect();
 
         let mut pearson_chi2 = 0.0_f64;
@@ -1774,10 +2007,16 @@ impl GlmModel {
         let mut working_residuals = Vec::with_capacity(n);
 
         for i in 0..n {
+            let wi = prior_weights.map_or(1.0, |w| w[i]);
+            if wi <= 0.0 {
+                pearson_residuals.push(0.0);
+                deviance_residuals.push(0.0);
+                working_residuals.push(0.0);
+                continue;
+            }
             let yi = y[i];
             let mi = mu[i];
             let ei = irls_res.eta[i];
-            let wi = prior_weights.map_or(1.0, |w| w[i]);
             let var = config.family.variance(mi).max(1e-15);
             let diff = yi - mi;
             let p_res = wi.sqrt() * diff / var.sqrt();
@@ -1834,7 +2073,17 @@ impl GlmModel {
             v
         } else {
             // Exact GLM score vectors: s_i = w_i * (y_i - mu_i) / V(mu_i) * g'(eta_i) * x_i.
-            let scores = Mat::from_fn(n, p, |i, j| {
+            // For non-HAC estimators, slice to active rows (prior_w > 0) so zero-weight rows
+            // and dead zero-weight clusters never distort HC1/HC4/Cluster finite-sample scaling.
+            let slice_active = n_act < n && !matches!(config.vcov_kind, VcovKind::HAC { .. });
+            let row_indices: Vec<usize> = if slice_active {
+                active_rows.clone()
+            } else {
+                (0..n).collect()
+            };
+            let n_v = row_indices.len();
+            let scores = Mat::from_fn(n_v, p, |r, j| {
+                let i = row_indices[r];
                 let wi = prior_weights.map_or(1.0, |w| w[i]);
                 let mi = mu[i];
                 let dmu = link.dmu_deta(irls_res.eta[i]);
@@ -1842,7 +2091,7 @@ impl GlmModel {
                 wi * (y[i] - mi) * (dmu / var) * x[(i, j)]
             });
             // Reuse equilibrated Cholesky hat diagonal when available; otherwise QR fallback.
-            let hat_diag = if need_hat_diag {
+            let full_hat = if need_hat_diag {
                 irls_res.hat_diag.or_else(|| {
                     let wx = Mat::from_fn(n, p, |i, j| {
                         irls_res.working_weights[i].max(0.0).sqrt() * x[(i, j)]
@@ -1854,15 +2103,45 @@ impl GlmModel {
             } else {
                 None
             };
+            let hat_diag: Option<Vec<f64>> = full_hat.map(|h| {
+                if slice_active {
+                    row_indices.iter().map(|&i| h[i]).collect()
+                } else {
+                    h
+                }
+            });
             let mut req = VcovRequest::new(config.vcov_kind, df_resid).with_sigma2(scale);
             if let Some(ref h) = hat_diag {
                 req = req.with_hat_diag(h);
             }
+            let active_clusters: Vec<Vec<usize>> = if slice_active {
+                config
+                    .clusters
+                    .as_ref()
+                    .map(|ways| {
+                        ways.iter()
+                            .map(|w| row_indices.iter().map(|&i| w[i]).collect())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let active_tids: Vec<usize> = if slice_active {
+                config
+                    .time_ids
+                    .as_ref()
+                    .map(|tids| row_indices.iter().map(|&i| tids[i]).collect())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             if let Some(ref ways) = config.clusters {
-                if ways.len() == 1 {
-                    req = req.with_cluster(ClusterSpec::OneWay(&ways[0]));
-                } else if !ways.is_empty() {
-                    let refs: Vec<&[usize]> = ways.iter().map(Vec::as_slice).collect();
+                let src = if slice_active { &active_clusters } else { ways };
+                if src.len() == 1 {
+                    req = req.with_cluster(ClusterSpec::OneWay(&src[0]));
+                } else if !src.is_empty() {
+                    let refs: Vec<&[usize]> = src.iter().map(Vec::as_slice).collect();
                     req = req.with_cluster(ClusterSpec::MultiWay(refs));
                 }
             } else if let Some(ref tids) = config.time_ids {
@@ -1870,8 +2149,13 @@ impl GlmModel {
                     VcovKind::DriscollKraay { lags } => lags,
                     _ => None,
                 };
+                let tid_slice = if slice_active {
+                    active_tids.as_slice()
+                } else {
+                    tids.as_slice()
+                };
                 req = req.with_cluster(ClusterSpec::DriscollKraay {
-                    time_ids: tids,
+                    time_ids: tid_slice,
                     lags,
                 });
             }
@@ -1887,7 +2171,7 @@ impl GlmModel {
         let log_likelihood = config.family.log_likelihood(y, &mu, prior_weights, scale);
         let rf = rank as f64;
         let aic = -2.0 * log_likelihood + 2.0 * rf;
-        let bic = -2.0 * log_likelihood + (n as f64).ln() * rf;
+        let bic = -2.0 * log_likelihood + (n_act as f64).ln() * rf;
 
         Ok(GlmFit {
             family: config.family,

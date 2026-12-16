@@ -11,7 +11,8 @@ use so_core::{
 };
 use so_infer::{Estimate, GeneratedColumn, Rows};
 use so_linalg::{
-    accurate_mean, accurate_mean_and_residuals, dd_add_with_err, mean_estimate_parts, two_sum,
+    ColPivQrSolver, Mat, MatRef, accurate_mean, accurate_mean_and_residuals, dd_add_with_err,
+    mean_estimate_parts, two_sum,
 };
 use so_special::{NeumaierSum, norm_ppf};
 
@@ -170,6 +171,58 @@ pub(crate) fn validate_finite_scalar(name: &str, value: f64) -> SoResult<()> {
     Ok(())
 }
 
+/// Power-of-two standardize a sorted finite sample (`len >= 2`) into dimensionless `O(1)`
+/// z-scores `(y_i - mean) / s` (with sample SD `ddof = 1`) without `(yi - mu)` overflow
+/// near `±f64::MAX` or underflow on subnormals.
+pub(crate) fn standardize_sorted_sample(y: &[f64], context: &str) -> SoResult<Vec<f64>> {
+    let max_abs = y.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    if max_abs == 0.0 {
+        return Err(SoError::InvalidInput(format!(
+            "{context}: sample has zero variance"
+        )));
+    }
+    let mut y_sc: Vec<f64> = if max_abs < f64::MIN_POSITIVE {
+        const UP: f64 = f64::from_bits((1023_u64 + 512) << 52);
+        y.iter().map(|&v| (v * UP) * UP).collect()
+    } else {
+        y.to_vec()
+    };
+    let max_sc = y_sc.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    let exp = (((max_sc.to_bits() >> 52) & 0x7ff) as i32) - 1023;
+    if exp != 0 {
+        let neg = -exp;
+        let e1 = neg / 2;
+        let e2 = neg - e1;
+        let s1 = f64::from_bits(((1023 + e1) as u64) << 52);
+        let s2 = f64::from_bits(((1023 + e2) as u64) << 52);
+        for v in &mut y_sc {
+            *v = (*v * s1) * s2;
+        }
+    }
+    let parts = so_linalg::accurate_mean_and_residuals(&y_sc)?;
+    let max_r = parts
+        .residuals
+        .iter()
+        .fold(0.0_f64, |acc, &r| acc.max(r.abs()));
+    if !max_r.is_finite() || max_r == 0.0 {
+        return Err(SoError::InvalidInput(format!(
+            "{context}: sample has zero variance"
+        )));
+    }
+    let mut sse_unit = NeumaierSum::new();
+    for &r in &parts.residuals {
+        let u = r / max_r;
+        sse_unit.add(u * u);
+    }
+    let scale0 = max_r * (sse_unit.sum() / ((y.len() - 1) as f64)).sqrt();
+    if !scale0.is_finite() || scale0 <= 0.0 {
+        return Err(SoError::InvalidInput(format!(
+            "{context}: sample has zero variance"
+        )));
+    }
+    Ok(parts.residuals.iter().map(|&r| r / scale0).collect())
+}
+
 /// Map left-tail CDF, right-tail SF, and symmetric absolute-value SF to an exact p-value.
 #[inline]
 pub(crate) fn symmetric_p_value(cdf: f64, sf: f64, sf_abs: f64, alt: Alternative) -> f64 {
@@ -204,6 +257,36 @@ const POW2_NEG_512: f64 = f64::from_bits(((1023 - 512) as u64) << 52);
 
 /// Exact power-of-two factor $2^{+512}$ inverse to [`POW2_NEG_512`].
 const POW2_POS_512: f64 = f64::from_bits(((1023 + 512) as u64) << 52);
+
+/// Exact power-of-two column-equilibrated QR factorization returning
+/// `(qr, col_scales, scaled_mat)` where `scaled_mat[(i, j)] = a[(i, j)] / col_scales[j]`
+/// has unit $\ell_\infty$ scale (0-ULP mantissa preservation), preventing large-unit
+/// covariates from triggering false rank drops on intercept or indicator columns.
+pub(crate) fn factor_equilibrated_qr(
+    a: MatRef<'_, f64>,
+) -> SoResult<(ColPivQrSolver, Vec<f64>, Mat<f64>)> {
+    let m = a.nrows();
+    let n = a.ncols();
+    let mut scales = vec![1.0_f64; n];
+    let mut scaled = Mat::<f64>::zeros(m, n);
+    for j in 0..n {
+        let mut max_abs = 0.0_f64;
+        for i in 0..m {
+            max_abs = max_abs.max(a[(i, j)].abs());
+        }
+        let s = if max_abs > 0.0 && max_abs.is_finite() {
+            exact_pow2_scale_stats(max_abs)
+        } else {
+            1.0
+        };
+        scales[j] = s;
+        for i in 0..m {
+            scaled[(i, j)] = a[(i, j)] / s;
+        }
+    }
+    let qr = ColPivQrSolver::factor(scaled.as_ref(), None)?;
+    Ok((qr, scales, scaled))
+}
 
 /// Exact power-of-two scale extractor $2^{\lfloor \log_2 v \rfloor}$ for finite $v > 0$,
 /// supporting both IEEE-754 normals and subnormals with zero mantissa rounding.

@@ -7,12 +7,15 @@ use so_core::{
     validate_non_empty, validate_positive,
 };
 use so_dist::{ChiSquared, ContinuousDist, FisherF};
-use so_linalg::{ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, validate_finite_mat};
+use so_linalg::{
+    ColPivQrSolver, Mat, MatRef, accurate_mean_and_residuals, col_ref_from_slice, col_to_vec,
+    validate_finite_mat,
+};
 
 use crate::linear::LinearFit;
 use crate::utils::{
-    has_constant_column, mat_mul, mat_mul_t, mat_vec_mul, normal_inference, serde_mat,
-    std_errors_from_vcov, symmetrize, validate_xy,
+    exact_pow2_scale, factor_equilibrated_qr_mat, has_constant_column, mat_mul, mat_mul_t,
+    mat_vec_mul, normal_inference, serde_mat, std_errors_from_vcov, symmetrize, validate_xy,
 };
 
 /// Dual Lagrange-Multiplier ($\chi^2$) and finite-sample $F$ diagnostic test output
@@ -33,7 +36,7 @@ fn auxiliary_lm_f_test(
     f_name: &str,
 ) -> SoResult<LmFTestResult> {
     let n = z.nrows();
-    let qr = ColPivQrSolver::factor(z, None)?;
+    let (qr, _, _, z_eq) = factor_equilibrated_qr_mat(z, n)?;
     let rank = qr.rank();
     let has_const = has_constant_column(z);
     let q = if has_const {
@@ -54,9 +57,18 @@ fn auxiliary_lm_f_test(
         });
     }
 
-    let beta = col_to_vec(qr.solve_ls(col_ref_from_slice(target))?.as_ref());
-    let fitted = mat_vec_mul(z, &beta);
-    let rss: f64 = target
+    // Power-of-two scale target so RSS/TSS are immune to overflow/underflow at extreme scales.
+    let max_t = target.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    let t_scale = if max_t > 0.0 && max_t.is_finite() {
+        exact_pow2_scale(max_t)
+    } else {
+        1.0
+    };
+    let target_s: Vec<f64> = target.iter().map(|&v| v / t_scale).collect();
+
+    let beta_eq = col_to_vec(qr.solve_ls(col_ref_from_slice(&target_s))?.as_ref());
+    let fitted = mat_vec_mul(z_eq.as_ref(), &beta_eq);
+    let rss: f64 = target_s
         .iter()
         .zip(fitted.iter())
         .map(|(&yi, &fi)| (yi - fi).powi(2))
@@ -64,10 +76,10 @@ fn auxiliary_lm_f_test(
 
     let nf = n as f64;
     let tss: f64 = if has_const {
-        let mean = target.iter().sum::<f64>() / nf;
-        target.iter().map(|&yi| (yi - mean).powi(2)).sum()
+        let parts = accurate_mean_and_residuals(&target_s)?;
+        parts.residuals.iter().map(|&r| r * r).sum()
     } else {
-        target.iter().map(|&yi| yi * yi).sum()
+        target_s.iter().map(|&yi| yi * yi).sum()
     };
 
     let r2 = if tss > 0.0 {
@@ -138,42 +150,62 @@ pub fn breusch_pagan_test(x: MatRef<'_, f64>, resid: &[f64]) -> SoResult<LmFTest
 pub fn white_test(x: MatRef<'_, f64>, resid: &[f64]) -> SoResult<LmFTestResult> {
     let (n, p) = validate_xy("white_test", x, resid)?;
 
-    // Identify non-constant columns to form squares and cross-products without redundant duplicates.
-    let mut non_const_cols = Vec::new();
+    // Center and standardize non-constant predictors before forming squares and cross-products:
+    // the column space of [1, X, X \odot X] is affine-invariant while preventing x^2 overflow
+    // and kappa^2 amplification across extreme predictor scales.
+    let nf = n as f64;
+    let mut std_cols: Vec<Vec<f64>> = Vec::new();
+    let mut col_buf = vec![0.0_f64; n];
     for j in 0..p {
         let first = x[(0, j)];
-        let tol = 1e-12 * first.abs().max(1.0);
         let mut varies = false;
         for i in 1..n {
-            if (x[(i, j)] - first).abs() > tol {
+            if x[(i, j)] != first {
                 varies = true;
                 break;
             }
         }
-        if varies {
-            non_const_cols.push(j);
+        if !varies {
+            continue;
+        }
+        for (i, slot) in col_buf.iter_mut().enumerate() {
+            *slot = x[(i, j)];
+        }
+        let parts = accurate_mean_and_residuals(&col_buf)?;
+        let max_r = parts
+            .residuals
+            .iter()
+            .fold(0.0_f64, |acc, &r| acc.max(r.abs()));
+        if max_r == 0.0 || !max_r.is_finite() {
+            continue;
+        }
+        let s = exact_pow2_scale(max_r);
+        let ss: f64 = parts.residuals.iter().map(|&r| (r / s).powi(2)).sum();
+        let sd = s * (ss / nf).sqrt();
+        if sd > 0.0 && sd.is_finite() {
+            std_cols.push(parts.residuals.into_iter().map(|r| r / sd).collect());
         }
     }
-    if non_const_cols.is_empty() {
+    if std_cols.is_empty() {
         return Err(SoError::InvalidInput(
             "white_test requires at least one non-constant predictor column".to_owned(),
         ));
     }
 
-    let k = non_const_cols.len();
+    let k = std_cols.len();
     let total_cols = 1 + k + k * (k + 1) / 2;
     let mut aux = Mat::<f64>::zeros(n, total_cols);
     for i in 0..n {
         aux[(i, 0)] = 1.0;
         let mut col = 1usize;
-        for &j in &non_const_cols {
-            aux[(i, col)] = x[(i, j)];
+        for zcol in &std_cols {
+            aux[(i, col)] = zcol[i];
             col += 1;
         }
         for a in 0..k {
-            let ja = non_const_cols[a];
-            for &jb in &non_const_cols[a..] {
-                aux[(i, col)] = x[(i, ja)] * x[(i, jb)];
+            let za = std_cols[a][i];
+            for zcol_b in &std_cols[a..] {
+                aux[(i, col)] = za * zcol_b[i];
                 col += 1;
             }
         }
@@ -336,8 +368,8 @@ pub fn breusch_godfrey_test(
         }
     });
 
-    let qr0 = ColPivQrSolver::factor(x, None)?;
-    let qr1 = ColPivQrSolver::factor(aux.as_ref(), None)?;
+    let (qr0, _, _, x_eq) = factor_equilibrated_qr_mat(x, n)?;
+    let (qr1, _, _, aux_eq) = factor_equilibrated_qr_mat(aux.as_ref(), n)?;
     let rank1 = qr1.rank();
     let df_resid = (n as f64) - (rank1 as f64);
     if df_resid <= 0.0 {
@@ -348,23 +380,31 @@ pub fn breusch_godfrey_test(
         });
     }
 
-    let b0 = col_to_vec(qr0.solve_ls(col_ref_from_slice(resid))?.as_ref());
-    let fit0 = mat_vec_mul(x, &b0);
-    let rss0: f64 = resid
+    let max_e = resid.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    let e_scale = if max_e > 0.0 && max_e.is_finite() {
+        exact_pow2_scale(max_e)
+    } else {
+        1.0
+    };
+    let resid_s: Vec<f64> = resid.iter().map(|&e| e / e_scale).collect();
+
+    let b0 = col_to_vec(qr0.solve_ls(col_ref_from_slice(&resid_s))?.as_ref());
+    let fit0 = mat_vec_mul(x_eq.as_ref(), &b0);
+    let rss0: f64 = resid_s
         .iter()
         .zip(fit0.iter())
         .map(|(&e, &f)| (e - f).powi(2))
         .sum();
 
-    let b1 = col_to_vec(qr1.solve_ls(col_ref_from_slice(resid))?.as_ref());
-    let fit1 = mat_vec_mul(aux.as_ref(), &b1);
-    let rss1: f64 = resid
+    let b1 = col_to_vec(qr1.solve_ls(col_ref_from_slice(&resid_s))?.as_ref());
+    let fit1 = mat_vec_mul(aux_eq.as_ref(), &b1);
+    let rss1: f64 = resid_s
         .iter()
         .zip(fit1.iter())
         .map(|(&e, &f)| (e - f).powi(2))
         .sum();
 
-    let tss: f64 = resid.iter().map(|&e| e * e).sum();
+    let tss: f64 = resid_s.iter().map(|&e| e * e).sum();
     let r2 = if tss > 0.0 {
         (1.0 - rss1 / tss).clamp(0.0, 1.0)
     } else {
@@ -437,31 +477,53 @@ pub fn ramsey_reset_test(
         });
     }
 
-    let qr0 = ColPivQrSolver::factor(x, None)?;
+    let (qr0, _, _, x_eq) = factor_equilibrated_qr_mat(x, n)?;
     let rank0 = qr0.rank();
-    let beta0 = col_to_vec(qr0.solve_ls(col_ref_from_slice(y))?.as_ref());
-    let yhat = mat_vec_mul(x, &beta0);
-    let rss0: f64 = y
+    let max_y = y.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    let y_scale = if max_y > 0.0 && max_y.is_finite() {
+        exact_pow2_scale(max_y)
+    } else {
+        1.0
+    };
+    let y_s: Vec<f64> = y.iter().map(|&v| v / y_scale).collect();
+    let beta0_eq = col_to_vec(qr0.solve_ls(col_ref_from_slice(&y_s))?.as_ref());
+    let yhat = mat_vec_mul(x_eq.as_ref(), &beta0_eq);
+    let rss0: f64 = y_s
         .iter()
         .zip(yhat.iter())
         .map(|(&yi, &fi)| (yi - fi).powi(2))
         .sum();
 
-    // Scale fitted values by max |yhat| to prevent overflow at higher powers (F-test is invariant).
-    let scale = yhat
+    // Standardize fitted values to zero mean and unit SD before forming powers (F-test is affine-invariant).
+    let yhat_parts = accurate_mean_and_residuals(&yhat)?;
+    let max_abs_yhat = yhat.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    let max_r = yhat_parts
+        .residuals
         .iter()
-        .fold(0.0_f64, |acc, &v| acc.max(v.abs()))
-        .max(1.0);
+        .fold(0.0_f64, |acc, &r| acc.max(r.abs()));
+    let sd_yhat = if max_r > 0.0 && max_r.is_finite() {
+        let s = exact_pow2_scale(max_r);
+        let ss: f64 = yhat_parts.residuals.iter().map(|&r| (r / s).powi(2)).sum();
+        s * (ss / (n as f64)).sqrt()
+    } else {
+        0.0
+    };
+    if !sd_yhat.is_finite() || sd_yhat <= 64.0 * f64::EPSILON * max_abs_yhat || sd_yhat == 0.0 {
+        return Err(SoError::SingularMatrix(
+            "ramsey_reset_test: fitted values are numerically constant".to_owned(),
+        ));
+    }
+    let z_yhat: Vec<f64> = yhat_parts.residuals.iter().map(|&r| r / sd_yhat).collect();
 
     let x_aug = Mat::from_fn(n, p + n_powers, |i, j| {
         if j < p {
-            x[(i, j)]
+            x_eq[(i, j)]
         } else {
             let pow = (j - p + 2) as i32;
-            (yhat[i] / scale).powi(pow)
+            z_yhat[i].powi(pow)
         }
     });
-    let qr1 = ColPivQrSolver::factor(x_aug.as_ref(), None)?;
+    let (qr1, _, _, x_aug_eq) = factor_equilibrated_qr_mat(x_aug.as_ref(), n)?;
     let rank1 = qr1.rank();
     let df1 = rank1.saturating_sub(rank0);
     if df1 == 0 {
@@ -478,9 +540,9 @@ pub fn ramsey_reset_test(
         });
     }
 
-    let beta1 = col_to_vec(qr1.solve_ls(col_ref_from_slice(y))?.as_ref());
-    let yhat1 = mat_vec_mul(x_aug.as_ref(), &beta1);
-    let rss1: f64 = y
+    let beta1_eq = col_to_vec(qr1.solve_ls(col_ref_from_slice(&y_s))?.as_ref());
+    let yhat1 = mat_vec_mul(x_aug_eq.as_ref(), &beta1_eq);
+    let rss1: f64 = y_s
         .iter()
         .zip(yhat1.iter())
         .map(|(&yi, &fi)| (yi - fi).powi(2))

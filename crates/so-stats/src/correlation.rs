@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 use so_core::{Alternative, ConfInt, HypothesisTest, SoError, SoResult, validate_positive};
 use so_dist::{ContinuousDist, Normal, StudentT};
-use so_linalg::{ColPivQrSolver, Mat, MatRef, col_ref_from_slice, gram_xtx, validate_finite_mat};
+use so_linalg::{Mat, MatRef, col_ref_from_slice, gram_xtx, validate_finite_mat};
 use so_special::{NeumaierSum, norm_ppf};
 
 use crate::descriptive::{
@@ -662,12 +662,19 @@ pub fn partial_correlation(
     let mut design = Mat::<f64>::zeros(n, k + 1);
     for i in 0..n {
         design[(i, 0)] = 1.0;
-        for j in 0..k {
-            design[(i, j + 1)] = controls[(i, j)];
+    }
+    let mut col_buf = vec![0.0_f64; n];
+    for j in 0..k {
+        for (i, slot) in col_buf.iter_mut().enumerate() {
+            *slot = controls[(i, j)];
+        }
+        let parts = so_linalg::accurate_mean_and_residuals(&col_buf)?;
+        for (i, &r) in parts.residuals.iter().enumerate() {
+            design[(i, j + 1)] = r;
         }
     }
 
-    let qr = ColPivQrSolver::factor(design.as_ref(), None)?;
+    let (qr, _scales, design_eq) = crate::descriptive::factor_equilibrated_qr(design.as_ref())?;
     let rank = qr.rank();
     if n <= rank + 1 {
         return Err(SoError::InsufficientObservations {
@@ -686,7 +693,7 @@ pub fn partial_correlation(
         let mut pred_x = 0.0_f64;
         let mut pred_y = 0.0_f64;
         for j in 0..=k {
-            let d = design[(i, j)];
+            let d = design_eq[(i, j)];
             pred_x += d * bx[j];
             pred_y += d * by[j];
         }

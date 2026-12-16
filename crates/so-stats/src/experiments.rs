@@ -11,7 +11,7 @@ use so_core::{
     validate_probability,
 };
 use so_dist::{ContinuousDist, NoncentralT, Normal, StudentT};
-use so_linalg::{ColPivQrSolver, Mat, MatRef, col_ref_from_slice, gram_xtwx, validate_finite_mat};
+use so_linalg::{Mat, MatRef, col_ref_from_slice, gram_xtwx, validate_finite_mat};
 use so_optim::brent_root;
 use so_special::{
     NeumaierSum, gauss_legendre_nodes_weights, norm_cdf, norm_isf, norm_ppf, norm_sf,
@@ -597,14 +597,15 @@ pub fn cupac_lin_ab_test(
         });
     }
 
-    // Center covariates at grand mean.
-    let mut col_means = vec![0.0_f64; p];
+    // Center covariates at grand mean with two-part compensated residuals (shift-invariant).
+    let mut centered_covs = vec![vec![0.0_f64; n]; p];
     let mut col_buf = vec![0.0_f64; n];
-    for (j, mean_slot) in col_means.iter_mut().enumerate() {
+    for (j, slot_vec) in centered_covs.iter_mut().enumerate() {
         for (i, slot) in col_buf.iter_mut().enumerate() {
             *slot = covariates[(i, j)];
         }
-        *mean_slot = mean_unchecked(&col_buf);
+        let parts = so_linalg::accurate_mean_and_residuals(&col_buf)?;
+        *slot_vec = parts.residuals;
     }
 
     // Build interacted design W = [1, T, X_c, T * X_c] of dimension n x (2 + 2p).
@@ -614,14 +615,14 @@ pub fn cupac_lin_ab_test(
         let t_val = if tr { 1.0 } else { 0.0 };
         w[(i, 0)] = 1.0;
         w[(i, 1)] = t_val;
-        for (j, &mj) in col_means.iter().enumerate() {
-            let xc = covariates[(i, j)] - mj;
+        for (j, col_c) in centered_covs.iter().enumerate() {
+            let xc = col_c[i];
             w[(i, 2 + j)] = xc;
             w[(i, 2 + p + j)] = t_val * xc;
         }
     }
 
-    let qr = ColPivQrSolver::factor(w.as_ref(), None)?;
+    let (qr, scales, w_eq) = crate::descriptive::factor_equilibrated_qr(w.as_ref())?;
     let rank = qr.rank();
     if n <= rank {
         return Err(SoError::InsufficientObservations {
@@ -631,31 +632,36 @@ pub fn cupac_lin_ab_test(
         });
     }
 
-    let beta = qr.solve_ls(col_ref_from_slice(y))?;
-    let ate = beta[1];
+    let beta_eq = qr.solve_ls(col_ref_from_slice(y))?;
+    let ate = beta_eq[1] / scales[1];
 
-    // HC2 leverage-adjusted sandwich variance for beta[1].
+    // HC2 leverage-adjusted sandwich variance for beta[1] in equilibrated coordinates.
     let hat = qr.hat_diag();
     let mut omega = vec![0.0_f64; n];
     for (i, (&yi, &hi)) in y.iter().zip(hat.iter()).enumerate() {
+        if 1.0 - hi <= 1e-12 {
+            return Err(SoError::NumericalInstability(format!(
+                "cupac_lin_ab_test: HC2 leverage h[{i}] = {hi:.6} is too close to 1.0 for finite variance division"
+            )));
+        }
         let mut pred = 0.0_f64;
         for j in 0..ncols {
-            pred += w[(i, j)] * beta[j];
+            pred += w_eq[(i, j)] * beta_eq[j];
         }
         let resid = yi - pred;
-        omega[i] = (resid * resid) / (1.0 - hi).max(1e-12);
+        omega[i] = (resid * resid) / (1.0 - hi);
     }
 
-    let bread = qr.xtx_pinv()?;
-    let meat = gram_xtwx(w.as_ref(), &omega)?;
+    let bread_eq = qr.xtx_pinv()?;
+    let meat_eq = gram_xtwx(w_eq.as_ref(), &omega)?;
     let mut var_tau = NeumaierSum::new();
     for a in 0..ncols {
-        let b1a = bread[(1, a)];
+        let b1a = bread_eq[(1, a)];
         for c in 0..ncols {
-            var_tau.add(b1a * meat[(a, c)] * bread[(1, c)]);
+            var_tau.add(b1a * meat_eq[(a, c)] * bread_eq[(1, c)]);
         }
     }
-    let adj_var = var_tau.sum();
+    let adj_var = var_tau.sum() / (scales[1] * scales[1]);
     if adj_var <= 0.0 {
         return Err(SoError::InvalidInput(
             "cupac_lin_ab_test: HC2 variance of treatment effect is zero".to_owned(),

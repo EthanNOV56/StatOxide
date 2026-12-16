@@ -9,8 +9,8 @@ use so_core::{
 };
 use so_dist::Bijector;
 use so_linalg::{
-    CholeskySolver, ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec,
-    validate_finite_mat,
+    CholeskySolver, ColPivQrSolver, Mat, MatRef, SymEigSolver, accurate_mean_and_residuals,
+    col_ref_from_slice, col_to_vec, validate_finite_mat,
 };
 use so_optim::{
     Bounds, DiffObjective, FiniteDiffObjective, IrlsConfig, LbfgsConfig, OptimConfig,
@@ -19,16 +19,17 @@ use so_optim::{
 };
 use so_special::{
     digamma, expit, lgamma, log_ndtr, log_norm_sf, log1mexp, logaddexp, logit, logsumexp, norm_cdf,
-    norm_ppf, softplus, trigamma,
+    norm_ppf, softplus,
 };
 
 use crate::diagnostics::likelihood_ratio_test;
 use crate::glm::{GlmConfig, GlmFamily, GlmFit, GlmLink, GlmModel, MarginalEffectsResult};
 use crate::utils::{
-    CoefTableInput, HALF_LN_2PI, build_summary_table, has_constant_column, inverse_mills_ratio,
-    invert_symmetric_matrix, mat_mul, mat_mul_t, mat_t_mul, mat_vec_mul, norm_pdf,
-    normal_inference, resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize,
-    two_sided_normal_p, upper_mills_ratio, validate_xy,
+    CoefTableInput, HALF_LN_2PI, build_summary_table, exact_pow2_scale, factor_equilibrated_qr_mat,
+    has_constant_column, inverse_mills_ratio, invert_symmetric_matrix, mat_mul, mat_mul_t,
+    mat_t_mul, mat_vec_mul, norm_pdf, normal_inference, resolve_col_names, serde_mat,
+    standardize_design, std_errors_from_vcov, symmetrize, transform_vcov, two_sided_normal_p,
+    upper_mills_ratio, validate_xy,
 };
 
 /// Shared optimization and inference configuration for discrete-choice and censored MLEs.
@@ -455,100 +456,45 @@ impl MultinomialLogitFit {
     }
 }
 
-/// Locate the first non-zero constant (intercept) column of `x`, returning `(col_idx, value)`.
-fn find_constant_column(x: MatRef<'_, f64>) -> Option<(usize, f64)> {
-    let n = x.nrows();
-    let p = x.ncols();
-    if n == 0 {
-        return None;
+/// Overflow-safe equilibrated population standard deviation of compensated residuals.
+#[inline]
+fn pop_sd_from_residuals(residuals: &[f64]) -> f64 {
+    if residuals.is_empty() {
+        return 0.0;
     }
-    for j in 0..p {
-        let first = x[(0, j)];
-        if first.abs() <= 1e-12 {
-            continue;
-        }
-        let tol = 1e-12 * first.abs().max(1.0);
-        let mut is_const = true;
-        for i in 1..n {
-            if (x[(i, j)] - first).abs() > tol {
-                is_const = false;
-                break;
-            }
-        }
-        if is_const {
-            return Some((j, first));
-        }
+    let max_r = residuals.iter().fold(0.0_f64, |acc, &r| acc.max(r.abs()));
+    if max_r == 0.0 || !max_r.is_finite() {
+        return 0.0;
     }
-    None
+    let s = exact_pow2_scale(max_r);
+    let ss: f64 = residuals.iter().map(|&r| (r / s).powi(2)).sum();
+    s * (ss / (residuals.len() as f64)).sqrt()
 }
 
-/// Standardize non-constant columns of `x`, returning `(x_std, j1, intercept_col)` such that
-/// `X * J1 = X_std` identically and unstandardized coefficients satisfy `beta_c = J1 * beta_std_c`.
-fn standardize_design_for_mnlogit(x: MatRef<'_, f64>) -> (Mat<f64>, Mat<f64>, Option<usize>) {
-    let n = x.nrows();
-    let p = x.ncols();
-    let nf = n as f64;
-    let mut x_std = Mat::<f64>::zeros(n, p);
-    let mut j1 = Mat::<f64>::zeros(p, p);
-
-    if let Some((ic, c_val)) = find_constant_column(x) {
-        j1[(ic, ic)] = 1.0 / c_val;
-        for i in 0..n {
-            x_std[(i, ic)] = 1.0;
-        }
-        for j in 0..p {
-            if j == ic {
-                continue;
-            }
-            let mut sum = 0.0_f64;
-            for i in 0..n {
-                sum += x[(i, j)];
-            }
-            let mean_j = sum / nf;
-            let mut ss = 0.0_f64;
-            for i in 0..n {
-                let d = x[(i, j)] - mean_j;
-                ss += d * d;
-            }
-            let std_j = (ss / nf).sqrt();
-            if std_j > 1e-12 {
-                let inv_s = 1.0 / std_j;
-                for i in 0..n {
-                    x_std[(i, j)] = (x[(i, j)] - mean_j) * inv_s;
-                }
-                j1[(j, j)] = inv_s;
-                j1[(ic, j)] = -mean_j * inv_s / c_val;
-            } else {
-                for i in 0..n {
-                    x_std[(i, j)] = x[(i, j)];
-                }
-                j1[(j, j)] = 1.0;
-            }
-        }
-        (x_std, j1, Some(ic))
-    } else {
-        for j in 0..p {
-            let mut ss = 0.0_f64;
-            for i in 0..n {
-                let v = x[(i, j)];
-                ss += v * v;
-            }
-            let rms_j = (ss / nf).sqrt();
-            if rms_j > 1e-12 {
-                let inv_s = 1.0 / rms_j;
-                for i in 0..n {
-                    x_std[(i, j)] = x[(i, j)] * inv_s;
-                }
-                j1[(j, j)] = inv_s;
-            } else {
-                for i in 0..n {
-                    x_std[(i, j)] = x[(i, j)];
-                }
-                j1[(j, j)] = 1.0;
-            }
-        }
-        (x_std, j1, None)
+/// Compute minimum relative eigenvalue of `h_final` whitened by the diagonal of null
+/// information `h_null`, detecting complete/quasi-complete separation curvature collapse.
+fn min_relative_fisher_eig(h_null: MatRef<'_, f64>, h_final: MatRef<'_, f64>) -> Option<f64> {
+    let d = h_null.nrows();
+    if d == 0 || h_null.ncols() != d || h_final.nrows() != d || h_final.ncols() != d {
+        return None;
     }
+    let mut inv_sqrt = Vec::with_capacity(d);
+    for j in 0..d {
+        let dj = h_null[(j, j)];
+        if !dj.is_finite() || dj <= 0.0 {
+            return None;
+        }
+        inv_sqrt.push(1.0 / dj.sqrt());
+    }
+    let rel = Mat::from_fn(d, d, |i, j| {
+        0.5 * (h_final[(i, j)] + h_final[(j, i)]) * inv_sqrt[i] * inv_sqrt[j]
+    });
+    if !rel.as_ref().is_all_finite() {
+        return None;
+    }
+    SymEigSolver::factor(rel.as_ref())
+        .ok()
+        .map(|eig| eig.eigenvalues()[0])
 }
 
 /// Apply block-diagonal `(I_{km1} \otimes J1) * theta_std`.
@@ -756,8 +702,25 @@ impl MultinomialLogit {
         let km1 = n_classes - 1;
         let dim = km1 * p;
 
+        if config.ridge == 0.0 {
+            let (qr_x, _, _, _) = factor_equilibrated_qr_mat(x, n)?;
+            if qr_x.rank() < p {
+                return Err(SoError::SingularMatrix(format!(
+                    "MultinomialLogit::fit: design matrix is rank-deficient (rank {} < {p})",
+                    qr_x.rank()
+                )));
+            }
+            for (cls, &cnt) in counts.iter().enumerate() {
+                if cnt == 0 {
+                    return Err(SoError::NumericalInstability(format!(
+                        "MultinomialLogit::fit: class {cls} has zero observations (complete separation)"
+                    )));
+                }
+            }
+        }
+
         // Standardize predictor columns for scale-invariant Newton/TR/L-BFGS conditioning.
-        let (x_std, j1, intercept_col) = standardize_design_for_mnlogit(x);
+        let (x_std, j1, intercept_col) = standardize_design(x)?;
         let mut theta_std0 = vec![0.0_f64; dim];
         if let Some(ic) = intercept_col {
             let base_cnt = counts[0].max(1) as f64;
@@ -778,8 +741,41 @@ impl MultinomialLogit {
         let theta_unstd = apply_block_j1(j1.as_ref(), &theta_std, km1, p);
 
         let (theta_final, converged, iterations, vcov) = if config.ridge == 0.0 {
+            let hess_null = std_obj.hessian(&theta_std0)?;
             let hess_std = std_obj.hessian(&theta_std)?;
-            let vcov_std = invert_symmetric_matrix(hess_std.as_ref())?;
+            let max_abs_theta = theta_std.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+            let min_rel = min_relative_fisher_eig(hess_null.as_ref(), hess_std.as_ref());
+            let sep_collapsed = min_rel.is_none_or(|ev| !ev.is_finite() || ev <= 1e-6)
+                && (max_abs_theta >= 10.0 || !conv_std);
+            if sep_collapsed {
+                return Err(SoError::NumericalInstability(
+                    "MultinomialLogit::fit: complete or quasi-complete separation detected"
+                        .to_owned(),
+                ));
+            }
+            let vcov_std = invert_symmetric_matrix(hess_std.as_ref()).map_err(|err| {
+                if max_abs_theta >= 10.0 || !conv_std {
+                    SoError::NumericalInstability(
+                        "MultinomialLogit::fit: complete or quasi-complete separation caused singular Fisher information"
+                            .to_owned(),
+                    )
+                } else {
+                    err
+                }
+            })?;
+            if !conv_std {
+                let mut g_end = vec![0.0_f64; dim];
+                let _ = std_obj.value_and_grad(&theta_std, &mut g_end);
+                let gnorm = g_end.iter().fold(0.0_f64, |acc, &g| acc.max(g.abs()));
+                return Err(SoError::ConvergenceFailure {
+                    algorithm: "MultinomialLogit".to_owned(),
+                    iterations: iters_std,
+                    detail: format!(
+                        "failed to converge within {} iterations (grad_inf = {gnorm:.3e})",
+                        config.optim.max_iter
+                    ),
+                });
+            }
             let vcov_orig = apply_block_j1_vcov(j1.as_ref(), vcov_std.as_ref(), km1, p);
             (theta_unstd, conv_std, iters_std, vcov_orig)
         } else {
@@ -791,6 +787,19 @@ impl MultinomialLogit {
             };
             let (theta_pen, conv_pen, iters_pen) =
                 solve_mnlogit_objective(&pen_obj, &theta_unstd, config)?;
+            if !conv_pen {
+                let mut g_end = vec![0.0_f64; dim];
+                let _ = pen_obj.value_and_grad(&theta_pen, &mut g_end);
+                let gnorm = g_end.iter().fold(0.0_f64, |acc, &g| acc.max(g.abs()));
+                return Err(SoError::ConvergenceFailure {
+                    algorithm: "MultinomialLogit".to_owned(),
+                    iterations: iters_pen,
+                    detail: format!(
+                        "failed to converge within {} iterations (grad_inf = {gnorm:.3e})",
+                        config.optim.max_iter
+                    ),
+                });
+            }
             let hess = pen_obj.hessian(&theta_pen)?;
             let vcov_pen = invert_symmetric_matrix(hess.as_ref())?;
             (theta_pen, conv_pen, iters_pen, vcov_pen)
@@ -1103,11 +1112,21 @@ impl OrderedModel {
             });
         }
         validate_finite_mat("x", x)?;
-        if has_constant_column(x) {
-            return Err(SoError::InvalidInput(
-                "OrderedModel::fit: design matrix must not contain a constant intercept column (absorbed by cutpoints)"
-                    .to_owned(),
-            ));
+        for j in 0..p {
+            let first = x[(0, j)];
+            let mut is_const = true;
+            for i in 1..n {
+                if x[(i, j)] != first {
+                    is_const = false;
+                    break;
+                }
+            }
+            if is_const {
+                return Err(SoError::InvalidInput(
+                    "OrderedModel::fit: design matrix must not contain a constant intercept column (absorbed by cutpoints)"
+                        .to_owned(),
+                ));
+            }
         }
 
         let max_level = y_levels.iter().copied().max().unwrap_or(0);
@@ -1129,9 +1148,43 @@ impl OrderedModel {
             }
         }
 
+        // Standardize predictors (mean-center and unit-SD scale) so cutpoints and slopes
+        // are O(1) and collinearity with the implicit intercept is detected directly.
+        let nf = n as f64;
+        let mut means = vec![0.0_f64; p];
+        let mut stds = vec![1.0_f64; p];
+        let mut x_std = Mat::<f64>::zeros(n, p);
+        for j in 0..p {
+            let mut col = Vec::with_capacity(n);
+            for i in 0..n {
+                col.push(x[(i, j)]);
+            }
+            let parts = accurate_mean_and_residuals(&col)?;
+            let std_j = pop_sd_from_residuals(&parts.residuals);
+            if !std_j.is_finite() || std_j == 0.0 {
+                return Err(SoError::InvalidInput(
+                    "OrderedModel::fit: design matrix must not contain a constant intercept column (absorbed by cutpoints)"
+                        .to_owned(),
+                ));
+            }
+            means[j] = parts.mean;
+            stds[j] = std_j;
+            for (i, &r) in parts.residuals.iter().enumerate() {
+                x_std[(i, j)] = r / std_j;
+            }
+        }
+        if config.ridge == 0.0 {
+            let (qr_std, _, _, _) = factor_equilibrated_qr_mat(x_std.as_ref(), n)?;
+            if qr_std.rank() < p {
+                return Err(SoError::SingularMatrix(format!(
+                    "OrderedModel::fit: centered design matrix is rank-deficient (rank {} < {p})",
+                    qr_std.rank()
+                )));
+            }
+        }
+
         // Empirical marginal cumulative probabilities give well-conditioned initial cutpoints.
         let km1 = n_levels - 1;
-        let nf = n as f64;
         let mut cum = 0usize;
         let mut alpha_init = Vec::with_capacity(km1);
         for &cnt in counts.iter().take(km1) {
@@ -1142,25 +1195,113 @@ impl OrderedModel {
         let mut theta0 = vec![0.0_f64; p + km1];
         theta0[p..].copy_from_slice(&z_init);
 
-        let obj = OrderedUnconstrainedObj {
-            x,
-            y: y_levels,
-            n_levels,
-            link,
-            ridge: config.ridge,
-        };
-        let res = minimize_lbfgs(&obj, &theta0, &config.lbfgs_config())?;
-        let beta = res.x[..p].to_vec();
-        let cutpoints = Bijector::Ordered.forward(&res.x[p..])?;
+        let (beta, cutpoints, vcov, converged, iterations) = if config.ridge == 0.0 {
+            let std_obj = OrderedUnconstrainedObj {
+                x: x_std.as_ref(),
+                y: y_levels,
+                n_levels,
+                link,
+                ridge: 0.0,
+            };
+            let res = minimize_lbfgs(&std_obj, &theta0, &config.lbfgs_config())?;
+            let beta_std = res.x[..p].to_vec();
+            let alpha_std = Bijector::Ordered.forward(&res.x[p..])?;
 
-        // Observed Hessian directly in (beta, alpha) space.
-        let direct_obj = OrderedDirectObj { inner: &obj };
-        let fd = FiniteDiffObjective::new(&direct_obj).with_richardson_hessian(true);
-        let mut direct_params = Vec::with_capacity(p + km1);
-        direct_params.extend_from_slice(&beta);
-        direct_params.extend_from_slice(&cutpoints);
-        let hess = fd.hessian(&direct_params)?;
-        let vcov = invert_symmetric_matrix(hess.as_ref())?;
+            let direct_std = OrderedDirectObj { inner: &std_obj };
+            let fd = FiniteDiffObjective::new(&direct_std).with_richardson_hessian(true);
+            let mut null_direct = vec![0.0_f64; p + km1];
+            null_direct[p..].copy_from_slice(&alpha_init);
+            let hess_null = fd.hessian(&null_direct)?;
+
+            let mut direct_std_params = Vec::with_capacity(p + km1);
+            direct_std_params.extend_from_slice(&beta_std);
+            direct_std_params.extend_from_slice(&alpha_std);
+            let hess_std = fd.hessian(&direct_std_params)?;
+
+            let max_abs_beta = beta_std.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+            let min_rel = min_relative_fisher_eig(hess_null.as_ref(), hess_std.as_ref());
+            if min_rel.is_none_or(|ev| !ev.is_finite() || ev <= 1e-6)
+                && (max_abs_beta >= 10.0 || !res.converged)
+            {
+                return Err(SoError::NumericalInstability(
+                    "OrderedModel::fit: complete or quasi-complete separation detected".to_owned(),
+                ));
+            }
+            let vcov_std = invert_symmetric_matrix(hess_std.as_ref()).map_err(|err| {
+                if max_abs_beta >= 10.0 || !res.converged {
+                    SoError::NumericalInstability(
+                        "OrderedModel::fit: complete or quasi-complete separation caused singular Fisher information"
+                            .to_owned(),
+                    )
+                } else {
+                    err
+                }
+            })?;
+            if !res.converged {
+                return Err(SoError::ConvergenceFailure {
+                    algorithm: "OrderedModel".to_owned(),
+                    iterations: res.iterations,
+                    detail: format!(
+                        "failed to converge within {} iterations (grad_norm = {:.3e})",
+                        config.optim.max_iter, res.grad_norm
+                    ),
+                });
+            }
+
+            // Map standardized (beta_std, alpha_std) back to original (beta, alpha):
+            // beta_j = beta_std_j / std_j, alpha_k = alpha_std_k + sum_j (mean_j / std_j) * beta_std_j.
+            let beta: Vec<f64> = beta_std
+                .iter()
+                .zip(stds.iter())
+                .map(|(&b, &s)| b / s)
+                .collect();
+            let shift: f64 = beta.iter().zip(means.iter()).map(|(&b, &m)| b * m).sum();
+            let cutpoints: Vec<f64> = alpha_std.iter().map(|&a| a + shift).collect();
+
+            let dim = p + km1;
+            let mut j_map = Mat::<f64>::zeros(dim, dim);
+            for j in 0..p {
+                j_map[(j, j)] = 1.0 / stds[j];
+            }
+            for k in 0..km1 {
+                j_map[(p + k, p + k)] = 1.0;
+                for j in 0..p {
+                    j_map[(p + k, j)] = means[j] / stds[j];
+                }
+            }
+            let vcov = transform_vcov(j_map.as_ref(), vcov_std.as_ref());
+            (beta, cutpoints, vcov, res.converged, res.iterations)
+        } else {
+            let obj = OrderedUnconstrainedObj {
+                x,
+                y: y_levels,
+                n_levels,
+                link,
+                ridge: config.ridge,
+            };
+            let res = minimize_lbfgs(&obj, &theta0, &config.lbfgs_config())?;
+            if !res.converged {
+                return Err(SoError::ConvergenceFailure {
+                    algorithm: "OrderedModel".to_owned(),
+                    iterations: res.iterations,
+                    detail: format!(
+                        "failed to converge within {} iterations (grad_norm = {:.3e})",
+                        config.optim.max_iter, res.grad_norm
+                    ),
+                });
+            }
+            let beta = res.x[..p].to_vec();
+            let cutpoints = Bijector::Ordered.forward(&res.x[p..])?;
+            let direct_obj = OrderedDirectObj { inner: &obj };
+            let fd = FiniteDiffObjective::new(&direct_obj).with_richardson_hessian(true);
+            let mut direct_params = Vec::with_capacity(p + km1);
+            direct_params.extend_from_slice(&beta);
+            direct_params.extend_from_slice(&cutpoints);
+            let hess = fd.hessian(&direct_params)?;
+            let vcov = invert_symmetric_matrix(hess.as_ref())?;
+            (beta, cutpoints, vcov, res.converged, res.iterations)
+        };
+
         let all_se = std_errors_from_vcov(vcov.as_ref());
         let std_errors = all_se[..p].to_vec();
         let cutpoint_std_errors = all_se[p..].to_vec();
@@ -1193,8 +1334,8 @@ impl OrderedModel {
             log_likelihood: ll,
             aic,
             bic,
-            converged: res.converged,
-            iterations: res.iterations,
+            converged,
+            iterations,
         })
     }
 }
@@ -1208,57 +1349,12 @@ struct NegBinObj<'a> {
     y: &'a [f64],
 }
 
-impl NegBinObj<'_> {
-    fn analytic_hessian(&self, params: &[f64]) -> Mat<f64> {
-        let n = self.x.nrows();
-        let p = self.x.ncols();
-        let beta = &params[..p];
-        let alpha = params[p].max(1e-10);
-        let r = 1.0 / alpha;
-        let mut hess = Mat::<f64>::zeros(p + 1, p + 1);
-
-        for (i, &yi) in self.y.iter().enumerate().take(n) {
-            let mut eta = 0.0_f64;
-            for (j, &bj) in beta.iter().enumerate() {
-                eta += self.x[(i, j)] * bj;
-            }
-            let mu = eta.clamp(-30.0, 30.0).exp();
-            let denom = 1.0 + alpha * mu;
-            let w_bb = mu * (1.0 + alpha * yi) / (denom * denom);
-            let w_ba = mu * (yi - mu) / (denom * denom);
-
-            for a in 0..p {
-                let xa = self.x[(i, a)];
-                hess[(a, p)] += w_ba * xa;
-                hess[(p, a)] += w_ba * xa;
-                for b in a..p {
-                    let val = w_bb * xa * self.x[(i, b)];
-                    hess[(a, b)] += val;
-                    if a != b {
-                        hess[(b, a)] += val;
-                    }
-                }
-            }
-
-            let rp_mu = r + mu;
-            let g_r = digamma(yi + r) - digamma(r) + (r / rp_mu).ln() + (mu - yi) / rp_mu;
-            let h_rr =
-                trigamma(yi + r) - trigamma(r) + mu / (r * rp_mu) - (mu - yi) / (rp_mu * rp_mu);
-            let r2 = r * r;
-            let d2_ll_da2 = r2 * r2 * h_rr + 2.0 * r2 * r * g_r;
-            hess[(p, p)] -= d2_ll_da2;
-        }
-        symmetrize(&mut hess);
-        hess
-    }
-}
-
 impl ScalarObjective for NegBinObj<'_> {
     fn value(&self, params: &[f64]) -> SoResult<f64> {
         let n = self.x.nrows();
         let p = self.x.ncols();
         let beta = &params[..p];
-        let alpha = params[p].max(1e-10);
+        let alpha = params[p].clamp(-40.0, 20.0).exp();
         let r = 1.0 / alpha;
         let mut nll = 0.0_f64;
 
@@ -1267,10 +1363,9 @@ impl ScalarObjective for NegBinObj<'_> {
             for (j, &bj) in beta.iter().enumerate() {
                 eta += self.x[(i, j)] * bj;
             }
-            let mu = eta.clamp(-30.0, 30.0).exp();
-            let ll_i = lgamma(yi + r) - lgamma(r) - lgamma(yi + 1.0)
-                + r * (r / (r + mu)).ln()
-                + yi * (mu / (r + mu)).ln();
+            let eta_c = eta.clamp(-30.0, 30.0);
+            let mu = eta_c.exp();
+            let (ll_i, _) = nb2_log_pmf_and_ln_p0(yi, eta_c, mu, alpha, r);
             nll -= ll_i;
         }
         Ok(nll)
@@ -1282,7 +1377,7 @@ impl DiffObjective for NegBinObj<'_> {
         let n = self.x.nrows();
         let p = self.x.ncols();
         let beta = &params[..p];
-        let alpha = params[p].max(1e-10);
+        let alpha = params[p].clamp(-40.0, 20.0).exp();
         let r = 1.0 / alpha;
         grad.fill(0.0);
         let mut nll = 0.0_f64;
@@ -1292,19 +1387,17 @@ impl DiffObjective for NegBinObj<'_> {
             for (j, &bj) in beta.iter().enumerate() {
                 eta += self.x[(i, j)] * bj;
             }
-            let mu = eta.clamp(-30.0, 30.0).exp();
-            let rp_mu = r + mu;
-            let ll_i = lgamma(yi + r) - lgamma(r) - lgamma(yi + 1.0)
-                + r * (r / rp_mu).ln()
-                + yi * (mu / rp_mu).ln();
+            let eta_c = eta.clamp(-30.0, 30.0);
+            let mu = eta_c.exp();
+            let (ll_i, _) = nb2_log_pmf_and_ln_p0(yi, eta_c, mu, alpha, r);
             nll -= ll_i;
 
             let score_eta = (yi - mu) / (1.0 + alpha * mu);
             for (j, slot) in grad[..p].iter_mut().enumerate() {
                 *slot -= score_eta * self.x[(i, j)];
             }
-            let g_r = digamma(yi + r) - digamma(r) + (r / rp_mu).ln() + (mu - yi) / rp_mu;
-            grad[p] += r * r * g_r;
+            let (r2_g_r, _) = nb2_neg_dalpha_terms(yi, mu, alpha, r);
+            grad[p] += alpha * r2_g_r;
         }
         Ok(nll)
     }
@@ -1378,9 +1471,19 @@ impl NegBinModel {
         config.validate()?;
         let (n, p) = validate_xy("NegBinModel::fit", x, y)?;
         GlmFamily::Poisson.validate_response(y)?;
+        let (qr_x, _, _, _) = factor_equilibrated_qr_mat(x, n)?;
+        if qr_x.rank() < p {
+            return Err(SoError::SingularMatrix(format!(
+                "NegBinModel::fit: design matrix is rank-deficient (rank {} < {p})",
+                qr_x.rank()
+            )));
+        }
+
+        // Standardize predictors so L-BFGS-B and observed Hessian are scale-invariant.
+        let (x_std, j1, _) = standardize_design(x)?;
 
         // Warm-start beta from Poisson GLM and alpha from method of moments.
-        let pois = GlmModel::fit(x, y, &GlmConfig::new(GlmFamily::Poisson), None)?;
+        let pois = GlmModel::fit(x_std.as_ref(), y, &GlmConfig::new(GlmFamily::Poisson), None)?;
         let mut mom_num = 0.0_f64;
         let mut mom_den = 0.0_f64;
         for (&yi, &mi) in y.iter().zip(pois.mu.iter()) {
@@ -1395,19 +1498,49 @@ impl NegBinModel {
 
         let mut x0 = Vec::with_capacity(p + 1);
         x0.extend_from_slice(&pois.coefficients);
-        x0.push(alpha0);
+        x0.push(alpha0.ln());
 
         let mut bound_pairs = vec![(None, None); p];
-        bound_pairs.push((Some(1e-8), Some(1e5)));
+        bound_pairs.push((Some(-28.0), Some(12.0)));
         let bounds = Bounds::new(bound_pairs)?;
 
-        let obj = NegBinObj { x, y };
+        let obj = NegBinObj {
+            x: x_std.as_ref(),
+            y,
+        };
         let res = minimize_lbfgs_b(&obj, &x0, &bounds, &config.lbfgs_config())?;
-        let beta = res.x[..p].to_vec();
-        let alpha = res.x[p];
+        if !res.converged {
+            return Err(SoError::ConvergenceFailure {
+                algorithm: "NegBinModel".to_owned(),
+                iterations: res.iterations,
+                detail: format!(
+                    "failed to converge within {} iterations (grad_norm = {:.3e})",
+                    config.optim.max_iter, res.grad_norm
+                ),
+            });
+        }
+        let beta_std = &res.x[..p];
+        let phi_hat = res.x[p];
+        if phi_hat <= -25.0 {
+            return Err(SoError::NumericalInstability(
+                "NegBinModel::fit: NB2 overdispersion collapsed to Poisson boundary (alpha -> 0)"
+                    .to_owned(),
+            ));
+        }
+        let alpha = phi_hat.exp();
 
-        let hess = obj.analytic_hessian(&res.x);
-        let vcov = invert_symmetric_matrix(hess.as_ref())?;
+        let fd = FiniteDiffObjective::new(&obj).with_richardson_hessian(true);
+        let hess_std = fd.hessian(&res.x)?;
+        let vcov_std = invert_symmetric_matrix(hess_std.as_ref())?;
+        let beta = mat_vec_mul(j1.as_ref(), beta_std);
+        let mut j_full = Mat::<f64>::zeros(p + 1, p + 1);
+        for a in 0..p {
+            for b in 0..p {
+                j_full[(a, b)] = j1[(a, b)];
+            }
+        }
+        j_full[(p, p)] = alpha;
+        let vcov = transform_vcov(j_full.as_ref(), vcov_std.as_ref());
         let all_se = std_errors_from_vcov(vcov.as_ref());
         let std_errors = all_se[..p].to_vec();
         let alpha_std_error = all_se[p];
@@ -1468,7 +1601,7 @@ impl ZeroInflatedObj<'_> {
         let gamma = &params[pc..pc + pz];
         let alpha = match self.kind {
             ZeroInflatedKind::Zip => 0.0,
-            ZeroInflatedKind::Zinb => params[pc + pz].max(1e-8),
+            ZeroInflatedKind::Zinb => params[pc + pz].clamp(-40.0, 20.0).exp(),
         };
         let mut lls = Vec::with_capacity(n);
 
@@ -1477,7 +1610,8 @@ impl ZeroInflatedObj<'_> {
             for (j, &bj) in beta.iter().enumerate() {
                 eta_c += self.x_count[(i, j)] * bj;
             }
-            let mu = eta_c.clamp(-25.0, 25.0).exp();
+            let eta_c_clamped = eta_c.clamp(-25.0, 25.0);
+            let mu = eta_c_clamped.exp();
             let mut eta_z = 0.0_f64;
             for (j, &gj) in gamma.iter().enumerate() {
                 eta_z += self.x_inflate[(i, j)] * gj;
@@ -1490,18 +1624,16 @@ impl ZeroInflatedObj<'_> {
                     ZeroInflatedKind::Zip => -mu,
                     ZeroInflatedKind::Zinb => {
                         let r = 1.0 / alpha;
-                        r * (r / (r + mu)).ln()
+                        -r * (alpha * mu).ln_1p()
                     }
                 };
                 logaddexp(ln_pi, ln_1m_pi + ln_p0)
             } else {
                 let ln_cnt = match self.kind {
-                    ZeroInflatedKind::Zip => yi * mu.ln() - mu - lgamma(yi + 1.0),
+                    ZeroInflatedKind::Zip => yi * eta_c_clamped - mu - lgamma(yi + 1.0),
                     ZeroInflatedKind::Zinb => {
                         let r = 1.0 / alpha;
-                        lgamma(yi + r) - lgamma(r) - lgamma(yi + 1.0)
-                            + r * (r / (r + mu)).ln()
-                            + yi * (mu / (r + mu)).ln()
+                        nb2_log_pmf_and_ln_p0(yi, eta_c_clamped, mu, alpha, r).0
                     }
                 };
                 ln_1m_pi + ln_cnt
@@ -1535,7 +1667,7 @@ impl DiffObjective for ZeroInflatedObj<'_> {
         let gamma = &params[pc..pc + pz];
         let alpha = match self.kind {
             ZeroInflatedKind::Zip => 0.0,
-            ZeroInflatedKind::Zinb => params[pc + pz].max(1e-8),
+            ZeroInflatedKind::Zinb => params[pc + pz].clamp(-40.0, 20.0).exp(),
         };
         grad.fill(0.0);
         let mut nll = 0.0_f64;
@@ -1545,7 +1677,8 @@ impl DiffObjective for ZeroInflatedObj<'_> {
             for (j, &bj) in beta.iter().enumerate() {
                 eta_c += self.x_count[(i, j)] * bj;
             }
-            let mu = eta_c.clamp(-25.0, 25.0).exp();
+            let eta_c_clamped = eta_c.clamp(-25.0, 25.0);
+            let mu = eta_c_clamped.exp();
 
             let mut eta_z = 0.0_f64;
             for (j, &gj) in gamma.iter().enumerate() {
@@ -1556,15 +1689,14 @@ impl DiffObjective for ZeroInflatedObj<'_> {
             let ln_1m_pi = -softplus(eta_z);
 
             if yi == 0.0 {
-                let (ln_p0, dlnp0_deta_c, dlnp0_da) = match self.kind {
+                let (ln_p0, dlnp0_deta_c, neg_dlnp0_da) = match self.kind {
                     ZeroInflatedKind::Zip => (-mu, -mu, 0.0),
                     ZeroInflatedKind::Zinb => {
                         let r = 1.0 / alpha;
-                        let rp_mu = r + mu;
-                        let lp0 = r * (r / rp_mu).ln();
+                        let lp0 = -r * (alpha * mu).ln_1p();
                         let dl_ec = -mu / (1.0 + alpha * mu);
-                        let dl_dr = (r / rp_mu).ln() + mu / rp_mu;
-                        (lp0, dl_ec, -r * r * dl_dr)
+                        let (_, r2_dlnp0_dr) = nb2_neg_dalpha_terms(0.0, mu, alpha, r);
+                        (lp0, dl_ec, r2_dlnp0_dr)
                     }
                 };
                 let ln_tot = logaddexp(ln_pi, ln_1m_pi + ln_p0);
@@ -1584,21 +1716,19 @@ impl DiffObjective for ZeroInflatedObj<'_> {
                     *slot -= d_ec * self.x_count[(i, j)];
                 }
                 if matches!(self.kind, ZeroInflatedKind::Zinb) {
-                    grad[pc + pz] -= w_cnt * dlnp0_da;
+                    grad[pc + pz] += alpha * w_cnt * neg_dlnp0_da;
                 }
             } else {
-                let (ln_cnt, d_ec, d_da) = match self.kind {
-                    ZeroInflatedKind::Zip => (yi * mu.ln() - mu - lgamma(yi + 1.0), yi - mu, 0.0),
+                let (ln_cnt, d_ec, neg_d_da) = match self.kind {
+                    ZeroInflatedKind::Zip => {
+                        (yi * eta_c_clamped - mu - lgamma(yi + 1.0), yi - mu, 0.0)
+                    }
                     ZeroInflatedKind::Zinb => {
                         let r = 1.0 / alpha;
-                        let rp_mu = r + mu;
-                        let lc = lgamma(yi + r) - lgamma(r) - lgamma(yi + 1.0)
-                            + r * (r / rp_mu).ln()
-                            + yi * (mu / rp_mu).ln();
+                        let (lc, _) = nb2_log_pmf_and_ln_p0(yi, eta_c_clamped, mu, alpha, r);
                         let dec = (yi - mu) / (1.0 + alpha * mu);
-                        let g_r =
-                            digamma(yi + r) - digamma(r) + (r / rp_mu).ln() + (mu - yi) / rp_mu;
-                        (lc, dec, -r * r * g_r)
+                        let (r2_g_r, _) = nb2_neg_dalpha_terms(yi, mu, alpha, r);
+                        (lc, dec, r2_g_r)
                     }
                 };
                 nll -= ln_1m_pi + ln_cnt;
@@ -1611,7 +1741,7 @@ impl DiffObjective for ZeroInflatedObj<'_> {
                     *slot -= d_ec * self.x_count[(i, j)];
                 }
                 if matches!(self.kind, ZeroInflatedKind::Zinb) {
-                    grad[pc + pz] -= d_da;
+                    grad[pc + pz] += alpha * neg_d_da;
                 }
             }
         }
@@ -1732,10 +1862,37 @@ impl ZeroInflatedModel {
         validate_finite_mat("x_inflate", x_inflate)?;
         GlmFamily::Poisson.validate_response(y)?;
 
+        if config.ridge == 0.0 {
+            let (qr_c, _, _, _) = factor_equilibrated_qr_mat(x_count, n)?;
+            if qr_c.rank() < pc {
+                return Err(SoError::SingularMatrix(format!(
+                    "ZeroInflatedModel::fit: x_count is rank-deficient (rank {} < {pc})",
+                    qr_c.rank()
+                )));
+            }
+            let (qr_z, _, _, _) = factor_equilibrated_qr_mat(x_inflate, n)?;
+            if qr_z.rank() < pz {
+                return Err(SoError::SingularMatrix(format!(
+                    "ZeroInflatedModel::fit: x_inflate is rank-deficient (rank {} < {pz})",
+                    qr_z.rank()
+                )));
+            }
+        }
+
+        let (x_c_opt, jc_opt, x_z_opt, jz_opt) = if config.ridge == 0.0 {
+            let (xc_std, jc, _) = standardize_design(x_count)?;
+            let (xz_std, jz, _) = standardize_design(x_inflate)?;
+            (Some(xc_std), Some(jc), Some(xz_std), Some(jz))
+        } else {
+            (None, None, None, None)
+        };
+        let x_c_work = x_c_opt.as_ref().map_or(x_count, Mat::as_ref);
+        let x_z_work = x_z_opt.as_ref().map_or(x_inflate, Mat::as_ref);
+
         // Warm-start count component from standard Poisson/NB2 and inflate component from zero fraction.
         let (beta0, alpha0, std_obs_ll): (Vec<f64>, Option<f64>, Vec<f64>) = match kind {
             ZeroInflatedKind::Zip => {
-                let pois = GlmModel::fit(x_count, y, &GlmConfig::new(GlmFamily::Poisson), None)?;
+                let pois = GlmModel::fit(x_c_work, y, &GlmConfig::new(GlmFamily::Poisson), None)?;
                 let obs_ll: Vec<f64> = y
                     .iter()
                     .zip(pois.mu.iter())
@@ -1744,19 +1901,29 @@ impl ZeroInflatedModel {
                 (pois.coefficients, None, obs_ll)
             }
             ZeroInflatedKind::Zinb => {
-                let nb = NegBinModel::fit(x_count, y, config)?;
-                let mu = nb.predict_mean(x_count)?;
-                let r = 1.0 / nb.alpha.max(1e-8);
-                let obs_ll: Vec<f64> = y
-                    .iter()
-                    .zip(mu.iter())
-                    .map(|(&yi, &mi)| {
-                        lgamma(yi + r) - lgamma(r) - lgamma(yi + 1.0)
-                            + r * (r / (r + mi)).ln()
-                            + yi * (mi / (r + mi)).ln()
-                    })
-                    .collect();
-                (nb.coefficients, Some(nb.alpha), obs_ll)
+                if let Ok(nb) = NegBinModel::fit(x_c_work, y, config) {
+                    let eta_nb = mat_vec_mul(x_c_work, &nb.coefficients);
+                    let r = 1.0 / nb.alpha.max(1e-15);
+                    let obs_ll: Vec<f64> = y
+                        .iter()
+                        .zip(eta_nb.iter())
+                        .map(|(&yi, &ec)| {
+                            let ec_c = ec.clamp(-25.0, 25.0);
+                            let mi = ec_c.exp();
+                            nb2_log_pmf_and_ln_p0(yi, ec_c, mi, nb.alpha.max(1e-15), r).0
+                        })
+                        .collect();
+                    (nb.coefficients, Some(nb.alpha), obs_ll)
+                } else {
+                    let pois =
+                        GlmModel::fit(x_c_work, y, &GlmConfig::new(GlmFamily::Poisson), None)?;
+                    let obs_ll: Vec<f64> = y
+                        .iter()
+                        .zip(pois.mu.iter())
+                        .map(|(&yi, &mi)| yi * mi.max(1e-15).ln() - mi - lgamma(yi + 1.0))
+                        .collect();
+                    (pois.coefficients, Some(0.1), obs_ll)
+                }
             }
         };
 
@@ -1765,35 +1932,95 @@ impl ZeroInflatedModel {
         x0.extend_from_slice(&beta0);
         x0.extend(std::iter::repeat_n(0.0_f64, pz));
         if let Some(a0) = alpha0 {
-            x0.push(a0.clamp(0.05, 50.0));
+            x0.push(a0.clamp(0.05, 50.0).ln());
         }
 
         let mut bound_pairs = vec![(None, None); pc + pz];
         if matches!(kind, ZeroInflatedKind::Zinb) {
-            bound_pairs.push((Some(1e-8), Some(1e5)));
+            bound_pairs.push((Some(-28.0), Some(12.0)));
         }
         let bounds = Bounds::new(bound_pairs)?;
 
         let obj = ZeroInflatedObj {
-            x_count,
-            x_inflate,
+            x_count: x_c_work,
+            x_inflate: x_z_work,
             y,
             kind,
             ridge: config.ridge,
         };
         let res = minimize_lbfgs_b(&obj, &x0, &bounds, &config.lbfgs_config())?;
+        if !res.converged {
+            return Err(SoError::ConvergenceFailure {
+                algorithm: "ZeroInflatedModel".to_owned(),
+                iterations: res.iterations,
+                detail: format!(
+                    "failed to converge within {} iterations (grad_norm = {:.3e})",
+                    config.optim.max_iter, res.grad_norm
+                ),
+            });
+        }
 
-        let count_coefs = res.x[..pc].to_vec();
-        let inflate_coefs = res.x[pc..pc + pz].to_vec();
-        let alpha = if matches!(kind, ZeroInflatedKind::Zinb) {
-            Some(res.x[pc + pz])
+        let beta_work = &res.x[..pc];
+        let gamma_work = &res.x[pc..pc + pz];
+        let (alpha, phi_opt) = if matches!(kind, ZeroInflatedKind::Zinb) {
+            let phi = res.x[pc + pz];
+            (Some(phi.exp()), Some(phi))
         } else {
-            None
+            (None, None)
         };
+        if phi_opt.is_some_and(|phi| phi <= -25.0) {
+            return Err(SoError::NumericalInstability(
+                "ZeroInflatedModel::fit: NB2 overdispersion collapsed to Poisson boundary (alpha -> 0)"
+                    .to_owned(),
+            ));
+        }
 
         let fd = FiniteDiffObjective::new(&obj).with_richardson_hessian(true);
-        let hess = fd.hessian(&res.x)?;
-        let vcov = invert_symmetric_matrix(hess.as_ref())?;
+        let hess_work = fd.hessian(&res.x)?;
+        let vcov_work = invert_symmetric_matrix(hess_work.as_ref())?;
+
+        let count_coefs = match &jc_opt {
+            Some(jc) => mat_vec_mul(jc.as_ref(), beta_work),
+            None => beta_work.to_vec(),
+        };
+        let inflate_coefs = match &jz_opt {
+            Some(jz) => mat_vec_mul(jz.as_ref(), gamma_work),
+            None => gamma_work.to_vec(),
+        };
+
+        let mut j_full = Mat::<f64>::zeros(dim, dim);
+        match &jc_opt {
+            Some(jc) => {
+                for a in 0..pc {
+                    for b in 0..pc {
+                        j_full[(a, b)] = jc[(a, b)];
+                    }
+                }
+            }
+            None => {
+                for a in 0..pc {
+                    j_full[(a, a)] = 1.0;
+                }
+            }
+        }
+        match &jz_opt {
+            Some(jz) => {
+                for a in 0..pz {
+                    for b in 0..pz {
+                        j_full[(pc + a, pc + b)] = jz[(a, b)];
+                    }
+                }
+            }
+            None => {
+                for a in 0..pz {
+                    j_full[(pc + a, pc + a)] = 1.0;
+                }
+            }
+        }
+        if let Some(a_hat) = alpha {
+            j_full[(pc + pz, pc + pz)] = a_hat;
+        }
+        let vcov = transform_vcov(j_full.as_ref(), vcov_work.as_ref());
         let all_se = std_errors_from_vcov(vcov.as_ref());
         let count_std_errors = all_se[..pc].to_vec();
         let inflate_std_errors = all_se[pc..pc + pz].to_vec();
@@ -1924,7 +2151,7 @@ impl ScalarObjective for TruncCountObj<'_> {
         let beta = &params[..p];
         let alpha = match self.kind {
             HurdleKind::Poisson => 0.0,
-            HurdleKind::NegBin => params[p].max(1e-8),
+            HurdleKind::NegBin => params[p].clamp(-40.0, 20.0).exp(),
         };
         let mut nll = 0.0_f64;
 
@@ -1956,7 +2183,7 @@ impl DiffObjective for TruncCountObj<'_> {
         let beta = &params[..p];
         let alpha = match self.kind {
             HurdleKind::Poisson => 0.0,
-            HurdleKind::NegBin => params[p].max(1e-8),
+            HurdleKind::NegBin => params[p].clamp(-40.0, 20.0).exp(),
         };
         grad.fill(0.0);
         let mut nll = 0.0_f64;
@@ -1997,7 +2224,7 @@ impl DiffObjective for TruncCountObj<'_> {
                     }
 
                     let (r2_g_r, r2_dlnp0_dr) = nb2_neg_dalpha_terms(yi, mu, alpha, r);
-                    grad[p] += r2_g_r + p0_over_om * r2_dlnp0_dr;
+                    grad[p] += alpha * (r2_g_r + p0_over_om * r2_dlnp0_dr);
                 }
             }
         }
@@ -2065,7 +2292,7 @@ impl HurdleFit {
             let ln_p0 = match self.kind {
                 HurdleKind::Poisson => -mu,
                 HurdleKind::NegBin => {
-                    let alpha = self.alpha.unwrap_or(1.0).max(1e-8);
+                    let alpha = self.alpha.unwrap_or(1.0).max(1e-15);
                     -(alpha * mu).ln_1p() / alpha
                 }
             };
@@ -2122,14 +2349,34 @@ impl HurdleModel {
             });
         }
 
+        if config.ridge == 0.0 {
+            let (qr_z, _, _, _) = factor_equilibrated_qr_mat(x_zero, n)?;
+            if qr_z.rank() < x_zero.ncols() {
+                return Err(SoError::SingularMatrix(format!(
+                    "HurdleModel::fit: x_zero is rank-deficient (rank {} < {})",
+                    qr_z.rank(),
+                    x_zero.ncols()
+                )));
+            }
+        }
+
         let zero_stage = LogitModel::fit(x_zero, &is_pos, config, None)?;
 
         let n_pos = pos_idx.len();
         let x_pos = Mat::from_fn(n_pos, pc, |r, j| x_count[(pos_idx[r], j)]);
         let y_pos: Vec<f64> = pos_idx.iter().map(|&i| y[i]).collect();
 
+        let (qr_pos, _, _, _) = factor_equilibrated_qr_mat(x_pos.as_ref(), n_pos)?;
+        if qr_pos.rank() < pc {
+            return Err(SoError::SingularMatrix(format!(
+                "HurdleModel::fit: positive-stage x_count is rank-deficient (rank {} < {pc})",
+                qr_pos.rank()
+            )));
+        }
+
+        let (x_pos_std, j_pos, _) = standardize_design(x_pos.as_ref())?;
         let pois_init = GlmModel::fit(
-            x_pos.as_ref(),
+            x_pos_std.as_ref(),
             &y_pos,
             &GlmConfig::new(GlmFamily::Poisson),
             None,
@@ -2139,27 +2386,55 @@ impl HurdleModel {
         x0.extend_from_slice(&pois_init.coefficients);
         let mut bound_pairs = vec![(None, None); pc];
         if matches!(kind, HurdleKind::NegBin) {
-            x0.push(0.5);
-            bound_pairs.push((Some(1e-8), Some(1e5)));
+            x0.push(0.5_f64.ln());
+            bound_pairs.push((Some(-28.0), Some(12.0)));
         }
         let bounds = Bounds::new(bound_pairs)?;
 
         let obj = TruncCountObj {
-            x_pos: x_pos.as_ref(),
+            x_pos: x_pos_std.as_ref(),
             y_pos: &y_pos,
             kind,
         };
         let res = minimize_lbfgs_b(&obj, &x0, &bounds, &config.lbfgs_config())?;
-        let count_coefs = res.x[..pc].to_vec();
-        let alpha = if matches!(kind, HurdleKind::NegBin) {
-            Some(res.x[pc])
+        if !res.converged {
+            return Err(SoError::ConvergenceFailure {
+                algorithm: "HurdleModel".to_owned(),
+                iterations: res.iterations,
+                detail: format!(
+                    "failed to converge within {} iterations (grad_norm = {:.3e})",
+                    config.optim.max_iter, res.grad_norm
+                ),
+            });
+        }
+        let beta_std = &res.x[..pc];
+        let (alpha, phi_opt) = if matches!(kind, HurdleKind::NegBin) {
+            let phi = res.x[pc];
+            (Some(phi.exp()), Some(phi))
         } else {
-            None
+            (None, None)
         };
+        if phi_opt.is_some_and(|phi| phi <= -25.0) {
+            return Err(SoError::NumericalInstability(
+                "HurdleModel::fit: NB2 overdispersion collapsed to Poisson boundary (alpha -> 0)"
+                    .to_owned(),
+            ));
+        }
 
         let fd = FiniteDiffObjective::new(&obj).with_richardson_hessian(true);
-        let hess = fd.hessian(&res.x)?;
-        let vcov_pos = invert_symmetric_matrix(hess.as_ref())?;
+        let hess_std = fd.hessian(&res.x)?;
+        let vcov_std = invert_symmetric_matrix(hess_std.as_ref())?;
+        let count_coefs = mat_vec_mul(j_pos.as_ref(), beta_std);
+        let mut j_full = Mat::<f64>::zeros(dim, dim);
+        for a in 0..pc {
+            for b in 0..pc {
+                j_full[(a, b)] = j_pos[(a, b)];
+            }
+        }
+        if let Some(a_hat) = alpha {
+            j_full[(pc, pc)] = a_hat;
+        }
+        let vcov_pos = transform_vcov(j_full.as_ref(), vcov_std.as_ref());
         let count_std_errors = std_errors_from_vcov(vcov_pos.as_ref())[..pc].to_vec();
 
         let ll = zero_stage.log_likelihood - res.value;
@@ -2188,6 +2463,7 @@ impl HurdleModel {
 struct TobitOlsenObj<'a> {
     x: MatRef<'a, f64>,
     y: &'a [f64],
+    censor_flags: &'a [i8],
     lower: Option<f64>,
     upper: Option<f64>,
 }
@@ -2211,13 +2487,11 @@ impl ScalarObjective for TobitOlsenObj<'_> {
             for (j, &gj) in gamma.iter().enumerate() {
                 xg += self.x[(i, j)] * gj;
             }
-            if let Some(lo) = self.lower
-                && yi <= lo + 1e-12
-            {
+            if self.censor_flags[i] < 0 {
+                let lo = self.lower.unwrap_or(yi);
                 nll -= log_ndtr(h * lo - xg);
-            } else if let Some(hi) = self.upper
-                && yi >= hi - 1e-12
-            {
+            } else if self.censor_flags[i] > 0 {
+                let hi = self.upper.unwrap_or(yi);
                 nll -= log_norm_sf(h * hi - xg);
             } else {
                 let z = h * yi - xg;
@@ -2249,9 +2523,8 @@ impl DiffObjective for TobitOlsenObj<'_> {
             for (j, &gj) in gamma.iter().enumerate() {
                 xg += self.x[(i, j)] * gj;
             }
-            if let Some(lo) = self.lower
-                && yi <= lo + 1e-12
-            {
+            if self.censor_flags[i] < 0 {
+                let lo = self.lower.unwrap_or(yi);
                 let a = h * lo - xg;
                 nll -= log_ndtr(a);
                 let imr = inverse_mills_ratio(a);
@@ -2260,9 +2533,8 @@ impl DiffObjective for TobitOlsenObj<'_> {
                     *slot += imr * self.x[(i, j)];
                 }
                 grad[p] -= imr * lo;
-            } else if let Some(hi) = self.upper
-                && yi >= hi - 1e-12
-            {
+            } else if self.censor_flags[i] > 0 {
+                let hi = self.upper.unwrap_or(yi);
                 let b = h * hi - xg;
                 nll -= log_norm_sf(b);
                 let umr = upper_mills_ratio(b);
@@ -2285,23 +2557,26 @@ impl DiffObjective for TobitOlsenObj<'_> {
     }
 }
 
-struct TobitDirectObj<'a> {
+/// Unconstrained $(\tilde{\beta}, \eta_\sigma = \ln\tilde{\sigma})$ Tobit negative log-likelihood
+/// for boundary-free Richardson finite-difference observed Fisher Hessian evaluation.
+struct TobitLogSigmaObj<'a> {
     x: MatRef<'a, f64>,
     y: &'a [f64],
+    censor_flags: &'a [i8],
     lower: Option<f64>,
     upper: Option<f64>,
 }
 
-impl ScalarObjective for TobitDirectObj<'_> {
+impl ScalarObjective for TobitLogSigmaObj<'_> {
     fn value(&self, params: &[f64]) -> SoResult<f64> {
         let p = self.x.ncols();
-        let sigma = params[p];
-        if sigma <= 0.0 || !sigma.is_finite() {
+        let eta_sigma = params[p];
+        if !eta_sigma.is_finite() {
             return Err(SoError::InvalidInput(
-                "Tobit sigma must be positive".to_owned(),
+                "Tobit log-sigma must be finite".to_owned(),
             ));
         }
-        let h = 1.0 / sigma;
+        let h = (-eta_sigma).exp();
         let mut olsen = Vec::with_capacity(p + 1);
         for &b in &params[..p] {
             olsen.push(b * h);
@@ -2310,6 +2585,7 @@ impl ScalarObjective for TobitDirectObj<'_> {
         TobitOlsenObj {
             x: self.x,
             y: self.y,
+            censor_flags: self.censor_flags,
             lower: self.lower,
             upper: self.upper,
         }
@@ -2422,20 +2698,43 @@ impl TobitModel {
             )));
         }
 
+        if n <= p {
+            return Err(SoError::InsufficientObservations {
+                context: "TobitModel::fit".to_owned(),
+                required: p + 1,
+                actual: n,
+            });
+        }
+        let (qr_x, _, _, _) = factor_equilibrated_qr_mat(x, n)?;
+        if qr_x.rank() < p {
+            return Err(SoError::SingularMatrix(format!(
+                "TobitModel::fit: design matrix is rank-deficient (rank {} < {p})",
+                qr_x.rank()
+            )));
+        }
+
+        // Classify censoring on original scale with ULP-relative boundary tolerance so micro-scale
+        // responses (e.g. y ~ 1e-14 with lower_bound = 0.0) are never misclassified as censored.
+        let mut censor_flags = Vec::with_capacity(n);
         let mut n_left = 0usize;
         let mut n_right = 0usize;
         let mut n_unc = 0usize;
+        let mut y_unc = Vec::with_capacity(n);
         for &yi in y {
             if let Some(lo) = lower_bound
-                && yi <= lo + 1e-12
+                && yi <= lo + 16.0 * f64::EPSILON * lo.abs()
             {
+                censor_flags.push(-1i8);
                 n_left += 1;
             } else if let Some(hi) = upper_bound
-                && yi >= hi - 1e-12
+                && yi >= hi - 16.0 * f64::EPSILON * hi.abs()
             {
+                censor_flags.push(1i8);
                 n_right += 1;
             } else {
+                censor_flags.push(0i8);
                 n_unc += 1;
+                y_unc.push(yi);
             }
         }
         if n_unc == 0 {
@@ -2446,60 +2745,116 @@ impl TobitModel {
             });
         }
 
-        // OLS warm-start in Olsen coordinates (gamma = beta / sigma, h = 1 / sigma).
-        let qr = ColPivQrSolver::factor(x, None)?;
-        let beta0 = col_to_vec(qr.solve_ls(col_ref_from_slice(y))?.as_ref());
-        let fit0 = mat_vec_mul(x, &beta0);
-        let rss0: f64 = y
+        // Exact power-of-two scaling of y and bounds + predictor standardization for O(1) Olsen MLE.
+        let unc_sd = if y_unc.len() >= 2 {
+            let parts = accurate_mean_and_residuals(&y_unc)?;
+            pop_sd_from_residuals(&parts.residuals)
+        } else {
+            0.0
+        };
+        let all_sd = {
+            let parts = accurate_mean_and_residuals(y)?;
+            pop_sd_from_residuals(&parts.residuals)
+        };
+        let max_abs_y = y.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        let s_y = if unc_sd > 0.0 && unc_sd.is_finite() {
+            exact_pow2_scale(unc_sd)
+        } else if all_sd > 0.0 && all_sd.is_finite() {
+            exact_pow2_scale(all_sd)
+        } else if max_abs_y > 0.0 && max_abs_y.is_finite() {
+            exact_pow2_scale(max_abs_y)
+        } else {
+            1.0
+        };
+        let y_tilde: Vec<f64> = y.iter().map(|&yi| yi / s_y).collect();
+        let lo_tilde = lower_bound.map(|lo| lo / s_y);
+        let hi_tilde = upper_bound.map(|hi| hi / s_y);
+
+        let (x_std, j_x, _) = standardize_design(x)?;
+
+        // OLS warm-start in standardized Olsen coordinates (gamma_tilde = beta_tilde / sigma_tilde, h_tilde = 1 / sigma_tilde).
+        let qr_std = ColPivQrSolver::factor(x_std.as_ref(), None)?;
+        let beta0_tilde = col_to_vec(qr_std.solve_ls(col_ref_from_slice(&y_tilde))?.as_ref());
+        let fit0_tilde = mat_vec_mul(x_std.as_ref(), &beta0_tilde);
+        let rss0: f64 = y_tilde
             .iter()
-            .zip(fit0.iter())
+            .zip(fit0_tilde.iter())
             .map(|(&yi, &fi)| (yi - fi).powi(2))
             .sum();
-        let sigma0 = (rss0 / ((n as f64) - (p as f64)).max(1.0)).sqrt().max(1e-2);
-        let h0 = 1.0 / sigma0;
+        let sigma0_tilde = (rss0 / ((n as f64) - (p as f64)).max(1.0))
+            .sqrt()
+            .clamp(1e-2, 1e2);
+        let h0_tilde = 1.0 / sigma0_tilde;
 
         let mut x0 = Vec::with_capacity(p + 1);
-        for &b in &beta0 {
-            x0.push(b * h0);
+        for &b in &beta0_tilde {
+            x0.push(b * h0_tilde);
         }
-        x0.push(h0);
+        x0.push(h0_tilde);
 
         let mut bound_pairs = vec![(None, None); p];
         bound_pairs.push((Some(1e-8), None));
         let bounds = Bounds::new(bound_pairs)?;
 
         let obj = TobitOlsenObj {
-            x,
-            y,
-            lower: lower_bound,
-            upper: upper_bound,
+            x: x_std.as_ref(),
+            y: &y_tilde,
+            censor_flags: &censor_flags,
+            lower: lo_tilde,
+            upper: hi_tilde,
         };
         let res = minimize_lbfgs_b(&obj, &x0, &bounds, &config.lbfgs_config())?;
+        if !res.converged {
+            return Err(SoError::ConvergenceFailure {
+                algorithm: "TobitModel".to_owned(),
+                iterations: res.iterations,
+                detail: format!(
+                    "failed to converge within {} iterations (grad_norm = {:.3e})",
+                    config.optim.max_iter, res.grad_norm
+                ),
+            });
+        }
 
-        let h_hat = res.x[p];
-        let sigma = 1.0 / h_hat;
-        let coefficients: Vec<f64> = res.x[..p].iter().map(|&g| g * sigma).collect();
+        let h_tilde = res.x[p];
+        let sigma_tilde = 1.0 / h_tilde;
+        let beta_tilde: Vec<f64> = res.x[..p].iter().map(|&g| g * sigma_tilde).collect();
 
-        // Observed Hessian in natural (beta, sigma) space for direct asymptotic SEs.
-        let direct_obj = TobitDirectObj {
-            x,
-            y,
-            lower: lower_bound,
-            upper: upper_bound,
+        // Observed Hessian in unconstrained standardized (beta_tilde, ln(sigma_tilde)) coordinates.
+        let log_sigma_obj = TobitLogSigmaObj {
+            x: x_std.as_ref(),
+            y: &y_tilde,
+            censor_flags: &censor_flags,
+            lower: lo_tilde,
+            upper: hi_tilde,
         };
-        let mut nat_params = Vec::with_capacity(p + 1);
-        nat_params.extend_from_slice(&coefficients);
-        nat_params.push(sigma);
-        let fd = FiniteDiffObjective::new(&direct_obj).with_richardson_hessian(true);
-        let hess = fd.hessian(&nat_params)?;
-        let vcov = invert_symmetric_matrix(hess.as_ref())?;
+        let mut opt_params = Vec::with_capacity(p + 1);
+        opt_params.extend_from_slice(&beta_tilde);
+        opt_params.push(sigma_tilde.ln());
+        let fd = FiniteDiffObjective::new(&log_sigma_obj).with_richardson_hessian(true);
+        let hess_opt = fd.hessian(&opt_params)?;
+        let vcov_opt = invert_symmetric_matrix(hess_opt.as_ref())?;
+
+        // Map (beta_tilde, ln(sigma_tilde)) back to original (beta, sigma):
+        // beta = s_y * J_x * beta_tilde, sigma = s_y * sigma_tilde, d(sigma)/d(ln sigma_tilde) = sigma.
+        let sigma = s_y * sigma_tilde;
+        let beta_unscaled = mat_vec_mul(j_x.as_ref(), &beta_tilde);
+        let coefficients: Vec<f64> = beta_unscaled.into_iter().map(|b| s_y * b).collect();
+
+        let mut j_tobit = Mat::<f64>::zeros(p + 1, p + 1);
+        for a in 0..p {
+            for b in 0..p {
+                j_tobit[(a, b)] = s_y * j_x[(a, b)];
+            }
+        }
+        j_tobit[(p, p)] = sigma;
+        let vcov = transform_vcov(j_tobit.as_ref(), vcov_opt.as_ref());
         let all_se = std_errors_from_vcov(vcov.as_ref());
         let std_errors = all_se[..p].to_vec();
         let sigma_std_error = all_se[p];
         let (z_values, p_values, conf_int) =
             normal_inference(&coefficients, &std_errors, config.alpha)?;
 
-        let ll = -res.value;
+        let ll = -res.value - (n_unc as f64) * s_y.ln();
         let n_params = (p + 1) as f64;
         let aic = -2.0 * ll + 2.0 * n_params;
         let bic = -2.0 * ll + (n as f64).ln() * n_params;

@@ -1714,6 +1714,18 @@ impl Cca {
 
         let (x_c, x_mean, _) = center_and_scale("Cca::fit x", x, false)?;
         let (y_c, y_mean, _) = center_and_scale("Cca::fit y", y, false)?;
+        if reg_x == 0.0 && (n - 1 < px || crate::utils::equilibrated_col_rank(x_c.as_ref())? < px) {
+            return Err(SoError::SingularMatrix(format!(
+                "Cca::fit: centered X is rank-deficient with reg_x = 0 (n - 1 = {}, px = {px})",
+                n - 1
+            )));
+        }
+        if reg_y == 0.0 && (n - 1 < py || crate::utils::equilibrated_col_rank(y_c.as_ref())? < py) {
+            return Err(SoError::SingularMatrix(format!(
+                "Cca::fit: centered Y is rank-deficient with reg_y = 0 (n - 1 = {}, py = {py})",
+                n - 1
+            )));
+        }
         let inv_df = 1.0 / ((n - 1) as f64);
 
         let mut s_xx = gram_xtx(x_c.as_ref());
@@ -1783,17 +1795,22 @@ impl Cca {
                 1.0
             };
             let df2 = w_base * s - 0.5 * df1 + 1.0;
-            let (f_stat, p_value) = if df2 > 0.0 {
+            let (f_stat, df2_out, p_value) = if df2 > 0.0 {
                 if lambda <= 1e-300 {
-                    (f64::INFINITY, 0.0)
+                    (f64::INFINITY, df2, 0.0)
                 } else {
                     let lam_root = lambda.powf(1.0 / s);
                     let f_val = ((1.0 - lam_root) / lam_root) * (df2 / df1);
                     let pval = FisherF::new(df1, df2)?.sf(f_val.max(0.0));
-                    (f_val.max(0.0), pval)
+                    (f_val.max(0.0), df2, pval)
                 }
+            } else if lambda <= 1e-300 {
+                (f64::INFINITY, 0.0, 0.0)
             } else {
-                (f64::NAN, f64::NAN)
+                // Small-n regularized fallback: Bartlett asymptotic chi-squared test (no NaN)
+                let bartlett = (-w_base.max(1.0) * lambda.ln()).max(0.0);
+                let pval = ChiSquared::new(df1)?.sf(bartlett).clamp(0.0, 1.0);
+                (bartlett, 0.0, pval)
             };
             wilks_tests.push(CanonicalTest {
                 dimension: k,
@@ -1801,7 +1818,7 @@ impl Cca {
                 wilks_lambda: lambda,
                 f_stat,
                 df1,
-                df2,
+                df2: df2_out,
                 p_value,
             });
         }

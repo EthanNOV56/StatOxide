@@ -831,10 +831,30 @@ impl DiscreteDist for Poisson {
 ///
 /// Also supports the NB2 GLM mean-dispersion parameterization
 /// (`from_mean_dispersion(mu, alpha)` where $\operatorname{Var}(X) = \mu + \alpha \mu^2$).
+/// Cancellation-free $\frac{\ln(1 + u)}{u}$ for $u \ge 0$.
+#[inline]
+fn log1p_over_x(u: f64) -> f64 {
+    if u.abs() < 1e-4 {
+        1.0 + u * (-0.5 + u * (1.0 / 3.0 + u * (-0.25 + u * (0.2 - u / 6.0))))
+    } else {
+        u.ln_1p() / u
+    }
+}
+
+/// Stirling residual $\Delta(x) = \ln\Gamma(x) - ((x - 0.5)\ln x - x + \frac{1}{2}\ln(2\pi))$
+/// for $x \ge 10$, overflow-safe up to `f64::MAX`.
+#[inline]
+fn stirling_delta_nb(x: f64) -> f64 {
+    let inv = 1.0 / x;
+    let inv2 = inv * inv;
+    inv * (1.0 / 12.0 + inv2 * (-1.0 / 360.0 + inv2 * (1.0 / 1260.0 - inv2 / 1680.0)))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct NegativeBinomial {
     r: f64,
     p: f64,
+    q: f64,
 }
 
 impl NegativeBinomial {
@@ -851,12 +871,15 @@ impl NegativeBinomial {
                 "NegativeBinomial requires p > 0".to_owned(),
             ));
         }
-        Ok(Self { r, p })
+        Ok(Self { r, p, q: 1.0 - p })
     }
 
     /// Construct NB2 count-model parameterization with mean `mu > 0` and dispersion
     /// `alpha > 0` ($\operatorname{Var}(X) = \mu + \alpha \mu^2$, i.e. $r = 1/\alpha$,
-    /// $p = r / (r + \mu)$).
+    /// $p = 1 / (1 + \alpha\mu)$, $q = \alpha\mu / (1 + \alpha\mu)$).
+    ///
+    /// Retains complementary failure probability $q = 1 - p$ directly without
+    /// $1 - p$ cancellation so $\alpha \to 0^+$ converges smoothly to $\text{Poisson}(\mu)$.
     ///
     /// # Errors
     ///
@@ -865,8 +888,24 @@ impl NegativeBinomial {
         validate_positive("mu", mu)?;
         validate_positive("alpha", alpha)?;
         let r = 1.0 / alpha;
-        let p = r / (r + mu);
-        Self::new(r, p)
+        if !r.is_finite() {
+            return Err(SoError::InvalidInput(format!(
+                "NegativeBinomial alpha = {alpha} underflows finite r = 1 / alpha"
+            )));
+        }
+        let am = alpha * mu;
+        let (p, q) = if am <= 1.0 {
+            (1.0 / (1.0 + am), am / (1.0 + am))
+        } else {
+            let inv_am = 1.0 / am;
+            (inv_am / (1.0 + inv_am), 1.0 / (1.0 + inv_am))
+        };
+        if p == 0.0 || !p.is_finite() || !q.is_finite() {
+            return Err(SoError::InvalidInput(
+                "NegativeBinomial from_mean_dispersion parameters underflow p to 0".to_owned(),
+            ));
+        }
+        Ok(Self { r, p, q })
     }
 
     /// Number-of-successes (dispersion inverse) parameter $r > 0$.
@@ -887,40 +926,80 @@ impl DiscreteDist for NegativeBinomial {
         if k < 0 {
             return f64::NEG_INFINITY;
         }
-        if self.p == 1.0 {
+        if self.q == 0.0 {
             return if k == 0 { 0.0 } else { f64::NEG_INFINITY };
         }
         let kf = k as f64;
+        if self.q < 1e-4 {
+            // Cancellation-free NB2 / small-q form converging smoothly to Poisson(mu).
+            let u = self.q / self.p;
+            let mu = self.r * u;
+            let rising = if k == 0 {
+                0.0
+            } else if k <= 256 {
+                let mut s = 0.0_f64;
+                for j in 0..k {
+                    s += ((j as f64) / self.r).ln_1p();
+                }
+                s
+            } else if self.r >= 10.0 {
+                let v = kf / self.r;
+                let ln1p_m = if v < 1e-3 {
+                    -v * v * (0.5 - v / 3.0 + 0.25 * v * v - 0.2 * v.powi(3) + v.powi(4) / 6.0)
+                } else {
+                    v.ln_1p() - v
+                };
+                self.r * ln1p_m
+                    + (kf - 0.5) * v.ln_1p()
+                    + (stirling_delta_nb(kf + self.r) - stirling_delta_nb(self.r))
+            } else {
+                lgamma(kf + self.r) - lgamma(self.r) - kf * self.r.ln()
+            };
+            let k_term = if k == 0 {
+                0.0
+            } else {
+                kf * mu.ln() - kf * u.ln_1p() - lgamma(kf + 1.0)
+            };
+            return rising + k_term - mu * log1p_over_x(u);
+        }
         lgamma(kf + self.r) - lgamma(kf + 1.0) - lgamma(self.r)
-            + self.r * self.p.ln()
-            + kf * (-self.p).ln_1p()
+            + self.r * (-self.q).ln_1p()
+            + kf * self.q.ln()
     }
 
     fn cdf(&self, k: i64) -> f64 {
         if k < 0 {
             return 0.0;
         }
-        if self.p == 1.0 {
+        if self.q == 0.0 {
             return 1.0;
         }
-        betainc(self.r, (k as f64) + 1.0, self.p)
+        if self.q <= 0.5 {
+            betaincc((k as f64) + 1.0, self.r, self.q)
+        } else {
+            betainc(self.r, (k as f64) + 1.0, self.p)
+        }
     }
 
     fn sf(&self, k: i64) -> f64 {
         if k < 0 {
             return 1.0;
         }
-        if self.p == 1.0 {
+        if self.q == 0.0 {
             return 0.0;
         }
-        betaincc(self.r, (k as f64) + 1.0, self.p)
+        if self.q <= 0.5 {
+            betainc((k as f64) + 1.0, self.r, self.q)
+        } else {
+            betaincc(self.r, (k as f64) + 1.0, self.p)
+        }
     }
 
     fn ppf(&self, prob: f64) -> i64 {
-        if prob <= 0.0 || prob.is_nan() || self.p == 1.0 {
+        if prob <= 0.0 || prob.is_nan() || self.q == 0.0 {
             return 0;
         }
-        let m = self.r * (1.0 - self.p) / self.p;
+        let m = self.r * (self.q / self.p);
         let sd = (m / self.p).sqrt();
         let z = norm_ppf(prob.clamp(1e-15, 1.0 - 1e-15));
         let init = (m + sd * z).round().max(0.0) as i64;
@@ -928,19 +1007,19 @@ impl DiscreteDist for NegativeBinomial {
     }
 
     fn mean(&self) -> Option<f64> {
-        Some(self.r * (1.0 - self.p) / self.p)
+        Some(self.r * (self.q / self.p))
     }
 
     fn variance(&self) -> Option<f64> {
-        Some(self.r * (1.0 - self.p) / (self.p * self.p))
+        Some((self.r * (self.q / self.p)) / self.p)
     }
 
     fn entropy(&self) -> f64 {
-        if self.p == 1.0 {
+        if self.q == 0.0 {
             return 0.0;
         }
         let mode = if self.r > 1.0 {
-            ((self.r - 1.0) * (1.0 - self.p) / self.p).floor() as i64
+            ((self.r - 1.0) * (self.q / self.p)).floor() as i64
         } else {
             0
         };
@@ -952,10 +1031,10 @@ impl DiscreteDist for NegativeBinomial {
     }
 
     fn sample(&self, rng: &mut SoRng) -> i64 {
-        if self.p == 1.0 {
+        if self.q == 0.0 {
             return 0;
         }
-        let gamma_rate = self.p / (1.0 - self.p);
+        let gamma_rate = self.p / self.q;
         let lam = sample_standard_gamma(self.r, rng) / gamma_rate;
         sample_poisson_rate(lam, rng)
     }
@@ -1088,6 +1167,7 @@ pub struct ZeroInflatedNegBin {
     pi: f64,
     r: f64,
     p: f64,
+    q: f64,
 }
 
 impl ZeroInflatedNegBin {
@@ -1108,6 +1188,7 @@ impl ZeroInflatedNegBin {
             pi,
             r: nb.r,
             p: nb.p,
+            q: nb.q,
         })
     }
 
@@ -1117,8 +1198,19 @@ impl ZeroInflatedNegBin {
     ///
     /// Returns [`SoError::NonFiniteInput`] or [`SoError::InvalidInput`] on invalid parameters.
     pub fn from_mean_dispersion(pi: f64, mu: f64, alpha: f64) -> SoResult<Self> {
+        validate_probability("pi", pi)?;
+        if pi >= 1.0 {
+            return Err(SoError::InvalidInput(format!(
+                "ZeroInflatedNegBin requires pi < 1, got {pi}"
+            )));
+        }
         let nb = NegativeBinomial::from_mean_dispersion(mu, alpha)?;
-        Self::new(pi, nb.r, nb.p)
+        Ok(Self {
+            pi,
+            r: nb.r,
+            p: nb.p,
+            q: nb.q,
+        })
     }
 
     /// Structural zero probability $\pi \in [0, 1)$.
@@ -1144,6 +1236,7 @@ impl ZeroInflatedNegBin {
         NegativeBinomial {
             r: self.r,
             p: self.p,
+            q: self.q,
         }
     }
 }
@@ -1193,11 +1286,11 @@ impl DiscreteDist for ZeroInflatedNegBin {
     }
 
     fn mean(&self) -> Option<f64> {
-        Some((1.0 - self.pi) * self.r * (1.0 - self.p) / self.p)
+        Some((1.0 - self.pi) * self.r * (self.q / self.p))
     }
 
     fn variance(&self) -> Option<f64> {
-        let nb_mean = self.r * (1.0 - self.p) / self.p;
+        let nb_mean = self.r * (self.q / self.p);
         let nb_var = nb_mean / self.p;
         Some((1.0 - self.pi) * (nb_var + self.pi * nb_mean * nb_mean))
     }

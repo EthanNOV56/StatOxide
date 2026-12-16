@@ -9,13 +9,15 @@ use so_core::{
 };
 use so_formula::BSplineBasis;
 use so_linalg::{
-    CholeskySolver, ColPivQrSolver, Mat, col_ref_from_slice, col_to_vec, solve_banded_spd,
+    CholeskySolver, ColPivQrSolver, Mat, accurate_mean_and_residuals, col_ref_from_slice,
+    col_to_vec, solve_banded_spd,
 };
 use so_optim::brent_min;
 
 use crate::glm::{GlmFamily, GlmLink};
 use crate::utils::{
-    invert_symmetric_matrix, mat_mul, mat_t_mul, mat_vec_mul, median, norm_pdf, symmetrize,
+    exact_pow2_scale, invert_symmetric_matrix, mat_mul, mat_t_mul, mat_vec_mul, median, norm_pdf,
+    symmetrize,
 };
 
 // ============================================================================
@@ -49,7 +51,7 @@ struct LocalWindow {
 /// Evaluate local tricube-weighted polynomial fit of degree `1` or `2` at `win.x0`.
 fn local_poly_eval(xs: &[f64], ys: &[f64], rob_w: &[f64], win: LocalWindow, degree: usize) -> f64 {
     let LocalWindow { left, right, x0, h } = win;
-    if h <= 1e-15 {
+    if h <= 0.0 || !h.is_finite() {
         let mut w_sum = 0.0_f64;
         let mut wy_sum = 0.0_f64;
         for idx in left..=right {
@@ -65,64 +67,82 @@ fn local_poly_eval(xs: &[f64], ys: &[f64], rob_w: &[f64], win: LocalWindow, degr
     }
 
     if degree == 1 {
+        // Evaluate local linear regression in dimensionless coordinates u = (x - x0) / h in [-1, 1]
+        // so normal equations never suffer x^2 overflow or offset cancellation.
         let mut s0 = 0.0_f64;
         let mut s1 = 0.0_f64;
         let mut s2 = 0.0_f64;
         let mut t0 = 0.0_f64;
-        let mut t1 = 0.0_f64;
         for idx in left..=right {
-            let dx = xs[idx] - x0;
-            let u = (dx.abs() / h).min(1.0);
-            let om = 1.0 - u * u * u;
+            let u_s = (xs[idx] - x0) / h;
+            let u_abs = u_s.abs().min(1.0);
+            let om = 1.0 - u_abs * u_abs * u_abs;
             let w = rob_w[idx] * om * om * om;
             if w <= 0.0 {
                 continue;
             }
             s0 += w;
-            s1 += w * dx;
-            s2 += w * dx * dx;
+            s1 += w * u_s;
+            s2 += w * u_s * u_s;
             t0 += w * ys[idx];
-            t1 += w * dx * ys[idx];
         }
+        if s0 <= 0.0 {
+            return ys[left];
+        }
+        let y_bar = t0 / s0;
         let det = s0 * s2 - s1 * s1;
-        if det > 1e-24 * s0 * s2.max(1e-24) {
-            (s2 * t0 - s1 * t1) / det
-        } else if s0 > 0.0 {
-            t0 / s0
+        if det > 64.0 * f64::EPSILON * s0 * s2 && s2 > 0.0 {
+            let mut t1_c = 0.0_f64;
+            for idx in left..=right {
+                let u_s = (xs[idx] - x0) / h;
+                let u_abs = u_s.abs().min(1.0);
+                let om = 1.0 - u_abs * u_abs * u_abs;
+                let w = rob_w[idx] * om * om * om;
+                if w > 0.0 {
+                    t1_c += w * u_s * (ys[idx] - y_bar);
+                }
+            }
+            y_bar - (s1 * t1_c) / det
         } else {
-            ys[left]
+            y_bar
         }
     } else {
-        // Degree 2: local quadratic regression in centered (x - x0) via exact 3x3 ColPivQR.
+        // Degree 2: local quadratic regression in dimensionless u = (x - x0) / h in [-1, 1].
         let m = right - left + 1;
         let mut a = Mat::<f64>::zeros(m, 3);
-        let mut b = vec![0.0_f64; m];
+        let mut weights = vec![0.0_f64; m];
         let mut total_w = 0.0_f64;
         let mut wy = 0.0_f64;
         for r in 0..m {
             let idx = left + r;
-            let dx = xs[idx] - x0;
-            let u = (dx.abs() / h).min(1.0);
-            let om = 1.0 - u * u * u;
+            let u_s = (xs[idx] - x0) / h;
+            let u_abs = u_s.abs().min(1.0);
+            let om = 1.0 - u_abs * u_abs * u_abs;
             let w = rob_w[idx] * om * om * om;
+            weights[r] = w;
             total_w += w;
             wy += w * ys[idx];
             let sw = w.max(0.0).sqrt();
             a[(r, 0)] = sw;
-            a[(r, 1)] = sw * dx;
-            a[(r, 2)] = sw * dx * dx;
-            b[r] = sw * ys[idx];
+            a[(r, 1)] = sw * u_s;
+            a[(r, 2)] = sw * u_s * u_s;
         }
         if total_w <= 0.0 {
             return ys[left];
+        }
+        let y_bar = wy / total_w;
+        let mut b = vec![0.0_f64; m];
+        for r in 0..m {
+            let sw = weights[r].max(0.0).sqrt();
+            b[r] = sw * (ys[left + r] - y_bar);
         }
         if let Ok(qr) = ColPivQrSolver::factor(a.as_ref(), None)
             && qr.rank() >= 1
             && let Ok(coef) = qr.solve_ls(col_ref_from_slice(&b))
         {
-            coef[0]
+            y_bar + coef[0]
         } else {
-            wy / total_w
+            y_bar
         }
     }
 }
@@ -351,32 +371,45 @@ fn kernel_eval_point(
             }
         }
         KernelRegKind::LocalLinear => {
+            // Dimensionless local coordinates u = (x - x0) / h avoid dx^2 overflow/underflow
+            // and scale-dependent determinant thresholds.
             let mut s0 = 0.0_f64;
             let mut s1 = 0.0_f64;
             let mut s2 = 0.0_f64;
             let mut t0 = 0.0_f64;
-            let mut t1 = 0.0_f64;
             for (i, (&xi, &yi)) in x_train.iter().zip(y_train.iter()).enumerate() {
                 if exclude_idx == Some(i) {
                     continue;
                 }
-                let dx = xi - x0;
-                let w = kernel.eval(dx * inv_h);
+                let u = (xi - x0) * inv_h;
+                let w = kernel.eval(u);
                 if w > 0.0 {
                     s0 += w;
-                    s1 += w * dx;
-                    s2 += w * dx * dx;
+                    s1 += w * u;
+                    s2 += w * u * u;
                     t0 += w * yi;
-                    t1 += w * dx * yi;
                 }
             }
+            if s0 <= 1e-300 {
+                return None;
+            }
+            let y_bar = t0 / s0;
             let det = s0 * s2 - s1 * s1;
-            if det > 1e-24 * s0 * s2.max(1e-24) {
-                Some((s2 * t0 - s1 * t1) / det)
-            } else if s0 > 1e-300 {
-                Some(t0 / s0)
+            if det > 64.0 * f64::EPSILON * s0 * s2 && s2 > 0.0 {
+                let mut t1_c = 0.0_f64;
+                for (i, (&xi, &yi)) in x_train.iter().zip(y_train.iter()).enumerate() {
+                    if exclude_idx == Some(i) {
+                        continue;
+                    }
+                    let u = (xi - x0) * inv_h;
+                    let w = kernel.eval(u);
+                    if w > 0.0 {
+                        t1_c += w * u * (yi - y_bar);
+                    }
+                }
+                Some(y_bar - (s1 * t1_c) / det)
             } else {
-                None
+                Some(y_bar)
             }
         }
     }
@@ -464,9 +497,20 @@ impl KernelReg {
         validate_finite_slice("y", y)?;
 
         let nf = n as f64;
-        let x_mean = x.iter().sum::<f64>() / nf;
-        let x_sd = (x.iter().map(|&v| (v - x_mean).powi(2)).sum::<f64>() / (nf - 1.0)).sqrt();
-        if x_sd <= 1e-15 {
+        let x_parts = accurate_mean_and_residuals(x)?;
+        let max_abs_x = x.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        let max_r = x_parts
+            .residuals
+            .iter()
+            .fold(0.0_f64, |acc, &r| acc.max(r.abs()));
+        let x_sd = if max_r > 0.0 && max_r.is_finite() {
+            let s = exact_pow2_scale(max_r);
+            let ss: f64 = x_parts.residuals.iter().map(|&r| (r / s).powi(2)).sum();
+            s * (ss / (nf - 1.0)).sqrt()
+        } else {
+            0.0
+        };
+        if !x_sd.is_finite() || x_sd == 0.0 || x_sd <= 64.0 * f64::EPSILON * max_abs_x {
             return Err(SoError::SingularMatrix(
                 "KernelReg::fit: predictor x is constant".to_owned(),
             ));

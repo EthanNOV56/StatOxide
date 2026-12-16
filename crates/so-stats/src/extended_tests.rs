@@ -24,8 +24,9 @@ use so_special::{
 
 use crate::descriptive::{
     QuantileMethod, TieMethod, iqr, mean_and_sse, rank_average_and_tie_sum, rank_data,
-    sorted_finite, symmetric_p_value, validate_alpha, validate_finite_scalar,
-    validate_min_len_finite, validate_non_empty_finite, validate_same_len_finite,
+    sorted_finite, standardize_sorted_sample, symmetric_p_value, validate_alpha,
+    validate_finite_scalar, validate_min_len_finite, validate_non_empty_finite,
+    validate_same_len_finite,
 };
 use crate::parametric::{anderson_darling_normal, validate_groups};
 
@@ -942,11 +943,14 @@ pub fn anderson_darling_test(x: &[f64], dist: AdDistribution) -> SoResult<Hypoth
             })
         }
         AdDistribution::Logistic => {
-            let (loc, scale) = fit_logistic_mle(&y)?;
+            // Standardize sorted sample into dimensionless O(1) coordinates so Newton MLE
+            // is strictly location- and scale-invariant across the full IEEE-754 range.
+            let z_sorted = standardize_sorted_sample(&y, "anderson_darling_test(Logistic)")?;
+            let (loc_z, scale_z) = fit_logistic_mle(&z_sorted)?;
             let mut log_cdf = Vec::with_capacity(n);
             let mut log_sf = Vec::with_capacity(n);
-            for &yi in &y {
-                let w = (yi - loc) / scale;
+            for &zi in &z_sorted {
+                let w = (zi - loc_z) / scale_z;
                 log_cdf.push(-softplus(-w));
                 log_sf.push(-softplus(w));
             }
@@ -980,12 +984,13 @@ pub fn anderson_darling_test(x: &[f64], dist: AdDistribution) -> SoResult<Hypoth
             })
         }
         AdDistribution::GumbelRight | AdDistribution::GumbelLeft => {
+            let z_sorted = standardize_sorted_sample(&y, "anderson_darling_test(Gumbel)")?;
             let (log_cdf, log_sf, name) = if dist == AdDistribution::GumbelRight {
-                let (loc, scale) = fit_gumbel_right_mle(&y)?;
+                let (loc_z, scale_z) = fit_gumbel_right_mle(&z_sorted)?;
                 let mut lc = Vec::with_capacity(n);
                 let mut ls = Vec::with_capacity(n);
-                for &yi in &y {
-                    let w = (yi - loc) / scale;
+                for &zi in &z_sorted {
+                    let w = (zi - loc_z) / scale_z;
                     let ew = (-w).exp();
                     lc.push(-ew);
                     ls.push((-(-ew).exp_m1()).max(1e-300).ln());
@@ -993,13 +998,13 @@ pub fn anderson_darling_test(x: &[f64], dist: AdDistribution) -> SoResult<Hypoth
                 (lc, ls, "Anderson-Darling Gumbel (right) test")
             } else {
                 // X ~ GumbelLeft(loc, scale) <=> -X ~ GumbelRight(-loc, scale).
-                let neg_y: Vec<f64> = y.iter().map(|&v| -v).collect();
-                let (neg_loc, scale) = fit_gumbel_right_mle(&neg_y)?;
-                let loc = -neg_loc;
+                let neg_z: Vec<f64> = z_sorted.iter().map(|&v| -v).collect();
+                let (neg_loc_z, scale_z) = fit_gumbel_right_mle(&neg_z)?;
+                let loc_z = -neg_loc_z;
                 let mut lc = Vec::with_capacity(n);
                 let mut ls = Vec::with_capacity(n);
-                for &yi in &y {
-                    let w = (yi - loc) / scale;
+                for &zi in &z_sorted {
+                    let w = (zi - loc_z) / scale_z;
                     let ew = w.exp();
                     lc.push((-(-ew).exp_m1()).max(1e-300).ln());
                     ls.push(-ew);
@@ -1145,15 +1150,9 @@ pub fn lilliefors_test(x: &[f64], dist: LillieforsDist) -> SoResult<HypothesisTe
     let mut d_max = 0.0_f64;
     let test_name = match dist {
         LillieforsDist::Normal => {
-            let (mu, sse) = mean_and_sse(&y);
-            let sd = (sse / (nf - 1.0)).sqrt();
-            if sd <= 0.0 {
-                return Err(SoError::InvalidInput(
-                    "lilliefors_test(Normal): sample has zero variance".to_owned(),
-                ));
-            }
-            for (i, &yi) in y.iter().enumerate() {
-                let f = norm_cdf((yi - mu) / sd);
+            let z = standardize_sorted_sample(&y, "lilliefors_test(Normal)")?;
+            for (i, &zi) in z.iter().enumerate() {
+                let f = norm_cdf(zi);
                 let upper = ((i + 1) as f64) / nf - f;
                 let lower = f - (i as f64) / nf;
                 d_max = d_max.max(upper).max(lower);
