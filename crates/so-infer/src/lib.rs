@@ -61,9 +61,9 @@ pub use posterior::{
 };
 pub use reduce::hac_kernel_weight;
 pub use resample::{
-    BootstrapCiMethod, BootstrapEstimate, BootstrapJointEstimate, BootstrapStatus, ResamplingPlan,
-    ResamplingScheme, TimeBlockKind, bca_ci_endpoints, collect_bootstrap_outcomes,
-    fill_time_block_indices,
+    BlockBootstrapPlan, BootstrapCiMethod, BootstrapEstimate, BootstrapJointEstimate,
+    BootstrapStatus, ResamplingPlan, ResamplingScheme, TimeBlockKind, bca_ci_endpoints,
+    collect_bootstrap_outcomes, draw_time_block_replicate_indices, fill_time_block_indices,
 };
 pub use sample::{Rows, RowsClusterCodes, Sample};
 pub use stage::{GeneratedColumn, StageIdentity, UpstreamPullback};

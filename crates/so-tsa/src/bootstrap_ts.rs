@@ -6,21 +6,124 @@
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use so_core::{SoError, SoResult, SoRng, validate_finite_slice, validate_positive};
+use so_core::{SoError, SoResult, validate_finite_slice, validate_positive};
 use so_infer::{
-    BootstrapEstimate, ResamplingPlan, ResamplingScheme, TimeBlockKind, collect_bootstrap_outcomes,
-    fill_time_block_indices,
+    BlockBootstrapPlan, BootstrapEstimate, ResamplingScheme, TimeBlockKind,
+    collect_bootstrap_outcomes, draw_time_block_replicate_indices,
 };
 use so_linalg::{MatRef, validate_finite_mat};
 use so_special::{NeumaierSum, autocovariance_fft};
 
 use crate::utils::mean_slice;
 
+/// Overflow-safe replicate-local Sterbenz anchor over active bounds `[active_min, active_max]`.
+#[inline]
+fn sterbenz_anchor(active_min: f64, active_max: f64) -> f64 {
+    if active_min > 0.0 && (active_max - active_min) <= active_min {
+        active_min
+    } else if active_max < 0.0 && (active_max - active_min) <= -active_max {
+        active_max
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn normal_pow2(exp: i32) -> f64 {
+    f64::from_bits(((1023 + exp) as u64) << 52)
+}
+
+/// Exact binary exponent `e` such that `max_mag * 2^(-e) in [1.0, 2.0)` for any positive
+/// finite `f64` (including subnormals down to `2^-1074` and values up to `f64::MAX`).
+#[inline]
+fn exact_bin_exp(max_mag: f64) -> i32 {
+    if !max_mag.is_finite() || max_mag <= 0.0 {
+        return 0;
+    }
+    let mut v = max_mag;
+    let mut offset = 0_i32;
+    if v < normal_pow2(-512) {
+        v *= normal_pow2(512);
+        offset = -512;
+        if v < normal_pow2(-512) {
+            v *= normal_pow2(512);
+            offset -= 512;
+        }
+    } else if v >= normal_pow2(512) {
+        v *= normal_pow2(-512);
+        offset = 512;
+    }
+    let biased = ((v.to_bits() >> 52) & 0x7ff) as i32;
+    (biased - 1023) + offset
+}
+
+/// Exact power-of-two scaling `val * 2^exp` in pure Rust (safe across subnormals and `|exp| > 1022`).
+#[inline]
+fn scale_by_pow2(mut val: f64, mut exp: i32) -> f64 {
+    if val == 0.0 || !val.is_finite() || exp == 0 {
+        return val;
+    }
+    while exp > 1023 {
+        val *= normal_pow2(1023);
+        exp -= 1023;
+        if !val.is_finite() {
+            return val;
+        }
+    }
+    while exp < -1022 {
+        val *= normal_pow2(-1022);
+        exp += 1022;
+        if val == 0.0 {
+            return val;
+        }
+    }
+    val * normal_pow2(exp)
+}
+
+fn collect_time_block_samples(
+    context: &str,
+    kind: TimeBlockKind,
+    n: usize,
+    n_boot: usize,
+    seed: u64,
+) -> SoResult<Vec<Vec<usize>>> {
+    if n == 0 {
+        return Err(SoError::InsufficientObservations {
+            context: context.to_owned(),
+            required: 1,
+            actual: 0,
+        });
+    }
+    if n_boot == 0 {
+        return Err(SoError::InvalidInput(format!(
+            "{context} requires n_boot >= 1"
+        )));
+    }
+    let mut first = Vec::with_capacity(n);
+    draw_time_block_replicate_indices(kind, n, seed, 0, &mut first)?;
+    if n_boot == 1 {
+        return Ok(vec![first]);
+    }
+    let rest = (1..n_boot)
+        .into_par_iter()
+        .map(|b| {
+            let mut idx = Vec::with_capacity(n);
+            draw_time_block_replicate_indices(kind, n, seed, b, &mut idx)?;
+            Ok(idx)
+        })
+        .collect::<SoResult<Vec<_>>>()?;
+    let mut samples = Vec::with_capacity(n_boot);
+    samples.push(first);
+    samples.extend(rest);
+    Ok(samples)
+}
+
 /// Generate `n_boot` Rayon-parallel deterministic index samples of length `n` via the
 /// Politis–Romano (1992) Circular Block Bootstrap (CBB) with fixed block length `block_len`.
 ///
 /// Block starts are drawn uniformly from `0..n` and wrap modulo `n`, eliminating edge
-/// under-representation present in non-wrapping moving blocks.
+/// under-representation present in non-wrapping moving blocks. Replicate `b` is bit-identical
+/// to 1D [`so_infer::ResamplingPlan::circular_block`].
 ///
 /// # Errors
 ///
@@ -31,41 +134,20 @@ pub fn circular_block_bootstrap(
     n_boot: usize,
     seed: u64,
 ) -> SoResult<Vec<Vec<usize>>> {
-    if n == 0 {
-        return Err(SoError::InsufficientObservations {
-            context: "circular_block_bootstrap".to_owned(),
-            required: 1,
-            actual: 0,
-        });
-    }
-    if block_len == 0 || block_len > n {
-        return Err(SoError::InvalidInput(format!(
-            "circular_block_bootstrap requires block_len in 1..={n}, got {block_len}"
-        )));
-    }
-    if n_boot == 0 {
-        return Err(SoError::InvalidInput(
-            "circular_block_bootstrap requires n_boot >= 1".to_owned(),
-        ));
-    }
-
-    let kind = TimeBlockKind::CircularBlock { block_len };
-    let streams = SoRng::seed(seed).split_streams(n_boot);
-    let samples = streams
-        .into_par_iter()
-        .map(|mut rng| -> SoResult<Vec<usize>> {
-            let mut idx = Vec::with_capacity(n);
-            fill_time_block_indices(kind, n, &mut rng, &mut idx)?;
-            Ok(idx)
-        })
-        .collect::<SoResult<Vec<_>>>()?;
-    Ok(samples)
+    collect_time_block_samples(
+        "circular_block_bootstrap",
+        TimeBlockKind::CircularBlock { block_len },
+        n,
+        n_boot,
+        seed,
+    )
 }
 
 /// Generate `n_boot` Rayon-parallel deterministic index samples of length `n` via the
 /// Künsch (1989) Moving Block Bootstrap (MBB) with fixed block length `block_len`.
 ///
 /// Block starts are drawn uniformly from `0..=(n - block_len)` without wrap-around.
+/// Replicate `b` is bit-identical to 1D [`so_infer::ResamplingPlan::moving_block`].
 ///
 /// # Errors
 ///
@@ -76,35 +158,13 @@ pub fn moving_block_bootstrap(
     n_boot: usize,
     seed: u64,
 ) -> SoResult<Vec<Vec<usize>>> {
-    if n == 0 {
-        return Err(SoError::InsufficientObservations {
-            context: "moving_block_bootstrap".to_owned(),
-            required: 1,
-            actual: 0,
-        });
-    }
-    if block_len == 0 || block_len > n {
-        return Err(SoError::InvalidInput(format!(
-            "moving_block_bootstrap requires block_len in 1..={n}, got {block_len}"
-        )));
-    }
-    if n_boot == 0 {
-        return Err(SoError::InvalidInput(
-            "moving_block_bootstrap requires n_boot >= 1".to_owned(),
-        ));
-    }
-
-    let kind = TimeBlockKind::MovingBlock { block_len };
-    let streams = SoRng::seed(seed).split_streams(n_boot);
-    let samples = streams
-        .into_par_iter()
-        .map(|mut rng| -> SoResult<Vec<usize>> {
-            let mut idx = Vec::with_capacity(n);
-            fill_time_block_indices(kind, n, &mut rng, &mut idx)?;
-            Ok(idx)
-        })
-        .collect::<SoResult<Vec<_>>>()?;
-    Ok(samples)
+    collect_time_block_samples(
+        "moving_block_bootstrap",
+        TimeBlockKind::MovingBlock { block_len },
+        n,
+        n_boot,
+        seed,
+    )
 }
 
 /// Generate `n_boot` Rayon-parallel deterministic index samples of length `n` via the
@@ -112,6 +172,7 @@ pub fn moving_block_bootstrap(
 ///
 /// At each time step $t \ge 1$, a new random starting index is drawn with probability
 /// $p = 1 / \text{avg\_block\_len}$, otherwise the previous index advances modulo `n`.
+/// Replicate `b` is bit-identical to 1D [`so_infer::ResamplingPlan::stationary_block`].
 ///
 /// # Errors
 ///
@@ -122,40 +183,17 @@ pub fn stationary_bootstrap(
     n_boot: usize,
     seed: u64,
 ) -> SoResult<Vec<Vec<usize>>> {
-    if n == 0 {
-        return Err(SoError::InsufficientObservations {
-            context: "stationary_bootstrap".to_owned(),
-            required: 1,
-            actual: 0,
-        });
-    }
-    validate_positive("avg_block_len", avg_block_len)?;
-    if avg_block_len < 1.0 {
-        return Err(SoError::InvalidInput(format!(
-            "stationary_bootstrap requires avg_block_len >= 1.0, got {avg_block_len}"
-        )));
-    }
-    if n_boot == 0 {
-        return Err(SoError::InvalidInput(
-            "stationary_bootstrap requires n_boot >= 1".to_owned(),
-        ));
-    }
-
-    let kind = TimeBlockKind::Stationary { avg_block_len };
-    let streams = SoRng::seed(seed).split_streams(n_boot);
-    let samples = streams
-        .into_par_iter()
-        .map(|mut rng| -> SoResult<Vec<usize>> {
-            let mut idx = Vec::with_capacity(n);
-            fill_time_block_indices(kind, n, &mut rng, &mut idx)?;
-            Ok(idx)
-        })
-        .collect::<SoResult<Vec<_>>>()?;
-    Ok(samples)
+    collect_time_block_samples(
+        "stationary_bootstrap",
+        TimeBlockKind::Stationary { avg_block_len },
+        n,
+        n_boot,
+        seed,
+    )
 }
 
 /// Evaluate a Rayon-parallel paired time-series [`BootstrapEstimate`] over `series`
-/// governed by a [`ResamplingScheme::TimeBlock`] [`ResamplingPlan`].
+/// governed by a [`ResamplingScheme::TimeBlock`] [`BlockBootstrapPlan`].
 ///
 /// Shares the exact same `ResamplingPlan` draws as `so-stats` and `so-reg` producers so
 /// time-series statistics (e.g., lag-1 autocorrelation or AR parameters) can be combined
@@ -174,7 +212,7 @@ pub fn stationary_bootstrap(
 /// [`SoError::NonFiniteInput`] if `series` contains non-finite values, or propagates the
 /// deterministic first replicate failure.
 pub fn bootstrap_ts_with_plan<F>(
-    plan: &ResamplingPlan,
+    plan: &BlockBootstrapPlan,
     series: &[f64],
     statistic: F,
 ) -> SoResult<BootstrapEstimate>
@@ -183,7 +221,7 @@ where
 {
     if !matches!(plan.scheme(), ResamplingScheme::TimeBlock(_)) {
         return Err(SoError::InvalidInput(format!(
-            "bootstrap_ts_with_plan requires a TimeBlock ResamplingPlan, got {:?}",
+            "bootstrap_ts_with_plan requires a 1D TimeBlock ResamplingPlan, got {:?}",
             plan.scheme()
         )));
     }
@@ -227,6 +265,379 @@ where
         )
         .collect();
     let replicates = collect_bootstrap_outcomes("bootstrap_ts_with_plan", outcomes)?;
+
+    BootstrapEstimate::from_replicates(plan.clone(), estimate, replicates, None)
+}
+
+/// Evaluate fused multiplicity-weighted annualized Sharpe ratio on equilibrated residuals.
+/// Evaluate fused multiplicity-weighted annualized Sharpe ratio using replicate-local
+/// Sterbenz anchoring and separate numerator/denominator power-of-two exponent tracking.
+fn eval_weighted_sharpe<F>(
+    raw_returns: &[f64],
+    risk_free: f64,
+    sppy_mant: f64,
+    e_ppy: i32,
+    total: usize,
+    get_count: F,
+) -> SoResult<f64>
+where
+    F: Fn(usize) -> u32,
+{
+    if total < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "bootstrap_sharpe_with_plan".to_owned(),
+            required: 2,
+            actual: total,
+        });
+    }
+    let mut active_min = f64::INFINITY;
+    let mut active_max = f64::NEG_INFINITY;
+    for (t, &r) in raw_returns.iter().enumerate() {
+        if get_count(t) != 0 {
+            if r < active_min {
+                active_min = r;
+            }
+            if r > active_max {
+                active_max = r;
+            }
+        }
+    }
+    if active_min == active_max {
+        return Err(SoError::NumericalInstability(
+            "bootstrap_sharpe_with_plan: active returns collapsed to a constant plateau (zero standard deviation)"
+                .to_owned(),
+        ));
+    }
+
+    let anchor = sterbenz_anchor(active_min, active_max);
+    let max_d = if anchor != 0.0 {
+        (active_max - anchor).abs().max((active_min - anchor).abs())
+    } else {
+        active_min.abs().max(active_max.abs())
+    };
+    let e_d = exact_bin_exp(max_d);
+
+    let total_f = total as f64;
+    let mut d_sum = NeumaierSum::new();
+    for (t, &r) in raw_returns.iter().enumerate() {
+        let c = get_count(t);
+        if c != 0 {
+            d_sum.add(f64::from(c) * scale_by_pow2(r - anchor, -e_d));
+        }
+    }
+    let d_mean_eq = d_sum.sum() / total_f;
+
+    let mut max_dev_eq = 0.0_f64;
+    for (t, &r) in raw_returns.iter().enumerate() {
+        if get_count(t) != 0 {
+            let dev = (scale_by_pow2(r - anchor, -e_d) - d_mean_eq).abs();
+            if dev > max_dev_eq {
+                max_dev_eq = dev;
+            }
+        }
+    }
+    if !max_dev_eq.is_finite() || max_dev_eq <= 0.0 {
+        return Err(SoError::NumericalInstability(
+            "bootstrap_sharpe_with_plan: zero or non-finite replicate standard deviation"
+                .to_owned(),
+        ));
+    }
+
+    let mut ssq = NeumaierSum::new();
+    for (t, &r) in raw_returns.iter().enumerate() {
+        let c = get_count(t);
+        if c != 0 {
+            let u = (scale_by_pow2(r - anchor, -e_d) - d_mean_eq) / max_dev_eq;
+            ssq.add(f64::from(c) * (u * u));
+        }
+    }
+    let sd_eq = max_dev_eq * (ssq.sum() / ((total - 1) as f64)).sqrt();
+    if !sd_eq.is_finite() || sd_eq <= 0.0 {
+        return Err(SoError::NumericalInstability(
+            "bootstrap_sharpe_with_plan: replicate standard deviation collapsed to zero".to_owned(),
+        ));
+    }
+    // Separate denominator exponent: sd_b == sd_mant * 2^{e_sd} with sd_mant in [1, 2).
+    let sd_eq_exp = exact_bin_exp(sd_eq);
+    let sd_mant = scale_by_pow2(sd_eq, -sd_eq_exp);
+    let e_sd = e_d + sd_eq_exp;
+
+    // Separate numerator exponent over {anchor, risk_free, d_mean = d_mean_eq * 2^{e_d}}.
+    // Preserves Sterbenz exactness when `anchor ≈ risk_free` and avoids intermediate overflow
+    // when `mean - risk_free > f64::MAX` or `|risk_free| >> max |returns|`.
+    let a_exp = (anchor != 0.0).then(|| exact_bin_exp(anchor.abs()));
+    let rf_exp = (risk_free != 0.0).then(|| exact_bin_exp(risk_free.abs()));
+    let dm_exp = (d_mean_eq != 0.0).then(|| e_d + exact_bin_exp(d_mean_eq.abs()));
+    let e_num = [a_exp, rf_exp, dm_exp]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(0);
+
+    let a_s = scale_by_pow2(anchor, -e_num);
+    let rf_s = scale_by_pow2(risk_free, -e_num);
+    let dm_s = scale_by_pow2(d_mean_eq, e_d - e_num);
+    let excess_s = (a_s - rf_s) + dm_s;
+
+    let ratio_mant = (sppy_mant * excess_s) / sd_mant;
+    let sr = scale_by_pow2(ratio_mant, e_ppy + (e_num - e_sd));
+    if !sr.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "bootstrap_sharpe_with_plan: Sharpe ratio overflowed f64".to_owned(),
+        ));
+    }
+    Ok(sr)
+}
+
+/// Evaluate a Rayon-parallel paired time-series Sharpe ratio [`BootstrapEstimate`]
+/// $\widehat{\text{SR}} = \sqrt{A}\,(\bar{r} - r_f) / s_r$ (`ddof = 1`) over `returns`
+/// governed by a 1D [`ResamplingScheme::TimeBlock`] [`BlockBootstrapPlan`].
+///
+/// Uses replicate-local Sterbenz anchoring and separate numerator/denominator power-of-two
+/// exponent tracking across the full binary64 range (`1e-300..f64::MAX`), single-pass $O(T)$
+/// multiplicity evaluation (`4T` bytes per Rayon thread), mandatory `active_min == active_max`
+/// constant-plateau rejection (`SoError::NumericalInstability`), and marks `had_ratio = true`
+/// so [`BootstrapEstimate::evidence`] records `denominator_sign_stability`.
+///
+/// # Errors
+///
+/// Returns [`SoError::InvalidInput`] if `plan.scheme()` is not 1D `TimeBlock` or
+/// `periods_per_year <= 0.0`, [`SoError::DimensionMismatch`] if `returns.len() != plan.n_units()`,
+/// [`SoError::NonFiniteInput`] on non-finite `returns`, `risk_free`, or `periods_per_year`, or
+/// [`SoError::NumericalInstability`] if the full series or any replicate collapses to a constant
+/// plateau (zero standard deviation) or the final Sharpe ratio overflows `f64`.
+pub fn bootstrap_sharpe_with_plan(
+    plan: &BlockBootstrapPlan,
+    returns: &[f64],
+    risk_free: f64,
+    periods_per_year: f64,
+) -> SoResult<BootstrapEstimate> {
+    if !matches!(plan.scheme(), ResamplingScheme::TimeBlock(_)) {
+        return Err(SoError::InvalidInput(format!(
+            "bootstrap_sharpe_with_plan requires a 1D TimeBlock ResamplingPlan, got {:?}",
+            plan.scheme()
+        )));
+    }
+    let t_len = plan.n_units();
+    if returns.len() != t_len {
+        return Err(SoError::DimensionMismatch {
+            context: "bootstrap_sharpe_with_plan returns".to_owned(),
+            expected: t_len,
+            actual: returns.len(),
+        });
+    }
+    validate_finite_slice("returns", returns)?;
+    if !risk_free.is_finite() {
+        return Err(SoError::NonFiniteInput {
+            name: "risk_free".to_owned(),
+            index: 0,
+        });
+    }
+    validate_positive("periods_per_year", periods_per_year)?;
+
+    let sqrt_ppy = periods_per_year.sqrt();
+    let e_ppy = exact_bin_exp(sqrt_ppy);
+    let sppy_mant = scale_by_pow2(sqrt_ppy, -e_ppy);
+
+    let estimate = eval_weighted_sharpe(returns, risk_free, sppy_mant, e_ppy, t_len, |_| 1)?;
+
+    let n_boot = plan.n_replicates();
+    let outcomes: Vec<SoResult<f64>> = (0..n_boot)
+        .into_par_iter()
+        .map_init(
+            || vec![0_u32; t_len],
+            |counts, b| {
+                let total = plan.draw_replicate_multiplicities(b, counts)?;
+                eval_weighted_sharpe(returns, risk_free, sppy_mant, e_ppy, total, |t| counts[t])
+            },
+        )
+        .collect();
+    let replicates = collect_bootstrap_outcomes("bootstrap_sharpe_with_plan", outcomes)?;
+
+    Ok(
+        BootstrapEstimate::from_replicates(plan.clone(), estimate, replicates, None)?
+            .with_ratio_check(),
+    )
+}
+
+/// Evaluate Künsch (1989) / Politis–Romano (1992b) Blocks-of-Blocks weighted lag-`lag`
+/// autocorrelation using replicate-local Sterbenz anchoring and power-of-two equilibration.
+fn eval_bob_acf<F>(raw_series: &[f64], lag: usize, get_weight: F) -> SoResult<f64>
+where
+    F: Fn(usize) -> u32,
+{
+    let n_pairs = raw_series.len() - lag;
+    let mut total_w = 0usize;
+    let mut active_min = f64::INFINITY;
+    let mut active_max = f64::NEG_INFINITY;
+    for t in 0..n_pairs {
+        let w = get_weight(t);
+        if w != 0 {
+            total_w = total_w.checked_add(w as usize).ok_or_else(|| {
+                SoError::NumericalInstability(
+                    "bootstrap_acf_with_plan: active lag-tuple count overflowed".to_owned(),
+                )
+            })?;
+            let a = raw_series[t];
+            let b = raw_series[t + lag];
+            let lo = a.min(b);
+            let hi = a.max(b);
+            if lo < active_min {
+                active_min = lo;
+            }
+            if hi > active_max {
+                active_max = hi;
+            }
+        }
+    }
+    if total_w < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "bootstrap_acf_with_plan active lag tuples".to_owned(),
+            required: 2,
+            actual: total_w,
+        });
+    }
+    if active_min == active_max {
+        return Err(SoError::NumericalInstability(
+            "bootstrap_acf_with_plan: active lag tuples collapsed to a constant plateau (zero variance)"
+                .to_owned(),
+        ));
+    }
+
+    let anchor = sterbenz_anchor(active_min, active_max);
+    let max_d = if anchor != 0.0 {
+        (active_max - anchor).abs().max((active_min - anchor).abs())
+    } else {
+        active_min.abs().max(active_max.abs())
+    };
+    let e_d = exact_bin_exp(max_d);
+
+    let mut loc_acc = NeumaierSum::new();
+    for t in 0..n_pairs {
+        let w = get_weight(t);
+        if w != 0 {
+            let za = scale_by_pow2(raw_series[t] - anchor, -e_d);
+            let zb = scale_by_pow2(raw_series[t + lag] - anchor, -e_d);
+            loc_acc.add(f64::from(w) * (za + zb));
+        }
+    }
+    let w_bar = loc_acc.sum() / (2.0 * (total_w as f64));
+    if !w_bar.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "bootstrap_acf_with_plan: pooled tuple mean is non-finite".to_owned(),
+        ));
+    }
+
+    let mut max_abs = 0.0_f64;
+    for t in 0..n_pairs {
+        if get_weight(t) != 0 {
+            let za = scale_by_pow2(raw_series[t] - anchor, -e_d);
+            let zb = scale_by_pow2(raw_series[t + lag] - anchor, -e_d);
+            let m = (za - w_bar).abs().max((zb - w_bar).abs());
+            if m > max_abs {
+                max_abs = m;
+            }
+        }
+    }
+    if !max_abs.is_finite() || max_abs <= 0.0 {
+        return Err(SoError::NumericalInstability(
+            "bootstrap_acf_with_plan: zero or non-finite active tuple spread".to_owned(),
+        ));
+    }
+
+    let mut num = NeumaierSum::new();
+    let mut den = NeumaierSum::new();
+    for t in 0..n_pairs {
+        let w = get_weight(t);
+        if w != 0 {
+            let wf = f64::from(w);
+            let za = scale_by_pow2(raw_series[t] - anchor, -e_d);
+            let zb = scale_by_pow2(raw_series[t + lag] - anchor, -e_d);
+            let u = (za - w_bar) / max_abs;
+            let v = (zb - w_bar) / max_abs;
+            num.add(wf * (u * v));
+            den.add(wf * (0.5 * (u * u + v * v)));
+        }
+    }
+    let d = den.sum();
+    if !d.is_finite() || d <= 0.0 {
+        return Err(SoError::NumericalInstability(
+            "bootstrap_acf_with_plan: lag-tuple variance collapsed to zero".to_owned(),
+        ));
+    }
+    let rho = (num.sum() / d).clamp(-1.0, 1.0);
+    if !rho.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "bootstrap_acf_with_plan: autocorrelation evaluated to non-finite value".to_owned(),
+        ));
+    }
+    Ok(rho)
+}
+
+/// Evaluate a Rayon-parallel paired lag-`lag` autocorrelation [`BootstrapEstimate`] over
+/// `series` governed by a 1D [`ResamplingScheme::TimeBlock`] [`BlockBootstrapPlan`] using
+/// Künsch (1989) / Politis–Romano (1992b) **Blocks-of-Blocks** lag-tuple weighting.
+///
+/// Weights the $T - k$ authentic physical lag-$k$ tuples $W_t = (Y_t, Y_{t+k})$ by the shared
+/// length-$T$ plan multiplicities $m_t^{*(b)}$ ($t = 0, \dots, T - 1 - k$), eliminating the
+/// $O(k / L)$ block-stitch discontinuity bias of naive concatenated resampling while composing
+/// directly on the exact same `BlockBootstrapPlan` as `bootstrap_mean_with_plan`,
+/// `bootstrap_sd_with_plan`, `bootstrap_sharpe_with_plan`, and `OlsModel::bootstrap_with_plan`.
+///
+/// # Errors
+///
+/// Returns [`SoError::InvalidInput`] if `plan.scheme()` is not 1D `TimeBlock` or `lag` lies
+/// outside `1..=T - 2`, [`SoError::InsufficientObservations`] if `T < 3` or any replicate has
+/// fewer than 2 active lag tuples, [`SoError::DimensionMismatch`] if `series.len() != plan.n_units()`,
+/// [`SoError::NonFiniteInput`] on non-finite `series`, or [`SoError::NumericalInstability`] if
+/// full or active lag tuples collapse to a constant plateau.
+pub fn bootstrap_acf_with_plan(
+    plan: &BlockBootstrapPlan,
+    series: &[f64],
+    lag: usize,
+) -> SoResult<BootstrapEstimate> {
+    if !matches!(plan.scheme(), ResamplingScheme::TimeBlock(_)) {
+        return Err(SoError::InvalidInput(format!(
+            "bootstrap_acf_with_plan requires a 1D TimeBlock ResamplingPlan, got {:?}",
+            plan.scheme()
+        )));
+    }
+    let t_len = plan.n_units();
+    if series.len() != t_len {
+        return Err(SoError::DimensionMismatch {
+            context: "bootstrap_acf_with_plan series".to_owned(),
+            expected: t_len,
+            actual: series.len(),
+        });
+    }
+    validate_finite_slice("series", series)?;
+    if t_len < 3 {
+        return Err(SoError::InsufficientObservations {
+            context: "bootstrap_acf_with_plan".to_owned(),
+            required: 3,
+            actual: t_len,
+        });
+    }
+    if lag == 0 || lag > t_len - 2 {
+        return Err(SoError::InvalidInput(format!(
+            "bootstrap_acf_with_plan requires 1 <= lag <= T - 2 (T={t_len}), got lag={lag}"
+        )));
+    }
+
+    let estimate = eval_bob_acf(series, lag, |_| 1)?;
+
+    let n_boot = plan.n_replicates();
+    let outcomes: Vec<SoResult<f64>> = (0..n_boot)
+        .into_par_iter()
+        .map_init(
+            || vec![0_u32; t_len],
+            |counts, b| {
+                plan.draw_replicate_multiplicities(b, counts)?;
+                eval_bob_acf(series, lag, |t| counts[t])
+            },
+        )
+        .collect();
+    let replicates = collect_bootstrap_outcomes("bootstrap_acf_with_plan", outcomes)?;
 
     BootstrapEstimate::from_replicates(plan.clone(), estimate, replicates, None)
 }
@@ -396,32 +807,38 @@ pub fn spa_test(
         .map(|(&d, &om)| if sqrt_t * d / om <= -thresh { d } else { 0.0 })
         .collect();
 
-    let boot_indices =
-        stationary_bootstrap(t_len, config.avg_block_len, config.n_boot, config.seed)?;
+    let sb_kind = TimeBlockKind::Stationary {
+        avg_block_len: config.avg_block_len,
+    };
     let inv_t = 1.0 / tf;
 
-    let boot_stats: Vec<(f64, f64, f64)> = boot_indices
-        .par_iter()
-        .map(|idxs| {
-            let mut t_lo = 0.0_f64;
-            let mut t_con = 0.0_f64;
-            let mut t_hi = 0.0_f64;
-            for k in 0..m {
-                let col = &d_cols[k];
-                let mut sum = NeumaierSum::new();
-                for &ti in idxs {
-                    sum.add(col[ti]);
+    // Stream stationary-bootstrap indices in O(T) per-thread scratch instead of materializing B x T.
+    let boot_stats: Vec<(f64, f64, f64)> = (0..config.n_boot)
+        .into_par_iter()
+        .map_init(
+            || Vec::<usize>::with_capacity(t_len),
+            |idxs, b| -> SoResult<(f64, f64, f64)> {
+                draw_time_block_replicate_indices(sb_kind, t_len, config.seed, b, idxs)?;
+                let mut t_lo = 0.0_f64;
+                let mut t_con = 0.0_f64;
+                let mut t_hi = 0.0_f64;
+                for k in 0..m {
+                    let col = &d_cols[k];
+                    let mut sum = NeumaierSum::new();
+                    for &ti in idxs.iter() {
+                        sum.add(col[ti]);
+                    }
+                    let d_star = sum.sum() * inv_t;
+                    let centered = d_star - mean_diff[k];
+                    let inv_s = sqrt_t / scales[k];
+                    t_lo = t_lo.max((centered + mu_lower[k]) * inv_s);
+                    t_con = t_con.max((centered + mu_consistent[k]) * inv_s);
+                    t_hi = t_hi.max(centered * inv_s);
                 }
-                let d_star = sum.sum() * inv_t;
-                let centered = d_star - mean_diff[k];
-                let inv_s = sqrt_t / scales[k];
-                t_lo = t_lo.max((centered + mu_lower[k]) * inv_s);
-                t_con = t_con.max((centered + mu_consistent[k]) * inv_s);
-                t_hi = t_hi.max(centered * inv_s);
-            }
-            (t_lo, t_con, t_hi)
-        })
-        .collect();
+                Ok((t_lo, t_con, t_hi))
+            },
+        )
+        .collect::<SoResult<Vec<_>>>()?;
 
     let mut c_lo = 0usize;
     let mut c_con = 0usize;
@@ -550,6 +967,19 @@ pub fn model_confidence_set(losses: MatRef<'_, f64>, config: &McsConfig) -> SoRe
         )));
     }
 
+    validate_positive("McsConfig::avg_block_len", config.avg_block_len)?;
+    if config.avg_block_len < 1.0 {
+        return Err(SoError::InvalidInput(format!(
+            "McsConfig::avg_block_len must be >= 1.0, got {}",
+            config.avg_block_len
+        )));
+    }
+    if config.n_boot == 0 {
+        return Err(SoError::InvalidInput(
+            "McsConfig::n_boot must be >= 1".to_owned(),
+        ));
+    }
+
     let tf = t_len as f64;
     let inv_t = 1.0 / tf;
     let mut mean_losses = Vec::with_capacity(m);
@@ -561,23 +991,28 @@ pub fn model_confidence_set(losses: MatRef<'_, f64>, config: &McsConfig) -> SoRe
         mean_losses.push(s.sum() * inv_t);
     }
 
-    // Precompute B x M stationary-bootstrap mean loss matrix once in parallel.
-    let boot_indices =
-        stationary_bootstrap(t_len, config.avg_block_len, config.n_boot, config.seed)?;
-    let boot_means: Vec<Vec<f64>> = boot_indices
-        .par_iter()
-        .map(|idxs| {
-            let mut row = Vec::with_capacity(m);
-            for j in 0..m {
-                let mut s = NeumaierSum::new();
-                for &ti in idxs {
-                    s.add(losses[(ti, j)]);
+    // Stream stationary-bootstrap indices in O(T) per-thread scratch to build B x M means.
+    let sb_kind = TimeBlockKind::Stationary {
+        avg_block_len: config.avg_block_len,
+    };
+    let boot_means: Vec<Vec<f64>> = (0..config.n_boot)
+        .into_par_iter()
+        .map_init(
+            || Vec::<usize>::with_capacity(t_len),
+            |idxs, b| -> SoResult<Vec<f64>> {
+                draw_time_block_replicate_indices(sb_kind, t_len, config.seed, b, idxs)?;
+                let mut row = Vec::with_capacity(m);
+                for j in 0..m {
+                    let mut s = NeumaierSum::new();
+                    for &ti in idxs.iter() {
+                        s.add(losses[(ti, j)]);
+                    }
+                    row.push(s.sum() * inv_t);
                 }
-                row.push(s.sum() * inv_t);
-            }
-            row
-        })
-        .collect();
+                Ok(row)
+            },
+        )
+        .collect::<SoResult<Vec<_>>>()?;
 
     let n_boot = config.n_boot;
     let nb_f = n_boot as f64;

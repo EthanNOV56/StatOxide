@@ -271,3 +271,33 @@ so_infer
 
 - **Zero-leakage regular time-axis check:** `Rows::validate_regular_time_axis` verifies in $O(m)$ time with zero heap allocations that an explicit `TimeAxis` is attached, `self.len() >= 2`, and timestamps in local `Rows` order are strictly increasing with constant positive spacing $\Delta\tau \in [1, \text{u64::MAX}]$ via `i128` differences (handling `[i64::MIN, i64::MAX]` -> `u64::MAX`) without exposing raw unit IDs or raw timestamps. `ResamplingPlan::new` (`TimeBlock`) delegates directly to this method.
 - **Compiler-enforced two-crate verification:** [phase5_external_plugin.rs](../../../../crates/statoxide/tests/phase5_external_plugin.rs) compiles a standalone `#![forbid(unsafe_code)]` external `rlib` (`ext_poisson_plugin`, canonical Poisson log-link QMLE Stage-1) linked strictly against `{so_core, so_linalg, so_special, so_infer}` (no domain crates in `--extern`), then links a downstream consumer binary composing it directly with unmodified `so-stats` and `so-reg` across training-sample score identities, counterfactual IRD/IRR, Stage-2 generated-regressor OLS, `HC0`/`CR0`/`HAC`/`DriscollKraay`, paired IID & cluster BCa bootstrap, Laplace posterior pairing, and `EvidenceReport` JSON round-trips.
+
+## 11. Paired time-series & panel calendar-block resampling (`BlockBootstrapPlan`)
+
+`so-infer` unifies 1D time-series and multi-unit panel calendar-block resampling under a single nominal plan type while preserving zero `rayon` dependency and zero extra bytes on `ResamplingPlanInner`:
+
+```text
+so_infer
+  pub type BlockBootstrapPlan = ResamplingPlan;
+  enum ResamplingScheme { IidUnits, OneWayCluster, TimeBlock(TimeBlockKind), PanelTimeBlock(TimeBlockKind) }
+  TimeBlockKind::domain_tag(self)                                                 -> u64
+  draw_time_block_replicate_indices(kind, n, seed, replicate_idx, scratch)        -> SoResult<()>
+  ResamplingPlan::{moving_block, circular_block, stationary_block,
+                   panel_time_block, n_time_periods}
+  BootstrapEstimate::with_ratio_check(self)                                       -> Self
+
+so_stats
+  bootstrap_sd_with_plan(plan, data)                                              -> SoResult<BootstrapEstimate>
+  bootstrap_subgroup_sd_with_plan(plan, subgroup_rows, subgroup_data)             -> SoResult<BootstrapEstimate>
+
+so_tsa
+  bootstrap_sharpe_with_plan(plan, returns, risk_free, periods_per_year)          -> SoResult<BootstrapEstimate>
+  bootstrap_acf_with_plan(plan, series, lag)                                      -> SoResult<BootstrapEstimate>
+```
+
+- **Two separated `TimeAxis` topologies:**
+  - `TimeBlock(kind)` requires strictly increasing regular timestamps ($\Delta\tau_t \equiv \Delta\tau > 0$ in `i128`, $m = T \ge 2$). Duplicate timestamps fail with `SoError::InvalidInput` directing panel callers to `ResamplingPlan::panel_time_block`.
+  - `PanelTimeBlock(kind)` (Gonçalves 2011) groups `rows` chronologically into $T \ge 2$ distinct regular calendar periods $\tau_{(0)} < \dots < \tau_{(T-1)}$ ($\tau_{(t)} - \tau_{(t-1)} \equiv \Delta\tau > 0$) stored in `ResamplingPlanInner`'s CSR group buffers with frozen stream tags `0x534F_504C_414E_0006..0008`. Block lengths are validated in distinct calendar periods $T$ (`1 <= L <= T` or `avg_block_len >= 1.0`). Because each period $t$ receives a single multiplicity $\mu_t^{*(b)}$ assigned identically to all rows in $\mathcal{I}_t$, panel bootstrap estimates are invariant to arbitrary row permutations of the panel table.
+- **Unconditional BCa rejection under serial dependence:** Both `TimeBlock` and `PanelTimeBlock` return `jackknife_units() == None` and unconditionally reject `BootstrapCiMethod::Bca` with `SoError::UnsupportedOperation` (even on `Degenerate` or `UnstableDenominator` estimates), retaining `Percentile`, `Basic`, `Normal`, and `NormalBiasCorrected`.
+- **Single-source block draws & plateau guards:** `draw_time_block_replicate_indices` guarantees bit-identical draws between `so_tsa::{moving,circular,stationary}_bootstrap`, streaming `spa_test`/`model_confidence_set`, and 1D `ResamplingPlan::time_block`. Domain volatility, Sharpe, mean, and Künsch Blocks-of-Blocks ACF producers enforce an exact `active_min == active_max` guard before computing deviations so constant resampled plateaus yield exact `active_min` (mean), `0.0` (SD), or `SoError::NumericalInstability` (Sharpe / ACF) instead of 1-ULP rounding artifacts.
+- **Python surface (`statoxide.infer`):** `Sample.resampling_plan` supports `"panel_moving_block"`, `"panel_circular_block"`, and `"panel_stationary_block"`; `ResamplingPlan` exposes `n_time_periods`, `sd`, `sd_values`, `sharpe`, `sharpe_values`, `acf`, and `acf_values`; `BootstrapEstimate` exposes `replicates` and `bias`.

@@ -330,6 +330,8 @@ class ResamplingPlan:
     def seed(self) -> int: ...
     @property
     def n_clusters(self) -> int | None: ...
+    @property
+    def n_time_periods(self) -> int | None: ...
     def same_plan(self, other: ResamplingPlan) -> bool: ...
     def mean(
         self,
@@ -340,6 +342,42 @@ class ResamplingPlan:
         unit: str | None = None,
     ) -> BootstrapEstimate: ...
     def mean_values(self, y: Any) -> BootstrapEstimate: ...
+    def sd(
+        self,
+        column: str,
+        where: Any | None = None,
+        *,
+        data: Any | None = None,
+        unit: str | None = None,
+    ) -> BootstrapEstimate: ...
+    def sd_values(self, y: Any) -> BootstrapEstimate: ...
+    def sharpe(
+        self,
+        column: str,
+        *,
+        risk_free: float = 0.0,
+        periods_per_year: float = 1.0,
+        data: Any | None = None,
+        where: Any | None = None,
+        unit: str | None = None,
+    ) -> BootstrapEstimate: ...
+    def sharpe_values(
+        self,
+        returns: Any,
+        *,
+        risk_free: float = 0.0,
+        periods_per_year: float = 1.0,
+    ) -> BootstrapEstimate: ...
+    def acf(
+        self,
+        column: str,
+        lag: int = 1,
+        *,
+        data: Any | None = None,
+        where: Any | None = None,
+        unit: str | None = None,
+    ) -> BootstrapEstimate: ...
+    def acf_values(self, series: Any, lag: int = 1) -> BootstrapEstimate: ...
     def ols(
         self,
         formula: str,
@@ -358,6 +396,10 @@ class BootstrapEstimate:
     def estimate(self) -> float: ...
     @property
     def std_error(self) -> float: ...
+    @property
+    def bias(self) -> float: ...
+    @property
+    def replicates(self) -> NDArray[np.float64]: ...
     @property
     def status(self) -> str: ...
     @property

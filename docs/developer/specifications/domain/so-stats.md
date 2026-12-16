@@ -30,7 +30,7 @@
    - `Kde1d` with 6 kernels (`Gaussian`, `Epanechnikov`, `Triangular`, `Biweight`, `Cosine`, `Uniform`), 4 bandwidth rules (`Scott`, `Silverman`, `SheatherJones` solved via `so_optim::brent_root`, `Fixed`), exact evaluation, and $O(N + M \log M)$ FFT-binned `evaluate_grid_fft` via `so_special::fft`.
    - `KdeNd` multivariate Gaussian KDE backed by `CholeskySolver` on $H = f^2 \hat{\Sigma}$.
 7. **Deterministic Resampling (`resampling`):**
-   - Rayon-parallel, thread-schedule-invariant `bootstrap_ci` (`Percentile`, `Basic`, `Bca`, `Studentized`), `jackknife`, and `permutation_test` (`TwoSample`, `Paired`, `Correlation`).
+   - Rayon-parallel, thread-schedule-invariant `bootstrap_ci` (`Percentile`, `Basic`, `Bca`, `Studentized`), `jackknife`, `permutation_test` (`TwoSample`, `Paired`, `Correlation`), and paired `ResamplingPlan` producers (`bootstrap_with_plan`, `bootstrap_subgroup_with_plan`, `bootstrap_mean_with_plan`, `bootstrap_subgroup_mean_with_plan`, `bootstrap_sd_with_plan`, `bootstrap_subgroup_sd_with_plan`) across `IidUnits`, `OneWayCluster`, `TimeBlock`, and `PanelTimeBlock` with exact `active_min == active_max` constant-plateau preservation.
 8. **Online Experimentation & Sequential Testing (`experiments`):**
    - Exact `NoncentralT` `power_two_sample_mean` / `sample_size_two_sample_mean`, `power_two_proportions` / `sample_size_two_proportions`, Schoenfeld `sample_size_log_rank`.
    - `cuped_ab_test` (Deng et al. 2013) and `cupac_lin_ab_test` (Lin 2013 interacted OLS with HC2 SEs).
@@ -68,7 +68,7 @@ All public types and entry points are re-exported cleanly at the crate root `so_
 | `nonparametric` | `WilcoxonZeroMethod`, `ContingencyResult`, `mann_whitney_u`, `wilcoxon_signed_rank`, `kruskal_wallis`, `friedman_test`, `brunner_munzel`, `mood_median_test`, `sign_test`, `runs_test`, `chi2_gof`, `chi2_contingency`, `fisher_exact_2x2`, `mcnemar_test`, `cochran_q`, `binomial_test` |
 | `multiple_testing` | `MultipleTestingMethod`, `MultipleTestingResult`, `adjust_pvalues`, `romano_wolf_stepdown` |
 | `kde` | `KernelKind`, `BandwidthRule`, `Kde1d`, `KdeNd` |
-| `resampling` | `BootstrapMethod`, `BootstrapResult`, `JackknifeResult`, `PermutationKind`, `bootstrap_ci`, `jackknife`, `permutation_test` |
+| `resampling` | `BootstrapMethod`, `BootstrapResult`, `JackknifeResult`, `PermutationKind`, `bootstrap_ci`, `bootstrap_with_plan`, `bootstrap_subgroup_with_plan`, `bootstrap_mean_with_plan`, `bootstrap_subgroup_mean_with_plan`, `bootstrap_sd_with_plan`, `bootstrap_subgroup_sd_with_plan`, `jackknife`, `permutation_test` |
 | `experiments` | `LogRankSampleSize`, `CupedResult`, `RatioMetricResult`, `MsprtResult`, `AlphaSpending`, `GroupSequentialBound`, `power_two_sample_mean`, `sample_size_two_sample_mean`, `power_two_proportions`, `sample_size_two_proportions`, `sample_size_log_rank`, `cuped_ab_test`, `cupac_lin_ab_test`, `ratio_metric_ab_test`, `msprt_normal`, `msprt_stream`, `group_sequential_bounds` |
 | `conformal` | `ConformalIntervals`, `ApsResult`, `split_conformal_regression`, `cqr_intervals`, `jackknife_plus_intervals`, `adaptive_prediction_sets` |
 

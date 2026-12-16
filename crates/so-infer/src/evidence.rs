@@ -37,7 +37,7 @@ pub const EVIDENCE_SCHEMA_VERSION: u32 = 1;
 pub enum EvidenceParadigm {
     /// Pointwise first-order asymptotic normal inference (`HC0`, `CR0`, `HAC`, `DriscollKraay`).
     FirstOrderAsymptotic,
-    /// Cross-domain paired nonparametric bootstrap resampling (`IidUnits`, `OneWayCluster`, `TimeBlock`).
+    /// Cross-domain paired nonparametric bootstrap resampling (`IidUnits`, `OneWayCluster`, `TimeBlock`, `PanelTimeBlock`).
     ResamplingBootstrap,
     /// Joint Bayesian posterior inference over a nominal `(n_chains, n_draws)` chain matrix.
     BayesianPosterior,
@@ -113,7 +113,7 @@ pub enum MethodEvidence {
     },
     /// Cross-domain paired bootstrap metadata.
     Bootstrap {
-        /// Configured resampling scheme (`IidUnits`, `OneWayCluster`, or `TimeBlock`).
+        /// Configured resampling scheme (`IidUnits`, `OneWayCluster`, `TimeBlock`, or `PanelTimeBlock`).
         scheme: ResamplingScheme,
         /// Requested bootstrap confidence interval construction rule.
         ci_method: BootstrapCiMethod,
@@ -465,15 +465,29 @@ pub(crate) fn build_bootstrap_evidence(
         ),
     ));
 
-    if let ResamplingScheme::TimeBlock(kind) = plan.scheme() {
-        verified_checks.push(check(
-            "time_axis_contiguity",
-            CheckOutcome::Passed,
-            format!(
-                "verified strictly increasing regular TimeAxis across {} contiguous time-series observations ({kind:?})",
-                plan.n_units(),
-            ),
-        ));
+    match plan.scheme() {
+        ResamplingScheme::TimeBlock(kind) => {
+            verified_checks.push(check(
+                "time_axis_contiguity",
+                CheckOutcome::Passed,
+                format!(
+                    "verified strictly increasing regular TimeAxis across {} contiguous time-series observations ({kind:?})",
+                    plan.n_units(),
+                ),
+            ));
+        }
+        ResamplingScheme::PanelTimeBlock(kind) => {
+            verified_checks.push(check(
+                "time_axis_contiguity",
+                CheckOutcome::Passed,
+                format!(
+                    "verified regular contiguous panel TimeAxis across {} distinct calendar periods and {} frame observations ({kind:?})",
+                    plan.n_time_periods().unwrap_or(0),
+                    plan.n_units(),
+                ),
+            ));
+        }
+        ResamplingScheme::IidUnits | ResamplingScheme::OneWayCluster => {}
     }
 
     if ci_method == BootstrapCiMethod::Bca {
@@ -552,6 +566,11 @@ pub(crate) fn build_bootstrap_evidence(
             "stationary_weakly_dependent_blocks",
             "time_block_resampling",
             "Series is weakly stationary with mixing decay compatible with the chosen block length.",
+        ),
+        ResamplingScheme::PanelTimeBlock(_) => assumption(
+            "stationary_panel_calendar_blocks",
+            "panel_time_block_resampling",
+            "Cross-sectional panel blocks are weakly stationary along calendar time with mixing decay compatible with the chosen block length.",
         ),
     };
     let unverified_assumptions = vec![

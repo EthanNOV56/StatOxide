@@ -442,7 +442,7 @@ where
                 None
             }
         }
-        ResamplingScheme::TimeBlock(_) => None,
+        ResamplingScheme::TimeBlock(_) | ResamplingScheme::PanelTimeBlock(_) => None,
     };
 
     BootstrapEstimate::from_replicates(plan.clone(), estimate, replicates, jackknife_loo)
@@ -617,18 +617,149 @@ where
                 None
             }
         }
-        ResamplingScheme::TimeBlock(_) => None,
+        ResamplingScheme::TimeBlock(_) | ResamplingScheme::PanelTimeBlock(_) => None,
     };
 
     BootstrapEstimate::from_replicates(plan.clone(), estimate, replicates, jackknife_loo)
 }
 
+/// Overflow-safe replicate-local Sterbenz anchor over active bounds `[active_min, active_max]`.
+///
+/// When all active values share one sign and satisfy `max / min <= 2` (equivalently
+/// `max - min <= |min|`), subtracting the anchor is 0-ULP exact in IEEE-754 binary64
+/// by Sterbenz's Lemma. Otherwise returns `0.0` (spread is $\Theta(\max |y|)$ so location
+/// cancellation cannot occur).
+#[inline]
+fn sterbenz_anchor(active_min: f64, active_max: f64) -> f64 {
+    if active_min > 0.0 && (active_max - active_min) <= active_min {
+        active_min
+    } else if active_max < 0.0 && (active_max - active_min) <= -active_max {
+        active_max
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn normal_pow2(exp: i32) -> f64 {
+    f64::from_bits(((1023 + exp) as u64) << 52)
+}
+
+/// Exact binary exponent `e` such that `max_mag * 2^(-e) in [1.0, 2.0)` for any positive
+/// finite `f64` (including subnormals down to `2^-1074` and values up to `f64::MAX`).
+#[inline]
+fn exact_bin_exp(max_mag: f64) -> i32 {
+    if !max_mag.is_finite() || max_mag <= 0.0 {
+        return 0;
+    }
+    let mut v = max_mag;
+    let mut offset = 0_i32;
+    if v < normal_pow2(-512) {
+        v *= normal_pow2(512);
+        offset = -512;
+        if v < normal_pow2(-512) {
+            v *= normal_pow2(512);
+            offset -= 512;
+        }
+    } else if v >= normal_pow2(512) {
+        v *= normal_pow2(-512);
+        offset = 512;
+    }
+    let biased = ((v.to_bits() >> 52) & 0x7ff) as i32;
+    (biased - 1023) + offset
+}
+
+/// Exact power-of-two scaling `val * 2^exp` in pure Rust (safe across subnormals and `|exp| > 1022`).
+#[inline]
+fn scale_by_pow2(mut val: f64, mut exp: i32) -> f64 {
+    if val == 0.0 || !val.is_finite() || exp == 0 {
+        return val;
+    }
+    while exp > 1023 {
+        val *= normal_pow2(1023);
+        exp -= 1023;
+        if !val.is_finite() {
+            return val;
+        }
+    }
+    while exp < -1022 {
+        val *= normal_pow2(-1022);
+        exp += 1022;
+        if val == 0.0 {
+            return val;
+        }
+    }
+    val * normal_pow2(exp)
+}
+
+/// Replicate-local Sterbenz-anchored, power-of-two equilibrated weighted sample mean.
+///
+/// Guarantees 0-ULP constant-plateau preservation (`active_min == active_max => active_min`),
+/// eliminates ghost-outlier mantissa absorption when an extreme spike is absent from a
+/// replicate, and remains exact across `1e-300..1e308` and `1e13 + noise`.
+fn weighted_mean_with_counts<F>(values: &[f64], get_count: F, context: &str) -> SoResult<f64>
+where
+    F: Fn(usize) -> u32,
+{
+    let mut total = 0usize;
+    let mut active_min = f64::INFINITY;
+    let mut active_max = f64::NEG_INFINITY;
+    for (k, &y) in values.iter().enumerate() {
+        let c = get_count(k);
+        if c != 0 {
+            total = total.checked_add(c as usize).ok_or_else(|| {
+                SoError::NumericalInstability(format!("{context}: replicate count overflowed"))
+            })?;
+            if y < active_min {
+                active_min = y;
+            }
+            if y > active_max {
+                active_max = y;
+            }
+        }
+    }
+    if total == 0 {
+        return Err(SoError::InsufficientObservations {
+            context: format!("{context} empty replicate"),
+            required: 1,
+            actual: 0,
+        });
+    }
+    if active_min == active_max {
+        return Ok(active_min);
+    }
+
+    let anchor = sterbenz_anchor(active_min, active_max);
+    let max_d = if anchor != 0.0 {
+        (active_max - anchor).abs().max((active_min - anchor).abs())
+    } else {
+        active_min.abs().max(active_max.abs())
+    };
+    let e_d = exact_bin_exp(max_d);
+
+    let mut acc = NeumaierSum::new();
+    for (k, &y) in values.iter().enumerate() {
+        let c = get_count(k);
+        if c != 0 {
+            acc.add(f64::from(c) * scale_by_pow2(y - anchor, -e_d));
+        }
+    }
+    let d_mean = scale_by_pow2(acc.sum() / (total as f64), e_d);
+    let val = anchor + d_mean;
+    if !val.is_finite() {
+        return Err(SoError::NumericalInstability(format!(
+            "{context} replicate overflowed"
+        )));
+    }
+    Ok(val)
+}
+
 /// Fast $O(m)$-scratch Rayon-parallel paired sample-mean bootstrap backed by `plan`.
 ///
-/// Uses frequency multiplicities (`4 * m` bytes per Rayon thread) with centered
-/// Neumaier summation $\hat{\mu} + \frac{1}{M^{*(b)}}\sum_i m_i^{*(b)}(y_i - \hat{\mu})$
-/// so unbalanced cluster draws remain strictly shift-equivariant without copying `data`,
-/// and computes exact LOO/LOCO jackknife values in $O(m)$ time with automatic
+/// Uses frequency multiplicities (`4 * m` bytes per Rayon thread) with replicate-local
+/// Sterbenz anchoring and power-of-two equilibrated Neumaier summation so unbalanced cluster
+/// draws remain strictly shift-equivariant and immune to ghost-outlier absorption without
+/// copying `data`, and computes exact LOO/LOCO jackknife values in $O(m)$ time with automatic
 /// cancellation-guarded exact fallback.
 ///
 /// # Errors
@@ -657,51 +788,8 @@ pub fn bootstrap_mean_with_plan(
         .map_init(
             || vec![0_u32; m],
             |counts, b| {
-                let total = plan.draw_replicate_multiplicities(b, counts)?;
-                if total == 0 {
-                    return Err(SoError::InsufficientObservations {
-                        context: "bootstrap_mean_with_plan empty replicate".to_owned(),
-                        required: 1,
-                        actual: 0,
-                    });
-                }
-                let total_f = total as f64;
-                let mut acc = NeumaierSum::new();
-                for (&c, &y) in counts.iter().zip(data.iter()) {
-                    if c != 0 {
-                        acc.add(f64::from(c) * (y - estimate));
-                    }
-                }
-                let raw_sum = acc.sum();
-                let val = if raw_sum.is_finite() {
-                    estimate + raw_sum / total_f
-                } else {
-                    let mut scaled_acc = NeumaierSum::new();
-                    for (&c, &y) in counts.iter().zip(data.iter()) {
-                        if c != 0 {
-                            let w = f64::from(c) / total_f;
-                            scaled_acc.add(w * (y - estimate));
-                        }
-                    }
-                    let s = scaled_acc.sum();
-                    if s.is_finite() {
-                        estimate + s
-                    } else {
-                        let mut direct_acc = NeumaierSum::new();
-                        for (&c, &y) in counts.iter().zip(data.iter()) {
-                            if c != 0 {
-                                direct_acc.add((f64::from(c) / total_f) * y);
-                            }
-                        }
-                        direct_acc.sum()
-                    }
-                };
-                if !val.is_finite() {
-                    return Err(SoError::NumericalInstability(
-                        "bootstrap_mean_with_plan replicate overflowed".to_owned(),
-                    ));
-                }
-                Ok(val)
+                plan.draw_replicate_multiplicities(b, counts)?;
+                weighted_mean_with_counts(data, |k| counts[k], "bootstrap_mean_with_plan")
             },
         )
         .collect();
@@ -806,7 +894,7 @@ pub fn bootstrap_mean_with_plan(
                 None
             }
         }
-        ResamplingScheme::TimeBlock(_) => None,
+        ResamplingScheme::TimeBlock(_) | ResamplingScheme::PanelTimeBlock(_) => None,
     };
 
     BootstrapEstimate::from_replicates_with_deltas(
@@ -857,11 +945,11 @@ pub fn bootstrap_subgroup_mean_with_plan(
     }
 
     // Two-part exact mean + centered residuals prevent large-offset absorption (e.g. 1e13 + noise)
-    // and avoid mean_lo jumps between in-subgroup and out-of-subgroup units.
-    // Falls back to `accurate_mean` on extreme scales (e.g. ±1.5e308) where residuals overflow f64.
-    let (estimate, mean_lo, residuals_opt) = match accurate_mean_and_residuals(subgroup_data) {
-        Ok(parts) => (parts.mean, parts.mean_lo, Some(parts.residuals)),
-        Err(SoError::NumericalInstability(_)) => (accurate_mean(subgroup_data)?, 0.0, None),
+    // in LOO/LOCO jackknife deltas, while replicates use replicate-local Sterbenz anchoring so
+    // outlier-omitting draws are immune to full-sample ghost-outlier cancellation.
+    let (estimate, residuals_opt) = match accurate_mean_and_residuals(subgroup_data) {
+        Ok(parts) => (parts.mean, Some(parts.residuals)),
+        Err(SoError::NumericalInstability(_)) => (accurate_mean(subgroup_data)?, None),
         Err(e) => return Err(e),
     };
 
@@ -872,93 +960,11 @@ pub fn bootstrap_subgroup_mean_with_plan(
             || vec![0_u32; m],
             |counts, b| {
                 plan.draw_replicate_multiplicities(b, counts)?;
-                let mut total_s = 0usize;
-                for &frame_i in &local_idx {
-                    total_s = total_s
-                        .checked_add(counts[frame_i] as usize)
-                        .ok_or_else(|| {
-                            SoError::NumericalInstability(
-                                "bootstrap_subgroup_mean_with_plan subgroup replicate count overflowed"
-                                    .to_owned(),
-                            )
-                        })?;
-                }
-                if total_s == 0 {
-                    return Err(SoError::InsufficientObservations {
-                        context: "bootstrap_subgroup_mean_with_plan empty subgroup replicate"
-                            .to_owned(),
-                        required: 1,
-                        actual: 0,
-                    });
-                }
-                let total_f = total_s as f64;
-                let val = if let Some(residuals) = residuals_opt.as_deref() {
-                    let mut acc = NeumaierSum::new();
-                    for (&frame_i, &r) in local_idx.iter().zip(residuals.iter()) {
-                        let c = counts[frame_i];
-                        if c != 0 {
-                            acc.add(f64::from(c) * r);
-                        }
-                    }
-                    let raw_sum = acc.sum();
-                    if raw_sum.is_finite() {
-                        let shift = mean_lo + raw_sum / total_f;
-                        if shift.is_finite() {
-                            estimate + shift
-                        } else {
-                            f64::NAN
-                        }
-                    } else {
-                        let mut scaled_acc = NeumaierSum::new();
-                        for (&frame_i, &r) in local_idx.iter().zip(residuals.iter()) {
-                            let c = counts[frame_i];
-                            if c != 0 {
-                                scaled_acc.add((f64::from(c) / total_f) * r);
-                            }
-                        }
-                        let s = scaled_acc.sum();
-                        if s.is_finite() {
-                            estimate + (mean_lo + s)
-                        } else {
-                            let mut direct_acc = NeumaierSum::new();
-                            for (&frame_i, &y) in local_idx.iter().zip(subgroup_data.iter()) {
-                                let c = counts[frame_i];
-                                if c != 0 {
-                                    direct_acc.add((f64::from(c) / total_f) * y);
-                                }
-                            }
-                            direct_acc.sum()
-                        }
-                    }
-                } else {
-                    let mut scaled_acc = NeumaierSum::new();
-                    for (&frame_i, &y) in local_idx.iter().zip(subgroup_data.iter()) {
-                        let c = counts[frame_i];
-                        if c != 0 {
-                            let w = f64::from(c) / total_f;
-                            scaled_acc.add(w * (y - estimate));
-                        }
-                    }
-                    let s = scaled_acc.sum();
-                    if s.is_finite() {
-                        estimate + s
-                    } else {
-                        let mut direct_acc = NeumaierSum::new();
-                        for (&frame_i, &y) in local_idx.iter().zip(subgroup_data.iter()) {
-                            let c = counts[frame_i];
-                            if c != 0 {
-                                direct_acc.add((f64::from(c) / total_f) * y);
-                            }
-                        }
-                        direct_acc.sum()
-                    }
-                };
-                if !val.is_finite() {
-                    return Err(SoError::NumericalInstability(
-                        "bootstrap_subgroup_mean_with_plan replicate overflowed".to_owned(),
-                    ));
-                }
-                Ok(val)
+                weighted_mean_with_counts(
+                    subgroup_data,
+                    |sub_k| counts[local_idx[sub_k]],
+                    "bootstrap_subgroup_mean_with_plan",
+                )
             },
         )
         .collect();
@@ -973,6 +979,7 @@ pub fn bootstrap_subgroup_mean_with_plan(
                 let denom = (s_len - 1) as f64;
                 if let Some(total_r) = sum_r {
                     let mut deltas = Vec::with_capacity(m);
+                    let mut fallback_buf = Vec::new();
                     let mut ok = true;
                     for &sub_k in &frame_to_sub {
                         if sub_k == usize::MAX {
@@ -980,11 +987,29 @@ pub fn bootstrap_subgroup_mean_with_plan(
                             continue;
                         }
                         let d = (total_r - residuals[sub_k]) / denom;
-                        if !d.is_finite() {
-                            ok = false;
-                            break;
-                        }
-                        deltas.push(d);
+                        let cand = estimate + d;
+                        let scale = estimate.abs() + d.abs();
+                        let d_val = if d.is_finite()
+                            && cand.is_finite()
+                            && (scale == 0.0 || cand.abs() >= 1e-4 * scale)
+                        {
+                            d
+                        } else {
+                            fallback_buf.clear();
+                            fallback_buf.reserve(s_len - 1);
+                            fallback_buf.extend_from_slice(&subgroup_data[..sub_k]);
+                            fallback_buf.extend_from_slice(&subgroup_data[sub_k + 1..]);
+                            match accurate_mean(&fallback_buf) {
+                                Ok(v) if v.is_finite() && (v - estimate).is_finite() => {
+                                    v - estimate
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        };
+                        deltas.push(d_val);
                     }
                     if ok { Some(deltas) } else { None }
                 } else {
@@ -1024,6 +1049,8 @@ pub fn bootstrap_subgroup_mean_with_plan(
                     if let Some(total_r) = sum_r {
                         let mut deltas = Vec::with_capacity(g);
                         let mut cluster_r = Vec::new();
+                        let mut dropped_sub = vec![false; s_len];
+                        let mut fallback_buf = Vec::new();
                         let mut ok = true;
                         for drop_g in 0..g {
                             let Some(members) = plan.cluster_members(drop_g) else {
@@ -1053,11 +1080,44 @@ pub fn bootstrap_subgroup_mean_with_plan(
                                 break;
                             };
                             let d = (total_r - c_sum) / (kept as f64);
-                            if !d.is_finite() {
-                                ok = false;
-                                break;
-                            }
-                            deltas.push(d);
+                            let cand = estimate + d;
+                            let scale = estimate.abs() + d.abs();
+                            let d_val = if d.is_finite()
+                                && cand.is_finite()
+                                && (scale == 0.0 || cand.abs() >= 1e-4 * scale)
+                            {
+                                d
+                            } else {
+                                for &frame_i in members {
+                                    let sub_k = frame_to_sub[frame_i];
+                                    if sub_k != usize::MAX {
+                                        dropped_sub[sub_k] = true;
+                                    }
+                                }
+                                fallback_buf.clear();
+                                fallback_buf.reserve(kept);
+                                for (sub_k, &val) in subgroup_data.iter().enumerate() {
+                                    if !dropped_sub[sub_k] {
+                                        fallback_buf.push(val);
+                                    }
+                                }
+                                for &frame_i in members {
+                                    let sub_k = frame_to_sub[frame_i];
+                                    if sub_k != usize::MAX {
+                                        dropped_sub[sub_k] = false;
+                                    }
+                                }
+                                match accurate_mean(&fallback_buf) {
+                                    Ok(v) if v.is_finite() && (v - estimate).is_finite() => {
+                                        v - estimate
+                                    }
+                                    _ => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            };
+                            deltas.push(d_val);
                         }
                         if ok { Some(deltas) } else { None }
                     } else {
@@ -1117,8 +1177,430 @@ pub fn bootstrap_subgroup_mean_with_plan(
                 None
             }
         }
-        ResamplingScheme::TimeBlock(_) => None,
+        ResamplingScheme::TimeBlock(_) | ResamplingScheme::PanelTimeBlock(_) => None,
     };
+
+    BootstrapEstimate::from_replicates_with_deltas(
+        plan.clone(),
+        estimate,
+        replicates,
+        jackknife_deltas,
+    )
+}
+
+/// Exact `ddof = 1` sample standard deviation over a finite slice (`len >= 2`), delegating
+/// to [`weighted_sd_with_counts`] for uniform constant-plateau, Sterbenz-anchor, and
+/// power-of-two equilibration guarantees.
+fn exact_slice_sd(values: &[f64], context: &str) -> SoResult<f64> {
+    weighted_sd_with_counts(values, |_| 1, context)
+}
+
+/// Evaluate weighted `ddof = 1` sample SD over `values` using replicate-local Sterbenz
+/// anchoring and replicate-local power-of-two equilibration across active multiplicities
+/// supplied by `get_count(k)`, enforcing the mandatory `active_min == active_max => 0.0`
+/// constant-plateau guard and immunity to ghost-outlier mantissa absorption.
+fn weighted_sd_with_counts<F>(values: &[f64], get_count: F, context: &str) -> SoResult<f64>
+where
+    F: Fn(usize) -> u32,
+{
+    let mut total = 0usize;
+    let mut active_min = f64::INFINITY;
+    let mut active_max = f64::NEG_INFINITY;
+    for (k, &y) in values.iter().enumerate() {
+        let c = get_count(k);
+        if c != 0 {
+            total = total.checked_add(c as usize).ok_or_else(|| {
+                SoError::NumericalInstability(format!("{context}: replicate count overflowed"))
+            })?;
+            if y < active_min {
+                active_min = y;
+            }
+            if y > active_max {
+                active_max = y;
+            }
+        }
+    }
+    if total < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: context.to_owned(),
+            required: 2,
+            actual: total,
+        });
+    }
+    if active_min == active_max {
+        return Ok(0.0);
+    }
+
+    let anchor = sterbenz_anchor(active_min, active_max);
+    let max_d = if anchor != 0.0 {
+        (active_max - anchor).abs().max((active_min - anchor).abs())
+    } else {
+        active_min.abs().max(active_max.abs())
+    };
+    let e_d = exact_bin_exp(max_d);
+
+    let total_f = total as f64;
+    let mut d_sum = NeumaierSum::new();
+    for (k, &y) in values.iter().enumerate() {
+        let c = get_count(k);
+        if c != 0 {
+            d_sum.add(f64::from(c) * scale_by_pow2(y - anchor, -e_d));
+        }
+    }
+    let d_mean_eq = d_sum.sum() / total_f;
+
+    let mut max_dev_eq = 0.0_f64;
+    for (k, &y) in values.iter().enumerate() {
+        if get_count(k) != 0 {
+            let dev = (scale_by_pow2(y - anchor, -e_d) - d_mean_eq).abs();
+            if dev > max_dev_eq {
+                max_dev_eq = dev;
+            }
+        }
+    }
+    if max_dev_eq == 0.0 {
+        return Ok(0.0);
+    }
+
+    let mut ssq = NeumaierSum::new();
+    for (k, &y) in values.iter().enumerate() {
+        let c = get_count(k);
+        if c != 0 {
+            let u = (scale_by_pow2(y - anchor, -e_d) - d_mean_eq) / max_dev_eq;
+            ssq.add(f64::from(c) * (u * u));
+        }
+    }
+    let sd_eq = max_dev_eq * (ssq.sum() / ((total - 1) as f64)).sqrt();
+    let sd = scale_by_pow2(sd_eq, e_d);
+    if !sd.is_finite() {
+        return Err(SoError::NumericalInstability(format!(
+            "{context}: replicate standard deviation overflowed f64"
+        )));
+    }
+    Ok(sd)
+}
+
+/// Compute exact centered LOO (`IidUnits`) or LOCO (`OneWayCluster`, $G \ge 3$) jackknife
+/// deltas $\delta_u = s_{(-u)} - s$ for `ddof = 1` standard deviation, using a cancellation-free
+/// algebraic difference with automatic exact direct fallback when a deleted unit/cluster
+/// dominates sample variance.
+fn compute_sd_jackknife_deltas(
+    plan: &ResamplingPlan,
+    values: &[f64],
+    frame_to_sub: Option<&[usize]>,
+    estimate: f64,
+) -> Option<Vec<f64>> {
+    if matches!(
+        plan.scheme(),
+        ResamplingScheme::TimeBlock(_) | ResamplingScheme::PanelTimeBlock(_)
+    ) {
+        return None;
+    }
+    let n = values.len();
+    if estimate <= 0.0 || n < 3 {
+        return None;
+    }
+    let mut vmin = f64::INFINITY;
+    let mut vmax = f64::NEG_INFINITY;
+    for &y in values {
+        if y < vmin {
+            vmin = y;
+        }
+        if y > vmax {
+            vmax = y;
+        }
+    }
+    if vmin == vmax {
+        return None;
+    }
+    let anchor = sterbenz_anchor(vmin, vmax);
+    let max_d = if anchor != 0.0 {
+        (vmax - anchor).abs().max((vmin - anchor).abs())
+    } else {
+        vmin.abs().max(vmax.abs())
+    };
+    let e_d = exact_bin_exp(max_d);
+
+    let mut d_eq = Vec::with_capacity(n);
+    let mut sum_d = NeumaierSum::new();
+    for &y in values {
+        let dk = scale_by_pow2(y - anchor, -e_d);
+        d_eq.push(dk);
+        sum_d.add(dk);
+    }
+    let nf = n as f64;
+    let mean_eq = sum_d.sum() / nf;
+
+    let mut max_c = 0.0_f64;
+    for &dk in &d_eq {
+        let a = (dk - mean_eq).abs();
+        if a > max_c {
+            max_c = a;
+        }
+    }
+    if max_c <= 0.0 || !max_c.is_finite() {
+        return None;
+    }
+
+    let mut u_vals = Vec::with_capacity(n);
+    let mut sum_u_acc = NeumaierSum::new();
+    let mut s2_acc = NeumaierSum::new();
+    for &dk in &d_eq {
+        let u = (dk - mean_eq) / max_c;
+        u_vals.push(u);
+        sum_u_acc.add(u);
+        s2_acc.add(u * u);
+    }
+    let r_sum = sum_u_acc.sum();
+    let s2 = s2_acc.sum();
+    if !r_sum.is_finite() || !s2.is_finite() || s2 <= 0.0 {
+        return None;
+    }
+    let full_corr = (r_sum * r_sum) / nf;
+    let s2_centered = (s2 - full_corr).max(0.0);
+    if s2_centered <= 0.0 {
+        return None;
+    }
+    let rms_full = (s2_centered / (nf - 1.0)).sqrt();
+
+    let eval_drop_delta = |dropped_count: usize,
+                           c1: f64,
+                           c2: f64,
+                           is_dropped: &dyn Fn(usize) -> bool,
+                           fallback_buf: &mut Vec<f64>|
+     -> Option<f64> {
+        let kept = n.checked_sub(dropped_count)?;
+        if kept < 2 {
+            return None;
+        }
+        let kept_f = kept as f64;
+        let r_kept = r_sum - c1;
+        let kept_corr = (r_kept * r_kept) / kept_f;
+        let s2_kept = (s2 - c2) - kept_corr;
+        if s2_kept.is_finite() && s2_kept > 1e-4 * s2_centered {
+            let rms_kept = (s2_kept / (kept_f - 1.0)).sqrt();
+            let d_term = c2 + kept_corr - full_corr;
+            let v_diff = ((dropped_count as f64) * s2_centered - (nf - 1.0) * d_term)
+                / ((nf - 1.0) * (kept_f - 1.0));
+            let denom = rms_kept + rms_full;
+            if v_diff.is_finite() && denom > 0.0 && denom.is_finite() {
+                let delta = scale_by_pow2(max_c * (v_diff / denom), e_d);
+                if delta.is_finite() {
+                    return Some(delta);
+                }
+            }
+        }
+        fallback_buf.clear();
+        fallback_buf.reserve(kept);
+        for (k, &v) in values.iter().enumerate() {
+            if !is_dropped(k) {
+                fallback_buf.push(v);
+            }
+        }
+        let sd_kept = exact_slice_sd(fallback_buf, "bootstrap_sd jackknife fallback").ok()?;
+        let delta = sd_kept - estimate;
+        delta.is_finite().then_some(delta)
+    };
+
+    match plan.scheme() {
+        ResamplingScheme::IidUnits => {
+            let m = plan.n_units();
+            let mut deltas = Vec::with_capacity(m);
+            let mut fallback_buf = Vec::new();
+            for frame_i in 0..m {
+                let sub_k = match frame_to_sub {
+                    Some(map) => {
+                        let k = map[frame_i];
+                        if k == usize::MAX {
+                            deltas.push(0.0);
+                            continue;
+                        }
+                        k
+                    }
+                    None => frame_i,
+                };
+                let uk = u_vals[sub_k];
+                let d = eval_drop_delta(1, uk, uk * uk, &|k| k == sub_k, &mut fallback_buf)?;
+                deltas.push(d);
+            }
+            Some(deltas)
+        }
+        ResamplingScheme::OneWayCluster => {
+            let g = plan.jackknife_units()?;
+            let mut deltas = Vec::with_capacity(g);
+            let mut dropped_sub = vec![false; n];
+            let mut fallback_buf = Vec::new();
+            for drop_g in 0..g {
+                let members = plan.cluster_members(drop_g)?;
+                let mut n_sg = 0usize;
+                let mut c1_acc = NeumaierSum::new();
+                let mut c2_acc = NeumaierSum::new();
+                for &frame_i in members {
+                    let sub_k = match frame_to_sub {
+                        Some(map) => {
+                            let k = map[frame_i];
+                            if k == usize::MAX {
+                                continue;
+                            }
+                            k
+                        }
+                        None => frame_i,
+                    };
+                    dropped_sub[sub_k] = true;
+                    n_sg += 1;
+                    let uk = u_vals[sub_k];
+                    c1_acc.add(uk);
+                    c2_acc.add(uk * uk);
+                }
+                if n_sg == 0 {
+                    deltas.push(0.0);
+                    continue;
+                }
+                let d_opt = eval_drop_delta(
+                    n_sg,
+                    c1_acc.sum(),
+                    c2_acc.sum(),
+                    &|k| dropped_sub[k],
+                    &mut fallback_buf,
+                );
+                for &frame_i in members {
+                    let sub_k = match frame_to_sub {
+                        Some(map) => {
+                            let k = map[frame_i];
+                            if k == usize::MAX {
+                                continue;
+                            }
+                            k
+                        }
+                        None => frame_i,
+                    };
+                    dropped_sub[sub_k] = false;
+                }
+                deltas.push(d_opt?);
+            }
+            Some(deltas)
+        }
+        ResamplingScheme::TimeBlock(_) | ResamplingScheme::PanelTimeBlock(_) => None,
+    }
+}
+
+/// Fast $O(m)$-scratch Rayon-parallel paired sample standard deviation (`ddof = 1`) bootstrap
+/// backed by `plan` across all four [`ResamplingScheme`] variants (`IidUnits`, `OneWayCluster`,
+/// `TimeBlock`, and `PanelTimeBlock`).
+///
+/// Enforces an exact `active_min == active_max => 0.0` plateau guard so constant resampled
+/// blocks never produce spurious nonzero volatility from floating-point rounding, handles
+/// extreme exponent scales (`1e-300..1e308`) and large location shifts (`1e13 + noise`), and
+/// computes exact centered LOO/LOCO jackknife deltas when supported by `plan.scheme()`.
+///
+/// # Errors
+///
+/// Returns [`SoError::DimensionMismatch`] if `data.len() != plan.n_units()`,
+/// [`SoError::NonFiniteInput`] if `data` contains non-finite values, or
+/// [`SoError::NumericalInstability`] on overflow.
+pub fn bootstrap_sd_with_plan(plan: &ResamplingPlan, data: &[f64]) -> SoResult<BootstrapEstimate> {
+    let m = plan.n_units();
+    if data.len() != m {
+        return Err(SoError::DimensionMismatch {
+            context: "bootstrap_sd_with_plan data".to_owned(),
+            expected: m,
+            actual: data.len(),
+        });
+    }
+    validate_finite_slice("data", data)?;
+
+    let estimate = weighted_sd_with_counts(data, |_| 1, "bootstrap_sd_with_plan")?;
+
+    let n_boot = plan.n_replicates();
+    let outcomes: Vec<SoResult<f64>> = (0..n_boot)
+        .into_par_iter()
+        .map_init(
+            || vec![0_u32; m],
+            |counts, b| {
+                plan.draw_replicate_multiplicities(b, counts)?;
+                weighted_sd_with_counts(data, |k| counts[k], "bootstrap_sd_with_plan")
+            },
+        )
+        .collect();
+    let replicates = collect_bootstrap_outcomes("bootstrap_sd_with_plan", outcomes)?;
+
+    let jackknife_deltas = compute_sd_jackknife_deltas(plan, data, None, estimate);
+
+    BootstrapEstimate::from_replicates_with_deltas(
+        plan.clone(),
+        estimate,
+        replicates,
+        jackknife_deltas,
+    )
+}
+
+/// Fast $O(m)$-scratch Rayon-parallel paired subgroup sample standard deviation (`ddof = 1`)
+/// bootstrap backed by `plan` across all four [`ResamplingScheme`] variants.
+///
+/// Replays the parent frame `plan` multiplicities per replicate over `subgroup_rows`
+/// ($\subseteq$ `plan.rows()`), rejecting any replicate that draws fewer than 2 subgroup
+/// observations (`SoError::InsufficientObservations`), enforcing the exact
+/// `active_min == active_max => 0.0` constant-plateau guard, and computing exact centered
+/// LOO/LOCO jackknife deltas (`0.0` for units or clusters outside the subgroup).
+///
+/// # Errors
+///
+/// Returns [`SoError::InsufficientObservations`] if `subgroup_rows.len() < 2` or any replicate
+/// draws fewer than 2 subgroup observations, [`SoError::InvalidInput`] if `subgroup_rows` is
+/// not a valid subset of `plan.rows()`, [`SoError::DimensionMismatch`] if
+/// `subgroup_data.len() != subgroup_rows.len()`, [`SoError::NonFiniteInput`] on non-finite
+/// values, or [`SoError::NumericalInstability`] on overflow.
+pub fn bootstrap_subgroup_sd_with_plan(
+    plan: &ResamplingPlan,
+    subgroup_rows: &Rows,
+    subgroup_data: &[f64],
+) -> SoResult<BootstrapEstimate> {
+    let local_idx = plan.map_subgroup_rows(subgroup_rows)?;
+    let s_len = local_idx.len();
+    if subgroup_data.len() != s_len {
+        return Err(SoError::DimensionMismatch {
+            context: "bootstrap_subgroup_sd_with_plan subgroup_data".to_owned(),
+            expected: s_len,
+            actual: subgroup_data.len(),
+        });
+    }
+    validate_finite_slice("subgroup_data", subgroup_data)?;
+    if s_len < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "bootstrap_subgroup_sd_with_plan subgroup_rows".to_owned(),
+            required: 2,
+            actual: s_len,
+        });
+    }
+
+    let m = plan.n_units();
+    let mut frame_to_sub = vec![usize::MAX; m];
+    for (sub_k, &frame_i) in local_idx.iter().enumerate() {
+        frame_to_sub[frame_i] = sub_k;
+    }
+
+    let estimate =
+        weighted_sd_with_counts(subgroup_data, |_| 1, "bootstrap_subgroup_sd_with_plan")?;
+
+    let n_boot = plan.n_replicates();
+    let outcomes: Vec<SoResult<f64>> = (0..n_boot)
+        .into_par_iter()
+        .map_init(
+            || vec![0_u32; m],
+            |counts, b| {
+                plan.draw_replicate_multiplicities(b, counts)?;
+                weighted_sd_with_counts(
+                    subgroup_data,
+                    |sub_k| counts[local_idx[sub_k]],
+                    "bootstrap_subgroup_sd_with_plan",
+                )
+            },
+        )
+        .collect();
+    let replicates = collect_bootstrap_outcomes("bootstrap_subgroup_sd_with_plan", outcomes)?;
+
+    let jackknife_deltas =
+        compute_sd_jackknife_deltas(plan, subgroup_data, Some(&frame_to_sub), estimate);
 
     BootstrapEstimate::from_replicates_with_deltas(
         plan.clone(),

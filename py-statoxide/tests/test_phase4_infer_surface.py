@@ -621,3 +621,181 @@ def test_phase4c_new_classes_expose_inspectable_text_signatures() -> None:
     pe_method = so.bayes.InferenceData.posterior_estimate
     assert getattr(pe_method, "__text_signature__", None) is not None
     assert inspect.signature(pe_method) is not None
+
+
+def test_slice6b_block_bootstrap_panel_sharpe_sd_acf_and_tsa_dedup() -> None:
+    # 1. Fixture B deterministic T=120 paired Sharpe diff, volatility, ACF, and alpha/turnover ratio.
+    t = np.arange(120, dtype=np.float64)
+    mkt = 0.012 * np.sin(t / 3.5) + 0.006 * np.cos(t / 2.1)
+    common = 0.005 * np.sin(t / 4.0 + 0.3)
+    r_base = 0.0003 + 0.90 * mkt + common
+    r_enh = 0.0009 + 0.95 * mkt + common + 0.002 * np.cos(t / 5.0)
+    turn_base = 0.10 + 0.03 * np.abs(np.sin(t / 6.0))
+    turn_enh = 0.14 + 0.035 * np.abs(np.sin(t / 6.0))
+    high_vol = np.abs(mkt) > 0.004
+
+    df = {
+        "id": np.arange(120, dtype=np.int64),
+        "t": np.arange(120, dtype=np.int64),
+        "mkt": mkt,
+        "r_base": r_base,
+        "r_enh": r_enh,
+        "turn_base": turn_base,
+        "turn_enh": turn_enh,
+        "high_vol": high_vol,
+    }
+    s = so.infer.sample(df, unit="id", time="t")
+    plan = s.resampling_plan("circular_block", block_length=6, n_replicates=2000, seed=2026)
+    assert plan.scheme == "circular_block"
+    assert plan.n_time_periods == 120
+    assert plan.n_clusters is None
+
+    sr_enh = plan.sharpe("r_enh", risk_free=0.0, periods_per_year=1.0)
+    sr_base = plan.sharpe_values(r_base, risk_free=0.0, periods_per_year=1.0)
+    sr_diff = sr_enh - sr_base
+    assert abs(sr_diff.estimate - 0.04926923374028838) < 1e-12
+    assert sr_diff.replicates.shape == (2000,)
+    assert abs(sr_diff.bias - (float(np.mean(sr_diff.replicates)) - sr_diff.estimate)) < 1e-14
+    ci_sr = sr_diff.ci("percentile", 0.95)
+    assert ci_sr is not None and ci_sr.lower < sr_diff.estimate < ci_sr.upper
+    rep_sr = sr_enh.evidence("percentile", 0.95)
+    _assert_valid_evidence_report(rep_sr, "resampling_bootstrap")
+    assert any(
+        c["code"] == "denominator_sign_stability" and c["outcome"] == "passed"
+        for c in rep_sr["verified_checks"]
+    )
+    # BCa unconditionally rejected on time-block plans.
+    with pytest.raises(so.StatOxideError):
+        sr_diff.ci("bca", 0.95)
+
+    # Volatility (full & regime subgroup) and Künsch Blocks-of-Blocks ACF on the same nominal plan.
+    sd_enh = plan.sd("r_enh")
+    sd_base = plan.sd_values(r_base)
+    sd_diff = sd_enh - sd_base
+    assert abs(sd_enh.estimate - float(np.std(r_enh, ddof=1))) < 1e-14
+    assert sd_diff.replicates.shape == (2000,)
+    sd_sub = plan.sd("r_enh", where="high_vol")
+    assert abs(sd_sub.estimate - float(np.std(r_enh[high_vol], ddof=1))) < 1e-14
+
+    acf_enh = plan.acf("r_enh", lag=1)
+    acf_base = plan.acf_values(r_base, lag=1)
+    acf_diff = acf_enh - acf_base
+    assert -1.0 <= acf_enh.estimate <= 1.0
+    assert np.all((acf_enh.replicates >= -1.0) & (acf_enh.replicates <= 1.0))
+    assert acf_diff.ci("basic", 0.95) is not None
+
+    # Subgroup masks on sequential `sharpe` / `acf` rejected with UnsupportedOperation.
+    with pytest.raises(so.StatOxideError):
+        plan.sharpe("r_enh", where="high_vol")
+    with pytest.raises(so.StatOxideError):
+        plan.acf("r_enh", lag=1, where="high_vol")
+
+    # Cross-crate alpha-per-turnover ratio via formula OLS + mean.
+    a_enh = plan.ols("r_enh ~ mkt", term="(Intercept)")
+    a_base = plan.ols("r_base ~ mkt", term="(Intercept)")
+    t_enh = plan.mean("turn_enh")
+    t_base = plan.mean("turn_base")
+    ratio = (a_enh - a_base) / (t_enh - t_base)
+    assert abs(ratio.estimate - 0.01181252350349856) < 1e-12
+    assert ratio.ci("normal_bias_corrected", 0.95) is not None
+
+    # 2. Binary64 constant-plateau counterexample: exact 0.0 SD & Sharpe NumericalInstability.
+    r_plat = np.array([0.1, 0.1, 0.1, 0.1, 0.1, 0.7], dtype=np.float64)
+    s6 = so.infer.sample_from_ids(np.arange(6, dtype=np.int64), time_ids=np.arange(6, dtype=np.int64))
+    mbb6 = s6.resampling_plan("moving_block", block_length=3, n_replicates=200, seed=42)
+    sd_plat = mbb6.sd_values(r_plat)
+    assert np.any(sd_plat.replicates == 0.0)
+    with pytest.raises(so.StatOxideError):
+        mbb6.sharpe_values(r_plat)
+    with pytest.raises(so.StatOxideError):
+        mbb6.acf_values(r_plat, lag=1)
+
+    # 3. Panel calendar-block resampling (`panel_moving_block`, `panel_circular_block`, `panel_stationary_block`)
+    #    with duplicate timestamps & row-permutation invariance.
+    p_ids = np.arange(48, dtype=np.int64)
+    p_ts = np.repeat(np.arange(16, dtype=np.int64) * 10, 3)
+    p_x = np.sin(np.arange(48, dtype=np.float64) * 0.4)
+    p_y = 1.5 + 2.0 * p_x + 0.3 * np.cos(p_ts.astype(np.float64) / 20.0)
+    perm = np.random.default_rng(7).permutation(48)
+
+    sp1 = so.infer.sample({"id": p_ids, "t": p_ts, "x": p_x, "y": p_y}, unit="id", time="t")
+    sp2 = so.infer.sample(
+        {"id": p_ids[perm], "t": p_ts[perm], "x": p_x[perm], "y": p_y[perm]},
+        unit="id",
+        time="t",
+    )
+    # 1D TimeBlock rejects duplicate timestamps directing to panel_time_block.
+    with pytest.raises(so.StatOxideError, match="panel_time_block"):
+        sp1.resampling_plan("circular_block", block_length=2, n_replicates=50, seed=1)
+
+    for scheme, kw in (
+        ("panel_moving_block", {"block_length": 3}),
+        ("panel_circular_block", {"block_length": 3}),
+        ("panel_stationary_block", {"avg_block_len": 3.5}),
+    ):
+        pp1 = sp1.resampling_plan(scheme, n_replicates=100, seed=99, **kw)
+        pp2 = sp2.resampling_plan(scheme, n_replicates=100, seed=99, **kw)
+        assert pp1.scheme == scheme
+        assert pp1.n_time_periods == 16
+        assert pp1.n_clusters is None
+
+        m1, m2 = pp1.mean("y"), pp2.mean("y")
+        s1, s2 = pp1.sd("y"), pp2.sd("y")
+        o1, o2 = pp1.ols("y ~ x", term="x"), pp2.ols("y ~ x", term="x")
+        np.testing.assert_allclose(m1.replicates, m2.replicates, rtol=0.0, atol=1e-12)
+        np.testing.assert_allclose(s1.replicates, s2.replicates, rtol=0.0, atol=1e-12)
+        np.testing.assert_allclose(o1.replicates, o2.replicates, rtol=0.0, atol=1e-12)
+        with pytest.raises(so.StatOxideError):
+            m1.ci("bca", 0.95)
+        # 1D Sharpe/ACF reject panel plans.
+        with pytest.raises(so.StatOxideError):
+            pp1.sharpe("y")
+        with pytest.raises(so.StatOxideError):
+            pp1.acf("y", lag=1)
+        rep_p = o1.evidence("percentile", 0.95)
+        _assert_valid_evidence_report(rep_p, "resampling_bootstrap")
+        assert any(a["code"] == "stationary_panel_calendar_blocks" for a in rep_p["unverified_assumptions"])
+
+    # 4. Deduplicated `so.tsa.{stationary,circular_block,moving_block}_bootstrap_mean_ci`
+    #    matches `so.infer` ResamplingPlan bit-for-bit!
+    sb_tsa = so.tsa.stationary_bootstrap_mean_ci(r_enh, avg_block_len=5.0, n_boot=200, alpha=0.05, seed=42)
+    sb_plan = s.resampling_plan("stationary_block", avg_block_len=5.0, n_replicates=200, seed=42)
+    sb_inf = sb_plan.mean_values(r_enh)
+    np.testing.assert_array_equal(sb_tsa["replicates"], sb_inf.replicates)
+    assert sb_tsa["estimate"] == sb_inf.estimate
+    assert sb_tsa["std_error"] == sb_inf.std_error
+
+    cbb_tsa = so.tsa.circular_block_bootstrap_mean_ci(r_enh, block_len=6, n_boot=200, alpha=0.05, seed=42)
+    cbb_plan = s.resampling_plan("circular_block", block_length=6, n_replicates=200, seed=42)
+    cbb_inf = cbb_plan.mean_values(r_enh)
+    np.testing.assert_array_equal(cbb_tsa["replicates"], cbb_inf.replicates)
+
+    mbb_tsa = so.tsa.moving_block_bootstrap_mean_ci(r_enh, block_len=6, n_boot=200, alpha=0.05, seed=42)
+    mbb_plan = s.resampling_plan("moving_block", block_length=6, n_replicates=200, seed=42)
+    mbb_inf = mbb_plan.mean_values(r_enh)
+    np.testing.assert_array_equal(mbb_tsa["replicates"], mbb_inf.replicates)
+
+    # 5. Round 2 audit regressions: ghost-outlier absorption & extreme risk_free Sharpe.
+    y_abs = np.array([1.0, 2.0, 3.0, 1.0, 2.0, 3.0, 1.0, 2.0, 3.0, 1.0e25], dtype=np.float64)
+    s10 = so.infer.sample_from_ids(np.arange(10, dtype=np.int64), time_ids=np.arange(10, dtype=np.int64))
+    p10 = s10.resampling_plan("moving_block", block_length=3, n_replicates=50, seed=42)
+    m_abs = p10.mean_values(y_abs)
+    sd_abs = p10.sd_values(y_abs)
+    sr_abs = p10.sharpe_values(y_abs)
+    acf_abs = p10.acf_values(y_abs, lag=1)
+    assert np.all(m_abs.replicates > 0.5)
+    assert np.all(sd_abs.replicates > 0.5)
+    assert np.all(np.isfinite(sr_abs.replicates))
+    assert np.all((acf_abs.replicates >= -1.0) & (acf_abs.replicates <= 1.0))
+
+    s4 = so.infer.sample_from_ids(np.arange(4, dtype=np.int64), time_ids=np.arange(4, dtype=np.int64))
+    p4 = s4.resampling_plan("circular_block", block_length=2, n_replicates=30, seed=7)
+    sr_rf = p4.sharpe_values(np.array([-0.4, 0.4, -0.4, 0.4]), risk_free=0.6e308)
+    expected_rf = -0.6e308 / (0.4 * math.sqrt(4.0 / 3.0))
+    assert abs(sr_rf.estimate - expected_rf) <= 1e-12 * abs(expected_rf)
+    assert np.all(np.isfinite(sr_rf.replicates))
+
+    sr_over = p4.sharpe_values(np.array([0.6e308, 1.0e308, 0.6e308, 1.0e308]), risk_free=-1.0e308)
+    expected_over = 1.8 / (0.2 * math.sqrt(4.0 / 3.0))
+    assert abs(sr_over.estimate - expected_over) <= 1e-12 * expected_over
+    assert np.all(np.isfinite(sr_over.replicates))

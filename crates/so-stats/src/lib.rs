@@ -85,8 +85,9 @@ pub use parametric::{
 };
 pub use resampling::{
     BootstrapMethod, BootstrapResult, JackknifeResult, PermutationKind, bootstrap_ci,
-    bootstrap_mean_with_plan, bootstrap_subgroup_mean_with_plan, bootstrap_subgroup_with_plan,
-    bootstrap_with_plan, jackknife, permutation_test,
+    bootstrap_mean_with_plan, bootstrap_sd_with_plan, bootstrap_subgroup_mean_with_plan,
+    bootstrap_subgroup_sd_with_plan, bootstrap_subgroup_with_plan, bootstrap_with_plan, jackknife,
+    permutation_test,
 };
 pub use transform::{
     BoxCoxResult, boxcox_llf, boxcox_transform, yeojohnson_llf, yeojohnson_transform,

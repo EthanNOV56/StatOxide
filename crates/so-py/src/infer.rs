@@ -29,9 +29,11 @@ use so_infer::{
 };
 use so_reg::{DesignColumn, LogitModel, LogitStage, OlsModel, OlsStage};
 use so_stats::{
-    bootstrap_mean_with_plan, bootstrap_subgroup_mean_with_plan, mean_estimate,
-    mean_generated as stats_mean_generated, residual_mean_estimate, residual_mean_table,
+    bootstrap_mean_with_plan, bootstrap_sd_with_plan, bootstrap_subgroup_mean_with_plan,
+    bootstrap_subgroup_sd_with_plan, mean_estimate, mean_generated as stats_mean_generated,
+    residual_mean_estimate, residual_mean_table,
 };
+use so_tsa::{bootstrap_acf_with_plan, bootstrap_sharpe_with_plan};
 
 use crate::arrow_bridge::extract_table;
 use crate::numpy_bridge::{Array1F64, Array2F64, reject_numpy_masked};
@@ -170,7 +172,7 @@ fn parse_resampling_scheme(
             }
             Ok(ResamplingScheme::OneWayCluster)
         }
-        "moving_block" | "circular_block" => {
+        "moving_block" | "circular_block" | "panel_moving_block" | "panel_circular_block" => {
             if has_abl {
                 return Err(so_err_to_py(SoError::InvalidInput(format!(
                     "avg_block_len is not valid for scheme='{scheme_norm}'; pass block_length"
@@ -182,35 +184,42 @@ fn parse_resampling_scheme(
                 ))));
             };
             let block_len = extract_strict_nonneg_usize(bl_obj, "block_length")?;
-            if scheme_norm == "moving_block" {
-                Ok(ResamplingScheme::TimeBlock(TimeBlockKind::MovingBlock {
+            match scheme_norm.as_str() {
+                "moving_block" => Ok(ResamplingScheme::TimeBlock(TimeBlockKind::MovingBlock {
                     block_len,
-                }))
-            } else {
-                Ok(ResamplingScheme::TimeBlock(TimeBlockKind::CircularBlock {
+                })),
+                "circular_block" => Ok(ResamplingScheme::TimeBlock(TimeBlockKind::CircularBlock {
                     block_len,
-                }))
+                })),
+                "panel_moving_block" => Ok(ResamplingScheme::PanelTimeBlock(
+                    TimeBlockKind::MovingBlock { block_len },
+                )),
+                _ => Ok(ResamplingScheme::PanelTimeBlock(
+                    TimeBlockKind::CircularBlock { block_len },
+                )),
             }
         }
-        "stationary_block" | "stationary" => {
+        "stationary_block" | "stationary" | "panel_stationary_block" | "panel_stationary" => {
             if has_bl {
-                return Err(so_err_to_py(SoError::InvalidInput(
-                    "block_length is not valid for scheme='stationary_block'; pass avg_block_len"
-                        .to_owned(),
-                )));
+                return Err(so_err_to_py(SoError::InvalidInput(format!(
+                    "block_length is not valid for scheme='{scheme_norm}'; pass avg_block_len"
+                ))));
             }
             let Some(abl_obj) = avg_block_len.filter(|o| !o.is_none()) else {
-                return Err(so_err_to_py(SoError::InvalidInput(
-                    "scheme='stationary_block' requires `avg_block_len`".to_owned(),
-                )));
+                return Err(so_err_to_py(SoError::InvalidInput(format!(
+                    "scheme='{scheme_norm}' requires `avg_block_len`"
+                ))));
             };
             let abl = extract_strict_scalar_f64(abl_obj, "avg_block_len")?;
-            Ok(ResamplingScheme::TimeBlock(TimeBlockKind::Stationary {
-                avg_block_len: abl,
-            }))
+            let kind = TimeBlockKind::Stationary { avg_block_len: abl };
+            if scheme_norm.starts_with("panel_") {
+                Ok(ResamplingScheme::PanelTimeBlock(kind))
+            } else {
+                Ok(ResamplingScheme::TimeBlock(kind))
+            }
         }
         other => Err(so_err_to_py(SoError::InvalidInput(format!(
-            "invalid resampling scheme '{other}' (expected 'iid', 'cluster', 'moving_block', 'circular_block', or 'stationary_block')"
+            "invalid resampling scheme '{other}' (expected 'iid', 'cluster', 'moving_block', 'circular_block', 'stationary_block', 'panel_moving_block', 'panel_circular_block', or 'panel_stationary_block')"
         )))),
     }
 }
@@ -222,6 +231,13 @@ fn scheme_str(scheme: ResamplingScheme) -> &'static str {
         ResamplingScheme::TimeBlock(TimeBlockKind::MovingBlock { .. }) => "moving_block",
         ResamplingScheme::TimeBlock(TimeBlockKind::CircularBlock { .. }) => "circular_block",
         ResamplingScheme::TimeBlock(TimeBlockKind::Stationary { .. }) => "stationary_block",
+        ResamplingScheme::PanelTimeBlock(TimeBlockKind::MovingBlock { .. }) => "panel_moving_block",
+        ResamplingScheme::PanelTimeBlock(TimeBlockKind::CircularBlock { .. }) => {
+            "panel_circular_block"
+        }
+        ResamplingScheme::PanelTimeBlock(TimeBlockKind::Stationary { .. }) => {
+            "panel_stationary_block"
+        }
     }
 }
 
@@ -1695,7 +1711,8 @@ impl PySample {
 
     /// Construct a nominal-identity [`ResamplingPlan`] over this `Sample`'s selected rows.
     ///
-    /// Supports `scheme` in `("iid", "cluster", "moving_block", "circular_block", "stationary_block")`.
+    /// Supports `scheme` in `("iid", "cluster", "moving_block", "circular_block",
+    /// "stationary_block", "panel_moving_block", "panel_circular_block", "panel_stationary_block")`.
     #[pyo3(
         signature = (scheme = "iid", *, n_replicates = StrictUsize(1000), seed = StrictU64(0), block_length = None, avg_block_len = None),
         text_signature = "($self, scheme='iid', *, n_replicates=1000, seed=0, block_length=None, avg_block_len=None)"
@@ -1711,7 +1728,12 @@ impl PySample {
     ) -> PyResult<PyResamplingPlan> {
         let rs_scheme = parse_resampling_scheme(scheme, block_length, avg_block_len)?;
         let plan = py
-            .detach(|| ResamplingPlan::new(&self.rows, rs_scheme, n_replicates.0, seed.0))
+            .detach(|| match rs_scheme {
+                ResamplingScheme::PanelTimeBlock(kind) => {
+                    ResamplingPlan::panel_time_block(&self.rows, kind, n_replicates.0, seed.0)
+                }
+                other => ResamplingPlan::new(&self.rows, other, n_replicates.0, seed.0),
+            })
             .map_err(so_err_to_py)?;
         Ok(PyResamplingPlan {
             inner: plan,
@@ -3061,6 +3083,11 @@ impl PyResamplingPlan {
         self.inner.n_clusters()
     }
 
+    #[getter]
+    fn n_time_periods(&self) -> Option<usize> {
+        self.inner.n_time_periods()
+    }
+
     /// Return `True` iff `self` and `other` reference the exact same nominal plan instance.
     fn same_plan(&self, other: &Self) -> bool {
         self.inner.is_same_plan(&other.inner)
@@ -3116,6 +3143,199 @@ impl PyResamplingPlan {
         Ok(PyBootstrapEstimate {
             inner: est,
             label: "mean".to_owned(),
+        })
+    }
+
+    /// Bootstrap the sample standard deviation (`ddof = 1`) of numeric `column` (optionally
+    /// filtered to a subgroup via boolean column name or 1D boolean mask `where`) on this plan.
+    #[pyo3(signature = (column, r#where = None, *, data = None, unit = None))]
+    fn sd(
+        &self,
+        py: Python<'_>,
+        column: &str,
+        r#where: Option<&Bound<'_, PyAny>>,
+        data: Option<&Bound<'_, PyAny>>,
+        unit: Option<&str>,
+    ) -> PyResult<PyBootstrapEstimate> {
+        let (raw_table, subset, ucol) = self.resolve_table_source(py, data, unit)?;
+        let where_spec = parse_where_spec(r#where)?;
+        let plan = self.inner.clone();
+        let est = py
+            .detach(|| {
+                let (active_rows, active_table) = prepare_verified_table(
+                    plan.rows(),
+                    raw_table,
+                    subset.as_deref(),
+                    &ucol,
+                    &where_spec,
+                )?;
+                let vals = extract_numeric_column(&active_table, column)?;
+                if active_rows.same_selection(plan.rows()) {
+                    bootstrap_sd_with_plan(&plan, &vals)
+                } else {
+                    bootstrap_subgroup_sd_with_plan(&plan, &active_rows, &vals)
+                }
+            })
+            .map_err(so_err_to_py)?;
+        Ok(PyBootstrapEstimate {
+            inner: est,
+            label: format_bounded_py_label(format!("sd:{column}")),
+        })
+    }
+
+    /// Bootstrap the sample standard deviation (`ddof = 1`) directly from a 1D numeric array `y`.
+    #[pyo3(signature = (y))]
+    fn sd_values(&self, py: Python<'_>, y: &Bound<'_, PyAny>) -> PyResult<PyBootstrapEstimate> {
+        validate_numeric_py_input(y, "y")?;
+        let y_arr = Array1F64::extract(y)?;
+        let y_slice = y_arr.as_slice()?;
+        let plan = self.inner.clone();
+        let est = py
+            .detach(|| bootstrap_sd_with_plan(&plan, y_slice))
+            .map_err(so_err_to_py)?;
+        Ok(PyBootstrapEstimate {
+            inner: est,
+            label: "sd".to_owned(),
+        })
+    }
+
+    /// Bootstrap the annualized Sharpe ratio of numeric `column` on a 1D time-block plan.
+    #[pyo3(
+        signature = (column, *, risk_free = StrictF64(0.0), periods_per_year = StrictF64(1.0), data = None, r#where = None, unit = None),
+        text_signature = "($self, column, *, risk_free=0.0, periods_per_year=1.0, data=None, where=None, unit=None)"
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Python keyword signature mirrors Sample/ResamplingPlan table methods"
+    )]
+    fn sharpe(
+        &self,
+        py: Python<'_>,
+        column: &str,
+        risk_free: StrictF64,
+        periods_per_year: StrictF64,
+        data: Option<&Bound<'_, PyAny>>,
+        r#where: Option<&Bound<'_, PyAny>>,
+        unit: Option<&str>,
+    ) -> PyResult<PyBootstrapEstimate> {
+        let (raw_table, subset, ucol) = self.resolve_table_source(py, data, unit)?;
+        let where_spec = parse_where_spec(r#where)?;
+        let plan = self.inner.clone();
+        let est = py
+            .detach(|| {
+                let (active_rows, active_table) = prepare_verified_table(
+                    plan.rows(),
+                    raw_table,
+                    subset.as_deref(),
+                    &ucol,
+                    &where_spec,
+                )?;
+                if !active_rows.same_selection(plan.rows()) {
+                    return Err(SoError::UnsupportedOperation(
+                        "ResamplingPlan.sharpe requires the full plan frame; subgroup masks drop intermediate dates and break regular time spacing"
+                            .to_owned(),
+                    ));
+                }
+                let vals = extract_numeric_column(&active_table, column)?;
+                bootstrap_sharpe_with_plan(&plan, &vals, risk_free.0, periods_per_year.0)
+            })
+            .map_err(so_err_to_py)?;
+        Ok(PyBootstrapEstimate {
+            inner: est,
+            label: format_bounded_py_label(format!("sharpe:{column}")),
+        })
+    }
+
+    /// Bootstrap the annualized Sharpe ratio directly from a 1D returns array on a 1D time-block plan.
+    #[pyo3(
+        signature = (returns, *, risk_free = StrictF64(0.0), periods_per_year = StrictF64(1.0)),
+        text_signature = "($self, returns, *, risk_free=0.0, periods_per_year=1.0)"
+    )]
+    fn sharpe_values(
+        &self,
+        py: Python<'_>,
+        returns: &Bound<'_, PyAny>,
+        risk_free: StrictF64,
+        periods_per_year: StrictF64,
+    ) -> PyResult<PyBootstrapEstimate> {
+        validate_numeric_py_input(returns, "returns")?;
+        let r_arr = Array1F64::extract(returns)?;
+        let r_slice = r_arr.as_slice()?;
+        let plan = self.inner.clone();
+        let est = py
+            .detach(|| bootstrap_sharpe_with_plan(&plan, r_slice, risk_free.0, periods_per_year.0))
+            .map_err(so_err_to_py)?;
+        Ok(PyBootstrapEstimate {
+            inner: est,
+            label: "sharpe".to_owned(),
+        })
+    }
+
+    /// Bootstrap lag-`lag` autocorrelation of numeric `column` via Künsch Blocks-of-Blocks
+    /// lag-tuple weighting on a 1D time-block plan.
+    #[pyo3(
+        signature = (column, lag = StrictUsize(1), *, data = None, r#where = None, unit = None),
+        text_signature = "($self, column, lag=1, *, data=None, where=None, unit=None)"
+    )]
+    fn acf(
+        &self,
+        py: Python<'_>,
+        column: &str,
+        lag: StrictUsize,
+        data: Option<&Bound<'_, PyAny>>,
+        r#where: Option<&Bound<'_, PyAny>>,
+        unit: Option<&str>,
+    ) -> PyResult<PyBootstrapEstimate> {
+        let (raw_table, subset, ucol) = self.resolve_table_source(py, data, unit)?;
+        let where_spec = parse_where_spec(r#where)?;
+        let plan = self.inner.clone();
+        let est = py
+            .detach(|| {
+                let (active_rows, active_table) = prepare_verified_table(
+                    plan.rows(),
+                    raw_table,
+                    subset.as_deref(),
+                    &ucol,
+                    &where_spec,
+                )?;
+                if !active_rows.same_selection(plan.rows()) {
+                    return Err(SoError::UnsupportedOperation(
+                        "ResamplingPlan.acf requires the full plan frame; subgroup masks drop intermediate dates and destroy physical lag spacing"
+                            .to_owned(),
+                    ));
+                }
+                let vals = extract_numeric_column(&active_table, column)?;
+                bootstrap_acf_with_plan(&plan, &vals, lag.0)
+            })
+            .map_err(so_err_to_py)?;
+        Ok(PyBootstrapEstimate {
+            inner: est,
+            label: format_bounded_py_label(format!("acf({}):{column}", lag.0)),
+        })
+    }
+
+    /// Bootstrap lag-`lag` autocorrelation directly from a 1D series via Künsch Blocks-of-Blocks
+    /// lag-tuple weighting on a 1D time-block plan.
+    #[pyo3(
+        signature = (series, lag = StrictUsize(1)),
+        text_signature = "($self, series, lag=1)"
+    )]
+    fn acf_values(
+        &self,
+        py: Python<'_>,
+        series: &Bound<'_, PyAny>,
+        lag: StrictUsize,
+    ) -> PyResult<PyBootstrapEstimate> {
+        validate_numeric_py_input(series, "series")?;
+        let s_arr = Array1F64::extract(series)?;
+        let s_slice = s_arr.as_slice()?;
+        let plan = self.inner.clone();
+        let est = py
+            .detach(|| bootstrap_acf_with_plan(&plan, s_slice, lag.0))
+            .map_err(so_err_to_py)?;
+        Ok(PyBootstrapEstimate {
+            inner: est,
+            label: format!("acf({})", lag.0),
         })
     }
 
@@ -3227,6 +3447,16 @@ impl PyBootstrapEstimate {
     #[getter]
     fn std_error(&self) -> f64 {
         self.inner.std_error()
+    }
+
+    #[getter]
+    fn bias(&self) -> f64 {
+        self.inner.bias()
+    }
+
+    #[getter]
+    fn replicates<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, self.inner.replicates())
     }
 
     #[getter]

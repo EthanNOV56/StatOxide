@@ -11,9 +11,10 @@ use numpy::{PyArray1, PyArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyComplex, PyDict, PyList};
-use rayon::prelude::*;
-use so_core::{HacKernel, SoError, SoRng, validate_finite_slice};
+use so_core::{HacKernel, SoError, SoRng};
+use so_infer::{BootstrapCiMethod, ResamplingPlan, Rows, Sample};
 use so_linalg::Mat;
+use so_stats::bootstrap_mean_with_plan;
 use so_tsa::{
     AcfResult, AdfResult, AdfTrend, ArEstimate, ArchLmResult, ArimaConfig, ArimaFit, ArimaModel,
     ArimaOrder, AutoArima, AutoArimaConfig, AutoArimaCriterion, BdsResult, BnsJumpTestResult,
@@ -2975,76 +2976,39 @@ fn realized_kernel(py: Python<'_>, returns: &Bound<'_, PyAny>, bandwidth: usize)
 // 8. Dependent Time-Series Bootstrap, Hansen SPA & Model Confidence Set
 // ============================================================================
 
-struct BootMeanCiSummary {
-    estimate: f64,
-    std_error: f64,
-    lower: f64,
-    upper: f64,
-    replicates: Vec<f64>,
-}
-
-fn eval_block_bootstrap_mean_ci<F>(
+fn block_bootstrap_mean_ci_via_infer<F>(
     context: &str,
     xs: &[f64],
     alpha: f64,
-    sample_indices: F,
-) -> so_core::SoResult<BootMeanCiSummary>
+    build_plan: F,
+) -> so_core::SoResult<(f64, f64, f64, f64, Vec<f64>)>
 where
-    F: FnOnce(usize) -> so_core::SoResult<Vec<Vec<usize>>>,
+    F: FnOnce(&Rows) -> so_core::SoResult<ResamplingPlan>,
 {
-    if xs.is_empty() {
-        return Err(SoError::InsufficientObservations {
-            context: context.to_owned(),
-            required: 1,
-            actual: 0,
-        });
-    }
     if !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 {
         return Err(SoError::InvalidInput(format!(
             "{context} requires alpha in (0, 1), got {alpha}"
         )));
     }
-    validate_finite_slice("x", xs)?;
-    let n = xs.len();
-    let inv_n = 1.0 / (n as f64);
-    let estimate = xs.iter().sum::<f64>() * inv_n;
-    let idx_samples = sample_indices(n)?;
-    let replicates: Vec<f64> = idx_samples
-        .par_iter()
-        .map(|idx| idx.iter().map(|&i| xs[i]).sum::<f64>() * inv_n)
-        .collect();
-    let b_mean = replicates.iter().sum::<f64>() / (replicates.len() as f64);
-    let var = if replicates.len() > 1 {
-        replicates
-            .iter()
-            .map(|&v| {
-                let d = v - b_mean;
-                d * d
-            })
-            .sum::<f64>()
-            / ((replicates.len() - 1) as f64)
-    } else {
-        0.0
+    let ids: Vec<i64> = (0..xs.len()).map(|i| i as i64).collect();
+    let sample = Sample::new(&ids, None)?.with_time_axis(&ids)?;
+    let rows = sample.rows();
+    let plan = build_plan(&rows)?;
+    let est = bootstrap_mean_with_plan(&plan, xs)?;
+    let (lower, upper) = match est.ci(BootstrapCiMethod::Percentile, 1.0 - alpha)? {
+        Some(ci) => (ci.lower, ci.upper),
+        None => {
+            let c = est.replicates().first().copied().unwrap_or(est.estimate());
+            (c, c)
+        }
     };
-    let std_error = var.sqrt();
-    let mut sorted = replicates.clone();
-    sorted.sort_by(f64::total_cmp);
-    let q_at = |p: f64| -> f64 {
-        let pos = p * ((sorted.len() - 1) as f64);
-        let lo = pos.floor() as usize;
-        let hi = pos.ceil() as usize;
-        let frac = pos - (lo as f64);
-        sorted[lo] * (1.0 - frac) + sorted[hi] * frac
-    };
-    let lower = q_at(0.5 * alpha);
-    let upper = q_at(1.0 - 0.5 * alpha);
-    Ok(BootMeanCiSummary {
-        estimate,
-        std_error,
+    Ok((
+        est.estimate(),
+        est.std_error(),
         lower,
         upper,
-        replicates,
-    })
+        est.replicates().to_vec(),
+    ))
 }
 
 /// Politis–Romano (1994) Stationary Bootstrap confidence interval for the sample mean.
@@ -3060,23 +3024,23 @@ fn stationary_bootstrap_mean_ci<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
-    let res = py
+    let (estimate, std_error, lower, upper, replicates) = py
         .detach(|| {
-            eval_block_bootstrap_mean_ci("stationary_bootstrap_mean_ci", xs, alpha, |n| {
-                so_tsa::stationary_bootstrap(n, avg_block_len, n_boot, seed)
+            block_bootstrap_mean_ci_via_infer("stationary_bootstrap_mean_ci", xs, alpha, |rows| {
+                ResamplingPlan::stationary_block(rows, avg_block_len, n_boot, seed)
             })
         })
         .map_err(so_err_to_py)?;
 
     let out = PyDict::new(py);
-    out.set_item("estimate", res.estimate)?;
-    out.set_item("std_error", res.std_error)?;
-    out.set_item("lower", res.lower)?;
-    out.set_item("upper", res.upper)?;
+    out.set_item("estimate", estimate)?;
+    out.set_item("std_error", std_error)?;
+    out.set_item("lower", lower)?;
+    out.set_item("upper", upper)?;
     out.set_item("alpha", alpha)?;
     out.set_item("avg_block_len", avg_block_len)?;
     out.set_item("n_boot", n_boot)?;
-    out.set_item("replicates", vec_f64_to_pyarray1(py, res.replicates))?;
+    out.set_item("replicates", vec_f64_to_pyarray1(py, replicates))?;
     Ok(out)
 }
 
@@ -3093,23 +3057,26 @@ fn circular_block_bootstrap_mean_ci<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
-    let res = py
+    let (estimate, std_error, lower, upper, replicates) = py
         .detach(|| {
-            eval_block_bootstrap_mean_ci("circular_block_bootstrap_mean_ci", xs, alpha, |n| {
-                so_tsa::circular_block_bootstrap(n, block_len, n_boot, seed)
-            })
+            block_bootstrap_mean_ci_via_infer(
+                "circular_block_bootstrap_mean_ci",
+                xs,
+                alpha,
+                |rows| ResamplingPlan::circular_block(rows, block_len, n_boot, seed),
+            )
         })
         .map_err(so_err_to_py)?;
 
     let out = PyDict::new(py);
-    out.set_item("estimate", res.estimate)?;
-    out.set_item("std_error", res.std_error)?;
-    out.set_item("lower", res.lower)?;
-    out.set_item("upper", res.upper)?;
+    out.set_item("estimate", estimate)?;
+    out.set_item("std_error", std_error)?;
+    out.set_item("lower", lower)?;
+    out.set_item("upper", upper)?;
     out.set_item("alpha", alpha)?;
     out.set_item("block_len", block_len)?;
     out.set_item("n_boot", n_boot)?;
-    out.set_item("replicates", vec_f64_to_pyarray1(py, res.replicates))?;
+    out.set_item("replicates", vec_f64_to_pyarray1(py, replicates))?;
     Ok(out)
 }
 
@@ -3126,23 +3093,23 @@ fn moving_block_bootstrap_mean_ci<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let xh = Array1F64::extract(x)?;
     let xs = xh.as_slice()?;
-    let res = py
+    let (estimate, std_error, lower, upper, replicates) = py
         .detach(|| {
-            eval_block_bootstrap_mean_ci("moving_block_bootstrap_mean_ci", xs, alpha, |n| {
-                so_tsa::moving_block_bootstrap(n, block_len, n_boot, seed)
+            block_bootstrap_mean_ci_via_infer("moving_block_bootstrap_mean_ci", xs, alpha, |rows| {
+                ResamplingPlan::moving_block(rows, block_len, n_boot, seed)
             })
         })
         .map_err(so_err_to_py)?;
 
     let out = PyDict::new(py);
-    out.set_item("estimate", res.estimate)?;
-    out.set_item("std_error", res.std_error)?;
-    out.set_item("lower", res.lower)?;
-    out.set_item("upper", res.upper)?;
+    out.set_item("estimate", estimate)?;
+    out.set_item("std_error", std_error)?;
+    out.set_item("lower", lower)?;
+    out.set_item("upper", upper)?;
     out.set_item("alpha", alpha)?;
     out.set_item("block_len", block_len)?;
     out.set_item("n_boot", n_boot)?;
-    out.set_item("replicates", vec_f64_to_pyarray1(py, res.replicates))?;
+    out.set_item("replicates", vec_f64_to_pyarray1(py, replicates))?;
     Ok(out)
 }
 

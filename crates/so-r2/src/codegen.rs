@@ -5362,7 +5362,7 @@ fn emit_infer_adapter(
         let _ = writeln!(out, "        }}");
         let _ = writeln!(
             out,
-            "        so_infer::ResamplingScheme::TimeBlock(_) => None,"
+            "        so_infer::ResamplingScheme::TimeBlock(_) | so_infer::ResamplingScheme::PanelTimeBlock(_) => None,"
         );
         let _ = writeln!(out, "    }};");
 

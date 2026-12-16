@@ -524,16 +524,27 @@ impl Rows {
             }
         };
         let step = i128::from(ts_at(1)) - i128::from(ts_at(0));
-        if step <= 0 {
+        if step == 0 {
+            return Err(SoError::InvalidInput(
+                "regular 1D time axis detected duplicate timestamp at local index 1; use ResamplingPlan::panel_time_block for multi-unit panel or repeated cross-section resampling"
+                    .to_owned(),
+            ));
+        }
+        if step < 0 {
             return Err(SoError::InvalidInput(format!(
-                "regular time axis requires strictly increasing timestamps; scrambled or duplicate timestamp at local index 1 (step={step})"
+                "regular time axis requires strictly increasing timestamps; scrambled timestamp at local index 1 (step={step})"
             )));
         }
         for k in 2..m {
             let dk = i128::from(ts_at(k)) - i128::from(ts_at(k - 1));
-            if dk <= 0 {
+            if dk == 0 {
                 return Err(SoError::InvalidInput(format!(
-                    "regular time axis detected scrambled or duplicate timestamp at local index {k} (step={dk})"
+                    "regular 1D time axis detected duplicate timestamp at local index {k}; use ResamplingPlan::panel_time_block for multi-unit panel or repeated cross-section resampling"
+                )));
+            }
+            if dk < 0 {
+                return Err(SoError::InvalidInput(format!(
+                    "regular time axis detected scrambled timestamp at local index {k} (step={dk})"
                 )));
             }
             if dk != step {
@@ -545,6 +556,90 @@ impl Rows {
         u64::try_from(step).map_err(|_| {
             SoError::InvalidInput(format!("regular time axis step {step} exceeds u64::MAX"))
         })
+    }
+
+    /// Group this selection's local rows by distinct chronological timestamps into compressed
+    /// CSR period buckets `(offsets, members, n_periods)`, requiring an attached `TimeAxis`
+    /// with at least 2 distinct calendar periods separated by a constant positive `i128` step.
+    ///
+    /// Within each chronological period $t \in \{0, \dots, T - 1\}$, `members[offsets[t]..offsets[t + 1]]`
+    /// lists local row indices in ascending local order.
+    pub(crate) fn group_regular_time_periods(&self) -> SoResult<(Vec<usize>, Vec<usize>, usize)> {
+        let Some(root_ts) = self.sample.time_axis() else {
+            return Err(SoError::InvalidInput(
+                "PanelTimeBlock resampling plan requires a Sample with an explicit TimeAxis; cross-sectional Sample rejected"
+                    .to_owned(),
+            ));
+        };
+        let m = self.len();
+        if m < 2 {
+            return Err(SoError::InsufficientObservations {
+                context: "ResamplingPlan::panel_time_block".to_owned(),
+                required: 2,
+                actual: m,
+            });
+        }
+        let mut pairs: Vec<(i64, usize)> = Vec::with_capacity(m);
+        match &self.order {
+            RowOrder::Identity => {
+                for (local_row, &ts) in root_ts.iter().enumerate() {
+                    pairs.push((ts, local_row));
+                }
+            }
+            RowOrder::Mapped(indices) => {
+                for (local_row, &root_idx) in indices.iter().enumerate() {
+                    pairs.push((root_ts[root_idx], local_row));
+                }
+            }
+        }
+        // Stable sort groups identical timestamps while keeping local rows ascending per period.
+        pairs.sort_by_key(|&(ts, _)| ts);
+
+        let mut offsets = Vec::new();
+        let mut members = Vec::with_capacity(m);
+        offsets.push(0);
+
+        let mut prev_ts = pairs[0].0;
+        let mut first_step: Option<i128> = None;
+        let mut n_periods = 1usize;
+        members.push(pairs[0].1);
+
+        for &(ts, local_row) in &pairs[1..] {
+            if ts != prev_ts {
+                let step = i128::from(ts) - i128::from(prev_ts);
+                match first_step {
+                    None => {
+                        if step <= 0 {
+                            return Err(SoError::InvalidInput(format!(
+                                "PanelTimeBlock requires strictly increasing distinct timestamps (step={step})"
+                            )));
+                        }
+                        first_step = Some(step);
+                    }
+                    Some(expected) => {
+                        if step != expected {
+                            return Err(SoError::InvalidInput(format!(
+                                "PanelTimeBlock detected gapped calendar spacing at period {n_periods}: expected regular step {expected}, got {step}"
+                            )));
+                        }
+                    }
+                }
+                offsets.push(members.len());
+                prev_ts = ts;
+                n_periods += 1;
+            }
+            members.push(local_row);
+        }
+        offsets.push(members.len());
+
+        if n_periods < 2 {
+            return Err(SoError::InsufficientObservations {
+                context: "ResamplingPlan::panel_time_block distinct time periods".to_owned(),
+                required: 2,
+                actual: n_periods,
+            });
+        }
+        Ok((offsets, members, n_periods))
     }
 
     /// Map every row of `subgroup` (in `subgroup`'s local order) to its local row index

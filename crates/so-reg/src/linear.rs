@@ -1576,17 +1576,15 @@ impl OlsModel {
     /// Fit a Rayon-parallel paired pairs/cluster-pairs/block bootstrap over all $p$ OLS
     /// coefficients bound to `plan`, returning a [`BootstrapJointEstimate`].
     ///
-    /// - For [`ResamplingScheme::IidUnits`] and [`ResamplingScheme::OneWayCluster`], each
-    ///   replicate uses normalized frequency-multiplicity WLS
+    /// - Across all four [`ResamplingScheme`] variants (`IidUnits`, `OneWayCluster`, `TimeBlock`,
+    ///   and `PanelTimeBlock`), each replicate uses normalized frequency-multiplicity WLS
     ///   ($\widetilde{X}_{k,j} = \sqrt{m_{i_k} / M^{*(b)}} X_{i_k,j}$,
     ///   $\widetilde{y}_k = \sqrt{m_{i_k} / M^{*(b)}} y_{i_k}$) solved via exact power-of-two
     ///   column-equilibrated [`ColPivQrSolver`] with extreme-response rescaling and exact
     ///   response shifting when an all-ones intercept column is present, guaranteeing algebraic
-    ///   equivalence to expanded-row OLS, overflow immunity near `f64::MAX`, and exact
-    ///   location-shift equivariance under unbalanced clusters while keeping per-replicate cost
-    ///   bounded by $O(m p^2)$.
-    /// - For [`ResamplingScheme::TimeBlock`], each replicate gathers rows in exact drawn
-    ///   block order and solves via the same equilibrated [`ColPivQrSolver`] path.
+    ///   equivalence to expanded-row OLS, panel row-permutation invariance, overflow immunity
+    ///   near `f64::MAX`, and exact location-shift equivariance under unbalanced clusters/panels
+    ///   while keeping per-replicate cost bounded by $O(n_{\text{active}} p^2) \le O(m p^2)$.
     /// - Computes exact $O(m p^2)$ centered Sherman–Morrison LOO jackknife deltas (with direct
     ///   high-leverage fallback) for `IidUnits` and parallel centered LOCO jackknife deltas for
     ///   `OneWayCluster` ($G \ge 3$), preventing large-offset absorption and enabling paired
@@ -1654,92 +1652,55 @@ impl OlsModel {
 
         let n_boot = plan.n_replicates();
         let scheme = plan.scheme();
-        let outcomes: Vec<SoResult<Vec<f64>>> = match scheme {
-            ResamplingScheme::IidUnits | ResamplingScheme::OneWayCluster => (0..n_boot)
-                .into_par_iter()
-                .map_init(
-                    || vec![0_u32; m],
-                    |counts, b| {
-                        let total_obs = plan.draw_replicate_multiplicities(b, counts)?;
-                        let n_active = counts.iter().filter(|&&c| c > 0).count();
-                        if total_obs < p || n_active < p {
-                            return Err(SoError::SingularMatrix(format!(
-                                "OlsModel::bootstrap_with_plan: resampled design has {n_active} active row(s) < {p} predictor(s)"
-                            )));
+        let outcomes: Vec<SoResult<Vec<f64>>> = (0..n_boot)
+            .into_par_iter()
+            .map_init(
+                || vec![0_u32; m],
+                |counts, b| {
+                    let total_obs = plan.draw_replicate_multiplicities(b, counts)?;
+                    let n_active = counts.iter().filter(|&&c| c > 0).count();
+                    if total_obs < p || n_active < p {
+                        return Err(SoError::SingularMatrix(format!(
+                            "OlsModel::bootstrap_with_plan: resampled design has {n_active} active row(s) < {p} predictor(s)"
+                        )));
+                    }
+                    let total_obs_f = total_obs as f64;
+                    let mut x_w = Mat::<f64>::zeros(n_active, p);
+                    let mut y_w = Vec::with_capacity(n_active);
+                    let mut row_out = 0usize;
+                    for (row_i, &c) in counts.iter().enumerate() {
+                        if c == 0 {
+                            continue;
                         }
-                        let total_obs_f = total_obs as f64;
-                        let mut x_w = Mat::<f64>::zeros(n_active, p);
-                        let mut y_w = Vec::with_capacity(n_active);
-                        let mut row_out = 0usize;
-                        for (row_i, &c) in counts.iter().enumerate() {
-                            if c == 0 {
-                                continue;
-                            }
-                            // Normalized multiplicity root in (0, 1] is algebraically invariant
-                            // for WLS and bounds |sw * x| <= |x|, |sw * y| <= |y|.
-                            let sw = (f64::from(c) / total_obs_f).sqrt();
-                            y_w.push(sw * y_work[row_i]);
-                            for j in 0..p {
-                                x_w[(row_out, j)] = sw * x[(row_i, j)];
-                            }
-                            row_out += 1;
+                        // Normalized multiplicity root in (0, 1] is algebraically invariant
+                        // for WLS and bounds |sw * x| <= |x|, |sw * y| <= |y|.
+                        let sw = (f64::from(c) / total_obs_f).sqrt();
+                        y_w.push(sw * y_work[row_i]);
+                        for j in 0..p {
+                            x_w[(row_out, j)] = sw * x[(row_i, j)];
                         }
-                        let mut beta = solve_ols_full_rank_equilibrated(
-                            x_w.as_ref(),
-                            &y_w,
-                            total_obs,
-                            "OlsModel::bootstrap_with_plan replicate",
-                        )?;
-                        if let Some((j0, shift)) = shift_restore {
-                            let restored = beta[j0] + shift;
-                            if !restored.is_finite() {
-                                return Err(SoError::NumericalInstability(
-                                    "OlsModel::bootstrap_with_plan: restored replicate intercept overflowed"
-                                        .to_owned(),
-                                ));
-                            }
-                            beta[j0] = restored;
+                        row_out += 1;
+                    }
+                    let mut beta = solve_ols_full_rank_equilibrated(
+                        x_w.as_ref(),
+                        &y_w,
+                        total_obs,
+                        "OlsModel::bootstrap_with_plan replicate",
+                    )?;
+                    if let Some((j0, shift)) = shift_restore {
+                        let restored = beta[j0] + shift;
+                        if !restored.is_finite() {
+                            return Err(SoError::NumericalInstability(
+                                "OlsModel::bootstrap_with_plan: restored replicate intercept overflowed"
+                                    .to_owned(),
+                            ));
                         }
-                        Ok(beta)
-                    },
-                )
-                .collect(),
-            ResamplingScheme::TimeBlock(_) => (0..n_boot)
-                .into_par_iter()
-                .map_init(
-                    || Vec::<usize>::with_capacity(m),
-                    |idx_scratch, b| {
-                        plan.draw_replicate_indices(b, idx_scratch)?;
-                        let n_rows = idx_scratch.len();
-                        let mut x_b = Mat::<f64>::zeros(n_rows, p);
-                        let mut y_b = Vec::with_capacity(n_rows);
-                        for (out_r, &src_r) in idx_scratch.iter().enumerate() {
-                            y_b.push(y_work[src_r]);
-                            for j in 0..p {
-                                x_b[(out_r, j)] = x[(src_r, j)];
-                            }
-                        }
-                        let mut beta = solve_ols_full_rank_equilibrated(
-                            x_b.as_ref(),
-                            &y_b,
-                            n_rows,
-                            "OlsModel::bootstrap_with_plan replicate",
-                        )?;
-                        if let Some((j0, shift)) = shift_restore {
-                            let restored = beta[j0] + shift;
-                            if !restored.is_finite() {
-                                return Err(SoError::NumericalInstability(
-                                    "OlsModel::bootstrap_with_plan: restored replicate intercept overflowed"
-                                        .to_owned(),
-                                ));
-                            }
-                            beta[j0] = restored;
-                        }
-                        Ok(beta)
-                    },
-                )
-                .collect(),
-        };
+                        beta[j0] = restored;
+                    }
+                    Ok(beta)
+                },
+            )
+            .collect();
 
         let beta_reps = collect_bootstrap_outcomes("OlsModel::bootstrap_with_plan", outcomes)?;
         let mut reps_flat = Vec::with_capacity(n_boot * p);
@@ -1758,7 +1719,7 @@ impl OlsModel {
                     None
                 }
             }
-            ResamplingScheme::TimeBlock(_) => None,
+            ResamplingScheme::TimeBlock(_) | ResamplingScheme::PanelTimeBlock(_) => None,
         };
 
         BootstrapJointEstimate::from_replicates_with_deltas(

@@ -27,19 +27,23 @@ const TAG_CLUSTER: u64 = 0x534F_504C_414E_0002;
 const TAG_MBB: u64 = 0x534F_504C_414E_0003;
 const TAG_CBB: u64 = 0x534F_504C_414E_0004;
 const TAG_SB: u64 = 0x534F_504C_414E_0005;
+const TAG_PANEL_MBB: u64 = 0x534F_504C_414E_0006;
+const TAG_PANEL_CBB: u64 = 0x534F_504C_414E_0007;
+const TAG_PANEL_SB: u64 = 0x534F_504C_414E_0008;
 
-/// Time-series block resampling kernel for [`ResamplingScheme::TimeBlock`].
+/// Time-series block resampling kernel for [`ResamplingScheme::TimeBlock`] and
+/// [`ResamplingScheme::PanelTimeBlock`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TimeBlockKind {
     /// Künsch (1989) Moving Block Bootstrap with fixed non-wrapping block length `block_len`.
     MovingBlock {
-        /// Contiguous block length $1 \le L \le m$.
+        /// Contiguous block length $1 \le L \le T$.
         block_len: usize,
     },
     /// Politis & Romano (1992) Circular Block Bootstrap with fixed wrapping block length `block_len`.
     CircularBlock {
-        /// Contiguous circular block length $1 \le L \le m$.
+        /// Contiguous circular block length $1 \le L \le T$.
         block_len: usize,
     },
     /// Politis & Romano (1994) Stationary Bootstrap with geometric block lengths of mean `avg_block_len`.
@@ -47,6 +51,29 @@ pub enum TimeBlockKind {
         /// Mean geometric block length $L_{\text{avg}} \ge 1.0$ (restart probability $p = 1 / L_{\text{avg}}$).
         avg_block_len: f64,
     },
+}
+
+impl TimeBlockKind {
+    /// Return the frozen 64-bit counter-keyed stream domain separation tag for 1D time-block
+    /// resampling under this kernel.
+    #[inline]
+    #[must_use]
+    pub const fn domain_tag(self) -> u64 {
+        match self {
+            Self::MovingBlock { .. } => TAG_MBB,
+            Self::CircularBlock { .. } => TAG_CBB,
+            Self::Stationary { .. } => TAG_SB,
+        }
+    }
+
+    #[inline]
+    const fn panel_domain_tag(self) -> u64 {
+        match self {
+            Self::MovingBlock { .. } => TAG_PANEL_MBB,
+            Self::CircularBlock { .. } => TAG_PANEL_CBB,
+            Self::Stationary { .. } => TAG_PANEL_SB,
+        }
+    }
 }
 
 /// Resampling design governed by a [`ResamplingPlan`].
@@ -57,8 +84,11 @@ pub enum ResamplingScheme {
     IidUnits,
     /// One-way cluster resampling with replacement ($G$ cluster draws from `0..G`).
     OneWayCluster,
-    /// Contiguous time-series block resampling on a validated regular [`crate::Sample::with_time_axis`].
+    /// Contiguous 1D time-series block resampling on a strictly increasing regular [`crate::Sample::with_time_axis`].
     TimeBlock(TimeBlockKind),
+    /// Panel / repeated cross-section calendar-block resampling (Gonçalves 2011) over $T \ge 2$
+    /// regular distinct calendar periods on [`crate::Sample::with_time_axis`].
+    PanelTimeBlock(TimeBlockKind),
 }
 
 /// Statistical regularity status of a [`BootstrapEstimate`].
@@ -194,6 +224,28 @@ pub fn fill_time_block_indices(
         scratch.push(idx);
         Ok(())
     })
+}
+
+/// Lazily draw replicate `replicate_idx`'s length-`n` index sequence under `kind` using the
+/// bit-frozen counter-keyed stream `SoRng::replicate_stream(seed, kind.domain_tag(), replicate_idx)`.
+///
+/// Produces bit-identical draws to 1D [`ResamplingPlan::time_block`] while requiring only $O(n)$
+/// caller-owned scratch memory (eliminating $O(B \cdot n)$ materialized index matrices in
+/// standalone `so-tsa` bootstraps, `spa_test`, and `model_confidence_set`).
+///
+/// # Errors
+///
+/// Propagates parameter validation errors from [`fill_time_block_indices`].
+pub fn draw_time_block_replicate_indices(
+    kind: TimeBlockKind,
+    n: usize,
+    seed: u64,
+    replicate_idx: usize,
+    scratch: &mut Vec<usize>,
+) -> SoResult<()> {
+    validate_time_block_kind(kind, n)?;
+    let mut rng = SoRng::replicate_stream(seed, kind.domain_tag(), replicate_idx as u64);
+    fill_time_block_indices(kind, n, &mut rng, scratch)
 }
 
 /// Deterministically reduce per-replicate `SoResult<T>` outcomes in replicate-index order,
@@ -435,10 +487,11 @@ struct ResamplingPlanInner {
     scheme: ResamplingScheme,
     n_replicates: usize,
     seed: u64,
-    /// Compressed CSR cluster membership in first-seen local row order (`OneWayCluster` only).
-    /// Cluster `g` owns `cluster_members[cluster_offsets[g]..cluster_offsets[g + 1]]`.
-    cluster_offsets: Box<[usize]>,
-    cluster_members: Box<[usize]>,
+    /// Compressed CSR group membership reused exclusively by `OneWayCluster` (first-seen
+    /// cluster order) and `PanelTimeBlock` (chronological calendar-period order).
+    /// Group `g` owns `group_members[group_offsets[g]..group_offsets[g + 1]]`.
+    group_offsets: Box<[usize]>,
+    group_members: Box<[usize]>,
 }
 
 /// Shared resampling plan governing nominal paired identity and $O(m)$ lazy replicate replay.
@@ -452,6 +505,12 @@ pub struct ResamplingPlan {
     inner: Arc<ResamplingPlanInner>,
 }
 
+/// Semantic alias for paired time-series and panel calendar-block [`ResamplingPlan`] handles.
+///
+/// Sharing the exact nominal [`ResamplingPlan`] type allows `so-tsa`, `so-stats`, and `so-reg`
+/// estimates to compose directly via [`BootstrapEstimate`] arithmetic without parallel plan types.
+pub type BlockBootstrapPlan = ResamplingPlan;
+
 impl fmt::Debug for ResamplingPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResamplingPlan")
@@ -460,6 +519,7 @@ impl fmt::Debug for ResamplingPlan {
             .field("n_replicates", &self.inner.n_replicates)
             .field("seed", &self.inner.seed)
             .field("n_clusters", &self.n_clusters())
+            .field("n_time_periods", &self.n_time_periods())
             .finish()
     }
 }
@@ -493,7 +553,7 @@ impl ResamplingPlan {
             });
         }
 
-        let (cluster_offsets, cluster_members) = match scheme {
+        let (group_offsets, group_members) = match scheme {
             ResamplingScheme::IidUnits => (Vec::new(), Vec::new()),
             ResamplingScheme::OneWayCluster => {
                 let Some(codes_iter) = rows.cluster_codes() else {
@@ -534,6 +594,11 @@ impl ResamplingPlan {
                 validate_time_block_kind(kind, m)?;
                 (Vec::new(), Vec::new())
             }
+            ResamplingScheme::PanelTimeBlock(kind) => {
+                let (offsets, members, n_periods) = rows.group_regular_time_periods()?;
+                validate_time_block_kind(kind, n_periods)?;
+                (offsets, members)
+            }
         };
 
         Ok(Self {
@@ -542,8 +607,8 @@ impl ResamplingPlan {
                 scheme,
                 n_replicates,
                 seed,
-                cluster_offsets: cluster_offsets.into_boxed_slice(),
-                cluster_members: cluster_members.into_boxed_slice(),
+                group_offsets: group_offsets.into_boxed_slice(),
+                group_members: group_members.into_boxed_slice(),
             }),
         })
     }
@@ -566,7 +631,7 @@ impl ResamplingPlan {
         Self::new(rows, ResamplingScheme::OneWayCluster, n_replicates, seed)
     }
 
-    /// Construct a time-block resampling plan over `rows` carrying a validated regular `TimeAxis`.
+    /// Construct a 1D time-block resampling plan over `rows` carrying a validated regular `TimeAxis`.
     ///
     /// # Errors
     ///
@@ -578,6 +643,83 @@ impl ResamplingPlan {
         seed: u64,
     ) -> SoResult<Self> {
         Self::new(rows, ResamplingScheme::TimeBlock(kind), n_replicates, seed)
+    }
+
+    /// Construct a 1D Moving Block Bootstrap plan (`1 <= block_len <= T`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation errors from [`ResamplingPlan::new`].
+    pub fn moving_block(
+        rows: &Rows,
+        block_len: usize,
+        n_replicates: usize,
+        seed: u64,
+    ) -> SoResult<Self> {
+        Self::time_block(
+            rows,
+            TimeBlockKind::MovingBlock { block_len },
+            n_replicates,
+            seed,
+        )
+    }
+
+    /// Construct a 1D Circular Block Bootstrap plan (`1 <= block_len <= T`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation errors from [`ResamplingPlan::new`].
+    pub fn circular_block(
+        rows: &Rows,
+        block_len: usize,
+        n_replicates: usize,
+        seed: u64,
+    ) -> SoResult<Self> {
+        Self::time_block(
+            rows,
+            TimeBlockKind::CircularBlock { block_len },
+            n_replicates,
+            seed,
+        )
+    }
+
+    /// Construct a 1D Politis–Romano Stationary Bootstrap plan (`avg_block_len >= 1.0`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation errors from [`ResamplingPlan::new`].
+    pub fn stationary_block(
+        rows: &Rows,
+        avg_block_len: f64,
+        n_replicates: usize,
+        seed: u64,
+    ) -> SoResult<Self> {
+        Self::time_block(
+            rows,
+            TimeBlockKind::Stationary { avg_block_len },
+            n_replicates,
+            seed,
+        )
+    }
+
+    /// Construct a panel / repeated cross-section calendar-block resampling plan (Gonçalves 2011)
+    /// over `rows` carrying an attached `TimeAxis` with $T \ge 2$ regular distinct periods.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation errors from [`ResamplingPlan::new`].
+    pub fn panel_time_block(
+        rows: &Rows,
+        kind: TimeBlockKind,
+        n_replicates: usize,
+        seed: u64,
+    ) -> SoResult<Self> {
+        Self::new(
+            rows,
+            ResamplingScheme::PanelTimeBlock(kind),
+            n_replicates,
+            seed,
+        )
     }
 
     /// Return `true` iff `self` and `other` share the exact same nominal plan instance
@@ -628,9 +770,23 @@ impl ResamplingPlan {
     #[must_use]
     pub fn n_clusters(&self) -> Option<usize> {
         if self.inner.scheme == ResamplingScheme::OneWayCluster {
-            Some(self.inner.cluster_offsets.len().saturating_sub(1))
+            Some(self.inner.group_offsets.len().saturating_sub(1))
         } else {
             None
+        }
+    }
+
+    /// Number of distinct regular calendar periods $T$ governed by this plan (`Some(m)` for
+    /// `TimeBlock`, `Some(T)` for `PanelTimeBlock`, or `None` for `IidUnits` / `OneWayCluster`).
+    #[inline]
+    #[must_use]
+    pub fn n_time_periods(&self) -> Option<usize> {
+        match self.inner.scheme {
+            ResamplingScheme::TimeBlock(_) => Some(self.n_units()),
+            ResamplingScheme::PanelTimeBlock(_) => {
+                Some(self.inner.group_offsets.len().saturating_sub(1))
+            }
+            ResamplingScheme::IidUnits | ResamplingScheme::OneWayCluster => None,
         }
     }
 
@@ -642,14 +798,14 @@ impl ResamplingPlan {
         if self.inner.scheme != ResamplingScheme::OneWayCluster {
             return None;
         }
-        let start = *self.inner.cluster_offsets.get(cluster_idx)?;
-        let end = *self.inner.cluster_offsets.get(cluster_idx + 1)?;
-        self.inner.cluster_members.get(start..end)
+        let start = *self.inner.group_offsets.get(cluster_idx)?;
+        let end = *self.inner.group_offsets.get(cluster_idx + 1)?;
+        self.inner.group_members.get(start..end)
     }
 
     /// Number of delete-1 jackknife units $U$ supported by this scheme for BCa acceleration:
     /// `Some(m)` for `IidUnits`, `Some(G)` for `OneWayCluster` when $G \ge 3$, and `None`
-    /// for `OneWayCluster` ($G = 2$) or `TimeBlock`.
+    /// for `OneWayCluster` ($G = 2$), `TimeBlock`, or `PanelTimeBlock`.
     #[inline]
     #[must_use]
     pub fn jackknife_units(&self) -> Option<usize> {
@@ -659,7 +815,7 @@ impl ResamplingPlan {
                 let g = self.n_clusters().unwrap_or(0);
                 if g >= 3 { Some(g) } else { None }
             }
-            ResamplingScheme::TimeBlock(_) => None,
+            ResamplingScheme::TimeBlock(_) | ResamplingScheme::PanelTimeBlock(_) => None,
         }
     }
 
@@ -668,9 +824,8 @@ impl ResamplingPlan {
         match self.inner.scheme {
             ResamplingScheme::IidUnits => TAG_IID,
             ResamplingScheme::OneWayCluster => TAG_CLUSTER,
-            ResamplingScheme::TimeBlock(TimeBlockKind::MovingBlock { .. }) => TAG_MBB,
-            ResamplingScheme::TimeBlock(TimeBlockKind::CircularBlock { .. }) => TAG_CBB,
-            ResamplingScheme::TimeBlock(TimeBlockKind::Stationary { .. }) => TAG_SB,
+            ResamplingScheme::TimeBlock(kind) => kind.domain_tag(),
+            ResamplingScheme::PanelTimeBlock(kind) => kind.panel_domain_tag(),
         }
     }
 
@@ -721,17 +876,27 @@ impl ResamplingPlan {
             }
             ResamplingScheme::OneWayCluster => {
                 scratch.clear();
-                let g = self.inner.cluster_offsets.len().saturating_sub(1);
+                let g = self.inner.group_offsets.len().saturating_sub(1);
                 for _ in 0..g {
                     let c = rng.gen_range_usize(g)?;
-                    let start = self.inner.cluster_offsets[c];
-                    let end = self.inner.cluster_offsets[c + 1];
-                    scratch.extend_from_slice(&self.inner.cluster_members[start..end]);
+                    let start = self.inner.group_offsets[c];
+                    let end = self.inner.group_offsets[c + 1];
+                    scratch.extend_from_slice(&self.inner.group_members[start..end]);
                 }
                 Ok(())
             }
             ResamplingScheme::TimeBlock(kind) => {
                 fill_time_block_indices(kind, m, &mut rng, scratch)
+            }
+            ResamplingScheme::PanelTimeBlock(kind) => {
+                scratch.clear();
+                let t_periods = self.inner.group_offsets.len().saturating_sub(1);
+                emit_time_block_indices(kind, t_periods, &mut rng, |period_idx| {
+                    let start = self.inner.group_offsets[period_idx];
+                    let end = self.inner.group_offsets[period_idx + 1];
+                    scratch.extend_from_slice(&self.inner.group_members[start..end]);
+                    Ok(())
+                })
             }
         }
     }
@@ -784,13 +949,13 @@ impl ResamplingPlan {
                 Ok(m)
             }
             ResamplingScheme::OneWayCluster => {
-                let g = self.inner.cluster_offsets.len().saturating_sub(1);
+                let g = self.inner.group_offsets.len().saturating_sub(1);
                 let mut total = 0usize;
                 for _ in 0..g {
                     let c = rng.gen_range_usize(g)?;
-                    let start = self.inner.cluster_offsets[c];
-                    let end = self.inner.cluster_offsets[c + 1];
-                    let members = &self.inner.cluster_members[start..end];
+                    let start = self.inner.group_offsets[c];
+                    let end = self.inner.group_offsets[c + 1];
+                    let members = &self.inner.group_members[start..end];
                     for &row in members {
                         counts_out[row] = counts_out[row].checked_add(1).ok_or_else(|| {
                             SoError::NumericalInstability(
@@ -816,6 +981,29 @@ impl ResamplingPlan {
                     Ok(())
                 })?;
                 Ok(m)
+            }
+            ResamplingScheme::PanelTimeBlock(kind) => {
+                let t_periods = self.inner.group_offsets.len().saturating_sub(1);
+                let mut total = 0usize;
+                emit_time_block_indices(kind, t_periods, &mut rng, |period_idx| {
+                    let start = self.inner.group_offsets[period_idx];
+                    let end = self.inner.group_offsets[period_idx + 1];
+                    let members = &self.inner.group_members[start..end];
+                    for &row in members {
+                        counts_out[row] = counts_out[row].checked_add(1).ok_or_else(|| {
+                            SoError::NumericalInstability(
+                                "replicate multiplicity counter overflowed u32".to_owned(),
+                            )
+                        })?;
+                    }
+                    total = total.checked_add(members.len()).ok_or_else(|| {
+                        SoError::NumericalInstability(
+                            "resampled panel total observation count overflowed usize".to_owned(),
+                        )
+                    })?;
+                    Ok(())
+                })?;
+                Ok(total)
             }
         }
     }
@@ -1117,6 +1305,16 @@ impl BootstrapEstimate {
         self.had_ratio
     }
 
+    /// Mark this estimate as originating from a verified ratio estimand (such as Sharpe ratio)
+    /// whose denominator sign was verified across the full sample and all replicates, so
+    /// [`BootstrapEstimate::evidence`] records `denominator_sign_stability`.
+    #[inline]
+    #[must_use]
+    pub fn with_ratio_check(mut self) -> Self {
+        self.had_ratio = true;
+        self
+    }
+
     /// Assemble a structured, `serde`-serializable [`EvidenceReport`] separating mechanically
     /// verified resampling checks from unverified bootstrap assumptions.
     ///
@@ -1207,9 +1405,9 @@ impl BootstrapEstimate {
 
         if method == BootstrapCiMethod::Bca {
             match self.plan.scheme() {
-                ResamplingScheme::TimeBlock(_) => {
+                ResamplingScheme::TimeBlock(_) | ResamplingScheme::PanelTimeBlock(_) => {
                     return Err(SoError::UnsupportedOperation(
-                        "BCa confidence intervals are mathematically invalid under time-block resampling; use Percentile, Basic, Normal, or NormalBiasCorrected"
+                        "BCa confidence intervals are mathematically invalid under time-block or panel calendar-block resampling; use Percentile, Basic, Normal, or NormalBiasCorrected"
                             .to_owned(),
                     ));
                 }
@@ -2663,5 +2861,188 @@ mod tests {
             bs_sub.div_scalar(f64::NAN),
             Err(SoError::NonFiniteInput { .. })
         ));
+    }
+
+    #[test]
+    fn panel_time_block_and_shared_block_helpers_contract() {
+        // 1D duplicate timestamp error explicitly directs callers to `panel_time_block`.
+        let s_dup = Sample::new(&[0, 1, 2, 3], None)
+            .unwrap()
+            .with_time_axis(&[10, 20, 20, 30])
+            .unwrap();
+        let err = BlockBootstrapPlan::circular_block(&s_dup.rows(), 2, 20, 7).unwrap_err();
+        assert!(matches!(err, SoError::InvalidInput(_)));
+        assert!(
+            err.to_string().contains("panel_time_block"),
+            "duplicate 1D TimeBlock error should guide callers to panel_time_block, got: {err}"
+        );
+
+        // Unbalanced panel with scrambled row order across T = 4 regular calendar periods (step 10):
+        // period 10: rows [5, 1] (2 rows); period 20: rows [0] (1 row);
+        // period 30: rows [3, 6, 2] (3 rows); period 40: rows [4, 7] (2 rows).
+        let ids = [100, 101, 102, 103, 104, 105, 106, 107];
+        let ts = [20, 10, 30, 30, 40, 10, 30, 40];
+        let panel_sample = Sample::new(&ids, None)
+            .unwrap()
+            .with_time_axis(&ts)
+            .unwrap();
+        let pplan = BlockBootstrapPlan::panel_time_block(
+            &panel_sample.rows(),
+            TimeBlockKind::CircularBlock { block_len: 2 },
+            25,
+            99,
+        )
+        .unwrap();
+        assert_eq!(pplan.n_units(), 8);
+        assert_eq!(pplan.n_time_periods(), Some(4));
+        assert_eq!(pplan.n_clusters(), None);
+        assert_eq!(pplan.jackknife_units(), None);
+
+        // Block length validated in distinct periods T=4 (L=5 rejected even though m=8!).
+        assert!(matches!(
+            BlockBootstrapPlan::panel_time_block(
+                &panel_sample.rows(),
+                TimeBlockKind::MovingBlock { block_len: 5 },
+                25,
+                99
+            ),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        // Indices vs multiplicities exact world identity on unbalanced panel.
+        let mut idx_scratch = Vec::new();
+        let mut counts = vec![0_u32; 8];
+        for b in 0..25 {
+            pplan.draw_replicate_indices(b, &mut idx_scratch).unwrap();
+            let total = pplan.draw_replicate_multiplicities(b, &mut counts).unwrap();
+            assert_eq!(total, idx_scratch.len());
+            let mut from_idx = vec![0_u32; 8];
+            for &r in &idx_scratch {
+                from_idx[r] += 1;
+            }
+            assert_eq!(counts, from_idx);
+            // All rows within the same period share identical multiplicity.
+            assert_eq!(counts[1], counts[5]);
+            assert_eq!(counts[2], counts[3]);
+            assert_eq!(counts[3], counts[6]);
+            assert_eq!(counts[4], counts[7]);
+        }
+
+        // Gapped panel, single-period panel, and cross-sectional sample rejected.
+        let s_gap = Sample::new(&[0, 1, 2, 3], None)
+            .unwrap()
+            .with_time_axis(&[10, 10, 30, 40])
+            .unwrap();
+        assert!(matches!(
+            BlockBootstrapPlan::panel_time_block(
+                &s_gap.rows(),
+                TimeBlockKind::Stationary { avg_block_len: 2.0 },
+                20,
+                1
+            ),
+            Err(SoError::InvalidInput(_))
+        ));
+        let s_single = Sample::new(&[0, 1, 2], None)
+            .unwrap()
+            .with_time_axis(&[10, 10, 10])
+            .unwrap();
+        assert!(matches!(
+            BlockBootstrapPlan::panel_time_block(
+                &s_single.rows(),
+                TimeBlockKind::CircularBlock { block_len: 1 },
+                20,
+                1
+            ),
+            Err(SoError::InsufficientObservations {
+                required: 2,
+                actual: 1,
+                ..
+            })
+        ));
+        let s_xsec = Sample::new(&[0, 1, 2, 3], None).unwrap();
+        assert!(matches!(
+            BlockBootstrapPlan::panel_time_block(
+                &s_xsec.rows(),
+                TimeBlockKind::MovingBlock { block_len: 2 },
+                20,
+                1
+            ),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        // BCa unconditionally rejected with UnsupportedOperation on PanelTimeBlock even when
+        // Degenerate or UnstableDenominator.
+        let deg_panel =
+            BootstrapEstimate::from_replicates(pplan.clone(), 1.0, vec![1.0; 25], None).unwrap();
+        assert_eq!(deg_panel.status(), BootstrapStatus::Degenerate);
+        assert!(matches!(
+            deg_panel.ci(BootstrapCiMethod::Bca, 0.95),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+        let denom_reps: Vec<f64> = (0..25)
+            .map(|b| if b % 2 == 0 { -1.0 } else { 1.0 })
+            .collect();
+        let den_panel =
+            BootstrapEstimate::from_replicates(pplan.clone(), 0.5, denom_reps, None).unwrap();
+        let unstable_panel = deg_panel.try_div(&den_panel).unwrap();
+        assert_eq!(
+            unstable_panel.status(),
+            BootstrapStatus::UnstableDenominator
+        );
+        assert!(matches!(
+            unstable_panel.ci(BootstrapCiMethod::Bca, 0.95),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+        let rep = unstable_panel
+            .evidence("panel_ratio", BootstrapCiMethod::Percentile, 0.95)
+            .unwrap();
+        assert!(
+            rep.verified_checks
+                .iter()
+                .any(|c| c.code == "time_axis_contiguity")
+        );
+        assert!(
+            rep.unverified_assumptions
+                .iter()
+                .any(|a| a.code == "stationary_panel_calendar_blocks")
+        );
+
+        // `draw_time_block_replicate_indices` is bit-identical to 1D ResamplingPlan::time_block.
+        let s_ts = Sample::new(&[0, 1, 2, 3, 4, 5], None)
+            .unwrap()
+            .with_time_axis(&[0, 1, 2, 3, 4, 5])
+            .unwrap();
+        for kind in [
+            TimeBlockKind::MovingBlock { block_len: 3 },
+            TimeBlockKind::CircularBlock { block_len: 4 },
+            TimeBlockKind::Stationary { avg_block_len: 2.5 },
+        ] {
+            let plan_1d = ResamplingPlan::time_block(&s_ts.rows(), kind, 15, 777).unwrap();
+            assert_eq!(plan_1d.n_time_periods(), Some(6));
+            let mut a = Vec::new();
+            let mut b_vec = Vec::new();
+            for b in 0..15 {
+                plan_1d.draw_replicate_indices(b, &mut a).unwrap();
+                draw_time_block_replicate_indices(kind, 6, 777, b, &mut b_vec).unwrap();
+                assert_eq!(a, b_vec);
+            }
+        }
+
+        // `with_ratio_check` attaches `denominator_sign_stability` to EvidenceReport.
+        let plan_1d = BlockBootstrapPlan::moving_block(&s_ts.rows(), 2, 12, 5).unwrap();
+        let sr_like = BootstrapEstimate::from_replicates(
+            plan_1d,
+            1.2,
+            (0..12).map(|b| 1.0 + 0.05 * (b as f64)).collect(),
+            None,
+        )
+        .unwrap()
+        .with_ratio_check();
+        let sr_rep = sr_like
+            .evidence("sharpe", BootstrapCiMethod::Percentile, 0.95)
+            .unwrap();
+        assert!(sr_rep.verified_checks.iter().any(|c| {
+            c.code == "denominator_sign_stability" && c.outcome == crate::CheckOutcome::Passed
+        }));
     }
 }

@@ -677,40 +677,27 @@ fn f5_time_block_cross_domain_pairing_and_time_axis_guards() {
         Err(SoError::InvalidInput(_))
     ));
 
-    // Shared block kernel parity: so-tsa standalone bootstraps match so-infer::fill_time_block_indices bit-for-bit!
+    // Shared block kernel parity: so-tsa standalone bootstraps match so-infer counter-keyed
+    // replicate streams (`SoRng::replicate_stream(seed, kind.domain_tag(), b)`) and 1D
+    // `ResamplingPlan::time_block` bit-for-bit!
+    let mbb_kind = TimeBlockKind::MovingBlock { block_len: 5 };
+    let cbb_kind = TimeBlockKind::CircularBlock { block_len: 5 };
+    let sb_kind = TimeBlockKind::Stationary { avg_block_len: 4.0 };
     let mbb_tsa = moving_block_bootstrap(25, 5, 8, 123).expect("mbb tsa");
     let cbb_tsa = circular_block_bootstrap(25, 5, 8, 123).expect("cbb tsa");
     let sb_tsa = stationary_bootstrap(25, 4.0, 8, 123).expect("sb tsa");
     let mut scratch = Vec::new();
     for b in 0..8 {
-        let mut r_m = SoRng::seed(123).split_stream(b as u64);
-        fill_time_block_indices(
-            TimeBlockKind::MovingBlock { block_len: 5 },
-            25,
-            &mut r_m,
-            &mut scratch,
-        )
-        .expect("fill mbb");
+        let mut r_m = SoRng::replicate_stream(123, mbb_kind.domain_tag(), b as u64);
+        fill_time_block_indices(mbb_kind, 25, &mut r_m, &mut scratch).expect("fill mbb");
         assert_eq!(mbb_tsa[b], scratch);
 
-        let mut r_c = SoRng::seed(123).split_stream(b as u64);
-        fill_time_block_indices(
-            TimeBlockKind::CircularBlock { block_len: 5 },
-            25,
-            &mut r_c,
-            &mut scratch,
-        )
-        .expect("fill cbb");
+        let mut r_c = SoRng::replicate_stream(123, cbb_kind.domain_tag(), b as u64);
+        fill_time_block_indices(cbb_kind, 25, &mut r_c, &mut scratch).expect("fill cbb");
         assert_eq!(cbb_tsa[b], scratch);
 
-        let mut r_s = SoRng::seed(123).split_stream(b as u64);
-        fill_time_block_indices(
-            TimeBlockKind::Stationary { avg_block_len: 4.0 },
-            25,
-            &mut r_s,
-            &mut scratch,
-        )
-        .expect("fill sb");
+        let mut r_s = SoRng::replicate_stream(123, sb_kind.domain_tag(), b as u64);
+        fill_time_block_indices(sb_kind, 25, &mut r_s, &mut scratch).expect("fill sb");
         assert_eq!(sb_tsa[b], scratch);
     }
 }

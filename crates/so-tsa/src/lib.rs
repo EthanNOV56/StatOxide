@@ -40,9 +40,9 @@ pub use arima::{
     SeasonalOrder, ThetaFit, ThetaModel,
 };
 pub use bootstrap_ts::{
-    McsConfig, McsResult, McsStat, SpaConfig, SpaResult, bootstrap_ts_with_plan,
-    circular_block_bootstrap, model_confidence_set, moving_block_bootstrap, spa_test,
-    stationary_bootstrap,
+    McsConfig, McsResult, McsStat, SpaConfig, SpaResult, bootstrap_acf_with_plan,
+    bootstrap_sharpe_with_plan, bootstrap_ts_with_plan, circular_block_bootstrap,
+    model_confidence_set, moving_block_bootstrap, spa_test, stationary_bootstrap,
 };
 pub use coint::{
     CointRegConfig, CointRegFit, CointTrend, PhillipsOuliarisResult, PoTestType, andrews_bandwidth,

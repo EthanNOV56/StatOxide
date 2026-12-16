@@ -984,7 +984,7 @@ impl PoissonStage {
                     None
                 }
             }
-            ResamplingScheme::TimeBlock(_) => None,
+            ResamplingScheme::TimeBlock(_) | ResamplingScheme::PanelTimeBlock(_) => None,
         };
 
         BootstrapJointEstimate::from_replicates_with_deltas(
