@@ -12,7 +12,9 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{ConfInt, SoError, SoResult, SoRng, validate_finite_slice};
 use so_learners::{ClassifierFactory, RegressorFactory};
-use so_linalg::{LuSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, validate_finite_mat};
+use so_linalg::{
+    LuSolver, Mat, MatRef, SvdSolver, col_ref_from_slice, col_to_vec, validate_finite_mat,
+};
 
 use crate::utils::{
     build_folds, cross_fit_classifier, cross_fit_regressor, cross_fit_subset_classifier,
@@ -203,6 +205,98 @@ struct SingleRepOutput {
     sensitivity_elements: Option<Vec<DmlSensitivityElements>>,
 }
 
+/// Scale-free 1D Neyman-orthogonal score Jacobian validation (`|mean(psi_a)| > 1e-12 * rms(psi_a)`).
+pub(crate) fn validate_dml_jacobian_1d(psi_a: &[f64], context: &str) -> SoResult<f64> {
+    let n = psi_a.len();
+    if n == 0 {
+        return Err(SoError::SingularMatrix(format!(
+            "{context}: orthogonal score Jacobian slice `psi_a` is empty"
+        )));
+    }
+    let nf = n as f64;
+    let j_mean = psi_a.iter().sum::<f64>() / nf;
+    let psi_a_rms = (psi_a.iter().map(|&a| a * a).sum::<f64>() / nf).sqrt();
+    if !j_mean.is_finite()
+        || !psi_a_rms.is_finite()
+        || psi_a_rms == 0.0
+        || j_mean.abs() <= 1e-12 * psi_a_rms
+    {
+        return Err(SoError::SingularMatrix(format!(
+            "{context}: orthogonal score Jacobian E[psi_a] = {j_mean:.3e} is numerically singular (rms={psi_a_rms:.3e})"
+        )));
+    }
+    Ok(j_mean)
+}
+
+/// Column/row-equilibrated multi-treatment DML Jacobian inversion and solve.
+///
+/// Validates `svd.cond() < 1e12` on the equilibrated Jacobian before factoring with LU,
+/// returning `(theta, J^{-1})` in the original coordinates.
+pub(crate) fn validate_dml_jacobian_mat(
+    j_mat: MatRef<'_, f64>,
+    rhs: &[f64],
+    row_rms: &[f64],
+    col_rms: &[f64],
+    context: &str,
+) -> SoResult<(Vec<f64>, Mat<f64>)> {
+    let p = j_mat.nrows();
+    if p == 0 || j_mat.ncols() != p || rhs.len() != p || row_rms.len() != p || col_rms.len() != p {
+        return Err(SoError::DimensionMismatch {
+            context: format!("{context} Jacobian"),
+            expected: p,
+            actual: rhs.len(),
+        });
+    }
+    let pow2 = |val: f64| -> f64 {
+        let exp = (val.log2().round() as i32).clamp(-1022, 1023);
+        2.0_f64.powi(exp)
+    };
+    let mut r_scales = Vec::with_capacity(p);
+    let mut c_scales = Vec::with_capacity(p);
+    for (r, &rms_r) in row_rms.iter().enumerate().take(p) {
+        if !rms_r.is_finite() || rms_r <= 0.0 {
+            return Err(SoError::SingularMatrix(format!(
+                "{context}: residualized treatment instrument column {r} has zero variance"
+            )));
+        }
+        r_scales.push(pow2(rms_r));
+    }
+    for (c, &rms_c) in col_rms.iter().enumerate().take(p) {
+        if !rms_c.is_finite() || rms_c <= 0.0 {
+            return Err(SoError::SingularMatrix(format!(
+                "{context}: treatment column {c} has zero variance"
+            )));
+        }
+        c_scales.push(pow2(rms_c));
+    }
+
+    let j_eq = Mat::from_fn(p, p, |r, c| j_mat[(r, c)] / (r_scales[r] * c_scales[c]));
+    let svd = SvdSolver::factor_thin(j_eq.as_ref())?;
+    let svals = svd.singular_values();
+    let smax = svals[0];
+    let smin = svals[p - 1];
+    if !smax.is_finite() || !smin.is_finite() || smax <= 0.0 || smin <= 1e-12 * smax {
+        return Err(SoError::SingularMatrix(format!(
+            "{context}: multi-treatment orthogonal score Jacobian is singular or ill-conditioned (smin={smin:.3e}, smax={smax:.3e})"
+        )));
+    }
+    let lu = LuSolver::factor(j_eq.as_ref())?;
+    let rhs_eq: Vec<f64> = rhs
+        .iter()
+        .zip(r_scales.iter())
+        .map(|(&b, &sr)| b / sr)
+        .collect();
+    let theta_eq = col_to_vec(lu.solve(col_ref_from_slice(&rhs_eq))?.as_ref());
+    let theta: Vec<f64> = theta_eq
+        .iter()
+        .zip(c_scales.iter())
+        .map(|(&t, &sc)| t / sc)
+        .collect();
+    let inv_eq = lu.inverse();
+    let j_inv = Mat::from_fn(p, p, |i, j| inv_eq[(i, j)] / (c_scales[i] * r_scales[j]));
+    Ok((theta, j_inv))
+}
+
 /// Solve a scalar linear Neyman-orthogonal score $\psi(W; \theta, \eta) = \psi_a \theta + \psi_b$.
 fn solve_scalar_score(
     context: &str,
@@ -212,12 +306,7 @@ fn solve_scalar_score(
 ) -> SoResult<SingleRepOutput> {
     let n = psi_a.len();
     let nf = n as f64;
-    let j_mean = psi_a.iter().sum::<f64>() / nf;
-    if !j_mean.is_finite() || j_mean.abs() <= 1e-10 {
-        return Err(SoError::SingularMatrix(format!(
-            "{context}: orthogonal score Jacobian E[psi_a] = {j_mean:.3e} is numerically singular"
-        )));
-    }
+    let j_mean = validate_dml_jacobian_1d(&psi_a, context)?;
     let b_mean = psi_b.iter().sum::<f64>() / nf;
     let theta = -b_mean / j_mean;
     let psi: Vec<f64> = psi_a
@@ -324,7 +413,7 @@ fn aggregate_dml_reps(reps: Vec<SingleRepOutput>, alpha: f64) -> SoResult<DmlRes
         let scales: Vec<f64> = (0..p_d)
             .map(|k| {
                 let old_se = rep.std_error[k];
-                if old_se > 1e-15 {
+                if old_se > 0.0 && (std_error[k] / old_se).is_finite() {
                     std_error[k] / old_se
                 } else {
                     1.0
@@ -347,7 +436,7 @@ fn aggregate_dml_reps(reps: Vec<SingleRepOutput>, alpha: f64) -> SoResult<DmlRes
     for (&c, &se) in coef.iter().zip(std_error.iter()) {
         let stat = if se > 0.0 {
             c / se
-        } else if c.abs() <= 1e-15 {
+        } else if c == 0.0 {
             0.0
         } else {
             f64::INFINITY * c.signum()
@@ -424,7 +513,7 @@ fn solve_plr_system(
             .map(|(&yi, &ai)| yi - ai * theta)
             .collect();
         let v_sq_mean = v.iter().map(|&vi| vi * vi).sum::<f64>() / (n as f64);
-        if v_sq_mean > 1e-15 {
+        if v_sq_mean > 0.0 && (1.0 / v_sq_mean).is_finite() {
             let nu2 = 1.0 / v_sq_mean;
             let riesz_rep: Vec<f64> = v.iter().map(|&vi| vi * nu2).collect();
             out.sensitivity_elements = Some(vec![sensitivity_for_plr(&u_resid, riesz_rep, nu2)]);
@@ -435,6 +524,14 @@ fn solve_plr_system(
     let nf = n as f64;
     let mut j_mat = Mat::<f64>::zeros(p_d, p_d);
     let mut rhs = vec![0.0_f64; p_d];
+    let row_rms: Vec<f64> = v_cols
+        .iter()
+        .map(|col| (col.iter().map(|&v| v * v).sum::<f64>() / nf).sqrt())
+        .collect();
+    let col_rms: Vec<f64> = a_cols
+        .iter()
+        .map(|col| (col.iter().map(|&a| a * a).sum::<f64>() / nf).sqrt())
+        .collect();
     for r in 0..p_d {
         let mut b_acc = 0.0_f64;
         for (i, &yi) in y_tilde.iter().enumerate() {
@@ -450,9 +547,8 @@ fn solve_plr_system(
         }
     }
 
-    let lu = LuSolver::factor(j_mat.as_ref())?;
-    let theta = col_to_vec(lu.solve(col_ref_from_slice(&rhs))?.as_ref());
-    let j_inv = lu.inverse();
+    let (theta, j_inv) =
+        validate_dml_jacobian_mat(j_mat.as_ref(), &rhs, &row_rms, &col_rms, "DmlPlr")?;
 
     // Score rows psi_raw[i][k] = v_{ik} * (y_tilde_i - sum_l a_{il} * theta_l).
     let mut psi_raw = vec![vec![0.0_f64; p_d]; n];
@@ -1621,12 +1717,10 @@ pub fn multiplier_bootstrap(
         validate_finite_slice("multiplier_bootstrap psi_k", &psi_list[k])?;
         validate_finite_slice("multiplier_bootstrap psi_a_k", &psi_a_list[k])?;
 
-        let j_k = psi_a_list[k].iter().sum::<f64>() / nf;
-        if j_k.abs() <= 1e-12 {
-            return Err(SoError::SingularMatrix(format!(
-                "multiplier_bootstrap coordinate {k}: E[psi_a] = {j_k:.3e} is singular"
-            )));
-        }
+        let j_k = validate_dml_jacobian_1d(
+            &psi_a_list[k],
+            &format!("multiplier_bootstrap coordinate {k}"),
+        )?;
         let ss_psi: f64 = psi_list[k].iter().map(|&v| v * v).sum();
         let se_k = (ss_psi / (nf * nf * j_k * j_k)).max(0.0).sqrt();
         let t_k = if se_k > 0.0 { estimates[k] / se_k } else { 0.0 };
@@ -1635,7 +1729,7 @@ pub fn multiplier_bootstrap(
         unadjusted_p_values.push(normal_two_sided_p(t_k));
 
         let denom = nf * j_k * se_k;
-        let scaled: Vec<f64> = if denom.abs() > 1e-15 {
+        let scaled: Vec<f64> = if denom.abs() > 0.0 && (1.0 / denom).is_finite() {
             psi_list[k].iter().map(|&v| v / denom).collect()
         } else {
             vec![0.0_f64; n]
@@ -1773,7 +1867,7 @@ impl DmlSensitivityElements {
     #[must_use]
     pub fn psi_max_bias(&self) -> Vec<f64> {
         let s = self.max_bias();
-        if s <= 1e-15 {
+        if s <= 0.0 || !s.is_finite() {
             return vec![0.0_f64; self.psi_sigma2.len()];
         }
         let inv_2s = 0.5 / s;
@@ -1830,7 +1924,7 @@ fn sensitivity_from_residuals_and_riesz(
     } else {
         0.0
     };
-    let (nu2, psi_nu2) = if nu2_orth > 1e-15 {
+    let (nu2, psi_nu2) = if nu2_orth > 0.0 && nu2_orth.is_finite() {
         (nu2_orth, nu2_el.into_iter().map(|v| v - nu2_orth).collect())
     } else {
         let rr2_mean = if n > 0 {
@@ -2064,12 +2158,7 @@ pub fn dml_sensitivity_bounds(
     }
 
     let nf = n as f64;
-    let j_mean = psi_a.iter().sum::<f64>() / nf;
-    if !j_mean.is_finite() || j_mean.abs() <= 1e-12 {
-        return Err(SoError::SingularMatrix(format!(
-            "dml_sensitivity_bounds: orthogonal score Jacobian E[psi_a] = {j_mean:.3e} is singular"
-        )));
-    }
+    let j_mean = validate_dml_jacobian_1d(psi_a, "dml_sensitivity_bounds")?;
 
     let if_theta: Vec<f64> = psi.iter().map(|&p| -p / j_mean).collect();
     let max_bias = elements.max_bias();
@@ -2141,9 +2230,9 @@ pub fn dml_sensitivity_bounds(
     // Exact closed-form Robustness Value RV: solve |rho| * (r / sqrt(1 - r)) * S = |theta - H0|.
     let delta = (theta - config.null_hypothesis).abs();
     let scale_s = rho_abs * max_bias;
-    let rv = if delta <= 1e-15 {
+    let rv = if delta <= 0.0 {
         0.0
-    } else if scale_s <= 1e-15 {
+    } else if scale_s <= 0.0 {
         1.0
     } else {
         let a = delta / scale_s;
@@ -2169,7 +2258,7 @@ pub fn dml_sensitivity_bounds(
     };
     let rva = if margin(0.0) <= 0.0 {
         0.0
-    } else if scale_s <= 1e-15 {
+    } else if scale_s <= 0.0 {
         1.0
     } else {
         let mut lo = 0.0_f64;
@@ -2530,15 +2619,8 @@ impl DmlApo {
         validate_vec_len("DmlApo::contrast apo_0 psi", apo_0.psi[0].len(), n)?;
         validate_vec_len("DmlApo::contrast apo_0 psi_a", apo_0.psi_a[0].len(), n)?;
 
-        let nf = n as f64;
-        let j1 = apo_1.psi_a[0].iter().sum::<f64>() / nf;
-        let j0 = apo_0.psi_a[0].iter().sum::<f64>() / nf;
-        if !j1.is_finite() || j1.abs() <= 1e-12 || !j0.is_finite() || j0.abs() <= 1e-12 {
-            return Err(SoError::SingularMatrix(
-                "DmlApo::contrast: singular orthogonal score Jacobian in input APO result"
-                    .to_owned(),
-            ));
-        }
+        let j1 = validate_dml_jacobian_1d(&apo_1.psi_a[0], "DmlApo::contrast apo_1")?;
+        let j0 = validate_dml_jacobian_1d(&apo_0.psi_a[0], "DmlApo::contrast apo_0")?;
 
         let delta = apo_1.estimate() - apo_0.estimate();
         let psi_a = vec![-1.0_f64; n];

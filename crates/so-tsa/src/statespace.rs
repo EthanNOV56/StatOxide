@@ -20,9 +20,9 @@ use so_optim::{
 };
 
 use crate::utils::{
-    HALF_LN_2PI, cholesky_with_jitter, info_criteria, invert_symmetric_safe, mat_add, mat_mul,
-    mat_mul_t, mat_sub, mat_t_mul, mat_t_vec_mul, mat_vec_mul, psd_sampling_factor, quad_aba_t,
-    serde_mat, serde_vec_mat, symmetrize, variance_slice,
+    HALF_LN_2PI, cholesky_with_jitter, exact_pow2_scale, info_criteria, invert_symmetric_safe,
+    mat_add, mat_mul, mat_mul_t, mat_sub, mat_t_mul, mat_t_vec_mul, mat_vec_mul,
+    psd_sampling_factor, quad_aba_t, serde_mat, serde_vec_mat, symmetrize, variance_slice,
 };
 
 /// Time-invariant or time-varying matrix parameter in a [`StateSpaceSpec`].
@@ -1016,8 +1016,9 @@ impl UcFit {
 pub struct UnobservedComponentsModel;
 
 impl UnobservedComponentsModel {
-    /// Build state-space specification for `UcConfig` given unconstrained optimization vector `theta`.
-    fn build_spec(config: &UcConfig, theta: &[f64]) -> StateSpaceSpec {
+    /// Build state-space specification for `UcConfig` given unconstrained optimization vector `theta`
+    /// and scale-relative approximate diffuse prior variance `diffuse_kappa`.
+    fn build_spec(config: &UcConfig, theta: &[f64], diffuse_kappa: f64) -> StateSpaceSpec {
         let has_slope = matches!(
             config.level,
             UcLevel::LocalLinearTrend | UcLevel::RandomWalkWithDrift
@@ -1120,7 +1121,7 @@ impl UnobservedComponentsModel {
             let mut p0 = Mat::<f64>::zeros(m, m);
             let non_cyc = m - 2;
             for i in 0..non_cyc {
-                p0[(i, i)] = 1e6;
+                p0[(i, i)] = diffuse_kappa;
             }
             let cyc_var = s2_cyc / (1.0 - rho * rho).max(1e-6);
             p0[(non_cyc, non_cyc)] = cyc_var;
@@ -1130,7 +1131,9 @@ impl UnobservedComponentsModel {
                 cov: p0,
             }
         } else {
-            StateInit::Diffuse { kappa: 1e6 }
+            StateInit::Diffuse {
+                kappa: diffuse_kappa,
+            }
         };
 
         StateSpaceSpec::time_invariant(z, t_mat, r_mat, q_mat, h_mat, init)
@@ -1167,37 +1170,61 @@ impl UnobservedComponentsModel {
             });
         }
 
-        let var_y = variance_slice(&valid, 1).max(1e-6);
+        let raw_sd = variance_slice(&valid, 1).sqrt();
+        let raw_max_abs = valid.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        let scale_y = if raw_sd.is_finite() && raw_sd > 0.0 {
+            exact_pow2_scale(raw_sd)
+        } else if raw_max_abs.is_finite() && raw_max_abs > 0.0 {
+            exact_pow2_scale(raw_max_abs)
+        } else {
+            1.0
+        };
+        let scale_y2 = scale_y * scale_y;
+        let inv_scale_y = 1.0 / scale_y;
+
+        let valid_scaled: Vec<f64> = valid.iter().map(|&v| v * inv_scale_y).collect();
+        let var_y = variance_slice(&valid_scaled, 1).max(1e-6);
+        let log_var_y = var_y.ln();
+        let diffuse_kappa = 1e6 * var_y;
+        let var_bound = (Some(log_var_y - 25.0), Some(log_var_y + 20.0));
         let log_v = (0.3 * var_y).ln();
         let mut x0 = vec![log_v, log_v];
-        let mut bounds_vec = vec![(Some(-25.0), Some(20.0)); 2];
+        let mut bounds_vec = vec![var_bound; 2];
 
         if config.level == UcLevel::LocalLinearTrend {
             x0.push((0.05 * var_y).ln());
-            bounds_vec.push((Some(-25.0), Some(20.0)));
+            bounds_vec.push(var_bound);
         }
         if config.seasonal.is_some() {
             x0.push((0.05 * var_y).ln());
-            bounds_vec.push((Some(-25.0), Some(20.0)));
+            bounds_vec.push(var_bound);
         }
         if config.cycle {
             x0.push((0.1 * var_y).ln());
             x0.push(1.0); // rho ~ 0.73
             x0.push(-1.0); // freq ~ 0.85
-            bounds_vec.push((Some(-25.0), Some(20.0)));
+            bounds_vec.push(var_bound);
             bounds_vec.push((Some(-6.0), Some(6.0)));
             bounds_vec.push((Some(-6.0), Some(6.0)));
         }
 
-        let y_mat = Mat::from_fn(y.len(), 1, |i, _| y[i]);
+        let y_mat = Mat::from_fn(y.len(), 1, |i, _| {
+            if y[i].is_nan() {
+                f64::NAN
+            } else {
+                y[i] * inv_scale_y
+            }
+        });
 
         struct UcObj<'a> {
             y_mat: MatRef<'a, f64>,
             config: &'a UcConfig,
+            diffuse_kappa: f64,
         }
         impl ScalarObjective for UcObj<'_> {
             fn value(&self, x: &[f64]) -> SoResult<f64> {
-                let spec = UnobservedComponentsModel::build_spec(self.config, x);
+                let spec =
+                    UnobservedComponentsModel::build_spec(self.config, x, self.diffuse_kappa);
                 match kalman_filter(self.y_mat, &spec) {
                     Ok(res) if res.log_likelihood.is_finite() => Ok(-res.log_likelihood),
                     _ => Ok(1e30),
@@ -1208,6 +1235,7 @@ impl UnobservedComponentsModel {
         let obj = UcObj {
             y_mat: y_mat.as_ref(),
             config,
+            diffuse_kappa,
         };
         let fd = FiniteDiffObjective::new(&obj);
         let bounds = Bounds::new(bounds_vec)?;
@@ -1235,7 +1263,7 @@ impl UnobservedComponentsModel {
             }
         }
 
-        let spec = Self::build_spec(config, &theta);
+        let mut spec = Self::build_spec(config, &theta, diffuse_kappa);
         let smooth = kalman_smoother(y_mat.as_ref(), &spec)?;
         let t_len = y.len();
 
@@ -1245,10 +1273,14 @@ impl UnobservedComponentsModel {
         );
         let seas_dim = config.seasonal.map_or(0, |s| s - 1);
 
-        let level: Vec<f64> = (0..t_len).map(|t| smooth.smoothed_states[t][0]).collect();
+        let level: Vec<f64> = (0..t_len)
+            .map(|t| smooth.smoothed_states[t][0] * scale_y)
+            .collect();
         let mut offset = 1usize;
         let trend = if has_slope {
-            let v: Vec<f64> = (0..t_len).map(|t| smooth.smoothed_states[t][1]).collect();
+            let v: Vec<f64> = (0..t_len)
+                .map(|t| smooth.smoothed_states[t][1] * scale_y)
+                .collect();
             offset += 1;
             Some(v)
         } else {
@@ -1259,7 +1291,7 @@ impl UnobservedComponentsModel {
             offset += seas_dim;
             Some(
                 (0..t_len)
-                    .map(|t| smooth.smoothed_states[t][s_idx])
+                    .map(|t| smooth.smoothed_states[t][s_idx] * scale_y)
                     .collect(),
             )
         } else {
@@ -1269,37 +1301,37 @@ impl UnobservedComponentsModel {
             let c_idx = offset;
             Some(
                 (0..t_len)
-                    .map(|t| smooth.smoothed_states[t][c_idx])
+                    .map(|t| smooth.smoothed_states[t][c_idx] * scale_y)
                     .collect(),
             )
         } else {
             None
         };
         let irregular: Vec<f64> = (0..t_len)
-            .map(|t| smooth.smoothed_obs_disturbances[t][0])
+            .map(|t| smooth.smoothed_obs_disturbances[t][0] * scale_y)
             .collect();
 
         let mut p_idx = 0usize;
-        let sigma2_irregular = theta[p_idx].exp();
+        let sigma2_irregular = theta[p_idx].exp() * scale_y2;
         p_idx += 1;
-        let sigma2_level = theta[p_idx].exp();
+        let sigma2_level = theta[p_idx].exp() * scale_y2;
         p_idx += 1;
         let sigma2_trend = if config.level == UcLevel::LocalLinearTrend {
-            let v = theta[p_idx].exp();
+            let v = theta[p_idx].exp() * scale_y2;
             p_idx += 1;
             Some(v)
         } else {
             None
         };
         let sigma2_seasonal = if seas_dim > 0 {
-            let v = theta[p_idx].exp();
+            let v = theta[p_idx].exp() * scale_y2;
             p_idx += 1;
             Some(v)
         } else {
             None
         };
         let (sigma2_cycle, cycle_params) = if config.cycle {
-            let v = theta[p_idx].exp();
+            let v = theta[p_idx].exp() * scale_y2;
             let rho = 0.05 + 0.93 * so_special::expit(theta[p_idx + 1]);
             let freq = 0.05 + (PI - 0.1) * so_special::expit(theta[p_idx + 2]);
             (Some(v), Some((rho, freq)))
@@ -1307,8 +1339,66 @@ impl UnobservedComponentsModel {
             (None, None)
         };
 
-        let ll = smooth.filter.log_likelihood;
-        let (aic, _, bic) = info_criteria(ll, theta.len(), smooth.filter.n_obs_valid);
+        // Unscale state-space spec and forward Kalman filter back to original y units.
+        let scale_mat = |m: &mut Mat<f64>, factor: f64| {
+            for j in 0..m.ncols() {
+                for i in 0..m.nrows() {
+                    m[(i, j)] *= factor;
+                }
+            }
+        };
+        if let TimeMatrix::Constant { ref mut mat } = spec.q {
+            scale_mat(mat, scale_y2);
+        }
+        if let TimeMatrix::Constant { ref mut mat } = spec.h {
+            scale_mat(mat, scale_y2);
+        }
+        match &mut spec.init {
+            StateInit::Diffuse { kappa } => *kappa *= scale_y2,
+            StateInit::Known { mean, cov } => {
+                for v in mean.iter_mut() {
+                    *v *= scale_y;
+                }
+                scale_mat(cov, scale_y2);
+            }
+            StateInit::Stationary => {}
+        }
+
+        let ll = smooth.filter.log_likelihood - (smooth.filter.n_obs_valid as f64) * scale_y.ln();
+        let mut filter = smooth.filter;
+        filter.log_likelihood = ll;
+        for st in &mut filter.predicted_states {
+            for v in st.iter_mut() {
+                *v *= scale_y;
+            }
+        }
+        for st in &mut filter.filtered_states {
+            for v in st.iter_mut() {
+                *v *= scale_y;
+            }
+        }
+        for v in &mut filter.next_state {
+            *v *= scale_y;
+        }
+        for inn in &mut filter.innovations {
+            for v in inn.iter_mut() {
+                if !v.is_nan() {
+                    *v *= scale_y;
+                }
+            }
+        }
+        for cov in &mut filter.predicted_covs {
+            scale_mat(cov, scale_y2);
+        }
+        for cov in &mut filter.filtered_covs {
+            scale_mat(cov, scale_y2);
+        }
+        scale_mat(&mut filter.next_cov, scale_y2);
+        for cov in &mut filter.innovation_covs {
+            scale_mat(cov, scale_y2);
+        }
+
+        let (aic, _, bic) = info_criteria(ll, theta.len(), filter.n_obs_valid);
 
         Ok(UcFit {
             level,
@@ -1326,7 +1416,7 @@ impl UnobservedComponentsModel {
             aic,
             bic,
             spec,
-            filter: smooth.filter,
+            filter,
         })
     }
 }
@@ -1486,9 +1576,11 @@ impl DynamicFactorModel {
             });
         }
 
-        // Compute per-column means on non-missing entries and build mean-imputed centered matrix for PCA warm start.
+        // Compute per-column means and exact power-of-two column scales on non-missing entries.
         let mut means = vec![0.0_f64; n_series];
-        for (j, mean_slot) in means.iter_mut().enumerate() {
+        let mut col_scales = vec![1.0_f64; n_series];
+        let mut col_valid_counts = vec![0usize; n_series];
+        for j in 0..n_series {
             let mut sum = 0.0_f64;
             let mut cnt = 0usize;
             for i in 0..t_len {
@@ -1505,12 +1597,37 @@ impl DynamicFactorModel {
                     actual: cnt,
                 });
             }
-            *mean_slot = sum / (cnt as f64);
+            let mj = sum / (cnt as f64);
+            means[j] = mj;
+            col_valid_counts[j] = cnt;
+
+            let mut ss = 0.0_f64;
+            let mut max_abs = 0.0_f64;
+            for i in 0..t_len {
+                let v = y_mat[(i, j)];
+                if !v.is_nan() {
+                    let d = v - mj;
+                    ss += d * d;
+                    max_abs = max_abs.max(d.abs());
+                }
+            }
+            let sd_j = (ss / ((cnt - 1) as f64)).sqrt();
+            col_scales[j] = if sd_j.is_finite() && sd_j > 0.0 {
+                exact_pow2_scale(sd_j)
+            } else if max_abs.is_finite() && max_abs > 0.0 {
+                exact_pow2_scale(max_abs)
+            } else {
+                1.0
+            };
         }
 
         let y_centered = Mat::from_fn(t_len, n_series, |i, j| {
             let v = y_mat[(i, j)];
-            if v.is_nan() { f64::NAN } else { v - means[j] }
+            if v.is_nan() {
+                f64::NAN
+            } else {
+                (v - means[j]) / col_scales[j]
+            }
         });
         let y_imputed = Mat::from_fn(t_len, n_series, |i, j| {
             let v = y_centered[(i, j)];
@@ -1676,7 +1793,7 @@ impl DynamicFactorModel {
             factor_cov = q_new;
         }
 
-        let spec = Self::assemble_spec(
+        let mut spec = Self::assemble_spec(
             loadings.as_ref(),
             &factor_ar,
             factor_cov.as_ref(),
@@ -1684,9 +1801,52 @@ impl DynamicFactorModel {
         );
         let smooth = kalman_smoother(y_centered.as_ref(), &spec)?;
         let smoothed_factors = Mat::from_fn(t_len, k, |t, c| smooth.smoothed_states[t][c]);
-        let ll = smooth.filter.log_likelihood;
+
+        // Unscale loadings, idiosyncratic noise variances, state-space spec, and filter back to original units.
+        for (i, &si) in col_scales.iter().enumerate() {
+            for c in 0..k {
+                loadings[(i, c)] *= si;
+            }
+            obs_noise_var[i] *= si * si;
+        }
+        if let TimeMatrix::Constant { ref mut mat } = spec.z {
+            for (i, &si) in col_scales.iter().enumerate() {
+                for c in 0..mat.ncols() {
+                    mat[(i, c)] *= si;
+                }
+            }
+        }
+        if let TimeMatrix::Constant { ref mut mat } = spec.h {
+            for (i, &si) in col_scales.iter().enumerate() {
+                mat[(i, i)] *= si * si;
+            }
+        }
+
+        let log_jac: f64 = col_valid_counts
+            .iter()
+            .zip(col_scales.iter())
+            .map(|(&cnt, &si)| (cnt as f64) * si.ln())
+            .sum();
+        let ll = smooth.filter.log_likelihood - log_jac;
+        let mut filter = smooth.filter;
+        filter.log_likelihood = ll;
+        for inn in &mut filter.innovations {
+            for (i, &si) in col_scales.iter().enumerate() {
+                if !inn[i].is_nan() {
+                    inn[i] *= si;
+                }
+            }
+        }
+        for cov in &mut filter.innovation_covs {
+            for i in 0..n_series {
+                for j in 0..n_series {
+                    cov[(i, j)] *= col_scales[i] * col_scales[j];
+                }
+            }
+        }
+
         let n_params = n_series * k + n_series + k * k * p + k * (k + 1) / 2;
-        let (aic, _, bic) = info_criteria(ll, n_params, smooth.filter.n_obs_valid);
+        let (aic, _, bic) = info_criteria(ll, n_params, filter.n_obs_valid);
 
         Ok(DfmFit {
             loadings,
@@ -1701,7 +1861,7 @@ impl DynamicFactorModel {
             iterations: iters,
             converged,
             spec,
-            filter: smooth.filter,
+            filter,
         })
     }
 }

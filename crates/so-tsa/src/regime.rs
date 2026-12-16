@@ -8,7 +8,9 @@ use so_linalg::{ColPivQrSolver, LuSolver, Mat, MatRef, col_ref_from_slice, valid
 use so_optim::{FiniteDiffObjective, LbfgsConfig, OptimConfig, ScalarObjective, minimize_lbfgs};
 use so_special::logsumexp;
 
-use crate::utils::{HALF_LN_2PI, info_criteria, serde_mat, validate_series, variance_slice};
+use crate::utils::{
+    HALF_LN_2PI, exact_pow2_scale, info_criteria, serde_mat, validate_series, variance_slice,
+};
 
 /// Configuration for [`MarkovSwitchingModel::fit`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -312,15 +314,43 @@ impl MarkovSwitchingModel {
             });
         }
 
-        let y_eff: Vec<f64> = y[ar_order..].to_vec();
+        let y_eff_raw: &[f64] = &y[ar_order..];
+        let raw_sd = variance_slice(y_eff_raw, 1).sqrt();
+        let raw_max_abs = y_eff_raw.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        let scale_y = if raw_sd.is_finite() && raw_sd > 0.0 {
+            exact_pow2_scale(raw_sd)
+        } else if raw_max_abs.is_finite() && raw_max_abs > 0.0 {
+            exact_pow2_scale(raw_max_abs)
+        } else {
+            1.0
+        };
+        let inv_scale_y = 1.0 / scale_y;
+        let x_scales: Vec<f64> = if let Some(x) = x_opt {
+            (0..k_x)
+                .map(|j| {
+                    let mut ss = 0.0_f64;
+                    for r in ar_order..t_total {
+                        let v = x[(r, j)];
+                        ss += v * v;
+                    }
+                    let rms = (ss / (n_obs as f64)).sqrt();
+                    exact_pow2_scale(rms)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let y_eff: Vec<f64> = y_eff_raw.iter().map(|&v| v * inv_scale_y).collect();
         let w = Mat::from_fn(n_obs, m, |row, col| {
             let t_orig = ar_order + row;
             if col == 0 {
                 1.0
             } else if col <= ar_order {
-                y[t_orig - col]
+                y[t_orig - col] * inv_scale_y
             } else {
-                x_opt.map_or(0.0, |x| x[(t_orig, col - 1 - ar_order)])
+                let xj = col - 1 - ar_order;
+                x_opt.map_or(0.0, |x| x[(t_orig, xj)] / x_scales[xj])
             }
         });
 
@@ -593,6 +623,19 @@ impl MarkovSwitchingModel {
             &vars_ord,
             trans_ord.as_ref(),
         )?;
+
+        // Unscale regime intercepts, exogenous slopes, variances, and log-likelihood back to original y units.
+        let mut coefs_nat = coefs_ord;
+        for cj in &mut coefs_nat {
+            cj[0] *= scale_y;
+            for (xj, &sx) in x_scales.iter().enumerate() {
+                cj[1 + ar_order + xj] *= scale_y / sx;
+            }
+        }
+        let scale_y2 = scale_y * scale_y;
+        let vars_nat: Vec<f64> = vars_ord.iter().map(|&v| v * scale_y2).collect();
+        let log_likelihood = final_pass.log_lik - (n_obs as f64) * scale_y.ln();
+
         let expected_durations: Vec<f64> = (0..k_regimes)
             .map(|j| 1.0 / (1.0 - trans_ord[(j, j)]).max(1e-12))
             .collect();
@@ -600,21 +643,21 @@ impl MarkovSwitchingModel {
         let n_params = k_regimes * m
             + if switching_variance { k_regimes } else { 1 }
             + k_regimes * (k_regimes - 1);
-        let (aic, _, bic) = info_criteria(final_pass.log_lik, n_params, n_obs);
+        let (aic, _, bic) = info_criteria(log_likelihood, n_params, n_obs);
 
         Ok(MarkovSwitchingFit {
             k_regimes,
             ar_order,
             switching_variance,
             n_obs,
-            regime_coefs: coefs_ord,
-            regime_variances: vars_ord,
+            regime_coefs: coefs_nat,
+            regime_variances: vars_nat,
             transition_matrix: trans_ord,
             ergodic_probs: final_pass.ergodic,
             expected_durations,
             filtered_probs: final_pass.filtered,
             smoothed_probs: final_pass.smoothed,
-            log_likelihood: final_pass.log_lik,
+            log_likelihood,
             aic,
             bic,
             em_iterations: em_iters,

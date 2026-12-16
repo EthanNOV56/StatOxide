@@ -57,16 +57,18 @@ fn finalize_refutation(
         0.0
     };
 
-    let p_value = if std_error > 1e-12 {
+    let scale_ref = original_estimate
+        .abs()
+        .max(refuted_estimate.abs())
+        .max(null_target.abs());
+    let se_tol = 64.0 * f64::EPSILON * scale_ref;
+    let p_value = if std_error > se_tol && std_error > 0.0 {
         let z = (null_target - refuted_estimate) / std_error;
         normal_two_sided_p(z)
+    } else if (null_target - refuted_estimate).abs() <= se_tol {
+        1.0
     } else {
-        let tol = 1e-6 * original_estimate.abs().max(1.0);
-        if (null_target - refuted_estimate).abs() <= tol {
-            1.0
-        } else {
-            0.0
-        }
+        0.0
     };
 
     RefutationResult {
@@ -324,10 +326,18 @@ where
     let n = validate_refuter_inputs("dummy_outcome_refuter", y, treat, x, n_sims, alpha)?;
     let original = estimator(y, treat, x)?;
     let y_mean = mean_slice(y);
-    let y_sd = if n >= 2 {
+    let y_rms = (y.iter().map(|&v| v * v).sum::<f64>() / (n as f64)).sqrt();
+    let y_sd_raw = if n >= 2 {
         (y.iter().map(|&v| (v - y_mean).powi(2)).sum::<f64>() / ((n - 1) as f64))
-            .max(1e-12)
+            .max(0.0)
             .sqrt()
+    } else {
+        0.0
+    };
+    let y_sd = if y_sd_raw.is_finite() && y_sd_raw > 0.0 {
+        y_sd_raw
+    } else if y_rms.is_finite() && y_rms > 0.0 {
+        y_rms
     } else {
         1.0
     };

@@ -19,8 +19,8 @@ use crate::decomp::{DecomposeKind, StlConfig, classical_decompose, stl_decompose
 use crate::statespace::{StateInit, StateSpaceSpec, TimeVector};
 use crate::tests_ts::{KpssTrend, kpss_test, pacf};
 use crate::utils::{
-    HALF_LN_2PI, info_criteria, invert_symmetric_safe, mean_slice, quad_aba_t, serde_mat,
-    validate_series, variance_slice,
+    HALF_LN_2PI, exact_pow2_scale, info_criteria, invert_symmetric_safe, mean_slice, quad_aba_t,
+    serde_mat, validate_series, variance_slice,
 };
 
 /// Non-seasonal ARIMA order $(p, d, q)$.
@@ -647,16 +647,32 @@ impl ArimaModel {
             });
         }
 
-        let w = difference_series(y, order.d, sd, s_per);
-        let n_obs = w.len();
+        let w_raw = difference_series(y, order.d, sd, s_per);
+        let n_obs = w_raw.len();
 
+        let raw_sd_w = variance_slice(&w_raw, 1).sqrt();
+        let raw_max_w = w_raw.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        let scale_w = if raw_sd_w.is_finite() && raw_sd_w > 0.0 {
+            exact_pow2_scale(raw_sd_w)
+        } else if raw_max_w.is_finite() && raw_max_w > 0.0 {
+            exact_pow2_scale(raw_max_w)
+        } else {
+            1.0
+        };
+        let inv_scale_w = 1.0 / scale_w;
+        let w: Vec<f64> = w_raw.iter().map(|&v| v * inv_scale_w).collect();
+
+        let mut exog_scales = vec![1.0_f64; k_exog];
         let exog_diff: Option<Mat<f64>> = exog.map(|x| {
             let mut cols = Vec::with_capacity(k_exog);
-            for j in 0..k_exog {
+            for (j, s_slot) in exog_scales.iter_mut().enumerate() {
                 let col_vec: Vec<f64> = (0..n_orig).map(|i| x[(i, j)]).collect();
-                cols.push(difference_series(&col_vec, order.d, sd, s_per));
+                let diff_col = difference_series(&col_vec, order.d, sd, s_per);
+                let rms = (diff_col.iter().map(|&v| v * v).sum::<f64>() / (n_obs as f64)).sqrt();
+                *s_slot = exact_pow2_scale(rms);
+                cols.push(diff_col);
             }
-            Mat::from_fn(n_obs, k_exog, |row, col| cols[col][row])
+            Mat::from_fn(n_obs, k_exog, |row, col| cols[col][row] / exog_scales[col])
         });
 
         let has_constant = config.include_constant.unwrap_or(order.d + sd == 0);
@@ -891,38 +907,46 @@ impl ArimaModel {
         let z_hat = compute_z(constant, &exog_coefs);
         let eval = arma_kalman_eval(&z_hat, &phi_tot, &theta_tot, None)?;
 
-        // Assemble natural parameter vector & names.
+        // Assemble scaled parameter vector, names, and exact unscaling multipliers.
         let mut param_names = Vec::new();
-        let mut params = Vec::new();
+        let mut params_scaled = Vec::new();
+        let mut param_scales = Vec::new();
         if let Some(c_val) = constant {
             param_names.push("const".to_owned());
-            params.push(c_val);
+            params_scaled.push(c_val);
+            param_scales.push(scale_w);
         }
         for (j, &b) in exog_coefs.iter().enumerate() {
             param_names.push(format!("x{}", j + 1));
-            params.push(b);
+            params_scaled.push(b);
+            param_scales.push(scale_w / exog_scales[j]);
         }
         for (i, &v) in ar_coefs.iter().enumerate() {
             param_names.push(format!("ar.L{}", i + 1));
-            params.push(v);
+            params_scaled.push(v);
+            param_scales.push(1.0);
         }
         for (i, &v) in ma_coefs.iter().enumerate() {
             param_names.push(format!("ma.L{}", i + 1));
-            params.push(v);
+            params_scaled.push(v);
+            param_scales.push(1.0);
         }
         for (i, &v) in sar_coefs.iter().enumerate() {
             param_names.push(format!("ar.S.L{}", (i + 1) * s_per));
-            params.push(v);
+            params_scaled.push(v);
+            param_scales.push(1.0);
         }
         for (i, &v) in sma_coefs.iter().enumerate() {
             param_names.push(format!("ma.S.L{}", (i + 1) * s_per));
-            params.push(v);
+            params_scaled.push(v);
+            param_scales.push(1.0);
         }
         param_names.push("sigma2".to_owned());
-        params.push(eval.sigma2);
+        params_scaled.push(eval.sigma2);
+        param_scales.push(scale_w * scale_w);
 
-        let n_params = params.len();
-        let vcov = if config.compute_se {
+        let n_params = params_scaled.len();
+        let vcov_scaled = if config.compute_se {
             struct FullNll<'a> {
                 w: &'a [f64],
                 exog_diff: Option<MatRef<'a, f64>>,
@@ -988,7 +1012,7 @@ impl ArimaModel {
                 s_per,
             };
             let fd_h = FiniteDiffObjective::new(&nll);
-            if let Ok(hess) = fd_h.hessian(&params) {
+            if let Ok(hess) = fd_h.hessian(&params_scaled) {
                 invert_symmetric_safe(hess.as_ref())
                     .unwrap_or_else(|_| Mat::<f64>::zeros(n_params, n_params))
             } else {
@@ -998,13 +1022,35 @@ impl ArimaModel {
             Mat::<f64>::zeros(n_params, n_params)
         };
 
+        let params: Vec<f64> = params_scaled
+            .iter()
+            .zip(param_scales.iter())
+            .map(|(&v, &s)| v * s)
+            .collect();
+        let vcov = Mat::from_fn(n_params, n_params, |i, j| {
+            vcov_scaled[(i, j)] * param_scales[i] * param_scales[j]
+        });
+        let constant_nat = constant.map(|c| c * scale_w);
+        let exog_coefs_nat: Vec<f64> = exog_coefs
+            .iter()
+            .zip(exog_scales.iter())
+            .map(|(&b, &sx)| b * scale_w / sx)
+            .collect();
+        let sigma2_nat = eval.sigma2 * scale_w * scale_w;
+        let residuals_nat: Vec<f64> = eval.residuals.iter().map(|&r| r * scale_w).collect();
+        let log_likelihood = eval.log_lik - (n_obs as f64) * scale_w.ln();
+
         let mut std_errors = Vec::with_capacity(n_params);
         let mut z_values = Vec::with_capacity(n_params);
         let mut p_values = Vec::with_capacity(n_params);
         for (i, &val) in params.iter().enumerate() {
             let se = vcov[(i, i)].max(0.0).sqrt();
-            let zv = if se > 1e-15 { val / se } else { 0.0 };
-            let pv = if se > 1e-15 {
+            let zv = if se > 0.0 && (val / se).is_finite() {
+                val / se
+            } else {
+                0.0
+            };
+            let pv = if se > 0.0 && (val / se).is_finite() {
                 2.0 * norm_sf(zv.abs())
             } else {
                 1.0
@@ -1019,14 +1065,14 @@ impl ArimaModel {
         for (t, &yt) in y.iter().enumerate() {
             let mut xb = 0.0;
             if let Some(xm) = exog {
-                for (j, &bj) in exog_coefs.iter().enumerate() {
+                for (j, &bj) in exog_coefs_nat.iter().enumerate() {
                     xb += xm[(t, j)] * bj;
                 }
             }
             u_history.push(yt - xb);
         }
 
-        let (aic, aicc, bic) = info_criteria(eval.log_lik, n_params, n_obs);
+        let (aic, aicc, bic) = info_criteria(log_likelihood, n_params, n_obs);
 
         Ok(ArimaFit {
             order,
@@ -1037,28 +1083,32 @@ impl ArimaModel {
                 period: s_per,
             },
             has_constant,
-            constant,
-            exog_coefs,
+            constant: constant_nat,
+            exog_coefs: exog_coefs_nat,
             ar_coefs,
             ma_coefs,
             sar_coefs,
             sma_coefs,
-            sigma2: eval.sigma2,
+            sigma2: sigma2_nat,
             param_names,
             params,
             std_errors,
             z_values,
             p_values,
             vcov,
-            log_likelihood: eval.log_lik,
+            log_likelihood,
             aic,
             aicc,
             bic,
             n_obs,
-            residuals: eval.residuals,
+            residuals: residuals_nat,
             standardized_residuals: eval.std_residuals,
             converged,
-            terminal_state: eval.terminal_state,
+            terminal_state: eval
+                .terminal_state
+                .into_iter()
+                .map(|v| v * scale_w)
+                .collect(),
             u_history,
         })
     }
@@ -1863,7 +1913,7 @@ fn eval_ets(y: &[f64], spec: EtsSpec, params: &[f64]) -> Option<EtsEvalOut> {
     }
 
     let nf = n as f64;
-    let s2 = (sse.sum() / nf).max(1e-15);
+    let s2 = (sse.sum() / nf).max(1e-300);
     let mut nll = nf * HALF_LN_2PI + 0.5 * nf * (1.0 + s2.ln());
     if spec.error == EtsError::Multiplicative {
         nll += sum_log_mu.sum();
@@ -1932,33 +1982,40 @@ impl EtsModel {
         let has_trend = spec.trend != EtsTrend::None;
         let is_damped = spec.trend == EtsTrend::AdditiveDamped;
 
+        // Exact power-of-two series equilibration for scale-invariant ETS optimization.
+        let rms_y = (y.iter().map(|&v| v * v).sum::<f64>() / (y.len() as f64)).sqrt();
+        let scale_y = exact_pow2_scale(rms_y);
+        let inv_scale_y = 1.0 / scale_y;
+        let y_scaled: Vec<f64> = y.iter().map(|&v| v * inv_scale_y).collect();
+        let y_opt: &[f64] = &y_scaled;
+
         // Heuristic initialization of (l0, b0, s0..s_{m-2}).
         let (l0_init, b0_init, s0_init) = if has_seas {
             let dec_kind = match spec.seasonal {
                 EtsSeasonal::Multiplicative => DecomposeKind::Multiplicative,
                 _ => DecomposeKind::Additive,
             };
-            let s_vec = if let Ok(dec) = classical_decompose(y, m, dec_kind) {
+            let s_vec = if let Ok(dec) = classical_decompose(y_opt, m, dec_kind) {
                 dec.seasonal[..m].to_vec()
             } else if dec_kind == DecomposeKind::Multiplicative {
                 vec![1.0; m]
             } else {
                 vec![0.0; m]
             };
-            let first_mean = mean_slice(&y[..m]);
-            let second_mean = mean_slice(&y[m..(2 * m)]);
+            let first_mean = mean_slice(&y_opt[..m]);
+            let second_mean = mean_slice(&y_opt[m..(2 * m)]);
             let b0 = (second_mean - first_mean) / (m as f64);
             (first_mean, b0, s_vec)
         } else {
-            let k_init = y.len().min(10);
+            let k_init = y_opt.len().min(10);
             let x_lin = Mat::from_fn(
                 k_init,
                 2,
                 |i, col| if col == 0 { 1.0 } else { (i + 1) as f64 },
             );
-            match OlsModel::fit(x_lin.as_ref(), &y[..k_init], None) {
+            match OlsModel::fit(x_lin.as_ref(), &y_opt[..k_init], None) {
                 Ok(fit) => (fit.coefficients[0], fit.coefficients[1], Vec::new()),
-                Err(_) => (y[0], 0.0, Vec::new()),
+                Err(_) => (y_opt[0], 0.0, Vec::new()),
             }
         };
 
@@ -2020,7 +2077,7 @@ impl EtsModel {
             }
         }
 
-        let obj = EtsObj { y, spec };
+        let obj = EtsObj { y: y_opt, spec };
         let fd = FiniteDiffObjective::new(&obj);
         let bounds = Bounds::new(bounds_vec)?;
         let lbfgs_cfg = LbfgsConfig {
@@ -2065,13 +2122,14 @@ impl EtsModel {
                 idx_low += 1;
             }
             if !has_seas {
-                let x_full = Mat::from_fn(
-                    y.len(),
-                    2,
-                    |i, col| if col == 0 { 1.0 } else { (i + 1) as f64 },
-                );
+                let x_full =
+                    Mat::from_fn(
+                        y_opt.len(),
+                        2,
+                        |i, col| if col == 0 { 1.0 } else { (i + 1) as f64 },
+                    );
                 if has_trend {
-                    if let Ok(fit) = OlsModel::fit(x_full.as_ref(), y, None) {
+                    if let Ok(fit) = OlsModel::fit(x_full.as_ref(), y_opt, None) {
                         let l_full = if spec.error == EtsError::Multiplicative {
                             fit.coefficients[0].max(1e-4)
                         } else {
@@ -2081,7 +2139,7 @@ impl EtsModel {
                         s_low[idx_low + 1] = fit.coefficients[1];
                     }
                 } else {
-                    let m_full = mean_slice(y);
+                    let m_full = mean_slice(y_opt);
                     s_low[idx_low] = if spec.error == EtsError::Multiplicative {
                         m_full.max(1e-4)
                     } else {
@@ -2104,10 +2162,10 @@ impl EtsModel {
         }
 
         let mut best_pair: Option<(Vec<f64>, EtsEvalOut)> =
-            eval_ets(y, spec, &x0).map(|ev| (x0.clone(), ev));
+            eval_ets(y_opt, spec, &x0).map(|ev| (x0.clone(), ev));
         for start in &starts {
             if let Ok(opt) = minimize_lbfgs_b(&fd, start, &bounds, &lbfgs_cfg)
-                && let Some(ev) = eval_ets(y, spec, &opt.x)
+                && let Some(ev) = eval_ets(y_opt, spec, &opt.x)
             {
                 let replace = match &best_pair {
                     Some((_, cur)) => ev.nll < cur.nll,
@@ -2148,10 +2206,10 @@ impl EtsModel {
         } else {
             None
         };
-        let init_level = p_vec[pos];
+        let init_level = p_vec[pos] * scale_y;
         pos += 1;
         let init_trend = if has_trend {
-            let v = p_vec[pos];
+            let v = p_vec[pos] * scale_y;
             pos += 1;
             Some(v)
         } else {
@@ -2160,7 +2218,12 @@ impl EtsModel {
         let init_seasonal = if has_seas {
             let mut s = p_vec[pos..(pos + m - 1)].to_vec();
             match spec.seasonal {
-                EtsSeasonal::Additive => s.push(-s.iter().sum::<f64>()),
+                EtsSeasonal::Additive => {
+                    s.push(-s.iter().sum::<f64>());
+                    for v in &mut s {
+                        *v *= scale_y;
+                    }
+                }
                 EtsSeasonal::Multiplicative => s.push((m as f64) - s.iter().sum::<f64>()),
                 EtsSeasonal::None => {}
             }
@@ -2169,7 +2232,23 @@ impl EtsModel {
             None
         };
 
-        let ll = -best.nll;
+        let sigma2 = match spec.error {
+            EtsError::Additive => best.sigma2 * scale_y * scale_y,
+            EtsError::Multiplicative => best.sigma2,
+        };
+        let fitted: Vec<f64> = best.fitted.iter().map(|&v| v * scale_y).collect();
+        let residuals: Vec<f64> = match spec.error {
+            EtsError::Additive => best.residuals.iter().map(|&v| v * scale_y).collect(),
+            EtsError::Multiplicative => best.residuals,
+        };
+        let final_level = best.final_level * scale_y;
+        let final_trend = best.final_trend * scale_y;
+        let final_seasonal = match spec.seasonal {
+            EtsSeasonal::Additive => best.final_seasonal.iter().map(|&v| v * scale_y).collect(),
+            EtsSeasonal::Multiplicative | EtsSeasonal::None => best.final_seasonal,
+        };
+
+        let ll = -best.nll - (y.len() as f64) * scale_y.ln();
         let k_params = p_vec.len() + 1;
         let (aic, aicc, bic) = info_criteria(ll, k_params, y.len());
 
@@ -2179,15 +2258,15 @@ impl EtsModel {
             beta,
             gamma,
             phi,
-            sigma2: best.sigma2,
+            sigma2,
             init_level,
             init_trend,
             init_seasonal,
-            fitted: best.fitted,
-            residuals: best.residuals,
-            final_level: best.final_level,
-            final_trend: best.final_trend,
-            final_seasonal: best.final_seasonal,
+            fitted,
+            residuals,
+            final_level,
+            final_trend,
+            final_seasonal,
             log_likelihood: ll,
             aic,
             aicc,

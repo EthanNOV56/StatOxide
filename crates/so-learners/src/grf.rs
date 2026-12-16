@@ -190,6 +190,7 @@ enum GrfSplitMode<'a> {
 
 struct PseudoOutcomeStats {
     rho: Vec<f64>,
+    rho_sq: f64,
     aux_dw: Option<Vec<f64>>,
     aux_dz: Option<Vec<f64>>,
 }
@@ -200,11 +201,32 @@ struct BuiltGrfTree {
     importances: Vec<f64>,
 }
 
+fn indexed_centered_ss(values: &[f64], indices: &[usize]) -> f64 {
+    if indices.len() <= 1 {
+        return 0.0;
+    }
+    let first = values[indices[0]];
+    if indices.iter().all(|&i| values[i] == first) {
+        return 0.0;
+    }
+    let mean = indices.iter().map(|&i| values[i]).sum::<f64>() / (indices.len() as f64);
+    indices
+        .iter()
+        .map(|&i| {
+            let d = values[i] - mean;
+            d * d
+        })
+        .sum()
+}
+
 struct GrfTreeBuilder<'a> {
     x: &'a ColumnMajorFeatures,
     mode: &'a GrfSplitMode<'a>,
     config: &'a GrfConfig,
     mtry: usize,
+    root_y_ss: f64,
+    root_w_ss: f64,
+    root_z_ss: f64,
     nodes: Vec<TreeNode>,
     depth_weighted_splits: Vec<f64>,
     scratch_pairs: Vec<(f64, usize)>,
@@ -275,19 +297,30 @@ impl<'a> GrfTreeBuilder<'a> {
         let nf = n_node as f64;
         match self.mode {
             GrfSplitMode::Regression { y } => {
+                if self.root_y_ss <= 0.0 {
+                    return None;
+                }
+                let first_y = y[indices[0]];
+                if indices.iter().all(|&i| y[i] == first_y) {
+                    return None;
+                }
                 let y_mean = indices.iter().map(|&i| y[i]).sum::<f64>() / nf;
                 let rho: Vec<f64> = indices.iter().map(|&i| y[i] - y_mean).collect();
                 let var: f64 = rho.iter().map(|&r| r * r).sum();
-                if var <= 1e-15 {
+                if var <= 64.0 * f64::EPSILON * self.root_y_ss {
                     return None;
                 }
                 Some(PseudoOutcomeStats {
                     rho,
+                    rho_sq: var,
                     aux_dw: None,
                     aux_dz: None,
                 })
             }
             GrfSplitMode::Causal { y_tilde, w_tilde } => {
+                if self.root_w_ss <= 0.0 {
+                    return None;
+                }
                 let y_mean = indices.iter().map(|&i| y_tilde[i]).sum::<f64>() / nf;
                 let w_mean = indices.iter().map(|&i| w_tilde[i]).sum::<f64>() / nf;
                 let mut dw = Vec::with_capacity(n_node);
@@ -302,7 +335,7 @@ impl<'a> GrfTreeBuilder<'a> {
                     s_ww += dwi * dwi;
                     s_wy += dwi * dyi;
                 }
-                if s_ww <= 1e-12 * nf {
+                if s_ww <= 64.0 * f64::EPSILON * self.root_w_ss {
                     return None;
                 }
                 let tau_p = s_wy / s_ww;
@@ -314,11 +347,13 @@ impl<'a> GrfTreeBuilder<'a> {
                     rho_sq += r * r;
                     rho.push(r);
                 }
-                if rho_sq <= 1e-18 {
+                let rho_scale = nf * (self.root_y_ss / self.root_w_ss);
+                if rho_sq <= 64.0 * f64::EPSILON * rho_scale {
                     return None;
                 }
                 Some(PseudoOutcomeStats {
                     rho,
+                    rho_sq,
                     aux_dw: Some(dw),
                     aux_dz: None,
                 })
@@ -328,6 +363,9 @@ impl<'a> GrfTreeBuilder<'a> {
                 w_tilde,
                 z_tilde,
             } => {
+                if self.root_z_ss <= 0.0 || self.root_w_ss <= 0.0 {
+                    return None;
+                }
                 let y_mean = indices.iter().map(|&i| y_tilde[i]).sum::<f64>() / nf;
                 let w_mean = indices.iter().map(|&i| w_tilde[i]).sum::<f64>() / nf;
                 let z_mean = indices.iter().map(|&i| z_tilde[i]).sum::<f64>() / nf;
@@ -348,7 +386,10 @@ impl<'a> GrfTreeBuilder<'a> {
                     s_zy += dzi * dyi;
                     s_zz += dzi * dzi;
                 }
-                if s_zw.abs() <= 1e-10 * nf || s_zz <= 1e-12 * nf {
+                let zw_scale = (self.root_z_ss * self.root_w_ss).sqrt();
+                if s_zw.abs() <= 64.0 * f64::EPSILON * zw_scale
+                    || s_zz <= 64.0 * f64::EPSILON * self.root_z_ss
+                {
                     return None;
                 }
                 let tau_p = s_zy / s_zw;
@@ -360,11 +401,13 @@ impl<'a> GrfTreeBuilder<'a> {
                     rho_sq += r * r;
                     rho.push(r);
                 }
-                if rho_sq <= 1e-18 {
+                let rho_scale = nf * (self.root_y_ss / self.root_w_ss);
+                if rho_sq <= 64.0 * f64::EPSILON * rho_scale {
                     return None;
                 }
                 Some(PseudoOutcomeStats {
                     rho,
+                    rho_sq,
                     aux_dw: Some(dw),
                     aux_dz: Some(dz),
                 })
@@ -380,9 +423,13 @@ impl<'a> GrfTreeBuilder<'a> {
     ) -> Option<(usize, f64)> {
         let PseudoOutcomeStats {
             rho,
+            rho_sq,
             aux_dw,
             aux_dz,
         } = self.compute_pseudo_outcomes(indices)?;
+        let score_tol = 64.0 * f64::EPSILON * rho_sq;
+        let var_z_tol = 64.0 * f64::EPSILON * self.root_z_ss;
+        let var_w_tol = 64.0 * f64::EPSILON * self.root_w_ss;
         let n_node = indices.len();
         let p = self.x.ncols;
         let candidate_features: Vec<usize> = if self.mtry < p {
@@ -454,20 +501,20 @@ impl<'a> GrfTreeBuilder<'a> {
                 if aux_dz.is_some() {
                     let var_zl = sum_dz2_l - (sum_dz_l * sum_dz_l) / nl_f;
                     let var_zr = (total_z2 - sum_dz2_l) - (sum_dz_l * sum_dz_l) / nr_f;
-                    if var_zl <= 1e-12 || var_zr <= 1e-12 {
+                    if var_zl <= var_z_tol || var_zr <= var_z_tol {
                         continue;
                     }
                 } else if aux_dw.is_some() {
                     let var_wl = sum_dw2_l - (sum_dw_l * sum_dw_l) / nl_f;
                     let var_wr = (total_w2 - sum_dw2_l) - (sum_dw_l * sum_dw_l) / nr_f;
-                    if var_wl <= 1e-12 || var_wr <= 1e-12 {
+                    if var_wl <= var_w_tol || var_wr <= var_w_tol {
                         continue;
                     }
                 }
 
                 // Exact ATW (2019) Eq. 11 pseudo-outcome heterogeneity score (sum(rho) == 0).
                 let score = (sum_rho_l * sum_rho_l) * (1.0 / nl_f + 1.0 / nr_f);
-                if score > best_score + 1e-15 {
+                if score > best_score + score_tol {
                     best_score = score;
                     best_split = Some((feat, midpoint(xk, x_next)));
                 }
@@ -682,11 +729,34 @@ impl GrfForestCore {
                     (sub, est)
                 };
 
+                let (root_y_ss, root_w_ss, root_z_ss) = match mode {
+                    GrfSplitMode::Regression { y } | GrfSplitMode::Quantile { y, .. } => {
+                        (indexed_centered_ss(y, &struct_idx), 0.0, 0.0)
+                    }
+                    GrfSplitMode::Causal { y_tilde, w_tilde } => (
+                        indexed_centered_ss(y_tilde, &struct_idx),
+                        indexed_centered_ss(w_tilde, &struct_idx),
+                        0.0,
+                    ),
+                    GrfSplitMode::Iv {
+                        y_tilde,
+                        w_tilde,
+                        z_tilde,
+                    } => (
+                        indexed_centered_ss(y_tilde, &struct_idx),
+                        indexed_centered_ss(w_tilde, &struct_idx),
+                        indexed_centered_ss(z_tilde, &struct_idx),
+                    ),
+                };
+
                 let mut builder = GrfTreeBuilder {
                     x: cols,
                     mode,
                     config,
                     mtry,
+                    root_y_ss,
+                    root_w_ss,
+                    root_z_ss,
                     nodes: Vec::with_capacity(64),
                     depth_weighted_splits: vec![0.0_f64; p],
                     scratch_pairs: Vec::with_capacity(struct_idx.len()),
@@ -1169,6 +1239,8 @@ pub struct GrfCausalForest {
     y_tilde: Vec<f64>,
     w_tilde: Vec<f64>,
     global_ate: f64,
+    #[serde(default)]
+    w_var_scale: f64,
     y_hat: Option<Vec<f64>>,
     w_hat: Option<Vec<f64>>,
 }
@@ -1212,17 +1284,20 @@ impl GrfCausalForest {
         let y_mean = y_tilde.iter().sum::<f64>() / nf;
         let mut s_ww = 0.0_f64;
         let mut s_wy = 0.0_f64;
+        let mut w_sq_raw = 0.0_f64;
         for (&yi, &wi) in y_tilde.iter().zip(w_tilde.iter()) {
             let dw = wi - w_mean;
             s_ww += dw * dw;
             s_wy += dw * (yi - y_mean);
+            w_sq_raw += wi * wi;
         }
-        if s_ww <= 1e-12 {
+        if !s_ww.is_finite() || s_ww <= 0.0 || s_ww <= 64.0 * f64::EPSILON * w_sq_raw {
             return Err(SoError::SingularMatrix(
                 "GrfCausalForest: orthogonalized treatment `w_tilde` has zero variance".to_owned(),
             ));
         }
         let global_ate = s_wy / s_ww;
+        let w_var_scale = s_ww / nf;
 
         let cols = ColumnMajorFeatures::from_mat(x);
         let mode = GrfSplitMode::Causal { y_tilde, w_tilde };
@@ -1232,6 +1307,7 @@ impl GrfCausalForest {
             y_tilde: y_tilde.to_vec(),
             w_tilde: w_tilde.to_vec(),
             global_ate,
+            w_var_scale,
             y_hat: None,
             w_hat: None,
         })
@@ -1341,7 +1417,7 @@ impl GrfCausalForest {
             numer += alpha_i * dw * dy;
         }
 
-        if denom <= 1e-12 {
+        if denom <= 0.0 || denom <= 64.0 * f64::EPSILON * self.w_var_scale {
             return (self.global_ate, 0.0);
         }
         let tau_hat = numer / denom;
@@ -1457,6 +1533,8 @@ pub struct GrfIvForest {
     w_tilde: Vec<f64>,
     z_tilde: Vec<f64>,
     global_late: f64,
+    #[serde(default)]
+    zw_cov_scale: f64,
 }
 
 impl GrfIvForest {
@@ -1508,18 +1586,34 @@ impl GrfIvForest {
         let y_mean = y_tilde.iter().sum::<f64>() / nf;
         let mut s_zw = 0.0_f64;
         let mut s_zy = 0.0_f64;
+        let mut s_zz = 0.0_f64;
+        let mut s_ww = 0.0_f64;
+        let mut z_sq_raw = 0.0_f64;
+        let mut w_sq_raw = 0.0_f64;
         for ((&yi, &wi), &zi) in y_tilde.iter().zip(w_tilde.iter()).zip(z_tilde.iter()) {
             let dz = zi - z_mean;
-            s_zw += dz * (wi - w_mean);
+            let dw = wi - w_mean;
+            s_zw += dz * dw;
             s_zy += dz * (yi - y_mean);
+            s_zz += dz * dz;
+            s_ww += dw * dw;
+            z_sq_raw += zi * zi;
+            w_sq_raw += wi * wi;
         }
-        if s_zw.abs() <= 1e-12 {
+        if !s_zw.is_finite()
+            || s_zz <= 0.0
+            || s_ww <= 0.0
+            || s_zz <= 64.0 * f64::EPSILON * z_sq_raw
+            || s_ww <= 64.0 * f64::EPSILON * w_sq_raw
+            || s_zw.abs() <= 64.0 * f64::EPSILON * (s_zz * s_ww).sqrt()
+        {
             return Err(SoError::SingularMatrix(
                 "GrfIvForest: orthogonalized instrument `z_tilde` has zero covariance with `w_tilde`"
                     .to_owned(),
             ));
         }
         let global_late = s_zy / s_zw;
+        let zw_cov_scale = s_zw.abs() / nf;
 
         let cols = ColumnMajorFeatures::from_mat(x);
         let mode = GrfSplitMode::Iv {
@@ -1534,6 +1628,7 @@ impl GrfIvForest {
             w_tilde: w_tilde.to_vec(),
             z_tilde: z_tilde.to_vec(),
             global_late,
+            zw_cov_scale,
         })
     }
 
@@ -1615,7 +1710,7 @@ impl GrfIvForest {
             numer += alpha_i * dz * dy;
         }
 
-        if denom.abs() <= 1e-10 {
+        if denom == 0.0 || denom.abs() <= 64.0 * f64::EPSILON * self.zw_cov_scale {
             return (self.global_late, 0.0);
         }
         let tau_hat = numer / denom;

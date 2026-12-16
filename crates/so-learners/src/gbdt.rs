@@ -699,7 +699,7 @@ fn soft_threshold(g: f64, alpha: f64) -> f64 {
 #[inline]
 fn leaf_weight(g: f64, h: f64, reg_alpha: f64, reg_lambda: f64, lo: f64, hi: f64) -> f64 {
     let denom = h + reg_lambda;
-    if denom <= 1e-15 {
+    if denom <= 0.0 || !denom.is_finite() {
         return 0.0_f64.clamp(lo, hi);
     }
     (-soft_threshold(g, reg_alpha) / denom).clamp(lo, hi)
@@ -838,6 +838,8 @@ fn find_best_histogram_split(
     binner: &QuantileBinner,
     active_features: &[usize],
     config: &GbdtConfig,
+    gain_tol: f64,
+    weight_tol: f64,
 ) -> Option<SplitCandidate> {
     let hist = state.hist.as_ref()?;
     let n_node = state.row_end - state.row_start;
@@ -898,7 +900,7 @@ fn find_best_histogram_split(
             let w_l = leaf_weight(g_l, h_l, config.reg_alpha, config.reg_lambda, lo, hi);
             let w_r = leaf_weight(g_r, h_r, config.reg_alpha, config.reg_lambda, lo, hi);
 
-            if (mono > 0 && w_l > w_r + 1e-15) || (mono < 0 && w_l < w_r - 1e-15) {
+            if (mono > 0 && w_l > w_r + weight_tol) || (mono < 0 && w_l < w_r - weight_tol) {
                 continue;
             }
 
@@ -906,7 +908,7 @@ fn find_best_histogram_split(
             let obj_r = leaf_objective(w_r, g_r, h_r, config.reg_alpha, config.reg_lambda);
             let gain = (obj_p - (obj_l + obj_r)) - config.min_split_gain;
 
-            if gain > 1e-15 && best.as_ref().is_none_or(|cur| gain > cur.gain + 1e-15) {
+            if gain > gain_tol && best.as_ref().is_none_or(|cur| gain > cur.gain + gain_tol) {
                 best = Some(SplitCandidate {
                     node_id,
                     feature: feat,
@@ -933,8 +935,8 @@ fn find_best_histogram_split(
             let replace = match &best {
                 None => true,
                 Some(cur) => {
-                    cand.gain > cur.gain + 1e-15
-                        || ((cand.gain - cur.gain).abs() <= 1e-15 && cand.feature < cur.feature)
+                    cand.gain > cur.gain + gain_tol
+                        || ((cand.gain - cur.gain).abs() <= gain_tol && cand.feature < cur.feature)
                 }
             };
             if replace { Some(cand) } else { best }
@@ -1008,18 +1010,29 @@ fn fit_histogram_tree(
 
     let mut root_g = 0.0_f64;
     let mut root_h = 0.0_f64;
+    let mut root_sum_g2 = 0.0_f64;
+    let mut root_sum_abs_g = 0.0_f64;
     if is_full_contiguous {
         for &(g, h) in input.gh {
             root_g += g;
             root_h += h;
+            root_sum_g2 += g * g;
+            root_sum_abs_g += g.abs();
         }
     } else {
         for &r in &scratch.row_indices {
             let (g, h) = input.gh[r];
             root_g += g;
             root_h += h;
+            root_sum_g2 += g * g;
+            root_sum_abs_g += g.abs();
         }
     }
+    let mean_h = root_h / (n_root.max(1) as f64);
+    let root_gain_scale = root_sum_g2 / (mean_h + config.reg_lambda).max(f64::MIN_POSITIVE);
+    let gain_tol = 64.0 * f64::EPSILON * root_gain_scale;
+    let root_w_scale = root_sum_abs_g / (root_h + config.reg_lambda).max(f64::MIN_POSITIVE);
+    let weight_tol = 64.0 * f64::EPSILON * root_w_scale;
 
     let root_w = leaf_weight(
         root_g,
@@ -1056,7 +1069,15 @@ fn fit_histogram_tree(
     }];
 
     let mut heap = BinaryHeap::new();
-    if let Some(cand) = find_best_histogram_split(0, &states[0], binner, active_features, config) {
+    if let Some(cand) = find_best_histogram_split(
+        0,
+        &states[0],
+        binner,
+        active_features,
+        config,
+        gain_tol,
+        weight_tol,
+    ) {
         heap.push(cand);
     }
 
@@ -1183,6 +1204,8 @@ fn fit_histogram_tree(
                 binner,
                 active_features,
                 config,
+                gain_tol,
+                weight_tol,
             ) {
                 heap.push(cand_l);
             }
@@ -1192,6 +1215,8 @@ fn fit_histogram_tree(
                 binner,
                 active_features,
                 config,
+                gain_tol,
+                weight_tol,
             ) {
                 heap.push(cand_r);
             }
@@ -1410,7 +1435,8 @@ impl GbdtEnsembleCore {
                     *slot += lr * latest.predict_row(x, orig_r);
                 }
                 let val_loss = config.loss.eval_loss(&y_val, &val_preds, w_val.as_deref());
-                if val_loss < best_val_loss - 1e-12 {
+                let val_tol = 64.0 * f64::EPSILON * best_val_loss.abs();
+                if val_loss < best_val_loss - val_tol {
                     best_val_loss = val_loss;
                     best_iteration = iter + 1;
                     best_gain_importances.copy_from_slice(&gain_importances);

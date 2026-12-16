@@ -281,20 +281,112 @@ impl ElasticNetLearner {
         validate_probability("ElasticNetLearner::alpha", self.alpha)?;
         let cd_cfg = self.cd_config();
 
+        // Exact power-of-two y-equilibration so coordinate descent KKT stopping tolerances
+        // remain scale-safe on tiny/huge targets (e.g. |y| ~ 1e-9 or 1e9).
+        let y_mean = if self.fit_intercept {
+            y.iter().sum::<f64>() / (n as f64)
+        } else {
+            0.0
+        };
+        let y_rms = (y.iter().map(|&v| (v - y_mean).powi(2)).sum::<f64>() / (n as f64)).sqrt();
+        let y_max_abs = y.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        let y_ref = if y_rms.is_finite() && y_rms > 0.0 {
+            y_rms
+        } else {
+            y_max_abs
+        };
+        let s_y = if y_ref.is_finite() && y_ref > 0.0 {
+            let exp = y_ref.log2().round() as i32;
+            2.0_f64.powi(exp.clamp(-1000, 1000))
+        } else {
+            1.0
+        };
+        let inv_sy = 1.0 / s_y;
+        let y_scaled: Vec<f64> = y.iter().map(|&v| v * inv_sy).collect();
+
+        // In auto-CV mode (neither `lambda` nor `lambdas` supplied), run ElasticNet with
+        // unchanged `self.alpha` on equilibrated `y_scaled` so L1/L2 mixing remains scale-free
+        // across [1e-20, 1e+20] instead of collapsing into extreme L2 shrinkage at large |y|.
+        // For caller-supplied raw-unit `lambda`/`lambdas`, apply the exact algebraic re-weighting
+        //   lam_tilde * alpha_tilde = lam * alpha / s_y,
+        //   lam_tilde * (1 - alpha_tilde) = lam * (1 - alpha).
+        let is_auto_cv = self.lambda.is_none() && self.lambdas.is_none();
+        let (factor, lam_unscale, cd_cfg_scaled) = if is_auto_cv {
+            (1.0_f64, s_y, cd_cfg.clone())
+        } else {
+            let f = self.alpha * inv_sy + (1.0 - self.alpha);
+            let alpha_eff = ((self.alpha * inv_sy) / f).clamp(0.0, 1.0);
+            (
+                f,
+                1.0 / f,
+                CoordinateDescentConfig {
+                    alpha: alpha_eff,
+                    ..cd_cfg.clone()
+                },
+            )
+        };
+        let unscale_result = |mut res: ElasticNetResult| -> ElasticNetResult {
+            res.intercept *= s_y;
+            for bj in &mut res.coef {
+                *bj *= s_y;
+            }
+            res.lambda *= lam_unscale;
+            res.objective *= s_y * s_y;
+            res.max_kkt_violation *= s_y;
+            res
+        };
+
         if let Some(lam) = self.lambda {
             validate_non_negative("ElasticNetLearner::lambda", lam)?;
+            let lam_eff = lam * factor;
             let res = match weights {
-                None => ElasticNetModel::fit(x, y, lam, &cd_cfg)?,
-                Some(w) => solve_elastic_net_cd(x, y, Some(w), lam, &cd_cfg)?,
+                None => ElasticNetModel::fit(x, &y_scaled, lam_eff, &cd_cfg_scaled)?,
+                Some(w) => solve_elastic_net_cd(x, &y_scaled, Some(w), lam_eff, &cd_cfg_scaled)?,
             };
-            return Ok(FittedElasticNet { result: res });
+            return Ok(FittedElasticNet {
+                result: unscale_result(res),
+            });
         }
+
+        let mut grid_eff: Vec<f64> = match &self.lambdas {
+            Some(lams) => {
+                if lams.is_empty() {
+                    return Err(SoError::InvalidInput(
+                        "ElasticNetLearner::lambdas must be non-empty".to_owned(),
+                    ));
+                }
+                lams.iter().map(|&l| l * factor).collect()
+            }
+            None => {
+                let lam_max_scaled = compute_lambda_max(x, &y_scaled, weights, &cd_cfg_scaled)?;
+                if !lam_max_scaled.is_finite() || lam_max_scaled <= 0.0 {
+                    vec![0.0]
+                } else {
+                    let min_ratio = if x.nrows() < x.ncols() { 1e-2 } else { 1e-4 };
+                    let hi = lam_max_scaled.ln();
+                    let lo = (lam_max_scaled * min_ratio).ln();
+                    let m = if weights.is_none() { 50usize } else { 40usize };
+                    (0..m)
+                        .map(|k| (hi + (lo - hi) * (k as f64) / ((m - 1) as f64)).exp())
+                        .collect()
+                }
+            }
+        };
 
         if weights.is_none() {
             let folds = self.n_folds.min(n).max(2);
-            let cv = ElasticNetModel::fit_cv(x, y, self.lambdas.as_deref(), folds, seed, &cd_cfg)?;
+            let cv = ElasticNetModel::fit_cv(
+                x,
+                &y_scaled,
+                Some(&grid_eff),
+                folds,
+                seed,
+                &cd_cfg_scaled,
+            )?;
             let chosen = if self.use_1se { cv.fit_1se } else { cv.fit_min };
-            return Ok(FittedElasticNet { result: chosen });
+            return Ok(FittedElasticNet {
+                result: unscale_result(chosen),
+            });
         }
 
         // Weighted K-fold CV along warm-started ElasticNet path.
@@ -303,28 +395,8 @@ impl ElasticNetLearner {
                 "ElasticNetLearner internal weight state mismatch".to_owned(),
             ));
         };
-        let mut grid: Vec<f64> = match &self.lambdas {
-            Some(lams) => {
-                if lams.is_empty() {
-                    return Err(SoError::InvalidInput(
-                        "ElasticNetLearner::lambdas must be non-empty".to_owned(),
-                    ));
-                }
-                lams.clone()
-            }
-            None => {
-                let lam_max = compute_lambda_max(x, y, Some(w), &cd_cfg)?.max(1e-8);
-                let min_ratio = if x.nrows() < x.ncols() { 1e-2 } else { 1e-4 };
-                let hi = lam_max.ln();
-                let lo = (lam_max * min_ratio).ln();
-                let m = 40usize;
-                (0..m)
-                    .map(|k| (hi + (lo - hi) * (k as f64) / ((m - 1) as f64)).exp())
-                    .collect()
-            }
-        };
-        grid.sort_by(|a, b| b.total_cmp(a));
-        let k_lam = grid.len();
+        grid_eff.sort_by(|a, b| b.total_cmp(a));
+        let k_lam = grid_eff.len();
         let n_folds = self.n_folds.min(n).max(2);
         let mut rng = SoRng::seed(seed);
         let folds = rng.kfold_indices(n, n_folds)?;
@@ -339,10 +411,15 @@ impl ElasticNetLearner {
                 }
                 let train_rows: Vec<usize> = (0..n).filter(|&i| !is_val[i]).collect();
                 let x_tr = subset_mat(x, &train_rows);
-                let y_tr = subset_slice(y, &train_rows);
+                let y_tr = subset_slice(&y_scaled, &train_rows);
                 let w_tr = subset_slice(w, &train_rows);
-                let path =
-                    solve_elastic_net_path(x_tr.as_ref(), &y_tr, Some(&w_tr), &grid, &cd_cfg)?;
+                let path = solve_elastic_net_path(
+                    x_tr.as_ref(),
+                    &y_tr,
+                    Some(&w_tr),
+                    &grid_eff,
+                    &cd_cfg_scaled,
+                )?;
                 let mut mse = Vec::with_capacity(k_lam);
                 for lam_idx in 0..k_lam {
                     let b0 = path.intercepts[lam_idx];
@@ -356,7 +433,7 @@ impl ElasticNetLearner {
                                 pred += x[(row, j)] * bj;
                             }
                         }
-                        let diff = y[row] - pred;
+                        let diff = y_scaled[row] - pred;
                         w_sse += w[row] * diff * diff;
                         w_tot += w[row];
                     }
@@ -400,8 +477,11 @@ impl ElasticNetLearner {
             min_idx
         };
 
-        let result = solve_elastic_net_cd(x, y, Some(w), grid[chosen_idx], &cd_cfg)?;
-        Ok(FittedElasticNet { result })
+        let result =
+            solve_elastic_net_cd(x, &y_scaled, Some(w), grid_eff[chosen_idx], &cd_cfg_scaled)?;
+        Ok(FittedElasticNet {
+            result: unscale_result(result),
+        })
     }
 }
 

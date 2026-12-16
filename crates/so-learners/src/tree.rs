@@ -295,6 +295,7 @@ struct CartBuilder<'a> {
     weights: Option<&'a [f64]>,
     config: &'a TreeConfig,
     root_weight: f64,
+    root_impurity: f64,
     nodes: Vec<TreeNode>,
     raw_importances: Vec<f64>,
     scratch_pairs: Vec<(f64, usize)>,
@@ -305,15 +306,29 @@ impl<'a> CartBuilder<'a> {
     fn node_stats(&self, indices: &[usize]) -> (f64, f64, f64) {
         let mut w_sum = 0.0_f64;
         let mut wy_sum = 0.0_f64;
+        let first_y = indices.first().map_or(0.0, |&idx| self.y[idx]);
+        let mut is_constant = true;
         for &idx in indices {
             let wi = self.weights.map_or(1.0, |w| w[idx]);
+            let yi = self.y[idx];
+            if yi != first_y {
+                is_constant = false;
+            }
             w_sum += wi;
-            wy_sum += wi * self.y[idx];
+            wy_sum += wi * yi;
         }
-        let mean = if w_sum > 0.0 { wy_sum / w_sum } else { 0.0 };
+        let mean = if is_constant {
+            first_y
+        } else if w_sum > 0.0 {
+            wy_sum / w_sum
+        } else {
+            0.0
+        };
         let impurity = match self.config.criterion {
             TreeCriterion::Mse => {
-                if w_sum > 0.0 {
+                if is_constant || w_sum <= 0.0 {
+                    0.0
+                } else {
                     let mut sse = 0.0_f64;
                     for &idx in indices {
                         let wi = self.weights.map_or(1.0, |w| w[idx]);
@@ -321,8 +336,6 @@ impl<'a> CartBuilder<'a> {
                         sse += wi * d * d;
                     }
                     sse / w_sum
-                } else {
-                    0.0
                 }
             }
             TreeCriterion::Gini => binary_gini(mean),
@@ -338,11 +351,20 @@ impl<'a> CartBuilder<'a> {
         self.nodes
             .push(TreeNode::leaf(mean, impurity, w_node, n_node));
 
+        let impurity_tol = match self.config.criterion {
+            TreeCriterion::Mse => 64.0 * f64::EPSILON * self.root_impurity.abs(),
+            TreeCriterion::Gini | TreeCriterion::Entropy => {
+                64.0 * f64::EPSILON * self.root_impurity.max(1.0)
+            }
+        };
+        let weight_tol = 64.0 * f64::EPSILON * self.root_weight;
+
         if depth >= self.config.max_depth
             || n_node < self.config.min_samples_split
             || n_node < 2 * self.config.min_samples_leaf
-            || impurity <= 1e-15
-            || w_node <= 0.0
+            || impurity <= impurity_tol
+            || w_node <= weight_tol
+            || self.root_weight <= 0.0
         {
             return node_id;
         }
@@ -360,7 +382,7 @@ impl<'a> CartBuilder<'a> {
         let mut best_feature: Option<usize> = None;
         let mut best_threshold = 0.0_f64;
 
-        let allow_zero_gain = self.config.min_impurity_decrease <= 0.0 && impurity > 1e-12;
+        let allow_zero_gain = self.config.min_impurity_decrease <= 0.0 && impurity > impurity_tol;
         let mut zero_gain_balance = 0.0_f64;
         let mut zero_gain_feature: Option<usize> = None;
         let mut zero_gain_threshold = 0.0_f64;
@@ -415,7 +437,7 @@ impl<'a> CartBuilder<'a> {
                     continue;
                 }
                 let w_right = w_node - w_left;
-                if w_left <= 1e-15 || w_right <= 1e-15 {
+                if w_left <= weight_tol || w_right <= weight_tol {
                     continue;
                 }
 
@@ -436,13 +458,13 @@ impl<'a> CartBuilder<'a> {
                     }
                 };
 
-                if gain > best_gain + 1e-15 {
+                if gain > best_gain + impurity_tol {
                     best_gain = gain;
                     best_feature = Some(feat);
                     best_threshold = midpoint(xk, x_next);
-                } else if allow_zero_gain && best_feature.is_none() && gain >= -1e-15 {
+                } else if allow_zero_gain && best_feature.is_none() && gain >= -impurity_tol {
                     let balance = w_left.min(w_right);
-                    if balance > zero_gain_balance + 1e-15 {
+                    if balance > zero_gain_balance + weight_tol {
                         zero_gain_balance = balance;
                         zero_gain_feature = Some(feat);
                         zero_gain_threshold = midpoint(xk, x_next);
@@ -556,8 +578,7 @@ pub(crate) fn fit_cart_tree_core(
     let root_weight: f64 = active
         .iter()
         .map(|&idx| weights.map_or(1.0, |w| w[idx]))
-        .sum::<f64>()
-        .max(1e-15);
+        .sum();
 
     let mut builder = CartBuilder {
         x,
@@ -565,11 +586,13 @@ pub(crate) fn fit_cart_tree_core(
         weights,
         config,
         root_weight,
+        root_impurity: 0.0,
         nodes: Vec::with_capacity(64),
         raw_importances: vec![0.0_f64; x.ncols],
         scratch_pairs: Vec::with_capacity(active.len()),
         rng,
     };
+    builder.root_impurity = builder.node_stats(&active).1;
     let _ = builder.build_node(&mut active, 0);
     let mut nodes = builder.nodes;
     let mut importances = builder.raw_importances;

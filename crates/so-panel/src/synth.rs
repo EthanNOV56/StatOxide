@@ -17,7 +17,9 @@ use so_dist::{ContinuousDist, Normal};
 use so_linalg::{CholeskySolver, Mat, MatRef, col_ref_from_slice, col_to_vec, validate_finite_mat};
 use so_optim::{IpmConfig, solve_qp};
 
-use crate::utils::{mat_t_vec_mul, mat_vec_mul, normal_two_sided_p, symmetrize, validate_alpha};
+use crate::utils::{
+    exact_pow2_scale, mat_t_vec_mul, mat_vec_mul, normal_two_sided_p, symmetrize, validate_alpha,
+};
 
 // ============================================================================
 // Shared Simplex QP Helper
@@ -35,7 +37,19 @@ fn solve_simplex_qp(h_mat: MatRef<'_, f64>, c_vec: &[f64], tol: f64) -> SoResult
         return Ok(vec![1.0]);
     }
 
-    let mut h_sym = Mat::from_fn(d, d, |i, j| 0.5 * (h_mat[(i, j)] + h_mat[(j, i)]));
+    // Scale H and c jointly by an exact power of two so IPM KKT tolerances are scale-invariant.
+    let mut scale_ref = 0.0_f64;
+    for i in 0..d {
+        scale_ref = scale_ref.max(h_mat[(i, i)].abs()).max(c_vec[i].abs());
+    }
+    if !scale_ref.is_finite() || scale_ref <= 0.0 {
+        return Ok(vec![1.0 / (d as f64); d]);
+    }
+    let s_qp = exact_pow2_scale(scale_ref);
+    let inv_sqp = 1.0 / s_qp;
+
+    let mut h_sym = Mat::from_fn(d, d, |i, j| 0.5 * (h_mat[(i, j)] + h_mat[(j, i)]) * inv_sqp);
+    let c_scaled: Vec<f64> = c_vec.iter().map(|&v| v * inv_sqp).collect();
     let eq_a = Mat::from_fn(1, d, |_, _| 1.0);
     let eq_b = [1.0_f64];
     let ineq_g = Mat::from_fn(d, d, |i, j| if i == j { -1.0 } else { 0.0 });
@@ -48,7 +62,7 @@ fn solve_simplex_qp(h_mat: MatRef<'_, f64>, c_vec: &[f64], tol: f64) -> SoResult
 
     let qp_res = match solve_qp(
         h_sym.as_ref(),
-        c_vec,
+        &c_scaled,
         Some((eq_a.as_ref(), &eq_b)),
         Some((ineq_g.as_ref(), &ineq_h)),
         &ipm_cfg,
@@ -59,13 +73,13 @@ fn solve_simplex_qp(h_mat: MatRef<'_, f64>, c_vec: &[f64], tol: f64) -> SoResult
             for i in 0..d {
                 tr += h_sym[(i, i)].abs();
             }
-            let eps = 1e-10 * (tr / (d as f64)).max(1.0);
+            let eps = 1e-10 * (tr / (d as f64)).max(1e-12);
             for i in 0..d {
                 h_sym[(i, i)] += eps;
             }
             solve_qp(
                 h_sym.as_ref(),
-                c_vec,
+                &c_scaled,
                 Some((eq_a.as_ref(), &eq_b)),
                 Some((ineq_g.as_ref(), &ineq_h)),
                 &ipm_cfg,
@@ -360,9 +374,16 @@ fn fit_scm_single_unit(
     let att: f64 = att_by_period[treat_time..].iter().sum::<f64>() / t_post;
     let pre_rmspe = pre_mse.max(0.0).sqrt();
     let post_rmspe = post_mse.max(0.0).sqrt();
-    let rmspe_ratio = if pre_rmspe > 1e-12 {
+    let mut y_max_abs = 0.0_f64;
+    for t in 0..n_periods {
+        for u in 0..n_units {
+            y_max_abs = y_max_abs.max(y_panel[(u, t)].abs());
+        }
+    }
+    let rmspe_tol = 64.0 * f64::EPSILON * y_max_abs;
+    let rmspe_ratio = if pre_rmspe > rmspe_tol {
         post_rmspe / pre_rmspe
-    } else if post_rmspe > 1e-12 {
+    } else if post_rmspe > rmspe_tol {
         f64::INFINITY
     } else {
         1.0
@@ -540,9 +561,50 @@ impl SyntheticDid {
             });
         }
 
-        let core = sdid_core(y_panel, &co_units, &tr_units, treat_time, config)?;
+        // Exact power-of-two panel equilibration for scale-equivariant SDID estimation & SEs.
+        let n_cells = (n_units * n_periods) as f64;
+        let mut y_sum = 0.0_f64;
+        let mut y_max_abs = 0.0_f64;
+        for t in 0..n_periods {
+            for u in 0..n_units {
+                let v = y_panel[(u, t)];
+                y_sum += v;
+                y_max_abs = y_max_abs.max(v.abs());
+            }
+        }
+        let y_mean = y_sum / n_cells;
+        let mut y_ss = 0.0_f64;
+        for t in 0..n_periods {
+            for u in 0..n_units {
+                let d = y_panel[(u, t)] - y_mean;
+                y_ss += d * d;
+            }
+        }
+        let y_sd = (y_ss / (n_cells - 1.0).max(1.0)).sqrt();
+        let scale_y = if y_sd.is_finite() && y_sd > 0.0 {
+            exact_pow2_scale(y_sd)
+        } else if y_max_abs.is_finite() && y_max_abs > 0.0 {
+            exact_pow2_scale(y_max_abs)
+        } else {
+            1.0
+        };
+        let inv_sy = 1.0 / scale_y;
+        let y_scaled = Mat::from_fn(n_units, n_periods, |u, t| y_panel[(u, t)] * inv_sy);
+        let cfg_scaled = SdidConfig {
+            zeta_unit: config.zeta_unit.map(|z| z * inv_sy),
+            zeta_time: config.zeta_time.map(|z| z * inv_sy),
+            ..config.clone()
+        };
 
-        let std_error = match config.se_method {
+        let core = sdid_core(
+            y_scaled.as_ref(),
+            &co_units,
+            &tr_units,
+            treat_time,
+            &cfg_scaled,
+        )?;
+
+        let std_error_s = match config.se_method {
             SdidSeMethod::Placebo => {
                 if co_units.len() <= tr_units.len() {
                     return Err(SoError::InsufficientObservations {
@@ -570,9 +632,15 @@ impl SyntheticDid {
                         if pseudo_co.len() < 2 {
                             return None;
                         }
-                        sdid_core(y_panel, &pseudo_co, &pseudo_tr, treat_time, config)
-                            .ok()
-                            .map(|c| c.att)
+                        sdid_core(
+                            y_scaled.as_ref(),
+                            &pseudo_co,
+                            &pseudo_tr,
+                            treat_time,
+                            &cfg_scaled,
+                        )
+                        .ok()
+                        .map(|c| c.att)
                     })
                     .collect();
                 sample_sd(&taus)?
@@ -598,7 +666,7 @@ impl SyntheticDid {
                         if co_sub.len() < 2 || tr_sub.is_empty() {
                             return None;
                         }
-                        sdid_core(y_panel, &co_sub, &tr_sub, treat_time, config)
+                        sdid_core(y_scaled.as_ref(), &co_sub, &tr_sub, treat_time, &cfg_scaled)
                             .ok()
                             .map(|c| c.att)
                     })
@@ -640,9 +708,15 @@ impl SyntheticDid {
                                 }
                             }
                             if b_co.len() >= 2 && !b_tr.is_empty() {
-                                return sdid_core(y_panel, &b_co, &b_tr, treat_time, config)
-                                    .ok()
-                                    .map(|c| c.att);
+                                return sdid_core(
+                                    y_scaled.as_ref(),
+                                    &b_co,
+                                    &b_tr,
+                                    treat_time,
+                                    &cfg_scaled,
+                                )
+                                .ok()
+                                .map(|c| c.att);
                             }
                         }
                         None
@@ -652,21 +726,23 @@ impl SyntheticDid {
             }
         };
 
-        let z_value = if std_error > 0.0 {
-            core.att / std_error
+        let att = core.att * scale_y;
+        let std_error = std_error_s * scale_y;
+        let z_value = if std_error_s > 0.0 {
+            core.att / std_error_s
         } else {
             0.0
         };
         let p_value = normal_two_sided_p(z_value);
         let z_crit = Normal::standard().ppf(1.0 - 0.5 * config.alpha);
         let conf_int = ConfInt::new(
-            core.att - z_crit * std_error,
-            core.att + z_crit * std_error,
+            att - z_crit * std_error,
+            att + z_crit * std_error,
             1.0 - config.alpha,
         )?;
 
         Ok(SdidFit {
-            att: core.att,
+            att,
             std_error,
             z_value,
             p_value,
@@ -676,9 +752,9 @@ impl SyntheticDid {
             control_units: co_units,
             treated_units: tr_units,
             treat_time,
-            zeta_unit: core.zeta_unit,
-            zeta_time: core.zeta_time,
-            sigma_delta: core.sigma_delta,
+            zeta_unit: core.zeta_unit * scale_y,
+            zeta_time: core.zeta_time * scale_y,
+            sigma_delta: core.sigma_delta * scale_y,
             se_method: config.se_method,
         })
     }
@@ -933,15 +1009,53 @@ impl AugmentedSynth {
             validate_positive("AugSynthConfig::lambda", lam)?;
         }
 
+        let n_units = y_panel.nrows();
+        let n_periods = y_panel.ncols();
+        if n_units < 2 || n_periods < 2 {
+            return Err(SoError::InsufficientObservations {
+                context: "AugmentedSynth panel".to_owned(),
+                required: 2,
+                actual: n_units.min(n_periods),
+            });
+        }
+        validate_finite_mat("y_panel", y_panel)?;
+        let n_cells = (n_units * n_periods) as f64;
+        let mut y_sum = 0.0_f64;
+        let mut y_max_abs = 0.0_f64;
+        for t in 0..n_periods {
+            for u in 0..n_units {
+                let v = y_panel[(u, t)];
+                y_sum += v;
+                y_max_abs = y_max_abs.max(v.abs());
+            }
+        }
+        let y_mean = y_sum / n_cells;
+        let mut y_ss = 0.0_f64;
+        for t in 0..n_periods {
+            for u in 0..n_units {
+                let d = y_panel[(u, t)] - y_mean;
+                y_ss += d * d;
+            }
+        }
+        let y_sd = (y_ss / (n_cells - 1.0).max(1.0)).sqrt();
+        let scale_y = if y_sd.is_finite() && y_sd > 0.0 {
+            exact_pow2_scale(y_sd)
+        } else if y_max_abs.is_finite() && y_max_abs > 0.0 {
+            exact_pow2_scale(y_max_abs)
+        } else {
+            1.0
+        };
+        let inv_sy = 1.0 / scale_y;
+        let y_scaled = Mat::from_fn(n_units, n_periods, |u, t| y_panel[(u, t)] * inv_sy);
+
         let scm_cfg = SynthConfig {
             ridge: config.scm_ridge,
             run_placebo: false,
             ipm_tol: config.ipm_tol,
         };
-        let scm = SyntheticControl::fit(y_panel, treated_unit, treat_time, &scm_cfg)?;
+        let scm = SyntheticControl::fit(y_scaled.as_ref(), treated_unit, treat_time, &scm_cfg)?;
 
         let n_donors = scm.donor_units.len();
-        let n_periods = y_panel.ncols();
         let t_pre = treat_time;
 
         // Centered donor pre-treatment matrix X0_tilde (n_donors x t_pre) so 1' X0_tilde = 0.
@@ -950,27 +1064,32 @@ impl AugmentedSynth {
             let mean_t: f64 = scm
                 .donor_units
                 .iter()
-                .map(|&du| y_panel[(du, t)])
+                .map(|&du| y_scaled[(du, t)])
                 .sum::<f64>()
                 / (n_donors as f64);
             for (j, &du) in scm.donor_units.iter().enumerate() {
-                x0_tilde[(j, t)] = y_panel[(du, t)] - mean_t;
+                x0_tilde[(j, t)] = y_scaled[(du, t)] - mean_t;
             }
         }
 
-        // Pre-treatment SCM residual r_pre = Y_{1,pre} - Y_{0,pre}' w_scm.
+        // Pre-treatment SCM residual r_pre = Y_{1,pre} - Y_{0,pre}' w_scm (in scaled units).
         let r_pre: Vec<f64> = scm.att_by_period[..t_pre].to_vec();
-        let l2_imbalance_scm = r_pre.iter().map(|&v| v * v).sum::<f64>().sqrt();
+        let l2_imbalance_scm = r_pre.iter().map(|&v| v * v).sum::<f64>().sqrt() * scale_y;
 
-        // Select Ridge penalty lambda via leave-one-period-out CV if not provided.
-        let lambda = match config.lambda {
-            Some(lam) => lam,
-            None => {
-                select_ascm_lambda(y_panel, treated_unit, &scm.donor_units, &scm.weights, t_pre)
-            }
+        // Select Ridge penalty lambda via leave-one-period-out CV if not provided (in scaled units).
+        let lambda_s = match config.lambda {
+            Some(lam) => lam * (inv_sy * inv_sy),
+            None => select_ascm_lambda(
+                y_scaled.as_ref(),
+                treated_unit,
+                &scm.donor_units,
+                &scm.weights,
+                t_pre,
+            )?,
         };
+        let lambda = lambda_s * (scale_y * scale_y);
 
-        // Augmented weights: w_ascm = w_scm + X0_tilde (X0_tilde' X0_tilde + lambda I)^{-1} r_pre.
+        // Augmented weights: w_ascm = w_scm + X0_tilde (X0_tilde' X0_tilde + lambda_s I)^{-1} r_pre.
         let mut gram = Mat::<f64>::zeros(t_pre, t_pre);
         for c in 0..t_pre {
             for r in c..t_pre {
@@ -981,7 +1100,7 @@ impl AugmentedSynth {
                 gram[(r, c)] = s;
                 gram[(c, r)] = s;
             }
-            gram[(c, c)] += lambda;
+            gram[(c, c)] += lambda_s;
         }
         symmetrize(&mut gram);
         let chol = CholeskySolver::factor(gram.as_ref())?;
@@ -994,6 +1113,7 @@ impl AugmentedSynth {
             .map(|(&w, &dw)| w + dw)
             .collect();
 
+        let synthetic_scm: Vec<f64> = scm.synthetic_outcome.iter().map(|&v| v * scale_y).collect();
         let mut synthetic_ascm = Vec::with_capacity(n_periods);
         let mut att_by_period = Vec::with_capacity(n_periods);
         for t in 0..n_periods {
@@ -1017,11 +1137,11 @@ impl AugmentedSynth {
             scm_weights: scm.weights,
             ascm_weights,
             lambda,
-            synthetic_scm: scm.synthetic_outcome,
+            synthetic_scm,
             synthetic_ascm,
             att_by_period,
             att,
-            pre_rmspe_scm: scm.pre_rmspe,
+            pre_rmspe_scm: scm.pre_rmspe * scale_y,
             pre_rmspe_ascm,
             l2_imbalance_scm,
             l2_imbalance_ascm,
@@ -1036,10 +1156,7 @@ fn select_ascm_lambda(
     donor_units: &[usize],
     scm_weights: &[f64],
     t_pre: usize,
-) -> f64 {
-    if t_pre < 3 {
-        return 1.0;
-    }
+) -> SoResult<f64> {
     let n_donors = donor_units.len();
     let mut scale_sq = 0.0_f64;
     for t in 0..t_pre {
@@ -1050,7 +1167,15 @@ fn select_ascm_lambda(
             scale_sq += d * d;
         }
     }
-    let base = (scale_sq / (t_pre as f64)).max(1e-6);
+    let base = scale_sq / (t_pre as f64);
+    if !base.is_finite() || base <= 0.0 {
+        return Err(SoError::SingularMatrix(
+            "AugmentedSynth: centered donor pre-treatment matrix is identically zero".to_owned(),
+        ));
+    }
+    if t_pre < 3 {
+        return Ok(base);
+    }
     let grid: Vec<f64> = (-4..=4).map(|exp| base * 10.0_f64.powi(exp)).collect();
 
     let mut best_lam = base;
@@ -1119,5 +1244,5 @@ fn select_ascm_lambda(
             best_lam = lam;
         }
     }
-    best_lam
+    Ok(best_lam)
 }

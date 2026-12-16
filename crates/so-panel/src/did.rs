@@ -22,17 +22,15 @@ use so_core::{
     validate_non_negative, validate_positive,
 };
 use so_dist::{ContinuousDist, Normal};
-use so_linalg::{
-    ColPivQrSolver, HdfeSpec, Mat, MatRef, col_ref_from_slice, col_to_vec, validate_finite_mat,
-};
+use so_linalg::{HdfeSpec, Mat, MatRef, col_ref_from_slice, col_to_vec, validate_finite_mat};
 use so_optim::{IpmConfig, brent_root, solve_lp};
 use so_reg::{DiscreteConfig, LogitModel};
 
 use crate::panel::{FeOlsConfig, FeOlsModel, PanelVcovSpec};
 use crate::utils::{
-    CoefTableInput, build_summary_table, invert_symmetric, mat_mul, mat_mul_t, mat_vec_mul,
-    normal_two_sided_p, quad_form, quantile_type7, serde_mat, symmetrize, validate_alpha,
-    wald_linear_test,
+    CoefTableInput, build_summary_table, column_equilibrated_qr, invert_symmetric, mat_mul,
+    mat_mul_t, mat_vec_mul, normal_two_sided_p, quad_form, quantile_type7, serde_mat, symmetrize,
+    validate_alpha, wald_linear_test,
 };
 
 // ============================================================================
@@ -838,14 +836,18 @@ fn cs_cell_with_covariates(
         }
         let xc = Mat::from_fn(nc, p_dim, |r, j| x_act[(ctrl_rows[r], j)]);
         let yc: Vec<f64> = ctrl_rows.iter().map(|&r| dy[active_units[r].0]).collect();
-        let qr = ColPivQrSolver::factor(xc.as_ref(), None)?;
-        let beta0 = col_to_vec(qr.solve_ls(col_ref_from_slice(&yc))?.as_ref());
-        let mut xtx_c_inv = qr.xtx_pinv()?;
-        for j in 0..p_dim {
-            for i in 0..p_dim {
-                xtx_c_inv[(i, j)] *= nf;
-            }
-        }
+        let (qr, _, sc) = column_equilibrated_qr(xc.as_ref())?;
+        let beta0_eq = col_to_vec(qr.solve_ls(col_ref_from_slice(&yc))?.as_ref());
+        let beta0: Vec<f64> = beta0_eq
+            .into_iter()
+            .zip(sc.iter())
+            .map(|(b, &s)| b / s)
+            .collect();
+        let xtx_eq_inv = qr.xtx_pinv()?;
+        let mut xtx_c_inv = Mat::from_fn(p_dim, p_dim, |i, j| {
+            (xtx_eq_inv[(i, j)] * nf) / (sc[i] * sc[j])
+        });
+        symmetrize(&mut xtx_c_inv);
         let m0_act = mat_vec_mul(x_act.as_ref(), &beta0);
         Ok((m0_act, xtx_c_inv))
     };

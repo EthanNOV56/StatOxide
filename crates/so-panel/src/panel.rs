@@ -21,7 +21,8 @@ use so_linalg::{
 
 use crate::utils::{
     CoefTableInput, SandwichInputs, build_summary_table, chi2_sf, compute_panel_vcov,
-    count_distinct, f_sf, has_constant_column, invert_symmetric, mat_from_col_vecs, mat_mul,
+    count_distinct, equilibrated_ls_vec, equilibrated_qr_full_rank, equilibrated_xtx_inv,
+    exact_pow2_scale, f_sf, has_constant_column, invert_symmetric, mat_from_col_vecs, mat_mul,
     mat_mul_t, mat_t_mul, mat_t_vec_mul, mat_to_col_vecs, mat_vec_mul, normal_inference,
     normal_two_sided_p, psd_pinv_with_rank, quad_form, resolve_col_names, serde_mat,
     std_errors_from_vcov, symmetrize, t_inference, validate_alpha, validate_xy, wald_linear_test,
@@ -460,6 +461,7 @@ pub struct PreparedFeOls {
     fe_state: PreparedFeState,
     x_tilde: Mat<f64>,
     qr: ColPivQrSolver,
+    col_scales: Vec<f64>,
     bread: Mat<f64>,
     hat_diag: OnceLock<Vec<f64>>,
     rank: usize,
@@ -513,6 +515,15 @@ impl PreparedFeOls {
     #[must_use]
     pub fn rank(&self) -> usize {
         self.rank
+    }
+
+    /// Whether the prepared weighted demeaned design matrix has full column rank (`rank == n_features`).
+    #[allow(
+        dead_code,
+        reason = "Used by cross-domain inference wiring on PreparedFeOls"
+    )]
+    pub(crate) fn is_full_rank(&self) -> bool {
+        self.rank == self.n_features
     }
 
     /// Absorbed fixed-effect degrees of freedom ($\sum_g K_g - \text{redundant}$).
@@ -794,7 +805,7 @@ impl PreparedFeOls {
         let demeaned = self.demean_outcomes(&[y])?;
         let y_tilde = &demeaned[0];
 
-        let coefficients = if let Some(w) = self.active_weights() {
+        let sol_eq = if let Some(w) = self.active_weights() {
             let y_solve: Vec<f64> = y_tilde
                 .iter()
                 .zip(w.iter())
@@ -804,6 +815,11 @@ impl PreparedFeOls {
         } else {
             col_to_vec(self.qr.solve_ls(col_ref_from_slice(y_tilde))?.as_ref())
         };
+        let coefficients: Vec<f64> = sol_eq
+            .into_iter()
+            .zip(self.col_scales.iter())
+            .map(|(b, &s)| b / s)
+            .collect();
 
         self.assemble_outcome_fit(
             y,
@@ -961,7 +977,7 @@ impl PreparedFeOls {
 
         let mut fits = Vec::with_capacity(ys.len());
         let mut solve_and_push = |col_idx: usize, y_tilde: &[f64]| -> SoResult<()> {
-            let coefficients = if let Some(ref sw) = sqrt_w {
+            let sol_eq = if let Some(ref sw) = sqrt_w {
                 for ((slot, &yi), &s) in y_solve_buf.iter_mut().zip(y_tilde.iter()).zip(sw.iter()) {
                     *slot = s * yi;
                 }
@@ -969,6 +985,11 @@ impl PreparedFeOls {
             } else {
                 col_to_vec(self.qr.solve_ls(col_ref_from_slice(y_tilde))?.as_ref())
             };
+            let coefficients: Vec<f64> = sol_eq
+                .into_iter()
+                .zip(self.col_scales.iter())
+                .map(|(b, &s)| b / s)
+                .collect();
             fits.push(self.assemble_outcome_fit(
                 ys[col_idx],
                 y_tilde,
@@ -1170,12 +1191,30 @@ impl FeOlsModel {
         let input_weights = config.weights.clone();
         let active_weights = active_weights_norm.as_deref().or(input_weights.as_deref());
 
-        let qr = if let Some(w) = active_weights {
-            let x_weighted = Mat::from_fn(n_active, p, |i, j| w[i].sqrt() * x_tilde[(i, j)]);
-            ColPivQrSolver::factor(x_weighted.as_ref(), None)?
-        } else {
-            ColPivQrSolver::factor(x_tilde.as_ref(), None)?
-        };
+        // Pre-demeaned weighted active column 2-norm scales preserve FE-absorbed / collinear
+        // column dropping (`rank < p`) while keeping mixed-scale full-rank designs (e.g. [1e-10, 1e10])
+        // at O(1) inside ColPivQrSolver.
+        let mut col_scales = Vec::with_capacity(p);
+        for j in 0..p {
+            let mut ss = 0.0_f64;
+            for (pos, &orig_i) in active_indices.iter().enumerate() {
+                let v = x[(orig_i, j)];
+                let wv = active_weights.map_or(v, |w| w[pos].sqrt() * v);
+                ss += wv * wv;
+            }
+            let norm = ss.sqrt();
+            col_scales.push(if norm.is_finite() && norm > 0.0 {
+                exact_pow2_scale(norm)
+            } else {
+                1.0
+            });
+        }
+
+        let x_qr = Mat::from_fn(n_active, p, |i, j| {
+            let v = x_tilde[(i, j)] / col_scales[j];
+            active_weights.map_or(v, |w| w[i].sqrt() * v)
+        });
+        let qr = ColPivQrSolver::factor(x_qr.as_ref(), None)?;
         let rank = qr.rank();
         if rank == 0 {
             return Err(SoError::SingularMatrix(
@@ -1193,7 +1232,11 @@ impl FeOlsModel {
             });
         }
 
-        let bread = qr.xtx_pinv()?;
+        let bread_eq = qr.xtx_pinv()?;
+        let mut bread = Mat::from_fn(p, p, |i, j| {
+            (bread_eq[(i, j)] / col_scales[i]) / col_scales[j]
+        });
+        symmetrize(&mut bread);
         let default_active_vcov = config.vcov.subset(active_indices, n_input)?;
         let default_df_resid_vcov = compute_vcov_df_resid(
             n_active,
@@ -1218,6 +1261,7 @@ impl FeOlsModel {
             fe_state,
             x_tilde,
             qr,
+            col_scales,
             bread,
             hat_diag: OnceLock::new(),
             rank,
@@ -1943,9 +1987,28 @@ impl RandomEffectsModel {
         let sum_inv_t: f64 = entity_list.iter().map(|e| 1.0 / (e.1.len() as f64)).sum();
         let t_harmonic = (n_entities as f64) / sum_inv_t;
 
+        // Pre-demeaned input column scales so variance-component QR stages handle mixed-scale
+        // regressors (e.g. [1, 1e-10, 1e10]) without dropping valid small-scale columns while
+        // still dropping time-invariant columns (e.g. intercept) in within-demeaned regressions.
+        let mut x_scales = Vec::with_capacity(p);
+        for j in 0..p {
+            let mut ss = 0.0_f64;
+            for i in 0..n {
+                let v = x[(i, j)];
+                ss += v * v;
+            }
+            let norm = ss.sqrt();
+            x_scales.push(if norm.is_finite() && norm > 0.0 {
+                exact_pow2_scale(norm)
+            } else {
+                1.0
+            });
+        }
+
         let (sigma_u2, sigma_alpha2) = match config.method {
             ReVarianceMethod::SwamyArora => {
-                let (rss_w, k_w) = solve_rss_and_rank(x_within.as_ref(), &y_within)?;
+                let (rss_w, k_w) =
+                    solve_rss_and_rank(x_within.as_ref(), &y_within, &x_scales, Some(1e-10))?;
                 let df_w = (n as f64) - (n_entities as f64) - (k_w as f64);
                 if df_w <= 0.0 {
                     return Err(SoError::InsufficientObservations {
@@ -1956,7 +2019,8 @@ impl RandomEffectsModel {
                 }
                 let s2_u = (rss_w / df_w).max(0.0);
 
-                let (rss_b, k_b) = solve_rss_and_rank(x_between.as_ref(), &y_between)?;
+                let (rss_b, k_b) =
+                    solve_rss_and_rank(x_between.as_ref(), &y_between, &x_scales, None)?;
                 let df_b = (n_entities as f64) - (k_b as f64);
                 if df_b <= 0.0 {
                     return Err(SoError::InsufficientObservations {
@@ -1970,9 +2034,10 @@ impl RandomEffectsModel {
                 (s2_u, s2_a)
             }
             ReVarianceMethod::WallaceHussain => {
-                let qr_pool = ColPivQrSolver::factor(x, None)?;
-                let beta_pool = col_to_vec(qr_pool.solve_ls(col_ref_from_slice(y))?.as_ref());
-                let fit_pool = mat_vec_mul(x, &beta_pool);
+                let x_eq = Mat::from_fn(n, p, |i, j| x[(i, j)] / x_scales[j]);
+                let qr_pool = ColPivQrSolver::factor(x_eq.as_ref(), None)?;
+                let beta_pool_eq = col_to_vec(qr_pool.solve_ls(col_ref_from_slice(y))?.as_ref());
+                let fit_pool = mat_vec_mul(x_eq.as_ref(), &beta_pool_eq);
                 let resid_pool: Vec<f64> = y
                     .iter()
                     .zip(fit_pool.iter())
@@ -1997,13 +2062,19 @@ impl RandomEffectsModel {
                 (s2_u, s2_a)
             }
             ReVarianceMethod::Nerlove => {
-                let qr_w = ColPivQrSolver::factor(x_within.as_ref(), None)?;
-                let beta_w = if qr_w.rank() > 0 {
+                let x_w_eq = Mat::from_fn(n, p, |i, j| x_within[(i, j)] / x_scales[j]);
+                let qr_w = ColPivQrSolver::factor(x_w_eq.as_ref(), Some(1e-10))?;
+                let beta_w_eq = if qr_w.rank() > 0 {
                     col_to_vec(qr_w.solve_ls(col_ref_from_slice(&y_within))?.as_ref())
                 } else {
                     vec![0.0_f64; p]
                 };
-                let fit_w = mat_vec_mul(x_within.as_ref(), &beta_w);
+                let beta_w: Vec<f64> = beta_w_eq
+                    .iter()
+                    .zip(x_scales.iter())
+                    .map(|(&b, &s)| b / s)
+                    .collect();
+                let fit_w = mat_vec_mul(x_w_eq.as_ref(), &beta_w_eq);
                 let rss_w: f64 = y_within
                     .iter()
                     .zip(fit_w.iter())
@@ -2056,13 +2127,9 @@ impl RandomEffectsModel {
             x[(r, j)] - thetas[ei] * entity_list[ei].3[j]
         });
 
-        let qr_gls = ColPivQrSolver::factor(x_star.as_ref(), None)?;
+        let (qr_gls, gls_scales) =
+            equilibrated_qr_full_rank(x_star.as_ref(), "RandomEffectsModel")?;
         let rank = qr_gls.rank();
-        if rank == 0 {
-            return Err(SoError::SingularMatrix(
-                "RandomEffectsModel: quasi-demeaned design matrix has numerical rank 0".to_owned(),
-            ));
-        }
         let df_resid = (n as f64) - (rank as f64);
         if df_resid <= 0.0 {
             return Err(SoError::InsufficientObservations {
@@ -2072,8 +2139,8 @@ impl RandomEffectsModel {
             });
         }
 
-        let coefficients = col_to_vec(qr_gls.solve_ls(col_ref_from_slice(&y_star))?.as_ref());
-        let bread = qr_gls.xtx_pinv()?;
+        let coefficients = equilibrated_ls_vec(&qr_gls, &gls_scales, &y_star)?;
+        let bread = equilibrated_xtx_inv(&qr_gls, &gls_scales)?;
         let hat_diag = qr_gls.hat_diag();
 
         let fitted_gls = mat_vec_mul(x_star.as_ref(), &coefficients);
@@ -2192,15 +2259,21 @@ impl RandomEffectsModel {
     }
 }
 
-fn solve_rss_and_rank(x: MatRef<'_, f64>, y: &[f64]) -> SoResult<(f64, usize)> {
-    let qr = ColPivQrSolver::factor(x, None)?;
+fn solve_rss_and_rank(
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    scales: &[f64],
+    tol: Option<f64>,
+) -> SoResult<(f64, usize)> {
+    let x_eq = Mat::from_fn(x.nrows(), x.ncols(), |i, j| x[(i, j)] / scales[j]);
+    let qr = ColPivQrSolver::factor(x_eq.as_ref(), tol)?;
     let rank = qr.rank();
     if rank == 0 {
         let rss: f64 = y.iter().map(|&yi| yi * yi).sum();
         return Ok((rss, 0));
     }
-    let beta = col_to_vec(qr.solve_ls(col_ref_from_slice(y))?.as_ref());
-    let fitted = mat_vec_mul(x, &beta);
+    let beta_eq = col_to_vec(qr.solve_ls(col_ref_from_slice(y))?.as_ref());
+    let fitted = mat_vec_mul(x_eq.as_ref(), &beta_eq);
     let rss: f64 = y
         .iter()
         .zip(fitted.iter())
@@ -2318,13 +2391,8 @@ fn fit_panel_linear_core(
 ) -> SoResult<PanelLinearFit> {
     let n = x.nrows();
     let p = x.ncols();
-    let qr = ColPivQrSolver::factor(x, None)?;
+    let (qr, x_scales) = equilibrated_qr_full_rank(x, estimator_name)?;
     let rank = qr.rank();
-    if rank == 0 {
-        return Err(SoError::SingularMatrix(format!(
-            "{estimator_name}: design matrix has numerical rank 0"
-        )));
-    }
     let df_resid = (n as f64) - (rank as f64);
     if df_resid <= 0.0 {
         return Err(SoError::InsufficientObservations {
@@ -2334,8 +2402,8 @@ fn fit_panel_linear_core(
         });
     }
 
-    let coefficients = col_to_vec(qr.solve_ls(col_ref_from_slice(y))?.as_ref());
-    let bread = qr.xtx_pinv()?;
+    let coefficients = equilibrated_ls_vec(&qr, &x_scales, y)?;
+    let bread = equilibrated_xtx_inv(&qr, &x_scales)?;
     let hat_diag = qr.hat_diag();
     let fitted = mat_vec_mul(x, &coefficients);
     let residuals: Vec<f64> = y
@@ -3538,10 +3606,26 @@ fn arellano_bond_ar_test(
     let l = ztw.nrows();
     let k = ztw.ncols();
 
-    let mut w_stat = 0.0_f64;
-    let mut d0 = 0.0_f64;
-    let mut q_vec = vec![0.0_f64; k];
-    let mut c_vec = vec![0.0_f64; l];
+    // Scale residuals by an exact power of two of their RMS so quartic variance terms
+    // never underflow/overflow at extreme outcome scales.
+    let mut sum_e2 = 0.0_f64;
+    let mut cnt_e = 0usize;
+    for (blk, e_i) in blocks.iter().zip(resids.iter()) {
+        for &ei in e_i.iter().take(blk.n_diff) {
+            sum_e2 += ei * ei;
+            cnt_e += 1;
+        }
+    }
+    if cnt_e == 0 || !sum_e2.is_finite() || sum_e2 <= 0.0 {
+        return None;
+    }
+    let r_scale = exact_pow2_scale((sum_e2 / (cnt_e as f64)).sqrt());
+    let inv_r = 1.0 / r_scale;
+
+    let mut w_stat_norm = 0.0_f64;
+    let mut d0_norm = 0.0_f64;
+    let mut q_norm = vec![0.0_f64; k];
+    let mut c_norm = vec![0.0_f64; l];
     let mut pair_count = 0usize;
 
     for (blk, e_i) in blocks.iter().zip(resids.iter()) {
@@ -3556,7 +3640,7 @@ fn arellano_bond_ar_test(
             if t >= order
                 && let Some(&r_prev) = time_to_row.get(&(t - order))
             {
-                e_lag[r] = e_i[r_prev];
+                e_lag[r] = e_i[r_prev] * inv_r;
                 has_pair = true;
                 pair_count += 1;
             }
@@ -3566,12 +3650,12 @@ fn arellano_bond_ar_test(
         }
         let mut prod_i = 0.0_f64;
         for (&el, &ei) in e_lag.iter().zip(e_i.iter().take(nd)) {
-            prod_i += el * ei;
+            prod_i += el * (ei * inv_r);
         }
-        w_stat += prod_i;
-        d0 += prod_i * prod_i;
+        w_stat_norm += prod_i;
+        d0_norm += prod_i * prod_i;
 
-        for (j, slot) in q_vec.iter_mut().enumerate() {
+        for (j, slot) in q_norm.iter_mut().enumerate() {
             let mut acc = 0.0_f64;
             for (r, &el) in e_lag.iter().enumerate() {
                 acc += el * blk.w[(r, j)];
@@ -3579,8 +3663,9 @@ fn arellano_bond_ar_test(
             *slot += acc;
         }
 
-        let gi = mat_t_vec_mul(blk.z.as_ref(), e_i);
-        for (slot, &g_val) in c_vec.iter_mut().zip(gi.iter()) {
+        let e_norm: Vec<f64> = e_i.iter().map(|&v| v * inv_r).collect();
+        let gi = mat_t_vec_mul(blk.z.as_ref(), &e_norm);
+        for (slot, &g_val) in c_norm.iter_mut().zip(gi.iter()) {
             *slot += prod_i * g_val;
         }
     }
@@ -3589,27 +3674,31 @@ fn arellano_bond_ar_test(
         return None;
     }
 
-    // d2 = -2 * q' B (W'Z) W c, d3 = q' V q
-    let wc = mat_vec_mul(w_mat, &c_vec);
+    // d2_norm = -2 * q_norm' B (W'Z) W c_norm = d2 / r_scale^4,
+    // d3_norm = q_norm' (V / r_scale^2) q_norm = d3 / r_scale^4.
+    let wc = mat_vec_mul(w_mat, &c_norm);
     let ztw_wc = mat_t_vec_mul(ztw, &wc);
     let b_ztw_wc = mat_vec_mul(bread, &ztw_wc);
-    let d2: f64 = -2.0
-        * q_vec
+    let d2_norm: f64 = -2.0
+        * q_norm
             .iter()
             .zip(b_ztw_wc.iter())
             .map(|(&q, &v)| q * v)
             .sum::<f64>();
-    let d3 = quad_form(&q_vec, vcov);
-    let var = d0 + d2 + d3;
-    let denom = if var > 1e-24 {
-        var.sqrt()
-    } else if d0 > 1e-24 {
-        d0.sqrt()
+    let vcov_norm = Mat::from_fn(k, k, |i, j| (vcov[(i, j)] * inv_r) * inv_r);
+    let d3_norm = quad_form(&q_norm, vcov_norm.as_ref());
+    let var_norm = d0_norm + d2_norm + d3_norm;
+    let var_tol = 64.0 * f64::EPSILON * d0_norm;
+    let denom_norm = if var_norm > var_tol && var_norm.is_finite() {
+        var_norm.sqrt()
+    } else if d0_norm > 0.0 && d0_norm.is_finite() {
+        d0_norm.sqrt()
     } else {
         return None;
     };
-    let z = w_stat / denom;
+    let z = w_stat_norm / denom_norm;
     let p_value = normal_two_sided_p(z);
+    let w_stat = (w_stat_norm * r_scale) * r_scale;
 
     Some(HypothesisTest {
         test_name: format!("Arellano-Bond AR({order}) test"),

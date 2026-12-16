@@ -9,16 +9,15 @@ use so_core::{
     Alternative, ConfInt, HacKernel, HypothesisTest, SoError, SoResult, SummaryTable, VcovKind,
     validate_positive,
 };
-use so_linalg::{
-    CholeskySolver, ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, gram_xtx,
-    validate_finite_mat,
-};
+use so_linalg::{ColPivQrSolver, Mat, MatRef, gram_xtx, validate_finite_mat};
 use so_reg::{VcovRequest, compute_sandwich_vcov};
 
 use crate::utils::{
-    CoefTableInput, build_summary_table, chi2_sf, f_sf, invert_symmetric, mat_mul, mat_mul_t,
-    mat_vec_mul, quad_form, resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize,
-    t_inference, validate_alpha, validate_xy,
+    CoefTableInput, build_summary_table, chi2_sf, cholesky_inverse_lower_strict,
+    equilibrated_ls_mat, equilibrated_ls_vec, equilibrated_projected_qr_full_rank,
+    equilibrated_qr_full_rank, equilibrated_xtx_inv, exact_pow2_scale, f_sf, invert_symmetric,
+    mat_mul, mat_mul_t, mat_vec_mul, quad_form, resolve_col_names, serde_mat, std_errors_from_vcov,
+    symmetrize, t_inference, validate_alpha, validate_xy,
 };
 
 // ============================================================================
@@ -219,12 +218,13 @@ impl SurModel {
         let (n, m, col_offsets, k_total, eq_names) =
             validate_system_equations("SurModel", equations)?;
 
-        // Initial equation-by-equation OLS residuals.
+        // Initial equation-by-equation OLS residuals (strict full-rank per equation).
         let mut residuals = Mat::<f64>::zeros(n, m);
         let mut beta = vec![0.0_f64; k_total];
         for (eq_idx, eq) in equations.iter().enumerate() {
-            let qr = ColPivQrSolver::factor(eq.x, None)?;
-            let b_m = col_to_vec(qr.solve_ls(col_ref_from_slice(eq.y))?.as_ref());
+            let (qr, eq_scales) =
+                equilibrated_qr_full_rank(eq.x, &format!("SurModel equation `{}`", eq.name))?;
+            let b_m = equilibrated_ls_vec(&qr, &eq_scales, eq.y)?;
             let fit_m = mat_vec_mul(eq.x, &b_m);
             let offset = col_offsets[eq_idx];
             for (j, &bj) in b_m.iter().enumerate() {
@@ -243,12 +243,13 @@ impl SurModel {
 
         for iter in 1..=max_iters {
             iterations = iter;
-            let p_whiten = cholesky_inverse_lower(sigma.as_ref())?;
+            let p_whiten = cholesky_inverse_lower_strict(sigma.as_ref(), "SurModel::fit")?;
             let (x_w, y_w) =
                 whiten_system_qr(equations, None, p_whiten.as_ref(), &col_offsets, k_total);
-            let qr_sys = ColPivQrSolver::factor(x_w.as_ref(), None)?;
-            let beta_new = col_to_vec(qr_sys.solve_ls(col_ref_from_slice(&y_w))?.as_ref());
-            vcov = qr_sys.xtx_pinv()?;
+            let (qr_sys, sys_scales) =
+                equilibrated_qr_full_rank(x_w.as_ref(), "SurModel::fit system")?;
+            let beta_new = equilibrated_ls_vec(&qr_sys, &sys_scales, &y_w)?;
+            vcov = equilibrated_xtx_inv(&qr_sys, &sys_scales)?;
 
             let max_diff = beta
                 .iter()
@@ -409,8 +410,19 @@ impl ThreeSlsModel {
         }
         validate_finite_mat("instruments", instruments)?;
 
-        // Stage 1: Project every equation's design matrix onto col(Z).
-        let qr_z = ColPivQrSolver::factor(instruments, None)?;
+        // Stage 1: Column-equilibrated projection of every equation's design matrix onto col(Z).
+        let l_inst = instruments.ncols();
+        let mut z_scales = Vec::with_capacity(l_inst);
+        for j in 0..l_inst {
+            let mut ss = 0.0_f64;
+            for i in 0..n {
+                let v = instruments[(i, j)];
+                ss += v * v;
+            }
+            z_scales.push(exact_pow2_scale(ss.sqrt()));
+        }
+        let z_eq = Mat::from_fn(n, l_inst, |i, j| instruments[(i, j)] / z_scales[j]);
+        let qr_z = ColPivQrSolver::factor(z_eq.as_ref(), None)?;
         let z_rank = qr_z.rank();
         let mut x_hats: Vec<Mat<f64>> = Vec::with_capacity(m);
         let mut residuals = Mat::<f64>::zeros(n, m);
@@ -426,10 +438,14 @@ impl ThreeSlsModel {
                     eq.x.ncols()
                 )));
             }
-            let pi_m = qr_z.solve_ls_mat(eq.x)?;
-            let x_hat_m = mat_mul(instruments, pi_m.as_ref());
-            let qr_xh = ColPivQrSolver::factor(x_hat_m.as_ref(), None)?;
-            let b_m = col_to_vec(qr_xh.solve_ls(col_ref_from_slice(eq.y))?.as_ref());
+            let pi_eq = qr_z.solve_ls_mat(eq.x)?;
+            let x_hat_m = mat_mul(z_eq.as_ref(), pi_eq.as_ref());
+            let (qr_xh, xh_scales) = equilibrated_projected_qr_full_rank(
+                eq.x,
+                x_hat_m.as_ref(),
+                &format!("ThreeSlsModel equation `{}` projected design", eq.name),
+            )?;
+            let b_m = equilibrated_ls_vec(&qr_xh, &xh_scales, eq.y)?;
             // Structural residuals use original X_m!
             let fit_m = mat_vec_mul(eq.x, &b_m);
             let offset = col_offsets[eq_idx];
@@ -451,7 +467,7 @@ impl ThreeSlsModel {
 
         for iter in 1..=max_iters {
             iterations = iter;
-            let p_whiten = cholesky_inverse_lower(sigma.as_ref())?;
+            let p_whiten = cholesky_inverse_lower_strict(sigma.as_ref(), "ThreeSlsModel::fit")?;
             let (xh_w, y_w) = whiten_system_qr(
                 equations,
                 Some(&x_hats),
@@ -459,9 +475,10 @@ impl ThreeSlsModel {
                 &col_offsets,
                 k_total,
             );
-            let qr_sys = ColPivQrSolver::factor(xh_w.as_ref(), None)?;
-            let beta_new = col_to_vec(qr_sys.solve_ls(col_ref_from_slice(&y_w))?.as_ref());
-            vcov = qr_sys.xtx_pinv()?;
+            let (qr_sys, sys_scales) =
+                equilibrated_qr_full_rank(xh_w.as_ref(), "ThreeSlsModel::fit system")?;
+            let beta_new = equilibrated_ls_vec(&qr_sys, &sys_scales, &y_w)?;
+            vcov = equilibrated_xtx_inv(&qr_sys, &sys_scales)?;
 
             let max_diff = beta
                 .iter()
@@ -578,27 +595,6 @@ fn compute_sigma_matrix(
         }
     }
     sigma
-}
-
-fn cholesky_inverse_lower(sigma: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
-    let m = sigma.nrows();
-    if let Ok(chol) = CholeskySolver::factor(sigma) {
-        let eye = Mat::<f64>::identity(m, m);
-        return chol.solve_lower_mat(eye.as_ref());
-    }
-    // Diagonal tiny ridge fallback if cross-equation residuals are nearly collinear.
-    let mut reg = sigma.to_owned();
-    let mut max_diag = 0.0_f64;
-    for i in 0..m {
-        max_diag = max_diag.max(reg[(i, i)].abs());
-    }
-    let eps = 1e-10 * max_diag.max(1.0);
-    for i in 0..m {
-        reg[(i, i)] += eps;
-    }
-    let chol = CholeskySolver::factor(reg.as_ref())?;
-    let eye = Mat::<f64>::identity(m, m);
-    chol.solve_lower_mat(eye.as_ref())
 }
 
 fn whiten_system_qr(
@@ -986,8 +982,9 @@ impl FamaMacBeth {
         let f_design = Mat::from_fn(t_len, k_factors + 1, |t, j| {
             if j == 0 { 1.0 } else { f_sorted[(t, j - 1)] }
         });
-        let qr_ts = ColPivQrSolver::factor(f_design.as_ref(), None)?;
-        let ts_coef = qr_ts.solve_ls_mat(r_sorted.as_ref())?; // (K + 1) x N
+        let (qr_ts, ts_scales) =
+            equilibrated_qr_full_rank(f_design.as_ref(), "FamaMacBeth Pass-1 factors")?;
+        let ts_coef = equilibrated_ls_mat(&qr_ts, &ts_scales, r_sorted.as_ref())?; // (K + 1) x N
         let alphas: Vec<f64> = (0..n_assets).map(|i| ts_coef[(0, i)]).collect();
         let betas = Mat::from_fn(n_assets, k_factors, |i, k| ts_coef[(k + 1, i)]);
         let ts_fitted = mat_mul(f_design.as_ref(), ts_coef.as_ref());
@@ -1046,14 +1043,12 @@ impl FamaMacBeth {
                 betas[(i, j)]
             }
         });
-        let qr_cs = ColPivQrSolver::factor(x_cs.as_ref(), None)?;
-        if qr_cs.rank() < p_cs {
-            return Err(SoError::SingularMatrix(
-                "FamaMacBeth Pass-2 cross-sectional beta matrix is rank-deficient".to_owned(),
-            ));
-        }
+        let (qr_cs, cs_scales) = equilibrated_qr_full_rank(
+            x_cs.as_ref(),
+            "FamaMacBeth Pass-2 cross-sectional beta matrix",
+        )?;
         let r_trans = Mat::from_fn(n_assets, t_len, |i, t| r_sorted[(t, i)]);
-        let lambda_cols = qr_cs.solve_ls_mat(r_trans.as_ref())?; // p_cs x T
+        let lambda_cols = equilibrated_ls_mat(&qr_cs, &cs_scales, r_trans.as_ref())?; // p_cs x T
         let lambda_series = Mat::from_fn(t_len, p_cs, |t, j| lambda_cols[(j, t)]);
 
         // Mean cross-sectional R^2.
@@ -1076,7 +1071,7 @@ impl FamaMacBeth {
                 let d = r_sorted[(t, i)] - r_mean;
                 tss_t += d * d;
             }
-            if tss_t > 1e-24 {
+            if tss_t > 0.0 {
                 r2_sum += 1.0 - rss_t / tss_t;
             }
         }
@@ -1126,7 +1121,7 @@ impl FamaMacBeth {
         let sigma_f_inv = invert_symmetric(sigma_f_unbiased.as_ref())?;
         let shanken_factor = quad_form(lambda_f, sigma_f_inv.as_ref()).max(0.0);
 
-        let xtx_inv = qr_cs.xtx_pinv()?;
+        let xtx_inv = equilibrated_xtx_inv(&qr_cs, &cs_scales)?;
         let a_mat = mat_mul_t(xtx_inv.as_ref(), x_cs.as_ref()); // p_cs x N
         let a_se = mat_mul(a_mat.as_ref(), sigma_e_unbiased.as_ref());
         let a_se_at = mat_mul_t(a_se.as_ref(), a_mat.as_ref());

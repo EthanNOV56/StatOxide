@@ -289,26 +289,52 @@ fn find_next_delta_beta(
     if ess_full >= target_ess {
         return (rem, ess_full, log_z_full);
     }
-    let mut lo = 0.0_f64;
+
+    // Smallest representable step that strictly advances beta_cur (down to f64::MIN_POSITIVE at beta = 0).
+    let min_step = if beta_cur > 0.0 {
+        (beta_cur * f64::EPSILON).max(f64::MIN_POSITIVE).min(rem)
+    } else {
+        f64::MIN_POSITIVE.min(rem)
+    };
+
+    // Geometric bracketing down to min_step so steep likelihoods (delta_beta ~ 1e-19..1e-200)
+    // find an exact ESS bracket without collapsing particles to a single clone.
     let mut hi = rem;
+    let mut lo = (0.5 * rem).max(min_step);
+    loop {
+        let (ess_lo, log_z_lo) = ess_and_weights(liks, lo, scaled);
+        if ess_lo >= target_ess {
+            break;
+        }
+        if lo <= min_step {
+            return (min_step, ess_lo, log_z_lo);
+        }
+        hi = lo;
+        lo = (0.25 * lo).max(min_step);
+    }
+
     for _ in 0..60 {
         let mid = 0.5 * (lo + hi);
+        if mid <= lo || mid >= hi {
+            break;
+        }
         let (ess_mid, _) = ess_and_weights(liks, mid, scaled);
         if ess_mid >= target_ess {
             lo = mid;
         } else {
             hi = mid;
         }
-        if hi - lo <= 1e-12 * rem.max(1.0) {
+        if hi - lo <= 1e-12 * hi {
             break;
         }
     }
-    let chosen = hi.max(1e-12_f64.min(rem));
+    let chosen = lo.max(min_step);
     let (ess, log_z_inc) = ess_and_weights(liks, chosen, scaled);
     (chosen, ess, log_z_inc)
 }
 
-/// Compute weighted empirical covariance $\hat{\Sigma}_w$ across particles and its SPD Cholesky factor.
+/// Compute weighted empirical covariance $\hat{\Sigma}_w$ across particles and its SPD Cholesky factor
+/// using trace-relative diagonal shrinkage and exact power-of-two equilibration.
 fn weighted_covariance_and_chol(
     particles: &[Vec<f64>],
     weights: &[f64],
@@ -335,27 +361,55 @@ fn weighted_covariance_and_chol(
     }
     for i in 0..dim {
         for j in 0..=i {
-            let v = cov[(i, j)] / denom + if i == j { 1e-6 } else { 0.0 };
+            let v = cov[(i, j)] / denom;
             cov[(i, j)] = v;
             cov[(j, i)] = v;
         }
     }
 
-    let spd_cov = if CholeskySolver::factor(cov.as_ref()).is_ok() {
-        cov
-    } else if let Ok(evd) = SymEigSolver::factor(cov.as_ref()) {
-        evd.nearest_psd(1e-6)
+    let trace_avg = (0..dim).map(|i| cov[(i, i)].max(0.0)).sum::<f64>() / (dim as f64);
+    if !trace_avg.is_finite() || trace_avg <= 0.0 {
+        let eye = Mat::<f64>::identity(dim, dim);
+        return (eye.clone(), eye);
+    }
+    let min_var = 1e-12 * trace_avg;
+    for i in 0..dim {
+        let vi = cov[(i, i)].max(min_var);
+        cov[(i, i)] = vi + 1e-6 * vi;
+    }
+
+    // Power-of-two diagonal equilibration so Cholesky never underflows at sub-1e-16 variances.
+    let scales: Vec<f64> = (0..dim)
+        .map(|i| {
+            let sd = cov[(i, i)].sqrt();
+            let exp = (sd.log2().round() as i32).clamp(-1022, 1023);
+            2.0_f64.powi(-exp)
+        })
+        .collect();
+    let c = Mat::from_fn(dim, dim, |i, j| scales[i] * cov[(i, j)] * scales[j]);
+    let c_spd = if CholeskySolver::factor(c.as_ref()).is_ok() {
+        c
+    } else if let Ok(evd) = SymEigSolver::factor(c.as_ref()) {
+        evd.nearest_psd(1e-12)
     } else {
         Mat::<f64>::identity(dim, dim)
     };
 
-    let l_mat = if let Ok(ch) = CholeskySolver::factor(spd_cov.as_ref()) {
-        let l = ch.lower_factor();
-        Mat::from_fn(dim, dim, |i, j| if j <= i { l[(i, j)] } else { 0.0 })
+    if let Ok(ch) = CholeskySolver::factor(c_spd.as_ref()) {
+        let lc = ch.lower_factor();
+        let spd_cov = Mat::from_fn(dim, dim, |i, j| c_spd[(i, j)] / (scales[i] * scales[j]));
+        let l_mat = Mat::from_fn(
+            dim,
+            dim,
+            |i, j| {
+                if j <= i { lc[(i, j)] / scales[i] } else { 0.0 }
+            },
+        );
+        (spd_cov, l_mat)
     } else {
-        Mat::<f64>::identity(dim, dim)
-    };
-    (spd_cov, l_mat)
+        let eye = Mat::<f64>::identity(dim, dim);
+        (eye.clone(), eye)
+    }
 }
 
 struct SmcChainOutput {

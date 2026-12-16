@@ -605,7 +605,7 @@ impl EuclideanMetric {
         let mut inv_mass = Vec::with_capacity(var.len());
         let mut sqrt_mass = Vec::with_capacity(var.len());
         for &v in var {
-            let clamped = v.clamp(1e-10, 1e10);
+            let clamped = v.clamp(1e-200, 1e200);
             inv_mass.push(clamped);
             sqrt_mass.push(1.0 / clamped.sqrt());
         }
@@ -617,21 +617,38 @@ impl EuclideanMetric {
 
     fn from_dense_cov(cov: Mat<f64>) -> Self {
         let d = cov.nrows();
-        let spd = if let Ok(ch) = CholeskySolver::factor(cov.as_ref()) {
-            let l = ch.lower_factor();
-            let l_owned = Mat::from_fn(d, d, |i, j| if j <= i { l[(i, j)] } else { 0.0 });
-            return Self::Dense {
-                inv_mass: cov,
-                chol_lower: l_owned,
-            };
-        } else if let Ok(evd) = SymEigSolver::factor(cov.as_ref()) {
-            evd.nearest_psd(1e-6)
+        let trace_avg = (0..d).map(|i| cov[(i, i)].max(0.0)).sum::<f64>() / (d as f64);
+        if !trace_avg.is_finite() || trace_avg <= 0.0 {
+            return Self::Unit { dim: d };
+        }
+        let min_var = 1e-12 * trace_avg;
+        let scales: Vec<f64> = (0..d)
+            .map(|i| {
+                let sd = cov[(i, i)].max(min_var).sqrt();
+                let exp = (sd.log2().round() as i32).clamp(-1022, 1023);
+                2.0_f64.powi(-exp)
+            })
+            .collect();
+        let c = Mat::from_fn(d, d, |i, j| {
+            scales[i] * (0.5 * (cov[(i, j)] + cov[(j, i)])) * scales[j]
+        });
+        let c_spd = if CholeskySolver::factor(c.as_ref()).is_ok() {
+            c
+        } else if let Ok(evd) = SymEigSolver::factor(c.as_ref()) {
+            evd.nearest_psd(1e-12)
         } else {
-            Mat::<f64>::identity(d, d)
+            return Self::Unit { dim: d };
         };
-        if let Ok(ch) = CholeskySolver::factor(spd.as_ref()) {
-            let l = ch.lower_factor();
-            let l_owned = Mat::from_fn(d, d, |i, j| if j <= i { l[(i, j)] } else { 0.0 });
+        if let Ok(ch) = CholeskySolver::factor(c_spd.as_ref()) {
+            let lc = ch.lower_factor();
+            let spd = Mat::from_fn(d, d, |i, j| c_spd[(i, j)] / (scales[i] * scales[j]));
+            let l_owned = Mat::from_fn(
+                d,
+                d,
+                |i, j| {
+                    if j <= i { lc[(i, j)] / scales[i] } else { 0.0 }
+                },
+            );
             Self::Dense {
                 inv_mass: spd,
                 chol_lower: l_owned,
@@ -856,37 +873,58 @@ impl WelfordCov {
         }
     }
 
-    /// Stan shrinkage regularized diagonal variance: `(n/(n+5)) * var + (5/(n+5)) * 1e-3`.
+    /// Scale-invariant trace-relative regularized diagonal variance.
     fn regularized_var(&self) -> Option<Vec<f64>> {
         if self.count < 2 {
             return None;
         }
         let n = self.count as f64;
         let inv_nm1 = 1.0 / (n - 1.0);
-        let w = n / (n + 5.0);
-        let prior = (5.0 / (n + 5.0)) * 1e-3;
-        let mut out = Vec::with_capacity(self.dim);
-        for &m2 in &self.m2_diag {
-            let v = (m2 * inv_nm1).max(0.0);
-            out.push((w * v + prior).clamp(1e-10, 1e10));
+        let raw_vars: Vec<f64> = self
+            .m2_diag
+            .iter()
+            .map(|&m2| (m2 * inv_nm1).max(0.0))
+            .collect();
+        let trace_avg = raw_vars.iter().sum::<f64>() / (self.dim as f64);
+        if !trace_avg.is_finite() || trace_avg <= 0.0 {
+            return None;
         }
+        let shrink = 5.0 / (n + 5.0);
+        let min_var = 1e-12 * trace_avg;
+        let out = raw_vars
+            .iter()
+            .map(|&v| ((1.0 - shrink) * v + shrink * v.max(min_var)).clamp(1e-200, 1e200))
+            .collect();
         Some(out)
     }
 
-    /// Stan shrinkage regularized dense covariance: `(n/(n+5)) * cov + (5/(n+5)) * 1e-3 * I`.
+    /// Scale-invariant trace-relative shrinkage regularized dense covariance:
+    /// `(1 - shrink) * sample_cov + shrink * diag(var_j.max(1e-12 * trace_avg))`.
     fn regularized_cov(&self) -> Option<Mat<f64>> {
         if self.count < 2 || !self.dense {
             return None;
         }
         let n = self.count as f64;
         let inv_nm1 = 1.0 / (n - 1.0);
-        let w = n / (n + 5.0);
-        let prior = (5.0 / (n + 5.0)) * 1e-3;
+        let trace_avg = (0..self.dim)
+            .map(|i| (self.m2_mat[i * self.dim + i] * inv_nm1).max(0.0))
+            .sum::<f64>()
+            / (self.dim as f64);
+        if !trace_avg.is_finite() || trace_avg <= 0.0 {
+            return None;
+        }
+        let shrink = 5.0 / (n + 5.0);
+        let min_var = 1e-12 * trace_avg;
         let mut cov = Mat::<f64>::zeros(self.dim, self.dim);
         for i in 0..self.dim {
             for j in 0..=i {
                 let c = self.m2_mat[i * self.dim + j] * inv_nm1;
-                let entry = w * c + if i == j { prior } else { 0.0 };
+                let entry = if i == j {
+                    let v = c.max(0.0);
+                    (1.0 - shrink) * v + shrink * v.max(min_var)
+                } else {
+                    (1.0 - shrink) * c
+                };
                 cov[(i, j)] = entry;
                 cov[(j, i)] = entry;
             }

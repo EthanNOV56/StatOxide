@@ -35,10 +35,48 @@ use so_special::{
 
 use crate::nonparametric::KaplanMeier;
 use crate::utils::{
-    HALF_LN_2PI, SummarySpec, build_summary_table, build_wald_inference, invert_info_matrix,
-    log_norm_cdf_deriv, log_norm_sf_deriv, resolve_col_names, serde_mat, std_errors_from_vcov,
-    symmetrize, validate_alpha, validate_design_survival, validate_weights_opt,
+    HALF_LN_2PI, SummarySpec, build_summary_table, build_wald_inference, check_design_full_rank,
+    equilibrate_design, invert_spd_fisher, log_norm_cdf_deriv, log_norm_sf_deriv, mat_mul,
+    mat_vec_mul, resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize, validate_alpha,
+    validate_design_survival, validate_weights_opt,
 };
+
+/// Map equilibrated parameters and covariance back to original covariate coordinates via
+/// exact affine Jacobian $\theta = J \tilde\theta$, $V = J \tilde V J^\top$.
+///
+/// `intercept_sign` is `-1.0` when the linear predictor is $\beta_0 + x^\top \beta$
+/// (location-scale AFT and Royston–Parmar) and `+1.0` when the log-hazard is
+/// $\alpha_m - x^\top \beta$ (`PiecewiseExponential`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal affine unscaling helper takes parameter vector, vcov, layout offsets, sign, and scaling vectors"
+)]
+fn unscale_affine_params_vcov(
+    theta_eq: &[f64],
+    vcov_eq: MatRef<'_, f64>,
+    intercept_indices: &[usize],
+    beta_offset: usize,
+    intercept_sign: f64,
+    centers: &[f64],
+    scales: &[f64],
+) -> (Vec<f64>, Mat<f64>) {
+    let d = theta_eq.len();
+    let p = scales.len();
+    let mut jac = Mat::<f64>::identity(d, d);
+    for j in 0..p {
+        let inv_s = 1.0 / scales[j];
+        jac[(beta_offset + j, beta_offset + j)] = inv_s;
+        for &idx in intercept_indices {
+            jac[(idx, beta_offset + j)] = intercept_sign * centers[j] * inv_s;
+        }
+    }
+    let theta = mat_vec_mul(jac.as_ref(), theta_eq);
+    let tmp = mat_mul(jac.as_ref(), vcov_eq);
+    let jac_t = Mat::from_fn(d, d, |i, j| jac[(j, i)]);
+    let mut vcov = mat_mul(tmp.as_ref(), jac_t.as_ref());
+    symmetrize(&mut vcov);
+    (theta, vcov)
+}
 
 /// Parametric Accelerated Failure Time (AFT) distribution family.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1543,9 +1581,19 @@ impl AftModel {
             }
         };
 
+        if config.ridge == 0.0 {
+            check_design_full_rank(x, config.fit_intercept, "AftModel::fit")?;
+        }
+
+        let (x_opt_owned, centers, scales) = if config.ridge == 0.0 && p > 0 {
+            equilibrate_design(x, config.fit_intercept)
+        } else {
+            (x.to_owned(), vec![0.0; p], vec![1.0; p])
+        };
+
         let obj = LocScaleAftObj {
             kind,
-            x,
+            x: x_opt_owned.as_ref(),
             obs,
             weights: &weights,
             fit_intercept: config.fit_intercept,
@@ -1553,7 +1601,7 @@ impl AftModel {
         };
 
         let x0 = init_loc_scale_theta(
-            x,
+            x_opt_owned.as_ref(),
             obs,
             config.fit_intercept,
             obj.has_scale_param(),
@@ -1571,11 +1619,36 @@ impl AftModel {
         } else {
             solve_mle(&obj, &x0, &config.optim)?
         };
-        let theta = opt.x;
-        let ll = obj.eval_unpenalized_ll(&theta)?;
+        if !opt.converged {
+            return Err(SoError::ConvergenceFailure {
+                algorithm: "AftModel MLE".to_owned(),
+                iterations: opt.iterations,
+                detail: format!(
+                    "failed to converge within {} iterations (grad_norm = {:.3e})",
+                    config.optim.max_iter, opt.grad_norm
+                ),
+            });
+        }
+        let theta_eq = opt.x;
+        let ll = obj.eval_unpenalized_ll(&theta_eq)?;
 
-        let hess = hessian_from_grad(&obj, &theta)?;
-        let (vcov, _) = invert_info_matrix(hess.as_ref())?;
+        let hess = hessian_from_grad(&obj, &theta_eq)?;
+        let vcov_eq = invert_spd_fisher(hess.as_ref(), "AftModel::fit")?;
+
+        let (theta, vcov) = if config.ridge == 0.0 && p > 0 {
+            let intercept_idx: &[usize] = if config.fit_intercept { &[0] } else { &[] };
+            unscale_affine_params_vcov(
+                &theta_eq,
+                vcov_eq.as_ref(),
+                intercept_idx,
+                usize::from(config.fit_intercept),
+                -1.0,
+                &centers,
+                &scales,
+            )
+        } else {
+            (theta_eq, vcov_eq)
+        };
 
         let mut param_names = Vec::with_capacity(theta.len());
         if config.fit_intercept {
@@ -1645,9 +1718,17 @@ impl AftModel {
         let n = x.nrows();
         let p = x.ncols();
         let m_bins = knots.len() + 1;
+        if config.ridge == 0.0 {
+            check_design_full_rank(x, true, "AftModel::fit(PiecewiseExponential)")?;
+        }
+        let (x_opt_owned, centers, scales) = if config.ridge == 0.0 && p > 0 {
+            equilibrate_design(x, true)
+        } else {
+            (x.to_owned(), vec![0.0; p], vec![1.0; p])
+        };
         let obj = PiecewiseExpObj {
             knots,
-            x,
+            x: x_opt_owned.as_ref(),
             obs,
             weights,
             ridge: config.ridge,
@@ -1683,6 +1764,22 @@ impl AftModel {
             }
         }
 
+        if config.ridge == 0.0 {
+            for (m, &ev_m) in bin_events.iter().enumerate() {
+                if ev_m <= 0.0 {
+                    let lo = if m == 0 { 0.0 } else { knots[m - 1] };
+                    let hi = if m < knots.len() {
+                        knots[m]
+                    } else {
+                        f64::INFINITY
+                    };
+                    return Err(SoError::SingularMatrix(format!(
+                        "PiecewiseExponential interval {m} [{lo}, {hi}) has zero observed events; baseline hazard alpha_{m} is unidentifiable"
+                    )));
+                }
+            }
+        }
+
         let mut x0 = Vec::with_capacity(m_bins + p);
         for m in 0..m_bins {
             let rate = (bin_events[m] + 0.5) / (bin_exposure[m] + 1e-3);
@@ -1691,22 +1788,47 @@ impl AftModel {
         x0.resize(m_bins + p, 0.0);
 
         let opt = solve_mle(&obj, &x0, &config.optim)?;
-        let theta = opt.x;
-        let alpha_hat = theta[..m_bins].to_vec();
-        let beta_hat = theta[m_bins..].to_vec();
+        if !opt.converged {
+            return Err(SoError::ConvergenceFailure {
+                algorithm: "AftModel(PiecewiseExponential) MLE".to_owned(),
+                iterations: opt.iterations,
+                detail: format!(
+                    "failed to converge within {} iterations (grad_norm = {:.3e})",
+                    config.optim.max_iter, opt.grad_norm
+                ),
+            });
+        }
+        let theta_eq = opt.x;
 
         // Unpenalized log-likelihood
         let obj_unpen = PiecewiseExpObj {
             knots,
-            x,
+            x: x_opt_owned.as_ref(),
             obs,
             weights,
             ridge: 0.0,
         };
-        let ll = -obj_unpen.value(&theta)?;
+        let ll = -obj_unpen.value(&theta_eq)?;
 
-        let hess = hessian_from_grad(&obj, &theta)?;
-        let (vcov, _) = invert_info_matrix(hess.as_ref())?;
+        let hess = hessian_from_grad(&obj, &theta_eq)?;
+        let vcov_eq = invert_spd_fisher(hess.as_ref(), "AftModel::fit(PiecewiseExponential)")?;
+
+        let (theta, vcov) = if config.ridge == 0.0 && p > 0 {
+            let bin_indices: Vec<usize> = (0..m_bins).collect();
+            unscale_affine_params_vcov(
+                &theta_eq,
+                vcov_eq.as_ref(),
+                &bin_indices,
+                m_bins,
+                1.0,
+                &centers,
+                &scales,
+            )
+        } else {
+            (theta_eq, vcov_eq)
+        };
+        let alpha_hat = theta[..m_bins].to_vec();
+        let beta_hat = theta[m_bins..].to_vec();
 
         let mut param_names = Vec::with_capacity(m_bins + p);
         for m in 0..m_bins {
@@ -1830,12 +1952,11 @@ impl AftFit {
                 })?;
                 let target_h = LN_2;
                 for lin in mus {
-                    let mult = (-lin).exp();
                     let mut rem = target_h;
                     let mut prev = 0.0_f64;
                     let mut med = None;
                     for (m, &k) in knots.iter().enumerate() {
-                        let h_m = log_haz[m].exp() * mult;
+                        let h_m = (log_haz[m] - lin).exp();
                         let cap = h_m * (k - prev);
                         if rem <= cap {
                             med = Some(prev + rem / h_m);
@@ -1845,7 +1966,7 @@ impl AftFit {
                         prev = k;
                     }
                     let val = med.unwrap_or_else(|| {
-                        let h_last = log_haz[knots.len()].exp() * mult;
+                        let h_last = (log_haz[knots.len()] - lin).exp();
                         prev + rem / h_last
                     });
                     out.push(val);
@@ -1920,12 +2041,11 @@ impl AftFit {
                     SoError::InvalidInput("missing piecewise log-hazards".to_owned())
                 })?;
                 for lin in mus {
-                    let mult = (-lin).exp();
                     let mut mean_acc = 0.0_f64;
                     let mut cum_h = 0.0_f64;
                     let mut prev = 0.0_f64;
                     for (m, &k) in knots.iter().enumerate() {
-                        let h_m = log_haz[m].exp() * mult;
+                        let h_m = (log_haz[m] - lin).exp();
                         let dt = k - prev;
                         let s_prev = (-cum_h).exp();
                         let area = if h_m * dt < 1e-7 {
@@ -1937,7 +2057,7 @@ impl AftFit {
                         cum_h += h_m * dt;
                         prev = k;
                     }
-                    let h_last = log_haz[knots.len()].exp() * mult;
+                    let h_last = (log_haz[knots.len()] - lin).exp();
                     mean_acc += (-cum_h).exp() / h_last;
                     out.push(Some(mean_acc));
                 }
@@ -2022,9 +2142,8 @@ impl AftFit {
                 let log_haz = self.piecewise_log_hazards.as_deref().ok_or_else(|| {
                     SoError::InvalidInput("missing piecewise log-hazards".to_owned())
                 })?;
-                let lam: Vec<f64> = log_haz.iter().map(|&a| a.exp()).collect();
                 for (i, &lin) in mus.iter().enumerate() {
-                    let mult = (-lin).exp();
+                    let h_bins: Vec<f64> = log_haz.iter().map(|&a| (a - lin).exp()).collect();
                     for (k_idx, &t) in times.iter().enumerate() {
                         if t <= 0.0 {
                             surv[(i, k_idx)] = 1.0;
@@ -2035,15 +2154,15 @@ impl AftFit {
                         let mut done = false;
                         for (m, &kn) in knots.iter().enumerate() {
                             if t <= kn {
-                                h_cum += lam[m] * (t - prev) * mult;
+                                h_cum += h_bins[m] * (t - prev);
                                 done = true;
                                 break;
                             }
-                            h_cum += lam[m] * (kn - prev) * mult;
+                            h_cum += h_bins[m] * (kn - prev);
                             prev = kn;
                         }
                         if !done {
-                            h_cum += lam[knots.len()] * (t - prev) * mult;
+                            h_cum += h_bins[knots.len()] * (t - prev);
                         }
                         surv[(i, k_idx)] = (-h_cum).exp().clamp(0.0, 1.0);
                     }
@@ -2529,6 +2648,13 @@ impl RoystonParmarModel {
             });
         }
 
+        check_design_full_rank(x, true, "RoystonParmarModel::fit")?;
+        let (x_eq, centers, scales) = if p > 0 {
+            equilibrate_design(x, true)
+        } else {
+            (x.to_owned(), Vec::new(), Vec::new())
+        };
+
         let spline_basis = NaturalSplineBasis::fit(&ev_log_t, df, false)?;
         let (b_mat, b_prime) = eval_natural_spline_and_deriv(&spline_basis, &log_t)?;
 
@@ -2545,17 +2671,40 @@ impl RoystonParmarModel {
             scale,
             b_mat: b_mat.as_ref(),
             b_prime: b_prime.as_ref(),
-            x,
+            x: x_eq.as_ref(),
             log_t: &log_t,
             events,
         };
 
         let opt = solve_mle(&obj, &x0, &config.optim)?;
-        let theta = opt.x;
+        if !opt.converged {
+            return Err(SoError::ConvergenceFailure {
+                algorithm: "RoystonParmarModel MLE".to_owned(),
+                iterations: opt.iterations,
+                detail: format!(
+                    "failed to converge within {} iterations (grad_norm = {:.3e})",
+                    config.optim.max_iter, opt.grad_norm
+                ),
+            });
+        }
+        let theta_eq = opt.x;
         let ll = -opt.value;
 
-        let hess = hessian_from_grad(&obj, &theta)?;
-        let (vcov, _) = invert_info_matrix(hess.as_ref())?;
+        let hess = hessian_from_grad(&obj, &theta_eq)?;
+        let vcov_eq = invert_spd_fisher(hess.as_ref(), "RoystonParmarModel::fit")?;
+        let (theta, vcov) = if p > 0 {
+            unscale_affine_params_vcov(
+                &theta_eq,
+                vcov_eq.as_ref(),
+                &[0],
+                1 + df,
+                -1.0,
+                &centers,
+                &scales,
+            )
+        } else {
+            (theta_eq, vcov_eq)
+        };
 
         let mut param_names = Vec::with_capacity(1 + df + p);
         param_names.push("gamma0".to_owned());

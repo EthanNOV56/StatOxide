@@ -12,8 +12,7 @@ use so_core::{
 };
 use so_learners::{ClassifierFactory, RegressorFactory};
 use so_linalg::{
-    CholeskySolver, ColPivQrSolver, Mat, MatRef, SvdSolver, col_ref_from_slice, col_to_vec,
-    gram_xtx,
+    ColPivQrSolver, Mat, MatRef, SymEigSolver, col_ref_from_slice, col_to_vec, gram_xtx,
 };
 
 use crate::utils::{
@@ -355,9 +354,16 @@ pub struct MatchingResult {
 pub struct MatchingEstimator;
 
 enum PreparedMetric {
-    Mahalanobis { inv_cov: Mat<f64> },
-    Standardized { inv_sd: Vec<f64> },
-    Propensity { scores: Vec<f64> },
+    Mahalanobis {
+        inv_corr: Mat<f64>,
+        inv_sd: Vec<f64>,
+    },
+    Standardized {
+        inv_sd: Vec<f64>,
+    },
+    Propensity {
+        scores: Vec<f64>,
+    },
 }
 
 impl PreparedMetric {
@@ -366,43 +372,70 @@ impl PreparedMetric {
         match metric {
             MatchingMetric::Mahalanobis => {
                 let nf = n as f64;
-                let mut means = vec![0.0_f64; p];
-                for (j, slot) in means.iter_mut().enumerate() {
-                    let mut s = 0.0_f64;
-                    for i in 0..n {
-                        s += x[(i, j)];
-                    }
-                    *slot = s / nf;
-                }
-                let xc = Mat::from_fn(n, p, |i, j| x[(i, j)] - means[j]);
-                let gram = gram_xtx(xc.as_ref());
                 let denom = ((n - 1).max(1)) as f64;
-                let mut cov = Mat::from_fn(p, p, |i, j| gram[(i, j)] / denom);
-                let inv_cov = if let Ok(chol) = CholeskySolver::factor(cov.as_ref()) {
-                    chol.inverse()
-                } else {
-                    let trace_avg =
-                        ((0..p).map(|j| cov[(j, j)]).sum::<f64>() / (p as f64)).max(1.0);
-                    let jitter = 1e-6 * trace_avg;
-                    for j in 0..p {
-                        cov[(j, j)] += jitter;
+                let mut means = vec![0.0_f64; p];
+                let mut inv_sd = vec![0.0_f64; p];
+                for j in 0..p {
+                    let mut s = 0.0_f64;
+                    let mut max_abs = 0.0_f64;
+                    for i in 0..n {
+                        let v = x[(i, j)];
+                        s += v;
+                        max_abs = max_abs.max(v.abs());
                     }
-                    if let Ok(chol) = CholeskySolver::factor(cov.as_ref()) {
-                        chol.inverse()
-                    } else {
-                        SvdSolver::factor_thin(cov.as_ref())?.pinv(None)
+                    let mj = s / nf;
+                    means[j] = mj;
+                    let mut ss = 0.0_f64;
+                    for i in 0..n {
+                        let d = x[(i, j)] - mj;
+                        ss += d * d;
                     }
-                };
-                Ok(Self::Mahalanobis { inv_cov })
+                    let sd = (ss / denom).sqrt();
+                    if sd.is_finite() && sd > 0.0 && sd > 64.0 * f64::EPSILON * max_abs {
+                        inv_sd[j] = 1.0 / sd;
+                    }
+                }
+                // Compute scale-free correlation matrix on standardized columns and invert via
+                // relative-threshold symmetric eigendecomposition (zero jitter, exact invariance).
+                let z = Mat::from_fn(n, p, |i, j| (x[(i, j)] - means[j]) * inv_sd[j]);
+                let gram = gram_xtx(z.as_ref());
+                let corr = Mat::from_fn(p, p, |i, j| 0.5 * (gram[(i, j)] + gram[(j, i)]) / denom);
+                let eig = SymEigSolver::factor(corr.as_ref())?;
+                let evals = eig.eigenvalues();
+                let evecs = eig.eigenvectors();
+                let max_ev = evals.iter().copied().fold(0.0_f64, f64::max);
+                let mut inv_corr = Mat::<f64>::zeros(p, p);
+                if max_ev > 0.0 && max_ev.is_finite() {
+                    let tol = 1e-12 * max_ev;
+                    for (k, &ev) in evals.iter().enumerate() {
+                        if ev > tol {
+                            let inv_ev = 1.0 / ev;
+                            for c in 0..p {
+                                let uck = evecs[(c, k)] * inv_ev;
+                                for r in c..p {
+                                    let prod = evecs[(r, k)] * uck;
+                                    inv_corr[(r, c)] += prod;
+                                    if r != c {
+                                        inv_corr[(c, r)] += prod;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(Self::Mahalanobis { inv_corr, inv_sd })
             }
             MatchingMetric::StandardizedEuclidean => {
                 let nf = n as f64;
                 let denom = ((n - 1).max(1)) as f64;
-                let mut inv_sd = vec![1.0_f64; p];
+                let mut inv_sd = vec![0.0_f64; p];
                 for (j, slot) in inv_sd.iter_mut().enumerate() {
                     let mut m = 0.0_f64;
+                    let mut max_abs = 0.0_f64;
                     for i in 0..n {
-                        m += x[(i, j)];
+                        let v = x[(i, j)];
+                        m += v;
+                        max_abs = max_abs.max(v.abs());
                     }
                     m /= nf;
                     let mut ss = 0.0_f64;
@@ -411,7 +444,11 @@ impl PreparedMetric {
                         ss += d * d;
                     }
                     let sd = (ss / denom).sqrt();
-                    *slot = if sd > 1e-12 { 1.0 / sd } else { 1.0 };
+                    *slot = if sd.is_finite() && sd > 0.0 && sd > 64.0 * f64::EPSILON * max_abs {
+                        1.0 / sd
+                    } else {
+                        0.0
+                    };
                 }
                 Ok(Self::Standardized { inv_sd })
             }
@@ -428,16 +465,16 @@ impl PreparedMetric {
     fn distance(&self, x: MatRef<'_, f64>, i: usize, j: usize) -> f64 {
         let p = x.ncols();
         match self {
-            Self::Mahalanobis { inv_cov } => {
+            Self::Mahalanobis { inv_corr, inv_sd } => {
                 let mut diff = vec![0.0_f64; p];
                 for (col, slot) in diff.iter_mut().enumerate() {
-                    *slot = x[(i, col)] - x[(j, col)];
+                    *slot = (x[(i, col)] - x[(j, col)]) * inv_sd[col];
                 }
                 let mut quad = 0.0_f64;
                 for (r, &dr) in diff.iter().enumerate() {
                     let mut row_acc = 0.0_f64;
                     for (c, &dc) in diff.iter().enumerate() {
-                        row_acc += inv_cov[(r, c)] * dc;
+                        row_acc += inv_corr[(r, c)] * dc;
                     }
                     quad += dr * row_acc;
                 }
@@ -467,11 +504,38 @@ fn fit_ols_intercept_pred(
         let m = mean_slice(y_arm);
         return vec![m; x_all.nrows()];
     }
-    let design_arm = Mat::from_fn(
-        n_arm,
-        p + 1,
-        |i, j| if j == 0 { 1.0 } else { x_arm[(i, j - 1)] },
-    );
+    // Center and equilibrate each covariate column so mixed column scales (e.g. [1e-8, 1e8])
+    // never trip ColPivQrSolver's relative rank tolerance or drop valid bias-adjustment terms.
+    let mut col_means = vec![0.0_f64; p];
+    let mut col_inv_scales = vec![0.0_f64; p];
+    let nf = n_arm as f64;
+    for j in 0..p {
+        let mut s = 0.0_f64;
+        for i in 0..n_arm {
+            s += x_arm[(i, j)];
+        }
+        let mean = s / nf;
+        col_means[j] = mean;
+        let mut ss = 0.0_f64;
+        let mut max_abs = 0.0_f64;
+        for i in 0..n_arm {
+            let d = x_arm[(i, j)] - mean;
+            ss += d * d;
+            max_abs = max_abs.max(x_arm[(i, j)].abs());
+        }
+        let sd = (ss / nf).sqrt();
+        if sd.is_finite() && sd > 64.0 * f64::EPSILON * max_abs.max(0.0) && sd > 0.0 {
+            let pow2 = 2.0_f64.powi((sd.log2().round() as i32).clamp(-1000, 1000));
+            col_inv_scales[j] = 1.0 / pow2;
+        }
+    }
+    let design_arm = Mat::from_fn(n_arm, p + 1, |i, j| {
+        if j == 0 {
+            1.0
+        } else {
+            (x_arm[(i, j - 1)] - col_means[j - 1]) * col_inv_scales[j - 1]
+        }
+    });
     let Ok(qr) = ColPivQrSolver::factor(design_arm.as_ref(), None) else {
         let m = mean_slice(y_arm);
         return vec![m; x_all.nrows()];
@@ -482,7 +546,11 @@ fn fit_ols_intercept_pred(
     };
     let beta = col_to_vec(beta_col.as_ref());
     let design_all = Mat::from_fn(x_all.nrows(), p + 1, |i, j| {
-        if j == 0 { 1.0 } else { x_all[(i, j - 1)] }
+        if j == 0 {
+            1.0
+        } else {
+            (x_all[(i, j - 1)] - col_means[j - 1]) * col_inv_scales[j - 1]
+        }
     });
     mat_vec_mul(design_all.as_ref(), &beta)
 }

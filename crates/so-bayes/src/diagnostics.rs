@@ -1205,11 +1205,23 @@ pub fn savage_dickey_bf(
         .max(0.0)
         .sqrt();
 
+    let scale_ref = mean.abs().max(null_value.abs()).max(f64::MIN_POSITIVE);
+    if !sd.is_finite() || sd <= 64.0 * f64::EPSILON * scale_ref {
+        return Err(SoError::NumericalInstability(
+            "savage_dickey_bf: posterior draws have zero or degenerate variance; continuous posterior density at null is undefined".to_owned(),
+        ));
+    }
+
     let mut sorted = posterior_draws.to_vec();
     sorted.sort_by(f64::total_cmp);
     let iqr = pooled_quantile_sorted(&sorted, 0.75) - pooled_quantile_sorted(&sorted, 0.25);
     let scale = if iqr > 0.0 { sd.min(iqr / 1.34) } else { sd };
-    let bandwidth = (0.9 * scale * n.powf(-0.2)).max(1e-8);
+    let bandwidth = 0.9 * scale * n.powf(-0.2);
+    if !bandwidth.is_finite() || bandwidth <= 0.0 {
+        return Err(SoError::NumericalInstability(
+            "savage_dickey_bf: KDE bandwidth underflowed to zero".to_owned(),
+        ));
+    }
 
     let inv_h = 1.0 / bandwidth;
     let log_norm = -0.5 * (2.0 * PI).ln() - bandwidth.ln() - n.ln();

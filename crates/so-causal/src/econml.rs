@@ -524,16 +524,52 @@ impl SparseLinearDml {
         };
         let (y_tilde, t_tilde) = cross_fit_dml_residuals(&req, model_y, model_t)?;
         let n = x_het.nrows();
-        let design = build_interaction_design(x_het, &t_tilde, config.fit_intercept);
+        let nf = n as f64;
+        let rms_t = (t_tilde.iter().map(|&v| v * v).sum::<f64>() / nf).sqrt();
+        if !rms_t.is_finite() || rms_t <= 0.0 {
+            return Err(SoError::SingularMatrix(
+                "SparseLinearDml::fit: residualized treatment has zero variance".to_owned(),
+            ));
+        }
+        let rms_y = (y_tilde.iter().map(|&v| v * v).sum::<f64>() / nf).sqrt();
+        let pow2 = |v: f64| -> f64 { 2.0_f64.powi((v.log2().round() as i32).clamp(-1000, 1000)) };
+        let s_t = pow2(rms_t);
+        let s_y = if rms_y.is_finite() && rms_y > 0.0 {
+            pow2(rms_y)
+        } else {
+            1.0
+        };
+        let t_tilde_eq: Vec<f64> = t_tilde.iter().map(|&v| v / s_t).collect();
+        let y_tilde_eq: Vec<f64> = y_tilde.iter().map(|&v| v / s_y).collect();
+        let design = build_interaction_design(x_het, &t_tilde_eq, config.fit_intercept);
 
         let mut db_cfg = config.debiased_config.clone();
         db_cfg.fit_intercept = false;
-        let db_fit = DebiasedLasso::fit(design.as_ref(), &y_tilde, &db_cfg, None)?;
+        db_cfg.lambda_init = db_cfg.lambda_init.map(|l| l / s_y);
+        let db_fit = DebiasedLasso::fit(design.as_ref(), &y_tilde_eq, &db_cfg, None)?;
+
+        let ratio = s_y / s_t;
+        let ratio2 = ratio * ratio;
+        let coefficients: Vec<f64> = db_fit.coefficients.iter().map(|&v| v * ratio).collect();
+        let lasso_coef: Vec<f64> = db_fit
+            .lasso_coefficients
+            .iter()
+            .map(|&v| v * ratio)
+            .collect();
+        let std_errors: Vec<f64> = db_fit.std_errors.iter().map(|&v| v * ratio).collect();
+        let conf_int: Vec<ConfInt> = db_fit
+            .conf_int
+            .iter()
+            .map(|ci| ConfInt::new(ci.lower * ratio, ci.upper * ratio, ci.level))
+            .collect::<SoResult<_>>()?;
+        let vcov = Mat::from_fn(db_fit.vcov.nrows(), db_fit.vcov.ncols(), |i, j| {
+            db_fit.vcov[(i, j)] * ratio2
+        });
 
         let (intercept, coef) = if config.fit_intercept {
-            (db_fit.coefficients[0], db_fit.coefficients[1..].to_vec())
+            (coefficients[0], coefficients[1..].to_vec())
         } else {
-            (0.0, db_fit.coefficients)
+            (0.0, coefficients)
         };
         let x_mean = col_means(x_het);
         let train_cates = linear_cate_effect("SparseLinearDml::fit", x_het, intercept, &coef)?;
@@ -551,11 +587,11 @@ impl SparseLinearDml {
         Ok(Self {
             intercept,
             coef,
-            lasso_coef: db_fit.lasso_coefficients,
-            vcov: db_fit.vcov,
-            std_errors: db_fit.std_errors,
+            lasso_coef,
+            vcov,
+            std_errors,
             p_values: db_fit.p_values,
-            conf_int: db_fit.conf_int,
+            conf_int,
             fit_intercept: config.fit_intercept,
             y_tilde,
             t_tilde,
@@ -691,6 +727,17 @@ impl NonParamDml {
                 config.min_t_tilde_tol
             )));
         }
+        let n = x_het.nrows();
+        let t_mean = mean_slice(t);
+        let t_var = t.iter().map(|&v| (v - t_mean).powi(2)).sum::<f64>() / ((n - 1).max(1) as f64);
+        let t_sd = t_var.max(0.0).sqrt();
+        let t_max_abs = t.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        if !t_sd.is_finite() || t_sd <= 0.0 || t_sd <= 64.0 * f64::EPSILON * t_max_abs {
+            return Err(SoError::InvalidInput(
+                "NonParamDml::fit: treatment `t` is constant (zero variance)".to_owned(),
+            ));
+        }
+
         let req = DmlResidualRequest {
             context: "NonParamDml::fit",
             y,
@@ -702,8 +749,7 @@ impl NonParamDml {
             seed: config.seed,
         };
         let (y_tilde, t_tilde) = cross_fit_dml_residuals(&req, model_y, model_t)?;
-        let n = x_het.nrows();
-        let tol = config.min_t_tilde_tol.max(1e-12);
+        let tol = config.min_t_tilde_tol.max(1e-12) * t_sd;
 
         let mut kept_rows = Vec::with_capacity(n);
         let mut pseudo_y = Vec::with_capacity(n);
@@ -721,6 +767,14 @@ impl NonParamDml {
                 required: 4,
                 actual: kept_rows.len(),
             });
+        }
+        // Normalize positive R-loss weights to unit mean so downstream learners see O(1) weights
+        // regardless of treatment scale.
+        let w_mean = mean_slice(&weights);
+        if w_mean > 0.0 && w_mean.is_finite() {
+            for wi in &mut weights {
+                *wi /= w_mean;
+            }
         }
 
         let x_kept = subset_mat(x_het, &kept_rows);
@@ -1714,21 +1768,37 @@ pub fn gates_test(
         1.0 - alpha,
     )?;
 
-    // Inverse-variance weighted omnibus Wald test H0: gamma_1 = ... = gamma_K.
-    let mut w_sum = 0.0_f64;
-    let mut wg_sum = 0.0_f64;
-    for (&g_ate, &g_se) in group_ates.iter().zip(group_ses.iter()) {
-        let w = 1.0 / (g_se * g_se).max(1e-18);
-        w_sum += w;
-        wg_sum += w * g_ate;
-    }
-    let grand = wg_sum / w_sum;
-    let mut omnibus_wald_stat = 0.0_f64;
-    for (&g_ate, &g_se) in group_ates.iter().zip(group_ses.iter()) {
-        let w = 1.0 / (g_se * g_se).max(1e-18);
-        omnibus_wald_stat += w * (g_ate - grand).powi(2);
-    }
-    let omnibus_p_value = chi2_sf(omnibus_wald_stat, (n_groups - 1) as f64)?;
+    // Inverse-variance weighted omnibus Wald test H0: gamma_1 = ... = gamma_K
+    // with scale-relative variance floor so extreme outcome scales never distort weights.
+    let overall_mean = mean_slice(dr_scores);
+    let overall_dr_var = dr_scores
+        .iter()
+        .map(|&v| (v - overall_mean).powi(2))
+        .sum::<f64>()
+        / ((n - 1).max(1) as f64);
+    let overall_dr_sd = overall_dr_var.max(0.0).sqrt();
+
+    let (omnibus_wald_stat, omnibus_p_value) = if overall_dr_sd <= 0.0 || !overall_dr_sd.is_finite()
+    {
+        (0.0, 1.0)
+    } else {
+        let var_floor = (1e-12 * overall_dr_sd).powi(2);
+        let mut w_sum = 0.0_f64;
+        let mut wg_sum = 0.0_f64;
+        for (&g_ate, &g_se) in group_ates.iter().zip(group_ses.iter()) {
+            let w = 1.0 / (g_se * g_se).max(var_floor);
+            w_sum += w;
+            wg_sum += w * g_ate;
+        }
+        let grand = wg_sum / w_sum;
+        let mut wald = 0.0_f64;
+        for (&g_ate, &g_se) in group_ates.iter().zip(group_ses.iter()) {
+            let w = 1.0 / (g_se * g_se).max(var_floor);
+            wald += w * (g_ate - grand).powi(2);
+        }
+        let pval = chi2_sf(wald, (n_groups - 1) as f64)?;
+        (wald, pval)
+    };
 
     Ok(GatesTestResult {
         group_ates,

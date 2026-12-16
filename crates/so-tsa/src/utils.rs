@@ -4,8 +4,8 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use so_core::{SoError, SoResult, validate_finite_slice};
 use so_linalg::{
-    CholeskySolver, LuSolver, Mat, MatRef, SvdSolver, SymEigSolver, mat_from_row_major,
-    mat_to_row_major,
+    CholeskySolver, ColPivQrSolver, LuSolver, Mat, MatRef, SvdSolver, SymEigSolver,
+    mat_from_row_major, mat_to_row_major,
 };
 use so_special::{Complex64, NeumaierSum};
 
@@ -254,8 +254,246 @@ pub(crate) fn invert_symmetric_safe(a: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
     Ok(pinv)
 }
 
-/// Factor a symmetric positive-definite matrix via Cholesky, returning a tiny-jitter
-/// stabilized factor only if eigenvalues hover at floating-point zero.
+/// Return the nearest exact power of two $2^k$ to a strictly positive finite `val`
+/// (returning `1.0` for non-positive or non-finite values). Scaling by $2^k$ modifies
+/// only the IEEE-754 exponent with zero mantissa rounding error.
+pub(crate) fn exact_pow2_scale(val: f64) -> f64 {
+    if !val.is_finite() || val <= 0.0 {
+        return 1.0;
+    }
+    let exp = (val.log2().round() as i32).clamp(-1022, 1023);
+    2.0_f64.powi(exp)
+}
+
+/// Column-equilibrated full-rank QR least-squares solver for multi-response regression
+/// $\min_B \|X B - Y\|_F$ returning `(B, (X^T X)^{-1})`.
+///
+/// Rejects rank-deficient design matrices with [`SoError::SingularMatrix`] regardless
+/// of column scale disparity.
+pub(crate) fn equilibrated_ls_full_rank(
+    x: MatRef<'_, f64>,
+    y: MatRef<'_, f64>,
+    context: &str,
+) -> SoResult<(Mat<f64>, Mat<f64>)> {
+    let n = x.nrows();
+    let p = x.ncols();
+    if p == 0 {
+        return Ok((Mat::<f64>::zeros(0, y.ncols()), Mat::<f64>::zeros(0, 0)));
+    }
+    let mut scales = Vec::with_capacity(p);
+    for j in 0..p {
+        let mut ss = 0.0_f64;
+        for i in 0..n {
+            let v = x[(i, j)];
+            ss += v * v;
+        }
+        let norm = ss.sqrt();
+        if !norm.is_finite() || norm <= 0.0 {
+            return Err(SoError::SingularMatrix(format!(
+                "{context}: regressor column {j} is identically zero"
+            )));
+        }
+        scales.push(exact_pow2_scale(norm));
+    }
+    let x_eq = Mat::from_fn(n, p, |i, j| x[(i, j)] / scales[j]);
+    let qr = ColPivQrSolver::factor(x_eq.as_ref(), None)?;
+    if qr.rank() < p {
+        return Err(SoError::SingularMatrix(format!(
+            "{context}: rank-deficient regressor matrix (rank {} < {p})",
+            qr.rank()
+        )));
+    }
+    let b_eq = qr.solve_ls_mat(y)?;
+    let b = Mat::from_fn(p, y.ncols(), |i, j| b_eq[(i, j)] / scales[i]);
+    let inv_eq = qr.xtx_pinv()?;
+    let mut xtx_inv = Mat::from_fn(p, p, |i, j| inv_eq[(i, j)] / (scales[i] * scales[j]));
+    symmetrize(&mut xtx_inv);
+    Ok((b, xtx_inv))
+}
+
+/// Diagonally equilibrated strict SPD Cholesky factorization $A = D^{-1} C D^{-1}$ with
+/// $C = L_C L_C^\top$ and exact conditioning gate $\lambda_{\min}(C) > k \cdot 10^{-12} \lambda_{\max}(C)$.
+pub(crate) struct EquilibratedCholesky {
+    chol_c: CholeskySolver,
+    /// Diagonal equilibration weights $d_i = 2^{-k_i} \approx a_{ii}^{-1/2}$.
+    d: Vec<f64>,
+}
+
+impl EquilibratedCholesky {
+    /// Factor a symmetric matrix strictly without diagonal jitter; fails with
+    /// [`SoError::SingularMatrix`] if non-PD or numerically rank-deficient.
+    pub(crate) fn factor_strict(a: MatRef<'_, f64>, context: &str) -> SoResult<Self> {
+        let n = a.nrows();
+        if n == 0 || a.ncols() != n {
+            return Err(SoError::DimensionMismatch {
+                context: format!("{context} covariance"),
+                expected: n,
+                actual: a.ncols(),
+            });
+        }
+        let mut d = Vec::with_capacity(n);
+        for i in 0..n {
+            let diag = a[(i, i)];
+            if !diag.is_finite() || diag <= 0.0 {
+                return Err(SoError::SingularMatrix(format!(
+                    "{context}: non-positive diagonal variance at index {i}"
+                )));
+            }
+            d.push(exact_pow2_scale(diag.sqrt()).recip());
+        }
+        let c = Mat::from_fn(n, n, |i, j| d[i] * (0.5 * (a[(i, j)] + a[(j, i)])) * d[j]);
+        let eig = SymEigSolver::factor(c.as_ref())?;
+        let vals = eig.eigenvalues();
+        let lmin = vals[0];
+        let lmax = vals[n - 1];
+        if !lmin.is_finite()
+            || !lmax.is_finite()
+            || lmax <= 0.0
+            || lmin <= (n as f64) * 1e-12 * lmax
+        {
+            return Err(SoError::SingularMatrix(format!(
+                "{context}: covariance matrix is singular or ill-conditioned (lmin={lmin:.3e}, lmax={lmax:.3e})"
+            )));
+        }
+        let chol_c = CholeskySolver::factor(c.as_ref())?;
+        Ok(Self { chol_c, d })
+    }
+
+    /// Exact $\log \det(A) = \log \det(C) - 2 \sum_i \ln d_i$.
+    pub(crate) fn log_det(&self) -> f64 {
+        let sum_log_d: f64 = self.d.iter().map(|&di| di.ln()).sum();
+        self.chol_c.log_det() - 2.0 * sum_log_d
+    }
+
+    /// Exact lower-triangular Cholesky factor $L_A = D^{-1} L_C$ satisfying $L_A L_A^\top = A$.
+    pub(crate) fn lower_factor(&self) -> Mat<f64> {
+        let n = self.d.len();
+        let lc = self.chol_c.lower_factor();
+        Mat::from_fn(
+            n,
+            n,
+            |i, j| if i >= j { lc[(i, j)] / self.d[i] } else { 0.0 },
+        )
+    }
+
+    /// Solve $A X = B$ via $X = D C^{-1} (D B)$.
+    pub(crate) fn solve_mat(&self, b: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+        let n = self.d.len();
+        let db = Mat::from_fn(n, b.ncols(), |i, j| self.d[i] * b[(i, j)]);
+        let y = self.chol_c.solve_mat(db.as_ref())?;
+        Ok(Mat::from_fn(n, b.ncols(), |i, j| self.d[i] * y[(i, j)]))
+    }
+
+    /// Solve $L_A X = B$ via $X = L_C^{-1} (D B)$.
+    pub(crate) fn solve_lower_mat(&self, b: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+        let n = self.d.len();
+        let db = Mat::from_fn(n, b.ncols(), |i, j| self.d[i] * b[(i, j)]);
+        self.chol_c.solve_lower_mat(db.as_ref())
+    }
+
+    /// Solve $L_A^\top V = U$ via $L_C^\top W = U$ and $V = D W$.
+    pub(crate) fn solve_upper_t_mat(&self, u: MatRef<'_, f64>) -> Mat<f64> {
+        let n = self.d.len();
+        let ncols = u.ncols();
+        let lc = self.chol_c.lower_factor();
+        let mut w = u.to_owned();
+        for col in 0..ncols {
+            for i in (0..n).rev() {
+                let mut rhs = w[(i, col)];
+                for j in (i + 1)..n {
+                    rhs -= lc[(j, i)] * w[(j, col)];
+                }
+                w[(i, col)] = rhs / lc[(i, i)];
+            }
+        }
+        Mat::from_fn(n, ncols, |i, j| self.d[i] * w[(i, j)])
+    }
+}
+
+/// Row- and column-equilibrated strict LU factorization $A = D_r A_{\mathrm{eq}} D_c$
+/// using exact power-of-two scaling so mixed-scale systems (e.g. `[1e8, 1e-8]`) never trip
+/// spurious pivot-ratio singularity errors.
+pub(crate) struct EquilibratedLu {
+    d_row: Vec<f64>,
+    d_col: Vec<f64>,
+    lu_eq: LuSolver,
+}
+
+impl EquilibratedLu {
+    pub(crate) fn factor(a: MatRef<'_, f64>) -> SoResult<Self> {
+        let k = a.nrows();
+        if k != a.ncols() {
+            return Err(SoError::DimensionMismatch {
+                context: "EquilibratedLu requires square matrix".to_owned(),
+                expected: k,
+                actual: a.ncols(),
+            });
+        }
+        let mut d_row = Vec::with_capacity(k);
+        for i in 0..k {
+            let mut row_max = 0.0_f64;
+            for j in 0..k {
+                row_max = row_max.max(a[(i, j)].abs());
+            }
+            if !row_max.is_finite() || row_max <= 0.0 {
+                return Err(SoError::SingularMatrix(format!(
+                    "EquilibratedLu: zero or non-finite row {i}"
+                )));
+            }
+            d_row.push(exact_pow2_scale(row_max));
+        }
+        let mut d_col = Vec::with_capacity(k);
+        for j in 0..k {
+            let mut col_max = 0.0_f64;
+            for (i, &dr) in d_row.iter().enumerate() {
+                col_max = col_max.max((a[(i, j)] / dr).abs());
+            }
+            if !col_max.is_finite() || col_max <= 0.0 {
+                return Err(SoError::SingularMatrix(format!(
+                    "EquilibratedLu: zero or non-finite column {j}"
+                )));
+            }
+            d_col.push(exact_pow2_scale(col_max));
+        }
+        let a_eq = Mat::from_fn(k, k, |i, j| (a[(i, j)] / d_row[i]) / d_col[j]);
+        let lu_eq = LuSolver::factor(a_eq.as_ref())?;
+        Ok(Self {
+            d_row,
+            d_col,
+            lu_eq,
+        })
+    }
+
+    pub(crate) fn log_abs_det(&self) -> f64 {
+        let (_, eq_log) = self.lu_eq.log_abs_det();
+        let shift: f64 = self
+            .d_row
+            .iter()
+            .chain(self.d_col.iter())
+            .map(|&d| d.ln())
+            .sum();
+        eq_log + shift
+    }
+
+    pub(crate) fn solve_mat(&self, rhs: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+        let k = self.d_row.len();
+        let ncols = rhs.ncols();
+        let rhs_eq = Mat::from_fn(k, ncols, |i, j| rhs[(i, j)] / self.d_row[i]);
+        let y = self.lu_eq.solve_mat(rhs_eq.as_ref())?;
+        Ok(Mat::from_fn(k, ncols, |i, j| y[(i, j)] / self.d_col[i]))
+    }
+
+    pub(crate) fn inverse(&self) -> Mat<f64> {
+        let k = self.d_row.len();
+        let inv_eq = self.lu_eq.inverse();
+        Mat::from_fn(k, k, |i, j| {
+            (inv_eq[(i, j)] / self.d_col[i]) / self.d_row[j]
+        })
+    }
+}
+
+/// Factor a symmetric positive-definite matrix via Cholesky, returning a tiny scale-relative
+/// jitter-stabilized factor only if eigenvalues hover at floating-point zero.
 pub(crate) fn cholesky_with_jitter(a: MatRef<'_, f64>) -> SoResult<CholeskySolver> {
     if let Ok(chol) = CholeskySolver::factor(a) {
         return Ok(chol);
@@ -265,9 +503,13 @@ pub(crate) fn cholesky_with_jitter(a: MatRef<'_, f64>) -> SoResult<CholeskySolve
     for i in 0..n {
         scale = scale.max(a[(i, i)].abs());
     }
-    let base = scale.max(1.0);
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(SoError::SingularMatrix(
+            "matrix has zero or non-finite diagonal scale".to_owned(),
+        ));
+    }
     for exp in [-12.0_f64, -10.0, -8.0, -6.0] {
-        let jitter = base * 10.0_f64.powf(exp);
+        let jitter = scale * 10.0_f64.powf(exp);
         let shifted = Mat::from_fn(n, n, |i, j| {
             let v = 0.5 * (a[(i, j)] + a[(j, i)]);
             if i == j { v + jitter } else { v }

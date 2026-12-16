@@ -1303,7 +1303,7 @@ fn metrics_harrell_uno_brier_ibs_and_td_auc() {
     let mut rng = SoRng::seed(31415);
     let n = 120usize;
     let durations: Vec<f64> = (0..n).map(|_| ((rng.next_u64() % 15) + 1) as f64).collect();
-    let events: Vec<bool> = (0..n).map(|_| (rng.next_u64() % 3) != 0).collect();
+    let events: Vec<bool> = (0..n).map(|_| !rng.next_u64().is_multiple_of(3)).collect();
     let scores: Vec<f64> = (0..n).map(|_| (rng.next_u64() % 10) as f64).collect();
 
     let fast = concordance_index_details(&durations, &events, &scores).unwrap();

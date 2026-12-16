@@ -15,9 +15,9 @@ use so_special::NeumaierSum;
 use crate::cox::run_penalized_newton;
 use crate::metrics::fit_censoring_km;
 use crate::utils::{
-    SummarySpec, build_summary_table, build_wald_inference, chisq_sf, invert_info_matrix, mat_mul,
-    quad_form, resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize, validate_alpha,
-    validate_durations, z_critical,
+    SummarySpec, build_summary_table, build_wald_inference, chisq_sf, compute_centered_col_scales,
+    invert_info_matrix, invert_penalized_cox_fisher, mat_mul, quad_form, resolve_col_names,
+    serde_mat, std_errors_from_vcov, symmetrize, validate_alpha, validate_durations, z_critical,
 };
 
 // ============================================================================
@@ -943,6 +943,23 @@ impl FineGrayModel {
                 x_centered_rm.push(x[(i, j)] - mj);
             }
         }
+        let col_scales = if config.penalizer == 0.0 {
+            compute_centered_col_scales(&x_centered_rm, n, p, None)
+        } else {
+            vec![1.0_f64; p]
+        };
+        if config.penalizer == 0.0 {
+            for i in 0..n {
+                for (j, &sj) in col_scales.iter().enumerate() {
+                    x_centered_rm[i * p + j] /= sj;
+                }
+            }
+        }
+        let x_mean_eq: Vec<f64> = x_mean
+            .iter()
+            .zip(col_scales.iter())
+            .map(|(&m, &s)| m / s)
+            .collect();
 
         let mut all_desc: Vec<usize> = (0..n).collect();
         all_desc.sort_by(|&a, &b| durations[b].total_cmp(&durations[a]));
@@ -975,7 +992,7 @@ impl FineGrayModel {
             p,
             target_cause,
             x_centered_rm,
-            x_mean: x_mean.clone(),
+            x_mean: x_mean_eq,
             durations: durations.to_vec(),
             event_types: event_types.to_vec(),
             g_left,
@@ -994,19 +1011,71 @@ impl FineGrayModel {
             |b, need_info| prep.eval_ll_grad_info(b, need_info),
         )?;
 
-        let (naive_vcov, _) = invert_info_matrix(newton.info_final.as_ref())?;
-        let (baseline_times, baseline_subhazard, centered_baseline_subhazard, robust_vcov) =
-            compute_fine_gray_postfit(&prep, &newton.beta, naive_vcov.as_ref());
+        let naive_vcov_eq = invert_penalized_cox_fisher(
+            newton.info_null.as_ref(),
+            newton.info_final.as_ref(),
+            &newton.beta,
+            config.penalizer,
+            config.l1_ratio,
+            "FineGrayModel::fit",
+        )?;
+        if !newton.converged {
+            return Err(SoError::ConvergenceFailure {
+                algorithm: "FineGrayModel Newton-Raphson".to_owned(),
+                iterations: newton.iterations,
+                detail: format!(
+                    "Fine-Gray partial likelihood Newton-Raphson failed to converge within {} iterations",
+                    config.max_iter
+                ),
+            });
+        }
+        let (baseline_times, baseline_subhazard, centered_baseline_subhazard, robust_vcov_eq) =
+            compute_fine_gray_postfit(&prep, &newton.beta, naive_vcov_eq.as_ref());
+
+        if config.penalizer == 0.0 {
+            let std_errors_eq = std_errors_from_vcov(robust_vcov_eq.as_ref());
+            let (_, _, conf_int_eq) =
+                build_wald_inference(&newton.beta, &std_errors_eq, config.alpha)?;
+            for (&b_eq, ci_eq) in newton.beta.iter().zip(conf_int_eq.iter()) {
+                if !b_eq.exp().is_finite()
+                    || !ci_eq.lower.exp().is_finite()
+                    || !ci_eq.upper.exp().is_finite()
+                {
+                    return Err(SoError::NumericalInstability(
+                        "FineGrayModel::fit: equilibrated subdistribution hazard ratio CI overflowed finite range (monotone likelihood / separation)".to_owned(),
+                    ));
+                }
+            }
+        }
+
+        let beta_orig: Vec<f64> = newton
+            .beta
+            .iter()
+            .zip(col_scales.iter())
+            .map(|(&b, &sj)| b / sj)
+            .collect();
+        let mut naive_vcov = Mat::from_fn(p, p, |a, b| {
+            (naive_vcov_eq[(a, b)] / col_scales[a]) / col_scales[b]
+        });
+        symmetrize(&mut naive_vcov);
+        let mut robust_vcov = Mat::from_fn(p, p, |a, b| {
+            (robust_vcov_eq[(a, b)] / col_scales[a]) / col_scales[b]
+        });
+        symmetrize(&mut robust_vcov);
 
         let std_errors = std_errors_from_vcov(robust_vcov.as_ref());
         let (z_values, p_values, conf_int) =
-            build_wald_inference(&newton.beta, &std_errors, config.alpha)?;
+            build_wald_inference(&beta_orig, &std_errors, config.alpha)?;
 
-        let shrs: Vec<f64> = newton.beta.iter().map(|&b| b.exp()).collect();
-        let mut shr_conf_int = Vec::with_capacity(p);
-        for ci in &conf_int {
-            shr_conf_int.push(ConfInt::new(ci.lower.exp(), ci.upper.exp(), ci.level)?);
-        }
+        let shrs: Vec<f64> = beta_orig.iter().map(|&b| b.exp()).collect();
+        let shr_conf_int: Vec<ConfInt> = conf_int
+            .iter()
+            .map(|ci| ConfInt {
+                lower: ci.lower.exp(),
+                upper: ci.upper.exp(),
+                level: ci.level,
+            })
+            .collect();
 
         let df_p = p as f64;
         let lr_stat = (2.0 * (newton.ll_unpen - newton.ll_null)).max(0.0);
@@ -1020,7 +1089,7 @@ impl FineGrayModel {
             null_value: Some(0.0),
             conf_int: None,
         };
-        let wald_stat = match invert_info_matrix(robust_vcov.as_ref()) {
+        let wald_stat = match invert_info_matrix(robust_vcov_eq.as_ref()) {
             Ok((v_inv, _)) => quad_form(&newton.beta, v_inv.as_ref()).max(0.0),
             Err(_) => 0.0,
         };
@@ -1037,7 +1106,7 @@ impl FineGrayModel {
 
         Ok(FineGrayFit {
             target_cause,
-            coefficients: newton.beta,
+            coefficients: beta_orig,
             subdistribution_hazard_ratios: shrs,
             vcov: robust_vcov,
             naive_vcov,

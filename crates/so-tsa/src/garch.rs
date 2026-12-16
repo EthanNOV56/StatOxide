@@ -12,7 +12,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, SoRng, VcovKind, validate_finite_slice};
 use so_dist::{ContinuousDist, GeneralizedError, HansenSkewT, Normal, StudentT};
-use so_linalg::{Mat, MatRef, col_ref_from_slice, validate_finite_mat};
+use so_linalg::{CholeskySolver, Mat, MatRef, col_ref_from_slice, validate_finite_mat};
 use so_optim::{
     Bounds, FiniteDiffObjective, LbfgsConfig, NelderMeadConfig, OptimConfig, ScalarObjective,
     TwiceDiffObjective, minimize_lbfgs, minimize_lbfgs_b, nelder_mead,
@@ -21,8 +21,8 @@ use so_reg::{OlsModel, VcovRequest, compute_sandwich_vcov};
 use so_special::{NeumaierSum, lgamma, norm_sf};
 
 use crate::utils::{
-    SQRT_2_OVER_PI, cholesky_with_jitter, info_criteria, invert_symmetric_safe, mean_slice,
-    serde_mat, serde_vec_mat, symmetrize, validate_series, variance_slice,
+    EquilibratedCholesky, SQRT_2_OVER_PI, exact_pow2_scale, info_criteria, invert_symmetric_safe,
+    mean_slice, quad_aba_t, serde_mat, serde_vec_mat, symmetrize, validate_series, variance_slice,
 };
 
 /// Conditional mean equation specification for [`GarchModel`].
@@ -1037,67 +1037,74 @@ fn init_scaled_garch_params(
     (x0, bounds)
 }
 
-/// Unscale parameters fitted on `y / scale` back to the original data scale.
-fn unscale_garch_params(
+/// Unscale parameters fitted on `y / scale` (and equilibrated exog) back to the original data scale,
+/// returning `(params_nat, jacobian)` where `jacobian[i, j] = d(params_nat[i]) / d(scaled_params[j])`.
+fn unscale_garch_params_and_jacobian(
     scaled_params: &[f64],
     k_mean: usize,
     mean_spec: &MeanSpec,
     vol_spec: VolSpec,
     scale: f64,
-) -> Vec<f64> {
+    exog_scales: &[f64],
+) -> (Vec<f64>, Mat<f64>) {
+    let n_params = scaled_params.len();
     let mut out = scaled_params.to_vec();
-    // Intercept (index 0) scales by `scale`; AR/HAR lags are scale-invariant; exog scales by `scale`.
-    match mean_spec {
-        MeanSpec::Zero => {
-            for p in out.iter_mut().take(k_mean) {
-                *p *= scale;
-            }
-        }
-        MeanSpec::Constant => {
-            out[0] *= scale;
-            for p in out.iter_mut().take(k_mean).skip(1) {
-                *p *= scale;
-            }
-        }
-        MeanSpec::Arx { lags } => {
-            out[0] *= scale;
-            for p in out.iter_mut().take(k_mean).skip(1 + *lags) {
-                *p *= scale;
-            }
-        }
-        MeanSpec::Harx { lags } => {
-            out[0] *= scale;
-            for p in out.iter_mut().take(k_mean).skip(1 + lags.len()) {
-                *p *= scale;
-            }
+    let mut jac = Mat::<f64>::identity(n_params, n_params);
+
+    let exog_start = match mean_spec {
+        MeanSpec::Zero => 0,
+        MeanSpec::Constant => 1,
+        MeanSpec::Arx { lags } => 1 + *lags,
+        MeanSpec::Harx { lags } => 1 + lags.len(),
+    };
+    if !matches!(mean_spec, MeanSpec::Zero) && k_mean > 0 {
+        out[0] *= scale;
+        jac[(0, 0)] = scale;
+    }
+    for (ej, &sx) in exog_scales.iter().enumerate() {
+        let col = exog_start + ej;
+        if col < k_mean {
+            let ratio = scale / sx;
+            out[col] *= ratio;
+            jac[(col, col)] = ratio;
         }
     }
 
-    // Volatility intercept `omega` rescales with `scale`; all persistence coefficients are scale-invariant!
+    // Volatility intercept `omega` rescales with `scale`; persistence coefficients are scale-invariant.
     match vol_spec {
         VolSpec::Arch { .. }
         | VolSpec::Garch { .. }
         | VolSpec::GjrGarch { .. }
         | VolSpec::Figarch { .. } => {
-            out[k_mean] *= scale * scale;
+            let s2 = scale * scale;
+            out[k_mean] *= s2;
+            jac[(k_mean, k_mean)] = s2;
         }
         VolSpec::Tarch { .. } => {
             out[k_mean] *= scale;
+            jac[(k_mean, k_mean)] = scale;
         }
         VolSpec::Egarch { p, o, q } => {
-            let beta_sum: f64 = out[(k_mean + 1 + p + o)..(k_mean + 1 + p + o + q)]
-                .iter()
-                .sum();
-            out[k_mean] += (1.0 - beta_sum) * 2.0 * scale.ln();
+            let beta_start = k_mean + 1 + p + o;
+            let beta_sum: f64 = out[beta_start..(beta_start + q)].iter().sum();
+            let two_ln_s = 2.0 * scale.ln();
+            out[k_mean] += (1.0 - beta_sum) * two_ln_s;
+            for j in 0..q {
+                jac[(k_mean, beta_start + j)] = -two_ln_s;
+            }
         }
         VolSpec::Aparch { p, o, q } => {
-            let delta = out[k_mean + 1 + p + o + q];
-            out[k_mean] *= scale.powf(delta);
+            let delta_idx = k_mean + 1 + p + o + q;
+            let delta = out[delta_idx];
+            let s_pow = scale.powf(delta);
+            out[k_mean] *= s_pow;
+            jac[(k_mean, k_mean)] = s_pow;
+            jac[(k_mean, delta_idx)] = out[k_mean] * scale.ln();
         }
         VolSpec::Ewma { .. } => {}
     }
 
-    out
+    (out, jac)
 }
 
 /// Univariate GARCH-family volatility estimator with Bollerslev–Wooldridge QML inference.
@@ -1149,25 +1156,49 @@ impl GarchModel {
         param_names.extend(dist_names);
         let n_params = param_names.len();
 
-        let scale = variance_slice(&y_eff, 1).sqrt();
-        if !scale.is_finite() || scale <= 1e-12 {
+        let raw_sd = variance_slice(&y_eff, 1).sqrt();
+        let raw_max_abs = y_eff.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        if !raw_sd.is_finite() || raw_sd <= 0.0 || raw_sd <= 64.0 * f64::EPSILON * raw_max_abs {
             return Err(SoError::InvalidInput(
                 "GarchModel::fit requires non-constant series with positive variance".to_owned(),
             ));
         }
 
-        // Rescale y (and lagged y columns of x_mean) by 1/scale for well-conditioned optimization.
+        // Exact power-of-two rescaling of y (and lagged y / exogenous columns of x_mean) for
+        // scale-equivariant optimization, score evaluation, and Bollerslev-Wooldridge QML inference.
+        let scale = exact_pow2_scale(raw_sd);
         let inv_scale = 1.0 / scale;
         let y_scaled: Vec<f64> = y_eff.iter().map(|&v| v * inv_scale).collect();
-        let x_scaled = Mat::from_fn(n_eff, k_mean, |r, c| match &config.mean {
-            MeanSpec::Arx { lags } if c >= 1 && c <= *lags => x_mean[(r, c)] * inv_scale,
-            MeanSpec::Harx { lags } if c >= 1 && c <= lags.len() => x_mean[(r, c)] * inv_scale,
-            _ => x_mean[(r, c)],
+        let exog_start = match &config.mean {
+            MeanSpec::Zero => 0,
+            MeanSpec::Constant => 1,
+            MeanSpec::Arx { lags } => 1 + *lags,
+            MeanSpec::Harx { lags } => 1 + lags.len(),
+        };
+        let n_exog = k_mean.saturating_sub(exog_start);
+        let mut exog_scales = Vec::with_capacity(n_exog);
+        for ej in 0..n_exog {
+            let c = exog_start + ej;
+            let mut ss = 0.0_f64;
+            for r in 0..n_eff {
+                let v = x_mean[(r, c)];
+                ss += v * v;
+            }
+            exog_scales.push(exact_pow2_scale((ss / (n_eff as f64)).sqrt()));
+        }
+        let x_scaled = Mat::from_fn(n_eff, k_mean, |r, c| {
+            if c >= exog_start {
+                x_mean[(r, c)] / exog_scales[c - exog_start]
+            } else if c >= 1 {
+                x_mean[(r, c)] * inv_scale
+            } else {
+                x_mean[(r, c)]
+            }
         });
 
         let (x0, bounds_vec) = init_scaled_garch_params(&y_scaled, x_scaled.as_ref(), config);
 
-        let (params_nat, converged) = if n_params == 0 {
+        let (params_scaled, converged) = if n_params == 0 {
             (Vec::new(), true)
         } else {
             struct GarchObj<'a> {
@@ -1206,7 +1237,7 @@ impl GarchModel {
                 ..LbfgsConfig::default()
             };
 
-            let (best_scaled, conv) = match minimize_lbfgs_b(&fd, &x0, &bounds, &lbfgs_cfg) {
+            match minimize_lbfgs_b(&fd, &x0, &bounds, &lbfgs_cfg) {
                 Ok(res) if res.converged => (res.x, true),
                 Ok(res) => {
                     let nm_cfg = NelderMeadConfig {
@@ -1228,45 +1259,53 @@ impl GarchModel {
                     let nm = nelder_mead(&obj, &x0, &NelderMeadConfig::default())?;
                     (nm.x, nm.converged)
                 }
-            };
-
-            let nat = unscale_garch_params(&best_scaled, k_mean, &config.mean, config.vol, scale);
-            (nat, conv)
+            }
         };
 
-        let (ll_vec, residuals, h_path, backcast_variance) =
-            garch_loglik_contributions(&y_eff, x_mean.as_ref(), config, &params_nat, n_vol)
+        let (ll_vec_s, residuals_s, h_path_s, backcast_s) =
+            garch_loglik_contributions(&y_scaled, x_scaled.as_ref(), config, &params_scaled, n_vol)
                 .ok_or_else(|| {
                     SoError::NumericalInstability(
                         "GarchModel::fit produced invalid terminal parameters".to_owned(),
                     )
                 })?;
-        let log_likelihood = NeumaierSum::from_slice(&ll_vec).sum();
-        let conditional_volatility: Vec<f64> = h_path.iter().map(|&v| v.sqrt()).collect();
-        let standardized_residuals: Vec<f64> = residuals
-            .iter()
-            .zip(conditional_volatility.iter())
-            .map(|(&e, &s)| e / s)
-            .collect();
 
-        // Bollerslev–Wooldridge (1992) QML robust sandwich covariance H^{-1} (G^T G) H^{-1}.
+        let (params_nat, jac) = unscale_garch_params_and_jacobian(
+            &params_scaled,
+            k_mean,
+            &config.mean,
+            config.vol,
+            scale,
+            &exog_scales,
+        );
+        let log_likelihood = NeumaierSum::from_slice(&ll_vec_s).sum() - (n_eff as f64) * scale.ln();
+        let residuals: Vec<f64> = residuals_s.iter().map(|&e| e * scale).collect();
+        let conditional_volatility: Vec<f64> = h_path_s.iter().map(|&v| v.sqrt() * scale).collect();
+        let standardized_residuals: Vec<f64> = residuals_s
+            .iter()
+            .zip(h_path_s.iter())
+            .map(|(&e, &v)| e / v.sqrt())
+            .collect();
+        let backcast_variance = backcast_s * scale * scale;
+
+        // Bollerslev–Wooldridge (1992) QML robust sandwich covariance evaluated in well-conditioned
+        // equilibrated coordinates and transformed via the exact parameter Jacobian J.
         let (vcov_classical, vcov_robust) = if n_params == 0 {
             (Mat::<f64>::zeros(0, 0), Mat::<f64>::zeros(0, 0))
         } else {
-            // Compute per-observation score matrix G (n_eff x n_params) via boundary-safe finite differences.
             let mut scores = Mat::<f64>::zeros(n_eff, n_params);
             let step_base = f64::EPSILON.cbrt();
-            let mut work = params_nat.clone();
+            let mut work = params_scaled.clone();
             for j in 0..n_params {
-                let pj = params_nat[j];
+                let pj = params_scaled[j];
                 let h_step = step_base * pj.abs().max(1e-4);
                 work[j] = pj + h_step;
                 let plus =
-                    garch_loglik_contributions(&y_eff, x_mean.as_ref(), config, &work, n_vol)
+                    garch_loglik_contributions(&y_scaled, x_scaled.as_ref(), config, &work, n_vol)
                         .map(|t| t.0);
                 work[j] = pj - h_step;
                 let minus =
-                    garch_loglik_contributions(&y_eff, x_mean.as_ref(), config, &work, n_vol)
+                    garch_loglik_contributions(&y_scaled, x_scaled.as_ref(), config, &work, n_vol)
                         .map(|t| t.0);
                 work[j] = pj;
 
@@ -1280,27 +1319,27 @@ impl GarchModel {
                     (Some(lp), None) => {
                         let inv_h = 1.0 / h_step;
                         for t in 0..n_eff {
-                            scores[(t, j)] = (lp[t] - ll_vec[t]) * inv_h;
+                            scores[(t, j)] = (lp[t] - ll_vec_s[t]) * inv_h;
                         }
                     }
                     (None, Some(lm)) => {
                         let inv_h = 1.0 / h_step;
                         for t in 0..n_eff {
-                            scores[(t, j)] = (ll_vec[t] - lm[t]) * inv_h;
+                            scores[(t, j)] = (ll_vec_s[t] - lm[t]) * inv_h;
                         }
                     }
                     (None, None) => {}
                 }
             }
 
-            // Observed negative Hessian A = d^2 (-ell) / d theta d theta^T.
-            struct NatNll<'a> {
+            // Observed negative Hessian A = d^2 (-ell) / d theta_tilde d theta_tilde^T.
+            struct ScaledNll<'a> {
                 y: &'a [f64],
                 x: MatRef<'a, f64>,
                 config: &'a GarchConfig,
                 n_vol: usize,
             }
-            impl ScalarObjective for NatNll<'_> {
+            impl ScalarObjective for ScaledNll<'_> {
                 fn value(&self, p: &[f64]) -> SoResult<f64> {
                     match garch_loglik_contributions(self.y, self.x, self.config, p, self.n_vol) {
                         Some((lv, _, _, _)) => Ok(-NeumaierSum::from_slice(&lv).sum()),
@@ -1310,18 +1349,17 @@ impl GarchModel {
                     }
                 }
             }
-            let nat_obj = NatNll {
-                y: &y_eff,
-                x: x_mean.as_ref(),
+            let scaled_obj = ScaledNll {
+                y: &y_scaled,
+                x: x_scaled.as_ref(),
                 config,
                 n_vol,
             };
-            let fd_h = FiniteDiffObjective::new(&nat_obj);
-            let a_inv = match fd_h.hessian(&params_nat) {
+            let fd_h = FiniteDiffObjective::new(&scaled_obj);
+            let a_inv_s = match fd_h.hessian(&params_scaled) {
                 Ok(h_mat) => invert_symmetric_safe(h_mat.as_ref())
                     .unwrap_or_else(|_| Mat::<f64>::zeros(n_params, n_params)),
                 Err(_) => {
-                    // Fallback to BHHH (G^T G)^{-1} if parameter sits strictly on a positivity boundary.
                     let opg = so_linalg::gram_xtx(scores.as_ref());
                     invert_symmetric_safe(opg.as_ref())
                         .unwrap_or_else(|_| Mat::<f64>::zeros(n_params, n_params))
@@ -1330,9 +1368,12 @@ impl GarchModel {
 
             let df_r = (n_eff.saturating_sub(n_params)).max(1) as f64;
             let req = VcovRequest::new(VcovKind::HC0, df_r);
-            let robust = compute_sandwich_vcov(a_inv.as_ref(), scores.as_ref(), &req)
-                .unwrap_or_else(|_| a_inv.clone());
-            (a_inv, robust)
+            let robust_s = compute_sandwich_vcov(a_inv_s.as_ref(), scores.as_ref(), &req)
+                .unwrap_or_else(|_| a_inv_s.clone());
+            (
+                quad_aba_t(jac.as_ref(), a_inv_s.as_ref()),
+                quad_aba_t(jac.as_ref(), robust_s.as_ref()),
+            )
         };
 
         let mut robust_std_errors = Vec::with_capacity(n_params);
@@ -1342,8 +1383,12 @@ impl GarchModel {
         for (i, &val) in params_nat.iter().enumerate() {
             let se_rob = vcov_robust[(i, i)].max(0.0).sqrt();
             let se_cls = vcov_classical[(i, i)].max(0.0).sqrt();
-            let tv = if se_rob > 1e-15 { val / se_rob } else { 0.0 };
-            let pv = if se_rob > 1e-15 {
+            let tv = if se_rob > 0.0 && (val / se_rob).is_finite() {
+                val / se_rob
+            } else {
+                0.0
+            };
+            let pv = if se_rob > 0.0 && (val / se_rob).is_finite() {
                 2.0 * norm_sf(tv.abs())
             } else {
                 1.0
@@ -1439,7 +1484,7 @@ fn step_variance_one(
                 let hj = if t > j { h_hist[t - 1 - j] } else { backcast };
                 ht += vol_params[1 + p + j] * hj;
             }
-            ht.max(1e-14)
+            ht.max(1e-12 * backcast)
         }
         VolSpec::GjrGarch { p, o, q } => {
             let mut ht = vol_params[0];
@@ -1465,7 +1510,7 @@ fn step_variance_one(
                 let hj = if t > j { h_hist[t - 1 - j] } else { backcast };
                 ht += vol_params[1 + p + o + j] * hj;
             }
-            ht.max(1e-14)
+            ht.max(1e-12 * backcast)
         }
         VolSpec::Tarch { p, o, q } => {
             let sd0 = backcast.sqrt();
@@ -1491,7 +1536,7 @@ fn step_variance_one(
                 let sj = if t > j { h_hist[t - 1 - j].sqrt() } else { sd0 };
                 st += vol_params[1 + p + o + j] * sj;
             }
-            let st_pos = st.max(1e-7);
+            let st_pos = st.max(1e-6 * sd0);
             st_pos * st_pos
         }
         VolSpec::Egarch { p, o, q } => {
@@ -1516,7 +1561,8 @@ fn step_variance_one(
                 };
                 lht += vol_params[1 + p + o + j] * lhj;
             }
-            lht.clamp(-30.0, 30.0).exp()
+            let lh_base = backcast.ln();
+            lht.clamp(lh_base - 30.0, lh_base + 30.0).exp()
         }
         VolSpec::Aparch { p, o, q } => {
             let delta = vol_params[1 + p + o + q];
@@ -1540,7 +1586,7 @@ fn step_variance_one(
                 };
                 val += vol_params[1 + p + o + j] * lag_v;
             }
-            val.max(1e-14).powf(2.0 / delta)
+            val.max(1e-12 * sd_d0).powf(2.0 / delta)
         }
         VolSpec::Figarch { p, d_trunc, q } => {
             let mut idx = 0usize;
@@ -1568,14 +1614,14 @@ fn step_variance_one(
                 };
                 ht += lk * e2;
             }
-            ht.max(1e-14)
+            ht.max(1e-12 * backcast)
         }
         VolSpec::Ewma { lambda } => {
             if t == 0 {
                 backcast
             } else {
                 let e = e_hist[t - 1];
-                ((1.0 - lambda) * e * e + lambda * h_hist[t - 1]).max(1e-14)
+                ((1.0 - lambda) * e * e + lambda * h_hist[t - 1]).max(1e-12 * backcast)
             }
         }
     }
@@ -1650,12 +1696,14 @@ impl GarchFit {
                             };
                             ht += self.vol_params[1 + p + o + j] * hj;
                         }
-                        fc_gjr.push(ht.max(1e-14));
+                        let h_floor = (1e-12 * self.backcast_variance).max(f64::MIN_POSITIVE);
+                        fc_gjr.push(ht.max(h_floor));
                     }
                     fc_gjr
                 } else if let VolSpec::Egarch { p, o, q } = self.config.vol {
                     // Exact analytic log-variance recursion using E[|z| - sqrt(2/pi)] = 0, E[z] = 0 for h > 1.
                     let n_orig = self.residuals.len();
+                    let lh_base = self.backcast_variance.max(f64::MIN_POSITIVE).ln();
                     let mut log_fc = Vec::with_capacity(steps);
                     for h_step in 0..steps {
                         let mut lht = self.vol_params[0];
@@ -1691,7 +1739,7 @@ impl GarchFit {
                             };
                             lht += self.vol_params[1 + p + o + j] * lh_lag;
                         }
-                        log_fc.push(lht.clamp(-30.0, 30.0));
+                        log_fc.push(lht.clamp(lh_base - 30.0, lh_base + 30.0));
                     }
                     log_fc.into_iter().map(f64::exp).collect()
                 } else {
@@ -1882,12 +1930,12 @@ impl DccGarch {
                 if i == j {
                     1.0
                 } else {
-                    (q_cur[(i, j)] * inv_sd[i] * inv_sd[j]).clamp(-0.999_999, 0.999_999)
+                    q_cur[(i, j)] * inv_sd[i] * inv_sd[j]
                 }
             });
             symmetrize(&mut r_t);
 
-            let chol = cholesky_with_jitter(r_t.as_ref()).ok()?;
+            let chol = CholeskySolver::factor(r_t.as_ref()).ok()?;
             for (i, slot) in z_t.iter_mut().enumerate() {
                 *slot = z_mat[(t, i)];
             }
@@ -1955,6 +2003,10 @@ impl DccGarch {
             }
         }
         symmetrize(&mut q_bar);
+        EquilibratedCholesky::factor_strict(
+            q_bar.as_ref(),
+            "DccGarch::fit unconditional correlation",
+        )?;
 
         // Stage 2: Smooth softmax parameterization a = e^{u1}/(1+e^{u1}+e^{u2}), b = e^{u2}/(1+e^{u1}+e^{u2}).
         let map_ab = |u: &[f64]| -> (f64, f64) {
@@ -1998,11 +2050,8 @@ impl DccGarch {
             },
             ..LbfgsConfig::default()
         };
-        let opt_u = match minimize_lbfgs(&fd, &x0, &lbfgs_cfg) {
-            Ok(res) => res.x,
-            Err(_) => x0.to_vec(),
-        };
-        let (a_hat, b_hat) = map_ab(&opt_u);
+        let opt = minimize_lbfgs(&fd, &x0, &lbfgs_cfg)?;
+        let (a_hat, b_hat) = map_ab(&opt.x);
         let (dcc_ll, correlations) =
             Self::dcc_recursion(z_mat.as_ref(), q_bar.as_ref(), a_hat, b_hat, true).ok_or_else(
                 || {

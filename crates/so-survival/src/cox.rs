@@ -26,9 +26,10 @@ use so_special::{NeumaierSum, logaddexp};
 use crate::metrics::concordance_index;
 use crate::nonparametric::KaplanMeier;
 use crate::utils::{
-    SummarySpec, build_summary_table, build_wald_inference, chisq_sf, extract_event_column,
-    invert_info_matrix, mat_mul, mat_vec_mul, quad_form, resolve_col_names, serde_mat,
-    solve_damped_spd, std_errors_from_vcov, symmetrize, validate_alpha, validate_design_survival,
+    SummarySpec, build_summary_table, build_wald_inference, chisq_sf, compute_centered_col_scales,
+    extract_event_column, invert_info_matrix, invert_penalized_cox_fisher, invert_spd_fisher,
+    mat_mul, mat_vec_mul, quad_form, resolve_col_names, serde_mat, solve_damped_spd,
+    std_errors_from_vcov, symmetrize, validate_alpha, validate_design_survival,
     validate_weights_opt,
 };
 
@@ -382,9 +383,11 @@ struct CoxStratumData {
 struct CoxPrepared {
     n: usize,
     p: usize,
-    /// Centered design matrix $\tilde{X}_{ij} = X_{ij} - \bar{x}_j$ stored row-major for cache locality.
+    /// Centered (and column-equilibrated when unpenalized) design matrix stored row-major.
     x_centered_rm: Vec<f64>,
     x_mean: Vec<f64>,
+    x_mean_orig: Vec<f64>,
+    col_scales: Vec<f64>,
     durations: Vec<f64>,
     events: Vec<bool>,
     weights: Vec<f64>,
@@ -431,6 +434,23 @@ impl CoxPrepared {
                 x_centered_rm.push(x[(i, j)] - mj);
             }
         }
+        let col_scales = if config.penalizer == 0.0 {
+            compute_centered_col_scales(&x_centered_rm, n, p, Some(&weights))
+        } else {
+            vec![1.0_f64; p]
+        };
+        if config.penalizer == 0.0 {
+            for i in 0..n {
+                for (j, &sj) in col_scales.iter().enumerate() {
+                    x_centered_rm[i * p + j] /= sj;
+                }
+            }
+        }
+        let x_mean_eq: Vec<f64> = x_mean
+            .iter()
+            .zip(col_scales.iter())
+            .map(|(&m, &s)| m / s)
+            .collect();
 
         let mut strata_map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         match config.strata.as_deref() {
@@ -471,7 +491,9 @@ impl CoxPrepared {
             n,
             p,
             x_centered_rm,
-            x_mean,
+            x_mean: x_mean_eq,
+            x_mean_orig: x_mean,
+            col_scales,
             durations: durations.to_vec(),
             events: events.to_vec(),
             weights,
@@ -1309,33 +1331,100 @@ impl CoxPhModel {
             |b, need_info| prep.eval_ll_grad_info(b, need_info),
         )?;
 
-        let (naive_vcov, _) = invert_info_matrix(newton.info_final.as_ref())?;
-        let post = compute_cox_postfit(&prep, &newton.beta);
-        let robust_vcov = compute_lin_wei_vcov(
-            naive_vcov.as_ref(),
+        let naive_vcov_eq = invert_penalized_cox_fisher(
+            newton.info_null.as_ref(),
+            newton.info_final.as_ref(),
+            &newton.beta,
+            config.penalizer,
+            config.l1_ratio,
+            "CoxPhModel::fit",
+        )?;
+        if !newton.converged {
+            return Err(SoError::ConvergenceFailure {
+                algorithm: "CoxPhModel Newton-Raphson".to_owned(),
+                iterations: newton.iterations,
+                detail: format!(
+                    "partial likelihood Newton-Raphson failed to converge within {} iterations",
+                    config.max_iter
+                ),
+            });
+        }
+        let mut post = compute_cox_postfit(&prep, &newton.beta);
+        let robust_vcov_eq = compute_lin_wei_vcov(
+            naive_vcov_eq.as_ref(),
             post.score_res.as_ref(),
             &prep.weights,
             config.clusters.as_deref(),
         );
 
         let use_robust = config.robust || config.clusters.is_some();
+        let active_vcov_eq = if use_robust {
+            robust_vcov_eq.clone()
+        } else {
+            naive_vcov_eq.clone()
+        };
+
+        // Check separation overflow in scale-equilibrated coordinates (where well-posed models have O(1) beta).
+        if config.penalizer == 0.0 {
+            let std_errors_eq = std_errors_from_vcov(active_vcov_eq.as_ref());
+            let (_, _, conf_int_eq) =
+                build_wald_inference(&newton.beta, &std_errors_eq, config.alpha)?;
+            for (&b_eq, ci_eq) in newton.beta.iter().zip(conf_int_eq.iter()) {
+                if !b_eq.exp().is_finite()
+                    || !ci_eq.lower.exp().is_finite()
+                    || !ci_eq.upper.exp().is_finite()
+                {
+                    return Err(SoError::NumericalInstability(
+                        "CoxPhModel::fit: equilibrated hazard ratio CI overflowed finite range (monotone likelihood / separation)".to_owned(),
+                    ));
+                }
+            }
+        }
+
+        // Unscale equilibrated parameters, covariances, and score/Schoenfeld residuals back to natural x units.
+        let s = &prep.col_scales;
+        let beta_orig: Vec<f64> = newton
+            .beta
+            .iter()
+            .zip(s.iter())
+            .map(|(&b, &sj)| b / sj)
+            .collect();
+        let mut naive_vcov = Mat::from_fn(p, p, |a, b| (naive_vcov_eq[(a, b)] / s[a]) / s[b]);
+        symmetrize(&mut naive_vcov);
+        let mut robust_vcov = Mat::from_fn(p, p, |a, b| (robust_vcov_eq[(a, b)] / s[a]) / s[b]);
+        symmetrize(&mut robust_vcov);
         let active_vcov = if use_robust {
             robust_vcov.clone()
         } else {
             naive_vcov.clone()
         };
+        for i in 0..prep.n {
+            for (j, &sj) in s.iter().enumerate() {
+                post.score_res[(i, j)] *= sj;
+            }
+        }
+        let n_events = post.schoenfeld_times.len();
+        for k in 0..n_events {
+            for (j, &sj) in s.iter().enumerate() {
+                post.schoenfeld_res[(k, j)] *= sj;
+            }
+        }
 
         let std_errors = std_errors_from_vcov(active_vcov.as_ref());
         let (z_values, p_values, conf_int) =
-            build_wald_inference(&newton.beta, &std_errors, config.alpha)?;
+            build_wald_inference(&beta_orig, &std_errors, config.alpha)?;
 
-        let hazard_ratios: Vec<f64> = newton.beta.iter().map(|&b| b.exp()).collect();
-        let mut hazard_ratio_conf_int = Vec::with_capacity(p);
-        for ci in &conf_int {
-            hazard_ratio_conf_int.push(ConfInt::new(ci.lower.exp(), ci.upper.exp(), ci.level)?);
-        }
+        let hazard_ratios: Vec<f64> = beta_orig.iter().map(|&b| b.exp()).collect();
+        let hazard_ratio_conf_int: Vec<ConfInt> = conf_int
+            .iter()
+            .map(|ci| ConfInt {
+                lower: ci.lower.exp(),
+                upper: ci.upper.exp(),
+                level: ci.level,
+            })
+            .collect();
 
-        // Global LR, Wald, and Score tests (df = p).
+        // Global LR, Wald, and Score tests (df = p), computed in equilibrated coordinates for scale invariance.
         let df_p = p as f64;
         let lr_stat = (2.0 * (newton.ll_unpen - newton.ll_null)).max(0.0);
         let lr_test = HypothesisTest {
@@ -1349,7 +1438,7 @@ impl CoxPhModel {
             conf_int: None,
         };
 
-        let wald_stat = match invert_info_matrix(active_vcov.as_ref()) {
+        let wald_stat = match invert_info_matrix(active_vcov_eq.as_ref()) {
             Ok((v_inv, _)) => quad_form(&newton.beta, v_inv.as_ref()).max(0.0),
             Err(_) => 0.0,
         };
@@ -1392,14 +1481,13 @@ impl CoxPhModel {
         let concordance = concordance_index(durations, events, &neg_eta).unwrap_or(0.5);
 
         // Scaled Schoenfeld residuals: beta_hat + n_events * I^{-1} s_k.
-        let n_events = post.schoenfeld_times.len();
         let mut scaled_schoenfeld = Mat::<f64>::zeros(n_events, p);
         let d_f = n_events as f64;
         for k in 0..n_events {
             let s_k: Vec<f64> = (0..p).map(|j| post.schoenfeld_res[(k, j)]).collect();
             let step = mat_vec_mul(naive_vcov.as_ref(), &s_k);
             for j in 0..p {
-                scaled_schoenfeld[(k, j)] = newton.beta[j] + d_f * step[j];
+                scaled_schoenfeld[(k, j)] = beta_orig[j] + d_f * step[j];
             }
         }
 
@@ -1412,7 +1500,7 @@ impl CoxPhModel {
             .collect();
 
         Ok(CoxPhFit {
-            coefficients: newton.beta,
+            coefficients: beta_orig,
             hazard_ratios,
             vcov: active_vcov,
             naive_vcov,
@@ -1435,7 +1523,7 @@ impl CoxPhModel {
             schoenfeld_times: post.schoenfeld_times,
             schoenfeld_residuals: post.schoenfeld_res,
             scaled_schoenfeld_residuals: scaled_schoenfeld,
-            x_mean: prep.x_mean,
+            x_mean: prep.x_mean_orig,
             col_names,
             tie_method: config.tie_method,
             robust: use_robust,
@@ -1894,15 +1982,20 @@ pub fn cox_zph_test_with_coef(
     validate_finite_slice("coef", coef)?;
 
     let col_names = resolve_col_names(p, config.col_names.as_deref())?;
-    let (_, _, mut info) = prep.eval_ll_grad_info(coef, true)?;
+    let coef_eq: Vec<f64> = coef
+        .iter()
+        .zip(prep.col_scales.iter())
+        .map(|(&b, &s)| b * s)
+        .collect();
+    let (_, _, mut info) = prep.eval_ll_grad_info(&coef_eq, true)?;
     let lambda2 = config.penalizer * (1.0 - config.l1_ratio);
     if lambda2 > 0.0 {
         for j in 0..p {
             info[(j, j)] += lambda2;
         }
     }
-    let (naive_vcov, _) = invert_info_matrix(info.as_ref())?;
-    let post = compute_cox_postfit(&prep, coef);
+    let naive_vcov = invert_spd_fisher(info.as_ref(), "cox_zph_test_with_coef")?;
+    let post = compute_cox_postfit(&prep, &coef_eq);
 
     let n_events = post.schoenfeld_times.len();
     let mut scaled_schoenfeld = Mat::<f64>::zeros(n_events, p);
@@ -1910,7 +2003,7 @@ pub fn cox_zph_test_with_coef(
     for k in 0..n_events {
         let s_k: Vec<f64> = (0..p).map(|j| post.schoenfeld_res[(k, j)]).collect();
         let step = mat_vec_mul(naive_vcov.as_ref(), &s_k);
-        for (j, (&cj, &sj)) in coef.iter().zip(step.iter()).enumerate() {
+        for (j, (&cj, &sj)) in coef_eq.iter().zip(step.iter()).enumerate() {
             scaled_schoenfeld[(k, j)] = cj + d_f * sj;
         }
     }
@@ -2652,6 +2745,23 @@ impl CoxTimeVarying {
                 x_centered_rm.push(x[(i, j)] - mj);
             }
         }
+        let col_scales = if config.penalizer == 0.0 {
+            compute_centered_col_scales(&x_centered_rm, n, p, Some(&weights))
+        } else {
+            vec![1.0_f64; p]
+        };
+        if config.penalizer == 0.0 {
+            for i in 0..n {
+                for (j, &sj) in col_scales.iter().enumerate() {
+                    x_centered_rm[i * p + j] /= sj;
+                }
+            }
+        }
+        let x_mean_eq: Vec<f64> = x_mean
+            .iter()
+            .zip(col_scales.iter())
+            .map(|(&m, &s)| m / s)
+            .collect();
 
         let mut strata_map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         match config.strata.as_deref() {
@@ -2704,7 +2814,7 @@ impl CoxTimeVarying {
             n,
             p,
             x_centered_rm,
-            x_mean,
+            x_mean: x_mean_eq,
             start: start.to_vec(),
             stop: stop.to_vec(),
             events: event.to_vec(),
@@ -2722,27 +2832,69 @@ impl CoxTimeVarying {
             |b, need_info| prep.eval_ll_grad_info(b, need_info),
         )?;
 
-        let (naive_vcov, _) = invert_info_matrix(newton.info_final.as_ref())?;
-        let (baselines, score_res) = compute_ag_postfit(&prep, &newton.beta);
+        let naive_vcov_eq = invert_penalized_cox_fisher(
+            newton.info_null.as_ref(),
+            newton.info_final.as_ref(),
+            &newton.beta,
+            config.penalizer,
+            config.l1_ratio,
+            "CoxTimeVarying::fit",
+        )?;
+        if !newton.converged {
+            return Err(SoError::ConvergenceFailure {
+                algorithm: "CoxTimeVarying Newton-Raphson".to_owned(),
+                iterations: newton.iterations,
+                detail: format!(
+                    "Andersen-Gill Newton-Raphson failed to converge within {} iterations",
+                    config.max_iter
+                ),
+            });
+        }
+        let (baselines, mut score_res) = compute_ag_postfit(&prep, &newton.beta);
 
         let cluster_slice = id_opt.or(config.clusters.as_deref());
-        let robust_vcov = compute_lin_wei_vcov(
-            naive_vcov.as_ref(),
+        let robust_vcov_eq = compute_lin_wei_vcov(
+            naive_vcov_eq.as_ref(),
             score_res.as_ref(),
             &prep.weights,
             cluster_slice,
         );
         let use_robust = config.robust || cluster_slice.is_some();
+        let active_vcov_eq = if use_robust {
+            robust_vcov_eq.clone()
+        } else {
+            naive_vcov_eq.clone()
+        };
+
+        let beta_orig: Vec<f64> = newton
+            .beta
+            .iter()
+            .zip(col_scales.iter())
+            .map(|(&b, &sj)| b / sj)
+            .collect();
+        let mut naive_vcov = Mat::from_fn(p, p, |a, b| {
+            (naive_vcov_eq[(a, b)] / col_scales[a]) / col_scales[b]
+        });
+        symmetrize(&mut naive_vcov);
+        let mut robust_vcov = Mat::from_fn(p, p, |a, b| {
+            (robust_vcov_eq[(a, b)] / col_scales[a]) / col_scales[b]
+        });
+        symmetrize(&mut robust_vcov);
         let active_vcov = if use_robust {
             robust_vcov.clone()
         } else {
             naive_vcov.clone()
         };
+        for i in 0..n {
+            for (j, &sj) in col_scales.iter().enumerate() {
+                score_res[(i, j)] *= sj;
+            }
+        }
 
         let std_errors = std_errors_from_vcov(active_vcov.as_ref());
         let (z_values, p_values, conf_int) =
-            build_wald_inference(&newton.beta, &std_errors, config.alpha)?;
-        let hazard_ratios: Vec<f64> = newton.beta.iter().map(|&b| b.exp()).collect();
+            build_wald_inference(&beta_orig, &std_errors, config.alpha)?;
+        let hazard_ratios: Vec<f64> = beta_orig.iter().map(|&b| b.exp()).collect();
 
         let df_p = p as f64;
         let lr_stat = (2.0 * (newton.ll_unpen - newton.ll_null)).max(0.0);
@@ -2756,7 +2908,7 @@ impl CoxTimeVarying {
             null_value: Some(0.0),
             conf_int: None,
         };
-        let wald_stat = match invert_info_matrix(active_vcov.as_ref()) {
+        let wald_stat = match invert_info_matrix(active_vcov_eq.as_ref()) {
             Ok((v_inv, _)) => quad_form(&newton.beta, v_inv.as_ref()).max(0.0),
             Err(_) => 0.0,
         };
@@ -2796,7 +2948,7 @@ impl CoxTimeVarying {
         };
 
         Ok(CoxTimeVaryingFit {
-            coefficients: newton.beta,
+            coefficients: beta_orig,
             hazard_ratios,
             vcov: active_vcov,
             naive_vcov,
@@ -2812,7 +2964,7 @@ impl CoxTimeVarying {
             score_test,
             baseline_hazards: baselines,
             score_residuals: score_res,
-            x_mean: prep.x_mean,
+            x_mean,
             col_names,
             n_intervals: n,
             n_subjects,

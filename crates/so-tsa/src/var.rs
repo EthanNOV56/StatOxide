@@ -10,15 +10,15 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{HacKernel, SoError, SoResult, SoRng, VcovKind, validate_finite_slice};
 use so_dist::{ChiSquared, ContinuousDist, FisherF};
-use so_linalg::{ColPivQrSolver, LuSolver, Mat, MatRef, SymEigSolver, validate_finite_mat};
+use so_linalg::{Mat, MatRef, SymEigSolver, validate_finite_mat};
 use so_optim::{FiniteDiffObjective, LbfgsConfig, OptimConfig, ScalarObjective, minimize_lbfgs};
 use so_reg::{OlsModel, VcovRequest};
 use so_special::{Complex64, norm_ppf};
 
 use crate::utils::{
-    HALF_LN_2PI, cholesky_with_jitter, invert_symmetric_safe, mat_add, mat_mul, mat_mul_t, mat_sub,
-    mat_t_mul, mat_vec_mul, quad_aba_t, real_matrix_eigenvalues, serde_mat, serde_vec_complex,
-    serde_vec_mat, symmetrize,
+    EquilibratedCholesky, EquilibratedLu, HALF_LN_2PI, equilibrated_ls_full_rank,
+    invert_symmetric_safe, mat_add, mat_mul, mat_mul_t, mat_sub, mat_t_mul, mat_vec_mul,
+    quad_aba_t, real_matrix_eigenvalues, serde_mat, serde_vec_complex, serde_vec_mat, symmetrize,
 };
 
 /// Deterministic trend terms in a VAR($p$) model.
@@ -255,8 +255,7 @@ impl VarModel {
         });
 
         let (coef_matrix, ztz_inv) = if m_z > 0 {
-            let qr = ColPivQrSolver::factor(z.as_ref(), None)?;
-            (qr.solve_ls_mat(y_eff.as_ref())?, qr.xtx_pinv()?)
+            equilibrated_ls_full_rank(z.as_ref(), y_eff.as_ref(), "VarModel::fit")?
         } else {
             (Mat::<f64>::zeros(0, k), Mat::<f64>::zeros(0, 0))
         };
@@ -314,7 +313,7 @@ impl VarModel {
             (Vec::new(), 0.0, true)
         };
 
-        let chol_mle = cholesky_with_jitter(sigma_mle.as_ref())?;
+        let chol_mle = EquilibratedCholesky::factor_strict(sigma_mle.as_ref(), "VarModel::fit")?;
         let log_det_mle = chol_mle.log_det();
         let kf = k as f64;
         let log_likelihood = -nf * kf * HALF_LN_2PI - 0.5 * nf * log_det_mle - 0.5 * nf * kf;
@@ -551,9 +550,8 @@ impl VarFit {
         let k = self.n_vars;
         let phi = self.ma_coefs(steps);
         let responses = if orthogonalized {
-            let chol = cholesky_with_jitter(self.sigma.as_ref())?;
-            let p_low = chol.lower_factor();
-            let p_mat = Mat::from_fn(k, k, |i, j| if i >= j { p_low[(i, j)] } else { 0.0 });
+            let chol = EquilibratedCholesky::factor_strict(self.sigma.as_ref(), "VarFit::oirf")?;
+            let p_mat = chol.lower_factor();
             phi.iter()
                 .map(|ph| mat_mul(ph.as_ref(), p_mat.as_ref()))
                 .collect()
@@ -864,15 +862,15 @@ impl SvarModel {
         for a_l in &var_fit.coefs_ar {
             i_minus_sum = mat_sub(i_minus_sum.as_ref(), a_l.as_ref());
         }
-        let psi1_opt = LuSolver::factor(i_minus_sum.as_ref())
+        let psi1_opt = EquilibratedLu::factor(i_minus_sum.as_ref())
             .ok()
             .map(|lu| lu.inverse());
 
         let (a_mat, b_mat, impact_mat) = match &ident {
             SvarIdent::Cholesky => {
-                let chol = cholesky_with_jitter(var_fit.sigma.as_ref())?;
-                let low = chol.lower_factor();
-                let b = Mat::from_fn(k, k, |i, j| if i >= j { low[(i, j)] } else { 0.0 });
+                let chol =
+                    EquilibratedCholesky::factor_strict(var_fit.sigma.as_ref(), "SvarModel::fit")?;
+                let b = chol.lower_factor();
                 let a = Mat::<f64>::identity(k, k);
                 (a, b.clone(), b)
             }
@@ -883,9 +881,11 @@ impl SvarModel {
                     )
                 })?;
                 let omega_lr = quad_aba_t(psi1.as_ref(), var_fit.sigma.as_ref());
-                let chol_lr = cholesky_with_jitter(omega_lr.as_ref())?;
-                let low = chol_lr.lower_factor();
-                let c_lr = Mat::from_fn(k, k, |i, j| if i >= j { low[(i, j)] } else { 0.0 });
+                let chol_lr = EquilibratedCholesky::factor_strict(
+                    omega_lr.as_ref(),
+                    "SvarModel::BlanchardQuah",
+                )?;
+                let c_lr = chol_lr.lower_factor();
                 // B_0 = (I - sum A_j) C so Psi(1) B_0 = C (lower triangular!)
                 let b0 = mat_mul(i_minus_sum.as_ref(), c_lr.as_ref());
                 (Mat::<f64>::identity(k, k), b0.clone(), b0)
@@ -946,15 +946,17 @@ impl SvarModel {
                 let (a, b) = if n_free == 0 {
                     build_ab(&[])
                 } else {
-                    // Warm-start free diagonal entries with Cholesky scale and off-diagonals with small 0.05.
-                    let chol = cholesky_with_jitter(var_fit.sigma_mle.as_ref())?;
+                    let chol = EquilibratedCholesky::factor_strict(
+                        var_fit.sigma_mle.as_ref(),
+                        "SvarModel::ABModel",
+                    )?;
                     let low = chol.lower_factor();
                     let mut x0 = Vec::with_capacity(n_free);
                     for &(i, j) in &free_a {
                         x0.push(if i == j { 1.0 } else { 0.0 });
                     }
                     for &(i, j) in &free_b {
-                        x0.push(if i == j { low[(i, i)].max(0.1) } else { 0.0 });
+                        x0.push(if i == j { low[(i, i)] } else { 0.0 });
                     }
 
                     struct SvarObj<'a> {
@@ -987,14 +989,14 @@ impl SvarModel {
                             for (idx, &(i, j)) in self.free_b.iter().enumerate() {
                                 b[(i, j)] = x[off + idx];
                             }
-                            let Ok(lu_a) = LuSolver::factor(a.as_ref()) else {
+                            let Ok(lu_a) = EquilibratedLu::factor(a.as_ref()) else {
                                 return Ok(1e30);
                             };
-                            let Ok(lu_b) = LuSolver::factor(b.as_ref()) else {
+                            let Ok(lu_b) = EquilibratedLu::factor(b.as_ref()) else {
                                 return Ok(1e30);
                             };
-                            let (_, log_abs_a) = lu_a.log_abs_det();
-                            let (_, log_abs_b) = lu_b.log_abs_det();
+                            let log_abs_a = lu_a.log_abs_det();
+                            let log_abs_b = lu_b.log_abs_det();
                             let b_inv_a = match lu_b.solve_mat(a.as_ref()) {
                                 Ok(m) => m,
                                 Err(_) => return Ok(1e30),
@@ -1034,16 +1036,16 @@ impl SvarModel {
                     build_ab(&opt.x)
                 };
 
-                let lu_a = LuSolver::factor(a.as_ref())?;
+                let lu_a = EquilibratedLu::factor(a.as_ref())?;
                 let b0 = lu_a.solve_mat(b.as_ref())?;
                 (a, b, b0)
             }
         };
 
-        let lu_a = LuSolver::factor(a_mat.as_ref())?;
-        let lu_b = LuSolver::factor(b_mat.as_ref())?;
-        let (_, log_a) = lu_a.log_abs_det();
-        let (_, log_b) = lu_b.log_abs_det();
+        let lu_a = EquilibratedLu::factor(a_mat.as_ref())?;
+        let lu_b = EquilibratedLu::factor(b_mat.as_ref())?;
+        let log_a = lu_a.log_abs_det();
+        let log_b = lu_b.log_abs_det();
         let b_inv_a = lu_b.solve_mat(a_mat.as_ref())?;
         let prec = mat_t_mul(b_inv_a.as_ref(), b_inv_a.as_ref());
         let prod = mat_mul(prec.as_ref(), var_fit.sigma_mle.as_ref());
@@ -1328,11 +1330,12 @@ fn johansen_core(
         }
     });
 
-    // Residualize dy_eff and y_lag1_aug against z_unrest via QR.
+    // Residualize dy_eff and y_lag1_aug against z_unrest via equilibrated full-rank QR.
     let (r0, r1) = if m_z > 0 {
-        let qr = ColPivQrSolver::factor(z_unrest.as_ref(), None)?;
-        let b0 = qr.solve_ls_mat(dy_eff.as_ref())?;
-        let b1 = qr.solve_ls_mat(y_lag1_aug.as_ref())?;
+        let (b0, _) =
+            equilibrated_ls_full_rank(z_unrest.as_ref(), dy_eff.as_ref(), "johansen_core")?;
+        let (b1, _) =
+            equilibrated_ls_full_rank(z_unrest.as_ref(), y_lag1_aug.as_ref(), "johansen_core")?;
         let fit0 = mat_mul(z_unrest.as_ref(), b0.as_ref());
         let fit1 = mat_mul(z_unrest.as_ref(), b1.as_ref());
         (
@@ -1362,8 +1365,8 @@ fn johansen_core(
     symmetrize(&mut s11);
 
     // Solve generalized symmetric eigenproblem |lambda S11 - S10 S00^{-1} S01| = 0.
-    let chol0 = cholesky_with_jitter(s00.as_ref())?;
-    let chol1 = cholesky_with_jitter(s11.as_ref())?;
+    let chol0 = EquilibratedCholesky::factor_strict(s00.as_ref(), "johansen_core S00")?;
+    let chol1 = EquilibratedCholesky::factor_strict(s11.as_ref(), "johansen_core S11")?;
     let s00_inv_s01 = chol0.solve_mat(s01.as_ref())?;
     let mut c_mat = mat_t_mul(s01.as_ref(), s00_inv_s01.as_ref());
     symmetrize(&mut c_mat);
@@ -1384,18 +1387,8 @@ fn johansen_core(
         .map(|c| raw_vals[k_star - 1 - c].clamp(0.0, 1.0 - 1e-15))
         .collect();
 
-    // Solve L1^T V = U_desc via explicit backward substitution on lower factor L1.
-    let l1 = chol1.lower_factor();
-    let mut eigenvectors = u_desc;
-    for col in 0..k {
-        for i in (0..k_star).rev() {
-            let mut rhs = eigenvectors[(i, col)];
-            for j in (i + 1)..k_star {
-                rhs -= l1[(j, i)] * eigenvectors[(j, col)];
-            }
-            eigenvectors[(i, col)] = rhs / l1[(i, i)];
-        }
-    }
+    // Solve L1^T V = U_desc via equilibrated backward substitution.
+    let eigenvectors = chol1.solve_upper_t_mat(u_desc.as_ref());
 
     Ok(JohansenCore {
         eigenvalues,
@@ -1535,7 +1528,7 @@ impl VecmModel {
         // Phillips triangular normalization: beta = beta_raw * (beta_raw[0..r, 0..r])^{-1},
         // alpha = alpha_raw * (beta_raw[0..r, 0..r])^T so alpha * beta^T is strictly invariant!
         let top_r = Mat::from_fn(r, r, |i, j| beta_raw[(i, j)]);
-        let (alpha, beta) = if let Ok(lu_top) = LuSolver::factor(top_r.as_ref()) {
+        let (alpha, beta) = if let Ok(lu_top) = EquilibratedLu::factor(top_r.as_ref()) {
             let top_inv = lu_top.inverse();
             let beta_norm = mat_mul(beta_raw.as_ref(), top_inv.as_ref());
             let alpha_norm = mat_mul_t(alpha_raw.as_ref(), top_r.as_ref());
@@ -1560,8 +1553,8 @@ impl VecmModel {
         let n_unrest = m_z - k * k_ar_diff;
 
         let (gamma, det_coefs, residuals) = if m_z > 0 {
-            let qr = ColPivQrSolver::factor(core.z_unrest.as_ref(), None)?;
-            let psi = qr.solve_ls_mat(lhs.as_ref())?;
+            let (psi, _) =
+                equilibrated_ls_full_rank(core.z_unrest.as_ref(), lhs.as_ref(), "VecmModel::fit")?;
             let fit_sr = mat_mul(core.z_unrest.as_ref(), psi.as_ref());
             let res = mat_sub(lhs.as_ref(), fit_sr.as_ref());
 
@@ -1582,7 +1575,7 @@ impl VecmModel {
         symmetrize(&mut sigma);
 
         // Exact reduced-rank Gaussian log-likelihood using S00 and top r eigenvalues.
-        let chol0 = cholesky_with_jitter(core.s00.as_ref())?;
+        let chol0 = EquilibratedCholesky::factor_strict(core.s00.as_ref(), "VecmModel::fit S00")?;
         let sum_log_1ml: f64 = core.eigenvalues[..r].iter().map(|&l| (-l).ln_1p()).sum();
         let log_likelihood = -nf * (k as f64) * HALF_LN_2PI
             - 0.5 * nf * (chol0.log_det() + sum_log_1ml)
