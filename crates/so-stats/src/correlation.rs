@@ -14,7 +14,7 @@ use so_linalg::{ColPivQrSolver, Mat, MatRef, col_ref_from_slice, gram_xtx, valid
 use so_special::{NeumaierSum, norm_ppf};
 
 use crate::descriptive::{
-    TieMethod, mean_unchecked, quantile_sorted, rank_data, symmetric_p_value,
+    TieMethod, equilibrated_center, mean_unchecked, quantile_sorted, rank_data, symmetric_p_value,
     validate_same_len_finite,
 };
 
@@ -31,28 +31,52 @@ pub enum KendallVariant {
     TauC,
 }
 
-/// Compute Pearson sample correlation on validated equal-length slices.
+/// Compute scale- and shift-invariant Pearson sample correlation on validated equal-length slices.
 pub(crate) fn pearson_r_raw(x: &[f64], y: &[f64]) -> SoResult<f64> {
-    let mx = mean_unchecked(x);
-    let my = mean_unchecked(y);
+    let Some((px, ax, mux, sx)) = equilibrated_center(x) else {
+        return Err(SoError::InvalidInput(
+            "correlation is undefined when an input slice is constant".to_owned(),
+        ));
+    };
+    let Some((py, ay, muy, sy)) = equilibrated_center(y) else {
+        return Err(SoError::InvalidInput(
+            "correlation is undefined when an input slice is constant".to_owned(),
+        ));
+    };
+    if x.len() == 2 {
+        return Ok(if (x[1] > x[0]) == (y[1] > y[0]) {
+            1.0
+        } else {
+            -1.0
+        });
+    }
+
+    let nf = x.len() as f64;
     let mut sxx = NeumaierSum::new();
     let mut syy = NeumaierSum::new();
     let mut sxy = NeumaierSum::new();
+    let mut sx1 = NeumaierSum::new();
+    let mut sy1 = NeumaierSum::new();
     for (&xi, &yi) in x.iter().zip(y.iter()) {
-        let dx = xi - mx;
-        let dy = yi - my;
-        sxx.add(dx * dx);
-        syy.add(dy * dy);
-        sxy.add(dx * dy);
+        let ux = ((xi * px - ax) - mux) / sx;
+        let uy = ((yi * py - ay) - muy) / sy;
+        sxx.add(ux * ux);
+        syy.add(uy * uy);
+        sxy.add(ux * uy);
+        sx1.add(ux);
+        sy1.add(uy);
     }
-    let vx = sxx.sum();
-    let vy = syy.sum();
+    let rx = sx1.sum();
+    let ry = sy1.sum();
+    let vx = sxx.sum() - (rx * rx) / nf;
+    let vy = syy.sum() - (ry * ry) / nf;
+    let cxy = sxy.sum() - (rx * ry) / nf;
     if vx <= 0.0 || vy <= 0.0 {
         return Err(SoError::InvalidInput(
             "correlation is undefined when an input slice is constant".to_owned(),
         ));
     }
-    Ok((sxy.sum() / (vx * vy).sqrt()).clamp(-1.0, 1.0))
+    Ok((cxy / (vx.sqrt() * vy.sqrt())).clamp(-1.0, 1.0))
 }
 
 /// Exact Student-$t$ p-value for a correlation coefficient $r$ with `df` degrees of freedom.
@@ -736,28 +760,74 @@ pub fn cov_matrix(data: MatRef<'_, f64>, ddof: usize) -> SoResult<Mat<f64>> {
 
 /// Sample Pearson correlation matrix ($p \times p$) for an $n \times p$ observation matrix.
 ///
+/// Each column is centered and equilibrated independently by an exact power of two before
+/// $\ell_2$-normalization and SIMD Gram multiplication, ensuring scale invariance across
+/// `1e-300..1e+300` even when columns differ in magnitude by hundreds of orders.
+///
 /// # Errors
 ///
-/// Propagates errors from [`cov_matrix`], and returns [`SoError::InvalidInput`] if
-/// any column has zero variance.
+/// Returns [`SoError::InvalidInput`] if `data.ncols() == 0` or any column has zero variance,
+/// [`SoError::InsufficientObservations`] if `data.nrows() < 2`, or
+/// [`SoError::NonFiniteInput`] if any entry is non-finite.
 pub fn corr_matrix(data: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
-    let cov = cov_matrix(data, 1)?;
-    let p = cov.nrows();
-    let mut stds = vec![0.0_f64; p];
-    for (j, slot) in stds.iter_mut().enumerate() {
-        let v = cov[(j, j)];
-        if v <= 0.0 {
+    let n = data.nrows();
+    let p = data.ncols();
+    if p == 0 {
+        return Err(SoError::InvalidInput(
+            "corr_matrix: data must have at least one column".to_owned(),
+        ));
+    }
+    if n < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "corr_matrix".to_owned(),
+            required: 2,
+            actual: n,
+        });
+    }
+    validate_finite_mat("data", data)?;
+
+    let nf = n as f64;
+    let mut z = Mat::<f64>::zeros(n, p);
+    let mut col_buf = vec![0.0_f64; n];
+    for j in 0..p {
+        for (i, slot) in col_buf.iter_mut().enumerate() {
+            *slot = data[(i, j)];
+        }
+        let Some((px, anchor, mu_t, s)) = equilibrated_center(&col_buf) else {
+            return Err(SoError::InvalidInput(format!(
+                "corr_matrix: column {j} has zero variance"
+            )));
+        };
+        let mut sum_u = NeumaierSum::new();
+        for slot in &mut col_buf {
+            let u = ((*slot * px - anchor) - mu_t) / s;
+            *slot = u;
+            sum_u.add(u);
+        }
+        let u_bar = sum_u.sum() / nf;
+        let mut norm_sq = NeumaierSum::new();
+        for slot in &mut col_buf {
+            let w = *slot - u_bar;
+            *slot = w;
+            norm_sq.add(w * w);
+        }
+        let norm = norm_sq.sum().sqrt();
+        if norm <= 0.0 || !norm.is_finite() {
             return Err(SoError::InvalidInput(format!(
                 "corr_matrix: column {j} has zero variance"
             )));
         }
-        *slot = v.sqrt();
+        let inv_norm = 1.0 / norm;
+        for (i, &w) in col_buf.iter().enumerate() {
+            z[(i, j)] = w * inv_norm;
+        }
     }
 
-    let mut corr = Mat::<f64>::identity(p, p);
+    let mut corr = gram_xtx(z.as_ref());
     for j in 0..p {
+        corr[(j, j)] = 1.0;
         for i in (j + 1)..p {
-            let r = (cov[(i, j)] / (stds[i] * stds[j])).clamp(-1.0, 1.0);
+            let r = corr[(i, j)].clamp(-1.0, 1.0);
             corr[(i, j)] = r;
             corr[(j, i)] = r;
         }
@@ -911,5 +981,84 @@ mod tests {
         assert!((c[(0, 0)] - 1.0).abs() < 1e-15);
         assert!((c[(0, 1)] - 1.0).abs() < 1e-14);
         assert!((c[(0, 2)] - c[(2, 0)]).abs() < 1e-15);
+    }
+
+    #[test]
+    fn pearson_r_and_corr_matrix_are_scale_and_shift_invariant_across_ieee754_range() {
+        let x = [1.0_f64, 2.0, 3.0, 4.0, 5.0];
+        let y = [1.0_f64, 3.0, 2.0, 5.0, 4.0];
+        let exact_r = 0.8_f64;
+        let exact_p = 0.104_088_038_661_827_82_f64;
+
+        for &scale in &[1e-300_f64, 1e-160, 1e-100, 1.0, 1e100, 1e160, 1e300] {
+            let xs: Vec<f64> = x.iter().map(|v| v * scale).collect();
+            let ys: Vec<f64> = y.iter().map(|v| v * scale).collect();
+            let res = pearson_r(&xs, &ys, Alternative::TwoSided).unwrap();
+            assert!(
+                (res.statistic - exact_r).abs() < 1e-14,
+                "scale={scale:e}, r={}",
+                res.statistic
+            );
+            assert!(
+                (res.p_value - exact_p).abs() < 1e-13,
+                "scale={scale:e}, p={}",
+                res.p_value
+            );
+            assert!(res.conf_int.is_some());
+        }
+
+        // Cross-scale and +1e13 shift invariance in pearson_r and corr_matrix.
+        let x_tiny: Vec<f64> = x.iter().map(|v| v * 1e-300).collect();
+        let y_huge: Vec<f64> = y.iter().map(|v| v * 1e300).collect();
+        let x_shift: Vec<f64> = x.iter().map(|v| v + 1e13).collect();
+        let y_shift: Vec<f64> = y.iter().map(|v| v + 1e13).collect();
+
+        assert!(
+            (pearson_r(&x_tiny, &y_huge, Alternative::TwoSided)
+                .unwrap()
+                .statistic
+                - exact_r)
+                .abs()
+                < 1e-14
+        );
+        assert!(
+            (pearson_r(&x_shift, &y_shift, Alternative::TwoSided)
+                .unwrap()
+                .statistic
+                - exact_r)
+                .abs()
+                < 1e-14
+        );
+
+        let mixed = Mat::from_fn(5, 3, |i, j| match j {
+            0 => x_tiny[i],
+            1 => y_huge[i],
+            _ => x_shift[i],
+        });
+        let cm = corr_matrix(mixed.as_ref()).unwrap();
+        assert_eq!(cm[(0, 0)], 1.0);
+        assert_eq!(cm[(1, 1)], 1.0);
+        assert_eq!(cm[(2, 2)], 1.0);
+        assert!((cm[(0, 1)] - exact_r).abs() < 1e-14);
+        assert!((cm[(0, 2)] - 1.0).abs() < 1e-14);
+        assert!((cm[(1, 2)] - exact_r).abs() < 1e-14);
+
+        // Constant plateau [0.1; 100] must be rejected cleanly (no fabricated correlation).
+        let plateau = [0.1_f64; 100];
+        let ramp: Vec<f64> = (0..100).map(|i| i as f64).collect();
+        assert!(matches!(
+            pearson_r(&plateau, &ramp, Alternative::TwoSided),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        // n == 2 exact sign in pearson_r_raw.
+        assert_eq!(
+            pearson_r_raw(&[1e-300, 2e-300], &[1e300, 2e300]).unwrap(),
+            1.0
+        );
+        assert_eq!(
+            pearson_r_raw(&[1e-300, 2e-300], &[2e300, 1e300]).unwrap(),
+            -1.0
+        );
     }
 }

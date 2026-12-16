@@ -10,15 +10,15 @@
 
 ### In Scope
 
-1. **Vocabulary Re-Exports & Zero-Copy Views (`view`):**
-   - Re-export core `faer` matrix/vector vocabulary types (`Mat`, `MatRef`, `MatMut`, `Col`, `ColRef`, `ColMut`, `Row`, `RowRef`, `RowMut`, `Side`, `Par`, `Scale`).
-   - Zero-copy column-major and strided row-major `MatRef` views, finite-entry validation (`validate_finite_mat`), column-major SIMD-aligned copies (`mat_from_row_major`), and basic symmetric Gram ($X^\top X$, $X^\top W X$), inner-product, norm, trace, and outer-product kernels.
+1. **Vocabulary Re-Exports, Parallelism Control & Zero-Copy Views (`view`):**
+   - Re-export core `faer` matrix/vector vocabulary types and global parallelism controls (`Mat`, `MatRef`, `MatMut`, `Col`, `ColRef`, `ColMut`, `Row`, `RowRef`, `RowMut`, `Side`, `Par`, `Scale`, `get_global_parallelism`, `set_global_parallelism`).
+   - Zero-copy column-major and strided row-major `MatRef` views, finite-entry validation (`validate_finite_mat`), column-major SIMD-aligned copies (`mat_from_row_major`), and basic symmetric Gram (`gram_xtx`, `gram_xtx_with_par`, `gram_xtwx`, `gram_xtwx_with_par`), inner-product, norm, trace, and outer-product kernels.
 2. **Dense Numerically Stable Decompositions (`decomp`):**
-   - `ColPivQrSolver`: Rank-revealing column-pivoted QR ($A \Pi = Q R$) for ill-conditioned and rank-deficient least squares, $(X^\top X)^+$ via $R_{11}^{-1} R_{11}^{-\top}$, and $O(m r)$ leverage diagonal $h_{ii}$.
-   - `SvdSolver`: Thin SVD ($A = U \Sigma V^\top$) with relative rank detection, spectral condition number $\kappa_2$, minimum-norm least squares, and Moore–Penrose pseudoinverse.
-   - `CholeskySolver`: SPD $L L^\top$ factorization, linear solve, lower-triangular whitening solve $L^{-1} b$, symmetric inverse, and overflow-free log-determinant $2 \sum_i \ln L_{ii}$.
-   - `SymEigSolver`: Symmetric eigendecomposition ($A = U \Lambda U^\top$, eigenvalues sorted non-decreasing), spectral nearest-PSD projection, Roy–Vetterli effective rank, and symmetric PSD square root.
-   - `LuSolver`: Partial-pivoting LU ($P A = L U$), singularity rejection, solve, inverse, determinant, and overflow-safe `(sign, log_abs_det)`.
+   - `ColPivQrSolver`: Rank-revealing column-pivoted QR ($A \Pi = Q R$, `factor` / `factor_with_par`) for ill-conditioned and rank-deficient least squares, $(X^\top X)^+$ via $R_{11}^{-1} R_{11}^{-\top}$, and $O(m r)$ leverage diagonal $h_{ii}$.
+   - `SvdSolver`: Thin SVD ($A = U \Sigma V^\top$, `factor_thin` / `factor_thin_with_par`) with relative rank detection, spectral condition number $\kappa_2$, minimum-norm least squares, and Moore–Penrose pseudoinverse.
+   - `CholeskySolver`: SPD $L L^\top$ factorization (`factor` / `factor_with_par`), linear solve, lower-triangular whitening solve $L^{-1} b$, symmetric inverse, and overflow-free log-determinant $2 \sum_i \ln L_{ii}$.
+   - `SymEigSolver`: Symmetric eigendecomposition ($A = U \Lambda U^\top$, `factor` / `factor_with_par`, eigenvalues sorted non-decreasing), spectral nearest-PSD projection, Roy–Vetterli effective rank, and symmetric PSD square root.
+   - `LuSolver`: Partial-pivoting LU ($P A = L U$, `factor` / `factor_with_par`), singularity rejection, solve, inverse, determinant, and overflow-safe `(sign, log_abs_det)`.
 3. **Matrix Products & Control/Econometric Equations (`matrix_eq`):**
    - Kronecker ($A \otimes B$) and Khatri–Rao ($A \odot B$) products.
    - Discrete Lyapunov ($X = A X A^\top + Q$) via Smith doubling and discrete Sylvester ($X - A X B = C$) via norm-balanced Smith doubling with Kronecker LU fallback.
@@ -41,8 +41,7 @@
 Enforced mechanically by [tools/policy.toml](../../../../tools/policy.toml):
 
 - Allowed workspace dependencies: `so-core` only.
-- Allowed external dependencies: `faer` (sole workspace owner).
-- Parallel execution delegates internally to `faer`'s global Rayon pool without exposing a separate direct `rayon` dependency.
+- Allowed external dependencies: `faer` (sole workspace owner) and optional `rayon` gated behind the default-on `rayon` Cargo feature (`rayon = ["faer/rayon", "dep:rayon"]`). Disabling default features compiles `so-linalg` purely sequentially with zero Rayon dependency.
 
 ---
 
@@ -50,8 +49,8 @@ Enforced mechanically by [tools/policy.toml](../../../../tools/policy.toml):
 
 ### Crate-Root Re-Exports (`so_linalg`)
 
-- `faer` vocabulary types: `Mat`, `MatRef`, `MatMut`, `Col`, `ColRef`, `ColMut`, `Row`, `RowRef`, `RowMut`, `Side`, `Par`, `Scale`.
-- `view`: `mat_ref_col_major`, `mat_ref_row_major`, `col_ref_from_slice`, `mat_from_row_major`, `validate_finite_mat`, `mat_to_row_major`, `col_to_vec`, `gram_xtx`, `gram_xtwx`, `dot`, `l2_norm`, `outer_product`, `trace`, `frobenius_norm`.
+- `faer` vocabulary types & parallelism control: `Mat`, `MatRef`, `MatMut`, `Col`, `ColRef`, `ColMut`, `Row`, `RowRef`, `RowMut`, `Side`, `Par`, `Scale`, `get_global_parallelism`, `set_global_parallelism`.
+- `view`: `mat_ref_col_major`, `mat_ref_row_major`, `col_ref_from_slice`, `mat_from_row_major`, `validate_finite_mat`, `mat_to_row_major`, `col_to_vec`, `gram_xtx`, `gram_xtx_with_par`, `gram_xtwx`, `gram_xtwx_with_par`, `dot`, `l2_norm`, `outer_product`, `trace`, `frobenius_norm`.
 - `decomp`: `ColPivQrSolver`, `SvdSolver`, `CholeskySolver`, `SymEigSolver`, `LuSolver`.
 - `matrix_eq`: `kronecker`, `khatri_rao`, `solve_discrete_lyapunov`, `solve_discrete_sylvester`, `woodbury_update`.
 - `sparse`: `SparseCsc`, `solve_banded_spd`.
@@ -94,11 +93,13 @@ Enforced mechanically by [tools/policy.toml](../../../../tools/policy.toml):
    - Absorbed degrees of freedom are **exact** for 1-way ($K_0$) and 2-way ($K_0 + K_1 - C(0, 1)$ via bipartite Union–Find; Abowd–Creecy–Kramarz 2002), and use the standard pairwise Union–Find deduction $\sum_g K_g - \sum_{g=1}^{G-1} \max_{h < g} C(h, g)$ for $G \ge 3$ (matching `reghdfe`/`fixest`).
    - Detailed derivations and stability analyses live in [HDFE & Decompositions Algorithm Note](../../algorithms/kernel/hdfe-and-decompositions.md).
 
+8. **FLOP- & Outer-Rayon-Aware Parallelism Dispatch & SVD Equilibration:** Default factorization and GEMM entry points automatically dispatch `Par::Seq` when global parallelism is `Par::Seq`, when invoked inside an outer Rayon worker thread (`rayon::current_thread_index().is_some()`, preventing nested thread-pool contention), or when dimensions/work fall below multi-threading amortization thresholds (`min(m, n) < 128 || m*n*min(m, n) < 16_000_000` for factorizations; `min(m, n) < 64 || m*n*k < 32_000_000` for GEMM/triangular kernels, computed in `u128` to prevent overflow). Explicit `_with_par` constructors allow callers to override dispatch per call. `SvdSolver::factor_thin_with_par` automatically equilibrates extreme-scale inputs (`max_abs` outside `[1e-100, 1e100]`, including subnormals) by an exact power of two before calling the underlying bidiagonal SVD and rejects true singular-value overflow with `SoError::NumericalInstability`.
+
 ---
 
 ## 4. Surface Exposure Contract
 
-- **Rust Umbrella (`statoxide`):** Re-exported as `statoxide::linalg` behind the `linalg` Cargo feature (included in `kernel` and default `full`), with core matrix types (`Mat`, `MatRef`, `Col`, `ColRef`), decompositions (`ColPivQrSolver`, `SvdSolver`, `CholeskySolver`, `SymEigSolver`, `LuSolver`), `SparseCsc`, and `HdfeSpec`/`HdfeResult`/`HdfeDemeanOutput` exposed in `statoxide::prelude`.
+- **Rust Umbrella (`statoxide`):** Re-exported as `statoxide::linalg` behind the `linalg` Cargo feature (included in `kernel` and default `full`), with core matrix types (`Mat`, `MatRef`, `Col`, `ColRef`), parallelism controls (`Par`, `get_global_parallelism`, `set_global_parallelism`), decompositions (`ColPivQrSolver`, `SvdSolver`, `CholeskySolver`, `SymEigSolver`, `LuSolver`), `SparseCsc`, and `HdfeSpec`/`HdfeResult`/`HdfeDemeanOutput` exposed in `statoxide::prelude`.
 - **Python Facade (`so-py`):** Shipped as `statoxide.linalg` (`so.linalg`) exposing zero-copy NumPy-backed dense/sparse/HDFE routines (`col_piv_qr_ls`, `svd`, `cholesky_solve`, `lu_solve`, `sym_eig`, `solve_discrete_lyapunov`, `solve_discrete_sylvester`, `woodbury_update`, `solve_banded_spd`, `sparse_csc_solve_spd_cg`, `sparse_csc_solve_spd_cholesky`, `hdfe_demean`), while also constructing zero-copy `MatRef`/`ColRef` views across all domain estimators with the GIL released.
 
 ---

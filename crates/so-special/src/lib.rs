@@ -114,7 +114,7 @@ mod tests {
 
     #[test]
     fn digamma_trigamma_polygamma_identities() {
-        const EULER_GAMMA: f64 = 0.5772156649015329;
+        use std::f64::consts::EULER_GAMMA;
         assert_rel_close(digamma(1.0), -EULER_GAMMA, 1e-14, "digamma(1)");
         assert_rel_close(
             digamma(0.5),
@@ -640,6 +640,133 @@ mod tests {
             0.014,
             1e-13,
             "hurwitz_zeta(-2, 0.7) = -B_3(0.7)/3",
+        );
+    }
+
+    #[test]
+    fn betainc_large_a_even_contracted_cf_and_nct_ncf_tail_regressions() {
+        // Exact SciPy 1.17.0 reference values for central Student-t via betaincc(0.5, 0.5*df, u)
+        // and nct_cdf(t, df, 0.0) across the |t| = sqrt(3) symmetry boundary and large df.
+        let cases: &[(f64, f64, f64)] = &[
+            (1e6, -1e-4, 4.999_601_057_819_999e-1),
+            (1e8, -1e-4, 4.999_601_057_721_261e-1),
+            (1e9, -1e-4, 4.999_601_057_720_363e-1),
+            (1e8, 1.70, 9.554_345_356_865_907e-1),
+            (1e8, 1.75, 9.599_408_416_027_384e-1),
+            (1e9, -2.25, 1.222_447_276_328_188e-2),
+        ];
+        for &(df, t, expected) in cases {
+            let u = (t * t) / (df + t * t);
+            let via_cc = if t < 0.0 {
+                0.5 * betaincc(0.5, 0.5 * df, u)
+            } else {
+                1.0 - 0.5 * betaincc(0.5, 0.5 * df, u)
+            };
+            assert_abs_close(via_cc, expected, 2e-15, "betaincc large-df t");
+            assert_abs_close(nct_cdf(t, df, 0.0), expected, 2e-15, "nct_cdf(nc=0)");
+        }
+
+        // Extreme df up to 1e200 must converge smoothly to norm_cdf without NaN or odd-step cancellation.
+        for &df in &[1e12_f64, 1e15, 1e18, 1e100, 1e200] {
+            for &t in &[-10.0_f64, -2.25, -1.75, -1e-4, 0.0, 1.75, 2.25] {
+                let got = nct_cdf(t, df, 0.0);
+                assert!(got.is_finite(), "nct_cdf finite for df={df:e}, t={t}");
+                let tol = if df >= 1e15 { 5e-15 } else { 1e-11 };
+                assert_abs_close(got, norm_cdf(t), tol, "nct_cdf large-df normal limit");
+            }
+        }
+
+        // Central F twin in ncf_cdf(nc = 0): exact closed form for df1 = 2 is 1 - (1 + 2x/df2)^(-df2/2)
+        // and overflow safety when df1 * x overflows f64::MAX.
+        let x_big = 1e12_f64;
+        let df2 = 4.0_f64;
+        let exact_f = 1.0 - (1.0 + 2.0 * x_big / df2).powf(-0.5 * df2);
+        assert_abs_close(
+            ncf_cdf(x_big, 2.0, df2, 0.0),
+            exact_f,
+            1e-15,
+            "ncf_cdf(nc=0) tail",
+        );
+        let huge_f = ncf_cdf(1e305, 1000.0, 10.0, 0.0);
+        assert!(huge_f.is_finite() && (huge_f - 1.0).abs() <= 1e-15);
+
+        // Extreme both-large parameters (Temme uniform normal asymptotic regime & overflow safety):
+        // symmetric symmetry I_{0.5}(a, a) == 0.5 up to f64::MAX without a + b overflow or CF stall.
+        for &a in &[1e8_f64, 1e12, 1e100, 1e308] {
+            assert_eq!(betainc(a, a, 0.5), 0.5, "betainc({a:e}, {a:e}, 0.5)");
+            assert_eq!(betaincc(a, a, 0.5), 0.5, "betaincc({a:e}, {a:e}, 0.5)");
+            assert_eq!(betaincinv(a, a, 0.5), 0.5, "betaincinv({a:e}, {a:e}, 0.5)");
+            assert_eq!(
+                betainccinv(a, a, 0.5),
+                0.5,
+                "betainccinv({a:e}, {a:e}, 0.5)"
+            );
+        }
+        assert_eq!(ncf_cdf(1.0, 1e100, 1e100, 0.0), 0.5);
+
+        // Asymmetric huge-parameter Temme evaluation:
+        // (1) Exact binary64 inputs (1e12, 1e100, 1e-88) where exact_bx_minus_ay preserves the
+        //     -5.020171424656545e-5 FMA product residual of fl(1e100)*fl(1e-88) - fl(1e12).
+        assert_abs_close(
+            betainc(1e12, 1e100, 1e-88),
+            0.500_000_132_960_732_5,
+            1e-14,
+            "betainc(1e12, 1e100, 1e-88)",
+        );
+        // (2) Exact dyadic point (2^40, 2^300, 2^-260) where b*x == a exactly in binary64,
+        //     matching the analytical Gamma/Normal median skew 1 / (3 * sqrt(2*pi*a)).
+        let a_dyad = 2.0_f64.powi(40);
+        let b_dyad = 2.0_f64.powi(300);
+        let x_dyad = 2.0_f64.powi(-260);
+        let exact_dyad = 0.5 + 1.0 / (3.0 * (2.0 * std::f64::consts::PI * a_dyad).sqrt());
+        assert_abs_close(
+            betainc(a_dyad, b_dyad, x_dyad),
+            exact_dyad,
+            1e-14,
+            "betainc(2^40, 2^300, 2^-260)",
+        );
+
+        // Ultra-small parameters (a, b < eps): avoid 0/0 -> NaN at contracted CF step m = 1.
+        let small_p = betainc(1e-17, 1e-17, 0.1);
+        let small_q = betaincc(1e-17, 1e-17, 0.1);
+        assert!(
+            small_p.is_finite() && (small_p - 0.5).abs() < 1e-14,
+            "betainc(1e-17, 1e-17, 0.1) = {small_p}"
+        );
+        assert!(
+            small_q.is_finite() && (small_q - 0.5).abs() < 1e-14,
+            "betaincc(1e-17, 1e-17, 0.1) = {small_q}"
+        );
+
+        // Near-boundary small b with a = 2: exact closed form I_x(2, b) = 1 - (1 - x)^b * (1 + b * x).
+        let b_tiny = 1e-6_f64;
+        let x_hi = 0.75_f64;
+        let exact_2b = 1.0 - (1.0 - x_hi).powf(b_tiny) * (1.0 + b_tiny * x_hi);
+        assert_abs_close(
+            betainc(2.0, b_tiny, x_hi),
+            exact_2b,
+            1e-14,
+            "betainc(2, 1e-6, 0.75)",
+        );
+
+        // Asymmetric ultra-small b (a >= 1, b = 1e-25) complement cancellation regression:
+        // exact I_0.8(2, 1e-25) = 1 - 0.2^(1e-25) * (1 + 0.8e-25) = 8.094379124341005e-26.
+        let exact_asym_small = 8.094_379_124_341_005e-26_f64;
+        let got_asym_small = betainc(2.0, 1e-25, 0.8);
+        assert!(
+            ((got_asym_small - exact_asym_small) / exact_asym_small).abs() < 1e-14,
+            "betainc(2, 1e-25, 0.8)={got_asym_small:.17e} vs {exact_asym_small:.17e}"
+        );
+        assert_eq!(betaincc(2.0, 1e-25, 0.8), 1.0);
+        let got_asym_sym = betaincc(1e-25, 2.0, 0.2);
+        assert!(
+            ((got_asym_sym - exact_asym_small) / exact_asym_small).abs() < 1e-14,
+            "betaincc(1e-25, 2, 0.2)={got_asym_sym:.17e} vs {exact_asym_small:.17e}"
+        );
+        let inv_asym_small = betaincinv(2.0, 1e-25, exact_asym_small);
+        assert!(
+            ((inv_asym_small - 0.8) / 0.8).abs() < 1e-14,
+            "betaincinv(2, 1e-25, exact)={inv_asym_small:.17e} vs 0.8"
         );
     }
 }

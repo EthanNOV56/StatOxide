@@ -1755,6 +1755,13 @@ impl GaussianMixture {
 // ============================================================================
 
 /// Result of an analytical shrinkage covariance estimator ([`ledoit_wolf_cov`] or [`oas_cov`]).
+///
+/// # Degenerate Isotropy Convention
+///
+/// When $p = 1$, all columns are constant, or the sample covariance is already exactly
+/// isotropic ($S = \mu I_p$, so $\delta^2 = 0$), every shrinkage intensity $\rho \in [0, 1]$
+/// produces the identical estimate $\hat{\Sigma} = \mu I_p$. StatOxide canonically reports
+/// `shrinkage = 1.0` in this regime (whereas `scikit-learn`'s `LedoitWolf` reports `0.0`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShrinkageCovResult {
     /// Shrunk covariance estimate $\hat{\Sigma} = (1 - \hat{\rho}) S + \hat{\rho} \mu I_p$.
@@ -1766,15 +1773,151 @@ pub struct ShrinkageCovResult {
     pub target_scale: f64,
 }
 
+/// Exact power-of-two scale extractor $2^{\lfloor \log_2 v \rfloor}$ for finite $v > 0$,
+/// supporting both IEEE-754 normals and subnormals with zero mantissa rounding.
+#[inline]
+fn exact_pow2_scale(v: f64) -> f64 {
+    debug_assert!(v.is_finite() && v > 0.0);
+    if v >= f64::MIN_POSITIVE {
+        f64::from_bits(v.to_bits() & 0x7ff0_0000_0000_0000)
+    } else {
+        let bits = v.to_bits();
+        let highest_bit = 63 - bits.leading_zeros();
+        f64::from_bits(1_u64 << highest_bit)
+    }
+}
+
+/// Exact power-of-two factor $2^{-512}$ for pre-scaling near-`f64::MAX` matrices.
+const POW2_NEG_512: f64 = f64::from_bits(((1023 - 512) as u64) << 52);
+
+/// Exact power-of-two factor $2^{+512}$ inverse to [`POW2_NEG_512`].
+const POW2_POS_512: f64 = f64::from_bits(((1023 + 512) as u64) << 52);
+
+/// Center `x` column-wise via pre-scaled, Sterbenz-anchored two-step compensated
+/// centering and equilibrate $X_c$ by an exact power of two $s = 2^k$ so
+/// $\max_{i,j} |\tilde{X}_{c,ij}| \in [1, 2)$ with zero mantissa rounding.
+///
+/// Returns `None` if $X_c \equiv 0$ (all columns constant); otherwise returns
+/// `Some((x_c_tilde, scale, prescale))` such that original centered data equals
+/// `x_c_tilde * scale / prescale`.
+fn center_and_equilibrate(x: MatRef<'_, f64>) -> Option<(Mat<f64>, f64, f64)> {
+    let n = x.nrows();
+    let p = x.ncols();
+    let nf = n as f64;
+
+    let mut global_max_abs = 0.0_f64;
+    for j in 0..p {
+        for i in 0..n {
+            let a = x[(i, j)].abs();
+            if a > global_max_abs {
+                global_max_abs = a;
+            }
+        }
+    }
+    let px = if global_max_abs > 1.0e300 {
+        POW2_NEG_512
+    } else {
+        1.0
+    };
+
+    let mut x_c = Mat::<f64>::zeros(n, p);
+    let mut max_abs = 0.0_f64;
+
+    for j in 0..p {
+        let mut min_v = x[(0, j)];
+        let mut max_v = x[(0, j)];
+        for i in 1..n {
+            let v = x[(i, j)];
+            if v < min_v {
+                min_v = v;
+            }
+            if v > max_v {
+                max_v = v;
+            }
+        }
+        if min_v == max_v {
+            continue;
+        }
+
+        let min_s = min_v * px;
+        let max_s = max_v * px;
+        let anchor = if min_s > 0.0 && max_s <= 2.0 * min_s {
+            min_s
+        } else if max_s < 0.0 && min_s >= 2.0 * max_s {
+            max_s
+        } else {
+            0.0
+        };
+
+        // Two-pass compensated mean on Sterbenz-anchored pre-scaled column values.
+        let mut sum = 0.0_f64;
+        let mut comp = 0.0_f64;
+        for i in 0..n {
+            let y = x[(i, j)] * px - anchor;
+            let t = sum + y;
+            if sum.abs() >= y.abs() {
+                comp += (sum - t) + y;
+            } else {
+                comp += (y - t) + sum;
+            }
+            sum = t;
+        }
+        let mu0 = (sum + comp) / nf;
+
+        let mut resid = 0.0_f64;
+        let mut rcomp = 0.0_f64;
+        for i in 0..n {
+            let d = (x[(i, j)] * px - anchor) - mu0;
+            let t = resid + d;
+            if resid.abs() >= d.abs() {
+                rcomp += (resid - t) + d;
+            } else {
+                rcomp += (d - t) + resid;
+            }
+            resid = t;
+        }
+        let delta = (resid + rcomp) / nf;
+
+        // Two-step subtraction `(y - mu0) - delta` preserves `delta` even under huge offsets.
+        for i in 0..n {
+            let d = ((x[(i, j)] * px - anchor) - mu0) - delta;
+            x_c[(i, j)] = d;
+            let a = d.abs();
+            if a > max_abs {
+                max_abs = a;
+            }
+        }
+    }
+
+    if max_abs == 0.0 {
+        return None;
+    }
+
+    let scale = exact_pow2_scale(max_abs);
+    for j in 0..p {
+        for i in 0..n {
+            x_c[(i, j)] /= scale;
+        }
+    }
+    Some((x_c, scale, px))
+}
+
 /// Exact analytical $O(n p^2)$ Ledoit–Wolf (2004) optimal shrinkage covariance estimator
 /// toward the scaled identity target $\mu I_p$.
 ///
-/// Matches `scikit-learn`'s `ledoit_wolf` to machine precision.
+/// Uses exact power-of-two equilibration on centered data and a cancellation-free direct
+/// anisotropy norm so shrinkage intensity is scale-invariant and covariance estimates are
+/// scale-equivariant across $c \in [10^{-100}, 10^{+100}]$.
+///
+/// Matches `scikit-learn`'s `ledoit_wolf` to machine precision on non-isotropic data; on
+/// $p = 1$ or exact isotropy ($S = \mu I_p$), StatOxide canonically reports `shrinkage = 1.0`
+/// (whereas `scikit-learn` reports `0.0`; both return $\hat{\Sigma} = \mu I_p$).
 ///
 /// # Errors
 ///
 /// Returns [`SoError::InsufficientObservations`] if $n < 2$, [`SoError::InvalidInput`] if
-/// $p == 0$, or [`SoError::NonFiniteInput`] on non-finite values.
+/// $p == 0$, [`SoError::NonFiniteInput`] on non-finite values, or
+/// [`SoError::NumericalInstability`] if the rescaled covariance or target scale overflows `f64::MAX`.
 pub fn ledoit_wolf_cov(x: MatRef<'_, f64>) -> SoResult<ShrinkageCovResult> {
     validate_data_mat("ledoit_wolf_cov", x, 2, 1)?;
     let n = x.nrows();
@@ -1782,22 +1925,36 @@ pub fn ledoit_wolf_cov(x: MatRef<'_, f64>) -> SoResult<ShrinkageCovResult> {
     let nf = n as f64;
     let pf = p as f64;
 
-    let (means, _) = column_means_and_stds(x, 0);
-    let x_c = Mat::from_fn(n, p, |i, j| x[(i, j)] - means[j]);
-    let mut s = gram_xtx(x_c.as_ref());
+    let Some((x_c, scale, px)) = center_and_equilibrate(x) else {
+        return Ok(ShrinkageCovResult {
+            covariance: Mat::<f64>::zeros(p, p),
+            shrinkage: 1.0,
+            target_scale: 0.0,
+        });
+    };
+
+    let mut s_tilde = gram_xtx(x_c.as_ref());
     let mut tr_s = 0.0_f64;
-    let mut s_frob_sq = 0.0_f64;
     for j in 0..p {
         for i in 0..p {
-            let v = s[(i, j)] / nf;
-            s[(i, j)] = v;
-            s_frob_sq += v * v;
+            s_tilde[(i, j)] /= nf;
         }
-        tr_s += s[(j, j)];
+        tr_s += s_tilde[(j, j)];
     }
 
-    let mu = tr_s / pf;
-    let delta2 = (s_frob_sq / pf - mu * mu).max(0.0);
+    let mu_tilde = tr_s / pf;
+    let mut d_aniso = 0.0_f64;
+    for j in 0..p {
+        let dj = s_tilde[(j, j)] - mu_tilde;
+        d_aniso += dj * dj;
+        for i in (j + 1)..p {
+            let v = s_tilde[(i, j)];
+            d_aniso += 2.0 * v * v;
+        }
+    }
+    let s_frob_sq = d_aniso + pf * mu_tilde * mu_tilde;
+    let delta2 = d_aniso / pf;
+    let tau_iso = (pf * f64::EPSILON * mu_tilde).powi(2);
 
     // Exact identity: sum_k ||x_k x_k^T - S||_F^2 = sum_k ||x_k||_2^4 - n ||S||_F^2
     let mut sum_norm4 = 0.0_f64;
@@ -1810,25 +1967,40 @@ pub fn ledoit_wolf_cov(x: MatRef<'_, f64>) -> SoResult<ShrinkageCovResult> {
         sum_norm4 += r2 * r2;
     }
     let beta_bar2 = ((sum_norm4 - nf * s_frob_sq) / (nf * nf * pf)).max(0.0);
-    let shrinkage = if delta2 <= 1e-30 {
+    let shrinkage = if p == 1 || delta2 <= tau_iso {
         1.0
     } else {
         (beta_bar2.min(delta2) / delta2).clamp(0.0, 1.0)
     };
 
-    let mut covariance = Mat::from_fn(p, p, |i, j| {
-        if i == j {
-            (1.0 - shrinkage) * s[(i, i)] + shrinkage * mu
+    let unscale = |v: f64| {
+        let s1 = (v * scale) * scale;
+        if px == 1.0 {
+            s1
         } else {
-            (1.0 - shrinkage) * s[(i, j)]
+            (s1 * POW2_POS_512) * POW2_POS_512
         }
+    };
+    let mut covariance = Mat::from_fn(p, p, |i, j| {
+        let v = if i == j {
+            (1.0 - shrinkage) * s_tilde[(i, i)] + shrinkage * mu_tilde
+        } else {
+            (1.0 - shrinkage) * s_tilde[(i, j)]
+        };
+        unscale(v)
     });
     symmetrize(&mut covariance);
+    let target_scale = unscale(mu_tilde);
+    if !target_scale.is_finite() || !covariance.as_ref().is_all_finite() {
+        return Err(SoError::NumericalInstability(
+            "ledoit_wolf_cov: covariance overflows f64 range".to_owned(),
+        ));
+    }
 
     Ok(ShrinkageCovResult {
         covariance,
         shrinkage,
-        target_scale: mu,
+        target_scale,
     })
 }
 
@@ -1837,12 +2009,18 @@ pub fn ledoit_wolf_cov(x: MatRef<'_, f64>) -> SoResult<ShrinkageCovResult> {
 ///
 /// Implements the exact Chen et al. (2010) Eq. (23) OAS shrinkage formula, including the
 /// $(1 - 2/p)\operatorname{tr}(\hat{\Sigma}^2)$ and $(n + 1 - 2/p)$ finite-$p$ terms
-/// (note that `scikit-learn`'s `OAS` drops the $2/p$ term).
+/// (note that `scikit-learn`'s `OAS` drops the $2/p$ term). Uses exact power-of-two
+/// equilibration and a cancellation-free anisotropy norm for scale equivariance across
+/// $c \in [10^{-100}, 10^{+100}]$.
+///
+/// On $p = 1$ or exact isotropy ($S = \mu I_p$), StatOxide canonically reports
+/// `shrinkage = 1.0` (with $\hat{\Sigma} = \mu I_p$).
 ///
 /// # Errors
 ///
 /// Returns [`SoError::InsufficientObservations`] if $n < 2$, [`SoError::InvalidInput`] if
-/// $p == 0$, or [`SoError::NonFiniteInput`] on non-finite values.
+/// $p == 0$, [`SoError::NonFiniteInput`] on non-finite values, or
+/// [`SoError::NumericalInstability`] if the rescaled covariance or target scale overflows `f64::MAX`.
 pub fn oas_cov(x: MatRef<'_, f64>) -> SoResult<ShrinkageCovResult> {
     validate_data_mat("oas_cov", x, 2, 1)?;
     let n = x.nrows();
@@ -1850,42 +2028,72 @@ pub fn oas_cov(x: MatRef<'_, f64>) -> SoResult<ShrinkageCovResult> {
     let nf = n as f64;
     let pf = p as f64;
 
-    let (means, _) = column_means_and_stds(x, 0);
-    let x_c = Mat::from_fn(n, p, |i, j| x[(i, j)] - means[j]);
-    let mut s = gram_xtx(x_c.as_ref());
+    let Some((x_c, scale, px)) = center_and_equilibrate(x) else {
+        return Ok(ShrinkageCovResult {
+            covariance: Mat::<f64>::zeros(p, p),
+            shrinkage: 1.0,
+            target_scale: 0.0,
+        });
+    };
+
+    let mut s_tilde = gram_xtx(x_c.as_ref());
     let mut tr_s = 0.0_f64;
-    let mut tr_s2 = 0.0_f64;
     for j in 0..p {
         for i in 0..p {
-            let v = s[(i, j)] / nf;
-            s[(i, j)] = v;
-            tr_s2 += v * v;
+            s_tilde[(i, j)] /= nf;
         }
-        tr_s += s[(j, j)];
+        tr_s += s_tilde[(j, j)];
     }
-    let mu = tr_s / pf;
+    let mu_tilde = tr_s / pf;
+    let mut d_aniso = 0.0_f64;
+    for j in 0..p {
+        let dj = s_tilde[(j, j)] - mu_tilde;
+        d_aniso += dj * dj;
+        for i in (j + 1)..p {
+            let v = s_tilde[(i, j)];
+            d_aniso += 2.0 * v * v;
+        }
+    }
+    let tr_s2 = d_aniso + pf * mu_tilde * mu_tilde;
     let tr_s_sq = tr_s * tr_s;
-    let num = (1.0 - 2.0 / pf) * tr_s2 + tr_s_sq;
-    let den = (nf + 1.0 - 2.0 / pf) * (tr_s2 - tr_s_sq / pf);
-    let shrinkage = if den <= 1e-30 {
+    let tau_iso = (pf * f64::EPSILON * mu_tilde).powi(2);
+
+    let shrinkage = if p == 1 || d_aniso <= pf * tau_iso {
         1.0
     } else {
+        let num = (1.0 - 2.0 / pf) * tr_s2 + tr_s_sq;
+        let den = (nf + 1.0 - 2.0 / pf) * d_aniso;
         (num / den).clamp(0.0, 1.0)
     };
 
-    let mut covariance = Mat::from_fn(p, p, |i, j| {
-        if i == j {
-            (1.0 - shrinkage) * s[(i, i)] + shrinkage * mu
+    let unscale = |v: f64| {
+        let s1 = (v * scale) * scale;
+        if px == 1.0 {
+            s1
         } else {
-            (1.0 - shrinkage) * s[(i, j)]
+            (s1 * POW2_POS_512) * POW2_POS_512
         }
+    };
+    let mut covariance = Mat::from_fn(p, p, |i, j| {
+        let v = if i == j {
+            (1.0 - shrinkage) * s_tilde[(i, i)] + shrinkage * mu_tilde
+        } else {
+            (1.0 - shrinkage) * s_tilde[(i, j)]
+        };
+        unscale(v)
     });
     symmetrize(&mut covariance);
+    let target_scale = unscale(mu_tilde);
+    if !target_scale.is_finite() || !covariance.as_ref().is_all_finite() {
+        return Err(SoError::NumericalInstability(
+            "oas_cov: covariance overflows f64 range".to_owned(),
+        ));
+    }
 
     Ok(ShrinkageCovResult {
         covariance,
         shrinkage,
-        target_scale: mu,
+        target_scale,
     })
 }
 

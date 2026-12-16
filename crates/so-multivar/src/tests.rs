@@ -1081,3 +1081,169 @@ fn serde_json_roundtrips_for_public_contracts() {
     let gev_back: GevFit = serde_json::from_str(&serde_json::to_string(&gev).unwrap()).unwrap();
     assert!((gev.loc - gev_back.loc).abs() < 1e-14);
 }
+
+#[test]
+fn ledoit_wolf_and_oas_cov_are_scale_equivariant_across_1e_minus_100_to_1e_plus_100() {
+    let rows = [
+        [1.0_f64, 2.0, -1.0],
+        [2.0, 3.5, -1.5],
+        [3.0, 5.5, -2.0],
+        [4.0, 8.0, -3.5],
+        [5.0, 9.5, -4.0],
+        [6.0, 12.0, -5.0],
+    ];
+    let base = Mat::from_fn(6, 3, |i, j| rows[i][j]);
+    let lw_ref = ledoit_wolf_cov(base.as_ref()).unwrap();
+    let oas_ref = oas_cov(base.as_ref()).unwrap();
+
+    // Verify exact agreement with scikit-learn 1.9.0 LedoitWolf & Chen et al. (2010) Eq. 23 OAS.
+    assert!((lw_ref.shrinkage - 0.172_041_770_723).abs() < 1e-11);
+    assert!((lw_ref.covariance[(0, 1)] - 4.864_254_597_002).abs() < 1e-11);
+    assert!((oas_ref.shrinkage - 0.317_505_847_014).abs() < 1e-11);
+    assert!((oas_ref.covariance[(0, 1)] - 4.009_653_148_793).abs() < 1e-11);
+
+    // Decimal scale invariance across 200 orders of magnitude.
+    for &c in &[1e-100_f64, 1e-9, 1e-8, 1.0, 1e8, 1e100] {
+        let scaled = Mat::from_fn(6, 3, |i, j| rows[i][j] * c);
+        let lw = ledoit_wolf_cov(scaled.as_ref()).unwrap();
+        let oas = oas_cov(scaled.as_ref()).unwrap();
+        let c2 = c * c;
+
+        assert!(
+            (lw.shrinkage - lw_ref.shrinkage).abs() < 1e-13,
+            "LW shrinkage drift at c={c:e}: got {}, ref {}",
+            lw.shrinkage,
+            lw_ref.shrinkage
+        );
+        assert!(
+            (oas.shrinkage - oas_ref.shrinkage).abs() < 1e-13,
+            "OAS shrinkage drift at c={c:e}: got {}, ref {}",
+            oas.shrinkage,
+            oas_ref.shrinkage
+        );
+        assert!(
+            ((lw.target_scale - lw_ref.target_scale * c2) / (lw_ref.target_scale * c2)).abs()
+                < 1e-12
+        );
+        assert!(
+            ((oas.target_scale - oas_ref.target_scale * c2) / (oas_ref.target_scale * c2)).abs()
+                < 1e-12
+        );
+
+        for i in 0..3 {
+            for j in 0..3 {
+                let lw_exp = lw_ref.covariance[(i, j)] * c2;
+                let oas_exp = oas_ref.covariance[(i, j)] * c2;
+                assert!(
+                    ((lw.covariance[(i, j)] - lw_exp) / lw_exp.abs().max(1e-300)).abs() < 1e-12,
+                    "LW cov({i},{j}) rel err at c={c:e}"
+                );
+                assert!(
+                    ((oas.covariance[(i, j)] - oas_exp) / oas_exp.abs().max(1e-300)).abs() < 1e-12,
+                    "OAS cov({i},{j}) rel err at c={c:e}"
+                );
+            }
+        }
+    }
+
+    // Exact 0-ULP shrinkage invariance under dyadic scaling c = 2^m.
+    for &pow in &[-50_i32, 50_i32] {
+        let c = 2.0_f64.powi(pow);
+        let scaled = Mat::from_fn(6, 3, |i, j| rows[i][j] * c);
+        assert_eq!(
+            ledoit_wolf_cov(scaled.as_ref())
+                .unwrap()
+                .shrinkage
+                .to_bits(),
+            lw_ref.shrinkage.to_bits()
+        );
+        assert_eq!(
+            oas_cov(scaled.as_ref()).unwrap().shrinkage.to_bits(),
+            oas_ref.shrinkage.to_bits()
+        );
+    }
+
+    // Documented degenerate isotropy / p = 1 / constant matrix convention: shrinkage == 1.0.
+    let p1 = Mat::from_fn(4, 1, |i, _| (i + 1) as f64);
+    assert_eq!(ledoit_wolf_cov(p1.as_ref()).unwrap().shrinkage, 1.0);
+    assert_eq!(oas_cov(p1.as_ref()).unwrap().shrinkage, 1.0);
+
+    let iso = Mat::from_fn(4, 2, |i, j| {
+        [[1.0, 1.0], [1.0, -1.0], [-1.0, 1.0], [-1.0, -1.0]][i][j]
+    });
+    assert_eq!(ledoit_wolf_cov(iso.as_ref()).unwrap().shrinkage, 1.0);
+    assert_eq!(oas_cov(iso.as_ref()).unwrap().shrinkage, 1.0);
+
+    let zero_var = Mat::from_fn(5, 3, |_, j| (j as f64 + 1.0) * 0.1);
+    let lw_zv = ledoit_wolf_cov(zero_var.as_ref()).unwrap();
+    let oas_zv = oas_cov(zero_var.as_ref()).unwrap();
+    assert_eq!(lw_zv.shrinkage, 1.0);
+    assert_eq!(lw_zv.target_scale, 0.0);
+    assert_eq!(oas_zv.shrinkage, 1.0);
+    assert_eq!(oas_zv.target_scale, 0.0);
+
+    // Shift invariance under large constant column offsets (+1e13, +1e15) via Sterbenz anchor.
+    for &offset in &[1.0e13_f64, 1.0e15] {
+        let shifted = Mat::from_fn(6, 3, |i, j| rows[i][j] + offset);
+        let lw_s = ledoit_wolf_cov(shifted.as_ref()).unwrap();
+        let oas_s = oas_cov(shifted.as_ref()).unwrap();
+        assert!(
+            (lw_s.shrinkage - lw_ref.shrinkage).abs() < 1e-11,
+            "offset={offset:e}, lw shrinkage={} vs {}",
+            lw_s.shrinkage,
+            lw_ref.shrinkage
+        );
+        assert!(
+            (oas_s.shrinkage - oas_ref.shrinkage).abs() < 1e-11,
+            "offset={offset:e}, oas shrinkage={} vs {}",
+            oas_s.shrinkage,
+            oas_ref.shrinkage
+        );
+        assert!(
+            (lw_s.target_scale - lw_ref.target_scale).abs() < 1e-11,
+            "offset={offset:e}, lw target_scale={} vs {}",
+            lw_s.target_scale,
+            lw_ref.target_scale
+        );
+        assert!(
+            (oas_s.target_scale - oas_ref.target_scale).abs() < 1e-11,
+            "offset={offset:e}, oas target_scale={} vs {}",
+            oas_s.target_scale,
+            oas_ref.target_scale
+        );
+        for r in 0..3 {
+            for c in 0..3 {
+                assert!(
+                    (lw_s.covariance[(r, c)] - lw_ref.covariance[(r, c)]).abs() < 1e-11,
+                    "offset={offset:e}, lw cov[({r},{c})]"
+                );
+                assert!(
+                    (oas_s.covariance[(r, c)] - oas_ref.covariance[(r, c)]).abs() < 1e-11,
+                    "offset={offset:e}, oas cov[({r},{c})]"
+                );
+            }
+        }
+    }
+
+    // Overflowing true covariance (near f64::MAX or 1e200-scaled) must reject explicitly
+    // with NumericalInstability instead of silently returning Ok(0.0), Ok(NaN), or Ok(+Inf).
+    let near_max_1 = Mat::from_fn(4, 1, |i, _| (1.0 + 0.1 * (i as f64)) * 1.0e308);
+    let near_max_2 = Mat::from_fn(4, 2, |i, j| {
+        if j == 0 {
+            (1.0 + 0.1 * (i as f64)) * 1.0e308
+        } else {
+            (i + 1) as f64
+        }
+    });
+    let huge_200 = Mat::from_fn(6, 3, |i, j| rows[i][j] * 1.0e200);
+    for mat in [&near_max_1, &near_max_2, &huge_200] {
+        assert!(matches!(
+            ledoit_wolf_cov(mat.as_ref()),
+            Err(so_core::SoError::NumericalInstability(_))
+        ));
+        assert!(matches!(
+            oas_cov(mat.as_ref()),
+            Err(so_core::SoError::NumericalInstability(_))
+        ));
+    }
+}

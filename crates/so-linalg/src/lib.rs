@@ -28,7 +28,10 @@ pub mod matrix_eq;
 pub mod sparse;
 pub mod view;
 
-pub use faer::{Col, ColMut, ColRef, Mat, MatMut, MatRef, Par, Row, RowMut, RowRef, Scale, Side};
+pub use faer::{
+    Col, ColMut, ColRef, Mat, MatMut, MatRef, Par, Row, RowMut, RowRef, Scale, Side,
+    get_global_parallelism, set_global_parallelism,
+};
 
 pub use decomp::{CholeskySolver, ColPivQrSolver, LuSolver, SvdSolver, SymEigSolver};
 pub use group::{
@@ -42,7 +45,58 @@ pub use matrix_eq::{
 };
 pub use sparse::{SparseCsc, solve_banded_spd};
 pub use view::{
-    col_ref_from_slice, col_to_vec, dot, frobenius_norm, gram_xtwx, gram_xtx, l2_norm,
-    mat_from_row_major, mat_ref_col_major, mat_ref_row_major, mat_to_row_major, outer_product,
-    trace, validate_finite_mat,
+    col_ref_from_slice, col_to_vec, dot, frobenius_norm, gram_xtwx, gram_xtwx_with_par, gram_xtx,
+    gram_xtx_with_par, l2_norm, mat_from_row_major, mat_ref_col_major, mat_ref_row_major,
+    mat_to_row_major, outer_product, trace, validate_finite_mat,
 };
+
+/// Returns `true` when executing inside an outer Rayon worker thread.
+#[inline]
+pub(crate) fn in_outer_rayon_worker() -> bool {
+    #[cfg(feature = "rayon")]
+    {
+        rayon::current_thread_index().is_some()
+    }
+    #[cfg(not(feature = "rayon"))]
+    {
+        false
+    }
+}
+
+/// Select `Par::Seq` when global parallelism is `Seq`, when already executing inside an
+/// outer Rayon worker thread (preventing nested thread-pool contention), or when matrix
+/// dimensions/FLOPs fall below the multi-threading amortization threshold.
+#[inline]
+pub(crate) fn auto_factor_par(m: usize, n: usize) -> Par {
+    let global = faer::get_global_parallelism();
+    if matches!(global, Par::Seq) || in_outer_rayon_worker() {
+        return Par::Seq;
+    }
+    let k = m.min(n);
+    let work = (m as u128)
+        .saturating_mul(n as u128)
+        .saturating_mul(k as u128);
+    if k < 128 || work < 16_000_000 {
+        Par::Seq
+    } else {
+        global
+    }
+}
+
+/// Select `Par::Seq` for GEMM / triangular kernels when global parallelism is `Seq`,
+/// inside an outer Rayon worker thread, or below the BLAS-3 threading threshold.
+#[inline]
+pub(crate) fn auto_gemm_par(m: usize, n: usize, k: usize) -> Par {
+    let global = faer::get_global_parallelism();
+    if matches!(global, Par::Seq) || in_outer_rayon_worker() {
+        return Par::Seq;
+    }
+    let work = (m as u128)
+        .saturating_mul(n as u128)
+        .saturating_mul(k as u128);
+    if m.min(n) < 64 || work < 32_000_000 {
+        Par::Seq
+    } else {
+        global
+    }
+}

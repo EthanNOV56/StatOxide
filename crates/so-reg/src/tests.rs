@@ -4817,3 +4817,151 @@ fn bootstrap_formula_with_plan_enforces_raw_numeric_contract_and_matches_xy() {
             .expect_err("interaction must be rejected");
     assert!(matches!(err_interact, SoError::UnsupportedOperation(_)));
 }
+
+#[test]
+fn ridge_rank_deficient_truncates_roundoff_singular_values_at_zero_and_tiny_lambda() {
+    let x1 = [1.0_f64, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let x2 = [1.0_f64, -1.0, 2.0, -2.0, 1.0, -1.0];
+    let noise = [0.1_f64, -0.2, 0.05, 0.15, -0.1, 0.0];
+
+    // Rank-2 collinear design matrix: col2 = col0 + col1.
+    let x = Mat::from_fn(6, 3, |i, j| match j {
+        0 => x1[i],
+        1 => x2[i],
+        2 => x1[i] + x2[i],
+        _ => unreachable!(),
+    });
+    let y: Vec<f64> = (0..6)
+        .map(|i| 1.0 + 2.0 * x1[i] + 3.0 * x2[i] + noise[i])
+        .collect();
+
+    // Independent numpy.linalg.lstsq(..., rcond=None) oracles.
+    let oracle_int_true = 1.010_824_742_268_042_f64;
+    let oracle_coef_true = [
+        0.331_615_120_274_914_24_f64,
+        1.333_676_975_945_017,
+        1.665_292_096_219_931,
+    ];
+    let oracle_rss_true = 0.084_845_360_824_742_41_f64;
+
+    let oracle_coef_false = [
+        0.463_135_068_153_655_2_f64,
+        1.307_372_986_369_268_7,
+        1.770_508_054_522_923_7,
+    ];
+    let oracle_rss_false = 1.190_176_579_925_649_8_f64;
+
+    // Must match Moore-Penrose limit smoothly at lambda = 0.0, 1e-300, and 1e-35.
+    for &lam in &[0.0_f64, 1e-300, 1e-35] {
+        let fit_t = RidgeModel::fit(x.as_ref(), &y, lam, true).unwrap();
+        let rss_t: f64 = fit_t.residuals.iter().map(|r| r * r).sum();
+        assert!(
+            (fit_t.intercept - oracle_int_true).abs() < 1e-12,
+            "lam={lam:e}: intercept={}",
+            fit_t.intercept
+        );
+        for (j, (&got, &exp)) in fit_t
+            .coefficients
+            .iter()
+            .zip(oracle_coef_true.iter())
+            .enumerate()
+        {
+            assert!(
+                (got - exp).abs() < 1e-12,
+                "lam={lam:e}, fit_intercept=true, coef[{j}]={got} vs {exp}"
+            );
+        }
+        assert!((rss_t - oracle_rss_true).abs() < 1e-12);
+        // Effective df = 1 (intercept) + 2 (true rank) = 3.0 (NOT 4.0!).
+        assert!((fit_t.effective_df - 3.0).abs() < 1e-12);
+        let expected_gcv_t = (oracle_rss_true / 6.0) / (1.0 - 3.0 / 6.0_f64).powi(2);
+        assert!((fit_t.gcv - expected_gcv_t).abs() < 1e-12);
+        assert!(fit_t.loocv.is_finite() && fit_t.loocv > 0.0);
+
+        let fit_f = RidgeModel::fit(x.as_ref(), &y, lam, false).unwrap();
+        let rss_f: f64 = fit_f.residuals.iter().map(|r| r * r).sum();
+        assert_eq!(fit_f.intercept, 0.0);
+        for (j, (&got, &exp)) in fit_f
+            .coefficients
+            .iter()
+            .zip(oracle_coef_false.iter())
+            .enumerate()
+        {
+            assert!(
+                (got - exp).abs() < 1e-12,
+                "lam={lam:e}, fit_intercept=false, coef[{j}]={got} vs {exp}"
+            );
+        }
+        assert!((rss_f - oracle_rss_false).abs() < 1e-12);
+        assert!((fit_f.effective_df - 2.0).abs() < 1e-12);
+        let expected_gcv_f = (oracle_rss_false / 6.0) / (1.0 - 2.0 / 6.0_f64).powi(2);
+        assert!((fit_f.gcv - expected_gcv_f).abs() < 1e-12);
+        assert!(fit_f.loocv.is_finite() && fit_f.loocv > 0.0);
+    }
+
+    // Extreme-scale full-rank matrices (1e-200 and 1e200) at lambda = 0 must preserve full
+    // precision without SVD underflow/overflow or sc^2 underflow -> NaN.
+    for &scale in &[1e-200_f64, 1e200] {
+        let x_sc = Mat::from_fn(
+            6,
+            2,
+            |i, j| {
+                if j == 0 { x1[i] * scale } else { x2[i] * scale }
+            },
+        );
+        let fit_sc = RidgeModel::fit(x_sc.as_ref(), &y, 0.0, true).unwrap();
+        assert!(fit_sc.coefficients.iter().all(|v| v.is_finite()));
+        assert!(
+            (fit_sc.intercept - oracle_int_true).abs() < 1e-11,
+            "scale={scale:e}: intercept={} vs {oracle_int_true}",
+            fit_sc.intercept
+        );
+        assert!((fit_sc.effective_df - 3.0).abs() < 1e-12);
+    }
+
+    // Large-offset shifted rank-deficient design with non-dyadic column mean (1/6):
+    // two-part compensated centering in RidgeSvdCache must preserve exact collinearity
+    // (effective_df == 3.0, matching unshifted coefficients and RSS instead of spurious rank 3).
+    let x2_nd = [1.0_f64, -1.0, 2.0, -2.0, 1.0, 0.0];
+    let y_nd: Vec<f64> = (0..6)
+        .map(|i| 1.0 + 2.0 * x1[i] + 3.0 * x2_nd[i] + noise[i])
+        .collect();
+    let x_nd = Mat::from_fn(6, 3, |i, j| match j {
+        0 => x1[i],
+        1 => x2_nd[i],
+        2 => x1[i] + x2_nd[i],
+        _ => unreachable!(),
+    });
+    let s1 = 2.0_f64.powi(48);
+    let s2 = 2.0_f64.powi(46);
+    let x_sh = Mat::from_fn(6, 3, |i, j| match j {
+        0 => x1[i] + s1,
+        1 => x2_nd[i] + s2,
+        2 => (x1[i] + x2_nd[i]) + (s1 + s2),
+        _ => unreachable!(),
+    });
+    let fit_nd = RidgeModel::fit(x_nd.as_ref(), &y_nd, 0.0, true).unwrap();
+    let fit_sh = RidgeModel::fit(x_sh.as_ref(), &y_nd, 0.0, true).unwrap();
+    let rss_nd: f64 = fit_nd.residuals.iter().map(|r| r * r).sum();
+    let rss_sh: f64 = fit_sh.residuals.iter().map(|r| r * r).sum();
+    assert!(
+        (fit_sh.effective_df - 3.0).abs() < 1e-12,
+        "shifted collinear effective_df={} (expected 3.0)",
+        fit_sh.effective_df
+    );
+    for (j, (&got, &exp)) in fit_sh
+        .coefficients
+        .iter()
+        .zip(fit_nd.coefficients.iter())
+        .enumerate()
+    {
+        assert!(
+            (got - exp).abs() < 1e-11,
+            "shifted collinear coef[{j}]={got} vs {exp}"
+        );
+    }
+    assert!(
+        (rss_sh - rss_nd).abs() < 1e-11,
+        "shifted collinear rss={rss_sh} vs {rss_nd}"
+    );
+}

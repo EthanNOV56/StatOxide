@@ -12,8 +12,13 @@ description = "Authoritative dense, sparse, banded, matrix-equation, and HDFE li
 categories = ["science", "mathematics", "algorithms"]
 keywords = ["linear-algebra", "matrix", "qr", "sparse", "hdfe"]
 
+[features]
+default = ["rayon"]
+rayon = ["faer/rayon", "dep:rayon"]
+
 [dependencies]
 faer.workspace = true
+rayon = { workspace = true, optional = true }
 so-core.workspace = true
 
 [lints]

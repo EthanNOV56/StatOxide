@@ -91,8 +91,8 @@ All public types and entry points are re-exported cleanly at the crate root `so_
 ## 3. Mathematical & Numerical Invariants
 
 1. **Zero Silent Corruption:** Every entry point validates finiteness, domains, and minimum sample sizes up front; zero-variance degeneracies return typed errors rather than silent `NaN`.
-2. **Cancellation-Free Formulations:**
-   - Two-pass Neumaier-compensated means and sums of squares (`mean_and_sse`) resist $10^9 + \varepsilon$ catastrophic cancellation.
+2. **Cancellation-Free & Scale-Equilibrated Formulations:**
+   - Two-pass Neumaier-compensated means and sums of squares (`mean_and_sse`, `variance`, `std_dev`, `skewness`, `kurtosis`, `pearson_r`, `corr_matrix`) apply exact constant-plateau (`min == max`) guards and exact power-of-two equilibration (`2^-512` pre-scaling near `f64::MAX` + Sterbenz shift anchoring + `vx.sqrt() * vy.sqrt()`) to resist $10^{13} + \varepsilon$ catastrophic cancellation and preserve scale invariance across `1e-300..1e+300` without silent `Ok(NaN)`, bogus `Ok(0.0)`, or fabricated correlations. Overflowing spread statistics (`variance`, `std_dev`, `iqr`, `mad`, `describe`) return explicit `SoError::NumericalInstability`, and quantile linear interpolation avoids `hi - lo` overflow and `0.0 * Inf` `NaN` on opposite-sign near-`f64::MAX` arrays.
    - `shapiro_wilk` computes $1 - W = \frac{1}{2}\|\hat{z} - a\|_2^2(1 + \sqrt{W})$ to preserve accuracy in $\ln(1 - W)$ near $W = 1$.
    - `anderson_darling_normal` accumulates `log_ndtr` + `log_norm_sf` without `log(1 - Phi)`.
    - `ks_2samp` uses a strictly convex rejection-probability lattice recursion with zero subtraction.

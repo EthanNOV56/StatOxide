@@ -198,27 +198,158 @@ pub(crate) fn mean_unchecked(x: &[f64]) -> f64 {
     }
 }
 
-/// Two-pass compensated `(mean, sum_sq_dev)` on a validated non-empty finite slice.
+/// Exact power-of-two factor $2^{-512}$ used to pre-scale near-`f64::MAX` slices
+/// without mantissa rounding.
+const POW2_NEG_512: f64 = f64::from_bits(((1023 - 512) as u64) << 52);
+
+/// Exact power-of-two factor $2^{+512}$ inverse to [`POW2_NEG_512`].
+const POW2_POS_512: f64 = f64::from_bits(((1023 + 512) as u64) << 52);
+
+/// Exact power-of-two scale extractor $2^{\lfloor \log_2 v \rfloor}$ for finite $v > 0$,
+/// supporting both IEEE-754 normals and subnormals with zero mantissa rounding.
+#[inline]
+pub(crate) fn exact_pow2_scale_stats(v: f64) -> f64 {
+    debug_assert!(v.is_finite() && v > 0.0);
+    if v >= f64::MIN_POSITIVE {
+        f64::from_bits(v.to_bits() & 0x7ff0_0000_0000_0000)
+    } else {
+        let bits = v.to_bits();
+        let highest_bit = 63 - bits.leading_zeros();
+        f64::from_bits(1_u64 << highest_bit)
+    }
+}
+
+/// Equilibration parameters `(prescale, sterbenz_anchor, shifted_mean, pow2_scale)` for
+/// scale- and shift-invariant central moment computations on a validated non-empty finite slice.
+///
+/// Returns `None` if the slice is constant (`min == max`) or has zero centered deviation.
+pub(crate) fn equilibrated_center(x: &[f64]) -> Option<(f64, f64, f64, f64)> {
+    let mut min_x = x[0];
+    let mut max_x = x[0];
+    let mut max_abs = x[0].abs();
+    for &v in &x[1..] {
+        if v < min_x {
+            min_x = v;
+        }
+        if v > max_x {
+            max_x = v;
+        }
+        let a = v.abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+    if min_x == max_x {
+        return None;
+    }
+
+    let px = if max_abs > 1.0e300 { POW2_NEG_512 } else { 1.0 };
+    let min_s = min_x * px;
+    let max_s = max_x * px;
+    let anchor = if min_s > 0.0 && max_s <= 2.0 * min_s {
+        min_s
+    } else if max_s < 0.0 && min_s >= 2.0 * max_s {
+        max_s
+    } else {
+        0.0
+    };
+
+    let mu_t = if px == 1.0 && anchor == 0.0 {
+        mean_unchecked(x)
+    } else {
+        let nf = x.len() as f64;
+        let mut sum = NeumaierSum::new();
+        for &v in x {
+            sum.add(v * px - anchor);
+        }
+        let mu0 = sum.sum() / nf;
+        let mut resid = NeumaierSum::new();
+        for &v in x {
+            resid.add((v * px - anchor) - mu0);
+        }
+        mu0 + resid.sum() / nf
+    };
+
+    let mut max_d = 0.0_f64;
+    for &v in x {
+        let d = ((v * px - anchor) - mu_t).abs();
+        if d > max_d {
+            max_d = d;
+        }
+    }
+    if max_d == 0.0 || !max_d.is_finite() {
+        return None;
+    }
+    let scale = exact_pow2_scale_stats(max_d);
+    Some((px, anchor, mu_t, scale))
+}
+
+/// Two-pass compensated `(mean, sum_sq_dev)` on a validated non-empty finite slice,
+/// equilibrated by an exact power of two so extreme-scale squares never poison
+/// `NeumaierSum` with `Inf - Inf = NaN`.
 #[inline]
 pub(crate) fn mean_and_sse(x: &[f64]) -> (f64, f64) {
+    let Some((px, anchor, mu_t, s)) = equilibrated_center(x) else {
+        return (x[0], 0.0);
+    };
     let mu = mean_unchecked(x);
     let mut s2 = NeumaierSum::new();
     let mut s1 = NeumaierSum::new();
     for &v in x {
-        let d = v - mu;
-        s2.add(d * d);
-        s1.add(d);
+        let u = ((v * px - anchor) - mu_t) / s;
+        s2.add(u * u);
+        s1.add(u);
     }
     let c = s1.sum();
-    let sse = (s2.sum() - (c * c) / (x.len() as f64)).max(0.0);
+    let sse_scaled = (s2.sum() - (c * c) / (x.len() as f64)).max(0.0);
+    let sse_prescaled = (sse_scaled * s) * s;
+    let sse = if px == 1.0 {
+        sse_prescaled
+    } else {
+        (sse_prescaled * POW2_POS_512) * POW2_POS_512
+    };
     (mu, sse)
 }
 
 /// Compensated sample variance on a validated slice with `x.len() > ddof`.
 #[inline]
 pub(crate) fn variance_unchecked(x: &[f64], ddof: usize) -> f64 {
-    let (_, sse) = mean_and_sse(x);
-    sse / ((x.len() - ddof) as f64)
+    let Some((px, anchor, mu_t, s)) = equilibrated_center(x) else {
+        return 0.0;
+    };
+    let mut s2 = NeumaierSum::new();
+    let mut s1 = NeumaierSum::new();
+    for &v in x {
+        let u = ((v * px - anchor) - mu_t) / s;
+        s2.add(u * u);
+        s1.add(u);
+    }
+    let c = s1.sum();
+    let sse_scaled = (s2.sum() - (c * c) / (x.len() as f64)).max(0.0);
+    let var_prescaled = ((sse_scaled / ((x.len() - ddof) as f64)) * s) * s;
+    if px == 1.0 {
+        var_prescaled
+    } else {
+        (var_prescaled * POW2_POS_512) * POW2_POS_512
+    }
+}
+
+/// Overflow-safe linear interpolation between `lo <= hi` at weight `gamma in [0, 1]`.
+///
+/// Splits opposite-sign endpoints into `(1 - gamma) * lo + gamma * hi` so `hi - lo`
+/// never overflows `f64::MAX` (e.g. on `[-1.5e308, +1.5e308]`) and `gamma == 0.0` never
+/// evaluates `0.0 * Inf = NaN`.
+#[inline]
+fn lerp_sorted_pair(lo: f64, hi: f64, gamma: f64) -> f64 {
+    if lo == hi || gamma <= 0.0 {
+        lo
+    } else if gamma >= 1.0 {
+        hi
+    } else if (lo < 0.0) != (hi < 0.0) {
+        (1.0 - gamma) * lo + gamma * hi
+    } else {
+        lo + gamma * (hi - lo)
+    }
 }
 
 /// Evaluate a Hyndman–Fan quantile on an already-sorted non-empty slice.
@@ -255,7 +386,7 @@ pub(crate) fn quantile_sorted(sorted: &[f64], q: f64, method: QuantileMethod) ->
                 } else if ju >= n {
                     sorted[n - 1]
                 } else {
-                    0.5 * (sorted[ju - 1] + sorted[ju])
+                    lerp_sorted_pair(sorted[ju - 1], sorted[ju], 0.5)
                 }
             } else {
                 let ju = ((j as usize) + 1).clamp(1, n);
@@ -286,7 +417,7 @@ pub(crate) fn quantile_sorted(sorted: &[f64], q: f64, method: QuantileMethod) ->
             let gamma = h - (j as f64);
             let lo = sorted[j - 1];
             let hi = sorted[j.min(n - 1)];
-            lo + gamma * (hi - lo)
+            lerp_sorted_pair(lo, hi, gamma)
         }
     }
 }
@@ -659,20 +790,54 @@ pub fn weighted_mean(x: &[f64], weights: &[f64]) -> SoResult<f64> {
 ///
 /// # Errors
 ///
-/// Returns [`SoError::InsufficientObservations`] if `x.len() <= ddof`, or
-/// [`SoError::NonFiniteInput`] if any observation is non-finite.
+/// Returns [`SoError::InsufficientObservations`] if `x.len() <= ddof`,
+/// [`SoError::NonFiniteInput`] if any observation is non-finite, or
+/// [`SoError::NumericalInstability`] if the true variance overflows `f64::MAX`.
 pub fn variance(x: &[f64], ddof: usize) -> SoResult<f64> {
     validate_min_len_finite("variance", "x", x, ddof.saturating_add(1))?;
-    Ok(variance_unchecked(x, ddof))
+    let var = variance_unchecked(x, ddof);
+    if !var.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "variance overflows f64 range".to_owned(),
+        ));
+    }
+    Ok(var)
 }
 
-/// Compensated standard deviation $\sqrt{\operatorname{variance}(x, \mathrm{ddof})}$.
+/// Compensated standard deviation $\sqrt{\operatorname{variance}(x, \mathrm{ddof})}$,
+/// equilibrated by an exact power of two to avoid intermediate overflow/underflow
+/// across the full IEEE-754 finite range.
 ///
 /// # Errors
 ///
-/// Propagates validation errors from [`variance`].
+/// Propagates validation errors from [`variance`], or returns
+/// [`SoError::NumericalInstability`] if the true standard deviation overflows `f64::MAX`.
 pub fn std_dev(x: &[f64], ddof: usize) -> SoResult<f64> {
-    variance(x, ddof).map(f64::sqrt)
+    validate_min_len_finite("variance", "x", x, ddof.saturating_add(1))?;
+    let Some((px, anchor, mu_t, s)) = equilibrated_center(x) else {
+        return Ok(0.0);
+    };
+    let mut s2 = NeumaierSum::new();
+    let mut s1 = NeumaierSum::new();
+    for &v in x {
+        let u = ((v * px - anchor) - mu_t) / s;
+        s2.add(u * u);
+        s1.add(u);
+    }
+    let c = s1.sum();
+    let sse_scaled = (s2.sum() - (c * c) / (x.len() as f64)).max(0.0);
+    let sd_prescaled = s * (sse_scaled / ((x.len() - ddof) as f64)).sqrt();
+    let sd = if px == 1.0 {
+        sd_prescaled
+    } else {
+        sd_prescaled * POW2_POS_512
+    };
+    if !sd.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "std_dev overflows f64 range".to_owned(),
+        ));
+    }
+    Ok(sd)
 }
 
 /// Weighted variance with optional reliability-weight unbiased denominator.
@@ -727,14 +892,18 @@ pub fn weighted_variance(x: &[f64], weights: &[f64], reliability_weights: bool) 
 pub fn skewness(x: &[f64], bias: bool) -> SoResult<f64> {
     let min_len = if bias { 1 } else { 3 };
     validate_min_len_finite("skewness", "x", x, min_len)?;
-    let mu = mean_unchecked(x);
+    let Some((px, anchor, mu_t, s)) = equilibrated_center(x) else {
+        return Err(SoError::InvalidInput(
+            "skewness: sample has zero variance".to_owned(),
+        ));
+    };
     let mut s2 = NeumaierSum::new();
     let mut s3 = NeumaierSum::new();
     for &v in x {
-        let d = v - mu;
-        let d2 = d * d;
-        s2.add(d2);
-        s3.add(d2 * d);
+        let u = ((v * px - anchor) - mu_t) / s;
+        let u2 = u * u;
+        s2.add(u2);
+        s3.add(u2 * u);
     }
     let n = x.len() as f64;
     let m2 = s2.sum() / n;
@@ -766,14 +935,18 @@ pub fn skewness(x: &[f64], bias: bool) -> SoResult<f64> {
 pub fn kurtosis(x: &[f64], fisher: bool, bias: bool) -> SoResult<f64> {
     let min_len = if bias { 1 } else { 4 };
     validate_min_len_finite("kurtosis", "x", x, min_len)?;
-    let mu = mean_unchecked(x);
+    let Some((px, anchor, mu_t, s)) = equilibrated_center(x) else {
+        return Err(SoError::InvalidInput(
+            "kurtosis: sample has zero variance".to_owned(),
+        ));
+    };
     let mut s2 = NeumaierSum::new();
     let mut s4 = NeumaierSum::new();
     for &v in x {
-        let d = v - mu;
-        let d2 = d * d;
-        s2.add(d2);
-        s4.add(d2 * d2);
+        let u = ((v * px - anchor) - mu_t) / s;
+        let u2 = u * u;
+        s2.add(u2);
+        s4.add(u2 * u2);
     }
     let n = x.len() as f64;
     let m2 = s2.sum() / n;
@@ -836,10 +1009,45 @@ pub fn median(x: &[f64]) -> SoResult<f64> {
 ///
 /// # Errors
 ///
-/// Propagates validation errors from [`quantiles`].
+/// Propagates validation errors from [`quantiles`], or returns
+/// [`SoError::NumericalInstability`] if $Q_{0.75} - Q_{0.25}$ overflows `f64::MAX`.
 pub fn iqr(x: &[f64], method: QuantileMethod) -> SoResult<f64> {
     let sorted = sorted_finite("x", x)?;
-    Ok(quantile_sorted(&sorted, 0.75, method) - quantile_sorted(&sorted, 0.25, method))
+    let val = quantile_sorted(&sorted, 0.75, method) - quantile_sorted(&sorted, 0.25, method);
+    if !val.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "iqr overflows f64 range".to_owned(),
+        ));
+    }
+    Ok(val)
+}
+
+/// Overflow-safe MAD on an already-sorted non-empty finite slice.
+fn mad_from_sorted(sorted: &[f64], scale_to_normal: bool) -> SoResult<f64> {
+    let n = sorted.len();
+    let med = quantile_sorted(sorted, 0.5, QuantileMethod::R7);
+    let max_abs = sorted[0].abs().max(sorted[n - 1].abs());
+    let px = if max_abs > 1.0e300 { POW2_NEG_512 } else { 1.0 };
+    let med_s = med * px;
+    let mut devs: Vec<f64> = sorted.iter().map(|&v| (v * px - med_s).abs()).collect();
+    devs.sort_unstable_by(f64::total_cmp);
+    let raw_s = quantile_sorted(&devs, 0.5, QuantileMethod::R7);
+    let val_s = if scale_to_normal {
+        raw_s / norm_ppf(0.75)
+    } else {
+        raw_s
+    };
+    let val = if px == 1.0 {
+        val_s
+    } else {
+        val_s * POW2_POS_512
+    };
+    if !val.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "mad overflows f64 range".to_owned(),
+        ));
+    }
+    Ok(val)
 }
 
 /// Median absolute deviation $\operatorname{median}(|x_i - \operatorname{median}(x)|)$.
@@ -850,19 +1058,12 @@ pub fn iqr(x: &[f64], method: QuantileMethod) -> SoResult<f64> {
 ///
 /// # Errors
 ///
-/// Returns [`SoError::InsufficientObservations`] if `x` is empty or
-/// [`SoError::NonFiniteInput`] if any entry is non-finite.
+/// Returns [`SoError::InsufficientObservations`] if `x` is empty,
+/// [`SoError::NonFiniteInput`] if any entry is non-finite, or
+/// [`SoError::NumericalInstability`] if the scaled MAD overflows `f64::MAX`.
 pub fn mad(x: &[f64], scale_to_normal: bool) -> SoResult<f64> {
     let sorted = sorted_finite("x", x)?;
-    let med = quantile_sorted(&sorted, 0.5, QuantileMethod::R7);
-    let mut devs: Vec<f64> = sorted.iter().map(|&v| (v - med).abs()).collect();
-    devs.sort_unstable_by(f64::total_cmp);
-    let raw = quantile_sorted(&devs, 0.5, QuantileMethod::R7);
-    if scale_to_normal {
-        Ok(raw / norm_ppf(0.75))
-    } else {
-        Ok(raw)
-    }
+    mad_from_sorted(&sorted, scale_to_normal)
 }
 
 /// Symmetric trimmed mean discarding `floor(n * proportion_to_cut)` observations
@@ -1233,26 +1434,37 @@ pub fn ecdf(x: &[f64]) -> SoResult<(Vec<f64>, Vec<f64>)> {
 ///
 /// # Errors
 ///
-/// Returns [`SoError::InsufficientObservations`] if `x` is empty, or
-/// [`SoError::NonFiniteInput`] if any observation is non-finite.
+/// Returns [`SoError::InsufficientObservations`] if `x` is empty,
+/// [`SoError::NonFiniteInput`] if any observation is non-finite, or
+/// [`SoError::NumericalInstability`] if summary spread statistics (`variance`, `std`,
+/// `iqr`, or `mad`) overflow `f64::MAX`.
 pub fn describe(x: &[f64]) -> SoResult<DescribeSummary> {
     let sorted = sorted_finite("x", x)?;
     let n = sorted.len();
-    let (mu, sse) = mean_and_sse(x);
-    let var = if n >= 2 { sse / ((n - 1) as f64) } else { 0.0 };
+    let mu = mean_unchecked(x);
+    let (var, std) = if n >= 2 {
+        (variance(x, 1)?, std_dev(x, 1)?)
+    } else {
+        (0.0, 0.0)
+    };
     let q25 = quantile_sorted(&sorted, 0.25, QuantileMethod::R7);
     let med = quantile_sorted(&sorted, 0.50, QuantileMethod::R7);
     let q75 = quantile_sorted(&sorted, 0.75, QuantileMethod::R7);
-    let mut devs: Vec<f64> = sorted.iter().map(|&v| (v - med).abs()).collect();
-    devs.sort_unstable_by(f64::total_cmp);
-    let mad_val = quantile_sorted(&devs, 0.5, QuantileMethod::R7) / norm_ppf(0.75);
+    let iqr_val = q75 - q25;
+    if !iqr_val.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "describe: iqr overflows f64 range".to_owned(),
+        ));
+    }
+    let mad_val = mad_from_sorted(&sorted, true)?;
 
-    let skew_opt = if n >= 3 && sse > 0.0 {
+    let has_spread = sorted[0] < sorted[n - 1];
+    let skew_opt = if n >= 3 && has_spread {
         skewness(x, false).ok()
     } else {
         None
     };
-    let kurt_opt = if n >= 4 && sse > 0.0 {
+    let kurt_opt = if n >= 4 && has_spread {
         kurtosis(x, true, false).ok()
     } else {
         None
@@ -1261,14 +1473,14 @@ pub fn describe(x: &[f64]) -> SoResult<DescribeSummary> {
     Ok(DescribeSummary {
         count: n,
         mean: mu,
-        std: var.sqrt(),
+        std,
         variance: var,
         min: sorted[0],
         q25,
         median: med,
         q75,
         max: sorted[n - 1],
-        iqr: q75 - q25,
+        iqr: iqr_val,
         mad: mad_val,
         skewness: skew_opt,
         kurtosis: kurt_opt,
@@ -1765,5 +1977,137 @@ mod tests {
             residual_mean_table(&pred, &tbl, "missing_y"),
             Err(SoError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn moments_are_scale_and_shift_invariant_across_ieee754_range() {
+        let base = [1.0_f64, 2.0, 3.0, 4.0, 5.0];
+        let asym = [1.0_f64, 2.0, 2.0, 4.0, 9.0];
+        let exact_sd_base = 2.5_f64.sqrt();
+        let ref_skew_biased = skewness(&asym, true).unwrap();
+        let ref_skew_unbiased = skewness(&asym, false).unwrap();
+
+        for &scale in &[1e-300_f64, 1e-160, 1e-100, 1.0, 1e100, 1e160, 1e300] {
+            let xs: Vec<f64> = base.iter().map(|v| v * scale).collect();
+            let ys: Vec<f64> = asym.iter().map(|v| v * scale).collect();
+
+            let k_b = kurtosis(&xs, true, true).unwrap();
+            let k_u = kurtosis(&xs, true, false).unwrap();
+            assert!(
+                k_b.is_finite() && (k_b - (-1.3)).abs() < 1e-14,
+                "scale={scale:e}, k_b={k_b}"
+            );
+            assert!(
+                k_u.is_finite() && (k_u - (-1.2)).abs() < 1e-14,
+                "scale={scale:e}, k_u={k_u}"
+            );
+
+            let s_b = skewness(&ys, true).unwrap();
+            let s_u = skewness(&ys, false).unwrap();
+            assert!(
+                s_b.is_finite() && (s_b - ref_skew_biased).abs() < 1e-14,
+                "scale={scale:e}, s_b={s_b}"
+            );
+            assert!(
+                s_u.is_finite() && (s_u - ref_skew_unbiased).abs() < 1e-14,
+                "scale={scale:e}, s_u={s_u}"
+            );
+
+            let sd = std_dev(&xs, 1).unwrap();
+            let expected_sd = exact_sd_base * scale;
+            assert!(
+                sd.is_finite() && ((sd - expected_sd) / expected_sd).abs() < 1e-14,
+                "scale={scale:e}, sd={sd:e}, expected={expected_sd:e}"
+            );
+        }
+
+        // Shift invariance under +1e13 offset and exact zero-variance constant plateau [0.1; 100].
+        let shifted: Vec<f64> = base.iter().map(|v| v + 1e13).collect();
+        let shifted_asym: Vec<f64> = asym.iter().map(|v| v + 1e13).collect();
+        assert!((kurtosis(&shifted, true, true).unwrap() - (-1.3)).abs() < 1e-14);
+        assert!((kurtosis(&shifted, true, false).unwrap() - (-1.2)).abs() < 1e-14);
+        assert!((skewness(&shifted_asym, true).unwrap() - ref_skew_biased).abs() < 1e-14);
+        assert!((std_dev(&shifted, 1).unwrap() - exact_sd_base).abs() < 1e-14);
+
+        let plateau = [0.1_f64; 100];
+        assert_eq!(std_dev(&plateau, 1).unwrap(), 0.0);
+        assert!(matches!(
+            skewness(&plateau, true),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            kurtosis(&plateau, true, true),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        // Near-f64::MAX opposite-sign values must not overflow v - mu or return Ok(NaN) / Ok(0.0).
+        let extreme = [-1.5e308_f64, 1.5e308, 1.5e308, 1.5e308];
+        assert!(skewness(&extreme, true).unwrap().is_finite());
+        assert!(kurtosis(&extreme, true, true).unwrap().is_finite());
+        assert!(std_dev(&extreme, 1).unwrap().is_finite());
+
+        // True variance overflow must return Err(NumericalInstability), NEVER silent Ok(0.0) or Ok(+Inf).
+        let huge_var = [1e200_f64, 2e200, 3e200, 4e200, 5e200];
+        assert!(matches!(
+            variance(&huge_var, 1),
+            Err(SoError::NumericalInstability(_))
+        ));
+        assert!(matches!(
+            describe(&huge_var),
+            Err(SoError::NumericalInstability(_))
+        ));
+
+        // True sample std_dev overflow: sqrt(2) * 1.5e308 > f64::MAX -> Err(NumericalInstability),
+        // while population std_dev (ddof = 0) equals 1.5e308 exactly (finite).
+        let pair_max = [-1.5e308_f64, 1.5e308];
+        assert!(matches!(
+            std_dev(&pair_max, 1),
+            Err(SoError::NumericalInstability(_))
+        ));
+        assert_eq!(std_dev(&pair_max, 0).unwrap(), 1.5e308);
+
+        // Overflow-safe quantile interpolation on opposite-sign and same-sign near-f64::MAX arrays.
+        assert_eq!(quantile(&pair_max, 0.5, QuantileMethod::R7).unwrap(), 0.0);
+        assert_eq!(
+            quantile(&[1.5e308, 1.5e308], 0.5, QuantileMethod::R2).unwrap(),
+            1.5e308
+        );
+        let five_max = [-1.5e308_f64, -1.5e308, 0.5e308, 1.5e308, 1.5e308];
+        assert_eq!(
+            quantile(&five_max, 0.25, QuantileMethod::R7).unwrap(),
+            -1.5e308
+        );
+        // MAD pre-scales before |v - med|: finite when scaled MAD <= f64::MAX, Err when > f64::MAX.
+        let mad_five = mad(&five_max, true).unwrap();
+        let expected_mad = 1.0e308 / norm_ppf(0.75);
+        assert!(
+            mad_five.is_finite() && ((mad_five - expected_mad) / expected_mad).abs() < 1e-14,
+            "mad_five={mad_five:e}, expected={expected_mad:e}"
+        );
+        let mad_overflow = [-1.5e308_f64, -1.5e308, 0.0, 1.5e308, 1.5e308];
+        assert!(matches!(
+            mad(&mad_overflow, true),
+            Err(SoError::NumericalInstability(_))
+        ));
+        assert!(matches!(
+            iqr(&five_max, QuantileMethod::R7),
+            Err(SoError::NumericalInstability(_))
+        ));
+        assert!(matches!(
+            describe(&five_max),
+            Err(SoError::NumericalInstability(_))
+        ));
+
+        // Tiny and subnormal describe() must preserve non-zero std, skewness, and kurtosis
+        // even when raw variance underflows to 0.0.
+        for tiny_arr in [
+            [1e-200_f64, 2e-200, 3e-200, 4e-200, 5e-200],
+            [5e-324_f64, 1e-323, 1.5e-323, 2.5e-323, 4e-323],
+        ] {
+            let summary = describe(&tiny_arr).unwrap();
+            assert!(summary.std > 0.0 && summary.std.is_finite());
+            assert!(summary.skewness.is_some_and(f64::is_finite));
+            assert!(summary.kurtosis.is_some_and(f64::is_finite));
+        }
     }
 }

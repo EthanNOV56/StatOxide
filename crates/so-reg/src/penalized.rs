@@ -9,12 +9,14 @@ use so_core::{
     ConfInt, SoError, SoResult, SoRng, SummaryTable, validate_non_negative, validate_positive,
     validate_probability,
 };
-use so_linalg::{Mat, MatRef, SvdSolver, gram_xtx, validate_finite_mat};
+use so_linalg::{
+    Mat, MatRef, SvdSolver, accurate_mean_and_residuals, gram_xtx, two_sum, validate_finite_mat,
+};
 use so_optim::{
     CoordinateDescentConfig, ElasticNetPathResult, ElasticNetResult, compute_lambda_max,
     solve_elastic_net_cd, solve_elastic_net_path,
 };
-use so_special::{expit, softplus};
+use so_special::{NeumaierSum, expit, softplus};
 
 use crate::utils::{
     CoefTableInput, build_summary_table, mat_mul, mat_mul_t, mat_vec_mul, normal_inference,
@@ -100,8 +102,10 @@ pub struct RidgeCvFit {
 struct RidgeSvdCache {
     svd: SvdSolver,
     u_t_yc: Vec<f64>,
-    x_mean: Vec<f64>,
-    y_mean: f64,
+    x_mean_hi: Vec<f64>,
+    x_mean_lo: Vec<f64>,
+    y_mean_hi: f64,
+    y_mean_lo: f64,
     y_c: Vec<f64>,
     fit_intercept: bool,
 }
@@ -109,22 +113,40 @@ struct RidgeSvdCache {
 impl RidgeSvdCache {
     fn build(x: MatRef<'_, f64>, y: &[f64], fit_intercept: bool) -> SoResult<Self> {
         let (n, p) = validate_xy("RidgeModel", x, y)?;
-        let nf = n as f64;
-        let (x_mean, y_mean, x_work, y_c) = if fit_intercept {
-            let ym = y.iter().sum::<f64>() / nf;
-            let mut xm = vec![0.0_f64; p];
-            for (j, slot) in xm.iter_mut().enumerate() {
-                let mut sum = 0.0_f64;
-                for i in 0..n {
-                    sum += x[(i, j)];
+        let (x_mean_hi, x_mean_lo, y_mean_hi, y_mean_lo, x_work, y_c) = if fit_intercept {
+            let y_parts = accurate_mean_and_residuals(y)?;
+            let mut xm_hi = vec![0.0_f64; p];
+            let mut xm_lo = vec![0.0_f64; p];
+            let mut xc = Mat::<f64>::zeros(n, p);
+            let mut col_buf = vec![0.0_f64; n];
+            for j in 0..p {
+                for (i, slot) in col_buf.iter_mut().enumerate() {
+                    *slot = x[(i, j)];
                 }
-                *slot = sum / nf;
+                let col_parts = accurate_mean_and_residuals(&col_buf)?;
+                xm_hi[j] = col_parts.mean;
+                xm_lo[j] = col_parts.mean_lo;
+                for (i, &r) in col_parts.residuals.iter().enumerate() {
+                    xc[(i, j)] = r;
+                }
             }
-            let xc = Mat::from_fn(n, p, |i, j| x[(i, j)] - xm[j]);
-            let yc: Vec<f64> = y.iter().map(|&yi| yi - ym).collect();
-            (xm, ym, xc, yc)
+            (
+                xm_hi,
+                xm_lo,
+                y_parts.mean,
+                y_parts.mean_lo,
+                xc,
+                y_parts.residuals,
+            )
         } else {
-            (vec![0.0_f64; p], 0.0, x.to_owned(), y.to_vec())
+            (
+                vec![0.0_f64; p],
+                vec![0.0_f64; p],
+                0.0,
+                0.0,
+                x.to_owned(),
+                y.to_vec(),
+            )
         };
 
         let svd = SvdSolver::factor_thin(x_work.as_ref())?;
@@ -141,8 +163,10 @@ impl RidgeSvdCache {
         Ok(Self {
             svd,
             u_t_yc,
-            x_mean,
-            y_mean,
+            x_mean_hi,
+            x_mean_lo,
+            y_mean_hi,
+            y_mean_lo,
             y_c,
             fit_intercept,
         })
@@ -150,7 +174,7 @@ impl RidgeSvdCache {
 
     fn eval_lambda(&self, lambda: f64) -> RidgeFit {
         let n = self.y_c.len();
-        let p = self.x_mean.len();
+        let p = self.x_mean_hi.len();
         let nf = n as f64;
         let s = self.svd.singular_values();
         let u = self.svd.u();
@@ -158,20 +182,33 @@ impl RidgeSvdCache {
         let k = s.len();
 
         // Filter factors d_c = s_c^2 / (s_c^2 + lambda), coeff factors s_c / (s_c^2 + lambda).
+        // Truncate numerical-zero singular values below max(n, p) * eps * s_max for ALL
+        // lambda >= 0 so both lambda == 0 (Moore-Penrose limit) and tiny lambda > 0 are
+        // smooth and free of roundoff explosion.
+        let s_max = s.first().copied().unwrap_or(0.0);
+        let thresh = (n.max(p) as f64) * f64::EPSILON * s_max;
         let mut d_fac = Vec::with_capacity(k);
         let mut coef_proj = Vec::with_capacity(k);
         let mut df = if self.fit_intercept { 1.0 } else { 0.0 };
         for (&sc, &uty) in s.iter().zip(self.u_t_yc.iter()) {
-            let s2 = sc * sc;
-            let denom = s2 + lambda;
-            if denom > 0.0 {
-                let d = s2 / denom;
-                df += d;
-                d_fac.push(d);
-                coef_proj.push((sc / denom) * uty);
-            } else {
+            if s_max <= 0.0 || sc <= thresh {
                 d_fac.push(0.0);
                 coef_proj.push(0.0);
+            } else if lambda == 0.0 {
+                df += 1.0;
+                d_fac.push(1.0);
+                coef_proj.push(uty / sc);
+            } else {
+                let eff = sc + lambda / sc;
+                if eff.is_finite() && eff > 0.0 {
+                    let d = sc / eff;
+                    df += d;
+                    d_fac.push(d);
+                    coef_proj.push(uty / eff);
+                } else {
+                    d_fac.push(0.0);
+                    coef_proj.push(0.0);
+                }
             }
         }
 
@@ -184,13 +221,24 @@ impl RidgeSvdCache {
             *slot = acc;
         }
         let intercept = if self.fit_intercept {
-            let shift: f64 = self
-                .x_mean
+            let mut hi = self.y_mean_hi;
+            let mut lo = NeumaierSum::new();
+            lo.add(self.y_mean_lo);
+            for ((&xm_hi, &xm_lo), &b) in self
+                .x_mean_hi
                 .iter()
+                .zip(self.x_mean_lo.iter())
                 .zip(coefficients.iter())
-                .map(|(&xm, &b)| xm * b)
-                .sum();
-            self.y_mean - shift
+            {
+                let prod_hi = xm_hi * b;
+                let prod_lo = xm_hi.mul_add(b, -prod_hi);
+                let (s, e1) = two_sum(hi, -prod_hi);
+                hi = s;
+                lo.add(e1);
+                lo.add(-prod_lo);
+                lo.add(-(xm_lo * b));
+            }
+            hi + lo.sum()
         } else {
             0.0
         };
@@ -211,7 +259,7 @@ impl RidgeSvdCache {
                 hii += d_fac[c] * uic * uic;
             }
             let r = yci - fit_c;
-            fitted.push(fit_c + self.y_mean);
+            fitted.push((fit_c + self.y_mean_lo) + self.y_mean_hi);
             residuals.push(r);
             rss += r * r;
             let om_h = (1.0 - hii).max(1e-12);

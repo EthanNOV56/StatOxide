@@ -464,7 +464,21 @@ pub fn nct_cdf(x: f64, df: f64, nc: f64) -> f64 {
         return 0.0;
     }
     if nc == 0.0 {
-        let z = df / (df + x * x);
+        if x == 0.0 {
+            return 0.5;
+        }
+        let x2 = x * x;
+        if x2 <= df {
+            let u = x2 / (df + x2);
+            return if x < 0.0 {
+                0.5 * betaincc(0.5, 0.5 * df, u)
+            } else if u <= 1.5 / (0.5 * df + 2.5) {
+                0.5 + 0.5 * betainc(0.5, 0.5 * df, u)
+            } else {
+                1.0 - 0.5 * betaincc(0.5, 0.5 * df, u)
+            };
+        }
+        let z = df / (df + x2);
         let half_tail = 0.5 * betainc(0.5 * df, 0.5, z);
         return if x >= 0.0 { 1.0 - half_tail } else { half_tail };
     }
@@ -521,13 +535,28 @@ pub fn ncf_cdf(x: f64, df1: f64, df2: f64, nc: f64) -> f64 {
 
     let a = 0.5 * df1;
     let b = 0.5 * df2;
+    if nc == 0.0 {
+        let mut r = (df1 / df2) * x;
+        if r == 0.0 {
+            r = df1 * (x / df2);
+        }
+        return if !r.is_finite() {
+            let z = (df2 / x) / df1;
+            if z > 0.0 && z.is_finite() {
+                betaincc(b, a, z / (1.0 + z))
+            } else {
+                1.0
+            }
+        } else if r <= 1.0 {
+            betainc(a, b, r / (1.0 + r))
+        } else {
+            betaincc(b, a, 1.0 / (1.0 + r))
+        };
+    }
+
     let num = df1 * x;
     let y = num / (num + df2);
     let om_y = df2 / (num + df2);
-
-    if nc == 0.0 {
-        return betainc(a, b, y);
-    }
 
     let m = 0.5 * nc;
     // Saddlepoint mode k* of w_k * g_k: k^2 + (a - m*y)*k - m*y*(a + b - 1) = 0.

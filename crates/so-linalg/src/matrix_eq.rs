@@ -5,6 +5,7 @@ use faer::linalg::matmul::matmul;
 use faer::{Accum, Col, Mat, MatRef};
 use so_core::{SoError, SoResult};
 
+use crate::auto_gemm_par;
 use crate::decomp::LuSolver;
 use crate::view::{symmetrize_in_place, validate_finite_mat};
 
@@ -116,7 +117,7 @@ pub fn solve_discrete_lyapunov(a: MatRef<'_, f64>, q: MatRef<'_, f64>) -> SoResu
     validate_finite_mat("q", q)?;
 
     let q_sym = is_approximately_symmetric(q);
-    let par = faer::get_global_parallelism();
+    let par = auto_gemm_par(n, n, n);
 
     let mut a_cur = a.to_owned();
     let mut a_next = Mat::<f64>::zeros(n, n);
@@ -266,7 +267,7 @@ pub fn solve_discrete_sylvester(
     validate_finite_mat("b", b)?;
     validate_finite_mat("c", c)?;
 
-    let par = faer::get_global_parallelism();
+    let par = auto_gemm_par(m.max(n), m.max(n), m.max(n));
     let mut a_cur = a.to_owned();
     let mut b_cur = b.to_owned();
     let mut a_next = Mat::<f64>::zeros(m, m);
@@ -431,7 +432,7 @@ pub fn woodbury_update(
     validate_finite_mat("c_inv", c_inv)?;
     validate_finite_mat("v", v)?;
 
-    let par = faer::get_global_parallelism();
+    let par = auto_gemm_par(n, n, k);
 
     let mut a_inv_u = Mat::<f64>::zeros(n, k);
     matmul(a_inv_u.as_mut(), Accum::Replace, a_inv, u, 1.0, par);

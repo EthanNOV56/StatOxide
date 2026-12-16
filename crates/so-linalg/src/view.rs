@@ -2,9 +2,10 @@
 //! basic Gram / inner-product kernels backed by `faer`.
 
 use faer::linalg::matmul::matmul;
-use faer::{Accum, ColRef, Mat, MatRef};
+use faer::{Accum, ColRef, Mat, MatRef, Par};
 use so_core::{SoError, SoResult, validate_finite_slice};
 
+use crate::auto_gemm_par;
 use crate::group::ExactAccumulator;
 
 /// Validate that every entry of matrix `m` is finite (`!is_nan() && !is_infinite()`).
@@ -135,24 +136,34 @@ pub(crate) fn symmetrize_in_place(m: &mut Mat<f64>) {
     }
 }
 
-/// Compute the symmetric Gram matrix $X^\top X$ using cache-blocked SIMD GEMM.
+/// Compute the symmetric Gram matrix $X^\top X$ using cache-blocked SIMD GEMM with
+/// automatic FLOP- and outer-Rayon-aware parallelism dispatch.
 ///
 /// The returned matrix is explicitly symmetrized so upper and lower triangles are
 /// bitwise identical.
 #[must_use]
 pub fn gram_xtx(x: MatRef<'_, f64>) -> Mat<f64> {
+    gram_xtx_with_par(x, auto_gemm_par(x.ncols(), x.ncols(), x.nrows()))
+}
+
+/// Compute the symmetric Gram matrix $X^\top X$ using an explicit parallelism policy `par`.
+///
+/// The returned matrix is explicitly symmetrized so upper and lower triangles are
+/// bitwise identical.
+#[must_use]
+pub fn gram_xtx_with_par(x: MatRef<'_, f64>, par: Par) -> Mat<f64> {
     let p = x.ncols();
     let mut out = Mat::<f64>::zeros(p, p);
     if p == 0 || x.nrows() == 0 {
         return out;
     }
-    let par = faer::get_global_parallelism();
     matmul(out.as_mut(), Accum::Replace, x.transpose(), x, 1.0, par);
     symmetrize_in_place(&mut out);
     out
 }
 
-/// Compute the symmetric weighted Gram matrix $X^\top \operatorname{diag}(w) X$.
+/// Compute the symmetric weighted Gram matrix $X^\top \operatorname{diag}(w) X$ with
+/// automatic FLOP- and outer-Rayon-aware parallelism dispatch.
 ///
 /// Supports arbitrary finite weights (including zero or signed weights without
 /// taking square roots) while preserving bitwise symmetry of the result.
@@ -162,6 +173,17 @@ pub fn gram_xtx(x: MatRef<'_, f64>) -> Mat<f64> {
 /// Returns [`SoError::DimensionMismatch`] if `w.len() != x.nrows()`, or
 /// [`SoError::NonFiniteInput`] if `x` or `w` contains non-finite values.
 pub fn gram_xtwx(x: MatRef<'_, f64>, w: &[f64]) -> SoResult<Mat<f64>> {
+    gram_xtwx_with_par(x, w, auto_gemm_par(x.ncols(), x.ncols(), x.nrows()))
+}
+
+/// Compute the symmetric weighted Gram matrix $X^\top \operatorname{diag}(w) X$ using an
+/// explicit parallelism policy `par`.
+///
+/// # Errors
+///
+/// Returns [`SoError::DimensionMismatch`] if `w.len() != x.nrows()`, or
+/// [`SoError::NonFiniteInput`] if `x` or `w` contains non-finite values.
+pub fn gram_xtwx_with_par(x: MatRef<'_, f64>, w: &[f64], par: Par) -> SoResult<Mat<f64>> {
     let n = x.nrows();
     let p = x.ncols();
     if w.len() != n {
@@ -185,7 +207,6 @@ pub fn gram_xtwx(x: MatRef<'_, f64>, w: &[f64]) -> SoResult<Mat<f64>> {
             wx[(i, j)] = wi * x[(i, j)];
         }
     }
-    let par = faer::get_global_parallelism();
     matmul(
         out.as_mut(),
         Accum::Replace,

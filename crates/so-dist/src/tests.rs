@@ -1605,3 +1605,118 @@ fn parameter_validation_returns_typed_errors() {
         Err(SoError::SingularMatrix(_))
     ));
 }
+
+#[test]
+fn student_t_fisher_f_and_beta_prime_extreme_tail_regressions() {
+    // StudentT large-df oracle table (scipy.stats.t.cdf) across |t| = sqrt(3) and tiny |t|.
+    let t_cases: &[(f64, f64, f64)] = &[
+        (1e6, -1e-4, 4.999_601_057_819_999e-1),
+        (1e8, -1e-4, 4.999_601_057_721_261e-1),
+        (1e9, -1e-4, 4.999_601_057_720_363e-1),
+        (1e8, 1.70, 9.554_345_356_865_907e-1),
+        (1e8, 1.75, 9.599_408_416_027_384e-1),
+        (1e9, -2.25, 1.222_447_276_328_188e-2),
+    ];
+    for &(df, t, expected) in t_cases {
+        let dist = StudentT::new(df).unwrap();
+        assert_close(dist.cdf(t), expected, 2e-15, "StudentT::cdf large df");
+        assert_close(dist.sf(-t), expected, 2e-15, "StudentT::sf symmetry");
+    }
+
+    // Extreme df up to 1e100 matches Standard Normal to machine precision.
+    let std_norm = Normal::standard();
+    for &df in &[1e12_f64, 1e15, 1e18, 1e100] {
+        let dist = StudentT::new(df).unwrap();
+        assert_eq!(dist.cdf(0.0), 0.5);
+        assert_eq!(dist.sf(0.0), 0.5);
+        for &t in &[-12.0_f64, -2.25, -1.75, -1e-4, 1e-4, 1.75, 2.25, 12.0] {
+            let tol = if df >= 1e15 { 5e-15 } else { 1e-11 };
+            assert_close(
+                dist.cdf(t),
+                std_norm.cdf(t),
+                tol,
+                "StudentT::cdf extreme df normal limit",
+            );
+            assert_close(
+                dist.sf(t),
+                std_norm.sf(t),
+                tol,
+                "StudentT::sf extreme df normal limit",
+            );
+        }
+    }
+
+    // FisherF upper-tail twin: for df1 = 2, exact sf(x) = (1 + (2/df2) * x)^(-df2/2).
+    let f_exact = FisherF::new(2.0, 5.0).unwrap();
+    for &x in &[1.0_f64, 1e4, 1e12, 1e40] {
+        let exact_sf = (1.0 + (2.0 / 5.0) * x).powf(-2.5);
+        let got_sf = f_exact.sf(x);
+        assert!(
+            ((got_sf - exact_sf) / exact_sf).abs() < 1e-13,
+            "FisherF::sf(2, 5) at x={x:e}: got={got_sf:e}, exact={exact_sf:e}"
+        );
+        assert_close(f_exact.cdf(x), 1.0 - exact_sf, 1e-14, "FisherF::cdf");
+    }
+    // Overflow guard when df1 * x > f64::MAX.
+    let f_huge = FisherF::new(1000.0, 10.0).unwrap();
+    assert_eq!(f_huge.cdf(1e305), 1.0);
+    assert!(f_huge.sf(1e305).is_finite() && f_huge.sf(1e305) >= 0.0);
+
+    // BetaPrime upper-tail twin: for alpha = 1, exact sf(x) = (1 + x)^(-beta).
+    let bp = BetaPrime::new(1.0, 3.5).unwrap();
+    for &x in &[0.5_f64, 1.0, 1e6, 1e15, 1e40] {
+        let exact_sf = (1.0 + x).powf(-3.5);
+        let got_sf = bp.sf(x);
+        assert!(
+            ((got_sf - exact_sf) / exact_sf).abs() < 1e-13,
+            "BetaPrime::sf(1, 3.5) at x={x:e}: got={got_sf:e}, exact={exact_sf:e}"
+        );
+        assert_close(bp.cdf(x), 1.0 - exact_sf, 1e-14, "BetaPrime::cdf");
+    }
+    assert_eq!(bp.cdf(1e305), 1.0);
+    assert!(bp.sf(1e305).is_finite() && bp.sf(1e305) >= 0.0);
+
+    // Extreme-parameter symmetric midpoint parity (Temme regime, zero CF stall or NaN).
+    let f_sym = FisherF::new(1e100, 1e100).unwrap();
+    assert_eq!(f_sym.cdf(1.0), 0.5);
+    assert_eq!(f_sym.sf(1.0), 0.5);
+
+    let bp_sym = BetaPrime::new(1e100, 1e100).unwrap();
+    assert_eq!(bp_sym.cdf(1.0), 0.5);
+    assert_eq!(bp_sym.sf(1.0), 0.5);
+
+    // Ultra-small df StudentT must not suffer m = 1 0/0 -> NaN in contracted Beta CF.
+    let nu_tiny = 1e-17_f64;
+    let t_tiny = StudentT::new(nu_tiny).unwrap();
+    for &x in &[-100.0_f64, -1e100] {
+        let got = t_tiny.cdf(x);
+        // Leading exact asymptote for small nu: 0.5 * (nu / (nu + x^2))^(nu/2).
+        let asym = 0.5 * (nu_tiny / (nu_tiny + x * x)).powf(0.5 * nu_tiny);
+        assert!(
+            got.is_finite() && got < 0.5 && (got - asym).abs() < 1e-14,
+            "StudentT(1e-17).cdf({x:e}): got={got:.17e}, asym={asym:.17e}"
+        );
+    }
+
+    // Asymmetric ultra-small denominator df in FisherF and shape beta in BetaPrime:
+    // zero log-CF cancellation floor across I_0.8(2, 1e-25) and I_{16/17}(2, 1e-25).
+    let exact_u08 = 8.094_379_124_341_005e-26_f64;
+    let exact_u16_17 = 1.892_036_873_467_980_7e-25_f64;
+    let f_asym = FisherF::new(4.0, 2e-25).unwrap();
+    let got_f_u08 = f_asym.cdf(2e-25);
+    assert!(
+        ((got_f_u08 - exact_u08) / exact_u08).abs() < 1e-14,
+        "FisherF(4, 2e-25).cdf(2e-25)={got_f_u08:.17e} vs {exact_u08:.17e}"
+    );
+    let got_f_u16_17 = f_asym.cdf(8e-25);
+    assert!(
+        ((got_f_u16_17 - exact_u16_17) / exact_u16_17).abs() < 1e-14,
+        "FisherF(4, 2e-25).cdf(8e-25)={got_f_u16_17:.17e} vs {exact_u16_17:.17e}"
+    );
+    let bp_asym = BetaPrime::new(2.0, 1e-25).unwrap();
+    let got_bp_asym = bp_asym.cdf(4.0);
+    assert!(
+        ((got_bp_asym - exact_u08) / exact_u08).abs() < 1e-14,
+        "BetaPrime(2, 1e-25).cdf(4)={got_bp_asym:.17e} vs {exact_u08:.17e}"
+    );
+}

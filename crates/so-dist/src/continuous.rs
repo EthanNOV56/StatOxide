@@ -423,14 +423,26 @@ fn standard_student_t_cdf(df: f64, t: f64) -> f64 {
     if t == f64::INFINITY {
         return 1.0;
     }
+    if t == 0.0 {
+        return 0.5;
+    }
     let t2 = t * t;
-    let z = df / (df + t2);
-    if t < 0.0 {
-        0.5 * betainc(0.5 * df, 0.5, z)
-    } else if t2 < df {
-        0.5 + 0.5 * betainc(0.5, 0.5 * df, t2 / (df + t2))
+    if t2 <= df {
+        let u = t2 / (df + t2);
+        if t < 0.0 {
+            0.5 * betaincc(0.5, 0.5 * df, u)
+        } else if u <= 1.5 / (0.5 * df + 2.5) {
+            0.5 + 0.5 * betainc(0.5, 0.5 * df, u)
+        } else {
+            1.0 - 0.5 * betaincc(0.5, 0.5 * df, u)
+        }
     } else {
-        1.0 - 0.5 * betainc(0.5 * df, 0.5, z)
+        let z = df / (df + t2);
+        if t < 0.0 {
+            0.5 * betainc(0.5 * df, 0.5, z)
+        } else {
+            1.0 - 0.5 * betainc(0.5 * df, 0.5, z)
+        }
     }
 }
 
@@ -3089,8 +3101,24 @@ impl ContinuousDist for FisherF {
         if x.is_infinite() {
             return 1.0;
         }
-        let y = (self.df1 * x) / (self.df1 * x + self.df2);
-        betainc(0.5 * self.df1, 0.5 * self.df2, y)
+        let a = 0.5 * self.df1;
+        let b = 0.5 * self.df2;
+        let mut r = (self.df1 / self.df2) * x;
+        if r == 0.0 {
+            r = self.df1 * (x / self.df2);
+        }
+        if !r.is_finite() {
+            let z = (self.df2 / x) / self.df1;
+            if z > 0.0 && z.is_finite() {
+                betaincc(b, a, z / (1.0 + z))
+            } else {
+                1.0
+            }
+        } else if r <= 1.0 {
+            betainc(a, b, r / (1.0 + r))
+        } else {
+            betaincc(b, a, 1.0 / (1.0 + r))
+        }
     }
 
     fn sf(&self, x: f64) -> f64 {
@@ -3103,8 +3131,24 @@ impl ContinuousDist for FisherF {
         if x.is_infinite() {
             return 0.0;
         }
-        let y = (self.df1 * x) / (self.df1 * x + self.df2);
-        betaincc(0.5 * self.df1, 0.5 * self.df2, y)
+        let a = 0.5 * self.df1;
+        let b = 0.5 * self.df2;
+        let mut r = (self.df1 / self.df2) * x;
+        if r == 0.0 {
+            r = self.df1 * (x / self.df2);
+        }
+        if !r.is_finite() {
+            let z = (self.df2 / x) / self.df1;
+            if z > 0.0 && z.is_finite() {
+                betainc(b, a, z / (1.0 + z))
+            } else {
+                0.0
+            }
+        } else if r <= 1.0 {
+            betaincc(a, b, r / (1.0 + r))
+        } else {
+            betainc(b, a, 1.0 / (1.0 + r))
+        }
     }
 
     fn ppf(&self, p: f64) -> f64 {
@@ -3760,7 +3804,11 @@ impl ContinuousDist for BetaPrime {
         if x.is_infinite() {
             return 1.0;
         }
-        betainc(self.alpha, self.beta, x / (1.0 + x))
+        if x <= 1.0 {
+            betainc(self.alpha, self.beta, x / (1.0 + x))
+        } else {
+            betaincc(self.beta, self.alpha, 1.0 / (1.0 + x))
+        }
     }
 
     fn sf(&self, x: f64) -> f64 {
@@ -3773,7 +3821,11 @@ impl ContinuousDist for BetaPrime {
         if x.is_infinite() {
             return 0.0;
         }
-        betaincc(self.alpha, self.beta, x / (1.0 + x))
+        if x <= 1.0 {
+            betaincc(self.alpha, self.beta, x / (1.0 + x))
+        } else {
+            betainc(self.beta, self.alpha, 1.0 / (1.0 + x))
+        }
     }
 
     fn ppf(&self, p: f64) -> f64 {

@@ -60,7 +60,7 @@ rayon = "1.12"
 
 # Kernel numerical primitives (isolated per tools/policy.toml)
 libm = "0.2"
-faer = { version = "0.23", default-features = false, features = ["std", "rayon", "sparse-linalg"] }
+faer = { version = "0.23", default-features = false, features = ["std", "sparse-linalg"] }
 
 # Python bindings (maturin enables `pyo3/extension-module` via `so-py/extension-module`)
 pyo3 = { version = "0.28.3", features = ["abi3-py311"] }

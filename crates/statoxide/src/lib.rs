@@ -159,7 +159,8 @@ pub mod prelude {
     #[cfg(feature = "linalg")]
     pub use so_linalg::{
         CholeskySolver, Col, ColPivQrSolver, ColRef, HdfeDemeanOutput, HdfeResult, HdfeSpec,
-        LuSolver, Mat, MatRef, SparseCsc, SvdSolver, SymEigSolver,
+        LuSolver, Mat, MatRef, Par, SparseCsc, SvdSolver, SymEigSolver, get_global_parallelism,
+        set_global_parallelism,
     };
 
     #[cfg(feature = "autodiff")]
