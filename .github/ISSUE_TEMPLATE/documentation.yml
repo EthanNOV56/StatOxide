@@ -1,0 +1,20 @@
+name: "📖 Documentation improvement"
+description: Suggest a fix, clarification, or addition to the documentation.
+labels: ["documentation"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Describe the documentation issue, missing specification, or suggested improvement.
+    validations:
+      required: true
+
+  - type: input
+    id: link
+    attributes:
+      label: Link
+      description: Optional URL to the relevant documentation page or source file.
+      placeholder: "https://statoxide.ethannov56.dev/..."
+    validations:
+      required: false

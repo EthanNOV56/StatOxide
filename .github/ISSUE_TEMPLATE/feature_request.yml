@@ -1,0 +1,11 @@
+name: "✨ Feature request"
+description: Suggest an enhancement or new feature for StatOxide.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Describe the feature or enhancement you would like to see, its statistical or engineering motivation, and a brief usage example if helpful. If you are an external Rust, Python, or R downstream host needing a formal mathematical or API contract, please use the "Downstream Integration / Contract Request" form instead.
+    validations:
+      required: true

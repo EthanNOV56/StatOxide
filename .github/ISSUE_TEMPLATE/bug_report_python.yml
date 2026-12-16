@@ -1,0 +1,63 @@
+name: "🐞 Bug report - Python"
+description: Report a bug in the Python bindings (statoxide).
+labels: ["bug", "needs triage", "python"]
+body:
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I have checked that this issue has not already been reported.
+          required: true
+        - label: I have confirmed this bug exists on the latest version of statoxide from PyPI.
+          required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproducible example
+      description: Please provide a minimal, self-contained Python example using synthetic data (no private datasets or local file paths).
+      value: |
+        ```python
+        import statoxide as so
+
+        # Paste your minimal reproducible example here
+        ```
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Issue description
+      description: Describe the bug, error message, or unexpected behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: Describe what you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: versions
+    attributes:
+      label: Installed versions
+      description: Paste your environment details (statoxide.__version__, Python, NumPy, SciPy, and OS).
+      value: |
+        <details>
+
+        ```
+        statoxide:
+        python:
+        numpy:
+        scipy:
+        os:
+        ```
+
+        </details>
+    validations:
+      required: true

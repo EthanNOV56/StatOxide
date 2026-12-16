@@ -1,11 +1,11 @@
 blank_issues_enabled: true
 contact_links:
-  - name: Documentation Site
+  - name: "📚 Documentation Site"
     url: https://statoxide.ethannov56.dev
     about: Browse guides, API references, and statistical specifications for StatOxide.
-  - name: Verification Corpus
+  - name: "🧪 Verification Corpus"
     url: https://statoxide.ethannov56.dev/docs/verification/
     about: Inspect cross-language verification cases, reference oracles, and tested numerical contracts.
-  - name: Companion R Package
+  - name: "📦 Companion R Package"
     url: https://github.com/EthanNOV56/r-statoxide/issues
     about: Report R-specific packaging, savvy/nanoarrow binding, or R-universe issues in r-statoxide.
