@@ -8,7 +8,7 @@ use so_core::{
     SoError, SoResult, validate_finite_slice, validate_non_negative, validate_positive,
     validate_probability,
 };
-use so_linalg::{MatRef, validate_finite_mat};
+use so_linalg::{Mat, MatRef, Par, SymEigSolver, validate_finite_mat};
 
 use crate::traits::{
     DiffObjective, OptimConfig, OptimResult, OptimStatus, inf_norm, validate_x0, vec_dot,
@@ -685,6 +685,882 @@ pub fn solve_elastic_net_path(
         iterations,
         converged,
     })
+}
+
+// ============================================================================
+// Gram-Matrix Sufficient-Statistic ElasticNet Solvers (O(p^2) Walk-Forward / CV)
+// ============================================================================
+
+/// Sufficient statistics $(X^\top X, X^\top y, n)$ (centered or uncentered) for $O(p^2)$
+/// Gram-matrix Ridge and ElasticNet fitting without materializing the $n \times p$ design matrix.
+///
+/// When `x_mean` and `y_mean` are both `Some`, `xtx` and `xty` are interpreted as centered
+/// sufficient statistics ($G_c = X_c^\top X_c$, $c_c = X_c^\top y_c$) and the unpenalized
+/// intercept is recovered via $\hat{\beta}_0 = \bar{y} - \bar{x}^\top \hat{\beta}$.
+#[derive(Debug, Clone, Copy)]
+pub struct GramSufficientStats<'a> {
+    /// Symmetric $p \times p$ effective Gram matrix ($G_c = X_c^\top X_c$ when centered, else $X^\top X$).
+    pub xtx: MatRef<'a, f64>,
+    /// Length-$p$ effective cross-product vector ($c_c = X_c^\top y_c$ when centered, else $X^\top y$).
+    pub xty: &'a [f64],
+    /// Effective observation count $n \ge 1$.
+    pub n: usize,
+    /// Optional feature means $\bar{x} \in \mathbb{R}^p$ paired with `y_mean` for intercept recovery.
+    pub x_mean: Option<&'a [f64]>,
+    /// Optional response mean $\bar{y}$ paired with `x_mean`.
+    pub y_mean: Option<f64>,
+}
+
+/// Validated, symmetrized, PSD-stabilized Gram matrix and its eigendecomposition produced by
+/// [`GramSufficientStats::validate_psd`].
+#[derive(Debug, Clone)]
+pub struct ValidatedGram {
+    /// Positive-semidefinite stabilized $p \times p$ Gram matrix $\bar{G}_{\text{PSD}}$.
+    pub g_psd: Mat<f64>,
+    /// Non-negative eigenvalues of $\bar{G}_{\text{PSD}}$ in ascending order.
+    pub eigenvalues: Vec<f64>,
+    /// Orthogonal eigenvector matrix $U$ ($p \times p$) such that $\bar{G}_{\text{PSD}} = U \operatorname{diag}(d) U^\top$.
+    pub eigenvectors: Mat<f64>,
+}
+
+/// Center uncentered sufficient statistics $(X^\top X, X^\top y, \sum x_i, \sum y_i, n)$ into
+/// centered `(G_c, c_c, x_mean, y_mean)` in $O(p^2)$ time for walk-forward / purged-CV updates.
+///
+/// Computes $\bar{x} = s_x / n$, $\bar{y} = s_y / n$,
+/// $G_{c, ij} = \frac{1}{2}(G_{ij} + G_{ji}) - s_{x, i} \bar{x}_j$, and
+/// $c_{c, j} = c_j - s_{x, j} \bar{y}$.
+///
+/// # Errors
+///
+/// Returns [`SoError::InsufficientObservations`] if `n == 0`, [`SoError::InvalidInput`] if
+/// dimensions are empty or `xtx_uncentered` is asymmetric, [`SoError::DimensionMismatch`] on
+/// shape mismatch, or [`SoError::NonFiniteInput`] / [`SoError::NumericalInstability`] on
+/// non-finite values.
+#[allow(
+    clippy::type_complexity,
+    reason = "Explicit 4-tuple (G_c, c_c, x_mean, y_mean) return avoids an extra wrapper type"
+)]
+pub fn center_gram_sufficient_stats(
+    xtx_uncentered: MatRef<'_, f64>,
+    xty_uncentered: &[f64],
+    sum_x: &[f64],
+    sum_y: f64,
+    n: usize,
+) -> SoResult<(Mat<f64>, Vec<f64>, Vec<f64>, f64)> {
+    if n == 0 {
+        return Err(SoError::InsufficientObservations {
+            context: "center_gram_sufficient_stats".to_owned(),
+            required: 1,
+            actual: 0,
+        });
+    }
+    let p = xtx_uncentered.nrows();
+    if p == 0 {
+        return Err(SoError::InvalidInput(
+            "center_gram_sufficient_stats: Gram matrix must be non-empty".to_owned(),
+        ));
+    }
+    if xtx_uncentered.ncols() != p {
+        return Err(SoError::DimensionMismatch {
+            context: "center_gram_sufficient_stats xtx_uncentered".to_owned(),
+            expected: p,
+            actual: xtx_uncentered.ncols(),
+        });
+    }
+    if xty_uncentered.len() != p {
+        return Err(SoError::DimensionMismatch {
+            context: "center_gram_sufficient_stats xty_uncentered".to_owned(),
+            expected: p,
+            actual: xty_uncentered.len(),
+        });
+    }
+    if sum_x.len() != p {
+        return Err(SoError::DimensionMismatch {
+            context: "center_gram_sufficient_stats sum_x".to_owned(),
+            expected: p,
+            actual: sum_x.len(),
+        });
+    }
+    validate_finite_mat("xtx_uncentered", xtx_uncentered)?;
+    validate_finite_slice("xty_uncentered", xty_uncentered)?;
+    validate_finite_slice("sum_x", sum_x)?;
+    if !sum_y.is_finite() {
+        return Err(SoError::NonFiniteInput {
+            name: "sum_y".to_owned(),
+            index: 0,
+        });
+    }
+
+    let nf = n as f64;
+    let x_mean: Vec<f64> = sum_x.iter().map(|&sx| sx / nf).collect();
+    let y_mean = sum_y / nf;
+    if !y_mean.is_finite() || x_mean.iter().any(|v| !v.is_finite()) {
+        return Err(SoError::NumericalInstability(
+            "center_gram_sufficient_stats: non-finite mean".to_owned(),
+        ));
+    }
+
+    let mut g_max = 0.0_f64;
+    for i in 0..p {
+        for j in 0..p {
+            g_max = g_max.max(xtx_uncentered[(i, j)].abs());
+        }
+    }
+    let asym_tol = 1e-8 * g_max;
+    let mut g_c = Mat::<f64>::zeros(p, p);
+    for i in 0..p {
+        g_c[(i, i)] = xtx_uncentered[(i, i)] - sum_x[i] * x_mean[i];
+        for j in (i + 1)..p {
+            let gij = xtx_uncentered[(i, j)];
+            let gji = xtx_uncentered[(j, i)];
+            if (gij - gji).abs() > asym_tol {
+                return Err(SoError::InvalidInput(format!(
+                    "center_gram_sufficient_stats: xtx_uncentered is not symmetric at ({i}, {j}) (diff={:.3e})",
+                    (gij - gji).abs()
+                )));
+            }
+            let centered = 0.5 * (gij + gji) - sum_x[i] * x_mean[j];
+            g_c[(i, j)] = centered;
+            g_c[(j, i)] = centered;
+        }
+    }
+    let c_c: Vec<f64> = xty_uncentered
+        .iter()
+        .zip(sum_x.iter())
+        .map(|(&xy, &sx)| xy - sx * y_mean)
+        .collect();
+
+    if !g_c.as_ref().is_all_finite() || c_c.iter().any(|v| !v.is_finite()) {
+        return Err(SoError::NumericalInstability(
+            "center_gram_sufficient_stats: centered sufficient statistics overflowed".to_owned(),
+        ));
+    }
+    Ok((g_c, c_c, x_mean, y_mean))
+}
+
+#[inline]
+fn exact_pow2_scale_optim(v: f64) -> f64 {
+    debug_assert!(v.is_finite() && v > 0.0);
+    if v >= f64::MIN_POSITIVE {
+        f64::from_bits(v.to_bits() & 0x7ff0_0000_0000_0000)
+    } else {
+        let bits = v.to_bits();
+        let highest_bit = 63 - bits.leading_zeros();
+        f64::from_bits(1_u64 << highest_bit)
+    }
+}
+
+impl GramSufficientStats<'_> {
+    /// Validate dimensions, finiteness, symmetry, diagonal/Cauchy–Schwarz PSD bounds, and
+    /// spectral definiteness of `self.xtx`.
+    ///
+    /// - Hard-rejects true indefiniteness ($\lambda_{\min} < -10^{-8} \lambda_{\max}$, negative
+    ///   diagonals, or Cauchy–Schwarz violations) with [`SoError::NumericalInstability`].
+    /// - Projects benign floating-point subtraction jitter in $[-10^{-8} \lambda_{\max}, 0)$
+    ///   onto the PSD cone via [`SymEigSolver::nearest_psd`] so downstream quadratic problems
+    ///   remain convex and bounded below.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InsufficientObservations`], [`SoError::DimensionMismatch`],
+    /// [`SoError::NonFiniteInput`], [`SoError::InvalidInput`], or [`SoError::NumericalInstability`].
+    pub fn validate_psd(&self) -> SoResult<ValidatedGram> {
+        if self.n == 0 {
+            return Err(SoError::InsufficientObservations {
+                context: "GramSufficientStats::n".to_owned(),
+                required: 1,
+                actual: 0,
+            });
+        }
+        let p = self.xtx.nrows();
+        if p == 0 {
+            return Err(SoError::InvalidInput(
+                "GramSufficientStats: Gram matrix `xtx` must be non-empty".to_owned(),
+            ));
+        }
+        if self.xtx.ncols() != p {
+            return Err(SoError::DimensionMismatch {
+                context: "GramSufficientStats::xtx columns".to_owned(),
+                expected: p,
+                actual: self.xtx.ncols(),
+            });
+        }
+        if self.xty.len() != p {
+            return Err(SoError::DimensionMismatch {
+                context: "GramSufficientStats::xty".to_owned(),
+                expected: p,
+                actual: self.xty.len(),
+            });
+        }
+        validate_finite_mat("xtx", self.xtx)?;
+        validate_finite_slice("xty", self.xty)?;
+
+        match (self.x_mean, self.y_mean) {
+            (Some(xm), Some(ym)) => {
+                if xm.len() != p {
+                    return Err(SoError::DimensionMismatch {
+                        context: "GramSufficientStats::x_mean".to_owned(),
+                        expected: p,
+                        actual: xm.len(),
+                    });
+                }
+                validate_finite_slice("x_mean", xm)?;
+                if !ym.is_finite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: "y_mean".to_owned(),
+                        index: 0,
+                    });
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(SoError::InvalidInput(
+                    "GramSufficientStats: `x_mean` and `y_mean` must either both be Some or both be None"
+                        .to_owned(),
+                ));
+            }
+        }
+
+        // Asymmetry guard + symmetrization.
+        let mut g_max = 0.0_f64;
+        for i in 0..p {
+            for j in 0..p {
+                g_max = g_max.max(self.xtx[(i, j)].abs());
+            }
+        }
+        if g_max == 0.0 {
+            return Ok(ValidatedGram {
+                g_psd: Mat::zeros(p, p),
+                eigenvalues: vec![0.0_f64; p],
+                eigenvectors: Mat::identity(p, p),
+            });
+        }
+
+        let asym_tol = 1e-8 * g_max;
+        let mut g_sym = Mat::<f64>::zeros(p, p);
+        let mut d_max = f64::NEG_INFINITY;
+        for i in 0..p {
+            let gii = self.xtx[(i, i)];
+            g_sym[(i, i)] = gii;
+            d_max = d_max.max(gii);
+            for j in (i + 1)..p {
+                let gij = self.xtx[(i, j)];
+                let gji = self.xtx[(j, i)];
+                if (gij - gji).abs() > asym_tol {
+                    return Err(SoError::InvalidInput(format!(
+                        "Gram matrix xtx is not symmetric at ({i}, {j}) (diff={:.3e} > tol={asym_tol:.3e})",
+                        (gij - gji).abs()
+                    )));
+                }
+                let avg = 0.5 * (gij + gji);
+                g_sym[(i, j)] = avg;
+                g_sym[(j, i)] = avg;
+            }
+        }
+
+        let d_ref = if d_max > 0.0 { d_max } else { g_max };
+        for i in 0..p {
+            let gii = g_sym[(i, i)];
+            if gii < -1e-10 * d_ref {
+                return Err(SoError::NumericalInstability(format!(
+                    "Gram matrix xtx has negative diagonal g[{i},{i}]={gii:.3e} (scale={d_ref:.3e})"
+                )));
+            }
+        }
+        for i in 0..p {
+            let gii = g_sym[(i, i)].max(0.0);
+            for j in (i + 1)..p {
+                let gjj = g_sym[(j, j)].max(0.0);
+                let bound = gii.sqrt() * gjj.sqrt() + 1e-8 * d_ref;
+                if g_sym[(i, j)].abs() > bound {
+                    return Err(SoError::NumericalInstability(format!(
+                        "Gram matrix xtx violates positive-semidefinite Cauchy-Schwarz inequality at ({i}, {j}): |{:.3e}| > {bound:.3e}",
+                        g_sym[(i, j)]
+                    )));
+                }
+            }
+        }
+
+        // Scale-safe sequential EVD (Par::Seq avoids thread-pool overhead for small p).
+        let scale = if !(1e-150..=1e150).contains(&g_max) {
+            exact_pow2_scale_optim(g_max)
+        } else {
+            1.0
+        };
+        let g_eig_in = if scale != 1.0 {
+            Mat::from_fn(p, p, |i, j| g_sym[(i, j)] / scale)
+        } else {
+            g_sym.clone()
+        };
+        let eig = SymEigSolver::factor_with_par(g_eig_in.as_ref(), Par::Seq)?;
+        let evals_scaled = eig.eigenvalues();
+        let lam_min_s = evals_scaled[0];
+        let lam_max_s = evals_scaled[p - 1].max(0.0);
+        let lam_ref_s = if lam_max_s > 0.0 {
+            lam_max_s
+        } else {
+            g_max / scale
+        };
+        if lam_min_s < -1e-8 * lam_ref_s {
+            return Err(SoError::NumericalInstability(format!(
+                "Gram matrix xtx is indefinite (min_eig={:.3e}, max_eig={:.3e})",
+                lam_min_s * scale,
+                lam_max_s * scale
+            )));
+        }
+
+        let eigenvalues: Vec<f64> = evals_scaled.iter().map(|&ev| ev.max(0.0) * scale).collect();
+        let eigenvectors = eig.eigenvectors().to_owned();
+        let g_psd = if lam_min_s < 0.0 {
+            let proj_s = eig.nearest_psd(0.0);
+            if scale != 1.0 {
+                Mat::from_fn(p, p, |i, j| proj_s[(i, j)] * scale)
+            } else {
+                proj_s
+            }
+        } else {
+            g_sym
+        };
+
+        Ok(ValidatedGram {
+            g_psd,
+            eigenvalues,
+            eigenvectors,
+        })
+    }
+}
+
+struct GramElasticNetProblem<'a> {
+    a_mat: Mat<f64>,
+    a_diag: Vec<f64>,
+    b_vec: Vec<f64>,
+    gamma: Vec<f64>,
+    s_a: f64,
+    s_b: f64,
+    coef_scale: f64,
+    config: &'a CoordinateDescentConfig,
+}
+
+fn build_gram_enet_problem<'a>(
+    gram: &GramSufficientStats<'_>,
+    config: &'a CoordinateDescentConfig,
+) -> SoResult<GramElasticNetProblem<'a>> {
+    let p = gram.xtx.nrows();
+    config.validate(p)?;
+    if !config.fit_intercept && gram.x_mean.is_some() {
+        return Err(SoError::InvalidInput(
+            "GramSufficientStats provides x_mean/y_mean for intercept recovery, but config.fit_intercept is false"
+                .to_owned(),
+        ));
+    }
+    let validated = gram.validate_psd()?;
+    let nf = gram.n as f64;
+
+    // Exact power-of-two equilibration of A = G_psd / n and b = xty / n so subgradient KKT
+    // tolerances and coordinate steps stay strictly scale-equivariant across [1e-100, 1e100]
+    // (including subnormal-adjacent G / n when G ~ 1e-310), while staying bit-identical (s=1)
+    // when A and b are already O(1).
+    let mut g_max = 0.0_f64;
+    for j in 0..p {
+        for i in 0..p {
+            g_max = g_max.max(validated.g_psd[(i, j)].abs());
+        }
+    }
+    let (a_mat, s_a) = if g_max == 0.0 {
+        (Mat::<f64>::zeros(p, p), 1.0)
+    } else {
+        let a_max_est = g_max / nf;
+        if (0.5..=2.0).contains(&a_max_est) {
+            (Mat::from_fn(p, p, |i, j| validated.g_psd[(i, j)] / nf), 1.0)
+        } else if a_max_est >= f64::MIN_POSITIVE {
+            let sa = exact_pow2_scale_optim(a_max_est);
+            let mat = Mat::from_fn(p, p, |i, j| (validated.g_psd[(i, j)] / sa) / nf);
+            (mat, sa)
+        } else {
+            // Subnormal-safe scaling: divide by power-of-two g-scale before dividing by n.
+            let sg = exact_pow2_scale_optim(g_max);
+            let n_p2 = exact_pow2_scale_optim(nf);
+            let sa = sg / n_p2;
+            let n_ratio = n_p2 / nf;
+            let mat = Mat::from_fn(p, p, |i, j| (validated.g_psd[(i, j)] / sg) * n_ratio);
+            (mat, if sa > 0.0 { sa } else { 1.0 })
+        }
+    };
+    let a_diag: Vec<f64> = (0..p).map(|j| a_mat[(j, j)].max(0.0)).collect();
+
+    let c_max = gram.xty.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    let (b_vec, s_b) = if c_max == 0.0 {
+        (vec![0.0_f64; p], 1.0)
+    } else {
+        let b_max_est = c_max / nf;
+        if (0.5..=2.0).contains(&b_max_est) {
+            (gram.xty.iter().map(|&v| v / nf).collect(), 1.0)
+        } else if b_max_est >= f64::MIN_POSITIVE {
+            let sb = exact_pow2_scale_optim(b_max_est);
+            (gram.xty.iter().map(|&v| (v / sb) / nf).collect(), sb)
+        } else {
+            let sc = exact_pow2_scale_optim(c_max);
+            let n_p2 = exact_pow2_scale_optim(nf);
+            let sb = sc / n_p2;
+            let n_ratio = n_p2 / nf;
+            (
+                gram.xty.iter().map(|&v| (v / sc) * n_ratio).collect(),
+                if sb > 0.0 { sb } else { 1.0 },
+            )
+        }
+    };
+
+    let coef_scale = s_b / s_a;
+    if !coef_scale.is_finite() || coef_scale <= 0.0 {
+        return Err(SoError::NumericalInstability(
+            "GramSufficientStats: extreme ratio between xty and xtx scales overflows f64"
+                .to_owned(),
+        ));
+    }
+
+    let gamma = config
+        .penalty_factors
+        .clone()
+        .unwrap_or_else(|| vec![1.0_f64; p]);
+    Ok(GramElasticNetProblem {
+        a_mat,
+        a_diag,
+        b_vec,
+        gamma,
+        s_a,
+        s_b,
+        coef_scale,
+        config,
+    })
+}
+
+#[inline]
+fn recompute_gram_grad(prob: &GramElasticNetProblem<'_>, coef: &[f64], g_loss: &mut [f64]) {
+    let p = coef.len();
+    for (k, slot) in g_loss.iter_mut().enumerate().take(p) {
+        let mut acc = -prob.b_vec[k];
+        for (j, &bj) in coef.iter().enumerate().take(p) {
+            if bj != 0.0 {
+                acc += prob.a_mat[(k, j)] * bj;
+            }
+        }
+        *slot = acc;
+    }
+}
+
+#[inline]
+fn gram_coordinate_step(
+    prob: &GramElasticNetProblem<'_>,
+    coef: &mut [f64],
+    g_loss: &mut [f64],
+    j: usize,
+    lam1_eff: f64,
+    lam2_eff: f64,
+) -> f64 {
+    let old = coef[j];
+    let z = prob.a_diag[j] * old - g_loss[j];
+    let l1 = lam1_eff * prob.gamma[j];
+    let l2 = lam2_eff * prob.gamma[j];
+    let denom = prob.a_diag[j] + l2;
+    let new_val = if denom > 0.0 && denom.is_finite() {
+        soft_threshold(z, l1, prob.config.non_negative) / denom
+    } else {
+        0.0
+    };
+    let delta = new_val - old;
+    if delta != 0.0 {
+        coef[j] = new_val;
+        let p = coef.len();
+        for (k, slot) in g_loss.iter_mut().enumerate().take(p) {
+            *slot += delta * prob.a_mat[(k, j)];
+        }
+    }
+    delta
+}
+
+fn check_gram_kkt_all(
+    prob: &GramElasticNetProblem<'_>,
+    coef: &[f64],
+    g_loss: &[f64],
+    lam1_eff: f64,
+    lam2_eff: f64,
+    violators: &mut Vec<usize>,
+) -> f64 {
+    let p = coef.len();
+    let tol = prob.config.tol;
+
+    violators.clear();
+    let mut max_viol = 0.0_f64;
+    for j in 0..p {
+        let bj = coef[j];
+        let l1 = lam1_eff * prob.gamma[j];
+        let l2 = lam2_eff * prob.gamma[j];
+        let g_smooth = g_loss[j] + l2 * bj;
+
+        let viol = if prob.config.non_negative {
+            if bj > 0.0 {
+                (g_smooth + l1).abs()
+            } else {
+                (-(g_smooth + l1)).max(0.0)
+            }
+        } else if bj > 0.0 {
+            (g_smooth + l1).abs()
+        } else if bj < 0.0 {
+            (g_smooth - l1).abs()
+        } else {
+            (g_smooth.abs() - l1).max(0.0)
+        };
+
+        if viol > max_viol {
+            max_viol = viol;
+        }
+        if viol > tol {
+            violators.push(j);
+        }
+    }
+    max_viol
+}
+
+fn compute_gram_objective(
+    prob: &GramElasticNetProblem<'_>,
+    coef: &[f64],
+    g_loss: &[f64],
+    lam1_eff: f64,
+    lam2_eff: f64,
+) -> f64 {
+    // Scaled objective: 0.5 * tilde_beta^T A_tilde tilde_beta - b_tilde^T tilde_beta
+    //   + sum_j gamma_j (lam1_eff * |tilde_beta_j| + 0.5 * lam2_eff * tilde_beta_j^2)
+    // True unscaled objective equals (s_b * coef_scale) * scaled_objective.
+    let mut quad = 0.0_f64;
+    for ((&bj, &gj), &bk) in coef.iter().zip(g_loss.iter()).zip(prob.b_vec.iter()) {
+        if bj != 0.0 {
+            quad += 0.5 * bj * (gj - bk);
+        }
+    }
+    let mut pen = 0.0_f64;
+    for (&bj, &gam) in coef.iter().zip(prob.gamma.iter()) {
+        if bj != 0.0 {
+            pen += gam * (lam1_eff * bj.abs() + 0.5 * lam2_eff * bj * bj);
+        }
+    }
+    ((quad + pen) * prob.s_b) * prob.coef_scale
+}
+
+#[inline]
+fn gram_effective_penalties(prob: &GramElasticNetProblem<'_>, lambda: f64) -> (f64, f64) {
+    let alpha = prob.config.alpha;
+    let lam1_eff = if alpha > 0.0 {
+        (lambda / prob.s_b) * alpha
+    } else {
+        0.0
+    };
+    let lam2_eff = if alpha < 1.0 {
+        (lambda / prob.s_a) * (1.0 - alpha)
+    } else {
+        0.0
+    };
+    (lam1_eff, lam2_eff)
+}
+
+fn solve_gram_single_lambda(
+    prob: &GramElasticNetProblem<'_>,
+    coef: &mut [f64],
+    g_loss: &mut [f64],
+    lambda: f64,
+    lambda_prev: Option<f64>,
+) -> (f64, usize, bool) {
+    let p = coef.len();
+    let alpha = prob.config.alpha;
+    let tol = prob.config.tol;
+    let max_iter = prob.config.max_iter;
+    let (lam1_eff, lam2_eff) = gram_effective_penalties(prob, lambda);
+
+    // Extreme-penalty exact zero limit when effective scaled penalty overflows f64.
+    if !lam1_eff.is_finite() || !lam2_eff.is_finite() {
+        for slot in coef.iter_mut() {
+            *slot = 0.0;
+        }
+        recompute_gram_grad(prob, coef, g_loss);
+        return (0.0, 0, true);
+    }
+
+    let mut in_strong = vec![false; p];
+    let mut in_active = vec![false; p];
+    let mut strong_set: Vec<usize> = Vec::with_capacity(p);
+    let mut active_set: Vec<usize> = Vec::with_capacity(p);
+
+    if let Some(lam_prev) = lambda_prev
+        && alpha > 0.0
+        && lambda > 0.0
+        && lam_prev >= lambda
+    {
+        let lam1_prev_eff = (lam_prev / prob.s_b) * alpha;
+        let thresh_base = (2.0 * lam1_eff - lam1_prev_eff).max(0.0);
+        for j in 0..p {
+            let gj = prob.gamma[j];
+            let keep = if coef[j] != 0.0 || gj == 0.0 {
+                true
+            } else if prob.config.non_negative {
+                -g_loss[j] >= thresh_base * gj
+            } else {
+                g_loss[j].abs() >= thresh_base * gj
+            };
+            if keep {
+                in_strong[j] = true;
+                strong_set.push(j);
+            }
+            if coef[j] != 0.0 || gj == 0.0 {
+                in_active[j] = true;
+                active_set.push(j);
+            }
+        }
+    } else {
+        for j in 0..p {
+            in_strong[j] = true;
+            strong_set.push(j);
+            if coef[j] != 0.0 || prob.gamma[j] == 0.0 {
+                in_active[j] = true;
+                active_set.push(j);
+            }
+        }
+    }
+
+    if active_set.is_empty() {
+        for &j in &strong_set {
+            in_active[j] = true;
+            active_set.push(j);
+        }
+    }
+
+    let mut iterations = 0usize;
+    let mut violators = Vec::with_capacity(p);
+    let mut fresh_grad = true;
+
+    while iterations < max_iter {
+        // Phase 1: Cycle over active set until convergence (pure gradient-unit stopping).
+        let mut phase1_any_move = false;
+        loop {
+            if iterations >= max_iter {
+                break;
+            }
+            let mut max_step = 0.0_f64;
+            for &j in &active_set {
+                let d = gram_coordinate_step(prob, coef, g_loss, j, lam1_eff, lam2_eff);
+                if d != 0.0 {
+                    phase1_any_move = true;
+                    let l2 = lam2_eff * prob.gamma[j];
+                    let g_step = (d * (prob.a_diag[j] + l2)).abs();
+                    max_step = max_step.max(g_step);
+                }
+            }
+            iterations += 1;
+            if max_step <= tol * 0.1 {
+                break;
+            }
+        }
+
+        // Phase 2: One sweep over strong set.
+        let mut added_strong = false;
+        if iterations < max_iter {
+            for &j in &strong_set {
+                if !in_active[j] {
+                    let d = gram_coordinate_step(prob, coef, g_loss, j, lam1_eff, lam2_eff);
+                    if d != 0.0 {
+                        in_active[j] = true;
+                        active_set.push(j);
+                        added_strong = true;
+                    }
+                }
+            }
+            if added_strong {
+                iterations += 1;
+                fresh_grad = false;
+                continue;
+            }
+        }
+
+        // Phase 3: Exact O(p^2) gradient refresh and full normalized KKT verification.
+        recompute_gram_grad(prob, coef, g_loss);
+        let max_viol = check_gram_kkt_all(prob, coef, g_loss, lam1_eff, lam2_eff, &mut violators);
+        if max_viol <= tol {
+            return (max_viol, iterations, true);
+        }
+
+        let mut added = false;
+        for &j in &violators {
+            if !in_strong[j] {
+                in_strong[j] = true;
+                strong_set.push(j);
+            }
+            if !in_active[j] {
+                in_active[j] = true;
+                active_set.push(j);
+                added = true;
+            }
+        }
+        if !added {
+            if !phase1_any_move && fresh_grad {
+                // Full active-set pass from exact gradient moved zero coordinates:
+                // e.g. degenerate zero diagonal with non-zero xty and lambda == 0.
+                return (max_viol, iterations, false);
+            }
+            if active_set.is_empty() {
+                for (j, slot) in in_active.iter_mut().enumerate().take(p) {
+                    if !*slot {
+                        *slot = true;
+                        active_set.push(j);
+                    }
+                }
+            }
+        }
+        fresh_grad = true;
+    }
+
+    recompute_gram_grad(prob, coef, g_loss);
+    let max_viol = check_gram_kkt_all(prob, coef, g_loss, lam1_eff, lam2_eff, &mut violators);
+    (max_viol, iterations, max_viol <= tol)
+}
+
+/// Solve ElasticNet ($L_1 + L_2$) directly from $p \times p$ sufficient statistics
+/// [`GramSufficientStats`] using $O(p^2)$ power-of-two equilibrated covariance-update
+/// coordinate descent.
+///
+/// Minimizes
+///
+/// $$\frac{1}{2n}\beta^\top \bar{G}_{\text{PSD}}\beta - \frac{1}{n}c^\top \beta + \lambda \sum_{j=1}^p \gamma_j \left(\alpha|\beta_j| + \frac{1-\alpha}{2}\beta_j^2\right)$$
+///
+/// (matching raw-matrix [`solve_elastic_net_cd`] up to the constant $\frac{1}{2n}\|y_c\|_2^2$
+/// in `objective`), with optional `warm_start` and non-negativity constraint
+/// `config.non_negative`. Internally equilibrates $(A, b)$ by exact powers of two so KKT
+/// optimality (`max_kkt_violation <= config.tol` in normalized gradient units) is strictly
+/// scale-equivariant across $[10^{-100}, 10^{+100}]$.
+///
+/// # Errors
+///
+/// Returns [`SoError`] on invalid `lambda`, inconsistent `config.fit_intercept` vs.
+/// `gram.x_mean`, invalid `warm_start`, asymmetric or indefinite `gram.xtx`, or invalid config.
+pub fn solve_elastic_net_gram_cd(
+    gram: &GramSufficientStats<'_>,
+    lambda: f64,
+    warm_start: Option<&[f64]>,
+    config: &CoordinateDescentConfig,
+) -> SoResult<ElasticNetResult> {
+    validate_non_negative("lambda", lambda)?;
+    let prob = build_gram_enet_problem(gram, config)?;
+    let p = gram.xtx.nrows();
+
+    let mut tilde_coef = vec![0.0_f64; p];
+    if let Some(ws) = warm_start {
+        if ws.len() != p {
+            return Err(SoError::DimensionMismatch {
+                context: "solve_elastic_net_gram_cd warm_start".to_owned(),
+                expected: p,
+                actual: ws.len(),
+            });
+        }
+        validate_finite_slice("warm_start", ws)?;
+        for (dst, &val) in tilde_coef.iter_mut().zip(ws.iter()) {
+            let scaled = val / prob.coef_scale;
+            *dst = if config.non_negative {
+                scaled.max(0.0)
+            } else {
+                scaled
+            };
+        }
+    }
+
+    let mut g_loss = vec![0.0_f64; p];
+    recompute_gram_grad(&prob, &tilde_coef, &mut g_loss);
+    let (max_kkt_violation, iterations, converged) =
+        solve_gram_single_lambda(&prob, &mut tilde_coef, &mut g_loss, lambda, None);
+    let (lam1_eff, lam2_eff) = gram_effective_penalties(&prob, lambda);
+    let objective = compute_gram_objective(&prob, &tilde_coef, &g_loss, lam1_eff, lam2_eff);
+    let coef: Vec<f64> = tilde_coef.iter().map(|&v| v * prob.coef_scale).collect();
+    if coef.iter().any(|v| !v.is_finite()) {
+        return Err(SoError::NumericalInstability(
+            "solve_elastic_net_gram_cd: unscaled coefficients overflowed f64".to_owned(),
+        ));
+    }
+    let intercept = match (config.fit_intercept, gram.x_mean, gram.y_mean) {
+        (true, Some(xm), Some(ym)) => ym - vec_dot(xm, &coef),
+        _ => 0.0,
+    };
+
+    Ok(ElasticNetResult {
+        intercept,
+        coef,
+        lambda,
+        objective,
+        max_kkt_violation,
+        iterations,
+        converged,
+    })
+}
+
+/// Solve a warm-started ElasticNet regularization path across `lambdas` directly from
+/// $p \times p$ sufficient statistics [`GramSufficientStats`], running PSD validation and EVD
+/// once for the entire path and cycling with $O(p^2)$ equilibrated covariance updates and
+/// sequential strong rules.
+///
+/// For optimal warm-start efficiency, pass `lambdas` in decreasing order.
+///
+/// # Errors
+///
+/// Returns [`SoError`] on empty/negative/non-finite `lambdas`, invalid `config`, or asymmetric /
+/// indefinite `gram.xtx`.
+pub fn solve_elastic_net_gram_path(
+    gram: &GramSufficientStats<'_>,
+    lambdas: &[f64],
+    config: &CoordinateDescentConfig,
+) -> SoResult<Vec<ElasticNetResult>> {
+    if lambdas.is_empty() {
+        return Err(SoError::InvalidInput(
+            "solve_elastic_net_gram_path: `lambdas` must be non-empty".to_owned(),
+        ));
+    }
+    validate_finite_slice("lambdas", lambdas)?;
+    for (idx, &lam) in lambdas.iter().enumerate() {
+        if lam < 0.0 {
+            return Err(SoError::InvalidInput(format!(
+                "solve_elastic_net_gram_path: lambda[{idx}] must be non-negative, got {lam}"
+            )));
+        }
+    }
+
+    let prob = build_gram_enet_problem(gram, config)?;
+    let p = gram.xtx.nrows();
+    let mut tilde_coef = vec![0.0_f64; p];
+    let mut g_loss: Vec<f64> = prob.b_vec.iter().map(|&bk| -bk).collect();
+
+    let mut out = Vec::with_capacity(lambdas.len());
+    let mut lam_prev: Option<f64> = None;
+    for &lam in lambdas {
+        let (max_kkt_violation, iterations, converged) =
+            solve_gram_single_lambda(&prob, &mut tilde_coef, &mut g_loss, lam, lam_prev);
+        let (lam1_eff, lam2_eff) = gram_effective_penalties(&prob, lam);
+        let objective = compute_gram_objective(&prob, &tilde_coef, &g_loss, lam1_eff, lam2_eff);
+        let coef: Vec<f64> = tilde_coef.iter().map(|&v| v * prob.coef_scale).collect();
+        if coef.iter().any(|v| !v.is_finite()) {
+            return Err(SoError::NumericalInstability(
+                "solve_elastic_net_gram_path: unscaled coefficients overflowed f64".to_owned(),
+            ));
+        }
+        let intercept = match (config.fit_intercept, gram.x_mean, gram.y_mean) {
+            (true, Some(xm), Some(ym)) => ym - vec_dot(xm, &coef),
+            _ => 0.0,
+        };
+        out.push(ElasticNetResult {
+            intercept,
+            coef,
+            lambda: lam,
+            objective,
+            max_kkt_violation,
+            iterations,
+            converged,
+        });
+        lam_prev = Some(lam);
+    }
+    Ok(out)
 }
 
 // ============================================================================

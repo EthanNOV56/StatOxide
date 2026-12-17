@@ -44,13 +44,13 @@ pub use conformal::{
 };
 pub use correlation::{
     KendallVariant, corr_matrix, cov_matrix, distance_correlation, distance_correlation_u, hsic,
-    kendall_tau, partial_correlation, pearson_r, spearman_r,
+    kendall_tau, partial_correlation, pearson_corr, pearson_r, spearman_corr, spearman_r,
 };
 pub use descriptive::{
     DescribeSummary, QuantileMethod, TieMethod, describe, ecdf, huber_location, iqr, kurtosis, mad,
-    mean, mean_estimate, mean_generated, median, qn_scale, quantile, quantiles, rank_data,
-    residual_mean_estimate, residual_mean_table, skewness, sn_scale, std_dev, trimmed_mean,
-    variance, weighted_mean, weighted_variance, winsorize,
+    mean, mean_estimate, mean_generated, median, qn_scale, quantile, quantile_sorted, quantiles,
+    rank_data, residual_mean_estimate, residual_mean_table, skewness, sn_scale, std_dev,
+    trimmed_mean, variance, weighted_mean, weighted_variance, winsorize,
 };
 pub use entropy::{DiffEntropyMethod, differential_entropy, shannon_entropy};
 pub use experiments::{

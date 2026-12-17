@@ -20,7 +20,7 @@ use so_special::{
 };
 
 use crate::descriptive::{
-    QuantileMethod, kurtosis, mean_and_sse, mean_unchecked, quantile_sorted,
+    QuantileMethod, kurtosis, mean_and_sse, mean_unchecked, quantile_sorted_unchecked,
     rank_average_and_tie_sum, skewness, sorted_finite, standardize_sorted_sample,
     symmetric_p_value, trimmed_mean, validate_alpha, validate_finite_scalar,
     validate_min_len_finite, validate_non_empty_finite, validate_same_len_finite,
@@ -454,7 +454,7 @@ pub fn levene_test(groups: &[&[f64]], center: LeveneCenter) -> SoResult<Hypothes
             LeveneCenter::Mean => mean_unchecked(g),
             LeveneCenter::Median => {
                 let s = sorted_finite("group", g)?;
-                quantile_sorted(&s, 0.5, QuantileMethod::R7)
+                quantile_sorted_unchecked(&s, 0.5, QuantileMethod::R7)
             }
             LeveneCenter::Trimmed(prop) => trimmed_mean(g, prop)?,
         };
@@ -540,7 +540,7 @@ pub fn fligner_killeen_test(groups: &[&[f64]]) -> SoResult<HypothesisTest> {
     let mut pooled = Vec::with_capacity(total_n);
     for g in groups {
         let s = sorted_finite("group", g)?;
-        let med = quantile_sorted(&s, 0.5, QuantileMethod::R7);
+        let med = quantile_sorted_unchecked(&s, 0.5, QuantileMethod::R7);
         for &v in *g {
             pooled.push((v - med).abs());
         }

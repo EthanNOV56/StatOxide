@@ -14,8 +14,8 @@ use so_linalg::{Mat, MatRef, col_ref_from_slice, gram_xtx, validate_finite_mat};
 use so_special::{NeumaierSum, norm_ppf};
 
 use crate::descriptive::{
-    TieMethod, equilibrated_center, mean_unchecked, quantile_sorted, rank_data, symmetric_p_value,
-    validate_same_len_finite,
+    TieMethod, equilibrated_center, mean_unchecked, quantile_sorted_unchecked, rank_data,
+    symmetric_p_value, validate_same_len_finite,
 };
 
 /// Variant of Kendall's rank correlation coefficient.
@@ -31,8 +31,11 @@ pub enum KendallVariant {
     TauC,
 }
 
-/// Compute scale- and shift-invariant Pearson sample correlation on validated equal-length slices.
-pub(crate) fn pearson_r_raw(x: &[f64], y: &[f64]) -> SoResult<f64> {
+/// Full power-of-two equilibrated & Sterbenz-anchored Pearson correlation for extreme scales
+/// (`1e±300`, `2^±300`) or large-offset cancellation (`1e13 + eps`).
+#[cold]
+#[inline(never)]
+fn pearson_r_raw_equilibrated(x: &[f64], y: &[f64]) -> SoResult<f64> {
     let Some((px, ax, mux, sx)) = equilibrated_center(x) else {
         return Err(SoError::InvalidInput(
             "correlation is undefined when an input slice is constant".to_owned(),
@@ -79,6 +82,126 @@ pub(crate) fn pearson_r_raw(x: &[f64], y: &[f64]) -> SoResult<f64> {
     Ok((cxy / (vx.sqrt() * vy.sqrt())).clamp(-1.0, 1.0))
 }
 
+/// Compute scale- and shift-invariant Pearson sample correlation on equal-length slices of length
+/// `n >= 2`.
+///
+/// Uses a single-pass, branchless 4-way unrolled anchored pass (losing at most 1 bit when the
+/// variance-to-second-moment ratio exceeds `0.5`) and automatically falls back to
+/// [`pearson_r_raw_equilibrated`] on any non-finite value, overflow/underflow, constant slice,
+/// or poor anchor placement.
+#[inline]
+fn pearson_r_core(x: &[f64], y: &[f64], check_finite: bool) -> SoResult<f64> {
+    let n = x.len();
+    if n == 2 {
+        if check_finite {
+            validate_same_len_finite("pearson_corr", "x", x, "y", y, 2)?;
+        }
+        if x[0] == x[1] || y[0] == y[1] {
+            return Err(SoError::InvalidInput(
+                "correlation is undefined when an input slice is constant".to_owned(),
+            ));
+        }
+        return Ok(if (x[1] > x[0]) == (y[1] > y[0]) {
+            1.0
+        } else {
+            -1.0
+        });
+    }
+
+    // 4-point pilot anchor (exact x[0] when values are tightly clustered around a huge offset).
+    let i1 = n / 3;
+    let i2 = (2 * n) / 3;
+    let ax = if (x[0] - x[n - 1]).abs() <= 1.0e-6 * x[0].abs() {
+        x[0]
+    } else {
+        0.25 * ((x[0] + x[n - 1]) + (x[i1] + x[i2]))
+    };
+    let ay = if (y[0] - y[n - 1]).abs() <= 1.0e-6 * y[0].abs() {
+        y[0]
+    } else {
+        0.25 * ((y[0] + y[n - 1]) + (y[i1] + y[i2]))
+    };
+
+    if ax.is_finite() && ay.is_finite() {
+        let mut sx0 = 0.0_f64;
+        let mut sx1 = 0.0_f64;
+        let mut sy0 = 0.0_f64;
+        let mut sy1 = 0.0_f64;
+        let mut sxx0 = 0.0_f64;
+        let mut sxx1 = 0.0_f64;
+        let mut syy0 = 0.0_f64;
+        let mut syy1 = 0.0_f64;
+        let mut sxy0 = 0.0_f64;
+        let mut sxy1 = 0.0_f64;
+
+        let (cx, rx) = x.as_chunks::<4>();
+        let (cy, ry) = y.as_chunks::<4>();
+        for (kx, ky) in cx.iter().zip(cy.iter()) {
+            let dx0 = kx[0] - ax;
+            let dy0 = ky[0] - ay;
+            let dx1 = kx[1] - ax;
+            let dy1 = ky[1] - ay;
+            let dx2 = kx[2] - ax;
+            let dy2 = ky[2] - ay;
+            let dx3 = kx[3] - ax;
+            let dy3 = ky[3] - ay;
+            sx0 += dx0 + dx2;
+            sx1 += dx1 + dx3;
+            sy0 += dy0 + dy2;
+            sy1 += dy1 + dy3;
+            sxx0 += dx0 * dx0 + dx2 * dx2;
+            sxx1 += dx1 * dx1 + dx3 * dx3;
+            syy0 += dy0 * dy0 + dy2 * dy2;
+            syy1 += dy1 * dy1 + dy3 * dy3;
+            sxy0 += dx0 * dy0 + dx2 * dy2;
+            sxy1 += dx1 * dy1 + dx3 * dy3;
+        }
+        for (&xi, &yi) in rx.iter().zip(ry.iter()) {
+            let dx = xi - ax;
+            let dy = yi - ay;
+            sx0 += dx;
+            sy0 += dy;
+            sxx0 += dx * dx;
+            syy0 += dy * dy;
+            sxy0 += dx * dy;
+        }
+
+        let sum_dx = sx0 + sx1;
+        let sum_dy = sy0 + sy1;
+        let sxx = sxx0 + sxx1;
+        let syy = syy0 + syy1;
+        let sxy = sxy0 + sxy1;
+
+        if sxx.is_finite()
+            && syy.is_finite()
+            && sxy.is_finite()
+            && sum_dx.is_finite()
+            && sum_dy.is_finite()
+            && sxx > 1.0e-280
+            && syy > 1.0e-280
+        {
+            let nf = n as f64;
+            let vx = sxx - (sum_dx * sum_dx) / nf;
+            let vy = syy - (sum_dy * sum_dy) / nf;
+            // Require >= 50% variance retention so shifted subtraction loses at most 1 bit.
+            if vx > 0.5 * sxx && vy > 0.5 * syy {
+                let cxy = sxy - (sum_dx * sum_dy) / nf;
+                return Ok((cxy / (vx.sqrt() * vy.sqrt())).clamp(-1.0, 1.0));
+            }
+        }
+    }
+
+    if check_finite {
+        validate_same_len_finite("pearson_corr", "x", x, "y", y, 2)?;
+    }
+    pearson_r_raw_equilibrated(x, y)
+}
+
+/// Compute scale- and shift-invariant Pearson sample correlation on validated equal-length slices.
+pub(crate) fn pearson_r_raw(x: &[f64], y: &[f64]) -> SoResult<f64> {
+    pearson_r_core(x, y, false)
+}
+
 /// Exact Student-$t$ p-value for a correlation coefficient $r$ with `df` degrees of freedom.
 fn correlation_t_p_value(r: f64, df: f64, alt: Alternative) -> SoResult<f64> {
     let one_minus_r2 = (1.0 - r.abs()) * (1.0 + r.abs());
@@ -122,6 +245,50 @@ fn fisher_z_ci(r: f64, eff_n_minus_3: f64, alt: Alternative) -> SoResult<Option<
     let lo = (z - half).tanh().clamp(-1.0, 1.0);
     let hi = (z + half).tanh().clamp(-1.0, 1.0);
     Ok(Some(ConfInt::new(lo, hi, 0.95)?))
+}
+
+/// Scalar scale- and shift-invariant Pearson product-moment correlation $r \in [-1, 1]$
+/// accepting $n \ge 2$ with zero heap allocations.
+///
+/// Shares the exact power-of-two equilibrated kernel with [`pearson_r`] without computing
+/// Student-$t$ p-values, Fisher-$z$ confidence intervals, or allocating a [`HypothesisTest`].
+///
+/// # Errors
+///
+/// Returns [`SoError::DimensionMismatch`] if lengths differ,
+/// [`SoError::InsufficientObservations`] if $n < 2$, [`SoError::NonFiniteInput`] on
+/// non-finite entries, or [`SoError::InvalidInput`] if either slice is constant.
+pub fn pearson_corr(x: &[f64], y: &[f64]) -> SoResult<f64> {
+    if x.len() != y.len() {
+        return Err(SoError::DimensionMismatch {
+            context: "pearson_corr".to_owned(),
+            expected: x.len(),
+            actual: y.len(),
+        });
+    }
+    if x.len() < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "pearson_corr".to_owned(),
+            required: 2,
+            actual: x.len(),
+        });
+    }
+    pearson_r_core(x, y, true)
+}
+
+/// Scalar Spearman rank correlation $\rho \in [-1, 1]$ using average-tie ranks, accepting
+/// $n \ge 2$ without [`HypothesisTest`] or confidence-interval overhead.
+///
+/// # Errors
+///
+/// Returns [`SoError::DimensionMismatch`] if lengths differ,
+/// [`SoError::InsufficientObservations`] if $n < 2$, [`SoError::NonFiniteInput`] on
+/// non-finite entries, or [`SoError::InvalidInput`] if either slice is constant.
+pub fn spearman_corr(x: &[f64], y: &[f64]) -> SoResult<f64> {
+    validate_same_len_finite("spearman_corr", "x", x, "y", y, 2)?;
+    let rx = rank_data(x, TieMethod::Average)?;
+    let ry = rank_data(y, TieMethod::Average)?;
+    pearson_r_raw(&rx, &ry)
 }
 
 /// Pearson product-moment correlation test with exact Student-$t$ p-value and Fisher-$z$ 95% CI.
@@ -556,7 +723,7 @@ fn rbf_median_bandwidth(x: &[f64]) -> f64 {
         return 1.0;
     }
     dists.sort_unstable_by(f64::total_cmp);
-    quantile_sorted(&dists, 0.5, crate::descriptive::QuantileMethod::R7).max(1e-12)
+    quantile_sorted_unchecked(&dists, 0.5, crate::descriptive::QuantileMethod::R7).max(1e-12)
 }
 
 /// Doubly centered 1D Gaussian RBF kernel matrix $H K H$.

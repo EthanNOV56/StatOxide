@@ -19,7 +19,7 @@ use so_special::NeumaierSum;
 
 use crate::correlation::pearson_r_raw;
 use crate::descriptive::{
-    QuantileMethod, mean_and_sse, mean_unchecked, quantile_sorted, validate_alpha,
+    QuantileMethod, mean_and_sse, mean_unchecked, quantile_sorted_unchecked, validate_alpha,
     validate_min_len_finite, validate_non_empty_finite, validate_same_len_finite,
 };
 
@@ -275,12 +275,12 @@ where
     } else {
         match method {
             BootstrapMethod::Percentile => (
-                quantile_sorted(&sorted, half_alpha, QuantileMethod::R7),
-                quantile_sorted(&sorted, 1.0 - half_alpha, QuantileMethod::R7),
+                quantile_sorted_unchecked(&sorted, half_alpha, QuantileMethod::R7),
+                quantile_sorted_unchecked(&sorted, 1.0 - half_alpha, QuantileMethod::R7),
             ),
             BootstrapMethod::Basic => {
-                let q_lo = quantile_sorted(&sorted, half_alpha, QuantileMethod::R7);
-                let q_hi = quantile_sorted(&sorted, 1.0 - half_alpha, QuantileMethod::R7);
+                let q_lo = quantile_sorted_unchecked(&sorted, half_alpha, QuantileMethod::R7);
+                let q_hi = quantile_sorted_unchecked(&sorted, 1.0 - half_alpha, QuantileMethod::R7);
                 (estimate + (estimate - q_hi), estimate + (estimate - q_lo))
             }
             BootstrapMethod::Bca => {
@@ -298,8 +298,8 @@ where
                 let effective_se = if se_hat > 0.0 { se_hat } else { std_error };
                 let mut pivs = t_pivots.unwrap_or_default();
                 pivs.sort_unstable_by(f64::total_cmp);
-                let q_lo = quantile_sorted(&pivs, half_alpha, QuantileMethod::R7);
-                let q_hi = quantile_sorted(&pivs, 1.0 - half_alpha, QuantileMethod::R7);
+                let q_lo = quantile_sorted_unchecked(&pivs, half_alpha, QuantileMethod::R7);
+                let q_hi = quantile_sorted_unchecked(&pivs, 1.0 - half_alpha, QuantileMethod::R7);
                 (
                     estimate - q_hi * effective_se,
                     estimate - q_lo * effective_se,
@@ -1946,7 +1946,7 @@ mod tests {
         let med_stat = |s: &[f64]| {
             let mut v = s.to_vec();
             v.sort_unstable_by(f64::total_cmp);
-            quantile_sorted(&v, 0.5, QuantileMethod::R7)
+            quantile_sorted_unchecked(&v, 0.5, QuantileMethod::R7)
         };
         let err_jk = bootstrap_ci(&tied, med_stat, 200, 0.95, BootstrapMethod::Bca, 11)
             .expect_err("BCa must reject zero jackknife influence variance");
@@ -1980,12 +1980,12 @@ mod tests {
         let mut sorted = res.replicates.clone();
         sorted.sort_unstable_by(f64::total_cmp);
         // Symmetric LOO values yield acceleration a == 0 exactly.
-        let expected_lo = quantile_sorted(
+        let expected_lo = quantile_sorted_unchecked(
             &sorted,
             norm_cdf(2.0 * z0 + norm_ppf(0.025)),
             QuantileMethod::R7,
         );
-        let expected_hi = quantile_sorted(
+        let expected_hi = quantile_sorted_unchecked(
             &sorted,
             norm_cdf(2.0 * z0 + norm_ppf(0.975)),
             QuantileMethod::R7,

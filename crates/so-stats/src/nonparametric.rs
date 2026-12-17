@@ -18,8 +18,8 @@ use so_linalg::{Mat, MatRef, validate_finite_mat};
 use so_special::{NeumaierSum, betaincinv, logsumexp};
 
 use crate::descriptive::{
-    QuantileMethod, mean_unchecked, quantile_sorted, rank_average_and_tie_sum, sorted_finite,
-    validate_finite_scalar, validate_min_len_finite, validate_non_empty_finite,
+    QuantileMethod, mean_unchecked, quantile_sorted_unchecked, rank_average_and_tie_sum,
+    sorted_finite, validate_finite_scalar, validate_min_len_finite, validate_non_empty_finite,
     validate_same_len_finite,
 };
 use crate::parametric::validate_groups;
@@ -552,7 +552,7 @@ pub fn mood_median_test(groups: &[&[f64]]) -> SoResult<HypothesisTest> {
         pooled.extend_from_slice(g);
     }
     pooled.sort_unstable_by(f64::total_cmp);
-    let grand_med = quantile_sorted(&pooled, 0.5, QuantileMethod::R7);
+    let grand_med = quantile_sorted_unchecked(&pooled, 0.5, QuantileMethod::R7);
 
     let k = groups.len();
     let mut table = Mat::<f64>::zeros(2, k);
@@ -618,7 +618,7 @@ pub fn sign_test(x: &[f64], median0: f64, alt: Alternative) -> SoResult<Hypothes
 /// [`SoError::NonFiniteInput`] on non-finite values.
 pub fn runs_test(x: &[f64]) -> SoResult<HypothesisTest> {
     let sorted = sorted_finite("x", x)?;
-    let med = quantile_sorted(&sorted, 0.5, QuantileMethod::R7);
+    let med = quantile_sorted_unchecked(&sorted, 0.5, QuantileMethod::R7);
     let signs: Vec<bool> = x.iter().filter(|&&v| v != med).map(|&v| v > med).collect();
     let n1 = signs.iter().filter(|&&b| b).count();
     let n2 = signs.len() - n1;

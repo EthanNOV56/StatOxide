@@ -319,3 +319,17 @@ so_infer
 - **Zero-hot-path-cost disclosures:** Internal `LeafRecord` stores `Arc<[VerifiedCheck]>` and `Arc<[UnverifiedAssumption]>` initialized from static empty `Arc<[]>` slices when unannotated. `Estimate::with_evidence_disclosures` validates non-empty fields and strict code disjointness (including against reserved kernel check/assumption codes) on a single leaf. Shared `StageIdentity` merges deduplicate by `code` with outcome lattice `Withheld > Warning > Passed`; `Estimate::explain` and `EvidenceReport` deduplicate across distinct leaves by `(code, detail)` for checks and `code` for assumptions, rejecting any cross-leaf check/assumption code collision.
 - **Arbitrary-multiplicity subject mapping:** `Rows::map_unit_ids_to_local` maps episode-level `subject_unit_ids` (duplicates permitted) into local row indices `0..self.len()`, rejecting any ID absent from `self` with `SoError::InvalidInput` without exposing raw root unit identifiers.
 - **Python surface (`statoxide.infer`):** Exposes `Sample.{dml_plr, dml_irm, fe_ols, fe_ols_xy, prepare_fe_ols_xy, cox_ph, cox_ph_formula, cox_time_varying}` and `PreparedFeOls.{estimate_outcome, estimate_outcome_all}` backed directly by the native Rust domain producers.
+
+## 13. Lightweight 1D Slice HAC Mean Inference (`hac_mean_test`)
+
+For tight rolling and cross-sectional time-series loops that do not need a `Sample` / `TimeAxis` graph, `so-infer` exposes a direct slice entry point sharing the exact same internal 1D HAC reducer (`reduce_hac_1d_normalized`) used by `Estimate::infer`:
+
+```text
+so_infer
+  pub struct MeanHacResult { mean, se, t_stat, p_value, long_run_variance, bandwidth, n }
+  pub fn hac_mean_test(x: &[f64], spec: HacSpec, small_sample_adjust: bool) -> SoResult<MeanHacResult>
+```
+
+- **Zero-allocation fast path (`n <= 512`):** Uses Sterbenz-anchored two-step compensated centering into a single equilibrated stack buffer (`[0.0_f64; 256]` / `[0.0_f64; 512]`, spilling to `Vec` only for `n > 512`) while preserving existing `HacSpec { kernel, bandwidth }` struct-literal compatibility and matching `Estimate::infer` under huge constant offsets (`1e15 + eps`) and subnormal scales.
+- **Optional $n / (n - 1)$ finite-sample adjustment:** When `small_sample_adjust == true`, scales the long-run variance by $n / (n - 1)$ (matching R `sandwich::NeweyWest(lm(x ~ 1), prewhite = FALSE, adjust = TRUE)` so `FixedLags(0)` matches the IID sample mean $t$-statistic to machine precision); when `false`, matches raw unadjusted HAC (`adjust = FALSE`).
+- **Explicit failure guards:** Rejects $n < 2$, non-finite entries, constant (zero-variance) slices, invalid bandwidth/lag specs (`FixedLags(l)` with `l >= n`, automatic bandwidths with `n < 3`, non-positive `FixedBandwidth`), non-positive kernel variance, and overflowing non-finite `se` or `long_run_variance`.

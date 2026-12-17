@@ -17,7 +17,7 @@ use so_special::{Complex64, NeumaierSum, fft, ifft, logsumexp, norm_ppf};
 
 use crate::correlation::cov_matrix;
 use crate::descriptive::{
-    QuantileMethod, mean_and_sse, quantile_sorted, sorted_finite, validate_finite_scalar,
+    QuantileMethod, mean_and_sse, quantile_sorted_unchecked, sorted_finite, validate_finite_scalar,
     validate_min_len_finite,
 };
 
@@ -319,8 +319,8 @@ impl Kde1d {
                 let h_gauss = match rule {
                     BandwidthRule::Scott => sd * n.powf(-0.2),
                     BandwidthRule::Silverman => {
-                        let iqr_val = quantile_sorted(&sorted, 0.75, QuantileMethod::R7)
-                            - quantile_sorted(&sorted, 0.25, QuantileMethod::R7);
+                        let iqr_val = quantile_sorted_unchecked(&sorted, 0.75, QuantileMethod::R7)
+                            - quantile_sorted_unchecked(&sorted, 0.25, QuantileMethod::R7);
                         let spread = if iqr_val > 0.0 {
                             sd.min(iqr_val / (2.0 * norm_ppf(0.75)))
                         } else {
@@ -329,8 +329,8 @@ impl Kde1d {
                         0.9 * spread * n.powf(-0.2)
                     }
                     BandwidthRule::SheatherJones => {
-                        let iqr_val = quantile_sorted(&sorted, 0.75, QuantileMethod::R7)
-                            - quantile_sorted(&sorted, 0.25, QuantileMethod::R7);
+                        let iqr_val = quantile_sorted_unchecked(&sorted, 0.75, QuantileMethod::R7)
+                            - quantile_sorted_unchecked(&sorted, 0.25, QuantileMethod::R7);
                         sheather_jones_bandwidth(&sorted, sd, iqr_val)
                     }
                     BandwidthRule::Fixed(h) => h,

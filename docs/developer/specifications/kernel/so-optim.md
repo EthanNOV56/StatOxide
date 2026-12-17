@@ -71,7 +71,7 @@ Enforced mechanically by [tools/policy.toml](../../../../tools/policy.toml):
 - `lbfgs`: `LbfgsConfig`, `minimize_bfgs`, `minimize_lbfgs`, `minimize_lbfgs_b`.
 - `newton`: `TrustRegionConfig`, `LeastSquaresObjective`, `LevenbergMarquardtConfig`, `minimize_trust_region_ncg`, `minimize_levenberg_marquardt`.
 - `irls`: `IrlsModel`, `IrlsConfig`, `IrlsResult`, `solve_irls`.
-- `proximal`: `CoordinateDescentConfig`, `ElasticNetResult`, `ElasticNetPathResult`, `FistaConfig`, `compute_lambda_max`, `solve_elastic_net_cd`, `solve_elastic_net_path`, `project_simplex`, `project_simplex_in_place`, `minimize_fista`.
+- `proximal`: `CoordinateDescentConfig`, `ElasticNetResult`, `ElasticNetPathResult`, `GramSufficientStats`, `ValidatedGram`, `FistaConfig`, `compute_lambda_max`, `center_gram_sufficient_stats`, `solve_elastic_net_cd`, `solve_elastic_net_path`, `solve_elastic_net_gram_cd`, `solve_elastic_net_gram_path`, `project_simplex`, `project_simplex_in_place`, `minimize_fista`.
 - `ipm`: `IpmConfig`, `LpResult`, `QuantileLpResult`, `QpResult`, `solve_lp`, `solve_quantile_lp`, `solve_qp`.
 
 ### Error Taxonomy (`so_core::SoError`)
@@ -97,7 +97,7 @@ Note: Multi-dimensional iterative optimizers (`nelder_mead`, `powell`, `minimize
    - `solve_qp` solves saddle-point Newton systems via pure-SPD Schur-complement Cholesky factorization ($H_{\text{aug}}$ and $A H_{\text{aug}}^{-1} A^\top$) with diagonal-relative Tikhonov regularization and iterative refinement, remaining immune to extreme $10^{12}$ active-set scaling disparities.
 3. **Exact First-Order / KKT Verification:**
    - `minimize_lbfgs_b` certifies exact box KKT optimality via $\|P_{[l, u]}(x - \nabla f(x)) - x\|_\infty \le \text{grad\_tol}$.
-   - `solve_elastic_net_cd` and `solve_elastic_net_path` periodically recompute residuals from scratch (eliminating rank-1 update drift) and check exact subgradient KKT conditions across all $p$ features before declaring convergence.
+   - `solve_elastic_net_cd`, `solve_elastic_net_path`, `solve_elastic_net_gram_cd`, and `solve_elastic_net_gram_path` periodically recompute residuals/gradients from scratch (eliminating rank-1 update drift) and check exact subgradient KKT conditions across all $p$ features before declaring convergence. `GramSufficientStats::validate_psd` hard-rejects asymmetric Gram matrices (`InvalidInput`), negative diagonals, Cauchy–Schwarz violations, and indefinite matrices with $\lambda_{\min} < -10^{-8}\lambda_{\max}$ (`NumericalInstability`), while projecting benign subtraction jitter in $[-10^{-8}\lambda_{\max}, 0)$ onto the PSD cone once per regularization path.
    - `solve_lp` and `solve_qp` require simultaneous satisfaction of relative primal feasibility, relative dual stationarity, relative duality gap, and mean complementarity $\mu$.
 4. **Zero-Allocation Hot Loops:** `minimize_lbfgs` cyclic two-loop buffers, `nelder_mead` simplex workspaces, `strong_wolfe_line_search` trial buffers, and `solve_irls` QR workspaces are pre-allocated outside their iteration loops.
 5. **Deterministic Execution:** Every routine in `so-optim` is 100% deterministic for fixed inputs and configuration.
@@ -108,7 +108,7 @@ Detailed mathematical derivations and stability proofs are documented in [Optimi
 
 ## 4. Surface Exposure Contract
 
-- **Rust Umbrella (`statoxide`):** Re-exported as `statoxide::optim` behind the `optim` Cargo feature (included in `kernel` and default `full`), with core traits and configs (`ScalarObjective`, `DiffObjective`, `TwiceDiffObjective`, `Bounds`, `OptimConfig`, `OptimResult`, `OptimStatus`, `LbfgsConfig`, `CoordinateDescentConfig`, `IpmConfig`) in `statoxide::prelude`.
+- **Rust Umbrella (`statoxide`):** Re-exported as `statoxide::optim` behind the `optim` Cargo feature (included in `kernel` and default `full`), with core traits, configs, and Gram-matrix ElasticNet entry points (`ScalarObjective`, `DiffObjective`, `TwiceDiffObjective`, `Bounds`, `OptimConfig`, `OptimResult`, `OptimStatus`, `LbfgsConfig`, `CoordinateDescentConfig`, `GramSufficientStats`, `ValidatedGram`, `center_gram_sufficient_stats`, `solve_elastic_net_gram_cd`, `solve_elastic_net_gram_path`, `IpmConfig`) in `statoxide::prelude`.
 - **Python Facade (`so-py`):** Shipped as `statoxide.optim` (`so.optim`), exposing 1D root/minimization (`brent_root`, `brent_min`, `golden_section_min`), unconstrained/box/second-order/NLS solvers (`nelder_mead`, `powell`, `minimize_bfgs`, `minimize_lbfgs`, `minimize_lbfgs_b`, `minimize_trust_region_ncg`, `minimize_levenberg_marquardt`), non-smooth solvers (`project_simplex`, `compute_lambda_max`, `solve_elastic_net_cd`, `solve_elastic_net_path`, `minimize_fista`), and Mehrotra IPM solvers (`solve_lp`, `solve_quantile_lp`, `solve_qp`).
 
 ---

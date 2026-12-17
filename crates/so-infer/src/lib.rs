@@ -52,7 +52,7 @@ pub use evidence::{
 };
 pub use infer::{
     DenominatorCheck, Explanation, HacBandwidth, HacSpec, Inference, InferenceRequest,
-    InferenceStatus, InferenceVcov, finish_inference_from_se,
+    InferenceStatus, InferenceVcov, MeanHacResult, finish_inference_from_se, hac_mean_test,
 };
 pub use posterior::{
     PosteriorDrawPlan, PosteriorEstimate, PosteriorIntervalKind, PosteriorStatus, ess_basic_matrix,

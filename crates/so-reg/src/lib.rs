@@ -68,7 +68,7 @@ pub use nonparametric::{
 pub use penalized::{
     DebiasedLasso, DebiasedLassoConfig, DebiasedLassoFit, ElasticNetCvFit, ElasticNetModel,
     PenalizedLogitConfig, PenalizedLogitFit, PenalizedLogitModel, RidgeCvCriterion, RidgeCvFit,
-    RidgeFit, RidgeModel,
+    RidgeFit, RidgeGramFit, RidgeModel, solve_ridge_gram,
 };
 pub use quantile::{QuantRegConfig, QuantRegFit, QuantRegModel, QuantRegSeMethod};
 pub use robust::{

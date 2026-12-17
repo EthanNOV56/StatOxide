@@ -37,7 +37,7 @@ pub mod var;
 pub use arima::{
     ArimaConfig, ArimaFit, ArimaModel, ArimaOrder, AutoArima, AutoArimaConfig, AutoArimaCriterion,
     EtsConfig, EtsError, EtsFit, EtsModel, EtsSeasonal, EtsSpec, EtsTrend, ForecastResult,
-    SeasonalOrder, ThetaFit, ThetaModel,
+    HannanRissanenFit, SeasonalOrder, ThetaFit, ThetaModel, hannan_rissanen_arma, is_ar_stationary,
 };
 pub use bootstrap_ts::{
     McsConfig, McsResult, McsStat, SpaConfig, SpaResult, bootstrap_acf_with_plan,

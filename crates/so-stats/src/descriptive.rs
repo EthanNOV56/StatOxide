@@ -435,14 +435,15 @@ fn lerp_sorted_pair(lo: f64, hi: f64, gamma: f64) -> f64 {
     }
 }
 
-/// Evaluate a Hyndman–Fan quantile on an already-sorted non-empty slice.
-pub(crate) fn quantile_sorted(sorted: &[f64], q: f64, method: QuantileMethod) -> f64 {
-    let n = sorted.len();
+/// Resolve the `(i_lo, i_hi, gamma)` bracket indices (`0 <= i_lo <= i_hi < n`) and
+/// interpolation weight `gamma in [0.0, 1.0]` for Hyndman–Fan `method` on a length-`n` slice.
+#[inline]
+fn quantile_bracket(n: usize, q: f64, method: QuantileMethod) -> (usize, usize, f64) {
     if n == 1 || q <= 0.0 {
-        return sorted[0];
+        return (0, 0, 0.0);
     }
     if q >= 1.0 {
-        return sorted[n - 1];
+        return (n - 1, n - 1, 0.0);
     }
     let nf = n as f64;
 
@@ -456,7 +457,8 @@ pub(crate) fn quantile_sorted(sorted: &[f64], q: f64, method: QuantileMethod) ->
             } else {
                 (j as usize) + 1
             };
-            sorted[idx_1based.clamp(1, n) - 1]
+            let idx = idx_1based.clamp(1, n) - 1;
+            (idx, idx, 0.0)
         }
         QuantileMethod::R2 => {
             let h = nf * q;
@@ -465,20 +467,20 @@ pub(crate) fn quantile_sorted(sorted: &[f64], q: f64, method: QuantileMethod) ->
             if (h - j).abs() <= fuzz {
                 let ju = j as usize;
                 if ju == 0 {
-                    sorted[0]
+                    (0, 0, 0.0)
                 } else if ju >= n {
-                    sorted[n - 1]
+                    (n - 1, n - 1, 0.0)
                 } else {
-                    lerp_sorted_pair(sorted[ju - 1], sorted[ju], 0.5)
+                    (ju - 1, ju, 0.5)
                 }
             } else {
-                let ju = ((j as usize) + 1).clamp(1, n);
-                sorted[ju - 1]
+                let idx = ((j as usize) + 1).clamp(1, n) - 1;
+                (idx, idx, 0.0)
             }
         }
         QuantileMethod::R3 => {
-            let idx_1based = (nf * q).round_ties_even().clamp(1.0, nf) as usize;
-            sorted[idx_1based - 1]
+            let idx = ((nf * q).round_ties_even().clamp(1.0, nf) as usize) - 1;
+            (idx, idx, 0.0)
         }
         QuantileMethod::R4
         | QuantileMethod::R5
@@ -498,11 +500,126 @@ pub(crate) fn quantile_sorted(sorted: &[f64], q: f64, method: QuantileMethod) ->
             let h = ((nf + 1.0 - a - b) * q + a).clamp(1.0, nf);
             let j = (h.floor() as usize).clamp(1, n);
             let gamma = h - (j as f64);
-            let lo = sorted[j - 1];
-            let hi = sorted[j.min(n - 1)];
-            lerp_sorted_pair(lo, hi, gamma)
+            (j - 1, j.min(n - 1), gamma)
         }
     }
+}
+
+/// Evaluate a Hyndman–Fan quantile on an already-validated, ascending-sorted non-empty slice.
+#[inline]
+pub(crate) fn quantile_sorted_unchecked(sorted: &[f64], q: f64, method: QuantileMethod) -> f64 {
+    let (i_lo, i_hi, gamma) = quantile_bracket(sorted.len(), q, method);
+    lerp_sorted_pair(sorted[i_lo], sorted[i_hi], gamma)
+}
+
+#[cold]
+#[inline(never)]
+fn err_quantile_empty() -> SoError {
+    SoError::InsufficientObservations {
+        context: "quantile_sorted".to_owned(),
+        required: 1,
+        actual: 0,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn err_quantile_q(q: f64) -> SoError {
+    if !q.is_finite() {
+        SoError::NonFiniteInput {
+            name: "q".to_owned(),
+            index: 0,
+        }
+    } else {
+        SoError::InvalidInput(format!("q must lie in [0, 1], got {q}"))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn err_quantile_endpoints(first: f64, last: f64, n: usize) -> SoError {
+    if !first.is_finite() {
+        SoError::NonFiniteInput {
+            name: "sorted".to_owned(),
+            index: 0,
+        }
+    } else if !last.is_finite() {
+        SoError::NonFiniteInput {
+            name: "sorted".to_owned(),
+            index: n - 1,
+        }
+    } else {
+        SoError::InvalidInput(format!(
+            "quantile_sorted: input slice is not sorted ascending (sorted[0]={first} > sorted[{}]={last})",
+            n - 1
+        ))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn err_quantile_bracket(
+    first: f64,
+    last: f64,
+    i_lo: usize,
+    i_hi: usize,
+    lo: f64,
+    hi: f64,
+) -> SoError {
+    if !lo.is_finite() {
+        SoError::NonFiniteInput {
+            name: "sorted".to_owned(),
+            index: i_lo,
+        }
+    } else if !hi.is_finite() {
+        SoError::NonFiniteInput {
+            name: "sorted".to_owned(),
+            index: i_hi,
+        }
+    } else {
+        SoError::InvalidInput(format!(
+            "quantile_sorted: input slice violates ascending order at bracket [{i_lo}, {i_hi}] ({lo}, {hi}) vs endpoints [{first}, {last}]"
+        ))
+    }
+}
+
+/// Evaluate a Hyndman–Fan (1996) sample quantile (`R1`–`R9`) on an already-sorted non-empty
+/// slice in $O(1)$ time with zero heap allocations.
+///
+/// Validates `sorted` is non-empty, `q in [0, 1]`, finite ordered endpoints
+/// (`sorted[0] <= sorted[n - 1]`), and finite ordered local interpolation bracket
+/// (`sorted[0] <= sorted[i_lo] <= sorted[i_hi] <= sorted[n - 1]`) without scanning the full
+/// slice. Callers remain responsible for passing a globally ascending-sorted slice.
+///
+/// # Errors
+///
+/// Returns [`SoError::InsufficientObservations`] if `sorted` is empty,
+/// [`SoError::NonFiniteInput`] if `q` or any accessed endpoint/bracket entry is non-finite, or
+/// [`SoError::InvalidInput`] if `q` lies outside `[0, 1]` or accessed entries violate ascending
+/// order.
+#[inline]
+pub fn quantile_sorted(sorted: &[f64], q: f64, method: QuantileMethod) -> SoResult<f64> {
+    let n = sorted.len();
+    if n == 0 {
+        return Err(err_quantile_empty());
+    }
+    if !(0.0..=1.0).contains(&q) {
+        return Err(err_quantile_q(q));
+    }
+
+    let first = sorted[0];
+    let last = sorted[n - 1];
+    if !(first.is_finite() && last.is_finite() && first <= last) {
+        return Err(err_quantile_endpoints(first, last, n));
+    }
+
+    let (i_lo, i_hi, gamma) = quantile_bracket(n, q, method);
+    let lo = sorted[i_lo];
+    let hi = sorted[i_hi];
+    if !(lo.is_finite() && hi.is_finite() && lo <= hi && lo >= first && hi <= last) {
+        return Err(err_quantile_bracket(first, last, i_lo, i_hi, lo, hi));
+    }
+    Ok(lerp_sorted_pair(lo, hi, gamma))
 }
 
 /// Compute 1-based average ranks and tie sum $\sum (t_k^3 - t_k)$ on a validated finite slice.
@@ -1058,7 +1175,7 @@ pub fn kurtosis(x: &[f64], fisher: bool, bias: bool) -> SoResult<f64> {
 pub fn quantile(x: &[f64], q: f64, method: QuantileMethod) -> SoResult<f64> {
     validate_probability("q", q)?;
     let sorted = sorted_finite("x", x)?;
-    Ok(quantile_sorted(&sorted, q, method))
+    Ok(quantile_sorted_unchecked(&sorted, q, method))
 }
 
 /// Evaluate multiple quantiles in `[0, 1]` with a single sort of `x`.
@@ -1075,7 +1192,7 @@ pub fn quantiles(x: &[f64], qs: &[f64], method: QuantileMethod) -> SoResult<Vec<
     let sorted = sorted_finite("x", x)?;
     Ok(qs
         .iter()
-        .map(|&q| quantile_sorted(&sorted, q, method))
+        .map(|&q| quantile_sorted_unchecked(&sorted, q, method))
         .collect())
 }
 
@@ -1096,7 +1213,8 @@ pub fn median(x: &[f64]) -> SoResult<f64> {
 /// [`SoError::NumericalInstability`] if $Q_{0.75} - Q_{0.25}$ overflows `f64::MAX`.
 pub fn iqr(x: &[f64], method: QuantileMethod) -> SoResult<f64> {
     let sorted = sorted_finite("x", x)?;
-    let val = quantile_sorted(&sorted, 0.75, method) - quantile_sorted(&sorted, 0.25, method);
+    let val = quantile_sorted_unchecked(&sorted, 0.75, method)
+        - quantile_sorted_unchecked(&sorted, 0.25, method);
     if !val.is_finite() {
         return Err(SoError::NumericalInstability(
             "iqr overflows f64 range".to_owned(),
@@ -1108,13 +1226,13 @@ pub fn iqr(x: &[f64], method: QuantileMethod) -> SoResult<f64> {
 /// Overflow-safe MAD on an already-sorted non-empty finite slice.
 fn mad_from_sorted(sorted: &[f64], scale_to_normal: bool) -> SoResult<f64> {
     let n = sorted.len();
-    let med = quantile_sorted(sorted, 0.5, QuantileMethod::R7);
+    let med = quantile_sorted_unchecked(sorted, 0.5, QuantileMethod::R7);
     let max_abs = sorted[0].abs().max(sorted[n - 1].abs());
     let px = if max_abs > 1.0e300 { POW2_NEG_512 } else { 1.0 };
     let med_s = med * px;
     let mut devs: Vec<f64> = sorted.iter().map(|&v| (v * px - med_s).abs()).collect();
     devs.sort_unstable_by(f64::total_cmp);
-    let raw_s = quantile_sorted(&devs, 0.5, QuantileMethod::R7);
+    let raw_s = quantile_sorted_unchecked(&devs, 0.5, QuantileMethod::R7);
     let val_s = if scale_to_normal {
         raw_s / norm_ppf(0.75)
     } else {
@@ -1222,10 +1340,10 @@ pub fn huber_location(x: &[f64], c: f64, tol: f64, max_iter: usize) -> SoResult<
         ));
     }
     let sorted = sorted_finite("x", x)?;
-    let mut mu = quantile_sorted(&sorted, 0.5, QuantileMethod::R7);
+    let mut mu = quantile_sorted_unchecked(&sorted, 0.5, QuantileMethod::R7);
     let mut devs: Vec<f64> = sorted.iter().map(|&v| (v - mu).abs()).collect();
     devs.sort_unstable_by(f64::total_cmp);
-    let scale = quantile_sorted(&devs, 0.5, QuantileMethod::R7) / norm_ppf(0.75);
+    let scale = quantile_sorted_unchecked(&devs, 0.5, QuantileMethod::R7) / norm_ppf(0.75);
     if scale == 0.0 {
         return Ok(mu);
     }
@@ -1530,9 +1648,9 @@ pub fn describe(x: &[f64]) -> SoResult<DescribeSummary> {
     } else {
         (0.0, 0.0)
     };
-    let q25 = quantile_sorted(&sorted, 0.25, QuantileMethod::R7);
-    let med = quantile_sorted(&sorted, 0.50, QuantileMethod::R7);
-    let q75 = quantile_sorted(&sorted, 0.75, QuantileMethod::R7);
+    let q25 = quantile_sorted_unchecked(&sorted, 0.25, QuantileMethod::R7);
+    let med = quantile_sorted_unchecked(&sorted, 0.50, QuantileMethod::R7);
+    let q75 = quantile_sorted_unchecked(&sorted, 0.75, QuantileMethod::R7);
     let iqr_val = q75 - q25;
     if !iqr_val.is_finite() {
         return Err(SoError::NumericalInstability(

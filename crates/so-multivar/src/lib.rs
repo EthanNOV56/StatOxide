@@ -43,9 +43,10 @@ pub use evt::{
 pub use ica::{FastIca, FastIcaConfig, IcaAlgorithm, IcaFun};
 pub use inference::{
     BoxMResult, GaussianMixture, GmmConfig, GmmCovType, GraphicalLassoResult, HenzeZirklerResult,
-    HotellingResult, LdaModel, ManovaResult, ManovaStat, MardiaTestResult, QdaModel,
-    ShrinkageCovResult, box_m_test, graphical_lasso, henze_zirkler_test, hotelling_t2_1samp,
-    hotelling_t2_2samp, ledoit_wolf_cov, manova, mardia_normality_test, oas_cov,
+    HotellingResult, LdaModel, LowRankLedoitWolfResult, ManovaResult, ManovaStat, MardiaTestResult,
+    QdaModel, ShrinkageCovResult, box_m_test, ewma_cov, graphical_lasso, henze_zirkler_test,
+    hotelling_t2_1samp, hotelling_t2_2samp, ledoit_wolf_cov, ledoit_wolf_cov_low_rank,
+    ledoit_wolf_cov_pairwise_nan, manova, mardia_normality_test, oas_cov,
 };
 pub use pca::{
     CanonicalTest, Cca, FactorAnalysis, FactorAnalysisConfig, FactorMethod, FactorRotation,

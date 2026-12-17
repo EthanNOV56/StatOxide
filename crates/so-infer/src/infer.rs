@@ -4,14 +4,15 @@ use std::collections::HashSet;
 use std::f64::consts::{FRAC_1_SQRT_2, LN_2};
 
 use serde::{Deserialize, Serialize};
-use so_core::{ConfInt, HacKernel, SoError, SoResult, VcovKind};
-use so_linalg::dd_add_with_err;
-use so_special::{erfc, log_norm_sf, ndtri_exp, norm_isf};
+use so_core::{ConfInt, HacKernel, SoError, SoResult, VcovKind, validate_finite_slice};
+use so_linalg::{accurate_mean, dd_add_with_err};
+use so_special::{NeumaierSum, erfc, log_norm_sf, ndtri_exp, norm_isf};
 
 use crate::estimate::{EstimateInner, LeafInfo, LeafRecord};
 use crate::evidence::{CheckOutcome, EvidenceReport, UnverifiedAssumption, VerifiedCheck};
 use crate::reduce::{
-    ClusterScratch, HacReductionMeta, reduce_se_inner, reduce_se_with_meta, validate_design_inner,
+    ClusterScratch, HacReductionMeta, exact_pow2_scale, reduce_hac_1d_normalized, reduce_se_inner,
+    reduce_se_with_meta, validate_design_inner, validate_hac_spec_for_periods,
 };
 
 const REFERENCE_LAW: &str = "asymptotic normal (pointwise, two-sided, first-order)";
@@ -974,5 +975,237 @@ pub(crate) fn run_explain(inner: &EstimateInner, req: &InferenceRequest) -> SoRe
         assumptions,
         diagnostics,
         evidence_snapshot,
+    })
+}
+
+/// Result of lightweight 1D HAC mean inference ([`hac_mean_test`]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MeanHacResult {
+    /// Sample arithmetic mean $\bar{x}$.
+    pub mean: f64,
+    /// HAC standard error of the sample mean ($\sqrt{\hat{\Omega} / n}$).
+    pub se: f64,
+    /// Two-sided asymptotic normal test statistic $\bar{x} / \text{se}$ for $H_0: \mu = 0$.
+    pub t_stat: f64,
+    /// Two-sided asymptotic normal p-value $\operatorname{erfc}(|t| / \sqrt{2})$.
+    pub p_value: f64,
+    /// Estimated long-run variance $\hat{\Omega} = n \cdot \text{se}^2$.
+    pub long_run_variance: f64,
+    /// Resolved kernel bandwidth (`0.0` for `FixedLags(0)` or zero auto-bandwidth).
+    pub bandwidth: f64,
+    /// Observation count $n$.
+    pub n: usize,
+}
+
+/// Lightweight 1D HAC mean inference on a contiguous, regularly-spaced series `x` with zero
+/// `Sample`/`HashMap` overhead and a zero-allocation stack fast path for `n <= 512`.
+///
+/// Shares the exact power-of-two equilibrated kernel and automatic bandwidth selectors
+/// (`Bartlett`, `Parzen`, `QuadraticSpectral`; `FixedLags`, `FixedBandwidth`,
+/// `AutoNeweyWest1994`, `AutoAndrews1991`) with [`crate::Estimate::infer`].
+///
+/// When `small_sample_adjust == true`, scales the long-run variance by $n / (n - 1)$
+/// (matching R `sandwich::NeweyWest(lm(x ~ 1), prewhite = FALSE, adjust = TRUE)`) so that
+/// `HacBandwidth::FixedLags(0)` reproduces the IID sample mean $t$-statistic $\bar{x} / (s / \sqrt{n})$
+/// to machine precision. When `small_sample_adjust == false`, matches raw `Estimate::infer`
+/// and `sandwich::NeweyWest(..., adjust = FALSE)`.
+///
+/// # Errors
+///
+/// Returns [`SoError::InsufficientObservations`] if `x.len() < 2` (or `< 3` for automatic
+/// bandwidth selectors), [`SoError::NonFiniteInput`] if `x` or a `FixedBandwidth` is
+/// non-finite, [`SoError::InvalidInput`] if `x` is constant or `spec` is invalid for `x.len()`,
+/// or [`SoError::NumericalInstability`] if the long-run variance is non-positive or non-finite.
+pub fn hac_mean_test(
+    x: &[f64],
+    spec: HacSpec,
+    small_sample_adjust: bool,
+) -> SoResult<MeanHacResult> {
+    const STACK_SMALL: usize = 256;
+    const STACK_CAP: usize = 512;
+    const POW2_NEG_512: f64 = f64::from_bits(((1023 - 512) as u64) << 52);
+    const POW2_POS_512: f64 = f64::from_bits(((1023 + 512) as u64) << 52);
+
+    let n = x.len();
+    if n < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "hac_mean_test".to_owned(),
+            required: 2,
+            actual: n,
+        });
+    }
+    validate_hac_spec_for_periods(n, spec, "hac_mean_test")?;
+
+    // Single fused pass for finiteness detection, range, and initial sum.
+    let mut min_x = x[0];
+    let mut max_x = x[0];
+    let mut sum_x = 0.0_f64;
+    for &v in x {
+        if v < min_x {
+            min_x = v;
+        }
+        if v > max_x {
+            max_x = v;
+        }
+        sum_x += v;
+    }
+    if !sum_x.is_finite() {
+        validate_finite_slice("x", x)?;
+    }
+    if min_x == max_x {
+        return Err(SoError::InvalidInput(
+            "hac_mean_test: sample has zero variance".to_owned(),
+        ));
+    }
+
+    let nf = n as f64;
+    let max_abs = min_x.abs().max(max_x.abs());
+    let span = max_x - min_x;
+    let pre_scale = if max_abs > 1.0e300 { POW2_NEG_512 } else { 1.0 };
+    let inv_pre_scale = if max_abs > 1.0e300 { POW2_POS_512 } else { 1.0 };
+
+    // Fast well-conditioned two-step centering vs Sterbenz-anchored compensated centering for
+    // huge offsets (e.g. 1e15 + small increments) and extreme binary64 scales.
+    let (mean, anchor, mu0, delta) = if sum_x.is_finite()
+        && pre_scale == 1.0
+        && max_abs < 1.0e140
+        && span > 1.0e-140
+        && max_abs <= 1.0e6 * span
+    {
+        let m0 = sum_x / nf;
+        let mut r_sum = 0.0_f64;
+        for &v in x {
+            r_sum += v - m0;
+        }
+        let d = r_sum / nf;
+        (m0 + d, 0.0, m0, d)
+    } else {
+        let min_s = min_x * pre_scale;
+        let max_s = max_x * pre_scale;
+        let anc = if min_s > 0.0 && max_s <= 2.0 * min_s {
+            min_s
+        } else if max_s < 0.0 && min_s >= 2.0 * max_s {
+            max_s
+        } else {
+            0.0
+        };
+        let mut s = NeumaierSum::new();
+        for &v in x {
+            s.add(v * pre_scale - anc);
+        }
+        let m0 = s.sum() / nf;
+        let mut r = NeumaierSum::new();
+        for &v in x {
+            r.add((v * pre_scale - anc) - m0);
+        }
+        let d = r.sum() / nf;
+        let mean_est = if pre_scale == 1.0 {
+            accurate_mean(x)?
+        } else {
+            ((anc + m0) + d) * inv_pre_scale
+        };
+        (mean_est, anc, m0, d)
+    };
+    if !mean.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "hac_mean_test: sample mean overflowed finite precision".to_owned(),
+        ));
+    }
+
+    let max_dev_scaled = (((max_x * pre_scale - anchor) - mu0) - delta)
+        .abs()
+        .max((((min_x * pre_scale - anchor) - mu0) - delta).abs());
+    if max_dev_scaled == 0.0 {
+        return Err(SoError::InvalidInput(
+            "hac_mean_test: sample has zero variance".to_owned(),
+        ));
+    }
+    let dev_scale = exact_pow2_scale(max_dev_scaled);
+
+    let fill_norm = |dst: &mut [f64]| {
+        if pre_scale == 1.0 && anchor == 0.0 && dev_scale >= f64::MIN_POSITIVE {
+            let inv_dev_scale = 1.0 / dev_scale;
+            for (slot, &xi) in dst.iter_mut().zip(x.iter()) {
+                *slot = ((xi - mu0) - delta) * inv_dev_scale;
+            }
+        } else if pre_scale == 1.0 && dev_scale >= f64::MIN_POSITIVE {
+            let inv_dev_scale = 1.0 / dev_scale;
+            for (slot, &xi) in dst.iter_mut().zip(x.iter()) {
+                *slot = (((xi - anchor) - mu0) - delta) * inv_dev_scale;
+            }
+        } else if pre_scale == 1.0 {
+            for (slot, &xi) in dst.iter_mut().zip(x.iter()) {
+                *slot = (((xi - anchor) - mu0) - delta) / dev_scale;
+            }
+        } else {
+            for (slot, &xi) in dst.iter_mut().zip(x.iter()) {
+                *slot = (((xi * pre_scale - anchor) - mu0) - delta) / dev_scale;
+            }
+        }
+    };
+
+    // Single equilibrated buffer (0 heap allocations for n <= 512). Pass dimensionless scale = 1.0
+    // so sqrt(v_norm) = O(sqrt(n)) is divided by n before multiplying dev_scale, preventing
+    // premature subnormal underflow on dev_scale / n.
+    let (sqrt_v_norm, meta) = if n <= STACK_SMALL {
+        let mut buf = [0.0_f64; STACK_SMALL];
+        let slice = &mut buf[..n];
+        fill_norm(slice);
+        reduce_hac_1d_normalized(slice, 1.0, spec)?
+    } else if n <= STACK_CAP {
+        let mut buf = [0.0_f64; STACK_CAP];
+        let slice = &mut buf[..n];
+        fill_norm(slice);
+        reduce_hac_1d_normalized(slice, 1.0, spec)?
+    } else {
+        let mut buf = vec![0.0_f64; n];
+        fill_norm(&mut buf);
+        reduce_hac_1d_normalized(&buf, 1.0, spec)?
+    };
+
+    let raw_se = if pre_scale == 1.0 {
+        (sqrt_v_norm / nf) * dev_scale
+    } else {
+        ((sqrt_v_norm / nf) * inv_pre_scale) * dev_scale
+    };
+    if !raw_se.is_finite() || raw_se <= 0.0 {
+        return Err(SoError::NumericalInstability(
+            "hac_mean_test: non-positive or non-finite long-run variance".to_owned(),
+        ));
+    }
+
+    let se = if small_sample_adjust {
+        raw_se * (nf / (nf - 1.0)).sqrt()
+    } else {
+        raw_se
+    };
+    if !se.is_finite() || se <= 0.0 {
+        return Err(SoError::NumericalInstability(
+            "hac_mean_test: adjusted standard error is non-positive or non-finite".to_owned(),
+        ));
+    }
+
+    let long_run_variance = (nf * se) * se;
+    if !long_run_variance.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "hac_mean_test: long-run variance overflowed finite precision".to_owned(),
+        ));
+    }
+    let t_stat = mean / se;
+    if !t_stat.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "hac_mean_test: t-statistic overflowed finite precision".to_owned(),
+        ));
+    }
+    let p_value = erfc(t_stat.abs() * FRAC_1_SQRT_2).clamp(0.0, 1.0);
+
+    Ok(MeanHacResult {
+        mean,
+        se,
+        t_stat,
+        p_value,
+        long_run_variance,
+        bandwidth: meta.resolved_bandwidth,
+        n,
     })
 }

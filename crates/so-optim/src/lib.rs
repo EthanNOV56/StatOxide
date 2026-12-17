@@ -65,8 +65,9 @@ pub use newton::{
 };
 pub use proximal::{
     CoordinateDescentConfig, ElasticNetPathResult, ElasticNetResult, FistaConfig,
-    compute_lambda_max, minimize_fista, project_simplex, project_simplex_in_place,
-    solve_elastic_net_cd, solve_elastic_net_path,
+    GramSufficientStats, ValidatedGram, center_gram_sufficient_stats, compute_lambda_max,
+    minimize_fista, project_simplex, project_simplex_in_place, solve_elastic_net_cd,
+    solve_elastic_net_gram_cd, solve_elastic_net_gram_path, solve_elastic_net_path,
 };
 pub use root1d::{
     brent_min, brent_min_try, brent_root, brent_root_try, golden_section_min,

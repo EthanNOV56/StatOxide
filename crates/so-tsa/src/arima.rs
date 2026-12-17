@@ -7,7 +7,10 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult};
-use so_linalg::{Mat, MatRef, solve_discrete_lyapunov, validate_finite_mat};
+use so_linalg::{
+    ColPivQrSolver, ColRef, Mat, MatRef, Par, accurate_mean_and_residuals, solve_discrete_lyapunov,
+    validate_finite_mat,
+};
 use so_optim::{
     Bounds, FiniteDiffObjective, LbfgsConfig, NelderMeadConfig, OptimConfig, ScalarObjective,
     TwiceDiffObjective, brent_min, minimize_lbfgs, minimize_lbfgs_b, nelder_mead,
@@ -17,7 +20,7 @@ use so_special::{NeumaierSum, norm_ppf, norm_sf};
 
 use crate::decomp::{DecomposeKind, StlConfig, classical_decompose, stl_decompose};
 use crate::statespace::{StateInit, StateSpaceSpec, TimeVector};
-use crate::tests_ts::{KpssTrend, kpss_test, pacf};
+use crate::tests_ts::{KpssTrend, kpss_test};
 use crate::utils::{
     HALF_LN_2PI, exact_pow2_scale, info_criteria, invert_symmetric_safe, mean_slice, quad_aba_t,
     serde_mat, validate_series, variance_slice,
@@ -533,50 +536,224 @@ fn arma_kalman_eval(
     })
 }
 
-/// Hannan–Rissanen / Yule–Walker warm start for non-seasonal AR($p$) and MA($q$).
-fn hannan_rissanen_init(z: &[f64], p: usize, q: usize) -> (Vec<f64>, Vec<f64>) {
-    let n = z.len();
-    if p == 0 && q == 0 {
-        return (Vec::new(), Vec::new());
+/// Fitted two-stage Hannan–Rissanen (1982) $\text{ARMA}(p, q)$ model returned by
+/// [`hannan_rissanen_arma`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HannanRissanenFit {
+    /// Autoregressive coefficients $\hat{\phi}_1, \dots, \hat{\phi}_p$.
+    pub ar: Vec<f64>,
+    /// Moving-average coefficients $\hat{\theta}_1, \dots, \hat{\theta}_q$.
+    pub ma: Vec<f64>,
+    /// Implied intercept $\hat{c} = \bar{y}\bigl(1 - \sum_{i=1}^p \hat{\phi}_i\bigr)$.
+    pub intercept: f64,
+    /// Innovation variance $\hat{\sigma}^2 = \frac{1}{n - \max(p, q)}\sum_{t=\max(p, q)}^{n-1} \hat{\varepsilon}_t^2$.
+    pub sigma2: f64,
+    /// Centered causal ARMA recursion innovations $\hat{\varepsilon}_0, \dots, \hat{\varepsilon}_{n-1}$.
+    pub residuals: Vec<f64>,
+}
+
+/// Internal Schur–Cohn / step-down Levinson–Durbin check with explicit root-margin `margin`.
+fn is_ar_stationary_with_margin(phi: &[f64], margin: f64) -> bool {
+    if phi.iter().any(|v| !v.is_finite()) {
+        return false;
     }
-    if q == 0 {
-        // Pure AR(p): Levinson-Durbin Yule-Walker via PACF.
-        if let Ok(pacs) = pacf(z, p) {
-            let mut a = vec![0.0_f64; p];
-            let mut next = vec![0.0_f64; p];
-            for k in 0..p {
-                let rk = pacs[k + 1].clamp(-0.95, 0.95);
-                next[k] = rk;
-                for j in 0..k {
-                    next[j] = a[j] - rk * a[k - 1 - j];
-                }
-                a[..=k].copy_from_slice(&next[..=k]);
-            }
-            return (a, Vec::new());
-        }
-        return (vec![0.0; p], Vec::new());
+    let mut deg = phi.len();
+    while deg > 0 && phi[deg - 1] == 0.0 {
+        deg -= 1;
+    }
+    if deg == 0 {
+        return true;
     }
 
-    // Long AR(m) regression to estimate proxy innovations e_hat_t.
+    // Explicit real unit-root guards at z = +1 and z = -1 for Phi(z) = 1 - sum_{k=1}^deg phi_k z^k.
+    let mut sum_pos = 0.0_f64;
+    let mut sum_neg = 0.0_f64;
+    for (j, &c) in phi.iter().enumerate().take(deg) {
+        sum_pos += c;
+        if j % 2 == 0 {
+            sum_neg -= c;
+        } else {
+            sum_neg += c;
+        }
+    }
+    if 1.0 - sum_pos <= margin || 1.0 - sum_neg <= margin {
+        return false;
+    }
+
+    // Stack fast path for deg <= 32 (zero heap allocation); heap fallback for higher orders.
+    let step_down = |a: &mut [f64], prev: &mut [f64]| -> bool {
+        let limit = 1.0 - margin;
+        for k in (0..deg).rev() {
+            let rk = a[k];
+            if !rk.is_finite() || rk.abs() >= limit {
+                return false;
+            }
+            let denom = 1.0 - rk * rk;
+            if denom <= 0.0 || !denom.is_finite() {
+                return false;
+            }
+            for j in 0..k {
+                prev[j] = (a[j] + rk * a[k - 1 - j]) / denom;
+            }
+            a[..k].copy_from_slice(&prev[..k]);
+        }
+        true
+    };
+
+    if deg <= 32 {
+        let mut a = [0.0_f64; 32];
+        let mut prev = [0.0_f64; 32];
+        a[..deg].copy_from_slice(&phi[..deg]);
+        step_down(&mut a[..deg], &mut prev[..deg])
+    } else {
+        let mut a = phi[..deg].to_vec();
+        let mut prev = vec![0.0_f64; deg];
+        step_down(&mut a, &mut prev)
+    }
+}
+
+/// Schur–Cohn / step-down Levinson–Durbin stationarity criterion for an AR($p$) lag polynomial
+/// $\Phi(z) = 1 - \sum_{k=1}^{p} \phi_k z^k$.
+///
+/// Returns `true` if and only if all entries of `phi` are finite and every root of $\Phi(z) = 0$
+/// lies strictly outside the closed unit disk $|z| > 1$ (including explicit boundary guards at
+/// $z = \pm 1$ and trailing-zero degree trimming).
+///
+/// To check invertibility of a moving-average polynomial $\Theta(z) = 1 + \sum_{k=1}^q \theta_k z^k$,
+/// pass negated coefficients `[-theta_1, ..., -theta_q]`.
+#[must_use]
+pub fn is_ar_stationary(phi: &[f64]) -> bool {
+    let mut deg = phi.len();
+    while deg > 0 && phi[deg - 1] == 0.0 {
+        deg -= 1;
+    }
+    let margin = (deg as f64) * f64::EPSILON;
+    is_ar_stationary_with_margin(phi, margin)
+}
+
+/// Radially contract AR coefficients `phi_k -> r^k * phi_k` via bisection until all reflection
+/// coefficients satisfy strict Schur–Cohn margin `1e-6`.
+fn damp_ar_to_stationary(phi: &mut [f64]) {
+    const TARGET_MARGIN: f64 = 1e-6;
+    if phi.is_empty() || is_ar_stationary_with_margin(phi, TARGET_MARGIN) {
+        return;
+    }
+    let orig = phi.to_vec();
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
+    for _ in 0..40 {
+        let mid = 0.5 * (lo + hi);
+        let mut r_pow = mid;
+        for (dst, &src) in phi.iter_mut().zip(orig.iter()) {
+            *dst = src * r_pow;
+            r_pow *= mid;
+        }
+        if is_ar_stationary_with_margin(phi, TARGET_MARGIN) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let mut r_pow = lo;
+    for (dst, &src) in phi.iter_mut().zip(orig.iter()) {
+        *dst = src * r_pow;
+        r_pow *= lo;
+    }
+}
+
+/// Radially contract MA coefficients `theta_k -> r^k * theta_k` so `1 + sum theta_k z^k`
+/// is strictly invertible.
+fn damp_ma_to_invertible(theta: &mut [f64]) {
+    if theta.is_empty() {
+        return;
+    }
+    let mut neg: Vec<f64> = theta.iter().map(|&v| -v).collect();
+    damp_ar_to_stationary(&mut neg);
+    for (dst, &src) in theta.iter_mut().zip(neg.iter()) {
+        *dst = -src;
+    }
+}
+
+/// Fast sequential QR least-squares solve for centered Hannan–Rissanen stages (zero `OlsModel`
+/// diagnostic overhead).
+fn qr_ls_seq(x: MatRef<'_, f64>, y: &[f64]) -> SoResult<Vec<f64>> {
+    let qr = ColPivQrSolver::factor_with_par(x, None, Par::Seq)?;
+    let sol = qr.solve_ls(ColRef::from_slice(y))?;
+    Ok((0..x.ncols()).map(|j| sol[j]).collect())
+}
+
+/// Minimum sample size required by two-stage Hannan–Rissanen ARMA(`p`, `q`):
+/// - `p == 0 && q == 0`: `2`
+/// - `q == 0` (pure AR): `p + 2`
+/// - `q > 0`: `3 * (p + q + 4)`, guaranteeing $m \ge p + q + 4 > p + q$ and $n_2 \ge p + q + 8$.
+#[inline]
+const fn hannan_rissanen_min_obs(p: usize, q: usize) -> usize {
+    if p == 0 && q == 0 {
+        2
+    } else if q == 0 {
+        p + 2
+    } else {
+        3 * (p + q + 4)
+    }
+}
+
+/// Shared centered two-stage Hannan–Rissanen core for both public [`hannan_rissanen_arma`] and
+/// internal [`ArimaModel::fit`] warm-start initialization.
+fn hannan_rissanen_centered(
+    z: &[f64],
+    p: usize,
+    q: usize,
+    enforce_stability: bool,
+) -> SoResult<(Vec<f64>, Vec<f64>)> {
+    let n = z.len();
+    if p == 0 && q == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let required = hannan_rissanen_min_obs(p, q);
+    if n < required {
+        return Err(SoError::InsufficientObservations {
+            context: if q == 0 {
+                "hannan_rissanen_arma (pure AR)".to_owned()
+            } else {
+                "hannan_rissanen_arma (two-stage ARMA)".to_owned()
+            },
+            required,
+            actual: n,
+        });
+    }
+
+    if q == 0 {
+        let n_ar = n - p;
+        let x_ar = Mat::from_fn(n_ar, p, |row, col| z[p + row - 1 - col]);
+        let mut ar = qr_ls_seq(x_ar.as_ref(), &z[p..])?;
+        if enforce_stability {
+            damp_ar_to_stationary(&mut ar);
+        }
+        return Ok((ar, Vec::new()));
+    }
+
+    // Since n >= 3 * (p + q + 4), n / 3 >= p + q + 4 > p + q and n2 = n - m - max(p, q) >= p + q + 8.
     let m = (p + q + 4)
         .max((n as f64).ln().ceil() as usize + p + q)
         .min(n / 3);
-    if m == 0 || n <= m + p + q + 3 {
-        return (vec![0.0; p], vec![0.0; q]);
-    }
+    let start = p.max(q);
+
+    // Stage 1: Long AR(m) regression via sequential pivoted QR to estimate proxy innovations e_hat.
     let n_m = n - m;
     let y_m = &z[m..];
     let x_m = Mat::from_fn(n_m, m, |row, col| z[m + row - 1 - col]);
-    let Ok(ar_fit) = OlsModel::fit(x_m.as_ref(), y_m, None) else {
-        return (vec![0.0; p], vec![0.0; q]);
-    };
-    let e_hat = ar_fit.residuals;
-
-    // Stage 2: OLS of z_t on z_{t-1..t-p} and e_hat_{t-1..t-q}.
-    let start = p.max(q);
-    if n_m <= start + p + q + 2 {
-        return (vec![0.0; p], vec![0.0; q]);
+    let ar_long = qr_ls_seq(x_m.as_ref(), y_m)?;
+    let mut e_hat = Vec::with_capacity(n_m);
+    for row in 0..n_m {
+        let mut pred = 0.0_f64;
+        for (col, &b) in ar_long.iter().enumerate() {
+            pred += b * z[m + row - 1 - col];
+        }
+        e_hat.push(y_m[row] - pred);
     }
+
+    // Stage 2: Sequential pivoted QR of z_t on lagged (z_{t-1..t-p}, e_hat_{t-1..t-q}).
     let n2 = n_m - start;
     let y2 = &y_m[start..];
     let x2 = Mat::from_fn(n2, p + q, |row, col| {
@@ -587,14 +764,170 @@ fn hannan_rissanen_init(z: &[f64], p: usize, q: usize) -> (Vec<f64>, Vec<f64>) {
             e_hat[idx - 1 - (col - p)]
         }
     });
-    match OlsModel::fit(x2.as_ref(), y2, None) {
-        Ok(fit2) => {
-            let ar_init = fit2.coefficients[..p].to_vec();
-            let ma_init = fit2.coefficients[p..(p + q)].to_vec();
-            (ar_init, ma_init)
-        }
-        Err(_) => (vec![0.0; p], vec![0.0; q]),
+    let coef2 = qr_ls_seq(x2.as_ref(), y2)?;
+    let mut ar = coef2[..p].to_vec();
+    let mut ma = coef2[p..(p + q)].to_vec();
+    if enforce_stability {
+        damp_ar_to_stationary(&mut ar);
+        damp_ma_to_invertible(&mut ma);
     }
+    Ok((ar, ma))
+}
+
+/// Fast two-stage Hannan–Rissanen (1982) $\text{ARMA}(p, q)$ estimator using sequential pivoted
+/// QR without nonlinear Kalman MLE overhead.
+///
+/// 1. Validates monotone minimum sample length (`2` for `(0, 0)`, `p + 2` for `q == 0`,
+///    `3 * (p + q + 4)` for `q > 0`), centers `y` via two-part compensated centering
+///    (`accurate_mean_and_residuals`), and equilibrates $z$ by an exact power of two so AR/MA
+///    estimates are shift- and scale-invariant across $[10^{-100}, 10^{+100}]$ and large offsets.
+/// 2. Fits a Stage-1 long $\text{AR}(m)$ regression ($m = \min(\max(p + q + 4, \lceil\ln n\rceil + p + q), \lfloor n / 3\rfloor)$)
+///    to construct proxy innovations $\hat{e}_t$, then fits Stage-2 least squares of $z_t$ on
+///    $(z_{t-1}, \dots, z_{t-p}, \hat{e}_{t-1}, \dots, \hat{e}_{t-q})$ (or direct $p$-lag OLS when
+///    $q = 0$).
+/// 3. When `enforce_stability == true`, radially contracts non-stationary AR or non-invertible MA
+///    polynomials via Schur–Cohn bisection to guarantee strict stationarity and invertibility.
+/// 4. Evaluates causal ARMA residuals $\hat{\varepsilon}_t$, implied intercept
+///    $\bar{y}(1 - \sum_i \hat{\phi}_i)$, and $\hat{\sigma}^2$ over $t \ge \max(p, q)$.
+///
+/// # Errors
+///
+/// Returns [`SoError::NonFiniteInput`] if `y` contains non-finite values,
+/// [`SoError::InsufficientObservations`] if `y` is too short for the requested `(p, q)` order,
+/// or [`SoError::NumericalInstability`] if an undamped non-invertible MA recursion diverges or
+/// `sigma2` / `intercept` / `residuals` overflow `f64`.
+pub fn hannan_rissanen_arma(
+    y: &[f64],
+    p: usize,
+    q: usize,
+    enforce_stability: bool,
+) -> SoResult<HannanRissanenFit> {
+    validate_series("hannan_rissanen_arma", y, 2)?;
+    let n = y.len();
+    let required = hannan_rissanen_min_obs(p, q);
+    if n < required {
+        return Err(SoError::InsufficientObservations {
+            context: if q == 0 {
+                "hannan_rissanen_arma (pure AR)".to_owned()
+            } else {
+                "hannan_rissanen_arma (two-stage ARMA)".to_owned()
+            },
+            required,
+            actual: n,
+        });
+    }
+
+    let mut min_y = y[0];
+    let mut max_y = y[0];
+    for &v in &y[1..] {
+        if v < min_y {
+            min_y = v;
+        }
+        if v > max_y {
+            max_y = v;
+        }
+    }
+    if min_y == max_y {
+        return Ok(HannanRissanenFit {
+            ar: vec![0.0_f64; p],
+            ma: vec![0.0_f64; q],
+            intercept: min_y,
+            sigma2: 0.0,
+            residuals: vec![0.0_f64; n],
+        });
+    }
+
+    let parts = accurate_mean_and_residuals(y)?;
+    let max_abs_z = parts
+        .residuals
+        .iter()
+        .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    if max_abs_z == 0.0 {
+        return Ok(HannanRissanenFit {
+            ar: vec![0.0_f64; p],
+            ma: vec![0.0_f64; q],
+            intercept: parts.mean,
+            sigma2: 0.0,
+            residuals: vec![0.0_f64; n],
+        });
+    }
+    let scale = exact_pow2_scale(max_abs_z);
+
+    if p == 0 && q == 0 {
+        let mut sse_scaled = NeumaierSum::new();
+        for &r in &parts.residuals {
+            let rs = r / scale;
+            sse_scaled.add(rs * rs);
+        }
+        let sigma2 = ((sse_scaled.sum() / (n as f64)) * scale) * scale;
+        if !sigma2.is_finite() || !parts.mean.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "hannan_rissanen_arma: variance or intercept overflowed f64 range".to_owned(),
+            ));
+        }
+        return Ok(HannanRissanenFit {
+            ar: Vec::new(),
+            ma: Vec::new(),
+            intercept: parts.mean,
+            sigma2,
+            residuals: parts.residuals,
+        });
+    }
+
+    let z_scaled: Vec<f64> = parts.residuals.iter().map(|&v| v / scale).collect();
+    let (ar, ma) = hannan_rissanen_centered(&z_scaled, p, q, enforce_stability)?;
+
+    let mut eps_scaled = vec![0.0_f64; n];
+    let mut residuals = vec![0.0_f64; n];
+    for t in 0..n {
+        let mut pred = 0.0_f64;
+        let p_lim = p.min(t);
+        for i in 0..p_lim {
+            pred += ar[i] * z_scaled[t - 1 - i];
+        }
+        let q_lim = q.min(t);
+        for j in 0..q_lim {
+            pred += ma[j] * eps_scaled[t - 1 - j];
+        }
+        let eps_s = z_scaled[t] - pred;
+        let eps = eps_s * scale;
+        if !eps_s.is_finite() || !eps.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "hannan_rissanen_arma: MA residual recursion diverged or overflowed (try enforce_stability = true)"
+                    .to_owned(),
+            ));
+        }
+        eps_scaled[t] = eps_s;
+        residuals[t] = eps;
+    }
+
+    let one_minus_ar = 1.0 - ar.iter().sum::<f64>();
+    let intercept = parts.mean * one_minus_ar + parts.mean_lo * one_minus_ar;
+    let start_var = p.max(q);
+    let mut sse_scaled = NeumaierSum::new();
+    for &e in &eps_scaled[start_var..] {
+        sse_scaled.add(e * e);
+    }
+    let sigma2 = ((sse_scaled.sum() / ((n - start_var) as f64)) * scale) * scale;
+    if !sigma2.is_finite() || !intercept.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "hannan_rissanen_arma: variance or intercept overflowed f64 range".to_owned(),
+        ));
+    }
+
+    Ok(HannanRissanenFit {
+        ar,
+        ma,
+        intercept,
+        sigma2,
+        residuals,
+    })
+}
+
+/// Hannan–Rissanen warm start for non-seasonal AR($p$) and MA($q$), sharing
+/// [`hannan_rissanen_centered`] with [`hannan_rissanen_arma`].
+fn hannan_rissanen_init(z: &[f64], p: usize, q: usize) -> (Vec<f64>, Vec<f64>) {
+    hannan_rissanen_centered(z, p, q, true).unwrap_or_else(|_| (vec![0.0; p], vec![0.0; q]))
 }
 
 /// ARIMA / SARIMAX estimator using exact Harvey–Gardner Kalman MLE and Jones–Monahan
