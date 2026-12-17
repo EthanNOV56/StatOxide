@@ -1189,130 +1189,798 @@ def render_markdown(
     return body_html, toc, plain_text
 
 
+_SHOWCASE_PYTHON = """\
+import polars as pl
+import statoxide as so
+
+# Zero-copy Arrow PyCapsule table with unit IDs, clusters, and regular time axis
+s = so.infer.sample(df, unit="id", cluster="site", time="day")
+
+# Stage-1 Bernoulli Logit -> counterfactual risk difference (exact pullback, no refit)
+stage = s.fit_logit("converted ~ t + x")
+df_t1 = df.with_columns(pl.lit(1.0).alias("t"))
+df_t0 = df.with_columns(pl.lit(0.0).alias("t"))
+rd = stage.predict_table(s, data=df_t1).mean() - stage.predict_table(s, data=df_t0).mean()
+
+# Switch HC0 / CR0 / Bartlett HAC without refitting + emit schema-v1 EvidenceReport
+se_cr0 = rd.infer("cr0").std_error
+se_hac = rd.infer("hac", kernel="bartlett", lags=3).std_error
+report = rd.evidence("hac", kernel="bartlett", lags=3)  # schema_version == 1
+
+# Paired O(m)-scratch ResamplingPlan with pole-guarded BCa across estimators
+plan = s.resampling_plan("iid", n_replicates=500, seed=42)
+ratio = plan.ols("y30 ~ t + x", term="t") / plan.mean("y30")
+lo, hi = ratio.ci(method="bca", conf_level=0.95).as_tuple()"""
+
+_SHOWCASE_RUST = """\
+use statoxide::prelude::*;
+
+let sample = Sample::new(&ids, Some(&clusters))?.with_time_axis(&times)?;
+let rows = sample.rows();
+
+// Stage-1 OLS pullback -> counterfactual difference without frozen-Stage-1 SE bias
+let stage = OlsModel::fit_stage(&rows, x_mat.as_ref(), &y, "ols_s1")?;
+let mu1 = mean_generated(&stage.predict(&rows, x_t1.as_ref())?)?;
+let mu0 = mean_generated(&stage.predict(&rows, x_t0.as_ref())?)?;
+let diff = mu1.try_sub(&mu0)?;
+
+// Switch HC0 / CR0 / Newey-West HAC without refitting + structured EvidenceReport
+let _hc0 = diff.infer(&InferenceRequest::new(InferenceVcov::Hc0))?;
+let _cr0 = diff.infer(&InferenceRequest::new(InferenceVcov::Cr0))?;
+let hac_req = InferenceRequest::new(InferenceVcov::Hac(HacSpec::newey_west(2)));
+let report = diff.evidence(&hac_req)?;
+assert_eq!(report.schema_version, EVIDENCE_SCHEMA_VERSION);
+
+// Paired O(m)-scratch ResamplingPlan across OLS slope and sample mean (pole-guarded BCa)
+let plan = ResamplingPlan::new(&rows, ResamplingScheme::IidUnits, 400, 42)?;
+let b_slope = OlsModel::bootstrap_with_plan(x_mat.as_ref(), &y, &plan)?.component(1)?;
+let b_mean = bootstrap_mean_with_plan(&plan, &y)?;
+let ci = b_slope.try_div(&b_mean)?.ci(BootstrapCiMethod::Bca, 0.95)?;"""
+
+_SHOWCASE_R = """\
+library(statoxide)
+
+# Attach nominal Sample over base R data.frame / tibble / nanoarrow stream
+s <- so$infer$sample(df, unit = "id", cluster = "site")
+st <- so$infer$fit_ols(s, y30 ~ t)
+a <- so$infer$ols(s, y7 ~ t, term = "t")
+b <- so$infer$stage_term(st, "t")
+m <- so$infer$mean(s, "late", where = "control")
+
+# Composable ratio algebra -> switch HC0 / CR0 without refitting + EvidenceReport
+lift <- (b - a) / m
+so$infer$infer(lift, vcov = "hc0")
+so$infer$infer(lift, vcov = "cr0")
+so$infer$infer_coefs(st, vcov = "cr0")
+ev <- so$infer$evidence(lift, vcov = "cr0")
+
+# Paired cluster bootstrap sharing one nominal ResamplingPlan + BCa + JSON audit
+plan <- so$infer$resampling_plan(s, scheme = "cluster", n_replicates = 500L, seed = 42L)
+b_delta <- so$infer$bootstrap_ols(plan, y30 ~ t, "t") -
+  so$infer$bootstrap_ols(plan, y7 ~ t, "t")
+so$infer$bootstrap_ci(b_delta, method = "bca")
+so$infer$evidence(b_delta, method = "bca", format = "json")"""
+
+_VERIFICATION_ROWS: list[tuple[str, str, str, str, str, str]] = [
+    (
+        "V1",
+        "inference",
+        "Inference",
+        "v1-multi-stage-nonlinear-pullback-frozen-stage-1-se-collapse",
+        "Multi-Stage Pullback",
+        "Exact weighted-QR pullbacks eliminate 2x–5.5x frozen-Stage-1 SE error; <code>&lt; 1e-12</code> vs stacked LU",
+    ),
+    (
+        "V2",
+        "inference",
+        "Inference",
+        "v2-multi-contrast-streaming-vs-squared-meat-underflowoverflow",
+        "Multi-Contrast Streaming",
+        "Row-tiled <code>OnlineScaledHypot</code> &amp; 2176-bit CR0 superaccumulator avoid <code>1e-170</code> squared-meat underflow",
+    ),
+    (
+        "V3",
+        "inference",
+        "Inference",
+        "v3-hdfe-shared-demeaning-preconditions-gram-inflation",
+        "HDFE Preconditions",
+        "<code>PreparedFeOls</code> prevents NaN/singleton Gram inflation; 0-ULP weight scaling over <code>[1e-200, 1e200]</code>",
+    ),
+    (
+        "V4",
+        "resampling",
+        "Time Series",
+        "v4-anchored-two-stack-rolling-qr-causal-recursive-ls",
+        "Rolling QR &amp; Causal RLS",
+        "6.4x–112.3x faster rolling OLS (<code>&lt; 1e-12</code> post-<code>1e300</code> recovery); 0-ULP causal Givens-QR prefix invariance",
+    ),
+    (
+        "V5",
+        "resampling",
+        "Resampling",
+        "v5-bca-acceleration-bound-monotone-pole-crossing",
+        "BCa Pole Guard &amp; <code>SoRng</code>",
+        "Pure-Rust ChaCha8 <code>SoRng</code>; rejects outside-hull <code>p0</code> and <code>1 - a*(z0+z) &lt;= 0</code> pole crossing loudly",
+    ),
+    (
+        "V6",
+        "resampling",
+        "Resampling",
+        "v6-om-scratch-paired-resamplingplan-large-offset-jackknife_deltas",
+        "<code>O(m)</code> Paired Bootstrap",
+        "<code>624 KiB</code> peak RAM vs <code>156.4 MiB</code> materialized (250.7x lower); centered <code>jackknife_deltas</code> safe at <code>1e13</code>",
+    ),
+    (
+        "V7",
+        "resampling",
+        "Time Series",
+        "v7-asymmetric-cross-equation-hac-subgroup-zero-padding-quadraticspectral-psdtaylor",
+        "2-Stage HAC &amp; QS PSD",
+        "Calendar zero-padding, full-lag Bochner PSD <code>QuadraticSpectral</code> + 4-term Taylor; <code>&lt; 1e-13</code> vs R/statsmodels",
+    ),
+    (
+        "V8",
+        "inference",
+        "Inference",
+        "v8-joint-posterior-pairing-stuck-chain-fft-ess-cauchy-ratio-guard",
+        "Posterior Pairing &amp; ESS",
+        "Nominal <code>PosteriorDrawPlan</code>, constant-chain <code>ess_bulk == 1.0</code> short-circuit, Cauchy ratio guard",
+    ),
+    (
+        "V9",
+        "inference",
+        "Inference",
+        "v9-structured-evidencereport-epistemic-split-zero-leak-audit",
+        "<code>EvidenceReport</code> v1",
+        "Strict epistemic split (<code>verified_checks</code> vs <code>unverified_assumptions</code>) with zero raw-data leakage",
+    ),
+    (
+        "V10",
+        "numerics",
+        "Architecture",
+        "v10-so-r2-automatic-ad-lowering-infer-adapter-kernel-only-plugin-decoupling",
+        "<code>so-r2</code> &amp; External Plugins",
+        "10-estimator mature-R 3-way triangulation, <code>--infer-adapter</code>, and kernel-only external plugin rlib proof",
+    ),
+    (
+        "V11",
+        "numerics",
+        "Numerics",
+        "v11-tail-accurate-regularized-beta-and-student-t-asymptotics",
+        "TOMS 708 / Temme <code>betainc</code>",
+        "Even-contracted Jacobi CF, 5th-order Temme &amp; rising-Pochhammer <code>StudentT</code> tails up to <code>df = 1e200</code>",
+    ),
+    (
+        "V12",
+        "numerics",
+        "Numerics",
+        "v12-equilibrated-moments-correlations-and-covariance-shrinkage",
+        "Equilibrated Stats &amp; Shrinkage",
+        "Power-of-two equilibrated moments, correlations &amp; <code>ledoit_wolf_cov</code> / <code>oas_cov</code> across <code>1e±100</code>",
+    ),
+    (
+        "V13",
+        "numerics",
+        "Performance",
+        "v13-continuous-ridge-rank-truncation-and-gram-matrix-regularization",
+        "Ridge Rank &amp; Gram CV",
+        "Continuous SVD Ridge truncation at <code>lambda &gt;= 0</code> + <code>O(p^2)</code> equilibrated Gram ElasticNet CV (<code>0.1198 ms</code>)",
+    ),
+    (
+        "V14",
+        "numerics",
+        "Performance",
+        "v14-explicit-parallelism-linear-algebra-and-nested-rayon-guard",
+        "Explicit-<code>Par</code> Linalg Guard",
+        "Direct <code>faer::linalg</code> <code>_with_par</code> + outer-Rayon guard; <code>SvdSolver(2000x38)</code> <code>530.6 ms -&gt; 1.09–1.52 ms</code>",
+    ),
+    (
+        "V15",
+        "resampling",
+        "Resampling",
+        "v15-paired-block-and-panel-bootstrap-bob-acf-and-streaming-mcsspa",
+        "Block/Panel Boot &amp; BoB-ACF",
+        "<code>BlockBootstrapPlan</code> (<code>PanelTimeBlock</code>), BCa rejection, Künsch BoB-ACF &amp; streaming SPA/MCS (<code>152.6 MiB</code> saved)",
+    ),
+    (
+        "V16",
+        "inference",
+        "Inference",
+        "v16-cross-domain-composable-inference-for-dml-hdfe-and-cox-ph",
+        "Cross-Domain DML/HDFE/Cox",
+        "Cluster-fold DML + ATTE orthogonality, <code>PreparedFeOls</code> Conley–Taber, Cox Efron/Breslow Lin–Wei (<code>&lt;= 1e-16</code> vs R)",
+    ),
+    (
+        "V17",
+        "numerics",
+        "Numerics",
+        "v17-workspace-wide-legacy-numerical-boundary-sweep",
+        "31-Bug Legacy Sweep",
+        "3-regime <code>NoncentralF</code> (<code>14 s -&gt; 0.0 ms</code>), 80-digit Frank copula, zero-weight WLS/GLM/CR2, IV/SEM/Bayes hardening",
+    ),
+    (
+        "V18",
+        "numerics",
+        "Performance",
+        "v18-hot-loop-primitives-low-rank-or-nan-shrinkage-and-hannan-rissanen-arma",
+        "Hot-Loop Primitives &amp; HR-ARMA",
+        "<code>quantile_sorted</code> (<code>25.88 ns</code>), <code>pearson_corr</code> (<code>0.864 us</code>), <code>hac_mean_test</code> (<code>1.438 us</code>), low-rank LW, HR-ARMA (<code>36.58 us</code>)",
+    ),
+]
+
+
+def _render_install_panel(
+    tab_id: str,
+    cmd: str,
+    pkg_label: str,
+    pkg_href: str,
+    doc_label: str,
+    doc_href: str,
+    *,
+    active: bool = False,
+) -> str:
+    hidden_attr = "" if active else " hidden"
+    esc_cmd = html.escape(cmd, quote=True)
+    ext_attr = (
+        ' target="_blank" rel="noopener noreferrer"'
+        if pkg_href.startswith(("http://", "https://"))
+        else ""
+    )
+    return (
+        f'<div class="lp-install-panel" role="tabpanel" data-tab-panel="{tab_id}"{hidden_attr}>'
+        '<div class="lp-install-cmd-row">'
+        '<span class="lp-prompt" aria-hidden="true">$</span>'
+        f'<code class="lp-install-code">{html.escape(cmd)}</code>'
+        '<div class="lp-install-actions">'
+        f'<button type="button" class="copy-btn lp-copy-btn" data-copy="{esc_cmd}" '
+        'aria-label="Copy install command">Copy</button>'
+        f'<a class="lp-pkg-link" href="{html.escape(pkg_href, quote=True)}"{ext_attr}>'
+        f"{html.escape(pkg_label)}</a>"
+        f'<a class="lp-pkg-link lp-pkg-doc" href="{html.escape(doc_href, quote=True)}">'
+        f"{html.escape(doc_label)}</a>"
+        "</div>"
+        "</div>"
+        "</div>"
+    )
+
+
+def _render_arch_pills(items: list[tuple[str, str, str]]) -> str:
+    chips: list[str] = []
+    for name, subtitle, href in items:
+        chips.append(
+            f'<a class="lp-crate-pill" href="{html.escape(href, quote=True)}">'
+            f'<span class="lp-crate-name">{html.escape(name)}</span>'
+            f'<span class="lp-crate-sub">{html.escape(subtitle)}</span>'
+            "</a>"
+        )
+    return "".join(chips)
+
+
 def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], str]:
-    """Render the dedicated inviting StatOxide documentation landing page."""
-    body = """
-<section class="hero">
-  <div class="hero-logo">
-    <img src="assets/brand/statoxide.svg" alt="StatOxide" class="logo-light" width="340">
-    <img src="assets/brand/statoxide-dark.svg" alt="StatOxide" class="logo-dark" width="340">
-  </div>
-  <p class="hero-tagline"><strong>So we know more. So we know sooner.</strong></p>
-  <p class="hero-sub">
-    Pure-Rust statistical computing with composable three-paradigm inference,
-    zero-copy Python &amp; R surfaces, and an R-to-Rust compiler.
-  </p>
-  <div class="pill-row">
-    <span class="pill">MIT OR Apache-2.0</span>
-    <span class="pill pill-accent">v0.6.0</span>
-    <span class="pill">20 Pure-Rust Crates</span>
-    <span class="pill">#![forbid(unsafe_code)] (19/20 crates)</span>
-  </div>
-  <div class="cta-row">
-    <a class="btn btn-primary" href="docs/user-guide/index.html">Read User Guide</a>
-    <a class="btn btn-secondary" href="docs/verification/index.html">Verification Corpus (V1–V18)</a>
-    <a class="btn btn-secondary" href="crates/so-autodiff/index.html">Standalone so-autodiff</a>
-    <a class="btn btn-ghost" href="overview.html">Full Capability Matrix</a>
+    """Render the full-bleed StatOxide open-source product homepage."""
+    install_panels = "\n".join(
+        [
+            _render_install_panel(
+                "rust",
+                "cargo add statoxide",
+                "crates.io",
+                "https://crates.io/crates/statoxide",
+                "README",
+                "crates/statoxide/index.html",
+                active=True,
+            ),
+            _render_install_panel(
+                "python",
+                "pip install statoxide",
+                "PyPI",
+                "https://pypi.org/project/statoxide/",
+                "README",
+                "py-statoxide/index.html",
+            ),
+            _render_install_panel(
+                "r",
+                'install.packages("statoxide", repos = c("https://ethannov56.r-universe.dev", "https://cloud.r-project.org"))',
+                "R-universe",
+                "https://ethannov56.r-universe.dev/statoxide",
+                "Spec",
+                "docs/developer/specifications/surface/r-statoxide.html",
+            ),
+            _render_install_panel(
+                "so-r2",
+                "cargo install so-r2",
+                "crates.io",
+                "https://crates.io/crates/so-r2",
+                "README",
+                "crates/so-r2/index.html",
+            ),
+        ]
+    )
+
+    py_html = highlight_code(_SHOWCASE_PYTHON, "python")
+    rs_html = highlight_code(_SHOWCASE_RUST, "rust")
+    r_html = highlight_code(_SHOWCASE_R, "r")
+
+    surface_pills = _render_arch_pills(
+        [
+            ("statoxide", "Rust umbrella (840 prelude)", "crates/statoxide/index.html"),
+            ("so-py", "Python abi3 + Arrow", "py-statoxide/index.html"),
+            ("so-r2", "Zero-C R-to-Rust compiler", "crates/so-r2/index.html"),
+            ("r-statoxide", "Companion R (savvy)", "docs/developer/specifications/surface/r-statoxide.html"),
+        ]
+    )
+    domain_pills = _render_arch_pills(
+        [
+            ("so-stats", "Tests, KDE & BCa", "docs/developer/specifications/domain/so-stats.html"),
+            ("so-reg", "OLS, GLM, LMM & GAM", "docs/developer/specifications/domain/so-reg.html"),
+            ("so-panel", "HDFE, IV, DiD & RDD", "docs/developer/specifications/domain/so-panel.html"),
+            ("so-tsa", "Kalman, ARIMA & GARCH", "docs/developer/specifications/domain/so-tsa.html"),
+            ("so-learners", "Honest RF, GRF & GBDT", "docs/developer/specifications/domain/so-learners.html"),
+            ("so-causal", "DML, CATE & ADMG ID", "docs/developer/specifications/domain/so-causal.html"),
+            ("so-survival", "Cox PH, AFT & Fine–Gray", "docs/developer/specifications/domain/so-survival.html"),
+            ("so-multivar", "SEM, Shrinkage & Copulas", "docs/developer/specifications/domain/so-multivar.html"),
+            ("so-bayes", "PPL, NUTS, ADVI & LOO", "docs/developer/specifications/domain/so-bayes.html"),
+        ]
+    )
+    kernel_pills = _render_arch_pills(
+        [
+            ("so-core", "ChaCha8 RNG & Views", "docs/developer/specifications/kernel/so-core.html"),
+            ("so-special", "TOMS 708, FFT & Quad", "docs/developer/specifications/kernel/so-special.html"),
+            ("so-linalg", "faer Explicit-Par", "docs/developer/specifications/kernel/so-linalg.html"),
+            ("so-autodiff", "Static Reverse AD & HVP", "docs/developer/specifications/kernel/so-autodiff.html"),
+            ("so-optim", "IPM, L-BFGS-B & CD", "docs/developer/specifications/kernel/so-optim.html"),
+            ("so-dist", "55 Dists & Bijectors", "docs/developer/specifications/kernel/so-dist.html"),
+            ("so-formula", "Wilkinson & fixest", "docs/developer/specifications/kernel/so-formula.html"),
+            ("so-infer", "3-Paradigm Pullbacks", "docs/developer/specifications/kernel/so-infer.html"),
+        ]
+    )
+
+    v_rows_html: list[str] = []
+    for vid, cat, badge, anchor, label_html, guarantee_html in _VERIFICATION_ROWS:
+        href = f"docs/verification/adversarial-numerical-boundaries.html#{anchor}"
+        v_rows_html.append(
+            f'<tr data-category="{cat}">'
+            f'<td><span class="lp-vid">{vid}</span></td>'
+            f'<td><span class="lp-cat-pill lp-cat-{cat}">{badge}</span></td>'
+            f'<td><a href="{href}">{label_html}</a></td>'
+            f"<td>{guarantee_html}</td>"
+            "</tr>"
+        )
+
+    body = f"""
+<section class="lp-hero" id="top">
+  <div class="lp-hero-bg" aria-hidden="true"></div>
+  <div class="lp-container lp-hero-inner">
+    <a class="lp-badge" href="changelog.html">
+      <span class="lp-badge-dot" aria-hidden="true"></span>
+      <span>v0.6.0 &middot; MIT OR Apache-2.0 &middot; Pure Rust &middot; 19/20 #![forbid(unsafe_code)]</span>
+      <span class="lp-badge-arrow" aria-hidden="true">&rarr;</span>
+    </a>
+
+    <h1 class="lp-hero-title">
+      Statistical computing &amp; composable inference in <span class="lp-accent-text">pure Rust.</span>
+    </h1>
+
+    <p class="lp-tagline">So we know more. So we know sooner.</p>
+
+    <p class="lp-hero-sub">
+      An acyclic 20-crate numerical stack unifying classical statistics, econometrics, time series,
+      survival, causal inference, ML learners, and Bayesian PPL &mdash; exposed through zero-copy
+      Rust, Python, and R surfaces plus the <code>so-r2</code> R-to-Rust compiler.
+    </p>
+
+    <div class="lp-cta-row">
+      <a class="btn btn-primary btn-lg" href="docs/user-guide/index.html">Get Started</a>
+      <a class="btn btn-secondary btn-lg" href="docs/verification/index.html">Verification Corpus (V1–V18)</a>
+      <a class="btn btn-secondary btn-lg" href="https://github.com/EthanNOV56/StatOxide" target="_blank" rel="noopener noreferrer">View on GitHub</a>
+      <a class="btn btn-ghost btn-lg" href="overview.html">Capability Matrix &rarr;</a>
+    </div>
+
+    <div class="lp-install-shell" data-tab-group="install">
+      <div class="lp-install-tabs" role="tablist" aria-label="Install StatOxide by surface">
+        <button type="button" class="lp-tab is-active" role="tab" aria-selected="true" data-tab="rust">Rust</button>
+        <button type="button" class="lp-tab" role="tab" aria-selected="false" data-tab="python">Python</button>
+        <button type="button" class="lp-tab" role="tab" aria-selected="false" data-tab="r">R</button>
+        <button type="button" class="lp-tab" role="tab" aria-selected="false" data-tab="so-r2">so-r2</button>
+      </div>
+      <div class="lp-install-body">
+        {install_panels}
+      </div>
+    </div>
   </div>
 </section>
 
-<section class="metrics-grid" aria-label="Verified ecosystem metrics">
-  <div class="metric-card"><div class="metric-val">20</div><div class="metric-lbl">Workspace Crates</div></div>
-  <div class="metric-card"><div class="metric-val">137</div><div class="metric-lbl">External Deps (0 <code>rand</code>)</div></div>
-  <div class="metric-card"><div class="metric-val">527</div><div class="metric-lbl">Rust Tests Passing</div></div>
-  <div class="metric-card"><div class="metric-val">607</div><div class="metric-lbl">Live Oracles (0 xfail)</div></div>
-  <div class="metric-card"><div class="metric-val">1,580</div><div class="metric-lbl">Native R Tests</div></div>
-  <div class="metric-card"><div class="metric-val">15</div><div class="metric-lbl">Python &amp; R Submodules</div></div>
+<section class="lp-metrics-band" aria-label="Verified ecosystem metrics">
+  <div class="lp-container">
+    <div class="lp-metrics-grid">
+      <div class="lp-metric">
+        <div class="lp-metric-val">20</div>
+        <div class="lp-metric-lbl">Workspace Crates</div>
+        <div class="lp-metric-meta">0 <code>rand</code> &middot; 19/20 no-unsafe</div>
+      </div>
+      <div class="lp-metric">
+        <div class="lp-metric-val">528</div>
+        <div class="lp-metric-lbl">Rust Tests Passing</div>
+        <div class="lp-metric-meta">19 Rust crates green</div>
+      </div>
+      <div class="lp-metric">
+        <div class="lp-metric-val">607</div>
+        <div class="lp-metric-lbl">Live Oracles (0 xfail)</div>
+        <div class="lp-metric-meta">SciPy, statsmodels, R, PyMC</div>
+      </div>
+      <div class="lp-metric">
+        <div class="lp-metric-val">1,580</div>
+        <div class="lp-metric-lbl">Native R Tests</div>
+        <div class="lp-metric-meta"><code>r-statoxide</code> &middot; R CMD check 0/0/0</div>
+      </div>
+      <div class="lp-metric">
+        <div class="lp-metric-val">18</div>
+        <div class="lp-metric-lbl">Adversarial Proofs (V1–V18)</div>
+        <div class="lp-metric-meta">Executable boundary corpus</div>
+      </div>
+      <div class="lp-metric">
+        <div class="lp-metric-val">15</div>
+        <div class="lp-metric-lbl">Python &amp; R Submodules</div>
+        <div class="lp-metric-meta"><code>abi3</code> Arrow &amp; <code>savvy</code></div>
+      </div>
+    </div>
+  </div>
 </section>
 
-<h2 id="explore-statoxide">Explore StatOxide<a class="anchor-link" href="#explore-statoxide">#</a></h2>
-<div class="card-grid">
-  <a class="card" href="docs/user-guide/index.html">
-    <h3>Multi-Surface Quickstarts</h3>
-    <p>Install and run Rust (<code>statoxide</code>), Python (<code>abi3</code> + Arrow PyCapsule), R (<code>r-statoxide</code>), and <code>so-r2</code> across all 9 modeling domains.</p>
-  </a>
-  <a class="card" href="docs/verification/composable-inference-and-resampling.html">
-    <h3>Composable Inference (<code>so-infer</code>)</h3>
-    <p>Multi-stage pullbacks (<code>OlsStage</code>, <code>LogitStage</code>, external plugins), DML/HDFE/Cox PH bridges, <code>HC0</code>/<code>CR0</code>/<code>HAC</code>/<code>DriscollKraay</code>, <code>BlockBootstrapPlan</code>, <code>PosteriorEstimate</code>, and <code>EvidenceReport</code>.</p>
-  </a>
-  <a class="card" href="docs/verification/adversarial-numerical-boundaries.html">
-    <h3>Verification Corpus (V1–V18)</h3>
-    <p>Eighteen mathematically proven adversarial boundary benchmarks: BCa pole crossing, TOMS 708/Temme <code>betainc</code>, explicit-<code>Par</code> linalg, paired <code>BlockBootstrapPlan</code>, cross-domain DML/HDFE/Cox, and hot-loop primitives.</p>
-  </a>
-  <a class="card" href="crates/so-autodiff/index.html">
-    <h3>Standalone <code>so-autodiff</code></h3>
-    <p>Pure-Rust <code>Dual</code>/<code>HyperDual</code>, static compiled reverse <code>CompiledGraph</code> with zero-alloc <code>EvalWorkspace</code>, reverse Cholesky pullback, and exact <code>O(|G|)</code> HVP.</p>
-  </a>
-  <a class="card" href="crates/so-r2/index.html">
-    <h3><code>so-r2</code> R-to-Rust Compiler</h3>
-    <p>Zero-C-dep compiler translating unmodified R estimators with automatic <code>so-autodiff</code> gradients and opt-in <code>--infer-adapter</code> wrappers (26/26 tests).</p>
-  </a>
-  <a class="card" href="docs/developer/architecture/overview.html">
-    <h3>3-Tier Workspace Architecture</h3>
-    <p>Mechanically enforced acyclic <code>kernel &rarr; domain &rarr; surface</code> DAG, zero-copy memory model, ADRs 001–003, and 17 crate specifications.</p>
-  </a>
-</div>
+<section class="lp-section" id="composable-inference">
+  <div class="lp-container">
+    <div class="lp-showcase-grid">
+      <div class="lp-showcase-copy">
+        <div class="lp-eyebrow">Composable Inference &middot; so-infer</div>
+        <h2 class="lp-section-title">One sampling design.<br>Three inference paradigms.</h2>
+        <p class="lp-section-lead">
+          <code>so-infer</code> carries nominal unit, cluster, and calendar-time identity across
+          models so derived ratios, counterfactual contrasts, and multi-stage pipelines propagate
+          uncertainty without refitting or accidental cross-sample pairing.
+        </p>
+        <ul class="lp-feature-list">
+          <li>
+            <strong>Multi-stage reverse pullbacks:</strong> <code>OlsStage</code>, <code>LogitStage</code>,
+            cross-domain DML/HDFE/Cox bridges, and kernel-only external plugins propagate Stage-1
+            uncertainty with <code>HC0</code>, <code>CR0</code>, full-lag Bochner-PSD <code>HAC</code>,
+            and panel <code>DriscollKraay</code>.
+          </li>
+          <li>
+            <strong><code>O(m)</code>-scratch paired resampling:</strong> Shared nominal
+            <code>ResamplingPlan</code> and <code>BlockBootstrapPlan</code> cut paired bootstrap peak
+            memory from <code>156.4 MiB</code> to <code>624 KiB</code> with pole-guarded BCa.
+          </li>
+          <li>
+            <strong>Joint posteriors &amp; auditable evidence:</strong> 2D chain-preserving
+            <code>PosteriorEstimate</code> algebra and schema-v1 <code>EvidenceReport</code> JSON
+            separating <code>verified_checks</code> from <code>unverified_assumptions</code>.
+          </li>
+        </ul>
+        <div class="lp-inline-links">
+          <a class="lp-arrow-link" href="docs/verification/composable-inference-and-resampling.html">
+            Read Composable Inference Verification &rarr;
+          </a>
+          <a class="lp-arrow-link lp-arrow-muted" href="docs/developer/decisions/ADR-003-composable-inference.html">
+            ADR-003 &rarr;
+          </a>
+        </div>
+      </div>
 
-<h2 id="install-surfaces">Install Across Surfaces<a class="anchor-link" href="#install-surfaces">#</a></h2>
-<div class="install-grid">
-  <div class="install-card">
-    <div class="install-head">Rust (crates.io) &bull; <a href="crates/statoxide/index.html">README</a></div>
-    <pre><code>cargo add statoxide</code></pre>
+      <div class="lp-code-window" data-tab-group="showcase">
+        <div class="lp-code-topbar">
+          <div class="lp-code-tabs" role="tablist" aria-label="Composable inference language examples">
+            <button type="button" class="lp-code-tab is-active" role="tab" aria-selected="true" data-tab="python">Python</button>
+            <button type="button" class="lp-code-tab" role="tab" aria-selected="false" data-tab="rust">Rust</button>
+            <button type="button" class="lp-code-tab" role="tab" aria-selected="false" data-tab="r">R</button>
+          </div>
+          <button type="button" class="copy-btn lp-window-copy" data-copy-tab-group="showcase" aria-label="Copy active code example">Copy</button>
+        </div>
+        <div class="lp-code-panel" role="tabpanel" data-tab-panel="python">
+          <pre><code class="lang-python">{py_html}</code></pre>
+        </div>
+        <div class="lp-code-panel" role="tabpanel" data-tab-panel="rust" hidden>
+          <pre><code class="lang-rust">{rs_html}</code></pre>
+        </div>
+        <div class="lp-code-panel" role="tabpanel" data-tab-panel="r" hidden>
+          <pre><code class="lang-r">{r_html}</code></pre>
+        </div>
+      </div>
+    </div>
   </div>
-  <div class="install-card">
-    <div class="install-head">Python (PyPI) &bull; <a href="py-statoxide/index.html">README</a></div>
-    <pre><code>pip install statoxide</code></pre>
-  </div>
-  <div class="install-card">
-    <div class="install-head">R (R-universe) &bull; <a href="https://github.com/EthanNOV56/r-statoxide" target="_blank" rel="noopener noreferrer">r-statoxide</a></div>
-    <pre><code>install.packages("statoxide", repos = c("https://ethannov56.r-universe.dev", "https://cloud.r-project.org"))</code></pre>
-  </div>
-  <div class="install-card">
-    <div class="install-head">R-to-Rust Compiler &bull; <a href="crates/so-r2/index.html">README</a></div>
-    <pre><code>cargo install so-r2</code></pre>
-  </div>
-</div>
+</section>
 
-<h2 id="verification-highlights">Verification Highlights (V1–V18)<a class="anchor-link" href="#verification-highlights">#</a></h2>
-<div class="table-wrap">
-  <table>
-    <thead>
-      <tr><th>ID</th><th>Boundary / Proof</th><th>Verified Guarantee</th></tr>
-    </thead>
-    <tbody>
-      <tr><td><strong>V1</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v1-multi-stage-nonlinear-pullback-frozen-stage-1-se-collapse">Multi-Stage Pullback</a></td><td>Exact weighted-QR pullbacks eliminate 2x–5.5x frozen-Stage-1 SE error; <code>&lt; 1e-12</code> vs stacked LU</td></tr>
-      <tr><td><strong>V2</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v2-multi-contrast-streaming-vs-squared-meat-underflowoverflow">Multi-Contrast Streaming</a></td><td>Row-tiled <code>OnlineScaledHypot</code> &amp; 2176-bit CR0 superaccumulator avoid <code>1e-170</code> squared-meat underflow</td></tr>
-      <tr><td><strong>V3</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v3-hdfe-shared-demeaning-preconditions-gram-inflation">HDFE Preconditions</a></td><td><code>PreparedFeOls</code> prevents NaN/singleton Gram inflation; 0-ULP weight scaling over <code>[1e-200, 1e200]</code></td></tr>
-      <tr><td><strong>V4</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v4-anchored-two-stack-rolling-qr-causal-recursive-ls">Rolling QR &amp; Causal RLS</a></td><td>6.4x–112.3x faster rolling OLS (<code>&lt; 1e-12</code> post-<code>1e300</code> recovery); 0-ULP causal Givens-QR prefix invariance</td></tr>
-      <tr><td><strong>V5</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v5-bca-acceleration-bound-monotone-pole-crossing">BCa Pole Guard &amp; <code>SoRng</code></a></td><td>Pure-Rust ChaCha8 <code>SoRng</code>; rejects outside-hull <code>p0</code> and <code>1 - a*(z0+z) &lt;= 0</code> pole crossing loudly</td></tr>
-      <tr><td><strong>V6</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v6-om-scratch-paired-resamplingplan-large-offset-jackknife_deltas"><code>O(m)</code> Paired Bootstrap</a></td><td><code>624 KiB</code> peak RAM vs <code>156.4 MiB</code> materialized (250.7x lower); centered <code>jackknife_deltas</code> safe at <code>1e13</code></td></tr>
-      <tr><td><strong>V7</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v7-asymmetric-cross-equation-hac-subgroup-zero-padding-quadraticspectral-psdtaylor">2-Stage HAC &amp; QS PSD</a></td><td>Calendar zero-padding, full-lag Bochner PSD <code>QuadraticSpectral</code> + 4-term Taylor; <code>&lt; 1e-13</code> vs R/statsmodels</td></tr>
-      <tr><td><strong>V8</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v8-joint-posterior-pairing-stuck-chain-fft-ess-cauchy-ratio-guard">Posterior Pairing &amp; ESS</a></td><td>Nominal <code>PosteriorDrawPlan</code>, constant-chain <code>ess_bulk == 1.0</code> short-circuit, Cauchy ratio guard</td></tr>
-      <tr><td><strong>V9</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v9-structured-evidencereport-epistemic-split-zero-leak-audit"><code>EvidenceReport</code> v1</a></td><td>Strict epistemic split (<code>verified_checks</code> vs <code>unverified_assumptions</code>) with zero raw-data leakage</td></tr>
-      <tr><td><strong>V10</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v10-so-r2-automatic-ad-lowering-infer-adapter-kernel-only-plugin-decoupling"><code>so-r2</code> &amp; External Plugins</a></td><td>10-estimator mature-R 3-way triangulation, <code>--infer-adapter</code>, and kernel-only external plugin rlib proof</td></tr>
-      <tr><td><strong>V11</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v11-tail-accurate-regularized-beta-and-student-t-asymptotics">TOMS 708 / Temme <code>betainc</code></a></td><td>Even-contracted Jacobi CF, 5th-order Temme &amp; rising-Pochhammer <code>StudentT</code> tails up to <code>df = 1e200</code></td></tr>
-      <tr><td><strong>V12</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v12-equilibrated-moments-correlations-and-covariance-shrinkage">Equilibrated Stats &amp; Shrinkage</a></td><td>Power-of-two equilibrated moments, correlations &amp; <code>ledoit_wolf_cov</code> / <code>oas_cov</code> across <code>1e±100</code></td></tr>
-      <tr><td><strong>V13</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v13-continuous-ridge-rank-truncation-and-gram-matrix-regularization">Ridge Rank &amp; Gram CV</a></td><td>Continuous SVD Ridge truncation at <code>lambda &gt;= 0</code> + <code>O(p^2)</code> equilibrated Gram ElasticNet CV (<code>0.1198 ms</code>)</td></tr>
-      <tr><td><strong>V14</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v14-explicit-parallelism-linear-algebra-and-nested-rayon-guard">Explicit-<code>Par</code> Linalg Guard</a></td><td>Direct <code>faer::linalg</code> <code>_with_par</code> + outer-Rayon guard; <code>SvdSolver(2000x38)</code> <code>530.6 ms -&gt; 1.09–1.52 ms</code></td></tr>
-      <tr><td><strong>V15</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v15-paired-block-and-panel-bootstrap-bob-acf-and-streaming-mcsspa">Block/Panel Boot &amp; BoB-ACF</a></td><td><code>BlockBootstrapPlan</code> (<code>PanelTimeBlock</code>), BCa rejection, Künsch BoB-ACF &amp; streaming SPA/MCS (<code>152.6 MiB</code> saved)</td></tr>
-      <tr><td><strong>V16</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v16-cross-domain-composable-inference-for-dml-hdfe-and-cox-ph">Cross-Domain DML/HDFE/Cox</a></td><td>Cluster-fold DML + ATTE orthogonality, <code>PreparedFeOls</code> Conley–Taber, Cox Efron/Breslow Lin–Wei (<code>&lt;= 1e-16</code> vs R)</td></tr>
-      <tr><td><strong>V17</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v17-workspace-wide-legacy-numerical-boundary-sweep">31-Bug Legacy Sweep</a></td><td>3-regime <code>NoncentralF</code> (<code>14 s -&gt; 0.0 ms</code>), 80-digit Frank copula, zero-weight WLS/GLM/CR2, IV/SEM/Bayes hardening</td></tr>
-      <tr><td><strong>V18</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v18-hot-loop-primitives-low-rank-or-nan-shrinkage-and-hannan-rissanen-arma">Hot-Loop Primitives &amp; HR-ARMA</a></td><td><code>quantile_sorted</code> (<code>25.88 ns</code>), <code>pearson_corr</code> (<code>0.864 us</code>), <code>hac_mean_test</code> (<code>1.438 us</code>), low-rank LW, HR-ARMA (<code>36.58 us</code>)</td></tr>
-    </tbody>
-  </table>
-</div>
+<section class="lp-section lp-section-tinted" id="engineering-pillars">
+  <div class="lp-container">
+    <div class="lp-section-head">
+      <div class="lp-eyebrow">Core Engineering Pillars</div>
+      <h2 class="lp-section-title">Built from numerical first principles</h2>
+      <p class="lp-section-lead">
+        Zero C/Fortran BLAS linking fragility, zero duplicated algorithms across surfaces,
+        and every performance or numerical claim backed by an executable test or benchmark.
+      </p>
+    </div>
+
+    <div class="lp-pillars-grid">
+      <article class="lp-pillar-card">
+        <div class="lp-pillar-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="6" cy="6" r="2.5"></circle>
+            <circle cx="18" cy="6" r="2.5"></circle>
+            <circle cx="12" cy="18" r="2.5"></circle>
+            <path d="M8.2 7.2L10.8 15.8M15.8 7.2L13.2 15.8M8.5 6h7"></path>
+          </svg>
+        </div>
+        <h3>Composable Three-Paradigm Inference (<code>so-infer</code>)</h3>
+        <p>
+          Unifies first-order influence-function pullbacks (<code>OlsStage</code>, <code>LogitStage</code>,
+          DML/HDFE/Cox PH bridges, external kernel-only plugins), <code>O(m)</code>-scratch paired
+          <code>ResamplingPlan</code> &amp; <code>BlockBootstrapPlan</code>, and joint Bayesian
+          <code>PosteriorEstimate</code> behind one machine-readable <code>EvidenceReport</code>.
+        </p>
+        <div class="lp-pillar-tags">
+          <span>HC0 / CR0 / HAC / DK</span>
+          <span>O(m) Paired BCa</span>
+          <span>schema_version = 1</span>
+        </div>
+        <a class="lp-card-link" href="docs/verification/composable-inference-and-resampling.html">
+          Explore so-infer &rarr;
+        </a>
+      </article>
+
+      <article class="lp-pillar-card">
+        <div class="lp-pillar-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+          </svg>
+        </div>
+        <h3>Verified <code>--release</code> Performance &amp; Hot-Loop Primitives</h3>
+        <p>
+          Zero-alloc hot paths and explicit-<code>Par</code> <code>faer::linalg</code>
+          <code>_with_par</code> solvers guarded against nested Rayon contention:
+          <code>25.88 ns</code> <code>quantile_sorted</code>, <code>0.864 us</code>
+          <code>pearson_corr</code>, <code>0.1198 ms</code> Gram ElasticNet CV,
+          <code>1.09–1.52 ms</code> <code>SvdSolver(2000x38)</code>,
+          <code>624 KiB</code> vs <code>156.4 MiB</code> paired bootstrap, and
+          <code>14 s -&gt; 0.0 ms</code> <code>NoncentralF</code>.
+        </p>
+        <div class="lp-pillar-tags">
+          <span>25.88 ns quantile</span>
+          <span>~127x SVD</span>
+          <span>250.7x lower RAM</span>
+        </div>
+        <a class="lp-card-link" href="docs/verification/reproducibility-manifest.html">
+          Reproducibility &amp; Benchmarks &rarr;
+        </a>
+      </article>
+
+      <article class="lp-pillar-card">
+        <div class="lp-pillar-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 17l6-6-6-6"></path>
+            <path d="M12 19h8"></path>
+            <path d="M14 5h6v6"></path>
+            <path d="M20 5l-7 7"></path>
+          </svg>
+        </div>
+        <h3>Standalone <code>so-autodiff</code> &amp; Zero-C <code>so-r2</code> Compiler</h3>
+        <p>
+          Use <code>so-autodiff</code> standalone for forward <code>Dual</code>/<code>HyperDual</code>,
+          static reverse <code>CompiledGraph</code> with zero-alloc <code>EvalWorkspace</code>, reverse
+          Cholesky pullback, and exact <code>O(|G|)</code> HVP &mdash; or run zero-C <code>so-r2</code>
+          (26/26 tests) to lower unmodified R estimators into panic-free Rust with automatic AD gradients
+          and <code>--infer-adapter</code>.
+        </p>
+        <div class="lp-pillar-tags">
+          <span>CompiledGraph</span>
+          <span>O(|G|) HVP</span>
+          <span>0 C deps (so-r2)</span>
+        </div>
+        <div class="lp-card-links-row">
+          <a class="lp-card-link" href="crates/so-autodiff/index.html">so-autodiff &rarr;</a>
+          <a class="lp-card-link" href="crates/so-r2/index.html">so-r2 Compiler &rarr;</a>
+        </div>
+      </article>
+
+      <article class="lp-pillar-card">
+        <div class="lp-pillar-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3l7 3v5c0 4.6-3 8.6-7 10-4-1.4-7-5.4-7-10V6l7-3z"></path>
+            <path d="M9 12l2 2 4-4"></path>
+          </svg>
+        </div>
+        <h3>Adversarial Numerical Rigor (V1–V18)</h3>
+        <p>
+          Eighteen mathematically verified boundary proofs plus 31 hardened legacy numerical
+          boundaries across 12 crates: TOMS 708 / Temme <code>betainc</code> up to <code>df = 1e200</code>,
+          pole-guarded BCa (<code>1 - a*(z0+z) &lt;= 0</code>), 80-digit Frank copula, pure-Rust
+          RFC-8439 ChaCha8 <code>SoRng</code>, and 607 live Python/R oracles with zero <code>xfail</code>.
+        </p>
+        <div class="lp-pillar-tags">
+          <span>V1–V18 Corpus</span>
+          <span>31 Legacy Fixes</span>
+          <span>0 xfail Oracles</span>
+        </div>
+        <a class="lp-card-link" href="docs/verification/adversarial-numerical-boundaries.html">
+          Inspect All 18 Proofs &rarr;
+        </a>
+      </article>
+    </div>
+  </div>
+</section>
+
+<section class="lp-section" id="workspace-architecture">
+  <div class="lp-container">
+    <div class="lp-section-head">
+      <div class="lp-eyebrow">Acyclic 3-Tier Workspace &middot; policy.toml Enforced</div>
+      <h2 class="lp-section-title">Surface &rarr; Domain &rarr; Kernel Architecture</h2>
+      <p class="lp-section-lead">
+        Every crate belongs to one strict tier verified mechanically in CI. Click any crate below
+        to inspect its specification or surface documentation.
+      </p>
+    </div>
+
+    <div class="lp-arch-dag">
+      <div class="lp-arch-tier lp-arch-tier-surface">
+        <div class="lp-tier-header">
+          <span class="lp-tier-badge">Tier 3 &middot; Surface</span>
+          <span class="lp-tier-meta">3 workspace crates + companion R repo &middot; zero duplicated math</span>
+        </div>
+        <div class="lp-crate-grid lp-crate-grid-4">
+          {surface_pills}
+        </div>
+      </div>
+
+      <div class="lp-arch-connector" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 4v16M6 14l6 6 6-6"></path>
+        </svg>
+        <span>Thin FFI, Arrow PyCapsule, savvy &amp; Rust umbrella depend downward on modeling domains</span>
+      </div>
+
+      <div class="lp-arch-tier lp-arch-tier-domain">
+        <div class="lp-tier-header">
+          <span class="lp-tier-badge">Tier 2 &middot; Domain</span>
+          <span class="lp-tier-meta">9 pure-Rust modeling crates &middot; #![forbid(unsafe_code)]</span>
+        </div>
+        <div class="lp-crate-grid">
+          {domain_pills}
+        </div>
+      </div>
+
+      <div class="lp-arch-connector" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 4v16M6 14l6 6 6-6"></path>
+        </svg>
+        <span>All modeling domains share one pure-Rust numerical, AD &amp; composable inference kernel</span>
+      </div>
+
+      <div class="lp-arch-tier lp-arch-tier-kernel">
+        <div class="lp-tier-header">
+          <span class="lp-tier-badge">Tier 1 &middot; Kernel</span>
+          <span class="lp-tier-meta">8 foundational crates &middot; #![forbid(unsafe_code)] &middot; 0 rand</span>
+        </div>
+        <div class="lp-crate-grid">
+          {kernel_pills}
+        </div>
+      </div>
+    </div>
+
+    <div class="lp-arch-links">
+      <a class="lp-arch-chip" href="docs/developer/architecture/overview.html">Architecture Overview</a>
+      <a class="lp-arch-chip" href="docs/developer/decisions/ADR-001-first-principles-statistical-workspace.html">ADR-001: Workspace</a>
+      <a class="lp-arch-chip" href="docs/developer/decisions/ADR-002-r-surface-and-so-r2-compiler.html">ADR-002: R &amp; so-r2</a>
+      <a class="lp-arch-chip" href="docs/developer/decisions/ADR-003-composable-inference.html">ADR-003: so-infer</a>
+      <a class="lp-arch-chip" href="docs/developer/specifications/index.html">All Specifications &rarr;</a>
+    </div>
+  </div>
+</section>
+
+<section class="lp-section lp-section-tinted" id="verification-highlights">
+  <div class="lp-container">
+    <div class="lp-section-head lp-section-head-row">
+      <div>
+        <div class="lp-eyebrow">Public Verification Corpus &middot; V1–V18</div>
+        <h2 class="lp-section-title">Eighteen executable adversarial boundary proofs</h2>
+        <p class="lp-section-lead">
+          Filter by track to inspect exact numerical tolerances, memory footprints, and regression proofs.
+        </p>
+      </div>
+      <a class="lp-arrow-link" href="docs/verification/index.html">Full Corpus Index &rarr;</a>
+    </div>
+
+    <div class="lp-filter-bar" data-filter-group="v-corpus" data-filter-target="v-corpus-table">
+      <div class="lp-filter-pills" role="group" aria-label="Filter verification proofs by track">
+        <button type="button" class="lp-filter-pill is-active" data-filter="all" aria-pressed="true">All (18)</button>
+        <button type="button" class="lp-filter-pill" data-filter="inference" aria-pressed="false">Inference &amp; Pullbacks</button>
+        <button type="button" class="lp-filter-pill" data-filter="resampling" aria-pressed="false">Resampling &amp; Time Series</button>
+        <button type="button" class="lp-filter-pill" data-filter="numerics" aria-pressed="false">Numerics &amp; Performance</button>
+      </div>
+      <span class="lp-filter-count" data-filter-count="v-corpus">Showing 18 of 18 proofs</span>
+    </div>
+
+    <div class="table-wrap lp-v-table-wrap">
+      <table id="v-corpus-table" class="lp-v-table">
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>Track</th>
+            <th>Boundary / Proof</th>
+            <th>Verified Guarantee</th>
+          </tr>
+        </thead>
+        <tbody>
+          {''.join(v_rows_html)}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<footer class="lp-footer">
+  <div class="lp-container">
+    <div class="lp-footer-grid">
+      <div class="lp-footer-brand">
+        <a class="brand" href="index.html" aria-label="StatOxide Home">
+          <img src="assets/brand/statoxide.svg" alt="StatOxide" class="logo-light" height="26">
+          <img src="assets/brand/statoxide-dark.svg" alt="StatOxide" class="logo-dark" height="26">
+        </a>
+        <p class="lp-footer-tag">So we know more. So we know sooner.</p>
+        <p class="lp-footer-license">
+          v0.6.0 &middot; Pure Rust &middot; Dual-licensed under MIT OR Apache-2.0.
+        </p>
+      </div>
+
+      <div class="lp-footer-col">
+        <div class="lp-footer-heading">Documentation</div>
+        <ul>
+          <li><a href="docs/user-guide/index.html">User Guide</a></li>
+          <li><a href="overview.html">Overview &amp; Capability Matrix</a></li>
+          <li><a href="docs/verification/index.html">Verification Corpus (V1–V18)</a></li>
+          <li><a href="docs/verification/composable-inference-and-resampling.html">Composable Inference</a></li>
+          <li><a href="docs/verification/reproducibility-manifest.html">Reproducibility &amp; Benchmarks</a></li>
+          <li><a href="changelog.html">Changelog</a></li>
+        </ul>
+      </div>
+
+      <div class="lp-footer-col">
+        <div class="lp-footer-heading">Crates &amp; Specs</div>
+        <ul>
+          <li><a href="crates/statoxide/index.html">Rust: statoxide Umbrella</a></li>
+          <li><a href="py-statoxide/index.html">Python: statoxide (PyPI)</a></li>
+          <li><a href="crates/so-autodiff/index.html">Standalone so-autodiff</a></li>
+          <li><a href="crates/so-r2/index.html">so-r2 R-to-Rust Compiler</a></li>
+          <li><a href="docs/developer/architecture/overview.html">Architecture Overview</a></li>
+          <li><a href="docs/developer/specifications/index.html">Crate Specifications</a></li>
+        </ul>
+      </div>
+
+      <div class="lp-footer-col">
+        <div class="lp-footer-heading">Ecosystem</div>
+        <ul>
+          <li><a href="https://github.com/EthanNOV56/StatOxide" target="_blank" rel="noopener noreferrer">GitHub Repository</a></li>
+          <li><a href="https://crates.io/crates/statoxide" target="_blank" rel="noopener noreferrer">crates.io</a></li>
+          <li><a href="https://pypi.org/project/statoxide/" target="_blank" rel="noopener noreferrer">PyPI</a></li>
+          <li><a href="https://ethannov56.r-universe.dev/statoxide" target="_blank" rel="noopener noreferrer">R-universe (r-statoxide)</a></li>
+          <li><a href="https://docs.rs/statoxide" target="_blank" rel="noopener noreferrer">docs.rs</a></li>
+          <li><a href="https://github.com/EthanNOV56/r-statoxide" target="_blank" rel="noopener noreferrer">r-statoxide Repository</a></li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="lp-footer-bottom">
+      <span>StatOxide &bull; MIT OR Apache-2.0</span>
+      <span>Zero-Node static docs &bull; <a href="{SITE_URL}" target="_blank" rel="noopener noreferrer">statoxide.ethannov56.dev</a></span>
+    </div>
+  </div>
+</footer>
 """
-    toc = [
-        (2, "explore-statoxide", "Explore StatOxide"),
-        (2, "install-surfaces", "Install Across Surfaces"),
-        (2, "verification-highlights", "Verification Highlights (V1–V18)"),
-    ]
     plain = (
-        "StatOxide statistical computing in pure Rust composable inference "
-        "so-infer so-autodiff so-r2 verification corpus V1-V18 Python R crates"
+        "StatOxide statistical computing and composable inference in pure Rust "
+        "so-infer so-autodiff so-r2 verification corpus V1-V18 Python R crates "
+        "HC0 CR0 HAC DriscollKraay ResamplingPlan BlockBootstrapPlan PosteriorEstimate "
+        "EvidenceReport TOMS 708 faer Explicit-Par ChaCha8 SoRng"
     )
     _ = out_rel
-    return body, toc, plain
+    return body, [], plain
 
 
 def render_shell(
@@ -1321,7 +1989,7 @@ def render_shell(
     toc: list[tuple[int, str, str]],
     nav_groups: list[NavGroup],
 ) -> str:
-    """Wrap rendered page content in the responsive StatOxide documentation layout."""
+    """Wrap rendered page content in the responsive StatOxide landing or documentation layout."""
     css_href = rel_url(page.out_rel, "assets/style.css")
     js_src = rel_url(page.out_rel, "assets/site.js")
     search_url = rel_url(page.out_rel, "search-index.json")
@@ -1332,6 +2000,96 @@ def render_shell(
     root_prefix = rel_url(page.out_rel, "index.html")
     root_dir = posixpath.dirname(root_prefix)
     site_root_rel = f"{root_dir}/" if root_dir and root_dir != "." else ""
+
+    page_title = (
+        page.title if page.is_home else f"{page.title} — StatOxide Docs"
+    )
+    page_desc = (
+        "StatOxide: Pure-Rust statistical computing with composable three-paradigm inference, "
+        "zero-copy Python and R surfaces, standalone so-autodiff, and the so-r2 compiler."
+    )
+    canonical_url = f"{SITE_URL}/" if page.is_home else f"{SITE_URL}/{page.out_rel}"
+    og_image_url = f"{SITE_URL}/assets/brand/social-preview.png"
+
+    head_html = f"""<!DOCTYPE html>
+<html lang="en" data-theme="auto">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{html.escape(page_title)}</title>
+  <meta name="description" content="{html.escape(page_desc, quote=True)}">
+  <link rel="canonical" href="{html.escape(canonical_url, quote=True)}">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="StatOxide">
+  <meta property="og:title" content="{html.escape(page_title, quote=True)}">
+  <meta property="og:description" content="{html.escape(page_desc, quote=True)}">
+  <meta property="og:url" content="{html.escape(canonical_url, quote=True)}">
+  <meta property="og:image" content="{html.escape(og_image_url, quote=True)}">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="{html.escape(page_title, quote=True)}">
+  <meta name="twitter:description" content="{html.escape(page_desc, quote=True)}">
+  <meta name="twitter:image" content="{html.escape(og_image_url, quote=True)}">
+  <link rel="icon" type="image/svg+xml" href="{html.escape(favicon, quote=True)}">
+  <link rel="stylesheet" href="{html.escape(css_href, quote=True)}">
+  <script>
+    (function() {{
+      var t = localStorage.getItem("so-theme");
+      if (t === "light" || t === "dark") document.documentElement.setAttribute("data-theme", t);
+    }})();
+  </script>
+</head>"""
+
+    if page.is_home:
+        return f"""{head_html}
+<body class="landing-page" data-search-index="{html.escape(search_url, quote=True)}" data-site-root="{html.escape(site_root_rel, quote=True)}">
+  <header class="topbar topbar-landing">
+    <div class="landing-nav-inner">
+      <div class="topbar-left">
+        <button type="button" class="menu-btn landing-menu-btn" id="landing-menu-toggle" aria-label="Toggle navigation" aria-expanded="false" aria-controls="landing-mobile-nav">&#9776;</button>
+        <a class="brand" href="{html.escape(home_href, quote=True)}" aria-label="StatOxide Home">
+          <img src="{html.escape(logo_light, quote=True)}" alt="StatOxide" class="logo-light" height="27">
+          <img src="{html.escape(logo_dark, quote=True)}" alt="StatOxide" class="logo-dark" height="27">
+        </a>
+      </div>
+      <nav class="landing-nav" aria-label="Primary navigation">
+        <a href="docs/user-guide/index.html">Docs</a>
+        <a href="docs/verification/composable-inference-and-resampling.html">Inference</a>
+        <a href="docs/verification/index.html">Verification</a>
+        <a href="crates/so-autodiff/index.html">so-autodiff</a>
+        <a href="crates/so-r2/index.html">so-r2</a>
+        <a href="docs/developer/architecture/overview.html">Architecture</a>
+      </nav>
+      <div class="topbar-right landing-topbar-right">
+        <div class="search-wrap landing-search-wrap">
+          <input type="search" id="site-search" placeholder="Search (/)" autocomplete="off" aria-label="Search documentation">
+          <div id="search-results" class="search-results landing-search-results" hidden></div>
+        </div>
+        <a class="top-link landing-ext-link" href="https://github.com/EthanNOV56/StatOxide" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="top-link landing-ext-link" href="https://docs.rs/statoxide" target="_blank" rel="noopener noreferrer">docs.rs</a>
+        <button type="button" class="theme-btn" id="theme-toggle" aria-label="Toggle light or dark theme">Theme</button>
+      </div>
+    </div>
+    <nav class="landing-mobile-nav" id="landing-mobile-nav" aria-label="Mobile navigation" hidden>
+      <a href="docs/user-guide/index.html">Docs</a>
+      <a href="docs/verification/composable-inference-and-resampling.html">Inference</a>
+      <a href="docs/verification/index.html">Verification</a>
+      <a href="crates/so-autodiff/index.html">so-autodiff</a>
+      <a href="crates/so-r2/index.html">so-r2</a>
+      <a href="docs/developer/architecture/overview.html">Architecture</a>
+      <div class="landing-mobile-ext">
+        <a href="https://github.com/EthanNOV56/StatOxide" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://docs.rs/statoxide" target="_blank" rel="noopener noreferrer">docs.rs</a>
+      </div>
+    </nav>
+  </header>
+
+  <main class="landing-main">
+    {body_html}
+  </main>
+  <script src="{html.escape(js_src, quote=True)}" defer></script>
+</body>
+</html>
+"""
 
     nav_chunks: list[str] = []
     for grp in nav_groups:
@@ -1366,35 +2124,14 @@ def render_shell(
             "</aside>"
         )
 
-    breadcrumb = ""
-    if not page.is_home:
-        breadcrumb = (
-            '<nav class="breadcrumb" aria-label="Breadcrumb">'
-            f'<a href="{html.escape(home_href, quote=True)}">Home</a>'
-            f"<span>/</span><span>{html.escape(page.section)}</span>"
-            "</nav>"
-        )
-
-    page_title = (
-        page.title if page.is_home else f"{page.title} — StatOxide Docs"
+    breadcrumb = (
+        '<nav class="breadcrumb" aria-label="Breadcrumb">'
+        f'<a href="{html.escape(home_href, quote=True)}">Home</a>'
+        f"<span>/</span><span>{html.escape(page.section)}</span>"
+        "</nav>"
     )
 
-    return f"""<!DOCTYPE html>
-<html lang="en" data-theme="auto">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{html.escape(page_title)}</title>
-  <meta name="description" content="StatOxide: Pure-Rust statistical computing with composable inference, zero-copy Python and R surfaces, and the so-r2 compiler.">
-  <link rel="icon" type="image/svg+xml" href="{html.escape(favicon, quote=True)}">
-  <link rel="stylesheet" href="{html.escape(css_href, quote=True)}">
-  <script>
-    (function() {{
-      var t = localStorage.getItem("so-theme");
-      if (t === "light" || t === "dark") document.documentElement.setAttribute("data-theme", t);
-    }})();
-  </script>
-</head>
+    return f"""{head_html}
 <body data-search-index="{html.escape(search_url, quote=True)}" data-site-root="{html.escape(site_root_rel, quote=True)}">
   <header class="topbar">
     <div class="topbar-left">
@@ -1441,12 +2178,22 @@ SITE_CSS = """\
 :root {
   --bg: #ffffff;
   --bg-subtle: #f6f8fb;
+  --bg-elevated: #ffffff;
   --bg-code: #f3f6fa;
   --border: #dfe5ee;
+  --border-strong: #c7d2e2;
   --text: #102c4c;
   --text-muted: #4a607a;
   --accent: #ff572b;
+  --accent-hover: #e5471c;
   --accent-soft: rgba(255, 87, 43, 0.10);
+  --accent-glow: rgba(255, 87, 43, 0.18);
+  --navy-glow: rgba(16, 44, 76, 0.08);
+  --topbar-glass: rgba(255, 255, 255, 0.86);
+  --grid-line: rgba(16, 44, 76, 0.055);
+  --tier-surface-bg: rgba(255, 87, 43, 0.055);
+  --tier-domain-bg: rgba(15, 76, 129, 0.048);
+  --tier-kernel-bg: rgba(16, 44, 76, 0.04);
   --link: #0f4c81;
   --link-hover: #ff572b;
   --tok-kw: #9b2c2c;
@@ -1455,7 +2202,9 @@ SITE_CSS = """\
   --tok-num: #b45309;
   --tok-cm: #64748b;
   --shadow: 0 6px 20px rgba(16, 44, 76, 0.08);
+  --shadow-lg: 0 18px 46px rgba(16, 44, 76, 0.10);
   --topbar-h: 58px;
+  --landing-topbar-h: 64px;
   --sidebar-w: 272px;
   --toc-w: 224px;
 }
@@ -1464,12 +2213,22 @@ SITE_CSS = """\
   :root[data-theme="auto"] {
     --bg: #0b1320;
     --bg-subtle: #111b2e;
-    --bg-code: #152136;
+    --bg-elevated: #132036;
+    --bg-code: #0f192b;
     --border: #23324d;
-    --text: #e6eefc;
+    --border-strong: #32476b;
+    --text: #f3f7ff;
     --text-muted: #9eb0cb;
     --accent: #ff7048;
+    --accent-hover: #ff8663;
     --accent-soft: rgba(255, 112, 72, 0.14);
+    --accent-glow: rgba(255, 112, 72, 0.22);
+    --navy-glow: rgba(125, 196, 255, 0.09);
+    --topbar-glass: rgba(11, 19, 32, 0.84);
+    --grid-line: rgba(125, 196, 255, 0.06);
+    --tier-surface-bg: rgba(255, 112, 72, 0.08);
+    --tier-domain-bg: rgba(125, 196, 255, 0.065);
+    --tier-kernel-bg: rgba(148, 163, 184, 0.06);
     --link: #7dc4ff;
     --link-hover: #ff7048;
     --tok-kw: #ff8c6b;
@@ -1478,18 +2237,29 @@ SITE_CSS = """\
     --tok-num: #f6c177;
     --tok-cm: #7f92b0;
     --shadow: 0 8px 26px rgba(0, 0, 0, 0.45);
+    --shadow-lg: 0 22px 54px rgba(0, 0, 0, 0.55);
   }
 }
 
 :root[data-theme="dark"] {
   --bg: #0b1320;
   --bg-subtle: #111b2e;
-  --bg-code: #152136;
+  --bg-elevated: #132036;
+  --bg-code: #0f192b;
   --border: #23324d;
-  --text: #e6eefc;
+  --border-strong: #32476b;
+  --text: #f3f7ff;
   --text-muted: #9eb0cb;
   --accent: #ff7048;
+  --accent-hover: #ff8663;
   --accent-soft: rgba(255, 112, 72, 0.14);
+  --accent-glow: rgba(255, 112, 72, 0.22);
+  --navy-glow: rgba(125, 196, 255, 0.09);
+  --topbar-glass: rgba(11, 19, 32, 0.84);
+  --grid-line: rgba(125, 196, 255, 0.06);
+  --tier-surface-bg: rgba(255, 112, 72, 0.08);
+  --tier-domain-bg: rgba(125, 196, 255, 0.065);
+  --tier-kernel-bg: rgba(148, 163, 184, 0.06);
   --link: #7dc4ff;
   --link-hover: #ff7048;
   --tok-kw: #ff8c6b;
@@ -1498,6 +2268,7 @@ SITE_CSS = """\
   --tok-num: #f6c177;
   --tok-cm: #7f92b0;
   --shadow: 0 8px 26px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 22px 54px rgba(0, 0, 0, 0.55);
 }
 
 .logo-dark { display: none; }
@@ -1517,6 +2288,7 @@ body {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
   font-size: 15.5px;
   line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
 }
 
 a { color: var(--link); text-decoration: none; }
@@ -1556,7 +2328,9 @@ a:hover { color: var(--link-hover); text-decoration: underline; }
   border-radius: 6px;
   padding: 0.32rem 0.65rem;
   font-size: 0.84rem;
+  font-weight: 500;
   cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease;
 }
 .theme-btn:hover { border-color: var(--accent); color: var(--accent); }
 
@@ -1578,7 +2352,7 @@ a:hover { color: var(--link-hover); text-decoration: underline; }
   right: 0;
   max-height: 380px;
   overflow-y: auto;
-  background: var(--bg);
+  background: var(--bg-elevated);
   border: 1px solid var(--border);
   border-radius: 10px;
   box-shadow: var(--shadow);
@@ -1676,7 +2450,7 @@ a:hover { color: var(--link-hover); text-decoration: underline; }
 .prose ul, .prose ol { padding-left: 1.45rem; }
 .prose li { margin: 0.3rem 0; }
 .prose img { max-width: 100%; height: auto; }
-.prose code {
+.prose code, .landing-page code {
   font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
   font-size: 0.86em;
   background: var(--bg-code);
@@ -1707,12 +2481,15 @@ a:hover { color: var(--link-hover); text-decoration: underline; }
   background: transparent;
   border: 1px solid var(--border);
   color: var(--text-muted);
-  border-radius: 5px;
-  padding: 0.15rem 0.5rem;
-  font-size: 0.74rem;
+  border-radius: 6px;
+  padding: 0.18rem 0.55rem;
+  font-size: 0.76rem;
+  font-weight: 600;
   cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
 }
 .copy-btn:hover { color: var(--accent); border-color: var(--accent); }
+.copy-btn.copied { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
 .code-wrap pre, .mermaid-wrap pre {
   margin: 0;
   padding: 0.9rem 1rem;
@@ -1742,9 +2519,9 @@ a:hover { color: var(--link-hover); text-decoration: underline; }
 }
 .math-block code { background: transparent; padding: 0; }
 
-.table-wrap { overflow-x: auto; margin: 1.15rem 0; border: 1px solid var(--border); border-radius: 10px; }
+.table-wrap { overflow-x: auto; margin: 1.15rem 0; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-elevated); }
 table { width: 100%; border-collapse: collapse; font-size: 0.89rem; }
-th, td { padding: 0.58rem 0.78rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+th, td { padding: 0.62rem 0.82rem; border-bottom: 1px solid var(--border); vertical-align: top; text-align: left; }
 thead th { background: var(--bg-subtle); font-weight: 600; }
 tbody tr:last-child td { border-bottom: none; }
 tbody tr:hover { background: var(--bg-subtle); }
@@ -1801,93 +2578,35 @@ blockquote {
 .toc li.toc-l3 a { padding-left: 1.2rem; font-size: 0.78rem; }
 .toc li a:hover { color: var(--accent); text-decoration: none; }
 
-/* Home page components */
-.hero { text-align: center; padding: 1.5rem 0 1.75rem; border-bottom: 1px solid var(--border); }
-.hero-logo { margin-bottom: 0.8rem; }
-.hero-tagline { font-size: 1.22rem; margin: 0.3rem 0; }
-.hero-sub { max-width: 660px; margin: 0.45rem auto 1.1rem; color: var(--text-muted); }
-.pill-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 0.5rem; margin-bottom: 1.25rem; }
-.pill {
-  font-size: 0.78rem;
-  font-weight: 600;
-  padding: 0.24rem 0.65rem;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--bg-subtle);
-}
-.pill-accent { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
-.cta-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 0.65rem; }
 .btn {
-  display: inline-block;
-  padding: 0.52rem 1rem;
-  border-radius: 8px;
-  font-size: 0.9rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  padding: 0.55rem 1.05rem;
+  border-radius: 9px;
+  font-size: 0.92rem;
   font-weight: 600;
   text-decoration: none;
+  transition: transform 0.15s ease, border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
 }
 .btn:hover { text-decoration: none; transform: translateY(-1px); }
-.btn-primary { background: var(--accent); color: #ffffff; }
-.btn-primary:hover { color: #ffffff; opacity: 0.92; }
-.btn-secondary { background: var(--bg-subtle); color: var(--text); border: 1px solid var(--border); }
-.btn-secondary:hover { border-color: var(--accent); color: var(--accent); }
-.btn-ghost { color: var(--link); }
-
-.metrics-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(125px, 1fr));
-  gap: 0.75rem;
-  margin: 1.5rem 0 2rem;
+.btn-lg { padding: 0.72rem 1.32rem; font-size: 0.95rem; border-radius: 10px; }
+.btn-primary {
+  background: var(--accent);
+  color: #ffffff;
+  border: 1px solid transparent;
+  box-shadow: 0 6px 18px var(--accent-glow);
 }
-.metric-card {
-  padding: 0.85rem;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--bg-subtle);
-  text-align: center;
-}
-.metric-val { font-size: 1.45rem; font-weight: 700; color: var(--accent); line-height: 1.15; }
-.metric-lbl { font-size: 0.78rem; color: var(--text-muted); margin-top: 0.25rem; }
-
-.card-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-  gap: 0.9rem;
-  margin: 1rem 0 1.8rem;
-}
-.card {
-  display: block;
-  padding: 1.05rem 1.15rem;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background: var(--bg-subtle);
+.btn-primary:hover { background: var(--accent-hover); color: #ffffff; }
+.btn-secondary {
+  background: var(--bg-elevated);
   color: var(--text);
-  transition: border-color 0.15s ease;
+  border: 1px solid var(--border-strong);
 }
-.card:hover { border-color: var(--accent); text-decoration: none; }
-.card h3 { margin: 0 0 0.4rem; font-size: 1.02rem; color: var(--text); }
-.card p { margin: 0; font-size: 0.88rem; color: var(--text-muted); }
-
-.install-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  gap: 0.85rem;
-  margin: 1rem 0 1.8rem;
-}
-.install-card {
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  overflow: hidden;
-  background: var(--bg-code);
-}
-.install-head {
-  padding: 0.45rem 0.8rem;
-  font-size: 0.82rem;
-  font-weight: 600;
-  background: var(--bg-subtle);
-  border-bottom: 1px solid var(--border);
-}
-.install-card pre { margin: 0; padding: 0.7rem 0.85rem; overflow-x: auto; font-size: 0.84rem; }
-.install-card pre code { background: transparent; padding: 0; }
+.btn-secondary:hover { border-color: var(--accent); color: var(--accent); }
+.btn-ghost { color: var(--link); border: 1px solid transparent; }
+.btn-ghost:hover { color: var(--accent); background: var(--accent-soft); }
 
 .site-footer {
   margin-top: 3rem;
@@ -1901,9 +2620,699 @@ blockquote {
   color: var(--text-muted);
 }
 
+/* ==========================================================================
+   Full-Bleed Product Homepage (.landing-page)
+   ========================================================================== */
+.topbar-landing {
+  height: auto;
+  min-height: var(--landing-topbar-h);
+  padding: 0;
+  display: block;
+  background: var(--topbar-glass);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+.landing-nav-inner {
+  max-width: 1240px;
+  margin: 0 auto;
+  min-height: var(--landing-topbar-h);
+  padding: 0 1.5rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.9rem;
+}
+.landing-nav {
+  display: flex;
+  align-items: center;
+  gap: 0.15rem;
+}
+.landing-nav a {
+  padding: 0.34rem 0.58rem;
+  border-radius: 7px;
+  font-size: 0.87rem;
+  font-weight: 500;
+  color: var(--text-muted);
+  white-space: nowrap;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+.landing-nav a:hover {
+  color: var(--text);
+  background: var(--bg-subtle);
+  text-decoration: none;
+}
+.landing-topbar-right { gap: 0.65rem; }
+.landing-search-wrap {
+  flex: 0 0 auto;
+  width: 168px;
+  max-width: 240px;
+  transition: width 0.18s ease;
+}
+.landing-search-wrap:focus-within { width: 220px; }
+.landing-search-wrap #site-search {
+  padding: 0.36rem 0.68rem;
+  font-size: 0.84rem;
+}
+.landing-search-results {
+  left: auto;
+  right: 0;
+  width: min(360px, calc(100vw - 2rem));
+}
+.landing-mobile-nav {
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+  padding: 0.75rem 1.25rem 1rem;
+  display: grid;
+  gap: 0.2rem;
+}
+.landing-mobile-nav[hidden] { display: none; }
+.landing-mobile-nav a {
+  display: block;
+  padding: 0.5rem 0.7rem;
+  border-radius: 7px;
+  font-size: 0.94rem;
+  font-weight: 500;
+  color: var(--text);
+}
+.landing-mobile-nav a:hover { background: var(--bg-subtle); color: var(--accent); text-decoration: none; }
+.landing-mobile-ext {
+  display: flex;
+  gap: 0.75rem;
+  margin-top: 0.45rem;
+  padding-top: 0.6rem;
+  border-top: 1px solid var(--border);
+}
+
+.lp-container {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 0 1.5rem;
+}
+
+/* Section 1: Hero */
+.lp-hero {
+  position: relative;
+  overflow: clip;
+  padding: 4.4rem 0 4.1rem;
+}
+.lp-hero-bg {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image:
+    radial-gradient(ellipse 68% 54% at 50% -6%, var(--accent-glow), transparent 72%),
+    radial-gradient(ellipse 52% 46% at 84% 18%, var(--navy-glow), transparent 70%),
+    linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 48px 48px, 48px 48px;
+  mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.92) 0%, rgba(0, 0, 0, 0.45) 75%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.92) 0%, rgba(0, 0, 0, 0.45) 75%, transparent 100%);
+}
+.lp-hero-inner {
+  position: relative;
+  text-align: center;
+}
+.lp-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.36rem 0.95rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-size: 0.8rem;
+  font-weight: 600;
+  box-shadow: var(--shadow);
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+.lp-badge:hover {
+  border-color: var(--accent);
+  color: var(--text);
+  text-decoration: none;
+  transform: translateY(-1px);
+}
+.lp-badge-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 4px var(--accent-soft);
+  flex-shrink: 0;
+}
+.lp-badge-arrow { color: var(--accent); }
+.lp-hero-title {
+  font-size: clamp(2.25rem, 5vw, 3.85rem);
+  line-height: 1.07;
+  font-weight: 800;
+  letter-spacing: -0.036em;
+  max-width: 920px;
+  margin: 1.45rem auto 0.9rem;
+  color: var(--text);
+}
+.lp-accent-text {
+  color: var(--accent);
+  background: linear-gradient(115deg, var(--accent) 0%, #ff8552 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+.lp-tagline {
+  font-size: 1.18rem;
+  font-weight: 650;
+  letter-spacing: -0.012em;
+  color: var(--text);
+  margin: 0 0 0.75rem;
+}
+.lp-hero-sub {
+  max-width: 720px;
+  margin: 0 auto 2rem;
+  font-size: 1.04rem;
+  line-height: 1.65;
+  color: var(--text-muted);
+}
+.lp-cta-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.72rem;
+}
+
+/* Install Bar */
+.lp-install-shell {
+  max-width: 740px;
+  margin: 2.35rem auto 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 13px;
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+  text-align: left;
+}
+.lp-install-tabs {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.42rem 0.65rem 0;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border);
+}
+.lp-tab {
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  color: var(--text-muted);
+  font-size: 0.84rem;
+  font-weight: 600;
+  padding: 0.45rem 0.82rem;
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease;
+}
+.lp-tab:hover { color: var(--text); }
+.lp-tab.is-active {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+}
+.lp-install-body { padding: 0.85rem 1rem; background: var(--bg-code); }
+.lp-install-cmd-row {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+}
+.lp-prompt {
+  font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
+  color: var(--accent);
+  font-weight: 700;
+  user-select: none;
+}
+.lp-install-code {
+  flex: 1;
+  min-width: 200px;
+  background: transparent !important;
+  padding: 0.15rem 0 !important;
+  font-size: 0.88rem !important;
+  color: var(--text);
+  overflow-x: auto;
+  white-space: nowrap;
+}
+.lp-install-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin-left: auto;
+}
+.lp-pkg-link {
+  font-size: 0.77rem;
+  font-weight: 600;
+  padding: 0.2rem 0.55rem;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+}
+.lp-pkg-link:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  text-decoration: none;
+}
+
+/* Section 2: Metrics Strip */
+.lp-metrics-band {
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-subtle);
+  padding: 2rem 0;
+}
+.lp-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 1rem;
+}
+.lp-metric {
+  text-align: center;
+  padding: 0.35rem 0.5rem;
+  position: relative;
+}
+.lp-metric + .lp-metric::before {
+  content: "";
+  position: absolute;
+  left: -0.5rem;
+  top: 14%;
+  bottom: 14%;
+  width: 1px;
+  background: var(--border);
+}
+.lp-metric-val {
+  font-size: 1.85rem;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+  color: var(--accent);
+}
+.lp-metric-lbl {
+  font-size: 0.84rem;
+  font-weight: 650;
+  color: var(--text);
+  margin-top: 0.3rem;
+}
+.lp-metric-meta {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  margin-top: 0.2rem;
+}
+
+/* Shared Section Rhythm */
+.lp-section { padding: 4.5rem 0; }
+.lp-section-tinted {
+  background: var(--bg-subtle);
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+.lp-eyebrow {
+  font-size: 0.76rem;
+  font-weight: 750;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--accent);
+  margin-bottom: 0.55rem;
+}
+.lp-section-head { max-width: 740px; margin-bottom: 2.3rem; }
+.lp-section-head-row {
+  max-width: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 1rem;
+}
+.lp-section-title {
+  font-size: clamp(1.6rem, 2.8vw, 2.15rem);
+  line-height: 1.18;
+  font-weight: 800;
+  letter-spacing: -0.028em;
+  margin: 0 0 0.65rem;
+  color: var(--text);
+}
+.lp-section-lead {
+  margin: 0;
+  font-size: 1rem;
+  line-height: 1.65;
+  color: var(--text-muted);
+}
+
+/* Section 3: Interactive Code Showcase */
+.lp-showcase-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.25fr);
+  gap: 2.5rem;
+  align-items: start;
+}
+.lp-feature-list {
+  list-style: none;
+  padding: 0;
+  margin: 1.4rem 0 1.6rem;
+  display: grid;
+  gap: 0.9rem;
+}
+.lp-feature-list li {
+  padding-left: 1rem;
+  border-left: 2px solid var(--accent);
+  font-size: 0.92rem;
+  color: var(--text-muted);
+}
+.lp-feature-list li strong { color: var(--text); }
+.lp-inline-links { display: flex; flex-wrap: wrap; gap: 1.25rem; align-items: center; }
+.lp-arrow-link {
+  font-size: 0.92rem;
+  font-weight: 650;
+  color: var(--accent);
+  white-space: nowrap;
+}
+.lp-arrow-link:hover { color: var(--accent-hover); text-decoration: underline; }
+.lp-arrow-muted { color: var(--link); }
+.lp-arrow-muted:hover { color: var(--accent); }
+
+.lp-code-window {
+  border: 1px solid var(--border-strong);
+  border-radius: 13px;
+  overflow: hidden;
+  background: var(--bg-code);
+  box-shadow: var(--shadow-lg);
+}
+.lp-code-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.45rem 0.85rem;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border);
+}
+.lp-code-tabs { display: flex; gap: 0.3rem; }
+.lp-code-tab {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-muted);
+  border-radius: 7px;
+  padding: 0.3rem 0.72rem;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.lp-code-tab:hover { color: var(--text); }
+.lp-code-tab.is-active {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+  color: var(--accent);
+}
+.lp-code-panel pre {
+  margin: 0;
+  padding: 1.1rem 1.2rem;
+  overflow-x: auto;
+  font-size: 0.835rem;
+  line-height: 1.56;
+}
+.lp-code-panel pre code { background: transparent; padding: 0; }
+
+/* Section 4: Four Core Engineering Pillars */
+.lp-pillars-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.25rem;
+}
+.lp-pillar-card {
+  display: flex;
+  flex-direction: column;
+  padding: 1.55rem 1.6rem;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow);
+  transition: border-color 0.16s ease, transform 0.16s ease;
+}
+.lp-pillar-card:hover {
+  border-color: var(--accent);
+  transform: translateY(-2px);
+}
+.lp-pillar-icon {
+  width: 42px;
+  height: 42px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent-soft);
+  color: var(--accent);
+  margin-bottom: 1rem;
+}
+.lp-pillar-card h3 {
+  margin: 0 0 0.55rem;
+  font-size: 1.12rem;
+  line-height: 1.3;
+  letter-spacing: -0.015em;
+  color: var(--text);
+}
+.lp-pillar-card p {
+  margin: 0 0 1.05rem;
+  font-size: 0.91rem;
+  line-height: 1.62;
+  color: var(--text-muted);
+  flex: 1;
+}
+.lp-pillar-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.42rem;
+  margin-bottom: 1rem;
+}
+.lp-pillar-tags span {
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 0.18rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+}
+.lp-card-links-row { display: flex; flex-wrap: wrap; gap: 1.1rem; }
+.lp-card-link {
+  font-size: 0.87rem;
+  font-weight: 650;
+  color: var(--accent);
+}
+.lp-card-link:hover { color: var(--accent-hover); }
+
+/* Section 5: 3-Tier Workspace Architecture DAG */
+.lp-arch-dag { display: grid; gap: 0.7rem; }
+.lp-arch-tier {
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 1.15rem 1.25rem;
+}
+.lp-arch-tier-surface { background: var(--tier-surface-bg); border-color: rgba(255, 87, 43, 0.28); }
+.lp-arch-tier-domain { background: var(--tier-domain-bg); }
+.lp-arch-tier-kernel { background: var(--tier-kernel-bg); }
+.lp-tier-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.85rem;
+}
+.lp-tier-badge {
+  font-size: 0.78rem;
+  font-weight: 750;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text);
+}
+.lp-arch-tier-surface .lp-tier-badge { color: var(--accent); }
+.lp-tier-meta { font-size: 0.8rem; color: var(--text-muted); }
+.lp-crate-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 0.6rem;
+}
+.lp-crate-grid-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.lp-crate-pill {
+  display: flex;
+  flex-direction: column;
+  gap: 0.14rem;
+  padding: 0.62rem 0.82rem;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text);
+  transition: border-color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease;
+}
+.lp-crate-pill:hover {
+  border-color: var(--accent);
+  color: var(--text);
+  text-decoration: none;
+  transform: translateY(-1px);
+  box-shadow: var(--shadow);
+}
+.lp-crate-name {
+  font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
+  font-size: 0.86rem;
+  font-weight: 700;
+  color: var(--link);
+}
+.lp-crate-pill:hover .lp-crate-name { color: var(--accent); }
+.lp-crate-sub { font-size: 0.75rem; color: var(--text-muted); line-height: 1.3; }
+.lp-arch-connector {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 0.15rem 0;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+.lp-arch-connector svg { color: var(--accent); flex-shrink: 0; }
+.lp-arch-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+  margin-top: 1.35rem;
+}
+.lp-arch-chip {
+  font-size: 0.83rem;
+  font-weight: 600;
+  padding: 0.38rem 0.78rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text);
+}
+.lp-arch-chip:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  text-decoration: none;
+}
+
+/* Section 6: Filterable Verification Corpus Table */
+.lp-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.85rem;
+  margin-bottom: 1rem;
+}
+.lp-filter-pills { display: flex; flex-wrap: wrap; gap: 0.45rem; }
+.lp-filter-pill {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  border-radius: 999px;
+  padding: 0.36rem 0.86rem;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+.lp-filter-pill:hover { border-color: var(--accent); color: var(--text); }
+.lp-filter-pill.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+.lp-filter-count {
+  font-size: 0.82rem;
+  font-weight: 500;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.lp-v-table-wrap { margin: 0; box-shadow: var(--shadow); }
+.lp-v-table tr[hidden] { display: none; }
+.lp-vid {
+  display: inline-block;
+  font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
+  font-size: 0.8rem;
+  font-weight: 750;
+  color: var(--text);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  padding: 0.1rem 0.46rem;
+  border-radius: 6px;
+}
+.lp-cat-pill {
+  display: inline-block;
+  font-size: 0.74rem;
+  font-weight: 650;
+  padding: 0.14rem 0.52rem;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.lp-cat-inference { background: var(--accent-soft); color: var(--accent); }
+.lp-cat-resampling { background: rgba(15, 76, 129, 0.12); color: var(--link); }
+.lp-cat-numerics { background: rgba(31, 111, 67, 0.12); color: var(--tok-str); }
+
+/* Section 7: Multi-Column Product Footer */
+.lp-footer {
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+  padding: 3.4rem 0 2.2rem;
+}
+.lp-footer-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) repeat(3, minmax(0, 1fr));
+  gap: 2.2rem;
+}
+.lp-footer-tag {
+  margin: 0.85rem 0 0.35rem;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--text);
+}
+.lp-footer-license {
+  margin: 0;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+.lp-footer-heading {
+  font-size: 0.76rem;
+  font-weight: 750;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text);
+  margin-bottom: 0.75rem;
+}
+.lp-footer-col ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 0.45rem; }
+.lp-footer-col li a { font-size: 0.86rem; color: var(--text-muted); }
+.lp-footer-col li a:hover { color: var(--accent); text-decoration: none; }
+.lp-footer-bottom {
+  margin-top: 2.5rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.75rem;
+  font-size: 0.81rem;
+  color: var(--text-muted);
+}
+
+/* Responsive Breakpoints */
 @media (max-width: 1180px) {
   .layout { grid-template-columns: var(--sidebar-w) minmax(0, 1fr); }
   .toc { display: none; }
+}
+@media (max-width: 1080px) {
+  .lp-metrics-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .lp-metric + .lp-metric::before { display: none; }
+  .lp-crate-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .lp-showcase-grid { grid-template-columns: minmax(0, 1fr); gap: 1.8rem; }
+}
+@media (max-width: 960px) {
+  .landing-menu-btn { display: inline-block; }
+  .landing-nav, .landing-ext-link { display: none; }
+  .landing-search-wrap { width: 150px; }
+  .landing-search-wrap:focus-within { width: 185px; }
 }
 @media (max-width: 860px) {
   .menu-btn { display: inline-block; }
@@ -1920,6 +3329,18 @@ blockquote {
   .sidebar.open { display: block; }
   .content { padding: 1.4rem 1.1rem 2.5rem; }
   .top-link { display: none; }
+  .lp-pillars-grid { grid-template-columns: minmax(0, 1fr); }
+  .lp-footer-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 600px) {
+  .lp-hero { padding: 3rem 0 2.8rem; }
+  .lp-section { padding: 3.1rem 0; }
+  .lp-container, .landing-nav-inner { padding: 0 1rem; }
+  .lp-metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .lp-crate-grid-4 { grid-template-columns: minmax(0, 1fr); }
+  .lp-footer-grid { grid-template-columns: minmax(0, 1fr); }
+  .landing-search-wrap { width: 118px; }
+  .landing-search-wrap:focus-within { width: 150px; }
 }
 """
 
@@ -1945,13 +3366,140 @@ SITE_JS = """\
     });
   }
 
+  var landingMenuBtn = document.getElementById("landing-menu-toggle");
+  var landingMobileNav = document.getElementById("landing-mobile-nav");
+  if (landingMenuBtn && landingMobileNav) {
+    landingMenuBtn.addEventListener("click", function () {
+      var willOpen = landingMobileNav.hidden;
+      landingMobileNav.hidden = !willOpen;
+      landingMenuBtn.setAttribute("aria-expanded", willOpen ? "true" : "false");
+    });
+    landingMobileNav.querySelectorAll("a").forEach(function (lnk) {
+      lnk.addEventListener("click", function () {
+        landingMobileNav.hidden = true;
+        landingMenuBtn.setAttribute("aria-expanded", "false");
+      });
+    });
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape" && !landingMobileNav.hidden) {
+        landingMobileNav.hidden = true;
+        landingMenuBtn.setAttribute("aria-expanded", "false");
+      }
+    });
+  }
+
+  function writeClipboard(text, btn) {
+    if (!text) return;
+    function flash() {
+      var orig = btn.getAttribute("data-orig-label") || btn.textContent || "Copy";
+      btn.setAttribute("data-orig-label", orig);
+      btn.textContent = "Copied!";
+      btn.classList.add("copied");
+      setTimeout(function () {
+        btn.textContent = orig;
+        btn.classList.remove("copied");
+      }, 1500);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(flash).catch(function () {});
+      return;
+    }
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand("copy");
+      flash();
+    } catch (e) {}
+    document.body.removeChild(ta);
+  }
+
   document.querySelectorAll(".copy-btn").forEach(function (btn) {
     btn.addEventListener("click", function () {
-      var pre = btn.closest(".code-wrap") && btn.closest(".code-wrap").querySelector("code");
-      if (!pre || !navigator.clipboard) return;
-      navigator.clipboard.writeText(pre.textContent || "").then(function () {
-        btn.textContent = "Copied";
-        setTimeout(function () { btn.textContent = "Copy"; }, 1400);
+      var inlineText = btn.getAttribute("data-copy");
+      if (inlineText !== null) {
+        writeClipboard(inlineText, btn);
+        return;
+      }
+      var targetId = btn.getAttribute("data-copy-target");
+      if (targetId) {
+        var targetEl = document.getElementById(targetId);
+        if (targetEl) writeClipboard(targetEl.textContent || "", btn);
+        return;
+      }
+      var tabGroupName = btn.getAttribute("data-copy-tab-group");
+      if (tabGroupName) {
+        var grp = document.querySelector('[data-tab-group="' + tabGroupName + '"]');
+        var activeCode = grp && grp.querySelector("[data-tab-panel]:not([hidden]) code");
+        if (activeCode) writeClipboard(activeCode.textContent || "", btn);
+        return;
+      }
+      var wrap = btn.closest(".code-wrap");
+      var pre = wrap && wrap.querySelector("code");
+      if (pre) writeClipboard(pre.textContent || "", btn);
+    });
+  });
+
+  document.querySelectorAll("[data-tab-group]").forEach(function (group) {
+    var tabs = Array.prototype.slice.call(group.querySelectorAll('[role="tab"][data-tab]'));
+    var panels = Array.prototype.slice.call(group.querySelectorAll("[data-tab-panel]"));
+
+    function activate(tabName) {
+      tabs.forEach(function (t) {
+        var active = t.getAttribute("data-tab") === tabName;
+        t.classList.toggle("is-active", active);
+        t.setAttribute("aria-selected", active ? "true" : "false");
+      });
+      panels.forEach(function (p) {
+        p.hidden = p.getAttribute("data-tab-panel") !== tabName;
+      });
+    }
+
+    tabs.forEach(function (tab, idx) {
+      tab.addEventListener("click", function () {
+        activate(tab.getAttribute("data-tab"));
+      });
+      tab.addEventListener("keydown", function (ev) {
+        if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
+          ev.preventDefault();
+          var dir = ev.key === "ArrowRight" ? 1 : -1;
+          var nxt = tabs[(idx + dir + tabs.length) % tabs.length];
+          nxt.focus();
+          activate(nxt.getAttribute("data-tab"));
+        }
+      });
+    });
+  });
+
+  document.querySelectorAll("[data-filter-group]").forEach(function (bar) {
+    var groupName = bar.getAttribute("data-filter-group");
+    var targetId = bar.getAttribute("data-filter-target");
+    var table = targetId ? document.getElementById(targetId) : null;
+    if (!table) return;
+    var rows = Array.prototype.slice.call(table.querySelectorAll("tbody tr[data-category]"));
+    var buttons = Array.prototype.slice.call(bar.querySelectorAll("[data-filter]"));
+    var counter = bar.querySelector('[data-filter-count="' + groupName + '"]');
+
+    buttons.forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var chosen = btn.getAttribute("data-filter");
+        buttons.forEach(function (b) {
+          var active = b === btn;
+          b.classList.toggle("is-active", active);
+          b.setAttribute("aria-pressed", active ? "true" : "false");
+        });
+        var shown = 0;
+        rows.forEach(function (row) {
+          var match = chosen === "all" || row.getAttribute("data-category") === chosen;
+          row.hidden = !match;
+          if (match) shown += 1;
+        });
+        if (counter) {
+          counter.textContent = "Showing " + shown + " of " + rows.length + " proofs";
+        }
       });
     });
   });
@@ -2011,7 +3559,9 @@ SITE_JS = """\
   if (input && box) {
     input.addEventListener("input", function () { renderResults(input.value); });
     document.addEventListener("keydown", function (ev) {
-      if (ev.key === "/" && document.activeElement !== input) {
+      var tag = document.activeElement && document.activeElement.tagName;
+      var editable = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+      if (ev.key === "/" && !editable) {
         ev.preventDefault();
         input.focus();
       } else if (ev.key === "Escape") {
