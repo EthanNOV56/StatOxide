@@ -50,6 +50,8 @@ libm = ["so-special"]
 faer = ["so-linalg"]
 pyo3 = ["so-py"]
 numpy = ["so-py"]
+arborsum-core = ["so-learners"]
+arborsum-gbdt = ["so-learners"]
 
 [unsafe_audit]
 forbid_crates = [

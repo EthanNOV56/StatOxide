@@ -3,13 +3,13 @@
 [![Crates.io](https://img.shields.io/crates/v/so-learners.svg)](https://crates.io/crates/so-learners)
 [![docs.rs](https://docs.rs/so-learners/badge.svg)](https://docs.rs/so-learners)
 
-100% pure-Rust nuisance learners, CART decision trees, Honest Random Forests, Generalized Random Forests (GRF), and 256-bin Histogram GBDT for [StatOxide](https://github.com/EthanNOV56/StatOxide) — with zero C/C++ FFI dependencies.
+100% pure-Rust nuisance learners, CART decision trees, Honest Random Forests, Generalized Random Forests (GRF), and Histogram GBDT for [StatOxide](https://github.com/EthanNOV56/StatOxide) — with zero C/C++ FFI dependencies.
 
 ## Capabilities
 
 - **Linear & spline learners:** Ridge, ElasticNet/Lasso, penalized logistic regression, and spline GAM regressors/classifiers.
 - **Trees & ensembles:** CART regression/classification trees, Breiman & Honest Random Forests with deterministic per-tree seeds (`SoRng`).
-- **Histogram GBDT:** 256-bin histogram-accelerated gradient boosted trees for regression and binary classification (`HistGbdtRegressor`, `HistGbdtClassifier`).
+- **Histogram GBDT:** histogram gradient boosted trees for regression (`Squared`, `Huber`, `Quantile`) and binary classification (`HistGbdtRegressor`, `HistGbdtClassifier`), backed by the pure-Rust [`arborsum-gbdt`](https://crates.io/crates/arborsum-gbdt) engine with scale-equivariant target normalization, monotone constraints, and holdout early stopping.
 - **Generalized Random Forests (GRF):** Athey-Tibshirani-Wager honest Regression, Quantile, Causal, and Instrumental-Variable forests (`GrfCausalForest`, `GrfQuantileForest`, `GrfIvForest`) with bootstrap-of-little-bags variance estimation.
 
 ## Usage

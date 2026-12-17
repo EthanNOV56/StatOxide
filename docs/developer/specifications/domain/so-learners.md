@@ -21,7 +21,7 @@
    - `GrfQuantileForest`: relabeled multi-quantile splitting and exact forest-weighted conditional CDF inversion `predict_quantiles(x, taus)` guaranteeing zero quantile crossing.
    - `GrfCausalForest`: flagship CATE estimator accepting either pre-orthogonalized $(\tilde{Y}, \tilde{W})$ or raw $(Y, W)$ with automatic cross-fitted nuisance orthogonalization (or custom `RegressorFactory` nuisances), solving the exact forest-weighted local Robinson estimating equation with BLB CIs and depth-weighted variable importances.
    - `GrfIvForest`: heterogeneous Local Average Treatment Effect (LATE) estimator under endogeneity using orthogonalized instrument gradients and local forest-weighted Wald ratios with BLB CIs.
-6. **Pure-Rust 256-Bin Histogram GBDT (`gbdt`)** — `HistGbdtRegressor` (`Squared`, `Huber { delta }`, `Quantile { tau }`) and `HistGbdtClassifier` (`LogLoss`) with column-major `u8` quantile binning (`QuantileBinner`), LightGBM-style leaf-wise best-first growth, exact 2nd-order Newton gain with L1 (`reg_alpha`) soft-thresholding and L2 (`reg_lambda`) regularization, exact LightGBM histogram subtraction (`larger = parent - smaller`), exact monotone split constraints (`-1`, `0`, `+1`) via bound propagation, exact weighted $\tau$-quantile leaf refit for pinball loss, holdout early stopping, and normalized gain importances.
+6. **Histogram GBDT (`gbdt`)** — `HistGbdtRegressor` (`Squared`, `Huber { delta }`, `Quantile { tau }`) and `HistGbdtClassifier` (`LogLoss`) backed by the pure-Rust `arborsum-gbdt` engine (leaf-wise histogram boosting, L1/L2-regularized Newton gain, histogram subtraction, monotone constraints, regularized quantile leaf renewal). The `so-learners` adapter owns strict `f64` validation, the exact affine `f64` → `f32` target normalization (weighted lower-median anchor, max-deviation scale) that keeps predictions scale- and shift-equivariant, unit-consistent hyperparameter mapping, deterministic holdout early stopping with a zero-tree baseline, normalized gain importances, and serde persistence through `.arbor` v1 bytes.
 
 ### Explicit Non-Goals & Tier Boundaries
 
@@ -42,7 +42,7 @@
 | `tree` | `DecisionTreeRegressor::fit`, `DecisionTreeClassifier::fit` | `TreeConfig`, `TreeCriterion`, `TreeNode`, `DecisionTreeRegressorFactory`, `DecisionTreeClassifierFactory` |
 | `forest` | `RandomForestRegressor::fit`, `RandomForestClassifier::fit` | `ForestConfig`, `SparseForestWeights`, `RandomForestRegressorFactory`, `RandomForestClassifierFactory` |
 | `grf` | `GrfRegressionForest::fit`, `GrfQuantileForest::fit`, `GrfCausalForest::{fit, fit_orthogonalized, fit_with_nuisance}`, `GrfIvForest::{fit, fit_orthogonalized}` | `GrfConfig`, `GrfPrediction` |
-| `gbdt` | `HistGbdtRegressor::fit`, `HistGbdtClassifier::fit` | `GbdtConfig`, `GbdtLoss`, `GbdtNode`, `GbdtTree`, `HistGbdtRegressorFactory`, `HistGbdtClassifierFactory` |
+| `gbdt` | `HistGbdtRegressor::fit`, `HistGbdtClassifier::fit` | `GbdtConfig`, `GbdtLoss`, `HistGbdtRegressorFactory`, `HistGbdtClassifierFactory` |
 
 ### Error Taxonomy (`so_core::SoError`)
 
@@ -61,7 +61,7 @@
 2. **Exact forest-weight equivalence:** For `RandomForestRegressor` and `GrfRegressionForest`, `forest_weights(x)` produces non-negative sparse weights summing to `1.0` per query such that $\sum_i \alpha_i(x) Y_i$ matches `predict(x)` to $< 10^{-12}$.
 3. **Strict honesty without empty leaves:** When `honesty = true`, leaf estimates depend exclusively on the disjoint estimation half $I_2$; bottom-up empty-leaf pruning guarantees every reachable leaf contains at least one $I_2$ observation.
 4. **Zero quantile crossing:** `GrfQuantileForest::predict_quantiles` inverts the exact forest-weighted empirical CDF in one sorted pass, guaranteeing $\hat{Q}_{\tau_1}(x) \le \hat{Q}_{\tau_2}(x)$ whenever $\tau_1 \le \tau_2$.
-5. **Exact histogram subtraction & global monotonicity:** `HistGbdt` histogram subtraction (`larger = parent - smaller`) matches full recomputation to $< 10^{-11}$ on every bin; monotone bound propagation enforces non-decreasing (`+1`) or non-increasing (`-1`) predictions across all boosting rounds and all four loss functions.
+5. **GBDT scale equivariance & global monotonicity:** `HistGbdtRegressor` predictions satisfy $\hat y(c\,y) = c\,\hat y(y)$ to $\le 10^{-11}$ relative error for $c \in \{10^{-9}, 10^{9}\}$ and $\hat y(y + 10^{13}) = \hat y(y) + 10^{13}$ up to the binary64 spacing at $10^{13}$; monotone bound propagation enforces non-decreasing (`+1`) or non-increasing (`-1`) predictions across all boosting rounds and all four loss functions.
 6. **Strict zero-panic & zero-unsafe guarantee:** Enforced at compile time by `#![forbid(unsafe_code)]` and `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, ...))]`.
 
 Detailed derivations are documented in [grf-and-hist-gbdt.md](../../algorithms/domain/grf-and-hist-gbdt.md).
@@ -84,4 +84,4 @@ Following [Verification & Oracles](../../architecture/verification-and-oracles.m
 | Penalized Linear / Logistic / Spline GAM | `scikit-learn` (`RidgeCV`, `ElasticNetCV`, `LogisticRegression`), R `glmnet` & `mgcv` | $\le 10^{-6}$ on fixed-$\lambda$ Ridge/ElasticNet/Logit; out-of-sample $R^2$ / AUC parity |
 | CART & Random Forest | `scikit-learn` (`DecisionTree*`, `RandomForest*`) | Exact split/leaf parity on deterministic trees; OOB & test $R^2$ / AUC parity |
 | GRF Regression / Quantile / Causal / IV | R `grf` (`regression_forest`, `quantile_forest`, `causal_forest`, `instrumental_forest`) | CATE correlation $> 0.85$ vs truth & R `grf`, calibrated BLB 95% CI coverage, non-crossing quantiles |
-| 256-Bin Histogram GBDT | `lightgbm`, `scikit-learn` (`HistGradientBoosting*`) | Matching test $R^2$ / AUC / pinball loss, exact monotone constraint satisfaction, histogram-subtraction invariance |
+| 256-Bin Histogram GBDT | `lightgbm`, `scikit-learn` (`HistGradientBoosting*`) | Matching test $R^2$ / AUC / pinball loss, exact monotone constraint satisfaction, scale/shift equivariance |

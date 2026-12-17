@@ -13,6 +13,8 @@ categories = ["science", "mathematics", "algorithms"]
 keywords = ["machine-learning", "random-forest", "gbdt", "causal-forest", "trees"]
 
 [dependencies]
+arborsum-core.workspace = true
+arborsum-gbdt.workspace = true
 rayon.workspace = true
 serde.workspace = true
 so-core.workspace = true

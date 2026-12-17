@@ -294,13 +294,13 @@ pub mod prelude {
         ClassifierFactory, DecisionTreeClassifier, DecisionTreeClassifierFactory,
         DecisionTreeRegressor, DecisionTreeRegressorFactory, ElasticNetLearner, FittedElasticNet,
         FittedPenalizedLogit, FittedRidge, FittedSplineGamClassifier, FittedSplineGamRegressor,
-        ForestConfig, GbdtConfig, GbdtLoss, GbdtNode, GbdtTree, GrfCausalForest, GrfConfig,
-        GrfIvForest, GrfPrediction, GrfQuantileForest, GrfRegressionForest, HistGbdtClassifier,
-        HistGbdtClassifierFactory, HistGbdtRegressor, HistGbdtRegressorFactory, LearnerSpec,
-        PenalizedLogitLearner, Predictor, ProbPredictor, RandomForestClassifier,
-        RandomForestClassifierFactory, RandomForestRegressor, RandomForestRegressorFactory,
-        RegressorFactory, RidgeLearner, SparseForestWeights, SplineBasisKind, SplineGamLearner,
-        TreeConfig, TreeCriterion, TreeNode,
+        ForestConfig, GbdtConfig, GbdtLoss, GrfCausalForest, GrfConfig, GrfIvForest, GrfPrediction,
+        GrfQuantileForest, GrfRegressionForest, HistGbdtClassifier, HistGbdtClassifierFactory,
+        HistGbdtRegressor, HistGbdtRegressorFactory, LearnerSpec, PenalizedLogitLearner, Predictor,
+        ProbPredictor, RandomForestClassifier, RandomForestClassifierFactory,
+        RandomForestRegressor, RandomForestRegressorFactory, RegressorFactory, RidgeLearner,
+        SparseForestWeights, SplineBasisKind, SplineGamLearner, TreeConfig, TreeCriterion,
+        TreeNode,
     };
 
     #[cfg(feature = "causal")]

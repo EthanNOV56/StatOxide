@@ -2,7 +2,6 @@ use so_core::{SoError, SoRng};
 use so_linalg::Mat;
 use so_special::expit;
 
-use crate::gbdt::{QuantileBinner, build_histogram, subtract_histogram};
 use crate::*;
 
 fn pearson_corr(a: &[f64], b: &[f64]) -> f64 {
@@ -899,44 +898,359 @@ fn gbdt_monotone_constraints_exact_invariance() {
 }
 
 #[test]
-fn gbdt_histogram_subtraction_exact_invariance() {
-    let mut rng = SoRng::seed(1111);
-    let n = 400usize;
-    let p = 8usize;
-    let x = Mat::from_fn(n, p, |_, _| rng.standard_normal());
-    let rows_all: Vec<usize> = (0..n).collect();
-    let binner = QuantileBinner::fit_rows(x.as_ref(), &rows_all, 64);
+fn gbdt_arborsum_adapter_scale_shift_equivariance() {
+    let mut rng = SoRng::seed(2024);
+    let n = 240usize;
+    let p = 3usize;
+    let x = Mat::from_fn(n, p, |_, _| rng.uniform(-2.0, 2.0).unwrap());
+    // Dyadic targets (multiples of 2^-9 inside +-64) keep `y + 1e13` exactly representable.
+    let y: Vec<f64> = (0..n)
+        .map(|i| {
+            let v = 1.7 * x[(i, 0)]
+                + if x[(i, 1)] > 0.0 { 1.2 } else { -1.2 }
+                + 0.3 * rng.standard_normal();
+            (v * 512.0).round() / 512.0
+        })
+        .collect();
+    let losses = [
+        GbdtLoss::Squared,
+        GbdtLoss::Huber { delta: 0.8 },
+        GbdtLoss::Quantile { tau: 0.3 },
+    ];
+    for loss in losses {
+        let cfg = GbdtConfig {
+            loss,
+            n_estimators: 30,
+            max_depth: 4,
+            max_leaves: 12,
+            min_child_samples: 5,
+            seed: 17,
+            ..GbdtConfig::default()
+        };
+        let base = HistGbdtRegressor::fit(x.as_ref(), &y, None, &cfg).unwrap();
+        let p_base = base.predict(x.as_ref()).unwrap();
+        assert_eq!(base.n_trees(), 30);
 
-    let grads: Vec<f64> = (0..n).map(|_| rng.standard_normal()).collect();
-    let hess: Vec<f64> = (0..n).map(|_| 0.1 + rng.next_f64()).collect();
-    let active: Vec<usize> = (0..p).collect();
+        for scale in [1e-9_f64, 1e9_f64] {
+            let y_s: Vec<f64> = y.iter().map(|&v| v * scale).collect();
+            let cfg_s = GbdtConfig {
+                loss: match loss {
+                    GbdtLoss::Huber { delta } => GbdtLoss::Huber {
+                        delta: delta * scale,
+                    },
+                    other => other,
+                },
+                ..cfg.clone()
+            };
+            let m_s = HistGbdtRegressor::fit(x.as_ref(), &y_s, None, &cfg_s).unwrap();
+            let p_s = m_s.predict(x.as_ref()).unwrap();
+            assert_eq!(m_s.feature_importances(), base.feature_importances());
+            for (i, (&a, &b)) in p_base.iter().zip(p_s.iter()).enumerate() {
+                let want = a * scale;
+                assert!(
+                    (b - want).abs() <= 1e-11 * want.abs().max(scale * 1e-3),
+                    "{loss:?} scale {scale:e} pred[{i}]: {b} vs {want}"
+                );
+            }
+        }
 
-    let mut perm = rows_all.clone();
-    rng.shuffle(&mut perm);
-    let left_rows = &perm[..130];
-    let right_rows = &perm[130..];
+        let shift = 1e13_f64;
+        let y_c: Vec<f64> = y.iter().map(|&v| v + shift).collect();
+        let m_c = HistGbdtRegressor::fit(x.as_ref(), &y_c, None, &cfg).unwrap();
+        let p_c = m_c.predict(x.as_ref()).unwrap();
+        assert_eq!(m_c.feature_importances(), base.feature_importances());
+        for (i, (&a, &b)) in p_base.iter().zip(p_c.iter()).enumerate() {
+            assert!(
+                ((b - shift) - a).abs() <= 2.0_f64.powi(-8),
+                "{loss:?} +1e13 pred[{i}]: {} vs {a}",
+                b - shift
+            );
+        }
+    }
+}
 
-    let h_parent = build_histogram(&binner, &active, &rows_all, &grads, &hess);
-    let h_left = build_histogram(&binner, &active, left_rows, &grads, &hess);
-    let h_right_direct = build_histogram(&binner, &active, right_rows, &grads, &hess);
-    let h_right_sub = subtract_histogram(&h_parent, &h_left);
+#[test]
+fn gbdt_arborsum_adapter_edge_cases_weights_and_serde() {
+    let mut rng = SoRng::seed(77);
+    let n = 120usize;
+    let p = 2usize;
+    let x = Mat::from_fn(n, p, |_, _| rng.uniform(-1.0, 1.0).unwrap());
+    let y: Vec<f64> = (0..n)
+        .map(|i| 2.0 * x[(i, 0)] - x[(i, 1)] + 0.1 * rng.standard_normal())
+        .collect();
+    let cfg = GbdtConfig {
+        n_estimators: 15,
+        min_child_samples: 3,
+        seed: 5,
+        ..GbdtConfig::default()
+    };
 
-    assert_eq!(h_right_direct.len(), h_right_sub.len());
-    for (idx, (d, s)) in h_right_direct.iter().zip(h_right_sub.iter()).enumerate() {
-        assert_eq!(d.count, s.count, "bin count mismatch at {idx}");
+    // Constant targets fit the exact constant with zero trees and zero importances.
+    let y_const = vec![3.25_f64; n];
+    let m_const = HistGbdtRegressor::fit(x.as_ref(), &y_const, None, &cfg).unwrap();
+    assert_eq!(m_const.n_trees(), 0);
+    assert!(m_const.feature_importances().iter().all(|&v| v == 0.0));
+    assert!(
+        m_const
+            .predict(x.as_ref())
+            .unwrap()
+            .iter()
+            .all(|&v| v == 3.25)
+    );
+
+    // `max_depth == 0` boosts root-only stumps: a constant model with `n_estimators` trees.
+    let stump_cfg = GbdtConfig {
+        max_depth: 0,
+        ..cfg.clone()
+    };
+    let m_stump = HistGbdtRegressor::fit(x.as_ref(), &y, None, &stump_cfg).unwrap();
+    assert_eq!(m_stump.n_trees(), 15);
+    let p_stump = m_stump.predict(x.as_ref()).unwrap();
+    assert!(p_stump.iter().all(|&v| v == p_stump[0]));
+    assert!(m_stump.feature_importances().iter().all(|&v| v == 0.0));
+
+    // Single observation and empty prediction batches.
+    let x1 = Mat::from_fn(1, p, |_, j| j as f64);
+    let m1 = HistGbdtRegressor::fit(x1.as_ref(), &[1.5], None, &cfg).unwrap();
+    assert_eq!(m1.predict(x1.as_ref()).unwrap(), vec![1.5]);
+    assert!(
+        m1.predict(Mat::<f64>::zeros(0, p).as_ref())
+            .unwrap()
+            .is_empty()
+    );
+
+    // Power-of-two weight rescaling (passthrough and equilibrated regimes) is bit-exact.
+    let w: Vec<f64> = (0..n).map(|i| 1.0 + (i % 4) as f64).collect();
+    let m_w = HistGbdtRegressor::fit(x.as_ref(), &y, Some(&w), &cfg).unwrap();
+    let p_w = m_w.predict(x.as_ref()).unwrap();
+    for factor in [2.0_f64.powi(-80), 2.0_f64.powi(70)] {
+        let w_s: Vec<f64> = w.iter().map(|&v| v * factor).collect();
+        let cfg_s = GbdtConfig {
+            min_child_weight: cfg.min_child_weight * factor,
+            reg_lambda: cfg.reg_lambda * factor,
+            ..cfg.clone()
+        };
+        let p_s = HistGbdtRegressor::fit(x.as_ref(), &y, Some(&w_s), &cfg_s)
+            .unwrap()
+            .predict(x.as_ref())
+            .unwrap();
+        for (a, b) in p_w.iter().zip(p_s.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits(), "weight factor {factor:e}");
+        }
+    }
+    let zero_w = vec![0.0_f64; n];
+    assert!(matches!(
+        HistGbdtRegressor::fit(x.as_ref(), &y, Some(&zero_w), &cfg),
+        Err(SoError::InvalidInput(_))
+    ));
+
+    // Thread-count invariance: fitting inside a 1-thread Rayon worker is bit-identical.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let p_nested = pool.install(|| {
+        HistGbdtRegressor::fit(x.as_ref(), &y, Some(&w), &cfg)
+            .unwrap()
+            .predict(x.as_ref())
+            .unwrap()
+    });
+    for (a, b) in p_w.iter().zip(p_nested.iter()) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+
+    // Classifier with stratified early stopping: serde roundtrip is bit-exact.
+    let y_cls: Vec<f64> = (0..n)
+        .map(|i| {
+            if x[(i, 0)] + 0.3 * x[(i, 1)] > 0.0 {
+                1.0
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let cls_cfg = GbdtConfig {
+        loss: GbdtLoss::LogLoss,
+        n_estimators: 200,
+        learning_rate: 0.3,
+        min_child_samples: 3,
+        early_stopping_rounds: Some(5),
+        validation_fraction: 0.25,
+        seed: 9,
+        ..GbdtConfig::default()
+    };
+    let cls = HistGbdtClassifier::fit(x.as_ref(), &y_cls, None, &cls_cfg).unwrap();
+    assert!(cls.n_trees() < 200 && cls.n_trees() == cls.best_iteration());
+    let probs = cls.predict_proba(x.as_ref()).unwrap();
+    assert!(probs.iter().all(|&v| (1e-12..=1.0 - 1e-12).contains(&v)));
+    let json = serde_json::to_string(&cls).unwrap();
+    let back: HistGbdtClassifier = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, cls);
+    for (a, b) in probs
+        .iter()
+        .zip(back.predict_proba(x.as_ref()).unwrap().iter())
+    {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+    assert!(serde_json::from_str::<HistGbdtClassifier>(&json.replacen("[", "[0,", 1)).is_err());
+}
+
+#[test]
+fn gbdt_arborsum_adapter_extreme_scale_weights_and_zero_weight_early_stopping() {
+    // Near-f64::MAX opposite-sign targets: denormalization must stay finite and scale-equivariant.
+    let x6 = Mat::from_fn(6, 2, |i, j| if j == 0 { (i / 3) as f64 } else { i as f64 });
+    let y_unit = [-1.5_f64, -1.5, -1.5, 1.5, 1.5, 1.5];
+    let y_huge = [-1.5e308_f64, -1.5e308, -1.5e308, 1.5e308, 1.5e308, 1.5e308];
+    let cfg6 = GbdtConfig {
+        n_estimators: 20,
+        min_child_samples: 1,
+        seed: 11,
+        ..GbdtConfig::default()
+    };
+    let m_unit = HistGbdtRegressor::fit(x6.as_ref(), &y_unit, None, &cfg6).unwrap();
+    let m_huge = HistGbdtRegressor::fit(x6.as_ref(), &y_huge, None, &cfg6).unwrap();
+    let p_unit = m_unit.predict(x6.as_ref()).unwrap();
+    let p_huge = m_huge.predict(x6.as_ref()).unwrap();
+    assert!(p_huge.iter().all(|v| v.is_finite()));
+    for (i, (&pu, &ph)) in p_unit.iter().zip(p_huge.iter()).enumerate() {
+        let want = pu * 1.0e308;
         assert!(
-            (d.grad - s.grad).abs() < 1e-11,
-            "bin grad mismatch at {idx}: {} vs {}",
-            d.grad,
-            s.grad
-        );
-        assert!(
-            (d.hess - s.hess).abs() < 1e-11,
-            "bin hess mismatch at {idx}: {} vs {}",
-            d.hess,
-            s.hess
+            (ph - want).abs() <= 1e-12 * want.abs(),
+            "near-f64::MAX pred[{i}]: {ph:e} vs {want:e}"
         );
     }
+    let huber_huge = GbdtConfig {
+        loss: GbdtLoss::Huber { delta: 1.0e308 },
+        ..cfg6.clone()
+    };
+    let p_huber = HistGbdtRegressor::fit(x6.as_ref(), &y_huge, None, &huber_huge)
+        .unwrap()
+        .predict(x6.as_ref())
+        .unwrap();
+    assert!(p_huber.iter().all(|v| v.is_finite()) && p_huber[0] < 0.0 && p_huber[3] > 0.0);
+
+    // Subnormal targets must not underflow/collapse under target normalization.
+    let u = f64::from_bits(1);
+    for y_sub in [
+        [0.0, 0.0, 0.0, u, u, u],
+        [3.0 * u, 3.0 * u, 3.0 * u, 4.0 * u, 4.0 * u, 4.0 * u],
+    ] {
+        let m_sub = HistGbdtRegressor::fit(x6.as_ref(), &y_sub, None, &cfg6).unwrap();
+        assert!(
+            m_sub.n_trees() > 0,
+            "subnormal targets falsely collapsed to 0 trees"
+        );
+        assert!(m_sub.feature_importances()[0] > 0.5);
+        let p_sub = m_sub.predict(x6.as_ref()).unwrap();
+        assert!(p_sub.iter().all(|v| v.is_finite()));
+        assert!(p_sub[0] < p_sub[3], "subnormal separation lost: {p_sub:?}");
+    }
+
+    // Zero-weight and f32-underflowed-weight rows must never break early stopping across seeds.
+    let x12 = Mat::from_fn(12, 2, |i, j| if j == 0 { i as f64 } else { (i % 3) as f64 });
+    let y12: Vec<f64> = (0..12).map(|i| (i as f64) * 1.5 - 3.0).collect();
+    let w12: Vec<f64> = (0..12).map(|i| if i < 9 { 1.0 } else { 0.0 }).collect();
+    for seed in 0..30_u64 {
+        let es_cfg = GbdtConfig {
+            n_estimators: 20,
+            min_child_samples: 1,
+            early_stopping_rounds: Some(3),
+            validation_fraction: 0.1,
+            seed,
+            ..GbdtConfig::default()
+        };
+        let m = HistGbdtRegressor::fit(x12.as_ref(), &y12, Some(&w12), &es_cfg).unwrap();
+        assert!(
+            m.predict(x12.as_ref())
+                .unwrap()
+                .iter()
+                .all(|v| v.is_finite())
+        );
+    }
+    let x15 = Mat::from_fn(15, 2, |i, j| if j == 0 { i as f64 } else { (i % 4) as f64 });
+    let y15: Vec<f64> = (0..15).map(|i| (i as f64) * 0.8 + 1.0).collect();
+    let mut w15 = vec![1.0_f64; 12];
+    w15.extend_from_slice(&[0.0, 0.0, 1e-46]);
+    for seed in 0..30_u64 {
+        let es_cfg = GbdtConfig {
+            n_estimators: 20,
+            min_child_samples: 1,
+            early_stopping_rounds: Some(3),
+            validation_fraction: 0.1,
+            seed,
+            ..GbdtConfig::default()
+        };
+        let m_full = HistGbdtRegressor::fit(x15.as_ref(), &y15, Some(&w15), &es_cfg).unwrap();
+        let m_active = HistGbdtRegressor::fit(
+            x15.as_ref().subrows(0, 12),
+            &y15[..12],
+            Some(&w15[..12]),
+            &es_cfg,
+        )
+        .unwrap();
+        assert_eq!(
+            m_full.predict(x15.as_ref()).unwrap(),
+            m_active.predict(x15.as_ref()).unwrap(),
+            "inactive rows affected early-stopping fit on seed {seed}"
+        );
+    }
+
+    // Extreme observation weights (1e307 and subnormal 5e-324): median/weight equilibration parity.
+    let x20 = Mat::from_fn(20, 2, |i, j| if j == 0 { i as f64 } else { (i % 5) as f64 });
+    let y20: Vec<f64> = (1..=20).map(|i| (i * i) as f64).collect();
+    let cfg20 = GbdtConfig {
+        n_estimators: 25,
+        min_child_samples: 2,
+        min_child_weight: 0.0,
+        reg_lambda: 0.0,
+        seed: 7,
+        ..GbdtConfig::default()
+    };
+    let w_one = vec![1.0_f64; 20];
+    let p_one = HistGbdtRegressor::fit(x20.as_ref(), &y20, Some(&w_one), &cfg20)
+        .unwrap()
+        .predict(x20.as_ref())
+        .unwrap();
+    for extreme_w in [1.0e307_f64, u] {
+        let w_ext = vec![extreme_w; 20];
+        let p_ext = HistGbdtRegressor::fit(x20.as_ref(), &y20, Some(&w_ext), &cfg20)
+            .unwrap()
+            .predict(x20.as_ref())
+            .unwrap();
+        for (i, (&a, &b)) in p_one.iter().zip(p_ext.iter()).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-12,
+                "uniform weight {extreme_w:e} pred[{i}]: {b} vs {a}"
+            );
+        }
+    }
+
+    // Hyperparameter scaling near sqrt(f64::MAX): min_split_gain must never become NaN -> 0.0.
+    let y_blk = [-1.0_f64, -1.0, -1.0, 1.0, 1.0, 1.0];
+    let blk_cfg = GbdtConfig {
+        n_estimators: 10,
+        min_child_samples: 1,
+        min_split_gain: 2.5,
+        seed: 3,
+        ..GbdtConfig::default()
+    };
+    let m_blk = HistGbdtRegressor::fit(x6.as_ref(), &y_blk, None, &blk_cfg).unwrap();
+    assert!(m_blk.feature_importances().iter().all(|&v| v == 0.0));
+    let c = 0.75e154_f64;
+    let y_blk_scaled: Vec<f64> = y_blk.iter().map(|&v| v * c).collect();
+    let blk_cfg_scaled = GbdtConfig {
+        min_split_gain: 2.5 * c * c,
+        ..blk_cfg
+    };
+    let m_blk_scaled =
+        HistGbdtRegressor::fit(x6.as_ref(), &y_blk_scaled, None, &blk_cfg_scaled).unwrap();
+    assert!(
+        m_blk_scaled.feature_importances().iter().all(|&v| v == 0.0),
+        "scaled min_split_gain silently dropped to 0: {:?}",
+        m_blk_scaled.feature_importances()
+    );
+    let p_blk_scaled = m_blk_scaled.predict(x6.as_ref()).unwrap();
+    assert!(p_blk_scaled.iter().all(|&v| v == p_blk_scaled[0]));
 }
 
 #[test]
@@ -1078,7 +1392,9 @@ fn weighted_tree_and_gbdt_match_replicated_observations() {
         assert!((a - b).abs() < 1e-11, "weighted tree mismatch: {a} vs {b}");
     }
 
-    // Weighted GBDT matches replicated observations when min_child_samples=1 and exact unique edges!
+    // Weighted GBDT matches replicated observations when min_child_samples=1 and exact unique
+    // edges: identical tree structure, with leaf values agreeing to the per-sample `f32`
+    // gradient storage precision of the `arborsum` engine (`f32(w * g)` vs `w * f32(g)`).
     let gcfg = GbdtConfig {
         n_estimators: 12,
         max_depth: 3,
@@ -1093,8 +1409,20 @@ fn weighted_tree_and_gbdt_match_replicated_observations() {
     let g_r = HistGbdtRegressor::fit(x_rep.as_ref(), &y_rep, None, &gcfg).unwrap();
     let gpw = g_w.predict(x.as_ref()).unwrap();
     let gpr = g_r.predict(x.as_ref()).unwrap();
+    let f32_tol = 64.0 * f64::from(f32::EPSILON);
     for (a, b) in gpw.iter().zip(gpr.iter()) {
-        assert!((a - b).abs() < 1e-10, "weighted GBDT mismatch: {a} vs {b}");
+        assert!(
+            (a - b).abs() < f32_tol * a.abs().max(1.0),
+            "weighted GBDT mismatch: {a} vs {b}"
+        );
+    }
+    let fi_w = g_w.feature_importances();
+    let fi_r = g_r.feature_importances();
+    for (a, b) in fi_w.iter().zip(fi_r.iter()) {
+        assert!(
+            (a - b).abs() < 1e-5,
+            "weighted GBDT importance mismatch: {a} vs {b}"
+        );
     }
 }
 

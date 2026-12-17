@@ -151,39 +151,6 @@ pub(crate) fn weighted_mean(values: &[f64], weights: Option<&[f64]>) -> f64 {
     }
 }
 
-/// Compute the weighted empirical quantile $\inf\{v : \hat{F}_w(v) \ge \tau\}$ for $\tau \in (0, 1)$.
-pub(crate) fn weighted_quantile(values: &[f64], weights: Option<&[f64]>, tau: f64) -> f64 {
-    if values.is_empty() {
-        return 0.0;
-    }
-    let mut pairs: Vec<(f64, f64)> = match weights {
-        Some(w) => values
-            .iter()
-            .zip(w.iter())
-            .filter(|(_, wi)| **wi > 0.0)
-            .map(|(&v, &wi)| (v, wi))
-            .collect(),
-        None => values.iter().map(|&v| (v, 1.0)).collect(),
-    };
-    if pairs.is_empty() {
-        return values[0];
-    }
-    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let total_w: f64 = pairs.iter().map(|&(_, w)| w).sum();
-    if total_w <= 0.0 {
-        return pairs[0].0;
-    }
-    let target = (tau.clamp(0.0, 1.0)) * total_w;
-    let mut cum = 0.0_f64;
-    for &(v, w) in &pairs {
-        cum += w;
-        if cum >= target {
-            return v;
-        }
-    }
-    pairs.last().map_or(0.0, |&(v, _)| v)
-}
-
 /// Normalize a non-negative feature importance vector so its entries sum to `1.0`
 /// (leaving all zeros intact if no splits occurred).
 pub(crate) fn normalize_importances(imp: &mut [f64]) {

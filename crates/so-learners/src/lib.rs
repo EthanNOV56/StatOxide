@@ -34,8 +34,8 @@ pub use forest::{
     RandomForestRegressorFactory, SparseForestWeights,
 };
 pub use gbdt::{
-    GbdtConfig, GbdtLoss, GbdtNode, GbdtTree, HistGbdtClassifier, HistGbdtClassifierFactory,
-    HistGbdtRegressor, HistGbdtRegressorFactory,
+    GbdtConfig, GbdtLoss, HistGbdtClassifier, HistGbdtClassifierFactory, HistGbdtRegressor,
+    HistGbdtRegressorFactory,
 };
 pub use grf::{
     GrfCausalForest, GrfConfig, GrfIvForest, GrfPrediction, GrfQuantileForest, GrfRegressionForest,

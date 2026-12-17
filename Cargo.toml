@@ -62,6 +62,10 @@ rayon = "1.12"
 libm = "0.2"
 faer = { version = "0.23", default-features = false, features = ["std", "sparse-linalg"] }
 
+# Pure-Rust histogram GBDT engine (isolated to `so-learners` per tools/policy.toml)
+arborsum-core = "0.1.0"
+arborsum-gbdt = "0.1.0"
+
 # Python bindings (maturin enables `pyo3/extension-module` via `so-py/extension-module`)
 pyo3 = { version = "0.28.3", features = ["abi3-py311"] }
 numpy = "0.28.0"

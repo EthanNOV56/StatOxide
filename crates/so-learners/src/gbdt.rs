@@ -1,22 +1,47 @@
-//! Pure-Rust 256-bin Histogram Gradient Boosted Decision Trees (LightGBM-style
-//! leaf-wise best-first growth, exact 2nd-order Newton gain with L1/L2 regularization,
-//! exact histogram subtraction trick, monotone split constraints, and early stopping —
-//! 100% pure Rust + Rayon with zero C/C++ FFI).
+//! Histogram Gradient Boosted Decision Trees backed by the pure-Rust `arborsum-gbdt` engine.
+//!
+//! [`HistGbdtRegressor`] and [`HistGbdtClassifier`] are thin adapters over
+//! `arborsum_gbdt::GbdtBooster`. All histogram quantization, leaf-wise best-first growth,
+//! second-order Newton split search, histogram subtraction, monotone bound propagation,
+//! quantile leaf renewal, and tree traversal execute inside `arborsum-core` / `arborsum-gbdt`.
+//!
+//! The adapter owns only:
+//!
+//! - strict `f64` input validation (`NaN`/`±inf` rejection, weight and target domains);
+//! - the `f64` → `f32` target normalization `t_i = (y_i - a) / s` with a data anchor `a`
+//!   (lower median of the training targets) and data scale `s = max_i |y_i - a|`, so that the
+//!   `f32` targets handed to `arborsum` are bit-identical under positive rescaling and exact
+//!   shifts of `y`, and predictions are mapped back in `f64` as `a + s * f`;
+//! - unit-consistent mapping of `reg_alpha`, `min_split_gain`, `min_child_weight`, `reg_lambda`,
+//!   and Huber `delta` into normalized target and weight units;
+//! - the deterministic early-stopping holdout split and best-iteration selection (including the
+//!   zero-tree baseline);
+//! - serde persistence of the fitted ensemble through `.arbor` v1 bytes.
 
-use std::cmp::Ordering;
-use std::collections::BinaryHeap;
-
-use rayon::prelude::*;
+use arborsum_core::config::{MAX_LEAF_WISE_DEPTH, MAX_LEAF_WISE_LEAVES};
+use arborsum_core::{
+    ArborError, BinningConfig, BoostingConfig, ColMajorView, DeterminismConfig, MAX_POOL_THREADS,
+    ObjectiveSpec, ParallelismConfig, PostTransform, RegularizationConfig, RowBlockView,
+    ThreadPool, TreeEnsemble, TreeGrowthConfig, TreeGrowthPolicy,
+};
+use arborsum_gbdt::{
+    BuiltinMetric, EvalSet, EvalTargets, FitOptions, GbdtBooster, Metric, TrainingMetric,
+};
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, SoRng, validate_non_negative, validate_positive};
 use so_linalg::MatRef;
-use so_special::{expit, logit, softplus};
+use so_special::expit;
 
 use crate::traits::{ClassifierFactory, Predictor, ProbPredictor, RegressorFactory};
 use crate::utils::{
-    clip_prob, midpoint, normalize_importances, validate_binary_targets, validate_predict_x,
-    validate_xyw, weighted_mean, weighted_quantile,
+    clip_prob, normalize_importances, validate_binary_targets, validate_predict_x, validate_xyw,
 };
+
+/// Minimum `rows * trees` prediction work before spawning a multi-thread `arborsum` pool.
+const PREDICT_PARALLEL_WORK: usize = 1 << 16;
+
+/// Positive observation weights inside this closed range are passed to `arborsum` unchanged.
+const WEIGHT_PASSTHROUGH_RANGE: (f64, f64) = (1e-18, 1e18);
 
 /// Loss function for [`HistGbdtRegressor`] and [`HistGbdtClassifier`].
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
@@ -26,7 +51,7 @@ pub enum GbdtLoss {
     Squared,
     /// Binary logistic cross-entropy $-[y \ln \sigma(f) + (1 - y) \ln(1 - \sigma(f))]$.
     LogLoss,
-    /// Robust Huber loss with transition threshold `delta > 0`.
+    /// Robust Huber loss with transition threshold `delta > 0` (in target units).
     Huber {
         /// Quadratic-to-linear transition radius $\delta > 0$.
         delta: f64,
@@ -53,98 +78,6 @@ impl GbdtLoss {
             }
         }
     }
-
-    fn init_score(&self, y: &[f64], weights: Option<&[f64]>) -> f64 {
-        match *self {
-            Self::Squared => weighted_mean(y, weights),
-            Self::LogLoss => {
-                let p = weighted_mean(y, weights).clamp(1e-6, 1.0 - 1e-6);
-                logit(p)
-            }
-            Self::Huber { .. } => weighted_quantile(y, weights, 0.5),
-            Self::Quantile { tau } => weighted_quantile(y, weights, tau),
-        }
-    }
-
-    fn eval_loss(&self, y: &[f64], raw_preds: &[f64], weights: Option<&[f64]>) -> f64 {
-        let mut total = 0.0_f64;
-        let mut w_sum = 0.0_f64;
-        for (i, (&yi, &fi)) in y.iter().zip(raw_preds.iter()).enumerate() {
-            let wi = weights.map_or(1.0, |w| w[i]);
-            let l = match *self {
-                Self::Squared => {
-                    let r = fi - yi;
-                    0.5 * r * r
-                }
-                Self::LogLoss => {
-                    let e = fi.clamp(-35.0, 35.0);
-                    softplus(e) - yi * e
-                }
-                Self::Huber { delta } => {
-                    let r = (fi - yi).abs();
-                    if r <= delta {
-                        0.5 * r * r
-                    } else {
-                        delta * (r - 0.5 * delta)
-                    }
-                }
-                Self::Quantile { tau } => {
-                    let diff = yi - fi;
-                    if diff >= 0.0 {
-                        tau * diff
-                    } else {
-                        (tau - 1.0) * diff
-                    }
-                }
-            };
-            total += wi * l;
-            w_sum += wi;
-        }
-        if w_sum > 0.0 { total / w_sum } else { 0.0 }
-    }
-
-    fn compute_grad_hess(
-        &self,
-        y: &[f64],
-        raw_preds: &[f64],
-        weights: Option<&[f64]>,
-        gh: &mut [(f64, f64)],
-    ) {
-        for (i, slot) in gh.iter_mut().enumerate() {
-            let wi = weights.map_or(1.0, |w| w[i]);
-            let yi = y[i];
-            let fi = raw_preds[i];
-            let (g, h) = match *self {
-                Self::Squared => (fi - yi, 1.0),
-                Self::LogLoss => {
-                    let p = expit(fi.clamp(-35.0, 35.0));
-                    (p - yi, (p * (1.0 - p)).max(1e-16))
-                }
-                Self::Huber { delta } => {
-                    let r = fi - yi;
-                    let g = if r.abs() <= delta {
-                        r
-                    } else {
-                        delta.copysign(r)
-                    };
-                    // Majorization Hessian = 1.0 (LightGBM RegressionHuber convention):
-                    // guarantees monotone Huber loss decrease without outlier step explosions.
-                    (g, 1.0)
-                }
-                Self::Quantile { tau } => {
-                    let g = if yi > fi {
-                        -tau
-                    } else if yi < fi {
-                        1.0 - tau
-                    } else {
-                        0.0
-                    };
-                    (g, 1.0)
-                }
-            };
-            *slot = (wi * g, wi * h);
-        }
-    }
 }
 
 /// Hyperparameter configuration for [`HistGbdtRegressor`] and [`HistGbdtClassifier`].
@@ -156,9 +89,9 @@ pub struct GbdtConfig {
     pub n_estimators: usize,
     /// Shrinkage learning rate $\eta > 0$ (default `0.1`).
     pub learning_rate: f64,
-    /// Maximum tree depth (default `6`).
+    /// Maximum tree depth (default `6`; `0` fits root-only stumps, i.e. a boosted constant).
     pub max_depth: usize,
-    /// Maximum terminal leaves per tree under LightGBM leaf-wise growth (default `31`).
+    /// Maximum terminal leaves per tree under leaf-wise growth in `2..=131072` (default `31`).
     pub max_leaves: usize,
     /// Minimum observations per child leaf (default `20`).
     pub min_child_samples: usize,
@@ -213,26 +146,23 @@ impl Default for GbdtConfig {
 impl GbdtConfig {
     fn validate(&self, n_features: usize, for_classification: bool) -> SoResult<()> {
         self.loss.validate()?;
-        if for_classification && !matches!(self.loss, GbdtLoss::LogLoss) {
-            return Err(SoError::InvalidInput(
-                "HistGbdtClassifier requires GbdtLoss::LogLoss".to_owned(),
-            ));
-        }
         if !for_classification && matches!(self.loss, GbdtLoss::LogLoss) {
             return Err(SoError::InvalidInput(
                 "HistGbdtRegressor requires Squared, Huber, or Quantile loss (use HistGbdtClassifier for LogLoss)"
                     .to_owned(),
             ));
         }
-        if self.n_estimators == 0 {
-            return Err(SoError::InvalidInput(
-                "GbdtConfig::n_estimators must be at least 1".to_owned(),
-            ));
+        if self.n_estimators == 0 || u32::try_from(self.n_estimators).is_err() {
+            return Err(SoError::InvalidInput(format!(
+                "GbdtConfig::n_estimators must lie in 1..={}, got {}",
+                u32::MAX,
+                self.n_estimators
+            )));
         }
         validate_positive("GbdtConfig::learning_rate", self.learning_rate)?;
-        if self.max_leaves < 2 {
+        if self.max_leaves < 2 || self.max_leaves > MAX_LEAF_WISE_LEAVES as usize {
             return Err(SoError::InvalidInput(format!(
-                "GbdtConfig::max_leaves must be >= 2, got {}",
+                "GbdtConfig::max_leaves must lie in 2..={MAX_LEAF_WISE_LEAVES}, got {}",
                 self.max_leaves
             )));
         }
@@ -302,969 +232,431 @@ impl GbdtConfig {
     }
 }
 
-/// Column-major 256-bin quantile discretizer storing exact bin upper edges and `Vec<u8>`
-/// binned features for L1-cache-resident histogram construction.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct QuantileBinner {
-    pub(crate) nrows: usize,
-    pub(crate) ncols: usize,
-    /// Strictly ascending bin upper thresholds per feature (`edges[j].len() + 1 == n_bins[j]`).
-    pub(crate) edges: Vec<Vec<f64>>,
-    /// Number of bins per feature (in `1..=255`).
-    pub(crate) n_bins: Vec<usize>,
-    /// Starting offset of feature `j` inside flat per-node histograms (`len == ncols + 1`).
-    pub(crate) bin_offsets: Vec<usize>,
-    /// Column-major `u8` binned training matrix (`len == ncols * nrows`).
-    pub(crate) bins_col_major: Vec<u8>,
-}
+// ============================================================================
+// Adapter helpers
+// ============================================================================
 
-impl QuantileBinner {
-    pub(crate) fn fit_rows(x: MatRef<'_, f64>, rows: &[usize], max_bins: usize) -> Self {
-        let n = rows.len();
-        let p = x.ncols();
-
-        let per_col: Vec<(Vec<f64>, Vec<u8>)> = (0..p)
-            .into_par_iter()
-            .map(|j| {
-                let mut vals: Vec<f64> = rows.iter().map(|&r| x[(r, j)]).collect();
-                let mut sorted = vals.clone();
-                sorted.sort_by(f64::total_cmp);
-                let mut unique = sorted.clone();
-                unique.dedup();
-
-                let edges: Vec<f64> = if unique.len() <= 1 {
-                    Vec::new()
-                } else if unique.len() <= max_bins {
-                    unique.windows(2).map(|w| midpoint(w[0], w[1])).collect()
-                } else {
-                    let n_edges = max_bins - 1;
-                    let mut raw_edges = Vec::with_capacity(n_edges);
-                    for k in 1..=n_edges {
-                        let pos =
-                            ((k as f64) * ((n - 1) as f64) / (max_bins as f64)).round() as usize;
-                        let v = sorted[pos.min(n - 1)];
-                        if raw_edges.last().is_none_or(|&prev: &f64| v > prev) {
-                            raw_edges.push(v);
-                        }
-                    }
-                    // Ensure strict separation below the maximum so the last bin is non-empty.
-                    if let Some(&last_val) = sorted.last() {
-                        while raw_edges.last().is_some_and(|&e| e >= last_val) {
-                            raw_edges.pop();
-                        }
-                    }
-                    raw_edges
-                };
-
-                let binned: Vec<u8> = vals
-                    .drain(..)
-                    .map(|v| edges.partition_point(|&e| v > e) as u8)
-                    .collect();
-                (edges, binned)
-            })
-            .collect();
-
-        let mut edges = Vec::with_capacity(p);
-        let mut n_bins = Vec::with_capacity(p);
-        let mut bin_offsets = Vec::with_capacity(p + 1);
-        let mut bins_col_major = Vec::with_capacity(p * n);
-        let mut offset = 0usize;
-        bin_offsets.push(0);
-
-        for (e, b) in per_col {
-            let nb = e.len() + 1;
-            offset += nb;
-            edges.push(e);
-            n_bins.push(nb);
-            bin_offsets.push(offset);
-            bins_col_major.extend_from_slice(&b);
+/// Map a structured `arborsum` failure onto the closest [`SoError`] variant.
+fn arbor_err(context: &str, err: ArborError) -> SoError {
+    match err {
+        ArborError::InvalidConfig { field, reason } => {
+            SoError::InvalidInput(format!("{context}: invalid `{field}`: {reason}"))
         }
-
-        Self {
-            nrows: n,
-            ncols: p,
-            edges,
-            n_bins,
-            bin_offsets,
-            bins_col_major,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn total_bins(&self) -> usize {
-        self.bin_offsets[self.ncols]
-    }
-
-    #[inline]
-    pub(crate) fn feature_bins(&self, feature: usize) -> &[u8] {
-        let start = feature * self.nrows;
-        &self.bins_col_major[start..(start + self.nrows)]
-    }
-}
-
-/// Per-bin gradient/Hessian accumulator inside a node histogram.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub(crate) struct BinStat {
-    pub(crate) grad: f64,
-    pub(crate) hess: f64,
-    pub(crate) count: usize,
-}
-
-#[inline]
-fn should_parallelize_histogram(n_rows: usize, n_features: usize) -> bool {
-    (n_rows >= 1024 && n_features >= 4) || (n_rows >= 8192 && n_features >= 2)
-}
-
-/// Accumulate a single feature histogram directly from contiguous root `(grad, hess)` pairs
-/// into an L1-resident stack buffer (`[BinStat; 256]`) with zero bounds checks and zero
-/// heap allocation, preserving exact sequential floating-point summation order.
-#[inline]
-fn accumulate_feature_contiguous(col: &[u8], gh: &[(f64, f64)], dst: &mut [BinStat]) {
-    let mut local = [BinStat::default(); 256];
-    let (c_chunks, c_rem) = col.as_chunks::<4>();
-    let (gh_chunks, gh_rem) = gh.as_chunks::<4>();
-    for (cc, ghc) in c_chunks.iter().zip(gh_chunks.iter()) {
-        let s0 = &mut local[cc[0] as usize];
-        s0.grad += ghc[0].0;
-        s0.hess += ghc[0].1;
-        s0.count += 1;
-        let s1 = &mut local[cc[1] as usize];
-        s1.grad += ghc[1].0;
-        s1.hess += ghc[1].1;
-        s1.count += 1;
-        let s2 = &mut local[cc[2] as usize];
-        s2.grad += ghc[2].0;
-        s2.hess += ghc[2].1;
-        s2.count += 1;
-        let s3 = &mut local[cc[3] as usize];
-        s3.grad += ghc[3].0;
-        s3.hess += ghc[3].1;
-        s3.count += 1;
-    }
-    for (&b, &(g, h)) in c_rem.iter().zip(gh_rem.iter()) {
-        let slot = &mut local[b as usize];
-        slot.grad += g;
-        slot.hess += h;
-        slot.count += 1;
-    }
-    dst.copy_from_slice(&local[..dst.len()]);
-}
-
-/// Accumulate a single feature histogram for indexed `rows` using pre-packed contiguous
-/// `(grad, hess)` pairs so every feature reads gradients sequentially without redundant
-/// random gathers.
-#[inline]
-fn accumulate_feature_packed(
-    col: &[u8],
-    rows: &[usize],
-    packed_gh: &[(f64, f64)],
-    dst: &mut [BinStat],
-) {
-    let mut local = [BinStat::default(); 256];
-    let (r_chunks, r_rem) = rows.as_chunks::<4>();
-    let (gh_chunks, gh_rem) = packed_gh.as_chunks::<4>();
-    for (rc, ghc) in r_chunks.iter().zip(gh_chunks.iter()) {
-        let b0 = col[rc[0]] as usize;
-        let b1 = col[rc[1]] as usize;
-        let b2 = col[rc[2]] as usize;
-        let b3 = col[rc[3]] as usize;
-        let s0 = &mut local[b0];
-        s0.grad += ghc[0].0;
-        s0.hess += ghc[0].1;
-        s0.count += 1;
-        let s1 = &mut local[b1];
-        s1.grad += ghc[1].0;
-        s1.hess += ghc[1].1;
-        s1.count += 1;
-        let s2 = &mut local[b2];
-        s2.grad += ghc[2].0;
-        s2.hess += ghc[2].1;
-        s2.count += 1;
-        let s3 = &mut local[b3];
-        s3.grad += ghc[3].0;
-        s3.hess += ghc[3].1;
-        s3.count += 1;
-    }
-    for (&r, &(g, h)) in r_rem.iter().zip(gh_rem.iter()) {
-        let slot = &mut local[col[r] as usize];
-        slot.grad += g;
-        slot.hess += h;
-        slot.count += 1;
-    }
-    dst.copy_from_slice(&local[..dst.len()]);
-}
-
-/// Accumulate a single feature histogram without packing (optimal when `active_features.len() == 1`).
-#[inline]
-fn accumulate_feature_indexed(
-    col: &[u8],
-    rows: &[usize],
-    gh_all: &[(f64, f64)],
-    dst: &mut [BinStat],
-) {
-    let mut local = [BinStat::default(); 256];
-    for &r in rows {
-        let (g, h) = gh_all[r];
-        let slot = &mut local[col[r] as usize];
-        slot.grad += g;
-        slot.hess += h;
-        slot.count += 1;
-    }
-    dst.copy_from_slice(&local[..dst.len()]);
-}
-
-/// Split a flat node histogram into disjoint mutable per-feature slices for strictly
-/// ascending `active_features` so Rayon threads write directly without per-feature allocations.
-fn split_active_slices<'a>(
-    binner: &QuantileBinner,
-    active_features: &[usize],
-    hist: &'a mut [BinStat],
-) -> Vec<(usize, &'a mut [BinStat])> {
-    let mut rem = hist;
-    let mut cursor = 0usize;
-    let mut slices = Vec::with_capacity(active_features.len());
-    for &feat in active_features {
-        let start = binner.bin_offsets[feat];
-        let nb = binner.n_bins[feat];
-        let (_, after_gap) = rem.split_at_mut(start - cursor);
-        let (feat_slice, tail) = after_gap.split_at_mut(nb);
-        slices.push((feat, feat_slice));
-        rem = tail;
-        cursor = start + nb;
-    }
-    slices
-}
-
-/// Build flat per-node histogram into pre-allocated `hist` for contiguous root rows `0..n_tr`.
-fn build_histogram_contiguous_into(
-    binner: &QuantileBinner,
-    active_features: &[usize],
-    gh: &[(f64, f64)],
-    hist: &mut [BinStat],
-) {
-    if active_features.len() < binner.ncols {
-        hist.fill(BinStat::default());
-    }
-    if active_features.is_empty() {
-        return;
-    }
-
-    let is_strictly_ascending = active_features.windows(2).all(|w| w[0] < w[1]);
-    if is_strictly_ascending && should_parallelize_histogram(gh.len(), active_features.len()) {
-        split_active_slices(binner, active_features, hist)
-            .into_par_iter()
-            .for_each(|(feat, slice)| {
-                accumulate_feature_contiguous(binner.feature_bins(feat), gh, slice);
-            });
-    } else {
-        for &feat in active_features {
-            let start = binner.bin_offsets[feat];
-            let nb = binner.n_bins[feat];
-            accumulate_feature_contiguous(
-                binner.feature_bins(feat),
-                gh,
-                &mut hist[start..(start + nb)],
-            );
-        }
-    }
-}
-
-/// Build flat per-node histogram into pre-allocated `hist` for arbitrary observation slice `rows`,
-/// packing `(grad, hess)` once into `packed_gh` so every feature reads gradients sequentially.
-fn build_histogram_rows_into(
-    binner: &QuantileBinner,
-    active_features: &[usize],
-    rows: &[usize],
-    gh_all: &[(f64, f64)],
-    packed_gh: &mut Vec<(f64, f64)>,
-    hist: &mut [BinStat],
-) {
-    if active_features.len() < binner.ncols {
-        hist.fill(BinStat::default());
-    }
-    if active_features.is_empty() {
-        return;
-    }
-
-    if active_features.len() == 1 {
-        let feat = active_features[0];
-        let start = binner.bin_offsets[feat];
-        let nb = binner.n_bins[feat];
-        accumulate_feature_indexed(
-            binner.feature_bins(feat),
-            rows,
-            gh_all,
-            &mut hist[start..(start + nb)],
-        );
-        return;
-    }
-
-    packed_gh.clear();
-    packed_gh.extend(rows.iter().map(|&r| gh_all[r]));
-    let packed: &[(f64, f64)] = packed_gh.as_slice();
-
-    let is_strictly_ascending = active_features.windows(2).all(|w| w[0] < w[1]);
-    if is_strictly_ascending && should_parallelize_histogram(rows.len(), active_features.len()) {
-        split_active_slices(binner, active_features, hist)
-            .into_par_iter()
-            .for_each(|(feat, slice)| {
-                accumulate_feature_packed(binner.feature_bins(feat), rows, packed, slice);
-            });
-    } else {
-        for &feat in active_features {
-            let start = binner.bin_offsets[feat];
-            let nb = binner.n_bins[feat];
-            accumulate_feature_packed(
-                binner.feature_bins(feat),
-                rows,
-                packed,
-                &mut hist[start..(start + nb)],
-            );
-        }
-    }
-}
-
-/// Build flat per-node histogram across `active_features` for observations `rows`.
-#[cfg(test)]
-pub(crate) fn build_histogram(
-    binner: &QuantileBinner,
-    active_features: &[usize],
-    rows: &[usize],
-    grads: &[f64],
-    hess: &[f64],
-) -> Vec<BinStat> {
-    let mut hist = vec![BinStat::default(); binner.total_bins()];
-    if active_features.is_empty() || rows.is_empty() {
-        return hist;
-    }
-    let packed_gh: Vec<(f64, f64)> = rows.iter().map(|&r| (grads[r], hess[r])).collect();
-    let is_strictly_ascending = active_features.windows(2).all(|w| w[0] < w[1]);
-    if is_strictly_ascending && should_parallelize_histogram(rows.len(), active_features.len()) {
-        split_active_slices(binner, active_features, &mut hist)
-            .into_par_iter()
-            .for_each(|(feat, slice)| {
-                accumulate_feature_packed(binner.feature_bins(feat), rows, &packed_gh, slice);
-            });
-    } else {
-        for &feat in active_features {
-            let start = binner.bin_offsets[feat];
-            let nb = binner.n_bins[feat];
-            accumulate_feature_packed(
-                binner.feature_bins(feat),
-                rows,
-                &packed_gh,
-                &mut hist[start..(start + nb)],
-            );
-        }
-    }
-    hist
-}
-
-/// In-place LightGBM histogram subtraction trick: overwrites `parent` with `parent - smaller`
-/// in $O(\text{total\_bins})$ with zero heap allocation.
-fn subtract_histogram_in_place(parent: &mut [BinStat], smaller: &[BinStat]) {
-    for (p, s) in parent.iter_mut().zip(smaller.iter()) {
-        let count = p.count.saturating_sub(s.count);
-        if count == 0 {
-            *p = BinStat::default();
-        } else {
-            p.grad -= s.grad;
-            p.hess -= s.hess;
-            p.count = count;
-        }
-    }
-}
-
-/// Exact LightGBM histogram subtraction trick: `larger = parent - smaller` in $O(\text{total\_bins})$.
-#[cfg(test)]
-pub(crate) fn subtract_histogram(parent: &[BinStat], smaller: &[BinStat]) -> Vec<BinStat> {
-    let mut out = parent.to_vec();
-    subtract_histogram_in_place(&mut out, smaller);
-    out
-}
-
-/// L1 soft-thresholding operator $S(g, \alpha) = \operatorname{sign}(g)\max(|g| - \alpha, 0)$.
-#[inline]
-fn soft_threshold(g: f64, alpha: f64) -> f64 {
-    if g > alpha {
-        g - alpha
-    } else if g < -alpha {
-        g + alpha
-    } else {
-        0.0
-    }
-}
-
-/// Regularized leaf weight clamped to monotone bounds `[lo, hi]`.
-#[inline]
-fn leaf_weight(g: f64, h: f64, reg_alpha: f64, reg_lambda: f64, lo: f64, hi: f64) -> f64 {
-    let denom = h + reg_lambda;
-    if denom <= 0.0 || !denom.is_finite() {
-        return 0.0_f64.clamp(lo, hi);
-    }
-    (-soft_threshold(g, reg_alpha) / denom).clamp(lo, hi)
-}
-
-/// Exact regularized second-order leaf objective $G w + \frac{1}{2}(H + \lambda) w^2 + \alpha |w|$.
-#[inline]
-fn leaf_objective(w: f64, g: f64, h: f64, reg_alpha: f64, reg_lambda: f64) -> f64 {
-    g * w + 0.5 * (h + reg_lambda) * w * w + reg_alpha * w.abs()
-}
-
-/// Flat decision tree node for a single boosting round.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct GbdtNode {
-    /// Split feature index (`None` for terminal leaves).
-    pub feature: Option<usize>,
-    /// Raw feature split threshold (`x[i, feature] <= threshold` goes left).
-    pub threshold: f64,
-    /// Left child node index (`0` for leaves).
-    pub left: usize,
-    /// Right child node index (`0` for leaves).
-    pub right: usize,
-    /// Terminal leaf output value (before `learning_rate` multiplication).
-    pub value: f64,
-}
-
-impl GbdtNode {
-    #[inline]
-    fn leaf(value: f64) -> Self {
-        Self {
-            feature: None,
-            threshold: 0.0,
-            left: 0,
-            right: 0,
+        ArborError::ShapeMismatch {
+            context: inner,
+            expected,
+            actual,
+        } => SoError::DimensionMismatch {
+            context: format!("{context} ({inner})"),
+            expected,
+            actual,
+        },
+        ArborError::InvalidFloat {
+            context: inner,
+            index,
             value,
+        } => SoError::NumericalInstability(format!(
+            "{context}: invalid float in {inner} at index {index}: {value}"
+        )),
+        ArborError::InvalidData {
+            context: inner,
+            reason,
+        } => SoError::InvalidInput(format!("{context} ({inner}): {reason}")),
+        ArborError::Io {
+            context: inner,
+            message,
+        } => SoError::InvalidInput(format!("{context} ({inner}): {message}")),
+    }
+}
+
+/// Thread budget for an `arborsum` pool: `1` inside an outer Rayon worker (no nested
+/// oversubscription), otherwise the current Rayon budget.
+fn arbor_threads() -> usize {
+    if rayon::current_thread_index().is_some() {
+        1
+    } else {
+        rayon::current_num_threads().clamp(1, MAX_POOL_THREADS)
+    }
+}
+
+/// Exact power of two `2^k` for `k` clamped into the normal binary64 exponent range.
+fn pow2(k: i32) -> f64 {
+    let biased = (k.clamp(-1022, 1023) + 1023) as u64;
+    f64::from_bits(biased << 52)
+}
+
+/// Unbiased binary exponent of a finite positive normal or subnormal value.
+fn binary_exponent(v: f64) -> i32 {
+    let bits = v.to_bits();
+    let biased = ((bits >> 52) & 0x7ff) as i32;
+    if biased == 0 {
+        63 - bits.leading_zeros() as i32 - 1074
+    } else {
+        biased - 1023
+    }
+}
+
+/// Scale a validated non-negative hyperparameter `coeff * value * w_factor / grad_unit^power`
+/// (with `grad_unit = unit * (2 if doubled else 1)`) without intermediate overflow/underflow
+/// or silent `NaN -> 0.0` masking.
+fn scale_nonneg_param(
+    coeff: f64,
+    value: f64,
+    w_factor: f64,
+    unit: f64,
+    doubled: bool,
+    power: u8,
+) -> f64 {
+    if value == 0.0 {
+        return 0.0;
+    }
+    let div2 = if doubled { 0.5 } else { 1.0 };
+    let direct = match power {
+        0 => {
+            let p = coeff * value * w_factor;
+            p.is_normal().then_some(p)
+        }
+        1 => {
+            let q1 = value / unit;
+            let q2 = q1 * w_factor;
+            let q3 = coeff * div2 * q2;
+            (q1.is_normal() && q2.is_normal() && q3.is_normal()).then_some(q3)
+        }
+        _ => {
+            let q1 = value / unit;
+            let q2 = q1 * w_factor;
+            let q3 = q2 / unit;
+            let q4 = coeff * div2 * div2 * q3;
+            (q1.is_normal() && q2.is_normal() && q3.is_normal() && q4.is_normal()).then_some(q4)
+        }
+    };
+    if let Some(v) = direct {
+        return v;
+    }
+    let ln_unit = unit.ln() + if doubled { std::f64::consts::LN_2 } else { 0.0 };
+    let ln_val = coeff.ln() + value.ln() + w_factor.ln() - f64::from(power) * ln_unit;
+    if ln_val >= f64::MAX.ln() {
+        f64::MAX
+    } else if ln_val < -745.0 {
+        0.0
+    } else {
+        ln_val.exp().min(f64::MAX)
+    }
+}
+
+/// Gather `values[rows]` (or clone `values` when `rows` is `None`).
+fn gather<T: Copy>(values: &[T], rows: Option<&[usize]>) -> Vec<T> {
+    match rows {
+        Some(r) => r.iter().map(|&i| values[i]).collect(),
+        None => values.to_vec(),
+    }
+}
+
+/// Pack `x[rows, :]` into a contiguous column-major `f64` buffer for [`ColMajorView`].
+fn pack_col_major(x: MatRef<'_, f64>, rows: Option<&[usize]>) -> Vec<f64> {
+    let p = x.ncols();
+    match rows {
+        Some(r) => {
+            let mut out = Vec::with_capacity(r.len() * p);
+            for j in 0..p {
+                out.extend(r.iter().map(|&i| x[(i, j)]));
+            }
+            out
+        }
+        None => {
+            let n = x.nrows();
+            let mut out = Vec::with_capacity(n * p);
+            for j in 0..p {
+                match x.col(j).try_as_col_major() {
+                    Some(col) => out.extend_from_slice(col.as_slice()),
+                    None => out.extend((0..n).map(|i| x[(i, j)])),
+                }
+            }
+            out
         }
     }
 }
 
-/// Single boosted regression tree stored as a flat contiguous node array.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct GbdtTree {
-    /// Flat node array rooted at index `0`.
-    pub nodes: Vec<GbdtNode>,
+/// Exact affine target normalization `t = (y - shift) / s`, where `s = unit_scale` normally
+/// and `s = 2 * unit_scale` (`pre_halved = true`) when `max_i |y_i| > 1e307` so differences
+/// never overflow binary64 while subnormal targets stay unhalved and exact.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+struct TargetScale {
+    shift: f64,
+    unit_scale: f64,
+    pre_halved: bool,
 }
 
-impl GbdtTree {
-    #[inline]
-    fn predict_row(&self, x: MatRef<'_, f64>, row: usize) -> f64 {
-        let mut idx = 0usize;
-        while let Some(feat) = self.nodes[idx].feature {
-            if x[(row, feat)] <= self.nodes[idx].threshold {
-                idx = self.nodes[idx].left;
-            } else {
-                idx = self.nodes[idx].right;
-            }
-        }
-        self.nodes[idx].value
-    }
-
-    #[inline]
-    fn predict_binned_row(&self, binner: &QuantileBinner, row: usize) -> f64 {
-        let mut idx = 0usize;
-        while let Some(feat) = self.nodes[idx].feature {
-            let bin = binner.feature_bins(feat)[row] as usize;
-            let edges = &binner.edges[feat];
-            let goes_left = if bin < edges.len() {
-                edges[bin] <= self.nodes[idx].threshold
-            } else {
-                false
-            };
-            if goes_left {
-                idx = self.nodes[idx].left;
-            } else {
-                idx = self.nodes[idx].right;
-            }
-        }
-        self.nodes[idx].value
-    }
-}
-
-#[derive(Debug, Clone)]
-struct SplitCandidate {
-    node_id: usize,
-    feature: usize,
-    bin: usize,
-    threshold: f64,
-    gain: f64,
-    left_weight: f64,
-    right_weight: f64,
-    left_grad: f64,
-    left_hess: f64,
-    right_grad: f64,
-    right_hess: f64,
-}
-
-impl PartialEq for SplitCandidate {
-    fn eq(&self, other: &Self) -> bool {
-        self.node_id == other.node_id && self.gain.to_bits() == other.gain.to_bits()
-    }
-}
-
-impl Eq for SplitCandidate {}
-
-impl PartialOrd for SplitCandidate {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for SplitCandidate {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.gain
-            .total_cmp(&other.gain)
-            .then_with(|| other.node_id.cmp(&self.node_id))
-    }
-}
-
-struct NodeBuildState {
-    row_start: usize,
-    row_end: usize,
-    depth: usize,
-    sum_grad: f64,
-    sum_hess: f64,
-    lower_bound: f64,
-    upper_bound: f64,
-    hist: Option<Vec<BinStat>>,
-}
-
-/// Scan a node's histogram across `active_features` to find the highest-gain valid split,
-/// enforcing `min_child_samples`, `min_child_weight`, `min_split_gain`, L1/L2 penalties,
-/// and exact monotone split constraints.
-fn find_best_histogram_split(
-    node_id: usize,
-    state: &NodeBuildState,
-    binner: &QuantileBinner,
-    active_features: &[usize],
-    config: &GbdtConfig,
-    gain_tol: f64,
-    weight_tol: f64,
-) -> Option<SplitCandidate> {
-    let hist = state.hist.as_ref()?;
-    let n_node = state.row_end - state.row_start;
-    if state.depth >= config.max_depth || n_node < 2 * config.min_child_samples {
-        return None;
-    }
-
-    let lo = state.lower_bound;
-    let hi = state.upper_bound;
-    let w_p = leaf_weight(
-        state.sum_grad,
-        state.sum_hess,
-        config.reg_alpha,
-        config.reg_lambda,
-        lo,
-        hi,
-    );
-    let obj_p = leaf_objective(
-        w_p,
-        state.sum_grad,
-        state.sum_hess,
-        config.reg_alpha,
-        config.reg_lambda,
-    );
-
-    let scan_feature = |feat: usize| -> Option<SplitCandidate> {
-        let nb = binner.n_bins[feat];
-        if nb <= 1 {
-            return None;
-        }
-        let start = binner.bin_offsets[feat];
-        let bins = &hist[start..(start + nb)];
-        let mono = config
-            .monotone_constraints
-            .as_ref()
-            .map_or(0_i8, |mc| mc[feat]);
-
-        let mut g_l = 0.0_f64;
-        let mut h_l = 0.0_f64;
-        let mut c_l = 0usize;
-        let mut best: Option<SplitCandidate> = None;
-
-        for (bin_idx, stat) in bins.iter().enumerate().take(nb - 1) {
-            g_l += stat.grad;
-            h_l += stat.hess;
-            c_l += stat.count;
-
-            let c_r = n_node - c_l;
-            if c_l < config.min_child_samples || c_r < config.min_child_samples {
-                continue;
-            }
-            let h_r = state.sum_hess - h_l;
-            if h_l < config.min_child_weight || h_r < config.min_child_weight {
-                continue;
-            }
-            let g_r = state.sum_grad - g_l;
-
-            let w_l = leaf_weight(g_l, h_l, config.reg_alpha, config.reg_lambda, lo, hi);
-            let w_r = leaf_weight(g_r, h_r, config.reg_alpha, config.reg_lambda, lo, hi);
-
-            if (mono > 0 && w_l > w_r + weight_tol) || (mono < 0 && w_l < w_r - weight_tol) {
-                continue;
-            }
-
-            let obj_l = leaf_objective(w_l, g_l, h_l, config.reg_alpha, config.reg_lambda);
-            let obj_r = leaf_objective(w_r, g_r, h_r, config.reg_alpha, config.reg_lambda);
-            let gain = (obj_p - (obj_l + obj_r)) - config.min_split_gain;
-
-            if gain > gain_tol && best.as_ref().is_none_or(|cur| gain > cur.gain + gain_tol) {
-                best = Some(SplitCandidate {
-                    node_id,
-                    feature: feat,
-                    bin: bin_idx,
-                    threshold: binner.edges[feat][bin_idx],
-                    gain,
-                    left_weight: w_l,
-                    right_weight: w_r,
-                    left_grad: g_l,
-                    left_hess: h_l,
-                    right_grad: g_r,
-                    right_hess: h_r,
-                });
-            }
-        }
-        best
+impl TargetScale {
+    /// Identity map (`t = y`), used for binary classification targets in `[0, 1]`.
+    const IDENTITY: Self = Self {
+        shift: 0.0,
+        unit_scale: 1.0,
+        pre_halved: false,
     };
 
-    let merge_best =
-        |best: Option<SplitCandidate>, cand: Option<SplitCandidate>| -> Option<SplitCandidate> {
-            let Some(cand) = cand else {
-                return best;
-            };
-            let replace = match &best {
-                None => true,
-                Some(cur) => {
-                    cand.gain > cur.gain + gain_tol
-                        || ((cand.gain - cur.gain).abs() <= gain_tol && cand.feature < cur.feature)
-                }
-            };
-            if replace { Some(cand) } else { best }
+    /// Anchor at the weighted lower median of the positive-weight training targets (the
+    /// smallest `y` whose cumulative equilibrated weight reaches half the total) and scale by
+    /// their maximum absolute deviation, so integer weights and replicated rows yield identical
+    /// normalizations without cumulative-weight overflow.
+    fn from_targets(y: &[f64], weights: Option<&[f32]>) -> Self {
+        let mut pairs: Vec<(f64, f64)> = match weights {
+            Some(w) => y
+                .iter()
+                .zip(w.iter())
+                .filter(|&(_, &wi)| wi > 0.0)
+                .map(|(&v, &wi)| (v, f64::from(wi)))
+                .collect(),
+            None => y.iter().map(|&v| (v, 1.0)).collect(),
         };
-
-    if active_features.len() >= 64 {
-        let candidates: Vec<Option<SplitCandidate>> = active_features
-            .par_iter()
-            .map(|&f| scan_feature(f))
-            .collect();
-        candidates.into_iter().fold(None, merge_best)
-    } else {
-        active_features
-            .iter()
-            .fold(None, |acc, &f| merge_best(acc, scan_feature(f)))
-    }
-}
-
-/// Reusable scratch buffers shared across all boosting rounds to eliminate per-node
-/// and per-tree histogram and gather-buffer heap allocations.
-struct TreeScratch {
-    hist_pool: Vec<Vec<BinStat>>,
-    packed_gh: Vec<(f64, f64)>,
-    row_indices: Vec<usize>,
-    total_bins: usize,
-}
-
-impl TreeScratch {
-    fn new(n_rows: usize, max_leaves: usize, total_bins: usize) -> Self {
-        Self {
-            hist_pool: Vec::with_capacity(max_leaves),
-            packed_gh: Vec::with_capacity(n_rows),
-            row_indices: Vec::with_capacity(n_rows),
-            total_bins,
-        }
-    }
-
-    fn acquire_hist(&mut self) -> Vec<BinStat> {
-        self.hist_pool
-            .pop()
-            .unwrap_or_else(|| vec![BinStat::default(); self.total_bins])
-    }
-
-    fn release_hist(&mut self, hist: Vec<BinStat>) {
-        self.hist_pool.push(hist);
-    }
-}
-
-/// Context passed into a single leaf-wise boosting round.
-struct BoostRoundInput<'a> {
-    binner: &'a QuantileBinner,
-    y_train: &'a [f64],
-    w_train: Option<&'a [f64]>,
-    gh: &'a [(f64, f64)],
-    config: &'a GbdtConfig,
-}
-
-/// Fit one leaf-wise histogram tree using pre-allocated flat histogram buffers and the
-/// in-place LightGBM histogram subtraction trick.
-fn fit_histogram_tree(
-    input: &BoostRoundInput<'_>,
-    scratch: &mut TreeScratch,
-    active_features: &[usize],
-    is_full_contiguous: bool,
-    raw_preds: &mut [f64],
-    gain_importances: &mut [f64],
-) -> GbdtTree {
-    let binner = input.binner;
-    let config = input.config;
-    let n_root = scratch.row_indices.len();
-
-    let mut root_g = 0.0_f64;
-    let mut root_h = 0.0_f64;
-    let mut root_sum_g2 = 0.0_f64;
-    let mut root_sum_abs_g = 0.0_f64;
-    if is_full_contiguous {
-        for &(g, h) in input.gh {
-            root_g += g;
-            root_h += h;
-            root_sum_g2 += g * g;
-            root_sum_abs_g += g.abs();
-        }
-    } else {
-        for &r in &scratch.row_indices {
-            let (g, h) = input.gh[r];
-            root_g += g;
-            root_h += h;
-            root_sum_g2 += g * g;
-            root_sum_abs_g += g.abs();
-        }
-    }
-    let mean_h = root_h / (n_root.max(1) as f64);
-    let root_gain_scale = root_sum_g2 / (mean_h + config.reg_lambda).max(f64::MIN_POSITIVE);
-    let gain_tol = 64.0 * f64::EPSILON * root_gain_scale;
-    let root_w_scale = root_sum_abs_g / (root_h + config.reg_lambda).max(f64::MIN_POSITIVE);
-    let weight_tol = 64.0 * f64::EPSILON * root_w_scale;
-
-    let root_w = leaf_weight(
-        root_g,
-        root_h,
-        config.reg_alpha,
-        config.reg_lambda,
-        f64::NEG_INFINITY,
-        f64::INFINITY,
-    );
-    let mut root_hist = scratch.acquire_hist();
-    if is_full_contiguous {
-        build_histogram_contiguous_into(binner, active_features, input.gh, &mut root_hist);
-    } else {
-        build_histogram_rows_into(
-            binner,
-            active_features,
-            &scratch.row_indices,
-            input.gh,
-            &mut scratch.packed_gh,
-            &mut root_hist,
-        );
-    }
-
-    let mut nodes = vec![GbdtNode::leaf(root_w)];
-    let mut states = vec![NodeBuildState {
-        row_start: 0,
-        row_end: n_root,
-        depth: 0,
-        sum_grad: root_g,
-        sum_hess: root_h,
-        lower_bound: f64::NEG_INFINITY,
-        upper_bound: f64::INFINITY,
-        hist: Some(root_hist),
-    }];
-
-    let mut heap = BinaryHeap::new();
-    if let Some(cand) = find_best_histogram_split(
-        0,
-        &states[0],
-        binner,
-        active_features,
-        config,
-        gain_tol,
-        weight_tol,
-    ) {
-        heap.push(cand);
-    }
-
-    let mut n_leaves = 1usize;
-
-    while n_leaves < config.max_leaves {
-        let Some(split) = heap.pop() else {
-            break;
-        };
-        let parent_id = split.node_id;
-        let mut parent_hist = match states[parent_id].hist.take() {
-            Some(h) => h,
-            None => continue,
-        };
-        let row_start = states[parent_id].row_start;
-        let row_end = states[parent_id].row_end;
-        let depth = states[parent_id].depth;
-        let lo = states[parent_id].lower_bound;
-        let hi = states[parent_id].upper_bound;
-
-        // In-place partition of `row_indices[row_start..row_end]` around `(split.feature, split.bin)`.
-        let col_bins = binner.feature_bins(split.feature);
-        let split_bin = split.bin as u8;
-        let mut mid_pos = row_start;
-        for i in row_start..row_end {
-            if col_bins[scratch.row_indices[i]] <= split_bin {
-                scratch.row_indices.swap(i, mid_pos);
-                mid_pos += 1;
+        pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let half_total = 0.5 * pairs.iter().map(|&(_, wi)| wi).sum::<f64>();
+        let mut cum = 0.0_f64;
+        let mut shift = pairs.last().map_or(0.0, |&(v, _)| v);
+        for &(v, wi) in &pairs {
+            cum += wi;
+            if cum >= half_total {
+                shift = v;
+                break;
             }
         }
-        let n_left = mid_pos - row_start;
-        let n_right = row_end - mid_pos;
-        if n_left < config.min_child_samples || n_right < config.min_child_samples {
-            scratch.release_hist(parent_hist);
-            continue;
-        }
-
-        // Propagate monotone value bounds to guarantee global ensemble monotonicity.
-        let mono = config
-            .monotone_constraints
-            .as_ref()
-            .map_or(0_i8, |mc| mc[split.feature]);
-        let (left_lo, left_hi, right_lo, right_hi) = if mono > 0 {
-            let m = midpoint(split.left_weight, split.right_weight);
-            (lo, m.min(hi), m.max(lo), hi)
-        } else if mono < 0 {
-            let m = midpoint(split.left_weight, split.right_weight);
-            (m.max(lo), hi, lo, m.min(hi))
+        let max_abs = pairs.iter().fold(0.0_f64, |acc, &(v, _)| acc.max(v.abs()));
+        let pre_halved = max_abs > 1.0e307;
+        let unit_scale = if pre_halved {
+            let half_shift = 0.5 * shift;
+            pairs.iter().fold(0.0_f64, |acc, &(v, _)| {
+                acc.max((0.5 * v - half_shift).abs())
+            })
         } else {
-            (lo, hi, lo, hi)
+            pairs
+                .iter()
+                .fold(0.0_f64, |acc, &(v, _)| acc.max((v - shift).abs()))
         };
+        Self {
+            shift,
+            unit_scale,
+            pre_halved,
+        }
+    }
 
-        let left_id = nodes.len();
-        let right_id = left_id + 1;
-        nodes.push(GbdtNode::leaf(split.left_weight));
-        nodes.push(GbdtNode::leaf(split.right_weight));
-
-        nodes[parent_id].feature = Some(split.feature);
-        nodes[parent_id].threshold = split.threshold;
-        nodes[parent_id].left = left_id;
-        nodes[parent_id].right = right_id;
-
-        gain_importances[split.feature] += split.gain + config.min_split_gain;
-        n_leaves += 1;
-
-        // Exact LightGBM histogram subtraction trick: build only smaller child's histogram
-        // into a pooled buffer and overwrite parent_hist in place for the larger child!
-        let (left_hist, right_hist) =
-            if n_leaves < config.max_leaves && depth + 1 < config.max_depth {
-                let mut small_hist = scratch.acquire_hist();
-                if n_left <= n_right {
-                    build_histogram_rows_into(
-                        binner,
-                        active_features,
-                        &scratch.row_indices[row_start..mid_pos],
-                        input.gh,
-                        &mut scratch.packed_gh,
-                        &mut small_hist,
-                    );
-                    subtract_histogram_in_place(&mut parent_hist, &small_hist);
-                    (Some(small_hist), Some(parent_hist))
-                } else {
-                    build_histogram_rows_into(
-                        binner,
-                        active_features,
-                        &scratch.row_indices[mid_pos..row_end],
-                        input.gh,
-                        &mut scratch.packed_gh,
-                        &mut small_hist,
-                    );
-                    subtract_histogram_in_place(&mut parent_hist, &small_hist);
-                    (Some(parent_hist), Some(small_hist))
-                }
+    /// Normalized `f32` target (extreme holdout targets outside the training span are clamped to
+    /// the finite `f32` range).
+    #[inline]
+    fn normalize(self, y: f64) -> f32 {
+        let t = if self.pre_halved {
+            (0.5 * y - 0.5 * self.shift) / self.unit_scale
+        } else {
+            let diff = y - self.shift;
+            if diff.is_finite() {
+                diff / self.unit_scale
             } else {
-                scratch.release_hist(parent_hist);
-                (None, None)
-            };
-
-        states.push(NodeBuildState {
-            row_start,
-            row_end: mid_pos,
-            depth: depth + 1,
-            sum_grad: split.left_grad,
-            sum_hess: split.left_hess,
-            lower_bound: left_lo,
-            upper_bound: left_hi,
-            hist: left_hist,
-        });
-        states.push(NodeBuildState {
-            row_start: mid_pos,
-            row_end,
-            depth: depth + 1,
-            sum_grad: split.right_grad,
-            sum_hess: split.right_hess,
-            lower_bound: right_lo,
-            upper_bound: right_hi,
-            hist: right_hist,
-        });
-
-        if n_leaves < config.max_leaves && depth + 1 < config.max_depth {
-            if let Some(cand_l) = find_best_histogram_split(
-                left_id,
-                &states[left_id],
-                binner,
-                active_features,
-                config,
-                gain_tol,
-                weight_tol,
-            ) {
-                heap.push(cand_l);
+                (0.5 * y - 0.5 * self.shift) / (0.5 * self.unit_scale)
             }
-            if let Some(cand_r) = find_best_histogram_split(
-                right_id,
-                &states[right_id],
-                binner,
-                active_features,
-                config,
-                gain_tol,
-                weight_tol,
-            ) {
-                heap.push(cand_r);
+        };
+        t.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+    }
+
+    #[inline]
+    fn denormalize(self, raw: f64) -> f64 {
+        if self.pre_halved {
+            let d = raw * self.unit_scale;
+            (self.shift + d) + d
+        } else {
+            self.shift + raw * self.unit_scale
+        }
+    }
+}
+
+/// Scaling factor `c` applied to observation weights before the `f32` cast (`1.0` when every
+/// positive weight already lies inside [`WEIGHT_PASSTHROUGH_RANGE`], exact `1 / hi` for uniform
+/// extreme weights, and an exact power of two otherwise).
+fn weight_factor(w: &[f64]) -> f64 {
+    let (mut lo, mut hi) = (f64::INFINITY, 0.0_f64);
+    for &v in w.iter().filter(|&&v| v > 0.0) {
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    if hi == 0.0 || (lo >= WEIGHT_PASSTHROUGH_RANGE.0 && hi <= WEIGHT_PASSTHROUGH_RANGE.1) {
+        1.0
+    } else if lo == hi {
+        let inv = 1.0 / hi;
+        if inv.is_finite() && inv > 0.0 {
+            inv
+        } else {
+            pow2(-binary_exponent(hi))
+        }
+    } else {
+        pow2(-binary_exponent(hi))
+    }
+}
+
+/// Build the validated `arborsum` configuration in normalized target and weight units.
+fn boosting_config(
+    config: &GbdtConfig,
+    scale: TargetScale,
+    w_factor: f64,
+    n_train: usize,
+    threads: usize,
+    early_stopping: bool,
+) -> SoResult<(BoostingConfig, ObjectiveSpec)> {
+    const CTX: &str = "HistGbdt::fit";
+    let (objective, grad_unit, grad_doubled) = match config.loss {
+        GbdtLoss::Squared => (ObjectiveSpec::L2, scale.unit_scale, scale.pre_halved),
+        GbdtLoss::LogLoss => (ObjectiveSpec::BinaryLogLoss, 1.0, false),
+        GbdtLoss::Huber { delta } => {
+            let delta_n =
+                scale_nonneg_param(1.0, delta, 1.0, scale.unit_scale, scale.pre_halved, 1);
+            if delta_n <= 0.0 {
+                return Err(SoError::InvalidInput(format!(
+                    "{CTX}: Huber delta {delta} underflows relative to the target scale"
+                )));
+            }
+            (
+                ObjectiveSpec::Huber { delta: delta_n },
+                scale.unit_scale,
+                scale.pre_halved,
+            )
+        }
+        GbdtLoss::Quantile { tau } => (ObjectiveSpec::Quantile { alpha: tau }, 1.0, false),
+    };
+
+    let n_estimators = u32::try_from(config.n_estimators).map_err(|_| {
+        SoError::InvalidInput(format!(
+            "{CTX}: n_estimators {} exceeds u32::MAX",
+            config.n_estimators
+        ))
+    })?;
+    let num_leaves = u32::try_from(config.max_leaves).map_err(|_| {
+        SoError::InvalidInput(format!(
+            "{CTX}: max_leaves {} exceeds u32::MAX",
+            config.max_leaves
+        ))
+    })?;
+    // Split-stage units: gradients scale with `grad_unit`, Hessians and weights with `w_factor`;
+    // `arborsum` gains are `-2 * delta_obj`, hence the factor `2` on `min_split_gain`.
+    let mut min_split_gain = scale_nonneg_param(
+        2.0,
+        config.min_split_gain,
+        w_factor,
+        grad_unit,
+        grad_doubled,
+        2,
+    );
+    let policy = if config.max_depth == 0 {
+        // Root-only stumps: arborsum requires `max_depth >= 1`, so forbid every split instead.
+        min_split_gain = f64::MAX;
+        TreeGrowthPolicy::LeafWise {
+            num_leaves,
+            max_depth: Some(1),
+        }
+    } else {
+        TreeGrowthPolicy::LeafWise {
+            num_leaves,
+            max_depth: u32::try_from(config.max_depth)
+                .ok()
+                .filter(|&d| d <= MAX_LEAF_WISE_DEPTH),
+        }
+    };
+    let growth = TreeGrowthConfig::new()
+        .with_policy(policy)
+        .with_min_child_samples(u32::try_from(config.min_child_samples).unwrap_or(u32::MAX))
+        .with_min_child_weight(scale_nonneg_param(
+            1.0,
+            config.min_child_weight,
+            w_factor,
+            1.0,
+            false,
+            0,
+        ))
+        .with_min_split_gain(min_split_gain);
+    let regularization = RegularizationConfig::new()
+        .with_reg_alpha(scale_nonneg_param(
+            1.0,
+            config.reg_alpha,
+            w_factor,
+            grad_unit,
+            grad_doubled,
+            1,
+        ))
+        .with_reg_lambda(scale_nonneg_param(
+            1.0,
+            config.reg_lambda,
+            w_factor,
+            1.0,
+            false,
+            0,
+        ));
+    let binning = BinningConfig::new()
+        .with_max_bin(u16::try_from(config.max_bins).unwrap_or(255))
+        .with_min_data_in_bin(1)
+        .with_subsample_for_bin(n_train.max(1))
+        .with_efb(false);
+    let early_stopping_rounds = if early_stopping {
+        config
+            .early_stopping_rounds
+            .map(|r| u32::try_from(r).unwrap_or(u32::MAX))
+    } else {
+        None
+    };
+
+    let cfg = BoostingConfig::default()
+        .with_objective(objective)
+        .with_n_estimators(n_estimators)
+        .with_learning_rate(config.learning_rate)
+        .with_subsample(config.subsample)
+        .with_colsample_bytree(config.colsample_bytree)
+        .with_binning(binning)
+        .with_growth(growth)
+        .with_regularization(regularization)
+        .with_parallelism(ParallelismConfig::new().with_threads(threads))
+        .with_determinism(
+            DeterminismConfig::new()
+                .with_seed(config.seed)
+                .with_deterministic(true),
+        )
+        .with_monotone_constraints(config.monotone_constraints.clone())
+        .with_early_stopping_rounds(early_stopping_rounds);
+    Ok((cfg, objective))
+}
+
+/// Smallest tree count `k` (`0` = init score only) minimizing the holdout loss, using the
+/// relative improvement tolerance `64 * EPS * |best|` and `patience` stale rounds.
+fn select_best_tree_count(baseline: f64, history: &[TrainingMetric], patience: usize) -> usize {
+    let mut best = baseline;
+    let mut best_k = 0usize;
+    let mut stale = 0usize;
+    for (i, m) in history.iter().enumerate() {
+        let tol = 64.0 * f64::EPSILON * best.abs();
+        if m.loss < best - tol {
+            best = m.loss;
+            best_k = i + 1;
+            stale = 0;
+        } else {
+            stale += 1;
+            if stale >= patience {
+                break;
             }
         }
     }
+    best_k
+}
 
-    // Recycle all live node histogram buffers back into the pool for the next tree.
-    for state in &mut states {
-        if let Some(h) = state.hist.take() {
-            scratch.release_hist(h);
-        }
-    }
-
-    // Exact LightGBM `RenewTreeOutput` for quantile pinball loss: refit each leaf value
-    // to the exact weighted tau-quantile of residuals inside that leaf (clamped to monotone bounds!).
-    if let GbdtLoss::Quantile { tau } = config.loss {
-        for (node, state) in nodes.iter_mut().zip(states.iter()) {
-            if node.feature.is_none() {
-                let slice = &scratch.row_indices[state.row_start..state.row_end];
-                if !slice.is_empty() {
-                    let resids: Vec<f64> = slice
-                        .iter()
-                        .map(|&r| input.y_train[r] - raw_preds[r])
-                        .collect();
-                    let w_leaf: Option<Vec<f64>> =
-                        input.w_train.map(|w| slice.iter().map(|&r| w[r]).collect());
-                    let q = weighted_quantile(&resids, w_leaf.as_deref(), tau);
-                    node.value = q.clamp(state.lower_bound, state.upper_bound);
+/// Normalized total split-gain importances over every tree in `ensemble`.
+fn gain_importances(ensemble: &TreeEnsemble, n_features: usize) -> Vec<f64> {
+    let mut imp = vec![0.0_f64; n_features];
+    for tree in ensemble.trees() {
+        if let Some(stats) = tree.stats() {
+            for (node, stat) in tree.nodes().iter().zip(stats.iter()) {
+                if !node.is_leaf()
+                    && let Some(slot) = imp.get_mut(node.feature as usize)
+                {
+                    *slot += stat.split_gain.max(0.0);
                 }
             }
         }
     }
-
-    // When all training rows participated (subsample == 1.0), every leaf already holds its exact
-    // partitioned row slice, so update `raw_preds` directly without re-traversing the tree.
-    if is_full_contiguous {
-        let lr = config.learning_rate;
-        for (node, state) in nodes.iter().zip(states.iter()) {
-            if node.feature.is_none() {
-                let delta = lr * node.value;
-                for &r in &scratch.row_indices[state.row_start..state.row_end] {
-                    raw_preds[r] += delta;
-                }
-            }
-        }
-    }
-
-    GbdtTree { nodes }
+    normalize_importances(&mut imp);
+    imp
 }
 
 /// Split indices into deterministic `(train_rows, val_rows)` when early stopping is active.
@@ -1305,12 +697,35 @@ fn split_train_val(
     (perm, val)
 }
 
+/// Serde bridge persisting a [`TreeEnsemble`] as `.arbor` v1 bytes.
+mod arbor_bytes {
+    use arborsum_core::TreeEnsemble;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        ensemble: &TreeEnsemble,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        ensemble.to_arbor_bytes().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<TreeEnsemble, D::Error> {
+        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        TreeEnsemble::from_arbor_bytes(&bytes).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Fitted boosted ensemble shared by the regressor and the classifier.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct GbdtEnsembleCore {
     n_features: usize,
-    init_score: f64,
-    learning_rate: f64,
-    trees: Vec<GbdtTree>,
+    /// Kept trees (truncated to the selected best iteration) with raw (identity) margins in
+    /// normalized target units.
+    #[serde(with = "arbor_bytes")]
+    ensemble: TreeEnsemble,
+    scale: TargetScale,
     feature_importances: Vec<f64>,
     best_iteration: usize,
     config: GbdtConfig,
@@ -1324,164 +739,199 @@ impl GbdtEnsembleCore {
         config: &GbdtConfig,
         for_classification: bool,
     ) -> SoResult<Self> {
-        let (n, p) = validate_xyw("HistGbdt::fit", x, y, weights)?;
+        const CTX: &str = "HistGbdt::fit";
+        let (n, p) = validate_xyw(CTX, x, y, weights)?;
         if for_classification {
             validate_binary_targets("HistGbdtClassifier::fit", y)?;
         }
         config.validate(p, for_classification)?;
 
+        // Equilibrate weights upfront and drop zero-weight (or `f32`-underflowed-weight) rows so
+        // holdout splitting, normalization, binning, and `min_child_samples` operate strictly on
+        // positive-weight observations.
+        let (w_factor, active_rows, active_w_f32): (f64, Option<Vec<usize>>, Option<Vec<f32>>) =
+            match weights {
+                Some(w) => {
+                    let factor = weight_factor(w);
+                    let mut rows = Vec::with_capacity(n);
+                    let mut wf = Vec::with_capacity(n);
+                    for (i, &wi) in w.iter().enumerate() {
+                        let scaled = (wi * factor) as f32;
+                        if scaled > 0.0 {
+                            rows.push(i);
+                            wf.push(scaled);
+                        }
+                    }
+                    if rows.is_empty() {
+                        return Err(SoError::InvalidInput(format!(
+                            "{CTX}: no observation retains positive weight after f32 equilibration"
+                        )));
+                    }
+                    let subset = if rows.len() == n { None } else { Some(rows) };
+                    (factor, subset, Some(wf))
+                }
+                None => (1.0, None, None),
+            };
+        let n_active = active_rows.as_ref().map_or(n, Vec::len);
+        let y_active = gather(y, active_rows.as_deref());
+
         let mut rng = SoRng::seed(config.seed);
-
-        let (train_rows, val_rows) = match config.early_stopping_rounds {
-            Some(_) if n >= 10 => split_train_val(
-                n,
-                y,
-                for_classification,
-                config.validation_fraction,
-                &mut rng,
-            ),
-            _ => ((0..n).collect(), Vec::new()),
+        let (tr_local, val_local) = match config.early_stopping_rounds {
+            Some(_) if n_active >= 10 => {
+                let (tr, va) = split_train_val(
+                    n_active,
+                    &y_active,
+                    for_classification,
+                    config.validation_fraction,
+                    &mut rng,
+                );
+                (Some(tr), va)
+            }
+            _ => (None, Vec::new()),
         };
+        let has_val = !val_local.is_empty();
+        let tr_local_ref = tr_local.as_deref();
+        let y_tr = gather(&y_active, tr_local_ref);
+        let n_tr = y_tr.len();
+        let w_tr_f32 = active_w_f32.as_deref().map(|wf| gather(wf, tr_local_ref));
 
-        let n_tr = train_rows.len();
-        let y_tr: Vec<f64> = train_rows.iter().map(|&r| y[r]).collect();
-        let w_tr: Option<Vec<f64>> = weights.map(|w| train_rows.iter().map(|&r| w[r]).collect());
-        let binner = QuantileBinner::fit_rows(x, &train_rows, config.max_bins);
-
-        let init_score = config.loss.init_score(&y_tr, w_tr.as_deref());
-        let mut raw_preds = vec![init_score; n_tr];
-        let mut gh = vec![(0.0_f64, 0.0_f64); n_tr];
-
-        let has_val = !val_rows.is_empty();
-        let y_val: Vec<f64> = val_rows.iter().map(|&r| y[r]).collect();
-        let w_val: Option<Vec<f64>> = weights.map(|w| val_rows.iter().map(|&r| w[r]).collect());
-        let mut val_preds = vec![init_score; val_rows.len()];
-        let mut best_val_loss = if has_val {
-            config.loss.eval_loss(&y_val, &val_preds, w_val.as_deref())
+        let scale = if for_classification {
+            TargetScale::IDENTITY
         } else {
-            f64::INFINITY
+            TargetScale::from_targets(&y_tr, w_tr_f32.as_deref())
         };
-        let mut best_iteration = 0usize;
-        let mut stale_rounds = 0usize;
-
-        let n_col_sub = (((p as f64) * config.colsample_bytree).round() as usize).clamp(1, p);
-        let n_row_sub = (((n_tr as f64) * config.subsample).round() as usize).clamp(1, n_tr);
-        let all_features: Vec<usize> = (0..p).collect();
-        let mut scratch = TreeScratch::new(n_tr, config.max_leaves, binner.total_bins());
-
-        let mut trees = Vec::with_capacity(config.n_estimators);
-        let mut gain_importances = vec![0.0_f64; p];
-        let mut best_gain_importances = vec![0.0_f64; p];
-
-        for iter in 0..config.n_estimators {
-            config
-                .loss
-                .compute_grad_hess(&y_tr, &raw_preds, w_tr.as_deref(), &mut gh);
-
-            let subsampled_features: Vec<usize>;
-            let active_features: &[usize] = if n_col_sub < p {
-                let mut f = rng.sample_indices_without_replacement(p, n_col_sub)?;
-                f.sort_unstable();
-                subsampled_features = f;
-                &subsampled_features
-            } else {
-                &all_features
-            };
-
-            let is_full_contiguous = if n_row_sub < n_tr {
-                scratch.row_indices = rng.sample_indices_without_replacement(n_tr, n_row_sub)?;
-                false
-            } else {
-                scratch.row_indices.clear();
-                scratch.row_indices.extend(0..n_tr);
-                true
-            };
-
-            let round_in = BoostRoundInput {
-                binner: &binner,
-                y_train: &y_tr,
-                w_train: w_tr.as_deref(),
-                gh: &gh,
-                config,
-            };
-            let tree = fit_histogram_tree(
-                &round_in,
-                &mut scratch,
-                active_features,
-                is_full_contiguous,
-                &mut raw_preds,
-                &mut gain_importances,
-            );
-
-            let lr = config.learning_rate;
-            if !is_full_contiguous {
-                if raw_preds.len() >= 4096 {
-                    raw_preds.par_iter_mut().enumerate().for_each(|(r, slot)| {
-                        *slot += lr * tree.predict_binned_row(&binner, r);
-                    });
-                } else {
-                    for (r, slot) in raw_preds.iter_mut().enumerate() {
-                        *slot += lr * tree.predict_binned_row(&binner, r);
-                    }
-                }
-            }
-            trees.push(tree);
-
-            if let Some(patience) = config.early_stopping_rounds
-                && has_val
-            {
-                let latest = &trees[trees.len() - 1];
-                for (&orig_r, slot) in val_rows.iter().zip(val_preds.iter_mut()) {
-                    *slot += lr * latest.predict_row(x, orig_r);
-                }
-                let val_loss = config.loss.eval_loss(&y_val, &val_preds, w_val.as_deref());
-                let val_tol = 64.0 * f64::EPSILON * best_val_loss.abs();
-                if val_loss < best_val_loss - val_tol {
-                    best_val_loss = val_loss;
-                    best_iteration = iter + 1;
-                    best_gain_importances.copy_from_slice(&gain_importances);
-                    stale_rounds = 0;
-                } else {
-                    stale_rounds += 1;
-                    if stale_rounds >= patience {
-                        break;
-                    }
-                }
-            }
+        if scale.unit_scale == 0.0 {
+            // Constant regression targets: the exact fit is the constant `shift`.
+            let ensemble = TreeEnsemble::try_empty(p, vec![0.0], PostTransform::Identity)
+                .map_err(|e| arbor_err(CTX, e))?;
+            return Ok(Self {
+                n_features: p,
+                ensemble,
+                scale,
+                feature_importances: vec![0.0; p],
+                best_iteration: 0,
+                config: config.clone(),
+            });
         }
 
-        if config.early_stopping_rounds.is_some() && has_val {
-            trees.truncate(best_iteration);
-            gain_importances = best_gain_importances;
-        } else {
-            best_iteration = trees.len();
+        let threads = arbor_threads();
+        let (boost_cfg, objective) =
+            boosting_config(config, scale, w_factor, n_tr, threads, has_val)?;
+        let booster = GbdtBooster::new(boost_cfg).map_err(|e| arbor_err(CTX, e))?;
+        let pool = ThreadPool::new(threads).map_err(|e| arbor_err(CTX, e))?;
+
+        let map_to_orig = |local: &[usize]| -> Vec<usize> {
+            match active_rows.as_deref() {
+                Some(act) => local.iter().map(|&k| act[k]).collect(),
+                None => local.to_vec(),
+            }
+        };
+        let x_tr_rows = match tr_local_ref {
+            Some(local) => Some(map_to_orig(local)),
+            None => active_rows.clone(),
+        };
+        let x_val_rows = map_to_orig(&val_local);
+
+        let x_tr = pack_col_major(x, x_tr_rows.as_deref());
+        let t_tr: Vec<f32> = y_tr.iter().map(|&v| scale.normalize(v)).collect();
+
+        let x_val = pack_col_major(x, Some(&x_val_rows));
+        let t_val: Vec<f32> = val_local
+            .iter()
+            .map(|&k| scale.normalize(y_active[k]))
+            .collect();
+        let w_val_f32 = active_w_f32
+            .as_deref()
+            .map(|wf| gather(wf, Some(&val_local)));
+
+        let train_view = ColMajorView::try_new(&x_tr, n_tr, p).map_err(|e| arbor_err(CTX, e))?;
+        let mut options = FitOptions::new();
+        if let Some(w) = w_tr_f32.as_deref() {
+            options = options.with_sample_weight(w);
         }
-        normalize_importances(&mut gain_importances);
+        if has_val {
+            let val_view =
+                ColMajorView::try_new(&x_val, val_local.len(), p).map_err(|e| arbor_err(CTX, e))?;
+            let mut eval_set = EvalSet::from_block(RowBlockView::ColMajorF64(val_view), &t_val);
+            if let Some(w) = w_val_f32.as_deref() {
+                eval_set = eval_set.with_sample_weight(w);
+            }
+            options = options.with_eval_set(eval_set);
+        }
+        let model = booster
+            .fit_block_with_pool(RowBlockView::ColMajorF64(train_view), &t_tr, options, &pool)
+            .map_err(|e| arbor_err(CTX, e))?;
+
+        let fitted = model.ensemble();
+        let base = fitted.base_scores().first().copied().ok_or_else(|| {
+            SoError::NumericalInstability(format!("{CTX}: fitted ensemble has no base score"))
+        })?;
+        let all_trees = fitted.trees();
+        let kept = if has_val {
+            let metric =
+                BuiltinMetric::default_for_objective(&objective).map_err(|e| arbor_err(CTX, e))?;
+            let mut targets = EvalTargets::new(&t_val);
+            if let Some(w) = w_val_f32.as_deref() {
+                targets = targets.with_weights(w);
+            }
+            let baseline = metric
+                .evaluate(&vec![base; val_local.len()], &targets, &pool)
+                .map_err(|e| arbor_err(CTX, e))?;
+            let patience = config.early_stopping_rounds.unwrap_or(usize::MAX);
+            select_best_tree_count(baseline, model.eval_metrics(), patience).min(all_trees.len())
+        } else {
+            all_trees.len()
+        };
+        let ensemble = TreeEnsemble::try_new(
+            p,
+            vec![base],
+            PostTransform::Identity,
+            all_trees[..kept].to_vec(),
+        )
+        .map_err(|e| arbor_err(CTX, e))?;
+        let feature_importances = gain_importances(&ensemble, p);
 
         Ok(Self {
             n_features: p,
-            init_score,
-            learning_rate: config.learning_rate,
-            trees,
-            feature_importances: gain_importances,
-            best_iteration,
+            ensemble,
+            scale,
+            feature_importances,
+            best_iteration: kept,
             config: config.clone(),
         })
     }
 
-    fn predict_raw(&self, x: MatRef<'_, f64>) -> Vec<f64> {
-        let lr = self.learning_rate;
-        let base = self.init_score;
-        (0..x.nrows())
-            .into_par_iter()
-            .map(|r| {
-                let mut acc = base;
-                for tree in &self.trees {
-                    acc += lr * tree.predict_row(x, r);
-                }
-                acc
-            })
-            .collect()
+    fn predict_raw(&self, x: MatRef<'_, f64>) -> SoResult<Vec<f64>> {
+        const CTX: &str = "HistGbdt::predict";
+        let n = x.nrows();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let data = pack_col_major(x, None);
+        let view =
+            ColMajorView::try_new(&data, n, self.n_features).map_err(|e| arbor_err(CTX, e))?;
+        let work = n.saturating_mul(self.ensemble.num_trees().max(1));
+        let threads = if work < PREDICT_PARALLEL_WORK {
+            1
+        } else {
+            arbor_threads()
+        };
+        let pool = ThreadPool::new(threads).map_err(|e| arbor_err(CTX, e))?;
+        let raw = self
+            .ensemble
+            .predict_block(RowBlockView::ColMajorF64(view), true, &pool)
+            .map_err(|e| arbor_err(CTX, e))?;
+        let mut preds = Vec::with_capacity(raw.len());
+        for r in raw {
+            let pred = self.scale.denormalize(r);
+            if !pred.is_finite() {
+                return Err(SoError::NumericalInstability(format!(
+                    "{CTX}: prediction overflowed finite f64 range"
+                )));
+            }
+            preds.push(pred);
+        }
+        Ok(preds)
     }
 }
 
@@ -1489,7 +939,7 @@ impl GbdtEnsembleCore {
 // 1. HistGbdtRegressor
 // ============================================================================
 
-/// Pure-Rust 256-bin Histogram GBDT Regressor (`Squared`, `Huber`, `Quantile`).
+/// Histogram GBDT Regressor (`Squared`, `Huber`, `Quantile`) backed by `arborsum-gbdt`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistGbdtRegressor {
     core: GbdtEnsembleCore,
@@ -1518,10 +968,10 @@ impl HistGbdtRegressor {
     /// Returns [`SoError`] on column mismatch or non-finite inputs.
     pub fn predict(&self, x: MatRef<'_, f64>) -> SoResult<Vec<f64>> {
         validate_predict_x("HistGbdtRegressor::predict", x, self.core.n_features)?;
-        Ok(self.core.predict_raw(x))
+        self.core.predict_raw(x)
     }
 
-    /// Normalized total-gain feature importances.
+    /// Normalized total-gain feature importances (all zeros when no split was retained).
     #[must_use]
     pub fn feature_importances(&self) -> &[f64] {
         &self.core.feature_importances
@@ -1530,7 +980,7 @@ impl HistGbdtRegressor {
     /// Number of retained boosted trees (reflects early stopping if triggered).
     #[must_use]
     pub fn n_trees(&self) -> usize {
-        self.core.trees.len()
+        self.core.ensemble.num_trees()
     }
 
     /// Best boosting iteration selected (equals `n_trees()` when early stopping is disabled).
@@ -1585,7 +1035,7 @@ impl RegressorFactory for HistGbdtRegressorFactory {
 // 2. HistGbdtClassifier
 // ============================================================================
 
-/// Pure-Rust 256-bin Histogram GBDT Binary Classifier (`LogLoss`).
+/// Histogram GBDT Binary Classifier (`LogLoss`) backed by `arborsum-gbdt`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistGbdtClassifier {
     core: GbdtEnsembleCore,
@@ -1616,7 +1066,7 @@ impl HistGbdtClassifier {
     /// Returns [`SoError`] on column mismatch or non-finite inputs.
     pub fn predict_raw(&self, x: MatRef<'_, f64>) -> SoResult<Vec<f64>> {
         validate_predict_x("HistGbdtClassifier::predict_raw", x, self.core.n_features)?;
-        Ok(self.core.predict_raw(x))
+        self.core.predict_raw(x)
     }
 
     /// Predict positive-class probabilities clipped safely to `[1e-12, 1 - 1e-12]`.
@@ -1629,7 +1079,7 @@ impl HistGbdtClassifier {
         Ok(raw.into_iter().map(|eta| clip_prob(expit(eta))).collect())
     }
 
-    /// Normalized total-gain feature importances.
+    /// Normalized total-gain feature importances (all zeros when no split was retained).
     #[must_use]
     pub fn feature_importances(&self) -> &[f64] {
         &self.core.feature_importances
@@ -1638,7 +1088,7 @@ impl HistGbdtClassifier {
     /// Number of retained boosted trees.
     #[must_use]
     pub fn n_trees(&self) -> usize {
-        self.core.trees.len()
+        self.core.ensemble.num_trees()
     }
 
     /// Best boosting iteration selected.
