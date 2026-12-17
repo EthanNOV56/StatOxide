@@ -1,4 +1,4 @@
-"""Type stubs for `statoxide.infer` (backed by native Rust `so-infer`, `so-stats`, `so-reg`)."""
+"""Type stubs for `statoxide.infer` (backed by native Rust `so-infer`, `so-stats`, `so-reg`, `so-causal`, `so-panel`, `so-survival`)."""
 
 from typing import Any
 
@@ -460,6 +460,33 @@ class PosteriorEstimate:
     def __truediv__(self, rhs: PosteriorEstimate | float) -> PosteriorEstimate: ...
     def __rtruediv__(self, lhs: float) -> PosteriorEstimate: ...
 
+class PreparedFeOls:
+    """Prepared multi-way HDFE design bound to a `Sample` for amortized multi-outcome inference."""
+
+    @property
+    def n_obs_input(self) -> int: ...
+    @property
+    def n_obs(self) -> int: ...
+    @property
+    def n_features(self) -> int: ...
+    @property
+    def n_singletons_dropped(self) -> int: ...
+    @property
+    def rank(self) -> int: ...
+    @property
+    def absorbed_dof(self) -> int: ...
+    def estimate_outcome(
+        self,
+        y: Any,
+        target_col: int = 0,
+        weights: Any | None = None,
+    ) -> Estimate: ...
+    def estimate_outcome_all(
+        self,
+        y: Any,
+        weights: Any | None = None,
+    ) -> list[Estimate]: ...
+
 class Sample:
     """Root sample or row selection handle carrying private root identity."""
 
@@ -565,6 +592,111 @@ class Sample:
         signed: Any,
         label: str = "custom",
     ) -> Estimate: ...
+    def dml_plr(
+        self,
+        y: Any,
+        d: Any,
+        x: Any,
+        *,
+        target_col: int = 0,
+        ml_l: Any | None = None,
+        ml_m: Any | None = None,
+        score: str = "partialling_out",
+        n_folds: int = 5,
+        seed: int = 42,
+    ) -> Estimate: ...
+    def dml_irm(
+        self,
+        y: Any,
+        d: Any,
+        x: Any,
+        *,
+        ml_g: Any | None = None,
+        ml_m: Any | None = None,
+        score: str = "ate",
+        trim: float = 0.01,
+        n_folds: int = 5,
+        seed: int = 42,
+    ) -> Estimate: ...
+    def fe_ols(
+        self,
+        formula: str,
+        term: str,
+        *,
+        data: Any | None = None,
+        where: Any | None = None,
+        unit: str | None = None,
+        weights: Any | None = None,
+        drop_singletons: bool = True,
+        hdfe_tol: float = 1e-10,
+        hdfe_max_iter: int = 10000,
+    ) -> Estimate: ...
+    def fe_ols_xy(
+        self,
+        y: Any,
+        x: Any,
+        fe_groups: Any | None,
+        *,
+        target_col: int = 0,
+        weights: Any | None = None,
+        drop_singletons: bool = True,
+        hdfe_tol: float = 1e-10,
+        hdfe_max_iter: int = 10000,
+    ) -> Estimate: ...
+    def prepare_fe_ols_xy(
+        self,
+        x: Any,
+        fe_groups: Any | None,
+        *,
+        weights: Any | None = None,
+        drop_singletons: bool = True,
+        hdfe_tol: float = 1e-10,
+        hdfe_max_iter: int = 10000,
+    ) -> PreparedFeOls: ...
+    def cox_ph(
+        self,
+        time: Any,
+        event: Any,
+        x: Any,
+        *,
+        target_col: int = 0,
+        ties: str = "efron",
+        strata: Any | None = None,
+        weights: Any | None = None,
+        max_iter: int = 100,
+        tol: float = 1e-9,
+    ) -> Estimate: ...
+    def cox_ph_formula(
+        self,
+        formula: str,
+        duration_col: str,
+        event_col: str,
+        term: str,
+        *,
+        data: Any | None = None,
+        where: Any | None = None,
+        unit: str | None = None,
+        ties: str = "efron",
+        strata: Any | None = None,
+        weights: Any | None = None,
+        max_iter: int = 100,
+        tol: float = 1e-9,
+    ) -> Estimate: ...
+    def cox_time_varying(
+        self,
+        start: Any,
+        stop: Any,
+        event: Any,
+        x: Any,
+        subject_ids: Any,
+        *,
+        target_col: int = 0,
+        ties: str = "efron",
+        strata: Any | None = None,
+        weights: Any | None = None,
+        max_iter: int = 100,
+        tol: float = 1e-9,
+    ) -> Estimate: ...
 
 def sample(
     data: Any,
@@ -594,6 +726,7 @@ __all__ = [
     "LogitStage",
     "OlsStage",
     "PosteriorEstimate",
+    "PreparedFeOls",
     "ResamplingPlan",
     "Sample",
     "mean_generated",

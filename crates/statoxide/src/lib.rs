@@ -222,18 +222,19 @@ pub mod prelude {
     #[cfg(feature = "reg")]
     pub use so_reg::{
         AnovaLmResult, AnovaLmRow, BetaLink, BetaRegConfig, BetaRegFit, BetaRegModel, ClusterSpec,
-        DebiasedLasso, DebiasedLassoConfig, DebiasedLassoFit, DesignColumn, DiscreteConfig,
-        ElasticNetCvFit, ElasticNetModel, GamConfig, GamFit, GamModel, GeeConfig, GeeFit, GeeModel,
-        GlmConfig, GlmFamily, GlmFit, GlmLink, GlmModel, GlmmConfig, GlmmFamily, GlmmFit,
-        GlmmModel, GlsModel, GlsarModel, HeckmanTwoStep, HurdleModel, LinearFit, LinearPrediction,
-        LmmConfig, LmmFit, LmmModel, LogitModel, LogitStage, MmEstimator, MultinomialLogit,
-        NegBinModel, OlsModel, OlsStage, OrderedLink, OrderedModel, ProbitModel, QuantRegConfig,
-        QuantRegFit, QuantRegModel, RecursiveLs, RecursiveLsResult, RidgeCvCriterion, RidgeModel,
-        RlmConfig, RlmCovType, RlmFit, RlmModel, RobustNorm, RollingOls, RollingOlsConfig,
-        RollingOlsResult, SmoothingSpline, TobitModel, VcovRequest, WildBootstrapConfig, WlsModel,
-        WorkingCorrelation, ZeroInflatedKind, ZeroInflatedModel, anova_lm_nested, compute_cr2_vcov,
-        compute_sandwich_vcov, covratio, dfbetas, internally_studentized_residuals, lowess,
-        theil_sen_1d, wild_cluster_bootstrap,
+        Cr0Estimability, DebiasedLasso, DebiasedLassoConfig, DebiasedLassoFit, DesignColumn,
+        DiscreteConfig, ElasticNetCvFit, ElasticNetModel, GamConfig, GamFit, GamModel, GeeConfig,
+        GeeFit, GeeModel, GlmConfig, GlmFamily, GlmFit, GlmLink, GlmModel, GlmmConfig, GlmmFamily,
+        GlmmFit, GlmmModel, GlsModel, GlsarModel, HeckmanTwoStep, HurdleModel, LinearFit,
+        LinearPrediction, LmmConfig, LmmFit, LmmModel, LogitModel, LogitStage, MmEstimator,
+        MultinomialLogit, NegBinModel, OlsModel, OlsStage, OrderedLink, OrderedModel, ProbitModel,
+        QuantRegConfig, QuantRegFit, QuantRegModel, RecursiveLs, RecursiveLsResult,
+        RidgeCvCriterion, RidgeModel, RlmConfig, RlmCovType, RlmFit, RlmModel, RobustNorm,
+        RollingOls, RollingOlsConfig, RollingOlsResult, SmoothingSpline, TobitModel, VcovRequest,
+        WildBootstrapConfig, WlsModel, WorkingCorrelation, ZeroInflatedKind, ZeroInflatedModel,
+        anova_lm_nested, check_design_cr0_estimability, compute_cr2_vcov, compute_sandwich_vcov,
+        covratio, dfbetas, internally_studentized_residuals, lowess, theil_sen_1d,
+        wild_cluster_bootstrap,
     };
 
     #[cfg(feature = "panel")]

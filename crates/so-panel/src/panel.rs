@@ -14,10 +14,12 @@ use so_core::{
     SummaryTable, TableView, VcovKind, validate_finite_slice, validate_positive,
 };
 use so_formula::{Formula, FormulaEncoding};
+use so_infer::{CheckOutcome, Estimate, Rows, StageIdentity, UnverifiedAssumption, VerifiedCheck};
 use so_linalg::{
-    ColPivQrSolver, HdfeResult, HdfeSpec, Mat, MatRef, col_ref_from_slice, col_to_vec,
+    ColPivQrSolver, HdfeResult, HdfeSpec, Mat, MatRef, SvdSolver, col_ref_from_slice, col_to_vec,
     validate_finite_mat,
 };
+use so_reg::{Cr0Estimability, check_design_cr0_estimability};
 
 use crate::utils::{
     CoefTableInput, SandwichInputs, build_summary_table, chi2_sf, compute_panel_vcov,
@@ -518,10 +520,6 @@ impl PreparedFeOls {
     }
 
     /// Whether the prepared weighted demeaned design matrix has full column rank (`rank == n_features`).
-    #[allow(
-        dead_code,
-        reason = "Used by cross-domain inference wiring on PreparedFeOls"
-    )]
     pub(crate) fn is_full_rank(&self) -> bool {
         self.rank == self.n_features
     }
@@ -1022,6 +1020,771 @@ impl PreparedFeOls {
         }
         Ok(fits)
     }
+
+    /// Leave-one-cluster-out `CR0` identifiability check that is strictly invariant to
+    /// $X \mapsto X + F \Gamma$ (absorbed fixed-effect shifts) and runs in $O(n_{\mathcal{A}} p^2)$
+    /// on the common well-identified path.
+    ///
+    /// For unabsorbed or nested-only FE designs ($F_{(-g)}^\top W_{(-g)} \tilde{X}_{(-g)} \equiv 0$),
+    /// delegates directly to `so_reg::check_design_cr0_estimability`. When at least one non-nested
+    /// (crossed) FE dimension is present, computes the exact crossed-FE cell-recentered generalized
+    /// leverage trace $\ell_g^{\text{raw}} + \sum_{c \notin \mathcal{R}_{\text{nested}}} \text{extra}_g^{(c)}$
+    /// directly from equilibrated $\tilde{X}_{\text{eq}}$ and `self.qr.r_inv_transpose()`, then
+    /// verifies every flagged candidate cluster (plus the global argmax cluster when
+    /// `n_fe_dims >= 2 && n_crossed >= 1 && G <= 64`) on the exact LOCO complement
+    /// $W_{(-g)}^{1/2} M_{F_{(-g)}} \tilde{X}_{(-g)}$.
+    fn check_loco_cr0(
+        &self,
+        active_rows: &Rows,
+        target_cols: &[usize],
+    ) -> SoResult<Vec<Cr0Estimability>> {
+        const DIST_IN_ROW_MAX: f64 = 1e-10;
+        const DIST_OUT_ROW_MIN: f64 = 1e-6;
+        const LEVERAGE_MARGIN: f64 = 1.0 - 1e-6;
+
+        let Some(root_n_clusters) = active_rows.root_n_clusters() else {
+            return Ok(vec![Cr0Estimability::Estimable; target_cols.len()]);
+        };
+        let Some(code_iter) = active_rows.cluster_codes() else {
+            return Ok(vec![Cr0Estimability::Estimable; target_cols.len()]);
+        };
+        let codes: Vec<usize> = code_iter.collect();
+        let mut uniq = codes.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        let g_active = uniq.len();
+        if g_active < 2 {
+            // Fewer than 2 active clusters is already rejected by `so-infer` on CR0 requests.
+            return Ok(vec![Cr0Estimability::Estimable; target_cols.len()]);
+        }
+
+        let n_active = self.fe_state.n_active();
+        let p = self.n_features;
+        let active_weights = self.active_weights();
+        let sqrt_w: Option<Vec<f64>> =
+            active_weights.map(|w| w.iter().map(|&wi| wi.sqrt()).collect());
+
+        // Partition FE dimensions into nested (constant within cluster) vs crossed.
+        let mut crossed_dims: Vec<usize> = Vec::new();
+        let hdfe_opt = match &self.fe_state {
+            PreparedFeState::Absorbed(hdfe) => {
+                for dim in 0..hdfe.n_fe_dims {
+                    let is_nested = hdfe.compact_group_ids(dim).is_some_and(|compact| {
+                        is_compact_fe_nested_in_cluster(compact, hdfe.group_counts[dim], &codes)
+                    });
+                    if !is_nested {
+                        crossed_dims.push(dim);
+                    }
+                }
+                Some(hdfe)
+            }
+            PreparedFeState::Unabsorbed { .. } => None,
+        };
+
+        // Fast path: when there are no crossed FEs (unabsorbed or all FEs nested in clusters),
+        // F_{(-g)}^T W_{(-g)} X_tilde_{(-g)} == 0 holds identically on every complement, so
+        // `so_reg::check_design_cr0_estimability` gives exact LOCO verification (including its
+        // dynamic ill-conditioned QR leverage margin).
+        if crossed_dims.is_empty() {
+            let x_w = Mat::from_fn(n_active, p, |i, j| {
+                let v = self.x_tilde[(i, j)];
+                sqrt_w.as_ref().map_or(v, |sw| sw[i] * v)
+            });
+            return check_design_cr0_estimability(
+                "PreparedFeOls::estimate_outcome",
+                x_w.as_ref(),
+                self.hat_diag(),
+                root_n_clusters,
+                &codes,
+                target_cols,
+                true,
+            );
+        }
+
+        let Some(hdfe) = hdfe_opt else {
+            return Ok(vec![Cr0Estimability::Estimable; target_cols.len()]);
+        };
+
+        // Dense local active cluster codes in `0..g_active` (order-independent sorted mapping).
+        let mut root_to_local = vec![usize::MAX; root_n_clusters];
+        for (loc, &root_code) in uniq.iter().enumerate() {
+            if root_code >= root_n_clusters {
+                return Err(SoError::InvalidInput(format!(
+                    "PreparedFeOls::estimate_outcome: cluster code {root_code} out of bounds for {root_n_clusters} root cluster(s)"
+                )));
+            }
+            root_to_local[root_code] = loc;
+        }
+        let local_cl: Vec<u32> = codes.iter().map(|&c| root_to_local[c] as u32).collect();
+
+        // Full-sample post-demeaned whitened 2-norms ||W^{1/2} X_tilde[:, j]||_2 (strictly
+        // X -> X + F*Gamma invariant; computed with max-abs scaling to avoid overflow/underflow).
+        let mut tilde_col_norms = Vec::with_capacity(p);
+        for j in 0..p {
+            let mut max_abs = 0.0_f64;
+            for i in 0..n_active {
+                let v = self.x_tilde[(i, j)];
+                let wv = sqrt_w.as_ref().map_or(v, |sw| sw[i] * v).abs();
+                max_abs = max_abs.max(wv);
+            }
+            if !max_abs.is_finite() || max_abs == 0.0 {
+                return Err(SoError::SingularMatrix(format!(
+                    "PreparedFeOls::estimate_outcome: demeaned regressor column {j} is identically zero"
+                )));
+            }
+            let mut ss = 0.0_f64;
+            for i in 0..n_active {
+                let v = self.x_tilde[(i, j)];
+                let wv = sqrt_w.as_ref().map_or(v, |sw| sw[i] * v) / max_abs;
+                ss += wv * wv;
+            }
+            let norm = max_abs * ss.sqrt();
+            if !norm.is_finite() || norm == 0.0 {
+                return Err(SoError::NumericalInstability(format!(
+                    "PreparedFeOls::estimate_outcome: non-finite demeaned column norm at column {j}"
+                )));
+            }
+            tilde_col_norms.push(norm);
+        }
+
+        // Step 1: Raw cluster leverage sum_{r in C_g} h_{rr} from equilibrated QR.
+        let hat_diag = self.hat_diag();
+        let mut raw_lev = vec![0.0_f64; g_active];
+        for (&g, &h_r) in local_cl.iter().zip(hat_diag.iter()) {
+            if !h_r.is_finite() {
+                return Err(SoError::NumericalInstability(
+                    "PreparedFeOls::estimate_outcome: non-finite leverage diagonal".to_owned(),
+                ));
+            }
+            raw_lev[g as usize] += h_r;
+        }
+
+        // Step 2: Exact crossed-FE cell-recentered generalized leverage trace directly on
+        // equilibrated demeaned X_eq without squaring kappa(X_eq).
+        let m_inv_t = self.qr.r_inv_transpose()?;
+        let mut extra_lev = vec![0.0_f64; g_active];
+        let mut force_candidate = vec![false; g_active];
+        let mut pairs: Vec<(u32, u32, u32)> = Vec::with_capacity(n_active);
+        let mut s_t = vec![0.0_f64; p];
+        let mut s_tg = vec![0.0_f64; p];
+        let mut s_rem = vec![0.0_f64; p];
+        let mut u_buf = vec![0.0_f64; p];
+
+        for &dim in &crossed_dims {
+            let compact = hdfe.compact_group_ids(dim).ok_or_else(|| {
+                SoError::InvalidInput(
+                    "PreparedFeOls: missing compact group IDs for crossed FE dimension".to_owned(),
+                )
+            })?;
+            pairs.clear();
+            for r in 0..n_active {
+                pairs.push((compact[r], local_cl[r], r as u32));
+            }
+            pairs.sort_unstable_by_key(|&(t, g, _)| (t, g));
+
+            let mut cell_start = 0usize;
+            while cell_start < n_active {
+                let cell_id = pairs[cell_start].0;
+                let mut cell_end = cell_start + 1;
+                while cell_end < n_active && pairs[cell_end].0 == cell_id {
+                    cell_end += 1;
+                }
+                let cell_len = cell_end - cell_start;
+
+                let mut w_t = 0.0_f64;
+                s_t.fill(0.0);
+                for &(_, _, r_u32) in &pairs[cell_start..cell_end] {
+                    let r = r_u32 as usize;
+                    let w_r = active_weights.map_or(1.0, |w| w[r]);
+                    w_t += w_r;
+                    for j in 0..p {
+                        s_t[j] += w_r * (self.x_tilde[(r, j)] / self.col_scales[j]);
+                    }
+                }
+
+                let mut sub_start = cell_start;
+                while sub_start < cell_end {
+                    let g = pairs[sub_start].1 as usize;
+                    let mut sub_end = sub_start + 1;
+                    while sub_end < cell_end && pairs[sub_end].1 as usize == g {
+                        sub_end += 1;
+                    }
+                    // If cluster g owns every row of cell `cell_id`, removing g leaves 0 rows
+                    // in that cell, so re-centering adds 0 leverage.
+                    if sub_end - sub_start == cell_len {
+                        sub_start = sub_end;
+                        continue;
+                    }
+
+                    let mut w_tg = 0.0_f64;
+                    s_tg.fill(0.0);
+                    for &(_, _, r_u32) in &pairs[sub_start..sub_end] {
+                        let r = r_u32 as usize;
+                        let w_r = active_weights.map_or(1.0, |w| w[r]);
+                        w_tg += w_r;
+                        for j in 0..p {
+                            s_tg[j] += w_r * (self.x_tilde[(r, j)] / self.col_scales[j]);
+                        }
+                    }
+
+                    let rem_w = w_t - w_tg;
+                    if !rem_w.is_finite() || rem_w <= 1e-12 * w_t {
+                        force_candidate[g] = true;
+                        sub_start = sub_end;
+                        continue;
+                    }
+
+                    for j in 0..p {
+                        s_rem[j] = s_t[j] - s_tg[j];
+                    }
+                    let mut max_u = 0.0_f64;
+                    for (k, slot) in u_buf.iter_mut().enumerate() {
+                        let mut acc = 0.0_f64;
+                        for (j, &sj) in s_rem.iter().enumerate() {
+                            acc += m_inv_t[(k, j)] * sj;
+                        }
+                        *slot = acc;
+                        max_u = max_u.max(acc.abs());
+                    }
+                    let norm_sq = if max_u == 0.0 {
+                        0.0
+                    } else if !max_u.is_finite() {
+                        f64::INFINITY
+                    } else {
+                        let mut ss = 0.0_f64;
+                        for &uk in &u_buf {
+                            let scaled = uk / max_u;
+                            ss += scaled * scaled;
+                        }
+                        (max_u * max_u) * ss
+                    };
+                    extra_lev[g] += norm_sq / rem_w;
+
+                    sub_start = sub_end;
+                }
+
+                cell_start = cell_end;
+            }
+        }
+
+        // Step 3: Collect candidate clusters.
+        let mut total_score = vec![0.0_f64; g_active];
+        let mut is_candidate = vec![false; g_active];
+        for g in 0..g_active {
+            let total = raw_lev[g] + extra_lev[g];
+            total_score[g] = total;
+            if force_candidate[g] || !total.is_finite() || total >= LEVERAGE_MARGIN {
+                is_candidate[g] = true;
+            }
+        }
+        // For multi-way crossed-FE designs with G <= 64, also verify the global argmax cluster
+        // to cover multi-bridge unbalanced bipartite cycles.
+        if hdfe.n_fe_dims >= 2 && g_active <= 64 {
+            let max_score = total_score
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .fold(f64::NEG_INFINITY, f64::max);
+            if max_score.is_finite() {
+                let tie_tol = 1e-12 * max_score.abs().max(1.0);
+                let tied: Vec<usize> = (0..g_active)
+                    .filter(|&g| {
+                        total_score[g].is_finite() && max_score - total_score[g] <= tie_tol
+                    })
+                    .collect();
+                if tied.len() <= 2 {
+                    for g in tied {
+                        is_candidate[g] = true;
+                    }
+                } else if let Some(&first_max) = tied.first() {
+                    is_candidate[first_max] = true;
+                }
+            }
+        }
+
+        let candidates: Vec<usize> = (0..g_active).filter(|&g| is_candidate[g]).collect();
+        if candidates.is_empty() {
+            return Ok(vec![Cr0Estimability::Estimable; target_cols.len()]);
+        }
+
+        // Step 4: Exact LOCO complement verification on each candidate cluster.
+        let n_targets = target_cols.len();
+        let mut structural: Vec<Option<String>> = vec![None; n_targets];
+        let mut first_uncertainty: Vec<Option<String>> = vec![None; n_targets];
+        let base_rel = (n_active.max(p) as f64) * f64::EPSILON;
+
+        for g in candidates {
+            if structural.iter().all(Option::is_some) {
+                break;
+            }
+            let keep_act: Vec<usize> = (0..n_active)
+                .filter(|&r| local_cl[r] as usize != g)
+                .collect();
+            if keep_act.is_empty() {
+                for slot in &mut structural {
+                    slot.get_or_insert_with(|| {
+                        "PreparedFeOls::estimate_outcome: target coefficient depends on a single cluster (no observations remain without that cluster)".to_owned()
+                    });
+                }
+                break;
+            }
+
+            // Form normalized LOCO whitened demeaned design X_loco_norm = W_{(-g)}^{1/2} M_{F_{(-g)}} (X_tilde_{(-g)} D^{-1})
+            // where D = diag(tilde_col_norms) is full-sample post-demeaned 2-norm scaling.
+            let (x_loco_norm, svd_tol_floor) = if hdfe.n_fe_dims == 1 {
+                let compact = hdfe.compact_group_ids(0).ok_or_else(|| {
+                    SoError::InvalidInput(
+                        "PreparedFeOls: missing compact group IDs for 1-way crossed FE".to_owned(),
+                    )
+                })?;
+                let k_g = hdfe.group_counts[0];
+                let n_rem = keep_act.len();
+                let mut cell_count = vec![0usize; k_g];
+                let mut cell_w = vec![0.0_f64; k_g];
+                for &r in &keep_act {
+                    let c = compact[r] as usize;
+                    cell_count[c] += 1;
+                    cell_w[c] += active_weights.map_or(1.0, |w| w[r]);
+                }
+                let mut out = Mat::<f64>::zeros(n_rem, p);
+                let mut cell_wx = vec![0.0_f64; k_g];
+                for j in 0..p {
+                    let inv_norm = 1.0 / tilde_col_norms[j];
+                    cell_wx.fill(0.0);
+                    for &r in &keep_act {
+                        let c = compact[r] as usize;
+                        if cell_count[c] > 1 {
+                            let w_r = active_weights.map_or(1.0, |w| w[r]);
+                            cell_wx[c] += w_r * (self.x_tilde[(r, j)] * inv_norm);
+                        }
+                    }
+                    for (pos, &r) in keep_act.iter().enumerate() {
+                        let c = compact[r] as usize;
+                        if cell_count[c] <= 1 || cell_w[c] <= 0.0 {
+                            out[(pos, j)] = 0.0;
+                        } else {
+                            let mean_c = cell_wx[c] / cell_w[c];
+                            let d = self.x_tilde[(r, j)] * inv_norm - mean_c;
+                            out[(pos, j)] = sqrt_w.as_ref().map_or(d, |sw| sw[r] * d);
+                        }
+                    }
+                }
+                (out, 0.0_f64)
+            } else {
+                let fe_sub: Vec<Vec<usize>> = (0..hdfe.n_fe_dims)
+                    .map(|dim| {
+                        let compact = hdfe.compact_group_ids(dim).ok_or_else(|| {
+                            SoError::InvalidInput(
+                                "PreparedFeOls: missing compact group IDs for LOCO HDFE".to_owned(),
+                            )
+                        })?;
+                        Ok(keep_act.iter().map(|&r| compact[r] as usize).collect())
+                    })
+                    .collect::<SoResult<Vec<_>>>()?;
+                let fe_sub_refs: Vec<&[usize]> = fe_sub.iter().map(Vec::as_slice).collect();
+                let loco_tol = self.hdfe_tol.min(1e-12);
+                let w_sub: Option<Vec<f64>> =
+                    active_weights.map(|w| keep_act.iter().map(|&r| w[r]).collect());
+                let mut spec = HdfeSpec::new(&fe_sub_refs)?
+                    .with_tol(loco_tol)?
+                    .with_max_iter(10_000)?
+                    .with_drop_singletons(true);
+                if let Some(ref ws) = w_sub {
+                    spec = spec.with_weights(ws)?;
+                }
+                let loco_hdfe = match spec.prepare() {
+                    Ok(h) => h,
+                    Err(SoError::InsufficientObservations { .. }) => {
+                        for (t_idx, &col) in target_cols.iter().enumerate() {
+                            structural[t_idx].get_or_insert_with(|| {
+                                format!(
+                                    "PreparedFeOls::estimate_outcome: target coefficient (column {col}) is not estimable when one cluster is removed (all remaining rows are absorbed as singletons)"
+                                )
+                            });
+                        }
+                        continue;
+                    }
+                    Err(err) => {
+                        for (t_idx, &col) in target_cols.iter().enumerate() {
+                            if structural[t_idx].is_none() {
+                                first_uncertainty[t_idx].get_or_insert_with(|| {
+                                    format!(
+                                        "leave-one-cluster-out HDFE prepare failed for column {col}: {err}"
+                                    )
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                };
+                // Warm-started input: already-demeaned X_tilde_{(-g)} scaled to unit full-sample norm.
+                let warm_cols: Vec<Vec<f64>> = (0..p)
+                    .map(|j| {
+                        let inv_norm = 1.0 / tilde_col_norms[j];
+                        keep_act
+                            .iter()
+                            .map(|&r| self.x_tilde[(r, j)] * inv_norm)
+                            .collect()
+                    })
+                    .collect();
+                let warm_refs: Vec<&[f64]> = warm_cols.iter().map(Vec::as_slice).collect();
+                let demeaned = match loco_hdfe.demean_slices(&warm_refs) {
+                    Ok((cols, _, _)) => cols,
+                    Err(err) => {
+                        for (t_idx, &col) in target_cols.iter().enumerate() {
+                            if structural[t_idx].is_none() {
+                                first_uncertainty[t_idx].get_or_insert_with(|| {
+                                    format!(
+                                        "leave-one-cluster-out HDFE demean failed for column {col}: {err}"
+                                    )
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                };
+                let n_loco_act = loco_hdfe.n_active;
+                let loco_act_idx = loco_hdfe.active_indices();
+                let out = Mat::from_fn(n_loco_act, p, |pos, j| {
+                    let v = demeaned[j][pos];
+                    match &sqrt_w {
+                        Some(sw) => sw[keep_act[loco_act_idx[pos]]] * v,
+                        None => v,
+                    }
+                });
+                (out, 10.0 * loco_tol)
+            };
+
+            let m_rem = x_loco_norm.nrows();
+            if m_rem == 0 {
+                for (t_idx, &col) in target_cols.iter().enumerate() {
+                    structural[t_idx].get_or_insert_with(|| {
+                        format!(
+                            "PreparedFeOls::estimate_outcome: target coefficient (column {col}) is not estimable when one cluster is removed (zero active complement rows)"
+                        )
+                    });
+                }
+                continue;
+            }
+
+            // Column 2-norms on the LOCO complement (relative to unit full-sample norm).
+            let mut col_norms = vec![0.0_f64; p];
+            for (j, slot) in col_norms.iter_mut().enumerate() {
+                let mut ss = 0.0_f64;
+                for i in 0..m_rem {
+                    let v = x_loco_norm[(i, j)];
+                    ss += v * v;
+                }
+                *slot = ss.sqrt();
+            }
+
+            let svd = match SvdSolver::factor_thin(x_loco_norm.as_ref()) {
+                Ok(s) => s,
+                Err(err) => {
+                    for (t_idx, &col) in target_cols.iter().enumerate() {
+                        if structural[t_idx].is_none() {
+                            first_uncertainty[t_idx].get_or_insert_with(|| {
+                                format!("leave-one-cluster-out SVD failed for column {col}: {err}")
+                            });
+                        }
+                    }
+                    continue;
+                }
+            };
+            let s = svd.singular_values();
+            let s_max = s.first().copied().unwrap_or(0.0);
+            let s_ref = s_max.max(1.0);
+            let tol_lo = (base_rel * s_ref).max(svd_tol_floor);
+            let tol_hi = ((1e3 * base_rel) * s_ref).max(100.0 * svd_tol_floor);
+
+            let rank_lo = if s_max > 0.0 {
+                s.iter().filter(|&&sv| sv > tol_lo).count()
+            } else {
+                0
+            };
+            let rank_hi = if s_max > 0.0 {
+                s.iter().filter(|&&sv| sv > tol_hi).count()
+            } else {
+                0
+            };
+
+            let v_mat = svd.v();
+            for (t_idx, &col) in target_cols.iter().enumerate() {
+                if structural[t_idx].is_some() {
+                    continue;
+                }
+                if col_norms[col] <= tol_lo {
+                    structural[t_idx] = Some(format!(
+                        "PreparedFeOls::estimate_outcome: target coefficient (column {col}) is not estimable when one cluster is removed (collinear with fixed effects outside that cluster)"
+                    ));
+                    continue;
+                }
+                let dist_lo = svd_col_null_distance(v_mat, rank_lo, col);
+                let dist_hi = svd_col_null_distance(v_mat, rank_hi, col);
+
+                if dist_lo >= DIST_OUT_ROW_MIN && dist_hi >= DIST_OUT_ROW_MIN {
+                    structural[t_idx] = Some(format!(
+                        "PreparedFeOls::estimate_outcome: target coefficient (column {col}) is not estimable when one cluster is removed (single-cluster structural dependence)"
+                    ));
+                    continue;
+                }
+
+                if dist_lo <= DIST_IN_ROW_MAX && dist_hi <= DIST_IN_ROW_MAX {
+                    if rank_lo == p && rank_hi == p {
+                        continue;
+                    }
+                    match confirm_loco_col_unit_scaled(
+                        x_loco_norm.as_ref(),
+                        &col_norms,
+                        col,
+                        tol_hi,
+                        DIST_IN_ROW_MAX,
+                    ) {
+                        Ok(true) => continue,
+                        Ok(false) => {
+                            first_uncertainty[t_idx].get_or_insert_with(|| {
+                                format!(
+                                    "leave-one-cluster-out estimability for column {col} has conflicting full-sample vs unit-column rank-drop evidence (null distances {dist_lo:.3e}, {dist_hi:.3e})"
+                                )
+                            });
+                        }
+                        Err(msg) => {
+                            first_uncertainty[t_idx].get_or_insert(msg);
+                        }
+                    }
+                    continue;
+                }
+
+                first_uncertainty[t_idx].get_or_insert_with(|| {
+                    format!(
+                        "leave-one-cluster-out estimability for column {col} is numerically ambiguous near the rank tolerance (null distances {dist_lo:.3e}, {dist_hi:.3e})"
+                    )
+                });
+            }
+        }
+
+        Ok(structural
+            .into_iter()
+            .zip(first_uncertainty)
+            .map(|(struct_err, unc_err)| {
+                if let Some(msg) = struct_err {
+                    Cr0Estimability::StructuralDependence(msg)
+                } else if let Some(msg) = unc_err {
+                    Cr0Estimability::NumericalUncertainty(msg)
+                } else {
+                    Cr0Estimability::Estimable
+                }
+            })
+            .collect())
+    }
+
+    fn estimate_outcome_cols(
+        &self,
+        rows: &Rows,
+        y: &[f64],
+        weights: Option<&[f64]>,
+        target_cols: &[usize],
+    ) -> SoResult<Vec<Estimate>> {
+        if rows.len() != self.n_obs_input {
+            return Err(SoError::DimensionMismatch {
+                context: "PreparedFeOls::estimate_outcome rows".to_owned(),
+                expected: self.n_obs_input,
+                actual: rows.len(),
+            });
+        }
+        let p = self.n_features;
+        for &col in target_cols {
+            if col >= p {
+                return Err(SoError::InvalidInput(format!(
+                    "PreparedFeOls::estimate_outcome: target_col {col} out of bounds for {p} regressor(s)"
+                )));
+            }
+        }
+        self.validate_outcome_slice("y", y)?;
+        if let Some(w_req) = weights {
+            verify_proportional_weights(
+                self.input_weights.as_deref(),
+                self.base_weight_scale,
+                Some(w_req),
+                self.n_obs_input,
+            )?;
+        }
+        if !self.is_full_rank() || self.qr.rank() < p {
+            return Err(SoError::SingularMatrix(format!(
+                "PreparedFeOls: demeaned design matrix is rank-deficient after FE absorption (rank {} < {p})",
+                self.rank
+            )));
+        }
+        let n_active = self.fe_state.n_active();
+        if n_active < 2 {
+            return Err(SoError::InsufficientObservations {
+                context: "PreparedFeOls::estimate_outcome active rows".to_owned(),
+                required: 2,
+                actual: n_active,
+            });
+        }
+        if self.df_resid <= 0.0 {
+            return Err(SoError::InsufficientObservations {
+                context: "PreparedFeOls::estimate_outcome residual degrees of freedom".to_owned(),
+                required: p + self.fe_state.absorbed_dof() + 1,
+                actual: n_active,
+            });
+        }
+
+        let active_rows = rows.select_local_indices(self.fe_state.active_indices())?;
+        let demeaned = self.demean_outcomes(&[y])?;
+        let y_tilde = &demeaned[0];
+        let active_weights = self.active_weights();
+        let sqrt_w: Option<Vec<f64>> =
+            active_weights.map(|w| w.iter().map(|&wi| wi.sqrt()).collect());
+
+        let sol_eq = if let Some(ref sw) = sqrt_w {
+            let y_solve: Vec<f64> = y_tilde
+                .iter()
+                .zip(sw.iter())
+                .map(|(&yi, &s)| s * yi)
+                .collect();
+            col_to_vec(self.qr.solve_ls(col_ref_from_slice(&y_solve))?.as_ref())
+        } else {
+            col_to_vec(self.qr.solve_ls(col_ref_from_slice(y_tilde))?.as_ref())
+        };
+        let coefficients: Vec<f64> = sol_eq
+            .into_iter()
+            .zip(self.col_scales.iter())
+            .map(|(b, &s)| b / s)
+            .collect();
+        let fitted_tilde = mat_vec_mul(self.x_tilde.as_ref(), &coefficients);
+        let e_w: Vec<f64> = match &sqrt_w {
+            Some(sw) => y_tilde
+                .iter()
+                .zip(fitted_tilde.iter())
+                .zip(sw.iter())
+                .map(|((&yi, &fi), &s)| s * (yi - fi))
+                .collect(),
+            None => y_tilde
+                .iter()
+                .zip(fitted_tilde.iter())
+                .map(|(&yi, &fi)| yi - fi)
+                .collect(),
+        };
+
+        let cr0_outcomes = self.check_loco_cr0(&active_rows, target_cols)?;
+
+        let n_ways = match &self.fe_state {
+            PreparedFeState::Absorbed(hdfe) => hdfe.n_fe_dims,
+            PreparedFeState::Unabsorbed { .. } => 0,
+        };
+        let checks = vec![VerifiedCheck {
+            code: "hdfe_projection_and_full_rank".to_owned(),
+            outcome: CheckOutcome::Passed,
+            detail: format!(
+                "verified full-rank FWL demeaned design (rank={p}, fe_ways={n_ways}, absorbed_dof={}, active_rows={n_active}/{}, dropped_singletons={})",
+                self.fe_state.absorbed_dof(),
+                self.n_obs_input,
+                self.fe_state.n_singletons_dropped()
+            ),
+        }];
+        let assumptions = vec![
+            UnverifiedAssumption {
+                code: "hdfe_conditional_exogeneity".to_owned(),
+                domain_scope: "panel_fixed_effects".to_owned(),
+                statement: "Regressors are conditionally exogenous given the absorbed fixed effects (E[tilde_x_it * eps_it] = 0; under multi-period within-unit demeaning, strict exogeneity across periods is required for consistency at fixed T).".to_owned(),
+            },
+            UnverifiedAssumption {
+                code: "hdfe_asymptotic_incidental_parameter_regime".to_owned(),
+                domain_scope: "panel_asymptotics".to_owned(),
+                statement: "First-order FWL asymptotic variance treats absorbed fixed effects via exact linear projection without small-sample degrees-of-freedom inflation (raw asymptotic HC0 / CR0 / Driscoll-Kraay).".to_owned(),
+            },
+        ];
+
+        let stage = StageIdentity::new();
+        let mut out = Vec::with_capacity(target_cols.len());
+        let mut contrast = vec![0.0_f64; p];
+        for (&col, cr0_outcome) in target_cols.iter().zip(cr0_outcomes) {
+            contrast.fill(0.0);
+            contrast[col] = 1.0 / self.col_scales[col];
+            let q_col = self.qr.solve_x_xtx_inv_contrast(&contrast)?;
+            let mut c_active = Vec::with_capacity(n_active);
+            for (r, (&qr, &er)) in q_col.iter().zip(e_w.iter()).enumerate() {
+                let ci = qr * er;
+                if !ci.is_finite() {
+                    return Err(SoError::NumericalInstability(format!(
+                        "PreparedFeOls::estimate_outcome: non-finite signed contribution at active row {r}, column {col}"
+                    )));
+                }
+                c_active.push(ci);
+            }
+            let est_label = format!("fe_ols[{}]", self.default_col_names[col]);
+            let mut est = Estimate::from_stage_contributions_two_part(
+                &active_rows,
+                &stage,
+                "fe_ols",
+                coefficients[col],
+                0.0,
+                0.0,
+                &c_active,
+                est_label,
+            )?;
+            match cr0_outcome {
+                Cr0Estimability::Estimable => {}
+                Cr0Estimability::StructuralDependence(reason) => {
+                    est = est.with_cr0_restriction(reason, 1)?;
+                }
+                Cr0Estimability::NumericalUncertainty(reason) => {
+                    est = est.with_cr0_numerical_uncertainty(reason)?;
+                }
+            }
+            est = est.with_evidence_disclosures(checks.clone(), assumptions.clone())?;
+            out.push(est);
+        }
+
+        Ok(out)
+    }
+
+    /// Estimate a single outcome `y` against this prepared HDFE design and return composable
+    /// [`Estimate`] handles for all $p$ slope coefficients sharing one [`StageIdentity`].
+    ///
+    /// Zero-weight and pruned singleton rows are excluded from the declared `Support` and
+    /// receive exact `0.0` contributions on the root [`so_infer::Sample`]. Pass `weights = None`
+    /// to reuse the prepared weights, or `Some(w)` to validate proportionality (precondition P3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::SingularMatrix`] if the demeaned design is rank-deficient after FE
+    /// absorption (`rank < n_features`), [`SoError::DimensionMismatch`] or
+    /// [`SoError::InvalidInput`] on misaligned `rows`, `y`, or non-proportional `weights`, or
+    /// [`SoError`] on HDFE CG or numerical failure.
+    pub fn estimate_outcome_all(
+        &self,
+        rows: &Rows,
+        y: &[f64],
+        weights: Option<&[f64]>,
+    ) -> SoResult<Vec<Estimate>> {
+        let all_cols: Vec<usize> = (0..self.n_features).collect();
+        self.estimate_outcome_cols(rows, y, weights, &all_cols)
+    }
+
+    /// Estimate a single outcome `y` against this prepared HDFE design and return the composable
+    /// [`Estimate`] for slope coefficient `target_col` (`0..self.n_features()`).
+    ///
+    /// Multiple outcomes can reuse the same [`PreparedFeOls`] with zero re-demeaning or
+    /// re-factorization of $X$, propagating exact cross-outcome SUR covariance under `HC0`,
+    /// `CR0`, and `DriscollKraay`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if `target_col >= self.n_features()`, or any error from
+    /// [`PreparedFeOls::estimate_outcome_all`].
+    pub fn estimate_outcome(
+        &self,
+        rows: &Rows,
+        y: &[f64],
+        weights: Option<&[f64]>,
+        target_col: usize,
+    ) -> SoResult<Estimate> {
+        let mut out = self.estimate_outcome_cols(rows, y, weights, &[target_col])?;
+        Ok(out.remove(0))
+    }
 }
 
 /// Multi-way High-Dimensional Fixed-Effects panel estimator (`fixest::feols` / `linearmodels.PanelOLS`).
@@ -1477,6 +2240,8 @@ impl FeOlsModel {
         config: &FeOlsConfig,
     ) -> SoResult<FeOlsFit> {
         let parsed = Formula::parse(formula)?;
+        validate_fe_ols_formula_clauses(&parsed, "FeOlsModel::fit_formula")?;
+        parsed.validate_lossless_numeric_i64("FeOlsModel::fit_formula", table)?;
         let dm = parsed.materialize(table, MissingPolicy::Omit)?;
         let Some(ref y_col) = dm.y else {
             return Err(SoError::FormulaError(
@@ -1516,6 +2281,234 @@ impl FeOlsModel {
         fit.encoding = encoding;
         Ok(fit)
     }
+
+    /// Fit a multi-way HDFE panel OLS / WLS model aligned to `rows` and return a composable
+    /// [`Estimate`] for slope regressor `target_col` (`0..x.ncols()`).
+    ///
+    /// Delegates to [`FeOlsModel::prepare`] + [`PreparedFeOls::estimate_outcome`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on invalid inputs, rank deficiency after FE absorption, insufficient
+    /// active observations, or HDFE CG failure.
+    pub fn estimate(
+        rows: &Rows,
+        y: &[f64],
+        x: MatRef<'_, f64>,
+        fe_groups: &[&[usize]],
+        target_col: usize,
+        config: &FeOlsConfig,
+    ) -> SoResult<Estimate> {
+        config.validate()?;
+        validate_xy("FeOlsModel::estimate", x, y)?;
+        if rows.len() != x.nrows() {
+            return Err(SoError::DimensionMismatch {
+                context: "FeOlsModel::estimate rows".to_owned(),
+                expected: x.nrows(),
+                actual: rows.len(),
+            });
+        }
+        if target_col >= x.ncols() {
+            return Err(SoError::InvalidInput(format!(
+                "FeOlsModel::estimate: target_col {target_col} out of bounds for {} regressor(s)",
+                x.ncols()
+            )));
+        }
+        let mut cfg = config.clone();
+        cfg.vcov = PanelVcovSpec::HC0;
+        let prepared = Self::prepare(x, fe_groups, &cfg)?;
+        prepared.estimate_outcome(rows, y, None, target_col)
+    }
+
+    /// Fit a multi-way HDFE panel model from an econometric Wilkinson–Rogers formula
+    /// (e.g. `"y ~ x1 + x2 | firm + year"`) against a zero-copy [`TableView`], verifying
+    /// `unit_col` alignment against `rows` and returning a composable [`Estimate`] for `term`.
+    ///
+    /// Rows omitted by formula missingness, zero weights, or iterative singleton pruning are
+    /// mapped cleanly via [`Rows::select_local_indices`] onto the root [`so_infer::Sample`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on `unit_col` ID mismatch, missing or ambiguous `term`, rank
+    /// deficiency after FE absorption, or HDFE estimation failure.
+    pub fn estimate_formula(
+        rows: &Rows,
+        formula_fe: &str,
+        table: &TableView<'_>,
+        unit_col: &str,
+        term: &str,
+        config: &FeOlsConfig,
+    ) -> SoResult<Estimate> {
+        rows.verify_table_ids(table, unit_col)?;
+        config.validate()?;
+
+        let orig_nrows = table.nrows();
+        if let Some(ref w) = config.weights
+            && w.len() != orig_nrows
+        {
+            return Err(SoError::DimensionMismatch {
+                context: "FeOlsModel::estimate_formula weights".to_owned(),
+                expected: orig_nrows,
+                actual: w.len(),
+            });
+        }
+
+        let parsed = Formula::parse(formula_fe)?;
+        validate_fe_ols_formula_clauses(&parsed, "FeOlsModel::estimate_formula")?;
+        parsed.validate_lossless_numeric_i64("FeOlsModel::estimate_formula", table)?;
+        let dm = parsed.materialize(table, MissingPolicy::Omit)?;
+        let Some(ref y_col) = dm.y else {
+            return Err(SoError::FormulaError(
+                "FeOlsModel::estimate_formula requires a two-sided formula with a response LHS"
+                    .to_owned(),
+            ));
+        };
+
+        let mut matched: Option<usize> = None;
+        for (idx, name) in dm.col_names.iter().enumerate() {
+            if name == term {
+                if matched.is_some() {
+                    return Err(SoError::InvalidInput(format!(
+                        "FeOlsModel::estimate_formula: term `{term}` matched multiple design columns"
+                    )));
+                }
+                matched = Some(idx);
+            }
+        }
+        let target_col = matched.ok_or_else(|| {
+            SoError::InvalidInput(format!(
+                "FeOlsModel::estimate_formula: term `{term}` not found in design columns {:?}",
+                dm.col_names
+            ))
+        })?;
+
+        let y_vec = col_to_vec(y_col.as_ref());
+        let fe_refs: Vec<&[usize]> = dm.fe_groups.iter().map(|(_, v)| v.as_slice()).collect();
+        let rows_kept = rows.select_local_indices(&dm.kept_rows)?;
+
+        let mut cfg = config.clone();
+        cfg.col_names = Some(dm.col_names.clone());
+        cfg.vcov = PanelVcovSpec::HC0;
+        if let Some(ref w) = config.weights
+            && dm.kept_rows.len() != orig_nrows
+        {
+            cfg.weights = Some(dm.kept_rows.iter().map(|&i| w[i]).collect());
+        }
+
+        let prepared = Self::prepare(dm.x.as_ref(), &fe_refs, &cfg)?;
+        prepared.estimate_outcome(&rows_kept, &y_vec, None, target_col)
+    }
+}
+
+/// Reject formula clauses unsupported by [`FeOlsModel`] (`offset(...)`, IV `| (endog ~ z)`,
+/// and mixed-effects `random_effects`) explicitly rather than silently ignoring them.
+fn validate_fe_ols_formula_clauses(parsed: &Formula, caller: &str) -> SoResult<()> {
+    if !parsed.offsets.is_empty() {
+        return Err(SoError::UnsupportedOperation(format!(
+            "{caller}: `offset(...)` formula terms are not supported by FeOlsModel"
+        )));
+    }
+    if parsed.iv.is_some() {
+        return Err(SoError::UnsupportedOperation(format!(
+            "{caller}: IV formula clauses `| (endog ~ z)` are not supported by FeOlsModel; use Iv2SlsModel"
+        )));
+    }
+    if !parsed.random_effects.is_empty() {
+        return Err(SoError::UnsupportedOperation(format!(
+            "{caller}: mixed-effects random_effects `( ... | group )` clauses are not supported by FeOlsModel"
+        )));
+    }
+    Ok(())
+}
+
+/// Euclidean distance from unit coordinate vector $e_{\text{col}}$ to the numerical row space
+/// spanned by the first `rank` right singular vectors in `v` ($p \times k$).
+fn svd_col_null_distance(v: MatRef<'_, f64>, rank: usize, col: usize) -> f64 {
+    let k = v.ncols();
+    let mut row_sq = 0.0_f64;
+    for j in 0..rank.min(k) {
+        let entry = v[(col, j)];
+        row_sq += entry * entry;
+    }
+    if k == v.nrows() {
+        let mut null_sq = 0.0_f64;
+        for j in rank..k {
+            let entry = v[(col, j)];
+            null_sq += entry * entry;
+        }
+        null_sq.sqrt()
+    } else {
+        (1.0 - row_sq).max(0.0).sqrt()
+    }
+}
+
+/// Cross-check a candidate column on a rank-dropped LOCO complement matrix using unit-norm
+/// scaling over all nonzero columns (`norm > zero_tol`) via `rank(A_nz) - rank(A_{nz \ col}) == 1`.
+fn confirm_loco_col_unit_scaled(
+    x_loco: MatRef<'_, f64>,
+    col_norms: &[f64],
+    target_col: usize,
+    zero_tol: f64,
+    dist_in_row_max: f64,
+) -> Result<bool, String> {
+    let m = x_loco.nrows();
+    let p = x_loco.ncols();
+    let mut nz_cols: Vec<usize> = Vec::with_capacity(p);
+    for (j, &norm) in col_norms.iter().enumerate() {
+        if norm > zero_tol && norm.is_finite() {
+            nz_cols.push(j);
+        }
+    }
+    let Some(target_pos) = nz_cols.iter().position(|&c| c == target_col) else {
+        return Ok(false);
+    };
+    let k_nz = nz_cols.len();
+    if k_nz == 1 {
+        return Ok(true);
+    }
+
+    let mut a_unit = Mat::<f64>::zeros(m, k_nz);
+    let mut a_drop = Mat::<f64>::zeros(m, k_nz - 1);
+    for i in 0..m {
+        let mut dcol = 0usize;
+        for (pos, &orig_j) in nz_cols.iter().enumerate() {
+            let val = x_loco[(i, orig_j)] / col_norms[orig_j];
+            a_unit[(i, pos)] = val;
+            if pos != target_pos {
+                a_drop[(i, dcol)] = val;
+                dcol += 1;
+            }
+        }
+    }
+
+    let svd_u = SvdSolver::factor_thin(a_unit.as_ref())
+        .map_err(|err| format!("unit-scaled LOCO SVD failed: {err}"))?;
+    let svd_d = SvdSolver::factor_thin(a_drop.as_ref())
+        .map_err(|err| format!("unit-scaled LOCO complement SVD failed: {err}"))?;
+
+    let s_u = svd_u.singular_values();
+    let s_d = svd_d.singular_values();
+    let s_max_u = s_u.first().copied().unwrap_or(0.0);
+    if s_max_u <= 0.0 || !s_max_u.is_finite() {
+        return Ok(false);
+    }
+
+    let base_rel = (m.max(k_nz) as f64) * f64::EPSILON;
+    let s_ref = s_max_u.max(1.0);
+    let tol_lo = (base_rel * s_ref).max(zero_tol);
+    let tol_hi = ((1e3 * base_rel) * s_ref).max(10.0 * zero_tol);
+
+    let r_u_lo = s_u.iter().filter(|&&sv| sv > tol_lo).count();
+    let r_u_hi = s_u.iter().filter(|&&sv| sv > tol_hi).count();
+    let r_d_lo = s_d.iter().filter(|&&sv| sv > tol_lo).count();
+    let r_d_hi = s_d.iter().filter(|&&sv| sv > tol_hi).count();
+
+    if r_u_lo.saturating_sub(r_d_lo) != 1 || r_u_hi.saturating_sub(r_d_hi) != 1 {
+        return Ok(false);
+    }
+    let u_dist_lo = svd_col_null_distance(svd_u.v(), r_u_lo, target_pos);
+    let u_dist_hi = svd_col_null_distance(svd_u.v(), r_u_hi, target_pos);
+    Ok(u_dist_lo <= dist_in_row_max && u_dist_hi <= dist_in_row_max)
 }
 
 /// Normalize strictly positive active weights by an exact power-of-two scale when

@@ -301,3 +301,21 @@ so_tsa
 - **Unconditional BCa rejection under serial dependence:** Both `TimeBlock` and `PanelTimeBlock` return `jackknife_units() == None` and unconditionally reject `BootstrapCiMethod::Bca` with `SoError::UnsupportedOperation` (even on `Degenerate` or `UnstableDenominator` estimates), retaining `Percentile`, `Basic`, `Normal`, and `NormalBiasCorrected`.
 - **Single-source block draws & plateau guards:** `draw_time_block_replicate_indices` guarantees bit-identical draws between `so_tsa::{moving,circular,stationary}_bootstrap`, streaming `spa_test`/`model_confidence_set`, and 1D `ResamplingPlan::time_block`. Domain volatility, Sharpe, mean, and Künsch Blocks-of-Blocks ACF producers enforce an exact `active_min == active_max` guard before computing deviations so constant resampled plateaus yield exact `active_min` (mean), `0.0` (SD), or `SoError::NumericalInstability` (Sharpe / ACF) instead of 1-ULP rounding artifacts.
 - **Python surface (`statoxide.infer`):** `Sample.resampling_plan` supports `"panel_moving_block"`, `"panel_circular_block"`, and `"panel_stationary_block"`; `ResamplingPlan` exposes `n_time_periods`, `sd`, `sd_values`, `sharpe`, `sharpe_values`, `acf`, and `acf_values`; `BootstrapEstimate` exposes `replicates` and `bias`.
+
+## 12. Cross-domain producer disclosures & counting-process subject mapping
+
+To support `so-causal` (`DmlPlr`, `DmlIrm`), `so-panel` (`PreparedFeOls`, `FeOlsModel`), and `so-survival` (`CoxPhModel`, `CoxTimeVarying`) without changing `EVIDENCE_SCHEMA_VERSION = 1` or public `LeafInfo`, `so-infer` exposes two small kernel seams:
+
+```text
+so_infer
+  Rows::map_unit_ids_to_local(&self, unit_ids: &[i64]) -> SoResult<Vec<usize>>
+  Estimate::with_evidence_disclosures(
+      self,
+      verified_checks: Vec<VerifiedCheck>,
+      unverified_assumptions: Vec<UnverifiedAssumption>,
+  ) -> SoResult<Self>
+```
+
+- **Zero-hot-path-cost disclosures:** Internal `LeafRecord` stores `Arc<[VerifiedCheck]>` and `Arc<[UnverifiedAssumption]>` initialized from static empty `Arc<[]>` slices when unannotated. `Estimate::with_evidence_disclosures` validates non-empty fields and strict code disjointness (including against reserved kernel check/assumption codes) on a single leaf. Shared `StageIdentity` merges deduplicate by `code` with outcome lattice `Withheld > Warning > Passed`; `Estimate::explain` and `EvidenceReport` deduplicate across distinct leaves by `(code, detail)` for checks and `code` for assumptions, rejecting any cross-leaf check/assumption code collision.
+- **Arbitrary-multiplicity subject mapping:** `Rows::map_unit_ids_to_local` maps episode-level `subject_unit_ids` (duplicates permitted) into local row indices `0..self.len()`, rejecting any ID absent from `self` with `SoError::InvalidInput` without exposing raw root unit identifiers.
+- **Python surface (`statoxide.infer`):** Exposes `Sample.{dml_plr, dml_irm, fe_ols, fe_ols_xy, prepare_fe_ols_xy, cox_ph, cox_ph_formula, cox_time_varying}` and `PreparedFeOls.{estimate_outcome, estimate_outcome_all}` backed directly by the native Rust domain producers.

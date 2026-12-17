@@ -340,7 +340,7 @@ pub(crate) fn invert_info_matrix(info: MatRef<'_, f64>) -> SoResult<(Mat<f64>, u
 
 /// Exact power-of-two scale factor `2^floor(log2(v))` for finite positive `v`.
 #[inline]
-fn exact_pow2_scale(v: f64) -> f64 {
+pub(crate) fn exact_pow2_scale(v: f64) -> f64 {
     if !v.is_finite() || v <= 0.0 {
         return 1.0;
     }
@@ -568,8 +568,61 @@ pub(crate) fn invert_spd_fisher(info: MatRef<'_, f64>, context: &str) -> SoResul
     Ok(inv)
 }
 
+/// Validated null-equilibrated Cholesky factorization of a Cox partial-likelihood observed
+/// Fisher information matrix $\hat{I}(\hat{\beta}) = D_0 C(\hat{\beta}) D_0$.
+pub(crate) struct CoxFisherFactor {
+    chol_c1: CholeskySolver,
+    d0: Vec<f64>,
+    pub(crate) min_rel_eig: f64,
+}
+
+impl CoxFisherFactor {
+    /// Solve $\hat{I}(\hat{\beta})\, c = u$ in equilibrated coordinates via exact Cholesky
+    /// triangular solves (never forming a pseudoinverse).
+    pub(crate) fn solve(&self, u: &[f64]) -> SoResult<Vec<f64>> {
+        let p = self.d0.len();
+        if p == 0 {
+            return Ok(Vec::new());
+        }
+        let rhs: Vec<f64> = u
+            .iter()
+            .zip(self.d0.iter())
+            .map(|(&ui, &d)| ui / d)
+            .collect();
+        let sol_c1 = self.chol_c1.solve(col_ref_from_slice(&rhs))?;
+        let mut out = Vec::with_capacity(p);
+        for (i, &si) in sol_c1.iter().enumerate() {
+            let v = si / self.d0[i];
+            if !v.is_finite() {
+                return Err(SoError::NumericalInstability(
+                    "Cox Fisher Cholesky solve produced non-finite contribution".to_owned(),
+                ));
+            }
+            out.push(v);
+        }
+        Ok(out)
+    }
+
+    /// Invert $\hat{I}(\hat{\beta})^{-1} = D_0^{-1} C(\hat{\beta})^{-1} D_0^{-1}$.
+    pub(crate) fn inverse(&self, context: &str) -> SoResult<Mat<f64>> {
+        let p = self.d0.len();
+        if p == 0 {
+            return Ok(Mat::<f64>::zeros(0, 0));
+        }
+        let c1_inv = self.chol_c1.inverse();
+        let mut inv = Mat::from_fn(p, p, |i, j| (c1_inv[(i, j)] / self.d0[i]) / self.d0[j]);
+        symmetrize(&mut inv);
+        if !inv.as_ref().is_all_finite() {
+            return Err(SoError::NumericalInstability(format!(
+                "{context}: inverted observed Fisher information contains non-finite entries"
+            )));
+        }
+        Ok(inv)
+    }
+}
+
 /// Scale-invariant null-equilibrated Cox/Fine-Gray partial-likelihood Fisher validation and
-/// exact Cholesky inversion.
+/// exact Cholesky factorization.
 ///
 /// 1. Validates full-rank design identifiability from null Fisher information $\hat{I}(0)$
 ///    (returning [`SoError::SingularMatrix`] on zero-variance or collinear covariates).
@@ -577,16 +630,16 @@ pub(crate) fn invert_spd_fisher(info: MatRef<'_, f64>, context: &str) -> SoResul
 ///    \sqrt{\hat{I}_{aa}(0)\hat{I}_{bb}(0)}$ and rejects partial/monotone separation whenever
 ///    diagonal curvature ratio $\le 10^{-8}$, $\lambda_{\min}(C(\hat{\beta})) \le 10^{-8}$,
 ///    or Cholesky fails (returning [`SoError::NumericalInstability`]).
-///
-/// Returns `(naive_vcov, min_rel_eig)`.
-pub(crate) fn validate_and_invert_cox_fisher(
+pub(crate) fn validate_and_factor_cox_fisher(
     info_null: MatRef<'_, f64>,
     info_final: MatRef<'_, f64>,
     context: &str,
-) -> SoResult<(Mat<f64>, f64)> {
+) -> SoResult<CoxFisherFactor> {
     let p = info_null.nrows();
     if p == 0 {
-        return Ok((Mat::<f64>::zeros(0, 0), 1.0));
+        return Err(SoError::InvalidInput(format!(
+            "{context}: empty Fisher information matrix"
+        )));
     }
     let sym0 = Mat::from_fn(p, p, |i, j| 0.5 * (info_null[(i, j)] + info_null[(j, i)]));
     let mut d0 = Vec::with_capacity(p);
@@ -651,20 +704,33 @@ pub(crate) fn validate_and_invert_cox_fisher(
         )));
     }
 
-    let chol1 = CholeskySolver::factor(c1.as_ref()).map_err(|_| {
+    let chol_c1 = CholeskySolver::factor(c1.as_ref()).map_err(|_| {
         SoError::NumericalInstability(format!(
             "{context}: partial likelihood separation / monotone likelihood detected: Fisher matrix failed SPD Cholesky"
         ))
     })?;
-    let c1_inv = chol1.inverse();
-    let mut inv = Mat::from_fn(p, p, |i, j| (c1_inv[(i, j)] / d0[i]) / d0[j]);
-    symmetrize(&mut inv);
-    if !inv.as_ref().is_all_finite() {
-        return Err(SoError::NumericalInstability(format!(
-            "{context}: inverted observed Fisher information contains non-finite entries"
-        )));
+    Ok(CoxFisherFactor {
+        chol_c1,
+        d0,
+        min_rel_eig,
+    })
+}
+
+/// Scale-invariant null-equilibrated Cox/Fine-Gray partial-likelihood Fisher validation and
+/// exact Cholesky inversion.
+///
+/// Returns `(naive_vcov, min_rel_eig)`.
+pub(crate) fn validate_and_invert_cox_fisher(
+    info_null: MatRef<'_, f64>,
+    info_final: MatRef<'_, f64>,
+    context: &str,
+) -> SoResult<(Mat<f64>, f64)> {
+    if info_null.nrows() == 0 {
+        return Ok((Mat::<f64>::zeros(0, 0), 1.0));
     }
-    Ok((inv, min_rel_eig))
+    let factor = validate_and_factor_cox_fisher(info_null, info_final, context)?;
+    let inv = factor.inverse(context)?;
+    Ok((inv, factor.min_rel_eig))
 }
 
 /// Dispatch Fisher inversion for Cox/Fine-Gray models according to penalization regime:

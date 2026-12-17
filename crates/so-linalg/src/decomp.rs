@@ -590,6 +590,55 @@ impl ColPivQrSolver {
         Ok(out)
     }
 
+    /// Compute the $p \times p$ pivoted inverse-transpose factor $M = R^{-\top} \Pi^\top$
+    /// for a full-column-rank factorization ($r = p$) without squaring the condition number
+    /// into $(X^\top X)^{-1} = M^\top M$.
+    ///
+    /// For any vector $s \in \mathbb{R}^p$, $M s = R^{-\top} \Pi^\top s$ satisfies
+    /// $\|M s\|_2^2 = s^\top (X^\top X)^{-1} s$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::SingularMatrix`] if `self.rank() < self.ncols()` or
+    /// [`SoError::NumericalInstability`] if the triangular solve overflows.
+    pub fn r_inv_transpose(&self) -> SoResult<Mat<f64>> {
+        let p = self.ncols;
+        if self.rank < p {
+            return Err(SoError::SingularMatrix(format!(
+                "ColPivQrSolver::r_inv_transpose requires full column rank {p}, got {}",
+                self.rank
+            )));
+        }
+        if p == 0 {
+            return Ok(Mat::zeros(0, 0));
+        }
+
+        let par = auto_gemm_par(p, p, p);
+        let r_t = self.inner.thin_r().get(..p, ..p).transpose();
+        let mut u = Mat::<f64>::identity(p, p);
+        solve_lower_triangular_in_place(r_t, u.as_mut(), par);
+
+        let out = match &self.inner {
+            QrFactorInner::Blocked { .. } => u,
+            QrFactorInner::Pivoted { col_perm_fwd, .. } => {
+                let mut m = Mat::<f64>::zeros(p, p);
+                for (k, &orig_col) in col_perm_fwd[..p].iter().enumerate() {
+                    for i in 0..p {
+                        m[(i, orig_col)] = u[(i, k)];
+                    }
+                }
+                m
+            }
+        };
+
+        if !out.as_ref().is_all_finite() {
+            return Err(SoError::NumericalInstability(
+                "ColPivQrSolver::r_inv_transpose overflowed while inverting R^T".to_owned(),
+            ));
+        }
+        Ok(out)
+    }
+
     /// Compute the exact bilinear form $a^\top (X^\top X)^{-1} b = (R^{-\top}\Pi^\top a)^\top
     /// (R^{-\top}\Pi^\top b)$ for a full-column-rank design ($r = p$) without forming
     /// $X^\top X$ or squaring the condition number in the triangular solve.

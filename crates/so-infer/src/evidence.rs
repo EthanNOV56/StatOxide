@@ -31,6 +31,27 @@ use crate::resample::{BootstrapCiMethod, BootstrapEstimate, BootstrapStatus, Res
 /// Frozen JSON schema version for [`EvidenceReport`] across the `0.5` series.
 pub const EVIDENCE_SCHEMA_VERSION: u32 = 1;
 
+/// Kernel-emitted first-order [`VerifiedCheck`] codes reserved against opposite-category collision.
+pub(crate) const RESERVED_KERNEL_CHECK_CODES: &[&str] = &[
+    "shared_root_sample",
+    "finite_contributions_and_precision_bound",
+    "cluster_support_and_loco_rank",
+    "time_axis_regularity",
+    "upstream_stage_pullback",
+    "denominator_stability",
+];
+
+/// Kernel-emitted first-order [`UnverifiedAssumption`] codes reserved against opposite-category collision.
+pub(crate) const RESERVED_KERNEL_ASSUMPTION_CODES: &[&str] = &[
+    "valid_first_order_influence_leaves",
+    "predeclared_subset_selection",
+    "asymptotic_normal_adequacy",
+    "unit_independence",
+    "cluster_independence_and_many_clusters",
+    "weak_stationarity_and_mixing_decay",
+    "large_t_cross_sectional_mixing",
+];
+
 /// Statistical inference paradigm that generated an [`EvidenceReport`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -379,6 +400,20 @@ pub(crate) fn build_first_order_evidence(explanation: &Explanation) -> EvidenceR
                 "panel_driscoll_kraay",
                 "Large-T panel asymptotics hold with arbitrary cross-sectional dependence within calendar periods and weakly dependent serial dynamics across periods.",
             ));
+        }
+    }
+
+    for chk in &snap.producer_verified_checks {
+        if !verified_checks
+            .iter()
+            .any(|c| c.code == chk.code && c.detail == chk.detail)
+        {
+            verified_checks.push(chk.clone());
+        }
+    }
+    for asm in &snap.producer_unverified_assumptions {
+        if !unverified_assumptions.iter().any(|a| a.code == asm.code) {
+            unverified_assumptions.push(asm.clone());
         }
     }
 
@@ -1089,5 +1124,213 @@ mod tests {
         } else {
             panic!("expected MethodEvidence::Posterior");
         }
+    }
+
+    #[test]
+    fn producer_evidence_disclosures_validate_deduplicate_and_round_trip() {
+        use crate::{Estimate, StageIdentity};
+
+        let ids: Vec<i64> = (0..12).collect();
+        let sample = Sample::new(&ids, None).unwrap();
+        let rows = sample.rows();
+        let c1: Vec<f64> = (0..12).map(|i| (((i % 4) as f64) - 1.5) / 12.0).collect();
+        let c2: Vec<f64> = (0..12).map(|i| (((i % 3) as f64) - 1.0) / 12.0).collect();
+
+        // Validation rejections: empty strings, opposite-category kernel collision, self collision, composite estimate.
+        let base = Estimate::from_contributions(&rows, 1.0, &c1, "leaf").unwrap();
+        assert!(matches!(
+            base.clone().with_evidence_disclosures(
+                vec![VerifiedCheck {
+                    code: " ".to_owned(),
+                    outcome: CheckOutcome::Passed,
+                    detail: "ok".to_owned(),
+                }],
+                vec![],
+            ),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            base.clone().with_evidence_disclosures(
+                vec![VerifiedCheck {
+                    code: "unit_independence".to_owned(),
+                    outcome: CheckOutcome::Passed,
+                    detail: "collides with kernel assumption".to_owned(),
+                }],
+                vec![],
+            ),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            base.clone().with_evidence_disclosures(
+                vec![],
+                vec![UnverifiedAssumption {
+                    code: "shared_root_sample".to_owned(),
+                    domain_scope: "test".to_owned(),
+                    statement: "collides with kernel check".to_owned(),
+                }],
+            ),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            base.clone().with_evidence_disclosures(
+                vec![VerifiedCheck {
+                    code: "dup_code".to_owned(),
+                    outcome: CheckOutcome::Passed,
+                    detail: "checked".to_owned(),
+                }],
+                vec![UnverifiedAssumption {
+                    code: "dup_code".to_owned(),
+                    domain_scope: "test".to_owned(),
+                    statement: "assumed".to_owned(),
+                }],
+            ),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        let other = Estimate::from_contributions(&rows, 2.0, &c2, "other").unwrap();
+        let comp = base.try_sub(&other).unwrap();
+        assert!(matches!(
+            comp.with_evidence_disclosures(
+                vec![VerifiedCheck {
+                    code: "c".to_owned(),
+                    outcome: CheckOutcome::Passed,
+                    detail: "d".to_owned(),
+                }],
+                vec![],
+            ),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        // Shared StageIdentity merges check outcomes with lattice Withheld > Warning > Passed
+        // and deduplicates assumptions by code.
+        let stage = StageIdentity::new();
+        let s1 = Estimate::from_stage_contributions_two_part(
+            &rows,
+            &stage,
+            "stage_x",
+            1.5,
+            0.0,
+            0.0,
+            &c1,
+            "stage_x[0]",
+        )
+        .unwrap()
+        .with_evidence_disclosures(
+            vec![VerifiedCheck {
+                code: "domain_check".to_owned(),
+                outcome: CheckOutcome::Passed,
+                detail: "passed detail".to_owned(),
+            }],
+            vec![UnverifiedAssumption {
+                code: "domain_asm".to_owned(),
+                domain_scope: "domain".to_owned(),
+                statement: "Domain identification assumption.".to_owned(),
+            }],
+        )
+        .unwrap();
+        let s2 = Estimate::from_stage_contributions_two_part(
+            &rows,
+            &stage,
+            "stage_x",
+            0.5,
+            0.0,
+            0.0,
+            &c2,
+            "stage_x[1]",
+        )
+        .unwrap()
+        .with_evidence_disclosures(
+            vec![VerifiedCheck {
+                code: "domain_check".to_owned(),
+                outcome: CheckOutcome::Warning,
+                detail: "warning detail".to_owned(),
+            }],
+            vec![UnverifiedAssumption {
+                code: "domain_asm".to_owned(),
+                domain_scope: "domain".to_owned(),
+                statement: "Domain identification assumption.".to_owned(),
+            }],
+        )
+        .unwrap();
+
+        let diff = s1.try_sub(&s2).unwrap();
+        let req = InferenceRequest::new(InferenceVcov::Hc0);
+        let expl = diff.explain(&req).unwrap();
+        assert_eq!(expl.leaves.len(), 1);
+        assert!(expl.checked_inputs.iter().any(|s| s == "warning detail"));
+        assert!(
+            expl.assumptions
+                .iter()
+                .filter(|s| s.as_str() == "Domain identification assumption.")
+                .count()
+                == 1
+        );
+        let rep = expl.to_evidence_report();
+        assert_strict_epistemic_and_json_contract(&rep);
+        assert_eq!(
+            rep.verified_checks
+                .iter()
+                .filter(|c| c.code == "domain_check")
+                .count(),
+            1
+        );
+        assert_eq!(
+            rep.verified_checks
+                .iter()
+                .find(|c| c.code == "domain_check")
+                .unwrap()
+                .outcome,
+            CheckOutcome::Warning
+        );
+        assert_eq!(
+            rep.unverified_assumptions
+                .iter()
+                .filter(|a| a.code == "domain_asm")
+                .count(),
+            1
+        );
+
+        // Equal-rank check tie-break must be strictly commutative across operand orders.
+        let s3 = Estimate::from_stage_contributions_two_part(
+            &rows,
+            &stage,
+            "stage_x",
+            0.25,
+            0.0,
+            0.0,
+            &c2,
+            "stage_x[2]",
+        )
+        .unwrap()
+        .with_evidence_disclosures(
+            vec![VerifiedCheck {
+                code: "domain_check".to_owned(),
+                outcome: CheckOutcome::Warning,
+                detail: "alpha warning detail".to_owned(),
+            }],
+            vec![],
+        )
+        .unwrap();
+        let rep_23 = s2.try_add(&s3).unwrap().evidence(&req).unwrap();
+        let rep_32 = s3.try_add(&s2).unwrap().evidence(&req).unwrap();
+        assert_eq!(
+            rep_23
+                .verified_checks
+                .iter()
+                .find(|c| c.code == "domain_check"),
+            rep_32
+                .verified_checks
+                .iter()
+                .find(|c| c.code == "domain_check"),
+        );
+        assert_eq!(
+            rep_23
+                .verified_checks
+                .iter()
+                .find(|c| c.code == "domain_check")
+                .unwrap()
+                .detail,
+            "alpha warning detail",
+        );
     }
 }

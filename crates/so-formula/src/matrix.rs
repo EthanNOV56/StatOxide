@@ -580,6 +580,66 @@ impl DesignMatrix {
     }
 }
 
+/// Validate that every `ColumnView::I64` column referenced numerically by `formula`
+/// (`lhs` and non-categorical main-part terms, after `.` wildcard expansion) satisfies
+/// `|v| <= 2^53` so conversion to `f64` is strictly lossless.
+pub(crate) fn validate_formula_lossless_numeric_i64(
+    formula: &Formula,
+    context: &str,
+    table: &TableView<'_>,
+) -> SoResult<()> {
+    const MAX_EXACT_F64_INT: u64 = 1_u64 << 53;
+
+    let main_terms = if formula.contains_dot() {
+        let excluded = collect_dot_excluded_vars(formula);
+        let dot_vars: Vec<String> = table
+            .column_names()
+            .into_iter()
+            .filter(|name| !excluded.contains(*name))
+            .map(str::to_owned)
+            .collect();
+        if dot_vars.is_empty() {
+            return Err(SoError::FormulaError(
+                "`.` wildcard expanded to zero predictor columns".to_owned(),
+            ));
+        }
+        let dot_ast = build_dot_addition_ast(&dot_vars)?;
+        let substituted = formula.main_rhs_ast.substitute_dot(&dot_ast);
+        let expanded = expand_formula_expr(&substituted, formula.fe_terms.is_empty())?;
+        expanded.terms
+    } else {
+        formula.terms.clone()
+    };
+
+    let mut numeric_vars: IndexSet<String> = IndexSet::new();
+    let collect_numeric_factor = |factor: &Factor, out: &mut IndexSet<String>| match factor {
+        Factor::Categorical { .. } | Factor::Dot => {}
+        other => other.referenced_vars(out),
+    };
+
+    if let Some(lhs_factor) = &formula.lhs {
+        collect_numeric_factor(lhs_factor, &mut numeric_vars);
+    }
+    for term in &main_terms {
+        for factor in &term.factors {
+            collect_numeric_factor(factor, &mut numeric_vars);
+        }
+    }
+
+    for col_name in &numeric_vars {
+        if let Ok(ColumnView::I64(slice)) = table.column(col_name) {
+            for (row, &v) in slice.iter().enumerate() {
+                if v.unsigned_abs() > MAX_EXACT_F64_INT {
+                    return Err(SoError::InvalidInput(format!(
+                        "{context}: numeric column `{col_name}` integer value {v} at row {row} exceeds lossless f64 integer range ±2^53"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Top-level materialization entry point invoked by [`Formula::materialize`].
 pub(crate) fn materialize_formula(
     formula: &Formula,

@@ -2,14 +2,18 @@
 //! bounded expression labels, $O(1)$ cloning, accurate first-order quotient/product rules,
 //! and object-identity denominator tracking.
 
+use std::collections::HashSet;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, validate_finite_slice};
 use so_linalg::{dd_add_with_err, l2_norm, neumaier_sum};
 
-use crate::evidence::EvidenceReport;
+use crate::evidence::{
+    CheckOutcome, EvidenceReport, RESERVED_KERNEL_ASSUMPTION_CODES, RESERVED_KERNEL_CHECK_CODES,
+    UnverifiedAssumption, VerifiedCheck,
+};
 use crate::infer::{Explanation, Inference, InferenceRequest};
 use crate::sample::{RowOrder, Rows, SampleInner};
 use crate::stage::StageIdentity;
@@ -87,6 +91,66 @@ pub struct LeafInfo {
     pub cr0_restriction: Option<Cr0Restriction>,
 }
 
+fn empty_verified_checks() -> Arc<[VerifiedCheck]> {
+    static EMPTY: OnceLock<Arc<[VerifiedCheck]>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
+}
+
+fn empty_unverified_assumptions() -> Arc<[UnverifiedAssumption]> {
+    static EMPTY: OnceLock<Arc<[UnverifiedAssumption]>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
+}
+
+#[inline]
+const fn check_outcome_rank(outcome: CheckOutcome) -> u8 {
+    match outcome {
+        CheckOutcome::Passed => 0,
+        CheckOutcome::Warning => 1,
+        CheckOutcome::Withheld => 2,
+    }
+}
+
+fn merge_verified_checks_by_code(
+    lhs: &[VerifiedCheck],
+    rhs: &[VerifiedCheck],
+) -> Arc<[VerifiedCheck]> {
+    let mut merged: Vec<VerifiedCheck> = Vec::with_capacity(lhs.len() + rhs.len());
+    for item in lhs.iter().chain(rhs.iter()) {
+        if let Some(existing) = merged.iter_mut().find(|c| c.code == item.code) {
+            let new_rank = check_outcome_rank(item.outcome);
+            let cur_rank = check_outcome_rank(existing.outcome);
+            if new_rank > cur_rank || (new_rank == cur_rank && item.detail < existing.detail) {
+                existing.outcome = item.outcome;
+                existing.detail.clone_from(&item.detail);
+            }
+        } else {
+            merged.push(item.clone());
+        }
+    }
+    merged.sort_by(|a, b| a.code.cmp(&b.code));
+    Arc::from(merged)
+}
+
+fn merge_unverified_assumptions_by_code(
+    lhs: &[UnverifiedAssumption],
+    rhs: &[UnverifiedAssumption],
+) -> Arc<[UnverifiedAssumption]> {
+    let mut merged: Vec<UnverifiedAssumption> = Vec::with_capacity(lhs.len() + rhs.len());
+    for item in lhs.iter().chain(rhs.iter()) {
+        if let Some(existing) = merged.iter_mut().find(|a| a.code == item.code) {
+            if (&item.domain_scope, &item.statement) < (&existing.domain_scope, &existing.statement)
+            {
+                existing.domain_scope.clone_from(&item.domain_scope);
+                existing.statement.clone_from(&item.statement);
+            }
+        } else {
+            merged.push(item.clone());
+        }
+    }
+    merged.sort_by(|a, b| a.code.cmp(&b.code));
+    Arc::from(merged)
+}
+
 /// Internal provenance entry pairing an immutable deduplication identity token with [`LeafInfo`].
 ///
 /// Regular single-stage leaves allocate a fresh identity token per leaf construction. Multiple
@@ -98,6 +162,8 @@ pub(crate) struct LeafRecord {
     identity: Arc<()>,
     info: Arc<LeafInfo>,
     is_upstream_pullback: bool,
+    verified_checks: Arc<[VerifiedCheck]>,
+    unverified_assumptions: Arc<[UnverifiedAssumption]>,
 }
 
 impl LeafRecord {
@@ -109,6 +175,16 @@ impl LeafRecord {
     #[inline]
     pub(crate) fn is_upstream_pullback(&self) -> bool {
         self.is_upstream_pullback
+    }
+
+    #[inline]
+    pub(crate) fn verified_checks(&self) -> &[VerifiedCheck] {
+        &self.verified_checks
+    }
+
+    #[inline]
+    pub(crate) fn unverified_assumptions(&self) -> &[UnverifiedAssumption] {
+        &self.unverified_assumptions
     }
 }
 
@@ -848,6 +924,29 @@ fn merge_leaves(lhs: &[LeafRecord], rhs: &[LeafRecord]) -> Arc<[LeafRecord]> {
                 existing.info = Arc::new(merge_leaf_info(&existing.info, &incoming.info));
             }
             existing.is_upstream_pullback |= incoming.is_upstream_pullback;
+            if !Arc::ptr_eq(&existing.verified_checks, &incoming.verified_checks) {
+                if existing.verified_checks.is_empty() {
+                    existing.verified_checks = Arc::clone(&incoming.verified_checks);
+                } else if !incoming.verified_checks.is_empty() {
+                    existing.verified_checks = merge_verified_checks_by_code(
+                        &existing.verified_checks,
+                        &incoming.verified_checks,
+                    );
+                }
+            }
+            if !Arc::ptr_eq(
+                &existing.unverified_assumptions,
+                &incoming.unverified_assumptions,
+            ) {
+                if existing.unverified_assumptions.is_empty() {
+                    existing.unverified_assumptions = Arc::clone(&incoming.unverified_assumptions);
+                } else if !incoming.unverified_assumptions.is_empty() {
+                    existing.unverified_assumptions = merge_unverified_assumptions_by_code(
+                        &existing.unverified_assumptions,
+                        &incoming.unverified_assumptions,
+                    );
+                }
+            }
         } else {
             merged.push(incoming.clone());
         }
@@ -1221,6 +1320,8 @@ impl Estimate {
                 cr0_restriction: None,
             }),
             is_upstream_pullback,
+            verified_checks: empty_verified_checks(),
+            unverified_assumptions: empty_unverified_assumptions(),
         };
 
         Ok(Self {
@@ -1252,6 +1353,8 @@ impl Estimate {
             identity: Arc::clone(&existing.identity),
             info: Arc::new(updated_info),
             is_upstream_pullback: existing.is_upstream_pullback,
+            verified_checks: Arc::clone(&existing.verified_checks),
+            unverified_assumptions: Arc::clone(&existing.unverified_assumptions),
         };
         Ok(Self {
             inner: Arc::new(EstimateInner {
@@ -1322,6 +1425,117 @@ impl Estimate {
             },
             "with_cr0_numerical_uncertainty",
         )
+    }
+
+    /// Attach estimator-specific mechanically verified checks and untestable statistical
+    /// assumptions to a single leaf [`Estimate`] without altering [`LeafInfo`] or adding
+    /// overhead to unannotated leaves.
+    ///
+    /// Attached disclosures are deduplicated deterministically across shared stages and
+    /// materialized lazily into [`Explanation`] and [`EvidenceReport`] (`schema_version == 1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if called on a composite estimate, if any check or
+    /// assumption contains empty `code`/`detail`/`domain_scope`/`statement`, or if any code
+    /// collides between verified checks and unverified assumptions (including reserved kernel
+    /// codes in the opposite epistemic category).
+    pub fn with_evidence_disclosures(
+        self,
+        verified_checks: Vec<VerifiedCheck>,
+        unverified_assumptions: Vec<UnverifiedAssumption>,
+    ) -> SoResult<Self> {
+        if self.inner.leaves.len() != 1 || !self.inner.denominators.is_empty() {
+            return Err(SoError::InvalidInput(
+                "Estimate::with_evidence_disclosures applies only to a single leaf estimate"
+                    .to_owned(),
+            ));
+        }
+        if verified_checks.is_empty() && unverified_assumptions.is_empty() {
+            return Ok(self);
+        }
+
+        for chk in &verified_checks {
+            if chk.code.trim().is_empty() || chk.detail.trim().is_empty() {
+                return Err(SoError::InvalidInput(
+                    "Estimate::with_evidence_disclosures: verified check code and detail must be non-empty"
+                        .to_owned(),
+                ));
+            }
+            if RESERVED_KERNEL_ASSUMPTION_CODES.contains(&chk.code.as_str()) {
+                return Err(SoError::InvalidInput(format!(
+                    "Estimate::with_evidence_disclosures: verified check code `{}` collides with a reserved kernel assumption code",
+                    chk.code
+                )));
+            }
+        }
+        for asm in &unverified_assumptions {
+            if asm.code.trim().is_empty()
+                || asm.domain_scope.trim().is_empty()
+                || asm.statement.trim().is_empty()
+            {
+                return Err(SoError::InvalidInput(
+                    "Estimate::with_evidence_disclosures: unverified assumption code, domain_scope, and statement must be non-empty"
+                        .to_owned(),
+                ));
+            }
+            if RESERVED_KERNEL_CHECK_CODES.contains(&asm.code.as_str()) {
+                return Err(SoError::InvalidInput(format!(
+                    "Estimate::with_evidence_disclosures: unverified assumption code `{}` collides with a reserved kernel check code",
+                    asm.code
+                )));
+            }
+        }
+
+        let existing = &self.inner.leaves[0];
+        let merged_checks = if verified_checks.is_empty() {
+            Arc::clone(&existing.verified_checks)
+        } else if existing.verified_checks.is_empty() {
+            merge_verified_checks_by_code(&[], &verified_checks)
+        } else {
+            merge_verified_checks_by_code(&existing.verified_checks, &verified_checks)
+        };
+        let merged_assumptions = if unverified_assumptions.is_empty() {
+            Arc::clone(&existing.unverified_assumptions)
+        } else if existing.unverified_assumptions.is_empty() {
+            merge_unverified_assumptions_by_code(&[], &unverified_assumptions)
+        } else {
+            merge_unverified_assumptions_by_code(
+                &existing.unverified_assumptions,
+                &unverified_assumptions,
+            )
+        };
+
+        let check_codes: HashSet<&str> = merged_checks.iter().map(|c| c.code.as_str()).collect();
+        for asm in merged_assumptions.iter() {
+            if check_codes.contains(asm.code.as_str()) {
+                return Err(SoError::InvalidInput(format!(
+                    "Estimate::with_evidence_disclosures: code `{}` cannot appear in both verified_checks and unverified_assumptions",
+                    asm.code
+                )));
+            }
+        }
+
+        let updated_leaf = LeafRecord {
+            identity: Arc::clone(&existing.identity),
+            info: Arc::clone(&existing.info),
+            is_upstream_pullback: existing.is_upstream_pullback,
+            verified_checks: merged_checks,
+            unverified_assumptions: merged_assumptions,
+        };
+        Ok(Self {
+            inner: Arc::new(EstimateInner {
+                sample: Arc::clone(&self.inner.sample),
+                value: self.inner.value,
+                value_lo: self.inner.value_lo,
+                value_err_bound: self.inner.value_err_bound,
+                contributions: Arc::clone(&self.inner.contributions),
+                support: self.inner.support.clone(),
+                leaves: Arc::from([updated_leaf]),
+                denominators: Arc::from([]),
+                label: Arc::clone(&self.inner.label),
+            }),
+        })
     }
 
     fn require_same_root(&self, rhs: &Self, op: &str) -> SoResult<()> {

@@ -56,9 +56,9 @@ pub use glm::{
     ScaleMethod,
 };
 pub use linear::{
-    GlsModel, GlsarFit, GlsarModel, LinearFit, LinearPrediction, OlsModel, RecursiveLs,
-    RecursiveLsResult, RestrictedLsFit, RestrictedLsModel, RollingOls, RollingOlsConfig,
-    RollingOlsResult, WlsModel,
+    Cr0Estimability, GlsModel, GlsarFit, GlsarModel, LinearFit, LinearPrediction, OlsModel,
+    RecursiveLs, RecursiveLsResult, RestrictedLsFit, RestrictedLsModel, RollingOls,
+    RollingOlsConfig, RollingOlsResult, WlsModel, check_design_cr0_estimability,
 };
 pub use mixed::{GlmmConfig, GlmmFamily, GlmmFit, GlmmModel, LmmConfig, LmmFit, LmmModel};
 pub use nonparametric::{

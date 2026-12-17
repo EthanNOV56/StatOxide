@@ -45,7 +45,7 @@
 - `SoError::DimensionMismatch` — Length or matrix-shape mismatches across `x`, `durations`, `events`, `event_types`, `groups`, `strata`, `clusters`, `weights`, `start`/`stop`, `lower`/`upper`, or `times`.
 - `SoError::InvalidInput` — Negative durations (or non-positive durations for AFT / Royston–Parmar), invalid `alpha` outside `(0, 1)`, invalid `start >= stop` intervals, invalid censoring bounds `lower > upper`, `target_cause == 0` in competing risks, fewer than 2 groups in log-rank tests, non-increasing knots or IBS times, or `df == 0` in Royston–Parmar.
 - `SoError::InsufficientObservations` — Empty datasets, zero uncensored events (or zero target-cause events), zero comparable pairs in $C$-index, or empty cases/controls in time-dependent AUC.
-- `SoError::UnsupportedOperation` — Requesting `TieMethod::Exact` with non-uniform case weights.
+- `SoError::UnsupportedOperation` — Requesting `TieMethod::Exact` with non-uniform case weights, or requesting composable `so-infer` `Estimate`s with `TieMethod::Exact` or `penalizer > 0.0`.
 - `SoError::SingularMatrix` / `SoError::NumericalInstability` — Zero-eigenvalue information matrices or overflow outside safe exponential bounds.
 
 ---
@@ -58,6 +58,7 @@
 4. **Exact single-cause Fine–Gray equivalence:** With zero competing events, `FineGrayModel` reproduces Breslow `CoxPhModel` coefficients, partial log-likelihood, and Lin–Wei robust sandwich SEs identically.
 5. **Exact $O(n \log n)$ concordance parity:** Fenwick-tree Harrell's $C$-index matches $O(n^2)$ pair enumeration identically across arbitrary event-time and score ties, and uncensored `uno_c_index` matches Harrell's $C$-index identically.
 6. **Zero-panic & zero-unsafe compile-time contract:** Enforced via `#![forbid(unsafe_code)]` and workspace strict clippy denials.
+7. **Composable `so-infer` Cox contract (`CoxPhModel::{estimate, estimate_all, estimate_formula}`, `CoxTimeVarying::{estimate, estimate_all}`):** Emits log-hazard-ratio `Estimate`s with exact $O(np)$ Breslow or Efron Lin–Wei score residuals ($\sum_i w_i R_i^{\mathrm{score}} \equiv 0$) solved via null-equilibrated Cholesky (`c_i = I(beta_hat)^{-1} U_i`, never Moore–Penrose pseudoinverse) and power-of-two weight normalization for 0-ULP weight-scale invariance. `CoxTimeVarying` maps episodes to unique subjects via `Rows::map_unit_ids_to_local`, rejects within-subject overlapping positive-weight intervals (`InvalidInput`), and aggregates weighted episode scores per subject via `NeumaierSum` so `HC0` matches subject-clustered Andersen–Gill SEs and `CR0` supports higher-level clinic/center clustering. Hard-rejects `TieMethod::Exact` and `penalizer > 0.0` (`UnsupportedOperation`), non-convergence (`ConvergenceFailure`), collinearity (`SingularMatrix`), and partial/monotone separation (`NumericalInstability`), while attaching LOCO `CR0` event-risk restrictions lazily and emitting `EvidenceReport` disclosures (`cox_partial_likelihood_convergence_and_curvature`, `cox_counting_process_non_overlapping_episodes`, `cox_independent_censoring`, `cox_lin_wei_target_interpretation`).
 
 Detailed derivations are documented in [survival-cox-aft-competing-risks.md](../../algorithms/domain/survival-cox-aft-competing-risks.md).
 

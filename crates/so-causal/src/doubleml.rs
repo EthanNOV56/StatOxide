@@ -5,22 +5,25 @@
 //! aggregation, cluster-grouped cross-fitting & clustered SEs, and simultaneous multiplier
 //! bootstrap with uniform confidence bands & Romano–Wolf stepdown p-values.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{ConfInt, SoError, SoResult, SoRng, validate_finite_slice};
+use so_infer::{CheckOutcome, Estimate, Rows, StageIdentity, UnverifiedAssumption, VerifiedCheck};
 use so_learners::{ClassifierFactory, RegressorFactory};
 use so_linalg::{
-    LuSolver, Mat, MatRef, SvdSolver, col_ref_from_slice, col_to_vec, validate_finite_mat,
+    ColPivQrSolver, LuSolver, Mat, MatRef, SvdSolver, col_ref_from_slice, col_to_vec, neumaier_sum,
+    validate_finite_mat,
 };
+use so_reg::{Cr0Estimability, check_design_cr0_estimability};
 
 use crate::utils::{
-    build_folds, cross_fit_classifier, cross_fit_regressor, cross_fit_subset_classifier,
-    cross_fit_subset_regressor, median_in_place, normal_crit, normal_one_sided_crit,
-    normal_two_sided_p, serde_mat, validate_alpha, validate_binary_slice, validate_propensity_clip,
-    validate_vec_len, validate_x_and_y,
+    build_folds, cross_fit_classifier, cross_fit_classifier_strict, cross_fit_regressor,
+    cross_fit_subset_classifier, cross_fit_subset_regressor, median_in_place, normal_crit,
+    normal_one_sided_crit, normal_two_sided_p, serde_mat, validate_alpha, validate_binary_slice,
+    validate_propensity_clip, validate_vec_len, validate_x_and_y,
 };
 
 /// Unified configuration shared across all DoubleML models.
@@ -275,7 +278,7 @@ pub(crate) fn validate_dml_jacobian_mat(
     let svals = svd.singular_values();
     let smax = svals[0];
     let smin = svals[p - 1];
-    if !smax.is_finite() || !smin.is_finite() || smax <= 0.0 || smin <= 1e-12 * smax {
+    if !smax.is_finite() || !smin.is_finite() || smax <= 0.0 || smin <= (p as f64) * 1e-12 * smax {
         return Err(SoError::SingularMatrix(format!(
             "{context}: multi-treatment orthogonal score Jacobian is singular or ill-conditioned (smin={smin:.3e}, smax={smax:.3e})"
         )));
@@ -673,6 +676,555 @@ fn solve_plr_system(
     })
 }
 
+struct ResolvedDmlClusters {
+    eff_clusters: Option<Vec<usize>>,
+    sample_clusters: Option<Vec<usize>>,
+    g_active: Option<usize>,
+}
+
+/// Resolve effective cross-fitting clusters for composable `so-infer` DML estimation.
+///
+/// When `rows` carries cluster labels from its root [`so_infer::Sample`]:
+/// - Requires at least `config.n_folds` active distinct root clusters.
+/// - Automatically groups cross-fitting folds by `rows.cluster_codes()` when `config.clusters`
+///   is `None`.
+/// - Rejects any explicit `config.clusters` that splits a root `Sample` cluster across multiple
+///   cross-fitting groups (Chiang, Kato, Ma & Sasaki 2022).
+fn resolve_dml_clusters_for_rows(
+    rows: &Rows,
+    config: &DmlConfig,
+    context: &str,
+) -> SoResult<ResolvedDmlClusters> {
+    let n = rows.len();
+    let Some(code_iter) = rows.cluster_codes() else {
+        return Ok(ResolvedDmlClusters {
+            eff_clusters: config.clusters.clone(),
+            sample_clusters: None,
+            g_active: None,
+        });
+    };
+
+    let sample_clusters: Vec<usize> = code_iter.collect();
+    if sample_clusters.len() != n {
+        return Err(SoError::DimensionMismatch {
+            context: format!("{context} sample cluster codes"),
+            expected: n,
+            actual: sample_clusters.len(),
+        });
+    }
+
+    let mut uniq_sample: Vec<usize> = sample_clusters.clone();
+    uniq_sample.sort_unstable();
+    uniq_sample.dedup();
+    let g_active = uniq_sample.len();
+    if g_active < config.n_folds {
+        return Err(SoError::InsufficientObservations {
+            context: "cluster-grouped DML cross-fitting (active clusters < n_folds)".to_owned(),
+            required: config.n_folds,
+            actual: g_active,
+        });
+    }
+
+    let eff_clusters = if let Some(ref user_cl) = config.clusters {
+        validate_vec_len(&format!("{context} clusters"), user_cl.len(), n)?;
+        let mut sample_to_user: HashMap<usize, usize> = HashMap::with_capacity(g_active);
+        for (&sc, &uc) in sample_clusters.iter().zip(user_cl.iter()) {
+            match sample_to_user.get(&sc) {
+                Some(&prev) if prev != uc => {
+                    return Err(SoError::InvalidInput(
+                        "DmlConfig::clusters splits root Sample clusters; cross-fitting folds must not split Sample clusters"
+                            .to_owned(),
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    sample_to_user.insert(sc, uc);
+                }
+            }
+        }
+        user_cl.clone()
+    } else {
+        sample_clusters.clone()
+    };
+
+    Ok(ResolvedDmlClusters {
+        eff_clusters: Some(eff_clusters),
+        sample_clusters: Some(sample_clusters),
+        g_active: Some(g_active),
+    })
+}
+
+/// Defense-in-depth $O(n)$ verification that `folds` partitions `0..n` completely and never
+/// splits any active root `Sample` cluster across distinct evaluation folds.
+fn verify_folds_respect_sample_clusters(
+    folds: &[Vec<usize>],
+    n: usize,
+    sample_clusters: Option<&[usize]>,
+) -> SoResult<()> {
+    let mut row_to_fold = vec![usize::MAX; n];
+    for (fold_id, fold_rows) in folds.iter().enumerate() {
+        for &idx in fold_rows {
+            if idx >= n || row_to_fold[idx] != usize::MAX {
+                return Err(SoError::InvalidInput(
+                    "DML cross-fitting folds do not form a valid partition of rows".to_owned(),
+                ));
+            }
+            row_to_fold[idx] = fold_id;
+        }
+    }
+    if row_to_fold.contains(&usize::MAX) {
+        return Err(SoError::InvalidInput(
+            "DML cross-fitting folds left unassigned observations".to_owned(),
+        ));
+    }
+    if let Some(sc) = sample_clusters {
+        let mut cluster_fold: HashMap<usize, usize> = HashMap::new();
+        for (&cl, &fid) in sc.iter().zip(row_to_fold.iter()) {
+            match cluster_fold.get(&cl) {
+                Some(&prev) if prev != fid => {
+                    return Err(SoError::InvalidInput(
+                        "DML cross-fitting folds split a root Sample cluster across train/eval folds"
+                            .to_owned(),
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    cluster_fold.insert(cl, fid);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Shared DML `UnverifiedAssumption` disclosures attached to `DmlPlr` and `DmlIrm` leaves.
+fn dml_unverified_assumptions() -> Vec<UnverifiedAssumption> {
+    vec![
+        UnverifiedAssumption {
+            code: "dml_conditional_unconfoundedness".to_owned(),
+            domain_scope: "causal_identification".to_owned(),
+            statement: "Conditional unconfoundedness / valid identification holds given observed controls X (no unmeasured confounders between treatment D and potential outcomes; SUTVA / no interference across sampling units or clusters).".to_owned(),
+        },
+        UnverifiedAssumption {
+            code: "dml_nuisance_convergence_rate".to_owned(),
+            domain_scope: "semiparametric_dml".to_owned(),
+            statement: "Cross-fitted nuisance estimators converge in L2 norm fast enough that the product/quadratic remainder is o_p(n^{-1/2}) (sufficient condition: ||eta_hat - eta_0||_2 = o_p(n^{-1/4}), or o_p(G^{-1/4}) under cluster dependence).".to_owned(),
+        },
+    ]
+}
+
+/// Exact power-of-two equilibration scale for a strictly positive finite norm.
+#[inline]
+fn exact_pow2_scale(norm: f64) -> f64 {
+    if !norm.is_finite() || norm <= 0.0 {
+        return 1.0;
+    }
+    if norm >= f64::MIN_POSITIVE {
+        f64::from_bits(norm.to_bits() & 0x7ff0_0000_0000_0000)
+    } else {
+        norm
+    }
+}
+
+/// Column-equilibrate a design matrix by exact power-of-two 2-norms and run
+/// `so_reg::check_design_cr0_estimability` across `target_cols`.
+fn check_matrix_loco_cr0(
+    context: &str,
+    x: MatRef<'_, f64>,
+    root_n_clusters: usize,
+    sample_codes: &[usize],
+    target_cols: &[usize],
+) -> SoResult<Vec<Cr0Estimability>> {
+    let n = x.nrows();
+    let p = x.ncols();
+    let mut scales = Vec::with_capacity(p);
+    for j in 0..p {
+        let mut max_abs = 0.0_f64;
+        for i in 0..n {
+            max_abs = max_abs.max(x[(i, j)].abs());
+        }
+        if !max_abs.is_finite() || max_abs == 0.0 {
+            return Ok(target_cols
+                .iter()
+                .map(|&col| {
+                    Cr0Estimability::StructuralDependence(format!(
+                        "{context}: column {col} is identically zero"
+                    ))
+                })
+                .collect());
+        }
+        let mut ss = 0.0_f64;
+        for i in 0..n {
+            let v = x[(i, j)] / max_abs;
+            ss += v * v;
+        }
+        scales.push(exact_pow2_scale(max_abs * ss.sqrt()));
+    }
+    let x_eq = Mat::from_fn(n, p, |i, j| x[(i, j)] / scales[j]);
+    let qr = ColPivQrSolver::factor(x_eq.as_ref(), None)?;
+    if qr.rank() < p {
+        // Rank-deficient design (e.g., constant or collinear treatment): mark affected targets.
+        let svd = SvdSolver::factor_thin(x_eq.as_ref())?;
+        let s = svd.singular_values();
+        let s_max = s.first().copied().unwrap_or(0.0);
+        let tol = (n.max(p) as f64) * 1e-12 * s_max.max(1e-300);
+        let rank = s.iter().filter(|&&sv| sv > tol).count();
+        let v_mat = svd.v();
+        let mut out = Vec::with_capacity(target_cols.len());
+        for &col in target_cols {
+            let mut null_sq = 0.0_f64;
+            for k in rank..v_mat.ncols() {
+                let entry = v_mat[(col, k)];
+                null_sq += entry * entry;
+            }
+            if null_sq.sqrt() >= 1e-6 {
+                out.push(Cr0Estimability::StructuralDependence(format!(
+                    "{context}: column {col} is rank-deficient in the treatment design"
+                )));
+            } else {
+                out.push(Cr0Estimability::Estimable);
+            }
+        }
+        return Ok(out);
+    }
+    let hat_diag = qr.hat_diag();
+    check_design_cr0_estimability(
+        context,
+        x,
+        &hat_diag,
+        root_n_clusters,
+        sample_codes,
+        target_cols,
+        true,
+    )
+}
+
+/// Direction-wise leave-one-cluster-out `CR0` identifiability check for [`DmlPlr::estimate_all`].
+///
+/// Enforces BOTH:
+/// 1. Raw treatment LOCO variation on `[1, D]` across `1..=p_d` (catching single-cluster or
+///    LOCO-collinear treatments even when cross-fitting leaks nonzero residuals onto other clusters),
+/// 2. Cross-fitted LOCO Jacobian $J_{(-g)}$ nonsingularity (`v_tilde` QR for `PartiallingOut`;
+///    $O(n p_d^2)$ per-cluster $J_g$ accumulation + $\|J_{\text{eq}}^{-1} J_{g,\text{eq}}\|_F \ge 1 - 10^{-6}$
+///    pre-screen + exact `LuSolver`/`SvdSolver` verification on $J_{\text{eq}} - J_{g,\text{eq}}$
+///    for `IvType`).
+fn check_dml_plr_loco_cr0(
+    rows: &Rows,
+    d: MatRef<'_, f64>,
+    v_cols: &[Vec<f64>],
+    d_cols: &[Vec<f64>],
+    score: PlrScore,
+    resolved_cl: &ResolvedDmlClusters,
+) -> SoResult<Vec<Cr0Estimability>> {
+    let p_d = d.ncols();
+    let Some(root_n_clusters) = rows.root_n_clusters() else {
+        return Ok(vec![Cr0Estimability::Estimable; p_d]);
+    };
+    let Some(sample_codes) = resolved_cl.sample_clusters.as_deref() else {
+        return Ok(vec![Cr0Estimability::Estimable; p_d]);
+    };
+    let g_active = resolved_cl.g_active.unwrap_or(0);
+    if g_active < 2 {
+        return Ok(vec![Cr0Estimability::Estimable; p_d]);
+    }
+    let n = d.nrows();
+
+    // 1. Raw treatment LOCO variation check on [1, D] for treatment columns 1..=p_d.
+    let x_d_aug = Mat::from_fn(n, 1 + p_d, |i, j| if j == 0 { 1.0 } else { d[(i, j - 1)] });
+    let d_targets: Vec<usize> = (1..=p_d).collect();
+    let mut outcomes = check_matrix_loco_cr0(
+        "DmlPlr::estimate_all (treatment design)",
+        x_d_aug.as_ref(),
+        root_n_clusters,
+        sample_codes,
+        &d_targets,
+    )?;
+
+    // 2. Cross-fitted LOCO Jacobian J_{(-g)} check.
+    let jac_outcomes: Vec<Cr0Estimability> = match score {
+        PlrScore::PartiallingOut => {
+            let v_mat = Mat::from_fn(n, p_d, |i, j| v_cols[j][i]);
+            let v_targets: Vec<usize> = (0..p_d).collect();
+            check_matrix_loco_cr0(
+                "DmlPlr::estimate_all (orthogonalized v_tilde)",
+                v_mat.as_ref(),
+                root_n_clusters,
+                sample_codes,
+                &v_targets,
+            )?
+        }
+        PlrScore::IvType => {
+            let nf = n as f64;
+            let col_rms = |cols: &[Vec<f64>]| -> Vec<f64> {
+                cols.iter()
+                    .map(|col| {
+                        let max_abs = col.iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
+                        if max_abs == 0.0 || !max_abs.is_finite() {
+                            return 1.0;
+                        }
+                        let ss: f64 = col.iter().map(|&v| (v / max_abs).powi(2)).sum();
+                        let rms = max_abs * (ss / nf).sqrt();
+                        if rms > 0.0 && rms.is_finite() {
+                            rms
+                        } else {
+                            1.0
+                        }
+                    })
+                    .collect()
+            };
+            let row_rms = col_rms(v_cols);
+            let col_rms_d = col_rms(d_cols);
+
+            let mut uniq: Vec<usize> = sample_codes.to_vec();
+            uniq.sort_unstable();
+            uniq.dedup();
+            let mut root_to_local = vec![usize::MAX; root_n_clusters];
+            for (loc, &rc) in uniq.iter().enumerate() {
+                root_to_local[rc] = loc;
+            }
+
+            // Accumulate equilibrated J_eq and per-cluster J_{g, eq} in one O(n p_d^2) pass.
+            let mut j_g_eq: Vec<Mat<f64>> =
+                (0..g_active).map(|_| Mat::<f64>::zeros(p_d, p_d)).collect();
+            for (i, &rc) in sample_codes.iter().enumerate() {
+                let g = root_to_local[rc];
+                let mat = &mut j_g_eq[g];
+                for r in 0..p_d {
+                    let vr = v_cols[r][i] / row_rms[r];
+                    for c in 0..p_d {
+                        let dc = d_cols[c][i] / col_rms_d[c];
+                        mat[(r, c)] -= (vr * dc) / nf;
+                    }
+                }
+            }
+            let mut j_eq = Mat::<f64>::zeros(p_d, p_d);
+            for mat in &j_g_eq {
+                for r in 0..p_d {
+                    for c in 0..p_d {
+                        j_eq[(r, c)] += mat[(r, c)];
+                    }
+                }
+            }
+
+            let j_eq_inv = match LuSolver::factor(j_eq.as_ref())
+                .and_then(|lu| lu.solve_mat(Mat::<f64>::identity(p_d, p_d).as_ref()))
+            {
+                Ok(inv) if inv.as_ref().is_all_finite() => inv,
+                _ => {
+                    return Ok(vec![
+                        Cr0Estimability::NumericalUncertainty(
+                            "DmlPlr::estimate_all (IvType): failed to invert full-sample equilibrated Jacobian for LOCO CR0 check"
+                                .to_owned(),
+                        );
+                        p_d
+                    ]);
+                }
+            };
+
+            let mut iv_outcomes = vec![Cr0Estimability::Estimable; p_d];
+            for jg in &j_g_eq {
+                if iv_outcomes
+                    .iter()
+                    .all(|o| matches!(o, Cr0Estimability::StructuralDependence(_)))
+                {
+                    break;
+                }
+                // Submultiplicative necessary pre-screen: ||J_eq^{-1} J_{g, eq}||_F >= 1 - 1e-6.
+                let mut frob_sq = 0.0_f64;
+                for r in 0..p_d {
+                    for c in 0..p_d {
+                        let mut prod = 0.0_f64;
+                        for l in 0..p_d {
+                            prod += j_eq_inv[(r, l)] * jg[(l, c)];
+                        }
+                        frob_sq += prod * prod;
+                    }
+                }
+                let frob = frob_sq.sqrt();
+                if frob.is_finite() && frob < 1.0 - 1e-6 {
+                    continue;
+                }
+
+                // Exact LOCO Jacobian verification on J_{eq, (-g)} = J_eq - J_{g, eq}.
+                let j_mg = Mat::from_fn(p_d, p_d, |r, c| j_eq[(r, c)] - jg[(r, c)]);
+                if p_d == 1 {
+                    let full_abs = j_eq[(0, 0)].abs();
+                    let mg_abs = j_mg[(0, 0)].abs();
+                    if !mg_abs.is_finite() || mg_abs <= 1e-12 * full_abs.max(1e-300) {
+                        let prev =
+                            std::mem::replace(&mut iv_outcomes[0], Cr0Estimability::Estimable);
+                        iv_outcomes[0] = prev.merge(Cr0Estimability::StructuralDependence(
+                            "DmlPlr::estimate_all (IvType): leave-one-cluster-out Jacobian vanishes when one cluster is removed (single-cluster structural dependence)".to_owned(),
+                        ));
+                    }
+                    continue;
+                }
+
+                let lu_ok = LuSolver::factor(j_mg.as_ref()).is_ok();
+                match SvdSolver::factor_thin(j_mg.as_ref()) {
+                    Ok(svd) => {
+                        let s = svd.singular_values();
+                        let s_max = s.first().copied().unwrap_or(0.0);
+                        let s_min = s.last().copied().unwrap_or(0.0);
+                        let tol_lo = (p_d as f64) * 1e-12 * s_max.max(1e-300);
+                        let tol_hi = (p_d as f64) * 1e-9 * s_max.max(1e-300);
+                        if !lu_ok || !s_min.is_finite() || s_min <= tol_hi {
+                            let rank_lo = s.iter().filter(|&&sv| sv > tol_lo).count();
+                            let rank_hi = s.iter().filter(|&&sv| sv > tol_hi).count();
+                            let v_mat = svd.v();
+                            for (k, slot) in iv_outcomes.iter_mut().enumerate() {
+                                let null_dist = |rk: usize| -> f64 {
+                                    let mut sq = 0.0_f64;
+                                    for j in rk..v_mat.ncols() {
+                                        let entry = v_mat[(k, j)];
+                                        sq += entry * entry;
+                                    }
+                                    sq.sqrt()
+                                };
+                                let dist_lo = null_dist(rank_lo);
+                                let dist_hi = null_dist(rank_hi);
+                                let next = if dist_lo >= 1e-6 && dist_hi >= 1e-6 {
+                                    Cr0Estimability::StructuralDependence(format!(
+                                        "DmlPlr::estimate_all (IvType): treatment {k} is unidentifiable in leave-one-cluster-out Jacobian J_{{(-g)}} when one cluster is removed"
+                                    ))
+                                } else if dist_lo <= 1e-10 && dist_hi <= 1e-10 {
+                                    Cr0Estimability::Estimable
+                                } else {
+                                    Cr0Estimability::NumericalUncertainty(format!(
+                                        "DmlPlr::estimate_all (IvType): leave-one-cluster-out Jacobian identifiability is numerically ambiguous for treatment {k} (null distances {dist_lo:.3e}, {dist_hi:.3e})"
+                                    ))
+                                };
+                                let prev = std::mem::replace(slot, Cr0Estimability::Estimable);
+                                *slot = prev.merge(next);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        for (k, slot) in iv_outcomes.iter_mut().enumerate() {
+                            let prev = std::mem::replace(slot, Cr0Estimability::Estimable);
+                            *slot = prev.merge(Cr0Estimability::NumericalUncertainty(format!(
+                                "DmlPlr::estimate_all (IvType): leave-one-cluster-out SVD failed for treatment {k}: {err}"
+                            )));
+                        }
+                    }
+                }
+            }
+            iv_outcomes
+        }
+    };
+
+    for (dst, jac) in outcomes.iter_mut().zip(jac_outcomes) {
+        let prev = std::mem::replace(dst, Cr0Estimability::Estimable);
+        *dst = prev.merge(jac);
+    }
+    Ok(outcomes)
+}
+
+/// Solve a linear Neyman-orthogonal PLR score directly to point estimates $\hat{\theta}$ and
+/// exact `so-infer` signed unit contributions $c_i = -(n \hat{J})^{-1} \psi_i \in \mathbb{R}^{p_d}$.
+fn solve_plr_contributions(
+    y_rhs: &[f64],
+    v_cols: &[Vec<f64>],
+    a_cols: &[Vec<f64>],
+    context: &str,
+) -> SoResult<(Vec<f64>, Vec<Vec<f64>>)> {
+    let n = y_rhs.len();
+    let nf = n as f64;
+    let p_d = v_cols.len();
+
+    if p_d == 1 {
+        let v = &v_cols[0];
+        let a = &a_cols[0];
+        let psi_a: Vec<f64> = v.iter().zip(a.iter()).map(|(&vi, &ai)| -vi * ai).collect();
+        let psi_b: Vec<f64> = v
+            .iter()
+            .zip(y_rhs.iter())
+            .map(|(&vi, &yi)| vi * yi)
+            .collect();
+        let _j_mean = validate_dml_jacobian_1d(&psi_a, context)?;
+        let n_j = neumaier_sum(&psi_a)?;
+        let sum_b = neumaier_sum(&psi_b)?;
+        let theta = -sum_b / n_j;
+        if !theta.is_finite() {
+            return Err(SoError::SingularMatrix(format!(
+                "{context}: orthogonal score point estimate is non-finite"
+            )));
+        }
+        let mut c = Vec::with_capacity(n);
+        for (&ai, &bi) in psi_a.iter().zip(psi_b.iter()) {
+            let ci = -(ai * theta + bi) / n_j;
+            if !ci.is_finite() {
+                return Err(SoError::NumericalInstability(format!(
+                    "{context}: non-finite signed influence contribution"
+                )));
+            }
+            c.push(ci);
+        }
+        return Ok((vec![theta], vec![c]));
+    }
+
+    let mut j_mat = Mat::<f64>::zeros(p_d, p_d);
+    let mut rhs = vec![0.0_f64; p_d];
+    let row_rms: Vec<f64> = v_cols
+        .iter()
+        .map(|col| (col.iter().map(|&v| v * v).sum::<f64>() / nf).sqrt())
+        .collect();
+    let col_rms: Vec<f64> = a_cols
+        .iter()
+        .map(|col| (col.iter().map(|&a| a * a).sum::<f64>() / nf).sqrt())
+        .collect();
+
+    let mut prod_buf = vec![0.0_f64; n];
+    for r in 0..p_d {
+        for (slot, (&vr, &yi)) in prod_buf.iter_mut().zip(v_cols[r].iter().zip(y_rhs.iter())) {
+            *slot = vr * yi;
+        }
+        rhs[r] = -neumaier_sum(&prod_buf)? / nf;
+        for (c_idx, a_col) in a_cols.iter().enumerate() {
+            for (slot, (&vr, &ac)) in prod_buf.iter_mut().zip(v_cols[r].iter().zip(a_col.iter())) {
+                *slot = -vr * ac;
+            }
+            j_mat[(r, c_idx)] = neumaier_sum(&prod_buf)? / nf;
+        }
+    }
+
+    let (theta, j_inv) =
+        validate_dml_jacobian_mat(j_mat.as_ref(), &rhs, &row_rms, &col_rms, context)?;
+    if theta.iter().any(|v| !v.is_finite()) {
+        return Err(SoError::SingularMatrix(format!(
+            "{context}: multi-treatment orthogonal score point estimate is non-finite"
+        )));
+    }
+
+    let mut c_cols = vec![vec![0.0_f64; n]; p_d];
+    let mut psi_i = vec![0.0_f64; p_d];
+    for i in 0..n {
+        let mut lin = 0.0_f64;
+        for (l, &th) in theta.iter().enumerate() {
+            lin += a_cols[l][i] * th;
+        }
+        let resid = y_rhs[i] - lin;
+        for (slot, v_col) in psi_i.iter_mut().zip(v_cols.iter()) {
+            *slot = v_col[i] * resid;
+        }
+        for k in 0..p_d {
+            let mut acc = 0.0_f64;
+            for (l, &pl) in psi_i.iter().enumerate() {
+                acc -= j_inv[(k, l)] * pl;
+            }
+            let c_ki = acc / nf;
+            if !c_ki.is_finite() {
+                return Err(SoError::NumericalInstability(format!(
+                    "{context}: non-finite signed influence contribution at row {i}, treatment {k}"
+                )));
+            }
+            c_cols[k][i] = c_ki;
+        }
+    }
+
+    Ok((theta, c_cols))
+}
+
 impl DmlPlr {
     /// Fit a Partially Linear Regression DoubleML model for treatment matrix `d` ($n \times p_d$).
     ///
@@ -803,6 +1355,233 @@ impl DmlPlr {
             score,
             config,
         )
+    }
+
+    /// Fit a Partially Linear Regression DoubleML model aligned to `rows` and return one
+    /// composable [`Estimate`] per treatment column ($p_d \ge 1$) sharing a single
+    /// [`StageIdentity`] token with exact signed unit contributions $c_i = -(n \hat{J})^{-1}\psi_i$.
+    ///
+    /// When `rows` comes from a clustered [`so_infer::Sample`], cross-fitting folds are
+    /// automatically grouped by `rows.cluster_codes()` and any `DmlConfig::clusters` that splits
+    /// a root `Sample` cluster is rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::UnsupportedOperation`] if `config.n_rep != 1`,
+    /// [`SoError::InsufficientObservations`] if `rows.len() < 4` or active clusters `< n_folds`,
+    /// [`SoError::SingularMatrix`] if the empirical orthogonal score Jacobian $\hat{J}$ is singular,
+    /// or [`SoError`] on invalid inputs or nuisance learner failure.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Canonical DoubleML PLR composable inference signature aligning rows, y, d, x, learners, score, and config"
+    )]
+    pub fn estimate_all(
+        rows: &Rows,
+        y: &[f64],
+        d: MatRef<'_, f64>,
+        x: MatRef<'_, f64>,
+        ml_l: &dyn RegressorFactory,
+        ml_m: &dyn RegressorFactory,
+        score: PlrScore,
+        config: &DmlConfig,
+    ) -> SoResult<Vec<Estimate>> {
+        if config.n_rep == 0 {
+            return Err(SoError::InvalidInput(
+                "DmlPlr::estimate_all: DmlConfig::n_rep must be >= 1, got 0".to_owned(),
+            ));
+        }
+        if config.n_rep != 1 {
+            return Err(SoError::UnsupportedOperation(
+                "composable linear Estimate requires DmlConfig::n_rep == 1; median-aggregated multi-split DML is non-linear across splits"
+                    .to_owned(),
+            ));
+        }
+        let n = rows.len();
+        if n < 4 {
+            return Err(SoError::InsufficientObservations {
+                context: "DmlPlr::estimate_all".to_owned(),
+                required: 4,
+                actual: n,
+            });
+        }
+        let (nx, _) = validate_x_and_y("DmlPlr::estimate_all", x, y)?;
+        validate_vec_len("DmlPlr::estimate_all rows vs x", nx, n)?;
+        if d.nrows() != n || d.ncols() == 0 {
+            return Err(SoError::DimensionMismatch {
+                context: "DmlPlr::estimate_all treatment matrix d".to_owned(),
+                expected: n,
+                actual: d.nrows(),
+            });
+        }
+        validate_finite_mat("DmlPlr::estimate_all d", d)?;
+        config.validate("DmlPlr::estimate_all", n)?;
+
+        let resolved_cl = resolve_dml_clusters_for_rows(rows, config, "DmlPlr::estimate_all")?;
+
+        let p_d = d.ncols();
+        let d_cols: Vec<Vec<f64>> = (0..p_d)
+            .map(|k| (0..n).map(|i| d[(i, k)]).collect())
+            .collect();
+
+        let mut rep_streams = SoRng::seed(config.seed).split_streams(1);
+        let mut rep_rng = rep_streams.remove(0);
+        let folds = build_folds(
+            n,
+            config.n_folds,
+            None,
+            resolved_cl.eff_clusters.as_deref(),
+            &mut rep_rng,
+        )?;
+        verify_folds_respect_sample_clusters(&folds, n, resolved_cl.sample_clusters.as_deref())?;
+
+        let l_hat = cross_fit_regressor(x, y, &folds, ml_l, rep_rng.split_stream(1).seed_value())?;
+        validate_finite_slice("DmlPlr::estimate_all l_hat", &l_hat)?;
+
+        let mut v_cols = Vec::with_capacity(p_d);
+        for (k, dk) in d_cols.iter().enumerate() {
+            let m_hat = cross_fit_regressor(
+                x,
+                dk,
+                &folds,
+                ml_m,
+                rep_rng.split_stream((k + 2) as u64).seed_value(),
+            )?;
+            validate_finite_slice("DmlPlr::estimate_all m_hat", &m_hat)?;
+            let vk: Vec<f64> = dk
+                .iter()
+                .zip(m_hat.iter())
+                .map(|(&di, &mi)| di - mi)
+                .collect();
+            v_cols.push(vk);
+        }
+
+        let y_tilde: Vec<f64> = y
+            .iter()
+            .zip(l_hat.iter())
+            .map(|(&yi, &li)| yi - li)
+            .collect();
+
+        let (theta, c_cols) = match score {
+            PlrScore::PartiallingOut => {
+                solve_plr_contributions(&y_tilde, &v_cols, &v_cols, "DmlPlr::estimate_all")?
+            }
+            PlrScore::IvType => {
+                let (pilot_theta, _) =
+                    solve_plr_contributions(&y_tilde, &v_cols, &v_cols, "DmlPlr::estimate_all")?;
+                let y_minus_dtheta: Vec<f64> = (0..n)
+                    .map(|i| {
+                        let mut dt = 0.0_f64;
+                        for (k, &th) in pilot_theta.iter().enumerate() {
+                            dt += d_cols[k][i] * th;
+                        }
+                        y[i] - dt
+                    })
+                    .collect();
+                let g_hat = cross_fit_regressor(
+                    x,
+                    &y_minus_dtheta,
+                    &folds,
+                    ml_l,
+                    rep_rng.split_stream((p_d + 10) as u64).seed_value(),
+                )?;
+                validate_finite_slice("DmlPlr::estimate_all g_hat", &g_hat)?;
+                let y_minus_g: Vec<f64> = y
+                    .iter()
+                    .zip(g_hat.iter())
+                    .map(|(&yi, &gi)| yi - gi)
+                    .collect();
+                solve_plr_contributions(&y_minus_g, &v_cols, &d_cols, "DmlPlr::estimate_all")?
+            }
+        };
+
+        let score_kind = match score {
+            PlrScore::PartiallingOut => "partialling_out",
+            PlrScore::IvType => "iv_type",
+        };
+        let mut checks = vec![VerifiedCheck {
+            code: "dml_score_orthogonality_and_jacobian".to_owned(),
+            outcome: CheckOutcome::Passed,
+            detail: format!(
+                "verified finite cross-fitted Neyman-orthogonal score (score={score_kind}, K={} folds, p_d={p_d}) and nonsingular empirical Jacobian J",
+                config.n_folds
+            ),
+        }];
+        if let Some(g_active) = resolved_cl.g_active {
+            checks.push(VerifiedCheck {
+                code: "dml_cluster_grouped_cross_fitting".to_owned(),
+                outcome: CheckOutcome::Passed,
+                detail: format!(
+                    "verified all {g_active} active root Sample clusters are strictly nested within single cross-fitting folds (zero cluster-split leakage across train/eval folds)"
+                ),
+            });
+        }
+        let assumptions = dml_unverified_assumptions();
+
+        let cr0_outcomes = check_dml_plr_loco_cr0(rows, d, &v_cols, &d_cols, score, &resolved_cl)?;
+
+        let stage = StageIdentity::new();
+        let mut out = Vec::with_capacity(p_d);
+        for (k, ((&th_k, c_k), cr0_outcome)) in theta
+            .iter()
+            .zip(c_cols.iter())
+            .zip(cr0_outcomes)
+            .enumerate()
+        {
+            let mut est = Estimate::from_stage_contributions_two_part(
+                rows,
+                &stage,
+                "dml_plr",
+                th_k,
+                0.0,
+                0.0,
+                c_k,
+                format!("dml_plr[{k}]"),
+            )?;
+            match cr0_outcome {
+                Cr0Estimability::Estimable => {}
+                Cr0Estimability::StructuralDependence(reason) => {
+                    est = est.with_cr0_restriction(reason, 1)?;
+                }
+                Cr0Estimability::NumericalUncertainty(reason) => {
+                    est = est.with_cr0_numerical_uncertainty(reason)?;
+                }
+            }
+            est = est.with_evidence_disclosures(checks.clone(), assumptions.clone())?;
+            out.push(est);
+        }
+        Ok(out)
+    }
+
+    /// Fit a Partially Linear Regression DoubleML model aligned to `rows` and extract the
+    /// composable [`Estimate`] for treatment column `target_col` (`0..d.ncols()`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if `target_col >= d.ncols()`, or any error from
+    /// [`DmlPlr::estimate_all`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Canonical DoubleML PLR composable inference signature aligning rows, y, d, x, target_col, learners, score, and config"
+    )]
+    pub fn estimate(
+        rows: &Rows,
+        y: &[f64],
+        d: MatRef<'_, f64>,
+        x: MatRef<'_, f64>,
+        target_col: usize,
+        ml_l: &dyn RegressorFactory,
+        ml_m: &dyn RegressorFactory,
+        score: PlrScore,
+        config: &DmlConfig,
+    ) -> SoResult<Estimate> {
+        if target_col >= d.ncols() {
+            return Err(SoError::InvalidInput(format!(
+                "DmlPlr::estimate: target_col {target_col} out of bounds for treatment matrix with {} column(s)",
+                d.ncols()
+            )));
+        }
+        let mut all = Self::estimate_all(rows, y, d, x, ml_l, ml_m, score, config)?;
+        Ok(all.swap_remove(target_col))
     }
 }
 
@@ -1051,6 +1830,244 @@ impl DmlIrm {
         }
 
         aggregate_dml_reps(reps, config.alpha)
+    }
+
+    /// Fit a DoubleML Interactive Regression Model (binary treatment `d` in `{0, 1}`,
+    /// [`IrmScore::Ate`] or [`IrmScore::Atte`]) aligned to `rows` and return a composable
+    /// [`Estimate`] with exact signed unit contributions $c_i = \psi_i / n$.
+    ///
+    /// Enforces strict positivity / overlap on unclipped out-of-fold propensity predictions
+    /// (zero silent clamping or constant-arm fallback), exact `p = E[D]` orthogonality
+    /// in ATTE (`-(D_i / p_hat) * theta_hat`), and cluster-aware cross-fitting
+    /// whenever `rows` belongs to a clustered [`so_infer::Sample`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::UnsupportedOperation`] if `config.n_rep != 1`,
+    /// [`SoError::NumericalInstability`] on unclipped out-of-fold propensity overlap violation,
+    /// [`SoError::InsufficientObservations`] if sample/arm/cluster counts are insufficient,
+    /// or [`SoError`] on invalid inputs or learner failure.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Canonical DoubleML IRM composable inference signature aligning rows, y, d, x, learners, score, and config"
+    )]
+    pub fn estimate(
+        rows: &Rows,
+        y: &[f64],
+        d: &[f64],
+        x: MatRef<'_, f64>,
+        ml_g: &dyn RegressorFactory,
+        ml_m: &dyn ClassifierFactory,
+        score: IrmScore,
+        config: &DmlConfig,
+    ) -> SoResult<Estimate> {
+        if config.n_rep == 0 {
+            return Err(SoError::InvalidInput(
+                "DmlIrm::estimate: DmlConfig::n_rep must be >= 1, got 0".to_owned(),
+            ));
+        }
+        if config.n_rep != 1 {
+            return Err(SoError::UnsupportedOperation(
+                "composable linear Estimate requires DmlConfig::n_rep == 1; median-aggregated multi-split DML is non-linear across splits"
+                    .to_owned(),
+            ));
+        }
+        let n = rows.len();
+        if n < 4 {
+            return Err(SoError::InsufficientObservations {
+                context: "DmlIrm::estimate".to_owned(),
+                required: 4,
+                actual: n,
+            });
+        }
+        let (nx, _) = validate_x_and_y("DmlIrm::estimate", x, y)?;
+        validate_vec_len("DmlIrm::estimate rows vs x", nx, n)?;
+        validate_vec_len("DmlIrm::estimate d", d.len(), n)?;
+        validate_binary_slice("DmlIrm::estimate d", d)?;
+        config.validate("DmlIrm::estimate", n)?;
+
+        let n_treated = d.iter().filter(|&&v| v >= 0.5).count();
+        if n_treated < 4 || n - n_treated < 4 {
+            return Err(SoError::InsufficientObservations {
+                context: "DmlIrm::estimate treatment arms".to_owned(),
+                required: 4,
+                actual: n_treated.min(n - n_treated),
+            });
+        }
+
+        let resolved_cl = resolve_dml_clusters_for_rows(rows, config, "DmlIrm::estimate")?;
+
+        let strata: Vec<i32> = d.iter().map(|&v| i32::from(v >= 0.5)).collect();
+        let mask0: Vec<bool> = d.iter().map(|&v| v < 0.5).collect();
+        let mask1: Vec<bool> = d.iter().map(|&v| v >= 0.5).collect();
+        let nf = n as f64;
+        let p_hat = (n_treated as f64) / nf;
+
+        let mut rep_streams = SoRng::seed(config.seed).split_streams(1);
+        let mut rep_rng = rep_streams.remove(0);
+        let folds = build_folds(
+            n,
+            config.n_folds,
+            Some(&strata),
+            resolved_cl.eff_clusters.as_deref(),
+            &mut rep_rng,
+        )?;
+        verify_folds_respect_sample_clusters(&folds, n, resolved_cl.sample_clusters.as_deref())?;
+
+        let m_raw =
+            cross_fit_classifier_strict(x, d, &folds, ml_m, rep_rng.split_stream(1).seed_value())?;
+        validate_finite_slice("DmlIrm::estimate m_hat", &m_raw)?;
+
+        let mut m_min = f64::INFINITY;
+        let mut m_max = f64::NEG_INFINITY;
+        for (i, &mi) in m_raw.iter().enumerate() {
+            if !(0.0..=1.0).contains(&mi) {
+                return Err(SoError::InvalidInput(format!(
+                    "DmlIrm::estimate: out-of-fold propensity m_hat[{i}] = {mi} lies outside [0, 1]"
+                )));
+            }
+            m_min = m_min.min(mi);
+            m_max = m_max.max(mi);
+        }
+
+        let tau = config.propensity_clip;
+        let hi_bound = 1.0 - tau;
+        match score {
+            IrmScore::Ate => {
+                let n_viol = m_raw
+                    .iter()
+                    .filter(|&&mi| mi < tau || mi > hi_bound)
+                    .count();
+                if n_viol > 0 {
+                    return Err(SoError::NumericalInstability(format!(
+                        "DmlIrm(Ate) overlap violation: {n_viol}/{n} out-of-fold propensity score(s) fell outside [{tau}, {hi_bound}] (min={m_min:.6e}, max={m_max:.6e})"
+                    )));
+                }
+            }
+            IrmScore::Atte => {
+                if p_hat < tau {
+                    return Err(SoError::NumericalInstability(format!(
+                        "DmlIrm(Atte) overlap violation: marginal treated share p_hat={p_hat:.6e} fell below tau={tau:.6e}"
+                    )));
+                }
+                let n_viol = m_raw.iter().filter(|&&mi| mi > hi_bound).count();
+                if n_viol > 0 {
+                    return Err(SoError::NumericalInstability(format!(
+                        "DmlIrm(Atte) overlap violation: {n_viol}/{n} out-of-fold propensity score(s) exceeded 1 - tau = {hi_bound} (min={m_min:.6e}, max={m_max:.6e})"
+                    )));
+                }
+            }
+        }
+
+        let g0_hat = cross_fit_subset_regressor(
+            x,
+            y,
+            Some(&mask0),
+            &folds,
+            ml_g,
+            rep_rng.split_stream(2).seed_value(),
+        )?;
+        validate_finite_slice("DmlIrm::estimate g0_hat", &g0_hat)?;
+
+        let (theta, signed, score_kind) = match score {
+            IrmScore::Ate => {
+                let g1_hat = cross_fit_subset_regressor(
+                    x,
+                    y,
+                    Some(&mask1),
+                    &folds,
+                    ml_g,
+                    rep_rng.split_stream(3).seed_value(),
+                )?;
+                validate_finite_slice("DmlIrm::estimate g1_hat", &g1_hat)?;
+                let psi_b: Vec<f64> = (0..n)
+                    .map(|i| {
+                        let di = d[i];
+                        let mi = m_raw[i];
+                        g1_hat[i] - g0_hat[i] + di * (y[i] - g1_hat[i]) / mi
+                            - (1.0 - di) * (y[i] - g0_hat[i]) / (1.0 - mi)
+                    })
+                    .collect();
+                validate_finite_slice("DmlIrm::estimate psi_b", &psi_b)?;
+                let th = neumaier_sum(&psi_b)? / nf;
+                if !th.is_finite() {
+                    return Err(SoError::NumericalInstability(
+                        "DmlIrm(Ate): point estimate is non-finite".to_owned(),
+                    ));
+                }
+                let c: Vec<f64> = psi_b.iter().map(|&bi| (bi - th) / nf).collect();
+                (th, c, "ate")
+            }
+            IrmScore::Atte => {
+                let psi_a: Vec<f64> = d.iter().map(|&di| -di / p_hat).collect();
+                let psi_b: Vec<f64> = (0..n)
+                    .map(|i| {
+                        let di = d[i];
+                        let mi = m_raw[i];
+                        (di * (y[i] - g0_hat[i])
+                            - mi * (1.0 - di) * (y[i] - g0_hat[i]) / (1.0 - mi))
+                            / p_hat
+                    })
+                    .collect();
+                validate_finite_slice("DmlIrm::estimate psi_b", &psi_b)?;
+                let _j_mean = validate_dml_jacobian_1d(&psi_a, "DmlIrm::estimate")?;
+                let n_j = neumaier_sum(&psi_a)?;
+                let sum_b = neumaier_sum(&psi_b)?;
+                let th = -sum_b / n_j;
+                if !th.is_finite() {
+                    return Err(SoError::NumericalInstability(
+                        "DmlIrm(Atte): point estimate is non-finite".to_owned(),
+                    ));
+                }
+                let c: Vec<f64> = psi_a
+                    .iter()
+                    .zip(psi_b.iter())
+                    .map(|(&ai, &bi)| -(ai * th + bi) / n_j)
+                    .collect();
+                (th, c, "atte")
+            }
+        };
+
+        let mut checks = vec![
+            VerifiedCheck {
+                code: "dml_score_orthogonality_and_jacobian".to_owned(),
+                outcome: CheckOutcome::Passed,
+                detail: format!(
+                    "verified finite cross-fitted Neyman-orthogonal score (score={score_kind}, K={} folds, p_d=1) and nonsingular empirical Jacobian J",
+                    config.n_folds
+                ),
+            },
+            VerifiedCheck {
+                code: "dml_propensity_overlap".to_owned(),
+                outcome: CheckOutcome::Passed,
+                detail: format!(
+                    "verified unclipped out-of-fold propensity scores strictly satisfy positivity margin tau={tau:.4} (range=[{m_min:.4}, {m_max:.4}])"
+                ),
+            },
+        ];
+        if let Some(g_active) = resolved_cl.g_active {
+            checks.push(VerifiedCheck {
+                code: "dml_cluster_grouped_cross_fitting".to_owned(),
+                outcome: CheckOutcome::Passed,
+                detail: format!(
+                    "verified all {g_active} active root Sample clusters are strictly nested within single cross-fitting folds (zero cluster-split leakage across train/eval folds)"
+                ),
+            });
+        }
+        let assumptions = dml_unverified_assumptions();
+
+        let stage = StageIdentity::new();
+        Estimate::from_stage_contributions_two_part(
+            rows,
+            &stage,
+            "dml_irm",
+            theta,
+            0.0,
+            0.0,
+            &signed,
+            format!("dml_irm[{score_kind}]"),
+        )?
+        .with_evidence_disclosures(checks, assumptions)
     }
 }
 

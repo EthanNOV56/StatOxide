@@ -18,6 +18,7 @@ use pyo3::prelude::*;
 use pyo3::types::{
     PyBool, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PyNotImplemented, PySet, PyString,
 };
+use so_causal::{DmlConfig, DmlIrm, DmlPlr};
 use so_core::{ColumnView, ConfInt, HacKernel, OwnedColumn, SoError, SoResult, Table};
 use so_formula::{ArithExpr, Factor, Formula};
 use so_infer::{
@@ -27,17 +28,25 @@ use so_infer::{
     PosteriorIntervalKind, PosteriorStatus, ResamplingPlan, ResamplingScheme, Rows, Sample,
     TimeBlockKind,
 };
+use so_panel::{FeOlsConfig, FeOlsModel, PreparedFeOls};
 use so_reg::{DesignColumn, LogitModel, LogitStage, OlsModel, OlsStage};
 use so_stats::{
     bootstrap_mean_with_plan, bootstrap_sd_with_plan, bootstrap_subgroup_mean_with_plan,
     bootstrap_subgroup_sd_with_plan, mean_estimate, mean_generated as stats_mean_generated,
     residual_mean_estimate, residual_mean_table,
 };
+use so_survival::{CoxConfig, CoxPhModel, CoxTimeVarying};
 use so_tsa::{bootstrap_acf_with_plan, bootstrap_sharpe_with_plan};
 
 use crate::arrow_bridge::extract_table;
-use crate::numpy_bridge::{Array1F64, Array2F64, reject_numpy_masked};
+use crate::causal::{parse_classifier_opt, parse_irm_score, parse_plr_score, parse_regressor_opt};
+use crate::numpy_bridge::{
+    Array1F64, Array2F64, extract_bool_vec, extract_design_2d, extract_usize_vec,
+    reject_numpy_masked,
+};
+use crate::panel::extract_fe_groups_opt;
 use crate::so_err_to_py;
+use crate::survival::parse_tie_method;
 
 const MAX_EXACT_F64_INT: i64 = 1_i64 << 53;
 
@@ -1085,14 +1094,16 @@ fn parse_where_spec(where_obj: Option<&Bound<'_, PyAny>>) -> PyResult<WhereSpec>
 }
 
 /// Apply `row_subset` (if any), verify `unit_col` IDs against `rows`, and apply `where_spec`
-/// (re-verifying IDs on the filtered table) purely in Rust without holding the GIL.
-fn prepare_verified_table(
+/// (re-verifying IDs on the filtered table) purely in Rust without holding the GIL, returning
+/// `(active_rows, active_table, kept_local_indices)` where `kept_local_indices` is `Some` when
+/// `where_spec` filtered `base_table`.
+fn prepare_verified_table_with_indices(
     rows: &Rows,
     raw_table: Table,
     row_subset: Option<&[usize]>,
     unit_col: &str,
     where_spec: &WhereSpec,
-) -> SoResult<(Rows, Table)> {
+) -> SoResult<(Rows, Table, Option<Vec<usize>>)> {
     let base_table = match row_subset {
         Some(indices) => slice_table_rows(&raw_table, indices)?,
         None => raw_table,
@@ -1114,10 +1125,24 @@ fn prepare_verified_table(
             .collect();
         let filtered_table = slice_table_rows(&base_table, &kept_local)?;
         filtered_rows.verify_table_ids(&filtered_table.as_view(), unit_col)?;
-        Ok((filtered_rows, filtered_table))
+        Ok((filtered_rows, filtered_table, Some(kept_local)))
     } else {
-        Ok((rows.clone(), base_table))
+        Ok((rows.clone(), base_table, None))
     }
+}
+
+/// Apply `row_subset` (if any), verify `unit_col` IDs against `rows`, and apply `where_spec`
+/// (re-verifying IDs on the filtered table) purely in Rust without holding the GIL.
+fn prepare_verified_table(
+    rows: &Rows,
+    raw_table: Table,
+    row_subset: Option<&[usize]>,
+    unit_col: &str,
+    where_spec: &WhereSpec,
+) -> SoResult<(Rows, Table)> {
+    let (active_rows, active_table, _) =
+        prepare_verified_table_with_indices(rows, raw_table, row_subset, unit_col, where_spec)?;
+    Ok((active_rows, active_table))
 }
 
 // ============================================================================
@@ -2219,6 +2244,657 @@ impl PySample {
             .detach(|| Estimate::from_contributions(&self.rows, val, c_slice, label))
             .map_err(so_err_to_py)?;
         Ok(PyEstimate { inner: est })
+    }
+
+    /// Fit a DoubleML Partially Linear Regression (PLR) model aligned to this `Sample` and
+    /// return a composable [`Estimate`] for treatment column `target_col`.
+    ///
+    /// Automatically groups cross-fitting folds by `Sample` cluster IDs whenever this `Sample`
+    /// carries cluster labels.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Python Sample.dml_plr exposes canonical DoubleML PLR keyword arguments"
+    )]
+    #[pyo3(
+        signature = (y, d, x, *, target_col = StrictUsize(0), ml_l = None, ml_m = None, score = "partialling_out", n_folds = StrictUsize(5), seed = StrictU64(42)),
+        text_signature = "($self, y, d, x, *, target_col=0, ml_l=None, ml_m=None, score='partialling_out', n_folds=5, seed=42)"
+    )]
+    fn dml_plr(
+        &self,
+        py: Python<'_>,
+        y: &Bound<'_, PyAny>,
+        d: &Bound<'_, PyAny>,
+        x: &Bound<'_, PyAny>,
+        target_col: StrictUsize,
+        ml_l: Option<&Bound<'_, PyAny>>,
+        ml_m: Option<&Bound<'_, PyAny>>,
+        score: &str,
+        n_folds: StrictUsize,
+        seed: StrictU64,
+    ) -> PyResult<PyEstimate> {
+        validate_numeric_py_input(y, "y")?;
+        validate_numeric_py_input(d, "d")?;
+        validate_numeric_py_input(x, "x")?;
+        let yh = Array1F64::extract(y)?;
+        let dh = extract_design_2d(d)?;
+        let xh = extract_design_2d(x)?;
+        let l_reg = parse_regressor_opt(ml_l, "ridge")?;
+        let m_reg = parse_regressor_opt(ml_m, "ridge")?;
+        let score_kind = parse_plr_score(score)?;
+        let cfg = DmlConfig {
+            n_folds: n_folds.0,
+            n_rep: 1,
+            seed: seed.0,
+            ..DmlConfig::default()
+        };
+        let ys = yh.as_slice()?;
+        let dr = dh.as_mat_ref()?;
+        let xr = xh.as_mat_ref()?;
+        let rows = self.rows.clone();
+        let est = py
+            .detach(|| {
+                DmlPlr::estimate(
+                    &rows,
+                    ys,
+                    dr,
+                    xr,
+                    target_col.0,
+                    l_reg.as_ref(),
+                    m_reg.as_ref(),
+                    score_kind,
+                    &cfg,
+                )
+            })
+            .map_err(so_err_to_py)?;
+        Ok(PyEstimate { inner: est })
+    }
+
+    /// Fit a DoubleML Interactive Regression Model (IRM: `"ate"` or `"atte"`) aligned to this
+    /// `Sample` and return a composable [`Estimate`], strictly enforcing out-of-fold overlap
+    /// against `trim` and cluster-grouped cross-fitting when clustered.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Python Sample.dml_irm exposes canonical DoubleML IRM keyword arguments"
+    )]
+    #[pyo3(
+        signature = (y, d, x, *, ml_g = None, ml_m = None, score = "ate", trim = StrictF64(0.01), n_folds = StrictUsize(5), seed = StrictU64(42)),
+        text_signature = "($self, y, d, x, *, ml_g=None, ml_m=None, score='ate', trim=0.01, n_folds=5, seed=42)"
+    )]
+    fn dml_irm(
+        &self,
+        py: Python<'_>,
+        y: &Bound<'_, PyAny>,
+        d: &Bound<'_, PyAny>,
+        x: &Bound<'_, PyAny>,
+        ml_g: Option<&Bound<'_, PyAny>>,
+        ml_m: Option<&Bound<'_, PyAny>>,
+        score: &str,
+        trim: StrictF64,
+        n_folds: StrictUsize,
+        seed: StrictU64,
+    ) -> PyResult<PyEstimate> {
+        validate_numeric_py_input(y, "y")?;
+        validate_numeric_py_input(d, "d")?;
+        validate_numeric_py_input(x, "x")?;
+        let yh = Array1F64::extract(y)?;
+        let dh = Array1F64::extract(d)?;
+        let xh = extract_design_2d(x)?;
+        let g_reg = parse_regressor_opt(ml_g, "ridge")?;
+        let m_clf = parse_classifier_opt(ml_m, "logit")?;
+        let score_kind = parse_irm_score(score)?;
+        let cfg = DmlConfig {
+            n_folds: n_folds.0,
+            n_rep: 1,
+            propensity_clip: trim.0,
+            seed: seed.0,
+            ..DmlConfig::default()
+        };
+        let ys = yh.as_slice()?;
+        let ds = dh.as_slice()?;
+        let xr = xh.as_mat_ref()?;
+        let rows = self.rows.clone();
+        let est = py
+            .detach(|| {
+                DmlIrm::estimate(
+                    &rows,
+                    ys,
+                    ds,
+                    xr,
+                    g_reg.as_ref(),
+                    m_clf.as_ref(),
+                    score_kind,
+                    &cfg,
+                )
+            })
+            .map_err(so_err_to_py)?;
+        Ok(PyEstimate { inner: est })
+    }
+
+    /// Fit a multi-way HDFE panel model via Wilkinson–Rogers formula (e.g. `"y ~ x1 + x2 | firm + year"`)
+    /// verified against this `Sample` and return a composable [`Estimate`] for `term`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Python Sample.fe_ols exposes table source and HDFE configuration keyword options"
+    )]
+    #[pyo3(
+        signature = (formula, term, *, data = None, r#where = None, unit = None, weights = None, drop_singletons = true, hdfe_tol = StrictF64(1e-10), hdfe_max_iter = StrictUsize(10000)),
+        text_signature = "($self, formula, term, *, data=None, where=None, unit=None, weights=None, drop_singletons=True, hdfe_tol=1e-10, hdfe_max_iter=10000)"
+    )]
+    fn fe_ols(
+        &self,
+        py: Python<'_>,
+        formula: &str,
+        term: &str,
+        data: Option<&Bound<'_, PyAny>>,
+        r#where: Option<&Bound<'_, PyAny>>,
+        unit: Option<&str>,
+        weights: Option<&Bound<'_, PyAny>>,
+        drop_singletons: bool,
+        hdfe_tol: StrictF64,
+        hdfe_max_iter: StrictUsize,
+    ) -> PyResult<PyEstimate> {
+        let (raw_table, subset, ucol) = self.resolve_table_source(py, data, unit)?;
+        let where_spec = parse_where_spec(r#where)?;
+        let w_vec = match weights {
+            Some(obj) if !obj.is_none() => {
+                validate_numeric_py_input(obj, "weights")?;
+                Some(Array1F64::extract(obj)?.as_slice()?.to_vec())
+            }
+            _ => None,
+        };
+        let mut cfg = FeOlsConfig {
+            weights: w_vec,
+            drop_singletons,
+            hdfe_tol: hdfe_tol.0,
+            hdfe_max_iter: hdfe_max_iter.0,
+            ..FeOlsConfig::default()
+        };
+        let est = py
+            .detach(|| {
+                let base_nrows = self.rows.len();
+                if let Some(ref w) = cfg.weights
+                    && w.len() != base_nrows
+                {
+                    return Err(SoError::DimensionMismatch {
+                        context: "Sample::fe_ols weights".to_owned(),
+                        expected: base_nrows,
+                        actual: w.len(),
+                    });
+                }
+                let (active_rows, active_table, kept_local_opt) =
+                    prepare_verified_table_with_indices(
+                        &self.rows,
+                        raw_table,
+                        subset.as_deref(),
+                        &ucol,
+                        &where_spec,
+                    )?;
+                if let Some(ref kept_local) = kept_local_opt
+                    && let Some(ref w) = cfg.weights
+                {
+                    cfg.weights = Some(kept_local.iter().map(|&i| w[i]).collect());
+                }
+                FeOlsModel::estimate_formula(
+                    &active_rows,
+                    formula,
+                    &active_table.as_view(),
+                    &ucol,
+                    term,
+                    &cfg,
+                )
+            })
+            .map_err(so_err_to_py)?;
+        Ok(PyEstimate { inner: est })
+    }
+
+    /// Fit a multi-way HDFE panel model directly on arrays `(y, x, fe_groups)` aligned to this
+    /// `Sample` and return a composable [`Estimate`] for slope column `target_col`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Python Sample.fe_ols_xy exposes HDFE array arguments and configuration options"
+    )]
+    #[pyo3(
+        signature = (y, x, fe_groups, *, target_col = StrictUsize(0), weights = None, drop_singletons = true, hdfe_tol = StrictF64(1e-10), hdfe_max_iter = StrictUsize(10000)),
+        text_signature = "($self, y, x, fe_groups, *, target_col=0, weights=None, drop_singletons=True, hdfe_tol=1e-10, hdfe_max_iter=10000)"
+    )]
+    fn fe_ols_xy(
+        &self,
+        py: Python<'_>,
+        y: &Bound<'_, PyAny>,
+        x: &Bound<'_, PyAny>,
+        fe_groups: Option<&Bound<'_, PyAny>>,
+        target_col: StrictUsize,
+        weights: Option<&Bound<'_, PyAny>>,
+        drop_singletons: bool,
+        hdfe_tol: StrictF64,
+        hdfe_max_iter: StrictUsize,
+    ) -> PyResult<PyEstimate> {
+        validate_numeric_py_input(y, "y")?;
+        validate_numeric_py_input(x, "x")?;
+        let yh = Array1F64::extract(y)?;
+        let xh = extract_design_2d(x)?;
+        let fe_owned = extract_fe_groups_opt(fe_groups.filter(|o| !o.is_none()))?;
+        let w_vec = match weights {
+            Some(obj) if !obj.is_none() => {
+                validate_numeric_py_input(obj, "weights")?;
+                Some(Array1F64::extract(obj)?.as_slice()?.to_vec())
+            }
+            _ => None,
+        };
+        let cfg = FeOlsConfig {
+            weights: w_vec,
+            drop_singletons,
+            hdfe_tol: hdfe_tol.0,
+            hdfe_max_iter: hdfe_max_iter.0,
+            ..FeOlsConfig::default()
+        };
+        let ys = yh.as_slice()?;
+        let xr = xh.as_mat_ref()?;
+        let fe_refs: Vec<&[usize]> = fe_owned.iter().map(Vec::as_slice).collect();
+        let rows = self.rows.clone();
+        let est = py
+            .detach(|| FeOlsModel::estimate(&rows, ys, xr, &fe_refs, target_col.0, &cfg))
+            .map_err(so_err_to_py)?;
+        Ok(PyEstimate { inner: est })
+    }
+
+    /// Prepare a reusable multi-way HDFE design aligned to this `Sample` so multiple outcomes
+    /// can emit composable [`Estimate`]s with zero re-demeaning or re-factorization of `x`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Python Sample.prepare_fe_ols_xy exposes HDFE preparation options"
+    )]
+    #[pyo3(
+        signature = (x, fe_groups, *, weights = None, drop_singletons = true, hdfe_tol = StrictF64(1e-10), hdfe_max_iter = StrictUsize(10000)),
+        text_signature = "($self, x, fe_groups, *, weights=None, drop_singletons=True, hdfe_tol=1e-10, hdfe_max_iter=10000)"
+    )]
+    fn prepare_fe_ols_xy(
+        &self,
+        py: Python<'_>,
+        x: &Bound<'_, PyAny>,
+        fe_groups: Option<&Bound<'_, PyAny>>,
+        weights: Option<&Bound<'_, PyAny>>,
+        drop_singletons: bool,
+        hdfe_tol: StrictF64,
+        hdfe_max_iter: StrictUsize,
+    ) -> PyResult<PyPreparedFeOls> {
+        validate_numeric_py_input(x, "x")?;
+        let xh = extract_design_2d(x)?;
+        let xr = xh.as_mat_ref()?;
+        if xr.nrows() != self.rows.len() {
+            return Err(so_err_to_py(SoError::DimensionMismatch {
+                context: "Sample.prepare_fe_ols_xy rows vs x".to_owned(),
+                expected: self.rows.len(),
+                actual: xr.nrows(),
+            }));
+        }
+        let fe_owned = extract_fe_groups_opt(fe_groups.filter(|o| !o.is_none()))?;
+        let w_vec = match weights {
+            Some(obj) if !obj.is_none() => {
+                validate_numeric_py_input(obj, "weights")?;
+                Some(Array1F64::extract(obj)?.as_slice()?.to_vec())
+            }
+            _ => None,
+        };
+        let cfg = FeOlsConfig {
+            weights: w_vec,
+            drop_singletons,
+            hdfe_tol: hdfe_tol.0,
+            hdfe_max_iter: hdfe_max_iter.0,
+            ..FeOlsConfig::default()
+        };
+        let fe_refs: Vec<&[usize]> = fe_owned.iter().map(Vec::as_slice).collect();
+        let inner = py
+            .detach(|| FeOlsModel::prepare(xr, &fe_refs, &cfg))
+            .map_err(so_err_to_py)?;
+        Ok(PyPreparedFeOls {
+            inner,
+            rows: self.rows.clone(),
+        })
+    }
+
+    /// Fit an unpenalized right-censored Cox Proportional Hazards model (`"efron"` or `"breslow"`)
+    /// aligned to this `Sample` and return a composable [`Estimate`] (log-hazard-ratio scale) for
+    /// covariate `target_col`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Python Sample.cox_ph exposes survival arrays and Cox configuration options"
+    )]
+    #[pyo3(
+        signature = (time, event, x, *, target_col = StrictUsize(0), ties = "efron", strata = None, weights = None, max_iter = StrictUsize(100), tol = StrictF64(1e-9)),
+        text_signature = "($self, time, event, x, *, target_col=0, ties='efron', strata=None, weights=None, max_iter=100, tol=1e-9)"
+    )]
+    fn cox_ph(
+        &self,
+        py: Python<'_>,
+        time: &Bound<'_, PyAny>,
+        event: &Bound<'_, PyAny>,
+        x: &Bound<'_, PyAny>,
+        target_col: StrictUsize,
+        ties: &str,
+        strata: Option<&Bound<'_, PyAny>>,
+        weights: Option<&Bound<'_, PyAny>>,
+        max_iter: StrictUsize,
+        tol: StrictF64,
+    ) -> PyResult<PyEstimate> {
+        validate_numeric_py_input(time, "time")?;
+        validate_numeric_py_input(x, "x")?;
+        let th = Array1F64::extract(time)?;
+        let ev = extract_bool_vec(event)?;
+        let xh = extract_design_2d(x)?;
+        let tie_method = parse_tie_method(ties)?;
+        let strata_vec = match strata {
+            Some(obj) if !obj.is_none() => Some(extract_usize_vec(obj)?),
+            _ => None,
+        };
+        let w_vec = match weights {
+            Some(obj) if !obj.is_none() => {
+                validate_numeric_py_input(obj, "weights")?;
+                Some(Array1F64::extract(obj)?.as_slice()?.to_vec())
+            }
+            _ => None,
+        };
+        let cfg = CoxConfig {
+            tie_method,
+            strata: strata_vec,
+            weights: w_vec,
+            max_iter: max_iter.0,
+            tol: tol.0,
+            ..CoxConfig::default()
+        };
+        let ts = th.as_slice()?;
+        let xr = xh.as_mat_ref()?;
+        let rows = self.rows.clone();
+        let est = py
+            .detach(|| CoxPhModel::estimate(&rows, xr, ts, &ev, target_col.0, &cfg))
+            .map_err(so_err_to_py)?;
+        Ok(PyEstimate { inner: est })
+    }
+
+    /// Fit an unpenalized right-censored Cox Proportional Hazards model via Wilkinson–Rogers RHS
+    /// formula verified against this `Sample` and return a composable [`Estimate`] for `term`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Python Sample.cox_ph_formula exposes formula, survival columns, table source, and Cox options"
+    )]
+    #[pyo3(
+        signature = (formula, duration_col, event_col, term, *, data = None, r#where = None, unit = None, ties = "efron", strata = None, weights = None, max_iter = StrictUsize(100), tol = StrictF64(1e-9)),
+        text_signature = "($self, formula, duration_col, event_col, term, *, data=None, where=None, unit=None, ties='efron', strata=None, weights=None, max_iter=100, tol=1e-9)"
+    )]
+    fn cox_ph_formula(
+        &self,
+        py: Python<'_>,
+        formula: &str,
+        duration_col: &str,
+        event_col: &str,
+        term: &str,
+        data: Option<&Bound<'_, PyAny>>,
+        r#where: Option<&Bound<'_, PyAny>>,
+        unit: Option<&str>,
+        ties: &str,
+        strata: Option<&Bound<'_, PyAny>>,
+        weights: Option<&Bound<'_, PyAny>>,
+        max_iter: StrictUsize,
+        tol: StrictF64,
+    ) -> PyResult<PyEstimate> {
+        let (raw_table, subset, ucol) = self.resolve_table_source(py, data, unit)?;
+        let where_spec = parse_where_spec(r#where)?;
+        let tie_method = parse_tie_method(ties)?;
+        let strata_vec = match strata {
+            Some(obj) if !obj.is_none() => Some(extract_usize_vec(obj)?),
+            _ => None,
+        };
+        let w_vec = match weights {
+            Some(obj) if !obj.is_none() => {
+                validate_numeric_py_input(obj, "weights")?;
+                Some(Array1F64::extract(obj)?.as_slice()?.to_vec())
+            }
+            _ => None,
+        };
+        let mut cfg = CoxConfig {
+            tie_method,
+            strata: strata_vec,
+            weights: w_vec,
+            max_iter: max_iter.0,
+            tol: tol.0,
+            ..CoxConfig::default()
+        };
+        let est = py
+            .detach(|| {
+                let base_nrows = self.rows.len();
+                if let Some(ref w) = cfg.weights
+                    && w.len() != base_nrows
+                {
+                    return Err(SoError::DimensionMismatch {
+                        context: "Sample::cox_ph_formula weights".to_owned(),
+                        expected: base_nrows,
+                        actual: w.len(),
+                    });
+                }
+                if let Some(ref s) = cfg.strata
+                    && s.len() != base_nrows
+                {
+                    return Err(SoError::DimensionMismatch {
+                        context: "Sample::cox_ph_formula strata".to_owned(),
+                        expected: base_nrows,
+                        actual: s.len(),
+                    });
+                }
+                let (active_rows, active_table, kept_local_opt) =
+                    prepare_verified_table_with_indices(
+                        &self.rows,
+                        raw_table,
+                        subset.as_deref(),
+                        &ucol,
+                        &where_spec,
+                    )?;
+                if let Some(ref kept_local) = kept_local_opt {
+                    if let Some(ref w) = cfg.weights {
+                        cfg.weights = Some(kept_local.iter().map(|&i| w[i]).collect());
+                    }
+                    if let Some(ref s) = cfg.strata {
+                        cfg.strata = Some(kept_local.iter().map(|&i| s[i]).collect());
+                    }
+                }
+                CoxPhModel::estimate_formula(
+                    &active_rows,
+                    formula,
+                    &active_table.as_view(),
+                    &ucol,
+                    duration_col,
+                    event_col,
+                    term,
+                    &cfg,
+                )
+            })
+            .map_err(so_err_to_py)?;
+        Ok(PyEstimate { inner: est })
+    }
+
+    /// Fit an unpenalized Andersen–Gill counting-process `(start, stop, event)` Cox model
+    /// (`"efron"` or `"breslow"`), aggregate weighted episode scores onto unique subjects in this
+    /// `Sample` via `subject_ids`, and return a composable [`Estimate`] for covariate `target_col`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Python Sample.cox_time_varying exposes counting-process arrays and Cox options"
+    )]
+    #[pyo3(
+        signature = (start, stop, event, x, subject_ids, *, target_col = StrictUsize(0), ties = "efron", strata = None, weights = None, max_iter = StrictUsize(100), tol = StrictF64(1e-9)),
+        text_signature = "($self, start, stop, event, x, subject_ids, *, target_col=0, ties='efron', strata=None, weights=None, max_iter=100, tol=1e-9)"
+    )]
+    fn cox_time_varying(
+        &self,
+        py: Python<'_>,
+        start: &Bound<'_, PyAny>,
+        stop: &Bound<'_, PyAny>,
+        event: &Bound<'_, PyAny>,
+        x: &Bound<'_, PyAny>,
+        subject_ids: &Bound<'_, PyAny>,
+        target_col: StrictUsize,
+        ties: &str,
+        strata: Option<&Bound<'_, PyAny>>,
+        weights: Option<&Bound<'_, PyAny>>,
+        max_iter: StrictUsize,
+        tol: StrictF64,
+    ) -> PyResult<PyEstimate> {
+        validate_numeric_py_input(start, "start")?;
+        validate_numeric_py_input(stop, "stop")?;
+        validate_numeric_py_input(x, "x")?;
+        let sh = Array1F64::extract(start)?;
+        let eh = Array1F64::extract(stop)?;
+        let ev = extract_bool_vec(event)?;
+        let xh = extract_design_2d(x)?;
+        let subj_ids = extract_strict_i64_vec(subject_ids, "subject_ids")?;
+        let tie_method = parse_tie_method(ties)?;
+        let strata_vec = match strata {
+            Some(obj) if !obj.is_none() => Some(extract_usize_vec(obj)?),
+            _ => None,
+        };
+        let w_vec = match weights {
+            Some(obj) if !obj.is_none() => {
+                validate_numeric_py_input(obj, "weights")?;
+                Some(Array1F64::extract(obj)?.as_slice()?.to_vec())
+            }
+            _ => None,
+        };
+        let cfg = CoxConfig {
+            tie_method,
+            strata: strata_vec,
+            weights: w_vec,
+            max_iter: max_iter.0,
+            tol: tol.0,
+            ..CoxConfig::default()
+        };
+        let ss = sh.as_slice()?;
+        let es = eh.as_slice()?;
+        let xr = xh.as_mat_ref()?;
+        let rows = self.rows.clone();
+        let est = py
+            .detach(|| {
+                CoxTimeVarying::estimate(&rows, xr, ss, es, &ev, &subj_ids, target_col.0, &cfg)
+            })
+            .map_err(so_err_to_py)?;
+        Ok(PyEstimate { inner: est })
+    }
+}
+
+/// Prepared multi-way HDFE design handle bound to a `Sample` row selection for amortized
+/// multi-outcome composable inference.
+#[pyclass(
+    frozen,
+    skip_from_py_object,
+    name = "PreparedFeOls",
+    module = "statoxide.infer"
+)]
+#[derive(Clone)]
+struct PyPreparedFeOls {
+    inner: PreparedFeOls,
+    rows: Rows,
+}
+
+#[pymethods]
+impl PyPreparedFeOls {
+    #[getter]
+    fn n_obs_input(&self) -> usize {
+        self.inner.n_obs_input()
+    }
+
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.n_obs()
+    }
+
+    #[getter]
+    fn n_features(&self) -> usize {
+        self.inner.n_features()
+    }
+
+    #[getter]
+    fn n_singletons_dropped(&self) -> usize {
+        self.inner.n_singletons_dropped()
+    }
+
+    #[getter]
+    fn rank(&self) -> usize {
+        self.inner.rank()
+    }
+
+    #[getter]
+    fn absorbed_dof(&self) -> usize {
+        self.inner.absorbed_dof()
+    }
+
+    /// Estimate outcome `y` against this prepared HDFE design and return a composable [`Estimate`]
+    /// for slope column `target_col` without re-demeaning or re-factorizing `x`.
+    #[pyo3(
+        signature = (y, target_col = StrictUsize(0), weights = None),
+        text_signature = "($self, y, target_col=0, weights=None)"
+    )]
+    fn estimate_outcome(
+        &self,
+        py: Python<'_>,
+        y: &Bound<'_, PyAny>,
+        target_col: StrictUsize,
+        weights: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyEstimate> {
+        validate_numeric_py_input(y, "y")?;
+        let yh = Array1F64::extract(y)?;
+        let ys = yh.as_slice()?;
+        let w_vec = match weights {
+            Some(obj) if !obj.is_none() => {
+                validate_numeric_py_input(obj, "weights")?;
+                Some(Array1F64::extract(obj)?.as_slice()?.to_vec())
+            }
+            _ => None,
+        };
+        let est = py
+            .detach(|| {
+                self.inner
+                    .estimate_outcome(&self.rows, ys, w_vec.as_deref(), target_col.0)
+            })
+            .map_err(so_err_to_py)?;
+        Ok(PyEstimate { inner: est })
+    }
+
+    /// Estimate outcome `y` against this prepared HDFE design and return composable [`Estimate`]s
+    /// for all slope columns sharing one `StageIdentity`.
+    #[pyo3(
+        signature = (y, weights = None),
+        text_signature = "($self, y, weights=None)"
+    )]
+    fn estimate_outcome_all(
+        &self,
+        py: Python<'_>,
+        y: &Bound<'_, PyAny>,
+        weights: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<PyEstimate>> {
+        validate_numeric_py_input(y, "y")?;
+        let yh = Array1F64::extract(y)?;
+        let ys = yh.as_slice()?;
+        let w_vec = match weights {
+            Some(obj) if !obj.is_none() => {
+                validate_numeric_py_input(obj, "weights")?;
+                Some(Array1F64::extract(obj)?.as_slice()?.to_vec())
+            }
+            _ => None,
+        };
+        let out = py
+            .detach(|| {
+                self.inner
+                    .estimate_outcome_all(&self.rows, ys, w_vec.as_deref())
+            })
+            .map_err(so_err_to_py)?;
+        Ok(out.into_iter().map(|inner| PyEstimate { inner }).collect())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PreparedFeOls(n_obs_input={}, n_obs={}, n_features={}, absorbed_dof={})",
+            self.inner.n_obs_input(),
+            self.inner.n_obs(),
+            self.inner.n_features(),
+            self.inner.absorbed_dof()
+        )
     }
 }
 
@@ -4032,6 +4708,7 @@ fn residual_mean_values(
 pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(py, "infer")?;
     sub.add_class::<PySample>()?;
+    sub.add_class::<PyPreparedFeOls>()?;
     sub.add_class::<PyOlsStage>()?;
     sub.add_class::<PyLogitStage>()?;
     sub.add_class::<PyGeneratedColumn>()?;

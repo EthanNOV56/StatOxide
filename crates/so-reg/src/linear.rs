@@ -2192,7 +2192,8 @@ pub(crate) fn validate_raw_numeric_ols_formula(
 }
 
 /// Outcome of target-specific leave-one-cluster-out estimability analysis for CR0.
-pub(crate) enum Cr0Estimability {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cr0Estimability {
     /// Target contrast remained unambiguously estimable across every candidate cluster drop.
     Estimable,
     /// Target contrast is structurally unidentifiable without at least one cluster.
@@ -2200,6 +2201,23 @@ pub(crate) enum Cr0Estimability {
     /// At least one candidate cluster drop was numerically ambiguous or had conflicting
     /// scale/rank evidence, with no definite structural dependence found on any cluster.
     NumericalUncertainty(String),
+}
+
+impl Cr0Estimability {
+    /// Merge two leave-one-cluster-out outcomes under the strict priority lattice:
+    /// `StructuralDependence > NumericalUncertainty > Estimable`.
+    #[must_use]
+    pub fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (dep @ Self::StructuralDependence(_), _) | (_, dep @ Self::StructuralDependence(_)) => {
+                dep
+            }
+            (unc @ Self::NumericalUncertainty(_), _) | (_, unc @ Self::NumericalUncertainty(_)) => {
+                unc
+            }
+            (Self::Estimable, Self::Estimable) => Self::Estimable,
+        }
+    }
 }
 
 /// Stage-2 OLS quantities retained solely when computing generated-column row adjoints
@@ -3136,69 +3154,104 @@ pub(crate) fn prescreen_cr0_clusters(
     }))
 }
 
-/// Target-specific leave-one-cluster-out estimability check for CR0 inference.
+/// Target-specific leave-one-cluster-out CR0 estimability check across one or more target
+/// columns of a full-rank whitened design matrix `x` ($m \times p$) with leverage diagonal
+/// `hat_diag` and dense root cluster codes `cluster_codes` (`< root_n_clusters`).
 ///
-/// For any cluster $g$ below the certified leverage threshold $\tau$,
-/// $I - Q_g^\top Q_g \succ 0$ so $X_{-g}$ retains full column rank $p$ and every contrast
-/// is estimable. Candidate clusters above $\tau$ are inspected with thin SVD.
+/// Shares candidate-cluster leverage pre-screening and per-cluster thin SVDs across all
+/// `target_cols`, merging evidence across candidate clusters under the order-independent
+/// priority lattice `StructuralDependence > NumericalUncertainty > Estimable`.
 ///
-/// Evidence across candidate clusters is merged in an order-independent priority lattice:
-/// definite structural dependence takes priority over numerical uncertainty, which in turn
-/// takes priority over estimability. Both non-estimable outcomes are deferred strictly to
-/// CR0 inference/explanation so point estimates and HC0 remain available.
-pub(crate) fn check_ols_cr0_estimability(
+/// # Errors
+///
+/// Returns [`SoError::InvalidInput`] if any target index is `>= x.ncols()` or any cluster code
+/// exceeds `root_n_clusters`, [`SoError::DimensionMismatch`] on shape mismatch, or
+/// [`SoError::SingularMatrix`] / [`SoError::NumericalInstability`] if `x` or `hat_diag` is
+/// degenerate or non-finite.
+pub fn check_design_cr0_estimability(
+    context: &str,
     x: MatRef<'_, f64>,
     hat_diag: &[f64],
     root_n_clusters: usize,
-    cluster_codes: impl ExactSizeIterator<Item = usize>,
-    column_index: usize,
+    cluster_codes: &[usize],
+    target_cols: &[usize],
     used_qr_fallback: bool,
-) -> SoResult<Cr0Estimability> {
+) -> SoResult<Vec<Cr0Estimability>> {
     const DIST_IN_ROW_MAX: f64 = 1e-10;
     const DIST_OUT_ROW_MIN: f64 = 1e-6;
 
     let m = x.nrows();
     let p = x.ncols();
-    let codes: Vec<usize> = cluster_codes.collect();
+    for &col in target_cols {
+        if col >= p {
+            return Err(SoError::InvalidInput(format!(
+                "{context}: target column {col} out of bounds for design with {p} column(s)"
+            )));
+        }
+    }
+    if target_cols.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let Some(prescreen) = prescreen_cr0_clusters(
-        "OlsModel::estimate",
+        context,
         x,
         hat_diag,
         root_n_clusters,
-        &codes,
+        cluster_codes,
         used_qr_fallback,
     )?
     else {
-        return Ok(Cr0Estimability::Estimable);
+        return Ok(vec![Cr0Estimability::Estimable; target_cols.len()]);
     };
 
     let base_rel = (m.max(p) as f64) * f64::EPSILON;
-    let mut first_uncertainty = prescreen.base_uncertainty;
+    let n_targets = target_cols.len();
+    let mut structural: Vec<Option<String>> = vec![None; n_targets];
+    let mut first_uncertainty: Vec<Option<String>> = vec![prescreen.base_uncertainty; n_targets];
 
     for g in prescreen.candidates {
+        if structural.iter().all(Option::is_some) {
+            break;
+        }
         let remaining = m.saturating_sub(prescreen.cluster_counts[g]);
         if remaining == 0 {
-            return Ok(Cr0Estimability::StructuralDependence(
-                "OLS target coefficient depends on a single cluster (no observations remain without that cluster)"
-                    .to_owned(),
-            ));
+            for slot in &mut structural {
+                slot.get_or_insert_with(|| {
+                    format!(
+                        "{context}: target coefficient depends on a single cluster (no observations remain without that cluster)"
+                    )
+                });
+            }
+            break;
         }
 
         // Exact-zero target column on X_{-g} is immediate structural dependence.
-        let target_nonzero = codes
-            .iter()
-            .enumerate()
-            .any(|(i, &code)| code != g && x[(i, column_index)] != 0.0);
-        if !target_nonzero {
-            return Ok(Cr0Estimability::StructuralDependence(format!(
-                "OLS target coefficient (column {column_index}) is not estimable when one cluster is removed (target column vanishes outside that cluster)"
-            )));
+        let mut need_svd = false;
+        for (t_idx, &column_index) in target_cols.iter().enumerate() {
+            if structural[t_idx].is_some() {
+                continue;
+            }
+            let target_nonzero = cluster_codes
+                .iter()
+                .enumerate()
+                .any(|(i, &code)| code != g && x[(i, column_index)] != 0.0);
+            if !target_nonzero {
+                structural[t_idx] = Some(format!(
+                    "{context}: target coefficient (column {column_index}) is not estimable when one cluster is removed (target column vanishes outside that cluster)"
+                ));
+            } else {
+                need_svd = true;
+            }
+        }
+        if !need_svd {
+            continue;
         }
 
         let inv_sqrt_rem = 1.0 / (remaining as f64).sqrt();
         let mut x_minus_g = Mat::<f64>::zeros(remaining, p);
         let mut dst = 0usize;
-        for (i, &code) in codes.iter().enumerate() {
+        for (i, &code) in cluster_codes.iter().enumerate() {
             if code == g {
                 continue;
             }
@@ -3213,9 +3266,15 @@ pub(crate) fn check_ols_cr0_estimability(
         let svd = match SvdSolver::factor_thin(x_minus_g.as_ref()) {
             Ok(s) => s,
             Err(err) => {
-                first_uncertainty.get_or_insert_with(|| {
-                    format!("leave-one-cluster-out SVD failed for column {column_index}: {err}")
-                });
+                for (t_idx, &column_index) in target_cols.iter().enumerate() {
+                    if structural[t_idx].is_none() {
+                        first_uncertainty[t_idx].get_or_insert_with(|| {
+                            format!(
+                                "leave-one-cluster-out SVD failed for column {column_index}: {err}"
+                            )
+                        });
+                    }
+                }
                 continue;
             }
         };
@@ -3236,57 +3295,93 @@ pub(crate) fn check_ols_cr0_estimability(
             0
         };
 
-        let dist_lo = target_null_distance(svd.v(), rank_lo, column_index);
-        let dist_hi = target_null_distance(svd.v(), rank_hi, column_index);
-
-        if dist_lo >= DIST_OUT_ROW_MIN && dist_hi >= DIST_OUT_ROW_MIN {
-            return Ok(Cr0Estimability::StructuralDependence(format!(
-                "OLS target coefficient (column {column_index}) is not estimable when one cluster is removed (single-cluster structural dependence)"
-            )));
-        }
-
-        if dist_lo <= DIST_IN_ROW_MAX && dist_hi <= DIST_IN_ROW_MAX {
-            if rank_lo == p && rank_hi == p {
+        for (t_idx, &column_index) in target_cols.iter().enumerate() {
+            if structural[t_idx].is_some() {
                 continue;
             }
-            // Deleted design dropped rank (or sits near full-rank cutoff): cross-check
-            // unit-norm-balanced nonzero columns via rank(A) - rank(A_{\j}) == 1 so a tiny
-            // nonzero link (e.g. 2^-36) cannot mask single-cluster dependence.
-            match confirm_estimable_unit_scaled_complement(
-                x,
-                &codes,
-                g,
-                remaining,
-                column_index,
-                DIST_IN_ROW_MAX,
-            ) {
-                Ok(true) => continue,
-                Ok(false) => {
-                    first_uncertainty.get_or_insert_with(|| {
-                        format!(
-                            "leave-one-cluster-out estimability for column {column_index} has conflicting full-sample vs unit-column rank-drop evidence (null distances {dist_lo:.3e}, {dist_hi:.3e})"
-                        )
-                    });
-                }
-                Err(msg) => {
-                    first_uncertainty.get_or_insert(msg);
-                }
+            let dist_lo = target_null_distance(svd.v(), rank_lo, column_index);
+            let dist_hi = target_null_distance(svd.v(), rank_hi, column_index);
+
+            if dist_lo >= DIST_OUT_ROW_MIN && dist_hi >= DIST_OUT_ROW_MIN {
+                structural[t_idx] = Some(format!(
+                    "{context}: target coefficient (column {column_index}) is not estimable when one cluster is removed (single-cluster structural dependence)"
+                ));
+                continue;
             }
-            continue;
+
+            if dist_lo <= DIST_IN_ROW_MAX && dist_hi <= DIST_IN_ROW_MAX {
+                if rank_lo == p && rank_hi == p {
+                    continue;
+                }
+                // Deleted design dropped rank (or sits near full-rank cutoff): cross-check
+                // unit-norm-balanced nonzero columns via rank(A) - rank(A_{\j}) == 1 so a tiny
+                // nonzero link (e.g. 2^-36) cannot mask single-cluster dependence.
+                match confirm_estimable_unit_scaled_complement(
+                    x,
+                    cluster_codes,
+                    g,
+                    remaining,
+                    column_index,
+                    DIST_IN_ROW_MAX,
+                ) {
+                    Ok(true) => continue,
+                    Ok(false) => {
+                        first_uncertainty[t_idx].get_or_insert_with(|| {
+                            format!(
+                                "leave-one-cluster-out estimability for column {column_index} has conflicting full-sample vs unit-column rank-drop evidence (null distances {dist_lo:.3e}, {dist_hi:.3e})"
+                            )
+                        });
+                    }
+                    Err(msg) => {
+                        first_uncertainty[t_idx].get_or_insert(msg);
+                    }
+                }
+                continue;
+            }
+
+            first_uncertainty[t_idx].get_or_insert_with(|| {
+                format!(
+                    "leave-one-cluster-out estimability for column {column_index} is numerically ambiguous near the rank tolerance (null distances {dist_lo:.3e}, {dist_hi:.3e})"
+                )
+            });
         }
-
-        first_uncertainty.get_or_insert_with(|| {
-            format!(
-                "leave-one-cluster-out estimability for column {column_index} is numerically ambiguous near the rank tolerance (null distances {dist_lo:.3e}, {dist_hi:.3e})"
-            )
-        });
     }
 
-    if let Some(reason) = first_uncertainty {
-        Ok(Cr0Estimability::NumericalUncertainty(reason))
-    } else {
-        Ok(Cr0Estimability::Estimable)
-    }
+    Ok(structural
+        .into_iter()
+        .zip(first_uncertainty)
+        .map(|(dep, unc)| {
+            if let Some(reason) = dep {
+                Cr0Estimability::StructuralDependence(reason)
+            } else if let Some(reason) = unc {
+                Cr0Estimability::NumericalUncertainty(reason)
+            } else {
+                Cr0Estimability::Estimable
+            }
+        })
+        .collect())
+}
+
+/// Target-specific leave-one-cluster-out estimability check for CR0 inference.
+pub(crate) fn check_ols_cr0_estimability(
+    x: MatRef<'_, f64>,
+    hat_diag: &[f64],
+    root_n_clusters: usize,
+    cluster_codes: impl ExactSizeIterator<Item = usize>,
+    column_index: usize,
+    used_qr_fallback: bool,
+) -> SoResult<Cr0Estimability> {
+    let codes: Vec<usize> = cluster_codes.collect();
+    let mut outcomes = check_design_cr0_estimability(
+        "OlsModel::estimate",
+        x,
+        hat_diag,
+        root_n_clusters,
+        &codes,
+        &[column_index],
+        used_qr_fallback,
+    )?;
+    Ok(outcomes.pop().unwrap_or(Cr0Estimability::Estimable))
 }
 
 /// Weighted Least Squares (WLS) estimator solving $\min_\beta \sum_i w_i (y_i - x_i^\top \beta)^2$

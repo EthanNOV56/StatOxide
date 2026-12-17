@@ -448,6 +448,65 @@ pub(crate) fn cross_fit_classifier(
     cross_fit_subset_classifier(x, y, None, folds, learner, clip, seed)
 }
 
+/// Strictly cross-fit a binary [`ClassifierFactory`] returning raw unclipped out-of-fold
+/// probabilities and rejecting any training fold with fewer than 2 treated or 2 control units
+/// (zero silent constant-probability fallback or silent clipping).
+pub(crate) fn cross_fit_classifier_strict(
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    folds: &[Vec<usize>],
+    learner: &dyn ClassifierFactory,
+    seed: u64,
+) -> SoResult<Vec<f64>> {
+    let n = x.nrows();
+    let fold_seeds = SoRng::seed(seed).split_streams(folds.len());
+
+    let fold_results: Vec<FoldPredResult> = folds
+        .iter()
+        .zip(fold_seeds.iter())
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .map(|(val_rows, fold_rng)| {
+            let mut is_val = vec![false; n];
+            for &idx in val_rows {
+                is_val[idx] = true;
+            }
+            let train_rows: Vec<usize> = (0..n).filter(|&i| !is_val[i]).collect();
+            let y_tr = subset_slice(y, &train_rows);
+            let n_pos = y_tr.iter().filter(|&&v| v >= 0.5).count();
+            let n_neg = y_tr.len().saturating_sub(n_pos);
+            if n_pos < 2 || n_neg < 2 {
+                return Err(SoError::InsufficientObservations {
+                    context: "cross-fitting classifier training fold (requires >= 2 treated and >= 2 control units)"
+                        .to_owned(),
+                    required: 2,
+                    actual: n_pos.min(n_neg),
+                });
+            }
+            let x_tr = subset_mat(x, &train_rows);
+            let fitted = learner.fit(x_tr.as_ref(), &y_tr, None, fold_rng.seed_value())?;
+            let x_val = subset_mat(x, val_rows);
+            let probs = fitted.predict_proba(x_val.as_ref())?;
+            if probs.len() != val_rows.len() {
+                return Err(SoError::DimensionMismatch {
+                    context: "cross-fitting classifier predict_proba".to_owned(),
+                    expected: val_rows.len(),
+                    actual: probs.len(),
+                });
+            }
+            Ok(val_rows.iter().copied().zip(probs).collect())
+        })
+        .collect();
+
+    let mut out = vec![0.0_f64; n];
+    for res in fold_results {
+        for (idx, val) in res? {
+            out[idx] = val;
+        }
+    }
+    Ok(out)
+}
+
 /// Internal OLS + robust/clustered sandwich inference result.
 pub(crate) struct OlsVcovOutput {
     pub(crate) coef: Vec<f64>,

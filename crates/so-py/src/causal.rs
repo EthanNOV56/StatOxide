@@ -769,7 +769,7 @@ fn parse_classifier_spec(obj: &Bound<'_, PyAny>) -> PyResult<Box<dyn ClassifierF
     ))
 }
 
-fn parse_regressor_opt(
+pub(crate) fn parse_regressor_opt(
     obj: Option<&Bound<'_, PyAny>>,
     default_kind: &str,
 ) -> PyResult<Box<dyn RegressorFactory>> {
@@ -779,7 +779,7 @@ fn parse_regressor_opt(
     }
 }
 
-fn parse_classifier_opt(
+pub(crate) fn parse_classifier_opt(
     obj: Option<&Bound<'_, PyAny>>,
     default_kind: &str,
 ) -> PyResult<Box<dyn ClassifierFactory>> {
@@ -904,7 +904,7 @@ fn e_value_scale_label(scale: EValueScale) -> &'static str {
     }
 }
 
-fn parse_plr_score(name: &str) -> PyResult<PlrScore> {
+pub(crate) fn parse_plr_score(name: &str) -> PyResult<PlrScore> {
     match name.to_ascii_lowercase().as_str() {
         "partialling_out" | "partialling-out" | "robinson" => Ok(PlrScore::PartiallingOut),
         "iv_type" | "iv-type" | "iv" => Ok(PlrScore::IvType),
@@ -914,7 +914,7 @@ fn parse_plr_score(name: &str) -> PyResult<PlrScore> {
     }
 }
 
-fn parse_irm_score(name: &str) -> PyResult<IrmScore> {
+pub(crate) fn parse_irm_score(name: &str) -> PyResult<IrmScore> {
     match name.to_ascii_lowercase().as_str() {
         "ate" => Ok(IrmScore::Ate),
         "atte" | "att" => Ok(IrmScore::Atte),

@@ -1,5 +1,6 @@
 //! Pointwise first-order normal inference ([`Inference`]) and audit trail ([`Explanation`]).
 
+use std::collections::HashSet;
 use std::f64::consts::{FRAC_1_SQRT_2, LN_2};
 
 use serde::{Deserialize, Serialize};
@@ -8,7 +9,7 @@ use so_linalg::dd_add_with_err;
 use so_special::{erfc, log_norm_sf, ndtri_exp, norm_isf};
 
 use crate::estimate::{EstimateInner, LeafInfo, LeafRecord};
-use crate::evidence::EvidenceReport;
+use crate::evidence::{CheckOutcome, EvidenceReport, UnverifiedAssumption, VerifiedCheck};
 use crate::reduce::{
     ClusterScratch, HacReductionMeta, reduce_se_inner, reduce_se_with_meta, validate_design_inner,
 };
@@ -288,6 +289,8 @@ pub(crate) struct FirstOrderEvidenceSnapshot {
     pub(crate) resolved_hac_max_lag: Option<usize>,
     pub(crate) has_upstream_pullback: bool,
     pub(crate) excluded_root_units: usize,
+    pub(crate) producer_verified_checks: Vec<VerifiedCheck>,
+    pub(crate) producer_unverified_assumptions: Vec<UnverifiedAssumption>,
 }
 
 /// Structured audit trail produced by [`crate::Estimate::explain`] without refitting or
@@ -872,6 +875,56 @@ pub(crate) fn run_explain(inner: &EstimateInner, req: &InferenceRequest) -> SoRe
         }
     }
 
+    let mut producer_verified_checks: Vec<VerifiedCheck> = Vec::new();
+    let mut producer_unverified_assumptions: Vec<UnverifiedAssumption> = Vec::new();
+    for leaf_rec in inner.leaves() {
+        for chk in leaf_rec.verified_checks() {
+            if let Some(existing) = producer_verified_checks
+                .iter_mut()
+                .find(|c| c.code == chk.code && c.detail == chk.detail)
+            {
+                let rank = |o: CheckOutcome| match o {
+                    CheckOutcome::Passed => 0_u8,
+                    CheckOutcome::Warning => 1_u8,
+                    CheckOutcome::Withheld => 2_u8,
+                };
+                if rank(chk.outcome) > rank(existing.outcome) {
+                    existing.outcome = chk.outcome;
+                }
+            } else {
+                producer_verified_checks.push(chk.clone());
+            }
+        }
+        for asm in leaf_rec.unverified_assumptions() {
+            if !producer_unverified_assumptions
+                .iter()
+                .any(|a| a.code == asm.code)
+            {
+                producer_unverified_assumptions.push(asm.clone());
+            }
+        }
+    }
+    if !producer_verified_checks.is_empty() && !producer_unverified_assumptions.is_empty() {
+        let check_codes: HashSet<&str> = producer_verified_checks
+            .iter()
+            .map(|c| c.code.as_str())
+            .collect();
+        for asm in &producer_unverified_assumptions {
+            if check_codes.contains(asm.code.as_str()) {
+                return Err(SoError::InvalidInput(format!(
+                    "Estimate::explain: disclosure code `{}` collides between verified_checks and unverified_assumptions across participating leaves",
+                    asm.code
+                )));
+            }
+        }
+    }
+    for chk in &producer_verified_checks {
+        checked_inputs.push(chk.detail.clone());
+    }
+    for asm in &producer_unverified_assumptions {
+        assumptions.push(asm.statement.clone());
+    }
+
     let mut diagnostics = evaluated.inference.diagnostics;
     for leaf in &leaves {
         if leaf.all_zero_contributions {
@@ -900,6 +953,8 @@ pub(crate) fn run_explain(inner: &EstimateInner, req: &InferenceRequest) -> SoRe
         resolved_hac_max_lag: evaluated.hac_meta.map(|m| m.resolved_max_lag),
         has_upstream_pullback: inner.leaves().iter().any(LeafRecord::is_upstream_pullback),
         excluded_root_units: n_root.saturating_sub(union_support_len),
+        producer_verified_checks,
+        producer_unverified_assumptions,
     };
 
     Ok(Explanation {

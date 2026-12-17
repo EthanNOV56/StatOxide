@@ -74,7 +74,7 @@ fn parse_logrank_weight(name: &str, rho: f64, gamma: f64) -> PyResult<LogRankWei
     }
 }
 
-fn parse_tie_method(name: &str) -> PyResult<TieMethod> {
+pub(crate) fn parse_tie_method(name: &str) -> PyResult<TieMethod> {
     match name.to_ascii_lowercase().as_str() {
         "efron" => Ok(TieMethod::Efron),
         "breslow" => Ok(TieMethod::Breslow),

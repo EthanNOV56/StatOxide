@@ -44,7 +44,7 @@ use crate::{
 // ============================================================================
 
 /// Extract optional FE group dimensions (allows `None` or empty sequence for 0-way FE).
-fn extract_fe_groups_opt(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Vec<usize>>> {
+pub(crate) fn extract_fe_groups_opt(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Vec<usize>>> {
     let Some(val) = obj else {
         return Ok(Vec::new());
     };

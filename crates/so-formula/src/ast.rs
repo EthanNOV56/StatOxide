@@ -12,7 +12,7 @@ use indexmap::IndexSet;
 use serde::{Deserialize, Serialize};
 use so_core::{MissingPolicy, SoError, SoResult, TableView};
 
-use crate::matrix::{DesignMatrix, materialize_formula};
+use crate::matrix::{DesignMatrix, materialize_formula, validate_formula_lossless_numeric_i64};
 use crate::parser::parse_formula;
 
 /// Binary arithmetic operator inside `I(...)` or transform arguments.
@@ -618,6 +618,26 @@ impl Formula {
         missing: MissingPolicy,
     ) -> SoResult<DesignMatrix> {
         materialize_formula(self, table, missing)
+    }
+
+    /// Verify that every [`so_core::ColumnView::I64`] column referenced numerically by `lhs`
+    /// or non-categorical main-part `terms` (including `.` wildcard expansion) lies within
+    /// the lossless IEEE-754 `f64` integer range `|v| <= 2^53`.
+    ///
+    /// Columns referenced solely via absorbed fixed effects (`| fe`) or explicit categorical
+    /// terms (`C(...)`) use exact integer labels and remain unrestricted across the full
+    /// 64-bit `i64` range.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if any numerically evaluated `i64` column contains a
+    /// value with `|v| > 2^53`, or propagates wildcard expansion errors.
+    pub fn validate_lossless_numeric_i64(
+        &self,
+        context: &str,
+        table: &TableView<'_>,
+    ) -> SoResult<()> {
+        validate_formula_lossless_numeric_i64(self, context, table)
     }
 }
 

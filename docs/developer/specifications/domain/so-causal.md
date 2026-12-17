@@ -53,7 +53,7 @@
 - `SoError::NonFiniteInput` — Any `NaN` or `Inf` in observations, covariates, scores, or scalar parameters.
 - `SoError::InsufficientObservations` — Too few observations per treatment/instrument/time/selection cell, too few distinct clusters for cluster-grouped cross-fitting, or caliper dropping nearly all units.
 - `SoError::SingularMatrix` — Vanishing orthogonal score Jacobian $\mathbb{E}[\psi_a] \approx 0$ (weak/zero first stage in PLIV/IIVM or zero residual treatment variance in PLR/LinearDml).
-- `SoError::UnsupportedOperation` — Requesting analytical pointwise CIs (`effect_interval`) on `DrLearner` with an arbitrary `DrFinalKind::NonParam` learner.
+- `SoError::UnsupportedOperation` — Requesting analytical pointwise CIs (`effect_interval`) on `DrLearner` with an arbitrary `DrFinalKind::NonParam` learner, or requesting composable linear `so-infer` `Estimate`s with `DmlConfig::n_rep != 1`.
 
 ---
 
@@ -64,6 +64,7 @@
 3. **Propensity clipping & overflow-free targeting:** Every propensity score is clipped symmetrically to $[\text{clip}, 1 - \text{clip}]$, and TMLE targeting optimizes the overflow-free softplus quasi-binomial log-likelihood via safeguarded Newton-Raphson.
 4. **Deterministic parallelism:** All Rayon-parallel refuters, cross-fitting folds, multiplier bootstrap replications, and PolicyTree root searches derive child PRNG streams via `SoRng::split_streams`, guaranteeing bit-identical outputs regardless of thread count.
 5. **Global PolicyTree optimality:** `PolicyTree::fit` guarantees globally optimal DR value over the threshold grid (`in_sample_value(depth d+1) >= in_sample_value(depth d) >= max(0, always_treat_value)`).
+6. **Composable `so-infer` DoubleML contract (`DmlPlr::{estimate, estimate_all}`, `DmlIrm::estimate`):** Emits signed unit contributions $c_i = -(n \hat{J})^{-1}\psi_i$ (`PartiallingOut`, asymmetric equilibrated-LU `IvType`, `Ate`, and `Atte` with exact $-\frac{D_i}{\hat{p}}\hat{\theta}_{\text{ATTE}}$ centering). When `rows` belongs to a clustered `Sample`, folds are automatically grouped by `rows.cluster_codes()` ($G_{\text{active}} \ge K$) and any explicit `DmlConfig::clusters` splitting a root cluster is rejected (`InvalidInput`), verified mechanically in $O(n)$ before attaching `EvidenceReport` checks (`dml_score_orthogonality_and_jacobian`, `dml_cluster_grouped_cross_fitting`, `dml_propensity_overlap`) and assumptions (`dml_conditional_unconfoundedness`, `dml_nuisance_convergence_rate`). Unclipped out-of-fold propensity violations (`[tau, 1-tau]` for `Ate`; `p_hat < tau` or `m_hat > 1-tau` for `Atte`) and insufficient per-fold treatment arms are rejected explicitly rather than silently clamped.
 
 Detailed derivations are documented in [causal-identification-dml-econml.md](../../algorithms/domain/causal-identification-dml-econml.md).
 

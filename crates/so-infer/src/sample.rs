@@ -773,6 +773,56 @@ impl Rows {
         })
     }
 
+    /// Map arbitrary-multiplicity unit identifiers (such as counting-process episode subject IDs)
+    /// to their unique local positions `0..self.len()` within this [`Rows`] selection without
+    /// exposing raw root unit identifiers.
+    ///
+    /// Unlike [`Sample::select`], duplicate IDs in `unit_ids` are permitted and map to the same
+    /// local index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if any identifier in `unit_ids` does not belong to this
+    /// [`Rows`] selection.
+    pub fn map_unit_ids_to_local(&self, unit_ids: &[i64]) -> SoResult<Vec<usize>> {
+        if unit_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(unit_ids.len());
+        match &self.order {
+            RowOrder::Identity => {
+                for (pos, &id) in unit_ids.iter().enumerate() {
+                    let Some(&root_idx) = self.sample.id_to_root.get(&id) else {
+                        return Err(SoError::InvalidInput(format!(
+                            "Rows::map_unit_ids_to_local: unknown unit id at index {pos}"
+                        )));
+                    };
+                    out.push(root_idx);
+                }
+            }
+            RowOrder::Mapped(indices) => {
+                let mut root_to_local = HashMap::with_capacity(indices.len());
+                for (local_pos, &root_idx) in indices.iter().enumerate() {
+                    root_to_local.insert(root_idx, local_pos);
+                }
+                for (pos, &id) in unit_ids.iter().enumerate() {
+                    let Some(&root_idx) = self.sample.id_to_root.get(&id) else {
+                        return Err(SoError::InvalidInput(format!(
+                            "Rows::map_unit_ids_to_local: unknown unit id at index {pos}"
+                        )));
+                    };
+                    let Some(&local_pos) = root_to_local.get(&root_idx) else {
+                        return Err(SoError::InvalidInput(format!(
+                            "Rows::map_unit_ids_to_local: unit id at index {pos} is not present in this Rows selection"
+                        )));
+                    };
+                    out.push(local_pos);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Verify that `unit_col` in `table` is an `i64` column matching this selection's exact
     /// length and local unit ordering.
     ///
@@ -1071,6 +1121,31 @@ mod tests {
             .unwrap();
         assert!(matches!(
             s_dup.rows().validate_regular_time_axis(),
+            Err(SoError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn map_unit_ids_to_local_handles_duplicates_subsets_and_unknowns() {
+        let sample = Sample::new(&[100, 200, 300, 400], None).unwrap();
+        // Full identity rows: arbitrary multiplicity permitted.
+        let mapped_full = sample
+            .rows()
+            .map_unit_ids_to_local(&[300, 100, 300, 400, 100])
+            .unwrap();
+        assert_eq!(mapped_full, vec![2, 0, 2, 3, 0]);
+        assert!(sample.rows().map_unit_ids_to_local(&[]).unwrap().is_empty());
+        assert!(matches!(
+            sample.rows().map_unit_ids_to_local(&[100, 999]),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        // Mapped subset rows: preserves local order and rejects root IDs outside selection.
+        let sub = sample.select(&[400, 200]).unwrap();
+        let mapped_sub = sub.map_unit_ids_to_local(&[200, 400, 200]).unwrap();
+        assert_eq!(mapped_sub, vec![1, 0, 1]);
+        assert!(matches!(
+            sub.map_unit_ids_to_local(&[200, 100]),
             Err(SoError::InvalidInput(_))
         ));
     }
