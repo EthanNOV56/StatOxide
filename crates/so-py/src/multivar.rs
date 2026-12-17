@@ -1672,7 +1672,21 @@ fn fit_gmm<'py>(
 // High-Dimensional Shrinkage Covariance & Graphical Lasso
 // ============================================================================
 
-/// Analytical Ledoit–Wolf (2004) optimal shrinkage covariance estimator.
+/// Analytical Ledoit–Wolf (2004) optimal shrinkage covariance estimator toward
+/// the scaled identity target $\mu I_p$ using the maximum-likelihood `1/n` sample
+/// covariance convention.
+///
+/// Returns a dict with keys:
+/// - `covariance` (`ndarray[float64, (p, p)]`): shrunk covariance
+///   $\hat{\Sigma} = (1 - \hat{\rho}) S + \hat{\rho} \mu I_p$.
+/// - `shrinkage` (`float`): optimal shrinkage intensity $\hat{\rho} \in [0, 1]$.
+/// - `target_scale` (`float`): isotropic target scale $\mu = \operatorname{tr}(S) / p$.
+///
+/// Degenerate isotropy convention: on $p = 1$, exact/numerical isotropy ($S = \mu I_p$),
+/// or all-constant inputs ($X_c \equiv 0$, $\mu = 0$), StatOxide canonically reports
+/// `shrinkage = 1.0` — the exact continuous limit $\lim_{d_n^2 \to 0^+} \hat{\rho} = 1.0$
+/// that keeps low-rank Woodbury diagonal shifts non-singular (`diag_shift = mu > 0`)
+/// — whereas `scikit-learn` reports `0.0` (both yield the identical matrix $\mu I_p$).
 #[pyfunction]
 #[pyo3(signature = (x,))]
 fn ledoit_wolf_cov<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
@@ -1684,7 +1698,24 @@ fn ledoit_wolf_cov<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Boun
     shrinkage_cov_to_dict(py, res)
 }
 
-/// Oracle Approximating Shrinkage (OAS) analytical shrinkage covariance estimator.
+/// Oracle Approximating Shrinkage (OAS — Chen, Wiesel, Eldar & Hero 2010, Eq. 23)
+/// analytical shrinkage covariance estimator toward $\mu I_p$ using the
+/// maximum-likelihood `1/n` sample covariance convention.
+///
+/// Implements the exact finite-$p$ Chen et al. (2010) Eq. (23) formula including the
+/// $(1 - 2/p)\operatorname{tr}(S^2)$ and $(n + 1 - 2/p)$ terms (note that
+/// `scikit-learn`'s `OAS` drops the $2/p$ terms).
+///
+/// Returns a dict with keys:
+/// - `covariance` (`ndarray[float64, (p, p)]`): shrunk covariance
+///   $\hat{\Sigma} = (1 - \hat{\rho}) S + \hat{\rho} \mu I_p$.
+/// - `shrinkage` (`float`): optimal shrinkage intensity $\hat{\rho} \in [0, 1]$.
+/// - `target_scale` (`float`): isotropic target scale $\mu = \operatorname{tr}(S) / p$.
+///
+/// Degenerate isotropy convention: on $p = 1$, exact/numerical isotropy ($S = \mu I_p$),
+/// or all-constant inputs, StatOxide canonically reports `shrinkage = 1.0` — the exact
+/// continuous limit $\lim_{d_n^2 \to 0^+} \hat{\rho}_{\text{OAS}} = 1.0$ (whereas
+/// `scikit-learn` reports `0.0`; both yield $\hat{\Sigma} = \mu I_p$).
 #[pyfunction]
 #[pyo3(signature = (x,))]
 fn oas_cov<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {

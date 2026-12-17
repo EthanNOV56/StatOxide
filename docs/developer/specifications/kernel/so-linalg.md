@@ -66,7 +66,7 @@ Enforced mechanically by [tools/policy.toml](../../../../tools/policy.toml):
 | Zero active observations before or after HDFE singleton pruning | `SoError::InsufficientObservations` |
 | Non-SPD pivot in dense/sparse/banded Cholesky, non-positive curvature in sparse CG, numerically singular LU pivot, singular Woodbury capacitance | `SoError::SingularMatrix` |
 | Non-convergent SVD/EVD, Schur-unstable Lyapunov ($\rho(A) \ge 1$), exceeded iteration budget in sparse CG or multi-way HDFE | `SoError::ConvergenceFailure` |
-| Intermediate overflow/non-finite solve output (e.g., overflowing $R_{11}^{-1}$), subnormal/overflowing HDFE group weight reciprocals, or sparse allocation failure | `SoError::NumericalInstability` |
+| Intermediate overflow/non-finite solve output (e.g., overflowing $R_{11}^{-1}$, SVD singular value, or symmetric EVD eigenvalue), subnormal/overflowing HDFE group weight reciprocals, or sparse allocation failure | `SoError::NumericalInstability` |
 
 ---
 
@@ -77,9 +77,10 @@ Enforced mechanically by [tools/policy.toml](../../../../tools/policy.toml):
 3. **Basic Pivoted vs. Minimum-Norm Rank-Deficient LS:**
    - `ColPivQrSolver::solve_ls` returns the **basic pivoted solution** (aliased dependent columns receive `0.0`, matching LINPACK `dqrdc2` and R `lm.fit`) while achieving the exact minimal residual $\|A x - b\|_2$. Its `xtx_pinv` returns the matching symmetric reflexive generalized inverse $\Pi \operatorname{diag}(R_{11}^{-1} R_{11}^{-\top}, 0) \Pi^\top$ without ever forming $X^\top X$.
    - `SvdSolver::solve_ls` returns the **minimum-$\ell_2$-norm** solution $V \Sigma^+ U^\top b$, and `SvdSolver::pinv` returns the exact Moore–Penrose pseudoinverse $A^+$.
-4. **Eigenvalue Ordering & Bitwise Symmetry:**
-   - `SymEigSolver` explicitly symmetrizes $\frac{1}{2}(A + A^\top)$ prior to factorization and exposes eigenvalues in **non-decreasing (ascending)** order $\lambda_0 \le \lambda_1 \le \dots \le \lambda_{n-1}$, matching LAPACK `dsyevd` and NumPy/SciPy `eigh`.
-   - `gram_xtx`, `gram_xtwx`, `ColPivQrSolver::xtx_pinv`, `SymEigSolver::nearest_psd`, `SymEigSolver::sqrt_psd`, and symmetric-input `solve_discrete_lyapunov` explicitly symmetrize off-diagonal entries so output matrices are bitwise symmetric.
+4. **Eigenvalue Ordering, Equilibration & Bitwise Symmetry:**
+   - `SymEigSolver` pre-equilibrates extreme-scale inputs ($\max_{i,j} |A_{ij}| \notin [10^{-100}, 10^{100}]$, including subnormals down to $2^{-1074}$ and large entries up to `f64::MAX`) by an exact power of two prior to forming $\frac{1}{2}(A/s + A^\top/s)$, unscales eigenvalues afterward, rejects true eigenvalue overflow with `SoError::NumericalInstability`, and exposes eigenvalues in **non-decreasing (ascending)** order $\lambda_0 \le \lambda_1 \le \dots \le \lambda_{n-1}$, matching LAPACK `dsyevd` and NumPy/SciPy `eigh`.
+   - `SymEigSolver::effective_rank` normalizes eigenvalues by an exact power of two and clamps non-zero matrices to $[1, n]$ (avoiding `sum_abs` overflow near `f64::MAX` and 1-ULP overshoot on $I_n$); `nearest_psd` and `sqrt_psd` equilibrate spectral reconstructions outside $[10^{-100}, 10^{100}]$ to prevent subnormal double quantization.
+   - `gram_xtx`, `gram_xtwx`, `ColPivQrSolver::xtx_pinv`, `SymEigSolver::nearest_psd`, `SymEigSolver::sqrt_psd`, and symmetric-input `solve_discrete_lyapunov` explicitly symmetrize off-diagonal entries with an overflow- and subnormal-safe midpoint so output matrices are bitwise symmetric.
 5. **Overflow-Free Determinants & Norms:**
    - `CholeskySolver::log_det` computes $2 \sum_i \ln L_{ii}$ without forming $\det(A)$.
    - `LuSolver::log_abs_det` returns `(sign, sum_i ln |U_ii|)` matching `numpy.linalg.slogdet`.
@@ -93,7 +94,7 @@ Enforced mechanically by [tools/policy.toml](../../../../tools/policy.toml):
    - Absorbed degrees of freedom are **exact** for 1-way ($K_0$) and 2-way ($K_0 + K_1 - C(0, 1)$ via bipartite Union–Find; Abowd–Creecy–Kramarz 2002), and use the standard pairwise Union–Find deduction $\sum_g K_g - \sum_{g=1}^{G-1} \max_{h < g} C(h, g)$ for $G \ge 3$ (matching `reghdfe`/`fixest`).
    - Detailed derivations and stability analyses live in [HDFE & Decompositions Algorithm Note](../../algorithms/kernel/hdfe-and-decompositions.md).
 
-8. **FLOP- & Outer-Rayon-Aware Parallelism Dispatch & SVD Equilibration:** Default factorization and GEMM entry points automatically dispatch `Par::Seq` when global parallelism is `Par::Seq`, when invoked inside an outer Rayon worker thread (`rayon::current_thread_index().is_some()`, preventing nested thread-pool contention), or when dimensions/work fall below multi-threading amortization thresholds (`min(m, n) < 128 || m*n*min(m, n) < 16_000_000` for factorizations; `min(m, n) < 64 || m*n*k < 32_000_000` for GEMM/triangular kernels, computed in `u128` to prevent overflow). Explicit `_with_par` constructors allow callers to override dispatch per call. `SvdSolver::factor_thin_with_par` automatically equilibrates extreme-scale inputs (`max_abs` outside `[1e-100, 1e100]`, including subnormals) by an exact power of two before calling the underlying bidiagonal SVD and rejects true singular-value overflow with `SoError::NumericalInstability`.
+8. **FLOP- & Outer-Rayon-Aware Parallelism Dispatch & Power-of-Two Spectral Equilibration:** Default factorization and GEMM entry points automatically dispatch `Par::Seq` when global parallelism is `Par::Seq`, when invoked inside an outer Rayon worker thread (`rayon::current_thread_index().is_some()`, preventing nested thread-pool contention), or when dimensions/work fall below multi-threading amortization thresholds (`min(m, n) < 128 || m*n*min(m, n) < 16_000_000` for factorizations; `min(m, n) < 64 || m*n*k < 32_000_000` for GEMM/triangular kernels, computed in `u128` to prevent overflow). Explicit `_with_par` constructors allow callers to override dispatch per call. Both `SvdSolver::factor_thin_with_par` and `SymEigSolver::factor_with_par` automatically equilibrate extreme-scale inputs (`max_abs` outside `[1e-100, 1e100]`, including subnormals) by an exact power of two before factorization and reject true spectral overflow with `SoError::NumericalInstability`.
 
 ---
 

@@ -31,6 +31,27 @@ pub enum KendallVariant {
     TauC,
 }
 
+/// Compute the normalized correlation ratio $c_{xy} / \sqrt{v_x v_y}$ clamped to `[-1, 1]`.
+///
+/// Short-circuits $v_x == v_y$ directly to `cxy / vx` (eliminating two-sided `sqrt`
+/// rounding so identical-variance collinear series return bit-exact `±1.0`), uses a
+/// single `(vx * vy).sqrt()` when the product is normal finite (halving worst-case
+/// denominator error to $\le 0.75$ ULP and preserving exact square roots), and falls
+/// back to `vx.sqrt() * vy.sqrt()` near IEEE-754 overflow/underflow boundaries.
+#[inline]
+fn corr_ratio(cxy: f64, vx: f64, vy: f64) -> f64 {
+    if vx == vy {
+        return (cxy / vx).clamp(-1.0, 1.0);
+    }
+    let prod = vx * vy;
+    let denom = if prod >= f64::MIN_POSITIVE && prod.is_finite() {
+        prod.sqrt()
+    } else {
+        vx.sqrt() * vy.sqrt()
+    };
+    (cxy / denom).clamp(-1.0, 1.0)
+}
+
 /// Full power-of-two equilibrated & Sterbenz-anchored Pearson correlation for extreme scales
 /// (`1e±300`, `2^±300`) or large-offset cancellation (`1e13 + eps`).
 #[cold]
@@ -79,7 +100,7 @@ fn pearson_r_raw_equilibrated(x: &[f64], y: &[f64]) -> SoResult<f64> {
             "correlation is undefined when an input slice is constant".to_owned(),
         ));
     }
-    Ok((cxy / (vx.sqrt() * vy.sqrt())).clamp(-1.0, 1.0))
+    Ok(corr_ratio(cxy, vx, vy))
 }
 
 /// Compute scale- and shift-invariant Pearson sample correlation on equal-length slices of length
@@ -186,7 +207,7 @@ fn pearson_r_core(x: &[f64], y: &[f64], check_finite: bool) -> SoResult<f64> {
             // Require >= 50% variance retention so shifted subtraction loses at most 1 bit.
             if vx > 0.5 * sxx && vy > 0.5 * syy {
                 let cxy = sxy - (sum_dx * sum_dy) / nf;
-                return Ok((cxy / (vx.sqrt() * vy.sqrt())).clamp(-1.0, 1.0));
+                return Ok(corr_ratio(cxy, vx, vy));
             }
         }
     }
@@ -276,6 +297,119 @@ pub fn pearson_corr(x: &[f64], y: &[f64]) -> SoResult<f64> {
     pearson_r_core(x, y, true)
 }
 
+/// Exact-mean Spearman rank correlation on validated equal-length 1-based average-tie
+/// rank vectors ($n \ge 2$).
+///
+/// Exploits the exact half-integer rank mean $\mu = (n + 1)/2$ (0-ULP deviations
+/// $d_{x,i} = r_{x,i} - \mu$, $d_{y,i} = r_{y,i} - \mu$), exact quarter-integer unrolled
+/// accumulation for $n \le 131{,}072$ (compensated [`NeumaierSum`] for larger $n$), and
+/// the cancellation-free Cauchy–Schwarz identities $1 - D_- / (2 S_{xx})$ and
+/// $-1 + D_+ / (2 S_{xx})$ when $S_{xx} == S_{yy}$ so strictly monotone inputs return
+/// bit-exact `±1.0` while near-monotone single-swap inputs retain full precision `< 1.0`.
+fn spearman_ranks_corr(rx: &[f64], ry: &[f64]) -> SoResult<f64> {
+    let n = rx.len();
+    debug_assert_eq!(n, ry.len());
+    let mu = 0.5 * ((n + 1) as f64);
+
+    let (sxx, syy, sxy, d_minus, d_plus) = if n <= 131_072 {
+        let mut sxx0 = 0.0_f64;
+        let mut sxx1 = 0.0_f64;
+        let mut syy0 = 0.0_f64;
+        let mut syy1 = 0.0_f64;
+        let mut sxy0 = 0.0_f64;
+        let mut sxy1 = 0.0_f64;
+        let mut dm0 = 0.0_f64;
+        let mut dm1 = 0.0_f64;
+        let mut dp0 = 0.0_f64;
+        let mut dp1 = 0.0_f64;
+
+        let (cx, rem_x) = rx.as_chunks::<4>();
+        let (cy, rem_y) = ry.as_chunks::<4>();
+        for (kx, ky) in cx.iter().zip(cy.iter()) {
+            let dx0 = kx[0] - mu;
+            let dy0 = ky[0] - mu;
+            let dx1 = kx[1] - mu;
+            let dy1 = ky[1] - mu;
+            let dx2 = kx[2] - mu;
+            let dy2 = ky[2] - mu;
+            let dx3 = kx[3] - mu;
+            let dy3 = ky[3] - mu;
+
+            let m0 = dx0 - dy0;
+            let m1 = dx1 - dy1;
+            let m2 = dx2 - dy2;
+            let m3 = dx3 - dy3;
+            let p0 = dx0 + dy0;
+            let p1 = dx1 + dy1;
+            let p2 = dx2 + dy2;
+            let p3 = dx3 + dy3;
+
+            sxx0 += dx0 * dx0 + dx2 * dx2;
+            sxx1 += dx1 * dx1 + dx3 * dx3;
+            syy0 += dy0 * dy0 + dy2 * dy2;
+            syy1 += dy1 * dy1 + dy3 * dy3;
+            sxy0 += dx0 * dy0 + dx2 * dy2;
+            sxy1 += dx1 * dy1 + dx3 * dy3;
+            dm0 += m0 * m0 + m2 * m2;
+            dm1 += m1 * m1 + m3 * m3;
+            dp0 += p0 * p0 + p2 * p2;
+            dp1 += p1 * p1 + p3 * p3;
+        }
+        for (&rxi, &ryi) in rem_x.iter().zip(rem_y.iter()) {
+            let dx = rxi - mu;
+            let dy = ryi - mu;
+            let m = dx - dy;
+            let p = dx + dy;
+            sxx0 += dx * dx;
+            syy0 += dy * dy;
+            sxy0 += dx * dy;
+            dm0 += m * m;
+            dp0 += p * p;
+        }
+        (sxx0 + sxx1, syy0 + syy1, sxy0 + sxy1, dm0 + dm1, dp0 + dp1)
+    } else {
+        let mut sxx = NeumaierSum::new();
+        let mut syy = NeumaierSum::new();
+        let mut sxy = NeumaierSum::new();
+        let mut dm = NeumaierSum::new();
+        let mut dp = NeumaierSum::new();
+        for (&rxi, &ryi) in rx.iter().zip(ry.iter()) {
+            let dx = rxi - mu;
+            let dy = ryi - mu;
+            let m = dx - dy;
+            let p = dx + dy;
+            sxx.add(dx * dx);
+            syy.add(dy * dy);
+            sxy.add(dx * dy);
+            dm.add(m * m);
+            dp.add(p * p);
+        }
+        (sxx.sum(), syy.sum(), sxy.sum(), dm.sum(), dp.sum())
+    };
+
+    if sxx <= 0.0 || syy <= 0.0 {
+        return Err(SoError::InvalidInput(
+            "correlation is undefined when an input slice is constant".to_owned(),
+        ));
+    }
+    if sxx == syy {
+        if d_minus == 0.0 {
+            return Ok(1.0);
+        }
+        if d_plus == 0.0 {
+            return Ok(-1.0);
+        }
+        if sxy > 0.5 * sxx {
+            return Ok((1.0 - d_minus / (2.0 * sxx)).clamp(-1.0, 1.0));
+        }
+        if sxy < -0.5 * sxx {
+            return Ok((-1.0 + d_plus / (2.0 * sxx)).clamp(-1.0, 1.0));
+        }
+        return Ok((sxy / sxx).clamp(-1.0, 1.0));
+    }
+    Ok(corr_ratio(sxy, sxx, syy))
+}
+
 /// Scalar Spearman rank correlation $\rho \in [-1, 1]$ using average-tie ranks, accepting
 /// $n \ge 2$ without [`HypothesisTest`] or confidence-interval overhead.
 ///
@@ -288,7 +422,7 @@ pub fn spearman_corr(x: &[f64], y: &[f64]) -> SoResult<f64> {
     validate_same_len_finite("spearman_corr", "x", x, "y", y, 2)?;
     let rx = rank_data(x, TieMethod::Average)?;
     let ry = rank_data(y, TieMethod::Average)?;
-    pearson_r_raw(&rx, &ry)
+    spearman_ranks_corr(&rx, &ry)
 }
 
 /// Pearson product-moment correlation test with exact Student-$t$ p-value and Fisher-$z$ 95% CI.
@@ -332,7 +466,7 @@ pub fn spearman_r(x: &[f64], y: &[f64], alt: Alternative) -> SoResult<Hypothesis
     validate_same_len_finite("spearman_r", "x", x, "y", y, 3)?;
     let rx = rank_data(x, TieMethod::Average)?;
     let ry = rank_data(y, TieMethod::Average)?;
-    let rho = pearson_r_raw(&rx, &ry)?;
+    let rho = spearman_ranks_corr(&rx, &ry)?;
     let df = (x.len() - 2) as f64;
     let p_value = correlation_t_p_value(rho, df, alt)?;
 
@@ -1234,5 +1368,149 @@ mod tests {
             pearson_r_raw(&[1e-300, 2e-300], &[2e300, 1e300]).unwrap(),
             -1.0
         );
+    }
+
+    #[test]
+    fn spearman_and_pearson_exact_monotone_unity_inference_and_near_monotone_precision() {
+        // 1. Exact Issue #11 reproducer (bit-exact 1.0, zero 2-ULP drift).
+        let x4 = [1.0, 2.0, 3.0, 4.0];
+        let y4 = [10.0, 20.0, 30.0, 40.0];
+        assert_eq!(spearman_corr(&x4, &y4).unwrap(), 1.0);
+        assert_eq!(pearson_corr(&x4, &y4).unwrap(), 1.0);
+
+        // 2. Downstream inference exactness at n = 3 (p_value == 0.0) and n = 4 (conf_int == None).
+        let x3 = [1.0, 2.0, 3.0];
+        let y3 = [10.0, 20.0, 30.0];
+        let y3_neg = [30.0, 20.0, 10.0];
+        let pr3 = pearson_r(&x3, &x3, Alternative::TwoSided).unwrap();
+        assert_eq!(pr3.statistic, 1.0);
+        assert_eq!(pr3.p_value, 0.0);
+        assert!(pr3.conf_int.is_none());
+
+        let sr3_pos = spearman_r(&x3, &y3, Alternative::TwoSided).unwrap();
+        assert_eq!(sr3_pos.statistic, 1.0);
+        assert_eq!(sr3_pos.p_value, 0.0);
+        assert_eq!(
+            spearman_r(&x3, &y3, Alternative::Greater).unwrap().p_value,
+            0.0
+        );
+        assert_eq!(
+            spearman_r(&x3, &y3, Alternative::Less).unwrap().p_value,
+            1.0
+        );
+
+        let sr3_neg = spearman_r(&x3, &y3_neg, Alternative::TwoSided).unwrap();
+        assert_eq!(sr3_neg.statistic, -1.0);
+        assert_eq!(sr3_neg.p_value, 0.0);
+
+        let pr4_same = pearson_r(&x4, &x4, Alternative::TwoSided).unwrap();
+        assert_eq!(pr4_same.statistic, 1.0);
+        assert_eq!(pr4_same.p_value, 0.0);
+        assert!(pr4_same.conf_int.is_none());
+
+        let pr4_scaled = pearson_r(&x4, &y4, Alternative::TwoSided).unwrap();
+        assert_eq!(pr4_scaled.statistic, 1.0);
+        assert_eq!(pr4_scaled.p_value, 0.0);
+        assert!(pr4_scaled.conf_int.is_none());
+
+        // Dyadic affine invariance y = ±2^k x + c in pearson_corr.
+        for &pow in &[-300_i32, 0, 300] {
+            let s = 2.0_f64.powi(pow);
+            let yp: Vec<f64> = x4.iter().map(|&v| v * s + 3.5 * s).collect();
+            let yn: Vec<f64> = x4.iter().map(|&v| -v * s + 3.5 * s).collect();
+            assert_eq!(pearson_corr(&x4, &yp).unwrap(), 1.0);
+            assert_eq!(pearson_corr(&x4, &yn).unwrap(), -1.0);
+        }
+
+        // 3. Strictly increasing & strictly decreasing transforms across
+        //    n in {2, 3, 4, 5, 7, 16, 101, 10_000} with shuffled permutations and ties.
+        let mut rng = SoRng::seed(2026);
+        for &n in &[2usize, 3, 4, 5, 7, 16, 101, 10_000] {
+            let mut x_untied: Vec<f64> = (0..n).map(|i| (i as f64) * 0.001 - 2.0).collect();
+            for i in (1..n).rev() {
+                let j = (rng.next_u64() as usize) % (i + 1);
+                x_untied.swap(i, j);
+            }
+            let y_inc: Vec<f64> = x_untied.iter().map(|&v| (0.01 * v).exp()).collect();
+            let y_dec: Vec<f64> = x_untied.iter().map(|&v| -v * v * v - v).collect();
+            assert_eq!(
+                spearman_corr(&x_untied, &y_inc).unwrap(),
+                1.0,
+                "untied inc n={n}"
+            );
+            assert_eq!(
+                spearman_corr(&x_untied, &y_dec).unwrap(),
+                -1.0,
+                "untied dec n={n}"
+            );
+            if n >= 3 {
+                let sr_i = spearman_r(&x_untied, &y_inc, Alternative::TwoSided).unwrap();
+                let sr_d = spearman_r(&x_untied, &y_dec, Alternative::TwoSided).unwrap();
+                assert_eq!(sr_i.statistic, 1.0);
+                assert_eq!(sr_i.p_value, 0.0);
+                assert_eq!(sr_d.statistic, -1.0);
+                assert_eq!(sr_d.p_value, 0.0);
+            }
+
+            // Tied version (bucketed into <= 5 levels when n >= 4, always >= 2 distinct values).
+            let mut x_tied: Vec<f64> = (0..n).map(|i| ((i % 5).min(n - 1)) as f64).collect();
+            for i in (1..n).rev() {
+                let j = (rng.next_u64() as usize) % (i + 1);
+                x_tied.swap(i, j);
+            }
+            let y_tied_inc: Vec<f64> = x_tied.iter().map(|&v| (0.25 * v).exp() + 10.0).collect();
+            let y_tied_dec: Vec<f64> = x_tied.iter().map(|&v| -v * v * v - v).collect();
+            assert_eq!(
+                spearman_corr(&x_tied, &y_tied_inc).unwrap(),
+                1.0,
+                "tied inc n={n}"
+            );
+            assert_eq!(
+                spearman_corr(&x_tied, &y_tied_dec).unwrap(),
+                -1.0,
+                "tied dec n={n}"
+            );
+        }
+
+        // 4. Negative test: single adjacent swap across n in {100, 1_000, 10_000, 480_000}
+        //    must stay strictly < 1.0 and match exact 1 - 12 / (n*(n^2 - 1)) to 0 ULP.
+        for &n in &[100usize, 1_000, 10_000, 480_000] {
+            let x_seq: Vec<f64> = (1..=n).map(|i| i as f64).collect();
+            let mut y_swap = x_seq.clone();
+            y_swap.swap(n - 2, n - 1);
+            let rho = spearman_corr(&x_seq, &y_swap).unwrap();
+            let denom = (n as u128) * ((n as u128) * (n as u128) - 1);
+            let expected = 1.0 - 12.0 / (denom as f64);
+            assert!(rho < 1.0, "n={n}: single swap falsely snapped to 1.0");
+            assert_eq!(
+                rho, expected,
+                "n={n}: single swap mismatch {rho:.17} vs {expected:.17}"
+            );
+
+            let mut y_rev_swap: Vec<f64> = x_seq.iter().rev().copied().collect();
+            y_rev_swap.swap(n - 2, n - 1);
+            let rho_neg = spearman_corr(&x_seq, &y_rev_swap).unwrap();
+            assert!(
+                rho_neg > -1.0,
+                "n={n}: reversed single swap snapped to -1.0"
+            );
+            assert_eq!(rho_neg, -expected, "n={n}: reversed single swap mismatch");
+        }
+
+        // 5. Negative test: weakly monotone tie-merging returns exact sqrt(3)/2 < 1.0.
+        let r_weak = spearman_corr(&[1.0, 2.0, 3.0], &[10.0, 10.0, 20.0]).unwrap();
+        let exact_weak = 3.0_f64.sqrt() / 2.0;
+        assert!(r_weak < 1.0);
+        assert!((r_weak - exact_weak).abs() <= 1e-15, "r_weak={r_weak:.17}");
+
+        // 6. Negative test: constant tied inputs return InvalidInput.
+        assert!(matches!(
+            spearman_corr(&[5.0; 6], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            spearman_r(&[1.0, 2.0, 3.0, 4.0], &[0.1; 4], Alternative::TwoSided),
+            Err(SoError::InvalidInput(_))
+        ));
     }
 }

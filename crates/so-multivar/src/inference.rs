@@ -1777,20 +1777,35 @@ impl GaussianMixture {
 // 6. Ledoit–Wolf, OAS & Graphical Lasso (High-Dimensional Cov & Precision)
 // ============================================================================
 
-/// Result of an analytical shrinkage covariance estimator ([`ledoit_wolf_cov`] or [`oas_cov`]).
+/// Result of an analytical shrinkage covariance estimator ([`ledoit_wolf_cov`],
+/// [`ledoit_wolf_cov_pairwise_nan`], or [`oas_cov`]).
 ///
 /// # Degenerate Isotropy Convention
 ///
-/// When $p = 1$, all columns are constant, or the sample covariance is already exactly
-/// isotropic ($S = \mu I_p$, so $\delta^2 = 0$), every shrinkage intensity $\rho \in [0, 1]$
-/// produces the identical estimate $\hat{\Sigma} = \mu I_p$. StatOxide canonically reports
-/// `shrinkage = 1.0` in this regime (whereas `scikit-learn`'s `LedoitWolf` reports `0.0`).
+/// When $p = 1$, all columns are constant ($X_c \equiv 0$, $\mu = 0$), or the sample
+/// covariance is already isotropic ($S = \mu I_p$, so $d_n^2 = 0$), every shrinkage
+/// intensity $\rho \in [0, 1]$ produces the identical matrix $\hat{\Sigma} = \mu I_p$.
+/// StatOxide canonically reports `shrinkage = 1.0` across all four shrinkage estimators
+/// (including [`ledoit_wolf_cov_low_rank`]):
+///
+/// - **Continuity:** For any non-constant isotropic sample ($p \ge 2, \mu > 0$),
+///   $\bar{b}_n^2 \ge \frac{p - 1}{n}\mu^2 > 0$ while $d_n^2 \to 0^+$, so both the
+///   Ledoit–Wolf and OAS formulas satisfy the exact continuous limit
+///   $\lim_{d_n^2 \to 0^+} \hat{\rho} = 1.0$.
+/// - **Woodbury safety:** For [`LowRankLedoitWolfResult`], `shrinkage = 1.0` guarantees
+///   `diag_shift = mu > 0` and `factor = 0` on isotropic SPD matrices instead of a
+///   singular `diag_shift = 0.0`.
+///
+/// Note that `scikit-learn`'s `LedoitWolf` reports `0.0` in this degenerate case (jumping
+/// discontinuously from `1.0` to `0.0` at $d_n^2 = 0$); both implementations return the
+/// same covariance matrix $\hat{\Sigma} = \mu I_p$.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShrinkageCovResult {
     /// Shrunk covariance estimate $\hat{\Sigma} = (1 - \hat{\rho}) S + \hat{\rho} \mu I_p$.
     #[serde(with = "serde_mat")]
     pub covariance: Mat<f64>,
-    /// Optimal shrinkage intensity $\hat{\rho} \in [0, 1]$.
+    /// Optimal shrinkage intensity $\hat{\rho} \in [0, 1]$ (canonically `1.0` when $p = 1$,
+    /// all columns are constant, or $S = \mu I_p$ within numerical isotropy tolerance).
     pub shrinkage: f64,
     /// Isotropic target scale $\mu = \operatorname{tr}(S) / p$.
     pub target_scale: f64,
@@ -1932,9 +1947,11 @@ fn center_and_equilibrate(x: MatRef<'_, f64>) -> Option<(Mat<f64>, f64, f64)> {
 /// anisotropy norm so shrinkage intensity is scale-invariant and covariance estimates are
 /// scale-equivariant across $c \in [10^{-100}, 10^{+100}]$.
 ///
-/// Matches `scikit-learn`'s `ledoit_wolf` to machine precision on non-isotropic data; on
-/// $p = 1$ or exact isotropy ($S = \mu I_p$), StatOxide canonically reports `shrinkage = 1.0`
-/// (whereas `scikit-learn` reports `0.0`; both return $\hat{\Sigma} = \mu I_p$).
+/// Matches `scikit-learn`'s `ledoit_wolf` to machine precision on non-isotropic data.
+/// On $p = 1$, exact/numerical isotropy ($S = \mu I_p$), or all-constant inputs
+/// ($X_c \equiv 0, \mu = 0$), StatOxide canonically reports `shrinkage = 1.0` — the exact
+/// continuous limit $\lim_{d_n^2 \to 0^+} \hat{\rho} = 1.0$ (whereas `scikit-learn` jumps
+/// discontinuously to `0.0`; both return the identical matrix $\hat{\Sigma} = \mu I_p$).
 ///
 /// # Errors
 ///
@@ -2026,14 +2043,29 @@ pub fn ledoit_wolf_cov(x: MatRef<'_, f64>) -> SoResult<ShrinkageCovResult> {
 /// Reconstructing the dense matrix $\hat{\Sigma}$ is unnecessary for portfolio / ridge /
 /// Woodbury solves that consume the low-rank factor directly; whenever formed,
 /// `diag_shift * I_N + factor^T * factor` matches [`ledoit_wolf_cov`] to machine precision.
+///
+/// # Degenerate Isotropy & Woodbury Invariant
+///
+/// When $N = 1$, all columns are constant ($X_c \equiv 0$, $\mu = 0$), or $S = \mu I_N$
+/// within numerical isotropy tolerance, StatOxide canonically reports `shrinkage = 1.0`
+/// (matching the continuous limit $\lim_{d_n^2 \to 0^+} \hat{\rho} = 1.0$, whereas
+/// `scikit-learn` reports `0.0`). On non-constant isotropic data ($\mu > 0$), this
+/// guarantees `diag_shift = mu > 0` and `factor = 0`, keeping downstream
+/// Sherman–Morrison–Woodbury inversions
+/// $\hat{\Sigma}^{-1} = d^{-1} I_N - d^{-2} F^\top (I_T + d^{-1} F F^\top)^{-1} F$
+/// well-conditioned ($\kappa = 1$) rather than dividing by `diag_shift = 0.0`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LowRankLedoitWolfResult {
-    /// Scaled centered factor $\sqrt{(1 - \hat{\rho}) / T} \, X_c \in \mathbb{R}^{T \times N}$.
+    /// Scaled centered factor $\sqrt{(1 - \hat{\rho}) / T} \, X_c \in \mathbb{R}^{T \times N}$
+    /// (identically zero when `shrinkage == 1.0`, including isotropic and $N = 1$ inputs).
     #[serde(with = "serde_mat")]
     pub factor: Mat<f64>,
-    /// Isotropic diagonal shift $\hat{\rho} \, \mu$.
+    /// Isotropic diagonal shift $\hat{\rho} \, \mu$ (equals $\mu > 0$ on isotropic SPD
+    /// covariance so Woodbury solvers never invert `diag_shift == 0.0`, and `0.0` on
+    /// all-constant zero-variance inputs).
     pub diag_shift: f64,
-    /// Optimal shrinkage intensity $\hat{\rho} \in [0, 1]$.
+    /// Optimal shrinkage intensity $\hat{\rho} \in [0, 1]$ (canonically `1.0` when $N = 1$,
+    /// all columns are constant, or $S = \mu I_N$ within numerical isotropy tolerance).
     pub shrinkage: f64,
     /// Isotropic target scale $\mu = \operatorname{tr}(S) / N$.
     pub target_scale: f64,
@@ -2062,6 +2094,11 @@ fn unscale_cov_entry(v: f64, scale: f64, px: f64) -> f64 {
 /// Uses exact power-of-two equilibration on centered data for scale equivariance across
 /// $c \in [10^{-100}, 10^{+100}]$, and falls back to the direct $O(N^2)$ anisotropy sum only
 /// in the small-$N$ near-isotropic regime ($N \le T - 1$ and $\tilde{\delta}^2 \le 10^{-12}\tilde{\mu}^2$).
+///
+/// On $N = 1$, exact/numerical isotropy ($S = \mu I_N$), or all-constant inputs, canonically
+/// reports `shrinkage = 1.0` (continuous limit $\lim_{d_n^2 \to 0^+} \hat{\rho} = 1.0$, vs.
+/// `scikit-learn`'s `0.0`), guaranteeing `diag_shift = target_scale` and `factor = 0` so
+/// downstream Woodbury solvers stay non-singular on isotropic SPD matrices.
 ///
 /// # Errors
 ///
@@ -2176,6 +2213,12 @@ pub fn ledoit_wolf_cov_low_rank(x: MatRef<'_, f64>) -> SoResult<LowRankLedoitWol
 ///
 /// whenever $\lambda_{\min}(S) < 0$ so that $\hat{\Sigma} = (1 - \hat{\rho}) S + \hat{\rho} \mu I_N$
 /// is guaranteed positive-semidefinite and algebraically consistent with `shrinkage` and `target_scale`.
+///
+/// On $N = 1$, exact/numerical isotropy ($S = \mu I_N$), or all-constant columns (after
+/// verifying every pairwise overlap $|\mathcal{O}_{ij}| \ge \texttt{min\_periods}$),
+/// canonically reports `shrinkage = 1.0` (matching the continuous limit
+/// $\lim_{d_n^2 \to 0^+} \hat{\rho} = 1.0$ across all shrinkage estimators, vs.
+/// `scikit-learn`'s `0.0`).
 ///
 /// # Errors
 ///
@@ -2683,8 +2726,10 @@ pub fn ewma_cov(x: MatRef<'_, f64>, half_life: f64, diag_shrinkage: f64) -> SoRe
 /// equilibration and a cancellation-free anisotropy norm for scale equivariance across
 /// $c \in [10^{-100}, 10^{+100}]$.
 ///
-/// On $p = 1$ or exact isotropy ($S = \mu I_p$), StatOxide canonically reports
-/// `shrinkage = 1.0` (with $\hat{\Sigma} = \mu I_p$).
+/// On $p = 1$, exact/numerical isotropy ($S = \mu I_p$), or all-constant inputs, StatOxide
+/// canonically reports `shrinkage = 1.0` — the exact continuous limit
+/// $\lim_{d_n^2 \to 0^+} \hat{\rho}_{\text{OAS}} = 1.0$ (with $\hat{\Sigma} = \mu I_p$;
+/// note `scikit-learn` reports `0.0` at exact isotropy).
 ///
 /// # Errors
 ///

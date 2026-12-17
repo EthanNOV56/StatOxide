@@ -1323,14 +1323,20 @@ impl SymEigSolver {
     /// outer-Rayon-aware parallelism dispatch.
     ///
     /// Input is explicitly symmetrized as $\frac{1}{2}(A + A^\top)$ before factorization
-    /// to eliminate floating-point asymmetry. Eigenvalues are returned in non-decreasing
-    /// order ($\lambda_0 \le \dots \le \lambda_{n-1}$).
+    /// to eliminate floating-point asymmetry. Matrices whose maximum entry magnitude lies
+    /// outside $[10^{-100}, 10^{100}]$ (including IEEE-754 subnormals down to $2^{-1074}$
+    /// and large matrices up to `f64::MAX`) are automatically pre-equilibrated by an exact
+    /// power of two prior to symmetrization and unscaled after factorization, avoiding
+    /// intermediate overflow/underflow without introducing mantissa rounding. Eigenvalues
+    /// are returned in non-decreasing order ($\lambda_0 \le \dots \le \lambda_{n-1}$).
     ///
     /// # Errors
     ///
     /// Returns [`SoError::InvalidInput`] if `a` is empty, [`SoError::DimensionMismatch`]
     /// if `a` is not square, [`SoError::NonFiniteInput`] if any entry is non-finite,
-    /// or [`SoError::ConvergenceFailure`] if the tridiagonal EVD fails to converge.
+    /// [`SoError::NumericalInstability`] if a rescaled eigenvalue overflows the finite
+    /// `f64` range, or [`SoError::ConvergenceFailure`] if the tridiagonal EVD fails to
+    /// converge.
     pub fn factor(a: MatRef<'_, f64>) -> SoResult<Self> {
         Self::factor_with_par(a, auto_factor_par(a.nrows(), a.ncols()))
     }
@@ -1338,17 +1344,44 @@ impl SymEigSolver {
     /// Compute the symmetric eigendecomposition of `a` using an explicit parallelism
     /// policy `par`.
     ///
+    /// Automatically pre-equilibrates extreme-scale matrices ($\max_{i,j} |A_{ij}| \notin
+    /// [10^{-100}, 10^{100}]$, including subnormals) by an exact power of two prior to
+    /// symmetrization and unscales eigenvalues afterward.
+    ///
     /// # Errors
     ///
     /// Returns [`SoError::InvalidInput`] if `a` is empty, [`SoError::DimensionMismatch`]
     /// if `a` is not square, [`SoError::NonFiniteInput`] if any entry is non-finite,
-    /// or [`SoError::ConvergenceFailure`] if the tridiagonal EVD fails to converge.
+    /// [`SoError::NumericalInstability`] if a rescaled eigenvalue overflows the finite
+    /// `f64` range, or [`SoError::ConvergenceFailure`] if the tridiagonal EVD fails to
+    /// converge.
     pub fn factor_with_par(a: MatRef<'_, f64>, par: Par) -> SoResult<Self> {
         validate_square_mat("SymEigSolver::factor", a)?;
         validate_finite_mat("a", a)?;
 
         let n = a.nrows();
-        let sym = Mat::from_fn(n, n, |i, j| 0.5 * (a[(i, j)] + a[(j, i)]));
+        let mut max_abs = 0.0_f64;
+        for j in 0..n {
+            for i in 0..n {
+                let v = a[(i, j)].abs();
+                if v > max_abs {
+                    max_abs = v;
+                }
+            }
+        }
+        let scale = if max_abs > 0.0 && !(1e-100..=1e100).contains(&max_abs) {
+            exact_pow2_scale(max_abs)
+        } else {
+            1.0
+        };
+
+        let sym = if scale == 1.0 {
+            Mat::from_fn(n, n, |i, j| 0.5 * (a[(i, j)] + a[(j, i)]))
+        } else {
+            Mat::from_fn(n, n, |i, j| {
+                0.5 * ((a[(i, j)] / scale) + (a[(j, i)] / scale))
+            })
+        };
         let mut eigenvectors = Mat::<f64>::zeros(n, n);
         let mut s_diag = Diag::<f64>::zeros(n);
         let mut mem = MemBuffer::new(self_adjoint_evd_scratch::<f64>(
@@ -1371,7 +1404,16 @@ impl SymEigSolver {
             detail: "symmetric eigendecomposition failed to converge".to_owned(),
         })?;
 
-        let eigenvalues: Vec<f64> = s_diag.column_vector().iter().copied().collect();
+        let mut eigenvalues = Vec::with_capacity(n);
+        for &ev in s_diag.column_vector().iter() {
+            let scaled = ev * scale;
+            if !scaled.is_finite() {
+                return Err(SoError::NumericalInstability(
+                    "symmetric EVD eigenvalue overflows f64 range".to_owned(),
+                ));
+            }
+            eigenvalues.push(scaled);
+        }
         Ok(Self {
             eigenvalues,
             eigenvectors,
@@ -1398,10 +1440,20 @@ impl SymEigSolver {
 
     fn reconstruct_from_diag(&self, diag: &[f64]) -> Mat<f64> {
         let n = self.eigenvalues.len();
+        let max_d = diag.iter().fold(0.0_f64, |acc, &d| acc.max(d.abs()));
+        if max_d == 0.0 {
+            return Mat::<f64>::zeros(n, n);
+        }
+        let scale = if !(1e-100..=1e100).contains(&max_d) {
+            exact_pow2_scale(max_d)
+        } else {
+            1.0
+        };
         let mut scaled = Mat::<f64>::zeros(n, n);
         for (j, &dj) in diag.iter().enumerate() {
+            let d_eq = if scale == 1.0 { dj } else { dj / scale };
             for i in 0..n {
-                scaled[(i, j)] = self.eigenvectors[(i, j)] * dj;
+                scaled[(i, j)] = self.eigenvectors[(i, j)] * d_eq;
             }
         }
         let mut out = Mat::<f64>::zeros(n, n);
@@ -1415,6 +1467,13 @@ impl SymEigSolver {
             par,
         );
         symmetrize_in_place(&mut out);
+        if scale != 1.0 {
+            for j in 0..n {
+                for i in 0..n {
+                    out[(i, j)] = (out[(i, j)] * scale).clamp(-max_d, max_d);
+                }
+            }
+        }
         out
     }
 
@@ -1439,21 +1498,34 @@ impl SymEigSolver {
     /// $\operatorname{erank}(A) = \exp\!\left(-\sum_i p_i \ln p_i\right)$ where
     /// $p_i = |\lambda_i| / \sum_j |\lambda_j|$.
     ///
-    /// Returns `0.0` for the zero matrix and a value in $[1, n]$ otherwise.
+    /// Normalizes eigenvalues by an exact power of two before summing so effective rank
+    /// is overflow-free up to `f64::MAX`, underflow-free down to subnormals, and strictly
+    /// bounded in $[1, n]$ for every non-zero matrix (returning `0.0` for the zero matrix).
     #[must_use]
     pub fn effective_rank(&self) -> f64 {
-        let sum_abs: f64 = self.eigenvalues.iter().map(|&ev| ev.abs()).sum();
-        if sum_abs <= 0.0 || !sum_abs.is_finite() {
+        let max_abs = self
+            .eigenvalues
+            .iter()
+            .fold(0.0_f64, |acc, &ev| acc.max(ev.abs()));
+        if max_abs <= 0.0 || !max_abs.is_finite() {
+            return 0.0;
+        }
+        let scale = exact_pow2_scale(max_abs);
+        let mut sum_w = 0.0_f64;
+        for &ev in &self.eigenvalues {
+            sum_w += ev.abs() / scale;
+        }
+        if sum_w <= 0.0 || !sum_w.is_finite() {
             return 0.0;
         }
         let mut entropy = 0.0_f64;
         for &ev in &self.eigenvalues {
-            let p = ev.abs() / sum_abs;
+            let p = (ev.abs() / scale) / sum_w;
             if p > 0.0 {
                 entropy -= p * p.ln();
             }
         }
-        entropy.exp()
+        entropy.exp().clamp(1.0, self.eigenvalues.len() as f64)
     }
 
     /// Symmetric positive-semidefinite matrix square root
@@ -2006,6 +2078,245 @@ mod tests {
         let eye = Mat::<f64>::identity(4, 4);
         let eig_eye = SymEigSolver::factor(eye.as_ref()).unwrap();
         assert!((eig_eye.effective_rank() - 4.0).abs() < 1e-13);
+    }
+
+    #[test]
+    fn sym_eig_equilibrates_extreme_scales_effective_rank_and_psd_reconstructions() {
+        let min_sub = f64::from_bits(1); // 2^-1074 ≈ 5e-324
+
+        // 1. Exact Issue #10 reproducer & off-diagonal symmetric [[0, c], [c, 0]] across
+        // [5e-324, 1.2e308] (catches pre-EVD a+b overflow at 1.2e308 and subnormal flush at 5e-324).
+        for &c in &[min_sub, 1e-320_f64, 1e-160, 1.0, 1e160, 1.2e308] {
+            let m = Mat::from_fn(2, 2, |i, j| if i == j { 0.0 } else { c });
+            let eig = SymEigSolver::factor(m.as_ref()).unwrap();
+            let evals = eig.eigenvalues();
+            if c == min_sub {
+                assert!((evals[0] + c).abs() <= min_sub);
+                assert!((evals[1] - c).abs() <= min_sub);
+            } else {
+                assert!(
+                    ((evals[0] + c) / c).abs() <= 1e-13,
+                    "c={c:e}, evals={evals:?}"
+                );
+                assert!(
+                    ((evals[1] - c) / c).abs() <= 1e-13,
+                    "c={c:e}, evals={evals:?}"
+                );
+            }
+            let u = eig.eigenvectors();
+            let utu = u.transpose() * u;
+            let eye2 = Mat::<f64>::identity(2, 2);
+            assert!(
+                frobenius_norm((&utu - &eye2).as_ref()) <= 1e-13,
+                "c={c:e}, orthonormality failed"
+            );
+            assert!(
+                (eig.effective_rank() - 2.0).abs() <= 1e-13 && eig.effective_rank() <= 2.0,
+                "c={c:e}, erank={}",
+                eig.effective_rank()
+            );
+        }
+
+        // Direct extreme-scale diagonal & correlated 3x3 orthogonal similarity Q * diag(L) * Q^T.
+        let s3 = 3.0_f64.sqrt();
+        let s2 = 2.0_f64.sqrt();
+        let s6 = 6.0_f64.sqrt();
+        let q = mat_from_row_major(
+            &[
+                1.0 / s3,
+                1.0 / s2,
+                1.0 / s6, //
+                1.0 / s3,
+                -1.0 / s2,
+                1.0 / s6, //
+                1.0 / s3,
+                0.0,
+                -2.0 / s6,
+            ],
+            3,
+            3,
+        )
+        .unwrap();
+        let base_eigs = [-1.5_f64, 2.0, 5.0];
+        let base_a = Mat::from_fn(3, 3, |i, j| {
+            (0..3).map(|k| q[(i, k)] * base_eigs[k] * q[(j, k)]).sum()
+        });
+        let eig_base = SymEigSolver::factor(base_a.as_ref()).unwrap();
+        let erank_base = eig_base.effective_rank();
+
+        // Dyadic scaling 2^k in [2^-1020, 2^1020]: 0-ULP on effective_rank(), <= 2 ULP on eigenvalues.
+        for &pow in &[-1020_i32, -500, -100, 100, 500, 1020] {
+            let c = 2.0_f64.powi(pow);
+            let scaled = Mat::from_fn(3, 3, |i, j| base_a[(i, j)] * c);
+            let eig_s = SymEigSolver::factor(scaled.as_ref()).unwrap();
+            assert_eq!(
+                eig_s.effective_rank().to_bits(),
+                erank_base.to_bits(),
+                "dyadic 2^{pow} erank drift"
+            );
+            for k in 0..3 {
+                let expected = eig_base.eigenvalues()[k] * c;
+                let rel = (eig_s.eigenvalues()[k] - expected).abs() / expected.abs();
+                assert!(rel <= 1e-15, "dyadic 2^{pow}, k={k}, rel={rel:e}");
+            }
+        }
+
+        // Decimal scaling across [1e-310, 1e307]: eigenvalues, erank, nearest_psd, and sqrt_psd.
+        for &c in &[1e-310_f64, 1e-200, 1e-160, 1e160, 1e200, 1e307] {
+            let scaled = Mat::from_fn(3, 3, |i, j| base_a[(i, j)] * c);
+            let eig_s = SymEigSolver::factor(scaled.as_ref()).unwrap();
+            assert!(
+                (eig_s.effective_rank() - erank_base).abs() <= 1e-13,
+                "decimal c={c:e} erank mismatch"
+            );
+            for k in 0..3 {
+                let expected = base_eigs[k] * c;
+                let rel = (eig_s.eigenvalues()[k] - expected).abs() / expected.abs();
+                assert!(rel <= 1e-13, "decimal c={c:e}, k={k}, rel={rel:e}");
+            }
+            let u = eig_s.eigenvectors();
+            let eye3 = Mat::<f64>::identity(3, 3);
+            assert!(frobenius_norm((&(u.transpose() * u) - &eye3).as_ref()) <= 1e-13);
+
+            // Equilibrated nearest_psd & sqrt_psd reconstruction accuracy at extreme scales.
+            let psd = eig_s.nearest_psd(0.0);
+            let eig_psd = SymEigSolver::factor(psd.as_ref()).unwrap();
+            assert!(eig_psd.eigenvalues()[0] >= -1e-13 * c);
+            assert!(((eig_psd.eigenvalues()[1] - 2.0 * c) / (2.0 * c)).abs() <= 1e-13);
+            assert!(((eig_psd.eigenvalues()[2] - 5.0 * c) / (5.0 * c)).abs() <= 1e-13);
+
+            let root = eig_s.sqrt_psd();
+            let eig_root = SymEigSolver::factor(root.as_ref()).unwrap();
+            assert!(eig_root.eigenvalues()[0] >= -1e-13 * c.sqrt());
+            assert!(
+                ((eig_root.eigenvalues()[1] - (2.0 * c).sqrt()) / (2.0 * c).sqrt()).abs() <= 1e-13
+            );
+            assert!(
+                ((eig_root.eigenvalues()[2] - (5.0 * c).sqrt()) / (5.0 * c).sqrt()).abs() <= 1e-13
+            );
+        }
+
+        // Subnormal nearest_psd & sqrt_psd (no double-quantization trace inflation at 2^-1074).
+        let six_sub = 6.0 * min_sub;
+        let sub_rot = Mat::from_fn(2, 2, |i, j| if i == j { 0.0 } else { six_sub });
+        let eig_sub = SymEigSolver::factor(sub_rot.as_ref()).unwrap();
+        let psd_sub = eig_sub.nearest_psd(0.0);
+        // True nearest_psd of [[0, 6u], [6u, 0]] is [[3u, 3u], [3u, 3u]] with trace 6u.
+        for i in 0..2 {
+            for j in 0..2 {
+                assert!(
+                    (psd_sub[(i, j)] - 3.0 * min_sub).abs() <= min_sub,
+                    "subnormal nearest_psd[({i},{j})]={:e}",
+                    psd_sub[(i, j)]
+                );
+            }
+        }
+        // Single-ULP subnormal [[0, u], [u, 0]]: trace of nearest_psd must not inflate to 2u.
+        let one_sub_rot = Mat::from_fn(2, 2, |i, j| if i == j { 0.0 } else { min_sub });
+        let eig_one_sub = SymEigSolver::factor(one_sub_rot.as_ref()).unwrap();
+        let psd_one_sub = eig_one_sub.nearest_psd(0.0);
+        for i in 0..2 {
+            for j in 0..2 {
+                assert!((psd_one_sub[(i, j)] - 0.5 * min_sub).abs() <= min_sub);
+            }
+        }
+        let sqrt_one_sub = eig_one_sub.sqrt_psd();
+        let expected_sqrt_entry = 0.5 * min_sub.sqrt(); // exact normal ~ 1.111e-162
+        for i in 0..2 {
+            for j in 0..2 {
+                assert!(
+                    ((sqrt_one_sub[(i, j)] - expected_sqrt_entry) / expected_sqrt_entry).abs()
+                        <= 1e-13
+                );
+            }
+        }
+
+        // All-negative nearest_psd short-circuits cleanly to exact zeros.
+        let neg = Mat::from_fn(2, 2, |i, j| if i == j { -2.0 } else { 0.0 });
+        let psd_zero = SymEigSolver::factor(neg.as_ref()).unwrap().nearest_psd(0.0);
+        assert_eq!(frobenius_norm(psd_zero.as_ref()), 0.0);
+
+        // Zero matrix exact contract.
+        let zeros = Mat::<f64>::zeros(3, 3);
+        let eig_zero = SymEigSolver::factor(zeros.as_ref()).unwrap();
+        assert_eq!(eig_zero.eigenvalues(), &[0.0, 0.0, 0.0]);
+        assert_eq!(eig_zero.effective_rank(), 0.0);
+
+        // effective_rank(I_n) <= n strictly for n = 1..=64 and erank(diag(1e308, 1e308, 1e308)) == 3.0.
+        for n in 1..=64 {
+            let eye = Mat::<f64>::identity(n, n);
+            let er = SymEigSolver::factor(eye.as_ref()).unwrap().effective_rank();
+            assert!(er <= n as f64, "n={n}, erank={er:.17} exceeded n");
+            assert!(
+                (er - n as f64).abs() <= 1e-13 * (n as f64),
+                "n={n}, erank={er:.17} drifted from n"
+            );
+        }
+        let huge_diag = Mat::from_fn(3, 3, |i, j| if i == j { 1.0e308 } else { 0.0 });
+        let eig_hd = SymEigSolver::factor(huge_diag.as_ref()).unwrap();
+        let er_hd = eig_hd.effective_rank();
+        assert!(
+            er_hd <= 3.0 && (er_hd - 3.0).abs() <= 1e-14,
+            "er_hd={er_hd:.17}"
+        );
+
+        // Negative test: 4x4 all-1e308 has true eigenvalue 4e308 > f64::MAX -> NumericalInstability.
+        let overflow_sym = Mat::from_fn(4, 4, |_, _| 1.0e308);
+        assert!(matches!(
+            SymEigSolver::factor(overflow_sym.as_ref()),
+            Err(SoError::NumericalInstability(_))
+        ));
+
+        // Phase C regression: reconstruct_from_diag near f64::MAX must stay finite
+        // (respecting the exact spectral-norm bound |(U diag(d) U^T)_{ij}| <= max_k |d_k|).
+        // Counterexample A: nearest_psd(f64::MAX) on O(1) 2x2 and 3x3 orthogonal matrices.
+        let ce_a2 = mat_from_row_major(&[2.0, 2.1, 2.1, 3.0], 2, 2).unwrap();
+        let psd_max_2 = SymEigSolver::factor(ce_a2.as_ref())
+            .unwrap()
+            .nearest_psd(f64::MAX);
+        assert!(psd_max_2.as_ref().is_all_finite());
+        for i in 0..2 {
+            assert!(((psd_max_2[(i, i)] - f64::MAX) / f64::MAX).abs() <= 1e-14);
+        }
+        assert!((psd_max_2[(0, 1)] / f64::MAX).abs() <= 1e-14);
+        assert_eq!(psd_max_2[(0, 1)], psd_max_2[(1, 0)]);
+
+        let psd_max_3 = eig_base.nearest_psd(f64::MAX);
+        assert!(psd_max_3.as_ref().is_all_finite());
+        for i in 0..3 {
+            assert!(((psd_max_3[(i, i)] - f64::MAX) / f64::MAX).abs() <= 1e-14);
+        }
+
+        // Deterministic +Inf clamp test (independent of FMA / optimization level):
+        // eigenvector row squared norm = 1 + 2^-51 pushes unscaled GEMM entry to 2.0 * 2^1023 = +Inf,
+        // which reconstruct_from_diag must clamp cleanly to exact f64::MAX.
+        let q_up = std::f64::consts::FRAC_1_SQRT_2.next_up();
+        let forced_solver = SymEigSolver {
+            eigenvalues: vec![f64::MAX, f64::MAX],
+            eigenvectors: mat_from_row_major(&[q_up, q_up, -q_up, q_up], 2, 2).unwrap(),
+        };
+        let psd_forced = forced_solver.nearest_psd(f64::MAX);
+        assert!(psd_forced.as_ref().is_all_finite());
+        assert_eq!(psd_forced[(0, 0)], f64::MAX);
+        assert_eq!(psd_forced[(1, 1)], f64::MAX);
+
+        // Counterexample B: nearest_psd(0.0) on rotated near-f64::MAX SPD matrix.
+        let ce_b = mat_from_row_major(
+            &[
+                1.797_693_134_862_315_5e308,
+                -1.902_297_227_095_462_3e291,
+                -1.902_297_227_095_462_3e291,
+                f64::MAX,
+            ],
+            2,
+            2,
+        )
+        .unwrap();
+        let psd_ce_b = SymEigSolver::factor(ce_b.as_ref())
+            .unwrap()
+            .nearest_psd(0.0);
+        assert!(psd_ce_b.as_ref().is_all_finite());
+        assert_eq!(psd_ce_b[(0, 1)], psd_ce_b[(1, 0)]);
     }
 
     #[test]

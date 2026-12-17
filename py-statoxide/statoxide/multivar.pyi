@@ -123,8 +123,26 @@ def fit_gmm(
 ) -> dict[str, Any]: ...
 
 # High-dimensional shrinkage covariance & graphical lasso
-def ledoit_wolf_cov(x: Any) -> dict[str, Any]: ...
-def oas_cov(x: Any) -> dict[str, Any]: ...
+def ledoit_wolf_cov(x: Any) -> dict[str, Any]:
+    """Analytical Ledoit-Wolf (2004) optimal shrinkage covariance estimator (ML `1/n` convention).
+
+    Returns a dict with keys ``covariance`` (`(p, p)` array), ``shrinkage`` (`float` in `[0, 1]`),
+    and ``target_scale`` (`float`, `tr(S) / p`). On `p = 1`, exact/numerical isotropy
+    (`S = mu * I_p`), or all-constant columns, canonically reports ``shrinkage = 1.0``
+    (the continuous limit as anisotropy approaches `0+`, preserving non-singular Woodbury
+    diagonal shifts; ``scikit-learn`` reports ``0.0`` while returning the same covariance).
+    """
+
+def oas_cov(x: Any) -> dict[str, Any]:
+    """Oracle Approximating Shrinkage (Chen et al. 2010 Eq. 23, ML `1/n` convention).
+
+    Includes the exact finite-`p` `(1 - 2/p)` and `(n + 1 - 2/p)` terms (whereas
+    ``scikit-learn`` drops the `2/p` terms). Returns a dict with keys ``covariance``,
+    ``shrinkage``, and ``target_scale``. On `p = 1`, exact/numerical isotropy, or
+    all-constant columns, canonically reports ``shrinkage = 1.0`` (the continuous limit
+    as anisotropy approaches `0+`, vs. ``scikit-learn``'s ``0.0``).
+    """
+
 def graphical_lasso(
     sample_cov: Any,
     alpha: float,

@@ -124,12 +124,21 @@ pub fn col_to_vec(c: ColRef<'_, f64>) -> Vec<f64> {
     c.iter().copied().collect()
 }
 
-/// Symmetrize a square matrix in place by averaging off-diagonal pairs.
+/// Symmetrize a square matrix in place by averaging off-diagonal pairs without
+/// overflowing near `f64::MAX` or flushing subnormals.
 pub(crate) fn symmetrize_in_place(m: &mut Mat<f64>) {
     let n = m.nrows();
     for j in 0..n {
         for i in (j + 1)..n {
-            let avg = 0.5 * (m[(i, j)] + m[(j, i)]);
+            let a = m[(i, j)];
+            let b = m[(j, i)];
+            let avg = if a == b {
+                a
+            } else if a.abs() <= 1.0e300 && b.abs() <= 1.0e300 {
+                0.5 * (a + b)
+            } else {
+                0.5 * a + 0.5 * b
+            };
             m[(i, j)] = avg;
             m[(j, i)] = avg;
         }
@@ -513,5 +522,20 @@ mod tests {
             trace(x.as_ref()),
             Err(SoError::DimensionMismatch { .. })
         ));
+
+        // symmetrize_in_place must avoid overflow near f64::MAX and flush at min subnormal.
+        let mut huge_sym = Mat::from_fn(2, 2, |i, j| match (i, j) {
+            (0, 1) => 1.2e308,
+            (1, 0) => 1.4e308,
+            _ => 0.0,
+        });
+        symmetrize_in_place(&mut huge_sym);
+        assert_eq!(huge_sym[(0, 1)], huge_sym[(1, 0)]);
+        assert!(((huge_sym[(0, 1)] - 1.3e308) / 1.3e308).abs() < 1e-15);
+
+        let mut sub_sym = Mat::from_fn(2, 2, |i, j| if i == j { 0.0 } else { min_sub });
+        symmetrize_in_place(&mut sub_sym);
+        assert_eq!(sub_sym[(0, 1)], min_sub);
+        assert_eq!(sub_sym[(1, 0)], min_sub);
     }
 }

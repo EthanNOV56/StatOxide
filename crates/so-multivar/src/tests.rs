@@ -2,7 +2,7 @@
 
 use so_core::{Alternative, SoRng};
 use so_dist::{ContinuousDist, GeneralizedExtremeValue, GeneralizedPareto};
-use so_linalg::{CholeskySolver, Mat, frobenius_norm, mat_from_row_major};
+use so_linalg::{CholeskySolver, Mat, frobenius_norm, mat_from_row_major, woodbury_update};
 use so_stats::{KendallVariant, cov_matrix, kendall_tau};
 
 use crate::utils::{mat_mul, mat_mul_t};
@@ -1246,4 +1246,120 @@ fn ledoit_wolf_and_oas_cov_are_scale_equivariant_across_1e_minus_100_to_1e_plus_
             Err(so_core::SoError::NumericalInstability(_))
         ));
     }
+}
+
+#[test]
+fn shrinkage_estimators_share_canonical_unity_limit_and_woodbury_safety() {
+    let base_iso = [[1.0_f64, 1.0], [1.0, -1.0], [-1.0, 1.0], [-1.0, -1.0]];
+
+    // 1. Continuous perturbation limit eps -> 0 across all 4 shrinkage estimators:
+    //    every step including exact isotropy eps == 0.0 yields shrinkage == 1.0 smoothly.
+    for &eps in &[1e-2_f64, 1e-5, 1e-8, 1e-12, 0.0] {
+        let x = Mat::from_fn(4, 2, |i, j| {
+            if i == 0 && j == 0 {
+                base_iso[i][j] + eps
+            } else {
+                base_iso[i][j]
+            }
+        });
+        let lw = ledoit_wolf_cov(x.as_ref()).unwrap();
+        let lr = ledoit_wolf_cov_low_rank(x.as_ref()).unwrap();
+        let pw = ledoit_wolf_cov_pairwise_nan(x.as_ref(), 2).unwrap();
+        let oas = oas_cov(x.as_ref()).unwrap();
+
+        assert_eq!(lw.shrinkage, 1.0, "lw eps={eps:e}");
+        assert_eq!(lr.shrinkage, 1.0, "lr eps={eps:e}");
+        assert_eq!(pw.shrinkage, 1.0, "pw eps={eps:e}");
+        assert_eq!(oas.shrinkage, 1.0, "oas eps={eps:e}");
+    }
+
+    // 2. N = 1, exact isotropic 4x2 (scaled by 2.5 => mu = 6.25), and constant 5x3 parity
+    //    across all 4 estimators.
+    let p1 = Mat::from_fn(4, 1, |i, _| (i + 1) as f64);
+    assert_eq!(ledoit_wolf_cov(p1.as_ref()).unwrap().shrinkage, 1.0);
+    let lr_p1 = ledoit_wolf_cov_low_rank(p1.as_ref()).unwrap();
+    assert_eq!(lr_p1.shrinkage, 1.0);
+    assert!((lr_p1.diag_shift - lr_p1.target_scale).abs() <= 1e-15);
+    assert_eq!(frobenius_norm(lr_p1.factor.as_ref()), 0.0);
+    assert_eq!(
+        ledoit_wolf_cov_pairwise_nan(p1.as_ref(), 2)
+            .unwrap()
+            .shrinkage,
+        1.0
+    );
+    assert_eq!(oas_cov(p1.as_ref()).unwrap().shrinkage, 1.0);
+
+    let iso_scaled = Mat::from_fn(4, 2, |i, j| 2.5 * base_iso[i][j]);
+    let mu_expected = 6.25_f64;
+    let lw_iso = ledoit_wolf_cov(iso_scaled.as_ref()).unwrap();
+    let lr_iso = ledoit_wolf_cov_low_rank(iso_scaled.as_ref()).unwrap();
+    let pw_iso = ledoit_wolf_cov_pairwise_nan(iso_scaled.as_ref(), 2).unwrap();
+    let oas_iso = oas_cov(iso_scaled.as_ref()).unwrap();
+    assert_eq!(lw_iso.shrinkage, 1.0);
+    assert_eq!(lr_iso.shrinkage, 1.0);
+    assert_eq!(pw_iso.shrinkage, 1.0);
+    assert_eq!(oas_iso.shrinkage, 1.0);
+    assert!((lw_iso.target_scale - mu_expected).abs() <= 1e-15);
+    assert!((lr_iso.target_scale - mu_expected).abs() <= 1e-15);
+    assert!((lr_iso.diag_shift - mu_expected).abs() <= 1e-15);
+    assert_eq!(frobenius_norm(lr_iso.factor.as_ref()), 0.0);
+    // Pairwise NaN uses unbiased ddof=1, so mu_pw = (4/3) * 6.25.
+    assert!((pw_iso.target_scale - (4.0 / 3.0) * mu_expected).abs() <= 1e-14);
+    assert!((oas_iso.target_scale - mu_expected).abs() <= 1e-15);
+
+    // 3. Isotropic LowRankLedoitWolfResult Woodbury solve:
+    //    (diag_shift * I_N + F^T F)^{-1} b == mu^{-1} b with zero singularity.
+    let n_vars = 2usize;
+    let t_obs = 4usize;
+    let a_inv = Mat::from_fn(n_vars, n_vars, |i, j| {
+        if i == j { 1.0 / lr_iso.diag_shift } else { 0.0 }
+    });
+    let c_inv = Mat::<f64>::identity(t_obs, t_obs);
+    let sigma_inv = woodbury_update(
+        a_inv.as_ref(),
+        lr_iso.factor.as_ref().transpose(),
+        c_inv.as_ref(),
+        lr_iso.factor.as_ref(),
+    )
+    .unwrap();
+    let b = [3.0_f64, -7.5];
+    for i in 0..n_vars {
+        let solved: f64 = (0..n_vars).map(|j| sigma_inv[(i, j)] * b[j]).sum();
+        assert!(
+            (solved - b[i] / mu_expected).abs() <= 1e-14,
+            "Woodbury solve mismatch at {i}: {solved} vs {}",
+            b[i] / mu_expected
+        );
+    }
+
+    // 4. All-constant matrix parity across all 4 estimators.
+    let constant = Mat::from_fn(5, 3, |_, j| (j + 1) as f64 * 0.1);
+    let lw_c = ledoit_wolf_cov(constant.as_ref()).unwrap();
+    let lr_c = ledoit_wolf_cov_low_rank(constant.as_ref()).unwrap();
+    let pw_c = ledoit_wolf_cov_pairwise_nan(constant.as_ref(), 2).unwrap();
+    let oas_c = oas_cov(constant.as_ref()).unwrap();
+    for (name, shr, ts) in [
+        ("lw", lw_c.shrinkage, lw_c.target_scale),
+        ("lr", lr_c.shrinkage, lr_c.target_scale),
+        ("pw", pw_c.shrinkage, pw_c.target_scale),
+        ("oas", oas_c.shrinkage, oas_c.target_scale),
+    ] {
+        assert_eq!(shr, 1.0, "{name} constant shrinkage");
+        assert_eq!(ts, 0.0, "{name} constant target_scale");
+    }
+    assert_eq!(lr_c.diag_shift, 0.0);
+    assert_eq!(frobenius_norm(lr_c.factor.as_ref()), 0.0);
+    assert_eq!(frobenius_norm(lw_c.covariance.as_ref()), 0.0);
+    assert_eq!(frobenius_norm(pw_c.covariance.as_ref()), 0.0);
+    assert_eq!(frobenius_norm(oas_c.covariance.as_ref()), 0.0);
+
+    // 5. Negative guard: constant columns with insufficient pairwise overlap still fail.
+    let const_disjoint = Mat::from_fn(6, 2, |i, j| match (i < 3, j) {
+        (true, 0) | (false, 1) => 1.0,
+        _ => f64::NAN,
+    });
+    assert!(matches!(
+        ledoit_wolf_cov_pairwise_nan(const_disjoint.as_ref(), 2),
+        Err(so_core::SoError::InsufficientObservations { .. })
+    ));
 }

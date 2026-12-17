@@ -18,7 +18,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use statoxide::linalg::{ColPivQrSolver, ColRef, Par, gram_xtx};
+use statoxide::linalg::{ColPivQrSolver, ColRef, Par, gram_xtx, woodbury_update};
 use statoxide::optim::{solve_elastic_net_cd, solve_elastic_net_path};
 use statoxide::prelude::*;
 use statoxide::stats::{cov_matrix, mean_estimate, quantile, t_test_1samp};
@@ -640,6 +640,74 @@ fn ledoit_wolf_cov_low_rank_matches_dense_across_regimes_and_scales() {
     let lr_near = ledoit_wolf_cov_low_rank(near_iso.as_ref()).unwrap();
     let d_near = ledoit_wolf_cov(near_iso.as_ref()).unwrap();
     assert!((lr_near.shrinkage - d_near.shrinkage).abs() <= 1e-12);
+
+    // 3. Cross-estimator continuity trajectory eps -> 0, N = 1 / isotropic / constant parity,
+    //    and isotropic Woodbury solve invariant (diag_shift = mu > 0, factor = 0).
+    let base_iso = [[1.0_f64, 1.0], [1.0, -1.0], [-1.0, 1.0], [-1.0, -1.0]];
+    for &eps in &[1e-2_f64, 1e-5, 1e-8, 1e-12, 0.0] {
+        let x_eps = Mat::from_fn(4, 2, |i, j| {
+            if i == 0 && j == 0 {
+                base_iso[i][j] + eps
+            } else {
+                base_iso[i][j]
+            }
+        });
+        assert_eq!(ledoit_wolf_cov(x_eps.as_ref()).unwrap().shrinkage, 1.0);
+        assert_eq!(
+            ledoit_wolf_cov_low_rank(x_eps.as_ref()).unwrap().shrinkage,
+            1.0
+        );
+        assert_eq!(
+            ledoit_wolf_cov_pairwise_nan(x_eps.as_ref(), 2)
+                .unwrap()
+                .shrinkage,
+            1.0
+        );
+        assert_eq!(oas_cov(x_eps.as_ref()).unwrap().shrinkage, 1.0);
+    }
+
+    let n1 = Mat::from_fn(5, 1, |i, _| (i as f64) * 2.0 - 1.0);
+    let constant = Mat::from_fn(5, 3, |_, j| (j as f64) + 0.5);
+    for mat in [&n1, &iso, &constant] {
+        assert_eq!(ledoit_wolf_cov(mat.as_ref()).unwrap().shrinkage, 1.0);
+        assert_eq!(
+            ledoit_wolf_cov_low_rank(mat.as_ref()).unwrap().shrinkage,
+            1.0
+        );
+        assert_eq!(
+            ledoit_wolf_cov_pairwise_nan(mat.as_ref(), 2)
+                .unwrap()
+                .shrinkage,
+            1.0
+        );
+        assert_eq!(oas_cov(mat.as_ref()).unwrap().shrinkage, 1.0);
+    }
+
+    assert!((lr_iso.diag_shift - 1.0).abs() <= 1e-15);
+    assert!(
+        lr_iso.factor.as_ref().norm_l2() == 0.0,
+        "isotropic low-rank factor must be identically zero"
+    );
+    let a_inv = Mat::from_fn(
+        2,
+        2,
+        |i, j| {
+            if i == j { 1.0 / lr_iso.diag_shift } else { 0.0 }
+        },
+    );
+    let c_inv = Mat::<f64>::identity(4, 4);
+    let inv_iso = woodbury_update(
+        a_inv.as_ref(),
+        lr_iso.factor.as_ref().transpose(),
+        c_inv.as_ref(),
+        lr_iso.factor.as_ref(),
+    )
+    .unwrap();
+    let rhs = [2.5_f64, -4.0];
+    for i in 0..2 {
+        let sol: f64 = (0..2).map(|j| inv_iso[(i, j)] * rhs[j]).sum();
+        assert!((sol - rhs[i]).abs() <= 1e-14);
+    }
 }
 
 #[test]

@@ -937,6 +937,7 @@ impl GramSufficientStats<'_> {
         }
 
         let asym_tol = 1e-8 * g_max;
+        let huge_scale = g_max > 1.0e300;
         let mut g_sym = Mat::<f64>::zeros(p, p);
         let mut d_max = f64::NEG_INFINITY;
         for i in 0..p {
@@ -946,78 +947,81 @@ impl GramSufficientStats<'_> {
             for j in (i + 1)..p {
                 let gij = self.xtx[(i, j)];
                 let gji = self.xtx[(j, i)];
-                if (gij - gji).abs() > asym_tol {
+                let (is_asym, diff_disp, avg) = if huge_scale {
+                    let half_diff = (0.5 * gij - 0.5 * gji).abs();
+                    let avg = if gij == gji {
+                        gij
+                    } else {
+                        0.5 * gij + 0.5 * gji
+                    };
+                    (half_diff > 0.5 * asym_tol, 2.0 * half_diff, avg)
+                } else {
+                    let diff = (gij - gji).abs();
+                    let avg = if gij == gji { gij } else { 0.5 * (gij + gji) };
+                    (diff > asym_tol, diff, avg)
+                };
+                if is_asym {
                     return Err(SoError::InvalidInput(format!(
-                        "Gram matrix xtx is not symmetric at ({i}, {j}) (diff={:.3e} > tol={asym_tol:.3e})",
-                        (gij - gji).abs()
+                        "Gram matrix xtx is not symmetric at ({i}, {j}) (diff={diff_disp:.3e} > tol={asym_tol:.3e})"
                     )));
                 }
-                let avg = 0.5 * (gij + gji);
                 g_sym[(i, j)] = avg;
                 g_sym[(j, i)] = avg;
             }
         }
 
         let d_ref = if d_max > 0.0 { d_max } else { g_max };
+        let s_d = if !(1.0e-150..=1.0e150).contains(&d_ref) {
+            exact_pow2_scale_optim(d_ref)
+        } else {
+            1.0
+        };
+        let d_ref_s = d_ref / s_d;
         for i in 0..p {
             let gii = g_sym[(i, i)];
-            if gii < -1e-10 * d_ref {
+            if (gii / s_d) < -1e-10 * d_ref_s {
                 return Err(SoError::NumericalInstability(format!(
                     "Gram matrix xtx has negative diagonal g[{i},{i}]={gii:.3e} (scale={d_ref:.3e})"
                 )));
             }
         }
         for i in 0..p {
-            let gii = g_sym[(i, i)].max(0.0);
+            let gii_s = (g_sym[(i, i)] / s_d).max(0.0);
             for j in (i + 1)..p {
-                let gjj = g_sym[(j, j)].max(0.0);
-                let bound = gii.sqrt() * gjj.sqrt() + 1e-8 * d_ref;
-                if g_sym[(i, j)].abs() > bound {
+                let gjj_s = (g_sym[(j, j)] / s_d).max(0.0);
+                let bound_s = gii_s.sqrt() * gjj_s.sqrt() + 1e-8 * d_ref_s;
+                if (g_sym[(i, j)] / s_d).abs() > bound_s {
                     return Err(SoError::NumericalInstability(format!(
-                        "Gram matrix xtx violates positive-semidefinite Cauchy-Schwarz inequality at ({i}, {j}): |{:.3e}| > {bound:.3e}",
-                        g_sym[(i, j)]
+                        "Gram matrix xtx violates positive-semidefinite Cauchy-Schwarz inequality at ({i}, {j}): |{:.3e}| > {:.3e}",
+                        g_sym[(i, j)],
+                        bound_s * s_d
                     )));
                 }
             }
         }
 
-        // Scale-safe sequential EVD (Par::Seq avoids thread-pool overhead for small p).
-        let scale = if !(1e-150..=1e150).contains(&g_max) {
-            exact_pow2_scale_optim(g_max)
+        // Scale-safe sequential EVD (SymEigSolver equilibrates extreme scales internally;
+        // Par::Seq avoids thread-pool overhead for small p).
+        let eig = SymEigSolver::factor_with_par(g_sym.as_ref(), Par::Seq)?;
+        let evals = eig.eigenvalues();
+        let lam_min = evals[0];
+        let lam_max = evals[p - 1].max(0.0);
+        let lam_ref = if lam_max > 0.0 { lam_max } else { g_max };
+        let s_lam = if lam_ref > 0.0 && !(1.0e-150..=1.0e150).contains(&lam_ref) {
+            exact_pow2_scale_optim(lam_ref)
         } else {
             1.0
         };
-        let g_eig_in = if scale != 1.0 {
-            Mat::from_fn(p, p, |i, j| g_sym[(i, j)] / scale)
-        } else {
-            g_sym.clone()
-        };
-        let eig = SymEigSolver::factor_with_par(g_eig_in.as_ref(), Par::Seq)?;
-        let evals_scaled = eig.eigenvalues();
-        let lam_min_s = evals_scaled[0];
-        let lam_max_s = evals_scaled[p - 1].max(0.0);
-        let lam_ref_s = if lam_max_s > 0.0 {
-            lam_max_s
-        } else {
-            g_max / scale
-        };
-        if lam_min_s < -1e-8 * lam_ref_s {
+        if (lam_min / s_lam) < -1e-8 * (lam_ref / s_lam) {
             return Err(SoError::NumericalInstability(format!(
-                "Gram matrix xtx is indefinite (min_eig={:.3e}, max_eig={:.3e})",
-                lam_min_s * scale,
-                lam_max_s * scale
+                "Gram matrix xtx is indefinite (min_eig={lam_min:.3e}, max_eig={lam_max:.3e})"
             )));
         }
 
-        let eigenvalues: Vec<f64> = evals_scaled.iter().map(|&ev| ev.max(0.0) * scale).collect();
+        let eigenvalues: Vec<f64> = evals.iter().map(|&ev| ev.max(0.0)).collect();
         let eigenvectors = eig.eigenvectors().to_owned();
-        let g_psd = if lam_min_s < 0.0 {
-            let proj_s = eig.nearest_psd(0.0);
-            if scale != 1.0 {
-                Mat::from_fn(p, p, |i, j| proj_s[(i, j)] * scale)
-            } else {
-                proj_s
-            }
+        let g_psd = if lam_min < 0.0 {
+            eig.nearest_psd(0.0)
         } else {
             g_sym
         };
@@ -1977,5 +1981,150 @@ mod tests {
         assert!(res.x[1].abs() < 1e-9, "w={:?}", res.x);
         assert!((res.x[2] - 0.4).abs() < 1e-9, "w={:?}", res.x);
         assert!((res.x.iter().sum::<f64>() - 1.0).abs() < 1e-13);
+    }
+
+    #[test]
+    fn gram_validate_psd_handles_extreme_scales_overflow_and_subnormal_indefiniteness() {
+        // 1. Valid PSD Gram matrices across [1e-320, 1e308] succeed with accurate finite spectrum.
+        for &c in &[1e-320_f64, 1e-160, 1.0, 1e160, 1.0e308] {
+            let g = Mat::from_fn(2, 2, |i, j| if i == j { c } else { 0.5 * c });
+            let stats = GramSufficientStats {
+                xtx: g.as_ref(),
+                xty: &[0.0, 0.0],
+                n: 10,
+                x_mean: None,
+                y_mean: None,
+            };
+            let v = stats.validate_psd().unwrap();
+            assert!(v.eigenvalues.iter().all(|e| e.is_finite() && *e >= 0.0));
+            let rel_tol = if c < f64::MIN_POSITIVE { 1e-3 } else { 1e-13 };
+            assert!(
+                ((v.eigenvalues[0] - 0.5 * c) / (0.5 * c)).abs() <= rel_tol,
+                "c={c:e}, e0={:e}",
+                v.eigenvalues[0]
+            );
+            assert!(
+                ((v.eigenvalues[1] - 1.5 * c) / (1.5 * c)).abs() <= rel_tol,
+                "c={c:e}, e1={:e}",
+                v.eigenvalues[1]
+            );
+        }
+
+        // 2. Overflow-safe asymmetry rejection near f64::MAX (gij - gji would overflow without 0.5 scaling).
+        let huge_asym = Mat::from_fn(2, 2, |i, j| match (i, j) {
+            (0, 0) | (1, 1) => 1.2e308,
+            (0, 1) => 1.0e308,
+            _ => -1.0e308,
+        });
+        assert!(matches!(
+            GramSufficientStats {
+                xtx: huge_asym.as_ref(),
+                xty: &[0.0, 0.0],
+                n: 10,
+                x_mean: None,
+                y_mean: None,
+            }
+            .validate_psd(),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        // 3. Overflowing spectrum (4x4 all-1e308 => lambda_max = 4e308 > f64::MAX) must reject explicitly.
+        let overflow_gram = Mat::from_fn(4, 4, |_, _| 1.0e308);
+        assert!(matches!(
+            GramSufficientStats {
+                xtx: overflow_gram.as_ref(),
+                xty: &[0.0; 4],
+                n: 10,
+                x_mean: None,
+                y_mean: None,
+            }
+            .validate_psd(),
+            Err(SoError::NumericalInstability(_))
+        ));
+
+        // 4. Subnormal indefinite 3x3 Gram matrix passing diagonal & Cauchy-Schwarz checks
+        //    (G_ii = 1e-320, G_01 = G_02 = 0.9e-320, G_12 = -0.9e-320 => lambda_min = -0.8e-320)
+        //    must be rejected with NumericalInstability (no -1e-8 * lam_ref underflow to -0.0).
+        let c = 1e-320_f64;
+        let sub_indef = Mat::from_fn(3, 3, |i, j| match (i, j) {
+            (0, 0) | (1, 1) | (2, 2) => c,
+            (0, 1) | (1, 0) | (0, 2) | (2, 0) => 0.9 * c,
+            _ => -0.9 * c,
+        });
+        assert!(matches!(
+            GramSufficientStats {
+                xtx: sub_indef.as_ref(),
+                xty: &[0.0; 3],
+                n: 10,
+                x_mean: None,
+                y_mean: None,
+            }
+            .validate_psd(),
+            Err(SoError::NumericalInstability(_))
+        ));
+
+        // 5. Subnormal negative diagonal must also reject cleanly via normalized s_d threshold.
+        let sub_neg_diag = Mat::from_fn(2, 2, |i, j| match (i, j) {
+            (0, 0) => c,
+            (1, 1) => -c,
+            _ => 0.0,
+        });
+        assert!(matches!(
+            GramSufficientStats {
+                xtx: sub_neg_diag.as_ref(),
+                xty: &[0.0, 0.0],
+                n: 10,
+                x_mean: None,
+                y_mean: None,
+            }
+            .validate_psd(),
+            Err(SoError::NumericalInstability(_))
+        ));
+
+        // 6. Phase C regression: near-f64::MAX rotated SPD 2x2 block combined with benign
+        //    negative jitter g[2,2] = -1e296 must project cleanly to finite g_psd (no +Inf leak).
+        let near_max_jitter = Mat::from_fn(3, 3, |i, j| match (i, j) {
+            (0, 0) => 1.797_693_134_862_315_5e308,
+            (0, 1) | (1, 0) => -1.902_297_227_095_462_3e291,
+            (1, 1) => f64::MAX,
+            (2, 2) => -1.0e296,
+            _ => 0.0,
+        });
+        let v_near_max = GramSufficientStats {
+            xtx: near_max_jitter.as_ref(),
+            xty: &[0.0; 3],
+            n: 10,
+            x_mean: None,
+            y_mean: None,
+        }
+        .validate_psd()
+        .unwrap();
+        assert!(v_near_max.g_psd.as_ref().is_all_finite());
+        assert!(
+            v_near_max
+                .eigenvalues
+                .iter()
+                .all(|e| e.is_finite() && *e >= 0.0)
+        );
+
+        // 7. Phase C regression: high-scale Cauchy-Schwarz violation near f64::MAX
+        //    (|g01| = 0.6 * MAX > sqrt(MAX * 0.25 * MAX) = 0.5 * MAX) must reject cleanly
+        //    (no bound_s overflow to +Inf).
+        let cs_near_max = Mat::from_fn(2, 2, |i, j| match (i, j) {
+            (0, 0) => f64::MAX,
+            (1, 1) => 0.25 * f64::MAX,
+            _ => 0.6 * f64::MAX,
+        });
+        assert!(matches!(
+            GramSufficientStats {
+                xtx: cs_near_max.as_ref(),
+                xty: &[0.0, 0.0],
+                n: 10,
+                x_mean: None,
+                y_mean: None,
+            }
+            .validate_psd(),
+            Err(SoError::NumericalInstability(_))
+        ));
     }
 }
