@@ -1,6 +1,6 @@
-# Adversarial Numerical Boundaries &amp; Failure Contracts (V1–V10)
+# Adversarial Numerical Boundaries &amp; Failure Contracts (V1–V18)
 
-Standard happy-path unit tests rarely catch catastrophic cancellation, dynamic-range squaring, BCa pole crossing, false lag adjacency, or silent assumption drift. This document details ten concrete mathematical and numerical hazards (**V1–V10**), verified counterexamples, and the exact runtime contract and CI test target enforcing each boundary in StatOxide.
+Standard happy-path unit tests rarely catch catastrophic cancellation, dynamic-range squaring, BCa pole crossing, false lag adjacency, or silent assumption drift. This document details eighteen concrete mathematical and numerical hazards (**V1–V18**), verified counterexamples, and the exact runtime contract and CI test target enforcing each boundary in StatOxide.
 
 ---
 
@@ -127,6 +127,107 @@ Standard happy-path unit tests rarely catch catastrophic cancellation, dynamic-r
   - Opt-in `--infer-adapter` (`CodegenConfig::emit_infer_adapter`) emits Path A first-order `Estimate` adapters **only** when the R estimator returns explicit observation-level `contributions`, emits Path B paired `ResamplingPlan` bootstrap adapters (with centered LOO/LOCO `jackknife_deltas`) for row-indexable estimators, and fails loudly with `SoR2Diagnostic` if neither applies.
   - The two-crate external plugin harness (`phase5_external_plugin.rs`) proves via `rustc --crate-type rlib` linked strictly to `{so_core, so_linalg, so_special, so_infer}` that external crates plug into `so-stats` and `so-reg` with zero edits to any domain crate.
 - **CI targets:** [`crates/so-r2/tests/ecosystem_triangulation.rs`](../../crates/so-r2/tests/ecosystem_triangulation.rs), [`crates/so-r2/tests/dogfood_e2e.rs`](../../crates/so-r2/tests/dogfood_e2e.rs), [`crates/statoxide/tests/phase5_external_plugin.rs`](../../crates/statoxide/tests/phase5_external_plugin.rs).
+
+---
+
+## V11 — Tail-Accurate Regularized Beta and Student-t Asymptotics
+
+- **Crates:** `so-special`, `so-dist`
+- **Mathematical hazard:** Standard Lentz continued fractions for the regularized incomplete beta function $I_x(a, b)$ converge slowly or lose 6–15 digits when $a$ is large and $b$ is small (or near the transition $x \approx a/(a+b)$), directly corrupting `StudentT` CDF/SF/PPF, `FisherF`, `BetaPrime`, and noncentral $t$/$F$ tails for large degrees of freedom ($\nu \in [10^4, 10^{200}]$).
+- **Verified counterexample:** Evaluating `StudentT(df = 1e12..1e200)` survival probabilities and quantiles via uncontracted Lentz CF loses 6+ digits of relative precision or fails to approach the standard normal limit cleanly.
+- **StatOxide contract:** `so-special::beta` dispatches across an even-contracted Jacobi continued fraction (TOMS 708), a 5th-order Temme asymptotic expansion, a rising-Pochhammer complement for small-$p$ tails, and a symmetric `ln_1p` prefactor, matching extended-precision/SciPy/Boost references across `StudentT`, `FisherF`, `BetaPrime`, `NoncentralT`, and `NoncentralF` up to $\nu = 10^{200}$.
+- **CI targets:** [`crates/so-special/src/beta.rs`](../../crates/so-special/src/beta.rs) (`betainc_large_a_even_contracted_cf_and_nct_ncf_tail_regressions`), [`crates/so-dist/src/tests.rs`](../../crates/so-dist/src/tests.rs) (`student_t_fisher_f_and_beta_prime_extreme_tail_regressions`).
+
+---
+
+## V12 — Equilibrated Moments, Correlations and Covariance Shrinkage
+
+- **Crates:** `so-stats`, `so-multivar`
+- **Mathematical hazard:** Computing sample variances, skewness, kurtosis, Pearson correlations, or Ledoit–Wolf / OAS shrinkage covariances directly on unscaled $f64$ inputs squares exponents: inputs at `1e-100` underflow squared sums to `0.0` (fabricating constant variances, `NaN`, or zeroed off-diagonal shrinkage covariances), inputs at `1e100` overflow to `Inf`, and large location offsets (`1e13 + noise`) destroy low-order variation.
+- **Verified counterexample:** Scaling a correlated panel by `1e-100` or `1e100` breaks unscaled `pearson_r`, `corr_matrix`, `skewness`, `kurtosis`, `ledoit_wolf_cov`, and `oas_cov` (either fabricating `r = 1.0`, returning `NaN`, or zeroing off-diagonals).
+- **StatOxide contract:** Exact power-of-two (`frexp`/`ldexp`) equilibration, Sterbenz-anchored centering, cancellation-free anisotropy accumulation, and scale-relative constant-plateau guards enforce exact scale and shift invariance across $[10^{-100}, 10^{100}]$ (and overflow-safe `quantile`/`describe`/`mad` across the full finite binary64 range).
+- **CI targets:** [`crates/so-stats/src/descriptive.rs`](../../crates/so-stats/src/descriptive.rs) (`moments_are_scale_and_shift_invariant_across_ieee754_range`), [`crates/so-stats/src/correlation.rs`](../../crates/so-stats/src/correlation.rs) (`pearson_r_and_corr_matrix_are_scale_and_shift_invariant_across_ieee754_range`), [`crates/so-multivar/src/tests.rs`](../../crates/so-multivar/src/tests.rs) (`ledoit_wolf_and_oas_cov_are_scale_equivariant_across_1e_minus_100_to_1e_plus_100`).
+
+---
+
+## V13 — Continuous Ridge Rank Truncation and Gram-Matrix Regularization
+
+- **Crates:** `so-reg`, `so-optim`
+- **Mathematical hazards:**
+  1. In SVD-based Ridge regression $\hat\beta(\lambda) = V \operatorname{diag}\!\left(\frac{\sigma_j}{\sigma_j^2 + \lambda}\right) U^\top y$, retaining numerical-zero singular values ($\sigma_j \approx 10^{-16}\sigma_{\max}$) causes $\sigma_j / (\sigma_j^2 + \lambda)$ to explode to $\sim 10^{14}$ as $\lambda \to 0^+$ on rank-deficient designs.
+  2. Running cross-validated ElasticNet or Ridge grids from raw $n \times p$ matrices when $n \gg p$ repeatedly scans $O(np)$ observations per `(fold, lambda)` instead of operating on $O(p^2)$ sufficient statistics.
+- **StatOxide contract:**
+  - `RidgeModel` applies continuous SVD rank truncation across all $\lambda \ge 0$ alongside accurate two-part centering, eliminating the $\lambda = 0$ collinearity blow-up while preserving smooth convergence as $\lambda \to 0^+$.
+  - `GramSufficientStats` validates symmetry/finiteness, applies exact power-of-two diagonal equilibration (handling asymmetric $X$/$y$ scales across `1e±100`), projects only benign roundoff eigenvalues, and powers $O(p^2)$ `solve_elastic_net_gram_path`, `RidgeModel::fit_gram`, and `RidgeModel::fit_non_negative` (**`0.1198 ms`** for 5-fold × 20-$\lambda$ Gram CV at $p = 10$).
+- **CI targets:** [`crates/so-reg/src/tests.rs`](../../crates/so-reg/src/tests.rs) (`ridge_rank_deficient_truncates_roundoff_singular_values_at_zero_and_tiny_lambda`), [`crates/statoxide/tests/issues_6_to_8_downstream.rs`](../../crates/statoxide/tests/issues_6_to_8_downstream.rs) (`gram_sufficient_stats_*`, `gram_elastic_net_*`, `audit_f2_*`, `audit_f3_*`).
+
+---
+
+## V14 — Explicit-Parallelism Linear Algebra and Nested-Rayon Guard
+
+- **Crates:** `so-linalg`
+- **Mathematical / systems hazard:** Using implicit global multithreading inside dense decompositions can oversubscribe or stall when called inside outer Rayon worker pools (such as parallel bootstrap replicates, cross-validation folds, or MCMC chains), while unconditional single-threaded dispatch leaves large matrices (`2000×38` SVD) severely under-accelerated (`530.6 ms` under an unoptimized path).
+- **StatOxide contract:** `SvdSolver`, `SymEigSolver`, `ColPivQrSolver`, `CholeskySolver`, `LuSolver`, `gram_xtx`, and `gram_xtwx` invoke safe direct `faer::linalg` explicit-`Par` routines (`_with_par`) guarded by a FLOP threshold and an outer-Rayon nesting check (`rayon::current_thread_index().is_some()` forces `Par::Seq`). On `SvdSolver(2000×38)`, median `--release` runtime drops from `530.6 ms` to **`1.09–1.52 ms`** (`~127×` speedup) with bit-consistent parity between sequential and outer-Rayon execution.
+- **CI target:** [`crates/so-linalg/src/decomp.rs`](../../crates/so-linalg/src/decomp.rs) (`explicit_par_and_auto_dispatch_parity_across_all_solvers`, `outer_rayon_par_iter_forces_inner_seq_and_matches_sequential`, `bench_issue5_svd_and_evd_parallelism_workloads`).
+
+---
+
+## V15 — Paired Block and Panel Bootstrap, BoB-ACF and Streaming MCS/SPA
+
+- **Crates:** `so-infer`, `so-stats`, `so-tsa`, `so-reg`
+- **Mathematical hazards:**
+  1. Computing lag-$\ell$ autocorrelation on concatenated time blocks introduces artificial stitch pairs at every block boundary, systematically biasing bootstrap ACF distributions.
+  2. Applying i.i.d. BCa acceleration to serially dependent block schemes produces invalid coverage.
+  3. Materializing full $B \times T$ index matrices in Hansen's SPA and Model Confidence Set (MCS) consumes `> 150 MiB` at $T = 10{,}000, B = 2{,}000$.
+- **StatOxide contract:**
+  - `BlockBootstrapPlan` unifies regular-axis `TimeBlock` and Gonçalves (2011) `PanelTimeBlock` (CSR calendar multiplicities with exact row-permutation invariance), shares counter-keyed `SoRng::replicate_stream` worlds across `so-stats`, `so-tsa`, and `so-reg`, and unconditionally rejects `BootstrapCiMethod::Bca` on dependent block schemes (`SoError::UnsupportedOperation`).
+  - `bootstrap_acf_with_plan` implements Künsch's Blocks-of-Blocks (BoB) exact paired-lag estimator (eliminating stitch bias), while `bootstrap_sharpe_with_plan` / `bootstrap_sd_with_plan` use replicate-local Sterbenz anchoring (safe under extreme offsets and risk-free rates) and constant-plateau guards.
+  - `spa_test` and `model_confidence_set` stream over $O(T)$ per-thread scratch memory (**`152.6 MiB`** avoided at $T = 10{,}000, B = 2{,}000$).
+- **CI target:** [`crates/statoxide/tests/slice6b_block_bootstrap.rs`](../../crates/statoxide/tests/slice6b_block_bootstrap.rs).
+
+---
+
+## V16 — Cross-Domain Composable Inference for DML, HDFE and Cox PH
+
+- **Crates:** `so-infer`, `so-causal`, `so-panel`, `so-survival`, `so-py`
+- **Mathematical hazards:**
+  1. Naive DoubleML cross-fitting splits clustered units across train/test folds (leaking cluster correlation into nuisance estimates), and ATTE in `DmlIrm` fails Neyman orthogonality unless the treatment-probability derivative term is included.
+  2. Two-way fixed-effects (`FeOls`) inference with few treated clusters is invalid when the estimator is not invariant to factor-aligned shifts $X \mapsto X + F\Gamma$ or omits Conley–Taber diagnostics.
+  3. Computing Cox PH robust Lin–Wei score residuals with a naive $O(n^2)$ loop or incorrect Efron tie weighting diverges from R `survival::coxph(..., robust = TRUE)` and fails to flag monotone likelihood separation.
+- **StatOxide contract:**
+  - `DmlPlr` and `DmlIrm` expose `so-infer` `Estimate` bridges with cluster-aware fold assignment, verified ATTE $p$-orthogonality, and explicit rejection of invalid fold/overlap regimes.
+  - `PreparedFeOls` exposes `so-infer` `Estimate` parity against LSDV and Driscoll–Kraay identities, enforcing $X \mapsto X + F\Gamma$ TWFE invariance and Conley–Taber boundary guards.
+  - `CoxPhModel` and `CoxTimeVarying` compute exact Breslow (1-pass prefix-sum with cluster-leverage guard) and Efron Lin–Wei score residuals matching R `survival::coxph` to **`<= 1e-16`**, while rejecting monotone separation loudly.
+- **CI target:** [`crates/statoxide/tests/slice6c_cross_domain_infer.rs`](../../crates/statoxide/tests/slice6c_cross_domain_infer.rs).
+
+---
+
+## V17 — Workspace-Wide Legacy Numerical Boundary Sweep
+
+- **Crates:** `so-special`, `so-dist`, `so-formula`, `so-stats`, `so-reg`, `so-multivar`, `so-survival`, `so-learners`, `so-tsa`, `so-panel`, `so-causal`, `so-bayes`
+- **Mathematical hazards:** Systematic adversarial auditing across all 12 pre-existing crates uncovered 31 boundary failure modes, including:
+  - `NoncentralF` series stalling for `14 s` at large noncentrality parameters;
+  - Frank copula density/CDF cancellation at extreme $\theta$;
+  - Zero-weight observations leaking into WLS / GLM / CR2 effective degrees of freedom;
+  - Underdispersed NB2 / ZINB / Hurdle silent boundary corruption and Tobit micro-censoring scale distortion;
+  - SEM heterogeneous indicator-scale distortion and `PiecewiseExponential` shift-sign overflow;
+  - Un-equilibrated IV projections (`KP rk`, `Hansen J`, `C`-statistic, `Anderson-Rubin`), `AdviMode::FullRank` multi-scale Cholesky instability, and extreme small-scale drift across `so-learners`, `so-tsa`, `so-causal`, `so-panel`, and `so-bayes`.
+- **StatOxide contract:** Every boundary is resolved with exact algebraic reformulation or power-of-two equilibration: 3-regime `NoncentralF` saddlepoint (**`14 s -> 0.0 ms`**), 80-digit-verified Frank copula, exact zero-weight row exclusion, scale-equivariant Tobit / SEM / IV / survival / learners / TSA / Bayes solvers, and explicit `SoError` rejection on underdispersed or non-identifiable boundaries.
+- **CI targets:** [`crates/statoxide/tests/legacy_p0_a_hardening.rs`](../../crates/statoxide/tests/legacy_p0_a_hardening.rs) (18 boundaries + audit regressions), [`crates/statoxide/tests/legacy_p0_b_hardening.rs`](../../crates/statoxide/tests/legacy_p0_b_hardening.rs) (13 boundaries + audit regressions).
+
+---
+
+## V18 — Hot-Loop Primitives, Low-Rank or NaN Shrinkage and Hannan-Rissanen ARMA
+
+- **Crates:** `so-stats`, `so-infer`, `so-multivar`, `so-tsa`
+- **Mathematical / performance hazards:**
+  1. High-frequency slice loops that sort copies on every quantile query, materialize `Sample` objects for simple mean HAC tests, or allocate $N \times N$ covariance matrices when $T \ll N$ waste orders of magnitude in latency and RAM.
+  2. Pairwise-complete covariance matrices with missing (`NaN`) entries can be indefinite (negative eigenvalues), tiny-half-life EWMA weights suffer $1 - (1 - \alpha)$ cancellation and historical-outlier leakage, and fast Hannan–Rissanen ARMA estimates can yield non-stationary/non-invertible roots unless verified by exact Schur–Cohn stability checks.
+- **StatOxide contract:**
+  - Zero-allocation slice primitives: `quantile_sorted` (**`25.88 ns`** at $n = 2520$, $O(1)$ boundary guards matching R1–R9), `pearson_corr` (**`0.864 µs`** at $n = 1000$, $n = 2$ &amp; scale-invariant), `spearman_corr`, and `hac_mean_test` (**`1.438 µs`** at $n = 252, L = 5$, matching R `sandwich::NeweyWest` and `so-infer::Estimate::infer`, subnormal/offset-guarded).
+  - Dual-Gram `ledoit_wolf_cov_low_rank` (**`12.27 ms`**, ~6.5 MB peak at $T = 250, N = 3000$, zero $N \times N$ allocation), `ledoit_wolf_cov_pairwise_nan` (exact linear-shrinkage PSD floor), and `ewma_cov` (cancellation-free $D_{\text{rel}}$, skipping zero-weight historical outliers).
+  - Exact Schur–Cohn `is_ar_stationary` and `hannan_rissanen_arma` (**`36.58 µs`** at $n = 252, p = 2, q = 1$, enforcing stationarity/invertibility and huge-offset invariance).
+- **CI target:** [`crates/statoxide/tests/issues_6_to_8_downstream.rs`](../../crates/statoxide/tests/issues_6_to_8_downstream.rs).
 
 ---
 

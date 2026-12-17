@@ -16,7 +16,7 @@ Pure-Rust causal inference for [StatOxide](https://github.com/EthanNOV56/StatOxi
 
 ```toml
 [dependencies]
-so-causal = \"0.5.0\"
+so-causal = "0.6.0"
 ```
 
 ## Documentation

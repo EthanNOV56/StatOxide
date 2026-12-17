@@ -1,9 +1,9 @@
 # StatOxide User Guide
 
-Welcome to the **StatOxide (`0.5.0`) User Guide** ([`https://statoxide.ethannov56.dev`](https://statoxide.ethannov56.dev)). StatOxide serves Rust, Python, and R practitioners plus statistical algorithm contributors from a single pure-Rust numerical stack:
+Welcome to the **StatOxide (`0.6.0`) User Guide** ([`https://statoxide.ethannov56.dev`](https://statoxide.ethannov56.dev)). StatOxide serves Rust, Python, and R practitioners plus statistical algorithm contributors from a single pure-Rust numerical stack:
 
-- **Rust practitioners** consuming the pure-Rust `statoxide` umbrella crate directly (**807** curated `prelude` symbols across all 17 kernel &amp; domain crates, including composable `so-infer`).
-- **Python practitioners** consuming the thin `abi3-py311` facade (`import statoxide as so`; **15** submodules including **`so.infer`** + `statoxide.bayes_dsl.Model`, **552** unique exported symbols) with borrowed dense NumPy buffers, Arrow PyCapsule ingestion (Polars, PyArrow, Pandas), GIL-free multithreaded Rust execution, and optional scikit-learn nuisance estimator callbacks.
+- **Rust practitioners** consuming the pure-Rust `statoxide` umbrella crate directly (**840** curated `prelude` symbols across all 17 kernel &amp; domain crates, including composable `so-infer`).
+- **Python practitioners** consuming the thin `abi3-py311` facade (`import statoxide as so`; **15** submodules including **`so.infer`** + `statoxide.bayes_dsl.Model`, **553** unique exported symbols) with borrowed dense NumPy buffers, Arrow PyCapsule ingestion (Polars, PyArrow, Pandas), GIL-free multithreaded Rust execution, and optional scikit-learn nuisance estimator callbacks.
 - **R practitioners** consuming the companion native R package **[`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide)** (`savvy` + `{nanoarrow}`; **15/15** locked domains including **`so$infer`**, **135** exports, **168** `so$` bindings, **49** user S3 methods, **1,580** `testthat` tests, `R CMD check` `0/0/0`) with zero-copy column-major R matrix borrowing, explicit R `NA` validation, single-truth `so-formula`, base S3/`{broom}` methods, and the locked `so$` namespace.
 - **Statistical contributors** running **`so-r2`** (`cargo install so-r2`) to trace unmodified R reference estimators, synthesize exact `so-autodiff` analytical gradients (`ReverseGraph` + `ForwardDual`), optionally emit `--infer-adapter` wrappers, and generate panic-free StatOxide Rust modules with standalone R-oracle parity tests.
 
@@ -23,10 +23,10 @@ Or select granular Cargo features in your `Cargo.toml` so your application compi
 
 ```toml
 # Default: enables `full` (all 8 kernel crates + all 9 domain crates)
-statoxide = "0.5.0"
+statoxide = "0.6.0"
 
 # Granular domains only:
-statoxide = { version = "0.5.0", default-features = false, features = ["reg", "panel", "causal"] }
+statoxide = { version = "0.6.0", default-features = false, features = ["reg", "panel", "causal"] }
 
 # Or track the main repository directly:
 statoxide = { git = "https://github.com/EthanNOV56/StatOxide.git" }
@@ -307,7 +307,7 @@ lam_max = so.optim.compute_lambda_max(X_en, y_en, alpha=0.5)
 path = so.optim.solve_elastic_net_path(X_en, y_en, lambdas=np.geomspace(lam_max, lam_max * 0.01, 20), alpha=0.5)
 ```
 
-### 4.6 Composable Three-Paradigm Inference (`infer`, Verified `0.5.0`-Candidate)
+### 4.6 Composable Three-Paradigm Inference (`infer`)
 
 `so-infer` unifies **first-order influence-function propagation** (single-stage, multi-stage `UpstreamPullback` for `OlsStage`/`LogitStage`/external plugins, streaming `infer_contrasts`/`infer_coefs`, and `HC0`/`CR0`/`HAC`/`DriscollKraay` without refitting), **$O(m)$-scratch paired nonparametric resampling** (`ResamplingPlan`, pole-guarded BCa with centered `jackknife_deltas`), and **joint Bayesian posterior pairing** (`PosteriorDrawPlan`, `PosteriorEstimate`) behind one machine-readable `EvidenceReport` (`schema_version = 1`).
 
@@ -801,7 +801,7 @@ See the [so-r2 Compiler Specification](../developer/specifications/surface/so-r2
 
 - [Project Overview, Capability Matrix &amp; Benchmarks](../../README.md)
 - [Documentation Hub](../README.md)
-- [Public Verification Corpus (V1–V10)](../verification/README.md)
+- [Public Verification Corpus (V1–V18)](../verification/README.md)
 - [Architecture Overview](../developer/architecture/overview.md)
 - [ADR-002: Native R Surface & `so-r2` Compiler](../developer/decisions/ADR-002-r-surface-and-so-r2-compiler.md)
 - [ADR-003: Composable First-Order Inference (`so-infer`)](../developer/decisions/ADR-003-composable-inference.md)

@@ -1,6 +1,6 @@
 # Developer Documentation
 
-This section holds the authoritative architecture, verification, decision, crate specification, and mathematical algorithm design documentation for **StatOxide (`0.5.0`)** ([`https://statoxide.ethannov56.dev`](https://statoxide.ethannov56.dev)) contributors and maintainers across the **20-crate** workspace (`137` external Cargo dependencies, **0** `rand` crates, **807** Rust `prelude` symbols, **552** Python symbols across **15** submodules, **26/26** `so-r2` tests incl. `--infer-adapter`, **439** Rust tests, **46** Python surface tests, and **607** live Python/R oracles) and companion R repository **[`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide)** (**15/15** locked domains, **135** exports, **168** `so$` bindings, **49** user S3 methods, **1,580** `testthat` tests, `R CMD check` `0/0/0`).
+This section holds the authoritative architecture, verification, decision, crate specification, and mathematical algorithm design documentation for **StatOxide (`0.6.0`)** ([`https://statoxide.ethannov56.dev`](https://statoxide.ethannov56.dev)) contributors and maintainers across the **20-crate** workspace (`137` external Cargo dependencies, **0** `rand` crates, **840** Rust `prelude` symbols, **553** Python symbols across **15** submodules, **26/26** `so-r2` tests incl. `--infer-adapter`, **527** Rust tests, **51** Python surface tests, and **607** live Python/R oracles) and companion R repository **[`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide)** (**15/15** locked domains, **135** exports, **168** `so$` bindings, **49** user S3 methods, **1,580** `testthat` tests, `R CMD check` `0/0/0`).
 
 ---
 
@@ -8,8 +8,8 @@ This section holds the authoritative architecture, verification, decision, crate
 
 ### Architecture &amp; Verification
 - **[Architecture Overview](architecture/overview.md)** — Complete 3-tier **20-crate** workspace DAG (`kernel` &rarr; `domain` &rarr; `surface`) + companion `r-statoxide` repository, zero-copy memory &amp; Arrow PyCapsule / `{nanoarrow}` interop model, pure-Rust numerical &amp; autodiff engine, and multi-surface synchronization contract.
-- **[Verification &amp; Oracle Parity Framework](architecture/verification-and-oracles.md)** — Live cross-ecosystem verification oracles (**439** Rust tests, **46** Python surface tests, **607** live Python/R ecosystem oracles with `0` xfail, and **1,580** R `testthat` tests), numerical tolerance matrix, `--release` benchmark suite, and automated policy gates.
-- **[Public Verification Corpus (V1–V10)](../verification/README.md)** — Reproducible adversarial numerical boundary proofs, multi-stage pullback &amp; resampling verification, and reproducibility manifest.
+- **[Verification &amp; Oracle Parity Framework](architecture/verification-and-oracles.md)** — Live cross-ecosystem verification oracles (**527** Rust tests, **51** Python surface tests, **607** live Python/R ecosystem oracles with `0` xfail, and **1,580** R `testthat` tests), numerical tolerance matrix, `--release` benchmark suite, and automated policy gates.
+- **[Public Verification Corpus (V1–V18)](../verification/README.md)** — Reproducible adversarial numerical boundary proofs, multi-stage pullback &amp; resampling verification, and reproducibility manifest.
 
 ### Architecture Decision Records (ADRs)
 - **[ADR Index](decisions/README.md)** — Append-only record of structural architectural decisions.

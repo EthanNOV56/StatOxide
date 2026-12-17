@@ -16,7 +16,7 @@ Pure-Rust survival and reliability analysis for [StatOxide](https://github.com/E
 
 ```toml
 [dependencies]
-so-survival = \"0.5.0\"
+so-survival = "0.6.0"
 ```
 
 ## Documentation

@@ -19,19 +19,19 @@ Every design note follows five core sections:
 ## Algorithm Design Note Registry
 
 > [!NOTE]
-> **16 Algorithm Design Notes (`0.4.0` + `0.5.0`-Candidate `so-infer`):** All **7 Tier 1 Kernel (`kernel/`)** design notes (6 shipped in `0.4.0` + `so-infer` influence functions &amp; multi-stage pullbacks verified for `0.5.0`) and all **9 Tier 2 Modeling Domain (`domain/`)** design notes are authored, implemented, and verified against **607 live external oracle tests (0 xfail)**.
+> **16 Algorithm Design Notes (`0.4.0`–`0.6.0`):** All **7 Tier 1 Kernel (`kernel/`)** design notes (including `so-infer` influence functions &amp; multi-stage pullbacks) and all **9 Tier 2 Modeling Domain (`domain/`)** design notes are authored, implemented, and verified against **607 live external oracle tests (0 xfail)** and **V1–V18** adversarial boundaries.
 
 ### Tier 1 — Kernel (`kernel/`, 7 Notes)
 
 | Topic | Crate | Design Note | Wave / Track | Status |
 | :--- | :--- | :--- | :---: | :--- |
 | Special Functions, Tail Asymptotics, Inverses, Quadrature &amp; Bluestein FFT | `so-special` | [kernel/special-functions.md](kernel/special-functions.md) | W1 | **Shipped (`0.4.0`)** |
-| Rank-Revealing Decompositions, Matrix Equations, Banded/Sparse Cholesky &amp; CG-Accelerated HDFE | `so-linalg` | [kernel/hdfe-and-decompositions.md](kernel/hdfe-and-decompositions.md) | W1 / P3B | **Shipped (`0.4.0`)**; HDFE upgrades in `0.5.0`-candidate |
+| Rank-Revealing Decompositions, Matrix Equations, Banded/Sparse Cholesky &amp; CG-Accelerated HDFE | `so-linalg` | [kernel/hdfe-and-decompositions.md](kernel/hdfe-and-decompositions.md) | W1 / P3B / V14 | **Shipped (`0.4.0`–`0.6.0`)** |
 | Dual/Hyper-Dual Arithmetic, Static Compiled Reverse-Mode AD, Cholesky Pullback &amp; Forward-over-Reverse HVP | `so-autodiff` | [kernel/autodiff-graph.md](kernel/autodiff-graph.md) | W1 | **Shipped (`0.4.0`)** |
 | Optimization Solvers: Strong Wolfe, L-BFGS-B, Trust-Region Newton-CG, QR-IRLS, Strong-Rules CD, FISTA &amp; Mehrotra IPM LP/QP | `so-optim` | [kernel/optimization-solvers.md](kernel/optimization-solvers.md) | W1 | **Shipped (`0.4.0`)** |
 | Wilkinson–Rogers Formula Algebra, Orthogonal Contrasts &amp; QR-Projected Natural Cubic Splines | `so-formula` | [kernel/formula-and-splines.md](kernel/formula-and-splines.md) | W1 | **Shipped (`0.4.0`)** |
 | Tail-Accurate Distributions, Exact Samplers, Matrix-Variate Priors &amp; Unconstrained Bijector Jacobians | `so-dist` | [kernel/distributions-and-bijectors.md](kernel/distributions-and-bijectors.md) | W1 | **Shipped (`0.4.0`)** |
-| First-Order Influence Functions, Multi-Stage Pullbacks, Composable HAC &amp; Paired Resampling | `so-infer` | [kernel/influence-functions.md](kernel/influence-functions.md) | ADR-003 | **Verified (`0.5.0`-candidate)** |
+| First-Order Influence Functions, Multi-Stage Pullbacks, Composable HAC &amp; Paired Resampling | `so-infer` | [kernel/influence-functions.md](kernel/influence-functions.md) | ADR-003 | **Shipped (`0.5.0`–`0.6.0`)** |
 
 ### Tier 2 — Modeling Domains (`domain/`, 9 Notes)
 

@@ -70,4 +70,4 @@ Because `statoxide` (Rust), `so-py` (Python `abi3-py311`), and companion [`r-sta
 
 ---
 
-[Back to Verification Corpus](README.md) &bull; [Composable Inference &amp; Resampling](composable-inference-and-resampling.md) &bull; [Adversarial Numerical Boundaries (V1–V10)](adversarial-numerical-boundaries.md)
+[Back to Verification Corpus](README.md) &bull; [Composable Inference &amp; Resampling](composable-inference-and-resampling.md) &bull; [Adversarial Numerical Boundaries (V1–V18)](adversarial-numerical-boundaries.md)

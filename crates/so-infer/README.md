@@ -10,7 +10,7 @@ Composable three-paradigm statistical inference kernel (`#![forbid(unsafe_code)]
 
 ```toml
 [dependencies]
-so-infer = "0.5.0"
+so-infer = "0.6.0"
 ```
 
 ## Capabilities

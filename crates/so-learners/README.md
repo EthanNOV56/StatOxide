@@ -16,7 +16,7 @@
 
 ```toml
 [dependencies]
-so-learners = \"0.5.0\"
+so-learners = "0.6.0"
 ```
 
 ## Documentation

@@ -6,7 +6,7 @@
 
 **StatOxide** is a pure-Rust statistical computing library covering foundational numerical kernels, composable multi-paradigm inference, classical and modern econometrics, time series, pure-Rust nuisance learners, causal inference, survival analysis, multivariate modeling, and Bayesian probabilistic programming.
 
-`statoxide` is the `#![forbid(unsafe_code)]` pure-Rust umbrella crate re-exporting all **17** `kernel` and `domain` workspace crates (`8` kernel + `9` domain) behind granular Cargo feature flags together with a curated `statoxide::prelude` (**807** symbols in `0.5.0`).
+`statoxide` is the `#![forbid(unsafe_code)]` pure-Rust umbrella crate re-exporting all **17** `kernel` and `domain` workspace crates (`8` kernel + `9` domain) behind granular Cargo feature flags together with a curated `statoxide::prelude` (**840** symbols in `0.6.0`).
 
 ## Quickstart
 
@@ -14,14 +14,14 @@ Add `statoxide` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-statoxide = "0.5.0"
+statoxide = "0.6.0"
 ```
 
 Or compile only the crates you need (`so-core` is always enabled):
 
 ```toml
 [dependencies]
-statoxide = { version = "0.5.0", default-features = false, features = ["reg", "stats"] }
+statoxide = { version = "0.6.0", default-features = false, features = ["reg", "stats"] }
 ```
 
 ### 1. Formula OLS on Zero-Copy `TableView`
@@ -116,7 +116,7 @@ fn main() -> SoResult<()> {
 
 - **Documentation Site:** <https://statoxide.ethannov56.dev>
 - **API Documentation:** <https://docs.rs/statoxide>
-- **Verification Corpus (V1–V10):** <https://github.com/EthanNOV56/StatOxide/tree/main/docs/verification>
+- **Verification Corpus (V1–V18):** <https://github.com/EthanNOV56/StatOxide/tree/main/docs/verification>
 - **Repository &amp; User Guides:** <https://github.com/EthanNOV56/StatOxide>
 - **Changelog:** <https://github.com/EthanNOV56/StatOxide/blob/main/CHANGELOG.md>
 - **Python Bindings (`pip install statoxide`):** <https://pypi.org/project/statoxide/>

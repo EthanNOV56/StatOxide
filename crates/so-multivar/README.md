@@ -16,7 +16,7 @@ Pure-Rust multivariate statistics, dimension reduction, structural equation mode
 
 ```toml
 [dependencies]
-so-multivar = \"0.5.0\"
+so-multivar = "0.6.0"
 ```
 
 ## Documentation

@@ -19,7 +19,7 @@
 - **Zero mandatory runtime dependencies** — ships self-contained native `abi3` wheels for Python 3.11–3.14 on Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`), and Windows (`x64`).
 - **Zero-copy data interchange** — borrows NumPy buffers directly and ingests **Polars**, **PyArrow**, and **Pandas** tables through the **Arrow PyCapsule** (`__arrow_c_array__` / `__arrow_c_stream__`) protocol.
 - **GIL-released parallel Rust kernels** — heavy numerical routines release Python's GIL and parallelize deterministically via Rayon with bit-frozen pure-Rust ChaCha8 `SoRng` reproducibility.
-- **Full `.pyi` type stubs (`py.typed`)** across **15** native submodules (**552** unique exported symbols in `0.5.0`, including `statoxide.infer`) plus the Pythonic `statoxide.bayes_dsl` context manager.
+- **Full `.pyi` type stubs (`py.typed`)** across **15** native submodules (**553** unique exported symbols in `0.6.0`, including `statoxide.infer`) plus the Pythonic `statoxide.bayes_dsl` context manager.
 
 ## Installation
 
@@ -157,7 +157,7 @@ print("PSIS-LOO ELPD:", round(idata.psis_loo()["elpd_loo"], 2))
 ## Links &amp; Documentation
 
 - **Documentation Site:** <https://statoxide.ethannov56.dev>
-- **Verification Corpus (V1–V10):** <https://github.com/EthanNOV56/StatOxide/tree/main/docs/verification>
+- **Verification Corpus (V1–V18):** <https://github.com/EthanNOV56/StatOxide/tree/main/docs/verification>
 - **GitHub Repository:** <https://github.com/EthanNOV56/StatOxide>
 - **User &amp; Developer Guides:** <https://github.com/EthanNOV56/StatOxide/tree/main/docs>
 - **Changelog:** <https://github.com/EthanNOV56/StatOxide/blob/main/CHANGELOG.md>

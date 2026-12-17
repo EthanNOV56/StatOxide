@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-17
+
+### Added
+- **Paired Block &amp; Panel Bootstrap, Künsch BoB-ACF &amp; Streaming SPA/MCS (`so-infer`, `so-stats`, `so-tsa`, `so-reg`, `so-py`):**
+  - Added nominal `BlockBootstrapPlan` supporting regular-axis `TimeBlock` (`MovingBlock`, `CircularBlock`, `Stationary`) and Gonçalves (2011) `PanelTimeBlock` (CSR calendar multiplicities with exact row-permutation invariance), sharing counter-keyed `SoRng::replicate_stream` worlds across `so-stats`, `so-tsa`, and `so-reg`, and unconditionally rejecting i.i.d. `BootstrapCiMethod::Bca` on serially dependent schemes (`SoError::UnsupportedOperation`).
+  - Added replicate-local Sterbenz-anchored `bootstrap_sharpe_with_plan` and `bootstrap_sd_with_plan`, stitch-bias-free Künsch Blocks-of-Blocks `bootstrap_acf_with_plan`, and Python `statoxide.infer` / `statoxide.tsa` bindings.
+  - Upgraded `spa_test` and `model_confidence_set` in `so-tsa` to stream over $O(T)$ per-thread scratch memory (`152.6 MiB` avoided at $T = 10{,}000, B = 2{,}000$) via shared block-bootstrap internals.
+- **Cross-Domain Composable `so-infer` Integration (`so-infer`, `so-causal`, `so-panel`, `so-survival`, `so-py`):**
+  - Connected `DmlPlr` and `DmlIrm` (`so-causal`) into `so-infer::Estimate` with cluster-aware cross-fitting folds and verified ATTE $p$-orthogonality scores.
+  - Connected `PreparedFeOls` (`so-panel`) into `so-infer::Estimate` with exact LSDV and Driscoll–Kraay parity, TWFE $X \mapsto X + F\Gamma$ invariance, and Conley–Taber boundary guards.
+  - Connected `CoxPhModel` and `CoxTimeVarying` (`so-survival`) into `so-infer::Estimate` with exact Breslow (1-pass prefix-sum with cluster-leverage guard) and Efron Lin–Wei score residuals matching R `survival::coxph(..., robust = TRUE)` to `<= 1e-16` plus monotone likelihood separation rejection.
+- **Hot-Loop Slice Primitives, Gram-Matrix Regularization, Low-Rank/NaN Shrinkage &amp; Hannan–Rissanen ARMA (`so-stats`, `so-infer`, `so-optim`, `so-reg`, `so-multivar`, `so-tsa`):**
+  - Added zero-allocation slice primitives: `quantile_sorted` (`R1`–`R9` with $O(1)$ boundary guards, `25.88 ns` at $n = 2520$), `pearson_corr` (`0.864 µs` at $n = 1000$, $n = 2$ &amp; scale-invariant), `spearman_corr`, and `hac_mean_test` (`1.438 µs` at $n = 252, L = 5$, sharing `so-infer`'s `hac_kernel_weight` engine).
+  - Added equilibrated `GramSufficientStats`, $O(p^2)$ `solve_elastic_net_gram_path` (`0.1198 ms` 5-fold × 20-$\lambda$ CV at $p = 10$), `RidgeModel::fit_gram`, and `RidgeModel::fit_non_negative` (active-set NNLS Ridge).
+  - Added dual-Gram `ledoit_wolf_cov_low_rank` (`12.27 ms`, ~6.5 MB peak at $T = 250, N = 3000$, zero $N \times N$ allocation), `ledoit_wolf_cov_pairwise_nan` (exact linear-shrinkage PSD floor), and `ewma_cov` (cancellation-free $D_{\text{rel}}$ skipping zero-weight historical outliers).
+  - Added exact Schur–Cohn `is_ar_stationary` and two-stage `hannan_rissanen_arma` (`36.58 µs` at $n = 252, p = 2, q = 1$, enforcing stationarity/invertibility).
+- **Explicit-Parallelism Linear Algebra (`so-linalg`):** Added safe direct `faer::linalg` explicit-`Par` factorizations (`_with_par` on `SvdSolver`, `SymEigSolver`, `ColPivQrSolver`, `CholeskySolver`, `LuSolver`, `gram_xtx`, `gram_xtwx`) with a FLOP threshold and outer-Rayon nesting guard, cutting `SvdSolver(2000×38)` from `530.6 ms` to `1.09–1.52 ms` (`~127×` speedup), alongside optional default-on `rayon` feature gating.
+- **Verification Corpus Expansion (`V11–V18`) &amp; Issue Templates:** Expanded `docs/verification/` from `V1–V10` to **`V1–V18`** covering all `0.6.0` numerical boundaries and benchmarks; expanded `.github/ISSUE_TEMPLATE/` with structured language bug, feature/documentation, and statistical contract forms; expanded `statoxide::prelude` to **840** symbols and Python `statoxide` to **553** symbols (**527** Rust tests, **51** Python surface tests).
+
+### Fixed
+- **Tail-Accurate Incomplete Beta &amp; Student-$t$ Asymptotics (`so-special`, `so-dist`):** Implemented even-contracted Jacobi CF (TOMS 708), 5th-order Temme asymptotic expansion, rising-Pochhammer complement, and symmetric `ln_1p` prefactor in `betainc`, restoring full-precision tails in `StudentT`, `FisherF`, `BetaPrime`, `NoncentralT`, and `NoncentralF` up to $\nu = 10^{200}$.
+- **Scale &amp; Shift Equivariance Across `so-stats` and `so-multivar`:** Applied exact power-of-two equilibration, Sterbenz-anchored centering, cancellation-free anisotropy, and constant-plateau guards across `pearson_r`, `corr_matrix`, `skewness`, `kurtosis`, `variance`, `std_dev`, `quantile`/`describe`/`mad`, `ledoit_wolf_cov`, and `oas_cov` across $[10^{-100}, 10^{100}]$.
+- **Continuous Ridge Rank Truncation (`so-reg`):** Applied continuous SVD rank truncation across all $\lambda \ge 0$ and accurate two-part centering in `RidgeModel`, eliminating `1e14` blow-up at $\lambda = 0$ on rank-deficient designs.
+- **31 Legacy Numerical Boundary Fixes Across 12 Crates (`so-special`, `so-dist`, `so-formula`, `so-stats`, `so-reg`, `so-multivar`, `so-survival`, `so-learners`, `so-tsa`, `so-panel`, `so-causal`, `so-bayes`):**
+  - Replaced slow `NoncentralF` series with a 3-regime saddlepoint/normal dispatch (`14 s -> 0.0 ms`); hardened Inverse Gaussian `erfcx` tails, NB2/ZINB/Hurdle underdispersion boundaries, Frank copula extreme-$\theta$ parity, and natural spline / `FormulaEncoding` scale invariance.
+  - Fixed zero-weight row exclusion and effective degrees of freedom across WLS, GLM, and CR2; hardened Tobit micro-censoring, SEM heterogeneous indicator scaling, `PiecewiseExponential` shift-sign overflow, pre-projection IV equilibration (`KP rk`, `Hansen J`, `C`-statistic, `Anderson-Rubin`), `AdviMode::FullRank` multi-scale Cholesky stability, and extreme small/large-scale boundaries across `so-learners`, `so-tsa`, `so-panel`, `so-causal`, `so-survival`, and `so-bayes`.
+
 ## [0.5.0] - 2026-12-16
 
 ### Added

@@ -11,7 +11,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! statoxide = { version = "0.5.0", default-features = false, features = ["reg", "stats"] }
+//! statoxide = { version = "0.6.0", default-features = false, features = ["reg", "stats"] }
 //! ```
 //!
 //! | Feature | Tier | Crate | Scope |

@@ -376,7 +376,7 @@ def build_nav_groups(pages: list[DocPage]) -> list[NavGroup]:
             ),
         ),
         NavGroup(
-            "Verification Corpus (V1–V10)",
+            "Verification Corpus (V1–V18)",
             _pick(
                 [
                     ("Corpus Index", "docs/verification/index.html"),
@@ -386,7 +386,7 @@ def build_nav_groups(pages: list[DocPage]) -> list[NavGroup]:
                         "docs/verification/composable-inference-and-resampling.html",
                     ),
                     (
-                        "Adversarial Boundaries (V1–V10)",
+                        "Adversarial Boundaries (V1–V18)",
                         "docs/verification/adversarial-numerical-boundaries.html",
                     ),
                     ("Reproducibility & Benchmarks", "docs/verification/reproducibility-manifest.html"),
@@ -1204,13 +1204,13 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
   </p>
   <div class="pill-row">
     <span class="pill">MIT OR Apache-2.0</span>
-    <span class="pill pill-accent">v0.5.0</span>
+    <span class="pill pill-accent">v0.6.0</span>
     <span class="pill">20 Pure-Rust Crates</span>
     <span class="pill">#![forbid(unsafe_code)] (19/20 crates)</span>
   </div>
   <div class="cta-row">
     <a class="btn btn-primary" href="docs/user-guide/index.html">Read User Guide</a>
-    <a class="btn btn-secondary" href="docs/verification/index.html">Verification Corpus (V1–V10)</a>
+    <a class="btn btn-secondary" href="docs/verification/index.html">Verification Corpus (V1–V18)</a>
     <a class="btn btn-secondary" href="crates/so-autodiff/index.html">Standalone so-autodiff</a>
     <a class="btn btn-ghost" href="overview.html">Full Capability Matrix</a>
   </div>
@@ -1219,7 +1219,7 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
 <section class="metrics-grid" aria-label="Verified ecosystem metrics">
   <div class="metric-card"><div class="metric-val">20</div><div class="metric-lbl">Workspace Crates</div></div>
   <div class="metric-card"><div class="metric-val">137</div><div class="metric-lbl">External Deps (0 <code>rand</code>)</div></div>
-  <div class="metric-card"><div class="metric-val">439</div><div class="metric-lbl">Rust Tests Passing</div></div>
+  <div class="metric-card"><div class="metric-val">527</div><div class="metric-lbl">Rust Tests Passing</div></div>
   <div class="metric-card"><div class="metric-val">607</div><div class="metric-lbl">Live Oracles (0 xfail)</div></div>
   <div class="metric-card"><div class="metric-val">1,580</div><div class="metric-lbl">Native R Tests</div></div>
   <div class="metric-card"><div class="metric-val">15</div><div class="metric-lbl">Python &amp; R Submodules</div></div>
@@ -1233,11 +1233,11 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
   </a>
   <a class="card" href="docs/verification/composable-inference-and-resampling.html">
     <h3>Composable Inference (<code>so-infer</code>)</h3>
-    <p>Multi-stage pullbacks (<code>OlsStage</code>, <code>LogitStage</code>, external plugins), <code>HC0</code>/<code>CR0</code>/<code>HAC</code>/<code>DriscollKraay</code>, <code>O(m)</code> paired BCa bootstrap, <code>PosteriorEstimate</code>, and <code>EvidenceReport</code>.</p>
+    <p>Multi-stage pullbacks (<code>OlsStage</code>, <code>LogitStage</code>, external plugins), DML/HDFE/Cox PH bridges, <code>HC0</code>/<code>CR0</code>/<code>HAC</code>/<code>DriscollKraay</code>, <code>BlockBootstrapPlan</code>, <code>PosteriorEstimate</code>, and <code>EvidenceReport</code>.</p>
   </a>
   <a class="card" href="docs/verification/adversarial-numerical-boundaries.html">
-    <h3>Verification Corpus (V1–V10)</h3>
-    <p>Ten mathematically proven adversarial boundary benchmarks: BCa pole crossing, <code>1e300</code>-spike rolling QR, HDFE Gram inflation, subgroup HAC zero-padding, and stuck-chain ESS.</p>
+    <h3>Verification Corpus (V1–V18)</h3>
+    <p>Eighteen mathematically proven adversarial boundary benchmarks: BCa pole crossing, TOMS 708/Temme <code>betainc</code>, explicit-<code>Par</code> linalg, paired <code>BlockBootstrapPlan</code>, cross-domain DML/HDFE/Cox, and hot-loop primitives.</p>
   </a>
   <a class="card" href="crates/so-autodiff/index.html">
     <h3>Standalone <code>so-autodiff</code></h3>
@@ -1273,7 +1273,7 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
   </div>
 </div>
 
-<h2 id="verification-highlights">Verification Highlights (V1–V10)<a class="anchor-link" href="#verification-highlights">#</a></h2>
+<h2 id="verification-highlights">Verification Highlights (V1–V18)<a class="anchor-link" href="#verification-highlights">#</a></h2>
 <div class="table-wrap">
   <table>
     <thead>
@@ -1290,6 +1290,14 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
       <tr><td><strong>V8</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v8-joint-posterior-pairing-stuck-chain-fft-ess-cauchy-ratio-guard">Posterior Pairing &amp; ESS</a></td><td>Nominal <code>PosteriorDrawPlan</code>, constant-chain <code>ess_bulk == 1.0</code> short-circuit, Cauchy ratio guard</td></tr>
       <tr><td><strong>V9</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v9-structured-evidencereport-epistemic-split-zero-leak-audit"><code>EvidenceReport</code> v1</a></td><td>Strict epistemic split (<code>verified_checks</code> vs <code>unverified_assumptions</code>) with zero raw-data leakage</td></tr>
       <tr><td><strong>V10</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v10-so-r2-automatic-ad-lowering-infer-adapter-kernel-only-plugin-decoupling"><code>so-r2</code> &amp; External Plugins</a></td><td>10-estimator mature-R 3-way triangulation, <code>--infer-adapter</code>, and kernel-only external plugin rlib proof</td></tr>
+      <tr><td><strong>V11</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v11-tail-accurate-regularized-beta-and-student-t-asymptotics">TOMS 708 / Temme <code>betainc</code></a></td><td>Even-contracted Jacobi CF, 5th-order Temme &amp; rising-Pochhammer <code>StudentT</code> tails up to <code>df = 1e200</code></td></tr>
+      <tr><td><strong>V12</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v12-equilibrated-moments-correlations-and-covariance-shrinkage">Equilibrated Stats &amp; Shrinkage</a></td><td>Power-of-two equilibrated moments, correlations &amp; <code>ledoit_wolf_cov</code> / <code>oas_cov</code> across <code>1e±100</code></td></tr>
+      <tr><td><strong>V13</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v13-continuous-ridge-rank-truncation-and-gram-matrix-regularization">Ridge Rank &amp; Gram CV</a></td><td>Continuous SVD Ridge truncation at <code>lambda &gt;= 0</code> + <code>O(p^2)</code> equilibrated Gram ElasticNet CV (<code>0.1198 ms</code>)</td></tr>
+      <tr><td><strong>V14</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v14-explicit-parallelism-linear-algebra-and-nested-rayon-guard">Explicit-<code>Par</code> Linalg Guard</a></td><td>Direct <code>faer::linalg</code> <code>_with_par</code> + outer-Rayon guard; <code>SvdSolver(2000x38)</code> <code>530.6 ms -&gt; 1.09–1.52 ms</code></td></tr>
+      <tr><td><strong>V15</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v15-paired-block-and-panel-bootstrap-bob-acf-and-streaming-mcsspa">Block/Panel Boot &amp; BoB-ACF</a></td><td><code>BlockBootstrapPlan</code> (<code>PanelTimeBlock</code>), BCa rejection, Künsch BoB-ACF &amp; streaming SPA/MCS (<code>152.6 MiB</code> saved)</td></tr>
+      <tr><td><strong>V16</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v16-cross-domain-composable-inference-for-dml-hdfe-and-cox-ph">Cross-Domain DML/HDFE/Cox</a></td><td>Cluster-fold DML + ATTE orthogonality, <code>PreparedFeOls</code> Conley–Taber, Cox Efron/Breslow Lin–Wei (<code>&lt;= 1e-16</code> vs R)</td></tr>
+      <tr><td><strong>V17</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v17-workspace-wide-legacy-numerical-boundary-sweep">31-Bug Legacy Sweep</a></td><td>3-regime <code>NoncentralF</code> (<code>14 s -&gt; 0.0 ms</code>), 80-digit Frank copula, zero-weight WLS/GLM/CR2, IV/SEM/Bayes hardening</td></tr>
+      <tr><td><strong>V18</strong></td><td><a href="docs/verification/adversarial-numerical-boundaries.html#v18-hot-loop-primitives-low-rank-or-nan-shrinkage-and-hannan-rissanen-arma">Hot-Loop Primitives &amp; HR-ARMA</a></td><td><code>quantile_sorted</code> (<code>25.88 ns</code>), <code>pearson_corr</code> (<code>0.864 us</code>), <code>hac_mean_test</code> (<code>1.438 us</code>), low-rank LW, HR-ARMA (<code>36.58 us</code>)</td></tr>
     </tbody>
   </table>
 </div>
@@ -1297,11 +1305,11 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
     toc = [
         (2, "explore-statoxide", "Explore StatOxide"),
         (2, "install-surfaces", "Install Across Surfaces"),
-        (2, "verification-highlights", "Verification Highlights (V1–V10)"),
+        (2, "verification-highlights", "Verification Highlights (V1–V18)"),
     ]
     plain = (
         "StatOxide statistical computing in pure Rust composable inference "
-        "so-infer so-autodiff so-r2 verification corpus V1-V10 Python R crates"
+        "so-infer so-autodiff so-r2 verification corpus V1-V18 Python R crates"
     )
     _ = out_rel
     return body, toc, plain
@@ -1329,7 +1337,7 @@ def render_shell(
     for grp in nav_groups:
         open_attr = " open" if any(
             out == page.out_rel for _, out in grp.items
-        ) or grp.title in ("Start Here", "Verification Corpus (V1–V10)", "Surfaces & Standalone Crates") else ""
+        ) or grp.title in ("Start Here", "Verification Corpus (V1–V18)", "Surfaces & Standalone Crates") else ""
         links_html: list[str] = []
         for lbl, out in grp.items:
             href = rel_url(page.out_rel, out)

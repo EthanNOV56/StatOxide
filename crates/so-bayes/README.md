@@ -16,7 +16,7 @@ Pure-Rust probabilistic programming language (PPL), Hamiltonian & Sequential Mon
 
 ```toml
 [dependencies]
-so-bayes = \"0.5.0\"
+so-bayes = "0.6.0"
 ```
 
 ## Documentation

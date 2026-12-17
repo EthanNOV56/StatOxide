@@ -38,8 +38,19 @@ Nonparametric resampling in `so-infer` binds every cross-domain bootstrap statis
 - **Cross-Domain Pairing:**
   - `so_stats::bootstrap_subgroup_mean_with_plan` + `so_reg::OlsModel::bootstrap_with_plan` pair cleanly across the same nominal plan (`<= 1e-13` parity against joint reference).
   - Unbalanced `OneWayCluster` bootstrap uses exact variable-$M^{*(b)}$ frequency-multiplicity equilibrated WLS QR (matching expanded-row OLS to $\le 10^{-12}$ and preserving exact location-shift equivariance $\mathrm{SE}(y + 100) = \mathrm{SE}(y)$).
-  - `TimeBlock` (`MovingBlock`, `CircularBlock`, `Stationary`) pairs `so-stats` and `so-tsa` statistics across validated regular `TimeAxis` grids and explicitly rejects unsupported BCa on dependent block schemes (`SoError::UnsupportedOperation`).
+  - `TimeBlock` (`MovingBlock`, `CircularBlock`, `Stationary`) and Gonçalves (2011) `PanelTimeBlock` (CSR calendar multiplicities with exact row-permutation invariance) pair `so-stats`, `so-tsa`, and `so-reg` statistics through `BlockBootstrapPlan` across validated regular `TimeAxis` grids, compute stitch-bias-free Künsch Blocks-of-Blocks `bootstrap_acf_with_plan` and Sterbenz-anchored `bootstrap_sharpe_with_plan`/`bootstrap_sd_with_plan`, and explicitly reject unsupported BCa on dependent block schemes (`SoError::UnsupportedOperation`, [`slice6b_block_bootstrap.rs`](../../crates/statoxide/tests/slice6b_block_bootstrap.rs)).
 - **Deterministic Failure Reduction:** Replicate failures (e.g., a singular resampled OLS design matrix) reduce deterministically to the smallest failing replicate index $b_{\min}$ across 1 vs. 4 Rayon threads.
+
+---
+
+## 2.5 Cross-Domain Composable Inference Bridges (`slice6c_cross_domain_infer.rs`)
+
+Beyond `so-stats` and `so-reg`, `so-infer` bridges directly into causal, panel, and survival estimators without duplicating variance machinery:
+
+- **DoubleML (`DmlPlr`, `DmlIrm` in `so-causal`):** Produces `so-infer::Estimate` handles with cluster-aware cross-fitting folds (preventing cross-fold cluster leakage), exact ATTE $p$-orthogonality score terms, and explicit rejection of non-overlapping or invalid fold structures.
+- **Multi-Way HDFE Panel OLS (`PreparedFeOls` in `so-panel`):** Exposes `so-infer::Estimate` handles matching explicit LSDV and Driscoll–Kraay identities to machine precision while enforcing TWFE $X \mapsto X + F\Gamma$ invariance and Conley–Taber boundary guards.
+- **Cox Proportional Hazards &amp; Time-Varying Models (`CoxPhModel`, `CoxTimeVarying` in `so-survival`):** Emits exact Breslow (1-pass prefix-sum with cluster-leverage guard) and Efron Lin–Wei score residuals matching R `survival::coxph(..., robust = TRUE)` to `<= 1e-16`, while rejecting monotone likelihood separation loudly.
+- **Zero-Allocation Slice HAC (`hac_mean_test` in `so-infer`):** Shares the exact `hac_kernel_weight` engine (`Bartlett`/`Parzen`/`QuadraticSpectral`) with `Estimate::infer`, matching R `sandwich::NeweyWest` and `Estimate::infer` at **`1.438 µs`** ($n = 252, L = 5$, zero heap allocations).
 
 ---
 
@@ -63,4 +74,4 @@ Attaching a `TimeAxis` to a root `Sample` (`Sample::with_time_axis`) enables ser
 
 ---
 
-[Back to Verification Corpus](README.md) &bull; [Cross-Ecosystem Parity](cross-ecosystem-parity.md) &bull; [Adversarial Numerical Boundaries (V1–V10)](adversarial-numerical-boundaries.md)
+[Back to Verification Corpus](README.md) &bull; [Cross-Ecosystem Parity](cross-ecosystem-parity.md) &bull; [Adversarial Numerical Boundaries (V1–V18)](adversarial-numerical-boundaries.md)

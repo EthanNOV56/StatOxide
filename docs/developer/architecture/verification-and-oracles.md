@@ -99,27 +99,27 @@ Every commit and pull request must pass automated repository-wide checks (orches
 - **Strict Lint Ratchet:** `just fmt` and `just lint` (`cargo clippy --workspace --lib --no-deps -- -D warnings` + `ruff check`) enforce zero warnings, no panics/unwraps in library code, and documented `unsafe` boundaries.
 - **Rustdoc &amp; Static Docs Site Gates:** `just doc-check` (`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude so-py --no-deps`) and `just docs-site` (`python3 tools/build_docs_site.py --verify`) enforce zero broken intra-doc links, zero broken HTML links/assets, and zero OSS leaks.
 - **Supply-Chain &amp; License Gate:** `just deny` (`cargo deny check advisories bans sources licenses`) validates [deny.toml](../../../deny.toml) for `MIT OR Apache-2.0`-compatible licenses, security advisories, and banned crates (`137` external crates, `0` `rand` crates).
-- **Test &amp; Oracle Gates:** `just test-rust` (`cargo test --workspace --exclude so-py`), `just test-py`, and `just oracle` (`pytest -m oracle`) run offline golden vectors, V1–V10 adversarial boundary suites, and live cross-ecosystem oracle parity checks.
+- **Test &amp; Oracle Gates:** `just test-rust` (`cargo test --workspace --exclude so-py`), `just test-py`, and `just oracle` (`pytest -m oracle`) run offline golden vectors, V1–V18 adversarial boundary suites, and live cross-ecosystem oracle parity checks.
 
 ---
 
-## 8. Verified Cross-Ecosystem Inventory (`0.5.0` Workspace + `r-statoxide`)
+## 8. Verified Cross-Ecosystem Inventory (`0.6.0` Workspace + `r-statoxide`)
 
-Across the **20-crate** `StatOxide` workspace and the companion **`EthanNOV56/r-statoxide`** R repository, verification spans **439 Rust tests**, **46 Python unit/Arrow/surface tests**, **607 live Python/R ecosystem oracles (`0` failed, `0` xfailed, `0` skipped)**, and **1,580 R `testthat` tests** (`R CMD check` `0/0/0`), catalogued in the **[Public Verification Corpus (V1–V10)](../../verification/README.md)**:
+Across the **20-crate** `StatOxide` workspace and the companion **`EthanNOV56/r-statoxide`** R repository, verification spans **527 Rust tests**, **51 Python unit/Arrow/surface tests**, **607 live Python/R ecosystem oracles (`0` failed, `0` xfailed, `0` skipped)**, and **1,580 R `testthat` tests** (`R CMD check` `0/0/0`), catalogued in the **[Public Verification Corpus (V1–V18)](../../verification/README.md)**:
 
 | Verification Layer | Suite Count &amp; Scope | Verified Count | Location |
 | :--- | :--- | :---: | :--- |
 | **Live External Oracle Suites (Python &amp; R)** | **14** cross-ecosystem suites running side-by-side against `SciPy`, `statsmodels`, `linearmodels`, `arch`, `scikit-learn`, `LightGBM`, `DoWhy`, `DoubleML`, `EconML`, `lifelines`, `PyMC`, `ArviZ`, live `R` (`stats`, `MASS`, `sandwich`, `lmtest`, `survival`), and NIST StRD | **607** (`0 xfail`) | `py-statoxide/tests/oracles/test_*.py` |
-| **Rust Unit, Offline Ecosystem, V1–V10 &amp; `so-r2` Tests** | Core unit tests + **16** offline `ecosystem_*.rs` suites (incl. NIST StRD) + **8** `statoxide` composable-inference / multi-stage / HDFE-rolling / resampling / HAC-posterior-evidence / external-plugin suites + **26** `so-r2` compiler, live-R dogfood (`--infer-adapter`), and 10-estimator mature-R 3-way triangulation tests | **439** | `crates/*/src/**`, `crates/*/tests/*.rs` |
-| **Python Surface, Arrow &amp; Policy Tests** | Zero-copy Arrow PyCapsule interop (Polars, PyArrow, Pandas), AST-verified `.pyi` stub parity across all 15 submodules, Phase 4 `statoxide.infer` / `PosteriorEstimate` / `EvidenceReport` bindings, and workspace policy guard checks | **46** | `py-statoxide/tests/{test_surface.py, test_arrow_interop.py, test_policy_guard.py}` |
+| **Rust Unit, Offline Ecosystem, V1–V18 &amp; `so-r2` Tests** | Core unit tests + **16** offline `ecosystem_*.rs` suites (incl. NIST StRD) + **13** `statoxide` composable-inference / block-bootstrap / cross-domain / numerical-hardening / external-plugin suites + **26** `so-r2` compiler, live-R dogfood (`--infer-adapter`), and 10-estimator mature-R 3-way triangulation tests | **527** | `crates/*/src/**`, `crates/*/tests/*.rs` |
+| **Python Surface, Arrow &amp; Policy Tests** | Zero-copy Arrow PyCapsule interop (Polars, PyArrow, Pandas), AST-verified `.pyi` stub parity across all 15 submodules (**553** symbols), `statoxide.infer` (`BlockBootstrapPlan`, DML/HDFE/Cox PH, `PosteriorEstimate`, `EvidenceReport`) bindings, and workspace policy guard checks | **51** | `py-statoxide/tests/{test_surface.py, test_arrow_interop.py, test_policy_guard.py}` |
 | **Companion R Package (`r-statoxide`) Verification** | **15/15** locked domains (**135** exports, **168** `so$` bindings, **49** user S3 methods) verified across memory/`NA` sentinel hygiene, `{nanoarrow}` zero-copy interop, `so-formula` parity, S3/`{broom}` contracts, `so$infer` Phases 1–4C, and live R parity tests, plus clean `R CMD check` (`0` errors / `0` warnings / `0` notes) | **1,580** (`R CMD check` `0/0/0`) | `https://github.com/EthanNOV56/r-statoxide` (`tests/testthat/`) |
-| **`--release` Benchmark Suites** | **5** end-to-end Wave 1–5 Python benchmark scripts plus Phase 3–5 Rust kernel/memory measurements under a 4-thread budget | **5 scripts + V1–V10** | `py-statoxide/benches/bench_wave*.py`, [Reproducibility Manifest](../../verification/reproducibility-manifest.md) |
+| **`--release` Benchmark Suites** | **5** end-to-end Wave 1–5 Python benchmark scripts plus V1–V18 Rust kernel/memory measurements under a 4-thread budget | **5 scripts + V1–V18** | `py-statoxide/benches/bench_wave*.py`, [Reproducibility Manifest](../../verification/reproducibility-manifest.md) |
 
 ---
 
 ## Related Documentation
 
-- [Public Verification Corpus (V1–V10)](../../verification/README.md)
+- [Public Verification Corpus (V1–V18)](../../verification/README.md)
 - [Architecture Overview](overview.md)
 - [ADR-001: First-Principles Statistical Workspace](../decisions/ADR-001-first-principles-statistical-workspace.md)
 - [ADR-002: Native R Surface (`r-statoxide`) &amp; Pure-Rust R-to-Rust Compiler (`so-r2`)](../decisions/ADR-002-r-surface-and-so-r2-compiler.md)
