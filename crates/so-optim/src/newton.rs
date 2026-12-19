@@ -7,8 +7,7 @@ use so_core::{SoError, SoResult, validate_finite_slice, validate_positive};
 use so_linalg::{ColPivQrSolver, Mat, col_ref_from_slice, col_to_vec, l2_norm};
 
 use crate::traits::{
-    OptimConfig, OptimResult, OptimStatus, TwiceDiffObjective, inf_norm, mat_t_vec_mul,
-    mat_vec_mul, validate_x0, vec_dot,
+    OptimConfig, OptimResult, OptimStatus, TwiceDiffObjective, inf_norm, validate_x0, vec_dot,
 };
 
 /// Configuration for Trust-Region Newton-CG (`minimize_trust_region_ncg`).
@@ -275,7 +274,7 @@ pub fn minimize_trust_region_ncg<F: TwiceDiffObjective + ?Sized>(
                 ));
             };
             steihaug_toint_cg(&g, radius, cg_max, |v, out| {
-                mat_vec_mul(h_ref.as_ref(), v, out);
+                so_linalg::mat_vec_mul_into(h_ref.as_ref(), v, out)?;
                 Ok(())
             })?
         };
@@ -493,7 +492,7 @@ pub fn minimize_levenberg_marquardt<F: LeastSquaresObjective + ?Sized>(
     }
 
     let mut g = vec![0.0_f64; p];
-    mat_t_vec_mul(jac.as_ref(), &r, &mut g);
+    so_linalg::mat_vec_mul_into(jac.as_ref().transpose(), &r, &mut g)?;
 
     // Initialize lambda = initial_damping * max_j (J^T J)_{jj}
     let mut max_diag = 0.0_f64;
@@ -577,7 +576,7 @@ pub fn minimize_levenberg_marquardt<F: LeastSquaresObjective + ?Sized>(
             r.copy_from_slice(&r_trial);
             f = 0.5 * vec_dot(&r, &r);
             jac = obj.jacobian(&x)?;
-            mat_t_vec_mul(jac.as_ref(), &r, &mut g);
+            so_linalg::mat_vec_mul_into(jac.as_ref().transpose(), &r, &mut g)?;
 
             // Nielsen smooth damping update
             let factor = (1.0 - (2.0 * rho - 1.0).powi(3)).max(1.0 / 3.0);

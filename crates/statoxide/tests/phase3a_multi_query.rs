@@ -687,8 +687,20 @@ fn raw_logit_sandwich_vcov(
     let lu = LuSolver::factor(h.as_ref())?;
     let eye = Mat::from_fn(p, p, |i, j| if i == j { 1.0 } else { 0.0 });
     let h_inv = lu.solve_mat(eye.as_ref())?;
-    let v_hc0 = h_inv.as_ref() * meat_hc0.as_ref() * h_inv.as_ref();
-    let v_cr0 = h_inv.as_ref() * meat_cr0.as_ref() * h_inv.as_ref();
+    let v_hc0 = so_linalg::mat_mul(
+        so_linalg::mat_mul(h_inv.as_ref(), meat_hc0.as_ref())
+            .expect("left product")
+            .as_ref(),
+        h_inv.as_ref(),
+    )
+    .expect("sandwich");
+    let v_cr0 = so_linalg::mat_mul(
+        so_linalg::mat_mul(h_inv.as_ref(), meat_cr0.as_ref())
+            .expect("left product")
+            .as_ref(),
+        h_inv.as_ref(),
+    )
+    .expect("sandwich");
     Ok((v_hc0, v_cr0))
 }
 
@@ -911,7 +923,7 @@ fn cholesky_cr0_exact_resum_matches_tiled_fma_addends_and_caller_prefix() {
     let x = Mat::from_fn(n, 3, |i, j| rows_pattern[i][j]);
 
     // Compute xtx_inv_{1,1} identically to EquilibratedChol::inverse so d_tile = [-(1+2^-26), a, 2^-54].
-    let xtx = x.transpose() * x.as_ref();
+    let xtx = so_linalg::gram_xtx(x.as_ref()).expect("Gram matrix");
     let inv_s1 = 1.0 / xtx[(1, 1)].sqrt();
     let xtx_inv_11 = inv_s1 * inv_s1;
     let c = [
@@ -938,14 +950,14 @@ fn cholesky_cr0_exact_resum_matches_tiled_fma_addends_and_caller_prefix() {
         }
     });
 
-    // Probe whether faer runtime matmul uses single-rounding FMA on this CPU (true on AVX2/NEON;
+    // Probe whether LinearSpan matmul uses single-rounding FMA on this CPU (true on AVX2/NEON;
     // on pure SSE2 without FMA, both primary and exact-resum paths still produce bit-identical
     // addends with zero HC0-vs-CR0 divergence).
     let d_probe = Mat::from_fn(3, 1, |j, _| {
         [-(1.0 + 2.0_f64.powi(-26)), a, 2.0_f64.powi(-54)][j]
     });
-    let z_probe = x.as_ref() * d_probe.as_ref();
-    let faer_uses_fma = z_probe[(0, 0)] == 0.0;
+    let z_probe = so_linalg::mat_mul(x.as_ref(), d_probe.as_ref()).expect("FMA probe");
+    let matmul_uses_fma = z_probe[(0, 0)] == 0.0;
 
     // 1. O(1) exact CR0 cancellation: X^T y = 0 => r = y; true CR0 SE is exact 0 (Degenerate).
     //    Clusters 0 & 2 trigger exact re-summation and must stay Degenerate (not false Ok).
@@ -964,7 +976,7 @@ fn cholesky_cr0_exact_resum_matches_tiled_fma_addends_and_caller_prefix() {
         &res_cr0_3[0],
         "chol fma cancel single vs multi",
     );
-    if faer_uses_fma {
+    if matmul_uses_fma {
         assert_eq!(res_cr0_1[0].status, InferenceStatus::Degenerate);
         assert_eq!(res_cr0_1[0].std_error, Some(0.0));
     }
@@ -984,7 +996,7 @@ fn cholesky_cr0_exact_resum_matches_tiled_fma_addends_and_caller_prefix() {
     let sub_cr0_multi = st_sub.infer_contrasts(c_multi.as_ref(), &cr0);
     assert_eq!(sub_hc0.is_ok(), sub_cr0.is_ok());
     assert_eq!(sub_cr0.is_ok(), sub_cr0_multi.is_ok());
-    if faer_uses_fma {
+    if matmul_uses_fma {
         let h = sub_hc0.unwrap();
         let c1 = sub_cr0.unwrap();
         let c3 = sub_cr0_multi.unwrap();
@@ -1008,7 +1020,7 @@ fn cholesky_cr0_exact_resum_matches_tiled_fma_addends_and_caller_prefix() {
     let mut y_big = vec![0.0_f64; n_big];
     // Place the cancelling subnormal block strictly in Tile 1 (rows 2048..2064).
     y_big[2048..2064].copy_from_slice(&y_sub);
-    let xtx_big = x_big.transpose() * x_big.as_ref();
+    let xtx_big = so_linalg::gram_xtx(x_big.as_ref()).expect("Gram matrix");
     let big_inv_s1 = 1.0 / xtx_big[(1, 1)].sqrt();
     let big_inv_11 = big_inv_s1 * big_inv_s1;
     let c_big = [
@@ -1022,7 +1034,7 @@ fn cholesky_cr0_exact_resum_matches_tiled_fma_addends_and_caller_prefix() {
     let big_hc0 = st_big.infer_contrasts(c_big_mat.as_ref(), &hc0);
     let big_cr0 = st_big.infer_contrasts(c_big_mat.as_ref(), &cr0);
     assert_eq!(big_hc0.is_ok(), big_cr0.is_ok());
-    if faer_uses_fma {
+    if matmul_uses_fma {
         assert_eq!(big_hc0.unwrap()[0].status, InferenceStatus::Ok);
         let bc = big_cr0.unwrap();
         assert_eq!(bc[0].status, InferenceStatus::Degenerate);

@@ -80,12 +80,7 @@ enum Helper {
     CheckedIndex1To0,
     CheckedUsize,
     CheckedUsizeF64,
-    MatVecMul,
-    MatMul,
     CrossprodMatVec,
-    CrossprodMatMat,
-    TcrossprodSelf,
-    TcrossprodMatMat,
     VecBinop,
     VecBoolBinop,
     MatBinop,
@@ -644,7 +639,8 @@ impl<'a> FnEmitter<'a> {
         if let IrExprKind::Var(name) = &expr.kind {
             if let Some(pty) = self.ref_params.get(name) {
                 return match pty {
-                    IrType::MatF64 | IrType::ScalarStr | IrType::Formula => {
+                    IrType::MatF64 => format!("{name}.to_owned_mat()"),
+                    IrType::ScalarStr | IrType::Formula => {
                         format!("{name}.to_owned()")
                     }
                     IrType::VecF64 | IrType::VecI64 | IrType::VecBool => format!("{name}.to_vec()"),
@@ -976,9 +972,9 @@ impl<'a> FnEmitter<'a> {
                     (IrType::UnirootResult, "f.root") => format!("{base}.1"),
                     (IrType::Optimize1dResult, "minimum" | "maximum") => format!("{base}.0"),
                     (IrType::Optimize1dResult, "objective") => format!("{base}.1"),
-                    (IrType::SvdResult, "u") => format!("{base}.u().to_owned()"),
+                    (IrType::SvdResult, "u") => format!("{base}.u().to_owned_mat()"),
                     (IrType::SvdResult, "d") => format!("{base}.singular_values().to_vec()"),
-                    (IrType::SvdResult, "v") => format!("{base}.v().to_owned()"),
+                    (IrType::SvdResult, "v") => format!("{base}.v().to_owned_mat()"),
                     _ => {
                         let rf = to_rust_ident(field);
                         if matches!(expr.ty, IrType::VecF64 | IrType::MatF64 | IrType::ScalarStr) {
@@ -1180,16 +1176,14 @@ impl<'a> FnEmitter<'a> {
     fn emit_linalg(&mut self, la: &LinAlgOp) -> String {
         match la {
             LinAlgOp::MatMul(a, b) => {
-                self.helpers.insert(Helper::MatMul);
                 let ar = self.emit_mat_ref(a);
                 let br = self.emit_mat_ref(b);
-                format!("so_r2_mat_mul({ar}, {br})?")
+                format!("so_linalg::mat_mul({ar}, {br})?")
             }
             LinAlgOp::MatVecMul(a, v) => {
-                self.helpers.insert(Helper::MatVecMul);
                 let ar = self.emit_mat_ref(a);
                 let vs = self.emit_vec_slice(v);
-                format!("so_r2_mat_vec_mul({ar}, {vs})?")
+                format!("so_linalg::mat_vec_mul({ar}, {vs})?")
             }
             LinAlgOp::Dot(a, b) => {
                 let as_s = self.emit_vec_slice(a);
@@ -1198,11 +1192,11 @@ impl<'a> FnEmitter<'a> {
             }
             LinAlgOp::Transpose(x) => {
                 let xr = self.emit_mat_ref(x);
-                format!("{xr}.transpose().to_owned()")
+                format!("{xr}.transpose().to_owned_mat()")
             }
             LinAlgOp::CrossprodSelf(x) => {
                 let xr = self.emit_mat_ref(x);
-                format!("so_linalg::gram_xtx({xr})")
+                format!("so_linalg::gram_xtx({xr})?")
             }
             LinAlgOp::CrossprodMatVec(x, y) => {
                 self.helpers.insert(Helper::CrossprodMatVec);
@@ -1211,21 +1205,18 @@ impl<'a> FnEmitter<'a> {
                 format!("so_r2_crossprod_mat_vec({xr}, {ys})?")
             }
             LinAlgOp::CrossprodMatMat(x, y) => {
-                self.helpers.insert(Helper::CrossprodMatMat);
                 let xr = self.emit_mat_ref(x);
                 let yr = self.emit_mat_ref(y);
-                format!("so_r2_crossprod_mat_mat({xr}, {yr})?")
+                format!("so_linalg::mat_mul({xr}.transpose(), {yr})?")
             }
             LinAlgOp::TcrossprodSelf(x) => {
-                self.helpers.insert(Helper::TcrossprodSelf);
                 let xr = self.emit_mat_ref(x);
-                format!("so_r2_tcrossprod_self({xr})")
+                format!("so_linalg::gram_xtx({xr}.transpose())?")
             }
             LinAlgOp::TcrossprodMatMat(x, y) => {
-                self.helpers.insert(Helper::TcrossprodMatMat);
                 let xr = self.emit_mat_ref(x);
                 let yr = self.emit_mat_ref(y);
-                format!("so_r2_tcrossprod_mat_mat({xr}, {yr})?")
+                format!("so_linalg::mat_mul_t({xr}, {yr})?")
             }
             LinAlgOp::SolveVec(a, b) => {
                 let ar = self.emit_mat_ref(a);
@@ -1241,12 +1232,12 @@ impl<'a> FnEmitter<'a> {
             }
             LinAlgOp::Inverse(a) => {
                 let ar = self.emit_mat_ref(a);
-                format!("so_linalg::LuSolver::factor({ar})?.inverse()")
+                format!("so_linalg::LuSolver::factor({ar})?.inverse()?")
             }
             LinAlgOp::CholUpper(a) => {
                 let ar = self.emit_mat_ref(a);
                 format!(
-                    "so_linalg::CholeskySolver::factor({ar})?.lower_factor().transpose().to_owned()"
+                    "so_linalg::CholeskySolver::factor({ar})?.lower_factor().transpose().to_owned_mat()"
                 )
             }
             LinAlgOp::QrSolve(a, b) => {
@@ -1364,7 +1355,7 @@ impl<'a> FnEmitter<'a> {
                 let xs = self.emit_f64_vec_slice(x);
                 let ys = self.emit_f64_vec_slice(y);
                 format!(
-                    "so_linalg::outer_product(so_linalg::col_ref_from_slice({xs}), so_linalg::col_ref_from_slice({ys}))"
+                    "so_linalg::outer_product(so_linalg::col_ref_from_slice({xs}), so_linalg::col_ref_from_slice({ys}))?"
                 )
             }
             LinAlgOp::Det(a) => {
@@ -3413,39 +3404,7 @@ fn emit_helper(out: &mut String, helper: Helper) {
     Ok(n.round() as usize)
 }"#
         }
-        Helper::MatVecMul => {
-            r#"fn so_r2_mat_vec_mul(a: so_linalg::MatRef<'_, f64>, v: &[f64]) -> so_core::SoResult<Vec<f64>> {
-    if a.ncols() != v.len() {
-        return Err(so_core::SoError::DimensionMismatch {
-            context: "matrix-vector product".to_owned(),
-            expected: a.ncols(),
-            actual: v.len(),
-        });
-    }
-    let mut out = vec![0.0_f64; a.nrows()];
-    for (j, &vj) in v.iter().enumerate() {
-        for (i, slot) in out.iter_mut().enumerate() {
-            *slot += a[(i, j)] * vj;
-        }
-    }
-    Ok(out)
-}"#
-        }
-        Helper::MatMul => {
-            r#"fn so_r2_mat_mul(
-    a: so_linalg::MatRef<'_, f64>,
-    b: so_linalg::MatRef<'_, f64>,
-) -> so_core::SoResult<so_linalg::Mat<f64>> {
-    if a.ncols() != b.nrows() {
-        return Err(so_core::SoError::DimensionMismatch {
-            context: "matrix product".to_owned(),
-            expected: a.ncols(),
-            actual: b.nrows(),
-        });
-    }
-    Ok(a * b)
-}"#
-        }
+        // Keep compensated sums for cancellation-prone Xᵀy.
         Helper::CrossprodMatVec => {
             r#"fn so_r2_crossprod_mat_vec(
     x: so_linalg::MatRef<'_, f64>,
@@ -3467,41 +3426,6 @@ fn emit_helper(out: &mut String, helper: Helper) {
         *slot = sum.sum();
     }
     Ok(out)
-}"#
-        }
-        Helper::CrossprodMatMat => {
-            r#"fn so_r2_crossprod_mat_mat(
-    x: so_linalg::MatRef<'_, f64>,
-    y: so_linalg::MatRef<'_, f64>,
-) -> so_core::SoResult<so_linalg::Mat<f64>> {
-    if x.nrows() != y.nrows() {
-        return Err(so_core::SoError::DimensionMismatch {
-            context: "crossprod(X, Y)".to_owned(),
-            expected: x.nrows(),
-            actual: y.nrows(),
-        });
-    }
-    Ok(x.transpose() * y)
-}"#
-        }
-        Helper::TcrossprodSelf => {
-            r#"fn so_r2_tcrossprod_self(x: so_linalg::MatRef<'_, f64>) -> so_linalg::Mat<f64> {
-    x * x.transpose()
-}"#
-        }
-        Helper::TcrossprodMatMat => {
-            r#"fn so_r2_tcrossprod_mat_mat(
-    x: so_linalg::MatRef<'_, f64>,
-    y: so_linalg::MatRef<'_, f64>,
-) -> so_core::SoResult<so_linalg::Mat<f64>> {
-    if x.ncols() != y.ncols() {
-        return Err(so_core::SoError::DimensionMismatch {
-            context: "tcrossprod(X, Y)".to_owned(),
-            expected: x.ncols(),
-            actual: y.ncols(),
-        });
-    }
-    Ok(x * y.transpose())
 }"#
         }
         Helper::VecBinop => {
@@ -5581,6 +5505,38 @@ mod infer_adapter_tests {
             result,
         });
         trace
+    }
+
+    #[test]
+    fn matrix_codegen_owns_transposes_and_propagates_product_errors() {
+        let identity = TracedValue::MatF64 {
+            nrow: 2,
+            ncol: 2,
+            data: vec![
+                TracedFloat(1.0),
+                TracedFloat(0.0),
+                TracedFloat(0.0),
+                TracedFloat(1.0),
+            ],
+        };
+        let trace = make_trace("ops", vec![("X", identity.clone())], identity);
+        let art = compile_r_to_rust(
+            "ops <- function(X) { a <- t(X)\n b <- crossprod(a)\n b %*% a }\n",
+            "ops.R",
+            &trace,
+            &CodegenConfig::default(),
+        )
+        .expect("matrix operations should compile");
+        assert!(art.rust_source.contains(".transpose().to_owned_mat()"));
+        for prefix in ["so_linalg::gram_xtx(", "so_linalg::mat_mul("] {
+            assert!(
+                art.rust_source
+                    .lines()
+                    .any(|line| line.contains(prefix) && line.contains(")?")),
+                "{}",
+                art.rust_source
+            );
+        }
     }
 
     #[test]

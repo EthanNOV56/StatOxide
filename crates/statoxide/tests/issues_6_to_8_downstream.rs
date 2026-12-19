@@ -418,7 +418,7 @@ fn gram_elastic_net_and_non_negative_ridge_match_raw_and_sklearn_oracles() {
     let y = [1.2, 2.5, -0.4, 0.9, 1.8, 0.3, 1.1, -0.9];
 
     // Build raw uncentered sufficient stats and center via center_gram_sufficient_stats.
-    let xtx_raw = gram_xtx(x.as_ref());
+    let xtx_raw = gram_xtx(x.as_ref()).expect("finite Gram matrix");
     let mut xty_raw = vec![0.0_f64; p];
     let mut sum_x = vec![0.0_f64; p];
     let sum_y: f64 = y.iter().sum();
@@ -495,7 +495,7 @@ fn gram_elastic_net_and_non_negative_ridge_match_raw_and_sklearn_oracles() {
         _ => x1[i] + x2[i],
     });
     let y_col = [5.1, 1.8, 13.05, 3.15, 13.9, 10.0];
-    let xtx_col = gram_xtx(x_col.as_ref());
+    let xtx_col = gram_xtx(x_col.as_ref()).expect("finite Gram matrix");
     let mut xty_col = [0.0; 3];
     let mut sx_col = [0.0; 3];
     for i in 0..6 {
@@ -602,7 +602,7 @@ fn ledoit_wolf_cov_low_rank_matches_dense_across_regimes_and_scales() {
     assert!((lr.target_scale - dense.target_scale).abs() <= 1e-13);
     assert!((lr.diag_shift - lr.shrinkage * lr.target_scale).abs() <= 1e-15);
 
-    let mut recon = gram_xtx(lr.factor.as_ref());
+    let mut recon = gram_xtx(lr.factor.as_ref()).expect("finite Gram matrix");
     for i in 0..80 {
         recon[(i, i)] += lr.diag_shift;
     }
@@ -685,7 +685,7 @@ fn ledoit_wolf_cov_low_rank_matches_dense_across_regimes_and_scales() {
 
     assert!((lr_iso.diag_shift - 1.0).abs() <= 1e-15);
     assert!(
-        lr_iso.factor.as_ref().norm_l2() == 0.0,
+        so_linalg::frobenius_norm(lr_iso.factor.as_ref()).expect("finite isotropic factor") == 0.0,
         "isotropic low-rank factor must be identically zero"
     );
     let a_inv = Mat::from_fn(
@@ -833,7 +833,7 @@ fn ewma_cov_matches_pandas_oracle_and_handles_tiny_half_life() {
     assert!(max_abs_diff_mat(cov_sh.as_ref(), oracle_mat.as_ref()) <= 1e-6);
 
     let cov_tiny = ewma_cov(x.as_ref(), 0.001, 0.0).unwrap();
-    assert!(cov_tiny.as_ref().is_all_finite());
+    assert!(so_linalg::validate_finite_mat("cov_tiny", cov_tiny.as_ref()).is_ok());
     // At half_life = 0.001, limit as lam -> 0+ is 0.5 * (x_{T-1} - x_{T-2})(x_{T-1} - x_{T-2})^T.
     for i in 0..3 {
         let diff_i = x[(5, i)] - x[(4, i)];
@@ -1022,7 +1022,7 @@ fn audit_f2_gram_elastic_net_scale_equivariance_and_asymmetric_xy_scales() {
     let x = Mat::from_fn(n, p, |i, j| x_rows[i][j]);
     let y = [1.2, 2.5, -0.4, 0.9, 1.8, 0.3, 1.1, -0.9];
 
-    let xtx_raw = gram_xtx(x.as_ref());
+    let xtx_raw = gram_xtx(x.as_ref()).expect("finite Gram matrix");
     let mut xty_raw = vec![0.0_f64; p];
     let mut sum_x = vec![0.0_f64; p];
     for i in 0..n {
@@ -1299,7 +1299,7 @@ fn release_latency_budgets_for_issues_6_to_8() {
     let p = 10usize;
     let n_fold = 40_000usize;
     let x_syn = Mat::from_fn(200, p, |_, _| rng.standard_normal());
-    let g_base = gram_xtx(x_syn.as_ref());
+    let g_base = gram_xtx(x_syn.as_ref()).expect("finite Gram matrix");
     let mut g_scaled = Mat::from_fn(p, p, |i, j| g_base[(i, j)] * 200.0);
     for i in 0..p {
         g_scaled[(i, i)] += 10.0;
@@ -1393,4 +1393,12 @@ fn release_latency_budgets_for_issues_6_to_8() {
     assert!(ms_gram_cv <= 0.2, "gram 5x20 sweep took {ms_gram_cv:.4} ms");
     assert!(ms_lw <= 35.0, "ledoit_wolf_cov_low_rank took {ms_lw:.2} ms");
     assert!(us_hr <= 50.0, "hannan_rissanen_arma took {us_hr:.2} us");
+}
+
+#[test]
+fn ridge_coefficient_json_roundtrip_preserves_last_bit() {
+    let value = 0.09380460727562143_f64;
+    let json = serde_json::to_string(&value).expect("finite ridge coefficient");
+    let parsed: f64 = serde_json::from_str(&json).expect("serialized coefficient");
+    assert_eq!(parsed.to_bits(), value.to_bits());
 }

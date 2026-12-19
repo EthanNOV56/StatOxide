@@ -606,7 +606,7 @@ impl IvModel {
 
         let beta_2sls = equilibrated_ls_vec(&qr_xhat, &xhat_scales, &y_w)?;
         let bread_2sls = equilibrated_xtx_inv(&qr_xhat, &xhat_scales)?;
-        let hat_xhat = qr_xhat.hat_diag();
+        let hat_xhat = qr_xhat.hat_diag()?;
 
         // Dispatch by estimator family.
         let (coefficients, vcov, df_t_opt, kappa, gmm_objective) = match config.estimator {
@@ -656,8 +656,8 @@ impl IvModel {
                     _ => kappa_min,
                 };
 
-                let xtx = gram_xtx(x_mat.as_ref());
-                let xhat_t_xhat = gram_xtx(x_hat.as_ref());
+                let xtx = gram_xtx(x_mat.as_ref())?;
+                let xhat_t_xhat = gram_xtx(x_hat.as_ref())?;
                 let mut h_k = Mat::from_fn(k, k, |i, j| {
                     (1.0 - kappa_val) * xtx[(i, j)] + kappa_val * xhat_t_xhat[(i, j)]
                 });
@@ -944,7 +944,7 @@ fn prepare_iv_matrices(
 fn scale_rows(m: MatRef<'_, f64>, sqrt_w: Option<&[f64]>) -> Mat<f64> {
     match sqrt_w {
         Some(sw) => Mat::from_fn(m.nrows(), m.ncols(), |i, j| sw[i] * m[(i, j)]),
-        None => m.to_owned(),
+        None => m.to_owned_mat(),
     }
 }
 
@@ -1048,8 +1048,8 @@ fn compute_liml_kappa(
     let proj_z = mat_mul(z_mat, coef_z.as_ref());
     let m_z_y1 = Mat::from_fn(n, m_dim, |i, j| y1[(i, j)] - proj_z[(i, j)]);
 
-    let w0 = gram_xtx(m_x1_y1.as_ref());
-    let w1 = gram_xtx(m_z_y1.as_ref());
+    let w0 = gram_xtx(m_x1_y1.as_ref())?;
+    let w1 = gram_xtx(m_z_y1.as_ref())?;
     let w1_inv_sqrt = sym_inv_sqrt(w1.as_ref())?;
 
     let tmp = mat_mul(w1_inv_sqrt.as_ref(), w0.as_ref());
@@ -1094,7 +1094,7 @@ fn compute_moment_cov_ext(
             | PanelVcovSpec::HC2
             | PanelVcovSpec::HC3
             | PanelVcovSpec::HC4 => {
-                let mut s = gram_xtx(scores.as_ref());
+                let mut s = gram_xtx(scores.as_ref())?;
                 symmetrize(&mut s);
                 Ok((s, Some(df_resid)))
             }
@@ -1113,7 +1113,7 @@ fn compute_moment_cov_ext(
         PanelVcovSpec::Homoskedastic => {
             let rss: f64 = resid.iter().map(|&e| e * e).sum();
             let s2 = rss / (n as f64);
-            let ztz = gram_xtx(z);
+            let ztz = gram_xtx(z)?;
             let mut s = Mat::from_fn(l, l, |i, j| s2 * ztz[(i, j)]);
             symmetrize(&mut s);
             Ok((s, Some(df_resid)))
@@ -1121,7 +1121,7 @@ fn compute_moment_cov_ext(
         PanelVcovSpec::HC2 | PanelVcovSpec::HC3 | PanelVcovSpec::HC4 => {
             // Use HC0 on instrument moments (leverage of Z may equal 1 on dummies).
             let scores = Mat::from_fn(n, l, |i, j| z[(i, j)] * resid[i]);
-            let mut s = gram_xtx(scores.as_ref());
+            let mut s = gram_xtx(scores.as_ref())?;
             symmetrize(&mut s);
             Ok((s, Some(df_resid)))
         }
@@ -1187,7 +1187,7 @@ fn invert_general(a: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
         )));
     }
     let lu = LuSolver::factor(a_eq.as_ref())?;
-    let inv_eq = lu.inverse();
+    let inv_eq = lu.inverse()?;
     // A_eq = D_r A D_c => A^{-1} = D_c A_eq^{-1} D_r.
     Ok(Mat::from_fn(d, d, |i, j| {
         col_scales[i] * inv_eq[(i, j)] * row_scales[j]
@@ -1215,7 +1215,7 @@ fn solve_iv_jive(ctx: &JiveSolveCtx<'_>) -> SoResult<(Vec<f64>, Mat<f64>, Option
     let k = ctx.x.ncols();
     let k1 = ctx.x_exog.map_or(0, |m| m.ncols());
 
-    let h_z = ctx.qr_z.hat_diag();
+    let h_z = ctx.qr_z.hat_diag()?;
     for (i, &hi) in h_z.iter().enumerate() {
         if 1.0 - hi <= 1e-10 {
             return Err(SoError::SingularMatrix(format!(
@@ -1230,7 +1230,7 @@ fn solve_iv_jive(ctx: &JiveSolveCtx<'_>) -> SoResult<(Vec<f64>, Mat<f64>, Option
         && k1 > 0
     {
         let (qr_x1, xe_eq, _) = column_equilibrated_qr(xe)?;
-        let h_x1 = qr_x1.hat_diag();
+        let h_x1 = qr_x1.hat_diag()?;
         for (i, &hi) in h_x1.iter().enumerate() {
             if 1.0 - hi <= 1e-10 {
                 return Err(SoError::SingularMatrix(format!(
@@ -1280,7 +1280,7 @@ fn solve_iv_jive(ctx: &JiveSolveCtx<'_>) -> SoResult<(Vec<f64>, Mat<f64>, Option
 
     if matches!(ctx.vcov_spec, PanelVcovSpec::Homoskedastic) {
         // Exact JIVE homoskedastic covariance: sigma^2 * (W'X)^{-1} (W'W) (X'W)^{-1}.
-        let wtw = gram_xtx(w_mat.as_ref());
+        let wtw = gram_xtx(w_mat.as_ref())?;
         let meat = Mat::from_fn(k, k, |i, j| sigma2 * wtw[(i, j)]);
         let am = mat_mul(a_inv.as_ref(), meat.as_ref());
         let mut vcov = mat_mul_t(am.as_ref(), a_inv.as_ref());
@@ -1299,7 +1299,7 @@ fn solve_iv_jive(ctx: &JiveSolveCtx<'_>) -> SoResult<(Vec<f64>, Mat<f64>, Option
         PanelVcovSpec::HC2 | PanelVcovSpec::HC3 | PanelVcovSpec::HC4
     ) {
         let (qr_w, _, _) = column_equilibrated_qr(w_mat.as_ref())?;
-        Some(qr_w.hat_diag())
+        Some(qr_w.hat_diag()?)
     } else {
         None
     };
@@ -1335,7 +1335,7 @@ fn solve_iv_gmm(ctx: &GmmSolveCtx<'_>, steps: usize) -> SoResult<IvEstimateTuple
     let zty = mat_t_vec_mul(ctx.z, ctx.y);
 
     let mut beta = ctx.beta_init.to_vec();
-    let mut w_mat = invert_symmetric(gram_xtx(ctx.z).as_ref())?;
+    let mut w_mat = invert_symmetric(gram_xtx(ctx.z)?.as_ref())?;
 
     let max_steps = steps.min(ctx.config.max_iter + 1);
     for _step in 1..max_steps {
@@ -1667,7 +1667,7 @@ fn partial_out_exog(m: MatRef<'_, f64>, x_exog: Option<MatRef<'_, f64>>) -> SoRe
             m[(i, j)] - proj[(i, j)]
         }))
     } else {
-        Ok(m.to_owned())
+        Ok(m.to_owned_mat())
     }
 }
 
@@ -1720,7 +1720,7 @@ fn compute_iv_diagnostics(inp: &IvDiagInputs<'_>) -> SoResult<IvDiagnostics> {
     let x2_proj = mat_mul(z2_tilde.as_ref(), pi2.as_ref());
     let v_fs = Mat::from_fn(n, k2, |i, j| x2_tilde[(i, j)] - x2_proj[(i, j)]);
     let bread_z2 = qr_z2.xtx_pinv()?;
-    let hat_z2 = qr_z2.hat_diag();
+    let hat_z2 = qr_z2.hat_diag()?;
 
     // 1. First-stage F-statistics (robust/clustered matching vcov_spec).
     let mut first_stage_f = Vec::with_capacity(k2);
@@ -1912,7 +1912,7 @@ fn compute_iv_diagnostics(inp: &IvDiagInputs<'_>) -> SoResult<IvDiagnostics> {
     let df_aug = ((n as f64) - (qr_aug.rank() as f64) - (inp.absorbed_dof as f64)).max(1.0);
     let beta_aug = col_to_vec(qr_aug.solve_ls(col_ref_from_slice(inp.y))?.as_ref());
     let bread_aug = qr_aug.xtx_pinv()?;
-    let hat_aug = qr_aug.hat_diag();
+    let hat_aug = qr_aug.hat_diag()?;
     let e_aug = compute_resid(inp.y, x_aug_eq.as_ref(), &beta_aug);
     let s2_aug = e_aug.iter().map(|&e| e * e).sum::<f64>() / df_aug;
     let scores_aug = Mat::from_fn(n, k1 + 2 * k2, |i, j| x_aug_eq[(i, j)] * e_aug[i]);
@@ -1990,8 +1990,8 @@ fn compute_cragg_donald_f(
     }
     let x2_proj_eq = Mat::from_fn(n, k2, |i, j| x2_proj[(i, j)] / v_scales[j]);
     let v_fs_eq = Mat::from_fn(n, k2, |i, j| v_fs[(i, j)] / v_scales[j]);
-    let num_mat = gram_xtx(x2_proj_eq.as_ref());
-    let vtv = gram_xtx(v_fs_eq.as_ref());
+    let num_mat = gram_xtx(x2_proj_eq.as_ref())?;
+    let vtv = gram_xtx(v_fs_eq.as_ref())?;
     let sigma_vv = Mat::from_fn(k2, k2, |i, j| vtv[(i, j)] / df_z);
 
     let inv_sqrt = sym_inv_sqrt(sigma_vv.as_ref())?;
@@ -2049,12 +2049,12 @@ fn compute_kleibergen_paap_rk_f(
     let v_eq = Mat::from_fn(n, k2, |i, j| v_fs[(i, j)] / v_scales[j]);
     let pi2_eq = Mat::from_fn(l2, k2, |r, c| pi2[(r, c)] * z2_scales[r] / v_scales[c]);
 
-    let q_zz = gram_xtx(z2_eq.as_ref());
+    let q_zz = gram_xtx(z2_eq.as_ref())?;
     let q_zz_eig = SymEigSolver::factor(q_zz.as_ref())?;
-    let q_zz_sqrt = q_zz_eig.sqrt_psd();
+    let q_zz_sqrt = q_zz_eig.sqrt_psd()?;
     let q_zz_inv_sqrt = sym_inv_sqrt(q_zz.as_ref())?;
 
-    let vtv = gram_xtx(v_eq.as_ref());
+    let vtv = gram_xtx(v_eq.as_ref())?;
     let q_vv = Mat::from_fn(k2, k2, |i, j| vtv[(i, j)] / df_z);
     let q_vv_inv_sqrt = sym_inv_sqrt(q_vv.as_ref())?;
 

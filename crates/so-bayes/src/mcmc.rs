@@ -596,6 +596,37 @@ enum EuclideanMetric {
     },
 }
 
+/// Equilibrate a symmetric proposal covariance, lifting null directions
+/// only when Cholesky fails. Factor the ordinary SPD case exactly once.
+pub(crate) fn proposal_factor(cov: Mat<f64>, min_var: f64) -> SoResult<(Mat<f64>, Mat<f64>)> {
+    let d = cov.nrows();
+    let scales: Vec<_> = (0..d)
+        .map(|i| {
+            let sd = cov[(i, i)].max(min_var).sqrt();
+            let exp = (sd.log2().round() as i32).clamp(-1022, 1023);
+            2.0_f64.powi(-exp)
+        })
+        .collect();
+    let c = Mat::from_fn(d, d, |i, j| scales[i] * cov[(i, j)] * scales[j]);
+    let (spd, factor) = match CholeskySolver::factor(c.as_ref()) {
+        Ok(ch) => (c, ch),
+        Err(_) => {
+            let projected = SymEigSolver::factor(c.as_ref())?.nearest_psd(1e-12)?;
+            let ch = CholeskySolver::factor(projected.as_ref())?;
+            (projected, ch)
+        }
+    };
+    let lc = factor.lower_factor();
+    let restored = Mat::from_fn(d, d, |i, j| spd[(i, j)] / scales[i] / scales[j]);
+    so_linalg::validate_finite_mat("restored proposal covariance", restored.as_ref())?;
+    let lower = Mat::from_fn(
+        d,
+        d,
+        |i, j| if j <= i { lc[(i, j)] / scales[i] } else { 0.0 },
+    );
+    Ok((restored, lower))
+}
+
 impl EuclideanMetric {
     fn unit(dim: usize) -> Self {
         Self::Unit { dim }
@@ -615,47 +646,19 @@ impl EuclideanMetric {
         }
     }
 
-    fn from_dense_cov(cov: Mat<f64>) -> Self {
+    fn from_dense_cov(cov: Mat<f64>) -> SoResult<Self> {
         let d = cov.nrows();
         let trace_avg = (0..d).map(|i| cov[(i, i)].max(0.0)).sum::<f64>() / (d as f64);
         if !trace_avg.is_finite() || trace_avg <= 0.0 {
-            return Self::Unit { dim: d };
+            return Err(SoError::NumericalInstability(
+                "dense mass adaptation requires positive finite variance".to_owned(),
+            ));
         }
-        let min_var = 1e-12 * trace_avg;
-        let scales: Vec<f64> = (0..d)
-            .map(|i| {
-                let sd = cov[(i, i)].max(min_var).sqrt();
-                let exp = (sd.log2().round() as i32).clamp(-1022, 1023);
-                2.0_f64.powi(-exp)
-            })
-            .collect();
-        let c = Mat::from_fn(d, d, |i, j| {
-            scales[i] * (0.5 * (cov[(i, j)] + cov[(j, i)])) * scales[j]
-        });
-        let c_spd = if CholeskySolver::factor(c.as_ref()).is_ok() {
-            c
-        } else if let Ok(evd) = SymEigSolver::factor(c.as_ref()) {
-            evd.nearest_psd(1e-12)
-        } else {
-            return Self::Unit { dim: d };
-        };
-        if let Ok(ch) = CholeskySolver::factor(c_spd.as_ref()) {
-            let lc = ch.lower_factor();
-            let spd = Mat::from_fn(d, d, |i, j| c_spd[(i, j)] / (scales[i] * scales[j]));
-            let l_owned = Mat::from_fn(
-                d,
-                d,
-                |i, j| {
-                    if j <= i { lc[(i, j)] / scales[i] } else { 0.0 }
-                },
-            );
-            Self::Dense {
-                inv_mass: spd,
-                chol_lower: l_owned,
-            }
-        } else {
-            Self::Unit { dim: d }
-        }
+        let (inv_mass, chol_lower) = proposal_factor(cov, 1e-12 * trace_avg)?;
+        Ok(Self::Dense {
+            inv_mass,
+            chol_lower,
+        })
     }
 
     /// Sample $p \sim \mathcal{N}(0, M)$ directly into `p_out` (zero heap allocation).
@@ -1687,7 +1690,7 @@ pub fn sample_nuts<D: LogDensity + ?Sized>(
                             }
                             MassMatrixKind::Dense => {
                                 if let Some(cov) = welford.regularized_cov() {
-                                    metric = EuclideanMetric::from_dense_cov(cov);
+                                    metric = EuclideanMetric::from_dense_cov(cov)?;
                                 }
                             }
                             MassMatrixKind::Unit => {}
@@ -1909,7 +1912,7 @@ pub fn sample_hmc<D: LogDensity + ?Sized>(
                             }
                             MassMatrixKind::Dense => {
                                 if let Some(cov) = welford.regularized_cov() {
-                                    metric = EuclideanMetric::from_dense_cov(cov);
+                                    metric = EuclideanMetric::from_dense_cov(cov)?;
                                 }
                             }
                             MassMatrixKind::Unit => {}

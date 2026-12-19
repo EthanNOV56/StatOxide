@@ -3,7 +3,7 @@
 //!
 //! `so-panel` lives in the `domain` tier and builds strictly on StatOxide `kernel` crates
 //! (`so-core`, `so-linalg`, `so-dist`, `so-optim`, `so-formula`) and `so-reg` with
-//! `#![forbid(unsafe_code)]`, zero direct `faer` or `libm` dependencies, and zero panics in
+//! `#![forbid(unsafe_code)]`, no direct linear algebra or math backend dependencies, and zero panics in
 //! library code:
 //!
 //! - [`panel`]: Multi-way HDFE Panel OLS / WLS (`FeOlsModel`), Random Effects GLS

@@ -20,7 +20,7 @@
 
 ### Explicit Non-Goals
 - **No built-in DataFrame / ETL engine:** `so-core` does not implement joins, groupby aggregations, lazy query planners, or expression DSLs. Callers prepare data in Rust slices, Polars, PyArrow, Pandas, or NumPy and pass zero-copy views.
-- **No linear algebra or special functions:** Matrix math lives strictly in `so-linalg` (`faer`) and special functions in `so-special` (`libm`).
+- **No linear algebra or special functions:** Matrix math lives strictly in `so-linalg` (`linearspan`) and special functions in `so-special` (`libm`).
 - **No FFI or Python types:** `pyo3`, `numpy`, and Arrow C Data Interface bindings live exclusively in `so-py`.
 - **No `unsafe` code, no `build.rs`, zero workspace dependencies:** Mechanically enforced by [tools/policy.toml](../../../../tools/policy.toml).
 

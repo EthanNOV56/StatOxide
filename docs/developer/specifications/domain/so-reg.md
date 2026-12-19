@@ -26,7 +26,7 @@
 
 - **No panel HDFE / IV / GMM / causal quasi-experiments:** High-dimensional absorbed fixed effects (`FeOlsModel`), 2SLS/LIML/GMM/JIVE, and DiD/RDD belong in `so-panel` (Wave 3).
 - **No descriptive statistics / nonparametric hypothesis tests:** Core tests and multiple-testing adjustments belong in `so-stats` (Wave 2 sibling); `so-reg` has **zero dependency on `so-stats`**.
-- **Strict kernel-only dependency boundary:** Depends exclusively on `so-core`, `so-special`, `so-linalg`, `so-dist`, `so-optim`, `so-formula`, `rayon`, and `serde`. Zero direct `faer`, zero direct `libm`, zero `pyo3`, and `#![forbid(unsafe_code)]`.
+- **Strict kernel-only dependency boundary:** Depends exclusively on `so-core`, `so-special`, `so-linalg`, `so-dist`, `so-optim`, `so-formula`, `rayon`, and `serde`. Zero direct `linearspan`, zero direct `libm`, zero `pyo3`, and `#![forbid(unsafe_code)]`.
 
 ---
 

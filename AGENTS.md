@@ -57,7 +57,7 @@ StatOxide uses a **20-crate** acyclic three-tier statistical computing workspace
 - **Independent sibling surfaces:** `statoxide`, `so-py`, and `so-r2` are mutually independent siblings (`tools/policy.toml`); `so-py` binds directly to `kernel` and `domain` crates rather than depending on `statoxide`, and `so-r2` never depends on `statoxide` or `so-py`.
 - **Pure-Rust `so-r2` compiler invariants:** `crates/so-r2` enforces `#![forbid(unsafe_code)]`, `no_build_rs`, zero C/C++ build dependencies (never linking `libR`; `Rscript` is strictly an optional runtime subprocess), and the full workspace lint ratchet. Production `kernel`/`domain` crates absorb human-reviewed `.rs` output and never depend on `so-r2`.
 - **Polars-style companion R repository (`EthanNOV56/r-statoxide`):** Lives in a separate repository with `DESCRIPTION` at root, binds directly to published `so-*` crates via `savvy` + `{nanoarrow}` (zero duplicated statistical math, single-truth `so-formula`), and isolates any Arrow C Data Interface `unsafe` to a single audited `arrow_bridge.rs` file.
-- **No toy built-in DataFrame:** Operate on zero-copy columnar/table views (`ColumnView`, `TableView`) in `so-core` and exchange data at language boundaries via zero-copy NumPy buffers, Arrow PyCapsule (`__arrow_c_array__` / `__arrow_c_stream__` in `so-py`), and `{nanoarrow}` / column-major `faer::MatRef` (in `r-statoxide`).
+- **No toy built-in DataFrame:** Operate on zero-copy columnar/table views (`ColumnView`, `TableView`) in `so-core` and exchange data at language boundaries via zero-copy NumPy buffers, Arrow PyCapsule (`__arrow_c_array__` / `__arrow_c_stream__` in `so-py`), and `{nanoarrow}` / column-major `so_linalg::MatRef` (in `r-statoxide`).
 - **Thin language facades:** `so-py` and `r-statoxide` must contain **zero statistical algorithms**—only zero-copy marshaling, explicit missing-value/NA validation, thread/GIL safety around Rust compute, optional Python `NuisanceLearner` callback bridging, and typed result wrappers.
 - **Vertical wave synchronization:** Each wave/release delivers Rust first-class API + `statoxide` feature re-export + language surface bindings + mature-ecosystem oracle verification + benchmarks as one closed vertical slice.
 
@@ -67,7 +67,7 @@ StatOxide uses a **20-crate** acyclic three-tier statistical computing workspace
 
 Dependency boundaries are mechanically enforced by [tools/policy.toml](tools/policy.toml), [tools/check_policy.py](tools/check_policy.py), and [deny.toml](deny.toml):
 
-- **Single authoritative linalg core:** `faer` (dense & sparse) is isolated exclusively inside `so-linalg`. Forbidden: `ndarray↔faer` copy loops, system BLAS/LAPACK (`blas-src`, `lapack-src`, `openblas-src`), `nalgebra`.
+- **Single authoritative linalg core:** Direct dependencies on `linearspan` and its component crates are confined to `so-linalg`. Forbidden: `faer`, unnecessary matrix copies, system BLAS/LAPACK (`blas-src`, `lapack-src`, `openblas-src`), `nalgebra`.
 - **Pure-Rust special functions:** `libm` is isolated inside `so-special`. Forbidden: `statrs`.
 - **Pure-Rust nuisance learners:** `so-learners` is 100% pure Rust. Forbidden: C/C++ ML FFI bindings (e.g., LightGBM/XGBoost/GRF C++ wrappers).
 - **FFI isolation:** `pyo3`, `numpy`, and Arrow C Data Interface bindings live exclusively inside `so-py`, never in `kernel`, `domain`, `statoxide`, or `so-r2`. `so-r2` has zero C/C++ build dependencies and never links `libR`.
@@ -103,6 +103,8 @@ Use the [verification framework](docs/developer/architecture/verification-and-or
 | Statistical validity | For new coverage, size or bias claims, a seeded simulation with data-generating process, sampling design, replication count, Monte Carlo uncertainty and predeclared acceptance bounds |
 | Engineering cost | For performance claims and release benchmarks, a reproducible workload, baseline, build profile, hardware, thread count, timing and memory or allocation evidence |
 
+Keep a permanent regression test for every bug fix. Check affected behavior and compare performance-sensitive paths against the previous implementation on the same inputs, with the same outputs and build settings.
+
 Keep compact deterministic cases in routine CI. Run expensive simulations and scale benchmarks as reproducible extended checks. Report what ran, what failed and what remains unverified. A documentation-only change needs link, policy, diff and applicable example checks. Preserve the full release checks for implementation slices.
 
 ---
@@ -124,7 +126,7 @@ When executing multi-crate or cross-cutting waves with subagents:
 
 ## 7. CPU, RAM & Build Resource Budget
 
-- **Mandatory job cap:** Always run Cargo with `CARGO_BUILD_JOBS=4` to bound RAM spikes during `faer`, Rayon, and PyO3 compilation.
+- **Mandatory job cap:** Always run Cargo with `CARGO_BUILD_JOBS=4` to bound RAM spikes during LinearSpan, Rayon, and PyO3 compilation.
 - **No concurrent Cargo builds:** Never launch two `cargo` invocations concurrently against the same workspace `target/` directory (causes lock contention and OOM pressure). Serialize workspace builds and tests.
 - **Targeted iteration:** Use `CARGO_BUILD_JOBS=4 cargo test -p <crate>` while iterating on a single crate; run full workspace checks once per completed slice.
 - **Thread discipline in tests:** Cap `RAYON_NUM_THREADS=4` during heavy parallel test suites on constrained developer machines.

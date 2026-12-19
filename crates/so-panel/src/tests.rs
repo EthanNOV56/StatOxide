@@ -1550,10 +1550,7 @@ fn test_hdfe_prepared_preconditions_c1_to_c4() {
         .unwrap()
         .with_tol(1e-12)
         .unwrap()
-        .demean_columns(&[
-            x_c1b.col(0).try_as_col_major().unwrap().as_slice(),
-            &y_c1b_sub,
-        ])
+        .demean_columns(&[x_c1b.try_as_col_major_slice().unwrap(), &y_c1b_sub])
         .unwrap();
     let x_stale: Vec<f64> = keep_c1b.iter().map(|&i| hdfe_full.demeaned[0][i]).collect();
     let x_true = &hdfe_sub.demeaned[0];
@@ -2143,4 +2140,30 @@ fn test_unabsorbed_fe_ols_weight_guards_and_active_constant_column() {
     assert!((fit_dead.overall_r2 - fit_act.overall_r2).abs() <= 1e-12);
     assert!((fit_dead.f_statistic - fit_act.f_statistic).abs() <= 1e-11);
     assert!((fit_dead.f_p_value - fit_act.f_p_value).abs() <= 1e-12);
+}
+
+#[test]
+fn hausman_retains_original_positive_eigenspace() {
+    // Difference [-1, 2; 2, -1] has eigenvalues 1 and -3 even though both
+    // diagonals are negative. The retained direction is (1,1)/sqrt(2).
+    let fe = Mat::from_fn(2, 2, |_, _| 2.0);
+    let re = Mat::from_fn(2, 2, |i, j| if i == j { 3.0 } else { 0.0 });
+    let h = hausman_test(&[2.0, 1.0], fe.as_ref(), &[0.0, 0.0], re.as_ref()).unwrap();
+    assert!((h.statistic - 4.5).abs() < 1e-12);
+    // A rank-one difference uu' has pseudoinverse uu' / ||u||^4.
+    let u = [1.0, 4.0];
+    let rank_one = Mat::from_fn(2, 2, |i, j| re[(i, j)] + u[i] * u[j]);
+    let h = hausman_test(&[1.0, 0.0], rank_one.as_ref(), &[0.0, 0.0], re.as_ref()).unwrap();
+    assert!((h.statistic - 1.0 / 289.0).abs() < 1e-14);
+    let eye = Mat::identity(2, 2);
+    let zero = Mat::zeros(2, 2);
+    assert!(matches!(
+        hausman_test(
+            &[f64::MAX, 0.0],
+            eye.as_ref(),
+            &[-f64::MAX, 0.0],
+            zero.as_ref()
+        ),
+        Err(SoError::NumericalInstability(_))
+    ));
 }

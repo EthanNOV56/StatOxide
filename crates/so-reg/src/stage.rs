@@ -603,15 +603,22 @@ fn qr_batch_se(
     let mut k0 = 0;
     while k0 < k_total {
         let k_tile = (k_total - k0).min(QR_TILE_COLS);
-        let tile_dirs = directions.subcols(k0, k_tile);
-        qr.solve_x_xtx_inv_contrasts(tile_dirs, z_buf.as_mut().subcols_mut(0, k_tile))?;
+        let tile_dirs = directions
+            .subcols(k0, k_tile)
+            .map_err(so_linalg::map_error)?;
+        qr.solve_x_xtx_inv_contrasts(
+            tile_dirs,
+            z_buf
+                .as_mut()
+                .subcols_mut(0, k_tile)
+                .map_err(so_linalg::map_error)?,
+        )?;
         match vcov {
             BatchTileVcov::Hc0 => {
                 for k in 0..k_tile {
-                    let z_col = z_buf.col(k);
                     let mut hypot = OnlineScaledHypot::default();
                     for (i, &ri) in residuals.iter().enumerate() {
-                        let ci = checked_contrib_product(z_col[i], ri, caller, i)?;
+                        let ci = checked_contrib_product(z_buf[(i, k)], ri, caller, i)?;
                         hypot.add(ci);
                     }
                     se_out[k0 + k] = hypot.finish()?;
@@ -792,7 +799,7 @@ enum OlsStageFactor {
         xtx_inv: Mat<f64>,
     },
     Qr {
-        qr: ColPivQrSolver,
+        qr: Box<ColPivQrSolver>,
     },
 }
 
@@ -916,7 +923,7 @@ impl StageCr0State {
 
         Ok(Some(Self {
             stage_name,
-            x_fit: x.to_owned(),
+            x_fit: x.to_owned_mat(),
             codes: codes.into_boxed_slice(),
             cluster_counts: prescreen.cluster_counts.into_boxed_slice(),
             candidates: prescreen.candidates.into_boxed_slice(),
@@ -1516,8 +1523,10 @@ impl OlsStageInner {
                 let mut k0 = 0;
                 while k0 < k_total {
                     let k_tile = (k_total - k0).min(k_step);
-                    let l_tile = contrasts.subcols(k0, k_tile);
-                    let d_tile = xtx_inv.as_ref() * l_tile;
+                    let l_tile = contrasts
+                        .subcols(k0, k_tile)
+                        .map_err(so_linalg::map_error)?;
+                    let d_tile = so_linalg::mat_mul(xtx_inv.as_ref(), l_tile)?;
                     for k in 0..k_tile {
                         for j in 0..p {
                             if !d_tile[(j, k)].is_finite() {
@@ -1534,13 +1543,19 @@ impl OlsStageInner {
                             let mut r0 = 0;
                             while r0 < m {
                                 let b = (m - r0).min(tile_rows);
-                                let z_tile = x.subrows(r0, b) * d_tile.as_ref();
+                                let z_tile = so_linalg::mat_mul(
+                                    x.as_ref().subrows(r0, b).map_err(so_linalg::map_error)?,
+                                    d_tile.as_ref(),
+                                )?;
                                 let r_slice = &self.residuals[r0..r0 + b];
                                 for (k, hypot) in hypots.iter_mut().enumerate() {
-                                    let z_col = z_tile.col(k);
                                     for (i, &ri) in r_slice.iter().enumerate() {
-                                        let ci =
-                                            checked_contrib_product(z_col[i], ri, caller, r0 + i)?;
+                                        let ci = checked_contrib_product(
+                                            z_tile[(i, k)],
+                                            ri,
+                                            caller,
+                                            r0 + i,
+                                        )?;
                                         hypot.add(ci);
                                     }
                                 }
@@ -1567,7 +1582,10 @@ impl OlsStageInner {
                             let mut r0 = 0;
                             while r0 < m {
                                 let b = (m - r0).min(tile_rows);
-                                let z_tile = x.subrows(r0, b) * d_tile.as_ref();
+                                let z_tile = so_linalg::mat_mul(
+                                    x.as_ref().subrows(r0, b).map_err(so_linalg::map_error)?,
+                                    d_tile.as_ref(),
+                                )?;
                                 for slot in tile_codes.iter_mut().take(b) {
                                     *slot = code_iter.next().ok_or_else(|| {
                                         SoError::InvalidInput(
@@ -1621,7 +1639,7 @@ impl OlsStageInner {
                                             }
                                         }
                                         if tile_has_flagged {
-                                            let z_tile = x.subrows(r0, b) * d_tile.as_ref();
+                                            let z_tile = so_linalg::mat_mul(x.as_ref().subrows(r0, b).map_err(so_linalg::map_error)?, d_tile.as_ref())?;
                                             let r_slice = &self.residuals[r0..r0 + b];
                                             for (i, (&g, &ri)) in tile_codes
                                                 .iter()
@@ -2001,7 +2019,7 @@ impl OlsStage {
 
         let pullback = Arc::new(OlsLinearPullback {
             stage: Arc::clone(&self.inner),
-            x_eval: x_eval.to_owned(),
+            x_eval: x_eval.to_owned_mat(),
         });
         let pred_label = format!("pred({})", self.inner.label);
         let mut preds = Vec::with_capacity(m_eval);
@@ -2325,7 +2343,7 @@ fn fit_ols_stage_core(
         (
             coeffs_w,
             OlsStageFactor::Cholesky {
-                x: x.to_owned(),
+                x: x.to_owned_mat(),
                 xtx_inv,
             },
             hat_opt,
@@ -2342,8 +2360,13 @@ fn fit_ols_stage_core(
             )));
         }
         let coeffs_w = col_to_vec(qr.solve_ls(col_ref_from_slice(y_work))?.as_ref());
-        let hat_opt = has_clusters.then(|| qr.hat_diag());
-        (coeffs_w, OlsStageFactor::Qr { qr }, hat_opt, true)
+        let hat_opt = has_clusters.then(|| qr.hat_diag()).transpose()?;
+        (
+            coeffs_w,
+            OlsStageFactor::Qr { qr: Box::new(qr) },
+            hat_opt,
+            true,
+        )
     };
 
     let fitted_work = mat_vec_mul(x, &coefficients_work);
@@ -3623,7 +3646,7 @@ fn fit_logit_stage_core(
     // using the certified dynamic QR leverage margin (`used_qr_fallback = true`).
     let cr0_state = match (rows.root_n_clusters(), rows.cluster_codes()) {
         (Some(root_g), Some(codes)) => {
-            let hat_diag = qr_wx.hat_diag();
+            let hat_diag = qr_wx.hat_diag()?;
             StageCr0State::build("LogitStage", wx_eq.as_ref(), &hat_diag, root_g, codes, true)?
         }
         _ => None,

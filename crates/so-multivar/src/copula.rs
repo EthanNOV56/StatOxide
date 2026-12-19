@@ -1243,7 +1243,7 @@ impl GaussianCopula {
         let _ = CholeskySolver::factor(corr)?;
         Ok(Self {
             dim: d,
-            corr: corr.to_owned(),
+            corr: corr.to_owned_mat(),
         })
     }
 
@@ -1387,7 +1387,7 @@ impl StudentTCopula {
         let _ = CholeskySolver::factor(corr)?;
         Ok(Self {
             dim: d,
-            corr: corr.to_owned(),
+            corr: corr.to_owned_mat(),
             df,
         })
     }

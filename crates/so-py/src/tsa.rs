@@ -351,7 +351,7 @@ fn hac_kernel_label(k: HacKernel) -> &'static str {
 fn extract_time_matrix(obj: &Bound<'_, PyAny>) -> PyResult<TimeMatrix> {
     if let Ok(m2) = Array2F64::extract(obj) {
         let mr = m2.as_mat_ref()?;
-        return Ok(TimeMatrix::constant(mr.to_owned()));
+        return Ok(TimeMatrix::constant(mr.to_owned_mat()));
     }
     let iter = obj.try_iter().map_err(|_| {
         PyTypeError::new_err("state-space matrix must be a 2D array or a sequence of 2D arrays")
@@ -360,7 +360,7 @@ fn extract_time_matrix(obj: &Bound<'_, PyAny>) -> PyResult<TimeMatrix> {
     for item in iter {
         let elem = item?;
         let m2 = Array2F64::extract(&elem)?;
-        mats.push(m2.as_mat_ref()?.to_owned());
+        mats.push(m2.as_mat_ref()?.to_owned_mat());
     }
     if mats.is_empty() {
         return Err(PyValueError::new_err(
@@ -444,7 +444,7 @@ fn extract_state_space_spec(
             let ch = Array2F64::extract(cov_obj)?;
             StateInit::Known {
                 mean: mh.as_slice()?.to_vec(),
-                cov: ch.as_mat_ref()?.to_owned(),
+                cov: ch.as_mat_ref()?.to_owned_mat(),
             }
         }
         other => {

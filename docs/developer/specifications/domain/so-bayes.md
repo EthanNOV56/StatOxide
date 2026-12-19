@@ -44,7 +44,7 @@
 
 - **No discrete latent-variable Gibbs/SMC enumeration:** Discrete latent variables should be marginalized analytically in the log-posterior graph (standard Stan/NUTS practice).
 - **No external C++/Stan/PyTorch/JAX runtimes:** Strictly 100% pure Rust built on StatOxide's `kernel` crates (`so-core`, `so-special`, `so-linalg`, `so-autodiff`, `so-optim`, `so-dist`, `so-infer`), `rayon`, and `serde`.
-- **Independent domain sibling:** `so-bayes` never depends on `so-causal`, `so-survival`, `so-multivar`, `statoxide`, or `so-py`; zero direct `faer` or `libm` dependencies; `#![forbid(unsafe_code)]`.
+- **Independent domain sibling:** `so-bayes` never depends on `so-causal`, `so-survival`, `so-multivar`, `statoxide`, or `so-py`; zero direct `linearspan` or `libm` dependencies; `#![forbid(unsafe_code)]`.
 
 ---
 

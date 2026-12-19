@@ -348,13 +348,13 @@ pub fn epps_singleton_2samp(x: &[f64], y: &[f64], t: Option<&[f64]>) -> SoResult
         (nf / nxf) * cov_x[(a, b)] + (nf / nyf) * cov_y[(a, b)]
     });
     let svd = SvdSolver::factor_thin(omega.as_ref())?;
-    let rank = svd.rank(None);
+    let rank = svd.rank(None)?;
     if rank == 0 {
         return Err(SoError::SingularMatrix(
             "epps_singleton_2samp: empirical characteristic covariance has rank 0".to_owned(),
         ));
     }
-    let omega_inv = svd.pinv(None);
+    let omega_inv = svd.pinv(None)?;
 
     let g_diff: Vec<f64> = mean_x
         .iter()

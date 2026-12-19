@@ -537,7 +537,7 @@ impl KdeNd {
         let log_norm_const = -nf.ln() - 0.5 * df * (2.0 * PI).ln() - 0.5 * chol.log_det();
 
         Ok(Self {
-            data: data.to_owned(),
+            data: data.to_owned_mat(),
             chol,
             log_norm_const,
             bandwidth_factor: factor,

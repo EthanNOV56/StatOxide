@@ -58,7 +58,7 @@ fn formula_parse_materialize_fe_and_out_of_sample_transform() {
         .expect("materialize");
 
     assert_eq!(dm.nrows(), 18);
-    assert_eq!(dm.y.as_ref().expect("response y").nrows(), 18);
+    assert_eq!(dm.y.as_ref().expect("response y").len(), 18);
     assert_eq!(dm.fe_groups.len(), 2);
     assert_eq!(dm.fe_groups[0].1.len(), 18);
     assert_eq!(dm.fe_groups[1].1.len(), 18);
@@ -109,7 +109,7 @@ fn contrast_matrices_orthogonal_polynomials_and_splines_satisfy_identities() {
 
     let c_poly = contrast_matrix(ContrastKind::Poly, 4, false).expect("Poly");
     assert_eq!((c_poly.nrows(), c_poly.ncols()), (4, 3));
-    let gram = c_poly.transpose() * &c_poly;
+    let gram = so_linalg::gram_xtx(c_poly.as_ref()).expect("Gram matrix");
     for i in 0..3 {
         for j in 0..3 {
             let expected = if i == j { 1.0 } else { 0.0 };
@@ -140,7 +140,7 @@ fn contrast_matrices_orthogonal_polynomials_and_splines_satisfy_identities() {
     let x: Vec<f64> = (0..25).map(|i| (i as f64) * 0.2 - 2.0).collect();
     let poly = PolyState::fit(&x, 3, false).expect("PolyState");
     let p_mat = poly.eval(&x).expect("poly eval");
-    let p_gram = p_mat.transpose() * &p_mat;
+    let p_gram = so_linalg::gram_xtx(p_mat.as_ref()).expect("Gram matrix");
     for i in 0..3 {
         for j in 0..3 {
             let expected = if i == j { 1.0 } else { 0.0 };

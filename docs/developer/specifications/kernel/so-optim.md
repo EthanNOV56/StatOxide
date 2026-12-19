@@ -46,7 +46,7 @@
 ### Explicit Non-Goals
 
 - No model-specific statistical inference (p-values, sandwich covariances, GLM families/links, quantile standard errors, or synthetic-control placebo inference belong in `so-reg`, `so-panel`, and `so-causal`).
-- No direct `faer` dependency: all matrix types and dense decompositions come exclusively from [so-linalg.md](so-linalg.md).
+- No direct `linearspan` dependency: all matrix types and dense decompositions come exclusively from [so-linalg.md](so-linalg.md).
 - No reverse-mode automatic differentiation graph (implemented cleanly in sibling kernel crate `so-autodiff`, which plugs directly into `TwiceDiffObjective::hvp` and `so-bayes`).
 - No `unsafe` code (`#![forbid(unsafe_code)]`) and zero panics/unwraps in library code.
 
@@ -56,7 +56,7 @@ Enforced mechanically by [tools/policy.toml](../../../../tools/policy.toml):
 
 - Allowed workspace dependencies: `so-core` and `so-linalg`.
 - Allowed external production dependencies: `serde`.
-- Forbidden dependencies: `faer`, `libm`, `pyo3`, `numpy`, `statrs`, `nalgebra`, system BLAS/LAPACK.
+- Forbidden dependencies: `linearspan`, `libm`, `pyo3`, `numpy`, `statrs`, `nalgebra`, system BLAS/LAPACK.
 
 ---
 

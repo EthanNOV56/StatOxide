@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Replaced faer with LinearSpan 0.1.1 in `so-linalg`. Dense, sparse and banded solvers now share the same backend. The workspace policy restricts direct LinearSpan dependencies to `so-linalg`.
+- **Breaking Rust API change.** Import matrix and vector types through `so_linalg`. Use checked matrix products and handle `SoResult` from Gram matrices, inverses, leverage, SVD rank and pseudoinverse, PSD projections, and multivariate sampling and covariance. See the [migration guide](docs/user-guide/README.md#linearspan-migration).
+- Updated histogram boosting to `arborsum-core` and `arborsum-gbdt` 0.1.2.
+
+### Fixed
+
+- Reject non-finite tensor products and overflowing dense products. Reject invalid covariates even when multiplied by zero.
+- Restart L-BFGS-B once when its compact system is singular and propagate other solver errors. Refine the one-dimensional mixed-model variance estimate with the profile score and reject negative-binomial hurdle fits on the Poisson boundary.
+- Enable exact JSON float round trips for persisted estimates.
+- Verify the score when rounding stalls beta regression or ordered logit near the optimum. Keep the configured gradient tolerance.
+- Preserve the positive eigenspace of the original covariance difference in Hausman tests for singular or indefinite differences.
+- Refine banded solutions when small pivots threaten the accuracy of HP filter cycles. The [performance measurements](docs/verification/reproducibility-manifest.md) include the extra cost on short series.
+
 ## [0.6.0] - 2026-12-17
 
 ### Added

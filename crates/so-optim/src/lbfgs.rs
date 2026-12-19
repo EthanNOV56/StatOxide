@@ -10,8 +10,7 @@ use crate::line_search::{
     ArmijoConfig, LineSearchPoint, WolfeConfig, armijo_backtracking, strong_wolfe_line_search,
 };
 use crate::traits::{
-    Bounds, DiffObjective, OptimConfig, OptimResult, OptimStatus, inf_norm, mat_vec_mul,
-    validate_x0, vec_dot,
+    Bounds, DiffObjective, OptimConfig, OptimResult, OptimStatus, inf_norm, validate_x0, vec_dot,
 };
 
 /// Configuration for L-BFGS and L-BFGS-B solvers.
@@ -107,7 +106,7 @@ pub fn minimize_bfgs<F: DiffObjective + ?Sized>(
         iterations = iter + 1;
 
         // p_k = -H_k g_k
-        mat_vec_mul(inv_h.as_ref(), &g, &mut dir);
+        so_linalg::mat_vec_mul_into(inv_h.as_ref(), &g, &mut dir)?;
         for d in &mut dir {
             *d = -*d;
         }
@@ -190,7 +189,7 @@ pub fn minimize_bfgs<F: DiffObjective + ?Sized>(
                 }
             }
             let rho = 1.0 / sy;
-            mat_vec_mul(inv_h.as_ref(), &y, &mut hy);
+            so_linalg::mat_vec_mul_into(inv_h.as_ref(), &y, &mut hy)?;
             let yhy = vec_dot(&y, &hy);
             let coef = 1.0 + rho * yhy;
 
@@ -464,16 +463,35 @@ impl CompactLbfgs {
         }
     }
 
-    fn factor(&self) -> CompactFactor {
+    // A singular compact system invalidates the secant history. Restart
+    // once with the projected-gradient model and propagate all other errors.
+    fn step(&mut self, x: &[f64], g: &[f64], bounds: &Bounds) -> SoResult<(Vec<f64>, Vec<f64>)> {
+        match self.try_step(x, g, bounds) {
+            Err(SoError::SingularMatrix(_)) if !self.s_list.is_empty() => {
+                self.clear();
+                self.try_step(x, g, bounds)
+            }
+            result => result,
+        }
+    }
+
+    fn try_step(&self, x: &[f64], g: &[f64], bounds: &Bounds) -> SoResult<(Vec<f64>, Vec<f64>)> {
+        let cf = self.factor()?;
+        let (xc, c) = generalized_cauchy_point(x, g, bounds, &cf);
+        let xb = subspace_minimize_woodbury(x, g, &xc, &c, bounds, &cf)?;
+        Ok((xc, xb))
+    }
+
+    fn factor(&self) -> SoResult<CompactFactor> {
         let k = self.s_list.len();
         if k == 0 {
-            return CompactFactor {
+            return Ok(CompactFactor {
                 k: 0,
                 theta: self.theta,
                 w: Mat::<f64>::zeros(self.n, 0),
                 m_inv: Mat::<f64>::zeros(0, 0),
                 m_mat: Mat::<f64>::zeros(0, 0),
-            };
+            });
         }
 
         let two_k = 2 * k;
@@ -500,24 +518,14 @@ impl CompactLbfgs {
             }
         }
 
-        if let Ok(lu) = LuSolver::factor(m_inv.as_ref()) {
-            let m_mat = lu.inverse();
-            CompactFactor {
-                k,
-                theta: self.theta,
-                w,
-                m_inv,
-                m_mat,
-            }
-        } else {
-            CompactFactor {
-                k: 0,
-                theta: self.theta,
-                w: Mat::<f64>::zeros(self.n, 0),
-                m_inv: Mat::<f64>::zeros(0, 0),
-                m_mat: Mat::<f64>::zeros(0, 0),
-            }
-        }
+        let m_mat = LuSolver::factor(m_inv.as_ref())?.inverse()?;
+        Ok(CompactFactor {
+            k,
+            theta: self.theta,
+            w,
+            m_inv,
+            m_mat,
+        })
     }
 }
 
@@ -718,7 +726,7 @@ fn subspace_minimize_woodbury(
     c_vec: &[f64],
     bounds: &Bounds,
     cf: &CompactFactor,
-) -> Vec<f64> {
+) -> SoResult<Vec<f64>> {
     let n = x.len();
     let two_k = 2 * cf.k;
 
@@ -732,13 +740,13 @@ fn subspace_minimize_woodbury(
     }
 
     if free_idx.is_empty() {
-        return x_c.to_vec();
+        return Ok(x_c.to_vec());
     }
 
     // Compute reduced gradient r_F = (g + theta (x_c - x) - W M c)_F
     let mut mc = vec![0.0_f64; two_k];
     if two_k > 0 {
-        mat_vec_mul(cf.m_mat.as_ref(), c_vec, &mut mc);
+        so_linalg::mat_vec_mul_into(cf.m_mat.as_ref(), c_vec, &mut mc)?;
     }
 
     let nf = free_idx.len();
@@ -780,17 +788,15 @@ fn subspace_minimize_woodbury(
             *slot = sum;
         }
 
-        if let Ok(lu) = LuSolver::factor(k_mat.as_ref())
-            && let Ok(sol) = lu.solve(col_ref_from_slice(&wf_t_neg_r))
-        {
-            let inv_theta_sq = inv_theta * inv_theta;
-            for (pos, &i) in free_idx.iter().enumerate() {
-                let mut corr = 0.0_f64;
-                for a in 0..two_k {
-                    corr += cf.w[(i, a)] * sol[a];
-                }
-                delta_free[pos] += inv_theta_sq * corr;
+        let sol = LuSolver::factor(k_mat.as_ref())?.solve(col_ref_from_slice(&wf_t_neg_r))?;
+
+        let inv_theta_sq = inv_theta * inv_theta;
+        for (pos, &i) in free_idx.iter().enumerate() {
+            let mut corr = 0.0_f64;
+            for a in 0..two_k {
+                corr += cf.w[(i, a)] * sol[a];
             }
+            delta_free[pos] += inv_theta_sq * corr;
         }
     }
 
@@ -820,7 +826,7 @@ fn subspace_minimize_woodbury(
         x_bar[i] = x_c[i] + alpha_star * delta_free[pos];
     }
     bounds.project(&mut x_bar);
-    x_bar
+    Ok(x_bar)
 }
 
 /// Compute the maximum feasible step $\alpha_{\max} \ge 0$ along `dir` from `x` staying inside `bounds`.
@@ -901,9 +907,7 @@ pub fn minimize_lbfgs_b<F: DiffObjective + ?Sized>(
         }
         iterations = iter + 1;
 
-        let cf = compact.factor();
-        let (x_c, c_vec) = generalized_cauchy_point(&x, &g, bounds, &cf);
-        let x_bar = subspace_minimize_woodbury(&x, &g, &x_c, &c_vec, bounds, &cf);
+        let (x_c, x_bar) = compact.step(&x, &g, bounds)?;
 
         for ((di, &xb), &xi) in dir.iter_mut().zip(x_bar.iter()).zip(x.iter()) {
             *di = xb - xi;
@@ -1113,6 +1117,25 @@ mod tests {
             }
             Ok(nll)
         }
+    }
+
+    #[test]
+    fn singular_compact_step_restarts_once_but_nonfinite_history_errors() {
+        let mut compact = super::CompactLbfgs::new(1, 1);
+        compact.push(&[1.0], &[1.0]);
+        compact.sy_list[0] = 0.0;
+        let bounds = super::Bounds::new(vec![(Some(0.0), Some(2.0))]).unwrap();
+        assert!(matches!(
+            compact.factor(),
+            Err(so_core::SoError::SingularMatrix(_))
+        ));
+        let (_, step) = compact.step(&[1.0], &[2.0], &bounds).unwrap();
+        assert_eq!(step, [0.0]);
+        assert!(compact.s_list.is_empty());
+        compact.push(&[1.0], &[1.0]);
+        compact.sy_list[0] = f64::NAN;
+        assert!(compact.step(&[1.0], &[2.0], &bounds).is_err());
+        assert_eq!(compact.s_list.len(), 1);
     }
 
     #[test]

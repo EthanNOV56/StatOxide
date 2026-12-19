@@ -1211,7 +1211,7 @@ fn solve_weighted_ls_step(
 ) -> SoResult<(usize, Vec<f64>)> {
     let n = wx.nrows();
     let p = wx.ncols();
-    let mut gram = gram_xtx(wx);
+    let mut gram = gram_xtx(wx)?;
     let ridge_start = usize::from(!config.penalize_first);
     if config.ridge > 0.0 {
         for j in ridge_start..p {
@@ -1470,7 +1470,7 @@ fn solve_glm_irls_fast(
             }
         }
 
-        let gram_unpen = gram_xtx(wx.as_ref());
+        let gram_unpen = gram_xtx(wx.as_ref())?;
         if config.ridge == 0.0 {
             let mut resolved = false;
             if let Some(eq_chol) = EquilibratedChol::try_factor(gram_unpen.as_ref())
@@ -1490,11 +1490,12 @@ fn solve_glm_irls_fast(
                     resolved = true;
                 }
             }
-            if !resolved && let Ok(qr) = ColPivQrSolver::factor(wx.as_ref(), None) {
+            if !resolved {
+                let qr = ColPivQrSolver::factor(wx.as_ref(), None)?;
                 last_rank = qr.rank();
                 xtwx_pinv = qr.xtx_pinv().ok();
                 if need_hat_diag {
-                    hat_diag = Some(qr.hat_diag());
+                    hat_diag = Some(qr.hat_diag()?);
                 }
             }
         } else {
@@ -1517,14 +1518,15 @@ fn solve_glm_irls_fast(
             }
 
             if need_hat_diag {
-                hat_diag = EquilibratedChol::try_factor(gram_unpen.as_ref())
-                    .and_then(|c| c.lower_inverse())
-                    .map(|li| compute_hat_diag_from_lower_inv(wx.as_ref(), li.as_ref()))
-                    .or_else(|| {
-                        ColPivQrSolver::factor(wx.as_ref(), None)
-                            .ok()
-                            .map(|q| q.hat_diag())
-                    });
+                hat_diag = Some(
+                    if let Some(li) = EquilibratedChol::try_factor(gram_unpen.as_ref())
+                        .and_then(|c| c.lower_inverse())
+                    {
+                        compute_hat_diag_from_lower_inv(wx.as_ref(), li.as_ref())
+                    } else {
+                        ColPivQrSolver::factor(wx.as_ref(), None)?.hat_diag()?
+                    },
+                );
             }
         }
     }
@@ -1550,13 +1552,13 @@ fn compute_initial_beta(
     family: GlmFamily,
     link: GlmLink,
     offset: Option<&[f64]>,
-) -> Vec<f64> {
+) -> SoResult<Vec<f64>> {
     let n = x.nrows();
     let p = x.ncols();
 
     // Factor X once: use equilibrated Cholesky on tall-skinny well-conditioned X, else ColPivQR.
     let eq_chol = if p >= 2 && n >= 4 * p {
-        let gram = gram_xtx(x);
+        let gram = gram_xtx(x)?;
         EquilibratedChol::try_factor(gram.as_ref())
     } else {
         None
@@ -1599,7 +1601,7 @@ fn compute_initial_beta(
         .map(|(i, &m)| link.link(m) - offset.map_or(0.0, |o| o[i]))
         .collect();
     if let Some(beta) = try_project(&eta_target) {
-        return beta;
+        return Ok(beta);
     }
 
     // Fallback: project constant mean link(y_bar) onto X, or zero vector if valid.
@@ -1614,10 +1616,10 @@ fn compute_initial_beta(
         .map(|i| c_eta - offset.map_or(0.0, |o| o[i]))
         .collect();
     if let Some(beta) = try_project(&const_target) {
-        return beta;
+        return Ok(beta);
     }
 
-    vec![0.0_f64; p]
+    Ok(vec![0.0_f64; p])
 }
 
 /// Compute intercept-only null deviance (respecting offset and prior weights).
@@ -1628,7 +1630,7 @@ fn compute_null_deviance(
     offset: Option<&[f64]>,
     prior_weights: Option<&[f64]>,
     irls_cfg: &IrlsConfig,
-) -> f64 {
+) -> SoResult<f64> {
     let n = y.len();
     if offset.is_none() {
         let mut w_sum = 0.0_f64;
@@ -1647,7 +1649,7 @@ fn compute_null_deviance(
             }
             dev += wi * family.unit_deviance(yi, mu0);
         }
-        return dev;
+        return Ok(dev);
     }
 
     let active_rows: Vec<usize> = match prior_weights {
@@ -1662,24 +1664,22 @@ fn compute_null_deviance(
         compute_initial_beta(x_act.as_ref(), &y_act, family, link, off_act.as_deref())
     } else {
         compute_initial_beta(x_null.as_ref(), y, family, link, offset)
-    };
+    }?;
     let adapter = GlmIrlsAdapter {
         y,
         family,
         link,
         prior_weights,
     };
-    match solve_irls(
+    Ok(solve_irls(
         &adapter,
         x_null.as_ref(),
         &b0,
         offset,
         prior_weights,
         irls_cfg,
-    ) {
-        Ok(res) => res.deviance,
-        Err(_) => f64::NAN,
-    }
+    )?
+    .deviance)
 }
 
 /// Generalized Linear Model estimator backed by QR step-halving IRLS.
@@ -1820,7 +1820,7 @@ impl GlmModel {
             )
         } else {
             compute_initial_beta(x, y, config.family, link, offset)
-        };
+        }?;
         let adapter = GlmIrlsAdapter {
             y,
             family: config.family,
@@ -2092,14 +2092,14 @@ impl GlmModel {
             });
             // Reuse equilibrated Cholesky hat diagonal when available; otherwise QR fallback.
             let full_hat = if need_hat_diag {
-                irls_res.hat_diag.or_else(|| {
+                if let Some(hat) = irls_res.hat_diag {
+                    Some(hat)
+                } else {
                     let wx = Mat::from_fn(n, p, |i, j| {
                         irls_res.working_weights[i].max(0.0).sqrt() * x[(i, j)]
                     });
-                    ColPivQrSolver::factor(wx.as_ref(), None)
-                        .ok()
-                        .map(|q| q.hat_diag())
-                })
+                    Some(ColPivQrSolver::factor(wx.as_ref(), None)?.hat_diag()?)
+                }
             } else {
                 None
             };
@@ -2167,7 +2167,7 @@ impl GlmModel {
             normal_inference(&irls_res.beta, &std_errors, config.alpha)?;
 
         let null_deviance =
-            compute_null_deviance(y, config.family, link, offset, prior_weights, &config.irls);
+            compute_null_deviance(y, config.family, link, offset, prior_weights, &config.irls)?;
         let log_likelihood = config.family.log_likelihood(y, &mu, prior_weights, scale);
         let rf = rank as f64;
         let aic = -2.0 * log_likelihood + 2.0 * rf;

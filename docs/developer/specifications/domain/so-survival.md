@@ -22,7 +22,7 @@
 ### Explicit Non-Goals & Tier Boundaries
 
 - **No ML-based survival learners (Survival Forests / Survival GBDT):** Tree/forest learners live in `so-learners`; orthogonal causal estimators live in `so-causal`; multivariate / SEM / copula models live in `so-multivar`.
-- **Strict kernel-only dependency discipline:** `so-survival` depends exclusively on `so-core`, `so-special`, `so-linalg`, `so-dist`, `so-optim`, `so-formula`, and `serde`. Zero peer-domain dependencies, zero direct `faer`, zero direct `libm`, zero `pyo3`, and `#![forbid(unsafe_code)]`.
+- **Strict kernel-only dependency discipline:** `so-survival` depends exclusively on `so-core`, `so-special`, `so-linalg`, `so-dist`, `so-optim`, `so-formula`, and `serde`. Zero peer-domain dependencies, zero direct `linearspan`, zero direct `libm`, zero `pyo3`, and `#![forbid(unsafe_code)]`.
 
 ---
 

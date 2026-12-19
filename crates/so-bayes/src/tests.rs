@@ -1250,3 +1250,19 @@ fn psis_extreme_range_avoids_overflow_and_silent_zero_k() {
     let w_sum_u: f64 = smoothed_u.iter().map(|v| v.exp()).sum();
     assert!((w_sum_u - 1.0).abs() < 1e-12);
 }
+
+#[test]
+fn proposal_factor_reconstructs_scaled_covariance_and_rejects_nan() {
+    let cov = mat_from_row_major(&[1e-24, 0.25, 0.25, 1e24], 2, 2).unwrap();
+    let (restored, lower) = crate::mcmc::proposal_factor(cov.clone(), 0.0).unwrap();
+    let check = so_linalg::gram_xtx(lower.as_ref().transpose()).unwrap();
+    for i in 0..2 {
+        for j in 0..2 {
+            assert_eq!(restored[(i, j)], cov[(i, j)]);
+            assert!((check[(i, j)] / cov[(i, j)] - 1.0).abs() < 1e-14);
+        }
+    }
+    let mut bad = cov;
+    bad[(0, 1)] = f64::NAN;
+    assert!(crate::mcmc::proposal_factor(bad, 0.0).is_err());
+}

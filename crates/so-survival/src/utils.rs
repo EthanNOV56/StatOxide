@@ -303,9 +303,9 @@ pub(crate) fn invert_info_matrix(info: MatRef<'_, f64>) -> SoResult<(Mat<f64>, u
     }
     let sym = Mat::from_fn(p, p, |i, j| 0.5 * (info[(i, j)] + info[(j, i)]));
     if let Ok(chol) = CholeskySolver::factor(sym.as_ref()) {
-        let mut inv = chol.inverse();
+        let mut inv = chol.inverse()?;
         symmetrize(&mut inv);
-        if inv.as_ref().is_all_finite() {
+        if so_linalg::validate_finite_mat("inverse", inv.as_ref()).is_ok() {
             return Ok((inv, p));
         }
     }
@@ -557,10 +557,10 @@ pub(crate) fn invert_spd_fisher(info: MatRef<'_, f64>, context: &str) -> SoResul
             "{context}: observed Fisher information failed SPD Cholesky factorization"
         ))
     })?;
-    let c_inv = chol.inverse();
+    let c_inv = chol.inverse()?;
     let mut inv = Mat::from_fn(p, p, |i, j| (c_inv[(i, j)] / diag_sqrt[i]) / diag_sqrt[j]);
     symmetrize(&mut inv);
-    if !inv.as_ref().is_all_finite() {
+    if so_linalg::validate_finite_mat("inverse", inv.as_ref()).is_err() {
         return Err(SoError::SingularMatrix(format!(
             "{context}: inverted Fisher information contains non-finite entries"
         )));
@@ -609,10 +609,10 @@ impl CoxFisherFactor {
         if p == 0 {
             return Ok(Mat::<f64>::zeros(0, 0));
         }
-        let c1_inv = self.chol_c1.inverse();
+        let c1_inv = self.chol_c1.inverse()?;
         let mut inv = Mat::from_fn(p, p, |i, j| (c1_inv[(i, j)] / self.d0[i]) / self.d0[j]);
         symmetrize(&mut inv);
-        if !inv.as_ref().is_all_finite() {
+        if so_linalg::validate_finite_mat("inverse", inv.as_ref()).is_err() {
             return Err(SoError::NumericalInstability(format!(
                 "{context}: inverted observed Fisher information contains non-finite entries"
             )));

@@ -16,8 +16,7 @@ use so_optim::brent_min;
 
 use crate::glm::{GlmFamily, GlmLink};
 use crate::utils::{
-    exact_pow2_scale, invert_symmetric_matrix, mat_mul, mat_t_mul, mat_vec_mul, median, norm_pdf,
-    symmetrize,
+    invert_symmetric_matrix, mat_mul, mat_t_mul, mat_vec_mul, median, norm_pdf, symmetrize,
 };
 
 // ============================================================================
@@ -504,7 +503,7 @@ impl KernelReg {
             .iter()
             .fold(0.0_f64, |acc, &r| acc.max(r.abs()));
         let x_sd = if max_r > 0.0 && max_r.is_finite() {
-            let s = exact_pow2_scale(max_r);
+            let s = so_linalg::exact_pow2_scale(max_r);
             let ss: f64 = x_parts.residuals.iter().map(|&r| (r / s).powi(2)).sum();
             s * (ss / (nf - 1.0)).sqrt()
         } else {
@@ -598,94 +597,6 @@ pub struct SmoothingSplineFit {
     pub gcv: f64,
     /// Fitted values aligned with the original input order of `x`.
     pub fitted: Vec<f64>,
-}
-
-/// Exact $O(m)$ banded Cholesky ($b = 2$) + Takahashi (1973) inverse-band recursion for
-/// $\operatorname{tr}(A^{-1} B)$ where both $A$ and $B$ are symmetric pentadiagonal ($b = 2$).
-fn banded_pentadiag_trace_ainv_b(
-    a_bands: &[Vec<f64>; 3],
-    b_bands: &[Vec<f64>; 3],
-) -> SoResult<f64> {
-    let k = a_bands[0].len();
-    if k == 0 {
-        return Ok(0.0);
-    }
-    let bw = 2usize.min(k - 1);
-    let mut l0 = a_bands[0].clone();
-    let mut l1 = a_bands[1].clone();
-    let mut l2 = a_bands[2].clone();
-
-    // Pentadiagonal Cholesky A = L L^T in O(k).
-    for j in 0..k {
-        let mut diag = l0[j];
-        if j >= 1 {
-            diag -= l1[j - 1] * l1[j - 1];
-        }
-        if j >= 2 {
-            diag -= l2[j - 2] * l2[j - 2];
-        }
-        if !diag.is_finite() || diag <= 0.0 {
-            return Err(SoError::SingularMatrix(
-                "Reinsch smoothing spline banded matrix is not SPD".to_owned(),
-            ));
-        }
-        let ljj = diag.sqrt();
-        l0[j] = ljj;
-
-        if j + 1 < k {
-            let mut s1 = l1[j];
-            if j >= 1 && bw >= 2 {
-                s1 -= l2[j - 1] * l1[j - 1];
-            }
-            l1[j] = s1 / ljj;
-        }
-        if j + 2 < k {
-            l2[j] /= ljj;
-        }
-    }
-
-    // Takahashi exact inverse-band recursion computing Z[i, i], Z[i+1, i], Z[i+2, i].
-    let mut z0 = vec![0.0_f64; k];
-    let mut z1 = vec![0.0_f64; k.saturating_sub(1)];
-    let mut z2 = vec![0.0_f64; k.saturating_sub(2)];
-
-    for i in (0..k).rev() {
-        let inv_lii = 1.0 / l0[i];
-        if i + 2 < k {
-            // Z[i+2, i] = -(L[i+1, i] * Z[i+2, i+1] + L[i+2, i] * Z[i+2, i+2]) / L[i, i]
-            z2[i] = -(l1[i] * z1[i + 1] + l2[i] * z0[i + 2]) * inv_lii;
-        }
-        if i + 1 < k {
-            // Z[i+1, i] = -(L[i+1, i] * Z[i+1, i+1] + L[i+2, i] * Z[i+2, i+1]) / L[i, i]
-            let mut sum = l1[i] * z0[i + 1];
-            if i + 2 < k {
-                sum += l2[i] * z1[i + 1];
-            }
-            z1[i] = -sum * inv_lii;
-        }
-        // Z[i, i] = (1 / L[i, i] - L[i+1, i] * Z[i+1, i] - L[i+2, i] * Z[i+2, i]) / L[i, i]
-        let mut diag_rhs = inv_lii;
-        if i + 1 < k {
-            diag_rhs -= l1[i] * z1[i];
-        }
-        if i + 2 < k {
-            diag_rhs -= l2[i] * z2[i];
-        }
-        z0[i] = diag_rhs * inv_lii;
-    }
-
-    // Exact tr(Z * B) = sum z0 * b0 + 2 * sum z1 * b1 + 2 * sum z2 * b2.
-    let mut tr = 0.0_f64;
-    for (&zv, &bv) in z0.iter().zip(b_bands[0].iter()) {
-        tr += zv * bv;
-    }
-    for (&zv, &bv) in z1.iter().zip(b_bands[1].iter()) {
-        tr += 2.0 * zv * bv;
-    }
-    for (&zv, &bv) in z2.iter().zip(b_bands[2].iter()) {
-        tr += 2.0 * zv * bv;
-    }
-    Ok(tr)
 }
 
 struct ReinschWorkspace {
@@ -854,9 +765,9 @@ impl ReinschWorkspace {
             .map(|((&yi, &qg), &wi)| yi - lambda * qg / wi)
             .collect();
 
-        let tr_ainv_b = banded_pentadiag_trace_ainv_b(
-            &[d0, d1, d2],
-            &[self.b0.clone(), self.b1.clone(), self.b2.clone()],
+        let tr_ainv_b = so_linalg::banded_spd_trace_ainv_b(
+            &[d0, d1, d2][..k.min(3)],
+            &[self.b0.clone(), self.b1.clone(), self.b2.clone()][..k.min(3)],
         )?;
         let edf = ((m as f64) - lambda * tr_ainv_b).clamp(2.0, m as f64);
 

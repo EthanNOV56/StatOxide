@@ -5,7 +5,7 @@
 //!
 //! `so-bayes` sits in the `domain` tier and builds strictly on StatOxide `kernel`
 //! crates (`so-core`, `so-special`, `so-linalg`, `so-autodiff`, `so-optim`,
-//! `so-dist`, `so-infer`) with `#![forbid(unsafe_code)]`, zero direct `faer` or `libm`
+//! `so-dist`, `so-infer`) with `#![forbid(unsafe_code)]`, zero direct `libm`
 //! dependencies, zero panics in non-test library code, zero-allocation hot
 //! leapfrog loops, and bit-reproducible multi-chain Rayon parallelism:
 //!

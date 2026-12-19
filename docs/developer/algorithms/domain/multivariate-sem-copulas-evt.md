@@ -72,7 +72,7 @@ $$B = (I_m - A)^{-1}, \qquad C = B S B^\top, \qquad \Sigma(\theta) = F C F^\top 
 
 | Algorithm | Time Complexity | Memory Profile | Parallelism |
 | :--- | :--- | :--- | :--- |
-| `Pca` / `ProbabilisticPca` | $O(n p \min(n, p))$ | $O(n p)$ | `faer` BLAS-3 SVD internals |
+| `Pca` / `ProbabilisticPca` | $O(n p \min(n, p))$ | $O(n p)$ | LinearSpan thin SVD |
 | `RandomizedPca` ($q$ power iters, width $l$) | $O((2q + 2) n p l + (n + p) l^2)$ | $O((n + p) l)$ | Sequential Householder QR |
 | `FactorAnalysis` (ML / MinRes) | $O(I_{\text{LBFGS}} \cdot p^3)$ | $O(p^2)$ | Single-thread L-BFGS-B |
 | `SemModel` (RAM ML + SB + MI) | $O(I_{\text{LBFGS}} \cdot m^3 + N (p^*)^2 + (p^*)^3)$ | $O(m^2 + (p^*)^2)$ | Single-thread L-BFGS-B |

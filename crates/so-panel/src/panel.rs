@@ -465,7 +465,7 @@ pub struct PreparedFeOls {
     qr: ColPivQrSolver,
     col_scales: Vec<f64>,
     bread: Mat<f64>,
-    hat_diag: OnceLock<Vec<f64>>,
+    hat_diag: OnceLock<SoResult<Vec<f64>>>,
     rank: usize,
     df_resid: f64,
     has_constant_x: bool,
@@ -554,8 +554,11 @@ impl PreparedFeOls {
             .or(self.input_weights.as_deref())
     }
 
-    fn hat_diag(&self) -> &[f64] {
-        self.hat_diag.get_or_init(|| self.qr.hat_diag())
+    fn hat_diag(&self) -> SoResult<&[f64]> {
+        self.hat_diag
+            .get_or_init(|| self.qr.hat_diag())
+            .as_deref()
+            .map_err(Clone::clone)
     }
 
     fn resolve_vcov<'a>(
@@ -689,7 +692,7 @@ impl PreparedFeOls {
                 active_vcov,
                 PanelVcovSpec::HC2 | PanelVcovSpec::HC3 | PanelVcovSpec::HC4
             ) {
-                Some(self.hat_diag())
+                Some(self.hat_diag()?)
             } else {
                 None
             };
@@ -1093,7 +1096,7 @@ impl PreparedFeOls {
             return check_design_cr0_estimability(
                 "PreparedFeOls::estimate_outcome",
                 x_w.as_ref(),
-                self.hat_diag(),
+                self.hat_diag()?,
                 root_n_clusters,
                 &codes,
                 target_cols,
@@ -1148,7 +1151,7 @@ impl PreparedFeOls {
         }
 
         // Step 1: Raw cluster leverage sum_{r in C_g} h_{rr} from equilibrated QR.
-        let hat_diag = self.hat_diag();
+        let hat_diag = self.hat_diag()?;
         let mut raw_lev = vec![0.0_f64; g_active];
         for (&g, &h_r) in local_cl.iter().zip(hat_diag.iter()) {
             if !h_r.is_finite() {
@@ -1846,13 +1849,12 @@ impl FeOlsModel {
                 let hdfe = spec.prepare()?;
 
                 // Zero-copy column views for column-major matrices; fallback copy for strided views.
-                let contiguous_x_refs: Option<Vec<&[f64]>> = if x.row_stride() == 1 {
-                    (0..p)
-                        .map(|j| x.col(j).try_as_col_major().map(|s| s.as_slice()))
-                        .collect()
-                } else {
-                    None
-                };
+                let contiguous_x_refs: Option<Vec<&[f64]>> =
+                    x.try_strided_col_major().map(|(data, stride)| {
+                        (0..p)
+                            .map(|j| &data[j * stride..j * stride + x.nrows()])
+                            .collect()
+                    });
                 let owned_x_cols: Vec<Vec<f64>>;
                 let x_col_refs: Vec<&[f64]> = if let Some(refs) = contiguous_x_refs {
                     refs
@@ -3134,7 +3136,7 @@ impl RandomEffectsModel {
 
         let coefficients = equilibrated_ls_vec(&qr_gls, &gls_scales, &y_star)?;
         let bread = equilibrated_xtx_inv(&qr_gls, &gls_scales)?;
-        let hat_diag = qr_gls.hat_diag();
+        let hat_diag = qr_gls.hat_diag()?;
 
         let fitted_gls = mat_vec_mul(x_star.as_ref(), &coefficients);
         let gls_residuals: Vec<f64> = y_star
@@ -3397,7 +3399,7 @@ fn fit_panel_linear_core(
 
     let coefficients = equilibrated_ls_vec(&qr, &x_scales, y)?;
     let bread = equilibrated_xtx_inv(&qr, &x_scales)?;
-    let hat_diag = qr.hat_diag();
+    let hat_diag = qr.hat_diag()?;
     let fitted = mat_vec_mul(x, &coefficients);
     let residuals: Vec<f64> = y
         .iter()
@@ -3695,7 +3697,25 @@ pub fn hausman_test(
     let mut v_diff = Mat::from_fn(k, k, |i, j| fe_vcov[(i, j)] - re_vcov[(i, j)]);
     symmetrize(&mut v_diff);
 
-    let (pinv, rank) = psd_pinv_with_rank(v_diff.as_ref(), 1e-10)?;
+    // Diagonal equilibration preserves the inverse quadratic form in the
+    // full-rank SPD case, but changes the positive eigenspace otherwise.
+    let (pinv, equilibrated_rank) = psd_pinv_with_rank(v_diff.as_ref(), 1e-10)?;
+    let (stat, rank) = if equilibrated_rank == k {
+        (quad_form(&diff, pinv.as_ref()), k)
+    } else {
+        let eig = so_linalg::SymEigSolver::factor(v_diff.as_ref())?;
+        let projected = so_linalg::mat_vec_mul(eig.eigenvectors().transpose(), &diff)?;
+        let cutoff = 1e-10 * eig.eigenvalues()[k - 1].max(0.0);
+        let mut rank = 0;
+        let mut stat = 0.0;
+        for (&lambda, coordinate) in eig.eigenvalues().iter().zip(projected) {
+            if lambda > cutoff {
+                rank += 1;
+                stat += (coordinate / lambda.sqrt()).powi(2);
+            }
+        }
+        (stat, rank)
+    };
     if rank == 0 {
         return Err(SoError::SingularMatrix(
             "hausman_test: covariance difference (V_FE - V_RE) has no positive eigenvalues"
@@ -3703,7 +3723,11 @@ pub fn hausman_test(
         ));
     }
 
-    let stat = quad_form(&diff, pinv.as_ref()).max(0.0);
+    if !stat.is_finite() || stat < 0.0 {
+        return Err(SoError::NumericalInstability(
+            "hausman_test: invalid quadratic form".to_owned(),
+        ));
+    }
     let df = rank as f64;
     let p_value = chi2_sf(stat, df)?;
 

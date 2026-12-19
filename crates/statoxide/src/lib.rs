@@ -21,7 +21,7 @@
 //! | `kernel` | `kernel` | all 8 kernel crates | `special`, `linalg`, `autodiff`, `optim`, `dist`, `formula`, `infer` |
 //! | `domain` | `domain` | all 9 domain crates | `stats`, `reg`, `panel`, `tsa`, `learners`, `causal`, `survival`, `multivar`, `bayes` |
 //! | `special` | `kernel` | `so-special` | Pure-Rust special functions, tail-accurate inverses, quadrature, FFT |
-//! | `linalg` | `kernel` | `so-linalg` | Dense/sparse/banded linear algebra (`faer`), Lyapunov/Sylvester, HDFE |
+//! | `linalg` | `kernel` | `so-linalg` | Dense/sparse/banded linear algebra (`LinearSpan`), Lyapunov/Sylvester, HDFE |
 //! | `autodiff` | `kernel` | `so-autodiff` | Forward dual/hyper-dual numbers & static compiled reverse-mode AD |
 //! | `optim` | `kernel` | `so-optim` | 1D root/min, L-BFGS-B, Newton-CG, LM, IRLS, ElasticNet CD, IPM LP/QP |
 //! | `dist` | `kernel` | `so-dist` | Continuous, discrete, multivariate distributions, bijectors, AD log-pdfs |
@@ -445,7 +445,7 @@ mod tests {
         let y_col = dm.y.as_ref().expect("response y");
         let beta = qr.solve_ls(y_col.as_ref()).expect("solve ls");
         let xtx_inv = qr.xtx_pinv().expect("xtx pinv");
-        let hat = qr.hat_diag();
+        let hat = qr.hat_diag().expect("valid QR leverage");
         let hat_sum: f64 = hat.iter().sum();
         assert!((hat_sum - 4.0).abs() < 1e-11);
 

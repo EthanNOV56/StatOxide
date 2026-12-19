@@ -1588,7 +1588,7 @@ impl AftModel {
         let (x_opt_owned, centers, scales) = if config.ridge == 0.0 && p > 0 {
             equilibrate_design(x, config.fit_intercept)
         } else {
-            (x.to_owned(), vec![0.0; p], vec![1.0; p])
+            (x.to_owned_mat(), vec![0.0; p], vec![1.0; p])
         };
 
         let obj = LocScaleAftObj {
@@ -1724,7 +1724,7 @@ impl AftModel {
         let (x_opt_owned, centers, scales) = if config.ridge == 0.0 && p > 0 {
             equilibrate_design(x, true)
         } else {
-            (x.to_owned(), vec![0.0; p], vec![1.0; p])
+            (x.to_owned_mat(), vec![0.0; p], vec![1.0; p])
         };
         let obj = PiecewiseExpObj {
             knots,
@@ -2652,7 +2652,7 @@ impl RoystonParmarModel {
         let (x_eq, centers, scales) = if p > 0 {
             equilibrate_design(x, true)
         } else {
-            (x.to_owned(), Vec::new(), Vec::new())
+            (x.to_owned_mat(), Vec::new(), Vec::new())
         };
 
         let spline_basis = NaturalSplineBasis::fit(&ev_log_t, df, false)?;

@@ -337,7 +337,7 @@ pub enum LinAlgOp {
     SolveVec(Box<IrExpr>, Box<IrExpr>),
     /// `solve(A, B)` -> `LuSolver::factor(A)?.solve_mat(B)?`.
     SolveMat(Box<IrExpr>, Box<IrExpr>),
-    /// `solve(A)` -> `LuSolver::factor(A)?.inverse()`.
+    /// `solve(A)` -> `LuSolver::factor(A)?.inverse()?`.
     Inverse(Box<IrExpr>),
     /// `chol(A)` -> upper-triangular Cholesky factor $U = L^\top$.
     CholUpper(Box<IrExpr>),

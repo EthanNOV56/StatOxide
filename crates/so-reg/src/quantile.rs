@@ -197,7 +197,7 @@ fn powell_kernel_vcov(x: MatRef<'_, f64>, resid: &[f64], tau: f64) -> SoResult<M
     let h_mat = Mat::from_fn(p, p, |i, j| xwx[(i, j)] / nf);
     let h_inv = invert_symmetric_matrix(h_mat.as_ref())?;
 
-    let xtx = gram_xtx(x);
+    let xtx = gram_xtx(x)?;
     let meat_scale = tau * (1.0 - tau) / (nf * nf);
     let j_scaled = Mat::from_fn(p, p, |i, j| meat_scale * xtx[(i, j)]);
 

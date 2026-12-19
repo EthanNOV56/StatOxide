@@ -532,13 +532,25 @@ impl BetaRegModel {
                 }
                 cand[p] = cand[p].clamp(-20.0, 20.0);
                 let cand_nll = obj.value(&cand)?;
-                if -cand_nll >= ll - 1e-12 {
+                // Near a stationary point the improvement can be smaller than
+                // rounding in lgamma(phi) - lgamma(a) - lgamma(b). Require a
+                // decreasing analytic score when the likelihood rounds down.
+                let roundoff =
+                    16.0 * f64::EPSILON * (n as f64) * lgamma(theta[p].exp()).abs().max(1.0);
+                if cand_nll.is_finite() && -cand_nll >= ll - roundoff {
+                    let (new_ll, new_score, new_fisher) = obj.score_and_fisher(&cand);
+                    let new_grad = new_score.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+                    if !new_score.iter().all(|v| v.is_finite())
+                        || (new_ll < ll && new_grad >= grad_inf)
+                    {
+                        alpha_step *= 0.5;
+                        continue;
+                    }
                     theta.copy_from_slice(&cand);
-                    let (new_ll, new_score, new_fisher) = obj.score_and_fisher(&theta);
                     ll = new_ll;
                     score = new_score;
                     fisher = new_fisher;
-                    grad_inf = score.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+                    grad_inf = new_grad;
                     iterations += 1;
                     accepted = true;
                     break;

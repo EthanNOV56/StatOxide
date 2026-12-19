@@ -2698,7 +2698,7 @@ fn ill_conditioned_qr_cr0_prescreen_rejects_rank_deficient_leave_one_cluster_out
         });
         if let Ok(qr) = ColPivQrSolver::factor(cand.as_ref(), None)
             && qr.is_full_rank()
-            && qr.hat_diag()[0] < 1.0 - 1e-6
+            && qr.hat_diag().expect("valid QR leverage")[0] < 1.0 - 1e-6
         {
             bypassed_x_sing = Some(cand);
             break;
@@ -3217,14 +3217,15 @@ fn phase2c_logit_stage_solver_counts_separation_outlier_convergence_and_cr0() {
     let x12 = Mat::from_fn(12, 2, |i, j| if j == 0 { 1.0 } else { x12_vals[i] });
     let st12 = LogitModel::fit_stage(&s12.rows(), x12.as_ref(), &y12, "nl_boundary").unwrap();
     let p12 = st12.predict(&s12.rows(), x12.as_ref()).unwrap();
-    assert_eq!(
-        eval_mean_generated(&p12)
-            .unwrap()
-            .infer(&cr0)
-            .unwrap()
-            .status,
-        InferenceStatus::Ok
-    );
+    // Every cluster contains opposite covariates and one success. The fitted
+    // mean has zero cluster influence up to rounding. The slope direction
+    // still has genuine between-cluster variation.
+    let mean = eval_mean_generated(&p12).unwrap().infer(&cr0).unwrap();
+    assert!((mean.estimate - 0.5).abs() < 1e-12);
+    assert!(mean.std_error.unwrap() < 1e-12);
+    let slope = p12.pullback(&x12_vals).unwrap().infer(&cr0).unwrap();
+    assert_eq!(slope.status, InferenceStatus::Ok);
+    assert!(slope.std_error.unwrap() > 0.0);
     // Refit excluding cluster 5 (rows 0..10) triggers complete separation loudly.
     let drop5_rows = s12.select(&ids12[..10]).unwrap();
     let x10 = Mat::from_fn(10, 2, |i, j| x12[(i, j)]);
@@ -3722,7 +3723,7 @@ fn test_bug_r3_recursive_ls_givens_qr() {
         if t_end <= 2 {
             continue;
         }
-        let x_pref = x.as_ref().subrows(0, t_end);
+        let x_pref = x.as_ref().subrows(0, t_end).expect("valid rolling window");
         let ols_pref = OlsModel::fit(x_pref, &y[..t_end], None).unwrap();
         for j in 0..2 {
             let err = (rls.params[(step, j)] - ols_pref.coefficients[j]).abs();
@@ -4581,8 +4582,15 @@ fn test_rolling_post_exit_extreme_1e300_spikes_and_opposite_scale_residuals() {
         let hyb = RollingOls::fit(x_spike.as_ref(), &y_xspike, w).unwrap();
 
         for s in 6..(n - w + 1) {
-            let ols =
-                OlsModel::fit(x_spike.as_ref().subrows(s, w), &y_xspike[s..(s + w)], None).unwrap();
+            let ols = OlsModel::fit(
+                x_spike
+                    .as_ref()
+                    .subrows(s, w)
+                    .expect("valid rolling window"),
+                &y_xspike[s..(s + w)],
+                None,
+            )
+            .unwrap();
             assert_eq!(ols.rank, 2);
             for res in [&dir, &ts, &hyb] {
                 assert_eq!(
@@ -4617,8 +4625,15 @@ fn test_rolling_post_exit_extreme_1e300_spikes_and_opposite_scale_residuals() {
         let hyb = RollingOls::fit(x_yspike.as_ref(), &y_yspike, w).unwrap();
 
         for s in 6..(n - w + 1) {
-            let ols = OlsModel::fit(x_yspike.as_ref().subrows(s, w), &y_yspike[s..(s + w)], None)
-                .unwrap();
+            let ols = OlsModel::fit(
+                x_yspike
+                    .as_ref()
+                    .subrows(s, w)
+                    .expect("valid rolling window"),
+                &y_yspike[s..(s + w)],
+                None,
+            )
+            .unwrap();
             for res in [&dir, &ts, &hyb] {
                 assert_eq!(res.rank[s], 2);
                 for j in 0..2 {
@@ -4685,7 +4700,14 @@ fn test_recursive_ls_strict_causal_prefix_invariance() {
     x_xshock[(29, 1)] = 1e300;
     y_xshock[29] = 3.0;
 
-    let rls_pref_x = RecursiveLs::fit(x_xshock.as_ref().subrows(0, m), &y_xshock[..m]).unwrap();
+    let rls_pref_x = RecursiveLs::fit(
+        x_xshock
+            .as_ref()
+            .subrows(0, m)
+            .expect("valid rolling window"),
+        &y_xshock[..m],
+    )
+    .unwrap();
     let rls_full_x = RecursiveLs::fit(x_xshock.as_ref(), &y_xshock).unwrap();
     assert_eq!(rls_full_x.start_index, rls_pref_x.start_index);
     assert!(rls_full_x.recursive_residuals.iter().all(|v| v.is_finite()));
@@ -4716,7 +4738,14 @@ fn test_recursive_ls_strict_causal_prefix_invariance() {
         .collect();
     y_yshock[29] = 1e300;
 
-    let rls_pref_y = RecursiveLs::fit(x_yshock.as_ref().subrows(0, m), &y_yshock[..m]).unwrap();
+    let rls_pref_y = RecursiveLs::fit(
+        x_yshock
+            .as_ref()
+            .subrows(0, m)
+            .expect("valid rolling window"),
+        &y_yshock[..m],
+    )
+    .unwrap();
     let rls_full_y = RecursiveLs::fit(x_yshock.as_ref(), &y_yshock).unwrap();
     assert_eq!(rls_full_y.start_index, rls_pref_y.start_index);
     assert!(rls_full_y.recursive_residuals.iter().all(|v| v.is_finite()));
@@ -4747,7 +4776,11 @@ fn test_recursive_ls_strict_causal_prefix_invariance() {
     x_brk[(29, 0)] = -5.0;
     y_brk_52[29] = 1e300;
 
-    let rls_pref_b = RecursiveLs::fit(x_brk.as_ref().subrows(0, m), &y_brk_52[..m]).unwrap();
+    let rls_pref_b = RecursiveLs::fit(
+        x_brk.as_ref().subrows(0, m).expect("valid rolling window"),
+        &y_brk_52[..m],
+    )
+    .unwrap();
     let rls_full_b = RecursiveLs::fit(x_brk.as_ref(), &y_brk_52).unwrap();
     assert_eq!(rls_full_b.start_index, rls_pref_b.start_index);
     assert!(rls_full_b.recursive_residuals.iter().all(|v| v.is_finite()));
@@ -4964,4 +4997,66 @@ fn ridge_rank_deficient_truncates_roundoff_singular_values_at_zero_and_tiny_lamb
         (rss_sh - rss_nd).abs() < 1e-11,
         "shifted collinear rss={rss_sh} vs {rss_nd}"
     );
+}
+
+#[test]
+fn beta_logit_methylation_converges_at_high_precision() {
+    // statsmodels 0.15.0 BetaModel on results_meth.y with constant precision.
+    let y = [
+        0.815, 0.803, 0.803, 0.808, 0.855, 0.813, 0.816, 0.827, 0.829, 0.776, 0.786, 0.822, 0.891,
+        0.894, 0.894, 0.869, 0.914, 0.889, 0.885, 0.898, 0.896, 0.860, 0.887, 0.880, 0.936, 0.913,
+        0.900, 0.912, 0.935, 0.928, 0.915, 0.916, 0.929, 0.920, 0.916, 0.926,
+    ];
+    let x = Mat::from_fn(y.len(), 4, |i, j| match j {
+        0 => 1.0,
+        1 => f64::from(u8::from(matches!(i % 12, 1 | 2 | 4 | 5 | 11))),
+        _ => f64::from(u8::from(i / 12 == j - 1)),
+    });
+    let fit = BetaRegModel::fit(x.as_ref(), &y, &BetaRegConfig::default(), None).unwrap();
+    for (b, expected) in fit
+        .coefficients
+        .iter()
+        .zip([1.44128991, 0.06785508, 0.60117258, 0.97818165])
+    {
+        assert!((b - expected).abs() < 1e-4);
+    }
+    assert!((fit.phi - 554.896141291067).abs() < 0.01);
+}
+
+#[test]
+fn ordered_logit_housing_converges_with_repeated_rows() {
+    // MASS 7.3-65 polr(Sat ~ Infl + Type + Cont, weights = Freq, data = housing).
+    let freq = [
+        21, 21, 28, 34, 22, 36, 10, 11, 36, 61, 23, 17, 43, 35, 40, 26, 18, 54, 13, 9, 10, 8, 8,
+        12, 6, 7, 9, 18, 6, 7, 15, 13, 13, 7, 5, 11, 14, 19, 37, 17, 23, 40, 3, 5, 23, 78, 46, 43,
+        48, 45, 86, 15, 25, 62, 20, 23, 20, 10, 22, 24, 7, 10, 21, 57, 23, 13, 31, 21, 13, 5, 6,
+        13,
+    ];
+    let rows: Vec<_> = freq
+        .into_iter()
+        .enumerate()
+        .flat_map(|(k, n)| std::iter::repeat_n(k, n))
+        .collect();
+    let y: Vec<_> = rows.iter().map(|k| k % 3).collect();
+    let x = Mat::from_fn(rows.len(), 6, |i, j| {
+        let k = rows[i];
+        let selected = match j {
+            0 | 1 => k / 3 % 3 == j + 1,
+            2..=4 => k / 9 % 4 == j - 1,
+            _ => k >= 36,
+        };
+        f64::from(u8::from(selected))
+    });
+    let fit = OrderedModel::fit(
+        x.as_ref(),
+        &y,
+        OrderedLink::Logit,
+        &DiscreteConfig::default(),
+    )
+    .unwrap();
+    for (b, expected) in fit.coefficients.iter().chain(&fit.cutpoints).zip([
+        0.5663937, 1.2888191, -0.5723501, -0.3661866, -1.0910149, 0.3602841, -0.4961353, 0.6907083,
+    ]) {
+        assert!((b - expected).abs() < 1e-4);
+    }
 }

@@ -407,7 +407,7 @@ fn count_first_way_groups(cluster_ways: Option<&[Vec<usize>]>) -> usize {
 
 fn extract_constraint_matrix(obj: &Bound<'_, PyAny>) -> PyResult<Mat<f64>> {
     if let Ok(m) = Array2F64::extract(obj) {
-        return Ok(m.as_mat_ref()?.to_owned());
+        return Ok(m.as_mat_ref()?.to_owned_mat());
     }
     if let Ok(v) = Array1F64::extract(obj) {
         let s = v.as_slice()?;
@@ -3584,7 +3584,7 @@ fn delta_method<'py>(
 
     fn extract_jac(obj: &Bound<'_, PyAny>) -> PyResult<Mat<f64>> {
         if let Ok(m) = Array2F64::extract(obj) {
-            return Ok(m.as_mat_ref()?.to_owned());
+            return Ok(m.as_mat_ref()?.to_owned_mat());
         }
         if let Ok(v) = Array1F64::extract(obj) {
             let s = v.as_slice()?;
@@ -3736,7 +3736,7 @@ fn compute_sandwich_vcov<'py>(
             let x_eff = x_eff_storage.as_ref().map_or(xref, Mat::as_ref);
             let qr = ColPivQrSolver::factor(x_eff, None)?;
             let bread = qr.xtx_pinv()?;
-            let hat_diag = qr.hat_diag();
+            let hat_diag = qr.hat_diag()?;
             let df_resid = ((n as f64) - (qr.rank() as f64)).max(0.0);
             let scores = Mat::from_fn(n, p, |i, j| {
                 let wi = ws.map_or(1.0, |w| w[i]);

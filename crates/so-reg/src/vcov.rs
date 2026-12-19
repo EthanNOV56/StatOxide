@@ -18,8 +18,8 @@ use so_linalg::{
 };
 
 use crate::utils::{
-    exact_pow2_scale, factor_equilibrated_qr_mat, mat_mul, mat_mul_t, mat_t_vec_mul, mat_vec_mul,
-    quad_form, serde_mat, std_errors_from_vcov, symmetrize, validate_xy,
+    factor_equilibrated_qr_mat, mat_mul, mat_mul_t, mat_t_vec_mul, mat_vec_mul, quad_form,
+    serde_mat, std_errors_from_vcov, symmetrize, validate_xy,
 };
 
 /// Grouping and dependence structure for cluster-robust and Driscoll–Kraay covariance estimation.
@@ -266,13 +266,17 @@ fn andrews_ar1_bandwidth(scores: MatRef<'_, f64>, kernel: HacKernel) -> f64 {
 }
 
 /// Compute HAC meat matrix $M = \Gamma_0 + \sum_{\ell \ge 1} k(\ell/b)(\Gamma_\ell + \Gamma_\ell^\top)$.
-fn compute_hac_meat(scores: MatRef<'_, f64>, kernel: HacKernel, lags: Option<usize>) -> Mat<f64> {
+fn compute_hac_meat(
+    scores: MatRef<'_, f64>,
+    kernel: HacKernel,
+    lags: Option<usize>,
+) -> SoResult<Mat<f64>> {
     let n = scores.nrows();
     let p = scores.ncols();
-    let mut meat = gram_xtx(scores);
+    let mut meat = gram_xtx(scores)?;
 
     let (bw, max_lag) = match lags {
-        Some(0) => return meat,
+        Some(0) => return Ok(meat),
         Some(l) => {
             let l_eff = l.min(n.saturating_sub(1));
             match kernel {
@@ -284,7 +288,7 @@ fn compute_hac_meat(scores: MatRef<'_, f64>, kernel: HacKernel, lags: Option<usi
         None => {
             let b = andrews_ar1_bandwidth(scores, kernel);
             if b <= 0.0 {
-                return meat;
+                return Ok(meat);
             }
             let max_l = match kernel {
                 HacKernel::QuadraticSpectral => n.saturating_sub(1),
@@ -321,7 +325,7 @@ fn compute_hac_meat(scores: MatRef<'_, f64>, kernel: HacKernel, lags: Option<usi
     }
 
     symmetrize(&mut meat);
-    meat
+    Ok(meat)
 }
 
 /// Compute one-way cluster meat $\sum_{g=1}^G S_g S_g^\top$ and return `(meat, n_clusters)`.
@@ -338,7 +342,7 @@ fn one_way_cluster_meat(
             actual: g_count,
         });
     }
-    let meat = gram_xtx(group_sums.as_ref());
+    let meat = gram_xtx(group_sums.as_ref())?;
     Ok((meat, g_count))
 }
 
@@ -510,7 +514,7 @@ pub fn compute_sandwich_vcov(
             Ok(out)
         }
         VcovKind::HC0 => {
-            let meat = gram_xtx(scores);
+            let meat = gram_xtx(scores)?;
             Ok(sandwich_contract(bread, meat.as_ref()))
         }
         VcovKind::HC1 => {
@@ -521,7 +525,7 @@ pub fn compute_sandwich_vcov(
                 )));
             }
             let factor = (n as f64) / req.df_resid;
-            let meat = gram_xtx(scores);
+            let meat = gram_xtx(scores)?;
             let mut vcov = sandwich_contract(bread, meat.as_ref());
             for j in 0..p {
                 for i in 0..p {
@@ -570,11 +574,11 @@ pub fn compute_sandwich_vcov(
                     scaled[(i, j)] = mult * scores[(i, j)];
                 }
             }
-            let meat = gram_xtx(scaled.as_ref());
+            let meat = gram_xtx(scaled.as_ref())?;
             Ok(sandwich_contract(bread, meat.as_ref()))
         }
         VcovKind::HAC { kernel, lags } => {
-            let meat = compute_hac_meat(scores, kernel, lags);
+            let meat = compute_hac_meat(scores, kernel, lags)?;
             Ok(sandwich_contract(bread, meat.as_ref()))
         }
         VcovKind::Clustered {
@@ -618,7 +622,7 @@ pub fn compute_sandwich_vcov(
                     let vcov = sandwich_contract(bread, meat.as_ref());
                     if req.clip_psd && ways.len() >= 2 {
                         let eig = SymEigSolver::factor(vcov.as_ref())?;
-                        Ok(eig.nearest_psd(0.0))
+                        eig.nearest_psd(0.0)
                     } else {
                         Ok(vcov)
                     }
@@ -663,7 +667,7 @@ pub fn compute_sandwich_vcov(
                     actual: t_count,
                 });
             }
-            let meat = compute_hac_meat(time_scores.as_ref(), HacKernel::Bartlett, eff_lags);
+            let meat = compute_hac_meat(time_scores.as_ref(), HacKernel::Bartlett, eff_lags)?;
             Ok(sandwich_contract(bread, meat.as_ref()))
         }
         VcovKind::Bootstrap { n_boot, seed } => {
@@ -1114,7 +1118,7 @@ pub fn wild_cluster_bootstrap(
             "wild_cluster_bootstrap: contrast lies in null space of design matrix".to_owned(),
         ));
     }
-    let c_scale = exact_pow2_scale(max_c);
+    let c_scale = so_linalg::exact_pow2_scale(max_c);
     let c_unit: Vec<f64> = c_eq.iter().map(|&v| v / c_scale).collect();
     let null_unit = null_value / c_scale;
 
@@ -1306,10 +1310,11 @@ mod hac_regression_tests {
             s[(t, 1)] = b;
         }
 
-        let meat = compute_hac_meat(s.as_ref(), HacKernel::QuadraticSpectral, Some(4));
+        let meat = compute_hac_meat(s.as_ref(), HacKernel::QuadraticSpectral, Some(4))
+            .expect("valid HAC meat");
 
         // Independently accumulate full-series 1..=n-1 QS meat with bw = 4.0.
-        let mut expected = gram_xtx(s.as_ref());
+        let mut expected = gram_xtx(s.as_ref()).expect("valid score matrix");
         for lag in 1..n {
             let w = hac_kernel_weight(HacKernel::QuadraticSpectral, (lag as f64) / 4.0);
             for i in 0..2 {

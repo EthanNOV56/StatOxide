@@ -1697,20 +1697,20 @@ def test_kalman_multivariate_stationary_diffuse_intercepts_missing_ucm_and_dfm()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         uc_nile_so = so.tsa.fit_ucm(y_nile, level="local_level", forecast_steps=5)
-        uc_nile_sm = UnobservedComponents(
+        # The diffuse prior scales with sample variance in observation units.
+        # A fixed 1e6 changes the first innovation and its likelihood by 4.51.
+        nile_model = UnobservedComponents(
             y_nile,
             level="local level",
             initialization="approximate_diffuse",
-            initial_variance=1e6,
+            initial_variance=1e6 * np.var(y_nile, ddof=1),
             loglikelihood_burn=0,
-        ).fit(disp=False)
+        )
+        uc_nile_sm = nile_model.fit(disp=False)
+    nile_params = [uc_nile_so["sigma2_irregular"], uc_nile_so["sigma2_level"]]
+    _assert_close(uc_nile_so["log_likelihood"], nile_model.loglike(nile_params), rtol=0, atol=1e-8)
     _assert_close(uc_nile_so["log_likelihood"], uc_nile_sm.llf, rtol=1e-4, atol=1e-2)
-    _assert_close(
-        [uc_nile_so["sigma2_irregular"], uc_nile_so["sigma2_level"]],
-        uc_nile_sm.params,
-        rtol=2e-2,
-        atol=50.0,
-    )
+    _assert_close(nile_params, uc_nile_sm.params, rtol=2e-2, atol=50.0)
     _assert_close(uc_nile_so["forecast"]["mean"][:, 0], uc_nile_sm.forecast(5), rtol=2e-3, atol=1.0)
 
     y_llt = np.cumsum(0.5 + np.cumsum(rng.normal(0.0, 0.1, size=120))) + rng.normal(

@@ -54,17 +54,17 @@ so-bayes = { path = "crates/so-bayes", version = "0.6.0" }
 # Core / error / serialization / collections / parallelism
 thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 indexmap = { version = "2.14", features = ["serde"] }
 rayon = "1.12"
 
 # Kernel numerical primitives (isolated per tools/policy.toml)
 libm = "0.2"
-faer = { version = "0.23", default-features = false, features = ["std", "sparse-linalg"] }
+linearspan = { version = "0.1.1", features = ["serde"] }
 
 # Pure-Rust histogram GBDT engine (isolated to `so-learners` per tools/policy.toml)
-arborsum-core = "0.1.0"
-arborsum-gbdt = "0.1.0"
+arborsum-core = "0.1.2"
+arborsum-gbdt = "0.1.2"
 
 # Python bindings (maturin enables `pyo3/extension-module` via `so-py/extension-module`)
 pyo3 = { version = "0.28.3", features = ["abi3-py311"] }

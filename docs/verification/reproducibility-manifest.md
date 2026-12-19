@@ -36,16 +36,30 @@ just doc-check
 # 3. Static docs site build + automated HTML link & OSS hygiene verification (target/docs-site/)
 just docs-site
 
-# 4. Full Rust unit & integration test suite (527 tests across 19 crates, excl. so-py cdylib)
+# 4. Rust unit and integration tests across 19 crates, excluding the so-py cdylib
 just test-rust
 
-# 5. Build so-py extension and run Python surface / Arrow PyCapsule / stub tests (51 tests)
+# 5. Build so-py and run the Python surface, Arrow PyCapsule and stub tests
 just build-dev
 just test-py
 
-# 6. Run live cross-ecosystem Python/R oracle parity suites (607 checks; requires --extra oracles)
+# 6. Run live Python/R oracle parity suites in a separate environment
+just build
+export UV_PROJECT_ENVIRONMENT="$PWD/target/oracles"
+uv sync --project py-statoxide --no-install-project --all-extras --python 3.12
+uv pip install --python "$UV_PROJECT_ENVIRONMENT/bin/python" mpmath clarabel pyhdfe lightgbm
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMBA_NUM_THREADS=4
 just oracle
+unset UV_PROJECT_ENVIRONMENT
 ```
+
+The development comparison used SciPy 1.18.1, statsmodels 0.15.0,
+scikit-learn 1.9.1, mpmath 1.3.0 and linearmodels 7.1. It uses centered
+high-precision integration for truncated-normal kurtosis and a diffuse
+variance of one million times the sample variance for the Nile local-level
+model. Tree classifier comparisons align the choice of split on tied gains.
+The R-learner reference uses a relative residual cutoff and mean-one weights
+so the ridge penalty has the same scale in both fits.
 
 ### Targeted Verification Commands for V1–V18
 
@@ -82,6 +96,66 @@ R CMD build . && R CMD check --no-manual statoxide_*.tar.gz
 
 ## 3. Measured `--release` Performance &amp; Peak-Memory Summaries
 
+### Development tree · LinearSpan migration
+
+These local measurements compare the 0.6.0 tree at `40e28d8` (faer 0.23,
+ArborSum 0.1.0) with LinearSpan 0.1.1 and ArborSum 0.1.2. Both binaries
+used Rust 1.100.0, thin LTO, default features and four Rayon threads on a
+Core Ultra 9 285H under Linux x86-64, pinned with `taskset -c 0-3`.
+Each process warmed each operation once, then timed 15 batches using
+`Instant` and `black_box`. Times in µs are medians of five process
+medians, alternating which build ran first. Median peak RSS for the
+whole process was 13,316 KiB before and 12,740 KiB after (`/usr/bin/time -f %M`).
+
+| Operation | Calls per batch | 0.6.0 (µs) | Development (µs) |
+| --- | ---: | ---: | ---: |
+| Thin SVD, 2,000 × 38 | 4 | 1,372.54 | 1,254.59 |
+| Symmetric eigendecomposition, 100 × 100 | 6 | 625.46 | 437.63 |
+| Pivoted QR and least squares, one response | 5 | 645.86 | 352.62 |
+| Gram matrix | 10 | 107.61 | 104.36 |
+| Cholesky and log determinant | 20 | 27.21 | 16.23 |
+| Pentadiagonal SPD solve | 5 | 199.48 | 104.96 |
+| Histogram GBDT prediction | 10 | 204.16 | 186.50 |
+| Histogram GBDT fit | 1 | 12,245.94 | 12,201.93 |
+| LU and signed log determinant | 100 | 29.15 | 30.63 |
+| LU factorization alone | 100 | 28.95 | 30.07 |
+| Signed log determinant on a reused LU | 2,000 | 0.207 | 0.582 |
+| Random-intercept REML | 5 | 503.55 | 434.73 |
+
+Generate the design column by column with xorshift64 (seed 42, XOR shifts
+left 13, right 7, left 17), mapping each output to `2 * (s / u64::MAX) - 1`
+in binary64. Add 0.1 times the next 2,000 draws to column zero to obtain the
+response. Use the next 10,000 draws for a square matrix A and factor
+`(A + Aᵀ) / 2 + 25I`. The banded system has order 10,000, lower diagonals
+4, −1 and 0.2 and an all-ones right-hand side. Use 20 trees of maximum depth
+4, seed 17, and other `GbdtConfig` defaults. For REML, use intercepts only,
+`SoRng::seed(707)`, 15 groups of eight observations and `5 + 2b + e`,
+drawing one standard normal b per group followed by eight independent e.
+
+The LU log determinant uses exact accumulation of the diagonal logarithms.
+Its additional cost is most visible for a reused factor
+([LinearSpan #5](https://github.com/EthanNOV56/LinearSpan/issues/5)).
+GBDT fitting and REML varied between runs.
+
+**HP filter sensitivity.** For the pentadiagonal HP matrix
+`I + λ D₂ᵀD₂`, use `y[i] = 10 + sin(i / 8)` with zero-based indices.
+The same setup with three process medians and 15 batches gave the following
+results. The added pivot checks in LinearSpan are expensive on short series.
+At λ = 14,400 the adapter also uses the same factor to correct the residual
+once. For 250 points, the standalone LinearSpan factorization took 62.24 µs
+and a solve took 0.64 µs
+([reproduction and timings](https://github.com/EthanNOV56/LinearSpan/issues/6#issuecomment-7860926905)).
+The constant-series regression checks that this path preserves a zero cycle.
+
+| Samples | λ | Calls per batch | 0.6.0 (µs) | Development (µs) |
+| ---: | ---: | ---: | ---: | ---: |
+| 250 | 1,600 | 500 | 4.98 | 53.72 |
+| 250 | 14,400 | 500 | 4.98 | 67.16 |
+| 10,000 | 1,600 | 20 | 260.63 | 157.09 |
+| 10,000 | 14,400 | 20 | 260.34 | 381.60 |
+
+The figures below describe earlier workloads and releases.
+
 ### 3.1 Kernel, Composable Inference &amp; Hot-Loop Measurements (`--release`, 4-Thread Budget)
 
 | Workload | Baseline / Naive Alternative | StatOxide Implementation | Measured Result |
@@ -91,7 +165,7 @@ R CMD build . && R CMD check --no-manual statoxide_*.tar.gz
 | **Paired Cross-Domain Bootstrap** ($m = 10{,}000, B = 2{,}000$) | Materialized $B \times m$ `usize` schedule (`156.4 MiB`) | Lazy counter-keyed `SoRng::replicate_stream` $O(m)$ scratch in `ResamplingPlan` | **`624 KiB`** $\Delta\mathrm{VmHWM}$ (**250.7× lower peak RAM**) |
 | **Streaming SPA &amp; Model Confidence Set** ($T = 10{,}000, B = 2{,}000$) | Materialized $B \times T$ index matrix (`152.6 MiB`) | Streaming $O(T)$ per-thread scratch via `BlockBootstrapPlan` | **`152.6 MiB`** avoided; bit-deterministic 1 vs. 4 threads |
 | **External Kernel-Only Plugin** (`ext_poisson_plugin` + `consumer_suite`) | Modifying domain crates to wire a new estimator | Standalone `rustc --crate-type rlib` linked only to `{so_core, so_linalg, so_special, so_infer}` | **`~1.3 s`** end-to-end compile + run; **0** domain crates modified |
-| **Thin SVD** (`SvdSolver`, $2000 \times 38$) | Unoptimized / nested-thread dispatch (`530.6 ms`) | Direct `faer::linalg` explicit-`Par` with FLOP &amp; outer-Rayon guard | **`1.09–1.52 ms`** (`~127×` speedup) |
+| **Thin SVD** (`SvdSolver`, $2000 \times 38$) | Unoptimized / nested-thread dispatch (`530.6 ms`) | 0.6.0 `faer::linalg` explicit-`Par` with FLOP &amp; outer-Rayon guard | **`1.09–1.52 ms`** (`~127×` speedup) |
 | **Large-Noncentrality `NoncentralF` CDF** | Direct Poisson-weighted incomplete beta series (`~14 s`) | 3-regime saddlepoint / normal-approximation dispatch | **`14 s -> 0.0 ms`** |
 | **Sorted Quantile** (`quantile_sorted`, $n = 2520$) | Cloning and re-sorting slice (`O(n log n)`) | Zero-allocation $O(1)$ boundary-checked slice indexing (R1–R9) | **`25.88 ns`** (1T, 0 allocs) |
 | **Direct Pearson Correlation** (`pearson_corr`, $n = 1000$) | Constructing `corr_matrix` or multi-pass allocations | Zero-allocation equilibrated single-pass slice kernel | **`0.864 µs`** (1T, 0 allocs) |

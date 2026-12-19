@@ -1182,7 +1182,7 @@ fn gbdt_arborsum_adapter_extreme_scale_weights_and_zero_weight_early_stopping() 
         };
         let m_full = HistGbdtRegressor::fit(x15.as_ref(), &y15, Some(&w15), &es_cfg).unwrap();
         let m_active = HistGbdtRegressor::fit(
-            x15.as_ref().subrows(0, 12),
+            x15.as_ref().subrows(0, 12).expect("rows"),
             &y15[..12],
             Some(&w15[..12]),
             &es_cfg,

@@ -226,20 +226,6 @@ pub(crate) fn quad_form(v: &[f64], m: MatRef<'_, f64>) -> f64 {
     acc
 }
 
-/// Exact power-of-two scale $2^{\lfloor \log_2 v \rfloor}$ for finite $v > 0$
-/// (handles IEEE-754 normals and subnormals with 0-ULP mantissa preservation).
-#[inline]
-pub(crate) fn exact_pow2_scale(v: f64) -> f64 {
-    debug_assert!(v.is_finite() && v > 0.0);
-    if v >= f64::MIN_POSITIVE {
-        f64::from_bits(v.to_bits() & 0x7ff0_0000_0000_0000)
-    } else {
-        let bits = v.to_bits();
-        let highest_bit = 63 - bits.leading_zeros();
-        f64::from_bits(1_u64 << highest_bit)
-    }
-}
-
 /// Result tuple of [`factor_equilibrated_qr_mat`]: `(qr, scales, is_zero, a_eq)`.
 pub(crate) type EquilibratedQrMat = (ColPivQrSolver, Vec<f64>, Vec<bool>, Mat<f64>);
 
@@ -262,7 +248,7 @@ pub(crate) fn factor_equilibrated_qr_mat(
             is_zero[j] = true;
             scales[j] = 1.0;
         } else {
-            scales[j] = exact_pow2_scale(max_abs);
+            scales[j] = so_linalg::exact_pow2_scale(max_abs);
         }
     }
     let a_eq = Mat::from_fn(m, p, |i, j| {
@@ -308,7 +294,7 @@ pub(crate) fn standardize_design(
                 .iter()
                 .fold(0.0_f64, |acc, &r| acc.max(r.abs()));
             if max_r > 0.0 && max_r.is_finite() {
-                let s = exact_pow2_scale(max_r);
+                let s = so_linalg::exact_pow2_scale(max_r);
                 let ss: f64 = parts.residuals.iter().map(|&r| (r / s).powi(2)).sum();
                 let std_j = s * (ss / nf).sqrt();
                 if std_j > 0.0 && std_j.is_finite() {
@@ -333,7 +319,7 @@ pub(crate) fn standardize_design(
                 max_abs = max_abs.max(x[(i, j)].abs());
             }
             if max_abs > 0.0 && max_abs.is_finite() {
-                let s = exact_pow2_scale(max_abs);
+                let s = so_linalg::exact_pow2_scale(max_abs);
                 let mut ss = 0.0_f64;
                 for i in 0..n {
                     ss += (x[(i, j)] / s).powi(2);
@@ -395,7 +381,7 @@ pub(crate) fn invert_symmetric_matrix(a: MatRef<'_, f64>) -> SoResult<Mat<f64>> 
             sym[(i, j)] * diag_inv_sqrt[i] * diag_inv_sqrt[j]
         }
     });
-    if !corr.as_ref().is_all_finite() {
+    if so_linalg::validate_finite_mat("corr", corr.as_ref()).is_err() {
         return Err(SoError::SingularMatrix(
             "information/Hessian diagonal equilibration overflowed finite precision".to_owned(),
         ));
@@ -414,12 +400,12 @@ pub(crate) fn invert_symmetric_matrix(a: MatRef<'_, f64>) -> SoResult<Mat<f64>> 
             "information/Hessian matrix is numerically singular (min/max equilibrated eig = {lmin:.3e} / {lmax:.3e})"
         )));
     }
-    let corr_inv = chol.inverse();
+    let corr_inv = chol.inverse()?;
     let mut inv = Mat::from_fn(d, d, |i, j| {
         (diag_inv_sqrt[i] * corr_inv[(i, j)]) * diag_inv_sqrt[j]
     });
     symmetrize(&mut inv);
-    if !inv.as_ref().is_all_finite() {
+    if so_linalg::validate_finite_mat("inv", inv.as_ref()).is_err() {
         return Err(SoError::NumericalInstability(
             "inverted information/Hessian covariance overflowed finite precision".to_owned(),
         ));

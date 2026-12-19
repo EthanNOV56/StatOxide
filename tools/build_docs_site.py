@@ -1372,7 +1372,7 @@ _VERIFICATION_ROWS: list[tuple[str, str, str, str, str, str]] = [
         "Performance",
         "v14-explicit-parallelism-linear-algebra-and-nested-rayon-guard",
         "Explicit-<code>Par</code> Linalg Guard",
-        "Direct <code>faer::linalg</code> <code>_with_par</code> + outer-Rayon guard; <code>SvdSolver(2000x38)</code> <code>530.6 ms -&gt; 1.09–1.52 ms</code>",
+        "LinearSpan <code>_with_par</code> solvers with automatic sequential dispatch inside outer Rayon jobs",
     ),
     (
         "V15",
@@ -1525,7 +1525,7 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
         [
             ("so-core", "ChaCha8 RNG & Views", "docs/developer/specifications/kernel/so-core.html"),
             ("so-special", "TOMS 708, FFT & Quad", "docs/developer/specifications/kernel/so-special.html"),
-            ("so-linalg", "faer Explicit-Par", "docs/developer/specifications/kernel/so-linalg.html"),
+            ("so-linalg", "LinearSpan Explicit-Par", "docs/developer/specifications/kernel/so-linalg.html"),
             ("so-autodiff", "Static Reverse AD & HVP", "docs/developer/specifications/kernel/so-autodiff.html"),
             ("so-optim", "IPM, L-BFGS-B & CD", "docs/developer/specifications/kernel/so-optim.html"),
             ("so-dist", "55 Dists & Bijectors", "docs/developer/specifications/kernel/so-dist.html"),
@@ -1734,17 +1734,15 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
         </div>
         <h3>Verified <code>--release</code> Performance &amp; Hot-Loop Primitives</h3>
         <p>
-          Zero-alloc hot paths and explicit-<code>Par</code> <code>faer::linalg</code>
-          <code>_with_par</code> solvers guarded against nested Rayon contention:
+          LinearSpan solvers avoid nested Rayon parallelism. Historical 0.6.0 measurements include
           <code>25.88 ns</code> <code>quantile_sorted</code>, <code>0.864 us</code>
           <code>pearson_corr</code>, <code>0.1198 ms</code> Gram ElasticNet CV,
-          <code>1.09–1.52 ms</code> <code>SvdSolver(2000x38)</code>,
           <code>624 KiB</code> vs <code>156.4 MiB</code> paired bootstrap, and
           <code>14 s -&gt; 0.0 ms</code> <code>NoncentralF</code>.
         </p>
         <div class="lp-pillar-tags">
           <span>25.88 ns quantile</span>
-          <span>~127x SVD</span>
+          <span>LinearSpan SVD</span>
           <span>250.7x lower RAM</span>
         </div>
         <a class="lp-card-link" href="docs/verification/reproducibility-manifest.html">
@@ -1977,7 +1975,7 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
         "StatOxide statistical computing and composable inference in pure Rust "
         "so-infer so-autodiff so-r2 verification corpus V1-V18 Python R crates "
         "HC0 CR0 HAC DriscollKraay ResamplingPlan BlockBootstrapPlan PosteriorEstimate "
-        "EvidenceReport TOMS 708 faer Explicit-Par ChaCha8 SoRng"
+        "EvidenceReport TOMS 708 LinearSpan Explicit-Par ChaCha8 SoRng"
     )
     _ = out_rel
     return body, [], plain

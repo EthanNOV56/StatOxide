@@ -35,7 +35,7 @@ flowchart TD
     subgraph K["Tier 1: Kernel (kernel)"]
         core["so-core: Views, Errors, RNG, Traits"]
         special["so-special: Audited libm Special Functions"]
-        linalg["so-linalg: Native faer Dense/Sparse Linalg"]
+        linalg["so-linalg: LinearSpan dense and sparse solvers"]
         autodiff["so-autodiff: Static Graph AD + HVP"]
         optim["so-optim: L-BFGS-B, TR, IRLS, CD, IPM LP/QP"]
         dist["so-dist: Distributions & Bijector Supports"]
@@ -154,7 +154,7 @@ flowchart TD
     end
 ```
 
-> **Sibling &amp; Isolation Guarantees (enforced by [tools/policy.toml](../../../tools/policy.toml)):** `statoxide`, `so-py`, and `so-r2` are enforced as `independent_siblings`—none may depend on another—and `so-stats` and `so-reg` are likewise `independent_siblings`. `so-core` and `so-special` have zero workspace dependencies, and all 8 kernel crates plus `so-r2` forbid `build.rs`. `#![forbid(unsafe_code)]` is enforced on 19 of 20 workspace crates (sole allowlisted FFI file: `crates/so-py/src/arrow_bridge.rs`). Heavy dependencies are strictly isolated: `libm` → `so-special`, `faer` → `so-linalg`, and `pyo3`/`numpy` → `so-py`.
+> **Sibling &amp; Isolation Guarantees (enforced by [tools/policy.toml](../../../tools/policy.toml)):** `statoxide`, `so-py`, and `so-r2` are enforced as `independent_siblings`—none may depend on another—and `so-stats` and `so-reg` are likewise `independent_siblings`. `so-core` and `so-special` have zero workspace dependencies, and all 8 kernel crates plus `so-r2` forbid `build.rs`. `#![forbid(unsafe_code)]` is enforced on 19 of 20 workspace crates (sole allowlisted FFI file: `crates/so-py/src/arrow_bridge.rs`). Heavy dependencies are strictly isolated: `libm` → `so-special`, `linearspan` → `so-linalg`, and `pyo3`/`numpy` → `so-py`.
 
 ### Crate Responsibility Matrix (20 Workspace Crates + Companion R Repo)
 
@@ -162,7 +162,7 @@ flowchart TD
 | :--- | :--- | :--- | :---: |
 | `kernel` | `so-core` | `SoError`/`SoResult`, zero-copy `ColumnView`/`TableView` &amp; `Weights`, `MissingPolicy`, pure-Rust zero-`rand` RFC-8439 ChaCha8 `SoRng`, unified inference/covariance/summary contracts | W1 / P4A |
 | `kernel` | `so-special` | Audited pure-Rust `libm`-backed special functions (gamma/beta/polygamma/erf/Bessel/Lambert $W$/Wright $\omega$/zeta/non-central tail CDFs & inverses, Gauss–Kronrod quadrature, Bluestein FFT); zero `statrs` | W1 |
-| `kernel` | `so-linalg` | Single authoritative `faer` dense & sparse linalg backend (pivoted QR, SVD, Cholesky, LU, symmetric eigen, Lyapunov/Sylvester, Woodbury, CSC sparse CG/Cholesky, banded SPD, CG-accelerated weighted HDFE) | W1 |
+| `kernel` | `so-linalg` | LinearSpan dense and sparse solvers (pivoted QR, SVD, Cholesky, LU, symmetric eigen, Lyapunov/Sylvester, Woodbury, CSC sparse CG/Cholesky, banded SPD, CG-accelerated weighted HDFE) | W1 |
 | `kernel` | `so-autodiff` | Pure-Rust forward-mode `Dual`/`HyperDual` and static compiled reverse-mode `CompiledGraph` with fused likelihood nodes, Cholesky pullback, exact Forward-over-Reverse HVP, zero-alloc `EvalWorkspace`, and `ComputeBackend` trait | W1 |
 | `kernel` | `so-optim` | Brent/Golden 1D solvers, Strong Wolfe/Armijo line search, Nelder–Mead/Powell, BFGS/L-BFGS/L-BFGS-B, Steihaug–Toint Trust-Region Newton-CG, QR Levenberg–Marquardt, QR-IRLS, Strong-Rules ElasticNet CD, FISTA, Mehrotra Interior-Point LP/Quantile LP/QP | W1 |
 | `kernel` | `so-dist` | 55 probability distributions (33 continuous, 14 discrete, 8 multivariate/matrix-variate) with tail-preserving log-PDF/PMF, CDF/SF/PPF/ISF, moments, entropy, exact samplers, 9 unconstrained `Bijector` transforms, and `so-autodiff` log-density lowering | W1 |
@@ -180,7 +180,7 @@ flowchart TD
 | `surface` | `statoxide` | Pure-Rust umbrella crate re-exporting all 17 kernel/domain crates &amp; **840** curated `prelude` symbols | W1–W5 / P1–P6 (`0.6.0`) |
 | `surface` | `so-py` | Independent ultra-thin PyO3 `abi3-py311` facade (`crates/so-py/` + `py-statoxide/`) exposing **553** unique symbols across **15** submodules + `statoxide.bayes_dsl.Model` | W1–W5 / P1–P6 (`0.6.0`) |
 | `surface` | `so-r2` | Independent pure-Rust R-to-Rust compiler (`crates/so-r2/`, `#![forbid(unsafe_code)]`, `no_build_rs`, zero C deps): sandboxed `Rscript` tracing, Typed Statistical IR, automatic `so-autodiff` (`ReverseGraph` + `ForwardDual`) lowering, opt-in `--infer-adapter` bridge, panic-free Rust codegen &amp; R-oracle parity tests (**26/26** tests) | ADR-002 / P5A (`0.6.0`) |
-| `surface` *(external)* | [`r-statoxide`](https://github.com/EthanNOV56/r-statoxide) | Companion native R package (`savvy` + `{nanoarrow}`): zero-copy column-major R matrix borrowing (`faer::MatRef`), explicit R `NA` sentinel validation, `so-formula` single truth, **135** exports, **168** `so$` domain bindings across **15/15** locked domains, **49** user S3 methods (**1,580** `testthat` tests, `R CMD check` `0/0/0`) | ADR-002 / ADR-003 (`0.5.0`) |
+| `surface` *(external)* | [`r-statoxide`](https://github.com/EthanNOV56/r-statoxide) | Companion native R package (`savvy` + `{nanoarrow}`): zero-copy column-major R matrix borrowing (`so_linalg::MatRef`), explicit R `NA` sentinel validation, `so-formula` single truth, **135** exports, **168** `so$` domain bindings across **15/15** locked domains, **49** user S3 methods (**1,580** `testthat` tests, `R CMD check` `0/0/0`) | ADR-002 / ADR-003 (`0.5.0`) |
 
 Dependency boundaries and forbidden crates are checked automatically by [tools/check_policy.py](../../../tools/check_policy.py) against [tools/policy.toml](../../../tools/policy.toml), while license and advisory rules are gated by [deny.toml](../../../deny.toml).
 
@@ -195,7 +195,7 @@ StatOxide deliberately **does not** ship a toy DataFrame implementation. Both Ru
 All statistical estimators consume borrowed columnar or matrix views:
 - **`ColumnView<'a>`**: Typed zero-copy borrowed column enum with four variants: `F64(&'a [f64])`, `I64(&'a [i64])`, `Bool(&'a [bool])`, and `Categorical { codes: &'a [i32], levels: &'a [String] }` (paired with serializable owned counterpart `OwnedColumn`).
 - **`TableView<'a>`**: Insertion-order-preserving (`IndexMap`) named collection of equal-length `ColumnView<'a>` entries consumed directly by `so-formula` and tabular estimators (paired with owned `Table`).
-- **Matrix views (`so-linalg`)**: Contiguous column-major or strided row-major `f64` slices wrapped directly as `faer::MatRef<'a, f64>` without copying whenever memory layout permits.
+- **Matrix views (`so-linalg`)**: Contiguous column-major or strided row-major `f64` slices wrapped directly as `so_linalg::MatRef<'a, f64>` without copying whenever memory layout permits.
 - **Missingness policy (`MissingPolicy`)**: Missing values (`NaN`, non-finite inputs, or negative categorical sentinel codes) are handled explicitly via `MissingPolicy::{Propagate, Omit, Raise}`—or model-native missing observation masks in Kalman state-space filtering—never silently coerced.
 
 ### Python Zero-Copy Interop (`so-py` / `py-statoxide/`)
@@ -206,7 +206,7 @@ All statistical estimators consume borrowed columnar or matrix views:
 
 ### R Zero-Copy Interop (`EthanNOV56/r-statoxide`)
 The companion R package uses **`savvy`** + pure-C **`{nanoarrow}`** (see [r-statoxide Specification](../specifications/surface/r-statoxide.md)):
-1. **Native Column-Major Matrix Parity**: R numeric vectors (`REALSXP`) borrow directly as `&[f64]` and column-major R matrices map directly into `so_linalg::mat_ref_col_major` (`faer::MatRef<'_, f64>`) with zero copy and zero transpose.
+1. **Native Column-Major Matrix Parity**: R numeric vectors (`REALSXP`) borrow directly as `&[f64]` and column-major R matrices map directly into `so_linalg::mat_ref_col_major` (`so_linalg::MatRef<'_, f64>`) with zero copy and zero transpose.
 2. **`{nanoarrow}` C Data Interface**: `data.frame`, `tibble`, `data.table`, and `{nanoarrow}` arrays/streams ingest into `so_core::TableView` with zero dependency on C++ `{arrow}`, isolating `unsafe` strictly to a single audited `arrow_bridge.rs`.
 3. **Explicit R `NA` Sentinel Hygiene**: R sentinels (`NA_real_`, `NA_integer_` = `i32::MIN`, `NA_logical_` = `i32::MIN`, `NA_character_`) are explicitly checked and mapped into `so_core::MissingPolicy` before any numerical kernel runs.
 
@@ -215,8 +215,8 @@ The companion R package uses **`savvy`** + pure-C **`{nanoarrow}`** (see [r-stat
 ## 4. Numerical, Optimization & Automatic Differentiation Architecture
 
 ### 4.1 Single Authoritative Linear Algebra (`so-linalg`)
-- Built natively on **`faer`** for both dense and sparse (CSC/CSR) linear algebra.
-- Eliminates `ndarray↔faer` marshaling copies and avoids fragile system BLAS/LAPACK (`openblas-src`/`mkl`) binary dependencies across Linux, macOS, and Windows.
+- The [LinearSpan adapter](../decisions/ADR-004-linearspan.md) delegates dense, sparse and banded operations to LinearSpan. StatOxide owns statistical diagnostics, grouped reductions and HDFE.
+- Borrows row-major and column-major buffers and avoids fragile system BLAS/LAPACK (`openblas-src`/`mkl`) binary dependencies across Linux, macOS, and Windows.
 - Standardizes numerically stable factorizations across every domain: column-pivoted QR and SVD for rank-revealing regression, Cholesky/LDLT with fallback diagnostics for symmetric positive-definite matrices, sparse direct/iterative solvers for HDFE and mixed models, and specialized sandwich/cluster matrix contractions.
 
 ### 4.2 Audited Pure-Rust Special Functions (`so-special`)

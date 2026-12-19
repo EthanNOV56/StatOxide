@@ -809,7 +809,7 @@ impl PoissonStage {
 
         let pb = Arc::new(PoissonPullback {
             shared: Arc::clone(&self.shared),
-            x_eval: x_eval.to_owned(),
+            x_eval: x_eval.to_owned_mat(),
             mu_eval: mu_eval.clone(),
         });
         GeneratedColumn::new(eval_rows.clone(), mu_eval, pred_label, pb)
@@ -1011,7 +1011,7 @@ impl PoissonStage {
         self.shared
             .qr_wx
             .solve_x_xtx_inv_contrasts(eye.as_ref(), q_mat.as_mut())?;
-        let cov_eq = gram_xtx(q_mat.as_ref());
+        let cov_eq = gram_xtx(q_mat.as_ref()).expect("finite Gram matrix");
         let cov = Mat::from_fn(p, p, |r, c| {
             cov_eq[(r, c)] / (self.shared.scales[r] * self.shared.scales[c])
         });

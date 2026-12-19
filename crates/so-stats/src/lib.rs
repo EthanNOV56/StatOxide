@@ -5,7 +5,7 @@
 //!
 //! `so-stats` sits in the `domain` tier and builds strictly on kernel crates
 //! (`so-core`, `so-special`, `so-linalg`, `so-dist`, `so-optim`) plus `rayon` and `serde`,
-//! with zero direct `libm` or `faer` dependencies and `#![forbid(unsafe_code)]`.
+//! with zero direct `libm` dependencies and `#![forbid(unsafe_code)]`.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(

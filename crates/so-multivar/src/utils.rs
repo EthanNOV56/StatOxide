@@ -195,7 +195,7 @@ pub(crate) fn mat_sub(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
 pub(crate) fn solve_upper_from_lower_t(l: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
     let n = l.nrows();
     let nrhs = b.ncols();
-    let mut out = b.to_owned();
+    let mut out = b.to_owned_mat();
     for col in 0..nrhs {
         for i in (0..n).rev() {
             let mut acc = out[(i, col)];
@@ -303,7 +303,7 @@ pub(crate) fn orthonormal_basis(a: MatRef<'_, f64>) -> Mat<f64> {
     let m = a.nrows();
     let n = a.ncols();
     let k = m.min(n);
-    let mut r = a.to_owned();
+    let mut r = a.to_owned_mat();
     let mut householders: Vec<(Vec<f64>, f64)> = Vec::with_capacity(k);
 
     for col in 0..k {
@@ -437,7 +437,7 @@ pub(crate) fn invert_symmetric_spd(a: MatRef<'_, f64>, context: &str) -> SoResul
             sym[(i, j)] * diag_inv_sqrt[i] * diag_inv_sqrt[j]
         }
     });
-    if !corr.as_ref().is_all_finite() {
+    if so_linalg::validate_finite_mat("corr", corr.as_ref()).is_err() {
         return Err(SoError::SingularMatrix(format!(
             "{context}: diagonal equilibration overflowed finite precision"
         )));
@@ -456,12 +456,12 @@ pub(crate) fn invert_symmetric_spd(a: MatRef<'_, f64>, context: &str) -> SoResul
             "{context}: Fisher information matrix is rank-deficient (min/max equilibrated eig = {lmin:.3e} / {lmax:.3e})"
         )));
     }
-    let corr_inv = chol.inverse();
+    let corr_inv = chol.inverse()?;
     let mut inv = Mat::from_fn(d, d, |i, j| {
         (diag_inv_sqrt[i] * corr_inv[(i, j)]) * diag_inv_sqrt[j]
     });
     symmetrize(&mut inv);
-    if !inv.as_ref().is_all_finite() {
+    if so_linalg::validate_finite_mat("inv", inv.as_ref()).is_err() {
         return Err(SoError::NumericalInstability(format!(
             "{context}: inverted covariance overflowed finite precision"
         )));
@@ -472,15 +472,15 @@ pub(crate) fn invert_symmetric_spd(a: MatRef<'_, f64>, context: &str) -> SoResul
 /// Invert a symmetric matrix using Cholesky when SPD, falling back to LU or SVD pseudoinverse.
 pub(crate) fn invert_symmetric_safe(a: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
     if let Ok(chol) = CholeskySolver::factor(a) {
-        return Ok(chol.inverse());
+        return chol.inverse();
     }
     if let Ok(lu) = LuSolver::factor(a) {
-        let mut inv = lu.inverse();
+        let mut inv = lu.inverse()?;
         symmetrize(&mut inv);
         return Ok(inv);
     }
     let svd = SvdSolver::factor_thin(a)?;
-    let mut pinv = svd.pinv(Some(1e-10));
+    let mut pinv = svd.pinv(Some(1e-10))?;
     symmetrize(&mut pinv);
     Ok(pinv)
 }
@@ -489,7 +489,7 @@ pub(crate) fn invert_symmetric_safe(a: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
 pub(crate) fn nearest_spd_correlation(a: MatRef<'_, f64>, min_eig: f64) -> SoResult<Mat<f64>> {
     let p = a.nrows();
     let eig = SymEigSolver::factor(a)?;
-    let mut psd = eig.nearest_psd(min_eig.max(1e-6));
+    let mut psd = eig.nearest_psd(min_eig.max(1e-6))?;
     let mut inv_d = vec![1.0_f64; p];
     for (i, slot) in inv_d.iter_mut().enumerate() {
         *slot = 1.0 / psd[(i, i)].max(1e-12).sqrt();

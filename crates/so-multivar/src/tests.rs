@@ -188,7 +188,7 @@ fn efa_ml_paf_minres_rotations_and_cca() {
         let repro_rot = mat_mul_t(l_phi.as_ref(), fa.loadings.as_ref());
         let diff = Mat::from_fn(p, p, |i, j| repro_unrot[(i, j)] - repro_rot[(i, j)]);
         assert!(
-            frobenius_norm(diff.as_ref()) < 1e-9,
+            frobenius_norm(diff.as_ref()).expect("finite Frobenius norm") < 1e-9,
             "rotation covariance invariance violated for ({method:?}, {rot:?})"
         );
         // Oblique factor correlation recovers positive ~0.4 correlation
@@ -627,9 +627,11 @@ fn lda_qda_gmm_shrinkage_and_graphical_lasso() {
     assert!(CholeskySolver::factor(oas.covariance.as_ref()).is_ok());
     let s_raw = cov_matrix(x_hd.as_ref(), 0).unwrap();
     let eye = Mat::<f64>::identity(20, 20);
-    let err_raw = frobenius_norm(Mat::from_fn(20, 20, |i, j| s_raw[(i, j)] - eye[(i, j)]).as_ref());
+    let err_raw = frobenius_norm(Mat::from_fn(20, 20, |i, j| s_raw[(i, j)] - eye[(i, j)]).as_ref())
+        .expect("finite Frobenius norm");
     let err_lw =
-        frobenius_norm(Mat::from_fn(20, 20, |i, j| lw.covariance[(i, j)] - eye[(i, j)]).as_ref());
+        frobenius_norm(Mat::from_fn(20, 20, |i, j| lw.covariance[(i, j)] - eye[(i, j)]).as_ref())
+            .expect("finite Frobenius norm");
     assert!(
         err_lw < err_raw,
         "LW err={err_lw} should beat raw={err_raw}"
@@ -645,7 +647,8 @@ fn lda_qda_gmm_shrinkage_and_graphical_lasso() {
     }
     let sigma_true = CholeskySolver::factor(theta_true.as_ref())
         .unwrap()
-        .inverse();
+        .inverse()
+        .expect("invertible test matrix");
 
     // 1. Exact KKT optimality & 10/10 distant-zero support recovery on population Sigma_true
     let alpha_gl = 0.08;
@@ -659,7 +662,8 @@ fn lda_qda_gmm_shrinkage_and_graphical_lasso() {
     let wt_pop = mat_mul(gl_pop.covariance.as_ref(), gl_pop.precision.as_ref());
     let eye_gl = Mat::<f64>::identity(p_gl, p_gl);
     let inv_err =
-        frobenius_norm(Mat::from_fn(p_gl, p_gl, |i, j| wt_pop[(i, j)] - eye_gl[(i, j)]).as_ref());
+        frobenius_norm(Mat::from_fn(p_gl, p_gl, |i, j| wt_pop[(i, j)] - eye_gl[(i, j)]).as_ref())
+            .expect("finite Frobenius norm");
     assert!(inv_err < 1e-6, "pop glasso ||W*Theta - I||_F={inv_err}");
     // Verify KKT: -W + S + alpha * sign(Theta) == 0 on active entries, |W - S| <= alpha on zeros
     for j in 0..p_gl {
@@ -1280,7 +1284,10 @@ fn shrinkage_estimators_share_canonical_unity_limit_and_woodbury_safety() {
     let lr_p1 = ledoit_wolf_cov_low_rank(p1.as_ref()).unwrap();
     assert_eq!(lr_p1.shrinkage, 1.0);
     assert!((lr_p1.diag_shift - lr_p1.target_scale).abs() <= 1e-15);
-    assert_eq!(frobenius_norm(lr_p1.factor.as_ref()), 0.0);
+    assert_eq!(
+        frobenius_norm(lr_p1.factor.as_ref()).expect("finite Frobenius norm"),
+        0.0
+    );
     assert_eq!(
         ledoit_wolf_cov_pairwise_nan(p1.as_ref(), 2)
             .unwrap()
@@ -1302,7 +1309,10 @@ fn shrinkage_estimators_share_canonical_unity_limit_and_woodbury_safety() {
     assert!((lw_iso.target_scale - mu_expected).abs() <= 1e-15);
     assert!((lr_iso.target_scale - mu_expected).abs() <= 1e-15);
     assert!((lr_iso.diag_shift - mu_expected).abs() <= 1e-15);
-    assert_eq!(frobenius_norm(lr_iso.factor.as_ref()), 0.0);
+    assert_eq!(
+        frobenius_norm(lr_iso.factor.as_ref()).expect("finite Frobenius norm"),
+        0.0
+    );
     // Pairwise NaN uses unbiased ddof=1, so mu_pw = (4/3) * 6.25.
     assert!((pw_iso.target_scale - (4.0 / 3.0) * mu_expected).abs() <= 1e-14);
     assert!((oas_iso.target_scale - mu_expected).abs() <= 1e-15);
@@ -1348,10 +1358,22 @@ fn shrinkage_estimators_share_canonical_unity_limit_and_woodbury_safety() {
         assert_eq!(ts, 0.0, "{name} constant target_scale");
     }
     assert_eq!(lr_c.diag_shift, 0.0);
-    assert_eq!(frobenius_norm(lr_c.factor.as_ref()), 0.0);
-    assert_eq!(frobenius_norm(lw_c.covariance.as_ref()), 0.0);
-    assert_eq!(frobenius_norm(pw_c.covariance.as_ref()), 0.0);
-    assert_eq!(frobenius_norm(oas_c.covariance.as_ref()), 0.0);
+    assert_eq!(
+        frobenius_norm(lr_c.factor.as_ref()).expect("finite Frobenius norm"),
+        0.0
+    );
+    assert_eq!(
+        frobenius_norm(lw_c.covariance.as_ref()).expect("finite Frobenius norm"),
+        0.0
+    );
+    assert_eq!(
+        frobenius_norm(pw_c.covariance.as_ref()).expect("finite Frobenius norm"),
+        0.0
+    );
+    assert_eq!(
+        frobenius_norm(oas_c.covariance.as_ref()).expect("finite Frobenius norm"),
+        0.0
+    );
 
     // 5. Negative guard: constant columns with insufficient pairwise overlap still fail.
     let const_disjoint = Mat::from_fn(6, 2, |i, j| match (i < 3, j) {

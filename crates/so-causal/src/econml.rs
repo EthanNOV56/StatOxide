@@ -63,12 +63,12 @@ fn cross_fit_dml_residuals(
         Some(w) => {
             validate_finite_mat(&format!("{} w_controls", req.context), w)?;
             if w.ncols() == 0 {
-                req.x_het.to_owned()
+                req.x_het.to_owned_mat()
             } else {
                 hstack_mats(req.x_het, w)?
             }
         }
-        None => req.x_het.to_owned(),
+        None => req.x_het.to_owned_mat(),
     };
 
     let mut rng = SoRng::seed(req.seed);
@@ -1056,12 +1056,12 @@ impl DrLearner {
             Some(w) => {
                 validate_finite_mat("DrLearner::fit w_controls", w)?;
                 if w.ncols() == 0 {
-                    x_het.to_owned()
+                    x_het.to_owned_mat()
                 } else {
                     hstack_mats(x_het, w)?
                 }
             }
-            None => x_het.to_owned(),
+            None => x_het.to_owned_mat(),
         };
 
         let strata: Vec<i32> = t.iter().map(|&d| i32::from(d >= 0.5)).collect();
@@ -1125,7 +1125,7 @@ impl DrLearner {
                         },
                     )
                 } else {
-                    x_het.to_owned()
+                    x_het.to_owned_mat()
                 };
                 let ols =
                     ols_with_vcov(design.as_ref(), &dr_scores, vcov_kind, None, config.alpha)?;

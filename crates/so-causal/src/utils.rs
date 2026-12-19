@@ -557,7 +557,7 @@ pub(crate) fn ols_with_vcov(
     let sigma2 = rss / df_resid;
 
     let bread = qr.xtx_pinv()?;
-    let hat_diag = qr.hat_diag();
+    let hat_diag = qr.hat_diag()?;
     let scores = Mat::from_fn(n, p, |i, j| x[(i, j)] * resid[i]);
 
     let eff_kind = if let Some(cl) = clusters {

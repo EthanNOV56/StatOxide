@@ -410,7 +410,7 @@ fn compute_rlm_vcov(
     let psi_sq_mean = psi_vals.iter().map(|&v| v * v).sum::<f64>() / df_resid;
     let s2 = scale * scale;
 
-    let xtx = gram_xtx(x);
+    let xtx = gram_xtx(x)?;
     let xtx_inv = invert_symmetric_matrix(xtx.as_ref())?;
 
     let mut vcov = match cov_type {

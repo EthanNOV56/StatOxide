@@ -4,6 +4,9 @@
     reason = "integration test targets do not use every crate dependency"
 )]
 
+#[path = "../src/reference.rs"]
+mod reference;
+use reference::{diff, product};
 use so_linalg::{
     CholeskySolver, ColPivQrSolver, HdfeSpec, LuSolver, Mat, SparseCsc, SvdSolver, SymEigSolver,
     col_ref_from_slice, frobenius_norm, gram_xtx, khatri_rao, kronecker, mat_from_row_major,
@@ -40,7 +43,7 @@ fn dense_decompositions_qr_svd_cholesky_lu_symeig_consistency() {
     let y = [1.0, 4.0, 5.0, 8.0, 9.0];
     let beta_qr = qr.solve_ls(col_ref_from_slice(&y)).expect("QR LS");
     let svd = SvdSolver::factor_thin(x.as_ref()).expect("SVD");
-    assert_eq!(svd.rank(None), 2);
+    assert_eq!(svd.rank(None).expect("rank"), 2);
     let beta_svd = svd.solve_ls(col_ref_from_slice(&y), None).expect("SVD LS");
 
     // Both QR basic solution and SVD min-norm solution must yield identical fitted values X * beta
@@ -63,18 +66,22 @@ fn dense_decompositions_qr_svd_cholesky_lu_symeig_consistency() {
     let eig_log_det: f64 = eig.eigenvalues().iter().map(|v| v.ln()).sum();
     assert_close(chol.log_det(), eig_log_det, 1e-12, "SymEig log_det");
 
-    let a_inv_c = chol.inverse();
-    let a_inv_l = lu.inverse();
-    assert!(frobenius_norm((&a_inv_c - &a_inv_l).as_ref()) < 1e-12);
+    let a_inv_c = chol.inverse().expect("inverse");
+    let a_inv_l = lu.inverse().expect("inverse");
+    assert!(
+        frobenius_norm(diff(a_inv_c.as_ref(), a_inv_l.as_ref()).as_ref()).expect("norm") < 1e-12
+    );
 
-    let s = eig.sqrt_psd();
-    let s_sq = &s * &s;
-    assert!(frobenius_norm((&s_sq - &a).as_ref()) < 1e-12);
+    let s = eig.sqrt_psd().expect("square root");
+    let s_sq = product(s.as_ref(), s.as_ref());
+    assert!(frobenius_norm(diff(s_sq.as_ref(), a.as_ref()).as_ref()).expect("norm") < 1e-12);
 
     // Gram matrix identity X^T X
-    let xtx = gram_xtx(x.as_ref());
-    let xtx_direct = x.transpose() * &x;
-    assert!(frobenius_norm((&xtx - &xtx_direct).as_ref()) < 1e-12);
+    let xtx = gram_xtx(x.as_ref()).expect("Gram");
+    let xtx_direct = product(x.as_ref().transpose(), x.as_ref());
+    assert!(
+        frobenius_norm(diff(xtx.as_ref(), xtx_direct.as_ref()).as_ref()).expect("norm") < 1e-12
+    );
 }
 
 #[test]
@@ -83,34 +90,45 @@ fn matrix_equations_woodbury_sparse_banded_and_hdfe_projection() {
     let a = mat_from_row_major(&[0.6, 0.2, -0.1, 0.5], 2, 2).expect("A");
     let q = mat_from_row_major(&[2.0, 0.4, 0.4, 1.5], 2, 2).expect("Q");
     let x_lyap = solve_discrete_lyapunov(a.as_ref(), q.as_ref()).expect("Lyapunov");
-    let resid_lyap = &x_lyap - &a * &x_lyap * a.transpose() - &q;
-    assert!(frobenius_norm(resid_lyap.as_ref()) < 1e-12);
+    let axb = product(
+        product(a.as_ref(), x_lyap.as_ref()).as_ref(),
+        a.as_ref().transpose(),
+    );
+    let resid_lyap = diff(diff(x_lyap.as_ref(), axb.as_ref()).as_ref(), q.as_ref());
+    assert!(frobenius_norm(resid_lyap.as_ref()).expect("norm") < 1e-12);
 
     // 2. Discrete Sylvester: X - A X B = C
     let b = mat_from_row_major(&[0.4, -0.15, 0.1, 0.3], 2, 2).expect("B");
     let c = mat_from_row_major(&[1.0, 0.5, -0.2, 0.8], 2, 2).expect("C");
     let x_sylv = solve_discrete_sylvester(a.as_ref(), b.as_ref(), c.as_ref()).expect("Sylvester");
-    let resid_sylv = &x_sylv - &a * &x_sylv * &b - &c;
-    assert!(frobenius_norm(resid_sylv.as_ref()) < 1e-12);
+    let axb = product(product(a.as_ref(), x_sylv.as_ref()).as_ref(), b.as_ref());
+    let resid_sylv = diff(diff(x_sylv.as_ref(), axb.as_ref()).as_ref(), c.as_ref());
+    assert!(frobenius_norm(resid_sylv.as_ref()).expect("norm") < 1e-12);
 
     // 3. Woodbury update matches direct inverse (A + U C V)^{-1}
     let a0 = mat_from_row_major(&[4.0, 0.5, 0.0, 0.5, 3.0, 0.4, 0.0, 0.4, 2.5], 3, 3).expect("A0");
-    let a0_inv = CholeskySolver::factor(a0.as_ref()).expect("chol").inverse();
+    let a0_inv = CholeskySolver::factor(a0.as_ref())
+        .expect("chol")
+        .inverse()
+        .expect("inverse");
     let u = mat_from_row_major(&[1.0, 0.2, -0.5, 0.8, 0.3, -0.4], 3, 2).expect("U");
     let c_mat = mat_from_row_major(&[2.0, 0.3, 0.3, 1.5], 2, 2).expect("C");
     let c_inv = CholeskySolver::factor(c_mat.as_ref())
         .expect("chol C")
-        .inverse();
-    let v = u.transpose().to_owned();
-    let wb =
-        woodbury_update(a0_inv.as_ref(), u.as_ref(), c_inv.as_ref(), v.as_ref()).expect("Woodbury");
-    let direct_inv = CholeskySolver::factor((&a0 + &u * &c_mat * &v).as_ref())
+        .inverse()
+        .expect("inverse");
+    let v = u.as_ref().transpose();
+    let wb = woodbury_update(a0_inv.as_ref(), u.as_ref(), c_inv.as_ref(), v).expect("Woodbury");
+    let update = product(product(u.as_ref(), c_mat.as_ref()).as_ref(), v);
+    let direct = Mat::from_fn(3, 3, |i, j| a0[(i, j)] + update[(i, j)]);
+    let direct_inv = CholeskySolver::factor(direct.as_ref())
         .expect("direct chol")
-        .inverse();
-    assert!(frobenius_norm((&wb - &direct_inv).as_ref()) < 1e-12);
+        .inverse()
+        .expect("inverse");
+    assert!(frobenius_norm(diff(wb.as_ref(), direct_inv.as_ref()).as_ref()).expect("norm") < 1e-12);
 
     // 4. Kronecker and Khatri-Rao dimensions & values
-    let kron = kronecker(a.as_ref(), b.as_ref());
+    let kron = kronecker(a.as_ref(), b.as_ref()).expect("Kronecker");
     assert_eq!((kron.nrows(), kron.ncols()), (4, 4));
     assert_close(kron[(0, 0)], a[(0, 0)] * b[(0, 0)], 1e-14, "kron(0,0)");
     let kr = khatri_rao(a.as_ref(), b.as_ref()).expect("khatri_rao");

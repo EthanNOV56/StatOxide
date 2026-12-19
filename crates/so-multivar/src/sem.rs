@@ -755,7 +755,7 @@ fn eval_ram(layout: &RamLayout, theta: &[f64]) -> SoResult<RamEval> {
         |i, j| if i == j { 1.0 - a[(i, j)] } else { -a[(i, j)] },
     );
     let lu = LuSolver::factor(i_minus_a.as_ref())?;
-    let b_mat = lu.inverse();
+    let b_mat = lu.inverse()?;
     let bs = mat_mul(b_mat.as_ref(), s.as_ref());
     let mut c_mat = mat_mul_t(bs.as_ref(), b_mat.as_ref());
     symmetrize(&mut c_mat);
@@ -807,7 +807,7 @@ impl SemObjective<'_> {
             SemEstimator::Ml => {
                 let chol = CholeskySolver::factor(sigma)?;
                 let log_det_sig = chol.log_det();
-                let sig_inv = chol.inverse();
+                let sig_inv = chol.inverse()?;
                 // tr(S Sigma^{-1})
                 let mut tr_term = 0.0_f64;
                 for j in 0..p {
@@ -1583,7 +1583,7 @@ impl SemModel {
             }
             SemEstimator::Ml => {
                 let chol_sig = CholeskySolver::factor(eval_eq.sigma.as_ref())?;
-                ml_weight_matrix(chol_sig.inverse().as_ref())
+                ml_weight_matrix(chol_sig.inverse()?.as_ref())
             }
             SemEstimator::Uls => {
                 let pairs = vech_pairs(p);
@@ -1790,7 +1790,7 @@ impl SemModel {
 
         // Gaussian log-likelihood & information criteria (with exact -N * sum_i ln(var_scales[i]) shift)
         let log_likelihood = if let Ok(chol_sig) = CholeskySolver::factor(eval_eq.sigma.as_ref()) {
-            let sig_inv = chol_sig.inverse();
+            let sig_inv = chol_sig.inverse()?;
             let mut tr_term = 0.0_f64;
             for j in 0..p {
                 for i in 0..p {
@@ -1881,11 +1881,11 @@ impl SemModel {
         // Modification indices (exact 1-df ML score test in equilibrated units, unscaling EPC)
         let modification_indices =
             if let Ok(chol_sig) = CholeskySolver::factor(eval_eq.sigma.as_ref()) {
-                let v_ml = ml_weight_matrix(chol_sig.inverse().as_ref());
+                let v_ml = ml_weight_matrix(chol_sig.inverse()?.as_ref());
                 let (mi_ga, mi_gs) = if config.estimator == SemEstimator::Ml {
                     (g_a, g_s)
                 } else {
-                    let sig_inv = chol_sig.inverse();
+                    let sig_inv = chol_sig.inverse()?;
                     let diff = mat_sub(eval_eq.sigma.as_ref(), sample_cov_eq.as_ref());
                     let tmp = mat_mul(sig_inv.as_ref(), diff.as_ref());
                     let mut g_sig_ml = mat_mul(tmp.as_ref(), sig_inv.as_ref());
@@ -1918,7 +1918,7 @@ impl SemModel {
             params,
             free_theta: theta_hat,
             param_vcov,
-            sample_cov: sample_cov.to_owned(),
+            sample_cov: sample_cov.to_owned_mat(),
             implied_cov,
             ram_a,
             ram_s,
@@ -1959,7 +1959,7 @@ fn build_sem_objective<'a>(
     let (sample_cov_inv, sample_log_det) = match estimator {
         SemEstimator::Ml | SemEstimator::Gls => {
             let chol = CholeskySolver::factor(sample_cov)?;
-            (Some(chol.inverse()), chol.log_det())
+            (Some(chol.inverse()?), chol.log_det())
         }
         SemEstimator::Uls | SemEstimator::Dwls => (None, 0.0),
     };

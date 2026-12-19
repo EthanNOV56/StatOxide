@@ -578,7 +578,7 @@ fn kalman_filter_internal(
                 f_inv_v: Vec::new(),
                 f_inv_z: Mat::<f64>::zeros(0, m),
                 k_pred: Mat::<f64>::zeros(m, 0),
-                l_dk: t_mat.to_owned(),
+                l_dk: t_mat.to_owned_mat(),
             };
             (
                 a.clone(),
@@ -1543,7 +1543,7 @@ impl DynamicFactorModel {
             }
         };
 
-        StateSpaceSpec::time_invariant(z, t_mat, r_mat, factor_cov.to_owned(), h_mat, init)
+        StateSpaceSpec::time_invariant(z, t_mat, r_mat, factor_cov.to_owned_mat(), h_mat, init)
     }
 
     /// Fit a Dynamic Factor Model to panel/multivariate matrix `y_mat` (`T x N`, allowing `NaN` missingness).
@@ -1788,7 +1788,7 @@ impl DynamicFactorModel {
             // Project Q to strictly positive definite for numerical stability.
             if CholeskySolver::factor(q_new.as_ref()).is_err() {
                 let eig = so_linalg::SymEigSolver::factor(q_new.as_ref())?;
-                q_new = eig.nearest_psd(1e-5);
+                q_new = eig.nearest_psd(1e-5)?;
             }
             factor_cov = q_new;
         }

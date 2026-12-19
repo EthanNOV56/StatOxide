@@ -284,18 +284,6 @@ fn compensated_intercept(
     hi + lo.sum()
 }
 
-#[inline]
-fn exact_pow2_scale_reg(v: f64) -> f64 {
-    debug_assert!(v.is_finite() && v > 0.0);
-    if v >= f64::MIN_POSITIVE {
-        f64::from_bits(v.to_bits() & 0x7ff0_0000_0000_0000)
-    } else {
-        let bits = v.to_bits();
-        let highest_bit = 63 - bits.leading_zeros();
-        f64::from_bits(1_u64 << highest_bit)
-    }
-}
-
 fn active_block_eig(g_psd: MatRef<'_, f64>, active: &[usize]) -> SoResult<(Vec<f64>, Mat<f64>)> {
     let k = active.len();
     if k == 0 {
@@ -314,7 +302,7 @@ fn active_block_eig(g_psd: MatRef<'_, f64>, active: &[usize]) -> SoResult<(Vec<f
         return Ok((vec![0.0_f64; k], Mat::identity(k, k)));
     }
     let scale = if !(1e-150..=1e150).contains(&max_abs) {
-        let s = exact_pow2_scale_reg(max_abs);
+        let s = so_linalg::exact_pow2_scale(max_abs);
         for c in 0..k {
             for r in 0..k {
                 sub[(r, c)] /= s;
@@ -330,7 +318,7 @@ fn active_block_eig(g_psd: MatRef<'_, f64>, active: &[usize]) -> SoResult<(Vec<f
         .iter()
         .map(|&ev| ev.max(0.0) * scale)
         .collect();
-    Ok((evals, eig.eigenvectors().to_owned()))
+    Ok((evals, eig.eigenvectors().to_owned_mat()))
 }
 
 fn ridge_effective_df_from_evals(
@@ -510,6 +498,9 @@ struct CenteredXyData {
     fit_intercept: bool,
 }
 
+/// Scaled design, Gram matrix, cross-product vector, and the two original scales.
+type EquilibratedGram = (Mat<f64>, Mat<f64>, Vec<f64>, f64, f64);
+
 impl CenteredXyData {
     fn build(x: MatRef<'_, f64>, y: &[f64], fit_intercept: bool) -> SoResult<Self> {
         let (n, p) = validate_xy("RidgeModel", x, y)?;
@@ -541,7 +532,7 @@ impl CenteredXyData {
             })
         } else {
             Ok(Self {
-                x_work: x.to_owned(),
+                x_work: x.to_owned_mat(),
                 y_c: y.to_vec(),
                 x_mean_hi: vec![0.0_f64; p],
                 x_mean_lo: vec![0.0_f64; p],
@@ -552,7 +543,7 @@ impl CenteredXyData {
         }
     }
 
-    fn build_equilibrated_gram(&self) -> (Mat<f64>, Mat<f64>, Vec<f64>, f64, f64) {
+    fn build_equilibrated_gram(&self) -> SoResult<EquilibratedGram> {
         let n = self.y_c.len();
         let p = self.x_work.ncols();
         let mut x_max = 0.0_f64;
@@ -562,13 +553,13 @@ impl CenteredXyData {
             }
         }
         let sx = if x_max > 0.0 && !(1e-100..=1e100).contains(&x_max) {
-            exact_pow2_scale_reg(x_max)
+            so_linalg::exact_pow2_scale(x_max)
         } else {
             1.0
         };
         let y_max = self.y_c.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
         let sy = if y_max > 0.0 && !(1e-100..=1e100).contains(&y_max) {
-            exact_pow2_scale_reg(y_max)
+            so_linalg::exact_pow2_scale(y_max)
         } else {
             1.0
         };
@@ -578,7 +569,7 @@ impl CenteredXyData {
         } else {
             Mat::from_fn(n, p, |i, j| self.x_work[(i, j)] / sx)
         };
-        let g_tilde = gram_xtx(x_tilde.as_ref());
+        let g_tilde = gram_xtx(x_tilde.as_ref())?;
         let mut c_tilde = vec![0.0_f64; p];
         for (j, slot) in c_tilde.iter_mut().enumerate() {
             let mut acc = 0.0_f64;
@@ -587,7 +578,7 @@ impl CenteredXyData {
             }
             *slot = acc;
         }
-        (x_tilde, g_tilde, c_tilde, sx, sy)
+        Ok((x_tilde, g_tilde, c_tilde, sx, sy))
     }
 
     fn build_non_negative_fit(
@@ -727,7 +718,7 @@ impl RidgeModel {
         let centered = CenteredXyData::build(x, y, fit_intercept)?;
         let n = centered.y_c.len();
         let p = centered.x_work.ncols();
-        let (x_tilde, g_tilde, c_tilde, sx, sy) = centered.build_equilibrated_gram();
+        let (x_tilde, g_tilde, c_tilde, sx, sy) = centered.build_equilibrated_gram()?;
         let lam_tilde = (lambda / sx) / sx;
         let coefficients = if !lam_tilde.is_finite() {
             vec![0.0_f64; p]
@@ -863,7 +854,7 @@ impl RidgeModel {
         let centered = CenteredXyData::build(x, y, fit_intercept)?;
         let n = centered.y_c.len();
         let p = centered.x_work.ncols();
-        let (x_tilde, g_tilde, c_tilde, sx, sy) = centered.build_equilibrated_gram();
+        let (x_tilde, g_tilde, c_tilde, sx, sy) = centered.build_equilibrated_gram()?;
         let gram_tilde = GramSufficientStats {
             xtx: g_tilde.as_ref(),
             xty: &c_tilde,
@@ -1551,7 +1542,7 @@ impl DebiasedLasso {
             let yc: Vec<f64> = y.iter().map(|&yi| yi - ym).collect();
             (xm, ym, xc, yc)
         } else {
-            (vec![0.0_f64; p], 0.0, x.to_owned(), y.to_vec())
+            (vec![0.0_f64; p], 0.0, x.to_owned_mat(), y.to_vec())
         };
 
         // Standardize columns internally so Lasso and nodewise penalties are scale-invariant.
@@ -1776,7 +1767,7 @@ impl DebiasedLasso {
             .collect();
 
         // Covariance in standardized space: (sigma^2 / n) * Theta * Sigma_hat * Theta^T.
-        let xtx_std = gram_xtx(x_std.as_ref());
+        let xtx_std = gram_xtx(x_std.as_ref())?;
         let sigma_hat_std = Mat::from_fn(p, p, |i, j| xtx_std[(i, j)] / nf);
         let th_sig = mat_mul(theta_std.as_ref(), sigma_hat_std.as_ref());
         let omega_std = mat_mul_t(th_sig.as_ref(), theta_std.as_ref());

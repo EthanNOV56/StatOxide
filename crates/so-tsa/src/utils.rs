@@ -241,15 +241,15 @@ pub(crate) fn quad_aba_t(a: MatRef<'_, f64>, p: MatRef<'_, f64>) -> Mat<f64> {
 /// Invert a symmetric matrix using Cholesky when SPD, falling back to LU or SVD pseudoinverse.
 pub(crate) fn invert_symmetric_safe(a: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
     if let Ok(chol) = CholeskySolver::factor(a) {
-        return Ok(chol.inverse());
+        return chol.inverse();
     }
     if let Ok(lu) = LuSolver::factor(a) {
-        let mut inv = lu.inverse();
+        let mut inv = lu.inverse()?;
         symmetrize(&mut inv);
         return Ok(inv);
     }
     let svd = SvdSolver::factor_thin(a)?;
-    let mut pinv = svd.pinv(Some(1e-10));
+    let mut pinv = svd.pinv(Some(1e-10))?;
     symmetrize(&mut pinv);
     Ok(pinv)
 }
@@ -396,7 +396,7 @@ impl EquilibratedCholesky {
         let n = self.d.len();
         let ncols = u.ncols();
         let lc = self.chol_c.lower_factor();
-        let mut w = u.to_owned();
+        let mut w = u.to_owned_mat();
         for col in 0..ncols {
             for i in (0..n).rev() {
                 let mut rhs = w[(i, col)];
@@ -483,12 +483,12 @@ impl EquilibratedLu {
         Ok(Mat::from_fn(k, ncols, |i, j| y[(i, j)] / self.d_col[i]))
     }
 
-    pub(crate) fn inverse(&self) -> Mat<f64> {
+    pub(crate) fn inverse(&self) -> SoResult<Mat<f64>> {
         let k = self.d_row.len();
-        let inv_eq = self.lu_eq.inverse();
-        Mat::from_fn(k, k, |i, j| {
+        let inv_eq = self.lu_eq.inverse()?;
+        Ok(Mat::from_fn(k, k, |i, j| {
             (inv_eq[(i, j)] / self.d_col[i]) / self.d_row[j]
-        })
+        }))
     }
 }
 
@@ -548,7 +548,7 @@ pub(crate) fn psd_sampling_factor(cov: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
         ));
     }
     let eig = SymEigSolver::factor(cov)?;
-    Ok(eig.sqrt_psd())
+    eig.sqrt_psd()
 }
 
 /// Compute information criteria `(aic, aicc, bic)` from log-likelihood, parameter count `k`,

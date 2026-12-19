@@ -1787,7 +1787,7 @@ fn whiten_breslow_null_info(info_breslow: MatRef<'_, f64>, context: &str) -> SoR
         let eye = Mat::<f64>::identity(p, p);
         if let Ok(l_c_inv) = chol.solve_lower_mat(eye.as_ref()) {
             let out = Mat::from_fn(p, p, |a, b| l_c_inv[(a, b)] / d[b]);
-            if out.as_ref().is_all_finite() {
+            if so_linalg::validate_finite_mat("inverse", out.as_ref()).is_ok() {
                 return Ok(out);
             }
         }
@@ -1814,7 +1814,7 @@ fn whiten_breslow_null_info(info_breslow: MatRef<'_, f64>, context: &str) -> SoR
             out[(k, b)] = (evecs[(b, k)] * inv_sqrt) / d[b];
         }
     }
-    if !out.as_ref().is_all_finite() {
+    if so_linalg::validate_finite_mat("inverse", out.as_ref()).is_err() {
         return Err(SoError::NumericalInstability(format!(
             "{context}: non-finite whitening transform of Breslow null Fisher information"
         )));

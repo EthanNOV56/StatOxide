@@ -46,7 +46,7 @@
 
 - **No MCMC / Bayesian SEM or Bayesian Copulas:** Probabilistic programming, HMC/NUTS, and variational inference belong in `so-bayes` (Wave 5B).
 - **No C/C++ or Fortran FFI:** Strictly pure Rust; no LAPACK/BLAS, `nloptr`, `lavaan`, `VineCopula` C++, or `statrs` dependencies.
-- **Strict tier & dependency isolation:** Depends exclusively on `so-core`, `so-special`, `so-linalg`, `so-dist`, `so-optim`, `so-stats`, `rayon`, `serde`, and `indexmap`. Zero direct `faer`, zero direct `libm`, zero `pyo3`, and `#![forbid(unsafe_code)]`.
+- **Strict tier & dependency isolation:** Depends exclusively on `so-core`, `so-special`, `so-linalg`, `so-dist`, `so-optim`, `so-stats`, `rayon`, `serde`, and `indexmap`. Zero direct `linearspan`, zero direct `libm`, zero `pyo3`, and `#![forbid(unsafe_code)]`.
 
 ---
 

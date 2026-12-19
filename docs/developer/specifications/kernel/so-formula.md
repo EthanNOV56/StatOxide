@@ -29,7 +29,7 @@
 
 ### Explicit Non-Goals
 
-- No parser-combinator dependencies (`nom`, `pest`, `lalrpop`) and no direct `faer` dependency (matrix types come strictly from `so-linalg`).
+- No parser-combinator dependencies (`nom`, `pest`, `lalrpop`) and no direct `linearspan` dependency (matrix types come strictly from `so-linalg`).
 - No statistical model fitting, standard errors, or optimization (those live in `domain` crates `so-reg`, `so-panel`, `so-tsa`, `so-survival`, `so-causal`, `so-bayes`).
 - No DataFrame manipulation engine (operates strictly on zero-copy `so_core::TableView`).
 - No `unsafe` code (`#![forbid(unsafe_code)]`).
@@ -40,7 +40,7 @@ Enforced mechanically by [tools/policy.toml](../../../../tools/policy.toml):
 
 - Allowed workspace dependencies: `so-core`, `so-linalg`.
 - Allowed external dependencies: `serde`, `indexmap`.
-- No `build.rs`, no `faer`, no `libm`, no `pyo3`.
+- No `build.rs`, no `linearspan`, no `libm`, no `pyo3`.
 
 ---
 

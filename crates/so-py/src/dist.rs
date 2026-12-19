@@ -10,7 +10,7 @@ use numpy::{PyArray1, PyArray2, PyArray3, PyArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use so_core::SoRng;
+use so_core::{SoResult, SoRng};
 use so_dist::{
     Bernoulli, Beta, BetaBinomial, BetaPrime, Bijector, Binomial, Categorical, Cauchy, ChiSquared,
     ContinuousDist, ConwayMaxwellPoisson, Dirichlet, DiscreteDist, DiscreteUniform, Exponential,
@@ -656,7 +656,7 @@ fn eval_vector_mv<'py, D: MultivariateDist + Send + Sync>(
                         lp.exp()
                     });
                 }
-                Ok((lps, ps, dist.mean(), dist.cov(), dist.entropy()))
+                Ok((lps, ps, dist.mean(), dist.cov()?, dist.entropy()))
             })
             .map_err(so_err_to_py)?;
         out.set_item("log_pdf", vec_f64_to_pyarray1(py, log_pdfs))?;
@@ -678,7 +678,7 @@ fn eval_vector_mv<'py, D: MultivariateDist + Send + Sync>(
                 } else {
                     lp.exp()
                 };
-                Ok((lp, p, dist.mean(), dist.cov(), dist.entropy()))
+                Ok((lp, p, dist.mean(), dist.cov()?, dist.entropy()))
             })
             .map_err(so_err_to_py)?;
         out.set_item("log_pdf", lp)?;
@@ -761,14 +761,16 @@ fn sample_vector_mv<'py, D: MultivariateDist + Send + Sync>(
     seed: u64,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
     let d = dist.dim();
-    let flat = py.detach(|| {
-        let mut rng = SoRng::seed(seed);
-        let mut out = Vec::with_capacity(n_samples * d);
-        for _ in 0..n_samples {
-            out.extend_from_slice(&dist.sample(&mut rng));
-        }
-        out
-    });
+    let flat = py
+        .detach(|| {
+            let mut rng = SoRng::seed(seed);
+            let mut out = Vec::with_capacity(n_samples * d);
+            for _ in 0..n_samples {
+                out.extend_from_slice(&dist.sample(&mut rng)?);
+            }
+            Ok(out)
+        })
+        .map_err(so_err_to_py)?;
     PyArray1::from_vec(py, flat).reshape([n_samples, d])
 }
 
@@ -781,15 +783,19 @@ fn sample_matrix_mv<'py, F>(
     draw: F,
 ) -> PyResult<Bound<'py, PyArray3<f64>>>
 where
-    F: Fn(&mut SoRng) -> Mat<f64> + Send + Sync,
+    F: Fn(&mut SoRng) -> SoResult<Mat<f64>> + Send + Sync,
 {
     if n_samples == 0 {
         return PyArray1::from_vec(py, Vec::<f64>::new()).reshape([0, nrows, ncols]);
     }
-    let mats = py.detach(|| {
-        let mut rng = SoRng::seed(seed);
-        (0..n_samples).map(|_| draw(&mut rng)).collect::<Vec<_>>()
-    });
+    let mats = py
+        .detach(|| {
+            let mut rng = SoRng::seed(seed);
+            (0..n_samples)
+                .map(|_| draw(&mut rng))
+                .collect::<SoResult<Vec<_>>>()
+        })
+        .map_err(so_err_to_py)?;
     vec_mat_to_pyarray3(py, &mats)
 }
 
@@ -897,7 +903,7 @@ fn eval_multivariate<'py>(
             out.set_item("log_pdf", lp)?;
             out.set_item("pdf", pdf)?;
             out.set_item("mean", mat_to_pyarray2(py, dist.mean_mat().as_ref())?)?;
-            match dist.cov() {
+            match dist.cov().map_err(so_err_to_py)? {
                 Some(c) => out.set_item("cov", mat_to_pyarray2(py, c.as_ref())?)?,
                 None => out.set_item("cov", py.None())?,
             }
@@ -932,7 +938,7 @@ fn eval_multivariate<'py>(
                 Some(m) => out.set_item("mean", mat_to_pyarray2(py, m.as_ref())?)?,
                 None => out.set_item("mean", py.None())?,
             }
-            match dist.cov() {
+            match dist.cov().map_err(so_err_to_py)? {
                 Some(c) => out.set_item("cov", mat_to_pyarray2(py, c.as_ref())?)?,
                 None => out.set_item("cov", py.None())?,
             }
@@ -980,7 +986,7 @@ fn eval_multivariate<'py>(
             out.set_item("log_pdf", lp)?;
             out.set_item("pdf", pdf)?;
             out.set_item("mean", vec_f64_to_pyarray1(py, dist.mean()))?;
-            match dist.cov() {
+            match dist.cov().map_err(so_err_to_py)? {
                 Some(c) => out.set_item("cov", mat_to_pyarray2(py, c.as_ref())?)?,
                 None => out.set_item("cov", py.None())?,
             }
@@ -1003,7 +1009,7 @@ fn eval_multivariate<'py>(
             out.set_item("log_pdf", lp)?;
             out.set_item("pdf", pdf)?;
             out.set_item("mean", mat_to_pyarray2(py, dist.mean_mat())?)?;
-            match dist.cov() {
+            match dist.cov().map_err(so_err_to_py)? {
                 Some(c) => out.set_item("cov", mat_to_pyarray2(py, c.as_ref())?)?,
                 None => out.set_item("cov", py.None())?,
             }
@@ -1097,10 +1103,10 @@ fn sample_multivariate<'py>(
         "lkj_cholesky" => {
             let dist = build_lkj(params, name)?;
             let d = dist.matrix_dim();
-            Ok(
-                sample_matrix_mv(py, d, d, n_samples, seed, |rng| dist.sample_cholesky(rng))?
-                    .into_any(),
-            )
+            Ok(sample_matrix_mv(py, d, d, n_samples, seed, |rng| {
+                Ok(dist.sample_cholesky(rng))
+            })?
+            .into_any())
         }
         "lkj_corr" => {
             let dist = build_lkj(params, name)?;
@@ -1111,7 +1117,7 @@ fn sample_multivariate<'py>(
             let dist = build_matrix_normal(params, name)?;
             let (nr, nc) = dist.shape();
             Ok(
-                sample_matrix_mv(py, nr, nc, n_samples, seed, |rng| dist.sample_mat(rng))?
+                sample_matrix_mv(py, nr, nc, n_samples, seed, |rng| Ok(dist.sample_mat(rng)))?
                     .into_any(),
             )
         }

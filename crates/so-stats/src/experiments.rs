@@ -636,7 +636,7 @@ pub fn cupac_lin_ab_test(
     let ate = beta_eq[1] / scales[1];
 
     // HC2 leverage-adjusted sandwich variance for beta[1] in equilibrated coordinates.
-    let hat = qr.hat_diag();
+    let hat = qr.hat_diag()?;
     let mut omega = vec![0.0_f64; n];
     for (i, (&yi, &hi)) in y.iter().zip(hat.iter()).enumerate() {
         if 1.0 - hi <= 1e-12 {

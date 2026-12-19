@@ -174,7 +174,7 @@ impl MultivariateNormal {
         Ok(Self {
             mean,
             scale: MvnScale::Covariance {
-                cov: cov.to_owned(),
+                cov: cov.to_owned_mat(),
                 chol,
             },
         })
@@ -269,11 +269,11 @@ impl MultivariateDist for MultivariateNormal {
         self.mean.clone()
     }
 
-    fn cov(&self) -> Option<Mat<f64>> {
-        match &self.scale {
+    fn cov(&self) -> SoResult<Option<Mat<f64>>> {
+        Ok(match &self.scale {
             MvnScale::Covariance { cov, .. } => Some(cov.clone()),
-            MvnScale::Precision { prec_chol } => Some(prec_chol.inverse()),
-        }
+            MvnScale::Precision { prec_chol } => Some(prec_chol.inverse()?),
+        })
     }
 
     fn entropy(&self) -> f64 {
@@ -281,13 +281,13 @@ impl MultivariateDist for MultivariateNormal {
         0.5 * (d * (1.0 + 2.0 * HALF_LN_2PI) + self.log_det_cov())
     }
 
-    fn sample(&self, rng: &mut SoRng) -> Vec<f64> {
+    fn sample(&self, rng: &mut SoRng) -> SoResult<Vec<f64>> {
         let d = self.mean.len();
         let mut z = Vec::with_capacity(d);
         for _ in 0..d {
             z.push(rng.standard_normal());
         }
-        match &self.scale {
+        Ok(match &self.scale {
             MvnScale::Covariance { chol, .. } => {
                 let l = chol.lower_factor();
                 let mut out = self.mean.clone();
@@ -316,7 +316,7 @@ impl MultivariateDist for MultivariateNormal {
                 }
                 y
             }
-        }
+        })
     }
 }
 
@@ -356,7 +356,7 @@ impl MultivariateStudentT {
         let chol = CholeskySolver::factor(scale)?;
         Ok(Self {
             loc,
-            scale: scale.to_owned(),
+            scale: scale.to_owned_mat(),
             chol,
             df,
         })
@@ -420,14 +420,14 @@ impl MultivariateDist for MultivariateStudentT {
         }
     }
 
-    fn cov(&self) -> Option<Mat<f64>> {
-        if self.df > 2.0 {
+    fn cov(&self) -> SoResult<Option<Mat<f64>>> {
+        Ok(if self.df > 2.0 {
             let factor = self.df / (self.df - 2.0);
             let d = self.loc.len();
             Some(Mat::from_fn(d, d, |i, j| factor * self.scale[(i, j)]))
         } else {
             None
-        }
+        })
     }
 
     fn entropy(&self) -> f64 {
@@ -439,7 +439,7 @@ impl MultivariateDist for MultivariateStudentT {
             + half_nu_d * (digamma(half_nu_d) - digamma(half_nu))
     }
 
-    fn sample(&self, rng: &mut SoRng) -> Vec<f64> {
+    fn sample(&self, rng: &mut SoRng) -> SoResult<Vec<f64>> {
         let d = self.loc.len();
         let mut z = Vec::with_capacity(d);
         for _ in 0..d {
@@ -456,7 +456,7 @@ impl MultivariateDist for MultivariateStudentT {
             }
             *slot += mult * acc;
         }
-        out
+        Ok(out)
     }
 }
 
@@ -560,11 +560,11 @@ impl MultivariateDist for Dirichlet {
         self.alpha.iter().map(|&a| a / alpha0).collect()
     }
 
-    fn cov(&self) -> Option<Mat<f64>> {
+    fn cov(&self) -> SoResult<Option<Mat<f64>>> {
         let k = self.alpha.len();
         let alpha0: f64 = self.alpha.iter().sum();
         let denom = alpha0 * alpha0 * (alpha0 + 1.0);
-        Some(Mat::from_fn(k, k, |i, j| {
+        Ok(Some(Mat::from_fn(k, k, |i, j| {
             let ai = self.alpha[i];
             let aj = self.alpha[j];
             if i == j {
@@ -572,7 +572,7 @@ impl MultivariateDist for Dirichlet {
             } else {
                 -ai * aj / denom
             }
-        }))
+        })))
     }
 
     fn entropy(&self) -> f64 {
@@ -583,7 +583,7 @@ impl MultivariateDist for Dirichlet {
         log_b + (alpha0 - k) * digamma(alpha0) - sum_term
     }
 
-    fn sample(&self, rng: &mut SoRng) -> Vec<f64> {
+    fn sample(&self, rng: &mut SoRng) -> SoResult<Vec<f64>> {
         let k = self.alpha.len();
         let all_moderate = self.alpha.iter().all(|&a| a >= 0.1);
         if all_moderate {
@@ -598,7 +598,7 @@ impl MultivariateDist for Dirichlet {
                 for gi in &mut g {
                     *gi /= sum;
                 }
-                return g;
+                return Ok(g);
             }
         }
         // Underflow-safe log-space Gamma normalization for tiny concentration parameters.
@@ -607,7 +607,7 @@ impl MultivariateDist for Dirichlet {
             lg.push(sample_log_standard_gamma(a, rng));
         }
         let lse = logsumexp(&lg);
-        lg.into_iter().map(|v| (v - lse).exp()).collect()
+        Ok(lg.into_iter().map(|v| (v - lse).exp()).collect())
     }
 }
 
@@ -752,10 +752,10 @@ impl MultivariateDist for Multinomial {
         self.probs.iter().map(|&p| nf * p).collect()
     }
 
-    fn cov(&self) -> Option<Mat<f64>> {
+    fn cov(&self) -> SoResult<Option<Mat<f64>>> {
         let k = self.probs.len();
         let nf = self.n as f64;
-        Some(Mat::from_fn(k, k, |i, j| {
+        Ok(Some(Mat::from_fn(k, k, |i, j| {
             let pi = self.probs[i];
             let pj = self.probs[j];
             if i == j {
@@ -763,7 +763,7 @@ impl MultivariateDist for Multinomial {
             } else {
                 -nf * pi * pj
             }
-        }))
+        })))
     }
 
     fn entropy(&self) -> f64 {
@@ -813,11 +813,12 @@ impl MultivariateDist for Multinomial {
         h.max(0.0)
     }
 
-    fn sample(&self, rng: &mut SoRng) -> Vec<f64> {
-        self.sample_counts(rng)
+    fn sample(&self, rng: &mut SoRng) -> SoResult<Vec<f64>> {
+        Ok(self
+            .sample_counts(rng)
             .into_iter()
             .map(|c| c as f64)
-            .collect()
+            .collect())
     }
 }
 
@@ -856,7 +857,7 @@ impl Wishart {
         let chol = CholeskySolver::factor(scale)?;
         Ok(Self {
             df,
-            scale: scale.to_owned(),
+            scale: scale.to_owned_mat(),
             chol,
         })
     }
@@ -905,7 +906,7 @@ impl Wishart {
         };
         let lx = extract_lower_tri(x_chol.lower_factor());
         let lv_inv_lx = self.chol.solve_lower_mat(lx.as_ref())?;
-        let tr = frobenius_norm(lv_inv_lx.as_ref()).powi(2);
+        let tr = frobenius_norm(lv_inv_lx.as_ref())?.powi(2);
         let df_f = d as f64;
         Ok(0.5 * (self.df - df_f - 1.0) * x_chol.log_det()
             - 0.5 * tr
@@ -922,7 +923,7 @@ impl Wishart {
     }
 
     /// Draw a $d \times d$ SPD matrix via Bartlett decomposition $W = (L_V A)(L_V A)^\top$.
-    pub fn sample_mat(&self, rng: &mut SoRng) -> Mat<f64> {
+    pub fn sample_mat(&self, rng: &mut SoRng) -> SoResult<Mat<f64>> {
         let d = self.scale.nrows();
         let a = sample_bartlett_factor(d, self.df, rng);
         let lv = self.chol.lower_factor();
@@ -956,16 +957,16 @@ impl MultivariateDist for Wishart {
         mat_to_row_major(self.mean_mat().as_ref())
     }
 
-    fn cov(&self) -> Option<Mat<f64>> {
+    fn cov(&self) -> SoResult<Option<Mat<f64>>> {
         let d = self.scale.nrows();
         let n = d * d;
-        Some(Mat::from_fn(n, n, |r, c| {
+        Ok(Some(Mat::from_fn(n, n, |r, c| {
             let (i, j) = (r / d, r % d);
             let (k, l) = (c / d, c % d);
             self.df
                 * (self.scale[(i, k)] * self.scale[(j, l)]
                     + self.scale[(i, l)] * self.scale[(j, k)])
-        }))
+        })))
     }
 
     fn entropy(&self) -> f64 {
@@ -978,8 +979,8 @@ impl MultivariateDist for Wishart {
             + 0.5 * self.df * df_f
     }
 
-    fn sample(&self, rng: &mut SoRng) -> Vec<f64> {
-        mat_to_row_major(self.sample_mat(rng).as_ref())
+    fn sample(&self, rng: &mut SoRng) -> SoResult<Vec<f64>> {
+        Ok(mat_to_row_major(self.sample_mat(rng)?.as_ref()))
     }
 }
 
@@ -1016,7 +1017,7 @@ impl InverseWishart {
         let chol = CholeskySolver::factor(scale)?;
         Ok(Self {
             df,
-            scale: scale.to_owned(),
+            scale: scale.to_owned_mat(),
             chol,
         })
     }
@@ -1063,7 +1064,7 @@ impl InverseWishart {
         };
         let l_psi = extract_lower_tri(self.chol.lower_factor());
         let lx_inv_lpsi = x_chol.solve_lower_mat(l_psi.as_ref())?;
-        let tr = frobenius_norm(lx_inv_lpsi.as_ref()).powi(2);
+        let tr = frobenius_norm(lx_inv_lpsi.as_ref())?.powi(2);
         let df_f = d as f64;
         Ok(0.5 * self.df * self.chol.log_det()
             - 0.5 * self.df * df_f * LN_2
@@ -1086,7 +1087,7 @@ impl InverseWishart {
 
     /// Draw a $d \times d$ SPD matrix without inverting $\Psi$: solve $A C = L_\Psi^\top$
     /// for Bartlett factor $A$ and return $C^\top C$.
-    pub fn sample_mat(&self, rng: &mut SoRng) -> Mat<f64> {
+    pub fn sample_mat(&self, rng: &mut SoRng) -> SoResult<Mat<f64>> {
         let d = self.scale.nrows();
         let a = sample_bartlett_factor(d, self.df, rng);
         let l_psi = extract_lower_tri(self.chol.lower_factor());
@@ -1114,25 +1115,25 @@ impl MultivariateDist for InverseWishart {
         }
     }
 
-    fn cov(&self) -> Option<Mat<f64>> {
+    fn cov(&self) -> SoResult<Option<Mat<f64>>> {
         let d = self.scale.nrows();
         let df_f = d as f64;
         if self.df <= df_f + 3.0 {
-            return None;
+            return Ok(None);
         }
         let a1 = self.df - df_f;
         let a2 = self.df - df_f - 1.0;
         let a3 = self.df - df_f - 3.0;
         let denom = a1 * a2 * a2 * a3;
         let n = d * d;
-        Some(Mat::from_fn(n, n, |r, c| {
+        Ok(Some(Mat::from_fn(n, n, |r, c| {
             let (i, j) = (r / d, r % d);
             let (k, l) = (c / d, c % d);
             let num = 2.0 * self.scale[(i, j)] * self.scale[(k, l)]
                 + a2 * (self.scale[(i, k)] * self.scale[(j, l)]
                     + self.scale[(i, l)] * self.scale[(j, k)]);
             num / denom
-        }))
+        })))
     }
 
     fn entropy(&self) -> f64 {
@@ -1144,8 +1145,8 @@ impl MultivariateDist for InverseWishart {
             + 0.5 * self.df * df_f
     }
 
-    fn sample(&self, rng: &mut SoRng) -> Vec<f64> {
-        mat_to_row_major(self.sample_mat(rng).as_ref())
+    fn sample(&self, rng: &mut SoRng) -> SoResult<Vec<f64>> {
+        Ok(mat_to_row_major(self.sample_mat(rng)?.as_ref()))
     }
 }
 
@@ -1352,13 +1353,13 @@ impl LkjCorr {
     }
 
     /// Draw an exact $d \times d$ LKJ correlation matrix $R = L L^\top$.
-    pub fn sample_mat(&self, rng: &mut SoRng) -> Mat<f64> {
+    pub fn sample_mat(&self, rng: &mut SoRng) -> SoResult<Mat<f64>> {
         let l = self.sample_cholesky(rng);
-        let mut r = gram_xtx(l.as_ref().transpose());
+        let mut r = gram_xtx(l.as_ref().transpose())?;
         for i in 0..self.dim {
             r[(i, i)] = 1.0;
         }
-        r
+        Ok(r)
     }
 }
 
@@ -1380,13 +1381,13 @@ impl MultivariateDist for LkjCorr {
         out
     }
 
-    fn cov(&self) -> Option<Mat<f64>> {
+    fn cov(&self) -> SoResult<Option<Mat<f64>>> {
         let d = self.dim;
         let n = d * d;
         // Marginal off-diagonal correlation variance = 1 / (2*eta + d - 1);
         // distinct unordered pairs are uncorrelated by sign-flip symmetry.
         let off_var = 1.0 / (2.0 * self.eta + (d as f64) - 1.0);
-        Some(Mat::from_fn(n, n, |r, c| {
+        Ok(Some(Mat::from_fn(n, n, |r, c| {
             let (i, j) = (r / d, r % d);
             let (k, l) = (c / d, c % d);
             if i != j && ((i == k && j == l) || (i == l && j == k)) {
@@ -1394,7 +1395,7 @@ impl MultivariateDist for LkjCorr {
             } else {
                 0.0
             }
-        }))
+        })))
     }
 
     fn entropy(&self) -> f64 {
@@ -1408,8 +1409,8 @@ impl MultivariateDist for LkjCorr {
         -self.log_normalizer() - (self.eta - 1.0) * e_log_det
     }
 
-    fn sample(&self, rng: &mut SoRng) -> Vec<f64> {
-        mat_to_row_major(self.sample_mat(rng).as_ref())
+    fn sample(&self, rng: &mut SoRng) -> SoResult<Vec<f64>> {
+        Ok(mat_to_row_major(self.sample_mat(rng)?.as_ref()))
     }
 }
 
@@ -1471,9 +1472,9 @@ impl MatrixNormal {
         let u_chol = CholeskySolver::factor(row_cov)?;
         let v_chol = CholeskySolver::factor(col_cov)?;
         Ok(Self {
-            mean: mean.to_owned(),
-            row_cov: row_cov.to_owned(),
-            col_cov: col_cov.to_owned(),
+            mean: mean.to_owned_mat(),
+            row_cov: row_cov.to_owned_mat(),
+            col_cov: col_cov.to_owned_mat(),
             u_chol,
             v_chol,
         })
@@ -1521,7 +1522,7 @@ impl MatrixNormal {
         let diff = Mat::from_fn(n, p, |i, j| x[(i, j)] - self.mean[(i, j)]);
         let a = self.u_chol.solve_lower_mat(diff.as_ref())?;
         let b = self.v_chol.solve_lower_mat(a.as_ref().transpose())?;
-        let quad = frobenius_norm(b.as_ref()).powi(2);
+        let quad = frobenius_norm(b.as_ref())?.powi(2);
         let nf = n as f64;
         let pf = p as f64;
         Ok(-0.5
@@ -1576,8 +1577,11 @@ impl MultivariateDist for MatrixNormal {
         mat_to_row_major(self.mean.as_ref())
     }
 
-    fn cov(&self) -> Option<Mat<f64>> {
-        Some(kronecker(self.row_cov.as_ref(), self.col_cov.as_ref()))
+    fn cov(&self) -> SoResult<Option<Mat<f64>>> {
+        Ok(Some(kronecker(
+            self.row_cov.as_ref(),
+            self.col_cov.as_ref(),
+        )?))
     }
 
     fn entropy(&self) -> f64 {
@@ -1589,7 +1593,7 @@ impl MultivariateDist for MatrixNormal {
             + nf * self.v_chol.log_det())
     }
 
-    fn sample(&self, rng: &mut SoRng) -> Vec<f64> {
-        mat_to_row_major(self.sample_mat(rng).as_ref())
+    fn sample(&self, rng: &mut SoRng) -> SoResult<Vec<f64>> {
+        Ok(mat_to_row_major(self.sample_mat(rng).as_ref()))
     }
 }

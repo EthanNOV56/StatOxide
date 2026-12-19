@@ -3,7 +3,7 @@
 //!
 //! `so-survival` lives in the `domain` tier and builds strictly on StatOxide `kernel` crates
 //! (`so-core`, `so-special`, `so-linalg`, `so-dist`, `so-optim`, `so-formula`) with
-//! `#![forbid(unsafe_code)]`, zero direct `faer` or `libm` dependencies, and zero panics in
+//! `#![forbid(unsafe_code)]`, zero direct `libm` dependencies, and zero panics in
 //! library code:
 //!
 //! - [`nonparametric`]: Kaplan–Meier product-limit survival with Greenwood variance, log-log /

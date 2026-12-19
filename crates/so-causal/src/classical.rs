@@ -398,7 +398,7 @@ impl PreparedMetric {
                 // Compute scale-free correlation matrix on standardized columns and invert via
                 // relative-threshold symmetric eigendecomposition (zero jitter, exact invariance).
                 let z = Mat::from_fn(n, p, |i, j| (x[(i, j)] - means[j]) * inv_sd[j]);
-                let gram = gram_xtx(z.as_ref());
+                let gram = gram_xtx(z.as_ref())?;
                 let corr = Mat::from_fn(p, p, |i, j| 0.5 * (gram[(i, j)] + gram[(j, i)]) / denom);
                 let eig = SymEigSolver::factor(corr.as_ref())?;
                 let evals = eig.eigenvalues();

@@ -96,7 +96,7 @@ fn main() -> SoResult<()> {
 | `kernel` | via `full` | 8 kernel crates | `so-core` (always on), `special`, `linalg`, `autodiff`, `optim`, `dist`, `formula`, `infer` |
 | `domain` | via `full` | 9 domain crates | `stats`, `reg`, `panel`, `tsa`, `learners`, `causal`, `survival`, `multivar`, `bayes` |
 | `special` | via `kernel` | [`so-special`](https://docs.rs/so-special) | Pure-Rust special functions, tail-accurate inverses, quadrature, FFT |
-| `linalg` | via `kernel` | [`so-linalg`](https://docs.rs/so-linalg) | Dense/sparse/banded linear algebra (`faer`), Lyapunov/Sylvester, HDFE demeaning |
+| `linalg` | via `kernel` | [`so-linalg`](https://docs.rs/so-linalg) | Dense/sparse/banded linear algebra (`LinearSpan`), Lyapunov/Sylvester, HDFE demeaning |
 | `autodiff` | via `kernel` | [`so-autodiff`](https://docs.rs/so-autodiff) | Forward `Dual`/`HyperDual`, static compiled reverse `CompiledGraph`, Cholesky pullback, exact HVP |
 | `optim` | via `kernel` | [`so-optim`](https://docs.rs/so-optim) | 1D root/min, L-BFGS-B, Newton-CG, LM, IRLS, ElasticNet CD, FISTA, IPM LP/QP |
 | `dist` | via `kernel` | [`so-dist`](https://docs.rs/so-dist) | 55 continuous, discrete, and multivariate distributions, bijectors, AD log-densities |

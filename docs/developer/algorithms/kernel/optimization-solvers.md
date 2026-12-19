@@ -61,6 +61,11 @@ Near smooth **non-zero** minima ($f(x^*) \neq 0$, such as log-likelihoods in MLE
      $$B_{\mathcal{F}\mathcal{F}}^{-1} = \theta^{-1} I_{\mathcal{F}} + \theta^{-2} W_{\mathcal{F}} \left( M^{-1} - \theta^{-1} W_{\mathcal{F}}^\top W_{\mathcal{F}} \right)^{-1} W_{\mathcal{F}}^\top.$$
      Solving the $2k \times 2k$ system ($2k \le 20$ for $m = 10$) yields the exact subspace Newton step $\delta_{\mathcal{F}} = -B_{\mathcal{F}\mathcal{F}}^{-1} r_{\mathcal{F}}$ in $O(k^2 |\mathcal{F}| + k^3)$ without inner CG iterations, followed by exact feasible box backtracking and Strong Wolfe / projected Armijo line search.
 
+If the compact or reduced system is singular, L-BFGS-B discards the
+unusable secant history and retries that step once with the projected
+gradient model. Other failures propagate to the caller, including invalid
+inputs and non-finite products.
+
 ### 2.3 Steihaug–Toint Trust-Region Newton-CG & QR-Augmented Levenberg–Marquardt
 
 - **Steihaug–Toint Truncated CG (`minimize_trust_region_ncg`):** Minimizes $m_k(p) = g_k^\top p + \frac{1}{2} p^\top H_k p$ over $\|p\|_2 \le \Delta_k$ with Eisenstat–Walker tolerance $\varepsilon_k = \min(0.5, \sqrt{\|g_k\|_2}) \|g_k\|_2$. Whenever negative curvature ($d^\top H_k d \le 0$) or boundary crossing ($\|z + \alpha d\|_2 \ge \Delta_k$) occurs, the step follows $d$ to the exact positive root $\tau$ of $\|z + \tau d\|_2^2 = \Delta_k^2$ via cancellation-free quadratic branches:

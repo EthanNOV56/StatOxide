@@ -22,7 +22,7 @@
 ### Explicit Non-Goals & Dependency Boundaries
 
 - **Zero workspace dependencies:** `so-special` is an independent kernel root and depends on no other workspace crate (including `so-core`). Domain validation and typed `SoError` wrapping belong to higher kernel/domain callers (`so-dist`, `so-stats`, etc.), while `so-special` follows IEEE-754 scalar special-function semantics (`NaN` for out-of-domain inputs, exact `±∞` at poles/boundaries).
-- **Sole workspace owner of `libm`:** `libm` is isolated exclusively inside `so-special` per [tools/policy.toml](../../../../tools/policy.toml). `statrs`, `rand`, `serde`, `faer`, and FFI crates are strictly forbidden.
+- **Sole workspace owner of `libm`:** `libm` is isolated exclusively inside `so-special` per [tools/policy.toml](../../../../tools/policy.toml). `statrs`, `rand`, `serde`, `linearspan`, and FFI crates are strictly forbidden.
 - **No probability distribution structs or random samplers:** Distribution objects, moments, entropy, and RNG sampling belong to `so-dist`.
 - **No matrix/vector linear algebra:** Dense and sparse matrix factorizations belong to `so-linalg`.
 - **No unsafe code:** Enforced crate-wide via `#![forbid(unsafe_code)]`.

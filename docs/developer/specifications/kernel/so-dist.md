@@ -13,6 +13,7 @@
 1. **Unified Distribution Traits (`traits`):**
    - `ContinuousDist`: `pdf`, `log_pdf`, `cdf`, `sf`, `log_cdf`, `log_sf`, `ppf`, `isf`, `mean`, `variance`, `skewness`, `excess_kurtosis`, `entropy`, `support`, `sample`, `sample_vec`.
    - `DiscreteDist`: `pmf`, `log_pmf`, `cdf`, `sf`, `ppf`, `mean`, `variance`, `entropy`, `support`, `sample`, `sample_vec`.
+   - In the development tree, multivariate sampling returns `SoResult<Vec<f64>>` and covariance returns `SoResult<Option<Mat<f64>>>`. This distinguishes an undefined covariance from a failed solve. Matrix draws from `Wishart`, `InverseWishart` and `LkjCorr` are fallible as well.
    - `MultivariateDist`: `dim`, `log_pdf`, `pdf`, `mean`, `cov`, `entropy`, `sample`.
 2. **Unconstrained Parameter Bijectors (`bijector`):**
    - `Bijector`: `Identity`, `Exp`, `LowerBound(f64)`, `UpperBound(f64)`, `Interval { low, high }`, `Simplex` (Stan stick-breaking centered at uniform simplex), `Ordered`, `CholeskyCorr { dim }` (Stan/LKJ tanh-sech unit-row-norm correlation Cholesky factor), `LowerCholeskyPosDiag { dim }`.
@@ -35,7 +36,7 @@
 
 - No empirical distribution estimation, kernel density estimation, or goodness-of-fit tests (those belong in `so-stats`).
 - No MCMC/NUTS samplers, variational inference, or model-graph DSL (those belong in `so-bayes`).
-- No direct `libm`, `faer`, or `statrs` dependencies (all special functions flow through `so-special`, all matrix algebra through `so-linalg`, all AD through `so-autodiff`).
+- No direct `libm`, `linearspan`, or `statrs` dependencies (all special functions flow through `so-special`, all matrix algebra through `so-linalg`, all AD through `so-autodiff`).
 - No `unsafe` code anywhere (`#![forbid(unsafe_code)]`).
 
 ### Dependency Boundary

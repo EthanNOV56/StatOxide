@@ -1,20 +1,16 @@
 //! Sparse Compressed Sparse Column (CSC) linear algebra and exact $O(n b^2)$
 //! banded symmetric positive definite (SPD) Cholesky solvers.
 
-use faer::linalg::solvers::Solve;
-use faer::sparse::linalg::LltError as SparseLltError;
-use faer::sparse::{CreationError, SparseColMat, Triplet};
-use faer::{Mat, Side};
+use linearspan::CscMat;
+use linearspan::Mat;
 use so_core::{SoError, SoResult, validate_finite_slice, validate_positive};
 
-use crate::view::{dot_unchecked, l2_norm};
-
-/// Compressed Sparse Column (CSC) matrix backed by `faer::sparse::SparseColMat`.
+/// Compressed Sparse Column (CSC) matrix backed by LinearSpan.
 ///
 /// Duplicate coordinates supplied during construction are deterministically summed.
 #[derive(Debug, Clone)]
 pub struct SparseCsc {
-    inner: SparseColMat<usize, f64>,
+    inner: CscMat,
 }
 
 impl SparseCsc {
@@ -37,32 +33,7 @@ impl SparseCsc {
                 "SparseCsc::from_triplets: dimensions must be positive, got {nrows}x{ncols}"
             )));
         }
-        let mut entries = Vec::with_capacity(triplets.len());
-        for (index, &(row, col, val)) in triplets.iter().enumerate() {
-            if row >= nrows || col >= ncols {
-                return Err(SoError::InvalidInput(format!(
-                    "SparseCsc triplet index ({row}, {col}) out of bounds for {nrows}x{ncols} matrix"
-                )));
-            }
-            if !val.is_finite() {
-                return Err(SoError::NonFiniteInput {
-                    name: "triplets".to_owned(),
-                    index,
-                });
-            }
-            entries.push(Triplet::new(row, col, val));
-        }
-
-        let inner = SparseColMat::<usize, f64>::try_new_from_triplets(nrows, ncols, &entries)
-            .map_err(|err| match err {
-                CreationError::OutOfBounds { row, col } => SoError::InvalidInput(format!(
-                    "SparseCsc triplet index ({row}, {col}) out of bounds for {nrows}x{ncols} matrix"
-                )),
-                CreationError::Generic(e) => {
-                    SoError::NumericalInstability(format!("failed to construct SparseCsc: {e}"))
-                }
-            })?;
-
+        let inner = CscMat::from_triplets(nrows, ncols, triplets).map_err(crate::map_error)?;
         Ok(Self { inner })
     }
 
@@ -81,55 +52,39 @@ impl SparseCsc {
     /// Number of stored non-zero entries.
     #[must_use]
     pub fn nnz(&self) -> usize {
-        self.inner.compute_nnz()
+        self.inner.nnz()
     }
 
     /// Lookup entry `(row, col)`, returning `0.0` if absent or out of bounds.
     #[must_use]
     pub fn get(&self, row: usize, col: usize) -> f64 {
-        if row >= self.nrows() || col >= self.ncols() {
-            return 0.0;
-        }
-        self.inner.get(row, col).copied().unwrap_or(0.0)
+        self.inner.get_or_zero(row, col)
     }
 
     /// CSC column pointer slice of length `ncols + 1`.
     #[must_use]
     pub fn col_ptr(&self) -> &[usize] {
-        self.inner.symbolic().col_ptr()
+        self.inner.col_ptr()
     }
 
     /// CSC row index slice.
     #[must_use]
     pub fn row_idx(&self) -> &[usize] {
-        self.inner.symbolic().row_idx()
+        self.inner.row_idx()
     }
 
     /// CSC non-zero values slice.
     #[must_use]
     pub fn values(&self) -> &[f64] {
-        self.inner.val()
+        self.inner.values()
     }
 
     /// Convert to a dense [`Mat<f64>`].
-    #[must_use]
-    pub fn to_dense(&self) -> Mat<f64> {
-        self.inner.to_dense()
-    }
-
-    fn spmv_into(&self, x: &[f64], y: &mut [f64]) {
-        y.fill(0.0);
-        let sym = self.inner.symbolic();
-        for (j, &xj) in x.iter().enumerate() {
-            if xj == 0.0 {
-                continue;
-            }
-            let rows = sym.row_idx_of_col_raw(j);
-            let vals = self.inner.val_of_col(j);
-            for (&r, &v) in rows.iter().zip(vals.iter()) {
-                y[r] += v * xj;
-            }
-        }
+    ///
+    /// Returns an error if the dense shape or its allocation is too large.
+    pub fn to_dense(&self) -> SoResult<Mat<f64>> {
+        let data = self.inner.to_dense_col_major().map_err(crate::map_error)?;
+        Mat::from_col_major_vec(data, self.nrows(), self.ncols()).map_err(crate::map_error)
     }
 
     /// Compute the sparse matrix-vector product $y = A x$.
@@ -139,37 +94,7 @@ impl SparseCsc {
     /// Returns [`SoError::DimensionMismatch`] if `x.len() != self.ncols()`, or
     /// [`SoError::NonFiniteInput`] if `x` contains non-finite values.
     pub fn spmv(&self, x: &[f64]) -> SoResult<Vec<f64>> {
-        if x.len() != self.ncols() {
-            return Err(SoError::DimensionMismatch {
-                context: "SparseCsc::spmv vector length".to_owned(),
-                expected: self.ncols(),
-                actual: x.len(),
-            });
-        }
-        validate_finite_slice("x", x)?;
-        let mut y = vec![0.0_f64; self.nrows()];
-        self.spmv_into(x, &mut y);
-        Ok(y)
-    }
-
-    fn validate_square_rhs(&self, context: &str, b: &[f64]) -> SoResult<usize> {
-        let n = self.nrows();
-        if n != self.ncols() {
-            return Err(SoError::DimensionMismatch {
-                context: format!("{context} (matrix must be square)"),
-                expected: n,
-                actual: self.ncols(),
-            });
-        }
-        if b.len() != n {
-            return Err(SoError::DimensionMismatch {
-                context: format!("{context} rhs length"),
-                expected: n,
-                actual: b.len(),
-            });
-        }
-        validate_finite_slice("b", b)?;
-        Ok(n)
+        linearspan::sparse::spmv_csc(self.inner.as_view(), x).map_err(crate::map_error)
     }
 
     /// Solve a symmetric positive definite linear system $A x = b$ via
@@ -189,7 +114,6 @@ impl SparseCsc {
     /// [`SoError::SingularMatrix`] if any diagonal entry or curvature $p^\top A p$ is non-positive,
     /// or [`SoError::ConvergenceFailure`] if tolerance is not achieved within `max_iter`.
     pub fn solve_spd_cg(&self, b: &[f64], tol: f64, max_iter: usize) -> SoResult<Vec<f64>> {
-        let n = self.validate_square_rhs("SparseCsc::solve_spd_cg", b)?;
         validate_positive("tol", tol)?;
         if max_iter == 0 {
             return Err(SoError::InvalidInput(
@@ -197,98 +121,14 @@ impl SparseCsc {
             ));
         }
 
-        let mut inv_diag = Vec::with_capacity(n);
-        for i in 0..n {
-            let d = self.get(i, i);
-            if !d.is_finite() || d <= 0.0 {
-                return Err(SoError::SingularMatrix(format!(
-                    "non-positive diagonal entry ({d}) at index {i} in sparse SPD matrix"
-                )));
-            }
-            inv_diag.push(1.0 / d);
-        }
-
-        let b_norm = l2_norm(b);
-        if b_norm == 0.0 {
-            return Ok(vec![0.0_f64; n]);
-        }
-
-        let target = tol * b_norm;
-        let mut x = vec![0.0_f64; n];
-        let mut r = b.to_vec();
-        let mut z: Vec<f64> = r
-            .iter()
-            .zip(inv_diag.iter())
-            .map(|(&ri, &idi)| ri * idi)
-            .collect();
-        let mut p = z.clone();
-        let mut ap = vec![0.0_f64; n];
-        let mut rho = dot_unchecked(&r, &z);
-        let mut last_r_norm = b_norm;
-
-        for _iter in 0..max_iter {
-            self.spmv_into(&p, &mut ap);
-            let p_ap = dot_unchecked(&p, &ap);
-            if !p_ap.is_finite() || p_ap <= 0.0 {
-                return Err(SoError::SingularMatrix(
-                    "sparse matrix is not positive definite (non-positive curvature p^T A p in CG)"
-                        .to_owned(),
-                ));
-            }
-
-            let alpha = rho / p_ap;
-            for (xi, &pi) in x.iter_mut().zip(p.iter()) {
-                *xi += alpha * pi;
-            }
-            for (ri, &api) in r.iter_mut().zip(ap.iter()) {
-                *ri -= alpha * api;
-            }
-
-            let r_norm = l2_norm(&r);
-            if !r_norm.is_finite() {
-                return Err(SoError::NumericalInstability(
-                    "sparse CG encountered non-finite residual".to_owned(),
-                ));
-            }
-            last_r_norm = r_norm;
-            if r_norm <= target {
-                return Ok(x);
-            }
-
-            for ((zi, &ri), &idi) in z.iter_mut().zip(r.iter()).zip(inv_diag.iter()) {
-                *zi = ri * idi;
-            }
-            let rho_new = dot_unchecked(&r, &z);
-            if !rho_new.is_finite() || rho_new < 0.0 {
-                return Err(SoError::NumericalInstability(
-                    "sparse CG encountered invalid preconditioned inner product".to_owned(),
-                ));
-            }
-            if rho_new == 0.0 {
-                return Ok(x);
-            }
-
-            let beta = rho_new / rho;
-            for (pi, &zi) in p.iter_mut().zip(z.iter()) {
-                *pi = zi + beta * *pi;
-            }
-            rho = rho_new;
-        }
-
-        Err(SoError::ConvergenceFailure {
-            algorithm: "Jacobi-preconditioned sparse CG".to_owned(),
-            iterations: max_iter,
-            detail: format!(
-                "relative residual {:.3e} exceeded tolerance {:.3e}",
-                last_r_norm / b_norm,
-                tol
-            ),
-        })
+        self.inner
+            .solve_spd_cg(b, tol, max_iter)
+            .map_err(crate::map_error)
     }
 
     /// Solve a symmetric positive definite linear system $A x = b$ via exact sparse
-    /// simplicial/supernodal Cholesky factorization ($L L^\top$ with AMD fill-reducing
-    /// ordering) provided by `faer::sparse`.
+    /// simplicial Cholesky factorization ($L L^\top$ with AMD fill-reducing
+    /// ordering) provided by LinearSpan.
     ///
     /// Only the lower triangular part (`row >= col`) of `self` is accessed, so both
     /// full symmetric and lower-triangular sparse representations are accepted.
@@ -300,34 +140,7 @@ impl SparseCsc {
     /// [`SoError::SingularMatrix`] if `self` is not strictly positive definite, or
     /// [`SoError::NumericalInstability`] if sparse symbolic/numeric allocation fails.
     pub fn solve_spd_cholesky(&self, b: &[f64]) -> SoResult<Vec<f64>> {
-        let n = self.validate_square_rhs("SparseCsc::solve_spd_cholesky", b)?;
-
-        let llt = self
-            .inner
-            .sp_cholesky(Side::Lower)
-            .map_err(|err| match err {
-                SparseLltError::Numeric(_) => SoError::SingularMatrix(
-                    "sparse matrix is not symmetric positive definite".to_owned(),
-                ),
-                SparseLltError::Generic(e) => {
-                    SoError::NumericalInstability(format!("sparse Cholesky failed: {e}"))
-                }
-            })?;
-
-        let mut rhs = Mat::<f64>::from_fn(n, 1, |i, _| b[i]);
-        llt.solve_in_place(&mut rhs);
-
-        let mut out = Vec::with_capacity(n);
-        for i in 0..n {
-            let val = rhs[(i, 0)];
-            if !val.is_finite() {
-                return Err(SoError::NumericalInstability(
-                    "sparse Cholesky produced non-finite solution".to_owned(),
-                ));
-            }
-            out.push(val);
-        }
-        Ok(out)
+        self.inner.solve_spd_cholesky(b).map_err(crate::map_error)
     }
 }
 
@@ -336,6 +149,12 @@ impl SparseCsc {
 ///
 /// Ideal for tridiagonal ($b = 1$) and pentadiagonal ($b = 2$) systems such as the
 /// Hodrick–Prescott filter ($I + \lambda D_2^\top D_2$) and cubic smoothing splines.
+///
+/// After solving, scan the factor diagonal for cancellation. If any Schur
+/// pivot is at most 1/1024 of its original diagonal, reuse the factor for
+/// one refinement step. This adds a compensated residual pass and a second
+/// triangular solve pair ($O(n b)$ work and two length-$n$ buffers) only
+/// for flagged systems. The pivot test is a heuristic, not a condition bound.
 ///
 /// # Band Storage Layout
 ///
@@ -371,70 +190,71 @@ pub fn solve_banded_spd(lower_bands: &[Vec<f64>], b: &[f64]) -> SoResult<Vec<f64
     }
     validate_finite_slice("b", b)?;
 
-    let mut l: Vec<Vec<f64>> = Vec::with_capacity(bw + 1);
-    for (k, band) in lower_bands.iter().enumerate() {
-        let active_len = n - k;
-        if band.len() != active_len && band.len() != n {
-            return Err(SoError::DimensionMismatch {
-                context: format!("solve_banded_spd subdiagonal {k} length"),
-                expected: active_len,
-                actual: band.len(),
+    let bands: Vec<_> = lower_bands.iter().map(Vec::as_slice).collect();
+    if bands[0].len() != n {
+        return Err(SoError::DimensionMismatch {
+            context: "solve_banded_spd main diagonal".to_owned(),
+            expected: n,
+            actual: bands[0].len(),
+        });
+    }
+    let factor = linearspan::BandedCholesky::factor(&bands).map_err(crate::map_error)?;
+    let mut x = factor.solve(b).map_err(crate::map_error)?;
+    // Losing ten bits to elimination leaves roughly 42 fraction bits
+    // before accounting for accumulated rounding in the substitutions.
+    if bw > 0
+        && bands[0].iter().enumerate().any(|(i, &d)| {
+            let pivot = factor.factor_entry(i, i);
+            pivot <= d.sqrt() / 32.0
+        })
+    {
+        // Retain the low bits of both products and sums. An ordinary
+        // dot product can lose the entire residual to cancellation.
+        let mut residual = Vec::with_capacity(n);
+        for (i, &rhs) in b.iter().enumerate() {
+            let cols = i.saturating_sub(bw)..=i.saturating_add(bw).min(n - 1);
+            let terms = cols.map(|j| (bands[i.abs_diff(j)][i.min(j)], x[j]));
+            let (mut hi, mut lo) = (rhs, 0.);
+            let mut retry = false;
+            for (a, v) in terms.clone() {
+                let (prod, tail) = linearspan::core::two_prod(-a, v);
+                // A binary64 product can span 106 bits. Leave room for
+                // its low limb, even near the subnormal boundary.
+                retry |= prod.abs() < 1e-270 && a != 0. && v != 0.;
+                let (sum, err) = linearspan::two_sum(hi, prod);
+                hi = sum;
+                lo += err + tail;
+            }
+            let value = hi + lo;
+            residual.push(if retry || !value.is_finite() {
+                linearspan::core::exact::sum_triple_products(
+                    std::iter::once([rhs, 1., 1.]).chain(terms.map(|(a, v)| [a, v, -1.])),
+                )
+                .map_err(crate::map_error)?
+            } else {
+                value
             });
         }
-        let active = &band[..active_len];
-        validate_finite_slice("lower_bands", active)?;
-        l.push(active.to_vec());
-    }
-
-    // Banded Cholesky factorization: A = L L^T in O(n * bw^2)
-    for j in 0..n {
-        let d_max = bw.min(j);
-        let mut diag = l[0][j];
-        for d in 1..=d_max {
-            let v = l[d][j - d];
-            diag -= v * v;
-        }
-        if !diag.is_finite() || diag <= 0.0 {
-            return Err(SoError::SingularMatrix(format!(
-                "banded matrix is not symmetric positive definite (non-positive pivot at index {j})"
-            )));
-        }
-        let ljj = diag.sqrt();
-        l[0][j] = ljj;
-
-        let k_max = bw.min(n - 1 - j);
-        for k in 1..=k_max {
-            let mut sum = l[k][j];
-            let inner_max = (bw - k).min(j);
-            for d in 1..=inner_max {
-                sum -= l[k + d][j - d] * l[d][j - d];
+        let correction = factor.solve(&residual).map_err(crate::map_error)?;
+        for (xi, delta) in x.iter_mut().zip(correction) {
+            *xi += delta;
+            if !xi.is_finite() {
+                return Err(SoError::NumericalInstability(
+                    "banded refinement overflowed".to_owned(),
+                ));
             }
-            l[k][j] = sum / ljj;
         }
     }
-
-    // Forward substitution: L y = b
-    let mut x = b.to_vec();
-    for i in 0..n {
-        let d_max = bw.min(i);
-        let mut rhs = x[i];
-        for d in 1..=d_max {
-            rhs -= l[d][i - d] * x[i - d];
-        }
-        x[i] = rhs / l[0][i];
-    }
-
-    // Backward substitution: L^T z = y
-    for i in (0..n).rev() {
-        let k_max = bw.min(n - 1 - i);
-        let mut rhs = x[i];
-        for k in 1..=k_max {
-            rhs -= l[k][i] * x[i + k];
-        }
-        x[i] = rhs / l[0][i];
-    }
-
     Ok(x)
+}
+
+/// Trace of A⁻¹B for two symmetric band matrices in lower-band storage.
+/// Used by penalized smoothing fits to evaluate effective degrees of freedom.
+pub fn banded_spd_trace_ainv_b(a: &[Vec<f64>], b: &[Vec<f64>]) -> SoResult<f64> {
+    let a: Vec<_> = a.iter().map(Vec::as_slice).collect();
+    let b: Vec<_> = b.iter().map(Vec::as_slice).collect();
+    let factor = linearspan::BandedCholesky::factor(&a).map_err(crate::map_error)?;
+    linearspan::banded_spd_trace_ainv_b(&factor, &b).map_err(crate::map_error)
 }
 
 #[cfg(test)]
@@ -442,6 +262,62 @@ mod tests {
     use super::*;
     use crate::decomp::CholeskySolver;
     use crate::view::col_ref_from_slice;
+
+    #[test]
+    fn oversized_sparse_shape_fails_only_on_dense_conversion() {
+        let sp = SparseCsc::from_triplets(usize::MAX, 2, &[]).unwrap();
+        assert!(matches!(sp.to_dense(), Err(SoError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn banded_trace_counts_both_triangles_and_ignores_padding() {
+        // A^{-1} = [[3, -1], [-1, 2]] / 5.
+        let a = [vec![2., 3.], vec![1.]];
+        let b = [vec![7., 11.], vec![4., f64::NAN]];
+        let trace = banded_spd_trace_ainv_b(&a, &b).unwrap();
+        assert!((trace - 7.).abs() < 1e-13);
+        assert!(matches!(
+            banded_spd_trace_ainv_b(&a, &[vec![f64::NAN, 1.]]),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+    }
+
+    #[test]
+    fn sparse_and_banded_errors_keep_statoxide_diagnostics() {
+        let a = SparseCsc::from_triplets(2, 2, &[(0, 0, 2.0), (1, 1, -1.0)]).unwrap();
+        assert!(matches!(
+            a.solve_spd_cholesky(&[1.0, 1.0]),
+            Err(SoError::SingularMatrix(_))
+        ));
+        assert!(matches!(
+            a.solve_spd_cg(&[1.0, 1.0], 1e-8, 10),
+            Err(SoError::SingularMatrix(_))
+        ));
+        assert!(matches!(
+            a.spmv(&[1.0, f64::NAN]),
+            Err(SoError::NonFiniteInput { index: 1, .. })
+        ));
+        assert!(matches!(
+            a.spmv(&[1.0]),
+            Err(SoError::DimensionMismatch {
+                expected: 2,
+                actual: 1,
+                ..
+            })
+        ));
+        assert!(matches!(
+            solve_banded_spd(&[vec![0.0]], &[1.0]),
+            Err(SoError::SingularMatrix(_))
+        ));
+        assert!(matches!(
+            solve_banded_spd(&[vec![0.0]], &[1.0, 2.0]),
+            Err(SoError::DimensionMismatch { .. })
+        ));
+        assert!(matches!(
+            SparseCsc::from_triplets(1, 1, &[(0, 0, f64::MAX), (0, 0, f64::MAX)]),
+            Err(SoError::NumericalInstability(_))
+        ));
+    }
 
     fn build_hp_filter_bands(n: usize, lambda: f64) -> Vec<Vec<f64>> {
         // A = I + lambda * D2^T D2 (pentadiagonal SPD for n >= 4, lambda > 0)
@@ -457,6 +333,25 @@ mod tests {
 
         let d2 = vec![lambda; n - 2];
         vec![d0, d1, d2]
+    }
+
+    #[test]
+    fn small_schur_pivots_preserve_constant_solutions_across_bandwidths() {
+        // Every row sums to one. Before refinement the final HP cycle
+        // was -3.23e-11 despite a constant input.
+        for bands in [
+            build_hp_filter_bands(5, 14400.0),
+            vec![vec![100000001.; 2], vec![-100000000., f64::NAN]],
+        ] {
+            // The small scale requires exact replay of the product tails.
+            for scale in [1.0, 2.0_f64.powi(-950)] {
+                let rhs = vec![10. * scale; bands[0].len()];
+                let trend = solve_banded_spd(&bands, &rhs).unwrap();
+                for value in trend {
+                    assert!((value / scale - 10.).abs() < 1e-12);
+                }
+            }
+        }
     }
 
     #[test]
@@ -537,7 +432,7 @@ mod tests {
         let x_cg = sp.solve_spd_cg(&b, 1e-12, 500).unwrap();
         let x_chol = sp.solve_spd_cholesky(&b).unwrap();
 
-        let dense = sp.to_dense();
+        let dense = sp.to_dense().unwrap();
         let dense_chol = CholeskySolver::factor(dense.as_ref()).unwrap();
         let x_dense = dense_chol.solve(col_ref_from_slice(&b)).unwrap();
 

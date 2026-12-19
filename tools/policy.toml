@@ -47,7 +47,12 @@ so-r2 = "surface"
 
 [architecture.heavy_deps]
 libm = ["so-special"]
-faer = ["so-linalg"]
+linearspan = ["so-linalg"]
+linearspan-core = ["so-linalg"]
+linearspan-blas = ["so-linalg"]
+linearspan-dense = ["so-linalg"]
+linearspan-sparse = ["so-linalg"]
+faer = []
 pyo3 = ["so-py"]
 numpy = ["so-py"]
 arborsum-core = ["so-learners"]

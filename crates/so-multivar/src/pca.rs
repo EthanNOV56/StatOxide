@@ -245,7 +245,7 @@ impl RandomizedPca {
 
         let (x_c, mean, _) = center_and_scale("RandomizedPca::fit", x, false)?;
         let denom = (n - 1) as f64;
-        let fnorm = frobenius_norm(x_c.as_ref());
+        let fnorm = frobenius_norm(x_c.as_ref())?;
         let total_variance = (fnorm * fnorm) / denom;
 
         let l = (n_components.saturating_add(n_oversamples)).min(max_k);
@@ -504,7 +504,7 @@ fn ppca_posterior_mean(
     noise_var: f64,
 ) -> SoResult<Mat<f64>> {
     let q = w.ncols();
-    let mut m_mat = gram_xtx(w);
+    let mut m_mat = gram_xtx(w)?;
     for i in 0..q {
         m_mat[(i, i)] += noise_var;
     }
@@ -603,7 +603,7 @@ impl SparsePca {
         let mut a_mat = Mat::from_fn(p, n_components, |i, j| v0[(i, j)]);
         deterministic_sign_flip(&mut a_mat, None);
 
-        let xtx = gram_xtx(x_c.as_ref());
+        let xtx = gram_xtx(x_c.as_ref())?;
         let mut b_mat = a_mat.clone();
 
         // ElasticNet formulation in solve_elastic_net_cd:
@@ -649,7 +649,7 @@ impl SparsePca {
 
             // Step 2: Orthogonal Procrustes update for A = U V^T from SVD((X_c^T X_c) B)
             let xtx_b = mat_mul(xtx.as_ref(), b_mat.as_ref());
-            if frobenius_norm(xtx_b.as_ref()) > 1e-14 {
+            if frobenius_norm(xtx_b.as_ref())? > 1e-14 {
                 let svd_ab = SvdSolver::factor_thin(xtx_b.as_ref())?;
                 a_mat = mat_mul_t(svd_ab.u(), svd_ab.v());
             }
@@ -690,7 +690,7 @@ impl SparsePca {
 
         // Zou-Hastie-Tibshirani QR-adjusted explained variance
         let denom = (n - 1) as f64;
-        let fnorm = frobenius_norm(x_c.as_ref());
+        let fnorm = frobenius_norm(x_c.as_ref())?;
         let total_var = (fnorm * fnorm) / denom;
         let q_scores = orthonormal_basis(scores.as_ref());
         let r_scores = mat_t_mul(q_scores.as_ref(), scores.as_ref());
@@ -1094,7 +1094,7 @@ impl FactorAnalysis {
         let (_, mean, std_dev) = center_and_scale("FactorAnalysis::fit", x, true)?;
         let corr = corr_matrix(x)?;
         let chol_r = CholeskySolver::factor(corr.as_ref())?;
-        let r_inv = chol_r.inverse();
+        let r_inv = chol_r.inverse()?;
 
         // SMC initial uniquenesses: psi_i = max(0.005, 1 / (R^{-1})_{ii})
         let heywood_lo = 0.005_f64;
@@ -1165,7 +1165,7 @@ impl FactorAnalysis {
             .collect();
 
         // Variance explained per factor: diagonal of (L^T L) * Phi (for orthogonal Phi = I, sum of squares)
-        let ltl = gram_xtx(loadings.as_ref());
+        let ltl = gram_xtx(loadings.as_ref())?;
         let ltl_phi = mat_mul(ltl.as_ref(), factor_corr.as_ref());
         let ss_loadings: Vec<f64> = (0..n_factors).map(|k| ltl_phi[(k, k)].max(0.0)).collect();
         let proportion_var: Vec<f64> = ss_loadings.iter().map(|&s| s / (p as f64)).collect();
@@ -1442,13 +1442,13 @@ fn promax_rotate(loadings: MatRef<'_, f64>, power: f64) -> SoResult<(Mat<f64>, M
     });
 
     // Procrustes regression U = (B^T B)^{-1} B^T Q
-    let btb = gram_xtx(b.as_ref());
+    let btb = gram_xtx(b.as_ref())?;
     let btq = mat_t_mul(b.as_ref(), q.as_ref());
     let btb_inv = invert_symmetric_safe(btb.as_ref())?;
     let u0 = mat_mul(btb_inv.as_ref(), btq.as_ref());
 
     // Normalize columns of U so Phi = (U^T U)^{-1} has unit diagonal
-    let utu = gram_xtx(u0.as_ref());
+    let utu = gram_xtx(u0.as_ref())?;
     let utu_inv = invert_symmetric_safe(utu.as_ref())?;
     let d_diag: Vec<f64> = (0..m).map(|k| utu_inv[(k, k)].max(1e-12).sqrt()).collect();
 
@@ -1472,7 +1472,7 @@ fn oblimin_quartimin_rotate(loadings: MatRef<'_, f64>) -> SoResult<(Mat<f64>, Ma
 
     let eval_quartimin = |t_mat: MatRef<'_, f64>| -> SoResult<(f64, Mat<f64>, Mat<f64>)> {
         let lu = LuSolver::factor(t_mat)?;
-        let t_inv = lu.inverse();
+        let t_inv = lu.inverse()?;
         let l = mat_mul_t(loadings, t_inv.as_ref()); // L = A (T^{-1})^T
         let l2 = Mat::from_fn(p, m, |i, j| l[(i, j)] * l[(i, j)]);
         // (L^2) N where N = 1 1^T - I_m => row_sum(L^2) - L^2_{ik}
@@ -1554,7 +1554,7 @@ fn oblimin_quartimin_rotate(loadings: MatRef<'_, f64>) -> SoResult<(Mat<f64>, Ma
         }
     }
 
-    let mut phi = gram_xtx(t_mat.as_ref());
+    let mut phi = gram_xtx(t_mat.as_ref())?;
     for i in 0..m {
         phi[(i, i)] = 1.0;
     }
@@ -1728,8 +1728,8 @@ impl Cca {
         }
         let inv_df = 1.0 / ((n - 1) as f64);
 
-        let mut s_xx = gram_xtx(x_c.as_ref());
-        let mut s_yy = gram_xtx(y_c.as_ref());
+        let mut s_xx = gram_xtx(x_c.as_ref())?;
+        let mut s_yy = gram_xtx(y_c.as_ref())?;
         let mut s_xy = mat_t_mul(x_c.as_ref(), y_c.as_ref());
         for j in 0..px {
             for i in 0..px {

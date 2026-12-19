@@ -196,7 +196,7 @@ pub(crate) fn invert_symmetric(a: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
         )));
     }
     let chol = CholeskySolver::factor(c.as_ref())?;
-    let c_inv = chol.inverse();
+    let c_inv = chol.inverse()?;
     let mut inv = Mat::from_fn(d, d, |i, j| scales[i] * c_inv[(i, j)] * scales[j]);
     symmetrize(&mut inv);
     Ok(inv)

@@ -1360,7 +1360,7 @@ impl GarchModel {
                 Ok(h_mat) => invert_symmetric_safe(h_mat.as_ref())
                     .unwrap_or_else(|_| Mat::<f64>::zeros(n_params, n_params)),
                 Err(_) => {
-                    let opg = so_linalg::gram_xtx(scores.as_ref());
+                    let opg = so_linalg::gram_xtx(scores.as_ref())?;
                     invert_symmetric_safe(opg.as_ref())
                         .unwrap_or_else(|_| Mat::<f64>::zeros(n_params, n_params))
                 }
@@ -1894,7 +1894,7 @@ impl DccGarch {
             return None;
         }
 
-        let mut q_cur = q_bar.to_owned();
+        let mut q_cur = q_bar.to_owned_mat();
         let mut r_list = if store_mats {
             Vec::with_capacity(t_len)
         } else {

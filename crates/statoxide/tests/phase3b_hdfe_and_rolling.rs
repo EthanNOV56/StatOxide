@@ -128,8 +128,12 @@ fn umbrella_rolling_ols_and_recursive_ls_bugs_r1_r2_r3_and_config() {
     });
     let y_r1: Vec<f64> = (0..n).map(|i| 3.0 + 1.5 * z1[i] - 2.0 * z2[i]).collect();
 
-    let ols_short =
-        OlsModel::fit(x_r1.as_ref().subrows(0, 10), &y_r1[..10], None).expect("OlsModel short fit");
+    let ols_short = OlsModel::fit(
+        x_r1.as_ref().subrows(0, 10).expect("rows"),
+        &y_r1[..10],
+        None,
+    )
+    .expect("OlsModel short fit");
     assert_eq!(ols_short.rank, 3);
     assert!((ols_short.coefficients[0] - 3.0).abs() <= 1e-12);
     assert!((ols_short.coefficients[1] - 1.5e-16).abs() / 1.5e-16 <= 1e-12);

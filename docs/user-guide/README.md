@@ -96,8 +96,48 @@ cargo install so-r2
 
 StatOxide deliberately avoids shipping a toy DataFrame.
 
+### LinearSpan migration
+
+The development version after 0.6.0 uses LinearSpan 0.1.1. Continue importing
+matrix and solver types through `so_linalg` or `statoxide::linalg`. The matrix
+types are re-exports, so code that calls their methods directly uses the
+LinearSpan API. The Rust changes below also affect generated code. Regenerate
+Rust with the matching version of `so-r2`.
+
+| Operation | Development API |
+| --- | --- |
+| Borrow a matrix | `mat_ref_row_major(data, m, n)?` or `mat_ref_col_major(data, m, n)?` |
+| Copy a borrowed matrix | `view.to_owned_mat()` |
+| Get a column vector’s length | `col.len()` |
+| Multiply matrices or form a Gram matrix | `mat_mul(a, b)?`, `mat_mul_t(a, b)?` for $AB^\top$, or `gram_xtx(a)?` |
+| Compute products or matrix norms | `outer_product(a, b)?`, `kronecker(a, b)?` or `frobenius_norm(a)?` |
+| Solve or inspect a factor | `chol.inverse()?`, `qr.hat_diag()?`, `svd.rank(None)?`, `svd.pinv(None)?` |
+| Reconstruct a PSD matrix | `eig.nearest_psd(floor)?` or `eig.sqrt_psd()?` |
+| Convert CSC to dense | `sparse.to_dense()?` |
+| Select parallelism | `Par::Seq`, `Par::Auto` or `Par::Threads(n)` with Rayon enabled |
+| Use `MultivariateDist` | `dist.sample(&mut rng)?` and `dist.cov()?`. A successful `None` means the covariance is unavailable. |
+
+The `sample_mat` methods on `Wishart`, `InverseWishart` and `LkjCorr` also
+return `SoResult`. Use `?` to propagate a failed matrix operation.
+
+For example, use a borrowed row-major design to fit a line and check the
+sum of its leverages against its rank.
+
+```rust
+use so_linalg::{ColPivQrSolver, col_ref_from_slice, mat_ref_row_major};
+
+fn main() -> so_core::SoResult<()> {
+    let x = mat_ref_row_major(&[1., 0., 1., 1., 1., 2.], 3, 2)?;
+    let qr = ColPivQrSolver::factor(x, None)?;
+    let beta = qr.solve_ls(col_ref_from_slice(&[1., 3., 5.]))?;
+    assert!((beta[1] - 2.0).abs() < 1e-12);
+    assert!((qr.hat_diag()?.iter().sum::<f64>() - qr.rank() as f64).abs() < 1e-12);
+    Ok(())
+}
+```
+
 ### Rust (`ColumnView` / `TableView` / `Mat`)
-Construct lightweight zero-copy views (`ColumnView`, `TableView`) over slices or owned columnar `Table` structs, or pass dense `faer`-backed `Mat` / `MatRef` matrices directly:
+Construct lightweight zero-copy views (`ColumnView`, `TableView`) over slices or owned columnar `Table` structs, or pass dense LinearSpan-backed `Mat` / `MatRef` matrices directly:
 
 ```rust
 use statoxide::prelude::*;
@@ -732,7 +772,7 @@ cmp = so.bayes.compare_models({"full": idata, "alt": idata_alt}, method="stackin
 
 ### 6.1 Native R Workflows (`r-statoxide`)
 
-Because R matrices and `faer` matrices share column-major memory layout, dense numeric matrices and `data.frame` / `tibble` / `data.table` / `{nanoarrow}` inputs pass directly into Rust without copying or transposing, while `so-formula` guarantees identical design matrices across Rust, Python, and R:
+Because the Rust matrix view accepts R’s column-major memory layout, dense numeric matrices and `data.frame` / `tibble` / `data.table` / `{nanoarrow}` inputs pass directly into Rust without copying or transposing, while `so-formula` guarantees identical design matrices across Rust, Python, and R:
 
 ```r
 library(statoxide)

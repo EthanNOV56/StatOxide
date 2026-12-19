@@ -167,7 +167,7 @@ pub enum TracedValue {
         /// Captured values.
         values: Vec<bool>,
     },
-    /// Dense numeric matrix stored in column-major order matching R and `faer`.
+    /// Dense numeric matrix stored in column-major order matching R and `LinearSpan`.
     MatF64 {
         /// Row count.
         nrow: usize,

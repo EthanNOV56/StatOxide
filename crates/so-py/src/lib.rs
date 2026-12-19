@@ -1,7 +1,7 @@
 //! Thin PyO3 Python extension surface (`statoxide._core`) for StatOxide.
 //!
 //! Contains zero statistical algorithms: only audited Arrow C Data/Stream PyCapsule
-//! ingestion (`arrow_bridge`), zero-copy NumPy <-> `faer` marshaling (`numpy_bridge`),
+//! ingestion (`arrow_bridge`), zero-copy NumPy <-> `LinearSpan` marshaling (`numpy_bridge`),
 //! GIL release around native Rust compute, and submodule registrations for
 //! `special`, `dist`, `linalg`, `formula`, `optim`, `infer`, `stats`, `reg`, `panel`,
 //! `tsa`, `learners`, `causal`, `survival`, `multivar`, and `bayes`.

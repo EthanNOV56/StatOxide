@@ -1,10 +1,8 @@
 //! Authoritative dense, sparse, banded, matrix-equation, and HDFE linear algebra kernel
 //! for StatOxide.
 //!
-//! `so-linalg` is the sole workspace crate permitted to depend directly on `faer`.
-//! Core vocabulary types (`Mat`, `MatRef`, `MatMut`, `Col`, `ColRef`, `ColMut`,
-//! `Row`, `RowRef`, `RowMut`, `Side`, `Par`, `Scale`) are re-exported at the crate
-//! root so higher tiers never depend on `faer` directly.
+//! LinearSpan owns the numerical kernels. This crate owns StatOxide's
+//! error mapping, statistical reductions, HDFE and parallelism policy.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -28,10 +26,25 @@ pub mod matrix_eq;
 pub mod sparse;
 pub mod view;
 
-pub use faer::{
-    Col, ColMut, ColRef, Mat, MatMut, MatRef, Par, Row, RowMut, RowRef, Scale, Side,
-    get_global_parallelism, set_global_parallelism,
-};
+pub use linearspan::{Col, ColMut, ColRef, Mat, MatMut, MatRef, Par, exact_pow2_scale};
+use std::sync::RwLock;
+
+static GLOBAL_PAR: RwLock<Par> = RwLock::new(Par::Auto);
+
+/// Set the process-wide default for StatOxide factorizations and matrix products.
+pub fn set_global_parallelism(par: Par) {
+    *GLOBAL_PAR
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = par;
+}
+
+/// Return the requested parallelism before applying size and nesting thresholds.
+#[must_use]
+pub fn get_global_parallelism() -> Par {
+    *GLOBAL_PAR
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 pub use decomp::{CholeskySolver, ColPivQrSolver, LuSolver, SvdSolver, SymEigSolver};
 pub use group::{
@@ -43,60 +56,66 @@ pub use hdfe::{HdfeDemeanOutput, HdfeResult, HdfeSpec};
 pub use matrix_eq::{
     khatri_rao, kronecker, solve_discrete_lyapunov, solve_discrete_sylvester, woodbury_update,
 };
-pub use sparse::{SparseCsc, solve_banded_spd};
+pub use sparse::{SparseCsc, banded_spd_trace_ainv_b, solve_banded_spd};
 pub use view::{
     col_ref_from_slice, col_to_vec, dot, frobenius_norm, gram_xtwx, gram_xtwx_with_par, gram_xtx,
-    gram_xtx_with_par, l2_norm, mat_from_row_major, mat_ref_col_major, mat_ref_row_major,
-    mat_to_row_major, outer_product, trace, validate_finite_mat,
+    gram_xtx_with_par, l2_norm, mat_from_row_major, mat_mul, mat_mul_t, mat_ref_col_major,
+    mat_ref_row_major, mat_to_row_major, mat_vec_mul, mat_vec_mul_into, outer_product, trace,
+    validate_finite_mat,
 };
 
-/// Returns `true` when executing inside an outer Rayon worker thread.
-#[inline]
-pub(crate) fn in_outer_rayon_worker() -> bool {
-    #[cfg(feature = "rayon")]
-    {
-        rayon::current_thread_index().is_some()
-    }
-    #[cfg(not(feature = "rayon"))]
-    {
-        false
+/// Convert a LinearSpan failure to the corresponding statistical diagnostic.
+pub fn map_error(error: linearspan::Error) -> so_core::SoError {
+    use linearspan::Error;
+    use so_core::SoError;
+    match error {
+        Error::InvalidInput { detail } => SoError::InvalidInput(detail),
+        Error::DimensionMismatch {
+            context,
+            expected,
+            actual,
+        } => SoError::DimensionMismatch {
+            context,
+            expected,
+            actual,
+        },
+        Error::NonFiniteInput { name, index } => SoError::NonFiniteInput { name, index },
+        Error::SingularMatrix { detail } => SoError::SingularMatrix(detail),
+        Error::NotPositiveDefinite { .. } => SoError::SingularMatrix(error.to_string()),
+        Error::ConvergenceFailure {
+            algorithm,
+            iterations,
+            detail,
+        } => SoError::ConvergenceFailure {
+            algorithm,
+            iterations,
+            detail,
+        },
+        Error::NumericalInstability { detail } => SoError::NumericalInstability(detail),
+        Error::AllocationFailed { .. } => SoError::NumericalInstability(error.to_string()),
     }
 }
 
-/// Select `Par::Seq` when global parallelism is `Seq`, when already executing inside an
-/// outer Rayon worker thread (preventing nested thread-pool contention), or when matrix
-/// dimensions/FLOPs fall below the multi-threading amortization threshold.
+// Let LinearSpan decide when threading pays off, then apply the process
+// budget. Avoid locking the global setting for small calls and nested work.
 #[inline]
-pub(crate) fn auto_factor_par(m: usize, n: usize) -> Par {
-    let global = faer::get_global_parallelism();
-    if matches!(global, Par::Seq) || in_outer_rayon_worker() {
-        return Par::Seq;
-    }
-    let k = m.min(n);
-    let work = (m as u128)
-        .saturating_mul(n as u128)
-        .saturating_mul(k as u128);
-    if k < 128 || work < 16_000_000 {
+fn apply_budget(policy: Par) -> Par {
+    if !cfg!(feature = "rayon") || policy == Par::Seq {
         Par::Seq
     } else {
-        global
+        get_global_parallelism()
     }
 }
 
-/// Select `Par::Seq` for GEMM / triangular kernels when global parallelism is `Seq`,
-/// inside an outer Rayon worker thread, or below the BLAS-3 threading threshold.
 #[inline]
-pub(crate) fn auto_gemm_par(m: usize, n: usize, k: usize) -> Par {
-    let global = faer::get_global_parallelism();
-    if matches!(global, Par::Seq) || in_outer_rayon_worker() {
-        return Par::Seq;
-    }
-    let work = (m as u128)
-        .saturating_mul(n as u128)
-        .saturating_mul(k as u128);
-    if m.min(n) < 64 || work < 32_000_000 {
-        Par::Seq
-    } else {
-        global
-    }
+fn auto_factor_par(m: usize, n: usize) -> Par {
+    apply_budget(linearspan::core::auto_factor_par(m, n))
 }
+
+#[inline]
+fn auto_gemm_par(m: usize, n: usize, k: usize) -> Par {
+    apply_budget(linearspan::core::auto_gemm_par(m, k, n))
+}
+
+#[cfg(test)]
+mod reference;

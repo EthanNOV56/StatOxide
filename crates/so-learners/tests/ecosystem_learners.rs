@@ -165,6 +165,18 @@ fn bugfix_3_gbdt_early_stopping_truncates_at_zero_and_restores_importances() {
         "best_iteration == 0 must restore zero gain importances, got {:?}",
         model.feature_importances()
     );
+    // The budget expires before patience, so rollback must happen at finalization.
+    let short = GbdtConfig {
+        n_estimators: 1,
+        ..cfg
+    };
+    let exhausted = HistGbdtRegressor::fit(x.as_ref(), &y, None, &short).expect("short GBDT fit");
+    assert_eq!(exhausted.n_trees(), 0);
+    assert_eq!(exhausted.feature_importances(), &[0.0, 0.0]);
+    assert_eq!(
+        exhausted.predict(x.as_ref()).unwrap(),
+        model.predict(x.as_ref()).unwrap()
+    );
 }
 
 #[test]

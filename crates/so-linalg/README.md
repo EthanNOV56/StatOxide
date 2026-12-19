@@ -3,14 +3,16 @@
 [![Crates.io](https://img.shields.io/crates/v/so-linalg.svg)](https://crates.io/crates/so-linalg)
 [![docs.rs](https://docs.rs/so-linalg/badge.svg)](https://docs.rs/so-linalg)
 
-Authoritative pure-Rust dense, sparse, banded, matrix-equation, and high-dimensional fixed-effects (HDFE) linear algebra kernel for [StatOxide](https://github.com/EthanNOV56/StatOxide), isolating [`faer`](https://crates.io/crates/faer) behind a single workspace boundary.
+Authoritative pure-Rust dense, sparse, banded, matrix-equation, and high-dimensional fixed-effects (HDFE) linear algebra kernel for [StatOxide](https://github.com/EthanNOV56/StatOxide), isolating LinearSpan behind a single workspace boundary.
+
+The LinearSpan backend is in development. The published 0.6.0 release uses faer.
 
 ## Capabilities
 
 - **Dense factorizations:** column-pivoted QR least squares (`ColPivQrSolver`), SVD & pseudoinverse (`SvdSolver`), Cholesky (`CholeskySolver`), LU (`LuSolver`), symmetric eigendecomposition (`SymEigSolver`).
 - **Sparse & banded solvers:** `SparseCsc`, banded SPD Cholesky solver (`solve_banded_spd`).
 - **Matrix equations:** discrete Lyapunov & Sylvester solvers for state-space and VAR models.
-- **HDFE projection:** alternating projections / CG multi-way fixed-effects demeaning (`HdfeSpec`) with exact connected-component degree-of-freedom accounting.
+- **HDFE projection:** alternating projections / CG multi-way fixed-effects demeaning (`HdfeSpec`) with exact absorbed degrees of freedom for one or two dimensions and a pairwise estimate for higher dimensions.
 
 ## Usage
 

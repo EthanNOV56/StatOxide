@@ -3,7 +3,7 @@
 //! differentiable `so-autodiff` log-density primitives for StatOxide.
 //!
 //! `so-dist` sits in the `kernel` tier and builds strictly on `so-core`, `so-special`,
-//! `so-linalg`, and `so-autodiff` with zero direct `libm`, `faer`, or `statrs`
+//! `so-linalg`, and `so-autodiff` with zero direct `libm` or `statrs`
 //! dependencies and `#![forbid(unsafe_code)]`.
 
 #![forbid(unsafe_code)]

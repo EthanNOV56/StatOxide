@@ -25,7 +25,7 @@ use so_special::{
 use crate::diagnostics::likelihood_ratio_test;
 use crate::glm::{GlmConfig, GlmFamily, GlmFit, GlmLink, GlmModel, MarginalEffectsResult};
 use crate::utils::{
-    CoefTableInput, HALF_LN_2PI, build_summary_table, exact_pow2_scale, factor_equilibrated_qr_mat,
+    CoefTableInput, HALF_LN_2PI, build_summary_table, factor_equilibrated_qr_mat,
     has_constant_column, inverse_mills_ratio, invert_symmetric_matrix, mat_mul, mat_mul_t,
     mat_t_mul, mat_vec_mul, norm_pdf, normal_inference, resolve_col_names, serde_mat,
     standardize_design, std_errors_from_vcov, symmetrize, transform_vcov, two_sided_normal_p,
@@ -466,7 +466,7 @@ fn pop_sd_from_residuals(residuals: &[f64]) -> f64 {
     if max_r == 0.0 || !max_r.is_finite() {
         return 0.0;
     }
-    let s = exact_pow2_scale(max_r);
+    let s = so_linalg::exact_pow2_scale(max_r);
     let ss: f64 = residuals.iter().map(|&r| (r / s).powi(2)).sum();
     s * (ss / (residuals.len() as f64)).sqrt()
 }
@@ -489,7 +489,7 @@ fn min_relative_fisher_eig(h_null: MatRef<'_, f64>, h_final: MatRef<'_, f64>) ->
     let rel = Mat::from_fn(d, d, |i, j| {
         0.5 * (h_final[(i, j)] + h_final[(j, i)]) * inv_sqrt[i] * inv_sqrt[j]
     });
-    if !rel.as_ref().is_all_finite() {
+    if so_linalg::validate_finite_mat("rel", rel.as_ref()).is_err() {
         return None;
     }
     SymEigSolver::factor(rel.as_ref())
@@ -915,7 +915,7 @@ impl OrderedUnconstrainedObj<'_> {
         let n = self.x.nrows();
         let p = self.x.ncols();
         let km1 = self.n_levels - 1;
-        let mut nll = 0.0_f64;
+        let mut nll = so_special::NeumaierSum::new();
         let mut g_beta = vec![0.0_f64; p];
         let mut g_alpha = vec![0.0_f64; km1];
 
@@ -937,7 +937,7 @@ impl OrderedUnconstrainedObj<'_> {
                 (0.0, 0.0)
             };
             let prob = (f_hi - f_lo).max(1e-300);
-            nll -= prob.ln();
+            nll.add(-prob.ln());
 
             let d_eta = (pdf_hi - pdf_lo) / prob;
             for (j, gb) in g_beta.iter_mut().enumerate() {
@@ -953,11 +953,11 @@ impl OrderedUnconstrainedObj<'_> {
 
         if self.ridge > 0.0 {
             for (gb, &bj) in g_beta.iter_mut().zip(beta.iter()) {
-                nll += 0.5 * self.ridge * bj * bj;
+                nll.add(0.5 * self.ridge * bj * bj);
                 *gb += self.ridge * bj;
             }
         }
-        (nll, g_beta, g_alpha)
+        (nll.sum(), g_beta, g_alpha)
     }
 }
 
@@ -1203,7 +1203,30 @@ impl OrderedModel {
                 link,
                 ridge: 0.0,
             };
-            let res = minimize_lbfgs(&std_obj, &theta0, &config.lbfgs_config())?;
+            let mut res = minimize_lbfgs(&std_obj, &theta0, &config.lbfgs_config())?;
+            // A line search can stall when the predicted improvement is below
+            // one likelihood ULP. Refine the score in unconstrained coordinates
+            // and accept only a verified root within the original budget.
+            if !res.converged && res.iterations < config.optim.max_iter {
+                let fd = FiniteDiffObjective::new(&std_obj).with_richardson_hessian(true);
+                let mut grad = vec![0.0; theta0.len()];
+                let value = std_obj.value_and_grad(&res.x, &mut grad)?;
+                let hess = fd.hessian(&res.x)?;
+                if let Ok(chol) = CholeskySolver::factor(hess.as_ref()) {
+                    let step = chol.solve(col_ref_from_slice(&grad))?;
+                    let candidate: Vec<_> =
+                        res.x.iter().enumerate().map(|(i, x)| x - step[i]).collect();
+                    let roundoff = 64.0 * f64::EPSILON * value.abs().max(1.0);
+                    if so_linalg::dot(&grad, step.as_slice())? <= roundoff
+                        && std_obj.value_and_grad(&candidate, &mut grad)? <= value + roundoff
+                        && grad.iter().all(|g| g.abs() <= config.optim.grad_tol)
+                    {
+                        res.x = candidate;
+                        res.converged = true;
+                        res.iterations += 1;
+                    }
+                }
+            }
             let beta_std = res.x[..p].to_vec();
             let alpha_std = Bijector::Ordered.forward(&res.x[p..])?;
 
@@ -2414,13 +2437,22 @@ impl HurdleModel {
         } else {
             (None, None)
         };
-        if phi_opt.is_some_and(|phi| phi <= -25.0) {
-            return Err(SoError::NumericalInstability(
+        // The log-dispersion gradient shrinks with alpha, even when the
+        // likelihood still increases towards zero. A valid interior fit must
+        // beat the nested truncated Poisson model at the same coefficients.
+        if let Some(phi) = phi_opt {
+            let boundary = TruncCountObj {
+                kind: HurdleKind::Poisson,
+                ..obj
+            }
+            .value(beta_std)?;
+            if phi <= -25.0 || res.value >= boundary {
+                return Err(SoError::NumericalInstability(
                 "HurdleModel::fit: NB2 overdispersion collapsed to Poisson boundary (alpha -> 0)"
                     .to_owned(),
             ));
+            }
         }
-
         let fd = FiniteDiffObjective::new(&obj).with_richardson_hessian(true);
         let hess_std = fd.hessian(&res.x)?;
         let vcov_std = invert_symmetric_matrix(hess_std.as_ref())?;
@@ -2758,11 +2790,11 @@ impl TobitModel {
         };
         let max_abs_y = y.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
         let s_y = if unc_sd > 0.0 && unc_sd.is_finite() {
-            exact_pow2_scale(unc_sd)
+            so_linalg::exact_pow2_scale(unc_sd)
         } else if all_sd > 0.0 && all_sd.is_finite() {
-            exact_pow2_scale(all_sd)
+            so_linalg::exact_pow2_scale(all_sd)
         } else if max_abs_y > 0.0 && max_abs_y.is_finite() {
-            exact_pow2_scale(max_abs_y)
+            so_linalg::exact_pow2_scale(max_abs_y)
         } else {
             1.0
         };

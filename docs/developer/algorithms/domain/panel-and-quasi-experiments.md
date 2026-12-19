@@ -45,6 +45,14 @@ Exact unbalanced GLS quasi-demeaning computes per-entity weights $\theta_i = 1 -
 
 The Hausman (1978) statistic $H = (\hat{\beta}_{\text{FE}} - \hat{\beta}_{\text{RE}})^\top (V_{\text{FE}} - V_{\text{RE}})^+ (\hat{\beta}_{\text{FE}} - \hat{\beta}_{\text{RE}}) \sim \chi^2_r$ computes the symmetric positive-eigenvalue Moore–Penrose pseudoinverse via `SymEigSolver` (retaining eigenvalues $> 10^{-10} \lambda_{\max}$), coinciding identically with Cholesky inversion when $V_{\text{FE}} - V_{\text{RE}} \succ 0$ while remaining stable under finite-sample rank deficiency.
 
+Diagonal equilibration preserves the inverse quadratic form when the
+covariance difference is positive definite and full rank. In other cases,
+compute the positive eigenspace in the original coordinates. For example,
+a difference with both diagonal entries −1 and both off-diagonal entries 2
+has one positive eigenvalue, 1. The contrast (2, 1) gives a statistic of
+4.5 with one degree of freedom. Dropping rows with negative diagonals would
+discard that direction.
+
 ### 2.3 Dynamic Panel GMM & Windmeijer (2005) Two-Step Correction
 
 For $y_{it} = \sum_{\ell=1}^p \rho_\ell y_{i, t-\ell} + x_{it}^\top \beta + \alpha_i + \varepsilon_{it}$, first differencing removes $\alpha_i$ and introduces MA(1) correlation in $\Delta \varepsilon_{it}$. Valid lag instruments $y_{i, t-s}$ ($s \ge 2$) form block-diagonal (or Roodman 2009 collapsed) instrument matrices $Z_i^D$; Blundell–Bond System GMM appends level equations instrumented by $\Delta y_{i, t-1}$ and an explicit level intercept.
@@ -95,10 +103,10 @@ Let $X = [X_1, X_2]$, $Z = [X_1, Z_2]$, and $\hat{X} = P_Z X$ obtained via `ColP
 
 | Algorithm | Time Complexity | Memory Profile | Parallelism |
 | :--- | :--- | :--- | :--- |
-| `FeOlsModel` / `PreparedFeOls` ($G$-way HDFE, $K$ outcomes) | $O(I_{\text{CG}} G n (p + K) + n p^2 + K n p)$ | $O(n p + G n_{\text{u32}} + \sum K_g)$ | `faer` BLAS-3 internals |
+| `FeOlsModel` / `PreparedFeOls` ($G$-way HDFE, $K$ outcomes) | $O(I_{\text{CG}} G n (p + K) + n p^2 + K n p)$ | $O(n p + G n_{\text{u32}} + \sum K_g)$ | LinearSpan via `so-linalg` |
 | `DynamicPanelGmm` + Windmeijer | $O(N (m_i L k + L^2) + k L^3)$ | $O(L^2 + \sum m_i L)$ | Sequential |
 | `IvModel` (2SLS/LIML/GMM/CUE) | $O(n L^2 + L^3)$ (+ L-BFGS for CUE) | $O(n L + L^2)$ | Sequential |
-| `SurModel` / `ThreeSlsModel` | $O(M^2 n K + M n K^2)$ | $O(M n K + K^2)$ | `faer` BLAS-3 internals |
+| `SurModel` / `ThreeSlsModel` | $O(M^2 n K + M n K^2)$ | $O(M n K + K^2)$ | LinearSpan via `so-linalg` |
 | `CallawaySantAnna` + Bootstrap | $O(M_{\text{cells}} n p^2 + B N M_{\text{cells}})$ | $O(N M_{\text{cells}})$ | Rayon `par_iter` over `SoRng::split_streams` |
 | `BorusyakImputation` | $O(I_{\text{CG}} |\Omega_0| + |\Omega_1|)$ | $O(|\Omega_0| + U_0 + T_0)$ | Sequential (matrix-free CG) |
 | `SyntheticControl` / `SyntheticDid` | $O(R \cdot (N^3 + T_{\text{pre}}^3))$ | $O(N T + N^2 + T_{\text{pre}}^2)$ | Rayon `par_iter` over placebo/bootstrap draws |

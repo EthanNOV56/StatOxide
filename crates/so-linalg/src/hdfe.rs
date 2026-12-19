@@ -732,15 +732,15 @@ impl HdfeResult {
         Ok(dof)
     }
 
-    fn weighted_dot(&self, a: &[f64], b: &[f64]) -> f64 {
+    fn weighted_dot(&self, a: &[f64], b: &[f64]) -> SoResult<f64> {
         if let Some(ref w) = self.active_weights {
             let mut sum = 0.0_f64;
             for ((&ai, &bi), &wi) in a.iter().zip(b.iter()).zip(w.iter()) {
                 sum += wi * ai * bi;
             }
-            sum
+            Ok(sum)
         } else {
-            crate::view::dot_unchecked(a, b)
+            crate::view::dot(a, b)
         }
     }
 
@@ -811,7 +811,7 @@ impl HdfeResult {
         max_err_sq.sqrt()
     }
 
-    fn compute_operator_residual(&self, e: &[f64], scratch: &mut CgScratch) -> f64 {
+    fn compute_operator_residual(&self, e: &[f64], scratch: &mut CgScratch) -> SoResult<f64> {
         scratch.tmp.copy_from_slice(e);
         self.apply_sym_demeaning(&mut scratch.tmp, &mut scratch.group_sums);
         for ((ri, &ei), &ti) in scratch.r.iter_mut().zip(e.iter()).zip(scratch.tmp.iter()) {
@@ -832,33 +832,37 @@ impl HdfeResult {
 
         // Rescale when either `max_abs` or unscaled weighted squared norm risks IEEE-754
         // underflow/overflow (including heterogeneous extreme weights on moderate-scale y).
-        let raw_norm_sq = self.weighted_dot(y_active, y_active);
-        let needs_y_rescale =
-            !(1e-100..=1e100).contains(&max_abs) || !(1e-200..=1e200).contains(&raw_norm_sq);
-
-        let (e, iters, err) = if needs_y_rescale {
-            let y_scaled: Vec<f64> = y_active.iter().map(|&v| v / max_abs).collect();
-            let scaled_norm_sq = self.weighted_dot(&y_scaled, &y_scaled);
-            let (mut e_s, iters, err_s) =
-                self.demean_single_active_core(&y_scaled, scaled_norm_sq, scratch)?;
-            for v in &mut e_s {
-                *v *= max_abs;
-                if !v.is_finite() {
-                    return Err(SoError::NumericalInstability(
-                        "HDFE demeaned output overflowed finite precision".to_owned(),
-                    ));
-                }
-            }
-            let err_unscaled = err_s * max_abs;
-            let err_out = if err_unscaled.is_finite() {
-                err_unscaled
-            } else {
-                err_s
-            };
-            (e_s, iters, err_out)
+        // A checked dot product can fail before we get to rescale an extreme column.
+        let raw_norm_sq = if (1e-100..=1e100).contains(&max_abs) {
+            Some(self.weighted_dot(y_active, y_active)?)
         } else {
-            self.demean_single_active_core(y_active, raw_norm_sq, scratch)?
+            None
         };
+
+        let (e, iters, err) =
+            if let Some(norm_sq) = raw_norm_sq.filter(|v| (1e-200..=1e200).contains(v)) {
+                self.demean_single_active_core(y_active, norm_sq, scratch)?
+            } else {
+                let y_scaled: Vec<f64> = y_active.iter().map(|&v| v / max_abs).collect();
+                let scaled_norm_sq = self.weighted_dot(&y_scaled, &y_scaled)?;
+                let (mut e_s, iters, err_s) =
+                    self.demean_single_active_core(&y_scaled, scaled_norm_sq, scratch)?;
+                for v in &mut e_s {
+                    *v *= max_abs;
+                    if !v.is_finite() {
+                        return Err(SoError::NumericalInstability(
+                            "HDFE demeaned output overflowed finite precision".to_owned(),
+                        ));
+                    }
+                }
+                let err_unscaled = err_s * max_abs;
+                let err_out = if err_unscaled.is_finite() {
+                    err_unscaled
+                } else {
+                    err_s
+                };
+                (e_s, iters, err_out)
+            };
 
         let err_weighted = err * self.weight_scale_sqrt;
         let final_err = if err_weighted.is_finite() {
@@ -910,7 +914,7 @@ impl HdfeResult {
             return Ok((e, 1, last_err));
         }
 
-        let mut rho = self.compute_operator_residual(&e, scratch);
+        let mut rho = self.compute_operator_residual(&e, scratch)?;
         scratch.p.copy_from_slice(&scratch.r);
 
         for iter in 1..=self.max_iter {
@@ -925,8 +929,8 @@ impl HdfeResult {
                 *qi = pi - ti;
             }
 
-            let p_q = self.weighted_dot(&scratch.p, &scratch.q);
-            let p_norm_sq = self.weighted_dot(&scratch.p, &scratch.p);
+            let p_q = self.weighted_dot(&scratch.p, &scratch.q)?;
+            let p_norm_sq = self.weighted_dot(&scratch.p, &scratch.p)?;
             if !p_q.is_finite() || !p_norm_sq.is_finite() {
                 return Err(SoError::NumericalInstability(
                     "HDFE CG encountered non-finite inner product".to_owned(),
@@ -944,7 +948,7 @@ impl HdfeResult {
                 if last_err <= target {
                     return Ok((e, iter, last_err));
                 }
-                rho = self.compute_operator_residual(&e, scratch);
+                rho = self.compute_operator_residual(&e, scratch)?;
                 scratch.p.copy_from_slice(&scratch.r);
                 continue;
             }
@@ -962,7 +966,7 @@ impl HdfeResult {
                 *ri -= alpha * qi;
             }
 
-            let rho_new = self.weighted_dot(&scratch.r, &scratch.r);
+            let rho_new = self.weighted_dot(&scratch.r, &scratch.r)?;
             if !rho_new.is_finite() {
                 return Err(SoError::NumericalInstability(
                     "HDFE CG encountered non-finite residual norm".to_owned(),
@@ -978,7 +982,7 @@ impl HdfeResult {
                 }
                 if rho_new.sqrt() <= 0.1 * target {
                     // Refresh CG residual recurrence from true operator residual.
-                    rho = self.compute_operator_residual(&e, scratch);
+                    rho = self.compute_operator_residual(&e, scratch)?;
                     scratch.p.copy_from_slice(&scratch.r);
                     continue;
                 }
@@ -986,7 +990,7 @@ impl HdfeResult {
 
             let beta = if rho > 0.0 { rho_new / rho } else { 0.0 };
             if !beta.is_finite() {
-                rho = self.compute_operator_residual(&e, scratch);
+                rho = self.compute_operator_residual(&e, scratch)?;
                 scratch.p.copy_from_slice(&scratch.r);
                 continue;
             }
@@ -1103,7 +1107,7 @@ impl HdfeResult {
 mod tests {
     use super::*;
     use crate::decomp::ColPivQrSolver;
-    use faer::{Col, Mat};
+    use linearspan::{Col, Mat};
 
     /// Compute exact weighted projection residual y - D (D^T W D)^+ D^T W y via ColPivQr.
     fn exact_dummy_projection_residual(
@@ -1136,7 +1140,7 @@ mod tests {
 
         let qr = ColPivQrSolver::factor(d_weighted.as_ref(), Some(1e-12)).unwrap();
         let gamma = qr.solve_ls(y_weighted.as_ref()).unwrap();
-        let fitted = &d_mat * gamma.as_ref().as_mat();
+        let fitted = crate::reference::product(d_mat.as_ref(), gamma.as_mat());
         let resid: Vec<f64> = (0..n).map(|i| y[i] - fitted[(i, 0)]).collect();
         (resid, qr.rank())
     }
@@ -1313,7 +1317,7 @@ mod tests {
             assert_eq!(hdfe.absorbed_dof, exact_rank);
 
             let mut base_iters = None;
-            for &alpha in &[1e-15_f64, 1e-12, 1.0, 1e12, 1e-150, 1e150] {
+            for &alpha in &[1e-15_f64, 1e-12, 1.0, 1e12, 1e-150, 1e150, 1e-250, 1e250] {
                 let v_scaled: Vec<f64> = v_base.iter().map(|&x| alpha * x).collect();
                 let (dem, iters, max_res) = hdfe.demean_slices(&[&v_scaled]).unwrap();
                 assert!(max_res.is_finite());

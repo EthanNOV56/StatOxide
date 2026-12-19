@@ -2,7 +2,7 @@
 
 **Tier:** `domain` (Rank 1) &bull; **Wave:** Wave 2 &bull; **Status:** Shipped (`0.4.0`)
 
-`so-stats` is StatOxide's pure-Rust statistical testing, exploratory inference, nonparametric density estimation, deterministic resampling, online A/B experimentation, and distribution-free conformal prediction crate. It builds cleanly over StatOxide's Tier 1 kernel crates (`so-core`, `so-special`, `so-linalg`, `so-dist`, `so-optim`) with zero direct `libm` or `faer` dependencies and `#![forbid(unsafe_code)]`.
+`so-stats` is StatOxide's pure-Rust statistical testing, exploratory inference, nonparametric density estimation, deterministic resampling, online A/B experimentation, and distribution-free conformal prediction crate. It builds cleanly over StatOxide's Tier 1 kernel crates (`so-core`, `so-special`, `so-linalg`, `so-dist`, `so-optim`) with zero direct `libm` or `linearspan` dependencies and `#![forbid(unsafe_code)]`.
 
 ---
 
@@ -43,7 +43,7 @@
 
 - No parametric regression models (OLS/WLS/GLM/MixedLM/GAM belong in `so-reg`, an independent sibling crate).
 - No time-series/panel econometrics (`so-tsa`, `so-panel`), survival regression (`so-survival`), or causal DML (`so-causal`).
-- No direct `libm`, `faer`, `pyo3`, or `unsafe` code (`#![forbid(unsafe_code)]`).
+- No direct `libm`, `linearspan`, `pyo3`, or `unsafe` code (`#![forbid(unsafe_code)]`).
 
 ### Dependency Boundary
 

@@ -28,7 +28,7 @@ use so_linalg::{
 use so_special::{NeumaierSum, norm_isf};
 
 use crate::utils::{
-    CoefTableInput, HALF_LN_2PI, build_summary_table, exact_pow2_scale, factor_equilibrated_qr_mat,
+    CoefTableInput, HALF_LN_2PI, build_summary_table, factor_equilibrated_qr_mat,
     has_constant_column, mat_mul, mat_mul_t, mat_t_vec_mul, mat_vec_mul, quad_form,
     resolve_col_names, serde_mat, serde_opt_mat, std_errors_from_vcov, symmetrize, t_inference,
     validate_xy, wald_linear_test,
@@ -506,11 +506,11 @@ fn compute_vif(
     x: MatRef<'_, f64>,
     xtx_inv_full_rank: Option<MatRef<'_, f64>>,
     has_intercept: bool,
-) -> Vec<f64> {
+) -> SoResult<Vec<f64>> {
     let n = x.nrows();
     let p = x.ncols();
     if p <= 1 {
-        return vec![1.0; p];
+        return Ok(vec![1.0; p]);
     }
 
     // Single cache-friendly column-major pass for column means and centered sum-of-squares S_jj.
@@ -542,7 +542,7 @@ fn compute_vif(
                 vifs.push(finalize_vif_ratio(tss_j * xtx_inv[(j, j)]));
             }
         }
-        return vifs;
+        return Ok(vifs);
     }
 
     // Path 2: O(n p^2 + p^3) single scale-invariant Gram matrix + Cholesky inverse.
@@ -550,21 +550,21 @@ fn compute_vif(
         let nonconst: Vec<usize> = (0..p).filter(|&j| tss[j] > 1e-24).collect();
         let q = nonconst.len();
         if q <= 1 {
-            return vec![1.0; p];
+            return Ok(vec![1.0; p]);
         }
         let inv_sds: Vec<f64> = nonconst.iter().map(|&j| 1.0 / tss[j].sqrt()).collect();
         let z_std = Mat::from_fn(n, q, |i, c| {
             let j = nonconst[c];
             (x[(i, j)] - means[j]) * inv_sds[c]
         });
-        let r_xx = gram_xtx(z_std.as_ref());
+        let r_xx = gram_xtx(z_std.as_ref())?;
         if let Ok(chol) = CholeskySolver::factor(r_xx.as_ref()) {
-            let r_inv = chol.inverse();
+            let r_inv = chol.inverse()?;
             let mut vifs = vec![1.0; p];
             for (c, &j) in nonconst.iter().enumerate() {
                 vifs[j] = finalize_vif_ratio(r_inv[(c, c)]);
             }
-            return vifs;
+            return Ok(vifs);
         }
     } else {
         let mut col_norms = vec![0.0_f64; p];
@@ -584,9 +584,9 @@ fn compute_vif(
         }
         if all_nonzero {
             let x_norm = Mat::from_fn(n, p, |i, j| x[(i, j)] / col_norms[j]);
-            let g_norm = gram_xtx(x_norm.as_ref());
+            let g_norm = gram_xtx(x_norm.as_ref())?;
             if let Ok(chol) = CholeskySolver::factor(g_norm.as_ref()) {
-                let g_inv = chol.inverse();
+                let g_inv = chol.inverse()?;
                 let mut vifs = Vec::with_capacity(p);
                 for (j, (&tss_j, &norm_j)) in tss.iter().zip(col_norms.iter()).enumerate() {
                     if tss_j <= 1e-24 {
@@ -596,13 +596,13 @@ fn compute_vif(
                         vifs.push(finalize_vif_ratio(ratio));
                     }
                 }
-                return vifs;
+                return Ok(vifs);
             }
         }
     }
 
     // Path 3: Rank-deficient / collinear fallback.
-    compute_vif_collinear_qr(x, &tss)
+    Ok(compute_vif_collinear_qr(x, &tss))
 }
 
 /// Condition-guarded, diagonally equilibrated Cholesky factor of a symmetric positive
@@ -682,7 +682,7 @@ impl EquilibratedChol {
             return None;
         }
 
-        let g_eq_inv = chol.inverse();
+        let g_eq_inv = chol.inverse().ok()?;
         let mut g_eq_inv_inf_norm = 0.0_f64;
         for i in 0..p {
             let mut row_sum = 0.0_f64;
@@ -882,7 +882,7 @@ pub(crate) fn try_equilibrated_cholesky_ls(
         return None;
     }
 
-    let gram = gram_xtx(a);
+    let gram = gram_xtx(a).ok()?;
     let eq_chol = EquilibratedChol::try_factor(gram.as_ref())?;
     let atb = mat_t_vec_mul(a, b);
     let mut coefficients = eq_chol.solve(&atb)?;
@@ -1263,7 +1263,7 @@ fn assemble_linear_fit(comp: LinearFitComponents<'_>) -> SoResult<LinearFit> {
                         }
                     }
                     symmetrize(&mut xtx_pinv);
-                    let hat_diag = qr.hat_diag();
+                    let hat_diag = qr.hat_diag()?;
                     (rank, coefficients, xtx_pinv, hat_diag, use_shift)
                 };
 
@@ -1457,7 +1457,7 @@ fn assemble_linear_fit(comp: LinearFitComponents<'_>) -> SoResult<LinearFit> {
     }
 
     let xtx_inv_opt = (comp.is_unweighted && rank == p).then_some(xtx_pinv.as_ref());
-    let vif = compute_vif(comp.x_orig, xtx_inv_opt, has_intercept);
+    let vif = compute_vif(comp.x_orig, xtx_inv_opt, has_intercept)?;
 
     let rss_per_n = (rss / nf).max(1e-300);
     let log_likelihood =
@@ -1966,7 +1966,7 @@ fn compute_ols_loo_jackknife_deltas(
     if m <= p {
         return None;
     }
-    let hat = factor.qr.hat_diag();
+    let hat = factor.qr.hat_diag().ok()?;
     let eye = Mat::from_fn(p, p, |r, c| if r == c { 1.0 } else { 0.0 });
     let mut proj = Mat::<f64>::zeros(m, p);
     factor
@@ -2709,7 +2709,7 @@ pub(crate) fn solve_ols_local_parts(
                 h_diag_entries.push((k, h_kk));
             }
         }
-        let hat_diag = has_clusters.then(|| qr.hat_diag());
+        let hat_diag = has_clusters.then(|| qr.hat_diag()).transpose()?;
         (
             coefficients,
             proj,
@@ -3851,7 +3851,7 @@ impl RestrictedLsModel {
                     "RestrictedLsModel::fit: constraint row {k} is identically zero"
                 )));
             }
-            let rs = exact_pow2_scale(row_max);
+            let rs = so_linalg::exact_pow2_scale(row_max);
             r_row_scales.push(rs);
             for j in 0..p {
                 r_eq[(k, j)] = (r_mat[(k, j)] / x_scales[j]) / rs;
@@ -4445,7 +4445,13 @@ fn solve_rolling_qr_block(
     }
 
     let rel_tol = (n_obs_window.max(p) as f64) * f64::EPSILON;
-    let qr = ColPivQrSolver::factor(a_eq_buf.as_ref().subrows(0, m_rows), Some(rel_tol))?;
+    let qr = ColPivQrSolver::factor(
+        a_eq_buf
+            .as_ref()
+            .subrows(0, m_rows)
+            .map_err(so_linalg::map_error)?,
+        Some(rel_tol),
+    )?;
     let rank = qr.rank();
     if rank == 0 {
         return Ok(None);
@@ -4917,7 +4923,9 @@ fn solve_direct_single_window(
         if all_valid {
             (
                 window,
-                x_work.subrows(start, window),
+                x_work
+                    .subrows(start, window)
+                    .map_err(so_linalg::map_error)?,
                 &y_work[start..(start + window)],
                 w_work.map(|w| &w[start..(start + window)]),
             )
@@ -4941,7 +4949,11 @@ fn solve_direct_single_window(
             }
             (
                 m,
-                scratch.x_raw.as_ref().subrows(0, m),
+                scratch
+                    .x_raw
+                    .as_ref()
+                    .subrows(0, m)
+                    .map_err(so_linalg::map_error)?,
                 &scratch.y_raw,
                 w_work.is_some().then_some(scratch.w_act.as_slice()),
             )
@@ -4993,7 +5005,11 @@ fn solve_direct_single_window(
             }
             scratch.y_eff.push(sw * shift_y(y_raw_slice[i]));
         }
-        scratch.x_eff.as_ref().subrows(0, m_eff)
+        scratch
+            .x_eff
+            .as_ref()
+            .subrows(0, m_eff)
+            .map_err(so_linalg::map_error)?
     } else {
         for &yi in y_raw_slice {
             scratch.y_eff.push(shift_y(yi));

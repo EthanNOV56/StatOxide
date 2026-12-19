@@ -14,12 +14,14 @@ keywords = ["linear-algebra", "matrix", "qr", "sparse", "hdfe"]
 
 [features]
 default = ["rayon"]
-rayon = ["faer/rayon", "dep:rayon"]
+rayon = ["linearspan/rayon"]
 
 [dependencies]
-faer.workspace = true
-rayon = { workspace = true, optional = true }
+linearspan.workspace = true
 so-core.workspace = true
+
+[dev-dependencies]
+rayon.workspace = true
 
 [lints]
 workspace = true

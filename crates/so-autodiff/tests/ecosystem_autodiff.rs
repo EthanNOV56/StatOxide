@@ -175,7 +175,7 @@ fn cholesky_logdet_and_quad_graph_matches_analytic_inverse() {
     let a_mat = mat_from_row_major(&[4.0, 0.8, -0.4, 0.8, 3.0, 0.5, -0.4, 0.5, 2.5], 3, 3)
         .expect("SPD mat");
     let chol = CholeskySolver::factor(a_mat.as_ref()).expect("Cholesky");
-    let a_inv = chol.inverse();
+    let a_inv = chol.inverse().expect("invertible test matrix");
 
     let mut q_exact = 0.0;
     let mut a_inv_d = [0.0; 3];

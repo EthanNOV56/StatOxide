@@ -293,7 +293,7 @@ impl LeastSquaresObjective for PyLsJacObj<'_, '_> {
         let mat_ref = mat_holder
             .as_mat_ref()
             .map_err(|e| store_py_err(&self.err, e, "jacobian"))?;
-        Ok(mat_ref.to_owned())
+        Ok(mat_ref.to_owned_mat())
     }
 }
 

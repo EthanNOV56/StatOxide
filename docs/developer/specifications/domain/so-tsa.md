@@ -24,7 +24,7 @@
 ### Explicit Non-Goals & Tier Boundaries
 
 - **No panel HDFE / IV / causal quasi-experiments:** Panel econometrics belong in sibling crate `so-panel`; `so-tsa` has **zero dependency on `so-panel`**.
-- **Strict workspace dependency boundary:** Depends strictly on `so-core`, `so-special`, `so-linalg`, `so-dist`, `so-optim`, `so-infer`, `so-reg`, `rayon`, and `serde`. Zero direct `faer`, zero direct `libm`, zero `pyo3`, and `#![forbid(unsafe_code)]`.
+- **Strict workspace dependency boundary:** Depends strictly on `so-core`, `so-special`, `so-linalg`, `so-dist`, `so-optim`, `so-infer`, `so-reg`, `rayon`, and `serde`. Zero direct `linearspan`, zero direct `libm`, zero `pyo3`, and `#![forbid(unsafe_code)]`.
 
 ---
 

@@ -18,10 +18,9 @@ use so_special::{expit, gauss_hermite_nodes_weights, lgamma, logsumexp, softplus
 
 use crate::glm::{GlmConfig, GlmFamily, GlmModel};
 use crate::utils::{
-    CoefTableInput, build_summary_table, exact_pow2_scale, factor_equilibrated_qr_mat,
-    invert_symmetric_matrix, mat_mul, mat_mul_t, mat_t_mul, mat_t_vec_mul, mat_vec_mul,
-    normal_inference, resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize, t_inference,
-    validate_xy,
+    CoefTableInput, build_summary_table, factor_equilibrated_qr_mat, invert_symmetric_matrix,
+    mat_mul, mat_mul_t, mat_t_mul, mat_t_vec_mul, mat_vec_mul, normal_inference, resolve_col_names,
+    serde_mat, std_errors_from_vcov, symmetrize, t_inference, validate_xy,
 };
 
 // ============================================================================
@@ -407,7 +406,7 @@ impl LmmProfileContext<'_> {
         };
 
         let xt_vinv_x_inv = if compute_blups || (compute_grad && self.reml) {
-            let mut inv = chol_x.inverse();
+            let mut inv = chol_x.inverse()?;
             symmetrize(&mut inv);
             inv
         } else {
@@ -428,7 +427,7 @@ impl LmmProfileContext<'_> {
                 let a_lam = &group_a_lams[g_idx];
                 let (ref d_res_g, ref u_hat) = grad_group_res_u[g_idx];
 
-                let m_inv = chol_m.inverse();
+                let m_inv = chol_m.inverse()?;
                 let t1 = mat_mul(a_lam.as_ref(), m_inv.as_ref());
                 for j in 0..q {
                     for i in 0..q {
@@ -804,7 +803,7 @@ impl LmmModel {
             if max_abs == 0.0 || !max_abs.is_finite() {
                 z_zero[k] = true;
             } else {
-                z_scales[k] = exact_pow2_scale(max_abs);
+                z_scales[k] = so_linalg::exact_pow2_scale(max_abs);
             }
         }
         let z_eq = Mat::from_fn(n, q, |i, k| {
@@ -822,7 +821,7 @@ impl LmmModel {
             let zg = Mat::from_fn(ng, q, |r, c| z_eq[(rows[r], c)]);
             let xg = Mat::from_fn(ng, p, |r, c| x_eq[(rows[r], c)]);
             let yg: Vec<f64> = rows.iter().map(|&idx| y[idx]).collect();
-            let ztz = gram_xtx(zg.as_ref());
+            let ztz = gram_xtx(zg.as_ref())?;
             let ztx = mat_t_mul(zg.as_ref(), xg.as_ref());
             let zty = mat_t_vec_mul(zg.as_ref(), &yg);
             group_ids.push(gid);
@@ -834,7 +833,7 @@ impl LmmModel {
             });
         }
 
-        let xtx = gram_xtx(x_eq.as_ref());
+        let xtx = gram_xtx(x_eq.as_ref())?;
         let xty = mat_t_vec_mul(x_eq.as_ref(), y);
         let ctx = LmmProfileContext {
             x: x_eq.as_ref(),
@@ -908,7 +907,23 @@ impl LmmModel {
             if f_zero <= f_brent {
                 (vec![0.0], true)
             } else {
-                (vec![t_brent.max(0.0)], true)
+                // Objective values can round to the same f64 on either side
+                // of the optimum. Refine a locally bracketed minimum using
+                // the analytic profile score, preserving the selected basin.
+                let score = |t| -> SoResult<f64> {
+                    let (_, gradient) = ctx.evaluate_core(&[t], false, true)?;
+                    gradient.and_then(|g| g.first().copied()).ok_or_else(|| {
+                        SoError::NumericalInstability("LMM: missing profile score".to_owned())
+                    })
+                };
+                let left = (t_brent * (1.0 - 1e-5)).max(lo);
+                let right = (t_brent * (1.0 + 1e-5)).min(hi);
+                let theta = if left < right && score(left)? < 0.0 && score(right)? > 0.0 {
+                    so_optim::brent_root_try(score, left, right, 1e-12, 64)?
+                } else {
+                    t_brent
+                };
+                (vec![theta], true)
             }
         } else {
             let n_theta = q * (q + 1) / 2;

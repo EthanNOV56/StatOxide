@@ -23,7 +23,7 @@
 
 - **No time-series forecasting / state-space / GARCH:** ARIMA, SARIMAX, VAR/SVAR/VECM, Kalman/ETS, and GARCH belong in `so-tsa` (Wave 3A independent sibling); `so-panel` and `so-tsa` are strictly independent siblings enforced by `tools/policy.toml`.
 - **No ML-based causal learners (DML, Causal Forest, Meta-Learners):** Nuisance learners and orthogonal ML causal estimators belong in `so-learners` and `so-causal` (Wave 4).
-- **Strict tier & dependency isolation:** Depends exclusively on `so-core`, `so-linalg`, `so-dist`, `so-optim`, `so-formula`, `so-reg`, `rayon`, and `serde`. Zero direct `faer`, zero direct `libm`, zero `pyo3`, and `#![forbid(unsafe_code)]`.
+- **Strict tier & dependency isolation:** Depends exclusively on `so-core`, `so-linalg`, `so-dist`, `so-optim`, `so-formula`, `so-reg`, `rayon`, and `serde`. Zero direct `linearspan`, zero direct `libm`, zero `pyo3`, and `#![forbid(unsafe_code)]`.
 
 ---
 

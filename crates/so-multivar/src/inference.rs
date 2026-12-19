@@ -1632,7 +1632,7 @@ impl GaussianMixture {
         validate_positive("GmmConfig::reg_covar", config.reg_covar)?;
 
         let streams = SoRng::seed(config.seed).split_streams(config.n_init);
-        let x_owned = x.to_owned();
+        let x_owned = x.to_owned_mat();
         let runs: Vec<SoResult<GmmRunResult>> = streams
             .into_par_iter()
             .map(|rng| run_single_gmm_em(x_owned.as_ref(), n_components, cov_type, config, rng))
@@ -1973,7 +1973,7 @@ pub fn ledoit_wolf_cov(x: MatRef<'_, f64>) -> SoResult<ShrinkageCovResult> {
         });
     };
 
-    let mut s_tilde = gram_xtx(x_c.as_ref());
+    let mut s_tilde = gram_xtx(x_c.as_ref())?;
     let mut tr_s = 0.0_f64;
     for j in 0..p {
         for i in 0..p {
@@ -2023,7 +2023,9 @@ pub fn ledoit_wolf_cov(x: MatRef<'_, f64>) -> SoResult<ShrinkageCovResult> {
     });
     symmetrize(&mut covariance);
     let target_scale = unscale_cov_entry(mu_tilde, scale, px);
-    if !target_scale.is_finite() || !covariance.as_ref().is_all_finite() {
+    if !target_scale.is_finite()
+        || so_linalg::validate_finite_mat("covariance", covariance.as_ref()).is_err()
+    {
         return Err(SoError::NumericalInstability(
             "ledoit_wolf_cov: covariance overflows f64 range".to_owned(),
         ));
@@ -2122,7 +2124,7 @@ pub fn ledoit_wolf_cov_low_rank(x: MatRef<'_, f64>) -> SoResult<LowRankLedoitWol
     };
 
     // Dual T x T Gram matrix K = X_c_tilde * X_c_tilde^T (O(T^2 N) flops, O(T^2) memory).
-    let k_mat = gram_xtx(factor.as_ref().transpose());
+    let k_mat = gram_xtx(factor.as_ref().transpose())?;
     let mut tr_k = 0.0_f64;
     let mut sum_norm4 = 0.0_f64;
     let mut k_frob_sq = 0.0_f64;
@@ -2145,7 +2147,7 @@ pub fn ledoit_wolf_cov_low_rank(x: MatRef<'_, f64>) -> SoResult<LowRankLedoitWol
 
     // Near-isotropic small-N cancellation guard (only when N < T, so N x N < T x T).
     if n_vars < t_obs && delta2 <= 1e-12 * mu_tilde * mu_tilde {
-        let s_tilde = gram_xtx(factor.as_ref());
+        let s_tilde = gram_xtx(factor.as_ref())?;
         let mut d_aniso = 0.0_f64;
         for j in 0..n_vars {
             let dj = s_tilde[(j, j)] / tf - mu_tilde;
@@ -2186,7 +2188,7 @@ pub fn ledoit_wolf_cov_low_rank(x: MatRef<'_, f64>) -> SoResult<LowRankLedoitWol
             factor[(i, j)] *= f_scale;
         }
     }
-    if !factor.as_ref().is_all_finite() {
+    if so_linalg::validate_finite_mat("factor", factor.as_ref()).is_err() {
         return Err(SoError::NumericalInstability(
             "ledoit_wolf_cov_low_rank: scaled factor overflows f64 range".to_owned(),
         ));
@@ -2524,7 +2526,9 @@ pub fn ledoit_wolf_cov_pairwise_nan(
     });
     symmetrize(&mut covariance);
     let target_scale = unscale_cov_entry(mu_tilde, scale, px);
-    if !target_scale.is_finite() || !covariance.as_ref().is_all_finite() {
+    if !target_scale.is_finite()
+        || so_linalg::validate_finite_mat("covariance", covariance.as_ref()).is_err()
+    {
         return Err(SoError::NumericalInstability(
             "ledoit_wolf_cov_pairwise_nan: covariance overflows f64 range".to_owned(),
         ));
@@ -2700,7 +2704,7 @@ pub fn ewma_cov(x: MatRef<'_, f64>, half_life: f64, diag_shrinkage: f64) -> SoRe
         }
     }
 
-    let mut cov = gram_xtx(whitened.as_ref());
+    let mut cov = gram_xtx(whitened.as_ref())?;
     let off_factor = 1.0 - diag_shrinkage;
     for j in 0..n_vars {
         for i in 0..n_vars {
@@ -2709,7 +2713,7 @@ pub fn ewma_cov(x: MatRef<'_, f64>, half_life: f64, diag_shrinkage: f64) -> SoRe
         }
     }
     symmetrize(&mut cov);
-    if !cov.as_ref().is_all_finite() {
+    if so_linalg::validate_finite_mat("cov", cov.as_ref()).is_err() {
         return Err(SoError::NumericalInstability(
             "ewma_cov: covariance overflows f64 range".to_owned(),
         ));
@@ -2751,7 +2755,7 @@ pub fn oas_cov(x: MatRef<'_, f64>) -> SoResult<ShrinkageCovResult> {
         });
     };
 
-    let mut s_tilde = gram_xtx(x_c.as_ref());
+    let mut s_tilde = gram_xtx(x_c.as_ref())?;
     let mut tr_s = 0.0_f64;
     for j in 0..p {
         for i in 0..p {
@@ -2791,7 +2795,9 @@ pub fn oas_cov(x: MatRef<'_, f64>) -> SoResult<ShrinkageCovResult> {
     });
     symmetrize(&mut covariance);
     let target_scale = unscale_cov_entry(mu_tilde, scale, px);
-    if !target_scale.is_finite() || !covariance.as_ref().is_all_finite() {
+    if !target_scale.is_finite()
+        || so_linalg::validate_finite_mat("covariance", covariance.as_ref()).is_err()
+    {
         return Err(SoError::NumericalInstability(
             "oas_cov: covariance overflows f64 range".to_owned(),
         ));
@@ -2870,7 +2876,7 @@ pub fn graphical_lasso(
     }
 
     if p == 1 {
-        let w = sample_cov.to_owned();
+        let w = sample_cov.to_owned_mat();
         let mut prec = Mat::<f64>::zeros(1, 1);
         prec[(0, 0)] = 1.0 / sample_cov[(0, 0)];
         return Ok(GraphicalLassoResult {
@@ -2892,11 +2898,11 @@ pub fn graphical_lasso(
 
     if alpha == 0.0 {
         let chol = CholeskySolver::factor(s_tilde.as_ref())?;
-        let prec_tilde = chol.inverse();
+        let prec_tilde = chol.inverse()?;
         let mut prec = Mat::from_fn(p, p, |i, j| prec_tilde[(i, j)] / scale);
         symmetrize(&mut prec);
         return Ok(GraphicalLassoResult {
-            covariance: sample_cov.to_owned(),
+            covariance: sample_cov.to_owned_mat(),
             precision: prec,
             alpha: 0.0,
             dual_gap: 0.0,

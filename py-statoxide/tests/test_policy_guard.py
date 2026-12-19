@@ -77,7 +77,7 @@ def test_repo_policy_config_uses_three_tier_architecture() -> None:
     # Heavy dependencies remain strictly isolated to their designated owner crates.
     required_heavy_deps = {
         "libm": ["so-special"],
-        "faer": ["so-linalg"],
+        "linearspan": ["so-linalg"],
         "pyo3": ["so-py"],
         "numpy": ["so-py"],
     }
@@ -109,6 +109,17 @@ def test_repo_policy_config_uses_three_tier_architecture() -> None:
     } <= set(cfg["strict_lint_ratchet"]["required_lints"])
 
 
+def test_linear_algebra_backend_is_isolated() -> None:
+    cfg = cp.load_config(REPO_ROOT / "tools" / "policy.toml")
+    deps = ["linearspan", "linearspan-core", "linearspan-blas", "linearspan-dense", "linearspan-sparse"]
+    assert cp.validate_arch_graph({"so-linalg": deps}, cfg) == []
+    for dep in deps:
+        findings = cp.validate_arch_graph({"so-reg": [dep]}, cfg)
+        assert any(f"heavy dependency `{dep}` leaked into `so-reg`" in f for f in findings)
+    findings = cp.validate_arch_graph({"so-linalg": ["faer"]}, cfg)
+    assert any("heavy dependency `faer` leaked into `so-linalg`" in f for f in findings)
+
+
 def test_arch_detects_same_tier_cycles_upward_edges_and_heavy_dep_leaks() -> None:
     cfg = {
         "architecture": {
@@ -122,7 +133,7 @@ def test_arch_detects_same_tier_cycles_upward_edges_and_heavy_dep_leaks() -> Non
             "zero_workspace_deps": ["so-core"],
             "no_build_rs": ["so-core"],
             "heavy_deps": {
-                "faer": ["so-linalg"],
+                "linearspan": ["so-linalg"],
                 "pyo3": ["so-py"],
             },
             "independent_siblings": [["statoxide", "so-py"]],
@@ -140,7 +151,7 @@ def test_arch_detects_same_tier_cycles_upward_edges_and_heavy_dep_leaks() -> Non
 
     bad_deps = {
         "so-core": ["so-alpha"],
-        "so-alpha": ["so-beta", "faer"],
+        "so-alpha": ["so-beta", "linearspan"],
         "so-beta": ["so-alpha"],
         "statoxide": ["so-py"],
         "so-py": ["so-core"],
@@ -150,7 +161,7 @@ def test_arch_detects_same_tier_cycles_upward_edges_and_heavy_dep_leaks() -> Non
     assert "zero-workspace-deps violation" in joined
     assert "upward tier edge: `so-core` (kernel) -> `so-alpha` (domain)" in joined
     assert "must not have a build.rs" in joined
-    assert "heavy dependency `faer` leaked into `so-alpha`" in joined
+    assert "heavy dependency `linearspan` leaked into `so-alpha`" in joined
     assert "dependency cycle detected: so-alpha -> so-beta -> so-alpha" in joined
     assert "independent sibling edge: `statoxide` -> `so-py`" in joined
 

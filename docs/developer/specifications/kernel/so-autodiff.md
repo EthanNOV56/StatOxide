@@ -33,7 +33,7 @@
 - No dynamic Wengert tracing tape with per-step heap allocation (all MCMC/optimizer loops execute against a compiled static graph and pre-allocated workspace).
 - No general-purpose tensor autodiff engine or deep-learning operator zoo (StatOxide focuses on scalar/vector/covariance statistical models and PPL log-posteriors).
 - No optimization routines (`so-optim`), probability distributions (`so-dist`), or MCMC samplers (`so-bayes`).
-- No direct `faer` or `libm` dependencies (all special functions flow through `so-special`, all matrix types through `so-linalg`).
+- No direct `linearspan` or `libm` dependencies (all special functions flow through `so-special`, all matrix types through `so-linalg`).
 - No `unsafe` code anywhere in the crate (`#![forbid(unsafe_code)]`).
 
 ### Dependency Boundary

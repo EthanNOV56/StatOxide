@@ -14,8 +14,8 @@ use so_linalg::{
 
 use crate::linear::LinearFit;
 use crate::utils::{
-    exact_pow2_scale, factor_equilibrated_qr_mat, has_constant_column, mat_mul, mat_mul_t,
-    mat_vec_mul, normal_inference, serde_mat, std_errors_from_vcov, symmetrize, validate_xy,
+    factor_equilibrated_qr_mat, has_constant_column, mat_mul, mat_mul_t, mat_vec_mul,
+    normal_inference, serde_mat, std_errors_from_vcov, symmetrize, validate_xy,
 };
 
 /// Dual Lagrange-Multiplier ($\chi^2$) and finite-sample $F$ diagnostic test output
@@ -60,7 +60,7 @@ fn auxiliary_lm_f_test(
     // Power-of-two scale target so RSS/TSS are immune to overflow/underflow at extreme scales.
     let max_t = target.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
     let t_scale = if max_t > 0.0 && max_t.is_finite() {
-        exact_pow2_scale(max_t)
+        so_linalg::exact_pow2_scale(max_t)
     } else {
         1.0
     };
@@ -179,7 +179,7 @@ pub fn white_test(x: MatRef<'_, f64>, resid: &[f64]) -> SoResult<LmFTestResult> 
         if max_r == 0.0 || !max_r.is_finite() {
             continue;
         }
-        let s = exact_pow2_scale(max_r);
+        let s = so_linalg::exact_pow2_scale(max_r);
         let ss: f64 = parts.residuals.iter().map(|&r| (r / s).powi(2)).sum();
         let sd = s * (ss / nf).sqrt();
         if sd > 0.0 && sd.is_finite() {
@@ -382,7 +382,7 @@ pub fn breusch_godfrey_test(
 
     let max_e = resid.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
     let e_scale = if max_e > 0.0 && max_e.is_finite() {
-        exact_pow2_scale(max_e)
+        so_linalg::exact_pow2_scale(max_e)
     } else {
         1.0
     };
@@ -481,7 +481,7 @@ pub fn ramsey_reset_test(
     let rank0 = qr0.rank();
     let max_y = y.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
     let y_scale = if max_y > 0.0 && max_y.is_finite() {
-        exact_pow2_scale(max_y)
+        so_linalg::exact_pow2_scale(max_y)
     } else {
         1.0
     };
@@ -502,7 +502,7 @@ pub fn ramsey_reset_test(
         .iter()
         .fold(0.0_f64, |acc, &r| acc.max(r.abs()));
     let sd_yhat = if max_r > 0.0 && max_r.is_finite() {
-        let s = exact_pow2_scale(max_r);
+        let s = so_linalg::exact_pow2_scale(max_r);
         let ss: f64 = yhat_parts.residuals.iter().map(|&r| (r / s).powi(2)).sum();
         s * (ss / (n as f64)).sqrt()
     } else {

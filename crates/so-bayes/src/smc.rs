@@ -14,7 +14,7 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, SoRng, validate_positive};
-use so_linalg::{CholeskySolver, Mat, SymEigSolver};
+use so_linalg::Mat;
 use so_special::logsumexp;
 
 use crate::mcmc::{InferenceData, SampleStats};
@@ -339,7 +339,7 @@ fn weighted_covariance_and_chol(
     particles: &[Vec<f64>],
     weights: &[f64],
     dim: usize,
-) -> (Mat<f64>, Mat<f64>) {
+) -> SoResult<(Mat<f64>, Mat<f64>)> {
     let mut mean = vec![0.0_f64; dim];
     let mut sum_w2 = 0.0_f64;
     for (p, &w) in particles.iter().zip(weights.iter()) {
@@ -368,9 +368,16 @@ fn weighted_covariance_and_chol(
     }
 
     let trace_avg = (0..dim).map(|i| cov[(i, i)].max(0.0)).sum::<f64>() / (dim as f64);
-    if !trace_avg.is_finite() || trace_avg <= 0.0 {
+    so_linalg::validate_finite_mat("weighted SMC covariance", cov.as_ref())?;
+    if !trace_avg.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "SMC proposal variance overflow".to_owned(),
+        ));
+    }
+    // A collapsed particle cloud has no empirical scale for the next move.
+    if trace_avg <= 0.0 {
         let eye = Mat::<f64>::identity(dim, dim);
-        return (eye.clone(), eye);
+        return Ok((eye.clone(), eye));
     }
     let min_var = 1e-12 * trace_avg;
     for i in 0..dim {
@@ -378,38 +385,7 @@ fn weighted_covariance_and_chol(
         cov[(i, i)] = vi + 1e-6 * vi;
     }
 
-    // Power-of-two diagonal equilibration so Cholesky never underflows at sub-1e-16 variances.
-    let scales: Vec<f64> = (0..dim)
-        .map(|i| {
-            let sd = cov[(i, i)].sqrt();
-            let exp = (sd.log2().round() as i32).clamp(-1022, 1023);
-            2.0_f64.powi(-exp)
-        })
-        .collect();
-    let c = Mat::from_fn(dim, dim, |i, j| scales[i] * cov[(i, j)] * scales[j]);
-    let c_spd = if CholeskySolver::factor(c.as_ref()).is_ok() {
-        c
-    } else if let Ok(evd) = SymEigSolver::factor(c.as_ref()) {
-        evd.nearest_psd(1e-12)
-    } else {
-        Mat::<f64>::identity(dim, dim)
-    };
-
-    if let Ok(ch) = CholeskySolver::factor(c_spd.as_ref()) {
-        let lc = ch.lower_factor();
-        let spd_cov = Mat::from_fn(dim, dim, |i, j| c_spd[(i, j)] / (scales[i] * scales[j]));
-        let l_mat = Mat::from_fn(
-            dim,
-            dim,
-            |i, j| {
-                if j <= i { lc[(i, j)] / scales[i] } else { 0.0 }
-            },
-        );
-        (spd_cov, l_mat)
-    } else {
-        let eye = Mat::<f64>::identity(dim, dim);
-        (eye.clone(), eye)
-    }
+    crate::mcmc::proposal_factor(cov, min_var)
 }
 
 struct SmcChainOutput {
@@ -483,7 +459,7 @@ fn run_smc_chain<T: SmcTarget + ?Sized>(
         let weights: Vec<f64> = scaled.iter().map(|&s| (s - lse).exp()).collect();
 
         // Weighted proposal covariance computed before resampling.
-        let (cov_w, chol_l) = weighted_covariance_and_chol(&particles, &weights, dim);
+        let (cov_w, chol_l) = weighted_covariance_and_chol(&particles, &weights, dim)?;
 
         // Systematic resampling of ancestor particles.
         let u0 = rng.next_f64();

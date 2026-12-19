@@ -324,11 +324,11 @@ impl PlsRegression {
 
         // Rotations: R_x = W (P^T W)^+, R_y = C (Q^T C)^+ (matching sklearn `pinv2`).
         let ptw = mat_t_mul(x_loadings.as_ref(), x_weights.as_ref());
-        let ptw_pinv = SvdSolver::factor_thin(ptw.as_ref())?.pinv(None);
+        let ptw_pinv = SvdSolver::factor_thin(ptw.as_ref())?.pinv(None)?;
         let x_rotations = mat_mul(x_weights.as_ref(), ptw_pinv.as_ref());
 
         let qtc = mat_t_mul(y_loadings.as_ref(), y_weights.as_ref());
-        let qtc_pinv = SvdSolver::factor_thin(qtc.as_ref())?.pinv(None);
+        let qtc_pinv = SvdSolver::factor_thin(qtc.as_ref())?.pinv(None)?;
         let y_rotations = mat_mul(y_weights.as_ref(), qtc_pinv.as_ref());
 
         // Standardized coefficients B_scaled = R_x Q^T (p x q) and original-scale B, intercept.

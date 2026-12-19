@@ -81,7 +81,7 @@ For each step $t = 0, \dots, T-1$, let $O_t = \{i : y_{t, i} \text{ is not NaN}\
 | `hp_filter` (`solve_banded_spd`) | $O(n)$ | $O(n)$ | Sequential |
 | `kalman_filter` / `kalman_smoother` | $O(T (m^3 + m^2 p + p^3))$ | $O(T (m^2 + p^2))$ | Sequential |
 | Harvey–Gardner ARMA evaluation | $O(T r^2 + r^3)$ | $O(T + r^2)$ | Sequential |
-| `VarModel` / `johansen_test` | $O(T (K p)^2 + (K p)^3)$ | $O(T K p + (K p)^2)$ | `faer` BLAS-3 internals |
+| `VarModel` / `johansen_test` | $O(T (K p)^2 + (K p)^3)$ | $O(T K p + (K p)^2)$ | LinearSpan via `so-linalg` |
 | `VarFit::oirf` bootstrap ($B$ draws) | $O(B (T K^2 p^2 + H K^3))$ | $O(B H K^2)$ | Rayon `par_iter` (`SoRng::split_streams`) |
 | `GarchModel::fit` + QML sandwich | $O(I_{\text{opt}} \cdot T K_{\text{lag}} + K^2 T)$ | $O(T K)$ | Sequential (parallel Simulation/Bootstrap forecast) |
 | `spa_test` / `model_confidence_set` | $O(B T M + M^2 B)$ | $O(B M + T M)$ | Rayon `par_iter` (`SoRng::split_streams`) |

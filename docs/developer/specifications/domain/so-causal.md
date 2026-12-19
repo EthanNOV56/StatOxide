@@ -31,7 +31,7 @@
 ### Explicit Non-Goals & Tier Boundaries
 
 - **Pluggable pure-Rust / external nuisance learners:** `so-causal` consumes learners strictly through the object-safe `so_learners::{RegressorFactory, ClassifierFactory}` traits (see [so-learners.md](so-learners.md)), enabling seamless Python callback bridging in `so-py` without coupling `so-causal` to PyO3.
-- **No direct heavy dependencies:** Depends strictly on `so-core`, `so-linalg`, `so-dist`, `so-reg`, `so-learners`, `rayon`, `serde`, and `indexmap`. Zero direct `faer`, zero direct `libm`, zero `pyo3`, zero C/C++ FFI, and `#![forbid(unsafe_code)]`.
+- **No direct heavy dependencies:** Depends strictly on `so-core`, `so-linalg`, `so-dist`, `so-reg`, `so-learners`, `rayon`, `serde`, and `indexmap`. Zero direct `linearspan`, zero direct `libm`, zero `pyo3`, zero C/C++ FFI, and `#![forbid(unsafe_code)]`.
 - **Independent domain sibling:** Mutually independent of sibling domain crates `so-survival` and `so-multivar` (enforced by `tools/policy.toml`).
 
 ---

@@ -1056,7 +1056,7 @@ pub fn cov_matrix(data: MatRef<'_, f64>, ddof: usize) -> SoResult<Mat<f64>> {
         }
     }
 
-    let mut gram = gram_xtx(centered.as_ref());
+    let mut gram = gram_xtx(centered.as_ref())?;
     let inv_denom = 1.0 / ((n - ddof) as f64);
     for j in 0..p {
         for i in 0..p {
@@ -1131,7 +1131,7 @@ pub fn corr_matrix(data: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
         }
     }
 
-    let mut corr = gram_xtx(z.as_ref());
+    let mut corr = gram_xtx(z.as_ref())?;
     for j in 0..p {
         corr[(j, j)] = 1.0;
         for i in (j + 1)..p {

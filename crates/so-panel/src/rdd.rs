@@ -874,7 +874,7 @@ fn estimate_side_sigma2(
     }
     let qr = ColPivQrSolver::factor(xw.as_ref(), None)?;
     let beta = col_to_vec(qr.solve_ls(col_ref_from_slice(&yw))?.as_ref());
-    let hat = qr.hat_diag();
+    let hat = qr.hat_diag()?;
     let mut out = vec![0.0_f64; m];
     for (r, &idx) in active.iter().enumerate() {
         let u = x_sorted_by_abs[idx] / bandwidth;

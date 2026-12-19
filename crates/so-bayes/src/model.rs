@@ -1238,7 +1238,7 @@ impl CompiledObsTerm {
                 for p in &mut ps {
                     *p /= sum_p;
                 }
-                let sample = Multinomial::new(n_tot, ps)?.sample(rng);
+                let sample = Multinomial::new(n_tot, ps)?.sample(rng)?;
                 out.extend(sample);
             }
         }
@@ -3760,7 +3760,7 @@ fn sample_prior_block_constrained(
                 a_vals.push(clamp_positive(a.eval(z_prefix)?));
             }
             let d = Dirichlet::new(a_vals)?;
-            let mut xs = d.sample(rng);
+            let mut xs = d.sample(rng)?;
             for xi in &mut xs {
                 *xi = xi.max(1e-10);
             }

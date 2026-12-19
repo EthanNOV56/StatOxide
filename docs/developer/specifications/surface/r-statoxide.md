@@ -16,7 +16,7 @@
 `r-statoxide` delivers an ultra-thin, zero-copy native R surface over all **17** pure-Rust StatOxide `kernel` and `domain` crates (including `so-infer`) using `savvy` and `{nanoarrow}`.
 
 ### In Scope
-1. **Zero-Copy R Memory & Arrow Ingestion:** Direct borrowing of R `numeric` vectors, natively column-major R `matrix` objects (`faer::MatRef`), `data.frame`/`tibble`/`data.table` columns, and `{nanoarrow}` Arrow C Data Interface tables/streams into `so_core::TableView` and `so_linalg::MatRef`.
+1. **Zero-Copy R Memory & Arrow Ingestion:** Direct borrowing of R `numeric` vectors, natively column-major R `matrix` objects (`so_linalg::MatRef`), `data.frame`/`tibble`/`data.table` columns, and `{nanoarrow}` Arrow C Data Interface tables/streams into `so_core::TableView` and `so_linalg::MatRef`.
 2. **Strict Missing-Sentinel Hygiene:** Explicit detection and translation of R's `NA_real_`, `NA_integer_`, `NA_logical_`, `NA_character_`, `NaN`, and `±Inf` into `so_core::MissingPolicy`.
 3. **Single Formula Truth:** Routing R `formula` objects directly into `so-formula` (Wilkinson–Rogers, splines, contrasts, `fixest`-style HDFE/IV, `lme4` random effects, and stateful `FormulaEncoding`), paired with direct matrix escape hatches (`*_fit(X, y)`).
 4. **Dual-Layer R API:** Idiomatic top-level `so_*()` functions (**135** exports, **49** user S3 methods including `summary`, `coef`, `vcov`, `confint`, `predict`, `residuals`, `fitted`, `Ops`, `{broom}` `tidy`/`glance`) alongside the locked **15-module** `so$<module>$<fn>()` namespace (**168** domain bindings + `3` core helpers = `171` callable entries) mirroring `so-py` and `statoxide`.
@@ -101,7 +101,7 @@ r-statoxide/
 | R Input Object | `savvy` / C Representation | Target StatOxide View | Copy Semantics |
 | :--- | :--- | :--- | :--- |
 | `numeric` vector | `RealSexp` (`REALSXP`, `REAL(x)`) | `&[f64]` / `ColumnView::F64` | **Zero-copy** (borrowed immutable slice) |
-| `matrix` (`numeric`) | `RealSexp` + `dim = c(nrow, ncol)` | `so_linalg::mat_ref_col_major(slice, nrow, ncol)` (`faer::MatRef<'_, f64>`) | **Zero-copy & zero-transpose** (R and `faer` are both column-major) |
+| `matrix` (`numeric`) | `RealSexp` + `dim = c(nrow, ncol)` | `so_linalg::mat_ref_col_major(slice, nrow, ncol)` (`so_linalg::MatRef<'_, f64>`) | **Zero-copy & zero-transpose** (the view accepts R’s column-major layout) |
 | `integer` vector | `IntegerSexp` (`INTSXP`, `INTEGER(x)`) | Validated `&[i32]` → `Vec<i64>` / `ColumnView::I64` or 0-based group codes | Single checked widening pass (`NA_integer_` verified) |
 | `factor` | `IntegerSexp` (`1..K`) + `levels` `STRSXP` | `ColumnView::Categorical { codes, levels }` | 1-based → 0-based shift (`NA_integer_` → `-1`); levels cloned once |
 | `logical` vector | `LogicalSexp` (`LGLSXP`, `LOGICAL(x)`) | `OwnedColumn::Bool` (or row mask) | Single checked conversion (`NA_logical_` verified) |
@@ -146,7 +146,7 @@ Every numeric, integer, logical, character, factor, and Arrow column crossing th
 1. **Formula Serialization:** R `formula` objects passed to `so_ols(y ~ x1 + x2, data = df)` or `so_feols(y ~ x1 | firm + year | (endo ~ z1 + z2), data = df)` are canonicalized in R via `paste(deparse(formula, width.cutoff = 500L), collapse = " ")` and parsed directly by `so_formula::Formula::parse` ([so-formula Specification](../kernel/so-formula.md)).
 2. **Cross-Language Exactness:** Wilkinson–Rogers interactions (`*`, `/`, `:`, `^`, `.`), categorical contrasts (`C(var, Sum|Treatment|Helmert|Poly)`), orthogonal polynomials (`poly()`), regression splines (`bs()`, `ns()`), HDFE blocks (`| fe1 + fe2`), IV blocks (`| (endo ~ inst)`), and `lme4` mixed-effects (`(1 + x | g)`) produce identical design matrices in Rust, Python, and R.
 3. **Zero-Leakage Out-of-Sample Prediction:** Every formula-fitted `ExternalPtr` retains its serialized/in-memory `so_formula::FormulaEncoding`. Calling `predict(fit, newdata = test_df)` invokes `FormulaEncoding::transform(&test_view)` directly, applying frozen training knots, scaling moments, and level mappings while explicitly rejecting unseen factor levels.
-4. **Matrix Escape Hatch:** Performance-critical pipelines and programmatic callers can bypass formula parsing via matrix/vector entry points (`so_ols_fit(X, y, ...)`, `so_glm_fit(X, y, family = ..., ...)`, `so_cox_fit(X, time, event, ...)`), borrowing R column-major `matrix` buffers directly as `faer::MatRef`.
+4. **Matrix Escape Hatch:** Performance-critical pipelines and programmatic callers can bypass formula parsing via matrix/vector entry points (`so_ols_fit(X, y, ...)`, `so_glm_fit(X, y, family = ..., ...)`, `so_cox_fit(X, time, event, ...)`), borrowing R column-major `matrix` buffers directly as `so_linalg::MatRef`.
 
 ### 4.2 Layer 1: Idiomatic Top-Level `so_*()` Functions & S3 Class Hierarchy
 

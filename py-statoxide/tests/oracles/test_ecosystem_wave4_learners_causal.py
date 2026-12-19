@@ -1524,7 +1524,10 @@ def test_dml_plr_iv_type_nrep_clusters_and_all_builtin_learner_specs() -> None:
         )
         assert abs(rc_irm["coef"][0] - 2.0) < 0.25
 
-    # Tree classifier spec matches equivalent sklearn DecisionTreeClassifier in IRM
+    # In the 534-row training fold, columns 0 and 2 tie at a 63-row node
+    # (both give 21/36 and 22/27 positives). CART scans columns in order.
+    # sklearn permutes them, so use the seed selecting column 0 on that tie.
+    # The cross-fit seed remains 42 for both models.
     rc_t_so = so.causal.fit_dml_irm(
         Yb_s,
         Db_s,
@@ -1539,11 +1542,12 @@ def test_dml_plr_iv_type_nrep_clusters_and_all_builtin_learner_specs() -> None:
         Db_s,
         X_s,
         ml_g="ridge",
-        ml_m=DecisionTreeClassifier(max_depth=3, min_samples_leaf=25, random_state=42),
+        ml_m=DecisionTreeClassifier(max_depth=3, min_samples_leaf=25, random_state=2),
         n_folds=3,
         seed=42,
     )
     assert abs(rc_t_so["coef"][0] - rc_t_sk["coef"][0]) < 1e-10
+    np.testing.assert_allclose(rc_t_so["psi"], rc_t_sk["psi"], rtol=0.0, atol=1e-10)
     assert abs(rc_t_so["coef"][0] - 2.0) < 0.25
 
 
@@ -1802,11 +1806,14 @@ def test_nonparam_dml_and_r_learner_vs_econml_nie_wager_and_ihdp_b() -> None:
     assert so_r.kind == "r_learner"
     rd = so_r.to_dict()
     yt_r, tt_r = rd["y_tilde"], rd["t_tilde"]
-    mask_r = np.abs(tt_r) > 1e-4
+    # The cutoff is relative to the treatment sample SD. Unit-mean R-loss
+    # weights preserve the ridge penalty under changes of treatment units.
+    mask_r = np.abs(tt_r) > 1e-4 * np.std(D, ddof=1)
+    weights_r = tt_r[mask_r] ** 2
     manual_nw = Ridge(alpha=1.0).fit(
-        X_het[mask_r], yt_r[mask_r] / tt_r[mask_r], sample_weight=tt_r[mask_r] ** 2
+        X_het[mask_r], yt_r[mask_r] / tt_r[mask_r], sample_weight=weights_r / weights_r.mean()
     )
-    assert np.allclose(so_r.effect(X_te), manual_nw.predict(X_te), atol=1e-12)
+    np.testing.assert_allclose(so_r.effect(X_te), manual_nw.predict(X_te), rtol=0.0, atol=1e-12)
 
     # 3. Discrete treatment on Hill (2011) IHDP Surface B (`NonParamDml` & `RLearner` vs EconML)
     Y_b, T_b, X_b, te_b = ihdp_surface_B(random_state=42)

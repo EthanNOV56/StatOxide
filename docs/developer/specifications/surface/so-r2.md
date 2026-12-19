@@ -35,7 +35,7 @@
 - **Tier:** `surface` (`so-r2 = "surface"`).
 - **Independent Sibling:** `independent_siblings = ["statoxide", "so-py", "so-r2"]` — neither `statoxide` nor `so-py` may depend on `so-r2`, nor may `so-r2` depend on them.
 - **Safety &amp; Build Rules:** `#![forbid(unsafe_code)]` enforced in `[unsafe_audit] forbid_crates`; `"so-r2"` enforced in `[architecture] no_build_rs`; `crates/so-r2/src/lib.rs` enforced in `[strict_lint_ratchet] crates` (with CLI stdout/stderr reporting isolated strictly to `src/main.rs`).
-- **Lean Runtime Dependencies:** Production dependencies are strictly `so-core` plus pure-Rust permissive-license crates passing [deny.toml](../../../../deny.toml) (`indexmap`, `serde`, `serde_json`, `thiserror`) with a zero-dependency hand-parsed CLI in `src/main.rs` (no `faer`, `libm`, `pyo3`, `numpy`, or `libR`). Kernel and domain crates (`so-autodiff`, `so-dist`, `so-infer`, `so-linalg`, `so-optim`, `so-special`, `so-reg`, `so-survival`, `so-multivar`, `so-tsa`) appear strictly as `[dev-dependencies]` for compiling and triangulating generated Rust artifacts in integration tests.
+- **Lean Runtime Dependencies:** Production dependencies are strictly `so-core` plus pure-Rust permissive-license crates passing [deny.toml](../../../../deny.toml) (`indexmap`, `serde`, `serde_json`, `thiserror`) with a zero-dependency hand-parsed CLI in `src/main.rs` (no `linearspan`, `libm`, `pyo3`, `numpy`, or `libR`). Kernel and domain crates (`so-autodiff`, `so-dist`, `so-infer`, `so-linalg`, `so-optim`, `so-special`, `so-reg`, `so-survival`, `so-multivar`, `so-tsa`) appear strictly as `[dev-dependencies]` for compiling and triangulating generated Rust artifacts in integration tests.
 
 ---
 
@@ -76,7 +76,7 @@ flowchart TD
   3. Sources `example.R` inside that environment.
   4. Serializes every observed invocation into a versioned JSON `TraceArtifact` (`schema_version = 1`):
      - **Observed Value & Type Profiles:** `scalar_f64`, `scalar_i64`, `scalar_bool`, `scalar_str`, `vec_f64 { len }`, `vec_i64 { len }`, `vec_bool { len }`, `mat_f64 { nrow, ncol }`, `list_struct { fields: IndexMap<String, TracedValue> }`, `formula { text }`, `null`.
-     - **Bit-Exact Golden Inputs & Outputs:** Floats emitted with full IEEE-754 round-trip precision (`sprintf("%.17g", x)`), explicit `"NaN"` / `"Inf"` / `"-Inf"` / `"NA_real_"` / `"NA_integer_"` tags, column-major matrix storage matching R/faer, and named `list(...)` field preservation.
+     - **Bit-Exact Golden Inputs & Outputs:** Floats emitted with full IEEE-754 round-trip precision (`sprintf("%.17g", x)`), explicit `"NaN"` / `"Inf"` / `"-Inf"` / `"NA_real_"` / `"NA_integer_"` tags, column-major matrix storage matching R, and named `list(...)` field preservation.
      - **Provenance Metadata:** R version string, platform triple, RNG kind, and elapsed R execution time (baseline for speedup verification).
 - **Offline Replayability:** Once generated, `trace.json` is plain UTF-8 JSON; Stages 2–5 and offline Rust parity tests run with **zero** R installation required.
 
@@ -151,19 +151,19 @@ When `OptimOp` has `gr = NULL` (the standard R pattern `optim(par, nll, method =
 
 | R Expression | Lowered StatOxide API | Notes |
 | :--- | :--- | :--- |
-| `A %*% B` / `A %*% x` | `a * b` (`faer` `MatRef` product) / `a * x` | Dimension check `a.ncols() == b.nrows()` up front |
-| `crossprod(X)` | `so_linalg::gram_xtx(x)` | Exact bitwise symmetric $X^\top X$ |
-| `crossprod(X, Y)` | `x.transpose() * y` | Zero-copy transpose view |
-| `tcrossprod(X, Y)` | `x * y.transpose()` | Zero-copy transpose view |
+| `A %*% B` / `A %*% x` | `so_linalg::mat_mul(a, b)?` / `so_linalg::mat_vec_mul(a, x)?` | Dimension check `a.ncols() == b.nrows()` up front |
+| `crossprod(X)` | `so_linalg::gram_xtx(x)?` | Exact bitwise symmetric $X^\top X$ |
+| `crossprod(X, Y)` | `so_linalg::mat_mul(x.transpose(), y)?` | Zero-copy transpose view |
+| `tcrossprod(X, Y)` | `so_linalg::mat_mul_t(x, y)?` | Zero-copy transpose view |
 | `t(X)` | `x.transpose()` | Borrowed view when non-escaping |
-| `solve(A, b)` / `solve(A)` | `LuSolver::factor(a)?.solve(b)` / `.inverse()` | Rejects singular matrices with `SoError::SingularMatrix` |
+| `solve(A, b)` / `solve(A)` | `LuSolver::factor(a)?.solve(b)?` / `.inverse()?` | Rejects singular matrices with `SoError::SingularMatrix` |
 | `chol(A)` | `CholeskySolver::factor(a)?` | Note R `chol()` returns upper $U$ ($U^\top U = A$); lowered to $L^\top$ consistently |
 | `qr.solve(X, y)` | `ColPivQrSolver::factor(x, None)?.solve_ls(y)?` | Matches R LINPACK `dqrdc2` pivoted rank-deficient LS |
-| `svd(X)` | `SvdSolver::factor(x)?` | Exposes `u`, `s`, `vt` |
+| `svd(X)` | `SvdSolver::factor_thin(x)?` | Exposes `u`, `s`, `vt` |
 | `eigen(A, symmetric = TRUE)` | `SymEigSolver::factor(a)?` | Note R returns descending eigenvalues; lowered with explicit reversal when indexed |
 | `diag(v)` / `diag(A)` | Diagonal `Mat` constructor / diagonal slice extraction | Disambiguated statically by argument `IrType` |
-| `outer(x, y)` | `so_linalg::outer_product(x, y)` | Exact $x y^\top$ |
-| `det(A)` / `determinant(A, logarithm = TRUE)` | `LuSolver::factor(a)?.determinant()` / `.log_abs_det()` | Overflow-safe `(sign, modulus)` |
+| `outer(x, y)` | `so_linalg::outer_product(x, y)?` | Exact $x y^\top$ |
+| `det(A)` / `determinant(A, logarithm = TRUE)` | `LuSolver::factor(a)?.det()` / `.log_abs_det()` | Overflow-safe `(sign, modulus)` |
 | `sum(diag(A))` | `so_linalg::trace(a)` | Direct $O(n)$ reduction |
 | `sum(x * y)` / `sqrt(sum(x^2))` | `so_linalg::dot(x, y)` / `so_linalg::l2_norm(x)` | Scaled SIMD reduction |
 

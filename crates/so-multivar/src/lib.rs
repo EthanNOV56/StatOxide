@@ -5,7 +5,7 @@
 //!
 //! `so-multivar` sits in the `domain` tier and builds strictly on StatOxide `kernel` crates
 //! (`so-core`, `so-special`, `so-linalg`, `so-dist`, `so-optim`) plus whitelisted `so-stats`,
-//! with `#![forbid(unsafe_code)]`, zero direct `faer` or `libm` dependencies, and zero panics
+//! with `#![forbid(unsafe_code)]`, zero direct `libm` dependencies, and zero panics
 //! in non-test library code.
 
 #![forbid(unsafe_code)]

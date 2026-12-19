@@ -42,7 +42,7 @@ fn col_piv_qr_ls<'py>(
             let qr = ColPivQrSolver::factor(x_ref, tol)?;
             let beta = col_to_vec(qr.solve_ls(col_ref_from_slice(y_slice))?.as_ref());
             let rank = qr.rank();
-            let hat_diag = qr.hat_diag();
+            let hat_diag = qr.hat_diag()?;
             let xtx_pinv = qr.xtx_pinv()?;
             let pivot_order = qr.pivot_order();
             Ok((beta, rank, hat_diag, xtx_pinv, pivot_order))
@@ -71,7 +71,7 @@ fn svd_pinv<'py>(
     let pinv = py
         .detach(|| {
             let svd = SvdSolver::factor_thin(x_ref)?;
-            Ok(svd.pinv(tol))
+            svd.pinv(tol)
         })
         .map_err(so_err_to_py)?;
     mat_to_pyarray2(py, pinv.as_ref())
@@ -96,15 +96,12 @@ type SymEigOutput<'py> = (Bound<'py, PyArray1<f64>>, Bound<'py, PyArray2<f64>>);
 fn sym_eig<'py>(py: Python<'py>, a: &Bound<'py, PyAny>) -> PyResult<SymEigOutput<'py>> {
     let a_holder = Array2F64::extract(a)?;
     let a_ref = a_holder.as_mat_ref()?;
-    let (evals, evecs) = py
-        .detach(|| {
-            let evd = SymEigSolver::factor(a_ref)?;
-            Ok((evd.eigenvalues().to_vec(), evd.eigenvectors().to_owned()))
-        })
+    let evd = py
+        .detach(|| SymEigSolver::factor(a_ref))
         .map_err(so_err_to_py)?;
     Ok((
-        vec_f64_to_pyarray1(py, evals),
-        mat_to_pyarray2(py, evecs.as_ref())?,
+        vec_f64_to_pyarray1(py, evd.eigenvalues().to_vec()),
+        mat_to_pyarray2(py, evd.eigenvectors())?,
     ))
 }
 
@@ -296,7 +293,7 @@ fn lu_inverse<'py>(py: Python<'py>, a: &Bound<'py, PyAny>) -> PyResult<Bound<'py
     let a_holder = Array2F64::extract(a)?;
     let a_ref = a_holder.as_mat_ref()?;
     let inv = py
-        .detach(|| Ok(LuSolver::factor(a_ref)?.inverse()))
+        .detach(|| LuSolver::factor(a_ref)?.inverse())
         .map_err(so_err_to_py)?;
     mat_to_pyarray2(py, inv.as_ref())
 }
@@ -356,7 +353,7 @@ fn cholesky_inverse<'py>(
     let a_holder = Array2F64::extract(a)?;
     let a_ref = a_holder.as_mat_ref()?;
     let inv = py
-        .detach(|| Ok(CholeskySolver::factor(a_ref)?.inverse()))
+        .detach(|| CholeskySolver::factor(a_ref)?.inverse())
         .map_err(so_err_to_py)?;
     mat_to_pyarray2(py, inv.as_ref())
 }
@@ -366,20 +363,16 @@ fn cholesky_inverse<'py>(
 fn svd<'py>(py: Python<'py>, a: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
     let a_holder = Array2F64::extract(a)?;
     let a_ref = a_holder.as_mat_ref()?;
-    let (u, s, vt) = py
-        .detach(|| {
-            let factor = SvdSolver::factor_thin(a_ref)?;
-            Ok((
-                factor.u().to_owned(),
-                factor.singular_values().to_vec(),
-                factor.v().transpose().to_owned(),
-            ))
-        })
+    let factor = py
+        .detach(|| SvdSolver::factor_thin(a_ref))
         .map_err(so_err_to_py)?;
     let out = PyDict::new(py);
-    out.set_item("u", mat_to_pyarray2(py, u.as_ref())?)?;
-    out.set_item("s", vec_f64_to_pyarray1(py, s))?;
-    out.set_item("vt", mat_to_pyarray2(py, vt.as_ref())?)?;
+    out.set_item("u", mat_to_pyarray2(py, factor.u())?)?;
+    out.set_item(
+        "s",
+        vec_f64_to_pyarray1(py, factor.singular_values().to_vec()),
+    )?;
+    out.set_item("vt", mat_to_pyarray2(py, factor.v().transpose())?)?;
     Ok(out)
 }
 
@@ -428,7 +421,7 @@ fn svd_rank(py: Python<'_>, a: &Bound<'_, PyAny>, tol: Option<f64>) -> PyResult<
     }
     let a_holder = Array2F64::extract(a)?;
     let a_ref = a_holder.as_mat_ref()?;
-    py.detach(|| Ok(SvdSolver::factor_thin(a_ref)?.rank(tol)))
+    py.detach(|| SvdSolver::factor_thin(a_ref)?.rank(tol))
         .map_err(so_err_to_py)
 }
 
@@ -441,7 +434,7 @@ fn sym_eig_sqrt_psd<'py>(
     let a_holder = Array2F64::extract(a)?;
     let a_ref = a_holder.as_mat_ref()?;
     let root = py
-        .detach(|| Ok(SymEigSolver::factor(a_ref)?.sqrt_psd()))
+        .detach(|| SymEigSolver::factor(a_ref)?.sqrt_psd())
         .map_err(so_err_to_py)?;
     mat_to_pyarray2(py, root.as_ref())
 }
@@ -477,7 +470,9 @@ fn kronecker<'py>(
     let b_holder = Array2F64::extract(b)?;
     let a_ref = a_holder.as_mat_ref()?;
     let b_ref = b_holder.as_mat_ref()?;
-    let out = py.detach(|| so_linalg::kronecker(a_ref, b_ref));
+    let out = py
+        .detach(|| so_linalg::kronecker(a_ref, b_ref))
+        .map_err(so_err_to_py)?;
     mat_to_pyarray2(py, out.as_ref())
 }
 

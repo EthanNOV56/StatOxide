@@ -221,14 +221,13 @@ pub trait MultivariateDist {
     fn mean(&self) -> Vec<f64>;
 
     /// Analytical covariance matrix $\operatorname{Cov}(X) \in \mathbb{R}^{d \times d}$,
-    /// or `None` if undefined or non-finite.
-    #[must_use]
-    fn cov(&self) -> Option<Mat<f64>>;
+    /// or `None` when the covariance is undefined. Numerical failures return an error.
+    fn cov(&self) -> SoResult<Option<Mat<f64>>>;
 
     /// Differential (or discrete) entropy in nats.
     #[must_use]
     fn entropy(&self) -> f64;
 
     /// Draw a single realization $x \in \mathbb{R}^d$ using `rng`.
-    fn sample(&self, rng: &mut SoRng) -> Vec<f64>;
+    fn sample(&self, rng: &mut SoRng) -> SoResult<Vec<f64>>;
 }

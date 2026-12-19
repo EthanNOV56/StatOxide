@@ -690,7 +690,7 @@ fn factor_spd_cov(cov: &Mat<f64>) -> SoResult<(Mat<f64>, f64)> {
             Ok(ch) => ch,
             Err(_) => {
                 let evd = SymEigSolver::factor(c.as_ref())?;
-                let psd_c = evd.nearest_psd(1e-12);
+                let psd_c = evd.nearest_psd(1e-12)?;
                 CholeskySolver::factor(psd_c.as_ref())?
             }
         };
@@ -709,7 +709,7 @@ fn factor_spd_cov(cov: &Mat<f64>) -> SoResult<(Mat<f64>, f64)> {
 
     let trace_avg = (trace_sum / (d as f64)).max(1e-300);
     let evd = SymEigSolver::factor(cov.as_ref())?;
-    let psd = evd.nearest_psd(1e-12 * trace_avg);
+    let psd = evd.nearest_psd(1e-12 * trace_avg)?;
     let ch = CholeskySolver::factor(psd.as_ref())?;
     let l = ch.lower_factor();
     let mut l_mat = Mat::<f64>::zeros(d, d);
@@ -1635,7 +1635,7 @@ pub fn fit_laplace<D: LogDensity + ?Sized>(
 
     let sum_log_dp: f64 = d_p.iter().map(|&di| di.ln()).sum();
     let log_det_prec = chol_c.log_det() - 2.0 * sum_log_dp;
-    let c_inv = chol_c.inverse();
+    let c_inv = chol_c.inverse()?;
     let cov = Mat::from_fn(d, d, |i, j| {
         0.5 * (c_inv[(i, j)] + c_inv[(j, i)]) * d_p[i] * d_p[j]
     });

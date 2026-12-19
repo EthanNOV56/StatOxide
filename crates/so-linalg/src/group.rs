@@ -16,18 +16,12 @@
 //! artifacts across the entire finite `f64` domain while keeping $O(N + G)$ fast-path speed
 //! on well-conditioned data.
 
-use std::cmp::Ordering;
+use linearspan::ExactAccumulator;
+pub use linearspan::two_sum;
 use std::collections::BTreeMap;
 
-use faer::{Mat, MatRef};
+use linearspan::{Mat, MatRef};
 use so_core::{SoError, SoResult};
-
-/// Number of 64-bit limbs per sign in [`ExactAccumulator`].
-///
-/// Every finite binary64 is an exact integer multiple of $2^{-1074}$ with magnitude strictly
-/// below $2^{2098}$ units. Summing up to $2^{64} - 1$ finite terms requires strictly fewer
-/// than $2098 + 64 = 2162$ bits; 34 `u64` words provide 2176 bits with zero overflow risk.
-const ACC_WORDS: usize = 34;
 
 /// Conservative condition-number ceiling for accepting the fast Neumaier pass directly.
 const MAX_FAST_CONDITION: f64 = 1e6;
@@ -39,17 +33,6 @@ const MEAN_TINY_SCALE_UP: f64 = f64::from_bits(((1023 + 500) as u64) << 52); // 
 const MEAN_TINY_SCALE_DOWN: f64 = f64::from_bits(((1023 - 500) as u64) << 52); // 2^-500
 const MEAN_TINY_THRESHOLD: f64 = f64::from_bits(((1023 - 900) as u64) << 52); // 2^-900
 
-/// Knuth's error-free floating-point sum `(hi, lo)` satisfying `a + b = hi + lo` exactly in
-/// real arithmetic whenever no overflow or subnormal underflow occurs.
-#[inline]
-#[must_use]
-pub fn two_sum(a: f64, b: f64) -> (f64, f64) {
-    let hi = a + b;
-    let t = hi - a;
-    let lo = (a - (hi - t)) + (b - t);
-    (hi, lo)
-}
-
 /// Add two normalized double-double scalars `(a_hi + a_lo) + (b_hi + b_lo)`, returning
 /// `((res_hi, res_lo), step_err_bound)` where `step_err_bound` bounds any 3rd-order tail
 /// discarded beyond two `f64` limbs.
@@ -58,46 +41,7 @@ pub fn two_sum(a: f64, b: f64) -> (f64, f64) {
 ///
 /// Returns [`SoError::NumericalInstability`] if the sum overflows to a non-finite value.
 pub fn dd_add_with_err(a_hi: f64, a_lo: f64, b_hi: f64, b_lo: f64) -> SoResult<((f64, f64), f64)> {
-    let (mut s1, mut s2) = two_sum(a_hi, b_hi);
-    if !s1.is_finite() {
-        return Err(SoError::NumericalInstability(
-            "two-part scalar addition overflowed to non-finite value".to_owned(),
-        ));
-    }
-    if !s2.is_finite() {
-        // Rare boundary near ±f64::MAX where `hi - a` inside `two_sum` overflows by <= 1 ulp.
-        // Scaling by exact power of 2 (0.25) avoids internal overflow with zero rounding loss.
-        let (q1, q2) = two_sum(a_hi * 0.25, b_hi * 0.25);
-        s1 = q1 * 4.0;
-        s2 = q2 * 4.0;
-        if !s1.is_finite() || !s2.is_finite() {
-            return Err(SoError::NumericalInstability(
-                "two-part scalar addition overflowed to non-finite value".to_owned(),
-            ));
-        }
-    }
-    let (t1, t2) = two_sum(a_lo, b_lo);
-    let (c, e1) = two_sum(s2, t1);
-    let (hi, lo1) = two_sum(s1, c);
-    let (e2, e3) = two_sum(e1, t2);
-    let (lo_sum, e4) = two_sum(lo1, e2);
-    let (res_hi, res_lo) = two_sum(hi, lo_sum);
-    if !res_hi.is_finite() || !res_lo.is_finite() {
-        return Err(SoError::NumericalInstability(
-            "two-part scalar addition overflowed to non-finite value".to_owned(),
-        ));
-    }
-    let step_err = e3.abs() + e4.abs();
-    if !step_err.is_finite() {
-        return Err(SoError::NumericalInstability(
-            "two-part scalar error bound overflowed".to_owned(),
-        ));
-    }
-    if res_hi == 0.0 {
-        Ok(((0.0, 0.0), step_err))
-    } else {
-        Ok(((res_hi, res_lo), step_err))
-    }
+    linearspan::dd_add_with_err(a_hi, a_lo, b_hi, b_lo).map_err(crate::map_error)
 }
 
 /// Accumulate `x` into `(sum, comp)` using Neumaier's improved Kahan–Babuška rule.
@@ -137,166 +81,6 @@ fn needs_exact_resum(total: f64, abs_sum: f64, count: usize) -> bool {
     abs_sum >= abs_total * MAX_FAST_CONDITION || (gamma * gamma) * abs_sum >= abs_total * 1e-15
 }
 
-/// Exact fixed-point binary64 superaccumulator with zero cross-bucket rounding error.
-///
-/// Stores exact non-negative sums of positive and negative finite `f64` addends in units of
-/// $2^{-1074}$ and rounds once at finalization via IEEE-754 round-to-nearest-even.
-#[derive(Debug, Clone)]
-pub(crate) struct ExactAccumulator {
-    pos: [u64; ACC_WORDS],
-    neg: [u64; ACC_WORDS],
-}
-
-impl Default for ExactAccumulator {
-    fn default() -> Self {
-        Self {
-            pos: [0_u64; ACC_WORDS],
-            neg: [0_u64; ACC_WORDS],
-        }
-    }
-}
-
-impl ExactAccumulator {
-    /// Add one finite `f64` value with zero rounding error.
-    #[inline]
-    pub(crate) fn add(&mut self, x: f64) {
-        if x == 0.0 {
-            return;
-        }
-        let bits = x.to_bits();
-        let is_neg = (bits >> 63) != 0;
-        let exp_bits = ((bits >> 52) & 0x7ff) as usize;
-        let frac = bits & ((1_u64 << 52) - 1);
-
-        let (sig, shift) = if exp_bits == 0 {
-            // Subnormal: value = frac * 2^-1074.
-            (frac, 0usize)
-        } else {
-            // Normal: value = (2^52 + frac) * 2^(exp_bits - 1 - 1074).
-            ((1_u64 << 52) | frac, exp_bits - 1)
-        };
-
-        let limbs = if is_neg { &mut self.neg } else { &mut self.pos };
-        let w = shift / 64;
-        let b = shift % 64;
-        let lo = sig << b;
-        let hi = if b == 0 { 0 } else { sig >> (64 - b) };
-
-        let (sum0, c0) = limbs[w].overflowing_add(lo);
-        limbs[w] = sum0;
-        let mut carry = u64::from(c0);
-
-        if hi != 0 || carry != 0 {
-            let mut idx = w + 1;
-            let (s1, c1) = limbs[idx].overflowing_add(hi);
-            let (s2, c2) = s1.overflowing_add(carry);
-            limbs[idx] = s2;
-            carry = u64::from(c1) + u64::from(c2);
-            idx += 1;
-            while carry != 0 && idx < ACC_WORDS {
-                let (s, c) = limbs[idx].overflowing_add(carry);
-                limbs[idx] = s;
-                carry = u64::from(c);
-                idx += 1;
-            }
-        }
-    }
-
-    /// Return the correctly rounded (round-to-nearest-even) finite `f64` sum, or `None` if
-    /// the exact sum overflows `f64::MAX`.
-    pub(crate) fn finalize_checked(&self) -> Option<f64> {
-        let mut cmp = Ordering::Equal;
-        for w in (0..ACC_WORDS).rev() {
-            match self.pos[w].cmp(&self.neg[w]) {
-                Ordering::Equal => {}
-                ord => {
-                    cmp = ord;
-                    break;
-                }
-            }
-        }
-        let (larger, smaller, sign_bit) = match cmp {
-            Ordering::Equal => return Some(0.0),
-            Ordering::Greater => (&self.pos, &self.neg, 0_u64),
-            Ordering::Less => (&self.neg, &self.pos, 1_u64 << 63),
-        };
-
-        let mut mag = [0_u64; ACC_WORDS];
-        let mut borrow = 0_u64;
-        for w in 0..ACC_WORDS {
-            let (d1, b1) = larger[w].overflowing_sub(smaller[w]);
-            let (d2, b2) = d1.overflowing_sub(borrow);
-            mag[w] = d2;
-            borrow = u64::from(b1) + u64::from(b2);
-        }
-
-        // Locate highest nonzero limb and most-significant bit index.
-        let mut top = ACC_WORDS;
-        for w in (0..ACC_WORDS).rev() {
-            if mag[w] != 0 {
-                top = w;
-                break;
-            }
-        }
-        if top == ACC_WORDS {
-            return Some(0.0);
-        }
-        let msb = top * 64 + (63 - mag[top].leading_zeros() as usize);
-
-        if msb < 52 {
-            // Exact subnormal (all bits lie strictly below bit 52; zero rounding needed).
-            return Some(f64::from_bits(sign_bit | mag[0]));
-        }
-
-        let shift_right = msb - 52;
-        let mut exp_bits = (shift_right + 1) as u64;
-        let mut sig53 = extract_bits_53(&mag, shift_right);
-
-        let round_bit = shift_right >= 1 && get_bit(&mag, shift_right - 1);
-        let sticky = shift_right >= 2 && has_any_bit_below(&mag, shift_right - 1);
-        if round_bit && (sticky || (sig53 & 1) == 1) {
-            sig53 += 1;
-            if sig53 == (1_u64 << 53) {
-                sig53 >>= 1;
-                exp_bits += 1;
-            }
-        }
-
-        if exp_bits >= 2047 {
-            return None;
-        }
-        let frac = sig53 & ((1_u64 << 52) - 1);
-        Some(f64::from_bits(sign_bit | (exp_bits << 52) | frac))
-    }
-}
-
-#[inline]
-fn extract_bits_53(mag: &[u64; ACC_WORDS], shift: usize) -> u64 {
-    let w = shift / 64;
-    let b = shift % 64;
-    let raw = if b <= 11 {
-        mag[w] >> b
-    } else {
-        (mag[w] >> b) | (mag[w + 1] << (64 - b))
-    };
-    raw & ((1_u64 << 53) - 1)
-}
-
-#[inline]
-fn get_bit(mag: &[u64; ACC_WORDS], pos: usize) -> bool {
-    ((mag[pos / 64] >> (pos % 64)) & 1) != 0
-}
-
-#[inline]
-fn has_any_bit_below(mag: &[u64; ACC_WORDS], limit: usize) -> bool {
-    let w = limit / 64;
-    let b = limit % 64;
-    if mag[..w].iter().any(|&limb| limb != 0) {
-        return true;
-    }
-    b > 0 && (mag[w] & ((1_u64 << b) - 1)) != 0
-}
-
 /// Deterministically sum a finite slice with a fast Neumaier pass and an exact 2176-bit
 /// fixed-point superaccumulator fallback under cancellation risk.
 ///
@@ -305,31 +89,7 @@ fn has_any_bit_below(mag: &[u64; ACC_WORDS], limit: usize) -> bool {
 /// Returns [`SoError::NonFiniteInput`] if any entry of `values` is non-finite, or
 /// [`SoError::NumericalInstability`] if the exact sum overflows `f64::MAX`.
 pub fn neumaier_sum(values: &[f64]) -> SoResult<f64> {
-    let mut sum = 0.0_f64;
-    let mut comp = 0.0_f64;
-    let mut abs_sum = 0.0_f64;
-    for (index, &x) in values.iter().enumerate() {
-        if !x.is_finite() {
-            return Err(SoError::NonFiniteInput {
-                name: "values".to_owned(),
-                index,
-            });
-        }
-        abs_sum += x.abs();
-        neumaier_add(&mut sum, &mut comp, x);
-    }
-    let total = sum + comp;
-    if !needs_exact_resum(total, abs_sum, values.len()) {
-        return Ok(total);
-    }
-
-    let mut exact = ExactAccumulator::default();
-    for &x in values {
-        exact.add(x);
-    }
-    exact.finalize_checked().ok_or_else(|| {
-        SoError::NumericalInstability("compensated sum overflowed to a non-finite value".to_owned())
-    })
+    linearspan::neumaier_sum(values).map_err(crate::map_error)
 }
 
 /// Two-part sample mean `(mean + mean_lo)` with scalar rounding bound and signed unit
@@ -627,37 +387,6 @@ pub fn mean_estimate_parts(values: &[f64]) -> SoResult<MeanEstimateParts> {
     })
 }
 
-fn resum_flagged_groups_slice(
-    values: &[f64],
-    codes: &[usize],
-    out: &mut [f64],
-    flagged_slots: &[usize],
-    n_flagged: usize,
-) -> SoResult<()> {
-    let mut accumulators: Vec<ExactAccumulator> = vec![ExactAccumulator::default(); n_flagged];
-    for (&x, &code) in values.iter().zip(codes.iter()) {
-        if let Some(&slot) = flagged_slots.get(code)
-            && slot != usize::MAX
-            && let Some(acc) = accumulators.get_mut(slot)
-        {
-            acc.add(x);
-        }
-    }
-    for (g, &slot) in flagged_slots.iter().enumerate() {
-        if slot != usize::MAX
-            && let (Some(acc), Some(out_slot)) = (accumulators.get(slot), out.get_mut(g))
-        {
-            let exact_val = acc.finalize_checked().ok_or_else(|| {
-                SoError::NumericalInstability(format!(
-                    "one-way group sum overflowed to non-finite value at group {g}"
-                ))
-            })?;
-            *out_slot = exact_val;
-        }
-    }
-    Ok(())
-}
-
 /// Accumulate `values` into pre-allocated scratch buffers `out` and `comp` according to
 /// dense zero-based group codes `codes[i] < out.len()`.
 ///
@@ -694,16 +423,38 @@ pub fn group_sum_slice_coded_into(
         });
     }
 
-    out.fill(0.0);
-    comp.fill(0.0);
-    let mut abs_sums = vec![0.0_f64; n_groups];
-    let mut counts = vec![0_usize; n_groups];
+    sum_column(
+        values.iter().copied(),
+        codes,
+        out,
+        comp,
+        &mut vec![0.; n_groups],
+        &mut vec![0; n_groups],
+        0,
+    )
+}
 
-    for (index, (&x, &code)) in values.iter().zip(codes.iter()).enumerate() {
+// Cloning a slice iterator or a mapped index range lets us rescan the same
+// column for cancellation without copying strided data into a temporary.
+fn sum_column(
+    values: impl Iterator<Item = f64> + Clone,
+    codes: &[usize],
+    out: &mut [f64],
+    comp: &mut [f64],
+    abs_sums: &mut [f64],
+    counts: &mut [usize],
+    offset: usize,
+) -> SoResult<()> {
+    let n_groups = out.len();
+    out.fill(0.);
+    comp.fill(0.);
+    abs_sums.fill(0.);
+    counts.fill(0);
+    for (index, (x, &code)) in values.clone().zip(codes).enumerate() {
         if !x.is_finite() {
             return Err(SoError::NonFiniteInput {
                 name: "values".to_owned(),
-                index,
+                index: offset + index,
             });
         }
         let (Some(sum_slot), Some(comp_slot), Some(abs_slot), Some(cnt_slot)) = (
@@ -721,24 +472,36 @@ pub fn group_sum_slice_coded_into(
         neumaier_add(sum_slot, comp_slot, x);
     }
 
-    let mut flagged_slots: Vec<usize> = Vec::new();
-    let mut n_flagged = 0usize;
+    // Counts are dead after the risk check. Reuse them as accumulator
+    // indices, reserving the much larger exact state only for flagged groups.
+    let mut n_flagged = 0;
     for g in 0..n_groups {
-        let total = out[g] + comp[g];
-        out[g] = total;
-        if needs_exact_resum(total, abs_sums[g], counts[g]) {
-            if flagged_slots.is_empty() {
-                flagged_slots = vec![usize::MAX; n_groups];
-            }
-            flagged_slots[g] = n_flagged;
+        out[g] += comp[g];
+        counts[g] = if needs_exact_resum(out[g], abs_sums[g], counts[g]) {
             n_flagged += 1;
-        }
+            n_flagged - 1
+        } else {
+            usize::MAX
+        };
     }
 
     if n_flagged > 0 {
-        resum_flagged_groups_slice(values, codes, out, &flagged_slots, n_flagged)?;
+        let mut exact = vec![ExactAccumulator::default(); n_flagged];
+        for (x, &code) in values.zip(codes) {
+            if let Some(acc) = exact.get_mut(counts[code]) {
+                acc.add(x);
+            }
+        }
+        for (g, &slot) in counts.iter().enumerate() {
+            if let Some(acc) = exact.get(slot) {
+                out[g] = acc.finalize_checked().ok_or_else(|| {
+                    SoError::NumericalInstability(format!(
+                        "one-way group sum overflowed at group {g}"
+                    ))
+                })?;
+            }
+        }
     }
-
     Ok(())
 }
 
@@ -774,81 +537,39 @@ pub fn group_sum_rows_coded(
         }
     }
 
-    let mut out = Mat::<f64>::zeros(n_groups, p);
+    let mut out = Mat::<f64>::try_zeros(n_groups, p).map_err(crate::map_error)?;
     if n == 0 || p == 0 {
         return Ok(out);
     }
 
-    let mut sums = vec![0.0_f64; n_groups];
-    let mut comp = vec![0.0_f64; n_groups];
-    let mut abs_sums = vec![0.0_f64; n_groups];
-    let mut counts = vec![0_usize; n_groups];
-
-    for j in 0..p {
-        if let Some(col_slice) = values.col(j).try_as_col_major() {
-            group_sum_slice_coded_into(col_slice.as_slice(), codes, &mut sums, &mut comp).map_err(
-                |err| match err {
-                    SoError::NonFiniteInput { name, index } => SoError::NonFiniteInput {
-                        name,
-                        index: j * n + index,
-                    },
-                    other => other,
-                },
+    let mut comp = vec![0.; n_groups];
+    let mut abs_sums = vec![0.; n_groups];
+    let mut counts = vec![0; n_groups];
+    let columns = out
+        .try_as_col_major_slice_mut()
+        .ok_or_else(|| SoError::InvalidInput("expected column-major group output".to_owned()))?;
+    for (j, sums) in columns.chunks_exact_mut(n_groups).enumerate() {
+        let col = values.col(j).map_err(crate::map_error)?;
+        if let Some(slice) = col.try_as_col_major_slice() {
+            sum_column(
+                slice.iter().copied(),
+                codes,
+                sums,
+                &mut comp,
+                &mut abs_sums,
+                &mut counts,
+                j * n,
             )?;
         } else {
-            sums.fill(0.0);
-            comp.fill(0.0);
-            abs_sums.fill(0.0);
-            counts.fill(0);
-            for (i, &code) in codes.iter().enumerate() {
-                let x = values[(i, j)];
-                if !x.is_finite() {
-                    return Err(SoError::NonFiniteInput {
-                        name: "values".to_owned(),
-                        index: j * n + i,
-                    });
-                }
-                abs_sums[code] += x.abs();
-                counts[code] += 1;
-                neumaier_add(&mut sums[code], &mut comp[code], x);
-            }
-
-            let mut flagged_slots: Vec<usize> = Vec::new();
-            let mut n_flagged = 0usize;
-            for g in 0..n_groups {
-                let total = sums[g] + comp[g];
-                sums[g] = total;
-                if needs_exact_resum(total, abs_sums[g], counts[g]) {
-                    if flagged_slots.is_empty() {
-                        flagged_slots = vec![usize::MAX; n_groups];
-                    }
-                    flagged_slots[g] = n_flagged;
-                    n_flagged += 1;
-                }
-            }
-
-            if n_flagged > 0 {
-                let mut accumulators: Vec<ExactAccumulator> =
-                    vec![ExactAccumulator::default(); n_flagged];
-                for (i, &code) in codes.iter().enumerate() {
-                    let slot = flagged_slots[code];
-                    if slot != usize::MAX {
-                        accumulators[slot].add(values[(i, j)]);
-                    }
-                }
-                for (g, &slot) in flagged_slots.iter().enumerate() {
-                    if slot != usize::MAX {
-                        sums[g] = accumulators[slot].finalize_checked().ok_or_else(|| {
-                            SoError::NumericalInstability(format!(
-                                "one-way group sum overflowed at group {g}, column {j}"
-                            ))
-                        })?;
-                    }
-                }
-            }
-        }
-        for (g, &val) in sums.iter().enumerate() {
-            out[(g, j)] = val;
+            sum_column(
+                (0..n).map(|i| col[(i, 0)]),
+                codes,
+                sums,
+                &mut comp,
+                &mut abs_sums,
+                &mut counts,
+                j * n,
+            )?;
         }
     }
 
@@ -1066,6 +787,26 @@ mod tests {
         assert_eq!(sums_s[(1, 0)], 2.0);
         assert_eq!(sums_s[(1, 1)], 10.0);
         assert_eq!(sums_s, sums_o);
+    }
+
+    #[test]
+    fn group_columns_reset_exact_state_and_report_logical_offsets() {
+        let data = [1e30, 2., 1., 3., -1e30, 4.];
+        let codes = [0; 3];
+        let view = mat_ref_row_major(&data, 3, 2).unwrap();
+        let sums = group_sum_rows_coded(view, &codes, 2).unwrap();
+        assert_eq!(crate::mat_to_row_major(sums.as_ref()), [1., 9., 0., 0.]);
+        assert!(matches!(
+            group_sum_rows_coded(view, &codes, usize::MAX),
+            Err(SoError::InvalidInput(_))
+        ));
+        let mut bad = data;
+        bad[1] = f64::NAN;
+        let view = mat_ref_row_major(&bad, 3, 2).unwrap();
+        assert!(matches!(
+            group_sum_rows_coded(view, &codes, 2),
+            Err(SoError::NonFiniteInput { index: 3, .. })
+        ));
     }
 
     #[test]

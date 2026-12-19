@@ -864,7 +864,8 @@ impl SvarModel {
         }
         let psi1_opt = EquilibratedLu::factor(i_minus_sum.as_ref())
             .ok()
-            .map(|lu| lu.inverse());
+            .map(|lu| lu.inverse())
+            .transpose()?;
 
         let (a_mat, b_mat, impact_mat) = match &ident {
             SvarIdent::Cholesky => {
@@ -1373,7 +1374,7 @@ fn johansen_core(
 
     // Transform to standard symmetric eigenproblem: M = L1^{-1} C L1^{-T}.
     let l1_inv_c = chol1.solve_lower_mat(c_mat.as_ref())?;
-    let l1_inv_c_t = l1_inv_c.as_ref().transpose().to_owned();
+    let l1_inv_c_t = l1_inv_c.as_ref().transpose().to_owned_mat();
     let mut m_sym = chol1.solve_lower_mat(l1_inv_c_t.as_ref())?;
     symmetrize(&mut m_sym);
 
@@ -1529,7 +1530,7 @@ impl VecmModel {
         // alpha = alpha_raw * (beta_raw[0..r, 0..r])^T so alpha * beta^T is strictly invariant!
         let top_r = Mat::from_fn(r, r, |i, j| beta_raw[(i, j)]);
         let (alpha, beta) = if let Ok(lu_top) = EquilibratedLu::factor(top_r.as_ref()) {
-            let top_inv = lu_top.inverse();
+            let top_inv = lu_top.inverse()?;
             let beta_norm = mat_mul(beta_raw.as_ref(), top_inv.as_ref());
             let alpha_norm = mat_mul_t(alpha_raw.as_ref(), top_r.as_ref());
             (alpha_norm, beta_norm)

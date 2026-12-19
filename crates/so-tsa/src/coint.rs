@@ -348,7 +348,7 @@ fn compute_long_run_cov(
         None => andrews_bandwidth(v, kernel)?,
     };
 
-    let mut gamma0 = gram_xtx(v);
+    let mut gamma0 = gram_xtx(v)?;
     for j in 0..m {
         for i in 0..m {
             gamma0[(i, j)] /= nf;

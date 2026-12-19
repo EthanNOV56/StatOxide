@@ -776,7 +776,8 @@ fn all_8_multivariate_distributions_satisfy_densities_identities_and_moments() {
     let cov = mat_from_row_major(&[2.5, 0.8, -0.4, 0.8, 1.8, 0.5, -0.4, 0.5, 1.4], 3, 3).unwrap();
     let prec = so_linalg::CholeskySolver::factor(cov.as_ref())
         .unwrap()
-        .inverse();
+        .inverse()
+        .expect("invertible test matrix");
     let mu = vec![1.0, -0.5, 2.0];
     let mvn_cov = MultivariateNormal::new(mu.clone(), cov.as_ref()).unwrap();
     let mvn_prec = MultivariateNormal::from_precision(mu.clone(), prec.as_ref()).unwrap();
@@ -797,8 +798,8 @@ fn all_8_multivariate_distributions_satisfy_densities_identities_and_moments() {
     let mut mean_c = [0.0_f64; 3];
     let mut mean_p = [0.0_f64; 3];
     for _ in 0..n_mc {
-        let sc = mvn_cov.sample(&mut rng);
-        let sp = mvn_prec.sample(&mut rng);
+        let sc = mvn_cov.sample(&mut rng).expect("draw");
+        let sp = mvn_prec.sample(&mut rng).expect("draw");
         for i in 0..3 {
             mean_c[i] += sc[i];
             mean_p[i] += sp[i];
@@ -835,7 +836,7 @@ fn all_8_multivariate_distributions_satisfy_densities_identities_and_moments() {
     let mut sum_t = [0.0_f64; 2];
     let mut samples_t = Vec::with_capacity(n_mc);
     for _ in 0..n_mc {
-        let v = mvt2.sample(&mut rng);
+        let v = mvt2.sample(&mut rng).expect("draw");
         sum_t[0] += v[0];
         sum_t[1] += v[1];
         samples_t.push(v);
@@ -844,7 +845,7 @@ fn all_8_multivariate_distributions_satisfy_densities_identities_and_moments() {
     let mt1 = sum_t[1] / (n_mc as f64);
     assert_close(mt0, 0.5, 0.06, "MVT mean[0]");
     assert_close(mt1, -1.0, 0.06, "MVT mean[1]");
-    let cov_t = mvt2.cov().unwrap();
+    let cov_t = mvt2.cov().expect("compute covariance").unwrap();
     let emp_cov01 = samples_t
         .iter()
         .map(|v| (v[0] - mt0) * (v[1] - mt1))
@@ -870,7 +871,7 @@ fn all_8_multivariate_distributions_satisfy_densities_identities_and_moments() {
     let dir3 = Dirichlet::new(vec![2.0, 3.0, 5.0]).unwrap();
     let mut sum_d = [0.0_f64; 3];
     for _ in 0..n_mc {
-        let s = dir3.sample(&mut rng);
+        let s = dir3.sample(&mut rng).expect("draw");
         assert_close(s.iter().sum(), 1.0, 1e-12, "Dirichlet simplex sum");
         for i in 0..3 {
             sum_d[i] += s[i];
@@ -887,7 +888,7 @@ fn all_8_multivariate_distributions_satisfy_densities_identities_and_moments() {
     }
     let dir_tiny = Dirichlet::new(vec![0.02, 0.03, 0.05]).unwrap();
     for _ in 0..200 {
-        let s = dir_tiny.sample(&mut rng);
+        let s = dir_tiny.sample(&mut rng).expect("draw");
         assert!(s.iter().all(|v| v.is_finite() && *v >= 0.0));
         assert_close(s.iter().sum(), 1.0, 1e-12, "Dirichlet tiny alpha sum");
     }
@@ -935,7 +936,7 @@ fn all_8_multivariate_distributions_satisfy_densities_identities_and_moments() {
     let w2 = Wishart::new(7.0, v2.as_ref()).unwrap();
     let mut sum_w = Mat::<f64>::zeros(2, 2);
     for _ in 0..n_mc {
-        let m = w2.sample_mat(&mut rng);
+        let m = w2.sample_mat(&mut rng).expect("matrix draw");
         for i in 0..2 {
             for j in 0..2 {
                 sum_w[(i, j)] += m[(i, j)];
@@ -973,7 +974,7 @@ fn all_8_multivariate_distributions_satisfy_densities_identities_and_moments() {
     let iw2 = InverseWishart::new(10.0, v2.as_ref()).unwrap();
     let mut sum_iw = Mat::<f64>::zeros(2, 2);
     for _ in 0..n_mc {
-        let m = iw2.sample_mat(&mut rng);
+        let m = iw2.sample_mat(&mut rng).expect("matrix draw");
         for i in 0..2 {
             for j in 0..2 {
                 sum_iw[(i, j)] += m[(i, j)];
@@ -1016,7 +1017,7 @@ fn all_8_multivariate_distributions_satisfy_densities_identities_and_moments() {
     let z_lkj = [0.3, -0.4, 0.2, 0.5, -0.25, 0.15];
     let packed_l = bij_corr.forward(&z_lkj).unwrap();
     let l_mat = bij_corr.forward_mat(&z_lkj).unwrap();
-    let r_mat = so_linalg::gram_xtx(l_mat.as_ref().transpose());
+    let r_mat = so_linalg::gram_xtx(l_mat.as_ref().transpose()).expect("finite Gram matrix");
     let mut log_jac_r_wrt_l = 0.0_f64;
     for i in 1..4 {
         log_jac_r_wrt_l += ((4 - 1 - i) as f64) * l_mat[(i, i)].ln();
@@ -1035,7 +1036,7 @@ fn all_8_multivariate_distributions_satisfy_densities_identities_and_moments() {
     let mut off_sum = 0.0_f64;
     let mut off_sq = 0.0_f64;
     for _ in 0..n_mc {
-        let r = lkj.sample_mat(&mut rng);
+        let r = lkj.sample_mat(&mut rng).expect("matrix draw");
         assert_close(r[(0, 0)], 1.0, 1e-14, "LKJ diag");
         let v = r[(2, 1)];
         off_sum += v;
@@ -1050,7 +1051,7 @@ fn all_8_multivariate_distributions_satisfy_densities_identities_and_moments() {
     let u_mat = mat_from_row_major(&[2.0, 0.5, 0.5, 1.5], 2, 2).unwrap();
     let v_mat = mat_from_row_major(&[1.8, -0.3, 0.2, -0.3, 1.2, 0.4, 0.2, 0.4, 1.5], 3, 3).unwrap();
     let mn = MatrixNormal::new(m_mat.as_ref(), u_mat.as_ref(), v_mat.as_ref()).unwrap();
-    let kron_cov = mn.cov().unwrap();
+    let kron_cov = mn.cov().expect("compute covariance").unwrap();
     let mvn_eq = MultivariateNormal::new(mn.mean(), kron_cov.as_ref()).unwrap();
     let x_mat = mat_from_row_major(&[1.2, -0.1, 1.6, 0.8, 0.9, -0.4], 2, 3).unwrap();
     let x_flat = mat_to_row_major(x_mat.as_ref());
@@ -1719,4 +1720,12 @@ fn student_t_fisher_f_and_beta_prime_extreme_tail_regressions() {
         ((got_bp_asym - exact_u08) / exact_u08).abs() < 1e-14,
         "BetaPrime(2, 1e-25).cdf(4)={got_bp_asym:.17e} vs {exact_u08:.17e}"
     );
+}
+
+#[test]
+fn wishart_sampling_reports_unrepresentable_gram_product() {
+    let scale = so_linalg::Mat::from_fn(1, 1, |_, _| f64::MAX / 2.0);
+    let law = Wishart::new(128.0, scale.as_ref()).expect("finite positive scale");
+    assert!(law.sample_mat(&mut SoRng::seed(42)).is_err());
+    assert!(law.sample(&mut SoRng::seed(42)).is_err());
 }

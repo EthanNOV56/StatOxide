@@ -65,6 +65,22 @@ Given bread $B$ and observation score matrix $S \in \mathbb{R}^{n \times p}$:
 - **Tobit (Olsen 1978 Reparameterization):** Reparameterizing $\gamma = \beta / \sigma$, $h = 1 / \sigma > 0$ makes the censored normal negative log-likelihood **globally strictly convex**. Censored tail terms use `so_special::log_ndtr` and `so_special::log_norm_sf` paired with log-space Mills ratios $\exp(-\frac{1}{2} z^2 - \frac{1}{2}\ln(2\pi) - \ln \Phi(z))$ so extreme negative indices never suffer `0 / 0`.
 - **Heckman (1979) / Greene (1981):** Computes consistent $\hat{\sigma}_u^2 = \frac{1}{n_1} \text{RSS} + \hat{\beta}_\lambda^2 \bar{\delta}$ and exact heteroskedasticity- and first-stage-estimation-corrected covariance $\hat{\sigma}_u^2 (W^\top W)^{-1} \bigl[W^\top D W + \hat{\rho}^2 (W^\top \Delta Z_1) \hat{V}_\gamma (Z_1^\top \Delta W)\bigr] (W^\top W)^{-1}$.
 
+Near the optimum of a beta regression, a Fisher scoring step can reduce
+the analytic score while subtraction of large log-gamma terms rounds the
+likelihood down. Accept such a step only within the rounding allowance
+and with a strictly smaller score norm. For unpenalized ordered logit,
+if a line search stalls, a Newton step may finish the fit within the
+remaining iteration budget. Check the predicted and observed change
+against rounding error and require the new score to meet the original
+gradient tolerance. The methylation and housing fixtures exercise both
+cases in `cargo test -p so-reg`.
+
+For a negative-binomial hurdle fit, the gradient in log dispersion can
+vanish as dispersion approaches zero. The fitted positive-count likelihood
+must exceed the truncated Poisson likelihood at the same coefficients.
+A tie or worse fit returns `NumericalInstability`. This is a necessary
+condition for an interior maximum.
+
 ### 2.4 Bates et al. (`lme4`) Profiled REML/ML & AGQ GLMM
 
 For group $g$ with $V_g = I_{n_g} + Z_g \Lambda \Lambda^\top Z_g^\top$, precompute $(A_g, B_g, c_g) = (Z_g^\top Z_g, Z_g^\top X_g, Z_g^\top y_g)$ once. Defining the $q \times q$ SPD matrix $M_g = I_q + \Lambda^\top A_g \Lambda = L_g L_g^\top$:
@@ -72,6 +88,13 @@ For group $g$ with $V_g = I_{n_g} + Z_g \Lambda \Lambda^\top Z_g^\top$, precompu
 $$\ln |V_g| = \ln |M_g| = 2 \sum_{k=0}^{q-1} \ln (L_g)_{kk}, \qquad X^\top V^{-1} X = X^\top X - \sum_{g=1}^G U_g^\top U_g, \quad U_g = L_g^{-1} \Lambda^\top B_g.$$
 
 To avoid catastrophic cancellation in $y^\top V^{-1} y - \hat{\beta}^\top X^\top V^{-1} y$, the profiled quadratic form is evaluated as $r^2(\theta) = \|y - X \hat{\beta}\|_2^2 - \sum_g \|L_g^{-1} \Lambda^\top (c_g - B_g \hat{\beta})\|_2^2$. Conditional modes follow directly via $\hat{b}_g = \Lambda M_g^{-1} \Lambda^\top (c_g - B_g \hat{\beta})$.
+
+For one random-effect coefficient, compare the profile minimum with the
+zero-variance boundary. At a positive minimum the objective can be flat to
+machine precision. If the analytic score changes from negative to positive
+within a relative neighborhood of radius `1e-5` clipped to the search
+bracket, refine the solution by finding its root. The balanced random-intercept
+test compares the variance components with the exact ANOVA solution.
 
 For random-intercept GLMMs, each group's strictly concave posterior mode $\hat{b}_g$ and curvature $H_g = \tau^{-2} + \sum_{i \in g} w_{gi}$ are found by safeguarded 1D Newton–Raphson, and the marginal integral is evaluated in log-space via `so_special::logsumexp` over $Q$-point Adaptive Gauss–Hermite Quadrature ($b_k = \hat{b}_g + \sqrt{2} H_g^{-1/2} z_k$, collapsing identically to Laplace at $Q = 1$).
 
@@ -90,7 +113,7 @@ Aggregating duplicate $x$ with multiplicity weights $W = \operatorname{diag}(w_i
 
 | Algorithm | Time Complexity | Memory Profile | Parallelism |
 | :--- | :--- | :--- | :--- |
-| OLS / WLS (`ColPivQrSolver`) | $O(n p^2)$ | $O(n p)$ | `faer` BLAS-3 internals |
+| OLS / WLS (`ColPivQrSolver`) | $O(n p^2)$ | $O(n p)$ | LinearSpan via `so-linalg` |
 | Hybrid `RollingOls` (`DirectLeanQr` / `TwoStackQr`) | $O(T W p^2)$ ($W \le W^*$), $O(T p^3)$ ($W > W^*$) | $O(W p^2)$ | Sequential (zero-allocation ring) |
 | Givens-QR `RecursiveLs` | $O(T p^2)$ | $O(T p + p^2)$ | Sequential |
 | Multi-Way Cluster ($D$ ways) | $O(2^D (n p + G p^2) + p^3)$ | $O(G p + p^2)$ | Sequential deterministic `BTreeMap` |

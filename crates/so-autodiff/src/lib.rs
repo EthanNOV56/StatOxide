@@ -402,7 +402,7 @@ mod tests {
         let pt = [0.6, -1.1, 2.3, -0.4, 0.9, 1.2];
         let (val, grad) = graph.eval_value_and_grad(&pt, &mut ws).unwrap();
 
-        let sigma_inv = chol.inverse();
+        let sigma_inv = chol.inverse().expect("invertible test matrix");
         let eval_dual = |p: &[Dual]| -> Dual {
             let max_u = p[0].val.max(p[1].val).max(p[2].val);
             let lse = Dual::constant(max_u)
@@ -491,7 +491,7 @@ mod tests {
         let a_mat =
             mat_from_row_major(&[4.5, 0.9, -0.5, 0.9, 3.2, 0.7, -0.5, 0.7, 2.8], 3, 3).unwrap();
         let chol = CholeskySolver::factor(a_mat.as_ref()).unwrap();
-        let a_inv = chol.inverse();
+        let a_inv = chol.inverse().expect("invertible test matrix");
         assert_close(ld_val, chol.log_det(), 1e-13, "cholesky log_det parity");
         for i in 0..3 {
             for j in 0..=i {

@@ -55,7 +55,8 @@ external-default-features = "allow"
 
 deny = [
     { crate = "statrs", reason = "Replaced by audited pure-Rust so-special + so-dist" },
-    { crate = "ndarray-linalg", reason = "Pure-Rust faer in so-linalg is the sole authoritative linalg backend" },
+    { crate = "faer", reason = "Use LinearSpan through so-linalg for all matrix operations" },
+    { crate = "ndarray-linalg", reason = "Pure-Rust LinearSpan in so-linalg is the sole authoritative linalg backend" },
     { crate = "lru", reason = "Unneeded crate with multiple soundness advisories (RUSTSEC-2026-0002, RUSTSEC-2026-0253)." },
     { crate = "serde_yaml", reason = "Deprecated and unmaintained; use `toml` or `serde_json` instead." },
     { crate = "ansi_term", reason = "Unmaintained (RUSTSEC-2021-0139)." },

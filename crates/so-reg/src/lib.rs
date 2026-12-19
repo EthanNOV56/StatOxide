@@ -4,7 +4,7 @@
 //!
 //! `so-reg` lives in the `domain` tier and builds strictly on StatOxide `kernel` crates
 //! (`so-core`, `so-special`, `so-linalg`, `so-dist`, `so-optim`, `so-formula`) with
-//! `#![forbid(unsafe_code)]`, zero direct `faer` or `libm` dependencies, and zero panics in
+//! `#![forbid(unsafe_code)]`, no direct linear algebra or math backend dependencies, and zero panics in
 //! library code.
 
 #![forbid(unsafe_code)]

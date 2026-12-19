@@ -77,7 +77,7 @@ pub trait TwiceDiffObjective: DiffObjective {
                 actual: if h.nrows() != n { h.nrows() } else { h.ncols() },
             });
         }
-        mat_vec_mul(h.as_ref(), v, out);
+        so_linalg::mat_vec_mul_into(h.as_ref(), v, out)?;
         Ok(())
     }
 }
@@ -585,33 +585,6 @@ pub(crate) fn vec_dot(a: &[f64], b: &[f64]) -> f64 {
 #[inline]
 pub(crate) fn inf_norm(v: &[f64]) -> f64 {
     v.iter().fold(0.0_f64, |acc, &x| acc.max(x.abs()))
-}
-
-/// Dense matrix-vector product `out = a * v`.
-pub(crate) fn mat_vec_mul(a: so_linalg::MatRef<'_, f64>, v: &[f64], out: &mut [f64]) {
-    let m = a.nrows();
-    let n = a.ncols();
-    out.fill(0.0);
-    for (j, &vj) in v.iter().enumerate().take(n) {
-        if vj != 0.0 {
-            for (i, slot) in out.iter_mut().enumerate().take(m) {
-                *slot += a[(i, j)] * vj;
-            }
-        }
-    }
-}
-
-/// Dense transposed matrix-vector product `out = a^T * v`.
-pub(crate) fn mat_t_vec_mul(a: so_linalg::MatRef<'_, f64>, v: &[f64], out: &mut [f64]) {
-    let m = a.nrows();
-    let n = a.ncols();
-    for (j, slot) in out.iter_mut().enumerate().take(n) {
-        let mut sum = 0.0_f64;
-        for (i, &vi) in v.iter().enumerate().take(m) {
-            sum += a[(i, j)] * vi;
-        }
-        *slot = sum;
-    }
 }
 
 #[cfg(test)]

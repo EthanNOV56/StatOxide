@@ -830,24 +830,14 @@ pub fn center_gram_sufficient_stats(
         .map(|(&xy, &sx)| xy - sx * y_mean)
         .collect();
 
-    if !g_c.as_ref().is_all_finite() || c_c.iter().any(|v| !v.is_finite()) {
+    if so_linalg::validate_finite_mat("g_c", g_c.as_ref()).is_err()
+        || c_c.iter().any(|v| !v.is_finite())
+    {
         return Err(SoError::NumericalInstability(
             "center_gram_sufficient_stats: centered sufficient statistics overflowed".to_owned(),
         ));
     }
     Ok((g_c, c_c, x_mean, y_mean))
-}
-
-#[inline]
-fn exact_pow2_scale_optim(v: f64) -> f64 {
-    debug_assert!(v.is_finite() && v > 0.0);
-    if v >= f64::MIN_POSITIVE {
-        f64::from_bits(v.to_bits() & 0x7ff0_0000_0000_0000)
-    } else {
-        let bits = v.to_bits();
-        let highest_bit = 63 - bits.leading_zeros();
-        f64::from_bits(1_u64 << highest_bit)
-    }
 }
 
 impl GramSufficientStats<'_> {
@@ -972,7 +962,7 @@ impl GramSufficientStats<'_> {
 
         let d_ref = if d_max > 0.0 { d_max } else { g_max };
         let s_d = if !(1.0e-150..=1.0e150).contains(&d_ref) {
-            exact_pow2_scale_optim(d_ref)
+            so_linalg::exact_pow2_scale(d_ref)
         } else {
             1.0
         };
@@ -1008,7 +998,7 @@ impl GramSufficientStats<'_> {
         let lam_max = evals[p - 1].max(0.0);
         let lam_ref = if lam_max > 0.0 { lam_max } else { g_max };
         let s_lam = if lam_ref > 0.0 && !(1.0e-150..=1.0e150).contains(&lam_ref) {
-            exact_pow2_scale_optim(lam_ref)
+            so_linalg::exact_pow2_scale(lam_ref)
         } else {
             1.0
         };
@@ -1019,9 +1009,9 @@ impl GramSufficientStats<'_> {
         }
 
         let eigenvalues: Vec<f64> = evals.iter().map(|&ev| ev.max(0.0)).collect();
-        let eigenvectors = eig.eigenvectors().to_owned();
+        let eigenvectors = eig.eigenvectors().to_owned_mat();
         let g_psd = if lam_min < 0.0 {
-            eig.nearest_psd(0.0)
+            eig.nearest_psd(0.0)?
         } else {
             g_sym
         };
@@ -1077,13 +1067,13 @@ fn build_gram_enet_problem<'a>(
         if (0.5..=2.0).contains(&a_max_est) {
             (Mat::from_fn(p, p, |i, j| validated.g_psd[(i, j)] / nf), 1.0)
         } else if a_max_est >= f64::MIN_POSITIVE {
-            let sa = exact_pow2_scale_optim(a_max_est);
+            let sa = so_linalg::exact_pow2_scale(a_max_est);
             let mat = Mat::from_fn(p, p, |i, j| (validated.g_psd[(i, j)] / sa) / nf);
             (mat, sa)
         } else {
             // Subnormal-safe scaling: divide by power-of-two g-scale before dividing by n.
-            let sg = exact_pow2_scale_optim(g_max);
-            let n_p2 = exact_pow2_scale_optim(nf);
+            let sg = so_linalg::exact_pow2_scale(g_max);
+            let n_p2 = so_linalg::exact_pow2_scale(nf);
             let sa = sg / n_p2;
             let n_ratio = n_p2 / nf;
             let mat = Mat::from_fn(p, p, |i, j| (validated.g_psd[(i, j)] / sg) * n_ratio);
@@ -1100,11 +1090,11 @@ fn build_gram_enet_problem<'a>(
         if (0.5..=2.0).contains(&b_max_est) {
             (gram.xty.iter().map(|&v| v / nf).collect(), 1.0)
         } else if b_max_est >= f64::MIN_POSITIVE {
-            let sb = exact_pow2_scale_optim(b_max_est);
+            let sb = so_linalg::exact_pow2_scale(b_max_est);
             (gram.xty.iter().map(|&v| (v / sb) / nf).collect(), sb)
         } else {
-            let sc = exact_pow2_scale_optim(c_max);
-            let n_p2 = exact_pow2_scale_optim(nf);
+            let sc = so_linalg::exact_pow2_scale(c_max);
+            let n_p2 = so_linalg::exact_pow2_scale(nf);
             let sb = sc / n_p2;
             let n_ratio = n_p2 / nf;
             (
@@ -2099,7 +2089,7 @@ mod tests {
         }
         .validate_psd()
         .unwrap();
-        assert!(v_near_max.g_psd.as_ref().is_all_finite());
+        assert!(so_linalg::validate_finite_mat("PSD Gram", v_near_max.g_psd.as_ref()).is_ok());
         assert!(
             v_near_max
                 .eigenvalues

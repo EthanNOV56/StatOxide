@@ -990,6 +990,22 @@ def test_dist_zero_oracle_continuous_7_families(
     _assert_close(res["isf"], sc_dist.isf(probs), rtol=tol, atol=tol, label=f"{name} isf")
 
     sc_m, sc_v, sc_s, sc_k = sc_dist.stats(moments="mvsk")
+    if name == "truncated_normal":
+        # SciPy 1.18.1 loses 8.1e-9 in the fourth standardized moment on
+        # [-10, -6]. Integrate centered moments directly for all three cases.
+        with mp.workdps(70):
+            lo, hi = sc_dist.support()
+            mu, sigma = mp.mpf(params["mu"]), mp.mpf(params["sigma"])
+
+            def integral(center: mp.mpf, power: int) -> mp.mpf:
+                return mp.quad(
+                    lambda x: (x - center) ** power * mp.exp(-((x - mu) / sigma) ** 2 / 2),
+                    [lo, hi],
+                )
+
+            mass = integral(mu, 0)
+            mean = mu + integral(mu, 1) / mass
+            sc_k = float(mass * integral(mean, 4) / integral(mean, 2) ** 2 - 3)
     for field, sc_val in [
         ("mean", float(sc_m)),
         ("variance", float(sc_v)),

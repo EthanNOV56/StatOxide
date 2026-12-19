@@ -236,7 +236,7 @@ impl SurModel {
         }
 
         let max_iters = if config.iterated { config.max_iter } else { 1 };
-        let mut sigma = compute_sigma_matrix(residuals.as_ref(), equations, config.debiased_sigma);
+        let mut sigma = compute_sigma_matrix(residuals.as_ref(), equations, config.debiased_sigma)?;
         let mut vcov = Mat::<f64>::zeros(k_total, k_total);
         let mut iterations = 0usize;
         let mut converged = !config.iterated;
@@ -268,7 +268,7 @@ impl SurModel {
                     residuals[(i, eq_idx)] = eq.y[i] - fit_m[i];
                 }
             }
-            sigma = compute_sigma_matrix(residuals.as_ref(), equations, config.debiased_sigma);
+            sigma = compute_sigma_matrix(residuals.as_ref(), equations, config.debiased_sigma)?;
 
             if config.iterated && max_diff <= config.tol {
                 converged = true;
@@ -460,7 +460,7 @@ impl ThreeSlsModel {
 
         // Stage 3: Cholesky-whitened stacked QR over projected designs X_hat_m.
         let max_iters = if config.iterated { config.max_iter } else { 1 };
-        let mut sigma = compute_sigma_matrix(residuals.as_ref(), equations, config.debiased_sigma);
+        let mut sigma = compute_sigma_matrix(residuals.as_ref(), equations, config.debiased_sigma)?;
         let mut vcov = Mat::<f64>::zeros(k_total, k_total);
         let mut iterations = 0usize;
         let mut converged = !config.iterated;
@@ -496,7 +496,7 @@ impl ThreeSlsModel {
                     residuals[(i, eq_idx)] = eq.y[i] - fit_m[i];
                 }
             }
-            sigma = compute_sigma_matrix(residuals.as_ref(), equations, config.debiased_sigma);
+            sigma = compute_sigma_matrix(residuals.as_ref(), equations, config.debiased_sigma)?;
 
             if config.iterated && max_diff <= config.tol {
                 converged = true;
@@ -575,10 +575,10 @@ fn compute_sigma_matrix(
     residuals: MatRef<'_, f64>,
     equations: &[SystemEquation<'_>],
     debiased: bool,
-) -> Mat<f64> {
+) -> SoResult<Mat<f64>> {
     let n = residuals.nrows();
     let m = residuals.ncols();
-    let ete = gram_xtx(residuals);
+    let ete = gram_xtx(residuals)?;
     let mut sigma = Mat::<f64>::zeros(m, m);
     for b in 0..m {
         for a in b..m {
@@ -594,7 +594,7 @@ fn compute_sigma_matrix(
             sigma[(b, a)] = val;
         }
     }
-    sigma
+    Ok(sigma)
 }
 
 fn whiten_system_qr(
@@ -654,8 +654,8 @@ fn compute_mcelroy_r2(
         }
     }
 
-    let ete = gram_xtx(residuals);
-    let yty = gram_xtx(y_centered.as_ref());
+    let ete = gram_xtx(residuals)?;
+    let yty = gram_xtx(y_centered.as_ref())?;
     let mut num = 0.0_f64;
     let mut den = 0.0_f64;
     for a in 0..m {
@@ -1001,12 +1001,12 @@ impl FamaMacBeth {
             *slot = s / tf;
         }
         let f_centered = Mat::from_fn(t_len, k_factors, |t, k| f_sorted[(t, k)] - f_mean[k]);
-        let ftf = gram_xtx(f_centered.as_ref());
+        let ftf = gram_xtx(f_centered.as_ref())?;
         let sigma_f_mle = Mat::from_fn(k_factors, k_factors, |i, j| ftf[(i, j)] / tf);
         let sigma_f_unbiased = Mat::from_fn(k_factors, k_factors, |i, j| ftf[(i, j)] / (tf - 1.0));
 
         // Residual covariances (MLE 1/T for GRS; unbiased 1/(T-K-1) for Shanken).
-        let ete = gram_xtx(ts_resid.as_ref());
+        let ete = gram_xtx(ts_resid.as_ref())?;
         let sigma_e_mle = Mat::from_fn(n_assets, n_assets, |i, j| ete[(i, j)] / tf);
         let df_ts = (t_len - k_factors - 1) as f64;
         let sigma_e_unbiased = Mat::from_fn(n_assets, n_assets, |i, j| ete[(i, j)] / df_ts);
@@ -1090,7 +1090,7 @@ impl FamaMacBeth {
         // Classical Fama-MacBeth covariance: (1 / (T * (T - 1))) * sum (lambda_t - bar_lambda)(...)'.
         let lambda_centered =
             Mat::from_fn(t_len, p_cs, |t, j| lambda_series[(t, j)] - risk_premia[j]);
-        let ltl = gram_xtx(lambda_centered.as_ref());
+        let ltl = gram_xtx(lambda_centered.as_ref())?;
         let mut vcov_fm = Mat::from_fn(p_cs, p_cs, |i, j| ltl[(i, j)] / (tf * (tf - 1.0)));
         symmetrize(&mut vcov_fm);
 

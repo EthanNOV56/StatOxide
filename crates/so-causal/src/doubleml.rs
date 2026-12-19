@@ -295,7 +295,7 @@ pub(crate) fn validate_dml_jacobian_mat(
         .zip(c_scales.iter())
         .map(|(&t, &sc)| t / sc)
         .collect();
-    let inv_eq = lu.inverse();
+    let inv_eq = lu.inverse()?;
     let j_inv = Mat::from_fn(p, p, |i, j| inv_eq[(i, j)] / (c_scales[i] * r_scales[j]));
     Ok((theta, j_inv))
 }
@@ -887,7 +887,7 @@ fn check_matrix_loco_cr0(
         }
         return Ok(out);
     }
-    let hat_diag = qr.hat_diag();
+    let hat_diag = qr.hat_diag()?;
     check_design_cr0_estimability(
         context,
         x,
@@ -1009,7 +1009,7 @@ fn check_dml_plr_loco_cr0(
             let j_eq_inv = match LuSolver::factor(j_eq.as_ref())
                 .and_then(|lu| lu.solve_mat(Mat::<f64>::identity(p_d, p_d).as_ref()))
             {
-                Ok(inv) if inv.as_ref().is_all_finite() => inv,
+                Ok(inv) if so_linalg::validate_finite_mat("inv", inv.as_ref()).is_ok() => inv,
                 _ => {
                     return Ok(vec![
                         Cr0Estimability::NumericalUncertainty(

@@ -22,11 +22,9 @@ use arborsum_core::config::{MAX_LEAF_WISE_DEPTH, MAX_LEAF_WISE_LEAVES};
 use arborsum_core::{
     ArborError, BinningConfig, BoostingConfig, ColMajorView, DeterminismConfig, MAX_POOL_THREADS,
     ObjectiveSpec, ParallelismConfig, PostTransform, RegularizationConfig, RowBlockView,
-    ThreadPool, TreeEnsemble, TreeGrowthConfig, TreeGrowthPolicy,
+    RowMajorView, ThreadPool, TreeEnsemble, TreeGrowthConfig, TreeGrowthPolicy,
 };
-use arborsum_gbdt::{
-    BuiltinMetric, EvalSet, EvalTargets, FitOptions, GbdtBooster, Metric, TrainingMetric,
-};
+use arborsum_gbdt::{BuiltinMetric, EvalSet, EvalTargets, FitOptions, GbdtBooster, Metric};
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, SoRng, validate_non_negative, validate_positive};
 use so_linalg::MatRef;
@@ -352,29 +350,39 @@ fn gather<T: Copy>(values: &[T], rows: Option<&[usize]>) -> Vec<T> {
     }
 }
 
-/// Pack `x[rows, :]` into a contiguous column-major `f64` buffer for [`ColMajorView`].
-fn pack_col_major(x: MatRef<'_, f64>, rows: Option<&[usize]>) -> Vec<f64> {
+/// Borrow either native layout, packing only selected rows or unsupported strides.
+fn feature_block<'a>(
+    x: MatRef<'a, f64>,
+    rows: Option<&[usize]>,
+    scratch: &'a mut Vec<f64>,
+) -> SoResult<RowBlockView<'a>> {
     let p = x.ncols();
-    match rows {
-        Some(r) => {
-            let mut out = Vec::with_capacity(r.len() * p);
-            for j in 0..p {
-                out.extend(r.iter().map(|&i| x[(i, j)]));
-            }
-            out
+    let n = rows.map_or(x.nrows(), <[usize]>::len);
+    let map_error = |e| arbor_err("HistGbdt::feature_block", e);
+    if rows.is_none() {
+        if let Some(data) = x.try_as_row_major_slice() {
+            return RowMajorView::try_new(data, n, p)
+                .map(RowBlockView::RowMajorF64)
+                .map_err(map_error);
         }
-        None => {
-            let n = x.nrows();
-            let mut out = Vec::with_capacity(n * p);
-            for j in 0..p {
-                match x.col(j).try_as_col_major() {
-                    Some(col) => out.extend_from_slice(col.as_slice()),
-                    None => out.extend((0..n).map(|i| x[(i, j)])),
-                }
-            }
-            out
+        if let Some((data, stride)) = x.try_strided_col_major() {
+            return ColMajorView::try_new_strided(data, n, p, stride)
+                .map(RowBlockView::ColMajorF64)
+                .map_err(map_error);
         }
     }
+    scratch.clear();
+    scratch.reserve(n * p);
+    for j in 0..p {
+        if let Some(indices) = rows {
+            scratch.extend(indices.iter().map(|&i| x[(i, j)]));
+        } else {
+            scratch.extend((0..n).map(|i| x[(i, j)]));
+        }
+    }
+    ColMajorView::try_new(scratch, n, p)
+        .map(RowBlockView::ColMajorF64)
+        .map_err(map_error)
 }
 
 /// Exact affine target normalization `t = (y - shift) / s`, where `s = unit_scale` normally
@@ -534,7 +542,7 @@ fn boosting_config(
     })?;
     // Split-stage units: gradients scale with `grad_unit`, Hessians and weights with `w_factor`;
     // `arborsum` gains are `-2 * delta_obj`, hence the factor `2` on `min_split_gain`.
-    let mut min_split_gain = scale_nonneg_param(
+    let min_split_gain = scale_nonneg_param(
         2.0,
         config.min_split_gain,
         w_factor,
@@ -542,20 +550,11 @@ fn boosting_config(
         grad_doubled,
         2,
     );
-    let policy = if config.max_depth == 0 {
-        // Root-only stumps: arborsum requires `max_depth >= 1`, so forbid every split instead.
-        min_split_gain = f64::MAX;
-        TreeGrowthPolicy::LeafWise {
-            num_leaves,
-            max_depth: Some(1),
-        }
-    } else {
-        TreeGrowthPolicy::LeafWise {
-            num_leaves,
-            max_depth: u32::try_from(config.max_depth)
-                .ok()
-                .filter(|&d| d <= MAX_LEAF_WISE_DEPTH),
-        }
+    let policy = TreeGrowthPolicy::LeafWise {
+        num_leaves,
+        max_depth: u32::try_from(config.max_depth)
+            .ok()
+            .filter(|&d| d <= MAX_LEAF_WISE_DEPTH),
     };
     let growth = TreeGrowthConfig::new()
         .with_policy(policy)
@@ -619,44 +618,40 @@ fn boosting_config(
     Ok((cfg, objective))
 }
 
-/// Smallest tree count `k` (`0` = init score only) minimizing the holdout loss, using the
-/// relative improvement tolerance `64 * EPS * |best|` and `patience` stale rounds.
-fn select_best_tree_count(baseline: f64, history: &[TrainingMetric], patience: usize) -> usize {
-    let mut best = baseline;
-    let mut best_k = 0usize;
-    let mut stale = 0usize;
-    for (i, m) in history.iter().enumerate() {
-        let tol = 64.0 * f64::EPSILON * best.abs();
-        if m.loss < best - tol {
-            best = m.loss;
-            best_k = i + 1;
-            stale = 0;
-        } else {
-            stale += 1;
-            if stale >= patience {
-                break;
-            }
-        }
-    }
-    best_k
+/// ArborSum tracks strict improvements, including iteration zero. Present near ties
+/// as ties so the original relative tolerance applies to both patience and rollback.
+#[derive(Debug)]
+struct HoldoutLoss {
+    metric: BuiltinMetric,
+    best: std::sync::Mutex<Option<f64>>,
 }
 
-/// Normalized total split-gain importances over every tree in `ensemble`.
-fn gain_importances(ensemble: &TreeEnsemble, n_features: usize) -> Vec<f64> {
-    let mut imp = vec![0.0_f64; n_features];
-    for tree in ensemble.trees() {
-        if let Some(stats) = tree.stats() {
-            for (node, stat) in tree.nodes().iter().zip(stats.iter()) {
-                if !node.is_leaf()
-                    && let Some(slot) = imp.get_mut(node.feature as usize)
-                {
-                    *slot += stat.split_gain.max(0.0);
-                }
-            }
-        }
+impl Metric for HoldoutLoss {
+    fn name(&self) -> &'static str {
+        self.metric.name()
     }
-    normalize_importances(&mut imp);
-    imp
+    fn validate_targets(&self, eval: &EvalTargets<'_>, n: usize) -> Result<(), ArborError> {
+        self.metric.validate_targets(eval, n)
+    }
+    fn evaluate(
+        &self,
+        raw: &[f64],
+        eval: &EvalTargets<'_>,
+        pool: &ThreadPool,
+    ) -> Result<f64, ArborError> {
+        let loss = self.metric.evaluate(raw, eval, pool)?;
+        let mut best = self.best.lock().map_err(|_| ArborError::InvalidData {
+            context: "HistGbdt::holdout",
+            reason: "validation state poisoned".to_owned(),
+        })?;
+        if let Some(prev) = *best
+            && loss >= prev - 64.0 * f64::EPSILON * prev.abs()
+        {
+            return Ok(if loss < prev { prev } else { loss });
+        }
+        *best = Some(loss);
+        Ok(loss)
+    }
 }
 
 /// Split indices into deterministic `(train_rows, val_rows)` when early stopping is active.
@@ -832,10 +827,11 @@ impl GbdtEnsembleCore {
         };
         let x_val_rows = map_to_orig(&val_local);
 
-        let x_tr = pack_col_major(x, x_tr_rows.as_deref());
+        let mut train_buf = Vec::new();
+        let train_view = feature_block(x, x_tr_rows.as_deref(), &mut train_buf)?;
         let t_tr: Vec<f32> = y_tr.iter().map(|&v| scale.normalize(v)).collect();
 
-        let x_val = pack_col_major(x, Some(&x_val_rows));
+        let mut val_buf = Vec::new();
         let t_val: Vec<f32> = val_local
             .iter()
             .map(|&k| scale.normalize(y_active[k]))
@@ -844,52 +840,32 @@ impl GbdtEnsembleCore {
             .as_deref()
             .map(|wf| gather(wf, Some(&val_local)));
 
-        let train_view = ColMajorView::try_new(&x_tr, n_tr, p).map_err(|e| arbor_err(CTX, e))?;
+        let metric;
         let mut options = FitOptions::new();
         if let Some(w) = w_tr_f32.as_deref() {
             options = options.with_sample_weight(w);
         }
         if has_val {
-            let val_view =
-                ColMajorView::try_new(&x_val, val_local.len(), p).map_err(|e| arbor_err(CTX, e))?;
-            let mut eval_set = EvalSet::from_block(RowBlockView::ColMajorF64(val_view), &t_val);
+            let val_view = feature_block(x, Some(&x_val_rows), &mut val_buf)?;
+            metric = HoldoutLoss {
+                metric: BuiltinMetric::default_for_objective(&objective)
+                    .map_err(|e| arbor_err(CTX, e))?,
+                best: std::sync::Mutex::new(None),
+            };
+            let mut eval_set = EvalSet::from_block(val_view, &t_val).with_metric(&metric);
             if let Some(w) = w_val_f32.as_deref() {
                 eval_set = eval_set.with_sample_weight(w);
             }
             options = options.with_eval_set(eval_set);
         }
         let model = booster
-            .fit_block_with_pool(RowBlockView::ColMajorF64(train_view), &t_tr, options, &pool)
+            .fit_block_with_pool(train_view, &t_tr, options, &pool)
             .map_err(|e| arbor_err(CTX, e))?;
 
-        let fitted = model.ensemble();
-        let base = fitted.base_scores().first().copied().ok_or_else(|| {
-            SoError::NumericalInstability(format!("{CTX}: fitted ensemble has no base score"))
-        })?;
-        let all_trees = fitted.trees();
-        let kept = if has_val {
-            let metric =
-                BuiltinMetric::default_for_objective(&objective).map_err(|e| arbor_err(CTX, e))?;
-            let mut targets = EvalTargets::new(&t_val);
-            if let Some(w) = w_val_f32.as_deref() {
-                targets = targets.with_weights(w);
-            }
-            let baseline = metric
-                .evaluate(&vec![base; val_local.len()], &targets, &pool)
-                .map_err(|e| arbor_err(CTX, e))?;
-            let patience = config.early_stopping_rounds.unwrap_or(usize::MAX);
-            select_best_tree_count(baseline, model.eval_metrics(), patience).min(all_trees.len())
-        } else {
-            all_trees.len()
-        };
-        let ensemble = TreeEnsemble::try_new(
-            p,
-            vec![base],
-            PostTransform::Identity,
-            all_trees[..kept].to_vec(),
-        )
-        .map_err(|e| arbor_err(CTX, e))?;
-        let feature_importances = gain_importances(&ensemble, p);
+        let ensemble = model.ensemble().clone();
+        let kept = ensemble.num_trees();
+        let mut feature_importances = model.feature_importance_gain().to_vec();
+        normalize_importances(&mut feature_importances);
 
         Ok(Self {
             n_features: p,
@@ -907,29 +883,35 @@ impl GbdtEnsembleCore {
         if n == 0 {
             return Ok(Vec::new());
         }
-        let data = pack_col_major(x, None);
-        let view =
-            ColMajorView::try_new(&data, n, self.n_features).map_err(|e| arbor_err(CTX, e))?;
+        let mut scratch = Vec::new();
+        let block = feature_block(x, None, &mut scratch)?;
         let work = n.saturating_mul(self.ensemble.num_trees().max(1));
         let threads = if work < PREDICT_PARALLEL_WORK {
             1
         } else {
             arbor_threads()
         };
-        let pool = ThreadPool::new(threads).map_err(|e| arbor_err(CTX, e))?;
-        let raw = self
-            .ensemble
-            .predict_block(RowBlockView::ColMajorF64(view), true, &pool)
-            .map_err(|e| arbor_err(CTX, e))?;
-        let mut preds = Vec::with_capacity(raw.len());
-        for r in raw {
-            let pred = self.scale.denormalize(r);
+        let mut preds = if let RowBlockView::RowMajorF64(view) = block
+            && threads == 1
+        {
+            let mut out = vec![0.0; n];
+            self.ensemble
+                .predict_row_major_f64_seq_into(view, true, &mut out)
+                .map_err(|e| arbor_err(CTX, e))?;
+            out
+        } else {
+            let pool = ThreadPool::new(threads).map_err(|e| arbor_err(CTX, e))?;
+            self.ensemble
+                .predict_block(block, true, &pool)
+                .map_err(|e| arbor_err(CTX, e))?
+        };
+        for pred in &mut preds {
+            *pred = self.scale.denormalize(*pred);
             if !pred.is_finite() {
                 return Err(SoError::NumericalInstability(format!(
                     "{CTX}: prediction overflowed finite f64 range"
                 )));
             }
-            preds.push(pred);
         }
         Ok(preds)
     }
@@ -1148,5 +1130,80 @@ impl ClassifierFactory for HistGbdtClassifierFactory {
         cfg.loss = GbdtLoss::LogLoss;
         cfg.seed = seed;
         Ok(Box::new(HistGbdtClassifier::fit(x, y, weights, &cfg)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use so_linalg::Mat;
+
+    #[test]
+    fn native_layouts_borrow_and_predict_identically() -> SoResult<()> {
+        let n = 80;
+        let x = Mat::from_fn(n, 2, |i, j| ((i * (j + 1)) % 17) as f64);
+        let y: Vec<_> = (0..n).map(|i| x[(i, 0)] - x[(i, 1)]).collect();
+        let row = so_linalg::mat_to_row_major(x.as_ref());
+        let row_view = so_linalg::mat_ref_row_major(&row, n, 2)?;
+        let padded = Mat::from_fn(n + 3, 2, |i, j| if i < n { x[(i, j)] } else { f64::NAN });
+        let padded_view = padded
+            .as_ref()
+            .subrows(0, n)
+            .map_err(so_linalg::map_error)?;
+        let mut scratch = Vec::new();
+        assert!(
+            matches!(feature_block(row_view,None,&mut scratch)?,RowBlockView::RowMajorF64(view) if view.data().as_ptr()==row.as_ptr())
+        );
+        assert!(
+            matches!(feature_block(padded_view,None,&mut scratch)?,RowBlockView::ColMajorF64(view) if view.col_stride()==n+3)
+        );
+        assert_eq!(scratch.capacity(), 0);
+        let cfg = GbdtConfig {
+            n_estimators: 5,
+            min_child_samples: 3,
+            ..Default::default()
+        };
+        let model = HistGbdtRegressor::fit(padded_view, &y, None, &cfg)?;
+        let expected = model.predict(x.as_ref())?;
+        assert!(expected.windows(2).any(|v| v[0] != v[1]));
+        assert_eq!(model.predict(row_view)?, expected);
+        assert_eq!(model.predict(padded_view)?, expected);
+        assert_eq!(
+            HistGbdtRegressor::fit(row_view, &y, None, &cfg)?.predict(row_view)?,
+            expected
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn holdout_tolerance_preserves_first_near_tie() -> Result<(), ArborError> {
+        let loss = HoldoutLoss {
+            metric: BuiltinMetric::default_for_objective(&ObjectiveSpec::L2)?,
+            best: std::sync::Mutex::new(None),
+        };
+        let pool = ThreadPool::new(1)?;
+        let eval = EvalTargets::new(&[0.0]);
+        assert_eq!(loss.evaluate(&[1.0], &eval, &pool)?, 1.0);
+        assert_eq!(loss.evaluate(&[1.0 - f64::EPSILON], &eval, &pool)?, 1.0);
+        assert_eq!(loss.evaluate(&[0.5], &eval, &pool)?, 0.5);
+        Ok(())
+    }
+
+    #[test]
+    fn quantile_leaf_renewal_uses_residual_units() -> SoResult<()> {
+        let x = Mat::from_fn(100, 1, |i, _| if i >= 50 { 1.0 } else { 0.0 });
+        let y: Vec<_> = (0..100).map(|i| if i < 50 { -2.0 } else { 8.0 }).collect();
+        let cfg = GbdtConfig {
+            loss: GbdtLoss::Quantile { tau: 0.5 },
+            n_estimators: 1,
+            max_depth: 1,
+            learning_rate: 1.0,
+            reg_lambda: 100.0,
+            monotone_constraints: Some(vec![1]),
+            ..Default::default()
+        };
+        let model = HistGbdtRegressor::fit(x.as_ref(), &y, None, &cfg)?;
+        assert_eq!(model.predict(x.as_ref())?, y);
+        Ok(())
     }
 }

@@ -9,7 +9,7 @@ use so_linalg::{
     col_to_vec, gram_xtwx, l2_norm, validate_finite_mat,
 };
 
-use crate::traits::{OptimStatus, mat_t_vec_mul, mat_vec_mul, vec_dot};
+use crate::traits::{OptimStatus, vec_dot};
 
 /// Configuration for Mehrotra primal-dual interior-point LP and QP solvers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -139,7 +139,7 @@ fn factor_regularized_spd(m_unreg: MatRef<'_, f64>) -> SoResult<CholeskySolver> 
     let n = m_unreg.nrows();
     let shifts = [0.0, 1e-13, 1e-11, 1e-9, 1e-7, 1e-5, 1e-3];
 
-    let mut work = m_unreg.to_owned();
+    let mut work = m_unreg.to_owned_mat();
     for &shift in &shifts {
         if shift > 0.0 {
             for i in 0..n {
@@ -168,7 +168,7 @@ fn solve_spd_refined(
     let mut mx = vec![0.0_f64; n];
     let mut res = vec![0.0_f64; n];
     for _ in 0..2 {
-        mat_vec_mul(m_unreg, &x, &mut mx);
+        so_linalg::mat_vec_mul_into(m_unreg, &x, &mut mx)?;
         for ((ri, &bi), &mxi) in res.iter_mut().zip(rhs.iter()).zip(mx.iter()) {
             *ri = bi - mxi;
         }
@@ -181,7 +181,7 @@ fn solve_spd_refined(
         for (xc, &dc) in x_cand.iter_mut().zip(corr.iter()) {
             *xc += dc;
         }
-        mat_vec_mul(m_unreg, &x_cand, &mut mx);
+        so_linalg::mat_vec_mul_into(m_unreg, &x_cand, &mut mx)?;
         let mut new_res_sq = 0.0_f64;
         for (&bi, &mxi) in rhs.iter().zip(mx.iter()) {
             let d = bi - mxi;
@@ -248,13 +248,13 @@ fn solve_lp_kkt(
     }
 
     let mut av = vec![0.0_f64; m];
-    mat_vec_mul(ctx.a, &v, &mut av);
+    so_linalg::mat_vec_mul_into(ctx.a, &v, &mut av)?;
     let rhs: Vec<f64> = rp.iter().zip(av.iter()).map(|(&r, &a)| r + a).collect();
 
     let dy = solve_spd_refined(ctx.chol, ctx.m_unreg, &rhs)?;
 
     let mut at_dy = vec![0.0_f64; n];
-    mat_t_vec_mul(ctx.a, &dy, &mut at_dy);
+    so_linalg::mat_vec_mul_into(ctx.a.transpose(), &dy, &mut at_dy)?;
 
     let mut ds = vec![0.0_f64; n];
     let mut dx = vec![0.0_f64; n];
@@ -328,13 +328,13 @@ pub fn solve_lp(
     let aat_chol = factor_regularized_spd(aat.as_ref())?;
     let u = solve_spd_refined(&aat_chol, aat.as_ref(), b)?;
     let mut x = vec![0.0_f64; n];
-    mat_t_vec_mul(a, &u, &mut x);
+    so_linalg::mat_vec_mul_into(a.transpose(), &u, &mut x)?;
 
     let mut ac = vec![0.0_f64; m];
-    mat_vec_mul(a, c, &mut ac);
+    so_linalg::mat_vec_mul_into(a, c, &mut ac)?;
     let mut y = solve_spd_refined(&aat_chol, aat.as_ref(), &ac)?;
     let mut at_y = vec![0.0_f64; n];
-    mat_t_vec_mul(a, &y, &mut at_y);
+    so_linalg::mat_vec_mul_into(a.transpose(), &y, &mut at_y)?;
     let mut s: Vec<f64> = c
         .iter()
         .zip(at_y.iter())
@@ -381,8 +381,8 @@ pub fn solve_lp(
     let mut complementarity = f64::INFINITY;
 
     for iter in 0..config.max_iter {
-        mat_vec_mul(a, &x, &mut ax);
-        mat_t_vec_mul(a, &y, &mut at_y);
+        so_linalg::mat_vec_mul_into(a, &x, &mut ax)?;
+        so_linalg::mat_vec_mul_into(a.transpose(), &y, &mut at_y)?;
         for ((rpi, &bi), &axi) in rp.iter_mut().zip(b.iter()).zip(ax.iter()) {
             *rpi = bi - axi;
         }
@@ -612,13 +612,13 @@ fn solve_qr_schur_step(
         *q_xi_i = (di * si * (yi - xbi) + di * wi * rui + si * cdz_i - di * csw_i) / den_i;
     }
 
-    mat_t_vec_mul(ctx.x, &out.q_xi, &mut out.rhs);
+    so_linalg::mat_vec_mul_into(ctx.x.transpose(), &out.q_xi, &mut out.rhs)?;
     for (rhs_j, &rb_j) in out.rhs.iter_mut().zip(ctx.r_b.iter()) {
         *rhs_j -= rb_j;
     }
 
     ctx.factor.solve_into(ctx.xqx, &out.rhs, &mut out.db)?;
-    mat_vec_mul(ctx.x, &out.db, &mut out.xdb);
+    so_linalg::mat_vec_mul_into(ctx.x, &out.db, &mut out.xdb)?;
 
     for (
         (((dd_i, ds_i), (dz_i, dw_i)), ((&q_xi_i, &qi), (&xdb_i, &rui))),
@@ -726,7 +726,7 @@ pub fn solve_quantile_lp(
         };
 
     let mut xb = vec![0.0_f64; n];
-    mat_vec_mul(x, &beta, &mut xb);
+    so_linalg::mat_vec_mul_into(x, &beta, &mut xb)?;
     let mean_abs_r: f64 = y
         .iter()
         .zip(xb.iter())
@@ -768,8 +768,8 @@ pub fn solve_quantile_lp(
     let mut complementarity = f64::INFINITY;
 
     for iter in 0..config.max_iter {
-        mat_vec_mul(x, &beta, &mut xb);
-        mat_t_vec_mul(x, &d, &mut xtd);
+        so_linalg::mat_vec_mul_into(x, &beta, &mut xb)?;
+        so_linalg::mat_vec_mul_into(x.transpose(), &d, &mut xtd)?;
 
         for ((rb_j, &beq_j), &xtd_j) in r_b.iter_mut().zip(b_eq.iter()).zip(xtd.iter()) {
             *rb_j = beq_j - xtd_j;
@@ -925,7 +925,7 @@ pub fn solve_quantile_lp(
         }
     }
 
-    mat_vec_mul(x, &beta, &mut xb);
+    so_linalg::mat_vec_mul_into(x, &beta, &mut xb)?;
     let mut check_loss = 0.0_f64;
     for (&yi, &fi) in y.iter().zip(xb.iter()) {
         let r = yi - fi;
@@ -1041,7 +1041,7 @@ impl QpSchurFactor {
 
         // S * dy = A * u - r2
         let mut au = vec![0.0_f64; self.p];
-        mat_vec_mul(a, &u, &mut au);
+        so_linalg::mat_vec_mul_into(a, &u, &mut au)?;
         let rhs_s: Vec<f64> = au
             .iter()
             .zip(r2.iter())
@@ -1051,7 +1051,7 @@ impl QpSchurFactor {
 
         // dx = u - Y * dy
         let mut y_dy = vec![0.0_f64; self.n];
-        mat_vec_mul(y_mat.as_ref(), &dy, &mut y_dy);
+        so_linalg::mat_vec_mul_into(y_mat.as_ref(), &dy, &mut y_dy)?;
         for (ui, &yi) in u.iter_mut().zip(y_dy.iter()) {
             *ui -= yi;
         }
@@ -1075,10 +1075,10 @@ impl QpSchurFactor {
         let mut res2 = vec![0.0_f64; self.p];
 
         for _ in 0..2 {
-            mat_vec_mul(h_aug_unreg, &dx, &mut h_dx);
+            so_linalg::mat_vec_mul_into(h_aug_unreg, &dx, &mut h_dx)?;
             if let Some(a) = eq_a.filter(|m| m.nrows() > 0) {
-                mat_t_vec_mul(a, &dy, &mut at_dy);
-                mat_vec_mul(a, &dx, &mut a_dx);
+                so_linalg::mat_vec_mul_into(a.transpose(), &dy, &mut at_dy)?;
+                so_linalg::mat_vec_mul_into(a, &dx, &mut a_dx)?;
             } else {
                 at_dy.fill(0.0);
             }
@@ -1101,10 +1101,10 @@ impl QpSchurFactor {
             let cand_x: Vec<f64> = dx.iter().zip(cdx.iter()).map(|(&a, &b)| a + b).collect();
             let cand_y: Vec<f64> = dy.iter().zip(cdy.iter()).map(|(&a, &b)| a + b).collect();
 
-            mat_vec_mul(h_aug_unreg, &cand_x, &mut h_dx);
+            so_linalg::mat_vec_mul_into(h_aug_unreg, &cand_x, &mut h_dx)?;
             if let Some(a) = eq_a.filter(|m| m.nrows() > 0) {
-                mat_t_vec_mul(a, &cand_y, &mut at_dy);
-                mat_vec_mul(a, &cand_x, &mut a_dx);
+                so_linalg::mat_vec_mul_into(a.transpose(), &cand_y, &mut at_dy)?;
+                so_linalg::mat_vec_mul_into(a, &cand_x, &mut a_dx)?;
             } else {
                 at_dy.fill(0.0);
             }
@@ -1165,7 +1165,7 @@ fn solve_qp_step(
         *ti = rci / si.max(1e-30) + wi * rgi;
     }
     let mut gt_term = vec![0.0_f64; n];
-    mat_t_vec_mul(ctx.g_mat, &term, &mut gt_term);
+    so_linalg::mat_vec_mul_into(ctx.g_mat.transpose(), &term, &mut gt_term)?;
 
     let r1: Vec<f64> = r_l
         .iter()
@@ -1177,7 +1177,7 @@ fn solve_qp_step(
     let (dx, dy) = ctx.factor.solve_refined(ctx.h_aug, ctx.eq_a, &r1, &r2)?;
 
     let mut g_dx = vec![0.0_f64; m];
-    mat_vec_mul(ctx.g_mat, &dx, &mut g_dx);
+    so_linalg::mat_vec_mul_into(ctx.g_mat, &dx, &mut g_dx)?;
 
     let mut ds = vec![0.0_f64; m];
     let mut dz = vec![0.0_f64; m];
@@ -1313,7 +1313,7 @@ pub fn solve_qp(
         }
     }
     let mut gt_h = vec![0.0_f64; n];
-    mat_t_vec_mul(g_mat, h_vec, &mut gt_h);
+    so_linalg::mat_vec_mul_into(g_mat.transpose(), h_vec, &mut gt_h)?;
     let init_r1: Vec<f64> = c
         .iter()
         .zip(gt_h.iter())
@@ -1326,7 +1326,7 @@ pub fn solve_qp(
         init_factor.solve_refined(h_init.as_ref(), eq_a_ref, &init_r1, &init_r2)?;
 
     let mut gx = vec![0.0_f64; m];
-    mat_vec_mul(g_mat, &x, &mut gx);
+    so_linalg::mat_vec_mul_into(g_mat, &x, &mut gx)?;
     let mut s_tilde: Vec<f64> = h_vec
         .iter()
         .zip(gx.iter())
@@ -1373,18 +1373,18 @@ pub fn solve_qp(
     let mut complementarity = f64::INFINITY;
 
     for iter in 0..config.max_iter {
-        mat_vec_mul(h_sym.as_ref(), &x, &mut hx);
+        so_linalg::mat_vec_mul_into(h_sym.as_ref(), &x, &mut hx)?;
         if let Some((a, b)) = eq_active {
-            mat_t_vec_mul(a, &y, &mut at_y);
-            mat_vec_mul(a, &x, &mut r_a);
+            so_linalg::mat_vec_mul_into(a.transpose(), &y, &mut at_y)?;
+            so_linalg::mat_vec_mul_into(a, &x, &mut r_a)?;
             for (ra, &bi) in r_a.iter_mut().zip(b.iter()) {
                 *ra -= bi;
             }
         } else {
             at_y.fill(0.0);
         }
-        mat_t_vec_mul(g_mat, &z, &mut gt_z);
-        mat_vec_mul(g_mat, &x, &mut gx);
+        so_linalg::mat_vec_mul_into(g_mat.transpose(), &z, &mut gt_z)?;
+        so_linalg::mat_vec_mul_into(g_mat, &x, &mut gx)?;
 
         for ((((rl, &hxi), &ci), &ay), &gz) in r_l
             .iter_mut()
@@ -1531,7 +1531,7 @@ pub fn solve_qp(
         }
     }
 
-    mat_vec_mul(h_sym.as_ref(), &x, &mut hx);
+    so_linalg::mat_vec_mul_into(h_sym.as_ref(), &x, &mut hx)?;
     let objective = 0.5 * vec_dot(&x, &hx) + vec_dot(c, &x);
 
     Ok(QpResult {
@@ -1592,13 +1592,13 @@ fn solve_qp_no_ineq(
     };
 
     let mut hx = vec![0.0_f64; n];
-    mat_vec_mul(h_sym, &x, &mut hx);
+    so_linalg::mat_vec_mul_into(h_sym, &x, &mut hx)?;
     let mut at_y = vec![0.0_f64; n];
     let mut primal_residual = 0.0_f64;
     if let Some((a, b)) = eq {
-        mat_t_vec_mul(a, &y, &mut at_y);
+        so_linalg::mat_vec_mul_into(a.transpose(), &y, &mut at_y)?;
         let mut ax = vec![0.0_f64; p];
-        mat_vec_mul(a, &x, &mut ax);
+        so_linalg::mat_vec_mul_into(a, &x, &mut ax)?;
         let r_a: Vec<f64> = ax
             .iter()
             .zip(b.iter())

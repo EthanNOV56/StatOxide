@@ -388,6 +388,16 @@ def test_linalg_formula_and_optim_submodules() -> None:
     assert np.allclose(evecs @ np.diag(evals) @ evecs.T, a_spd, atol=1e-12)
     pinv = so.linalg.svd_pinv(x_c)
     assert np.allclose(pinv @ x_c, np.eye(2), atol=1e-12)
+    # The two rows give the intercept and slope weights for x = 1, 2, 3, 4.
+    expected = [[1.0, 0.5, 0.0, -0.5], [-0.3, -0.1, 0.1, 0.3]]
+    for result in (pinv, so.linalg.svd_pinv(x_f)):
+        np.testing.assert_allclose(result, expected, rtol=0, atol=1e-13)
+    with pytest.raises(so.StatOxideError, match="invalid input"):
+        so.linalg.svd_pinv(x_f, tol=-1.0)
+    with pytest.raises(so.StatOxideError, match="non-finite input"):
+        so.linalg.svd_pinv(x_c, tol=np.nan)
+    with pytest.raises(ValueError, match="tol"):
+        so.linalg.svd_rank(x_c, tol=np.inf)
     lyap_a = np.array([[0.5, 0.1], [0.0, 0.4]], dtype=np.float64)
     lyap_q = np.eye(2)
     lyap_x = so.linalg.solve_discrete_lyapunov(lyap_a, lyap_q)
@@ -437,6 +447,13 @@ def test_linalg_formula_and_optim_submodules() -> None:
     # Native kernel errors raise StatOxideError
     with pytest.raises(so.StatOxideError):
         so.linalg.cholesky_logdet(np.array([[1.0, 2.0], [2.0, 1.0]]))
+
+
+@pytest.mark.parametrize("product", ["kronecker", "khatri_rao"])
+def test_linalg_product_overflow_raises_statoxide_error(product: str) -> None:
+    largest = np.array([[np.finfo(np.float64).max]])
+    with pytest.raises(so.StatOxideError, match="numerical instability"):
+        getattr(so.linalg, product)(largest, np.array([[2.0]]))
 
 
 def test_stats_and_reg_submodules_smoke() -> None:

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, validate_finite_slice, validate_non_negative};
 use so_linalg::{ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, validate_finite_mat};
 
-use crate::traits::{OptimStatus, inf_norm, mat_vec_mul, serde_opt_mat};
+use crate::traits::{OptimStatus, inf_norm, serde_opt_mat};
 
 /// Model interface for generic IRLS estimation (e.g., Binomial, Poisson, Gamma,
 /// Inverse-Gaussian, and Negative-Binomial GLMs).
@@ -107,13 +107,19 @@ pub struct IrlsResult {
     pub xtwx_pinv: Option<Mat<f64>>,
 }
 
-fn compute_eta(x: MatRef<'_, f64>, beta: &[f64], offset: Option<&[f64]>, out: &mut [f64]) {
-    mat_vec_mul(x, beta, out);
+fn compute_eta(
+    x: MatRef<'_, f64>,
+    beta: &[f64],
+    offset: Option<&[f64]>,
+    out: &mut [f64],
+) -> SoResult<()> {
+    so_linalg::mat_vec_mul_into(x, beta, out)?;
     if let Some(off) = offset {
         for (e, &o) in out.iter_mut().zip(off.iter()) {
             *e += o;
         }
     }
+    Ok(())
 }
 
 fn ridge_deviance_penalty(beta: &[f64], config: &IrlsConfig) -> f64 {
@@ -220,7 +226,7 @@ pub fn solve_irls<M: IrlsModel + ?Sized>(
 
     let mut beta = beta_init.to_vec();
     let mut eta = vec![0.0_f64; n];
-    compute_eta(x, &beta, offset, &mut eta);
+    compute_eta(x, &beta, offset, &mut eta)?;
     if !model.is_valid_eta(&eta) {
         return Err(SoError::InvalidInput(
             "solve_irls: initial beta produces invalid linear predictor eta".to_owned(),
@@ -294,7 +300,7 @@ pub fn solve_irls<M: IrlsModel + ?Sized>(
             for ((bt, &bo), &di) in beta_try.iter_mut().zip(beta.iter()).zip(delta.iter()) {
                 *bt = bo + step * di;
             }
-            compute_eta(x, &beta_try, offset, &mut eta_try);
+            compute_eta(x, &beta_try, offset, &mut eta_try)?;
             if model.is_valid_eta(&eta_try)
                 && let Ok(d_try) = model.deviance(&eta_try)
                 && d_try.is_finite()

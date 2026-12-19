@@ -183,12 +183,12 @@ fn build_working_corr_matrix(
     phi: f64,
     p: usize,
     max_m: usize,
-) -> (Mat<f64>, f64) {
+) -> SoResult<(Mat<f64>, f64)> {
     if max_m <= 1 {
-        return (Mat::<f64>::identity(max_m.max(1), max_m.max(1)), 0.0);
+        return Ok((Mat::<f64>::identity(max_m.max(1), max_m.max(1)), 0.0));
     }
     let phi_safe = phi.max(1e-12);
-    match correlation {
+    Ok(match correlation {
         WorkingCorrelation::Independence => (Mat::<f64>::identity(max_m, max_m), 0.0),
         WorkingCorrelation::Exchangeable => {
             let mut sum_prod = 0.0_f64;
@@ -267,7 +267,7 @@ fn build_working_corr_matrix(
             if CholeskySolver::factor(r_mat.as_ref()).is_err()
                 && let Ok(eig) = SymEigSolver::factor(r_mat.as_ref())
             {
-                let psd = eig.nearest_psd(1e-4);
+                let psd = eig.nearest_psd(1e-4)?;
                 let diag_inv: Vec<f64> = (0..max_m)
                     .map(|i| 1.0 / psd[(i, i)].max(1e-8).sqrt())
                     .collect();
@@ -288,7 +288,7 @@ fn build_working_corr_matrix(
             };
             (r_mat, avg)
         }
-    }
+    })
 }
 
 /// Factor $V_g$ with tiny relative diagonal fallback if a cluster correlation block is ill-conditioned.
@@ -297,7 +297,7 @@ fn factor_cluster_cov(v_g: MatRef<'_, f64>) -> SoResult<CholeskySolver> {
         return Ok(chol);
     }
     let m = v_g.nrows();
-    let mut work = v_g.to_owned();
+    let mut work = v_g.to_owned_mat();
     for &shift in &[1e-10, 1e-8, 1e-6, 1e-4, 1e-2] {
         for i in 0..m {
             let d = v_g[(i, i)].abs().max(1.0);
@@ -408,7 +408,7 @@ impl GeeModel {
             };
 
             let (r_full, alpha_hat) =
-                build_working_corr_matrix(config.correlation, &pearson_by_group, scale, p, max_m);
+                build_working_corr_matrix(config.correlation, &pearson_by_group, scale, p, max_m)?;
             working_corr = r_full;
             corr_param = alpha_hat;
 
