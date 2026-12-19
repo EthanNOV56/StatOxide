@@ -2531,7 +2531,7 @@ fn fit_svar<'py>(
         .detach(|| -> so_core::SoResult<SvarBundle> {
             let f = SvarModel::fit(yref, lags, tr, svar_ident)?;
             let irf = if irf_steps > 0 {
-                Some(f.irf(irf_steps))
+                Some(f.irf(irf_steps)?)
             } else {
                 None
             };

@@ -14,6 +14,24 @@ use so_special::{expit, norm_cdf};
 use crate::*;
 
 #[test]
+fn ols_qr_recovers_estimates_and_standard_errors_when_gram_overflows() {
+    let scale = 2.0_f64.powi(510);
+    let x = Mat::from_fn(
+        16,
+        2,
+        |i, j| if j == 0 { 1.0 } else { [scale, -scale][i % 2] },
+    );
+    let y: Vec<_> = (0..16).map(|i| [1.0, 0.0, 2.0, 4.0][i % 4]).collect();
+    let fit = OlsModel::fit(x.as_ref(), &y, None).unwrap();
+    // Two balanced arms with means 1.5 and 2, RSS = 34 and 14 residual df.
+    let se = (34.0_f64 / (14.0 * 16.0)).sqrt();
+    assert!((fit.coefficients[0] - 1.75).abs() < 1e-14);
+    assert!((fit.coefficients[1] * scale + 0.25).abs() < 1e-14);
+    assert!((fit.std_errors[0] - se).abs() < 1e-14);
+    assert!((fit.std_errors[1] * scale - se).abs() < 1e-14);
+}
+
+#[test]
 fn ols_nist_strd_longley_10_digit_parity_and_formula_predict() {
     let y = [
         60323.0, 61122.0, 60171.0, 61187.0, 63221.0, 63639.0, 64989.0, 63761.0, 66019.0, 67857.0,

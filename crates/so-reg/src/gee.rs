@@ -7,14 +7,14 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use so_core::{ConfInt, SoError, SoResult, SummaryTable, validate_positive};
 use so_linalg::{
-    CholeskySolver, Mat, MatRef, SymEigSolver, col_ref_from_slice, col_to_vec, validate_finite_mat,
+    CholeskySolver, Mat, MatRef, SymEigSolver, col_ref_from_slice, col_to_vec, mat_mul, mat_mul_t,
+    mat_vec_mul, validate_finite_mat,
 };
 
 use crate::glm::{GlmConfig, GlmFamily, GlmLink, GlmModel};
 use crate::utils::{
-    CoefTableInput, build_summary_table, invert_symmetric_matrix, mat_mul, mat_mul_t, mat_t_mul,
-    mat_t_vec_mul, mat_vec_mul, normal_inference, resolve_col_names, serde_mat,
-    std_errors_from_vcov, symmetrize, validate_xy,
+    CoefTableInput, build_summary_table, invert_symmetric_matrix, normal_inference,
+    resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize, validate_xy,
 };
 
 /// Working correlation structure for within-cluster observations in [`GeeModel`].
@@ -140,7 +140,7 @@ impl GeeFit {
             });
         }
         validate_finite_mat("x_new", x_new)?;
-        let eta = mat_vec_mul(x_new, &self.coefficients);
+        let eta = mat_vec_mul(x_new, &self.coefficients)?;
         Ok(eta.into_iter().map(|e| self.link.inv_link(e)).collect())
     }
 
@@ -384,7 +384,7 @@ impl GeeModel {
         for iter in 0..config.max_iter {
             iterations = iter + 1;
 
-            let eta = mat_vec_mul(x, &beta);
+            let eta = mat_vec_mul(x, &beta)?;
             let mu: Vec<f64> = eta.iter().map(|&e| link.inv_link(e)).collect();
 
             // Compute Pearson residuals & scale phi.
@@ -439,8 +439,8 @@ impl GeeModel {
                 let vinv_d = chol_v.solve_mat(d_g.as_ref())?;
                 let vinv_e = col_to_vec(chol_v.solve(col_ref_from_slice(&resid_g))?.as_ref());
 
-                let h_g = mat_t_mul(d_g.as_ref(), vinv_d.as_ref());
-                let u_g = mat_t_vec_mul(d_g.as_ref(), &vinv_e);
+                let h_g = mat_mul(d_g.as_ref().transpose(), vinv_d.as_ref())?;
+                let u_g = mat_vec_mul(d_g.as_ref().transpose(), &vinv_e)?;
 
                 for j in 0..p {
                     score[j] += u_g[j];
@@ -452,7 +452,7 @@ impl GeeModel {
             symmetrize(&mut info_mat);
 
             let inv_info = invert_symmetric_matrix(info_mat.as_ref())?;
-            let step = mat_vec_mul(inv_info.as_ref(), &score);
+            let step = mat_vec_mul(inv_info.as_ref(), &score)?;
             let step_inf = step.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
             let damp = if step_inf > 5.0 { 5.0 / step_inf } else { 1.0 };
 
@@ -482,7 +482,7 @@ impl GeeModel {
         }
 
         // Evaluate final fitted quantities, Liang-Zeger sandwich covariance, and Pan (2001) QIC.
-        let eta_final = mat_vec_mul(x, &beta);
+        let eta_final = mat_vec_mul(x, &beta)?;
         let mu_final: Vec<f64> = eta_final.iter().map(|&e| link.inv_link(e)).collect();
 
         // Recompute info and meat at converged beta for exact terminal SEs.
@@ -521,8 +521,8 @@ impl GeeModel {
             let chol_v = factor_cluster_cov(v_g.as_ref())?;
             let vinv_d = chol_v.solve_mat(d_g.as_ref())?;
             let vinv_e = col_to_vec(chol_v.solve(col_ref_from_slice(&resid_g))?.as_ref());
-            let h_g = mat_t_mul(d_g.as_ref(), vinv_d.as_ref());
-            let u_g = mat_t_vec_mul(d_g.as_ref(), &vinv_e);
+            let h_g = mat_mul(d_g.as_ref().transpose(), vinv_d.as_ref())?;
+            let u_g = mat_vec_mul(d_g.as_ref().transpose(), &vinv_e)?;
             for j in 0..p {
                 for i in 0..p {
                     info_mat[(i, j)] += h_g[(i, j)];
@@ -534,8 +534,8 @@ impl GeeModel {
         symmetrize(&mut meat_mat);
 
         let vcov_naive = invert_symmetric_matrix(info_mat.as_ref())?;
-        let tmp = mat_mul(vcov_naive.as_ref(), meat_mat.as_ref());
-        let mut vcov = mat_mul_t(tmp.as_ref(), vcov_naive.as_ref());
+        let tmp = mat_mul(vcov_naive.as_ref(), meat_mat.as_ref())?;
+        let mut vcov = mat_mul_t(tmp.as_ref(), vcov_naive.as_ref())?;
         symmetrize(&mut vcov);
 
         let std_errors = std_errors_from_vcov(vcov.as_ref());

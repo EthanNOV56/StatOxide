@@ -22,18 +22,17 @@ use so_infer::{
 };
 use so_linalg::{
     CholeskySolver, ColPivQrSolver, Mat, MatRef, SvdSolver, accurate_mean_and_residuals,
-    col_ref_from_slice, col_to_vec, dd_add_with_err, gram_xtx, l2_norm, mean_estimate_parts,
-    two_sum, validate_finite_mat,
+    col_ref_from_slice, col_to_vec, dd_add_with_err, gram_xtx, l2_norm, mat_mul, mat_mul_t,
+    mat_vec_mul, mean_estimate_parts, two_sum, validate_finite_mat,
 };
 use so_special::{NeumaierSum, norm_isf};
 
 use crate::utils::{
     CoefTableInput, HALF_LN_2PI, build_summary_table, factor_equilibrated_qr_mat,
-    has_constant_column, mat_mul, mat_mul_t, mat_t_vec_mul, mat_vec_mul, quad_form,
-    resolve_col_names, serde_mat, serde_opt_mat, std_errors_from_vcov, symmetrize, t_inference,
-    validate_xy, wald_linear_test,
+    has_constant_column, quad_form, resolve_col_names, serde_mat, serde_opt_mat,
+    std_errors_from_vcov, symmetrize, t_inference, validate_xy, wald_linear_test,
 };
-use crate::vcov::{ClusterSpec, VcovRequest, compute_sandwich_vcov};
+use crate::vcov::{ClusterSpec, VcovRequest, compute_sandwich_vcov, leverage_adjusted_scores};
 
 /// Point predictions paired with $(1 - \alpha)$ mean confidence intervals and
 /// new-observation prediction intervals, returned by [`LinearFit::predict_with_intervals`].
@@ -153,9 +152,34 @@ impl LinearFit {
         }
         validate_finite_mat("x", x)?;
 
+        let mut req_eff = req.clone();
+        if req_eff.hat_diag.is_none() {
+            req_eff.hat_diag = Some(&self.hat_diag);
+        }
+        if req_eff.sigma2.is_none() {
+            req_eff.sigma2 = Some(self.sigma * self.sigma);
+        }
+        if req_eff.df_resid <= 0.0 {
+            req_eff.df_resid = self.df_resid;
+        }
         let scores_storage;
         let scores_ref = if let Some(ws) = &self.whitened_scores {
             ws.as_ref()
+        } else if self.weights.is_none()
+            && matches!(req.kind, VcovKind::HC2 | VcovKind::HC3 | VcovKind::HC4)
+        {
+            if self.residuals.len() != n {
+                return Err(SoError::DimensionMismatch {
+                    context: "LinearFit::with_vcov residuals".to_owned(),
+                    expected: n,
+                    actual: self.residuals.len(),
+                });
+            }
+            scores_storage =
+                leverage_adjusted_scores(n, p, &req_eff, |i, j| x[(i, j)] * self.residuals[i])?;
+            // Already adjusted for leverage. HC0 contracts these scores as supplied.
+            req_eff.kind = VcovKind::HC0;
+            scores_storage.as_ref()
         } else {
             scores_storage = Mat::from_fn(n, p, |i, j| {
                 let wi = self.weights.as_ref().map_or(1.0, |w| w[i]);
@@ -231,16 +255,6 @@ impl LinearFit {
             }
             compute_sandwich_vcov(self.xtx_pinv.as_ref(), active_scores.as_ref(), &req_act)?
         } else {
-            let mut req_eff = req.clone();
-            if req_eff.hat_diag.is_none() {
-                req_eff.hat_diag = Some(&self.hat_diag);
-            }
-            if req_eff.sigma2.is_none() {
-                req_eff.sigma2 = Some(self.sigma * self.sigma);
-            }
-            if req_eff.df_resid <= 0.0 {
-                req_eff.df_resid = self.df_resid;
-            }
             compute_sandwich_vcov(self.xtx_pinv.as_ref(), scores_ref, &req_eff)?
         };
         let std_errors = std_errors_from_vcov(vcov.as_ref());
@@ -272,7 +286,7 @@ impl LinearFit {
             });
         }
         validate_finite_mat("x_new", x_new)?;
-        Ok(mat_vec_mul(x_new, &self.coefficients))
+        mat_vec_mul(x_new, &self.coefficients)
     }
 
     /// Predict responses along with $(1 - \alpha)$ mean confidence intervals and new-observation
@@ -305,7 +319,7 @@ impl LinearFit {
         }
 
         let m = x_new.nrows();
-        let mean = mat_vec_mul(x_new, &self.coefficients);
+        let mean = mat_vec_mul(x_new, &self.coefficients)?;
         let crit = if self.df_resid.is_finite() && self.df_resid > 0.0 {
             StudentT::new(self.df_resid)?.isf(0.5 * alpha)
         } else {
@@ -439,7 +453,7 @@ impl LinearFit {
 /// Exact per-column QR fallback for rank-deficient / collinear design matrices so that
 /// every column participating in a linear dependence receives `f64::INFINITY` while
 /// orthogonal independent columns retain exact finite VIFs.
-fn compute_vif_collinear_qr(x: MatRef<'_, f64>, tss: &[f64]) -> Vec<f64> {
+fn compute_vif_collinear_qr(x: MatRef<'_, f64>, tss: &[f64]) -> SoResult<Vec<f64>> {
     let n = x.nrows();
     let p = x.ncols();
     let mut vifs = Vec::with_capacity(p);
@@ -458,7 +472,7 @@ fn compute_vif_collinear_qr(x: MatRef<'_, f64>, tss: &[f64]) -> Vec<f64> {
         {
             Ok(beta_t) => {
                 let b_vec = col_to_vec(beta_t.as_ref());
-                let fit_t = mat_vec_mul(x_other.as_ref(), &b_vec);
+                let fit_t = mat_vec_mul(x_other.as_ref(), &b_vec)?;
                 let rss_t: f64 = y_t
                     .iter()
                     .zip(fit_t.iter())
@@ -478,7 +492,7 @@ fn compute_vif_collinear_qr(x: MatRef<'_, f64>, tss: &[f64]) -> Vec<f64> {
             vifs.push(1.0 / om_r2);
         }
     }
-    vifs
+    Ok(vifs)
 }
 
 /// Convert a raw `TSS_j / RSS_j` ratio into a sanitized VIF value matching `1 / (1 - R_j^2)`.
@@ -602,7 +616,7 @@ fn compute_vif(
     }
 
     // Path 3: Rank-deficient / collinear fallback.
-    Ok(compute_vif_collinear_qr(x, &tss))
+    compute_vif_collinear_qr(x, &tss)
 }
 
 /// Condition-guarded, diagonally equilibrated Cholesky factor of a symmetric positive
@@ -823,11 +837,6 @@ pub(crate) fn compute_hat_diag_from_lower_inv(
 
 type CholLsSolution = (Vec<f64>, Mat<f64>, Option<Vec<f64>>);
 
-/// Attempt tall-skinny well-conditioned least-squares solve via equilibrated Cholesky
-/// with one step of normal-equation iterative refinement.
-///
-/// Only activates when $p \ge 2$ and $n \ge 4 p$; returns `None` on any condition or
-/// numerical guard failure so callers seamlessly fall back to [`ColPivQrSolver`].
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct OlsSolverCounts {
@@ -869,34 +878,64 @@ pub(crate) fn bump_solver_count(f: impl FnOnce(&mut OlsSolverCounts)) {
     });
 }
 
+// Overflow in the normal equations does not imply that the equilibrated QR
+// solution is unrepresentable. Invalid inputs and shape errors still propagate.
+fn cholesky_candidate<T>(step: SoResult<T>) -> SoResult<Option<T>> {
+    match step {
+        Ok(value) => Ok(Some(value)),
+        Err(SoError::NumericalInstability(_)) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Attempt tall-skinny well-conditioned least-squares solve via equilibrated Cholesky
+/// with one step of normal-equation iterative refinement.
+///
+/// Only activates when $p \ge 2$ and $n \ge 4 p$; returns `None` on any condition or
+/// numerical guard failure so callers seamlessly fall back to [`ColPivQrSolver`].
 pub(crate) fn try_equilibrated_cholesky_ls(
     a: MatRef<'_, f64>,
     b: &[f64],
     compute_hat: bool,
-) -> Option<CholLsSolution> {
+) -> SoResult<Option<CholLsSolution>> {
     #[cfg(test)]
     bump_solver_count(|c| c.cholesky_attempts += 1);
     let n = a.nrows();
     let p = a.ncols();
     if p < 2 || n < 4 * p {
-        return None;
+        return Ok(None);
     }
 
-    let gram = gram_xtx(a).ok()?;
-    let eq_chol = EquilibratedChol::try_factor(gram.as_ref())?;
-    let atb = mat_t_vec_mul(a, b);
-    let mut coefficients = eq_chol.solve(&atb)?;
+    let Some(gram) = cholesky_candidate(gram_xtx(a))? else {
+        return Ok(None);
+    };
+    let Some(eq_chol) = EquilibratedChol::try_factor(gram.as_ref()) else {
+        return Ok(None);
+    };
+    let Some(mut projected) = cholesky_candidate(mat_vec_mul(a.transpose(), b))? else {
+        return Ok(None);
+    };
+    let Some(mut coefficients) = eq_chol.solve(&projected) else {
+        return Ok(None);
+    };
 
     // One step of fixed-precision iterative refinement removes residual-amplified
     // normal-equation rounding error even in low-R^2 regimes.
-    let fitted_0 = mat_vec_mul(a, &coefficients);
-    let resid_0: Vec<f64> = b
-        .iter()
-        .zip(fitted_0.iter())
-        .map(|(&bi, &fi)| bi - fi)
-        .collect();
-    let atr = mat_t_vec_mul(a, &resid_0);
-    if let Some(delta) = eq_chol.solve(&atr) {
+    let Some(mut residual) = cholesky_candidate(mat_vec_mul(a, &coefficients))? else {
+        return Ok(None);
+    };
+    for (r, &bi) in residual.iter_mut().zip(b) {
+        *r = bi - *r;
+    }
+    let Some(()) = cholesky_candidate(so_linalg::mat_vec_mul_into(
+        a.transpose(),
+        &residual,
+        &mut projected,
+    ))?
+    else {
+        return Ok(None);
+    };
+    if let Some(delta) = eq_chol.solve(&projected) {
         let mut refined = Vec::with_capacity(p);
         let mut all_finite = true;
         for (&c, &d) in coefficients.iter().zip(delta.iter()) {
@@ -912,15 +951,19 @@ pub(crate) fn try_equilibrated_cholesky_ls(
         }
     }
 
-    let xtx_pinv = eq_chol.inverse()?;
+    let Some(xtx_pinv) = eq_chol.inverse() else {
+        return Ok(None);
+    };
     let hat_diag = if compute_hat {
-        let l_inv = eq_chol.lower_inverse()?;
+        let Some(l_inv) = eq_chol.lower_inverse() else {
+            return Ok(None);
+        };
         Some(compute_hat_diag_from_lower_inv(a, l_inv.as_ref()))
     } else {
         None
     };
 
-    Some((coefficients, xtx_pinv, hat_diag))
+    Ok(Some((coefficients, xtx_pinv, hat_diag)))
 }
 
 /// Core diagnostic assembly for OLS / WLS / GLS after solving the whitened linear system.
@@ -1214,7 +1257,7 @@ fn assemble_linear_fit(comp: LinearFitComponents<'_>) -> SoResult<LinearFit> {
 
             let (rank, mut coefficients, xtx_pinv, hat_diag, shift_applied) =
                 if let Some((coeffs, xtx_inv, Some(hat))) =
-                    try_equilibrated_cholesky_ls(comp.x_eff, y_solve_candidate, true)
+                    try_equilibrated_cholesky_ls(comp.x_eff, y_solve_candidate, true)?
                 {
                     (p, coeffs, xtx_inv, hat, exact_shift.is_some())
                 } else {
@@ -1269,7 +1312,7 @@ fn assemble_linear_fit(comp: LinearFitComponents<'_>) -> SoResult<LinearFit> {
 
             let (fitted, residuals, shift_y_for_tss) =
                 if shift_applied && let Some((j0, shift, y_shifted)) = exact_shift {
-                    let fitted_shifted = mat_vec_mul(comp.x_orig, &coefficients);
+                    let fitted_shifted = mat_vec_mul(comp.x_orig, &coefficients)?;
                     let residuals: Vec<f64> = y_shifted
                         .iter()
                         .zip(fitted_shifted.iter())
@@ -1279,7 +1322,7 @@ fn assemble_linear_fit(comp: LinearFitComponents<'_>) -> SoResult<LinearFit> {
                     let fitted: Vec<f64> = fitted_shifted.iter().map(|&fi| fi + shift).collect();
                     (fitted, residuals, Some(y_shifted))
                 } else {
-                    let fitted = mat_vec_mul(comp.x_orig, &coefficients);
+                    let fitted = mat_vec_mul(comp.x_orig, &coefficients)?;
                     let residuals: Vec<f64> = comp
                         .y_orig
                         .iter()
@@ -1315,7 +1358,7 @@ fn assemble_linear_fit(comp: LinearFitComponents<'_>) -> SoResult<LinearFit> {
     let resid_eff_storage = if comp.is_unweighted {
         None
     } else {
-        let fitted_eff = mat_vec_mul(comp.x_eff, &coefficients);
+        let fitted_eff = mat_vec_mul(comp.x_eff, &coefficients)?;
         Some(
             comp.y_eff
                 .iter()
@@ -2482,6 +2525,46 @@ fn solve_binary_treatment_ols_estimate(
     })
 }
 
+/// Residuals in the exact-shifted coordinates used by the OLS solve.
+/// Near collinearity can leave only a few bits after cancellation in Xβ.
+/// On QR fallback, round y − Xβ once, so power-of-two rescaling cannot
+/// change the accumulation path or discard small coefficients.
+pub(crate) fn ols_work_residuals(
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    beta: &[f64],
+    used_qr_fallback: bool,
+    caller: &str,
+) -> SoResult<Vec<f64>> {
+    if used_qr_fallback {
+        return y
+            .iter()
+            .enumerate()
+            .map(|(i, &yi)| {
+                let terms = beta.iter().enumerate().map(|(j, &b)| [-x[(i, j)], b, 1.0]);
+                so_linalg::sum_triple_products(std::iter::once([yi, 1.0, 1.0]).chain(terms))
+                    .map_err(|err| match err {
+                        SoError::NumericalInstability(detail) => SoError::NumericalInstability(
+                            format!("{caller}: residual at local index {i}: {detail}"),
+                        ),
+                        other => other,
+                    })
+            })
+            .collect();
+    }
+
+    let mut residuals = mat_vec_mul(x, beta)?;
+    for (i, (r, &yi)) in residuals.iter_mut().zip(y).enumerate() {
+        *r = yi - *r;
+        if !r.is_finite() {
+            return Err(SoError::NumericalInstability(format!(
+                "{caller}: non-finite residual at local index {i}"
+            )));
+        }
+    }
+    Ok(residuals)
+}
+
 /// Core single-fit OLS producer shared by [`OlsModel::estimate`] and [`OlsModel::estimate_formula`].
 fn solve_ols_estimate(
     rows: &Rows,
@@ -2606,10 +2689,10 @@ pub(crate) fn solve_ols_local_parts(
     let y_work = exact_shift.as_ref().map_or(y, |(_, _, ys)| ys.as_slice());
 
     let mut chol_result = None;
-    if let Some((coeffs, xtx_inv, hat_opt)) = try_equilibrated_cholesky_ls(x, y_work, has_clusters)
+    if let Some((coeffs, xtx_inv, hat_opt)) = try_equilibrated_cholesky_ls(x, y_work, has_clusters)?
     {
         let dir: Vec<f64> = (0..p).map(|k| xtx_inv[(k, column_index)]).collect();
-        let proj = mat_vec_mul(x, &dir);
+        let proj = cholesky_candidate(mat_vec_mul(x, &dir))?;
         let h_entries: Vec<(usize, f64)> = gen_col_indices
             .iter()
             .map(|&k| (k, xtx_inv[(k, column_index)]))
@@ -2622,8 +2705,8 @@ pub(crate) fn solve_ols_local_parts(
         } else {
             Vec::new()
         };
-        if coeffs.iter().all(|v| v.is_finite())
-            && proj.iter().all(|v| v.is_finite())
+        if let Some(proj) = proj
+            && coeffs.iter().all(|v| v.is_finite())
             && h_entries.iter().all(|(_, h)| h.is_finite())
             && h_diag_entries.iter().all(|(_, h)| h.is_finite())
             && hat_opt
@@ -2720,25 +2803,15 @@ pub(crate) fn solve_ols_local_parts(
         )
     };
 
-    // Compute residuals strictly in shifted coordinates when an exact intercept shift was applied.
-    let fitted_work = mat_vec_mul(x, &coefficients);
+    let residuals = ols_work_residuals(
+        x,
+        y_work,
+        &coefficients,
+        used_qr_fallback,
+        "OlsModel::estimate",
+    )?;
     let mut signed = Vec::with_capacity(m);
-    let mut residuals = if need_ctx {
-        Vec::with_capacity(m)
-    } else {
-        Vec::new()
-    };
-    for (i, (&yi, (&fi, &zi))) in y_work
-        .iter()
-        .zip(fitted_work.iter().zip(proj.iter()))
-        .enumerate()
-    {
-        let ei = yi - fi;
-        if !ei.is_finite() {
-            return Err(SoError::NumericalInstability(format!(
-                "OlsModel::estimate: non-finite residual at local index {i}"
-            )));
-        }
+    for (i, (&ei, &zi)) in residuals.iter().zip(proj.iter()).enumerate() {
         let ci = zi * ei;
         if !ci.is_finite() || (zi != 0.0 && ei != 0.0 && ci == 0.0) {
             return Err(SoError::NumericalInstability(format!(
@@ -2746,9 +2819,6 @@ pub(crate) fn solve_ols_local_parts(
             )));
         }
         signed.push(ci);
-        if need_ctx {
-            residuals.push(ei);
-        }
     }
 
     let (beta_hi, beta_lo) = match &exact_shift {
@@ -3717,7 +3787,7 @@ impl GlsarModel {
                     log_lik_adjust: 0.0,
                     encoding: None,
                 })?;
-                let full_fitted = mat_vec_mul(x, &fit.coefficients);
+                let full_fitted = mat_vec_mul(x, &fit.coefficients)?;
                 let res: Vec<f64> = y
                     .iter()
                     .zip(full_fitted.iter())
@@ -3871,12 +3941,12 @@ impl RestrictedLsModel {
         let bread_eq = qr_x.xtx_pinv()?;
 
         // M_eq = R_eq B_eq R_eq^T (m x m SPD).
-        let rb_eq = mat_mul(r_eq.as_ref(), bread_eq.as_ref());
-        let mut m_eq = mat_mul_t(rb_eq.as_ref(), r_eq.as_ref());
+        let rb_eq = mat_mul(r_eq.as_ref(), bread_eq.as_ref())?;
+        let mut m_eq = mat_mul_t(rb_eq.as_ref(), r_eq.as_ref())?;
         symmetrize(&mut m_eq);
         let chol_m = CholeskySolver::factor(m_eq.as_ref())?;
 
-        let r_beta_eq = mat_vec_mul(r_eq.as_ref(), &beta_ols_eq);
+        let r_beta_eq = mat_vec_mul(r_eq.as_ref(), &beta_ols_eq)?;
         let gap_eq: Vec<f64> = r_beta_eq
             .iter()
             .zip(q_eq.iter())
@@ -3904,14 +3974,14 @@ impl RestrictedLsModel {
             .map(|(&l, &rs)| l / rs)
             .collect();
 
-        let fitted_u = mat_vec_mul(x_eq.as_ref(), &beta_ols_eq);
+        let fitted_u = mat_vec_mul(x_eq.as_ref(), &beta_ols_eq)?;
         let rss_u: f64 = y
             .iter()
             .zip(fitted_u.iter())
             .map(|(&yi, &fi)| (yi - fi).powi(2))
             .sum();
 
-        let fitted = mat_vec_mul(x_eq.as_ref(), &beta_r_eq);
+        let fitted = mat_vec_mul(x_eq.as_ref(), &beta_r_eq)?;
         let residuals: Vec<f64> = y
             .iter()
             .zip(fitted.iter())
@@ -5960,5 +6030,69 @@ impl RecursiveLs {
             cusum_squares,
             cusum_rejects_5pct,
         })
+    }
+}
+
+#[cfg(test)]
+mod residual_tests {
+    use super::*;
+
+    #[test]
+    fn fused_ols_hc_scores_match_materialized_scores_and_errors() -> SoResult<()> {
+        let x = Mat::from_fn(
+            8,
+            2,
+            |i, j| if j == 0 { 1.0 } else { (i as f64 - 3.0) / 7.0 },
+        );
+        let fit = OlsModel::fit(x.as_ref(), &[0.5, 2., -1., 4., 0., 3., 3.5, -2.], None)?;
+        // Hold the fit fixed while exercising both materialized-score branches.
+        let mut weighted = fit.clone();
+        weighted.weights = Some(vec![1.0; 8]);
+        let mut whitened = fit.clone();
+        whitened.whitened_scores = Some(Mat::from_fn(8, 2, |i, j| x[(i, j)] * fit.residuals[i]));
+        let custom = [0.01, 0.25, 0.75, 0.4, 0.15, 0.1, 0.5, 0.3];
+        for kind in [VcovKind::HC2, VcovKind::HC3, VcovKind::HC4] {
+            let req = VcovRequest::new(kind, fit.df_resid);
+            for request in [&req, &req.clone().with_hat_diag(&custom)] {
+                let fused = fit.with_vcov(x.as_ref(), request)?;
+                assert_eq!(fused.vcov_kind, kind);
+                for reference in [&weighted, &whitened] {
+                    let slow = reference.with_vcov(x.as_ref(), request)?;
+                    assert_eq!(fused.std_errors, slow.std_errors);
+                    assert_eq!(fused.t_values, slow.t_values);
+                    assert_eq!(fused.p_values, slow.p_values);
+                    for j in 0..2 {
+                        for i in 0..2 {
+                            assert_eq!(fused.vcov[(i, j)].to_bits(), slow.vcov[(i, j)].to_bits());
+                        }
+                    }
+                }
+            }
+            for invalid in [
+                req.clone().with_hat_diag(&custom[..7]),
+                req.clone().with_hat_diag(&[1.0; 8]),
+                req.clone().with_hat_diag(&[f64::NAN; 8]),
+                req.clone().with_weights(&[1.0; 7]),
+            ] {
+                let err = fit.with_vcov(x.as_ref(), &invalid).err();
+                assert!(err.is_some());
+                assert_eq!(err, weighted.with_vcov(x.as_ref(), &invalid).err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qr_residual_preserves_subnormal_after_cancellation() -> SoResult<()> {
+        let tiny = f64::from_bits(1);
+        let x = Mat::from_fn(1, 3, |_, _| 1.0);
+        let beta = [f64::MAX, tiny, -f64::MAX];
+        let r = ols_work_residuals(x.as_ref(), &[0.0], &beta, true, "test")?;
+        assert_eq!(r, [-tiny]);
+        let x = Mat::from_fn(1, 3, |_, j| if j == 1 { 0.5 } else { 1.0 });
+        let err = ols_work_residuals(x.as_ref(), &[0.0], &beta, true, "test");
+        assert!(matches!(err, Err(SoError::NumericalInstability(detail))
+            if detail.contains("test: residual at local index 0")));
+        Ok(())
     }
 }

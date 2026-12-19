@@ -340,6 +340,219 @@ fn decomposition_filters_and_spectral_density() {
 }
 
 #[test]
+fn kalman_complete_and_missing_blocks_agree_with_joint_gaussian_covariance() {
+    let unit = || Mat::<f64>::identity(1, 1);
+    let spec = StateSpaceSpec::time_invariant(
+        Mat::from_fn(2, 1, |_, _| 1.),
+        unit(),
+        unit(),
+        unit(),
+        Mat::identity(2, 2),
+        StateInit::Known {
+            mean: vec![0.],
+            cov: unit(),
+        },
+    );
+    // Validate a zero-column view before reserving any per-step buffers.
+    let empty = so_linalg::mat_ref_row_major(&[], usize::MAX, 0).unwrap();
+    assert!(matches!(
+        kalman_smoother(empty, &spec),
+        Err(so_core::SoError::InsufficientObservations { .. })
+    ));
+
+    // Random walk precision has diagonal [2,2,1] plus the number of observations
+    // per step, and off-diagonal -1. Cofactors give the posterior covariances.
+    for (missing, diag, lag, det) in [
+        (false, [11., 12., 15.], [3., 4.], 41.),
+        (true, [5., 9., 5.], [3., 3.], 12.),
+    ] {
+        let mut y = mat_from_row_major(&[1., 2., 3., 4., 5., 6.], 3, 2).unwrap();
+        if missing {
+            y[(0, 0)] = f64::NAN;
+            y[(1, 0)] = f64::NAN;
+            y[(1, 1)] = f64::NAN;
+        }
+        let filter = kalman_filter(y.as_ref(), &spec).unwrap();
+        let smooth = kalman_smoother(y.as_ref(), &spec).unwrap();
+        assert_eq!(filter.log_likelihood, smooth.filter.log_likelihood);
+        assert_eq!(filter.filtered_states, smooth.filter.filtered_states);
+        assert_eq!(filter.filtered_covs, smooth.filter.filtered_covs);
+        assert_eq!(smooth.lag_one_covs.len(), lag.len());
+        for (i, value) in diag.into_iter().enumerate() {
+            assert!((smooth.smoothed_covs[i][(0, 0)] - value / det).abs() < 1e-13);
+        }
+        for (i, value) in lag.into_iter().enumerate() {
+            assert!((smooth.lag_one_covs[i][(0, 0)] - value / det).abs() < 1e-13);
+        }
+    }
+}
+
+#[test]
+fn kalman_fixed_point_matches_recomputation_across_observation_gaps() {
+    use crate::statespace::TimeMatrix;
+    let n = 144;
+    let identity = || Mat::<f64>::identity(2, 2);
+    let scaled = |x| Mat::from_fn(2, 2, |i, j| if i == j { x } else { 0. });
+    let spec = StateSpaceSpec::time_invariant(
+        identity(),
+        scaled(0.5),
+        identity(),
+        scaled(0.25),
+        identity(),
+        StateInit::Known {
+            mean: vec![1., -1.],
+            cov: identity(),
+        },
+    );
+    // Identical parameters declared time-varying force a fresh Joseph update.
+    let mut direct = spec.clone();
+    direct.h = TimeMatrix::varying(vec![identity(); n]);
+    let mut y = Mat::from_fn(n, 2, |i, j| ((i + 3 * j) % 17) as f64);
+    y[(48, 0)] = f64::NAN;
+    y[(96, 0)] = f64::NAN;
+    y[(96, 1)] = f64::NAN;
+
+    let cached = kalman_smoother(y.as_ref(), &spec).unwrap();
+    let full = kalman_smoother(y.as_ref(), &direct).unwrap();
+    let filter_only = kalman_filter(y.as_ref(), &spec).unwrap();
+    let bits = |m: &Mat<f64>| {
+        so_linalg::mat_to_row_major(m.as_ref())
+            .into_iter()
+            .map(f64::to_bits)
+            .collect::<Vec<_>>()
+    };
+    for gap in [48, 96] {
+        let covs = &full.filter.predicted_covs;
+        assert_eq!(bits(&covs[gap - 1]), bits(&covs[gap]));
+        assert_ne!(bits(&covs[gap]), bits(&covs[gap + 1]));
+    }
+    for got in [&cached.filter, &filter_only] {
+        assert_eq!(
+            got.log_likelihood.to_bits(),
+            full.filter.log_likelihood.to_bits()
+        );
+        assert_eq!(got.n_obs_valid, full.filter.n_obs_valid);
+        assert_eq!(got.next_state, full.filter.next_state);
+        assert_eq!(bits(&got.next_cov), bits(&full.filter.next_cov));
+        for t in 0..n {
+            assert_eq!(
+                bits(&got.filtered_covs[t]),
+                bits(&full.filter.filtered_covs[t])
+            );
+            assert_eq!(
+                bits(&got.innovation_covs[t]),
+                bits(&full.filter.innovation_covs[t])
+            );
+            assert!(
+                got.filtered_states[t]
+                    .iter()
+                    .zip(&full.filter.filtered_states[t])
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+    }
+    assert_eq!(cached.smoothed_states, full.smoothed_states);
+    assert_eq!(cached.smoothed_covs, full.smoothed_covs);
+    assert_eq!(cached.lag_one_covs, full.lag_one_covs);
+}
+
+#[test]
+fn kalman_symmetry_preserves_large_finite_covariances() {
+    let cov = mat_from_row_major(&[1.1e308, 1e308, 1e308, 1.1e308], 2, 2).unwrap();
+    let spec = StateSpaceSpec::time_invariant(
+        Mat::zeros(1, 2),
+        Mat::identity(2, 2),
+        Mat::identity(2, 2),
+        Mat::zeros(2, 2),
+        Mat::identity(1, 1),
+        StateInit::Known {
+            mean: vec![0.; 2],
+            cov: cov.clone(),
+        },
+    );
+    let filter = kalman_filter(Mat::zeros(1, 1).as_ref(), &spec).unwrap();
+    assert_eq!(filter.next_cov, cov);
+}
+
+#[test]
+fn forecast_validates_only_used_frames_and_repeats_each_tail() {
+    use crate::statespace::{TimeMatrix, TimeVector};
+    let unit = || Mat::<f64>::identity(1, 1);
+    let mut spec = StateSpaceSpec::time_invariant(
+        unit(),
+        unit(),
+        unit(),
+        Mat::zeros(1, 1),
+        unit(),
+        StateInit::Known {
+            mean: vec![0.],
+            cov: unit(),
+        },
+    );
+    spec.d = TimeVector::varying(vec![vec![0.], vec![]]);
+    let filter = kalman_filter(Mat::zeros(1, 1).as_ref(), &spec).unwrap();
+    assert!(matches!(
+        filter.forecast(&spec, 1),
+        Err(so_core::SoError::DimensionMismatch { .. })
+    ));
+    spec.d = TimeVector::varying(vec![]);
+    assert!(filter.forecast(&spec, 1).is_err());
+    spec.d = TimeVector::varying(vec![vec![0.], vec![2.], vec![3.]]);
+    spec.h = TimeMatrix::varying(vec![unit(), Mat::zeros(0, 0)]);
+    assert!(matches!(
+        filter.forecast(&spec, 1),
+        Err(so_core::SoError::DimensionMismatch { .. })
+    ));
+    spec.h = TimeMatrix::varying(vec![]);
+    assert!(filter.forecast(&spec, 1).is_err());
+    spec.h = TimeMatrix::varying(vec![unit()]);
+    spec.c = TimeVector::varying(vec![vec![0.], vec![1.], vec![f64::NAN]]);
+    assert_eq!(filter.forecast(&spec, 2).unwrap().mean[(1, 0)], 4.);
+    assert!(matches!(
+        filter.forecast(&spec, 3),
+        Err(so_core::SoError::NonFiniteInput { .. })
+    ));
+    spec.c = TimeVector::varying(vec![vec![0.], vec![1.]]);
+    let fc = filter.forecast(&spec, 4).unwrap();
+    assert_eq!(
+        so_linalg::mat_to_row_major(fc.mean.as_ref()),
+        [2., 4., 5., 6.]
+    );
+}
+
+#[test]
+fn kalman_process_noise_tracks_either_time_varying_factor() {
+    use crate::statespace::TimeMatrix;
+    let scalar = |x| Mat::from_fn(1, 1, |_, _| x);
+    // No observations. The variance increases by R_t² Q_t, including
+    // forecasts which clamp to the last supplied time-varying value.
+    let y = Mat::from_fn(3, 1, |_, _| f64::NAN);
+    for vary_r in [true, false] {
+        let mut spec = StateSpaceSpec::time_invariant(
+            scalar(1.),
+            scalar(1.),
+            scalar(1.),
+            scalar(1.),
+            scalar(1.),
+            StateInit::Known {
+                mean: vec![0.],
+                cov: scalar(1.),
+            },
+        );
+        if vary_r {
+            spec.r = TimeMatrix::varying(vec![scalar(1.), scalar(2.), scalar(3.), scalar(4.)]);
+        } else {
+            spec.q = TimeMatrix::varying(vec![scalar(1.), scalar(4.), scalar(9.), scalar(16.)]);
+        }
+        let kf = kalman_filter(y.as_ref(), &spec).unwrap();
+        assert_eq!(kf.next_cov[(0, 0)], 15.);
+        let fc = kf.forecast(&spec, 3).unwrap();
+        assert_eq!(fc.covs[0][(0, 0)], 16.);
+        assert_eq!(fc.covs[2][(0, 0)], 48.);
+    }
+}
+
+#[test]
 fn statespace_kalman_riccati_missingness_smoother_uc_and_dfm() {
     // 1. Local level model: steady-state Riccati variance P* = (q + sqrt(q^2 + 4 q h)) / 2.
     let q_val = 0.25_f64;
@@ -643,7 +856,47 @@ fn var_svar_blanchard_quah_johansen_vecm_and_local_projections() {
         "BQ upper-right long-run impact={}",
         lr[0][1]
     );
-    assert_eq!(bq.irf(5).len(), 6);
+    assert_eq!(bq.irf(5).unwrap().len(), 6);
+    // Every horizon shares the response's cumulative scale. The second
+    // shock contributes twice the amplitude at horizon two.
+    for scale in [1e200, 1e-200] {
+        let mut scaled = bq.clone();
+        scaled.impact_mat = mat_from_row_major(&[scale, 0., 0., scale], 2, 2).unwrap();
+        scaled.var_fit.coefs_ar[0] = mat_from_row_major(&[0., 2., 2., 0.], 2, 2).unwrap();
+        let shares = scaled.fevd(2).unwrap();
+        assert_eq!(shares[0], Mat::identity(2, 2));
+        for i in 0..2 {
+            assert!((shares[1][(i, i)] - 0.2).abs() < 1e-15);
+            assert!((shares[1][(i, 1 - i)] - 0.8).abs() < 1e-15);
+        }
+    }
+    let mut invalid = bq.clone();
+    invalid.impact_mat[(0, 0)] = f64::NAN;
+    assert!(matches!(
+        invalid.irf(1),
+        Err(so_core::SoError::NonFiniteInput { .. })
+    ));
+    assert!(matches!(
+        invalid.fevd(2),
+        Err(so_core::SoError::NonFiniteInput { .. })
+    ));
+
+    invalid.impact_mat = Mat::zeros(2, 1);
+    assert!(matches!(
+        invalid.fevd(2),
+        Err(so_core::SoError::DimensionMismatch { .. })
+    ));
+    invalid.impact_mat = bq.impact_mat.clone();
+    invalid.var_fit.coefs_ar[0] = Mat::zeros(2, 1);
+    assert!(matches!(
+        invalid.irf(1),
+        Err(so_core::SoError::DimensionMismatch { .. })
+    ));
+    invalid.var_fit.coefs_ar.clear();
+    assert!(matches!(
+        invalid.irf(1),
+        Err(so_core::SoError::DimensionMismatch { .. })
+    ));
 
     // SVAR ABModel with triangular short-run constraint recovers Cholesky impact.
     let a_mask = vec![vec![Some(1.0), Some(0.0)], vec![None, Some(1.0)]];

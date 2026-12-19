@@ -13,11 +13,12 @@ use so_core::{
 use so_learners::{ClassifierFactory, RegressorFactory};
 use so_linalg::{
     ColPivQrSolver, Mat, MatRef, SymEigSolver, col_ref_from_slice, col_to_vec, gram_xtx,
+    mat_vec_mul,
 };
 
 use crate::utils::{
-    build_folds, cross_fit_classifier, cross_fit_subset_regressor, logit_clipped, mat_vec_mul,
-    mean_slice, normal_crit, normal_two_sided_p, sigmoid, subset_mat, subset_slice, validate_alpha,
+    build_folds, cross_fit_classifier, cross_fit_subset_regressor, logit_clipped, mean_slice,
+    normal_crit, normal_two_sided_p, sigmoid, subset_mat, subset_slice, validate_alpha,
     validate_binary_slice, validate_propensity_clip, validate_vec_len, validate_x_and_y,
 };
 
@@ -497,12 +498,12 @@ fn fit_ols_intercept_pred(
     x_arm: MatRef<'_, f64>,
     y_arm: &[f64],
     x_all: MatRef<'_, f64>,
-) -> Vec<f64> {
+) -> SoResult<Vec<f64>> {
     let n_arm = x_arm.nrows();
     let p = x_arm.ncols();
     if n_arm <= p + 1 {
         let m = mean_slice(y_arm);
-        return vec![m; x_all.nrows()];
+        return Ok(vec![m; x_all.nrows()]);
     }
     // Center and equilibrate each covariate column so mixed column scales (e.g. [1e-8, 1e8])
     // never trip ColPivQrSolver's relative rank tolerance or drop valid bias-adjustment terms.
@@ -538,11 +539,11 @@ fn fit_ols_intercept_pred(
     });
     let Ok(qr) = ColPivQrSolver::factor(design_arm.as_ref(), None) else {
         let m = mean_slice(y_arm);
-        return vec![m; x_all.nrows()];
+        return Ok(vec![m; x_all.nrows()]);
     };
     let Ok(beta_col) = qr.solve_ls(col_ref_from_slice(y_arm)) else {
         let m = mean_slice(y_arm);
-        return vec![m; x_all.nrows()];
+        return Ok(vec![m; x_all.nrows()]);
     };
     let beta = col_to_vec(beta_col.as_ref());
     let design_all = Mat::from_fn(x_all.nrows(), p + 1, |i, j| {
@@ -631,8 +632,8 @@ impl MatchingEstimator {
             let x1 = subset_mat(x, &treated_rows);
             let y1 = subset_slice(y, &treated_rows);
             (
-                Some(fit_ols_intercept_pred(x0.as_ref(), &y0, x)),
-                Some(fit_ols_intercept_pred(x1.as_ref(), &y1, x)),
+                Some(fit_ols_intercept_pred(x0.as_ref(), &y0, x)?),
+                Some(fit_ols_intercept_pred(x1.as_ref(), &y1, x)?),
             )
         } else {
             (None, None)

@@ -60,8 +60,8 @@ pub use sparse::{SparseCsc, banded_spd_trace_ainv_b, solve_banded_spd};
 pub use view::{
     col_ref_from_slice, col_to_vec, dot, frobenius_norm, gram_xtwx, gram_xtwx_with_par, gram_xtx,
     gram_xtx_with_par, l2_norm, mat_from_row_major, mat_mul, mat_mul_t, mat_ref_col_major,
-    mat_ref_row_major, mat_to_row_major, mat_vec_mul, mat_vec_mul_into, outer_product, trace,
-    validate_finite_mat,
+    mat_ref_row_major, mat_to_row_major, mat_vec_mul, mat_vec_mul_into, outer_product,
+    sum_triple_products, trace, validate_finite_mat,
 };
 
 /// Convert a LinearSpan failure to the corresponding statistical diagnostic.

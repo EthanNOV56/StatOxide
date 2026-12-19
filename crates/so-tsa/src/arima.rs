@@ -432,7 +432,7 @@ fn arma_kalman_eval(
     }
     let r_mat = Mat::from_fn(r, 1, |i, _| r_vec[i]);
     let q1 = Mat::<f64>::identity(1, 1);
-    let rqr = quad_aba_t(r_mat.as_ref(), q1.as_ref());
+    let rqr = quad_aba_t(r_mat.as_ref(), q1.as_ref())?;
 
     let p0 = match solve_discrete_lyapunov(t_mat.as_ref(), rqr.as_ref()) {
         Ok(m) => m,

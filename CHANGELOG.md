@@ -10,11 +10,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Replaced faer with LinearSpan 0.1.1 in `so-linalg`. Dense, sparse and banded solvers now share the same backend. The workspace policy restricts direct LinearSpan dependencies to `so-linalg`.
+- Regression, panel, time series, multivariate, survival and causal models now use the checked dense products in `so-linalg`. In Rust, propagate errors from `ProbabilisticPca::covariance` and `SvarFit::irf` with `?`. The Python return types are unchanged.
 - **Breaking Rust API change.** Import matrix and vector types through `so_linalg`. Use checked matrix products and handle `SoResult` from Gram matrices, inverses, leverage, SVD rank and pseudoinverse, PSD projections, and multivariate sampling and covariance. See the [migration guide](docs/user-guide/README.md#linearspan-migration).
 - Updated histogram boosting to `arborsum-core` and `arborsum-gbdt` 0.1.2.
 
 ### Fixed
 
+- Fall back to equilibrated QR when an intermediate OLS normal equation overflows. Preserve clustered standard errors under power-of-two response scaling on the QR path.
+- Check probabilistic PCA loading shapes and form symmetric covariances without adding two large copies of each off-diagonal entry. Validate structural VAR lag and impact matrices before computing impulse responses.
+- Validate time-varying Kalman parameters at the forecast horizons that use them. Preserve large finite state covariances during symmetrization and scale structural variance contributions before squaring.
 - Reject non-finite tensor products and overflowing dense products. Reject invalid covariates even when multiplied by zero.
 - Restart L-BFGS-B once when its compact system is singular and propagate other solver errors. Refine the one-dimensional mixed-model variance estimate with the profile score and reject negative-binomial hurdle fits on the Poisson boundary.
 - Enable exact JSON float round trips for persisted estimates.

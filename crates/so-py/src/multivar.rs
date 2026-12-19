@@ -692,7 +692,7 @@ fn fit_probabilistic_pca<'py>(
     let (fit, cov, transformed) = py
         .detach(|| -> so_core::SoResult<_> {
             let fit = ProbabilisticPca::fit(xref, n_components)?;
-            let cov = fit.covariance();
+            let cov = fit.covariance()?;
             let tr = match xnref {
                 Some(xn) => Some(fit.transform(xn)?),
                 None => None,

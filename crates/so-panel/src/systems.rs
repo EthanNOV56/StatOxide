@@ -9,15 +9,17 @@ use so_core::{
     Alternative, ConfInt, HacKernel, HypothesisTest, SoError, SoResult, SummaryTable, VcovKind,
     validate_positive,
 };
-use so_linalg::{ColPivQrSolver, Mat, MatRef, gram_xtx, validate_finite_mat};
+use so_linalg::{
+    ColPivQrSolver, Mat, MatRef, gram_xtx, mat_mul, mat_mul_t, mat_vec_mul, validate_finite_mat,
+};
 use so_reg::{VcovRequest, compute_sandwich_vcov};
 
 use crate::utils::{
     CoefTableInput, build_summary_table, chi2_sf, cholesky_inverse_lower_strict,
     equilibrated_ls_mat, equilibrated_ls_vec, equilibrated_projected_qr_full_rank,
     equilibrated_qr_full_rank, equilibrated_xtx_inv, exact_pow2_scale, f_sf, invert_symmetric,
-    mat_mul, mat_mul_t, mat_vec_mul, quad_form, resolve_col_names, serde_mat, std_errors_from_vcov,
-    symmetrize, t_inference, validate_alpha, validate_xy,
+    quad_form, resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize, t_inference,
+    validate_alpha, validate_xy,
 };
 
 // ============================================================================
@@ -225,7 +227,7 @@ impl SurModel {
             let (qr, eq_scales) =
                 equilibrated_qr_full_rank(eq.x, &format!("SurModel equation `{}`", eq.name))?;
             let b_m = equilibrated_ls_vec(&qr, &eq_scales, eq.y)?;
-            let fit_m = mat_vec_mul(eq.x, &b_m);
+            let fit_m = mat_vec_mul(eq.x, &b_m)?;
             let offset = col_offsets[eq_idx];
             for (j, &bj) in b_m.iter().enumerate() {
                 beta[offset + j] = bj;
@@ -263,7 +265,7 @@ impl SurModel {
                 let offset = col_offsets[eq_idx];
                 let k_m = eq.x.ncols();
                 let b_m = &beta[offset..(offset + k_m)];
-                let fit_m = mat_vec_mul(eq.x, b_m);
+                let fit_m = mat_vec_mul(eq.x, b_m)?;
                 for i in 0..n {
                     residuals[(i, eq_idx)] = eq.y[i] - fit_m[i];
                 }
@@ -439,7 +441,7 @@ impl ThreeSlsModel {
                 )));
             }
             let pi_eq = qr_z.solve_ls_mat(eq.x)?;
-            let x_hat_m = mat_mul(z_eq.as_ref(), pi_eq.as_ref());
+            let x_hat_m = mat_mul(z_eq.as_ref(), pi_eq.as_ref())?;
             let (qr_xh, xh_scales) = equilibrated_projected_qr_full_rank(
                 eq.x,
                 x_hat_m.as_ref(),
@@ -447,7 +449,7 @@ impl ThreeSlsModel {
             )?;
             let b_m = equilibrated_ls_vec(&qr_xh, &xh_scales, eq.y)?;
             // Structural residuals use original X_m!
-            let fit_m = mat_vec_mul(eq.x, &b_m);
+            let fit_m = mat_vec_mul(eq.x, &b_m)?;
             let offset = col_offsets[eq_idx];
             for (j, &bj) in b_m.iter().enumerate() {
                 beta[offset + j] = bj;
@@ -491,7 +493,7 @@ impl ThreeSlsModel {
                 let offset = col_offsets[eq_idx];
                 let k_m = eq.x.ncols();
                 let b_m = &beta[offset..(offset + k_m)];
-                let fit_m = mat_vec_mul(eq.x, b_m);
+                let fit_m = mat_vec_mul(eq.x, b_m)?;
                 for i in 0..n {
                     residuals[(i, eq_idx)] = eq.y[i] - fit_m[i];
                 }
@@ -987,7 +989,7 @@ impl FamaMacBeth {
         let ts_coef = equilibrated_ls_mat(&qr_ts, &ts_scales, r_sorted.as_ref())?; // (K + 1) x N
         let alphas: Vec<f64> = (0..n_assets).map(|i| ts_coef[(0, i)]).collect();
         let betas = Mat::from_fn(n_assets, k_factors, |i, k| ts_coef[(k + 1, i)]);
-        let ts_fitted = mat_mul(f_design.as_ref(), ts_coef.as_ref());
+        let ts_fitted = mat_mul(f_design.as_ref(), ts_coef.as_ref())?;
         let ts_resid = Mat::from_fn(t_len, n_assets, |t, i| r_sorted[(t, i)] - ts_fitted[(t, i)]);
 
         // Factor means & covariances (MLE 1/T for GRS; unbiased 1/(T-1) for Shanken).
@@ -1122,9 +1124,9 @@ impl FamaMacBeth {
         let shanken_factor = quad_form(lambda_f, sigma_f_inv.as_ref()).max(0.0);
 
         let xtx_inv = equilibrated_xtx_inv(&qr_cs, &cs_scales)?;
-        let a_mat = mat_mul_t(xtx_inv.as_ref(), x_cs.as_ref()); // p_cs x N
-        let a_se = mat_mul(a_mat.as_ref(), sigma_e_unbiased.as_ref());
-        let a_se_at = mat_mul_t(a_se.as_ref(), a_mat.as_ref());
+        let a_mat = mat_mul_t(xtx_inv.as_ref(), x_cs.as_ref())?; // p_cs x N
+        let a_se = mat_mul(a_mat.as_ref(), sigma_e_unbiased.as_ref())?;
+        let a_se_at = mat_mul_t(a_se.as_ref(), a_mat.as_ref())?;
 
         let mut vcov_shanken = Mat::<f64>::zeros(p_cs, p_cs);
         for i in 0..p_cs {

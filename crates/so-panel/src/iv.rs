@@ -18,7 +18,7 @@ use so_dist::{ChiSquared, ContinuousDist, FisherF};
 use so_formula::{Formula, FormulaEncoding};
 use so_linalg::{
     ColPivQrSolver, HdfeSpec, LuSolver, Mat, MatRef, SvdSolver, SymEigSolver, col_ref_from_slice,
-    col_to_vec, gram_xtx, validate_finite_mat,
+    col_to_vec, gram_xtx, mat_mul, mat_mul_t, mat_vec_mul, validate_finite_mat,
 };
 use so_optim::{
     DiffObjective, LbfgsConfig, OptimConfig, ScalarObjective, brent_root_try, minimize_bfgs,
@@ -30,10 +30,9 @@ use crate::utils::{
     CoefTableInput, SandwichInputs, build_summary_table, chi2_sf, column_equilibrated_qr,
     compute_panel_vcov, equilibrated_ls_vec, equilibrated_projected_qr_full_rank,
     equilibrated_xtx_inv, exact_pow2_scale, has_constant_column, invert_symmetric,
-    is_fe_nested_in_cluster, mat_from_col_vecs, mat_mul, mat_mul_t, mat_t_mul, mat_t_vec_mul,
-    mat_to_col_vecs, mat_vec_mul, normal_inference, psd_pinv_with_rank, quad_form,
-    resolve_col_names, serde_mat, solve_equilibrated_symmetric_lu, std_errors_from_vcov,
-    symmetrize, t_inference, validate_alpha, wald_linear_test,
+    is_fe_nested_in_cluster, mat_from_col_vecs, mat_to_col_vecs, normal_inference,
+    psd_pinv_with_rank, quad_form, resolve_col_names, serde_mat, solve_equilibrated_symmetric_lu,
+    std_errors_from_vcov, symmetrize, t_inference, validate_alpha, wald_linear_test,
 };
 
 /// Instrumental-variables estimator family.
@@ -576,7 +575,7 @@ impl IvModel {
             )));
         }
         let pi_eq = qr_z.solve_ls_mat(x_mat.as_ref())?;
-        let x_hat = mat_mul(z_eq.as_ref(), pi_eq.as_ref());
+        let x_hat = mat_mul(z_eq.as_ref(), pi_eq.as_ref())?;
 
         let (qr_xhat, xhat_scales) = equilibrated_projected_qr_full_rank(
             x_mat.as_ref(),
@@ -611,7 +610,7 @@ impl IvModel {
         // Dispatch by estimator family.
         let (coefficients, vcov, df_t_opt, kappa, gmm_objective) = match config.estimator {
             IvEstimator::TwoSls => {
-                let resid = compute_resid(&y_w, x_mat.as_ref(), &beta_2sls);
+                let resid = compute_resid(&y_w, x_mat.as_ref(), &beta_2sls)?;
                 let rss: f64 = resid.iter().map(|&e| e * e).sum();
                 let sigma2 = if config.small_sample {
                     rss / df_resid
@@ -662,8 +661,8 @@ impl IvModel {
                     (1.0 - kappa_val) * xtx[(i, j)] + kappa_val * xhat_t_xhat[(i, j)]
                 });
                 symmetrize(&mut h_k);
-                let xty = mat_t_vec_mul(x_mat.as_ref(), &y_w);
-                let xhat_ty = mat_t_vec_mul(x_hat.as_ref(), &y_w);
+                let xty = mat_vec_mul(x_mat.as_ref().transpose(), &y_w)?;
+                let xhat_ty = mat_vec_mul(x_hat.as_ref().transpose(), &y_w)?;
                 let rhs_k: Vec<f64> = xty
                     .iter()
                     .zip(xhat_ty.iter())
@@ -672,7 +671,7 @@ impl IvModel {
                 let beta_k =
                     solve_equilibrated_symmetric_lu(h_k.as_ref(), &rhs_k, "IvModel k-class")?;
 
-                let resid = compute_resid(&y_w, x_mat.as_ref(), &beta_k);
+                let resid = compute_resid(&y_w, x_mat.as_ref(), &beta_k)?;
                 let rss: f64 = resid.iter().map(|&e| e * e).sum();
                 let sigma2 = if config.small_sample {
                     rss / df_resid
@@ -738,7 +737,7 @@ impl IvModel {
             }
         };
 
-        let residuals = compute_resid(&y_w, x_mat.as_ref(), &coefficients);
+        let residuals = compute_resid(&y_w, x_mat.as_ref(), &coefficients)?;
         let rss: f64 = residuals.iter().map(|&e| e * e).sum();
         let sigma = (rss / df_resid).max(0.0).sqrt();
 
@@ -961,12 +960,12 @@ fn hcat_opt(left: Option<MatRef<'_, f64>>, right: MatRef<'_, f64>) -> Mat<f64> {
     })
 }
 
-fn compute_resid(y: &[f64], x: MatRef<'_, f64>, beta: &[f64]) -> Vec<f64> {
-    let fitted = mat_vec_mul(x, beta);
-    y.iter()
+fn compute_resid(y: &[f64], x: MatRef<'_, f64>, beta: &[f64]) -> SoResult<Vec<f64>> {
+    let fitted = mat_vec_mul(x, beta)?;
+    Ok(y.iter()
         .zip(fitted.iter())
         .map(|(&yi, &fi)| yi - fi)
-        .collect()
+        .collect())
 }
 
 fn compute_iv_vcov_df(
@@ -1045,15 +1044,15 @@ fn compute_liml_kappa(
 
     let m_x1_y1 = partial_out_exog(y1.as_ref(), x_exog)?;
     let coef_z = qr_z.solve_ls_mat(y1.as_ref())?;
-    let proj_z = mat_mul(z_mat, coef_z.as_ref());
+    let proj_z = mat_mul(z_mat, coef_z.as_ref())?;
     let m_z_y1 = Mat::from_fn(n, m_dim, |i, j| y1[(i, j)] - proj_z[(i, j)]);
 
     let w0 = gram_xtx(m_x1_y1.as_ref())?;
     let w1 = gram_xtx(m_z_y1.as_ref())?;
     let w1_inv_sqrt = sym_inv_sqrt(w1.as_ref())?;
 
-    let tmp = mat_mul(w1_inv_sqrt.as_ref(), w0.as_ref());
-    let mut s_mat = mat_mul(tmp.as_ref(), w1_inv_sqrt.as_ref());
+    let tmp = mat_mul(w1_inv_sqrt.as_ref(), w0.as_ref())?;
+    let mut s_mat = mat_mul(tmp.as_ref(), w1_inv_sqrt.as_ref())?;
     symmetrize(&mut s_mat);
     let eig = SymEigSolver::factor(s_mat.as_ref())?;
     let kappa_min = eig.eigenvalues().first().copied().unwrap_or(1.0).max(1.0);
@@ -1085,7 +1084,7 @@ fn compute_moment_cov_ext(
 
     if centered {
         let nf = n.max(1) as f64;
-        let g_sum = mat_t_vec_mul(z, resid);
+        let g_sum = mat_vec_mul(z.transpose(), resid)?;
         let g_mean: Vec<f64> = g_sum.iter().map(|&v| v / nf).collect();
         let scores = Mat::from_fn(n, l, |i, j| z[(i, j)] * resid[i] - g_mean[j]);
         return match spec {
@@ -1239,7 +1238,7 @@ fn solve_iv_jive(ctx: &JiveSolveCtx<'_>) -> SoResult<(Vec<f64>, Mat<f64>, Option
             }
         }
         let coef_x1 = qr_x1.solve_ls_mat(ctx.x_endog)?;
-        let px1_x2 = mat_mul(xe_eq.as_ref(), coef_x1.as_ref());
+        let px1_x2 = mat_mul(xe_eq.as_ref(), coef_x1.as_ref())?;
 
         Mat::from_fn(n, k, |i, j| {
             if j < k1 {
@@ -1265,12 +1264,12 @@ fn solve_iv_jive(ctx: &JiveSolveCtx<'_>) -> SoResult<(Vec<f64>, Mat<f64>, Option
     };
 
     // Solve (W' X) beta = W' y; note W' X is generally asymmetric so use LU / SVD.
-    let wtx = mat_t_mul(w_mat.as_ref(), ctx.x);
-    let wty = mat_t_vec_mul(w_mat.as_ref(), ctx.y);
+    let wtx = mat_mul(w_mat.as_ref().transpose(), ctx.x)?;
+    let wty = mat_vec_mul(w_mat.as_ref().transpose(), ctx.y)?;
     let a_inv = invert_general(wtx.as_ref())?;
-    let beta = mat_vec_mul(a_inv.as_ref(), &wty);
+    let beta = mat_vec_mul(a_inv.as_ref(), &wty)?;
 
-    let resid = compute_resid(ctx.y, ctx.x, &beta);
+    let resid = compute_resid(ctx.y, ctx.x, &beta)?;
     let rss: f64 = resid.iter().map(|&e| e * e).sum();
     let sigma2 = if ctx.small_sample {
         rss / ctx.df_resid
@@ -1282,8 +1281,8 @@ fn solve_iv_jive(ctx: &JiveSolveCtx<'_>) -> SoResult<(Vec<f64>, Mat<f64>, Option
         // Exact JIVE homoskedastic covariance: sigma^2 * (W'X)^{-1} (W'W) (X'W)^{-1}.
         let wtw = gram_xtx(w_mat.as_ref())?;
         let meat = Mat::from_fn(k, k, |i, j| sigma2 * wtw[(i, j)]);
-        let am = mat_mul(a_inv.as_ref(), meat.as_ref());
-        let mut vcov = mat_mul_t(am.as_ref(), a_inv.as_ref());
+        let am = mat_mul(a_inv.as_ref(), meat.as_ref())?;
+        let mut vcov = mat_mul_t(am.as_ref(), a_inv.as_ref())?;
         symmetrize(&mut vcov);
         let df_t = if ctx.df_resid.is_finite() && ctx.df_resid > 0.0 {
             Some(ctx.df_resid)
@@ -1331,25 +1330,25 @@ struct GmmSolveCtx<'a> {
 type IvEstimateTuple = (Vec<f64>, Mat<f64>, Option<f64>, f64);
 
 fn solve_iv_gmm(ctx: &GmmSolveCtx<'_>, steps: usize) -> SoResult<IvEstimateTuple> {
-    let ztx = mat_t_mul(ctx.z, ctx.x);
-    let zty = mat_t_vec_mul(ctx.z, ctx.y);
+    let ztx = mat_mul(ctx.z.transpose(), ctx.x)?;
+    let zty = mat_vec_mul(ctx.z.transpose(), ctx.y)?;
 
     let mut beta = ctx.beta_init.to_vec();
     let mut w_mat = invert_symmetric(gram_xtx(ctx.z)?.as_ref())?;
 
     let max_steps = steps.min(ctx.config.max_iter + 1);
     for _step in 1..max_steps {
-        let resid = compute_resid(ctx.y, ctx.x, &beta);
+        let resid = compute_resid(ctx.y, ctx.x, &beta)?;
         let (s_mat, _) = compute_moment_cov(ctx.z, &resid, ctx.vcov_spec, ctx.df_resid_vcov)?;
         w_mat = invert_symmetric(s_mat.as_ref())?;
 
-        let wztx = mat_mul(w_mat.as_ref(), ztx.as_ref());
-        let mut denom = mat_t_mul(ztx.as_ref(), wztx.as_ref());
+        let wztx = mat_mul(w_mat.as_ref(), ztx.as_ref())?;
+        let mut denom = mat_mul(ztx.as_ref().transpose(), wztx.as_ref())?;
         symmetrize(&mut denom);
         let bread = invert_symmetric(denom.as_ref())?;
-        let wzty = mat_vec_mul(w_mat.as_ref(), &zty);
-        let rhs = mat_t_vec_mul(ztx.as_ref(), &wzty);
-        let beta_new = mat_vec_mul(bread.as_ref(), &rhs);
+        let wzty = mat_vec_mul(w_mat.as_ref(), &zty)?;
+        let rhs = mat_vec_mul(ztx.as_ref().transpose(), &wzty)?;
+        let beta_new = mat_vec_mul(bread.as_ref(), &rhs)?;
 
         let max_diff = beta
             .iter()
@@ -1363,21 +1362,21 @@ fn solve_iv_gmm(ctx: &GmmSolveCtx<'_>, steps: usize) -> SoResult<IvEstimateTuple
     }
 
     // Final sandwich covariance & GMM objective at converged beta.
-    let resid = compute_resid(ctx.y, ctx.x, &beta);
+    let resid = compute_resid(ctx.y, ctx.x, &beta)?;
     let (s_final, df_t_opt) = compute_moment_cov(ctx.z, &resid, ctx.vcov_spec, ctx.df_resid_vcov)?;
-    let wztx = mat_mul(w_mat.as_ref(), ztx.as_ref());
-    let mut denom = mat_t_mul(ztx.as_ref(), wztx.as_ref());
+    let wztx = mat_mul(w_mat.as_ref(), ztx.as_ref())?;
+    let mut denom = mat_mul(ztx.as_ref().transpose(), wztx.as_ref())?;
     symmetrize(&mut denom);
     let bread = invert_symmetric(denom.as_ref())?;
 
-    let q_mat = mat_t_mul(ztx.as_ref(), w_mat.as_ref()); // k x l
-    let qs = mat_mul(q_mat.as_ref(), s_final.as_ref());
-    let meat = mat_mul_t(qs.as_ref(), q_mat.as_ref());
-    let bm = mat_mul(bread.as_ref(), meat.as_ref());
-    let mut vcov = mat_mul_t(bm.as_ref(), bread.as_ref());
+    let q_mat = mat_mul(ztx.as_ref().transpose(), w_mat.as_ref())?; // k x l
+    let qs = mat_mul(q_mat.as_ref(), s_final.as_ref())?;
+    let meat = mat_mul_t(qs.as_ref(), q_mat.as_ref())?;
+    let bm = mat_mul(bread.as_ref(), meat.as_ref())?;
+    let mut vcov = mat_mul_t(bm.as_ref(), bread.as_ref())?;
     symmetrize(&mut vcov);
 
-    let g_vec = mat_t_vec_mul(ctx.z, &resid);
+    let g_vec = mat_vec_mul(ctx.z.transpose(), &resid)?;
     let q_obj = quad_form(&g_vec, w_mat.as_ref()).max(0.0);
     Ok((beta, vcov, df_t_opt, q_obj))
 }
@@ -1393,11 +1392,11 @@ struct CueObjective<'a> {
 
 impl CueObjective<'_> {
     fn eval_core(&self, beta: &[f64]) -> SoResult<(f64, Vec<f64>, Vec<f64>)> {
-        let resid = compute_resid(self.y, self.x, beta);
-        let g = mat_t_vec_mul(self.z, &resid);
+        let resid = compute_resid(self.y, self.x, beta)?;
+        let g = mat_vec_mul(self.z.transpose(), &resid)?;
         let (s_mat, _) = compute_moment_cov(self.z, &resid, self.vcov_spec, self.df_resid)?;
         let s_inv = invert_symmetric(s_mat.as_ref())?;
-        let w = mat_vec_mul(s_inv.as_ref(), &g);
+        let w = mat_vec_mul(s_inv.as_ref(), &g)?;
         let q: f64 = g.iter().zip(w.iter()).map(|(&gi, &wi)| gi * wi).sum();
         Ok((q.max(0.0), resid, w))
     }
@@ -1430,8 +1429,8 @@ impl DiffObjective for CueObjective<'_> {
 
         match self.vcov_spec {
             PanelVcovSpec::Homoskedastic => {
-                let dg_term = mat_t_vec_mul(self.ztx.as_ref(), &w);
-                let zw = mat_vec_mul(self.z, &w);
+                let dg_term = mat_vec_mul(self.ztx.as_ref().transpose(), &w)?;
+                let zw = mat_vec_mul(self.z, &w)?;
                 let zw_sq: f64 = zw.iter().map(|&v| v * v).sum();
                 let rss: f64 = resid.iter().map(|&e| e * e).sum();
                 let y_ss: f64 = self.y.iter().map(|&v| v * v).sum();
@@ -1441,7 +1440,7 @@ impl DiffObjective for CueObjective<'_> {
                 } else {
                     0.0
                 };
-                let x_t_e = mat_t_vec_mul(self.x, &resid);
+                let x_t_e = mat_vec_mul(self.x.transpose(), &resid)?;
                 for j in 0..k {
                     grad[j] = -2.0 * dg_term[j] + s_factor * x_t_e[j];
                 }
@@ -1451,8 +1450,8 @@ impl DiffObjective for CueObjective<'_> {
             | PanelVcovSpec::HC2
             | PanelVcovSpec::HC3
             | PanelVcovSpec::HC4 => {
-                let dg_term = mat_t_vec_mul(self.ztx.as_ref(), &w);
-                let zw = mat_vec_mul(self.z, &w);
+                let dg_term = mat_vec_mul(self.ztx.as_ref().transpose(), &w)?;
+                let zw = mat_vec_mul(self.z, &w)?;
                 let scale = if matches!(self.vcov_spec, PanelVcovSpec::HC1) {
                     (n as f64) / self.df_resid
                 } else {
@@ -1463,7 +1462,7 @@ impl DiffObjective for CueObjective<'_> {
                     .zip(zw.iter())
                     .map(|(&ei, &zwi)| 2.0 * scale * ei * zwi * zwi)
                     .collect();
-                let ds_term = mat_t_vec_mul(self.x, &weight_i);
+                let ds_term = mat_vec_mul(self.x.transpose(), &weight_i)?;
                 for j in 0..k {
                     grad[j] = -2.0 * dg_term[j] + ds_term[j];
                 }
@@ -1472,8 +1471,8 @@ impl DiffObjective for CueObjective<'_> {
                 clusters,
                 small_sample_correction,
             } => {
-                let dg_term = mat_t_vec_mul(self.ztx.as_ref(), &w);
-                let zw = mat_vec_mul(self.z, &w);
+                let dg_term = mat_vec_mul(self.ztx.as_ref().transpose(), &w)?;
+                let zw = mat_vec_mul(self.z, &w)?;
                 let mut cl_sum: BTreeMap<usize, f64> = BTreeMap::new();
                 for (i, &cid) in clusters.iter().enumerate() {
                     *cl_sum.entry(cid).or_insert(0.0) += resid[i] * zw[i];
@@ -1494,7 +1493,7 @@ impl DiffObjective for CueObjective<'_> {
                         2.0 * ssc * ac * zw[i]
                     })
                     .collect();
-                let ds_term = mat_t_vec_mul(self.x, &weight_i);
+                let ds_term = mat_vec_mul(self.x.transpose(), &weight_i)?;
                 for j in 0..k {
                     grad[j] = -2.0 * dg_term[j] + ds_term[j];
                 }
@@ -1579,7 +1578,7 @@ fn solve_iv_cue(ctx: &GmmSolveCtx<'_>) -> SoResult<IvEstimateTuple> {
     };
     let (beta_init_std, _, _, _) = solve_iv_gmm(&std_ctx, 2)?;
 
-    let ztx_std = mat_t_mul(z_std.as_ref(), x_std.as_ref());
+    let ztx_std = mat_mul(z_std.as_ref().transpose(), x_std.as_ref())?;
     let obj = CueObjective {
         y: &y_std,
         x: x_std.as_ref(),
@@ -1627,12 +1626,12 @@ fn solve_iv_cue(ctx: &GmmSolveCtx<'_>) -> SoResult<IvEstimateTuple> {
         .map(|(&b, &s)| b * sy / s)
         .collect();
 
-    let resid_std = compute_resid(&y_std, x_std.as_ref(), &best_x);
+    let resid_std = compute_resid(&y_std, x_std.as_ref(), &best_x)?;
     let (s_final_std, df_t) =
         compute_moment_cov(z_std.as_ref(), &resid_std, ctx.vcov_spec, ctx.df_resid_vcov)?;
     let w_final_std = invert_symmetric(s_final_std.as_ref())?;
-    let wztx_std = mat_mul(w_final_std.as_ref(), ztx_std.as_ref());
-    let mut denom_std = mat_t_mul(ztx_std.as_ref(), wztx_std.as_ref());
+    let wztx_std = mat_mul(w_final_std.as_ref(), ztx_std.as_ref())?;
+    let mut denom_std = mat_mul(ztx_std.as_ref().transpose(), wztx_std.as_ref())?;
     symmetrize(&mut denom_std);
     let vcov_std = invert_symmetric(denom_std.as_ref())?;
     let mut vcov = Mat::from_fn(k, k, |i, j| vcov_std[(i, j)] * (sy * sy) / (sx[i] * sx[j]));
@@ -1662,7 +1661,7 @@ fn partial_out_exog(m: MatRef<'_, f64>, x_exog: Option<MatRef<'_, f64>>) -> SoRe
     {
         let (qr, xe_eq, _) = column_equilibrated_qr(xe)?;
         let coef = qr.solve_ls_mat(m)?;
-        let proj = mat_mul(xe_eq.as_ref(), coef.as_ref());
+        let proj = mat_mul(xe_eq.as_ref(), coef.as_ref())?;
         Ok(Mat::from_fn(m.nrows(), m.ncols(), |i, j| {
             m[(i, j)] - proj[(i, j)]
         }))
@@ -1677,7 +1676,7 @@ fn partial_out_exog_vec(v: &[f64], x_exog: Option<MatRef<'_, f64>>) -> SoResult<
     {
         let (qr, xe_eq, _) = column_equilibrated_qr(xe)?;
         let coef = col_to_vec(qr.solve_ls(col_ref_from_slice(v))?.as_ref());
-        let proj = mat_vec_mul(xe_eq.as_ref(), &coef);
+        let proj = mat_vec_mul(xe_eq.as_ref(), &coef)?;
         Ok(v.iter().zip(proj.iter()).map(|(&a, &b)| a - b).collect())
     } else {
         Ok(v.to_vec())
@@ -1717,7 +1716,7 @@ fn compute_iv_diagnostics(inp: &IvDiagInputs<'_>) -> SoResult<IvDiagnostics> {
 
     let qr_z2 = ColPivQrSolver::factor(z2_tilde.as_ref(), Some(1e-10))?;
     let pi2 = qr_z2.solve_ls_mat(x2_tilde.as_ref())?;
-    let x2_proj = mat_mul(z2_tilde.as_ref(), pi2.as_ref());
+    let x2_proj = mat_mul(z2_tilde.as_ref(), pi2.as_ref())?;
     let v_fs = Mat::from_fn(n, k2, |i, j| x2_tilde[(i, j)] - x2_proj[(i, j)]);
     let bread_z2 = qr_z2.xtx_pinv()?;
     let hat_z2 = qr_z2.hat_diag()?;
@@ -1779,7 +1778,7 @@ fn compute_iv_diagnostics(inp: &IvDiagInputs<'_>) -> SoResult<IvDiagnostics> {
 
     // 4. Anderson-Rubin joint test of H0: beta_endog = 0 & exact 1D AR CI.
     let gamma_ar = col_to_vec(qr_z2.solve_ls(col_ref_from_slice(&y_tilde))?.as_ref());
-    let y_ar_fit = mat_vec_mul(z2_tilde.as_ref(), &gamma_ar);
+    let y_ar_fit = mat_vec_mul(z2_tilde.as_ref(), &gamma_ar)?;
     let e_ar: Vec<f64> = y_tilde
         .iter()
         .zip(y_ar_fit.iter())
@@ -1827,7 +1826,7 @@ fn compute_iv_diagnostics(inp: &IvDiagInputs<'_>) -> SoResult<IvDiagnostics> {
         let overid = if !inp.is_gmm_or_cue && matches!(inp.vcov_spec, PanelVcovSpec::Homoskedastic)
         {
             let coef_e = col_to_vec(qr_zfull.solve_ls(col_ref_from_slice(inp.resid))?.as_ref());
-            let proj_e = mat_vec_mul(zfull_eq.as_ref(), &coef_e);
+            let proj_e = mat_vec_mul(zfull_eq.as_ref(), &coef_e)?;
             let num: f64 = proj_e.iter().map(|&v| v * v).sum();
             let den: f64 = inp.resid.iter().map(|&v| v * v).sum();
             let sargan = if den > 0.0 && den.is_finite() {
@@ -1854,7 +1853,7 @@ fn compute_iv_diagnostics(inp: &IvDiagInputs<'_>) -> SoResult<IvDiagnostics> {
                 inp.df_resid_vcov,
             )?;
             let (s_pinv, _) = psd_pinv_with_rank(s_mat.as_ref(), 1e-10)?;
-            let g_vec = mat_t_vec_mul(zfull_eq.as_ref(), inp.resid);
+            let g_vec = mat_vec_mul(zfull_eq.as_ref().transpose(), inp.resid)?;
             let j_stat = quad_form(&g_vec, s_pinv.as_ref()).max(0.0);
             let p_val = chi2_sf(j_stat, df_overid)?;
             Some(HypothesisTest {
@@ -1878,7 +1877,7 @@ fn compute_iv_diagnostics(inp: &IvDiagInputs<'_>) -> SoResult<IvDiagnostics> {
             true,
         )?;
         let (s_cent_pinv, _) = psd_pinv_with_rank(s_cent.as_ref(), 1e-10)?;
-        let g_vec = mat_t_vec_mul(zfull_eq.as_ref(), inp.resid);
+        let g_vec = mat_vec_mul(zfull_eq.as_ref().transpose(), inp.resid)?;
         let j_cent = quad_form(&g_vec, s_cent_pinv.as_ref()).max(0.0);
         let p_val = chi2_sf(j_cent, df_overid)?;
         let centered_j = Some(HypothesisTest {
@@ -1913,7 +1912,7 @@ fn compute_iv_diagnostics(inp: &IvDiagInputs<'_>) -> SoResult<IvDiagnostics> {
     let beta_aug = col_to_vec(qr_aug.solve_ls(col_ref_from_slice(inp.y))?.as_ref());
     let bread_aug = qr_aug.xtx_pinv()?;
     let hat_aug = qr_aug.hat_diag()?;
-    let e_aug = compute_resid(inp.y, x_aug_eq.as_ref(), &beta_aug);
+    let e_aug = compute_resid(inp.y, x_aug_eq.as_ref(), &beta_aug)?;
     let s2_aug = e_aug.iter().map(|&e| e * e).sum::<f64>() / df_aug;
     let scores_aug = Mat::from_fn(n, k1 + 2 * k2, |i, j| x_aug_eq[(i, j)] * e_aug[i]);
     let (vcov_aug, dft_aug) = compute_panel_vcov(&SandwichInputs {
@@ -1995,8 +1994,8 @@ fn compute_cragg_donald_f(
     let sigma_vv = Mat::from_fn(k2, k2, |i, j| vtv[(i, j)] / df_z);
 
     let inv_sqrt = sym_inv_sqrt(sigma_vv.as_ref())?;
-    let tmp = mat_mul(inv_sqrt.as_ref(), num_mat.as_ref());
-    let mut g_mat = mat_mul(tmp.as_ref(), inv_sqrt.as_ref());
+    let tmp = mat_mul(inv_sqrt.as_ref(), num_mat.as_ref())?;
+    let mut g_mat = mat_mul(tmp.as_ref(), inv_sqrt.as_ref())?;
     symmetrize(&mut g_mat);
     let eig = SymEigSolver::factor(g_mat.as_ref())?;
     let min_ev = eig.eigenvalues().first().copied().unwrap_or(0.0).max(0.0);
@@ -2059,8 +2058,8 @@ fn compute_kleibergen_paap_rk_f(
     let q_vv_inv_sqrt = sym_inv_sqrt(q_vv.as_ref())?;
 
     // Theta = Q_zz^{1/2} Pi_2 Q_vv^{-1/2} (l2 x k2).
-    let tmp = mat_mul(q_zz_sqrt.as_ref(), pi2_eq.as_ref());
-    let theta = mat_mul(tmp.as_ref(), q_vv_inv_sqrt.as_ref());
+    let tmp = mat_mul(q_zz_sqrt.as_ref(), pi2_eq.as_ref())?;
+    let theta = mat_mul(tmp.as_ref(), q_vv_inv_sqrt.as_ref())?;
     let svd = SvdSolver::factor_thin(theta.as_ref())?;
     let u = svd.u();
     let v = svd.v();
@@ -2086,14 +2085,14 @@ fn compute_kleibergen_paap_rk_f(
     let a_perp = Mat::from_fn(l2, q_dim, |r, c| ep_vecs[(r, start_col + c)]);
 
     // Vector statistic lambda = A_perp' Theta b_perp (length q_dim).
-    let theta_b = mat_vec_mul(theta.as_ref(), &b_perp);
-    let lambda = mat_t_vec_mul(a_perp.as_ref(), &theta_b);
+    let theta_b = mat_vec_mul(theta.as_ref(), &b_perp)?;
+    let lambda = mat_vec_mul(a_perp.as_ref().transpose(), &theta_b)?;
 
     // Observation scores s_i = (A_perp' Q_zz^{-1/2} z_{2,i}) * (b_perp' Q_vv^{-1/2} v_i).
-    let left_proj = mat_t_mul(a_perp.as_ref(), q_zz_inv_sqrt.as_ref()); // q_dim x l2
-    let right_vec = mat_vec_mul(q_vv_inv_sqrt.as_ref(), &b_perp); // k2
-    let z_left = mat_mul_t(z2_eq.as_ref(), left_proj.as_ref()); // n x q_dim
-    let v_right = mat_vec_mul(v_eq.as_ref(), &right_vec); // n
+    let left_proj = mat_mul(a_perp.as_ref().transpose(), q_zz_inv_sqrt.as_ref())?; // q_dim x l2
+    let right_vec = mat_vec_mul(q_vv_inv_sqrt.as_ref(), &b_perp)?; // k2
+    let z_left = mat_mul_t(z2_eq.as_ref(), left_proj.as_ref())?; // n x q_dim
+    let v_right = mat_vec_mul(v_eq.as_ref(), &right_vec)?; // n
     let scores = Mat::from_fn(n, q_dim, |i, j| z_left[(i, j)] * v_right[i]);
 
     let eye_q = Mat::<f64>::identity(q_dim, q_dim);
@@ -2160,8 +2159,8 @@ fn compute_anderson_rubin_ci_1d(
 
         let py_coef = col_to_vec(qr_z2.solve_ls(col_ref_from_slice(y_tilde))?.as_ref());
         let px_coef = col_to_vec(qr_z2.solve_ls(col_ref_from_slice(x2_tilde))?.as_ref());
-        let py = mat_vec_mul(z2_tilde, &py_coef);
-        let px = mat_vec_mul(z2_tilde, &px_coef);
+        let py = mat_vec_mul(z2_tilde, &py_coef)?;
+        let px = mat_vec_mul(z2_tilde, &px_coef)?;
 
         let mut p_xx = 0.0_f64;
         let mut p_xy = 0.0_f64;
@@ -2210,14 +2209,14 @@ fn compute_anderson_rubin_ci_1d(
             .zip(x2_tilde.iter())
             .map(|(&yi, &xi)| yi - beta * xi)
             .collect();
-        let g = mat_t_vec_mul(z2_tilde, &u);
+        let g = mat_vec_mul(z2_tilde.transpose(), &u)?;
         let (s_mat, _) = compute_moment_cov(z2_tilde, &u, vcov_spec, df_z)?;
         let (s_pinv, _) = psd_pinv_with_rank(s_mat.as_ref(), 1e-10)?;
         Ok(quad_form(&g, s_pinv.as_ref()).max(0.0) - crit)
     };
 
     // Check asymptotic limit as |beta| -> inf: corresponds to u = x2_tilde.
-    let g_inf = mat_t_vec_mul(z2_tilde, x2_tilde);
+    let g_inf = mat_vec_mul(z2_tilde.transpose(), x2_tilde)?;
     let (s_inf, _) = compute_moment_cov(z2_tilde, x2_tilde, vcov_spec, df_z)?;
     let (s_inf_pinv, _) = psd_pinv_with_rank(s_inf.as_ref(), 1e-10)?;
     let ar_inf = quad_form(&g_inf, s_inf_pinv.as_ref()).max(0.0);
@@ -2227,7 +2226,7 @@ fn compute_anderson_rubin_ci_1d(
 
     // Center search at the 2SLS slope of y_tilde on x2_tilde using z2_tilde.
     let px_coef = col_to_vec(qr_z2.solve_ls(col_ref_from_slice(x2_tilde))?.as_ref());
-    let px = mat_vec_mul(z2_tilde, &px_coef);
+    let px = mat_vec_mul(z2_tilde, &px_coef)?;
     let num: f64 = px.iter().zip(y_tilde.iter()).map(|(&a, &b)| a * b).sum();
     let den: f64 = px.iter().map(|&a| a * a).sum();
     let x2_ss: f64 = x2_tilde.iter().map(|&v| v * v).sum();
@@ -2329,29 +2328,29 @@ fn compute_gmm_c_stat_core(
         )));
     }
     let pi_full = qr_zf.solve_ls_mat(x_eq.as_ref())?;
-    let x_hat_full = mat_mul(z_full_eq.as_ref(), pi_full.as_ref());
+    let x_hat_full = mat_mul(z_full_eq.as_ref(), pi_full.as_ref())?;
     let (qr_xh, xh_scales) = equilibrated_projected_qr_full_rank(
         x_eq.as_ref(),
         x_hat_full.as_ref(),
         "C-statistic projected design",
     )?;
     let beta_1 = equilibrated_ls_vec(&qr_xh, &xh_scales, &y_eq)?;
-    let resid_1 = compute_resid(&y_eq, x_eq.as_ref(), &beta_1);
+    let resid_1 = compute_resid(&y_eq, x_eq.as_ref(), &beta_1)?;
 
     // Step 2: 2-step GMM on full moment set using W_full = S_full^{-1}.
     let (s_full, _) = compute_moment_cov(z_full_eq.as_ref(), &resid_1, vcov_spec, df_resid_vcov)?;
     let w_full = invert_symmetric(s_full.as_ref())?;
-    let ztx_full = mat_t_mul(z_full_eq.as_ref(), x_eq.as_ref());
-    let zty_full = mat_t_vec_mul(z_full_eq.as_ref(), &y_eq);
-    let wztx_f = mat_mul(w_full.as_ref(), ztx_full.as_ref());
-    let mut denom_f = mat_t_mul(ztx_full.as_ref(), wztx_f.as_ref());
+    let ztx_full = mat_mul(z_full_eq.as_ref().transpose(), x_eq.as_ref())?;
+    let zty_full = mat_vec_mul(z_full_eq.as_ref().transpose(), &y_eq)?;
+    let wztx_f = mat_mul(w_full.as_ref(), ztx_full.as_ref())?;
+    let mut denom_f = mat_mul(ztx_full.as_ref().transpose(), wztx_f.as_ref())?;
     symmetrize(&mut denom_f);
     let bread_f = invert_symmetric(denom_f.as_ref())?;
-    let wzty_f = mat_vec_mul(w_full.as_ref(), &zty_full);
-    let rhs_f = mat_t_vec_mul(ztx_full.as_ref(), &wzty_f);
-    let beta_full = mat_vec_mul(bread_f.as_ref(), &rhs_f);
-    let resid_full = compute_resid(&y_eq, x_eq.as_ref(), &beta_full);
-    let g_full = mat_t_vec_mul(z_full_eq.as_ref(), &resid_full);
+    let wzty_f = mat_vec_mul(w_full.as_ref(), &zty_full)?;
+    let rhs_f = mat_vec_mul(ztx_full.as_ref().transpose(), &wzty_f)?;
+    let beta_full = mat_vec_mul(bread_f.as_ref(), &rhs_f)?;
+    let resid_full = compute_resid(&y_eq, x_eq.as_ref(), &beta_full)?;
+    let g_full = mat_vec_mul(z_full_eq.as_ref().transpose(), &resid_full)?;
     let j_full = quad_form(&g_full, w_full.as_ref()).max(0.0);
 
     // Step 3: Restricted GMM using W_sub = (S_full[kept, kept])^{-1} (guarantees J_full >= J_sub).
@@ -2359,17 +2358,17 @@ fn compute_gmm_c_stat_core(
     let mut s_sub = Mat::from_fn(l_sub, l_sub, |r, c| s_full[(kept_cols[r], kept_cols[c])]);
     symmetrize(&mut s_sub);
     let w_sub = invert_symmetric(s_sub.as_ref())?;
-    let ztx_sub = mat_t_mul(z_sub.as_ref(), x_eq.as_ref());
-    let zty_sub = mat_t_vec_mul(z_sub.as_ref(), &y_eq);
-    let wztx_s = mat_mul(w_sub.as_ref(), ztx_sub.as_ref());
-    let mut denom_s = mat_t_mul(ztx_sub.as_ref(), wztx_s.as_ref());
+    let ztx_sub = mat_mul(z_sub.as_ref().transpose(), x_eq.as_ref())?;
+    let zty_sub = mat_vec_mul(z_sub.as_ref().transpose(), &y_eq)?;
+    let wztx_s = mat_mul(w_sub.as_ref(), ztx_sub.as_ref())?;
+    let mut denom_s = mat_mul(ztx_sub.as_ref().transpose(), wztx_s.as_ref())?;
     symmetrize(&mut denom_s);
     let bread_s = invert_symmetric(denom_s.as_ref())?;
-    let wzty_s = mat_vec_mul(w_sub.as_ref(), &zty_sub);
-    let rhs_s = mat_t_vec_mul(ztx_sub.as_ref(), &wzty_s);
-    let beta_sub = mat_vec_mul(bread_s.as_ref(), &rhs_s);
-    let resid_sub = compute_resid(&y_eq, x_eq.as_ref(), &beta_sub);
-    let g_sub = mat_t_vec_mul(z_sub.as_ref(), &resid_sub);
+    let wzty_s = mat_vec_mul(w_sub.as_ref(), &zty_sub)?;
+    let rhs_s = mat_vec_mul(ztx_sub.as_ref().transpose(), &wzty_s)?;
+    let beta_sub = mat_vec_mul(bread_s.as_ref(), &rhs_s)?;
+    let resid_sub = compute_resid(&y_eq, x_eq.as_ref(), &beta_sub)?;
+    let g_sub = mat_vec_mul(z_sub.as_ref().transpose(), &resid_sub)?;
     let j_sub = quad_form(&g_sub, w_sub.as_ref()).max(0.0);
 
     let stat = (j_full - j_sub).max(0.0);

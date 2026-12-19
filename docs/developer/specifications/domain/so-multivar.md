@@ -62,6 +62,10 @@
 | `copula` | `pseudo_observations`, `BivariateCopula::{pdf, log_pdf, cdf, h_func, h_inv, kendall_tau, tail_dependence, sample, fit_itau, fit_mle}`, `GaussianCopula::{new, fit, log_pdf, sample}`, `StudentTCopula::{new, fit, log_pdf, sample}`, `VineCopula::{fit, log_pdf, sample}` | `BivariateCopulaFamily`, `VineStructure`, `VineCriterion` |
 | `evt` | `GevFit::{fit, return_level, profile_return_level_ci}`, `GpdFit::{fit, return_level}`, `mean_residual_life`, `hill_estimator`, `pickands_estimator` | `EvtMethod`, `ReturnLevelResult`, `MeanResidualLifePoint`, `TailIndexEstimate` |
 
+`ProbabilisticPca::covariance()` returns `SoResult<Mat<f64>>`. It checks
+the loading dimensions and reports a numerical error if the implied
+covariance cannot be represented in binary64.
+
 ### Error Taxonomy (`so_core::SoError`)
 
 - `SoError::NonFiniteInput` — Any `NaN`/`Inf` in input matrices, slices, fixed modifiers, or scalar parameters.

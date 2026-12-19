@@ -10,15 +10,15 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{HacKernel, SoError, SoResult, SoRng, VcovKind, validate_finite_slice};
 use so_dist::{ChiSquared, ContinuousDist, FisherF};
-use so_linalg::{Mat, MatRef, SymEigSolver, validate_finite_mat};
+use so_linalg::{Mat, MatRef, SymEigSolver, mat_mul, mat_mul_t, mat_vec_mul, validate_finite_mat};
 use so_optim::{FiniteDiffObjective, LbfgsConfig, OptimConfig, ScalarObjective, minimize_lbfgs};
 use so_reg::{OlsModel, VcovRequest};
 use so_special::{Complex64, norm_ppf};
 
 use crate::utils::{
     EquilibratedCholesky, EquilibratedLu, HALF_LN_2PI, equilibrated_ls_full_rank,
-    invert_symmetric_safe, mat_add, mat_mul, mat_mul_t, mat_sub, mat_t_mul, mat_vec_mul,
-    quad_aba_t, real_matrix_eigenvalues, serde_mat, serde_vec_complex, serde_vec_mat, symmetrize,
+    invert_symmetric_safe, mat_add, mat_sub, quad_aba_t, real_matrix_eigenvalues, serde_mat,
+    serde_vec_complex, serde_vec_mat, symmetrize,
 };
 
 /// Deterministic trend terms in a VAR($p$) model.
@@ -261,13 +261,13 @@ impl VarModel {
         };
 
         let fitted = if m_z > 0 {
-            mat_mul(z.as_ref(), coef_matrix.as_ref())
+            mat_mul(z.as_ref(), coef_matrix.as_ref())?
         } else {
             Mat::<f64>::zeros(n_obs, k)
         };
         let residuals = mat_sub(y_eff.as_ref(), fitted.as_ref());
 
-        let ete = mat_t_mul(residuals.as_ref(), residuals.as_ref());
+        let ete = mat_mul(residuals.as_ref().transpose(), residuals.as_ref())?;
         let nf = n_obs as f64;
         let df_f = df_resid as f64;
         let mut sigma_mle = Mat::from_fn(k, k, |i, j| ete[(i, j)] / nf);
@@ -426,20 +426,39 @@ pub fn select_var_order(
 
 impl VarFit {
     /// Compute the MA($\infty$) coefficient sequence $\Phi_0 = I_K, \Phi_1, \dots, \Phi_{\text{steps}}$.
-    fn ma_coefs(&self, steps: usize) -> Vec<Mat<f64>> {
+    fn ma_coefs(&self, steps: usize) -> SoResult<Vec<Mat<f64>>> {
         let k = self.n_vars;
+        // GEMM checks the inner dimension. The recurrence also requires a
+        // square output for addition, even for deserialized fits.
+        let required = steps.min(self.lags);
+        if self.coefs_ar.len() < required {
+            return Err(SoError::DimensionMismatch {
+                context: "VAR impulse response lag matrices".to_owned(),
+                expected: required,
+                actual: self.coefs_ar.len(),
+            });
+        }
+        for coef in &self.coefs_ar[..required] {
+            if coef.ncols() != k {
+                return Err(SoError::DimensionMismatch {
+                    context: "VAR lag coefficient columns".to_owned(),
+                    expected: k,
+                    actual: coef.ncols(),
+                });
+            }
+        }
         let mut phi = Vec::with_capacity(steps + 1);
         phi.push(Mat::<f64>::identity(k, k));
         for h in 1..=steps {
             let mut acc = Mat::<f64>::zeros(k, k);
             let lim = h.min(self.lags);
             for j in 1..=lim {
-                let prod = mat_mul(phi[h - j].as_ref(), self.coefs_ar[j - 1].as_ref());
+                let prod = mat_mul(phi[h - j].as_ref(), self.coefs_ar[j - 1].as_ref())?;
                 acc = mat_add(acc.as_ref(), prod.as_ref());
             }
             phi.push(acc);
         }
-        phi
+        Ok(phi)
     }
 
     /// Test Granger non-causality ($H_0$: lags of `causing` variables have zero joint effect
@@ -496,7 +515,7 @@ impl VarFit {
         });
 
         let v_inv = invert_symmetric_safe(v_restr.as_ref())?;
-        let v_inv_theta = mat_vec_mul(v_inv.as_ref(), &theta);
+        let v_inv_theta = mat_vec_mul(v_inv.as_ref(), &theta)?;
         let wald: f64 = theta
             .iter()
             .zip(v_inv_theta.iter())
@@ -548,13 +567,13 @@ impl VarFit {
         bootstrap: Option<IrfBootstrapConfig>,
     ) -> SoResult<IrfResult> {
         let k = self.n_vars;
-        let phi = self.ma_coefs(steps);
+        let phi = self.ma_coefs(steps)?;
         let responses = if orthogonalized {
             let chol = EquilibratedCholesky::factor_strict(self.sigma.as_ref(), "VarFit::oirf")?;
             let p_mat = chol.lower_factor();
             phi.iter()
                 .map(|ph| mat_mul(ph.as_ref(), p_mat.as_ref()))
-                .collect()
+                .collect::<SoResult<_>>()?
         } else {
             phi
         };
@@ -736,11 +755,11 @@ impl VarFit {
             hist.push(next_y);
         }
 
-        let phi = self.ma_coefs(steps - 1);
+        let phi = self.ma_coefs(steps - 1)?;
         let mut covs = Vec::with_capacity(steps);
         let mut cum = Mat::<f64>::zeros(k, k);
         for ph in &phi {
-            let term = quad_aba_t(ph.as_ref(), self.sigma.as_ref());
+            let term = quad_aba_t(ph.as_ref(), self.sigma.as_ref())?;
             cum = mat_add(cum.as_ref(), term.as_ref());
             symmetrize(&mut cum);
             covs.push(cum.clone());
@@ -768,21 +787,28 @@ fn empirical_quantile_sorted(sorted: &[f64], q: f64) -> f64 {
 fn fevd_from_structural_irfs(theta: &[Mat<f64>], k: usize) -> SoResult<Vec<Mat<f64>>> {
     let steps = theta.len();
     let mut cum_sq = Mat::<f64>::zeros(k, k);
+    // Each response has its own running scale across shocks and horizons.
+    // When it increases, carry the earlier contributions into the new units.
+    let mut scales = vec![0.0_f64; k];
     let mut out = Vec::with_capacity(steps);
     for th in theta {
-        for i in 0..k {
-            for j in 0..k {
-                let v = th[(i, j)];
-                cum_sq[(i, j)] += v * v;
-            }
-        }
         let mut share = Mat::<f64>::zeros(k, k);
         for i in 0..k {
+            let old = scales[i];
+            let scale = (0..k).fold(old, |s, j| s.max(th[(i, j)].abs()));
+            if scale == 0.0 {
+                continue;
+            }
+            let ratio = old / scale;
+            scales[i] = scale;
             let mut row_sum = 0.0_f64;
             for j in 0..k {
-                row_sum += cum_sq[(i, j)];
+                let v = th[(i, j)] / scale;
+                let total = (cum_sq[(i, j)] * ratio) * ratio + v * v;
+                cum_sq[(i, j)] = total;
+                row_sum += total;
             }
-            let inv = if row_sum > 1e-300 { 1.0 / row_sum } else { 0.0 };
+            let inv = 1.0 / row_sum;
             for j in 0..k {
                 share[(i, j)] = cum_sq[(i, j)] * inv;
             }
@@ -881,14 +907,14 @@ impl SvarModel {
                         "Blanchard-Quah requires invertible (I - sum A_j)".to_owned(),
                     )
                 })?;
-                let omega_lr = quad_aba_t(psi1.as_ref(), var_fit.sigma.as_ref());
+                let omega_lr = quad_aba_t(psi1.as_ref(), var_fit.sigma.as_ref())?;
                 let chol_lr = EquilibratedCholesky::factor_strict(
                     omega_lr.as_ref(),
                     "SvarModel::BlanchardQuah",
                 )?;
                 let c_lr = chol_lr.lower_factor();
                 // B_0 = (I - sum A_j) C so Psi(1) B_0 = C (lower triangular!)
-                let b0 = mat_mul(i_minus_sum.as_ref(), c_lr.as_ref());
+                let b0 = mat_mul(i_minus_sum.as_ref(), c_lr.as_ref())?;
                 (Mat::<f64>::identity(k, k), b0.clone(), b0)
             }
             SvarIdent::ABModel { a_mask, b_mask } => {
@@ -1002,8 +1028,8 @@ impl SvarModel {
                                 Ok(m) => m,
                                 Err(_) => return Ok(1e30),
                             };
-                            let prec = mat_t_mul(b_inv_a.as_ref(), b_inv_a.as_ref());
-                            let prod = mat_mul(prec.as_ref(), self.sigma);
+                            let prec = mat_mul(b_inv_a.as_ref().transpose(), b_inv_a.as_ref())?;
+                            let prod = mat_mul(prec.as_ref(), self.sigma)?;
                             let mut tr = 0.0_f64;
                             for i in 0..self.k {
                                 tr += prod[(i, i)];
@@ -1048,8 +1074,8 @@ impl SvarModel {
         let log_a = lu_a.log_abs_det();
         let log_b = lu_b.log_abs_det();
         let b_inv_a = lu_b.solve_mat(a_mat.as_ref())?;
-        let prec = mat_t_mul(b_inv_a.as_ref(), b_inv_a.as_ref());
-        let prod = mat_mul(prec.as_ref(), var_fit.sigma_mle.as_ref());
+        let prec = mat_mul(b_inv_a.as_ref().transpose(), b_inv_a.as_ref())?;
+        let prod = mat_mul(prec.as_ref(), var_fit.sigma_mle.as_ref())?;
         let mut tr = 0.0_f64;
         for i in 0..k {
             tr += prod[(i, i)];
@@ -1057,12 +1083,14 @@ impl SvarModel {
         let nf = var_fit.n_obs as f64;
         let log_likelihood = -nf * (k as f64) * HALF_LN_2PI + nf * (log_a - log_b - 0.5 * tr);
 
-        let long_run_mat = psi1_opt.map(|psi1| {
-            let lr = mat_mul(psi1.as_ref(), impact_mat.as_ref());
-            (0..k)
-                .map(|i| (0..k).map(|j| lr[(i, j)]).collect())
-                .collect()
-        });
+        let long_run_mat = psi1_opt
+            .map(|psi1| -> SoResult<_> {
+                let lr = mat_mul(psi1.as_ref(), impact_mat.as_ref())?;
+                Ok((0..k)
+                    .map(|i| (0..k).map(|j| lr[(i, j)]).collect())
+                    .collect())
+            })
+            .transpose()?;
 
         Ok(SvarFit {
             var_fit,
@@ -1078,10 +1106,19 @@ impl SvarModel {
 
 impl SvarFit {
     /// Compute structural impulse responses $\Theta_h^{\text{SVAR}} = \Phi_h A^{-1} B$ for $h = 0, \dots, \text{steps}$.
-    #[must_use]
-    pub fn irf(&self, steps: usize) -> Vec<Mat<f64>> {
+    ///
+    /// # Errors
+    /// Returns an error for incompatible or non-finite response products.
+    pub fn irf(&self, steps: usize) -> SoResult<Vec<Mat<f64>>> {
+        if self.impact_mat.ncols() != self.var_fit.n_vars {
+            return Err(SoError::DimensionMismatch {
+                context: "SVAR structural impact columns".to_owned(),
+                expected: self.var_fit.n_vars,
+                actual: self.impact_mat.ncols(),
+            });
+        }
         self.var_fit
-            .ma_coefs(steps)
+            .ma_coefs(steps)?
             .into_iter()
             .map(|ph| mat_mul(ph.as_ref(), self.impact_mat.as_ref()))
             .collect()
@@ -1098,7 +1135,7 @@ impl SvarFit {
                 "SvarFit::fevd requires steps >= 1".to_owned(),
             ));
         }
-        let theta = self.irf(steps - 1);
+        let theta = self.irf(steps - 1)?;
         fevd_from_structural_irfs(&theta, self.var_fit.n_vars)
     }
 }
@@ -1337,8 +1374,8 @@ fn johansen_core(
             equilibrated_ls_full_rank(z_unrest.as_ref(), dy_eff.as_ref(), "johansen_core")?;
         let (b1, _) =
             equilibrated_ls_full_rank(z_unrest.as_ref(), y_lag1_aug.as_ref(), "johansen_core")?;
-        let fit0 = mat_mul(z_unrest.as_ref(), b0.as_ref());
-        let fit1 = mat_mul(z_unrest.as_ref(), b1.as_ref());
+        let fit0 = mat_mul(z_unrest.as_ref(), b0.as_ref())?;
+        let fit1 = mat_mul(z_unrest.as_ref(), b1.as_ref())?;
         (
             mat_sub(dy_eff.as_ref(), fit0.as_ref()),
             mat_sub(y_lag1_aug.as_ref(), fit1.as_ref()),
@@ -1348,9 +1385,9 @@ fn johansen_core(
     };
 
     let inv_n = 1.0 / (n_obs as f64);
-    let mut s00 = mat_t_mul(r0.as_ref(), r0.as_ref());
-    let s01_raw = mat_t_mul(r0.as_ref(), r1.as_ref());
-    let mut s11 = mat_t_mul(r1.as_ref(), r1.as_ref());
+    let mut s00 = mat_mul(r0.as_ref().transpose(), r0.as_ref())?;
+    let s01_raw = mat_mul(r0.as_ref().transpose(), r1.as_ref())?;
+    let mut s11 = mat_mul(r1.as_ref().transpose(), r1.as_ref())?;
     for i in 0..k {
         for j in 0..k {
             s00[(i, j)] *= inv_n;
@@ -1369,7 +1406,7 @@ fn johansen_core(
     let chol0 = EquilibratedCholesky::factor_strict(s00.as_ref(), "johansen_core S00")?;
     let chol1 = EquilibratedCholesky::factor_strict(s11.as_ref(), "johansen_core S11")?;
     let s00_inv_s01 = chol0.solve_mat(s01.as_ref())?;
-    let mut c_mat = mat_t_mul(s01.as_ref(), s00_inv_s01.as_ref());
+    let mut c_mat = mat_mul(s01.as_ref().transpose(), s00_inv_s01.as_ref())?;
     symmetrize(&mut c_mat);
 
     // Transform to standard symmetric eigenproblem: M = L1^{-1} C L1^{-T}.
@@ -1524,15 +1561,15 @@ impl VecmModel {
 
         // Raw S11-orthonormal beta_raw (k_star x r) and alpha_raw = S01 * beta_raw (k x r).
         let beta_raw = Mat::from_fn(k_star, r, |i, j| core.eigenvectors[(i, j)]);
-        let alpha_raw = mat_mul(core.s01.as_ref(), beta_raw.as_ref());
+        let alpha_raw = mat_mul(core.s01.as_ref(), beta_raw.as_ref())?;
 
         // Phillips triangular normalization: beta = beta_raw * (beta_raw[0..r, 0..r])^{-1},
         // alpha = alpha_raw * (beta_raw[0..r, 0..r])^T so alpha * beta^T is strictly invariant!
         let top_r = Mat::from_fn(r, r, |i, j| beta_raw[(i, j)]);
         let (alpha, beta) = if let Ok(lu_top) = EquilibratedLu::factor(top_r.as_ref()) {
             let top_inv = lu_top.inverse()?;
-            let beta_norm = mat_mul(beta_raw.as_ref(), top_inv.as_ref());
-            let alpha_norm = mat_mul_t(alpha_raw.as_ref(), top_r.as_ref());
+            let beta_norm = mat_mul(beta_raw.as_ref(), top_inv.as_ref())?;
+            let alpha_norm = mat_mul_t(alpha_raw.as_ref(), top_r.as_ref())?;
             (alpha_norm, beta_norm)
         } else {
             (alpha_raw, beta_raw)
@@ -1540,14 +1577,14 @@ impl VecmModel {
 
         // Long-run matrix Pi = alpha * beta[0..k, :]^T
         let beta_y = Mat::from_fn(k, r, |i, j| beta[(i, j)]);
-        let pi_mat = mat_mul_t(alpha.as_ref(), beta_y.as_ref());
+        let pi_mat = mat_mul_t(alpha.as_ref(), beta_y.as_ref())?;
 
         // Estimate short-run Gamma_i and unrestricted deterministics by regressing
         // (Delta Y_t - Y_{t-1}^* beta alpha^T) on z_unrest.
         let ec_term = mat_mul_t(
-            mat_mul(core.y_lag1_aug.as_ref(), beta.as_ref()).as_ref(),
+            mat_mul(core.y_lag1_aug.as_ref(), beta.as_ref())?.as_ref(),
             alpha.as_ref(),
-        );
+        )?;
         let lhs = mat_sub(core.dy_eff.as_ref(), ec_term.as_ref());
         let m_z = core.z_unrest.ncols();
         let k_ar_diff = lags - 1;
@@ -1556,7 +1593,7 @@ impl VecmModel {
         let (gamma, det_coefs, residuals) = if m_z > 0 {
             let (psi, _) =
                 equilibrated_ls_full_rank(core.z_unrest.as_ref(), lhs.as_ref(), "VecmModel::fit")?;
-            let fit_sr = mat_mul(core.z_unrest.as_ref(), psi.as_ref());
+            let fit_sr = mat_mul(core.z_unrest.as_ref(), psi.as_ref())?;
             let res = mat_sub(lhs.as_ref(), fit_sr.as_ref());
 
             let mut gammas = Vec::with_capacity(k_ar_diff);
@@ -1571,7 +1608,7 @@ impl VecmModel {
         };
 
         let nf = core.n_obs as f64;
-        let ete = mat_t_mul(residuals.as_ref(), residuals.as_ref());
+        let ete = mat_mul(residuals.as_ref().transpose(), residuals.as_ref())?;
         let mut sigma = Mat::from_fn(k, k, |i, j| ete[(i, j)] / nf);
         symmetrize(&mut sigma);
 
@@ -1645,7 +1682,7 @@ impl VecmFit {
                 }
                 *slot = acc;
             }
-            let mut dy = mat_vec_mul(self.alpha.as_ref(), &ec);
+            let mut dy = mat_vec_mul(self.alpha.as_ref(), &ec)?;
 
             // Short-run lagged differences Gamma_l * (Y_{t-l} - Y_{t-l-1})
             for (lag, g_l) in self.gamma.iter().enumerate() {
@@ -1656,7 +1693,7 @@ impl VecmFit {
                     .zip(hist[prev_idx].iter())
                     .map(|(&a, &b)| a - b)
                     .collect();
-                let contrib = mat_vec_mul(g_l.as_ref(), &diff_l);
+                let contrib = mat_vec_mul(g_l.as_ref(), &diff_l)?;
                 for (slot, &v) in dy.iter_mut().zip(contrib.iter()) {
                     *slot += v;
                 }

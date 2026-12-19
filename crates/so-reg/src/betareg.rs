@@ -9,13 +9,15 @@
 
 use serde::{Deserialize, Serialize};
 use so_core::{ConfInt, SoError, SoResult, SummaryTable};
-use so_linalg::{ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, validate_finite_mat};
+use so_linalg::{
+    ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, mat_vec_mul, validate_finite_mat,
+};
 use so_optim::{DiffObjective, OptimConfig, ScalarObjective, minimize_bfgs};
 use so_special::{NeumaierSum, digamma, expit, lgamma, logit, norm_cdf, norm_ppf, trigamma};
 
 use crate::utils::{
-    CoefTableInput, build_summary_table, invert_symmetric_matrix, mat_vec_mul, norm_pdf,
-    normal_inference, resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize, validate_xy,
+    CoefTableInput, build_summary_table, invert_symmetric_matrix, norm_pdf, normal_inference,
+    resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize, validate_xy,
 };
 
 /// Mean link function $g: (0, 1) \to \mathbb{R}$ for [`BetaRegModel`].
@@ -189,7 +191,7 @@ impl BetaRegFit {
             });
         }
         validate_finite_mat("x_new", x_new)?;
-        let eta = mat_vec_mul(x_new, &self.coefficients);
+        let eta = mat_vec_mul(x_new, &self.coefficients)?;
         Ok(eta
             .into_iter()
             .map(|e| self.link.inv_and_deriv(e).0)
@@ -263,7 +265,7 @@ impl<'a> BetaNegLogLik<'a> {
 
     /// Evaluate the exact expected Fisher information matrix $K(\beta, \gamma) \in \mathbb{R}^{(p+1)\times(p+1)}$
     /// and analytic score vector $U(\beta, \gamma) \in \mathbb{R}^{p+1}$.
-    fn score_and_fisher(&self, theta: &[f64]) -> (f64, Vec<f64>, Mat<f64>) {
+    fn score_and_fisher(&self, theta: &[f64]) -> SoResult<(f64, Vec<f64>, Mat<f64>)> {
         let n = self.x.nrows();
         let p = self.x.ncols();
         let beta = &theta[..p];
@@ -273,7 +275,7 @@ impl<'a> BetaNegLogLik<'a> {
         let dg_phi = digamma(phi);
         let tg_phi = trigamma(phi);
 
-        let eta = mat_vec_mul(self.x, beta);
+        let eta = mat_vec_mul(self.x, beta)?;
         let mut ll = NeumaierSum::new();
         let mut score = vec![0.0_f64; p + 1];
         let mut fisher = Mat::<f64>::zeros(p + 1, p + 1);
@@ -326,7 +328,7 @@ impl<'a> BetaNegLogLik<'a> {
             }
         }
         symmetrize(&mut fisher);
-        (ll.sum(), score, fisher)
+        Ok((ll.sum(), score, fisher))
     }
 }
 
@@ -347,7 +349,7 @@ impl ScalarObjective for BetaNegLogLik<'_> {
         }
         let phi = gamma.exp();
         let lg_phi = lgamma(phi);
-        let eta = mat_vec_mul(self.x, beta);
+        let eta = mat_vec_mul(self.x, beta)?;
         let mut ll = NeumaierSum::new();
         for i in 0..self.x.nrows() {
             let (mu, _) = self.link.inv_and_deriv(eta[i]);
@@ -386,7 +388,7 @@ impl DiffObjective for BetaNegLogLik<'_> {
         let phi = gamma.exp();
         let lg_phi = lgamma(phi);
         let dg_phi = digamma(phi);
-        let eta = mat_vec_mul(self.x, beta);
+        let eta = mat_vec_mul(self.x, beta)?;
 
         let mut ll = NeumaierSum::new();
         for g in grad.iter_mut() {
@@ -472,7 +474,7 @@ impl BetaRegModel {
         let g_y: Vec<f64> = y.iter().map(|&yi| config.link.link(yi)).collect();
         let qr = ColPivQrSolver::factor(x, None)?;
         let beta0 = col_to_vec(qr.solve_ls(col_ref_from_slice(&g_y))?.as_ref());
-        let eta0 = mat_vec_mul(x, &beta0);
+        let eta0 = mat_vec_mul(x, &beta0)?;
         let sse0: f64 = g_y
             .iter()
             .zip(eta0.iter())
@@ -506,7 +508,7 @@ impl BetaRegModel {
         let mut iterations = opt.iterations;
 
         // Polish with damped Fisher scoring (up to 15 steps) for tightest MLE accuracy.
-        let (mut ll, mut score, mut fisher) = obj.score_and_fisher(&theta);
+        let (mut ll, mut score, mut fisher) = obj.score_and_fisher(&theta)?;
         let mut grad_inf = score.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
         let mut converged = grad_inf <= config.tol * (n as f64).max(1.0);
 
@@ -519,7 +521,7 @@ impl BetaRegModel {
                 Ok(inv) => inv,
                 Err(_) => break,
             };
-            let step = mat_vec_mul(inv_k.as_ref(), &score);
+            let step = mat_vec_mul(inv_k.as_ref(), &score)?;
             if !step.iter().all(|v| v.is_finite()) {
                 break;
             }
@@ -538,7 +540,7 @@ impl BetaRegModel {
                 let roundoff =
                     16.0 * f64::EPSILON * (n as f64) * lgamma(theta[p].exp()).abs().max(1.0);
                 if cand_nll.is_finite() && -cand_nll >= ll - roundoff {
-                    let (new_ll, new_score, new_fisher) = obj.score_and_fisher(&cand);
+                    let (new_ll, new_score, new_fisher) = obj.score_and_fisher(&cand)?;
                     let new_grad = new_score.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
                     if !new_score.iter().all(|v| v.is_finite())
                         || (new_ll < ll && new_grad >= grad_inf)
@@ -584,7 +586,7 @@ impl BetaRegModel {
         let (z_values, p_values, conf_int) =
             normal_inference(&coefficients, &std_errors, config.alpha)?;
 
-        let eta_hat = mat_vec_mul(x, &coefficients);
+        let eta_hat = mat_vec_mul(x, &coefficients)?;
         let mut fitted = Vec::with_capacity(n);
         let mut residuals = Vec::with_capacity(n);
         let mut pearson_residuals = Vec::with_capacity(n);

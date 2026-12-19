@@ -130,62 +130,6 @@ pub(crate) fn symmetrize(m: &mut Mat<f64>) {
     }
 }
 
-/// Dense matrix product $A B$.
-pub(crate) fn mat_mul(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
-    let m = a.nrows();
-    let k = a.ncols();
-    let n = b.ncols();
-    let mut out = Mat::<f64>::zeros(m, n);
-    for j in 0..n {
-        for l in 0..k {
-            let blj = b[(l, j)];
-            if blj != 0.0 {
-                for i in 0..m {
-                    out[(i, j)] += a[(i, l)] * blj;
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Dense matrix product $A B^\top$.
-pub(crate) fn mat_mul_t(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
-    let m = a.nrows();
-    let k = a.ncols();
-    let n = b.nrows();
-    let mut out = Mat::<f64>::zeros(m, n);
-    for j in 0..n {
-        for l in 0..k {
-            let bjl = b[(j, l)];
-            if bjl != 0.0 {
-                for i in 0..m {
-                    out[(i, j)] += a[(i, l)] * bjl;
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Dense matrix product $A^\top B$.
-pub(crate) fn mat_t_mul(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
-    let k = a.nrows();
-    let m = a.ncols();
-    let n = b.ncols();
-    let mut out = Mat::<f64>::zeros(m, n);
-    for j in 0..n {
-        for i in 0..m {
-            let mut acc = 0.0_f64;
-            for l in 0..k {
-                acc += a[(l, i)] * b[(l, j)];
-            }
-            out[(i, j)] = acc;
-        }
-    }
-    out
-}
-
 /// Dense matrix subtraction $A - B$.
 pub(crate) fn mat_sub(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
     Mat::from_fn(a.nrows(), a.ncols(), |i, j| a[(i, j)] - b[(i, j)])

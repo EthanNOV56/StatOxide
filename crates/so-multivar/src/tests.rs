@@ -2,11 +2,50 @@
 
 use so_core::{Alternative, SoRng};
 use so_dist::{ContinuousDist, GeneralizedExtremeValue, GeneralizedPareto};
-use so_linalg::{CholeskySolver, Mat, frobenius_norm, mat_from_row_major, woodbury_update};
+use so_linalg::{
+    CholeskySolver, Mat, frobenius_norm, mat_from_row_major, mat_mul, mat_mul_t, woodbury_update,
+};
 use so_stats::{KendallVariant, cov_matrix, kendall_tau};
 
-use crate::utils::{mat_mul, mat_mul_t};
 use crate::*;
+
+fn ppca_two_features() -> ProbabilisticPca {
+    let x = Mat::from_fn(4, 2, |i, j| [[1., 2.], [2., 3.], [3., 3.], [4., 5.]][i][j]);
+    ProbabilisticPca::fit(x.as_ref(), 1).expect("two-feature PPCA")
+}
+
+#[test]
+fn ppca_covariance_checks_loading_dimensions_before_indexing() {
+    let mut model = ppca_two_features();
+    model.n_features = 3;
+    assert!(matches!(
+        model.covariance(),
+        Err(so_core::SoError::DimensionMismatch {
+            expected: 3,
+            actual: 2,
+            ..
+        })
+    ));
+    model.n_features = 2;
+    model.n_components = 2;
+    assert!(matches!(
+        model.covariance(),
+        Err(so_core::SoError::DimensionMismatch {
+            expected: 2,
+            actual: 1,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn ppca_covariance_preserves_large_finite_off_diagonals() {
+    let mut model = ppca_two_features();
+    model.w_loadings = Mat::from_fn(2, 1, |_, _| 1e154);
+    let covariance = model.covariance().expect("representable Gram matrix");
+    assert_eq!(covariance[(0, 1)], 1e308);
+    assert_eq!(covariance[(1, 0)], 1e308);
+}
 
 #[test]
 fn pca_randomized_ppca_and_sparse_pca_recovery() {
@@ -85,6 +124,19 @@ fn pca_randomized_ppca_and_sparse_pca_recovery() {
         "PPCA noise_variance={}",
         ppca2.noise_variance
     );
+    let cov = ppca2.covariance().expect("finite PPCA covariance");
+    for i in 0..ppca2.n_features {
+        let variance = ppca2.noise_variance
+            + ppca2.w_loadings[(i, 0)].powi(2)
+            + ppca2.w_loadings[(i, 1)].powi(2);
+        assert!((cov[(i, i)] - variance).abs() < 1e-12);
+    }
+    let mut invalid = ppca2.clone();
+    invalid.w_loadings[(0, 0)] = f64::MAX;
+    assert!(invalid.covariance().is_err());
+    invalid.w_loadings[(0, 0)] = f64::MAX.sqrt() * 0.5;
+    invalid.noise_variance = f64::MAX;
+    assert!(invalid.covariance().is_err());
     let ppca1 = ProbabilisticPca::fit(x.as_ref(), 1).unwrap();
     let ppca3 = ProbabilisticPca::fit(x.as_ref(), 3).unwrap();
     assert!(ppca2.bic < ppca1.bic, "BIC(2) should beat BIC(1)");
@@ -183,9 +235,12 @@ fn efa_ml_paf_minres_rotations_and_cca() {
         let repro_unrot = mat_mul_t(
             fa.unrotated_loadings.as_ref(),
             fa.unrotated_loadings.as_ref(),
-        );
-        let l_phi = mat_mul(fa.loadings.as_ref(), fa.factor_corr.as_ref());
-        let repro_rot = mat_mul_t(l_phi.as_ref(), fa.loadings.as_ref());
+        )
+        .expect("finite reference matrix product");
+        let l_phi = mat_mul(fa.loadings.as_ref(), fa.factor_corr.as_ref())
+            .expect("finite reference matrix product");
+        let repro_rot = mat_mul_t(l_phi.as_ref(), fa.loadings.as_ref())
+            .expect("finite reference matrix product");
         let diff = Mat::from_fn(p, p, |i, j| repro_unrot[(i, j)] - repro_rot[(i, j)]);
         assert!(
             frobenius_norm(diff.as_ref()).expect("finite Frobenius norm") < 1e-9,
@@ -659,7 +714,8 @@ fn lda_qda_gmm_shrinkage_and_graphical_lasso() {
         "pop glasso dual_gap={}",
         gl_pop.dual_gap
     );
-    let wt_pop = mat_mul(gl_pop.covariance.as_ref(), gl_pop.precision.as_ref());
+    let wt_pop = mat_mul(gl_pop.covariance.as_ref(), gl_pop.precision.as_ref())
+        .expect("finite reference matrix product");
     let eye_gl = Mat::<f64>::identity(p_gl, p_gl);
     let inv_err =
         frobenius_norm(Mat::from_fn(p_gl, p_gl, |i, j| wt_pop[(i, j)] - eye_gl[(i, j)]).as_ref())

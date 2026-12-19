@@ -12,8 +12,8 @@ use std::f64::consts::PI;
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, SoRng, validate_positive};
 use so_linalg::{
-    CholeskySolver, LuSolver, Mat, MatRef, SvdSolver, col_ref_from_slice, solve_discrete_lyapunov,
-    validate_finite_mat,
+    CholeskySolver, LuSolver, Mat, MatRef, SvdSolver, col_ref_from_slice, mat_mul, mat_mul_t,
+    mat_vec_mul, mat_vec_mul_into, solve_discrete_lyapunov, validate_finite_mat,
 };
 use so_optim::{
     Bounds, FiniteDiffObjective, LbfgsConfig, OptimConfig, ScalarObjective, minimize_lbfgs_b,
@@ -21,9 +21,34 @@ use so_optim::{
 
 use crate::utils::{
     HALF_LN_2PI, cholesky_with_jitter, exact_pow2_scale, info_criteria, invert_symmetric_safe,
-    mat_add, mat_mul, mat_mul_t, mat_sub, mat_t_mul, mat_t_vec_mul, mat_vec_mul,
-    psd_sampling_factor, quad_aba_t, serde_mat, serde_vec_mat, symmetrize, variance_slice,
+    mat_add, mat_sub, psd_sampling_factor, quad_aba_t, serde_mat, serde_vec_mat, symmetrize,
+    variance_slice,
 };
+
+// Filtering requires all frames. Forecasting starts after the observed series
+// and repeats the last available frame, which only needs validation once.
+fn time_frames<'a, T>(
+    frames: &'a [T],
+    name: &str,
+    len: usize,
+    forecast_start: Option<usize>,
+) -> SoResult<&'a [T]> {
+    if let Some(start) = forecast_start {
+        if frames.is_empty() {
+            return Err(SoError::InvalidInput(format!(
+                "StateSpaceSpec::{name} has no frames"
+            )));
+        }
+        return Ok(
+            &frames[start.min(frames.len() - 1)..start.saturating_add(len).min(frames.len())]
+        );
+    }
+    frames.get(..len).ok_or_else(|| SoError::DimensionMismatch {
+        context: format!("StateSpaceSpec::{name} time length"),
+        expected: len,
+        actual: frames.len(),
+    })
+}
 
 /// Time-invariant or time-varying matrix parameter in a [`StateSpaceSpec`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,19 +92,26 @@ impl TimeMatrix {
         }
     }
 
-    fn shape(&self) -> SoResult<(usize, usize)> {
+    fn shape_at(&self, t: usize) -> SoResult<(usize, usize)> {
         match self {
             Self::Constant { mat } => Ok((mat.nrows(), mat.ncols())),
             Self::Varying { mats } => {
-                let first = mats.first().ok_or_else(|| {
+                let frame = mats.get(t).or_else(|| mats.last()).ok_or_else(|| {
                     SoError::InvalidInput("TimeMatrix::Varying must be non-empty".to_owned())
                 })?;
-                Ok((first.nrows(), first.ncols()))
+                Ok((frame.nrows(), frame.ncols()))
             }
         }
     }
 
-    fn validate(&self, name: &str, nrows: usize, ncols: usize, t_len: usize) -> SoResult<()> {
+    fn validate(
+        &self,
+        name: &str,
+        nrows: usize,
+        ncols: usize,
+        t_len: usize,
+        forecast_start: Option<usize>,
+    ) -> SoResult<()> {
         match self {
             Self::Constant { mat } => {
                 if mat.nrows() != nrows || mat.ncols() != ncols {
@@ -92,14 +124,7 @@ impl TimeMatrix {
                 validate_finite_mat(name, mat.as_ref())
             }
             Self::Varying { mats } => {
-                if mats.len() < t_len {
-                    return Err(SoError::DimensionMismatch {
-                        context: format!("StateSpaceSpec::{name} time length"),
-                        expected: t_len,
-                        actual: mats.len(),
-                    });
-                }
-                for m in mats.iter().take(t_len) {
+                for m in time_frames(mats, name, t_len, forecast_start)? {
                     if m.nrows() != nrows || m.ncols() != ncols {
                         return Err(SoError::DimensionMismatch {
                             context: format!("StateSpaceSpec::{name}"),
@@ -152,7 +177,13 @@ impl TimeVector {
         }
     }
 
-    fn validate(&self, name: &str, dim: usize, t_len: usize) -> SoResult<()> {
+    fn validate(
+        &self,
+        name: &str,
+        dim: usize,
+        t_len: usize,
+        forecast_start: Option<usize>,
+    ) -> SoResult<()> {
         match self {
             Self::Constant { vec } => {
                 if vec.len() != dim {
@@ -165,14 +196,7 @@ impl TimeVector {
                 so_core::validate_finite_slice(name, vec)
             }
             Self::Varying { vecs } => {
-                if vecs.len() < t_len {
-                    return Err(SoError::DimensionMismatch {
-                        context: format!("StateSpaceSpec::{name} time length"),
-                        expected: t_len,
-                        actual: vecs.len(),
-                    });
-                }
-                for v in vecs.iter().take(t_len) {
+                for v in time_frames(vecs, name, t_len, forecast_start)? {
                     if v.len() != dim {
                         return Err(SoError::DimensionMismatch {
                             context: format!("StateSpaceSpec::{name}"),
@@ -255,6 +279,34 @@ impl StateSpaceSpec {
         }
     }
 
+    // P_next = T P Tᵀ + R Q Rᵀ. Cache process noise for this pass only.
+    fn predict_cov(
+        &self,
+        t: usize,
+        filtered: MatRef<'_, f64>,
+        noise: &mut Option<Mat<f64>>,
+    ) -> SoResult<Mat<f64>> {
+        let process = match (&self.r, &self.q, noise.as_ref()) {
+            (TimeMatrix::Constant { .. }, TimeMatrix::Constant { .. }, Some(cached)) => cached,
+            _ => noise.insert(quad_aba_t(self.r.at(t), self.q.at(t))?),
+        };
+        let mut next = quad_aba_t(self.t.at(t), filtered)?;
+        if next.shape() != process.shape() {
+            return Err(SoError::DimensionMismatch {
+                context: "state prediction process covariance".to_owned(),
+                expected: next.nrows(),
+                actual: process.nrows(),
+            });
+        }
+        for j in 0..next.ncols() {
+            for i in 0..next.nrows() {
+                next[(i, j)] += process[(i, j)];
+            }
+        }
+        symmetrize(&mut next);
+        Ok(next)
+    }
+
     /// Attach an observation intercept $d_t$.
     #[must_use]
     pub fn with_obs_intercept(mut self, d: TimeVector) -> Self {
@@ -271,7 +323,7 @@ impl StateSpaceSpec {
 
     /// Validate all matrix/vector dimensions and finite entries against an observation length `t_len`.
     fn validate(&self, p: usize, t_len: usize) -> SoResult<(usize, usize)> {
-        let (zp, m) = self.z.shape()?;
+        let (zp, m) = self.z.shape_at(0)?;
         if zp != p || m == 0 {
             return Err(SoError::DimensionMismatch {
                 context: "StateSpaceSpec::z observation rows".to_owned(),
@@ -279,7 +331,7 @@ impl StateSpaceSpec {
                 actual: zp,
             });
         }
-        let (rm, r_dim) = self.r.shape()?;
+        let (rm, r_dim) = self.r.shape_at(0)?;
         if rm != m || r_dim == 0 {
             return Err(SoError::DimensionMismatch {
                 context: "StateSpaceSpec::r state rows".to_owned(),
@@ -287,13 +339,13 @@ impl StateSpaceSpec {
                 actual: rm,
             });
         }
-        self.z.validate("z", p, m, t_len)?;
-        self.t.validate("t", m, m, t_len)?;
-        self.r.validate("r", m, r_dim, t_len)?;
-        self.q.validate("q", r_dim, r_dim, t_len)?;
-        self.h.validate("h", p, p, t_len)?;
-        self.d.validate("d", p, t_len)?;
-        self.c.validate("c", m, t_len)?;
+        self.z.validate("z", p, m, t_len, None)?;
+        self.t.validate("t", m, m, t_len, None)?;
+        self.r.validate("r", m, r_dim, t_len, None)?;
+        self.q.validate("q", r_dim, r_dim, t_len, None)?;
+        self.h.validate("h", p, p, t_len, None)?;
+        self.d.validate("d", p, t_len, None)?;
+        self.c.validate("c", m, t_len, None)?;
         Ok((m, r_dim))
     }
 
@@ -305,7 +357,7 @@ impl StateSpaceSpec {
                 let r0 = self.r.at(0);
                 let q0 = self.q.at(0);
                 let c0 = self.c.at(0);
-                let rqr = quad_aba_t(r0, q0);
+                let rqr = quad_aba_t(r0, q0)?;
                 let p0 = solve_discrete_lyapunov(t0, rqr.as_ref())?;
 
                 let c_nonzero = c0.iter().any(|&v| v != 0.0);
@@ -417,14 +469,21 @@ impl KalmanFilterResult {
     ///
     /// # Errors
     ///
-    /// Returns [`SoError`] if `steps == 0` or dimensions mismatch `spec`.
+    /// Returns [`SoError`] if `steps == 0` or required frames have invalid dimensions
+    /// or non-finite entries. Forecasts repeat each parameter's last available frame.
     pub fn forecast(&self, spec: &StateSpaceSpec, steps: usize) -> SoResult<StateSpaceForecast> {
         if steps == 0 {
             return Err(SoError::InvalidInput(
                 "KalmanFilterResult::forecast requires steps >= 1".to_owned(),
             ));
         }
-        let (p, m) = spec.z.shape()?;
+        let t_base = self.predicted_states.len();
+        let (p, m) = spec.z.shape_at(t_base)?;
+        if p == 0 || m == 0 {
+            return Err(SoError::InvalidInput(
+                "forecast observation and state dimensions must be positive".to_owned(),
+            ));
+        }
         if self.next_state.len() != m {
             return Err(SoError::DimensionMismatch {
                 context: "KalmanFilterResult::forecast state dimension".to_owned(),
@@ -432,7 +491,23 @@ impl KalmanFilterResult {
                 actual: self.next_state.len(),
             });
         }
-        let t_base = self.predicted_states.len();
+        let start = Some(t_base);
+        spec.z.validate("z", p, m, steps, start)?;
+        spec.h.validate("h", p, p, steps, start)?;
+        spec.d.validate("d", p, steps, start)?;
+        let transitions = steps - 1;
+        if transitions > 0 {
+            let (_, r) = spec.r.shape_at(t_base)?;
+            if r == 0 {
+                return Err(SoError::InvalidInput(
+                    "forecast shock dimension must be positive".to_owned(),
+                ));
+            }
+            spec.t.validate("t", m, m, transitions, start)?;
+            spec.r.validate("r", m, r, transitions, start)?;
+            spec.q.validate("q", r, r, transitions, start)?;
+            spec.c.validate("c", m, transitions, start)?;
+        }
         let mut a = self.next_state.clone();
         let mut p_mat = self.next_cov.clone();
 
@@ -441,33 +516,34 @@ impl KalmanFilterResult {
         let mut state_means = Vec::with_capacity(steps);
         let mut state_covs = Vec::with_capacity(steps);
 
+        let mut noise = None;
+        let mut za = vec![0.; p];
+        let mut a_next = vec![0.; m];
         for h in 0..steps {
             let t_idx = t_base + h;
             let z_t = spec.z.at(t_idx);
             let d_t = spec.d.at(t_idx);
             let h_t = spec.h.at(t_idx);
-            let za = mat_vec_mul(z_t, &a);
+            mat_vec_mul_into(z_t, &a, &mut za)?;
             for i in 0..p {
                 mean[(h, i)] = za[i] + d_t[i];
             }
-            let f_h = mat_add(quad_aba_t(z_t, p_mat.as_ref()).as_ref(), h_t);
+            let f_h = mat_add(quad_aba_t(z_t, p_mat.as_ref())?.as_ref(), h_t);
             covs.push(f_h);
             state_means.push(a.clone());
             state_covs.push(p_mat.clone());
+            if h == transitions {
+                break;
+            }
 
             let t_mat = spec.t.at(t_idx);
             let c_t = spec.c.at(t_idx);
-            let r_t = spec.r.at(t_idx);
-            let q_t = spec.q.at(t_idx);
-            let mut a_next = mat_vec_mul(t_mat, &a);
+            mat_vec_mul_into(t_mat, &a, &mut a_next)?;
             for (slot, &ci) in a_next.iter_mut().zip(c_t.iter()) {
                 *slot += ci;
             }
-            let rqr = quad_aba_t(r_t, q_t);
-            let mut p_next = mat_add(quad_aba_t(t_mat, p_mat.as_ref()).as_ref(), rqr.as_ref());
-            symmetrize(&mut p_next);
-            a = a_next;
-            p_mat = p_next;
+            p_mat = spec.predict_cov(t_idx, p_mat.as_ref(), &mut noise)?;
+            std::mem::swap(&mut a, &mut a_next);
         }
 
         Ok(StateSpaceForecast {
@@ -523,46 +599,53 @@ fn validate_obs_matrix_allow_nan(y_mat: MatRef<'_, f64>) -> SoResult<()> {
     Ok(())
 }
 
-/// Internal Kalman filter returning both the public [`KalmanFilterResult`] and per-step
-/// auxiliary matrices needed by [`kalman_smoother`].
+/// Only the smoother needs the auxiliary backward-recursion matrices.
 fn kalman_filter_internal(
     y_mat: MatRef<'_, f64>,
     spec: &StateSpaceSpec,
-) -> SoResult<(KalmanFilterResult, Vec<FilterStepAux>)> {
+    mut aux_steps: Option<&mut Vec<FilterStepAux>>,
+) -> SoResult<KalmanFilterResult> {
     validate_obs_matrix_allow_nan(y_mat)?;
     let t_len = y_mat.nrows();
     let p = y_mat.ncols();
     let (m, _r_dim) = spec.validate(p, t_len)?;
     let (mut a, mut p_mat) = spec.initial_state(m)?;
 
+    if let Some(steps) = &mut aux_steps {
+        steps.reserve(t_len);
+    }
     let mut log_lik = 0.0_f64;
     let mut n_obs_valid = 0usize;
     let mut predicted_states = Vec::with_capacity(t_len);
     let mut predicted_covs = Vec::with_capacity(t_len);
     let mut filtered_states = Vec::with_capacity(t_len);
-    let mut filtered_covs = Vec::with_capacity(t_len);
+    let mut filtered_covs = Vec::<Mat<f64>>::with_capacity(t_len);
     let mut innovations = Vec::with_capacity(t_len);
-    let mut innovation_covs = Vec::with_capacity(t_len);
+    let mut innovation_covs = Vec::<Mat<f64>>::with_capacity(t_len);
     let mut standardized_innovations = Vec::with_capacity(t_len);
-    let mut aux_steps = Vec::with_capacity(t_len);
 
     let eye_m = Mat::<f64>::identity(m, m);
+    let mut noise = None;
+    let mut v_obs = vec![0.; p];
+
+    // For a constant system, a bitwise fixed point of the complete-data
+    // covariance recursion also fixes the innovation factor and gains.
+    let constant = [&spec.z, &spec.t, &spec.r, &spec.q, &spec.h]
+        .into_iter()
+        .all(|matrix| matches!(matrix, TimeMatrix::Constant { .. }))
+        && matches!(spec.c, TimeVector::Constant { .. })
+        && matches!(spec.d, TimeVector::Constant { .. });
+    let mut fixed_gain = None;
 
     for t in 0..t_len {
         let z_t = spec.z.at(t);
         let t_mat = spec.t.at(t);
-        let r_t = spec.r.at(t);
-        let q_t = spec.q.at(t);
         let h_t = spec.h.at(t);
         let d_t = spec.d.at(t);
         let c_t = spec.c.at(t);
 
         predicted_states.push(a.clone());
         predicted_covs.push(p_mat.clone());
-
-        let mut f_full = mat_add(quad_aba_t(z_t, p_mat.as_ref()).as_ref(), h_t);
-        symmetrize(&mut f_full);
-        innovation_covs.push(f_full.clone());
 
         let mut obs_idx = Vec::with_capacity(p);
         for i in 0..p {
@@ -571,105 +654,138 @@ fn kalman_filter_internal(
             }
         }
         let p_obs = obs_idx.len();
-
-        let (a_filt, p_filt, v_full, std_full, step_aux) = if p_obs == 0 {
-            let aux = FilterStepAux {
-                obs_idx,
-                f_inv_v: Vec::new(),
-                f_inv_z: Mat::<f64>::zeros(0, m),
-                k_pred: Mat::<f64>::zeros(m, 0),
-                l_dk: t_mat.to_owned_mat(),
-            };
-            (
-                a.clone(),
-                p_mat.clone(),
-                vec![f64::NAN; p],
-                vec![f64::NAN; p],
-                aux,
-            )
+        if p_obs != p {
+            fixed_gain = None;
+        }
+        let reuse = fixed_gain.is_some();
+        let f_full = if reuse {
+            innovation_covs[t - 1].clone()
         } else {
-            let z_obs = Mat::from_fn(p_obs, m, |r, c| z_t[(obs_idx[r], c)]);
-            let h_obs = Mat::from_fn(p_obs, p_obs, |r, c| h_t[(obs_idx[r], obs_idx[c])]);
-            let mut f_obs = Mat::from_fn(p_obs, p_obs, |r, c| f_full[(obs_idx[r], obs_idx[c])]);
-            symmetrize(&mut f_obs);
+            let mut f = mat_add(quad_aba_t(z_t, p_mat.as_ref())?.as_ref(), h_t);
+            symmetrize(&mut f);
+            f
+        };
 
-            let za_obs = mat_vec_mul(z_obs.as_ref(), &a);
-            let mut v_obs = Vec::with_capacity(p_obs);
+        let mut v_full = vec![f64::NAN; p];
+        let mut std_full = vec![f64::NAN; p];
+        let (a_filt, p_filt) = if p_obs == 0 {
+            if let Some(steps) = &mut aux_steps {
+                steps.push(FilterStepAux {
+                    obs_idx,
+                    f_inv_v: Vec::new(),
+                    f_inv_z: Mat::<f64>::zeros(0, m),
+                    k_pred: Mat::<f64>::zeros(m, 0),
+                    l_dk: t_mat.to_owned_mat(),
+                });
+            }
+            (a.clone(), p_mat.clone())
+        } else {
+            // The complete observation block is already symmetric and in row order.
+            let (z_sub, h_sub, f_sub);
+            let (z_obs, h_obs, f_obs) = if p_obs == p {
+                (z_t, h_t, f_full.as_ref())
+            } else {
+                z_sub = Mat::from_fn(p_obs, m, |r, c| z_t[(obs_idx[r], c)]);
+                h_sub = Mat::from_fn(p_obs, p_obs, |r, c| h_t[(obs_idx[r], obs_idx[c])]);
+                f_sub = Mat::from_fn(p_obs, p_obs, |r, c| f_full[(obs_idx[r], obs_idx[c])]);
+                (z_sub.as_ref(), h_sub.as_ref(), f_sub.as_ref())
+            };
+
+            let v_obs = &mut v_obs[..p_obs];
+            mat_vec_mul_into(z_obs, &a, v_obs)?;
             for (r, &row_i) in obs_idx.iter().enumerate() {
-                v_obs.push(y_mat[(t, row_i)] - za_obs[r] - d_t[row_i]);
+                v_obs[r] = y_mat[(t, row_i)] - v_obs[r] - d_t[row_i];
             }
 
-            let chol = cholesky_with_jitter(f_obs.as_ref())?;
+            let (chol, cached_gain) = match fixed_gain.take() {
+                Some((chol, gain)) => (chol, Some(gain)),
+                None => (cholesky_with_jitter(f_obs)?, None),
+            };
             let log_det = chol.log_det();
-            let std_col = chol.solve_lower(col_ref_from_slice(&v_obs))?;
+            let std_col = chol.solve_lower(col_ref_from_slice(v_obs))?;
             let quad: f64 = (0..p_obs).map(|i| std_col[i] * std_col[i]).sum();
             log_lik -= (p_obs as f64) * HALF_LN_2PI + 0.5 * (log_det + quad);
             n_obs_valid += p_obs;
 
-            let f_inv_v_col = chol.solve(col_ref_from_slice(&v_obs))?;
-            let f_inv_v: Vec<f64> = (0..p_obs).map(|i| f_inv_v_col[i]).collect();
-            let f_inv_z = chol.solve_mat(z_obs.as_ref())?;
-
-            // M_t = P_t Z_obs^T  (m x p_obs), K_filt = M_t F_obs^{-1} = P_t (F_obs^{-1} Z_obs)^T
-            let k_filt = mat_mul_t(p_mat.as_ref(), f_inv_z.as_ref());
-            let delta_a = mat_vec_mul(k_filt.as_ref(), &v_obs);
-            let a_filt: Vec<f64> = a
-                .iter()
-                .zip(delta_a.iter())
-                .map(|(&ai, &di)| ai + di)
-                .collect();
+            // K_filt = P_t (F_obs^{-1} Z_obs)^T
+            let (k_filt, f_inv_z) = if let Some(gain) = cached_gain {
+                (gain, None)
+            } else {
+                let f_inv_z = chol.solve_mat(z_obs)?;
+                (mat_mul_t(p_mat.as_ref(), f_inv_z.as_ref())?, Some(f_inv_z))
+            };
+            let mut a_filt = mat_vec_mul(k_filt.as_ref(), v_obs)?;
+            for (delta, &ai) in a_filt.iter_mut().zip(&a) {
+                *delta += ai;
+            }
 
             // Joseph-stabilized filtered covariance:
             // P_{t|t} = (I - K_filt Z_obs) P_t (I - K_filt Z_obs)^T + K_filt H_obs K_filt^T
-            let ikz = mat_sub(
-                eye_m.as_ref(),
-                mat_mul(k_filt.as_ref(), z_obs.as_ref()).as_ref(),
-            );
-            let mut p_filt = mat_add(
-                quad_aba_t(ikz.as_ref(), p_mat.as_ref()).as_ref(),
-                quad_aba_t(k_filt.as_ref(), h_obs.as_ref()).as_ref(),
-            );
-            symmetrize(&mut p_filt);
+            let p_filt = if reuse {
+                filtered_covs[t - 1].clone()
+            } else {
+                let ikz = mat_sub(eye_m.as_ref(), mat_mul(k_filt.as_ref(), z_obs)?.as_ref());
+                let mut p_filt = mat_add(
+                    quad_aba_t(ikz.as_ref(), p_mat.as_ref())?.as_ref(),
+                    quad_aba_t(k_filt.as_ref(), h_obs)?.as_ref(),
+                );
+                symmetrize(&mut p_filt);
+                p_filt
+            };
 
-            let k_pred = mat_mul(t_mat, k_filt.as_ref());
-            let l_dk = mat_sub(t_mat, mat_mul(k_pred.as_ref(), z_obs.as_ref()).as_ref());
-
-            let mut v_full = vec![f64::NAN; p];
-            let mut std_full = vec![f64::NAN; p];
             for (r, &row_i) in obs_idx.iter().enumerate() {
                 v_full[row_i] = v_obs[r];
                 std_full[row_i] = std_col[r];
             }
 
-            let aux = FilterStepAux {
-                obs_idx,
-                f_inv_v,
-                f_inv_z,
-                k_pred,
-                l_dk,
-            };
-            (a_filt, p_filt, v_full, std_full, aux)
+            if let Some(steps) = &mut aux_steps {
+                let f_inv_v = chol.solve(col_ref_from_slice(v_obs))?.into_vec();
+                let (f_inv_z, k_pred, l_dk) = if let Some(f_inv_z) = f_inv_z {
+                    let k_pred = mat_mul(t_mat, k_filt.as_ref())?;
+                    let l_dk = mat_sub(t_mat, mat_mul(k_pred.as_ref(), z_obs)?.as_ref());
+                    (f_inv_z, k_pred, l_dk)
+                } else {
+                    let prev = &steps[t - 1];
+                    (prev.f_inv_z.clone(), prev.k_pred.clone(), prev.l_dk.clone())
+                };
+                steps.push(FilterStepAux {
+                    obs_idx,
+                    f_inv_v,
+                    f_inv_z,
+                    k_pred,
+                    l_dk,
+                });
+            }
+            if constant && p_obs == p {
+                fixed_gain = Some((chol, k_filt));
+            }
+            (a_filt, p_filt)
         };
 
-        filtered_states.push(a_filt.clone());
-        filtered_covs.push(p_filt.clone());
+        innovation_covs.push(f_full);
         innovations.push(v_full);
         standardized_innovations.push(std_full);
-        aux_steps.push(step_aux);
 
         // Predict next state: a_{t+1} = T_t a_{t|t} + c_t, P_{t+1} = T_t P_{t|t} T_t^T + R_t Q_t R_t^T
-        let mut a_next = mat_vec_mul(t_mat, &a_filt);
-        for (slot, &ci) in a_next.iter_mut().zip(c_t.iter()) {
+        mat_vec_mul_into(t_mat, &a_filt, &mut a)?;
+        for (slot, &ci) in a.iter_mut().zip(c_t.iter()) {
             *slot += ci;
         }
-        let rqr = quad_aba_t(r_t, q_t);
-        let mut p_next = mat_add(quad_aba_t(t_mat, p_filt.as_ref()).as_ref(), rqr.as_ref());
-        symmetrize(&mut p_next);
-        a = a_next;
-        p_mat = p_next;
+        if !reuse {
+            let next = spec.predict_cov(t, p_filt.as_ref(), &mut noise)?;
+            if fixed_gain.is_some()
+                && !(0..m)
+                    .all(|j| (0..m).all(|i| next[(i, j)].to_bits() == p_mat[(i, j)].to_bits()))
+            {
+                fixed_gain = None;
+            }
+            p_mat = next;
+        }
+        filtered_states.push(a_filt);
+        filtered_covs.push(p_filt);
     }
 
-    let filter = KalmanFilterResult {
+    Ok(KalmanFilterResult {
         log_likelihood: log_lik,
         n_obs_valid,
         predicted_states,
@@ -681,8 +797,7 @@ fn kalman_filter_internal(
         innovations,
         innovation_covs,
         standardized_innovations,
-    };
-    Ok((filter, aux_steps))
+    })
 }
 
 /// Run the exact linear Gaussian Kalman filter with prediction-error log-likelihood and
@@ -698,8 +813,7 @@ pub fn kalman_filter(
     y_mat: MatRef<'_, f64>,
     spec: &StateSpaceSpec,
 ) -> SoResult<KalmanFilterResult> {
-    let (filter, _) = kalman_filter_internal(y_mat, spec)?;
-    Ok(filter)
+    kalman_filter_internal(y_mat, spec, None)
 }
 
 /// Run the exact Durbin–Koopman backward disturbance & state smoother, returning smoothed
@@ -713,19 +827,26 @@ pub fn kalman_smoother(
     y_mat: MatRef<'_, f64>,
     spec: &StateSpaceSpec,
 ) -> SoResult<KalmanSmootherResult> {
-    let (filter, aux_steps) = kalman_filter_internal(y_mat, spec)?;
     let t_len = y_mat.nrows();
+    let mut aux_steps = Vec::new();
+    let filter = kalman_filter_internal(y_mat, spec, Some(&mut aux_steps))?;
     let p = y_mat.ncols();
-    let (_, m) = spec.z.shape()?;
-    let (_, r_dim) = spec.r.shape()?;
+    let (_, m) = spec.z.shape_at(0)?;
+    let (_, r_dim) = spec.r.shape_at(0)?;
 
     let mut smoothed_states = vec![vec![0.0_f64; m]; t_len];
-    let mut smoothed_covs = vec![Mat::<f64>::zeros(m, m); t_len];
+    let mut smoothed_covs = Vec::with_capacity(t_len);
     let mut smoothed_state_dist = vec![vec![0.0_f64; r_dim]; t_len];
     let mut smoothed_obs_dist = vec![vec![f64::NAN; p]; t_len];
-    let mut n_before_all = vec![Mat::<f64>::zeros(m, m); t_len];
+    let mut lag_one_covs = Vec::with_capacity(t_len.saturating_sub(1));
+    let eye_m = Mat::<f64>::identity(m, m);
 
     let mut r_vec = vec![0.0_f64; m];
+    let mut r_prev = vec![0.; m];
+    let mut rt_r = vec![0.; r_dim];
+    let mut u_obs = vec![0.; p];
+    let mut e_obs = vec![0.; p];
+    let mut zt_fv = vec![0.; m];
     let mut n_mat = Mat::<f64>::zeros(m, m);
 
     for t in (0..t_len).rev() {
@@ -736,87 +857,83 @@ pub fn kalman_smoother(
         let aux = &aux_steps[t];
 
         // Smoothed state disturbance eta_{t|T} = Q_t R_t^T r_t
-        let rt_r = mat_t_vec_mul(r_t, &r_vec);
-        smoothed_state_dist[t] = mat_vec_mul(q_t, &rt_r);
+        mat_vec_mul_into(r_t.transpose(), &r_vec, &mut rt_r)?;
+        mat_vec_mul_into(q_t, &rt_r, &mut smoothed_state_dist[t])?;
 
-        let (r_prev, n_prev) = if aux.obs_idx.is_empty() {
-            let rp = mat_t_vec_mul(aux.l_dk.as_ref(), &r_vec);
-            let lt_n = mat_t_mul(aux.l_dk.as_ref(), n_mat.as_ref());
-            let mut np = mat_mul(lt_n.as_ref(), aux.l_dk.as_ref());
-            symmetrize(&mut np);
-            (rp, np)
-        } else {
+        // Prediction terms are also the complete update for missing observations.
+        let lt = aux.l_dk.as_ref().transpose();
+        mat_vec_mul_into(lt, &r_vec, &mut r_prev)?;
+        let mut n_prev = mat_mul(mat_mul(lt, n_mat.as_ref())?.as_ref(), aux.l_dk.as_ref())?;
+        if !aux.obs_idx.is_empty() {
             let p_obs = aux.obs_idx.len();
-            let z_obs = Mat::from_fn(p_obs, m, |r, c| z_t[(aux.obs_idx[r], c)]);
-            let h_obs = Mat::from_fn(p_obs, p_obs, |r, c| h_t[(aux.obs_idx[r], aux.obs_idx[c])]);
+            let (z_sub, h_sub);
+            let (z_obs, h_obs) = if p_obs == p {
+                (z_t, h_t)
+            } else {
+                z_sub = Mat::from_fn(p_obs, m, |r, c| z_t[(aux.obs_idx[r], c)]);
+                h_sub = Mat::from_fn(p_obs, p_obs, |r, c| h_t[(aux.obs_idx[r], aux.obs_idx[c])]);
+                (z_sub.as_ref(), h_sub.as_ref())
+            };
 
             // Smoothed observation disturbance: e_obs = H_obs (F_obs^{-1} v_obs - K_pred^T r_t)
-            let kt_r = mat_t_vec_mul(aux.k_pred.as_ref(), &r_vec);
-            let u_obs: Vec<f64> = aux
-                .f_inv_v
-                .iter()
-                .zip(kt_r.iter())
-                .map(|(&fv, &kr)| fv - kr)
-                .collect();
-            let e_obs = mat_vec_mul(h_obs.as_ref(), &u_obs);
+            let u_obs = &mut u_obs[..p_obs];
+            let e_obs = &mut e_obs[..p_obs];
+            mat_vec_mul_into(aux.k_pred.as_ref().transpose(), &r_vec, u_obs)?;
+            for (kr, &fv) in u_obs.iter_mut().zip(&aux.f_inv_v) {
+                *kr = fv - *kr;
+            }
+            mat_vec_mul_into(h_obs, u_obs, e_obs)?;
             for (r, &row_i) in aux.obs_idx.iter().enumerate() {
                 smoothed_obs_dist[t][row_i] = e_obs[r];
             }
 
             // r_{t-1} = Z_obs^T F_obs^{-1} v_obs + L_t^T r_t
-            let zt_fv = mat_t_vec_mul(z_obs.as_ref(), &aux.f_inv_v);
-            let lt_r = mat_t_vec_mul(aux.l_dk.as_ref(), &r_vec);
-            let rp: Vec<f64> = zt_fv
-                .iter()
-                .zip(lt_r.iter())
-                .map(|(&a, &b)| a + b)
-                .collect();
+            mat_vec_mul_into(z_obs.transpose(), &aux.f_inv_v, &mut zt_fv)?;
+            for (ri, &zi) in r_prev.iter_mut().zip(&zt_fv) {
+                *ri += zi;
+            }
 
             // N_{t-1} = Z_obs^T F_obs^{-1} Z_obs + L_t^T N_t L_t
-            let zt_finv_z = mat_t_mul(z_obs.as_ref(), aux.f_inv_z.as_ref());
-            let lt_n_l = mat_mul(
-                mat_t_mul(aux.l_dk.as_ref(), n_mat.as_ref()).as_ref(),
-                aux.l_dk.as_ref(),
-            );
-            let mut np = mat_add(zt_finv_z.as_ref(), lt_n_l.as_ref());
-            symmetrize(&mut np);
-            (rp, np)
-        };
+            let zt_finv_z = mat_mul(z_obs.transpose(), aux.f_inv_z.as_ref())?;
+            for j in 0..m {
+                for i in 0..m {
+                    n_prev[(i, j)] += zt_finv_z[(i, j)];
+                }
+            }
+        }
+        symmetrize(&mut n_prev);
 
         // Smoothed state alpha_{t|T} = a_t + P_t r_{t-1}
         let p_t = &filter.predicted_covs[t];
-        let a_t = &filter.predicted_states[t];
-        let pr = mat_vec_mul(p_t.as_ref(), &r_prev);
-        smoothed_states[t] = a_t
-            .iter()
-            .zip(pr.iter())
-            .map(|(&ai, &pi)| ai + pi)
-            .collect();
+        mat_vec_mul_into(p_t.as_ref(), &r_prev, &mut smoothed_states[t])?;
+        for (pi, &ai) in smoothed_states[t]
+            .iter_mut()
+            .zip(&filter.predicted_states[t])
+        {
+            *pi += ai;
+        }
 
-        // Smoothed covariance V_{t|T} = P_t - P_t N_{t-1} P_t
-        let pnp = quad_aba_t(p_t.as_ref(), n_prev.as_ref());
+        // Reuse P_t N_{t-1} for both covariance outputs during the backward pass.
+        let pn = mat_mul(p_t.as_ref(), n_prev.as_ref())?;
+        let mut pnp = mat_mul_t(pn.as_ref(), p_t.as_ref())?;
+        symmetrize(&mut pnp);
         let mut v_t = mat_sub(p_t.as_ref(), pnp.as_ref());
         symmetrize(&mut v_t);
-        smoothed_covs[t] = v_t;
-        n_before_all[t] = n_prev.clone();
+        smoothed_covs.push(v_t);
 
-        r_vec = r_prev;
+        // Cov(alpha_t, alpha_{t-1} | Y) = (I - P_t N_{t-1}) L_{t-1} P_{t-1}
+        if t > 0 {
+            let p_prev = filter.predicted_covs[t - 1].as_ref();
+            let i_minus_pn = mat_sub(eye_m.as_ref(), pn.as_ref());
+            let lp = mat_mul(aux_steps[t - 1].l_dk.as_ref(), p_prev)?;
+            lag_one_covs.push(mat_mul(i_minus_pn.as_ref(), lp.as_ref())?);
+        }
+
+        std::mem::swap(&mut r_vec, &mut r_prev);
         n_mat = n_prev;
     }
-
-    // Exact lag-one cross-covariance: Cov(alpha_t, alpha_{t-1} | Y) = (I - P_t N_{t-1}) L_{t-1} P_{t-1}
-    let eye_m = Mat::<f64>::identity(m, m);
-    let mut lag_one_covs = Vec::with_capacity(t_len.saturating_sub(1));
-    for t in 1..t_len {
-        let p_t = filter.predicted_covs[t].as_ref();
-        let p_prev = filter.predicted_covs[t - 1].as_ref();
-        let i_minus_pn = mat_sub(
-            eye_m.as_ref(),
-            mat_mul(p_t, n_before_all[t].as_ref()).as_ref(),
-        );
-        let lp = mat_mul(aux_steps[t - 1].l_dk.as_ref(), p_prev);
-        lag_one_covs.push(mat_mul(i_minus_pn.as_ref(), lp.as_ref()));
-    }
+    smoothed_covs.reverse();
+    lag_one_covs.reverse();
 
     Ok(KalmanSmootherResult {
         filter,
@@ -850,7 +967,7 @@ pub fn simulation_smoother(
     // Step 1: Simulate unconditional synthetic trajectory (alpha^+, y^+) from the model.
     let l_p0 = psd_sampling_factor(p0.as_ref())?;
     let z0: Vec<f64> = (0..m).map(|_| rng.standard_normal()).collect();
-    let l0_z0 = mat_vec_mul(l_p0.as_ref(), &z0);
+    let l0_z0 = mat_vec_mul(l_p0.as_ref(), &z0)?;
     let mut alpha_cur: Vec<f64> = a0
         .iter()
         .zip(l0_z0.iter())
@@ -871,8 +988,8 @@ pub fn simulation_smoother(
 
         let l_h = psd_sampling_factor(h_t)?;
         let eps_std: Vec<f64> = (0..p).map(|_| rng.standard_normal()).collect();
-        let eps = mat_vec_mul(l_h.as_ref(), &eps_std);
-        let za = mat_vec_mul(z_t, &alpha_cur);
+        let eps = mat_vec_mul(l_h.as_ref(), &eps_std)?;
+        let za = mat_vec_mul(z_t, &alpha_cur)?;
 
         for i in 0..p {
             let y_obs = y_mat[(t, i)];
@@ -887,9 +1004,9 @@ pub fn simulation_smoother(
 
         let l_q = psd_sampling_factor(q_t)?;
         let eta_std: Vec<f64> = (0..r_dim).map(|_| rng.standard_normal()).collect();
-        let eta = mat_vec_mul(l_q.as_ref(), &eta_std);
-        let t_alpha = mat_vec_mul(t_mat, &alpha_cur);
-        let r_eta = mat_vec_mul(r_t, &eta);
+        let eta = mat_vec_mul(l_q.as_ref(), &eta_std)?;
+        let t_alpha = mat_vec_mul(t_mat, &alpha_cur)?;
+        let r_eta = mat_vec_mul(r_t, &eta)?;
         alpha_cur = (0..m).map(|i| t_alpha[i] + c_t[i] + r_eta[i]).collect();
     }
 
@@ -1495,7 +1612,7 @@ impl DynamicFactorModel {
         factor_ar: &[Mat<f64>],
         factor_cov: MatRef<'_, f64>,
         obs_noise_var: &[f64],
-    ) -> StateSpaceSpec {
+    ) -> SoResult<StateSpaceSpec> {
         let n_obs = loadings.nrows();
         let k = loadings.ncols();
         let p = factor_ar.len();
@@ -1533,7 +1650,7 @@ impl DynamicFactorModel {
         }
 
         let init = {
-            let rqr = quad_aba_t(r_mat.as_ref(), factor_cov);
+            let rqr = quad_aba_t(r_mat.as_ref(), factor_cov)?;
             match solve_discrete_lyapunov(t_mat.as_ref(), rqr.as_ref()) {
                 Ok(p0) => StateInit::Known {
                     mean: vec![0.0; m],
@@ -1543,7 +1660,14 @@ impl DynamicFactorModel {
             }
         };
 
-        StateSpaceSpec::time_invariant(z, t_mat, r_mat, factor_cov.to_owned_mat(), h_mat, init)
+        Ok(StateSpaceSpec::time_invariant(
+            z,
+            t_mat,
+            r_mat,
+            factor_cov.to_owned_mat(),
+            h_mat,
+            init,
+        ))
     }
 
     /// Fit a Dynamic Factor Model to panel/multivariate matrix `y_mat` (`T x N`, allowing `NaN` missingness).
@@ -1681,7 +1805,7 @@ impl DynamicFactorModel {
                 &factor_ar,
                 factor_cov.as_ref(),
                 &obs_noise_var,
-            );
+            )?;
             let smooth = kalman_smoother(y_centered.as_ref(), &spec)?;
             let ll = smooth.filter.log_likelihood;
 
@@ -1715,7 +1839,7 @@ impl DynamicFactorModel {
                     continue;
                 }
                 let s_ff_inv = invert_symmetric_safe(s_ff.as_ref())?;
-                let lam_i = mat_vec_mul(s_ff_inv.as_ref(), &s_yf);
+                let lam_i = mat_vec_mul(s_ff_inv.as_ref(), &s_yf)?;
                 for c in 0..k {
                     loadings[(i, c)] = lam_i[c];
                 }
@@ -1773,7 +1897,7 @@ impl DynamicFactorModel {
             }
 
             let s00_inv = invert_symmetric_safe(s00.as_ref())?;
-            let phi_all = mat_mul(s10.as_ref(), s00_inv.as_ref());
+            let phi_all = mat_mul(s10.as_ref(), s00_inv.as_ref())?;
             for (lag, phi_mat) in factor_ar.iter_mut().enumerate() {
                 for r in 0..k {
                     for c in 0..k {
@@ -1782,7 +1906,7 @@ impl DynamicFactorModel {
                 }
             }
 
-            let phi_s01 = mat_mul_t(phi_all.as_ref(), s10.as_ref());
+            let phi_s01 = mat_mul_t(phi_all.as_ref(), s10.as_ref())?;
             let mut q_new = Mat::from_fn(k, k, |r, c| (s11[(r, c)] - phi_s01[(r, c)]) / t_pairs);
             symmetrize(&mut q_new);
             // Project Q to strictly positive definite for numerical stability.
@@ -1798,7 +1922,7 @@ impl DynamicFactorModel {
             &factor_ar,
             factor_cov.as_ref(),
             &obs_noise_var,
-        );
+        )?;
         let smooth = kalman_smoother(y_centered.as_ref(), &spec)?;
         let smoothed_factors = Mat::from_fn(t_len, k, |t, c| smooth.smoothed_states[t][c]);
 

@@ -11,7 +11,8 @@ use so_core::{
 use so_dist::{ChiSquared, ContinuousDist, FisherF, Normal, StudentT};
 use so_linalg::{
     CholeskySolver, ColPivQrSolver, LuSolver, Mat, MatRef, SvdSolver, SymEigSolver,
-    col_ref_from_slice, col_to_vec, mat_from_row_major, mat_to_row_major, validate_finite_mat,
+    col_ref_from_slice, col_to_vec, mat_from_row_major, mat_mul, mat_mul_t, mat_to_row_major,
+    mat_vec_mul, validate_finite_mat,
 };
 use so_reg::{ClusterSpec, VcovRequest, compute_sandwich_vcov};
 
@@ -36,92 +37,6 @@ pub(crate) mod serde_mat {
         let (nrows, ncols, data) = <(usize, usize, Vec<f64>)>::deserialize(deserializer)?;
         mat_from_row_major(&data, nrows, ncols).map_err(serde::de::Error::custom)
     }
-}
-
-/// Dense matrix product $A B$.
-pub(crate) fn mat_mul(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
-    let m = a.nrows();
-    let k = a.ncols();
-    let n = b.ncols();
-    let mut out = Mat::<f64>::zeros(m, n);
-    for j in 0..n {
-        for l in 0..k {
-            let blj = b[(l, j)];
-            if blj != 0.0 {
-                for i in 0..m {
-                    out[(i, j)] += a[(i, l)] * blj;
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Dense matrix product $A B^\top$.
-pub(crate) fn mat_mul_t(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
-    let m = a.nrows();
-    let k = a.ncols();
-    let n = b.nrows();
-    let mut out = Mat::<f64>::zeros(m, n);
-    for j in 0..n {
-        for l in 0..k {
-            let bjl = b[(j, l)];
-            if bjl != 0.0 {
-                for i in 0..m {
-                    out[(i, j)] += a[(i, l)] * bjl;
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Dense matrix product $A^\top B$.
-pub(crate) fn mat_t_mul(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
-    let k = a.nrows();
-    let m = a.ncols();
-    let n = b.ncols();
-    let mut out = Mat::<f64>::zeros(m, n);
-    for j in 0..n {
-        for i in 0..m {
-            let mut acc = 0.0_f64;
-            for l in 0..k {
-                acc += a[(l, i)] * b[(l, j)];
-            }
-            out[(i, j)] = acc;
-        }
-    }
-    out
-}
-
-/// Dense matrix-vector product $A v$.
-pub(crate) fn mat_vec_mul(a: MatRef<'_, f64>, v: &[f64]) -> Vec<f64> {
-    let m = a.nrows();
-    let n = a.ncols();
-    let mut out = vec![0.0_f64; m];
-    for (j, &vj) in v.iter().enumerate().take(n) {
-        if vj != 0.0 {
-            for (i, slot) in out.iter_mut().enumerate() {
-                *slot += a[(i, j)] * vj;
-            }
-        }
-    }
-    out
-}
-
-/// Dense transposed matrix-vector product $A^\top v$.
-pub(crate) fn mat_t_vec_mul(a: MatRef<'_, f64>, v: &[f64]) -> Vec<f64> {
-    let m = a.nrows();
-    let n = a.ncols();
-    let mut out = vec![0.0_f64; n];
-    for (j, slot) in out.iter_mut().enumerate() {
-        let mut acc = 0.0_f64;
-        for (i, &vi) in v.iter().enumerate().take(m) {
-            acc += a[(i, j)] * vi;
-        }
-        *slot = acc;
-    }
-    out
 }
 
 /// Symmetrize a square matrix in place.
@@ -864,10 +779,10 @@ pub(crate) fn wald_linear_test(
     validate_finite_mat("R", r_mat)?;
     validate_finite_slice("q", q_vec)?;
 
-    let rb = mat_vec_mul(r_mat, params);
+    let rb = mat_vec_mul(r_mat, params)?;
     let diff: Vec<f64> = rb.iter().zip(q_vec.iter()).map(|(&a, &b)| a - b).collect();
-    let rv = mat_mul(r_mat, vcov);
-    let mut rvr = mat_mul_t(rv.as_ref(), r_mat);
+    let rv = mat_mul(r_mat, vcov)?;
+    let mut rvr = mat_mul_t(rv.as_ref(), r_mat)?;
     symmetrize(&mut rvr);
 
     let (pinv, rank) = psd_pinv_with_rank(rvr.as_ref(), 1e-10)?;

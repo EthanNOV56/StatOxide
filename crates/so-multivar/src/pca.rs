@@ -16,7 +16,7 @@ use so_core::{SoError, SoResult, SoRng, validate_non_negative, validate_positive
 use so_dist::{ChiSquared, ContinuousDist, FisherF};
 use so_linalg::{
     CholeskySolver, LuSolver, Mat, MatRef, SvdSolver, SymEigSolver, frobenius_norm, gram_xtx,
-    validate_finite_mat,
+    mat_mul, mat_mul_t, validate_finite_mat,
 };
 use so_optim::{
     Bounds, CoordinateDescentConfig, DiffObjective, LbfgsConfig, OptimConfig, ScalarObjective,
@@ -25,9 +25,8 @@ use so_optim::{
 use so_stats::corr_matrix;
 
 use crate::utils::{
-    aic_bic, center_and_scale, deterministic_sign_flip, invert_symmetric_safe, mat_mul, mat_mul_t,
-    mat_t_mul, orthonormal_basis, serde_mat, solve_upper_from_lower_t, symmetrize,
-    validate_data_mat,
+    aic_bic, center_and_scale, deterministic_sign_flip, invert_symmetric_safe, orthonormal_basis,
+    serde_mat, solve_upper_from_lower_t, symmetrize, validate_data_mat,
 };
 
 // ============================================================================
@@ -156,7 +155,7 @@ impl Pca {
         let z = Mat::from_fn(x.nrows(), self.n_features, |i, j| {
             (x[(i, j)] - self.mean[j]) / self.scale[j]
         });
-        Ok(mat_mul(z.as_ref(), self.components.as_ref()))
+        mat_mul(z.as_ref(), self.components.as_ref())
     }
 
     /// Reconstruct observations in the original feature space from score matrix $T \in \mathbb{R}^{m \times K}$.
@@ -174,7 +173,7 @@ impl Pca {
             });
         }
         validate_finite_mat("Pca::inverse_transform", scores)?;
-        let z_hat = mat_mul_t(scores, self.components.as_ref());
+        let z_hat = mat_mul_t(scores, self.components.as_ref())?;
         Ok(Mat::from_fn(scores.nrows(), self.n_features, |i, j| {
             z_hat[(i, j)] * self.scale[j] + self.mean[j]
         }))
@@ -252,19 +251,19 @@ impl RandomizedPca {
         let mut rng = SoRng::seed(seed);
         let omega = Mat::from_fn(p, l, |_, _| rng.standard_normal());
 
-        let y0 = mat_mul(x_c.as_ref(), omega.as_ref());
+        let y0 = mat_mul(x_c.as_ref(), omega.as_ref())?;
         let mut q = orthonormal_basis(y0.as_ref());
 
         for _ in 0..n_power_iter {
-            let z = mat_t_mul(x_c.as_ref(), q.as_ref());
+            let z = mat_mul(x_c.as_ref().transpose(), q.as_ref())?;
             let q_z = orthonormal_basis(z.as_ref());
-            let y = mat_mul(x_c.as_ref(), q_z.as_ref());
+            let y = mat_mul(x_c.as_ref(), q_z.as_ref())?;
             q = orthonormal_basis(y.as_ref());
         }
 
-        let b = mat_t_mul(q.as_ref(), x_c.as_ref());
+        let b = mat_mul(q.as_ref().transpose(), x_c.as_ref())?;
         let svd_b = SvdSolver::factor_thin(b.as_ref())?;
-        let u_full = mat_mul(q.as_ref(), svd_b.u());
+        let u_full = mat_mul(q.as_ref(), svd_b.u())?;
         let v_full = svd_b.v();
         let sv_all = svd_b.singular_values();
 
@@ -321,7 +320,7 @@ impl RandomizedPca {
         }
         validate_finite_mat("RandomizedPca::transform", x)?;
         let xc = Mat::from_fn(x.nrows(), self.n_features, |i, j| x[(i, j)] - self.mean[j]);
-        Ok(mat_mul(xc.as_ref(), self.components.as_ref()))
+        mat_mul(xc.as_ref(), self.components.as_ref())
     }
 
     /// Reconstruct observations from projected scores.
@@ -338,7 +337,7 @@ impl RandomizedPca {
             });
         }
         validate_finite_mat("RandomizedPca::inverse_transform", scores)?;
-        let rec = mat_mul_t(scores, self.components.as_ref());
+        let rec = mat_mul_t(scores, self.components.as_ref())?;
         Ok(Mat::from_fn(scores.nrows(), self.n_features, |i, j| {
             rec[(i, j)] + self.mean[j]
         }))
@@ -468,14 +467,34 @@ impl ProbabilisticPca {
     }
 
     /// Model-implied marginal covariance $\hat{C} = \hat{W}\hat{W}^\top + \hat{\sigma}^2 I_p$.
-    #[must_use]
-    pub fn covariance(&self) -> Mat<f64> {
-        let mut c = mat_mul_t(self.w_loadings.as_ref(), self.w_loadings.as_ref());
+    ///
+    /// # Errors
+    /// Returns [`SoError::DimensionMismatch`] for inconsistent loading dimensions
+    /// or a numerical error if the covariance cannot be represented in finite precision.
+    pub fn covariance(&self) -> SoResult<Mat<f64>> {
+        let w = self.w_loadings.as_ref();
+        for (axis, expected, actual) in [
+            ("rows", self.n_features, w.nrows()),
+            ("columns", self.n_components, w.ncols()),
+        ] {
+            if actual != expected {
+                return Err(SoError::DimensionMismatch {
+                    context: format!("ProbabilisticPca::covariance loading {axis}"),
+                    expected,
+                    actual,
+                });
+            }
+        }
+        let mut c = gram_xtx(w.transpose())?;
         for i in 0..self.n_features {
             c[(i, i)] += self.noise_variance;
         }
-        symmetrize(&mut c);
-        c
+        if validate_finite_mat("PPCA covariance", c.as_ref()).is_err() {
+            return Err(SoError::NumericalInstability(
+                "PPCA covariance outside finite range".to_owned(),
+            ));
+        }
+        Ok(c)
     }
 
     /// Compute posterior latent mean $\mathbb{E}[z \mid x] = M^{-1} \hat{W}^\top (x - \hat{\mu})$
@@ -509,7 +528,7 @@ fn ppca_posterior_mean(
         m_mat[(i, i)] += noise_var;
     }
     let chol = CholeskySolver::factor(m_mat.as_ref())?;
-    let xw = mat_mul(x_c, w); // n x q
+    let xw = mat_mul(x_c, w)?; // n x q
     let rhs = Mat::from_fn(q, x_c.nrows(), |i, j| xw[(j, i)]);
     let sol = chol.solve_mat(rhs.as_ref())?; // q x n
     Ok(Mat::from_fn(x_c.nrows(), q, |i, j| sol[(j, i)]))
@@ -648,10 +667,10 @@ impl SparsePca {
             }
 
             // Step 2: Orthogonal Procrustes update for A = U V^T from SVD((X_c^T X_c) B)
-            let xtx_b = mat_mul(xtx.as_ref(), b_mat.as_ref());
+            let xtx_b = mat_mul(xtx.as_ref(), b_mat.as_ref())?;
             if frobenius_norm(xtx_b.as_ref())? > 1e-14 {
                 let svd_ab = SvdSolver::factor_thin(xtx_b.as_ref())?;
-                a_mat = mat_mul_t(svd_ab.u(), svd_ab.v());
+                a_mat = mat_mul_t(svd_ab.u(), svd_ab.v())?;
             }
 
             // Convergence check on normalized difference
@@ -686,14 +705,14 @@ impl SparsePca {
         }
         deterministic_sign_flip(&mut components, None);
 
-        let scores = mat_mul(x_c.as_ref(), components.as_ref());
+        let scores = mat_mul(x_c.as_ref(), components.as_ref())?;
 
         // Zou-Hastie-Tibshirani QR-adjusted explained variance
         let denom = (n - 1) as f64;
         let fnorm = frobenius_norm(x_c.as_ref())?;
         let total_var = (fnorm * fnorm) / denom;
         let q_scores = orthonormal_basis(scores.as_ref());
-        let r_scores = mat_t_mul(q_scores.as_ref(), scores.as_ref());
+        let r_scores = mat_mul(q_scores.as_ref().transpose(), scores.as_ref())?;
         let mut adjusted_explained_variance = vec![0.0_f64; n_components];
         let mut explained_variance_ratio = vec![0.0_f64; n_components];
         for k in 0..n_components {
@@ -741,7 +760,7 @@ impl SparsePca {
         }
         validate_finite_mat("SparsePca::transform", x)?;
         let xc = Mat::from_fn(x.nrows(), self.n_features, |i, j| x[(i, j)] - self.mean[j]);
-        Ok(mat_mul(xc.as_ref(), self.components.as_ref()))
+        mat_mul(xc.as_ref(), self.components.as_ref())
     }
 }
 
@@ -1148,7 +1167,7 @@ impl FactorAnalysis {
                     Mat::<f64>::identity(n_factors, n_factors),
                 ),
                 FactorRotation::Varimax => (
-                    varimax_rotate(unrotated_loadings.as_ref()),
+                    varimax_rotate(unrotated_loadings.as_ref())?,
                     Mat::<f64>::identity(n_factors, n_factors),
                 ),
                 FactorRotation::Promax => promax_rotate(unrotated_loadings.as_ref(), 4.0)?,
@@ -1166,7 +1185,7 @@ impl FactorAnalysis {
 
         // Variance explained per factor: diagonal of (L^T L) * Phi (for orthogonal Phi = I, sum of squares)
         let ltl = gram_xtx(loadings.as_ref())?;
-        let ltl_phi = mat_mul(ltl.as_ref(), factor_corr.as_ref());
+        let ltl_phi = mat_mul(ltl.as_ref(), factor_corr.as_ref())?;
         let ss_loadings: Vec<f64> = (0..n_factors).map(|k| ltl_phi[(k, k)].max(0.0)).collect();
         let proportion_var: Vec<f64> = ss_loadings.iter().map(|&s| s / (p as f64)).collect();
 
@@ -1241,7 +1260,7 @@ impl FactorAnalysis {
             FactorScoreMethod::Regression => {
                 // W = R^{-1} L Phi
                 let chol_r = CholeskySolver::factor(self.corr.as_ref())?;
-                let l_phi = mat_mul(self.loadings.as_ref(), self.factor_corr.as_ref());
+                let l_phi = mat_mul(self.loadings.as_ref(), self.factor_corr.as_ref())?;
                 chol_r.solve_mat(l_phi.as_ref())?
             }
             FactorScoreMethod::Bartlett => {
@@ -1250,13 +1269,13 @@ impl FactorAnalysis {
                 let m = self.n_factors;
                 let psi_inv_l =
                     Mat::from_fn(p, m, |i, j| self.loadings[(i, j)] / self.uniquenesses[i]);
-                let gram = mat_t_mul(self.loadings.as_ref(), psi_inv_l.as_ref());
+                let gram = mat_mul(self.loadings.as_ref().transpose(), psi_inv_l.as_ref())?;
                 let gram_inv = invert_symmetric_safe(gram.as_ref())?;
-                mat_mul(psi_inv_l.as_ref(), gram_inv.as_ref())
+                mat_mul(psi_inv_l.as_ref(), gram_inv.as_ref())?
             }
         };
 
-        Ok(mat_mul(z.as_ref(), weights.as_ref()))
+        mat_mul(z.as_ref(), weights.as_ref())
     }
 }
 
@@ -1343,7 +1362,7 @@ fn extract_efa_paf(
         .iter()
         .map(|&c| (1.0 - c).clamp(heywood_lo, 1.0))
         .collect();
-    let repro = mat_mul_t(loadings.as_ref(), loadings.as_ref());
+    let repro = mat_mul_t(loadings.as_ref(), loadings.as_ref())?;
     let mut off_ss = 0.0_f64;
     for j in 0..p {
         for i in (j + 1)..p {
@@ -1382,7 +1401,7 @@ fn extract_efa_minres(
 }
 
 /// Kaiser-normalized orthogonal Varimax rotation via SVD Procrustes iterations.
-fn varimax_rotate(loadings: MatRef<'_, f64>) -> Mat<f64> {
+fn varimax_rotate(loadings: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
     let p = loadings.nrows();
     let m = loadings.ncols();
     let mut row_norms = vec![1.0_f64; p];
@@ -1400,7 +1419,7 @@ fn varimax_rotate(loadings: MatRef<'_, f64>) -> Mat<f64> {
     let mut d_prev = 0.0_f64;
 
     for _ in 0..500 {
-        let b = mat_mul(a.as_ref(), rot.as_ref());
+        let b = mat_mul(a.as_ref(), rot.as_ref())?;
         let mut col_mean_sq = vec![0.0_f64; m];
         for (k, slot) in col_mean_sq.iter_mut().enumerate() {
             let mut acc = 0.0_f64;
@@ -1413,11 +1432,11 @@ fn varimax_rotate(loadings: MatRef<'_, f64>) -> Mat<f64> {
             let v = b[(i, k)];
             v * (v * v - col_mean_sq[k])
         });
-        let at_g = mat_t_mul(a.as_ref(), g.as_ref());
+        let at_g = mat_mul(a.as_ref().transpose(), g.as_ref())?;
         let Ok(svd) = SvdSolver::factor_thin(at_g.as_ref()) else {
             break;
         };
-        rot = mat_mul_t(svd.u(), svd.v());
+        rot = mat_mul_t(svd.u(), svd.v())?;
         let d: f64 = svd.singular_values().iter().sum();
         if (d - d_prev).abs() <= 1e-10 * d.max(1.0) {
             break;
@@ -1425,13 +1444,15 @@ fn varimax_rotate(loadings: MatRef<'_, f64>) -> Mat<f64> {
         d_prev = d;
     }
 
-    let rotated_norm = mat_mul(a.as_ref(), rot.as_ref());
-    Mat::from_fn(p, m, |i, j| rotated_norm[(i, j)] * row_norms[i])
+    let rotated_norm = mat_mul(a.as_ref(), rot.as_ref())?;
+    Ok(Mat::from_fn(p, m, |i, j| {
+        rotated_norm[(i, j)] * row_norms[i]
+    }))
 }
 
 /// Hendrickson–White oblique Promax rotation matching R `stats::promax`.
 fn promax_rotate(loadings: MatRef<'_, f64>, power: f64) -> SoResult<(Mat<f64>, Mat<f64>)> {
-    let b = varimax_rotate(loadings);
+    let b = varimax_rotate(loadings)?;
     let p = b.nrows();
     let m = b.ncols();
 
@@ -1443,9 +1464,9 @@ fn promax_rotate(loadings: MatRef<'_, f64>, power: f64) -> SoResult<(Mat<f64>, M
 
     // Procrustes regression U = (B^T B)^{-1} B^T Q
     let btb = gram_xtx(b.as_ref())?;
-    let btq = mat_t_mul(b.as_ref(), q.as_ref());
+    let btq = mat_mul(b.as_ref().transpose(), q.as_ref())?;
     let btb_inv = invert_symmetric_safe(btb.as_ref())?;
-    let u0 = mat_mul(btb_inv.as_ref(), btq.as_ref());
+    let u0 = mat_mul(btb_inv.as_ref(), btq.as_ref())?;
 
     // Normalize columns of U so Phi = (U^T U)^{-1} has unit diagonal
     let utu = gram_xtx(u0.as_ref())?;
@@ -1453,7 +1474,7 @@ fn promax_rotate(loadings: MatRef<'_, f64>, power: f64) -> SoResult<(Mat<f64>, M
     let d_diag: Vec<f64> = (0..m).map(|k| utu_inv[(k, k)].max(1e-12).sqrt()).collect();
 
     let u = Mat::from_fn(m, m, |i, j| u0[(i, j)] * d_diag[j]);
-    let pattern = mat_mul(b.as_ref(), u.as_ref());
+    let pattern = mat_mul(b.as_ref(), u.as_ref())?;
     let mut phi = Mat::from_fn(m, m, |i, j| {
         if i == j {
             1.0
@@ -1473,7 +1494,7 @@ fn oblimin_quartimin_rotate(loadings: MatRef<'_, f64>) -> SoResult<(Mat<f64>, Ma
     let eval_quartimin = |t_mat: MatRef<'_, f64>| -> SoResult<(f64, Mat<f64>, Mat<f64>)> {
         let lu = LuSolver::factor(t_mat)?;
         let t_inv = lu.inverse()?;
-        let l = mat_mul_t(loadings, t_inv.as_ref()); // L = A (T^{-1})^T
+        let l = mat_mul_t(loadings, t_inv.as_ref())?; // L = A (T^{-1})^T
         let l2 = Mat::from_fn(p, m, |i, j| l[(i, j)] * l[(i, j)]);
         // (L^2) N where N = 1 1^T - I_m => row_sum(L^2) - L^2_{ik}
         let mut row_sums = vec![0.0_f64; p];
@@ -1491,8 +1512,8 @@ fn oblimin_quartimin_rotate(loadings: MatRef<'_, f64>) -> SoResult<(Mat<f64>, Ma
             l[(i, k)] * other
         });
         // G_T = -(L^T G_L T^{-1})^T
-        let lt_gl = mat_t_mul(l.as_ref(), g_l.as_ref());
-        let prod = mat_mul(lt_gl.as_ref(), t_inv.as_ref());
+        let lt_gl = mat_mul(l.as_ref().transpose(), g_l.as_ref())?;
+        let prod = mat_mul(lt_gl.as_ref(), t_inv.as_ref())?;
         let g_t = Mat::from_fn(m, m, |i, j| -prod[(j, i)]);
         Ok((obj, g_t, l))
     };
@@ -1730,7 +1751,7 @@ impl Cca {
 
         let mut s_xx = gram_xtx(x_c.as_ref())?;
         let mut s_yy = gram_xtx(y_c.as_ref())?;
-        let mut s_xy = mat_t_mul(x_c.as_ref(), y_c.as_ref());
+        let mut s_xy = mat_mul(x_c.as_ref().transpose(), y_c.as_ref())?;
         for j in 0..px {
             for i in 0..px {
                 s_xx[(i, j)] *= inv_df;
@@ -1774,8 +1795,8 @@ impl Cca {
         let mut y_weights = solve_upper_from_lower_t(chol_y.lower_factor(), v_k.as_ref());
         deterministic_sign_flip(&mut x_weights, Some(&mut y_weights));
 
-        let x_scores = mat_mul(x_c.as_ref(), x_weights.as_ref());
-        let y_scores = mat_mul(y_c.as_ref(), y_weights.as_ref());
+        let x_scores = mat_mul(x_c.as_ref(), x_weights.as_ref())?;
+        let y_scores = mat_mul(y_c.as_ref(), y_weights.as_ref())?;
 
         // Sequential Wilks' Lambda Rao F-tests (matching R CCP::p.asym / SAS PROC CANCORR)
         let mut wilks_tests = Vec::with_capacity(m);
@@ -1882,8 +1903,8 @@ impl Cca {
             y[(i, j)] - self.y_mean[j]
         });
         Ok((
-            mat_mul(xc.as_ref(), self.x_weights.as_ref()),
-            mat_mul(yc.as_ref(), self.y_weights.as_ref()),
+            mat_mul(xc.as_ref(), self.x_weights.as_ref())?,
+            mat_mul(yc.as_ref(), self.y_weights.as_ref())?,
         ))
     }
 }

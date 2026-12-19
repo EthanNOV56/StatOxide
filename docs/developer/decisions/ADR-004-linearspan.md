@@ -46,6 +46,62 @@ signatures change. Prefer the checked products and solver entry points in
 caller-owned output. Generated Rust and model code share `mat_mul` and
 `gram_xtx`.
 
+Regression, panel, time-series, multivariate, survival and causal models
+also have callers of the same five dense products. Local loops can silently
+skip a non-finite column when a coefficient is zero, or truncate a short
+vector. Route these products through the same checked kernel. Express
+transposition with a borrowed view. Reuse output storage in repeated
+solves when possible. Propagate failures through the existing statistical
+result types, including callers that build covariance matrices.
+
+This removes duplicate product loops and keeps backend-specific validation
+in one place. The product still takes O(mkn) work for m × k and k × n
+matrices and O(mn) result space. Check short, transposed and non-finite
+inputs, compare fits against independent references and measure small
+repeated products in release builds. Keep specialized statistical updates
+with their models.
+
+The optional Cholesky path for tall OLS designs may fail even when
+the fit is representable. For example, a column of 16 alternating
+values ±2^510 produces a Gram diagonal of 2^1024. On numerical failure
+of a required normal-equation product, fall back to equilibrated QR.
+Propagate invalid inputs and shape errors to the caller.
+
+For ill-conditioned OLS designs, the QR fallback in coefficient inference
+and reusable stages needs the residual itself. Subtracting a rounded
+matrix product from the response can change clustered standard errors
+under exact power-of-two rescaling. Evaluate each residual as one sum
+of products, including the response, using LinearSpan's exact
+`sum_triple_products` through `so-linalg`. The adapter maps errors to
+`SoError`. This costs O(np) work with a larger constant and fixed stack
+storage. Keep the usual matrix-vector call for well-conditioned fits.
+Check the standard error at scales 2^330 and 2^-330, a surviving
+subnormal after cancellation, and unrepresentable results.
+
+For unweighted OLS with HC2, HC3 or HC4 covariance, construct the
+leverage-adjusted score matrix directly. Compute each multiplier once
+and preserve the order of the two products in each entry. This replaces
+an intermediate $n \times p$ score matrix with $n$ multipliers.
+Weighted and whitened scores use the same leverage adjustment. Check
+all three estimators and invalid leverage inputs against those paths.
+
+For a 1 × 1 product, use LinearSpan's checked dot and allocate the
+same one-element matrix. This avoids the fixed cost of GEMM dispatch
+([LinearSpan #7](https://github.com/EthanNOV56/LinearSpan/issues/7)).
+Batch the scaled Schoenfeld residuals into one matrix product. For a
+single random effect, the profiled likelihood uses the scalar Cholesky
+identity for each group. Check the profile and conditional modes against
+the dense score path, including a zero random-effect variance.
+
+In a time-invariant Kalman filter with complete observations, the
+covariance recursion is deterministic and independent of the observed
+values. If the next predicted covariance matches the current one bit
+for bit, reuse the innovation factor, gains and covariance matrices.
+Continue updating the state, innovation and likelihood every step.
+A missing observation invalidates the cache. Compare against full
+recomputation using identical time-varying inputs, including missing
+observations after the fixed point.
+
 A zero coefficient can mask an invalid
 covariate in GEMV, so the adapter validates the matrix when a vector contains
 zeros. It also checks GEMM and tensor products for non-finite output

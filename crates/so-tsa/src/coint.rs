@@ -17,7 +17,8 @@ use std::f64::consts::PI;
 use serde::{Deserialize, Serialize};
 use so_core::{ConfInt, HacKernel, SoError, SoResult, validate_non_negative};
 use so_linalg::{
-    ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, gram_xtx, validate_finite_mat,
+    ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, gram_xtx, mat_mul, mat_vec_mul,
+    validate_finite_mat,
 };
 use so_reg::OlsModel;
 use so_special::{NeumaierSum, norm_ppf, norm_sf};
@@ -25,9 +26,7 @@ use so_special::{NeumaierSum, norm_ppf, norm_sf};
 use crate::tests_ts::{
     AdfTrend, CriticalValues, mackinnon_critical_values, mackinnon_p_value, probit_interp_from_cvs,
 };
-use crate::utils::{
-    invert_symmetric_safe, mat_mul, mat_vec_mul, serde_mat, symmetrize, validate_series,
-};
+use crate::utils::{invert_symmetric_safe, serde_mat, symmetrize, validate_series};
 
 /// Phillips–Ouliaris (1990) residual-based cointegration test statistic variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -786,7 +785,7 @@ pub fn fit_dols(y: &[f64], x: MatRef<'_, f64>, config: &CointRegConfig) -> SoRes
         ));
     }
     let theta_full = col_to_vec(qr.solve_ls(col_ref_from_slice(&y_eff))?.as_ref());
-    let fitted_dols = mat_vec_mul(w_mat.as_ref(), &theta_full);
+    let fitted_dols = mat_vec_mul(w_mat.as_ref(), &theta_full)?;
     let e_mat = Mat::from_fn(n_eff, 1, |i, _| y_eff[i] - fitted_dols[i]);
 
     let lrc = compute_long_run_cov(e_mat.as_ref(), config.kernel, config.bandwidth)?;
@@ -809,7 +808,7 @@ pub fn fit_dols(y: &[f64], x: MatRef<'_, f64>, config: &CointRegConfig) -> SoRes
 
     let coefficients = theta_full[..p_coint].to_vec();
     let coint_design = build_coint_design(x, config.trend, t_start, t_end);
-    let fitted_coint = mat_vec_mul(coint_design.as_ref(), &coefficients);
+    let fitted_coint = mat_vec_mul(coint_design.as_ref(), &coefficients)?;
     let residuals: Vec<f64> = y_eff
         .iter()
         .zip(fitted_coint.iter())
@@ -891,7 +890,7 @@ fn prepare_fmols_ccr_stage1(
     let omega_22_inv = invert_symmetric_safe(omega_22.as_ref())?;
     let omega_21: Vec<f64> = (0..k).map(|i| lrc.omega[(i + 1, 0)]).collect();
     // omega_22^{-1} omega_21 == (omega_12 omega_22^{-1})^T since omega is symmetric.
-    let omega_12_inv22 = mat_vec_mul(omega_22_inv.as_ref(), &omega_21);
+    let omega_12_inv22 = mat_vec_mul(omega_22_inv.as_ref(), &omega_21)?;
 
     let mut quad = 0.0_f64;
     for (&a, &b) in omega_21.iter().zip(omega_12_inv22.iter()) {
@@ -950,7 +949,7 @@ pub fn fit_fmols(y: &[f64], x: MatRef<'_, f64>, config: &CointRegConfig) -> SoRe
     // Second-order serial-correlation bias vector:
     // delta_21^+ = delta_21 - delta_22 * omega_22^{-1} * omega_21.
     let delta_22 = Mat::from_fn(k, k, |i, j| st1.lrc.delta[(i + 1, j + 1)]);
-    let d22_corr = mat_vec_mul(delta_22.as_ref(), &st1.omega_12_inv22);
+    let d22_corr = mat_vec_mul(delta_22.as_ref(), &st1.omega_12_inv22)?;
     let mut bias_vec = vec![0.0_f64; p_coint];
     let nf = n_eff as f64;
     for (j, &corr_j) in d22_corr.iter().enumerate() {
@@ -968,7 +967,7 @@ pub fn fit_fmols(y: &[f64], x: MatRef<'_, f64>, config: &CointRegConfig) -> SoRe
     }
     let theta_yplus = col_to_vec(qr.solve_ls(col_ref_from_slice(&y_plus))?.as_ref());
     let ztz_inv = qr.xtx_pinv()?;
-    let bias_shift = mat_vec_mul(ztz_inv.as_ref(), &bias_vec);
+    let bias_shift = mat_vec_mul(ztz_inv.as_ref(), &bias_vec)?;
 
     let coefficients: Vec<f64> = theta_yplus
         .iter()
@@ -986,7 +985,7 @@ pub fn fit_fmols(y: &[f64], x: MatRef<'_, f64>, config: &CointRegConfig) -> SoRe
     symmetrize(&mut vcov);
 
     let y_eff = y[1..n].to_vec();
-    let fitted = mat_vec_mul(z_eff.as_ref(), &coefficients);
+    let fitted = mat_vec_mul(z_eff.as_ref(), &coefficients)?;
     let residuals: Vec<f64> = y_eff
         .iter()
         .zip(fitted.iter())
@@ -1034,7 +1033,7 @@ pub fn fit_ccr(y: &[f64], x: MatRef<'_, f64>, config: &CointRegConfig) -> SoResu
     //   y_t^* = y_t - (beta_OLS^T * A + [0, omega_12 omega_22^{-1}]) * w_t
     let sigma_inv = invert_symmetric_safe(st1.lrc.gamma0.as_ref())?;
     let delta_2 = Mat::from_fn(k, 1 + k, |i, j| st1.lrc.delta[(i + 1, j)]);
-    let a_mat = mat_mul(delta_2.as_ref(), sigma_inv.as_ref()); // k x (1 + k)
+    let a_mat = mat_mul(delta_2.as_ref(), sigma_inv.as_ref())?; // k x (1 + k)
 
     // Precompute row vector c_y = beta_OLS^T A + [0, omega_12 omega_22^{-1}] of length (1 + k).
     let mut c_y = vec![0.0_f64; 1 + k];
@@ -1094,7 +1093,7 @@ pub fn fit_ccr(y: &[f64], x: MatRef<'_, f64>, config: &CointRegConfig) -> SoResu
     // Original-scale cointegrating residuals: y_t - [d_t, x_t] theta_CCR.
     let z_orig = build_coint_design(x, config.trend, 1, n);
     let y_eff = y[1..n].to_vec();
-    let fitted = mat_vec_mul(z_orig.as_ref(), &coefficients);
+    let fitted = mat_vec_mul(z_orig.as_ref(), &coefficients)?;
     let residuals: Vec<f64> = y_eff
         .iter()
         .zip(fitted.iter())

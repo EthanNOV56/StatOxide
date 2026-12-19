@@ -9,17 +9,16 @@ use so_core::{
 };
 use so_formula::{Formula, FormulaEncoding};
 use so_linalg::{
-    ColPivQrSolver, Mat, MatRef, SvdSolver, col_ref_from_slice, col_to_vec, gram_xtx,
-    validate_finite_mat,
+    ColPivQrSolver, Mat, MatRef, SvdSolver, col_ref_from_slice, col_to_vec, gram_xtx, mat_mul,
+    mat_mul_t, mat_vec_mul, validate_finite_mat,
 };
 use so_optim::{IrlsConfig, IrlsModel, solve_irls};
 use so_special::{expit, lgamma, log_ndtr, log_norm_sf, logit, norm_cdf, norm_ppf};
 
 use crate::linear::{EquilibratedChol, compute_hat_diag_from_lower_inv};
 use crate::utils::{
-    CoefTableInput, HALF_LN_2PI, build_summary_table, mat_mul, mat_mul_t, mat_t_vec_mul,
-    mat_vec_mul, norm_pdf, normal_inference, resolve_col_names, serde_mat, std_errors_from_vcov,
-    symmetrize, validate_xy,
+    CoefTableInput, HALF_LN_2PI, build_summary_table, norm_pdf, normal_inference,
+    resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize, validate_xy,
 };
 use crate::vcov::{ClusterSpec, VcovRequest, compute_sandwich_vcov};
 
@@ -548,11 +547,17 @@ impl GlmLink {
     /// First derivative of the inverse link $\frac{d\mu}{d\eta} = (g^{-1})'(\eta)$.
     #[must_use]
     pub fn dmu_deta(&self, eta: f64) -> f64 {
+        self.dmu_deta_with_mean(eta, None)
+    }
+
+    /// IRLS already has the clamped inverse link for the same linear predictor.
+    #[inline]
+    fn dmu_deta_with_mean(&self, eta: f64, mean: Option<f64>) -> f64 {
         match *self {
             Self::Identity => 1.0,
-            Self::Log => eta.clamp(-300.0, 300.0).exp(),
+            Self::Log | Self::Power(0.0) => mean.unwrap_or_else(|| self.inv_link(eta)),
             Self::Logit => {
-                let m = expit(eta).clamp(1e-15, 1.0 - 1e-15);
+                let m = mean.unwrap_or_else(|| self.inv_link(eta));
                 (m * (1.0 - m)).max(1e-15)
             }
             Self::Probit => norm_pdf(eta).max(1e-15),
@@ -563,13 +568,7 @@ impl GlmLink {
             Self::Inverse => -1.0 / (eta * eta),
             Self::InverseSquared => -0.5 * eta.powf(-1.5),
             Self::Sqrt => 2.0 * eta,
-            Self::Power(p) => {
-                if p == 0.0 {
-                    eta.clamp(-300.0, 300.0).exp()
-                } else {
-                    (1.0 / p) * eta.powf(1.0 / p - 1.0)
-                }
-            }
+            Self::Power(p) => (1.0 / p) * eta.powf(1.0 / p - 1.0),
         }
     }
 
@@ -827,7 +826,7 @@ impl IrlsModel for GlmIrlsAdapter<'_> {
                 continue;
             }
             let mu = self.link.inv_link(ei);
-            let dmu = self.link.dmu_deta(ei);
+            let dmu = self.link.dmu_deta_with_mean(ei, Some(mu));
             let var = self.family.variance(mu).max(1e-15);
             let wi = ((dmu * dmu) / var).max(1e-15);
             let dmu_safe = if dmu.abs() < 1e-15 {
@@ -947,7 +946,7 @@ impl GlmFit {
             });
         }
         validate_finite_mat("x_new", x_new)?;
-        let mut eta = mat_vec_mul(x_new, &self.coefficients);
+        let mut eta = mat_vec_mul(x_new, &self.coefficients)?;
         if let Some(off) = offset {
             if off.len() != x_new.nrows() {
                 return Err(SoError::DimensionMismatch {
@@ -996,7 +995,7 @@ impl GlmFit {
         }
         validate_finite_mat("x", x)?;
 
-        let eta = mat_vec_mul(x, &self.coefficients);
+        let eta = mat_vec_mul(x, &self.coefficients)?;
         let nf = n as f64;
         let mut mean_d1 = 0.0_f64;
         let mut mean_d2_x = vec![0.0_f64; p];
@@ -1021,8 +1020,8 @@ impl GlmFit {
             diag + self.coefficients[j] * mean_d2_x[k]
         });
 
-        let jv = mat_mul(jac.as_ref(), self.vcov.as_ref());
-        let mut me_vcov = mat_mul_t(jv.as_ref(), jac.as_ref());
+        let jv = mat_mul(jac.as_ref(), self.vcov.as_ref())?;
+        let mut me_vcov = mat_mul_t(jv.as_ref(), jac.as_ref())?;
         symmetrize(&mut me_vcov);
 
         let std_errors = std_errors_from_vcov(me_vcov.as_ref());
@@ -1081,8 +1080,8 @@ impl GlmFit {
             diag + d2 * self.coefficients[j] * x_bar[k]
         });
 
-        let jv = mat_mul(jac.as_ref(), self.vcov.as_ref());
-        let mut me_vcov = mat_mul_t(jv.as_ref(), jac.as_ref());
+        let jv = mat_mul(jac.as_ref(), self.vcov.as_ref())?;
+        let mut me_vcov = mat_mul_t(jv.as_ref(), jac.as_ref())?;
         symmetrize(&mut me_vcov);
 
         let std_errors = std_errors_from_vcov(me_vcov.as_ref());
@@ -1220,7 +1219,7 @@ fn solve_weighted_ls_step(
     }
 
     if let Some(eq_chol) = EquilibratedChol::try_factor(gram.as_ref()) {
-        let rhs = mat_t_vec_mul(wx, wz);
+        let rhs = mat_vec_mul(wx.transpose(), wz)?;
         if let Some(mut beta_cand) = eq_chol.solve(&rhs) {
             // One step of fixed-precision normal-equation refinement:
             // (W_X^T W_X + Lambda) delta = W_X^T (w_z - W_X beta) - Lambda beta.
@@ -1228,7 +1227,7 @@ fn solve_weighted_ls_step(
             for (r, &wzi) in resid_buf.iter_mut().zip(wz.iter()).take(n) {
                 *r = wzi - *r;
             }
-            let mut dr = mat_t_vec_mul(wx, resid_buf);
+            let mut dr = mat_vec_mul(wx.transpose(), resid_buf)?;
             if config.ridge > 0.0 {
                 for (dr_j, &b_j) in dr.iter_mut().zip(beta_cand.iter()).skip(ridge_start) {
                     *dr_j -= config.ridge * b_j;
@@ -1342,7 +1341,7 @@ fn solve_glm_irls_fast(
             let ei = eta[i];
             let yi = adapter.y[i];
             let mu = adapter.link.inv_link(ei);
-            let dmu = adapter.link.dmu_deta(ei);
+            let dmu = adapter.link.dmu_deta_with_mean(ei, Some(mu));
             let var = adapter.family.variance(mu).max(1e-15);
             let ww = ((dmu * dmu) / var).max(1e-15);
             let dmu_safe = if dmu.abs() < 1e-15 {
@@ -1445,7 +1444,7 @@ fn solve_glm_irls_fast(
         let ei = eta[i];
         let yi = adapter.y[i];
         let mu = adapter.link.inv_link(ei);
-        let dmu = adapter.link.dmu_deta(ei);
+        let dmu = adapter.link.dmu_deta_with_mean(ei, Some(mu));
         let var = adapter.family.variance(mu).max(1e-15);
         let ww = ((dmu * dmu) / var).max(1e-15);
         let dmu_safe = if dmu.abs() < 1e-15 {
@@ -1564,33 +1563,40 @@ fn compute_initial_beta(
         None
     };
     let qr_fallback = if eq_chol.is_none() {
-        ColPivQrSolver::factor(x, None).ok()
+        Some(ColPivQrSolver::factor(x, None)?)
     } else {
         None
     };
 
     let mut eta_check = vec![0.0_f64; n];
-    let mut try_project = |target: &[f64]| -> Option<Vec<f64>> {
+    let mut try_project = |target: &[f64]| -> SoResult<Option<Vec<f64>>> {
         if !target.iter().all(|v| v.is_finite()) {
-            return None;
+            return Ok(None);
         }
         let beta = if let Some(ref chol) = eq_chol {
-            let rhs = mat_t_vec_mul(x, target);
-            chol.solve(&rhs)?
+            let rhs = mat_vec_mul(x.transpose(), target)?;
+            let Some(beta) = chol.solve(&rhs) else {
+                return Ok(None);
+            };
+            beta
         } else {
-            let qr = qr_fallback.as_ref()?;
-            let b_col = qr.solve_ls(col_ref_from_slice(target)).ok()?;
+            let Some(qr) = qr_fallback.as_ref() else {
+                return Ok(None);
+            };
+            let b_col = qr.solve_ls(col_ref_from_slice(target))?;
             col_to_vec(b_col.as_ref())
         };
         compute_eta_into(x, &beta, offset, &mut eta_check);
-        if eta_check
-            .iter()
-            .all(|&e| is_valid_eta_pair(family, link, e))
-        {
-            Some(beta)
-        } else {
-            None
-        }
+        Ok(
+            if eta_check
+                .iter()
+                .all(|&e| is_valid_eta_pair(family, link, e))
+            {
+                Some(beta)
+            } else {
+                None
+            },
+        )
     };
 
     // Try projecting link(mu_0) - offset onto column space of X.
@@ -1600,7 +1606,7 @@ fn compute_initial_beta(
         .enumerate()
         .map(|(i, &m)| link.link(m) - offset.map_or(0.0, |o| o[i]))
         .collect();
-    if let Some(beta) = try_project(&eta_target) {
+    if let Some(beta) = try_project(&eta_target)? {
         return Ok(beta);
     }
 
@@ -1615,7 +1621,7 @@ fn compute_initial_beta(
     let const_target: Vec<f64> = (0..n)
         .map(|i| c_eta - offset.map_or(0.0, |o| o[i]))
         .collect();
-    if let Some(beta) = try_project(&const_target) {
+    if let Some(beta) = try_project(&const_target)? {
         return Ok(beta);
     }
 
@@ -1946,7 +1952,7 @@ impl GlmModel {
                             }
                             _ => {
                                 let mi = link.inv_link(ei);
-                                let dmu = link.dmu_deta(ei);
+                                let dmu = link.dmu_deta_with_mean(ei, Some(mi));
                                 let var = config.family.variance(mi);
                                 if var > 0.0 && dmu.is_finite() {
                                     (dmu * dmu) / var
@@ -2027,7 +2033,7 @@ impl GlmModel {
             let sign = if diff < 0.0 { -1.0 } else { 1.0 };
             deviance_residuals.push(sign * d_unit.sqrt());
 
-            let dmu = link.dmu_deta(ei);
+            let dmu = link.dmu_deta_with_mean(ei, Some(mi));
             let dmu_safe = if dmu.abs() < 1e-15 {
                 1e-15_f64.copysign(dmu)
             } else {
@@ -2086,7 +2092,7 @@ impl GlmModel {
                 let i = row_indices[r];
                 let wi = prior_weights.map_or(1.0, |w| w[i]);
                 let mi = mu[i];
-                let dmu = link.dmu_deta(irls_res.eta[i]);
+                let dmu = link.dmu_deta_with_mean(irls_res.eta[i], Some(mi));
                 let var = config.family.variance(mi).max(1e-15);
                 wi * (y[i] - mi) * (dmu / var) * x[(i, j)]
             });
@@ -2204,5 +2210,58 @@ impl GlmModel {
             encoding,
             alpha: config.alpha,
         })
+    }
+}
+
+#[cfg(test)]
+mod derivative_tests {
+    use super::*;
+
+    #[test]
+    fn cached_inverse_link_derivatives_preserve_bits_at_extreme_predictors() {
+        use GlmLink::*;
+        for eta in [
+            f64::NEG_INFINITY,
+            -f64::MAX,
+            -301.0,
+            -300.0,
+            -35.0,
+            -34.0,
+            -1.25,
+            -0.0,
+            0.0,
+            f64::from_bits(1),
+            0.125,
+            3.6,
+            34.0,
+            35.0,
+            300.0,
+            301.0,
+            f64::MAX,
+            f64::INFINITY,
+        ] {
+            let m = expit(eta).clamp(1e-15, 1.0 - 1e-15);
+            let log_mean = eta.clamp(-300.0, 300.0).exp();
+            let e = eta.clamp(-35.0, 3.6).exp();
+            for (link, expected) in [
+                (Identity, 1.0),
+                (Log, log_mean),
+                (Logit, (m * (1.0 - m)).max(1e-15)),
+                (Probit, norm_pdf(eta).max(1e-15)),
+                (CLogLog, (e * (-e).exp()).max(1e-15)),
+                (Inverse, -1.0 / (eta * eta)),
+                (InverseSquared, -0.5 * eta.powf(-1.5)),
+                (Sqrt, 2.0 * eta),
+                (Power(0.0), log_mean),
+                (Power(-0.0), log_mean),
+                (Power(0.5), 2.0 * eta.powf(1.0)),
+                (Power(-2.0), -0.5 * eta.powf(-1.5)),
+            ] {
+                let cached = link.dmu_deta_with_mean(eta, Some(link.inv_link(eta)));
+                for actual in [link.dmu_deta(eta), cached] {
+                    assert_eq!(actual.to_bits(), expected.to_bits(), "{link:?}, eta={eta}");
+                }
+            }
+        }
     }
 }

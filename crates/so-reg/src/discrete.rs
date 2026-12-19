@@ -10,7 +10,7 @@ use so_core::{
 use so_dist::Bijector;
 use so_linalg::{
     CholeskySolver, ColPivQrSolver, Mat, MatRef, SymEigSolver, accurate_mean_and_residuals,
-    col_ref_from_slice, col_to_vec, validate_finite_mat,
+    col_ref_from_slice, col_to_vec, mat_mul, mat_mul_t, mat_vec_mul, validate_finite_mat,
 };
 use so_optim::{
     Bounds, DiffObjective, FiniteDiffObjective, IrlsConfig, LbfgsConfig, OptimConfig,
@@ -26,10 +26,9 @@ use crate::diagnostics::likelihood_ratio_test;
 use crate::glm::{GlmConfig, GlmFamily, GlmFit, GlmLink, GlmModel, MarginalEffectsResult};
 use crate::utils::{
     CoefTableInput, HALF_LN_2PI, build_summary_table, factor_equilibrated_qr_mat,
-    has_constant_column, inverse_mills_ratio, invert_symmetric_matrix, mat_mul, mat_mul_t,
-    mat_t_mul, mat_vec_mul, norm_pdf, normal_inference, resolve_col_names, serde_mat,
-    standardize_design, std_errors_from_vcov, symmetrize, transform_vcov, two_sided_normal_p,
-    upper_mills_ratio, validate_xy,
+    has_constant_column, inverse_mills_ratio, invert_symmetric_matrix, norm_pdf, normal_inference,
+    resolve_col_names, serde_mat, standardize_design, std_errors_from_vcov, symmetrize,
+    transform_vcov, two_sided_normal_p, upper_mills_ratio, validate_xy,
 };
 
 /// Shared optimization and inference configuration for discrete-choice and censored MLEs.
@@ -498,14 +497,19 @@ fn min_relative_fisher_eig(h_null: MatRef<'_, f64>, h_final: MatRef<'_, f64>) ->
 }
 
 /// Apply block-diagonal `(I_{km1} \otimes J1) * theta_std`.
-fn apply_block_j1(j1: MatRef<'_, f64>, theta_std: &[f64], km1: usize, p: usize) -> Vec<f64> {
+fn apply_block_j1(
+    j1: MatRef<'_, f64>,
+    theta_std: &[f64],
+    km1: usize,
+    p: usize,
+) -> SoResult<Vec<f64>> {
     let mut out = vec![0.0_f64; km1 * p];
     for c in 0..km1 {
         let off = c * p;
-        let mapped = mat_vec_mul(j1, &theta_std[off..off + p]);
+        let mapped = mat_vec_mul(j1, &theta_std[off..off + p])?;
         out[off..off + p].copy_from_slice(&mapped);
     }
-    out
+    Ok(out)
 }
 
 /// Apply block-diagonal congruence `(I_{km1} \otimes J1) * vcov_std * (I_{km1} \otimes J1^T)`.
@@ -514,7 +518,7 @@ fn apply_block_j1_vcov(
     vcov_std: MatRef<'_, f64>,
     km1: usize,
     p: usize,
-) -> Mat<f64> {
+) -> SoResult<Mat<f64>> {
     let dim = km1 * p;
     let mut out = Mat::<f64>::zeros(dim, dim);
     for c in 0..km1 {
@@ -522,8 +526,8 @@ fn apply_block_j1_vcov(
         for d in c..km1 {
             let cd = d * p;
             let block = Mat::from_fn(p, p, |a, b| vcov_std[(rc + a, cd + b)]);
-            let jb = mat_mul(j1, block.as_ref());
-            let jbj = mat_mul_t(jb.as_ref(), j1);
+            let jb = mat_mul(j1, block.as_ref())?;
+            let jbj = mat_mul_t(jb.as_ref(), j1)?;
             for a in 0..p {
                 for b in 0..p {
                     let val = jbj[(a, b)];
@@ -536,7 +540,7 @@ fn apply_block_j1_vcov(
         }
     }
     symmetrize(&mut out);
-    out
+    Ok(out)
 }
 
 /// Solve strictly convex Multinomial Logit via damped exact Newton–Raphson (with Armijo line
@@ -738,7 +742,7 @@ impl MultinomialLogit {
         };
         let (theta_std, conv_std, iters_std) =
             solve_mnlogit_objective(&std_obj, &theta_std0, config)?;
-        let theta_unstd = apply_block_j1(j1.as_ref(), &theta_std, km1, p);
+        let theta_unstd = apply_block_j1(j1.as_ref(), &theta_std, km1, p)?;
 
         let (theta_final, converged, iterations, vcov) = if config.ridge == 0.0 {
             let hess_null = std_obj.hessian(&theta_std0)?;
@@ -776,7 +780,7 @@ impl MultinomialLogit {
                     ),
                 });
             }
-            let vcov_orig = apply_block_j1_vcov(j1.as_ref(), vcov_std.as_ref(), km1, p);
+            let vcov_orig = apply_block_j1_vcov(j1.as_ref(), vcov_std.as_ref(), km1, p)?;
             (theta_unstd, conv_std, iters_std, vcov_orig)
         } else {
             let pen_obj = MnLogitObj {
@@ -1063,7 +1067,7 @@ impl OrderedFit {
         validate_finite_mat("x_new", x_new)?;
         let n = x_new.nrows();
         let k = self.n_levels;
-        let eta = mat_vec_mul(x_new, &self.coefficients);
+        let eta = mat_vec_mul(x_new, &self.coefficients)?;
         let mut out = Mat::<f64>::zeros(n, k);
         for (i, &ei) in eta.iter().enumerate() {
             let mut prev = 0.0_f64;
@@ -1292,7 +1296,7 @@ impl OrderedModel {
                     j_map[(p + k, j)] = means[j] / stds[j];
                 }
             }
-            let vcov = transform_vcov(j_map.as_ref(), vcov_std.as_ref());
+            let vcov = transform_vcov(j_map.as_ref(), vcov_std.as_ref())?;
             (beta, cutpoints, vcov, res.converged, res.iterations)
         } else {
             let obj = OrderedUnconstrainedObj {
@@ -1473,7 +1477,7 @@ impl NegBinFit {
             });
         }
         validate_finite_mat("x_new", x_new)?;
-        Ok(mat_vec_mul(x_new, &self.coefficients)
+        Ok(mat_vec_mul(x_new, &self.coefficients)?
             .into_iter()
             .map(|e| e.clamp(-30.0, 30.0).exp())
             .collect())
@@ -1555,7 +1559,7 @@ impl NegBinModel {
         let fd = FiniteDiffObjective::new(&obj).with_richardson_hessian(true);
         let hess_std = fd.hessian(&res.x)?;
         let vcov_std = invert_symmetric_matrix(hess_std.as_ref())?;
-        let beta = mat_vec_mul(j1.as_ref(), beta_std);
+        let beta = mat_vec_mul(j1.as_ref(), beta_std)?;
         let mut j_full = Mat::<f64>::zeros(p + 1, p + 1);
         for a in 0..p {
             for b in 0..p {
@@ -1563,7 +1567,7 @@ impl NegBinModel {
             }
         }
         j_full[(p, p)] = alpha;
-        let vcov = transform_vcov(j_full.as_ref(), vcov_std.as_ref());
+        let vcov = transform_vcov(j_full.as_ref(), vcov_std.as_ref())?;
         let all_se = std_errors_from_vcov(vcov.as_ref());
         let std_errors = all_se[..p].to_vec();
         let alpha_std_error = all_se[p];
@@ -1844,8 +1848,8 @@ impl ZeroInflatedFit {
         validate_finite_mat("x_count", x_count)?;
         validate_finite_mat("x_inflate", x_inflate)?;
 
-        let eta_c = mat_vec_mul(x_count, &self.count_coefs);
-        let eta_z = mat_vec_mul(x_inflate, &self.inflate_coefs);
+        let eta_c = mat_vec_mul(x_count, &self.count_coefs)?;
+        let eta_z = mat_vec_mul(x_inflate, &self.inflate_coefs)?;
         Ok(eta_c
             .iter()
             .zip(eta_z.iter())
@@ -1925,7 +1929,7 @@ impl ZeroInflatedModel {
             }
             ZeroInflatedKind::Zinb => {
                 if let Ok(nb) = NegBinModel::fit(x_c_work, y, config) {
-                    let eta_nb = mat_vec_mul(x_c_work, &nb.coefficients);
+                    let eta_nb = mat_vec_mul(x_c_work, &nb.coefficients)?;
                     let r = 1.0 / nb.alpha.max(1e-15);
                     let obs_ll: Vec<f64> = y
                         .iter()
@@ -2003,11 +2007,11 @@ impl ZeroInflatedModel {
         let vcov_work = invert_symmetric_matrix(hess_work.as_ref())?;
 
         let count_coefs = match &jc_opt {
-            Some(jc) => mat_vec_mul(jc.as_ref(), beta_work),
+            Some(jc) => mat_vec_mul(jc.as_ref(), beta_work)?,
             None => beta_work.to_vec(),
         };
         let inflate_coefs = match &jz_opt {
-            Some(jz) => mat_vec_mul(jz.as_ref(), gamma_work),
+            Some(jz) => mat_vec_mul(jz.as_ref(), gamma_work)?,
             None => gamma_work.to_vec(),
         };
 
@@ -2043,7 +2047,7 @@ impl ZeroInflatedModel {
         if let Some(a_hat) = alpha {
             j_full[(pc + pz, pc + pz)] = a_hat;
         }
-        let vcov = transform_vcov(j_full.as_ref(), vcov_work.as_ref());
+        let vcov = transform_vcov(j_full.as_ref(), vcov_work.as_ref())?;
         let all_se = std_errors_from_vcov(vcov.as_ref());
         let count_std_errors = all_se[..pc].to_vec();
         let inflate_std_errors = all_se[pc..pc + pz].to_vec();
@@ -2306,7 +2310,7 @@ impl HurdleFit {
         }
         validate_finite_mat("x_count", x_count)?;
         let p_pos = self.zero_stage.predict_proba(x_zero)?;
-        let eta_c = mat_vec_mul(x_count, &self.count_coefs);
+        let eta_c = mat_vec_mul(x_count, &self.count_coefs)?;
 
         let mut out = Vec::with_capacity(n);
         for (&pp, &ec) in p_pos.iter().zip(eta_c.iter()) {
@@ -2456,7 +2460,7 @@ impl HurdleModel {
         let fd = FiniteDiffObjective::new(&obj).with_richardson_hessian(true);
         let hess_std = fd.hessian(&res.x)?;
         let vcov_std = invert_symmetric_matrix(hess_std.as_ref())?;
-        let count_coefs = mat_vec_mul(j_pos.as_ref(), beta_std);
+        let count_coefs = mat_vec_mul(j_pos.as_ref(), beta_std)?;
         let mut j_full = Mat::<f64>::zeros(dim, dim);
         for a in 0..pc {
             for b in 0..pc {
@@ -2466,7 +2470,7 @@ impl HurdleModel {
         if let Some(a_hat) = alpha {
             j_full[(pc, pc)] = a_hat;
         }
-        let vcov_pos = transform_vcov(j_full.as_ref(), vcov_std.as_ref());
+        let vcov_pos = transform_vcov(j_full.as_ref(), vcov_std.as_ref())?;
         let count_std_errors = std_errors_from_vcov(vcov_pos.as_ref())[..pc].to_vec();
 
         let ll = zero_stage.log_likelihood - res.value;
@@ -2678,7 +2682,7 @@ impl TobitFit {
             });
         }
         validate_finite_mat("x_new", x_new)?;
-        Ok(mat_vec_mul(x_new, &self.coefficients))
+        mat_vec_mul(x_new, &self.coefficients)
     }
 }
 
@@ -2807,7 +2811,7 @@ impl TobitModel {
         // OLS warm-start in standardized Olsen coordinates (gamma_tilde = beta_tilde / sigma_tilde, h_tilde = 1 / sigma_tilde).
         let qr_std = ColPivQrSolver::factor(x_std.as_ref(), None)?;
         let beta0_tilde = col_to_vec(qr_std.solve_ls(col_ref_from_slice(&y_tilde))?.as_ref());
-        let fit0_tilde = mat_vec_mul(x_std.as_ref(), &beta0_tilde);
+        let fit0_tilde = mat_vec_mul(x_std.as_ref(), &beta0_tilde)?;
         let rss0: f64 = y_tilde
             .iter()
             .zip(fit0_tilde.iter())
@@ -2869,7 +2873,7 @@ impl TobitModel {
         // Map (beta_tilde, ln(sigma_tilde)) back to original (beta, sigma):
         // beta = s_y * J_x * beta_tilde, sigma = s_y * sigma_tilde, d(sigma)/d(ln sigma_tilde) = sigma.
         let sigma = s_y * sigma_tilde;
-        let beta_unscaled = mat_vec_mul(j_x.as_ref(), &beta_tilde);
+        let beta_unscaled = mat_vec_mul(j_x.as_ref(), &beta_tilde)?;
         let coefficients: Vec<f64> = beta_unscaled.into_iter().map(|b| s_y * b).collect();
 
         let mut j_tobit = Mat::<f64>::zeros(p + 1, p + 1);
@@ -2879,7 +2883,7 @@ impl TobitModel {
             }
         }
         j_tobit[(p, p)] = sigma;
-        let vcov = transform_vcov(j_tobit.as_ref(), vcov_opt.as_ref());
+        let vcov = transform_vcov(j_tobit.as_ref(), vcov_opt.as_ref())?;
         let all_se = std_errors_from_vcov(vcov.as_ref());
         let std_errors = all_se[..p].to_vec();
         let sigma_std_error = all_se[p];
@@ -3085,7 +3089,7 @@ impl HeckmanTwoStep {
         let beta = theta_hat[..p].to_vec();
         let lambda_coef = theta_hat[p];
 
-        let fitted_sel = mat_vec_mul(w_mat.as_ref(), &theta_hat);
+        let fitted_sel = mat_vec_mul(w_mat.as_ref(), &theta_hat)?;
         let rss: f64 = y_sel
             .iter()
             .zip(fitted_sel.iter())
@@ -3117,13 +3121,13 @@ impl HeckmanTwoStep {
         }
 
         let delta_z1 = Mat::from_fn(n1, m, |r, j| delta[r] * z_select[(sel_idx[r], j)]);
-        let wt_dz = mat_t_mul(w_mat.as_ref(), delta_z1.as_ref());
-        let wt_dz_vg = mat_mul(wt_dz.as_ref(), v_gamma.as_ref());
-        let q_mat = mat_mul_t(wt_dz_vg.as_ref(), wt_dz.as_ref());
+        let wt_dz = mat_mul(w_mat.as_ref().transpose(), delta_z1.as_ref())?;
+        let wt_dz_vg = mat_mul(wt_dz.as_ref(), v_gamma.as_ref())?;
+        let q_mat = mat_mul_t(wt_dz_vg.as_ref(), wt_dz.as_ref())?;
 
         let inner = Mat::from_fn(p + 1, p + 1, |i, j| w_d_w[(i, j)] + rho2 * q_mat[(i, j)]);
-        let tmp = mat_mul(wtw_inv.as_ref(), inner.as_ref());
-        let mut vcov = mat_mul_t(tmp.as_ref(), wtw_inv.as_ref());
+        let tmp = mat_mul(wtw_inv.as_ref(), inner.as_ref())?;
+        let mut vcov = mat_mul_t(tmp.as_ref(), wtw_inv.as_ref())?;
         for j in 0..(p + 1) {
             for i in 0..(p + 1) {
                 vcov[(i, j)] *= sigma2;

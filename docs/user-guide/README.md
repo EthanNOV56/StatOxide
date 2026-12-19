@@ -110,6 +110,8 @@ Rust with the matching version of `so-r2`.
 | Copy a borrowed matrix | `view.to_owned_mat()` |
 | Get a column vector’s length | `col.len()` |
 | Multiply matrices or form a Gram matrix | `mat_mul(a, b)?`, `mat_mul_t(a, b)?` for $AB^\top$, or `gram_xtx(a)?` |
+| Multiply by a transposed view | `mat_mul(a.transpose(), b)?` or `mat_vec_mul(a.transpose(), x)?` |
+| Compute probabilistic PCA covariance or structural VAR impulse responses | `ppca.covariance()?` or `svar.irf(steps)?` |
 | Compute products or matrix norms | `outer_product(a, b)?`, `kronecker(a, b)?` or `frobenius_norm(a)?` |
 | Solve or inspect a factor | `chol.inverse()?`, `qr.hat_diag()?`, `svd.rank(None)?`, `svd.pinv(None)?` |
 | Reconstruct a PSD matrix | `eig.nearest_psd(floor)?` or `eig.sqrt_psd()?` |

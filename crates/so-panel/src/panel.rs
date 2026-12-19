@@ -17,17 +17,17 @@ use so_formula::{Formula, FormulaEncoding};
 use so_infer::{CheckOutcome, Estimate, Rows, StageIdentity, UnverifiedAssumption, VerifiedCheck};
 use so_linalg::{
     ColPivQrSolver, HdfeResult, HdfeSpec, Mat, MatRef, SvdSolver, col_ref_from_slice, col_to_vec,
-    validate_finite_mat,
+    mat_mul, mat_mul_t, mat_vec_mul, validate_finite_mat,
 };
 use so_reg::{Cr0Estimability, check_design_cr0_estimability};
 
 use crate::utils::{
     CoefTableInput, SandwichInputs, build_summary_table, chi2_sf, compute_panel_vcov,
     count_distinct, equilibrated_ls_vec, equilibrated_qr_full_rank, equilibrated_xtx_inv,
-    exact_pow2_scale, f_sf, has_constant_column, invert_symmetric, mat_from_col_vecs, mat_mul,
-    mat_mul_t, mat_t_mul, mat_t_vec_mul, mat_to_col_vecs, mat_vec_mul, normal_inference,
-    normal_two_sided_p, psd_pinv_with_rank, quad_form, resolve_col_names, serde_mat,
-    std_errors_from_vcov, symmetrize, t_inference, validate_alpha, validate_xy, wald_linear_test,
+    exact_pow2_scale, f_sf, has_constant_column, invert_symmetric, mat_from_col_vecs,
+    mat_to_col_vecs, normal_inference, normal_two_sided_p, psd_pinv_with_rank, quad_form,
+    resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize, t_inference, validate_alpha,
+    validate_xy, wald_linear_test,
 };
 
 /// Covariance estimator specification shared across panel, IV, and event-study models.
@@ -629,7 +629,7 @@ impl PreparedFeOls {
         let p = self.n_features;
         let active_weights = self.active_weights();
 
-        let fitted_tilde = mat_vec_mul(self.x_tilde.as_ref(), &coefficients);
+        let fitted_tilde = mat_vec_mul(self.x_tilde.as_ref(), &coefficients)?;
         let residuals: Vec<f64> = y_tilde
             .iter()
             .zip(fitted_tilde.iter())
@@ -1656,7 +1656,7 @@ impl PreparedFeOls {
             .zip(self.col_scales.iter())
             .map(|(b, &s)| b / s)
             .collect();
-        let fitted_tilde = mat_vec_mul(self.x_tilde.as_ref(), &coefficients);
+        let fitted_tilde = mat_vec_mul(self.x_tilde.as_ref(), &coefficients)?;
         let e_w: Vec<f64> = match &sqrt_w {
             Some(sw) => y_tilde
                 .iter()
@@ -3032,7 +3032,7 @@ impl RandomEffectsModel {
                 let x_eq = Mat::from_fn(n, p, |i, j| x[(i, j)] / x_scales[j]);
                 let qr_pool = ColPivQrSolver::factor(x_eq.as_ref(), None)?;
                 let beta_pool_eq = col_to_vec(qr_pool.solve_ls(col_ref_from_slice(y))?.as_ref());
-                let fit_pool = mat_vec_mul(x_eq.as_ref(), &beta_pool_eq);
+                let fit_pool = mat_vec_mul(x_eq.as_ref(), &beta_pool_eq)?;
                 let resid_pool: Vec<f64> = y
                     .iter()
                     .zip(fit_pool.iter())
@@ -3069,7 +3069,7 @@ impl RandomEffectsModel {
                     .zip(x_scales.iter())
                     .map(|(&b, &s)| b / s)
                     .collect();
-                let fit_w = mat_vec_mul(x_w_eq.as_ref(), &beta_w_eq);
+                let fit_w = mat_vec_mul(x_w_eq.as_ref(), &beta_w_eq)?;
                 let rss_w: f64 = y_within
                     .iter()
                     .zip(fit_w.iter())
@@ -3138,7 +3138,7 @@ impl RandomEffectsModel {
         let bread = equilibrated_xtx_inv(&qr_gls, &gls_scales)?;
         let hat_diag = qr_gls.hat_diag()?;
 
-        let fitted_gls = mat_vec_mul(x_star.as_ref(), &coefficients);
+        let fitted_gls = mat_vec_mul(x_star.as_ref(), &coefficients)?;
         let gls_residuals: Vec<f64> = y_star
             .iter()
             .zip(fitted_gls.iter())
@@ -3147,7 +3147,7 @@ impl RandomEffectsModel {
         let rss_gls: f64 = gls_residuals.iter().map(|&e| e * e).sum();
         let sigma2_gls = rss_gls / df_resid;
 
-        let fitted_orig = mat_vec_mul(x, &coefficients);
+        let fitted_orig = mat_vec_mul(x, &coefficients)?;
         let residuals: Vec<f64> = y
             .iter()
             .zip(fitted_orig.iter())
@@ -3178,7 +3178,7 @@ impl RandomEffectsModel {
             0.0
         };
 
-        let fit_w_re = mat_vec_mul(x_within.as_ref(), &coefficients);
+        let fit_w_re = mat_vec_mul(x_within.as_ref(), &coefficients)?;
         let rss_w_re: f64 = y_within
             .iter()
             .zip(fit_w_re.iter())
@@ -3191,7 +3191,7 @@ impl RandomEffectsModel {
             0.0
         };
 
-        let fit_b_re = mat_vec_mul(x_between.as_ref(), &coefficients);
+        let fit_b_re = mat_vec_mul(x_between.as_ref(), &coefficients)?;
         let y_b_mean = y_between.iter().sum::<f64>() / (n_entities as f64);
         let tss_b: f64 = y_between.iter().map(|&yi| (yi - y_b_mean).powi(2)).sum();
         let rss_b_re: f64 = y_between
@@ -3268,7 +3268,7 @@ fn solve_rss_and_rank(
         return Ok((rss, 0));
     }
     let beta_eq = col_to_vec(qr.solve_ls(col_ref_from_slice(y))?.as_ref());
-    let fitted = mat_vec_mul(x_eq.as_ref(), &beta_eq);
+    let fitted = mat_vec_mul(x_eq.as_ref(), &beta_eq)?;
     let rss: f64 = y
         .iter()
         .zip(fitted.iter())
@@ -3400,7 +3400,7 @@ fn fit_panel_linear_core(
     let coefficients = equilibrated_ls_vec(&qr, &x_scales, y)?;
     let bread = equilibrated_xtx_inv(&qr, &x_scales)?;
     let hat_diag = qr.hat_diag()?;
-    let fitted = mat_vec_mul(x, &coefficients);
+    let fitted = mat_vec_mul(x, &coefficients)?;
     let residuals: Vec<f64> = y
         .iter()
         .zip(fitted.iter())
@@ -4330,10 +4330,10 @@ impl DynamicPanelGmm {
         let mut a1 = Mat::<f64>::zeros(n_instruments, n_instruments);
 
         for blk in &blocks {
-            let ztw_i = mat_t_mul(blk.z.as_ref(), blk.w.as_ref());
-            let zty_i = mat_t_vec_mul(blk.z.as_ref(), &blk.y);
-            let hz_i = mat_mul(blk.h.as_ref(), blk.z.as_ref());
-            let zhz_i = mat_t_mul(blk.z.as_ref(), hz_i.as_ref());
+            let ztw_i = mat_mul(blk.z.as_ref().transpose(), blk.w.as_ref())?;
+            let zty_i = mat_vec_mul(blk.z.as_ref().transpose(), &blk.y)?;
+            let hz_i = mat_mul(blk.h.as_ref(), blk.z.as_ref())?;
+            let zhz_i = mat_mul(blk.z.as_ref().transpose(), hz_i.as_ref())?;
             for j in 0..k_params {
                 for r in 0..n_instruments {
                     ztw[(r, j)] += ztw_i[(r, j)];
@@ -4354,9 +4354,9 @@ impl DynamicPanelGmm {
         let (theta1, b1) = solve_gmm_step(ztw.as_ref(), &zty, w1.as_ref())?;
 
         // 1-step residuals and cluster-robust moment meat S1 = sum g_{1,i} g_{1,i}'.
-        let e1_list = compute_entity_residuals(&blocks, &theta1);
-        let s1 = compute_moment_meat(&blocks, &e1_list, n_instruments);
-        let vcov_step1 = gmm_sandwich(b1.as_ref(), ztw.as_ref(), w1.as_ref(), s1.as_ref());
+        let e1_list = compute_entity_residuals(&blocks, &theta1)?;
+        let s1 = compute_moment_meat(&blocks, &e1_list, n_instruments)?;
+        let vcov_step1 = gmm_sandwich(b1.as_ref(), ztw.as_ref(), w1.as_ref(), s1.as_ref())?;
 
         let (
             coefficients,
@@ -4370,7 +4370,7 @@ impl DynamicPanelGmm {
         ) = if config.two_step {
             let (w2, w2_rank) = psd_pinv_with_rank(s1.as_ref(), 1e-10)?;
             let (theta2, b2) = solve_gmm_step(ztw.as_ref(), &zty, w2.as_ref())?;
-            let e2_list = compute_entity_residuals(&blocks, &theta2);
+            let e2_list = compute_entity_residuals(&blocks, &theta2)?;
             let vcov_final = if config.windmeijer {
                 windmeijer_vcov(
                     &blocks,
@@ -4380,7 +4380,7 @@ impl DynamicPanelGmm {
                     w2.as_ref(),
                     b2.as_ref(),
                     vcov_step1.as_ref(),
-                )
+                )?
             } else {
                 b2.clone()
             };
@@ -4416,7 +4416,7 @@ impl DynamicPanelGmm {
         let hansen_j = if w_rank > k_params {
             let mut g_sum = vec![0.0_f64; n_instruments];
             for (blk, e_i) in blocks.iter().zip(active_e.iter()) {
-                let gi = mat_t_vec_mul(blk.z.as_ref(), e_i);
+                let gi = mat_vec_mul(blk.z.as_ref().transpose(), e_i)?;
                 for (slot, &val) in g_sum.iter_mut().zip(gi.iter()) {
                     *slot += val;
                 }
@@ -4453,7 +4453,7 @@ impl DynamicPanelGmm {
             active_b.as_ref(),
             vcov.as_ref(),
             1,
-        );
+        )?;
         let ar2_test = arellano_bond_ar_test(
             &blocks,
             &active_e,
@@ -4462,7 +4462,7 @@ impl DynamicPanelGmm {
             active_b.as_ref(),
             vcov.as_ref(),
             2,
-        );
+        )?;
 
         Ok(DynamicPanelGmmFit {
             coefficients,
@@ -4493,34 +4493,39 @@ fn solve_gmm_step(
     zty: &[f64],
     w_mat: MatRef<'_, f64>,
 ) -> SoResult<(Vec<f64>, Mat<f64>)> {
-    let wztw = mat_mul(w_mat, ztw);
-    let mut denom = mat_t_mul(ztw, wztw.as_ref());
+    let wztw = mat_mul(w_mat, ztw)?;
+    let mut denom = mat_mul(ztw.transpose(), wztw.as_ref())?;
     symmetrize(&mut denom);
     let bread = invert_symmetric(denom.as_ref())?;
-    let wzty = mat_vec_mul(w_mat, zty);
-    let rhs = mat_t_vec_mul(ztw, &wzty);
-    let theta = mat_vec_mul(bread.as_ref(), &rhs);
+    let wzty = mat_vec_mul(w_mat, zty)?;
+    let rhs = mat_vec_mul(ztw.transpose(), &wzty)?;
+    let theta = mat_vec_mul(bread.as_ref(), &rhs)?;
     Ok((theta, bread))
 }
 
-fn compute_entity_residuals(blocks: &[EntityGmmBlock], theta: &[f64]) -> Vec<Vec<f64>> {
+fn compute_entity_residuals(blocks: &[EntityGmmBlock], theta: &[f64]) -> SoResult<Vec<Vec<f64>>> {
     blocks
         .iter()
         .map(|blk| {
-            let pred = mat_vec_mul(blk.w.as_ref(), theta);
-            blk.y
+            let pred = mat_vec_mul(blk.w.as_ref(), theta)?;
+            Ok(blk
+                .y
                 .iter()
                 .zip(pred.iter())
                 .map(|(&yi, &pi)| yi - pi)
-                .collect()
+                .collect())
         })
         .collect()
 }
 
-fn compute_moment_meat(blocks: &[EntityGmmBlock], resids: &[Vec<f64>], n_inst: usize) -> Mat<f64> {
+fn compute_moment_meat(
+    blocks: &[EntityGmmBlock],
+    resids: &[Vec<f64>],
+    n_inst: usize,
+) -> SoResult<Mat<f64>> {
     let mut s = Mat::<f64>::zeros(n_inst, n_inst);
     for (blk, e_i) in blocks.iter().zip(resids.iter()) {
-        let gi = mat_t_vec_mul(blk.z.as_ref(), e_i);
+        let gi = mat_vec_mul(blk.z.as_ref().transpose(), e_i)?;
         for c in 0..n_inst {
             let gc = gi[c];
             for r in c..n_inst {
@@ -4532,7 +4537,7 @@ fn compute_moment_meat(blocks: &[EntityGmmBlock], resids: &[Vec<f64>], n_inst: u
             }
         }
     }
-    s
+    Ok(s)
 }
 
 fn gmm_sandwich(
@@ -4540,15 +4545,15 @@ fn gmm_sandwich(
     ztw: MatRef<'_, f64>,
     w_mat: MatRef<'_, f64>,
     s_mat: MatRef<'_, f64>,
-) -> Mat<f64> {
+) -> SoResult<Mat<f64>> {
     // B * (W'Z W S W Z'W) * B
-    let q = mat_t_mul(ztw, w_mat);
-    let qs = mat_mul(q.as_ref(), s_mat);
-    let meat = mat_mul_t(qs.as_ref(), q.as_ref());
-    let bm = mat_mul(bread, meat.as_ref());
-    let mut v = mat_mul_t(bm.as_ref(), bread);
+    let q = mat_mul(ztw.transpose(), w_mat)?;
+    let qs = mat_mul(q.as_ref(), s_mat)?;
+    let meat = mat_mul_t(qs.as_ref(), q.as_ref())?;
+    let bm = mat_mul(bread, meat.as_ref())?;
+    let mut v = mat_mul_t(bm.as_ref(), bread)?;
     symmetrize(&mut v);
-    v
+    Ok(v)
 }
 
 /// Exact Windmeijer (2005) finite-sample two-step GMM covariance correction.
@@ -4560,19 +4565,19 @@ fn windmeijer_vcov(
     w2: MatRef<'_, f64>,
     b2: MatRef<'_, f64>,
     v1: MatRef<'_, f64>,
-) -> Mat<f64> {
+) -> SoResult<Mat<f64>> {
     let l = ztw.nrows();
     let k = ztw.ncols();
 
     let mut g2_sum = vec![0.0_f64; l];
     for (blk, e2) in blocks.iter().zip(e2_list.iter()) {
-        let gi = mat_t_vec_mul(blk.z.as_ref(), e2);
+        let gi = mat_vec_mul(blk.z.as_ref().transpose(), e2)?;
         for (slot, &val) in g2_sum.iter_mut().zip(gi.iter()) {
             *slot += val;
         }
     }
-    let w2_g2 = mat_vec_mul(w2, &g2_sum);
-    let pre = mat_mul(b2, mat_t_mul(ztw, w2).as_ref()); // k x l
+    let w2_g2 = mat_vec_mul(w2, &g2_sum)?;
+    let pre = mat_mul(b2, mat_mul(ztw.transpose(), w2)?.as_ref())?; // k x l
 
     let mut d_mat = Mat::<f64>::zeros(k, k);
     for j in 0..k {
@@ -4580,8 +4585,8 @@ fn windmeijer_vcov(
         for (blk, e1) in blocks.iter().zip(e1_list.iter()) {
             let m_i = blk.y.len();
             let w_col_j: Vec<f64> = (0..m_i).map(|r| blk.w[(r, j)]).collect();
-            let z_w = mat_t_vec_mul(blk.z.as_ref(), &w_col_j);
-            let z_e = mat_t_vec_mul(blk.z.as_ref(), e1);
+            let z_w = mat_vec_mul(blk.z.as_ref().transpose(), &w_col_j)?;
+            let z_e = mat_vec_mul(blk.z.as_ref().transpose(), e1)?;
             for c in 0..l {
                 for r in c..l {
                     let entry = -(z_w[r] * z_e[c] + z_e[r] * z_w[c]);
@@ -4592,22 +4597,22 @@ fn windmeijer_vcov(
                 }
             }
         }
-        let ds_vec = mat_vec_mul(ds_j.as_ref(), &w2_g2);
-        let d_col = mat_vec_mul(pre.as_ref(), &ds_vec);
+        let ds_vec = mat_vec_mul(ds_j.as_ref(), &w2_g2)?;
+        let d_col = mat_vec_mul(pre.as_ref(), &ds_vec)?;
         for r in 0..k {
             d_mat[(r, j)] = -d_col[r];
         }
     }
 
     // V_W = B2 + D B2 + B2 D' + D V1 D'
-    let db2 = mat_mul(d_mat.as_ref(), b2);
-    let dv1 = mat_mul(d_mat.as_ref(), v1);
-    let dv1dt = mat_mul_t(dv1.as_ref(), d_mat.as_ref());
+    let db2 = mat_mul(d_mat.as_ref(), b2)?;
+    let dv1 = mat_mul(d_mat.as_ref(), v1)?;
+    let dv1dt = mat_mul_t(dv1.as_ref(), d_mat.as_ref())?;
     let mut vw = Mat::from_fn(k, k, |i, j| {
         b2[(i, j)] + db2[(i, j)] + db2[(j, i)] + dv1dt[(i, j)]
     });
     symmetrize(&mut vw);
-    vw
+    Ok(vw)
 }
 
 /// Exact Arellano–Bond (1991) m-th order residual autocorrelation test on differenced residuals.
@@ -4619,7 +4624,7 @@ fn arellano_bond_ar_test(
     bread: MatRef<'_, f64>,
     vcov: MatRef<'_, f64>,
     order: usize,
-) -> Option<HypothesisTest> {
+) -> SoResult<Option<HypothesisTest>> {
     let l = ztw.nrows();
     let k = ztw.ncols();
 
@@ -4634,7 +4639,7 @@ fn arellano_bond_ar_test(
         }
     }
     if cnt_e == 0 || !sum_e2.is_finite() || sum_e2 <= 0.0 {
-        return None;
+        return Ok(None);
     }
     let r_scale = exact_pow2_scale((sum_e2 / (cnt_e as f64)).sqrt());
     let inv_r = 1.0 / r_scale;
@@ -4681,21 +4686,21 @@ fn arellano_bond_ar_test(
         }
 
         let e_norm: Vec<f64> = e_i.iter().map(|&v| v * inv_r).collect();
-        let gi = mat_t_vec_mul(blk.z.as_ref(), &e_norm);
+        let gi = mat_vec_mul(blk.z.as_ref().transpose(), &e_norm)?;
         for (slot, &g_val) in c_norm.iter_mut().zip(gi.iter()) {
             *slot += prod_i * g_val;
         }
     }
 
     if pair_count < 2 {
-        return None;
+        return Ok(None);
     }
 
     // d2_norm = -2 * q_norm' B (W'Z) W c_norm = d2 / r_scale^4,
     // d3_norm = q_norm' (V / r_scale^2) q_norm = d3 / r_scale^4.
-    let wc = mat_vec_mul(w_mat, &c_norm);
-    let ztw_wc = mat_t_vec_mul(ztw, &wc);
-    let b_ztw_wc = mat_vec_mul(bread, &ztw_wc);
+    let wc = mat_vec_mul(w_mat, &c_norm)?;
+    let ztw_wc = mat_vec_mul(ztw.transpose(), &wc)?;
+    let b_ztw_wc = mat_vec_mul(bread, &ztw_wc)?;
     let d2_norm: f64 = -2.0
         * q_norm
             .iter()
@@ -4711,13 +4716,13 @@ fn arellano_bond_ar_test(
     } else if d0_norm > 0.0 && d0_norm.is_finite() {
         d0_norm.sqrt()
     } else {
-        return None;
+        return Ok(None);
     };
     let z = w_stat_norm / denom_norm;
     let p_value = normal_two_sided_p(z);
     let w_stat = (w_stat_norm * r_scale) * r_scale;
 
-    Some(HypothesisTest {
+    Ok(Some(HypothesisTest {
         test_name: format!("Arellano-Bond AR({order}) test"),
         statistic: z,
         p_value,
@@ -4726,5 +4731,5 @@ fn arellano_bond_ar_test(
         estimate: Some(w_stat),
         null_value: Some(0.0),
         conf_int: None,
-    })
+    }))
 }

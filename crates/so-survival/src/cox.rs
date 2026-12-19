@@ -21,7 +21,9 @@ use so_core::{
 };
 use so_formula::{Formula, FormulaEncoding};
 use so_infer::{CheckOutcome, Estimate, Rows, StageIdentity, UnverifiedAssumption, VerifiedCheck};
-use so_linalg::{CholeskySolver, Mat, MatRef, SymEigSolver, validate_finite_mat};
+use so_linalg::{
+    CholeskySolver, Mat, MatRef, SymEigSolver, mat_mul, mat_mul_t, mat_vec_mul, validate_finite_mat,
+};
 use so_special::{NeumaierSum, logaddexp};
 
 use crate::metrics::concordance_index;
@@ -29,9 +31,9 @@ use crate::nonparametric::KaplanMeier;
 use crate::utils::{
     SummarySpec, build_summary_table, build_wald_inference, chisq_sf, compute_centered_col_scales,
     exact_pow2_scale, extract_event_column, invert_info_matrix, invert_penalized_cox_fisher,
-    invert_spd_fisher, mat_mul, mat_vec_mul, quad_form, resolve_col_names, serde_mat,
-    solve_damped_spd, std_errors_from_vcov, symmetrize, validate_alpha,
-    validate_and_factor_cox_fisher, validate_design_survival, validate_weights_opt,
+    invert_spd_fisher, quad_form, resolve_col_names, serde_mat, solve_damped_spd,
+    std_errors_from_vcov, symmetrize, validate_alpha, validate_and_factor_cox_fisher,
+    validate_design_survival, validate_weights_opt,
 };
 
 /// Handling method for tied failure times in Cox partial likelihood.
@@ -1198,9 +1200,9 @@ fn solve_proximal_newton_subproblem(
     grad_smooth: &[f64],
     hess_smooth: MatRef<'_, f64>,
     lambda1: f64,
-) -> Vec<f64> {
+) -> SoResult<Vec<f64>> {
     let p = beta.len();
-    let hb = mat_vec_mul(hess_smooth, beta);
+    let hb = mat_vec_mul(hess_smooth, beta)?;
     let rhs: Vec<f64> = hb
         .iter()
         .zip(grad_smooth.iter())
@@ -1233,7 +1235,7 @@ fn solve_proximal_newton_subproblem(
             break;
         }
     }
-    u
+    Ok(u)
 }
 
 /// Generic penalized Newton / proximal-Newton ascent driver shared by `CoxPhModel`,
@@ -1292,7 +1294,7 @@ where
         }
 
         let step_dir = if lambda1 > 0.0 {
-            let u = solve_proximal_newton_subproblem(&beta, &g_smooth, h_smooth.as_ref(), lambda1);
+            let u = solve_proximal_newton_subproblem(&beta, &g_smooth, h_smooth.as_ref(), lambda1)?;
             u.iter()
                 .zip(beta.iter())
                 .map(|(&uj, &bj)| uj - bj)
@@ -1383,6 +1385,26 @@ struct CoxPostFit {
     score_res: Mat<f64>,
     schoenfeld_times: Vec<f64>,
     schoenfeld_res: Mat<f64>,
+}
+
+impl CoxPostFit {
+    /// Scale all Schoenfeld residuals in one batch: β + n_events I⁻¹ sₖ.
+    fn scaled_schoenfeld(&self, beta: &[f64], naive_vcov: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+        let mut scaled = mat_mul_t(self.schoenfeld_res.as_ref(), naive_vcov)?;
+        let events = scaled.nrows();
+        for (j, &bj) in beta.iter().enumerate() {
+            for k in 0..events {
+                let value = bj + events as f64 * scaled[(k, j)];
+                if !value.is_finite() {
+                    return Err(SoError::NumericalInstability(format!(
+                        "Cox: scaled Schoenfeld residual at event {k}, column {j} overflowed"
+                    )));
+                }
+                scaled[(k, j)] = value;
+            }
+        }
+        Ok(scaled)
+    }
 }
 
 /// Compute exact baseline cumulative hazards per stratum, Martingale, Deviance, Score (O(np)),
@@ -1620,7 +1642,7 @@ pub(crate) fn compute_lin_wei_vcov(
     score_res: MatRef<'_, f64>,
     weights: &[f64],
     clusters: Option<&[usize]>,
-) -> Mat<f64> {
+) -> SoResult<Mat<f64>> {
     let n = score_res.nrows();
     let p = score_res.ncols();
     let mut meat = Mat::<f64>::zeros(p, p);
@@ -1661,10 +1683,10 @@ pub(crate) fn compute_lin_wei_vcov(
         }
     }
 
-    let tmp = mat_mul(inv_info, meat.as_ref());
-    let mut vcov = mat_mul(tmp.as_ref(), inv_info);
+    let tmp = mat_mul(inv_info, meat.as_ref())?;
+    let mut vcov = mat_mul(tmp.as_ref(), inv_info)?;
     symmetrize(&mut vcov);
-    vcov
+    Ok(vcov)
 }
 
 /// Validate composable Cox `Estimate` configuration (`Efron` or `Breslow`, unpenalized)
@@ -2092,7 +2114,7 @@ impl CoxPhModel {
             post.score_res.as_ref(),
             &prep.weights,
             config.clusters.as_deref(),
-        );
+        )?;
 
         let use_robust = config.robust || config.clusters.is_some();
         let active_vcov_eq = if use_robust {
@@ -2217,16 +2239,7 @@ impl CoxPhModel {
             .collect();
         let concordance = concordance_index(durations, events, &neg_eta).unwrap_or(0.5);
 
-        // Scaled Schoenfeld residuals: beta_hat + n_events * I^{-1} s_k.
-        let mut scaled_schoenfeld = Mat::<f64>::zeros(n_events, p);
-        let d_f = n_events as f64;
-        for k in 0..n_events {
-            let s_k: Vec<f64> = (0..p).map(|j| post.schoenfeld_res[(k, j)]).collect();
-            let step = mat_vec_mul(naive_vcov.as_ref(), &s_k);
-            for j in 0..p {
-                scaled_schoenfeld[(k, j)] = beta_orig[j] + d_f * step[j];
-            }
-        }
+        let scaled_schoenfeld = post.scaled_schoenfeld(&beta_orig, naive_vcov.as_ref())?;
 
         // Precompute pooled KM transform 1 - S_KM(t_k) at event times for cox_zph_test.
         let km_pooled = KaplanMeier::fit(durations, events, None, config.alpha)?;
@@ -2917,7 +2930,7 @@ fn cox_zph_core(input: &ZphCoreInput<'_>) -> SoResult<CoxZphResult> {
     }
 
     // Scaled Schoenfeld numerator v = I^{-1} u; global T = (d / g_ss) * u^T I^{-1} u.
-    let v = mat_vec_mul(input.naive_vcov, &u);
+    let v = mat_vec_mul(input.naive_vcov, &u)?;
     let global_stat = ((d_f / g_ss)
         * u.iter()
             .zip(v.iter())
@@ -3049,16 +3062,7 @@ pub fn cox_zph_test_with_coef(
     let naive_vcov = invert_spd_fisher(info.as_ref(), "cox_zph_test_with_coef")?;
     let post = compute_cox_postfit(&prep, &coef_eq);
 
-    let n_events = post.schoenfeld_times.len();
-    let mut scaled_schoenfeld = Mat::<f64>::zeros(n_events, p);
-    let d_f = n_events as f64;
-    for k in 0..n_events {
-        let s_k: Vec<f64> = (0..p).map(|j| post.schoenfeld_res[(k, j)]).collect();
-        let step = mat_vec_mul(naive_vcov.as_ref(), &s_k);
-        for (j, (&cj, &sj)) in coef_eq.iter().zip(step.iter()).enumerate() {
-            scaled_schoenfeld[(k, j)] = cj + d_f * sj;
-        }
-    }
+    let scaled_schoenfeld = post.scaled_schoenfeld(&coef_eq, naive_vcov.as_ref())?;
 
     let km_pooled = KaplanMeier::fit(durations, events, None, config.alpha)?;
     let km_transform_at_events: Vec<f64> = post
@@ -4416,7 +4420,7 @@ impl CoxTimeVarying {
             score_res.as_ref(),
             &prep.weights,
             cluster_slice,
-        );
+        )?;
         let use_robust = config.robust || cluster_slice.is_some();
         let active_vcov_eq = if use_robust {
             robust_vcov_eq.clone()
@@ -4925,5 +4929,32 @@ impl CoxTimeVarying {
         }
         let mut all = Self::estimate_all(rows, x, start, stop, event, subject_unit_ids, config)?;
         Ok(all.swap_remove(target_col))
+    }
+}
+
+#[cfg(test)]
+mod schoenfeld_tests {
+    use super::*;
+
+    #[test]
+    fn batched_schoenfeld_scaling_preserves_event_order_and_checks_affine_overflow() -> SoResult<()>
+    {
+        let post = CoxPostFit {
+            baselines: vec![],
+            martingale: vec![],
+            deviance: vec![],
+            score_res: Mat::zeros(0, 0),
+            schoenfeld_times: vec![1., 2., 3.],
+            schoenfeld_res: Mat::from_fn(3, 2, |i, j| [[1., -2.], [0., 3.], [-1., 1.]][i][j]),
+        };
+        let cov = Mat::from_fn(2, 2, |i, j| [[2., 1.], [1., 4.]][i][j]);
+        let result = post.scaled_schoenfeld(&[1., 2.], cov.as_ref())?;
+        for (i, row) in [[1., -19.], [10., 38.], [-2., 11.]].iter().enumerate() {
+            assert_eq!([result[(i, 0)], result[(i, 1)]], *row);
+        }
+        let huge = Mat::from_fn(2, 2, |i, j| if i == j { f64::MAX / 4. } else { 0. });
+        assert!(matches!(post.scaled_schoenfeld(&[0., 0.], huge.as_ref()),
+            Err(SoError::NumericalInstability(detail)) if detail.contains("Schoenfeld")));
+        Ok(())
     }
 }

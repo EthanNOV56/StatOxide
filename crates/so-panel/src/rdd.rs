@@ -13,11 +13,11 @@ use so_core::{
     validate_positive,
 };
 use so_dist::{ContinuousDist, Normal};
-use so_linalg::{ColPivQrSolver, Mat, col_ref_from_slice, col_to_vec};
+use so_linalg::{ColPivQrSolver, Mat, col_ref_from_slice, col_to_vec, mat_mul, mat_vec_mul};
 
 use crate::utils::{
-    CoefTableInput, build_summary_table, exact_pow2_scale, invert_symmetric, mat_mul, mat_vec_mul,
-    normal_two_sided_p, quantile_type7, symmetrize, validate_alpha,
+    CoefTableInput, build_summary_table, exact_pow2_scale, invert_symmetric, normal_two_sided_p,
+    quantile_type7, symmetrize, validate_alpha,
 };
 
 // ============================================================================
@@ -80,11 +80,11 @@ impl RddKernel {
         let lambda: Vec<f64> = (0..d).map(|i| self.nu(p + 1 + i)).collect();
 
         let gamma_inv = invert_symmetric(gamma.as_ref())?;
-        let g_inv_lam = mat_vec_mul(gamma_inv.as_ref(), &lambda);
+        let g_inv_lam = mat_vec_mul(gamma_inv.as_ref(), &lambda)?;
         let bias_const = g_inv_lam[0];
 
-        let gp = mat_mul(gamma_inv.as_ref(), psi_mat.as_ref());
-        let gpg = mat_mul(gp.as_ref(), gamma_inv.as_ref());
+        let gp = mat_mul(gamma_inv.as_ref(), psi_mat.as_ref())?;
+        let gpg = mat_mul(gp.as_ref(), gamma_inv.as_ref())?;
         let var_const = gpg[(0, 0)].max(1e-12);
         Ok((bias_const, var_const))
     }
@@ -1015,7 +1015,7 @@ fn pilot_side_variance(x_side: &[f64], y_side: &[f64], h: f64, p: usize) -> SoRe
     }
     let qr = ColPivQrSolver::factor(x_mat.as_ref(), None)?;
     let beta = col_to_vec(qr.solve_ls(col_ref_from_slice(&y_vec))?.as_ref());
-    let pred = mat_vec_mul(x_mat.as_ref(), &beta);
+    let pred = mat_vec_mul(x_mat.as_ref(), &beta)?;
     let rss: f64 = y_vec
         .iter()
         .zip(pred.iter())

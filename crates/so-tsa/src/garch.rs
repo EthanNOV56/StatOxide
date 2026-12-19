@@ -1371,8 +1371,8 @@ impl GarchModel {
             let robust_s = compute_sandwich_vcov(a_inv_s.as_ref(), scores.as_ref(), &req)
                 .unwrap_or_else(|_| a_inv_s.clone());
             (
-                quad_aba_t(jac.as_ref(), a_inv_s.as_ref()),
-                quad_aba_t(jac.as_ref(), robust_s.as_ref()),
+                quad_aba_t(jac.as_ref(), a_inv_s.as_ref())?,
+                quad_aba_t(jac.as_ref(), robust_s.as_ref())?,
             )
         };
 

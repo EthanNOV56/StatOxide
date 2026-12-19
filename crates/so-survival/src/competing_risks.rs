@@ -9,15 +9,15 @@ use so_core::{
     Alternative, ConfInt, HypothesisTest, SoError, SoResult, SummaryTable, validate_finite_slice,
     validate_non_negative, validate_positive,
 };
-use so_linalg::{Mat, MatRef, validate_finite_mat};
+use so_linalg::{Mat, MatRef, mat_mul, validate_finite_mat};
 use so_special::NeumaierSum;
 
 use crate::cox::run_penalized_newton;
 use crate::metrics::fit_censoring_km;
 use crate::utils::{
     SummarySpec, build_summary_table, build_wald_inference, chisq_sf, compute_centered_col_scales,
-    invert_info_matrix, invert_penalized_cox_fisher, mat_mul, quad_form, resolve_col_names,
-    serde_mat, std_errors_from_vcov, symmetrize, validate_alpha, validate_durations, z_critical,
+    invert_info_matrix, invert_penalized_cox_fisher, quad_form, resolve_col_names, serde_mat,
+    std_errors_from_vcov, symmetrize, validate_alpha, validate_durations, z_critical,
 };
 
 // ============================================================================
@@ -584,6 +584,8 @@ impl FineGrayPrepared {
     }
 }
 
+type FineGrayPostfit = (Vec<f64>, Vec<f64>, Vec<f64>, Mat<f64>);
+
 /// Compute baseline subdistribution cumulative hazards and exact Fine & Gray (1999)
 /// censoring-corrected sandwich variance $I^{-1} \bigl(\sum_i (\eta_i + \psi_i)(\eta_i + \psi_i)^\top\bigr) I^{-1}$
 /// in $O(n p^2)$ time.
@@ -591,7 +593,7 @@ fn compute_fine_gray_postfit(
     prep: &FineGrayPrepared,
     beta: &[f64],
     inv_info: MatRef<'_, f64>,
-) -> (Vec<f64>, Vec<f64>, Vec<f64>, Mat<f64>) {
+) -> SoResult<FineGrayPostfit> {
     let n = prep.n;
     let p = prep.p;
     let k_ev = prep.target_blocks_asc.len();
@@ -838,16 +840,16 @@ fn compute_fine_gray_postfit(
             meat[(b, a)] = meat[(a, b)];
         }
     }
-    let tmp = mat_mul(inv_info, meat.as_ref());
-    let mut robust_vcov = mat_mul(tmp.as_ref(), inv_info);
+    let tmp = mat_mul(inv_info, meat.as_ref())?;
+    let mut robust_vcov = mat_mul(tmp.as_ref(), inv_info)?;
     symmetrize(&mut robust_vcov);
 
-    (
+    Ok((
         baseline_times,
         uncentered_cum_h,
         centered_cum_h,
         robust_vcov,
-    )
+    ))
 }
 
 impl FineGrayModel {
@@ -1030,7 +1032,7 @@ impl FineGrayModel {
             });
         }
         let (baseline_times, baseline_subhazard, centered_baseline_subhazard, robust_vcov_eq) =
-            compute_fine_gray_postfit(&prep, &newton.beta, naive_vcov_eq.as_ref());
+            compute_fine_gray_postfit(&prep, &newton.beta, naive_vcov_eq.as_ref())?;
 
         if config.penalizer == 0.0 {
             let std_errors_eq = std_errors_from_vcov(robust_vcov_eq.as_ref());

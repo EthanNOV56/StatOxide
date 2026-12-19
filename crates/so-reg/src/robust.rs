@@ -9,15 +9,15 @@ use so_core::{
     ConfInt, SoError, SoResult, SoRng, SummaryTable, validate_finite_slice, validate_positive,
 };
 use so_linalg::{
-    ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, gram_xtwx, gram_xtx,
-    validate_finite_mat,
+    ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, gram_xtwx, gram_xtx, mat_mul,
+    mat_mul_t, mat_vec_mul, validate_finite_mat,
 };
 use so_special::{norm_cdf, norm_ppf, norm_sf};
 
 use crate::utils::{
-    CoefTableInput, build_summary_table, invert_symmetric_matrix, mad_zero_centered, mat_mul,
-    mat_mul_t, mat_vec_mul, median, norm_pdf, normal_inference, resolve_col_names, serde_mat,
-    std_errors_from_vcov, symmetrize, validate_xy,
+    CoefTableInput, build_summary_table, invert_symmetric_matrix, mad_zero_centered, median,
+    norm_pdf, normal_inference, resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize,
+    validate_xy,
 };
 
 /// M-estimator influence ($\psi$) norm family for [`RlmModel`].
@@ -311,7 +311,7 @@ impl RlmFit {
             });
         }
         validate_finite_mat("x_new", x_new)?;
-        Ok(mat_vec_mul(x_new, &self.coefficients))
+        mat_vec_mul(x_new, &self.coefficients)
     }
 
     /// Format robust regression results as a [`SummaryTable`].
@@ -427,8 +427,8 @@ fn compute_rlm_vcov(
         RlmCovType::H3 => {
             let x_w_x = gram_xtwx(x, &psi_derivs)?;
             let inv_xwx = invert_symmetric_matrix(x_w_x.as_ref())?;
-            let tmp = mat_mul(inv_xwx.as_ref(), xtx.as_ref());
-            let sand = mat_mul_t(tmp.as_ref(), inv_xwx.as_ref());
+            let tmp = mat_mul(inv_xwx.as_ref(), xtx.as_ref())?;
+            let sand = mat_mul_t(tmp.as_ref(), inv_xwx.as_ref())?;
             let factor = (psi_sq_mean / k_huber) * s2;
             Mat::from_fn(p, p, |i, j| factor * sand[(i, j)])
         }
@@ -452,7 +452,7 @@ fn run_rlm_irls(
 
     let mut beta = beta_init;
     let mut scale = scale_init;
-    let mut fitted = mat_vec_mul(x, &beta);
+    let mut fitted = mat_vec_mul(x, &beta)?;
     let mut residuals: Vec<f64> = y
         .iter()
         .zip(fitted.iter())
@@ -492,7 +492,7 @@ fn run_rlm_irls(
         let beta_scale = beta_new.iter().fold(1.0_f64, |acc, &v| acc.max(v.abs()));
 
         beta = beta_new;
-        fitted = mat_vec_mul(x, &beta);
+        fitted = mat_vec_mul(x, &beta)?;
         for ((r, &yi), &fi) in residuals.iter_mut().zip(y.iter()).zip(fitted.iter()) {
             *r = yi - fi;
         }
@@ -572,7 +572,7 @@ impl RlmModel {
         // OLS starting estimate + initial robust scale.
         let qr0 = ColPivQrSolver::factor(x, None)?;
         let beta0 = col_to_vec(qr0.solve_ls(col_ref_from_slice(y))?.as_ref());
-        let fit0 = mat_vec_mul(x, &beta0);
+        let fit0 = mat_vec_mul(x, &beta0)?;
         let resid0: Vec<f64> = y
             .iter()
             .zip(fit0.iter())
@@ -667,7 +667,7 @@ impl MmEstimator {
             && let Ok(b0) = qr0.solve_ls(col_ref_from_slice(y))
         {
             let bv = col_to_vec(b0.as_ref());
-            let fit = mat_vec_mul(x, &bv);
+            let fit = mat_vec_mul(x, &bv)?;
             let res: Vec<f64> = y.iter().zip(fit.iter()).map(|(&a, &b)| a - b).collect();
             candidates.push((compute_s_scale(&res, C0), bv));
         }
@@ -688,7 +688,7 @@ impl MmEstimator {
             let mut beta = col_to_vec(b_col.as_ref());
 
             // 2 Fast-S I-steps (Salibian-Barrera & Yohai 2006).
-            let mut fit = mat_vec_mul(x, &beta);
+            let mut fit = mat_vec_mul(x, &beta)?;
             let mut res: Vec<f64> = y.iter().zip(fit.iter()).map(|(&a, &b)| a - b).collect();
             let mut sc = mad_zero_centered(&res)?.max(1e-12);
             for _ in 0..2 {
@@ -704,7 +704,7 @@ impl MmEstimator {
                     && let Ok(bi) = qri.solve_ls(col_ref_from_slice(&wy))
                 {
                     beta = col_to_vec(bi.as_ref());
-                    fit = mat_vec_mul(x, &beta);
+                    fit = mat_vec_mul(x, &beta)?;
                     for ((r, &yi), &fi) in res.iter_mut().zip(y.iter()).zip(fit.iter()) {
                         *r = yi - fi;
                     }
@@ -729,7 +729,7 @@ impl MmEstimator {
 
         // Refine S-estimate to convergence with C0.
         for _ in 0..30 {
-            let fit = mat_vec_mul(x, &best_beta);
+            let fit = mat_vec_mul(x, &best_beta)?;
             let res: Vec<f64> = y.iter().zip(fit.iter()).map(|(&a, &b)| a - b).collect();
             let sc = compute_s_scale(&res, C0);
             if sc <= 1e-12 {

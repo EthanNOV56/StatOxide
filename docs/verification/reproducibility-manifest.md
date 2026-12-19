@@ -99,7 +99,7 @@ R CMD build . && R CMD check --no-manual statoxide_*.tar.gz
 ### Development tree · LinearSpan migration
 
 These local measurements compare the 0.6.0 tree at `40e28d8` (faer 0.23,
-ArborSum 0.1.0) with LinearSpan 0.1.1 and ArborSum 0.1.2. Both binaries
+ArborSum 0.1.0) with `93e325b` (LinearSpan 0.1.1 and ArborSum 0.1.2). Both binaries
 used Rust 1.100.0, thin LTO, default features and four Rayon threads on a
 Core Ultra 9 285H under Linux x86-64, pinned with `taskset -c 0-3`.
 Each process warmed each operation once, then timed 15 batches using
@@ -153,6 +153,64 @@ The constant-series regression checks that this path preserves a zero cycle.
 | 250 | 14,400 | 500 | 4.98 | 67.16 |
 | 10,000 | 1,600 | 20 | 260.63 | 157.09 |
 | 10,000 | 14,400 | 20 | 260.34 | 381.60 |
+
+### Dense products in model code
+
+Both builds use LinearSpan 0.1.1. The baseline at `93e325b` still had
+local product loops in six domain crates. The second build uses
+`so-linalg` for these products and includes the model-specific changes
+in [ADR-004](../developer/decisions/ADR-004-linearspan.md).
+
+Use the [dense product benchmark](../../py-statoxide/benches/bench_dense_products.py)
+from the second tree with each release extension built by `just build`.
+Select the matching package with `PYTHONPATH`. From the repository root
+save the reference once on the baseline, then time each build against it.
+
+```bash
+export RAYON_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1
+bench=py-statoxide/benches/bench_dense_products.py
+ref="$(mktemp -d)/dense.npz"
+taskset -c 0-3 python "$bench" --extended --save-reference "$ref"
+taskset -c 0-3 /usr/bin/time -f '%M' python "$bench" --extended --compare-reference "$ref"
+```
+
+Linux x86-64, Core Ultra 9 285H, Rust 1.100.0 with thin LTO, CPython
+3.12 and NumPy 2.5.5. The script uses seed 709. Each process performs
+one warm-up per workload and measures nine batches with the call counts
+in the script. Times include the Python boundary. The table reports the
+median of 15 process medians per build, alternating which ran first.
+Peak process RSS including the interpreter and reference data had medians
+of 53,100 KiB and 54,688 KiB, respectively.
+
+| Workload | Baseline (µs) | Updated (µs) | Time change | Max absolute difference |
+| --- | ---: | ---: | ---: | ---: |
+| OLS with HC3, 2,000 × 8 | 185.20 | 173.38 | -6.4% | 1.73e-17 |
+| Binomial logit, 2,000 × 8 | 917.38 | 897.27 | -2.2% | 1.73e-16 |
+| Random-intercept REML, 100 groups of 20 | 5454.28 | 3520.76 | -35.4% | 2.22e-16 |
+| Clustered 2SLS, 2,000 rows | 3381.35 | 3224.82 | -4.6% | 1.11e-16 |
+| Nearest-neighbor matching, 300 rows | 641.75 | 641.53 | 0.0% | 0 |
+| Kalman filter, 1 state | 547.90 | 202.55 | -63.0% | 0 |
+| Kalman smoother, 1 state | 819.41 | 514.49 | -37.2% | 0 |
+| Kalman filter, 2 states | 589.29 | 236.03 | -59.9% | 5.55e-17 |
+| Kalman smoother, 2 states | 1043.41 | 854.53 | -18.1% | 1.11e-16 |
+| Kalman filter, 3 states | 667.71 | 238.95 | -64.2% | 2.22e-16 |
+| Kalman smoother, 3 states | 1012.36 | 817.36 | -19.3% | 2.50e-16 |
+| Kalman filter, 4 states | 973.13 | 259.73 | -73.3% | 1.67e-16 |
+| Kalman smoother, 4 states | 1637.45 | 937.93 | -42.7% | 1.67e-16 |
+| Kalman filter, 5 states | 917.36 | 277.43 | -69.8% | 1.11e-16 |
+| Kalman smoother, 5 states | 1602.27 | 1010.80 | -36.9% | 1.67e-16 |
+| Kalman filter, 8 states | 1558.20 | 337.89 | -78.3% | 1.39e-16 |
+| Kalman smoother, 8 states | 3197.69 | 1252.30 | -60.8% | 1.67e-16 |
+| VAR(4), 1,500 × 5 | 521.34 | 424.58 | -18.6% | 0 |
+| Randomized PCA, 1,000 × 32 | 2667.83 | 1440.71 | -46.0% | 1.37e-14 |
+| Efron Cox model, 2,000 × 7 | 1354.13 | 1319.67 | -2.5% | 0 |
+
+The last column compares selected outputs, including coefficients, state
+means and absolute PCA loadings to account for sign ambiguity. The Kalman
+models have 400 complete observations, a fixed transition of $0.7 I$ and
+stationary initialization. They reach a bitwise fixed point. Their timings
+do not establish speedups for time-varying or incomplete series. These are
+local measurements. The independent oracle tests check statistical accuracy.
 
 The figures below describe earlier workloads and releases.
 

@@ -7,9 +7,9 @@
 
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, SoRng, validate_positive};
-use so_linalg::{Mat, MatRef, SvdSolver, SymEigSolver, validate_finite_mat};
+use so_linalg::{Mat, MatRef, SvdSolver, SymEigSolver, mat_mul, mat_mul_t, validate_finite_mat};
 
-use crate::utils::{column_means_and_stds, mat_mul, mat_mul_t, serde_mat, validate_data_mat};
+use crate::utils::{column_means_and_stds, serde_mat, validate_data_mat};
 
 /// FastICA estimation algorithm (matching `sklearn.decomposition.FastICA`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -165,7 +165,7 @@ fn eval_contrast(fun: IcaFun, alpha: f64, u: f64) -> (f64, f64) {
 /// Symmetric decorrelation $W \leftarrow (W W^\top)^{-1/2} W$ via symmetric eigendecomposition.
 fn sym_decorrelation(w: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
     let k = w.nrows();
-    let wwt = mat_mul_t(w, w);
+    let wwt = mat_mul_t(w, w)?;
     let eig = SymEigSolver::factor(wwt.as_ref())?;
     let vals = eig.eigenvalues();
     let vecs = eig.eigenvectors();
@@ -181,7 +181,7 @@ fn sym_decorrelation(w: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
             }
         }
     }
-    Ok(mat_mul(inv_sqrt.as_ref(), w))
+    mat_mul(inv_sqrt.as_ref(), w)
 }
 
 /// Parallel (symmetric) FastICA iteration on whitened $X_1 \in \mathbb{R}^{K \times n}$.
@@ -203,7 +203,7 @@ fn run_fastica_parallel(
 
     for iter in 0..max_iter {
         iterations = iter + 1;
-        let wx = mat_mul(w.as_ref(), x1); // K x n
+        let wx = mat_mul(w.as_ref(), x1)?; // K x n
 
         let mut g_mat = Mat::<f64>::zeros(k, n);
         let mut g_prime_mean = vec![0.0_f64; k];
@@ -218,7 +218,7 @@ fn run_fastica_parallel(
         }
 
         // W_new = (1/n) g(W X_1) X_1^T - diag(mean(g'(W X_1))) W
-        let gx1t = mat_mul_t(g_mat.as_ref(), x1); // K x K
+        let gx1t = mat_mul_t(g_mat.as_ref(), x1)?; // K x K
         let w_cand = Mat::from_fn(k, k, |i, j| {
             gx1t[(i, j)] * inv_n - g_prime_mean[i] * w[(i, j)]
         });
@@ -425,11 +425,11 @@ impl FastIca {
 
         // Full unmixing U = W * K_whiten (k x p), sources S = (W * X_1)^T (n x k),
         // mixing A = (V_k Sigma_k / sqrt(n)) W^T (or W^T when !whiten).
-        let components = mat_mul(unmixing.as_ref(), whitening.as_ref());
-        let s_t = mat_mul(unmixing.as_ref(), x1.as_ref()); // k x n
+        let components = mat_mul(unmixing.as_ref(), whitening.as_ref())?;
+        let s_t = mat_mul(unmixing.as_ref(), x1.as_ref())?; // k x n
         let sources = Mat::from_fn(n, k, |i, j| s_t[(j, i)]);
         let mixing = match mixing_factor_from_w {
-            Some(mix_base) => mat_mul_t(mix_base.as_ref(), unmixing.as_ref()),
+            Some(mix_base) => mat_mul_t(mix_base.as_ref(), unmixing.as_ref())?,
             None => Mat::from_fn(p, k, |i, j| unmixing[(j, i)]),
         };
 
@@ -468,7 +468,7 @@ impl FastIca {
         }
         validate_finite_mat("FastIca::transform", x)?;
         let xc = Mat::from_fn(x.nrows(), self.n_features, |i, j| x[(i, j)] - self.mean[j]);
-        Ok(mat_mul_t(xc.as_ref(), self.components.as_ref()))
+        mat_mul_t(xc.as_ref(), self.components.as_ref())
     }
 
     /// Reconstruct observations in the original feature space from source matrix `sources` ($m \times K$):
@@ -487,7 +487,7 @@ impl FastIca {
             });
         }
         validate_finite_mat("FastIca::inverse_transform", sources)?;
-        let rec = mat_mul_t(sources, self.mixing.as_ref());
+        let rec = mat_mul_t(sources, self.mixing.as_ref())?;
         Ok(Mat::from_fn(sources.nrows(), self.n_features, |i, j| {
             rec[(i, j)] + self.mean[j]
         }))

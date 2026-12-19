@@ -22,15 +22,18 @@ use so_core::{
     validate_non_negative, validate_positive,
 };
 use so_dist::{ContinuousDist, Normal};
-use so_linalg::{HdfeSpec, Mat, MatRef, col_ref_from_slice, col_to_vec, validate_finite_mat};
+use so_linalg::{
+    HdfeSpec, Mat, MatRef, col_ref_from_slice, col_to_vec, mat_mul, mat_mul_t, mat_vec_mul,
+    validate_finite_mat,
+};
 use so_optim::{IpmConfig, brent_root, solve_lp};
 use so_reg::{DiscreteConfig, LogitModel};
 
 use crate::panel::{FeOlsConfig, FeOlsModel, PanelVcovSpec};
 use crate::utils::{
-    CoefTableInput, build_summary_table, column_equilibrated_qr, invert_symmetric, mat_mul,
-    mat_mul_t, mat_vec_mul, normal_two_sided_p, quad_form, quantile_type7, serde_mat, symmetrize,
-    validate_alpha, wald_linear_test,
+    CoefTableInput, build_summary_table, column_equilibrated_qr, invert_symmetric,
+    normal_two_sided_p, quad_form, quantile_type7, serde_mat, symmetrize, validate_alpha,
+    wald_linear_test,
 };
 
 // ============================================================================
@@ -848,7 +851,7 @@ fn cs_cell_with_covariates(
             (xtx_eq_inv[(i, j)] * nf) / (sc[i] * sc[j])
         });
         symmetrize(&mut xtx_c_inv);
-        let m0_act = mat_vec_mul(x_act.as_ref(), &beta0);
+        let m0_act = mat_vec_mul(x_act.as_ref(), &beta0)?;
         Ok((m0_act, xtx_c_inv))
     };
 
@@ -916,7 +919,7 @@ fn cs_cell_with_covariates(
             for slot in &mut m_x_tr {
                 *slot /= nf;
             }
-            let alpha_or = mat_vec_mul(gram_c_inv.as_ref(), &m_x_tr);
+            let alpha_or = mat_vec_mul(gram_c_inv.as_ref(), &m_x_tr)?;
 
             let mut psi = vec![0.0_f64; n];
             for (r, &(u, _)) in active_units.iter().enumerate() {
@@ -975,7 +978,7 @@ fn cs_cell_with_covariates(
                     }
                 }
             }
-            let gamma_ps = mat_vec_mul(h_ps_inv.as_ref(), &m_ps);
+            let gamma_ps = mat_vec_mul(h_ps_inv.as_ref(), &m_ps)?;
 
             let mut psi = vec![0.0_f64; n];
             for (r, &(u, _)) in active_units.iter().enumerate() {
@@ -1045,8 +1048,8 @@ fn cs_cell_with_covariates(
                     }
                 }
             }
-            let alpha_or = mat_vec_mul(gram_c_inv.as_ref(), &m_or);
-            let gamma_ps = mat_vec_mul(h_ps_inv.as_ref(), &m_ps);
+            let alpha_or = mat_vec_mul(gram_c_inv.as_ref(), &m_or)?;
+            let gamma_ps = mat_vec_mul(h_ps_inv.as_ref(), &m_ps)?;
 
             let mut psi = vec![0.0_f64; n];
             for (r, &(u, _)) in active_units.iter().enumerate() {
@@ -1345,9 +1348,9 @@ impl SunAbraham {
             }
         }
 
-        let agg_beta = mat_vec_mul(w_mat.as_ref(), &fe_fit.coefficients);
-        let wv = mat_mul(w_mat.as_ref(), fe_fit.vcov.as_ref());
-        let mut agg_vcov = mat_mul_t(wv.as_ref(), w_mat.as_ref());
+        let agg_beta = mat_vec_mul(w_mat.as_ref(), &fe_fit.coefficients)?;
+        let wv = mat_mul(w_mat.as_ref(), fe_fit.vcov.as_ref())?;
+        let mut agg_vcov = mat_mul_t(wv.as_ref(), w_mat.as_ref())?;
         symmetrize(&mut agg_vcov);
 
         let level = 1.0 - config.alpha;

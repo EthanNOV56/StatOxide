@@ -14,12 +14,12 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{ConfInt, SoError, SoResult, SoRng, validate_non_negative, validate_positive};
 use so_dist::{ContinuousDist, Normal};
-use so_linalg::{CholeskySolver, Mat, MatRef, col_ref_from_slice, col_to_vec, validate_finite_mat};
+use so_linalg::{
+    CholeskySolver, Mat, MatRef, col_ref_from_slice, col_to_vec, mat_vec_mul, validate_finite_mat,
+};
 use so_optim::{IpmConfig, solve_qp};
 
-use crate::utils::{
-    exact_pow2_scale, mat_t_vec_mul, mat_vec_mul, normal_two_sided_p, symmetrize, validate_alpha,
-};
+use crate::utils::{exact_pow2_scale, normal_two_sided_p, symmetrize, validate_alpha};
 
 // ============================================================================
 // Shared Simplex QP Helper
@@ -1105,7 +1105,7 @@ impl AugmentedSynth {
         symmetrize(&mut gram);
         let chol = CholeskySolver::factor(gram.as_ref())?;
         let alpha_ridge = col_to_vec(chol.solve(col_ref_from_slice(&r_pre))?.as_ref());
-        let delta_w = mat_vec_mul(x0_tilde.as_ref(), &alpha_ridge);
+        let delta_w = mat_vec_mul(x0_tilde.as_ref(), &alpha_ridge)?;
         let ascm_weights: Vec<f64> = scm
             .weights
             .iter()
@@ -1225,7 +1225,7 @@ fn select_ascm_lambda(
             let Ok(chol) = CholeskySolver::factor(gram.as_ref()) else {
                 continue;
             };
-            let rhs = mat_t_vec_mul(x_sub.as_ref(), &y_hold_c);
+            let rhs = mat_vec_mul(x_sub.as_ref().transpose(), &y_hold_c)?;
             let Ok(eta) = chol.solve(col_ref_from_slice(&rhs)) else {
                 continue;
             };

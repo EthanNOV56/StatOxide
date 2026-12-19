@@ -12,7 +12,7 @@ use so_dist::{ChiSquared, ContinuousDist, Normal, StudentT};
 use so_learners::{ClassifierFactory, RegressorFactory};
 use so_linalg::{
     ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, mat_from_row_major,
-    mat_to_row_major, validate_finite_mat,
+    mat_to_row_major, mat_vec_mul, validate_finite_mat,
 };
 use so_reg::{ClusterSpec, VcovRequest, compute_sandwich_vcov};
 
@@ -153,21 +153,6 @@ pub(crate) fn append_col(x: MatRef<'_, f64>, col: &[f64]) -> Mat<f64> {
             if j < p { x[(i, j)] } else { col[i] }
         },
     )
-}
-
-/// Dense matrix-vector product $A v$.
-pub(crate) fn mat_vec_mul(a: MatRef<'_, f64>, v: &[f64]) -> Vec<f64> {
-    let m = a.nrows();
-    let k = a.ncols();
-    let mut out = vec![0.0_f64; m];
-    for (j, &vj) in v.iter().enumerate().take(k) {
-        if vj != 0.0 {
-            for (i, slot) in out.iter_mut().enumerate() {
-                *slot += a[(i, j)] * vj;
-            }
-        }
-    }
-    out
 }
 
 /// Quadratic form $v^\top M v$ for square matrix `m`.
@@ -546,7 +531,7 @@ pub(crate) fn ols_with_vcov(
 
     let beta_col = qr.solve_ls(col_ref_from_slice(y))?;
     let coef = col_to_vec(beta_col.as_ref());
-    let fitted = mat_vec_mul(x, &coef);
+    let fitted = mat_vec_mul(x, &coef)?;
     let resid: Vec<f64> = y
         .iter()
         .zip(fitted.iter())

@@ -9,13 +9,13 @@ use so_core::{
 use so_dist::{ChiSquared, ContinuousDist, FisherF};
 use so_linalg::{
     ColPivQrSolver, Mat, MatRef, accurate_mean_and_residuals, col_ref_from_slice, col_to_vec,
-    validate_finite_mat,
+    mat_mul, mat_mul_t, mat_vec_mul, validate_finite_mat,
 };
 
 use crate::linear::LinearFit;
 use crate::utils::{
-    factor_equilibrated_qr_mat, has_constant_column, mat_mul, mat_mul_t, mat_vec_mul,
-    normal_inference, serde_mat, std_errors_from_vcov, symmetrize, validate_xy,
+    factor_equilibrated_qr_mat, has_constant_column, normal_inference, serde_mat,
+    std_errors_from_vcov, symmetrize, validate_xy,
 };
 
 /// Dual Lagrange-Multiplier ($\chi^2$) and finite-sample $F$ diagnostic test output
@@ -67,7 +67,7 @@ fn auxiliary_lm_f_test(
     let target_s: Vec<f64> = target.iter().map(|&v| v / t_scale).collect();
 
     let beta_eq = col_to_vec(qr.solve_ls(col_ref_from_slice(&target_s))?.as_ref());
-    let fitted = mat_vec_mul(z_eq.as_ref(), &beta_eq);
+    let fitted = mat_vec_mul(z_eq.as_ref(), &beta_eq)?;
     let rss: f64 = target_s
         .iter()
         .zip(fitted.iter())
@@ -268,8 +268,8 @@ pub fn goldfeld_quandt_test(
 
     let b1 = col_to_vec(qr1.solve_ls(col_ref_from_slice(&y[..split_idx]))?.as_ref());
     let b2 = col_to_vec(qr2.solve_ls(col_ref_from_slice(&y[split_idx..]))?.as_ref());
-    let fit1 = mat_vec_mul(x1.as_ref(), &b1);
-    let fit2 = mat_vec_mul(x2.as_ref(), &b2);
+    let fit1 = mat_vec_mul(x1.as_ref(), &b1)?;
+    let fit2 = mat_vec_mul(x2.as_ref(), &b2)?;
 
     let rss1: f64 = y[..split_idx]
         .iter()
@@ -389,7 +389,7 @@ pub fn breusch_godfrey_test(
     let resid_s: Vec<f64> = resid.iter().map(|&e| e / e_scale).collect();
 
     let b0 = col_to_vec(qr0.solve_ls(col_ref_from_slice(&resid_s))?.as_ref());
-    let fit0 = mat_vec_mul(x_eq.as_ref(), &b0);
+    let fit0 = mat_vec_mul(x_eq.as_ref(), &b0)?;
     let rss0: f64 = resid_s
         .iter()
         .zip(fit0.iter())
@@ -397,7 +397,7 @@ pub fn breusch_godfrey_test(
         .sum();
 
     let b1 = col_to_vec(qr1.solve_ls(col_ref_from_slice(&resid_s))?.as_ref());
-    let fit1 = mat_vec_mul(aux_eq.as_ref(), &b1);
+    let fit1 = mat_vec_mul(aux_eq.as_ref(), &b1)?;
     let rss1: f64 = resid_s
         .iter()
         .zip(fit1.iter())
@@ -487,7 +487,7 @@ pub fn ramsey_reset_test(
     };
     let y_s: Vec<f64> = y.iter().map(|&v| v / y_scale).collect();
     let beta0_eq = col_to_vec(qr0.solve_ls(col_ref_from_slice(&y_s))?.as_ref());
-    let yhat = mat_vec_mul(x_eq.as_ref(), &beta0_eq);
+    let yhat = mat_vec_mul(x_eq.as_ref(), &beta0_eq)?;
     let rss0: f64 = y_s
         .iter()
         .zip(yhat.iter())
@@ -541,7 +541,7 @@ pub fn ramsey_reset_test(
     }
 
     let beta1_eq = col_to_vec(qr1.solve_ls(col_ref_from_slice(&y_s))?.as_ref());
-    let yhat1 = mat_vec_mul(x_aug_eq.as_ref(), &beta1_eq);
+    let yhat1 = mat_vec_mul(x_aug_eq.as_ref(), &beta1_eq)?;
     let rss1: f64 = y_s
         .iter()
         .zip(yhat1.iter())
@@ -589,7 +589,7 @@ pub fn chow_test(x: MatRef<'_, f64>, y: &[f64], split_idx: usize) -> SoResult<Hy
     let qr_pool = ColPivQrSolver::factor(x, None)?;
     let k = qr_pool.rank();
     let b_pool = col_to_vec(qr_pool.solve_ls(col_ref_from_slice(y))?.as_ref());
-    let fit_pool = mat_vec_mul(x, &b_pool);
+    let fit_pool = mat_vec_mul(x, &b_pool)?;
     let rss_pool: f64 = y
         .iter()
         .zip(fit_pool.iter())
@@ -605,8 +605,8 @@ pub fn chow_test(x: MatRef<'_, f64>, y: &[f64], split_idx: usize) -> SoResult<Hy
     let qr2 = ColPivQrSolver::factor(x2.as_ref(), None)?;
     let b1 = col_to_vec(qr1.solve_ls(col_ref_from_slice(&y[..split_idx]))?.as_ref());
     let b2 = col_to_vec(qr2.solve_ls(col_ref_from_slice(&y[split_idx..]))?.as_ref());
-    let fit1 = mat_vec_mul(x1.as_ref(), &b1);
-    let fit2 = mat_vec_mul(x2.as_ref(), &b2);
+    let fit1 = mat_vec_mul(x1.as_ref(), &b1)?;
+    let fit2 = mat_vec_mul(x2.as_ref(), &b2)?;
 
     let rss1: f64 = y[..split_idx]
         .iter()
@@ -772,8 +772,8 @@ where
     }
     validate_finite_mat("jacobian", jac.as_ref())?;
 
-    let jv = mat_mul(jac.as_ref(), vcov);
-    let mut g_vcov = mat_mul_t(jv.as_ref(), jac.as_ref());
+    let jv = mat_mul(jac.as_ref(), vcov)?;
+    let mut g_vcov = mat_mul_t(jv.as_ref(), jac.as_ref())?;
     symmetrize(&mut g_vcov);
 
     let std_errors = std_errors_from_vcov(g_vcov.as_ref());
@@ -864,7 +864,7 @@ pub fn dfbetas(x: MatRef<'_, f64>, fit: &LinearFit) -> SoResult<Mat<f64>> {
     let a_eff_storage =
         weights.map(|w| Mat::from_fn(n, p, |i, j| w[i].max(0.0).sqrt() * x[(i, j)]));
     let a_eff = a_eff_storage.as_ref().map_or(x, Mat::as_ref);
-    let c_mat = mat_mul(a_eff, bread);
+    let c_mat = mat_mul(a_eff, bread)?;
 
     let diag_sqrt: Vec<f64> = (0..p).map(|j| bread[(j, j)].max(0.0).sqrt()).collect();
     let mut out = Mat::<f64>::zeros(n, p);

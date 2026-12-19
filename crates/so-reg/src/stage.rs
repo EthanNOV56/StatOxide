@@ -22,7 +22,8 @@ use so_infer::{
 };
 use so_linalg::{
     ColPivQrSolver, Mat, MatRef, SvdSolver, SymEigSolver, accurate_mean_and_residuals,
-    col_ref_from_slice, col_to_vec, dd_add_with_err, l2_norm, neumaier_sum, validate_finite_mat,
+    col_ref_from_slice, col_to_vec, dd_add_with_err, l2_norm, mat_vec_mul, neumaier_sum,
+    validate_finite_mat,
 };
 use so_special::{NeumaierSum, expit, softplus};
 
@@ -31,10 +32,10 @@ use crate::discrete::LogitModel;
 use crate::linear::bump_solver_count;
 use crate::linear::{
     Cr0Estimability, OlsModel, detect_binary_treatment_design, exact_unit_intercept_column,
-    prescreen_cr0_clusters, select_exact_response_shift, solve_ols_local_parts,
+    ols_work_residuals, prescreen_cr0_clusters, select_exact_response_shift, solve_ols_local_parts,
     target_null_distance_dir, try_equilibrated_cholesky_ls, validate_raw_numeric_ols_formula,
 };
-use crate::utils::{mat_vec_mul, validate_xy};
+use crate::utils::validate_xy;
 
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -851,18 +852,16 @@ impl OlsStageFactor {
                 Ok(signed)
             }
             Self::Cholesky { x, xtx_inv } => {
-                let dir = mat_vec_mul(xtx_inv.as_ref(), c);
-                if !dir.iter().all(|v| v.is_finite()) {
-                    return Err(SoError::NumericalInstability(format!(
-                        "{caller}: non-finite (X^T X)^-1 c solve"
-                    )));
-                }
-                let proj = mat_vec_mul(x.as_ref(), &dir);
-                if !proj.iter().all(|v| v.is_finite()) {
-                    return Err(SoError::NumericalInstability(format!(
-                        "{caller}: non-finite X (X^T X)^-1 c projection"
-                    )));
-                }
+                let annotate = |operation: &str, err| match err {
+                    SoError::NumericalInstability(detail) => {
+                        SoError::NumericalInstability(format!("{caller}: {operation}: {detail}"))
+                    }
+                    other => other,
+                };
+                let dir = mat_vec_mul(xtx_inv.as_ref(), c)
+                    .map_err(|e| annotate("(X^T X)^-1 c solve", e))?;
+                let proj = mat_vec_mul(x.as_ref(), &dir)
+                    .map_err(|e| annotate("X (X^T X)^-1 c projection", e))?;
                 let mut signed = Vec::with_capacity(m);
                 for (i, (&zi, &ri)) in proj.iter().zip(residuals.iter()).enumerate() {
                     signed.push(checked_contrib_product(zi, ri, caller, i)?);
@@ -2325,7 +2324,7 @@ fn fit_ols_stage_core(
 
     let mut chol_result = None;
     if let Some((coeffs_work, xtx_inv, hat_opt)) =
-        try_equilibrated_cholesky_ls(x, y_work, has_clusters)
+        try_equilibrated_cholesky_ls(x, y_work, has_clusters)?
         && coeffs_work.iter().all(|v| v.is_finite())
         && hat_opt
             .as_ref()
@@ -2369,17 +2368,13 @@ fn fit_ols_stage_core(
         )
     };
 
-    let fitted_work = mat_vec_mul(x, &coefficients_work);
-    let mut residuals = Vec::with_capacity(m);
-    for (i, (&yi, &fi)) in y_work.iter().zip(fitted_work.iter()).enumerate() {
-        let ri = yi - fi;
-        if !ri.is_finite() {
-            return Err(SoError::NumericalInstability(format!(
-                "OlsModel::fit_stage: non-finite residual at local index {i}"
-            )));
-        }
-        residuals.push(ri);
-    }
+    let residuals = ols_work_residuals(
+        x,
+        y_work,
+        &coefficients_work,
+        used_qr_fallback,
+        "OlsModel::fit_stage",
+    )?;
 
     let mut coefficients = coefficients_work.clone();
     let shift_pair = match exact_shift {

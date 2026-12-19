@@ -9,7 +9,8 @@ use so_core::{
 use so_dist::{ChiSquared, ContinuousDist, FisherF, Normal, StudentT};
 use so_linalg::{
     CholeskySolver, ColPivQrSolver, Mat, MatRef, SymEigSolver, accurate_mean_and_residuals,
-    col_ref_from_slice, mat_from_row_major, mat_to_row_major, validate_finite_mat,
+    col_ref_from_slice, mat_from_row_major, mat_mul, mat_mul_t, mat_to_row_major, mat_vec_mul,
+    validate_finite_mat,
 };
 use so_special::{log_ndtr, log_norm_sf, norm_ppf, norm_sf};
 
@@ -110,92 +111,6 @@ pub(crate) fn upper_mills_ratio(z: f64) -> f64 {
     } else {
         0.0
     }
-}
-
-/// Dense matrix product $A B$.
-pub(crate) fn mat_mul(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
-    let m = a.nrows();
-    let k = a.ncols();
-    let n = b.ncols();
-    let mut out = Mat::<f64>::zeros(m, n);
-    for j in 0..n {
-        for l in 0..k {
-            let blj = b[(l, j)];
-            if blj != 0.0 {
-                for i in 0..m {
-                    out[(i, j)] += a[(i, l)] * blj;
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Dense matrix product $A B^\top$.
-pub(crate) fn mat_mul_t(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
-    let m = a.nrows();
-    let k = a.ncols();
-    let n = b.nrows();
-    let mut out = Mat::<f64>::zeros(m, n);
-    for j in 0..n {
-        for l in 0..k {
-            let bjl = b[(j, l)];
-            if bjl != 0.0 {
-                for i in 0..m {
-                    out[(i, j)] += a[(i, l)] * bjl;
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Dense matrix product $A^\top B$.
-pub(crate) fn mat_t_mul(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
-    let k = a.nrows();
-    let m = a.ncols();
-    let n = b.ncols();
-    let mut out = Mat::<f64>::zeros(m, n);
-    for j in 0..n {
-        for i in 0..m {
-            let mut acc = 0.0_f64;
-            for l in 0..k {
-                acc += a[(l, i)] * b[(l, j)];
-            }
-            out[(i, j)] = acc;
-        }
-    }
-    out
-}
-
-/// Dense matrix-vector product $A v$.
-pub(crate) fn mat_vec_mul(a: MatRef<'_, f64>, v: &[f64]) -> Vec<f64> {
-    let m = a.nrows();
-    let n = a.ncols();
-    let mut out = vec![0.0_f64; m];
-    for (j, &vj) in v.iter().enumerate().take(n) {
-        if vj != 0.0 {
-            for (i, slot) in out.iter_mut().enumerate() {
-                *slot += a[(i, j)] * vj;
-            }
-        }
-    }
-    out
-}
-
-/// Dense transposed matrix-vector product $A^\top v$.
-pub(crate) fn mat_t_vec_mul(a: MatRef<'_, f64>, v: &[f64]) -> Vec<f64> {
-    let m = a.nrows();
-    let n = a.ncols();
-    let mut out = vec![0.0_f64; n];
-    for (j, slot) in out.iter_mut().enumerate() {
-        let mut acc = 0.0_f64;
-        for (i, &vi) in v.iter().enumerate().take(m) {
-            acc += a[(i, j)] * vi;
-        }
-        *slot = acc;
-    }
-    out
 }
 
 /// Symmetrize a square matrix in place.
@@ -343,11 +258,11 @@ pub(crate) fn standardize_design(
 }
 
 /// Compute symmetrized covariance transform $J V J^\top$.
-pub(crate) fn transform_vcov(j_mat: MatRef<'_, f64>, vcov: MatRef<'_, f64>) -> Mat<f64> {
-    let tmp = mat_mul(j_mat, vcov);
-    let mut out = mat_mul_t(tmp.as_ref(), j_mat);
+pub(crate) fn transform_vcov(j_mat: MatRef<'_, f64>, vcov: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+    let tmp = mat_mul(j_mat, vcov)?;
+    let mut out = mat_mul_t(tmp.as_ref(), j_mat)?;
     symmetrize(&mut out);
-    out
+    Ok(out)
 }
 
 /// Strictly invert a symmetric positive-definite information / Hessian matrix using
@@ -663,11 +578,11 @@ pub(crate) fn wald_linear_test(
     validate_finite_mat("R", r_mat)?;
     validate_finite_slice("q", q_vec)?;
 
-    let rb = mat_vec_mul(r_mat, params);
+    let rb = mat_vec_mul(r_mat, params)?;
     let diff: Vec<f64> = rb.iter().zip(q_vec.iter()).map(|(&a, &b)| a - b).collect();
 
-    let rv = mat_mul(r_mat, vcov);
-    let mut rvr = mat_mul_t(rv.as_ref(), r_mat);
+    let rv = mat_mul(r_mat, vcov)?;
+    let mut rvr = mat_mul_t(rv.as_ref(), r_mat)?;
     symmetrize(&mut rvr);
 
     let chol = CholeskySolver::factor(rvr.as_ref())?;

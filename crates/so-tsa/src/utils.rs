@@ -5,7 +5,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use so_core::{SoError, SoResult, validate_finite_slice};
 use so_linalg::{
     CholeskySolver, ColPivQrSolver, LuSolver, Mat, MatRef, SvdSolver, SymEigSolver,
-    mat_from_row_major, mat_to_row_major,
+    mat_from_row_major, mat_mul, mat_mul_t, mat_to_row_major,
 };
 use so_special::{Complex64, NeumaierSum};
 
@@ -127,67 +127,11 @@ pub(crate) fn symmetrize(m: &mut Mat<f64>) {
     let n = m.nrows().min(m.ncols());
     for j in 0..n {
         for i in (j + 1)..n {
-            let avg = 0.5 * (m[(i, j)] + m[(j, i)]);
+            let avg = m[(i, j)].midpoint(m[(j, i)]);
             m[(i, j)] = avg;
             m[(j, i)] = avg;
         }
     }
-}
-
-/// Dense matrix product $A B$.
-pub(crate) fn mat_mul(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
-    let m = a.nrows();
-    let k = a.ncols();
-    let n = b.ncols();
-    let mut out = Mat::<f64>::zeros(m, n);
-    for j in 0..n {
-        for l in 0..k {
-            let blj = b[(l, j)];
-            if blj != 0.0 {
-                for i in 0..m {
-                    out[(i, j)] += a[(i, l)] * blj;
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Dense matrix product $A B^\top$.
-pub(crate) fn mat_mul_t(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
-    let m = a.nrows();
-    let k = a.ncols();
-    let n = b.nrows();
-    let mut out = Mat::<f64>::zeros(m, n);
-    for j in 0..n {
-        for l in 0..k {
-            let bjl = b[(j, l)];
-            if bjl != 0.0 {
-                for i in 0..m {
-                    out[(i, j)] += a[(i, l)] * bjl;
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Dense matrix product $A^\top B$.
-pub(crate) fn mat_t_mul(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
-    let k = a.nrows();
-    let m = a.ncols();
-    let n = b.ncols();
-    let mut out = Mat::<f64>::zeros(m, n);
-    for j in 0..n {
-        for i in 0..m {
-            let mut acc = 0.0_f64;
-            for l in 0..k {
-                acc += a[(l, i)] * b[(l, j)];
-            }
-            out[(i, j)] = acc;
-        }
-    }
-    out
 }
 
 /// Dense matrix addition $A + B$.
@@ -200,42 +144,12 @@ pub(crate) fn mat_sub(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
     Mat::from_fn(a.nrows(), a.ncols(), |i, j| a[(i, j)] - b[(i, j)])
 }
 
-/// Dense matrix-vector product $A v$.
-pub(crate) fn mat_vec_mul(a: MatRef<'_, f64>, v: &[f64]) -> Vec<f64> {
-    let m = a.nrows();
-    let n = a.ncols();
-    let mut out = vec![0.0_f64; m];
-    for (j, &vj) in v.iter().enumerate().take(n) {
-        if vj != 0.0 {
-            for (i, slot) in out.iter_mut().enumerate() {
-                *slot += a[(i, j)] * vj;
-            }
-        }
-    }
-    out
-}
-
-/// Dense transposed matrix-vector product $A^\top v$.
-pub(crate) fn mat_t_vec_mul(a: MatRef<'_, f64>, v: &[f64]) -> Vec<f64> {
-    let m = a.nrows();
-    let n = a.ncols();
-    let mut out = vec![0.0_f64; n];
-    for (j, slot) in out.iter_mut().enumerate() {
-        let mut acc = 0.0_f64;
-        for (i, &vi) in v.iter().enumerate().take(m) {
-            acc += a[(i, j)] * vi;
-        }
-        *slot = acc;
-    }
-    out
-}
-
 /// Symmetric quadratic triple product $A P A^\top$, explicitly symmetrized.
-pub(crate) fn quad_aba_t(a: MatRef<'_, f64>, p: MatRef<'_, f64>) -> Mat<f64> {
-    let ap = mat_mul(a, p);
-    let mut out = mat_mul_t(ap.as_ref(), a);
+pub(crate) fn quad_aba_t(a: MatRef<'_, f64>, p: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+    let ap = mat_mul(a, p)?;
+    let mut out = mat_mul_t(ap.as_ref(), a)?;
     symmetrize(&mut out);
-    out
+    Ok(out)
 }
 
 /// Invert a symmetric matrix using Cholesky when SPD, falling back to LU or SVD pseudoinverse.

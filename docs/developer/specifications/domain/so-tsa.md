@@ -43,6 +43,22 @@
 | `garch` | `GarchModel::{fit, fit_with_exog}`, `DccGarch::fit`, `realized_variance`, `bipower_variation`, `bns_jump_test`, `realized_kernel` | `GarchFit`, `GarchForecast`, `DccGarchFit`, `BnsJumpTestResult` |
 | `bootstrap_ts` | `circular_block_bootstrap`, `moving_block_bootstrap`, `stationary_bootstrap`, `bootstrap_ts_with_plan`, `bootstrap_sharpe_with_plan`, `bootstrap_acf_with_plan`, `spa_test`, `model_confidence_set` | `BootstrapEstimate`, `SpaResult`, `McsResult`, `SpaConfig`, `McsConfig` |
 
+`SvarFit::irf(steps)` returns `SoResult<Vec<Mat<f64>>>`, including the
+impact matrix at horizon zero. Both `irf` and `fevd` check the dimensions
+of the impact and lag matrices used at the requested horizons and propagate
+failed products.
+
+For each response, variance decomposition accumulates squared impulse
+responses in units of the largest absolute response seen through the
+current horizon. A larger scale rescales earlier contributions before
+adding the new ones. This keeps shares unchanged when the units of a
+response would make its raw squares overflow or underflow.
+
+Kalman forecasts use the last available value of each time-varying
+parameter when the supplied series ends. A forecast of $h$ steps uses
+$h$ observation frames and $h-1$ transitions, starting from the filter's
+next state. Each frame used must have finite values and compatible shapes.
+
 ### Error Taxonomy (`so_core::SoError`)
 
 - `SoError::NonFiniteInput` — Any `±Inf` (or `NaN` outside state-space missing-observation APIs) in input series, exogenous matrices, or hyperparameters.

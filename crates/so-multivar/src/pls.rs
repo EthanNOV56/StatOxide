@@ -4,11 +4,9 @@
 
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, validate_positive};
-use so_linalg::{Mat, MatRef, SvdSolver, validate_finite_mat};
+use so_linalg::{Mat, MatRef, SvdSolver, mat_mul, mat_mul_t, validate_finite_mat};
 
-use crate::utils::{
-    column_means_and_stds, mat_mul, mat_mul_t, mat_t_mul, serde_mat, validate_data_mat,
-};
+use crate::utils::{column_means_and_stds, serde_mat, validate_data_mat};
 
 /// Fitted Partial Least Squares (PLS2 / PLS1) regression model computed via NIPALS.
 ///
@@ -323,16 +321,16 @@ impl PlsRegression {
         }
 
         // Rotations: R_x = W (P^T W)^+, R_y = C (Q^T C)^+ (matching sklearn `pinv2`).
-        let ptw = mat_t_mul(x_loadings.as_ref(), x_weights.as_ref());
+        let ptw = mat_mul(x_loadings.as_ref().transpose(), x_weights.as_ref())?;
         let ptw_pinv = SvdSolver::factor_thin(ptw.as_ref())?.pinv(None)?;
-        let x_rotations = mat_mul(x_weights.as_ref(), ptw_pinv.as_ref());
+        let x_rotations = mat_mul(x_weights.as_ref(), ptw_pinv.as_ref())?;
 
-        let qtc = mat_t_mul(y_loadings.as_ref(), y_weights.as_ref());
+        let qtc = mat_mul(y_loadings.as_ref().transpose(), y_weights.as_ref())?;
         let qtc_pinv = SvdSolver::factor_thin(qtc.as_ref())?.pinv(None)?;
-        let y_rotations = mat_mul(y_weights.as_ref(), qtc_pinv.as_ref());
+        let y_rotations = mat_mul(y_weights.as_ref(), qtc_pinv.as_ref())?;
 
         // Standardized coefficients B_scaled = R_x Q^T (p x q) and original-scale B, intercept.
-        let coef_scaled = mat_mul_t(x_rotations.as_ref(), y_loadings.as_ref());
+        let coef_scaled = mat_mul_t(x_rotations.as_ref(), y_loadings.as_ref())?;
         let coef = Mat::from_fn(p, q, |i, j| coef_scaled[(i, j)] * (y_std[j] / x_std[i]));
         let mut intercept = vec![0.0_f64; q];
         for (m, int_slot) in intercept.iter_mut().enumerate() {
@@ -387,7 +385,7 @@ impl PlsRegression {
         let x_scaled = Mat::from_fn(x_new.nrows(), self.n_features_x, |i, j| {
             (x_new[(i, j)] - self.x_mean[j]) / self.x_std[j]
         });
-        Ok(mat_mul(x_scaled.as_ref(), self.x_rotations.as_ref()))
+        mat_mul(x_scaled.as_ref(), self.x_rotations.as_ref())
     }
 
     /// Project new response observations $Y_{\text{new}} \in \mathbb{R}^{m \times q}$ onto the
@@ -409,7 +407,7 @@ impl PlsRegression {
         let y_scaled = Mat::from_fn(y_new.nrows(), self.n_features_y, |i, j| {
             (y_new[(i, j)] - self.y_mean[j]) / self.y_std[j]
         });
-        Ok(mat_mul(y_scaled.as_ref(), self.y_rotations.as_ref()))
+        mat_mul(y_scaled.as_ref(), self.y_rotations.as_ref())
     }
 
     /// Predict responses $\hat{Y}_{\text{new}} \in \mathbb{R}^{m \times q}$ for new predictor
@@ -431,7 +429,7 @@ impl PlsRegression {
         let x_scaled = Mat::from_fn(x_new.nrows(), self.n_features_x, |i, j| {
             (x_new[(i, j)] - self.x_mean[j]) / self.x_std[j]
         });
-        let y_hat_scaled = mat_mul(x_scaled.as_ref(), self.coef_scaled.as_ref());
+        let y_hat_scaled = mat_mul(x_scaled.as_ref(), self.coef_scaled.as_ref())?;
         Ok(Mat::from_fn(x_new.nrows(), self.n_features_y, |i, j| {
             y_hat_scaled[(i, j)] * self.y_std[j] + self.y_mean[j]
         }))

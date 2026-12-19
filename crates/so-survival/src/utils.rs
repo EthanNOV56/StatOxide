@@ -9,7 +9,7 @@ use so_core::{
 use so_dist::{ChiSquared, ContinuousDist};
 use so_linalg::{
     CholeskySolver, ColPivQrSolver, Mat, MatRef, SymEigSolver, col_ref_from_slice,
-    mat_from_row_major, mat_to_row_major, validate_finite_mat,
+    mat_from_row_major, mat_to_row_major, mat_vec_mul, validate_finite_mat,
 };
 use so_special::{NeumaierSum, log_norm_sf, norm_ppf, norm_sf};
 
@@ -237,40 +237,6 @@ pub(crate) fn symmetrize(m: &mut Mat<f64>) {
             m[(j, i)] = avg;
         }
     }
-}
-
-/// Dense matrix-matrix product $A B$.
-pub(crate) fn mat_mul(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
-    let m = a.nrows();
-    let k = a.ncols();
-    let n = b.ncols();
-    let mut out = Mat::<f64>::zeros(m, n);
-    for j in 0..n {
-        for l in 0..k {
-            let b_lj = b[(l, j)];
-            if b_lj != 0.0 {
-                for i in 0..m {
-                    out[(i, j)] += a[(i, l)] * b_lj;
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Dense matrix-vector product $A v$.
-pub(crate) fn mat_vec_mul(a: MatRef<'_, f64>, v: &[f64]) -> Vec<f64> {
-    let m = a.nrows();
-    let n = a.ncols();
-    let mut out = vec![0.0_f64; m];
-    for (j, &vj) in v.iter().enumerate().take(n) {
-        if vj != 0.0 {
-            for (i, slot) in out.iter_mut().enumerate().take(m) {
-                *slot += a[(i, j)] * vj;
-            }
-        }
-    }
-    out
 }
 
 /// Symmetric quadratic form $v^\top M v$.
@@ -837,7 +803,7 @@ pub(crate) fn solve_damped_spd(info: MatRef<'_, f64>, rhs: &[f64]) -> SoResult<V
 
     // Spectral fallback ensuring strict ascent along positive-curvature directions.
     let (inv, _) = invert_info_matrix(info)?;
-    Ok(mat_vec_mul(inv.as_ref(), rhs))
+    mat_vec_mul(inv.as_ref(), rhs)
 }
 
 /// Inputs bundled for constructing a formatted [`SummaryTable`].

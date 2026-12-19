@@ -13,13 +13,12 @@ use so_core::{
 };
 use so_infer::hac_kernel_weight;
 use so_linalg::{
-    Mat, MatRef, SymEigSolver, col_ref_from_slice, col_to_vec, gram_xtx, group_sum_rows,
-    validate_finite_mat,
+    Mat, MatRef, SymEigSolver, col_ref_from_slice, col_to_vec, gram_xtx, group_sum_rows, mat_mul,
+    mat_mul_t, mat_vec_mul, validate_finite_mat,
 };
 
 use crate::utils::{
-    factor_equilibrated_qr_mat, mat_mul, mat_mul_t, mat_t_vec_mul, mat_vec_mul, quad_form,
-    serde_mat, std_errors_from_vcov, symmetrize, validate_xy,
+    factor_equilibrated_qr_mat, quad_form, serde_mat, std_errors_from_vcov, symmetrize, validate_xy,
 };
 
 /// Grouping and dependence structure for cluster-robust and Driscoll–Kraay covariance estimation.
@@ -444,11 +443,59 @@ fn multi_way_cluster_meat(
 }
 
 /// Sandwich contraction $B M B^\top$ with explicit symmetrization.
-fn sandwich_contract(bread: MatRef<'_, f64>, meat: MatRef<'_, f64>) -> Mat<f64> {
-    let bm = mat_mul(bread, meat);
-    let mut vcov = mat_mul_t(bm.as_ref(), bread);
+fn sandwich_contract(bread: MatRef<'_, f64>, meat: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+    let bm = mat_mul(bread, meat)?;
+    let mut vcov = mat_mul_t(bm.as_ref(), bread)?;
     symmetrize(&mut vcov);
-    vcov
+    Ok(vcov)
+}
+
+/// Construct HC2/HC3/HC4 scores without requiring a second score matrix for OLS.
+pub(crate) fn leverage_adjusted_scores(
+    n: usize,
+    p: usize,
+    req: &VcovRequest<'_>,
+    score: impl Fn(usize, usize) -> f64,
+) -> SoResult<Mat<f64>> {
+    let hat = req.hat_diag.ok_or_else(|| {
+        SoError::InvalidInput(format!(
+            "{} requires leverage diagonal `hat_diag` in VcovRequest",
+            req.kind
+        ))
+    })?;
+    if hat.len() != n {
+        return Err(SoError::DimensionMismatch {
+            context: "VcovRequest::hat_diag".to_owned(),
+            expected: n,
+            actual: hat.len(),
+        });
+    }
+    validate_finite_slice("hat_diag", hat)?;
+    let p_eff: f64 = hat.iter().sum::<f64>().max(1.0);
+    let nf = n as f64;
+
+    let mut multipliers = Vec::with_capacity(n);
+    for (i, &hi) in hat.iter().enumerate() {
+        let om_h = 1.0 - hi;
+        if om_h <= 1e-12 {
+            return Err(SoError::NumericalInstability(format!(
+                "{}: observation {i} has leverage h_ii = {hi:.6} >= 1; variance adjustment is undefined",
+                req.kind
+            )));
+        }
+        let mult = match req.kind {
+            VcovKind::HC2 => om_h.powf(-0.5),
+            VcovKind::HC3 => 1.0 / om_h,
+            VcovKind::HC4 => {
+                let delta = (nf * hi / p_eff).min(4.0);
+                om_h.powf(-0.5 * delta)
+            }
+            _ => 1.0,
+        };
+        multipliers.push(mult);
+    }
+    // Compute each leverage adjustment once, then stream the score columns.
+    Ok(Mat::from_fn(n, p, |i, j| multipliers[i] * score(i, j)))
 }
 
 /// Generalized sandwich covariance estimator $V = B M B^\top$ shared across OLS, WLS, GLM,
@@ -515,7 +562,7 @@ pub fn compute_sandwich_vcov(
         }
         VcovKind::HC0 => {
             let meat = gram_xtx(scores)?;
-            Ok(sandwich_contract(bread, meat.as_ref()))
+            sandwich_contract(bread, meat.as_ref())
         }
         VcovKind::HC1 => {
             if !req.df_resid.is_finite() || req.df_resid <= 0.0 {
@@ -526,7 +573,7 @@ pub fn compute_sandwich_vcov(
             }
             let factor = (n as f64) / req.df_resid;
             let meat = gram_xtx(scores)?;
-            let mut vcov = sandwich_contract(bread, meat.as_ref());
+            let mut vcov = sandwich_contract(bread, meat.as_ref())?;
             for j in 0..p {
                 for i in 0..p {
                     vcov[(i, j)] *= factor;
@@ -535,51 +582,13 @@ pub fn compute_sandwich_vcov(
             Ok(vcov)
         }
         VcovKind::HC2 | VcovKind::HC3 | VcovKind::HC4 => {
-            let hat = req.hat_diag.ok_or_else(|| {
-                SoError::InvalidInput(format!(
-                    "{} requires leverage diagonal `hat_diag` in VcovRequest",
-                    req.kind
-                ))
-            })?;
-            if hat.len() != n {
-                return Err(SoError::DimensionMismatch {
-                    context: "VcovRequest::hat_diag".to_owned(),
-                    expected: n,
-                    actual: hat.len(),
-                });
-            }
-            validate_finite_slice("hat_diag", hat)?;
-            let p_eff: f64 = hat.iter().sum::<f64>().max(1.0);
-            let nf = n as f64;
-
-            let mut scaled = Mat::<f64>::zeros(n, p);
-            for (i, &hi) in hat.iter().enumerate() {
-                let om_h = 1.0 - hi;
-                if om_h <= 1e-12 {
-                    return Err(SoError::NumericalInstability(format!(
-                        "{}: observation {i} has leverage h_ii = {hi:.6} >= 1; variance adjustment is undefined",
-                        req.kind
-                    )));
-                }
-                let mult = match req.kind {
-                    VcovKind::HC2 => om_h.powf(-0.5),
-                    VcovKind::HC3 => 1.0 / om_h,
-                    VcovKind::HC4 => {
-                        let delta = (nf * hi / p_eff).min(4.0);
-                        om_h.powf(-0.5 * delta)
-                    }
-                    _ => 1.0,
-                };
-                for j in 0..p {
-                    scaled[(i, j)] = mult * scores[(i, j)];
-                }
-            }
+            let scaled = leverage_adjusted_scores(n, p, req, |i, j| scores[(i, j)])?;
             let meat = gram_xtx(scaled.as_ref())?;
-            Ok(sandwich_contract(bread, meat.as_ref()))
+            sandwich_contract(bread, meat.as_ref())
         }
         VcovKind::HAC { kernel, lags } => {
             let meat = compute_hac_meat(scores, kernel, lags)?;
-            Ok(sandwich_contract(bread, meat.as_ref()))
+            sandwich_contract(bread, meat.as_ref())
         }
         VcovKind::Clustered {
             small_sample_correction,
@@ -610,7 +619,7 @@ pub fn compute_sandwich_vcov(
                             }
                         }
                     }
-                    Ok(sandwich_contract(bread, meat.as_ref()))
+                    sandwich_contract(bread, meat.as_ref())
                 }
                 ClusterSpec::MultiWay(ways) => {
                     let meat = multi_way_cluster_meat(
@@ -619,7 +628,7 @@ pub fn compute_sandwich_vcov(
                         req.df_resid,
                         small_sample_correction,
                     )?;
-                    let vcov = sandwich_contract(bread, meat.as_ref());
+                    let vcov = sandwich_contract(bread, meat.as_ref())?;
                     if req.clip_psd && ways.len() >= 2 {
                         let eig = SymEigSolver::factor(vcov.as_ref())?;
                         eig.nearest_psd(0.0)
@@ -668,7 +677,7 @@ pub fn compute_sandwich_vcov(
                 });
             }
             let meat = compute_hac_meat(time_scores.as_ref(), HacKernel::Bartlett, eff_lags)?;
-            Ok(sandwich_contract(bread, meat.as_ref()))
+            sandwich_contract(bread, meat.as_ref())
         }
         VcovKind::Bootstrap { n_boot, seed } => {
             if n_boot < 2 {
@@ -689,7 +698,7 @@ pub fn compute_sandwich_vcov(
                     }
                     mat_vec_mul(bread, &s_sum)
                 })
-                .collect();
+                .collect::<SoResult<_>>()?;
 
             let mut mean = vec![0.0_f64; p];
             for v in &boot_vecs {
@@ -829,8 +838,8 @@ pub fn compute_cr2_vcov(
             .collect();
 
         // H_gg = X_g_eq B_eq X_g_eq^T, I - H_gg symmetric PSD (exact invariant to column scaling).
-        let xgb = mat_mul(xg.as_ref(), bread_eq.as_ref());
-        let h_gg = mat_mul_t(xgb.as_ref(), xg.as_ref());
+        let xgb = mat_mul(xg.as_ref(), bread_eq.as_ref())?;
+        let h_gg = mat_mul_t(xgb.as_ref(), xg.as_ref())?;
         let mut imh = Mat::from_fn(ng, ng, |r, c| {
             let eye = if r == c { 1.0 } else { 0.0 };
             eye - h_gg[(r, c)]
@@ -850,12 +859,12 @@ pub fn compute_cr2_vcov(
                 }
             }
         }
-        let mut a_g = mat_mul_t(scaled_u.as_ref(), u);
+        let mut a_g = mat_mul_t(scaled_u.as_ref(), u)?;
         symmetrize(&mut a_g);
 
         // Adjusted cluster score: s_g_eq = X_g_eq^T A_g e_g.
-        let a_eg = mat_vec_mul(a_g.as_ref(), &eg);
-        let s_g = mat_t_vec_mul(xg.as_ref(), &a_eg);
+        let a_eg = mat_vec_mul(a_g.as_ref(), &eg)?;
+        let s_g = mat_vec_mul(xg.as_ref().transpose(), &a_eg)?;
 
         for j in 0..p {
             let sgj = s_g[j];
@@ -868,11 +877,11 @@ pub fn compute_cr2_vcov(
             }
         }
 
-        let a_xg = mat_mul(a_g.as_ref(), xg.as_ref());
+        let a_xg = mat_mul(a_g.as_ref(), xg.as_ref())?;
         cluster_a_x.push((a_xg, xg));
     }
 
-    let vcov_eq = sandwich_contract(bread_eq.as_ref(), meat_eq.as_ref());
+    let vcov_eq = sandwich_contract(bread_eq.as_ref(), meat_eq.as_ref())?;
     let mut vcov = Mat::from_fn(p, p, |i, j| {
         if is_zero[i] || is_zero[j] {
             0.0
@@ -891,7 +900,7 @@ pub fn compute_cr2_vcov(
         for (i, slot) in b_ej.iter_mut().enumerate() {
             *slot = bread_eq[(i, j)];
         }
-        let df_j = satterthwaite_df_for_b_contrast(&cluster_a_x, bread_eq.as_ref(), &b_ej);
+        let df_j = satterthwaite_df_for_b_contrast(&cluster_a_x, bread_eq.as_ref(), &b_ej)?;
         satterthwaite_df.push(df_j);
     }
 
@@ -910,17 +919,17 @@ fn satterthwaite_df_for_b_contrast(
     cluster_a_x: &[(Mat<f64>, Mat<f64>)],
     bread: MatRef<'_, f64>,
     b_c: &[f64],
-) -> f64 {
+) -> SoResult<f64> {
     let g_count = cluster_a_x.len();
     let mut q_norm2 = Vec::with_capacity(g_count);
     let mut r_vecs = Vec::with_capacity(g_count);
     let mut br_vecs = Vec::with_capacity(g_count);
 
     for (a_xg, xg) in cluster_a_x {
-        let qg = mat_vec_mul(a_xg.as_ref(), b_c);
+        let qg = mat_vec_mul(a_xg.as_ref(), b_c)?;
         let n2: f64 = qg.iter().map(|&v| v * v).sum();
-        let rg = mat_t_vec_mul(xg.as_ref(), &qg);
-        let brg = mat_vec_mul(bread, &rg);
+        let rg = mat_vec_mul(xg.as_ref().transpose(), &qg)?;
+        let brg = mat_vec_mul(bread, &rg)?;
         q_norm2.push(n2);
         r_vecs.push(rg);
         br_vecs.push(brg);
@@ -949,11 +958,11 @@ fn satterthwaite_df_for_b_contrast(
         }
     }
 
-    if tr_p2 > 0.0 && tr_p.is_finite() && tr_p2.is_finite() {
+    Ok(if tr_p2 > 0.0 && tr_p.is_finite() && tr_p2.is_finite() {
         (tr_p * tr_p) / tr_p2
     } else {
         (g_count.saturating_sub(1)) as f64
-    }
+    })
 }
 
 /// Multiplier weight distribution for wild cluster bootstrap.
@@ -1125,7 +1134,7 @@ pub fn wild_cluster_bootstrap(
     let beta_eq = col_to_vec(qr.solve_ls(col_ref_from_slice(y))?.as_ref());
     let bread_eq = qr.xtx_pinv()?;
 
-    let u_unit = mat_vec_mul(bread_eq.as_ref(), &c_unit);
+    let u_unit = mat_vec_mul(bread_eq.as_ref(), &c_unit)?;
     let c_b_c_unit: f64 = c_unit
         .iter()
         .zip(u_unit.iter())
@@ -1140,8 +1149,8 @@ pub fn wild_cluster_bootstrap(
     }
     if rank < p {
         // Verify estimability in equilibrated coordinates: ||(I - X_eq^+ X_eq) c_unit|| <= 1e-10 ||c_unit||.
-        let x_u = mat_vec_mul(x_eq.as_ref(), &u_unit);
-        let proj_c = mat_t_vec_mul(x_eq.as_ref(), &x_u);
+        let x_u = mat_vec_mul(x_eq.as_ref(), &u_unit)?;
+        let proj_c = mat_vec_mul(x_eq.as_ref().transpose(), &x_u)?;
         let orth_norm2: f64 = c_unit
             .iter()
             .zip(proj_c.iter())
@@ -1164,7 +1173,7 @@ pub fn wild_cluster_bootstrap(
     let gap_unit = estimate_unit - null_unit;
 
     // Observed unrestricted cluster-robust t-statistic in equilibrated coordinates.
-    let fitted_u = mat_vec_mul(x_eq.as_ref(), &beta_eq);
+    let fitted_u = mat_vec_mul(x_eq.as_ref(), &beta_eq)?;
     let scores_u = Mat::from_fn(n, p, |i, j| x_eq[(i, j)] * (y[i] - fitted_u[i]));
     let req_cl = VcovRequest::new(
         VcovKind::Clustered {
@@ -1190,7 +1199,7 @@ pub fn wild_cluster_bootstrap(
         .zip(u_unit.iter())
         .map(|(&bh, &ui)| bh - scale_r * ui)
         .collect();
-    let fitted_r = mat_vec_mul(x_eq.as_ref(), &beta_tilde_eq);
+    let fitted_r = mat_vec_mul(x_eq.as_ref(), &beta_tilde_eq)?;
     let resid_r: Vec<f64> = y
         .iter()
         .zip(fitted_r.iter())
@@ -1227,10 +1236,10 @@ pub fn wild_cluster_bootstrap(
         let ng = rows.len();
         let xg = Mat::from_fn(ng, p, |r, j| x_eq[(rows[r], j)]);
         let eg: Vec<f64> = rows.iter().map(|&idx| resid_r[idx]).collect();
-        let dg = mat_t_vec_mul(xg.as_ref(), &eg);
+        let dg = mat_vec_mul(xg.as_ref().transpose(), &eg)?;
         let ag: f64 = u_unit.iter().zip(dg.iter()).map(|(&ui, &di)| ui * di).sum();
-        let xgu = mat_vec_mul(xg.as_ref(), &u_unit);
-        let fg = mat_t_vec_mul(xg.as_ref(), &xgu);
+        let xgu = mat_vec_mul(xg.as_ref(), &u_unit)?;
+        let fg = mat_vec_mul(xg.as_ref().transpose(), &xgu)?;
         d_vecs.push(dg);
         a_scalars.push(ag);
         f_vecs.push(fg);
@@ -1252,7 +1261,7 @@ pub fn wild_cluster_bootstrap(
                     *slot += vg * dj;
                 }
             }
-            let delta = mat_vec_mul(bread_eq.as_ref(), &s_star);
+            let delta = mat_vec_mul(bread_eq.as_ref(), &s_star)?;
             let num: f64 = c_unit
                 .iter()
                 .zip(delta.iter())
@@ -1266,13 +1275,13 @@ pub fn wild_cluster_bootstrap(
                 sum_sq += u_sg * u_sg;
             }
             let var_star = ssc * sum_sq;
-            if var_star > var_star_floor && var_star.is_finite() {
+            Ok(if var_star > var_star_floor && var_star.is_finite() {
                 num / var_star.sqrt()
             } else {
                 0.0
-            }
+            })
         })
-        .collect();
+        .collect::<SoResult<_>>()?;
 
     let abs_obs = t_observed.abs();
     let exceed = boot_t_stats

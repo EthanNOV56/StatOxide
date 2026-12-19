@@ -2,7 +2,7 @@
 use crate::{auto_gemm_par, map_error};
 pub use linearspan::l2_norm;
 use linearspan::{ColRef, Mat, MatRef, Par, Workspace, blas};
-use so_core::{SoResult, validate_finite_slice};
+use so_core::{SoError, SoResult, validate_finite_slice};
 
 /// Validate that every entry of matrix `m` is finite (`!is_nan() && !is_infinite()`).
 ///
@@ -90,6 +90,14 @@ pub(crate) fn checked_product(product: Result<Mat<f64>, linearspan::Error>) -> S
 
 /// Compute A B for model and covariance calculations.
 pub fn mat_mul(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+    // Scalar state-space updates avoid GEMM setup while retaining LinearSpan's
+    // checked product and fallible output allocation.
+    if a.nrows() == 1 && a.ncols() == 1 && b.nrows() == 1 && b.ncols() == 1 {
+        let value = dot(&[a[(0, 0)]], &[b[(0, 0)]])?;
+        let mut out = Mat::try_zeros(1, 1).map_err(map_error)?;
+        out[(0, 0)] = value;
+        return Ok(out);
+    }
     checked_product(blas::gemm(
         a,
         b,
@@ -102,27 +110,32 @@ pub fn mat_mul_t(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
     mat_mul(a, b.transpose())
 }
 
-// LinearSpan permits zero coefficients to mask non-finite matrix entries.
-// Statistical products must still reject those entries. Keep the common
-// all-nonzero case on the backend's single validation path.
-fn check_masked_columns(a: MatRef<'_, f64>, v: &[f64]) -> SoResult<()> {
-    if v.len() == a.ncols() && v.contains(&0.0) {
-        validate_finite_mat("a", a)?;
-    }
-    Ok(())
-}
-
 /// Multiply a design matrix by a coefficient vector.
 pub fn mat_vec_mul(a: MatRef<'_, f64>, v: &[f64]) -> SoResult<Vec<f64>> {
-    check_masked_columns(a, v)?;
-    blas::gemv(a, v)
-        .map(linearspan::Col::into_vec)
-        .map_err(map_error)
+    if v.len() != a.ncols() {
+        return Err(SoError::DimensionMismatch {
+            context: "gemv x length".to_owned(),
+            expected: a.ncols(),
+            actual: v.len(),
+        });
+    }
+    // Returning an aligned LinearSpan column as a Vec would copy its storage.
+    let mut out = Vec::new();
+    out.try_reserve_exact(a.nrows()).map_err(|err| {
+        SoError::NumericalInstability(format!("cannot allocate matrix-vector output: {err}"))
+    })?;
+    out.resize(a.nrows(), 0.);
+    mat_vec_mul_into(a, v, &mut out)?;
+    Ok(out)
 }
 
 /// Compute A v in caller-owned storage for optimization loops.
 pub fn mat_vec_mul_into(a: MatRef<'_, f64>, v: &[f64], out: &mut [f64]) -> SoResult<()> {
-    check_masked_columns(a, v)?;
+    // LinearSpan permits zero coefficients to mask non-finite matrix entries.
+    // Statistical products must still reject those entries.
+    if v.len() == a.ncols() && v.contains(&0.0) {
+        validate_finite_mat("a", a)?;
+    }
     blas::gemv_into(0.0, out, 1.0, a, v).map_err(map_error)
 }
 
@@ -172,6 +185,14 @@ pub fn gram_xtwx_with_par(x: MatRef<'_, f64>, w: &[f64], par: Par) -> SoResult<M
     Ok(out)
 }
 
+/// Sum products of three factors exactly, rounding only the final sum.
+///
+/// # Errors
+/// Rejects non-finite factors, overflow and nonzero sums rounding to zero.
+pub fn sum_triple_products(terms: impl IntoIterator<Item = [f64; 3]>) -> SoResult<f64> {
+    linearspan::core::exact::sum_triple_products(terms).map_err(map_error)
+}
+
 /// Compute the Euclidean inner product $\sum_i a_i b_i$.
 ///
 /// # Errors
@@ -210,6 +231,74 @@ mod tests {
     use super::*;
     use linearspan::Col;
     use so_core::SoError;
+
+    #[test]
+    fn exact_triples_cancel_overflowing_terms_before_rounding() {
+        let tiny = f64::from_bits(1);
+        let terms = [[f64::MAX, 2., 1.], [tiny, 0.5, 2.], [-f64::MAX, 1., 2.]];
+        assert_eq!(sum_triple_products(terms).unwrap(), tiny);
+        for term in [[f64::MAX, 2., 1.], [tiny, 0.5, 1.]] {
+            assert!(matches!(
+                sum_triple_products([term]),
+                Err(SoError::NumericalInstability(_))
+            ));
+        }
+        assert!(matches!(
+            sum_triple_products([[0., f64::NAN, 1.]]),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+    }
+
+    #[test]
+    fn transposed_products_preserve_rectangular_layout_and_reject_truncation() {
+        let a = mat_ref_row_major(&[1., 2., 3., 4., 5., 6.], 2, 3).unwrap();
+        let b = mat_ref_col_major(&[1., -1., 2., 0.], 2, 2).unwrap();
+        let left = mat_mul(a.transpose(), b).unwrap();
+        let right = mat_mul_t(b.transpose(), a.transpose()).unwrap();
+        assert_eq!(mat_to_row_major(left.as_ref()), [-3., 2., -3., 4., -3., 6.]);
+        assert_eq!(right.as_ref(), left.as_ref().transpose());
+        let mut out = [f64::NAN; 3];
+        mat_vec_mul_into(a.transpose(), &[1., -1.], &mut out).unwrap();
+        assert_eq!(out, [-3.; 3]);
+        assert_eq!(mat_vec_mul(a.transpose(), &[1., -1.]).unwrap(), out);
+        assert!(matches!(
+            mat_vec_mul(a, &[1., f64::INFINITY, 2.]),
+            Err(SoError::NonFiniteInput { index: 1, .. })
+        ));
+        for v in [&[1.][..], &[1., 2., 3.]] {
+            assert!(matches!(
+                mat_vec_mul(a.transpose(), v),
+                Err(SoError::DimensionMismatch { .. })
+            ));
+        }
+        assert!(matches!(
+            mat_mul_t(a, b),
+            Err(SoError::DimensionMismatch { .. })
+        ));
+        assert!(matches!(
+            mat_vec_mul_into(a, &[1., 2., 3.], &mut out),
+            Err(SoError::DimensionMismatch { .. })
+        ));
+        assert_eq!(out, [-3.; 3]);
+    }
+
+    #[test]
+    fn scalar_gemm_checks_both_operands_and_inner_dimensions() {
+        let a = mat_ref_row_major(&[-2.], 1, 1).unwrap();
+        let zero = mat_ref_row_major(&[0.], 1, 1).unwrap();
+        let bad = mat_ref_row_major(&[f64::NAN], 1, 1).unwrap();
+        assert_eq!(mat_mul_t(a, a).unwrap()[(0, 0)], 4.);
+        for result in [mat_mul(zero, bad), mat_mul(bad, zero)] {
+            assert!(matches!(
+                result,
+                Err(SoError::NonFiniteInput { index: 0, .. })
+            ));
+        }
+        let col = mat_ref_col_major(&[1., 2.], 2, 1).unwrap();
+        for result in [mat_mul(a, col), mat_mul(col.transpose(), a)] {
+            assert!(matches!(result, Err(SoError::DimensionMismatch { .. })));
+        }
+    }
 
     #[test]
     fn overflowing_gemm_terms_must_not_leak_nan_after_cancellation() {

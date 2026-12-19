@@ -11,7 +11,7 @@ use so_core::{
 };
 use so_linalg::{
     CholeskySolver, ColRef, Mat, MatRef, Par, SvdSolver, SymEigSolver, accurate_mean_and_residuals,
-    gram_xtx, two_sum, validate_finite_mat,
+    gram_xtx, mat_mul, mat_mul_t, mat_vec_mul, two_sum, validate_finite_mat,
 };
 use so_optim::{
     CoordinateDescentConfig, ElasticNetPathResult, ElasticNetResult, GramSufficientStats,
@@ -21,8 +21,8 @@ use so_optim::{
 use so_special::{NeumaierSum, expit, softplus};
 
 use crate::utils::{
-    CoefTableInput, build_summary_table, mat_mul, mat_mul_t, mat_vec_mul, normal_inference,
-    resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize, validate_xy,
+    CoefTableInput, build_summary_table, normal_inference, resolve_col_names, serde_mat,
+    std_errors_from_vcov, symmetrize, validate_xy,
 };
 
 // ============================================================================
@@ -76,7 +76,7 @@ impl RidgeFit {
             });
         }
         validate_finite_mat("x_new", x_new)?;
-        let mut pred = mat_vec_mul(x_new, &self.coefficients);
+        let mut pred = mat_vec_mul(x_new, &self.coefficients)?;
         for p in &mut pred {
             *p += self.intercept;
         }
@@ -1230,7 +1230,7 @@ impl PenalizedLogitFit {
             });
         }
         validate_finite_mat("x_new", x_new)?;
-        let eta = mat_vec_mul(x_new, &self.coefficients);
+        let eta = mat_vec_mul(x_new, &self.coefficients)?;
         Ok(eta.into_iter().map(|e| expit(self.intercept + e)).collect())
     }
 }
@@ -1272,8 +1272,9 @@ impl PenalizedLogitModel {
         }
 
         let nf = n as f64;
-        let eval_obj = |b0: f64, beta: &[f64]| -> (f64, f64) {
-            let xb = mat_vec_mul(x, beta);
+        let mut xb = vec![0.0; n];
+        let eval_obj = |b0: f64, beta: &[f64], xb: &mut [f64]| -> SoResult<(f64, f64)> {
+            so_linalg::mat_vec_mul_into(x, beta, xb)?;
             let mut ll = 0.0_f64;
             for (&yi, &xbi) in y.iter().zip(xb.iter()) {
                 let eta = (b0 + xbi).clamp(-35.0, 35.0);
@@ -1285,7 +1286,7 @@ impl PenalizedLogitModel {
                     config.lambda * (config.alpha * bj.abs() + 0.5 * (1.0 - config.alpha) * bj * bj)
                 })
                 .sum();
-            (-ll / nf + pen, ll)
+            Ok((-ll / nf + pen, ll))
         };
 
         let y_bar = (y.iter().sum::<f64>() / nf).clamp(1e-4, 1.0 - 1e-4);
@@ -1295,7 +1296,7 @@ impl PenalizedLogitModel {
             0.0
         };
         let mut beta = vec![0.0_f64; p];
-        let (mut cur_obj, mut cur_ll) = eval_obj(intercept, &beta);
+        let (mut cur_obj, mut cur_ll) = eval_obj(intercept, &beta, &mut xb)?;
 
         let cd_cfg = CoordinateDescentConfig {
             alpha: config.alpha,
@@ -1308,12 +1309,14 @@ impl PenalizedLogitModel {
 
         let mut converged = false;
         let mut iterations = 0usize;
+        let mut w = Vec::with_capacity(n);
+        let mut z = Vec::with_capacity(n);
 
         for iter in 0..config.max_iter {
             iterations = iter + 1;
-            let xb = mat_vec_mul(x, &beta);
-            let mut w = Vec::with_capacity(n);
-            let mut z = Vec::with_capacity(n);
+            // The last accepted evaluation left X beta in the shared buffer.
+            w.clear();
+            z.clear();
             let mut w_sum = 0.0_f64;
             for (&yi, &xbi) in y.iter().zip(xb.iter()) {
                 let eta = (intercept + xbi).clamp(-30.0, 30.0);
@@ -1346,9 +1349,9 @@ impl PenalizedLogitModel {
                 for ((cb, &bo), &db) in cand_beta.iter_mut().zip(beta.iter()).zip(d_beta.iter()) {
                     *cb = bo + step * db;
                 }
-                let (cand_obj, cand_ll) = eval_obj(cand_b0, &cand_beta);
+                let (cand_obj, cand_ll) = eval_obj(cand_b0, &cand_beta, &mut xb)?;
                 if cand_obj <= cur_obj + 1e-12 * cur_obj.abs().max(1.0) {
-                    accepted = Some((cand_b0, cand_beta.clone(), cand_obj, cand_ll));
+                    accepted = Some((cand_b0, cand_beta, cand_obj, cand_ll));
                     break;
                 }
                 step *= 0.5;
@@ -1587,7 +1590,7 @@ impl DebiasedLasso {
             }
         };
 
-        let fit_init = mat_vec_mul(x_std.as_ref(), &beta_init_std);
+        let fit_init = mat_vec_mul(x_std.as_ref(), &beta_init_std)?;
         let resid_init: Vec<f64> = y_c
             .iter()
             .zip(fit_init.iter())
@@ -1720,7 +1723,7 @@ impl DebiasedLasso {
                     }
                 };
 
-                let pred_j = mat_vec_mul(x_minus_j.as_ref(), &gamma_j);
+                let pred_j = mat_vec_mul(x_minus_j.as_ref(), &gamma_j)?;
                 let mut tau2_j = 0.0_f64;
                 for (&yi, &pi) in y_j.iter().zip(pred_j.iter()) {
                     tau2_j += (yi - pi) * yi;
@@ -1759,7 +1762,7 @@ impl DebiasedLasso {
             }
             *slot = acc / nf;
         }
-        let bias_corr = mat_vec_mul(theta_std.as_ref(), &xtr_over_n);
+        let bias_corr = mat_vec_mul(theta_std.as_ref(), &xtr_over_n)?;
         let beta_db_std: Vec<f64> = beta_init_std
             .iter()
             .zip(bias_corr.iter())
@@ -1769,8 +1772,8 @@ impl DebiasedLasso {
         // Covariance in standardized space: (sigma^2 / n) * Theta * Sigma_hat * Theta^T.
         let xtx_std = gram_xtx(x_std.as_ref())?;
         let sigma_hat_std = Mat::from_fn(p, p, |i, j| xtx_std[(i, j)] / nf);
-        let th_sig = mat_mul(theta_std.as_ref(), sigma_hat_std.as_ref());
-        let omega_std = mat_mul_t(th_sig.as_ref(), theta_std.as_ref());
+        let th_sig = mat_mul(theta_std.as_ref(), sigma_hat_std.as_ref())?;
+        let omega_std = mat_mul_t(th_sig.as_ref(), theta_std.as_ref())?;
 
         // Map coefficients, precision matrix, and covariance back to original feature units.
         let lasso_coefficients: Vec<f64> = beta_init_std

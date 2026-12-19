@@ -10,14 +10,12 @@ use so_core::{
 use so_formula::BSplineBasis;
 use so_linalg::{
     CholeskySolver, ColPivQrSolver, Mat, accurate_mean_and_residuals, col_ref_from_slice,
-    col_to_vec, solve_banded_spd,
+    col_to_vec, mat_mul, mat_vec_mul, solve_banded_spd,
 };
 use so_optim::brent_min;
 
 use crate::glm::{GlmFamily, GlmLink};
-use crate::utils::{
-    invert_symmetric_matrix, mat_mul, mat_t_mul, mat_vec_mul, median, norm_pdf, symmetrize,
-};
+use crate::utils::{invert_symmetric_matrix, median, norm_pdf, symmetrize};
 
 // ============================================================================
 // 1. Cleveland (1979) LOWESS (Locally Weighted Scatterplot Smoothing)
@@ -1126,7 +1124,7 @@ fn solve_gam_pirls(prob: &GamPirlsProblem<'_>, lambdas: &[f64]) -> SoResult<Pirl
     let mu0_mean = mu0_vec.iter().sum::<f64>() / nf;
     let mut beta = vec![0.0_f64; p_tot];
     beta[0] = link.link(mu0_mean);
-    let mut eta = mat_vec_mul(design, &beta);
+    let mut eta = mat_vec_mul(design, &beta)?;
 
     let eval_pen_dev = |eta_v: &[f64], b_v: &[f64]| -> f64 {
         let mut dev = 0.0_f64;
@@ -1198,7 +1196,7 @@ fn solve_gam_pirls(prob: &GamPirlsProblem<'_>, lambdas: &[f64]) -> SoResult<Pirl
             Ok(chol) => col_to_vec(chol.solve(col_ref_from_slice(&xtwz))?.as_ref()),
             Err(_) => {
                 let inv = invert_symmetric_matrix(h_mat.as_ref())?;
-                mat_vec_mul(inv.as_ref(), &xtwz)
+                mat_vec_mul(inv.as_ref(), &xtwz)?
             }
         };
 
@@ -1214,7 +1212,7 @@ fn solve_gam_pirls(prob: &GamPirlsProblem<'_>, lambdas: &[f64]) -> SoResult<Pirl
                 .zip(beta_cand.iter())
                 .map(|(&bo, &bc)| bo + step * (bc - bo))
                 .collect();
-            let eta_try = mat_vec_mul(design, &b_try);
+            let eta_try = mat_vec_mul(design, &b_try)?;
             if eta_try.iter().all(|&e| link.is_valid_eta_for(family, e)) {
                 let pd_try = eval_pen_dev(&eta_try, &b_try);
                 if pd_try.is_finite() && pd_try <= cur_pen_dev + 1e-10 * cur_pen_dev.abs().max(1.0)
@@ -1364,10 +1362,10 @@ impl GamModel {
                 *slot = sum / nf;
             }
             let z_s = sum_to_zero_nullspace(&means);
-            let b_proj = mat_mul(mat.as_ref(), z_s.as_ref());
+            let b_proj = mat_mul(mat.as_ref(), z_s.as_ref())?;
             let s_raw = second_diff_penalty(k);
-            let sz = mat_mul(s_raw.as_ref(), z_s.as_ref());
-            let mut s_proj = mat_t_mul(z_s.as_ref(), sz.as_ref());
+            let sz = mat_mul(s_raw.as_ref(), z_s.as_ref())?;
+            let mut s_proj = mat_mul(z_s.as_ref().transpose(), sz.as_ref())?;
             symmetrize(&mut s_proj);
 
             let km1 = z_s.ncols();
@@ -1482,7 +1480,7 @@ impl GamModel {
         let mut smooth_coefs = Vec::with_capacity(s_count);
         for (z_s, &off) in z_bases.iter().zip(offsets.iter()) {
             let km1 = z_s.ncols();
-            let gamma_full = mat_vec_mul(z_s.as_ref(), &sol.beta[off..off + km1]);
+            let gamma_full = mat_vec_mul(z_s.as_ref(), &sol.beta[off..off + km1])?;
             smooth_coefs.push(gamma_full);
         }
 

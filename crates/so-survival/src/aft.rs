@@ -23,7 +23,9 @@ use so_core::{
 };
 use so_dist::{ContinuousDist, Exponential, LogLogistic, LogNormal, Weibull};
 use so_formula::NaturalSplineBasis;
-use so_linalg::{Col, ColPivQrSolver, Mat, MatRef, validate_finite_mat};
+use so_linalg::{
+    Col, ColPivQrSolver, Mat, MatRef, mat_mul, mat_mul_t, mat_vec_mul, validate_finite_mat,
+};
 use so_optim::{
     Bounds, DiffObjective, LbfgsConfig, OptimConfig, ScalarObjective, minimize_bfgs,
     minimize_lbfgs, minimize_lbfgs_b,
@@ -36,8 +38,8 @@ use so_special::{
 use crate::nonparametric::KaplanMeier;
 use crate::utils::{
     HALF_LN_2PI, SummarySpec, build_summary_table, build_wald_inference, check_design_full_rank,
-    equilibrate_design, invert_spd_fisher, log_norm_cdf_deriv, log_norm_sf_deriv, mat_mul,
-    mat_vec_mul, resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize, validate_alpha,
+    equilibrate_design, invert_spd_fisher, log_norm_cdf_deriv, log_norm_sf_deriv,
+    resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize, validate_alpha,
     validate_design_survival, validate_weights_opt,
 };
 
@@ -59,7 +61,7 @@ fn unscale_affine_params_vcov(
     intercept_sign: f64,
     centers: &[f64],
     scales: &[f64],
-) -> (Vec<f64>, Mat<f64>) {
+) -> SoResult<(Vec<f64>, Mat<f64>)> {
     let d = theta_eq.len();
     let p = scales.len();
     let mut jac = Mat::<f64>::identity(d, d);
@@ -70,12 +72,11 @@ fn unscale_affine_params_vcov(
             jac[(idx, beta_offset + j)] = intercept_sign * centers[j] * inv_s;
         }
     }
-    let theta = mat_vec_mul(jac.as_ref(), theta_eq);
-    let tmp = mat_mul(jac.as_ref(), vcov_eq);
-    let jac_t = Mat::from_fn(d, d, |i, j| jac[(j, i)]);
-    let mut vcov = mat_mul(tmp.as_ref(), jac_t.as_ref());
+    let theta = mat_vec_mul(jac.as_ref(), theta_eq)?;
+    let tmp = mat_mul(jac.as_ref(), vcov_eq)?;
+    let mut vcov = mat_mul_t(tmp.as_ref(), jac.as_ref())?;
     symmetrize(&mut vcov);
-    (theta, vcov)
+    Ok((theta, vcov))
 }
 
 /// Parametric Accelerated Failure Time (AFT) distribution family.
@@ -1645,7 +1646,7 @@ impl AftModel {
                 -1.0,
                 &centers,
                 &scales,
-            )
+            )?
         } else {
             (theta_eq, vcov_eq)
         };
@@ -1823,7 +1824,7 @@ impl AftModel {
                 1.0,
                 &centers,
                 &scales,
-            )
+            )?
         } else {
             (theta_eq, vcov_eq)
         };
@@ -2701,7 +2702,7 @@ impl RoystonParmarModel {
                 -1.0,
                 &centers,
                 &scales,
-            )
+            )?
         } else {
             (theta_eq, vcov_eq)
         };
@@ -2895,5 +2896,27 @@ impl RoystonParmarFit {
                 self.converged, self.iterations
             )],
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_slope_cannot_mask_unrepresentable_affine_jacobian() {
+        // All inputs are finite. Taking the reciprocal of the smallest
+        // subnormal scale overflows even if the slope and variance vanish.
+        let vcov = Mat::zeros(2, 2);
+        let result = unscale_affine_params_vcov(
+            &[1.0, -0.0],
+            vcov.as_ref(),
+            &[0],
+            1,
+            -1.0,
+            &[1.0],
+            &[f64::from_bits(1)],
+        );
+        assert!(matches!(result, Err(SoError::NonFiniteInput { .. })));
     }
 }

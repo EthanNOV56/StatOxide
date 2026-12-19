@@ -6,14 +6,15 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{ConfInt, SoError, SoResult, SoRng, SummaryTable};
-use so_linalg::{Mat, MatRef, gram_xtwx, gram_xtx, validate_finite_mat};
+use so_linalg::{
+    Mat, MatRef, gram_xtwx, gram_xtx, mat_mul, mat_mul_t, mat_vec_mul, validate_finite_mat,
+};
 use so_optim::{IpmConfig, solve_quantile_lp};
 use so_special::norm_ppf;
 
 use crate::utils::{
-    CoefTableInput, build_summary_table, invert_symmetric_matrix, mat_mul, mat_mul_t, mat_vec_mul,
-    norm_pdf, normal_inference, quantile_type7, resolve_col_names, serde_mat, std_errors_from_vcov,
-    symmetrize, validate_xy,
+    CoefTableInput, build_summary_table, invert_symmetric_matrix, norm_pdf, normal_inference,
+    quantile_type7, resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize, validate_xy,
 };
 
 /// Standard-error estimation method for [`QuantRegModel`].
@@ -105,7 +106,7 @@ impl QuantRegFit {
             });
         }
         validate_finite_mat("x_new", x_new)?;
-        Ok(mat_vec_mul(x_new, &self.coefficients))
+        mat_vec_mul(x_new, &self.coefficients)
     }
 
     /// Format quantile regression results as a [`SummaryTable`].
@@ -201,8 +202,8 @@ fn powell_kernel_vcov(x: MatRef<'_, f64>, resid: &[f64], tau: f64) -> SoResult<M
     let meat_scale = tau * (1.0 - tau) / (nf * nf);
     let j_scaled = Mat::from_fn(p, p, |i, j| meat_scale * xtx[(i, j)]);
 
-    let tmp = mat_mul(h_inv.as_ref(), j_scaled.as_ref());
-    let mut vcov = mat_mul_t(tmp.as_ref(), h_inv.as_ref());
+    let tmp = mat_mul(h_inv.as_ref(), j_scaled.as_ref())?;
+    let mut vcov = mat_mul_t(tmp.as_ref(), h_inv.as_ref())?;
     symmetrize(&mut vcov);
     Ok(vcov)
 }
@@ -300,7 +301,7 @@ impl QuantRegModel {
         let names = resolve_col_names(p, col_names)?;
         let lp = solve_quantile_lp(x, y, tau, &config.ipm)?;
 
-        let fitted = mat_vec_mul(x, &lp.coef);
+        let fitted = mat_vec_mul(x, &lp.coef)?;
         let residuals: Vec<f64> = y
             .iter()
             .zip(fitted.iter())
