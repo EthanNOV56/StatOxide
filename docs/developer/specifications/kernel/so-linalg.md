@@ -1,21 +1,30 @@
 # Crate Specification: `so-linalg`
 
-**Tier:** `kernel` (Rank 0) &bull; **Wave:** Wave 1 &bull; **Status:** First shipped in `0.4.0`. LinearSpan migration unreleased.
+**Tier:** `kernel` (Rank 0) &bull; **Wave:** Wave 1 &bull; **Status:** First shipped in `0.4.0`; migrated to `LinearSpan 0.1.4` on the development branch.
 
-StatOxide routes linear algebra through `so-linalg`. The released 0.6.0 crates
-use faer. The development tree uses LinearSpan 0.1.1 for matrix storage,
-arithmetic, factorizations, matrix equations, sparse and banded solves.
+StatOxide routes all linear algebra through `so-linalg`. The published `0.6.0`
+crates on crates.io use `faer`; the development branch uses `LinearSpan 0.1.4`
+for matrix storage, arithmetic, factorizations, matrix equations, sparse and
+banded solves.
 The same checked views serve regression and covariance calculations. Spline
 fits use the banded trace to compute effective degrees of freedom without
 forming a dense inverse.
 
 `so-linalg` maps failures to `SoError` and owns statistical validation,
-grouped reductions, HDFE and the process-wide parallelism setting. Code using
-the development version should propagate `SoResult` from products, inverses,
+grouped reductions, HDFE and the process-wide parallelism setting. On the
+development branch, callers propagate `SoResult` from products, inverses,
 SVD rank selection, leverage, PSD reconstruction and sparse-to-dense conversion.
-LinearSpan checks active input entries for GEMM and tensor products. StatOxide
-also scans those results for overflow at a cost proportional to the number
-of output entries. No timing improvement is assumed.
+LinearSpan checks active inputs and output range for GEMM and tensor products.
+StatOxide validates masked GEMV columns as well. For grouped sums the caller
+can reuse one `so_linalg::NeumaierSum` per group. Only groups flagged by
+`finish()` need a second pass with exact accumulation.
+
+`real_eigenvalues` supplies VAR companion roots. `generalized_eigenvalues`
+requires a positive definite second matrix for MANOVA. The IV path retains
+its explicit positive-eigenspace cutoff when the second matrix can be
+singular. `ordered_q_columns` preserves score order and nullspace width
+for PCA and natural splines. `EquilibratedCholesky::factor_strict` checks
+a scale-adjusted eigenvalue ratio before factoring without jitter.
 
 Run `CARGO_BUILD_JOBS=4 RAYON_NUM_THREADS=4 cargo test -p so-linalg` to check
 these contracts. Repeat with `--no-default-features` for sequential dispatch.
@@ -39,7 +48,7 @@ these contracts. Repeat with `--no-default-features` for sequential dispatch.
    - Sherman–Morrison–Woodbury low-rank inverse update $(A + U C V)^{-1}$.
 4. **Sparse CSC & Banded SPD Solvers (`sparse`):**
    - `SparseCsc`: Triplet construction with deterministic duplicate summation, CSC SpMV, Jacobi-preconditioned Conjugate Gradient (`solve_spd_cg`), and exact AMD-ordered sparse Cholesky (`solve_spd_cholesky`).
-   - `solve_banded_spd`: Banded Cholesky in $O(n b^2)$ for positive half-bandwidth $b$. If any $L_{ii}^2 \le A_{ii}/1024$, one compensated residual correction reuses the factor in $O(nb)$ time with two additional vectors. The threshold applies to all positive bandwidths. See [LinearSpan #6](https://github.com/EthanNOV56/LinearSpan/issues/6) for the HP filter reproducer.
+   - `solve_banded_spd`: Banded Cholesky in $O(n b^2)$ for positive half-bandwidth $b$. If any $L_{ii}^2 \le A_{ii}/1024$, up to four compensated residual corrections reuse the factor in $O(nb)$ time per step with two additional workspace vectors. The threshold applies to all positive bandwidths. See [LinearSpan #6](https://github.com/EthanNOV56/LinearSpan/issues/6) for the HP filter reproducer.
 5. **High-Dimensional Fixed-Effects Engine (`hdfe`):**
    - `HdfeSpec`, `HdfeResult`, `HdfeDemeanOutput`: Iterative singleton pruning (Correia 2015), Union–Find connected-component absorbed degrees of freedom, exact $O(n)$ 1-way weighted demeaning, and CG-accelerated symmetric alternating projections for $G \ge 2$ fixed-effect dimensions.
 
@@ -64,7 +73,7 @@ Enforced mechanically by [tools/policy.toml](../../../../tools/policy.toml):
 ### Crate-Root Re-Exports (`so_linalg`)
 
 - LinearSpan vocabulary types & parallelism control: `Mat`, `MatRef`, `MatMut`, `Col`, `ColRef`, `ColMut`, `Par`, `get_global_parallelism`, `set_global_parallelism`.
-- `view`: `mat_ref_col_major`, `mat_ref_row_major`, `col_ref_from_slice`, `mat_from_row_major`, `validate_finite_mat`, `mat_to_row_major`, `col_to_vec`, `mat_mul`, `mat_mul_t`, `mat_vec_mul`, `mat_vec_mul_into`, `gram_xtx`, `gram_xtx_with_par`, `gram_xtwx`, `gram_xtwx_with_par`, `dot`, `l2_norm`, `outer_product`, `trace`, `frobenius_norm`.
+- `view`: `mat_ref_col_major`, `mat_ref_row_major`, `col_ref_from_slice`, `mat_from_row_major`, `validate_finite_mat`, `mat_to_row_major`, `col_to_vec`, `mat_add`, `mat_sub`, `mat_mul`, `mat_mul_into`, `mat_mul_t`, `mat_vec_mul`, `mat_vec_mul_into`, `mat_vec_update`, `gram_xtx`, `gram_xtx_with_par`, `gram_xtwx`, `gram_xtwx_with_par`, `ProductWorkspace`, `dot`, `compensated_dot`, `column_dot`, `frobenius_inner`, `inf_norm`, `l2_norm`, `outer_product`, `trace`, `frobenius_norm`.
 - `decomp`: `ColPivQrSolver`, `SvdSolver`, `CholeskySolver`, `SymEigSolver`, `LuSolver`.
 - `matrix_eq`: `kronecker`, `khatri_rao`, `solve_discrete_lyapunov`, `solve_discrete_sylvester`, `woodbury_update`.
 - `sparse`: `SparseCsc`, `solve_banded_spd`, `banded_spd_trace_ainv_b`.
@@ -114,7 +123,7 @@ Enforced mechanically by [tools/policy.toml](../../../../tools/policy.toml):
 
 ## 4. Surface Exposure Contract
 
-- **Rust Umbrella (`statoxide`):** Re-exported as `statoxide::linalg` behind the `linalg` Cargo feature (included in `kernel` and default `full`), with core matrix types (`Mat`, `MatRef`, `Col`, `ColRef`), parallelism controls (`Par`, `get_global_parallelism`, `set_global_parallelism`), decompositions (`ColPivQrSolver`, `SvdSolver`, `CholeskySolver`, `SymEigSolver`, `LuSolver`), `SparseCsc`, and `HdfeSpec`/`HdfeResult`/`HdfeDemeanOutput` exposed in `statoxide::prelude`.
+- **Rust Umbrella (`statoxide`):** Re-exported as `statoxide::linalg` behind the `linalg` Cargo feature (included in `kernel` and default `full`), with core matrix types (`Mat`, `MatRef`, `MatMut`, `Col`, `ColRef`, `ColMut`, `ProductWorkspace`), parallelism controls (`Par`, `get_global_parallelism`, `set_global_parallelism`), decompositions (`ColPivQrSolver`, `SvdSolver`, `CholeskySolver`, `SymEigSolver`, `LuSolver`, `EquilibratedLu`, `EquilibratedCholesky`), `SparseCsc`, and `HdfeSpec`/`HdfeResult`/`HdfeDemeanOutput` exposed in `statoxide::prelude`.
 - **Python Facade (`so-py`):** Shipped as `statoxide.linalg` (`so.linalg`) exposing zero-copy NumPy-backed dense/sparse/HDFE routines (`col_piv_qr_ls`, `svd`, `cholesky_solve`, `lu_solve`, `sym_eig`, `solve_discrete_lyapunov`, `solve_discrete_sylvester`, `woodbury_update`, `solve_banded_spd`, `sparse_csc_solve_spd_cg`, `sparse_csc_solve_spd_cholesky`, `hdfe_demean`), while also constructing zero-copy `MatRef`/`ColRef` views across all domain estimators with the GIL released.
 
 ---

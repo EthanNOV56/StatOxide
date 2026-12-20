@@ -13,7 +13,7 @@
 1. **Unified Distribution Traits (`traits`):**
    - `ContinuousDist`: `pdf`, `log_pdf`, `cdf`, `sf`, `log_cdf`, `log_sf`, `ppf`, `isf`, `mean`, `variance`, `skewness`, `excess_kurtosis`, `entropy`, `support`, `sample`, `sample_vec`.
    - `DiscreteDist`: `pmf`, `log_pmf`, `cdf`, `sf`, `ppf`, `mean`, `variance`, `entropy`, `support`, `sample`, `sample_vec`.
-   - In the development tree, multivariate sampling returns `SoResult<Vec<f64>>` and covariance returns `SoResult<Option<Mat<f64>>>`. This distinguishes an undefined covariance from a failed solve. Matrix draws from `Wishart`, `InverseWishart` and `LkjCorr` are fallible as well.
+   - On the development branch, multivariate sampling returns `SoResult<Vec<f64>>` and covariance returns `SoResult<Option<Mat<f64>>>`. This distinguishes an undefined covariance from a failed solve. Matrix draws from `Wishart`, `InverseWishart`, `MatrixNormal`, and `LkjCorr` are fallible as well.
    - `MultivariateDist`: `dim`, `log_pdf`, `pdf`, `mean`, `cov`, `entropy`, `sample`.
 2. **Unconstrained Parameter Bijectors (`bijector`):**
    - `Bijector`: `Identity`, `Exp`, `LowerBound(f64)`, `UpperBound(f64)`, `Interval { low, high }`, `Simplex` (Stan stick-breaking centered at uniform simplex), `Ordered`, `CholeskyCorr { dim }` (Stan/LKJ tanh-sech unit-row-norm correlation Cholesky factor), `LowerCholeskyPosDiag { dim }`.

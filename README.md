@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <em>MIT OR Apache-2.0 &bull; <code>0.6.0</code> &bull; 20 Crates (137 External Deps, Zero <code>rand</code>) &bull; 15 Python &amp; R Submodules &bull; 527 Rust Tests &bull; 51 Python Surface Tests &bull; 607 Live Oracles (0 xfail) &bull; 1,580 R Tests</em>
+  <em>MIT OR Apache-2.0 &bull; Published <code>0.6.0</code> (Dev: <code>LinearSpan 0.1.4</code> + <code>ArborSum 0.2.0</code>) &bull; 20 Crates (52 External Deps, Zero <code>rand</code>) &bull; 15 Python &amp; R Submodules &bull; 648 Rust Tests &bull; 54 Python Surface Tests &bull; 607 Full-Suite Live Oracles &bull; 1,580 R Tests</em>
 </p>
 
 <p align="center">
@@ -25,16 +25,16 @@
 ---
 
 > [!NOTE]
-> **StatOxide `0.6.0` Release Highlights:**
-> - **20-Crate Pure-Rust Workspace (`137` external deps, `0` `rand` crates):** 8 `kernel` crates (including **`so-infer`**; [ADR-003](docs/developer/decisions/ADR-003-composable-inference.md)), 9 `domain` crates, **`statoxide`** umbrella crate (**840** curated `prelude` symbols), thin `abi3-py311` **`so-py`** Python facade (**553** unique symbols across **15** submodules + `statoxide.bayes_dsl.Model`), and pure-Rust **`so-r2`** R-to-Rust compiler (**26/26** tests incl. 10 mature-R 3-way triangulations + `--infer-adapter`).
+> **StatOxide `0.6.0` Published Highlights &amp; Development Branch Status:**
+> - **20-Crate Pure-Rust Workspace (`52` external deps on dev, down from `137` in `0.6.0`; `0` `rand` crates):** 8 `kernel` crates (including **`so-infer`**; [ADR-003](docs/developer/decisions/ADR-003-composable-inference.md)), 9 `domain` crates, **`statoxide`** umbrella crate (**875** curated `prelude` symbols on dev), thin `abi3-py311` **`so-py`** Python facade (**561** exported public symbols across **15** native submodules + `statoxide.bayes_dsl.Model`), and pure-Rust **`so-r2`** R-to-Rust compiler (**26/26** tests incl. 10 mature-R 3-way triangulations + `--infer-adapter`).
 > - **Cross-Domain Composable Inference &amp; Paired Block/Panel Bootstrap (`so-infer`):** Single- and multi-stage `UpstreamPullback` propagation (`OlsStage`, `LogitStage`, external plugins), cross-domain bridges for DoubleML (`DmlPlr`/`DmlIrm` with cluster folds &amp; ATTE $p$-orthogonality), `PreparedFeOls` (Conley–Taber guard), and `CoxPhModel`/`CoxTimeVarying` (exact Efron &amp; Breslow Lin–Wei `<= 1e-16` vs R), plus `BlockBootstrapPlan` (`TimeBlock` &amp; Gonçalves `PanelTimeBlock`), Künsch BoB-ACF, streaming $O(T)$ SPA/MCS, joint `PosteriorEstimate`, and `EvidenceReport` (`schema_version = 1`).
-> - **Numerical Hardening, Explicit-`Par` Linalg &amp; Hot-Loop Primitives (`V11–V18`):** TOMS 708 / Temme `betainc` &amp; `StudentT` up to $\nu = 10^{200}$; 3-regime `NoncentralF` (`14 s -> 0.0 ms`); 31 legacy boundary fixes across 12 crates; safe direct `faer::linalg` `_with_par` (`SvdSolver(2000×38)` `530.6 ms -> 1.09–1.52 ms`, `~127×` speedup); continuous Ridge SVD truncation + $O(p^2)$ equilibrated Gram ElasticNet/Ridge (`0.1198 ms` 5×20 CV); zero-alloc `quantile_sorted` (`25.88 ns`), `pearson_corr` (`0.864 µs`), `hac_mean_test` (`1.438 µs`); dual-Gram `ledoit_wolf_cov_low_rank` (`12.27 ms`, ~6.5 MB peak), `ledoit_wolf_cov_pairwise_nan`, `ewma_cov`, and `hannan_rissanen_arma` (`36.58 µs`).
-> - **Companion Native R Surface ([`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide)):** Full 3-way parity across **15/15** locked domains (**135** exports, **168** `so$` domain bindings, **49** user S3 methods, **1,580** `testthat` tests, `R CMD check` `0/0/0`; R-universe channel at [`https://ethannov56.r-universe.dev`](https://ethannov56.r-universe.dev)).
+> - **Numerical Hardening, Explicit-`Par` Linalg &amp; Hot-Loop Primitives (`V11–V18`):** TOMS 708 / Temme `betainc` &amp; `StudentT` up to $\nu = 10^{200}$; 3-regime `NoncentralF` (`14 s -> 0.0 ms`); 31 legacy boundary fixes across 12 crates; explicit-`Par` dense factorizations with outer-Rayon guard (historical `0.6.0` `faer` benchmark: `SvdSolver(2000×38)` `530.6 ms -> 1.09–1.52 ms`, `~127×` speedup); continuous Ridge SVD truncation + $O(p^2)$ equilibrated Gram ElasticNet/Ridge (`0.1198 ms` 5×20 CV); zero-alloc `quantile_sorted` (`25.88 ns`), `pearson_corr` (`0.864 µs`), `hac_mean_test` (`1.438 µs`); dual-Gram `ledoit_wolf_cov_low_rank` (`12.27 ms`, ~6.5 MB peak), `ledoit_wolf_cov_pairwise_nan`, `ewma_cov`, and `hannan_rissanen_arma` (`36.58 µs`).
+> - **Companion Native R Surface ([`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide)):** Full 3-way parity across **15/15** locked domains (**135** exports, **168** `so$` domain bindings, **49** user S3 methods, **1,580** `testthat` tests, `R CMD check` `0/0/0`; `0.5.0` on R-universe at [`https://ethannov56.r-universe.dev`](https://ethannov56.r-universe.dev)).
 > - **Documentation Site:** [`https://statoxide.ethannov56.dev`](https://statoxide.ethannov56.dev).
 
 ---
 
-**Development since 0.6.0** — The workspace now uses [LinearSpan](https://github.com/EthanNOV56/LinearSpan) 0.1.1 for linear algebra and ArborSum 0.1.2 for histogram boosting. The [Rust migration guide](docs/user-guide/README.md#linearspan-migration) covers the API changes. Release numbers and historical timings above refer to 0.6.0.
+**Development since `0.6.0`** — The development branch now uses [LinearSpan](https://github.com/EthanNOV56/LinearSpan) `0.1.4` for dense/sparse/banded linear algebra (isolated to `so-linalg`) and [ArborSum](https://github.com/EthanNOV56/ArborSum) `0.2.0` (`arborsum-core`, `arborsum-forest`, `arborsum-gbdt`, isolated to `so-learners`) across CART, Honest RF, GRF, and native `f64` HistGBDT, reducing external Cargo dependencies from `137` to **52**. See [ADR-004](docs/developer/decisions/ADR-004-linearspan.md), [CHANGELOG.md](CHANGELOG.md), and the [Rust migration guide](docs/user-guide/README.md#linearspan-migration). Published crates.io and PyPI artifacts remain at `0.6.0`.
 
 ## Why StatOxide?
 
@@ -54,9 +54,9 @@ Statistical computing is often split across slow scripting loops, fragile C/Fort
    - **Linear Algebra (`so-linalg`):** LinearSpan provides dense, sparse and banded solvers with borrowed matrix views and no system BLAS/LAPACK requirement.
    - **Special Functions (`so-special`) &amp; Bit-Frozen RNG (`so-core`):** Audited pure-Rust `libm`-isolated special functions (zero `statrs`) and self-owned RFC-8439 ChaCha8 `SoRng` (zero `rand` ecosystem crates).
    - **Standalone Pure-Rust AD (`so-autodiff`) &amp; Optimizers (`so-optim`):** Hand-derived analytic solvers (L-BFGS-B, Trust-Region Newton-CG, QR-IRLS, Strong-Rules ElasticNet CD, Mehrotra IPM LP/QP) paired with standalone [`so-autodiff`](crates/so-autodiff/README.md) (`Dual`, `HyperDual`, zero-alloc static reverse `CompiledGraph`, reverse Cholesky pullback, exact Forward-over-Reverse HVP).
-   - **Pure-Rust Nuisance Learners (`so-learners`):** Honest Random Forests, Generalized Random Forests (Causal / Quantile / IV), and ArborSum histogram GBDT with zero C/C++ ML FFI.
+   - **Pure-Rust Nuisance Learners (`so-learners`):** CART, Honest Random Forests, Generalized Random Forests (Causal / Quantile / IV), and native `f64` Histogram GBDT backed by `ArborSum 0.2.0` (`arborsum-core`, `arborsum-forest`, `arborsum-gbdt`) with zero C/C++ ML FFI.
 4. **Reproducible Verification Corpus &amp; Live Ecosystem Oracles**
-   - **527 Rust tests**, **51 Python surface/Arrow/stub tests**, **607 live Python/R ecosystem oracles** (`0` failed, `0` xfailed, `0` skipped), and **1,580 R `testthat` tests**, documented in the **[Public Verification Corpus (V1–V18)](docs/verification/README.md)**.
+   - **648 Rust tests**, **54 Python surface/Arrow/stub tests**, **607 full-suite live Python/R ecosystem oracles** (**222/222** verified passing in the default local oracle environment), and **1,580 R `testthat` tests**, documented in the **[Public Verification Corpus (V1–V18)](docs/verification/README.md)**.
 
 ---
 
@@ -70,7 +70,7 @@ Kernel (kernel)  ──▶  Modeling Domains (domain)  ──▶  Surfaces (surf
                                                       + companion R repo (EthanNOV56/r-statoxide)
 ```
 
-See [Architecture Overview](docs/developer/architecture/overview.md), [ADR-001](docs/developer/decisions/ADR-001-first-principles-statistical-workspace.md), [ADR-002](docs/developer/decisions/ADR-002-r-surface-and-so-r2-compiler.md), and [ADR-003](docs/developer/decisions/ADR-003-composable-inference.md).
+See [Architecture Overview](docs/developer/architecture/overview.md), [ADR-001](docs/developer/decisions/ADR-001-first-principles-statistical-workspace.md), [ADR-002](docs/developer/decisions/ADR-002-r-surface-and-so-r2-compiler.md), [ADR-003](docs/developer/decisions/ADR-003-composable-inference.md), and [ADR-004](docs/developer/decisions/ADR-004-linearspan.md).
 
 ---
 
@@ -107,8 +107,8 @@ See [Architecture Overview](docs/developer/architecture/overview.md), [ADR-001](
 
 | Crate / Surface | Scope | Wave / Track | Status |
 | :--- | :--- | :---: | :--- |
-| [`statoxide`](crates/statoxide/README.md) | Pure-Rust umbrella crate with granular Cargo features (`full`, `kernel`, `domain`, and per-crate flags) exposing all 17 kernel &amp; domain crates (**840** curated `prelude` symbols) | W1–W5 / P1–P6 | **0.6.0** |
-| [`so-py`](py-statoxide/README.md) (`crates/so-py/`, `py-statoxide/`) | Independent thin PyO3 `abi3-py311` facade exposing **15** native submodules (**553** unique symbols) + `statoxide.bayes_dsl.Model`, borrowed NumPy &amp; Arrow PyCapsule interop, Python `NuisanceLearner` callback bridge, and AST-verified `.pyi` stubs (`py.typed`) | W1–W5 / P1–P6 | **0.6.0** |
+| [`statoxide`](crates/statoxide/README.md) | Pure-Rust umbrella crate with granular Cargo features (`full`, `kernel`, `domain`, and per-crate flags) exposing all 17 kernel &amp; domain crates (**875** curated `prelude` symbols on dev) | W1–W5 / P1–P6 | **0.6.0** |
+| [`so-py`](py-statoxide/README.md) (`crates/so-py/`, `py-statoxide/`) | Independent thin PyO3 `abi3-py311` facade exposing **15** native submodules + `statoxide.bayes_dsl.Model` (**561** exported public symbols on dev), borrowed NumPy &amp; Arrow PyCapsule interop, Python `NuisanceLearner` callback bridge, and AST-verified `.pyi` stubs (`py.typed`) | W1–W5 / P1–P6 | **0.6.0** |
 | [`so-r2`](crates/so-r2/README.md) (`crates/so-r2/`) | Independent `#![forbid(unsafe_code)]`, zero-C-dep (`no_build_rs`) pure-Rust R-to-Rust compiler (`cargo install so-r2`): sandboxed `Rscript` tracing, Typed Statistical IR, automatic `so-autodiff` gradient synthesis (`ReverseGraph` + `ForwardDual`), opt-in `--infer-adapter` / `--infer-obs-param` bridge, panic-free Rust codegen &amp; R-oracle parity tests (**26/26** tests) | ADR-002 / P5A | **0.6.0** |
 | [`r-statoxide`](https://github.com/EthanNOV56/r-statoxide) | Companion native R package (`savvy` + `{nanoarrow}`, zero-copy column-major matrices &amp; explicit `NA` validation, `so-formula` single truth, **135** exports, **168** `so$` domain bindings across **15/15** locked domains, **49** user S3 methods, **1,580** `testthat` tests, `R CMD check` `0/0/0`) | ADR-002 / ADR-003 | **0.5.0** on R-universe |
 
@@ -116,7 +116,7 @@ See [Architecture Overview](docs/developer/architecture/overview.md), [ADR-001](
 
 ## Public Verification Corpus (`docs/verification/`) &amp; Benchmark Highlights
 
-StatOxide maintains an executable, reproducible **[Public Verification Corpus](docs/verification/README.md)** covering cross-ecosystem parity (**527** Rust tests, **51** Python surface tests, **607** live Python/R ecosystem oracles with `0` xfail, **1,580** R `testthat` tests) and eighteen canonical adversarial numerical boundary proofs (**V1–V18**):
+StatOxide maintains an executable, reproducible **[Public Verification Corpus](docs/verification/README.md)** covering cross-ecosystem parity (**648** Rust tests, **54** Python surface tests, **607** full-suite live Python/R ecosystem oracles, **1,580** R `testthat` tests) and eighteen canonical adversarial numerical boundary proofs (**V1–V18**):
 
 - **[Cross-Ecosystem Parity](docs/verification/cross-ecosystem-parity.md):** NIST StRD, SciPy, statsmodels, linearmodels, arch, scikit-learn, LightGBM, DoWhy, DoubleML, EconML, lifelines, PyMC, ArviZ, live R (`stats`, `MASS`, `sandwich`, `lmtest`, `survival`), and 10-estimator `so-r2` 3-way triangulation.
 - **[Composable Inference &amp; Resampling](docs/verification/composable-inference-and-resampling.md):** Multi-stage `OlsStage`/`LogitStage`/external `PoissonStage` pullbacks (`< 1e-12` vs. stacked LU, `< 1e-9` vs. weighted FD refits), cross-domain DML / HDFE Conley–Taber / Cox PH Efron &amp; Breslow Lin–Wei (`<= 1e-16` vs R), MC CR0 coverage, 0-ULP paired `ResamplingPlan` &amp; `BlockBootstrapPlan` (`624 KiB` $\Delta\mathrm{VmHWM}$ vs. `156.4 MiB` materialized = **250.7× lower peak RAM**), asymmetric 2-stage HAC, `DriscollKraay`, joint `PosteriorEstimate`, and `EvidenceReport` (`schema_version = 1`).
@@ -369,10 +369,10 @@ All recipes in [justfile](justfile) default to `CARGO_BUILD_JOBS=4` and `RAYON_N
 - **[Developer Documentation](docs/developer/README.md)**
   - [Architecture Overview](docs/developer/architecture/overview.md) — 3-tier 20-crate DAG + companion `r-statoxide` repo, columnar memory model, numerical &amp; AD architecture
   - [Verification &amp; Oracle Parity Framework](docs/developer/architecture/verification-and-oracles.md) — Authoritative oracles, 3-way `so-r2` R triangulation, tolerances, benchmarks, and policy gates
-  - [ADR Index](docs/developer/decisions/README.md) &bull; [ADR-001](docs/developer/decisions/ADR-001-first-principles-statistical-workspace.md) &bull; [ADR-002](docs/developer/decisions/ADR-002-r-surface-and-so-r2-compiler.md) &bull; [ADR-003](docs/developer/decisions/ADR-003-composable-inference.md) — Clean-slate workspace architecture, native R surface (`r-statoxide`), `so-r2` compiler, and composable inference (`so-infer`)
+  - [ADR Index](docs/developer/decisions/README.md) &bull; [ADR-001](docs/developer/decisions/ADR-001-first-principles-statistical-workspace.md) &bull; [ADR-002](docs/developer/decisions/ADR-002-r-surface-and-so-r2-compiler.md) &bull; [ADR-003](docs/developer/decisions/ADR-003-composable-inference.md) &bull; [ADR-004](docs/developer/decisions/ADR-004-linearspan.md) — Clean-slate workspace architecture, native R surface (`r-statoxide`), `so-r2` compiler, composable inference (`so-infer`), and `LinearSpan` / `ArborSum` backend delegation
   - [Crate Specifications](docs/developer/specifications/README.md) — Caller-first API contracts for all kernel &amp; domain crates (including [so-infer](docs/developer/specifications/kernel/so-infer.md)) plus [so-r2](docs/developer/specifications/surface/so-r2.md) and [r-statoxide](docs/developer/specifications/surface/r-statoxide.md) surface specs
   - [Algorithm Design Notes](docs/developer/algorithms/README.md) — Mathematical derivations &amp; numerical stability analyses across all kernel and domain topic notes
-- **[Changelog](CHANGELOG.md)** — Release notes through `0.6.0`
+- **[Changelog](CHANGELOG.md)** — Release notes through `0.6.0` and `[Unreleased]` development changes
 - **[Engineering Guidelines](AGENTS.md)** — Repository red lines, lint ratchet, and verification commands
 
 ---

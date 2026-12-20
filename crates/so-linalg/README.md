@@ -5,7 +5,7 @@
 
 Authoritative pure-Rust dense, sparse, banded, matrix-equation, and high-dimensional fixed-effects (HDFE) linear algebra kernel for [StatOxide](https://github.com/EthanNOV56/StatOxide), isolating LinearSpan behind a single workspace boundary.
 
-The LinearSpan backend is in development. The published 0.6.0 release uses faer.
+The development branch uses [LinearSpan](https://github.com/EthanNOV56/LinearSpan) `0.1.4`, providing equilibrated QR, LU, and Cholesky solvers, real and generalized symmetric spectra, checked dense/triangular/packed operations, matrix-free SPD conjugate gradient, and exact-replay grouped reductions behind one dependency boundary. The published `0.6.0` release on crates.io uses `faer`.
 
 ## Capabilities
 

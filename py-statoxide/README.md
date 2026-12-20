@@ -19,7 +19,7 @@
 - **Zero mandatory runtime dependencies** — ships self-contained native `abi3` wheels for Python 3.11–3.14 on Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`), and Windows (`x64`).
 - **Zero-copy data interchange** — borrows NumPy buffers directly and ingests **Polars**, **PyArrow**, and **Pandas** tables through the **Arrow PyCapsule** (`__arrow_c_array__` / `__arrow_c_stream__`) protocol.
 - **GIL-released parallel Rust kernels** — heavy numerical routines release Python's GIL and parallelize deterministically via Rayon with bit-frozen pure-Rust ChaCha8 `SoRng` reproducibility.
-- **Full `.pyi` type stubs (`py.typed`)** across **15** native submodules (**553** unique exported symbols in `0.6.0`, including `statoxide.infer`) plus the Pythonic `statoxide.bayes_dsl` context manager.
+- **Full `.pyi` type stubs (`py.typed`)** across **15** native submodules plus `statoxide.bayes_dsl` (**561** exported public symbols on the development branch, including `statoxide.infer`; `0.6.0` published on PyPI).
 
 ## Installation
 

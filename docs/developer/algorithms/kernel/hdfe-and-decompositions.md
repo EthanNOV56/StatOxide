@@ -2,7 +2,7 @@
 
 **Crates:** `so-linalg` &bull; **Specification:** [so-linalg.md](../../specifications/kernel/so-linalg.md)
 
-LinearSpan supplies the dense, sparse and banded kernels in the development tree. StatOxide selects the solver, translates errors and implements the HDFE projection. The derivations below specify the expected results.
+LinearSpan (`0.1.4`) supplies the dense, sparse and banded kernels on the development branch. StatOxide selects the solver, translates errors and implements the HDFE projection. The derivations below specify the expected results.
 
 1. Rank-revealing column-pivoted QR (`ColPivQrSolver`) and condition-preserving inverse/leverage formulas.
 2. Quadratic Smith doubling for discrete Lyapunov and norm-balanced discrete Sylvester equations.
@@ -66,19 +66,18 @@ every row sums to one. The exact cycle is zero. The unrefined LinearSpan 0.1.1
 solve gives a final cycle of about $-3.23\times10^{-11}$ in this case
 ([LinearSpan #6](https://github.com/EthanNOV56/LinearSpan/issues/6)).
 
-For any positive half-bandwidth, scan the diagonal after solving. If
+For any positive half-bandwidth, scan the diagonal after factorization. If
 $L_{ii}\le\sqrt{A_{ii}}/32$ for any $i$, the corresponding Schur pivot retains
 at most $2^{-10}$ of the original diagonal. This heuristic flags possible loss
 of ten or more bits during elimination. It does not bound the condition number.
 
-For flagged systems, compute $r=b-Ax$ with LinearSpan’s `two_prod` and `two_sum`
-to retain product and addition residuals. Recompute a row with exact product
-accumulation if a product of nonzero operands has magnitude below $10^{-270}$
-or the compensated sum is non-finite. Reuse the original factor to solve
-$LL^\top\delta=r$ once and return $x+\delta$. This adds $O(nb)$ work and
-two length-$n$ buffers. Other systems require only the original solve and an
-$O(n)$ scan. The scan is separate from LinearSpan’s checks of suspected
-non-positive pivots, which can dominate factorization time on short series.
+For flagged systems, LinearSpan computes the compensated residual
+$r=b-Ax$ with exact fallback for extreme exponents. Its `solve_refined_into`
+reuses the factor to solve $LL^\top\delta=r$ and update $x$. It stops at
+zero residual or when the correction is within machine epsilon relative to
+the updated infinity norm. Persistent corrections after four steps return
+a convergence error. Each step costs $O(nb)$ with two reusable length-$n$
+workspace vectors. Unflagged systems use the ordinary solve.
 
 ### 2.4 Multi-Way Weighted HDFE: Singleton Pruning, Absorbed DOF & CG Acceleration
 
@@ -128,7 +127,7 @@ Before HDFE computes a squared norm, it checks the largest input magnitude. This
 | `solve_discrete_sylvester` | $O((m^3 + n^3 + m^2 n + m n^2) \log \frac{1}{\varepsilon})$ | $O(m^2 + n^2 + m n)$ | **Zero** inside doubling loop |
 | `SparseCsc::solve_spd_cg` | $O(k \cdot \text{nnz})$ | $O(n)$ | **Zero** inside CG loop |
 | `SparseCsc::solve_spd_cholesky` | $O(\text{nnz}(L) \cdot \text{front})$ (AMD-ordered) | $O(\text{nnz}(L))$ | Symbolic + numeric once |
-| `solve_banded_spd` | $O(n b^2)$ | $O(n b)$ | Two extra vectors only for refinement |
+| `solve_banded_spd` | $O(n b^2)$ | $O(n b)$ | Two workspace vectors for refinement |
 | `HdfeResult::demean_columns` | $O(n)$ (1-way); $O(k G n)$ (multi-way CG) | $O(n + \max_g K_g)$ | **Zero** inside CG loop |
 
 These are complexity estimates for the main paths. The small Sylvester fallback needs $O((mn)^2)$ space. Dense factorization and product entry points apply the StatOxide thread budget after LinearSpan’s size and outer-worker checks.

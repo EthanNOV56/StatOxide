@@ -1,9 +1,9 @@
 # StatOxide User Guide
 
-Welcome to the **StatOxide (`0.6.0`) User Guide** ([`https://statoxide.ethannov56.dev`](https://statoxide.ethannov56.dev)). StatOxide serves Rust, Python, and R practitioners plus statistical algorithm contributors from a single pure-Rust numerical stack:
+Welcome to the **StatOxide User Guide** (published **`0.6.0`** on crates.io &amp; PyPI; development branch targeting the next release; [`https://statoxide.ethannov56.dev`](https://statoxide.ethannov56.dev)). StatOxide serves Rust, Python, and R practitioners plus statistical algorithm contributors from a single pure-Rust numerical stack:
 
-- **Rust practitioners** consuming the pure-Rust `statoxide` umbrella crate directly (**840** curated `prelude` symbols across all 17 kernel &amp; domain crates, including composable `so-infer`).
-- **Python practitioners** consuming the thin `abi3-py311` facade (`import statoxide as so`; **15** submodules including **`so.infer`** + `statoxide.bayes_dsl.Model`, **553** unique exported symbols) with borrowed dense NumPy buffers, Arrow PyCapsule ingestion (Polars, PyArrow, Pandas), GIL-free multithreaded Rust execution, and optional scikit-learn nuisance estimator callbacks.
+- **Rust practitioners** consuming the pure-Rust `statoxide` umbrella crate directly (**875** curated `prelude` symbols across all 17 kernel &amp; domain crates, including composable `so-infer`).
+- **Python practitioners** consuming the thin `abi3-py311` facade (`import statoxide as so`; **15** native submodules including **`so.infer`** + `statoxide.bayes_dsl.Model`, **561** exported public symbols) with borrowed dense NumPy buffers, Arrow PyCapsule ingestion (Polars, PyArrow, Pandas), GIL-free multithreaded Rust execution, and optional scikit-learn nuisance estimator callbacks.
 - **R practitioners** consuming the companion native R package **[`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide)** (`savvy` + `{nanoarrow}`; **15/15** locked domains including **`so$infer`**, **135** exports, **168** `so$` bindings, **49** user S3 methods, **1,580** `testthat` tests, `R CMD check` `0/0/0`) with zero-copy column-major R matrix borrowing, explicit R `NA` validation, single-truth `so-formula`, base S3/`{broom}` methods, and the locked `so$` namespace.
 - **Statistical contributors** running **`so-r2`** (`cargo install so-r2`) to trace unmodified R reference estimators, synthesize exact `so-autodiff` analytical gradients (`ReverseGraph` + `ForwardDual`), optionally emit `--infer-adapter` wrappers, and generate panic-free StatOxide Rust modules with standalone R-oracle parity tests.
 
@@ -98,8 +98,8 @@ StatOxide deliberately avoids shipping a toy DataFrame.
 
 ### LinearSpan migration
 
-The development version after 0.6.0 uses LinearSpan 0.1.1. Continue importing
-matrix and solver types through `so_linalg` or `statoxide::linalg`. The matrix
+The development branch after `0.6.0` uses [LinearSpan](https://github.com/EthanNOV56/LinearSpan) `0.1.4` for dense, sparse, and banded linear algebra (replacing `faer` from `0.4.0`–`0.6.0`). Continue importing
+matrix and solver types through `so_linalg`, `statoxide::linalg`, or `statoxide::prelude`. The matrix
 types are re-exports, so code that calls their methods directly uses the
 LinearSpan API. The Rust changes below also affect generated code. Regenerate
 Rust with the matching version of `so-r2`.
@@ -110,16 +110,20 @@ Rust with the matching version of `so-r2`.
 | Copy a borrowed matrix | `view.to_owned_mat()` |
 | Get a column vector’s length | `col.len()` |
 | Multiply matrices or form a Gram matrix | `mat_mul(a, b)?`, `mat_mul_t(a, b)?` for $AB^\top$, or `gram_xtx(a)?` |
+| Reuse a product buffer | `let mut ws = ProductWorkspace::default();` then `ws.mul_into(beta, out.as_mut(), alpha, a, b)?` or `ws.weighted_into(&mut out, x, weights)?` |
+| Update a vector in place | `mat_vec_update(beta, &mut out, alpha, a, x)?` computes $\beta\,out + \alpha A x$ |
 | Multiply by a transposed view | `mat_mul(a.transpose(), b)?` or `mat_vec_mul(a.transpose(), x)?` |
 | Compute probabilistic PCA covariance or structural VAR impulse responses | `ppca.covariance()?` or `svar.irf(steps)?` |
 | Compute products or matrix norms | `outer_product(a, b)?`, `kronecker(a, b)?` or `frobenius_norm(a)?` |
 | Solve or inspect a factor | `chol.inverse()?`, `qr.hat_diag()?`, `svd.rank(None)?`, `svd.pinv(None)?` |
 | Reconstruct a PSD matrix | `eig.nearest_psd(floor)?` or `eig.sqrt_psd()?` |
 | Convert CSC to dense | `sparse.to_dense()?` |
+| Sum observations by integer group code | Allocate `let mut scratch = vec![so_linalg::NeumaierSum::new(); out.len()];` once, then call `so_linalg::group_sum_slice_coded_into(values, codes, &mut out, &mut scratch)?` |
+| Solve a scaled regression | `ColPivQrSolver::factor_equilibrated(x)?.solve_ls(y)?` returns coefficients in the original units |
 | Select parallelism | `Par::Seq`, `Par::Auto` or `Par::Threads(n)` with Rayon enabled |
 | Use `MultivariateDist` | `dist.sample(&mut rng)?` and `dist.cov()?`. A successful `None` means the covariance is unavailable. |
 
-The `sample_mat` methods on `Wishart`, `InverseWishart` and `LkjCorr` also
+The `sample_mat` methods on `Wishart`, `InverseWishart`, `MatrixNormal` and `LkjCorr` also
 return `SoResult`. Use `?` to propagate a failed matrix operation.
 
 For example, use a borrowed row-major design to fit a line and check the
@@ -793,7 +797,7 @@ ols <- so_ols(y ~ d + x1 + x2, data = df, vcov = "HC3")
 fe  <- so_feols(y ~ d + x1 | firm + year, data = df, vcov = "Cluster", cluster = "firm")
 summary(ols); coef(fe); confint(fe)
 
-# Zero-copy column-major matrix escape hatch + 14-module `so$` namespace
+# Zero-copy column-major matrix escape hatch + 15-module `so$` namespace
 X <- cbind(x1, x2)
 dml <- so_dml_plr(y, d, X, ml_l = "gbdt", ml_m = "gbdt", n_folds = 5L, seed = 42L)
 pca <- so$multivar$pca(X, n_components = 2L)
@@ -807,7 +811,7 @@ idata <- so_sample_nuts(m, n_chains = 4L, n_warmup = 500L, n_draws = 500L, compu
 summary(idata); so_psis_loo(idata)
 ```
 
-See the [r-statoxide Surface Specification](../developer/specifications/surface/r-statoxide.md) and [`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide) for `{nanoarrow}` stream ingestion, explicit `NA` sentinel mapping (`missing = "omit" | "raise" | "propagate"`), and complete 14-domain documentation.
+See the [r-statoxide Surface Specification](../developer/specifications/surface/r-statoxide.md) and [`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide) for `{nanoarrow}` stream ingestion, explicit `NA` sentinel mapping (`missing = "omit" | "raise" | "propagate"`), and complete 15-domain documentation.
 
 ### 6.2 Translating R Estimators with `so-r2`
 

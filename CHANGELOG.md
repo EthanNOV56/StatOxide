@@ -7,24 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **General Statistical Primitives Across `so-optim`, `so-reg`, `so-multivar`, `so-special`, and `so-stats`:**
+  - **Gram Accumulation, Box-Simplex Projection &amp; Ridge Paths (`so-optim`, `so-reg`):** Added owned `GramAccumulator` and `CenteredGramStats` (`zeros`, `add_row`, `add_assign`, `sub`, `center`, `as_stats`, $O(p^2)$ `mse`), exact bounded simplex projection `project_box_simplex` / `project_box_simplex_in_place` (supporting finite or infinite bounds and arbitrary equality sum), single-EVD multi-$\lambda$ `solve_ridge_gram_path`, `default_ridge_lambdas`, `log_lambda_grid`, `compute_gram_lambda_max`, and active-set `solve_non_negative_gram_ridge_active_set`.
+  - **Shrinkage Covariance Options, Low-Rank Sample Covariance &amp; GPD MoM (`so-multivar`):** Added configurable degrees-of-freedom Ledoit–Wolf estimators (`ledoit_wolf_cov_with_ddof`, `ledoit_wolf_cov_low_rank_with_ddof`), explicit low-overlap handling via `ledoit_wolf_cov_pairwise_nan_with_options` and `LowOverlapPolicy`, $O(T^2 N)$ `sample_cov_low_rank` avoiding $N \times N$ allocation, and closed-form Hosking–Wallis Method-of-Moments estimation (`EvtMethod::Mom`) on `GpdFit`.
+  - **Scalar Special Functions &amp; Lightweight Slice/Streaming Statistics (`so-special`, `so-stats`):** Added scalar `norm_pdf` and `student_t_cdf` alongside `covariance`, `mean_abs_dev`, `ols_1d`, `wls_1d`, `rank_data_into`, `winsorize_bounds`, `zscore`, `weighted_zscore`, `rank_gauss`, `WelfordAccumulator`, and `statistical_power`.
+- **Ergonomic `statoxide::prelude` &amp; Surface Parity:** Added `MatMut`, `ColMut`, `ProductWorkspace`, `EquilibratedLu`, and `EquilibratedCholesky` to `statoxide::prelude` (**875** curated Rust prelude symbols; **561** exported public Python symbols across 15 native submodules + `statoxide.bayes_dsl`; **648** Rust tests, **54** Python surface tests).
+
 ### Changed
 
-- Replaced faer with LinearSpan 0.1.1 in `so-linalg`. Dense, sparse and banded solvers now share the same backend. The workspace policy restricts direct LinearSpan dependencies to `so-linalg`.
-- Regression, panel, time series, multivariate, survival and causal models now use the checked dense products in `so-linalg`. In Rust, propagate errors from `ProbabilisticPca::covariance` and `SvarFit::irf` with `?`. The Python return types are unchanged.
-- **Breaking Rust API change.** Import matrix and vector types through `so_linalg`. Use checked matrix products and handle `SoResult` from Gram matrices, inverses, leverage, SVD rank and pseudoinverse, PSD projections, and multivariate sampling and covariance. See the [migration guide](docs/user-guide/README.md#linearspan-migration).
-- Updated histogram boosting to `arborsum-core` and `arborsum-gbdt` 0.1.2.
+- **Breaking Rust API Change — `LinearSpan 0.1.4` Workspace Migration (`so-linalg` &amp; all 20 crates):** Replaced `faer` with [`linearspan`](https://crates.io/crates/linearspan) `0.1.4` behind the single `so-linalg` policy boundary, reducing workspace external Cargo dependencies from **137** to **52**. Import matrix and vector types through `so_linalg` (or `statoxide::prelude`), use checked matrix products (`mat_mul`, `mat_mul_t`, `ProductWorkspace`), and propagate `SoResult` from Gram matrices, inverses, leverage, SVD rank and pseudoinverse, PSD projections, sparse-to-dense conversion, `ProbabilisticPca::covariance`, `SvarFit::irf`, and multivariate sampling/covariance (`matrix_normal.sample_mat(&mut rng)?`, `MultivariateDist::{sample, cov}`). Pass a mutable slice of `so_linalg::NeumaierSum` to `group_sum_slice_coded_into`. See [ADR-004](docs/developer/decisions/ADR-004-linearspan.md) and the [LinearSpan migration guide](docs/user-guide/README.md#linearspan-migration). Python return types and sampling signatures remain unchanged.
+- **Breaking Rust API Change — `ArborSum 0.2.0` Delegation (`so-learners`):** Migrated CART decision trees, Breiman &amp; Honest Random Forests, Generalized Random Forests (GRF), and native `f64` Histogram GBDT to [`arborsum-core`](https://crates.io/crates/arborsum-core), [`arborsum-forest`](https://crates.io/crates/arborsum-forest), and [`arborsum-gbdt`](https://crates.io/crates/arborsum-gbdt) `0.2.0` (isolated exclusively to `so-learners` in `tools/policy.toml`), keeping statistical/causal estimating equations, BLB half-sample variance, and `so-causal::PolicyTree` local.
+- **Checked Shared Linear Algebra &amp; Thin-Facade Cleanup (`so-linalg`, domain crates, `so-py`):** Consolidated dense, sparse, banded, packed-lower, triangular, compensated dot/Frobenius, Toeplitz, and matrix-free SPD CG kernels across kernel and domain crates; reused `ProductWorkspace` buffers in LP, quantile LP, QP, L-BFGS-B free-variable solves, and bounded-panel mixed-model residual accumulation; moved residual standardization, ElasticNet unscaling/prediction, and linear sandwich covariance helpers (`standardize_columns`, `unscale_elastic_net`, `compute_linear_sandwich_vcov`, `ElasticNetModel::predict`) out of `so-py` into `so-reg` to enforce zero statistical math in language facades.
 
 ### Fixed
 
-- Fall back to equilibrated QR when an intermediate OLS normal equation overflows. Preserve clustered standard errors under power-of-two response scaling on the QR path.
-- Check probabilistic PCA loading shapes and form symmetric covariances without adding two large copies of each off-diagonal entry. Validate structural VAR lag and impact matrices before computing impulse responses.
-- Validate time-varying Kalman parameters at the forecast horizons that use them. Preserve large finite state covariances during symmetrization and scale structural variance contributions before squaring.
-- Reject non-finite tensor products and overflowing dense products. Reject invalid covariates even when multiplied by zero.
-- Restart L-BFGS-B once when its compact system is singular and propagate other solver errors. Refine the one-dimensional mixed-model variance estimate with the profile score and reject negative-binomial hurdle fits on the Poisson boundary.
-- Enable exact JSON float round trips for persisted estimates.
-- Verify the score when rounding stalls beta regression or ordered logit near the optimum. Keep the configured gradient tolerance.
-- Preserve the positive eigenspace of the original covariance difference in Hausman tests for singular or indefinite differences.
-- Refine banded solutions when small pivots threaten the accuracy of HP filter cycles. The [performance measurements](docs/verification/reproducibility-manifest.md) include the extra cost on short series.
+- **Numerical Hardening Across Special Functions, Optimizers, Panel &amp; Survival (`so-special`, `so-optim`, `so-reg`, `so-panel`, `so-survival`):**
+  - Fixed `nct_cdf(t, +Inf, nc)` normal-limit evaluation in `so-special`.
+  - Hardened `center_gram_sufficient_stats` cancellation/PSD validation and subnormal underflow/overflow boundaries across linear algebra, regression stages, and BFGS secant-update atomicity.
+  - Hardened Borusyak–Jaravel–Spiess (`so-panel`) bipartite Laplacian inference via orthogonal-nullspace gauge-pinned matrix-free CG (`LinearSpan #23`) and Cox PH (`so-survival`) monotone-separation detection and covariate equilibration.
+- Preserve finite symmetric entries near the floating-point limit and report failed covariance inversions in extreme-value fits instead of returning a zero covariance.
+- Fall back to equilibrated QR when an intermediate OLS normal equation overflows, and preserve clustered standard errors under power-of-two response scaling on the QR path.
+- Check probabilistic PCA loading shapes, form symmetric covariances without doubling large off-diagonal entries, and validate structural VAR lag and impact matrices before computing impulse responses.
+- Validate time-varying Kalman parameters at forecast horizons that use them, preserve large finite state covariances during symmetrization, and scale structural variance contributions before squaring.
+- Reject non-finite tensor products, overflowing dense products, and invalid covariates even when multiplied by zero.
+- Restart L-BFGS-B once when its compact system is singular and propagate other solver errors; refine the one-dimensional mixed-model variance estimate with the profile score; reject negative-binomial hurdle fits on the Poisson boundary.
+- Enable exact JSON float round trips for persisted estimates, verify the score when rounding stalls beta regression or ordered logit near the optimum, and preserve the positive eigenspace of the covariance difference in Hausman tests for singular or indefinite differences.
+- Refine banded SPD solutions when small Schur pivots threaten HP filter cycle accuracy. The [reproducibility manifest](docs/verification/reproducibility-manifest.md) records the corresponding short-series timings.
 
 ## [0.6.0] - 2026-12-17
 
@@ -170,7 +180,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Time series analysis framework
 - Python binding skeleton
 
-[Unreleased]: https://github.com/EthanNOV56/StatOxide/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/EthanNOV56/StatOxide/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/EthanNOV56/StatOxide/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/EthanNOV56/StatOxide/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/EthanNOV56/StatOxide/compare/archive/v0.3.0-legacy...v0.4.0
 [0.2.0]: https://github.com/EthanNOV56/StatOxide/compare/v0.1.0...v0.2.0
