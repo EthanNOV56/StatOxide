@@ -1,0 +1,136 @@
+name: Benchmarks & Coverage
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly Sunday 04:00 UTC
+    - cron: "0 4 * * 0"
+
+concurrency:
+  group: bench-and-coverage-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "4"
+  RAYON_NUM_THREADS: "4"
+
+jobs:
+  coverage-audit:
+    name: Ecosystem Coverage & Benchmark Registry Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run ecosystem coverage audit
+        run: |
+          python3 tools/coverage_report.py --verify \
+            --json target/coverage/ecosystem-coverage.json \
+            --markdown target/coverage/ecosystem-coverage.md
+
+      - name: Publish coverage audit summary
+        if: always()
+        run: |
+          if [ -f target/coverage/ecosystem-coverage.md ]; then
+            cat target/coverage/ecosystem-coverage.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload ecosystem coverage artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ecosystem-coverage-report
+          path: |
+            target/coverage/ecosystem-coverage.json
+            target/coverage/ecosystem-coverage.md
+          if-no-files-found: warn
+
+  rust-coverage:
+    name: Rust Line Coverage (cargo-llvm-cov)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install R (base, MASS, survival, sandwich) for so-r2 tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core r-cran-mass r-cran-survival r-cran-sandwich
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Collect Rust LCOV coverage
+        run: |
+          mkdir -p target/coverage
+          cargo llvm-cov --workspace --exclude so-py --lcov --output-path target/coverage/rust.lcov
+
+      - name: Upload Rust LCOV artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-coverage-lcov
+          path: target/coverage/rust.lcov
+
+  bench-quick:
+    name: Quick Rust + Python Smoke Benchmarks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install Python benchmark dependencies
+        working-directory: py-statoxide
+        run: |
+          uv venv
+          uv pip install "maturin>=1.9,<2.0" numpy
+
+      - name: Build so-py extension module (release)
+        working-directory: py-statoxide
+        run: uv run --no-sync maturin develop --release
+
+      - name: Run quick Rust + Python smoke benchmarks
+        run: |
+          python3 tools/run_benchmarks.py --layer all --quick --threads 4 \
+            --out target/benches/latest.json \
+            --markdown target/benches/latest.md
+
+      - name: Publish benchmark summary
+        if: always()
+        run: |
+          if [ -f target/benches/latest.md ]; then
+            cat target/benches/latest.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload quick benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-quick-artifacts
+          path: |
+            target/benches/latest.json
+            target/benches/latest.md
+          if-no-files-found: warn

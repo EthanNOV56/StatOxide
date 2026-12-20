@@ -19,3 +19,10 @@ so-linalg.workspace = true
 
 [lints]
 workspace = true
+
+[lib]
+bench = false
+
+[[bench]]
+name = "autodiff_graph"
+harness = false

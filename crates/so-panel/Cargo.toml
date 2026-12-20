@@ -25,3 +25,10 @@ so-reg.workspace = true
 
 [lints]
 workspace = true
+
+[lib]
+bench = false
+
+[[bench]]
+name = "panel_hot"
+harness = false

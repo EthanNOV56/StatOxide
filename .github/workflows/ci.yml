@@ -53,7 +53,10 @@ jobs:
         run: python3 tools/check_policy.py
 
       - name: Run Ruff checks
-        run: uvx ruff check --config py-statoxide/pyproject.toml py-statoxide/statoxide/ py-statoxide/tests/ tools/
+        run: uvx ruff check --config py-statoxide/pyproject.toml py-statoxide/statoxide/ py-statoxide/tests/ py-statoxide/benches/ tools/
+
+      - name: Run ecosystem coverage & benchmark registry audit
+        run: python3 tools/coverage_report.py --verify
 
       - name: Check Rustdoc warnings across workspace
         env:

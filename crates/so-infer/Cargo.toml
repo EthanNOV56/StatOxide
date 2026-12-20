@@ -23,3 +23,10 @@ serde_json.workspace = true
 
 [lints]
 workspace = true
+
+[lib]
+bench = false
+
+[[bench]]
+name = "infer_kernels"
+harness = false

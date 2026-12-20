@@ -31,10 +31,10 @@ build-dev:
 fmt:
     cargo fmt --all -- --check
 
-# Run strict Rust Clippy (`-D warnings`) and Python `ruff` checks (incl. `tools/`)
+# Run strict Rust Clippy (`-D warnings`) and Python `ruff` checks (incl. `tools/` and `benches/`)
 lint:
     cargo clippy --workspace --lib --no-deps -- -D warnings
-    {{uv_py}} ruff check --config py-statoxide/pyproject.toml py-statoxide/statoxide/ py-statoxide/tests/ tools/
+    {{uv_py}} ruff check --config py-statoxide/pyproject.toml py-statoxide/statoxide/ py-statoxide/tests/ py-statoxide/benches/ tools/
 
 # Audit third-party licenses, RustSec advisories, banned crates, and sources
 deny:
@@ -74,9 +74,29 @@ test: test-rust test-py
 oracle:
     uv --directory py-statoxide run --no-sync pytest tests/ -m oracle -q
 
-# Run Rust Criterion benchmarks across the workspace (excluding `so-py`)
+# Run full pure-Rust Layer-1 benchmarks (`crates/*/benches/*.rs`) with pinned threads
 bench:
-    cargo bench --workspace --exclude so-py
+    {{python}} tools/run_benchmarks.py --layer rust --threads 4
+
+# Run quick Rust Layer-1 + Python smoke benchmarks and emit JSON/Markdown reports
+bench-quick:
+    {{python}} tools/run_benchmarks.py --layer all --quick --threads 4
+
+# Run the full Python macro benchmark suite (`bench_wave*.py`) with pinned threads
+bench-macro:
+    {{python}} tools/run_benchmarks.py --layer py --threads 4
+
+# Audit ecosystem coverage matrix, crate registry, Rust/Py benches, and oracle counts
+coverage-audit:
+    {{python}} tools/coverage_report.py --verify --json target/coverage/ecosystem-coverage.json --markdown target/coverage/ecosystem-coverage.md
+
+# Collect Rust line coverage into `target/coverage/rust.lcov` via `cargo-llvm-cov`
+cov-rust:
+    {{python}} -c "import pathlib, subprocess, sys; pathlib.Path('target/coverage').mkdir(parents=True, exist_ok=True); probe = subprocess.run(['cargo', 'llvm-cov', '--version'], capture_output=True); sys.exit('error: cargo-llvm-cov is not installed. Install it via: cargo install cargo-llvm-cov') if probe.returncode != 0 else None; raise SystemExit(subprocess.call(['cargo', 'llvm-cov', '--workspace', '--exclude', 'so-py', '--lcov', '--output-path', 'target/coverage/rust.lcov']))"
+
+# Collect Python surface test coverage into `target/coverage/` via `pytest-cov`
+cov-py:
+    uv --directory py-statoxide run --no-sync python -c "import importlib.util, pathlib, subprocess, sys; pathlib.Path('../target/coverage').mkdir(parents=True, exist_ok=True); sys.exit('error: pytest-cov is not installed in py-statoxide/.venv. Install it via: uv --directory py-statoxide pip install pytest-cov') if importlib.util.find_spec('pytest_cov') is None else None; raise SystemExit(subprocess.call([sys.executable, '-m', 'pytest', 'tests/', '--ignore=tests/oracles', '-m', 'not oracle', '--cov=statoxide', '--cov-report=term-missing', '--cov-report=xml:../target/coverage/python-coverage.xml', '--cov-report=html:../target/coverage/python-htmlcov', '-q']))"
 
 # Build and verify the static documentation site in git-ignored `target/docs-site/`
 docs-site:

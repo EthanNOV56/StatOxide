@@ -331,6 +331,7 @@ def collect_pages(repo_root: Path) -> list[DocPage]:
             section_map = {
                 "architecture": "Architecture",
                 "decisions": "Decisions (ADRs)",
+                "roadmap": "Roadmap & Benchmarks",
                 "specifications": "Specifications",
                 "algorithms": "Algorithm Notes",
             }
@@ -428,6 +429,16 @@ def build_nav_groups(pages: list[DocPage]) -> list[NavGroup]:
                         "docs/developer/decisions/ADR-003-composable-inference.html",
                     ),
                     ("Engineering Guidelines", "agents.html"),
+                ]
+            ),
+        ),
+        NavGroup(
+            "Roadmap & Benchmarks",
+            _pick(
+                [
+                    ("Master Roadmap (v0.7–v1.0+)", "docs/developer/roadmap/index.html"),
+                    ("Coverage & Gap Matrix", "docs/developer/roadmap/coverage-matrix.html"),
+                    ("4-Layer Benchmark Spec", "docs/developer/roadmap/benchmarks.html"),
                 ]
             ),
         ),
