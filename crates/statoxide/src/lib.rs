@@ -152,14 +152,15 @@ pub mod prelude {
 
     #[cfg(feature = "special")]
     pub use so_special::{
-        boxcox, boxcox1p, exp1, expi, hurwitz_zeta, log1mexp, ndtri_exp, spence, wright_omega,
-        xlog1py, xlogy, zeta,
+        boxcox, boxcox1p, exp1, expi, hurwitz_zeta, log1mexp, ndtri_exp, norm_pdf, spence,
+        student_t_cdf, wright_omega, xlog1py, xlogy, zeta,
     };
 
     #[cfg(feature = "linalg")]
     pub use so_linalg::{
-        CholeskySolver, Col, ColPivQrSolver, ColRef, HdfeDemeanOutput, HdfeResult, HdfeSpec,
-        LuSolver, Mat, MatRef, Par, SparseCsc, SvdSolver, SymEigSolver, get_global_parallelism,
+        CholeskySolver, Col, ColMut, ColPivQrSolver, ColRef, EquilibratedCholesky, EquilibratedLu,
+        HdfeDemeanOutput, HdfeResult, HdfeSpec, LuSolver, Mat, MatMut, MatRef, Par,
+        ProductWorkspace, SparseCsc, SvdSolver, SymEigSolver, get_global_parallelism,
         set_global_parallelism,
     };
 
@@ -168,10 +169,13 @@ pub mod prelude {
 
     #[cfg(feature = "optim")]
     pub use so_optim::{
-        Bounds, CoordinateDescentConfig, DiffObjective, ElasticNetPathResult, ElasticNetResult,
-        GramSufficientStats, IpmConfig, LbfgsConfig, OptimConfig, OptimResult, OptimStatus,
-        ScalarObjective, TwiceDiffObjective, ValidatedGram, center_gram_sufficient_stats,
+        Bounds, CenteredGramStats, CoordinateDescentConfig, DiffObjective, ElasticNetPathResult,
+        ElasticNetResult, GramAccumulator, GramSufficientStats, IpmConfig, LbfgsConfig,
+        OptimConfig, OptimResult, OptimStatus, ScalarObjective, StandardizedColumns,
+        TwiceDiffObjective, ValidatedGram, center_gram_sufficient_stats, compute_gram_lambda_max,
+        log_lambda_grid, project_box_simplex, project_box_simplex_in_place,
         solve_elastic_net_gram_cd, solve_elastic_net_gram_path,
+        solve_non_negative_gram_ridge_active_set, standardize_columns, unscale_elastic_net,
     };
 
     #[cfg(feature = "dist")]
@@ -204,21 +208,22 @@ pub mod prelude {
         BootstrapResult, BoxCoxResult, ConformalIntervals, CupedResult, DescribeSummary,
         DiffEntropyMethod, DunnettResult, KappaResult, KappaWeights, Kde1d, KdeNd, KendallVariant,
         KernelKind, LeveneCenter, LillieforsDist, MetaAnalysisResult, MetaMethod,
-        MultipleTestingMethod, MultipleTestingResult, OddsRatioResult, PermutationKind,
-        PropCiMethod, QuantileMethod, RelativeRiskResult, TieMethod, TostResult,
-        WilcoxonZeroMethod, adjust_pvalues, anderson_darling_test, anderson_ksamp, anova_oneway,
-        ansari_bradley_test, bootstrap_ci, bootstrap_mean_with_plan, bootstrap_sd_with_plan,
-        bootstrap_subgroup_mean_with_plan, bootstrap_subgroup_sd_with_plan,
+        MultipleTestingMethod, MultipleTestingResult, OddsRatioResult, Ols1dResult,
+        PermutationKind, PropCiMethod, QuantileMethod, RelativeRiskResult, TieMethod, TostResult,
+        WelfordAccumulator, WilcoxonZeroMethod, adjust_pvalues, anderson_darling_test,
+        anderson_ksamp, anova_oneway, ansari_bradley_test, bootstrap_ci, bootstrap_mean_with_plan,
+        bootstrap_sd_with_plan, bootstrap_subgroup_mean_with_plan, bootstrap_subgroup_sd_with_plan,
         bootstrap_subgroup_with_plan, bootstrap_with_plan, boxcox_llf, boxcox_transform, bws_test,
-        chatterjee_xi, cohens_kappa, cqr_intervals, cupac_lin_ab_test, cuped_ab_test, describe,
-        differential_entropy, dunnett_test, epps_singleton_2samp, fleiss_kappa,
+        chatterjee_xi, cohens_kappa, covariance, cqr_intervals, cupac_lin_ab_test, cuped_ab_test,
+        describe, differential_entropy, dunnett_test, epps_singleton_2samp, fleiss_kappa,
         group_sequential_bounds, kendall_tau, kruskal_wallis, lilliefors_test, mann_whitney_u,
-        mean_estimate, mean_generated, meta_analysis, mood_scale_test, msprt_normal,
-        odds_ratio_2x2, pearson_corr, pearson_r, permutation_test, proportion_confint,
-        proportions_ztest, quantile_sorted, relative_risk_2x2, residual_mean_estimate,
-        residual_mean_table, shannon_entropy, shapiro_wilk, somers_d, spearman_corr, spearman_r,
-        split_conformal_regression, t_test_1samp, t_test_ind, t_test_rel, tost_ind, tukey_hsd,
-        wilcoxon_signed_rank, yeojohnson_llf, yeojohnson_transform,
+        mean_abs_dev, mean_estimate, mean_generated, meta_analysis, mood_scale_test, msprt_normal,
+        odds_ratio_2x2, ols_1d, pearson_corr, pearson_r, permutation_test, proportion_confint,
+        proportions_ztest, quantile_sorted, rank_data_into, rank_gauss, relative_risk_2x2,
+        residual_mean_estimate, residual_mean_table, shannon_entropy, shapiro_wilk, somers_d,
+        spearman_corr, spearman_r, split_conformal_regression, statistical_power, t_test_1samp,
+        t_test_ind, t_test_rel, tost_ind, tukey_hsd, weighted_zscore, wilcoxon_signed_rank,
+        winsorize_bounds, wls_1d, yeojohnson_llf, yeojohnson_transform, zscore,
     };
 
     #[cfg(feature = "reg")]
@@ -235,9 +240,10 @@ pub mod prelude {
         RlmFit, RlmModel, RobustNorm, RollingOls, RollingOlsConfig, RollingOlsResult,
         SmoothingSpline, TobitModel, VcovRequest, WildBootstrapConfig, WlsModel,
         WorkingCorrelation, ZeroInflatedKind, ZeroInflatedModel, anova_lm_nested,
-        check_design_cr0_estimability, compute_cr2_vcov, compute_sandwich_vcov, covratio, dfbetas,
-        internally_studentized_residuals, lowess, solve_ridge_gram, theil_sen_1d,
-        wild_cluster_bootstrap,
+        check_design_cr0_estimability, compute_cr2_vcov, compute_linear_sandwich_vcov,
+        compute_sandwich_vcov, covratio, default_ridge_lambdas, dfbetas,
+        internally_studentized_residuals, lowess, solve_ridge_gram, solve_ridge_gram_path,
+        theil_sen_1d, wild_cluster_bootstrap,
     };
 
     #[cfg(feature = "panel")]
@@ -343,15 +349,17 @@ pub mod prelude {
         FactorAnalysis, FactorAnalysisConfig, FactorMethod, FactorRotation, FactorScoreMethod,
         FastIca, FastIcaConfig, GaussianCopula, GaussianMixture, GevFit, GmmConfig, GmmCovType,
         GpdFit, GraphicalLassoResult, HenzeZirklerResult, HotellingResult, IcaAlgorithm, IcaFun,
-        LdaModel, LowRankLedoitWolfResult, ManovaResult, ManovaStat, MardiaTestResult,
-        MeanResidualLifePoint, ModificationIndex, Pca, PlsRegression, ProbabilisticPca, QdaModel,
-        RandomizedPca, ReturnLevelResult, SemConfig, SemEstimator, SemFit, SemFitIndices,
-        SemFormula, SemModel, SemModelSpec, SemOperator, SemParamEstimate, SemSeKind, SemTerm,
-        ShrinkageCovResult, SparsePca, StudentTCopula, TailIndexEstimate, VineCopula,
-        VineCriterion, VineStructure, box_m_test, ewma_cov, graphical_lasso, henze_zirkler_test,
-        hill_estimator, hotelling_t2_1samp, hotelling_t2_2samp, ledoit_wolf_cov,
-        ledoit_wolf_cov_low_rank, ledoit_wolf_cov_pairwise_nan, manova, mardia_normality_test,
-        mean_residual_life, oas_cov, pickands_estimator, pseudo_observations,
+        LdaModel, LowOverlapPolicy, LowRankLedoitWolfResult, ManovaResult, ManovaStat,
+        MardiaTestResult, MeanResidualLifePoint, ModificationIndex, Pca, PlsRegression,
+        ProbabilisticPca, QdaModel, RandomizedPca, ReturnLevelResult, SemConfig, SemEstimator,
+        SemFit, SemFitIndices, SemFormula, SemModel, SemModelSpec, SemOperator, SemParamEstimate,
+        SemSeKind, SemTerm, ShrinkageCovResult, SparsePca, StudentTCopula, TailIndexEstimate,
+        VineCopula, VineCriterion, VineStructure, box_m_test, ewma_cov, graphical_lasso,
+        henze_zirkler_test, hill_estimator, hotelling_t2_1samp, hotelling_t2_2samp,
+        ledoit_wolf_cov, ledoit_wolf_cov_low_rank, ledoit_wolf_cov_low_rank_with_ddof,
+        ledoit_wolf_cov_pairwise_nan, ledoit_wolf_cov_pairwise_nan_with_options,
+        ledoit_wolf_cov_with_ddof, manova, mardia_normality_test, mean_residual_life, oas_cov,
+        pickands_estimator, pseudo_observations, sample_cov_low_rank,
     };
 
     #[cfg(feature = "bayes")]
@@ -1223,5 +1231,126 @@ mod tests {
         assert!((loo.looic + 2.0 * loo.elpd_loo).abs() < 1e-12);
         assert_eq!(loo.pareto_k.len(), n);
         assert_eq!(loo.n_bad + loo.n_very_bad, 0);
+    }
+
+    #[cfg(all(
+        feature = "special",
+        feature = "linalg",
+        feature = "optim",
+        feature = "stats",
+        feature = "reg",
+        feature = "multivar"
+    ))]
+    #[test]
+    fn prelude_070_linearspan_and_pure_primitives_smoke() {
+        use crate::prelude::*;
+
+        // so-special
+        assert!((norm_pdf(0.0) - (2.0 * std::f64::consts::PI).sqrt().recip()).abs() < 1e-15);
+        assert!((student_t_cdf(0.0, 5.0) - 0.5).abs() < 1e-15);
+
+        // so-linalg mutable views, workspaces, and equilibrated solvers
+        let mut a = Mat::<f64>::identity(2, 2);
+        let a_mut: MatMut<'_, f64> = a.as_mut();
+        assert_eq!(a_mut.nrows(), 2);
+        let mut c = Col::<f64>::zeros(2);
+        let c_mut: ColMut<'_, f64> = c.as_mut();
+        assert_eq!(c_mut.len(), 2);
+        let _ws = ProductWorkspace::default();
+        let _eq_lu = EquilibratedLu::factor(a.as_ref()).expect("eq lu");
+        let _eq_ch = EquilibratedCholesky::factor_strict(a.as_ref(), "smoke").expect("eq chol");
+
+        // so-optim
+        let mut acc = GramAccumulator::zeros(2).expect("gram acc");
+        acc.add_row(&[1.0, 2.0], 3.0).expect("add row 1");
+        acc.add_row(&[2.0, 1.0], 4.0).expect("add row 2");
+        acc.add_row(&[3.0, 4.0], 7.0).expect("add row 3");
+        let centered: CenteredGramStats = acc.center().expect("center");
+        let gram = centered.as_stats();
+        let _lmax =
+            compute_gram_lambda_max(&gram, &CoordinateDescentConfig::default()).expect("lmax");
+        let grid = log_lambda_grid(1e-2, 1.0, 3).expect("grid");
+        assert_eq!(grid.len(), 3);
+        let proj = project_box_simplex(&[0.6, 0.4], &[0.0, 0.0], &[1.0, 1.0], 1.0).expect("proj");
+        let mut proj_ip = [0.6, 0.4];
+        project_box_simplex_in_place(&mut proj_ip, &[0.0, 0.0], &[1.0, 1.0], 1.0).expect("proj ip");
+        assert!((proj[0] - proj_ip[0]).abs() < 1e-14);
+        let _ =
+            solve_non_negative_gram_ridge_active_set(gram.xtx, gram.xty, gram.n, 1.0, None, 1e-10)
+                .expect("nn ridge");
+
+        let x = Mat::from_fn(4, 2, |i, j| if j == 0 { i as f64 } else { (i * i) as f64 });
+        let std_cols: StandardizedColumns =
+            standardize_columns(x.as_ref(), None, true).expect("std cols");
+        let mut coef = vec![1.0, 2.0];
+        let mut intercept = 0.5;
+        unscale_elastic_net(
+            &mut coef,
+            &mut intercept,
+            &std_cols.means,
+            &std_cols.stds,
+            true,
+        )
+        .expect("unscale");
+
+        // so-stats
+        let xs = [1.0, 2.0, 3.0, 4.0];
+        let ys = [2.0, 4.0, 6.0, 8.0];
+        assert!(covariance(&xs, &ys, 1).expect("cov") > 0.0);
+        let fit1d: Ols1dResult = ols_1d(&xs, &ys).expect("ols1d");
+        assert!((fit1d.slope - 2.0).abs() < 1e-13);
+        let _wfit1d = wls_1d(&xs, &ys, &[1.0; 4]).expect("wls1d");
+        assert!(mean_abs_dev(&xs).expect("mad") > 0.0);
+        let mut order = [0usize; 4];
+        let mut ranks = [0.0; 4];
+        rank_data_into(&xs, TieMethod::Average, true, &mut order, &mut ranks)
+            .expect("rank_data_into");
+        let _wb = winsorize_bounds(&xs, 0.1, 0.1, QuantileMethod::R7).expect("winsorize");
+        assert_eq!(zscore(&xs, 1).expect("zscore").len(), 4);
+        assert_eq!(
+            weighted_zscore(&xs, &[1.0; 4], false)
+                .expect("wzscore")
+                .len(),
+            4
+        );
+        assert_eq!(
+            rank_gauss(&xs, TieMethod::Average)
+                .expect("rank_gauss")
+                .len(),
+            4
+        );
+        let mut wf = WelfordAccumulator::new();
+        for &v in &xs {
+            wf.update(v).expect("welford");
+        }
+        assert_eq!(wf.count(), 4);
+        assert!(statistical_power(0.5, 0.2, 0.05).expect("power") > 0.5);
+
+        // so-reg
+        let lams = default_ridge_lambdas(10.0, 4).expect("default lambdas");
+        assert_eq!(
+            solve_ridge_gram_path(&gram, &lams, false)
+                .expect("ridge path")
+                .len(),
+            4
+        );
+        let vcov = compute_linear_sandwich_vcov(
+            x.as_ref(),
+            &[0.1, -0.2, 0.15, -0.05],
+            None,
+            VcovKind::HC1,
+            None,
+            true,
+        )
+        .expect("sandwich");
+        assert_eq!(vcov.shape(), (2, 2));
+
+        // so-multivar
+        let _lw1 = ledoit_wolf_cov_with_ddof(x.as_ref(), 1).expect("lw ddof");
+        let _lw_lr = ledoit_wolf_cov_low_rank_with_ddof(x.as_ref(), 1).expect("lw lr ddof");
+        let _lw_pw =
+            ledoit_wolf_cov_pairwise_nan_with_options(x.as_ref(), 2, 1, LowOverlapPolicy::Error)
+                .expect("lw pw");
+        let _sc_lr = sample_cov_low_rank(x.as_ref(), 1).expect("sample cov lr");
     }
 }

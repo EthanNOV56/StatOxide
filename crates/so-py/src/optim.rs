@@ -15,7 +15,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use so_core::{SoError, SoResult};
-use so_linalg::{Mat, MatRef};
+use so_linalg::Mat;
 use so_optim::{
     Bounds, CoordinateDescentConfig, DiffObjective, FiniteDiffObjective, FistaConfig, IpmConfig,
     LbfgsConfig, LeastSquaresObjective, LevenbergMarquardtConfig, NelderMeadConfig, OptimConfig,
@@ -394,72 +394,6 @@ fn extract_opt_bound_vec(
     Ok(out)
 }
 
-fn standardize_columns(
-    x_ref: MatRef<'_, f64>,
-    w_slice: Option<&[f64]>,
-    fit_intercept: bool,
-) -> (Mat<f64>, Vec<f64>, Vec<f64>) {
-    let n = x_ref.nrows();
-    let p = x_ref.ncols();
-    let w_norm: Vec<f64> = match w_slice {
-        Some(w) if w.len() == n => {
-            let sum: f64 = w.iter().sum();
-            if sum > 0.0 && sum.is_finite() {
-                w.iter().map(|&wi| wi / sum).collect()
-            } else {
-                vec![1.0 / (n as f64); n]
-            }
-        }
-        _ => vec![1.0 / (n as f64); n],
-    };
-    let mut means = vec![0.0_f64; p];
-    let mut stds = vec![0.0_f64; p];
-    for (j, (mean_slot, std_slot)) in means.iter_mut().zip(stds.iter_mut()).enumerate() {
-        let mu: f64 = if fit_intercept {
-            (0..n).map(|i| w_norm[i] * x_ref[(i, j)]).sum()
-        } else {
-            0.0
-        };
-        let var: f64 = (0..n)
-            .map(|i| {
-                let d = x_ref[(i, j)] - mu;
-                w_norm[i] * d * d
-            })
-            .sum();
-        *mean_slot = mu;
-        *std_slot = var.sqrt();
-    }
-    let x_std = Mat::from_fn(n, p, |i, j| {
-        if stds[j] > 0.0 {
-            (x_ref[(i, j)] - means[j]) / stds[j]
-        } else {
-            0.0
-        }
-    });
-    (x_std, means, stds)
-}
-
-fn unscale_elastic_net(
-    coef: &mut [f64],
-    intercept: &mut f64,
-    means: &[f64],
-    stds: &[f64],
-    fit_intercept: bool,
-) {
-    let mut shift = 0.0_f64;
-    for ((c, &mu), &sd) in coef.iter_mut().zip(means.iter()).zip(stds.iter()) {
-        if sd > 0.0 {
-            *c /= sd;
-            shift += mu * *c;
-        } else {
-            *c = 0.0;
-        }
-    }
-    if fit_intercept {
-        *intercept -= shift;
-    }
-}
-
 /// Solve a standard-form linear program: $\min c^\top x$ s.t. $A x = b, x \ge 0$.
 #[pyfunction]
 #[pyo3(signature = (c, a, b, tol = 1e-10, max_iter = 200))]
@@ -664,16 +598,16 @@ fn solve_elastic_net_cd<'py>(
             if !standardize || x_ref.nrows() == 0 || x_ref.ncols() == 0 {
                 return so_optim::solve_elastic_net_cd(x_ref, y_slice, w_slice, lam, &cfg);
             }
-            let (x_std, means, stds) = standardize_columns(x_ref, w_slice, fit_intercept);
+            let std_cols = so_optim::standardize_columns(x_ref, w_slice, fit_intercept)?;
             let mut solved =
-                so_optim::solve_elastic_net_cd(x_std.as_ref(), y_slice, w_slice, lam, &cfg)?;
-            unscale_elastic_net(
+                so_optim::solve_elastic_net_cd(std_cols.x.as_ref(), y_slice, w_slice, lam, &cfg)?;
+            so_optim::unscale_elastic_net(
                 &mut solved.coef,
                 &mut solved.intercept,
-                &means,
-                &stds,
+                &std_cols.means,
+                &std_cols.stds,
                 fit_intercept,
-            );
+            )?;
             Ok(solved)
         })
         .map_err(so_err_to_py)?;
@@ -1099,8 +1033,8 @@ fn compute_lambda_max(
         if !standardize || x_ref.nrows() == 0 || x_ref.ncols() == 0 {
             return so_optim::compute_lambda_max(x_ref, y_slice, w_slice, &cfg);
         }
-        let (x_std, _, _) = standardize_columns(x_ref, w_slice, fit_intercept);
-        so_optim::compute_lambda_max(x_std.as_ref(), y_slice, w_slice, &cfg)
+        let std_cols = so_optim::standardize_columns(x_ref, w_slice, fit_intercept)?;
+        so_optim::compute_lambda_max(std_cols.x.as_ref(), y_slice, w_slice, &cfg)
     })
     .map_err(so_err_to_py)
 }
@@ -1155,16 +1089,22 @@ fn solve_elastic_net_path<'py>(
             if !standardize || x_ref.nrows() == 0 || x_ref.ncols() == 0 {
                 return so_optim::solve_elastic_net_path(x_ref, y_slice, w_slice, lam_slice, &cfg);
             }
-            let (x_std, means, stds) = standardize_columns(x_ref, w_slice, fit_intercept);
+            let std_cols = so_optim::standardize_columns(x_ref, w_slice, fit_intercept)?;
             let mut path = so_optim::solve_elastic_net_path(
-                x_std.as_ref(),
+                std_cols.x.as_ref(),
                 y_slice,
                 w_slice,
                 lam_slice,
                 &cfg,
             )?;
             for (coef, intercept) in path.coefs.iter_mut().zip(path.intercepts.iter_mut()) {
-                unscale_elastic_net(coef, intercept, &means, &stds, fit_intercept);
+                so_optim::unscale_elastic_net(
+                    coef,
+                    intercept,
+                    &std_cols.means,
+                    &std_cols.stds,
+                    fit_intercept,
+                )?;
             }
             Ok(path)
         })

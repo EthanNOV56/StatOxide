@@ -22,19 +22,63 @@ use so_core::{
 use so_formula::{Formula, FormulaEncoding};
 use so_infer::{CheckOutcome, Estimate, Rows, StageIdentity, UnverifiedAssumption, VerifiedCheck};
 use so_linalg::{
-    CholeskySolver, Mat, MatRef, SymEigSolver, mat_mul, mat_mul_t, mat_vec_mul, validate_finite_mat,
+    EquilibratedCholesky, Mat, MatRef, SymEigSolver, accurate_mean_and_residuals, compensated_dot,
+    dot, group_sum_rows_coded, inf_norm, invert_symmetric_spd, l2_norm, mat_mul, mat_mul_t,
+    mat_ref_row_major, mat_vec_mul, mat_vec_mul_into, mirror_lower_to_upper_in_place, neumaier_sum,
+    validate_finite_mat,
 };
-use so_special::{NeumaierSum, logaddexp};
+use so_special::logaddexp;
 
 use crate::metrics::concordance_index;
 use crate::nonparametric::KaplanMeier;
 use crate::utils::{
     SummarySpec, build_summary_table, build_wald_inference, chisq_sf, compute_centered_col_scales,
     exact_pow2_scale, extract_event_column, invert_info_matrix, invert_penalized_cox_fisher,
-    invert_spd_fisher, quad_form, resolve_col_names, serde_mat, solve_damped_spd,
-    std_errors_from_vcov, symmetrize, validate_alpha, validate_and_factor_cox_fisher,
-    validate_design_survival, validate_weights_opt,
+    quad_form, resolve_col_names, safe_gram_xtx, serde_mat, solve_damped_spd, std_errors_from_vcov,
+    symmetrize, validate_alpha, validate_and_factor_cox_fisher, validate_design_survival,
+    validate_weights_opt,
 };
+
+/// Compute weighted column means $\bar{x}_j = (\sum_i w_i x_{ij}) / (\sum_i w_i)$ via
+/// exact power-of-two weight & column equilibration and exact-replay [`compensated_dot`].
+fn weighted_col_means(x: MatRef<'_, f64>, weights: &[f64]) -> SoResult<Vec<f64>> {
+    let n = x.nrows();
+    let p = x.ncols();
+    let mut x_mean = vec![0.0_f64; p];
+    if n == 0 || p == 0 {
+        return Ok(x_mean);
+    }
+    let w_max = inf_norm(weights);
+    if !w_max.is_finite() || w_max == 0.0 {
+        return Ok(x_mean);
+    }
+    let w_scale = exact_pow2_scale(w_max);
+    let w_norm: Vec<f64> = weights.iter().map(|&wi| wi / w_scale).collect();
+    let w_norm_total = neumaier_sum(&w_norm)?;
+
+    let mut col_buf = vec![0.0_f64; n];
+    for (j, mean_slot) in x_mean.iter_mut().enumerate() {
+        for (i, dst) in col_buf.iter_mut().enumerate() {
+            *dst = x[(i, j)];
+        }
+        let max_x = inf_norm(&col_buf);
+        if max_x == 0.0 {
+            *mean_slot = 0.0;
+            continue;
+        }
+        let sx = exact_pow2_scale(max_x);
+        for v in &mut col_buf {
+            *v /= sx;
+        }
+        let s = match compensated_dot(&w_norm, &col_buf) {
+            Ok(v) => v,
+            Err(SoError::NumericalInstability(_)) => 0.0,
+            Err(e) => return Err(e),
+        };
+        *mean_slot = (s / w_norm_total) * sx;
+    }
+    Ok(x_mean)
+}
 
 /// Handling method for tied failure times in Cox partial likelihood.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -420,16 +464,8 @@ impl CoxPrepared {
         }
 
         let weights = validate_weights_opt(n, config.weights.as_deref())?;
-        let w_total: f64 = weights.iter().sum();
 
-        let mut x_mean = vec![0.0_f64; p];
-        for (j, mean_slot) in x_mean.iter_mut().enumerate() {
-            let mut acc = NeumaierSum::new();
-            for (i, &wi) in weights.iter().enumerate() {
-                acc.add(wi * x[(i, j)]);
-            }
-            *mean_slot = acc.sum() / w_total;
-        }
+        let x_mean = weighted_col_means(x, &weights)?;
 
         let mut x_centered_rm = Vec::with_capacity(n * p);
         for i in 0..n {
@@ -438,7 +474,7 @@ impl CoxPrepared {
             }
         }
         let col_scales = if config.penalizer == 0.0 {
-            compute_centered_col_scales(&x_centered_rm, n, p, Some(&weights))
+            compute_centered_col_scales(&x_centered_rm, n, p, Some(&weights))?
         } else {
             vec![1.0_f64; p]
         };
@@ -518,19 +554,15 @@ impl CoxPrepared {
         need_info: bool,
     ) -> SoResult<(f64, Vec<f64>, Mat<f64>)> {
         let p = self.p;
+        let x_rm = mat_ref_row_major(&self.x_centered_rm, self.n, p)?;
         let mut eta = vec![0.0_f64; self.n];
-        for (i, slot) in eta.iter_mut().enumerate() {
-            let row = self.row(i);
-            let mut lin = 0.0_f64;
-            for (&xij, &bj) in row.iter().zip(beta.iter()) {
-                lin += xij * bj;
-            }
+        mat_vec_mul_into(x_rm, beta, &mut eta)?;
+        for &lin in &eta {
             if !lin.is_finite() || lin.abs() > 500.0 {
                 return Err(SoError::NumericalInstability(
                     "Cox linear predictor overflowed safe exp range".to_owned(),
                 ));
             }
-            *slot = lin;
         }
 
         let mut ll = 0.0_f64;
@@ -626,7 +658,7 @@ impl CoxPrepared {
                                     for b in a..p {
                                         let v = (s_after_2[base + b] + d_2[base + b]) / s0
                                             - xbar[a] * xbar[b];
-                                        info[(a, b)] += w_ev * v;
+                                        info[(b, a)] += w_ev * v;
                                     }
                                 }
                             }
@@ -659,7 +691,7 @@ impl CoxPrepared {
                                             let c_ab =
                                                 s_after_2[base + b] + rem_frac * d_2[base + b];
                                             let v = c_ab / a_l - xbar[a] * xbar[b];
-                                            info[(a, b)] += w_bar * v;
+                                            info[(b, a)] += w_bar * v;
                                         }
                                     }
                                 }
@@ -685,7 +717,7 @@ impl CoxPrepared {
                                         for b in a..p {
                                             let v = (s_after_2[base + b] + d_2[base + b]) / s0
                                                 - xbar[a] * xbar[b];
-                                            info[(a, b)] += v;
+                                            info[(b, a)] += v;
                                         }
                                     }
                                 }
@@ -700,7 +732,7 @@ impl CoxPrepared {
                                     eta_shift,
                                     m_ev,
                                     need_info,
-                                );
+                                )?;
                                 ll += e_d - log_ed;
                                 for a in 0..p {
                                     grad[a] += x_d[a] - mu_d[a];
@@ -708,7 +740,7 @@ impl CoxPrepared {
                                 if need_info {
                                     for a in 0..p {
                                         for b in a..p {
-                                            info[(a, b)] += sig_d[(a, b)];
+                                            info[(b, a)] += sig_d[(b, a)];
                                         }
                                     }
                                 }
@@ -732,11 +764,7 @@ impl CoxPrepared {
         }
 
         if need_info {
-            for a in 0..p {
-                for b in (a + 1)..p {
-                    info[(b, a)] = info[(a, b)];
-                }
-            }
+            mirror_lower_to_upper_in_place(info.as_mut())?;
         }
 
         Ok((ll, grad, info))
@@ -744,7 +772,7 @@ impl CoxPrepared {
 
     /// Evaluate observed null Fisher information $\hat{I}_{(-g)}(0)$ at $\beta = 0$ excluding
     /// rows marked `excluded[i] == true`, returning `(remaining_events, info_minus_g)`.
-    fn eval_null_info_excluding(&self, excluded: &[bool]) -> (usize, Mat<f64>) {
+    fn eval_null_info_excluding(&self, excluded: &[bool]) -> SoResult<(usize, Mat<f64>)> {
         self.eval_null_info_with_method(excluded, self.tie_method)
     }
 
@@ -755,7 +783,7 @@ impl CoxPrepared {
         &self,
         excluded: &[bool],
         tie_method: TieMethod,
-    ) -> (usize, Mat<f64>) {
+    ) -> SoResult<(usize, Mat<f64>)> {
         let p = self.p;
         let mut info = Mat::<f64>::zeros(p, p);
         let mut rem_events = 0usize;
@@ -854,7 +882,7 @@ impl CoxPrepared {
                                     for b in a..p {
                                         let v = (s_after_2[base + b] + d_2[base + b]) / s0
                                             - xbar[a] * xbar[b];
-                                        info[(a, b)] += w_ev * v;
+                                        info[(b, a)] += w_ev * v;
                                     }
                                 }
                             }
@@ -874,7 +902,7 @@ impl CoxPrepared {
                                             let c_ab =
                                                 s_after_2[base + b] + rem_frac * d_2[base + b];
                                             let v = c_ab / a_l - xbar[a] * xbar[b];
-                                            info[(a, b)] += w_bar * v;
+                                            info[(b, a)] += w_bar * v;
                                         }
                                     }
                                 }
@@ -894,12 +922,8 @@ impl CoxPrepared {
             }
         }
 
-        for a in 0..p {
-            for b in (a + 1)..p {
-                info[(b, a)] = info[(a, b)];
-            }
-        }
-        (rem_events, info)
+        mirror_lower_to_upper_in_place(info.as_mut())?;
+        Ok((rem_events, info))
     }
 
     /// Compute the exact 1-pass prefix-sum Breslow generalized cluster-leverage upper bound
@@ -913,22 +937,14 @@ impl CoxPrepared {
         context: &str,
     ) -> SoResult<Vec<f64>> {
         let p = self.p;
-        let l_inv = whiten_breslow_null_info(info_breslow, context)?;
-        let mut z_rm = vec![0.0_f64; self.n * p];
-        for i in 0..self.n {
-            if self.weights[i] <= 0.0 {
-                continue;
-            }
-            let xi = self.row(i);
-            let dst = &mut z_rm[i * p..(i + 1) * p];
-            for (a, slot) in dst.iter_mut().enumerate() {
-                let mut acc = 0.0_f64;
-                for (b, &xb) in xi.iter().enumerate() {
-                    acc += l_inv[(a, b)] * xb;
-                }
-                *slot = acc;
-            }
-        }
+        let z_rm = whiten_rows_with_eq_chol(
+            &self.x_centered_rm,
+            &self.weights,
+            self.n,
+            p,
+            info_breslow,
+            context,
+        )?;
 
         let mut bounds = vec![0.0_f64; g_active];
         let mut cl_w = vec![0.0_f64; g_active];
@@ -1114,7 +1130,7 @@ fn exact_tie_block_dp(
     eta_shift: f64,
     d: usize,
     need_info: bool,
-) -> (f64, Vec<f64>, Mat<f64>) {
+) -> SoResult<(f64, Vec<f64>, Mat<f64>)> {
     let mut log_z = vec![f64::NEG_INFINITY; d + 1];
     log_z[0] = 0.0;
     let mut mu = vec![vec![0.0_f64; p]; d + 1];
@@ -1147,7 +1163,7 @@ fn exact_tie_block_dp(
                 if need_info {
                     for a in 0..p {
                         for b in a..p {
-                            sigma[m][(a, b)] = sigma[m - 1][(a, b)];
+                            sigma[m][(b, a)] = sigma[m - 1][(b, a)];
                         }
                     }
                 }
@@ -1162,9 +1178,9 @@ fn exact_tie_block_dp(
                     let q_omq = q * one_minus_q;
                     for a in 0..p {
                         for b in a..p {
-                            let s_old = sigma[m][(a, b)];
-                            let s_prev = sigma[m - 1][(a, b)];
-                            sigma[m][(a, b)] =
+                            let s_old = sigma[m][(b, a)];
+                            let s_prev = sigma[m - 1][(b, a)];
+                            sigma[m][(b, a)] =
                                 one_minus_q * s_old + q * s_prev + q_omq * delta[a] * delta[b];
                         }
                     }
@@ -1179,17 +1195,13 @@ fn exact_tie_block_dp(
 
     let sig_d = if need_info {
         let mut mat = sigma[d].clone();
-        for a in 0..p {
-            for b in (a + 1)..p {
-                mat[(b, a)] = mat[(a, b)];
-            }
-        }
+        mirror_lower_to_upper_in_place(mat.as_mut())?;
         mat
     } else {
         Mat::<f64>::zeros(p, p)
     };
 
-    (log_z[d], mu[d].clone(), sig_d)
+    Ok((log_z[d], mu[d].clone(), sig_d))
 }
 
 /// Solve the convex quadratic Lasso subproblem
@@ -1269,7 +1281,8 @@ where
     let (ll_null, grad_null, info_null) = eval(&beta, true)?;
 
     let pen_penalty = |b: &[f64]| -> f64 {
-        let l2: f64 = b.iter().map(|&v| v * v).sum();
+        let nrm = l2_norm(b);
+        let l2 = nrm * nrm;
         let l1: f64 = b.iter().map(|&v| v.abs()).sum();
         0.5 * lambda2 * l2 + lambda1 * l1
     };
@@ -1303,11 +1316,11 @@ where
             solve_damped_spd(h_smooth.as_ref(), &g_smooth)?
         };
 
-        let step_norm = step_dir.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        let step_norm = inf_norm(&step_dir);
         let grad_norm = if lambda1 > 0.0 {
             step_norm
         } else {
-            g_smooth.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()))
+            inf_norm(&g_smooth)
         };
 
         if step_norm <= tol && grad_norm <= tol * 1e2 {
@@ -1409,21 +1422,14 @@ impl CoxPostFit {
 
 /// Compute exact baseline cumulative hazards per stratum, Martingale, Deviance, Score (O(np)),
 /// and unscaled Schoenfeld residuals.
-fn compute_cox_postfit(prep: &CoxPrepared, beta: &[f64]) -> CoxPostFit {
+fn compute_cox_postfit(prep: &CoxPrepared, beta: &[f64]) -> SoResult<CoxPostFit> {
     let n = prep.n;
     let p = prep.p;
 
+    let x_rm = mat_ref_row_major(&prep.x_centered_rm, n, p)?;
     let mut eta = vec![0.0_f64; n];
-    for (i, slot) in eta.iter_mut().enumerate() {
-        let row = prep.row(i);
-        *slot = row.iter().zip(beta.iter()).map(|(&x, &b)| x * b).sum();
-    }
-    let mean_linpred: f64 = prep
-        .x_mean
-        .iter()
-        .zip(beta.iter())
-        .map(|(&m, &b)| m * b)
-        .sum();
+    mat_vec_mul_into(x_rm, beta, &mut eta)?;
+    let mean_linpred = dot(&prep.x_mean, beta)?;
     let uncenter_scale = (-mean_linpred).exp();
 
     let mut baselines = Vec::with_capacity(prep.strata.len());
@@ -1626,14 +1632,14 @@ fn compute_cox_postfit(prep: &CoxPrepared, beta: &[f64]) -> CoxPostFit {
         }
     }
 
-    CoxPostFit {
+    Ok(CoxPostFit {
         baselines,
         martingale,
         deviance,
         score_res,
         schoenfeld_times,
         schoenfeld_res,
-    }
+    })
 }
 
 /// Compute Lin–Wei (1989) robust or cluster-robust sandwich covariance $I^{-1} B I^{-1}$.
@@ -1645,47 +1651,28 @@ pub(crate) fn compute_lin_wei_vcov(
 ) -> SoResult<Mat<f64>> {
     let n = score_res.nrows();
     let p = score_res.ncols();
-    let mut meat = Mat::<f64>::zeros(p, p);
-
-    match clusters {
+    if n == 0 || p == 0 {
+        return Ok(Mat::<f64>::zeros(p, p));
+    }
+    let w_score = Mat::from_fn(n, p, |i, a| weights[i] * score_res[(i, a)]);
+    let meat = match clusters {
         Some(cluster_ids) => {
-            let mut sums: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
-            for (i, &cid) in cluster_ids.iter().enumerate() {
-                let wi = weights[i];
-                let entry = sums.entry(cid).or_insert_with(|| vec![0.0_f64; p]);
-                for (a, slot) in entry.iter_mut().enumerate() {
-                    *slot += wi * score_res[(i, a)];
-                }
+            let mut id_to_code: BTreeMap<usize, usize> = BTreeMap::new();
+            let mut codes = Vec::with_capacity(n);
+            for &cid in cluster_ids.iter().take(n) {
+                let next_id = id_to_code.len();
+                let code = *id_to_code.entry(cid).or_insert(next_id);
+                codes.push(code);
             }
-            for u in sums.values() {
-                for a in 0..p {
-                    for b in a..p {
-                        meat[(a, b)] += u[a] * u[b];
-                    }
-                }
-            }
+            let grouped = group_sum_rows_coded(w_score.as_ref(), &codes, id_to_code.len())?;
+            safe_gram_xtx(grouped.as_ref())?
         }
-        None => {
-            for (i, &wi) in weights.iter().enumerate().take(n) {
-                for a in 0..p {
-                    let ua = wi * score_res[(i, a)];
-                    for b in a..p {
-                        meat[(a, b)] += ua * (wi * score_res[(i, b)]);
-                    }
-                }
-            }
-        }
-    }
-
-    for a in 0..p {
-        for b in (a + 1)..p {
-            meat[(b, a)] = meat[(a, b)];
-        }
-    }
+        None => safe_gram_xtx(w_score.as_ref())?,
+    };
 
     let tmp = mat_mul(inv_info, meat.as_ref())?;
     let mut vcov = mat_mul(tmp.as_ref(), inv_info)?;
-    symmetrize(&mut vcov);
+    symmetrize(&mut vcov)?;
     Ok(vcov)
 }
 
@@ -1717,7 +1704,7 @@ fn prepare_estimate_cox_config(n: usize, config: &CoxConfig, context: &str) -> S
     eff.robust = true;
     if let Some(ref w) = config.weights {
         let validated = validate_weights_opt(n, Some(w))?;
-        let w_max = validated.iter().copied().fold(0.0_f64, f64::max);
+        let w_max = inf_norm(&validated);
         let w_scale = exact_pow2_scale(w_max);
         let mut w_norm = Vec::with_capacity(n);
         for (i, &wi) in validated.iter().enumerate() {
@@ -1784,64 +1771,50 @@ fn cox_evidence_disclosures(
     (checks, assumptions)
 }
 
-/// Compute the whitening matrix $L^{-1} \in \mathbb{R}^{p \times p}$ satisfying
-/// $L^{-1} \hat{I}_{\text{Breslow}}(0) L^{-\top} = I_p$ via diagonally equilibrated Cholesky
-/// (with symmetric eigendecomposition fallback).
-fn whiten_breslow_null_info(info_breslow: MatRef<'_, f64>, context: &str) -> SoResult<Mat<f64>> {
-    let p = info_breslow.nrows();
+/// Whiten active covariate rows by solving $L z_i = x_i$ ($\hat{I}_{\text{Breslow}}(0) = L L^\top$)
+/// via non-materializing [`EquilibratedCholesky::factor_strict`] without forming $L$ or $L^{-1}$.
+fn whiten_rows_with_eq_chol(
+    x_centered_rm: &[f64],
+    weights: &[f64],
+    n: usize,
+    p: usize,
+    info_breslow: MatRef<'_, f64>,
+    context: &str,
+) -> SoResult<Vec<f64>> {
     if p == 0 {
-        return Ok(Mat::zeros(0, 0));
+        return Ok(Vec::new());
     }
-    let mut d = Vec::with_capacity(p);
-    for a in 0..p {
-        let diag = info_breslow[(a, a)];
-        if !diag.is_finite() || diag <= 0.0 {
-            return Err(SoError::SingularMatrix(format!(
-                "{context}: non-positive Breslow null Fisher diagonal at covariate {a}"
-            )));
+    let eq_chol = EquilibratedCholesky::factor_strict(info_breslow, context)?;
+    let mut z_rm = vec![0.0_f64; n * p];
+    if p <= 64 {
+        for i in 0..n {
+            if weights[i] <= 0.0 {
+                continue;
+            }
+            let dst = &mut z_rm[i * p..(i + 1) * p];
+            dst.copy_from_slice(&x_centered_rm[i * p..(i + 1) * p]);
+            eq_chol.solve_lower_in_place(dst)?;
         }
-        d.push(diag.sqrt());
-    }
-    let mut c = Mat::from_fn(p, p, |a, b| (info_breslow[(a, b)] / d[a]) / d[b]);
-    symmetrize(&mut c);
-
-    if let Ok(chol) = CholeskySolver::factor(c.as_ref()) {
-        let eye = Mat::<f64>::identity(p, p);
-        if let Ok(l_c_inv) = chol.solve_lower_mat(eye.as_ref()) {
-            let out = Mat::from_fn(p, p, |a, b| l_c_inv[(a, b)] / d[b]);
-            if so_linalg::validate_finite_mat("inverse", out.as_ref()).is_ok() {
-                return Ok(out);
+    } else {
+        let active_rows: Vec<usize> = (0..n).filter(|&i| weights[i] > 0.0).collect();
+        if !active_rows.is_empty() {
+            let rhs = Mat::from_fn(p, active_rows.len(), |a, k| {
+                x_centered_rm[active_rows[k] * p + a]
+            });
+            let z_mat = eq_chol.solve_lower_mat(rhs.as_ref())?;
+            for (k, &i) in active_rows.iter().enumerate() {
+                for a in 0..p {
+                    z_rm[i * p + a] = z_mat[(a, k)];
+                }
             }
         }
     }
-
-    let eig = SymEigSolver::factor(c.as_ref()).map_err(|_| {
-        SoError::SingularMatrix(format!(
-            "{context}: failed to factor Breslow null Fisher information"
-        ))
-    })?;
-    let evals = eig.eigenvalues();
-    let evecs = eig.eigenvectors();
-    let lmax = evals.iter().copied().fold(0.0_f64, f64::max);
-    let tol = (p as f64) * 1e-12 * lmax.max(1e-300);
-    let mut out = Mat::<f64>::zeros(p, p);
-    for (k, &ev) in evals.iter().enumerate() {
-        if !ev.is_finite() || ev <= tol {
-            return Err(SoError::SingularMatrix(format!(
-                "{context}: Breslow null Fisher information is singular (min_eig={ev:.3e})"
-            )));
-        }
-        let inv_sqrt = 1.0 / ev.sqrt();
-        for b in 0..p {
-            out[(k, b)] = (evecs[(b, k)] * inv_sqrt) / d[b];
-        }
-    }
-    if so_linalg::validate_finite_mat("inverse", out.as_ref()).is_err() {
+    if validate_finite_slice("whitened Breslow covariates", &z_rm).is_err() {
         return Err(SoError::NumericalInstability(format!(
             "{context}: non-finite whitening transform of Breslow null Fisher information"
         )));
     }
-    Ok(out)
+    Ok(z_rm)
 }
 
 /// Reject formula clauses unsupported by [`CoxPhModel`] (LHS response when `~` is present,
@@ -1928,7 +1901,7 @@ fn check_cox_loco_cr0<B, F>(
 ) -> SoResult<Vec<Option<String>>>
 where
     B: FnOnce(&[Option<usize>], usize) -> SoResult<Vec<f64>>,
-    F: FnMut(&[bool]) -> (usize, Mat<f64>),
+    F: FnMut(&[bool]) -> SoResult<(usize, Mat<f64>)>,
 {
     let p = info_null.nrows();
     let mut restrictions = vec![None; p];
@@ -1994,7 +1967,7 @@ where
         for (slot, &cl_opt) in excluded.iter_mut().zip(row_clusters.iter()) {
             *slot = cl_opt == Some(g);
         }
-        let (rem_events, info_mg) = eval_null_info_without(&excluded);
+        let (rem_events, info_mg) = eval_null_info_without(&excluded)?;
         if rem_events == 0 {
             for slot in &mut restrictions {
                 slot.get_or_insert_with(|| {
@@ -2024,7 +1997,7 @@ where
         }
 
         let mut c_mg = Mat::from_fn(p, p, |a, b| (info_mg[(a, b)] / d0[a]) / d0[b]);
-        symmetrize(&mut c_mg);
+        symmetrize(&mut c_mg)?;
         match SymEigSolver::factor(c_mg.as_ref()) {
             Ok(eig) => {
                 let evals = eig.eigenvalues();
@@ -2108,7 +2081,7 @@ impl CoxPhModel {
                 ),
             });
         }
-        let mut post = compute_cox_postfit(&prep, &newton.beta);
+        let mut post = compute_cox_postfit(&prep, &newton.beta)?;
         let robust_vcov_eq = compute_lin_wei_vcov(
             naive_vcov_eq.as_ref(),
             post.score_res.as_ref(),
@@ -2149,9 +2122,9 @@ impl CoxPhModel {
             .map(|(&b, &sj)| b / sj)
             .collect();
         let mut naive_vcov = Mat::from_fn(p, p, |a, b| (naive_vcov_eq[(a, b)] / s[a]) / s[b]);
-        symmetrize(&mut naive_vcov);
+        symmetrize(&mut naive_vcov)?;
         let mut robust_vcov = Mat::from_fn(p, p, |a, b| (robust_vcov_eq[(a, b)] / s[a]) / s[b]);
-        symmetrize(&mut robust_vcov);
+        symmetrize(&mut robust_vcov)?;
         let active_vcov = if use_robust {
             robust_vcov.clone()
         } else {
@@ -2198,7 +2171,7 @@ impl CoxPhModel {
         };
 
         let wald_stat = match invert_info_matrix(active_vcov_eq.as_ref()) {
-            Ok((v_inv, _)) => quad_form(&newton.beta, v_inv.as_ref()).max(0.0),
+            Ok((v_inv, _)) => quad_form(&newton.beta, v_inv.as_ref())?.max(0.0),
             Err(_) => 0.0,
         };
         let wald_test = HypothesisTest {
@@ -2213,7 +2186,7 @@ impl CoxPhModel {
         };
 
         let score_stat = match invert_info_matrix(newton.info_null.as_ref()) {
-            Ok((i0_inv, _)) => quad_form(&newton.grad_null, i0_inv.as_ref()).max(0.0),
+            Ok((i0_inv, _)) => quad_form(&newton.grad_null, i0_inv.as_ref())?.max(0.0),
             Err(_) => 0.0,
         };
         let score_test = HypothesisTest {
@@ -2228,15 +2201,11 @@ impl CoxPhModel {
         };
 
         // Training Harrell concordance index (higher -eta = longer survival).
-        let neg_eta: Vec<f64> = (0..prep.n)
-            .map(|i| {
-                let row = prep.row(i);
-                -row.iter()
-                    .zip(newton.beta.iter())
-                    .map(|(&xij, &bj)| xij * bj)
-                    .sum::<f64>()
-            })
-            .collect();
+        let x_rm = mat_ref_row_major(&prep.x_centered_rm, prep.n, p)?;
+        let mut neg_eta = mat_vec_mul(x_rm, &newton.beta)?;
+        for v in &mut neg_eta {
+            *v = -*v;
+        }
         let concordance = concordance_index(durations, events, &neg_eta).unwrap_or(0.5);
 
         let scaled_schoenfeld = post.scaled_schoenfeld(&beta_orig, naive_vcov.as_ref())?;
@@ -2462,7 +2431,7 @@ impl CoxPhModel {
             });
         }
 
-        let post = compute_cox_postfit(&prep, &newton.beta);
+        let post = compute_cox_postfit(&prep, &newton.beta)?;
         let s = &prep.col_scales;
         let beta_orig: Vec<f64> = newton
             .beta
@@ -2472,18 +2441,18 @@ impl CoxPhModel {
             .collect();
 
         // Solve exact dfbeta signed contributions c_i = I(beta_hat)^{-1} (w_i * R_i^score)
-        // in equilibrated coordinates via Cholesky, then unscale by exact power-of-two `s[j]`.
+        // in equilibrated coordinates via batched Cholesky solve, then unscale by exact pow2 `s[j]`.
         let n_active = active_indices.len();
+        let u_mat = Mat::from_fn(p, n_active, |j, act_pos| {
+            let orig_i = active_indices[act_pos];
+            prep.weights[orig_i] * post.score_res[(orig_i, j)]
+        });
+        let c_mat = fisher.solve_mat(u_mat.as_ref())?;
         let mut c_cols = vec![vec![0.0_f64; n_active]; p];
-        let mut u_eq = vec![0.0_f64; p];
-        for (act_pos, &orig_i) in active_indices.iter().enumerate() {
-            let wi = prep.weights[orig_i];
-            for (j, slot) in u_eq.iter_mut().enumerate() {
-                *slot = wi * post.score_res[(orig_i, j)];
-            }
-            let c_eq = fisher.solve(&u_eq)?;
-            for j in 0..p {
-                let cij = c_eq[j] / s[j];
+        for j in 0..p {
+            let sj = s[j];
+            for act_pos in 0..n_active {
+                let cij = c_mat[(j, act_pos)] / sj;
                 if !cij.is_finite() {
                     return Err(SoError::NumericalInstability(format!(
                         "CoxPhModel::estimate_all: non-finite signed contribution at active row {act_pos}, covariate {j}"
@@ -2512,7 +2481,7 @@ impl CoxPhModel {
                     newton.info_null.clone()
                 } else {
                     let none_excl = vec![false; n];
-                    prep.eval_null_info_with_method(&none_excl, TieMethod::Breslow)
+                    prep.eval_null_info_with_method(&none_excl, TieMethod::Breslow)?
                         .1
                 };
                 prep.compute_breslow_cluster_bounds(
@@ -2708,13 +2677,13 @@ impl CoxPhFit {
         }
         validate_finite_mat("x", x)?;
         let n = x.nrows();
-        let mut out = Vec::with_capacity(n);
-        for i in 0..n {
-            let mut lin = 0.0_f64;
-            for j in 0..p {
-                lin += (x[(i, j)] - self.x_mean[j]) * self.coefficients[j];
-            }
-            out.push(lin.exp());
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let x_c = Mat::from_fn(n, p, |i, j| x[(i, j)] - self.x_mean[j]);
+        let mut out = mat_vec_mul(x_c.as_ref(), &self.coefficients)?;
+        for v in &mut out {
+            *v = v.exp();
         }
         Ok(out)
     }
@@ -2734,16 +2703,10 @@ impl CoxPhFit {
             });
         }
         validate_finite_mat("x", x)?;
-        let n = x.nrows();
-        let mut out = Vec::with_capacity(n);
-        for i in 0..n {
-            let mut lin = 0.0_f64;
-            for j in 0..p {
-                lin += x[(i, j)] * self.coefficients[j];
-            }
-            out.push(lin);
+        if x.nrows() == 0 {
+            return Ok(Vec::new());
         }
-        Ok(out)
+        mat_vec_mul(x, &self.coefficients)
     }
 
     /// Predict subject-specific survival probabilities $\hat{S}(t \mid x_i) = \exp(-\hat{H}_{0,s}(t) e^{x_i^\top \hat{\beta}})$
@@ -2912,9 +2875,10 @@ fn cox_zph_core(input: &ZphCoreInput<'_>) -> SoResult<CoxZphResult> {
     };
 
     let d_f = d as f64;
-    let g_mean = g.iter().sum::<f64>() / d_f;
-    let g_centered: Vec<f64> = g.iter().map(|&v| v - g_mean).collect();
-    let g_ss: f64 = g_centered.iter().map(|&v| v * v).sum();
+    let g_parts = accurate_mean_and_residuals(&g)?;
+    let g_centered = g_parts.residuals;
+    let g_norm = l2_norm(&g_centered);
+    let g_ss = g_norm * g_norm;
     if g_ss <= 0.0 || !g_ss.is_finite() {
         return Err(SoError::InvalidInput(
             "cox_zph_test: transformed event times have zero variance".to_owned(),
@@ -2922,21 +2886,11 @@ fn cox_zph_core(input: &ZphCoreInput<'_>) -> SoResult<CoxZphResult> {
     }
 
     // u = sum_k (g_k - g_bar) s_k, where s_k are unscaled Schoenfeld residuals.
-    let mut u = vec![0.0_f64; p];
-    for (k, &gk) in g_centered.iter().enumerate() {
-        for (j, slot) in u.iter_mut().enumerate() {
-            *slot += gk * input.schoenfeld_residuals[(k, j)];
-        }
-    }
+    let u = mat_vec_mul(input.schoenfeld_residuals.transpose(), &g_centered)?;
 
     // Scaled Schoenfeld numerator v = I^{-1} u; global T = (d / g_ss) * u^T I^{-1} u.
     let v = mat_vec_mul(input.naive_vcov, &u)?;
-    let global_stat = ((d_f / g_ss)
-        * u.iter()
-            .zip(v.iter())
-            .map(|(&uj, &vj)| uj * vj)
-            .sum::<f64>())
-    .max(0.0);
+    let global_stat = ((d_f / g_ss) * dot(&u, &v)?).max(0.0);
     let global_df = p as f64;
     let global_test = HypothesisTest {
         test_name: "Grambsch-Therneau Global PH Test".to_owned(),
@@ -2951,6 +2905,7 @@ fn cox_zph_core(input: &ZphCoreInput<'_>) -> SoResult<CoxZphResult> {
 
     // Per-covariate chi-square T_j = (d / g_ss) * v_j^2 / (I^{-1})_{jj} and Pearson rho_j.
     let mut covariates = Vec::with_capacity(p);
+    let mut r_col = vec![0.0_f64; d];
     for j in 0..p {
         let var_j = input.naive_vcov[(j, j)];
         let chisq_j = if var_j > 0.0 {
@@ -2961,20 +2916,13 @@ fn cox_zph_core(input: &ZphCoreInput<'_>) -> SoResult<CoxZphResult> {
         let p_j = chisq_sf(chisq_j, 1.0)?;
 
         // Pearson correlation between g_centered and scaled_schoenfeld[:, j].
-        let mut r_mean = 0.0_f64;
-        for k in 0..d {
-            r_mean += input.scaled_schoenfeld_residuals[(k, j)];
+        for (k, dst) in r_col.iter_mut().enumerate() {
+            *dst = input.scaled_schoenfeld_residuals[(k, j)];
         }
-        r_mean /= d_f;
-        let mut cov_gr = 0.0_f64;
-        let mut r_ss = 0.0_f64;
-        for (k, &gk) in g_centered.iter().enumerate() {
-            let dr = input.scaled_schoenfeld_residuals[(k, j)] - r_mean;
-            cov_gr += gk * dr;
-            r_ss += dr * dr;
-        }
-        let rho_j = if r_ss > 0.0 {
-            (cov_gr / (g_ss * r_ss).sqrt()).clamp(-1.0, 1.0)
+        let r_parts = accurate_mean_and_residuals(&r_col)?;
+        let r_norm = l2_norm(&r_parts.residuals);
+        let rho_j = if r_norm > 0.0 {
+            (dot(&g_centered, &r_parts.residuals)? / (g_norm * r_norm)).clamp(-1.0, 1.0)
         } else {
             0.0
         };
@@ -3059,8 +3007,8 @@ pub fn cox_zph_test_with_coef(
             info[(j, j)] += lambda2;
         }
     }
-    let naive_vcov = invert_spd_fisher(info.as_ref(), "cox_zph_test_with_coef")?;
-    let post = compute_cox_postfit(&prep, &coef_eq);
+    let naive_vcov = invert_symmetric_spd(info.as_ref(), "cox_zph_test_with_coef")?;
+    let post = compute_cox_postfit(&prep, &coef_eq)?;
 
     let scaled_schoenfeld = post.scaled_schoenfeld(&coef_eq, naive_vcov.as_ref())?;
 
@@ -3183,19 +3131,15 @@ impl AgPrepared {
         need_info: bool,
     ) -> SoResult<(f64, Vec<f64>, Mat<f64>)> {
         let p = self.p;
+        let x_rm = mat_ref_row_major(&self.x_centered_rm, self.n, p)?;
         let mut eta = vec![0.0_f64; self.n];
-        for (i, slot) in eta.iter_mut().enumerate() {
-            let row = self.row(i);
-            let mut lin = 0.0_f64;
-            for (&xij, &bj) in row.iter().zip(beta.iter()) {
-                lin += xij * bj;
-            }
+        mat_vec_mul_into(x_rm, beta, &mut eta)?;
+        for &lin in &eta {
             if !lin.is_finite() || lin.abs() > 500.0 {
                 return Err(SoError::NumericalInstability(
                     "Andersen-Gill linear predictor overflowed safe exp range".to_owned(),
                 ));
             }
-            *slot = lin;
         }
 
         let mut ll = 0.0_f64;
@@ -3362,7 +3306,7 @@ impl AgPrepared {
                                 let base = a * p;
                                 for b in a..p {
                                     let v = s2[base + b] / s0 - xbar[a] * xbar[b];
-                                    info[(a, b)] += w_ev * v;
+                                    info[(b, a)] += w_ev * v;
                                 }
                             }
                         }
@@ -3385,7 +3329,7 @@ impl AgPrepared {
                                     let base = a * p;
                                     for b in a..p {
                                         let v = s2[base + b] / s0 - xbar[a] * xbar[b];
-                                        info[(a, b)] += v;
+                                        info[(b, a)] += v;
                                     }
                                 }
                             }
@@ -3399,7 +3343,7 @@ impl AgPrepared {
                                 eta_shift,
                                 m_ev,
                                 need_info,
-                            );
+                            )?;
                             ll += e_d - log_ed;
                             for a in 0..p {
                                 grad[a] += xd[a] - mu_d[a];
@@ -3407,7 +3351,7 @@ impl AgPrepared {
                             if need_info {
                                 for a in 0..p {
                                     for b in a..p {
-                                        info[(a, b)] += sig_d[(a, b)];
+                                        info[(b, a)] += sig_d[(b, a)];
                                     }
                                 }
                             }
@@ -3441,7 +3385,7 @@ impl AgPrepared {
                                         let c_ab =
                                             (s2[base + b] - d2[base + b]) + rem_frac * d2[base + b];
                                         let v = c_ab / a_l - xbar[a] * xbar[b];
-                                        info[(a, b)] += w_bar * v;
+                                        info[(b, a)] += w_bar * v;
                                     }
                                 }
                             }
@@ -3457,11 +3401,7 @@ impl AgPrepared {
         }
 
         if need_info {
-            for a in 0..p {
-                for b in (a + 1)..p {
-                    info[(b, a)] = info[(a, b)];
-                }
-            }
+            mirror_lower_to_upper_in_place(info.as_mut())?;
         }
 
         Ok((ll, grad, info))
@@ -3469,7 +3409,7 @@ impl AgPrepared {
 
     /// Evaluate observed null Fisher information $\hat{I}_{(-g)}(0)$ at $\beta = 0$ excluding
     /// episodes marked `excluded[i] == true`, returning `(remaining_events, info_minus_g)`.
-    fn eval_null_info_excluding(&self, excluded: &[bool]) -> (usize, Mat<f64>) {
+    fn eval_null_info_excluding(&self, excluded: &[bool]) -> SoResult<(usize, Mat<f64>)> {
         self.eval_null_info_with_method(excluded, self.tie_method)
     }
 
@@ -3480,7 +3420,7 @@ impl AgPrepared {
         &self,
         excluded: &[bool],
         tie_method: TieMethod,
-    ) -> (usize, Mat<f64>) {
+    ) -> SoResult<(usize, Mat<f64>)> {
         let p = self.p;
         let mut info = Mat::<f64>::zeros(p, p);
         let mut rem_events = 0usize;
@@ -3651,7 +3591,7 @@ impl AgPrepared {
                                 let base = a * p;
                                 for b in a..p {
                                     let v = s2[base + b] / s0 - xbar[a] * xbar[b];
-                                    info[(a, b)] += w_ev * v;
+                                    info[(b, a)] += w_ev * v;
                                 }
                             }
                         }
@@ -3672,7 +3612,7 @@ impl AgPrepared {
                                         let c_ab =
                                             (s2[base + b] - d2[base + b]) + rem_frac * d2[base + b];
                                         let v = c_ab / a_l - xbar[a] * xbar[b];
-                                        info[(a, b)] += w_bar * v;
+                                        info[(b, a)] += w_bar * v;
                                     }
                                 }
                             }
@@ -3686,12 +3626,8 @@ impl AgPrepared {
             }
         }
 
-        for a in 0..p {
-            for b in (a + 1)..p {
-                info[(b, a)] = info[(a, b)];
-            }
-        }
-        (rem_events, info)
+        mirror_lower_to_upper_in_place(info.as_mut())?;
+        Ok((rem_events, info))
     }
 
     /// Compute the exact 1-pass prefix-sum Breslow generalized cluster-leverage upper bound
@@ -3705,22 +3641,14 @@ impl AgPrepared {
         context: &str,
     ) -> SoResult<Vec<f64>> {
         let p = self.p;
-        let l_inv = whiten_breslow_null_info(info_breslow, context)?;
-        let mut z_rm = vec![0.0_f64; self.n * p];
-        for i in 0..self.n {
-            if self.weights[i] <= 0.0 {
-                continue;
-            }
-            let xi = self.row(i);
-            let dst = &mut z_rm[i * p..(i + 1) * p];
-            for (a, slot) in dst.iter_mut().enumerate() {
-                let mut acc = 0.0_f64;
-                for (b, &xb) in xi.iter().enumerate() {
-                    acc += l_inv[(a, b)] * xb;
-                }
-                *slot = acc;
-            }
-        }
+        let z_rm = whiten_rows_with_eq_chol(
+            &self.x_centered_rm,
+            &self.weights,
+            self.n,
+            p,
+            info_breslow,
+            context,
+        )?;
 
         let mut bounds = vec![0.0_f64; g_active];
         let mut active = vec![false; self.n];
@@ -3976,21 +3904,17 @@ impl AgPrepared {
 
 /// Compute per-stratum baseline hazards and exact O((n + m) log m) interval score residuals
 /// for Andersen–Gill counting-process Cox models via prefix-sum differences over `(start_i, stop_i]`.
-fn compute_ag_postfit(prep: &AgPrepared, beta: &[f64]) -> (Vec<StratumBaseline>, Mat<f64>) {
+fn compute_ag_postfit(
+    prep: &AgPrepared,
+    beta: &[f64],
+) -> SoResult<(Vec<StratumBaseline>, Mat<f64>)> {
     let n = prep.n;
     let p = prep.p;
 
+    let x_rm = mat_ref_row_major(&prep.x_centered_rm, n, p)?;
     let mut eta = vec![0.0_f64; n];
-    for (i, slot) in eta.iter_mut().enumerate() {
-        let row = prep.row(i);
-        *slot = row.iter().zip(beta.iter()).map(|(&x, &b)| x * b).sum();
-    }
-    let mean_linpred: f64 = prep
-        .x_mean
-        .iter()
-        .zip(beta.iter())
-        .map(|(&m, &b)| m * b)
-        .sum();
+    mat_vec_mul_into(x_rm, beta, &mut eta)?;
+    let mean_linpred = dot(&prep.x_mean, beta)?;
     let uncenter_scale = (-mean_linpred).exp();
 
     let mut baselines = Vec::with_capacity(prep.strata.len());
@@ -4203,7 +4127,7 @@ fn compute_ag_postfit(prep: &AgPrepared, beta: &[f64]) -> (Vec<StratumBaseline>,
         });
     }
 
-    (baselines, score_res)
+    Ok((baselines, score_res))
 }
 
 impl CoxTimeVarying {
@@ -4291,16 +4215,8 @@ impl CoxTimeVarying {
 
         let col_names = resolve_col_names(p, config.col_names.as_deref())?;
         let weights = validate_weights_opt(n, config.weights.as_deref())?;
-        let w_total: f64 = weights.iter().sum();
 
-        let mut x_mean = vec![0.0_f64; p];
-        for (j, mean_slot) in x_mean.iter_mut().enumerate() {
-            let mut acc = NeumaierSum::new();
-            for (i, &wi) in weights.iter().enumerate() {
-                acc.add(wi * x[(i, j)]);
-            }
-            *mean_slot = acc.sum() / w_total;
-        }
+        let x_mean = weighted_col_means(x, &weights)?;
         let mut x_centered_rm = Vec::with_capacity(n * p);
         for i in 0..n {
             for (j, &mj) in x_mean.iter().enumerate() {
@@ -4308,7 +4224,7 @@ impl CoxTimeVarying {
             }
         }
         let col_scales = if config.penalizer == 0.0 {
-            compute_centered_col_scales(&x_centered_rm, n, p, Some(&weights))
+            compute_centered_col_scales(&x_centered_rm, n, p, Some(&weights))?
         } else {
             vec![1.0_f64; p]
         };
@@ -4412,7 +4328,7 @@ impl CoxTimeVarying {
                 ),
             });
         }
-        let (baselines, mut score_res) = compute_ag_postfit(&prep, &newton.beta);
+        let (baselines, mut score_res) = compute_ag_postfit(&prep, &newton.beta)?;
 
         let cluster_slice = id_opt.or(config.clusters.as_deref());
         let robust_vcov_eq = compute_lin_wei_vcov(
@@ -4437,11 +4353,11 @@ impl CoxTimeVarying {
         let mut naive_vcov = Mat::from_fn(p, p, |a, b| {
             (naive_vcov_eq[(a, b)] / col_scales[a]) / col_scales[b]
         });
-        symmetrize(&mut naive_vcov);
+        symmetrize(&mut naive_vcov)?;
         let mut robust_vcov = Mat::from_fn(p, p, |a, b| {
             (robust_vcov_eq[(a, b)] / col_scales[a]) / col_scales[b]
         });
-        symmetrize(&mut robust_vcov);
+        symmetrize(&mut robust_vcov)?;
         let active_vcov = if use_robust {
             robust_vcov.clone()
         } else {
@@ -4471,7 +4387,7 @@ impl CoxTimeVarying {
             conf_int: None,
         };
         let wald_stat = match invert_info_matrix(active_vcov_eq.as_ref()) {
-            Ok((v_inv, _)) => quad_form(&newton.beta, v_inv.as_ref()).max(0.0),
+            Ok((v_inv, _)) => quad_form(&newton.beta, v_inv.as_ref())?.max(0.0),
             Err(_) => 0.0,
         };
         let wald_test = HypothesisTest {
@@ -4485,7 +4401,7 @@ impl CoxTimeVarying {
             conf_int: None,
         };
         let score_stat = match invert_info_matrix(newton.info_null.as_ref()) {
-            Ok((i0_inv, _)) => quad_form(&newton.grad_null, i0_inv.as_ref()).max(0.0),
+            Ok((i0_inv, _)) => quad_form(&newton.grad_null, i0_inv.as_ref())?.max(0.0),
             Err(_) => 0.0,
         };
         let score_test = HypothesisTest {
@@ -4672,23 +4588,15 @@ impl CoxTimeVarying {
         let active_subject_rows = rows.select_local_indices(&active_subjects)?;
 
         let col_names = resolve_col_names(p, eff_cfg.col_names.as_deref())?;
-        let w_total: f64 = weights.iter().sum();
 
-        let mut x_mean = vec![0.0_f64; p];
-        for (j, mean_slot) in x_mean.iter_mut().enumerate() {
-            let mut acc = NeumaierSum::new();
-            for (i, &wi) in weights.iter().enumerate() {
-                acc.add(wi * x[(i, j)]);
-            }
-            *mean_slot = acc.sum() / w_total;
-        }
+        let x_mean = weighted_col_means(x, &weights)?;
         let mut x_centered_rm = Vec::with_capacity(m * p);
         for i in 0..m {
             for (j, &mj) in x_mean.iter().enumerate() {
                 x_centered_rm.push(x[(i, j)] - mj);
             }
         }
-        let col_scales = compute_centered_col_scales(&x_centered_rm, m, p, Some(&weights));
+        let col_scales = compute_centered_col_scales(&x_centered_rm, m, p, Some(&weights))?;
         for i in 0..m {
             for (j, &sj) in col_scales.iter().enumerate() {
                 x_centered_rm[i * p + j] /= sj;
@@ -4784,7 +4692,7 @@ impl CoxTimeVarying {
             });
         }
 
-        let (_, score_res_eq) = compute_ag_postfit(&prep, &newton.beta);
+        let (_, score_res_eq) = compute_ag_postfit(&prep, &newton.beta)?;
         let beta_orig: Vec<f64> = newton
             .beta
             .iter()
@@ -4792,36 +4700,34 @@ impl CoxTimeVarying {
             .map(|(&b, &sj)| b / sj)
             .collect();
 
-        // Aggregate weighted episode score residuals per active subject with compensated summation.
+        // Aggregate weighted episode score residuals per active subject with exact-replay
+        // grouped summation and solve all dfbeta contributions in one batched Cholesky solve.
         let n_active_subj = active_subjects.len();
         let mut local_to_active_pos: BTreeMap<usize, usize> = BTreeMap::new();
         for (pos, &subj_loc) in active_subjects.iter().enumerate() {
             local_to_active_pos.insert(subj_loc, pos);
         }
-        let mut subj_score_sums: Vec<Vec<NeumaierSum>> = (0..n_active_subj)
-            .map(|_| vec![NeumaierSum::new(); p])
-            .collect();
+        let mut active_eps: Vec<(usize, usize)> = Vec::new();
         for i in 0..m {
-            let wi = prep.weights[i];
-            if wi <= 0.0 {
-                continue;
-            }
-            if let Some(&pos) = local_to_active_pos.get(&subject_local_ids[i]) {
-                for j in 0..p {
-                    subj_score_sums[pos][j].add(wi * score_res_eq[(i, j)]);
-                }
+            if prep.weights[i] > 0.0
+                && let Some(&pos) = local_to_active_pos.get(&subject_local_ids[i])
+            {
+                active_eps.push((i, pos));
             }
         }
+        let ep_w_scores = Mat::from_fn(active_eps.len(), p, |r, j| {
+            let (ep_i, _) = active_eps[r];
+            prep.weights[ep_i] * score_res_eq[(ep_i, j)]
+        });
+        let ep_codes: Vec<usize> = active_eps.iter().map(|&(_, pos)| pos).collect();
+        let subj_scores = group_sum_rows_coded(ep_w_scores.as_ref(), &ep_codes, n_active_subj)?;
+        let c_mat = fisher.solve_mat(subj_scores.as_ref().transpose())?;
 
         let mut c_cols = vec![vec![0.0_f64; n_active_subj]; p];
-        let mut u_eq = vec![0.0_f64; p];
-        for (pos, sums) in subj_score_sums.iter().enumerate() {
-            for (slot, s_acc) in u_eq.iter_mut().zip(sums.iter()) {
-                *slot = s_acc.sum();
-            }
-            let c_eq = fisher.solve(&u_eq)?;
-            for j in 0..p {
-                let cij = c_eq[j] / col_scales[j];
+        for j in 0..p {
+            let sj = col_scales[j];
+            for pos in 0..n_active_subj {
+                let cij = c_mat[(j, pos)] / sj;
                 if !cij.is_finite() {
                     return Err(SoError::NumericalInstability(format!(
                         "CoxTimeVarying::estimate_all: non-finite signed contribution at subject {pos}, covariate {j}"
@@ -4855,7 +4761,7 @@ impl CoxTimeVarying {
                     newton.info_null.clone()
                 } else {
                     let none_excl = vec![false; m];
-                    prep.eval_null_info_with_method(&none_excl, TieMethod::Breslow)
+                    prep.eval_null_info_with_method(&none_excl, TieMethod::Breslow)?
                         .1
                 };
                 prep.compute_breslow_cluster_bounds(
@@ -4955,6 +4861,199 @@ mod schoenfeld_tests {
         let huge = Mat::from_fn(2, 2, |i, j| if i == j { f64::MAX / 4. } else { 0. });
         assert!(matches!(post.scaled_schoenfeld(&[0., 0.], huge.as_ref()),
             Err(SoError::NumericalInstability(detail)) if detail.contains("Schoenfeld")));
+        Ok(())
+    }
+
+    #[test]
+    fn cox_breslow_cluster_bounds_pow2_scale_invariant_and_dense_parity() -> SoResult<()> {
+        let n = 12;
+        let p = 3;
+        let x_raw: Vec<f64> = (0..n)
+            .flat_map(|i| {
+                let t = i as f64;
+                [t * 0.3 - 1.5, (t * 0.7).sin(), ((i % 4) as f64) - 1.2]
+            })
+            .collect();
+        let x = so_linalg::mat_from_row_major(&x_raw, n, p)?;
+        let durations: Vec<f64> = (1..=n).map(|k| k as f64 * 0.5).collect();
+        let events: Vec<bool> = (0..n).map(|i| i % 3 != 0).collect();
+        let row_local_cl: Vec<Option<usize>> = (0..n).map(|i| Some(i % 4)).collect();
+        let cfg = CoxConfig {
+            tie_method: TieMethod::Breslow,
+            ..CoxConfig::default()
+        };
+
+        let prep = CoxPrepared::from_inputs(x.as_ref(), &durations, &events, &cfg)?;
+        let none_excl = vec![false; n];
+        let (_, info0) = prep.eval_null_info_with_method(&none_excl, TieMethod::Breslow)?;
+        let bounds_ref =
+            prep.compute_breslow_cluster_bounds(&row_local_cl, 4, info0.as_ref(), "test_bounds")?;
+
+        // Verify parity against dense Cholesky inverse whitening z_i = L^{-1} x_i.
+        let chol = so_linalg::CholeskySolver::factor(info0.as_ref())?;
+        let l_inv = chol.solve_lower_mat(Mat::<f64>::identity(p, p).as_ref())?;
+        let z_non_mat = whiten_rows_with_eq_chol(
+            &prep.x_centered_rm,
+            &prep.weights,
+            n,
+            p,
+            info0.as_ref(),
+            "test_dense_parity",
+        )?;
+        for i in 0..n {
+            let xi = prep.row(i);
+            let zi_dense = mat_vec_mul(l_inv.as_ref(), xi)?;
+            for a in 0..p {
+                let diff = (z_non_mat[i * p + a] - zi_dense[a]).abs();
+                let scale = zi_dense[a].abs().max(1.0);
+                assert!(
+                    diff <= 1e-13 * scale,
+                    "row {i} col {a} diff={diff:.3e} exceeds 1e-13 * {scale:.3e}"
+                );
+            }
+        }
+
+        // Direct EquilibratedCholesky pow2 scaling test (no pre-equilibration):
+        // X_{.,j} -> 2^{+/-200} X_{.,j} => I0 -> S I0 S (diagonals span 2^{-400}..2^{400}).
+        let s_pow2 = [2.0_f64.powi(200), 2.0_f64.powi(-200), 2.0_f64.powi(100)];
+        let mut x_rm_direct = prep.x_centered_rm.clone();
+        for i in 0..n {
+            for j in 0..p {
+                x_rm_direct[i * p + j] *= s_pow2[j];
+            }
+        }
+        let info0_direct = Mat::from_fn(p, p, |a, b| info0[(a, b)] * s_pow2[a] * s_pow2[b]);
+        let z_direct_s = whiten_rows_with_eq_chol(
+            &x_rm_direct,
+            &prep.weights,
+            n,
+            p,
+            info0_direct.as_ref(),
+            "test_direct_pow2",
+        )?;
+        for i in 0..n {
+            let norm_ref = l2_norm(&z_non_mat[i * p..(i + 1) * p]);
+            let norm_s = l2_norm(&z_direct_s[i * p..(i + 1) * p]);
+            let rel = (norm_s - norm_ref).abs() / norm_ref.max(1.0);
+            assert!(
+                rel <= 1e-12,
+                "row {i} direct pow2 whitened norm mismatch: ref={norm_ref} scaled={norm_s} rel={rel:.3e}"
+            );
+        }
+
+        // End-to-end CoxPrepared covariate pow2 scaling invariance X_{.,j} -> 2^{+/-200} X_{.,j}.
+        let x_scaled = Mat::from_fn(n, p, |i, j| x[(i, j)] * s_pow2[j]);
+        let prep_s = CoxPrepared::from_inputs(x_scaled.as_ref(), &durations, &events, &cfg)?;
+        let (_, info0_s) = prep_s.eval_null_info_with_method(&none_excl, TieMethod::Breslow)?;
+        let bounds_s = prep_s.compute_breslow_cluster_bounds(
+            &row_local_cl,
+            4,
+            info0_s.as_ref(),
+            "test_bounds_scaled",
+        )?;
+        for g in 0..4 {
+            let rel = (bounds_s[g] - bounds_ref[g]).abs() / bounds_ref[g].abs().max(1.0);
+            assert!(
+                rel <= 1e-12,
+                "cluster {g} pow2-scaled bound mismatch: ref={} scaled={} rel={rel:.3e}",
+                bounds_ref[g],
+                bounds_s[g]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cox_collinear_breslow_null_fisher_returns_singular_matrix() -> SoResult<()> {
+        let p = 3;
+        // Rank-2 SPD-boundary matrix with lmin <= p * 1e-12 * lmax (exact collinearity).
+        let info_collinear = so_linalg::mat_from_row_major(
+            &[1.0, 1.0, 0.2, 1.0, 1.0 + 1e-14, 0.2, 0.2, 0.2, 0.5],
+            p,
+            p,
+        )?;
+        let x_rm = [1.0, 2.0, 3.0];
+        let w = [1.0];
+        let res =
+            whiten_rows_with_eq_chol(&x_rm, &w, 1, p, info_collinear.as_ref(), "test_collinear");
+        assert!(
+            matches!(res, Err(SoError::SingularMatrix(_))),
+            "expected SingularMatrix on collinear Breslow null Fisher, got {res:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cox_extreme_weights_subnormal_equilibration_and_score_quad_form_regression() -> SoResult<()>
+    {
+        // Finding #7a: tiny weights 1e-170 * tiny x 1e-160 and huge weights 1e200 * huge x 1e150.
+        let x_tiny = so_linalg::mat_from_row_major(&[1e-160, 2e-160, 3e-160, 4e-160], 4, 1)?;
+        let w_tiny = [1e-170_f64; 4];
+        let m_tiny = weighted_col_means(x_tiny.as_ref(), &w_tiny)?;
+        assert!(
+            (m_tiny[0] - 2.5e-160).abs() <= 1e-15 * 2.5e-160,
+            "expected exact weighted mean 2.5e-160, got {:e}",
+            m_tiny[0]
+        );
+        let x_tiny_c = [-1.5e-160, -0.5e-160, 0.5e-160, 1.5e-160];
+        let s_tiny = compute_centered_col_scales(&x_tiny_c, 4, 1, Some(&w_tiny))?;
+        assert!(s_tiny[0].is_finite() && s_tiny[0] > 0.0);
+
+        let x_huge = so_linalg::mat_from_row_major(&[1e150, 2e150, 3e150, 4e150], 4, 1)?;
+        let w_huge = [1e200_f64; 4];
+        let m_huge = weighted_col_means(x_huge.as_ref(), &w_huge)?;
+        assert!(
+            (m_huge[0] - 2.5e150).abs() <= 1e-15 * 2.5e150,
+            "expected exact weighted mean 2.5e150, got {:e}",
+            m_huge[0]
+        );
+        let x_huge_c = [-1.5e150, -0.5e150, 0.5e150, 1.5e150];
+        let s_huge = compute_centered_col_scales(&x_huge_c, 4, 1, Some(&w_huge))?;
+        assert!(s_huge[0].is_finite() && s_huge[0] > 0.0);
+
+        // Finding #7b: subnormal design matrix equilibration never produces NaN/Inf.
+        let x_sub = so_linalg::mat_from_row_major(&[-1e-310, 0.0, 1e-310, 2e-310], 4, 1)?;
+        for center in [true, false] {
+            let (x_eq, centers, scales) = crate::utils::equilibrate_design(x_sub.as_ref(), center)?;
+            assert!(scales[0] >= f64::MIN_POSITIVE && (1.0 / scales[0]).is_finite());
+            assert!(centers[0].is_finite());
+            for i in 0..4 {
+                assert!(
+                    x_eq[(i, 0)].is_finite(),
+                    "subnormal equilibrate_design produced non-finite entry at row {i}"
+                );
+            }
+        }
+
+        // Finding #7c: Cox score test quad_form underflow maps to exact 0.0 (p_value = 1.0).
+        let x_sf = so_linalg::mat_from_row_major(&[1e-170, 1.0, -1.0, -1e-170], 4, 1)?;
+        let durations = [1.0, 2.0, 3.0, 4.0];
+        let events = [true, false, false, false];
+        let fit = CoxPhModel::fit(x_sf.as_ref(), &durations, &events, &CoxConfig::default())?;
+        assert_eq!(fit.score_test.statistic, 0.0);
+        assert_eq!(fit.score_test.p_value, 1.0);
+
+        // Proactive safe_gram_xtx check on mixed subnormal/normal score matrix.
+        let m_mix = so_linalg::mat_from_row_major(&[1e-200, 1.0, -1e-200, -1.0], 2, 2)?;
+        let g_mix = safe_gram_xtx(m_mix.as_ref())?;
+        assert_eq!(g_mix[(0, 0)], 0.0);
+        assert!((g_mix[(1, 1)] - 2.0).abs() <= 1e-15);
+        assert!((g_mix[(0, 1)] - 2e-200).abs() <= 1e-214);
+
+        // Regression (#113/#115): negative cancellation diagonal in solve_damped_spd returns a
+        // zero step (never SingularMatrix), allowing 1D monotone separation in CoxPhModel::fit
+        // to exit Newton and report NumericalInstability via validate_and_factor_cox_fisher.
+        let neg_info = so_linalg::mat_from_row_major(&[-1e-17], 1, 1)?;
+        assert_eq!(solve_damped_spd(neg_info.as_ref(), &[1.0])?, vec![0.0]);
+        let n_sep = 24;
+        let x_sep = Mat::from_fn(n_sep, 1, |i, _| (i as f64 - 12.0) / 5.0);
+        let d_sep: Vec<f64> = (1..=n_sep).map(|k| k as f64).collect();
+        let e_sep = vec![true; n_sep];
+        let sep_res = CoxPhModel::fit(x_sep.as_ref(), &d_sep, &e_sep, &CoxConfig::default());
+        assert!(
+            matches!(sep_res, Err(SoError::NumericalInstability(_))),
+            "expected NumericalInstability on 1D monotone separation, got {sep_res:?}"
+        );
         Ok(())
     }
 }

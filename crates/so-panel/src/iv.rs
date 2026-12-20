@@ -17,8 +17,9 @@ use so_core::{
 use so_dist::{ChiSquared, ContinuousDist, FisherF};
 use so_formula::{Formula, FormulaEncoding};
 use so_linalg::{
-    ColPivQrSolver, HdfeSpec, LuSolver, Mat, MatRef, SvdSolver, SymEigSolver, col_ref_from_slice,
-    col_to_vec, gram_xtx, mat_mul, mat_mul_t, mat_vec_mul, validate_finite_mat,
+    ColPivQrSolver, HdfeSpec, LuSolver, Mat, MatRef, SvdSolver, SymEigSolver, axpy,
+    col_ref_from_slice, col_to_vec, gram_xtx, l2_norm, mat_axpy_in_place, mat_mul, mat_mul_t,
+    mat_scal_in_place, mat_sub, mat_vec_mul, scal, validate_finite_mat,
 };
 use so_optim::{
     DiffObjective, LbfgsConfig, OptimConfig, ScalarObjective, brent_root_try, minimize_bfgs,
@@ -28,11 +29,12 @@ use so_optim::{
 use crate::panel::PanelVcovSpec;
 use crate::utils::{
     CoefTableInput, SandwichInputs, build_summary_table, chi2_sf, column_equilibrated_qr,
-    compute_panel_vcov, equilibrated_ls_vec, equilibrated_projected_qr_full_rank,
-    equilibrated_xtx_inv, exact_pow2_scale, has_constant_column, invert_symmetric,
-    is_fe_nested_in_cluster, mat_from_col_vecs, mat_to_col_vecs, normal_inference,
-    psd_pinv_with_rank, quad_form, resolve_col_names, serde_mat, solve_equilibrated_symmetric_lu,
-    std_errors_from_vcov, symmetrize, t_inference, validate_alpha, wald_linear_test,
+    column_scales, compute_panel_vcov, equilibrated_ls_vec, equilibrated_projected_qr_full_rank,
+    equilibrated_psd_quad_form, equilibrated_xtx_inv, exact_pow2_scale, has_constant_column,
+    invert_symmetric, is_fe_nested_in_cluster, mat_from_col_vecs, mat_to_col_vecs,
+    normal_inference, quad_form, resolve_col_names, safe_dot, safe_gram_xtx, safe_norm_sq,
+    serde_mat, solve_equilibrated_symmetric_lu, std_errors_from_vcov, symmetrize, t_inference,
+    validate_alpha, wald_linear_test,
 };
 
 /// Instrumental-variables estimator family.
@@ -557,15 +559,7 @@ impl IvModel {
 
         // First-stage projection via column-equilibrated rank-revealing QR of Z.
         let l_z = z_mat.ncols();
-        let mut z_scales = Vec::with_capacity(l_z);
-        for j in 0..l_z {
-            let mut ss = 0.0_f64;
-            for i in 0..n {
-                let v = z_mat[(i, j)];
-                ss += v * v;
-            }
-            z_scales.push(exact_pow2_scale(ss.sqrt()));
-        }
+        let z_scales = column_scales(z_mat.as_ref(), 1.0)?;
         let z_eq = Mat::from_fn(n, l_z, |i, j| z_mat[(i, j)] / z_scales[j]);
         let qr_z = ColPivQrSolver::factor(z_eq.as_ref(), None)?;
         let z_rank = qr_z.rank();
@@ -611,7 +605,7 @@ impl IvModel {
         let (coefficients, vcov, df_t_opt, kappa, gmm_objective) = match config.estimator {
             IvEstimator::TwoSls => {
                 let resid = compute_resid(&y_w, x_mat.as_ref(), &beta_2sls)?;
-                let rss: f64 = resid.iter().map(|&e| e * e).sum();
+                let rss: f64 = safe_norm_sq(&resid)?;
                 let sigma2 = if config.small_sample {
                     rss / df_resid
                 } else {
@@ -655,24 +649,20 @@ impl IvModel {
                     _ => kappa_min,
                 };
 
-                let xtx = gram_xtx(x_mat.as_ref())?;
+                let mut h_k = gram_xtx(x_mat.as_ref())?;
                 let xhat_t_xhat = gram_xtx(x_hat.as_ref())?;
-                let mut h_k = Mat::from_fn(k, k, |i, j| {
-                    (1.0 - kappa_val) * xtx[(i, j)] + kappa_val * xhat_t_xhat[(i, j)]
-                });
-                symmetrize(&mut h_k);
-                let xty = mat_vec_mul(x_mat.as_ref().transpose(), &y_w)?;
+                mat_scal_in_place(1.0 - kappa_val, h_k.as_mut())?;
+                mat_axpy_in_place(kappa_val, xhat_t_xhat.as_ref(), h_k.as_mut())?;
+                symmetrize(&mut h_k)?;
+                let mut rhs_k = mat_vec_mul(x_mat.as_ref().transpose(), &y_w)?;
                 let xhat_ty = mat_vec_mul(x_hat.as_ref().transpose(), &y_w)?;
-                let rhs_k: Vec<f64> = xty
-                    .iter()
-                    .zip(xhat_ty.iter())
-                    .map(|(&a, &b)| (1.0 - kappa_val) * a + kappa_val * b)
-                    .collect();
+                scal(1.0 - kappa_val, &mut rhs_k);
+                axpy(kappa_val, &xhat_ty, &mut rhs_k)?;
                 let beta_k =
                     solve_equilibrated_symmetric_lu(h_k.as_ref(), &rhs_k, "IvModel k-class")?;
 
                 let resid = compute_resid(&y_w, x_mat.as_ref(), &beta_k)?;
-                let rss: f64 = resid.iter().map(|&e| e * e).sum();
+                let rss: f64 = safe_norm_sq(&resid)?;
                 let sigma2 = if config.small_sample {
                     rss / df_resid
                 } else {
@@ -738,7 +728,7 @@ impl IvModel {
         };
 
         let residuals = compute_resid(&y_w, x_mat.as_ref(), &coefficients)?;
-        let rss: f64 = residuals.iter().map(|&e| e * e).sum();
+        let rss: f64 = safe_norm_sq(&residuals)?;
         let sigma = (rss / df_resid).max(0.0).sqrt();
 
         let std_errors = std_errors_from_vcov(vcov.as_ref());
@@ -754,7 +744,7 @@ impl IvModel {
             let y_mean = y_w.iter().sum::<f64>() / (n as f64);
             y_w.iter().map(|&yi| (yi - y_mean).powi(2)).sum()
         } else {
-            y_w.iter().map(|&yi| yi * yi).sum()
+            safe_norm_sq(&y_w)?
         };
         let r_squared = if tss > 0.0 { 1.0 - rss / tss } else { 0.0 };
 
@@ -1026,26 +1016,13 @@ fn compute_liml_kappa(
         |i, j| if j == 0 { y[i] } else { x_endog[(i, j - 1)] },
     );
     // Column-equilibrate Y_1 = [y, X_endog] (eigenvalues of W_1^{-1} W_0 are strictly invariant).
-    let mut y1_scales = Vec::with_capacity(m_dim);
-    for j in 0..m_dim {
-        let mut ss = 0.0_f64;
-        for i in 0..n {
-            let v = y1_raw[(i, j)];
-            ss += v * v;
-        }
-        let norm = ss.sqrt();
-        y1_scales.push(if norm.is_finite() && norm > 0.0 {
-            exact_pow2_scale(norm)
-        } else {
-            1.0
-        });
-    }
+    let y1_scales = column_scales(y1_raw.as_ref(), 1.0)?;
     let y1 = Mat::from_fn(n, m_dim, |i, j| y1_raw[(i, j)] / y1_scales[j]);
 
     let m_x1_y1 = partial_out_exog(y1.as_ref(), x_exog)?;
     let coef_z = qr_z.solve_ls_mat(y1.as_ref())?;
     let proj_z = mat_mul(z_mat, coef_z.as_ref())?;
-    let m_z_y1 = Mat::from_fn(n, m_dim, |i, j| y1[(i, j)] - proj_z[(i, j)]);
+    let m_z_y1 = mat_sub(y1.as_ref(), proj_z.as_ref())?;
 
     let w0 = gram_xtx(m_x1_y1.as_ref())?;
     let w1 = gram_xtx(m_z_y1.as_ref())?;
@@ -1053,7 +1030,7 @@ fn compute_liml_kappa(
 
     let tmp = mat_mul(w1_inv_sqrt.as_ref(), w0.as_ref())?;
     let mut s_mat = mat_mul(tmp.as_ref(), w1_inv_sqrt.as_ref())?;
-    symmetrize(&mut s_mat);
+    symmetrize(&mut s_mat)?;
     let eig = SymEigSolver::factor(s_mat.as_ref())?;
     let kappa_min = eig.eigenvalues().first().copied().unwrap_or(1.0).max(1.0);
     Ok(kappa_min)
@@ -1093,8 +1070,8 @@ fn compute_moment_cov_ext(
             | PanelVcovSpec::HC2
             | PanelVcovSpec::HC3
             | PanelVcovSpec::HC4 => {
-                let mut s = gram_xtx(scores.as_ref())?;
-                symmetrize(&mut s);
+                let mut s = safe_gram_xtx(scores.as_ref())?;
+                symmetrize(&mut s)?;
                 Ok((s, Some(df_resid)))
             }
             _ => compute_panel_vcov(&SandwichInputs {
@@ -1110,18 +1087,18 @@ fn compute_moment_cov_ext(
 
     match spec {
         PanelVcovSpec::Homoskedastic => {
-            let rss: f64 = resid.iter().map(|&e| e * e).sum();
+            let rss: f64 = safe_norm_sq(resid)?;
             let s2 = rss / (n as f64);
-            let ztz = gram_xtx(z)?;
-            let mut s = Mat::from_fn(l, l, |i, j| s2 * ztz[(i, j)]);
-            symmetrize(&mut s);
+            let mut s = gram_xtx(z)?;
+            mat_scal_in_place(s2, s.as_mut())?;
+            symmetrize(&mut s)?;
             Ok((s, Some(df_resid)))
         }
         PanelVcovSpec::HC2 | PanelVcovSpec::HC3 | PanelVcovSpec::HC4 => {
             // Use HC0 on instrument moments (leverage of Z may equal 1 on dummies).
             let scores = Mat::from_fn(n, l, |i, j| z[(i, j)] * resid[i]);
-            let mut s = gram_xtx(scores.as_ref())?;
-            symmetrize(&mut s);
+            let mut s = safe_gram_xtx(scores.as_ref())?;
+            symmetrize(&mut s)?;
             Ok((s, Some(df_resid)))
         }
         _ => {
@@ -1270,7 +1247,7 @@ fn solve_iv_jive(ctx: &JiveSolveCtx<'_>) -> SoResult<(Vec<f64>, Mat<f64>, Option
     let beta = mat_vec_mul(a_inv.as_ref(), &wty)?;
 
     let resid = compute_resid(ctx.y, ctx.x, &beta)?;
-    let rss: f64 = resid.iter().map(|&e| e * e).sum();
+    let rss: f64 = safe_norm_sq(&resid)?;
     let sigma2 = if ctx.small_sample {
         rss / ctx.df_resid
     } else {
@@ -1283,7 +1260,7 @@ fn solve_iv_jive(ctx: &JiveSolveCtx<'_>) -> SoResult<(Vec<f64>, Mat<f64>, Option
         let meat = Mat::from_fn(k, k, |i, j| sigma2 * wtw[(i, j)]);
         let am = mat_mul(a_inv.as_ref(), meat.as_ref())?;
         let mut vcov = mat_mul_t(am.as_ref(), a_inv.as_ref())?;
-        symmetrize(&mut vcov);
+        symmetrize(&mut vcov)?;
         let df_t = if ctx.df_resid.is_finite() && ctx.df_resid > 0.0 {
             Some(ctx.df_resid)
         } else {
@@ -1344,7 +1321,7 @@ fn solve_iv_gmm(ctx: &GmmSolveCtx<'_>, steps: usize) -> SoResult<IvEstimateTuple
 
         let wztx = mat_mul(w_mat.as_ref(), ztx.as_ref())?;
         let mut denom = mat_mul(ztx.as_ref().transpose(), wztx.as_ref())?;
-        symmetrize(&mut denom);
+        symmetrize(&mut denom)?;
         let bread = invert_symmetric(denom.as_ref())?;
         let wzty = mat_vec_mul(w_mat.as_ref(), &zty)?;
         let rhs = mat_vec_mul(ztx.as_ref().transpose(), &wzty)?;
@@ -1366,7 +1343,7 @@ fn solve_iv_gmm(ctx: &GmmSolveCtx<'_>, steps: usize) -> SoResult<IvEstimateTuple
     let (s_final, df_t_opt) = compute_moment_cov(ctx.z, &resid, ctx.vcov_spec, ctx.df_resid_vcov)?;
     let wztx = mat_mul(w_mat.as_ref(), ztx.as_ref())?;
     let mut denom = mat_mul(ztx.as_ref().transpose(), wztx.as_ref())?;
-    symmetrize(&mut denom);
+    symmetrize(&mut denom)?;
     let bread = invert_symmetric(denom.as_ref())?;
 
     let q_mat = mat_mul(ztx.as_ref().transpose(), w_mat.as_ref())?; // k x l
@@ -1374,10 +1351,10 @@ fn solve_iv_gmm(ctx: &GmmSolveCtx<'_>, steps: usize) -> SoResult<IvEstimateTuple
     let meat = mat_mul_t(qs.as_ref(), q_mat.as_ref())?;
     let bm = mat_mul(bread.as_ref(), meat.as_ref())?;
     let mut vcov = mat_mul_t(bm.as_ref(), bread.as_ref())?;
-    symmetrize(&mut vcov);
+    symmetrize(&mut vcov)?;
 
     let g_vec = mat_vec_mul(ctx.z.transpose(), &resid)?;
-    let q_obj = quad_form(&g_vec, w_mat.as_ref()).max(0.0);
+    let q_obj = quad_form(&g_vec, w_mat.as_ref())?.max(0.0);
     Ok((beta, vcov, df_t_opt, q_obj))
 }
 
@@ -1397,7 +1374,7 @@ impl CueObjective<'_> {
         let (s_mat, _) = compute_moment_cov(self.z, &resid, self.vcov_spec, self.df_resid)?;
         let s_inv = invert_symmetric(s_mat.as_ref())?;
         let w = mat_vec_mul(s_inv.as_ref(), &g)?;
-        let q: f64 = g.iter().zip(w.iter()).map(|(&gi, &wi)| gi * wi).sum();
+        let q: f64 = safe_dot(&g, &w)?;
         Ok((q.max(0.0), resid, w))
     }
 }
@@ -1431,9 +1408,9 @@ impl DiffObjective for CueObjective<'_> {
             PanelVcovSpec::Homoskedastic => {
                 let dg_term = mat_vec_mul(self.ztx.as_ref().transpose(), &w)?;
                 let zw = mat_vec_mul(self.z, &w)?;
-                let zw_sq: f64 = zw.iter().map(|&v| v * v).sum();
-                let rss: f64 = resid.iter().map(|&e| e * e).sum();
-                let y_ss: f64 = self.y.iter().map(|&v| v * v).sum();
+                let zw_sq: f64 = safe_norm_sq(&zw)?;
+                let rss: f64 = safe_norm_sq(&resid)?;
+                let y_ss: f64 = safe_norm_sq(self.y)?;
                 let nf = n as f64;
                 let s_factor = if rss > 1e-30 * y_ss.max(f64::MIN_POSITIVE) {
                     (2.0 / nf) * zw_sq
@@ -1519,27 +1496,6 @@ impl DiffObjective for CueObjective<'_> {
     }
 }
 
-/// Exact power-of-two column RMS scaling factors for a matrix (`1.0` fallback on zero columns).
-fn col_rms_scales(m: MatRef<'_, f64>) -> Vec<f64> {
-    let n = m.nrows().max(1) as f64;
-    let p = m.ncols();
-    let mut scales = Vec::with_capacity(p);
-    for j in 0..p {
-        let mut ss = 0.0_f64;
-        for i in 0..m.nrows() {
-            let v = m[(i, j)];
-            ss += v * v;
-        }
-        let rms = (ss / n).sqrt();
-        scales.push(if rms > 0.0 && rms.is_finite() {
-            exact_pow2_scale(rms)
-        } else {
-            1.0
-        });
-    }
-    scales
-}
-
 fn solve_iv_cue(ctx: &GmmSolveCtx<'_>) -> SoResult<IvEstimateTuple> {
     let n = ctx.y.len();
     let k = ctx.x.ncols();
@@ -1547,14 +1503,10 @@ fn solve_iv_cue(ctx: &GmmSolveCtx<'_>) -> SoResult<IvEstimateTuple> {
 
     // Standardize y, X, and Z by exact power-of-two column RMS so CUE is strictly scale-invariant
     // and well-conditioned across arbitrary scales (e.g. 1e-14..1e14).
-    let sy_rms = (ctx.y.iter().map(|&v| v * v).sum::<f64>() / (n.max(1) as f64)).sqrt();
-    let sy = if sy_rms > 0.0 && sy_rms.is_finite() {
-        exact_pow2_scale(sy_rms)
-    } else {
-        1.0
-    };
-    let sx = col_rms_scales(ctx.x);
-    let sz = col_rms_scales(ctx.z);
+    let divisor = (n.max(1) as f64).sqrt();
+    let sy = exact_pow2_scale(l2_norm(ctx.y) / divisor);
+    let sx = column_scales(ctx.x, divisor)?;
+    let sz = column_scales(ctx.z, divisor)?;
 
     let y_std: Vec<f64> = ctx.y.iter().map(|&v| v / sy).collect();
     let x_std = Mat::from_fn(n, k, |i, j| ctx.x[(i, j)] / sx[j]);
@@ -1632,10 +1584,10 @@ fn solve_iv_cue(ctx: &GmmSolveCtx<'_>) -> SoResult<IvEstimateTuple> {
     let w_final_std = invert_symmetric(s_final_std.as_ref())?;
     let wztx_std = mat_mul(w_final_std.as_ref(), ztx_std.as_ref())?;
     let mut denom_std = mat_mul(ztx_std.as_ref().transpose(), wztx_std.as_ref())?;
-    symmetrize(&mut denom_std);
+    symmetrize(&mut denom_std)?;
     let vcov_std = invert_symmetric(denom_std.as_ref())?;
     let mut vcov = Mat::from_fn(k, k, |i, j| vcov_std[(i, j)] * (sy * sy) / (sx[i] * sx[j]));
-    symmetrize(&mut vcov);
+    symmetrize(&mut vcov)?;
 
     Ok((beta_cue, vcov, df_t, best_val))
 }
@@ -1662,9 +1614,7 @@ fn partial_out_exog(m: MatRef<'_, f64>, x_exog: Option<MatRef<'_, f64>>) -> SoRe
         let (qr, xe_eq, _) = column_equilibrated_qr(xe)?;
         let coef = qr.solve_ls_mat(m)?;
         let proj = mat_mul(xe_eq.as_ref(), coef.as_ref())?;
-        Ok(Mat::from_fn(m.nrows(), m.ncols(), |i, j| {
-            m[(i, j)] - proj[(i, j)]
-        }))
+        mat_sub(m, proj.as_ref())
     } else {
         Ok(m.to_owned_mat())
     }
@@ -1698,26 +1648,13 @@ fn compute_iv_diagnostics(inp: &IvDiagInputs<'_>) -> SoResult<IvDiagnostics> {
 
     // Equilibrate partialled excluded instruments using pre-partialled Z_excl column norms
     // so mixed-scale instruments stay full rank while redundant instruments stay near-zero.
-    let mut z_excl_scales = Vec::with_capacity(l2);
-    for j in 0..l2 {
-        let mut ss = 0.0_f64;
-        for i in 0..n {
-            let v = inp.z_excl[(i, j)];
-            ss += v * v;
-        }
-        let norm = ss.sqrt();
-        z_excl_scales.push(if norm.is_finite() && norm > 0.0 {
-            exact_pow2_scale(norm)
-        } else {
-            1.0
-        });
-    }
+    let z_excl_scales = column_scales(inp.z_excl, 1.0)?;
     let z2_tilde = Mat::from_fn(n, l2, |i, j| z2_tilde_raw[(i, j)] / z_excl_scales[j]);
 
     let qr_z2 = ColPivQrSolver::factor(z2_tilde.as_ref(), Some(1e-10))?;
     let pi2 = qr_z2.solve_ls_mat(x2_tilde.as_ref())?;
     let x2_proj = mat_mul(z2_tilde.as_ref(), pi2.as_ref())?;
-    let v_fs = Mat::from_fn(n, k2, |i, j| x2_tilde[(i, j)] - x2_proj[(i, j)]);
+    let v_fs = mat_sub(x2_tilde.as_ref(), x2_proj.as_ref())?;
     let bread_z2 = qr_z2.xtx_pinv()?;
     let hat_z2 = qr_z2.hat_diag()?;
 
@@ -1730,7 +1667,7 @@ fn compute_iv_diagnostics(inp: &IvDiagInputs<'_>) -> SoResult<IvDiagnostics> {
     for j in 0..k2 {
         let pi_j: Vec<f64> = (0..l2).map(|r| pi2[(r, j)]).collect();
         let v_j: Vec<f64> = (0..n).map(|i| v_fs[(i, j)]).collect();
-        let rss_j: f64 = v_j.iter().map(|&e| e * e).sum();
+        let rss_j: f64 = safe_norm_sq(&v_j)?;
         let s2_j = rss_j / df_z;
         let scores_j = Mat::from_fn(n, l2, |i, c| z2_tilde[(i, c)] * v_j[i]);
         let (vcov_j, dft_j) = compute_panel_vcov(&SandwichInputs {
@@ -1784,7 +1721,7 @@ fn compute_iv_diagnostics(inp: &IvDiagInputs<'_>) -> SoResult<IvDiagnostics> {
         .zip(y_ar_fit.iter())
         .map(|(&a, &b)| a - b)
         .collect();
-    let rss_ar: f64 = e_ar.iter().map(|&e| e * e).sum();
+    let rss_ar: f64 = safe_norm_sq(&e_ar)?;
     let s2_ar = rss_ar / df_z;
     let scores_ar = Mat::from_fn(n, l2, |i, c| z2_tilde[(i, c)] * e_ar[i]);
     let (vcov_ar, dft_ar) = compute_panel_vcov(&SandwichInputs {
@@ -1827,8 +1764,8 @@ fn compute_iv_diagnostics(inp: &IvDiagInputs<'_>) -> SoResult<IvDiagnostics> {
         {
             let coef_e = col_to_vec(qr_zfull.solve_ls(col_ref_from_slice(inp.resid))?.as_ref());
             let proj_e = mat_vec_mul(zfull_eq.as_ref(), &coef_e)?;
-            let num: f64 = proj_e.iter().map(|&v| v * v).sum();
-            let den: f64 = inp.resid.iter().map(|&v| v * v).sum();
+            let num: f64 = safe_norm_sq(&proj_e)?;
+            let den: f64 = safe_norm_sq(inp.resid)?;
             let sargan = if den > 0.0 && den.is_finite() {
                 ((n as f64) * num / den).max(0.0)
             } else {
@@ -1852,9 +1789,8 @@ fn compute_iv_diagnostics(inp: &IvDiagInputs<'_>) -> SoResult<IvDiagnostics> {
                 inp.vcov_spec,
                 inp.df_resid_vcov,
             )?;
-            let (s_pinv, _) = psd_pinv_with_rank(s_mat.as_ref(), 1e-10)?;
             let g_vec = mat_vec_mul(zfull_eq.as_ref().transpose(), inp.resid)?;
-            let j_stat = quad_form(&g_vec, s_pinv.as_ref()).max(0.0);
+            let (j_stat, _) = equilibrated_psd_quad_form(&g_vec, s_mat.as_ref(), 1e-10)?;
             let p_val = chi2_sf(j_stat, df_overid)?;
             Some(HypothesisTest {
                 test_name: "Hansen J overidentification test".to_owned(),
@@ -1876,9 +1812,8 @@ fn compute_iv_diagnostics(inp: &IvDiagInputs<'_>) -> SoResult<IvDiagnostics> {
             inp.df_resid_vcov,
             true,
         )?;
-        let (s_cent_pinv, _) = psd_pinv_with_rank(s_cent.as_ref(), 1e-10)?;
         let g_vec = mat_vec_mul(zfull_eq.as_ref().transpose(), inp.resid)?;
-        let j_cent = quad_form(&g_vec, s_cent_pinv.as_ref()).max(0.0);
+        let (j_cent, _) = equilibrated_psd_quad_form(&g_vec, s_cent.as_ref(), 1e-10)?;
         let p_val = chi2_sf(j_cent, df_overid)?;
         let centered_j = Some(HypothesisTest {
             test_name: "Centered Hansen J overidentification test".to_owned(),
@@ -1913,7 +1848,7 @@ fn compute_iv_diagnostics(inp: &IvDiagInputs<'_>) -> SoResult<IvDiagnostics> {
     let bread_aug = qr_aug.xtx_pinv()?;
     let hat_aug = qr_aug.hat_diag()?;
     let e_aug = compute_resid(inp.y, x_aug_eq.as_ref(), &beta_aug)?;
-    let s2_aug = e_aug.iter().map(|&e| e * e).sum::<f64>() / df_aug;
+    let s2_aug = safe_norm_sq(&e_aug)? / df_aug;
     let scores_aug = Mat::from_fn(n, k1 + 2 * k2, |i, j| x_aug_eq[(i, j)] * e_aug[i]);
     let (vcov_aug, dft_aug) = compute_panel_vcov(&SandwichInputs {
         bread: bread_aug.as_ref(),
@@ -1973,20 +1908,7 @@ fn compute_cragg_donald_f(
 ) -> SoResult<f64> {
     let n = v_fs.nrows();
     let k2 = x2_proj.ncols();
-    let mut v_scales = Vec::with_capacity(k2);
-    for j in 0..k2 {
-        let mut ss = 0.0_f64;
-        for i in 0..n {
-            let v = v_fs[(i, j)];
-            ss += v * v;
-        }
-        let norm = ss.sqrt();
-        v_scales.push(if norm.is_finite() && norm > 0.0 {
-            exact_pow2_scale(norm)
-        } else {
-            1.0
-        });
-    }
+    let v_scales = column_scales(v_fs, 1.0)?;
     let x2_proj_eq = Mat::from_fn(n, k2, |i, j| x2_proj[(i, j)] / v_scales[j]);
     let v_fs_eq = Mat::from_fn(n, k2, |i, j| v_fs[(i, j)] / v_scales[j]);
     let num_mat = gram_xtx(x2_proj_eq.as_ref())?;
@@ -1996,7 +1918,7 @@ fn compute_cragg_donald_f(
     let inv_sqrt = sym_inv_sqrt(sigma_vv.as_ref())?;
     let tmp = mat_mul(inv_sqrt.as_ref(), num_mat.as_ref())?;
     let mut g_mat = mat_mul(tmp.as_ref(), inv_sqrt.as_ref())?;
-    symmetrize(&mut g_mat);
+    symmetrize(&mut g_mat)?;
     let eig = SymEigSolver::factor(g_mat.as_ref())?;
     let min_ev = eig.eigenvalues().first().copied().unwrap_or(0.0).max(0.0);
     Ok(min_ev / (l2 as f64))
@@ -2016,34 +1938,8 @@ fn compute_kleibergen_paap_rk_f(
     // Column-equilibrate z2_tilde and v_fs (and transform Pi_2 -> D_z Pi_2 D_v^{-1})
     // so Kleibergen-Paap rk Wald F is strictly invariant to mixed scales across instruments
     // and endogenous regressors (e.g. [1e-12, 1e12]).
-    let mut z2_scales = Vec::with_capacity(l2);
-    for j in 0..l2 {
-        let mut ss = 0.0_f64;
-        for i in 0..n {
-            let v = z2_tilde[(i, j)];
-            ss += v * v;
-        }
-        let norm = ss.sqrt();
-        z2_scales.push(if norm.is_finite() && norm > 0.0 {
-            exact_pow2_scale(norm)
-        } else {
-            1.0
-        });
-    }
-    let mut v_scales = Vec::with_capacity(k2);
-    for j in 0..k2 {
-        let mut ss = 0.0_f64;
-        for i in 0..n {
-            let v = v_fs[(i, j)];
-            ss += v * v;
-        }
-        let norm = ss.sqrt();
-        v_scales.push(if norm.is_finite() && norm > 0.0 {
-            exact_pow2_scale(norm)
-        } else {
-            1.0
-        });
-    }
+    let z2_scales = column_scales(z2_tilde, 1.0)?;
+    let v_scales = column_scales(v_fs, 1.0)?;
     let z2_eq = Mat::from_fn(n, l2, |i, j| z2_tilde[(i, j)] / z2_scales[j]);
     let v_eq = Mat::from_fn(n, k2, |i, j| v_fs[(i, j)] / v_scales[j]);
     let pi2_eq = Mat::from_fn(l2, k2, |r, c| pi2[(r, c)] * z2_scales[r] / v_scales[c]);
@@ -2070,14 +1966,17 @@ fn compute_kleibergen_paap_rk_f(
     // Left orthogonal complement A_perp (l2 x q) spanning columns orthogonal to u[:, 0..k2-1].
     let q_dim = l2 - k2 + 1;
     let mut proj_perp = Mat::<f64>::identity(l2, l2);
-    for col in 0..(k2 - 1) {
-        for c in 0..l2 {
-            for r in 0..l2 {
-                proj_perp[(r, c)] -= u[(r, col)] * u[(c, col)];
-            }
-        }
+    if k2 > 1 {
+        let leading = u.subcols(0, k2 - 1).map_err(so_linalg::map_error)?;
+        so_linalg::ProductWorkspace::default().mul_into(
+            1.,
+            proj_perp.as_mut(),
+            -1.,
+            leading,
+            leading.transpose(),
+        )?;
     }
-    symmetrize(&mut proj_perp);
+    symmetrize(&mut proj_perp)?;
     let eig_p = SymEigSolver::factor(proj_perp.as_ref())?;
     let ep_vecs = eig_p.eigenvectors();
     // Largest q_dim eigenvalues are at the tail (ascending order).
@@ -2104,40 +2003,18 @@ fn compute_kleibergen_paap_rk_f(
         sigma2: Some(1.0),
         hat_diag: None,
     })?;
-    let (meat_pinv, _) = psd_pinv_with_rank(meat.as_ref(), 1e-10)?;
-    let rk_wald = quad_form(&lambda, meat_pinv.as_ref()).max(0.0);
+    let (rk_wald, _) = equilibrated_psd_quad_form(&lambda, meat.as_ref(), 1e-10)?;
     Ok(rk_wald / (l2 as f64))
 }
 
 fn sym_inv_sqrt(a: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
-    let d = a.nrows();
     let eig = SymEigSolver::factor(a)?;
-    let evals = eig.eigenvalues();
-    let evecs = eig.eigenvectors();
-    let max_ev = evals.iter().copied().fold(0.0_f64, f64::max);
-    if max_ev <= 0.0 || !max_ev.is_finite() {
+    if !eig.eigenvalues().iter().any(|&x| x > 0.0) {
         return Err(SoError::SingularMatrix(
-            "matrix has no positive eigenvalues for inverse square root".to_owned(),
+            "matrix has no positive eigenvalues for inverse square root".into(),
         ));
     }
-    let tol = 1e-12 * max_ev;
-    let mut out = Mat::<f64>::zeros(d, d);
-    for (k, &ev) in evals.iter().enumerate() {
-        if ev > tol {
-            let inv_s = 1.0 / ev.sqrt();
-            for c in 0..d {
-                let uck = evecs[(c, k)] * inv_s;
-                for r in c..d {
-                    let prod = evecs[(r, k)] * uck;
-                    out[(r, c)] += prod;
-                    if r != c {
-                        out[(c, r)] += prod;
-                    }
-                }
-            }
-        }
-    }
-    Ok(out)
+    eig.inv_sqrt_psd(1e-12)
 }
 
 /// Exact 1D Anderson–Rubin weak-IV robust confidence interval (`k2 == 1`).
@@ -2162,27 +2039,16 @@ fn compute_anderson_rubin_ci_1d(
         let py = mat_vec_mul(z2_tilde, &py_coef)?;
         let px = mat_vec_mul(z2_tilde, &px_coef)?;
 
-        let mut p_xx = 0.0_f64;
-        let mut p_xy = 0.0_f64;
-        let mut p_yy = 0.0_f64;
-        let mut m_xx = 0.0_f64;
-        let mut m_xy = 0.0_f64;
-        let mut m_yy = 0.0_f64;
-        for (((&yi, &xi), &pyi), &pxi) in y_tilde
-            .iter()
-            .zip(x2_tilde.iter())
-            .zip(py.iter())
-            .zip(px.iter())
-        {
-            let myi = yi - pyi;
-            let mxi = xi - pxi;
-            p_xx += pxi * pxi;
-            p_xy += pxi * pyi;
-            p_yy += pyi * pyi;
-            m_xx += mxi * mxi;
-            m_xy += mxi * myi;
-            m_yy += myi * myi;
-        }
+        let mut my = y_tilde.to_vec();
+        axpy(-1.0, &py, &mut my)?;
+        let mut mx = x2_tilde.to_vec();
+        axpy(-1.0, &px, &mut mx)?;
+        let p_xx = safe_norm_sq(&px)?;
+        let p_xy = safe_dot(&px, &py)?;
+        let p_yy = safe_norm_sq(&py)?;
+        let m_xx = safe_norm_sq(&mx)?;
+        let m_xy = safe_dot(&mx, &my)?;
+        let m_yy = safe_norm_sq(&my)?;
 
         let a_q = p_xx - tau * m_xx;
         let b_q = p_xy - tau * m_xy;
@@ -2211,15 +2077,14 @@ fn compute_anderson_rubin_ci_1d(
             .collect();
         let g = mat_vec_mul(z2_tilde.transpose(), &u)?;
         let (s_mat, _) = compute_moment_cov(z2_tilde, &u, vcov_spec, df_z)?;
-        let (s_pinv, _) = psd_pinv_with_rank(s_mat.as_ref(), 1e-10)?;
-        Ok(quad_form(&g, s_pinv.as_ref()).max(0.0) - crit)
+        let (ar_stat, _) = equilibrated_psd_quad_form(&g, s_mat.as_ref(), 1e-10)?;
+        Ok(ar_stat - crit)
     };
 
     // Check asymptotic limit as |beta| -> inf: corresponds to u = x2_tilde.
     let g_inf = mat_vec_mul(z2_tilde.transpose(), x2_tilde)?;
     let (s_inf, _) = compute_moment_cov(z2_tilde, x2_tilde, vcov_spec, df_z)?;
-    let (s_inf_pinv, _) = psd_pinv_with_rank(s_inf.as_ref(), 1e-10)?;
-    let ar_inf = quad_form(&g_inf, s_inf_pinv.as_ref()).max(0.0);
+    let (ar_inf, _) = equilibrated_psd_quad_form(&g_inf, s_inf.as_ref(), 1e-10)?;
     if ar_inf <= crit {
         return Ok((None, true));
     }
@@ -2227,9 +2092,9 @@ fn compute_anderson_rubin_ci_1d(
     // Center search at the 2SLS slope of y_tilde on x2_tilde using z2_tilde.
     let px_coef = col_to_vec(qr_z2.solve_ls(col_ref_from_slice(x2_tilde))?.as_ref());
     let px = mat_vec_mul(z2_tilde, &px_coef)?;
-    let num: f64 = px.iter().zip(y_tilde.iter()).map(|(&a, &b)| a * b).sum();
-    let den: f64 = px.iter().map(|&a| a * a).sum();
-    let x2_ss: f64 = x2_tilde.iter().map(|&v| v * v).sum();
+    let num: f64 = safe_dot(&px, y_tilde)?;
+    let den: f64 = safe_norm_sq(&px)?;
+    let x2_ss: f64 = safe_norm_sq(x2_tilde)?;
     let center = if den > 1e-24 * x2_ss.max(f64::MIN_POSITIVE) && den.is_finite() {
         num / den
     } else {
@@ -2241,7 +2106,7 @@ fn compute_anderson_rubin_ci_1d(
         return Ok((None, false));
     }
 
-    let y_ss: f64 = y_tilde.iter().map(|&v| v * v).sum();
+    let y_ss: f64 = safe_norm_sq(y_tilde)?;
     let beta_scale = center
         .abs()
         .max((y_ss / x2_ss.max(f64::MIN_POSITIVE)).sqrt())
@@ -2310,12 +2175,7 @@ fn compute_gmm_c_stat_core(
 
     // Equilibrate y, X, and Z_full by exact power-of-two column norms (C-statistic J_full - J_sub
     // is strictly invariant to positive column rescalings of Z, X, and scalar scaling of y).
-    let y_norm = y.iter().map(|&v| v * v).sum::<f64>().sqrt();
-    let sy = if y_norm.is_finite() && y_norm > 0.0 {
-        exact_pow2_scale(y_norm)
-    } else {
-        1.0
-    };
+    let sy = exact_pow2_scale(l2_norm(y));
     let y_eq: Vec<f64> = y.iter().map(|&v| v / sy).collect();
     let (_, x_eq, _) = column_equilibrated_qr(x)?;
     let (qr_zf, z_full_eq, _) = column_equilibrated_qr(z_full)?;
@@ -2344,32 +2204,32 @@ fn compute_gmm_c_stat_core(
     let zty_full = mat_vec_mul(z_full_eq.as_ref().transpose(), &y_eq)?;
     let wztx_f = mat_mul(w_full.as_ref(), ztx_full.as_ref())?;
     let mut denom_f = mat_mul(ztx_full.as_ref().transpose(), wztx_f.as_ref())?;
-    symmetrize(&mut denom_f);
+    symmetrize(&mut denom_f)?;
     let bread_f = invert_symmetric(denom_f.as_ref())?;
     let wzty_f = mat_vec_mul(w_full.as_ref(), &zty_full)?;
     let rhs_f = mat_vec_mul(ztx_full.as_ref().transpose(), &wzty_f)?;
     let beta_full = mat_vec_mul(bread_f.as_ref(), &rhs_f)?;
     let resid_full = compute_resid(&y_eq, x_eq.as_ref(), &beta_full)?;
     let g_full = mat_vec_mul(z_full_eq.as_ref().transpose(), &resid_full)?;
-    let j_full = quad_form(&g_full, w_full.as_ref()).max(0.0);
+    let j_full = quad_form(&g_full, w_full.as_ref())?.max(0.0);
 
     // Step 3: Restricted GMM using W_sub = (S_full[kept, kept])^{-1} (guarantees J_full >= J_sub).
     let z_sub = Mat::from_fn(n, l_sub, |i, j| z_full_eq[(i, kept_cols[j])]);
     let mut s_sub = Mat::from_fn(l_sub, l_sub, |r, c| s_full[(kept_cols[r], kept_cols[c])]);
-    symmetrize(&mut s_sub);
+    symmetrize(&mut s_sub)?;
     let w_sub = invert_symmetric(s_sub.as_ref())?;
     let ztx_sub = mat_mul(z_sub.as_ref().transpose(), x_eq.as_ref())?;
     let zty_sub = mat_vec_mul(z_sub.as_ref().transpose(), &y_eq)?;
     let wztx_s = mat_mul(w_sub.as_ref(), ztx_sub.as_ref())?;
     let mut denom_s = mat_mul(ztx_sub.as_ref().transpose(), wztx_s.as_ref())?;
-    symmetrize(&mut denom_s);
+    symmetrize(&mut denom_s)?;
     let bread_s = invert_symmetric(denom_s.as_ref())?;
     let wzty_s = mat_vec_mul(w_sub.as_ref(), &zty_sub)?;
     let rhs_s = mat_vec_mul(ztx_sub.as_ref().transpose(), &wzty_s)?;
     let beta_sub = mat_vec_mul(bread_s.as_ref(), &rhs_s)?;
     let resid_sub = compute_resid(&y_eq, x_eq.as_ref(), &beta_sub)?;
     let g_sub = mat_vec_mul(z_sub.as_ref().transpose(), &resid_sub)?;
-    let j_sub = quad_form(&g_sub, w_sub.as_ref()).max(0.0);
+    let j_sub = quad_form(&g_sub, w_sub.as_ref())?.max(0.0);
 
     let stat = (j_full - j_sub).max(0.0);
     let df = q as f64;

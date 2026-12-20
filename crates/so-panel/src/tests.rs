@@ -2167,3 +2167,596 @@ fn hausman_retains_original_positive_eigenspace() {
         Err(SoError::NumericalInstability(_))
     ));
 }
+
+/// Independent dense spectral pseudoinverse reference for BJS (2024) imputation ATT & SEs
+/// using exact minimum-norm `(D_0^T D_0)^+ b` via `SymEigSolver::psd_pinv_with_rank`.
+fn dense_bjs_reference(
+    y: &[f64],
+    unit_id: &[usize],
+    time_id: &[usize],
+    first_treat: &[Option<usize>],
+) -> (f64, f64, Vec<(isize, f64)>) {
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+    let unique_times: Vec<usize> = time_id
+        .iter()
+        .copied()
+        .collect::<BTreeSet<usize>>()
+        .into_iter()
+        .collect();
+    let time_to_idx: BTreeMap<usize, usize> = unique_times
+        .iter()
+        .enumerate()
+        .map(|(i, &t)| (t, i))
+        .collect();
+
+    let mut u0_rows = Vec::new();
+    let mut t1_rows = Vec::new();
+    for (i, (&t, &ft)) in time_id.iter().zip(first_treat.iter()).enumerate() {
+        if ft.is_some_and(|g| t >= g) {
+            t1_rows.push(i);
+        } else {
+            u0_rows.push(i);
+        }
+    }
+    let n0 = u0_rows.len();
+    let y0: Vec<f64> = u0_rows.iter().map(|&r| y[r]).collect();
+    let u0_raw: Vec<usize> = u0_rows.iter().map(|&r| unit_id[r]).collect();
+    let t0_raw: Vec<usize> = u0_rows.iter().map(|&r| time_id[r]).collect();
+
+    let mut u0_map = BTreeMap::new();
+    let mut u0_c = Vec::with_capacity(n0);
+    for &u in &u0_raw {
+        let next = u0_map.len();
+        u0_c.push(*u0_map.entry(u).or_insert(next));
+    }
+    let mut t0_map = BTreeMap::new();
+    let mut t0_c = Vec::with_capacity(n0);
+    for &t in &t0_raw {
+        let next = t0_map.len();
+        t0_c.push(*t0_map.entry(t).or_insert(next));
+    }
+    let nu = u0_map.len();
+    let nt = t0_map.len();
+    let dim = nu + nt;
+
+    // Dense incidence D_0 and Laplacian L = D_0^T D_0.
+    let mut d0 = Mat::<f64>::zeros(n0, dim);
+    for r in 0..n0 {
+        d0[(r, u0_c[r])] = 1.0;
+        d0[(r, nu + t0_c[r])] = 1.0;
+    }
+    let lap = so_linalg::gram_xtx(d0.as_ref()).expect("gram");
+    let eig = so_linalg::SymEigSolver::factor(lap.as_ref()).expect("eig");
+    let (lap_pinv, _) = eig.psd_pinv_with_rank(1e-12).expect("pinv");
+
+    // Dense minimum-norm FE fit: theta = L^+ D_0^T y_0.
+    let d0ty = so_linalg::mat_vec_mul(d0.as_ref().transpose(), &y0).expect("d0ty");
+    let fe_theta = so_linalg::mat_vec_mul(lap_pinv.as_ref(), &d0ty).expect("fe");
+    let f0 = so_linalg::mat_vec_mul(d0.as_ref(), &fe_theta).expect("f0");
+    let eps0: Vec<f64> = y0.iter().zip(f0.iter()).map(|(&a, &b)| a - b).collect();
+
+    // Connected components of Omega_0 via BFS.
+    let mut adj_u = vec![Vec::new(); nu];
+    let mut adj_t = vec![Vec::new(); nt];
+    for r in 0..n0 {
+        adj_u[u0_c[r]].push(t0_c[r]);
+        adj_t[t0_c[r]].push(u0_c[r]);
+    }
+    let mut u_comp = vec![usize::MAX; nu];
+    let mut t_comp = vec![usize::MAX; nt];
+    let mut cid = 0usize;
+    let mut q = VecDeque::new();
+    for ts in 0..nt {
+        if t_comp[ts] != usize::MAX {
+            continue;
+        }
+        t_comp[ts] = cid;
+        q.push_back((false, ts));
+        while let Some((is_u, node)) = q.pop_front() {
+            if is_u {
+                for &tn in &adj_u[node] {
+                    if t_comp[tn] == usize::MAX {
+                        t_comp[tn] = cid;
+                        q.push_back((false, tn));
+                    }
+                }
+            } else {
+                for &un in &adj_t[node] {
+                    if u_comp[un] == usize::MAX {
+                        u_comp[un] = cid;
+                        q.push_back((true, un));
+                    }
+                }
+            }
+        }
+        cid += 1;
+    }
+
+    let mut id_cells = Vec::new();
+    for &row in &t1_rows {
+        let Some(&uc) = u0_map.get(&unit_id[row]) else {
+            continue;
+        };
+        let Some(&tc) = t0_map.get(&time_id[row]) else {
+            continue;
+        };
+        if u_comp[uc] != t_comp[tc] {
+            continue;
+        }
+        let tau = y[row] - (fe_theta[uc] + fe_theta[nu + tc]);
+        let g = first_treat[row].unwrap_or(time_id[row]);
+        let ev = (time_to_idx[&time_id[row]] as isize) - (time_to_idx[&g] as isize);
+        id_cells.push((uc, tc, unit_id[row], g, time_id[row], ev, tau));
+    }
+    let n1 = id_cells.len();
+    let overall_att = id_cells.iter().map(|c| c.6).sum::<f64>() / (n1 as f64);
+
+    let mut gt_sums: BTreeMap<(usize, usize), (f64, usize)> = BTreeMap::new();
+    for c in &id_cells {
+        let e = gt_sums.entry((c.3, c.4)).or_insert((0.0, 0));
+        e.0 += c.6;
+        e.1 += 1;
+    }
+    let treated_eps: Vec<f64> = id_cells
+        .iter()
+        .map(|c| {
+            let (s, cnt) = gt_sums[&(c.3, c.4)];
+            if cnt >= 2 {
+                c.6 - s / (cnt as f64)
+            } else {
+                c.6 - overall_att
+            }
+        })
+        .collect();
+
+    let se_for = |w1: &[f64]| -> f64 {
+        let mut b = vec![0.0_f64; dim];
+        for (c, &wi) in id_cells.iter().zip(w1.iter()) {
+            b[c.0] -= wi;
+            b[nu + c.1] -= wi;
+        }
+        let x = so_linalg::mat_vec_mul(lap_pinv.as_ref(), &b).expect("pinv solve");
+        let mut unit_score: BTreeMap<usize, f64> = BTreeMap::new();
+        for ((c, &wi), &te) in id_cells.iter().zip(w1.iter()).zip(treated_eps.iter()) {
+            *unit_score.entry(c.2).or_insert(0.0) += wi * te;
+        }
+        for r in 0..n0 {
+            let v_r = x[u0_c[r]] + x[nu + t0_c[r]];
+            *unit_score.entry(u0_raw[r]).or_insert(0.0) += v_r * eps0[r];
+        }
+        unit_score.values().map(|&s| s * s).sum::<f64>().sqrt()
+    };
+
+    let w_all = vec![1.0 / (n1 as f64); n1];
+    let overall_se = se_for(&w_all);
+
+    let mut by_event: BTreeMap<isize, Vec<usize>> = BTreeMap::new();
+    for (idx, c) in id_cells.iter().enumerate() {
+        if c.5 >= 0 {
+            by_event.entry(c.5).or_default().push(idx);
+        }
+    }
+    let dyn_ses: Vec<(isize, f64)> = by_event
+        .into_iter()
+        .map(|(e, idxs)| {
+            let mut w = vec![0.0_f64; n1];
+            let wt = 1.0 / (idxs.len() as f64);
+            for i in idxs {
+                w[i] = wt;
+            }
+            (e, se_for(&w))
+        })
+        .collect();
+
+    (overall_att, overall_se, dyn_ses)
+}
+
+#[test]
+fn bjs_cg_matches_dense_minimum_norm_pseudoinverse() {
+    let mut rng = SoRng::seed(2026);
+    let mut y = Vec::new();
+    let mut unit_id = Vec::new();
+    let mut time_id = Vec::new();
+    let mut first_treat = Vec::new();
+
+    for u in 0..12usize {
+        let alpha = 0.6 * (u as f64) - 2.5;
+        let g = match u {
+            0..=3 => None,
+            4..=7 => Some(3usize),
+            _ => Some(4usize),
+        };
+        for t in 0..6usize {
+            // Make slightly unbalanced while keeping full connectivity.
+            if (u == 1 && t == 5) || (u == 6 && t == 0) {
+                continue;
+            }
+            let lambda = -0.4 * (t as f64) + 1.2;
+            let tau = match g {
+                Some(g0) if t >= g0 => 2.0 + 0.5 * ((t - g0) as f64),
+                _ => 0.0,
+            };
+            let eps = 0.35 * rng.standard_normal();
+            y.push(alpha + lambda + tau + eps);
+            unit_id.push(u);
+            time_id.push(t);
+            first_treat.push(g);
+        }
+    }
+
+    let cfg = BorusyakConfig {
+        hdfe_tol: 1e-12,
+        hdfe_max_iter: 10_000,
+        alpha: 0.05,
+    };
+    let fit = BorusyakImputation::fit(&y, &unit_id, &time_id, &first_treat, &cfg)
+        .expect("BJS fit should succeed");
+    let (ref_att, ref_se, ref_dyn) = dense_bjs_reference(&y, &unit_id, &time_id, &first_treat);
+
+    assert!(
+        (fit.overall_att - ref_att).abs() <= 1e-10 * ref_att.abs().max(1.0),
+        "ATT mismatch: got={} vs ref={}",
+        fit.overall_att,
+        ref_att
+    );
+    assert!(
+        (fit.overall_se - ref_se).abs() <= 1e-10 * ref_se.abs().max(1.0),
+        "SE mismatch: got={} vs ref={}",
+        fit.overall_se,
+        ref_se
+    );
+    assert_eq!(fit.dynamic_estimates.len(), ref_dyn.len());
+    for (est, &(e_ref, se_ref)) in fit.dynamic_estimates.iter().zip(ref_dyn.iter()) {
+        assert_eq!(est.event_time, e_ref);
+        assert!(
+            (est.std_error - se_ref).abs() <= 1e-10 * se_ref.abs().max(1.0),
+            "Dynamic SE mismatch at e={e_ref}: got={} vs ref={se_ref}",
+            est.std_error
+        );
+    }
+}
+
+#[test]
+fn bjs_disconnected_three_components_and_permutation_invariance() {
+    let mut rng = SoRng::seed(777);
+    let mut y = Vec::new();
+    let mut unit_id = Vec::new();
+    let mut time_id = Vec::new();
+    let mut first_treat = Vec::new();
+
+    // K = 3 strictly disconnected untreated bipartite components, each with identified treated cells.
+    for comp in 0..3usize {
+        let u_base = comp * 4;
+        let t_base = comp * 10;
+        for du in 0..4usize {
+            let u = u_base + du;
+            let alpha = (comp as f64) * 3.0 + 0.5 * (du as f64);
+            let g = if du >= 2 { Some(t_base + 2) } else { None };
+            for dt in 0..4usize {
+                let t = t_base + dt;
+                let lambda = -0.3 * (dt as f64) + (comp as f64);
+                let tau = if g.is_some_and(|g0| t >= g0) {
+                    1.5 + 0.4 * (comp as f64) + 0.25 * (dt.saturating_sub(2) as f64)
+                } else {
+                    0.0
+                };
+                let eps = 0.25 * rng.standard_normal();
+                y.push(alpha + lambda + tau + eps);
+                unit_id.push(u);
+                time_id.push(t);
+                first_treat.push(g);
+            }
+        }
+    }
+
+    let cfg = BorusyakConfig {
+        hdfe_tol: 1e-12,
+        hdfe_max_iter: 10_000,
+        alpha: 0.05,
+    };
+    let fit = BorusyakImputation::fit(&y, &unit_id, &time_id, &first_treat, &cfg)
+        .expect("K=3 disconnected untreated components must converge cleanly");
+    assert_eq!(fit.n_treated_unidentified, 0);
+
+    let (ref_att, ref_se, ref_dyn) = dense_bjs_reference(&y, &unit_id, &time_id, &first_treat);
+    assert!((fit.overall_att - ref_att).abs() <= 1e-10 * ref_att.abs().max(1.0));
+    assert!((fit.overall_se - ref_se).abs() <= 1e-10 * ref_se.abs().max(1.0));
+    for (est, &(_, se_ref)) in fit.dynamic_estimates.iter().zip(ref_dyn.iter()) {
+        assert!((est.std_error - se_ref).abs() <= 1e-10 * se_ref.abs().max(1.0));
+    }
+
+    // Permute unit IDs, swap component period blocks (preserving within-component order), and reverse rows.
+    let unit_perm = [7, 2, 11, 0, 9, 4, 1, 10, 6, 3, 8, 5];
+    let comp_time_remap = [20usize, 0, 10];
+    let remap_time = |t: usize| -> usize { comp_time_remap[t / 10] + (t % 10) };
+
+    let n = y.len();
+    let perm_rows: Vec<usize> = (0..n).rev().collect();
+    let y_p: Vec<f64> = perm_rows.iter().map(|&r| y[r]).collect();
+    let u_p: Vec<usize> = perm_rows.iter().map(|&r| unit_perm[unit_id[r]]).collect();
+    let t_p: Vec<usize> = perm_rows.iter().map(|&r| remap_time(time_id[r])).collect();
+    let g_p: Vec<Option<usize>> = perm_rows
+        .iter()
+        .map(|&r| first_treat[r].map(remap_time))
+        .collect();
+
+    let fit_p = BorusyakImputation::fit(&y_p, &u_p, &t_p, &g_p, &cfg)
+        .expect("permuted K=3 panel must succeed");
+    assert!(
+        (fit_p.overall_att - fit.overall_att).abs() <= 1e-11 * fit.overall_att.abs().max(1.0),
+        "permutation ATT drift: {} vs {}",
+        fit_p.overall_att,
+        fit.overall_att
+    );
+    assert!(
+        (fit_p.overall_se - fit.overall_se).abs() <= 1e-11 * fit.overall_se.abs().max(1.0),
+        "permutation SE drift: {} vs {}",
+        fit_p.overall_se,
+        fit.overall_se
+    );
+}
+
+#[test]
+fn bjs_cross_component_bridge_excluded_and_all_unidentified_errors() {
+    let mut y = Vec::new();
+    let mut unit_id = Vec::new();
+    let mut time_id = Vec::new();
+    let mut first_treat = Vec::new();
+
+    // Two strictly disconnected untreated components:
+    // Comp 0: units 0..3, periods 0..3 (unit 2 treated at t=2).
+    // Comp 1: units 3..6, periods 10..13 (unit 5 treated at t=12).
+    for (u_base, t_base) in [(0usize, 0usize), (3usize, 10usize)] {
+        for du in 0..3usize {
+            let u = u_base + du;
+            let g = if du == 2 { Some(t_base + 2) } else { None };
+            for dt in 0..3usize {
+                let t = t_base + dt;
+                let tau = if g.is_some_and(|g0| t >= g0) {
+                    2.5
+                } else {
+                    0.0
+                };
+                y.push(0.5 * (u as f64) + 0.3 * (t as f64) + tau + 0.05 * ((du + dt) as f64));
+                unit_id.push(u);
+                time_id.push(t);
+                first_treat.push(g);
+            }
+        }
+    }
+
+    let cfg = BorusyakConfig::default();
+    let base_fit =
+        BorusyakImputation::fit(&y, &unit_id, &time_id, &first_treat, &cfg).expect("base fit");
+    assert_eq!(base_fit.n_treated_identified, 2);
+    assert_eq!(base_fit.n_treated_unidentified, 0);
+
+    // Add a treated cell bridging Comp 0 unit (u=0) and Comp 1 period (t=12): u_comp[u] != t_comp[t].
+    let mut y_b = y.clone();
+    let mut u_b = unit_id.clone();
+    let mut t_b = time_id.clone();
+    let mut g_b = first_treat.clone();
+    y_b.push(999.0);
+    u_b.push(0);
+    t_b.push(12);
+    g_b.push(Some(12));
+
+    let bridge_fit =
+        BorusyakImputation::fit(&y_b, &u_b, &t_b, &g_b, &cfg).expect("bridge excluded");
+    assert_eq!(bridge_fit.n_treated_identified, 2);
+    assert_eq!(bridge_fit.n_treated_unidentified, 1);
+    assert!((bridge_fit.overall_att - base_fit.overall_att).abs() <= 1e-12);
+    assert!((bridge_fit.overall_se - base_fit.overall_se).abs() <= 1e-12);
+
+    // When the ONLY treated observation bridges two disconnected untreated components -> InsufficientObservations.
+    let mut y_only = Vec::new();
+    let mut u_only = Vec::new();
+    let mut t_only = Vec::new();
+    let mut g_only = Vec::new();
+    for (u_base, t_base) in [(0usize, 0usize), (3usize, 10usize)] {
+        for du in 0..2usize {
+            for dt in 0..2usize {
+                y_only.push((du + dt) as f64);
+                u_only.push(u_base + du);
+                t_only.push(t_base + dt);
+                g_only.push(None);
+            }
+        }
+    }
+    // Single cross-component treated cell.
+    y_only.push(5.0);
+    u_only.push(0);
+    t_only.push(10);
+    g_only.push(Some(10));
+
+    assert!(matches!(
+        BorusyakImputation::fit(&y_only, &u_only, &t_only, &g_only, &cfg),
+        Err(SoError::InsufficientObservations { .. })
+    ));
+}
+
+#[test]
+fn bjs_cg_max_iter_one_on_long_path_returns_convergence_failure() {
+    // 30-unit x 30-period untreated bipartite path graph (59 edges, 60 vertices).
+    // Setting untreated y = 0 lets HDFE demean converge immediately so the convergence
+    // failure is guaranteed to originate from the BJS Laplacian CG solve itself.
+    let m = 30usize;
+    let mut y = Vec::new();
+    let mut unit_id = Vec::new();
+    let mut time_id = Vec::new();
+    let mut first_treat = Vec::new();
+
+    for u in 0..m {
+        y.push(0.0);
+        unit_id.push(u);
+        time_id.push(u);
+        first_treat.push(None);
+        if u + 1 < m {
+            y.push(0.0);
+            unit_id.push(u);
+            time_id.push(u + 1);
+            first_treat.push(None);
+        }
+    }
+    // Identified treated cell linking the two opposite ends of the 60-vertex path.
+    y.push(3.0);
+    unit_id.push(0);
+    time_id.push(m - 1);
+    first_treat.push(Some(m - 1));
+
+    let cfg_fail = BorusyakConfig {
+        hdfe_tol: 1e-10,
+        hdfe_max_iter: 1,
+        alpha: 0.05,
+    };
+    assert!(matches!(
+        BorusyakImputation::fit(&y, &unit_id, &time_id, &first_treat, &cfg_fail),
+        Err(SoError::ConvergenceFailure { .. })
+    ));
+
+    let cfg_ok = BorusyakConfig {
+        hdfe_tol: 1e-10,
+        hdfe_max_iter: 10_000,
+        alpha: 0.05,
+    };
+    let fit = BorusyakImputation::fit(&y, &unit_id, &time_id, &first_treat, &cfg_ok)
+        .expect("path graph must converge with sufficient iterations");
+    assert!((fit.overall_att - 3.0).abs() <= 1e-12);
+}
+
+#[test]
+fn noiseless_tiny_scale_panel_iv_and_rdd_do_not_underflow_error() {
+    let mut rng = SoRng::seed(4242);
+    let n = 520usize; // >= 512 to exercise blocked dot/l2_norm subnormal threshold
+    let scale = 1e-155_f64;
+
+    // 1. Noiseless FeOlsModel (unweighted and weighted) at 1e-155 scale -> ~1e-171 rounding residuals.
+    let mut firms = Vec::with_capacity(n);
+    let mut years = Vec::with_capacity(n);
+    let mut x_vec = Vec::with_capacity(n);
+    let mut y_fe = Vec::with_capacity(n);
+    let mut w_fe = Vec::with_capacity(n);
+    for i in 0..n {
+        let f = i / 10;
+        let t = i % 10;
+        let xv = rng.standard_normal();
+        firms.push(f);
+        years.push(t);
+        x_vec.push(xv);
+        y_fe.push(scale * (2.5 * xv + 0.3 * (f as f64) - 0.2 * (t as f64)));
+        w_fe.push(1.0 + 0.1 * ((i % 5) as f64));
+    }
+    let x_fe = Mat::from_fn(n, 1, |i, _| x_vec[i]);
+    let fit_unw = FeOlsModel::fit(
+        &y_fe,
+        x_fe.as_ref(),
+        &[&firms, &years],
+        &FeOlsConfig::default(),
+    )
+    .expect("noiseless 1e-155 unweighted FeOls must not fail with NumericalInstability");
+    assert!((fit_unw.coefficients[0] / scale - 2.5).abs() <= 1e-10);
+
+    let cfg_w = FeOlsConfig {
+        weights: Some(w_fe),
+        ..FeOlsConfig::default()
+    };
+    let fit_w = FeOlsModel::fit(&y_fe, x_fe.as_ref(), &[&firms, &years], &cfg_w)
+        .expect("noiseless 1e-155 weighted FeOls must not fail with NumericalInstability");
+    assert!((fit_w.coefficients[0] / scale - 2.5).abs() <= 1e-10);
+
+    // 2. Noiseless IvModel (2SLS & LIML) at n = 520 and 1e-155 outcome scale.
+    let x_exog = Mat::from_fn(n, 1, |_, _| 1.0);
+    let z_excl = Mat::from_fn(n, 2, |i, j| {
+        if j == 0 {
+            ((i % 17) as f64) - 8.0
+        } else {
+            (((i * 3) % 19) as f64) - 9.0
+        }
+    });
+    let x_endog = Mat::from_fn(n, 1, |i, _| {
+        0.7 * z_excl[(i, 0)] - 0.4 * z_excl[(i, 1)] + 0.2 * rng.standard_normal()
+    });
+    let y_iv: Vec<f64> = (0..n)
+        .map(|i| scale * (1.2 + 3.0 * x_endog[(i, 0)]))
+        .collect();
+    for est in [IvEstimator::TwoSls, IvEstimator::Liml] {
+        let iv_fit = IvModel::fit(
+            &y_iv,
+            Some(x_exog.as_ref()),
+            x_endog.as_ref(),
+            z_excl.as_ref(),
+            &IvConfig {
+                estimator: est,
+                ..IvConfig::default()
+            },
+        )
+        .expect("noiseless 1e-155 IV must not fail with NumericalInstability");
+        assert!((iv_fit.coefficients[1] / scale - 3.0).abs() <= 1e-10);
+    }
+
+    // 3. Noiseless Sharp RDD at 1e-155 outcome scale.
+    let n_rdd = 120usize;
+    let r_var: Vec<f64> = (0..n_rdd)
+        .map(|i| -1.0 + 2.0 * (i as f64) / ((n_rdd - 1) as f64))
+        .collect();
+    let y_rdd: Vec<f64> = r_var
+        .iter()
+        .map(|&r| scale * (1.0 + 0.5 * r + if r >= 0.0 { 2.0 } else { 0.0 }))
+        .collect();
+    let rdd_fit = RddModel::fit(&y_rdd, &r_var, None, 0.0, &RddConfig::default())
+        .expect("noiseless 1e-155 RDD must not fail with NumericalInstability");
+    assert!((rdd_fit.tau_conventional / scale - 2.0).abs() <= 1e-10);
+}
+
+#[test]
+fn subnormal_active_weights_preserve_exact_mantissa_ratios() {
+    // Subnormal weights with non-power-of-two w_max = 1.5e-309 (< f64::MIN_POSITIVE) and
+    // finite reciprocal sum (sum_w ~ 4e-308, 1/sum_w ~ 2.5e307) must be scaled by an exact
+    // power of two (`exact_pow2_scale(w_max) = 2^-1026`) so mantissa ratios match dyadic-scaled
+    // normal weights bit-for-bit (0 ULP).
+    let n = 32usize;
+    let x = Mat::from_fn(n, 2, |i, j| if j == 0 { 1.0 } else { (i as f64) - 15.5 });
+    let y: Vec<f64> = (0..n)
+        .map(|i| 1.2 + 0.7 * (i as f64) + (((i * 7) % 5) as f64) * 0.15)
+        .collect();
+    let w_sub: Vec<f64> = (0..n)
+        .map(|i| if i % 2 == 0 { 1.5e-309 } else { 1.0e-309 })
+        .collect();
+    assert!(w_sub.iter().all(|&w| w > 0.0 && w < f64::MIN_POSITIVE));
+    let w_norm: Vec<f64> = w_sub
+        .iter()
+        .map(|&w| so_linalg::scale_by_pow2_exp(w, 1026))
+        .collect();
+
+    let fit_sub = FeOlsModel::fit(
+        &y,
+        x.as_ref(),
+        &[],
+        &FeOlsConfig {
+            weights: Some(w_sub),
+            ..FeOlsConfig::default()
+        },
+    )
+    .expect("subnormal weighted FeOls fit");
+    let fit_norm = FeOlsModel::fit(
+        &y,
+        x.as_ref(),
+        &[],
+        &FeOlsConfig {
+            weights: Some(w_norm),
+            ..FeOlsConfig::default()
+        },
+    )
+    .expect("dyadic-scaled normal weighted FeOls fit");
+
+    for j in 0..2 {
+        assert_eq!(
+            fit_sub.coefficients[j].to_bits(),
+            fit_norm.coefficients[j].to_bits(),
+            "subnormal weight mantissa drift at coef {j}: {} vs {}",
+            fit_sub.coefficients[j],
+            fit_norm.coefficients[j]
+        );
+    }
+}

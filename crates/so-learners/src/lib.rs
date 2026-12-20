@@ -21,6 +21,7 @@
     )
 )]
 
+pub(crate) mod arbor;
 pub mod forest;
 pub mod gbdt;
 pub mod grf;

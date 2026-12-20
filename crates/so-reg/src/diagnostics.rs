@@ -9,7 +9,7 @@ use so_core::{
 use so_dist::{ChiSquared, ContinuousDist, FisherF};
 use so_linalg::{
     ColPivQrSolver, Mat, MatRef, accurate_mean_and_residuals, col_ref_from_slice, col_to_vec,
-    mat_mul, mat_mul_t, mat_vec_mul, validate_finite_mat,
+    inf_norm, l2_norm, mat_mul, mat_mul_t, mat_vec_mul, validate_finite_mat,
 };
 
 use crate::linear::LinearFit;
@@ -58,7 +58,7 @@ fn auxiliary_lm_f_test(
     }
 
     // Power-of-two scale target so RSS/TSS are immune to overflow/underflow at extreme scales.
-    let max_t = target.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    let max_t = inf_norm(target);
     let t_scale = if max_t > 0.0 && max_t.is_finite() {
         so_linalg::exact_pow2_scale(max_t)
     } else {
@@ -172,16 +172,7 @@ pub fn white_test(x: MatRef<'_, f64>, resid: &[f64]) -> SoResult<LmFTestResult> 
             *slot = x[(i, j)];
         }
         let parts = accurate_mean_and_residuals(&col_buf)?;
-        let max_r = parts
-            .residuals
-            .iter()
-            .fold(0.0_f64, |acc, &r| acc.max(r.abs()));
-        if max_r == 0.0 || !max_r.is_finite() {
-            continue;
-        }
-        let s = so_linalg::exact_pow2_scale(max_r);
-        let ss: f64 = parts.residuals.iter().map(|&r| (r / s).powi(2)).sum();
-        let sd = s * (ss / nf).sqrt();
+        let sd = l2_norm(&parts.residuals) / nf.sqrt();
         if sd > 0.0 && sd.is_finite() {
             std_cols.push(parts.residuals.into_iter().map(|r| r / sd).collect());
         }
@@ -251,11 +242,11 @@ pub fn goldfeld_quandt_test(
         });
     }
 
-    let x1 = Mat::from_fn(n1, p, |i, j| x[(i, j)]);
-    let x2 = Mat::from_fn(n2, p, |i, j| x[(split_idx + i, j)]);
+    let x1 = x.subrows(0, n1).map_err(so_linalg::map_error)?;
+    let x2 = x.subrows(split_idx, n2).map_err(so_linalg::map_error)?;
 
-    let qr1 = ColPivQrSolver::factor(x1.as_ref(), None)?;
-    let qr2 = ColPivQrSolver::factor(x2.as_ref(), None)?;
+    let qr1 = ColPivQrSolver::factor(x1, None)?;
+    let qr2 = ColPivQrSolver::factor(x2, None)?;
     let df1 = (n1 as f64) - (qr1.rank() as f64);
     let df2 = (n2 as f64) - (qr2.rank() as f64);
     if df1 <= 0.0 || df2 <= 0.0 {
@@ -268,8 +259,8 @@ pub fn goldfeld_quandt_test(
 
     let b1 = col_to_vec(qr1.solve_ls(col_ref_from_slice(&y[..split_idx]))?.as_ref());
     let b2 = col_to_vec(qr2.solve_ls(col_ref_from_slice(&y[split_idx..]))?.as_ref());
-    let fit1 = mat_vec_mul(x1.as_ref(), &b1)?;
-    let fit2 = mat_vec_mul(x2.as_ref(), &b2)?;
+    let fit1 = mat_vec_mul(x1, &b1)?;
+    let fit2 = mat_vec_mul(x2, &b2)?;
 
     let rss1: f64 = y[..split_idx]
         .iter()
@@ -322,14 +313,15 @@ pub fn durbin_watson(resid: &[f64]) -> SoResult<f64> {
         });
     }
     validate_finite_slice("resid", resid)?;
-    let den: f64 = resid.iter().map(|&e| e * e).sum();
-    if den <= 0.0 {
+    let r_norm = l2_norm(resid);
+    if r_norm <= 0.0 {
         return Err(SoError::NumericalInstability(
             "durbin_watson: residual sum of squares is zero".to_owned(),
         ));
     }
-    let num: f64 = resid.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum();
-    Ok(num / den)
+    let diffs: Vec<f64> = resid.windows(2).map(|w| w[1] - w[0]).collect();
+    let ratio = l2_norm(&diffs) / r_norm;
+    Ok(ratio * ratio)
 }
 
 /// Breusch–Godfrey (1978) Lagrange Multiplier and $F$-test for AR(`nlags`) serial correlation.
@@ -380,7 +372,7 @@ pub fn breusch_godfrey_test(
         });
     }
 
-    let max_e = resid.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    let max_e = inf_norm(resid);
     let e_scale = if max_e > 0.0 && max_e.is_finite() {
         so_linalg::exact_pow2_scale(max_e)
     } else {
@@ -479,7 +471,7 @@ pub fn ramsey_reset_test(
 
     let (qr0, _, _, x_eq) = factor_equilibrated_qr_mat(x, n)?;
     let rank0 = qr0.rank();
-    let max_y = y.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    let max_y = inf_norm(y);
     let y_scale = if max_y > 0.0 && max_y.is_finite() {
         so_linalg::exact_pow2_scale(max_y)
     } else {
@@ -496,18 +488,8 @@ pub fn ramsey_reset_test(
 
     // Standardize fitted values to zero mean and unit SD before forming powers (F-test is affine-invariant).
     let yhat_parts = accurate_mean_and_residuals(&yhat)?;
-    let max_abs_yhat = yhat.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-    let max_r = yhat_parts
-        .residuals
-        .iter()
-        .fold(0.0_f64, |acc, &r| acc.max(r.abs()));
-    let sd_yhat = if max_r > 0.0 && max_r.is_finite() {
-        let s = so_linalg::exact_pow2_scale(max_r);
-        let ss: f64 = yhat_parts.residuals.iter().map(|&r| (r / s).powi(2)).sum();
-        s * (ss / (n as f64)).sqrt()
-    } else {
-        0.0
-    };
+    let max_abs_yhat = inf_norm(&yhat);
+    let sd_yhat = l2_norm(&yhat_parts.residuals) / (n as f64).sqrt();
     if !sd_yhat.is_finite() || sd_yhat <= 64.0 * f64::EPSILON * max_abs_yhat || sd_yhat == 0.0 {
         return Err(SoError::SingularMatrix(
             "ramsey_reset_test: fitted values are numerically constant".to_owned(),
@@ -598,15 +580,15 @@ pub fn chow_test(x: MatRef<'_, f64>, y: &[f64], split_idx: usize) -> SoResult<Hy
 
     let n1 = split_idx;
     let n2 = n - split_idx;
-    let x1 = Mat::from_fn(n1, p, |i, j| x[(i, j)]);
-    let x2 = Mat::from_fn(n2, p, |i, j| x[(split_idx + i, j)]);
+    let x1 = x.subrows(0, n1).map_err(so_linalg::map_error)?;
+    let x2 = x.subrows(split_idx, n2).map_err(so_linalg::map_error)?;
 
-    let qr1 = ColPivQrSolver::factor(x1.as_ref(), None)?;
-    let qr2 = ColPivQrSolver::factor(x2.as_ref(), None)?;
+    let qr1 = ColPivQrSolver::factor(x1, None)?;
+    let qr2 = ColPivQrSolver::factor(x2, None)?;
     let b1 = col_to_vec(qr1.solve_ls(col_ref_from_slice(&y[..split_idx]))?.as_ref());
     let b2 = col_to_vec(qr2.solve_ls(col_ref_from_slice(&y[split_idx..]))?.as_ref());
-    let fit1 = mat_vec_mul(x1.as_ref(), &b1)?;
-    let fit2 = mat_vec_mul(x2.as_ref(), &b2)?;
+    let fit1 = mat_vec_mul(x1, &b1)?;
+    let fit2 = mat_vec_mul(x2, &b2)?;
 
     let rss1: f64 = y[..split_idx]
         .iter()
@@ -774,7 +756,7 @@ where
 
     let jv = mat_mul(jac.as_ref(), vcov)?;
     let mut g_vcov = mat_mul_t(jv.as_ref(), jac.as_ref())?;
-    symmetrize(&mut g_vcov);
+    symmetrize(&mut g_vcov)?;
 
     let std_errors = std_errors_from_vcov(g_vcov.as_ref());
     let (z_values, p_values, conf_int) = normal_inference(&estimates, &std_errors, alpha)?;

@@ -11,13 +11,15 @@ use so_core::{
     Alternative, HypothesisTest, SoError, SoResult, validate_finite_slice, validate_positive,
 };
 use so_dist::{ChiSquared, ContinuousDist, FisherF};
-use so_linalg::{LuSolver, Mat, MatRef, validate_finite_mat};
+use so_linalg::{
+    LuSolver, Mat, MatRef, Workspace, solve_symmetric_toeplitz_into, validate_finite_mat,
+};
 use so_reg::OlsModel;
 use so_special::{
     Complex64, NeumaierSum, autocovariance_fft, fft, ifft, norm_cdf, norm_ppf, norm_sf,
 };
 
-use crate::utils::{mean_slice, validate_series};
+use crate::utils::{mean_slice, safe_compensated_dot, safe_norm_sq, validate_series};
 
 /// Critical values at the 1%, 5%, and 10% significance levels (left-tailed unit-root/cointegration).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -384,28 +386,11 @@ pub fn pacf(x: &[f64], nlags: usize) -> SoResult<Vec<f64>> {
         return Ok(out);
     }
 
+    let mut ws = Workspace::new();
     let mut phi = vec![0.0_f64; nlags];
-    let mut phi_prev = vec![0.0_f64; nlags];
-    let mut v = 1.0_f64;
-
     for k in 1..=nlags {
-        let mut num = rho[k];
-        for j in 1..k {
-            num -= phi_prev[j - 1] * rho[k - j];
-        }
-        if v <= 1e-15 {
-            return Err(SoError::SingularMatrix(format!(
-                "Yule–Walker Levinson–Durbin innovation variance collapsed at lag {k}"
-            )));
-        }
-        let pac = (num / v).clamp(-1.0, 1.0);
-        phi[k - 1] = pac;
-        for j in 1..k {
-            phi[j - 1] = phi_prev[j - 1] - pac * phi_prev[k - 1 - j];
-        }
-        v *= (1.0 - pac * pac).max(0.0);
-        phi_prev[..k].copy_from_slice(&phi[..k]);
-        out.push(pac);
+        solve_symmetric_toeplitz_into(&rho[..k], &rho[1..=k], &mut phi[..k], &mut ws)?;
+        out.push(phi[k - 1].clamp(-1.0, 1.0));
     }
 
     Ok(out)
@@ -539,11 +524,8 @@ pub fn box_pierce_test(x: &[f64], lags: usize, model_df: usize) -> SoResult<Hypo
     }
     let acf_res = acf(x, lags, false)?;
     let n = x.len() as f64;
-    let mut sum = NeumaierSum::new();
-    for &rho_k in acf_res.values.iter().skip(1) {
-        sum.add(rho_k * rho_k);
-    }
-    let stat = n * sum.sum();
+    let rho_tail = &acf_res.values[1..];
+    let stat = n * safe_norm_sq(rho_tail)?;
     let df = (lags - model_df) as f64;
     let chi2 = ChiSquared::new(df)?;
     let p_value = chi2.sf(stat);
@@ -1031,24 +1013,17 @@ fn kpss_auto_lags(resid: &[f64]) -> usize {
 
 /// Newey–West Bartlett long-run variance estimator
 /// $\hat{\lambda}^2(L) = \hat{\gamma}_0 + 2 \sum_{\ell=1}^{L} \left(1 - \frac{\ell}{L+1}\right) \hat{\gamma}_\ell$.
-fn bartlett_lrv(resid: &[f64], lags: usize) -> f64 {
+fn bartlett_lrv(resid: &[f64], lags: usize) -> SoResult<f64> {
     let n = resid.len();
     let nf = n as f64;
-    let mut g0 = NeumaierSum::new();
-    for &e in resid {
-        g0.add(e * e);
-    }
-    let mut lrv = g0.sum() / nf;
+    let mut lrv = safe_norm_sq(resid)? / nf;
     let denom = (lags + 1) as f64;
     for l in 1..=lags.min(n.saturating_sub(1)) {
         let w = 1.0 - (l as f64) / denom;
-        let mut gl = NeumaierSum::new();
-        for t in l..n {
-            gl.add(resid[t] * resid[t - l]);
-        }
-        lrv += 2.0 * w * (gl.sum() / nf);
+        let gl = safe_compensated_dot(&resid[l..], &resid[..(n - l)])?;
+        lrv += 2.0 * w * (gl / nf);
     }
-    lrv
+    Ok(lrv)
 }
 
 /// Run the Kwiatkowski–Phillips–Schmidt–Shin (KPSS, 1992) stationarity test
@@ -1077,7 +1052,7 @@ pub fn kpss_test(x: &[f64], trend: KpssTrend, lags: Option<usize>) -> SoResult<K
         Some(l) => l.min(n - 1),
         None => kpss_auto_lags(&resid),
     };
-    let lrv = bartlett_lrv(&resid, used_lags);
+    let lrv = bartlett_lrv(&resid, used_lags)?;
     if lrv <= 1e-300 || !lrv.is_finite() {
         return Err(SoError::NumericalInstability(
             "kpss_test: non-positive long-run variance estimate".to_owned(),
@@ -1180,7 +1155,7 @@ pub fn phillips_perron_test(
 
     let tf = t_eff as f64;
     let gamma0 = fit.rss / tf;
-    let lambda2 = bartlett_lrv(&fit.residuals, used_lags).max(1e-300);
+    let lambda2 = bartlett_lrv(&fit.residuals, used_lags)?.max(1e-300);
     let lambda = lambda2.sqrt();
 
     let z_t = (gamma0 / lambda2).sqrt() * t_stat
@@ -1831,13 +1806,10 @@ pub fn yule_walker(x: &[f64], order: usize, adjusted: bool, demean: bool) -> SoR
 
     let nf = n as f64;
     let mut r = Vec::with_capacity(order + 1);
-    for k in 0..=order {
-        let mut acc = NeumaierSum::new();
-        for (&yt, &ytk) in y[..(n - k)].iter().zip(&y[k..]) {
-            acc.add(yt * ytk);
-        }
+    r.push(safe_norm_sq(&y)? / nf);
+    for k in 1..=order {
         let denom = if adjusted { (n - k) as f64 } else { nf };
-        r.push(acc.sum() / denom);
+        r.push(safe_compensated_dot(&y[..(n - k)], &y[k..])? / denom);
     }
 
     let r0 = r[0];
@@ -1858,37 +1830,26 @@ pub fn yule_walker(x: &[f64], order: usize, adjusted: bool, demean: bool) -> SoR
         });
     }
 
-    // Attempt exact O(p^2) Levinson–Durbin recursion first.
+    // Attempt exact O(p^2) SPD Levinson–Durbin solve via so_linalg::solve_symmetric_toeplitz_into.
+    let mut ws = Workspace::new();
     let mut phi = vec![0.0_f64; order];
-    let mut phi_prev = vec![0.0_f64; order];
     let mut pacf_vals = Vec::with_capacity(order);
-    let mut v = r0;
-    let mut ld_ok = true;
 
-    for k in 1..=order {
-        let mut num = r[k];
-        for j in 1..k {
-            num -= phi_prev[j - 1] * r[k - j];
+    let rho = if solve_symmetric_toeplitz_into(&r[..order], &r[1..=order], &mut phi, &mut ws)
+        .is_ok()
+    {
+        let mut sub = vec![0.0_f64; order];
+        for k in 1..order {
+            if solve_symmetric_toeplitz_into(&r[..k], &r[1..=k], &mut sub[..k], &mut ws).is_ok() {
+                pacf_vals.push(sub[k - 1]);
+            } else {
+                pacf_vals.clear();
+                break;
+            }
         }
-        if !v.is_finite() || v <= 1e-15 * r0 {
-            ld_ok = false;
-            break;
+        if pacf_vals.len() + 1 == order {
+            pacf_vals.push(phi[order - 1]);
         }
-        let kk = num / v;
-        if !kk.is_finite() {
-            ld_ok = false;
-            break;
-        }
-        phi[k - 1] = kk;
-        for j in 1..k {
-            phi[j - 1] = phi_prev[j - 1] - kk * phi_prev[k - 1 - j];
-        }
-        v *= 1.0 - kk * kk;
-        phi_prev[..k].copy_from_slice(&phi[..k]);
-        pacf_vals.push(kk);
-    }
-
-    let rho = if ld_ok {
         phi
     } else {
         // Unbiased autocovariances (adjusted=true) can occasionally be non-PD; solve Toeplitz via LU.
@@ -1896,15 +1857,10 @@ pub fn yule_walker(x: &[f64], order: usize, adjusted: bool, demean: bool) -> SoR
         let lu = LuSolver::factor(toeplitz.as_ref())?;
         let rhs = so_linalg::col_ref_from_slice(&r[1..=order]);
         let sol = lu.solve(rhs)?;
-        pacf_vals.clear();
         so_linalg::col_to_vec(sol.as_ref())
     };
 
-    let mut dot_r = NeumaierSum::new();
-    for (&rk, &pk) in r[1..].iter().zip(rho.iter()) {
-        dot_r.add(rk * pk);
-    }
-    let sigma2 = r0 - dot_r.sum();
+    let sigma2 = r0 - safe_compensated_dot(&r[1..], &rho)?;
     if !sigma2.is_finite() || sigma2 <= 0.0 {
         return Err(SoError::NumericalInstability(
             "yule_walker produced non-positive innovation variance (try adjusted = false)"
@@ -1939,11 +1895,7 @@ pub fn burg(x: &[f64], order: usize, demean: bool) -> SoResult<ArEstimate> {
     let mean = if demean { mean_slice(x) } else { 0.0 };
     let y: Vec<f64> = x.iter().map(|&v| v - mean).collect();
 
-    let mut ss0 = NeumaierSum::new();
-    for &v in &y {
-        ss0.add(v * v);
-    }
-    let mut sigma2 = ss0.sum() / (n as f64);
+    let mut sigma2 = safe_norm_sq(&y)? / (n as f64);
     if sigma2 <= 1e-300 || !sigma2.is_finite() {
         return Err(SoError::InvalidInput(
             "burg is undefined for a constant (zero-variance) series".to_owned(),

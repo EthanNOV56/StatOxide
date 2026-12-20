@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use so_core::{SoError, SoResult, validate_finite_slice, validate_non_negative};
-use so_linalg::{Mat, mat_from_row_major, mat_to_row_major};
+use so_linalg::{Mat, mat_axpy_in_place, mat_from_row_major, mat_scal_in_place, mat_to_row_major};
 
 /// Scalar-valued objective function $f: \mathbb{R}^n \to \mathbb{R}$ for
 /// derivative-free optimization and finite-difference differentiation.
@@ -550,13 +550,10 @@ impl<F: ScalarObjective + ?Sized> TwiceDiffObjective for FiniteDiffObjective<'_,
             return Ok(h1);
         }
         let h2 = self.central_hessian(x, f0, 2.0 * self.hess_step_scale)?;
-        let n = x.len();
-        let mut out = Mat::<f64>::zeros(n, n);
-        for j in 0..n {
-            for i in 0..n {
-                out[(i, j)] = (4.0 * h1[(i, j)] - h2[(i, j)]) / 3.0;
-            }
-        }
+        let mut out = h1;
+        mat_scal_in_place(4.0, out.as_mut())?;
+        mat_axpy_in_place(-1.0, h2.as_ref(), out.as_mut())?;
+        mat_scal_in_place(1.0 / 3.0, out.as_mut())?;
         Ok(out)
     }
 }
@@ -575,17 +572,7 @@ pub(crate) fn validate_x0(x0: &[f64]) -> SoResult<()> {
     validate_finite_slice("x0", x0)
 }
 
-/// Fast Euclidean inner product over slices of equal length.
-#[inline]
-pub(crate) fn vec_dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
-}
-
-/// Infinity norm $\max_i |v_i|$ (returns `0.0` for empty slices).
-#[inline]
-pub(crate) fn inf_norm(v: &[f64]) -> f64 {
-    v.iter().fold(0.0_f64, |acc, &x| acc.max(x.abs()))
-}
+pub(crate) use so_linalg::{dot as vec_dot, inf_norm};
 
 #[cfg(test)]
 mod tests {

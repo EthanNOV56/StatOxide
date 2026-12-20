@@ -9,7 +9,9 @@ use so_core::{
     ColumnView, MissingPolicy, SoError, SoResult, TableView, validate_finite_slice,
     validate_non_empty,
 };
-use so_linalg::{Col, Mat};
+use so_linalg::{
+    Col, Mat, accurate_mean, accurate_mean_and_residuals, inf_norm, l2_norm, scale_by_pow2_exp,
+};
 
 use crate::ast::{
     ArithExpr, ArithOp, ContrastRef, ContrastSpec, Factor, Formula, FormulaExpr, Term, UnaryArithOp,
@@ -72,7 +74,7 @@ impl PolyState {
             });
         }
 
-        let mean = welford_mean(x);
+        let mean = accurate_mean(x)?;
         let xc: Vec<f64> = x.iter().map(|&v| v - mean).collect();
 
         let mut alpha = Vec::with_capacity(degree);
@@ -108,7 +110,8 @@ impl PolyState {
                 }
             }
 
-            let n2: f64 = z_next.iter().map(|&v| v * v).sum();
+            let nrm = l2_norm(&z_next);
+            let n2 = nrm * nrm;
             let scale_guard = 1e-24 * norm2[k].max(1.0);
             if !n2.is_finite() || n2 <= scale_guard {
                 return Err(SoError::SingularMatrix(format!(
@@ -1478,14 +1481,6 @@ fn block_columns_present(block: &EncodedBlock, table: &TableView<'_>) -> bool {
     true
 }
 
-fn welford_mean(values: &[f64]) -> f64 {
-    let mut mean = 0.0_f64;
-    for (idx, &x) in values.iter().enumerate() {
-        mean += (x - mean) / ((idx + 1) as f64);
-    }
-    mean
-}
-
 fn welford_mean_std(values: &[f64], operand_scale: f64, context: &str) -> SoResult<(f64, f64)> {
     if values.len() < 2 {
         return Err(SoError::InsufficientObservations {
@@ -1494,62 +1489,21 @@ fn welford_mean_std(values: &[f64], operand_scale: f64, context: &str) -> SoResu
             actual: values.len(),
         });
     }
-    const POW2_NEG_512: f64 = f64::from_bits(((1023 - 512) as u64) << 52);
-    const POW2_POS_512: f64 = f64::from_bits(((1023 + 512) as u64) << 52);
-
-    let max_abs = values.iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
-    let px = if max_abs > 1e300 { POW2_NEG_512 } else { 1.0 };
-    let nf = values.len() as f64;
-
-    let neumaier = |iter: &mut dyn Iterator<Item = f64>| -> f64 {
-        let mut sum = 0.0_f64;
-        let mut c = 0.0_f64;
-        for v in iter {
-            let t = sum + v;
-            if sum.abs() >= v.abs() {
-                c += (sum - t) + v;
-            } else {
-                c += (v - t) + sum;
-            }
-            sum = t;
-        }
-        sum + c
-    };
-
-    let mu0 = neumaier(&mut values.iter().map(|&x| x * px)) / nf;
-    let delta = neumaier(&mut values.iter().map(|&x| x * px - mu0)) / nf;
-    let mean_s = mu0 + delta;
-    let mean = if px == 1.0 {
-        mean_s
+    let max_abs = inf_norm(values);
+    let denom = ((values.len() - 1) as f64).sqrt();
+    let (mean, std) = if max_abs > 1e300 {
+        let scaled: Vec<f64> = values.iter().map(|&v| scale_by_pow2_exp(v, -512)).collect();
+        let parts = accurate_mean_and_residuals(&scaled)?;
+        let mean = scale_by_pow2_exp(parts.mean, 512);
+        let std = scale_by_pow2_exp(l2_norm(&parts.residuals) / denom, 512);
+        (mean, std)
     } else {
-        mean_s * POW2_POS_512
+        let parts = accurate_mean_and_residuals(values)?;
+        let std = l2_norm(&parts.residuals) / denom;
+        (parts.mean, std)
     };
-
-    let mut max_dev = 0.0_f64;
-    for &x in values {
-        let d = ((x * px - mu0) - delta).abs();
-        if d > max_dev {
-            max_dev = d;
-        }
-    }
     let scale_ref = operand_scale.max(max_abs).max(mean.abs());
     let tol = 64.0 * f64::EPSILON * scale_ref;
-    if !max_dev.is_finite() || max_dev == 0.0 {
-        return Err(SoError::InvalidInput(format!(
-            "{context}: cannot apply scale() to a constant or numerically constant column (zero variance within floating-point precision)"
-        )));
-    }
-
-    let s2 = neumaier(&mut values.iter().map(|&x| {
-        let u = ((x * px - mu0) - delta) / max_dev;
-        u * u
-    }));
-    let std_s = max_dev * (s2 / ((values.len() - 1) as f64)).sqrt();
-    let std = if px == 1.0 {
-        std_s
-    } else {
-        std_s * POW2_POS_512
-    };
     if !std.is_finite() || std <= tol {
         return Err(SoError::InvalidInput(format!(
             "{context}: cannot apply scale() to a constant or numerically constant column (std = {std:.3e}, tol = {tol:.3e})"
@@ -1591,7 +1545,7 @@ fn fit_factor_transform(
             transforms.insert(
                 key,
                 FittedTransform::Center {
-                    mean: welford_mean(&vals),
+                    mean: accurate_mean(&vals)?,
                 },
             );
         }
@@ -2438,5 +2392,18 @@ mod tests {
         assert_eq!(dm_re.random_effects[2].group_name, "firm");
         assert_eq!(dm_re.random_effects[3].group_name, "firm:year");
         assert_eq!(dm_re.random_effects[3].group_levels.len(), 6);
+    }
+
+    #[test]
+    fn poly_state_fit_512_subnormal_residual_reports_singular_matrix() {
+        // Phase C #43 Finding #2: n = 512 near-constant vector with subnormal squared norm
+        // must return SingularMatrix rather than NumericalInstability.
+        let mut x = vec![0.0_f64; 512];
+        x[511] = 1e-170;
+        let res = PolyState::fit(&x, 2, false);
+        assert!(
+            matches!(res, Err(SoError::SingularMatrix(_))),
+            "expected SingularMatrix, got {res:?}"
+        );
     }
 }

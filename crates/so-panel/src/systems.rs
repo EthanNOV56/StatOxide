@@ -10,16 +10,15 @@ use so_core::{
     validate_positive,
 };
 use so_linalg::{
-    ColPivQrSolver, Mat, MatRef, gram_xtx, mat_mul, mat_mul_t, mat_vec_mul, validate_finite_mat,
+    Mat, MatRef, gram_xtx, mat_mul, mat_mul_t, mat_sub, mat_vec_mul, validate_finite_mat,
 };
 use so_reg::{VcovRequest, compute_sandwich_vcov};
 
 use crate::utils::{
     CoefTableInput, build_summary_table, chi2_sf, cholesky_inverse_lower_strict,
-    equilibrated_ls_mat, equilibrated_ls_vec, equilibrated_projected_qr_full_rank,
-    equilibrated_qr_full_rank, equilibrated_xtx_inv, exact_pow2_scale, f_sf, invert_symmetric,
-    quad_form, resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize, t_inference,
-    validate_alpha, validate_xy,
+    column_equilibrated_qr, equilibrated_ls_vec, equilibrated_projected_qr_full_rank,
+    equilibrated_qr_full_rank, f_sf, invert_symmetric, quad_form, resolve_col_names, serde_mat,
+    std_errors_from_vcov, symmetrize, t_inference, validate_alpha, validate_xy,
 };
 
 // ============================================================================
@@ -224,9 +223,9 @@ impl SurModel {
         let mut residuals = Mat::<f64>::zeros(n, m);
         let mut beta = vec![0.0_f64; k_total];
         for (eq_idx, eq) in equations.iter().enumerate() {
-            let (qr, eq_scales) =
-                equilibrated_qr_full_rank(eq.x, &format!("SurModel equation `{}`", eq.name))?;
-            let b_m = equilibrated_ls_vec(&qr, &eq_scales, eq.y)?;
+            let qr = equilibrated_qr_full_rank(eq.x, &format!("SurModel equation `{}`", eq.name))?;
+            let b_m =
+                so_linalg::col_to_vec(qr.solve_ls(so_linalg::col_ref_from_slice(eq.y))?.as_ref());
             let fit_m = mat_vec_mul(eq.x, &b_m)?;
             let offset = col_offsets[eq_idx];
             for (j, &bj) in b_m.iter().enumerate() {
@@ -248,10 +247,13 @@ impl SurModel {
             let p_whiten = cholesky_inverse_lower_strict(sigma.as_ref(), "SurModel::fit")?;
             let (x_w, y_w) =
                 whiten_system_qr(equations, None, p_whiten.as_ref(), &col_offsets, k_total);
-            let (qr_sys, sys_scales) =
-                equilibrated_qr_full_rank(x_w.as_ref(), "SurModel::fit system")?;
-            let beta_new = equilibrated_ls_vec(&qr_sys, &sys_scales, &y_w)?;
-            vcov = equilibrated_xtx_inv(&qr_sys, &sys_scales)?;
+            let qr_sys = equilibrated_qr_full_rank(x_w.as_ref(), "SurModel::fit system")?;
+            let beta_new = so_linalg::col_to_vec(
+                qr_sys
+                    .solve_ls(so_linalg::col_ref_from_slice(&y_w))?
+                    .as_ref(),
+            );
+            vcov = qr_sys.xtx_pinv()?;
 
             let max_diff = beta
                 .iter()
@@ -413,18 +415,7 @@ impl ThreeSlsModel {
         validate_finite_mat("instruments", instruments)?;
 
         // Stage 1: Column-equilibrated projection of every equation's design matrix onto col(Z).
-        let l_inst = instruments.ncols();
-        let mut z_scales = Vec::with_capacity(l_inst);
-        for j in 0..l_inst {
-            let mut ss = 0.0_f64;
-            for i in 0..n {
-                let v = instruments[(i, j)];
-                ss += v * v;
-            }
-            z_scales.push(exact_pow2_scale(ss.sqrt()));
-        }
-        let z_eq = Mat::from_fn(n, l_inst, |i, j| instruments[(i, j)] / z_scales[j]);
-        let qr_z = ColPivQrSolver::factor(z_eq.as_ref(), None)?;
+        let (qr_z, z_eq, _) = column_equilibrated_qr(instruments)?;
         let z_rank = qr_z.rank();
         let mut x_hats: Vec<Mat<f64>> = Vec::with_capacity(m);
         let mut residuals = Mat::<f64>::zeros(n, m);
@@ -477,10 +468,13 @@ impl ThreeSlsModel {
                 &col_offsets,
                 k_total,
             );
-            let (qr_sys, sys_scales) =
-                equilibrated_qr_full_rank(xh_w.as_ref(), "ThreeSlsModel::fit system")?;
-            let beta_new = equilibrated_ls_vec(&qr_sys, &sys_scales, &y_w)?;
-            vcov = equilibrated_xtx_inv(&qr_sys, &sys_scales)?;
+            let qr_sys = equilibrated_qr_full_rank(xh_w.as_ref(), "ThreeSlsModel::fit system")?;
+            let beta_new = so_linalg::col_to_vec(
+                qr_sys
+                    .solve_ls(so_linalg::col_ref_from_slice(&y_w))?
+                    .as_ref(),
+            );
+            vcov = qr_sys.xtx_pinv()?;
 
             let max_diff = beta
                 .iter()
@@ -658,14 +652,8 @@ fn compute_mcelroy_r2(
 
     let ete = gram_xtx(residuals)?;
     let yty = gram_xtx(y_centered.as_ref())?;
-    let mut num = 0.0_f64;
-    let mut den = 0.0_f64;
-    for a in 0..m {
-        for b in 0..m {
-            num += sigma_inv[(a, b)] * ete[(a, b)];
-            den += sigma_inv[(a, b)] * yty[(a, b)];
-        }
-    }
+    let num = so_linalg::frobenius_inner(sigma_inv.as_ref(), ete.as_ref())?;
+    let den = so_linalg::frobenius_inner(sigma_inv.as_ref(), yty.as_ref())?;
     if den > 1e-24 {
         Ok(1.0 - num / den)
     } else {
@@ -984,13 +972,12 @@ impl FamaMacBeth {
         let f_design = Mat::from_fn(t_len, k_factors + 1, |t, j| {
             if j == 0 { 1.0 } else { f_sorted[(t, j - 1)] }
         });
-        let (qr_ts, ts_scales) =
-            equilibrated_qr_full_rank(f_design.as_ref(), "FamaMacBeth Pass-1 factors")?;
-        let ts_coef = equilibrated_ls_mat(&qr_ts, &ts_scales, r_sorted.as_ref())?; // (K + 1) x N
+        let qr_ts = equilibrated_qr_full_rank(f_design.as_ref(), "FamaMacBeth Pass-1 factors")?;
+        let ts_coef = qr_ts.solve_ls_mat(r_sorted.as_ref())?; // (K + 1) x N
         let alphas: Vec<f64> = (0..n_assets).map(|i| ts_coef[(0, i)]).collect();
         let betas = Mat::from_fn(n_assets, k_factors, |i, k| ts_coef[(k + 1, i)]);
         let ts_fitted = mat_mul(f_design.as_ref(), ts_coef.as_ref())?;
-        let ts_resid = Mat::from_fn(t_len, n_assets, |t, i| r_sorted[(t, i)] - ts_fitted[(t, i)]);
+        let ts_resid = mat_sub(r_sorted.as_ref(), ts_fitted.as_ref())?;
 
         // Factor means & covariances (MLE 1/T for GRS; unbiased 1/(T-1) for Shanken).
         let tf = t_len as f64;
@@ -1017,8 +1004,8 @@ impl FamaMacBeth {
         let grs_test = if t_len > n_assets + k_factors {
             let se_inv = invert_symmetric(sigma_e_mle.as_ref())?;
             let sf_inv = invert_symmetric(sigma_f_mle.as_ref())?;
-            let alpha_quad = quad_form(&alphas, se_inv.as_ref()).max(0.0);
-            let sharpe_sq = quad_form(&f_mean, sf_inv.as_ref()).max(0.0);
+            let alpha_quad = quad_form(&alphas, se_inv.as_ref())?.max(0.0);
+            let sharpe_sq = quad_form(&f_mean, sf_inv.as_ref())?.max(0.0);
             let df1 = n_assets as f64;
             let df2 = (t_len - n_assets - k_factors) as f64;
             let grs_f = (df2 / df1) * alpha_quad / (1.0 + sharpe_sq);
@@ -1045,14 +1032,16 @@ impl FamaMacBeth {
                 betas[(i, j)]
             }
         });
-        let (qr_cs, cs_scales) = equilibrated_qr_full_rank(
+        let qr_cs = equilibrated_qr_full_rank(
             x_cs.as_ref(),
             "FamaMacBeth Pass-2 cross-sectional beta matrix",
         )?;
-        let r_trans = Mat::from_fn(n_assets, t_len, |i, t| r_sorted[(t, i)]);
-        let lambda_cols = equilibrated_ls_mat(&qr_cs, &cs_scales, r_trans.as_ref())?; // p_cs x T
+        let mut r_trans = Mat::from_fn(n_assets, t_len, |i, t| r_sorted[(t, i)]);
+        let lambda_cols = qr_cs.solve_ls_mat(r_trans.as_ref())?; // p_cs x T
         let lambda_series = Mat::from_fn(t_len, p_cs, |t, j| lambda_cols[(j, t)]);
 
+        // Reuse the transposed response for fitted minus observed returns.
+        so_linalg::mat_mul_into(-1., &mut r_trans, x_cs.as_ref(), lambda_cols.as_ref())?;
         // Mean cross-sectional R^2.
         let mut r2_sum = 0.0_f64;
         for t in 0..t_len {
@@ -1064,11 +1053,7 @@ impl FamaMacBeth {
             let mut rss_t = 0.0_f64;
             let mut tss_t = 0.0_f64;
             for i in 0..n_assets {
-                let mut pred = 0.0_f64;
-                for j in 0..p_cs {
-                    pred += x_cs[(i, j)] * lambda_series[(t, j)];
-                }
-                let e = r_sorted[(t, i)] - pred;
+                let e = r_trans[(i, t)];
                 rss_t += e * e;
                 let d = r_sorted[(t, i)] - r_mean;
                 tss_t += d * d;
@@ -1094,7 +1079,7 @@ impl FamaMacBeth {
             Mat::from_fn(t_len, p_cs, |t, j| lambda_series[(t, j)] - risk_premia[j]);
         let ltl = gram_xtx(lambda_centered.as_ref())?;
         let mut vcov_fm = Mat::from_fn(p_cs, p_cs, |i, j| ltl[(i, j)] / (tf * (tf - 1.0)));
-        symmetrize(&mut vcov_fm);
+        symmetrize(&mut vcov_fm)?;
 
         // Newey-West HAC covariance on centered lambda_t sequence.
         let bread_inv_t = Mat::from_fn(p_cs, p_cs, |i, j| if i == j { 1.0 / tf } else { 0.0 });
@@ -1113,7 +1098,7 @@ impl FamaMacBeth {
                 vcov_hac[(i, j)] *= ssc_t;
             }
         }
-        symmetrize(&mut vcov_hac);
+        symmetrize(&mut vcov_hac)?;
 
         // Shanken (1992) errors-in-variables correction:
         // c = lambda_f' Sigma_f^{-1} lambda_f,
@@ -1121,9 +1106,9 @@ impl FamaMacBeth {
         let f_offset = usize::from(config.include_intercept);
         let lambda_f = &risk_premia[f_offset..];
         let sigma_f_inv = invert_symmetric(sigma_f_unbiased.as_ref())?;
-        let shanken_factor = quad_form(lambda_f, sigma_f_inv.as_ref()).max(0.0);
+        let shanken_factor = quad_form(lambda_f, sigma_f_inv.as_ref())?.max(0.0);
 
-        let xtx_inv = equilibrated_xtx_inv(&qr_cs, &cs_scales)?;
+        let xtx_inv = qr_cs.xtx_pinv()?;
         let a_mat = mat_mul_t(xtx_inv.as_ref(), x_cs.as_ref())?; // p_cs x N
         let a_se = mat_mul(a_mat.as_ref(), sigma_e_unbiased.as_ref())?;
         let a_se_at = mat_mul_t(a_se.as_ref(), a_mat.as_ref())?;
@@ -1138,7 +1123,7 @@ impl FamaMacBeth {
                 vcov_shanken[(i, j)] = val / tf;
             }
         }
-        symmetrize(&mut vcov_shanken);
+        symmetrize(&mut vcov_shanken)?;
 
         let vcov = match config.se_method {
             FamaMacBethSeMethod::FamaMacBeth => vcov_fm.clone(),

@@ -8,7 +8,9 @@ use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, validate_finite_slice};
-use so_linalg::{dd_add_with_err, l2_norm, neumaier_sum};
+use so_linalg::{
+    dd_add_with_err, l2_norm, neumaier_sum, pow2_exponent, scale_by_pow2_exp, two_prod,
+};
 
 use crate::evidence::{
     CheckOutcome, EvidenceReport, RESERVED_KERNEL_ASSUMPTION_CODES, RESERVED_KERNEL_CHECK_CODES,
@@ -288,50 +290,8 @@ fn frexp_f64(x: f64) -> (f64, i32) {
     if x == 0.0 {
         return (0.0, 0);
     }
-    let bits = x.to_bits();
-    let sign = bits & (1_u64 << 63);
-    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
-    if exp_bits == 0 {
-        // Normalize subnormal by exact 2^54, then compensate exponent.
-        let norm = x * f64::from_bits(((1023 + 54) as u64) << 52);
-        let nbits = norm.to_bits();
-        let nexp = ((nbits >> 52) & 0x7ff) as i32;
-        let m = f64::from_bits(sign | (1022_u64 << 52) | (nbits & ((1_u64 << 52) - 1)));
-        return (m, (nexp - 1022) - 54);
-    }
-    let m = f64::from_bits(sign | (1022_u64 << 52) | (bits & ((1_u64 << 52) - 1)));
-    (m, exp_bits - 1022)
-}
-
-/// Exact power-of-2 scaling $x \cdot 2^{\text{exp}}$ avoiding double rounding when entering
-/// the subnormal range.
-#[inline]
-fn ldexp_f64(mut x: f64, mut exp: i32) -> f64 {
-    const POW2_1023: f64 = f64::from_bits(2046_u64 << 52); // 2^1023
-    const POW2_N512: f64 = f64::from_bits((1023 - 512) << 52); // 2^-512
-
-    if x == 0.0 || !x.is_finite() || exp == 0 {
-        return x;
-    }
-    while exp > 1023 {
-        x *= POW2_1023;
-        if !x.is_finite() {
-            return x;
-        }
-        exp -= 1023;
-    }
-    while exp < -1022 {
-        x *= POW2_N512;
-        if x == 0.0 {
-            return 0.0;
-        }
-        exp += 512;
-    }
-    if exp != 0 {
-        let factor = f64::from_bits(((1023 + exp) as u64) << 52);
-        x *= factor;
-    }
-    x
+    let e = pow2_exponent(x) + 1;
+    (scale_by_pow2_exp(x, -e), e)
 }
 
 /// Accurate double-double quotient `(n_hi + n_lo) / (d_hi + d_lo)` for normalized mantissas
@@ -364,7 +324,7 @@ fn safe_div_pos(a: f64, b: f64, op: &str) -> SoResult<f64> {
     }
     let (ma, ea) = frexp_f64(a);
     let (mb, eb) = frexp_f64(b);
-    let q = ldexp_f64(ma / mb, ea - eb);
+    let q = scale_by_pow2_exp(ma / mb, ea - eb);
     if !q.is_finite() {
         return Err(SoError::NumericalInstability(format!(
             "Estimate::{op}: scalar error bound overflowed to non-finite value"
@@ -398,8 +358,8 @@ fn dd_mul_with_err(
 
     let (ma, ea) = frexp_f64(a_hi);
     let (mb, eb) = frexp_f64(b_hi);
-    let ma_lo = ldexp_f64(a_lo, -ea);
-    let mb_lo = ldexp_f64(b_lo, -eb);
+    let ma_lo = scale_by_pow2_exp(a_lo, -ea);
+    let mb_lo = scale_by_pow2_exp(b_lo, -eb);
     let a_lo_dropped = if a_lo != 0.0 && ma_lo == 0.0 {
         safe_mul_nonneg(a_lo.abs(), b_hi.abs(), op)?
     } else {
@@ -411,12 +371,9 @@ fn dd_mul_with_err(
         0.0
     };
 
-    let p_hi = ma * mb;
-    let p_lo = ma.mul_add(mb, -p_hi);
-    let c1_hi = ma * mb_lo;
-    let c1_lo = ma.mul_add(mb_lo, -c1_hi);
-    let c2_hi = ma_lo * mb;
-    let c2_lo = ma_lo.mul_add(mb, -c2_hi);
+    let (p_hi, p_lo) = two_prod(ma, mb);
+    let (c1_hi, c1_lo) = two_prod(ma, mb_lo);
+    let (c2_hi, c2_lo) = two_prod(ma_lo, mb);
     let c3 = ma_lo * mb_lo;
 
     let ((t1_hi, t1_lo), e1) = dd_add_with_err(p_hi, p_lo, c1_hi, c1_lo)?;
@@ -425,19 +382,19 @@ fn dd_mul_with_err(
     let mant_err = e1 + e2 + e3 + f64::EPSILON * c3.abs();
 
     let net_exp = ea + eb;
-    let mut res_hi = ldexp_f64(m_hi, net_exp);
+    let mut res_hi = scale_by_pow2_exp(m_hi, net_exp);
     if !res_hi.is_finite() {
         return Err(SoError::NumericalInstability(format!(
             "Estimate::{op}: point estimate product is non-finite"
         )));
     }
-    let mut res_lo = ldexp_f64(m_lo, net_exp);
+    let mut res_lo = scale_by_pow2_exp(m_lo, net_exp);
     if !res_lo.is_finite() {
         return Err(SoError::NumericalInstability(format!(
             "Estimate::{op}: point estimate low limb is non-finite"
         )));
     }
-    let mut step_err = ldexp_f64(mant_err, net_exp) + a_lo_dropped + b_lo_dropped;
+    let mut step_err = scale_by_pow2_exp(mant_err, net_exp) + a_lo_dropped + b_lo_dropped;
     if (m_hi != 0.0 && res_hi == 0.0) || (m_lo != 0.0 && res_lo == 0.0) {
         step_err += f64::from_bits(1);
     }
@@ -478,15 +435,15 @@ fn dd_div_with_err(
 
     let (ma, ea) = frexp_f64(a_hi);
     let (mb, eb) = frexp_f64(b_hi);
-    let ma_lo = ldexp_f64(a_lo, -ea);
-    let mb_lo = ldexp_f64(b_lo, -eb);
+    let ma_lo = scale_by_pow2_exp(a_lo, -ea);
+    let mb_lo = scale_by_pow2_exp(b_lo, -eb);
     let a_lo_dropped = if a_lo != 0.0 && ma_lo == 0.0 {
         safe_div_pos(a_lo.abs(), abs_b, op)?
     } else {
         0.0
     };
     let b_lo_dropped = if b_lo != 0.0 && mb_lo == 0.0 {
-        let ratio_est = ldexp_f64((ma / mb).abs(), ea - eb);
+        let ratio_est = scale_by_pow2_exp((ma / mb).abs(), ea - eb);
         safe_div_pos(safe_mul_nonneg(ratio_est, b_lo.abs(), op)?, abs_b, op)?
     } else {
         0.0
@@ -494,16 +451,13 @@ fn dd_div_with_err(
 
     // Three-step Karp-Markstein / Bailey quotient on normalized mantissas (0.5 <= |ma|, |mb| < 1).
     let q1 = ma / mb;
-    let p1_hi = q1 * mb;
-    let p1_lo = q1.mul_add(mb, -p1_hi);
+    let (p1_hi, p1_lo) = two_prod(q1, mb);
     let ((r1_hi, r1_lo), e_r1) = dd_add_with_err(ma, ma_lo, -p1_hi, -p1_lo)?;
-    let q1_blo_hi = q1 * mb_lo;
-    let q1_blo_lo = q1.mul_add(mb_lo, -q1_blo_hi);
+    let (q1_blo_hi, q1_blo_lo) = two_prod(q1, mb_lo);
     let ((r_hi, r_lo), e_r2) = dd_add_with_err(r1_hi, r1_lo, -q1_blo_hi, -q1_blo_lo)?;
 
     let q2 = r_hi / mb;
-    let p2_hi = q2 * mb;
-    let p2_lo = q2.mul_add(mb, -p2_hi);
+    let (p2_hi, p2_lo) = two_prod(q2, mb);
     let ((r2_hi, r2_lo), e_r3) = dd_add_with_err(r_hi, r_lo, -p2_hi, -p2_lo)?;
     let r2 = (r2_hi + r2_lo) - q2 * mb_lo;
     let q3 = r2 / mb;
@@ -517,19 +471,19 @@ fn dd_div_with_err(
         + e_q2;
 
     let net_exp = ea - eb;
-    let mut res_hi = ldexp_f64(m_hi, net_exp);
+    let mut res_hi = scale_by_pow2_exp(m_hi, net_exp);
     if !res_hi.is_finite() {
         return Err(SoError::NumericalInstability(format!(
             "Estimate::{op}: ratio point estimate is non-finite"
         )));
     }
-    let mut res_lo = ldexp_f64(m_lo, net_exp);
+    let mut res_lo = scale_by_pow2_exp(m_lo, net_exp);
     if !res_lo.is_finite() {
         return Err(SoError::NumericalInstability(format!(
             "Estimate::{op}: ratio low limb is non-finite"
         )));
     }
-    let mut step_err = ldexp_f64(mant_err, net_exp) + a_lo_dropped + b_lo_dropped;
+    let mut step_err = scale_by_pow2_exp(mant_err, net_exp) + a_lo_dropped + b_lo_dropped;
     if (m_hi != 0.0 && res_hi == 0.0) || (m_lo != 0.0 && res_lo == 0.0) {
         step_err += f64::from_bits(1);
     }
@@ -602,7 +556,7 @@ fn scaled_linear_comb(
         let p_lo = if s2.lo_m == 0.0 {
             0.0
         } else {
-            ldexp_f64(s2.lo_m * mv, s2.lo_e - s2.hi_e)
+            scale_by_pow2_exp(s2.lo_m * mv, s2.lo_e - s2.hi_e)
         };
         return Ok(Some((p_hi + p_lo, s2.hi_e + ev)));
     }
@@ -612,7 +566,7 @@ fn scaled_linear_comb(
         let p_lo = if s1.lo_m == 0.0 {
             0.0
         } else {
-            ldexp_f64(s1.lo_m * mu, s1.lo_e - s1.hi_e)
+            scale_by_pow2_exp(s1.lo_m * mu, s1.lo_e - s1.hi_e)
         };
         return Ok(Some((p_hi + p_lo, s1.hi_e + eu)));
     }
@@ -621,10 +575,8 @@ fn scaled_linear_comb(
     let (mv, ev) = frexp_f64(v);
     let e1 = s1.hi_e + eu;
     let e2 = s2.hi_e + ev;
-    let p1_hi = s1.hi_m * mu;
-    let p1_lo = s1.hi_m.mul_add(mu, -p1_hi);
-    let p2_hi = s2.hi_m * mv;
-    let p2_lo = s2.hi_m.mul_add(mv, -p2_hi);
+    let (p1_hi, p1_lo) = two_prod(s1.hi_m, mu);
+    let (p2_hi, p2_lo) = two_prod(s2.hi_m, mv);
     let e_max = e1.max(e2);
     let delta = e1.abs_diff(e2);
 
@@ -633,10 +585,10 @@ fn scaled_linear_comb(
             let s1_shift = e1 - e_max;
             let s2_shift = e2 - e_max;
             let terms = [
-                ldexp_f64(p1_hi, s1_shift),
-                ldexp_f64(p1_lo, s1_shift),
-                ldexp_f64(p2_hi, s2_shift),
-                ldexp_f64(p2_lo, s2_shift),
+                scale_by_pow2_exp(p1_hi, s1_shift),
+                scale_by_pow2_exp(p1_lo, s1_shift),
+                scale_by_pow2_exp(p2_hi, s2_shift),
+                scale_by_pow2_exp(p2_lo, s2_shift),
             ];
             let det = neumaier_sum(&terms)?;
             if det == 0.0 {
@@ -658,14 +610,14 @@ fn scaled_linear_comb(
             let extra = if s1.lo_m == 0.0 {
                 0.0
             } else {
-                ldexp_f64(s1.lo_m * mu, s1.lo_e - s1.hi_e)
+                scale_by_pow2_exp(s1.lo_m * mu, s1.lo_e - s1.hi_e)
             };
             Ok(Some((p1_hi + (p1_lo + extra), e1)))
         } else {
             let extra = if s2.lo_m == 0.0 {
                 0.0
             } else {
-                ldexp_f64(s2.lo_m * mv, s2.lo_e - s2.hi_e)
+                scale_by_pow2_exp(s2.lo_m * mv, s2.lo_e - s2.hi_e)
             };
             Ok(Some((p2_hi + (p2_lo + extra), e2)))
         };
@@ -675,10 +627,10 @@ fn scaled_linear_comb(
     let s2_shift = e2 - e_max;
     let mut terms = [0.0_f64; 8];
     let mut len = 4usize;
-    terms[0] = ldexp_f64(p1_hi, s1_shift);
-    terms[1] = ldexp_f64(p1_lo, s1_shift);
-    terms[2] = ldexp_f64(p2_hi, s2_shift);
-    terms[3] = ldexp_f64(p2_lo, s2_shift);
+    terms[0] = scale_by_pow2_exp(p1_hi, s1_shift);
+    terms[1] = scale_by_pow2_exp(p1_lo, s1_shift);
+    terms[2] = scale_by_pow2_exp(p2_hi, s2_shift);
+    terms[3] = scale_by_pow2_exp(p2_lo, s2_shift);
 
     let mut deferred_lo = false;
     let e1_lo = s1.lo_e + eu;
@@ -686,10 +638,9 @@ fn scaled_linear_comb(
     if s1.lo_m != 0.0 {
         let shift = e1_lo - e_max;
         if shift >= -900 {
-            let l1_hi = s1.lo_m * mu;
-            let l1_lo = s1.lo_m.mul_add(mu, -l1_hi);
-            terms[len] = ldexp_f64(l1_hi, shift);
-            terms[len + 1] = ldexp_f64(l1_lo, shift);
+            let (l1_hi, l1_lo) = two_prod(s1.lo_m, mu);
+            terms[len] = scale_by_pow2_exp(l1_hi, shift);
+            terms[len + 1] = scale_by_pow2_exp(l1_lo, shift);
             len += 2;
         } else {
             deferred_lo = true;
@@ -698,10 +649,9 @@ fn scaled_linear_comb(
     if s2.lo_m != 0.0 {
         let shift = e2_lo - e_max;
         if shift >= -900 {
-            let l2_hi = s2.lo_m * mv;
-            let l2_lo = s2.lo_m.mul_add(mv, -l2_hi);
-            terms[len] = ldexp_f64(l2_hi, shift);
-            terms[len + 1] = ldexp_f64(l2_lo, shift);
+            let (l2_hi, l2_lo) = two_prod(s2.lo_m, mv);
+            terms[len] = scale_by_pow2_exp(l2_hi, shift);
+            terms[len + 1] = scale_by_pow2_exp(l2_lo, shift);
             len += 2;
         } else {
             deferred_lo = true;
@@ -749,7 +699,7 @@ fn product_contrib(
     let Some((sum_mant, sum_exp)) = scaled_linear_comb(b, u, a, v)? else {
         return Ok(0.0);
     };
-    let c = ldexp_f64(sum_mant, sum_exp);
+    let c = scale_by_pow2_exp(sum_mant, sum_exp);
     if c == 0.0 || !c.is_finite() {
         return Err(SoError::NumericalInstability(format!(
             "Estimate::try_mul: nonzero contribution not representable at root index {root_idx}"
@@ -760,12 +710,11 @@ fn product_contrib(
 
 /// Compute normalized two-part mantissa of $b^2$ for `quotient_contrib`.
 fn split_square_mantissa(b: SplitScalar) -> SoResult<(f64, f64)> {
-    let sq_hi = b.hi_m * b.hi_m;
-    let sq_lo = b.hi_m.mul_add(b.hi_m, -sq_hi);
+    let (sq_hi, sq_lo) = two_prod(b.hi_m, b.hi_m);
     if b.lo_m == 0.0 {
         return Ok((sq_hi, sq_lo));
     }
-    let b_lo_rel = ldexp_f64(b.lo_m, b.lo_e - b.hi_e);
+    let b_lo_rel = scale_by_pow2_exp(b.lo_m, b.lo_e - b.hi_e);
     let cross = (2.0 * b.hi_m) * b_lo_rel;
     let ((d_hi, d_lo), _) = dd_add_with_err(sq_hi, sq_lo, cross, b_lo_rel * b_lo_rel)?;
     Ok((d_hi, d_lo))
@@ -800,9 +749,9 @@ fn quotient_contrib(
         let q = if b.lo_m == 0.0 {
             mu / b.hi_m
         } else {
-            dd_div(mu, 0.0, b.hi_m, ldexp_f64(b.lo_m, b.lo_e - b.hi_e))
+            dd_div(mu, 0.0, b.hi_m, scale_by_pow2_exp(b.lo_m, b.lo_e - b.hi_e))
         };
-        let c = ldexp_f64(q, eu - b.hi_e);
+        let c = scale_by_pow2_exp(q, eu - b.hi_e);
         if c == 0.0 || !c.is_finite() {
             return Err(SoError::NumericalInstability(format!(
                 "Estimate::{op}: nonzero quotient-rule contribution not representable at root index {root_idx}"
@@ -816,7 +765,7 @@ fn quotient_contrib(
     };
     let (md, ed) = frexp_f64(det);
     let q = dd_div(md, 0.0, d_hi, d_lo);
-    let c = ldexp_f64(q, (det_exp + ed) - 2 * b.hi_e);
+    let c = scale_by_pow2_exp(q, (det_exp + ed) - 2 * b.hi_e);
     if c == 0.0 || !c.is_finite() {
         return Err(SoError::NumericalInstability(format!(
             "Estimate::{op}: nonzero quotient-rule contribution not representable at root index {root_idx}"

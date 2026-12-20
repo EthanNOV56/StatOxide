@@ -9,13 +9,14 @@ use so_core::{
 };
 use so_formula::{Formula, FormulaEncoding};
 use so_linalg::{
-    ColPivQrSolver, Mat, MatRef, SvdSolver, col_ref_from_slice, col_to_vec, gram_xtx, mat_mul,
-    mat_mul_t, mat_vec_mul, validate_finite_mat,
+    ColPivQrSolver, Mat, MatRef, SvdSolver, col_ref_from_slice, col_to_vec, compensated_gemv_into,
+    compensated_gemv_t_into, dot, gram_xtx, inf_norm, mat_mul, mat_mul_t, mat_vec_mul,
+    mat_vec_mul_into, mat_vec_update, scal, validate_finite_mat,
 };
 use so_optim::{IrlsConfig, IrlsModel, solve_irls};
 use so_special::{expit, lgamma, log_ndtr, log_norm_sf, logit, norm_cdf, norm_ppf};
 
-use crate::linear::{EquilibratedChol, compute_hat_diag_from_lower_inv};
+use crate::linear::EquilibratedChol;
 use crate::utils::{
     CoefTableInput, HALF_LN_2PI, build_summary_table, norm_pdf, normal_inference,
     resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize, validate_xy,
@@ -998,20 +999,15 @@ impl GlmFit {
         let eta = mat_vec_mul(x, &self.coefficients)?;
         let nf = n as f64;
         let mut mean_d1 = 0.0_f64;
-        let mut mean_d2_x = vec![0.0_f64; p];
+        let mut d2_vec = Vec::with_capacity(n);
 
-        for (i, &ei) in eta.iter().enumerate() {
-            let d1 = self.link.dmu_deta(ei);
-            let d2 = self.link.d2mu_deta2(ei);
-            mean_d1 += d1;
-            for (k, slot) in mean_d2_x.iter_mut().enumerate() {
-                *slot += d2 * x[(i, k)];
-            }
+        for &ei in &eta {
+            mean_d1 += self.link.dmu_deta(ei);
+            d2_vec.push(self.link.d2mu_deta2(ei));
         }
         mean_d1 /= nf;
-        for slot in &mut mean_d2_x {
-            *slot /= nf;
-        }
+        let mut mean_d2_x = mat_vec_mul(x.transpose(), &d2_vec)?;
+        scal(1.0 / nf, &mut mean_d2_x);
 
         let effects: Vec<f64> = self.coefficients.iter().map(|&b| mean_d1 * b).collect();
         // Exact Jacobian J[j, k] = mean_d1 * delta_{jk} + beta_j * mean(g''(eta_i) * x_{ik}).
@@ -1022,7 +1018,7 @@ impl GlmFit {
 
         let jv = mat_mul(jac.as_ref(), self.vcov.as_ref())?;
         let mut me_vcov = mat_mul_t(jv.as_ref(), jac.as_ref())?;
-        symmetrize(&mut me_vcov);
+        symmetrize(&mut me_vcov)?;
 
         let std_errors = std_errors_from_vcov(me_vcov.as_ref());
         let (z_values, p_values, conf_int) = normal_inference(&effects, &std_errors, self.alpha)?;
@@ -1058,19 +1054,9 @@ impl GlmFit {
         validate_finite_mat("x", x)?;
 
         let nf = n as f64;
-        let mut x_bar = vec![0.0_f64; p];
-        for (j, slot) in x_bar.iter_mut().enumerate() {
-            let mut sum = 0.0_f64;
-            for i in 0..n {
-                sum += x[(i, j)];
-            }
-            *slot = sum / nf;
-        }
-        let eta_bar: f64 = x_bar
-            .iter()
-            .zip(self.coefficients.iter())
-            .map(|(&xb, &b)| xb * b)
-            .sum();
+        let ones = vec![1.0 / nf; n];
+        let x_bar = mat_vec_mul(x.transpose(), &ones)?;
+        let eta_bar = dot(&x_bar, &self.coefficients)?;
         let d1 = self.link.dmu_deta(eta_bar);
         let d2 = self.link.d2mu_deta2(eta_bar);
 
@@ -1082,7 +1068,7 @@ impl GlmFit {
 
         let jv = mat_mul(jac.as_ref(), self.vcov.as_ref())?;
         let mut me_vcov = mat_mul_t(jv.as_ref(), jac.as_ref())?;
-        symmetrize(&mut me_vcov);
+        symmetrize(&mut me_vcov)?;
 
         let std_errors = std_errors_from_vcov(me_vcov.as_ref());
         let (z_values, p_values, conf_int) = normal_inference(&effects, &std_errors, self.alpha)?;
@@ -1145,24 +1131,18 @@ impl GlmFit {
 }
 
 /// Zero-allocation evaluation of $\eta = X \beta + \text{offset}$ into `out`.
-fn compute_eta_into(x: MatRef<'_, f64>, beta: &[f64], offset: Option<&[f64]>, out: &mut [f64]) {
+fn compute_eta_into(
+    x: MatRef<'_, f64>,
+    beta: &[f64],
+    offset: Option<&[f64]>,
+    out: &mut [f64],
+) -> SoResult<()> {
     if let Some(off) = offset {
         out.copy_from_slice(off);
+        mat_vec_update(1.0, out, 1.0, x, beta)
     } else {
-        out.fill(0.0);
+        mat_vec_mul_into(x, beta, out)
     }
-    for (j, &bj) in beta.iter().enumerate().take(x.ncols()) {
-        if bj != 0.0 {
-            for (i, slot) in out.iter_mut().enumerate() {
-                *slot += x[(i, j)] * bj;
-            }
-        }
-    }
-}
-
-#[inline]
-fn inf_norm(v: &[f64]) -> f64 {
-    v.iter().fold(0.0_f64, |acc, &x| acc.max(x.abs()))
 }
 
 #[inline]
@@ -1221,31 +1201,32 @@ fn solve_weighted_ls_step(
     if let Some(eq_chol) = EquilibratedChol::try_factor(gram.as_ref()) {
         let rhs = mat_vec_mul(wx.transpose(), wz)?;
         if let Some(mut beta_cand) = eq_chol.solve(&rhs) {
-            // One step of fixed-precision normal-equation refinement:
+            // One step of observation-space iterative refinement:
             // (W_X^T W_X + Lambda) delta = W_X^T (w_z - W_X beta) - Lambda beta.
-            compute_eta_into(wx, &beta_cand, None, resid_buf);
-            for (r, &wzi) in resid_buf.iter_mut().zip(wz.iter()).take(n) {
-                *r = wzi - *r;
-            }
-            let mut dr = mat_vec_mul(wx.transpose(), resid_buf)?;
-            if config.ridge > 0.0 {
-                for (dr_j, &b_j) in dr.iter_mut().zip(beta_cand.iter()).skip(ridge_start) {
-                    *dr_j -= config.ridge * b_j;
-                }
-            }
-            if let Some(delta) = eq_chol.solve(&dr) {
-                let mut refined = Vec::with_capacity(p);
-                let mut all_finite = true;
-                for (&b, &d) in beta_cand.iter().zip(delta.iter()) {
-                    let v = b + d;
-                    if !v.is_finite() {
-                        all_finite = false;
-                        break;
+            resid_buf[..n].copy_from_slice(wz);
+            let mut dr = vec![0.0_f64; p];
+            if compensated_gemv_into(1.0, &mut resid_buf[..n], -1.0, wx, &beta_cand).is_ok()
+                && compensated_gemv_t_into(0.0, &mut dr, 1.0, wx, &resid_buf[..n]).is_ok()
+            {
+                if config.ridge > 0.0 {
+                    for (dr_j, &b_j) in dr.iter_mut().zip(beta_cand.iter()).skip(ridge_start) {
+                        *dr_j -= config.ridge * b_j;
                     }
-                    refined.push(v);
                 }
-                if all_finite {
-                    beta_cand = refined;
+                if let Some(delta) = eq_chol.solve(&dr) {
+                    let mut refined = Vec::with_capacity(p);
+                    let mut all_finite = true;
+                    for (&b, &d) in beta_cand.iter().zip(delta.iter()) {
+                        let v = b + d;
+                        if !v.is_finite() {
+                            all_finite = false;
+                            break;
+                        }
+                        refined.push(v);
+                    }
+                    if all_finite {
+                        beta_cand = refined;
+                    }
                 }
             }
             return Ok((p, beta_cand));
@@ -1298,7 +1279,7 @@ fn solve_glm_irls_fast(
 
     let mut beta = beta_init.to_vec();
     let mut eta = vec![0.0_f64; n];
-    compute_eta_into(x, &beta, offset, &mut eta);
+    compute_eta_into(x, &beta, offset, &mut eta)?;
     if !adapter.is_valid_eta(&eta) {
         return Err(SoError::InvalidInput(
             "solve_irls: initial beta produces invalid linear predictor eta".to_owned(),
@@ -1393,8 +1374,8 @@ fn solve_glm_irls_fast(
             for ((bt, &bo), &di) in beta_try.iter_mut().zip(beta.iter()).zip(delta.iter()) {
                 *bt = bo + step * di;
             }
-            compute_eta_into(x, &beta_try, offset, &mut eta_try);
-            if adapter.is_valid_eta(&eta_try)
+            if compute_eta_into(x, &beta_try, offset, &mut eta_try).is_ok()
+                && adapter.is_valid_eta(&eta_try)
                 && let Ok(d_try) = adapter.deviance(&eta_try)
                 && d_try.is_finite()
             {
@@ -1476,9 +1457,7 @@ fn solve_glm_irls_fast(
                 && let Some(inv) = eq_chol.inverse()
             {
                 let h_opt = if need_hat_diag {
-                    eq_chol
-                        .lower_inverse()
-                        .map(|li| compute_hat_diag_from_lower_inv(wx.as_ref(), li.as_ref()))
+                    eq_chol.hat_diag(wx.as_ref())
                 } else {
                     None
                 };
@@ -1518,10 +1497,10 @@ fn solve_glm_irls_fast(
 
             if need_hat_diag {
                 hat_diag = Some(
-                    if let Some(li) = EquilibratedChol::try_factor(gram_unpen.as_ref())
-                        .and_then(|c| c.lower_inverse())
+                    if let Some(h) = EquilibratedChol::try_factor(gram_unpen.as_ref())
+                        .and_then(|c| c.hat_diag(wx.as_ref()))
                     {
-                        compute_hat_diag_from_lower_inv(wx.as_ref(), li.as_ref())
+                        h
                     } else {
                         ColPivQrSolver::factor(wx.as_ref(), None)?.hat_diag()?
                     },
@@ -1586,7 +1565,9 @@ fn compute_initial_beta(
             let b_col = qr.solve_ls(col_ref_from_slice(target))?;
             col_to_vec(b_col.as_ref())
         };
-        compute_eta_into(x, &beta, offset, &mut eta_check);
+        if compute_eta_into(x, &beta, offset, &mut eta_check).is_err() {
+            return Ok(None);
+        }
         Ok(
             if eta_check
                 .iter()
@@ -2075,7 +2056,7 @@ impl GlmModel {
 
         let vcov = if matches!(config.vcov_kind, VcovKind::Homoskedastic) {
             let mut v = Mat::from_fn(p, p, |i, j| scale * bread[(i, j)]);
-            symmetrize(&mut v);
+            symmetrize(&mut v)?;
             v
         } else {
             // Exact GLM score vectors: s_i = w_i * (y_i - mu_i) / V(mu_i) * g'(eta_i) * x_i.

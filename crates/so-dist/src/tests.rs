@@ -1075,7 +1075,7 @@ fn all_8_multivariate_distributions_satisfy_densities_identities_and_moments() {
     );
     let mut sum_mn = Mat::<f64>::zeros(2, 3);
     for _ in 0..n_mc {
-        let s = mn.sample_mat(&mut rng);
+        let s = mn.sample_mat(&mut rng).expect("matrix normal draw");
         for i in 0..2 {
             for j in 0..3 {
                 sum_mn[(i, j)] += s[(i, j)];
@@ -1728,4 +1728,92 @@ fn wishart_sampling_reports_unrepresentable_gram_product() {
     let law = Wishart::new(128.0, scale.as_ref()).expect("finite positive scale");
     assert!(law.sample_mat(&mut SoRng::seed(42)).is_err());
     assert!(law.sample(&mut SoRng::seed(42)).is_err());
+}
+
+#[test]
+fn matrix_normal_sampling_propagates_product_overflow() {
+    let scale = so_linalg::Mat::from_fn(1, 1, |_, _| f64::MAX / 2.0);
+    let sign = SoRng::seed(42).standard_normal().signum();
+    let mean = so_linalg::Mat::from_fn(1, 1, |_, _| sign * f64::MAX);
+    let law = MatrixNormal::new(mean.as_ref(), scale.as_ref(), scale.as_ref()).unwrap();
+    assert!(law.sample_mat(&mut SoRng::seed(42)).is_err());
+    assert!(law.sample(&mut SoRng::seed(42)).is_err());
+}
+
+#[test]
+fn wishart_and_inverse_wishart_mean_mat_never_silently_return_unscaled_on_overflow() {
+    // Phase C #43 Finding #1 counterexample 1: Wishart(10, [[1e308]]).mean_mat() -> [[+inf]].
+    let w_scale = mat_from_row_major(&[1e308], 1, 1).unwrap();
+    let w = Wishart::new(10.0, w_scale.as_ref()).unwrap();
+    let w_mean = w.mean_mat();
+    assert!(
+        w_mean[(0, 0)].is_infinite() && w_mean[(0, 0)].is_sign_positive(),
+        "expected +inf on Wishart mean overflow, got {}",
+        w_mean[(0, 0)]
+    );
+
+    // Phase C #43 Finding #1 counterexample 2: InverseWishart(3 + 1e-15, 1e300 * I_2).mean_mat().
+    let iw_scale = mat_from_row_major(&[1e300, 0.0, 0.0, 1e300], 2, 2).unwrap();
+    let iw = InverseWishart::new(3.0 + 1e-15, iw_scale.as_ref()).unwrap();
+    let iw_mean = iw.mean_mat().expect("df > d + 1 has a mean");
+    assert!(
+        iw_mean[(0, 0)].is_infinite() && iw_mean[(0, 0)].is_sign_positive(),
+        "expected +inf on InverseWishart mean overflow, got {}",
+        iw_mean[(0, 0)]
+    );
+    assert!(iw_mean[(1, 1)].is_infinite() && iw_mean[(1, 1)].is_sign_positive());
+    assert_eq!(iw_mean[(0, 1)], 0.0);
+    assert_eq!(iw_mean[(1, 0)], 0.0);
+}
+
+#[test]
+fn mvn_and_mvt_log_pdf_extreme_mode_and_tail_regressions() {
+    // Phase C #43 Finding #2: d = 512 near-mode subnormal squared norm must not fail.
+    let d = 512usize;
+    let eye = so_linalg::Mat::<f64>::identity(d, d);
+    let zeros = vec![0.0_f64; d];
+    let mut tiny = vec![0.0_f64; d];
+    tiny[0] = 1e-170;
+
+    let mvn_cov = MultivariateNormal::new(zeros.clone(), eye.as_ref()).unwrap();
+    let mvn_prec = MultivariateNormal::from_precision(zeros.clone(), eye.as_ref()).unwrap();
+    let expected_mode = -0.5 * (d as f64) * (2.0 * PI).ln();
+    assert_close(
+        mvn_cov.log_pdf(&tiny).unwrap(),
+        expected_mode,
+        1e-14,
+        "MVN cov d=512 near-mode",
+    );
+    assert_close(
+        mvn_prec.log_pdf(&tiny).unwrap(),
+        expected_mode,
+        1e-14,
+        "MVN prec d=512 near-mode",
+    );
+
+    // Far tail in MVN must return Ok(-inf), not Err(NumericalInstability).
+    let eye1 = mat_from_row_major(&[1.0], 1, 1).unwrap();
+    let mvn1_cov = MultivariateNormal::new(vec![0.0], eye1.as_ref()).unwrap();
+    let mvn1_prec = MultivariateNormal::from_precision(vec![0.0], eye1.as_ref()).unwrap();
+    assert_eq!(mvn1_cov.log_pdf(&[1e200]).unwrap(), f64::NEG_INFINITY);
+    assert_eq!(mvn1_prec.log_pdf(&[1e200]).unwrap(), f64::NEG_INFINITY);
+
+    // MVT near-mode (d = 512) and heavy far tail (x = 1e200, df = 3.0) must remain finite & accurate.
+    let mvt_hi = MultivariateStudentT::new(zeros, eye.as_ref(), 5.0).unwrap();
+    let mvt_hi_mode = mvt_hi.log_pdf(&vec![0.0; d]).unwrap();
+    assert_close(
+        mvt_hi.log_pdf(&tiny).unwrap(),
+        mvt_hi_mode,
+        1e-14,
+        "MVT d=512 near-mode",
+    );
+
+    let mvt1 = MultivariateStudentT::new(vec![0.0], eye1.as_ref(), 3.0).unwrap();
+    let lp_far = mvt1.log_pdf(&[1e200]).unwrap();
+    let expected_far = so_special::lgamma(2.0)
+        - so_special::lgamma(1.5)
+        - 0.5 * (3.0 * PI).ln()
+        - 2.0 * (2.0 * (1e200_f64).ln() - 3.0_f64.ln());
+    assert!(lp_far.is_finite(), "MVT far tail must be finite: {lp_far}");
+    assert_close(lp_far, expected_far, 1e-14, "MVT d=1 heavy tail x=1e200");
 }

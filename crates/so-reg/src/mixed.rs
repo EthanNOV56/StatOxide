@@ -8,8 +8,8 @@ use std::f64::consts::{PI, SQRT_2};
 use serde::{Deserialize, Serialize};
 use so_core::{ConfInt, SoError, SoResult, SummaryTable};
 use so_linalg::{
-    CholeskySolver, Mat, MatRef, col_ref_from_slice, gram_xtx, mat_mul, mat_mul_t, mat_vec_mul,
-    validate_finite_mat,
+    CholeskySolver, Mat, MatRef, ProductWorkspace, col_ref_from_slice, frobenius_norm, gram_xtx,
+    l2_norm, map_error, mat_mul, mat_mul_t, mat_vec_mul, mat_vec_mul_into, validate_finite_mat,
 };
 use so_optim::{
     Bounds, DiffObjective, FiniteDiffObjective, LbfgsConfig, OptimConfig, PowellConfig,
@@ -163,13 +163,115 @@ impl LmmFit {
     }
 }
 
-/// Precomputed per-group cross-products $(Z_g^\top Z_g, Z_g^\top X_g, Z_g^\top y_g)$ enabling
-/// $O(G(q^3 + q^2 p + q p^2))$ profiled REML/ML evaluations independent of $n$.
+/// Retain the equilibrated random design in group order. Row indices map
+/// group-local predictions and residuals back to the original observations.
 struct GroupSufficientStats {
     rows: Vec<usize>,
+    z: Mat<f64>,
     ztz: Mat<f64>,
-    ztx: Mat<f64>,
-    zty: Vec<f64>,
+    ztxy: Mat<f64>,
+}
+
+impl GroupSufficientStats {
+    fn new(rows: Vec<usize>, z: Mat<f64>, x: MatRef<'_, f64>, y: &[f64]) -> SoResult<Self> {
+        let xy = Mat::from_fn(rows.len(), x.ncols() + 1, |i, j| {
+            if j == x.ncols() {
+                y[rows[i]]
+            } else {
+                x[(rows[i], j)]
+            }
+        });
+        let ztz = gram_xtx(z.as_ref())?;
+        let ztxy = mat_mul(z.as_ref().transpose(), xy.as_ref())?;
+        Ok(Self { rows, z, ztz, ztxy })
+    }
+}
+
+/// Stack residuals and random-effect penalties in a bounded panel. Only
+/// Xᵀ[X y] is needed. Forming yᵀy here could overflow before fitting beta.
+struct ProfileProducts {
+    panel: Mat<f64>,
+    used: usize,
+    cross: Mat<f64>,
+    ws: ProductWorkspace,
+}
+
+impl ProfileProducts {
+    fn new(p: usize, n_aug: usize) -> Self {
+        Self {
+            panel: Mat::zeros(n_aug.min(128), p + 1),
+            used: 0,
+            cross: Mat::zeros(p, p + 1),
+            ws: ProductWorkspace::default(),
+        }
+    }
+
+    fn flush(&mut self) -> SoResult<()> {
+        if self.used > 0 {
+            let xy = self
+                .panel
+                .as_ref()
+                .subrows(0, self.used)
+                .map_err(map_error)?;
+            let x = xy.subcols(0, self.cross.nrows()).map_err(map_error)?;
+            self.ws
+                .mul_into(1., self.cross.as_mut(), 1., x.transpose(), xy)?;
+            self.used = 0;
+        }
+        Ok(())
+    }
+
+    fn add_group(
+        &mut self,
+        ctx: &LmmProfileContext<'_>,
+        g: &GroupSufficientStats,
+        w: MatRef<'_, f64>,
+        u: MatRef<'_, f64>,
+        mut score: Option<&mut Mat<f64>>,
+    ) -> SoResult<()> {
+        let p = ctx.x.ncols();
+        let mut start = 0;
+        while start < g.rows.len() {
+            if self.used == self.panel.nrows() {
+                self.flush()?;
+            }
+            let len = (self.panel.nrows() - self.used).min(g.rows.len() - start);
+            let rows = &g.rows[start..start + len];
+            let z = g.z.as_ref().subrows(start, len).map_err(map_error)?;
+            let mut xy = self
+                .panel
+                .as_mut()
+                .subrows_mut(self.used, len)
+                .map_err(map_error)?;
+            for (r, &i) in rows.iter().enumerate() {
+                for c in 0..p {
+                    xy[(r, c)] = ctx.x[(i, c)];
+                }
+                xy[(r, p)] = ctx.y[i];
+            }
+            self.ws.mul_into(1., xy, -1., z, w)?;
+            if let Some(j) = score.as_deref_mut() {
+                let xr = self
+                    .panel
+                    .as_ref()
+                    .submatrix(self.used, 0, len, p)
+                    .map_err(map_error)?;
+                self.ws.mul_into(1., j.as_mut(), 1., z.transpose(), xr)?;
+            }
+            self.used += len;
+            start += len;
+        }
+        for k in 0..u.nrows() {
+            if self.used == self.panel.nrows() {
+                self.flush()?;
+            }
+            for c in 0..=p {
+                self.panel[(self.used, c)] = u[(k, c)];
+            }
+            self.used += 1;
+        }
+        Ok(())
+    }
 }
 
 struct LmmProfileEval {
@@ -182,7 +284,6 @@ struct LmmProfileEval {
 
 struct LmmProfileContext<'a> {
     x: MatRef<'a, f64>,
-    z: MatRef<'a, f64>,
     y: &'a [f64],
     q: usize,
     reml: bool,
@@ -255,8 +356,8 @@ impl LmmProfileContext<'_> {
         let q = self.q;
         let lam = unpack_lower_tri(theta, q);
 
-        let mut xt_vinv_x = Mat::<f64>::zeros(p, p);
-        let mut xt_vinv_y = vec![0.0_f64; p];
+        let mut products =
+            ProfileProducts::new(p, n.saturating_add(self.groups.len().saturating_mul(q)));
         let mut log_det_v = 0.0_f64;
 
         let n_groups = self.groups.len();
@@ -275,12 +376,10 @@ impl LmmProfileContext<'_> {
             Vec::new()
         };
 
-        let mut xr_buf = vec![0.0_f64; p];
-        let mut projected = vec![0.0; q];
-        let mut transformed = vec![0.0; q];
-        let mut u_g_x = Mat::zeros(usize::from(scalar), p);
-        let mut w_g_x = Mat::zeros(usize::from(scalar), p);
-        let mut u_g_y = vec![0.0; usize::from(scalar)];
+        let mut projected = vec![0.; q];
+        let mut transformed = vec![0.; q];
+        let mut u_xy = Mat::zeros(usize::from(scalar), p + 1);
+        let mut w_xy = Mat::zeros_row_major(usize::from(scalar), p + 1);
         for g in &self.groups {
             // Cancellation-free penalized-LS identities (Bates et al. 2015):
             //   U_{g,X} = M_g^{-1} Lambda^T (Z_g^T X_g),  W_{g,X} = Lambda U_{g,X},
@@ -290,10 +389,9 @@ impl LmmProfileContext<'_> {
             if scalar {
                 let factor = ScalarGroupFactor::factor(theta[0], g.ztz[(0, 0)])?;
                 log_det_v += 2.0 * factor.lower.ln();
-                for c in 0..p {
-                    (u_g_x[(0, c)], w_g_x[(0, c)]) = factor.mode(g.ztx[(0, c)])?;
+                for c in 0..=p {
+                    (u_xy[(0, c)], w_xy[(0, c)]) = factor.mode(g.ztxy[(0, c)])?;
                 }
-                (u_g_y[0], transformed[0]) = factor.mode(g.zty[0])?;
                 scalar_factors.push(factor);
             } else {
                 // M_g = I_q + Lambda^T (Z_g^T Z_g) Lambda (strictly SPD even when Lambda = 0).
@@ -302,87 +400,34 @@ impl LmmProfileContext<'_> {
                 for k in 0..q {
                     m_g[(k, k)] += 1.0;
                 }
-                symmetrize(&mut m_g);
+                symmetrize(&mut m_g)?;
                 let chol_m = CholeskySolver::factor(m_g.as_ref())?;
                 log_det_v += chol_m.log_det();
 
-                let lt_b = mat_mul(lam.as_ref().transpose(), g.ztx.as_ref())?;
-                u_g_x = chol_m.solve_mat(lt_b.as_ref())?;
-                w_g_x = mat_mul(lam.as_ref(), u_g_x.as_ref())?;
-
-                so_linalg::mat_vec_mul_into(lam.as_ref().transpose(), &g.zty, &mut projected)?;
-                u_g_y = chol_m.solve(col_ref_from_slice(&projected))?.into_vec();
-                so_linalg::mat_vec_mul_into(lam.as_ref(), &u_g_y, &mut transformed)?;
-
+                let lt_b = mat_mul(lam.as_ref().transpose(), g.ztxy.as_ref())?;
+                u_xy = chol_m.solve_mat(lt_b.as_ref())?;
+                w_xy = mat_mul(lam.as_ref(), u_xy.as_ref())?;
                 group_chols.push(chol_m);
                 if compute_grad {
                     group_a_lams.push(a_lam);
                 }
             }
 
-            let mut j_g = if compute_grad && self.reml {
-                Mat::<f64>::zeros(q, p)
-            } else {
-                Mat::<f64>::zeros(0, 0)
-            };
-
-            for &row_idx in &g.rows {
-                let mut zw_y = 0.0_f64;
-                for k in 0..q {
-                    zw_y += self.z[(row_idx, k)] * transformed[k];
-                }
-                let y_res = self.y[row_idx] - zw_y;
-                for (c, slot) in xr_buf.iter_mut().enumerate() {
-                    let mut zw_c = 0.0_f64;
-                    for k in 0..q {
-                        zw_c += self.z[(row_idx, k)] * w_g_x[(k, c)];
-                    }
-                    *slot = self.x[(row_idx, c)] - zw_c;
-                }
-                for c in 0..p {
-                    let xrc = xr_buf[c];
-                    xt_vinv_y[c] += xrc * y_res;
-                    for r in c..p {
-                        let prod = xr_buf[r] * xrc;
-                        xt_vinv_x[(r, c)] += prod;
-                        if r != c {
-                            xt_vinv_x[(c, r)] += prod;
-                        }
-                    }
-                }
-                if compute_grad && self.reml {
-                    for k in 0..q {
-                        let zik = self.z[(row_idx, k)];
-                        for (c, &xrc) in xr_buf.iter().enumerate() {
-                            j_g[(k, c)] += zik * xrc;
-                        }
-                    }
-                }
-            }
-
-            for c in 0..p {
-                let mut uw_c = 0.0_f64;
-                for k in 0..q {
-                    uw_c += u_g_x[(k, c)] * u_g_y[k];
-                }
-                xt_vinv_y[c] += uw_c;
-                for r in c..p {
-                    let mut uu = 0.0_f64;
-                    for k in 0..q {
-                        uu += u_g_x[(k, r)] * u_g_x[(k, c)];
-                    }
-                    xt_vinv_x[(r, c)] += uu;
-                    if r != c {
-                        xt_vinv_x[(c, r)] += uu;
-                    }
-                }
-            }
-
-            if compute_grad && self.reml {
-                group_reml_jk.push((j_g, std::mem::replace(&mut u_g_x, Mat::zeros(0, 0))));
+            let mut score = (compute_grad && self.reml).then(|| Mat::zeros(q, p));
+            products.add_group(self, g, w_xy.as_ref(), u_xy.as_ref(), score.as_mut())?;
+            if let Some(j_g) = score {
+                group_reml_jk.push((j_g, std::mem::replace(&mut u_xy, Mat::zeros(0, 0))));
             }
         }
-        symmetrize(&mut xt_vinv_x);
+        products.flush()?;
+        let mut xt_vinv_x = products
+            .cross
+            .as_ref()
+            .subcols(0, p)
+            .map_err(map_error)?
+            .to_owned_mat();
+        let xt_vinv_y: Vec<_> = (0..p).map(|i| products.cross[(i, p)]).collect();
+        symmetrize(&mut xt_vinv_x)?;
 
         let chol_x = CholeskySolver::factor(xt_vinv_x.as_ref())?;
         let beta = chol_x.solve(col_ref_from_slice(&xt_vinv_y))?.into_vec();
@@ -401,13 +446,19 @@ impl LmmProfileContext<'_> {
 
         let mut d_g = vec![0.0_f64; q];
         let mut u_hat = vec![0.0; usize::from(scalar)];
+        let max_group = self.groups.iter().map(|g| g.rows.len()).max().unwrap_or(0);
+        let mut residual = vec![0.; max_group];
         for (g_idx, g) in self.groups.iter().enumerate() {
-            d_g.fill(0.0);
-            for &row_idx in &g.rows {
-                let ri = self.y[row_idx] - xb[row_idx];
-                for (k, slot) in d_g.iter_mut().enumerate() {
-                    *slot += self.z[(row_idx, k)] * ri;
-                }
+            let r = &mut residual[..g.rows.len()];
+            for (ri, &i) in r.iter_mut().zip(&g.rows) {
+                *ri = self.y[i] - xb[i];
+            }
+            if q == 1
+                && let Some(z) = g.z.try_as_col_major_slice()
+            {
+                d_g[0] = so_linalg::dot(z, r)?;
+            } else {
+                mat_vec_mul_into(g.z.as_ref().transpose(), r, &mut d_g)?;
             }
             if scalar {
                 (u_hat[0], transformed[0]) = scalar_factors[g_idx].mode(d_g[0])?;
@@ -417,34 +468,15 @@ impl LmmProfileContext<'_> {
                 u_hat = chol_m.solve(col_ref_from_slice(&projected))?.into_vec();
                 so_linalg::mat_vec_mul_into(lam.as_ref(), &u_hat, &mut transformed)?;
             }
-            let mut d_res_g = if compute_grad {
-                vec![0.0_f64; q]
-            } else {
-                Vec::new()
-            };
-            for &row_idx in &g.rows {
-                let mut zb = 0.0_f64;
-                for (k, &bk) in transformed.iter().enumerate() {
-                    zb += self.z[(row_idx, k)] * bk;
-                }
-                let cond_res = (self.y[row_idx] - xb[row_idx]) - zb;
-                r2_quad += cond_res * cond_res;
-                if compute_grad {
-                    for (k, slot) in d_res_g.iter_mut().enumerate() {
-                        *slot += self.z[(row_idx, k)] * cond_res;
-                    }
-                }
-            }
-            for &uk in &u_hat {
-                r2_quad += uk * uk;
-            }
-
+            so_linalg::mat_vec_update(1., r, -1., g.z.as_ref(), &transformed)?;
+            r2_quad += so_linalg::dot(r, r)? + so_linalg::dot(&u_hat, &u_hat)?;
             if compute_blups {
                 for (k, &bk) in transformed.iter().enumerate() {
                     blups[(g_idx, k)] = bk;
                 }
             }
             if compute_grad {
+                let d_res_g = mat_vec_mul(g.z.as_ref().transpose(), r)?;
                 grad_group_res_u.push((d_res_g, std::mem::take(&mut u_hat)));
             }
         }
@@ -465,7 +497,7 @@ impl LmmProfileContext<'_> {
 
         let xt_vinv_x_inv = if compute_blups || (compute_grad && self.reml) {
             let mut inv = chol_x.inverse()?;
-            symmetrize(&mut inv);
+            symmetrize(&mut inv)?;
             inv
         } else {
             Mat::<f64>::zeros(0, 0)
@@ -486,29 +518,26 @@ impl LmmProfileContext<'_> {
                 let (ref d_res_g, ref u_hat) = grad_group_res_u[g_idx];
 
                 let m_inv = chol_m.inverse()?;
-                let t1 = mat_mul(a_lam.as_ref(), m_inv.as_ref())?;
-                for j in 0..q {
-                    for i in 0..q {
-                        g_lam[(i, j)] += 2.0 * t1[(i, j)];
-                    }
-                }
-
-                for (j, &uj) in u_hat.iter().enumerate() {
-                    let scale = 2.0 * inv_sigma2 * uj;
-                    for (i, &dr_i) in d_res_g.iter().enumerate() {
-                        g_lam[(i, j)] -= scale * dr_i;
-                    }
-                }
-
+                products
+                    .ws
+                    .mul_into(1., g_lam.as_mut(), 2., a_lam.as_ref(), m_inv.as_ref())?;
+                products.ws.mul_into(
+                    1.,
+                    g_lam.as_mut(),
+                    -2. * inv_sigma2,
+                    col_ref_from_slice(d_res_g).as_mat(),
+                    col_ref_from_slice(u_hat).as_mat().transpose(),
+                )?;
                 if self.reml {
                     let (ref j_g, ref k_g) = group_reml_jk[g_idx];
                     let jc = mat_mul(j_g.as_ref(), xt_vinv_x_inv.as_ref())?;
-                    let t3 = mat_mul_t(jc.as_ref(), k_g.as_ref())?;
-                    for j in 0..q {
-                        for i in 0..q {
-                            g_lam[(i, j)] -= 2.0 * t3[(i, j)];
-                        }
-                    }
+                    products.ws.mul_into(
+                        1.,
+                        g_lam.as_mut(),
+                        -2.,
+                        jc.as_ref(),
+                        k_g.as_ref().subcols(0, p).map_err(map_error)?.transpose(),
+                    )?;
                 }
             }
 
@@ -702,7 +731,6 @@ impl DiffObjective for LmmScaledDirectObj<'_> {
 /// from per-group OLS residuals.
 fn lmm_mom_initial_tilde(
     ctx: &LmmProfileContext<'_>,
-    z: MatRef<'_, f64>,
     z_scales: &[f64],
 ) -> SoResult<Option<Vec<f64>>> {
     let n = ctx.x.nrows();
@@ -719,10 +747,12 @@ fn lmm_mom_initial_tilde(
         .zip(xb.iter())
         .map(|(&yi, &fi)| yi - fi)
         .collect();
-    let s2_ols = (resid.iter().map(|&r| r * r).sum::<f64>() / ((n - p) as f64)).max(1e-12);
+    let r_norm = l2_norm(&resid);
+    let s2_ols = ((r_norm * r_norm) / ((n - p) as f64)).max(1e-12);
 
     let mut g_cov = Mat::<f64>::zeros(q, q);
     let mut n_ok = 0usize;
+    let mut ws = ProductWorkspace::default();
     for g in &ctx.groups {
         if g.rows.len() < q {
             continue;
@@ -734,23 +764,17 @@ fn lmm_mom_initial_tilde(
         let Ok(chol_a) = CholeskySolver::factor(a_reg.as_ref()) else {
             continue;
         };
-        let mut zt_e = vec![0.0_f64; q];
-        for &row in &g.rows {
-            let er = resid[row];
-            for (k, slot) in zt_e.iter_mut().enumerate() {
-                *slot += z[(row, k)] * er;
-            }
-        }
+        let errors: Vec<_> = g.rows.iter().map(|&i| resid[i]).collect();
+        let zt_e = mat_vec_mul(g.z.as_ref().transpose(), &errors)?;
         let Ok(b_col) = chol_a.solve(col_ref_from_slice(&zt_e)) else {
             continue;
         };
-        let b_g = b_col.into_vec();
-        for a in 0..q {
-            let sa = z_scales[a] * b_g[a];
-            for b in 0..q {
-                g_cov[(a, b)] += sa * (z_scales[b] * b_g[b]);
-            }
+        let mut b_g = b_col.into_vec();
+        for (v, &scale) in b_g.iter_mut().zip(z_scales) {
+            *v *= scale;
         }
+        let b = col_ref_from_slice(&b_g).as_mat();
+        ws.mul_into(1., g_cov.as_mut(), 1., b, b.transpose())?;
         n_ok += 1;
     }
     if n_ok < 2 {
@@ -763,7 +787,7 @@ fn lmm_mom_initial_tilde(
         }
         g_cov[(a, a)] += 0.05;
     }
-    symmetrize(&mut g_cov);
+    symmetrize(&mut g_cov)?;
     let Ok(chol_g) = CholeskySolver::factor(g_cov.as_ref()) else {
         return Ok(None);
     };
@@ -868,38 +892,18 @@ impl LmmModel {
                 z_scales[k] = so_linalg::exact_pow2_scale(max_abs);
             }
         }
-        let z_eq = Mat::from_fn(n, q, |i, k| {
-            if z_zero[k] {
-                0.0
-            } else {
-                z[(i, k)] / z_scales[k]
-            }
-        });
-
         let mut group_ids = Vec::with_capacity(n_groups);
         let mut group_stats = Vec::with_capacity(n_groups);
         for (gid, rows) in group_map {
-            let ng = rows.len();
-            let zg = Mat::from_fn(ng, q, |r, c| z_eq[(rows[r], c)]);
-            let xg = Mat::from_fn(ng, p, |r, c| x_eq[(rows[r], c)]);
-            let yg: Vec<f64> = rows.iter().map(|&idx| y[idx]).collect();
-            let ztz = gram_xtx(zg.as_ref())?;
-            let ztx = mat_mul(zg.as_ref().transpose(), xg.as_ref())?;
-            let zty = mat_vec_mul(zg.as_ref().transpose(), &yg)?;
+            let zg = Mat::from_fn(rows.len(), q, |r, k| z[(rows[r], k)] / z_scales[k]);
             group_ids.push(gid);
-            group_stats.push(GroupSufficientStats {
-                rows,
-                ztz,
-                ztx,
-                zty,
-            });
+            group_stats.push(GroupSufficientStats::new(rows, zg, x_eq.as_ref(), y)?);
         }
 
         let xtx = gram_xtx(x_eq.as_ref())?;
         let xty = mat_vec_mul(x_eq.as_ref().transpose(), y)?;
         let ctx = LmmProfileContext {
             x: x_eq.as_ref(),
-            z: z_eq.as_ref(),
             y,
             q,
             reml: config.reml,
@@ -992,13 +996,10 @@ impl LmmModel {
             let nf_z = n as f64;
             let mut z_inner_scales = Vec::with_capacity(q);
             let mut inv_z_inner_scales = Vec::with_capacity(q);
-            for k in 0..q {
-                let mut ss = 0.0_f64;
-                for i in 0..n {
-                    let v = z_eq[(i, k)];
-                    ss += v * v;
-                }
-                let rms = (ss / nf_z).sqrt();
+            let sqrt_n_z = nf_z.sqrt();
+            for (k, &z_scale) in z_scales.iter().enumerate().take(q) {
+                let col_norm = frobenius_norm(z.col(k).map_err(map_error)?)?;
+                let rms = (col_norm / z_scale) / sqrt_n_z;
                 let s = if rms > 1e-12 { rms } else { 1.0 };
                 z_inner_scales.push(s);
                 inv_z_inner_scales.push(1.0 / s);
@@ -1041,7 +1042,7 @@ impl LmmModel {
                 }
                 starts.push(t0);
             }
-            if let Some(mom_t0) = lmm_mom_initial_tilde(&ctx, z_eq.as_ref(), &z_inner_scales)? {
+            if let Some(mom_t0) = lmm_mom_initial_tilde(&ctx, &z_inner_scales)? {
                 starts.push(mom_t0);
             }
 
@@ -1186,7 +1187,7 @@ impl LmmModel {
                 random_cov_eq[(i, j)] *= eval.sigma2;
             }
         }
-        symmetrize(&mut random_cov_eq);
+        symmetrize(&mut random_cov_eq)?;
 
         let mut random_cov = Mat::from_fn(q, q, |i, j| {
             if z_zero[i] || z_zero[j] {
@@ -1195,7 +1196,7 @@ impl LmmModel {
                 random_cov_eq[(i, j)] / (z_scales[i] * z_scales[j])
             }
         });
-        symmetrize(&mut random_cov);
+        symmetrize(&mut random_cov)?;
 
         let mut theta_orig = Vec::with_capacity(best_theta.len());
         let mut t_idx = 0usize;
@@ -1219,7 +1220,7 @@ impl LmmModel {
         let mut vcov_beta = Mat::from_fn(p, p, |i, j| {
             eval.sigma2 * eval.xt_vinv_x_inv[(i, j)] / (x_scales[i] * x_scales[j])
         });
-        symmetrize(&mut vcov_beta);
+        symmetrize(&mut vcov_beta)?;
         let std_errors = std_errors_from_vcov(vcov_beta.as_ref());
         let df_approx = (n - p) as f64;
         let (t_values, p_values, conf_int) =
@@ -1227,13 +1228,21 @@ impl LmmModel {
 
         let fitted_fixed = mat_vec_mul(x_eq.as_ref(), &eval.beta)?;
         let mut fitted_conditional = fitted_fixed.clone();
+        let mut var_random = 0.;
+        let mut effect = vec![0.; q];
+        let mut row = vec![0.; q];
+        let mut fit = vec![0.; ctx.groups.iter().map(|g| g.rows.len()).max().unwrap_or(0)];
         for (g_idx, g) in ctx.groups.iter().enumerate() {
-            for &row_idx in &g.rows {
-                let mut zb = 0.0_f64;
-                for k in 0..q {
-                    zb += z_eq[(row_idx, k)] * eval.blups[(g_idx, k)];
+            for (k, v) in effect.iter_mut().enumerate() {
+                *v = eval.blups[(g_idx, k)];
+            }
+            mat_vec_mul_into(g.z.as_ref(), &effect, &mut fit[..g.rows.len()])?;
+            for (r, &i) in g.rows.iter().enumerate() {
+                fitted_conditional[i] += fit[r];
+                for (k, v) in row.iter_mut().enumerate() {
+                    *v = g.z[(r, k)];
                 }
-                fitted_conditional[row_idx] += zb;
+                var_random += crate::utils::quad_form(&row, random_cov_eq.as_ref())?.max(0.);
             }
         }
         let blups_orig = Mat::from_fn(n_groups, q, |g_idx, k| {
@@ -1253,17 +1262,6 @@ impl LmmModel {
             .sum::<f64>()
             / nf;
 
-        let mut var_random = 0.0_f64;
-        for i in 0..n {
-            let mut z_g_z = 0.0_f64;
-            for a in 0..q {
-                let zia = z_eq[(i, a)];
-                for b in 0..q {
-                    z_g_z += zia * random_cov_eq[(a, b)] * z_eq[(i, b)];
-                }
-            }
-            var_random += z_g_z.max(0.0);
-        }
         var_random /= nf;
 
         let total_var = var_fixed + var_random + eval.sigma2;
@@ -1728,6 +1726,87 @@ mod profile_tests {
     use super::*;
 
     #[test]
+    fn interleaved_slope_profile_matches_full_covariance_and_score() -> SoResult<()> {
+        // The first group crosses the panel boundary. Every 17th row
+        // belongs to the other group. Reference V is in observation order.
+        let n = 143;
+        let group = |i: usize| usize::from(i % 17 == 0);
+        let x = Mat::from_fn(n, 2, |i, j| {
+            if j == 0 {
+                1.
+            } else {
+                (i % 11) as f64 / 5. - 1.
+            }
+        });
+        let y: Vec<_> = (0..n)
+            .map(|i| 0.3 + x[(i, 1)] * 0.7 + group(i) as f64 + (i % 7) as f64 / 9.)
+            .collect();
+        let mut groups = Vec::new();
+        for id in 0..2 {
+            let rows: Vec<_> = (0..n).filter(|&i| group(i) == id).collect();
+            let z = Mat::from_fn(rows.len(), 2, |i, j| x[(rows[i], j)]);
+            groups.push(GroupSufficientStats::new(rows, z, x.as_ref(), &y)?);
+        }
+        let mut ctx = LmmProfileContext {
+            x: x.as_ref(),
+            y: &y,
+            q: 2,
+            reml: false,
+            xtx: gram_xtx(x.as_ref())?,
+            xty: mat_vec_mul(x.as_ref().transpose(), &y)?,
+            groups,
+        };
+        let theta = [0.6, 0.1, 0.4];
+        let v = Mat::from_fn(n, n, |i, j| {
+            if group(i) != group(j) {
+                return 0.;
+            }
+            let a = x[(i, 1)];
+            let b = x[(j, 1)];
+            f64::from(i == j) + (0.6 + 0.1 * a) * (0.6 + 0.1 * b) + 0.16 * a * b
+        });
+        let chol = CholeskySolver::factor(v.as_ref())?;
+        let vx = chol.solve_mat(x.as_ref())?;
+        let info = mat_mul(x.as_ref().transpose(), vx.as_ref())?;
+        let fixed = CholeskySolver::factor(info.as_ref())?;
+        let rhs = mat_vec_mul(vx.as_ref().transpose(), &y)?;
+        let beta = fixed.solve(col_ref_from_slice(&rhs))?;
+        let r: Vec<_> = (0..n)
+            .map(|i| y[i] - beta[0] - beta[1] * x[(i, 1)])
+            .collect();
+        let vr = chol.solve(col_ref_from_slice(&r))?;
+        let rss = so_linalg::dot(&r, vr.as_slice())?;
+        for reml in [false, true] {
+            ctx.reml = reml;
+            let (fit, grad) = ctx.evaluate_core(&theta, true, true)?;
+            let df = if reml { n - 2 } else { n } as f64;
+            let expected = chol.log_det()
+                + df * (1. + (2. * PI * rss / df).ln())
+                + if reml { fixed.log_det() } else { 0. };
+            assert!((fit.criterion - expected).abs() < 1e-9);
+            for j in 0..2 {
+                assert!((fit.beta[j] - beta[j]).abs() < 1e-11);
+            }
+            let grad = grad.unwrap();
+            for j in 0..theta.len() {
+                let mut plus = theta;
+                let mut minus = theta;
+                plus[j] += 1e-5;
+                minus[j] -= 1e-5;
+                let fd = (ctx.evaluate(&plus, false)?.criterion
+                    - ctx.evaluate(&minus, false)?.criterion)
+                    / 2e-5;
+                assert!(
+                    (fd - grad[j]).abs() < 1e-6,
+                    "{reml} {j}: {fd} vs {}",
+                    grad[j]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn single_effect_profile_matches_dense_score_path() -> SoResult<()> {
         let y = [1.0, -1.5, 4.0, 2.0, 0.0, -0.25];
         let x = Mat::from_fn(6, 2, |i, j| if j == 0 { 1.0 } else { i as f64 - 2.0 });
@@ -1735,18 +1814,10 @@ mod profile_tests {
         let mut groups = Vec::new();
         for rows in [vec![0, 3], vec![1, 4, 5], vec![2]] {
             let zg = Mat::from_fn(rows.len(), 1, |i, _| z[(rows[i], 0)]);
-            let xg = Mat::from_fn(rows.len(), 2, |i, j| x[(rows[i], j)]);
-            let yg: Vec<_> = rows.iter().map(|&i| y[i]).collect();
-            groups.push(GroupSufficientStats {
-                rows,
-                ztz: gram_xtx(zg.as_ref())?,
-                ztx: mat_mul(zg.as_ref().transpose(), xg.as_ref())?,
-                zty: mat_vec_mul(zg.as_ref().transpose(), &yg)?,
-            });
+            groups.push(GroupSufficientStats::new(rows, zg, x.as_ref(), &y)?);
         }
         let mut ctx = LmmProfileContext {
             x: x.as_ref(),
-            z: z.as_ref(),
             y: &y,
             q: 1,
             reml: false,

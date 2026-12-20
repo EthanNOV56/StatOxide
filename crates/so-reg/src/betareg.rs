@@ -10,7 +10,8 @@
 use serde::{Deserialize, Serialize};
 use so_core::{ConfInt, SoError, SoResult, SummaryTable};
 use so_linalg::{
-    ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, mat_vec_mul, validate_finite_mat,
+    ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, gram_xtwx, inf_norm, mat_vec_mul,
+    mat_vec_mul_into, validate_finite_mat,
 };
 use so_optim::{DiffObjective, OptimConfig, ScalarObjective, minimize_bfgs};
 use so_special::{NeumaierSum, digamma, expit, lgamma, logit, norm_cdf, norm_ppf, trigamma};
@@ -278,7 +279,10 @@ impl<'a> BetaNegLogLik<'a> {
         let eta = mat_vec_mul(self.x, beta)?;
         let mut ll = NeumaierSum::new();
         let mut score = vec![0.0_f64; p + 1];
-        let mut fisher = Mat::<f64>::zeros(p + 1, p + 1);
+        let mut sf1_vec = Vec::with_capacity(n);
+        let mut w_bb_vec = Vec::with_capacity(n);
+        let mut w_bg_vec = Vec::with_capacity(n);
+        let mut fisher_pp = 0.0_f64;
 
         for i in 0..n {
             let (mu, t) = self.link.inv_and_deriv(eta[i]);
@@ -298,6 +302,7 @@ impl<'a> BetaNegLogLik<'a> {
             let sf1 = phi * t * ymu_star;
             let sf2 = phi * (mu * ymu_star + self.log_1my[i] - (dg_b - dg_phi));
             score[p] += sf2;
+            sf1_vec.push(sf1);
 
             let tg_a = trigamma(a);
             let tg_b = trigamma(b);
@@ -309,25 +314,25 @@ impl<'a> BetaNegLogLik<'a> {
             let w_bg = phi * phi * t * (mu * var_star + c);
             let w_gg = phi * phi * (mu * mu * var_star + 2.0 * mu * c + var_t);
 
-            fisher[(p, p)] += w_gg;
-            for j in 0..p {
-                let xij = self.x[(i, j)];
-                score[j] += sf1 * xij;
-                fisher[(j, p)] += w_bg * xij;
-                fisher[(p, j)] += w_bg * xij;
-                for l in j..p {
-                    let v = w_bb * xij * self.x[(i, l)];
-                    fisher[(j, l)] += v;
-                }
-            }
+            w_bb_vec.push(w_bb);
+            w_bg_vec.push(w_bg);
+            fisher_pp += w_gg;
         }
 
-        for j in 0..p {
-            for l in (j + 1)..p {
-                fisher[(l, j)] = fisher[(j, l)];
+        mat_vec_mul_into(self.x.transpose(), &sf1_vec, &mut score[..p])?;
+        let f_bb = gram_xtwx(self.x, &w_bb_vec)?;
+        let f_bg = mat_vec_mul(self.x.transpose(), &w_bg_vec)?;
+
+        let mut fisher = Mat::<f64>::zeros(p + 1, p + 1);
+        for l in 0..p {
+            for j in 0..p {
+                fisher[(j, l)] = f_bb[(j, l)];
             }
+            fisher[(l, p)] = f_bg[l];
+            fisher[(p, l)] = f_bg[l];
         }
-        symmetrize(&mut fisher);
+        fisher[(p, p)] = fisher_pp;
+        symmetrize(&mut fisher)?;
         Ok((ll.sum(), score, fisher))
     }
 }
@@ -391,10 +396,9 @@ impl DiffObjective for BetaNegLogLik<'_> {
         let eta = mat_vec_mul(self.x, beta)?;
 
         let mut ll = NeumaierSum::new();
-        for g in grad.iter_mut() {
-            *g = 0.0;
-        }
+        grad.fill(0.0);
         let mut grad_gamma = NeumaierSum::new();
+        let mut neg_sf1 = Vec::with_capacity(self.x.nrows());
 
         for i in 0..self.x.nrows() {
             let (mu, t) = self.link.inv_and_deriv(eta[i]);
@@ -413,10 +417,12 @@ impl DiffObjective for BetaNegLogLik<'_> {
             let sf1 = phi * t * ymu_star;
             let sf2 = phi * (mu * ymu_star + self.log_1my[i] - (dg_b - dg_phi));
 
-            for (j, g_slot) in grad.iter_mut().enumerate().take(p) {
-                *g_slot -= sf1 * self.x[(i, j)];
-            }
+            neg_sf1.push(-sf1);
             grad_gamma.add(-sf2);
+        }
+        if mat_vec_mul_into(self.x.transpose(), &neg_sf1, &mut grad[..p]).is_err() {
+            grad.fill(0.0);
+            return Ok(1e300);
         }
         grad[p] = grad_gamma.sum();
 
@@ -509,7 +515,7 @@ impl BetaRegModel {
 
         // Polish with damped Fisher scoring (up to 15 steps) for tightest MLE accuracy.
         let (mut ll, mut score, mut fisher) = obj.score_and_fisher(&theta)?;
-        let mut grad_inf = score.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        let mut grad_inf = inf_norm(&score);
         let mut converged = grad_inf <= config.tol * (n as f64).max(1.0);
 
         for _ in 0..15 {
@@ -541,7 +547,7 @@ impl BetaRegModel {
                     16.0 * f64::EPSILON * (n as f64) * lgamma(theta[p].exp()).abs().max(1.0);
                 if cand_nll.is_finite() && -cand_nll >= ll - roundoff {
                     let (new_ll, new_score, new_fisher) = obj.score_and_fisher(&cand)?;
-                    let new_grad = new_score.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+                    let new_grad = inf_norm(&new_score);
                     if !new_score.iter().all(|v| v.is_finite())
                         || (new_ll < ll && new_grad >= grad_inf)
                     {

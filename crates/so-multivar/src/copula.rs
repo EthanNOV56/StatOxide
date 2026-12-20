@@ -17,7 +17,10 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{Alternative, SoError, SoResult, SoRng, validate_finite_slice, validate_positive};
 use so_dist::{ChiSquared, ContinuousDist, StudentT};
-use so_linalg::{CholeskySolver, Mat, MatRef, col_ref_from_slice};
+use so_linalg::{
+    CholeskySolver, Mat, MatRef, gram_xtwx, l2_norm, mat_scal_in_place, solve_lower_in_place,
+    trmv_lower_in_place,
+};
 use so_optim::{brent_min, brent_root};
 use so_special::{
     digamma, gauss_legendre_nodes_weights, lgamma, logaddexp, norm_cdf, norm_ppf, polygamma,
@@ -1282,14 +1285,16 @@ impl GaussianCopula {
         }
         validate_unit_slice("u_row", u_row)?;
         let chol = CholeskySolver::factor(self.corr.as_ref())?;
+        let l = chol.lower_factor();
         let z: Vec<f64> = u_row
             .iter()
             .map(|&ui| norm_ppf(ui.clamp(U_EPS, 1.0 - U_EPS)))
             .collect();
-        let w = chol.solve_lower(col_ref_from_slice(&z))?;
-        let q_r: f64 = w.iter().map(|&v| v * v).sum();
-        let q_i: f64 = z.iter().map(|&v| v * v).sum();
-        Ok(-0.5 * chol.log_det() - 0.5 * (q_r - q_i))
+        let mut w = z.clone();
+        solve_lower_in_place(l, &mut w)?;
+        let w_norm = l2_norm(&w);
+        let z_norm = l2_norm(&z);
+        Ok(-0.5 * chol.log_det() - 0.5 * (w_norm * w_norm - z_norm * z_norm))
     }
 
     /// Total log-likelihood across all rows of $U \in [0, 1]^{n \times d}$.
@@ -1307,17 +1312,20 @@ impl GaussianCopula {
             });
         }
         let chol = CholeskySolver::factor(self.corr.as_ref())?;
+        let l = chol.lower_factor();
         let half_ld = -0.5 * chol.log_det();
         let mut z = vec![0.0_f64; self.dim];
+        let mut w = vec![0.0_f64; self.dim];
         let mut total = 0.0_f64;
         for i in 0..u.nrows() {
             for (j, slot) in z.iter_mut().enumerate() {
                 *slot = norm_ppf(u[(i, j)].clamp(U_EPS, 1.0 - U_EPS));
             }
-            let w = chol.solve_lower(col_ref_from_slice(&z))?;
-            let q_r: f64 = w.iter().map(|&v| v * v).sum();
-            let q_i: f64 = z.iter().map(|&v| v * v).sum();
-            total += half_ld - 0.5 * (q_r - q_i);
+            w.copy_from_slice(&z);
+            solve_lower_in_place(l, &mut w)?;
+            let w_norm = l2_norm(&w);
+            let z_norm = l2_norm(&z);
+            total += half_ld - 0.5 * (w_norm * w_norm - z_norm * z_norm);
         }
         Ok(total)
     }
@@ -1337,11 +1345,8 @@ impl GaussianCopula {
             for slot in &mut eps {
                 *slot = rng.standard_normal();
             }
-            for i in 0..d {
-                let mut z_i = 0.0_f64;
-                for (j, &ej) in eps.iter().enumerate().take(i + 1) {
-                    z_i += l[(i, j)] * ej;
-                }
+            trmv_lower_in_place(l, &mut eps)?;
+            for (i, &z_i) in eps.iter().enumerate() {
                 out[(row, i)] = norm_cdf(z_i).clamp(U_EPS, 1.0 - U_EPS);
             }
         }
@@ -1450,35 +1455,26 @@ impl StudentTCopula {
         let t_dist = StudentT::new(df)?;
         let z = Mat::from_fn(n, d, |i, j| t_dist.ppf(cols[j][i]));
         let mut z_row = vec![0.0_f64; d];
+        let mut row_weights = vec![0.0_f64; n];
         let df_plus_d = df + (d as f64);
         for _ in 0..3 {
             let Ok(chol) = CholeskySolver::factor(corr.as_ref()) else {
                 break;
             };
-            let mut next_r = Mat::<f64>::zeros(d, d);
-            for i in 0..n {
+            let l = chol.lower_factor();
+            for (i, w_slot) in row_weights.iter_mut().enumerate() {
                 for (j, slot) in z_row.iter_mut().enumerate() {
                     *slot = z[(i, j)];
                 }
-                let Ok(w) = chol.solve_lower(col_ref_from_slice(&z_row)) else {
-                    continue;
-                };
-                let quad: f64 = w.iter().map(|&v| v * v).sum();
-                let weight = df_plus_d / (df + quad);
-                for c in 0..d {
-                    let wzc = weight * z_row[c];
-                    for r in c..d {
-                        next_r[(r, c)] += z_row[r] * wzc;
-                    }
+                if solve_lower_in_place(l, &mut z_row).is_ok() {
+                    let w_norm = l2_norm(&z_row);
+                    *w_slot = df_plus_d / (df + w_norm * w_norm);
+                } else {
+                    *w_slot = 0.0;
                 }
             }
-            for c in 0..d {
-                for r in c..d {
-                    let v = next_r[(r, c)] / (n as f64);
-                    next_r[(r, c)] = v;
-                    next_r[(c, r)] = v;
-                }
-            }
+            let mut next_r = gram_xtwx(z.as_ref(), &row_weights)?;
+            mat_scal_in_place(1.0 / (n as f64), next_r.as_mut())?;
             // Rescale to unit-diagonal correlation matrix
             let mut inv_sd = vec![1.0_f64; d];
             for (j, slot) in inv_sd.iter_mut().enumerate() {
@@ -1493,7 +1489,7 @@ impl StudentTCopula {
                     };
                 }
             }
-            symmetrize(&mut next_r);
+            symmetrize(&mut next_r)?;
             if CholeskySolver::factor(next_r.as_ref()).is_ok() {
                 corr = next_r;
             }
@@ -1519,6 +1515,7 @@ impl StudentTCopula {
         }
         validate_unit_slice("u_row", u_row)?;
         let chol = CholeskySolver::factor(self.corr.as_ref())?;
+        let l = chol.lower_factor();
         let t_dist = StudentT::new(self.df)?;
         let d = self.dim;
         let df_f = d as f64;
@@ -1526,8 +1523,10 @@ impl StudentTCopula {
             .iter()
             .map(|&ui| t_dist.ppf(ui.clamp(U_EPS, 1.0 - U_EPS)))
             .collect();
-        let w = chol.solve_lower(col_ref_from_slice(&z))?;
-        let quad: f64 = w.iter().map(|&v| v * v).sum();
+        let mut w = z.clone();
+        solve_lower_in_place(l, &mut w)?;
+        let w_norm = l2_norm(&w);
+        let quad = w_norm * w_norm;
         let marg_sum: f64 = z.iter().map(|&zi| (zi * zi / self.df).ln_1p()).sum();
 
         Ok(
@@ -1554,6 +1553,7 @@ impl StudentTCopula {
             });
         }
         let chol = CholeskySolver::factor(self.corr.as_ref())?;
+        let l = chol.lower_factor();
         let t_dist = StudentT::new(self.df)?;
         let d = self.dim;
         let df_f = d as f64;
@@ -1561,6 +1561,7 @@ impl StudentTCopula {
             - df_f * lgamma(0.5 * (self.df + 1.0))
             - 0.5 * chol.log_det();
         let mut z = vec![0.0_f64; d];
+        let mut w = vec![0.0_f64; d];
         let mut total = 0.0_f64;
         for i in 0..u.nrows() {
             let mut marg_sum = 0.0_f64;
@@ -1569,8 +1570,10 @@ impl StudentTCopula {
                 *slot = zj;
                 marg_sum += (zj * zj / self.df).ln_1p();
             }
-            let w = chol.solve_lower(col_ref_from_slice(&z))?;
-            let quad: f64 = w.iter().map(|&v| v * v).sum();
+            w.copy_from_slice(&z);
+            solve_lower_in_place(l, &mut w)?;
+            let w_norm = l2_norm(&w);
+            let quad = w_norm * w_norm;
             total += base_const - 0.5 * (self.df + df_f) * (quad / self.df).ln_1p()
                 + 0.5 * (self.df + 1.0) * marg_sum;
         }
@@ -1597,11 +1600,8 @@ impl StudentTCopula {
             }
             let g = chi2.sample(rng).max(1e-12);
             let scale = (self.df / g).sqrt();
-            for i in 0..d {
-                let mut z_i = 0.0_f64;
-                for (j, &ej) in eps.iter().enumerate().take(i + 1) {
-                    z_i += l[(i, j)] * ej;
-                }
+            trmv_lower_in_place(l, &mut eps)?;
+            for (i, &z_i) in eps.iter().enumerate() {
                 out[(row, i)] = t_dist.cdf(z_i * scale).clamp(U_EPS, 1.0 - U_EPS);
             }
         }

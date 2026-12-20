@@ -15,7 +15,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use so_core::{ColumnView, HacKernel, MissingPolicy, Table, VcovKind};
 use so_formula::Formula;
-use so_linalg::{ColPivQrSolver, Mat, MatRef, validate_finite_mat};
+use so_linalg::{Mat, MatRef};
 use so_optim::{CoordinateDescentConfig, IpmConfig, OptimConfig};
 use so_reg::{
     BetaLink, BetaRegConfig, BetaRegModel, BinaryChoiceFit, ClusterSpec, DebiasedLasso,
@@ -3406,25 +3406,7 @@ fn fit_elastic_net<'py>(
             || -> so_core::SoResult<(so_optim::ElasticNetResult, Option<Vec<f64>>)> {
                 let f = ElasticNetModel::fit(xref, ys, lam, &cfg)?;
                 let p = match xnref {
-                    Some(xn) => {
-                        if xn.ncols() != f.coef.len() {
-                            return Err(so_core::SoError::DimensionMismatch {
-                                context: "fit_elastic_net x_new columns".to_owned(),
-                                expected: f.coef.len(),
-                                actual: xn.ncols(),
-                            });
-                        }
-                        validate_finite_mat("x_new", xn)?;
-                        let mut yhat = Vec::with_capacity(xn.nrows());
-                        for i in 0..xn.nrows() {
-                            let mut acc = f.intercept;
-                            for (j, &bj) in f.coef.iter().enumerate() {
-                                acc += xn[(i, j)] * bj;
-                            }
-                            yhat.push(acc);
-                        }
-                        Some(yhat)
-                    }
+                    Some(xn) => Some(ElasticNetModel::predict(&f, xn)?),
                     None => None,
                 };
                 Ok((f, p))
@@ -3704,70 +3686,17 @@ fn compute_sandwich_vcov<'py>(
 
     let vcov = py
         .detach(|| -> so_core::SoResult<Mat<f64>> {
-            let n = xref.nrows();
-            let p = xref.ncols();
-            if rs.len() != n {
-                return Err(so_core::SoError::DimensionMismatch {
-                    context: "compute_sandwich_vcov resid length".to_owned(),
-                    expected: n,
-                    actual: rs.len(),
-                });
-            }
-            so_core::validate_finite_slice("resid", rs)?;
-            if let Some(w) = ws {
-                if w.len() != n {
-                    return Err(so_core::SoError::DimensionMismatch {
-                        context: "compute_sandwich_vcov weights length".to_owned(),
-                        expected: n,
-                        actual: w.len(),
-                    });
-                }
-                so_core::validate_finite_slice("weights", w)?;
-                for (idx, &wi) in w.iter().enumerate() {
-                    if wi < 0.0 {
-                        return Err(so_core::SoError::InvalidInput(format!(
-                            "compute_sandwich_vcov weight at index {idx} must be non-negative, got {wi}"
-                        )));
-                    }
-                }
-            }
-            let x_eff_storage =
-                ws.map(|w| Mat::from_fn(n, p, |i, j| w[i].sqrt() * xref[(i, j)]));
-            let x_eff = x_eff_storage.as_ref().map_or(xref, Mat::as_ref);
-            let qr = ColPivQrSolver::factor(x_eff, None)?;
-            let bread = qr.xtx_pinv()?;
-            let hat_diag = qr.hat_diag()?;
-            let df_resid = ((n as f64) - (qr.rank() as f64)).max(0.0);
-            let scores = Mat::from_fn(n, p, |i, j| {
-                let wi = ws.map_or(1.0, |w| w[i]);
-                wi * xref[(i, j)] * rs[i]
-            });
-            let rss: f64 = rs
-                .iter()
-                .enumerate()
-                .map(|(i, &r)| ws.map_or(1.0, |w| w[i]) * r * r)
-                .sum();
-            let mut req = VcovRequest::new(kind, df_resid)
-                .with_hat_diag(&hat_diag)
-                .with_clip_psd(clip_psd);
-            if let Some(w) = ws {
-                req = req.with_weights(w);
-            }
-            if df_resid > 0.0 {
-                req = req.with_sigma2(rss / df_resid);
-            }
-            let ways_refs: Vec<&[usize]>;
-            if matches!(kind, VcovKind::Clustered { .. }) {
+            let cluster = if matches!(kind, VcovKind::Clustered { .. }) {
                 let ways = cluster_ways.as_deref().ok_or_else(|| {
                     so_core::SoError::InvalidInput(
                         "vcov_kind='clustered' requires `clusters` array(s)".to_owned(),
                     )
                 })?;
                 if ways.len() == 1 {
-                    req = req.with_cluster(ClusterSpec::OneWay(&ways[0]));
+                    Some(ClusterSpec::OneWay(&ways[0]))
                 } else {
-                    ways_refs = ways.iter().map(Vec::as_slice).collect();
-                    req = req.with_cluster(ClusterSpec::MultiWay(ways_refs));
+                    let ways_refs: Vec<&[usize]> = ways.iter().map(Vec::as_slice).collect();
+                    Some(ClusterSpec::MultiWay(ways_refs))
                 }
             } else if matches!(kind, VcovKind::DriscollKraay { .. }) {
                 let t = tids.as_deref().ok_or_else(|| {
@@ -3775,12 +3704,14 @@ fn compute_sandwich_vcov<'py>(
                         "vcov_kind='driscoll_kraay' requires `time_ids` array".to_owned(),
                     )
                 })?;
-                req = req.with_cluster(ClusterSpec::DriscollKraay {
+                Some(ClusterSpec::DriscollKraay {
                     time_ids: t,
                     lags: hac_lags,
-                });
-            }
-            so_reg::compute_sandwich_vcov(bread.as_ref(), scores.as_ref(), &req)
+                })
+            } else {
+                None
+            };
+            so_reg::compute_linear_sandwich_vcov(xref, rs, ws, kind, cluster, clip_psd)
         })
         .map_err(so_err_to_py)?;
     Ok(mat_to_pyarray2(py, vcov.as_ref())?.into_any().unbind())

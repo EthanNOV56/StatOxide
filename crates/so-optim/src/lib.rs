@@ -64,10 +64,13 @@ pub use newton::{
     minimize_levenberg_marquardt, minimize_trust_region_ncg,
 };
 pub use proximal::{
-    CoordinateDescentConfig, ElasticNetPathResult, ElasticNetResult, FistaConfig,
-    GramSufficientStats, ValidatedGram, center_gram_sufficient_stats, compute_lambda_max,
-    minimize_fista, project_simplex, project_simplex_in_place, solve_elastic_net_cd,
-    solve_elastic_net_gram_cd, solve_elastic_net_gram_path, solve_elastic_net_path,
+    CenteredGramStats, CoordinateDescentConfig, ElasticNetPathResult, ElasticNetResult,
+    FistaConfig, GramAccumulator, GramSufficientStats, StandardizedColumns, ValidatedGram,
+    center_gram_sufficient_stats, compute_gram_lambda_max, compute_lambda_max, log_lambda_grid,
+    minimize_fista, project_box_simplex, project_box_simplex_in_place, project_simplex,
+    project_simplex_in_place, solve_elastic_net_cd, solve_elastic_net_gram_cd,
+    solve_elastic_net_gram_path, solve_elastic_net_path, solve_non_negative_gram_ridge_active_set,
+    standardize_columns, unscale_elastic_net,
 };
 pub use root1d::{
     brent_min, brent_min_try, brent_root, brent_root_try, golden_section_min,

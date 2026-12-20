@@ -10,9 +10,8 @@ use so_core::{
 };
 use so_dist::{ChiSquared, ContinuousDist, FisherF, Normal, StudentT};
 use so_linalg::{
-    CholeskySolver, ColPivQrSolver, LuSolver, Mat, MatRef, SvdSolver, SymEigSolver,
-    col_ref_from_slice, col_to_vec, mat_from_row_major, mat_mul, mat_mul_t, mat_to_row_major,
-    mat_vec_mul, validate_finite_mat,
+    ColPivQrSolver, LuSolver, Mat, MatRef, SymEigSolver, col_ref_from_slice, col_to_vec,
+    mat_from_row_major, mat_mul, mat_mul_t, mat_to_row_major, mat_vec_mul, validate_finite_mat,
 };
 use so_reg::{ClusterSpec, VcovRequest, compute_sandwich_vcov};
 
@@ -39,42 +38,75 @@ pub(crate) mod serde_mat {
     }
 }
 
-/// Symmetrize a square matrix in place.
-pub(crate) fn symmetrize(m: &mut Mat<f64>) {
-    let d = m.nrows();
-    for j in 0..d {
-        for i in (j + 1)..d {
-            let avg = 0.5 * (m[(i, j)] + m[(j, i)]);
-            m[(i, j)] = avg;
-            m[(j, i)] = avg;
+pub(crate) use so_linalg::symmetrize;
+
+/// Quadratic form $v^\top M v$ mapping bounded subnormal underflow (`< 2^-1075`)
+/// to `Ok(0.0)` while preserving overflow and non-finite errors.
+pub(crate) fn quad_form(v: &[f64], m: MatRef<'_, f64>) -> SoResult<f64> {
+    match so_linalg::quad_form(v, m) {
+        Ok(val) => Ok(val),
+        Err(SoError::NumericalInstability(_))
+            if so_linalg::inf_norm(v) <= 1e80 && so_linalg::mat_max_abs(m)? <= 1e80 =>
+        {
+            Ok(0.0)
         }
+        Err(err) => Err(err),
     }
 }
 
-/// Quadratic form $v^\top M v$.
-pub(crate) fn quad_form(v: &[f64], m: MatRef<'_, f64>) -> f64 {
-    let d = v.len();
-    let mut acc = 0.0_f64;
-    for (j, &vj) in v.iter().enumerate().take(d) {
-        if vj != 0.0 {
-            let mut col_dot = 0.0_f64;
-            for (i, &vi) in v.iter().enumerate().take(d) {
-                col_dot += vi * m[(i, j)];
+/// Symmetric Gram matrix $X^\top X$ that falls back column-by-column via [`safe_norm_sq`]
+/// and [`safe_dot`] when bounded entries (`<= 1e100`) have subnormal inner products `< 2^-1075`.
+pub(crate) fn safe_gram_xtx(x: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+    match so_linalg::gram_xtx(x) {
+        Ok(g) => Ok(g),
+        Err(SoError::NumericalInstability(_)) if so_linalg::mat_max_abs(x)? <= 1e100 => {
+            let n = x.nrows();
+            let p = x.ncols();
+            let cols: Vec<Vec<f64>> = (0..p)
+                .map(|j| (0..n).map(|i| x[(i, j)]).collect())
+                .collect();
+            let mut out = Mat::<f64>::zeros(p, p);
+            for j in 0..p {
+                out[(j, j)] = safe_norm_sq(&cols[j])?;
+                for i in (j + 1)..p {
+                    let val = safe_dot(&cols[i], &cols[j])?;
+                    out[(i, j)] = val;
+                    out[(j, i)] = val;
+                }
             }
-            acc += col_dot * vj;
+            Ok(out)
         }
+        Err(err) => Err(err),
     }
-    acc
 }
 
-/// Return the nearest exact power of two $2^k$ to a strictly positive finite `val`
-/// (returning `1.0` for non-positive or non-finite values).
-pub(crate) fn exact_pow2_scale(val: f64) -> f64 {
-    if !val.is_finite() || val <= 0.0 {
-        return 1.0;
+pub(crate) use so_linalg::nearest_pow2_scale as exact_pow2_scale;
+
+/// Overflow-checked squared Euclidean norm $\|v\|_2^2$ via [`so_linalg::l2_norm`],
+/// returning `Ok(0.0)` instead of `NumericalInstability` when near-zero residuals underflow.
+pub(crate) fn safe_norm_sq(v: &[f64]) -> SoResult<f64> {
+    let nrm = so_linalg::l2_norm(v);
+    let sq = nrm * nrm;
+    if !sq.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "squared Euclidean norm overflowed finite precision".to_owned(),
+        ));
     }
-    let exp = (val.log2().round() as i32).clamp(-1022, 1023);
-    2.0_f64.powi(exp)
+    Ok(sq)
+}
+
+/// Inner product that maps bounded subnormal underflow (`< 2^-1075`) to `Ok(0.0)`
+/// while preserving overflow and non-finite errors.
+pub(crate) fn safe_dot(a: &[f64], b: &[f64]) -> SoResult<f64> {
+    match so_linalg::dot(a, b) {
+        Ok(v) => Ok(v),
+        Err(SoError::NumericalInstability(_))
+            if so_linalg::inf_norm(a) <= 1e100 && so_linalg::inf_norm(b) <= 1e100 =>
+        {
+            Ok(0.0)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Strictly invert a symmetric positive-definite matrix using exact power-of-two diagonal
@@ -86,35 +118,7 @@ pub(crate) fn invert_symmetric(a: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
             "invert_symmetric requires a non-empty square matrix".to_owned(),
         ));
     }
-    validate_finite_mat("matrix", a)?;
-    let d = a.nrows();
-    let mut scales = Vec::with_capacity(d);
-    for i in 0..d {
-        let diag = a[(i, i)];
-        if !diag.is_finite() || diag <= 0.0 {
-            return Err(SoError::SingularMatrix(format!(
-                "symmetric matrix is not positive definite (diagonal[{i}] = {diag:.3e})"
-            )));
-        }
-        scales.push(exact_pow2_scale(diag.sqrt()).recip());
-    }
-    let c = Mat::from_fn(d, d, |i, j| {
-        scales[i] * (0.5 * (a[(i, j)] + a[(j, i)])) * scales[j]
-    });
-    let eig = SymEigSolver::factor(c.as_ref())?;
-    let vals = eig.eigenvalues();
-    let lmin = vals[0];
-    let lmax = vals[d - 1];
-    if !lmin.is_finite() || !lmax.is_finite() || lmax <= 0.0 || lmin <= (d as f64) * 1e-12 * lmax {
-        return Err(SoError::SingularMatrix(format!(
-            "symmetric matrix is singular or not strictly positive definite (lmin={lmin:.3e}, lmax={lmax:.3e})"
-        )));
-    }
-    let chol = CholeskySolver::factor(c.as_ref())?;
-    let c_inv = chol.inverse()?;
-    let mut inv = Mat::from_fn(d, d, |i, j| scales[i] * c_inv[(i, j)] * scales[j]);
-    symmetrize(&mut inv);
-    Ok(inv)
+    so_linalg::EquilibratedCholesky::factor_strict(a, "invert_symmetric")?.inverse()
 }
 
 /// Solve a (possibly indefinite) symmetric linear system $A x = b$ via symmetric
@@ -134,7 +138,7 @@ pub(crate) fn solve_equilibrated_symmetric_lu(
         });
     }
     validate_finite_mat(context, a)?;
-    let sym = Mat::from_fn(d, d, |i, j| 0.5 * (a[(i, j)] + a[(j, i)]));
+    let sym = Mat::from_fn(d, d, |i, j| a[(i, j)].midpoint(a[(j, i)]));
     let mut scales = Vec::with_capacity(d);
     for i in 0..d {
         let diag_abs = sym[(i, i)].abs();
@@ -155,13 +159,11 @@ pub(crate) fn solve_equilibrated_symmetric_lu(
         scales.push(exact_pow2_scale(ref_val.sqrt()).recip());
     }
     let c = Mat::from_fn(d, d, |i, j| scales[i] * sym[(i, j)] * scales[j]);
-    let svd = SvdSolver::factor_thin(c.as_ref())?;
-    let svals = svd.singular_values();
-    let smax = svals[0];
-    let smin = svals[d - 1];
-    if !smax.is_finite() || !smin.is_finite() || smax <= 0.0 || smin <= (d as f64) * 1e-12 * smax {
+    let eig = SymEigSolver::factor(c.as_ref())?;
+    let cond = eig.condition_number();
+    if !cond.is_finite() || cond >= 1.0 / ((d as f64) * 1e-12) {
         return Err(SoError::SingularMatrix(format!(
-            "{context}: symmetric system matrix is singular or ill-conditioned (smin={smin:.3e}, smax={smax:.3e})"
+            "{context}: symmetric system matrix is singular or ill-conditioned (cond={cond:.3e})"
         )));
     }
     let lu = LuSolver::factor(c.as_ref())?;
@@ -189,75 +191,34 @@ pub(crate) fn cholesky_inverse_lower_strict(
             "{context}: covariance matrix must be square and non-empty"
         )));
     }
-    validate_finite_mat(context, sigma)?;
-    let mut scales = Vec::with_capacity(m);
-    for i in 0..m {
-        let diag = sigma[(i, i)];
-        if !diag.is_finite() || diag <= 0.0 {
-            return Err(SoError::SingularMatrix(format!(
-                "{context}: non-positive residual variance at equation {i}"
-            )));
-        }
-        scales.push(exact_pow2_scale(diag.sqrt()).recip());
-    }
-    let c = Mat::from_fn(m, m, |i, j| {
-        scales[i] * (0.5 * (sigma[(i, j)] + sigma[(j, i)])) * scales[j]
-    });
-    let eig = SymEigSolver::factor(c.as_ref())?;
-    let vals = eig.eigenvalues();
-    let lmin = vals[0];
-    let lmax = vals[m - 1];
-    if !lmin.is_finite() || !lmax.is_finite() || lmax <= 0.0 || lmin <= (m as f64) * 1e-12 * lmax {
-        return Err(SoError::SingularMatrix(format!(
-            "{context}: cross-equation covariance matrix is singular (lmin={lmin:.3e}, lmax={lmax:.3e})"
-        )));
-    }
-    let chol = CholeskySolver::factor(c.as_ref())?;
-    let eye = Mat::<f64>::identity(m, m);
-    let lc_inv = chol.solve_lower_mat(eye.as_ref())?;
-    Ok(Mat::from_fn(m, m, |i, j| {
-        if i >= j {
-            lc_inv[(i, j)] * scales[j]
-        } else {
-            0.0
-        }
-    }))
+    so_linalg::EquilibratedCholesky::factor_strict(sigma, context)?
+        .solve_lower_mat(Mat::identity(m, m).as_ref())
 }
 
-/// Column-equilibrated full-rank QR factorization returning `(qr, col_scales)`.
-///
-/// Rejects zero-norm columns and rank-deficient designs (`rank < ncols`) with
-/// [`SoError::SingularMatrix`] regardless of column scale disparity.
+/// Full-rank QR with solutions returned in the original predictor units.
 pub(crate) fn equilibrated_qr_full_rank(
     x: MatRef<'_, f64>,
     context: &str,
-) -> SoResult<(ColPivQrSolver, Vec<f64>)> {
-    let n = x.nrows();
-    let p = x.ncols();
-    let mut scales = Vec::with_capacity(p);
-    for j in 0..p {
-        let mut ss = 0.0_f64;
-        for i in 0..n {
-            let v = x[(i, j)];
-            ss += v * v;
-        }
-        let norm = ss.sqrt();
-        if !norm.is_finite() || norm <= 0.0 {
-            return Err(SoError::SingularMatrix(format!(
-                "{context}: design column {j} is identically zero"
-            )));
-        }
-        scales.push(exact_pow2_scale(norm));
-    }
-    let x_eq = Mat::from_fn(n, p, |i, j| x[(i, j)] / scales[j]);
-    let qr = ColPivQrSolver::factor(x_eq.as_ref(), None)?;
-    if qr.rank() < p {
+) -> SoResult<ColPivQrSolver> {
+    let qr = ColPivQrSolver::factor_equilibrated(x)?;
+    if qr.rank() < x.ncols() {
         return Err(SoError::SingularMatrix(format!(
-            "{context}: design matrix is rank-deficient (rank {} < {p})",
-            qr.rank()
+            "{context}: design matrix is rank-deficient (rank {} < {})",
+            qr.rank(),
+            x.ncols()
         )));
     }
-    Ok((qr, scales))
+    Ok(qr)
+}
+
+/// Power-of-two equilibration from column norms, optionally divided by √n for CUE.
+pub(crate) fn column_scales(x: MatRef<'_, f64>, divisor: f64) -> SoResult<Vec<f64>> {
+    (0..x.ncols())
+        .map(|j| {
+            let col = x.col(j).map_err(so_linalg::map_error)?;
+            Ok(exact_pow2_scale(so_linalg::frobenius_norm(col)? / divisor))
+        })
+        .collect()
 }
 
 /// Column-equilibrated full-rank QR factorization of a projected design matrix
@@ -276,12 +237,8 @@ pub(crate) fn equilibrated_projected_qr_full_rank(
     let k = x_orig.ncols();
     let mut x_scales = Vec::with_capacity(k);
     for j in 0..k {
-        let mut ss = 0.0_f64;
-        for i in 0..n {
-            let v = x_orig[(i, j)];
-            ss += v * v;
-        }
-        let norm = ss.sqrt();
+        let col = x_orig.col(j).map_err(so_linalg::map_error)?;
+        let norm = so_linalg::frobenius_norm(col)?;
         if !norm.is_finite() || norm <= 0.0 {
             return Err(SoError::SingularMatrix(format!(
                 "{context}: regressor column {j} is identically zero"
@@ -308,26 +265,13 @@ pub(crate) fn column_equilibrated_qr(
 ) -> SoResult<(ColPivQrSolver, Mat<f64>, Vec<f64>)> {
     let n = x.nrows();
     let p = x.ncols();
-    let mut scales = Vec::with_capacity(p);
-    for j in 0..p {
-        let mut ss = 0.0_f64;
-        for i in 0..n {
-            let v = x[(i, j)];
-            ss += v * v;
-        }
-        let norm = ss.sqrt();
-        scales.push(if norm.is_finite() && norm > 0.0 {
-            exact_pow2_scale(norm)
-        } else {
-            1.0
-        });
-    }
+    let scales = column_scales(x, 1.0)?;
     let x_eq = Mat::from_fn(n, p, |i, j| x[(i, j)] / scales[j]);
     let qr = ColPivQrSolver::factor(x_eq.as_ref(), None)?;
     Ok((qr, x_eq, scales))
 }
 
-/// Unscale least-squares vector solution from [`equilibrated_qr_full_rank`].
+/// Unscale least-squares vector solution from [`equilibrated_projected_qr_full_rank`].
 pub(crate) fn equilibrated_ls_vec(
     qr: &ColPivQrSolver,
     scales: &[f64],
@@ -341,24 +285,12 @@ pub(crate) fn equilibrated_ls_vec(
         .collect())
 }
 
-/// Unscale least-squares multi-RHS matrix solution from [`equilibrated_qr_full_rank`].
-pub(crate) fn equilibrated_ls_mat(
-    qr: &ColPivQrSolver,
-    scales: &[f64],
-    y: MatRef<'_, f64>,
-) -> SoResult<Mat<f64>> {
-    let sol = qr.solve_ls_mat(y)?;
-    Ok(Mat::from_fn(sol.nrows(), sol.ncols(), |i, j| {
-        sol[(i, j)] / scales[i]
-    }))
-}
-
-/// Unscale $(X^\top X)^{-1}$ from [`equilibrated_qr_full_rank`].
+/// Unscale $(X^\top X)^{-1}$ from [`equilibrated_projected_qr_full_rank`].
 pub(crate) fn equilibrated_xtx_inv(qr: &ColPivQrSolver, scales: &[f64]) -> SoResult<Mat<f64>> {
     let p = scales.len();
     let inv_eq = qr.xtx_pinv()?;
     let mut inv = Mat::from_fn(p, p, |i, j| inv_eq[(i, j)] / (scales[i] * scales[j]));
-    symmetrize(&mut inv);
+    symmetrize(&mut inv)?;
     Ok(inv)
 }
 
@@ -375,7 +307,7 @@ pub(crate) fn psd_pinv_with_rank(a: MatRef<'_, f64>, rel_tol: f64) -> SoResult<(
             "psd_pinv_with_rank requires a non-empty square matrix".to_owned(),
         ));
     }
-    let sym = Mat::from_fn(d, d, |i, j| 0.5 * (a[(i, j)] + a[(j, i)]));
+    let sym = Mat::from_fn(d, d, |i, j| a[(i, j)].midpoint(a[(j, i)]));
     let mut scales = Vec::with_capacity(d);
     let mut any_pos = false;
     for i in 0..d {
@@ -392,34 +324,57 @@ pub(crate) fn psd_pinv_with_rank(a: MatRef<'_, f64>, rel_tol: f64) -> SoResult<(
     }
     let c = Mat::from_fn(d, d, |i, j| scales[i] * sym[(i, j)] * scales[j]);
     let eig = SymEigSolver::factor(c.as_ref())?;
-    let evals = eig.eigenvalues();
-    let evecs = eig.eigenvectors();
-    let max_ev = evals.iter().copied().fold(0.0_f64, f64::max);
-    if max_ev <= 0.0 || !max_ev.is_finite() {
-        return Ok((Mat::<f64>::zeros(d, d), 0));
+    let (c_pinv, rank) = eig.psd_pinv_with_rank(rel_tol)?;
+    let mut pinv = Mat::from_fn(d, d, |i, j| scales[i] * c_pinv[(i, j)] * scales[j]);
+    symmetrize(&mut pinv)?;
+    Ok((pinv, rank))
+}
+
+/// Evaluate the diagonally equilibrated PSD generalized-inverse quadratic form
+/// $v^\top A^+ v = (D v)^\top (D A D)^+ (D v)$ and its numerical rank without materializing
+/// the unscaled inverse $A^+ = D (D A D)^+ D$, avoiding overflow when $A$ has extreme scales
+/// (e.g., $10^{-312}$ or $10^{+300}$).
+pub(crate) fn equilibrated_psd_quad_form(
+    v: &[f64],
+    a: MatRef<'_, f64>,
+    rel_tol: f64,
+) -> SoResult<(f64, usize)> {
+    let d = a.nrows();
+    if d == 0 || a.ncols() != d || v.len() != d {
+        return Err(SoError::DimensionMismatch {
+            context: "equilibrated_psd_quad_form".to_owned(),
+            expected: d,
+            actual: v.len(),
+        });
     }
-    let thresh = rel_tol * max_ev;
-    let mut rank = 0usize;
-    let mut c_pinv = Mat::<f64>::zeros(d, d);
-    for (k, &ev) in evals.iter().enumerate() {
-        if ev > thresh {
-            rank += 1;
-            let inv_ev = 1.0 / ev;
-            for j in 0..d {
-                let ujk = evecs[(j, k)] * inv_ev;
-                for i in j..d {
-                    let prod = evecs[(i, k)] * ujk;
-                    c_pinv[(i, j)] += prod;
-                    if i != j {
-                        c_pinv[(j, i)] += prod;
-                    }
-                }
-            }
+    let sym = Mat::from_fn(d, d, |i, j| a[(i, j)].midpoint(a[(j, i)]));
+    let mut scales = Vec::with_capacity(d);
+    let mut any_pos = false;
+    for i in 0..d {
+        let diag = sym[(i, i)];
+        if diag.is_finite() && diag > 0.0 {
+            scales.push(exact_pow2_scale(diag.sqrt()).recip());
+            any_pos = true;
+        } else {
+            scales.push(0.0);
         }
     }
-    let mut pinv = Mat::from_fn(d, d, |i, j| scales[i] * c_pinv[(i, j)] * scales[j]);
-    symmetrize(&mut pinv);
-    Ok((pinv, rank))
+    if !any_pos {
+        return Ok((0.0, 0));
+    }
+    let c = Mat::from_fn(d, d, |i, j| (scales[i] * sym[(i, j)]) * scales[j]);
+    let eig = SymEigSolver::factor(c.as_ref())?;
+    let (c_pinv, rank) = eig.psd_pinv_with_rank(rel_tol)?;
+    if rank == 0 {
+        return Ok((0.0, 0));
+    }
+    let dv: Vec<f64> = v
+        .iter()
+        .zip(scales.iter())
+        .map(|(&vi, &si)| vi * si)
+        .collect();
+    let q = quad_form(&dv, c_pinv.as_ref())?.max(0.0);
+    Ok((q, rank))
 }
 
 /// Extract column vectors from a matrix for [`so_linalg::HdfeSpec::demean_columns`].
@@ -783,15 +738,14 @@ pub(crate) fn wald_linear_test(
     let diff: Vec<f64> = rb.iter().zip(q_vec.iter()).map(|(&a, &b)| a - b).collect();
     let rv = mat_mul(r_mat, vcov)?;
     let mut rvr = mat_mul_t(rv.as_ref(), r_mat)?;
-    symmetrize(&mut rvr);
+    symmetrize(&mut rvr)?;
 
-    let (pinv, rank) = psd_pinv_with_rank(rvr.as_ref(), 1e-10)?;
+    let (w_stat, rank) = equilibrated_psd_quad_form(&diff, rvr.as_ref(), 1e-10)?;
     if rank == 0 {
         return Err(SoError::SingularMatrix(
             "Wald test covariance block R V R' has numerical rank 0".to_owned(),
         ));
     }
-    let w_stat = quad_form(&diff, pinv.as_ref()).max(0.0);
     let rf = rank as f64;
 
     if let Some(dfr) = df_resid
@@ -841,4 +795,35 @@ pub(crate) fn quantile_type7(values: &[f64], prob: f64) -> SoResult<f64> {
     let hi = (lo + 1).min(n - 1);
     let frac = h - (lo as f64);
     Ok(sorted[lo] + frac * (sorted[hi] - sorted[lo]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_qr_preserves_extreme_columns_and_zero_policy() -> SoResult<()> {
+        let scales = [2.0_f64.powi(600), 2.0_f64.powi(-600), 0.0];
+        let x = Mat::from_fn(4, 3, |i, j| if i == j { scales[j] } else { 0.0 });
+        let (qr, eq, actual) = column_equilibrated_qr(x.as_ref())?;
+        assert_eq!(actual, [scales[0], scales[1], 1.0]);
+        assert_eq!(qr.rank(), 2);
+        assert_eq!((eq[(0, 0)], eq[(1, 1)]), (1., 1.));
+        assert_eq!(
+            column_scales(x.as_ref(), 2.)?,
+            [scales[0] / 2., scales[1] / 2., 1.]
+        );
+        let design = x.as_ref().subcols(0, 2).map_err(so_linalg::map_error)?;
+        assert_eq!(
+            equilibrated_projected_qr_full_rank(design, design, "test")?
+                .0
+                .rank(),
+            2
+        );
+        assert!(matches!(
+            equilibrated_projected_qr_full_rank(x.as_ref(), x.as_ref(), "test"),
+            Err(SoError::SingularMatrix(_))
+        ));
+        Ok(())
+    }
 }

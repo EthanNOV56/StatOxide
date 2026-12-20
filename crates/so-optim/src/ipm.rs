@@ -5,8 +5,9 @@
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, validate_finite_slice, validate_positive};
 use so_linalg::{
-    CholeskySolver, ColPivQrSolver, LuSolver, Mat, MatRef, SvdSolver, col_ref_from_slice,
-    col_to_vec, gram_xtwx, l2_norm, validate_finite_mat,
+    CholeskySolver, ColMut, ColPivQrSolver, LuSolver, Mat, MatRef, ProductWorkspace, SvdSolver,
+    Workspace, axpy, col_ref_from_slice, col_to_vec, l2_norm, mat_axpy_in_place,
+    syrk_plus_diag_into, validate_finite_mat,
 };
 
 use crate::traits::{OptimStatus, vec_dot};
@@ -160,39 +161,15 @@ fn solve_spd_refined(
     chol: &CholeskySolver,
     m_unreg: MatRef<'_, f64>,
     rhs: &[f64],
+    ws: &mut Workspace,
 ) -> SoResult<Vec<f64>> {
-    let n = rhs.len();
-    let mut x = col_to_vec(chol.solve(col_ref_from_slice(rhs))?.as_ref());
-    let rhs_norm = l2_norm(rhs).max(1.0);
-
-    let mut mx = vec![0.0_f64; n];
-    let mut res = vec![0.0_f64; n];
-    for _ in 0..2 {
-        so_linalg::mat_vec_mul_into(m_unreg, &x, &mut mx)?;
-        for ((ri, &bi), &mxi) in res.iter_mut().zip(rhs.iter()).zip(mx.iter()) {
-            *ri = bi - mxi;
-        }
-        let res_norm = l2_norm(&res);
-        if res_norm <= 1e-13 * rhs_norm {
-            break;
-        }
-        let corr = col_to_vec(chol.solve(col_ref_from_slice(&res))?.as_ref());
-        let mut x_cand = x.clone();
-        for (xc, &dc) in x_cand.iter_mut().zip(corr.iter()) {
-            *xc += dc;
-        }
-        so_linalg::mat_vec_mul_into(m_unreg, &x_cand, &mut mx)?;
-        let mut new_res_sq = 0.0_f64;
-        for (&bi, &mxi) in rhs.iter().zip(mx.iter()) {
-            let d = bi - mxi;
-            new_res_sq += d * d;
-        }
-        if new_res_sq.sqrt() < res_norm {
-            x = x_cand;
-        } else {
-            break;
-        }
-    }
+    let mut x = vec![0.0_f64; rhs.len()];
+    chol.solve_refined_into(
+        m_unreg,
+        col_ref_from_slice(rhs),
+        ColMut::from_slice_mut(&mut x),
+        ws,
+    )?;
     Ok(x)
 }
 
@@ -232,6 +209,7 @@ fn solve_lp_kkt(
     rp: &[f64],
     rd: &[f64],
     rc: &[f64],
+    ws: &mut Workspace,
 ) -> SoResult<LpKktStep> {
     let m = ctx.a.nrows();
     let n = ctx.a.ncols();
@@ -249,9 +227,10 @@ fn solve_lp_kkt(
 
     let mut av = vec![0.0_f64; m];
     so_linalg::mat_vec_mul_into(ctx.a, &v, &mut av)?;
-    let rhs: Vec<f64> = rp.iter().zip(av.iter()).map(|(&r, &a)| r + a).collect();
+    let mut rhs = rp.to_vec();
+    axpy(1.0, &av, &mut rhs)?;
 
-    let dy = solve_spd_refined(ctx.chol, ctx.m_unreg, &rhs)?;
+    let dy = solve_spd_refined(ctx.chol, ctx.m_unreg, &rhs, ws)?;
 
     let mut at_dy = vec![0.0_f64; n];
     so_linalg::mat_vec_mul_into(ctx.a.transpose(), &dy, &mut at_dy)?;
@@ -314,25 +293,16 @@ pub fn solve_lp(
     validate_finite_slice("b", b)?;
 
     // Mehrotra (1992) starting point heuristic via A A^T
-    let mut aat = Mat::<f64>::zeros(m, m);
-    for r1 in 0..m {
-        for r2 in r1..m {
-            let mut sum = 0.0_f64;
-            for j in 0..n {
-                sum += a[(r1, j)] * a[(r2, j)];
-            }
-            aat[(r1, r2)] = sum;
-            aat[(r2, r1)] = sum;
-        }
-    }
+    let mut ws = Workspace::new();
+    let aat = so_linalg::gram_xtx(a.transpose())?;
     let aat_chol = factor_regularized_spd(aat.as_ref())?;
-    let u = solve_spd_refined(&aat_chol, aat.as_ref(), b)?;
+    let u = solve_spd_refined(&aat_chol, aat.as_ref(), b, &mut ws)?;
     let mut x = vec![0.0_f64; n];
     so_linalg::mat_vec_mul_into(a.transpose(), &u, &mut x)?;
 
     let mut ac = vec![0.0_f64; m];
     so_linalg::mat_vec_mul_into(a, c, &mut ac)?;
-    let mut y = solve_spd_refined(&aat_chol, aat.as_ref(), &ac)?;
+    let mut y = solve_spd_refined(&aat_chol, aat.as_ref(), &ac, &mut ws)?;
     let mut at_y = vec![0.0_f64; n];
     so_linalg::mat_vec_mul_into(a.transpose(), &y, &mut at_y)?;
     let mut s: Vec<f64> = c
@@ -351,7 +321,7 @@ pub fn solve_lp(
     for si in &mut s {
         *si += ds0;
     }
-    let xs = vec_dot(&x, &s);
+    let xs = vec_dot(&x, &s)?;
     let sum_x: f64 = x.iter().sum();
     let sum_s: f64 = s.iter().sum();
     let dx_hat = if sum_s > 0.0 { 0.5 * xs / sum_s } else { 1.0 };
@@ -371,6 +341,7 @@ pub fn solve_lp(
     let mut rd = vec![0.0_f64; n];
     let mut rc = vec![0.0_f64; n];
     let mut d = vec![0.0_f64; n];
+    let mut gram = ProductWorkspace::default();
     let mut m_mat = Mat::<f64>::zeros(m, m);
 
     let mut iterations = 0usize;
@@ -390,9 +361,9 @@ pub fn solve_lp(
             *rdi = ci - ay - si;
         }
 
-        let p_obj = vec_dot(c, &x);
-        let d_obj = vec_dot(b, &y);
-        let mu = vec_dot(&x, &s) / (n as f64);
+        let p_obj = vec_dot(c, &x)?;
+        let d_obj = vec_dot(b, &y)?;
+        let mu = vec_dot(&x, &s)? / (n as f64);
 
         primal_residual = l2_norm(&rp) / (1.0 + b_norm);
         dual_residual = l2_norm(&rd) / (1.0 + c_norm);
@@ -420,17 +391,7 @@ pub fn solve_lp(
         }
 
         // Form M = A diag(d) A^T (symmetric m x m)
-        for r1 in 0..m {
-            for r2 in r1..m {
-                let mut sum = 0.0_f64;
-                for (j, &dj) in d.iter().enumerate() {
-                    sum += a[(r1, j)] * dj * a[(r2, j)];
-                }
-                m_mat[(r1, r2)] = sum;
-                m_mat[(r2, r1)] = sum;
-            }
-        }
-
+        gram.weighted_into(&mut m_mat, a.transpose(), &d)?;
         let Ok(chol) = factor_regularized_spd(m_mat.as_ref()) else {
             status = OptimStatus::Stagnated;
             break;
@@ -447,7 +408,7 @@ pub fn solve_lp(
         for ((rci, &xi), &si) in rc.iter_mut().zip(x.iter()).zip(s.iter()) {
             *rci = -xi * si;
         }
-        let Ok(aff) = solve_lp_kkt(&ctx, &rp, &rd, &rc) else {
+        let Ok(aff) = solve_lp_kkt(&ctx, &rp, &rd, &rc, &mut ws) else {
             status = OptimStatus::Stagnated;
             break;
         };
@@ -477,7 +438,7 @@ pub fn solve_lp(
         {
             *rci = -xi * si - dxi * dsi + sigma * mu;
         }
-        let Ok(step) = solve_lp_kkt(&ctx, &rp, &rd, &rc) else {
+        let Ok(step) = solve_lp_kkt(&ctx, &rp, &rd, &rc, &mut ws) else {
             status = OptimStatus::Stagnated;
             break;
         };
@@ -499,12 +460,10 @@ pub fn solve_lp(
             *xi = (*xi + alpha_p * dxi).max(1e-30);
             *si = (*si + alpha_d * dsi).max(1e-30);
         }
-        for (yi, &dyi) in y.iter_mut().zip(step.dy.iter()) {
-            *yi += alpha_d * dyi;
-        }
+        axpy(alpha_d, &step.dy, &mut y)?;
     }
 
-    let objective = vec_dot(c, &x);
+    let objective = vec_dot(c, &x)?;
     Ok(LpResult {
         x,
         y,
@@ -533,13 +492,26 @@ impl QrNormalFactor {
         Ok(Self::Svd(SvdSolver::factor_thin(xqx)?))
     }
 
-    fn solve_into(&self, xqx_unreg: MatRef<'_, f64>, rhs: &[f64], out: &mut [f64]) -> SoResult<()> {
-        let sol = match self {
-            Self::Chol(chol) => solve_spd_refined(chol, xqx_unreg, rhs)?,
-            Self::Svd(svd) => col_to_vec(svd.solve_ls(col_ref_from_slice(rhs), None)?.as_ref()),
-        };
-        out.copy_from_slice(&sol);
-        Ok(())
+    fn solve_into(
+        &self,
+        xqx_unreg: MatRef<'_, f64>,
+        rhs: &[f64],
+        out: &mut [f64],
+        ws: &mut Workspace,
+    ) -> SoResult<()> {
+        match self {
+            Self::Chol(chol) => chol.solve_refined_into(
+                xqx_unreg,
+                col_ref_from_slice(rhs),
+                ColMut::from_slice_mut(out),
+                ws,
+            ),
+            Self::Svd(svd) => {
+                let sol = svd.solve_ls(col_ref_from_slice(rhs), None)?;
+                out.copy_from_slice(sol.as_slice());
+                Ok(())
+            }
+        }
     }
 }
 
@@ -596,6 +568,7 @@ fn solve_qr_schur_step(
     cdz: &[f64],
     csw: &[f64],
     out: &mut QrStepBuf,
+    ws: &mut Workspace,
 ) -> SoResult<()> {
     for (((q_xi_i, (&di, &si)), ((&yi, &xbi), (&wi, &rui))), ((&cdz_i, &csw_i), &den_i)) in out
         .q_xi
@@ -613,11 +586,9 @@ fn solve_qr_schur_step(
     }
 
     so_linalg::mat_vec_mul_into(ctx.x.transpose(), &out.q_xi, &mut out.rhs)?;
-    for (rhs_j, &rb_j) in out.rhs.iter_mut().zip(ctx.r_b.iter()) {
-        *rhs_j -= rb_j;
-    }
+    axpy(-1.0, ctx.r_b, &mut out.rhs)?;
 
-    ctx.factor.solve_into(ctx.xqx, &out.rhs, &mut out.db)?;
+    ctx.factor.solve_into(ctx.xqx, &out.rhs, &mut out.db, ws)?;
     so_linalg::mat_vec_mul_into(ctx.x, &out.db, &mut out.xdb)?;
 
     for (
@@ -704,19 +675,13 @@ pub fn solve_quantile_lp(
         )));
     }
 
-    // Exact bounded-dual RHS: b_eq = (1 - tau) * X^T * 1_n
-    let mut b_eq = vec![0.0_f64; p];
-    for (j, b_slot) in b_eq.iter_mut().enumerate() {
-        let mut col_sum = 0.0_f64;
-        for i in 0..n {
-            col_sum += x[(i, j)];
-        }
-        *b_slot = (1.0 - tau) * col_sum;
-    }
-
     // Primal-feasible starting point: d = 1 - tau, s = tau (r_b = 0, r_u = 0 identically)
     let mut d = vec![1.0 - tau; n];
     let mut s = vec![tau; n];
+
+    // Exact bounded-dual RHS: b_eq = (1 - tau) * X^T * 1_n = X^T * d_0
+    let mut b_eq = vec![0.0_f64; p];
+    so_linalg::mat_vec_mul_into(x.transpose(), &d, &mut b_eq)?;
 
     // Dual-feasible OLS warm start via rank-revealing ColPivQrSolver (r_y = 0 identically)
     let mut beta =
@@ -745,7 +710,7 @@ pub fn solve_quantile_lp(
         .map(|(&yi, &xbi)| (xbi - yi).max(0.0) + delta0)
         .collect();
 
-    let b_norm = (vec_dot(&b_eq, &b_eq) + (n as f64)).sqrt();
+    let b_norm = l2_norm(&b_eq).hypot((n as f64).sqrt());
     let c_norm = l2_norm(y);
 
     let mut xtd = vec![0.0_f64; p];
@@ -757,6 +722,9 @@ pub fn solve_quantile_lp(
     let zeros = vec![0.0_f64; n];
     let mut cdz = vec![0.0_f64; n];
     let mut csw = vec![0.0_f64; n];
+    let mut gram = ProductWorkspace::default();
+    let mut ws = Workspace::new();
+    let mut xqx = Mat::zeros(p, p);
     let mut aff = QrStepBuf::new(n, p);
     let mut step = QrStepBuf::new(n, p);
 
@@ -787,12 +755,12 @@ pub fn solve_quantile_lp(
             *ry_i = yi - xbi - wi + zi;
         }
 
-        let p_obj = -vec_dot(y, &d);
+        let p_obj = -vec_dot(y, &d)?;
         let sum_w: f64 = w.iter().sum();
-        let d_obj = -vec_dot(&b_eq, &beta) - sum_w;
-        let mu = (vec_dot(&d, &z) + vec_dot(&s, &w)) / (2.0 * (n as f64));
+        let d_obj = -vec_dot(&b_eq, &beta)? - sum_w;
+        let mu = (vec_dot(&d, &z)? + vec_dot(&s, &w)?) / (2.0 * (n as f64));
 
-        primal_residual = (vec_dot(&r_b, &r_b) + vec_dot(&r_u, &r_u)).sqrt() / (1.0 + b_norm);
+        primal_residual = l2_norm(&r_b).hypot(l2_norm(&r_u)) / (1.0 + b_norm);
         dual_residual = l2_norm(&r_y) / (1.0 + c_norm);
         duality_gap = (p_obj - d_obj).abs() / (1.0 + p_obj.abs() + d_obj.abs());
         complementarity = mu;
@@ -824,7 +792,7 @@ pub fn solve_quantile_lp(
         }
 
         // Form p x p weighted Gram matrix X^T Q X via SIMD GEMM and factor ONCE per iteration
-        let Ok(xqx) = gram_xtwx(x, &q) else {
+        if gram.weighted_into(&mut xqx, x, &q).is_err() {
             status = OptimStatus::Stagnated;
             break;
         };
@@ -850,7 +818,7 @@ pub fn solve_quantile_lp(
         };
 
         // 1. Mehrotra affine-scaling predictor step (cdz = 0, csw = 0)
-        if solve_qr_schur_step(&ctx, &zeros, &zeros, &mut aff).is_err() {
+        if solve_qr_schur_step(&ctx, &zeros, &zeros, &mut aff, &mut ws).is_err() {
             status = OptimStatus::Stagnated;
             break;
         }
@@ -889,7 +857,7 @@ pub fn solve_quantile_lp(
             *cdz_i = target_mu - ddi * dzi;
             *csw_i = target_mu - dsi * dwi;
         }
-        if solve_qr_schur_step(&ctx, &cdz, &csw, &mut step).is_err() {
+        if solve_qr_schur_step(&ctx, &cdz, &csw, &mut step, &mut ws).is_err() {
             status = OptimStatus::Stagnated;
             break;
         }
@@ -905,9 +873,7 @@ pub fn solve_quantile_lp(
             break;
         }
 
-        for (bj, &dbj) in beta.iter_mut().zip(step.db.iter()) {
-            *bj += alpha_d * dbj;
-        }
+        axpy(alpha_d, &step.db, &mut beta)?;
         for (((di, &ddi), (si, &dsi)), ((zi, &dzi), (wi, &dwi))) in d
             .iter_mut()
             .zip(step.dd.iter())
@@ -932,7 +898,7 @@ pub fn solve_quantile_lp(
         check_loss += if r >= 0.0 { tau * r } else { (tau - 1.0) * r };
     }
 
-    let objective = -vec_dot(y, &d);
+    let objective = -vec_dot(y, &d)?;
     let mut lp_x = Vec::with_capacity(2 * n);
     lp_x.extend_from_slice(&d);
     lp_x.extend_from_slice(&s);
@@ -1004,17 +970,8 @@ impl QpSchurFactor {
         let y_mat = chol_h.solve_mat(a.transpose())?;
 
         // S = A * Y (symmetric p x p SPD)
-        let mut s_mat = Mat::<f64>::zeros(p, p);
-        for r1 in 0..p {
-            for r2 in r1..p {
-                let mut sum = 0.0_f64;
-                for j in 0..n {
-                    sum += a[(r1, j)] * y_mat[(j, r2)];
-                }
-                s_mat[(r1, r2)] = sum;
-                s_mat[(r2, r1)] = sum;
-            }
-        }
+        let mut s_mat = so_linalg::mat_mul(a, y_mat.as_ref())?;
+        so_linalg::symmetrize(&mut s_mat)?;
         let chol_s = factor_regularized_spd(s_mat.as_ref())?;
         Ok(Self {
             chol_h,
@@ -1052,9 +1009,7 @@ impl QpSchurFactor {
         // dx = u - Y * dy
         let mut y_dy = vec![0.0_f64; self.n];
         so_linalg::mat_vec_mul_into(y_mat.as_ref(), &dy, &mut y_dy)?;
-        for (ui, &yi) in u.iter_mut().zip(y_dy.iter()) {
-            *ui -= yi;
-        }
+        axpy(-1.0, &y_dy, &mut u)?;
         Ok((u, dy))
     }
 
@@ -1066,13 +1021,15 @@ impl QpSchurFactor {
         r2: &[f64],
     ) -> SoResult<(Vec<f64>, Vec<f64>)> {
         let (mut dx, mut dy) = self.solve_once(eq_a, r1, r2)?;
-        let rhs_norm = (vec_dot(r1, r1) + vec_dot(r2, r2)).sqrt().max(1.0);
+        let rhs_norm = l2_norm(r1).hypot(l2_norm(r2)).max(1.0);
 
         let mut h_dx = vec![0.0_f64; self.n];
         let mut at_dy = vec![0.0_f64; self.n];
         let mut a_dx = vec![0.0_f64; self.p];
         let mut res1 = vec![0.0_f64; self.n];
         let mut res2 = vec![0.0_f64; self.p];
+        let mut cand_res1 = vec![0.0_f64; self.n];
+        let mut cand_res2 = vec![0.0_f64; self.p];
 
         for _ in 0..2 {
             so_linalg::mat_vec_mul_into(h_aug_unreg, &dx, &mut h_dx)?;
@@ -1093,13 +1050,17 @@ impl QpSchurFactor {
             for ((e2, &b2), &ad) in res2.iter_mut().zip(r2.iter()).zip(a_dx.iter()) {
                 *e2 = b2 - ad;
             }
-            let res_norm = (vec_dot(&res1, &res1) + vec_dot(&res2, &res2)).sqrt();
+            let res_norm = l2_norm(&res1).hypot(l2_norm(&res2));
             if res_norm <= 1e-13 * rhs_norm {
                 break;
             }
             let (cdx, cdy) = self.solve_once(eq_a, &res1, &res2)?;
-            let cand_x: Vec<f64> = dx.iter().zip(cdx.iter()).map(|(&a, &b)| a + b).collect();
-            let cand_y: Vec<f64> = dy.iter().zip(cdy.iter()).map(|(&a, &b)| a + b).collect();
+            let mut cand_x = dx.clone();
+            axpy(1.0, &cdx, &mut cand_x)?;
+            let mut cand_y = dy.clone();
+            if !cand_y.is_empty() {
+                axpy(1.0, &cdy, &mut cand_y)?;
+            }
 
             so_linalg::mat_vec_mul_into(h_aug_unreg, &cand_x, &mut h_dx)?;
             if let Some(a) = eq_a.filter(|m| m.nrows() > 0) {
@@ -1108,16 +1069,18 @@ impl QpSchurFactor {
             } else {
                 at_dy.fill(0.0);
             }
-            let mut new_sq = 0.0_f64;
-            for ((&b1, &hd), &ay) in r1.iter().zip(h_dx.iter()).zip(at_dy.iter()) {
-                let d = b1 - hd - ay;
-                new_sq += d * d;
+            for (((e1, &b1), &hd), &ay) in cand_res1
+                .iter_mut()
+                .zip(r1.iter())
+                .zip(h_dx.iter())
+                .zip(at_dy.iter())
+            {
+                *e1 = b1 - hd - ay;
             }
-            for (&b2, &ad) in r2.iter().zip(a_dx.iter()) {
-                let d = b2 - ad;
-                new_sq += d * d;
+            for ((e2, &b2), &ad) in cand_res2.iter_mut().zip(r2.iter()).zip(a_dx.iter()) {
+                *e2 = b2 - ad;
             }
-            if new_sq.sqrt() < res_norm {
+            if l2_norm(&cand_res1).hypot(l2_norm(&cand_res2)) < res_norm {
                 dx = cand_x;
                 dy = cand_y;
             } else {
@@ -1278,14 +1241,8 @@ pub fn solve_qp(
     }
 
     // Symmetrize H
-    let mut h_sym = Mat::<f64>::zeros(n, n);
-    for j in 0..n {
-        for i in j..n {
-            let avg = 0.5 * (h[(i, j)] + h[(j, i)]);
-            h_sym[(i, j)] = avg;
-            h_sym[(j, i)] = avg;
-        }
-    }
+    let mut h_sym = h.to_owned_mat();
+    so_linalg::symmetrize(&mut h_sym)?;
 
     let eq_active = eq.filter(|(a, _)| a.nrows() > 0);
     let ineq_active = ineq.filter(|(g_mat, _)| g_mat.nrows() > 0);
@@ -1301,17 +1258,10 @@ pub fn solve_qp(
 
     // Initialization: solve (H + G^T G + I) x + A^T y = -c + G^T h, A x = b
     let mut h_init = Mat::<f64>::zeros(n, n);
-    for j in 0..n {
-        for i in j..n {
-            let mut gt_g = 0.0_f64;
-            for r in 0..m {
-                gt_g += g_mat[(r, i)] * g_mat[(r, j)];
-            }
-            let val = h_sym[(i, j)] + gt_g + if i == j { 1.0 } else { 0.0 };
-            h_init[(i, j)] = val;
-            h_init[(j, i)] = val;
-        }
-    }
+    let ones = vec![1.0_f64; n];
+    let mut init_ws = Workspace::new();
+    syrk_plus_diag_into(h_init.as_mut(), &ones, 1.0, g_mat, &mut init_ws)?;
+    mat_axpy_in_place(1.0, h_sym.as_ref(), h_init.as_mut())?;
     let mut gt_h = vec![0.0_f64; n];
     so_linalg::mat_vec_mul_into(g_mat.transpose(), h_vec, &mut gt_h)?;
     let init_r1: Vec<f64> = c
@@ -1363,6 +1313,7 @@ pub fn solve_qp(
     let mut r_g = vec![0.0_f64; m];
     let mut rc = vec![0.0_f64; m];
     let mut w_diag = vec![0.0_f64; m];
+    let mut gram = ProductWorkspace::default();
     let mut h_aug = Mat::<f64>::zeros(n, n);
 
     let mut iterations = 0usize;
@@ -1404,12 +1355,16 @@ pub fn solve_qp(
             *rg = gxi + si - hi;
         }
 
-        let xhx = vec_dot(&x, &hx);
-        let p_obj = 0.5 * xhx + vec_dot(c, &x);
-        let by = eq_active.map_or(0.0, |(_, b)| vec_dot(b, &y));
-        let hz = vec_dot(h_vec, &z);
+        let xhx = vec_dot(&x, &hx)?;
+        let p_obj = 0.5 * xhx + vec_dot(c, &x)?;
+        let by = if let Some((_, b)) = eq_active {
+            vec_dot(b, &y)?
+        } else {
+            0.0
+        };
+        let hz = vec_dot(h_vec, &z)?;
         let d_obj = -0.5 * xhx - by - hz;
-        let sz = vec_dot(&s, &z);
+        let sz = vec_dot(&s, &z)?;
         let mu = sz / (m as f64);
 
         let eq_res = if p > 0 {
@@ -1443,18 +1398,8 @@ pub fn solve_qp(
             *wi = zi / si.max(1e-30);
         }
 
-        // Assemble H_aug = H + G^T W G (symmetric n x n)
-        for j in 0..n {
-            for i in j..n {
-                let mut gtwg = 0.0_f64;
-                for (r, &wr) in w_diag.iter().enumerate() {
-                    gtwg += g_mat[(r, i)] * wr * g_mat[(r, j)];
-                }
-                let val = h_sym[(i, j)] + gtwg;
-                h_aug[(i, j)] = val;
-                h_aug[(j, i)] = val;
-            }
-        }
+        gram.weighted_into(&mut h_aug, g_mat, &w_diag)?;
+        mat_axpy_in_place(1.0, h_sym.as_ref(), h_aug.as_mut())?;
 
         let Ok(factor) = QpSchurFactor::factor(h_aug.as_ref(), eq_a_ref) else {
             status = OptimStatus::Stagnated;
@@ -1515,11 +1460,9 @@ pub fn solve_qp(
             break;
         }
 
-        for (xi, &dxi) in x.iter_mut().zip(step.dx.iter()) {
-            *xi += alpha * dxi;
-        }
-        for (yi, &dyi) in y.iter_mut().zip(step.dy.iter()) {
-            *yi += alpha * dyi;
+        axpy(alpha, &step.dx, &mut x)?;
+        if !y.is_empty() {
+            axpy(alpha, &step.dy, &mut y)?;
         }
         for ((si, &dsi), (zi, &dzi)) in s
             .iter_mut()
@@ -1532,7 +1475,7 @@ pub fn solve_qp(
     }
 
     so_linalg::mat_vec_mul_into(h_sym.as_ref(), &x, &mut hx)?;
-    let objective = 0.5 * vec_dot(&x, &hx) + vec_dot(c, &x);
+    let objective = 0.5 * vec_dot(&x, &hx)? + vec_dot(c, &x)?;
 
     Ok(QpResult {
         x,
@@ -1613,7 +1556,7 @@ fn solve_qp_no_ineq(
         .map(|((&hxi, &ci), &ay)| hxi + ci + ay)
         .collect();
     let dual_residual = l2_norm(&r_l) / (1.0 + l2_norm(c) + l2_norm(&hx));
-    let objective = 0.5 * vec_dot(&x, &hx) + vec_dot(c, &x);
+    let objective = 0.5 * vec_dot(&x, &hx)? + vec_dot(c, &x)?;
     let converged = primal_residual <= tol && dual_residual <= tol;
 
     Ok(QpResult {

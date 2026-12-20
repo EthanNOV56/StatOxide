@@ -1117,7 +1117,7 @@ fn sample_multivariate<'py>(
             let dist = build_matrix_normal(params, name)?;
             let (nr, nc) = dist.shape();
             Ok(
-                sample_matrix_mv(py, nr, nc, n_samples, seed, |rng| Ok(dist.sample_mat(rng)))?
+                sample_matrix_mv(py, nr, nc, n_samples, seed, |rng| dist.sample_mat(rng))?
                     .into_any(),
             )
         }

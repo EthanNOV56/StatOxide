@@ -19,7 +19,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, SoRng, validate_finite_slice, validate_positive};
 use so_infer::{PosteriorDrawPlan, PosteriorEstimate};
-use so_linalg::{CholeskySolver, Mat, SymEigSolver};
+use so_linalg::{CholeskySolver, Mat, SymEigSolver, Workspace};
 use so_special::logaddexp;
 
 use crate::model::{LogDensity, LogDensityEval};
@@ -601,23 +601,19 @@ enum EuclideanMetric {
 pub(crate) fn proposal_factor(cov: Mat<f64>, min_var: f64) -> SoResult<(Mat<f64>, Mat<f64>)> {
     let d = cov.nrows();
     let scales: Vec<_> = (0..d)
-        .map(|i| {
-            let sd = cov[(i, i)].max(min_var).sqrt();
-            let exp = (sd.log2().round() as i32).clamp(-1022, 1023);
-            2.0_f64.powi(-exp)
-        })
+        .map(|i| so_linalg::nearest_pow2_scale(cov[(i, i)].max(min_var).sqrt()).recip())
         .collect();
-    let c = Mat::from_fn(d, d, |i, j| scales[i] * cov[(i, j)] * scales[j]);
-    let (spd, factor) = match CholeskySolver::factor(c.as_ref()) {
-        Ok(ch) => (c, ch),
+    let mut c = Mat::from_fn(d, d, |i, j| scales[i] * cov[(i, j)] * scales[j]);
+    let factor = match CholeskySolver::factor(c.as_ref()) {
+        Ok(ch) => ch,
         Err(_) => {
-            let projected = SymEigSolver::factor(c.as_ref())?.nearest_psd(1e-12)?;
-            let ch = CholeskySolver::factor(projected.as_ref())?;
-            (projected, ch)
+            let mut ws = Workspace::new();
+            SymEigSolver::nearest_psd_in_place(c.as_mut(), 1e-12, &mut ws)?;
+            CholeskySolver::factor(c.as_ref())?
         }
     };
     let lc = factor.lower_factor();
-    let restored = Mat::from_fn(d, d, |i, j| spd[(i, j)] / scales[i] / scales[j]);
+    let restored = Mat::from_fn(d, d, |i, j| c[(i, j)] / scales[i] / scales[j]);
     so_linalg::validate_finite_mat("restored proposal covariance", restored.as_ref())?;
     let lower = Mat::from_fn(
         d,
@@ -662,7 +658,7 @@ impl EuclideanMetric {
     }
 
     /// Sample $p \sim \mathcal{N}(0, M)$ directly into `p_out` (zero heap allocation).
-    fn sample_momentum_into(&self, rng: &mut SoRng, p_out: &mut [f64]) {
+    fn sample_momentum_into(&self, rng: &mut SoRng, p_out: &mut [f64]) -> SoResult<()> {
         match self {
             Self::Unit { .. } => {
                 for pi in p_out.iter_mut() {
@@ -681,20 +677,15 @@ impl EuclideanMetric {
                 for pi in p_out.iter_mut().take(d) {
                     *pi = rng.standard_normal();
                 }
-                for i in (0..d).rev() {
-                    let mut acc = p_out[i];
-                    for k in (i + 1)..d {
-                        acc -= chol_lower[(k, i)] * p_out[k];
-                    }
-                    p_out[i] = acc / chol_lower[(i, i)];
-                }
+                so_linalg::solve_lower_transpose_in_place(chol_lower.as_ref(), p_out)?;
             }
         }
+        Ok(())
     }
 
     /// Compute velocity $v = M^{-1} p$ in place into `v_out` (zero heap allocation).
     #[inline]
-    fn velocity_into(&self, p: &[f64], v_out: &mut [f64]) {
+    fn velocity_into(&self, p: &[f64], v_out: &mut [f64]) -> SoResult<()> {
         match self {
             Self::Unit { .. } => {
                 v_out.copy_from_slice(p);
@@ -705,34 +696,32 @@ impl EuclideanMetric {
                 }
             }
             Self::Dense { inv_mass, .. } => {
-                let d = inv_mass.nrows();
-                for (i, vi) in v_out.iter_mut().enumerate().take(d) {
-                    let mut acc = 0.0_f64;
-                    for (j, &pj) in p.iter().enumerate().take(d) {
-                        acc += inv_mass[(i, j)] * pj;
-                    }
-                    *vi = acc;
-                }
+                so_linalg::mat_vec_mul_into(inv_mass.as_ref(), p, v_out)?;
             }
         }
+        Ok(())
     }
 
-    /// Kinetic energy $K(p) = \frac{1}{2} p^\top M^{-1} p$ using scratch buffer `v_scratch`.
+    /// Kinetic energy from momentum and velocity, reusing the integrator scratch.
     #[inline]
-    fn kinetic_energy(&self, p: &[f64], v_scratch: &mut [f64]) -> f64 {
-        match self {
-            Self::Unit { .. } => 0.5 * slice_dot(p, p),
-            Self::Diagonal { inv_mass, .. } => {
-                let mut acc = 0.0_f64;
-                for (&mi, &pi) in inv_mass.iter().zip(p.iter()) {
-                    acc += mi * pi * pi;
-                }
-                0.5 * acc
+    fn kinetic_energy(&self, p: &[f64], v_scratch: &mut [f64]) -> SoResult<f64> {
+        let velocity = if matches!(self, Self::Unit { .. }) {
+            p
+        } else {
+            self.velocity_into(p, v_scratch)?;
+            v_scratch
+        };
+        Ok(0.5 * so_linalg::dot(p, velocity)?)
+    }
+
+    /// An unrepresentable trial energy rejects the proposal as a divergence.
+    /// Initial energies and structural errors must still propagate to the caller.
+    fn trial_energy(&self, p: &[f64], scratch: &mut [f64]) -> SoResult<f64> {
+        match self.kinetic_energy(p, scratch) {
+            Err(SoError::NumericalInstability(_) | SoError::NonFiniteInput { .. }) => {
+                Ok(f64::INFINITY)
             }
-            Self::Dense { .. } => {
-                self.velocity_into(p, v_scratch);
-                0.5 * slice_dot(p, v_scratch)
-            }
+            result => result,
         }
     }
 
@@ -744,15 +733,6 @@ impl EuclideanMetric {
             Self::Dense { inv_mass, .. } => inv_mass.nrows(),
         }
     }
-}
-
-#[inline]
-fn slice_dot(a: &[f64], b: &[f64]) -> f64 {
-    let mut acc = 0.0_f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        acc += x * y;
-    }
-    acc
 }
 
 /// Stan / Hoffman–Gelman (2014) Nesterov dual-averaging step-size controller.
@@ -986,7 +966,7 @@ fn leapfrog_step(
     for (pi, &gi) in p.iter_mut().zip(grad.iter()) {
         *pi += half * gi;
     }
-    metric.velocity_into(p, v_scratch);
+    metric.velocity_into(p, v_scratch)?;
     for (qi, &vi) in q.iter_mut().zip(v_scratch.iter()) {
         *qi += step * vi;
     }
@@ -1010,7 +990,7 @@ fn find_reasonable_epsilon(
     lp0: f64,
     grad0: &[f64],
     rng: &mut SoRng,
-) -> f64 {
+) -> SoResult<f64> {
     let d = metric.dim();
     let mut p0 = vec![0.0_f64; d];
     let mut q = vec![0.0_f64; d];
@@ -1018,8 +998,8 @@ fn find_reasonable_epsilon(
     let mut grad = vec![0.0_f64; d];
     let mut v_scratch = vec![0.0_f64; d];
 
-    metric.sample_momentum_into(rng, &mut p0);
-    let h0 = -lp0 + metric.kinetic_energy(&p0, &mut v_scratch);
+    metric.sample_momentum_into(rng, &mut p0)?;
+    let h0 = -lp0 + metric.kinetic_energy(&p0, &mut v_scratch)?;
 
     let mut eps = 1.0_f64;
     q.copy_from_slice(q0);
@@ -1028,7 +1008,7 @@ fn find_reasonable_epsilon(
     let log_accept_init =
         match leapfrog_step(eval, metric, &mut q, &mut p, &mut grad, &mut v_scratch, eps) {
             Ok(lp1) => {
-                let h1 = -lp1 + metric.kinetic_energy(&p, &mut v_scratch);
+                let h1 = -lp1 + metric.trial_energy(&p, &mut v_scratch)?;
                 if h1.is_finite() {
                     h0 - h1
                 } else {
@@ -1057,7 +1037,7 @@ fn find_reasonable_epsilon(
         let log_acc =
             match leapfrog_step(eval, metric, &mut q, &mut p, &mut grad, &mut v_scratch, eps) {
                 Ok(lp1) => {
-                    let h1 = -lp1 + metric.kinetic_energy(&p, &mut v_scratch);
+                    let h1 = -lp1 + metric.trial_energy(&p, &mut v_scratch)?;
                     if h1.is_finite() {
                         h0 - h1
                     } else {
@@ -1070,7 +1050,7 @@ fn find_reasonable_epsilon(
             break;
         }
     }
-    eps.clamp(1e-7, 10.0)
+    Ok(eps.clamp(1e-7, 10.0))
 }
 
 /// Choose a valid finite starting point for a chain, shrinking jitter if needed.
@@ -1228,13 +1208,13 @@ fn check_uturn_pair(
     rho: &[f64],
     v_a: &mut [f64],
     v_b: &mut [f64],
-) -> bool {
-    metric.velocity_into(p_left, v_a);
-    if slice_dot(v_a, rho) <= 0.0 {
-        return true;
+) -> SoResult<bool> {
+    metric.velocity_into(p_left, v_a)?;
+    if so_linalg::dot(v_a, rho)? <= 0.0 {
+        return Ok(true);
     }
-    metric.velocity_into(p_right, v_b);
-    slice_dot(v_b, rho) <= 0.0
+    metric.velocity_into(p_right, v_b)?;
+    Ok(so_linalg::dot(v_b, rho)? <= 0.0)
 }
 
 /// Stan 2.24 generalized subtree U-turn criterion checking full merged span plus
@@ -1255,7 +1235,7 @@ fn check_merged_uturn(
     rho_tmp: &mut [f64],
     v_a: &mut [f64],
     v_b: &mut [f64],
-) -> bool {
+) -> SoResult<bool> {
     // 1. Full span: rho = left_rho + right_rho
     for ((rt, &lr), &rr) in rho_tmp
         .iter_mut()
@@ -1264,8 +1244,8 @@ fn check_merged_uturn(
     {
         *rt = lr + rr;
     }
-    if check_uturn_pair(metric, left_first, right_last, rho_tmp, v_a, v_b) {
-        return true;
+    if check_uturn_pair(metric, left_first, right_last, rho_tmp, v_a, v_b)? {
+        return Ok(true);
     }
     // 2. Cross-span A: (left_first .. right_first) with rho = left_rho + right_first
     for ((rt, &lr), &rf) in rho_tmp
@@ -1275,8 +1255,8 @@ fn check_merged_uturn(
     {
         *rt = lr + rf;
     }
-    if check_uturn_pair(metric, left_first, right_first, rho_tmp, v_a, v_b) {
-        return true;
+    if check_uturn_pair(metric, left_first, right_first, rho_tmp, v_a, v_b)? {
+        return Ok(true);
     }
     // 3. Cross-span B: (left_last .. right_last) with rho = left_last + right_rho
     for ((rt, &ll), &rr) in rho_tmp
@@ -1314,9 +1294,9 @@ fn nuts_transition(
     max_delta_h: f64,
     ws: &mut NutsWorkspace,
     rng: &mut SoRng,
-) -> NutsTransitionStats {
+) -> SoResult<NutsTransitionStats> {
     let dim = q.len();
-    metric.sample_momentum_into(rng, &mut ws.p_minus);
+    metric.sample_momentum_into(rng, &mut ws.p_minus)?;
     ws.p_plus.copy_from_slice(&ws.p_minus);
     ws.q_minus.copy_from_slice(q);
     ws.q_plus.copy_from_slice(q);
@@ -1327,7 +1307,7 @@ fn nuts_transition(
     ws.q_prop.copy_from_slice(q);
     ws.g_prop.copy_from_slice(grad);
     let mut lp_prop = *lp;
-    let h0 = -(*lp) + metric.kinetic_energy(&ws.p_minus, &mut ws.v_a);
+    let h0 = -(*lp) + metric.kinetic_energy(&ws.p_minus, &mut ws.v_a)?;
     let mut energy_prop = h0;
 
     let mut log_sum_weight = 0.0_f64; // Initial point has weight exp(H0 - H0) = 1 => log_w = 0
@@ -1374,7 +1354,7 @@ fn nuts_transition(
                 n_alpha += 1;
                 break;
             };
-            let h_cur = -lp_cur + metric.kinetic_energy(&ws.p_cur, &mut ws.v_a);
+            let h_cur = -lp_cur + metric.trial_energy(&ws.p_cur, &mut ws.v_a)?;
             let delta_h = h_cur - h0;
             if !h_cur.is_finite() || !delta_h.is_finite() || delta_h > max_delta_h {
                 sub_diverging = true;
@@ -1420,7 +1400,7 @@ fn nuts_transition(
                         &mut ws.rho_tmp,
                         &mut ws.v_a,
                         &mut ws.v_b,
-                    )
+                    )?
                 } else {
                     check_merged_uturn(
                         metric,
@@ -1433,7 +1413,7 @@ fn nuts_transition(
                         &mut ws.rho_tmp,
                         &mut ws.v_a,
                         &mut ws.v_b,
-                    )
+                    )?
                 };
                 if turned {
                     sub_turning = true;
@@ -1494,7 +1474,7 @@ fn nuts_transition(
                 &mut ws.rho_tmp,
                 &mut ws.v_a,
                 &mut ws.v_b,
-            )
+            )?
         } else {
             check_merged_uturn(
                 metric,
@@ -1507,7 +1487,7 @@ fn nuts_transition(
                 &mut ws.rho_tmp,
                 &mut ws.v_a,
                 &mut ws.v_b,
-            )
+            )?
         };
 
         // Advance active endpoint and integrated momentum.
@@ -1538,14 +1518,14 @@ fn nuts_transition(
     } else {
         0.0
     };
-    NutsTransitionStats {
+    Ok(NutsTransitionStats {
         lp: lp_prop,
         energy: energy_prop,
         diverging,
         tree_depth,
         accept_stat,
         n_leapfrog,
-    }
+    })
 }
 
 struct ChainOutput {
@@ -1654,7 +1634,7 @@ pub fn sample_nuts<D: LogDensity + ?Sized>(
             let mut metric = EuclideanMetric::unit(dim);
             let init_eps = match config.init_step_size {
                 Some(e) => e,
-                None => find_reasonable_epsilon(eval.as_mut(), &metric, &q, lp, &grad, &mut rng),
+                None => find_reasonable_epsilon(eval.as_mut(), &metric, &q, lp, &grad, &mut rng)?,
             };
             let mut eps = init_eps;
             let mut da = DualAveraging::new(eps, config.target_accept);
@@ -1674,7 +1654,7 @@ pub fn sample_nuts<D: LogDensity + ?Sized>(
                     config.max_delta_h,
                     &mut ws,
                     &mut rng,
-                );
+                )?;
                 eps = da.update(stats.accept_stat);
 
                 if let Some(&(w_start, w_end)) = windows.get(win_idx) {
@@ -1703,7 +1683,7 @@ pub fn sample_nuts<D: LogDensity + ?Sized>(
                             lp,
                             &grad,
                             &mut rng,
-                        );
+                        )?;
                         da.reset(eps);
                         win_idx += 1;
                     }
@@ -1738,7 +1718,7 @@ pub fn sample_nuts<D: LogDensity + ?Sized>(
                     config.max_delta_h,
                     &mut ws,
                     &mut rng,
-                );
+                )?;
                 draws.push(target.constrain(&q)?);
                 unconstrained.push(q.clone());
                 lps.push(stats.lp);
@@ -1824,7 +1804,7 @@ pub fn sample_hmc<D: LogDensity + ?Sized>(
             let mut metric = EuclideanMetric::unit(dim);
             let init_eps = match config.init_step_size {
                 Some(e) => e,
-                None => find_reasonable_epsilon(eval.as_mut(), &metric, &q, lp, &grad, &mut rng),
+                None => find_reasonable_epsilon(eval.as_mut(), &metric, &q, lp, &grad, &mut rng)?,
             };
             let mut eps = init_eps;
             let mut da = DualAveraging::new(eps, config.target_accept);
@@ -1843,9 +1823,9 @@ pub fn sample_hmc<D: LogDensity + ?Sized>(
                                  g_st: &mut [f64],
                                  met: &EuclideanMetric,
                                  r: &mut SoRng|
-             -> (f64, bool, f64) {
-                met.sample_momentum_into(r, &mut p);
-                let h0 = -(*lp_st) + met.kinetic_energy(&p, &mut v_scratch);
+             -> SoResult<(f64, bool, f64)> {
+                met.sample_momentum_into(r, &mut p)?;
+                let h0 = -(*lp_st) + met.kinetic_energy(&p, &mut v_scratch)?;
                 q_prop.copy_from_slice(q_st);
                 g_prop.copy_from_slice(g_st);
 
@@ -1869,12 +1849,12 @@ pub fn sample_hmc<D: LogDensity + ?Sized>(
                     }
                 }
                 if div {
-                    return (h0, true, 0.0);
+                    return Ok((h0, true, 0.0));
                 }
-                let h1 = -lp_prop + met.kinetic_energy(&p, &mut v_scratch);
+                let h1 = -lp_prop + met.trial_energy(&p, &mut v_scratch)?;
                 let delta_h = h1 - h0;
                 if !h1.is_finite() || !delta_h.is_finite() || delta_h > config.max_delta_h {
-                    return (h0, true, 0.0);
+                    return Ok((h0, true, 0.0));
                 }
                 let log_acc = (-delta_h).min(0.0);
                 let acc_prob = log_acc.exp();
@@ -1882,9 +1862,9 @@ pub fn sample_hmc<D: LogDensity + ?Sized>(
                     q_st.copy_from_slice(&q_prop);
                     g_st.copy_from_slice(&g_prop);
                     *lp_st = lp_prop;
-                    (h1, false, acc_prob)
+                    Ok((h1, false, acc_prob))
                 } else {
-                    (h0, false, acc_prob)
+                    Ok((h0, false, acc_prob))
                 }
             };
 
@@ -1897,7 +1877,7 @@ pub fn sample_hmc<D: LogDensity + ?Sized>(
                     &mut grad,
                     &metric,
                     &mut rng,
-                );
+                )?;
                 eps = da.update(acc);
                 if let Some(&(w_start, w_end)) = windows.get(win_idx) {
                     if iter >= w_start && iter < w_end {
@@ -1925,7 +1905,7 @@ pub fn sample_hmc<D: LogDensity + ?Sized>(
                             lp,
                             &grad,
                             &mut rng,
-                        );
+                        )?;
                         da.reset(eps);
                         win_idx += 1;
                     }
@@ -1957,7 +1937,7 @@ pub fn sample_hmc<D: LogDensity + ?Sized>(
                     &mut grad,
                     &metric,
                     &mut rng,
-                );
+                )?;
                 draws.push(target.constrain(&q)?);
                 unconstrained.push(q.clone());
                 lps.push(lp);
@@ -2237,13 +2217,9 @@ pub fn sample_metropolis<D: LogDensity + ?Sized>(
                 for x in &mut xi {
                     *x = rng.standard_normal();
                 }
-                for i in 0..dim {
-                    let mut delta = 0.0_f64;
-                    for (j, &xj) in xi.iter().enumerate().take(i + 1) {
-                        delta += chol_l[(i, j)] * xj;
-                    }
-                    z_prop[i] = z[i] + scale * delta;
-                }
+                so_linalg::trmv_lower_in_place(chol_l.as_ref(), &mut xi)?;
+                z_prop.copy_from_slice(&z);
+                so_linalg::axpy(scale, &xi, &mut z_prop)?;
 
                 let (acc_prob, accepted) = match eval.eval_logp(&z_prop) {
                     Ok(lp_prop) if lp_prop.is_finite() => {

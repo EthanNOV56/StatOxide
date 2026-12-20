@@ -6,17 +6,18 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{
-    ConfInt, SoError, SoResult, SoRng, SummaryTable, validate_non_negative, validate_positive,
-    validate_probability,
+    ConfInt, SoError, SoResult, SoRng, SummaryTable, validate_finite_slice, validate_non_negative,
+    validate_positive, validate_probability,
 };
 use so_linalg::{
-    CholeskySolver, ColRef, Mat, MatRef, Par, SvdSolver, SymEigSolver, accurate_mean_and_residuals,
-    gram_xtx, mat_mul, mat_mul_t, mat_vec_mul, two_sum, validate_finite_mat,
+    Mat, MatRef, Par, SvdSolver, SymEigSolver, accurate_mean, accurate_mean_and_residuals, dot,
+    frobenius_norm, gram_xtx, inf_norm, l2_norm, mat_max_abs, mat_mul, mat_mul_t,
+    mat_scal_in_place, mat_vec_mul, mat_vec_update, scal, two_sum, validate_finite_mat,
 };
 use so_optim::{
     CoordinateDescentConfig, ElasticNetPathResult, ElasticNetResult, GramSufficientStats,
-    compute_lambda_max, solve_elastic_net_cd, solve_elastic_net_gram_cd,
-    solve_elastic_net_gram_path, solve_elastic_net_path,
+    compute_lambda_max, log_lambda_grid, solve_elastic_net_cd, solve_elastic_net_gram_path,
+    solve_elastic_net_path, solve_non_negative_gram_ridge_active_set,
 };
 use so_special::{NeumaierSum, expit, softplus};
 
@@ -117,15 +118,7 @@ impl RidgeSvdCache {
         let centered = CenteredXyData::build(x, y, fit_intercept)?;
         let svd = SvdSolver::factor_thin(centered.x_work.as_ref())?;
         let u = svd.u();
-        let k = svd.singular_values().len();
-        let mut u_t_yc = vec![0.0_f64; k];
-        for (c, slot) in u_t_yc.iter_mut().enumerate() {
-            let mut acc = 0.0_f64;
-            for (i, &yi) in centered.y_c.iter().enumerate() {
-                acc += u[(i, c)] * yi;
-            }
-            *slot = acc;
-        }
+        let u_t_yc = mat_vec_mul(u.transpose(), &centered.y_c)?;
         Ok(Self {
             svd,
             u_t_yc,
@@ -138,7 +131,7 @@ impl RidgeSvdCache {
         })
     }
 
-    fn eval_lambda(&self, lambda: f64) -> RidgeFit {
+    fn eval_lambda(&self, lambda: f64) -> SoResult<RidgeFit> {
         let n = self.y_c.len();
         let p = self.x_mean_hi.len();
         let nf = n as f64;
@@ -178,14 +171,7 @@ impl RidgeSvdCache {
             }
         }
 
-        let mut coefficients = vec![0.0_f64; p];
-        for (j, slot) in coefficients.iter_mut().enumerate() {
-            let mut acc = 0.0_f64;
-            for (c, &cp) in coef_proj.iter().enumerate() {
-                acc += v[(j, c)] * cp;
-            }
-            *slot = acc;
-        }
+        let coefficients = mat_vec_mul(v, &coef_proj)?;
         let intercept = if self.fit_intercept {
             compensated_intercept(
                 self.y_mean_hi,
@@ -193,25 +179,29 @@ impl RidgeSvdCache {
                 &self.x_mean_hi,
                 Some(&self.x_mean_lo),
                 &coefficients,
-            )
+            )?
         } else {
             0.0
         };
 
         // O(n * k) exact residuals and exact hat-matrix diagonal h_ii(lambda).
+        let d_uty: Vec<f64> = d_fac
+            .iter()
+            .zip(self.u_t_yc.iter())
+            .map(|(&d, &uty)| d * uty)
+            .collect();
+        let fit_c_vec = mat_vec_mul(u, &d_uty)?;
         let base_h = if self.fit_intercept { 1.0 / nf } else { 0.0 };
         let mut fitted = Vec::with_capacity(n);
         let mut residuals = Vec::with_capacity(n);
         let mut rss = 0.0_f64;
         let mut loocv_sum = 0.0_f64;
 
-        for (i, &yci) in self.y_c.iter().enumerate() {
-            let mut fit_c = 0.0_f64;
+        for (i, (&yci, &fit_c)) in self.y_c.iter().zip(fit_c_vec.iter()).enumerate() {
             let mut hii = base_h;
-            for c in 0..k {
+            for (c, &dc) in d_fac.iter().enumerate() {
                 let uic = u[(i, c)];
-                fit_c += uic * d_fac[c] * self.u_t_yc[c];
-                hii += d_fac[c] * uic * uic;
+                hii += dc * uic * uic;
             }
             let r = yci - fit_c;
             fitted.push((fit_c + self.y_mean_lo) + self.y_mean_hi);
@@ -226,7 +216,7 @@ impl RidgeSvdCache {
         let gcv = (rss / nf) / (denom_gcv * denom_gcv);
         let loocv = loocv_sum / nf;
 
-        RidgeFit {
+        Ok(RidgeFit {
             intercept,
             coefficients,
             lambda,
@@ -235,7 +225,7 @@ impl RidgeSvdCache {
             loocv,
             fitted,
             residuals,
-        }
+        })
     }
 }
 
@@ -266,22 +256,44 @@ fn compensated_intercept(
     x_mean_hi: &[f64],
     x_mean_lo: Option<&[f64]>,
     coefficients: &[f64],
-) -> f64 {
+) -> SoResult<f64> {
     let mut hi = y_mean_hi;
     let mut lo = NeumaierSum::new();
     lo.add(y_mean_lo);
     for (j, (&xm_hi, &b)) in x_mean_hi.iter().zip(coefficients.iter()).enumerate() {
         let prod_hi = xm_hi * b;
+        if !prod_hi.is_finite() {
+            return Err(SoError::NumericalInstability(format!(
+                "compensated_intercept: x_mean[{j}] * coef[{j}] overflowed finite f64"
+            )));
+        }
         let prod_lo = xm_hi.mul_add(b, -prod_hi);
         let (s, e1) = two_sum(hi, -prod_hi);
+        if !s.is_finite() || !e1.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "compensated_intercept: intercept accumulation overflowed finite f64".to_owned(),
+            ));
+        }
         hi = s;
         lo.add(e1);
         lo.add(-prod_lo);
         if let Some(xm_lo) = x_mean_lo {
-            lo.add(-(xm_lo[j] * b));
+            let term_lo = xm_lo[j] * b;
+            if !term_lo.is_finite() {
+                return Err(SoError::NumericalInstability(format!(
+                    "compensated_intercept: low-order mean product overflowed at index {j}"
+                )));
+            }
+            lo.add(-term_lo);
         }
     }
-    hi + lo.sum()
+    let out = hi + lo.sum();
+    if !out.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "compensated_intercept: recovered intercept overflowed finite f64".to_owned(),
+        ));
+    }
+    Ok(out)
 }
 
 fn active_block_eig(g_psd: MatRef<'_, f64>, active: &[usize]) -> SoResult<(Vec<f64>, Mat<f64>)> {
@@ -289,35 +301,11 @@ fn active_block_eig(g_psd: MatRef<'_, f64>, active: &[usize]) -> SoResult<(Vec<f
     if k == 0 {
         return Ok((Vec::new(), Mat::zeros(0, 0)));
     }
-    let mut sub = Mat::from_fn(k, k, |r, c| {
-        0.5 * (g_psd[(active[r], active[c])] + g_psd[(active[c], active[r])])
+    let sub = Mat::from_fn(k, k, |r, c| {
+        g_psd[(active[r], active[c])].midpoint(g_psd[(active[c], active[r])])
     });
-    let mut max_abs = 0.0_f64;
-    for c in 0..k {
-        for r in 0..k {
-            max_abs = max_abs.max(sub[(r, c)].abs());
-        }
-    }
-    if max_abs == 0.0 {
-        return Ok((vec![0.0_f64; k], Mat::identity(k, k)));
-    }
-    let scale = if !(1e-150..=1e150).contains(&max_abs) {
-        let s = so_linalg::exact_pow2_scale(max_abs);
-        for c in 0..k {
-            for r in 0..k {
-                sub[(r, c)] /= s;
-            }
-        }
-        s
-    } else {
-        1.0
-    };
     let eig = SymEigSolver::factor_with_par(sub.as_ref(), Par::Seq)?;
-    let evals: Vec<f64> = eig
-        .eigenvalues()
-        .iter()
-        .map(|&ev| ev.max(0.0) * scale)
-        .collect();
+    let evals: Vec<f64> = eig.eigenvalues().iter().map(|&ev| ev.max(0.0)).collect();
     Ok((evals, eig.eigenvectors().to_owned_mat()))
 }
 
@@ -349,6 +337,232 @@ fn ridge_effective_df_from_evals(
     df
 }
 
+fn default_ridge_lambdas_from_log_dmax(ln_dmax: f64, n_lambdas: usize) -> SoResult<Vec<f64>> {
+    let ln_lo = (ln_dmax + (1e-5_f64).ln()).clamp(-700.0, 700.0);
+    let ln_hi = (ln_dmax + (1e2_f64).ln()).clamp(-700.0, 700.0);
+    log_lambda_grid(ln_lo.exp(), ln_hi.exp(), n_lambdas)
+}
+
+/// Construct the default descending log-spaced Ridge penalty grid spanning
+/// $[10^{-5} d_{\max}, 10^{2} d_{\max}]$ clamped to $[\exp(-700), \exp(700)]$.
+///
+/// Shares [`so_optim::log_lambda_grid`] with [`RidgeModel::fit_cv`] and
+/// [`ElasticNetModel::fit_cv`].
+///
+/// # Errors
+///
+/// Returns [`SoError::InvalidInput`] if `d_max < 0` or `n_lambdas == 0`, or
+/// [`SoError::NonFiniteInput`] if `d_max` is non-finite.
+pub fn default_ridge_lambdas(d_max: f64, n_lambdas: usize) -> SoResult<Vec<f64>> {
+    validate_non_negative("d_max", d_max)?;
+    let ln_dmax = if d_max > 0.0 {
+        d_max.ln().max(1e-290_f64.ln())
+    } else {
+        0.0
+    };
+    default_ridge_lambdas_from_log_dmax(ln_dmax, n_lambdas)
+}
+
+/// Solve a Ridge regression regularization path across `lambdas` directly from $p \times p$
+/// sufficient statistics [`GramSufficientStats`] using a single $O(p^3)$ PSD validation / EVD:
+///
+/// $$\min_{\beta} \;\frac{1}{2}\beta^\top G \beta - c^\top \beta + \frac{\lambda_m}{2}\|\beta\|_2^2$$
+///
+/// (with optional non-negativity constraint $\beta \ge 0$).
+///
+/// - When `non_negative == false`, evaluates every $\lambda_m$ in $O(p^2)$ from the single
+///   eigendecomposition of $\bar{G}_{\text{PSD}}$ with rank cutoff
+///   $\tau_d = \max(n, p)\varepsilon_{\text{mach}} d_{\max}$, preserving exact input order and
+///   bit-exact parity with [`solve_ridge_gram`].
+/// - When `non_negative == true`, sorts `lambdas` descending for warm-started equilibrated
+///   coordinate descent ([`solve_elastic_net_gram_path`]) and automatically polishes any
+///   stalled collinear point via Lawson–Hanson active-set NNLS/QP
+///   ([`solve_non_negative_gram_ridge_active_set`]), returning results aligned to the caller's
+///   `lambdas` order.
+///
+/// # Errors
+///
+/// Returns [`SoError::InvalidInput`] if `lambdas` is empty or contains negative values,
+/// [`SoError::NonFiniteInput`] if any penalty is non-finite, [`SoError::SingularMatrix`] if
+/// `non_negative == true` with $\lambda = 0$ and `xty` outside $\operatorname{range}(G)$,
+/// or validation / numerical errors from [`GramSufficientStats::validate_psd`].
+pub fn solve_ridge_gram_path(
+    gram: &GramSufficientStats<'_>,
+    lambdas: &[f64],
+    non_negative: bool,
+) -> SoResult<Vec<RidgeGramFit>> {
+    if lambdas.is_empty() {
+        return Err(SoError::InvalidInput(
+            "solve_ridge_gram_path: `lambdas` must be non-empty".to_owned(),
+        ));
+    }
+    for &lam in lambdas {
+        validate_non_negative("lambda", lam)?;
+    }
+
+    let p = gram.xtx.nrows();
+    let fit_intercept = gram.x_mean.is_some();
+    let validated = gram.validate_psd()?;
+
+    if !non_negative {
+        let evals = &validated.eigenvalues;
+        let d_max = evals[p - 1];
+        let u = &validated.eigenvectors;
+        let u_t_c = if d_max > 0.0 {
+            mat_vec_mul(u.as_ref().transpose(), gram.xty)?
+        } else {
+            Vec::new()
+        };
+        let tau_d = (gram.n.max(p) as f64) * f64::EPSILON * d_max;
+
+        let mut fits = Vec::with_capacity(lambdas.len());
+        let mut proj = vec![0.0_f64; p];
+        for &lam in lambdas {
+            let effective_df = ridge_effective_df_from_evals(evals, gram.n, lam, fit_intercept);
+            let coefficients = if d_max <= 0.0 {
+                vec![0.0_f64; p]
+            } else {
+                for ((slot, &dk), &utc) in proj.iter_mut().zip(evals.iter()).zip(u_t_c.iter()) {
+                    *slot = if dk > tau_d {
+                        let denom = dk + lam;
+                        if denom.is_finite() && denom > 0.0 {
+                            utc / denom
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    };
+                }
+                let beta = mat_vec_mul(u.as_ref(), &proj)?;
+                if beta.iter().any(|v| !v.is_finite()) {
+                    return Err(SoError::NumericalInstability(
+                        "solve_ridge_gram_path: coefficients overflowed finite f64".to_owned(),
+                    ));
+                }
+                beta
+            };
+
+            let intercept = match (gram.x_mean, gram.y_mean) {
+                (Some(xm), Some(ym)) => compensated_intercept(ym, 0.0, xm, None, &coefficients)?,
+                _ => 0.0,
+            };
+            fits.push(RidgeGramFit {
+                intercept,
+                coefficients,
+                lambda: lam,
+                effective_df,
+                converged: true,
+                iterations: 1,
+            });
+        }
+        return Ok(fits);
+    }
+
+    // Non-negative path: evaluate warm-started equilibrated CD in descending lambda order,
+    // polishing any stalled collinear point with Lawson-Hanson active-set NNLS/QP.
+    let m = lambdas.len();
+    let mut order: Vec<usize> = (0..m).collect();
+    order.sort_by(|&a, &b| lambdas[b].total_cmp(&lambdas[a]));
+    let nf = gram.n as f64;
+    let scaled_sorted: Vec<f64> = order.iter().map(|&idx| lambdas[idx] / nf).collect();
+    let cd_cfg = CoordinateDescentConfig {
+        alpha: 0.0,
+        fit_intercept,
+        non_negative: true,
+        penalty_factors: None,
+        max_iter: 2_000,
+        tol: 1e-12,
+    };
+
+    let mut fits: Vec<Option<RidgeGramFit>> = vec![None; m];
+    match solve_elastic_net_gram_path(gram, &scaled_sorted, &cd_cfg) {
+        Ok(path_res) => {
+            for (pos, res) in path_res.into_iter().enumerate() {
+                let orig_idx = order[pos];
+                let lam = lambdas[orig_idx];
+                let (coef, iterations) = if res.converged {
+                    (res.coef, res.iterations)
+                } else {
+                    let polished = solve_non_negative_gram_ridge_active_set(
+                        validated.g_psd.as_ref(),
+                        gram.xty,
+                        gram.n,
+                        lam,
+                        Some(&res.coef),
+                        1e-11,
+                    )?;
+                    (polished, res.iterations + 1)
+                };
+                let active: Vec<usize> = coef
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(j, &b)| (b > 0.0).then_some(j))
+                    .collect();
+                let (evals_aa, _) = active_block_eig(validated.g_psd.as_ref(), &active)?;
+                let effective_df =
+                    ridge_effective_df_from_evals(&evals_aa, gram.n, lam, fit_intercept);
+                let intercept = match (gram.x_mean, gram.y_mean) {
+                    (Some(xm), Some(ym)) => compensated_intercept(ym, 0.0, xm, None, &coef)?,
+                    _ => 0.0,
+                };
+                fits[orig_idx] = Some(RidgeGramFit {
+                    intercept,
+                    coefficients: coef,
+                    lambda: lam,
+                    effective_df,
+                    converged: true,
+                    iterations,
+                });
+            }
+        }
+        Err(SoError::NumericalInstability(_)) => {
+            for &orig_idx in &order {
+                let lam = lambdas[orig_idx];
+                let coef = solve_non_negative_gram_ridge_active_set(
+                    validated.g_psd.as_ref(),
+                    gram.xty,
+                    gram.n,
+                    lam,
+                    None,
+                    1e-11,
+                )?;
+                let active: Vec<usize> = coef
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(j, &b)| (b > 0.0).then_some(j))
+                    .collect();
+                let (evals_aa, _) = active_block_eig(validated.g_psd.as_ref(), &active)?;
+                let effective_df =
+                    ridge_effective_df_from_evals(&evals_aa, gram.n, lam, fit_intercept);
+                let intercept = match (gram.x_mean, gram.y_mean) {
+                    (Some(xm), Some(ym)) => compensated_intercept(ym, 0.0, xm, None, &coef)?,
+                    _ => 0.0,
+                };
+                fits[orig_idx] = Some(RidgeGramFit {
+                    intercept,
+                    coefficients: coef,
+                    lambda: lam,
+                    effective_df,
+                    converged: true,
+                    iterations: 1,
+                });
+            }
+        }
+        Err(err) => return Err(err),
+    }
+
+    fits.into_iter()
+        .map(|slot| {
+            slot.ok_or_else(|| {
+                SoError::NumericalInstability(
+                    "solve_ridge_gram_path: missing path entry".to_owned(),
+                )
+            })
+        })
+        .collect()
+}
+
 /// Solve Ridge regression directly from $p \times p$ sufficient statistics [`GramSufficientStats`]
 /// using the unnormalized penalty convention
 ///
@@ -356,135 +570,22 @@ fn ridge_effective_df_from_evals(
 ///
 /// (matching [`RidgeModel::fit`]), with optional non-negativity constraint $\beta \ge 0$.
 ///
-/// - Validates symmetry, diagonal/Cauchy–Schwarz bounds, and spectral definiteness via
-///   [`GramSufficientStats::validate_psd`] (hard-rejecting true indefiniteness and projecting
-///   benign subtraction jitter to PSD).
-/// - When `non_negative == false`, uses sequential Cholesky for well-conditioned
-///   $\lambda > 10^{-8} d_{\max}$ and rank-truncated spectral solve ($\tau_d = \max(n, p)\varepsilon d_{\max}$)
-///   at $\lambda = 0$ or near-singular regimes.
-/// - When `non_negative == true`, solves the bound-constrained QP via covariance-update
-///   coordinate descent ([`solve_elastic_net_gram_cd`] with `alpha = 0.0`, `lambda / n`).
+/// Thin single-penalty wrapper over [`solve_ridge_gram_path`] guaranteeing bit-exact
+/// single-point vs. path parity and automatic Lawson–Hanson active-set fallback on
+/// strongly collinear non-negative problems.
 ///
 /// # Errors
 ///
-/// Returns [`SoError`] on invalid `lambda`, invalid/indefinite `gram`, or non-convergence when
-/// `non_negative == true`.
+/// Returns [`SoError`] on invalid `lambda`, invalid/indefinite `gram`, or unbounded/inconsistent
+/// zero-penalty non-negative systems.
 pub fn solve_ridge_gram(
     gram: &GramSufficientStats<'_>,
     lambda: f64,
     non_negative: bool,
 ) -> SoResult<RidgeGramFit> {
-    validate_non_negative("lambda", lambda)?;
-    let p = gram.xtx.nrows();
-    let fit_intercept = gram.x_mean.is_some();
-
-    if !non_negative {
-        let validated = gram.validate_psd()?;
-        let evals = &validated.eigenvalues;
-        let d_max = evals[p - 1];
-        let effective_df = ridge_effective_df_from_evals(evals, gram.n, lambda, fit_intercept);
-
-        let coefficients = if d_max <= 0.0 {
-            vec![0.0_f64; p]
-        } else {
-            let mut solved: Option<Vec<f64>> = None;
-            if lambda > 1e-8 * d_max {
-                let mut a_mat = validated.g_psd.clone();
-                for j in 0..p {
-                    a_mat[(j, j)] += lambda;
-                }
-                if let Ok(chol) = CholeskySolver::factor_with_par(a_mat.as_ref(), Par::Seq)
-                    && let Ok(beta_col) = chol.solve(ColRef::from_slice(gram.xty))
-                    && (0..p).all(|j| beta_col[j].is_finite())
-                {
-                    solved = Some((0..p).map(|j| beta_col[j]).collect());
-                }
-            }
-            match solved {
-                Some(beta) => beta,
-                None => {
-                    let tau_d = (gram.n.max(p) as f64) * f64::EPSILON * d_max;
-                    let u = &validated.eigenvectors;
-                    let mut proj = vec![0.0_f64; p];
-                    for (k, &dk) in evals.iter().enumerate() {
-                        if dk > tau_d {
-                            let mut utc = 0.0_f64;
-                            for (i, &ci) in gram.xty.iter().enumerate() {
-                                utc += u[(i, k)] * ci;
-                            }
-                            let denom = dk + lambda;
-                            if denom.is_finite() && denom > 0.0 {
-                                proj[k] = utc / denom;
-                            }
-                        }
-                    }
-                    let mut beta = vec![0.0_f64; p];
-                    for (j, slot) in beta.iter_mut().enumerate() {
-                        let mut acc = 0.0_f64;
-                        for (k, &pk) in proj.iter().enumerate() {
-                            acc += u[(j, k)] * pk;
-                        }
-                        *slot = acc;
-                    }
-                    beta
-                }
-            }
-        };
-
-        let intercept = match (gram.x_mean, gram.y_mean) {
-            (Some(xm), Some(ym)) => compensated_intercept(ym, 0.0, xm, None, &coefficients),
-            _ => 0.0,
-        };
-        return Ok(RidgeGramFit {
-            intercept,
-            coefficients,
-            lambda,
-            effective_df,
-            converged: true,
-            iterations: 1,
-        });
-    }
-
-    // Non-negative Ridge: validate PSD once (so active-set effective_df uses projected g_psd)
-    // and delegate to power-of-two equilibrated Gram coordinate descent (alpha = 0.0, lambda / n).
-    let validated = gram.validate_psd()?;
-    let cd_cfg = CoordinateDescentConfig {
-        alpha: 0.0,
-        fit_intercept,
-        non_negative: true,
-        penalty_factors: None,
-        max_iter: 20_000,
-        tol: 1e-12,
-    };
-    let res = solve_elastic_net_gram_cd(gram, lambda / (gram.n as f64), None, &cd_cfg)?;
-    if !res.converged {
-        return Err(SoError::ConvergenceFailure {
-            algorithm: "solve_ridge_gram(non_negative)".to_owned(),
-            iterations: res.iterations,
-            detail: format!("max_kkt_violation={:.3e}", res.max_kkt_violation),
-        });
-    }
-
-    let active: Vec<usize> = res
-        .coef
-        .iter()
-        .enumerate()
-        .filter_map(|(j, &b)| (b > 0.0).then_some(j))
-        .collect();
-    let (evals_aa, _) = active_block_eig(validated.g_psd.as_ref(), &active)?;
-    let effective_df = ridge_effective_df_from_evals(&evals_aa, gram.n, lambda, fit_intercept);
-    let intercept = match (gram.x_mean, gram.y_mean) {
-        (Some(xm), Some(ym)) => compensated_intercept(ym, 0.0, xm, None, &res.coef),
-        _ => 0.0,
-    };
-
-    Ok(RidgeGramFit {
-        intercept,
-        coefficients: res.coef,
-        lambda,
-        effective_df,
-        converged: true,
-        iterations: res.iterations,
+    let mut fits = solve_ridge_gram_path(gram, &[lambda], non_negative)?;
+    fits.pop().ok_or_else(|| {
+        SoError::NumericalInstability("solve_ridge_gram returned empty path".to_owned())
     })
 }
 
@@ -546,18 +647,13 @@ impl CenteredXyData {
     fn build_equilibrated_gram(&self) -> SoResult<EquilibratedGram> {
         let n = self.y_c.len();
         let p = self.x_work.ncols();
-        let mut x_max = 0.0_f64;
-        for j in 0..p {
-            for i in 0..n {
-                x_max = x_max.max(self.x_work[(i, j)].abs());
-            }
-        }
+        let x_max = mat_max_abs(self.x_work.as_ref())?;
         let sx = if x_max > 0.0 && !(1e-100..=1e100).contains(&x_max) {
             so_linalg::exact_pow2_scale(x_max)
         } else {
             1.0
         };
-        let y_max = self.y_c.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        let y_max = inf_norm(&self.y_c);
         let sy = if y_max > 0.0 && !(1e-100..=1e100).contains(&y_max) {
             so_linalg::exact_pow2_scale(y_max)
         } else {
@@ -570,14 +666,8 @@ impl CenteredXyData {
             Mat::from_fn(n, p, |i, j| self.x_work[(i, j)] / sx)
         };
         let g_tilde = gram_xtx(x_tilde.as_ref())?;
-        let mut c_tilde = vec![0.0_f64; p];
-        for (j, slot) in c_tilde.iter_mut().enumerate() {
-            let mut acc = 0.0_f64;
-            for (i, &yi) in self.y_c.iter().enumerate() {
-                acc += x_tilde[(i, j)] * (yi / sy);
-            }
-            *slot = acc;
-        }
+        let y_scaled: Vec<f64> = self.y_c.iter().map(|&yi| yi / sy).collect();
+        let c_tilde = mat_vec_mul(x_tilde.as_ref().transpose(), &y_scaled)?;
         Ok((x_tilde, g_tilde, c_tilde, sx, sy))
     }
 
@@ -598,7 +688,7 @@ impl CenteredXyData {
                 &self.x_mean_hi,
                 Some(&self.x_mean_lo),
                 &coefficients,
-            )
+            )?
         } else {
             0.0
         };
@@ -624,29 +714,28 @@ impl CenteredXyData {
         let d_max_a = evals_aa.last().copied().unwrap_or(0.0);
         let tau_a = (n.max(k_a) as f64) * f64::EPSILON * d_max_a;
 
+        let fit_c_vec = mat_vec_mul(self.x_work.as_ref(), &coefficients)?;
+        let xu_opt = if k_a > 0 && d_max_a > 0.0 && lam_tilde.is_finite() {
+            let x_active = Mat::from_fn(n, k_a, |i, pos| x_tilde[(i, active[pos])]);
+            Some(mat_mul(x_active.as_ref(), u_aa.as_ref())?)
+        } else {
+            None
+        };
+
         let base_h = if self.fit_intercept { 1.0 / nf } else { 0.0 };
         let mut fitted = Vec::with_capacity(n);
         let mut residuals = Vec::with_capacity(n);
         let mut rss = 0.0_f64;
         let mut loocv_sum = 0.0_f64;
-        let mut x_row_a = vec![0.0_f64; k_a];
 
-        for (i, &yci) in self.y_c.iter().enumerate() {
-            let mut fit_c = 0.0_f64;
-            for (pos, &j) in active.iter().enumerate() {
-                x_row_a[pos] = x_tilde[(i, j)];
-                fit_c += self.x_work[(i, j)] * coefficients[j];
-            }
+        for (i, (&yci, &fit_c)) in self.y_c.iter().zip(fit_c_vec.iter()).enumerate() {
             let mut hii = base_h;
-            if d_max_a > 0.0 && lam_tilde.is_finite() {
+            if let Some(ref xu) = xu_opt {
                 for (m, &dm) in evals_aa.iter().enumerate() {
                     if dm > tau_a {
-                        let mut proj = 0.0_f64;
-                        for (pos, &xij) in x_row_a.iter().enumerate() {
-                            proj += xij * u_aa[(pos, m)];
-                        }
                         let denom = dm + lam_tilde;
                         if denom.is_finite() && denom > 0.0 {
+                            let proj = xu[(i, m)];
                             hii += (proj * proj) / denom;
                         }
                     }
@@ -696,7 +785,7 @@ impl RidgeModel {
     ) -> SoResult<RidgeFit> {
         validate_non_negative("lambda", lambda)?;
         let cache = RidgeSvdCache::build(x, y, fit_intercept)?;
-        Ok(cache.eval_lambda(lambda))
+        cache.eval_lambda(lambda)
     }
 
     /// Fit non-negative Ridge regression ($\beta \ge 0$, unpenalized intercept when
@@ -808,12 +897,9 @@ impl RidgeModel {
                     } else {
                         0.0
                     };
-                    let n_grid = 60usize;
-                    let lo = (ln_s2 + (1e-5_f64).ln()).max(-700.0);
-                    let hi = (ln_s2 + (1e2_f64).ln()).min(700.0);
-                    (0..n_grid)
-                        .map(|k| (lo + (hi - lo) * (k as f64) / ((n_grid - 1) as f64)).exp())
-                        .collect()
+                    let mut grid = default_ridge_lambdas_from_log_dmax(ln_s2, 60)?;
+                    grid.reverse();
+                    grid
                 }
             };
 
@@ -823,7 +909,7 @@ impl RidgeModel {
             let mut best_score = f64::INFINITY;
 
             for &lam in &grid {
-                let fit = cache.eval_lambda(lam);
+                let fit = cache.eval_lambda(lam)?;
                 let sc = match criterion {
                     RidgeCvCriterion::Gcv => fit.gcv,
                     RidgeCvCriterion::Loocv => fit.loocv,
@@ -882,54 +968,31 @@ impl RidgeModel {
                 } else {
                     0.0
                 };
-                let n_grid = 60usize;
-                let lo = (ln_dmax + (1e-5_f64).ln()).max(-700.0);
-                let hi = (ln_dmax + (1e2_f64).ln()).min(700.0);
-                (0..n_grid)
-                    .map(|k| (lo + (hi - lo) * (k as f64) / ((n_grid - 1) as f64)).exp())
-                    .collect()
+                let mut grid = default_ridge_lambdas_from_log_dmax(ln_dmax, 60)?;
+                grid.reverse();
+                grid
             }
         };
 
-        // Sort finite-lam_tilde points descending for warm-start efficiency, then map back.
-        let nf = n as f64;
+        // Evaluate all finite-lam_tilde points through solve_ridge_gram_path (warm-started CD +
+        // Lawson-Hanson active-set fallback on collinear features), then unscale.
         let lam_tildes: Vec<f64> = grid.iter().map(|&lam| (lam / sx) / sx).collect();
-        let mut finite_order: Vec<usize> = (0..grid.len())
+        let finite_indices: Vec<usize> = (0..grid.len())
             .filter(|&idx| lam_tildes[idx].is_finite())
             .collect();
-        finite_order.sort_by(|&a, &b| lam_tildes[b].total_cmp(&lam_tildes[a]));
-
         let mut coefs_by_grid: Vec<Vec<f64>> = vec![vec![0.0_f64; p]; grid.len()];
-        if !finite_order.is_empty() {
-            let scaled_sorted: Vec<f64> = finite_order
-                .iter()
-                .map(|&idx| lam_tildes[idx] / nf)
-                .collect();
-            let cd_cfg = CoordinateDescentConfig {
-                alpha: 0.0,
-                fit_intercept: false,
-                non_negative: true,
-                penalty_factors: None,
-                max_iter: 20_000,
-                tol: 1e-12,
-            };
-            let path_res = solve_elastic_net_gram_path(&gram_tilde, &scaled_sorted, &cd_cfg)?;
-            for (pos, res) in path_res.into_iter().enumerate() {
-                if !res.converged {
-                    return Err(SoError::ConvergenceFailure {
-                        algorithm: "RidgeModel::fit_cv_with_options(non_negative)".to_owned(),
-                        iterations: res.iterations,
-                        detail: format!("max_kkt_violation={:.3e}", res.max_kkt_violation),
-                    });
-                }
-                let unscaled: Vec<f64> = res.coef.iter().map(|&b| (b * sy) / sx).collect();
+        if !finite_indices.is_empty() {
+            let finite_lams: Vec<f64> = finite_indices.iter().map(|&idx| lam_tildes[idx]).collect();
+            let path_fits = solve_ridge_gram_path(&gram_tilde, &finite_lams, true)?;
+            for (&orig_idx, gfit) in finite_indices.iter().zip(path_fits) {
+                let unscaled: Vec<f64> = gfit.coefficients.iter().map(|&b| (b * sy) / sx).collect();
                 if unscaled.iter().any(|v| !v.is_finite()) {
                     return Err(SoError::NumericalInstability(
                         "RidgeModel::fit_cv_with_options: unscaled coefficients overflowed f64"
                             .to_owned(),
                     ));
                 }
-                coefs_by_grid[finite_order[pos]] = unscaled;
+                coefs_by_grid[orig_idx] = unscaled;
             }
         }
 
@@ -1009,13 +1072,7 @@ fn auto_lambda_grid(
 ) -> SoResult<Vec<f64>> {
     let lam_max = compute_lambda_max(x, y, None, config)?.max(1e-8);
     let min_ratio = if x.nrows() < x.ncols() { 1e-2 } else { 1e-4 };
-    let lam_min = lam_max * min_ratio;
-    let hi = lam_max.ln();
-    let lo = lam_min.ln();
-    let m = n_lambdas.max(2);
-    Ok((0..m)
-        .map(|k| (hi + (lo - hi) * (k as f64) / ((m - 1) as f64)).exp())
-        .collect())
+    log_lambda_grid(lam_max * min_ratio, lam_max, n_lambdas.max(2))
 }
 
 /// ElasticNet / Lasso regression backed by `so_optim::solve_elastic_net_cd` and strong-rules paths.
@@ -1035,6 +1092,42 @@ impl ElasticNetModel {
         config: &CoordinateDescentConfig,
     ) -> SoResult<ElasticNetResult> {
         solve_elastic_net_cd(x, y, None, lambda, config)
+    }
+
+    /// Predict linear responses $\hat{y} = \hat{\beta}_0 + X_{\text{new}} \hat{\beta}$ from
+    /// a fitted [`ElasticNetResult`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `x_new.ncols() != fit.coef.len()`,
+    /// [`SoError::NonFiniteInput`] if `x_new`, `fit.intercept`, or `fit.coef` contains
+    /// non-finite values, or [`SoError::NumericalInstability`] if predictions overflow.
+    pub fn predict(fit: &ElasticNetResult, x_new: MatRef<'_, f64>) -> SoResult<Vec<f64>> {
+        if x_new.ncols() != fit.coef.len() {
+            return Err(SoError::DimensionMismatch {
+                context: "ElasticNetModel::predict x_new columns".to_owned(),
+                expected: fit.coef.len(),
+                actual: x_new.ncols(),
+            });
+        }
+        if !fit.intercept.is_finite() {
+            return Err(SoError::NonFiniteInput {
+                name: "intercept".to_owned(),
+                index: 0,
+            });
+        }
+        validate_finite_slice("coef", &fit.coef)?;
+        validate_finite_mat("x_new", x_new)?;
+        let mut yhat = vec![fit.intercept; x_new.nrows()];
+        if x_new.nrows() > 0 && x_new.ncols() > 0 {
+            mat_vec_update(1.0, &mut yhat, 1.0, x_new, &fit.coef)?;
+        }
+        validate_finite_slice("predicted", &yhat).map_err(|_| {
+            SoError::NumericalInstability(
+                "ElasticNetModel::predict overflowed finite precision".to_owned(),
+            )
+        })?;
+        Ok(yhat)
     }
 
     /// Run deterministic Rayon-parallel K-fold cross-validation along a warm-started
@@ -1531,17 +1624,22 @@ impl DebiasedLasso {
 
         // Center X and y when fit_intercept is enabled.
         let nf = n as f64;
+        let sqrt_n = nf.sqrt();
         let (x_mean, y_mean, x_c, y_c) = if config.fit_intercept {
-            let ym = y.iter().sum::<f64>() / nf;
+            let ym = accurate_mean(y)?;
             let mut xm = vec![0.0_f64; p];
+            let mut xc = Mat::<f64>::zeros(n, p);
+            let mut col_buf = vec![0.0_f64; n];
             for (j, slot) in xm.iter_mut().enumerate() {
-                let mut s = 0.0_f64;
-                for i in 0..n {
-                    s += x[(i, j)];
+                for (i, c_slot) in col_buf.iter_mut().enumerate() {
+                    *c_slot = x[(i, j)];
                 }
-                *slot = s / nf;
+                let parts = accurate_mean_and_residuals(&col_buf)?;
+                *slot = parts.mean;
+                for (i, &r) in parts.residuals.iter().enumerate() {
+                    xc[(i, j)] = r;
+                }
             }
-            let xc = Mat::from_fn(n, p, |i, j| x[(i, j)] - xm[j]);
             let yc: Vec<f64> = y.iter().map(|&yi| yi - ym).collect();
             (xm, ym, xc, yc)
         } else {
@@ -1551,12 +1649,7 @@ impl DebiasedLasso {
         // Standardize columns internally so Lasso and nodewise penalties are scale-invariant.
         let mut col_sd = vec![1.0_f64; p];
         for (j, slot) in col_sd.iter_mut().enumerate() {
-            let mut ss = 0.0_f64;
-            for i in 0..n {
-                let v = x_c[(i, j)];
-                ss += v * v;
-            }
-            let sd = (ss / nf).sqrt();
+            let sd = frobenius_norm(x_c.as_ref().col(j).map_err(so_linalg::map_error)?)? / sqrt_n;
             *slot = if sd > 1e-12 { sd } else { 1.0 };
         }
         let x_std = Mat::from_fn(n, p, |i, j| x_c[(i, j)] / col_sd[j]);
@@ -1596,7 +1689,8 @@ impl DebiasedLasso {
             .zip(fit_init.iter())
             .map(|(&yi, &fi)| yi - fi)
             .collect();
-        let rss_init: f64 = resid_init.iter().map(|&r| r * r).sum();
+        let r_norm = l2_norm(&resid_init);
+        let rss_init = r_norm * r_norm;
         let s_hat = beta_init_std.iter().filter(|&&b| b.abs() > 1e-12).count();
         let df_sigma = if n > s_hat + usize::from(config.fit_intercept) {
             (n - s_hat - usize::from(config.fit_intercept)) as f64
@@ -1639,7 +1733,9 @@ impl DebiasedLasso {
             .map(|j| {
                 let mut row = vec![0.0_f64; p];
                 if p == 1 {
-                    let xj_sq: f64 = (0..n).map(|i| x_std[(i, 0)].powi(2)).sum::<f64>() / nf;
+                    let xj_norm =
+                        frobenius_norm(x_std.as_ref().col(0).map_err(so_linalg::map_error)?)?;
+                    let xj_sq = (xj_norm * xj_norm) / nf;
                     row[0] = if xj_sq > 1e-15 { 1.0 / xj_sq } else { 0.0 };
                     return Ok(row);
                 }
@@ -1667,12 +1763,8 @@ impl DebiasedLasso {
                                 .max(1e-8);
                         // Avoid saturated near-interpolating lambdas in p >= n where tau_j^2 -> 0.
                         let min_ratio = if n < p { 0.05 } else { 0.01 };
-                        let hi = lam_max.ln();
-                        let lo = (lam_max * min_ratio).ln();
                         let n_grid = 12usize;
-                        let grid: Vec<f64> = (0..n_grid)
-                            .map(|k| (hi + (lo - hi) * (k as f64) / ((n_grid - 1) as f64)).exp())
-                            .collect();
+                        let grid = log_lambda_grid(lam_max * min_ratio, lam_max, n_grid)?;
 
                         let mut cv_mse = vec![0.0_f64; n_grid];
                         for (train_rows, val_rows) in &nw_fold_splits {
@@ -1724,11 +1816,20 @@ impl DebiasedLasso {
                 };
 
                 let pred_j = mat_vec_mul(x_minus_j.as_ref(), &gamma_j)?;
-                let mut tau2_j = 0.0_f64;
-                for (&yi, &pi) in y_j.iter().zip(pred_j.iter()) {
-                    tau2_j += (yi - pi) * yi;
-                }
-                tau2_j /= nf;
+                let resid_j: Vec<f64> = y_j
+                    .iter()
+                    .zip(pred_j.iter())
+                    .map(|(&yi, &pi)| yi - pi)
+                    .collect();
+                let tau2_j = match dot(&resid_j, &y_j) {
+                    Ok(v) => v / nf,
+                    Err(SoError::NumericalInstability(_))
+                        if inf_norm(&resid_j) <= 1e100 && inf_norm(&y_j) <= 1e100 =>
+                    {
+                        0.0
+                    }
+                    Err(err) => return Err(err),
+                };
                 if !tau2_j.is_finite() || tau2_j <= 1e-12 {
                     return Err(SoError::SingularMatrix(format!(
                         "DebiasedLasso nodewise residual variance vanished for feature {j}"
@@ -1754,14 +1855,8 @@ impl DebiasedLasso {
         }
 
         // Stage 3: Debiased estimator beta^db = beta_init + (1/n) Theta X^T r in standardized space.
-        let mut xtr_over_n = vec![0.0_f64; p];
-        for (j, slot) in xtr_over_n.iter_mut().enumerate() {
-            let mut acc = 0.0_f64;
-            for (i, &ri) in resid_init.iter().enumerate() {
-                acc += x_std[(i, j)] * ri;
-            }
-            *slot = acc / nf;
-        }
+        let mut xtr_over_n = mat_vec_mul(x_std.as_ref().transpose(), &resid_init)?;
+        scal(1.0 / nf, &mut xtr_over_n);
         let bias_corr = mat_vec_mul(theta_std.as_ref(), &xtr_over_n)?;
         let beta_db_std: Vec<f64> = beta_init_std
             .iter()
@@ -1770,8 +1865,8 @@ impl DebiasedLasso {
             .collect();
 
         // Covariance in standardized space: (sigma^2 / n) * Theta * Sigma_hat * Theta^T.
-        let xtx_std = gram_xtx(x_std.as_ref())?;
-        let sigma_hat_std = Mat::from_fn(p, p, |i, j| xtx_std[(i, j)] / nf);
+        let mut sigma_hat_std = gram_xtx(x_std.as_ref())?;
+        mat_scal_in_place(1.0 / nf, sigma_hat_std.as_mut())?;
         let th_sig = mat_mul(theta_std.as_ref(), sigma_hat_std.as_ref())?;
         let omega_std = mat_mul_t(th_sig.as_ref(), theta_std.as_ref())?;
 
@@ -1791,15 +1886,10 @@ impl DebiasedLasso {
         let mut vcov = Mat::from_fn(p, p, |i, j| {
             (sigma2 / nf) * omega_std[(i, j)] / (col_sd[i] * col_sd[j])
         });
-        symmetrize(&mut vcov);
+        symmetrize(&mut vcov)?;
 
         let intercept = if config.fit_intercept {
-            let shift: f64 = x_mean
-                .iter()
-                .zip(coefficients.iter())
-                .map(|(&xm, &b)| xm * b)
-                .sum();
-            y_mean - shift
+            compensated_intercept(y_mean, 0.0, &x_mean, None, &coefficients)?
         } else {
             0.0
         };

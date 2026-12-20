@@ -14,7 +14,10 @@ use so_infer::{
     BootstrapEstimate, ResamplingPlan, ResamplingScheme, Rows, bca_ci_endpoints,
     collect_bootstrap_outcomes,
 };
-use so_linalg::{accurate_mean, accurate_mean_and_residuals, neumaier_sum};
+use so_linalg::{
+    accurate_mean, accurate_mean_and_residuals, neumaier_sum, pow2_exponent, scale_by_pow2_exp,
+    sterbenz_anchor,
+};
 use so_special::NeumaierSum;
 
 use crate::correlation::pearson_r_raw;
@@ -623,75 +626,6 @@ where
     BootstrapEstimate::from_replicates(plan.clone(), estimate, replicates, jackknife_loo)
 }
 
-/// Overflow-safe replicate-local Sterbenz anchor over active bounds `[active_min, active_max]`.
-///
-/// When all active values share one sign and satisfy `max / min <= 2` (equivalently
-/// `max - min <= |min|`), subtracting the anchor is 0-ULP exact in IEEE-754 binary64
-/// by Sterbenz's Lemma. Otherwise returns `0.0` (spread is $\Theta(\max |y|)$ so location
-/// cancellation cannot occur).
-#[inline]
-fn sterbenz_anchor(active_min: f64, active_max: f64) -> f64 {
-    if active_min > 0.0 && (active_max - active_min) <= active_min {
-        active_min
-    } else if active_max < 0.0 && (active_max - active_min) <= -active_max {
-        active_max
-    } else {
-        0.0
-    }
-}
-
-#[inline]
-fn normal_pow2(exp: i32) -> f64 {
-    f64::from_bits(((1023 + exp) as u64) << 52)
-}
-
-/// Exact binary exponent `e` such that `max_mag * 2^(-e) in [1.0, 2.0)` for any positive
-/// finite `f64` (including subnormals down to `2^-1074` and values up to `f64::MAX`).
-#[inline]
-fn exact_bin_exp(max_mag: f64) -> i32 {
-    if !max_mag.is_finite() || max_mag <= 0.0 {
-        return 0;
-    }
-    let mut v = max_mag;
-    let mut offset = 0_i32;
-    if v < normal_pow2(-512) {
-        v *= normal_pow2(512);
-        offset = -512;
-        if v < normal_pow2(-512) {
-            v *= normal_pow2(512);
-            offset -= 512;
-        }
-    } else if v >= normal_pow2(512) {
-        v *= normal_pow2(-512);
-        offset = 512;
-    }
-    let biased = ((v.to_bits() >> 52) & 0x7ff) as i32;
-    (biased - 1023) + offset
-}
-
-/// Exact power-of-two scaling `val * 2^exp` in pure Rust (safe across subnormals and `|exp| > 1022`).
-#[inline]
-fn scale_by_pow2(mut val: f64, mut exp: i32) -> f64 {
-    if val == 0.0 || !val.is_finite() || exp == 0 {
-        return val;
-    }
-    while exp > 1023 {
-        val *= normal_pow2(1023);
-        exp -= 1023;
-        if !val.is_finite() {
-            return val;
-        }
-    }
-    while exp < -1022 {
-        val *= normal_pow2(-1022);
-        exp += 1022;
-        if val == 0.0 {
-            return val;
-        }
-    }
-    val * normal_pow2(exp)
-}
-
 /// Replicate-local Sterbenz-anchored, power-of-two equilibrated weighted sample mean.
 ///
 /// Guarantees 0-ULP constant-plateau preservation (`active_min == active_max => active_min`),
@@ -735,16 +669,16 @@ where
     } else {
         active_min.abs().max(active_max.abs())
     };
-    let e_d = exact_bin_exp(max_d);
+    let e_d = pow2_exponent(max_d);
 
     let mut acc = NeumaierSum::new();
     for (k, &y) in values.iter().enumerate() {
         let c = get_count(k);
         if c != 0 {
-            acc.add(f64::from(c) * scale_by_pow2(y - anchor, -e_d));
+            acc.add(f64::from(c) * scale_by_pow2_exp(y - anchor, -e_d));
         }
     }
-    let d_mean = scale_by_pow2(acc.sum() / (total as f64), e_d);
+    let d_mean = scale_by_pow2_exp(acc.sum() / (total as f64), e_d);
     let val = anchor + d_mean;
     if !val.is_finite() {
         return Err(SoError::NumericalInstability(format!(
@@ -797,17 +731,14 @@ pub fn bootstrap_mean_with_plan(
 
     let jackknife_deltas = match plan.scheme() {
         ResamplingScheme::IidUnits => {
-            let mut total_res_acc = NeumaierSum::new();
-            for &y in data {
-                total_res_acc.add(y - estimate);
-            }
-            let total_res = total_res_acc.sum();
+            let parts = accurate_mean_and_residuals(data)?;
+            let total_res = neumaier_sum(&parts.residuals)?;
             let denom = (m - 1) as f64;
             let mut deltas = Vec::with_capacity(m);
             let mut fallback_buf = Vec::new();
             let mut ok = true;
-            for (u, &yu) in data.iter().enumerate() {
-                let delta = (total_res - (yu - estimate)) / denom;
+            for (u, &ru) in parts.residuals.iter().enumerate() {
+                let delta = (total_res - ru) / denom;
                 let cand = estimate + delta;
                 let scale = estimate.abs() + delta.abs();
                 let d_val = if delta.is_finite()
@@ -834,11 +765,8 @@ pub fn bootstrap_mean_with_plan(
         }
         ResamplingScheme::OneWayCluster => {
             if let Some(g) = plan.jackknife_units() {
-                let mut total_res_acc = NeumaierSum::new();
-                for &y in data {
-                    total_res_acc.add(y - estimate);
-                }
-                let total_res = total_res_acc.sum();
+                let parts = accurate_mean_and_residuals(data)?;
+                let total_res = neumaier_sum(&parts.residuals)?;
                 let mut deltas = Vec::with_capacity(g);
                 let mut dropped = vec![false; m];
                 let mut fallback_buf = Vec::new();
@@ -855,7 +783,7 @@ pub fn bootstrap_mean_with_plan(
                     }
                     let mut c_res = NeumaierSum::new();
                     for &idx in members {
-                        c_res.add(data[idx] - estimate);
+                        c_res.add(parts.residuals[idx]);
                     }
                     let delta = (total_res - c_res.sum()) / (kept as f64);
                     let cand = estimate + delta;
@@ -1237,14 +1165,14 @@ where
     } else {
         active_min.abs().max(active_max.abs())
     };
-    let e_d = exact_bin_exp(max_d);
+    let e_d = pow2_exponent(max_d);
 
     let total_f = total as f64;
     let mut d_sum = NeumaierSum::new();
     for (k, &y) in values.iter().enumerate() {
         let c = get_count(k);
         if c != 0 {
-            d_sum.add(f64::from(c) * scale_by_pow2(y - anchor, -e_d));
+            d_sum.add(f64::from(c) * scale_by_pow2_exp(y - anchor, -e_d));
         }
     }
     let d_mean_eq = d_sum.sum() / total_f;
@@ -1252,7 +1180,7 @@ where
     let mut max_dev_eq = 0.0_f64;
     for (k, &y) in values.iter().enumerate() {
         if get_count(k) != 0 {
-            let dev = (scale_by_pow2(y - anchor, -e_d) - d_mean_eq).abs();
+            let dev = (scale_by_pow2_exp(y - anchor, -e_d) - d_mean_eq).abs();
             if dev > max_dev_eq {
                 max_dev_eq = dev;
             }
@@ -1266,12 +1194,12 @@ where
     for (k, &y) in values.iter().enumerate() {
         let c = get_count(k);
         if c != 0 {
-            let u = (scale_by_pow2(y - anchor, -e_d) - d_mean_eq) / max_dev_eq;
+            let u = (scale_by_pow2_exp(y - anchor, -e_d) - d_mean_eq) / max_dev_eq;
             ssq.add(f64::from(c) * (u * u));
         }
     }
     let sd_eq = max_dev_eq * (ssq.sum() / ((total - 1) as f64)).sqrt();
-    let sd = scale_by_pow2(sd_eq, e_d);
+    let sd = scale_by_pow2_exp(sd_eq, e_d);
     if !sd.is_finite() {
         return Err(SoError::NumericalInstability(format!(
             "{context}: replicate standard deviation overflowed f64"
@@ -1319,12 +1247,12 @@ fn compute_sd_jackknife_deltas(
     } else {
         vmin.abs().max(vmax.abs())
     };
-    let e_d = exact_bin_exp(max_d);
+    let e_d = pow2_exponent(max_d);
 
     let mut d_eq = Vec::with_capacity(n);
     let mut sum_d = NeumaierSum::new();
     for &y in values {
-        let dk = scale_by_pow2(y - anchor, -e_d);
+        let dk = scale_by_pow2_exp(y - anchor, -e_d);
         d_eq.push(dk);
         sum_d.add(dk);
     }
@@ -1384,7 +1312,7 @@ fn compute_sd_jackknife_deltas(
                 / ((nf - 1.0) * (kept_f - 1.0));
             let denom = rms_kept + rms_full;
             if v_diff.is_finite() && denom > 0.0 && denom.is_finite() {
-                let delta = scale_by_pow2(max_c * (v_diff / denom), e_d);
+                let delta = scale_by_pow2_exp(max_c * (v_diff / denom), e_d);
                 if delta.is_finite() {
                     return Some(delta);
                 }
@@ -1650,7 +1578,7 @@ pub fn permutation_test(
             let mut pooled = Vec::with_capacity(total);
             pooled.extend_from_slice(x);
             pooled.extend_from_slice(y);
-            let total_sum = NeumaierSum::from_slice(&pooled).sum();
+            let total_sum = neumaier_sum(&pooled)?;
             let tol = 1e-12 * obs.abs().max(1.0);
 
             let count: usize = (0..n_perm)

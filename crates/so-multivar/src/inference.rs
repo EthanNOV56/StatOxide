@@ -24,14 +24,17 @@ use so_core::{
 };
 use so_dist::{ChiSquared, ContinuousDist, FisherF};
 use so_linalg::{
-    CholeskySolver, Mat, MatRef, SymEigSolver, col_ref_from_slice, gram_xtx, validate_finite_mat,
+    CholeskySolver, Col, LowRankPlusDiag, Mat, MatRef, SymEigSolver, accurate_mean_and_residuals,
+    column_dot, gram_xtwx, inf_norm, l2_norm, mat_axpy_in_place, mat_max_abs, mat_scal_in_place,
+    mirror_lower_to_upper_in_place, solve_lower_in_place, sterbenz_anchor, syr_into, trace,
+    validate_finite_mat,
 };
 use so_special::{NeumaierSum, logsumexp, norm_sf};
 use so_stats::cov_matrix;
 
 use crate::utils::{
-    HALF_LN_2PI, aic_bic, cholesky_with_jitter, column_means_and_stds, serde_mat, serde_vec_mat,
-    symmetrize, validate_data_mat, validate_square_symmetric,
+    HALF_LN_2PI, aic_bic, cholesky_with_jitter, column_means_and_stds, safe_gram_xtx, serde_mat,
+    serde_vec_mat, symmetrize, validate_data_mat, validate_square_symmetric,
 };
 
 // ============================================================================
@@ -90,8 +93,11 @@ pub fn hotelling_t2_1samp(x: MatRef<'_, f64>, mu0: &[f64]) -> SoResult<Hotelling
         .collect();
     let s = cov_matrix(x, 1)?;
     let chol = CholeskySolver::factor(s.as_ref())?;
-    let sol = chol.solve(col_ref_from_slice(&diff))?;
-    let quad: f64 = diff.iter().zip(sol.iter()).map(|(&d, &v)| d * v).sum();
+    let l = chol.lower_factor();
+    let mut z = diff.clone();
+    solve_lower_in_place(l, &mut z)?;
+    let z_norm = l2_norm(&z);
+    let quad = z_norm * z_norm;
 
     let nf = n as f64;
     let pf = p as f64;
@@ -150,11 +156,14 @@ pub fn hotelling_t2_2samp(x1: MatRef<'_, f64>, x2: MatRef<'_, f64>) -> SoResult<
     let w2 = (n2 - 1) as f64;
     let denom = (n1 + n2 - 2) as f64;
     let mut s_pool = Mat::from_fn(p, p, |i, j| (w1 * s1[(i, j)] + w2 * s2[(i, j)]) / denom);
-    symmetrize(&mut s_pool);
+    symmetrize(&mut s_pool)?;
 
     let chol = CholeskySolver::factor(s_pool.as_ref())?;
-    let sol = chol.solve(col_ref_from_slice(&diff))?;
-    let quad: f64 = diff.iter().zip(sol.iter()).map(|(&d, &v)| d * v).sum();
+    let l = chol.lower_factor();
+    let mut z = diff.clone();
+    solve_lower_in_place(l, &mut z)?;
+    let z_norm = l2_norm(&z);
+    let quad = z_norm * z_norm;
 
     let n1f = n1 as f64;
     let n2f = n2 as f64;
@@ -275,6 +284,7 @@ pub fn manova(y_mat: MatRef<'_, f64>, groups: &[usize]) -> SoResult<ManovaResult
     let mut h_mat = Mat::<f64>::zeros(p, p);
     let mut e_mat = Mat::<f64>::zeros(p, p);
 
+    let mut delta = vec![0.0_f64; p];
     for rows in buckets.values() {
         let nk = rows.len() as f64;
         let mut g_mean = vec![0.0_f64; p];
@@ -285,38 +295,33 @@ pub fn manova(y_mat: MatRef<'_, f64>, groups: &[usize]) -> SoResult<ManovaResult
         }
         // Accumulate H += n_k (mean_k - mean)(mean_k - mean)^T
         for j in 0..p {
-            let dj = g_mean[j] - overall_mean[j];
-            for i in 0..p {
-                h_mat[(i, j)] += nk * (g_mean[i] - overall_mean[i]) * dj;
+            delta[j] = g_mean[j] - overall_mean[j];
+        }
+        if let Err(err) = syr_into(1.0, h_mat.as_mut(), nk, &delta) {
+            if matches!(err, SoError::NumericalInstability(_))
+                && nk <= 1e100
+                && inf_norm(&delta) <= 1e100
+            {
+                for j in 0..p {
+                    let dj = nk * delta[j];
+                    for i in 0..p {
+                        h_mat[(i, j)] += delta[i] * dj;
+                    }
+                }
+            } else {
+                return Err(err);
             }
         }
         // Accumulate E += sum_{r in k} (y_r - mean_k)(y_r - mean_k)^T
-        for &r in rows {
-            for j in 0..p {
-                let dj = y_mat[(r, j)] - g_mean[j];
-                for i in 0..p {
-                    e_mat[(i, j)] += (y_mat[(r, i)] - g_mean[i]) * dj;
-                }
-            }
-        }
+        let group_c = Mat::from_fn(rows.len(), p, |idx, j| y_mat[(rows[idx], j)] - g_mean[j]);
+        let e_k = safe_gram_xtx(group_c.as_ref())?;
+        mat_axpy_in_place(1.0, e_k.as_ref(), e_mat.as_mut())?;
     }
-    symmetrize(&mut h_mat);
-    symmetrize(&mut e_mat);
+    symmetrize(&mut h_mat)?;
+    symmetrize(&mut e_mat)?;
 
-    // Symmetric generalized eigenproblem: eigenvalues(E^{-1} H) == eigenvalues(L_E^{-1} H L_E^{-T})
-    let chol_e = CholeskySolver::factor(e_mat.as_ref())?;
-    let le_inv_h = chol_e.solve_lower_mat(h_mat.as_ref())?;
-    let tmp_t = Mat::from_fn(p, p, |i, j| le_inv_h[(j, i)]);
-    let mut sym_m = chol_e.solve_lower_mat(tmp_t.as_ref())?;
-    symmetrize(&mut sym_m);
-
-    let eig = SymEigSolver::factor(sym_m.as_ref())?;
-    let mut eigenvalues: Vec<f64> = eig
-        .eigenvalues()
-        .iter()
-        .rev()
-        .map(|&v| v.max(0.0))
-        .collect();
+    let spectrum = so_linalg::generalized_eigenvalues(h_mat.as_ref(), e_mat.as_ref())?;
+    let mut eigenvalues: Vec<f64> = spectrum.iter().rev().map(|&v| v.max(0.0)).collect();
     let s_rank = p.min(df_h);
     eigenvalues.truncate(p);
 
@@ -533,20 +538,12 @@ pub fn box_m_test(groups: &[MatRef<'_, f64>]) -> SoResult<BoxMResult> {
         sum_inv_df += 1.0 / df_k;
         sum_inv_df2 += 1.0 / (df_k * df_k);
         total_df += nk - 1;
-        for j in 0..p {
-            for i in 0..p {
-                s_pool[(i, j)] += df_k * s_k[(i, j)];
-            }
-        }
+        mat_axpy_in_place(df_k, s_k.as_ref(), s_pool.as_mut())?;
     }
 
     let nu = total_df as f64;
-    for j in 0..p {
-        for i in 0..p {
-            s_pool[(i, j)] /= nu;
-        }
-    }
-    symmetrize(&mut s_pool);
+    mat_scal_in_place(1.0 / nu, s_pool.as_mut())?;
+    symmetrize(&mut s_pool)?;
     let chol_pool = CholeskySolver::factor(s_pool.as_ref())?;
     let m_stat = (nu * chol_pool.log_det() - sum_log_det).max(0.0);
 
@@ -619,7 +616,7 @@ pub struct MardiaTestResult {
 }
 
 /// Whiten rows $z_i = L^{-1}(x_i - \bar{x})$ where $S_{\text{ML}} = L L^\top = \frac{1}{n} X_c^\top X_c$.
-fn whiten_rows_ml(context: &str, x: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+fn whiten_rows_ml_transposed(context: &str, x: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
     let n = x.nrows();
     let p = x.ncols();
     let (means, _) = column_means_and_stds(x, 0);
@@ -631,8 +628,7 @@ fn whiten_rows_ml(context: &str, x: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
     })?;
     // Centered transposed p x n so solve_lower_mat whitens all observations in one call
     let xc_t = Mat::from_fn(p, n, |j, i| x[(i, j)] - means[j]);
-    let z_t = chol.solve_lower_mat(xc_t.as_ref())?;
-    Ok(Mat::from_fn(n, p, |i, j| z_t[(j, i)]))
+    chol.solve_lower_mat(xc_t.as_ref())
 }
 
 /// Mardia's (1970) multivariate skewness and kurtosis test for multivariate normality.
@@ -654,23 +650,16 @@ pub fn mardia_normality_test(x: MatRef<'_, f64>) -> SoResult<MardiaTestResult> {
         });
     }
 
-    let z = whiten_rows_ml("mardia_normality_test", x)?;
+    let z = whiten_rows_ml_transposed("mardia_normality_test", x)?;
     let mut skew_sum = 0.0_f64;
     let mut kurt_sum = 0.0_f64;
 
     for i in 0..n {
-        let mut g_ii = 0.0_f64;
-        for k in 0..p {
-            let v = z[(i, k)];
-            g_ii += v * v;
-        }
+        let g_ii = so_linalg::column_dot(z.as_ref(), i, z.as_ref(), i)?;
         kurt_sum += g_ii * g_ii;
         skew_sum += g_ii * g_ii * g_ii;
         for j in (i + 1)..n {
-            let mut g_ij = 0.0_f64;
-            for k in 0..p {
-                g_ij += z[(i, k)] * z[(j, k)];
-            }
+            let g_ij = so_linalg::column_dot(z.as_ref(), i, z.as_ref(), j)?;
             skew_sum += 2.0 * g_ij * g_ij * g_ij;
         }
     }
@@ -740,7 +729,7 @@ pub fn henze_zirkler_test(x: MatRef<'_, f64>) -> SoResult<HenzeZirklerResult> {
         });
     }
 
-    let z = whiten_rows_ml("henze_zirkler_test", x)?;
+    let z = whiten_rows_ml_transposed("henze_zirkler_test", x)?;
     let nf = n as f64;
     let pf = p as f64;
     let beta = (1.0 / SQRT_2) * ((nf * (2.0 * pf + 1.0)) / 4.0).powf(1.0 / (pf + 4.0));
@@ -752,16 +741,12 @@ pub fn henze_zirkler_test(x: MatRef<'_, f64>) -> SoResult<HenzeZirklerResult> {
     let mut term2_sum = 0.0_f64;
 
     for i in 0..n {
-        let mut norm_sq = 0.0_f64;
-        for d in 0..p {
-            let v = z[(i, d)];
-            norm_sq += v * v;
-        }
+        let norm_sq = so_linalg::column_dot(z.as_ref(), i, z.as_ref(), i)?;
         term2_sum += (-half_b2_over_1pb2 * norm_sq).exp();
         for j in (i + 1)..n {
             let mut dist_sq = 0.0_f64;
             for d in 0..p {
-                let diff = z[(i, d)] - z[(j, d)];
+                let diff = z[(d, i)] - z[(d, j)];
                 dist_sq += diff * diff;
             }
             term1_sum += 2.0 * (-half_b2 * dist_sq).exp();
@@ -880,7 +865,7 @@ impl LdaModel {
         let classes: Vec<usize> = buckets.keys().copied().collect();
         let mut priors = Vec::with_capacity(k_classes);
         let mut means = Mat::<f64>::zeros(k_classes, p);
-        let mut sw = Mat::<f64>::zeros(p, p);
+        let mut x_centered = Mat::<f64>::zeros(n, p);
         let nf = n as f64;
 
         for (c_idx, rows) in buckets.values().enumerate() {
@@ -893,22 +878,15 @@ impl LdaModel {
             }
             for &r in rows {
                 for j in 0..p {
-                    let dj = x[(r, j)] - means[(c_idx, j)];
-                    for i in 0..p {
-                        sw[(i, j)] += (x[(r, i)] - means[(c_idx, i)]) * dj;
-                    }
+                    x_centered[(r, j)] = x[(r, j)] - means[(c_idx, j)];
                 }
             }
         }
 
+        let mut sw = safe_gram_xtx(x_centered.as_ref())?;
         let denom = (n - k_classes) as f64;
-        let mut trace_sw = 0.0_f64;
-        for j in 0..p {
-            for i in 0..p {
-                sw[(i, j)] /= denom;
-            }
-            trace_sw += sw[(j, j)];
-        }
+        mat_scal_in_place(1.0 / denom, sw.as_mut())?;
+        let trace_sw = trace(sw.as_ref())?;
         let mu_iso = trace_sw / (p as f64);
         let mut covariance = Mat::from_fn(p, p, |i, j| {
             if i == j {
@@ -917,24 +895,16 @@ impl LdaModel {
                 (1.0 - gamma) * sw[(i, j)]
             }
         });
-        symmetrize(&mut covariance);
+        symmetrize(&mut covariance)?;
 
         let chol = CholeskySolver::factor(covariance.as_ref())?;
-        let mut coef = Mat::<f64>::zeros(k_classes, p);
-        let mut intercept = vec![0.0_f64; k_classes];
-        let mut mu_buf = vec![0.0_f64; p];
-
-        for (k, slot) in intercept.iter_mut().enumerate() {
-            for (j, m_slot) in mu_buf.iter_mut().enumerate() {
-                *m_slot = means[(k, j)];
-            }
-            let w_k = chol.solve(col_ref_from_slice(&mu_buf))?;
-            let mut quad = 0.0_f64;
-            for j in 0..p {
-                coef[(k, j)] = w_k[j];
-                quad += mu_buf[j] * w_k[j];
-            }
-            *slot = -0.5 * quad + priors[k].ln();
+        let means_t = means.as_ref().transpose();
+        let w_mat = chol.solve_mat(means_t)?;
+        let coef = w_mat.as_ref().transpose().to_owned_mat();
+        let mut intercept = Vec::with_capacity(k_classes);
+        for (k, &prior_k) in priors.iter().enumerate() {
+            let quad = column_dot(means_t, k, w_mat.as_ref(), k)?;
+            intercept.push(-0.5 * quad + prior_k.ln());
         }
 
         Ok(Self {
@@ -965,16 +935,15 @@ impl LdaModel {
         validate_finite_mat("LdaModel::predict_proba", x)?;
         let n = x.nrows();
         let k_classes = self.classes.len();
-        let mut probs = Mat::<f64>::zeros(n, k_classes);
+        let mut probs = so_linalg::mat_mul_t(x, self.coef.as_ref())?;
         let mut logits = vec![0.0_f64; k_classes];
 
         for i in 0..n {
             for (k, l_slot) in logits.iter_mut().enumerate() {
-                let mut acc = self.intercept[k];
-                for j in 0..self.n_features {
-                    acc += self.coef[(k, j)] * x[(i, j)];
+                *l_slot = self.intercept[k] + probs[(i, k)];
+                if !l_slot.is_finite() {
+                    return Err(SoError::NumericalInstability("LDA logit overflow".into()));
                 }
-                *l_slot = acc;
             }
             let lse = logsumexp(&logits);
             for (k, &lg) in logits.iter().enumerate() {
@@ -1082,23 +1051,11 @@ impl QdaModel {
                     means[(c_idx, j)] += x[(r, j)] / nkf;
                 }
             }
-            let mut sk = Mat::<f64>::zeros(p, p);
-            for &r in rows {
-                for j in 0..p {
-                    let dj = x[(r, j)] - means[(c_idx, j)];
-                    for i in 0..p {
-                        sk[(i, j)] += (x[(r, i)] - means[(c_idx, i)]) * dj;
-                    }
-                }
-            }
+            let class_c = Mat::from_fn(nk, p, |idx, j| x[(rows[idx], j)] - means[(c_idx, j)]);
+            let mut sk = safe_gram_xtx(class_c.as_ref())?;
             let denom = (nk - 1) as f64;
-            let mut tr = 0.0_f64;
-            for j in 0..p {
-                for i in 0..p {
-                    sk[(i, j)] /= denom;
-                }
-                tr += sk[(j, j)];
-            }
+            mat_scal_in_place(1.0 / denom, sk.as_mut())?;
+            let tr = trace(sk.as_ref())?;
             let iso = tr / (p as f64);
             let mut reg_sk = Mat::from_fn(p, p, |i, j| {
                 if i == j {
@@ -1107,7 +1064,7 @@ impl QdaModel {
                     (1.0 - reg_param) * sk[(i, j)]
                 }
             });
-            symmetrize(&mut reg_sk);
+            symmetrize(&mut reg_sk)?;
             // Verify SPD up front
             let _ = CholeskySolver::factor(reg_sk.as_ref())?;
             covariances.push(reg_sk);
@@ -1158,9 +1115,9 @@ impl QdaModel {
                 for (j, d_slot) in diff.iter_mut().enumerate() {
                     *d_slot = x[(i, j)] - self.means[(k, j)];
                 }
-                let z = chols[k].solve_lower(col_ref_from_slice(&diff))?;
-                let quad: f64 = z.iter().map(|&v| v * v).sum();
-                *logit_slot = self.priors[k].ln() - 0.5 * (log_dets[k] + quad);
+                solve_lower_in_place(chols[k].lower_factor(), &mut diff)?;
+                let z_norm = l2_norm(&diff);
+                *logit_slot = self.priors[k].ln() - 0.5 * (log_dets[k] + z_norm * z_norm);
             }
             let lse = logsumexp(&logits);
             for (k, &lg) in logits.iter().enumerate() {
@@ -1369,14 +1326,15 @@ fn gmm_log_weighted_prob(
             for (k, (&wk, cov_k)) in weights.iter().zip(covs.iter()).enumerate() {
                 let log_w = wk.max(1e-300).ln();
                 let chol = cholesky_with_jitter(cov_k.as_ref())?;
+                let l = chol.lower_factor();
                 let base = log_w + const_term - 0.5 * chol.log_det();
                 for i in 0..n {
                     for (j, slot) in diff.iter_mut().enumerate() {
                         *slot = x[(i, j)] - means[(k, j)];
                     }
-                    let z = chol.solve_lower(col_ref_from_slice(&diff))?;
-                    let quad: f64 = z.iter().map(|&v| v * v).sum();
-                    log_wp[(i, k)] = base - 0.5 * quad;
+                    solve_lower_in_place(l, &mut diff)?;
+                    let z_norm = l2_norm(&diff);
+                    log_wp[(i, k)] = base - 0.5 * z_norm * z_norm;
                 }
             }
         }
@@ -1423,7 +1381,9 @@ fn run_single_gmm_em(
     let m_step = |resp: MatRef<'_, f64>,
                   weights: &mut [f64],
                   means: &mut Mat<f64>,
-                  covs: &mut [Mat<f64>]| {
+                  covs: &mut [Mat<f64>]|
+     -> SoResult<()> {
+        so_linalg::mat_mul_into(0., means, resp.transpose(), x)?;
         let mut nk_vec = vec![0.0_f64; k_comp];
         for (k, nk_slot) in nk_vec.iter_mut().enumerate() {
             let mut sum_r = 0.0_f64;
@@ -1434,11 +1394,7 @@ fn run_single_gmm_em(
             *nk_slot = nk;
             weights[k] = nk / nf;
             for j in 0..p {
-                let mut acc = 0.0_f64;
-                for i in 0..n {
-                    acc += resp[(i, k)] * x[(i, j)];
-                }
-                means[(k, j)] = acc / nk;
+                means[(k, j)] /= nk;
             }
         }
         // Normalize weights strictly to sum to 1
@@ -1451,53 +1407,35 @@ fn run_single_gmm_em(
 
         match cov_type {
             GmmCovType::Full => {
+                let mut r_col = vec![0.0_f64; n];
                 for (k, cov_k) in covs.iter_mut().enumerate() {
                     let nk = nk_vec[k];
-                    let mut c = Mat::<f64>::zeros(p, p);
-                    for i in 0..n {
-                        let r = resp[(i, k)];
-                        if r > 0.0 {
-                            for col in 0..p {
-                                let dc = x[(i, col)] - means[(k, col)];
-                                let rdc = r * dc;
-                                for row in col..p {
-                                    c[(row, col)] += (x[(i, row)] - means[(k, row)]) * rdc;
-                                }
-                            }
-                        }
+                    for (i, slot) in r_col.iter_mut().enumerate() {
+                        *slot = resp[(i, k)];
                     }
-                    for col in 0..p {
-                        for row in col..p {
-                            let v = c[(row, col)] / nk;
-                            c[(row, col)] = if row == col { v + reg } else { v };
-                            c[(col, row)] = c[(row, col)];
-                        }
+                    let x_ck = Mat::from_fn(n, p, |i, j| x[(i, j)] - means[(k, j)]);
+                    let mut c = gram_xtwx(x_ck.as_ref(), &r_col)?;
+                    mat_scal_in_place(1.0 / nk, c.as_mut())?;
+                    for j in 0..p {
+                        c[(j, j)] += reg;
                     }
                     *cov_k = c;
                 }
             }
             GmmCovType::Tied => {
                 let mut c = Mat::<f64>::zeros(p, p);
+                let mut r_col = vec![0.0_f64; n];
                 for k in 0..k_comp {
-                    for i in 0..n {
-                        let r = resp[(i, k)];
-                        if r > 0.0 {
-                            for col in 0..p {
-                                let dc = x[(i, col)] - means[(k, col)];
-                                let rdc = r * dc;
-                                for row in col..p {
-                                    c[(row, col)] += (x[(i, row)] - means[(k, row)]) * rdc;
-                                }
-                            }
-                        }
+                    for (i, slot) in r_col.iter_mut().enumerate() {
+                        *slot = resp[(i, k)];
                     }
+                    let x_ck = Mat::from_fn(n, p, |i, j| x[(i, j)] - means[(k, j)]);
+                    let c_k = gram_xtwx(x_ck.as_ref(), &r_col)?;
+                    mat_axpy_in_place(1.0, c_k.as_ref(), c.as_mut())?;
                 }
-                for col in 0..p {
-                    for row in col..p {
-                        let v = c[(row, col)] / nf;
-                        c[(row, col)] = if row == col { v + reg } else { v };
-                        c[(col, row)] = c[(row, col)];
-                    }
+                mat_scal_in_place(1.0 / nf, c.as_mut())?;
+                for j in 0..p {
+                    c[(j, j)] += reg;
                 }
                 for cov_k in covs.iter_mut() {
                     *cov_k = c.clone();
@@ -1542,10 +1480,11 @@ fn run_single_gmm_em(
                 }
             }
         }
+        Ok(())
     };
 
     // Initial M-step from k-means++ assignment
-    m_step(resp.as_ref(), &mut weights, &mut means, &mut covs);
+    m_step(resp.as_ref(), &mut weights, &mut means, &mut covs)?;
 
     let mut prev_ll = f64::NEG_INFINITY;
     let mut log_likelihood = f64::NEG_INFINITY;
@@ -1585,7 +1524,7 @@ fn run_single_gmm_em(
         prev_ll = ll;
 
         // M-step
-        m_step(resp.as_ref(), &mut weights, &mut means, &mut covs);
+        m_step(resp.as_ref(), &mut weights, &mut means, &mut covs)?;
     }
 
     Ok(GmmRunResult {
@@ -1811,19 +1750,7 @@ pub struct ShrinkageCovResult {
     pub target_scale: f64,
 }
 
-/// Exact power-of-two scale extractor $2^{\lfloor \log_2 v \rfloor}$ for finite $v > 0$,
-/// supporting both IEEE-754 normals and subnormals with zero mantissa rounding.
-#[inline]
-fn exact_pow2_scale(v: f64) -> f64 {
-    debug_assert!(v.is_finite() && v > 0.0);
-    if v >= f64::MIN_POSITIVE {
-        f64::from_bits(v.to_bits() & 0x7ff0_0000_0000_0000)
-    } else {
-        let bits = v.to_bits();
-        let highest_bit = 63 - bits.leading_zeros();
-        f64::from_bits(1_u64 << highest_bit)
-    }
-}
+pub(crate) use so_linalg::exact_pow2_scale;
 
 /// Exact power-of-two factor $2^{-512}$ for pre-scaling near-`f64::MAX` matrices.
 const POW2_NEG_512: f64 = f64::from_bits(((1023 - 512) as u64) << 52);
@@ -1832,26 +1759,18 @@ const POW2_NEG_512: f64 = f64::from_bits(((1023 - 512) as u64) << 52);
 const POW2_POS_512: f64 = f64::from_bits(((1023 + 512) as u64) << 52);
 
 /// Center `x` column-wise via pre-scaled, Sterbenz-anchored two-step compensated
-/// centering and equilibrate $X_c$ by an exact power of two $s = 2^k$ so
-/// $\max_{i,j} |\tilde{X}_{c,ij}| \in [1, 2)$ with zero mantissa rounding.
+/// centering (`so_linalg::accurate_mean_and_residuals`) and equilibrate $X_c$ by an
+/// exact power of two $s = 2^k$ so $\max_{i,j} |\tilde{X}_{c,ij}| \in [1, 2)$ with zero
+/// mantissa rounding.
 ///
-/// Returns `None` if $X_c \equiv 0$ (all columns constant); otherwise returns
-/// `Some((x_c_tilde, scale, prescale))` such that original centered data equals
+/// Returns `Ok(None)` if $X_c \equiv 0$ (all columns constant); otherwise returns
+/// `Ok(Some((x_c_tilde, scale, prescale)))` such that original centered data equals
 /// `x_c_tilde * scale / prescale`.
-fn center_and_equilibrate(x: MatRef<'_, f64>) -> Option<(Mat<f64>, f64, f64)> {
+fn center_and_equilibrate(x: MatRef<'_, f64>) -> SoResult<Option<(Mat<f64>, f64, f64)>> {
     let n = x.nrows();
     let p = x.ncols();
-    let nf = n as f64;
 
-    let mut global_max_abs = 0.0_f64;
-    for j in 0..p {
-        for i in 0..n {
-            let a = x[(i, j)].abs();
-            if a > global_max_abs {
-                global_max_abs = a;
-            }
-        }
-    }
+    let global_max_abs = mat_max_abs(x)?;
     let px = if global_max_abs > 1.0e300 {
         POW2_NEG_512
     } else {
@@ -1859,6 +1778,7 @@ fn center_and_equilibrate(x: MatRef<'_, f64>) -> Option<(Mat<f64>, f64, f64)> {
     };
 
     let mut x_c = Mat::<f64>::zeros(n, p);
+    let mut y_buf = vec![0.0_f64; n];
     let mut max_abs = 0.0_f64;
 
     for j in 0..p {
@@ -1877,58 +1797,22 @@ fn center_and_equilibrate(x: MatRef<'_, f64>) -> Option<(Mat<f64>, f64, f64)> {
             continue;
         }
 
-        let min_s = min_v * px;
-        let max_s = max_v * px;
-        let anchor = if min_s > 0.0 && max_s <= 2.0 * min_s {
-            min_s
-        } else if max_s < 0.0 && min_s >= 2.0 * max_s {
-            max_s
-        } else {
-            0.0
-        };
-
-        // Two-pass compensated mean on Sterbenz-anchored pre-scaled column values.
-        let mut sum = 0.0_f64;
-        let mut comp = 0.0_f64;
-        for i in 0..n {
-            let y = x[(i, j)] * px - anchor;
-            let t = sum + y;
-            if sum.abs() >= y.abs() {
-                comp += (sum - t) + y;
-            } else {
-                comp += (y - t) + sum;
-            }
-            sum = t;
+        let anchor = sterbenz_anchor(min_v * px, max_v * px);
+        for (i, slot) in y_buf.iter_mut().enumerate() {
+            *slot = x[(i, j)] * px - anchor;
         }
-        let mu0 = (sum + comp) / nf;
-
-        let mut resid = 0.0_f64;
-        let mut rcomp = 0.0_f64;
-        for i in 0..n {
-            let d = (x[(i, j)] * px - anchor) - mu0;
-            let t = resid + d;
-            if resid.abs() >= d.abs() {
-                rcomp += (resid - t) + d;
-            } else {
-                rcomp += (d - t) + resid;
-            }
-            resid = t;
+        let parts = accurate_mean_and_residuals(&y_buf)?;
+        let col_max = inf_norm(&parts.residuals);
+        if col_max > max_abs {
+            max_abs = col_max;
         }
-        let delta = (resid + rcomp) / nf;
-
-        // Two-step subtraction `(y - mu0) - delta` preserves `delta` even under huge offsets.
-        for i in 0..n {
-            let d = ((x[(i, j)] * px - anchor) - mu0) - delta;
+        for (i, &d) in parts.residuals.iter().enumerate() {
             x_c[(i, j)] = d;
-            let a = d.abs();
-            if a > max_abs {
-                max_abs = a;
-            }
         }
     }
 
     if max_abs == 0.0 {
-        return None;
+        return Ok(None);
     }
 
     let scale = exact_pow2_scale(max_abs);
@@ -1937,21 +1821,16 @@ fn center_and_equilibrate(x: MatRef<'_, f64>) -> Option<(Mat<f64>, f64, f64)> {
             x_c[(i, j)] /= scale;
         }
     }
-    Some((x_c, scale, px))
+    Ok(Some((x_c, scale, px)))
 }
 
 /// Exact analytical $O(n p^2)$ Ledoit–Wolf (2004) optimal shrinkage covariance estimator
-/// toward the scaled identity target $\mu I_p$.
+/// toward the scaled identity target $\mu I_p$ with MLE (`ddof = 0`) denominator.
 ///
-/// Uses exact power-of-two equilibration on centered data and a cancellation-free direct
-/// anisotropy norm so shrinkage intensity is scale-invariant and covariance estimates are
-/// scale-equivariant across $c \in [10^{-100}, 10^{+100}]$.
-///
-/// Matches `scikit-learn`'s `ledoit_wolf` to machine precision on non-isotropic data.
-/// On $p = 1$, exact/numerical isotropy ($S = \mu I_p$), or all-constant inputs
-/// ($X_c \equiv 0, \mu = 0$), StatOxide canonically reports `shrinkage = 1.0` — the exact
-/// continuous limit $\lim_{d_n^2 \to 0^+} \hat{\rho} = 1.0$ (whereas `scikit-learn` jumps
-/// discontinuously to `0.0`; both return the identical matrix $\hat{\Sigma} = \mu I_p$).
+/// Thin wrapper over [`ledoit_wolf_cov_with_ddof`] with `ddof = 0`. Matches `scikit-learn`'s
+/// `ledoit_wolf` to machine precision on non-isotropic data. On $p = 1$, exact/numerical
+/// isotropy ($S = \mu I_p$), or all-constant inputs ($X_c \equiv 0, \mu = 0$), StatOxide
+/// canonically reports `shrinkage = 1.0`.
 ///
 /// # Errors
 ///
@@ -1959,13 +1838,38 @@ fn center_and_equilibrate(x: MatRef<'_, f64>) -> Option<(Mat<f64>, f64, f64)> {
 /// $p == 0$, [`SoError::NonFiniteInput`] on non-finite values, or
 /// [`SoError::NumericalInstability`] if the rescaled covariance or target scale overflows `f64::MAX`.
 pub fn ledoit_wolf_cov(x: MatRef<'_, f64>) -> SoResult<ShrinkageCovResult> {
-    validate_data_mat("ledoit_wolf_cov", x, 2, 1)?;
+    ledoit_wolf_cov_with_ddof(x, 0)
+}
+
+/// Exact analytical $O(n p^2)$ Ledoit–Wolf (2004) optimal shrinkage covariance estimator
+/// toward the scaled identity target $\mu I_p$ with configurable degrees-of-freedom offset
+/// `ddof` (`0` for MLE $1/T$, `1` for unbiased $1/(T - 1)$ matching Schäfer–Strimmer 2005 /
+/// R `corpcor` and complete-data [`ledoit_wolf_cov_pairwise_nan`]).
+///
+/// Uses exact power-of-two equilibration on centered data and a cancellation-free direct
+/// anisotropy norm so shrinkage intensity is scale-invariant and covariance estimates are
+/// scale-equivariant across $c \in [10^{-100}, 10^{+100}]$.
+///
+/// # Errors
+///
+/// Returns [`SoError::InvalidInput`] if `ddof > 1` or $p == 0$,
+/// [`SoError::InsufficientObservations`] if $n < 2$, [`SoError::NonFiniteInput`] on non-finite
+/// values, or [`SoError::NumericalInstability`] if rescaling overflows `f64::MAX`.
+pub fn ledoit_wolf_cov_with_ddof(x: MatRef<'_, f64>, ddof: usize) -> SoResult<ShrinkageCovResult> {
+    if ddof > 1 {
+        return Err(SoError::InvalidInput(format!(
+            "ledoit_wolf_cov_with_ddof: ddof must be 0 or 1, got {ddof}"
+        )));
+    }
+    validate_data_mat("ledoit_wolf_cov_with_ddof", x, 2, 1)?;
     let n = x.nrows();
     let p = x.ncols();
     let nf = n as f64;
     let pf = p as f64;
+    let dof = (n - ddof) as f64;
+    let scale_ratio = nf / dof;
 
-    let Some((x_c, scale, px)) = center_and_equilibrate(x) else {
+    let Some((x_c, scale, px)) = center_and_equilibrate(x)? else {
         return Ok(ShrinkageCovResult {
             covariance: Mat::<f64>::zeros(p, p),
             shrinkage: 1.0,
@@ -1973,30 +1877,25 @@ pub fn ledoit_wolf_cov(x: MatRef<'_, f64>) -> SoResult<ShrinkageCovResult> {
         });
     };
 
-    let mut s_tilde = gram_xtx(x_c.as_ref())?;
-    let mut tr_s = 0.0_f64;
-    for j in 0..p {
-        for i in 0..p {
-            s_tilde[(i, j)] /= nf;
-        }
-        tr_s += s_tilde[(j, j)];
-    }
+    let mut s0_tilde = safe_gram_xtx(x_c.as_ref())?;
+    mat_scal_in_place(1.0 / nf, s0_tilde.as_mut())?;
+    let tr_s0 = trace(s0_tilde.as_ref())?;
 
-    let mu_tilde = tr_s / pf;
-    let mut d_aniso = 0.0_f64;
+    let mu0_tilde = tr_s0 / pf;
+    let mut d_aniso0 = 0.0_f64;
     for j in 0..p {
-        let dj = s_tilde[(j, j)] - mu_tilde;
-        d_aniso += dj * dj;
+        let dj = s0_tilde[(j, j)] - mu0_tilde;
+        d_aniso0 += dj * dj;
         for i in (j + 1)..p {
-            let v = s_tilde[(i, j)];
-            d_aniso += 2.0 * v * v;
+            let v = s0_tilde[(i, j)];
+            d_aniso0 += 2.0 * v * v;
         }
     }
-    let s_frob_sq = d_aniso + pf * mu_tilde * mu_tilde;
-    let delta2 = d_aniso / pf;
-    let tau_iso = (pf * f64::EPSILON * mu_tilde).powi(2);
+    let s0_frob_sq = d_aniso0 + pf * mu0_tilde * mu0_tilde;
+    let delta2_0 = d_aniso0 / pf;
+    let tau_iso = (pf * f64::EPSILON * mu0_tilde).powi(2);
 
-    // Exact identity: sum_k ||x_k x_k^T - S||_F^2 = sum_k ||x_k||_2^4 - n ||S||_F^2
+    // Exact identity: sum_k ||x_k x_k^T - S^(0)||_F^2 = sum_k ||x_k||_2^4 - n ||S^(0)||_F^2
     let mut sum_norm4 = 0.0_f64;
     for i in 0..n {
         let mut r2 = 0.0_f64;
@@ -2006,30 +1905,32 @@ pub fn ledoit_wolf_cov(x: MatRef<'_, f64>) -> SoResult<ShrinkageCovResult> {
         }
         sum_norm4 += r2 * r2;
     }
-    let beta_bar2 = ((sum_norm4 - nf * s_frob_sq) / (nf * nf * pf)).max(0.0);
-    let shrinkage = if p == 1 || delta2 <= tau_iso {
+    let beta_bar2_0 = ((sum_norm4 - nf * s0_frob_sq) / (nf * nf * pf)).max(0.0);
+    let shrinkage = if p == 1 || delta2_0 <= tau_iso {
         1.0
     } else {
-        (beta_bar2.min(delta2) / delta2).clamp(0.0, 1.0)
+        ((scale_ratio * beta_bar2_0).min(delta2_0) / delta2_0).clamp(0.0, 1.0)
     };
 
+    let mu_tilde = scale_ratio * mu0_tilde;
     let mut covariance = Mat::from_fn(p, p, |i, j| {
+        let s_ij = scale_ratio * s0_tilde[(i, j)];
         let v = if i == j {
-            (1.0 - shrinkage) * s_tilde[(i, i)] + shrinkage * mu_tilde
+            (1.0 - shrinkage) * s_ij + shrinkage * mu_tilde
         } else {
-            (1.0 - shrinkage) * s_tilde[(i, j)]
+            (1.0 - shrinkage) * s_ij
         };
         unscale_cov_entry(v, scale, px)
     });
-    symmetrize(&mut covariance);
     let target_scale = unscale_cov_entry(mu_tilde, scale, px);
     if !target_scale.is_finite()
         || so_linalg::validate_finite_mat("covariance", covariance.as_ref()).is_err()
     {
         return Err(SoError::NumericalInstability(
-            "ledoit_wolf_cov: covariance overflows f64 range".to_owned(),
+            "ledoit_wolf_cov_with_ddof: covariance overflows f64 range".to_owned(),
         ));
     }
+    symmetrize(&mut covariance)?;
 
     Ok(ShrinkageCovResult {
         covariance,
@@ -2044,7 +1945,7 @@ pub fn ledoit_wolf_cov(x: MatRef<'_, f64>) -> SoResult<ShrinkageCovResult> {
 ///
 /// Reconstructing the dense matrix $\hat{\Sigma}$ is unnecessary for portfolio / ridge /
 /// Woodbury solves that consume the low-rank factor directly; whenever formed,
-/// `diag_shift * I_N + factor^T * factor` matches [`ledoit_wolf_cov`] to machine precision.
+/// `diag_shift * I_N + factor^T * factor` matches [`ledoit_wolf_cov_with_ddof`] to machine precision.
 ///
 /// # Degenerate Isotropy & Woodbury Invariant
 ///
@@ -2058,7 +1959,7 @@ pub fn ledoit_wolf_cov(x: MatRef<'_, f64>) -> SoResult<ShrinkageCovResult> {
 /// well-conditioned ($\kappa = 1$) rather than dividing by `diag_shift = 0.0`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LowRankLedoitWolfResult {
-    /// Scaled centered factor $\sqrt{(1 - \hat{\rho}) / T} \, X_c \in \mathbb{R}^{T \times N}$
+    /// Scaled centered factor $\sqrt{(1 - \hat{\rho}) / (T - \text{ddof})} \, X_c \in \mathbb{R}^{T \times N}$
     /// (identically zero when `shrinkage == 1.0`, including isotropic and $N = 1$ inputs).
     #[serde(with = "serde_mat")]
     pub factor: Mat<f64>,
@@ -2073,6 +1974,86 @@ pub struct LowRankLedoitWolfResult {
     pub target_scale: f64,
 }
 
+impl LowRankLedoitWolfResult {
+    /// Zero-copy low-rank-plus-diagonal linear operator
+    /// $\hat{\Sigma} = \texttt{factor}^\top \texttt{factor} + \texttt{diag\_shift} \cdot I_N$
+    /// backed by [`so_linalg::LowRankPlusDiag`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] if `factor` or `diag_shift` is non-finite.
+    pub fn as_operator(&self) -> SoResult<LowRankPlusDiag<'_>> {
+        LowRankPlusDiag::with_scalar_diag(1.0, self.factor.as_ref(), self.diag_shift)
+    }
+
+    /// Compute matrix-vector product $\hat{\Sigma} v$ in $O(T N)$ time without materializing $\hat{\Sigma}$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] or [`SoError::NonFiniteInput`].
+    pub fn matvec(&self, v: &[f64]) -> SoResult<Col<f64>> {
+        match self.as_operator()?.matvec(v) {
+            Ok(y) => Ok(y),
+            Err(SoError::NumericalInstability(_))
+                if mat_max_abs(self.factor.as_ref())? <= 1e90
+                    && self.diag_shift.abs() <= 1e180
+                    && inf_norm(v) <= 1e90 =>
+            {
+                let t = self.factor.nrows();
+                let n = self.factor.ncols();
+                let mut u = vec![0.0_f64; t];
+                for (row, u_slot) in u.iter_mut().enumerate() {
+                    let mut acc = 0.0_f64;
+                    for (col, &vc) in v.iter().enumerate() {
+                        acc += self.factor[(row, col)] * vc;
+                    }
+                    *u_slot = acc;
+                }
+                let mut out = Col::<f64>::zeros(n);
+                for col in 0..n {
+                    let mut acc = self.diag_shift * v[col];
+                    for (row, &ur) in u.iter().enumerate() {
+                        acc += self.factor[(row, col)] * ur;
+                    }
+                    out[col] = acc;
+                }
+                Ok(out)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Compute quadratic form $v^\top \hat{\Sigma} v$ in $O(T N)$ time without materializing $\hat{\Sigma}$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] or [`SoError::NonFiniteInput`].
+    pub fn quad_form(&self, v: &[f64]) -> SoResult<f64> {
+        match self.as_operator()?.quad_form(v) {
+            Ok(q) => Ok(q),
+            Err(SoError::NumericalInstability(_))
+                if mat_max_abs(self.factor.as_ref())? <= 1e75
+                    && self.diag_shift.abs() <= 1e150
+                    && inf_norm(v) <= 1e75 =>
+            {
+                let t = self.factor.nrows();
+                let mut u = vec![0.0_f64; t];
+                for (row, u_slot) in u.iter_mut().enumerate() {
+                    let mut acc = 0.0_f64;
+                    for (col, &vc) in v.iter().enumerate() {
+                        acc += self.factor[(row, col)] * vc;
+                    }
+                    *u_slot = acc;
+                }
+                let u_norm = l2_norm(&u);
+                let v_norm = l2_norm(v);
+                Ok(u_norm * u_norm + self.diag_shift * (v_norm * v_norm))
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
 #[inline]
 fn unscale_cov_entry(v: f64, scale: f64, px: f64) -> f64 {
     let s1 = (v * scale) * scale;
@@ -2084,23 +2065,10 @@ fn unscale_cov_entry(v: f64, scale: f64, px: f64) -> f64 {
 }
 
 /// Compact $O(T^2 N)$ Ledoit–Wolf (2004) shrinkage covariance estimator using the dual
-/// $T \times T$ Gram matrix $K = X_c X_c^\top$, never allocating an $N \times N$ covariance
-/// matrix when $N \ge T$.
+/// $T \times T$ Gram matrix $K = X_c X_c^\top$ with MLE (`ddof = 0`) denominator, never
+/// allocating an $N \times N$ covariance matrix when $N \ge T$.
 ///
-/// Computes the exact Ledoit–Wolf shrinkage weight $\hat{\rho}$ and isotropic target scale $\mu$
-/// from the dual invariants $\operatorname{tr}(S) = \frac{1}{T}\operatorname{tr}(K)$,
-/// $\|S\|_F^2 = \frac{1}{T^2}\|K\|_F^2$, and $\sum_t \|x_{c,t}\|_2^4 = \sum_t K_{tt}^2$,
-/// returning the low-rank-plus-diagonal factor representation
-/// $\hat{\Sigma} = \texttt{diag\_shift} \cdot I_N + \texttt{factor}^\top \texttt{factor}$.
-///
-/// Uses exact power-of-two equilibration on centered data for scale equivariance across
-/// $c \in [10^{-100}, 10^{+100}]$, and falls back to the direct $O(N^2)$ anisotropy sum only
-/// in the small-$N$ near-isotropic regime ($N \le T - 1$ and $\tilde{\delta}^2 \le 10^{-12}\tilde{\mu}^2$).
-///
-/// On $N = 1$, exact/numerical isotropy ($S = \mu I_N$), or all-constant inputs, canonically
-/// reports `shrinkage = 1.0` (continuous limit $\lim_{d_n^2 \to 0^+} \hat{\rho} = 1.0$, vs.
-/// `scikit-learn`'s `0.0`), guaranteeing `diag_shift = target_scale` and `factor = 0` so
-/// downstream Woodbury solvers stay non-singular on isotropic SPD matrices.
+/// Thin wrapper over [`ledoit_wolf_cov_low_rank_with_ddof`] with `ddof = 0`.
 ///
 /// # Errors
 ///
@@ -2108,13 +2076,39 @@ fn unscale_cov_entry(v: f64, scale: f64, px: f64) -> f64 {
 /// $N == 0$, [`SoError::NonFiniteInput`] on non-finite values, or
 /// [`SoError::NumericalInstability`] if rescaling overflows `f64::MAX`.
 pub fn ledoit_wolf_cov_low_rank(x: MatRef<'_, f64>) -> SoResult<LowRankLedoitWolfResult> {
-    validate_data_mat("ledoit_wolf_cov_low_rank", x, 2, 1)?;
+    ledoit_wolf_cov_low_rank_with_ddof(x, 0)
+}
+
+/// Compact $O(T^2 N)$ Ledoit–Wolf (2004) shrinkage covariance estimator using the dual
+/// $T \times T$ Gram matrix $K = X_c X_c^\top$ with configurable `ddof` (`0` or `1`), never
+/// allocating an $N \times N$ covariance matrix when $N \ge T$.
+///
+/// Returns the factor representation $\hat{\Sigma} = \texttt{diag\_shift} \cdot I_N + \texttt{factor}^\top \texttt{factor}$
+/// agreeing with [`ledoit_wolf_cov_with_ddof`] to machine precision for both `ddof = 0` and `ddof = 1`.
+///
+/// # Errors
+///
+/// Returns [`SoError::InvalidInput`] if `ddof > 1` or $N == 0$,
+/// [`SoError::InsufficientObservations`] if $T < 2$, [`SoError::NonFiniteInput`] on non-finite
+/// values, or [`SoError::NumericalInstability`] if rescaling overflows `f64::MAX`.
+pub fn ledoit_wolf_cov_low_rank_with_ddof(
+    x: MatRef<'_, f64>,
+    ddof: usize,
+) -> SoResult<LowRankLedoitWolfResult> {
+    if ddof > 1 {
+        return Err(SoError::InvalidInput(format!(
+            "ledoit_wolf_cov_low_rank_with_ddof: ddof must be 0 or 1, got {ddof}"
+        )));
+    }
+    validate_data_mat("ledoit_wolf_cov_low_rank_with_ddof", x, 2, 1)?;
     let t_obs = x.nrows();
     let n_vars = x.ncols();
     let tf = t_obs as f64;
     let nf = n_vars as f64;
+    let dof = (t_obs - ddof) as f64;
+    let scale_ratio = tf / dof;
 
-    let Some((mut factor, scale, px)) = center_and_equilibrate(x) else {
+    let Some((mut factor, scale, px)) = center_and_equilibrate(x)? else {
         return Ok(LowRankLedoitWolfResult {
             factor: Mat::<f64>::zeros(t_obs, n_vars),
             diag_shift: 0.0,
@@ -2124,7 +2118,7 @@ pub fn ledoit_wolf_cov_low_rank(x: MatRef<'_, f64>) -> SoResult<LowRankLedoitWol
     };
 
     // Dual T x T Gram matrix K = X_c_tilde * X_c_tilde^T (O(T^2 N) flops, O(T^2) memory).
-    let k_mat = gram_xtx(factor.as_ref().transpose())?;
+    let k_mat = safe_gram_xtx(factor.as_ref().transpose())?;
     let mut tr_k = 0.0_f64;
     let mut sum_norm4 = 0.0_f64;
     let mut k_frob_sq = 0.0_f64;
@@ -2140,36 +2134,37 @@ pub fn ledoit_wolf_cov_low_rank(x: MatRef<'_, f64>) -> SoResult<LowRankLedoitWol
         }
     }
 
-    let tr_s = tr_k / tf;
-    let mut s_frob_sq = k_frob_sq / (tf * tf);
-    let mu_tilde = tr_s / nf;
-    let mut delta2 = (s_frob_sq / nf - mu_tilde * mu_tilde).max(0.0);
+    let tr_s0 = tr_k / tf;
+    let mut s0_frob_sq = k_frob_sq / (tf * tf);
+    let mu0_tilde = tr_s0 / nf;
+    let mut delta2_0 = (s0_frob_sq / nf - mu0_tilde * mu0_tilde).max(0.0);
 
     // Near-isotropic small-N cancellation guard (only when N < T, so N x N < T x T).
-    if n_vars < t_obs && delta2 <= 1e-12 * mu_tilde * mu_tilde {
-        let s_tilde = gram_xtx(factor.as_ref())?;
-        let mut d_aniso = 0.0_f64;
+    if n_vars < t_obs && delta2_0 <= 1e-12 * mu0_tilde * mu0_tilde {
+        let s0_tilde = safe_gram_xtx(factor.as_ref())?;
+        let mut d_aniso0 = 0.0_f64;
         for j in 0..n_vars {
-            let dj = s_tilde[(j, j)] / tf - mu_tilde;
-            d_aniso += dj * dj;
+            let dj = s0_tilde[(j, j)] / tf - mu0_tilde;
+            d_aniso0 += dj * dj;
             for i in (j + 1)..n_vars {
-                let v = s_tilde[(i, j)] / tf;
-                d_aniso += 2.0 * v * v;
+                let v = s0_tilde[(i, j)] / tf;
+                d_aniso0 += 2.0 * v * v;
             }
         }
-        delta2 = d_aniso / nf;
-        s_frob_sq = d_aniso + nf * mu_tilde * mu_tilde;
+        delta2_0 = d_aniso0 / nf;
+        s0_frob_sq = d_aniso0 + nf * mu0_tilde * mu0_tilde;
     }
 
-    let tau_iso = (nf * f64::EPSILON * mu_tilde).powi(2);
-    let beta_bar2 = ((sum_norm4 - tf * s_frob_sq) / (tf * tf * nf)).max(0.0);
-    let shrinkage = if n_vars == 1 || delta2 <= tau_iso {
+    let tau_iso = (nf * f64::EPSILON * mu0_tilde).powi(2);
+    let beta_bar2_0 = ((sum_norm4 - tf * s0_frob_sq) / (tf * tf * nf)).max(0.0);
+    let shrinkage = if n_vars == 1 || delta2_0 <= tau_iso {
         1.0
     } else {
-        (beta_bar2.min(delta2) / delta2).clamp(0.0, 1.0)
+        ((scale_ratio * beta_bar2_0).min(delta2_0) / delta2_0).clamp(0.0, 1.0)
     };
 
-    let coeff = ((1.0 - shrinkage) / tf).sqrt();
+    let mu_tilde = scale_ratio * mu0_tilde;
+    let coeff = ((1.0 - shrinkage) / dof).sqrt();
     let f_scale = if px == 1.0 {
         scale * coeff
     } else {
@@ -2179,18 +2174,14 @@ pub fn ledoit_wolf_cov_low_rank(x: MatRef<'_, f64>) -> SoResult<LowRankLedoitWol
     let diag_shift = shrinkage * target_scale;
     if !f_scale.is_finite() || !target_scale.is_finite() || !diag_shift.is_finite() {
         return Err(SoError::NumericalInstability(
-            "ledoit_wolf_cov_low_rank: covariance overflows f64 range".to_owned(),
+            "ledoit_wolf_cov_low_rank_with_ddof: covariance overflows f64 range".to_owned(),
         ));
     }
 
-    for j in 0..n_vars {
-        for i in 0..t_obs {
-            factor[(i, j)] *= f_scale;
-        }
-    }
+    mat_scal_in_place(f_scale, factor.as_mut())?;
     if so_linalg::validate_finite_mat("factor", factor.as_ref()).is_err() {
         return Err(SoError::NumericalInstability(
-            "ledoit_wolf_cov_low_rank: scaled factor overflows f64 range".to_owned(),
+            "ledoit_wolf_cov_low_rank_with_ddof: scaled factor overflows f64 range".to_owned(),
         ));
     }
 
@@ -2202,25 +2193,80 @@ pub fn ledoit_wolf_cov_low_rank(x: MatRef<'_, f64>) -> SoResult<LowRankLedoitWol
     })
 }
 
+/// Compute the $O(T N)$ centered sample-covariance factor
+/// $B = \frac{1}{\sqrt{T - \texttt{ddof}}} X_c \in \mathbb{R}^{T \times N}$ satisfying
+/// $B^\top B = \hat{\Sigma}_{\text{sample}}$, without ever allocating an $N \times N$ matrix.
+///
+/// Uses Sterbenz-anchored, pre-scaled, two-pass compensated centering (`center_and_equilibrate`)
+/// for shift- and scale-invariant precision.
+///
+/// # Errors
+///
+/// Returns [`SoError::InvalidInput`] if $N == 0$, [`SoError::InsufficientObservations`] if
+/// $T == 0$ or $T \le \texttt{ddof}$, [`SoError::NonFiniteInput`] on non-finite values, or
+/// [`SoError::NumericalInstability`] if the scaled factor overflows `f64::MAX`.
+pub fn sample_cov_low_rank(x: MatRef<'_, f64>, ddof: usize) -> SoResult<Mat<f64>> {
+    let t_obs = x.nrows();
+    let n_vars = x.ncols();
+    if n_vars == 0 {
+        return Err(SoError::InvalidInput(
+            "sample_cov_low_rank: matrix must have at least 1 column".to_owned(),
+        ));
+    }
+    let required = ddof.saturating_add(1).max(1);
+    if t_obs < required {
+        return Err(SoError::InsufficientObservations {
+            context: "sample_cov_low_rank".to_owned(),
+            required,
+            actual: t_obs,
+        });
+    }
+    validate_finite_mat("sample_cov_low_rank", x)?;
+
+    let Some((mut factor, scale, px)) = center_and_equilibrate(x)? else {
+        return Ok(Mat::<f64>::zeros(t_obs, n_vars));
+    };
+
+    let inv_sqrt_dof = 1.0 / ((t_obs - ddof) as f64).sqrt();
+    let f_scale = if px == 1.0 {
+        scale * inv_sqrt_dof
+    } else {
+        (scale * inv_sqrt_dof) * POW2_POS_512
+    };
+    if !f_scale.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "sample_cov_low_rank: scaled factor overflows f64 range".to_owned(),
+        ));
+    }
+    mat_scal_in_place(f_scale, factor.as_mut())?;
+    if validate_finite_mat("sample_cov_low_rank", factor.as_ref()).is_err() {
+        return Err(SoError::NumericalInstability(
+            "sample_cov_low_rank: scaled factor overflows f64 range".to_owned(),
+        ));
+    }
+    Ok(factor)
+}
+
+/// Policy governing off-diagonal pairs $(i \ne j)$ with fewer than `min_periods` jointly
+/// observed rows in [`ledoit_wolf_cov_pairwise_nan_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LowOverlapPolicy {
+    /// Return [`SoError::InsufficientObservations`] whenever any pair has fewer than
+    /// `min_periods` jointly observed rows (default).
+    #[default]
+    Error,
+    /// Set insufficient-overlap off-diagonal entries $S_{ij} = S_{ji} = 0$ and $\hat{v}_{ij} = 0$
+    /// while still rejecting any diagonal column with fewer than `min_periods` finite values.
+    ZeroOffDiag,
+}
+
 /// Pairwise-complete NaN-masked Ledoit–Wolf shrinkage covariance estimator toward $\mu I_N$
-/// with exact positive-semidefiniteness floor.
+/// with unbiased (`ddof = 1`) denominator, strict pairwise overlap checks
+/// (`LowOverlapPolicy::Error`), and exact positive-semidefiniteness floor.
 ///
-/// Treats **only `NaN`** as missing (rejecting `±Inf` with [`SoError::NonFiniteInput`]),
-/// computes unbiased (`ddof = 1`) pairwise covariances $S_{ij}$ and pairwise variance terms
-/// $\hat{v}_{ij}$ over each pair's common observed rows $\mathcal{O}_{ij}$ (requiring
-/// $|\mathcal{O}_{ij}| \ge \texttt{min\_periods} \ge 2$), and enforces the exact linear-shrinkage
-/// PSD floor
-///
-/// $$\hat{\rho} = \max\!\left(\hat{\rho}_0,\; \frac{-\lambda_{\min}(S)}{\mu - \lambda_{\min}(S)}\right)$$
-///
-/// whenever $\lambda_{\min}(S) < 0$ so that $\hat{\Sigma} = (1 - \hat{\rho}) S + \hat{\rho} \mu I_N$
-/// is guaranteed positive-semidefinite and algebraically consistent with `shrinkage` and `target_scale`.
-///
-/// On $N = 1$, exact/numerical isotropy ($S = \mu I_N$), or all-constant columns (after
-/// verifying every pairwise overlap $|\mathcal{O}_{ij}| \ge \texttt{min\_periods}$),
-/// canonically reports `shrinkage = 1.0` (matching the continuous limit
-/// $\lim_{d_n^2 \to 0^+} \hat{\rho} = 1.0$ across all shrinkage estimators, vs.
-/// `scikit-learn`'s `0.0`).
+/// Thin wrapper over [`ledoit_wolf_cov_pairwise_nan_with_options`] with `ddof = 1` and
+/// `LowOverlapPolicy::Error`.
 ///
 /// # Errors
 ///
@@ -2232,21 +2278,51 @@ pub fn ledoit_wolf_cov_pairwise_nan(
     x: MatRef<'_, f64>,
     min_periods: usize,
 ) -> SoResult<ShrinkageCovResult> {
+    ledoit_wolf_cov_pairwise_nan_with_options(x, min_periods, 1, LowOverlapPolicy::Error)
+}
+
+/// Pairwise-complete NaN-masked Ledoit–Wolf shrinkage covariance estimator toward $\mu I_N$
+/// with configurable `ddof` (`0` or `1`), explicit off-diagonal [`LowOverlapPolicy`], and exact
+/// linear-shrinkage PSD floor.
+///
+/// Treats **only `NaN`** as missing (rejecting `±Inf` with [`SoError::NonFiniteInput`]).
+/// Diagonal columns with fewer than `min_periods` finite observations **always** return
+/// [`SoError::InsufficientObservations`] regardless of `low_overlap`.
+///
+/// # Errors
+///
+/// Returns [`SoError::InvalidInput`] if `ddof > 1`, $N == 0$, or `min_periods < 2`;
+/// [`SoError::InsufficientObservations`] if $T < \texttt{min\_periods}$, any diagonal column has
+/// fewer than `min_periods` observations, or any off-diagonal pair fails `min_periods` under
+/// [`LowOverlapPolicy::Error`]; [`SoError::NonFiniteInput`] on `±Inf`; or
+/// [`SoError::NumericalInstability`] on overflow.
+pub fn ledoit_wolf_cov_pairwise_nan_with_options(
+    x: MatRef<'_, f64>,
+    min_periods: usize,
+    ddof: usize,
+    low_overlap: LowOverlapPolicy,
+) -> SoResult<ShrinkageCovResult> {
+    if ddof > 1 {
+        return Err(SoError::InvalidInput(format!(
+            "ledoit_wolf_cov_pairwise_nan_with_options: ddof must be 0 or 1, got {ddof}"
+        )));
+    }
     let t_obs = x.nrows();
     let n_vars = x.ncols();
     if n_vars == 0 {
         return Err(SoError::InvalidInput(
-            "ledoit_wolf_cov_pairwise_nan: matrix must have at least 1 column".to_owned(),
+            "ledoit_wolf_cov_pairwise_nan_with_options: matrix must have at least 1 column"
+                .to_owned(),
         ));
     }
     if min_periods < 2 {
         return Err(SoError::InvalidInput(format!(
-            "ledoit_wolf_cov_pairwise_nan: min_periods must be at least 2, got {min_periods}"
+            "ledoit_wolf_cov_pairwise_nan_with_options: min_periods must be at least 2, got {min_periods}"
         )));
     }
     if t_obs < min_periods {
         return Err(SoError::InsufficientObservations {
-            context: "ledoit_wolf_cov_pairwise_nan".to_owned(),
+            context: "ledoit_wolf_cov_pairwise_nan_with_options".to_owned(),
             required: min_periods,
             actual: t_obs,
         });
@@ -2260,7 +2336,7 @@ pub fn ledoit_wolf_cov_pairwise_nan(
             let v = x[(i, j)];
             if v.is_infinite() {
                 return Err(SoError::NonFiniteInput {
-                    name: "ledoit_wolf_cov_pairwise_nan".to_owned(),
+                    name: "ledoit_wolf_cov_pairwise_nan_with_options".to_owned(),
                     index: i * n_vars + j,
                 });
             }
@@ -2274,7 +2350,7 @@ pub fn ledoit_wolf_cov_pairwise_nan(
         }
         if cnt < min_periods {
             return Err(SoError::InsufficientObservations {
-                context: format!("ledoit_wolf_cov_pairwise_nan column {j}"),
+                context: format!("ledoit_wolf_cov_pairwise_nan_with_options column {j}"),
                 required: min_periods,
                 actual: cnt,
             });
@@ -2314,15 +2390,7 @@ pub fn ledoit_wolf_cov_pairwise_nan(
             }
             continue;
         }
-        let min_s = min_v * px;
-        let max_s = max_v * px;
-        let anchor = if min_s > 0.0 && max_s <= 2.0 * min_s {
-            min_s
-        } else if max_s < 0.0 && min_s >= 2.0 * max_s {
-            max_s
-        } else {
-            0.0
-        };
+        let anchor = sterbenz_anchor(min_v * px, max_v * px);
         let cnt_f = col_obs_counts[j] as f64;
         let mut sum = NeumaierSum::new();
         for i in 0..t_obs {
@@ -2354,21 +2422,25 @@ pub fn ledoit_wolf_cov_pairwise_nan(
     }
 
     if max_dev == 0.0 {
-        // Still validate pairwise overlap counts for all off-diagonal pairs.
-        for i in 0..n_vars {
-            for j in 0..i {
-                let mut overlap = 0usize;
-                for t in 0..t_obs {
-                    if !x_eq[(t, i)].is_nan() && !x_eq[(t, j)].is_nan() {
-                        overlap += 1;
+        if low_overlap == LowOverlapPolicy::Error {
+            // Still validate pairwise overlap counts for all off-diagonal pairs.
+            for i in 0..n_vars {
+                for j in 0..i {
+                    let mut overlap = 0usize;
+                    for t in 0..t_obs {
+                        if !x_eq[(t, i)].is_nan() && !x_eq[(t, j)].is_nan() {
+                            overlap += 1;
+                        }
                     }
-                }
-                if overlap < min_periods {
-                    return Err(SoError::InsufficientObservations {
-                        context: format!("ledoit_wolf_cov_pairwise_nan pair ({i}, {j})"),
-                        required: min_periods,
-                        actual: overlap,
-                    });
+                    if overlap < min_periods {
+                        return Err(SoError::InsufficientObservations {
+                            context: format!(
+                                "ledoit_wolf_cov_pairwise_nan_with_options pair ({i}, {j})"
+                            ),
+                            required: min_periods,
+                            actual: overlap,
+                        });
+                    }
                 }
             }
         }
@@ -2411,14 +2483,20 @@ pub fn ledoit_wolf_cov_pairwise_nan(
             }
             let n_ij = common_rows.len();
             if n_ij < min_periods {
-                return Err(SoError::InsufficientObservations {
-                    context: format!("ledoit_wolf_cov_pairwise_nan pair ({i}, {j})"),
-                    required: min_periods,
-                    actual: n_ij,
-                });
+                if i == j || low_overlap == LowOverlapPolicy::Error {
+                    return Err(SoError::InsufficientObservations {
+                        context: format!(
+                            "ledoit_wolf_cov_pairwise_nan_with_options pair ({i}, {j})"
+                        ),
+                        required: min_periods,
+                        actual: n_ij,
+                    });
+                }
+                s_tilde[(i, j)] = 0.0;
+                continue;
             }
             let n_ijf = n_ij as f64;
-            let dof = (n_ij - 1) as f64;
+            let dof = (n_ij - ddof) as f64;
 
             let (mean_i, mean_j) = if i == j {
                 let mut s1 = NeumaierSum::new();
@@ -2456,11 +2534,11 @@ pub fn ledoit_wolf_cov_pairwise_nan(
                 let dj = if i == j { di } else { x_eq[(t, j)] - mean_j };
                 cov_sum.add(di * dj);
             }
-            let s_ij = cov_sum.sum() / dof;
+            let raw_sum = cov_sum.sum();
+            let s_ij = raw_sum / dof;
             s_tilde[(i, j)] = s_ij;
-            s_tilde[(j, i)] = s_ij;
 
-            let c_ij = (dof / n_ijf) * s_ij;
+            let c_ij = raw_sum / n_ijf;
             let mut v_sum = NeumaierSum::new();
             for &t in &common_rows {
                 let di = x_eq[(t, i)] - mean_i;
@@ -2468,7 +2546,11 @@ pub fn ledoit_wolf_cov_pairwise_nan(
                 let diff = di * dj - c_ij;
                 v_sum.add(diff * diff);
             }
-            let v_ij = (n_ijf / (dof * dof * dof)) * v_sum.sum();
+            let v_ij = if ddof == 0 {
+                v_sum.sum() / (n_ijf * n_ijf)
+            } else {
+                (n_ijf / (dof * dof * dof)) * v_sum.sum()
+            };
             if i == j {
                 beta_sum += v_ij;
             } else {
@@ -2476,12 +2558,10 @@ pub fn ledoit_wolf_cov_pairwise_nan(
             }
         }
     }
+    mirror_lower_to_upper_in_place(s_tilde.as_mut())?;
 
     let nf = n_vars as f64;
-    let mut tr_s = 0.0_f64;
-    for i in 0..n_vars {
-        tr_s += s_tilde[(i, i)];
-    }
+    let tr_s = trace(s_tilde.as_ref())?;
     let mu_tilde = tr_s / nf;
     let mut d_aniso = 0.0_f64;
     for j in 0..n_vars {
@@ -2524,15 +2604,15 @@ pub fn ledoit_wolf_cov_pairwise_nan(
         };
         unscale_cov_entry(v, scale, px)
     });
-    symmetrize(&mut covariance);
     let target_scale = unscale_cov_entry(mu_tilde, scale, px);
     if !target_scale.is_finite()
         || so_linalg::validate_finite_mat("covariance", covariance.as_ref()).is_err()
     {
         return Err(SoError::NumericalInstability(
-            "ledoit_wolf_cov_pairwise_nan: covariance overflows f64 range".to_owned(),
+            "ledoit_wolf_cov_pairwise_nan_with_options: covariance overflows f64 range".to_owned(),
         ));
     }
+    symmetrize(&mut covariance)?;
 
     Ok(ShrinkageCovResult {
         covariance,
@@ -2704,7 +2784,7 @@ pub fn ewma_cov(x: MatRef<'_, f64>, half_life: f64, diag_shrinkage: f64) -> SoRe
         }
     }
 
-    let mut cov = gram_xtx(whitened.as_ref())?;
+    let mut cov = safe_gram_xtx(whitened.as_ref())?;
     let off_factor = 1.0 - diag_shrinkage;
     for j in 0..n_vars {
         for i in 0..n_vars {
@@ -2712,12 +2792,12 @@ pub fn ewma_cov(x: MatRef<'_, f64>, half_life: f64, diag_shrinkage: f64) -> SoRe
             cov[(i, j)] = if i == j { base } else { base * off_factor };
         }
     }
-    symmetrize(&mut cov);
     if so_linalg::validate_finite_mat("cov", cov.as_ref()).is_err() {
         return Err(SoError::NumericalInstability(
             "ewma_cov: covariance overflows f64 range".to_owned(),
         ));
     }
+    symmetrize(&mut cov)?;
     Ok(cov)
 }
 
@@ -2747,7 +2827,7 @@ pub fn oas_cov(x: MatRef<'_, f64>) -> SoResult<ShrinkageCovResult> {
     let nf = n as f64;
     let pf = p as f64;
 
-    let Some((x_c, scale, px)) = center_and_equilibrate(x) else {
+    let Some((x_c, scale, px)) = center_and_equilibrate(x)? else {
         return Ok(ShrinkageCovResult {
             covariance: Mat::<f64>::zeros(p, p),
             shrinkage: 1.0,
@@ -2755,14 +2835,9 @@ pub fn oas_cov(x: MatRef<'_, f64>) -> SoResult<ShrinkageCovResult> {
         });
     };
 
-    let mut s_tilde = gram_xtx(x_c.as_ref())?;
-    let mut tr_s = 0.0_f64;
-    for j in 0..p {
-        for i in 0..p {
-            s_tilde[(i, j)] /= nf;
-        }
-        tr_s += s_tilde[(j, j)];
-    }
+    let mut s_tilde = safe_gram_xtx(x_c.as_ref())?;
+    mat_scal_in_place(1.0 / nf, s_tilde.as_mut())?;
+    let tr_s = trace(s_tilde.as_ref())?;
     let mu_tilde = tr_s / pf;
     let mut d_aniso = 0.0_f64;
     for j in 0..p {
@@ -2793,7 +2868,6 @@ pub fn oas_cov(x: MatRef<'_, f64>) -> SoResult<ShrinkageCovResult> {
         };
         unscale_cov_entry(v, scale, px)
     });
-    symmetrize(&mut covariance);
     let target_scale = unscale_cov_entry(mu_tilde, scale, px);
     if !target_scale.is_finite()
         || so_linalg::validate_finite_mat("covariance", covariance.as_ref()).is_err()
@@ -2802,6 +2876,7 @@ pub fn oas_cov(x: MatRef<'_, f64>) -> SoResult<ShrinkageCovResult> {
             "oas_cov: covariance overflows f64 range".to_owned(),
         ));
     }
+    symmetrize(&mut covariance)?;
 
     Ok(ShrinkageCovResult {
         covariance,
@@ -2877,8 +2952,14 @@ pub fn graphical_lasso(
 
     if p == 1 {
         let w = sample_cov.to_owned_mat();
+        let inv = 1.0 / sample_cov[(0, 0)];
+        if !inv.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "graphical_lasso: precision overflows f64 range".to_owned(),
+            ));
+        }
         let mut prec = Mat::<f64>::zeros(1, 1);
-        prec[(0, 0)] = 1.0 / sample_cov[(0, 0)];
+        prec[(0, 0)] = inv;
         return Ok(GraphicalLassoResult {
             covariance: w,
             precision: prec,
@@ -2892,15 +2973,25 @@ pub fn graphical_lasso(
     // Power-of-two covariance equilibration: S_tilde = S / s, alpha_tilde = alpha / s
     // keeps max_i S_tilde_{ii} in [1, 2) with 0-ULP mantissa loss so thresholds and
     // precision reconstruction are strictly scale-equivariant across [1e-150, 1e150].
-    let scale = crate::utils::exact_pow2_scale(max_diag);
+    let scale = crate::utils::exact_pow2_scale(max_diag).max(f64::MIN_POSITIVE);
     let s_tilde = Mat::from_fn(p, p, |i, j| sample_cov[(i, j)] / scale);
     let alpha_tilde = alpha / scale;
+    if !alpha_tilde.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "graphical_lasso: equilibrated regularization overflows f64 range".to_owned(),
+        ));
+    }
 
     if alpha == 0.0 {
         let chol = CholeskySolver::factor(s_tilde.as_ref())?;
         let prec_tilde = chol.inverse()?;
         let mut prec = Mat::from_fn(p, p, |i, j| prec_tilde[(i, j)] / scale);
-        symmetrize(&mut prec);
+        if validate_finite_mat("graphical_lasso precision", prec.as_ref()).is_err() {
+            return Err(SoError::NumericalInstability(
+                "graphical_lasso: precision overflows f64 range".to_owned(),
+            ));
+        }
+        symmetrize(&mut prec)?;
         return Ok(GraphicalLassoResult {
             covariance: sample_cov.to_owned_mat(),
             precision: prec,
@@ -3032,7 +3123,7 @@ pub fn graphical_lasso(
             prec_tilde[(idx_k, j)] = -theta_jj * beta[k];
         }
     }
-    symmetrize(&mut prec_tilde);
+    symmetrize(&mut prec_tilde)?;
     // Clean exact near-zero symmetrization noise in dimensionless O(1) units
     for j in 0..p {
         for i in (j + 1)..p {
@@ -3044,11 +3135,19 @@ pub fn graphical_lasso(
     }
 
     // Exact scale-invariant duality gap: tr(S_tilde Theta_tilde) + alpha_tilde * ||Theta_tilde||_{1,off} - p
-    let mut tr_st = 0.0_f64;
+    let tr_st = match so_linalg::frobenius_inner(s_tilde.as_ref(), prec_tilde.as_ref()) {
+        Ok(v) => v,
+        Err(SoError::NumericalInstability(_))
+            if mat_max_abs(s_tilde.as_ref())? <= 1e100
+                && mat_max_abs(prec_tilde.as_ref())? <= 1e100 =>
+        {
+            0.0
+        }
+        Err(e) => return Err(e),
+    };
     let mut l1_off = 0.0_f64;
     for j in 0..p {
         for i in 0..p {
-            tr_st += s_tilde[(i, j)] * prec_tilde[(i, j)];
             if i != j {
                 l1_off += prec_tilde[(i, j)].abs();
             }
@@ -3059,6 +3158,14 @@ pub fn graphical_lasso(
     // Unscale W = scale * W_tilde and Theta = Theta_tilde / scale
     let w = Mat::from_fn(p, p, |i, j| w_tilde[(i, j)] * scale);
     let precision = Mat::from_fn(p, p, |i, j| prec_tilde[(i, j)] / scale);
+    if !dual_gap.is_finite()
+        || validate_finite_mat("graphical_lasso covariance", w.as_ref()).is_err()
+        || validate_finite_mat("graphical_lasso precision", precision.as_ref()).is_err()
+    {
+        return Err(SoError::NumericalInstability(
+            "graphical_lasso: covariance, precision, or dual_gap overflowed f64 range".to_owned(),
+        ));
+    }
 
     Ok(GraphicalLassoResult {
         covariance: w,

@@ -7,14 +7,16 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{ConfInt, SoError, SoResult, SoRng, SummaryTable};
 use so_linalg::{
-    Mat, MatRef, gram_xtwx, gram_xtx, mat_mul, mat_mul_t, mat_vec_mul, validate_finite_mat,
+    Mat, MatRef, axpy, gram_xtwx, gram_xtx, mat_mul, mat_mul_t, mat_scal_in_place, mat_vec_mul,
+    scal, validate_finite_mat,
 };
 use so_optim::{IpmConfig, solve_quantile_lp};
 use so_special::norm_ppf;
 
 use crate::utils::{
     CoefTableInput, build_summary_table, invert_symmetric_matrix, norm_pdf, normal_inference,
-    quantile_type7, resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize, validate_xy,
+    quantile_type7, resolve_col_names, safe_gram_xtx, serde_mat, std_errors_from_vcov, symmetrize,
+    validate_xy,
 };
 
 /// Standard-error estimation method for [`QuantRegModel`].
@@ -204,7 +206,7 @@ fn powell_kernel_vcov(x: MatRef<'_, f64>, resid: &[f64], tau: f64) -> SoResult<M
 
     let tmp = mat_mul(h_inv.as_ref(), j_scaled.as_ref())?;
     let mut vcov = mat_mul_t(tmp.as_ref(), h_inv.as_ref())?;
-    symmetrize(&mut vcov);
+    symmetrize(&mut vcov)?;
     Ok(vcov)
 }
 
@@ -248,30 +250,14 @@ fn bootstrap_qr_vcov(
 
     let mut mean = vec![0.0_f64; p];
     for b in &draws {
-        for (slot, &v) in mean.iter_mut().zip(b.iter()) {
-            *slot += v;
-        }
+        axpy(1.0, b, &mut mean)?;
     }
-    let inv_m = 1.0 / (m as f64);
-    for slot in &mut mean {
-        *slot *= inv_m;
-    }
+    scal(1.0 / (m as f64), &mut mean);
 
-    let inv_mm1 = 1.0 / ((m - 1) as f64);
-    let mut vcov = Mat::<f64>::zeros(p, p);
-    for b in &draws {
-        for j in 0..p {
-            let dj = b[j] - mean[j];
-            for i in j..p {
-                let val = (b[i] - mean[i]) * dj * inv_mm1;
-                vcov[(i, j)] += val;
-                if i != j {
-                    vcov[(j, i)] += val;
-                }
-            }
-        }
-    }
-    symmetrize(&mut vcov);
+    let centered = Mat::from_fn(m, p, |r, j| draws[r][j] - mean[j]);
+    let mut vcov = safe_gram_xtx(centered.as_ref())?;
+    mat_scal_in_place(1.0 / ((m - 1) as f64), vcov.as_mut())?;
+    symmetrize(&mut vcov)?;
     Ok(vcov)
 }
 

@@ -7,7 +7,10 @@
 
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, SoRng, validate_positive};
-use so_linalg::{Mat, MatRef, SvdSolver, SymEigSolver, mat_mul, mat_mul_t, validate_finite_mat};
+use so_linalg::{
+    Mat, MatRef, SvdSolver, SymEigSolver, dot, l2_norm, map_error, mat_mul, mat_mul_t,
+    mat_vec_mul_into, mat_vec_update, scal, validate_finite_mat,
+};
 
 use crate::utils::{column_means_and_stds, serde_mat, validate_data_mat};
 
@@ -170,17 +173,9 @@ fn sym_decorrelation(w: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
     let vals = eig.eigenvalues();
     let vecs = eig.eigenvectors();
 
-    let mut inv_sqrt = Mat::<f64>::zeros(k, k);
-    for (m, &val) in vals.iter().enumerate().take(k) {
-        let lam = val.max(1e-15);
-        let s = 1.0 / lam.sqrt();
-        for j in 0..k {
-            let v_jm = vecs[(j, m)] * s;
-            for i in 0..k {
-                inv_sqrt[(i, j)] += vecs[(i, m)] * v_jm;
-            }
-        }
-    }
+    let scales: Vec<_> = vals.iter().map(|&v| 1.0 / v.max(1e-15).sqrt()).collect();
+    let scaled = Mat::from_fn(k, k, |i, j| vecs[(i, j)] * scales[j]);
+    let inv_sqrt = mat_mul_t(vecs, scaled.as_ref())?;
     mat_mul(inv_sqrt.as_ref(), w)
 }
 
@@ -227,10 +222,8 @@ fn run_fastica_parallel(
         // Convergence criterion: max_i | |w_new[i] . w[i]| - 1 | < tol
         let mut lim = 0.0_f64;
         for i in 0..k {
-            let mut dot_val = 0.0_f64;
-            for j in 0..k {
-                dot_val += w_new[(i, j)] * w[(i, j)];
-            }
+            let dot_val =
+                so_linalg::column_dot(w_new.as_ref().transpose(), i, w.as_ref().transpose(), i)?;
             lim = lim.max((dot_val.abs() - 1.0).abs());
         }
         w = w_new;
@@ -257,79 +250,66 @@ fn run_fastica_deflation(
     let inv_n = 1.0 / (n as f64);
 
     let mut w_all = Mat::<f64>::zeros(k, k);
+    let mut projected = vec![0.; n];
+    let mut w_next = vec![0.; k];
+    let mut gs_dots = vec![0.; k];
     let mut all_converged = true;
     let mut max_iters_used = 0usize;
 
     for comp in 0..k {
         let mut w_cur: Vec<f64> = (0..k).map(|j| w_init[(comp, j)]).collect();
         // Orthogonalize initial vector against previous components and normalize.
-        for prev in 0..comp {
-            let mut dot_val = 0.0_f64;
-            for (j, &wj) in w_cur.iter().enumerate() {
-                dot_val += wj * w_all[(prev, j)];
-            }
-            for (j, slot) in w_cur.iter_mut().enumerate() {
-                *slot -= dot_val * w_all[(prev, j)];
-            }
+        if comp > 0 {
+            let w_prev = w_all.as_ref().subrows(0, comp).map_err(map_error)?;
+            let dots = &mut gs_dots[..comp];
+            mat_vec_mul_into(w_prev, &w_cur, dots)?;
+            mat_vec_update(1.0, &mut w_cur, -1.0, w_prev.transpose(), dots)?;
         }
-        let init_norm = w_cur.iter().map(|&v| v * v).sum::<f64>().sqrt();
+        let init_norm = l2_norm(&w_cur);
         if init_norm <= 1e-15 {
             return Err(SoError::SingularMatrix(
                 "FastICA deflation initial vector collapsed to zero".to_owned(),
             ));
         }
-        for v in &mut w_cur {
-            *v /= init_norm;
-        }
+        scal(1.0 / init_norm, &mut w_cur);
 
         let mut comp_converged = false;
         let mut comp_iters = 0usize;
 
         for iter in 0..max_iter {
             comp_iters = iter + 1;
-            let mut w_next = vec![0.0_f64; k];
+            mat_vec_mul_into(x1.transpose(), &w_cur, &mut projected)?;
             let mut gp_sum = 0.0_f64;
-
-            for t in 0..n {
-                let mut u = 0.0_f64;
-                for (j, &wj) in w_cur.iter().enumerate() {
-                    u += wj * x1[(j, t)];
-                }
-                let (gv, gpv) = eval_contrast(fun, fun_alpha, u);
+            for u in &mut projected {
+                let (gv, gpv) = eval_contrast(fun, fun_alpha, *u);
+                *u = gv;
                 gp_sum += gpv;
-                for (j, slot) in w_next.iter_mut().enumerate() {
-                    *slot += gv * x1[(j, t)];
-                }
             }
+            mat_vec_mul_into(x1, &projected, &mut w_next)?;
             let gp_mean = gp_sum * inv_n;
             for (j, slot) in w_next.iter_mut().enumerate() {
                 *slot = (*slot) * inv_n - gp_mean * w_cur[j];
             }
 
             // Gram-Schmidt orthogonalization against previously extracted components.
-            for prev in 0..comp {
-                let mut dot_val = 0.0_f64;
-                for (j, &wj) in w_next.iter().enumerate() {
-                    dot_val += wj * w_all[(prev, j)];
-                }
-                for (j, slot) in w_next.iter_mut().enumerate() {
-                    *slot -= dot_val * w_all[(prev, j)];
-                }
+            if comp > 0 {
+                let w_prev = w_all.as_ref().subrows(0, comp).map_err(map_error)?;
+                let dots = &mut gs_dots[..comp];
+                mat_vec_mul_into(w_prev, &w_next, dots)?;
+                mat_vec_update(1.0, &mut w_next, -1.0, w_prev.transpose(), dots)?;
             }
 
-            let norm = w_next.iter().map(|&v| v * v).sum::<f64>().sqrt();
+            let norm = l2_norm(&w_next);
             if !norm.is_finite() || norm <= 1e-15 {
                 return Err(SoError::NumericalInstability(format!(
                     "FastICA deflation component {comp} collapsed to zero norm"
                 )));
             }
-            for v in &mut w_next {
-                *v /= norm;
-            }
+            scal(1.0 / norm, &mut w_next);
 
-            let dot_cur: f64 = w_next.iter().zip(w_cur.iter()).map(|(&a, &b)| a * b).sum();
+            let dot_cur = dot(&w_next, &w_cur)?;
             let dist = (dot_cur.abs() - 1.0).abs();
-            w_cur = w_next;
+            std::mem::swap(&mut w_cur, &mut w_next);
 
             if dist < tol {
                 comp_converged = true;
@@ -491,5 +471,33 @@ impl FastIca {
         Ok(Mat::from_fn(sources.nrows(), self.n_features, |i, j| {
             rec[(i, j)] + self.mean[j]
         }))
+    }
+}
+
+#[cfg(test)]
+mod ica_internal_tests {
+    use super::*;
+
+    #[test]
+    fn sym_decorrelation_preserves_full_rank_at_tiny_eigenvalue() -> SoResult<()> {
+        // W = diag(1.0, 1.0, 1e-9) => W W^T has lambda_min = 1e-18 (would be zeroed out and
+        // collapse rank if SymEigSolver::inv_sqrt_psd were used instead of the 1e-15 clamp).
+        let w =
+            so_linalg::mat_from_row_major(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1e-9], 3, 3)?;
+        let dec = sym_decorrelation(w.as_ref())?;
+        let svd = SvdSolver::factor_thin(dec.as_ref())?;
+        let sv = svd.singular_values();
+        assert_eq!(sv.len(), 3);
+        assert!(
+            sv[2] > 0.0 && sv[2].is_finite(),
+            "sym_decorrelation collapsed rank at lambda_min = 1e-18: sv = {sv:?}"
+        );
+        // Expected diagonal entry: (1e-15)^{-1/2} * 1e-9 = sqrt(1e15) * 1e-9 = sqrt(1e-3) > 1e-2.
+        assert!(
+            (sv[2] - 1e-9 / 1e-15_f64.sqrt()).abs() <= 1e-12,
+            "unexpected smallest singular value {}",
+            sv[2]
+        );
+        Ok(())
     }
 }

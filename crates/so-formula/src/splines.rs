@@ -211,68 +211,9 @@ fn householder_nullspace_2(c0: &[f64], c1: &[f64]) -> SoResult<Vec<f64>> {
         )));
     }
 
-    let mut a0 = c0.to_vec();
-    let mut a1 = c1.to_vec();
-
-    // Householder reflection 0 eliminating a0[1..m]
-    let norm0 = a0.iter().map(|&v| v * v).sum::<f64>().sqrt();
-    if !norm0.is_finite() || norm0 <= 1e-14 {
-        return Err(SoError::SingularMatrix(
-            "natural cubic spline left boundary second-derivative constraint is degenerate"
-                .to_owned(),
-        ));
-    }
-    let sign0 = if a0[0] >= 0.0 { 1.0 } else { -1.0 };
-    a0[0] += sign0 * norm0;
-    let w0_norm = a0.iter().map(|&v| v * v).sum::<f64>().sqrt();
-    let w0: Vec<f64> = a0.iter().map(|&v| v / w0_norm).collect();
-
-    // Apply H0 to column a1
-    let dot01: f64 = w0.iter().zip(a1.iter()).map(|(&w, &a)| w * a).sum();
-    for (a, &w) in a1.iter_mut().zip(w0.iter()) {
-        *a -= 2.0 * dot01 * w;
-    }
-
-    // Householder reflection 1 eliminating a1[2..m]
-    let norm1 = a1[1..].iter().map(|&v| v * v).sum::<f64>().sqrt();
-    if !norm1.is_finite() || norm1 <= 1e-14 {
-        return Err(SoError::SingularMatrix(
-            "natural cubic spline boundary second-derivative constraints are linearly dependent"
-                .to_owned(),
-        ));
-    }
-    let sign1 = if a1[1] >= 0.0 { 1.0 } else { -1.0 };
-    let mut w1 = vec![0.0_f64; m];
-    w1[1] = a1[1] + sign1 * norm1;
-    w1[2..].copy_from_slice(&a1[2..]);
-    let w1_norm = w1[1..].iter().map(|&v| v * v).sum::<f64>().sqrt();
-    for val in &mut w1[1..] {
-        *val /= w1_norm;
-    }
-
-    // Q = H0 * H1; extract columns 2..m into row-major m x (m - 2)
-    let df = m - 2;
-    let mut q2 = vec![0.0_f64; m * df];
-    for col in 0..df {
-        let mut e = vec![0.0_f64; m];
-        e[col + 2] = 1.0;
-
-        // Apply H1
-        let d1: f64 = w1.iter().zip(e.iter()).map(|(&w, &v)| w * v).sum();
-        for (v, &w) in e.iter_mut().zip(w1.iter()) {
-            *v -= 2.0 * d1 * w;
-        }
-        // Apply H0
-        let d0: f64 = w0.iter().zip(e.iter()).map(|(&w, &v)| w * v).sum();
-        for (v, &w) in e.iter_mut().zip(w0.iter()) {
-            *v -= 2.0 * d0 * w;
-        }
-
-        for (row, &val) in e.iter().enumerate() {
-            q2[row * df + col] = val;
-        }
-    }
-
+    let constraints = so_linalg::Mat::from_fn(m, 2, |i, j| if j == 0 { c0[i] } else { c1[i] });
+    let q2 = so_linalg::ordered_q_columns(constraints.as_ref(), 2..m, Some(1e-14))?;
+    let q2 = so_linalg::mat_to_row_major(q2.as_ref());
     Ok(q2)
 }
 

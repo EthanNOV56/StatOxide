@@ -68,7 +68,8 @@ pub use nonparametric::{
 pub use penalized::{
     DebiasedLasso, DebiasedLassoConfig, DebiasedLassoFit, ElasticNetCvFit, ElasticNetModel,
     PenalizedLogitConfig, PenalizedLogitFit, PenalizedLogitModel, RidgeCvCriterion, RidgeCvFit,
-    RidgeFit, RidgeGramFit, RidgeModel, solve_ridge_gram,
+    RidgeFit, RidgeGramFit, RidgeModel, default_ridge_lambdas, solve_ridge_gram,
+    solve_ridge_gram_path,
 };
 pub use quantile::{QuantRegConfig, QuantRegFit, QuantRegModel, QuantRegSeMethod};
 pub use robust::{
@@ -78,7 +79,8 @@ pub use robust::{
 pub use stage::{DesignColumn, LogitStage, OlsStage};
 pub use vcov::{
     ClusterSpec, Cr2Result, VcovRequest, WildBootstrapConfig, WildBootstrapResult,
-    WildBootstrapWeight, compute_cr2_vcov, compute_sandwich_vcov, wild_cluster_bootstrap,
+    WildBootstrapWeight, compute_cr2_vcov, compute_linear_sandwich_vcov, compute_sandwich_vcov,
+    wild_cluster_bootstrap,
 };
 
 #[cfg(test)]

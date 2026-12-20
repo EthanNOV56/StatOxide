@@ -944,7 +944,16 @@ fn gbdt_arborsum_adapter_scale_shift_equivariance() {
             };
             let m_s = HistGbdtRegressor::fit(x.as_ref(), &y_s, None, &cfg_s).unwrap();
             let p_s = m_s.predict(x.as_ref()).unwrap();
-            assert_eq!(m_s.feature_importances(), base.feature_importances());
+            for (fi_a, fi_b) in base
+                .feature_importances()
+                .iter()
+                .zip(m_s.feature_importances().iter())
+            {
+                assert!(
+                    (fi_a - fi_b).abs() <= 1e-12,
+                    "{loss:?} scale {scale:e} feature importance mismatch: {fi_b} vs {fi_a}"
+                );
+            }
             for (i, (&a, &b)) in p_base.iter().zip(p_s.iter()).enumerate() {
                 let want = a * scale;
                 assert!(
@@ -958,12 +967,29 @@ fn gbdt_arborsum_adapter_scale_shift_equivariance() {
         let y_c: Vec<f64> = y.iter().map(|&v| v + shift).collect();
         let m_c = HistGbdtRegressor::fit(x.as_ref(), &y_c, None, &cfg).unwrap();
         let p_c = m_c.predict(x.as_ref()).unwrap();
-        assert_eq!(m_c.feature_importances(), base.feature_importances());
-        for (i, (&a, &b)) in p_base.iter().zip(p_c.iter()).enumerate() {
+        for (fi_a, fi_b) in base
+            .feature_importances()
+            .iter()
+            .zip(m_c.feature_importances().iter())
+        {
             assert!(
-                ((b - shift) - a).abs() <= 2.0_f64.powi(-8),
+                (fi_a - fi_b).abs() <= 1e-12,
+                "{loss:?} +1e13 feature importance mismatch: {fi_b} vs {fi_a}"
+            );
+        }
+        for (i, (&a, &b)) in p_base.iter().zip(p_c.iter()).enumerate() {
+            // `ulp(1e13) = 2^-9`: any `f64` prediction at magnitude `1e13` must round to the
+            // nearest multiple of `2^-9`, so exact IEEE-754 representation bounds `|(b - shift) - a|`
+            // by `0.5 * ulp(1e13) = 2^-10` (assert within `1 ULP = 2^-9`).
+            assert!(
+                ((b - shift) - a).abs() <= 2.0_f64.powi(-9),
                 "{loss:?} +1e13 pred[{i}]: {} vs {a}",
                 b - shift
+            );
+            assert!(
+                (b - (a + shift)).abs() <= 2.0_f64.powi(-9),
+                "{loss:?} +1e13 shifted pred[{i}]: {b} vs {}",
+                a + shift
             );
         }
     }
@@ -1170,7 +1196,7 @@ fn gbdt_arborsum_adapter_extreme_scale_weights_and_zero_weight_early_stopping() 
     let x15 = Mat::from_fn(15, 2, |i, j| if j == 0 { i as f64 } else { (i % 4) as f64 });
     let y15: Vec<f64> = (0..15).map(|i| (i as f64) * 0.8 + 1.0).collect();
     let mut w15 = vec![1.0_f64; 12];
-    w15.extend_from_slice(&[0.0, 0.0, 1e-46]);
+    w15.extend_from_slice(&[0.0, 0.0, 0.0]);
     for seed in 0..30_u64 {
         let es_cfg = GbdtConfig {
             n_estimators: 20,
@@ -1194,6 +1220,35 @@ fn gbdt_arborsum_adapter_extreme_scale_weights_and_zero_weight_early_stopping() 
             "inactive rows affected early-stopping fit on seed {seed}"
         );
     }
+
+    // Native f64 precision: tiny positive weights (e.g. 1e-46 alongside 1.0, or subnormal 5e-324)
+    // are active observations and MUST NOT be silently dropped as f32 underflow.
+    let cfg6_unreg = GbdtConfig {
+        min_child_weight: 0.0,
+        reg_lambda: 0.0,
+        ..cfg6.clone()
+    };
+    let w_mixed_tiny = [1.0, 1.0, 1.0, 1e-46, 1e-46, 1e-46];
+    let p_mixed_tiny =
+        HistGbdtRegressor::fit(x6.as_ref(), &y_unit, Some(&w_mixed_tiny), &cfg6_unreg)
+            .unwrap()
+            .predict(x6.as_ref())
+            .unwrap();
+    assert!(
+        p_mixed_tiny.iter().all(|v| v.is_finite())
+            && p_mixed_tiny[0] < 0.0
+            && p_mixed_tiny[3] > 0.0,
+        "1e-46 positive weights were dropped alongside 1.0: {p_mixed_tiny:?}"
+    );
+    let w_sub_all = [u; 6];
+    let p_sub_w = HistGbdtRegressor::fit(x6.as_ref(), &y_unit, Some(&w_sub_all), &cfg6_unreg)
+        .unwrap()
+        .predict(x6.as_ref())
+        .unwrap();
+    assert!(
+        p_sub_w.iter().all(|v| v.is_finite()) && p_sub_w[0] < 0.0 && p_sub_w[3] > 0.0,
+        "subnormal positive weights failed to split: {p_sub_w:?}"
+    );
 
     // Extreme observation weights (1e307 and subnormal 5e-324): median/weight equilibration parity.
     let x20 = Mat::from_fn(20, 2, |i, j| if j == 0 { i as f64 } else { (i % 5) as f64 });
@@ -1392,9 +1447,8 @@ fn weighted_tree_and_gbdt_match_replicated_observations() {
         assert!((a - b).abs() < 1e-11, "weighted tree mismatch: {a} vs {b}");
     }
 
-    // Weighted GBDT matches replicated observations when min_child_samples=1 and exact unique
-    // edges: identical tree structure, with leaf values agreeing to the per-sample `f32`
-    // gradient storage precision of the `arborsum` engine (`f32(w * g)` vs `w * f32(g)`).
+    // Weighted GBDT matches replicated observations to native `f64` precision (`<= 1e-11`)
+    // when min_child_samples=1 and exact unique edges.
     let gcfg = GbdtConfig {
         n_estimators: 12,
         max_depth: 3,
@@ -1409,10 +1463,9 @@ fn weighted_tree_and_gbdt_match_replicated_observations() {
     let g_r = HistGbdtRegressor::fit(x_rep.as_ref(), &y_rep, None, &gcfg).unwrap();
     let gpw = g_w.predict(x.as_ref()).unwrap();
     let gpr = g_r.predict(x.as_ref()).unwrap();
-    let f32_tol = 64.0 * f64::from(f32::EPSILON);
     for (a, b) in gpw.iter().zip(gpr.iter()) {
         assert!(
-            (a - b).abs() < f32_tol * a.abs().max(1.0),
+            (a - b).abs() <= 1e-11 * a.abs().max(1.0),
             "weighted GBDT mismatch: {a} vs {b}"
         );
     }
@@ -1420,7 +1473,7 @@ fn weighted_tree_and_gbdt_match_replicated_observations() {
     let fi_r = g_r.feature_importances();
     for (a, b) in fi_w.iter().zip(fi_r.iter()) {
         assert!(
-            (a - b).abs() < 1e-5,
+            (a - b).abs() <= 1e-11,
             "weighted GBDT importance mismatch: {a} vs {b}"
         );
     }
@@ -1481,5 +1534,673 @@ fn learner_spec_dispatches_all_builtin_factories_and_predict_class() {
             pred.predict_class(x.as_ref(), 1.5),
             Err(SoError::InvalidInput(_))
         ));
+    }
+}
+
+#[test]
+fn grf_i2_zero_leakage_invariance_regression_and_causal() {
+    let mut rng = SoRng::seed(202607);
+    let n = 160usize;
+    let p = 4usize;
+    let x = Mat::from_fn(n, p, |_, _| rng.uniform(-1.0, 1.0).unwrap());
+    let y_reg: Vec<f64> = (0..n)
+        .map(|i| 2.0 * x[(i, 0)] - 1.5 * x[(i, 1)] + 0.3 * rng.standard_normal())
+        .collect();
+    let w_tilde: Vec<f64> = (0..n)
+        .map(|_| if rng.next_f64() < 0.5 { 0.5 } else { -0.5 })
+        .collect();
+    let y_tilde: Vec<f64> = (0..n)
+        .map(|i| {
+            let tau = if x[(i, 0)] > 0.0 { 2.5 } else { -1.0 };
+            tau * w_tilde[i] + 0.25 * rng.standard_normal()
+        })
+        .collect();
+
+    for seed in [11_u64, 37, 91] {
+        let cfg = GrfConfig {
+            n_trees: 1,
+            sample_fraction: 1.0,
+            honesty: true,
+            honesty_fraction: 0.5,
+            min_node_size: 5,
+            max_depth: 8,
+            mtry: Some(p),
+            alpha_imbalance: 0.05,
+            num_groups: 1,
+            seed,
+        };
+        let crate::grf::GrfSampleSplits {
+            group_sizes: _,
+            struct_sets,
+            est_sets,
+        } = crate::grf::draw_grf_sample_splits(n, &cfg).unwrap();
+        let i1 = &struct_sets[0];
+        let i2 = &est_sets[0];
+        assert!(!i1.is_empty() && !i2.is_empty());
+        for &r in i2 {
+            assert!(!i1.contains(&r), "I1 and I2 must be disjoint");
+        }
+
+        // 1. GRF Regression: arbitrarily mutate Y_{I2}; split features, thresholds, and pruned
+        //    topology must remain bit-identical while predictions change.
+        let mut y_reg_mut = y_reg.clone();
+        for &r in i2 {
+            y_reg_mut[r as usize] += 1.0e5 * (((r % 3) as f64) - 1.0) + 777.0;
+        }
+        let reg_orig = GrfRegressionForest::fit(x.as_ref(), &y_reg, &cfg).unwrap();
+        let reg_mut = GrfRegressionForest::fit(x.as_ref(), &y_reg_mut, &cfg).unwrap();
+
+        let nodes_orig = reg_orig.debug_ensemble().trees()[0].nodes();
+        let nodes_mut = reg_mut.debug_ensemble().trees()[0].nodes();
+        assert_eq!(nodes_orig.len(), nodes_mut.len());
+        assert!(nodes_orig.len() > 1, "tree must have non-trivial splits");
+        for (a, b) in nodes_orig.iter().zip(nodes_mut.iter()) {
+            assert_eq!(a.is_leaf(), b.is_leaf());
+            assert_eq!(a.depth, b.depth);
+            if !a.is_leaf() {
+                assert_eq!(a.feature, b.feature);
+                assert_eq!(a.threshold().to_bits(), b.threshold().to_bits());
+                assert_eq!(a.left_child, b.left_child);
+                assert_eq!(a.right_child(), b.right_child());
+            }
+        }
+        assert_eq!(
+            reg_orig.variable_importances(),
+            reg_mut.variable_importances()
+        );
+        let p_orig = reg_orig.predict(x.as_ref()).unwrap();
+        let p_mut = reg_mut.predict(x.as_ref()).unwrap();
+        assert!(
+            p_orig
+                .iter()
+                .zip(p_mut.iter())
+                .any(|(&a, &b)| (a - b).abs() > 10.0),
+            "mutating Y_I2 must affect honest leaf estimates"
+        );
+
+        // 2. GRF Causal: arbitrarily mutate Y_{I2} and W_{I2}; split features, thresholds, and
+        //    pruned topology must remain bit-identical while CATE estimates change.
+        let mut y_tilde_mut = y_tilde.clone();
+        for &r in i2 {
+            y_tilde_mut[r as usize] += 5.0e4 * w_tilde[r as usize] + 123.0;
+        }
+        let cf_orig =
+            GrfCausalForest::fit_orthogonalized(x.as_ref(), &y_tilde, &w_tilde, &cfg).unwrap();
+        let cf_mut =
+            GrfCausalForest::fit_orthogonalized(x.as_ref(), &y_tilde_mut, &w_tilde, &cfg).unwrap();
+
+        let cn_orig = cf_orig.debug_ensemble().trees()[0].nodes();
+        let cn_mut = cf_mut.debug_ensemble().trees()[0].nodes();
+        assert_eq!(cn_orig.len(), cn_mut.len());
+        assert!(
+            cn_orig.len() > 1,
+            "causal tree must have non-trivial splits"
+        );
+        for (a, b) in cn_orig.iter().zip(cn_mut.iter()) {
+            assert_eq!(a.is_leaf(), b.is_leaf());
+            assert_eq!(a.depth, b.depth);
+            if !a.is_leaf() {
+                assert_eq!(a.feature, b.feature);
+                assert_eq!(a.threshold().to_bits(), b.threshold().to_bits());
+                assert_eq!(a.left_child, b.left_child);
+                assert_eq!(a.right_child(), b.right_child());
+            }
+        }
+        let cp_orig = cf_orig.predict(x.as_ref()).unwrap();
+        let cp_mut = cf_mut.predict(x.as_ref()).unwrap();
+        assert!(
+            cp_orig
+                .iter()
+                .zip(cp_mut.iter())
+                .any(|(&a, &b)| (a - b).abs() > 10.0),
+            "mutating Y_I2 must affect honest causal leaf estimates"
+        );
+    }
+}
+
+#[test]
+fn cart_and_rf_dyadic_scale_shift_extreme_weights_and_oob_nan() {
+    let mut rng = SoRng::seed(9911);
+    let n = 120usize;
+    let p = 3usize;
+    let x = Mat::from_fn(n, p, |_, _| rng.uniform(-2.0, 2.0).unwrap());
+    // Dyadic targets keep `y + 1e13` and `y * 2^k` exact.
+    let y: Vec<f64> = (0..n)
+        .map(|i| {
+            let v = 1.5 * x[(i, 0)] - x[(i, 1)] + 0.2 * rng.standard_normal();
+            (v * 256.0).round() / 256.0
+        })
+        .collect();
+    let w: Vec<f64> = (0..n).map(|i| 1.0 + ((i % 3) as f64)).collect();
+
+    let tcfg = TreeConfig {
+        max_depth: 5,
+        min_samples_split: 4,
+        min_samples_leaf: 2,
+        ..TreeConfig::default()
+    };
+    let rf_cfg = ForestConfig {
+        n_trees: 25,
+        max_depth: 6,
+        min_samples_leaf: 2,
+        seed: 77,
+        ..ForestConfig::default()
+    };
+
+    // 1. Dyadic power-of-two target & weight scaling -> 0 ULP bit-exact equivariance.
+    let t_base = DecisionTreeRegressor::fit(x.as_ref(), &y, Some(&w), &tcfg, 42).unwrap();
+    let tp_base = t_base.predict(x.as_ref()).unwrap();
+    let rf_base = RandomForestRegressor::fit(x.as_ref(), &y, Some(&w), &rf_cfg).unwrap();
+    let rfp_base = rf_base.predict(x.as_ref()).unwrap();
+
+    for exp in [-40_i32, 40_i32] {
+        let s = 2.0_f64.powi(exp);
+        let y_s: Vec<f64> = y.iter().map(|&v| v * s).collect();
+        let w_s: Vec<f64> = w.iter().map(|&v| v * s).collect();
+
+        let tp_s = DecisionTreeRegressor::fit(x.as_ref(), &y_s, Some(&w_s), &tcfg, 42)
+            .unwrap()
+            .predict(x.as_ref())
+            .unwrap();
+        for (&a, &b) in tp_base.iter().zip(tp_s.iter()) {
+            assert_eq!((a * s).to_bits(), b.to_bits(), "CART pow2 exp={exp}");
+        }
+
+        let rfp_s = RandomForestRegressor::fit(x.as_ref(), &y_s, Some(&w_s), &rf_cfg)
+            .unwrap()
+            .predict(x.as_ref())
+            .unwrap();
+        for (&a, &b) in rfp_base.iter().zip(rfp_s.iter()) {
+            assert_eq!((a * s).to_bits(), b.to_bits(), "RF pow2 exp={exp}");
+        }
+    }
+
+    // 2. +1e13 shift equivariance for CART & RF (`ulp(1e13) = 2^-9`).
+    let shift = 1e13_f64;
+    let y_shift: Vec<f64> = y.iter().map(|&v| v + shift).collect();
+    let tp_shift = DecisionTreeRegressor::fit(x.as_ref(), &y_shift, Some(&w), &tcfg, 42)
+        .unwrap()
+        .predict(x.as_ref())
+        .unwrap();
+    for (&a, &b) in tp_base.iter().zip(tp_shift.iter()) {
+        assert!(
+            ((b - shift) - a).abs() <= 2.0_f64.powi(-9),
+            "CART +1e13: {} vs {a}",
+            b - shift
+        );
+        assert!(
+            (b - (a + shift)).abs() <= 2.0_f64.powi(-9),
+            "CART +1e13 shifted: {b} vs {}",
+            a + shift
+        );
+    }
+    let rfp_shift = RandomForestRegressor::fit(x.as_ref(), &y_shift, Some(&w), &rf_cfg)
+        .unwrap()
+        .predict(x.as_ref())
+        .unwrap();
+    for (&a, &b) in rfp_base.iter().zip(rfp_shift.iter()) {
+        assert!(
+            ((b - shift) - a).abs() <= 2.0_f64.powi(-9),
+            "RF +1e13: {} vs {a}",
+            b - shift
+        );
+        assert!(
+            (b - (a + shift)).abs() <= 2.0_f64.powi(-9),
+            "RF +1e13 shifted: {b} vs {}",
+            a + shift
+        );
+    }
+
+    // 3. Extreme targets (±1.5e308 and subnormal 5e-324) and extreme weights (1e307 and 5e-324).
+    let x6 = Mat::from_fn(6, 2, |i, j| if j == 0 { (i / 3) as f64 } else { i as f64 });
+    let y_huge = [-1.5e308_f64, -1.5e308, -1.5e308, 1.5e308, 1.5e308, 1.5e308];
+    let u = f64::from_bits(1);
+    let y_sub = [0.0, 0.0, 0.0, u, u, u];
+    let tcfg6 = TreeConfig {
+        max_depth: 3,
+        min_samples_split: 2,
+        min_samples_leaf: 1,
+        ..TreeConfig::default()
+    };
+    let rf_cfg6 = ForestConfig {
+        n_trees: 15,
+        max_depth: 3,
+        min_samples_leaf: 1,
+        seed: 13,
+        ..ForestConfig::default()
+    };
+    for extreme_w in [1.0e307_f64, u] {
+        let w_ext = vec![extreme_w; 6];
+        let pt_huge = DecisionTreeRegressor::fit(x6.as_ref(), &y_huge, Some(&w_ext), &tcfg6, 5)
+            .unwrap()
+            .predict(x6.as_ref())
+            .unwrap();
+        assert!(pt_huge.iter().all(|v| v.is_finite()) && pt_huge[0] < 0.0 && pt_huge[3] > 0.0);
+
+        let pt_sub = DecisionTreeRegressor::fit(x6.as_ref(), &y_sub, Some(&w_ext), &tcfg6, 5)
+            .unwrap()
+            .predict(x6.as_ref())
+            .unwrap();
+        assert!(pt_sub.iter().all(|v| v.is_finite()) && pt_sub[0] < pt_sub[3]);
+
+        let prf_huge = RandomForestRegressor::fit(x6.as_ref(), &y_huge, Some(&w_ext), &rf_cfg6)
+            .unwrap()
+            .predict(x6.as_ref())
+            .unwrap();
+        assert!(prf_huge.iter().all(|v| v.is_finite()) && prf_huge[0] < 0.0 && prf_huge[3] > 0.0);
+
+        let prf_sub = RandomForestRegressor::fit(x6.as_ref(), &y_sub, Some(&w_ext), &rf_cfg6)
+            .unwrap()
+            .predict(x6.as_ref())
+            .unwrap();
+        assert!(prf_sub.iter().all(|v| v.is_finite()) && prf_sub[0] < prf_sub[3]);
+    }
+
+    // 4. `!bootstrap && sample_fraction == 1.0 && honesty` -> OOB predictions must all be NaN.
+    let full_honest_cfg = ForestConfig {
+        n_trees: 20,
+        max_depth: 5,
+        min_samples_leaf: 2,
+        sample_fraction: 1.0,
+        honesty: true,
+        honesty_fraction: 0.5,
+        seed: 29,
+        ..ForestConfig::default()
+    };
+    let rfr_honest = RandomForestRegressor::fit(x.as_ref(), &y, None, &full_honest_cfg).unwrap();
+    assert_eq!(rfr_honest.oob_predictions().len(), n);
+    assert!(rfr_honest.oob_predictions().iter().all(|v| v.is_nan()));
+
+    let y_cls: Vec<f64> = y.iter().map(|&v| if v > 0.0 { 1.0 } else { 0.0 }).collect();
+    let rfc_honest =
+        RandomForestClassifier::fit(x.as_ref(), &y_cls, None, &full_honest_cfg).unwrap();
+    assert_eq!(rfc_honest.oob_predictions().len(), n);
+    assert!(rfc_honest.oob_predictions().iter().all(|v| v.is_nan()));
+}
+
+#[test]
+fn serde_roundtrip_0_ulp_and_tampered_csr_membership_rejection() {
+    let mut rng = SoRng::seed(5512);
+    let n = 64usize;
+    let p = 3usize;
+    let x = Mat::from_fn(n, p, |_, _| rng.uniform(-1.0, 1.0).unwrap());
+    let y: Vec<f64> = (0..n)
+        .map(|i| 2.0 * x[(i, 0)] - x[(i, 1)] + 0.1 * rng.standard_normal())
+        .collect();
+    let y_cls: Vec<f64> = y.iter().map(|&v| if v > 0.0 { 1.0 } else { 0.0 }).collect();
+
+    // 1. 0-ULP serde roundtrip for CART, RF, GRF.
+    let dt = DecisionTreeRegressor::fit(x.as_ref(), &y, None, &TreeConfig::default(), 7).unwrap();
+    let dt_json = serde_json::to_string(&dt).unwrap();
+    let dt_back: DecisionTreeRegressor = serde_json::from_str(&dt_json).unwrap();
+    for (a, b) in dt
+        .predict(x.as_ref())
+        .unwrap()
+        .iter()
+        .zip(dt_back.predict(x.as_ref()).unwrap().iter())
+    {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+
+    let dtc = DecisionTreeClassifier::fit(
+        x.as_ref(),
+        &y_cls,
+        None,
+        &TreeConfig {
+            criterion: TreeCriterion::Entropy,
+            ..TreeConfig::default()
+        },
+        7,
+    )
+    .unwrap();
+    let dtc_back: DecisionTreeClassifier =
+        serde_json::from_str(&serde_json::to_string(&dtc).unwrap()).unwrap();
+    for (a, b) in dtc
+        .predict_proba(x.as_ref())
+        .unwrap()
+        .iter()
+        .zip(dtc_back.predict_proba(x.as_ref()).unwrap().iter())
+    {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+
+    let rf_cfg = ForestConfig {
+        n_trees: 16,
+        max_depth: 5,
+        min_samples_leaf: 2,
+        seed: 19,
+        ..ForestConfig::default()
+    };
+    let rf = RandomForestRegressor::fit(x.as_ref(), &y, None, &rf_cfg).unwrap();
+    let rf_json = serde_json::to_string(&rf).unwrap();
+    let rf_back: RandomForestRegressor = serde_json::from_str(&rf_json).unwrap();
+    for (a, b) in rf
+        .predict(x.as_ref())
+        .unwrap()
+        .iter()
+        .zip(rf_back.predict(x.as_ref()).unwrap().iter())
+    {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+    assert_eq!(
+        rf.forest_weights(x.as_ref()).unwrap(),
+        rf_back.forest_weights(x.as_ref()).unwrap()
+    );
+
+    let rfc = RandomForestClassifier::fit(x.as_ref(), &y_cls, None, &rf_cfg).unwrap();
+    let rfc_back: RandomForestClassifier =
+        serde_json::from_str(&serde_json::to_string(&rfc).unwrap()).unwrap();
+    for (a, b) in rfc
+        .predict_proba(x.as_ref())
+        .unwrap()
+        .iter()
+        .zip(rfc_back.predict_proba(x.as_ref()).unwrap().iter())
+    {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+
+    let grf_cfg = GrfConfig {
+        n_trees: 16,
+        min_node_size: 4,
+        num_groups: 4,
+        seed: 23,
+        ..GrfConfig::default()
+    };
+    let grf = GrfRegressionForest::fit(x.as_ref(), &y, &grf_cfg).unwrap();
+    let grf_json = serde_json::to_string(&grf).unwrap();
+    let grf_back: GrfRegressionForest = serde_json::from_str(&grf_json).unwrap();
+    for (a, b) in grf
+        .predict(x.as_ref())
+        .unwrap()
+        .iter()
+        .zip(grf_back.predict(x.as_ref()).unwrap().iter())
+    {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+
+    // 2. Corrupt `.arbor` CRC-32 rejected cleanly.
+    let mut bad_crc: serde_json::Value = serde_json::from_str(&rf_json).unwrap();
+    if let Some(arr) = bad_crc["ensemble"].as_array_mut() {
+        let last = arr.len() - 1;
+        let flipped = (arr[last].as_u64().unwrap() ^ 0xff) & 0xff;
+        arr[last] = serde_json::json!(flipped);
+    }
+    assert!(serde_json::from_value::<RandomForestRegressor>(bad_crc).is_err());
+
+    // 3. Tampered `CsrLeafMembership` invariants rejected cleanly (zero panics).
+    // (a) Out-of-bounds train_indices
+    let mut bad_oob: serde_json::Value = serde_json::from_str(&rf_json).unwrap();
+    bad_oob["leaf_membership"]["train_indices"][0] = serde_json::json!(n as u64);
+    assert!(serde_json::from_value::<RandomForestRegressor>(bad_oob).is_err());
+
+    // (b) Unsorted / duplicate train_indices inside a multi-entry leaf
+    let mut bad_unsorted: serde_json::Value = serde_json::from_str(&rf_json).unwrap();
+    let indptr = bad_unsorted["leaf_membership"]["leaf_indptr"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as usize)
+        .collect::<Vec<_>>();
+    let multi_leaf = indptr
+        .windows(2)
+        .position(|w| w[1] - w[0] >= 2)
+        .expect("at least one leaf with >= 2 members");
+    let s = indptr[multi_leaf];
+    let first_idx = bad_unsorted["leaf_membership"]["train_indices"][s].clone();
+    bad_unsorted["leaf_membership"]["train_indices"][s + 1] = first_idx;
+    assert!(serde_json::from_value::<RandomForestRegressor>(bad_unsorted).is_err());
+
+    // (c) leaf_weights not summing to 1.0
+    let mut bad_sum: serde_json::Value = serde_json::from_str(&rf_json).unwrap();
+    let orig_w = bad_sum["leaf_membership"]["leaf_weights"][0]
+        .as_f64()
+        .unwrap();
+    bad_sum["leaf_membership"]["leaf_weights"][0] = serde_json::json!(orig_w + 0.25);
+    assert!(serde_json::from_value::<RandomForestRegressor>(bad_sum).is_err());
+
+    // (d) Bad tree_leaf_offsets
+    let mut bad_off: serde_json::Value = serde_json::from_str(&rf_json).unwrap();
+    bad_off["leaf_membership"]["tree_leaf_offsets"][0] = serde_json::json!(1);
+    assert!(serde_json::from_value::<RandomForestRegressor>(bad_off).is_err());
+
+    // (e) GRF invariant 4: y_train length mismatch & group_sizes sum mismatch
+    let mut bad_grf_y: serde_json::Value = serde_json::from_str(&grf_json).unwrap();
+    bad_grf_y["y_train"].as_array_mut().unwrap().pop();
+    assert!(serde_json::from_value::<GrfRegressionForest>(bad_grf_y).is_err());
+
+    let mut bad_grf_groups: serde_json::Value = serde_json::from_str(&grf_json).unwrap();
+    bad_grf_groups["core"]["group_sizes"][0] = serde_json::json!(999);
+    assert!(serde_json::from_value::<GrfRegressionForest>(bad_grf_groups).is_err());
+}
+
+#[test]
+fn non_finite_inputs_rejected_across_all_tree_and_forest_learners() {
+    let n = 16usize;
+    let p = 2usize;
+    let x_ok = Mat::from_fn(n, p, |i, j| (i as f64) * 0.1 + (j as f64));
+    let y_ok: Vec<f64> = (0..n).map(|i| (i % 2) as f64).collect();
+    let w_ok = vec![1.0_f64; n];
+
+    for bad_val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut x_bad = x_ok.clone();
+        x_bad[(2, 1)] = bad_val;
+        let mut y_bad = y_ok.clone();
+        y_bad[3] = bad_val;
+        let mut w_bad = w_ok.clone();
+        w_bad[4] = bad_val;
+
+        assert!(matches!(
+            DecisionTreeRegressor::fit(x_bad.as_ref(), &y_ok, None, &TreeConfig::default(), 1),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+        assert!(matches!(
+            DecisionTreeRegressor::fit(x_ok.as_ref(), &y_bad, None, &TreeConfig::default(), 1),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+        assert!(matches!(
+            DecisionTreeRegressor::fit(
+                x_ok.as_ref(),
+                &y_ok,
+                Some(&w_bad),
+                &TreeConfig::default(),
+                1
+            ),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+        assert!(matches!(
+            RandomForestRegressor::fit(x_bad.as_ref(), &y_ok, None, &ForestConfig::default()),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+        assert!(matches!(
+            RandomForestClassifier::fit(x_bad.as_ref(), &y_ok, None, &ForestConfig::default()),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+        assert!(matches!(
+            GrfRegressionForest::fit(x_bad.as_ref(), &y_ok, &GrfConfig::default()),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+        assert!(matches!(
+            HistGbdtRegressor::fit(x_bad.as_ref(), &y_ok, None, &GbdtConfig::default()),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+    }
+}
+
+#[test]
+fn thread_count_1t_vs_nt_bit_exact_determinism_cart_rf_grf() {
+    let mut rng = SoRng::seed(6061);
+    let n = 120usize;
+    let p = 4usize;
+    let x = Mat::from_fn(n, p, |_, _| rng.uniform(-1.0, 1.0).unwrap());
+    let y: Vec<f64> = (0..n)
+        .map(|i| 2.0 * x[(i, 0)] - x[(i, 1)] + 0.2 * rng.standard_normal())
+        .collect();
+    let y_cls: Vec<f64> = y.iter().map(|&v| if v > 0.0 { 1.0 } else { 0.0 }).collect();
+    let w_t: Vec<f64> = (0..n)
+        .map(|_| if rng.next_f64() < 0.5 { 0.5 } else { -0.5 })
+        .collect();
+
+    let rf_cfg = ForestConfig {
+        n_trees: 32,
+        max_depth: 6,
+        min_samples_leaf: 2,
+        seed: 101,
+        ..ForestConfig::default()
+    };
+    let grf_cfg = GrfConfig {
+        n_trees: 32,
+        min_node_size: 5,
+        num_groups: 8,
+        seed: 202,
+        ..GrfConfig::default()
+    };
+
+    let rf_nt = RandomForestRegressor::fit(x.as_ref(), &y, None, &rf_cfg).unwrap();
+    let rfc_nt = RandomForestClassifier::fit(x.as_ref(), &y_cls, None, &rf_cfg).unwrap();
+    let grf_nt = GrfRegressionForest::fit(x.as_ref(), &y, &grf_cfg).unwrap();
+    let cf_nt = GrfCausalForest::fit_orthogonalized(x.as_ref(), &y, &w_t, &grf_cfg).unwrap();
+
+    let pool1 = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let (rf_1t, rfc_1t, grf_1t, cf_1t) = pool1.install(|| {
+        (
+            RandomForestRegressor::fit(x.as_ref(), &y, None, &rf_cfg).unwrap(),
+            RandomForestClassifier::fit(x.as_ref(), &y_cls, None, &rf_cfg).unwrap(),
+            GrfRegressionForest::fit(x.as_ref(), &y, &grf_cfg).unwrap(),
+            GrfCausalForest::fit_orthogonalized(x.as_ref(), &y, &w_t, &grf_cfg).unwrap(),
+        )
+    });
+
+    for (a, b) in rf_nt
+        .predict(x.as_ref())
+        .unwrap()
+        .iter()
+        .zip(rf_1t.predict(x.as_ref()).unwrap().iter())
+    {
+        assert_eq!(a.to_bits(), b.to_bits(), "RF 1T != NT");
+    }
+    for (a, b) in rfc_nt
+        .predict_proba(x.as_ref())
+        .unwrap()
+        .iter()
+        .zip(rfc_1t.predict_proba(x.as_ref()).unwrap().iter())
+    {
+        assert_eq!(a.to_bits(), b.to_bits(), "RFC 1T != NT");
+    }
+    let g_nt = grf_nt.predict_with_se(x.as_ref(), 0.05).unwrap();
+    let g_1t = grf_1t.predict_with_se(x.as_ref(), 0.05).unwrap();
+    for (a, b) in g_nt.estimates.iter().zip(g_1t.estimates.iter()) {
+        assert_eq!(a.to_bits(), b.to_bits(), "GRF reg estimate 1T != NT");
+    }
+    for (a, b) in g_nt.std_errors.iter().zip(g_1t.std_errors.iter()) {
+        assert_eq!(a.to_bits(), b.to_bits(), "GRF reg SE 1T != NT");
+    }
+    let c_nt = cf_nt.predict_with_se(x.as_ref(), 0.05).unwrap();
+    let c_1t = cf_1t.predict_with_se(x.as_ref(), 0.05).unwrap();
+    for (a, b) in c_nt.estimates.iter().zip(c_1t.estimates.iter()) {
+        assert_eq!(a.to_bits(), b.to_bits(), "GRF causal estimate 1T != NT");
+    }
+    for (a, b) in c_nt.std_errors.iter().zip(c_1t.std_errors.iter()) {
+        assert_eq!(a.to_bits(), b.to_bits(), "GRF causal SE 1T != NT");
+    }
+}
+
+#[test]
+fn grf_small_and_extreme_scale_equivariance() {
+    let mut rng = SoRng::seed(202);
+    let n = 160usize;
+    let p = 3usize;
+    let x = Mat::from_fn(n, p, |_, _| rng.standard_normal());
+    let y: Vec<f64> = (0..n)
+        .map(|i| {
+            2.0 * x[(i, 0)] + if x[(i, 1)] > 0.0 { 1.5 } else { -1.5 } + 0.3 * rng.standard_normal()
+        })
+        .collect();
+
+    let grf_cfg = GrfConfig {
+        n_trees: 24,
+        min_node_size: 4,
+        honesty: true,
+        seed: 19,
+        ..GrfConfig::default()
+    };
+
+    // 1. Non-dyadic `1e-9` small-scale equivariance (matching `legacy_p0_b_hardening::b02`).
+    let scale = 1e-9_f64;
+    let y_s: Vec<f64> = y.iter().map(|&v| v * scale).collect();
+    let gr1 = GrfRegressionForest::fit(x.as_ref(), &y, &grf_cfg).unwrap();
+    let gr2 = GrfRegressionForest::fit(x.as_ref(), &y_s, &grf_cfg).unwrap();
+    let grp1 = gr1.predict(x.as_ref()).unwrap();
+    let grp2 = gr2.predict(x.as_ref()).unwrap();
+    for (i, (&a, &b)) in grp1.iter().zip(grp2.iter()).enumerate() {
+        let want = a * scale;
+        assert!(
+            (b - want).abs() <= 1e-11 * want.abs().max(1e-30),
+            "GRF-Reg 1e-9 pred[{i}]: {b:e} vs {want:e}"
+        );
+    }
+
+    // 2. Extreme dyadic pow2 scaling (`2^-400`, `2^400`) -> 0-ULP tree & prediction equivariance.
+    for exp in [-400_i32, 400_i32] {
+        let y_ext: Vec<f64> = y
+            .iter()
+            .map(|&v| so_linalg::scale_by_pow2_exp(v, exp))
+            .collect();
+        let gr_ext = GrfRegressionForest::fit(x.as_ref(), &y_ext, &grf_cfg).unwrap();
+        let grp_ext = gr_ext.predict(x.as_ref()).unwrap();
+        for (i, (&a, &b)) in grp1.iter().zip(grp_ext.iter()).enumerate() {
+            assert_eq!(
+                so_linalg::scale_by_pow2_exp(a, exp).to_bits(),
+                b.to_bits(),
+                "GRF-Reg pow2 exp={exp} pred[{i}]"
+            );
+        }
+    }
+
+    // 3. Causal and IV GRF `1e-9` scale equivariance.
+    let z_tilde: Vec<f64> = (0..n).map(|_| rng.standard_normal()).collect();
+    let w_tilde: Vec<f64> = (0..n)
+        .map(|i| 0.8 * z_tilde[i] + 0.5 * rng.standard_normal())
+        .collect();
+    let y_tilde: Vec<f64> = (0..n)
+        .map(|i| {
+            let tau = if x[(i, 0)] > 0.0 { 2.0 } else { 0.5 };
+            tau * w_tilde[i] + 0.2 * rng.standard_normal()
+        })
+        .collect();
+    let w_s: Vec<f64> = w_tilde.iter().map(|&v| v * scale).collect();
+    let y_ts: Vec<f64> = y_tilde.iter().map(|&v| v * scale).collect();
+    let z_s: Vec<f64> = z_tilde.iter().map(|&v| v * scale).collect();
+
+    let cf1 = GrfCausalForest::fit_orthogonalized(x.as_ref(), &y_tilde, &w_tilde, &grf_cfg)
+        .unwrap()
+        .predict(x.as_ref())
+        .unwrap();
+    let cf2 = GrfCausalForest::fit_orthogonalized(x.as_ref(), &y_ts, &w_s, &grf_cfg)
+        .unwrap()
+        .predict(x.as_ref())
+        .unwrap();
+    for (i, (&a, &b)) in cf1.iter().zip(cf2.iter()).enumerate() {
+        assert!(
+            (b - a).abs() <= 1e-11 * a.abs() + 1e-12,
+            "GRF-Causal 1e-9 pred[{i}]: {b} vs {a}"
+        );
+    }
+
+    let iv1 = GrfIvForest::fit_orthogonalized(x.as_ref(), &y_tilde, &w_tilde, &z_tilde, &grf_cfg)
+        .unwrap()
+        .predict(x.as_ref())
+        .unwrap();
+    let iv2 = GrfIvForest::fit_orthogonalized(x.as_ref(), &y_ts, &w_s, &z_s, &grf_cfg)
+        .unwrap()
+        .predict(x.as_ref())
+        .unwrap();
+    for (i, (&a, &b)) in iv1.iter().zip(iv2.iter()).enumerate() {
+        assert!(
+            (b - a).abs() <= 1e-10 * a.abs() + 1e-11,
+            "GRF-IV 1e-9 pred[{i}]: {b} vs {a}"
+        );
     }
 }

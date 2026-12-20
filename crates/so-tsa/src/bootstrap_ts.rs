@@ -11,74 +11,12 @@ use so_infer::{
     BlockBootstrapPlan, BootstrapEstimate, ResamplingScheme, TimeBlockKind,
     collect_bootstrap_outcomes, draw_time_block_replicate_indices,
 };
-use so_linalg::{MatRef, validate_finite_mat};
+use so_linalg::{
+    MatRef, accurate_mean, pow2_exponent, scale_by_pow2_exp, sterbenz_anchor, validate_finite_mat,
+};
 use so_special::{NeumaierSum, autocovariance_fft};
 
-use crate::utils::mean_slice;
-
-/// Overflow-safe replicate-local Sterbenz anchor over active bounds `[active_min, active_max]`.
-#[inline]
-fn sterbenz_anchor(active_min: f64, active_max: f64) -> f64 {
-    if active_min > 0.0 && (active_max - active_min) <= active_min {
-        active_min
-    } else if active_max < 0.0 && (active_max - active_min) <= -active_max {
-        active_max
-    } else {
-        0.0
-    }
-}
-
-#[inline]
-fn normal_pow2(exp: i32) -> f64 {
-    f64::from_bits(((1023 + exp) as u64) << 52)
-}
-
-/// Exact binary exponent `e` such that `max_mag * 2^(-e) in [1.0, 2.0)` for any positive
-/// finite `f64` (including subnormals down to `2^-1074` and values up to `f64::MAX`).
-#[inline]
-fn exact_bin_exp(max_mag: f64) -> i32 {
-    if !max_mag.is_finite() || max_mag <= 0.0 {
-        return 0;
-    }
-    let mut v = max_mag;
-    let mut offset = 0_i32;
-    if v < normal_pow2(-512) {
-        v *= normal_pow2(512);
-        offset = -512;
-        if v < normal_pow2(-512) {
-            v *= normal_pow2(512);
-            offset -= 512;
-        }
-    } else if v >= normal_pow2(512) {
-        v *= normal_pow2(-512);
-        offset = 512;
-    }
-    let biased = ((v.to_bits() >> 52) & 0x7ff) as i32;
-    (biased - 1023) + offset
-}
-
-/// Exact power-of-two scaling `val * 2^exp` in pure Rust (safe across subnormals and `|exp| > 1022`).
-#[inline]
-fn scale_by_pow2(mut val: f64, mut exp: i32) -> f64 {
-    if val == 0.0 || !val.is_finite() || exp == 0 {
-        return val;
-    }
-    while exp > 1023 {
-        val *= normal_pow2(1023);
-        exp -= 1023;
-        if !val.is_finite() {
-            return val;
-        }
-    }
-    while exp < -1022 {
-        val *= normal_pow2(-1022);
-        exp += 1022;
-        if val == 0.0 {
-            return val;
-        }
-    }
-    val * normal_pow2(exp)
-}
+use crate::utils::safe_compensated_dot;
 
 fn collect_time_block_samples(
     context: &str,
@@ -315,14 +253,14 @@ where
     } else {
         active_min.abs().max(active_max.abs())
     };
-    let e_d = exact_bin_exp(max_d);
+    let e_d = pow2_exponent(max_d);
 
     let total_f = total as f64;
     let mut d_sum = NeumaierSum::new();
     for (t, &r) in raw_returns.iter().enumerate() {
         let c = get_count(t);
         if c != 0 {
-            d_sum.add(f64::from(c) * scale_by_pow2(r - anchor, -e_d));
+            d_sum.add(f64::from(c) * scale_by_pow2_exp(r - anchor, -e_d));
         }
     }
     let d_mean_eq = d_sum.sum() / total_f;
@@ -330,7 +268,7 @@ where
     let mut max_dev_eq = 0.0_f64;
     for (t, &r) in raw_returns.iter().enumerate() {
         if get_count(t) != 0 {
-            let dev = (scale_by_pow2(r - anchor, -e_d) - d_mean_eq).abs();
+            let dev = (scale_by_pow2_exp(r - anchor, -e_d) - d_mean_eq).abs();
             if dev > max_dev_eq {
                 max_dev_eq = dev;
             }
@@ -347,7 +285,7 @@ where
     for (t, &r) in raw_returns.iter().enumerate() {
         let c = get_count(t);
         if c != 0 {
-            let u = (scale_by_pow2(r - anchor, -e_d) - d_mean_eq) / max_dev_eq;
+            let u = (scale_by_pow2_exp(r - anchor, -e_d) - d_mean_eq) / max_dev_eq;
             ssq.add(f64::from(c) * (u * u));
         }
     }
@@ -358,29 +296,29 @@ where
         ));
     }
     // Separate denominator exponent: sd_b == sd_mant * 2^{e_sd} with sd_mant in [1, 2).
-    let sd_eq_exp = exact_bin_exp(sd_eq);
-    let sd_mant = scale_by_pow2(sd_eq, -sd_eq_exp);
+    let sd_eq_exp = pow2_exponent(sd_eq);
+    let sd_mant = scale_by_pow2_exp(sd_eq, -sd_eq_exp);
     let e_sd = e_d + sd_eq_exp;
 
     // Separate numerator exponent over {anchor, risk_free, d_mean = d_mean_eq * 2^{e_d}}.
     // Preserves Sterbenz exactness when `anchor ≈ risk_free` and avoids intermediate overflow
     // when `mean - risk_free > f64::MAX` or `|risk_free| >> max |returns|`.
-    let a_exp = (anchor != 0.0).then(|| exact_bin_exp(anchor.abs()));
-    let rf_exp = (risk_free != 0.0).then(|| exact_bin_exp(risk_free.abs()));
-    let dm_exp = (d_mean_eq != 0.0).then(|| e_d + exact_bin_exp(d_mean_eq.abs()));
+    let a_exp = (anchor != 0.0).then(|| pow2_exponent(anchor.abs()));
+    let rf_exp = (risk_free != 0.0).then(|| pow2_exponent(risk_free.abs()));
+    let dm_exp = (d_mean_eq != 0.0).then(|| e_d + pow2_exponent(d_mean_eq.abs()));
     let e_num = [a_exp, rf_exp, dm_exp]
         .into_iter()
         .flatten()
         .max()
         .unwrap_or(0);
 
-    let a_s = scale_by_pow2(anchor, -e_num);
-    let rf_s = scale_by_pow2(risk_free, -e_num);
-    let dm_s = scale_by_pow2(d_mean_eq, e_d - e_num);
+    let a_s = scale_by_pow2_exp(anchor, -e_num);
+    let rf_s = scale_by_pow2_exp(risk_free, -e_num);
+    let dm_s = scale_by_pow2_exp(d_mean_eq, e_d - e_num);
     let excess_s = (a_s - rf_s) + dm_s;
 
     let ratio_mant = (sppy_mant * excess_s) / sd_mant;
-    let sr = scale_by_pow2(ratio_mant, e_ppy + (e_num - e_sd));
+    let sr = scale_by_pow2_exp(ratio_mant, e_ppy + (e_num - e_sd));
     if !sr.is_finite() {
         return Err(SoError::NumericalInstability(
             "bootstrap_sharpe_with_plan: Sharpe ratio overflowed f64".to_owned(),
@@ -436,8 +374,8 @@ pub fn bootstrap_sharpe_with_plan(
     validate_positive("periods_per_year", periods_per_year)?;
 
     let sqrt_ppy = periods_per_year.sqrt();
-    let e_ppy = exact_bin_exp(sqrt_ppy);
-    let sppy_mant = scale_by_pow2(sqrt_ppy, -e_ppy);
+    let e_ppy = pow2_exponent(sqrt_ppy);
+    let sppy_mant = scale_by_pow2_exp(sqrt_ppy, -e_ppy);
 
     let estimate = eval_weighted_sharpe(returns, risk_free, sppy_mant, e_ppy, t_len, |_| 1)?;
 
@@ -510,14 +448,14 @@ where
     } else {
         active_min.abs().max(active_max.abs())
     };
-    let e_d = exact_bin_exp(max_d);
+    let e_d = pow2_exponent(max_d);
 
     let mut loc_acc = NeumaierSum::new();
     for t in 0..n_pairs {
         let w = get_weight(t);
         if w != 0 {
-            let za = scale_by_pow2(raw_series[t] - anchor, -e_d);
-            let zb = scale_by_pow2(raw_series[t + lag] - anchor, -e_d);
+            let za = scale_by_pow2_exp(raw_series[t] - anchor, -e_d);
+            let zb = scale_by_pow2_exp(raw_series[t + lag] - anchor, -e_d);
             loc_acc.add(f64::from(w) * (za + zb));
         }
     }
@@ -531,8 +469,8 @@ where
     let mut max_abs = 0.0_f64;
     for t in 0..n_pairs {
         if get_weight(t) != 0 {
-            let za = scale_by_pow2(raw_series[t] - anchor, -e_d);
-            let zb = scale_by_pow2(raw_series[t + lag] - anchor, -e_d);
+            let za = scale_by_pow2_exp(raw_series[t] - anchor, -e_d);
+            let zb = scale_by_pow2_exp(raw_series[t + lag] - anchor, -e_d);
             let m = (za - w_bar).abs().max((zb - w_bar).abs());
             if m > max_abs {
                 max_abs = m;
@@ -551,8 +489,8 @@ where
         let w = get_weight(t);
         if w != 0 {
             let wf = f64::from(w);
-            let za = scale_by_pow2(raw_series[t] - anchor, -e_d);
-            let zb = scale_by_pow2(raw_series[t + lag] - anchor, -e_d);
+            let za = scale_by_pow2_exp(raw_series[t] - anchor, -e_d);
+            let zb = scale_by_pow2_exp(raw_series[t + lag] - anchor, -e_d);
             let u = (za - w_bar) / max_abs;
             let v = (zb - w_bar) / max_abs;
             num.add(wf * (u * v));
@@ -764,12 +702,9 @@ pub fn spa_test(
         let col: Vec<f64> = (0..t_len)
             .map(|t| benchmark_loss[t] - model_losses[(t, k)])
             .collect();
-        let d_bar = mean_slice(&col);
+        let d_bar = accurate_mean(&col)?;
         let acov = autocovariance_fft(&col);
-        let mut lrv = acov[0];
-        for (&gh, &kh) in acov.iter().zip(kappa.iter()).skip(1) {
-            lrv += 2.0 * kh * gh;
-        }
+        let lrv = acov[0] + 2.0 * safe_compensated_dot(&acov[1..], &kappa[1..])?;
         let om = lrv.max(acov[0]).max(1e-16).sqrt();
         d_cols.push(col);
         mean_diff.push(d_bar);
@@ -983,12 +918,17 @@ pub fn model_confidence_set(losses: MatRef<'_, f64>, config: &McsConfig) -> SoRe
     let tf = t_len as f64;
     let inv_t = 1.0 / tf;
     let mut mean_losses = Vec::with_capacity(m);
+    let mut col_buf = Vec::new();
     for j in 0..m {
-        let mut s = NeumaierSum::new();
-        for t in 0..t_len {
-            s.add(losses[(t, j)]);
-        }
-        mean_losses.push(s.sum() * inv_t);
+        let col = losses.col(j).map_err(so_linalg::map_error)?;
+        let mean_j = if let Some(s) = col.try_as_col_major_slice() {
+            accurate_mean(s)?
+        } else {
+            col_buf.clear();
+            col_buf.extend((0..t_len).map(|t| losses[(t, j)]));
+            accurate_mean(&col_buf)?
+        };
+        mean_losses.push(mean_j);
     }
 
     // Stream stationary-bootstrap indices in O(T) per-thread scratch to build B x M means.

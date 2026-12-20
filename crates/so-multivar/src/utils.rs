@@ -4,8 +4,8 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use so_core::{SoError, SoResult};
 use so_linalg::{
-    CholeskySolver, ColPivQrSolver, LuSolver, Mat, MatRef, SvdSolver, SymEigSolver,
-    mat_from_row_major, mat_to_row_major, validate_finite_mat,
+    CholeskySolver, ColPivQrSolver, Mat, MatRef, SymEigSolver, l2_norm, mat_from_row_major,
+    mat_max_abs, mat_to_row_major, validate_finite_mat,
 };
 use so_special::NeumaierSum;
 
@@ -118,39 +118,9 @@ pub(crate) fn validate_square_symmetric(context: &str, m: MatRef<'_, f64>) -> So
     Ok(())
 }
 
-/// Symmetrize a square matrix in place by averaging off-diagonal entries.
-pub(crate) fn symmetrize(m: &mut Mat<f64>) {
-    let n = m.nrows().min(m.ncols());
-    for j in 0..n {
-        for i in (j + 1)..n {
-            let avg = 0.5 * (m[(i, j)] + m[(j, i)]);
-            m[(i, j)] = avg;
-            m[(j, i)] = avg;
-        }
-    }
-}
+pub(crate) use so_linalg::symmetrize;
 
-/// Dense matrix subtraction $A - B$.
-pub(crate) fn mat_sub(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
-    Mat::from_fn(a.nrows(), a.ncols(), |i, j| a[(i, j)] - b[(i, j)])
-}
-
-/// Solve upper-triangular system $L^\top X = B$ where `l` is a lower-triangular factor.
-pub(crate) fn solve_upper_from_lower_t(l: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
-    let n = l.nrows();
-    let nrhs = b.ncols();
-    let mut out = b.to_owned_mat();
-    for col in 0..nrhs {
-        for i in (0..n).rev() {
-            let mut acc = out[(i, col)];
-            for k in (i + 1)..n {
-                acc -= l[(k, i)] * out[(k, col)];
-            }
-            out[(i, col)] = acc / l[(i, i)];
-        }
-    }
-    out
-}
+pub(crate) use so_linalg::mat_sub;
 
 /// Compute column means and sample standard deviations (`ddof`) with compensated summation.
 pub(crate) fn column_means_and_stds(x: MatRef<'_, f64>, ddof: usize) -> (Vec<f64>, Vec<f64>) {
@@ -241,193 +211,16 @@ pub(crate) fn deterministic_sign_flip(v: &mut Mat<f64>, mut u: Option<&mut Mat<f
     }
 }
 
-/// Compute an orthonormal column basis $Q \in \mathbb{R}^{m \times r}$ ($r \le \min(m, n)$)
-/// spanning the range of $A \in \mathbb{R}^{m \times n}$ using Householder QR reflections.
-pub(crate) fn orthonormal_basis(a: MatRef<'_, f64>) -> Mat<f64> {
-    let m = a.nrows();
-    let n = a.ncols();
-    let k = m.min(n);
-    let mut r = a.to_owned_mat();
-    let mut householders: Vec<(Vec<f64>, f64)> = Vec::with_capacity(k);
-
-    for col in 0..k {
-        let len = m - col;
-        let mut norm_sq = 0.0_f64;
-        for i in col..m {
-            let v = r[(i, col)];
-            norm_sq += v * v;
-        }
-        let norm = norm_sq.sqrt();
-        if norm <= 1e-300 {
-            householders.push((vec![0.0; len], 0.0));
-            continue;
-        }
-        let mut v = vec![0.0_f64; len];
-        for (idx, i) in (col..m).enumerate() {
-            v[idx] = r[(i, col)];
-        }
-        let alpha = if v[0] >= 0.0 { -norm } else { norm };
-        v[0] -= alpha;
-        let v_sq: f64 = v.iter().map(|&x| x * x).sum();
-        if v_sq <= 1e-300 {
-            householders.push((vec![0.0; len], 0.0));
-            continue;
-        }
-        let beta = 2.0 / v_sq;
-        for j in col..n {
-            let mut dot_val = 0.0_f64;
-            for (idx, i) in (col..m).enumerate() {
-                dot_val += v[idx] * r[(i, j)];
-            }
-            let scale = beta * dot_val;
-            for (idx, i) in (col..m).enumerate() {
-                r[(i, j)] -= scale * v[idx];
-            }
-        }
-        householders.push((v, beta));
-    }
-
-    // Accumulate thin Q = H_0 H_1 ... H_{k-1} [I_k; 0] backwards
-    let mut q = Mat::<f64>::zeros(m, k);
-    for i in 0..k {
-        q[(i, i)] = 1.0;
-    }
-    for (col, (v, beta)) in householders.iter().enumerate().rev() {
-        if *beta == 0.0 {
-            continue;
-        }
-        for j in col..k {
-            let mut dot_val = 0.0_f64;
-            for (idx, i) in (col..m).enumerate() {
-                dot_val += v[idx] * q[(i, j)];
-            }
-            let scale = *beta * dot_val;
-            for (idx, i) in (col..m).enumerate() {
-                q[(i, j)] -= scale * v[idx];
-            }
-        }
-    }
-    q
-}
-
-/// Exact power-of-two scale $2^{\lfloor \log_2 v \rfloor}$ for finite $v > 0$
-/// (0-ULP mantissa preservation across IEEE-754 normals and subnormals).
-#[inline]
-pub(crate) fn exact_pow2_scale(v: f64) -> f64 {
-    debug_assert!(v.is_finite() && v > 0.0);
-    if v >= f64::MIN_POSITIVE {
-        f64::from_bits(v.to_bits() & 0x7ff0_0000_0000_0000)
-    } else {
-        let bits = v.to_bits();
-        let highest_bit = 63 - bits.leading_zeros();
-        f64::from_bits(1_u64 << highest_bit)
-    }
-}
+pub(crate) use so_linalg::exact_pow2_scale;
 
 /// Column-equilibrated rank-revealing QR factorization returning the numerical rank of `a`.
 pub(crate) fn equilibrated_col_rank(a: MatRef<'_, f64>) -> SoResult<usize> {
-    let m = a.nrows();
-    let p = a.ncols();
-    let mut scales = vec![1.0_f64; p];
-    let mut is_zero = vec![false; p];
-    for j in 0..p {
-        let mut max_abs = 0.0_f64;
-        for i in 0..m {
-            max_abs = max_abs.max(a[(i, j)].abs());
-        }
-        if max_abs == 0.0 || !max_abs.is_finite() {
-            is_zero[j] = true;
-        } else {
-            scales[j] = exact_pow2_scale(max_abs);
-        }
-    }
-    let a_eq = Mat::from_fn(m, p, |i, j| {
-        if is_zero[j] {
-            0.0
-        } else {
-            a[(i, j)] / scales[j]
-        }
-    });
-    let rel_tol = (m.max(p) as f64) * f64::EPSILON;
-    let qr = ColPivQrSolver::factor(a_eq.as_ref(), Some(rel_tol))?;
-    Ok(qr.rank())
+    Ok(ColPivQrSolver::factor_equilibrated(a)?.rank())
 }
 
-/// Strictly invert a symmetric positive-definite matrix using diagonal equilibration,
-/// Cholesky factorization, and an explicit eigenvalue condition guard (zero LU/SVD fallback).
-pub(crate) fn invert_symmetric_spd(a: MatRef<'_, f64>, context: &str) -> SoResult<Mat<f64>> {
-    if a.nrows() != a.ncols() || a.nrows() == 0 {
-        return Err(SoError::InvalidInput(format!(
-            "{context}: requires a non-empty square matrix"
-        )));
-    }
-    validate_finite_mat(context, a)?;
-    let d = a.nrows();
-    let sym = Mat::from_fn(d, d, |i, j| 0.5 * (a[(i, j)] + a[(j, i)]));
-    let mut diag_inv_sqrt = Vec::with_capacity(d);
-    for j in 0..d {
-        let dj = sym[(j, j)];
-        if !dj.is_finite() || dj <= 0.0 {
-            return Err(SoError::SingularMatrix(format!(
-                "{context}: matrix is not positive definite (diagonal[{j}] = {dj:.3e})"
-            )));
-        }
-        diag_inv_sqrt.push(1.0 / dj.sqrt());
-    }
-    let corr = Mat::from_fn(d, d, |i, j| {
-        if i == j {
-            1.0
-        } else {
-            sym[(i, j)] * diag_inv_sqrt[i] * diag_inv_sqrt[j]
-        }
-    });
-    if so_linalg::validate_finite_mat("corr", corr.as_ref()).is_err() {
-        return Err(SoError::SingularMatrix(format!(
-            "{context}: diagonal equilibration overflowed finite precision"
-        )));
-    }
-    let chol = CholeskySolver::factor(corr.as_ref()).map_err(|_| {
-        SoError::SingularMatrix(format!(
-            "{context}: Fisher information matrix is rank-deficient or indefinite"
-        ))
-    })?;
-    let eig = SymEigSolver::factor(corr.as_ref())?;
-    let evs = eig.eigenvalues();
-    let lmin = evs[0];
-    let lmax = evs[d - 1];
-    if !lmin.is_finite() || !lmax.is_finite() || lmax <= 0.0 || lmin <= (d as f64) * 1e-12 * lmax {
-        return Err(SoError::SingularMatrix(format!(
-            "{context}: Fisher information matrix is rank-deficient (min/max equilibrated eig = {lmin:.3e} / {lmax:.3e})"
-        )));
-    }
-    let corr_inv = chol.inverse()?;
-    let mut inv = Mat::from_fn(d, d, |i, j| {
-        (diag_inv_sqrt[i] * corr_inv[(i, j)]) * diag_inv_sqrt[j]
-    });
-    symmetrize(&mut inv);
-    if so_linalg::validate_finite_mat("inv", inv.as_ref()).is_err() {
-        return Err(SoError::NumericalInstability(format!(
-            "{context}: inverted covariance overflowed finite precision"
-        )));
-    }
-    Ok(inv)
-}
+pub(crate) use so_linalg::invert_symmetric_spd;
 
-/// Invert a symmetric matrix using Cholesky when SPD, falling back to LU or SVD pseudoinverse.
-pub(crate) fn invert_symmetric_safe(a: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
-    if let Ok(chol) = CholeskySolver::factor(a) {
-        return chol.inverse();
-    }
-    if let Ok(lu) = LuSolver::factor(a) {
-        let mut inv = lu.inverse()?;
-        symmetrize(&mut inv);
-        return Ok(inv);
-    }
-    let svd = SvdSolver::factor_thin(a)?;
-    let mut pinv = svd.pinv(Some(1e-10))?;
-    symmetrize(&mut pinv);
-    Ok(pinv)
-}
+pub(crate) use so_linalg::symmetric_inverse_or_pinv as invert_symmetric_safe;
 
 /// Project a symmetric matrix onto the nearest correlation matrix with minimum eigenvalue `min_eig`.
 pub(crate) fn nearest_spd_correlation(a: MatRef<'_, f64>, min_eig: f64) -> SoResult<Mat<f64>> {
@@ -447,34 +240,50 @@ pub(crate) fn nearest_spd_correlation(a: MatRef<'_, f64>, min_eig: f64) -> SoRes
             }
         }
     }
-    symmetrize(&mut psd);
+    symmetrize(&mut psd)?;
     Ok(psd)
 }
 
-/// Factor a symmetric positive-definite matrix via Cholesky, adding tiny diagonal jitter only if needed.
+/// Preserve the model's original diagonal jitter scale.
 pub(crate) fn cholesky_with_jitter(a: MatRef<'_, f64>) -> SoResult<CholeskySolver> {
-    if let Ok(chol) = CholeskySolver::factor(a) {
-        return Ok(chol);
-    }
-    let n = a.nrows();
-    let mut scale = 0.0_f64;
-    for i in 0..n {
-        scale = scale.max(a[(i, i)].abs());
-    }
-    let base = scale.max(1.0);
-    for exp in [-12.0_f64, -10.0, -8.0, -6.0] {
-        let jitter = base * 10.0_f64.powf(exp);
-        let shifted = Mat::from_fn(n, n, |i, j| {
-            let v = 0.5 * (a[(i, j)] + a[(j, i)]);
-            if i == j { v + jitter } else { v }
-        });
-        if let Ok(chol) = CholeskySolver::factor(shifted.as_ref()) {
-            return Ok(chol);
+    so_linalg::cholesky_with_jitter(a, 1.0)
+}
+
+/// Compute $X^\top X$ via [`so_linalg::gram_xtx`], falling back on bounded subnormal
+/// underflow (`< 2^-1075`) to exact squared Euclidean diagonal norms and bounded off-diagonal
+/// inner products mapped to `0.0`.
+pub(crate) fn safe_gram_xtx(x: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+    match so_linalg::gram_xtx(x) {
+        Ok(g) => Ok(g),
+        Err(SoError::NumericalInstability(_)) if mat_max_abs(x)? <= 1e100 => {
+            let n = x.nrows();
+            let p = x.ncols();
+            let mut g = Mat::<f64>::zeros(p, p);
+            let mut col_i = vec![0.0_f64; n];
+            let mut col_j = vec![0.0_f64; n];
+            for j in 0..p {
+                for (r, slot) in col_j.iter_mut().enumerate() {
+                    *slot = x[(r, j)];
+                }
+                let nrm = l2_norm(&col_j);
+                g[(j, j)] = nrm * nrm;
+                for i in 0..j {
+                    for (r, slot) in col_i.iter_mut().enumerate() {
+                        *slot = x[(r, i)];
+                    }
+                    let d = match so_linalg::dot(&col_i, &col_j) {
+                        Ok(v) => v,
+                        Err(SoError::NumericalInstability(_)) => 0.0,
+                        Err(e) => return Err(e),
+                    };
+                    g[(i, j)] = d;
+                    g[(j, i)] = d;
+                }
+            }
+            Ok(g)
         }
+        Err(e) => Err(e),
     }
-    Err(SoError::SingularMatrix(
-        "matrix is not symmetric positive definite even after diagonal stabilization".to_owned(),
-    ))
 }
 
 /// Compute AIC and BIC from log-likelihood, free parameter count `k`, and sample size `n`.

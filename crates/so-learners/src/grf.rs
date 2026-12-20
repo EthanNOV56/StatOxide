@@ -1,26 +1,30 @@
 //! Generalized Random Forests (Athey, Tibshirani & Wager 2019, *Annals of Statistics*):
-//! orthogonal gradient-based tree splitting, Athey–Imbens honest subsampling with
-//! bottom-up empty-leaf pruning, Bootstrap-of-Little-Bags (BLB) half-sample variance
-//! estimation, and forest-weighted local estimating equations for Regression, Quantile,
-//! Causal (CATE), and Instrumental Variable (IV / LATE) forests.
+//! orthogonal gradient-based tree splitting via `arborsum-forest`'s
+//! `ExactCustomForestBuilder` + `ExactSplitRule`, Athey–Imbens honest subsampling
+//! (`TreeSampleSplit::Honest`) with bottom-up empty-$I_2$-leaf splicing, Bootstrap-of-Little-Bags
+//! (BLB) half-sample variance estimation, and forest-weighted local estimating equations for
+//! Regression, Quantile, Causal (CATE), and Instrumental Variable (IV / LATE) forests.
 
 use std::collections::BTreeMap;
 
+use arborsum_core::{ThreadPool, TreeEnsemble};
+use arborsum_forest::{
+    CustomFitError, ExactCustomForestBuilder, ExactSplitRule, MAX_FOREST_DEPTH, MaxFeatures,
+    NodeSplitContext, NumericalSplitChoice, SortedNumericalFeature, TreeSampleSplit,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{ConfInt, SoError, SoResult, SoRng, validate_finite_slice, validate_probability};
-use so_linalg::{Mat, MatRef, validate_finite_mat};
+use so_linalg::{Mat, MatRef, pow2_exponent, scale_by_pow2_exp, validate_finite_mat};
 use so_special::norm_ppf;
 
-use crate::forest::{
-    ForestConfig, RandomForestRegressorFactory, SparseForestWeights, compute_sparse_forest_weights,
+use crate::arbor::{
+    CsrLeafMembership, arbor_ensemble_serde, arbor_err, arbor_threads, feature_block,
+    route_forest_leaves,
 };
+use crate::forest::{ForestConfig, RandomForestRegressorFactory, SparseForestWeights};
 use crate::traits::{Predictor, RegressorFactory};
-use crate::tree::{TreeLeafTable, TreeNode, traverse_col_row, traverse_mat_row};
-use crate::utils::{
-    ColumnMajorFeatures, midpoint, normalize_importances, subset_mat, subset_slice,
-    validate_predict_x,
-};
+use crate::utils::{normalize_importances, subset_mat, subset_slice, validate_predict_x};
 
 /// Hyperparameter configuration for all Generalized Random Forests
 /// ([`GrfRegressionForest`], [`GrfQuantileForest`], [`GrfCausalForest`], [`GrfIvForest`]).
@@ -85,10 +89,12 @@ impl GrfConfig {
                 "GRF requires at least 1 feature column".to_owned(),
             ));
         }
-        if self.n_trees == 0 {
-            return Err(SoError::InvalidInput(
-                "GrfConfig::n_trees must be at least 1".to_owned(),
-            ));
+        if self.n_trees == 0 || u32::try_from(self.n_trees).is_err() {
+            return Err(SoError::InvalidInput(format!(
+                "GrfConfig::n_trees must lie in 1..={}, got {}",
+                u32::MAX,
+                self.n_trees
+            )));
         }
         let max_frac = if self.num_groups >= 2 && self.n_trees >= 4 {
             0.5
@@ -188,463 +194,563 @@ enum GrfSplitMode<'a> {
     },
 }
 
-struct PseudoOutcomeStats {
-    rho: Vec<f64>,
-    rho_sq: f64,
-    aux_dw: Option<Vec<f64>>,
-    aux_dz: Option<Vec<f64>>,
-}
-
-struct BuiltGrfTree {
-    nodes: Vec<TreeNode>,
-    leaf_table: TreeLeafTable,
-    importances: Vec<f64>,
-}
-
-fn indexed_centered_ss(values: &[f64], indices: &[usize]) -> f64 {
+fn indexed_centered_ss_u32(values: &[f64], indices: &[u32]) -> f64 {
     if indices.len() <= 1 {
         return 0.0;
     }
-    let first = values[indices[0]];
-    if indices.iter().all(|&i| values[i] == first) {
+    let first = values[indices[0] as usize];
+    if indices.iter().all(|&i| values[i as usize] == first) {
         return 0.0;
     }
-    let mean = indices.iter().map(|&i| values[i]).sum::<f64>() / (indices.len() as f64);
+    let mean = indices.iter().map(|&i| values[i as usize]).sum::<f64>() / (indices.len() as f64);
     indices
         .iter()
         .map(|&i| {
-            let d = values[i] - mean;
+            let d = values[i as usize] - mean;
             d * d
         })
         .sum()
 }
 
-struct GrfTreeBuilder<'a> {
-    x: &'a ColumnMajorFeatures,
-    mode: &'a GrfSplitMode<'a>,
-    config: &'a GrfConfig,
-    mtry: usize,
-    root_y_ss: f64,
-    root_w_ss: f64,
-    root_z_ss: f64,
-    nodes: Vec<TreeNode>,
-    depth_weighted_splits: Vec<f64>,
-    scratch_pairs: Vec<(f64, usize)>,
-    rng: &'a mut SoRng,
+/// Losslessly rescale a split-target slice by an exact power of two into `[1.0, 2.0)` only
+/// when `max_abs` falls outside `[1e-100, 1e100]`, borrowing zero-copy otherwise.
+fn scale_slice_pow2_if_extreme<'a>(v: &'a [f64], buf: &'a mut Vec<f64>) -> &'a [f64] {
+    let max_abs = v.iter().fold(0.0_f64, |acc, &x| acc.max(x.abs()));
+    if max_abs == 0.0 || (1e-100..=1e100).contains(&max_abs) {
+        return v;
+    }
+    let exp = -pow2_exponent(max_abs);
+    buf.clear();
+    buf.extend(v.iter().map(|&x| scale_by_pow2_exp(x, exp)));
+    buf.as_slice()
 }
 
-impl<'a> GrfTreeBuilder<'a> {
-    fn build_node(&mut self, indices: &mut [usize], depth: usize) -> usize {
-        let n_node = indices.len();
-        let node_id = self.nodes.len();
-        self.nodes
-            .push(TreeNode::leaf(0.0, 0.0, n_node as f64, n_node));
+/// Zero-allocation per-worker scratch workspace for [`GrfSplitRule`].
+struct GrfNodeScratch {
+    min_child: usize,
+    node_best_score: f64,
+    rho: Vec<f64>,
+    rho_sq: f64,
+    score_tol: f64,
+    aux_dw: Vec<f64>,
+    aux_dz: Vec<f64>,
+    has_dw: bool,
+    has_dz: bool,
+    var_w_tol: f64,
+    var_z_tol: f64,
+    // Reverse-pass suffix accumulators for exact L<->R symmetry & cancellation-free child variance.
+    suffix_rho: Vec<f64>,
+    suffix_dw: Vec<f64>,
+    suffix_dw2: Vec<f64>,
+    suffix_dz: Vec<f64>,
+    suffix_dz2: Vec<f64>,
+    // Quantile multi-class relabeling state.
+    sorted_y: Vec<f64>,
+    cutoffs: Vec<f64>,
+    labels: Vec<usize>,
+    total_counts: Vec<usize>,
+    left_counts: Vec<usize>,
+    parent_score: f64,
+}
 
-        let min_child = self
-            .config
-            .min_node_size
-            .max(((self.config.alpha_imbalance * (n_node as f64)).ceil()) as usize);
+/// Statically dispatched GRF split rule implementing [`ExactSplitRule`], operating strictly on
+/// each tree's structure sample $I_1$ (`node.structure_rows`) with zero $I_2$ outcome leakage.
+struct GrfSplitRule<'a> {
+    mode: &'a GrfSplitMode<'a>,
+    min_node_size: usize,
+    alpha_imbalance: f64,
+    /// Per-tree `(root_y_ss, root_w_ss, root_z_ss)` computed on each tree's root $I_1$.
+    tree_root_ss: Vec<(f64, f64, f64)>,
+}
 
-        if depth >= self.config.max_depth || n_node < 2 * min_child {
-            return node_id;
-        }
+impl ExactSplitRule for GrfSplitRule<'_> {
+    type Scratch = GrfNodeScratch;
+    type Error = SoError;
 
-        let best_split = match self.mode {
-            GrfSplitMode::Quantile { y, split_quantiles } => {
-                self.find_best_quantile_split(indices, y, split_quantiles, min_child)
-            }
-            GrfSplitMode::Regression { .. }
-            | GrfSplitMode::Causal { .. }
-            | GrfSplitMode::Iv { .. } => self.find_best_gradient_split(indices, min_child),
+    fn make_scratch(&self, max_node_samples: usize) -> Result<Self::Scratch, Self::Error> {
+        let n_q = match self.mode {
+            GrfSplitMode::Quantile {
+                split_quantiles, ..
+            } => split_quantiles.len() + 1,
+            _ => 0,
         };
-
-        let Some((split_feat, best_threshold)) = best_split else {
-            return node_id;
-        };
-
-        let col = &self.x.cols[split_feat];
-        let mut split_pos = 0usize;
-        for i in 0..n_node {
-            if col[indices[i]] <= best_threshold {
-                indices.swap(i, split_pos);
-                split_pos += 1;
-            }
-        }
-        if split_pos < min_child || (n_node - split_pos) < min_child {
-            return node_id;
-        }
-
-        // R `grf` variable importance: depth-decayed split weight (depth + 1)^(-2).
-        let d_weight = 1.0 / (((depth + 1) * (depth + 1)) as f64);
-        self.depth_weighted_splits[split_feat] += d_weight;
-
-        let (left_slice, right_slice) = indices.split_at_mut(split_pos);
-        let left_id = self.build_node(left_slice, depth + 1);
-        let right_id = self.build_node(right_slice, depth + 1);
-
-        self.nodes[node_id].feature = Some(split_feat);
-        self.nodes[node_id].threshold = best_threshold;
-        self.nodes[node_id].left = left_id;
-        self.nodes[node_id].right = right_id;
-
-        node_id
+        Ok(GrfNodeScratch {
+            min_child: self.min_node_size,
+            node_best_score: 0.0,
+            rho: Vec::with_capacity(max_node_samples),
+            rho_sq: 0.0,
+            score_tol: 64.0 * f64::EPSILON,
+            aux_dw: Vec::with_capacity(max_node_samples),
+            aux_dz: Vec::with_capacity(max_node_samples),
+            has_dw: false,
+            has_dz: false,
+            var_w_tol: 0.0,
+            var_z_tol: 0.0,
+            suffix_rho: Vec::with_capacity(max_node_samples),
+            suffix_dw: Vec::with_capacity(max_node_samples),
+            suffix_dw2: Vec::with_capacity(max_node_samples),
+            suffix_dz: Vec::with_capacity(max_node_samples),
+            suffix_dz2: Vec::with_capacity(max_node_samples),
+            sorted_y: Vec::with_capacity(max_node_samples),
+            cutoffs: Vec::with_capacity(n_q),
+            labels: Vec::with_capacity(max_node_samples),
+            total_counts: Vec::with_capacity(n_q),
+            left_counts: Vec::with_capacity(n_q),
+            parent_score: 0.0,
+        })
     }
 
-    /// Compute parent gradient pseudo-outcomes $\rho_i$ (centered so $\sum_{i \in P} \rho_i = 0$)
-    /// and optional auxiliary centered treatment/instrument vectors for child-variation checks.
-    fn compute_pseudo_outcomes(&self, indices: &[usize]) -> Option<PseudoOutcomeStats> {
-        let n_node = indices.len();
+    fn prepare_node(
+        &self,
+        node: &NodeSplitContext<'_>,
+        scratch: &mut Self::Scratch,
+    ) -> Result<bool, Self::Error> {
+        let rows = node.structure_rows;
+        let n_node = rows.len();
+        let min_child = self
+            .min_node_size
+            .max(((self.alpha_imbalance * (n_node as f64)).ceil()) as usize);
+        scratch.min_child = min_child;
+        scratch.node_best_score = 0.0;
+        if n_node < 2 * min_child {
+            return Ok(false);
+        }
+
+        let (root_y_ss, root_w_ss, root_z_ss) = self.tree_root_ss[node.tree_idx];
         let nf = n_node as f64;
+
         match self.mode {
             GrfSplitMode::Regression { y } => {
-                if self.root_y_ss <= 0.0 {
-                    return None;
+                if root_y_ss <= 0.0 {
+                    return Ok(false);
                 }
-                let first_y = y[indices[0]];
-                if indices.iter().all(|&i| y[i] == first_y) {
-                    return None;
+                let first_y = y[rows[0] as usize];
+                if rows.iter().all(|&r| y[r as usize] == first_y) {
+                    return Ok(false);
                 }
-                let y_mean = indices.iter().map(|&i| y[i]).sum::<f64>() / nf;
-                let rho: Vec<f64> = indices.iter().map(|&i| y[i] - y_mean).collect();
-                let var: f64 = rho.iter().map(|&r| r * r).sum();
-                if var <= 64.0 * f64::EPSILON * self.root_y_ss {
-                    return None;
+                let y_mean = rows.iter().map(|&r| y[r as usize]).sum::<f64>() / nf;
+                scratch.rho.clear();
+                let mut rho_sq = 0.0_f64;
+                for &r in rows {
+                    let d = y[r as usize] - y_mean;
+                    rho_sq += d * d;
+                    scratch.rho.push(d);
                 }
-                Some(PseudoOutcomeStats {
-                    rho,
-                    rho_sq: var,
-                    aux_dw: None,
-                    aux_dz: None,
-                })
+                if rho_sq <= 64.0 * f64::EPSILON * root_y_ss {
+                    return Ok(false);
+                }
+                scratch.rho_sq = rho_sq;
+                scratch.score_tol = 64.0 * f64::EPSILON;
+                scratch.has_dw = false;
+                scratch.has_dz = false;
+                Ok(true)
             }
             GrfSplitMode::Causal { y_tilde, w_tilde } => {
-                if self.root_w_ss <= 0.0 {
-                    return None;
+                if root_w_ss <= 0.0 {
+                    return Ok(false);
                 }
-                let y_mean = indices.iter().map(|&i| y_tilde[i]).sum::<f64>() / nf;
-                let w_mean = indices.iter().map(|&i| w_tilde[i]).sum::<f64>() / nf;
-                let mut dw = Vec::with_capacity(n_node);
-                let mut dy = Vec::with_capacity(n_node);
+                let y_mean = rows.iter().map(|&r| y_tilde[r as usize]).sum::<f64>() / nf;
+                let w_mean = rows.iter().map(|&r| w_tilde[r as usize]).sum::<f64>() / nf;
+                scratch.aux_dw.clear();
                 let mut s_ww = 0.0_f64;
                 let mut s_wy = 0.0_f64;
-                for &i in indices {
-                    let dwi = w_tilde[i] - w_mean;
-                    let dyi = y_tilde[i] - y_mean;
-                    dw.push(dwi);
-                    dy.push(dyi);
+                for &r in rows {
+                    let ru = r as usize;
+                    let dwi = w_tilde[ru] - w_mean;
+                    let dyi = y_tilde[ru] - y_mean;
+                    scratch.aux_dw.push(dwi);
                     s_ww += dwi * dwi;
                     s_wy += dwi * dyi;
                 }
-                if s_ww <= 64.0 * f64::EPSILON * self.root_w_ss {
-                    return None;
+                if s_ww <= 64.0 * f64::EPSILON * root_w_ss {
+                    return Ok(false);
                 }
                 let tau_p = s_wy / s_ww;
                 let inv_a = nf / s_ww;
-                let mut rho = Vec::with_capacity(n_node);
+                scratch.rho.clear();
                 let mut rho_sq = 0.0_f64;
-                for (&dwi, &dyi) in dw.iter().zip(dy.iter()) {
-                    let r = dwi * (dyi - tau_p * dwi) * inv_a;
-                    rho_sq += r * r;
-                    rho.push(r);
+                for (&r, &dwi) in rows.iter().zip(scratch.aux_dw.iter()) {
+                    let dyi = y_tilde[r as usize] - y_mean;
+                    let val = dwi * (dyi - tau_p * dwi) * inv_a;
+                    rho_sq += val * val;
+                    scratch.rho.push(val);
                 }
-                let rho_scale = nf * (self.root_y_ss / self.root_w_ss);
+                let rho_scale = nf * (root_y_ss / root_w_ss);
                 if rho_sq <= 64.0 * f64::EPSILON * rho_scale {
-                    return None;
+                    return Ok(false);
                 }
-                Some(PseudoOutcomeStats {
-                    rho,
-                    rho_sq,
-                    aux_dw: Some(dw),
-                    aux_dz: None,
-                })
+                scratch.rho_sq = rho_sq;
+                scratch.score_tol = 64.0 * f64::EPSILON;
+                scratch.has_dw = true;
+                scratch.has_dz = false;
+                scratch.var_w_tol = 64.0 * f64::EPSILON * root_w_ss;
+                Ok(true)
             }
             GrfSplitMode::Iv {
                 y_tilde,
                 w_tilde,
                 z_tilde,
             } => {
-                if self.root_z_ss <= 0.0 || self.root_w_ss <= 0.0 {
-                    return None;
+                if root_z_ss <= 0.0 || root_w_ss <= 0.0 {
+                    return Ok(false);
                 }
-                let y_mean = indices.iter().map(|&i| y_tilde[i]).sum::<f64>() / nf;
-                let w_mean = indices.iter().map(|&i| w_tilde[i]).sum::<f64>() / nf;
-                let z_mean = indices.iter().map(|&i| z_tilde[i]).sum::<f64>() / nf;
-                let mut dz = Vec::with_capacity(n_node);
-                let mut dw = Vec::with_capacity(n_node);
-                let mut dy = Vec::with_capacity(n_node);
+                let y_mean = rows.iter().map(|&r| y_tilde[r as usize]).sum::<f64>() / nf;
+                let w_mean = rows.iter().map(|&r| w_tilde[r as usize]).sum::<f64>() / nf;
+                let z_mean = rows.iter().map(|&r| z_tilde[r as usize]).sum::<f64>() / nf;
+                scratch.aux_dz.clear();
+                scratch.aux_dw.clear();
                 let mut s_zw = 0.0_f64;
                 let mut s_zy = 0.0_f64;
                 let mut s_zz = 0.0_f64;
-                for &i in indices {
-                    let dzi = z_tilde[i] - z_mean;
-                    let dwi = w_tilde[i] - w_mean;
-                    let dyi = y_tilde[i] - y_mean;
-                    dz.push(dzi);
-                    dw.push(dwi);
-                    dy.push(dyi);
+                for &r in rows {
+                    let ru = r as usize;
+                    let dzi = z_tilde[ru] - z_mean;
+                    let dwi = w_tilde[ru] - w_mean;
+                    let dyi = y_tilde[ru] - y_mean;
+                    scratch.aux_dz.push(dzi);
+                    scratch.aux_dw.push(dwi);
                     s_zw += dzi * dwi;
                     s_zy += dzi * dyi;
                     s_zz += dzi * dzi;
                 }
-                let zw_scale = (self.root_z_ss * self.root_w_ss).sqrt();
+                let zw_scale = (root_z_ss * root_w_ss).sqrt();
                 if s_zw.abs() <= 64.0 * f64::EPSILON * zw_scale
-                    || s_zz <= 64.0 * f64::EPSILON * self.root_z_ss
+                    || s_zz <= 64.0 * f64::EPSILON * root_z_ss
                 {
-                    return None;
+                    return Ok(false);
                 }
                 let tau_p = s_zy / s_zw;
                 let inv_a = nf / s_zw;
-                let mut rho = Vec::with_capacity(n_node);
+                scratch.rho.clear();
                 let mut rho_sq = 0.0_f64;
-                for ((&dzi, &dwi), &dyi) in dz.iter().zip(dw.iter()).zip(dy.iter()) {
-                    let r = dzi * (dyi - tau_p * dwi) * inv_a;
-                    rho_sq += r * r;
-                    rho.push(r);
+                for ((&r, &dzi), &dwi) in rows
+                    .iter()
+                    .zip(scratch.aux_dz.iter())
+                    .zip(scratch.aux_dw.iter())
+                {
+                    let dyi = y_tilde[r as usize] - y_mean;
+                    let val = dzi * (dyi - tau_p * dwi) * inv_a;
+                    rho_sq += val * val;
+                    scratch.rho.push(val);
                 }
-                let rho_scale = nf * (self.root_y_ss / self.root_w_ss);
+                let rho_scale = nf * (root_y_ss / root_w_ss);
                 if rho_sq <= 64.0 * f64::EPSILON * rho_scale {
-                    return None;
+                    return Ok(false);
                 }
-                Some(PseudoOutcomeStats {
-                    rho,
-                    rho_sq,
-                    aux_dw: Some(dw),
-                    aux_dz: Some(dz),
-                })
+                scratch.rho_sq = rho_sq;
+                scratch.score_tol = 64.0 * f64::EPSILON;
+                scratch.has_dw = true;
+                scratch.has_dz = true;
+                scratch.var_z_tol = 64.0 * f64::EPSILON * root_z_ss;
+                Ok(true)
             }
-            GrfSplitMode::Quantile { .. } => None,
+            GrfSplitMode::Quantile { y, split_quantiles } => {
+                scratch.sorted_y.clear();
+                scratch.sorted_y.extend(rows.iter().map(|&r| y[r as usize]));
+                scratch.sorted_y.sort_by(f64::total_cmp);
+                if scratch.sorted_y[0] >= scratch.sorted_y[n_node - 1] {
+                    return Ok(false);
+                }
+                scratch.cutoffs.clear();
+                for &q in *split_quantiles {
+                    let pos = ((q * ((n_node - 1) as f64)).round() as usize).min(n_node - 1);
+                    scratch.cutoffs.push(scratch.sorted_y[pos]);
+                }
+                let n_classes = scratch.cutoffs.len() + 1;
+                scratch.total_counts.clear();
+                scratch.total_counts.resize(n_classes, 0);
+                scratch.labels.clear();
+                for &r in rows {
+                    let yi = y[r as usize];
+                    let cls = scratch.cutoffs.iter().filter(|&&c| yi > c).count();
+                    scratch.labels.push(cls);
+                    scratch.total_counts[cls] += 1;
+                }
+                scratch.parent_score = scratch
+                    .total_counts
+                    .iter()
+                    .map(|&c| (c as f64) * (c as f64))
+                    .sum::<f64>()
+                    / nf;
+                Ok(true)
+            }
         }
     }
 
-    fn find_best_gradient_split(
-        &mut self,
-        indices: &[usize],
-        min_child: usize,
-    ) -> Option<(usize, f64)> {
-        let PseudoOutcomeStats {
-            rho,
-            rho_sq,
-            aux_dw,
-            aux_dz,
-        } = self.compute_pseudo_outcomes(indices)?;
-        let score_tol = 64.0 * f64::EPSILON * rho_sq;
-        let var_z_tol = 64.0 * f64::EPSILON * self.root_z_ss;
-        let var_w_tol = 64.0 * f64::EPSILON * self.root_w_ss;
-        let n_node = indices.len();
-        let p = self.x.ncols;
-        let candidate_features: Vec<usize> = if self.mtry < p {
-            self.rng
-                .sample_indices_without_replacement(p, self.mtry)
-                .unwrap_or_else(|_| (0..p).collect())
-        } else {
-            (0..p).collect()
-        };
+    fn score_feature(
+        &self,
+        _node: &NodeSplitContext<'_>,
+        feature: &SortedNumericalFeature<'_>,
+        scratch: &mut Self::Scratch,
+    ) -> Result<Option<NumericalSplitChoice>, Self::Error> {
+        let cuts = feature.distinct_cut_ends;
+        if cuts.is_empty() {
+            return Ok(None);
+        }
+        let order = feature.finite_local_order;
+        let n_node = order.len();
+        let min_child = scratch.min_child;
 
-        let total_w2: f64 = aux_dw
-            .as_ref()
-            .map_or(0.0, |dw| dw.iter().map(|&v| v * v).sum());
-        let total_z2: f64 = aux_dz
-            .as_ref()
-            .map_or(0.0, |dz| dz.iter().map(|&v| v * v).sum());
-
-        let mut best_score = 0.0_f64;
-        let mut best_split: Option<(usize, f64)> = None;
-
-        for feat in candidate_features {
-            let col = &self.x.cols[feat];
-            self.scratch_pairs.clear();
-            // Store (x_value, local_pos) so rho/dw/dz lookup is O(1) contiguous!
-            for (local_pos, &obs) in indices.iter().enumerate() {
-                self.scratch_pairs.push((col[obs], local_pos));
-            }
-            self.scratch_pairs
-                .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-            if self.scratch_pairs[0].0 >= self.scratch_pairs[n_node - 1].0 {
-                continue;
-            }
-
-            let mut sum_rho_l = 0.0_f64;
-            let mut sum_dw_l = 0.0_f64;
-            let mut sum_dw2_l = 0.0_f64;
-            let mut sum_dz_l = 0.0_f64;
-            let mut sum_dz2_l = 0.0_f64;
-
-            for k in 0..(n_node - 1) {
-                let (xk, local_pos) = self.scratch_pairs[k];
-                sum_rho_l += rho[local_pos];
-                if let Some(ref dw) = aux_dw {
-                    let v = dw[local_pos];
-                    sum_dw_l += v;
-                    sum_dw2_l += v * v;
-                }
-                if let Some(ref dz) = aux_dz {
-                    let v = dz[local_pos];
-                    sum_dz_l += v;
-                    sum_dz2_l += v * v;
-                }
-
-                let n_l = k + 1;
-                let n_r = n_node - n_l;
-                if n_l < min_child || n_r < min_child {
-                    continue;
-                }
-                let x_next = self.scratch_pairs[k + 1].0;
-                if xk >= x_next {
-                    continue;
-                }
-
-                let nl_f = n_l as f64;
-                let nr_f = n_r as f64;
-
-                // Enforce non-degenerate treatment/instrument variation in both children.
-                if aux_dz.is_some() {
-                    let var_zl = sum_dz2_l - (sum_dz_l * sum_dz_l) / nl_f;
-                    let var_zr = (total_z2 - sum_dz2_l) - (sum_dz_l * sum_dz_l) / nr_f;
-                    if var_zl <= var_z_tol || var_zr <= var_z_tol {
-                        continue;
+        match self.mode {
+            GrfSplitMode::Regression { .. }
+            | GrfSplitMode::Causal { .. }
+            | GrfSplitMode::Iv { .. } => {
+                let m_cuts = cuts.len();
+                // Cancellation-free reverse pass over `distinct_cut_ends` for right-child
+                // pseudo-outcome sum (exact L<->R symmetry) and instrument / treatment variance.
+                scratch.suffix_rho.resize(m_cuts, 0.0);
+                if scratch.has_dz {
+                    scratch.suffix_dz.resize(m_cuts, 0.0);
+                    scratch.suffix_dz2.resize(m_cuts, 0.0);
+                    let mut sum_rho_r = 0.0_f64;
+                    let mut sum_r = 0.0_f64;
+                    let mut sum2_r = 0.0_f64;
+                    let mut pos = n_node;
+                    for c in (0..m_cuts).rev() {
+                        let cut_k = cuts[c] as usize;
+                        for &lp in &order[cut_k..pos] {
+                            let idx = lp as usize;
+                            sum_rho_r += scratch.rho[idx];
+                            let v = scratch.aux_dz[idx];
+                            sum_r += v;
+                            sum2_r += v * v;
+                        }
+                        scratch.suffix_rho[c] = sum_rho_r;
+                        scratch.suffix_dz[c] = sum_r;
+                        scratch.suffix_dz2[c] = sum2_r;
+                        pos = cut_k;
                     }
-                } else if aux_dw.is_some() {
-                    let var_wl = sum_dw2_l - (sum_dw_l * sum_dw_l) / nl_f;
-                    let var_wr = (total_w2 - sum_dw2_l) - (sum_dw_l * sum_dw_l) / nr_f;
-                    if var_wl <= var_w_tol || var_wr <= var_w_tol {
-                        continue;
+                } else if scratch.has_dw {
+                    scratch.suffix_dw.resize(m_cuts, 0.0);
+                    scratch.suffix_dw2.resize(m_cuts, 0.0);
+                    let mut sum_rho_r = 0.0_f64;
+                    let mut sum_r = 0.0_f64;
+                    let mut sum2_r = 0.0_f64;
+                    let mut pos = n_node;
+                    for c in (0..m_cuts).rev() {
+                        let cut_k = cuts[c] as usize;
+                        for &lp in &order[cut_k..pos] {
+                            let idx = lp as usize;
+                            sum_rho_r += scratch.rho[idx];
+                            let v = scratch.aux_dw[idx];
+                            sum_r += v;
+                            sum2_r += v * v;
+                        }
+                        scratch.suffix_rho[c] = sum_rho_r;
+                        scratch.suffix_dw[c] = sum_r;
+                        scratch.suffix_dw2[c] = sum2_r;
+                        pos = cut_k;
+                    }
+                } else {
+                    let mut sum_rho_r = 0.0_f64;
+                    let mut pos = n_node;
+                    for c in (0..m_cuts).rev() {
+                        let cut_k = cuts[c] as usize;
+                        for &lp in &order[cut_k..pos] {
+                            sum_rho_r += scratch.rho[lp as usize];
+                        }
+                        scratch.suffix_rho[c] = sum_rho_r;
+                        pos = cut_k;
                     }
                 }
 
-                // Exact ATW (2019) Eq. 11 pseudo-outcome heterogeneity score (sum(rho) == 0).
-                let score = (sum_rho_l * sum_rho_l) * (1.0 / nl_f + 1.0 / nr_f);
-                if score > best_score + score_tol {
-                    best_score = score;
-                    best_split = Some((feat, midpoint(xk, x_next)));
+                let mut sum_rho_l = 0.0_f64;
+                let mut sum_dw_l = 0.0_f64;
+                let mut sum_dw2_l = 0.0_f64;
+                let mut sum_dz_l = 0.0_f64;
+                let mut sum_dz2_l = 0.0_f64;
+                let mut prev_k = 0usize;
+                let mut best_score = scratch.node_best_score;
+                let mut best_cut: Option<u32> = None;
+
+                for (c, &cut_u32) in cuts.iter().enumerate() {
+                    let cut_k = cut_u32 as usize;
+                    for &lp in &order[prev_k..cut_k] {
+                        let idx = lp as usize;
+                        sum_rho_l += scratch.rho[idx];
+                        if scratch.has_dz {
+                            let v = scratch.aux_dz[idx];
+                            sum_dz_l += v;
+                            sum_dz2_l += v * v;
+                        } else if scratch.has_dw {
+                            let v = scratch.aux_dw[idx];
+                            sum_dw_l += v;
+                            sum_dw2_l += v * v;
+                        }
+                    }
+                    prev_k = cut_k;
+
+                    let n_l = cut_k;
+                    let n_r = n_node - n_l;
+                    if n_l < min_child || n_r < min_child {
+                        continue;
+                    }
+                    let nl_f = n_l as f64;
+                    let nr_f = n_r as f64;
+
+                    if scratch.has_dz {
+                        let var_zl = (sum_dz2_l - (sum_dz_l * sum_dz_l) / nl_f).max(0.0);
+                        let s_r = scratch.suffix_dz[c];
+                        let var_zr = (scratch.suffix_dz2[c] - (s_r * s_r) / nr_f).max(0.0);
+                        if var_zl <= scratch.var_z_tol || var_zr <= scratch.var_z_tol {
+                            continue;
+                        }
+                    } else if scratch.has_dw {
+                        let var_wl = (sum_dw2_l - (sum_dw_l * sum_dw_l) / nl_f).max(0.0);
+                        let s_r = scratch.suffix_dw[c];
+                        let var_wr = (scratch.suffix_dw2[c] - (s_r * s_r) / nr_f).max(0.0);
+                        if var_wl <= scratch.var_w_tol || var_wr <= scratch.var_w_tol {
+                            continue;
+                        }
+                    }
+
+                    // Symmetric, scale-invariant ATW (2019) Eq. 11 heterogeneity score in [0, 1]:
+                    // ((n_l * n_r) / n) * (mean_l - mean_r)^2 / ||rho||_2^2.
+                    let diff = (sum_rho_l / nl_f) - (scratch.suffix_rho[c] / nr_f);
+                    let score =
+                        (((nl_f * nr_f) / (n_node as f64)) * (diff * diff)) / scratch.rho_sq;
+                    if score.is_finite() && score > best_score + scratch.score_tol {
+                        best_score = score;
+                        best_cut = Some(cut_u32);
+                    }
+                }
+
+                if let Some(k) = best_cut {
+                    scratch.node_best_score = best_score;
+                    Ok(Some(NumericalSplitChoice {
+                        finite_left_len: k,
+                        missing_left: None,
+                        score: best_score,
+                    }))
+                } else {
+                    Ok(None)
+                }
+            }
+            GrfSplitMode::Quantile { .. } => {
+                let n_classes = scratch.total_counts.len();
+                scratch.left_counts.clear();
+                scratch.left_counts.resize(n_classes, 0);
+
+                let mut prev_k = 0usize;
+                let mut best_gain = scratch.node_best_score;
+                let mut best_cut: Option<u32> = None;
+
+                for &cut_u32 in cuts {
+                    let cut_k = cut_u32 as usize;
+                    for &lp in &order[prev_k..cut_k] {
+                        scratch.left_counts[scratch.labels[lp as usize]] += 1;
+                    }
+                    prev_k = cut_k;
+
+                    let n_l = cut_k;
+                    let n_r = n_node - n_l;
+                    if n_l < min_child || n_r < min_child {
+                        continue;
+                    }
+
+                    let mut sq_l = 0.0_f64;
+                    let mut sq_r = 0.0_f64;
+                    for c in 0..n_classes {
+                        let lc = scratch.left_counts[c] as f64;
+                        let rc = (scratch.total_counts[c] - scratch.left_counts[c]) as f64;
+                        sq_l += lc * lc;
+                        sq_r += rc * rc;
+                    }
+                    let gain = sq_l / (n_l as f64) + sq_r / (n_r as f64) - scratch.parent_score;
+                    if gain.is_finite() && gain > best_gain + 1e-15 {
+                        best_gain = gain;
+                        best_cut = Some(cut_u32);
+                    }
+                }
+
+                if let Some(k) = best_cut {
+                    scratch.node_best_score = best_gain;
+                    Ok(Some(NumericalSplitChoice {
+                        finite_left_len: k,
+                        missing_left: None,
+                        score: best_gain,
+                    }))
+                } else {
+                    Ok(None)
                 }
             }
         }
-        best_split
-    }
-
-    /// Exact Athey–Tibshirani–Wager (2019) Section 5 relabeled multi-quantile split finder.
-    fn find_best_quantile_split(
-        &mut self,
-        indices: &[usize],
-        y: &[f64],
-        split_quantiles: &[f64],
-        min_child: usize,
-    ) -> Option<(usize, f64)> {
-        let n_node = indices.len();
-        let mut sorted_y: Vec<f64> = indices.iter().map(|&i| y[i]).collect();
-        sorted_y.sort_by(f64::total_cmp);
-        if sorted_y[0] >= sorted_y[n_node - 1] {
-            return None;
-        }
-
-        let cutoffs: Vec<f64> = split_quantiles
-            .iter()
-            .map(|&q| {
-                let pos = ((q * ((n_node - 1) as f64)).round() as usize).min(n_node - 1);
-                sorted_y[pos]
-            })
-            .collect();
-
-        let n_classes = cutoffs.len() + 1;
-        let mut labels = Vec::with_capacity(n_node);
-        let mut total_counts = vec![0usize; n_classes];
-        for &obs in indices {
-            let yi = y[obs];
-            let cls = cutoffs.iter().filter(|&&c| yi > c).count();
-            labels.push(cls);
-            total_counts[cls] += 1;
-        }
-
-        let parent_score: f64 = total_counts
-            .iter()
-            .map(|&c| (c as f64) * (c as f64))
-            .sum::<f64>()
-            / (n_node as f64);
-
-        let p = self.x.ncols;
-        let candidate_features: Vec<usize> = if self.mtry < p {
-            self.rng
-                .sample_indices_without_replacement(p, self.mtry)
-                .unwrap_or_else(|_| (0..p).collect())
-        } else {
-            (0..p).collect()
-        };
-
-        let mut best_gain = 0.0_f64;
-        let mut best_split: Option<(usize, f64)> = None;
-        let mut left_counts = vec![0usize; n_classes];
-
-        for feat in candidate_features {
-            let col = &self.x.cols[feat];
-            self.scratch_pairs.clear();
-            for (local_pos, &obs) in indices.iter().enumerate() {
-                self.scratch_pairs.push((col[obs], local_pos));
-            }
-            self.scratch_pairs
-                .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-            if self.scratch_pairs[0].0 >= self.scratch_pairs[n_node - 1].0 {
-                continue;
-            }
-
-            left_counts.fill(0);
-            for k in 0..(n_node - 1) {
-                let (xk, local_pos) = self.scratch_pairs[k];
-                left_counts[labels[local_pos]] += 1;
-
-                let n_l = k + 1;
-                let n_r = n_node - n_l;
-                if n_l < min_child || n_r < min_child {
-                    continue;
-                }
-                let x_next = self.scratch_pairs[k + 1].0;
-                if xk >= x_next {
-                    continue;
-                }
-
-                let mut sq_l = 0.0_f64;
-                let mut sq_r = 0.0_f64;
-                for c in 0..n_classes {
-                    let lc = left_counts[c] as f64;
-                    let rc = (total_counts[c] - left_counts[c]) as f64;
-                    sq_l += lc * lc;
-                    sq_r += rc * rc;
-                }
-                let gain = sq_l / (n_l as f64) + sq_r / (n_r as f64) - parent_score;
-                if gain > best_gain + 1e-15 {
-                    best_gain = gain;
-                    best_split = Some((feat, midpoint(xk, x_next)));
-                }
-            }
-        }
-        best_split
     }
 }
 
-/// Bottom-up honest pruning for GRF: collapses any internal node whose left or right child
-/// contains zero honest $I_2$ estimation observations.
-fn prune_empty_grf_leaves(nodes: &mut [TreeNode], x: &ColumnMajorFeatures, est_indices: &[usize]) {
-    let m = nodes.len();
-    let mut counts = vec![0usize; m];
-    for &obs in est_indices {
-        let leaf = traverse_col_row(nodes, x, obs);
-        counts[leaf] += 1;
-    }
-    for node_id in (0..m).rev() {
-        if nodes[node_id].feature.is_some() {
-            let l = nodes[node_id].left;
-            let r = nodes[node_id].right;
-            counts[node_id] = counts[l] + counts[r];
-            if counts[l] == 0 || counts[r] == 0 {
-                nodes[node_id].feature = None;
-                nodes[node_id].left = 0;
-                nodes[node_id].right = 0;
-            }
+/// Deterministic BLB half-sample pool & per-tree `(structure_rows, estimation_rows)` draws.
+pub(crate) struct GrfSampleSplits {
+    pub(crate) group_sizes: Vec<usize>,
+    pub(crate) struct_sets: Vec<Vec<u32>>,
+    pub(crate) est_sets: Vec<Vec<u32>>,
+}
+
+/// Deterministic BLB half-sample pool & per-tree `(structure_rows, estimation_rows)` draw.
+///
+/// Exposed `pub(crate)` under `#[cfg(test)]` for the $I_2$ zero-leakage invariance test.
+pub(crate) fn draw_grf_sample_splits(n: usize, config: &GrfConfig) -> SoResult<GrfSampleSplits> {
+    let (n_groups, group_sizes) = config.resolve_groups();
+    let half_n = (n / 2).max(4);
+    let target_sub_n = (((n as f64) * config.sample_fraction).round() as usize).clamp(4, n);
+    let group_streams = SoRng::seed(config.seed).split_streams(n_groups);
+
+    let mut struct_sets = Vec::with_capacity(config.n_trees);
+    let mut est_sets = Vec::with_capacity(config.n_trees);
+
+    for (mut g_rng, &g_size) in group_streams.into_iter().zip(group_sizes.iter()) {
+        let pool: Vec<usize> = if n_groups >= 2 {
+            g_rng.sample_indices_without_replacement(n, half_n)?
+        } else {
+            (0..n).collect()
+        };
+        let sub_n = target_sub_n.min(pool.len()).max(4);
+        let tree_rngs = g_rng.split_streams(g_size);
+        for mut t_rng in tree_rngs {
+            let mut sub: Vec<usize> = if sub_n < pool.len() {
+                let chosen = t_rng.sample_indices_without_replacement(pool.len(), sub_n)?;
+                chosen.into_iter().map(|i| pool[i]).collect()
+            } else {
+                let mut all = pool.clone();
+                t_rng.shuffle(&mut all);
+                all
+            };
+
+            let (struct_idx, est_idx): (Vec<usize>, Vec<usize>) = if config.honesty {
+                let n_split = (((sub.len() as f64) * config.honesty_fraction).round() as usize)
+                    .clamp(2, sub.len() - 2);
+                let est = sub.split_off(n_split);
+                (sub, est)
+            } else {
+                (sub, Vec::new())
+            };
+
+            let s_u32: Vec<u32> = struct_idx
+                .into_iter()
+                .map(|idx| {
+                    u32::try_from(idx).map_err(|_| {
+                        SoError::InvalidInput(format!("GRF: row index {idx} exceeds u32::MAX"))
+                    })
+                })
+                .collect::<SoResult<_>>()?;
+            let e_u32: Vec<u32> = est_idx
+                .into_iter()
+                .map(|idx| {
+                    u32::try_from(idx).map_err(|_| {
+                        SoError::InvalidInput(format!("GRF: row index {idx} exceeds u32::MAX"))
+                    })
+                })
+                .collect::<SoResult<_>>()?;
+
+            struct_sets.push(s_u32);
+            est_sets.push(e_u32);
         }
-        nodes[node_id].n_samples = counts[node_id];
-        nodes[node_id].n_weighted = counts[node_id] as f64;
     }
+
+    Ok(GrfSampleSplits {
+        group_sizes,
+        struct_sets,
+        est_sets,
+    })
 }
 
 /// Internal ensemble core shared across all 4 GRF forest estimators.
@@ -652,161 +758,220 @@ fn prune_empty_grf_leaves(nodes: &mut [TreeNode], x: &ColumnMajorFeatures, est_i
 struct GrfForestCore {
     n_features: usize,
     n_train: usize,
-    trees: Vec<Vec<TreeNode>>,
-    leaf_tables: Vec<TreeLeafTable>,
+    #[serde(with = "arbor_ensemble_serde")]
+    ensemble: TreeEnsemble,
+    leaf_membership: CsrLeafMembership,
     group_sizes: Vec<usize>,
     variable_importances: Vec<f64>,
     config: GrfConfig,
 }
 
 impl GrfForestCore {
-    fn fit(
-        cols: &ColumnMajorFeatures,
-        mode: &GrfSplitMode<'_>,
-        config: &GrfConfig,
-    ) -> SoResult<Self> {
-        let n = cols.nrows;
-        let p = cols.ncols;
+    fn validate(&self, context: &str) -> Result<(), String> {
+        if self.ensemble.n_features() != self.n_features {
+            return Err(format!(
+                "{context}: ensemble.n_features() ({}) != n_features ({})",
+                self.ensemble.n_features(),
+                self.n_features
+            ));
+        }
+        self.leaf_membership.validate(&self.ensemble)?;
+        if self.leaf_membership.n_train_rows != self.n_train {
+            return Err(format!(
+                "{context}: leaf_membership.n_train_rows ({}) != n_train ({})",
+                self.leaf_membership.n_train_rows, self.n_train
+            ));
+        }
+        if self.group_sizes.is_empty() || self.group_sizes.contains(&0) {
+            return Err(format!(
+                "{context}: group_sizes must be non-empty and strictly positive"
+            ));
+        }
+        let group_sum = self
+            .group_sizes
+            .iter()
+            .try_fold(0usize, |acc, &g| acc.checked_add(g));
+        if group_sum != Some(self.ensemble.num_trees()) {
+            return Err(format!(
+                "{context}: group_sizes sum ({group_sum:?}) != n_trees ({})",
+                self.ensemble.num_trees()
+            ));
+        }
+        if self.variable_importances.len() != self.n_features {
+            return Err(format!(
+                "{context}: variable_importances.len() ({}) != n_features ({})",
+                self.variable_importances.len(),
+                self.n_features
+            ));
+        }
+        Ok(())
+    }
+
+    fn fit(x: MatRef<'_, f64>, mode: &GrfSplitMode<'_>, config: &GrfConfig) -> SoResult<Self> {
+        const CTX: &str = "GrfForestCore::fit";
+        let (n, p) = (x.nrows(), x.ncols());
         config.validate(n, p)?;
         let mtry = config.resolve_mtry(p);
-        let (n_groups, group_sizes) = config.resolve_groups();
+        let GrfSampleSplits {
+            group_sizes,
+            struct_sets,
+            est_sets,
+        } = draw_grf_sample_splits(n, config)?;
 
-        let half_n = (n / 2).max(4);
-        let target_sub_n = (((n as f64) * config.sample_fraction).round() as usize).clamp(4, n);
-        let group_streams = SoRng::seed(config.seed).split_streams(n_groups);
+        // Losslessly rescale extreme split targets (`|v| < 1e-100` or `> 1e100`) by exact
+        // powers of two so squared sums never underflow or overflow during splitting.
+        let mut y_buf = Vec::new();
+        let mut w_buf = Vec::new();
+        let mut z_buf = Vec::new();
+        let cond_mode = match *mode {
+            GrfSplitMode::Regression { y } => GrfSplitMode::Regression {
+                y: scale_slice_pow2_if_extreme(y, &mut y_buf),
+            },
+            GrfSplitMode::Causal { y_tilde, w_tilde } => GrfSplitMode::Causal {
+                y_tilde: scale_slice_pow2_if_extreme(y_tilde, &mut y_buf),
+                w_tilde: scale_slice_pow2_if_extreme(w_tilde, &mut w_buf),
+            },
+            GrfSplitMode::Iv {
+                y_tilde,
+                w_tilde,
+                z_tilde,
+            } => GrfSplitMode::Iv {
+                y_tilde: scale_slice_pow2_if_extreme(y_tilde, &mut y_buf),
+                w_tilde: scale_slice_pow2_if_extreme(w_tilde, &mut w_buf),
+                z_tilde: scale_slice_pow2_if_extreme(z_tilde, &mut z_buf),
+            },
+            GrfSplitMode::Quantile { y, split_quantiles } => GrfSplitMode::Quantile {
+                y: scale_slice_pow2_if_extreme(y, &mut y_buf),
+                split_quantiles,
+            },
+        };
 
-        // Pre-draw deterministic half-samples per BLB group, then build all trees in parallel.
-        struct TreeTask {
-            rng: SoRng,
-            pool: Vec<usize>,
-            sub_n: usize,
-        }
-
-        let mut tasks = Vec::with_capacity(config.n_trees);
-        for (g_idx, (mut g_rng, &g_size)) in group_streams
-            .into_iter()
-            .zip(group_sizes.iter())
-            .enumerate()
-        {
-            let pool: Vec<usize> = if n_groups >= 2 {
-                g_rng.sample_indices_without_replacement(n, half_n)?
-            } else {
-                (0..n).collect()
-            };
-            let sub_n = target_sub_n.min(pool.len()).max(4);
-            let tree_rngs = g_rng.split_streams(g_size);
-            for (local_b, t_rng) in tree_rngs.into_iter().enumerate() {
-                let _ = (g_idx, local_b);
-                tasks.push(TreeTask {
-                    rng: t_rng,
-                    pool: pool.clone(),
-                    sub_n,
-                });
-            }
-        }
-
-        let built: Vec<SoResult<BuiltGrfTree>> = tasks
-            .into_par_iter()
-            .map(|mut task| {
-                let mut sub = if task.sub_n < task.pool.len() {
-                    let chosen = task
-                        .rng
-                        .sample_indices_without_replacement(task.pool.len(), task.sub_n)?;
-                    chosen.into_iter().map(|i| task.pool[i]).collect::<Vec<_>>()
-                } else {
-                    let mut all = task.pool;
-                    task.rng.shuffle(&mut all);
-                    all
-                };
-
-                let (mut struct_idx, est_idx): (Vec<usize>, Vec<usize>) = if config.honesty {
-                    let n_split = (((sub.len() as f64) * config.honesty_fraction).round() as usize)
-                        .clamp(2, sub.len() - 2);
-                    let est = sub.split_off(n_split);
-                    (sub, est)
-                } else {
-                    let est = sub.clone();
-                    (sub, est)
-                };
-
-                let (root_y_ss, root_w_ss, root_z_ss) = match mode {
-                    GrfSplitMode::Regression { y } | GrfSplitMode::Quantile { y, .. } => {
-                        (indexed_centered_ss(y, &struct_idx), 0.0, 0.0)
-                    }
-                    GrfSplitMode::Causal { y_tilde, w_tilde } => (
-                        indexed_centered_ss(y_tilde, &struct_idx),
-                        indexed_centered_ss(w_tilde, &struct_idx),
-                        0.0,
-                    ),
-                    GrfSplitMode::Iv {
-                        y_tilde,
-                        w_tilde,
-                        z_tilde,
-                    } => (
-                        indexed_centered_ss(y_tilde, &struct_idx),
-                        indexed_centered_ss(w_tilde, &struct_idx),
-                        indexed_centered_ss(z_tilde, &struct_idx),
-                    ),
-                };
-
-                let mut builder = GrfTreeBuilder {
-                    x: cols,
-                    mode,
-                    config,
-                    mtry,
-                    root_y_ss,
-                    root_w_ss,
-                    root_z_ss,
-                    nodes: Vec::with_capacity(64),
-                    depth_weighted_splits: vec![0.0_f64; p],
-                    scratch_pairs: Vec::with_capacity(struct_idx.len()),
-                    rng: &mut task.rng,
-                };
-                let _ = builder.build_node(&mut struct_idx, 0);
-                let mut nodes = builder.nodes;
-                if config.honesty {
-                    prune_empty_grf_leaves(&mut nodes, cols, &est_idx);
+        // Per-tree root variance scales computed strictly on each tree's root I_1 (`struct_sets[t]`).
+        let tree_root_ss: Vec<(f64, f64, f64)> = struct_sets
+            .iter()
+            .map(|s_rows| match &cond_mode {
+                GrfSplitMode::Regression { y } | GrfSplitMode::Quantile { y, .. } => {
+                    (indexed_centered_ss_u32(y, s_rows), 0.0, 0.0)
                 }
-                let leaf_table = TreeLeafTable::build(&nodes, cols, &est_idx, None);
-                Ok(BuiltGrfTree {
-                    nodes,
-                    leaf_table,
-                    importances: builder.depth_weighted_splits,
-                })
+                GrfSplitMode::Causal { y_tilde, w_tilde } => (
+                    indexed_centered_ss_u32(y_tilde, s_rows),
+                    indexed_centered_ss_u32(w_tilde, s_rows),
+                    0.0,
+                ),
+                GrfSplitMode::Iv {
+                    y_tilde,
+                    w_tilde,
+                    z_tilde,
+                } => (
+                    indexed_centered_ss_u32(y_tilde, s_rows),
+                    indexed_centered_ss_u32(w_tilde, s_rows),
+                    indexed_centered_ss_u32(z_tilde, s_rows),
+                ),
             })
             .collect();
 
-        let mut trees = Vec::with_capacity(config.n_trees);
-        let mut leaf_tables = Vec::with_capacity(config.n_trees);
-        let mut imp_acc = vec![0.0_f64; p];
+        let sample_splits: Vec<TreeSampleSplit<'_>> = if config.honesty {
+            struct_sets
+                .iter()
+                .zip(est_sets.iter())
+                .map(|(s, e)| TreeSampleSplit::Honest {
+                    structure_rows: s.as_slice(),
+                    estimation_rows: e.as_slice(),
+                })
+                .collect()
+        } else {
+            struct_sets
+                .iter()
+                .map(|s| TreeSampleSplit::InBag { rows: s.as_slice() })
+                .collect()
+        };
 
-        for item in built {
-            let tree = item?;
-            for (slot, &v) in imp_acc.iter_mut().zip(tree.importances.iter()) {
-                *slot += v;
+        let n_trees_u32 = u32::try_from(config.n_trees).map_err(|_| {
+            SoError::InvalidInput(format!(
+                "GrfConfig::n_trees {} exceeds u32::MAX",
+                config.n_trees
+            ))
+        })?;
+        let max_depth = if config.max_depth > MAX_FOREST_DEPTH as usize {
+            None
+        } else {
+            Some(config.max_depth as u32)
+        };
+        let min_leaf = u32::try_from(config.min_node_size).unwrap_or(u32::MAX);
+        let min_split =
+            u32::try_from(config.min_node_size.saturating_mul(2).max(2)).unwrap_or(u32::MAX);
+        let threads = arbor_threads();
+
+        let builder = ExactCustomForestBuilder::new(n_trees_u32)
+            .with_max_depth(max_depth)
+            .with_min_samples_leaf(min_leaf)
+            .with_min_samples_split(min_split)
+            .with_max_features(MaxFeatures::Count(mtry))
+            .with_min_split_score(0.0)
+            .with_leaf_membership(true)
+            .with_threads(threads)
+            .with_seed(config.seed)
+            .with_deterministic(true);
+
+        let rule = GrfSplitRule {
+            mode: &cond_mode,
+            min_node_size: config.min_node_size,
+            alpha_imbalance: config.alpha_imbalance,
+            tree_root_ss,
+        };
+
+        let mut x_scratch = Vec::new();
+        let block = feature_block(CTX, x, None, &mut x_scratch)?;
+        let pool = ThreadPool::new(threads).map_err(|e| arbor_err(CTX, e))?;
+
+        let fitted = builder
+            .fit_block_with_pool(block, &sample_splits, &rule, None, None, &pool)
+            .map_err(|err| match err {
+                CustomFitError::Arbor(e) => arbor_err(CTX, e),
+                CustomFitError::Rule(e) => e,
+            })?;
+
+        let (ensemble, leaf_membership_opt, _split_score_mdi) = fitted.into_parts();
+        let raw_mem = leaf_membership_opt.ok_or_else(|| {
+            SoError::InvalidInput(format!("{CTX}: leaf membership unexpectedly absent"))
+        })?;
+        let leaf_membership = CsrLeafMembership::from_forest_membership(&raw_mem, None, n)?;
+
+        // R `grf` depth-decayed split-frequency variable importances from `ensemble.trees()`:
+        // each internal node at depth `d` contributes `(d + 1)^(-2)` to its split feature.
+        let mut imp_acc = vec![0.0_f64; p];
+        for tree in ensemble.trees() {
+            for node in tree.nodes() {
+                if !node.is_leaf() {
+                    let d = usize::from(node.depth) + 1;
+                    imp_acc[node.feature as usize] += 1.0 / ((d * d) as f64);
+                }
             }
-            trees.push(tree.nodes);
-            leaf_tables.push(tree.leaf_table);
         }
         normalize_importances(&mut imp_acc);
 
         Ok(Self {
             n_features: p,
             n_train: n,
-            trees,
-            leaf_tables,
+            ensemble,
+            leaf_membership,
             group_sizes,
             variable_importances: imp_acc,
             config: config.clone(),
         })
     }
 
-    fn forest_weights(&self, x_query: MatRef<'_, f64>) -> SparseForestWeights {
-        compute_sparse_forest_weights(&self.trees, &self.leaf_tables, self.n_train, x_query)
+    fn forest_weights(
+        &self,
+        context: &str,
+        x_query: MatRef<'_, f64>,
+    ) -> SoResult<SparseForestWeights> {
+        self.leaf_membership
+            .compute_sparse_weights(context, &self.ensemble, x_query)
     }
 
     /// Compute the Bootstrap-of-Little-Bags (BLB) debiased half-sample standard error from
-    /// per-tree linearized influence scores `psi_per_tree` (length == `self.trees.len()`).
+    /// per-tree linearized influence scores `psi_per_tree` (length == `self.ensemble.num_trees()`).
     fn blb_std_error(&self, psi_per_tree: &[f64]) -> f64 {
         let g = self.group_sizes.len();
         if g < 2 {
@@ -939,12 +1104,38 @@ fn default_grf_nuisance_learner() -> RandomForestRegressorFactory {
 // 1. GrfRegressionForest
 // ============================================================================
 
+#[derive(Deserialize)]
+struct RawGrfRegressionForest {
+    core: GrfForestCore,
+    y_train: Vec<f64>,
+}
+
 /// Generalized Random Forest for conditional mean regression with Athey–Imbens honesty
 /// and Bootstrap-of-Little-Bags (BLB) pointwise standard errors & confidence intervals.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawGrfRegressionForest")]
 pub struct GrfRegressionForest {
     core: GrfForestCore,
     y_train: Vec<f64>,
+}
+
+impl TryFrom<RawGrfRegressionForest> for GrfRegressionForest {
+    type Error = String;
+
+    fn try_from(raw: RawGrfRegressionForest) -> Result<Self, Self::Error> {
+        raw.core.validate("GrfRegressionForest")?;
+        if raw.y_train.len() != raw.core.n_train {
+            return Err(format!(
+                "GrfRegressionForest: y_train.len() ({}) != n_train_rows ({})",
+                raw.y_train.len(),
+                raw.core.n_train
+            ));
+        }
+        Ok(Self {
+            core: raw.core,
+            y_train: raw.y_train,
+        })
+    }
 }
 
 impl GrfRegressionForest {
@@ -966,9 +1157,8 @@ impl GrfRegressionForest {
         validate_finite_slice("y", y)?;
         config.validate(n, p)?;
 
-        let cols = ColumnMajorFeatures::from_mat(x);
         let mode = GrfSplitMode::Regression { y };
-        let core = GrfForestCore::fit(&cols, &mode, config)?;
+        let core = GrfForestCore::fit(x, &mode, config)?;
         Ok(Self {
             core,
             y_train: y.to_vec(),
@@ -981,17 +1171,25 @@ impl GrfRegressionForest {
     ///
     /// Returns [`SoError`] on column mismatch or non-finite inputs.
     pub fn predict(&self, x: MatRef<'_, f64>) -> SoResult<Vec<f64>> {
-        validate_predict_x("GrfRegressionForest::predict", x, self.core.n_features)?;
-        let inv_b = 1.0 / (self.core.trees.len() as f64);
-        let preds: Vec<f64> = (0..x.nrows())
+        const CTX: &str = "GrfRegressionForest::predict";
+        validate_predict_x(CTX, x, self.core.n_features)?;
+        let n_q = x.nrows();
+        if n_q == 0 {
+            return Ok(Vec::new());
+        }
+        let all_leaves = route_forest_leaves(CTX, &self.core.ensemble, x)?;
+        let n_trees = self.core.ensemble.num_trees();
+        let inv_b = 1.0 / (n_trees as f64);
+
+        let preds: Vec<f64> = (0..n_q)
             .into_par_iter()
             .map(|q| {
                 let mut est = 0.0_f64;
-                for (nodes, table) in self.core.trees.iter().zip(self.core.leaf_tables.iter()) {
-                    let leaf = traverse_mat_row(nodes, x, q);
+                for (t, tree_lids) in all_leaves.iter().enumerate() {
+                    let (idxs, ws) = self.core.leaf_membership.leaf_members(t, tree_lids[q]);
                     let mut leaf_mean = 0.0_f64;
-                    for &(obs_idx, w) in table.leaf_entries(leaf) {
-                        leaf_mean += w * self.y_train[obs_idx];
+                    for (&obs_idx, &w) in idxs.iter().zip(ws.iter()) {
+                        leaf_mean += w * self.y_train[obs_idx as usize];
                     }
                     est += leaf_mean;
                 }
@@ -1007,24 +1205,26 @@ impl GrfRegressionForest {
     ///
     /// Returns [`SoError`] on invalid `alpha`, column mismatch, or non-finite inputs.
     pub fn predict_with_se(&self, x: MatRef<'_, f64>, alpha: f64) -> SoResult<GrfPrediction> {
-        validate_predict_x(
-            "GrfRegressionForest::predict_with_se",
-            x,
-            self.core.n_features,
-        )?;
-        let n_trees = self.core.trees.len();
+        const CTX: &str = "GrfRegressionForest::predict_with_se";
+        validate_predict_x(CTX, x, self.core.n_features)?;
+        let n_q = x.nrows();
+        if n_q == 0 {
+            return build_grf_prediction(Vec::new(), Vec::new(), alpha);
+        }
+        let all_leaves = route_forest_leaves(CTX, &self.core.ensemble, x)?;
+        let n_trees = self.core.ensemble.num_trees();
         let inv_b = 1.0 / (n_trees as f64);
 
-        let pairs: Vec<(f64, f64)> = (0..x.nrows())
+        let pairs: Vec<(f64, f64)> = (0..n_q)
             .into_par_iter()
             .map(|q| {
                 let mut tree_vals = Vec::with_capacity(n_trees);
                 let mut sum = 0.0_f64;
-                for (nodes, table) in self.core.trees.iter().zip(self.core.leaf_tables.iter()) {
-                    let leaf = traverse_mat_row(nodes, x, q);
+                for (t, tree_lids) in all_leaves.iter().enumerate() {
+                    let (idxs, ws) = self.core.leaf_membership.leaf_members(t, tree_lids[q]);
                     let mut leaf_mean = 0.0_f64;
-                    for &(obs_idx, w) in table.leaf_entries(leaf) {
-                        leaf_mean += w * self.y_train[obs_idx];
+                    for (&obs_idx, &w) in idxs.iter().zip(ws.iter()) {
+                        leaf_mean += w * self.y_train[obs_idx as usize];
                     }
                     tree_vals.push(leaf_mean);
                     sum += leaf_mean;
@@ -1048,12 +1248,9 @@ impl GrfRegressionForest {
     ///
     /// Returns [`SoError`] on column mismatch or non-finite inputs.
     pub fn forest_weights(&self, x: MatRef<'_, f64>) -> SoResult<SparseForestWeights> {
-        validate_predict_x(
-            "GrfRegressionForest::forest_weights",
-            x,
-            self.core.n_features,
-        )?;
-        Ok(self.core.forest_weights(x))
+        const CTX: &str = "GrfRegressionForest::forest_weights";
+        validate_predict_x(CTX, x, self.core.n_features)?;
+        self.core.forest_weights(CTX, x)
     }
 
     /// Depth-weighted normalized variable importances.
@@ -1065,7 +1262,12 @@ impl GrfRegressionForest {
     /// Number of trees in the fitted forest.
     #[must_use]
     pub fn n_trees(&self) -> usize {
-        self.core.trees.len()
+        self.core.ensemble.num_trees()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_ensemble(&self) -> &TreeEnsemble {
+        &self.core.ensemble
     }
 }
 
@@ -1079,13 +1281,41 @@ impl Predictor for GrfRegressionForest {
 // 2. GrfQuantileForest
 // ============================================================================
 
+#[derive(Deserialize)]
+struct RawGrfQuantileForest {
+    core: GrfForestCore,
+    y_train: Vec<f64>,
+    split_quantiles: Vec<f64>,
+}
+
 /// Generalized Random Forest for conditional quantiles using relabeled multi-quantile
 /// splitting and exact forest-weighted conditional CDF inversion (ATW 2019, Section 5).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawGrfQuantileForest")]
 pub struct GrfQuantileForest {
     core: GrfForestCore,
     y_train: Vec<f64>,
     split_quantiles: Vec<f64>,
+}
+
+impl TryFrom<RawGrfQuantileForest> for GrfQuantileForest {
+    type Error = String;
+
+    fn try_from(raw: RawGrfQuantileForest) -> Result<Self, Self::Error> {
+        raw.core.validate("GrfQuantileForest")?;
+        if raw.y_train.len() != raw.core.n_train {
+            return Err(format!(
+                "GrfQuantileForest: y_train.len() ({}) != n_train_rows ({})",
+                raw.y_train.len(),
+                raw.core.n_train
+            ));
+        }
+        Ok(Self {
+            core: raw.core,
+            y_train: raw.y_train,
+            split_quantiles: raw.split_quantiles,
+        })
+    }
 }
 
 impl GrfQuantileForest {
@@ -1134,12 +1364,11 @@ impl GrfQuantileForest {
         qs.sort_by(f64::total_cmp);
         qs.dedup();
 
-        let cols = ColumnMajorFeatures::from_mat(x);
         let mode = GrfSplitMode::Quantile {
             y,
             split_quantiles: &qs,
         };
-        let core = GrfForestCore::fit(&cols, &mode, config)?;
+        let core = GrfForestCore::fit(x, &mode, config)?;
         Ok(Self {
             core,
             y_train: y.to_vec(),
@@ -1154,11 +1383,8 @@ impl GrfQuantileForest {
     ///
     /// Returns [`SoError`] on empty/invalid `taus`, column mismatch, or non-finite inputs.
     pub fn predict_quantiles(&self, x: MatRef<'_, f64>, taus: &[f64]) -> SoResult<Mat<f64>> {
-        validate_predict_x(
-            "GrfQuantileForest::predict_quantiles",
-            x,
-            self.core.n_features,
-        )?;
+        const CTX: &str = "GrfQuantileForest::predict_quantiles";
+        validate_predict_x(CTX, x, self.core.n_features)?;
         if taus.is_empty() {
             return Err(SoError::InvalidInput(
                 "GrfQuantileForest::predict_quantiles requires at least one quantile `tau`"
@@ -1169,9 +1395,12 @@ impl GrfQuantileForest {
             validate_probability("GrfQuantileForest::tau", tau)?;
         }
 
-        let weights = self.core.forest_weights(x);
         let n_q = x.nrows();
         let k = taus.len();
+        if n_q == 0 {
+            return Ok(Mat::zeros(0, k));
+        }
+        let weights = self.core.forest_weights(CTX, x)?;
 
         let rows: Vec<Vec<f64>> = (0..n_q)
             .into_par_iter()
@@ -1209,8 +1438,9 @@ impl GrfQuantileForest {
     ///
     /// Returns [`SoError`] on column mismatch or non-finite inputs.
     pub fn forest_weights(&self, x: MatRef<'_, f64>) -> SoResult<SparseForestWeights> {
-        validate_predict_x("GrfQuantileForest::forest_weights", x, self.core.n_features)?;
-        Ok(self.core.forest_weights(x))
+        const CTX: &str = "GrfQuantileForest::forest_weights";
+        validate_predict_x(CTX, x, self.core.n_features)?;
+        self.core.forest_weights(CTX, x)
     }
 
     /// Quantile levels used during relabeled tree splitting.
@@ -1230,10 +1460,23 @@ impl GrfQuantileForest {
 // 3. GrfCausalForest (Athey, Tibshirani & Wager 2019 Flagship CATE Forest)
 // ============================================================================
 
+#[derive(Deserialize)]
+struct RawGrfCausalForest {
+    core: GrfForestCore,
+    y_tilde: Vec<f64>,
+    w_tilde: Vec<f64>,
+    global_ate: f64,
+    #[serde(default)]
+    w_var_scale: f64,
+    y_hat: Option<Vec<f64>>,
+    w_hat: Option<Vec<f64>>,
+}
+
 /// Generalized Random Forest Causal Forest for heterogeneous Conditional Average Treatment
 /// Effects (CATE) $\tau(x) = \mathbb{E}[Y(1) - Y(0) \mid X = x]$ with Robinson orthogonal
 /// gradient splitting, local weighted Robinson estimation, and BLB variance inference.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawGrfCausalForest")]
 pub struct GrfCausalForest {
     core: GrfForestCore,
     y_tilde: Vec<f64>,
@@ -1243,6 +1486,31 @@ pub struct GrfCausalForest {
     w_var_scale: f64,
     y_hat: Option<Vec<f64>>,
     w_hat: Option<Vec<f64>>,
+}
+
+impl TryFrom<RawGrfCausalForest> for GrfCausalForest {
+    type Error = String;
+
+    fn try_from(raw: RawGrfCausalForest) -> Result<Self, Self::Error> {
+        raw.core.validate("GrfCausalForest")?;
+        if raw.y_tilde.len() != raw.core.n_train || raw.w_tilde.len() != raw.core.n_train {
+            return Err(format!(
+                "GrfCausalForest: residual lengths ({}, {}) != n_train_rows ({})",
+                raw.y_tilde.len(),
+                raw.w_tilde.len(),
+                raw.core.n_train
+            ));
+        }
+        Ok(Self {
+            core: raw.core,
+            y_tilde: raw.y_tilde,
+            w_tilde: raw.w_tilde,
+            global_ate: raw.global_ate,
+            w_var_scale: raw.w_var_scale,
+            y_hat: raw.y_hat,
+            w_hat: raw.w_hat,
+        })
+    }
 }
 
 impl GrfCausalForest {
@@ -1299,9 +1567,8 @@ impl GrfCausalForest {
         let global_ate = s_wy / s_ww;
         let w_var_scale = s_ww / nf;
 
-        let cols = ColumnMajorFeatures::from_mat(x);
         let mode = GrfSplitMode::Causal { y_tilde, w_tilde };
-        let core = GrfForestCore::fit(&cols, &mode, config)?;
+        let core = GrfForestCore::fit(x, &mode, config)?;
         Ok(Self {
             core,
             y_tilde: y_tilde.to_vec(),
@@ -1386,31 +1653,31 @@ impl GrfCausalForest {
     }
 
     /// Solve the exact forest-weighted local Robinson estimating equation and per-tree linearized
-    /// influence scores for query row `q`.
-    fn eval_query_row(&self, x: MatRef<'_, f64>, q: usize, compute_se: bool) -> (f64, f64) {
-        let n_trees = self.core.trees.len();
+    /// influence scores for pre-routed query row `q`.
+    fn eval_query_row(&self, all_leaves: &[Vec<u32>], q: usize, compute_se: bool) -> (f64, f64) {
+        let n_trees = all_leaves.len();
         let inv_b = 1.0 / (n_trees as f64);
 
-        let mut leaf_ids = Vec::with_capacity(n_trees);
         let mut weights_map: BTreeMap<usize, f64> = BTreeMap::new();
-        for (nodes, table) in self.core.trees.iter().zip(self.core.leaf_tables.iter()) {
-            let leaf = traverse_mat_row(nodes, x, q);
-            leaf_ids.push(leaf);
-            for &(obs_idx, w_leaf) in table.leaf_entries(leaf) {
-                *weights_map.entry(obs_idx).or_insert(0.0) += w_leaf * inv_b;
+        for (t, tree_lids) in all_leaves.iter().enumerate() {
+            let (idxs, ws) = self.core.leaf_membership.leaf_members(t, tree_lids[q]);
+            for (&obs_idx, &w_leaf) in idxs.iter().zip(ws.iter()) {
+                *weights_map.entry(obs_idx as usize).or_insert(0.0) += w_leaf;
             }
         }
 
         let mut w_bar = 0.0_f64;
         let mut y_bar = 0.0_f64;
-        for (&obs_idx, &alpha_i) in &weights_map {
+        for (&obs_idx, &w_sum) in &weights_map {
+            let alpha_i = w_sum * inv_b;
             w_bar += alpha_i * self.w_tilde[obs_idx];
             y_bar += alpha_i * self.y_tilde[obs_idx];
         }
 
         let mut denom = 0.0_f64;
         let mut numer = 0.0_f64;
-        for (&obs_idx, &alpha_i) in &weights_map {
+        for (&obs_idx, &w_sum) in &weights_map {
+            let alpha_i = w_sum * inv_b;
             let dw = self.w_tilde[obs_idx] - w_bar;
             let dy = self.y_tilde[obs_idx] - y_bar;
             denom += alpha_i * dw * dw;
@@ -1429,11 +1696,13 @@ impl GrfCausalForest {
         // Per-tree linearized influence score at tau_hat:
         // psi_b(x) = (1 / A(x)) * sum_{i in L_b(x)} alpha_{b,i}(x) * dw_i * (dy_i - tau_hat * dw_i).
         let mut psi_trees = Vec::with_capacity(n_trees);
-        for (&leaf, table) in leaf_ids.iter().zip(self.core.leaf_tables.iter()) {
+        for (t, tree_lids) in all_leaves.iter().enumerate() {
+            let (idxs, ws) = self.core.leaf_membership.leaf_members(t, tree_lids[q]);
             let mut score_b = 0.0_f64;
-            for &(obs_idx, w_leaf) in table.leaf_entries(leaf) {
-                let dw = self.w_tilde[obs_idx] - w_bar;
-                let dy = self.y_tilde[obs_idx] - y_bar;
+            for (&obs_idx, &w_leaf) in idxs.iter().zip(ws.iter()) {
+                let ru = obs_idx as usize;
+                let dw = self.w_tilde[ru] - w_bar;
+                let dy = self.y_tilde[ru] - y_bar;
                 score_b += w_leaf * dw * (dy - tau_hat * dw);
             }
             psi_trees.push(score_b / denom);
@@ -1449,10 +1718,16 @@ impl GrfCausalForest {
     ///
     /// Returns [`SoError`] on column mismatch or non-finite inputs.
     pub fn predict(&self, x: MatRef<'_, f64>) -> SoResult<Vec<f64>> {
-        validate_predict_x("GrfCausalForest::predict", x, self.core.n_features)?;
-        let out: Vec<f64> = (0..x.nrows())
+        const CTX: &str = "GrfCausalForest::predict";
+        validate_predict_x(CTX, x, self.core.n_features)?;
+        let n_q = x.nrows();
+        if n_q == 0 {
+            return Ok(Vec::new());
+        }
+        let all_leaves = route_forest_leaves(CTX, &self.core.ensemble, x)?;
+        let out: Vec<f64> = (0..n_q)
             .into_par_iter()
-            .map(|q| self.eval_query_row(x, q, false).0)
+            .map(|q| self.eval_query_row(&all_leaves, q, false).0)
             .collect();
         Ok(out)
     }
@@ -1464,10 +1739,16 @@ impl GrfCausalForest {
     ///
     /// Returns [`SoError`] on invalid `alpha`, column mismatch, or non-finite inputs.
     pub fn predict_with_se(&self, x: MatRef<'_, f64>, alpha: f64) -> SoResult<GrfPrediction> {
-        validate_predict_x("GrfCausalForest::predict_with_se", x, self.core.n_features)?;
-        let pairs: Vec<(f64, f64)> = (0..x.nrows())
+        const CTX: &str = "GrfCausalForest::predict_with_se";
+        validate_predict_x(CTX, x, self.core.n_features)?;
+        let n_q = x.nrows();
+        if n_q == 0 {
+            return build_grf_prediction(Vec::new(), Vec::new(), alpha);
+        }
+        let all_leaves = route_forest_leaves(CTX, &self.core.ensemble, x)?;
+        let pairs: Vec<(f64, f64)> = (0..n_q)
             .into_par_iter()
-            .map(|q| self.eval_query_row(x, q, true))
+            .map(|q| self.eval_query_row(&all_leaves, q, true))
             .collect();
         let (estimates, std_errors): (Vec<f64>, Vec<f64>) = pairs.into_iter().unzip();
         build_grf_prediction(estimates, std_errors, alpha)
@@ -1479,8 +1760,9 @@ impl GrfCausalForest {
     ///
     /// Returns [`SoError`] on column mismatch or non-finite inputs.
     pub fn forest_weights(&self, x: MatRef<'_, f64>) -> SoResult<SparseForestWeights> {
-        validate_predict_x("GrfCausalForest::forest_weights", x, self.core.n_features)?;
-        Ok(self.core.forest_weights(x))
+        const CTX: &str = "GrfCausalForest::forest_weights";
+        validate_predict_x(CTX, x, self.core.n_features)?;
+        self.core.forest_weights(CTX, x)
     }
 
     /// Depth-weighted normalized variable importances.
@@ -1510,7 +1792,12 @@ impl GrfCausalForest {
     /// Number of trees in the fitted forest.
     #[must_use]
     pub fn n_trees(&self) -> usize {
-        self.core.trees.len()
+        self.core.ensemble.num_trees()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_ensemble(&self) -> &TreeEnsemble {
+        &self.core.ensemble
     }
 }
 
@@ -1524,9 +1811,21 @@ impl Predictor for GrfCausalForest {
 // 4. GrfIvForest (Generalized Random Forest Instrumental Variable Forest)
 // ============================================================================
 
+#[derive(Deserialize)]
+struct RawGrfIvForest {
+    core: GrfForestCore,
+    y_tilde: Vec<f64>,
+    w_tilde: Vec<f64>,
+    z_tilde: Vec<f64>,
+    global_late: f64,
+    #[serde(default)]
+    zw_cov_scale: f64,
+}
+
 /// Generalized Random Forest Instrumental Variable (IV) Forest for heterogeneous Local
 /// Average Treatment Effects (LATE) under treatment endogeneity (ATW 2019, Section 7).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawGrfIvForest")]
 pub struct GrfIvForest {
     core: GrfForestCore,
     y_tilde: Vec<f64>,
@@ -1535,6 +1834,34 @@ pub struct GrfIvForest {
     global_late: f64,
     #[serde(default)]
     zw_cov_scale: f64,
+}
+
+impl TryFrom<RawGrfIvForest> for GrfIvForest {
+    type Error = String;
+
+    fn try_from(raw: RawGrfIvForest) -> Result<Self, Self::Error> {
+        raw.core.validate("GrfIvForest")?;
+        if raw.y_tilde.len() != raw.core.n_train
+            || raw.w_tilde.len() != raw.core.n_train
+            || raw.z_tilde.len() != raw.core.n_train
+        {
+            return Err(format!(
+                "GrfIvForest: residual lengths ({}, {}, {}) != n_train_rows ({})",
+                raw.y_tilde.len(),
+                raw.w_tilde.len(),
+                raw.z_tilde.len(),
+                raw.core.n_train
+            ));
+        }
+        Ok(Self {
+            core: raw.core,
+            y_tilde: raw.y_tilde,
+            w_tilde: raw.w_tilde,
+            z_tilde: raw.z_tilde,
+            global_late: raw.global_late,
+            zw_cov_scale: raw.zw_cov_scale,
+        })
+    }
 }
 
 impl GrfIvForest {
@@ -1615,13 +1942,12 @@ impl GrfIvForest {
         let global_late = s_zy / s_zw;
         let zw_cov_scale = s_zw.abs() / nf;
 
-        let cols = ColumnMajorFeatures::from_mat(x);
         let mode = GrfSplitMode::Iv {
             y_tilde,
             w_tilde,
             z_tilde,
         };
-        let core = GrfForestCore::fit(&cols, &mode, config)?;
+        let core = GrfForestCore::fit(x, &mode, config)?;
         Ok(Self {
             core,
             y_tilde: y_tilde.to_vec(),
@@ -1677,24 +2003,23 @@ impl GrfIvForest {
         Self::fit_orthogonalized(x, &y_tilde, &w_tilde, &z_tilde, config)
     }
 
-    fn eval_query_row(&self, x: MatRef<'_, f64>, q: usize, compute_se: bool) -> (f64, f64) {
-        let n_trees = self.core.trees.len();
+    fn eval_query_row(&self, all_leaves: &[Vec<u32>], q: usize, compute_se: bool) -> (f64, f64) {
+        let n_trees = all_leaves.len();
         let inv_b = 1.0 / (n_trees as f64);
 
-        let mut leaf_ids = Vec::with_capacity(n_trees);
         let mut weights_map: BTreeMap<usize, f64> = BTreeMap::new();
-        for (nodes, table) in self.core.trees.iter().zip(self.core.leaf_tables.iter()) {
-            let leaf = traverse_mat_row(nodes, x, q);
-            leaf_ids.push(leaf);
-            for &(obs_idx, w_leaf) in table.leaf_entries(leaf) {
-                *weights_map.entry(obs_idx).or_insert(0.0) += w_leaf * inv_b;
+        for (t, tree_lids) in all_leaves.iter().enumerate() {
+            let (idxs, ws) = self.core.leaf_membership.leaf_members(t, tree_lids[q]);
+            for (&obs_idx, &w_leaf) in idxs.iter().zip(ws.iter()) {
+                *weights_map.entry(obs_idx as usize).or_insert(0.0) += w_leaf;
             }
         }
 
         let mut z_bar = 0.0_f64;
         let mut w_bar = 0.0_f64;
         let mut y_bar = 0.0_f64;
-        for (&obs_idx, &alpha_i) in &weights_map {
+        for (&obs_idx, &w_sum) in &weights_map {
+            let alpha_i = w_sum * inv_b;
             z_bar += alpha_i * self.z_tilde[obs_idx];
             w_bar += alpha_i * self.w_tilde[obs_idx];
             y_bar += alpha_i * self.y_tilde[obs_idx];
@@ -1702,7 +2027,8 @@ impl GrfIvForest {
 
         let mut denom = 0.0_f64;
         let mut numer = 0.0_f64;
-        for (&obs_idx, &alpha_i) in &weights_map {
+        for (&obs_idx, &w_sum) in &weights_map {
+            let alpha_i = w_sum * inv_b;
             let dz = self.z_tilde[obs_idx] - z_bar;
             let dw = self.w_tilde[obs_idx] - w_bar;
             let dy = self.y_tilde[obs_idx] - y_bar;
@@ -1720,12 +2046,14 @@ impl GrfIvForest {
         }
 
         let mut psi_trees = Vec::with_capacity(n_trees);
-        for (&leaf, table) in leaf_ids.iter().zip(self.core.leaf_tables.iter()) {
+        for (t, tree_lids) in all_leaves.iter().enumerate() {
+            let (idxs, ws) = self.core.leaf_membership.leaf_members(t, tree_lids[q]);
             let mut score_b = 0.0_f64;
-            for &(obs_idx, w_leaf) in table.leaf_entries(leaf) {
-                let dz = self.z_tilde[obs_idx] - z_bar;
-                let dw = self.w_tilde[obs_idx] - w_bar;
-                let dy = self.y_tilde[obs_idx] - y_bar;
+            for (&obs_idx, &w_leaf) in idxs.iter().zip(ws.iter()) {
+                let ru = obs_idx as usize;
+                let dz = self.z_tilde[ru] - z_bar;
+                let dw = self.w_tilde[ru] - w_bar;
+                let dy = self.y_tilde[ru] - y_bar;
                 score_b += w_leaf * dz * (dy - tau_hat * dw);
             }
             psi_trees.push(score_b / denom);
@@ -1741,10 +2069,16 @@ impl GrfIvForest {
     ///
     /// Returns [`SoError`] on column mismatch or non-finite inputs.
     pub fn predict(&self, x: MatRef<'_, f64>) -> SoResult<Vec<f64>> {
-        validate_predict_x("GrfIvForest::predict", x, self.core.n_features)?;
-        let out: Vec<f64> = (0..x.nrows())
+        const CTX: &str = "GrfIvForest::predict";
+        validate_predict_x(CTX, x, self.core.n_features)?;
+        let n_q = x.nrows();
+        if n_q == 0 {
+            return Ok(Vec::new());
+        }
+        let all_leaves = route_forest_leaves(CTX, &self.core.ensemble, x)?;
+        let out: Vec<f64> = (0..n_q)
             .into_par_iter()
-            .map(|q| self.eval_query_row(x, q, false).0)
+            .map(|q| self.eval_query_row(&all_leaves, q, false).0)
             .collect();
         Ok(out)
     }
@@ -1756,10 +2090,16 @@ impl GrfIvForest {
     ///
     /// Returns [`SoError`] on invalid `alpha`, column mismatch, or non-finite inputs.
     pub fn predict_with_se(&self, x: MatRef<'_, f64>, alpha: f64) -> SoResult<GrfPrediction> {
-        validate_predict_x("GrfIvForest::predict_with_se", x, self.core.n_features)?;
-        let pairs: Vec<(f64, f64)> = (0..x.nrows())
+        const CTX: &str = "GrfIvForest::predict_with_se";
+        validate_predict_x(CTX, x, self.core.n_features)?;
+        let n_q = x.nrows();
+        if n_q == 0 {
+            return build_grf_prediction(Vec::new(), Vec::new(), alpha);
+        }
+        let all_leaves = route_forest_leaves(CTX, &self.core.ensemble, x)?;
+        let pairs: Vec<(f64, f64)> = (0..n_q)
             .into_par_iter()
-            .map(|q| self.eval_query_row(x, q, true))
+            .map(|q| self.eval_query_row(&all_leaves, q, true))
             .collect();
         let (estimates, std_errors): (Vec<f64>, Vec<f64>) = pairs.into_iter().unzip();
         build_grf_prediction(estimates, std_errors, alpha)
@@ -1771,8 +2111,9 @@ impl GrfIvForest {
     ///
     /// Returns [`SoError`] on column mismatch or non-finite inputs.
     pub fn forest_weights(&self, x: MatRef<'_, f64>) -> SoResult<SparseForestWeights> {
-        validate_predict_x("GrfIvForest::forest_weights", x, self.core.n_features)?;
-        Ok(self.core.forest_weights(x))
+        const CTX: &str = "GrfIvForest::forest_weights";
+        validate_predict_x(CTX, x, self.core.n_features)?;
+        self.core.forest_weights(CTX, x)
     }
 
     /// Global Wald LATE computed over the orthogonalized training sample.

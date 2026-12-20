@@ -14,7 +14,7 @@ use crate::infer::{HacBandwidth, HacSpec, InferenceVcov};
 #[derive(Debug, Default)]
 pub(crate) struct ClusterScratch {
     sums: Vec<f64>,
-    comp: Vec<f64>,
+    comp: Vec<so_linalg::NeumaierSum>,
     norm_buf: Vec<f64>,
 }
 
@@ -26,69 +26,7 @@ pub(crate) struct HacReductionMeta {
     pub(crate) resolved_max_lag: usize,
 }
 
-/// Exact power-of-two scale $s = 2^k$ for any finite positive `v` (normal or subnormal)
-/// so that `v / s` lies in `[1.0, 2.0)` with 0-ULP mantissa shift.
-#[inline]
-pub(crate) fn exact_pow2_scale(v: f64) -> f64 {
-    debug_assert!(v.is_finite() && v > 0.0);
-    if v >= f64::MIN_POSITIVE {
-        f64::from_bits(v.to_bits() & 0x7ff0_0000_0000_0000)
-    } else {
-        let bits = v.to_bits();
-        let highest_bit = 63 - bits.leading_zeros();
-        f64::from_bits(1_u64 << highest_bit)
-    }
-}
-
-/// Branchless Knuth `TwoSum` addition `(s, e)` with exact rounding error `a + b == s + e`.
-#[inline(always)]
-fn two_sum_step(a: f64, b: f64) -> (f64, f64) {
-    let s = a + b;
-    let v = s - a;
-    let e = (a - (s - v)) + (b - v);
-    (s, e)
-}
-
-/// 4-lane branchless Knuth `TwoSum` dot product: strictly as accurate as `NeumaierSum`
-/// with zero data-dependent branches so LLVM auto-vectorizes the inner loop.
-#[inline]
-fn neumaier_dot(a: &[f64], b: &[f64]) -> f64 {
-    let mut s0 = 0.0_f64;
-    let mut c0 = 0.0_f64;
-    let mut s1 = 0.0_f64;
-    let mut c1 = 0.0_f64;
-    let mut s2 = 0.0_f64;
-    let mut c2 = 0.0_f64;
-    let mut s3 = 0.0_f64;
-    let mut c3 = 0.0_f64;
-
-    let (ca, ra) = a.as_chunks::<4>();
-    let (cb, rb) = b.as_chunks::<4>();
-    for (xa, xb) in ca.iter().zip(cb.iter()) {
-        let (ns0, e0) = two_sum_step(s0, xa[0] * xb[0]);
-        s0 = ns0;
-        c0 += e0;
-        let (ns1, e1) = two_sum_step(s1, xa[1] * xb[1]);
-        s1 = ns1;
-        c1 += e1;
-        let (ns2, e2) = two_sum_step(s2, xa[2] * xb[2]);
-        s2 = ns2;
-        c2 += e2;
-        let (ns3, e3) = two_sum_step(s3, xa[3] * xb[3]);
-        s3 = ns3;
-        c3 += e3;
-    }
-    for (&x, &y) in ra.iter().zip(rb.iter()) {
-        let (ns0, e0) = two_sum_step(s0, x * y);
-        s0 = ns0;
-        c0 += e0;
-    }
-
-    let (s01, e01) = two_sum_step(s0, s1);
-    let (s23, e23) = two_sum_step(s2, s3);
-    let (stot, etot) = two_sum_step(s01, s23);
-    stot + ((c0 + c1) + (c2 + c3) + e01 + e23 + etot)
-}
+pub(crate) use so_linalg::exact_pow2_scale;
 
 /// Evaluate HAC lag kernel weight $k(z)$ at normalized lag ratio $z = \ell / b$.
 ///
@@ -227,7 +165,7 @@ fn auto_bandwidth_newey_west_1d(c_norm: &[f64], kernel: HacKernel) -> SoResult<f
         m_prelim_f.max(0.0) as usize
     };
 
-    let sig0 = neumaier_dot(c_norm, c_norm) / tf;
+    let sig0 = so_linalg::compensated_dot(c_norm, c_norm)? / tf;
     if !sig0.is_finite() {
         return Err(SoError::NumericalInstability(
             "Newey-West (1994) preliminary variance sig0 overflowed".to_owned(),
@@ -241,7 +179,7 @@ fn auto_bandwidth_newey_west_1d(c_norm: &[f64], kernel: HacKernel) -> SoResult<f
     s0_acc.add(sig0);
     let mut sq_acc = NeumaierSum::new();
     for lag in 1..=m_prelim {
-        let sig_j = neumaier_dot(&c_norm[lag..], &c_norm[..t_len - lag]) / tf;
+        let sig_j = so_linalg::compensated_dot(&c_norm[lag..], &c_norm[..t_len - lag])? / tf;
         s0_acc.add(2.0 * sig_j);
         let j_f = lag as f64;
         match kernel {
@@ -608,7 +546,7 @@ pub(crate) fn reduce_hac_1d_normalized(
     };
 
     if max_lag == 0 || bw <= 0.0 {
-        let v_norm = neumaier_dot(norm_buf, norm_buf);
+        let v_norm = so_linalg::compensated_dot(norm_buf, norm_buf)?;
         if !v_norm.is_finite() || v_norm <= 0.0 {
             return Err(SoError::NumericalInstability(
                 "HAC variance evaluated to non-positive or non-finite value".to_owned(),
@@ -631,13 +569,13 @@ pub(crate) fn reduce_hac_1d_normalized(
     }
 
     let mut v_acc = NeumaierSum::new();
-    v_acc.add(neumaier_dot(norm_buf, norm_buf));
+    v_acc.add(so_linalg::compensated_dot(norm_buf, norm_buf)?);
     for lag in 1..=max_lag {
         let w = hac_kernel_weight(spec.kernel, (lag as f64) / bw);
         if w == 0.0 {
             continue;
         }
-        let gamma_l = neumaier_dot(&norm_buf[lag..], &norm_buf[..t_periods - lag]);
+        let gamma_l = so_linalg::compensated_dot(&norm_buf[lag..], &norm_buf[..t_periods - lag])?;
         v_acc.add(2.0 * w * gamma_l);
     }
     let v_norm = v_acc.sum();
@@ -681,7 +619,9 @@ fn reduce_hac_se_with_meta(
     }
     if driscoll_kraay && ta.has_duplicates {
         if scratch.comp.len() != t_periods {
-            scratch.comp.resize(t_periods, 0.0);
+            scratch
+                .comp
+                .resize(t_periods, so_linalg::NeumaierSum::new());
         }
         group_sum_slice_coded_into(
             contrib,
@@ -722,8 +662,8 @@ pub(crate) fn reduce_se_with_meta(
             let g = clusters.n_clusters;
             if scratch.sums.len() != g {
                 scratch.sums.resize(g, 0.0);
-                scratch.comp.resize(g, 0.0);
             }
+            scratch.comp.resize(g, so_linalg::NeumaierSum::new());
             group_sum_slice_coded_into(
                 inner.contributions(),
                 &clusters.codes,

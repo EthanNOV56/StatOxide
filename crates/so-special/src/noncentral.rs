@@ -642,6 +642,9 @@ pub fn nct_cdf(x: f64, df: f64, nc: f64) -> f64 {
     if x == f64::NEG_INFINITY {
         return 0.0;
     }
+    if df == f64::INFINITY {
+        return norm_cdf(x - nc);
+    }
     if nc == 0.0 {
         if x == 0.0 {
             return 0.5;
@@ -685,6 +688,17 @@ pub fn nct_cdf(x: f64, df: f64, nc: f64) -> f64 {
         // Quadrant 4 (x > 0, nc < 0): P > 0.5 always; complement of Quadrant 2 has zero cancellation.
         1.0 - nct_cdf_q2(-x, df, -nc)
     }
+}
+
+/// Computes the cumulative distribution function of the central Student-$t$ distribution
+/// with `df` degrees of freedom ($> 0$).
+///
+/// Equivalent to [`nct_cdf`]`(t, df, 0.0)`, returning [`norm_cdf`]`(t)`
+/// when `df == f64::INFINITY`.
+#[inline]
+#[must_use]
+pub fn student_t_cdf(t: f64, df: f64) -> f64 {
+    nct_cdf(t, df, 0.0)
 }
 
 /// Evaluates the noncentral $F$ `(cdf, sf)` pair simultaneously without upper-tail

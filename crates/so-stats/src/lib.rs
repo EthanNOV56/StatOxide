@@ -43,14 +43,17 @@ pub use conformal::{
     jackknife_plus_intervals, split_conformal_regression,
 };
 pub use correlation::{
-    KendallVariant, corr_matrix, cov_matrix, distance_correlation, distance_correlation_u, hsic,
-    kendall_tau, partial_correlation, pearson_corr, pearson_r, spearman_corr, spearman_r,
+    KendallVariant, Ols1dResult, corr_matrix, cov_matrix, covariance, distance_correlation,
+    distance_correlation_u, hsic, kendall_tau, ols_1d, partial_correlation, pearson_corr,
+    pearson_r, spearman_corr, spearman_r, wls_1d,
 };
 pub use descriptive::{
-    DescribeSummary, QuantileMethod, TieMethod, describe, ecdf, huber_location, iqr, kurtosis, mad,
-    mean, mean_estimate, mean_generated, median, qn_scale, quantile, quantile_sorted, quantiles,
-    rank_data, residual_mean_estimate, residual_mean_table, skewness, sn_scale, std_dev,
-    trimmed_mean, variance, weighted_mean, weighted_variance, winsorize,
+    DescribeSummary, QuantileMethod, TieMethod, WelfordAccumulator, describe, ecdf, huber_location,
+    iqr, kurtosis, mad, mean, mean_abs_dev, mean_estimate, mean_generated, median, qn_scale,
+    quantile, quantile_sorted, quantiles, rank_data, rank_data_into, rank_gauss,
+    residual_mean_estimate, residual_mean_table, skewness, sn_scale, std_dev, trimmed_mean,
+    variance, weighted_mean, weighted_variance, weighted_zscore, winsorize, winsorize_bounds,
+    zscore,
 };
 pub use entropy::{DiffEntropyMethod, differential_entropy, shannon_entropy};
 pub use experiments::{
@@ -58,6 +61,7 @@ pub use experiments::{
     RatioMetricResult, cupac_lin_ab_test, cuped_ab_test, group_sequential_bounds, msprt_normal,
     msprt_stream, power_two_proportions, power_two_sample_mean, ratio_metric_ab_test,
     sample_size_log_rank, sample_size_two_proportions, sample_size_two_sample_mean,
+    statistical_power,
 };
 pub use extended_tests::{
     AdDistribution, AndersonKSampResult, DunnettResult, LillieforsDist, OddsRatioResult,

@@ -2,6 +2,7 @@
 //! robust location/scale estimators (MAD, Huber, Rousseeuw–Croux $S_n$/$Q_n$),
 //! tie-aware ranking, and empirical CDFs.
 
+use std::cmp::Ordering;
 use std::f64::consts::SQRT_2;
 
 use serde::{Deserialize, Serialize};
@@ -11,10 +12,11 @@ use so_core::{
 };
 use so_infer::{Estimate, GeneratedColumn, Rows};
 use so_linalg::{
-    ColPivQrSolver, Mat, MatRef, accurate_mean, accurate_mean_and_residuals, dd_add_with_err,
-    mean_estimate_parts, two_sum,
+    accurate_mean, accurate_mean_and_residuals, compensated_dot, dd_add_with_err, inf_norm,
+    l2_norm, mean_estimate_parts, neumaier_sum, pow2_exponent, scale_by_pow2_exp, sterbenz_anchor,
+    two_sum, weighted_l2_norm,
 };
-use so_special::{NeumaierSum, norm_ppf};
+use so_special::{NeumaierSum, norm_isf, norm_ppf};
 
 /// Hyndman & Fan (1996) sample quantile definitions (`R1`–`R9`).
 ///
@@ -175,46 +177,26 @@ pub(crate) fn validate_finite_scalar(name: &str, value: f64) -> SoResult<()> {
 /// z-scores `(y_i - mean) / s` (with sample SD `ddof = 1`) without `(yi - mu)` overflow
 /// near `±f64::MAX` or underflow on subnormals.
 pub(crate) fn standardize_sorted_sample(y: &[f64], context: &str) -> SoResult<Vec<f64>> {
-    let max_abs = y.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    let max_abs = inf_norm(y);
     if max_abs == 0.0 {
         return Err(SoError::InvalidInput(format!(
             "{context}: sample has zero variance"
         )));
     }
-    let mut y_sc: Vec<f64> = if max_abs < f64::MIN_POSITIVE {
-        const UP: f64 = f64::from_bits((1023_u64 + 512) << 52);
-        y.iter().map(|&v| (v * UP) * UP).collect()
+    let exp = pow2_exponent(max_abs);
+    let y_sc: Vec<f64> = if exp != 0 {
+        y.iter().map(|&v| scale_by_pow2_exp(v, -exp)).collect()
     } else {
         y.to_vec()
     };
-    let max_sc = y_sc.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-    let exp = (((max_sc.to_bits() >> 52) & 0x7ff) as i32) - 1023;
-    if exp != 0 {
-        let neg = -exp;
-        let e1 = neg / 2;
-        let e2 = neg - e1;
-        let s1 = f64::from_bits(((1023 + e1) as u64) << 52);
-        let s2 = f64::from_bits(((1023 + e2) as u64) << 52);
-        for v in &mut y_sc {
-            *v = (*v * s1) * s2;
-        }
-    }
-    let parts = so_linalg::accurate_mean_and_residuals(&y_sc)?;
-    let max_r = parts
-        .residuals
-        .iter()
-        .fold(0.0_f64, |acc, &r| acc.max(r.abs()));
-    if !max_r.is_finite() || max_r == 0.0 {
+    let parts = accurate_mean_and_residuals(&y_sc)?;
+    let norm = l2_norm(&parts.residuals);
+    if !norm.is_finite() || norm == 0.0 {
         return Err(SoError::InvalidInput(format!(
             "{context}: sample has zero variance"
         )));
     }
-    let mut sse_unit = NeumaierSum::new();
-    for &r in &parts.residuals {
-        let u = r / max_r;
-        sse_unit.add(u * u);
-    }
-    let scale0 = max_r * (sse_unit.sum() / ((y.len() - 1) as f64)).sqrt();
+    let scale0 = norm / ((y.len() - 1) as f64).sqrt();
     if !scale0.is_finite() || scale0 <= 0.0 {
         return Err(SoError::InvalidInput(format!(
             "{context}: sample has zero variance"
@@ -258,49 +240,7 @@ const POW2_NEG_512: f64 = f64::from_bits(((1023 - 512) as u64) << 52);
 /// Exact power-of-two factor $2^{+512}$ inverse to [`POW2_NEG_512`].
 const POW2_POS_512: f64 = f64::from_bits(((1023 + 512) as u64) << 52);
 
-/// Exact power-of-two column-equilibrated QR factorization returning
-/// `(qr, col_scales, scaled_mat)` where `scaled_mat[(i, j)] = a[(i, j)] / col_scales[j]`
-/// has unit $\ell_\infty$ scale (0-ULP mantissa preservation), preventing large-unit
-/// covariates from triggering false rank drops on intercept or indicator columns.
-pub(crate) fn factor_equilibrated_qr(
-    a: MatRef<'_, f64>,
-) -> SoResult<(ColPivQrSolver, Vec<f64>, Mat<f64>)> {
-    let m = a.nrows();
-    let n = a.ncols();
-    let mut scales = vec![1.0_f64; n];
-    let mut scaled = Mat::<f64>::zeros(m, n);
-    for j in 0..n {
-        let mut max_abs = 0.0_f64;
-        for i in 0..m {
-            max_abs = max_abs.max(a[(i, j)].abs());
-        }
-        let s = if max_abs > 0.0 && max_abs.is_finite() {
-            exact_pow2_scale_stats(max_abs)
-        } else {
-            1.0
-        };
-        scales[j] = s;
-        for i in 0..m {
-            scaled[(i, j)] = a[(i, j)] / s;
-        }
-    }
-    let qr = ColPivQrSolver::factor(scaled.as_ref(), None)?;
-    Ok((qr, scales, scaled))
-}
-
-/// Exact power-of-two scale extractor $2^{\lfloor \log_2 v \rfloor}$ for finite $v > 0$,
-/// supporting both IEEE-754 normals and subnormals with zero mantissa rounding.
-#[inline]
-pub(crate) fn exact_pow2_scale_stats(v: f64) -> f64 {
-    debug_assert!(v.is_finite() && v > 0.0);
-    if v >= f64::MIN_POSITIVE {
-        f64::from_bits(v.to_bits() & 0x7ff0_0000_0000_0000)
-    } else {
-        let bits = v.to_bits();
-        let highest_bit = 63 - bits.leading_zeros();
-        f64::from_bits(1_u64 << highest_bit)
-    }
-}
+pub(crate) use so_linalg::exact_pow2_scale as exact_pow2_scale_stats;
 
 /// Equilibration parameters `(prescale, sterbenz_anchor, shifted_mean, pow2_scale)` for
 /// scale- and shift-invariant central moment computations on a validated non-empty finite slice.
@@ -329,13 +269,7 @@ pub(crate) fn equilibrated_center(x: &[f64]) -> Option<(f64, f64, f64, f64)> {
     let px = if max_abs > 1.0e300 { POW2_NEG_512 } else { 1.0 };
     let min_s = min_x * px;
     let max_s = max_x * px;
-    let anchor = if min_s > 0.0 && max_s <= 2.0 * min_s {
-        min_s
-    } else if max_s < 0.0 && min_s >= 2.0 * max_s {
-        max_s
-    } else {
-        0.0
-    };
+    let anchor = sterbenz_anchor(min_s, max_s);
 
     let mu_t = if px == 1.0 && anchor == 0.0 {
         mean_unchecked(x)
@@ -959,26 +893,21 @@ pub fn residual_mean_table(
 /// negative or total weight is not strictly positive.
 pub fn weighted_mean(x: &[f64], weights: &[f64]) -> SoResult<f64> {
     validate_same_len_finite("weighted_mean", "x", x, "weights", weights, 1)?;
-    let mut w_sum = NeumaierSum::new();
     for (idx, &w) in weights.iter().enumerate() {
         if w < 0.0 {
             return Err(SoError::InvalidInput(format!(
                 "weighted_mean: weight at index {idx} must be non-negative, got {w}"
             )));
         }
-        w_sum.add(w);
     }
-    let total_w = w_sum.sum();
+    let total_w = neumaier_sum(weights)?;
     if total_w <= 0.0 {
         return Err(SoError::InvalidInput(
             "weighted_mean: sum of weights must be strictly positive".to_owned(),
         ));
     }
-    let mut wx0 = NeumaierSum::new();
-    for (&xi, &wi) in x.iter().zip(weights.iter()) {
-        wx0.add(wi * xi);
-    }
-    let m0 = wx0.sum() / total_w;
+    let wx0 = compensated_dot(x, weights)?;
+    let m0 = wx0 / total_w;
     let mut corr = NeumaierSum::new();
     for (&xi, &wi) in x.iter().zip(weights.iter()) {
         corr.add(wi * (xi - m0));
@@ -1054,19 +983,11 @@ pub fn std_dev(x: &[f64], ddof: usize) -> SoResult<f64> {
 /// when `reliability_weights` is `true` and fewer than two positive weights exist.
 pub fn weighted_variance(x: &[f64], weights: &[f64], reliability_weights: bool) -> SoResult<f64> {
     let mu = weighted_mean(x, weights)?;
-    let mut v1 = NeumaierSum::new();
-    let mut v2 = NeumaierSum::new();
-    let mut num = NeumaierSum::new();
-    for (&xi, &wi) in x.iter().zip(weights.iter()) {
-        let d = xi - mu;
-        v1.add(wi);
-        v2.add(wi * wi);
-        num.add(wi * d * d);
-    }
-    let s1 = v1.sum();
+    let s1 = neumaier_sum(weights)?;
     let denom = if reliability_weights {
-        let d = s1 - v2.sum() / s1;
-        if d <= 0.0 {
+        let w_norm = l2_norm(weights);
+        let d = s1 - (w_norm / s1) * w_norm;
+        if d <= 0.0 || !d.is_finite() {
             return Err(SoError::InvalidInput(
                 "weighted_variance: reliability weights require at least two positive weights"
                     .to_owned(),
@@ -1076,7 +997,16 @@ pub fn weighted_variance(x: &[f64], weights: &[f64], reliability_weights: bool) 
     } else {
         s1
     };
-    Ok((num.sum() / denom).max(0.0))
+    let diffs: Vec<f64> = x.iter().map(|&xi| xi - mu).collect();
+    let w_l2 = weighted_l2_norm(&diffs, weights)?;
+    let scaled = w_l2 / denom.sqrt();
+    let var = scaled * scaled;
+    if !var.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "weighted_variance overflows f64 range".to_owned(),
+        ));
+    }
+    Ok(var.max(0.0))
 }
 
 /// Sample skewness matching `scipy.stats.skew(x, bias=bias)`.
@@ -1267,6 +1197,64 @@ pub fn mad(x: &[f64], scale_to_normal: bool) -> SoResult<f64> {
     mad_from_sorted(&sorted, scale_to_normal)
 }
 
+/// Mean absolute deviation from the arithmetic mean $\frac{1}{n}\sum_{i=1}^n |x_i - \bar{x}|$,
+/// computed with zero heap allocations using $2^{-512}$-prescaled, Sterbenz-anchored,
+/// two-pass compensated summation across the full IEEE-754 finite range.
+///
+/// # Errors
+///
+/// Returns [`SoError::InsufficientObservations`] if `x` is empty,
+/// [`SoError::NonFiniteInput`] if any entry is non-finite, or
+/// [`SoError::NumericalInstability`] if the result overflows `f64::MAX`.
+pub fn mean_abs_dev(x: &[f64]) -> SoResult<f64> {
+    validate_non_empty_finite("x", x)?;
+    let n = x.len();
+    if n == 1 {
+        return Ok(0.0);
+    }
+    let mut min_x = x[0];
+    let mut max_x = x[0];
+    let mut max_abs = x[0].abs();
+    for &v in &x[1..] {
+        min_x = min_x.min(v);
+        max_x = max_x.max(v);
+        max_abs = max_abs.max(v.abs());
+    }
+    if min_x == max_x {
+        return Ok(0.0);
+    }
+
+    let e_px = if max_abs > 1.0e300 { -512 } else { 0 };
+    let min_s = scale_by_pow2_exp(min_x, e_px);
+    let max_s = scale_by_pow2_exp(max_x, e_px);
+    let anchor = sterbenz_anchor(min_s, max_s);
+
+    let nf = n as f64;
+    let mut s0 = NeumaierSum::new();
+    for &v in x {
+        s0.add(scale_by_pow2_exp(v, e_px) - anchor);
+    }
+    let mu0 = s0.sum() / nf;
+
+    let mut s1 = NeumaierSum::new();
+    for &v in x {
+        s1.add((scale_by_pow2_exp(v, e_px) - anchor) - mu0);
+    }
+    let delta = s1.sum() / nf;
+
+    let mut mad_acc = NeumaierSum::new();
+    for &v in x {
+        mad_acc.add((((scale_by_pow2_exp(v, e_px) - anchor) - mu0) - delta).abs());
+    }
+    let mad_val = scale_by_pow2_exp(mad_acc.sum() / nf, -e_px);
+    if !mad_val.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "mean_abs_dev overflows f64 range".to_owned(),
+        ));
+    }
+    Ok(mad_val)
+}
+
 /// Symmetric trimmed mean discarding `floor(n * proportion_to_cut)` observations
 /// from each tail (matching `scipy.stats.trim_mean`).
 ///
@@ -1320,6 +1308,513 @@ pub fn winsorize(x: &[f64], lower_prop: f64, upper_prop: f64) -> SoResult<Vec<f6
     let lo_val = sorted[lo_idx];
     let hi_val = sorted[hi_idx];
     Ok(x.iter().map(|&v| v.clamp(lo_val, hi_val)).collect())
+}
+
+/// Compute lower and upper quantile clamping bounds `(lo, hi)` for winsorization in a single
+/// sort using Hyndman–Fan [`QuantileMethod`].
+///
+/// # Errors
+///
+/// Returns [`SoError::NonFiniteInput`] if `x`, `lower_q`, or `upper_q` is non-finite,
+/// [`SoError::InvalidInput`] unless `0.0 <= lower_q <= upper_q <= 1.0`, or
+/// [`SoError::InsufficientObservations`] if `x` is empty.
+pub fn winsorize_bounds(
+    x: &[f64],
+    lower_q: f64,
+    upper_q: f64,
+    method: QuantileMethod,
+) -> SoResult<(f64, f64)> {
+    validate_finite_scalar("lower_q", lower_q)?;
+    validate_finite_scalar("upper_q", upper_q)?;
+    if !(0.0..=1.0).contains(&lower_q) || !(0.0..=1.0).contains(&upper_q) || lower_q > upper_q {
+        return Err(SoError::InvalidInput(format!(
+            "winsorize_bounds requires 0 <= lower_q <= upper_q <= 1, got ({lower_q}, {upper_q})"
+        )));
+    }
+    let sorted = sorted_finite("x", x)?;
+    let lo = quantile_sorted_unchecked(&sorted, lower_q, method);
+    let hi = quantile_sorted_unchecked(&sorted, upper_q, method).max(lo);
+    Ok((lo, hi))
+}
+
+/// Standardize `x` to zero-mean, unit-SD z-scores $(x_i - \bar{x}) / s_{\mathrm{ddof}}$ in
+/// power-of-two equilibrated coordinates (scale- and shift-invariant across the full IEEE-754
+/// range, including `[-1.5e308, +1.5e308]` and subnormals).
+///
+/// # Errors
+///
+/// Returns [`SoError::InsufficientObservations`] if `x.len() <= ddof`,
+/// [`SoError::NonFiniteInput`] if any entry is non-finite, [`SoError::InvalidInput`] if `x`
+/// has zero variance, or [`SoError::NumericalInstability`] if a standardized score overflows.
+pub fn zscore(x: &[f64], ddof: usize) -> SoResult<Vec<f64>> {
+    validate_min_len_finite("zscore", "x", x, ddof.saturating_add(1))?;
+    let Some((px, anchor, mu_t, s)) = equilibrated_center(x) else {
+        return Err(SoError::InvalidInput(
+            "zscore: sample has zero variance".to_owned(),
+        ));
+    };
+    let nf = x.len() as f64;
+    let mut out: Vec<f64> = x.iter().map(|&v| ((v * px - anchor) - mu_t) / s).collect();
+    let u_bar = neumaier_sum(&out)? / nf;
+    for val in &mut out {
+        *val -= u_bar;
+    }
+    let norm = l2_norm(&out);
+    let sigma_tilde = norm / ((x.len() - ddof) as f64).sqrt();
+    if !sigma_tilde.is_finite() || sigma_tilde <= 0.0 {
+        return Err(SoError::InvalidInput(
+            "zscore: sample has zero variance".to_owned(),
+        ));
+    }
+    for val in &mut out {
+        *val /= sigma_tilde;
+        if !val.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "zscore: standardized value overflows f64 range".to_owned(),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// Standardize `x` using non-negative sample `weights` (with optional Kish unbiased
+/// `reliability_weights` denominator) in power-of-two equilibrated coordinates.
+///
+/// # Errors
+///
+/// Returns [`SoError::DimensionMismatch`] if `x.len() != weights.len()`,
+/// [`SoError::InsufficientObservations`] if empty, [`SoError::NonFiniteInput`] on non-finite
+/// entries, [`SoError::InvalidInput`] on negative weights, zero total weight, fewer than two
+/// positive weights when `reliability_weights == true`, or zero active variance, or
+/// [`SoError::NumericalInstability`] if any standardized entry overflows `f64::MAX`.
+pub fn weighted_zscore(
+    x: &[f64],
+    weights: &[f64],
+    reliability_weights: bool,
+) -> SoResult<Vec<f64>> {
+    validate_same_len_finite("weighted_zscore", "x", x, "weights", weights, 1)?;
+    let mut pos_count = 0usize;
+    let mut w_max = 0.0_f64;
+    for (idx, &w) in weights.iter().enumerate() {
+        if w < 0.0 {
+            return Err(SoError::InvalidInput(format!(
+                "weighted_zscore: weight at index {idx} must be non-negative, got {w}"
+            )));
+        }
+        if w > 0.0 {
+            pos_count += 1;
+            w_max = w_max.max(w);
+        }
+    }
+    if pos_count == 0 {
+        return Err(SoError::InvalidInput(
+            "weighted_zscore: sum of weights must be strictly positive".to_owned(),
+        ));
+    }
+    if reliability_weights && pos_count < 2 {
+        return Err(SoError::InvalidInput(
+            "weighted_zscore: reliability weights require at least two positive weights".to_owned(),
+        ));
+    }
+
+    let e_w = pow2_exponent(w_max);
+    let mut v1 = NeumaierSum::new();
+    let mut v2 = NeumaierSum::new();
+    for &w in weights {
+        if w > 0.0 {
+            let wt = scale_by_pow2_exp(w, -e_w);
+            v1.add(wt);
+            v2.add(wt * wt);
+        }
+    }
+    let s1 = v1.sum();
+    let denom = if reliability_weights {
+        let d = s1 - v2.sum() / s1;
+        if d <= 0.0 || !d.is_finite() {
+            return Err(SoError::InvalidInput(
+                "weighted_zscore: reliability weights require at least two positive weights"
+                    .to_owned(),
+            ));
+        }
+        d
+    } else {
+        s1
+    };
+
+    let mut min_act = f64::INFINITY;
+    let mut max_act = f64::NEG_INFINITY;
+    let mut max_abs_all = 0.0_f64;
+    for (&xi, &wi) in x.iter().zip(weights.iter()) {
+        max_abs_all = max_abs_all.max(xi.abs());
+        if wi > 0.0 {
+            min_act = min_act.min(xi);
+            max_act = max_act.max(xi);
+        }
+    }
+    if min_act == max_act {
+        return Err(SoError::InvalidInput(
+            "weighted_zscore: active observations have zero variance".to_owned(),
+        ));
+    }
+
+    let e_px = if max_abs_all > 1.0e300 { -512 } else { 0 };
+    let anchor = sterbenz_anchor(
+        scale_by_pow2_exp(min_act, e_px),
+        scale_by_pow2_exp(max_act, e_px),
+    );
+
+    let mut sum0 = NeumaierSum::new();
+    for (&xi, &wi) in x.iter().zip(weights.iter()) {
+        if wi > 0.0 {
+            let wt = scale_by_pow2_exp(wi, -e_w);
+            sum0.add(wt * (scale_by_pow2_exp(xi, e_px) - anchor));
+        }
+    }
+    let mu0 = sum0.sum() / s1;
+
+    let mut sum1 = NeumaierSum::new();
+    for (&xi, &wi) in x.iter().zip(weights.iter()) {
+        if wi > 0.0 {
+            let wt = scale_by_pow2_exp(wi, -e_w);
+            sum1.add(wt * ((scale_by_pow2_exp(xi, e_px) - anchor) - mu0));
+        }
+    }
+    let delta_mu = sum1.sum() / s1;
+
+    let mut max_d_act = 0.0_f64;
+    for (&xi, &wi) in x.iter().zip(weights.iter()) {
+        if wi > 0.0 {
+            let d = (((scale_by_pow2_exp(xi, e_px) - anchor) - mu0) - delta_mu).abs();
+            max_d_act = max_d_act.max(d);
+        }
+    }
+    if max_d_act == 0.0 || !max_d_act.is_finite() {
+        return Err(SoError::InvalidInput(
+            "weighted_zscore: active observations have zero variance".to_owned(),
+        ));
+    }
+
+    let e_d = pow2_exponent(max_d_act);
+    let mut num_acc = NeumaierSum::new();
+    for (&xi, &wi) in x.iter().zip(weights.iter()) {
+        if wi > 0.0 {
+            let wt = scale_by_pow2_exp(wi, -e_w);
+            let u = scale_by_pow2_exp(
+                ((scale_by_pow2_exp(xi, e_px) - anchor) - mu0) - delta_mu,
+                -e_d,
+            );
+            num_acc.add(wt * u * u);
+        }
+    }
+    let sigma_tilde = (num_acc.sum() / denom).sqrt();
+    if sigma_tilde <= 0.0 || !sigma_tilde.is_finite() {
+        return Err(SoError::InvalidInput(
+            "weighted_zscore: active observations have zero variance".to_owned(),
+        ));
+    }
+
+    let mut out = Vec::with_capacity(x.len());
+    for &xi in x {
+        let u = scale_by_pow2_exp(
+            ((scale_by_pow2_exp(xi, e_px) - anchor) - mu0) - delta_mu,
+            -e_d,
+        );
+        let z = u / sigma_tilde;
+        if !z.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "weighted_zscore: standardized value overflows f64 range".to_owned(),
+            ));
+        }
+        out.push(z);
+    }
+    Ok(out)
+}
+
+/// Streaming Welford/Chan accumulator with dynamic power-of-two scaling for overflow-free
+/// online mean, variance, and standard deviation across the full IEEE-754 finite range.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct WelfordAccumulator {
+    count: usize,
+    mean: f64,
+    mean_comp: f64,
+    scale_exp: i32,
+    scaled_m2: f64,
+}
+
+impl WelfordAccumulator {
+    /// Construct an empty streaming accumulator (`count == 0`).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            count: 0,
+            mean: 0.0,
+            mean_comp: 0.0,
+            scale_exp: 0,
+            scaled_m2: 0.0,
+        }
+    }
+
+    /// Number of observations accumulated so far.
+    #[must_use]
+    pub const fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Ingest one finite observation `x`, leaving `self` unchanged on error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NonFiniteInput`] if `x` is non-finite, or
+    /// [`SoError::NumericalInstability`] on count or arithmetic overflow.
+    pub fn update(&mut self, x: f64) -> SoResult<()> {
+        if !x.is_finite() {
+            return Err(SoError::NonFiniteInput {
+                name: "x".to_owned(),
+                index: 0,
+            });
+        }
+        if self.count == 0 {
+            self.count = 1;
+            self.mean = x;
+            self.mean_comp = 0.0;
+            self.scale_exp = 0;
+            self.scaled_m2 = 0.0;
+            return Ok(());
+        }
+        let new_count = self.count.checked_add(1).ok_or_else(|| {
+            SoError::NumericalInstability("WelfordAccumulator::update count overflowed".to_owned())
+        })?;
+        let nf = new_count as f64;
+        let shift_exp = if x.abs().max(self.mean.abs()) > 1.0e300 {
+            1
+        } else {
+            0
+        };
+        let d_sh = if shift_exp == 1 {
+            (0.5 * x - 0.5 * self.mean) - 0.5 * self.mean_comp
+        } else {
+            (x - self.mean) - self.mean_comp
+        };
+        let step = scale_by_pow2_exp(d_sh / nf, shift_exp);
+        let (m_hi, e1) = two_sum(self.mean, step);
+        let (new_mean, new_mean_comp) = two_sum(m_hi, self.mean_comp + e1);
+        if !new_mean.is_finite() || !new_mean_comp.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "WelfordAccumulator::update mean overflowed".to_owned(),
+            ));
+        }
+
+        let d2_sh = if shift_exp == 1 {
+            (0.5 * x - 0.5 * new_mean) - 0.5 * new_mean_comp
+        } else {
+            (x - new_mean) - new_mean_comp
+        };
+        if d_sh == 0.0 || d2_sh == 0.0 {
+            self.count = new_count;
+            self.mean = new_mean;
+            self.mean_comp = new_mean_comp;
+            return Ok(());
+        }
+
+        let e_d = pow2_exponent(d_sh.abs().max(d2_sh.abs())) + shift_exp;
+        let (mut new_exp, mut new_m2) = if self.scaled_m2 == 0.0 {
+            let u1 = scale_by_pow2_exp(d_sh, shift_exp - e_d);
+            let u2 = scale_by_pow2_exp(d2_sh, shift_exp - e_d);
+            (e_d, (u1 * u2).max(0.0))
+        } else {
+            let target_exp = self.scale_exp.max(e_d);
+            let old_rescaled = scale_by_pow2_exp(self.scaled_m2, 2 * (self.scale_exp - target_exp));
+            let u1 = scale_by_pow2_exp(d_sh, shift_exp - target_exp);
+            let u2 = scale_by_pow2_exp(d2_sh, shift_exp - target_exp);
+            (target_exp, old_rescaled + (u1 * u2).max(0.0))
+        };
+        if new_m2 > 1.0e100 {
+            let bump = pow2_exponent(new_m2) / 2;
+            if bump > 0 {
+                new_m2 = scale_by_pow2_exp(new_m2, -2 * bump);
+                new_exp += bump;
+            }
+        }
+        if !new_m2.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "WelfordAccumulator::update M2 overflowed".to_owned(),
+            ));
+        }
+
+        self.count = new_count;
+        self.mean = new_mean;
+        self.mean_comp = new_mean_comp;
+        self.scale_exp = new_exp;
+        self.scaled_m2 = new_m2;
+        Ok(())
+    }
+
+    /// Merge another accumulator into `self` via exact Chan–Golub–LeVeque parallel merging,
+    /// leaving `self` unchanged on error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NumericalInstability`] on count or arithmetic overflow.
+    pub fn merge(&mut self, other: &Self) -> SoResult<()> {
+        if other.count == 0 {
+            return Ok(());
+        }
+        if self.count == 0 {
+            *self = *other;
+            return Ok(());
+        }
+        let n_a = self.count.checked_add(other.count).ok_or_else(|| {
+            SoError::NumericalInstability("WelfordAccumulator::merge count overflowed".to_owned())
+        })?;
+        let n_b = self.count as f64;
+        let n_c = other.count as f64;
+        let n_af = n_a as f64;
+        let shift_exp = if other.mean.abs().max(self.mean.abs()) > 1.0e300 {
+            1
+        } else {
+            0
+        };
+        let d_sh = if shift_exp == 1 {
+            (0.5 * other.mean - 0.5 * self.mean) + (0.5 * other.mean_comp - 0.5 * self.mean_comp)
+        } else {
+            (other.mean - self.mean) + (other.mean_comp - self.mean_comp)
+        };
+        let step = scale_by_pow2_exp((n_c / n_af) * d_sh, shift_exp);
+        let (m_hi, e1) = two_sum(self.mean, step);
+        let (new_mean, new_mean_comp) = two_sum(m_hi, self.mean_comp + e1);
+        if !new_mean.is_finite() || !new_mean_comp.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "WelfordAccumulator::merge mean overflowed".to_owned(),
+            ));
+        }
+
+        let w = (n_b / n_af) * n_c;
+        let mut target_exp = if self.scaled_m2 > 0.0 && other.scaled_m2 > 0.0 {
+            self.scale_exp.max(other.scale_exp)
+        } else if self.scaled_m2 > 0.0 {
+            self.scale_exp
+        } else if other.scaled_m2 > 0.0 {
+            other.scale_exp
+        } else {
+            0
+        };
+        if d_sh != 0.0 {
+            let e_term = pow2_exponent(d_sh.abs()) + shift_exp + (pow2_exponent(w) / 2);
+            target_exp = if self.scaled_m2 == 0.0 && other.scaled_m2 == 0.0 {
+                e_term
+            } else {
+                target_exp.max(e_term)
+            };
+        }
+
+        let m2_b = if self.scaled_m2 > 0.0 {
+            scale_by_pow2_exp(self.scaled_m2, 2 * (self.scale_exp - target_exp))
+        } else {
+            0.0
+        };
+        let m2_c = if other.scaled_m2 > 0.0 {
+            scale_by_pow2_exp(other.scaled_m2, 2 * (other.scale_exp - target_exp))
+        } else {
+            0.0
+        };
+        let d_scaled = scale_by_pow2_exp(d_sh, shift_exp - target_exp);
+        let mut new_m2 = m2_b + m2_c + w * (d_scaled * d_scaled);
+        let mut new_exp = target_exp;
+        if new_m2 > 1.0e100 {
+            let bump = pow2_exponent(new_m2) / 2;
+            if bump > 0 {
+                new_m2 = scale_by_pow2_exp(new_m2, -2 * bump);
+                new_exp += bump;
+            }
+        }
+        if !new_m2.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "WelfordAccumulator::merge M2 overflowed".to_owned(),
+            ));
+        }
+
+        self.count = n_a;
+        self.mean = new_mean;
+        self.mean_comp = new_mean_comp;
+        self.scale_exp = new_exp;
+        self.scaled_m2 = new_m2;
+        Ok(())
+    }
+
+    /// Running arithmetic mean.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InsufficientObservations`] if `self.count() == 0`.
+    pub fn mean(&self) -> SoResult<f64> {
+        if self.count == 0 {
+            return Err(SoError::InsufficientObservations {
+                context: "WelfordAccumulator::mean".to_owned(),
+                required: 1,
+                actual: 0,
+            });
+        }
+        Ok(self.mean + self.mean_comp)
+    }
+
+    /// Running variance with denominator `count - ddof`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InsufficientObservations`] if `self.count() <= ddof`, or
+    /// [`SoError::NumericalInstability`] if the true variance overflows `f64::MAX`.
+    pub fn variance(&self, ddof: usize) -> SoResult<f64> {
+        if self.count <= ddof {
+            return Err(SoError::InsufficientObservations {
+                context: "WelfordAccumulator::variance".to_owned(),
+                required: ddof.saturating_add(1),
+                actual: self.count,
+            });
+        }
+        if self.scaled_m2 == 0.0 {
+            return Ok(0.0);
+        }
+        let var = scale_by_pow2_exp(
+            self.scaled_m2 / ((self.count - ddof) as f64),
+            2 * self.scale_exp,
+        );
+        if !var.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "WelfordAccumulator::variance overflows f64 range".to_owned(),
+            ));
+        }
+        Ok(var)
+    }
+
+    /// Running standard deviation with denominator `count - ddof`, remaining finite even when
+    /// variance overflows `f64::MAX` (e.g., `[-1e308, +1e308]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InsufficientObservations`] if `self.count() <= ddof`, or
+    /// [`SoError::NumericalInstability`] if the true standard deviation overflows `f64::MAX`.
+    pub fn std_dev(&self, ddof: usize) -> SoResult<f64> {
+        if self.count <= ddof {
+            return Err(SoError::InsufficientObservations {
+                context: "WelfordAccumulator::std_dev".to_owned(),
+                required: ddof.saturating_add(1),
+                actual: self.count,
+            });
+        }
+        if self.scaled_m2 == 0.0 {
+            return Ok(0.0);
+        }
+        let sd = scale_by_pow2_exp(
+            (self.scaled_m2 / ((self.count - ddof) as f64)).sqrt(),
+            self.scale_exp,
+        );
+        if !sd.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "WelfordAccumulator::std_dev overflows f64 range".to_owned(),
+            ));
+        }
+        Ok(sd)
+    }
 }
 
 /// Huber M-estimator of location with fixed normal-consistent MAD scale
@@ -1547,6 +2042,103 @@ pub fn qn_scale(x: &[f64]) -> SoResult<f64> {
     Ok(dn * consistency * kth_diff)
 }
 
+#[inline]
+fn cmp_zero_canon(a: f64, b: f64, ascending: bool) -> Ordering {
+    let ca = if a == 0.0 { 0.0 } else { a };
+    let cb = if b == 0.0 { 0.0 } else { b };
+    if ascending {
+        ca.total_cmp(&cb)
+    } else {
+        cb.total_cmp(&ca)
+    }
+}
+
+/// Zero-allocation in-place 1-based ranking into caller-provided `order_scratch` and `out`
+/// buffers according to [`TieMethod`] and sort direction (`ascending`).
+///
+/// Canonicalizes `-0.0` and `+0.0` as equal so [`TieMethod::Ordinal`] preserves input order
+/// across signed zeros, and uses deterministic `sort_unstable_by` with index tie-breaking
+/// (zero heap allocations).
+///
+/// # Errors
+///
+/// Returns [`SoError::InsufficientObservations`] if `x` is empty,
+/// [`SoError::DimensionMismatch`] if `order_scratch.len() != x.len()` or
+/// `out.len() != x.len()`, or [`SoError::NonFiniteInput`] if any observation is non-finite.
+pub fn rank_data_into(
+    x: &[f64],
+    method: TieMethod,
+    ascending: bool,
+    order_scratch: &mut [usize],
+    out: &mut [f64],
+) -> SoResult<()> {
+    validate_non_empty_finite("x", x)?;
+    let n = x.len();
+    if order_scratch.len() != n {
+        return Err(SoError::DimensionMismatch {
+            context: "rank_data_into order_scratch".to_owned(),
+            expected: n,
+            actual: order_scratch.len(),
+        });
+    }
+    if out.len() != n {
+        return Err(SoError::DimensionMismatch {
+            context: "rank_data_into out".to_owned(),
+            expected: n,
+            actual: out.len(),
+        });
+    }
+    for (i, slot) in order_scratch.iter_mut().enumerate() {
+        *slot = i;
+    }
+    order_scratch
+        .sort_unstable_by(|&a, &b| cmp_zero_canon(x[a], x[b], ascending).then_with(|| a.cmp(&b)));
+
+    let mut start = 0usize;
+    let mut dense_rank = 0usize;
+    while start < n {
+        let val = x[order_scratch[start]];
+        let mut end = start + 1;
+        while end < n && x[order_scratch[end]] == val {
+            end += 1;
+        }
+        dense_rank += 1;
+        match method {
+            TieMethod::Average => {
+                let r = 0.5 * ((start + 1) as f64 + (end as f64));
+                for &idx in &order_scratch[start..end] {
+                    out[idx] = r;
+                }
+            }
+            TieMethod::Min => {
+                let r = (start + 1) as f64;
+                for &idx in &order_scratch[start..end] {
+                    out[idx] = r;
+                }
+            }
+            TieMethod::Max => {
+                let r = end as f64;
+                for &idx in &order_scratch[start..end] {
+                    out[idx] = r;
+                }
+            }
+            TieMethod::Dense => {
+                let r = dense_rank as f64;
+                for &idx in &order_scratch[start..end] {
+                    out[idx] = r;
+                }
+            }
+            TieMethod::Ordinal => {
+                for (offset, &idx) in order_scratch[start..end].iter().enumerate() {
+                    out[idx] = (start + offset + 1) as f64;
+                }
+            }
+        }
+        start = end;
+    }
+    Ok(())
+}
+
 /// Assign 1-based ranks to `x` according to [`TieMethod`], matching `scipy.stats.rankdata`.
 ///
 /// # Errors
@@ -1556,51 +2148,33 @@ pub fn qn_scale(x: &[f64]) -> SoResult<f64> {
 pub fn rank_data(x: &[f64], method: TieMethod) -> SoResult<Vec<f64>> {
     validate_non_empty_finite("x", x)?;
     let n = x.len();
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| x[a].total_cmp(&x[b]));
-
+    let mut order = vec![0usize; n];
     let mut ranks = vec![0.0_f64; n];
-    let mut start = 0usize;
-    let mut dense_rank = 0usize;
-    while start < n {
-        let val = x[order[start]];
-        let mut end = start + 1;
-        while end < n && x[order[end]] == val {
-            end += 1;
-        }
-        dense_rank += 1;
-        match method {
-            TieMethod::Average => {
-                let r = 0.5 * ((start + 1) as f64 + (end as f64));
-                for &idx in &order[start..end] {
-                    ranks[idx] = r;
-                }
-            }
-            TieMethod::Min => {
-                let r = (start + 1) as f64;
-                for &idx in &order[start..end] {
-                    ranks[idx] = r;
-                }
-            }
-            TieMethod::Max => {
-                let r = end as f64;
-                for &idx in &order[start..end] {
-                    ranks[idx] = r;
-                }
-            }
-            TieMethod::Dense => {
-                let r = dense_rank as f64;
-                for &idx in &order[start..end] {
-                    ranks[idx] = r;
-                }
-            }
-            TieMethod::Ordinal => {
-                for (offset, &idx) in order[start..end].iter().enumerate() {
-                    ranks[idx] = (start + offset + 1) as f64;
-                }
-            }
-        }
-        start = end;
+    rank_data_into(x, method, true, &mut order, &mut ranks)?;
+    Ok(ranks)
+}
+
+/// Van der Waerden rank-based inverse normal (Rank-Gauss) transformation:
+/// $z_i = \Phi^{-1}\!\big(r_i / (n + 1)\big)$ with exact 0-ULP odd symmetry
+/// (`rank_gauss(-x, TieMethod::Average) == -rank_gauss(x, TieMethod::Average)`) and
+/// upper-tail evaluation via [`so_special::norm_isf`] to avoid `1 - p` cancellation.
+///
+/// # Errors
+///
+/// Returns [`SoError::InsufficientObservations`] if `x` is empty, or
+/// [`SoError::NonFiniteInput`] if any observation is non-finite.
+pub fn rank_gauss(x: &[f64], method: TieMethod) -> SoResult<Vec<f64>> {
+    let mut ranks = rank_data(x, method)?;
+    let denom = (x.len() + 1) as f64;
+    for r in &mut ranks {
+        let two_r = 2.0 * *r;
+        *r = if two_r == denom {
+            0.0
+        } else if two_r < denom {
+            norm_ppf(*r / denom)
+        } else {
+            norm_isf((denom - *r) / denom)
+        };
     }
     Ok(ranks)
 }
@@ -2310,5 +2884,160 @@ mod tests {
             assert!(summary.skewness.is_some_and(f64::is_finite));
             assert!(summary.kurtosis.is_some_and(f64::is_finite));
         }
+    }
+
+    #[test]
+    fn issue15_descriptive_primitives_scale_shift_symmetry_and_negatives() {
+        // 1. mean_abs_dev: exact value, shift/scale invariance, and [-1.5e308, +1.5e308] safety.
+        let base = [1.0, 2.0, 3.0, 4.0, 10.0];
+        let mad_ref = mean_abs_dev(&base).unwrap(); // mean=4, devs=[3,2,1,0,6] => 2.4
+        assert!((mad_ref - 2.4).abs() < 1e-14);
+        assert_eq!(mean_abs_dev(&[42.0]).unwrap(), 0.0);
+        assert_eq!(mean_abs_dev(&[7.0; 5]).unwrap(), 0.0);
+        let shifted: Vec<f64> = base.iter().map(|&v| v + 1.0e12).collect();
+        assert!((mean_abs_dev(&shifted).unwrap() - mad_ref).abs() < 1e-11);
+        for &c in &[1.0e-300_f64, 1.0e300_f64] {
+            let scaled: Vec<f64> = base.iter().map(|&v| v * c).collect();
+            assert!(((mean_abs_dev(&scaled).unwrap() - mad_ref * c) / (mad_ref * c)).abs() < 1e-12);
+        }
+        assert_eq!(mean_abs_dev(&[-1.5e308, 1.5e308]).unwrap(), 1.5e308);
+        assert!(matches!(
+            mean_abs_dev(&[1.0, f64::NAN]),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+
+        // 2. rank_data_into: signed-zero Ordinal order, descending mode, scratch errors.
+        let mut ord = [0usize; 4];
+        let mut out = [0.0_f64; 4];
+        rank_data_into(
+            &[0.0, -0.0, 1.0, -1.0],
+            TieMethod::Ordinal,
+            true,
+            &mut ord,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, [2.0, 3.0, 4.0, 1.0]);
+        rank_data_into(
+            &[10.0, 30.0, 20.0, 30.0],
+            TieMethod::Average,
+            false,
+            &mut ord,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, [4.0, 1.5, 3.0, 1.5]);
+        assert!(matches!(
+            rank_data_into(
+                &[1.0, 2.0],
+                TieMethod::Average,
+                true,
+                &mut ord,
+                &mut out[..2]
+            ),
+            Err(SoError::DimensionMismatch { .. })
+        ));
+
+        // 3. winsorize_bounds: single-sort parity and validation.
+        let (lo, hi) = winsorize_bounds(&base, 0.2, 0.8, QuantileMethod::R7).unwrap();
+        assert!((lo - quantile(&base, 0.2, QuantileMethod::R7).unwrap()).abs() < 1e-15);
+        assert!((hi - quantile(&base, 0.8, QuantileMethod::R7).unwrap()).abs() < 1e-15);
+        assert!(matches!(
+            winsorize_bounds(&base, 0.8, 0.2, QuantileMethod::R7),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            winsorize_bounds(&base, f64::NAN, 0.5, QuantileMethod::R7),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+
+        // 4. zscore & weighted_zscore: extreme scales, shifts, constant/weight errors.
+        let z_base = zscore(&base, 1).unwrap();
+        let mu = mean(&base).unwrap();
+        let sd = std_dev(&base, 1).unwrap();
+        for (&zi, &xi) in z_base.iter().zip(base.iter()) {
+            assert!((zi - (xi - mu) / sd).abs() < 1e-14);
+        }
+        let z_huge = zscore(&[-1.5e308, 1.5e308], 0).unwrap();
+        assert!((z_huge[0] + 1.0).abs() <= 1e-15 && (z_huge[1] - 1.0).abs() <= 1e-15);
+        for &c in &[1.0e-300_f64, 1.0e300_f64] {
+            let scaled: Vec<f64> = base.iter().map(|&v| v * c).collect();
+            let zs = zscore(&scaled, 1).unwrap();
+            for (&a, &b) in zs.iter().zip(z_base.iter()) {
+                assert!((a - b).abs() < 1e-12);
+            }
+        }
+        assert!(matches!(
+            zscore(&[5.0; 4], 1),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        let w = [1.0, 2.0, 3.0, 2.0, 1.0];
+        let wz = weighted_zscore(&base, &w, false).unwrap();
+        let wmu = weighted_mean(&base, &w).unwrap();
+        let wsd = weighted_variance(&base, &w, false).unwrap().sqrt();
+        for (&zi, &xi) in wz.iter().zip(base.iter()) {
+            assert!((zi - (xi - wmu) / wsd).abs() < 1e-13);
+        }
+        assert!(matches!(
+            weighted_zscore(&[3.0; 3], &[1.0, 2.0, 1.0], false),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            weighted_zscore(&[1.0, 2.0, 3.0], &[1.0, -0.1, 1.0], false),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        // 5. rank_gauss: exact 0-ULP odd symmetry on -x and exact 0.0 at median rank (n+1)/2.
+        let rg_mid = rank_gauss(&[3.0, 1.0, 2.0, 4.0, 5.0], TieMethod::Average).unwrap();
+        assert_eq!(rg_mid[0], 0.0);
+        let rg_pos = rank_gauss(&[3.0, 1.0, 2.0, 2.0, 5.0], TieMethod::Average).unwrap();
+        let rg_neg = rank_gauss(&[-3.0, -1.0, -2.0, -2.0, -5.0], TieMethod::Average).unwrap();
+        for (&a, &b) in rg_pos.iter().zip(rg_neg.iter()) {
+            if a == 0.0 {
+                assert_eq!(b, 0.0);
+            } else {
+                assert_eq!(a.to_bits(), (-b).to_bits());
+            }
+        }
+
+        // 6. WelfordAccumulator: merge invariance, extreme scale [-1e308, +1e308], atomic NaN reject.
+        let mut full = WelfordAccumulator::new();
+        let mut a = WelfordAccumulator::new();
+        let mut b = WelfordAccumulator::new();
+        for (i, &v) in base.iter().enumerate() {
+            full.update(v).unwrap();
+            if i < 2 {
+                a.update(v).unwrap();
+            } else {
+                b.update(v).unwrap();
+            }
+        }
+        a.merge(&b).unwrap();
+        assert_eq!(full.count(), 5);
+        assert_eq!(a.count(), 5);
+        assert!((full.mean().unwrap() - mu).abs() < 1e-14);
+        assert!((a.mean().unwrap() - mu).abs() < 1e-14);
+        assert!((full.variance(1).unwrap() - variance(&base, 1).unwrap()).abs() < 1e-13);
+        assert!((a.variance(1).unwrap() - variance(&base, 1).unwrap()).abs() < 1e-13);
+
+        // Atomic rejection of NaN
+        assert!(matches!(
+            full.update(f64::NAN),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+        assert_eq!(full.count(), 5);
+
+        // [-1e308, +1e308]: std_dev(1) stays finite to 53 bits while variance(1) reports overflow.
+        let mut huge = WelfordAccumulator::new();
+        huge.update(-1.0e308).unwrap();
+        huge.update(1.0e308).unwrap();
+        assert_eq!(huge.mean().unwrap(), 0.0);
+        let expected_sd = SQRT_2 * 1.0e308;
+        assert!(((huge.std_dev(1).unwrap() - expected_sd) / expected_sd).abs() < 1e-14);
+        assert!(matches!(
+            huge.variance(1),
+            Err(SoError::NumericalInstability(_))
+        ));
     }
 }

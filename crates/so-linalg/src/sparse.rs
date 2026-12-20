@@ -1,8 +1,7 @@
 //! Sparse Compressed Sparse Column (CSC) linear algebra and exact $O(n b^2)$
 //! banded symmetric positive definite (SPD) Cholesky solvers.
 
-use linearspan::CscMat;
-use linearspan::Mat;
+use linearspan::{CscMat, Mat, Workspace};
 use so_core::{SoError, SoResult, validate_finite_slice, validate_positive};
 
 /// Compressed Sparse Column (CSC) matrix backed by LinearSpan.
@@ -150,11 +149,10 @@ impl SparseCsc {
 /// Ideal for tridiagonal ($b = 1$) and pentadiagonal ($b = 2$) systems such as the
 /// Hodrick–Prescott filter ($I + \lambda D_2^\top D_2$) and cubic smoothing splines.
 ///
-/// After solving, scan the factor diagonal for cancellation. If any Schur
-/// pivot is at most 1/1024 of its original diagonal, reuse the factor for
-/// one refinement step. This adds a compensated residual pass and a second
-/// triangular solve pair ($O(n b)$ work and two length-$n$ buffers) only
-/// for flagged systems. The pivot test is a heuristic, not a condition bound.
+/// After factorization, check for Schur pivots at most 1/1024 of the
+/// original diagonal. For flagged systems, reuse the factor for LinearSpan's
+/// iterative refinement (up to four corrections). The pivot test is a
+/// heuristic, not a condition bound.
 ///
 /// # Band Storage Layout
 ///
@@ -199,53 +197,71 @@ pub fn solve_banded_spd(lower_bands: &[Vec<f64>], b: &[f64]) -> SoResult<Vec<f64
         });
     }
     let factor = linearspan::BandedCholesky::factor(&bands).map_err(crate::map_error)?;
-    let mut x = factor.solve(b).map_err(crate::map_error)?;
-    // Losing ten bits to elimination leaves roughly 42 fraction bits
-    // before accounting for accumulated rounding in the substitutions.
-    if bw > 0
-        && bands[0].iter().enumerate().any(|(i, &d)| {
-            let pivot = factor.factor_entry(i, i);
-            pivot <= d.sqrt() / 32.0
-        })
+    // Preserve the HP filter's small-pivot trigger. LinearSpan evaluates
+    // compensated residuals and checks convergence of successive corrections.
+    if bw == 0
+        || !bands[0]
+            .iter()
+            .enumerate()
+            .any(|(i, &d)| factor.factor_entry(i, i) <= d.sqrt() / 32.0)
     {
-        // Retain the low bits of both products and sums. An ordinary
-        // dot product can lose the entire residual to cancellation.
-        let mut residual = Vec::with_capacity(n);
-        for (i, &rhs) in b.iter().enumerate() {
-            let cols = i.saturating_sub(bw)..=i.saturating_add(bw).min(n - 1);
-            let terms = cols.map(|j| (bands[i.abs_diff(j)][i.min(j)], x[j]));
-            let (mut hi, mut lo) = (rhs, 0.);
-            let mut retry = false;
-            for (a, v) in terms.clone() {
-                let (prod, tail) = linearspan::core::two_prod(-a, v);
-                // A binary64 product can span 106 bits. Leave room for
-                // its low limb, even near the subnormal boundary.
-                retry |= prod.abs() < 1e-270 && a != 0. && v != 0.;
-                let (sum, err) = linearspan::two_sum(hi, prod);
-                hi = sum;
-                lo += err + tail;
-            }
-            let value = hi + lo;
-            residual.push(if retry || !value.is_finite() {
-                linearspan::core::exact::sum_triple_products(
-                    std::iter::once([rhs, 1., 1.]).chain(terms.map(|(a, v)| [a, v, -1.])),
-                )
-                .map_err(crate::map_error)?
-            } else {
-                value
-            });
-        }
-        let correction = factor.solve(&residual).map_err(crate::map_error)?;
-        for (xi, delta) in x.iter_mut().zip(correction) {
-            *xi += delta;
-            if !xi.is_finite() {
-                return Err(SoError::NumericalInstability(
-                    "banded refinement overflowed".to_owned(),
-                ));
-            }
-        }
+        return factor.solve(b).map_err(crate::map_error);
     }
+    let bytes =
+        linearspan::Workspace::bytes_for::<f64>(n.saturating_mul(2)).map_err(crate::map_error)?;
+    let mut ws = linearspan::Workspace::with_capacity_bytes(bytes).map_err(crate::map_error)?;
+    let mut x = vec![0.; n];
+    factor
+        .solve_refined_into(&bands, b, &mut x, &mut ws)
+        .map_err(crate::map_error)?;
     Ok(x)
+}
+
+/// Return the 64-byte aligned [`Workspace`] byte budget for
+/// [`solve_spd_cg_op_unpreconditioned_into`] on an `n`-dimensional linear system.
+pub fn pcg_op_workspace_bytes(n: usize) -> SoResult<usize> {
+    linearspan::pcg_op_workspace_bytes(n).map_err(crate::map_error)
+}
+
+/// Solve an `n`-dimensional symmetric positive-definite linear system $A x = b$ via
+/// unpreconditioned matrix-free Conjugate Gradient using reusable scratch `ws`.
+///
+/// The slice `x` supplies the initial guess and is overwritten with the solution. Returns the
+/// number of CG iterations executed.
+pub fn solve_spd_cg_op_unpreconditioned_into<FA>(
+    n: usize,
+    mut apply_a: FA,
+    b: &[f64],
+    x: &mut [f64],
+    tol: f64,
+    max_iter: usize,
+    ws: &mut Workspace,
+) -> SoResult<usize>
+where
+    FA: FnMut(&[f64], &mut [f64]) -> SoResult<()>,
+{
+    let mut callback_err: Option<SoError> = None;
+    let res = linearspan::solve_spd_cg_op_unpreconditioned_into(
+        n,
+        |p, ap| match apply_a(p, ap) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                callback_err = Some(err);
+                Err(linearspan::Error::NumericalInstability {
+                    detail: String::new(),
+                })
+            }
+        },
+        b,
+        x,
+        tol,
+        max_iter,
+        ws,
+    );
+    match res {
+        Ok(iters) => Ok(iters),
+        Err(err) => Err(callback_err.unwrap_or_else(|| crate::map_error(err))),
+    }
 }
 
 /// Trace of A⁻¹B for two symmetric band matrices in lower-band storage.
@@ -449,5 +465,59 @@ mod tests {
             .map(|(&a, &bi)| (a - bi).powi(2))
             .sum();
         assert!(res_sq.sqrt() < 1e-11);
+    }
+
+    #[test]
+    fn matrix_free_unpreconditioned_cg_matches_dense_and_propagates_callback_error() {
+        let n = 6;
+        let bytes = pcg_op_workspace_bytes(n).unwrap();
+        assert!(bytes >= n * 4 * size_of::<f64>());
+        let mut ws = Workspace::with_capacity_bytes(bytes).unwrap();
+        let cap = ws.capacity_bytes();
+
+        // 1D tridiagonal SPD operator A: diag = 4, off-diag = -1.
+        let b = [3.0, 2.0, 2.0, 2.0, 2.0, 3.0];
+        let mut x = [0.0; 6];
+        let iters = solve_spd_cg_op_unpreconditioned_into(
+            n,
+            |p, ap| {
+                for i in 0..n {
+                    let mut acc = 4.0 * p[i];
+                    if i > 0 {
+                        acc -= p[i - 1];
+                    }
+                    if i + 1 < n {
+                        acc -= p[i + 1];
+                    }
+                    ap[i] = acc;
+                }
+                Ok(())
+            },
+            &b,
+            &mut x,
+            1e-12,
+            50,
+            &mut ws,
+        )
+        .unwrap();
+        assert!(iters > 0 && iters <= n);
+        assert_eq!(ws.capacity_bytes(), cap);
+        for &xi in &x {
+            assert!((xi - 1.0).abs() < 1e-12, "got {xi}");
+        }
+
+        // Callback SoError must round-trip untouched.
+        let mut x_err = [0.0; 6];
+        let err = solve_spd_cg_op_unpreconditioned_into(
+            n,
+            |_p, _ap| Err(SoError::InvalidInput("custom operator abort".to_owned())),
+            &b,
+            &mut x_err,
+            1e-12,
+            10,
+            &mut ws,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SoError::InvalidInput(ref msg) if msg == "custom operator abort"));
     }
 }

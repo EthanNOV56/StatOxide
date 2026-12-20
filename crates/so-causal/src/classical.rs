@@ -12,13 +12,13 @@ use so_core::{
 };
 use so_learners::{ClassifierFactory, RegressorFactory};
 use so_linalg::{
-    ColPivQrSolver, Mat, MatRef, SymEigSolver, col_ref_from_slice, col_to_vec, gram_xtx,
-    mat_vec_mul,
+    ColPivQrSolver, Mat, MatRef, SymEigSolver, col_ref_from_slice, col_to_vec, gram_xtx, l2_norm,
+    mat_scal_in_place, mat_vec_mul, nearest_pow2_scale,
 };
 
 use crate::utils::{
     build_folds, cross_fit_classifier, cross_fit_subset_regressor, logit_clipped, mean_slice,
-    normal_crit, normal_two_sided_p, sigmoid, subset_mat, subset_slice, validate_alpha,
+    normal_crit, normal_two_sided_p, quad_form, sigmoid, subset_mat, subset_slice, validate_alpha,
     validate_binary_slice, validate_propensity_clip, validate_vec_len, validate_x_and_y,
 };
 
@@ -399,31 +399,10 @@ impl PreparedMetric {
                 // Compute scale-free correlation matrix on standardized columns and invert via
                 // relative-threshold symmetric eigendecomposition (zero jitter, exact invariance).
                 let z = Mat::from_fn(n, p, |i, j| (x[(i, j)] - means[j]) * inv_sd[j]);
-                let gram = gram_xtx(z.as_ref())?;
-                let corr = Mat::from_fn(p, p, |i, j| 0.5 * (gram[(i, j)] + gram[(j, i)]) / denom);
-                let eig = SymEigSolver::factor(corr.as_ref())?;
-                let evals = eig.eigenvalues();
-                let evecs = eig.eigenvectors();
-                let max_ev = evals.iter().copied().fold(0.0_f64, f64::max);
-                let mut inv_corr = Mat::<f64>::zeros(p, p);
-                if max_ev > 0.0 && max_ev.is_finite() {
-                    let tol = 1e-12 * max_ev;
-                    for (k, &ev) in evals.iter().enumerate() {
-                        if ev > tol {
-                            let inv_ev = 1.0 / ev;
-                            for c in 0..p {
-                                let uck = evecs[(c, k)] * inv_ev;
-                                for r in c..p {
-                                    let prod = evecs[(r, k)] * uck;
-                                    inv_corr[(r, c)] += prod;
-                                    if r != c {
-                                        inv_corr[(c, r)] += prod;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                let mut corr = gram_xtx(z.as_ref())?;
+                mat_scal_in_place(1.0 / denom, corr.as_mut())?;
+                let (inv_corr, _) =
+                    SymEigSolver::factor(corr.as_ref())?.psd_pinv_with_rank(1e-12)?;
                 Ok(Self::Mahalanobis { inv_corr, inv_sd })
             }
             MatchingMetric::StandardizedEuclidean => {
@@ -463,31 +442,19 @@ impl PreparedMetric {
         }
     }
 
-    fn distance(&self, x: MatRef<'_, f64>, i: usize, j: usize) -> f64 {
-        let p = x.ncols();
+    fn distance(&self, x: MatRef<'_, f64>, i: usize, j: usize, diff: &mut [f64]) -> f64 {
         match self {
             Self::Mahalanobis { inv_corr, inv_sd } => {
-                let mut diff = vec![0.0_f64; p];
                 for (col, slot) in diff.iter_mut().enumerate() {
                     *slot = (x[(i, col)] - x[(j, col)]) * inv_sd[col];
                 }
-                let mut quad = 0.0_f64;
-                for (r, &dr) in diff.iter().enumerate() {
-                    let mut row_acc = 0.0_f64;
-                    for (c, &dc) in diff.iter().enumerate() {
-                        row_acc += inv_corr[(r, c)] * dc;
-                    }
-                    quad += dr * row_acc;
-                }
-                quad.max(0.0).sqrt()
+                quad_form(diff, inv_corr.as_ref()).map_or(f64::INFINITY, |q| q.max(0.0).sqrt())
             }
             Self::Standardized { inv_sd } => {
-                let mut sq = 0.0_f64;
-                for (col, &scale) in inv_sd.iter().enumerate() {
-                    let d = (x[(i, col)] - x[(j, col)]) * scale;
-                    sq += d * d;
+                for (col, slot) in diff.iter_mut().enumerate() {
+                    *slot = (x[(i, col)] - x[(j, col)]) * inv_sd[col];
                 }
-                sq.sqrt()
+                l2_norm(diff)
             }
             Self::Propensity { scores } => (scores[i] - scores[j]).abs(),
         }
@@ -526,8 +493,7 @@ fn fit_ols_intercept_pred(
         }
         let sd = (ss / nf).sqrt();
         if sd.is_finite() && sd > 64.0 * f64::EPSILON * max_abs.max(0.0) && sd > 0.0 {
-            let pow2 = 2.0_f64.powi((sd.log2().round() as i32).clamp(-1000, 1000));
-            col_inv_scales[j] = 1.0 / pow2;
+            col_inv_scales[j] = nearest_pow2_scale(sd).recip();
         }
     }
     let design_arm = Mat::from_fn(n_arm, p + 1, |i, j| {
@@ -566,11 +532,12 @@ fn nearest_k_indices(
     exclude_self: bool,
 ) -> Vec<usize> {
     let mut dists: Vec<(f64, usize)> = Vec::with_capacity(pool.len());
+    let mut diff = vec![0.0_f64; x.ncols()];
     for &cand in pool {
         if exclude_self && cand == target {
             continue;
         }
-        let d = metric.distance(x, target, cand);
+        let d = metric.distance(x, target, cand, &mut diff);
         if caliper.is_none_or(|cap| d <= cap) {
             dists.push((d, cand));
         }

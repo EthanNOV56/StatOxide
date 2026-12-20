@@ -5078,3 +5078,956 @@ fn ordered_logit_housing_converges_with_repeated_rows() {
         assert!((b - expected).abs() < 1e-4);
     }
 }
+
+#[test]
+fn streaming_twostack_qr_anchor_shift_1e12_matches_batch_qr() {
+    // p = 3 => TwoStackQr activates for window > max(20, 2*p) = 20.
+    let n = 60usize;
+    let p = 3usize;
+    let window = 28usize;
+    let shift = 1e12_f64;
+
+    let mut rng = SoRng::seed(202_701);
+    let x = Mat::from_fn(n, p, |t, j| match j {
+        0 => 1.0,
+        1 => ((t as f64) * 0.17).sin() + 0.3 * rng.standard_normal(),
+        _ => ((t as f64) * 0.29).cos() + 0.4 * rng.standard_normal(),
+    });
+    // Include an offset jump halfway through so merged blocks carry differing anchors (`right_diff != 0`).
+    let y_base: Vec<f64> = (0..n)
+        .map(|t| {
+            let regime_jump = if t >= n / 2 { 50.0 } else { 0.0 };
+            2.5 + regime_jump + 1.3 * x[(t, 1)] - 0.7 * x[(t, 2)] + 0.25 * rng.standard_normal()
+        })
+        .collect();
+    let y_shifted: Vec<f64> = y_base.iter().map(|&v| v + shift).collect();
+
+    let roll = RollingOls::fit(x.as_ref(), &y_shifted, window).unwrap();
+    let n_win = n - window + 1;
+    assert_eq!(roll.params.shape(), (n_win, p));
+
+    for start in 0..n_win {
+        let xw = x.as_ref().subrows(start, window).unwrap();
+        // Sterbenz-exact recentering of the actual f64-rounded shifted responses passed to RollingOls.
+        let yw_centered: Vec<f64> = y_shifted[start..start + window]
+            .iter()
+            .map(|&v| v - shift)
+            .collect();
+        let qr = so_linalg::ColPivQrSolver::factor(xw, None).unwrap();
+        let beta_ref = qr
+            .solve_ls(so_linalg::col_ref_from_slice(&yw_centered))
+            .unwrap();
+        let fitted = so_linalg::mat_vec_mul(xw, beta_ref.as_slice()).unwrap();
+        let resid: Vec<f64> = yw_centered
+            .iter()
+            .zip(fitted.iter())
+            .map(|(&yi, &fi)| yi - fi)
+            .collect();
+        let sigma_ref = so_linalg::l2_norm(&resid) / ((window - p) as f64).sqrt();
+        let xtx_inv = qr.xtx_pinv().unwrap();
+
+        // Intercept recovers exact +1e12 shift; slopes, sigma, and SEs match to <= 1e-11 rel.
+        let int_rel = (roll.params[(start, 0)] - (beta_ref[0] + shift)).abs() / shift;
+        assert!(
+            int_rel <= 1e-11,
+            "window {start} intercept rel err={int_rel:e}"
+        );
+        for j in 1..p {
+            let rel = (roll.params[(start, j)] - beta_ref[j]).abs() / beta_ref[j].abs().max(1.0);
+            assert!(
+                rel <= 1e-11,
+                "window {start} slope {j} rel err={rel:e}: got {}, ref {}",
+                roll.params[(start, j)],
+                beta_ref[j]
+            );
+        }
+        let sig_rel = (roll.sigma[start] - sigma_ref).abs() / sigma_ref.max(1.0);
+        assert!(sig_rel <= 1e-11, "window {start} sigma rel err={sig_rel:e}");
+        for j in 0..p {
+            let se_ref = sigma_ref * xtx_inv[(j, j)].sqrt();
+            let se_rel = (roll.std_errors[(start, j)] - se_ref).abs() / se_ref.max(1.0);
+            assert!(se_rel <= 1e-11, "window {start} se[{j}] rel err={se_rel:e}");
+        }
+    }
+}
+
+#[test]
+fn column_pow2_scaling_invariance_hat_diag_and_cr2() {
+    // n = 140 > 64 exercises multi-panel blocked Cholesky `row_quad_form_inv_into` hat_diag.
+    let n = 140usize;
+    let p = 4usize;
+    let n_clusters = 10usize;
+    let mut rng = SoRng::seed(202_702);
+
+    let x = Mat::from_fn(n, p, |i, j| match j {
+        0 => 1.0,
+        _ => rng.standard_normal() + 0.15 * ((i % 7) as f64 - 3.0),
+    });
+    let y: Vec<f64> = (0..n)
+        .map(|i| {
+            1.2 + 0.8 * x[(i, 1)] - 0.5 * x[(i, 2)] + 0.3 * x[(i, 3)] + 0.7 * rng.standard_normal()
+        })
+        .collect();
+    let clusters: Vec<usize> = (0..n).map(|i| i % n_clusters).collect();
+
+    let fit = OlsModel::fit(x.as_ref(), &y, None).unwrap();
+    let qr_ref = so_linalg::ColPivQrSolver::factor(x.as_ref(), None).unwrap();
+    let hat_ref = qr_ref.hat_diag().unwrap();
+
+    let mut hat_sum = 0.0_f64;
+    for (i, (&h, &hr)) in fit.hat_diag.iter().zip(hat_ref.iter()).enumerate() {
+        assert!(
+            h >= -1e-13 && h <= 1.0 + 1e-13,
+            "hat_diag[{i}] out of [0,1]: {h}"
+        );
+        assert!(
+            (h - hr).abs() <= 1e-13,
+            "hat_diag[{i}] mismatch: got {h}, qr ref {hr}"
+        );
+        hat_sum += h;
+    }
+    assert!((hat_sum - (p as f64)).abs() <= 1e-12);
+
+    let cr2_base = compute_cr2_vcov(x.as_ref(), &fit.residuals, &clusters, None).unwrap();
+
+    // Rescale columns by exact powers of two across [-300, 300].
+    let exps = [0_i32, 300, -300, 150];
+    let x_scaled = Mat::from_fn(n, p, |i, j| {
+        so_linalg::scale_by_pow2_exp(x[(i, j)], exps[j])
+    });
+    let fit_scaled = OlsModel::fit(x_scaled.as_ref(), &y, None).unwrap();
+    for (i, (&h_sc, &h_base)) in fit_scaled
+        .hat_diag
+        .iter()
+        .zip(fit.hat_diag.iter())
+        .enumerate()
+    {
+        assert!(
+            (h_sc - h_base).abs() <= 1e-12,
+            "pow2-scaled hat_diag[{i}] drift: {h_sc} vs {h_base}"
+        );
+    }
+
+    let cr2_scaled =
+        compute_cr2_vcov(x_scaled.as_ref(), &fit_scaled.residuals, &clusters, None).unwrap();
+    for j in 0..p {
+        let t_base = fit.coefficients[j] / cr2_base.std_errors[j];
+        let t_scaled = fit_scaled.coefficients[j] / cr2_scaled.std_errors[j];
+        let t_rel = (t_scaled - t_base).abs() / t_base.abs().max(1.0);
+        assert!(
+            t_rel <= 1e-12,
+            "CR2 t-stat[{j}] pow2 invariance err={t_rel:e}: {t_scaled} vs {t_base}"
+        );
+        let df_rel = (cr2_scaled.satterthwaite_df[j] - cr2_base.satterthwaite_df[j]).abs()
+            / cr2_base.satterthwaite_df[j].max(1.0);
+        assert!(
+            df_rel <= 1e-12,
+            "CR2 Satterthwaite df[{j}] pow2 invariance err={df_rel:e}"
+        );
+    }
+}
+
+#[test]
+fn low_r2_observation_space_refinement_preserves_qr_parity() {
+    // Tall-skinny design with equilibrated kappa(X) ~ 200 (accepted by EquilibratedChol)
+    // and R^2 ~ 1e-8 (huge orthogonal residual ||r|| ~ 1e4 * ||X beta||).
+    let n = 400usize;
+    let p = 4usize;
+    let mut rng = SoRng::seed(202_703);
+
+    let x = Mat::from_fn(n, p, |i, j| match j {
+        0 => 1.0,
+        1 => rng.standard_normal(),
+        2 => {
+            let z = ((i as f64) * 0.13).sin();
+            z + 1e-2 * rng.standard_normal()
+        }
+        _ => {
+            // Moderately correlated with col 2 so kappa(X_eq) ~ 200 (< 1e3 guard).
+            let z = ((i as f64) * 0.13).sin();
+            z + 5e-3 * rng.standard_normal()
+        }
+    });
+    let beta_true = [1.0, -0.5, 0.75, -0.25];
+    let signal = so_linalg::mat_vec_mul(x.as_ref(), &beta_true).unwrap();
+
+    // Generate pure noise orthogonalized to X so exact OLS solution equals beta_true while R^2 ~ 1e-8.
+    let qr_ref = so_linalg::ColPivQrSolver::factor(x.as_ref(), None).unwrap();
+    let raw_noise: Vec<f64> = (0..n).map(|_| rng.standard_normal()).collect();
+    let noise_proj = qr_ref
+        .solve_ls(so_linalg::col_ref_from_slice(&raw_noise))
+        .unwrap();
+    let noise_fit = so_linalg::mat_vec_mul(x.as_ref(), noise_proj.as_slice()).unwrap();
+    let mut orth_noise: Vec<f64> = raw_noise
+        .iter()
+        .zip(noise_fit.iter())
+        .map(|(&a, &b)| a - b)
+        .collect();
+    let sig_norm = so_linalg::l2_norm(&signal);
+    let noise_norm = so_linalg::l2_norm(&orth_noise);
+    let scale = (1e4 * sig_norm) / noise_norm;
+    so_linalg::scal(scale, &mut orth_noise);
+    let y: Vec<f64> = signal
+        .iter()
+        .zip(orth_noise.iter())
+        .map(|(&s, &e)| s + e)
+        .collect();
+
+    let beta_qr = qr_ref.solve_ls(so_linalg::col_ref_from_slice(&y)).unwrap();
+
+    crate::linear::reset_ols_solver_counts();
+    let ols_fit = OlsModel::fit(x.as_ref(), &y, None).unwrap();
+    let counts = crate::linear::ols_solver_counts();
+    assert!(
+        counts.cholesky_attempts > 0 && counts.qr_fallbacks == 0,
+        "expected EquilibratedChol fast path with observation-space refinement, got {counts:?}"
+    );
+    assert!(
+        ols_fit.r_squared < 1e-6,
+        "expected low-R^2 regime, got R^2={}",
+        ols_fit.r_squared
+    );
+
+    let glm_fit =
+        GlmModel::fit(x.as_ref(), &y, &GlmConfig::new(GlmFamily::Gaussian), None).unwrap();
+
+    for j in 0..p {
+        let denom = beta_qr[j].abs().max(1.0);
+        let ols_rel = (ols_fit.coefficients[j] - beta_qr[j]).abs() / denom;
+        let glm_rel = (glm_fit.coefficients[j] - beta_qr[j]).abs() / denom;
+        assert!(
+            ols_rel <= 1e-8,
+            "low-R^2 OLS beta[{j}] rel err={ols_rel:e}: got {}, qr={}",
+            ols_fit.coefficients[j],
+            beta_qr[j]
+        );
+        assert!(
+            glm_rel <= 1e-8,
+            "low-R^2 GLM beta[{j}] rel err={glm_rel:e}: got {}, qr={}",
+            glm_fit.coefficients[j],
+            beta_qr[j]
+        );
+    }
+}
+
+#[test]
+fn cr2_cluster_dummy_zero_imh_yields_zero_adjustment_matrix() {
+    // 6 clusters of size 2 (n = 12). Columns 2 and 3 span cluster 0 completely, so
+    // H_{00} = I_2 and I_2 - H_{00} = 0 (up to ~1e-15 roundoff). Absolute 1e-10 cutoff
+    // must yield A_0 = 0 instead of blowing up roundoff eigenvalues by 1e7.
+    let n = 12usize;
+    let p = 4usize;
+    let clusters: Vec<usize> = (0..n).map(|i| i / 2).collect();
+    let x = Mat::from_fn(n, p, |i, j| match j {
+        0 => 1.0,
+        1 => (i as f64) * 0.25 - 1.5,
+        2 => {
+            if i == 0 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        _ => {
+            if i == 1 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+    });
+    let y: Vec<f64> = (0..n)
+        .map(|i| 2.0 + 0.5 * x[(i, 1)] + if i % 2 == 0 { 0.4 } else { -0.4 })
+        .collect();
+    let fit = OlsModel::fit(x.as_ref(), &y, None).unwrap();
+
+    // Perturb residuals slightly on cluster 0 to verify A_0 == 0 zeroes cluster 0's contribution.
+    let mut resid_a = fit.residuals.clone();
+    resid_a[0] = 0.0;
+    resid_a[1] = 0.0;
+    let mut resid_b = fit.residuals.clone();
+    resid_b[0] = 5.0;
+    resid_b[1] = -3.0;
+
+    let cr2_a = compute_cr2_vcov(x.as_ref(), &resid_a, &clusters, None).unwrap();
+    let cr2_b = compute_cr2_vcov(x.as_ref(), &resid_b, &clusters, None).unwrap();
+
+    for j in 0..p {
+        assert!(cr2_a.std_errors[j].is_finite());
+        assert!(cr2_b.std_errors[j].is_finite());
+        assert!(cr2_a.satterthwaite_df[j].is_finite());
+        for i in 0..p {
+            assert!(
+                (cr2_a.vcov[(i, j)] - cr2_b.vcov[(i, j)]).abs() <= 1e-12,
+                "cluster 0 with I - H_00 = 0 must yield A_0 = 0; vcov({i},{j}) differed: {} vs {}",
+                cr2_a.vcov[(i, j)],
+                cr2_b.vcov[(i, j)]
+            );
+        }
+    }
+}
+
+#[test]
+fn linear_sandwich_vcov_and_elastic_net_predict_contracts() {
+    let n = 40usize;
+    let p = 3usize;
+    let mut rng = SoRng::seed(202_704);
+    let x = Mat::from_fn(
+        n,
+        p,
+        |_, j| if j == 0 { 1.0 } else { rng.standard_normal() },
+    );
+    let y: Vec<f64> = (0..n)
+        .map(|i| 1.5 - 0.8 * x[(i, 1)] + 1.2 * x[(i, 2)] + 0.5 * rng.standard_normal())
+        .collect();
+    let clusters: Vec<usize> = (0..n).map(|i| i % 8).collect();
+    let weights: Vec<f64> = (0..n).map(|i| 0.5 + (i % 5) as f64).collect();
+
+    let ols = OlsModel::fit(x.as_ref(), &y, None).unwrap();
+    for kind in [VcovKind::HC0, VcovKind::HC1, VcovKind::HC2, VcovKind::HC3] {
+        let req = VcovRequest::new(kind, ols.df_resid);
+        let expected = ols.with_vcov(x.as_ref(), &req).unwrap().vcov;
+        let actual =
+            compute_linear_sandwich_vcov(x.as_ref(), &ols.residuals, None, kind, None, false)
+                .unwrap();
+        for i in 0..p {
+            for j in 0..p {
+                let rel =
+                    (actual[(i, j)] - expected[(i, j)]).abs() / expected[(i, j)].abs().max(1.0);
+                assert!(rel <= 1e-12, "{kind} mismatch at ({i},{j}): {rel:e}");
+            }
+        }
+    }
+
+    let cl_kind = VcovKind::Clustered {
+        groups: 8,
+        small_sample_correction: true,
+    };
+    let cl_expected = ols
+        .with_vcov(
+            x.as_ref(),
+            &VcovRequest::new(cl_kind, ols.df_resid).with_cluster(ClusterSpec::OneWay(&clusters)),
+        )
+        .unwrap()
+        .vcov;
+    let cl_actual = compute_linear_sandwich_vcov(
+        x.as_ref(),
+        &ols.residuals,
+        None,
+        cl_kind,
+        Some(ClusterSpec::OneWay(&clusters)),
+        false,
+    )
+    .unwrap();
+    for i in 0..p {
+        for j in 0..p {
+            let rel = (cl_actual[(i, j)] - cl_expected[(i, j)]).abs()
+                / cl_expected[(i, j)].abs().max(1.0);
+            assert!(rel <= 1e-12, "Clustered mismatch at ({i},{j}): {rel:e}");
+        }
+    }
+
+    // Weighted path + negative/non-finite weight rejection.
+    let wls = WlsModel::fit(x.as_ref(), &y, &weights, None).unwrap();
+    let wls_vcov = compute_linear_sandwich_vcov(
+        x.as_ref(),
+        &wls.residuals,
+        Some(&weights),
+        VcovKind::Homoskedastic,
+        None,
+        false,
+    )
+    .unwrap();
+    for i in 0..p {
+        for j in 0..p {
+            let rel = (wls_vcov[(i, j)] - wls.vcov[(i, j)]).abs() / wls.vcov[(i, j)].abs().max(1.0);
+            assert!(
+                rel <= 1e-12,
+                "WLS homoskedastic mismatch at ({i},{j}): {rel:e}"
+            );
+        }
+    }
+    let mut bad_w = weights.clone();
+    bad_w[3] = -1.0;
+    assert!(matches!(
+        compute_linear_sandwich_vcov(
+            x.as_ref(),
+            &ols.residuals,
+            Some(&bad_w),
+            VcovKind::HC0,
+            None,
+            false,
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+    bad_w[3] = f64::NAN;
+    assert!(matches!(
+        compute_linear_sandwich_vcov(
+            x.as_ref(),
+            &ols.residuals,
+            Some(&bad_w),
+            VcovKind::HC0,
+            None,
+            false,
+        ),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+
+    // ElasticNetModel::predict contract.
+    let x_en = Mat::from_fn(n, 2, |i, j| x[(i, j + 1)]);
+    let en_cfg = CoordinateDescentConfig::default();
+    let en_fit = ElasticNetModel::fit(x_en.as_ref(), &y, 0.1, &en_cfg).unwrap();
+    let preds = ElasticNetModel::predict(&en_fit, x_en.as_ref()).unwrap();
+    assert_eq!(preds.len(), n);
+    for (i, &pi) in preds.iter().enumerate() {
+        let manual =
+            en_fit.intercept + x_en[(i, 0)] * en_fit.coef[0] + x_en[(i, 1)] * en_fit.coef[1];
+        assert!((pi - manual).abs() <= 1e-13);
+    }
+    assert!(matches!(
+        ElasticNetModel::predict(&en_fit, x.as_ref()),
+        Err(SoError::DimensionMismatch { .. })
+    ));
+    let mut x_nan = x_en.clone();
+    x_nan[(0, 0)] = f64::NAN;
+    assert!(matches!(
+        ElasticNetModel::predict(&en_fit, x_nan.as_ref()),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+}
+
+#[test]
+fn solve_ridge_gram_path_parity_permutation_and_pow2_scaling_invariance() {
+    let n = 64usize;
+    let p = 4usize;
+    let mut rng = SoRng::seed(202_705);
+    let x = Mat::from_fn(n, p, |_, _| rng.standard_normal());
+    let beta_true = [1.5, 0.0, 0.8, -0.6];
+    let y: Vec<f64> = (0..n)
+        .map(|i| {
+            2.25 + (0..p).map(|j| x[(i, j)] * beta_true[j]).sum::<f64>()
+                + 0.2 * rng.standard_normal()
+        })
+        .collect();
+
+    let mut acc = so_optim::GramAccumulator::zeros(p).unwrap();
+    let mut row = vec![0.0_f64; p];
+    for (i, &yi) in y.iter().enumerate() {
+        for (j, slot) in row.iter_mut().enumerate() {
+            *slot = x[(i, j)];
+        }
+        acc.add_row(&row, yi).unwrap();
+    }
+    let centered = acc.center().unwrap();
+    let gram = centered.as_stats();
+
+    let lambdas = [0.0, 1e-4, 0.25, 5.0, 100.0];
+    let perm = [3usize, 0, 4, 1, 2];
+    let lambdas_perm: Vec<f64> = perm.iter().map(|&idx| lambdas[idx]).collect();
+
+    for non_negative in [false, true] {
+        let path = solve_ridge_gram_path(&gram, &lambdas, non_negative).unwrap();
+        let path_perm = solve_ridge_gram_path(&gram, &lambdas_perm, non_negative).unwrap();
+        assert_eq!(path.len(), lambdas.len());
+
+        for (m, &lam) in lambdas.iter().enumerate() {
+            let single = solve_ridge_gram(&gram, lam, non_negative).unwrap();
+            let direct = if non_negative {
+                RidgeModel::fit_non_negative(x.as_ref(), &y, lam, true).unwrap()
+            } else {
+                RidgeModel::fit(x.as_ref(), &y, lam, true).unwrap()
+            };
+
+            // Bit-exact single-point vs path parity for unconstrained; <= 1e-12 for non-negative.
+            if !non_negative {
+                assert_eq!(path[m].intercept.to_bits(), single.intercept.to_bits());
+                assert_eq!(
+                    path[m].effective_df.to_bits(),
+                    single.effective_df.to_bits()
+                );
+                for j in 0..p {
+                    assert_eq!(
+                        path[m].coefficients[j].to_bits(),
+                        single.coefficients[j].to_bits()
+                    );
+                }
+            }
+            assert!((path[m].intercept - direct.intercept).abs() <= 1e-11);
+            assert!((path[m].effective_df - direct.effective_df).abs() <= 1e-11);
+            for j in 0..p {
+                assert!(
+                    (path[m].coefficients[j] - direct.coefficients[j]).abs() <= 1e-11,
+                    "nn={non_negative} lam={lam} coef[{j}] mismatch: {} vs {}",
+                    path[m].coefficients[j],
+                    direct.coefficients[j]
+                );
+            }
+        }
+
+        // Permutation invariance across lambdas.
+        for (pos, &orig_idx) in perm.iter().enumerate() {
+            assert!((path_perm[pos].intercept - path[orig_idx].intercept).abs() <= 1e-12);
+            assert!((path_perm[pos].effective_df - path[orig_idx].effective_df).abs() <= 1e-12);
+            for j in 0..p {
+                assert!(
+                    (path_perm[pos].coefficients[j] - path[orig_idx].coefficients[j]).abs()
+                        <= 1e-12
+                );
+            }
+        }
+    }
+
+    // Power-of-two scaling equivariance across extreme scales [1e-70, 1e70] in Gram (s_x = 2^{+-120}).
+    for exp_x in [-120_i32, 120] {
+        let sx = so_linalg::scale_by_pow2_exp(1.0, exp_x);
+        let sy = so_linalg::scale_by_pow2_exp(1.0, -exp_x);
+        let xtx_s = Mat::from_fn(p, p, |i, j| gram.xtx[(i, j)] * sx * sx);
+        let xty_s: Vec<f64> = gram.xty.iter().map(|&v| v * sx * sy).collect();
+        let gram_s = so_optim::GramSufficientStats {
+            xtx: xtx_s.as_ref(),
+            xty: &xty_s,
+            n,
+            x_mean: None,
+            y_mean: None,
+        };
+        let gram_unint = so_optim::GramSufficientStats {
+            xtx: gram.xtx,
+            xty: gram.xty,
+            n,
+            x_mean: None,
+            y_mean: None,
+        };
+        let lams_base = [0.0, 0.5, 10.0];
+        let lams_s: Vec<f64> = lams_base.iter().map(|&l| l * sx * sx).collect();
+        for non_negative in [false, true] {
+            let base = solve_ridge_gram_path(&gram_unint, &lams_base, non_negative).unwrap();
+            let scaled = solve_ridge_gram_path(&gram_s, &lams_s, non_negative).unwrap();
+            for m in 0..lams_base.len() {
+                for j in 0..p {
+                    let recovered = scaled[m].coefficients[j] * sx / sy;
+                    let ref_v = base[m].coefficients[j];
+                    let err = (recovered - ref_v).abs() / ref_v.abs().max(1.0);
+                    assert!(
+                        err <= 1e-11,
+                        "pow2 scale exp_x={exp_x} nn={non_negative} m={m} j={j}: err={err:e}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn non_negative_ridge_collinear_active_set_hardening_and_negatives() {
+    // Strongly collinear pair rho = 1 - 1e-9 with both true weights strictly positive at lambda = 0.
+    let n = 64usize;
+    let rho = 1.0 - 1e-9_f64;
+    let ortho_scale = (1.0 - rho * rho).sqrt();
+    let mut u = vec![0.0_f64; n];
+    let mut v = vec![0.0_f64; n];
+    for i in 0..n {
+        let t = (i as f64 + 0.5) * PI / (n as f64);
+        u[i] = t.cos();
+        v[i] = (2.0 * t).cos();
+    }
+    // Orthonormalize u and v exactly.
+    let u_norm = so_linalg::l2_norm(&u);
+    so_linalg::scal(1.0 / u_norm, &mut u);
+    let uv = so_linalg::dot(&u, &v).unwrap();
+    so_linalg::axpy(-uv, &u, &mut v).unwrap();
+    let v_norm = so_linalg::l2_norm(&v);
+    so_linalg::scal(1.0 / v_norm, &mut v);
+
+    let x = Mat::from_fn(n, 2, |i, j| {
+        if j == 0 {
+            u[i]
+        } else {
+            rho * u[i] + ortho_scale * v[i]
+        }
+    });
+    let y: Vec<f64> = (0..n).map(|i| 2.0 * x[(i, 0)] + 3.0 * x[(i, 1)]).collect();
+
+    let g = so_linalg::gram_xtx(x.as_ref()).unwrap();
+    let c = so_linalg::mat_vec_mul(x.as_ref().transpose(), &y).unwrap();
+    let gram = so_optim::GramSufficientStats {
+        xtx: g.as_ref(),
+        xty: &c,
+        n,
+        x_mean: None,
+        y_mean: None,
+    };
+
+    let fit_gram = solve_ridge_gram(&gram, 0.0, true).unwrap();
+    assert!(fit_gram.converged);
+    assert!(fit_gram.coefficients.iter().all(|&b| b >= 0.0));
+    let grad = {
+        let mut g_b = so_linalg::mat_vec_mul(g.as_ref(), &fit_gram.coefficients).unwrap();
+        so_linalg::axpy(-1.0, &c, &mut g_b).unwrap();
+        g_b
+    };
+    let c_scale = so_linalg::inf_norm(&c).max(1.0);
+    for j in 0..2 {
+        assert!(
+            grad[j] >= -1e-11 * c_scale,
+            "KKT dual feasibility failed at {j}: grad={}",
+            grad[j]
+        );
+        assert!(
+            (fit_gram.coefficients[j] * grad[j]).abs() <= 1e-11 * c_scale,
+            "KKT complementarity failed at {j}"
+        );
+    }
+
+    // Exact consistency with RidgeModel::fit_non_negative and RidgeModel::fit_cv_with_options.
+    let fit_direct = RidgeModel::fit_non_negative(x.as_ref(), &y, 0.0, false).unwrap();
+    for j in 0..2 {
+        assert!((fit_direct.coefficients[j] - fit_gram.coefficients[j]).abs() <= 1e-11);
+    }
+    let cv_nn = RidgeModel::fit_cv_with_options(
+        x.as_ref(),
+        &y,
+        Some(&[1.0, 0.0]),
+        RidgeCvCriterion::Gcv,
+        false,
+        true,
+    )
+    .unwrap();
+    assert_eq!(cv_nn.lambdas.len(), 2);
+
+    // Synthetic inconsistent zero-penalty non-negative system: G = [[1,-1],[-1,1]], c = [1, 1], lambda = 0 -> SingularMatrix.
+    let g_bad = mat_from_row_major(&[1.0, -1.0, -1.0, 1.0], 2, 2).unwrap();
+    let c_bad = [1.0, 1.0];
+    let gram_bad = so_optim::GramSufficientStats {
+        xtx: g_bad.as_ref(),
+        xty: &c_bad,
+        n: 4,
+        x_mean: None,
+        y_mean: None,
+    };
+    assert!(matches!(
+        solve_ridge_gram(&gram_bad, 0.0, true),
+        Err(SoError::SingularMatrix(_))
+    ));
+    assert!(matches!(
+        solve_ridge_gram_path(&gram_bad, &[1.0, 0.0], true),
+        Err(SoError::SingularMatrix(_))
+    ));
+
+    // Invalid lambda & default_ridge_lambdas boundary contracts.
+    assert!(matches!(
+        solve_ridge_gram_path(&gram, &[], false),
+        Err(SoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        solve_ridge_gram_path(&gram, &[-1.0], false),
+        Err(SoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        solve_ridge_gram_path(&gram, &[f64::NAN], false),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+
+    let grid = default_ridge_lambdas(10.0, 20).unwrap();
+    assert_eq!(grid.len(), 20);
+    assert!((grid[0] - 1000.0).abs() <= 1e-11);
+    assert!((grid[19] - 1e-4).abs() <= 1e-15);
+    assert!(grid.windows(2).all(|w| w[0] >= w[1]));
+    assert!(
+        default_ridge_lambdas(0.0, 10)
+            .unwrap()
+            .iter()
+            .all(|v| v.is_finite() && *v > 0.0)
+    );
+    assert!(
+        default_ridge_lambdas(1e308, 10)
+            .unwrap()
+            .iter()
+            .all(|v| v.is_finite() && *v > 0.0)
+    );
+    assert!(
+        default_ridge_lambdas(1e-308, 10)
+            .unwrap()
+            .iter()
+            .all(|v| v.is_finite() && *v > 0.0)
+    );
+    assert!(matches!(
+        default_ridge_lambdas(-1.0, 10),
+        Err(SoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        default_ridge_lambdas(1.0, 0),
+        Err(SoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        default_ridge_lambdas(f64::NAN, 10),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+
+    // RidgeModel::fit_cv_with_options preserves ascending default lambda grid order (both paths).
+    for non_negative in [false, true] {
+        let cv = RidgeModel::fit_cv_with_options(
+            x.as_ref(),
+            &y,
+            None,
+            RidgeCvCriterion::Gcv,
+            true,
+            non_negative,
+        )
+        .unwrap();
+        assert_eq!(cv.lambdas.len(), 60);
+        assert!(cv.lambdas.windows(2).all(|w| w[0] <= w[1]));
+        assert!(cv.lambdas[0] < cv.lambdas[59]);
+    }
+}
+
+#[test]
+fn phase_c_75_logit_stage_fit_and_predict_subnormal_underflow_counterexamples() {
+    // Finding #1a: exact score entry = 2.5e-324 < 2^-1075 at it=0 must not abort LogitModel::fit_stage.
+    let ids4 = [0_i64, 1, 2, 3];
+    let sample4 = so_infer::Sample::new(&ids4, None).unwrap();
+    let rows4 = sample4.rows();
+    let x4 = mat_from_row_major(
+        &[1.0, 1.0, 1.0, 1.0, 1.0, f64::from_bits(1), 1.0, 0.0],
+        4,
+        2,
+    )
+    .unwrap();
+    let y4 = [1.0, 0.0, 1.0, 0.0];
+    let stage4 = LogitModel::fit_stage(&rows4, x4.as_ref(), &y4, "logit_sub_score").unwrap();
+    let pred4 = stage4.predict(&rows4, x4.as_ref()).unwrap();
+    assert!(pred4.values().iter().all(|v| v.is_finite()));
+
+    // Finding #1b: LogitStage::predict on subnormal x_eval yielding 0 < |eta| < 2^-1075 must return p = 0.5.
+    // Exact finite non-separated MLE: 5 rows x1=+1 (3 ones, 2 zeros) & 5 rows x1=-1 (2 ones, 3 zeros)
+    // => beta = [0, ln(1.5) ~= 0.4055], so |beta_1 * f64::from_bits(1)| ~= 2.0e-324 < 2^-1075.
+    let ids10: [i64; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    let sample10 = so_infer::Sample::new(&ids10, None).unwrap();
+    let rows10 = sample10.rows();
+    let x10 = mat_from_row_major(
+        &[
+            1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0,
+            -1.0, 1.0, -1.0,
+        ],
+        10,
+        2,
+    )
+    .unwrap();
+    let y10 = [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0];
+    let stage10 = LogitModel::fit_stage(&rows10, x10.as_ref(), &y10, "logit_sub_pred").unwrap();
+    let eval_row = sample10.select(&[0_i64]).unwrap();
+    let x_eval = mat_from_row_major(&[0.0, f64::from_bits(1)], 1, 2).unwrap();
+    let pred_sub = stage10.predict(&eval_row, x_eval.as_ref()).unwrap();
+    assert!((pred_sub.values()[0] - 0.5).abs() <= 1e-15);
+}
+
+#[test]
+fn phase_c_75_gam_lmm_and_cr2_subnormal_quad_form_and_dot_underflow() {
+    // Finding #2a: GamModel::fit on nearly constant y_i = 1.0 + 1e-170 * sin(i) must not fail
+    // with NumericalInstability when smooth penalty b^T P b underflows < 2^-1075.
+    let n = 20usize;
+    let x_smooth: Vec<f64> = (0..n).map(|i| (i as f64) / ((n - 1) as f64)).collect();
+    let y_flat: Vec<f64> = (0..n).map(|i| 1.0 + 1e-170 * (i as f64).sin()).collect();
+    let gam = GamModel::fit(
+        &[&x_smooth],
+        &y_flat,
+        GlmFamily::Gaussian,
+        &GamConfig::default(),
+    )
+    .unwrap();
+    assert!(
+        gam.fitted
+            .iter()
+            .all(|v| v.is_finite() && (v - 1.0).abs() < 1e-10)
+    );
+
+    // Finding #2b: LmmModel::fit with q = 1 at y scale 1e-170 must not crash on quad_form underflow.
+    let n_lmm = 24usize;
+    let groups: Vec<usize> = (0..n_lmm).map(|i| i / 4).collect();
+    let x_lmm = Mat::from_fn(n_lmm, 2, |i, j| if j == 0 { 1.0 } else { (i as f64) * 0.1 });
+    let z_lmm = Mat::from_fn(n_lmm, 1, |_, _| 1.0);
+    let y_lmm: Vec<f64> = (0..n_lmm)
+        .map(|i| {
+            let g_eff = ((groups[i] as f64) - 2.5) * 0.5;
+            let eps = ((i % 4) as f64 - 1.5) * 0.25;
+            (1.0 + 0.5 * x_lmm[(i, 1)] + g_eff + eps) * 1e-170
+        })
+        .collect();
+    let lmm = LmmModel::fit(
+        x_lmm.as_ref(),
+        &y_lmm,
+        z_lmm.as_ref(),
+        &groups,
+        &LmmConfig::default(),
+        None,
+    )
+    .unwrap();
+    assert!(lmm.beta.iter().all(|v| v.is_finite()));
+    assert!(lmm.r2_marginal.is_finite() && lmm.r2_conditional.is_finite());
+}
+
+#[test]
+fn phase_c_75_compensated_intercept_overflow_and_debiased_lasso_guards() {
+    // Finding #3a: x_mean * coef overflow in compensated_intercept must return NumericalInstability
+    // rather than silently returning Ok with intercept = NaN.
+    let xtx = mat_from_row_major(&[1.0], 1, 1).unwrap();
+    let xty = [1e200_f64];
+    let xm = [1e200_f64];
+    let gram = so_optim::GramSufficientStats {
+        xtx: xtx.as_ref(),
+        xty: &xty,
+        n: 2,
+        x_mean: Some(&xm),
+        y_mean: Some(0.0),
+    };
+    assert!(matches!(
+        solve_ridge_gram_path(&gram, &[0.0], false),
+        Err(SoError::NumericalInstability(_))
+    ));
+    assert!(matches!(
+        solve_ridge_gram(&gram, 0.0, false),
+        Err(SoError::NumericalInstability(_))
+    ));
+
+    // Finding #3b: DebiasedLasso::fit at n = 512 with collinear features (vanished nodewise
+    // residual variance ~ 1e-340) must return SingularMatrix, not NumericalInstability.
+    let n = 512usize;
+    let mut rng = SoRng::seed(202_706);
+    let x = Mat::from_fn(n, 2, |i, j| {
+        let base = ((i as f64) * 0.17).sin();
+        if j == 0 {
+            base
+        } else {
+            base + 1e-170 * ((i as f64) * 0.31).cos()
+        }
+    });
+    let y: Vec<f64> = (0..n)
+        .map(|i| 1.0 + 2.0 * x[(i, 0)] + 0.1 * rng.standard_normal())
+        .collect();
+    let cfg = DebiasedLassoConfig {
+        lambda_init: Some(0.05),
+        lambda_nodewise: Some(0.0),
+        ..DebiasedLassoConfig::default()
+    };
+    assert!(matches!(
+        DebiasedLasso::fit(x.as_ref(), &y, &cfg, None),
+        Err(SoError::SingularMatrix(_))
+    ));
+}
+
+#[test]
+fn phase_c_84_sandwich_vcov_subnormal_score_gram_xtx_underflow() {
+    // Phase C #84 Finding #2: noiseless 1e-155 OLS and subnormal score matrices must not crash
+    // in gram_xtx(scores) / gram_xtx(group_sums) when score inner products underflow < 2^-1075.
+    let n = 24usize;
+    let x = Mat::from_fn(n, 2, |i, j| {
+        if j == 0 {
+            1.0
+        } else {
+            ((i as f64) * 0.37).sin() + 0.25 * (i as f64)
+        }
+    });
+    let y: Vec<f64> = (0..n).map(|i| (1.0 + 2.0 * x[(i, 1)]) * 1e-155).collect();
+    let clusters: Vec<usize> = (0..n).map(|i| i / 4).collect();
+    let time_ids: Vec<usize> = (0..n).map(|i| i % 4).collect();
+
+    let fit = OlsModel::fit(x.as_ref(), &y, None).unwrap();
+    for kind in [
+        VcovKind::HC0,
+        VcovKind::HC1,
+        VcovKind::HC3,
+        VcovKind::HAC {
+            kernel: HacKernel::Bartlett,
+            lags: Some(2),
+        },
+        VcovKind::Bootstrap {
+            n_boot: 32,
+            seed: 42,
+        },
+    ] {
+        let req = VcovRequest::new(kind, fit.df_resid);
+        let updated = fit.with_vcov(x.as_ref(), &req).unwrap();
+        assert!(
+            updated
+                .std_errors
+                .iter()
+                .all(|&s| s.is_finite() && s >= 0.0)
+        );
+    }
+
+    let req_1w = VcovRequest::new(
+        VcovKind::Clustered {
+            groups: 6,
+            small_sample_correction: true,
+        },
+        fit.df_resid,
+    )
+    .with_cluster(ClusterSpec::OneWay(&clusters));
+    let f_1w = fit.with_vcov(x.as_ref(), &req_1w).unwrap();
+    assert!(f_1w.std_errors.iter().all(|&s| s.is_finite() && s >= 0.0));
+
+    let req_2w = VcovRequest::new(
+        VcovKind::Clustered {
+            groups: 6,
+            small_sample_correction: true,
+        },
+        fit.df_resid,
+    )
+    .with_cluster(ClusterSpec::MultiWay(vec![&clusters, &time_ids]));
+    let f_2w = fit.with_vcov(x.as_ref(), &req_2w).unwrap();
+    assert!(f_2w.std_errors.iter().all(|&s| s.is_finite() && s >= 0.0));
+
+    let req_dk = VcovRequest::new(VcovKind::DriscollKraay { lags: Some(1) }, fit.df_resid)
+        .with_cluster(ClusterSpec::DriscollKraay {
+            time_ids: &time_ids,
+            lags: Some(1),
+        });
+    let f_dk = fit.with_vcov(x.as_ref(), &req_dk).unwrap();
+    assert!(f_dk.std_errors.iter().all(|&s| s.is_finite() && s >= 0.0));
+
+    // Direct subnormal score matrix (including smallest positive subnormal) -> exact 0 meat, finite vcov.
+    let bread = Mat::from_fn(2, 2, |i, j| if i == j { 1.0 } else { 0.0 });
+    let sub_scores = Mat::from_fn(n, 2, |i, j| {
+        if j == 0 {
+            f64::from_bits(1) * if i % 2 == 0 { 1.0 } else { -1.0 }
+        } else {
+            1e-170 * ((i as f64) + 1.0)
+        }
+    });
+    let v_hc1 = compute_sandwich_vcov(
+        bread.as_ref(),
+        sub_scores.as_ref(),
+        &VcovRequest::new(VcovKind::HC1, (n - 2) as f64),
+    )
+    .unwrap();
+    let v_cl = compute_sandwich_vcov(
+        bread.as_ref(),
+        sub_scores.as_ref(),
+        &VcovRequest::new(
+            VcovKind::Clustered {
+                groups: 6,
+                small_sample_correction: true,
+            },
+            (n - 2) as f64,
+        )
+        .with_cluster(ClusterSpec::OneWay(&clusters)),
+    )
+    .unwrap();
+    for v in [&v_hc1, &v_cl] {
+        for r in 0..2 {
+            for c in 0..2 {
+                assert!(v[(r, c)].is_finite() && v[(r, c)].abs() <= 1e-300);
+            }
+        }
+    }
+
+    // Negative test: overflow-scale scores must still fail closed with NumericalInstability.
+    let huge_scores = Mat::from_fn(n, 2, |_, _| 1e200);
+    assert!(matches!(
+        compute_sandwich_vcov(
+            bread.as_ref(),
+            huge_scores.as_ref(),
+            &VcovRequest::new(VcovKind::HC1, (n - 2) as f64),
+        ),
+        Err(SoError::NumericalInstability(_))
+    ));
+}

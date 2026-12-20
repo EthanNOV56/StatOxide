@@ -21,11 +21,14 @@ use so_infer::{
     collect_bootstrap_outcomes,
 };
 use so_linalg::{
-    CholeskySolver, ColPivQrSolver, Mat, MatRef, SvdSolver, accurate_mean_and_residuals,
-    col_ref_from_slice, col_to_vec, dd_add_with_err, gram_xtx, l2_norm, mat_mul, mat_mul_t,
-    mat_vec_mul, mean_estimate_parts, two_sum, validate_finite_mat,
+    CholeskySolver, ColPivQrSolver, Mat, MatRef, SvdSolver, Workspace, accurate_mean_and_residuals,
+    col_ref_from_slice, col_to_vec, compensated_gemv_into, compensated_gemv_t_into,
+    dd_add_with_err, dot, frobenius_norm, givens_qr_merge_in_place, givens_qr_update_row_in_place,
+    gram_xtx, inf_norm, l2_norm, mat_mul, mat_mul_t, mat_vec_mul, mat_vec_update,
+    mean_estimate_parts, pow2_exponent, scale_by_pow2_exp, scale_upper_col_pow2_in_place, two_sum,
+    validate_finite_mat,
 };
-use so_special::{NeumaierSum, norm_isf};
+use so_special::norm_isf;
 
 use crate::utils::{
     CoefTableInput, HALF_LN_2PI, build_summary_table, factor_equilibrated_qr_mat,
@@ -339,7 +342,7 @@ impl LinearFit {
             for (j, slot) in row.iter_mut().enumerate() {
                 *slot = x_new[(i, j)];
             }
-            let var_m = quad_form(&row, self.vcov.as_ref()).max(0.0);
+            let var_m = quad_form(&row, self.vcov.as_ref())?.max(0.0);
             let sm = var_m.sqrt();
             let so = (sigma2 + var_m).max(0.0).sqrt();
             se_mean.push(sm);
@@ -584,12 +587,7 @@ fn compute_vif(
         let mut col_norms = vec![0.0_f64; p];
         let mut all_nonzero = true;
         for (j, slot) in col_norms.iter_mut().enumerate() {
-            let mut s2 = 0.0_f64;
-            for i in 0..n {
-                let v = x[(i, j)];
-                s2 += v * v;
-            }
-            let norm = s2.sqrt();
+            let norm = frobenius_norm(x.col(j).map_err(so_linalg::map_error)?)?;
             if norm <= 1e-24 {
                 all_nonzero = false;
                 break;
@@ -662,7 +660,7 @@ impl EquilibratedChol {
             g_eq[(i, i)] = 1.0;
             let si = inv_scale[i];
             for j in (i + 1)..p {
-                let val = 0.5 * (gram[(i, j)] + gram[(j, i)]) * si * inv_scale[j];
+                let val = gram[(i, j)].midpoint(gram[(j, i)]) * si * inv_scale[j];
                 if !val.is_finite() {
                     return None;
                 }
@@ -774,65 +772,45 @@ impl EquilibratedChol {
         Some(inv)
     }
 
-    /// Compute lower-triangular inverse Cholesky factor $L^{-1} = \tilde{L}^{-1} S$
-    /// satisfying $(L^{-1})^\top L^{-1} = G^{-1}$.
-    pub(crate) fn lower_inverse(&self) -> Option<Mat<f64>> {
+    /// Compute the leverage diagonal $h_i = a_i^\top G^{-1} a_i = \|\tilde{L}^{-1}(S a_i)\|_2^2$
+    /// in 64-row cache-blocked panels via [`CholeskySolver::row_quad_form_inv_into`], returning
+    /// `None` if scaling or triangular solves fail so callers seamlessly fall back to QR.
+    pub(crate) fn hat_diag(&self, a: MatRef<'_, f64>) -> Option<Vec<f64>> {
+        const PANEL_ROWS: usize = 64;
+        let n = a.nrows();
         let p = self.inv_scale.len();
-        let eye = Mat::<f64>::identity(p, p);
-        let mut l_inv = self.chol.solve_lower_mat(eye.as_ref()).ok()?;
-        for (j, &sj) in self.inv_scale.iter().enumerate() {
-            for i in j..p {
-                let v = l_inv[(i, j)] * sj;
-                if !v.is_finite() {
-                    return None;
-                }
-                l_inv[(i, j)] = v;
-            }
+        if a.ncols() != p {
+            return None;
         }
-        Some(l_inv)
-    }
-}
-
-/// Compute the leverage diagonal $h_i = \|L^{-1} a_i\|_2^2$ directly from lower-triangular
-/// $L^{-1}$ in cache-blocked $\frac{1}{2} n p^2$ flops with zero $n \times p$ temporary allocation.
-pub(crate) fn compute_hat_diag_from_lower_inv(
-    a: MatRef<'_, f64>,
-    l_inv: MatRef<'_, f64>,
-) -> Vec<f64> {
-    const BLOCK: usize = 256;
-    let n = a.nrows();
-    let p = a.ncols();
-    let mut hat_diag = vec![0.0_f64; n];
-    if n == 0 || p == 0 {
-        return hat_diag;
-    }
-
-    let mut z_block = [0.0_f64; BLOCK];
-    let mut row0 = 0usize;
-    while row0 < n {
-        let len = (n - row0).min(BLOCK);
-        let z_slice = &mut z_block[..len];
-        let h_slice = &mut hat_diag[row0..(row0 + len)];
-        for k in 0..p {
-            let m_k0 = l_inv[(k, 0)];
-            for (bi, z_slot) in z_slice.iter_mut().enumerate() {
-                *z_slot = m_k0 * a[(row0 + bi, 0)];
-            }
-            for j in 1..=k {
-                let m_kj = l_inv[(k, j)];
-                if m_kj != 0.0 {
-                    for (bi, z_slot) in z_slice.iter_mut().enumerate() {
-                        *z_slot += m_kj * a[(row0 + bi, j)];
+        let mut hat_diag = vec![0.0_f64; n];
+        if n == 0 || p == 0 {
+            return Some(hat_diag);
+        }
+        let mut panel = Mat::<f64>::zeros(PANEL_ROWS.min(n), p);
+        let mut ws = Workspace::new();
+        let mut r0 = 0usize;
+        while r0 < n {
+            let kb = (n - r0).min(PANEL_ROWS);
+            for (j, &sj) in self.inv_scale.iter().enumerate() {
+                for r in 0..kb {
+                    let v = a[(r0 + r, j)] * sj;
+                    if !v.is_finite() {
+                        return None;
                     }
+                    panel[(r, j)] = v;
                 }
             }
-            for (h_slot, &zv) in h_slice.iter_mut().zip(z_slice.iter()) {
-                *h_slot += zv * zv;
-            }
+            let panel_view = panel.as_ref().subrows(0, kb).ok()?;
+            self.chol
+                .row_quad_form_inv_into(panel_view, &mut hat_diag[r0..(r0 + kb)], &mut ws)
+                .ok()?;
+            r0 += kb;
         }
-        row0 += len;
+        if !hat_diag.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        Some(hat_diag)
     }
-    hat_diag
 }
 
 type CholLsSolution = (Vec<f64>, Mat<f64>, Option<Vec<f64>>);
@@ -919,18 +897,25 @@ pub(crate) fn try_equilibrated_cholesky_ls(
         return Ok(None);
     };
 
-    // One step of fixed-precision iterative refinement removes residual-amplified
-    // normal-equation rounding error even in low-R^2 regimes.
-    let Some(mut residual) = cholesky_candidate(mat_vec_mul(a, &coefficients))? else {
+    // One step of observation-space iterative refinement (r_obs = b - A beta) removes
+    // residual-amplified normal-equation rounding error even in low-R^2 regimes.
+    let mut residual = b.to_vec();
+    let Some(()) = cholesky_candidate(compensated_gemv_into(
+        1.0,
+        &mut residual,
+        -1.0,
+        a,
+        &coefficients,
+    ))?
+    else {
         return Ok(None);
     };
-    for (r, &bi) in residual.iter_mut().zip(b) {
-        *r = bi - *r;
-    }
-    let Some(()) = cholesky_candidate(so_linalg::mat_vec_mul_into(
-        a.transpose(),
-        &residual,
+    let Some(()) = cholesky_candidate(compensated_gemv_t_into(
+        0.0,
         &mut projected,
+        1.0,
+        a,
+        &residual,
     ))?
     else {
         return Ok(None);
@@ -955,10 +940,10 @@ pub(crate) fn try_equilibrated_cholesky_ls(
         return Ok(None);
     };
     let hat_diag = if compute_hat {
-        let Some(l_inv) = eq_chol.lower_inverse() else {
+        let Some(h) = eq_chol.hat_diag(a) else {
             return Ok(None);
         };
-        Some(compute_hat_diag_from_lower_inv(a, l_inv.as_ref()))
+        Some(h)
     } else {
         None
     };
@@ -1114,60 +1099,6 @@ fn factor_equilibrated_qr(
     Ok((qr, scales, is_zero))
 }
 
-/// Exact 0-ULP decomposition of finite nonzero `v` into `(mantissa, exp)` with
-/// `|mantissa| in [1.0, 2.0)` and `v == mantissa * 2^exp` (handles subnormals cleanly).
-#[inline]
-fn split_pow2(v: f64) -> (f64, i32) {
-    debug_assert!(v.is_finite() && v != 0.0);
-    if v.abs() >= f64::MIN_POSITIVE {
-        let bits = v.to_bits();
-        let exp = (((bits >> 52) & 0x7ff) as i32) - 1023;
-        let mant_bits = (bits & 0x800f_ffff_ffff_ffff) | (1023_u64 << 52);
-        (f64::from_bits(mant_bits), exp)
-    } else {
-        let v_norm = v * ((1_u64 << 54) as f64);
-        let bits = v_norm.to_bits();
-        let exp = (((bits >> 52) & 0x7ff) as i32) - 1023 - 54;
-        let mant_bits = (bits & 0x800f_ffff_ffff_ffff) | (1023_u64 << 52);
-        (f64::from_bits(mant_bits), exp)
-    }
-}
-
-/// Exact power of two `2^exp` (saturating to `0.0` below `2^-1074` and `+Inf` above `2^1023`).
-#[inline]
-fn ldexp_one(exp: i32) -> f64 {
-    if exp > 1023 {
-        f64::INFINITY
-    } else if exp >= -1022 {
-        f64::from_bits(((exp + 1023) as u64) << 52)
-    } else if exp >= -1074 {
-        let shift = (exp + 1074) as u32;
-        f64::from_bits(1_u64 << shift)
-    } else {
-        0.0
-    }
-}
-
-/// Multiply finite `x` by `2^exp` using exact IEEE-754 exponent arithmetic (0 ULP in normal range).
-#[inline]
-fn scale_pow2(x: f64, exp: i32) -> f64 {
-    if x == 0.0 || exp == 0 {
-        return x;
-    }
-    let (m, e) = split_pow2(x);
-    let total = e + exp;
-    if total > 1023 {
-        f64::INFINITY.copysign(m)
-    } else if total >= -1022 {
-        let bits = (m.to_bits() & 0x800f_ffff_ffff_ffff) | (((total + 1023) as u64) << 52);
-        f64::from_bits(bits)
-    } else if total >= -1074 {
-        m * ldexp_one(total)
-    } else {
-        0.0_f64.copysign(m)
-    }
-}
-
 /// Solve an already-factored column-equilibrated QR system against `rhs`, returning
 /// `(beta_unscaled, beta_eq, y_scale)` where `beta_eq` solves `A_eq beta_eq ~= rhs / y_scale`.
 fn solve_equilibrated_qr_rhs_parts(
@@ -1177,7 +1108,7 @@ fn solve_equilibrated_qr_rhs_parts(
     rhs: &[f64],
 ) -> SoResult<(Vec<f64>, Vec<f64>, f64)> {
     let p = scales.len();
-    let y_max = rhs.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    let y_max = inf_norm(rhs);
     if y_max == 0.0 {
         return Ok((vec![0.0_f64; p], vec![0.0_f64; p], 1.0));
     }
@@ -1305,7 +1236,7 @@ fn assemble_linear_fit(comp: LinearFitComponents<'_>) -> SoResult<LinearFit> {
                             xtx_pinv[(i, j)] = val;
                         }
                     }
-                    symmetrize(&mut xtx_pinv);
+                    symmetrize(&mut xtx_pinv)?;
                     let hat_diag = qr.hat_diag()?;
                     (rank, coefficients, xtx_pinv, hat_diag, use_shift)
                 };
@@ -1453,7 +1384,7 @@ fn assemble_linear_fit(comp: LinearFitComponents<'_>) -> SoResult<LinearFit> {
     };
 
     let mut vcov = Mat::from_fn(p, p, |i, j| sigma2 * xtx_pinv[(i, j)]);
-    symmetrize(&mut vcov);
+    symmetrize(&mut vcov)?;
     let std_errors = std_errors_from_vcov(vcov.as_ref());
     let alpha = 0.05;
     let (t_values, p_values, conf_int) = t_inference(&coefficients, &std_errors, df_resid, alpha)?;
@@ -2017,15 +1948,15 @@ fn compute_ols_loo_jackknife_deltas(
         .solve_x_xtx_inv_contrasts(eye.as_ref(), proj.as_mut())
         .ok()?;
 
+    let x_eq = Mat::from_fn(m, p, |i, j| x[(i, j)] / factor.scales[j]);
+    let mut yhat_scaled = vec![0.0_f64; m];
+    compensated_gemv_into(0.0, &mut yhat_scaled, 1.0, x_eq.as_ref(), &factor.beta_eq).ok()?;
+
     let mut deltas = Vec::with_capacity(m * p);
     let mut row_deltas = Vec::with_capacity(p);
     for i in 0..m {
         let y_scaled_i = y_work[i] / factor.y_scale;
-        let mut yhat_scaled = NeumaierSum::new();
-        for j in 0..p {
-            yhat_scaled.add((x[(i, j)] / factor.scales[j]) * factor.beta_eq[j]);
-        }
-        let ei_scaled = y_scaled_i - yhat_scaled.sum();
+        let ei_scaled = y_scaled_i - yhat_scaled[i];
         let hii = hat[i];
         let one_minus_h = 1.0 - hii;
 
@@ -2880,32 +2811,30 @@ pub(crate) fn solve_ols_local_parts(
 pub(crate) fn target_null_distance_dir(v: MatRef<'_, f64>, rank: usize, dir_unit: &[f64]) -> f64 {
     let p = v.nrows();
     let k = v.ncols();
-    if rank == 0 {
+    if rank == 0 || dir_unit.len() != p {
         return 1.0;
     }
     if k == p {
         if rank >= p {
             return 0.0;
         }
-        let mut tail = Vec::with_capacity(p - rank);
-        for q in rank..p {
-            let mut dot = 0.0_f64;
-            for (i, &di) in dir_unit.iter().enumerate() {
-                dot += v[(i, q)] * di;
-            }
-            tail.push(dot);
-        }
+        let Ok(v_tail) = v.subcols(rank, p - rank) else {
+            return 1.0;
+        };
+        let Ok(tail) = mat_vec_mul(v_tail.transpose(), dir_unit) else {
+            return 1.0;
+        };
         return l2_norm(&tail);
     }
+    let Ok(v_lead) = v.subcols(0, rank) else {
+        return 1.0;
+    };
+    let Ok(coeffs) = mat_vec_mul(v_lead.transpose(), dir_unit) else {
+        return 1.0;
+    };
     let mut residual = dir_unit.to_vec();
-    for q in 0..rank {
-        let mut coeff = 0.0_f64;
-        for (i, &di) in dir_unit.iter().enumerate() {
-            coeff += v[(i, q)] * di;
-        }
-        for (i, slot) in residual.iter_mut().enumerate() {
-            *slot -= v[(i, q)] * coeff;
-        }
+    if mat_vec_update(1.0, &mut residual, -1.0, v_lead, &coeffs).is_err() {
+        return 1.0;
     }
     l2_norm(&residual)
 }
@@ -3928,8 +3857,10 @@ impl RestrictedLsModel {
             }
             q_eq.push(q_vec[k] / rs);
         }
-        let r_eq_t = Mat::from_fn(p, m, |j, k| r_eq[(k, j)]);
-        let qr_r = ColPivQrSolver::factor(r_eq_t.as_ref(), Some((p.max(m) as f64) * f64::EPSILON))?;
+        let qr_r = ColPivQrSolver::factor(
+            r_eq.as_ref().transpose(),
+            Some((p.max(m) as f64) * f64::EPSILON),
+        )?;
         if qr_r.rank() < m {
             return Err(SoError::SingularMatrix(format!(
                 "RestrictedLsModel::fit: constraint matrix R is rank-deficient (rank {} < {m})",
@@ -3943,7 +3874,7 @@ impl RestrictedLsModel {
         // M_eq = R_eq B_eq R_eq^T (m x m SPD).
         let rb_eq = mat_mul(r_eq.as_ref(), bread_eq.as_ref())?;
         let mut m_eq = mat_mul_t(rb_eq.as_ref(), r_eq.as_ref())?;
-        symmetrize(&mut m_eq);
+        symmetrize(&mut m_eq)?;
         let chol_m = CholeskySolver::factor(m_eq.as_ref())?;
 
         let r_beta_eq = mat_vec_mul(r_eq.as_ref(), &beta_ols_eq)?;
@@ -3956,13 +3887,13 @@ impl RestrictedLsModel {
 
         // beta_R_eq = beta_OLS_eq - (R_eq B_eq)^T lambda_eq.
         let mut beta_r_eq = beta_ols_eq.clone();
-        for (j, coef) in beta_r_eq.iter_mut().enumerate() {
-            let mut adj = 0.0_f64;
-            for (k, &lk) in lambda_eq.iter().enumerate() {
-                adj += rb_eq[(k, j)] * lk;
-            }
-            *coef -= adj;
-        }
+        mat_vec_update(
+            1.0,
+            &mut beta_r_eq,
+            -1.0,
+            rb_eq.as_ref().transpose(),
+            &lambda_eq,
+        )?;
         let coefficients: Vec<f64> = beta_r_eq
             .iter()
             .zip(x_scales.iter())
@@ -3995,19 +3926,16 @@ impl RestrictedLsModel {
 
         // Exact restricted covariance in equilibrated coordinates, then unscaled via D_X^{-1} V_eq D_X^{-1}.
         let m_inv_rb = chol_m.solve_mat(rb_eq.as_ref())?;
-        let mut vcov = Mat::<f64>::zeros(p, p);
+        let mut vcov = mat_mul(rb_eq.as_ref().transpose(), m_inv_rb.as_ref())?;
         for i in 0..p {
             for j in i..p {
-                let mut proj = 0.0_f64;
-                for k in 0..m {
-                    proj += rb_eq[(k, i)] * m_inv_rb[(k, j)];
-                }
+                let proj = vcov[(i, j)];
                 let val = (sigma2 * (bread_eq[(i, j)] - proj)) / (x_scales[i] * x_scales[j]);
                 vcov[(i, j)] = val;
                 vcov[(j, i)] = val;
             }
         }
-        symmetrize(&mut vcov);
+        symmetrize(&mut vcov)?;
 
         let std_errors = std_errors_from_vcov(vcov.as_ref());
         let (t_values, p_values, conf_int) =
@@ -4109,95 +4037,57 @@ const fn rolling_twostack_threshold(p: usize) -> usize {
     if thresh > 20 { thresh } else { 20 }
 }
 
-/// Overflow-safe planar Givens rotation `[c, s; -s, c] [a; b] = [r; 0]`.
+/// Reusable zero-allocation scratch buffers for [`WindowQrNode`] streaming QR updates/merges.
+struct TwoStackQrScratch {
+    row_buf: Vec<f64>,
+    v_scratch: Vec<f64>,
+    r_tmp: Mat<f64>,
+}
+
+impl TwoStackQrScratch {
+    fn new(d: usize) -> Self {
+        Self {
+            row_buf: vec![0.0_f64; d],
+            v_scratch: vec![0.0_f64; d],
+            r_tmp: Mat::<f64>::zeros(d, d),
+        }
+    }
+}
+
 #[inline]
-fn givens_cs(a: f64, b: f64) -> (f64, f64, f64) {
-    if b == 0.0 {
-        return (1.0, 0.0, a);
-    }
-    if a == 0.0 {
-        return (0.0, 1.0_f64.copysign(b), b.abs());
-    }
-    let r = a.hypot(b);
-    (a / r, b / r, r)
-}
-
-/// Rotate a single augmented row `v` (length `d`) into an upper-triangular `d x d`
-/// row-major factor `r_aug` in place ($2 d^2$ flops, zero allocation).
-fn qr_push_row_in_place(r_aug: &mut [f64], d: usize, v: &mut [f64]) {
-    for k in 0..d {
-        let vk = v[k];
-        if vk == 0.0 {
-            continue;
-        }
-        let row_k = k * d;
-        let (c, s, r_kk) = givens_cs(r_aug[row_k + k], vk);
-        r_aug[row_k + k] = r_kk;
-        for j in (k + 1)..d {
-            let r_kj = r_aug[row_k + j];
-            let vj = v[j];
-            r_aug[row_k + j] = c * r_kj + s * vj;
-            v[j] = -s * r_kj + c * vj;
+fn zero_mat(m: &mut Mat<f64>) {
+    for j in 0..m.ncols() {
+        for i in 0..m.nrows() {
+            m[(i, j)] = 0.0;
         }
     }
 }
 
-/// Merge upper-triangular `r_right` (with optional on-the-fly rank-1 response re-anchoring
-/// along `right_anchor_col` by `right_diff`) into upper-triangular `out` via band-aware
-/// Givens rotations ($\approx \frac{2}{3} d^3$ flops, zero heap allocation).
-fn merge_upper_triangular_in_place(
-    out: &mut [f64],
-    r_right: &[f64],
-    d: usize,
-    right_anchor_col: Option<usize>,
-    right_diff: f64,
-    v_scratch: &mut [f64],
-) {
-    let p = d - 1;
-    for r in 0..d {
-        let row_r = r * d;
-        let mut any_nz = false;
-        for j in r..d {
-            let mut val = r_right[row_r + j];
-            if j == p
-                && right_diff != 0.0
-                && let Some(ac) = right_anchor_col
-                && r <= ac
-            {
-                val += right_diff * r_right[row_r + ac];
-            }
-            v_scratch[j] = val;
-            if val != 0.0 {
-                any_nz = true;
-            }
+#[inline]
+fn copy_mat(dst: &mut Mat<f64>, src: MatRef<'_, f64>) {
+    for j in 0..src.ncols() {
+        for i in 0..src.nrows() {
+            dst[(i, j)] = src[(i, j)];
         }
-        if !any_nz {
-            continue;
-        }
-        for k in r..d {
-            let vk = v_scratch[k];
-            if vk == 0.0 {
-                continue;
-            }
-            let row_k = k * d;
-            let (c, s, r_kk) = givens_cs(out[row_k + k], vk);
-            out[row_k + k] = r_kk;
-            for j in (k + 1)..d {
-                let r_kj = out[row_k + j];
-                let vj = v_scratch[j];
-                out[row_k + j] = c * r_kj + s * vj;
-                v_scratch[j] = -s * r_kj + c * vj;
-            }
-        }
+    }
+}
+
+#[inline]
+fn map_streaming_qr_err(err: SoError, context: &str) -> SoError {
+    match err {
+        SoError::NonFiniteInput { .. } => SoError::NumericalInstability(format!(
+            "{context} triangular QR accumulation overflowed finite precision"
+        )),
+        other => other,
     }
 }
 
 /// Associative, subtraction-free block summary node for Anchored `TwoStackQr`.
 #[derive(Clone)]
 struct WindowQrNode {
-    /// Row-major `(p + 1) x (p + 1)` upper-triangular QR factor of
+    /// Upper-triangular `(p + 1) x (p + 1)` QR factor of
     /// `[W^{1/2} X, W^{1/2} (y - y_anchor * x_{anchor_col})]`.
-    r_aug: Vec<f64>,
+    r_aug: Mat<f64>,
     n_eff: usize,
     w_sum: f64,
     /// Active exact constant anchor `(column_index, constant_column_value)`.
@@ -4217,7 +4107,7 @@ impl WindowQrNode {
     fn new_identity(p: usize) -> Self {
         let d = p + 1;
         Self {
-            r_aug: vec![0.0_f64; d * d],
+            r_aug: Mat::<f64>::zeros(d, d),
             n_eff: 0,
             w_sum: 0.0,
             anchor: None,
@@ -4232,7 +4122,7 @@ impl WindowQrNode {
     }
 
     fn reset_identity(&mut self) {
-        self.r_aug.fill(0.0);
+        zero_mat(&mut self.r_aug);
         self.n_eff = 0;
         self.w_sum = 0.0;
         self.anchor = None;
@@ -4246,7 +4136,7 @@ impl WindowQrNode {
     }
 
     fn copy_from(&mut self, other: &Self) {
-        self.r_aug.copy_from_slice(&other.r_aug);
+        copy_mat(&mut self.r_aug, other.r_aug.as_ref());
         self.n_eff = other.n_eff;
         self.w_sum = other.w_sum;
         self.anchor = other.anchor;
@@ -4266,13 +4156,12 @@ impl WindowQrNode {
         weight: f64,
         valid: bool,
         global_anchor: Option<(usize, f64)>,
-        v_scratch: &mut [f64],
-    ) {
+        qr_scratch: &mut TwoStackQrScratch,
+    ) -> SoResult<()> {
         let p = x_row.len();
-        let d = p + 1;
         if !valid {
             self.reset_identity();
-            return;
+            return Ok(());
         }
         let sw = weight.sqrt();
         let anchor = global_anchor.or_else(|| (0..p).find(|&j| x_row[j] == 1.0).map(|j| (j, 1.0)));
@@ -4285,12 +4174,17 @@ impl WindowQrNode {
             None => (0.0, y_val),
         };
 
-        self.r_aug.fill(0.0);
+        zero_mat(&mut self.r_aug);
         for j in 0..p {
-            v_scratch[j] = sw * x_row[j];
+            qr_scratch.row_buf[j] = sw * x_row[j];
         }
-        v_scratch[p] = sw * y_rel;
-        qr_push_row_in_place(&mut self.r_aug, d, v_scratch);
+        qr_scratch.row_buf[p] = sw * y_rel;
+        givens_qr_update_row_in_place(
+            self.r_aug.as_mut(),
+            &qr_scratch.row_buf,
+            &mut qr_scratch.v_scratch,
+        )
+        .map_err(|e| map_streaming_qr_err(e, "RollingOls"))?;
 
         self.n_eff = 1;
         self.w_sum = weight;
@@ -4302,6 +4196,7 @@ impl WindowQrNode {
         self.col_min.copy_from_slice(x_row);
         self.col_max.copy_from_slice(x_row);
         self.col_first.copy_from_slice(x_row);
+        Ok(())
     }
 
     fn has_constant_column(&self) -> bool {
@@ -4331,19 +4226,18 @@ fn merge_nodes_into(
     left: &WindowQrNode,
     right: &WindowQrNode,
     out: &mut WindowQrNode,
-    v_scratch: &mut [f64],
-) {
+    qr_scratch: &mut TwoStackQrScratch,
+) -> SoResult<()> {
     if left.n_eff == 0 {
         out.copy_from(right);
-        return;
+        return Ok(());
     }
     if right.n_eff == 0 {
         out.copy_from(left);
-        return;
+        return Ok(());
     }
 
     let p = left.col_first.len();
-    let d = p + 1;
 
     for j in 0..p {
         out.col_min[j] = left.col_min[j].min(right.col_min[j]);
@@ -4402,24 +4296,37 @@ fn merge_nodes_into(
     };
 
     // Copy left R_aug into `out` and apply p-flop rank-1 re-anchoring in place.
-    out.r_aug.copy_from_slice(&left.r_aug);
+    copy_mat(&mut out.r_aug, left.r_aug.as_ref());
     if left_diff != 0.0
         && let Some(ac) = left_anchor_shift_col
     {
         for k in 0..=ac {
-            let row_k = k * d;
-            out.r_aug[row_k + p] += left_diff * out.r_aug[row_k + ac];
+            out.r_aug[(k, p)] += left_diff * out.r_aug[(k, ac)];
         }
     }
 
-    merge_upper_triangular_in_place(
-        &mut out.r_aug,
-        &right.r_aug,
-        d,
-        right_anchor_shift_col,
-        right_diff,
-        v_scratch,
-    );
+    // Preserve exact rank-1 response re-anchoring shift on right column `p` before merging.
+    if right_diff != 0.0
+        && let Some(ac) = right_anchor_shift_col
+    {
+        copy_mat(&mut qr_scratch.r_tmp, right.r_aug.as_ref());
+        for r in 0..=ac {
+            qr_scratch.r_tmp[(r, p)] += right_diff * qr_scratch.r_tmp[(r, ac)];
+        }
+        givens_qr_merge_in_place(
+            out.r_aug.as_mut(),
+            qr_scratch.r_tmp.as_ref(),
+            &mut qr_scratch.v_scratch,
+        )
+        .map_err(|e| map_streaming_qr_err(e, "RollingOls"))?;
+    } else {
+        givens_qr_merge_in_place(
+            out.r_aug.as_mut(),
+            right.r_aug.as_ref(),
+            &mut qr_scratch.v_scratch,
+        )
+        .map_err(|e| map_streaming_qr_err(e, "RollingOls"))?;
+    }
 
     let w_tot = left.w_sum + right.w_sum;
     let delta = mean_r - mean_l;
@@ -4436,6 +4343,7 @@ fn merge_nodes_into(
         base_m2.hypot(cross)
     };
     out.y_ss_sqrt = left.y_ss_sqrt.hypot(right.y_ss_sqrt);
+    Ok(())
 }
 
 /// Reusable scratch buffers for lean column-equilibrated QR window solves.
@@ -4555,20 +4463,19 @@ fn solve_rolling_qr_block(
 
     // Evaluate residuals in equilibrated O(1) coordinates so opposite-scale columns/responses
     // (e.g. a ~ 1e200, b ~ 1e-115 => subnormal beta ~ 1e-315) retain full 53-bit precision.
+    let a_eq_view = a_eq_buf
+        .as_ref()
+        .subrows(0, m_rows)
+        .map_err(so_linalg::map_error)?;
+    let pred_eq = mat_vec_mul(a_eq_view, &beta_eq)?;
     resid_buf.clear();
-    for (i, &bi) in b.iter().enumerate() {
+    for (&bi, &pi) in b.iter().zip(pred_eq.iter()) {
         let bi_scaled = if y_scale_win == 1.0 {
             bi
         } else {
             bi / y_scale_win
         };
-        let mut pred_eq = 0.0_f64;
-        for j in 0..p {
-            if !is_zero[j] {
-                pred_eq += a_eq_buf[(i, j)] * beta_eq[j];
-            }
-        }
-        resid_buf.push(bi_scaled - pred_eq);
+        resid_buf.push(bi_scaled - pi);
     }
     let res_norm = (l2_norm(resid_buf) * y_scale_win).hypot(extra_rho);
 
@@ -5280,7 +5187,7 @@ pub(crate) fn two_stack_rolling_ols(
     let mut tmp_agg = WindowQrNode::new_identity(p);
     let mut win_node = WindowQrNode::new_identity(p);
 
-    let mut v_scratch = vec![0.0_f64; d];
+    let mut qr_scratch = TwoStackQrScratch::new(d);
     let mut x_row_buf = vec![0.0_f64; p];
     let mut rx_mat = Mat::<f64>::zeros(p, p);
     let mut rx_eq = Mat::<f64>::zeros(p, p);
@@ -5295,8 +5202,9 @@ pub(crate) fn two_stack_rolling_ols(
                     back_len: &mut usize,
                     back_agg: &mut WindowQrNode,
                     tmp_agg: &mut WindowQrNode,
-                    v_scratch: &mut [f64],
-                    x_row_buf: &mut [f64]| {
+                    qr_scratch: &mut TwoStackQrScratch,
+                    x_row_buf: &mut [f64]|
+     -> SoResult<()> {
         let ok = prep.valid_row[t];
         if ok {
             for (j, slot) in x_row_buf.iter_mut().enumerate() {
@@ -5310,11 +5218,12 @@ pub(crate) fn two_stack_rolling_ols(
             wt,
             ok,
             prep.global_anchor,
-            v_scratch,
-        );
-        merge_nodes_into(back_agg, &back_items[*back_len], tmp_agg, v_scratch);
+            qr_scratch,
+        )?;
+        merge_nodes_into(back_agg, &back_items[*back_len], tmp_agg, qr_scratch)?;
         std::mem::swap(back_agg, tmp_agg);
         *back_len += 1;
+        Ok(())
     };
 
     for t in 0..(window - 1) {
@@ -5324,9 +5233,9 @@ pub(crate) fn two_stack_rolling_ols(
             &mut back_len,
             &mut back_agg,
             &mut tmp_agg,
-            &mut v_scratch,
+            &mut qr_scratch,
             &mut x_row_buf,
-        );
+        )?;
     }
 
     for start in 0..n_win {
@@ -5336,17 +5245,17 @@ pub(crate) fn two_stack_rolling_ols(
             &mut back_len,
             &mut back_agg,
             &mut tmp_agg,
-            &mut v_scratch,
+            &mut qr_scratch,
             &mut x_row_buf,
-        );
+        )?;
 
         if front_len > 0 {
             merge_nodes_into(
                 &front_agg[front_len - 1],
                 &back_agg,
                 &mut win_node,
-                &mut v_scratch,
-            );
+                &mut qr_scratch,
+            )?;
         } else {
             win_node.copy_from(&back_agg);
         }
@@ -5355,7 +5264,7 @@ pub(crate) fn two_stack_rolling_ols(
         if m_eff < prep.min_n_obs {
             out.write_nan(start, m_eff, 0);
         } else {
-            if !win_node.r_aug.iter().all(|v| v.is_finite())
+            if validate_finite_mat("r_aug", win_node.r_aug.as_ref()).is_err()
                 || !win_node.y_m2_sqrt.is_finite()
                 || !win_node.y_ss_sqrt.is_finite()
             {
@@ -5364,18 +5273,18 @@ pub(crate) fn two_stack_rolling_ols(
                 ));
             }
             // Extract upper-triangular R_X (p x p), z_rel (p), and orthogonal residual rho_w.
-            for r in 0..p {
-                let row_r = r * d;
-                for c in 0..p {
-                    rx_mat[(r, c)] = if c >= r {
-                        win_node.r_aug[row_r + c]
-                    } else {
-                        0.0
-                    };
+            for c in 0..p {
+                for r in 0..=c {
+                    rx_mat[(r, c)] = win_node.r_aug[(r, c)];
                 }
-                z_vec[r] = win_node.r_aug[row_r + p];
+                for r in (c + 1)..p {
+                    rx_mat[(r, c)] = 0.0;
+                }
             }
-            let rho_w = win_node.r_aug[p * d + p];
+            for (r, slot) in z_vec.iter_mut().enumerate() {
+                *slot = win_node.r_aug[(r, p)];
+            }
+            let rho_w = win_node.r_aug[(p, p)];
             let mut y_rel_norm = l2_norm(&z_vec).hypot(rho_w);
 
             let solved_opt = solve_rolling_qr_block(
@@ -5558,8 +5467,8 @@ pub(crate) fn two_stack_rolling_ols(
                     &back_items[k],
                     &lo[front_len - 1],
                     &mut hi[0],
-                    &mut v_scratch,
-                );
+                    &mut qr_scratch,
+                )?;
                 front_len += 1;
             }
             back_len = 0;
@@ -5637,63 +5546,28 @@ pub struct RecursiveLsResult {
 }
 
 /// Solve lower-triangular forward system $R^\top u = x$ where $R$ is stored in the top-left
-/// `p x p` block of row-major `(p + 1) x (p + 1)` `r_aug` ($\frac{1}{2} p^2$ flops).
+/// `p x p` block of `(p + 1) x (p + 1)` `r_aug` ($\frac{1}{2} p^2$ flops).
 fn solve_upper_tri_transpose(
-    r_aug: &[f64],
-    d: usize,
+    r_aug: MatRef<'_, f64>,
     p: usize,
     x: &[f64],
     u: &mut [f64],
 ) -> SoResult<()> {
-    for j in 0..p {
-        let mut acc = x[j];
-        for i in 0..j {
-            acc -= r_aug[i * d + j] * u[i];
-        }
-        let diag = r_aug[j * d + j];
-        if diag == 0.0 || !diag.is_finite() {
-            return Err(SoError::NumericalInstability(
-                "RecursiveLs::fit encountered singular triangular factor during forecast solve"
-                    .to_owned(),
-            ));
-        }
-        let val = acc / diag;
-        if !val.is_finite() {
-            return Err(SoError::NumericalInstability(
-                "RecursiveLs::fit forecast leverage solve overflowed finite precision".to_owned(),
-            ));
-        }
-        u[j] = val;
-    }
-    Ok(())
+    let r = r_aug.submatrix(0, 0, p, p).map_err(so_linalg::map_error)?;
+    u.copy_from_slice(x);
+    so_linalg::solve_upper_transpose_in_place(r, u)
 }
 
 /// Solve upper-triangular backward system $R \beta = z$ where `[R, z]` sits in the top `p` rows
-/// of row-major `(p + 1) x (p + 1)` `r_aug` ($\frac{1}{2} p^2$ flops).
-fn solve_upper_tri(r_aug: &[f64], d: usize, p: usize, beta: &mut [f64]) -> SoResult<()> {
-    for i in (0..p).rev() {
-        let row_i = i * d;
-        let mut acc = r_aug[row_i + p];
-        for j in (i + 1)..p {
-            acc -= r_aug[row_i + j] * beta[j];
-        }
-        let diag = r_aug[row_i + i];
-        if diag == 0.0 || !diag.is_finite() {
-            return Err(SoError::NumericalInstability(
-                "RecursiveLs::fit encountered singular triangular factor during parameter solve"
-                    .to_owned(),
-            ));
-        }
-        let val = acc / diag;
-        if !val.is_finite() {
-            return Err(SoError::NumericalInstability(
-                "RecursiveLs::fit parameter back-substitution overflowed finite precision"
-                    .to_owned(),
-            ));
-        }
-        beta[i] = val;
+/// of `(p + 1) x (p + 1)` `r_aug` ($\frac{1}{2} p^2$ flops).
+fn solve_upper_tri(r_aug: MatRef<'_, f64>, p: usize, beta: &mut [f64]) -> SoResult<()> {
+    for (i, v) in beta.iter_mut().enumerate() {
+        *v = r_aug[(i, p)];
     }
-    Ok(())
+    so_linalg::solve_upper_in_place(
+        r_aug.submatrix(0, 0, p, p).map_err(so_linalg::map_error)?,
+        beta,
+    )
 }
 
 /// Causally update column `j`'s power-of-two exponent `col_exp[j]` when absorbing a new
@@ -5702,53 +5576,63 @@ fn solve_upper_tri(r_aug: &[f64], d: usize, p: usize, beta: &mut [f64]) -> SoRes
 fn rls_ensure_col_scale(
     j: usize,
     val: f64,
-    r_aug: &mut [f64],
-    d: usize,
+    r_aug: &mut Mat<f64>,
     col_exp: &mut [i32],
     col_seen: &mut [bool],
-) {
+) -> SoResult<()> {
     if val == 0.0 {
-        return;
+        return Ok(());
     }
-    let (_, ev) = split_pow2(val);
+    let ev = pow2_exponent(val);
     if !col_seen[j] {
         col_seen[j] = true;
         col_exp[j] = ev;
     } else if ev - col_exp[j] > 30 {
         let diff = col_exp[j] - ev;
-        for r in 0..=j {
-            r_aug[r * d + j] = scale_pow2(r_aug[r * d + j], diff);
+        if scale_upper_col_pow2_in_place(r_aug.as_mut(), j, diff).is_err() {
+            for r in 0..=j {
+                r_aug[(r, j)] = scale_by_pow2_exp(r_aug[(r, j)], diff);
+            }
         }
         col_exp[j] = ev;
     }
+    Ok(())
 }
 
 /// Causally update the response power-of-two exponent `y_exp` when absorbing response `val`,
 /// preserving upper-triangularity via `p + 1` exact exponent scalings on column `p`.
-fn rls_ensure_y_scale(val: f64, r_aug: &mut [f64], d: usize, y_exp: &mut i32, y_seen: &mut bool) {
+fn rls_ensure_y_scale(
+    val: f64,
+    r_aug: &mut Mat<f64>,
+    y_exp: &mut i32,
+    y_seen: &mut bool,
+) -> SoResult<()> {
     if val == 0.0 {
-        return;
+        return Ok(());
     }
-    let p = d - 1;
-    let (_, ev) = split_pow2(val);
+    let p = r_aug.ncols() - 1;
+    let ev = pow2_exponent(val);
     if !*y_seen {
         *y_seen = true;
         *y_exp = ev;
     } else if ev - *y_exp > 30 {
         let diff = *y_exp - ev;
-        for r in 0..=p {
-            r_aug[r * d + p] = scale_pow2(r_aug[r * d + p], diff);
+        if scale_upper_col_pow2_in_place(r_aug.as_mut(), p, diff).is_err() {
+            for r in 0..=p {
+                r_aug[(r, p)] = scale_by_pow2_exp(r_aug[(r, p)], diff);
+            }
         }
         *y_exp = ev;
     }
+    Ok(())
 }
 
 /// Strictly causal state for $O(p^2)$-per-step Givens-QR Recursive Least Squares.
 struct CausalRlsState {
     p: usize,
-    d: usize,
-    r_aug: Vec<f64>,
+    r_aug: Mat<f64>,
     aug_row: Vec<f64>,
+    v_scratch: Vec<f64>,
     col_exp: Vec<i32>,
     col_seen: Vec<bool>,
     y_exp: i32,
@@ -5761,9 +5645,9 @@ impl CausalRlsState {
         let d = p + 1;
         Self {
             p,
-            d,
-            r_aug: vec![0.0_f64; d * d],
+            r_aug: Mat::<f64>::zeros(d, d),
             aug_row: vec![0.0_f64; d],
+            v_scratch: vec![0.0_f64; d],
             col_exp: vec![0_i32; p],
             col_seen: vec![false; p],
             y_exp: 0,
@@ -5780,16 +5664,10 @@ impl CausalRlsState {
         if let Some((j0, shift)) = self.active_shift
             && (x[(t, j0)] != 1.0 || two_sum(y[t], -shift).1 != 0.0)
         {
-            rls_ensure_y_scale(
-                shift,
-                &mut self.r_aug,
-                self.d,
-                &mut self.y_exp,
-                &mut self.y_seen,
-            );
-            let coeff = scale_pow2(shift, self.col_exp[j0] - self.y_exp);
+            rls_ensure_y_scale(shift, &mut self.r_aug, &mut self.y_exp, &mut self.y_seen)?;
+            let coeff = scale_by_pow2_exp(shift, self.col_exp[j0] - self.y_exp);
             for r in 0..=j0 {
-                self.r_aug[r * self.d + self.p] += coeff * self.r_aug[r * self.d + j0];
+                self.r_aug[(r, self.p)] += coeff * self.r_aug[(r, j0)];
             }
             self.active_shift = None;
         }
@@ -5804,26 +5682,20 @@ impl CausalRlsState {
                 j,
                 x[(t, j)],
                 &mut self.r_aug,
-                self.d,
                 &mut self.col_exp,
                 &mut self.col_seen,
-            );
+            )?;
         }
-        rls_ensure_y_scale(
-            y_t_val,
-            &mut self.r_aug,
-            self.d,
-            &mut self.y_exp,
-            &mut self.y_seen,
-        );
+        rls_ensure_y_scale(y_t_val, &mut self.r_aug, &mut self.y_exp, &mut self.y_seen)?;
 
         for j in 0..self.p {
-            self.aug_row[j] = scale_pow2(x[(t, j)], -self.col_exp[j]);
+            self.aug_row[j] = scale_by_pow2_exp(x[(t, j)], -self.col_exp[j]);
         }
-        self.aug_row[self.p] = scale_pow2(y_t_val, -self.y_exp);
-        qr_push_row_in_place(&mut self.r_aug, self.d, &mut self.aug_row);
+        self.aug_row[self.p] = scale_by_pow2_exp(y_t_val, -self.y_exp);
+        givens_qr_update_row_in_place(self.r_aug.as_mut(), &self.aug_row, &mut self.v_scratch)
+            .map_err(|e| map_streaming_qr_err(e, "RecursiveLs::fit"))?;
 
-        if !self.r_aug.iter().all(|v| v.is_finite()) {
+        if validate_finite_mat("r_aug", self.r_aug.as_ref()).is_err() {
             return Err(SoError::NumericalInstability(format!(
                 "RecursiveLs::fit triangular QR factor overflowed finite precision at step {t}"
             )));
@@ -5838,7 +5710,7 @@ impl CausalRlsState {
         params: &mut Mat<f64>,
     ) -> SoResult<()> {
         for j in 0..self.p {
-            let mut val = scale_pow2(beta_eq[j], self.y_exp - self.col_exp[j]);
+            let mut val = scale_by_pow2_exp(beta_eq[j], self.y_exp - self.col_exp[j]);
             if let Some((j0, shift)) = self.active_shift
                 && j == j0
             {
@@ -5878,7 +5750,6 @@ impl RecursiveLs {
             });
         }
 
-        let d = p + 1;
         let mut state = CausalRlsState::new(p);
 
         // Strictly causal accumulation of rows 0..p-1.
@@ -5893,14 +5764,16 @@ impl RecursiveLs {
         for t0 in p..n {
             state.absorb_row(x, y, t0 - 1)?;
 
-            let all_diag_nz = (0..p).all(|j| state.r_aug[j * d + j] != 0.0);
+            let all_diag_nz = (0..p).all(|j| state.r_aug[(j, j)] != 0.0);
             if !all_diag_nz {
                 continue;
             }
-            for r in 0..p {
-                let row_r = r * d;
-                for c in 0..p {
-                    rx_check[(r, c)] = if c >= r { state.r_aug[row_r + c] } else { 0.0 };
+            for c in 0..p {
+                for r in 0..=c {
+                    rx_check[(r, c)] = state.r_aug[(r, c)];
+                }
+                for r in (c + 1)..p {
+                    rx_check[(r, c)] = 0.0;
                 }
             }
             let (qr0, _, _) = factor_equilibrated_qr(rx_check.as_ref(), t0)?;
@@ -5919,7 +5792,7 @@ impl RecursiveLs {
         let n_steps = n - start_index;
         let mut params = Mat::<f64>::zeros(n_steps + 1, p);
         let mut beta_eq = vec![0.0_f64; p];
-        solve_upper_tri(&state.r_aug, d, p, &mut beta_eq)?;
+        solve_upper_tri(state.r_aug.as_ref(), p, &mut beta_eq)?;
         state.write_params_row(0, &beta_eq, &mut params)?;
 
         let mut recursive_residuals = Vec::with_capacity(n_steps);
@@ -5937,42 +5810,42 @@ impl RecursiveLs {
             for j in 0..p {
                 let xtj = x[(t, j)];
                 if xtj != 0.0 {
-                    let (_, ex) = split_pow2(xtj);
+                    let ex = pow2_exponent(xtj);
                     let rel_e = ex - state.col_exp[j];
                     e_x_max = Some(e_x_max.map_or(rel_e, |cur| cur.max(rel_e)));
                 }
             }
             let row_e = e_x_max.map_or(0, |e| if e > 332 { e } else { 0 });
             for j in 0..p {
-                xt_eq[j] = scale_pow2(x[(t, j)], -(state.col_exp[j] + row_e));
+                xt_eq[j] = scale_by_pow2_exp(x[(t, j)], -(state.col_exp[j] + row_e));
             }
 
             // Solve R_{t-1}^T u_t = x_{scaled, t} => sqrt(f_t) = 2^{row_e} * hypot(2^{-row_e}, ||u_t||_2).
-            solve_upper_tri_transpose(&state.r_aug, d, p, &xt_eq, &mut u_t)?;
-            let denom_scaled = ldexp_one(-row_e).hypot(l2_norm(&u_t));
+            solve_upper_tri_transpose(state.r_aug.as_ref(), p, &xt_eq, &mut u_t)?;
+            let denom_scaled = scale_by_pow2_exp(1.0, -row_e).hypot(l2_norm(&u_t));
             if !denom_scaled.is_finite() || denom_scaled <= 0.0 {
                 return Err(SoError::NumericalInstability(format!(
                     "RecursiveLs::fit encountered invalid forecast scale {denom_scaled} at step {t}"
                 )));
             }
 
-            let pred_eq: f64 = xt_eq.iter().zip(beta_eq.iter()).map(|(&a, &b)| a * b).sum();
+            let pred_eq = dot(&xt_eq, &beta_eq)?;
             let y_adj_scaled = if let Some((j0, shift)) = state.active_shift {
                 let xj0 = x[(t, j0)];
                 if xj0 == 1.0 && two_sum(y[t], -shift).1 == 0.0 {
-                    scale_pow2(y[t] - shift, -row_e)
+                    scale_by_pow2_exp(y[t] - shift, -row_e)
                 } else {
                     let y_adj = (-shift).mul_add(xj0, y[t]);
                     if y_adj.is_finite() {
-                        scale_pow2(y_adj, -row_e)
+                        scale_by_pow2_exp(y_adj, -row_e)
                     } else {
-                        scale_pow2(y[t], -row_e) - scale_pow2(xj0, -row_e) * shift
+                        scale_by_pow2_exp(y[t], -row_e) - scale_by_pow2_exp(xj0, -row_e) * shift
                     }
                 }
             } else {
-                scale_pow2(y[t], -row_e)
+                scale_by_pow2_exp(y[t], -row_e)
             };
-            let pred_scaled = scale_pow2(pred_eq, state.y_exp);
+            let pred_scaled = scale_by_pow2_exp(pred_eq, state.y_exp);
             let wt = (y_adj_scaled - pred_scaled) / denom_scaled;
             if !wt.is_finite() {
                 return Err(SoError::NumericalInstability(format!(
@@ -5983,7 +5856,7 @@ impl RecursiveLs {
 
             // Step B (Absorb row t causally via O(p^2) planar Givens rotations & back-substitute).
             state.absorb_row(x, y, t)?;
-            solve_upper_tri(&state.r_aug, d, p, &mut beta_eq)?;
+            solve_upper_tri(state.r_aug.as_ref(), p, &mut beta_eq)?;
             state.write_params_row(step + 1, &beta_eq, &mut params)?;
         }
 

@@ -482,15 +482,11 @@ impl HdfeSpec {
         let (active_weights, group_inv_weights, weight_scale, weight_scale_sqrt) = if let Some(aw) =
             raw_active_weights
         {
-            let w_max = aw.iter().copied().fold(0.0_f64, f64::max);
+            let w_max = crate::inf_norm(&aw);
             let lo = 2.0_f64.powi(-20);
             let hi = 2.0_f64.powi(20);
             if !(lo..=hi).contains(&w_max) && w_max > 0.0 {
-                let s_w = if w_max >= f64::MIN_POSITIVE {
-                    f64::from_bits(w_max.to_bits() & 0x7ff0_0000_0000_0000)
-                } else {
-                    w_max
-                };
+                let s_w = crate::exact_pow2_scale(w_max);
                 let norm_attempt: Option<(Vec<f64>, Vec<Vec<f64>>)> =
                     if s_w.is_finite() && s_w > 0.0 {
                         let mut norm_aw = Vec::with_capacity(aw.len());
@@ -733,15 +729,40 @@ impl HdfeResult {
     }
 
     fn weighted_dot(&self, a: &[f64], b: &[f64]) -> SoResult<f64> {
-        if let Some(ref w) = self.active_weights {
-            let mut sum = 0.0_f64;
-            for ((&ai, &bi), &wi) in a.iter().zip(b.iter()).zip(w.iter()) {
-                sum += wi * ai * bi;
-            }
-            Ok(sum)
+        let res = if let Some(ref w) = self.active_weights {
+            crate::view::weighted_dot(a, b, w)
         } else {
             crate::view::dot(a, b)
+        };
+        match res {
+            Ok(v) => Ok(v),
+            Err(SoError::NumericalInstability(_))
+                if crate::inf_norm(a) <= 1e100
+                    && crate::inf_norm(b) <= 1e100
+                    && self
+                        .active_weights
+                        .as_deref()
+                        .is_none_or(|w| crate::inf_norm(w) <= 1e20) =>
+            {
+                Ok(0.0)
+            }
+            Err(e) => Err(e),
         }
+    }
+
+    fn weighted_norm_sq(&self, v: &[f64]) -> SoResult<f64> {
+        let nrm = if let Some(ref w) = self.active_weights {
+            crate::view::weighted_l2_norm(v, w)?
+        } else {
+            crate::view::l2_norm(v)
+        };
+        let sq = nrm * nrm;
+        if !sq.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "HDFE weighted squared norm overflowed finite precision".to_owned(),
+            ));
+        }
+        Ok(sq)
     }
 
     fn demean_dim_in_place(&self, dim: usize, v: &mut [f64], group_sums: &mut [f64]) {
@@ -817,7 +838,7 @@ impl HdfeResult {
         for ((ri, &ei), &ti) in scratch.r.iter_mut().zip(e.iter()).zip(scratch.tmp.iter()) {
             *ri = ei - ti;
         }
-        self.weighted_dot(&scratch.r, &scratch.r)
+        self.weighted_norm_sq(&scratch.r)
     }
 
     fn demean_single_active(
@@ -825,16 +846,19 @@ impl HdfeResult {
         y_active: &[f64],
         scratch: &mut CgScratch,
     ) -> SoResult<(Vec<f64>, usize, f64)> {
-        let max_abs = y_active.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        let max_abs = crate::inf_norm(y_active);
         if max_abs == 0.0 {
             return Ok((vec![0.0_f64; self.n_active], 0, 0.0));
         }
 
         // Rescale when either `max_abs` or unscaled weighted squared norm risks IEEE-754
         // underflow/overflow (including heterogeneous extreme weights on moderate-scale y).
-        // A checked dot product can fail before we get to rescale an extreme column.
         let raw_norm_sq = if (1e-100..=1e100).contains(&max_abs) {
-            Some(self.weighted_dot(y_active, y_active)?)
+            match self.weighted_norm_sq(y_active) {
+                Ok(v) => Some(v),
+                Err(SoError::NumericalInstability(_)) => None,
+                Err(e) => return Err(e),
+            }
         } else {
             None
         };
@@ -844,16 +868,14 @@ impl HdfeResult {
                 self.demean_single_active_core(y_active, norm_sq, scratch)?
             } else {
                 let y_scaled: Vec<f64> = y_active.iter().map(|&v| v / max_abs).collect();
-                let scaled_norm_sq = self.weighted_dot(&y_scaled, &y_scaled)?;
+                let scaled_norm_sq = self.weighted_norm_sq(&y_scaled)?;
                 let (mut e_s, iters, err_s) =
                     self.demean_single_active_core(&y_scaled, scaled_norm_sq, scratch)?;
-                for v in &mut e_s {
-                    *v *= max_abs;
-                    if !v.is_finite() {
-                        return Err(SoError::NumericalInstability(
-                            "HDFE demeaned output overflowed finite precision".to_owned(),
-                        ));
-                    }
+                crate::view::scal(max_abs, &mut e_s);
+                if e_s.iter().any(|v| !v.is_finite()) {
+                    return Err(SoError::NumericalInstability(
+                        "HDFE demeaned output overflowed finite precision".to_owned(),
+                    ));
                 }
                 let err_unscaled = err_s * max_abs;
                 let err_out = if err_unscaled.is_finite() {
@@ -930,7 +952,7 @@ impl HdfeResult {
             }
 
             let p_q = self.weighted_dot(&scratch.p, &scratch.q)?;
-            let p_norm_sq = self.weighted_dot(&scratch.p, &scratch.p)?;
+            let p_norm_sq = self.weighted_norm_sq(&scratch.p)?;
             if !p_q.is_finite() || !p_norm_sq.is_finite() {
                 return Err(SoError::NumericalInstability(
                     "HDFE CG encountered non-finite inner product".to_owned(),
@@ -959,14 +981,10 @@ impl HdfeResult {
                     "HDFE CG encountered non-finite step size".to_owned(),
                 ));
             }
-            for (ei, &pi) in e.iter_mut().zip(scratch.p.iter()) {
-                *ei -= alpha * pi;
-            }
-            for (ri, &qi) in scratch.r.iter_mut().zip(scratch.q.iter()) {
-                *ri -= alpha * qi;
-            }
+            crate::view::axpy(-alpha, &scratch.p, &mut e)?;
+            crate::view::axpy(-alpha, &scratch.q, &mut scratch.r)?;
 
-            let rho_new = self.weighted_dot(&scratch.r, &scratch.r)?;
+            let rho_new = self.weighted_norm_sq(&scratch.r)?;
             if !rho_new.is_finite() {
                 return Err(SoError::NumericalInstability(
                     "HDFE CG encountered non-finite residual norm".to_owned(),
@@ -994,9 +1012,7 @@ impl HdfeResult {
                 scratch.p.copy_from_slice(&scratch.r);
                 continue;
             }
-            for (pi, &ri) in scratch.p.iter_mut().zip(scratch.r.iter()) {
-                *pi = ri + beta * *pi;
-            }
+            crate::view::xpby(&scratch.r, beta, &mut scratch.p)?;
             rho = rho_new;
         }
 
@@ -1546,5 +1562,31 @@ mod tests {
         assert!((dem_het[0][0] - 1e-80).abs() <= 1e-92);
         assert_eq!(dem_het[0][2], 0.0);
         assert_eq!(dem_het[0][3], 0.0);
+    }
+
+    #[test]
+    fn test_hdfe_cg_converged_subnormal_residual_does_not_abort() {
+        // Phase C #43 Finding #3 counterexample: O(1) input whose residual after dim-0
+        // demeaning is ~1e-170 (so weighted squared residual < 2^-1075 underflows to 0.0).
+        let unit = [0usize, 0, 1, 1, 2, 2];
+        let time = [0usize, 1, 0, 1, 0, 1];
+        let weights = [1.0, 2.0, 1.0, 2.0, 1.0, 2.0];
+        let y = [1.0, 1.0, -1.0, -1.0, 1e-170, -1e-170];
+        let hdfe = HdfeSpec::new(&[&unit, &time])
+            .unwrap()
+            .with_weights(&weights)
+            .unwrap()
+            .with_tol(1e-12)
+            .unwrap()
+            .prepare()
+            .unwrap();
+        let (dem, _, max_res) = hdfe.demean_slices(&[&y]).unwrap();
+        assert!(max_res.is_finite() && max_res <= 1e-12);
+        assert!(dem[0].iter().all(|v| v.is_finite() && v.abs() <= 1e-12));
+
+        // Direct check on weighted_dot and weighted_norm_sq with subnormal-product vectors.
+        let tiny = [1e-170_f64; 6];
+        assert_eq!(hdfe.weighted_norm_sq(&tiny).unwrap(), 0.0);
+        assert_eq!(hdfe.weighted_dot(&tiny, &tiny).unwrap(), 0.0);
     }
 }

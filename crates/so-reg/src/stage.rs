@@ -14,16 +14,17 @@ use std::cell::Cell;
 use std::fmt;
 use std::sync::Arc;
 
-use so_core::{ColumnView, MissingPolicy, SoError, SoResult, TableView};
+use so_core::{ColumnView, MissingPolicy, SoError, SoResult, TableView, validate_finite_slice};
 use so_formula::{Factor, Formula};
 use so_infer::{
     Estimate, GeneratedColumn, Inference, InferenceRequest, InferenceVcov, Rows, StageIdentity,
     UpstreamPullback, finish_inference_from_se,
 };
 use so_linalg::{
-    ColPivQrSolver, Mat, MatRef, SvdSolver, SymEigSolver, accurate_mean_and_residuals,
-    col_ref_from_slice, col_to_vec, dd_add_with_err, l2_norm, mat_vec_mul, neumaier_sum,
-    validate_finite_mat,
+    ColPivQrSolver, L2NormAccumulator, Mat, MatRef, SvdSolver, SymEigSolver,
+    accurate_mean_and_residuals, col_ref_from_slice, col_to_vec, compensated_dot,
+    compensated_gemv_into, compensated_gemv_t_into, dd_add_with_err, inf_norm, l2_norm,
+    mat_max_abs, mat_vec_mul, mat_vec_mul_into, neumaier_sum, validate_finite_mat,
 };
 use so_special::{NeumaierSum, expit, softplus};
 
@@ -364,96 +365,15 @@ fn check_batch_cr0_contrasts(
     Ok(())
 }
 
-/// Streaming overflow- and subnormal-safe Euclidean norm (`dlassq`) matching `scaled_se_checked`.
-#[derive(Clone, Copy, Default)]
-struct OnlineScaledHypot {
-    scale: f64,
-    ssq: f64,
-    has_nonzero: bool,
-}
-
-impl OnlineScaledHypot {
-    #[inline]
-    fn add(&mut self, x: f64) {
-        let ax = x.abs();
-        if ax == 0.0 {
-            return;
-        }
-        self.has_nonzero = true;
-        if self.scale < ax {
-            let r = self.scale / ax;
-            self.ssq = 1.0 + self.ssq * (r * r);
-            self.scale = ax;
-        } else {
-            let r = ax / self.scale;
-            self.ssq += r * r;
-        }
-    }
-
-    fn finish(self) -> SoResult<f64> {
-        if !self.has_nonzero {
-            return Ok(0.0);
-        }
-        let se = self.scale * self.ssq.sqrt();
-        if !se.is_finite() {
-            return Err(SoError::NumericalInstability(
-                "standard error overflowed to a non-finite value".to_owned(),
-            ));
-        }
-        if se == 0.0 {
-            return Err(SoError::NumericalInstability(
-                "standard error underflowed to zero despite nonzero contributions".to_owned(),
-            ));
-        }
-        Ok(se)
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct NeumaierBucket {
-    sum: f64,
-    comp: f64,
-    abs_sum: f64,
-}
-
-impl NeumaierBucket {
-    #[inline]
-    fn add(&mut self, x: f64) {
-        self.abs_sum += x.abs();
-        let t = self.sum + x;
-        if self.sum.abs() >= x.abs() {
-            self.comp += (self.sum - t) + x;
-        } else {
-            self.comp += (x - t) + self.sum;
-        }
-        self.sum = t;
-    }
-
-    #[inline]
-    fn total(self) -> f64 {
-        self.sum + self.comp
-    }
-}
-
-/// Same cancellation/overflow exact-resum trigger as `so_linalg::group::needs_exact_resum`.
 #[inline]
-fn needs_exact_resum_local(total: f64, abs_sum: f64, count: usize) -> bool {
-    const MAX_FAST_CONDITION: f64 = 1e6;
-    if !total.is_finite() || !abs_sum.is_finite() {
-        return true;
+fn finish_se_norm(acc: L2NormAccumulator) -> SoResult<f64> {
+    let se = acc.finish();
+    if !se.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "standard error overflowed to a non-finite value".to_owned(),
+        ));
     }
-    if abs_sum == 0.0 {
-        return false;
-    }
-    let abs_total = total.abs();
-    if abs_total == 0.0 {
-        return true;
-    }
-    let gamma = (count as f64) * f64::EPSILON;
-    if gamma >= 0.5 {
-        return true;
-    }
-    abs_sum >= abs_total * MAX_FAST_CONDITION || (gamma * gamma) * abs_sum >= abs_total * 1e-15
+    Ok(se)
 }
 
 const CHOL_TILE_ROWS_HC0: usize = 1024;
@@ -468,8 +388,7 @@ const QR_TILE_COLS: usize = 8;
 /// clusters trigger exact re-summation.
 struct Cr0TileAccumulator {
     n_clusters: usize,
-    buckets: Vec<NeumaierBucket>,
-    counts: Vec<usize>,
+    buckets: Vec<so_linalg::NeumaierSum>,
     flagged_slots: Vec<usize>,
 }
 
@@ -477,21 +396,18 @@ impl Cr0TileAccumulator {
     fn new(n_clusters: usize, max_k_tile: usize) -> Self {
         Self {
             n_clusters,
-            buckets: vec![NeumaierBucket::default(); n_clusters * max_k_tile],
-            counts: vec![0_usize; n_clusters],
+            buckets: vec![so_linalg::NeumaierSum::new(); n_clusters * max_k_tile],
             flagged_slots: Vec::new(),
         }
     }
 
     fn reset(&mut self, k_tile: usize) {
         let slice_len = self.n_clusters * k_tile;
-        self.buckets[..slice_len].fill(NeumaierBucket::default());
-        self.counts.fill(0);
+        self.buckets[..slice_len].fill(so_linalg::NeumaierSum::new());
     }
 
     #[inline]
-    fn row_mut(&mut self, g: usize, k_tile: usize) -> &mut [NeumaierBucket] {
-        self.counts[g] += 1;
+    fn row_mut(&mut self, g: usize, k_tile: usize) -> &mut [so_linalg::NeumaierSum] {
         &mut self.buckets[g * k_tile..(g + 1) * k_tile]
     }
 
@@ -508,9 +424,8 @@ impl Cr0TileAccumulator {
         let n_clusters = self.n_clusters;
         for k in 0..k_tile {
             let mut n_flagged = 0usize;
-            for (g, &cnt) in self.counts.iter().enumerate().take(n_clusters) {
-                let b = self.buckets[g * k_tile + k];
-                if needs_exact_resum_local(b.total(), b.abs_sum, cnt) {
+            for g in 0..n_clusters {
+                if self.buckets[g * k_tile + k].finish().is_none() {
                     if n_flagged == 0 {
                         self.flagged_slots.resize(n_clusters, usize::MAX);
                         self.flagged_slots.fill(usize::MAX);
@@ -520,10 +435,12 @@ impl Cr0TileAccumulator {
                 }
             }
 
-            let mut hypot = OnlineScaledHypot::default();
+            let mut hypot = L2NormAccumulator::new();
             if n_flagged == 0 {
                 for g in 0..n_clusters {
-                    hypot.add(self.buckets[g * k_tile + k].total());
+                    if let Some(val) = self.buckets[g * k_tile + k].finish() {
+                        hypot.add(val);
+                    }
                 }
             } else {
                 let mut flagged_vals: Vec<Vec<f64>> = vec![Vec::new(); n_flagged];
@@ -531,14 +448,14 @@ impl Cr0TileAccumulator {
                 for g in 0..n_clusters {
                     let slot = self.flagged_slots[g];
                     let val = if slot == usize::MAX {
-                        self.buckets[g * k_tile + k].total()
+                        self.buckets[g * k_tile + k].finish().unwrap_or(0.0)
                     } else {
                         neumaier_sum(&flagged_vals[slot])?
                     };
                     hypot.add(val);
                 }
             }
-            se_out[k_offset + k] = hypot.finish()?;
+            se_out[k_offset + k] = finish_se_norm(hypot)?;
         }
         Ok(())
     }
@@ -617,12 +534,12 @@ fn qr_batch_se(
         match vcov {
             BatchTileVcov::Hc0 => {
                 for k in 0..k_tile {
-                    let mut hypot = OnlineScaledHypot::default();
+                    let mut hypot = L2NormAccumulator::new();
                     for (i, &ri) in residuals.iter().enumerate() {
                         let ci = checked_contrib_product(z_buf[(i, k)], ri, caller, i)?;
                         hypot.add(ci);
                     }
-                    se_out[k0 + k] = hypot.finish()?;
+                    se_out[k0 + k] = finish_se_norm(hypot)?;
                 }
             }
             BatchTileVcov::Cr0 => {
@@ -646,7 +563,7 @@ fn qr_batch_se(
                     let row_b = acc.row_mut(g, k_tile);
                     for (k, bucket) in row_b.iter_mut().enumerate() {
                         let ci = checked_contrib_product(z_buf[(i, k)], ri, caller, i)?;
-                        bucket.add(ci);
+                        bucket.add(ci).map_err(so_linalg::map_error)?;
                     }
                 }
                 acc.finalize_tile(k_tile, k0, fit_rows, &mut se_out, |i, k| {
@@ -950,7 +867,7 @@ impl StageCr0State {
 
         // Pre-normalize `contrast` by its max magnitude so uniform extreme scales (e.g. 1e±200)
         // cannot overflow or underflow during column scaling `g_tilde = D g`.
-        let contrast_max = contrast.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        let contrast_max = inf_norm(contrast);
         if !contrast_max.is_finite() || contrast_max == 0.0 {
             return Ok(Cr0Estimability::NumericalUncertainty(
                 "upstream contrast direction magnitude could not be normalized during CR0 check"
@@ -1372,7 +1289,8 @@ impl OlsStageInner {
                     let scales: Vec<f64> = (0..k_tile).map(|k| contrasts[(0, k0 + k)]).collect();
                     match vcov {
                         BatchTileVcov::Hc0 => {
-                            let mut hypots = vec![OnlineScaledHypot::default(); k_tile];
+                            let mut hypots: Vec<L2NormAccumulator> =
+                                (0..k_tile).map(|_| L2NormAccumulator::new()).collect();
                             for (&scale, hypot) in scales.iter().zip(hypots.iter_mut()) {
                                 for (i, &ri) in self.residuals.iter().enumerate() {
                                     let ci = scaled_div_contrib(scale, ri, denom, caller, i)?;
@@ -1380,7 +1298,7 @@ impl OlsStageInner {
                                 }
                             }
                             for (k, hypot) in hypots.into_iter().enumerate() {
-                                se_out[k0 + k] = hypot.finish()?;
+                                se_out[k0 + k] = finish_se_norm(hypot)?;
                             }
                         }
                         BatchTileVcov::Cr0 => {
@@ -1406,7 +1324,7 @@ impl OlsStageInner {
                                 let row_b = acc.row_mut(g, k_tile);
                                 for (k, &scale) in scales.iter().enumerate() {
                                     let ci = scaled_div_contrib(scale, ri, denom, caller, i)?;
-                                    row_b[k].add(ci);
+                                    row_b[k].add(ci).map_err(so_linalg::map_error)?;
                                 }
                             }
                             acc.finalize_tile(k_tile, k0, &self.fit_rows, &mut se_out, |i, k| {
@@ -1445,7 +1363,8 @@ impl OlsStageInner {
                     }
                     match vcov {
                         BatchTileVcov::Hc0 => {
-                            let mut hypots = vec![OnlineScaledHypot::default(); k_tile];
+                            let mut hypots: Vec<L2NormAccumulator> =
+                                (0..k_tile).map(|_| L2NormAccumulator::new()).collect();
                             for k in 0..k_tile {
                                 let a0 = a0s[k];
                                 let a1 = a1s[k];
@@ -1462,7 +1381,7 @@ impl OlsStageInner {
                                 }
                             }
                             for (k, hypot) in hypots.into_iter().enumerate() {
-                                se_out[k0 + k] = hypot.finish()?;
+                                se_out[k0 + k] = finish_se_norm(hypot)?;
                             }
                         }
                         BatchTileVcov::Cr0 => {
@@ -1491,12 +1410,12 @@ impl OlsStageInner {
                                 if is_t1 {
                                     for (k, &a1) in a1s.iter().enumerate() {
                                         let ci = scaled_div_contrib(a1, ri, n1_f, caller, i)?;
-                                        row_b[k].add(ci);
+                                        row_b[k].add(ci).map_err(so_linalg::map_error)?;
                                     }
                                 } else {
                                     for (k, &a0) in a0s.iter().enumerate() {
                                         let ci = scaled_div_contrib(a0, ri, n0_f, caller, i)?;
-                                        row_b[k].add(ci);
+                                        row_b[k].add(ci).map_err(so_linalg::map_error)?;
                                     }
                                 }
                             }
@@ -1538,7 +1457,8 @@ impl OlsStageInner {
 
                     match vcov {
                         BatchTileVcov::Hc0 => {
-                            let mut hypots = vec![OnlineScaledHypot::default(); k_tile];
+                            let mut hypots: Vec<L2NormAccumulator> =
+                                (0..k_tile).map(|_| L2NormAccumulator::new()).collect();
                             let mut r0 = 0;
                             while r0 < m {
                                 let b = (m - r0).min(tile_rows);
@@ -1561,7 +1481,7 @@ impl OlsStageInner {
                                 r0 += b;
                             }
                             for (k, hypot) in hypots.into_iter().enumerate() {
-                                se_out[k0 + k] = hypot.finish()?;
+                                se_out[k0 + k] = finish_se_norm(hypot)?;
                             }
                         }
                         BatchTileVcov::Cr0 => {
@@ -1604,7 +1524,7 @@ impl OlsStageInner {
                                             caller,
                                             r0 + i,
                                         )?;
-                                        bucket.add(ci);
+                                        bucket.add(ci).map_err(so_linalg::map_error)?;
                                     }
                                 }
                                 r0 += b;
@@ -1702,27 +1622,9 @@ impl UpstreamPullback for OlsLinearPullback {
                 actual: adjoint.len(),
             });
         }
-        let mut g = Vec::with_capacity(p);
-        let mut terms = vec![0.0_f64; m_eval];
-        for j in 0..p {
-            for (i, (&ai, slot)) in adjoint.iter().zip(terms.iter_mut()).enumerate() {
-                let xij = self.x_eval[(i, j)];
-                let prod = ai * xij;
-                if !prod.is_finite() || (ai != 0.0 && xij != 0.0 && prod == 0.0) {
-                    return Err(SoError::NumericalInstability(format!(
-                        "OlsStage::pullback: nonzero adjoint product not representable at eval index {i}, col {j}"
-                    )));
-                }
-                *slot = prod;
-            }
-            let sum = neumaier_sum(&terms)?;
-            if !sum.is_finite() {
-                return Err(SoError::NumericalInstability(format!(
-                    "OlsStage::pullback: non-finite upstream direction at col {j}"
-                )));
-            }
-            g.push(sum);
-        }
+        validate_finite_slice("adjoint", adjoint)?;
+        let mut g = vec![0.0_f64; p];
+        compensated_gemv_t_into(0.0, &mut g, 1.0, self.x_eval.as_ref(), adjoint)?;
         self.stage.pullback_contrast(&g)
     }
 }
@@ -2612,8 +2514,7 @@ impl OlsModel {
                 let col_err = gen_col.err_bound();
                 if col_lo.is_some() || col_err > 0.0 {
                     let h_kk = ctx.h_diag_entries.get(pos).map_or(f64::NAN, |&(_, v)| v);
-                    let mut scale = 0.0_f64;
-                    let mut ssq = 1.0_f64;
+                    let mut pert_acc = L2NormAccumulator::new();
                     let mut delta_k = 0.0_f64;
                     for (i, &ai) in adjoint.iter().enumerate() {
                         let lo_abs = col_lo.map_or(0.0, |s| s[i].abs());
@@ -2624,18 +2525,11 @@ impl OlsModel {
                             )));
                         }
                         if dp > 0.0 {
-                            if scale < dp {
-                                let r = scale / dp;
-                                ssq = 1.0 + ssq * r * r;
-                                scale = dp;
-                            } else {
-                                let r = dp / scale;
-                                ssq += r * r;
-                            }
+                            pert_acc.add(dp);
                         }
                         delta_k += ai.abs() * dp;
                     }
-                    let pert_norm = scale * ssq.sqrt();
+                    let pert_norm = pert_acc.finish();
                     let eta_k = pert_norm * h_kk.max(0.0).sqrt();
                     eta_total += eta_k;
                     if !h_kk.is_finite()
@@ -2892,8 +2786,13 @@ impl UpstreamPullback for LogitPullback {
             });
         }
 
-        let mut accs = vec![NeumaierSum::new(); p];
-        for (j, (&aj, &vj)) in adjoint.iter().zip(self.v_eval.iter()).enumerate() {
+        let mut av_vec = vec![0.0_f64; m_eval];
+        for (j, ((&aj, &vj), av_slot)) in adjoint
+            .iter()
+            .zip(self.v_eval.iter())
+            .zip(av_vec.iter_mut())
+            .enumerate()
+        {
             if !aj.is_finite() {
                 return Err(SoError::NonFiniteInput {
                     name: "adjoint".to_owned(),
@@ -2914,31 +2813,11 @@ impl UpstreamPullback for LogitPullback {
                     "LogitStage::pullback: nonzero adjoint-derivative product not representable at local index {j}"
                 )));
             }
-            for (l, acc) in accs.iter_mut().enumerate() {
-                let x_jl = self.x_eval_eq[(j, l)];
-                if x_jl == 0.0 {
-                    continue;
-                }
-                let term = av * x_jl;
-                if !term.is_finite() || term == 0.0 {
-                    return Err(SoError::NumericalInstability(format!(
-                        "LogitStage::pullback: nonzero contrast term not representable at local index {j}, col {l}"
-                    )));
-                }
-                acc.add(term);
-            }
+            *av_slot = av;
         }
 
-        let mut g_scaled = Vec::with_capacity(p);
-        for (l, acc) in accs.into_iter().enumerate() {
-            let gl = acc.sum();
-            if !gl.is_finite() {
-                return Err(SoError::NumericalInstability(format!(
-                    "LogitStage::pullback: non-finite equilibrated contrast at column {l}"
-                )));
-            }
-            g_scaled.push(gl);
-        }
+        let mut g_scaled = vec![0.0_f64; p];
+        compensated_gemv_t_into(0.0, &mut g_scaled, 1.0, self.x_eval_eq.as_ref(), &av_vec)?;
 
         self.stage.pullback_scaled_contrast(&g_scaled)
     }
@@ -3242,32 +3121,28 @@ impl LogitStage {
         validate_finite_mat("x_eval", x_eval)?;
 
         let mut x_eval_eq = Mat::<f64>::zeros(m_eval, p);
-        let mut preds = Vec::with_capacity(m_eval);
-        let mut v_eval = Vec::with_capacity(m_eval);
-
-        for j in 0..m_eval {
-            let mut eta_acc = NeumaierSum::new();
-            for l in 0..p {
+        for l in 0..p {
+            let rms_l = self.inner.col_rms[l];
+            for j in 0..m_eval {
                 let raw = x_eval[(j, l)];
                 if raw == 0.0 {
                     continue;
                 }
-                let scaled = raw / self.inner.col_rms[l];
+                let scaled = raw / rms_l;
                 if !scaled.is_finite() || scaled == 0.0 {
                     return Err(SoError::NumericalInstability(format!(
                         "LogitStage::predict: covariate equilibration not representable at local index {j}, col {l}"
                     )));
                 }
                 x_eval_eq[(j, l)] = scaled;
-                let term = scaled * self.inner.beta_eq[l];
-                if !term.is_finite() {
-                    return Err(SoError::NumericalInstability(format!(
-                        "LogitStage::predict: linear predictor term overflowed at local index {j}, col {l}"
-                    )));
-                }
-                eta_acc.add(term);
             }
-            let eta = eta_acc.sum();
+        }
+        let mut eta_vec = vec![0.0_f64; m_eval];
+        compensated_gemv_underflow_zero(x_eval_eq.as_ref(), &self.inner.beta_eq, &mut eta_vec)?;
+
+        let mut preds = Vec::with_capacity(m_eval);
+        let mut v_eval = Vec::with_capacity(m_eval);
+        for (j, &eta) in eta_vec.iter().enumerate() {
             if !eta.is_finite() {
                 return Err(SoError::NumericalInstability(format!(
                     "LogitStage::predict: non-finite linear predictor at local index {j}"
@@ -3325,6 +3200,71 @@ impl LogitStage {
             table,
         )?;
         self.predict(eval_rows, x_eval.as_ref())
+    }
+}
+
+/// Compensated $y = A x$ that maps bounded subnormal underflow (`< 2^-1075`) to `0.0`
+/// while preserving overflow and non-finite errors.
+fn compensated_gemv_underflow_zero(a: MatRef<'_, f64>, x: &[f64], out: &mut [f64]) -> SoResult<()> {
+    match compensated_gemv_into(0.0, out, 1.0, a, x) {
+        Ok(()) => Ok(()),
+        Err(SoError::NumericalInstability(_))
+            if mat_max_abs(a)? <= 1e100 && inf_norm(x) <= 1e100 =>
+        {
+            let m = a.nrows();
+            let p = a.ncols();
+            let mut row_buf = vec![0.0_f64; p];
+            for (i, slot) in out.iter_mut().enumerate().take(m) {
+                for (j, r_slot) in row_buf.iter_mut().enumerate() {
+                    *r_slot = a[(i, j)];
+                }
+                *slot = match compensated_dot(&row_buf, x) {
+                    Ok(v) => v,
+                    Err(SoError::NumericalInstability(_)) => 0.0,
+                    Err(err) => return Err(err),
+                };
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Compensated $y = A^\top x$ that maps bounded subnormal underflow (`< 2^-1075`) to `0.0`
+/// while preserving overflow and non-finite errors.
+fn compensated_gemv_t_underflow_zero(
+    a: MatRef<'_, f64>,
+    x: &[f64],
+    out: &mut [f64],
+) -> SoResult<()> {
+    match compensated_gemv_t_into(0.0, out, 1.0, a, x) {
+        Ok(()) => Ok(()),
+        Err(SoError::NumericalInstability(_))
+            if mat_max_abs(a)? <= 1e100 && inf_norm(x) <= 1e100 =>
+        {
+            let m = a.nrows();
+            let p = a.ncols();
+            let mut col_buf = vec![0.0_f64; m];
+            for (j, slot) in out.iter_mut().enumerate().take(p) {
+                let col_view = a.col(j).map_err(so_linalg::map_error)?;
+                let col_slice = match col_view.try_as_col_major_slice() {
+                    Some(s) => s,
+                    None => {
+                        for (i, c_slot) in col_buf.iter_mut().enumerate() {
+                            *c_slot = a[(i, j)];
+                        }
+                        &col_buf
+                    }
+                };
+                *slot = match compensated_dot(col_slice, x) {
+                    Ok(v) => v,
+                    Err(SoError::NumericalInstability(_)) => 0.0,
+                    Err(err) => return Err(err),
+                };
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -3471,20 +3411,12 @@ fn fit_logit_stage_core(
             sqrt_w[i] = em_half / (1.0 + em_full);
         }
 
-        let mut score_inf = 0.0_f64;
-        for j in 0..p {
-            let mut acc = NeumaierSum::new();
-            for i in 0..m {
-                acc.add(x_eq[(i, j)] * raw_resid[i]);
-            }
-            let sj = acc.sum();
-            if !sj.is_finite() {
-                return Err(SoError::NumericalInstability(format!(
-                    "LogitModel::fit_stage: non-finite score component at column {j}, iter {it}"
-                )));
-            }
-            score_eq[j] = sj;
-            score_inf = score_inf.max(sj.abs());
+        compensated_gemv_t_underflow_zero(x_eq.as_ref(), &raw_resid, &mut score_eq)?;
+        let score_inf = inf_norm(&score_eq);
+        if !score_inf.is_finite() {
+            return Err(SoError::NumericalInstability(format!(
+                "LogitModel::fit_stage: non-finite score at iter {it}"
+            )));
         }
         let grad_inf_rms = score_inf / sqrt_m;
 
@@ -3495,7 +3427,7 @@ fn fit_logit_stage_core(
         }
 
         let qr_wx = ColPivQrSolver::factor(wx_eq.as_ref(), None)?;
-        let beta_inf = beta_eq.iter().fold(0.0_f64, |acc, &b| acc.max(b.abs()));
+        let beta_inf = inf_norm(&beta_eq);
         let sigma_w = if qr_wx.rank() == p {
             sigma_min_from_full_rank_qr(&qr_wx, m)?
         } else {
@@ -3528,7 +3460,7 @@ fn fit_logit_stage_core(
             let delta_col = qr_wx.solve_ls(col_ref_from_slice(&q_vec))?;
             (col_to_vec(delta_col.as_ref()), slope_val)
         };
-        let step_inf = delta_eq.iter().fold(0.0_f64, |acc, &d| acc.max(d.abs()));
+        let step_inf = inf_norm(&delta_eq);
         if !step_inf.is_finite() {
             return Err(SoError::NumericalInstability(format!(
                 "LogitModel::fit_stage: non-finite Newton step at iter {it}"
@@ -3566,18 +3498,15 @@ fn fit_logit_stage_core(
                 beta_try[j] = beta_eq[j] + step * delta_eq[j];
             }
             let mut nll_acc = NeumaierSum::new();
-            let mut all_finite = true;
-            for i in 0..m {
-                let mut e_i = 0.0_f64;
-                for j in 0..p {
-                    e_i += x_eq[(i, j)] * beta_try[j];
+            let mut all_finite = mat_vec_mul_into(x_eq.as_ref(), &beta_try, &mut eta_try).is_ok();
+            if all_finite {
+                for (&si, &e_i) in sgn.iter().zip(eta_try.iter()) {
+                    if !e_i.is_finite() {
+                        all_finite = false;
+                        break;
+                    }
+                    nll_acc.add(softplus(-si * e_i));
                 }
-                if !e_i.is_finite() {
-                    all_finite = false;
-                    break;
-                }
-                eta_try[i] = e_i;
-                nll_acc.add(softplus(-sgn[i] * e_i));
             }
             let nll_try = nll_acc.sum();
             if all_finite

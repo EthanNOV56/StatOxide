@@ -15,7 +15,10 @@ use std::f64::consts::{LN_2, PI, SQRT_2};
 use serde::{Deserialize, Serialize};
 use so_core::{Alternative, ConfInt, HypothesisTest, SoError, SoResult, SoRng};
 use so_dist::{ChiSquared, ContinuousDist, Normal, StudentT};
-use so_linalg::{ColPivQrSolver, Mat, SvdSolver, col_ref_from_slice, col_to_vec};
+use so_linalg::{
+    ColPivQrSolver, Mat, SvdSolver, col_ref_from_slice, col_to_vec, gram_xtx, mat_axpy_in_place,
+    mat_scal_in_place, quad_form,
+};
 use so_optim::brent_root;
 use so_special::{
     NeumaierSum, betainccinv, betaincinv, gauss_hermite_nodes_weights,
@@ -307,46 +310,40 @@ pub fn epps_singleton_2samp(x: &[f64], y: &[f64], t: Option<&[f64]>) -> SoResult
     let d = 2 * k;
     let ts: Vec<f64> = t_pts.iter().map(|&ti| ti / sigma).collect();
 
-    let eval_features = |sample: &[f64]| -> (Vec<f64>, Mat<f64>) {
+    let eval_features = |sample: &[f64]| -> SoResult<(Vec<f64>, Mat<f64>)> {
         let m = sample.len();
         let mf = m as f64;
-        let mut feats = vec![vec![0.0_f64; m]; d];
+        let mut feats = Mat::<f64>::zeros(m, d);
         let mut means = vec![0.0_f64; d];
         for (j, &ts_j) in ts.iter().enumerate() {
             let mut sum_c = NeumaierSum::new();
             let mut sum_s = NeumaierSum::new();
             for (i, &val) in sample.iter().enumerate() {
                 let (s_val, c_val) = (ts_j * val).sin_cos();
-                feats[j][i] = c_val;
-                feats[k + j][i] = s_val;
+                feats[(i, j)] = c_val;
+                feats[(i, k + j)] = s_val;
                 sum_c.add(c_val);
                 sum_s.add(s_val);
             }
             means[j] = sum_c.sum() / mf;
             means[k + j] = sum_s.sum() / mf;
-        }
-        // Biased MLE sample covariance (1/m factor), matching Epps & Singleton (1986) / SciPy.
-        let mut cov = Mat::<f64>::zeros(d, d);
-        for a in 0..d {
-            for b in a..d {
-                let mut acc = NeumaierSum::new();
-                for i in 0..m {
-                    acc.add((feats[a][i] - means[a]) * (feats[b][i] - means[b]));
-                }
-                let v = acc.sum() / mf;
-                cov[(a, b)] = v;
-                cov[(b, a)] = v;
+            for i in 0..m {
+                feats[(i, j)] -= means[j];
+                feats[(i, k + j)] -= means[k + j];
             }
         }
-        (means, cov)
+        // Biased MLE sample covariance (1/m factor), matching Epps & Singleton (1986) / SciPy.
+        let mut cov = gram_xtx(feats.as_ref())?;
+        mat_scal_in_place(1.0 / mf, cov.as_mut())?;
+        Ok((means, cov))
     };
 
-    let (mean_x, cov_x) = eval_features(x);
-    let (mean_y, cov_y) = eval_features(y);
+    let (mean_x, cov_x) = eval_features(x)?;
+    let (mean_y, cov_y) = eval_features(y)?;
 
-    let omega = Mat::from_fn(d, d, |a, b| {
-        (nf / nxf) * cov_x[(a, b)] + (nf / nyf) * cov_y[(a, b)]
-    });
+    let mut omega = cov_x;
+    mat_scal_in_place(nf / nxf, omega.as_mut())?;
+    mat_axpy_in_place(nf / nyf, cov_y.as_ref(), omega.as_mut())?;
     let svd = SvdSolver::factor_thin(omega.as_ref())?;
     let rank = svd.rank(None)?;
     if rank == 0 {
@@ -361,15 +358,7 @@ pub fn epps_singleton_2samp(x: &[f64], y: &[f64], t: Option<&[f64]>) -> SoResult
         .zip(mean_y.iter())
         .map(|(&a, &b)| a - b)
         .collect();
-    let mut w = 0.0_f64;
-    for a in 0..d {
-        let mut row_dot = 0.0_f64;
-        for b in 0..d {
-            row_dot += omega_inv[(a, b)] * g_diff[b];
-        }
-        w += g_diff[a] * row_dot;
-    }
-    w = (nf * w).max(0.0);
+    let mut w = (nf * quad_form(&g_diff, omega_inv.as_ref())?).max(0.0);
 
     if nx.max(ny) < 25 {
         let corr = 1.0 / (1.0 + nf.powf(-0.45) + 10.1 * (nxf.powf(-1.7) + nyf.powf(-1.7)));

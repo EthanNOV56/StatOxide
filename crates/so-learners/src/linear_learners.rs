@@ -8,7 +8,7 @@ use so_core::{
     SoError, SoResult, SoRng, validate_non_negative, validate_positive, validate_probability,
 };
 use so_formula::{BSplineBasis, NaturalSplineBasis};
-use so_linalg::{Mat, MatRef};
+use so_linalg::{Mat, MatRef, axpy, dot, mat_vec_mul_into, scal};
 use so_optim::{
     CoordinateDescentConfig, ElasticNetResult, compute_lambda_max, solve_elastic_net_cd,
     solve_elastic_net_path,
@@ -114,19 +114,9 @@ impl RidgeLearner {
                 let scale = (n as f64) / w_sum;
                 let (x_mean, y_mean) = if self.fit_intercept {
                     let mut xm = vec![0.0_f64; p];
-                    for (j, slot) in xm.iter_mut().enumerate() {
-                        let mut acc = 0.0_f64;
-                        for (i, &wi) in w.iter().enumerate() {
-                            acc += wi * x[(i, j)];
-                        }
-                        *slot = acc / w_sum;
-                    }
-                    let ym = w
-                        .iter()
-                        .zip(y.iter())
-                        .map(|(&wi, &yi)| wi * yi)
-                        .sum::<f64>()
-                        / w_sum;
+                    mat_vec_mul_into(x.transpose(), w, &mut xm)?;
+                    scal(1.0 / w_sum, &mut xm);
+                    let ym = dot(w, y)? / w_sum;
                     (xm, ym)
                 } else {
                     (vec![0.0_f64; p], 0.0)
@@ -154,14 +144,10 @@ impl RidgeLearner {
                     }
                 };
                 if self.fit_intercept {
-                    let shift: f64 = x_mean
-                        .iter()
-                        .zip(base.coefficients.iter())
-                        .map(|(&xm, &b)| xm * b)
-                        .sum();
+                    let shift = dot(&x_mean, &base.coefficients)?;
                     base.intercept = y_mean - shift;
                 }
-                let fitted = linear_predict(x, &base.coefficients, base.intercept);
+                let fitted = linear_predict(x, &base.coefficients, base.intercept)?;
                 let residuals: Vec<f64> = y
                     .iter()
                     .zip(fitted.iter())
@@ -243,7 +229,7 @@ impl FittedElasticNet {
     /// Returns [`SoError`] on column mismatch or non-finite inputs.
     pub fn predict(&self, x: MatRef<'_, f64>) -> SoResult<Vec<f64>> {
         validate_predict_x("FittedElasticNet::predict", x, self.result.coef.len())?;
-        Ok(linear_predict(x, &self.result.coef, self.result.intercept))
+        linear_predict(x, &self.result.coef, self.result.intercept)
     }
 }
 
@@ -420,19 +406,15 @@ impl ElasticNetLearner {
                     &grid_eff,
                     &cd_cfg_scaled,
                 )?;
+                let x_val = subset_mat(x, val_rows);
                 let mut mse = Vec::with_capacity(k_lam);
                 for lam_idx in 0..k_lam {
                     let b0 = path.intercepts[lam_idx];
                     let coef = &path.coefs[lam_idx];
+                    let preds = linear_predict(x_val.as_ref(), coef, b0)?;
                     let mut w_sse = 0.0_f64;
                     let mut w_tot = 0.0_f64;
-                    for &row in val_rows {
-                        let mut pred = b0;
-                        for (j, &bj) in coef.iter().enumerate() {
-                            if bj != 0.0 {
-                                pred += x[(row, j)] * bj;
-                            }
-                        }
+                    for (&row, &pred) in val_rows.iter().zip(preds.iter()) {
                         let diff = y_scaled[row] - pred;
                         w_sse += w[row] * diff * diff;
                         w_tot += w[row];
@@ -570,8 +552,8 @@ fn fit_weighted_penalized_logit(
     let p = x.ncols();
     let w_obs_sum: f64 = obs_w.iter().sum();
 
-    let eval_obj = |b0: f64, beta: &[f64]| -> (f64, f64) {
-        let eta_vec = linear_predict(x, beta, b0);
+    let eval_obj = |b0: f64, beta: &[f64]| -> SoResult<(f64, f64)> {
+        let eta_vec = linear_predict(x, beta, b0)?;
         let mut w_ll = 0.0_f64;
         for ((&yi, &ei), &owi) in y.iter().zip(eta_vec.iter()).zip(obs_w.iter()) {
             let e = ei.clamp(-35.0, 35.0);
@@ -581,23 +563,17 @@ fn fit_weighted_penalized_logit(
             .iter()
             .map(|&bj| cfg.lambda * (cfg.alpha * bj.abs() + 0.5 * (1.0 - cfg.alpha) * bj * bj))
             .sum();
-        (-w_ll / w_obs_sum + pen, w_ll)
+        Ok((-w_ll / w_obs_sum + pen, w_ll))
     };
 
-    let y_bar = (y
-        .iter()
-        .zip(obs_w.iter())
-        .map(|(&yi, &wi)| wi * yi)
-        .sum::<f64>()
-        / w_obs_sum)
-        .clamp(1e-4, 1.0 - 1e-4);
+    let y_bar = (dot(y, obs_w)? / w_obs_sum).clamp(1e-4, 1.0 - 1e-4);
     let mut intercept = if cfg.fit_intercept {
         (y_bar / (1.0 - y_bar)).ln()
     } else {
         0.0
     };
     let mut beta = vec![0.0_f64; p];
-    let (mut cur_obj, mut cur_ll) = eval_obj(intercept, &beta);
+    let (mut cur_obj, mut cur_ll) = eval_obj(intercept, &beta)?;
 
     let cd_cfg = CoordinateDescentConfig {
         alpha: cfg.alpha,
@@ -613,7 +589,7 @@ fn fit_weighted_penalized_logit(
 
     for iter in 0..cfg.max_iter {
         iterations = iter + 1;
-        let eta_vec = linear_predict(x, &beta, intercept);
+        let eta_vec = linear_predict(x, &beta, intercept)?;
         let mut irls_w = Vec::with_capacity(n);
         let mut z = Vec::with_capacity(n);
         let mut w_sum = 0.0_f64;
@@ -645,10 +621,9 @@ fn fit_weighted_penalized_logit(
         let mut cand_beta = vec![0.0_f64; p];
         for _ in 0..25 {
             let cand_b0 = intercept + step * d0;
-            for ((cb, &bo), &db) in cand_beta.iter_mut().zip(beta.iter()).zip(d_beta.iter()) {
-                *cb = bo + step * db;
-            }
-            let (cand_obj, cand_ll) = eval_obj(cand_b0, &cand_beta);
+            cand_beta.copy_from_slice(&beta);
+            axpy(step, &d_beta, &mut cand_beta)?;
+            let (cand_obj, cand_ll) = eval_obj(cand_b0, &cand_beta)?;
             if cand_obj <= cur_obj + 1e-12 * cur_obj.abs().max(1.0) {
                 accepted = Some((cand_b0, cand_beta.clone(), cand_obj, cand_ll));
                 break;
@@ -1167,7 +1142,7 @@ impl SplineGamLearner {
         let (expansions, design) =
             build_expansions(&cols, self.basis_kind, self.n_basis, self.degree)?;
         if design.ncols() == 0 {
-            let mean = crate::utils::weighted_mean(y, weights);
+            let mean = crate::utils::weighted_mean(y, weights)?;
             return Ok(FittedSplineGamRegressor {
                 n_features: p,
                 backend: SplineRegBackend::Constant { mean },
@@ -1225,7 +1200,7 @@ impl SplineGamLearner {
         let (expansions, design) =
             build_expansions(&cols, self.basis_kind, self.n_basis, self.degree)?;
         if design.ncols() == 0 {
-            let prob = crate::utils::weighted_mean(y, weights);
+            let prob = crate::utils::weighted_mean(y, weights)?;
             return Ok(FittedSplineGamClassifier {
                 n_features: p,
                 backend: SplineClsBackend::Constant { prob },

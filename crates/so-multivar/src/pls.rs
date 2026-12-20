@@ -4,7 +4,10 @@
 
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, validate_positive};
-use so_linalg::{Mat, MatRef, SvdSolver, mat_mul, mat_mul_t, validate_finite_mat};
+use so_linalg::{
+    Mat, MatRef, SvdSolver, ger_into, l2_norm, mat_mul, mat_mul_t, mat_vec_mul, mat_vec_mul_into,
+    scal, validate_finite_mat,
+};
 
 use crate::utils::{column_means_and_stds, serde_mat, validate_data_mat};
 
@@ -169,6 +172,7 @@ impl PlsRegression {
             let mut u: Vec<f64> = (0..n).map(|i| yk[(i, y_col)]).collect();
             let mut w = vec![0.0_f64; p];
             let mut w_old = vec![100.0_f64; p];
+            let mut w_diff = vec![0.0_f64; p];
             let mut t_vec = vec![0.0_f64; n];
             let mut c = vec![0.0_f64; q];
             let mut iters_used = 0usize;
@@ -177,66 +181,41 @@ impl PlsRegression {
                 iters_used = iter + 1;
 
                 // Step 1: w = X_k^T u / (u^T u), normalized to unit L2 norm.
-                let u_sq: f64 = u.iter().map(|&v| v * v).sum();
+                let u_norm = l2_norm(&u);
+                let u_sq = u_norm * u_norm;
                 if u_sq <= 1e-300 {
                     w.fill(0.0);
                     break;
                 }
-                for (j, w_slot) in w.iter_mut().enumerate() {
-                    let mut acc = 0.0_f64;
-                    for (i, &ui) in u.iter().enumerate() {
-                        acc += xk[(i, j)] * ui;
-                    }
-                    *w_slot = acc / u_sq;
-                }
-                let w_norm = w.iter().map(|&v| v * v).sum::<f64>().sqrt() + eps;
-                for v in &mut w {
-                    *v /= w_norm;
-                }
+                mat_vec_mul_into(xk.as_ref().transpose(), &u, &mut w)?;
+                scal(1.0 / u_sq, &mut w);
+                let w_norm = l2_norm(&w) + eps;
+                scal(1.0 / w_norm, &mut w);
 
                 // Step 2: x_score t = X_k w.
-                let mut t_sq = 0.0_f64;
-                for (i, t_slot) in t_vec.iter_mut().enumerate() {
-                    let mut acc = 0.0_f64;
-                    for (j, &wj) in w.iter().enumerate() {
-                        acc += xk[(i, j)] * wj;
-                    }
-                    *t_slot = acc;
-                    t_sq += acc * acc;
-                }
+                mat_vec_mul_into(xk.as_ref(), &w, &mut t_vec)?;
+                let t_norm = l2_norm(&t_vec);
+                let t_sq = t_norm * t_norm;
                 if t_sq <= 1e-300 {
                     break;
                 }
 
                 // Step 3: Mode-A unnormalized y_weights c = Y_k^T t / (t^T t).
-                let mut c_sq = 0.0_f64;
-                for (j, c_slot) in c.iter_mut().enumerate() {
-                    let mut acc = 0.0_f64;
-                    for (i, &ti) in t_vec.iter().enumerate() {
-                        acc += yk[(i, j)] * ti;
-                    }
-                    let val = acc / t_sq;
-                    *c_slot = val;
-                    c_sq += val * val;
-                }
+                mat_vec_mul_into(yk.as_ref().transpose(), &t_vec, &mut c)?;
+                scal(1.0 / t_sq, &mut c);
+                let c_norm = l2_norm(&c);
+                let c_sq = c_norm * c_norm;
 
                 // Step 4: y_score u = Y_k c / (c^T c + eps).
                 let c_denom = c_sq + eps;
-                for (i, u_slot) in u.iter_mut().enumerate() {
-                    let mut acc = 0.0_f64;
-                    for (j, &cj) in c.iter().enumerate() {
-                        acc += yk[(i, j)] * cj;
-                    }
-                    *u_slot = acc / c_denom;
-                }
+                mat_vec_mul_into(yk.as_ref(), &c, &mut u)?;
+                scal(1.0 / c_denom, &mut u);
 
                 // Convergence check on ||w - w_old||_2 (single step is exact when q == 1).
-                let diff_sq: f64 = w
-                    .iter()
-                    .zip(w_old.iter())
-                    .map(|(&a, &b)| (a - b) * (a - b))
-                    .sum();
-                if diff_sq.sqrt() < tol || q == 1 {
+                for ((d, &a), &b) in w_diff.iter_mut().zip(w.iter()).zip(w_old.iter()) {
+                    *d = a - b;
+                }
+                if l2_norm(&w_diff) < tol || q == 1 {
                     break;
                 }
                 w_old.copy_from_slice(&w);
@@ -255,21 +234,14 @@ impl PlsRegression {
                 }
             }
             if sign < 0.0 {
-                for v in &mut w {
-                    *v = -*v;
-                }
-                for v in &mut t_vec {
-                    *v = -*v;
-                }
-                for v in &mut c {
-                    *v = -*v;
-                }
-                for v in &mut u {
-                    *v = -*v;
-                }
+                scal(-1.0, &mut w);
+                scal(-1.0, &mut t_vec);
+                scal(-1.0, &mut c);
+                scal(-1.0, &mut u);
             }
 
-            let t_sq: f64 = t_vec.iter().map(|&v| v * v).sum();
+            let t_norm = l2_norm(&t_vec);
+            let t_sq = t_norm * t_norm;
             if t_sq <= 1e-300 {
                 break;
             }
@@ -277,34 +249,16 @@ impl PlsRegression {
             // Compute X and Y loadings and apply regression deflation:
             //   p_k = X_k^T t_k / (t_k^T t_k),   q_k = Y_k^T t_k / (t_k^T t_k)
             let mut p_vec = vec![0.0_f64; p];
-            for (j, p_slot) in p_vec.iter_mut().enumerate() {
-                let mut acc = 0.0_f64;
-                for (i, &ti) in t_vec.iter().enumerate() {
-                    acc += xk[(i, j)] * ti;
-                }
-                *p_slot = acc / t_sq;
-            }
+            mat_vec_mul_into(xk.as_ref().transpose(), &t_vec, &mut p_vec)?;
+            scal(1.0 / t_sq, &mut p_vec);
 
             let mut q_vec = vec![0.0_f64; q];
-            for (j, q_slot) in q_vec.iter_mut().enumerate() {
-                let mut acc = 0.0_f64;
-                for (i, &ti) in t_vec.iter().enumerate() {
-                    acc += yk[(i, j)] * ti;
-                }
-                *q_slot = acc / t_sq;
-            }
+            mat_vec_mul_into(yk.as_ref().transpose(), &t_vec, &mut q_vec)?;
+            scal(1.0 / t_sq, &mut q_vec);
 
-            // Deflate X_k and Y_k on x_scores t_k.
-            for (j, &pj) in p_vec.iter().enumerate() {
-                for (i, &ti) in t_vec.iter().enumerate() {
-                    xk[(i, j)] -= ti * pj;
-                }
-            }
-            for (j, &qj) in q_vec.iter().enumerate() {
-                for (i, &ti) in t_vec.iter().enumerate() {
-                    yk[(i, j)] -= ti * qj;
-                }
-            }
+            // Deflate X_k and Y_k on x_scores t_k via BLAS-2 rank-1 updates.
+            ger_into(-1.0, &t_vec, &p_vec, xk.as_mut())?;
+            ger_into(-1.0, &t_vec, &q_vec, yk.as_mut())?;
 
             for (j, (&wj, &pj)) in w.iter().zip(p_vec.iter()).enumerate() {
                 x_weights[(j, k)] = wj;
@@ -332,14 +286,12 @@ impl PlsRegression {
         // Standardized coefficients B_scaled = R_x Q^T (p x q) and original-scale B, intercept.
         let coef_scaled = mat_mul_t(x_rotations.as_ref(), y_loadings.as_ref())?;
         let coef = Mat::from_fn(p, q, |i, j| coef_scaled[(i, j)] * (y_std[j] / x_std[i]));
-        let mut intercept = vec![0.0_f64; q];
-        for (m, int_slot) in intercept.iter_mut().enumerate() {
-            let mut shift = 0.0_f64;
-            for (j, &xm) in x_mean.iter().enumerate() {
-                shift += xm * coef[(j, m)];
-            }
-            *int_slot = y_mean[m] - shift;
-        }
+        let shift = mat_vec_mul(coef.as_ref().transpose(), &x_mean)?;
+        let intercept: Vec<f64> = y_mean
+            .iter()
+            .zip(shift.iter())
+            .map(|(&ym, &sh)| ym - sh)
+            .collect();
 
         Ok(Self {
             n_obs: n,

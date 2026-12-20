@@ -19,8 +19,11 @@ use so_core::{
     SoError, SoResult, SoRng, validate_finite_slice, validate_non_empty, validate_positive,
 };
 use so_linalg::{
-    CholeskySolver, Mat, MatRef, col_ref_from_slice, frobenius_norm, gram_xtx, kronecker,
-    mat_ref_row_major, mat_to_row_major, validate_finite_mat,
+    CholeskySolver, Mat, MatRef, axpy, col_ref_from_slice, frobenius_norm, gram_xtx, kronecker,
+    l2_norm, mat_axpy_in_place, mat_max_abs, mat_ref_row_major, mat_scal_in_place, mat_sub,
+    mat_to_row_major, max_asymmetry, scal, solve_lower_transpose_in_place,
+    trmm_lower_left_in_place, trmm_lower_lower_in_place, trmm_lower_t_right_in_place,
+    trmv_lower_in_place, trmv_lower_t_in_place, validate_finite_mat,
 };
 use so_special::{digamma, lgamma, ln_binomial, ln_factorial, logsumexp};
 
@@ -45,59 +48,29 @@ fn validate_symmetric_mat(name: &str, m: MatRef<'_, f64>) -> SoResult<()> {
         });
     }
     validate_finite_mat(name, m)?;
-    let d = m.nrows();
-    for j in 0..d {
-        for i in (j + 1)..d {
-            let a = m[(i, j)];
-            let b = m[(j, i)];
-            let tol = 1e-8 * a.abs().max(b.abs()).max(1.0);
-            if (a - b).abs() > tol {
-                return Err(SoError::InvalidInput(format!(
-                    "{name}: matrix is not symmetric at ({i}, {j}): {a} != {b}"
-                )));
-            }
-        }
+    let max_abs = mat_max_abs(m)?;
+    let asym = match max_asymmetry(m) {
+        Ok(v) => v,
+        Err(SoError::NumericalInstability(_)) => f64::INFINITY,
+        Err(e) => return Err(e),
+    };
+    if asym > 1e-8 * max_abs.max(1.0) {
+        return Err(SoError::InvalidInput(format!(
+            "{name}: matrix is not symmetric (max asymmetry {asym:.3e})"
+        )));
     }
     Ok(())
 }
 
 /// Check symmetry of a square finite matrix without returning an error (for density support checks).
 fn is_symmetric_mat(m: MatRef<'_, f64>) -> bool {
-    let d = m.nrows();
-    for j in 0..d {
-        for i in (j + 1)..d {
-            let a = m[(i, j)];
-            let b = m[(j, i)];
-            let tol = 1e-8 * a.abs().max(b.abs()).max(1.0);
-            if (a - b).abs() > tol {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-/// Extract an explicit lower-triangular copy with exact `0.0` in the strictly upper triangle.
-fn extract_lower_tri(l: MatRef<'_, f64>) -> Mat<f64> {
-    let d = l.nrows();
-    Mat::from_fn(d, d, |i, j| if j <= i { l[(i, j)] } else { 0.0 })
-}
-
-/// Forward substitution solving $L X = B$ for a lower-triangular matrix $L$.
-fn solve_lower_tri_mat(l: MatRef<'_, f64>, rhs: MatRef<'_, f64>) -> Mat<f64> {
-    let d = l.nrows();
-    let nrhs = rhs.ncols();
-    let mut out = Mat::<f64>::zeros(d, nrhs);
-    for col in 0..nrhs {
-        for i in 0..d {
-            let mut acc = rhs[(i, col)];
-            for k in 0..i {
-                acc -= l[(i, k)] * out[(k, col)];
-            }
-            out[(i, col)] = acc / l[(i, i)];
-        }
-    }
-    out
+    let Ok(max_abs) = mat_max_abs(m) else {
+        return false;
+    };
+    let Ok(asym) = max_asymmetry(m) else {
+        return false;
+    };
+    asym <= 1e-8 * max_abs.max(1.0)
 }
 
 /// Log multivariate gamma function $\ln \Gamma_d(a) = \frac{d(d-1)}{4}\ln\pi + \sum_{j=0}^{d-1} \ln\Gamma(a - j/2)$.
@@ -245,21 +218,15 @@ impl MultivariateDist for MultivariateNormal {
         let (quad, log_det_cov) = match &self.scale {
             MvnScale::Covariance { chol, .. } => {
                 let z = chol.solve_lower(col_ref_from_slice(&diff))?;
-                let q: f64 = z.iter().map(|&zi| zi * zi).sum();
-                (q, chol.log_det())
+                let nrm = l2_norm(z.as_slice());
+                (nrm * nrm, chol.log_det())
             }
             MvnScale::Precision { prec_chol } => {
                 // d^T Lambda d = ||L_Lambda^T d||_2^2 where Lambda = L_Lambda L_Lambda^T.
-                let l = prec_chol.lower_factor();
-                let mut q = 0.0_f64;
-                for j in 0..d {
-                    let mut acc = 0.0_f64;
-                    for (i, &di) in diff.iter().enumerate().skip(j) {
-                        acc += l[(i, j)] * di;
-                    }
-                    q += acc * acc;
-                }
-                (q, -prec_chol.log_det())
+                let mut prod = diff;
+                trmv_lower_t_in_place(prec_chol.lower_factor(), &mut prod)?;
+                let nrm = l2_norm(&prod);
+                (nrm * nrm, -prec_chol.log_det())
             }
         };
         Ok(-0.5 * (2.0 * (d as f64) * HALF_LN_2PI + log_det_cov + quad))
@@ -289,32 +256,15 @@ impl MultivariateDist for MultivariateNormal {
         }
         Ok(match &self.scale {
             MvnScale::Covariance { chol, .. } => {
-                let l = chol.lower_factor();
-                let mut out = self.mean.clone();
-                for (i, slot) in out.iter_mut().enumerate() {
-                    let mut acc = 0.0_f64;
-                    for (j, &zj) in z.iter().take(i + 1).enumerate() {
-                        acc += l[(i, j)] * zj;
-                    }
-                    *slot += acc;
-                }
-                out
+                trmv_lower_in_place(chol.lower_factor(), &mut z)?;
+                axpy(1.0, &self.mean, &mut z)?;
+                z
             }
             MvnScale::Precision { prec_chol } => {
                 // Solve L_Lambda^T y = z via backward substitution => Cov(y) = Lambda^{-1}.
-                let l = prec_chol.lower_factor();
-                let mut y = vec![0.0_f64; d];
-                for i in (0..d).rev() {
-                    let mut acc = z[i];
-                    for (k, &yk) in y.iter().enumerate().skip(i + 1) {
-                        acc -= l[(k, i)] * yk;
-                    }
-                    y[i] = acc / l[(i, i)];
-                }
-                for (yi, &mi) in y.iter_mut().zip(self.mean.iter()) {
-                    *yi += mi;
-                }
-                y
+                solve_lower_transpose_in_place(prec_chol.lower_factor(), &mut z)?;
+                axpy(1.0, &self.mean, &mut z)?;
+                z
             }
         })
     }
@@ -402,14 +352,20 @@ impl MultivariateDist for MultivariateStudentT {
             .map(|(&xi, &mi)| xi - mi)
             .collect();
         let z = self.chol.solve_lower(col_ref_from_slice(&diff))?;
-        let quad: f64 = z.iter().map(|&zi| zi * zi).sum();
+        let nrm = l2_norm(z.as_slice());
+        let quad_over_df = (nrm * nrm) / self.df;
+        let log_term = if nrm < 1e150 && quad_over_df.is_finite() {
+            quad_over_df.ln_1p()
+        } else {
+            2.0 * nrm.ln() - self.df.ln() + ((self.df / nrm) / nrm).ln_1p()
+        };
         let df_f = d as f64;
         let half_nu_d = 0.5 * (self.df + df_f);
         Ok(lgamma(half_nu_d)
             - lgamma(0.5 * self.df)
             - 0.5 * df_f * (self.df * PI).ln()
             - 0.5 * self.chol.log_det()
-            - half_nu_d * (quad / self.df).ln_1p())
+            - half_nu_d * log_term)
     }
 
     fn mean(&self) -> Vec<f64> {
@@ -423,8 +379,9 @@ impl MultivariateDist for MultivariateStudentT {
     fn cov(&self) -> SoResult<Option<Mat<f64>>> {
         Ok(if self.df > 2.0 {
             let factor = self.df / (self.df - 2.0);
-            let d = self.loc.len();
-            Some(Mat::from_fn(d, d, |i, j| factor * self.scale[(i, j)]))
+            let mut out = self.scale.clone();
+            mat_scal_in_place(factor, out.as_mut())?;
+            Some(out)
         } else {
             None
         })
@@ -447,16 +404,10 @@ impl MultivariateDist for MultivariateStudentT {
         }
         let v = 2.0 * sample_standard_gamma(0.5 * self.df, rng);
         let mult = (self.df / v).sqrt();
-        let l = self.chol.lower_factor();
-        let mut out = self.loc.clone();
-        for (i, slot) in out.iter_mut().enumerate() {
-            let mut acc = 0.0_f64;
-            for (j, &zj) in z.iter().take(i + 1).enumerate() {
-                acc += l[(i, j)] * zj;
-            }
-            *slot += mult * acc;
-        }
-        Ok(out)
+        trmv_lower_in_place(self.chol.lower_factor(), &mut z)?;
+        scal(mult, &mut z);
+        axpy(1.0, &self.loc, &mut z)?;
+        Ok(z)
     }
 }
 
@@ -904,8 +855,7 @@ impl Wishart {
         let Ok(x_chol) = CholeskySolver::factor(x) else {
             return Ok(f64::NEG_INFINITY);
         };
-        let lx = extract_lower_tri(x_chol.lower_factor());
-        let lv_inv_lx = self.chol.solve_lower_mat(lx.as_ref())?;
+        let lv_inv_lx = self.chol.solve_lower_mat(x_chol.lower_factor())?;
         let tr = frobenius_norm(lv_inv_lx.as_ref())?.powi(2);
         let df_f = d as f64;
         Ok(0.5 * (self.df - df_f - 1.0) * x_chol.log_det()
@@ -918,26 +868,21 @@ impl Wishart {
     /// Exact mean matrix $E\[W\] = \nu V$.
     #[must_use]
     pub fn mean_mat(&self) -> Mat<f64> {
-        let d = self.scale.nrows();
-        Mat::from_fn(d, d, |i, j| self.df * self.scale[(i, j)])
+        let mut out = self.scale.clone();
+        if mat_scal_in_place(self.df, out.as_mut()).is_ok() {
+            out
+        } else {
+            let d = self.scale.nrows();
+            Mat::from_fn(d, d, |i, j| self.df * self.scale[(i, j)])
+        }
     }
 
     /// Draw a $d \times d$ SPD matrix via Bartlett decomposition $W = (L_V A)(L_V A)^\top$.
     pub fn sample_mat(&self, rng: &mut SoRng) -> SoResult<Mat<f64>> {
         let d = self.scale.nrows();
-        let a = sample_bartlett_factor(d, self.df, rng);
-        let lv = self.chol.lower_factor();
-        let mut b = Mat::<f64>::zeros(d, d);
-        for i in 0..d {
-            for j in 0..=i {
-                let mut acc = 0.0_f64;
-                for k in j..=i {
-                    acc += lv[(i, k)] * a[(k, j)];
-                }
-                b[(i, j)] = acc;
-            }
-        }
-        gram_xtx(b.as_ref().transpose())
+        let mut a = sample_bartlett_factor(d, self.df, rng);
+        trmm_lower_lower_in_place(self.chol.lower_factor(), a.as_mut())?;
+        gram_xtx(a.as_ref().transpose())
     }
 }
 
@@ -1062,8 +1007,7 @@ impl InverseWishart {
         let Ok(x_chol) = CholeskySolver::factor(x) else {
             return Ok(f64::NEG_INFINITY);
         };
-        let l_psi = extract_lower_tri(self.chol.lower_factor());
-        let lx_inv_lpsi = x_chol.solve_lower_mat(l_psi.as_ref())?;
+        let lx_inv_lpsi = x_chol.solve_lower_mat(self.chol.lower_factor())?;
         let tr = frobenius_norm(lx_inv_lpsi.as_ref())?.powi(2);
         let df_f = d as f64;
         Ok(0.5 * self.df * self.chol.log_det()
@@ -1079,7 +1023,13 @@ impl InverseWishart {
         let d = self.scale.nrows();
         let denom = self.df - (d as f64) - 1.0;
         if denom > 0.0 {
-            Some(Mat::from_fn(d, d, |i, j| self.scale[(i, j)] / denom))
+            let mut out = self.scale.clone();
+            let inv = 1.0 / denom;
+            if inv.is_finite() && mat_scal_in_place(inv, out.as_mut()).is_ok() {
+                Some(out)
+            } else {
+                Some(Mat::from_fn(d, d, |i, j| self.scale[(i, j)] / denom))
+            }
         } else {
             None
         }
@@ -1090,8 +1040,7 @@ impl InverseWishart {
     pub fn sample_mat(&self, rng: &mut SoRng) -> SoResult<Mat<f64>> {
         let d = self.scale.nrows();
         let a = sample_bartlett_factor(d, self.df, rng);
-        let l_psi = extract_lower_tri(self.chol.lower_factor());
-        let c = solve_lower_tri_mat(a.as_ref(), l_psi.as_ref().transpose());
+        let c = so_linalg::solve_lower_tri_mat(a.as_ref(), self.chol.lower_factor().transpose())?;
         gram_xtx(c.as_ref())
     }
 }
@@ -1267,10 +1216,12 @@ impl LkjCorr {
             if l[(i, i)] <= 0.0 {
                 return Ok(f64::NEG_INFINITY);
             }
-            let mut row_norm_sq = 0.0_f64;
-            for j in 0..=i {
-                row_norm_sq += l[(i, j)] * l[(i, j)];
+            let prefix = l.submatrix(i, 0, 1, i + 1).map_err(so_linalg::map_error)?;
+            // A finite off-support row has zero density even when its square overflows.
+            if (0..=i).any(|j| l[(i, j)].abs() > 1.0 + 1e-7) {
+                return Ok(f64::NEG_INFINITY);
             }
+            let row_norm_sq = so_linalg::column_dot(prefix.transpose(), 0, prefix.transpose(), 0)?;
             if (row_norm_sq - 1.0).abs() > 1e-7 {
                 return Ok(f64::NEG_INFINITY);
             }
@@ -1301,15 +1252,12 @@ impl LkjCorr {
         }
         validate_finite_slice("packed", packed)?;
         for i in 0..d {
-            if packed[lower_tri_index(i, i)] <= 0.0 {
+            let row_start = lower_tri_index(i, 0);
+            if packed[row_start + i] <= 0.0 {
                 return Ok(f64::NEG_INFINITY);
             }
-            let mut row_norm_sq = 0.0_f64;
-            for j in 0..=i {
-                let v = packed[lower_tri_index(i, j)];
-                row_norm_sq += v * v;
-            }
-            if (row_norm_sq - 1.0).abs() > 1e-7 {
+            let norm = l2_norm(&packed[row_start..=row_start + i]);
+            if (norm * norm - 1.0).abs() > 1e-7 {
                 return Ok(f64::NEG_INFINITY);
             }
         }
@@ -1333,19 +1281,17 @@ impl LkjCorr {
             let r_sq = sample_standard_beta(0.5 * (i as f64), beta_i, rng);
             let radius = r_sq.sqrt();
             dir.clear();
-            let mut norm_sq = 0.0_f64;
             for _ in 0..i {
-                let g = rng.standard_normal();
-                norm_sq += g * g;
-                dir.push(g);
+                dir.push(rng.standard_normal());
             }
-            let inv_norm = if norm_sq > 0.0 {
-                radius / norm_sq.sqrt()
+            let norm = l2_norm(&dir);
+            if norm > 0.0 {
+                scal(radius / norm, &mut dir);
             } else {
-                0.0
-            };
+                dir.fill(0.0);
+            }
             for (j, &dj) in dir.iter().enumerate() {
-                l[(i, j)] = dj * inv_norm;
+                l[(i, j)] = dj;
             }
             l[(i, i)] = (1.0 - r_sq).max(0.0).sqrt();
         }
@@ -1519,7 +1465,7 @@ impl MatrixNormal {
             });
         }
         validate_finite_mat("x", x)?;
-        let diff = Mat::from_fn(n, p, |i, j| x[(i, j)] - self.mean[(i, j)]);
+        let diff = mat_sub(x, self.mean.as_ref())?;
         let a = self.u_chol.solve_lower_mat(diff.as_ref())?;
         let b = self.v_chol.solve_lower_mat(a.as_ref().transpose())?;
         let quad = frobenius_norm(b.as_ref())?.powi(2);
@@ -1533,32 +1479,13 @@ impl MatrixNormal {
     }
 
     /// Draw an $n \times p$ matrix $X = M + L_U Z L_V^\top$ with $Z_{ij} \sim \mathcal{N}(0, 1)$.
-    pub fn sample_mat(&self, rng: &mut SoRng) -> Mat<f64> {
+    pub fn sample_mat(&self, rng: &mut SoRng) -> SoResult<Mat<f64>> {
         let (n, p) = self.shape();
-        let z = Mat::from_fn(n, p, |_, _| rng.standard_normal());
-        let lu = self.u_chol.lower_factor();
-        let lv = self.v_chol.lower_factor();
-        let mut t = Mat::<f64>::zeros(n, p);
-        for c in 0..p {
-            for i in 0..n {
-                let mut acc = 0.0_f64;
-                for k in 0..=i {
-                    acc += lu[(i, k)] * z[(k, c)];
-                }
-                t[(i, c)] = acc;
-            }
-        }
-        let mut out = self.mean.clone();
-        for i in 0..n {
-            for j in 0..p {
-                let mut acc = 0.0_f64;
-                for c in 0..=j {
-                    acc += t[(i, c)] * lv[(j, c)];
-                }
-                out[(i, j)] += acc;
-            }
-        }
-        out
+        let mut z = Mat::from_fn(n, p, |_, _| rng.standard_normal());
+        trmm_lower_left_in_place(self.u_chol.lower_factor(), z.as_mut())?;
+        trmm_lower_t_right_in_place(self.v_chol.lower_factor(), z.as_mut())?;
+        mat_axpy_in_place(1.0, self.mean.as_ref(), z.as_mut())?;
+        Ok(z)
     }
 }
 
@@ -1594,6 +1521,6 @@ impl MultivariateDist for MatrixNormal {
     }
 
     fn sample(&self, rng: &mut SoRng) -> SoResult<Vec<f64>> {
-        Ok(mat_to_row_major(self.sample_mat(rng).as_ref()))
+        Ok(mat_to_row_major(self.sample_mat(rng)?.as_ref()))
     }
 }

@@ -884,4 +884,206 @@ mod tests {
         assert_close(m[(1, 1)], 6.0, 1e-15, "diag 1");
         assert_close(m[(0, 1)], 0.0, 1e-15, "off-diag");
     }
+
+    #[test]
+    fn packed_cholesky_permutation_congruence_invariance_and_indefinite_pivots() {
+        const DIM: usize = 4;
+        const PACKED: usize = lower_tri_len(DIM);
+        let perm = [2usize, 0, 3, 1];
+
+        // 4x4 SPD matrix A and vector y
+        let a_full = [
+            5.0, 0.8, -0.4, 0.3, // row 0
+            0.8, 4.2, 0.6, -0.5, // row 1
+            -0.4, 0.6, 3.8, 0.7, // row 2
+            0.3, -0.5, 0.7, 3.1, // row 3
+        ];
+        let y_vec = [1.2, -0.7, 0.9, -1.4];
+
+        // Tangent (dA, dy) for HVP congruence check
+        let da_full = [
+            0.4, -0.2, 0.15, -0.1, // row 0
+            -0.2, 0.3, -0.25, 0.2, // row 1
+            0.15, -0.25, 0.5, 0.12, // row 2
+            -0.1, 0.2, 0.12, 0.35, // row 3
+        ];
+        let dy_vec = [-0.5, 0.8, -0.3, 0.6];
+
+        let pack_lower = |full: &[f64; DIM * DIM]| -> Vec<f64> {
+            let mut out = Vec::with_capacity(PACKED);
+            for i in 0..DIM {
+                for j in 0..=i {
+                    out.push(full[i * DIM + j]);
+                }
+            }
+            out
+        };
+        let pack_perm_lower = |full: &[f64; DIM * DIM]| -> Vec<f64> {
+            let mut out = Vec::with_capacity(PACKED);
+            for i in 0..DIM {
+                for j in 0..=i {
+                    out.push(full[perm[i] * DIM + perm[j]]);
+                }
+            }
+            out
+        };
+
+        let mut gb = GraphBuilder::new();
+        let a_vars = gb.params("A", PACKED);
+        let y_vars = gb.params("y", DIM);
+        let (logdet, quad) = gb.cholesky_logdet_and_quad(DIM, &a_vars, &y_vars).unwrap();
+        let obj = gb.add(logdet, quad);
+        let graph = gb.compile(obj).unwrap();
+        let mut ws = graph.new_workspace();
+
+        let mut pt = pack_lower(&a_full);
+        pt.extend_from_slice(&y_vec);
+        let mut tangent = pack_lower(&da_full);
+        tangent.extend_from_slice(&dy_vec);
+
+        let mut pt_perm = pack_perm_lower(&a_full);
+        pt_perm.extend(perm.iter().map(|&idx| y_vec[idx]));
+        let mut tangent_perm = pack_perm_lower(&da_full);
+        tangent_perm.extend(perm.iter().map(|&idx| dy_vec[idx]));
+
+        // Verify dense CholeskySolver reference parity <= 1e-13 rel
+        let a_mat = mat_from_row_major(&a_full, DIM, DIM).unwrap();
+        let chol = CholeskySolver::factor(a_mat.as_ref()).unwrap();
+        let y_col = so_linalg::col_ref_from_slice(&y_vec);
+        let a_inv_y = chol.solve(y_col).unwrap();
+        let expected_quad = so_linalg::dot(&y_vec, a_inv_y.as_slice()).unwrap();
+        let expected_val = chol.log_det() + expected_quad;
+
+        let (val, grad_ref) = graph.eval_value_and_grad(&pt, &mut ws).unwrap();
+        let grad = grad_ref.to_vec();
+        assert_close(val, expected_val, 1e-13, "packed vs dense Cholesky value");
+
+        let (val_p, grad_p_ref) = graph.eval_value_and_grad(&pt_perm, &mut ws).unwrap();
+        let grad_p = grad_p_ref.to_vec();
+        assert_close(val_p, val, 1e-13, "permutation congruence value invariance");
+
+        let (val_h, g_h_ref, hv_ref) = graph.eval_hvp(&pt, &tangent, &mut ws).unwrap();
+        let g_h = g_h_ref.to_vec();
+        let hv = hv_ref.to_vec();
+        let (val_hp, g_hp_ref, hv_p_ref) =
+            graph.eval_hvp(&pt_perm, &tangent_perm, &mut ws).unwrap();
+        let g_hp = g_hp_ref.to_vec();
+        let hv_p = hv_p_ref.to_vec();
+
+        assert_close(val_h, val, 1e-13, "HVP value parity");
+        assert_close(val_hp, val_h, 1e-13, "permutation congruence HVP value");
+
+        for i in 0..DIM {
+            assert_close(
+                grad_p[PACKED + i],
+                grad[PACKED + perm[i]],
+                1e-12,
+                "perm grad y",
+            );
+            assert_close(
+                g_hp[PACKED + i],
+                g_h[PACKED + perm[i]],
+                1e-12,
+                "perm HVP grad y",
+            );
+            assert_close(hv_p[PACKED + i], hv[PACKED + perm[i]], 1e-11, "perm HVP y");
+            for j in 0..=i {
+                let pi = perm[i];
+                let pj = perm[j];
+                let (r, c) = if pi >= pj { (pi, pj) } else { (pj, pi) };
+                let idx_p = lower_tri_index(i, j);
+                let idx_orig = lower_tri_index(r, c);
+                assert_close(grad_p[idx_p], grad[idx_orig], 1e-12, "perm grad A");
+                assert_close(g_hp[idx_p], g_h[idx_orig], 1e-12, "perm HVP grad A");
+                assert_close(hv_p[idx_p], hv[idx_orig], 1e-11, "perm HVP A");
+            }
+        }
+
+        // Negative tests: zero/negative pivots at k = 0, 1, 2 must return SingularMatrix
+        let bad_cases: [(&str, [f64; 6]); 5] = [
+            ("pivot_0_zero", [0.0, 0.0, 2.0, 0.0, 0.0, 2.0]),
+            ("pivot_0_neg", [-1.0, 0.0, 2.0, 0.0, 0.0, 2.0]),
+            ("pivot_1_indef", [2.0, 2.0, 1.5, 0.0, 0.0, 2.0]),
+            ("pivot_2_zero", [4.0, 0.0, 4.0, 2.0, 2.0, 2.0]),
+            ("pivot_2_indef", [4.0, 0.0, 4.0, 2.0, 2.0, 1.5]),
+        ];
+        let mut gb_bad = GraphBuilder::new();
+        let ab = gb_bad.params("A", lower_tri_len(3));
+        let yb = gb_bad.params("y", 3);
+        let (ld_b, q_b) = gb_bad.cholesky_logdet_and_quad(3, &ab, &yb).unwrap();
+        let out_b = gb_bad.add(ld_b, q_b);
+        let g_bad = gb_bad.compile(out_b).unwrap();
+        let mut ws_bad = g_bad.new_workspace();
+
+        for (label, lower_bad) in bad_cases {
+            let mut input = lower_bad.to_vec();
+            input.extend_from_slice(&[1.0, -0.5, 0.25]);
+            let res_val = g_bad.eval_value(&input, &mut ws_bad);
+            assert!(
+                matches!(res_val, Err(SoError::SingularMatrix(_))),
+                "{label} eval_value expected SingularMatrix, got {res_val:?}"
+            );
+            let res_grad = g_bad.eval_value_and_grad(&input, &mut ws_bad);
+            assert!(
+                matches!(res_grad, Err(SoError::SingularMatrix(_))),
+                "{label} eval_value_and_grad expected SingularMatrix, got {res_grad:?}"
+            );
+            let ones = [1.0_f64; 9];
+            let res_hvp = g_bad.eval_hvp(&input, &ones, &mut ws_bad);
+            assert!(
+                matches!(res_hvp, Err(SoError::SingularMatrix(_))),
+                "{label} eval_hvp expected SingularMatrix, got {res_hvp:?}"
+            );
+        }
+
+        // NaN in input vars must fail with NonFiniteInput
+        let mut nan_input = vec![2.0, 0.0, 2.0, 0.0, 0.0, 2.0, 1.0, f64::NAN, 0.5];
+        assert!(matches!(
+            g_bad.eval_value_and_grad(&nan_input, &mut ws_bad),
+            Err(SoError::NonFiniteInput { index: 7, .. })
+        ));
+        nan_input[7] = 0.0;
+        nan_input[2] = f64::NAN;
+        assert!(matches!(
+            g_bad.eval_value(&nan_input, &mut ws_bad),
+            Err(SoError::NonFiniteInput { index: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn quad_form_512d_subnormal_squared_norm_at_minimum_succeeds() {
+        // Phase C #43 Finding #2: dim = 512 with diff = [1e-170, 0, ...] has ||z||^2 < 2^-1075.
+        let dim = 512usize;
+        let eye = Mat::<f64>::identity(dim, dim);
+        let mut tiny = vec![0.0_f64; dim];
+        tiny[0] = 1e-170;
+
+        // 1. QuadFormInvChol
+        let mut gb1 = GraphBuilder::new();
+        let d1 = gb1.params("d", dim);
+        let q1 = gb1.quad_form_inv_chol(&d1, eye.as_ref()).unwrap();
+        let g1 = gb1.compile(q1).unwrap();
+        let mut ws1 = g1.new_workspace();
+        let (v1, grad1) = g1.eval_value_and_grad(&tiny, &mut ws1).unwrap();
+        assert_eq!(v1, 0.0);
+        assert_close(grad1[0], 2e-170, 1e-14, "QuadFormInvChol 512d grad[0]");
+
+        // 2. SymCholeskyQuadForm (constant identity lower triangle + diff params)
+        let mut gb2 = GraphBuilder::new();
+        let c0 = gb2.constant(0.0);
+        let c1 = gb2.constant(1.0);
+        let mut lower_vars = Vec::with_capacity(lower_tri_len(dim));
+        for i in 0..dim {
+            for j in 0..=i {
+                lower_vars.push(if i == j { c1 } else { c0 });
+            }
+        }
+        let d2 = gb2.params("d", dim);
+        let q2 = gb2.sym_cholesky_quad_form(dim, &lower_vars, &d2).unwrap();
+        let g2 = gb2.compile(q2).unwrap();
+        let mut ws2 = g2.new_workspace();
+        let (v2, grad2) = g2.eval_value_and_grad(&tiny, &mut ws2).unwrap();
+        assert_eq!(v2, 0.0);
+        assert_close(grad2[0], 2e-170, 1e-14, "SymCholeskyQuadForm 512d grad[0]");
+    }
 }

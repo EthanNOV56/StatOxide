@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, validate_non_negative, validate_positive};
-use so_linalg::l2_norm;
+use so_linalg::{axpy, l2_norm, scal, xpby};
 
 use crate::root1d::brent_min;
 use crate::traits::{OptimResult, OptimStatus, ScalarObjective, validate_x0};
@@ -149,30 +149,21 @@ pub fn nelder_mead<F: ScalarObjective + ?Sized>(
         // Centroid of the n best vertices (excluding worst)
         centroid.fill(0.0);
         for &idx in &order[..n] {
-            for (c, &vi) in centroid.iter_mut().zip(verts[idx].iter()) {
-                *c += vi;
-            }
+            axpy(1.0, &verts[idx], &mut centroid)?;
         }
-        let inv_n = 1.0 / (n as f64);
-        for c in &mut centroid {
-            *c *= inv_n;
-        }
+        scal(1.0 / (n as f64), &mut centroid);
 
-        // Reflection
-        for ((xr, &c), &xw) in x_ref
-            .iter_mut()
-            .zip(centroid.iter())
-            .zip(verts[worst].iter())
-        {
-            *xr = c + alpha * (c - xw);
-        }
+        // Reflection: x_ref = centroid + alpha * (centroid - x_worst)
+        x_ref.copy_from_slice(&centroid);
+        axpy(-1.0, &verts[worst], &mut x_ref)?;
+        xpby(&centroid, alpha, &mut x_ref)?;
         let f_ref = eval_safe(obj, &x_ref, &mut n_evals);
 
         if f_ref < vals[best] {
-            // Expansion
-            for ((xe, &c), &xr) in x_trial.iter_mut().zip(centroid.iter()).zip(x_ref.iter()) {
-                *xe = c + beta * (xr - c);
-            }
+            // Expansion: x_trial = centroid + beta * (x_ref - centroid)
+            x_trial.copy_from_slice(&x_ref);
+            axpy(-1.0, &centroid, &mut x_trial)?;
+            xpby(&centroid, beta, &mut x_trial)?;
             let f_exp = eval_safe(obj, &x_trial, &mut n_evals);
             if f_exp < f_ref {
                 verts[worst].copy_from_slice(&x_trial);
@@ -187,9 +178,9 @@ pub fn nelder_mead<F: ScalarObjective + ?Sized>(
         } else {
             // Contraction (outside if f_ref < vals[worst], inside otherwise)
             let do_shrink = if f_ref < vals[worst] {
-                for ((xc, &c), &xr) in x_trial.iter_mut().zip(centroid.iter()).zip(x_ref.iter()) {
-                    *xc = c + gamma * (xr - c);
-                }
+                x_trial.copy_from_slice(&x_ref);
+                axpy(-1.0, &centroid, &mut x_trial)?;
+                xpby(&centroid, gamma, &mut x_trial)?;
                 let f_con = eval_safe(obj, &x_trial, &mut n_evals);
                 if f_con <= f_ref {
                     verts[worst].copy_from_slice(&x_trial);
@@ -199,13 +190,9 @@ pub fn nelder_mead<F: ScalarObjective + ?Sized>(
                     true
                 }
             } else {
-                for ((xc, &c), &xw) in x_trial
-                    .iter_mut()
-                    .zip(centroid.iter())
-                    .zip(verts[worst].iter())
-                {
-                    *xc = c - gamma * (c - xw);
-                }
+                x_trial.copy_from_slice(&centroid);
+                axpy(-1.0, &verts[worst], &mut x_trial)?;
+                xpby(&centroid, -gamma, &mut x_trial)?;
                 let f_con = eval_safe(obj, &x_trial, &mut n_evals);
                 if f_con < vals[worst] {
                     verts[worst].copy_from_slice(&x_trial);
@@ -219,9 +206,8 @@ pub fn nelder_mead<F: ScalarObjective + ?Sized>(
             if do_shrink {
                 x_trial.copy_from_slice(&verts[best]);
                 for &idx in &order[1..] {
-                    for (v, &vb) in verts[idx].iter_mut().zip(x_trial.iter()) {
-                        *v = vb + delta * (*v - vb);
-                    }
+                    axpy(-1.0, &x_trial, &mut verts[idx])?;
+                    xpby(&x_trial, delta, &mut verts[idx])?;
                     vals[idx] = eval_safe(obj, &verts[idx], &mut n_evals);
                 }
             }
@@ -298,15 +284,16 @@ fn minimize_along_dir<F: ScalarObjective + ?Sized>(
     line_tol: f64,
     work: &mut [f64],
     n_evals: &mut usize,
-) {
+) -> SoResult<()> {
     let dir_norm = l2_norm(dir);
     if dir_norm == 0.0 || !dir_norm.is_finite() {
-        return;
+        return Ok(());
     }
 
     let mut eval_line = |t: f64| -> f64 {
-        for ((w, &xi), &di) in work.iter_mut().zip(x.iter()).zip(dir.iter()) {
-            *w = xi + t * di;
+        work.copy_from_slice(x);
+        if axpy(t, dir, work).is_err() {
+            return f64::INFINITY;
         }
         eval_safe(obj, work, n_evals)
     };
@@ -367,22 +354,19 @@ fn minimize_along_dir<F: ScalarObjective + ?Sized>(
     };
 
     if lo >= hi {
-        return;
+        return Ok(());
     }
 
     if let Ok((t_min, f_min)) = brent_min(eval_line, lo, hi, line_tol, 150)
         && f_min < *f_cur
     {
-        for (xi, &di) in x.iter_mut().zip(dir.iter()) {
-            *xi += t_min * di;
-        }
+        axpy(t_min, dir, x)?;
         *f_cur = f_min;
     } else if fb < *f_cur {
-        for (xi, &di) in x.iter_mut().zip(dir.iter()) {
-            *xi += b * di;
-        }
+        axpy(b, dir, x)?;
         *f_cur = fb;
     }
+    Ok(())
 }
 
 /// Minimize a scalar objective without derivatives using Powell's conjugate direction-set
@@ -446,7 +430,7 @@ pub fn powell<F: ScalarObjective + ?Sized>(
                 config.line_tol,
                 &mut work,
                 &mut n_evals,
-            );
+            )?;
             let drop = f_before - f_cur;
             if drop > max_drop {
                 max_drop = drop;
@@ -483,9 +467,7 @@ pub fn powell<F: ScalarObjective + ?Sized>(
             if lhs < rhs {
                 let dn_norm = l2_norm(&d_new);
                 if dn_norm > 1e-15 {
-                    for v in &mut d_new {
-                        *v /= dn_norm;
-                    }
+                    scal(1.0 / dn_norm, &mut d_new);
                     minimize_along_dir(
                         obj,
                         &mut x,
@@ -494,7 +476,7 @@ pub fn powell<F: ScalarObjective + ?Sized>(
                         config.line_tol,
                         &mut work,
                         &mut n_evals,
-                    );
+                    )?;
                     if ibig < n - 1 {
                         let (left, right) = dirs.split_at_mut(n - 1);
                         left[ibig].copy_from_slice(&right[0]);

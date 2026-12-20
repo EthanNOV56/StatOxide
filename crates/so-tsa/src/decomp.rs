@@ -11,7 +11,7 @@ use so_linalg::{Mat, solve_banded_spd};
 use so_reg::OlsModel;
 use so_special::{NeumaierSum, rfft};
 
-use crate::utils::{mean_slice, median_slice, validate_series};
+use crate::utils::{mean_slice, median_slice, safe_norm_sq, validate_series};
 
 /// Classical seasonal decomposition mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -870,7 +870,7 @@ pub fn welch_psd(x: &[f64], nperseg: usize, noverlap: usize) -> SoResult<Spectra
     let window: Vec<f64> = (0..nperseg)
         .map(|j| 0.5 * (1.0 - (2.0 * PI * (j as f64) / nf).cos()))
         .collect();
-    let win_power: f64 = window.iter().map(|&w| w * w).sum();
+    let win_power = safe_norm_sq(&window)?;
     if win_power <= 1e-300 {
         return Err(SoError::NumericalInstability(
             "welch_psd window has zero power".to_owned(),

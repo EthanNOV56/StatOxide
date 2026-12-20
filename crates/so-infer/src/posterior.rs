@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use so_core::{ConfInt, SoError, SoResult, validate_finite_slice, validate_non_empty};
-use so_linalg::accurate_mean;
+use so_linalg::{accurate_mean, axpy, scal};
 use so_special::{NeumaierSum, autocovariance_fft, norm_ppf};
 
 use crate::evidence::EvidenceReport;
@@ -440,13 +440,9 @@ fn ess_core_matrix(split: &[f64], m: usize, n: usize) -> f64 {
 
     let mut mean_acov = vec![0.0_f64; n];
     for ac in &acovs {
-        for (dst, &v) in mean_acov.iter_mut().zip(ac.iter()) {
-            *dst += v * scale;
-        }
+        let _ = axpy(scale, ac, &mut mean_acov);
     }
-    for v in &mut mean_acov {
-        *v /= mf;
-    }
+    scal(1.0 / mf, &mut mean_acov);
 
     let rho_at = |lag: usize| -> f64 { 1.0 - (w - mean_acov[lag]) / var_plus };
 

@@ -23,8 +23,9 @@ use so_core::{
 };
 use so_dist::{ContinuousDist, Normal};
 use so_linalg::{
-    HdfeSpec, Mat, MatRef, col_ref_from_slice, col_to_vec, mat_mul, mat_mul_t, mat_vec_mul,
-    validate_finite_mat,
+    HdfeSpec, L2NormAccumulator, Mat, MatRef, Workspace, col_ref_from_slice, col_to_vec, dot,
+    gram_xtwx, inf_norm, mat_mul, mat_mul_t, mat_vec_mul, mat_vec_mul_into, pcg_op_workspace_bytes,
+    solve_spd_cg_op_unpreconditioned_into, validate_finite_mat,
 };
 use so_optim::{IpmConfig, brent_root, solve_lp};
 use so_reg::{DiscreteConfig, LogitModel};
@@ -328,7 +329,7 @@ impl CallawaySantAnnaFit {
             agg_atts.push(att_b);
 
             // Influence function combining cell IFs and cohort-share estimation error (CS2021 eq 3.10).
-            let mut var_acc = 0.0_f64;
+            let mut norm_acc = L2NormAccumulator::new();
             for i in 0..n {
                 let mut psi_i = 0.0_f64;
                 for (&ci, &w) in cell_idxs.iter().zip(weights.iter()) {
@@ -347,9 +348,9 @@ impl CallawaySantAnnaFit {
                     }
                 }
                 agg_inf[(i, b_idx)] = psi_i;
-                var_acc += psi_i * psi_i;
+                norm_acc.add(psi_i);
             }
-            let se_b = (var_acc / (nf * nf)).max(0.0).sqrt();
+            let se_b = norm_acc.finish() / nf;
             agg_ses.push(se_b);
         }
 
@@ -400,15 +401,15 @@ impl CallawaySantAnnaFit {
         } else {
             let w_o = 1.0 / (post_entry_idxs.len() as f64);
             let oa: f64 = post_entry_idxs.iter().map(|&idx| w_o * agg_atts[idx]).sum();
-            let mut var_o = 0.0_f64;
+            let mut norm_o = L2NormAccumulator::new();
             for i in 0..n {
                 let mut psi = 0.0_f64;
                 for &idx in &post_entry_idxs {
                     psi += w_o * agg_inf[(i, idx)];
                 }
-                var_o += psi * psi;
+                norm_o.add(psi);
             }
-            (oa, (var_o / (nf * nf)).max(0.0).sqrt())
+            (oa, norm_o.finish() / nf)
         };
         let overall_z = if overall_se > 0.0 {
             overall_att / overall_se
@@ -850,7 +851,7 @@ fn cs_cell_with_covariates(
         let mut xtx_c_inv = Mat::from_fn(p_dim, p_dim, |i, j| {
             (xtx_eq_inv[(i, j)] * nf) / (sc[i] * sc[j])
         });
-        symmetrize(&mut xtx_c_inv);
+        symmetrize(&mut xtx_c_inv)?;
         let m0_act = mat_vec_mul(x_act.as_ref(), &beta0)?;
         Ok((m0_act, xtx_c_inv))
     };
@@ -874,20 +875,8 @@ fn cs_cell_with_covariates(
             .map(|p| p.clamp(config.pscore_trim, 1.0 - config.pscore_trim))
             .collect();
         // Scaled Fisher information H_ps = (1 / N) sum_{S} p(1-p) X X'.
-        let mut h_ps = Mat::<f64>::zeros(p_dim, p_dim);
-        for (r, &pr) in p_hat.iter().enumerate() {
-            let wt = pr * (1.0 - pr) / nf;
-            for j in 0..p_dim {
-                let xrj = wt * x_act[(r, j)];
-                for i in j..p_dim {
-                    let prod = x_act[(r, i)] * xrj;
-                    h_ps[(i, j)] += prod;
-                    if i != j {
-                        h_ps[(j, i)] += prod;
-                    }
-                }
-            }
-        }
+        let w_ps: Vec<f64> = p_hat.iter().map(|&pr| pr * (1.0 - pr) / nf).collect();
+        let h_ps = gram_xtwx(x_act.as_ref(), &w_ps)?;
         let h_ps_inv = invert_symmetric(h_ps.as_ref())?;
         Ok((p_hat, h_ps_inv))
     };
@@ -905,21 +894,18 @@ fn cs_cell_with_covariates(
         DidEstMethod::OutcomeRegression => {
             let (m0_act, gram_c_inv) = fit_or()?;
             let mut att_num = 0.0_f64;
-            let mut m_x_tr = vec![0.0_f64; p_dim];
+            let mut w_tr = vec![0.0_f64; active_units.len()];
             for (r, &(u, _)) in active_units.iter().enumerate() {
                 if d_ind[u] > 0.5 {
                     let w1 = 1.0 / p_d;
                     att_num += w1 * (dy[u] - m0_act[r]);
-                    for (j, slot) in m_x_tr.iter_mut().enumerate() {
-                        *slot += w1 * x_act[(r, j)];
-                    }
+                    w_tr[r] = w1 / nf;
                 }
             }
             let att = att_num / nf;
-            for slot in &mut m_x_tr {
-                *slot /= nf;
-            }
+            let m_x_tr = mat_vec_mul(x_act.as_ref().transpose(), &w_tr)?;
             let alpha_or = mat_vec_mul(gram_c_inv.as_ref(), &m_x_tr)?;
+            let ax_vec = mat_vec_mul(x_act.as_ref(), &alpha_or)?;
 
             let mut psi = vec![0.0_f64; n];
             for (r, &(u, _)) in active_units.iter().enumerate() {
@@ -929,11 +915,7 @@ fn cs_cell_with_covariates(
                     val += (1.0 / p_d) * (resid - att);
                 }
                 if c_ind[u] > 0.5 {
-                    let mut ax = 0.0_f64;
-                    for (j, &aj) in alpha_or.iter().enumerate() {
-                        ax += aj * x_act[(r, j)];
-                    }
-                    val -= ax * resid;
+                    val -= ax_vec[r] * resid;
                 }
                 psi[u] = val;
             }
@@ -968,17 +950,16 @@ fn cs_cell_with_covariates(
             mean0 /= nf;
             let att = mean1 - mean0;
 
-            let mut m_ps = vec![0.0_f64; p_dim];
+            let mut w_mps = vec![0.0_f64; active_units.len()];
             for (r, &(u, _)) in active_units.iter().enumerate() {
                 if c_ind[u] > 0.5 {
                     let w0 = (p_hat[r] / (1.0 - p_hat[r])) / w0_norm;
-                    let factor = w0 * (dy[u] - mean0) / nf;
-                    for (j, slot) in m_ps.iter_mut().enumerate() {
-                        *slot += factor * x_act[(r, j)];
-                    }
+                    w_mps[r] = w0 * (dy[u] - mean0) / nf;
                 }
             }
+            let m_ps = mat_vec_mul(x_act.as_ref().transpose(), &w_mps)?;
             let gamma_ps = mat_vec_mul(h_ps_inv.as_ref(), &m_ps)?;
+            let gx_vec = mat_vec_mul(x_act.as_ref(), &gamma_ps)?;
 
             let mut psi = vec![0.0_f64; n];
             for (r, &(u, _)) in active_units.iter().enumerate() {
@@ -988,11 +969,7 @@ fn cs_cell_with_covariates(
                     let w0 = (p_hat[r] / (1.0 - p_hat[r])) / w0_norm;
                     -w0 * (dy[u] - mean0)
                 };
-                let mut gx = 0.0_f64;
-                for (j, &gj) in gamma_ps.iter().enumerate() {
-                    gx += gj * x_act[(r, j)];
-                }
-                let ps_corr = gx * (d_ind[u] - p_hat[r]);
+                let ps_corr = gx_vec[r] * (d_ind[u] - p_hat[r]);
                 psi[u] = main - ps_corr;
             }
             Ok((att, psi))
@@ -1016,40 +993,37 @@ fn cs_cell_with_covariates(
 
             let mut mean_r1 = 0.0_f64;
             let mut mean_r0 = 0.0_f64;
-            let mut m_or = vec![0.0_f64; p_dim];
+            let mut w_mor = vec![0.0_f64; active_units.len()];
             for (r, &(u, _)) in active_units.iter().enumerate() {
                 let res = dy[u] - m0_act[r];
                 if d_ind[u] > 0.5 {
                     let w1 = 1.0 / p_d;
                     mean_r1 += w1 * res;
-                    for (j, slot) in m_or.iter_mut().enumerate() {
-                        *slot += w1 * x_act[(r, j)] / nf;
-                    }
+                    w_mor[r] = w1 / nf;
                 } else {
                     let w0 = (p_hat[r] / (1.0 - p_hat[r])) / w0_norm;
                     mean_r0 += w0 * res;
-                    for (j, slot) in m_or.iter_mut().enumerate() {
-                        *slot -= w0 * x_act[(r, j)] / nf;
-                    }
+                    w_mor[r] = -w0 / nf;
                 }
             }
             mean_r1 /= nf;
             mean_r0 /= nf;
             let att = mean_r1 - mean_r0;
 
-            let mut m_ps = vec![0.0_f64; p_dim];
+            let mut w_mps = vec![0.0_f64; active_units.len()];
             for (r, &(u, _)) in active_units.iter().enumerate() {
                 if c_ind[u] > 0.5 {
                     let w0 = (p_hat[r] / (1.0 - p_hat[r])) / w0_norm;
                     let res = dy[u] - m0_act[r];
-                    let factor = w0 * (res - mean_r0) / nf;
-                    for (j, slot) in m_ps.iter_mut().enumerate() {
-                        *slot += factor * x_act[(r, j)];
-                    }
+                    w_mps[r] = w0 * (res - mean_r0) / nf;
                 }
             }
+            let m_or = mat_vec_mul(x_act.as_ref().transpose(), &w_mor)?;
+            let m_ps = mat_vec_mul(x_act.as_ref().transpose(), &w_mps)?;
             let alpha_or = mat_vec_mul(gram_c_inv.as_ref(), &m_or)?;
             let gamma_ps = mat_vec_mul(h_ps_inv.as_ref(), &m_ps)?;
+            let ax_vec = mat_vec_mul(x_act.as_ref(), &alpha_or)?;
+            let gx_vec = mat_vec_mul(x_act.as_ref(), &gamma_ps)?;
 
             let mut psi = vec![0.0_f64; n];
             for (r, &(u, _)) in active_units.iter().enumerate() {
@@ -1061,17 +1035,9 @@ fn cs_cell_with_covariates(
                     -w0 * (res - mean_r0)
                 };
                 if c_ind[u] > 0.5 {
-                    let mut ax = 0.0_f64;
-                    for (j, &aj) in alpha_or.iter().enumerate() {
-                        ax += aj * x_act[(r, j)];
-                    }
-                    val -= ax * res;
+                    val -= ax_vec[r] * res;
                 }
-                let mut gx = 0.0_f64;
-                for (j, &gj) in gamma_ps.iter().enumerate() {
-                    gx += gj * x_act[(r, j)];
-                }
-                val -= gx * (d_ind[u] - p_hat[r]);
+                val -= gx_vec[r] * (d_ind[u] - p_hat[r]);
                 psi[u] = val;
             }
             Ok((att, psi))
@@ -1096,30 +1062,29 @@ fn multiplier_bootstrap_crit(
     let p_lo = 0.5 * (sqrt5 + 1.0) / sqrt5;
 
     let streams = SoRng::seed(seed).split_streams(n_boot);
+    let inf_t = inf_func.transpose();
     let sup_ts: Vec<f64> = streams
         .into_par_iter()
-        .map(|mut rng| {
+        .map(|mut rng| -> SoResult<f64> {
             let mut v = Vec::with_capacity(n);
             for _ in 0..n {
                 v.push(if rng.next_f64() < p_lo { k_lo } else { k_hi });
             }
+            let mut scores = vec![0.0_f64; m];
+            mat_vec_mul_into(inf_t, &v, &mut scores)?;
             let mut max_t = 0.0_f64;
-            for (c, &se) in std_errors.iter().enumerate().take(m) {
+            for (&s, &se) in scores.iter().zip(std_errors.iter().take(m)) {
                 if se <= 1e-15 {
                     continue;
-                }
-                let mut s = 0.0_f64;
-                for (i, &vi) in v.iter().enumerate() {
-                    s += vi * inf_func[(i, c)];
                 }
                 let t_val = (s / nf).abs() / se;
                 if t_val > max_t {
                     max_t = t_val;
                 }
             }
-            max_t
+            Ok(max_t)
         })
-        .collect();
+        .collect::<SoResult<Vec<f64>>>()?;
 
     quantile_type7(&sup_ts, 1.0 - alpha)
 }
@@ -1351,7 +1316,7 @@ impl SunAbraham {
         let agg_beta = mat_vec_mul(w_mat.as_ref(), &fe_fit.coefficients)?;
         let wv = mat_mul(w_mat.as_ref(), fe_fit.vcov.as_ref())?;
         let mut agg_vcov = mat_mul_t(wv.as_ref(), w_mat.as_ref())?;
-        symmetrize(&mut agg_vcov);
+        symmetrize(&mut agg_vcov)?;
 
         let level = 1.0 - config.alpha;
         let z_crit = Normal::standard().ppf(1.0 - 0.5 * config.alpha);
@@ -1388,12 +1353,8 @@ impl SunAbraham {
             for &idx in &post_indices {
                 w_post[idx] = wt;
             }
-            let att: f64 = w_post
-                .iter()
-                .zip(agg_beta.iter())
-                .map(|(&w, &b)| w * b)
-                .sum();
-            let se = quad_form(&w_post, agg_vcov.as_ref()).max(0.0).sqrt();
+            let att = dot(&w_post, &agg_beta)?;
+            let se = quad_form(&w_post, agg_vcov.as_ref())?.max(0.0).sqrt();
             let p = normal_two_sided_p(if se > 0.0 { att / se } else { 0.0 });
             (att, se, p)
         };
@@ -1590,7 +1551,7 @@ impl BorusyakImputation {
             .collect();
 
         // Recover exact (alpha_i, lambda_t) and connected component IDs via O(|Omega_0|) BFS.
-        let (alpha_hat, lambda_hat, u_comp, t_comp) =
+        let (alpha_hat, lambda_hat, u_comp, t_comp, n_comp) =
             recover_bipartite_fe(&u0_compact, n_u0, &t0_compact, n_t0, &f0);
 
         // Identify treated cells where unit & time belong to the SAME connected component of Omega_0.
@@ -1669,22 +1630,96 @@ impl BorusyakImputation {
             })
             .collect();
 
+        // Pre-allocate strict-SPD gauge-pinned bipartite Laplacian CG workspace and scratch once
+        // outside `bjs_se_for_weights` (0 heap allocations across overall + dynamic SEs).
+        let dim = n_u0 + n_t0;
+        let d_bar = (2.0 * (n0 as f64)) / (dim as f64);
+        let mut comp_size = vec![0usize; n_comp];
+        for &c in &u_comp {
+            comp_size[c] += 1;
+        }
+        for &c in &t_comp {
+            comp_size[c] += 1;
+        }
+        let comp_inv_size: Vec<f64> = comp_size
+            .iter()
+            .map(|&s| if s > 0 { 1.0 / (s as f64) } else { 0.0 })
+            .collect();
+        let ws_bytes = pcg_op_workspace_bytes(dim)?;
+        let mut cg_ws = Workspace::with_capacity_bytes(ws_bytes).map_err(so_linalg::map_error)?;
+        let mut b_buf = vec![0.0_f64; dim];
+        let mut x_buf = vec![0.0_f64; dim];
+        let mut comp_proj = vec![0.0_f64; n_comp];
+
         // Helper computing BJS Theorem-3 conservative SE for arbitrary treated weights w1.
-        let bjs_se_for_weights = |w1: &[f64]| -> f64 {
-            let mut b_u = vec![0.0_f64; n_u0];
-            let mut b_t = vec![0.0_f64; n_t0];
+        // Solves the strict-SPD gauge-pinned normal system
+        //   (D_0^T D_0 + d_bar P_ker) (gamma, eta) = (I - P_ker) b
+        // across all K >= 1 connected components, yielding the exact minimum-norm solution
+        // (D_0^T D_0)^+ b without altering any nonzero Laplacian eigenvalue.
+        let mut bjs_se_for_weights = |w1: &[f64]| -> SoResult<f64> {
+            b_buf.fill(0.0);
             for (c, &wi) in identified.iter().zip(w1.iter()) {
-                b_u[c.u_compact] -= wi;
-                b_t[c.t_compact] -= wi;
+                b_buf[c.u_compact] -= wi;
+                b_buf[n_u0 + c.t_compact] -= wi;
             }
-            let (gamma_u, eta_t) = solve_bipartite_laplacian_cg(
-                &u0_compact,
-                &t0_compact,
-                &b_u,
-                &b_t,
-                config.hdfe_tol,
-                config.hdfe_max_iter,
-            );
+            // Project b <- (I - P_ker) b to eliminate O(eps) float-sum drift along ker(D_0).
+            comp_proj.fill(0.0);
+            for (u, &c) in u_comp.iter().enumerate() {
+                comp_proj[c] += b_buf[u];
+            }
+            for (t, &c) in t_comp.iter().enumerate() {
+                comp_proj[c] -= b_buf[n_u0 + t];
+            }
+            for (slot, &inv_sz) in comp_proj.iter_mut().zip(comp_inv_size.iter()) {
+                *slot *= inv_sz;
+            }
+            for (u, &c) in u_comp.iter().enumerate() {
+                b_buf[u] -= comp_proj[c];
+            }
+            for (t, &c) in t_comp.iter().enumerate() {
+                b_buf[n_u0 + t] += comp_proj[c];
+            }
+
+            x_buf.fill(0.0);
+            if inf_norm(&b_buf) > 0.0 {
+                solve_spd_cg_op_unpreconditioned_into(
+                    dim,
+                    |p, ap| {
+                        ap.fill(0.0);
+                        let (p_u, p_t) = p.split_at(n_u0);
+                        let (ap_u, ap_t) = ap.split_at_mut(n_u0);
+                        for (&u, &t) in u0_compact.iter().zip(t0_compact.iter()) {
+                            let s = p_u[u] + p_t[t];
+                            ap_u[u] += s;
+                            ap_t[t] += s;
+                        }
+                        comp_proj.fill(0.0);
+                        for (u, &c) in u_comp.iter().enumerate() {
+                            comp_proj[c] += p_u[u];
+                        }
+                        for (t, &c) in t_comp.iter().enumerate() {
+                            comp_proj[c] -= p_t[t];
+                        }
+                        for (slot, &inv_sz) in comp_proj.iter_mut().zip(comp_inv_size.iter()) {
+                            *slot *= d_bar * inv_sz;
+                        }
+                        for (u, &c) in u_comp.iter().enumerate() {
+                            ap_u[u] += comp_proj[c];
+                        }
+                        for (t, &c) in t_comp.iter().enumerate() {
+                            ap_t[t] -= comp_proj[c];
+                        }
+                        Ok(())
+                    },
+                    &b_buf,
+                    &mut x_buf,
+                    config.hdfe_tol,
+                    config.hdfe_max_iter,
+                    &mut cg_ws,
+                )?;
+            }
+
+            let (gamma_u, eta_t) = x_buf.split_at(n_u0);
             // Unit-clustered variance sum_i (sum_{t in Omega_1} w_{it} tilde_eps_{it} + sum_{t in Omega_0} v_{it} eps_{it})^2.
             let mut unit_score: BTreeMap<usize, f64> = BTreeMap::new();
             for ((c, &wi), &te) in identified.iter().zip(w1.iter()).zip(treated_eps.iter()) {
@@ -1694,12 +1729,15 @@ impl BorusyakImputation {
                 let v_r = gamma_u[u0_compact[r]] + eta_t[t0_compact[r]];
                 *unit_score.entry(u0_raw[r]).or_insert(0.0) += v_r * eps0[r];
             }
-            let var: f64 = unit_score.values().map(|&s| s * s).sum();
-            var.max(0.0).sqrt()
+            let mut norm_acc = L2NormAccumulator::new();
+            for &s in unit_score.values() {
+                norm_acc.add(s);
+            }
+            Ok(norm_acc.finish())
         };
 
         let w_all = vec![1.0 / (n1 as f64); n1];
-        let overall_se = bjs_se_for_weights(&w_all);
+        let overall_se = bjs_se_for_weights(&w_all)?;
         let overall_z = if overall_se > 0.0 {
             overall_att / overall_se
         } else {
@@ -1729,7 +1767,7 @@ impl BorusyakImputation {
             for &i in &idxs {
                 w_e[i] = wt;
             }
-            let se = bjs_se_for_weights(&w_e);
+            let se = bjs_se_for_weights(&w_e)?;
             let z = if se > 0.0 { est / se } else { 0.0 };
             let p_val = normal_two_sided_p(z);
             let ci = ConfInt::new(est - z_crit * se, est + z_crit * se, level)?;
@@ -1765,7 +1803,7 @@ fn recover_bipartite_fe(
     t_ids: &[usize],
     n_t: usize,
     f_vals: &[f64],
-) -> (Vec<f64>, Vec<f64>, Vec<usize>, Vec<usize>) {
+) -> (Vec<f64>, Vec<f64>, Vec<usize>, Vec<usize>, usize) {
     let mut adj_u: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_u];
     let mut adj_t: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_t];
     for ((&u, &t), &f) in u_ids.iter().zip(t_ids.iter()).zip(f_vals.iter()) {
@@ -1812,86 +1850,7 @@ fn recover_bipartite_fe(
         comp_id += 1;
     }
 
-    (alpha, lambda, u_comp, t_comp)
-}
-
-/// Matrix-free Conjugate Gradient solver for the bipartite normal system
-/// $D_0^\top D_0 (\gamma, \eta) = (b_u, b_t)$ yielding exact minimum-norm BJS untreated weights.
-fn solve_bipartite_laplacian_cg(
-    u_ids: &[usize],
-    t_ids: &[usize],
-    b_u: &[f64],
-    b_t: &[f64],
-    tol: f64,
-    max_iter: usize,
-) -> (Vec<f64>, Vec<f64>) {
-    let nu = b_u.len();
-    let nt = b_t.len();
-    let mut x_u = vec![0.0_f64; nu];
-    let mut x_t = vec![0.0_f64; nt];
-    let mut r_u = b_u.to_vec();
-    let mut r_t = b_t.to_vec();
-    let mut p_u = r_u.clone();
-    let mut p_t = r_t.clone();
-
-    let dot_pair = |au: &[f64], at: &[f64], bu: &[f64], bt: &[f64]| -> f64 {
-        let su: f64 = au.iter().zip(bu.iter()).map(|(&a, &b)| a * b).sum();
-        let st: f64 = at.iter().zip(bt.iter()).map(|(&a, &b)| a * b).sum();
-        su + st
-    };
-
-    let b_norm = dot_pair(b_u, b_t, b_u, b_t).sqrt();
-    if b_norm <= 1e-30 {
-        return (x_u, x_t);
-    }
-    let target = (tol * b_norm).max(1e-14);
-    let mut rs_old = dot_pair(&r_u, &r_t, &r_u, &r_t);
-    let mut ap_u = vec![0.0_f64; nu];
-    let mut ap_t = vec![0.0_f64; nt];
-
-    for _ in 0..max_iter.min(nu + nt + 50) {
-        if rs_old.sqrt() <= target {
-            break;
-        }
-        ap_u.fill(0.0);
-        ap_t.fill(0.0);
-        for (&u, &t) in u_ids.iter().zip(t_ids.iter()) {
-            let s = p_u[u] + p_t[t];
-            ap_u[u] += s;
-            ap_t[t] += s;
-        }
-        let p_ap = dot_pair(&p_u, &p_t, &ap_u, &ap_t);
-        if p_ap <= 1e-30 {
-            break;
-        }
-        let step = rs_old / p_ap;
-        for (xi, &pi) in x_u.iter_mut().zip(p_u.iter()) {
-            *xi += step * pi;
-        }
-        for (xi, &pi) in x_t.iter_mut().zip(p_t.iter()) {
-            *xi += step * pi;
-        }
-        for (ri, &api) in r_u.iter_mut().zip(ap_u.iter()) {
-            *ri -= step * api;
-        }
-        for (ri, &api) in r_t.iter_mut().zip(ap_t.iter()) {
-            *ri -= step * api;
-        }
-        let rs_new = dot_pair(&r_u, &r_t, &r_u, &r_t);
-        if rs_new.sqrt() <= target {
-            break;
-        }
-        let beta = rs_new / rs_old;
-        for (pi, &ri) in p_u.iter_mut().zip(r_u.iter()) {
-            *pi = ri + beta * *pi;
-        }
-        for (pi, &ri) in p_t.iter_mut().zip(r_t.iter()) {
-            *pi = ri + beta * *pi;
-        }
-        rs_old = rs_new;
-    }
-
-    (x_u, x_t)
+    (alpha, lambda, u_comp, t_comp, comp_id)
 }
 
 // ============================================================================
@@ -2187,14 +2146,12 @@ impl HonestDidSensitivity {
 
         let beta_pre = &beta_hat[..n_pre];
         let beta_post = &beta_hat[n_pre..];
-        let point_estimate: f64 = l_vec
-            .iter()
-            .zip(beta_post.iter())
-            .map(|(&l, &b)| l * b)
-            .sum();
+        let point_estimate = dot(l_vec, beta_post)?;
 
-        let v_post = Mat::from_fn(n_post, n_post, |i, j| vcov[(n_pre + i, n_pre + j)]);
-        let std_error = quad_form(l_vec, v_post.as_ref()).max(0.0).sqrt();
+        let v_post = vcov
+            .submatrix(n_pre, n_pre, n_post, n_post)
+            .map_err(so_linalg::map_error)?;
+        let std_error = quad_form(l_vec, v_post)?.max(0.0).sqrt();
 
         let (id_lo, id_hi, robust_ci) = honest_did_bounds_for_method(
             point_estimate,

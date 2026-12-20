@@ -19,7 +19,10 @@ use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, validate_positive};
 use so_dist::{ChiSquared, ContinuousDist};
-use so_linalg::{CholeskySolver, LuSolver, Mat, MatRef, mat_mul, mat_mul_t, validate_finite_mat};
+use so_linalg::{
+    CholeskySolver, LuSolver, Mat, MatRef, dot, inf_norm, mat_max_abs, mat_mul, mat_mul_t,
+    mat_scal_in_place, mat_vec_mul, quad_form, validate_finite_mat,
+};
 use so_optim::{
     Bounds, DiffObjective, LbfgsConfig, OptimConfig, ScalarObjective, brent_root, minimize_lbfgs_b,
 };
@@ -757,9 +760,9 @@ fn eval_ram(layout: &RamLayout, theta: &[f64]) -> SoResult<RamEval> {
     let b_mat = lu.inverse()?;
     let bs = mat_mul(b_mat.as_ref(), s.as_ref())?;
     let mut c_mat = mat_mul_t(bs.as_ref(), b_mat.as_ref())?;
-    symmetrize(&mut c_mat);
+    symmetrize(&mut c_mat)?;
     let mut sigma = Mat::from_fn(layout.p, layout.p, |i, j| c_mat[(i, j)]);
-    symmetrize(&mut sigma);
+    symmetrize(&mut sigma)?;
     Ok(RamEval {
         b_mat,
         c_mat,
@@ -808,46 +811,33 @@ impl SemObjective<'_> {
                 let log_det_sig = chol.log_det();
                 let sig_inv = chol.inverse()?;
                 // tr(S Sigma^{-1})
-                let mut tr_term = 0.0_f64;
-                for j in 0..p {
-                    for i in 0..p {
-                        tr_term += self.sample_cov[(i, j)] * sig_inv[(i, j)];
-                    }
-                }
+                let tr_term = so_linalg::frobenius_inner(self.sample_cov, sig_inv.as_ref())?;
                 let f = (log_det_sig + tr_term - self.sample_log_det - (p as f64)).max(0.0);
                 // G_Sigma = Sigma^{-1} (Sigma - S) Sigma^{-1} = Sigma^{-1} - Sigma^{-1} S Sigma^{-1}
-                let diff = mat_sub(sigma, self.sample_cov);
+                let diff = mat_sub(sigma, self.sample_cov)?;
                 let tmp = mat_mul(sig_inv.as_ref(), diff.as_ref())?;
                 let mut g_sig = mat_mul(tmp.as_ref(), sig_inv.as_ref())?;
-                symmetrize(&mut g_sig);
+                symmetrize(&mut g_sig)?;
                 Ok((f, g_sig))
             }
             SemEstimator::Gls => {
                 let s_inv = self.sample_cov_inv.as_ref().ok_or_else(|| {
                     SoError::SingularMatrix("GLS requires SPD sample covariance matrix".to_owned())
                 })?;
-                let diff = mat_sub(sigma, self.sample_cov);
+                let diff = mat_sub(sigma, self.sample_cov)?;
                 let s_inv_diff = mat_mul(s_inv.as_ref(), diff.as_ref())?;
-                let mut f = 0.0_f64;
-                for i in 0..p {
-                    for k in 0..p {
-                        f += s_inv_diff[(i, k)] * s_inv_diff[(k, i)];
-                    }
-                }
-                f *= 0.5;
+                let f = 0.5
+                    * so_linalg::frobenius_inner(
+                        s_inv_diff.as_ref(),
+                        s_inv_diff.as_ref().transpose(),
+                    )?;
                 let mut g_sig = mat_mul(s_inv_diff.as_ref(), s_inv.as_ref())?;
-                symmetrize(&mut g_sig);
+                symmetrize(&mut g_sig)?;
                 Ok((f.max(0.0), g_sig))
             }
             SemEstimator::Uls => {
-                let diff = mat_sub(sigma, self.sample_cov);
-                let mut ss = 0.0_f64;
-                for j in 0..p {
-                    for i in 0..p {
-                        let d = diff[(i, j)];
-                        ss += d * d;
-                    }
-                }
+                let diff = mat_sub(sigma, self.sample_cov)?;
+                let ss = so_linalg::frobenius_inner(diff.as_ref(), diff.as_ref())?;
                 Ok((0.5 * ss, diff))
             }
             SemEstimator::Dwls => {
@@ -894,7 +884,7 @@ impl SemObjective<'_> {
         // G_S = B^T G_C B
         let bt_gc = mat_mul(eval.b_mat.as_ref().transpose(), g_c.as_ref())?;
         let mut g_s = mat_mul(bt_gc.as_ref(), eval.b_mat.as_ref())?;
-        symmetrize(&mut g_s);
+        symmetrize(&mut g_s)?;
         // G_A = 2 * B^T G_C C
         let bt_gc_c = mat_mul(bt_gc.as_ref(), eval.c_mat.as_ref())?;
         let g_a = Mat::from_fn(m, m, |i, j| 2.0 * bt_gc_c[(i, j)]);
@@ -1037,14 +1027,10 @@ fn empirical_gamma_matrix(data: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
     }
 
     let z_centered = Mat::from_fn(n, p_star, |i, u| z_mat[(i, u)] - z_mean[u]);
-    let mut gamma = mat_mul(z_centered.as_ref().transpose(), z_centered.as_ref())?;
+    let mut gamma = so_linalg::gram_xtx(z_centered.as_ref())?;
     let inv_denom = 1.0 / ((n.saturating_sub(1).max(1)) as f64);
-    for j in 0..p_star {
-        for i in 0..p_star {
-            gamma[(i, j)] *= inv_denom;
-        }
-    }
-    symmetrize(&mut gamma);
+    mat_scal_in_place(inv_denom, gamma.as_mut())?;
+    symmetrize(&mut gamma)?;
     Ok(gamma)
 }
 
@@ -1105,7 +1091,6 @@ fn compute_modification_indices(
 ) -> SoResult<Vec<ModificationIndex>> {
     let p = layout.p;
     let m = layout.m;
-    let t = layout.n_free;
 
     // Information matrix I_{theta, theta} = Delta^T V Delta
     let v_delta = mat_mul(v_mat, delta)?;
@@ -1194,38 +1179,22 @@ fn compute_modification_indices(
     for (lhs, op, rhs, kind, row, col, g_eta) in candidates {
         let dm = dsigma_entry(p, eval.b_mat.as_ref(), eval.c_mat.as_ref(), kind, row, col);
         let d_eta = vech(dm.as_ref());
-        let p_star = d_eta.len();
 
-        // v_d_eta = V * d_eta
-        let mut v_d_eta = vec![0.0_f64; p_star];
-        for (r, slot) in v_d_eta.iter_mut().enumerate() {
-            let mut acc = 0.0_f64;
-            for (c, &dc) in d_eta.iter().enumerate() {
-                acc += v_mat[(r, c)] * dc;
-            }
-            *slot = acc;
-        }
-        let i_ee: f64 = d_eta.iter().zip(v_d_eta.iter()).map(|(&a, &b)| a * b).sum();
-
-        // i_te = Delta^T * v_d_eta
-        let mut i_te = vec![0.0_f64; t];
-        for (k, slot) in i_te.iter_mut().enumerate() {
-            let mut acc = 0.0_f64;
-            for (r, &vr) in v_d_eta.iter().enumerate() {
-                acc += delta[(r, k)] * vr;
-            }
-            *slot = acc;
-        }
+        // v_d_eta = V * d_eta, i_ee = d_eta^T V d_eta, i_te = Delta^T V d_eta
+        let v_d_eta = mat_vec_mul(v_mat, &d_eta)?;
+        let i_ee = dot(&d_eta, &v_d_eta)?;
+        let i_te = mat_vec_mul(delta.transpose(), &v_d_eta)?;
 
         // Schur complement i_cond = i_ee - i_te^T I_{tt}^{-1} i_te
-        let mut quad = 0.0_f64;
-        for (a, &ia) in i_te.iter().enumerate() {
-            let mut row_dot = 0.0_f64;
-            for (b, &ib) in i_te.iter().enumerate() {
-                row_dot += info_tt_inv[(a, b)] * ib;
+        let quad = match quad_form(&i_te, info_tt_inv.as_ref()) {
+            Ok(q) => q,
+            Err(SoError::NumericalInstability(_))
+                if inf_norm(&i_te) <= 1e80 && mat_max_abs(info_tt_inv.as_ref())? <= 1e80 =>
+            {
+                0.0
             }
-            quad += ia * row_dot;
-        }
+            Err(e) => return Err(e),
+        };
         let i_cond = i_ee - quad;
         if i_cond > 1e-8 && i_cond.is_finite() {
             let mi = (n_scale * g_eta * g_eta) / (4.0 * i_cond);
@@ -1355,7 +1324,7 @@ impl SemModel {
         let col_order = align_columns(spec, col_names)?;
         let p = col_order.len();
         let mut aligned_cov = Mat::from_fn(p, p, |i, j| sample_cov[(col_order[i], col_order[j])]);
-        symmetrize(&mut aligned_cov);
+        symmetrize(&mut aligned_cov)?;
         Self::fit_internal(spec, aligned_cov.as_ref(), n_obs, None, config)
     }
 
@@ -1377,7 +1346,7 @@ impl SemModel {
         let col_order = align_columns(spec, col_names)?;
         let p = col_order.len();
         let mut aligned_cov = Mat::from_fn(p, p, |i, j| sample_cov[(col_order[i], col_order[j])]);
-        symmetrize(&mut aligned_cov);
+        symmetrize(&mut aligned_cov)?;
         let layout = RamLayout::build(spec, config)?;
         if theta.len() != layout.n_free {
             return Err(SoError::DimensionMismatch {
@@ -1627,53 +1596,49 @@ impl SemModel {
         // Expected information: I_exp = (N - 1) * (Delta^T V Delta) (strict SPD check)
         let v_delta = mat_mul(v_mat.as_ref(), delta.as_ref())?;
         let mut bread_info = mat_mul(delta.as_ref().transpose(), v_delta.as_ref())?;
-        symmetrize(&mut bread_info);
+        symmetrize(&mut bread_info)?;
         let bread_inv =
             invert_symmetric_spd(bread_info.as_ref(), "SEM model is not locally identified")?;
 
         // Satorra-Bentler (1994) robust scaling & sandwich covariance when raw data is provided
-        let (sb_scaling_factor, sb_chi2, sb_p_value, sb_vcov_eq) =
-            if let Some(ref gamma) = gamma_opt {
-                // Sandwich Vcov = (1 / (N - 1)) * (Delta^T V Delta)^{-1} (Delta^T V Gamma V Delta) (Delta^T V Delta)^{-1}
-                let gamma_v_delta = mat_mul(gamma.as_ref(), v_delta.as_ref())?;
-                let meat = mat_mul(v_delta.as_ref().transpose(), gamma_v_delta.as_ref())?;
-                let tmp = mat_mul(bread_inv.as_ref(), meat.as_ref())?;
-                let mut sand = mat_mul(tmp.as_ref(), bread_inv.as_ref())?;
-                for j in 0..layout_eq.n_free {
-                    for i in 0..layout_eq.n_free {
-                        sand[(i, j)] /= n_m1;
-                    }
+        let (sb_scaling_factor, sb_chi2, sb_p_value, sb_vcov_eq) = if let Some(ref gamma) =
+            gamma_opt
+        {
+            // Sandwich Vcov = (1 / (N - 1)) * (Delta^T V Delta)^{-1} (Delta^T V Gamma V Delta) (Delta^T V Delta)^{-1}
+            let gamma_v_delta = mat_mul(gamma.as_ref(), v_delta.as_ref())?;
+            let meat = mat_mul(v_delta.as_ref().transpose(), gamma_v_delta.as_ref())?;
+            let tmp = mat_mul(bread_inv.as_ref(), meat.as_ref())?;
+            let mut sand = mat_mul(tmp.as_ref(), bread_inv.as_ref())?;
+            for j in 0..layout_eq.n_free {
+                for i in 0..layout_eq.n_free {
+                    sand[(i, j)] /= n_m1;
                 }
-                symmetrize(&mut sand);
+            }
+            symmetrize(&mut sand)?;
 
-                if df > 0 {
-                    // U = V - V Delta (Delta^T V Delta)^{-1} Delta^T V
-                    let vd_binv = mat_mul(v_delta.as_ref(), bread_inv.as_ref())?;
-                    let proj = mat_mul_t(vd_binv.as_ref(), v_delta.as_ref())?;
-                    let u_mat = mat_sub(v_mat.as_ref(), proj.as_ref());
-                    // tr(U Gamma)
-                    let mut tr_ug = 0.0_f64;
-                    for j in 0..p_star {
-                        for i in 0..p_star {
-                            tr_ug += u_mat[(i, j)] * gamma[(j, i)];
-                        }
-                    }
-                    let chi2_eq = (n_m1 * discrepancy_eq).max(0.0);
-                    let c_sb_eq = (tr_ug / (df as f64)).max(1e-8);
-                    let t_sb = chi2_eq / c_sb_eq;
-                    let c_sb = if config.estimator == SemEstimator::Uls {
-                        (c_sb_eq * cov_scale) * cov_scale
-                    } else {
-                        c_sb_eq
-                    };
-                    let p_sb = ChiSquared::new(df as f64)?.sf(t_sb);
-                    (Some(c_sb), Some(t_sb), Some(p_sb), Some(sand))
+            if df > 0 {
+                // U = V - V Delta (Delta^T V Delta)^{-1} Delta^T V
+                let vd_binv = mat_mul(v_delta.as_ref(), bread_inv.as_ref())?;
+                let proj = mat_mul_t(vd_binv.as_ref(), v_delta.as_ref())?;
+                let u_mat = mat_sub(v_mat.as_ref(), proj.as_ref())?;
+                // tr(U Gamma)
+                let tr_ug = so_linalg::frobenius_inner(u_mat.as_ref(), gamma.as_ref().transpose())?;
+                let chi2_eq = (n_m1 * discrepancy_eq).max(0.0);
+                let c_sb_eq = (tr_ug / (df as f64)).max(1e-8);
+                let t_sb = chi2_eq / c_sb_eq;
+                let c_sb = if config.estimator == SemEstimator::Uls {
+                    (c_sb_eq * cov_scale) * cov_scale
                 } else {
-                    (None, None, None, Some(sand))
-                }
+                    c_sb_eq
+                };
+                let p_sb = ChiSquared::new(df as f64)?.sf(t_sb);
+                (Some(c_sb), Some(t_sb), Some(p_sb), Some(sand))
             } else {
-                (None, None, None, None)
-            };
+                (None, None, None, Some(sand))
+            }
+        } else {
+            (None, None, None, None)
+        };
 
         // Select parameter covariance in equilibrated coordinates according to config.se_kind
         let mut param_vcov_eq = match config.se_kind {
@@ -1684,7 +1649,7 @@ impl SemModel {
                         cov[(i, j)] /= n_m1;
                     }
                 }
-                symmetrize(&mut cov);
+                symmetrize(&mut cov)?;
                 cov
             }
             SemSeKind::Observed => {
@@ -1712,12 +1677,12 @@ impl SemModel {
                         )));
                     }
                 }
-                symmetrize(&mut hess);
+                symmetrize(&mut hess)?;
                 // I_obs = (N - 1) / 2 * H_F
-                let mut info_obs = Mat::from_fn(t, t, |i, j| 0.5 * n_m1 * hess[(i, j)]);
-                symmetrize(&mut info_obs);
+                mat_scal_in_place(0.5 * n_m1, hess.as_mut())?;
+                symmetrize(&mut hess)?;
                 invert_symmetric_spd(
-                    info_obs.as_ref(),
+                    hess.as_ref(),
                     "SEM model is not locally identified (observed Hessian)",
                 )?
             }
@@ -1730,11 +1695,9 @@ impl SemModel {
         if config.estimator == SemEstimator::Uls
             && matches!(config.se_kind, SemSeKind::Expected | SemSeKind::Observed)
         {
-            for j in 0..layout_eq.n_free {
-                for i in 0..layout_eq.n_free {
-                    param_vcov_eq[(i, j)] = (param_vcov_eq[(i, j)] / cov_scale) / cov_scale;
-                }
-            }
+            let inv_cov = 1.0 / cov_scale;
+            mat_scal_in_place(inv_cov, param_vcov_eq.as_mut())?;
+            mat_scal_in_place(inv_cov, param_vcov_eq.as_mut())?;
         }
 
         // Baseline (independence) model Sigma_0_eq = diag(S_eq)
@@ -1795,12 +1758,7 @@ impl SemModel {
         // Gaussian log-likelihood & information criteria (with exact -N * sum_i ln(var_scales[i]) shift)
         let log_likelihood = if let Ok(chol_sig) = CholeskySolver::factor(eval_eq.sigma.as_ref()) {
             let sig_inv = chol_sig.inverse()?;
-            let mut tr_term = 0.0_f64;
-            for j in 0..p {
-                for i in 0..p {
-                    tr_term += sample_cov_eq[(i, j)] * sig_inv[(i, j)];
-                }
-            }
+            let tr_term = so_linalg::frobenius_inner(sample_cov_eq.as_ref(), sig_inv.as_ref())?;
             let nf = n_obs as f64;
             let ll_eq = -0.5
                 * nf
@@ -1821,19 +1779,19 @@ impl SemModel {
         let mut param_vcov = Mat::from_fn(layout.n_free, layout.n_free, |i, j| {
             param_vcov_eq[(i, j)] * free_scales[i] * free_scales[j]
         });
-        symmetrize(&mut param_vcov);
+        symmetrize(&mut param_vcov)?;
 
         let mut implied_cov = Mat::from_fn(p, p, |i, j| {
             eval_eq.sigma[(i, j)] * var_scales[i] * var_scales[j]
         });
-        symmetrize(&mut implied_cov);
+        symmetrize(&mut implied_cov)?;
         let ram_a = Mat::from_fn(layout.m, layout.m, |r, c| {
             ram_a_eq[(r, c)] * (var_scales[r] / var_scales[c])
         });
         let mut ram_s = Mat::from_fn(layout.m, layout.m, |r, c| {
             ram_s_eq[(r, c)] * (var_scales[r] * var_scales[c])
         });
-        symmetrize(&mut ram_s);
+        symmetrize(&mut ram_s)?;
 
         // Build parameter estimate table with scale-invariant standardized std_all
         let model_sd_eq: Vec<f64> = (0..layout.m)
@@ -1890,10 +1848,10 @@ impl SemModel {
                     (g_a, g_s)
                 } else {
                     let sig_inv = chol_sig.inverse()?;
-                    let diff = mat_sub(eval_eq.sigma.as_ref(), sample_cov_eq.as_ref());
+                    let diff = mat_sub(eval_eq.sigma.as_ref(), sample_cov_eq.as_ref())?;
                     let tmp = mat_mul(sig_inv.as_ref(), diff.as_ref())?;
                     let mut g_sig_ml = mat_mul(tmp.as_ref(), sig_inv.as_ref())?;
-                    symmetrize(&mut g_sig_ml);
+                    symmetrize(&mut g_sig_ml)?;
                     obj.eval_grad_mats(&eval_eq, g_sig_ml.as_ref())?
                 };
                 compute_modification_indices(

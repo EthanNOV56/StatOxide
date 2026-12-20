@@ -1,13 +1,476 @@
 //! Statistical solver interfaces with explicit StatOxide diagnostics.
 use crate::{auto_factor_par, map_error};
-use linearspan::{Col, ColRef, Mat, MatMut, MatRef, Par};
-use so_core::SoResult;
+pub use linearspan::CholeskyJitterPolicy;
+use linearspan::{Col, ColMut, ColRef, Mat, MatMut, MatRef, Par, Workspace};
+use so_core::{SoError, SoResult};
+
+/// Diagonally equilibrated strict SPD Cholesky factorization $A = D^{-1} C D^{-1}$ with
+/// $C = L_C L_C^\top$ and exact conditioning gate $\lambda_{\min}(C) > k \cdot 10^{-12} \lambda_{\max}(C)$.
+pub struct EquilibratedCholesky(linearspan::dense::EquilibratedCholesky);
+
+impl EquilibratedCholesky {
+    /// Factor a symmetric matrix strictly without diagonal jitter; fails with
+    /// [`SoError::SingularMatrix`] if non-PD or numerically rank-deficient.
+    pub fn factor_strict(a: MatRef<'_, f64>, context: &str) -> SoResult<Self> {
+        let n = a.nrows();
+        if n == 0 || a.ncols() != n {
+            return Err(SoError::DimensionMismatch {
+                context: format!("{context} covariance"),
+                expected: n,
+                actual: a.ncols(),
+            });
+        }
+        let mut d = Vec::with_capacity(n);
+        for i in 0..n {
+            let diag = a[(i, i)];
+            if !diag.is_finite() || diag <= 0.0 {
+                return Err(SoError::SingularMatrix(format!(
+                    "{context}: non-positive diagonal variance at index {i}"
+                )));
+            }
+            d.push(crate::nearest_pow2_scale(diag.sqrt()).recip());
+        }
+        let c = Mat::from_fn(n, n, |i, j| d[i] * a[(i, j)].midpoint(a[(j, i)]) * d[j]);
+        let eig = SymEigSolver::factor(c.as_ref())?;
+        let vals = eig.eigenvalues();
+        let lmin = vals[0];
+        let lmax = vals[n - 1];
+        if !lmin.is_finite()
+            || !lmax.is_finite()
+            || lmax <= 0.0
+            || lmin <= (n as f64) * 1e-12 * lmax
+        {
+            return Err(SoError::SingularMatrix(format!(
+                "{context}: covariance matrix is singular or ill-conditioned (lmin={lmin:.3e}, lmax={lmax:.3e})"
+            )));
+        }
+        // Keep the statistical conditioning test on the original dyadic grid.
+        // LinearSpan chooses its own exponents for the solve.
+        drop(c);
+        let mut sym = a.to_owned_mat();
+        crate::symmetrize(&mut sym)?;
+        linearspan::dense::EquilibratedCholesky::factor_with_par_and_policy(
+            sym.as_ref(),
+            auto_factor_par(n, n),
+            linearspan::dense::CholeskyJitterPolicy::Strict,
+        )
+        .map(Self)
+        .map_err(map_error)
+    }
+
+    /// Factor a symmetric matrix with diagonal equilibration and an explicit jitter policy.
+    pub fn factor_with_policy(a: MatRef<'_, f64>, policy: CholeskyJitterPolicy) -> SoResult<Self> {
+        crate::validate_finite_mat("a", a)?;
+        linearspan::dense::EquilibratedCholesky::factor_with_par_and_policy(
+            a,
+            auto_factor_par(a.nrows(), a.ncols()),
+            policy,
+        )
+        .map(Self)
+        .map_err(map_error)
+    }
+
+    /// Inverse in original units.
+    pub fn inverse(&self) -> SoResult<Mat<f64>> {
+        self.0.inverse().map_err(map_error)
+    }
+    /// Log determinant in original units.
+    #[must_use]
+    pub fn log_det(&self) -> f64 {
+        self.0.log_det()
+    }
+    /// Recover L in A = L Lᵀ.
+    pub fn lower_factor(&self) -> SoResult<Mat<f64>> {
+        self.0.lower_factor().map_err(map_error)
+    }
+    /// Solve A x = b for a single RHS column.
+    pub fn solve(&self, b: ColRef<'_, f64>) -> SoResult<Col<f64>> {
+        self.0.solve(b).map_err(map_error)
+    }
+    /// Solve A X = B.
+    pub fn solve_mat(&self, b: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+        self.0.solve_mat(b).map_err(map_error)
+    }
+    /// Solve L X = B without materializing L.
+    pub fn solve_lower_mat(&self, b: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+        self.0.solve_lower_mat(b).map_err(map_error)
+    }
+    /// Solve Lᵀ X = B without materializing L.
+    pub fn solve_upper_t_mat(&self, b: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+        self.0.solve_upper_t_mat(b).map_err(map_error)
+    }
+    /// Solve L x = b in place without materializing L. Leaves `b` unchanged on error.
+    pub fn solve_lower_in_place(&self, b: &mut [f64]) -> SoResult<()> {
+        const STACK_LEN: usize = 64;
+        let n = b.len();
+        if n <= STACK_LEN {
+            let mut rhs = [0.0_f64; STACK_LEN];
+            rhs[..n].copy_from_slice(b);
+            self.0
+                .solve_lower_into(ColRef::from_slice(&rhs[..n]), ColMut::from_slice_mut(b))
+                .map_err(map_error)
+        } else {
+            let sol = self
+                .0
+                .solve_lower(ColRef::from_slice(b))
+                .map_err(map_error)?;
+            b.copy_from_slice(sol.as_slice());
+            Ok(())
+        }
+    }
+    /// Solve Lᵀ x = b in place without materializing L. Leaves `b` unchanged on error.
+    pub fn solve_upper_t_in_place(&self, b: &mut [f64]) -> SoResult<()> {
+        const STACK_LEN: usize = 64;
+        let n = b.len();
+        if n <= STACK_LEN {
+            let mut rhs = [0.0_f64; STACK_LEN];
+            rhs[..n].copy_from_slice(b);
+            self.0
+                .solve_upper_t_into(ColRef::from_slice(&rhs[..n]), ColMut::from_slice_mut(b))
+                .map_err(map_error)
+        } else {
+            let sol = self
+                .0
+                .solve_upper_t(ColRef::from_slice(b))
+                .map_err(map_error)?;
+            b.copy_from_slice(sol.as_slice());
+            Ok(())
+        }
+    }
+    /// Solve A x = b with compensated iterative refinement using `original_a` and `ws`.
+    pub fn solve_refined_into(
+        &self,
+        original_a: MatRef<'_, f64>,
+        b: ColRef<'_, f64>,
+        out: ColMut<'_, f64>,
+        ws: &mut Workspace,
+    ) -> SoResult<()> {
+        self.0
+            .solve_refined_into(original_a, b, out, ws)
+            .map_err(map_error)
+    }
+}
+
+/// Select columns of the unpivoted Householder Q, retaining column order
+/// and completing dependent directions. An absolute pivot floor is optional
+/// for callers that require independent constraints.
+pub fn ordered_q_columns(
+    a: MatRef<'_, f64>,
+    columns: std::ops::Range<usize>,
+    min_pivot: Option<f64>,
+) -> SoResult<Mat<f64>> {
+    if columns.start > columns.end
+        || columns.end > a.nrows()
+        || min_pivot.is_some_and(|x| x < 0. || !x.is_finite())
+    {
+        return Err(SoError::InvalidInput(
+            "invalid Q column range or pivot floor".into(),
+        ));
+    }
+    let qr = linearspan::UnpivotedQr::factor_with_par(a, auto_factor_par(a.nrows(), a.ncols()))
+        .map_err(map_error)?;
+    if let Some(floor) = min_pivot
+        && let Some((j, _)) = qr
+            .r_diag_abs()
+            .iter()
+            .enumerate()
+            .find(|&(_, &diag)| diag <= floor)
+    {
+        return Err(SoError::SingularMatrix(format!(
+            "dependent constraint at column {j}"
+        )));
+    }
+    qr.q_cols(columns).map_err(map_error)
+}
+
+/// Strictly invert a symmetric positive-definite matrix using diagonal equilibration,
+/// Cholesky factorization, and an explicit eigenvalue condition guard (zero LU/SVD fallback).
+pub fn invert_symmetric_spd(a: MatRef<'_, f64>, context: &str) -> SoResult<Mat<f64>> {
+    if a.nrows() != a.ncols() || a.nrows() == 0 {
+        return Err(SoError::InvalidInput(format!(
+            "{context}: requires a non-empty square matrix"
+        )));
+    }
+    crate::validate_finite_mat(context, a)?;
+    let d = a.nrows();
+    let sym = Mat::from_fn(d, d, |i, j| a[(i, j)].midpoint(a[(j, i)]));
+    let mut diag_inv_sqrt = Vec::with_capacity(d);
+    for j in 0..d {
+        let dj = sym[(j, j)];
+        if !dj.is_finite() || dj <= 0.0 {
+            return Err(SoError::SingularMatrix(format!(
+                "{context}: matrix is not positive definite (diagonal[{j}] = {dj:.3e})"
+            )));
+        }
+        diag_inv_sqrt.push(1.0 / dj.sqrt());
+    }
+    let corr = Mat::from_fn(d, d, |i, j| {
+        if i == j {
+            1.0
+        } else {
+            sym[(i, j)] * diag_inv_sqrt[i] * diag_inv_sqrt[j]
+        }
+    });
+    if crate::validate_finite_mat("corr", corr.as_ref()).is_err() {
+        return Err(SoError::SingularMatrix(format!(
+            "{context}: diagonal equilibration overflowed finite precision"
+        )));
+    }
+    let chol = CholeskySolver::factor(corr.as_ref()).map_err(|_| {
+        SoError::SingularMatrix(format!("{context}: matrix is rank-deficient or indefinite"))
+    })?;
+    let eig = SymEigSolver::factor(corr.as_ref())?;
+    let evs = eig.eigenvalues();
+    let lmin = evs[0];
+    let lmax = evs[d - 1];
+    if !lmin.is_finite() || !lmax.is_finite() || lmax <= 0.0 || lmin <= (d as f64) * 1e-12 * lmax {
+        return Err(SoError::SingularMatrix(format!(
+            "{context}: matrix is rank-deficient (min/max equilibrated eig = {lmin:.3e} / {lmax:.3e})"
+        )));
+    }
+    let corr_inv = chol.inverse()?;
+    let mut inv = Mat::from_fn(d, d, |i, j| {
+        (diag_inv_sqrt[i] * corr_inv[(i, j)]) * diag_inv_sqrt[j]
+    });
+    if crate::validate_finite_mat("inv", inv.as_ref()).is_err() {
+        return Err(SoError::NumericalInstability(format!(
+            "{context}: inverted covariance overflowed finite precision"
+        )));
+    }
+    crate::symmetrize(&mut inv)?;
+    Ok(inv)
+}
+
+/// Invert a symmetric matrix, using LU for indefinite matrices and a
+/// relative-cutoff SVD pseudoinverse (1e-10) for singular ones.
+pub fn symmetric_inverse_or_pinv(a: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+    match CholeskySolver::factor(a) {
+        Ok(chol) => return chol.inverse(),
+        Err(SoError::SingularMatrix(_)) => {}
+        Err(e) => return Err(e),
+    }
+    let mut inv = match LuSolver::factor(a) {
+        Ok(lu) => lu.inverse()?,
+        Err(SoError::SingularMatrix(_)) => SvdSolver::factor_thin(a)?.pinv(Some(1e-10))?,
+        Err(e) => return Err(e),
+    };
+    crate::symmetrize(&mut inv)?;
+    Ok(inv)
+}
+
+/// General real matrix spectrum, including complex conjugate pairs.
+pub fn real_eigenvalues(a: MatRef<'_, f64>) -> SoResult<Vec<linearspan::core::Complex64>> {
+    linearspan::dense::real_eigenvalues(a).map_err(map_error)
+}
+
+/// Generalized symmetric-definite eigensolver for $A v = \lambda B v$ with $B$ positive definite.
+#[derive(Debug, Clone)]
+pub struct GenSymEig(linearspan::GenSymEig);
+
+impl GenSymEig {
+    /// Factor $A v = \lambda B v$ with automatic parallelism dispatch.
+    pub fn factor(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> SoResult<Self> {
+        Self::factor_with_par(a, b, auto_factor_par(a.nrows(), a.ncols()))
+    }
+
+    /// Factor $A v = \lambda B v$ using an explicit parallelism policy `par`.
+    pub fn factor_with_par(a: MatRef<'_, f64>, b: MatRef<'_, f64>, par: Par) -> SoResult<Self> {
+        linearspan::GenSymEig::factor_with_par(a, b, par)
+            .map(Self)
+            .map_err(map_error)
+    }
+
+    /// Matrix dimension $n$.
+    #[must_use]
+    pub fn dim(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Generalized eigenvalues in ascending order ($\lambda_0 \le \dots \le \lambda_{n-1}$).
+    #[must_use]
+    pub fn eigenvalues(&self) -> &[f64] {
+        self.0.eigenvalues()
+    }
+
+    /// $B$-orthonormal generalized eigenvector matrix $V$ ($V^\top B V = I$).
+    #[must_use]
+    pub fn eigenvectors(&self) -> MatRef<'_, f64> {
+        self.0.eigenvectors()
+    }
+}
+
+/// Eigenvalues in ascending order for A x = λ B x with B positive definite.
+pub fn generalized_eigenvalues(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> SoResult<Vec<f64>> {
+    GenSymEig::factor(a, b).map(|eig| eig.eigenvalues().to_vec())
+}
+
+/// Solve an $n \times n$ symmetric positive-definite Toeplitz system $T x = b$ into `out` using `ws`.
+pub fn solve_symmetric_toeplitz_into(
+    first_col: &[f64],
+    rhs: &[f64],
+    out: &mut [f64],
+    ws: &mut Workspace,
+) -> SoResult<()> {
+    linearspan::solve_symmetric_toeplitz_into(first_col, rhs, out, ws).map_err(map_error)
+}
+
+/// Number of entries `n * (n + 1) / 2` in a packed lower-triangular buffer of dimension `n`.
+pub fn packed_lower_len(n: usize) -> SoResult<usize> {
+    linearspan::packed_lower_len(n).map_err(map_error)
+}
+
+/// In-place Cholesky factorization $A = L L^\top$ of a row-major packed lower-triangular matrix.
+pub fn cholesky_packed_lower_in_place(n: usize, packed_lower: &mut [f64]) -> SoResult<()> {
+    linearspan::cholesky_packed_lower_in_place(n, packed_lower).map_err(map_error)
+}
+
+/// Forward substitution $L x = b$ in place for a row-major packed lower-triangular factor `packed_lower`.
+pub fn trsv_packed_lower_in_place(n: usize, packed_lower: &[f64], rhs: &mut [f64]) -> SoResult<()> {
+    linearspan::trsv_packed_lower_in_place(n, packed_lower, rhs).map_err(map_error)
+}
+
+/// Back substitution $L^\top x = b$ in place for a row-major packed lower-triangular factor `packed_lower`.
+pub fn trsv_packed_lower_t_in_place(
+    n: usize,
+    packed_lower: &[f64],
+    rhs: &mut [f64],
+) -> SoResult<()> {
+    linearspan::trsv_packed_lower_t_in_place(n, packed_lower, rhs).map_err(map_error)
+}
+
+/// Rotate a single row `row` into an upper-triangular factor `r` in place via Givens rotations.
+pub fn givens_qr_update_row_in_place(
+    r: MatMut<'_, f64>,
+    row: &[f64],
+    scratch: &mut [f64],
+) -> SoResult<()> {
+    linearspan::givens_qr_update_row_in_place(r, row, scratch).map_err(map_error)
+}
+
+/// Merge an upper-triangular factor `src` into `dst` in place via band-aware Givens rotations.
+pub fn givens_qr_merge_in_place(
+    dst: MatMut<'_, f64>,
+    src: MatRef<'_, f64>,
+    scratch: &mut [f64],
+) -> SoResult<()> {
+    linearspan::givens_qr_merge_in_place(dst, src, scratch).map_err(map_error)
+}
+
+/// Scale column `col` of an upper-triangular matrix `r` in place by $2^{\text{exp\_delta}}$.
+pub fn scale_upper_col_pow2_in_place(
+    r: MatMut<'_, f64>,
+    col: usize,
+    exp_delta: i32,
+) -> SoResult<()> {
+    linearspan::scale_upper_col_pow2_in_place(r, col, exp_delta).map_err(map_error)
+}
+
+/// Row- and column-equilibrated LU with solutions in the original units.
+pub struct EquilibratedLu(linearspan::dense::EquilibratedLu);
+impl EquilibratedLu {
+    /// Factor a nonsingular square matrix.
+    pub fn factor(a: MatRef<'_, f64>) -> SoResult<Self> {
+        linearspan::dense::EquilibratedLu::factor_with_par(a, auto_factor_par(a.nrows(), a.ncols()))
+            .map(Self)
+            .map_err(map_error)
+    }
+    /// Logarithm of the absolute determinant.
+    pub fn log_abs_det(&self) -> f64 {
+        self.0.log_abs_det().1
+    }
+    /// Solve all columns of the right hand side.
+    pub fn solve_mat(&self, b: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+        self.0.solve_mat(b).map_err(map_error)
+    }
+    /// Compute the inverse in original units.
+    pub fn inverse(&self) -> SoResult<Mat<f64>> {
+        self.0.inverse().map_err(map_error)
+    }
+}
+
+/// Retry singular covariance factors with 1e-12 through 1e-6 of the
+/// maximum absolute diagonal, subject to a caller-selected scale floor.
+pub fn cholesky_with_jitter(a: MatRef<'_, f64>, scale_floor: f64) -> SoResult<CholeskySolver> {
+    if !scale_floor.is_finite() || scale_floor < 0.0 {
+        return Err(SoError::InvalidInput("invalid jitter scale floor".into()));
+    }
+    match CholeskySolver::factor(a) {
+        Err(SoError::SingularMatrix(_)) => {}
+        result => return result,
+    }
+    let n = a.nrows();
+    let scale = (0..n).map(|i| a[(i, i)].abs()).fold(scale_floor, f64::max);
+    if scale > 0.0 {
+        let mut shifted = a.to_owned_mat();
+        crate::symmetrize(&mut shifted)?;
+        for rel in [1e-12, 1e-10, 1e-8, 1e-6] {
+            for i in 0..n {
+                shifted[(i, i)] = a[(i, i)] + scale * rel;
+            }
+            match CholeskySolver::factor(shifted.as_ref()) {
+                Err(SoError::SingularMatrix(_)) => {}
+                result => return result,
+            }
+        }
+    }
+    Err(SoError::SingularMatrix(
+        "matrix is not positive definite after diagonal stabilization".into(),
+    ))
+}
+
+/// Result tuple of [`factor_equilibrated_qr_mat`]: `(qr, scales, is_zero, a_eq)`.
+pub type EquilibratedQrMat = (ColPivQrSolver, Vec<f64>, Vec<bool>, Mat<f64>);
+
+/// Column-equilibrated QR factorization returning `(qr, scales, is_zero, a_eq)` where
+/// `a_eq[(i, j)] = a[(i, j)] / scales[j]` using exact powers of two.
+pub fn factor_equilibrated_qr_mat(
+    a: MatRef<'_, f64>,
+    rel_tol_rows: usize,
+) -> SoResult<EquilibratedQrMat> {
+    crate::validate_finite_mat("QR design", a)?;
+    let m = a.nrows();
+    let p = a.ncols();
+    let mut scales = vec![1.0_f64; p];
+    let mut is_zero = vec![false; p];
+    for j in 0..p {
+        let mut max_abs = 0.0_f64;
+        for i in 0..m {
+            max_abs = max_abs.max(a[(i, j)].abs());
+        }
+        if max_abs == 0.0 {
+            is_zero[j] = true;
+        } else {
+            scales[j] = crate::exact_pow2_scale(max_abs);
+        }
+    }
+    let a_eq = Mat::from_fn(m, p, |i, j| {
+        if is_zero[j] {
+            0.0
+        } else {
+            a[(i, j)] / scales[j]
+        }
+    });
+    let rel_tol = (rel_tol_rows.max(p) as f64) * f64::EPSILON;
+    let qr = ColPivQrSolver::factor(a_eq.as_ref(), Some(rel_tol))?;
+    Ok((qr, scales, is_zero, a_eq))
+}
 
 /// LinearSpan [`linearspan::ColPivQr`] factorization with StatOxide error handling.
 #[derive(Debug, Clone)]
 pub struct ColPivQrSolver(linearspan::ColPivQr);
 
 impl ColPivQrSolver {
+    /// Column-equilibrated QR. Solutions and inverse Gram matrices use original units.
+    pub fn factor_equilibrated(a: MatRef<'_, f64>) -> SoResult<Self> {
+        let tol = a.nrows().max(a.ncols()) as f64 * f64::EPSILON;
+        linearspan::ColPivQr::factor_equilibrated_with_tol_and_par(
+            a,
+            tol,
+            auto_factor_par(a.nrows(), a.ncols()),
+        )
+        .map(Self)
+        .map_err(map_error)
+    }
     /// Compute the rank-revealing QR factorization of `a` with automatic FLOP- and
     /// outer-Rayon-aware parallelism dispatch.
     ///
@@ -285,6 +748,10 @@ impl SvdSolver {
 pub struct CholeskySolver(linearspan::Cholesky);
 
 impl CholeskySolver {
+    /// Solve Lᵀ X = B for the factor A = L Lᵀ.
+    pub fn solve_upper_t_mat(&self, b: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+        self.0.solve_upper_t_mat(b).map_err(map_error)
+    }
     /// Factor a symmetric positive definite matrix $A = L L^\top$ using its lower triangle
     /// with automatic FLOP- and outer-Rayon-aware parallelism dispatch.
     ///
@@ -371,6 +838,30 @@ impl CholeskySolver {
     pub fn lower_factor(&self) -> MatRef<'_, f64> {
         self.0.lower_factor()
     }
+
+    /// Solve $A x = b$ with compensated iterative refinement using `original_a` and `ws`.
+    pub fn solve_refined_into(
+        &self,
+        original_a: MatRef<'_, f64>,
+        b: ColRef<'_, f64>,
+        out: ColMut<'_, f64>,
+        ws: &mut Workspace,
+    ) -> SoResult<()> {
+        self.0
+            .solve_refined_into(original_a, b, out, ws)
+            .map_err(map_error)
+    }
+
+    /// Compute the row quadratic forms $\text{out}_i = a_i^\top A^{-1} a_i = \|L^{-1} a_i\|_2^2$
+    /// into `out` using cache-blocked triangular solves and reusable scratch `ws`.
+    pub fn row_quad_form_inv_into(
+        &self,
+        a: MatRef<'_, f64>,
+        out: &mut [f64],
+        ws: &mut Workspace,
+    ) -> SoResult<()> {
+        self.0.row_quad_form_inv_into(a, out, ws).map_err(map_error)
+    }
 }
 
 /// LinearSpan [`linearspan::SymEig`] factorization with StatOxide error handling.
@@ -378,6 +869,15 @@ impl CholeskySolver {
 pub struct SymEigSolver(linearspan::SymEig);
 
 impl SymEigSolver {
+    /// Invert positive eigenvalues above the relative cutoff, returning the retained rank.
+    pub fn psd_pinv_with_rank(&self, rel_tol: f64) -> SoResult<(Mat<f64>, usize)> {
+        self.0.psd_pinv_with_rank(Some(rel_tol)).map_err(map_error)
+    }
+    /// Inverse square root on the retained positive eigenspace.
+    pub fn inv_sqrt_psd(&self, rel_tol: f64) -> SoResult<Mat<f64>> {
+        self.0.inv_sqrt_psd(Some(rel_tol)).map_err(map_error)
+    }
+
     /// Compute the symmetric eigendecomposition of `a` with automatic FLOP- and
     /// outer-Rayon-aware parallelism dispatch.
     ///
@@ -427,10 +927,35 @@ impl SymEigSolver {
         self.0.eigenvectors()
     }
 
+    /// Spectral condition number $\kappa_2(A) = \max_i |\lambda_i| / \min_i |\lambda_i|$
+    /// (`f64::INFINITY` if singular or zero).
+    #[must_use]
+    pub fn condition_number(&self) -> f64 {
+        self.0.condition_number()
+    }
+
     /// Project onto the cone of symmetric matrices with eigenvalues at least
     /// `min_eig` by clipping the spectrum. The floor must be finite and nonnegative.
     pub fn nearest_psd(&self, min_eig: f64) -> SoResult<Mat<f64>> {
         self.0.project_psd(min_eig).map_err(map_error)
+    }
+
+    /// Project a symmetric matrix `a` in place onto eigenvalues $\ge \text{min\_eig}$ using `ws`.
+    pub fn nearest_psd_in_place(
+        a: MatMut<'_, f64>,
+        min_eig: f64,
+        ws: &mut Workspace,
+    ) -> SoResult<()> {
+        linearspan::SymEig::nearest_psd_in_place(a, min_eig, ws).map_err(map_error)
+    }
+
+    /// Project `a` onto eigenvalues $\ge \max(\text{abs\_floor}, \text{rel\_floor} \cdot \lambda_{\max}^+)$.
+    pub fn nearest_psd_with_rel_floor(
+        a: MatRef<'_, f64>,
+        abs_floor: f64,
+        rel_floor: f64,
+    ) -> SoResult<Mat<f64>> {
+        linearspan::SymEig::nearest_psd_with_rel_floor(a, abs_floor, rel_floor).map_err(map_error)
     }
 
     /// Roy–Vetterli (2007) spectral-entropy effective rank:
@@ -533,6 +1058,113 @@ mod tests {
     use crate::reference::{diff, product};
     use crate::view::{frobenius_norm, gram_xtx, mat_from_row_major};
     use so_core::SoError;
+
+    #[test]
+    fn real_and_generalized_spectra_match_small_analytic_problems() -> SoResult<()> {
+        let rotation = mat_from_row_major(&[0., -1., 1., 0.], 2, 2)?;
+        let roots = real_eigenvalues(rotation.as_ref())?;
+        assert_eq!(roots.len(), 2);
+        assert!(
+            roots
+                .iter()
+                .all(|z| z.re.abs() < 1e-14 && (z.im.abs() - 1.).abs() < 1e-14)
+        );
+        assert!((roots[0].im + roots[1].im).abs() < 1e-14);
+        let a = mat_from_row_major(&[6., 0., 0., 2.], 2, 2)?;
+        let b = mat_from_row_major(&[2., 0., 0., 4.], 2, 2)?;
+        let roots = generalized_eigenvalues(a.as_ref(), b.as_ref())?;
+        assert!((roots[0] - 0.5).abs() < 1e-14 && (roots[1] - 3.).abs() < 1e-14);
+        let bad = Mat::zeros(2, 2);
+        assert!(generalized_eigenvalues(a.as_ref(), bad.as_ref()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ordered_q_keeps_scores_in_order_and_completes_dependent_columns() -> SoResult<()> {
+        let a = mat_from_row_major(&[1., 0., 0., 10., 0., 0.], 3, 2)?;
+        let q = ordered_q_columns(a.as_ref(), 0..2, None)?;
+        assert_eq!(q[(0, 0)].abs(), 1.);
+        assert_eq!(q[(1, 1)].abs(), 1.);
+        let duplicate = Mat::from_fn(3, 2, |i, _| (i + 1) as f64);
+        let q = ordered_q_columns(duplicate.as_ref(), 0..2, None)?;
+        assert_eq!(q.ncols(), 2);
+        let gram = gram_xtx(q.as_ref())?;
+        for i in 0..2 {
+            assert!((gram[(i, i)] - 1.).abs() < 1e-14);
+        }
+        assert!(gram[(0, 1)].abs() < 1e-14);
+        assert!(ordered_q_columns(duplicate.as_ref(), 2..3, Some(1e-14)).is_err());
+        let constraints = mat_from_row_major(&[1., 0., 0., 1., 1., 1.], 3, 2)?;
+        let tail = ordered_q_columns(constraints.as_ref(), 2..3, Some(1e-14))?;
+        for i in 0..2 {
+            assert!((tail[(i, 0)] + tail[(2, 0)]).abs() < 1e-14);
+        }
+        assert!((tail[(2, 0)].abs() - 1. / 3f64.sqrt()).abs() < 1e-14);
+        Ok(())
+    }
+
+    #[test]
+    fn scaled_design_distinguishes_zero_from_invalid_columns() -> SoResult<()> {
+        let mut x = Mat::from_fn(
+            3,
+            2,
+            |i, j| if j == 0 { (i + 1) as f64 * 1e200 } else { 0.0 },
+        );
+        let (qr, scales, zero, scaled) = super::factor_equilibrated_qr_mat(x.as_ref(), 3)?;
+        assert_eq!(qr.rank(), 1);
+        assert_eq!(zero, [false, true]);
+        assert_eq!(scaled[(2, 0)] * scales[0], x[(2, 0)]);
+        x[(1, 1)] = f64::INFINITY;
+        assert!(super::factor_equilibrated_qr_mat(x.as_ref(), 3).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn equilibrated_factors_preserve_original_units_and_reject_bad_rhs() -> SoResult<()> {
+        let a = mat_from_row_major(&[2f64.powi(-600), 0., 0., 2f64.powi(600)], 2, 2)?;
+        let b = mat_from_row_major(&[2f64.powi(-300), 0., 0., 2f64.powi(300)], 2, 2)?;
+        let chol = EquilibratedCholesky::factor_strict(a.as_ref(), "mixed scale")?;
+        let lu = EquilibratedLu::factor(a.as_ref())?;
+        let eye = Mat::identity(2, 2);
+        for x in [
+            chol.solve_lower_mat(b.as_ref())?,
+            chol.solve_upper_t_mat(b.as_ref())?,
+            chol.solve_mat(a.as_ref())?,
+            lu.solve_mat(a.as_ref())?,
+        ] {
+            assert_eq!(x, eye);
+        }
+        let bad = Mat::zeros(1, 1);
+        assert!(chol.solve_lower_mat(bad.as_ref()).is_err());
+        assert!(chol.solve_mat(bad.as_ref()).is_err());
+        let near = mat_from_row_major(&[1., 1., 1., 1. + 1e-14], 2, 2)?;
+        assert!(matches!(
+            EquilibratedCholesky::factor_strict(near.as_ref(), "near singular"),
+            Err(SoError::SingularMatrix(_))
+        ));
+        let qr = ColPivQrSolver::factor_equilibrated(b.as_ref())?;
+        assert_eq!(qr.rank(), 2);
+        let inv = qr.xtx_pinv()?;
+        assert_eq!(inv[(0, 0)], a[(1, 1)]);
+        assert_eq!(inv[(1, 1)], a[(0, 0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn finite_midpoints_and_full_quadratic_forms() -> SoResult<()> {
+        let mut a = mat_from_row_major(&[0., f64::MAX, f64::MAX, 0.], 2, 2)?;
+        crate::symmetrize(&mut a)?;
+        assert_eq!(a[(1, 0)], f64::MAX);
+        a[(0, 1)] = 3.;
+        a[(1, 0)] = 1.;
+        assert_eq!(crate::quad_form(&[1., 2.], a.as_ref())?, 8.);
+        crate::symmetrize(&mut a)?;
+        assert_eq!(a[(0, 1)], 2.);
+        a[(0, 1)] = f64::NAN;
+        assert!(crate::quad_form(&[1., 0.], a.as_ref()).is_err());
+        assert!(crate::symmetrize(&mut a).is_err());
+        Ok(())
+    }
 
     fn hilbert(n: usize) -> Mat<f64> {
         Mat::from_fn(n, n, |i, j| 1.0 / ((i + j + 1) as f64))
@@ -1366,7 +1998,7 @@ mod tests {
         let rect = Mat::from_fn(24, 8, |_, _| next_val());
         let wide = Mat::from_fn(6, 10, |_, _| next_val());
         let sq = Mat::from_fn(12, 12, |i, j| next_val() + if i == j { 6.0 } else { 0.0 });
-        let sym = Mat::from_fn(12, 12, |i, j| 0.5 * (sq[(i, j)] + sq[(j, i)]));
+        let sym = Mat::from_fn(12, 12, |i, j| sq[(i, j)].midpoint(sq[(j, i)]));
         let mut spd = gram_xtx_with_par(rect.as_ref(), Par::Seq).unwrap();
         for i in 0..8 {
             spd[(i, i)] += 1.0;
@@ -1641,7 +2273,7 @@ mod tests {
         let x = synthetic_mat(2000, 38, 42);
         let mats: Vec<Mat<f64>> = (0..16).map(|k| synthetic_mat(2000, 38, 100 + k)).collect();
         let a = synthetic_mat(100, 100, 7);
-        let sym = Mat::from_fn(100, 100, |i, j| 0.5 * (a[(i, j)] + a[(j, i)]));
+        let sym = Mat::from_fn(100, 100, |i, j| a[(i, j)].midpoint(a[(j, i)]));
 
         // Warm up Rayon thread pool, allocator pages, and SVD/EVD instruction caches.
         let _ = mats.par_iter().map(|m| m[(0, 0)]).sum::<f64>();
@@ -1716,5 +2348,203 @@ mod tests {
             "SymEigSolver(100x100) single (med/5):   auto={:?}, forced_rayon={:?}",
             dt_eig_auto, dt_eig_par
         );
+    }
+
+    #[test]
+    fn packed_cholesky_toeplitz_and_givens_qr_wrappers() -> SoResult<()> {
+        // 1. Packed lower-triangular Cholesky and triangular solves.
+        let n = 3;
+        assert_eq!(packed_lower_len(n)?, 6);
+        // SPD matrix [[4, 1, -0.5], [1, 3, 0.5], [-0.5, 0.5, 2.5]]
+        let dense = mat_from_row_major(&[4.0, 1.0, -0.5, 1.0, 3.0, 0.5, -0.5, 0.5, 2.5], n, n)?;
+        let mut packed = vec![4.0, 1.0, 3.0, -0.5, 0.5, 2.5];
+        cholesky_packed_lower_in_place(n, &mut packed)?;
+        let rhs = [1.0, -2.0, 3.5];
+        let mut sol = rhs;
+        trsv_packed_lower_in_place(n, &packed, &mut sol)?;
+        trsv_packed_lower_t_in_place(n, &packed, &mut sol)?;
+        let dense_sol = CholeskySolver::factor(dense.as_ref())?.solve(ColRef::from_slice(&rhs))?;
+        for i in 0..n {
+            assert!((sol[i] - dense_sol[i]).abs() < 1e-13);
+        }
+        let mut indef = vec![1.0, 2.0, 1.0];
+        assert!(matches!(
+            cholesky_packed_lower_in_place(2, &mut indef),
+            Err(SoError::SingularMatrix(_))
+        ));
+
+        // 2. Symmetric positive-definite Toeplitz solver.
+        let first_col = [1.0, 0.5, 0.25];
+        let b = [0.5, 0.25, 0.125];
+        let mut x_into = [0.0; 3];
+        let mut ws = Workspace::new();
+        solve_symmetric_toeplitz_into(&first_col, &b, &mut x_into, &mut ws)?;
+        assert!(
+            (x_into[0] - 0.5).abs() < 1e-14 && x_into[1].abs() < 1e-14 && x_into[2].abs() < 1e-14
+        );
+        let mut bad_out = [0.0; 2];
+        assert!(matches!(
+            solve_symmetric_toeplitz_into(&[1.0, 2.0], &[1.0, 1.0], &mut bad_out, &mut ws),
+            Err(SoError::SingularMatrix(_))
+        ));
+
+        // 3. Givens QR row update, merge, and power-of-two column scaling.
+        let rows = [
+            [1.0, 2.0, 3.0],
+            [1.0, -1.0, 0.5],
+            [1.0, 0.5, -2.0],
+            [1.0, 3.0, 1.5],
+        ];
+        let mut r1 = Mat::zeros(3, 3);
+        let mut r2 = Mat::zeros(3, 3);
+        let mut scratch = [0.0; 3];
+        givens_qr_update_row_in_place(r1.as_mut(), &rows[0], &mut scratch)?;
+        givens_qr_update_row_in_place(r1.as_mut(), &rows[1], &mut scratch)?;
+        givens_qr_update_row_in_place(r2.as_mut(), &rows[2], &mut scratch)?;
+        givens_qr_update_row_in_place(r2.as_mut(), &rows[3], &mut scratch)?;
+        givens_qr_merge_in_place(r1.as_mut(), r2.as_ref(), &mut scratch)?;
+        let full_x = mat_from_row_major(
+            &[1.0, 2.0, 3.0, 1.0, -1.0, 0.5, 1.0, 0.5, -2.0, 1.0, 3.0, 1.5],
+            4,
+            3,
+        )?;
+        let g_merged = gram_xtx(r1.as_ref())?;
+        let g_ref = gram_xtx(full_x.as_ref())?;
+        assert!(frobenius_norm(diff(g_merged.as_ref(), g_ref.as_ref()).as_ref())? < 1e-12);
+        let before_col1 = [r1[(0, 1)], r1[(1, 1)], r1[(2, 1)]];
+        scale_upper_col_pow2_in_place(r1.as_mut(), 1, 2)?;
+        assert_eq!(r1[(0, 1)], before_col1[0] * 4.0);
+        assert_eq!(r1[(1, 1)], before_col1[1] * 4.0);
+        Ok(())
+    }
+
+    #[test]
+    fn gen_sym_eig_refined_solves_row_quad_form_and_symeig_helpers() -> SoResult<()> {
+        // 1. GenSymEig eigenvalues and B-orthonormal eigenvectors (V^T B V = I, A V = B V Lambda).
+        let a = mat_from_row_major(&[5.0, 1.0, 1.0, 3.0], 2, 2)?;
+        let b = mat_from_row_major(&[2.0, 0.5, 0.5, 4.0], 2, 2)?;
+        let geig = GenSymEig::factor(a.as_ref(), b.as_ref())?;
+        assert_eq!(geig.dim(), 2);
+        let v = geig.eigenvectors();
+        let vtbv = product(product(v.transpose(), b.as_ref()).as_ref(), v);
+        let eye2 = Mat::identity(2, 2);
+        assert!(frobenius_norm(diff(vtbv.as_ref(), eye2.as_ref()).as_ref())? < 1e-13);
+        let av = product(a.as_ref(), v);
+        let bv = product(b.as_ref(), v);
+        for j in 0..2 {
+            let lam = geig.eigenvalues()[j];
+            for i in 0..2 {
+                assert!((av[(i, j)] - lam * bv[(i, j)]).abs() < 1e-13);
+            }
+        }
+
+        // 2. CholeskySolver::solve_refined_into and row_quad_form_inv_into.
+        let x = mat_from_row_major(
+            &[
+                1.0, 2.0, -1.0, 1.0, -1.0, 3.0, 1.0, 4.0, 2.0, 1.0, 0.5, -2.5,
+            ],
+            4,
+            3,
+        )?;
+        let gram = gram_xtx(x.as_ref())?;
+        let chol = CholeskySolver::factor(gram.as_ref())?;
+        let mut ws = Workspace::new();
+        let rhs = [2.0, -1.0, 3.0];
+        let mut refined = Col::zeros(3);
+        chol.solve_refined_into(
+            gram.as_ref(),
+            ColRef::from_slice(&rhs),
+            refined.as_mut(),
+            &mut ws,
+        )?;
+        let ax = crate::mat_vec_mul(gram.as_ref(), refined.as_slice())?;
+        for i in 0..3 {
+            assert!((ax[i] - rhs[i]).abs() < 1e-13);
+        }
+
+        let mut hat = [0.0; 4];
+        chol.row_quad_form_inv_into(x.as_ref(), &mut hat, &mut ws)?;
+        let qr_hat = ColPivQrSolver::factor(x.as_ref(), None)?.hat_diag()?;
+        for i in 0..4 {
+            assert!((hat[i] - qr_hat[i]).abs() < 1e-13);
+        }
+
+        // 3. EquilibratedCholesky::{factor_with_policy, solve,
+        //    solve_lower_in_place, solve_upper_t_in_place, solve_refined_into}.
+        let mixed = mat_from_row_major(&[2.0_f64.powi(-400), 0.0, 0.0, 2.0_f64.powi(400)], 2, 2)?;
+        let eq =
+            EquilibratedCholesky::factor_with_policy(mixed.as_ref(), CholeskyJitterPolicy::Strict)?;
+        let rhs_mixed = [2.0_f64.powi(-200), 2.0_f64.powi(200)];
+        let sol_eq = eq.solve(ColRef::from_slice(&rhs_mixed))?;
+        assert!((sol_eq[0] - 2.0_f64.powi(200)).abs() / 2.0_f64.powi(200) < 1e-14);
+        assert!((sol_eq[1] - 2.0_f64.powi(-200)).abs() / 2.0_f64.powi(-200) < 1e-14);
+
+        let mut b_low = rhs_mixed;
+        eq.solve_lower_in_place(&mut b_low)?;
+        assert_eq!(b_low, [1.0, 1.0]);
+        let mut b_up = rhs_mixed;
+        eq.solve_upper_t_in_place(&mut b_up)?;
+        assert_eq!(b_up, [1.0, 1.0]);
+        // Dimension mismatch leaves buffer untouched; large n (> 64) exercises non-stack path.
+        let mut bad_buf = [42.0];
+        assert!(eq.solve_lower_in_place(&mut bad_buf).is_err());
+        assert_eq!(bad_buf, [42.0]);
+        let big = Mat::from_fn(70, 70, |i, j| if i == j { 4.0 } else { 0.0 });
+        let eq_big =
+            EquilibratedCholesky::factor_with_policy(big.as_ref(), CholeskyJitterPolicy::Strict)?;
+        let mut big_b = vec![2.0; 70];
+        eq_big.solve_lower_in_place(&mut big_b)?;
+        assert!(big_b.iter().all(|&v| (v - 1.0).abs() < 1e-14));
+        eq_big.solve_upper_t_in_place(&mut big_b)?;
+        assert!(big_b.iter().all(|&v| (v - 0.5).abs() < 1e-14));
+        let mut eq_ref = Col::zeros(2);
+        eq.solve_refined_into(
+            mixed.as_ref(),
+            ColRef::from_slice(&rhs_mixed),
+            eq_ref.as_mut(),
+            &mut ws,
+        )?;
+        assert!((eq_ref[0] - sol_eq[0]).abs() <= 1e-14 * sol_eq[0].abs());
+        assert!((eq_ref[1] - sol_eq[1]).abs() <= 1e-14 * sol_eq[1].abs());
+
+        // Adaptive jitter recovers mildly singular matrix.
+        let sing = mat_from_row_major(&[1.0, 1.0, 1.0, 1.0], 2, 2)?;
+        let eq_jit = EquilibratedCholesky::factor_with_policy(
+            sing.as_ref(),
+            CholeskyJitterPolicy::default_adaptive(),
+        )?;
+        assert!(eq_jit.solve(ColRef::from_slice(&[2.0, 2.0])).is_ok());
+
+        // Phase C #43 Finding #4 regression: poisoned strict upper triangle must be rejected.
+        for bad_val in [f64::NAN, f64::INFINITY] {
+            let mut poisoned = Mat::identity(2, 2);
+            poisoned[(0, 1)] = bad_val;
+            for policy in [
+                CholeskyJitterPolicy::Strict,
+                CholeskyJitterPolicy::default_adaptive(),
+            ] {
+                assert!(matches!(
+                    EquilibratedCholesky::factor_with_policy(poisoned.as_ref(), policy),
+                    Err(SoError::NonFiniteInput { index: 2, .. })
+                ));
+            }
+        }
+
+        // 4. ColPivQrSolver::factor_equilibrated & SymEigSolver helpers.
+        let qr_eq = ColPivQrSolver::factor_equilibrated(mixed.as_ref())?;
+        assert_eq!(qr_eq.rank(), 2);
+
+        let mut indef = mat_from_row_major(&[1.0, 2.0, 2.0, 1.0], 2, 2)?;
+        let eig_indef = SymEigSolver::factor(indef.as_ref())?;
+        assert!((eig_indef.condition_number() - 3.0).abs() < 1e-13);
+        let rel_psd = SymEigSolver::nearest_psd_with_rel_floor(indef.as_ref(), 0.0, 0.1)?;
+        let eig_rel = SymEigSolver::factor(rel_psd.as_ref())?;
+        assert!((eig_rel.eigenvalues()[0] - 0.3).abs() < 1e-13);
+        assert!((eig_rel.eigenvalues()[1] - 3.0).abs() < 1e-13);
+        SymEigSolver::nearest_psd_in_place(indef.as_mut(), 0.25, &mut ws)?;
+        let eig_ip = SymEigSolver::factor(indef.as_ref())?;
+        assert!((eig_ip.eigenvalues()[0] - 0.25).abs() < 1e-13);
+        assert!((eig_ip.eigenvalues()[1] - 3.0).abs() < 1e-13);
+        Ok(())
     }
 }

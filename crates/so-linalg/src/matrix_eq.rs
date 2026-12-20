@@ -11,7 +11,7 @@ use so_core::SoResult;
 /// returns the $(m_1 m_2) \times (n_1 n_2)$ block matrix with $(i, j)$-th block
 /// $A_{ij} B$.
 pub fn kronecker(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
-    crate::view::checked_product(linearspan::dense::kronecker(a, b))
+    linearspan::dense::kronecker(a, b).map_err(map_error)
 }
 
 /// Compute the column-wise Kronecker (Khatri–Rao) product $A \odot B$.
@@ -24,7 +24,7 @@ pub fn kronecker(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
 /// Returns [`so_core::SoError::DimensionMismatch`] if `a.ncols() != b.ncols()`, or
 /// [`so_core::SoError::InvalidInput`] if `a.nrows() * b.nrows()` overflows `usize`.
 pub fn khatri_rao(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
-    crate::view::checked_product(linearspan::dense::khatri_rao(a, b))
+    linearspan::dense::khatri_rao(a, b).map_err(map_error)
 }
 
 /// Solve the discrete-time Lyapunov equation $X = A X A^\top + Q$ via Smith's

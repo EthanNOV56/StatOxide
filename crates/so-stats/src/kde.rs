@@ -11,7 +11,10 @@ use std::f64::consts::{FRAC_PI_2, PI};
 
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, validate_finite_slice, validate_positive};
-use so_linalg::{CholeskySolver, Mat, MatRef, validate_finite_mat};
+use so_linalg::{
+    CholeskySolver, Mat, MatRef, l2_norm, mat_scal_in_place, solve_lower_in_place,
+    validate_finite_mat,
+};
 use so_optim::brent_root;
 use so_special::{Complex64, NeumaierSum, fft, ifft, logsumexp, norm_ppf};
 
@@ -528,11 +531,7 @@ impl KdeNd {
 
         let mut h = cov_matrix(data, 1)?;
         let f2 = factor * factor;
-        for j in 0..d {
-            for i in 0..d {
-                h[(i, j)] *= f2;
-            }
-        }
+        mat_scal_in_place(f2, h.as_mut())?;
         let chol = CholeskySolver::factor(h.as_ref())?;
         let log_norm_const = -nf.ln() - 0.5 * df * (2.0 * PI).ln() - 0.5 * chol.log_det();
 
@@ -579,17 +578,12 @@ impl KdeNd {
         let mut log_terms = Vec::with_capacity(n);
 
         for i in 0..n {
-            let mut quad = 0.0_f64;
-            for r in 0..d {
-                let mut sum = point[r] - self.data[(i, r)];
-                for (c, &uc) in u.iter().enumerate().take(r) {
-                    sum -= l[(r, c)] * uc;
-                }
-                let ur = sum / l[(r, r)];
-                u[r] = ur;
-                quad += ur * ur;
+            for (r, slot) in u.iter_mut().enumerate() {
+                *slot = point[r] - self.data[(i, r)];
             }
-            log_terms.push(-0.5 * quad);
+            solve_lower_in_place(l, &mut u)?;
+            let nrm = l2_norm(&u);
+            log_terms.push(-0.5 * (nrm * nrm));
         }
         Ok(self.log_norm_const + logsumexp(&log_terms))
     }

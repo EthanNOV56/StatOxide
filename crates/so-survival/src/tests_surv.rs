@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use so_core::{Alternative, HypothesisTest, SoError, SoResult, validate_finite_slice};
-use so_linalg::Mat;
+use so_linalg::{Mat, dot};
 
 use crate::utils::{chisq_sf, invert_info_matrix, quad_form, serde_mat, validate_durations};
 
@@ -198,7 +198,7 @@ pub fn weighted_logrank_test(
     let u_sub = &score[..sub_dim];
 
     let (stat, eff_df) = match invert_info_matrix(v_sub.as_ref()) {
-        Ok((v_inv, rank)) if rank > 0 => (quad_form(u_sub, v_inv.as_ref()).max(0.0), rank as f64),
+        Ok((v_inv, rank)) if rank > 0 => (quad_form(u_sub, v_inv.as_ref())?.max(0.0), rank as f64),
         _ => (0.0, sub_dim as f64),
     };
     let p_value = chisq_sf(stat, eff_df)?;
@@ -333,12 +333,8 @@ pub fn logrank_trend_test(
         None => (1..=k).map(|idx| idx as f64).collect(),
     };
 
-    let num: f64 = c
-        .iter()
-        .zip(base.weighted_score.iter())
-        .map(|(&cg, &ug)| cg * ug)
-        .sum();
-    let var = quad_form(&c, base.covariance.as_ref());
+    let num = dot(&c, &base.weighted_score)?;
+    let var = quad_form(&c, base.covariance.as_ref())?;
     if !var.is_finite() || var <= 1e-300 {
         return Err(SoError::NumericalInstability(
             "logrank_trend_test: trend score variance is zero or non-finite".to_owned(),

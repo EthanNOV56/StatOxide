@@ -9,7 +9,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult};
-use so_linalg::Mat;
+use so_linalg::{Mat, axpy, dot, inf_norm, l2_norm, scal};
 
 /// Categorical contrast coding scheme for a $K$-level factor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -200,6 +200,24 @@ pub(crate) fn contrast_table_row_major(
     }
 }
 
+/// Single pass of Modified Gram-Schmidt orthogonalization against `basis`, mapping
+/// subnormal exact-replay dot underflow (`< 2^-1075`) on bounded vectors cleanly to `0.0`.
+fn mgs_orthogonalize_pass(basis: &[Vec<f64>], v: &mut [f64]) -> SoResult<()> {
+    for q in basis {
+        let proj = match dot(q, v) {
+            Ok(p) => p,
+            Err(SoError::NumericalInstability(_))
+                if inf_norm(q) <= 1e100 && inf_norm(v) <= 1e100 =>
+            {
+                0.0
+            }
+            Err(e) => return Err(e),
+        };
+        axpy(-proj, q, v)?;
+    }
+    Ok(())
+}
+
 /// Construct orthonormal discrete polynomial contrasts matching R `contr.poly(k)`.
 ///
 /// Uses an Arnoldi-style recurrence (`v_d = s * q_{d-1}`) with twice-applied Modified
@@ -224,30 +242,19 @@ fn contr_poly_row_major(k: usize) -> SoResult<(Vec<f64>, usize)> {
 
         // Two passes of Modified Gram-Schmidt ensure machine-precision orthogonality.
         for _ in 0..2 {
-            for q in &basis {
-                let proj: f64 = q.iter().zip(v.iter()).map(|(&qi, &vi)| qi * vi).sum();
-                for (vi, &qi) in v.iter_mut().zip(q.iter()) {
-                    *vi -= proj * qi;
-                }
-            }
+            mgs_orthogonalize_pass(&basis, &mut v)?;
         }
 
-        let norm_sq: f64 = v.iter().map(|&vi| vi * vi).sum();
-        let norm = norm_sq.sqrt();
+        let norm = l2_norm(&v);
         if !norm.is_finite() || norm <= 1e-14 {
             return Err(SoError::NumericalInstability(format!(
                 "orthogonal polynomial contrast degree {deg} became degenerate for {k} levels"
             )));
         }
-        let inv_norm = 1.0 / norm;
-        for vi in &mut v {
-            *vi *= inv_norm;
-        }
+        scal(1.0 / norm, &mut v);
         // Canonical sign convention matching R `contr.poly`: positive value at the rightmost score.
         if v[k - 1] < 0.0 {
-            for vi in &mut v {
-                *vi = -*vi;
-            }
+            scal(-1.0, &mut v);
         }
         basis.push(v);
     }
@@ -382,5 +389,20 @@ mod tests {
             contrast_matrix(ContrastKind::Treatment { reference: 3 }, 3, false),
             Err(SoError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn mgs_pass_512_subnormal_orthogonal_residual_maps_to_zero() {
+        // Phase C #43 Finding #2: len = 512 with q · v = 1e-340 (< 2^-1075) must map to 0.0.
+        let mut q = vec![0.0_f64; 512];
+        q[0] = 1e-170;
+        q[1] = 1.0;
+        let mut v = vec![0.0_f64; 512];
+        v[0] = 1e-170;
+        v[2] = 1.0;
+        mgs_orthogonalize_pass(&[q], &mut v).unwrap();
+        assert_eq!(v[0], 1e-170);
+        assert_eq!(v[1], 0.0);
+        assert_eq!(v[2], 1.0);
     }
 }

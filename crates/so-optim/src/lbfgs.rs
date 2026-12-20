@@ -4,7 +4,10 @@
 
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult};
-use so_linalg::{LuSolver, Mat, col_ref_from_slice, l2_norm};
+use so_linalg::{
+    LuSolver, Mat, axpy, col_ref_from_slice, l2_norm, mat_axpy_in_place, mat_scal_in_place, scal,
+    syr_into, syr2_into,
+};
 
 use crate::line_search::{
     ArmijoConfig, LineSearchPoint, WolfeConfig, armijo_backtracking, strong_wolfe_line_search,
@@ -107,15 +110,12 @@ pub fn minimize_bfgs<F: DiffObjective + ?Sized>(
 
         // p_k = -H_k g_k
         so_linalg::mat_vec_mul_into(inv_h.as_ref(), &g, &mut dir)?;
-        for d in &mut dir {
-            *d = -*d;
-        }
-        if vec_dot(&g, &dir) >= 0.0 {
+        scal(-1.0, &mut dir);
+        if vec_dot(&g, &dir)? >= 0.0 {
             inv_h = Mat::<f64>::identity(n, n);
             has_scaled = false;
-            for (d, &gi) in dir.iter_mut().zip(g.iter()) {
-                *d = -gi;
-            }
+            dir.copy_from_slice(&g);
+            scal(-1.0, &mut dir);
         }
 
         let wolfe_cfg = WolfeConfig {
@@ -174,12 +174,12 @@ pub fn minimize_bfgs<F: DiffObjective + ?Sized>(
             stagnant_steps = 0;
         }
 
-        let sy = vec_dot(&s, &y);
+        let sy = vec_dot(&s, &y)?;
         let sn = l2_norm(&s);
         let yn = l2_norm(&y);
         if sy > 1e-12 * sn * yn {
             if !has_scaled {
-                let yy = vec_dot(&y, &y);
+                let yy = vec_dot(&y, &y)?;
                 if yy > 0.0 {
                     let gamma = sy / yy;
                     for i in 0..n {
@@ -190,19 +190,11 @@ pub fn minimize_bfgs<F: DiffObjective + ?Sized>(
             }
             let rho = 1.0 / sy;
             so_linalg::mat_vec_mul_into(inv_h.as_ref(), &y, &mut hy)?;
-            let yhy = vec_dot(&y, &hy);
+            let yhy = vec_dot(&y, &hy)?;
             let coef = 1.0 + rho * yhy;
 
-            for j in 0..n {
-                let sj = s[j];
-                let hyj = hy[j];
-                for i in j..n {
-                    let delta = rho * (coef * s[i] * sj - hy[i] * sj - s[i] * hyj);
-                    let val = inv_h[(i, j)] + delta;
-                    inv_h[(i, j)] = val;
-                    inv_h[(j, i)] = val;
-                }
-            }
+            syr_into(1.0, inv_h.as_mut(), rho * coef, &s)?;
+            syr2_into(1.0, inv_h.as_mut(), -rho, &s, &hy)?;
         }
     }
 
@@ -279,34 +271,25 @@ pub fn minimize_lbfgs<F: DiffObjective + ?Sized>(
         dir.copy_from_slice(&g);
         for k in 0..len {
             let slot = (head + m - 1 - k) % m;
-            let a = rho_hist[slot] * vec_dot(&s_hist[slot], &dir);
+            let a = rho_hist[slot] * vec_dot(&s_hist[slot], &dir)?;
             alpha_buf[slot] = a;
-            for (d, &yi) in dir.iter_mut().zip(y_hist[slot].iter()) {
-                *d -= a * yi;
-            }
+            axpy(-a, &y_hist[slot], &mut dir)?;
         }
-        for d in &mut dir {
-            *d *= gamma;
-        }
+        scal(gamma, &mut dir);
         for k in (0..len).rev() {
             let slot = (head + m - 1 - k) % m;
-            let beta = rho_hist[slot] * vec_dot(&y_hist[slot], &dir);
+            let beta = rho_hist[slot] * vec_dot(&y_hist[slot], &dir)?;
             let diff = alpha_buf[slot] - beta;
-            for (d, &si) in dir.iter_mut().zip(s_hist[slot].iter()) {
-                *d += diff * si;
-            }
+            axpy(diff, &s_hist[slot], &mut dir)?;
         }
-        for d in &mut dir {
-            *d = -*d;
-        }
+        scal(-1.0, &mut dir);
 
-        if vec_dot(&g, &dir) >= 0.0 {
+        if vec_dot(&g, &dir)? >= 0.0 {
             len = 0;
             head = 0;
             gamma = 1.0;
-            for (d, &gi) in dir.iter_mut().zip(g.iter()) {
-                *d = -gi;
-            }
+            dir.copy_from_slice(&g);
+            scal(-1.0, &mut dir);
         }
 
         let mut wolfe_cfg = config.wolfe.clone();
@@ -440,12 +423,12 @@ impl CompactLbfgs {
         self.theta = 1.0;
     }
 
-    fn push(&mut self, s: &[f64], y: &[f64]) {
-        let sy = vec_dot(s, y);
-        let yy = vec_dot(y, y);
-        let ss = vec_dot(s, s);
+    fn push(&mut self, s: &[f64], y: &[f64]) -> SoResult<()> {
+        let sy = vec_dot(s, y)?;
+        let yy = vec_dot(y, y)?;
+        let ss = vec_dot(s, s)?;
         if sy <= 1e-12 * ss.sqrt() * yy.sqrt() || sy <= f64::EPSILON * yy || yy <= 0.0 {
-            return;
+            return Ok(());
         }
         self.theta = yy / sy;
         if self.s_list.len() == self.m {
@@ -461,6 +444,7 @@ impl CompactLbfgs {
             self.y_list.push(y.to_vec());
             self.sy_list.push(sy);
         }
+        Ok(())
     }
 
     // A singular compact system invalidates the secant history. Restart
@@ -477,8 +461,8 @@ impl CompactLbfgs {
 
     fn try_step(&self, x: &[f64], g: &[f64], bounds: &Bounds) -> SoResult<(Vec<f64>, Vec<f64>)> {
         let cf = self.factor()?;
-        let (xc, c) = generalized_cauchy_point(x, g, bounds, &cf);
-        let xb = subspace_minimize_woodbury(x, g, &xc, &c, bounds, &cf)?;
+        let (xc, c) = generalized_cauchy_point(x, g, bounds, &cf)?;
+        let xb = subspace_minimize_woodbury(x, g, &xc, &c, bounds, cf)?;
         Ok((xc, xb))
     }
 
@@ -507,12 +491,12 @@ impl CompactLbfgs {
         for i in 0..k {
             m_inv[(i, i)] = -self.sy_list[i];
             for j in 0..i {
-                let s_i_y_j = vec_dot(&self.s_list[i], &self.y_list[j]);
+                let s_i_y_j = vec_dot(&self.s_list[i], &self.y_list[j])?;
                 m_inv[(k + i, j)] = s_i_y_j;
                 m_inv[(j, k + i)] = s_i_y_j;
             }
             for j in i..k {
-                let val = self.theta * vec_dot(&self.s_list[i], &self.s_list[j]);
+                let val = self.theta * vec_dot(&self.s_list[i], &self.s_list[j])?;
                 m_inv[(k + i, k + j)] = val;
                 m_inv[(k + j, k + i)] = val;
             }
@@ -530,26 +514,6 @@ impl CompactLbfgs {
 }
 
 impl CompactFactor {
-    /// Compute quadratic form $u^\top M v$ for vectors $u, v \in \mathbb{R}^{2k}$.
-    fn quad_m(&self, u: &[f64], v: &[f64]) -> f64 {
-        let m = 2 * self.k;
-        if m == 0 {
-            return 0.0;
-        }
-        let mut acc = 0.0_f64;
-        for j in 0..m {
-            let vj = v[j];
-            if vj != 0.0 {
-                let mut col_dot = 0.0_f64;
-                for (i, &ui) in u.iter().enumerate().take(m) {
-                    col_dot += ui * self.m_mat[(i, j)];
-                }
-                acc += col_dot * vj;
-            }
-        }
-        acc
-    }
-
     /// Extract row `row_idx` of $W$ into `out` (length $2k$).
     fn w_row(&self, row_idx: usize, out: &mut [f64]) {
         for (j, slot) in out.iter_mut().enumerate().take(2 * self.k) {
@@ -565,7 +529,7 @@ fn generalized_cauchy_point(
     g: &[f64],
     bounds: &Bounds,
     cf: &CompactFactor,
-) -> (Vec<f64>, Vec<f64>) {
+) -> SoResult<(Vec<f64>, Vec<f64>)> {
     let n = x.len();
     let two_k = 2 * cf.k;
 
@@ -596,20 +560,23 @@ fn generalized_cauchy_point(
     let mut x_c = x.to_vec();
     let mut c_vec = vec![0.0_f64; two_k];
     let mut p_vec = vec![0.0_f64; two_k];
-    for (j, p_slot) in p_vec.iter_mut().enumerate().take(two_k) {
-        let mut sum = 0.0_f64;
-        for (i, &di) in d.iter().enumerate() {
-            sum += cf.w[(i, j)] * di;
-        }
-        *p_slot = sum;
+    let mut mt_u = vec![0.0_f64; two_k];
+    if two_k > 0 {
+        so_linalg::mat_vec_mul_into(cf.w.as_ref().transpose(), &d, &mut p_vec)?;
     }
-
-    let mut f_prime = -vec_dot(&d, &d);
-    let mut f_second = (cf.theta * (-f_prime) - cf.quad_m(&p_vec, &p_vec)).max(0.0);
+    let apply_transpose = |u: &[f64], dst: &mut [f64]| -> SoResult<()> {
+        if two_k > 0 {
+            so_linalg::mat_vec_mul_into(cf.m_mat.as_ref().transpose(), u, dst)?;
+        }
+        Ok(())
+    };
+    apply_transpose(&p_vec, &mut mt_u)?;
+    let mut f_prime = -vec_dot(&d, &d)?;
+    let mut f_second = (cf.theta * (-f_prime) - vec_dot(&mt_u, &p_vec)?).max(0.0);
 
     if f_prime >= 0.0 {
         bounds.project(&mut x_c);
-        return (x_c, c_vec);
+        return Ok((x_c, c_vec));
     }
 
     let mut t_prev = 0.0_f64;
@@ -633,16 +600,16 @@ fn generalized_cauchy_point(
                     *xc_i = xi + t_star * di;
                 }
             }
-            for (cj, &pj) in c_vec.iter_mut().zip(p_vec.iter()) {
-                *cj += step * pj;
+            if two_k > 0 {
+                axpy(step, &p_vec, &mut c_vec)?;
             }
             bounds.project(&mut x_c);
-            return (x_c, c_vec);
+            return Ok((x_c, c_vec));
         }
 
         // Advance to breakpoint t_cur
-        for (cj, &pj) in c_vec.iter_mut().zip(p_vec.iter()) {
-            *cj += dt * pj;
+        if two_k > 0 {
+            axpy(dt, &p_vec, &mut c_vec)?;
         }
         f_prime += dt * f_second;
 
@@ -664,26 +631,28 @@ fn generalized_cauchy_point(
             let zb = x_c[b] - x[b];
 
             cf.w_row(b, &mut w_b);
-            let wb_m_c = cf.quad_m(&w_b, &c_vec);
-            let wb_m_p = cf.quad_m(&w_b, &p_vec);
-            let wb_m_wb = cf.quad_m(&w_b, &w_b);
+            apply_transpose(&w_b, &mut mt_u)?;
+            let wb_m_c = vec_dot(&mt_u, &c_vec)?;
+            let wb_m_p = vec_dot(&mt_u, &p_vec)?;
+            let wb_m_wb = vec_dot(&mt_u, &w_b)?;
 
             f_prime += gb * gb + cf.theta * gb * zb - gb * wb_m_c;
             f_second -= cf.theta * gb * gb + 2.0 * gb * wb_m_p + gb * gb * wb_m_wb;
-            for (pj, &wbj) in p_vec.iter_mut().zip(w_b.iter()) {
-                *pj += gb * wbj;
+            if two_k > 0 {
+                axpy(gb, &w_b, &mut p_vec)?;
             }
             d[b] = 0.0;
         }
 
         // Guard against floating-point cancellation in f''
-        let dd = vec_dot(&d, &d);
+        let dd = vec_dot(&d, &d)?;
         if dd == 0.0 {
             bounds.project(&mut x_c);
-            return (x_c, c_vec);
+            return Ok((x_c, c_vec));
         }
         if f_second <= 0.0 {
-            f_second = (cf.theta * dd - cf.quad_m(&p_vec, &p_vec)).max(0.0);
+            apply_transpose(&p_vec, &mut mt_u)?;
+            f_second = (cf.theta * dd - vec_dot(&mt_u, &p_vec)?).max(0.0);
         }
         t_prev = t_cur;
 
@@ -694,7 +663,7 @@ fn generalized_cauchy_point(
                 }
             }
             bounds.project(&mut x_c);
-            return (x_c, c_vec);
+            return Ok((x_c, c_vec));
         }
     }
 
@@ -710,11 +679,11 @@ fn generalized_cauchy_point(
             *xc_i = xi + t_star * di;
         }
     }
-    for (cj, &pj) in c_vec.iter_mut().zip(p_vec.iter()) {
-        *cj += dt_min * pj;
+    if two_k > 0 {
+        axpy(dt_min, &p_vec, &mut c_vec)?;
     }
     bounds.project(&mut x_c);
-    (x_c, c_vec)
+    Ok((x_c, c_vec))
 }
 
 /// Exact direct-primal subspace minimization on free variables $\mathcal{F}$ via
@@ -725,7 +694,7 @@ fn subspace_minimize_woodbury(
     x_c: &[f64],
     c_vec: &[f64],
     bounds: &Bounds,
-    cf: &CompactFactor,
+    mut cf: CompactFactor,
 ) -> SoResult<Vec<f64>> {
     let n = x.len();
     let two_k = 2 * cf.k;
@@ -743,61 +712,37 @@ fn subspace_minimize_woodbury(
         return Ok(x_c.to_vec());
     }
 
-    // Compute reduced gradient r_F = (g + theta (x_c - x) - W M c)_F
-    let mut mc = vec![0.0_f64; two_k];
-    if two_k > 0 {
-        so_linalg::mat_vec_mul_into(cf.m_mat.as_ref(), c_vec, &mut mc)?;
-    }
-
+    // W is no longer needed after this step. Sorted indices guarantee that
+    // every source is at or after its destination, even for disjoint runs.
     let nf = free_idx.len();
-    let mut r_free = vec![0.0_f64; nf];
-    for (pos, &i) in free_idx.iter().enumerate() {
-        let mut w_mc = 0.0_f64;
-        for (j, &mcj) in mc.iter().enumerate().take(two_k) {
-            w_mc += cf.w[(i, j)] * mcj;
+    if nf < n {
+        for j in 0..two_k {
+            for (pos, &i) in free_idx.iter().enumerate() {
+                cf.w[(pos, j)] = cf.w[(i, j)];
+            }
         }
-        r_free[pos] = g[i] + cf.theta * (x_c[i] - x[i]) - w_mc;
+    }
+    let wf = cf.w.as_ref().subrows(0, nf).map_err(so_linalg::map_error)?;
+    let mut neg_r = vec![0.; nf];
+    if two_k > 0 {
+        let mc = so_linalg::mat_vec_mul(cf.m_mat.as_ref(), c_vec)?;
+        so_linalg::mat_vec_mul_into(wf, &mc, &mut neg_r)?;
+    }
+    for (pos, &i) in free_idx.iter().enumerate() {
+        neg_r[pos] -= g[i] + cf.theta * (x_c[i] - x[i]);
     }
 
-    // Solve B_FF * delta_F = -r_F via Woodbury:
-    // B_FF^{-1} = theta^{-1} I + theta^{-2} W_F (M^{-1} - theta^{-1} W_F^T W_F)^{-1} W_F^T
+    // B_FF^{-1} = I/theta + W_F K^{-1} W_F^T/theta².
     let inv_theta = 1.0 / cf.theta;
-    let mut delta_free: Vec<f64> = r_free.iter().map(|&rv| -inv_theta * rv).collect();
-
+    let mut delta_free: Vec<f64> = neg_r.iter().map(|&r| inv_theta * r).collect();
     if two_k > 0 {
-        // Build K = M^{-1} - theta^{-1} W_F^T W_F (2k x 2k) and rhs = W_F^T (-r_F)
-        let mut k_mat = cf.m_inv.clone();
-        for a in 0..two_k {
-            for b in a..two_k {
-                let mut dot_ab = 0.0_f64;
-                for &i in &free_idx {
-                    dot_ab += cf.w[(i, a)] * cf.w[(i, b)];
-                }
-                let val = k_mat[(a, b)] - inv_theta * dot_ab;
-                k_mat[(a, b)] = val;
-                k_mat[(b, a)] = val;
-            }
-        }
-
-        let mut wf_t_neg_r = vec![0.0_f64; two_k];
-        for (a, slot) in wf_t_neg_r.iter_mut().enumerate() {
-            let mut sum = 0.0_f64;
-            for (pos, &i) in free_idx.iter().enumerate() {
-                sum -= cf.w[(i, a)] * r_free[pos];
-            }
-            *slot = sum;
-        }
-
-        let sol = LuSolver::factor(k_mat.as_ref())?.solve(col_ref_from_slice(&wf_t_neg_r))?;
-
-        let inv_theta_sq = inv_theta * inv_theta;
-        for (pos, &i) in free_idx.iter().enumerate() {
-            let mut corr = 0.0_f64;
-            for a in 0..two_k {
-                corr += cf.w[(i, a)] * sol[a];
-            }
-            delta_free[pos] += inv_theta_sq * corr;
-        }
+        let mut k_mat = so_linalg::gram_xtx(wf)?;
+        mat_scal_in_place(-inv_theta, k_mat.as_mut())?;
+        mat_axpy_in_place(1.0, cf.m_inv.as_ref(), k_mat.as_mut())?;
+        let rhs = so_linalg::mat_vec_mul(wf.transpose(), &neg_r)?;
+        let sol = LuSolver::factor(k_mat.as_ref())?.solve(col_ref_from_slice(&rhs))?;
+        so_linalg::mat_vec_mul_into(wf, sol.as_slice(), &mut neg_r)?;
+        axpy(inv_theta * inv_theta, &neg_r, &mut delta_free)?;
     }
 
     // Backtrack subspace step delta_F inside [l, u] (Byrd-Lu-Nocedal-Zhu Eq. 5.8)
@@ -914,12 +859,12 @@ pub fn minimize_lbfgs_b<F: DiffObjective + ?Sized>(
         }
 
         // Descent safeguard: fall back to Cauchy step, then projected negative gradient
-        if vec_dot(&g, &dir) >= 0.0 {
+        if vec_dot(&g, &dir)? >= 0.0 {
             for ((di, &xc), &xi) in dir.iter_mut().zip(x_c.iter()).zip(x.iter()) {
                 *di = xc - xi;
             }
         }
-        if vec_dot(&g, &dir) >= 0.0 {
+        if vec_dot(&g, &dir)? >= 0.0 {
             compact.clear();
             for (i, ((di, &xi), &gi)) in dir.iter_mut().zip(x.iter()).zip(g.iter()).enumerate() {
                 let mut target = xi - gi;
@@ -937,7 +882,7 @@ pub fn minimize_lbfgs_b<F: DiffObjective + ?Sized>(
             }
         }
 
-        if vec_dot(&g, &dir) >= 0.0 {
+        if vec_dot(&g, &dir)? >= 0.0 {
             status = OptimStatus::Stagnated;
             break;
         }
@@ -1026,7 +971,7 @@ pub fn minimize_lbfgs_b<F: DiffObjective + ?Sized>(
             stagnant_steps = 0;
         }
 
-        compact.push(&s, &y);
+        compact.push(&s, &y)?;
     }
 
     let grad_norm = bounds.projected_grad_norm(&x, &g);
@@ -1047,6 +992,28 @@ pub fn minimize_lbfgs_b<F: DiffObjective + ?Sized>(
 mod tests {
     use super::*;
     use crate::traits::ScalarObjective;
+
+    #[test]
+    fn woodbury_packs_only_free_rows_and_preserves_bound_indices() -> SoResult<()> {
+        // Free rows 1 and 3 form I, so B_FF = I - M = diag(2, 1/2).
+        // Including any active row in the Gram product would overflow.
+        let cf = CompactFactor {
+            k: 1,
+            theta: 1.,
+            w: Mat::from_fn(5, 2, |i, j| match i {
+                1 | 3 => f64::from(i == 2 * j + 1),
+                _ => 1e200,
+            }),
+            m_inv: Mat::from_fn(2, 2, |i, j| if i == j { [-1., 2.][i] } else { 0. }),
+            m_mat: Mat::from_fn(2, 2, |i, j| if i == j { [-1., 0.5][i] } else { 0. }),
+        };
+        let bounds = Bounds::new(vec![(Some(-1.), Some(1.)); 5])?;
+        let x = [1., 0., -1., 0., 1.];
+        let xb =
+            subspace_minimize_woodbury(&x, &[0., -1., 0., 0.25, 0.], &x, &[0., 0.], &bounds, cf)?;
+        assert_eq!(xb, [1., 0.5, -1., -0.5, 1.]);
+        Ok(())
+    }
 
     struct Rosenbrock;
 
@@ -1122,7 +1089,7 @@ mod tests {
     #[test]
     fn singular_compact_step_restarts_once_but_nonfinite_history_errors() {
         let mut compact = super::CompactLbfgs::new(1, 1);
-        compact.push(&[1.0], &[1.0]);
+        compact.push(&[1.0], &[1.0]).unwrap();
         compact.sy_list[0] = 0.0;
         let bounds = super::Bounds::new(vec![(Some(0.0), Some(2.0))]).unwrap();
         assert!(matches!(
@@ -1132,7 +1099,7 @@ mod tests {
         let (_, step) = compact.step(&[1.0], &[2.0], &bounds).unwrap();
         assert_eq!(step, [0.0]);
         assert!(compact.s_list.is_empty());
-        compact.push(&[1.0], &[1.0]);
+        compact.push(&[1.0], &[1.0]).unwrap();
         compact.sy_list[0] = f64::NAN;
         assert!(compact.step(&[1.0], &[2.0], &bounds).is_err());
         assert_eq!(compact.s_list.len(), 1);

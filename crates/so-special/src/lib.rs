@@ -39,7 +39,7 @@ pub use bessel::{
 pub use beta::{betainc, betaincc, betainccinv, betaincinv};
 pub use erf::{
     erf, erfc, erfcinv, erfcx, erfinv, log_ndtr, log_norm_sf, ndtri_exp, norm_cdf, norm_isf,
-    norm_ppf, norm_sf, owens_t,
+    norm_pdf, norm_ppf, norm_sf, owens_t,
 };
 pub use fft::{Complex64, autocovariance_fft, fft, ifft, rfft};
 pub use gamma::{
@@ -47,7 +47,7 @@ pub use gamma::{
     ln_binomial, ln_factorial, polygamma, tgamma, trigamma,
 };
 pub use noncentral::{
-    hyp1f1, hyp2f1, ncf_cdf, ncf_log_pdf, ncf_sf, nchisq_cdf, nchisq_sf, nct_cdf,
+    hyp1f1, hyp2f1, ncf_cdf, ncf_log_pdf, ncf_sf, nchisq_cdf, nchisq_sf, nct_cdf, student_t_cdf,
 };
 pub use numerics::{
     NeumaierSum, boxcox, boxcox1p, expit, gauss_hermite_nodes_weights,
@@ -770,5 +770,90 @@ mod tests {
             ((inv_asym_small - 0.8) / 0.8).abs() < 1e-14,
             "betaincinv(2, 1e-25, exact)={inv_asym_small:.17e} vs 0.8"
         );
+    }
+
+    #[test]
+    fn norm_pdf_and_student_t_cdf_precision_and_boundaries() {
+        // Exact 80-digit reference values across interior, far normal tail, and subnormal tail.
+        let pdf_cases: &[(f64, f64)] = &[
+            (0.0, 3.989_422_804_014_327e-1),
+            (0.5, 3.520_653_267_642_994_7e-1),
+            (1.0, 2.419_707_245_191_433_4e-1),
+            (3.0, 4.431_848_411_938_007_5e-3),
+            (10.0, 7.694_598_626_706_419e-23),
+            (20.0, 5.520_948_362_159_763_5e-88),
+            (30.0, 1.473_646_134_878_547_6e-196),
+            (37.0, 2.120_006_551_524_605_6e-298),
+            (37.123_456_789_012_344, 2.183_801_973_234_185_4e-300),
+            (37.3, 3.062_846_290_695_667_3e-303),
+            (38.0, 1.097_221_051_994_971_2e-314),
+            (38.5, 5.434_722_104_253_712e-323),
+            (38.55, 9.881_312_916_824_931e-324),
+        ];
+        for &(x, expected) in pdf_cases {
+            let got = norm_pdf(x);
+            let ulp = got.to_bits().abs_diff(expected.to_bits());
+            assert!(
+                ulp <= 2,
+                "norm_pdf({x}) got={got:.17e}, expected={expected:.17e}, ulp={ulp} > 2"
+            );
+            // Exact bitwise even symmetry: phi(-x) == phi(x)
+            assert_eq!(norm_pdf(-x).to_bits(), got.to_bits());
+        }
+        assert!(norm_pdf(f64::NAN).is_nan());
+        assert_eq!(norm_pdf(f64::INFINITY), 0.0);
+        assert_eq!(norm_pdf(f64::NEG_INFINITY), 0.0);
+        assert_eq!(norm_pdf(38.6), 0.0);
+        assert_eq!(norm_pdf(-38.6), 0.0);
+
+        // student_t_cdf alias parity and df = +Inf normal limit (including noncentral nct_cdf)
+        for &df in &[0.5_f64, 1.0, 2.0, 10.0, 100.0, 1e8] {
+            for &t in &[-5.0_f64, -1.5, 0.0, 1.5, 5.0] {
+                assert_eq!(
+                    student_t_cdf(t, df).to_bits(),
+                    nct_cdf(t, df, 0.0).to_bits()
+                );
+                assert_abs_close(
+                    student_t_cdf(t, df) + student_t_cdf(-t, df),
+                    1.0,
+                    1e-14,
+                    "student_t_cdf symmetry",
+                );
+            }
+        }
+        // Closed-form df = 1 (Cauchy): 0.5 + atan(t) / pi
+        for &t in &[-3.0_f64, -1.0, 0.0, 1.0, 3.0] {
+            assert_rel_close(
+                student_t_cdf(t, 1.0),
+                0.5 + t.atan() / PI,
+                1e-14,
+                "student_t_cdf Cauchy df=1",
+            );
+        }
+        // df = +Inf must return norm_cdf(t - nc), never 0.5
+        for &t in &[-5.0_f64, -1.96, -0.5, 0.0, 0.5, 1.96, 5.0] {
+            assert_eq!(
+                student_t_cdf(t, f64::INFINITY).to_bits(),
+                norm_cdf(t).to_bits()
+            );
+            assert_eq!(
+                nct_cdf(t, f64::INFINITY, 0.0).to_bits(),
+                norm_cdf(t).to_bits()
+            );
+            assert_eq!(
+                nct_cdf(t, f64::INFINITY, 1.25).to_bits(),
+                norm_cdf(t - 1.25).to_bits()
+            );
+        }
+        assert_eq!(student_t_cdf(f64::INFINITY, 5.0), 1.0);
+        assert_eq!(student_t_cdf(f64::NEG_INFINITY, 5.0), 0.0);
+        assert_eq!(student_t_cdf(f64::INFINITY, f64::INFINITY), 1.0);
+        assert_eq!(student_t_cdf(f64::NEG_INFINITY, f64::INFINITY), 0.0);
+        assert!(student_t_cdf(f64::NAN, 5.0).is_nan());
+        assert!(student_t_cdf(f64::NAN, f64::INFINITY).is_nan());
+        assert!(student_t_cdf(1.0, 0.0).is_nan());
+        assert!(student_t_cdf(1.0, -2.0).is_nan());
+        assert!(student_t_cdf(1.0, f64::NAN).is_nan());
+        assert!(nct_cdf(1.0, f64::INFINITY, f64::INFINITY).is_nan());
     }
 }

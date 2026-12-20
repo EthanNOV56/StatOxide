@@ -13,6 +13,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, LN_2, PI, SQRT_2};
 use serde::{Deserialize, Serialize};
 use so_core::{Alternative, ConfInt, HypothesisTest, SoError, SoResult, validate_positive};
 use so_dist::{ChiSquared, ContinuousDist, FisherF, Normal, StudentT};
+use so_linalg::{axpy, compensated_dot, l2_norm, scal};
 use so_optim::brent_root_try;
 use so_special::{
     NeumaierSum, bessel_kve, erf, gauss_legendre_nodes_weights, lgamma, ln_binomial, log_ndtr,
@@ -621,15 +622,12 @@ pub fn shapiro_wilk(x: &[f64]) -> SoResult<HypothesisTest> {
 
     let nf = n as f64;
     let mut m = vec![0.0_f64; n];
-    let mut sum_m2 = NeumaierSum::new();
     for (i, slot) in m.iter_mut().enumerate() {
         let p = ((i + 1) as f64 - 0.375) / (nf + 0.25);
-        let mi = norm_ppf(p);
-        *slot = mi;
-        sum_m2.add(mi * mi);
+        *slot = norm_ppf(p);
     }
-    let m_sq = sum_m2.sum();
-    let sqrt_m = m_sq.sqrt();
+    let sqrt_m = l2_norm(&m);
+    let m_sq = sqrt_m * sqrt_m;
 
     let mut a = vec![0.0_f64; n];
     if n == 3 {
@@ -668,18 +666,12 @@ pub fn shapiro_wilk(x: &[f64]) -> SoResult<HypothesisTest> {
     }
 
     // Center and normalize y overflow/underflow-safely to compute 1 - W cancellation-free.
-    let z_std = standardize_sorted_sample(&y, "shapiro_wilk")?;
-    let inv_sqrt_df = 1.0 / (nf - 1.0).sqrt();
-    let mut dot_az = NeumaierSum::new();
-    let mut diff_sq = NeumaierSum::new();
-    for (&zs, &ai) in z_std.iter().zip(a.iter()) {
-        let zi = zs * inv_sqrt_df;
-        dot_az.add(ai * zi);
-        let d = zi - ai;
-        diff_sq.add(d * d);
-    }
-    let sqrt_w = dot_az.sum().abs().clamp(0.0, 1.0);
-    let w1 = (0.5 * diff_sq.sum() * (1.0 + sqrt_w)).clamp(0.0, 1.0);
+    let mut z_unit = standardize_sorted_sample(&y, "shapiro_wilk")?;
+    scal(1.0 / (nf - 1.0).sqrt(), &mut z_unit);
+    let sqrt_w = compensated_dot(&a, &z_unit)?.abs().clamp(0.0, 1.0);
+    axpy(-1.0, &a, &mut z_unit)?;
+    let diff_norm = l2_norm(&z_unit);
+    let w1 = (0.5 * (diff_norm * diff_norm) * (1.0 + sqrt_w)).clamp(0.0, 1.0);
     let w = (1.0 - w1).clamp(0.0, 1.0);
 
     let p_value = if n == 3 {
@@ -893,43 +885,27 @@ fn ks_smirnov_1sided_sf(n: usize, d: f64) -> f64 {
     }
 }
 
-/// Square matrix multiplication $C = A B$ for compact Marsaglia KS power iteration.
-fn mat_mul_flat(a: &[f64], b: &[f64], m: usize) -> Vec<f64> {
-    let mut c = vec![0.0_f64; m * m];
-    for i in 0..m {
-        let row_i = i * m;
-        for k in 0..m {
-            let aik = a[row_i + k];
-            if aik == 0.0 {
-                continue;
-            }
-            let row_k = k * m;
-            for j in 0..m {
-                c[row_i + j] += aik * b[row_k + j];
-            }
-        }
-    }
-    c
-}
-
 /// Rescale matrix by $10^{\pm 140}$ to prevent overflow/underflow during Marsaglia $H^n$.
-fn rescale_flat(mat: &mut [f64], exp10: &mut i32, pivot_idx: usize) {
+fn rescale_ks(mat: &mut so_linalg::Mat<f64>, exp10: &mut i32, pivot_idx: (usize, usize)) {
     let p = mat[pivot_idx].abs();
-    if p > 1e140 {
-        for v in mat.iter_mut() {
-            *v *= 1e-140;
-        }
+    let factor = if p > 1e140 {
         *exp10 += 140;
-    } else if p > 0.0 && p < 1e-140 {
-        for v in mat.iter_mut() {
-            *v *= 1e140;
-        }
+        1e-140
+    } else if p > 0. && p < 1e-140 {
         *exp10 -= 140;
+        1e140
+    } else {
+        return;
+    };
+    for j in 0..mat.ncols() {
+        for i in 0..mat.nrows() {
+            mat[(i, j)] *= factor;
+        }
     }
 }
 
 /// Exact Marsaglia, Tsang & Wang (2003) two-sided 1-sample KS CDF $P(D_n < d)$.
-fn ks_marsaglia_cdf(n: usize, d: f64) -> f64 {
+fn ks_marsaglia_cdf(n: usize, d: f64) -> SoResult<f64> {
     let nf = n as f64;
     let k = (nf * d).floor() as usize + 1;
     let h = (k as f64) - nf * d;
@@ -960,26 +936,23 @@ fn ks_marsaglia_cdf(n: usize, d: f64) -> f64 {
     }
 
     // Binary exponentiation Q = H^n
-    let pivot = (k - 1) * m + (k - 1);
-    let mut base = h_mat;
+    let pivot = (k - 1, k - 1);
+    let mut base = so_linalg::mat_from_row_major(&h_mat, m, m)?;
     let mut e_base = 0i32;
-    let mut res = vec![0.0_f64; m * m];
-    for i in 0..m {
-        res[i * m + i] = 1.0;
-    }
+    let mut res = so_linalg::Mat::identity(m, m);
     let mut e_res = 0i32;
     let mut exp = n;
     while exp > 0 {
         if !exp.is_multiple_of(2) {
-            res = mat_mul_flat(&res, &base, m);
+            res = so_linalg::mat_mul(res.as_ref(), base.as_ref())?;
             e_res += e_base;
-            rescale_flat(&mut res, &mut e_res, pivot);
+            rescale_ks(&mut res, &mut e_res, pivot);
         }
         exp >>= 1;
         if exp > 0 {
-            base = mat_mul_flat(&base, &base, m);
+            base = so_linalg::mat_mul(base.as_ref(), base.as_ref())?;
             e_base *= 2;
-            rescale_flat(&mut base, &mut e_base, pivot);
+            rescale_ks(&mut base, &mut e_base, pivot);
         }
     }
 
@@ -991,7 +964,7 @@ fn ks_marsaglia_cdf(n: usize, d: f64) -> f64 {
             e_res -= 140;
         }
     }
-    (s * 10.0_f64.powi(e_res)).clamp(0.0, 1.0)
+    Ok((s * 10.0_f64.powi(e_res)).clamp(0.0, 1.0))
 }
 
 /// Asymptotic Kolmogorov survival function $P(K \ge z)$ using Jacobi-theta transformation
@@ -1087,7 +1060,7 @@ where
             } else if d >= 0.5 || nf * d * d > 4.0 {
                 (2.0 * ks_smirnov_1sided_sf(n, d)).clamp(0.0, 1.0)
             } else if n <= 140 {
-                (1.0 - ks_marsaglia_cdf(n, d)).clamp(0.0, 1.0)
+                (1.0 - ks_marsaglia_cdf(n, d)?).clamp(0.0, 1.0)
             } else {
                 let s = nf.sqrt();
                 let z = (s + 0.12 + 0.11 / s) * d;
@@ -1760,7 +1733,7 @@ mod tests {
         // Exact 1-sample KS for n=2, d=0.6 => P(D+ >= 0.6) = 0.16
         assert!((ks_smirnov_1sided_sf(2, 0.6) - 0.16).abs() < 1e-14);
         // Exact Marsaglia n=1, d=0.75 => P(D < 0.75) = 0.5
-        assert!((ks_marsaglia_cdf(1, 0.75) - 0.5).abs() < 1e-14);
+        assert!((ks_marsaglia_cdf(1, 0.75).unwrap() - 0.5).abs() < 1e-14);
         // Exact CvM asymptotic 5% critical value x = 0.46136 -> sf ~ 0.0500
         assert!((cvm_asymptotic_sf(0.46136) - 0.05).abs() < 1e-4);
 

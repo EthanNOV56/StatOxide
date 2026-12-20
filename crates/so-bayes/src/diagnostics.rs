@@ -946,37 +946,27 @@ struct StackingObjective {
 
 impl ScalarObjective for StackingObjective {
     fn value(&self, w: &[f64]) -> SoResult<f64> {
-        let mut acc = 0.0_f64;
-        for i in 0..self.n_obs {
-            let row = &self.a_row_major[(i * self.n_models)..((i + 1) * self.n_models)];
-            let mut dot = 0.0_f64;
-            for (&ai, &wi) in row.iter().zip(w.iter()) {
-                dot += ai * wi;
-            }
-            acc -= dot.max(1e-300).ln();
-        }
+        let a = so_linalg::mat_ref_row_major(&self.a_row_major, self.n_obs, self.n_models)?;
+        let mut dots = vec![0.0_f64; self.n_obs];
+        so_linalg::mat_vec_mul_into(a, w, &mut dots)?;
+        let acc: f64 = dots.iter().map(|&d| -d.max(1e-300).ln()).sum();
         Ok(acc / (self.n_obs as f64))
     }
 }
 
 impl DiffObjective for StackingObjective {
     fn value_and_grad(&self, w: &[f64], grad: &mut [f64]) -> SoResult<f64> {
-        grad.fill(0.0);
-        let mut acc = 0.0_f64;
+        let a = so_linalg::mat_ref_row_major(&self.a_row_major, self.n_obs, self.n_models)?;
+        let mut dots = vec![0.0_f64; self.n_obs];
+        so_linalg::mat_vec_mul_into(a, w, &mut dots)?;
         let inv_n = 1.0 / (self.n_obs as f64);
-        for i in 0..self.n_obs {
-            let row = &self.a_row_major[(i * self.n_models)..((i + 1) * self.n_models)];
-            let mut dot = 0.0_f64;
-            for (&ai, &wi) in row.iter().zip(w.iter()) {
-                dot += ai * wi;
-            }
-            let safe_dot = dot.max(1e-300);
+        let mut acc = 0.0_f64;
+        for d in &mut dots {
+            let safe_dot = d.max(1e-300);
             acc -= safe_dot.ln();
-            let inv_dot = inv_n / safe_dot;
-            for (gk, &aik) in grad.iter_mut().zip(row.iter()) {
-                *gk -= aik * inv_dot;
-            }
+            *d = -inv_n / safe_dot;
         }
+        so_linalg::mat_vec_mul_into(a.transpose(), &dots, grad)?;
         Ok(acc * inv_n)
     }
 }
@@ -1092,11 +1082,7 @@ pub fn compare_models(
                     }
                     let inv_sum = nf / sum_e.max(1e-300);
                     for (slot, &ord) in boot_elpds.iter_mut().zip(order.iter()) {
-                        let mut tot = 0.0_f64;
-                        for (&dw, &ei) in dir_w.iter().zip(models[ord].1.elpd_i.iter()) {
-                            tot += dw * ei;
-                        }
-                        *slot = tot * inv_sum;
+                        *slot = so_linalg::dot(&dir_w, &models[ord].1.elpd_i)? * inv_sum;
                     }
                     let lse = logsumexp(&boot_elpds);
                     for (acc, &be) in accum.iter_mut().zip(boot_elpds.iter()) {

@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use so_core::{ConfInt, SoError, SoResult, SoRng, validate_positive};
-use so_linalg::{Mat, accurate_mean};
+use so_linalg::{Mat, accurate_mean, compensated_dot};
 use so_special::{NeumaierSum, norm_cdf, norm_isf, norm_ppf};
 
 use crate::evidence::EvidenceReport;
@@ -2112,26 +2112,6 @@ impl fmt::Debug for BootstrapJointEstimate {
     }
 }
 
-fn neumaier_dot(weights: &[f64], vals: &[f64]) -> SoResult<f64> {
-    let mut acc = NeumaierSum::new();
-    for (&w, &v) in weights.iter().zip(vals.iter()) {
-        let prod = w * v;
-        if !prod.is_finite() {
-            return Err(SoError::NumericalInstability(
-                "linear contrast product overflowed to non-finite value".to_owned(),
-            ));
-        }
-        acc.add(prod);
-    }
-    let out = acc.sum();
-    if !out.is_finite() {
-        return Err(SoError::NumericalInstability(
-            "linear contrast sum overflowed to non-finite value".to_owned(),
-        ));
-    }
-    Ok(out)
-}
-
 impl BootstrapJointEstimate {
     fn validate_joint_core(
         plan: &ResamplingPlan,
@@ -2361,9 +2341,9 @@ impl BootstrapJointEstimate {
         let b_len = self.plan.n_replicates();
         let denom = (b_len - 1) as f64;
 
-        let mut means = vec![0.0_f64; p];
         let mut max_abs = vec![0.0_f64; p];
         let mut pre_scales = vec![1.0_f64; p];
+        let mut u_cols: Vec<Vec<f64>> = Vec::with_capacity(p);
         let mut col_buf = Vec::with_capacity(b_len);
         for j in 0..p {
             col_buf.clear();
@@ -2371,34 +2351,32 @@ impl BootstrapJointEstimate {
                 col_buf.push(self.replicates[b * p + j]);
             }
             let mu = accurate_mean(&col_buf).unwrap_or(self.estimates[j]);
-            means[j] = mu;
             let (m_abs, pre) = centered_unit_scale(&col_buf, mu);
             max_abs[j] = m_abs;
             pre_scales[j] = pre;
+            if m_abs == 0.0 {
+                u_cols.push(Vec::new());
+            } else {
+                let mj = pre * mu;
+                u_cols.push(col_buf.iter().map(|&v| (pre * v - mj) / m_abs).collect());
+            }
         }
 
         let mut out = Mat::<f64>::zeros(p, p);
         for j in 0..p {
             let pre_j = pre_scales[j];
-            let mj = pre_j * means[j];
             let sj = max_abs[j];
             if sj == 0.0 {
                 continue;
             }
             for k in j..p {
                 let pre_k = pre_scales[k];
-                let mk = pre_k * means[k];
                 let sk = max_abs[k];
                 if sk == 0.0 {
                     continue;
                 }
-                let mut acc = NeumaierSum::new();
-                for b in 0..b_len {
-                    let uj = (pre_j * self.replicates[b * p + j] - mj) / sj;
-                    let uk = (pre_k * self.replicates[b * p + k] - mk) / sk;
-                    acc.add(uj * uk);
-                }
-                let coeff = (acc.sum() / denom) / (pre_j * pre_k);
+                let dot_jk = compensated_dot(&u_cols[j], &u_cols[k]).unwrap_or(0.0);
+                let coeff = (dot_jk / denom) / (pre_j * pre_k);
                 let scale_prod = sj * sk;
                 let cov = if scale_prod.is_finite() && scale_prod >= f64::MIN_POSITIVE {
                     coeff * scale_prod
@@ -2508,12 +2486,12 @@ impl BootstrapJointEstimate {
                 });
             }
         }
-        let est = neumaier_dot(weights, &self.estimates)?;
+        let est = so_linalg::compensated_dot(weights, &self.estimates)?;
         let b_len = self.plan.n_replicates();
         let mut reps = Vec::with_capacity(b_len);
         for b in 0..b_len {
             let row = &self.replicates[b * p..(b + 1) * p];
-            reps.push(neumaier_dot(weights, row)?);
+            reps.push(so_linalg::compensated_dot(weights, row)?);
         }
         if let Some(dmat) = self.jackknife_deltas.as_deref() {
             let u_len = dmat.len() / p;
@@ -2521,7 +2499,7 @@ impl BootstrapJointEstimate {
             let mut ok = true;
             for u in 0..u_len {
                 let row = &dmat[u * p..(u + 1) * p];
-                match neumaier_dot(weights, row) {
+                match so_linalg::compensated_dot(weights, row) {
                     Ok(v) => deltas.push(v),
                     Err(_) => {
                         ok = false;
@@ -2541,7 +2519,7 @@ impl BootstrapJointEstimate {
             let mut out = Vec::with_capacity(u_len);
             for u in 0..u_len {
                 let row = &jmat[u * p..(u + 1) * p];
-                match neumaier_dot(weights, row) {
+                match so_linalg::compensated_dot(weights, row) {
                     Ok(v) => out.push(v),
                     Err(_) => return None,
                 }

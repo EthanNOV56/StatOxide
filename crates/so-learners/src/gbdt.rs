@@ -1,45 +1,41 @@
 //! Histogram Gradient Boosted Decision Trees backed by the pure-Rust `arborsum-gbdt` engine.
 //!
 //! [`HistGbdtRegressor`] and [`HistGbdtClassifier`] are thin adapters over
-//! `arborsum_gbdt::GbdtBooster`. All histogram quantization, leaf-wise best-first growth,
-//! second-order Newton split search, histogram subtraction, monotone bound propagation,
-//! quantile leaf renewal, and tree traversal execute inside `arborsum-core` / `arborsum-gbdt`.
+//! `arborsum_gbdt::GbdtBooster` running in native `f64` (`GradHessPrecision::F64`). All histogram
+//! quantization, leaf-wise best-first growth, second-order Newton split search, histogram
+//! subtraction, monotone bound propagation, quantile leaf renewal, relative-tolerance early
+//! stopping, and tree traversal execute inside `arborsum-core` / `arborsum-gbdt`.
 //!
 //! The adapter owns only:
 //!
 //! - strict `f64` input validation (`NaN`/`±inf` rejection, weight and target domains);
-//! - the `f64` → `f32` target normalization `t_i = (y_i - a) / s` with a data anchor `a`
-//!   (lower median of the training targets) and data scale `s = max_i |y_i - a|`, so that the
-//!   `f32` targets handed to `arborsum` are bit-identical under positive rescaling and exact
-//!   shifts of `y`, and predictions are mapped back in `f64` as `a + s * f`;
-//! - unit-consistent mapping of `reg_alpha`, `min_split_gain`, `min_child_weight`, `reg_lambda`,
-//!   and Huber `delta` into normalized target and weight units;
-//! - the deterministic early-stopping holdout split and best-iteration selection (including the
-//!   zero-tree baseline);
-//! - serde persistence of the fitted ensemble through `.arbor` v1 bytes.
+//! - lossless power-of-two target/weight conditioning (identity inside `[1e-100, 1e100]` when
+//!   `max_abs_y <= 1e6 * y_span`, and exact anchor shift + `2^k` exponent scaling outside that
+//!   regime so extreme targets up to `±1.5e308` and subnormals `5e-324` stay overflow- and
+//!   underflow-free);
+//! - deterministic early-stopping holdout splitting;
+//! - serde persistence of the fitted ensemble through `.arbor` binary bytes.
 
 use arborsum_core::config::{MAX_LEAF_WISE_DEPTH, MAX_LEAF_WISE_LEAVES};
 use arborsum_core::{
-    ArborError, BinningConfig, BoostingConfig, ColMajorView, DeterminismConfig, MAX_POOL_THREADS,
-    ObjectiveSpec, ParallelismConfig, PostTransform, RegularizationConfig, RowBlockView,
-    RowMajorView, ThreadPool, TreeEnsemble, TreeGrowthConfig, TreeGrowthPolicy,
+    BinningConfig, BoostingConfig, DeterminismConfig, GradHessPrecision, ObjectiveSpec,
+    ParallelismConfig, PostTransform, RegularizationConfig, ThreadPool, TreeEnsemble,
+    TreeGrowthConfig, TreeGrowthPolicy,
 };
-use arborsum_gbdt::{BuiltinMetric, EvalSet, EvalTargets, FitOptions, GbdtBooster, Metric};
+use arborsum_gbdt::{EvalSet, FitOptions, GbdtBooster};
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, SoRng, validate_non_negative, validate_positive};
-use so_linalg::MatRef;
+use so_linalg::{MatRef, scale_by_pow2_exp};
 use so_special::expit;
 
+use crate::arbor::{
+    ConditionedWeights, TargetConditioner, arbor_ensemble_serde, arbor_err, arbor_threads,
+    condition_weights_pow2, feature_block, predict_ensemble_raw, scale_nonneg_pow2,
+};
 use crate::traits::{ClassifierFactory, Predictor, ProbPredictor, RegressorFactory};
 use crate::utils::{
     clip_prob, normalize_importances, validate_binary_targets, validate_predict_x, validate_xyw,
 };
-
-/// Minimum `rows * trees` prediction work before spawning a multi-thread `arborsum` pool.
-const PREDICT_PARALLEL_WORK: usize = 1 << 16;
-
-/// Positive observation weights inside this closed range are passed to `arborsum` unchanged.
-const WEIGHT_PASSTHROUGH_RANGE: (f64, f64) = (1e-18, 1e18);
 
 /// Loss function for [`HistGbdtRegressor`] and [`HistGbdtClassifier`].
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
@@ -234,114 +230,6 @@ impl GbdtConfig {
 // Adapter helpers
 // ============================================================================
 
-/// Map a structured `arborsum` failure onto the closest [`SoError`] variant.
-fn arbor_err(context: &str, err: ArborError) -> SoError {
-    match err {
-        ArborError::InvalidConfig { field, reason } => {
-            SoError::InvalidInput(format!("{context}: invalid `{field}`: {reason}"))
-        }
-        ArborError::ShapeMismatch {
-            context: inner,
-            expected,
-            actual,
-        } => SoError::DimensionMismatch {
-            context: format!("{context} ({inner})"),
-            expected,
-            actual,
-        },
-        ArborError::InvalidFloat {
-            context: inner,
-            index,
-            value,
-        } => SoError::NumericalInstability(format!(
-            "{context}: invalid float in {inner} at index {index}: {value}"
-        )),
-        ArborError::InvalidData {
-            context: inner,
-            reason,
-        } => SoError::InvalidInput(format!("{context} ({inner}): {reason}")),
-        ArborError::Io {
-            context: inner,
-            message,
-        } => SoError::InvalidInput(format!("{context} ({inner}): {message}")),
-    }
-}
-
-/// Thread budget for an `arborsum` pool: `1` inside an outer Rayon worker (no nested
-/// oversubscription), otherwise the current Rayon budget.
-fn arbor_threads() -> usize {
-    if rayon::current_thread_index().is_some() {
-        1
-    } else {
-        rayon::current_num_threads().clamp(1, MAX_POOL_THREADS)
-    }
-}
-
-/// Exact power of two `2^k` for `k` clamped into the normal binary64 exponent range.
-fn pow2(k: i32) -> f64 {
-    let biased = (k.clamp(-1022, 1023) + 1023) as u64;
-    f64::from_bits(biased << 52)
-}
-
-/// Unbiased binary exponent of a finite positive normal or subnormal value.
-fn binary_exponent(v: f64) -> i32 {
-    let bits = v.to_bits();
-    let biased = ((bits >> 52) & 0x7ff) as i32;
-    if biased == 0 {
-        63 - bits.leading_zeros() as i32 - 1074
-    } else {
-        biased - 1023
-    }
-}
-
-/// Scale a validated non-negative hyperparameter `coeff * value * w_factor / grad_unit^power`
-/// (with `grad_unit = unit * (2 if doubled else 1)`) without intermediate overflow/underflow
-/// or silent `NaN -> 0.0` masking.
-fn scale_nonneg_param(
-    coeff: f64,
-    value: f64,
-    w_factor: f64,
-    unit: f64,
-    doubled: bool,
-    power: u8,
-) -> f64 {
-    if value == 0.0 {
-        return 0.0;
-    }
-    let div2 = if doubled { 0.5 } else { 1.0 };
-    let direct = match power {
-        0 => {
-            let p = coeff * value * w_factor;
-            p.is_normal().then_some(p)
-        }
-        1 => {
-            let q1 = value / unit;
-            let q2 = q1 * w_factor;
-            let q3 = coeff * div2 * q2;
-            (q1.is_normal() && q2.is_normal() && q3.is_normal()).then_some(q3)
-        }
-        _ => {
-            let q1 = value / unit;
-            let q2 = q1 * w_factor;
-            let q3 = q2 / unit;
-            let q4 = coeff * div2 * div2 * q3;
-            (q1.is_normal() && q2.is_normal() && q3.is_normal() && q4.is_normal()).then_some(q4)
-        }
-    };
-    if let Some(v) = direct {
-        return v;
-    }
-    let ln_unit = unit.ln() + if doubled { std::f64::consts::LN_2 } else { 0.0 };
-    let ln_val = coeff.ln() + value.ln() + w_factor.ln() - f64::from(power) * ln_unit;
-    if ln_val >= f64::MAX.ln() {
-        f64::MAX
-    } else if ln_val < -745.0 {
-        0.0
-    } else {
-        ln_val.exp().min(f64::MAX)
-    }
-}
-
 /// Gather `values[rows]` (or clone `values` when `rows` is `None`).
 fn gather<T: Copy>(values: &[T], rows: Option<&[usize]>) -> Vec<T> {
     match rows {
@@ -350,182 +238,29 @@ fn gather<T: Copy>(values: &[T], rows: Option<&[usize]>) -> Vec<T> {
     }
 }
 
-/// Borrow either native layout, packing only selected rows or unsupported strides.
-fn feature_block<'a>(
-    x: MatRef<'a, f64>,
-    rows: Option<&[usize]>,
-    scratch: &'a mut Vec<f64>,
-) -> SoResult<RowBlockView<'a>> {
-    let p = x.ncols();
-    let n = rows.map_or(x.nrows(), <[usize]>::len);
-    let map_error = |e| arbor_err("HistGbdt::feature_block", e);
-    if rows.is_none() {
-        if let Some(data) = x.try_as_row_major_slice() {
-            return RowMajorView::try_new(data, n, p)
-                .map(RowBlockView::RowMajorF64)
-                .map_err(map_error);
-        }
-        if let Some((data, stride)) = x.try_strided_col_major() {
-            return ColMajorView::try_new_strided(data, n, p, stride)
-                .map(RowBlockView::ColMajorF64)
-                .map_err(map_error);
-        }
-    }
-    scratch.clear();
-    scratch.reserve(n * p);
-    for j in 0..p {
-        if let Some(indices) = rows {
-            scratch.extend(indices.iter().map(|&i| x[(i, j)]));
-        } else {
-            scratch.extend((0..n).map(|i| x[(i, j)]));
-        }
-    }
-    ColMajorView::try_new(scratch, n, p)
-        .map(RowBlockView::ColMajorF64)
-        .map_err(map_error)
-}
-
-/// Exact affine target normalization `t = (y - shift) / s`, where `s = unit_scale` normally
-/// and `s = 2 * unit_scale` (`pre_halved = true`) when `max_i |y_i| > 1e307` so differences
-/// never overflow binary64 while subnormal targets stay unhalved and exact.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-struct TargetScale {
-    shift: f64,
-    unit_scale: f64,
-    pre_halved: bool,
-}
-
-impl TargetScale {
-    /// Identity map (`t = y`), used for binary classification targets in `[0, 1]`.
-    const IDENTITY: Self = Self {
-        shift: 0.0,
-        unit_scale: 1.0,
-        pre_halved: false,
-    };
-
-    /// Anchor at the weighted lower median of the positive-weight training targets (the
-    /// smallest `y` whose cumulative equilibrated weight reaches half the total) and scale by
-    /// their maximum absolute deviation, so integer weights and replicated rows yield identical
-    /// normalizations without cumulative-weight overflow.
-    fn from_targets(y: &[f64], weights: Option<&[f32]>) -> Self {
-        let mut pairs: Vec<(f64, f64)> = match weights {
-            Some(w) => y
-                .iter()
-                .zip(w.iter())
-                .filter(|&(_, &wi)| wi > 0.0)
-                .map(|(&v, &wi)| (v, f64::from(wi)))
-                .collect(),
-            None => y.iter().map(|&v| (v, 1.0)).collect(),
-        };
-        pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        let half_total = 0.5 * pairs.iter().map(|&(_, wi)| wi).sum::<f64>();
-        let mut cum = 0.0_f64;
-        let mut shift = pairs.last().map_or(0.0, |&(v, _)| v);
-        for &(v, wi) in &pairs {
-            cum += wi;
-            if cum >= half_total {
-                shift = v;
-                break;
-            }
-        }
-        let max_abs = pairs.iter().fold(0.0_f64, |acc, &(v, _)| acc.max(v.abs()));
-        let pre_halved = max_abs > 1.0e307;
-        let unit_scale = if pre_halved {
-            let half_shift = 0.5 * shift;
-            pairs.iter().fold(0.0_f64, |acc, &(v, _)| {
-                acc.max((0.5 * v - half_shift).abs())
-            })
-        } else {
-            pairs
-                .iter()
-                .fold(0.0_f64, |acc, &(v, _)| acc.max((v - shift).abs()))
-        };
-        Self {
-            shift,
-            unit_scale,
-            pre_halved,
-        }
-    }
-
-    /// Normalized `f32` target (extreme holdout targets outside the training span are clamped to
-    /// the finite `f32` range).
-    #[inline]
-    fn normalize(self, y: f64) -> f32 {
-        let t = if self.pre_halved {
-            (0.5 * y - 0.5 * self.shift) / self.unit_scale
-        } else {
-            let diff = y - self.shift;
-            if diff.is_finite() {
-                diff / self.unit_scale
-            } else {
-                (0.5 * y - 0.5 * self.shift) / (0.5 * self.unit_scale)
-            }
-        };
-        t.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
-    }
-
-    #[inline]
-    fn denormalize(self, raw: f64) -> f64 {
-        if self.pre_halved {
-            let d = raw * self.unit_scale;
-            (self.shift + d) + d
-        } else {
-            self.shift + raw * self.unit_scale
-        }
-    }
-}
-
-/// Scaling factor `c` applied to observation weights before the `f32` cast (`1.0` when every
-/// positive weight already lies inside [`WEIGHT_PASSTHROUGH_RANGE`], exact `1 / hi` for uniform
-/// extreme weights, and an exact power of two otherwise).
-fn weight_factor(w: &[f64]) -> f64 {
-    let (mut lo, mut hi) = (f64::INFINITY, 0.0_f64);
-    for &v in w.iter().filter(|&&v| v > 0.0) {
-        lo = lo.min(v);
-        hi = hi.max(v);
-    }
-    if hi == 0.0 || (lo >= WEIGHT_PASSTHROUGH_RANGE.0 && hi <= WEIGHT_PASSTHROUGH_RANGE.1) {
-        1.0
-    } else if lo == hi {
-        let inv = 1.0 / hi;
-        if inv.is_finite() && inv > 0.0 {
-            inv
-        } else {
-            pow2(-binary_exponent(hi))
-        }
-    } else {
-        pow2(-binary_exponent(hi))
-    }
-}
-
-/// Build the validated `arborsum` configuration in normalized target and weight units.
+/// Build the validated `arborsum` configuration in conditioned `f64` target and weight units.
 fn boosting_config(
     config: &GbdtConfig,
-    scale: TargetScale,
-    w_factor: f64,
+    cond: TargetConditioner,
+    w_exp: i32,
     n_train: usize,
     threads: usize,
     early_stopping: bool,
-) -> SoResult<(BoostingConfig, ObjectiveSpec)> {
+) -> SoResult<BoostingConfig> {
     const CTX: &str = "HistGbdt::fit";
-    let (objective, grad_unit, grad_doubled) = match config.loss {
-        GbdtLoss::Squared => (ObjectiveSpec::L2, scale.unit_scale, scale.pre_halved),
-        GbdtLoss::LogLoss => (ObjectiveSpec::BinaryLogLoss, 1.0, false),
+    let (objective, grad_y_exp) = match config.loss {
+        GbdtLoss::Squared => (ObjectiveSpec::L2, cond.y_exp),
+        GbdtLoss::LogLoss => (ObjectiveSpec::BinaryLogLoss, 0),
         GbdtLoss::Huber { delta } => {
-            let delta_n =
-                scale_nonneg_param(1.0, delta, 1.0, scale.unit_scale, scale.pre_halved, 1);
-            if delta_n <= 0.0 {
+            let delta_n = scale_by_pow2_exp(delta, cond.y_exp);
+            if !delta_n.is_finite() || delta_n <= 0.0 {
                 return Err(SoError::InvalidInput(format!(
-                    "{CTX}: Huber delta {delta} underflows relative to the target scale"
+                    "{CTX}: Huber delta {delta} underflows or overflows relative to the target scale"
                 )));
             }
-            (
-                ObjectiveSpec::Huber { delta: delta_n },
-                scale.unit_scale,
-                scale.pre_halved,
-            )
+            (ObjectiveSpec::Huber { delta: delta_n }, cond.y_exp)
         }
-        GbdtLoss::Quantile { tau } => (ObjectiveSpec::Quantile { alpha: tau }, 1.0, false),
+        GbdtLoss::Quantile { tau } => (ObjectiveSpec::Quantile { alpha: tau }, 0),
     };
 
     let n_estimators = u32::try_from(config.n_estimators).map_err(|_| {
@@ -540,15 +275,13 @@ fn boosting_config(
             config.max_leaves
         ))
     })?;
-    // Split-stage units: gradients scale with `grad_unit`, Hessians and weights with `w_factor`;
-    // `arborsum` gains are `-2 * delta_obj`, hence the factor `2` on `min_split_gain`.
-    let min_split_gain = scale_nonneg_param(
-        2.0,
+    // Split-stage units: gradients scale with `2^grad_y_exp`, Hessians/weights with `2^w_exp`;
+    // `arborsum` gains are `-2 * delta_obj`, hence `+1` in the exponent on `min_split_gain`.
+    let min_split_gain = scale_nonneg_pow2(
         config.min_split_gain,
-        w_factor,
-        grad_unit,
-        grad_doubled,
-        2,
+        1_i32
+            .saturating_add(w_exp)
+            .saturating_add(grad_y_exp.saturating_mul(2)),
     );
     let policy = TreeGrowthPolicy::LeafWise {
         num_leaves,
@@ -559,32 +292,14 @@ fn boosting_config(
     let growth = TreeGrowthConfig::new()
         .with_policy(policy)
         .with_min_child_samples(u32::try_from(config.min_child_samples).unwrap_or(u32::MAX))
-        .with_min_child_weight(scale_nonneg_param(
-            1.0,
-            config.min_child_weight,
-            w_factor,
-            1.0,
-            false,
-            0,
-        ))
+        .with_min_child_weight(scale_nonneg_pow2(config.min_child_weight, w_exp))
         .with_min_split_gain(min_split_gain);
     let regularization = RegularizationConfig::new()
-        .with_reg_alpha(scale_nonneg_param(
-            1.0,
+        .with_reg_alpha(scale_nonneg_pow2(
             config.reg_alpha,
-            w_factor,
-            grad_unit,
-            grad_doubled,
-            1,
+            w_exp.saturating_add(grad_y_exp),
         ))
-        .with_reg_lambda(scale_nonneg_param(
-            1.0,
-            config.reg_lambda,
-            w_factor,
-            1.0,
-            false,
-            0,
-        ));
+        .with_reg_lambda(scale_nonneg_pow2(config.reg_lambda, w_exp));
     let binning = BinningConfig::new()
         .with_max_bin(u16::try_from(config.max_bins).unwrap_or(255))
         .with_min_data_in_bin(1)
@@ -598,8 +313,9 @@ fn boosting_config(
         None
     };
 
-    let cfg = BoostingConfig::default()
+    Ok(BoostingConfig::default()
         .with_objective(objective)
+        .with_grad_hess_precision(GradHessPrecision::F64)
         .with_n_estimators(n_estimators)
         .with_learning_rate(config.learning_rate)
         .with_subsample(config.subsample)
@@ -614,44 +330,7 @@ fn boosting_config(
                 .with_deterministic(true),
         )
         .with_monotone_constraints(config.monotone_constraints.clone())
-        .with_early_stopping_rounds(early_stopping_rounds);
-    Ok((cfg, objective))
-}
-
-/// ArborSum tracks strict improvements, including iteration zero. Present near ties
-/// as ties so the original relative tolerance applies to both patience and rollback.
-#[derive(Debug)]
-struct HoldoutLoss {
-    metric: BuiltinMetric,
-    best: std::sync::Mutex<Option<f64>>,
-}
-
-impl Metric for HoldoutLoss {
-    fn name(&self) -> &'static str {
-        self.metric.name()
-    }
-    fn validate_targets(&self, eval: &EvalTargets<'_>, n: usize) -> Result<(), ArborError> {
-        self.metric.validate_targets(eval, n)
-    }
-    fn evaluate(
-        &self,
-        raw: &[f64],
-        eval: &EvalTargets<'_>,
-        pool: &ThreadPool,
-    ) -> Result<f64, ArborError> {
-        let loss = self.metric.evaluate(raw, eval, pool)?;
-        let mut best = self.best.lock().map_err(|_| ArborError::InvalidData {
-            context: "HistGbdt::holdout",
-            reason: "validation state poisoned".to_owned(),
-        })?;
-        if let Some(prev) = *best
-            && loss >= prev - 64.0 * f64::EPSILON * prev.abs()
-        {
-            return Ok(if loss < prev { prev } else { loss });
-        }
-        *best = Some(loss);
-        Ok(loss)
-    }
+        .with_early_stopping_rounds(early_stopping_rounds))
 }
 
 /// Split indices into deterministic `(train_rows, val_rows)` when early stopping is active.
@@ -692,38 +371,59 @@ fn split_train_val(
     (perm, val)
 }
 
-/// Serde bridge persisting a [`TreeEnsemble`] as `.arbor` v1 bytes.
-mod arbor_bytes {
-    use arborsum_core::TreeEnsemble;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    pub(super) fn serialize<S: Serializer>(
-        ensemble: &TreeEnsemble,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        ensemble.to_arbor_bytes().serialize(serializer)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<TreeEnsemble, D::Error> {
-        let bytes = Vec::<u8>::deserialize(deserializer)?;
-        TreeEnsemble::from_arbor_bytes(&bytes).map_err(serde::de::Error::custom)
-    }
+#[derive(Deserialize)]
+struct RawGbdtEnsembleCore {
+    n_features: usize,
+    #[serde(with = "arbor_ensemble_serde")]
+    ensemble: TreeEnsemble,
+    cond: TargetConditioner,
+    feature_importances: Vec<f64>,
+    best_iteration: usize,
+    config: GbdtConfig,
 }
 
 /// Fitted boosted ensemble shared by the regressor and the classifier.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawGbdtEnsembleCore")]
 struct GbdtEnsembleCore {
     n_features: usize,
     /// Kept trees (truncated to the selected best iteration) with raw (identity) margins in
-    /// normalized target units.
-    #[serde(with = "arbor_bytes")]
+    /// conditioned target units.
+    #[serde(with = "arbor_ensemble_serde")]
     ensemble: TreeEnsemble,
-    scale: TargetScale,
+    cond: TargetConditioner,
     feature_importances: Vec<f64>,
     best_iteration: usize,
     config: GbdtConfig,
+}
+
+impl TryFrom<RawGbdtEnsembleCore> for GbdtEnsembleCore {
+    type Error = String;
+
+    fn try_from(raw: RawGbdtEnsembleCore) -> Result<Self, Self::Error> {
+        if raw.ensemble.n_features() != raw.n_features {
+            return Err(format!(
+                "GbdtEnsembleCore: ensemble.n_features() ({}) != n_features ({})",
+                raw.ensemble.n_features(),
+                raw.n_features
+            ));
+        }
+        if raw.feature_importances.len() != raw.n_features {
+            return Err(format!(
+                "GbdtEnsembleCore: feature_importances.len() ({}) != n_features ({})",
+                raw.feature_importances.len(),
+                raw.n_features
+            ));
+        }
+        Ok(Self {
+            n_features: raw.n_features,
+            ensemble: raw.ensemble,
+            cond: raw.cond,
+            feature_importances: raw.feature_importances,
+            best_iteration: raw.best_iteration,
+            config: raw.config,
+        })
+    }
 }
 
 impl GbdtEnsembleCore {
@@ -741,32 +441,13 @@ impl GbdtEnsembleCore {
         }
         config.validate(p, for_classification)?;
 
-        // Equilibrate weights upfront and drop zero-weight (or `f32`-underflowed-weight) rows so
-        // holdout splitting, normalization, binning, and `min_child_samples` operate strictly on
-        // positive-weight observations.
-        let (w_factor, active_rows, active_w_f32): (f64, Option<Vec<usize>>, Option<Vec<f32>>) =
-            match weights {
-                Some(w) => {
-                    let factor = weight_factor(w);
-                    let mut rows = Vec::with_capacity(n);
-                    let mut wf = Vec::with_capacity(n);
-                    for (i, &wi) in w.iter().enumerate() {
-                        let scaled = (wi * factor) as f32;
-                        if scaled > 0.0 {
-                            rows.push(i);
-                            wf.push(scaled);
-                        }
-                    }
-                    if rows.is_empty() {
-                        return Err(SoError::InvalidInput(format!(
-                            "{CTX}: no observation retains positive weight after f32 equilibration"
-                        )));
-                    }
-                    let subset = if rows.len() == n { None } else { Some(rows) };
-                    (factor, subset, Some(wf))
-                }
-                None => (1.0, None, None),
-            };
+        // Drop zero-weight rows upfront and apply exact power-of-two weight conditioning only
+        // when weights lie outside `[1e-100, 1e100]`.
+        let ConditionedWeights {
+            w_exp,
+            active_rows,
+            weights: active_w,
+        } = condition_weights_pow2(CTX, weights, n)?;
         let n_active = active_rows.as_ref().map_or(n, Vec::len);
         let y_active = gather(y, active_rows.as_deref());
 
@@ -788,21 +469,21 @@ impl GbdtEnsembleCore {
         let tr_local_ref = tr_local.as_deref();
         let y_tr = gather(&y_active, tr_local_ref);
         let n_tr = y_tr.len();
-        let w_tr_f32 = active_w_f32.as_deref().map(|wf| gather(wf, tr_local_ref));
+        let w_tr = active_w.as_deref().map(|wf| gather(wf, tr_local_ref));
 
-        let scale = if for_classification {
-            TargetScale::IDENTITY
+        let (cond, is_const) = if for_classification {
+            (TargetConditioner::IDENTITY, false)
         } else {
-            TargetScale::from_targets(&y_tr, w_tr_f32.as_deref())
+            TargetConditioner::from_targets(&y_tr, w_tr.as_deref())
         };
-        if scale.unit_scale == 0.0 {
-            // Constant regression targets: the exact fit is the constant `shift`.
+        if is_const {
+            // Constant regression targets: the exact fit is the constant `cond.shift`.
             let ensemble = TreeEnsemble::try_empty(p, vec![0.0], PostTransform::Identity)
                 .map_err(|e| arbor_err(CTX, e))?;
             return Ok(Self {
                 n_features: p,
                 ensemble,
-                scale,
+                cond,
                 feature_importances: vec![0.0; p],
                 best_iteration: 0,
                 config: config.clone(),
@@ -810,8 +491,7 @@ impl GbdtEnsembleCore {
         }
 
         let threads = arbor_threads();
-        let (boost_cfg, objective) =
-            boosting_config(config, scale, w_factor, n_tr, threads, has_val)?;
+        let boost_cfg = boosting_config(config, cond, w_exp, n_tr, threads, has_val)?;
         let booster = GbdtBooster::new(boost_cfg).map_err(|e| arbor_err(CTX, e))?;
         let pool = ThreadPool::new(threads).map_err(|e| arbor_err(CTX, e))?;
 
@@ -828,49 +508,46 @@ impl GbdtEnsembleCore {
         let x_val_rows = map_to_orig(&val_local);
 
         let mut train_buf = Vec::new();
-        let train_view = feature_block(x, x_tr_rows.as_deref(), &mut train_buf)?;
-        let t_tr: Vec<f32> = y_tr.iter().map(|&v| scale.normalize(v)).collect();
+        let train_view = feature_block(CTX, x, x_tr_rows.as_deref(), &mut train_buf)?;
+        let t_tr: Vec<f64> = if cond.is_identity() {
+            y_tr
+        } else {
+            y_tr.iter().map(|&v| cond.normalize(v)).collect()
+        };
 
         let mut val_buf = Vec::new();
-        let t_val: Vec<f32> = val_local
+        let t_val: Vec<f64> = val_local
             .iter()
-            .map(|&k| scale.normalize(y_active[k]))
+            .map(|&k| cond.normalize(y_active[k]))
             .collect();
-        let w_val_f32 = active_w_f32
-            .as_deref()
-            .map(|wf| gather(wf, Some(&val_local)));
+        let w_val = active_w.as_deref().map(|wf| gather(wf, Some(&val_local)));
 
-        let metric;
-        let mut options = FitOptions::new();
-        if let Some(w) = w_tr_f32.as_deref() {
-            options = options.with_sample_weight(w);
+        let mut options = FitOptions::new().with_early_stopping_rtol(64.0 * f64::EPSILON);
+        if let Some(w) = w_tr.as_deref() {
+            options = options.with_sample_weight_f64(w);
         }
         if has_val {
-            let val_view = feature_block(x, Some(&x_val_rows), &mut val_buf)?;
-            metric = HoldoutLoss {
-                metric: BuiltinMetric::default_for_objective(&objective)
-                    .map_err(|e| arbor_err(CTX, e))?,
-                best: std::sync::Mutex::new(None),
-            };
-            let mut eval_set = EvalSet::from_block(val_view, &t_val).with_metric(&metric);
-            if let Some(w) = w_val_f32.as_deref() {
-                eval_set = eval_set.with_sample_weight(w);
+            let val_view = feature_block(CTX, x, Some(&x_val_rows), &mut val_buf)?;
+            let mut eval_set = EvalSet::from_block_f64(val_view, &t_val);
+            if let Some(w) = w_val.as_deref() {
+                eval_set = eval_set.with_sample_weight_f64(w);
             }
             options = options.with_eval_set(eval_set);
         }
+
         let model = booster
-            .fit_block_with_pool(train_view, &t_tr, options, &pool)
+            .fit_block_f64_with_pool(train_view, &t_tr, options, &pool)
             .map_err(|e| arbor_err(CTX, e))?;
 
-        let ensemble = model.ensemble().clone();
-        let kept = ensemble.num_trees();
         let mut feature_importances = model.feature_importance_gain().to_vec();
         normalize_importances(&mut feature_importances);
+        let ensemble = model.into_ensemble();
+        let kept = ensemble.num_trees();
 
         Ok(Self {
             n_features: p,
             ensemble,
-            scale,
+            cond,
             feature_importances,
             best_iteration: kept,
             config: config.clone(),
@@ -879,34 +556,9 @@ impl GbdtEnsembleCore {
 
     fn predict_raw(&self, x: MatRef<'_, f64>) -> SoResult<Vec<f64>> {
         const CTX: &str = "HistGbdt::predict";
-        let n = x.nrows();
-        if n == 0 {
-            return Ok(Vec::new());
-        }
-        let mut scratch = Vec::new();
-        let block = feature_block(x, None, &mut scratch)?;
-        let work = n.saturating_mul(self.ensemble.num_trees().max(1));
-        let threads = if work < PREDICT_PARALLEL_WORK {
-            1
-        } else {
-            arbor_threads()
-        };
-        let mut preds = if let RowBlockView::RowMajorF64(view) = block
-            && threads == 1
-        {
-            let mut out = vec![0.0; n];
-            self.ensemble
-                .predict_row_major_f64_seq_into(view, true, &mut out)
-                .map_err(|e| arbor_err(CTX, e))?;
-            out
-        } else {
-            let pool = ThreadPool::new(threads).map_err(|e| arbor_err(CTX, e))?;
-            self.ensemble
-                .predict_block(block, true, &pool)
-                .map_err(|e| arbor_err(CTX, e))?
-        };
+        let mut preds = predict_ensemble_raw(CTX, &self.ensemble, x, true)?;
         for pred in &mut preds {
-            *pred = self.scale.denormalize(*pred);
+            *pred = self.cond.denormalize(*pred);
             if !pred.is_finite() {
                 return Err(SoError::NumericalInstability(format!(
                     "{CTX}: prediction overflowed finite f64 range"
@@ -1136,6 +788,7 @@ impl ClassifierFactory for HistGbdtClassifierFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arborsum_core::RowBlockView;
     use so_linalg::Mat;
 
     #[test]
@@ -1152,10 +805,10 @@ mod tests {
             .map_err(so_linalg::map_error)?;
         let mut scratch = Vec::new();
         assert!(
-            matches!(feature_block(row_view,None,&mut scratch)?,RowBlockView::RowMajorF64(view) if view.data().as_ptr()==row.as_ptr())
+            matches!(feature_block("test", row_view, None, &mut scratch)?, RowBlockView::RowMajorF64(view) if view.data().as_ptr() == row.as_ptr())
         );
         assert!(
-            matches!(feature_block(padded_view,None,&mut scratch)?,RowBlockView::ColMajorF64(view) if view.col_stride()==n+3)
+            matches!(feature_block("test", padded_view, None, &mut scratch)?, RowBlockView::ColMajorF64(view) if view.col_stride() == n + 3)
         );
         assert_eq!(scratch.capacity(), 0);
         let cfg = GbdtConfig {
@@ -1172,20 +825,6 @@ mod tests {
             HistGbdtRegressor::fit(row_view, &y, None, &cfg)?.predict(row_view)?,
             expected
         );
-        Ok(())
-    }
-
-    #[test]
-    fn holdout_tolerance_preserves_first_near_tie() -> Result<(), ArborError> {
-        let loss = HoldoutLoss {
-            metric: BuiltinMetric::default_for_objective(&ObjectiveSpec::L2)?,
-            best: std::sync::Mutex::new(None),
-        };
-        let pool = ThreadPool::new(1)?;
-        let eval = EvalTargets::new(&[0.0]);
-        assert_eq!(loss.evaluate(&[1.0], &eval, &pool)?, 1.0);
-        assert_eq!(loss.evaluate(&[1.0 - f64::EPSILON], &eval, &pool)?, 1.0);
-        assert_eq!(loss.evaluate(&[0.5], &eval, &pool)?, 0.5);
         Ok(())
     }
 

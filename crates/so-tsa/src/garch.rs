@@ -12,7 +12,11 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, SoRng, VcovKind, validate_finite_slice};
 use so_dist::{ContinuousDist, GeneralizedError, HansenSkewT, Normal, StudentT};
-use so_linalg::{CholeskySolver, Mat, MatRef, col_ref_from_slice, validate_finite_mat};
+use so_linalg::{
+    CholeskySolver, Mat, MatRef, col_ref_from_slice, frobenius_norm, gram_xtx, inf_norm,
+    mat_axpy_in_place, mat_scal_in_place, mat_vec_mul, neumaier_sum, scal, syr_into,
+    validate_finite_mat,
+};
 use so_optim::{
     Bounds, FiniteDiffObjective, LbfgsConfig, NelderMeadConfig, OptimConfig, ScalarObjective,
     TwiceDiffObjective, minimize_lbfgs, minimize_lbfgs_b, nelder_mead,
@@ -22,7 +26,8 @@ use so_special::{NeumaierSum, lgamma, norm_sf};
 
 use crate::utils::{
     EquilibratedCholesky, SQRT_2_OVER_PI, exact_pow2_scale, info_criteria, invert_symmetric_safe,
-    mean_slice, quad_aba_t, serde_mat, serde_vec_mat, symmetrize, validate_series, variance_slice,
+    mean_slice, quad_aba_t, safe_compensated_dot, safe_norm_sq, serde_mat, serde_vec_mat,
+    symmetrize, validate_series, variance_slice,
 };
 
 /// Conditional mean equation specification for [`GarchModel`].
@@ -819,14 +824,15 @@ fn garch_loglik_contributions(
     let vol_p = &params[k_mean..(k_mean + n_vol)];
     let dist_p = &params[(k_mean + n_vol)..];
 
-    let mut resid = Vec::with_capacity(n);
-    for (t, &yt) in y_eff.iter().enumerate() {
-        let mut mu = 0.0_f64;
-        for (j, &mj) in mean_p.iter().enumerate() {
-            mu += x_mean[(t, j)] * mj;
+    let resid = if k_mean > 0 {
+        let mut mu = mat_vec_mul(x_mean, mean_p).ok()?;
+        for (slot, &yt) in mu.iter_mut().zip(y_eff.iter()) {
+            *slot = yt - *slot;
         }
-        resid.push(yt - mu);
-    }
+        mu
+    } else {
+        y_eff.to_vec()
+    };
 
     let backcast = ewma_backcast(&resid);
     let h = compute_variance_path(&resid, config.vol, vol_p, backcast)?;
@@ -1157,7 +1163,7 @@ impl GarchModel {
         let n_params = param_names.len();
 
         let raw_sd = variance_slice(&y_eff, 1).sqrt();
-        let raw_max_abs = y_eff.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        let raw_max_abs = inf_norm(&y_eff);
         if !raw_sd.is_finite() || raw_sd <= 0.0 || raw_sd <= 64.0 * f64::EPSILON * raw_max_abs {
             return Err(SoError::InvalidInput(
                 "GarchModel::fit requires non-constant series with positive variance".to_owned(),
@@ -1168,7 +1174,8 @@ impl GarchModel {
         // scale-equivariant optimization, score evaluation, and Bollerslev-Wooldridge QML inference.
         let scale = exact_pow2_scale(raw_sd);
         let inv_scale = 1.0 / scale;
-        let y_scaled: Vec<f64> = y_eff.iter().map(|&v| v * inv_scale).collect();
+        let mut y_scaled = y_eff.clone();
+        scal(inv_scale, &mut y_scaled);
         let exog_start = match &config.mean {
             MeanSpec::Zero => 0,
             MeanSpec::Constant => 1,
@@ -1177,14 +1184,13 @@ impl GarchModel {
         };
         let n_exog = k_mean.saturating_sub(exog_start);
         let mut exog_scales = Vec::with_capacity(n_exog);
+        let inv_sqrt_n = 1.0 / (n_eff as f64).sqrt();
         for ej in 0..n_exog {
-            let c = exog_start + ej;
-            let mut ss = 0.0_f64;
-            for r in 0..n_eff {
-                let v = x_mean[(r, c)];
-                ss += v * v;
-            }
-            exog_scales.push(exact_pow2_scale((ss / (n_eff as f64)).sqrt()));
+            let col = x_mean
+                .as_ref()
+                .col(exog_start + ej)
+                .map_err(so_linalg::map_error)?;
+            exog_scales.push(exact_pow2_scale(frobenius_norm(col)? * inv_sqrt_n));
         }
         let x_scaled = Mat::from_fn(n_eff, k_mean, |r, c| {
             if c >= exog_start {
@@ -1210,10 +1216,10 @@ impl GarchModel {
             impl ScalarObjective for GarchObj<'_> {
                 fn value(&self, p: &[f64]) -> SoResult<f64> {
                     match garch_loglik_contributions(self.y, self.x, self.config, p, self.n_vol) {
-                        Some((ll_vec, _, _, _)) => {
-                            let s = NeumaierSum::from_slice(&ll_vec).sum();
-                            if s.is_finite() { Ok(-s) } else { Ok(1e30) }
-                        }
+                        Some((ll_vec, _, _, _)) => match neumaier_sum(&ll_vec) {
+                            Ok(s) if s.is_finite() => Ok(-s),
+                            _ => Ok(1e30),
+                        },
                         None => Ok(1e30),
                     }
                 }
@@ -1278,8 +1284,9 @@ impl GarchModel {
             scale,
             &exog_scales,
         );
-        let log_likelihood = NeumaierSum::from_slice(&ll_vec_s).sum() - (n_eff as f64) * scale.ln();
-        let residuals: Vec<f64> = residuals_s.iter().map(|&e| e * scale).collect();
+        let log_likelihood = neumaier_sum(&ll_vec_s)? - (n_eff as f64) * scale.ln();
+        let mut residuals = residuals_s.clone();
+        scal(scale, &mut residuals);
         let conditional_volatility: Vec<f64> = h_path_s.iter().map(|&v| v.sqrt() * scale).collect();
         let standardized_residuals: Vec<f64> = residuals_s
             .iter()
@@ -1342,7 +1349,7 @@ impl GarchModel {
             impl ScalarObjective for ScaledNll<'_> {
                 fn value(&self, p: &[f64]) -> SoResult<f64> {
                     match garch_loglik_contributions(self.y, self.x, self.config, p, self.n_vol) {
-                        Some((lv, _, _, _)) => Ok(-NeumaierSum::from_slice(&lv).sum()),
+                        Some((lv, _, _, _)) => Ok(-neumaier_sum(&lv)?),
                         None => Err(SoError::NumericalInstability(
                             "out-of-domain Hessian evaluation in GARCH".to_owned(),
                         )),
@@ -1905,16 +1912,9 @@ impl DccGarch {
 
         for t in 0..t_len {
             if t > 0 {
-                for i in 0..n {
-                    let zi_prev = z_mat[(t - 1, i)];
-                    for j in i..n {
-                        let val = c0 * q_bar[(i, j)]
-                            + a * zi_prev * z_mat[(t - 1, j)]
-                            + b * q_cur[(i, j)];
-                        q_cur[(i, j)] = val;
-                        q_cur[(j, i)] = val;
-                    }
-                }
+                // Q_t = (1 - a - b) Q_bar + a z_{t-1} z_{t-1}^T + b Q_{t-1}, where z_t holds z_{t-1}.
+                syr_into(b, q_cur.as_mut(), a, &z_t).ok()?;
+                mat_axpy_in_place(c0, q_bar, q_cur.as_mut()).ok()?;
             }
 
             let mut inv_sd = vec![0.0_f64; n];
@@ -1933,19 +1933,15 @@ impl DccGarch {
                     q_cur[(i, j)] * inv_sd[i] * inv_sd[j]
                 }
             });
-            symmetrize(&mut r_t);
+            symmetrize(&mut r_t).ok()?;
 
             let chol = CholeskySolver::factor(r_t.as_ref()).ok()?;
             for (i, slot) in z_t.iter_mut().enumerate() {
                 *slot = z_mat[(t, i)];
             }
             let whitened = chol.solve_lower(col_ref_from_slice(&z_t)).ok()?;
-            let mut quad_r = 0.0_f64;
-            let mut quad_i = 0.0_f64;
-            for i in 0..n {
-                quad_r += whitened[i] * whitened[i];
-                quad_i += z_t[i] * z_t[i];
-            }
+            let quad_r = safe_norm_sq(whitened.as_slice()).ok()?;
+            let quad_i = safe_norm_sq(&z_t).ok()?;
             ll -= 0.5 * (chol.log_det() + quad_r - quad_i);
 
             if store_mats {
@@ -1989,20 +1985,8 @@ impl DccGarch {
         });
 
         // Unconditional correlation matrix Q_bar = (1/T) Z^T Z.
-        let mut q_bar = Mat::<f64>::zeros(n_assets, n_assets);
-        let inv_t = 1.0 / (n_obs as f64);
-        for i in 0..n_assets {
-            for j in i..n_assets {
-                let mut acc = 0.0_f64;
-                for t in 0..n_obs {
-                    acc += z_mat[(t, i)] * z_mat[(t, j)];
-                }
-                let val = acc * inv_t;
-                q_bar[(i, j)] = val;
-                q_bar[(j, i)] = val;
-            }
-        }
-        symmetrize(&mut q_bar);
+        let mut q_bar = gram_xtx(z_mat.as_ref())?;
+        mat_scal_in_place(1.0 / (n_obs as f64), q_bar.as_mut())?;
         EquilibratedCholesky::factor_strict(
             q_bar.as_ref(),
             "DccGarch::fit unconditional correlation",
@@ -2124,11 +2108,7 @@ pub struct BnsJumpTestResult {
 /// Returns [`SoError`] if `returns` is empty or contains non-finite values.
 pub fn realized_variance(returns: &[f64]) -> SoResult<f64> {
     validate_series("realized_variance", returns, 1)?;
-    let mut sum = NeumaierSum::new();
-    for &r in returns {
-        sum.add(r * r);
-    }
-    Ok(sum.sum())
+    safe_norm_sq(returns)
 }
 
 /// Barndorff-Nielsen & Shephard (2004) finite-sample-adjusted realized bipower variation:
@@ -2227,11 +2207,8 @@ pub fn realized_kernel(returns: &[f64], bandwidth: usize) -> SoResult<f64> {
         } else {
             0.0
         };
-        let mut gh = NeumaierSum::new();
-        for t in h..n {
-            gh.add(returns[t] * returns[t - h]);
-        }
-        rk += 2.0 * w * gh.sum();
+        let gh = safe_compensated_dot(&returns[h..], &returns[..(n - h)])?;
+        rk += 2.0 * w * gh;
     }
     Ok(rk.max(0.0))
 }

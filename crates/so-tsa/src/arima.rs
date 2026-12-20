@@ -8,7 +8,8 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult};
 use so_linalg::{
-    ColPivQrSolver, ColRef, Mat, MatRef, Par, accurate_mean_and_residuals, solve_discrete_lyapunov,
+    ColPivQrSolver, ColRef, Mat, MatRef, Par, accurate_mean_and_residuals, axpy,
+    col_ref_from_slice, inf_norm, l2_norm, mat_vec_mul, outer_product, solve_discrete_lyapunov,
     validate_finite_mat,
 };
 use so_optim::{
@@ -22,8 +23,8 @@ use crate::decomp::{DecomposeKind, StlConfig, classical_decompose, stl_decompose
 use crate::statespace::{StateInit, StateSpaceSpec, TimeVector};
 use crate::tests_ts::{KpssTrend, kpss_test};
 use crate::utils::{
-    HALF_LN_2PI, exact_pow2_scale, info_criteria, invert_symmetric_safe, mean_slice, quad_aba_t,
-    serde_mat, validate_series, variance_slice,
+    HALF_LN_2PI, exact_pow2_scale, info_criteria, invert_symmetric_safe, mean_slice, serde_mat,
+    validate_series, variance_slice,
 };
 
 /// Non-seasonal ARIMA order $(p, d, q)$.
@@ -430,9 +431,8 @@ fn arma_kalman_eval(
     for i in 0..(r - 1) {
         t_mat[(i, i + 1)] = 1.0;
     }
-    let r_mat = Mat::from_fn(r, 1, |i, _| r_vec[i]);
-    let q1 = Mat::<f64>::identity(1, 1);
-    let rqr = quad_aba_t(r_mat.as_ref(), q1.as_ref())?;
+    let r_col = col_ref_from_slice(&r_vec);
+    let rqr = outer_product(r_col, r_col)?;
 
     let p0 = match solve_discrete_lyapunov(t_mat.as_ref(), rqr.as_ref()) {
         Ok(m) => m,
@@ -744,14 +744,12 @@ fn hannan_rissanen_centered(
     let y_m = &z[m..];
     let x_m = Mat::from_fn(n_m, m, |row, col| z[m + row - 1 - col]);
     let ar_long = qr_ls_seq(x_m.as_ref(), y_m)?;
-    let mut e_hat = Vec::with_capacity(n_m);
-    for row in 0..n_m {
-        let mut pred = 0.0_f64;
-        for (col, &b) in ar_long.iter().enumerate() {
-            pred += b * z[m + row - 1 - col];
-        }
-        e_hat.push(y_m[row] - pred);
-    }
+    let pred_long = mat_vec_mul(x_m.as_ref(), &ar_long)?;
+    let e_hat: Vec<f64> = y_m
+        .iter()
+        .zip(pred_long.iter())
+        .map(|(&y, &p)| y - p)
+        .collect();
 
     // Stage 2: Sequential pivoted QR of z_t on lagged (z_{t-1..t-p}, e_hat_{t-1..t-q}).
     let n2 = n_m - start;
@@ -838,10 +836,7 @@ pub fn hannan_rissanen_arma(
     }
 
     let parts = accurate_mean_and_residuals(y)?;
-    let max_abs_z = parts
-        .residuals
-        .iter()
-        .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    let max_abs_z = inf_norm(&parts.residuals);
     if max_abs_z == 0.0 {
         return Ok(HannanRissanenFit {
             ar: vec![0.0_f64; p],
@@ -984,7 +979,7 @@ impl ArimaModel {
         let n_obs = w_raw.len();
 
         let raw_sd_w = variance_slice(&w_raw, 1).sqrt();
-        let raw_max_w = w_raw.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        let raw_max_w = inf_norm(&w_raw);
         let scale_w = if raw_sd_w.is_finite() && raw_sd_w > 0.0 {
             exact_pow2_scale(raw_sd_w)
         } else if raw_max_w.is_finite() && raw_max_w > 0.0 {
@@ -998,10 +993,11 @@ impl ArimaModel {
         let mut exog_scales = vec![1.0_f64; k_exog];
         let exog_diff: Option<Mat<f64>> = exog.map(|x| {
             let mut cols = Vec::with_capacity(k_exog);
+            let inv_sqrt_n = 1.0 / (n_obs as f64).sqrt();
             for (j, s_slot) in exog_scales.iter_mut().enumerate() {
                 let col_vec: Vec<f64> = (0..n_orig).map(|i| x[(i, j)]).collect();
                 let diff_col = difference_series(&col_vec, order.d, sd, s_per);
-                let rms = (diff_col.iter().map(|&v| v * v).sum::<f64>() / (n_obs as f64)).sqrt();
+                let rms = l2_norm(&diff_col) * inv_sqrt_n;
                 *s_slot = exact_pow2_scale(rms);
                 cols.push(diff_col);
             }
@@ -1099,19 +1095,19 @@ impl ArimaModel {
             (c_val, b_val, ar, ma, sar, sma)
         };
 
-        let compute_z = |c_val: Option<f64>, b_val: &[f64]| -> Vec<f64> {
+        let compute_z = |c_val: Option<f64>, b_val: &[f64]| -> SoResult<Vec<f64>> {
             let c0 = c_val.unwrap_or(0.0);
-            let mut z = Vec::with_capacity(n_obs);
-            for t in 0..n_obs {
-                let mut xb = c0;
-                if let Some(ref xm) = exog_diff {
-                    for (j, &bj) in b_val.iter().enumerate() {
-                        xb += xm[(t, j)] * bj;
-                    }
+            if let Some(ref xm) = exog_diff
+                && !b_val.is_empty()
+            {
+                let mut z = mat_vec_mul(xm.as_ref(), b_val)?;
+                for (slot, &wt) in z.iter_mut().zip(w.iter()) {
+                    *slot = wt - (c0 + *slot);
                 }
-                z.push(w[t] - xb);
+                Ok(z)
+            } else {
+                Ok(w.iter().map(|&wt| wt - c0).collect())
             }
-            z
         };
 
         let (x_opt, converged) = if x0.is_empty() {
@@ -1164,16 +1160,17 @@ impl ArimaModel {
                     let phi_tot = expand_ar_poly(&ar, &sar, self.s_per);
                     let theta_tot = expand_ma_poly(&ma, &sma, self.s_per);
 
-                    let mut z = Vec::with_capacity(self.w.len());
-                    for (t, &wt) in self.w.iter().enumerate() {
-                        let mut xb = c0;
-                        if let Some(xm) = self.exog_diff {
-                            for (j, &bj) in b.iter().enumerate() {
-                                xb += xm[(t, j)] * bj;
-                            }
+                    let z = if let Some(xm) = self.exog_diff
+                        && !b.is_empty()
+                    {
+                        let mut xb = mat_vec_mul(xm, b)?;
+                        for (slot, &wt) in xb.iter_mut().zip(self.w.iter()) {
+                            *slot = wt - (c0 + *slot);
                         }
-                        z.push(wt - xb);
-                    }
+                        xb
+                    } else {
+                        self.w.iter().map(|&wt| wt - c0).collect()
+                    };
 
                     match arma_kalman_eval(&z, &phi_tot, &theta_tot, None) {
                         Ok(ev) if ev.log_lik.is_finite() => Ok(-ev.log_lik),
@@ -1237,7 +1234,7 @@ impl ArimaModel {
             unpack_params(&x_opt, config.enforce_stationarity);
         let phi_tot = expand_ar_poly(&ar_coefs, &sar_coefs, s_per);
         let theta_tot = expand_ma_poly(&ma_coefs, &sma_coefs, s_per);
-        let z_hat = compute_z(constant, &exog_coefs);
+        let z_hat = compute_z(constant, &exog_coefs)?;
         let eval = arma_kalman_eval(&z_hat, &phi_tot, &theta_tot, None)?;
 
         // Assemble scaled parameter vector, names, and exact unscaling multipliers.
@@ -1317,16 +1314,17 @@ impl ArimaModel {
                     }
                     let phi = expand_ar_poly(ar, sar, self.s_per);
                     let theta = expand_ma_poly(ma, sma, self.s_per);
-                    let mut z = Vec::with_capacity(self.w.len());
-                    for (t, &wt) in self.w.iter().enumerate() {
-                        let mut xb = c0;
-                        if let Some(xm) = self.exog_diff {
-                            for (j, &bj) in b.iter().enumerate() {
-                                xb += xm[(t, j)] * bj;
-                            }
+                    let z = if let Some(xm) = self.exog_diff
+                        && !b.is_empty()
+                    {
+                        let mut xb = mat_vec_mul(xm, b)?;
+                        for (slot, &wt) in xb.iter_mut().zip(self.w.iter()) {
+                            *slot = wt - (c0 + *slot);
                         }
-                        z.push(wt - xb);
-                    }
+                        xb
+                    } else {
+                        self.w.iter().map(|&wt| wt - c0).collect()
+                    };
                     match arma_kalman_eval(&z, &phi, &theta, Some(s2)) {
                         Ok(ev) if ev.log_lik.is_finite() => Ok(-ev.log_lik),
                         _ => Ok(1e30),
@@ -1558,16 +1556,15 @@ impl ArimaFit {
             self.seasonal.d,
             self.seasonal.period,
         );
-        let mut mean = Vec::with_capacity(steps);
-        for (h, &uh) in u_fc.iter().enumerate() {
-            let mut xb = 0.0;
-            if let Some(xf) = exog_future {
-                for (j, &bj) in self.exog_coefs.iter().enumerate() {
-                    xb += xf[(h, j)] * bj;
-                }
-            }
-            mean.push(uh + xb);
-        }
+        let mean = if k_exog > 0
+            && let Some(xf) = exog_future
+        {
+            let mut xb = mat_vec_mul(xf, &self.exog_coefs)?;
+            axpy(1.0, &u_fc, &mut xb)?;
+            xb
+        } else {
+            u_fc
+        };
 
         // Exact integrated MA(inf) weights Psi_0..Psi_{steps-1} for forecast error variance.
         let mut ar_int_poly = Vec::with_capacity(phi.len() + 1);
@@ -2316,7 +2313,7 @@ impl EtsModel {
         let is_damped = spec.trend == EtsTrend::AdditiveDamped;
 
         // Exact power-of-two series equilibration for scale-invariant ETS optimization.
-        let rms_y = (y.iter().map(|&v| v * v).sum::<f64>() / (y.len() as f64)).sqrt();
+        let rms_y = l2_norm(y) / (y.len() as f64).sqrt();
         let scale_y = exact_pow2_scale(rms_y);
         let inv_scale_y = 1.0 / scale_y;
         let y_scaled: Vec<f64> = y.iter().map(|&v| v * inv_scale_y).collect();

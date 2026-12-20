@@ -1027,10 +1027,16 @@ impl<'a> FnEmitter<'a> {
             let scalar_op = scalar_binop_closure(op);
             return match (&lhs.ty, &rhs.ty) {
                 (IrType::MatF64, IrType::MatF64) => {
-                    self.helpers.insert(Helper::MatBinop);
                     let a = self.emit_mat_ref(lhs);
                     let b = self.emit_mat_ref(rhs);
-                    format!("so_r2_mat_binop({a}, {b}, {scalar_op}, \"matrix {op:?}\")?")
+                    match op {
+                        IrBinOp::Add => format!("so_linalg::mat_add({a}, {b})?"),
+                        IrBinOp::Sub => format!("so_linalg::mat_sub({a}, {b})?"),
+                        _ => {
+                            self.helpers.insert(Helper::MatBinop);
+                            format!("so_r2_mat_binop({a}, {b}, {scalar_op}, \"matrix {op:?}\")?")
+                        }
+                    }
                 }
                 (IrType::MatF64, IrType::VecF64 | IrType::VecI64 | IrType::VecBool) => {
                     self.helpers.insert(Helper::MatVecBinop);
@@ -1802,7 +1808,7 @@ impl<'a> FnEmitter<'a> {
         };
         let hess_block = if opt.compute_hessian {
             if sign < 0.0 {
-                "let mut __h_ws = __obj.graph.new_workspace(); let (_, _, mut __h) = __obj.graph.eval_hessian(&__opt_res.x, &mut __h_ws)?; for __j in 0..__h.ncols() { for __i in 0..__h.nrows() { __h[(__i, __j)] = -__h[(__i, __j)]; } } let __hess = Some(__h);".to_owned()
+                "let mut __h_ws = __obj.graph.new_workspace(); let (_, _, mut __h) = __obj.graph.eval_hessian(&__opt_res.x, &mut __h_ws)?; so_linalg::mat_scal_in_place(-1.0_f64, __h.as_mut())?; let __hess = Some(__h);".to_owned()
             } else {
                 "let mut __h_ws = __obj.graph.new_workspace(); let (_, _, __h) = __obj.graph.eval_hessian(&__opt_res.x, &mut __h_ws)?; let __hess = Some(__h);".to_owned()
             }
@@ -2388,7 +2394,7 @@ impl<'a> FnEmitter<'a> {
         let hess_block = if opt.compute_hessian {
             let h_sign = if sign < 0.0 { "-1.0_f64" } else { "1.0_f64" };
             format!(
-                "let __hess = {{ use so_optim::DiffObjective as _; let __p = __opt_res.x.len(); let mut __hmat = so_linalg::Mat::<f64>::zeros(__p, __p); let mut __xp = __opt_res.x.clone(); let mut __gp = vec![0.0_f64; __p]; let mut __gm = vec![0.0_f64; __p]; for __j in 0..__p {{ let __eps = 1e-6_f64 * __opt_res.x[__j].abs().max(1.0_f64); __xp[__j] = __opt_res.x[__j] + __eps; __obj.value_and_grad(&__xp, &mut __gp)?; __xp[__j] = __opt_res.x[__j] - __eps; __obj.value_and_grad(&__xp, &mut __gm)?; __xp[__j] = __opt_res.x[__j]; for __i in 0..__p {{ __hmat[(__i, __j)] = ({h_sign}) * (__gp[__i] - __gm[__i]) / (2.0_f64 * __eps); }} }} for __i in 0..__p {{ for __j in (__i + 1)..__p {{ let __avg = 0.5_f64 * (__hmat[(__i, __j)] + __hmat[(__j, __i)]); __hmat[(__i, __j)] = __avg; __hmat[(__j, __i)] = __avg; }} }} Some(__hmat) }};"
+                "let __hess = {{ use so_optim::DiffObjective as _; let __p = __opt_res.x.len(); let mut __hmat = so_linalg::Mat::<f64>::zeros(__p, __p); let mut __xp = __opt_res.x.clone(); let mut __gp = vec![0.0_f64; __p]; let mut __gm = vec![0.0_f64; __p]; for __j in 0..__p {{ let __eps = 1e-6_f64 * __opt_res.x[__j].abs().max(1.0_f64); __xp[__j] = __opt_res.x[__j] + __eps; __obj.value_and_grad(&__xp, &mut __gp)?; __xp[__j] = __opt_res.x[__j] - __eps; __obj.value_and_grad(&__xp, &mut __gm)?; __xp[__j] = __opt_res.x[__j]; for __i in 0..__p {{ __hmat[(__i, __j)] = ({h_sign}) * (__gp[__i] - __gm[__i]) / (2.0_f64 * __eps); }} }} so_linalg::symmetrize(&mut __hmat)?; Some(__hmat) }};"
             )
         } else {
             "let __hess = None;".to_owned()
@@ -3404,7 +3410,7 @@ fn emit_helper(out: &mut String, helper: Helper) {
     Ok(n.round() as usize)
 }"#
         }
-        // Keep compensated sums for cancellation-prone Xᵀy.
+        // Delegate compensated Xᵀy directly to so_linalg::compensated_gemv_t_into.
         Helper::CrossprodMatVec => {
             r#"fn so_r2_crossprod_mat_vec(
     x: so_linalg::MatRef<'_, f64>,
@@ -3418,13 +3424,7 @@ fn emit_helper(out: &mut String, helper: Helper) {
         });
     }
     let mut out = vec![0.0_f64; x.ncols()];
-    for (j, slot) in out.iter_mut().enumerate() {
-        let mut sum = so_special::NeumaierSum::new();
-        for (i, &yi) in y.iter().enumerate() {
-            sum.add(x[(i, j)] * yi);
-        }
-        *slot = sum.sum();
-    }
+    so_linalg::compensated_gemv_t_into(0.0_f64, &mut out, 1.0_f64, x, y)?;
     Ok(out)
 }"#
         }
@@ -3654,8 +3654,7 @@ fn emit_helper(out: &mut String, helper: Helper) {
             if center {
                 so_r2_var(&col_buf)?.sqrt()
             } else {
-                let ss: f64 = col_buf.iter().map(|&v| v * v).sum();
-                (ss / ((nr.saturating_sub(1)).max(1) as f64)).sqrt()
+                so_linalg::l2_norm(&col_buf) / ((nr.saturating_sub(1)).max(1) as f64).sqrt()
             }
         } else {
             1.0_f64

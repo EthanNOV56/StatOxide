@@ -13,11 +13,14 @@ use so_core::{
     validate_positive,
 };
 use so_dist::{ContinuousDist, Normal};
-use so_linalg::{ColPivQrSolver, Mat, col_ref_from_slice, col_to_vec, mat_mul, mat_vec_mul};
+use so_linalg::{
+    ColPivQrSolver, Mat, accurate_mean_and_residuals, col_ref_from_slice, col_to_vec, dot,
+    inf_norm, l2_norm, mat_vec_mul, weighted_l2_norm,
+};
 
 use crate::utils::{
     CoefTableInput, build_summary_table, exact_pow2_scale, invert_symmetric, normal_two_sided_p,
-    quantile_type7, symmetrize, validate_alpha,
+    quad_form, quantile_type7, symmetrize, validate_alpha,
 };
 
 // ============================================================================
@@ -83,9 +86,8 @@ impl RddKernel {
         let g_inv_lam = mat_vec_mul(gamma_inv.as_ref(), &lambda)?;
         let bias_const = g_inv_lam[0];
 
-        let gp = mat_mul(gamma_inv.as_ref(), psi_mat.as_ref())?;
-        let gpg = mat_mul(gp.as_ref(), gamma_inv.as_ref())?;
-        let var_const = gpg[(0, 0)].max(1e-12);
+        let e0_gamma_inv: Vec<f64> = (0..d).map(|i| gamma_inv[(i, 0)]).collect();
+        let var_const = quad_form(&e0_gamma_inv, psi_mat.as_ref())?.max(1e-12);
         Ok((bias_const, var_const))
     }
 }
@@ -356,7 +358,7 @@ impl RddModel {
 
         // Exact power-of-two equilibration of centered running variable, outcome, and fuzzy treatment.
         let nf_all = n as f64;
-        let rms_x = (x_centered.iter().map(|&v| v * v).sum::<f64>() / nf_all).sqrt();
+        let rms_x = l2_norm(&x_centered) / nf_all.sqrt();
         if !rms_x.is_finite() || rms_x <= 0.0 {
             return Err(SoError::SingularMatrix(
                 "RddModel: running variable has zero dispersion around cutoff".to_owned(),
@@ -365,10 +367,9 @@ impl RddModel {
         let s_x = exact_pow2_scale(rms_x);
         let inv_sx = 1.0 / s_x;
 
-        let mean_y = y.iter().sum::<f64>() / nf_all;
-        let sd_y =
-            (y.iter().map(|&v| (v - mean_y).powi(2)).sum::<f64>() / (nf_all - 1.0).max(1.0)).sqrt();
-        let max_abs_y = y.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        let y_parts = accurate_mean_and_residuals(y)?;
+        let sd_y = l2_norm(&y_parts.residuals) / (nf_all - 1.0).max(1.0).sqrt();
+        let max_abs_y = inf_norm(y);
         let s_y = if sd_y.is_finite() && sd_y > 0.0 {
             exact_pow2_scale(sd_y)
         } else if max_abs_y.is_finite() && max_abs_y > 0.0 {
@@ -423,10 +424,10 @@ impl RddModel {
         let smoother_l = build_side_smoother(&x_left, h_s, b_s, p, q, config.kernel)?;
         let smoother_r = build_side_smoother(&x_right, h_s, b_s, p, q, config.kernel)?;
 
-        let mu_l_conv = dot_slice(&smoother_l.w_conv, &y_left);
-        let mu_r_conv = dot_slice(&smoother_r.w_conv, &y_right);
-        let mu_l_bc = dot_slice(&smoother_l.w_bc, &y_left);
-        let mu_r_bc = dot_slice(&smoother_r.w_bc, &y_right);
+        let mu_l_conv = dot(&smoother_l.w_conv, &y_left)?;
+        let mu_r_conv = dot(&smoother_r.w_conv, &y_right)?;
+        let mu_l_bc = dot(&smoother_l.w_bc, &y_left)?;
+        let mu_r_bc = dot(&smoother_r.w_bc, &y_right)?;
 
         let tau_y_conv = mu_r_conv - mu_l_conv;
         let tau_y_bc = mu_r_bc - mu_l_bc;
@@ -435,11 +436,9 @@ impl RddModel {
         let level = 1.0 - config.alpha;
 
         if let Some(d) = treatment_opt {
-            let mean_d = d.iter().sum::<f64>() / nf_all;
-            let sd_d = (d.iter().map(|&v| (v - mean_d).powi(2)).sum::<f64>()
-                / (nf_all - 1.0).max(1.0))
-            .sqrt();
-            let max_abs_d = d.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+            let d_parts = accurate_mean_and_residuals(d)?;
+            let sd_d = l2_norm(&d_parts.residuals) / (nf_all - 1.0).max(1.0).sqrt();
+            let max_abs_d = inf_norm(d);
             let s_d = if sd_d.is_finite() && sd_d > 0.0 {
                 exact_pow2_scale(sd_d)
             } else if max_abs_d.is_finite() && max_abs_d > 0.0 {
@@ -453,10 +452,10 @@ impl RddModel {
             let d_left: Vec<f64> = left_idx.iter().map(|&i| d[i] * inv_sd).collect();
             let d_right: Vec<f64> = right_idx.iter().map(|&i| d[i] * inv_sd).collect();
 
-            let d_l_conv = dot_slice(&smoother_l.w_conv, &d_left);
-            let d_r_conv = dot_slice(&smoother_r.w_conv, &d_right);
-            let d_l_bc = dot_slice(&smoother_l.w_bc, &d_left);
-            let d_r_bc = dot_slice(&smoother_r.w_bc, &d_right);
+            let d_l_conv = dot(&smoother_l.w_conv, &d_left)?;
+            let d_r_conv = dot(&smoother_r.w_conv, &d_right)?;
+            let d_l_bc = dot(&smoother_l.w_bc, &d_left)?;
+            let d_r_bc = dot(&smoother_r.w_bc, &d_right)?;
 
             let tau_d_conv = d_r_conv - d_l_conv;
             let tau_d_bc = d_r_bc - d_l_bc;
@@ -494,21 +493,15 @@ impl RddModel {
             let var_d_r =
                 estimate_side_sigma2(&x_right, &d_right, config.nn_matches, b_s, p, config.kernel)?;
 
-            let inv_td2 = 1.0 / (tau_d_conv * tau_d_conv);
-            let se_conv_s = (inv_td2
-                * (weighted_sq_sum(&smoother_l.w_conv, &var_u_l)
-                    + weighted_sq_sum(&smoother_r.w_conv, &var_u_r)))
-            .max(0.0)
-            .sqrt();
-            let se_robust_s = (inv_td2
-                * (weighted_sq_sum(&smoother_l.w_bc, &var_u_l)
-                    + weighted_sq_sum(&smoother_r.w_bc, &var_u_r)))
-            .max(0.0)
-            .sqrt();
-            let fs_se_s = (weighted_sq_sum(&smoother_l.w_conv, &var_d_l)
-                + weighted_sq_sum(&smoother_r.w_conv, &var_d_r))
-            .max(0.0)
-            .sqrt();
+            let inv_td = 1.0 / tau_d_conv.abs();
+            let se_conv_s = inv_td
+                * weighted_l2_norm(&smoother_l.w_conv, &var_u_l)?
+                    .hypot(weighted_l2_norm(&smoother_r.w_conv, &var_u_r)?);
+            let se_robust_s = inv_td
+                * weighted_l2_norm(&smoother_l.w_bc, &var_u_l)?
+                    .hypot(weighted_l2_norm(&smoother_r.w_bc, &var_u_r)?);
+            let fs_se_s = weighted_l2_norm(&smoother_l.w_conv, &var_d_l)?
+                .hypot(weighted_l2_norm(&smoother_r.w_conv, &var_d_r)?);
             let fs_z = if fs_se_s > 0.0 {
                 tau_d_conv / fs_se_s
             } else {
@@ -581,14 +574,10 @@ impl RddModel {
             let var_r =
                 estimate_side_sigma2(&x_right, &y_right, config.nn_matches, b_s, p, config.kernel)?;
 
-            let se_conv_s = (weighted_sq_sum(&smoother_l.w_conv, &var_l)
-                + weighted_sq_sum(&smoother_r.w_conv, &var_r))
-            .max(0.0)
-            .sqrt();
-            let se_robust_s = (weighted_sq_sum(&smoother_l.w_bc, &var_l)
-                + weighted_sq_sum(&smoother_r.w_bc, &var_r))
-            .max(0.0)
-            .sqrt();
+            let se_conv_s = weighted_l2_norm(&smoother_l.w_conv, &var_l)?
+                .hypot(weighted_l2_norm(&smoother_r.w_conv, &var_r)?);
+            let se_robust_s = weighted_l2_norm(&smoother_l.w_bc, &var_l)?
+                .hypot(weighted_l2_norm(&smoother_r.w_bc, &var_r)?);
 
             let tau_conv = tau_y_conv * s_y;
             let tau_bc = tau_y_bc * s_y;
@@ -713,12 +702,12 @@ fn build_side_smoother(
             distinct_h.len()
         )));
     }
-    symmetrize(&mut gamma_p);
+    symmetrize(&mut gamma_p)?;
     let gamma_p_inv = invert_symmetric(gamma_p.as_ref())?;
 
     // Row 0 of gamma_p_inv: e_0' Gamma_p^{-1}.
     let e0_gp_inv: Vec<f64> = (0..dp).map(|j| gamma_p_inv[(0, j)]).collect();
-    let bias_loading = dot_slice(&e0_gp_inv, &theta_p);
+    let bias_loading = dot(&e0_gp_inv, &theta_p)?;
 
     // Pilot order-q Gram matrix Gamma_q on bandwidth b.
     let mut gamma_q = Mat::<f64>::zeros(dq, dq);
@@ -761,7 +750,7 @@ fn build_side_smoother(
             distinct_b.len()
         )));
     }
-    symmetrize(&mut gamma_q);
+    symmetrize(&mut gamma_q)?;
     let gamma_q_inv = invert_symmetric(gamma_q.as_ref())?;
 
     // Row (p + 1) of gamma_q_inv extracts beta_{q, p+1} = b^{p+1} m^{(p+1)}(c) / (p+1)!.
@@ -1057,17 +1046,6 @@ fn pilot_side_derivative(
     Ok((deriv, m))
 }
 
-fn dot_slice(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
-}
-
-fn weighted_sq_sum(w: &[f64], sigma2: &[f64]) -> f64 {
-    w.iter()
-        .zip(sigma2.iter())
-        .map(|(&wi, &s2)| wi * wi * s2)
-        .sum()
-}
-
 // ============================================================================
 // 3. Cattaneo–Jansson–Ma (2020) Density Discontinuity Manipulation Test
 // ============================================================================
@@ -1134,7 +1112,7 @@ pub fn rdd_density_test(running_var: &[f64], cutoff: f64) -> SoResult<RddDensity
     // Center, equilibrate by exact power of two, and sort all observations in ascending order.
     let xs_raw: Vec<f64> = running_var.iter().map(|&r| r - cutoff).collect();
     let nf = n as f64;
-    let rms_x = (xs_raw.iter().map(|&v| v * v).sum::<f64>() / nf).sqrt();
+    let rms_x = l2_norm(&xs_raw) / nf.sqrt();
     if !rms_x.is_finite() || rms_x <= 0.0 {
         return Err(SoError::SingularMatrix(
             "rdd_density_test: running variable has zero dispersion around cutoff".to_owned(),
@@ -1353,7 +1331,7 @@ fn cjm_restricted_cdf_slope(
             actual: n_eff,
         });
     }
-    symmetrize(&mut gamma);
+    symmetrize(&mut gamma)?;
     let gamma_inv = invert_symmetric(gamma.as_ref())?;
     // Slope w.r.t. x is (1 / h) * beta_1 where beta_1 = e_0' Gamma^{-1} U' W dF_n.
     let e0_ginv: Vec<f64> = (0..d).map(|j| gamma_inv[(0, j)] / h).collect();

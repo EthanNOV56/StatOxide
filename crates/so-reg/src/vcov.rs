@@ -13,12 +13,15 @@ use so_core::{
 };
 use so_infer::hac_kernel_weight;
 use so_linalg::{
-    Mat, MatRef, SymEigSolver, col_ref_from_slice, col_to_vec, gram_xtx, group_sum_rows, mat_mul,
-    mat_mul_t, mat_vec_mul, validate_finite_mat,
+    ColPivQrSolver, Mat, MatRef, ProductWorkspace, SymEigSolver, axpy, col_ref_from_slice,
+    col_to_vec, dot, group_sum_rows, group_sum_rows_coded, inf_norm, l2_norm, mat_axpy_in_place,
+    mat_mul, mat_mul_t, mat_scal_in_place, mat_vec_mul, mat_vec_mul_into, pow2_exponent,
+    scale_by_pow2_exp, syr_into, validate_finite_mat, weighted_l2_norm,
 };
 
 use crate::utils::{
-    factor_equilibrated_qr_mat, quad_form, serde_mat, std_errors_from_vcov, symmetrize, validate_xy,
+    factor_equilibrated_qr_mat, safe_gram_xtx, serde_mat, std_errors_from_vcov, symmetrize,
+    validate_xy,
 };
 
 /// Grouping and dependence structure for cluster-robust and Driscoll–Kraay covariance estimation.
@@ -107,62 +110,6 @@ impl<'a> VcovRequest<'a> {
     }
 }
 
-/// Exact 0-ULP decomposition of finite nonzero `v` into `(mantissa, exp)` with
-/// `|mantissa| in [1.0, 2.0)` and `v == mantissa * 2^exp` (handles normal and subnormal values).
-#[inline]
-fn split_pow2(v: f64) -> (f64, i32) {
-    debug_assert!(v.is_finite() && v != 0.0);
-    if v.abs() >= f64::MIN_POSITIVE {
-        let bits = v.to_bits();
-        let exp = (((bits >> 52) & 0x7ff) as i32) - 1023;
-        let mant_bits = (bits & 0x800f_ffff_ffff_ffff) | (1023_u64 << 52);
-        (f64::from_bits(mant_bits), exp)
-    } else {
-        let v_norm = v * ((1_u64 << 54) as f64);
-        let bits = v_norm.to_bits();
-        let exp = (((bits >> 52) & 0x7ff) as i32) - 1023 - 54;
-        let mant_bits = (bits & 0x800f_ffff_ffff_ffff) | (1023_u64 << 52);
-        (f64::from_bits(mant_bits), exp)
-    }
-}
-
-/// Exact power-of-two scale `(2^e, e)` for finite positive `v` (normal or subnormal)
-/// so that `v / 2^e` lies in `[1.0, 2.0)` with 0-ULP mantissa shift.
-#[inline]
-fn exact_pow2_scale_exp(v: f64) -> (f64, i32) {
-    debug_assert!(v.is_finite() && v > 0.0);
-    if v >= f64::MIN_POSITIVE {
-        let bits = v.to_bits();
-        let exp = (((bits >> 52) & 0x7ff) as i32) - 1023;
-        (f64::from_bits(bits & 0x7ff0_0000_0000_0000), exp)
-    } else {
-        let bits = v.to_bits();
-        let highest_bit = 63 - bits.leading_zeros();
-        let exp = (highest_bit as i32) - 1074;
-        (f64::from_bits(1_u64 << highest_bit), exp)
-    }
-}
-
-/// Multiply finite `x` by `2^exp` (`exp <= 0`), saturating cleanly to `0.0` below `2^-1074`.
-#[inline]
-fn scale_pow2_down(x: f64, exp: i32) -> f64 {
-    debug_assert!(exp <= 0);
-    if x == 0.0 || exp == 0 {
-        return x;
-    }
-    let (m, e) = split_pow2(x);
-    let total = e + exp;
-    if total >= -1022 {
-        let bits = (m.to_bits() & 0x800f_ffff_ffff_ffff) | (((total + 1023) as u64) << 52);
-        f64::from_bits(bits)
-    } else if total >= -1074 {
-        let shift = (total + 1074) as u32;
-        m * f64::from_bits(1_u64 << shift)
-    } else {
-        0.0_f64.copysign(m)
-    }
-}
-
 /// Scale-equivariant Andrews (1991) AR(1) plug-in automatic bandwidth $b^*$ for Bartlett,
 /// Parzen, and QS kernels using exact power-of-two column equilibration so scores across
 /// the full binary64 range (`1e-250..1e250`) never underflow `sigma^4` or hit scale floors.
@@ -184,13 +131,13 @@ fn andrews_ar1_bandwidth(scores: MatRef<'_, f64>, kernel: HacKernel) -> f64 {
         if max_abs == 0.0 || !max_abs.is_finite() {
             continue;
         }
-        let (col_scale, col_exp) = exact_pow2_scale_exp(max_abs);
+        let col_exp = pow2_exponent(max_abs);
 
         let mut s_xy = 0.0_f64;
         let mut s_xx = 0.0_f64;
         for t in 1..n {
-            let prev = scores[(t - 1, j)] / col_scale;
-            let curr = scores[(t, j)] / col_scale;
+            let prev = scale_by_pow2_exp(scores[(t - 1, j)], -col_exp);
+            let curr = scale_by_pow2_exp(scores[(t, j)], -col_exp);
             s_xy += prev * curr;
             s_xx += prev * prev;
         }
@@ -200,8 +147,8 @@ fn andrews_ar1_bandwidth(scores: MatRef<'_, f64>, kernel: HacKernel) -> f64 {
         let rho = (s_xy / s_xx).clamp(-0.97, 0.97);
         let mut rss_norm = 0.0_f64;
         for t in 1..n {
-            let prev = scores[(t - 1, j)] / col_scale;
-            let curr = scores[(t, j)] / col_scale;
+            let prev = scale_by_pow2_exp(scores[(t - 1, j)], -col_exp);
+            let curr = scale_by_pow2_exp(scores[(t, j)], -col_exp);
             let err = curr - rho * prev;
             rss_norm += err * err;
         }
@@ -209,7 +156,9 @@ fn andrews_ar1_bandwidth(scores: MatRef<'_, f64>, kernel: HacKernel) -> f64 {
         if sigma2_norm <= 0.0 || !sigma2_norm.is_finite() {
             continue;
         }
-        let (sig_m, sig_e_rel) = split_pow2(sigma2_norm.sqrt());
+        let sig = sigma2_norm.sqrt();
+        let sig_e_rel = pow2_exponent(sig);
+        let sig_m = scale_by_pow2_exp(sig, -sig_e_rel);
         let total_exp = col_exp + sig_e_rel;
         if total_exp > max_sigma_exp {
             max_sigma_exp = total_exp;
@@ -228,7 +177,7 @@ fn andrews_ar1_bandwidth(scores: MatRef<'_, f64>, kernel: HacKernel) -> f64 {
         if delta_exp < -270 {
             continue;
         }
-        let sig_rel = scale_pow2_down(sig_m, delta_exp);
+        let sig_rel = scale_by_pow2_exp(sig_m, delta_exp);
         let sigma2 = sig_rel * sig_rel;
         let sigma4 = sigma2 * sigma2;
         let om_rho = 1.0 - rho;
@@ -272,7 +221,7 @@ fn compute_hac_meat(
 ) -> SoResult<Mat<f64>> {
     let n = scores.nrows();
     let p = scores.ncols();
-    let mut meat = gram_xtx(scores)?;
+    let mut meat = safe_gram_xtx(scores)?;
 
     let (bw, max_lag) = match lags {
         Some(0) => return Ok(meat),
@@ -301,29 +250,22 @@ fn compute_hac_meat(
         }
     };
 
+    let mut gamma = Mat::<f64>::zeros(p, p);
+    let mut ws = ProductWorkspace::default();
     for lag in 1..=max_lag {
         let w = hac_kernel_weight(kernel, (lag as f64) / bw);
         if w == 0.0 {
             continue;
         }
-        for i in 0..p {
-            for j in i..p {
-                let mut g_ij = 0.0_f64;
-                let mut g_ji = 0.0_f64;
-                for t in lag..n {
-                    g_ij += scores[(t, i)] * scores[(t - lag, j)];
-                    g_ji += scores[(t, j)] * scores[(t - lag, i)];
-                }
-                let contrib = w * (g_ij + g_ji);
-                meat[(i, j)] += contrib;
-                if i != j {
-                    meat[(j, i)] += contrib;
-                }
-            }
-        }
+        let len = n - lag;
+        let s_hi = scores.subrows(lag, len).map_err(so_linalg::map_error)?;
+        let s_lo = scores.subrows(0, len).map_err(so_linalg::map_error)?;
+        ws.mul_into(0.0, gamma.as_mut(), 1.0, s_hi.transpose(), s_lo)?;
+        mat_axpy_in_place(w, gamma.as_ref(), meat.as_mut())?;
+        mat_axpy_in_place(w, gamma.as_ref().transpose(), meat.as_mut())?;
     }
 
-    symmetrize(&mut meat);
+    symmetrize(&mut meat)?;
     Ok(meat)
 }
 
@@ -341,7 +283,7 @@ fn one_way_cluster_meat(
             actual: g_count,
         });
     }
-    let meat = gram_xtx(group_sums.as_ref())?;
+    let meat = safe_gram_xtx(group_sums.as_ref())?;
     Ok((meat, g_count))
 }
 
@@ -387,7 +329,8 @@ fn multi_way_cluster_meat(
             -1.0
         };
 
-        let mut sums: BTreeMap<Vec<usize>, Vec<f64>> = BTreeMap::new();
+        let mut key_to_code: BTreeMap<Vec<usize>, usize> = BTreeMap::new();
+        let mut codes = Vec::with_capacity(n);
         for i in 0..n {
             let mut key = Vec::with_capacity(k_bits);
             for (bit, way) in ways.iter().enumerate() {
@@ -395,13 +338,12 @@ fn multi_way_cluster_meat(
                     key.push(way[i]);
                 }
             }
-            let entry = sums.entry(key).or_insert_with(|| vec![0.0_f64; p]);
-            for (j, slot) in entry.iter_mut().enumerate() {
-                *slot += scores[(i, j)];
-            }
+            let next_id = key_to_code.len();
+            let code = *key_to_code.entry(key).or_insert(next_id);
+            codes.push(code);
         }
 
-        let g_count = sums.len();
+        let g_count = key_to_code.len();
         if g_count < 2 {
             return Err(SoError::InsufficientObservations {
                 context: "multi-way cluster intersection requires at least 2 clusters".to_owned(),
@@ -424,21 +366,12 @@ fn multi_way_cluster_meat(
         };
 
         let factor = sign * ssc;
-        for sg in sums.values() {
-            for j in 0..p {
-                let sgj = factor * sg[j];
-                for i in j..p {
-                    let prod = sg[i] * sgj;
-                    total_meat[(i, j)] += prod;
-                    if i != j {
-                        total_meat[(j, i)] += prod;
-                    }
-                }
-            }
-        }
+        let group_sums = group_sum_rows_coded(scores, &codes, g_count)?;
+        let sub_meat = safe_gram_xtx(group_sums.as_ref())?;
+        mat_axpy_in_place(factor, sub_meat.as_ref(), total_meat.as_mut())?;
     }
 
-    symmetrize(&mut total_meat);
+    symmetrize(&mut total_meat)?;
     Ok(total_meat)
 }
 
@@ -446,7 +379,7 @@ fn multi_way_cluster_meat(
 fn sandwich_contract(bread: MatRef<'_, f64>, meat: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
     let bm = mat_mul(bread, meat)?;
     let mut vcov = mat_mul_t(bm.as_ref(), bread)?;
-    symmetrize(&mut vcov);
+    symmetrize(&mut vcov)?;
     Ok(vcov)
 }
 
@@ -557,11 +490,11 @@ pub fn compute_sandwich_vcov(
                 )));
             }
             let mut out = Mat::from_fn(p, p, |i, j| scale * bread[(i, j)]);
-            symmetrize(&mut out);
+            symmetrize(&mut out)?;
             Ok(out)
         }
         VcovKind::HC0 => {
-            let meat = gram_xtx(scores)?;
+            let meat = safe_gram_xtx(scores)?;
             sandwich_contract(bread, meat.as_ref())
         }
         VcovKind::HC1 => {
@@ -572,18 +505,14 @@ pub fn compute_sandwich_vcov(
                 )));
             }
             let factor = (n as f64) / req.df_resid;
-            let meat = gram_xtx(scores)?;
+            let meat = safe_gram_xtx(scores)?;
             let mut vcov = sandwich_contract(bread, meat.as_ref())?;
-            for j in 0..p {
-                for i in 0..p {
-                    vcov[(i, j)] *= factor;
-                }
-            }
+            mat_scal_in_place(factor, vcov.as_mut())?;
             Ok(vcov)
         }
         VcovKind::HC2 | VcovKind::HC3 | VcovKind::HC4 => {
             let scaled = leverage_adjusted_scores(n, p, req, |i, j| scores[(i, j)])?;
-            let meat = gram_xtx(scaled.as_ref())?;
+            let meat = safe_gram_xtx(scaled.as_ref())?;
             sandwich_contract(bread, meat.as_ref())
         }
         VcovKind::HAC { kernel, lags } => {
@@ -613,11 +542,7 @@ pub fn compute_sandwich_vcov(
                         let gf = g_count as f64;
                         let nf = n as f64;
                         let factor = (gf / (gf - 1.0)) * ((nf - 1.0) / req.df_resid);
-                        for j in 0..p {
-                            for i in 0..p {
-                                meat[(i, j)] *= factor;
-                            }
-                        }
+                        mat_scal_in_place(factor, meat.as_mut())?;
                     }
                     sandwich_contract(bread, meat.as_ref())
                 }
@@ -689,45 +614,99 @@ pub fn compute_sandwich_vcov(
             let boot_vecs: Vec<Vec<f64>> = streams
                 .into_par_iter()
                 .map(|mut rng| {
-                    let mut s_sum = vec![0.0_f64; p];
-                    for i in 0..n {
-                        let w = if rng.next_u64() & 1 == 0 { 1.0 } else { -1.0 };
-                        for (j, slot) in s_sum.iter_mut().enumerate() {
-                            *slot += w * scores[(i, j)];
-                        }
+                    let mut w_boot = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        w_boot.push(if rng.next_u64() & 1 == 0 { 1.0 } else { -1.0 });
                     }
+                    let mut s_sum = vec![0.0_f64; p];
+                    mat_vec_mul_into(scores.transpose(), &w_boot, &mut s_sum)?;
                     mat_vec_mul(bread, &s_sum)
                 })
                 .collect::<SoResult<_>>()?;
 
             let mut mean = vec![0.0_f64; p];
             for v in &boot_vecs {
-                for (m, &val) in mean.iter_mut().zip(v.iter()) {
-                    *m += val;
-                }
+                axpy(1.0, v, &mut mean)?;
             }
-            let inv_b = 1.0 / (n_boot as f64);
-            for m in &mut mean {
-                *m *= inv_b;
-            }
+            so_linalg::scal(1.0 / (n_boot as f64), &mut mean);
 
-            let mut vcov = Mat::<f64>::zeros(p, p);
-            let inv_bm1 = 1.0 / ((n_boot - 1) as f64);
-            for v in &boot_vecs {
-                for j in 0..p {
-                    let dj = v[j] - mean[j];
-                    for i in j..p {
-                        let prod = (v[i] - mean[i]) * dj * inv_bm1;
-                        vcov[(i, j)] += prod;
-                        if i != j {
-                            vcov[(j, i)] += prod;
-                        }
-                    }
-                }
-            }
+            let centered = Mat::from_fn(n_boot, p, |b, j| boot_vecs[b][j] - mean[j]);
+            let mut vcov = safe_gram_xtx(centered.as_ref())?;
+            mat_scal_in_place(1.0 / ((n_boot - 1) as f64), vcov.as_mut())?;
             Ok(vcov)
         }
     }
+}
+
+/// Compute a sandwich covariance matrix directly from a linear design matrix `x`,
+/// residuals `resid`, optional non-negative observation `weights`, and covariance
+/// specification (`kind`, optional `cluster`, `clip_psd`).
+///
+/// Internally computes the column-equilibrated weighted design QR factorization,
+/// bread $(X^\top W X)^+$, leverage diagonal, residual degrees of freedom, weighted
+/// score matrix $W X e$, and weighted residual variance before delegating to
+/// [`compute_sandwich_vcov`].
+///
+/// # Errors
+///
+/// Returns [`SoError`] if `x`, `resid`, or `weights` are empty, mismatched, or non-finite,
+/// if any weight is negative, or if the requested covariance estimator fails validation.
+pub fn compute_linear_sandwich_vcov(
+    x: MatRef<'_, f64>,
+    resid: &[f64],
+    weights: Option<&[f64]>,
+    kind: VcovKind,
+    cluster: Option<ClusterSpec<'_>>,
+    clip_psd: bool,
+) -> SoResult<Mat<f64>> {
+    let (n, p) = validate_xy("compute_linear_sandwich_vcov", x, resid)?;
+    if let Some(w) = weights {
+        if w.len() != n {
+            return Err(SoError::DimensionMismatch {
+                context: "compute_linear_sandwich_vcov weights length".to_owned(),
+                expected: n,
+                actual: w.len(),
+            });
+        }
+        validate_finite_slice("weights", w)?;
+        for (idx, &wi) in w.iter().enumerate() {
+            if wi < 0.0 {
+                return Err(SoError::InvalidInput(format!(
+                    "compute_linear_sandwich_vcov weight at index {idx} must be non-negative, got {wi}"
+                )));
+            }
+        }
+    }
+
+    let x_eff_storage = weights.map(|w| Mat::from_fn(n, p, |i, j| w[i].sqrt() * x[(i, j)]));
+    let x_eff = x_eff_storage.as_ref().map_or(x, Mat::as_ref);
+    let qr = ColPivQrSolver::factor_equilibrated(x_eff)?;
+    let bread = qr.xtx_pinv()?;
+    let hat_diag = qr.hat_diag()?;
+    let df_resid = ((n as f64) - (qr.rank() as f64)).max(0.0);
+    let scores = Mat::from_fn(n, p, |i, j| {
+        let wi = weights.map_or(1.0, |w| w[i]);
+        wi * x[(i, j)] * resid[i]
+    });
+
+    let mut req = VcovRequest::new(kind, df_resid)
+        .with_hat_diag(&hat_diag)
+        .with_clip_psd(clip_psd);
+    if let Some(w) = weights {
+        req = req.with_weights(w);
+    }
+    if df_resid > 0.0 {
+        let r_norm = match weights {
+            Some(w) => weighted_l2_norm(resid, w)?,
+            None => l2_norm(resid),
+        };
+        let s = r_norm / df_resid.sqrt();
+        req = req.with_sigma2(s * s);
+    }
+    if let Some(spec) = cluster {
+        req = req.with_cluster(spec);
+    }
+    compute_sandwich_vcov(bread.as_ref(), scores.as_ref(), &req)
 }
 
 /// Bell–McCaffrey (2002) / Pustejovsky–Tipton (2018) leverage-adjusted cluster-robust (`CR2`)
@@ -844,38 +823,21 @@ pub fn compute_cr2_vcov(
             let eye = if r == c { 1.0 } else { 0.0 };
             eye - h_gg[(r, c)]
         });
-        symmetrize(&mut imh);
+        symmetrize(&mut imh)?;
 
-        // Symmetric generalized inverse square root A_g = (I - H_gg)^{+1/2}.
+        // Symmetric generalized inverse square root A_g = (I - H_gg)^{+1/2} with absolute 1e-10 cutoff.
         let eig = SymEigSolver::factor(imh.as_ref())?;
-        let u = eig.eigenvectors();
-        let evals = eig.eigenvalues();
-        let mut scaled_u = Mat::<f64>::zeros(ng, ng);
-        for (k, &ev) in evals.iter().enumerate() {
-            if ev > 1e-10 {
-                let inv_sqrt = ev.powf(-0.5);
-                for r in 0..ng {
-                    scaled_u[(r, k)] = u[(r, k)] * inv_sqrt;
-                }
-            }
-        }
-        let mut a_g = mat_mul_t(scaled_u.as_ref(), u)?;
-        symmetrize(&mut a_g);
+        let lam_max = eig.eigenvalues().last().copied().unwrap_or(0.0);
+        let a_g = if lam_max <= 1e-10 {
+            Mat::<f64>::zeros(ng, ng)
+        } else {
+            eig.inv_sqrt_psd(1e-10 / lam_max)?
+        };
 
         // Adjusted cluster score: s_g_eq = X_g_eq^T A_g e_g.
         let a_eg = mat_vec_mul(a_g.as_ref(), &eg)?;
         let s_g = mat_vec_mul(xg.as_ref().transpose(), &a_eg)?;
-
-        for j in 0..p {
-            let sgj = s_g[j];
-            for i in j..p {
-                let prod = s_g[i] * sgj;
-                meat_eq[(i, j)] += prod;
-                if i != j {
-                    meat_eq[(j, i)] += prod;
-                }
-            }
-        }
+        syr_into(1.0, meat_eq.as_mut(), 1.0, &s_g)?;
 
         let a_xg = mat_mul(a_g.as_ref(), xg.as_ref())?;
         cluster_a_x.push((a_xg, xg));
@@ -889,7 +851,7 @@ pub fn compute_cr2_vcov(
             vcov_eq[(i, j)] / (scales[i] * scales[j])
         }
     });
-    symmetrize(&mut vcov);
+    symmetrize(&mut vcov)?;
     let std_errors = std_errors_from_vcov(vcov.as_ref());
 
     // Exact Bell-McCaffrey Satterthwaite degrees of freedom for each coordinate contrast e_j
@@ -912,6 +874,17 @@ pub fn compute_cr2_vcov(
     })
 }
 
+#[inline]
+fn dot_underflow_zero(a: &[f64], b: &[f64]) -> SoResult<f64> {
+    match dot(a, b) {
+        Ok(v) => Ok(v),
+        Err(SoError::NumericalInstability(_)) if inf_norm(a) <= 1e100 && inf_norm(b) <= 1e100 => {
+            Ok(0.0)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Exact Bell–McCaffrey Satterthwaite df $\nu = (\operatorname{tr} P)^2 / \operatorname{tr}(P^2)$
 /// where $P_{gh} = \delta_{gh} \|q_g\|_2^2 - r_g^\top B r_h$, $q_g = A_g \tilde{X}_g (B c)$,
 /// and $r_g = \tilde{X}_g^\top q_g$.
@@ -927,7 +900,8 @@ fn satterthwaite_df_for_b_contrast(
 
     for (a_xg, xg) in cluster_a_x {
         let qg = mat_vec_mul(a_xg.as_ref(), b_c)?;
-        let n2: f64 = qg.iter().map(|&v| v * v).sum();
+        let qg_norm = l2_norm(&qg);
+        let n2 = qg_norm * qg_norm;
         let rg = mat_vec_mul(xg.as_ref().transpose(), &qg)?;
         let brg = mat_vec_mul(bread, &rg)?;
         q_norm2.push(n2);
@@ -938,21 +912,13 @@ fn satterthwaite_df_for_b_contrast(
     let mut tr_p = 0.0_f64;
     let mut tr_p2 = 0.0_f64;
     for g in 0..g_count {
-        let r_b_r_gg: f64 = r_vecs[g]
-            .iter()
-            .zip(br_vecs[g].iter())
-            .map(|(&a, &b)| a * b)
-            .sum();
+        let r_b_r_gg = dot_underflow_zero(&r_vecs[g], &br_vecs[g])?;
         let p_gg = q_norm2[g] - r_b_r_gg;
         tr_p += p_gg;
         tr_p2 += p_gg * p_gg;
 
         for br_h in br_vecs.iter().take(g_count).skip(g + 1) {
-            let r_b_r_gh: f64 = r_vecs[g]
-                .iter()
-                .zip(br_h.iter())
-                .map(|(&a, &b)| a * b)
-                .sum();
+            let r_b_r_gh = dot_underflow_zero(&r_vecs[g], br_h)?;
             let p_gh = -r_b_r_gh;
             tr_p2 += 2.0 * p_gh * p_gh;
         }
@@ -1121,7 +1087,7 @@ pub fn wild_cluster_bootstrap(
             contrast[j] / scales[j]
         });
     }
-    let max_c = c_eq.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    let max_c = inf_norm(&c_eq);
     if max_c == 0.0 || !max_c.is_finite() {
         return Err(SoError::SingularMatrix(
             "wild_cluster_bootstrap: contrast lies in null space of design matrix".to_owned(),
@@ -1135,12 +1101,9 @@ pub fn wild_cluster_bootstrap(
     let bread_eq = qr.xtx_pinv()?;
 
     let u_unit = mat_vec_mul(bread_eq.as_ref(), &c_unit)?;
-    let c_b_c_unit: f64 = c_unit
-        .iter()
-        .zip(u_unit.iter())
-        .map(|(&ci, &ui)| ci * ui)
-        .sum();
-    let c_unit_norm2: f64 = c_unit.iter().map(|&v| v * v).sum();
+    let c_b_c_unit = dot(&c_unit, &u_unit)?;
+    let c_unit_norm = l2_norm(&c_unit);
+    let c_unit_norm2 = c_unit_norm * c_unit_norm;
     let rel_floor = ((n.max(p) as f64) * f64::EPSILON).powi(2) * c_unit_norm2;
     if !c_b_c_unit.is_finite() || c_b_c_unit <= rel_floor {
         return Err(SoError::SingularMatrix(
@@ -1151,12 +1114,12 @@ pub fn wild_cluster_bootstrap(
         // Verify estimability in equilibrated coordinates: ||(I - X_eq^+ X_eq) c_unit|| <= 1e-10 ||c_unit||.
         let x_u = mat_vec_mul(x_eq.as_ref(), &u_unit)?;
         let proj_c = mat_vec_mul(x_eq.as_ref().transpose(), &x_u)?;
-        let orth_norm2: f64 = c_unit
+        let orth: Vec<f64> = c_unit
             .iter()
             .zip(proj_c.iter())
-            .map(|(&a, &b)| (a - b).powi(2))
-            .sum();
-        if orth_norm2.sqrt() > 1e-10 * c_unit_norm2.sqrt() {
+            .map(|(&a, &b)| a - b)
+            .collect();
+        if l2_norm(&orth) > 1e-10 * c_unit_norm {
             return Err(SoError::SingularMatrix(
                 "wild_cluster_bootstrap: contrast is not estimable in rank-deficient design"
                     .to_owned(),
@@ -1164,11 +1127,7 @@ pub fn wild_cluster_bootstrap(
         }
     }
 
-    let estimate_unit: f64 = c_unit
-        .iter()
-        .zip(beta_eq.iter())
-        .map(|(&ci, &bi)| ci * bi)
-        .sum();
+    let estimate_unit = dot(&c_unit, &beta_eq)?;
     let estimate = estimate_unit * c_scale;
     let gap_unit = estimate_unit - null_unit;
 
@@ -1184,7 +1143,7 @@ pub fn wild_cluster_bootstrap(
     )
     .with_cluster(ClusterSpec::OneWay(clusters));
     let vcov_obs_eq = compute_sandwich_vcov(bread_eq.as_ref(), scores_u.as_ref(), &req_cl)?;
-    let var_obs_unit = quad_form(&c_unit, vcov_obs_eq.as_ref());
+    let var_obs_unit = so_linalg::quad_form(&c_unit, vcov_obs_eq.as_ref())?;
     if !var_obs_unit.is_finite() || var_obs_unit <= 0.0 {
         return Err(SoError::NumericalInstability(
             "wild_cluster_bootstrap: observed cluster-robust variance is non-positive".to_owned(),
@@ -1237,7 +1196,7 @@ pub fn wild_cluster_bootstrap(
         let xg = Mat::from_fn(ng, p, |r, j| x_eq[(rows[r], j)]);
         let eg: Vec<f64> = rows.iter().map(|&idx| resid_r[idx]).collect();
         let dg = mat_vec_mul(xg.as_ref().transpose(), &eg)?;
-        let ag: f64 = u_unit.iter().zip(dg.iter()).map(|(&ui, &di)| ui * di).sum();
+        let ag = dot(&u_unit, &dg)?;
         let xgu = mat_vec_mul(xg.as_ref(), &u_unit)?;
         let fg = mat_vec_mul(xg.as_ref().transpose(), &xgu)?;
         d_vecs.push(dg);
@@ -1257,20 +1216,14 @@ pub fn wild_cluster_bootstrap(
             for dg in &d_vecs {
                 let vg = weight_dist.sample(&mut rng);
                 v_weights.push(vg);
-                for (slot, &dj) in s_star.iter_mut().zip(dg.iter()) {
-                    *slot += vg * dj;
-                }
+                axpy(vg, dg, &mut s_star)?;
             }
             let delta = mat_vec_mul(bread_eq.as_ref(), &s_star)?;
-            let num: f64 = c_unit
-                .iter()
-                .zip(delta.iter())
-                .map(|(&ci, &di)| ci * di)
-                .sum();
+            let num = dot(&c_unit, &delta)?;
 
             let mut sum_sq = 0.0_f64;
             for ((&vg, &ag), fg) in v_weights.iter().zip(a_scalars.iter()).zip(f_vecs.iter()) {
-                let fg_delta: f64 = fg.iter().zip(delta.iter()).map(|(&f, &d)| f * d).sum();
+                let fg_delta = dot(fg, &delta)?;
                 let u_sg = vg * ag - fg_delta;
                 sum_sq += u_sg * u_sg;
             }
@@ -1323,7 +1276,7 @@ mod hac_regression_tests {
             .expect("valid HAC meat");
 
         // Independently accumulate full-series 1..=n-1 QS meat with bw = 4.0.
-        let mut expected = gram_xtx(s.as_ref()).expect("valid score matrix");
+        let mut expected = so_linalg::gram_xtx(s.as_ref()).expect("valid score matrix");
         for lag in 1..n {
             let w = hac_kernel_weight(HacKernel::QuadraticSpectral, (lag as f64) / 4.0);
             for i in 0..2 {

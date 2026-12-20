@@ -1,8 +1,7 @@
-//! Internal validation, columnar feature storage, and weighted statistical helpers
-//! shared across `so-learners` modules.
+//! Internal validation and weighted statistical helpers shared across `so-learners` modules.
 
 use so_core::{SoError, SoResult, validate_finite_slice};
-use so_linalg::{Mat, MatRef, validate_finite_mat};
+use so_linalg::{Mat, MatRef, dot, mat_vec_update, validate_finite_mat};
 
 /// Probability clipping epsilon used by [`crate::ProbPredictor`] implementations to prevent
 /// degenerate `0.0` or `1.0` predictions in downstream log-loss, IPW, and orthogonal scores.
@@ -12,38 +11,6 @@ pub(crate) const PROB_EPS: f64 = 1e-12;
 #[inline]
 pub(crate) fn clip_prob(p: f64) -> f64 {
     p.clamp(PROB_EPS, 1.0 - PROB_EPS)
-}
-
-/// Contiguous column-major copy of a training feature matrix for cache-friendly parallel
-/// tree and forest splitting.
-#[derive(Debug, Clone)]
-pub(crate) struct ColumnMajorFeatures {
-    pub(crate) nrows: usize,
-    pub(crate) ncols: usize,
-    pub(crate) cols: Vec<Vec<f64>>,
-}
-
-impl ColumnMajorFeatures {
-    /// Materialize a `MatRef<'_, f64>` into contiguous per-column vectors.
-    pub(crate) fn from_mat(x: MatRef<'_, f64>) -> Self {
-        let nrows = x.nrows();
-        let ncols = x.ncols();
-        let mut cols = Vec::with_capacity(ncols);
-        for j in 0..ncols {
-            let mut col = Vec::with_capacity(nrows);
-            for i in 0..nrows {
-                col.push(x[(i, j)]);
-            }
-            cols.push(col);
-        }
-        Self { nrows, ncols, cols }
-    }
-
-    /// Read feature value `(row, col)`.
-    #[inline]
-    pub(crate) fn get(&self, row: usize, col: usize) -> f64 {
-        self.cols[col][row]
-    }
 }
 
 /// Validate feature matrix `x`, target slice `y`, and optional non-negative observation weights.
@@ -133,21 +100,20 @@ pub(crate) fn validate_predict_x(
 }
 
 /// Compute exact weighted mean of `values` (falling back to unweighted mean when `weights` is `None`).
-pub(crate) fn weighted_mean(values: &[f64], weights: Option<&[f64]>) -> f64 {
+pub(crate) fn weighted_mean(values: &[f64], weights: Option<&[f64]>) -> SoResult<f64> {
     if values.is_empty() {
-        return 0.0;
+        return Ok(0.0);
     }
     match weights {
         Some(w) => {
-            let mut num = 0.0_f64;
-            let mut den = 0.0_f64;
-            for (&v, &wi) in values.iter().zip(w.iter()) {
-                num += wi * v;
-                den += wi;
+            let den: f64 = w.iter().sum();
+            if den > 0.0 {
+                Ok(dot(values, w)? / den)
+            } else {
+                Ok(0.0)
             }
-            if den > 0.0 { num / den } else { 0.0 }
         }
-        None => values.iter().sum::<f64>() / (values.len() as f64),
+        None => Ok(values.iter().sum::<f64>() / (values.len() as f64)),
     }
 }
 
@@ -156,9 +122,7 @@ pub(crate) fn weighted_mean(values: &[f64], weights: Option<&[f64]>) -> f64 {
 pub(crate) fn normalize_importances(imp: &mut [f64]) {
     let total: f64 = imp.iter().sum();
     if total > 0.0 {
-        for slot in imp.iter_mut() {
-            *slot /= total;
-        }
+        so_linalg::scal(1.0 / total, imp);
     }
 }
 
@@ -173,22 +137,17 @@ pub(crate) fn subset_slice(v: &[f64], rows: &[usize]) -> Vec<f64> {
     rows.iter().map(|&idx| v[idx]).collect()
 }
 
-/// Evaluate linear predictor $\beta_0 + X \beta$.
-pub(crate) fn linear_predict(x: MatRef<'_, f64>, coef: &[f64], intercept: f64) -> Vec<f64> {
+/// Evaluate linear predictor $\beta_0 + X \beta$ via `so-linalg`.
+pub(crate) fn linear_predict(
+    x: MatRef<'_, f64>,
+    coef: &[f64],
+    intercept: f64,
+) -> SoResult<Vec<f64>> {
     let n = x.nrows();
-    let mut out = vec![intercept; n];
-    for (j, &bj) in coef.iter().enumerate() {
-        if bj != 0.0 {
-            for (i, slot) in out.iter_mut().enumerate() {
-                *slot += x[(i, j)] * bj;
-            }
-        }
+    if n == 0 {
+        return Ok(Vec::new());
     }
-    out
-}
-
-/// Safe overflow-free midpoint between ordered finite endpoints `a <= b`.
-#[inline]
-pub(crate) fn midpoint(a: f64, b: f64) -> f64 {
-    a + 0.5 * (b - a)
+    let mut out = vec![intercept; n];
+    mat_vec_update(1.0, &mut out, 1.0, x, coef)?;
+    Ok(out)
 }

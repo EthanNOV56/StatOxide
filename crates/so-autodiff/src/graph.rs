@@ -5,7 +5,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use so_core::{SoError, SoResult, validate_finite_slice};
-use so_linalg::{Mat, MatRef, mat_to_row_major, validate_finite_mat};
+use so_linalg::{
+    Mat, MatRef, cholesky_packed_lower_in_place, l2_norm, mat_to_row_major, packed_lower_len,
+    symmetrize, trsv_packed_lower_in_place, trsv_packed_lower_t_in_place, validate_finite_mat,
+};
 use so_special::NeumaierSum;
 
 use crate::dual::{Dual, log_ndtr_deriv, log_ndtr_deriv2, sech_sq};
@@ -43,16 +46,6 @@ pub const fn lower_tri_len(dim: usize) -> usize {
 #[must_use]
 pub const fn lower_tri_index(row: usize, col: usize) -> usize {
     row * (row + 1) / 2 + col
-}
-
-fn checked_lower_tri_len(dim: usize) -> SoResult<usize> {
-    let prod = dim
-        .checked_add(1)
-        .and_then(|d1| dim.checked_mul(d1))
-        .ok_or_else(|| {
-            SoError::InvalidInput(format!("lower-triangular dimension {dim} overflows usize"))
-        })?;
-    Ok(prod / 2)
 }
 
 /// Welford's one-pass cancellation-free sample mean and sum of squared deviations
@@ -603,7 +596,7 @@ impl GraphBuilder {
         }
         validate_finite_mat("chol_lower", chol_lower)?;
 
-        let packed_len = checked_lower_tri_len(dim)?;
+        let packed_len = packed_lower_len(dim)?;
         let mut packed = Vec::with_capacity(packed_len);
         for i in 0..dim {
             if chol_lower[(i, i)] <= 0.0 {
@@ -642,7 +635,7 @@ impl GraphBuilder {
                 "sym_cholesky_logdet: matrix dimension must be positive".to_owned(),
             ));
         }
-        let expected = checked_lower_tri_len(dim)?;
+        let expected = packed_lower_len(dim)?;
         if lower_entries.len() != expected {
             return Err(SoError::DimensionMismatch {
                 context: "sym_cholesky_logdet lower_entries".to_owned(),
@@ -676,7 +669,7 @@ impl GraphBuilder {
                 "sym_cholesky_quad_form: matrix dimension must be positive".to_owned(),
             ));
         }
-        let expected = checked_lower_tri_len(dim)?;
+        let expected = packed_lower_len(dim)?;
         if lower_entries.len() != expected {
             return Err(SoError::DimensionMismatch {
                 context: "sym_cholesky_quad_form lower_entries".to_owned(),
@@ -1552,13 +1545,7 @@ impl CompiledGraph {
             tangent[j] = 0.0;
         }
 
-        for j in 0..p {
-            for i in (j + 1)..p {
-                let avg = 0.5 * (hess[(i, j)] + hess[(j, i)]);
-                hess[(i, j)] = avg;
-                hess[(j, i)] = avg;
-            }
-        }
+        symmetrize(&mut hess)?;
 
         Ok((val, grad, hess))
     }
@@ -1723,12 +1710,9 @@ impl CompiledGraph {
                     let diff_vars = &self.var_pool[diff_start..diff_start + dim];
                     let packed = lower_tri_len(dim);
                     let chol = &self.f64_pool[chol_start..chol_start + packed];
-                    solve_lower_packed_f64(dim, chol, diff_vars, values, &mut vec_a[..dim]);
-                    let mut acc = 0.0_f64;
-                    for &zi in &vec_a[..dim] {
-                        acc += zi * zi;
-                    }
-                    acc
+                    solve_lower_packed_f64(dim, chol, diff_vars, values, &mut vec_a[..dim])?;
+                    let nrm = l2_norm(&vec_a[..dim]);
+                    nrm * nrm
                 }
                 CompiledOp::SymCholeskyLogDet { lower_start, dim } => {
                     let packed = lower_tri_len(dim);
@@ -1755,12 +1739,9 @@ impl CompiledGraph {
                         diff_vars,
                         values,
                         &mut vec_a[..dim],
-                    );
-                    let mut acc = 0.0_f64;
-                    for &zi in &vec_a[..dim] {
-                        acc += zi * zi;
-                    }
-                    acc
+                    )?;
+                    let nrm = l2_norm(&vec_a[..dim]);
+                    nrm * nrm
                 }
                 CompiledOp::NormalLogpdfSum {
                     mu,
@@ -2005,9 +1986,9 @@ impl CompiledGraph {
                     let diff_vars = &self.var_pool[diff_start..diff_start + dim];
                     let packed = lower_tri_len(dim);
                     let chol = &self.f64_pool[chol_start..chol_start + packed];
-                    solve_lower_packed_f64(dim, chol, diff_vars, values, &mut vec_a[..dim]);
+                    solve_lower_packed_f64(dim, chol, diff_vars, values, &mut vec_a[..dim])?;
                     vec_b[..dim].copy_from_slice(&vec_a[..dim]);
-                    solve_lower_transpose_packed_f64(dim, chol, &mut vec_b[..dim]);
+                    trsv_packed_lower_t_in_place(dim, chol, &mut vec_b[..dim])?;
                     let two_adj = 2.0 * adj;
                     for (&v_idx, &wi) in diff_vars.iter().zip(vec_b[..dim].iter()) {
                         adjoints[v_idx] += two_adj * wi;
@@ -2046,12 +2027,12 @@ impl CompiledGraph {
                         diff_vars,
                         values,
                         &mut vec_a[..dim],
-                    );
+                    )?;
                     let two_adj = 2.0 * adj;
                     for (slot, &zi) in vec_b[..dim].iter_mut().zip(vec_a[..dim].iter()) {
                         *slot = two_adj * zi;
                     }
-                    solve_lower_transpose_packed_f64(dim, &chol_l[..packed], &mut vec_b[..dim]);
+                    trsv_packed_lower_t_in_place(dim, &chol_l[..packed], &mut vec_b[..dim])?;
                     for (&v_idx, &ui) in diff_vars.iter().zip(vec_b[..dim].iter()) {
                         adjoints[v_idx] += ui;
                     }
@@ -2757,26 +2738,11 @@ fn solve_lower_packed_f64(
     diff_vars: &[usize],
     values: &[f64],
     z_out: &mut [f64],
-) {
-    for i in 0..dim {
-        let row_i = i * (i + 1) / 2;
-        let mut acc = values[diff_vars[i]];
-        for j in 0..i {
-            acc -= chol[row_i + j] * z_out[j];
-        }
-        z_out[i] = acc / chol[row_i + i];
+) -> SoResult<()> {
+    for (slot, &v_idx) in z_out.iter_mut().take(dim).zip(diff_vars.iter()) {
+        *slot = values[v_idx];
     }
-}
-
-fn solve_lower_transpose_packed_f64(dim: usize, chol: &[f64], w_in_out: &mut [f64]) {
-    for i in (0..dim).rev() {
-        let row_i = i * (i + 1) / 2;
-        w_in_out[i] /= chol[row_i + i];
-        let wi = w_in_out[i];
-        for j in 0..i {
-            w_in_out[j] -= chol[row_i + j] * wi;
-        }
-    }
+    trsv_packed_lower_in_place(dim, chol, &mut z_out[..dim])
 }
 
 fn cholesky_factor_packed_f64(
@@ -2785,29 +2751,10 @@ fn cholesky_factor_packed_f64(
     values: &[f64],
     l_out: &mut [f64],
 ) -> SoResult<()> {
-    for i in 0..dim {
-        let row_i = i * (i + 1) / 2;
-        for j in 0..i {
-            let row_j = j * (j + 1) / 2;
-            let mut sum = values[lower_vars[row_i + j]];
-            for k in 0..j {
-                sum -= l_out[row_i + k] * l_out[row_j + k];
-            }
-            l_out[row_i + j] = sum / l_out[row_j + j];
-        }
-        let mut diag = values[lower_vars[row_i + i]];
-        for k in 0..i {
-            let lik = l_out[row_i + k];
-            diag -= lik * lik;
-        }
-        if !diag.is_finite() || diag <= 0.0 {
-            return Err(SoError::SingularMatrix(format!(
-                "matrix is not symmetric positive definite at Cholesky pivot {i}"
-            )));
-        }
-        l_out[row_i + i] = diag.sqrt();
+    for (slot, &v_idx) in l_out.iter_mut().zip(lower_vars.iter()) {
+        *slot = values[v_idx];
     }
-    Ok(())
+    cholesky_packed_lower_in_place(dim, l_out)
 }
 
 /// Exact unblocked reverse-mode Cholesky pullback (Murray 2016) mapping $\bar{L}$

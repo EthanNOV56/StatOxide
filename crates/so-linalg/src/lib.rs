@@ -26,7 +26,10 @@ pub mod matrix_eq;
 pub mod sparse;
 pub mod view;
 
-pub use linearspan::{Col, ColMut, ColRef, Mat, MatMut, MatRef, Par, exact_pow2_scale};
+pub use linearspan::blas::{givens_rotation, householder_reflector};
+pub use linearspan::{
+    Col, ColMut, ColRef, Mat, MatMut, MatRef, NeumaierSum, Par, Workspace, exact_pow2_scale,
+};
 use std::sync::RwLock;
 
 static GLOBAL_PAR: RwLock<Par> = RwLock::new(Par::Auto);
@@ -46,7 +49,15 @@ pub fn get_global_parallelism() -> Par {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub use decomp::{CholeskySolver, ColPivQrSolver, LuSolver, SvdSolver, SymEigSolver};
+pub use decomp::{
+    CholeskyJitterPolicy, CholeskySolver, ColPivQrSolver, EquilibratedCholesky, EquilibratedLu,
+    GenSymEig, LuSolver, SvdSolver, SymEigSolver, cholesky_packed_lower_in_place,
+    cholesky_with_jitter, factor_equilibrated_qr_mat, generalized_eigenvalues,
+    givens_qr_merge_in_place, givens_qr_update_row_in_place, invert_symmetric_spd,
+    ordered_q_columns, packed_lower_len, real_eigenvalues, scale_upper_col_pow2_in_place,
+    solve_symmetric_toeplitz_into, symmetric_inverse_or_pinv, trsv_packed_lower_in_place,
+    trsv_packed_lower_t_in_place,
+};
 pub use group::{
     MeanEstimateParts, MeanResidualsParts, accurate_mean, accurate_mean_and_residuals,
     dd_add_with_err, group_sum_rows, group_sum_rows_coded, group_sum_slice_coded_into,
@@ -56,12 +67,24 @@ pub use hdfe::{HdfeDemeanOutput, HdfeResult, HdfeSpec};
 pub use matrix_eq::{
     khatri_rao, kronecker, solve_discrete_lyapunov, solve_discrete_sylvester, woodbury_update,
 };
-pub use sparse::{SparseCsc, banded_spd_trace_ainv_b, solve_banded_spd};
+pub use sparse::{
+    SparseCsc, banded_spd_trace_ainv_b, pcg_op_workspace_bytes, solve_banded_spd,
+    solve_spd_cg_op_unpreconditioned_into,
+};
 pub use view::{
-    col_ref_from_slice, col_to_vec, dot, frobenius_norm, gram_xtwx, gram_xtwx_with_par, gram_xtx,
-    gram_xtx_with_par, l2_norm, mat_from_row_major, mat_mul, mat_mul_t, mat_ref_col_major,
-    mat_ref_row_major, mat_to_row_major, mat_vec_mul, mat_vec_mul_into, outer_product,
-    sum_triple_products, trace, validate_finite_mat,
+    L2NormAccumulator, LowRankPlusDiag, ProductWorkspace, axpy, col_ref_from_slice, col_to_vec,
+    column_dot, compensated_dot, compensated_gemv_into, compensated_gemv_t_into, dot,
+    frobenius_inner, frobenius_norm, ger_into, gram_xtwx, gram_xtwx_with_par, gram_xtx,
+    gram_xtx_with_par, inf_norm, l2_norm, mat_add, mat_axpy_in_place, mat_from_row_major,
+    mat_max_abs, mat_mul, mat_mul_into, mat_mul_t, mat_ref_col_major, mat_ref_row_major,
+    mat_scal_in_place, mat_sub, mat_to_row_major, mat_vec_mul, mat_vec_mul_into, mat_vec_update,
+    max_asymmetry, mirror_lower_to_upper_in_place, nearest_pow2_scale, outer_product,
+    pow2_exponent, quad_form, scal, scale_by_pow2_exp, solve_lower_in_place,
+    solve_lower_transpose_in_place, solve_lower_tri_mat, solve_upper_in_place,
+    solve_upper_transpose_in_place, sterbenz_anchor, sum_triple_products, symmetrize, symv_into,
+    syr_into, syr2_into, syrk_plus_diag_into, trace, trmm_lower_left_in_place,
+    trmm_lower_lower_in_place, trmm_lower_t_right_in_place, trmv_lower_in_place,
+    trmv_lower_t_in_place, two_prod, validate_finite_mat, weighted_dot, weighted_l2_norm, xpby,
 };
 
 /// Convert a LinearSpan failure to the corresponding statistical diagnostic.

@@ -1,7 +1,9 @@
 //! Zero-copy matrix and column views, layout conversions and LinearSpan products.
 use crate::{auto_gemm_par, map_error};
-pub use linearspan::l2_norm;
-use linearspan::{ColRef, Mat, MatRef, Par, Workspace, blas};
+pub use linearspan::blas::scal;
+pub use linearspan::core::norm::{pow2_exponent, scale_by_pow2_exp};
+use linearspan::{Col, ColRef, Mat, MatMut, MatRef, Par, Workspace, blas};
+pub use linearspan::{L2NormAccumulator, inf_norm, l2_norm, two_prod};
 use so_core::{SoError, SoResult, validate_finite_slice};
 
 /// Validate that every entry of matrix `m` is finite (`!is_nan() && !is_infinite()`).
@@ -79,30 +81,19 @@ pub fn col_to_vec(c: ColRef<'_, f64>) -> Vec<f64> {
     c.to_vec()
 }
 
-// LinearSpan 0.1.1 validates GEMM and tensor-product inputs only.
-// Overflow in a computed entry is a numerical failure, not bad input.
-pub(crate) fn checked_product(product: Result<Mat<f64>, linearspan::Error>) -> SoResult<Mat<f64>> {
-    let out = product.map_err(map_error)?;
-    validate_finite_mat("product", out.as_ref())
-        .map_err(|err| so_core::SoError::NumericalInstability(err.to_string()))?;
-    Ok(out)
-}
-
 /// Compute A B for model and covariance calculations.
 pub fn mat_mul(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
-    // Scalar state-space updates avoid GEMM setup while retaining LinearSpan's
-    // checked product and fallible output allocation.
-    if a.nrows() == 1 && a.ncols() == 1 && b.nrows() == 1 && b.ncols() == 1 {
-        let value = dot(&[a[(0, 0)]], &[b[(0, 0)]])?;
-        let mut out = Mat::try_zeros(1, 1).map_err(map_error)?;
-        out[(0, 0)] = value;
-        return Ok(out);
-    }
-    checked_product(blas::gemm(
-        a,
-        b,
-        auto_gemm_par(a.nrows(), b.ncols(), a.ncols()),
-    ))
+    blas::gemm(a, b, auto_gemm_par(a.nrows(), b.ncols(), a.ncols())).map_err(map_error)
+}
+
+/// Compute out = beta * out + A B without allocating another output matrix.
+pub fn mat_mul_into(
+    beta: f64,
+    out: &mut Mat<f64>,
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+) -> SoResult<()> {
+    ProductWorkspace::default().mul_into(beta, out.as_mut(), 1.0, a, b)
 }
 
 /// Compute A Bᵀ without materializing the transpose.
@@ -131,12 +122,38 @@ pub fn mat_vec_mul(a: MatRef<'_, f64>, v: &[f64]) -> SoResult<Vec<f64>> {
 
 /// Compute A v in caller-owned storage for optimization loops.
 pub fn mat_vec_mul_into(a: MatRef<'_, f64>, v: &[f64], out: &mut [f64]) -> SoResult<()> {
+    mat_vec_update(0., out, 1., a, v)
+}
+
+/// Apply out = beta * out + alpha * A v. The output is unspecified on error.
+pub fn mat_vec_update(
+    beta: f64,
+    out: &mut [f64],
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    v: &[f64],
+) -> SoResult<()> {
+    if beta == 1.
+        && alpha.abs() == 1.
+        && a.ncols() == 1
+        && v.len() == 1
+        && let Some(x) = a.try_as_col_major_slice()
+    {
+        validate_finite_slice("v", v)?;
+        validate_finite_slice("a", x)?;
+        blas::axpy(alpha * v[0], x, out).map_err(map_error)?;
+        return validate_finite_slice("updated vector", out)
+            .map_err(|_| SoError::NumericalInstability("non-finite AXPY result".into()));
+    }
     // LinearSpan permits zero coefficients to mask non-finite matrix entries.
     // Statistical products must still reject those entries.
-    if v.len() == a.ncols() && v.contains(&0.0) {
+    if alpha == 0. {
+        validate_finite_slice("v", v)?;
+    }
+    if v.len() == a.ncols() && (alpha == 0. || v.contains(&0.0)) {
         validate_finite_mat("a", a)?;
     }
-    blas::gemv_into(0.0, out, 1.0, a, v).map_err(map_error)
+    blas::gemv_into(beta, out, alpha, a, v).map_err(map_error)
 }
 
 /// Compute the symmetric Gram matrix $X^\top X$ using cache-blocked SIMD GEMM with
@@ -156,6 +173,91 @@ pub fn gram_xtx_with_par(x: MatRef<'_, f64>, par: Par) -> SoResult<Mat<f64>> {
     let mut out = Mat::try_zeros(x.ncols(), x.ncols()).map_err(map_error)?;
     blas::gram_xtx_into(out.as_mut(), x, par, &mut Workspace::new()).map_err(map_error)?;
     Ok(out)
+}
+
+/// Reusable packing storage for matrix and weighted Gram products.
+#[derive(Default)]
+pub struct ProductWorkspace(Workspace);
+
+impl ProductWorkspace {
+    /// Apply out = beta * out + alpha * A B to a borrowed output panel.
+    pub fn mul_into(
+        &mut self,
+        beta: f64,
+        mut out: crate::MatMut<'_, f64>,
+        alpha: f64,
+        a: MatRef<'_, f64>,
+        b: MatRef<'_, f64>,
+    ) -> SoResult<()> {
+        if beta == 1.
+            && alpha.abs() == 1.
+            && a.ncols() == 1
+            && b.nrows() == 1
+            && let (Some(x), Some(y)) = (a.try_as_col_major_slice(), b.try_as_row_major_slice())
+        {
+            validate_finite_slice("a", x)?;
+            validate_finite_slice("b", y)?;
+            blas::ger_into(alpha, x, y, out.reborrow_mut()).map_err(map_error)?;
+            return validate_finite_mat("updated matrix", out.as_ref())
+                .map_err(|_| SoError::NumericalInstability("non-finite rank-one update".into()));
+        }
+        if alpha == 0. {
+            validate_finite_mat("a", a)?;
+            validate_finite_mat("b", b)?;
+        }
+        blas::gemm_into(
+            beta,
+            out,
+            alpha,
+            a,
+            b,
+            auto_gemm_par(a.nrows(), b.ncols(), a.ncols()),
+            &mut self.0,
+        )
+        .map_err(map_error)
+    }
+
+    /// Overwrite a square output with Xᵀ diag(w) X, retaining backend scratch.
+    pub fn weighted_into(
+        &mut self,
+        out: &mut Mat<f64>,
+        x: MatRef<'_, f64>,
+        w: &[f64],
+    ) -> SoResult<()> {
+        blas::gram_xtwx_into(
+            out.as_mut(),
+            x,
+            w,
+            auto_gemm_par(x.ncols(), x.ncols(), x.nrows()),
+            &mut self.0,
+        )
+        .map_err(map_error)
+    }
+}
+
+/// Elementwise sum of equally shaped finite matrices.
+pub fn mat_add(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+    blas::mat_add(a, b).map_err(map_error)
+}
+
+/// Elementwise difference of equally shaped finite matrices.
+pub fn mat_sub(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+    blas::mat_sub(a, b).map_err(map_error)
+}
+
+/// Update `y` in place via $Y \leftarrow \alpha X + Y$ with zero heap allocations.
+pub fn mat_axpy_in_place(alpha: f64, x: MatRef<'_, f64>, y: MatMut<'_, f64>) -> SoResult<()> {
+    blas::mat_axpy_in_place(alpha, x, y).map_err(map_error)
+}
+
+/// Scale `a` in place via $A \leftarrow \alpha A$ with zero heap allocations.
+pub fn mat_scal_in_place(alpha: f64, a: MatMut<'_, f64>) -> SoResult<()> {
+    blas::mat_scal_in_place(alpha, a).map_err(map_error)
+}
+
+/// Mirror the lower triangle ($i \ge j$) of a square matrix onto its strict upper triangle.
+pub fn mirror_lower_to_upper_in_place(a: MatMut<'_, f64>) -> SoResult<()> {
+    blas::mirror_lower_to_upper_in_place(a).map_err(map_error)
 }
 
 /// Compute the symmetric weighted Gram matrix $X^\top \operatorname{diag}(w) X$ with
@@ -202,6 +304,260 @@ pub fn dot(a: &[f64], b: &[f64]) -> SoResult<f64> {
     linearspan::blas::dot(a, b).map_err(crate::map_error)
 }
 
+/// Compensated inner product with exact fixed-point replay on heavy cancellation or extreme scales.
+#[inline]
+pub fn compensated_dot(a: &[f64], b: &[f64]) -> SoResult<f64> {
+    blas::compensated_dot(a, b).map_err(map_error)
+}
+
+/// Weighted inner product $\sum_i w_i x_i y_i$ with compensated accumulation and exact replay.
+#[inline]
+pub fn weighted_dot(x: &[f64], y: &[f64], w: &[f64]) -> SoResult<f64> {
+    blas::weighted_dot(x, y, w).map_err(map_error)
+}
+
+/// Update `y` in place via $y \leftarrow \alpha x + y$.
+#[inline]
+pub fn axpy(alpha: f64, x: &[f64], y: &mut [f64]) -> SoResult<()> {
+    blas::axpy(alpha, x, y).map_err(map_error)
+}
+
+/// Update `y` in place via $y \leftarrow x + \beta y$.
+#[inline]
+pub fn xpby(x: &[f64], beta: f64, y: &mut [f64]) -> SoResult<()> {
+    blas::xpby(x, beta, y).map_err(map_error)
+}
+
+/// Rank-1 update $A \leftarrow A + \alpha x y^\top$ in place.
+pub fn ger_into(alpha: f64, x: &[f64], y: &[f64], a: MatMut<'_, f64>) -> SoResult<()> {
+    blas::ger_into(alpha, x, y, a).map_err(map_error)
+}
+
+/// Symmetric matrix-vector product $y \leftarrow \beta y + \alpha A x$ reading the lower triangle of `a_sym`.
+pub fn symv_into(
+    beta: f64,
+    y: &mut [f64],
+    alpha: f64,
+    a_sym: MatRef<'_, f64>,
+    x: &[f64],
+) -> SoResult<()> {
+    blas::symv_into(beta, y, alpha, a_sym, x).map_err(map_error)
+}
+
+/// Symmetric rank-1 update $A \leftarrow \beta A + \alpha x x^\top$ in place.
+pub fn syr_into(beta: f64, a: MatMut<'_, f64>, alpha: f64, x: &[f64]) -> SoResult<()> {
+    blas::syr_into(beta, a, alpha, x).map_err(map_error)
+}
+
+/// Symmetric rank-2 update $A \leftarrow \beta A + \alpha (x y^\top + y x^\top)$ in place.
+pub fn syr2_into(beta: f64, a: MatMut<'_, f64>, alpha: f64, x: &[f64], y: &[f64]) -> SoResult<()> {
+    blas::syr2_into(beta, a, alpha, x, y).map_err(map_error)
+}
+
+/// Symmetric low-rank-plus-diagonal covariance matrix $\text{out} \leftarrow \operatorname{diag}(d) + \text{scale} \cdot B^\top B$.
+pub fn syrk_plus_diag_into(
+    out: MatMut<'_, f64>,
+    diag: &[f64],
+    scale: f64,
+    b: MatRef<'_, f64>,
+    ws: &mut Workspace,
+) -> SoResult<()> {
+    let par = auto_gemm_par(out.nrows(), out.ncols(), b.nrows());
+    blas::syrk_plus_diag_into(out, diag, scale, b, par, ws).map_err(map_error)
+}
+
+/// Compensated matrix-vector product $y \leftarrow \beta y + \alpha A x$.
+pub fn compensated_gemv_into(
+    beta: f64,
+    y: &mut [f64],
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    x: &[f64],
+) -> SoResult<()> {
+    blas::compensated_gemv_into(beta, y, alpha, a, x).map_err(map_error)
+}
+
+/// Compensated transposed matrix-vector product $y \leftarrow \beta y + \alpha A^\top x$.
+pub fn compensated_gemv_t_into(
+    beta: f64,
+    y: &mut [f64],
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    x: &[f64],
+) -> SoResult<()> {
+    blas::compensated_gemv_t_into(beta, y, alpha, a, x).map_err(map_error)
+}
+
+/// Multiply $x \leftarrow L x$ in place for a lower triangular matrix `l`.
+pub fn trmv_lower_in_place(l: MatRef<'_, f64>, x: &mut [f64]) -> SoResult<()> {
+    blas::trmv_lower_in_place(l, x).map_err(map_error)
+}
+
+/// Multiply $x \leftarrow L^\top x$ in place for a lower triangular matrix `l`.
+pub fn trmv_lower_t_in_place(l: MatRef<'_, f64>, x: &mut [f64]) -> SoResult<()> {
+    blas::trmv_lower_t_in_place(l, x).map_err(map_error)
+}
+
+/// Multiply $Z \leftarrow L Z$ in place for a lower triangular matrix `l`.
+pub fn trmm_lower_left_in_place(l: MatRef<'_, f64>, z: MatMut<'_, f64>) -> SoResult<()> {
+    let par = auto_gemm_par(l.nrows(), z.ncols(), l.ncols());
+    blas::trmm_lower_left_in_place(l, z, par, &mut Workspace::new()).map_err(map_error)
+}
+
+/// Multiply $Z \leftarrow Z L^\top$ in place for a lower triangular matrix `l`.
+pub fn trmm_lower_t_right_in_place(l: MatRef<'_, f64>, z: MatMut<'_, f64>) -> SoResult<()> {
+    let par = auto_gemm_par(z.nrows(), l.nrows(), l.ncols());
+    blas::trmm_lower_t_right_in_place(l, z, par, &mut Workspace::new()).map_err(map_error)
+}
+
+/// Multiply $L_2 \leftarrow L_1 L_2$ in place for lower triangular matrices `l1` and `l2`.
+pub fn trmm_lower_lower_in_place(l1: MatRef<'_, f64>, l2: MatMut<'_, f64>) -> SoResult<()> {
+    let par = auto_gemm_par(l1.nrows(), l2.ncols(), l1.ncols());
+    blas::trmm_lower_lower_in_place(l1, l2, par, &mut Workspace::new()).map_err(map_error)
+}
+
+/// Weighted Euclidean norm $\sqrt{\sum_i w_i v_i^2}$ for nonnegative weights.
+pub fn weighted_l2_norm(values: &[f64], weights: &[f64]) -> SoResult<f64> {
+    linearspan::weighted_l2_norm(values, weights).map_err(map_error)
+}
+
+/// Maximum absolute entry $\max_{i,j} |A_{ij}|$ of a finite matrix.
+pub fn mat_max_abs(a: MatRef<'_, f64>) -> SoResult<f64> {
+    linearspan::mat_max_abs(a).map_err(map_error)
+}
+
+/// Maximum symmetry discrepancy $\max_{i < j} |A_{ij} - A_{ji}|$ of a finite square matrix.
+pub fn max_asymmetry(a: MatRef<'_, f64>) -> SoResult<f64> {
+    linearspan::max_asymmetry(a).map_err(map_error)
+}
+
+/// Overflow-safe replicate-local Sterbenz anchor over active bounds `[active_min, active_max]`.
+///
+/// When all active values share one sign and satisfy `max / min <= 2` (equivalently
+/// `max - min <= |min|`), subtracting the anchor is 0-ULP exact in IEEE-754 binary64
+/// by Sterbenz's Lemma. Otherwise returns `0.0`.
+#[inline]
+#[must_use]
+pub fn sterbenz_anchor(active_min: f64, active_max: f64) -> f64 {
+    if active_min > 0.0 && (active_max - active_min) <= active_min {
+        active_min
+    } else if active_max < 0.0 && (active_max - active_min) <= -active_max {
+        active_max
+    } else {
+        0.0
+    }
+}
+
+/// Zero-copy symmetric $N \times N$ low-rank-plus-diagonal linear operator
+/// $H = \alpha B^\top B + \operatorname{diag}(d)$ backed by LinearSpan.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LowRankPlusDiag<'a>(linearspan::LowRankPlusDiag<'a>);
+
+impl<'a> LowRankPlusDiag<'a> {
+    /// Construct $H = \alpha B^\top B + \text{diag} \cdot I_N$ for a $T \times N$ factor `b`.
+    pub fn with_scalar_diag(alpha: f64, b: MatRef<'a, f64>, diag: f64) -> SoResult<Self> {
+        linearspan::LowRankPlusDiag::with_scalar_diag(alpha, b, diag)
+            .map(Self)
+            .map_err(map_error)
+    }
+
+    /// Operator dimension $N = B.\text{ncols}()$.
+    #[inline]
+    #[must_use]
+    pub const fn dim(&self) -> usize {
+        self.0.dim()
+    }
+
+    /// Scalar multiplier $\alpha$ on $B^\top B$.
+    #[inline]
+    #[must_use]
+    pub const fn alpha(&self) -> f64 {
+        self.0.alpha()
+    }
+
+    /// Borrowed $T \times N$ factor matrix $B$.
+    #[inline]
+    #[must_use]
+    pub const fn factor(&self) -> MatRef<'a, f64> {
+        self.0.factor()
+    }
+
+    /// Compute $y = (\alpha B^\top B + \operatorname{diag}(d)) v$.
+    pub fn matvec(&self, v: &[f64]) -> SoResult<Col<f64>> {
+        self.0.matvec(v).map_err(map_error)
+    }
+
+    /// Compute $v^\top (\alpha B^\top B + \operatorname{diag}(d)) v$ without allocating.
+    pub fn quad_form(&self, v: &[f64]) -> SoResult<f64> {
+        self.0.quad_form(v).map_err(map_error)
+    }
+}
+
+/// Nearest normal power of two in log space, or one for an invalid scale.
+#[must_use]
+pub fn nearest_pow2_scale(val: f64) -> f64 {
+    if !val.is_finite() || val <= 0.0 {
+        return 1.0;
+    }
+    2.0_f64.powi((val.log2().round() as i32).clamp(-1022, 1023))
+}
+
+/// Compute vᵀ M v. Preserve the contribution of both triangles when
+/// roundoff or a caller-provided covariance makes them unequal.
+pub fn quad_form(v: &[f64], m: MatRef<'_, f64>) -> SoResult<f64> {
+    if v.len() != m.nrows() || m.nrows() != m.ncols() {
+        return blas::quad_form(v, m).map_err(map_error);
+    }
+    if (0..v.len()).any(|i| (0..i).any(|j| m[(i, j)] != m[(j, i)])) {
+        validate_finite_mat("quadratic form", m)?;
+        validate_finite_slice("v", v)?;
+        return sum_triple_products(v.iter().enumerate().flat_map(|(j, &vj)| {
+            v.iter()
+                .enumerate()
+                .map(move |(i, &vi)| [vi, m[(i, j)], vj])
+        }));
+    }
+    blas::quad_form(v, m).map_err(map_error)
+}
+
+/// Average both triangles of a finite square matrix without overflowing.
+pub fn symmetrize(m: &mut Mat<f64>) -> SoResult<()> {
+    blas::symmetrize_in_place(m.as_mut()).map_err(map_error)
+}
+
+/// Solve L X = B for an explicit lower triangular factor.
+pub fn solve_lower_tri_mat(l: MatRef<'_, f64>, b: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+    let mut out = b.to_owned_mat();
+    blas::trsm_lower_left_in_place(
+        l,
+        out.as_mut(),
+        crate::auto_factor_par(l.nrows(), l.ncols()),
+        &mut Workspace::new(),
+    )
+    .map_err(map_error)?;
+    Ok(out)
+}
+
+/// Solve L x = b in caller storage.
+pub fn solve_lower_in_place(l: MatRef<'_, f64>, b: &mut [f64]) -> SoResult<()> {
+    blas::trsv_lower_in_place(l, b).map_err(map_error)
+}
+
+/// Solve Lᵀ x = b in caller storage.
+pub fn solve_lower_transpose_in_place(l: MatRef<'_, f64>, b: &mut [f64]) -> SoResult<()> {
+    blas::trsv_lower_t_in_place(l, b).map_err(map_error)
+}
+
+/// Solve R x = b in caller storage.
+pub fn solve_upper_in_place(r: MatRef<'_, f64>, b: &mut [f64]) -> SoResult<()> {
+    blas::trsv_upper_in_place(r, b).map_err(map_error)
+}
+
+/// Solve Rᵀ x = b in caller storage.
+pub fn solve_upper_transpose_in_place(r: MatRef<'_, f64>, b: &mut [f64]) -> SoResult<()> {
+    blas::trsv_upper_t_in_place(r, b).map_err(map_error)
+}
+
 #[cfg(test)]
 const fn pow2_f64(exp: i32) -> f64 {
     f64::from_bits(((1023 + exp) as u64) << 52)
@@ -219,6 +575,23 @@ pub fn outer_product(a: ColRef<'_, f64>, b: ColRef<'_, f64>) -> SoResult<Mat<f64
 /// Returns [`so_core::SoError::DimensionMismatch`] if `m` is not square.
 pub fn trace(m: MatRef<'_, f64>) -> SoResult<f64> {
     blas::trace(m).map_err(map_error)
+}
+
+/// Inner product of selected columns, including columns of transposed views.
+pub fn column_dot(a: MatRef<'_, f64>, i: usize, b: MatRef<'_, f64>, j: usize) -> SoResult<f64> {
+    let x = a.col(i).map_err(map_error)?;
+    let y = b.col(j).map_err(map_error)?;
+    if let (Some(u), Some(v)) = (x.try_as_col_major_slice(), y.try_as_col_major_slice()) {
+        return dot(u, v);
+    }
+    frobenius_inner(x, y)
+}
+
+/// Sum `A[i,j] B[i,j]` without allocating a product. For tr(AB), pass Bᵀ.
+/// Replay at full product precision if a product overflows or the compensated
+/// accumulator signals cancellation.
+pub fn frobenius_inner(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> SoResult<f64> {
+    blas::frobenius_inner(a, b).map_err(map_error)
 }
 
 /// Overflow- and underflow-safe Frobenius norm $\|M\|_F = \sqrt{\sum_{i,j} M_{ij}^2}$.
@@ -385,6 +758,95 @@ mod tests {
     }
 
     #[test]
+    fn reuse_weighted_gram_across_signed_weights_and_strides() -> SoResult<()> {
+        let a = mat_ref_row_major(&[1., 2., 3., 4., 5., 6.], 2, 3)?;
+        let mut ws = ProductWorkspace::default();
+        let mut out = Mat::zeros(2, 2);
+        ws.weighted_into(&mut out, a.transpose(), &[1., 0., -1.])?;
+        assert_eq!(mat_to_row_major(out.as_ref()), [-8., -14., -14., -20.]);
+        ws.weighted_into(&mut out, a.transpose(), &[0., 1., 0.])?;
+        assert_eq!(mat_to_row_major(out.as_ref()), [4., 10., 10., 25.]);
+        assert!(ws.weighted_into(&mut out, a.transpose(), &[1.]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn frobenius_inner_respects_strides_and_replays_overflow() -> SoResult<()> {
+        let a = mat_ref_row_major(&[1., 2., 3., 4., 5., 6.], 2, 3)?;
+        let b = mat_ref_row_major(&[1., 2., 3., 4., 5., 6.], 3, 2)?;
+        assert_eq!(frobenius_inner(a, b.transpose())?, 86.);
+        assert_eq!(column_dot(a, 1, a, 2)?, 36.);
+        assert_eq!(column_dot(a.transpose(), 0, a.transpose(), 1)?, 32.);
+        assert!(column_dot(a, 3, a, 1).is_err());
+        assert!(frobenius_inner(a, b).is_err());
+        let x = mat_ref_row_major(&[f64::MAX, 1., -f64::MAX], 3, 1)?;
+        let y = mat_ref_row_major(&[2., 1., 2.], 3, 1)?;
+        assert_eq!(frobenius_inner(x, y)?, 1.);
+        Ok(())
+    }
+
+    #[test]
+    fn rank_one_panel_checks_masked_inputs_and_preserves_sentinels() -> SoResult<()> {
+        let x = mat_ref_col_major(&[1., 2.], 2, 1)?;
+        let y = mat_ref_row_major(&[3., 4.], 1, 2)?;
+        let mut out = Mat::from_fn(4, 2, |_, _| 10.);
+        let mut ws = ProductWorkspace::default();
+        ws.mul_into(
+            1.,
+            out.as_mut().subrows_mut(1, 2).map_err(map_error)?,
+            -1.,
+            x,
+            y,
+        )?;
+        assert_eq!(
+            mat_to_row_major(out.as_ref()),
+            [10., 10., 7., 6., 4., 2., 10., 10.]
+        );
+        let mut v = [10., 10.];
+        mat_vec_update(1., &mut v, -1., x, &[3.])?;
+        assert_eq!(v, [7., 4.]);
+        let bad = mat_ref_col_major(&[f64::NAN, 0.], 2, 1)?;
+        assert!(mat_vec_update(1., &mut v, 1., bad, &[0.]).is_err());
+        assert!(mat_vec_update(1., &mut v, 0., x, &[f64::NAN]).is_err());
+        assert!(
+            ws.mul_into(
+                1.,
+                out.as_mut().subrows_mut(1, 2).map_err(map_error)?,
+                1.,
+                bad,
+                mat_ref_row_major(&[0., 0.], 1, 2)?
+            )
+            .is_err()
+        );
+        assert!(mat_vec_update(1., &mut v, 1., x, &[f64::MAX]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn matrix_product_overwrites_or_accumulates_in_place() -> SoResult<()> {
+        let x = mat_ref_row_major(&[1., 2., 3., 4.], 2, 2)?;
+        let mut out = Mat::identity(2, 2);
+        mat_mul_into(1., &mut out, x, x.transpose())?;
+        assert_eq!(mat_to_row_major(out.as_ref()), [6., 11., 11., 26.]);
+        mat_mul_into(0., &mut out, x.transpose(), x)?;
+        assert_eq!(mat_to_row_major(out.as_ref()), [10., 14., 14., 20.]);
+        Ok(())
+    }
+
+    #[test]
+    fn compensated_contrasts_and_checked_elementwise_products() -> SoResult<()> {
+        assert_eq!(compensated_dot(&[1e20, 1., -1e20], &[1.; 3])?, 1.);
+        assert!(compensated_dot(&[1.], &[]).is_err());
+        assert!(compensated_dot(&[f64::MAX], &[2.]).is_err());
+        assert!(inf_norm(&[1., f64::NAN, 2.]).is_nan());
+        let a = Mat::from_fn(2, 1, |_, _| f64::MAX);
+        assert!(mat_add(a.as_ref(), a.as_ref()).is_err());
+        assert!(mat_sub(a.as_ref(), a.as_ref().transpose()).is_err());
+        assert_eq!(mat_sub(a.as_ref(), a.as_ref())?[(1, 0)], 0.);
+        Ok(())
+    }
+
+    #[test]
     fn gram_dot_norm_outer_trace_match_exact_math() {
         let x = mat_from_row_major(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 3, 2).unwrap();
         let g = gram_xtx(x.as_ref()).unwrap();
@@ -460,5 +922,120 @@ mod tests {
         blas::symmetrize_in_place(sub_sym.as_mut()).unwrap();
         assert_eq!(sub_sym[(0, 1)], min_sub);
         assert_eq!(sub_sym[(1, 0)], min_sub);
+    }
+
+    #[test]
+    fn blas_and_matrix_ops_wrappers_match_exact_math() -> SoResult<()> {
+        let mut y = [1.0, 2.0, 3.0];
+        axpy(2.0, &[3.0, -1.0, 0.5], &mut y)?;
+        assert_eq!(y, [7.0, 0.0, 4.0]);
+        scal(0.5, &mut y);
+        assert_eq!(y, [3.5, 0.0, 2.0]);
+        xpby(&[1.0, 2.0, 3.0], 2.0, &mut y)?;
+        assert_eq!(y, [8.0, 2.0, 7.0]);
+        assert!(axpy(1.0, &[1.0], &mut y).is_err());
+
+        assert_eq!(
+            weighted_dot(&[1e20, 1.0, -1e20], &[1.0; 3], &[2.0, 3.5, 2.0])?,
+            3.5
+        );
+        assert!(
+            (weighted_l2_norm(&[3.0, 4.0], &[4.0, 9.0])? - (36.0_f64 + 144.0).sqrt()).abs() < 1e-14
+        );
+
+        let mut acc = L2NormAccumulator::new();
+        acc.add(3e200);
+        acc.add_slice(&[-4e200]);
+        assert_eq!(acc.finish(), l2_norm(&[3e200, -4e200]));
+
+        let mut a = Mat::zeros(2, 2);
+        ger_into(2.0, &[1.0, 3.0], &[2.0, -1.0], a.as_mut())?;
+        assert_eq!(mat_to_row_major(a.as_ref()), [4.0, -2.0, 12.0, -6.0]);
+
+        let mut sym = mat_from_row_major(&[2.0, 1.0, 1.0, 3.0], 2, 2)?;
+        let mut out_v = [0.0; 2];
+        symv_into(0.0, &mut out_v, 1.0, sym.as_ref(), &[1.0, -2.0])?;
+        assert_eq!(out_v, [0.0, -5.0]);
+        syr_into(1.0, sym.as_mut(), 2.0, &[1.0, 2.0])?;
+        assert_eq!(mat_to_row_major(sym.as_ref()), [4.0, 5.0, 5.0, 11.0]);
+        syr2_into(1.0, sym.as_mut(), 0.5, &[2.0, 0.0], &[0.0, 3.0])?;
+        assert_eq!(mat_to_row_major(sym.as_ref()), [4.0, 8.0, 8.0, 11.0]);
+
+        let b_fac = mat_from_row_major(&[1.0, 2.0, -1.0, 0.0], 2, 2)?;
+        let mut cov = Mat::zeros(2, 2);
+        let mut ws = Workspace::new();
+        syrk_plus_diag_into(cov.as_mut(), &[1.0, 3.0], 0.5, b_fac.as_ref(), &mut ws)?;
+        assert_eq!(mat_to_row_major(cov.as_ref()), [2.0, 1.0, 1.0, 5.0]);
+
+        let mut cg = [0.0; 2];
+        let mut cgt = [0.0; 2];
+        compensated_gemv_into(0.0, &mut cg, 1.0, b_fac.as_ref(), &[1.0, 1.0])?;
+        compensated_gemv_t_into(0.0, &mut cgt, 1.0, b_fac.as_ref(), &[1.0, 1.0])?;
+        assert_eq!(cg, [3.0, -1.0]);
+        assert_eq!(cgt, [0.0, 2.0]);
+
+        let l = mat_from_row_major(&[2.0, 0.0, 3.0, 4.0], 2, 2)?;
+        let mut x_tri = [1.0, 2.0];
+        trmv_lower_in_place(l.as_ref(), &mut x_tri)?;
+        assert_eq!(x_tri, [2.0, 11.0]);
+        solve_lower_in_place(l.as_ref(), &mut x_tri)?;
+        assert!((x_tri[0] - 1.0).abs() < 1e-14 && (x_tri[1] - 2.0).abs() < 1e-14);
+        trmv_lower_t_in_place(l.as_ref(), &mut x_tri)?;
+        assert_eq!(x_tri, [8.0, 8.0]);
+        solve_lower_transpose_in_place(l.as_ref(), &mut x_tri)?;
+        assert!((x_tri[0] - 1.0).abs() < 1e-14 && (x_tri[1] - 2.0).abs() < 1e-14);
+
+        let mut z = mat_from_row_major(&[1.0, 2.0, 3.0, 4.0], 2, 2)?;
+        trmm_lower_left_in_place(l.as_ref(), z.as_mut())?;
+        trmm_lower_t_right_in_place(l.as_ref(), z.as_mut())?;
+        assert_eq!(mat_to_row_major(z.as_ref()), [4.0, 22.0, 30.0, 133.0]);
+        let mut l2 = l.clone();
+        trmm_lower_lower_in_place(l.as_ref(), l2.as_mut())?;
+        assert_eq!(mat_to_row_major(l2.as_ref()), [4.0, 0.0, 18.0, 16.0]);
+
+        let mut m = mat_from_row_major(&[1.0, 99.0, -3.5, 2.0], 2, 2)?;
+        assert_eq!(mat_max_abs(m.as_ref())?, 99.0);
+        assert_eq!(max_asymmetry(m.as_ref())?, 102.5);
+        mirror_lower_to_upper_in_place(m.as_mut())?;
+        assert_eq!(max_asymmetry(m.as_ref())?, 0.0);
+        assert_eq!(m[(0, 1)], -3.5);
+        mat_scal_in_place(2.0, m.as_mut())?;
+        mat_axpy_in_place(-1.0, l.as_ref(), m.as_mut())?;
+        assert_eq!(mat_to_row_major(m.as_ref()), [0.0, -7.0, -10.0, 0.0]);
+
+        assert_eq!(pow2_exponent(6.0), 2);
+        assert_eq!(scale_by_pow2_exp(1.5, 3), 12.0);
+        let (hi, lo) = two_prod(1.0 + f64::EPSILON, 1.0 + f64::EPSILON);
+        assert_eq!(hi, 1.0 + 2.0 * f64::EPSILON);
+        assert_eq!(lo, f64::EPSILON * f64::EPSILON);
+        Ok(())
+    }
+
+    #[test]
+    fn low_rank_plus_diag_and_sterbenz_anchor_contracts() -> SoResult<()> {
+        let b = mat_from_row_major(&[1.0, 2.0, -1.0, 0.0, 1.0, 2.0], 2, 3)?;
+        let op = LowRankPlusDiag::with_scalar_diag(0.5, b.as_ref(), 2.0)?;
+        assert_eq!(op.dim(), 3);
+        assert_eq!(op.alpha(), 0.5);
+        assert_eq!(op.factor().shape(), (2, 3));
+
+        let v = [2.0, -1.0, 1.0];
+        let y_col = op.matvec(&v)?;
+        assert_eq!(y_col.as_slice(), &[3.5, -2.5, 3.5]);
+        assert!((op.quad_form(&v)? - 13.0).abs() <= 1e-14);
+        assert!(matches!(
+            op.matvec(&[1.0, 2.0]),
+            Err(SoError::DimensionMismatch { .. })
+        ));
+
+        // Sterbenz anchor: exact when same sign and max / min <= 2; zero otherwise.
+        assert_eq!(sterbenz_anchor(100.0, 150.0), 100.0);
+        assert_eq!(sterbenz_anchor(100.0, 200.0), 100.0);
+        assert_eq!(sterbenz_anchor(100.0, 200.1), 0.0);
+        assert_eq!(sterbenz_anchor(-200.0, -100.0), -100.0);
+        assert_eq!(sterbenz_anchor(-200.1, -100.0), 0.0);
+        assert_eq!(sterbenz_anchor(-1.0, 1.0), 0.0);
+        assert_eq!(sterbenz_anchor(0.0, 1.0), 0.0);
+        Ok(())
     }
 }

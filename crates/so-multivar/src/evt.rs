@@ -10,7 +10,10 @@ use std::f64::consts::LN_2;
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, validate_finite_slice, validate_non_empty, validate_positive};
 use so_dist::{ChiSquared, ContinuousDist, GeneralizedExtremeValue, GeneralizedPareto};
-use so_linalg::Mat;
+use so_linalg::{
+    Mat, accurate_mean_and_residuals, inf_norm, l2_norm, mat_max_abs, quad_form,
+    validate_finite_mat,
+};
 use so_optim::{
     Bounds, DiffObjective, LbfgsConfig, OptimConfig, ScalarObjective, brent_root, minimize_lbfgs_b,
 };
@@ -27,6 +30,8 @@ pub enum EvtMethod {
     Mle,
     /// Probability-Weighted Moments / L-Moments estimator (Hosking–Wallis–Wood 1985 / Hosking–Wallis 1987).
     Pwm,
+    /// Method of Moments closed-form estimator (Hosking–Wallis 1987; supported by [`GpdFit`]).
+    Mom,
 }
 
 /// Estimated $T$-period return level with standard error and $(1 - \alpha)$ confidence interval.
@@ -115,7 +120,7 @@ fn validate_alpha(alpha: f64) -> SoResult<()> {
 pub struct GevFit {
     /// Number of block maxima observations $n$.
     pub n_obs: usize,
-    /// Estimation method (`Mle` or `Pwm`).
+    /// Estimation method (`Mle`, `Pwm`, or `Mom`).
     pub method: EvtMethod,
     /// Location parameter $\hat{\mu}$.
     pub loc: f64,
@@ -290,7 +295,7 @@ fn gev_pwm_estimates(data: &[f64]) -> SoResult<(f64, f64, f64)> {
 
 /// Compute $3 \times 3$ observed Fisher information covariance matrix of $(\hat{\mu}, \hat{\sigma}, \hat{\xi})$
 /// via central differences of exact analytical gradients.
-fn gev_observed_vcov(data: &[f64], mu: f64, sigma: f64, xi: f64) -> Mat<f64> {
+fn gev_observed_vcov(data: &[f64], mu: f64, sigma: f64, xi: f64) -> SoResult<Mat<f64>> {
     let p = [mu, sigma, xi];
     let mut hess = Mat::<f64>::zeros(3, 3);
     for j in 0..3 {
@@ -311,8 +316,8 @@ fn gev_observed_vcov(data: &[f64], mu: f64, sigma: f64, xi: f64) -> Mat<f64> {
             }
         }
     }
-    symmetrize(&mut hess);
-    invert_symmetric_safe(hess.as_ref()).unwrap_or_else(|_| Mat::<f64>::zeros(3, 3))
+    symmetrize(&mut hess)?;
+    invert_symmetric_safe(hess.as_ref())
 }
 
 /// Profile negative log-likelihood objective for fixed GEV return level $z_T$.
@@ -355,6 +360,11 @@ impl GevFit {
     /// [`SoError::NonFiniteInput`] on non-finite observations, or [`SoError::InvalidInput`]
     /// if observations are constant.
     pub fn fit(block_maxima: &[f64], method: EvtMethod) -> SoResult<Self> {
+        if method == EvtMethod::Mom {
+            return Err(SoError::UnsupportedOperation(
+                "GevFit::fit does not support EvtMethod::Mom; use Mle or Pwm".to_owned(),
+            ));
+        }
         if block_maxima.len() < 3 {
             return Err(SoError::InsufficientObservations {
                 context: "GevFit::fit".to_owned(),
@@ -368,6 +378,11 @@ impl GevFit {
         let (pwm_mu, pwm_sig, pwm_xi) = gev_pwm_estimates(block_maxima)?;
         let (loc, scale, shape, converged, iterations) = match method {
             EvtMethod::Pwm => (pwm_mu, pwm_sig, pwm_xi, true, 1),
+            EvtMethod::Mom => {
+                return Err(SoError::UnsupportedOperation(
+                    "GevFit::fit does not support EvtMethod::Mom; use Mle or Pwm".to_owned(),
+                ));
+            }
             EvtMethod::Mle => {
                 // Ensure starting point is strictly inside valid support 1 + xi * (x - mu)/sigma > 0.1
                 let mut mu0 = pwm_mu;
@@ -426,7 +441,7 @@ impl GevFit {
         let dist = GeneralizedExtremeValue::new(loc, scale, shape)?;
         let log_likelihood: f64 = block_maxima.iter().map(|&x| dist.log_pdf(x)).sum();
         let (aic, bic) = aic_bic(log_likelihood, 3, n);
-        let vcov = gev_observed_vcov(block_maxima, loc, scale, shape);
+        let vcov = gev_observed_vcov(block_maxima, loc, scale, shape)?;
         let se_loc = vcov[(0, 0)].max(0.0).sqrt();
         let se_scale = vcov[(1, 1)].max(0.0).sqrt();
         let se_shape = vcov[(2, 2)].max(0.0).sqrt();
@@ -470,13 +485,15 @@ impl GevFit {
         let (g, dg) = evt_g_and_dg_dxi(a, self.shape);
         let level = self.loc + self.scale * g;
         let grad = [1.0, g, self.scale * dg];
-
-        let mut var = 0.0_f64;
-        for (i, &gi) in grad.iter().enumerate() {
-            for (j, &gj) in grad.iter().enumerate() {
-                var += gi * self.vcov[(i, j)] * gj;
+        let var = match quad_form(&grad, self.vcov.as_ref()) {
+            Ok(v) => v,
+            Err(SoError::NumericalInstability(_))
+                if inf_norm(&grad) <= 1e80 && mat_max_abs(self.vcov.as_ref())? <= 1e80 =>
+            {
+                0.0
             }
-        }
+            Err(e) => return Err(e),
+        };
         let std_error = var.max(0.0).sqrt();
         let z_crit = norm_ppf(1.0 - 0.5 * alpha);
         Ok(ReturnLevelResult {
@@ -607,7 +624,7 @@ pub struct GpdFit {
     pub threshold: f64,
     /// Empirical exceedance probability $\hat{\zeta}_u = n_u / n$.
     pub exceed_rate: f64,
-    /// Estimation method (`Mle` or `Pwm`).
+    /// Estimation method (`Mle`, `Pwm`, or `Mom`).
     pub method: EvtMethod,
     /// Scale parameter $\hat{\sigma} > 0$.
     pub scale: f64,
@@ -731,7 +748,86 @@ fn gpd_pwm_estimates(exceedances: &[f64]) -> SoResult<(f64, f64)> {
     Ok((sigma, xi))
 }
 
-fn gpd_observed_vcov(exceedances: &[f64], sigma: f64, xi: f64) -> Mat<f64> {
+/// Hosking & Wallis (1987) closed-form Method of Moments estimator for GPD exceedances
+/// under Coles (2001) sign convention ($\xi = -k$).
+fn gpd_mom_estimates(exceedances: &[f64]) -> SoResult<(f64, f64)> {
+    let m = exceedances.len();
+    let parts = accurate_mean_and_residuals(exceedances)?;
+    let y_bar = parts.mean;
+    let s_y = l2_norm(&parts.residuals) / ((m - 1) as f64).sqrt();
+    if !s_y.is_finite() || s_y <= 0.0 {
+        return Err(SoError::InvalidInput(
+            "GPD MoM requires non-constant exceedances".to_owned(),
+        ));
+    }
+    if !y_bar.is_finite() || y_bar <= 0.0 {
+        return Err(SoError::NumericalInstability(
+            "GPD MoM encountered non-positive or non-finite mean exceedance".to_owned(),
+        ));
+    }
+    let q = y_bar / s_y;
+    let r = q * q;
+    if !q.is_finite() || !r.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "GPD MoM mean-to-std ratio overflowed finite precision".to_owned(),
+        ));
+    }
+    let xi = 0.5 * (1.0 - r);
+    let sigma = 0.5 * y_bar * (1.0 + r);
+    if !sigma.is_finite() || sigma <= 0.0 || !xi.is_finite() || xi >= 0.5 {
+        return Err(SoError::NumericalInstability(
+            "GPD MoM requires xi < 0.5 and strictly positive finite scale".to_owned(),
+        ));
+    }
+    Ok((sigma, xi))
+}
+
+/// Dimensionless Hosking & Wallis (1987, Theorem 2, Eq. 8) MoM covariance coefficients
+/// $(c_{00}, c_{01}, c_{11})$ such that $V_{\text{MoM}}(\hat{\sigma}, \hat{\xi}) =
+/// \begin{pmatrix} c_{00}\hat{\sigma}^2 & c_{01}\hat{\sigma} \\ c_{01}\hat{\sigma} & c_{11} \end{pmatrix}$.
+///
+/// Returns `None` when $\hat{\xi} \ge 0.25 - 10^{-12}$ (infinite 4th moment).
+fn gpd_mom_unit_cov_coeffs(n_exceed: usize, xi: f64) -> Option<(f64, f64, f64)> {
+    if xi >= 0.25 - 1e-12 {
+        return None;
+    }
+    let n_u = n_exceed as f64;
+    let omx = 1.0 - xi;
+    let om2x = 1.0 - 2.0 * xi;
+    let om3x = 1.0 - 3.0 * xi;
+    let om4x = 1.0 - 4.0 * xi;
+    let pref = (omx * omx) / (n_u * om2x * om3x * om4x);
+
+    let c00 = 2.0 * pref * (1.0 - 6.0 * xi + 12.0 * xi * xi);
+    let c01 = -pref * om2x * (1.0 - 4.0 * xi + 12.0 * xi * xi);
+    let c11 = pref * om2x * om2x * (1.0 - xi + 6.0 * xi * xi);
+    Some((c00, c01, c11))
+}
+
+/// Exact Hosking & Wallis (1987, Theorem 2, Eq. 8) analytical asymptotic covariance
+/// $V_{\text{MoM}}(\hat{\sigma}, \hat{\xi})$ under Coles ($\xi = -k$) sign convention.
+///
+/// Returns `(vcov, se_scale, se_shape)`. When $\hat{\xi} \ge 0.25 - 10^{-12}$ (infinite 4th moment),
+/// fills `vcov`, `se_scale`, and `se_shape` with `f64::NAN`.
+fn gpd_mom_vcov(n_exceed: usize, sigma: f64, xi: f64) -> (Mat<f64>, f64, f64) {
+    let Some((c00, c01, c11)) = gpd_mom_unit_cov_coeffs(n_exceed, xi) else {
+        return (Mat::from_fn(2, 2, |_, _| f64::NAN), f64::NAN, f64::NAN);
+    };
+
+    let v00 = (c00 * sigma) * sigma;
+    let v01 = c01 * sigma;
+    let v11 = c11;
+    let mut vcov = Mat::<f64>::zeros(2, 2);
+    vcov[(0, 0)] = v00;
+    vcov[(0, 1)] = v01;
+    vcov[(1, 0)] = v01;
+    vcov[(1, 1)] = v11;
+    let se_scale = sigma * c00.max(0.0).sqrt();
+    let se_shape = c11.max(0.0).sqrt();
+    (vcov, se_scale, se_shape)
+}
+
+fn gpd_observed_vcov(exceedances: &[f64], sigma: f64, xi: f64) -> SoResult<Mat<f64>> {
     let p = [sigma, xi];
     let mut hess = Mat::<f64>::zeros(2, 2);
     for j in 0..2 {
@@ -752,13 +848,13 @@ fn gpd_observed_vcov(exceedances: &[f64], sigma: f64, xi: f64) -> Mat<f64> {
             }
         }
     }
-    symmetrize(&mut hess);
-    invert_symmetric_safe(hess.as_ref()).unwrap_or_else(|_| Mat::<f64>::zeros(2, 2))
+    symmetrize(&mut hess)?;
+    invert_symmetric_safe(hess.as_ref())
 }
 
 impl GpdFit {
     /// Fit a Peaks-Over-Threshold Generalized Pareto Distribution to strict exceedances
-    /// $\{x_i - u : x_i > u\}$ via MLE or PWM.
+    /// $\{x_i - u : x_i > u\}$ via MLE, PWM, or closed-form Method of Moments (`EvtMethod::Mom`).
     ///
     /// # Errors
     ///
@@ -792,10 +888,21 @@ impl GpdFit {
             });
         }
 
-        let (pwm_sig, pwm_xi) = gpd_pwm_estimates(&exceedances)?;
-        let (scale, shape, converged, iterations) = match method {
-            EvtMethod::Pwm => (pwm_sig, pwm_xi, true, 1),
+        let (scale, shape, converged, iterations, vcov, se_scale, se_shape) = match method {
+            EvtMethod::Mom => {
+                let (mom_sig, mom_xi) = gpd_mom_estimates(&exceedances)?;
+                let (vcov, se_scale, se_shape) = gpd_mom_vcov(n_exceed, mom_sig, mom_xi);
+                (mom_sig, mom_xi, true, 1, vcov, se_scale, se_shape)
+            }
+            EvtMethod::Pwm => {
+                let (pwm_sig, pwm_xi) = gpd_pwm_estimates(&exceedances)?;
+                let vcov = gpd_observed_vcov(&exceedances, pwm_sig, pwm_xi)?;
+                let se_scale = vcov[(0, 0)].max(0.0).sqrt();
+                let se_shape = vcov[(1, 1)].max(0.0).sqrt();
+                (pwm_sig, pwm_xi, true, 1, vcov, se_scale, se_shape)
+            }
             EvtMethod::Mle => {
+                let (pwm_sig, pwm_xi) = gpd_pwm_estimates(&exceedances)?;
                 let y_max = exceedances.iter().copied().fold(0.0_f64, f64::max);
                 let mut sig0 = pwm_sig.max(1e-6);
                 let mut xi0 = pwm_xi.clamp(-0.45, 1.5);
@@ -821,16 +928,26 @@ impl GpdFit {
                     ..LbfgsConfig::default()
                 };
                 let res = minimize_lbfgs_b(&obj, &[sig0.ln(), xi0], &bounds, &cfg)?;
-                (res.x[0].exp(), res.x[1], res.converged, res.iterations)
+                let sig = res.x[0].exp();
+                let xi = res.x[1];
+                let vcov = gpd_observed_vcov(&exceedances, sig, xi)?;
+                let se_scale = vcov[(0, 0)].max(0.0).sqrt();
+                let se_shape = vcov[(1, 1)].max(0.0).sqrt();
+                (
+                    sig,
+                    xi,
+                    res.converged,
+                    res.iterations,
+                    vcov,
+                    se_scale,
+                    se_shape,
+                )
             }
         };
 
         let dist = GeneralizedPareto::new(0.0, scale, shape)?;
         let log_likelihood: f64 = exceedances.iter().map(|&y| dist.log_pdf(y)).sum();
         let (aic, bic) = aic_bic(log_likelihood, 2, n_exceed);
-        let vcov = gpd_observed_vcov(&exceedances, scale, shape);
-        let se_scale = vcov[(0, 0)].max(0.0).sqrt();
-        let se_shape = vcov[(1, 1)].max(0.0).sqrt();
         let exceed_rate = (n_exceed as f64) / (data.len() as f64);
 
         Ok(Self {
@@ -873,17 +990,36 @@ impl GpdFit {
         let (g, dg) = evt_g_and_dg_dxi(a, self.shape);
         let level = self.threshold + self.scale * g;
 
-        let dx_dzeta =
-            self.scale * m_periods.powf(self.shape) * self.exceed_rate.powf(self.shape - 1.0);
         let var_zeta = (self.exceed_rate * (1.0 - self.exceed_rate)) / (self.n_total as f64);
-        let grad_p = [g, self.scale * dg];
-        let mut var_p = 0.0_f64;
-        for (i, &gi) in grad_p.iter().enumerate() {
-            for (j, &gj) in grad_p.iter().enumerate() {
-                var_p += gi * self.vcov[(i, j)] * gj;
+        let std_error = if self.method == EvtMethod::Mom {
+            if let Some((c00, c01, c11)) = gpd_mom_unit_cov_coeffs(self.n_exceed, self.shape) {
+                let dzeta_unit =
+                    m_periods.powf(self.shape) * self.exceed_rate.powf(self.shape - 1.0);
+                let unit_var = dzeta_unit * dzeta_unit * var_zeta
+                    + c00 * g * g
+                    + 2.0 * c01 * g * dg
+                    + c11 * dg * dg;
+                self.scale * unit_var.max(0.0).sqrt()
+            } else {
+                f64::NAN
             }
-        }
-        let std_error = (dx_dzeta * dx_dzeta * var_zeta + var_p).max(0.0).sqrt();
+        } else if validate_finite_mat("GpdFit::vcov", self.vcov.as_ref()).is_ok() {
+            let dx_dzeta =
+                self.scale * m_periods.powf(self.shape) * self.exceed_rate.powf(self.shape - 1.0);
+            let grad_p = [g, self.scale * dg];
+            let var_p = match quad_form(&grad_p, self.vcov.as_ref()) {
+                Ok(v) => v,
+                Err(SoError::NumericalInstability(_))
+                    if inf_norm(&grad_p) <= 1e80 && mat_max_abs(self.vcov.as_ref())? <= 1e80 =>
+                {
+                    0.0
+                }
+                Err(e) => return Err(e),
+            };
+            (dx_dzeta * dx_dzeta * var_zeta + var_p).max(0.0).sqrt()
+        } else {
+            f64::NAN
+        };
         let z_crit = norm_ppf(1.0 - 0.5 * alpha);
 
         Ok(ReturnLevelResult {

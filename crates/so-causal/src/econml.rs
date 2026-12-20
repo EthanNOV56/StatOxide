@@ -22,7 +22,7 @@ use so_reg::{DebiasedLasso, DebiasedLassoConfig};
 use crate::utils::{
     append_col, build_folds, chi2_sf, cross_fit_classifier, cross_fit_regressor,
     cross_fit_subset_regressor, hstack_mats, mean_slice, normal_crit, normal_two_sided_p,
-    ols_with_vcov, quad_form_vec, serde_mat, subset_mat, subset_slice, validate_alpha,
+    ols_with_vcov, quad_form, serde_mat, subset_mat, subset_slice, validate_alpha,
     validate_binary_slice, validate_propensity_clip, validate_vec_len, validate_x_and_y,
 };
 
@@ -123,19 +123,26 @@ fn build_interaction_design(
     }
 }
 
-fn col_means(x: MatRef<'_, f64>) -> Vec<f64> {
+fn col_means(x: MatRef<'_, f64>) -> SoResult<Vec<f64>> {
     let n = x.nrows();
     let p = x.ncols();
-    let nf = (n.max(1)) as f64;
-    let mut means = vec![0.0_f64; p];
-    for (j, slot) in means.iter_mut().enumerate() {
-        let mut s = 0.0_f64;
-        for i in 0..n {
-            s += x[(i, j)];
-        }
-        *slot = s / nf;
+    if n == 0 {
+        return Ok(vec![0.0_f64; p]);
     }
-    means
+    let mut means = Vec::with_capacity(p);
+    let mut col_buf = Vec::new();
+    for j in 0..p {
+        let col = x.col(j).map_err(so_linalg::map_error)?;
+        let mean = if let Some(slice) = col.try_as_col_major_slice() {
+            so_linalg::accurate_mean(slice)?
+        } else {
+            col_buf.clear();
+            col_buf.extend((0..n).map(|i| col[(i, 0)]));
+            so_linalg::accurate_mean(&col_buf)?
+        };
+        means.push(mean);
+    }
+    Ok(means)
 }
 
 fn linear_cate_effect(
@@ -152,14 +159,17 @@ fn linear_cate_effect(
         });
     }
     validate_finite_mat(&format!("{context} x_test"), x_test)?;
-    let n = x_test.nrows();
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let mut val = intercept;
-        for (j, &bj) in coef.iter().enumerate() {
-            val += x_test[(i, j)] * bj;
+    if x_test.nrows() == 0 {
+        return Ok(Vec::new());
+    }
+    if coef.is_empty() {
+        return Ok(vec![intercept; x_test.nrows()]);
+    }
+    let mut out = so_linalg::mat_vec_mul(x_test, coef)?;
+    if intercept != 0.0 {
+        for v in &mut out {
+            *v += intercept;
         }
-        out.push(val);
     }
     Ok(out)
 }
@@ -197,7 +207,7 @@ fn linear_cate_interval(
                 *slot = x_test[(i, j)];
             }
         }
-        let se = quad_form_vec(&phi, spec.vcov).max(0.0).sqrt();
+        let se = quad_form(&phi, spec.vcov)?.max(0.0).sqrt();
         let half = crit * se;
         std_errors.push(se);
         conf_int.push(ConfInt::new(est - half, est + half, 1.0 - alpha)?);
@@ -218,19 +228,14 @@ fn linear_ate_interval(
     alpha: f64,
 ) -> SoResult<(f64, f64, ConfInt)> {
     validate_alpha(context, alpha)?;
-    let ate = spec.intercept
-        + x_mean
-            .iter()
-            .zip(spec.coef.iter())
-            .map(|(&xm, &b)| xm * b)
-            .sum::<f64>();
+    let ate = spec.intercept + so_linalg::dot(x_mean, spec.coef)?;
     let px = spec.coef.len();
     let mut phi_bar = Vec::with_capacity(px + usize::from(spec.fit_intercept));
     if spec.fit_intercept {
         phi_bar.push(1.0);
     }
     phi_bar.extend_from_slice(x_mean);
-    let param_var = quad_form_vec(&phi_bar, spec.vcov).max(0.0);
+    let param_var = quad_form(&phi_bar, spec.vcov)?.max(0.0);
     let x_var_term = if n_obs > 0 {
         train_cate_var / (n_obs as f64)
     } else {
@@ -346,7 +351,7 @@ impl LinearDml {
         } else {
             (0.0, ols.coef)
         };
-        let x_mean = col_means(x_het);
+        let x_mean = col_means(x_het)?;
         let train_cates = linear_cate_effect("LinearDml::fit", x_het, intercept, &coef)?;
         let mean_cate = mean_slice(&train_cates);
         let train_cate_var = if n >= 2 {
@@ -403,13 +408,7 @@ impl LinearDml {
     /// Estimated training-population Average Treatment Effect $\hat{\tau}(\bar{X})$.
     #[must_use]
     pub fn ate(&self) -> f64 {
-        self.intercept
-            + self
-                .x_mean
-                .iter()
-                .zip(self.coef.iter())
-                .map(|(&xm, &b)| xm * b)
-                .sum::<f64>()
+        self.intercept + so_linalg::dot(&self.x_mean, &self.coef).unwrap_or(0.0)
     }
 
     /// Estimated ATE, standard error, and `(1 - alpha)` confidence interval.
@@ -524,18 +523,17 @@ impl SparseLinearDml {
         };
         let (y_tilde, t_tilde) = cross_fit_dml_residuals(&req, model_y, model_t)?;
         let n = x_het.nrows();
-        let nf = n as f64;
-        let rms_t = (t_tilde.iter().map(|&v| v * v).sum::<f64>() / nf).sqrt();
+        let sqrt_nf = (n as f64).sqrt();
+        let rms_t = so_linalg::l2_norm(&t_tilde) / sqrt_nf;
         if !rms_t.is_finite() || rms_t <= 0.0 {
             return Err(SoError::SingularMatrix(
                 "SparseLinearDml::fit: residualized treatment has zero variance".to_owned(),
             ));
         }
-        let rms_y = (y_tilde.iter().map(|&v| v * v).sum::<f64>() / nf).sqrt();
-        let pow2 = |v: f64| -> f64 { 2.0_f64.powi((v.log2().round() as i32).clamp(-1000, 1000)) };
-        let s_t = pow2(rms_t);
+        let rms_y = so_linalg::l2_norm(&y_tilde) / sqrt_nf;
+        let s_t = so_linalg::nearest_pow2_scale(rms_t);
         let s_y = if rms_y.is_finite() && rms_y > 0.0 {
-            pow2(rms_y)
+            so_linalg::nearest_pow2_scale(rms_y)
         } else {
             1.0
         };
@@ -562,16 +560,15 @@ impl SparseLinearDml {
             .iter()
             .map(|ci| ConfInt::new(ci.lower * ratio, ci.upper * ratio, ci.level))
             .collect::<SoResult<_>>()?;
-        let vcov = Mat::from_fn(db_fit.vcov.nrows(), db_fit.vcov.ncols(), |i, j| {
-            db_fit.vcov[(i, j)] * ratio2
-        });
+        let mut vcov = db_fit.vcov;
+        so_linalg::mat_scal_in_place(ratio2, vcov.as_mut())?;
 
         let (intercept, coef) = if config.fit_intercept {
             (coefficients[0], coefficients[1..].to_vec())
         } else {
             (0.0, coefficients)
         };
-        let x_mean = col_means(x_het);
+        let x_mean = col_means(x_het)?;
         let train_cates = linear_cate_effect("SparseLinearDml::fit", x_het, intercept, &coef)?;
         let mean_cate = mean_slice(&train_cates);
         let train_cate_var = if n >= 2 {
@@ -633,13 +630,7 @@ impl SparseLinearDml {
     /// Estimated training-population ATE.
     #[must_use]
     pub fn ate(&self) -> f64 {
-        self.intercept
-            + self
-                .x_mean
-                .iter()
-                .zip(self.coef.iter())
-                .map(|(&xm, &b)| xm * b)
-                .sum::<f64>()
+        self.intercept + so_linalg::dot(&self.x_mean, &self.coef).unwrap_or(0.0)
     }
 
     /// Estimated ATE, standard error, and `(1 - alpha)` confidence interval.
@@ -731,7 +722,7 @@ impl NonParamDml {
         let t_mean = mean_slice(t);
         let t_var = t.iter().map(|&v| (v - t_mean).powi(2)).sum::<f64>() / ((n - 1).max(1) as f64);
         let t_sd = t_var.max(0.0).sqrt();
-        let t_max_abs = t.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        let t_max_abs = so_linalg::inf_norm(t);
         if !t_sd.is_finite() || t_sd <= 0.0 || t_sd <= 64.0 * f64::EPSILON * t_max_abs {
             return Err(SoError::InvalidInput(
                 "NonParamDml::fit: treatment `t` is constant (zero variance)".to_owned(),
@@ -1003,7 +994,7 @@ enum DrFinalModel {
         vcov: Mat<f64>,
         fit_intercept: bool,
     },
-    Forest(GrfRegressionForest),
+    Forest(Box<GrfRegressionForest>),
     NonParam(Box<dyn Predictor>),
 }
 
@@ -1143,7 +1134,7 @@ impl DrLearner {
             }
             DrFinalKind::Forest(grf_cfg) => {
                 let forest = GrfRegressionForest::fit(x_het, &dr_scores, &grf_cfg)?;
-                DrFinalModel::Forest(forest)
+                DrFinalModel::Forest(Box::new(forest))
             }
             DrFinalKind::NonParam(factory) => {
                 let fitted =

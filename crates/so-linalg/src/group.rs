@@ -16,15 +16,12 @@
 //! artifacts across the entire finite `f64` domain while keeping $O(N + G)$ fast-path speed
 //! on well-conditioned data.
 
-use linearspan::ExactAccumulator;
 pub use linearspan::two_sum;
+use linearspan::{ExactAccumulator, NeumaierSum};
 use std::collections::BTreeMap;
 
 use linearspan::{Mat, MatRef};
 use so_core::{SoError, SoResult};
-
-/// Conservative condition-number ceiling for accepting the fast Neumaier pass directly.
-const MAX_FAST_CONDITION: f64 = 1e6;
 
 /// Exact powers of 2 used to keep `two_sum` free of overflow and subnormal low-bit loss.
 const MEAN_HUGE_SCALE_DOWN: f64 = f64::from_bits(((1023 - 64) as u64) << 52); // 2^-64
@@ -42,43 +39,6 @@ const MEAN_TINY_THRESHOLD: f64 = f64::from_bits(((1023 - 900) as u64) << 52); //
 /// Returns [`SoError::NumericalInstability`] if the sum overflows to a non-finite value.
 pub fn dd_add_with_err(a_hi: f64, a_lo: f64, b_hi: f64, b_lo: f64) -> SoResult<((f64, f64), f64)> {
     linearspan::dd_add_with_err(a_hi, a_lo, b_hi, b_lo).map_err(crate::map_error)
-}
-
-/// Accumulate `x` into `(sum, comp)` using Neumaier's improved Kahan–Babuška rule.
-#[inline]
-fn neumaier_add(sum: &mut f64, comp: &mut f64, x: f64) {
-    let t = *sum + x;
-    if sum.abs() >= x.abs() {
-        *comp += (*sum - t) + x;
-    } else {
-        *comp += (x - t) + *sum;
-    }
-    *sum = t;
-}
-
-/// Return `true` when the fast Neumaier pass for a group cannot certify full accuracy and
-/// must be re-summed with [`ExactAccumulator`].
-#[inline]
-fn needs_exact_resum(total: f64, abs_sum: f64, count: usize) -> bool {
-    if !total.is_finite() || !abs_sum.is_finite() {
-        return true;
-    }
-    if abs_sum == 0.0 {
-        return false;
-    }
-    let abs_total = total.abs();
-    if abs_total == 0.0 {
-        // Nonzero inputs summed to zero: always verify with exact accumulator so we never
-        // emit an unconfirmed zero.
-        return true;
-    }
-    let gamma = (count as f64) * f64::EPSILON;
-    if gamma >= 0.5 {
-        return true;
-    }
-    // Trigger exact pass whenever condition number exceeds 1e6 OR Ogita–Rump–Oishi
-    // second-order error bound is not negligible relative to `|total|`.
-    abs_sum >= abs_total * MAX_FAST_CONDITION || (gamma * gamma) * abs_sum >= abs_total * 1e-15
 }
 
 /// Deterministically sum a finite slice with a fast Neumaier pass and an exact 2176-bit
@@ -157,20 +117,16 @@ fn accurate_mean_core(
     }
 
     // Error-free TwoSum residual split: x_i - m0 = hi_i + lo_i with zero dropped low bits.
-    let mut sum = 0.0_f64;
-    let mut comp = 0.0_f64;
-    let mut abs_sum = 0.0_f64;
+    let mut sum = NeumaierSum::new();
     for &x in xs {
         let (hi, lo) = two_sum(x, -m0);
         if !hi.is_finite() || !lo.is_finite() {
             return Ok(None);
         }
-        abs_sum += hi.abs() + lo.abs();
-        neumaier_add(&mut sum, &mut comp, hi);
-        neumaier_add(&mut sum, &mut comp, lo);
+        sum.add(hi).map_err(crate::map_error)?;
+        sum.add(lo).map_err(crate::map_error)?;
     }
-    let corr_total = sum + comp;
-    let corr_sum = if !needs_exact_resum(corr_total, abs_sum, m.saturating_mul(2)) {
+    let corr_sum = if let Some(corr_total) = sum.finish() {
         corr_total
     } else {
         let mut exact = ExactAccumulator::default();
@@ -405,7 +361,7 @@ pub fn group_sum_slice_coded_into(
     values: &[f64],
     codes: &[usize],
     out: &mut [f64],
-    comp: &mut [f64],
+    comp: &mut [NeumaierSum],
 ) -> SoResult<()> {
     if values.len() != codes.len() {
         return Err(SoError::DimensionMismatch {
@@ -423,15 +379,7 @@ pub fn group_sum_slice_coded_into(
         });
     }
 
-    sum_column(
-        values.iter().copied(),
-        codes,
-        out,
-        comp,
-        &mut vec![0.; n_groups],
-        &mut vec![0; n_groups],
-        0,
-    )
+    sum_column(values.iter().copied(), codes, out, comp, 0)
 }
 
 // Cloning a slice iterator or a mapped index range lets us rescan the same
@@ -440,16 +388,11 @@ fn sum_column(
     values: impl Iterator<Item = f64> + Clone,
     codes: &[usize],
     out: &mut [f64],
-    comp: &mut [f64],
-    abs_sums: &mut [f64],
-    counts: &mut [usize],
+    comp: &mut [NeumaierSum],
     offset: usize,
 ) -> SoResult<()> {
     let n_groups = out.len();
-    out.fill(0.);
-    comp.fill(0.);
-    abs_sums.fill(0.);
-    counts.fill(0);
+    comp.fill(NeumaierSum::new());
     for (index, (x, &code)) in values.clone().zip(codes).enumerate() {
         if !x.is_finite() {
             return Err(SoError::NonFiniteInput {
@@ -457,42 +400,36 @@ fn sum_column(
                 index: offset + index,
             });
         }
-        let (Some(sum_slot), Some(comp_slot), Some(abs_slot), Some(cnt_slot)) = (
-            out.get_mut(code),
-            comp.get_mut(code),
-            abs_sums.get_mut(code),
-            counts.get_mut(code),
-        ) else {
+        let Some(state) = comp.get_mut(code) else {
             return Err(SoError::InvalidInput(format!(
                 "group code {code} at index {index} is out of bounds for {n_groups} group(s)"
             )));
         };
-        *abs_slot += x.abs();
-        *cnt_slot += 1;
-        neumaier_add(sum_slot, comp_slot, x);
+        state.add(x).map_err(crate::map_error)?;
     }
 
-    // Counts are dead after the risk check. Reuse them as accumulator
-    // indices, reserving the much larger exact state only for flagged groups.
-    let mut n_flagged = 0;
-    for g in 0..n_groups {
-        out[g] += comp[g];
-        counts[g] = if needs_exact_resum(out[g], abs_sums[g], counts[g]) {
-            n_flagged += 1;
-            n_flagged - 1
+    // Allocate a replay map only if at least one group needs exact summation.
+    let mut replay = Vec::new();
+    let mut flagged = 0;
+    for (g, state) in comp.iter().enumerate() {
+        if let Some(total) = state.finish() {
+            out[g] = total;
         } else {
-            usize::MAX
-        };
+            if replay.is_empty() {
+                replay.resize(n_groups, usize::MAX);
+            }
+            replay[g] = flagged;
+            flagged += 1;
+        }
     }
-
-    if n_flagged > 0 {
-        let mut exact = vec![ExactAccumulator::default(); n_flagged];
+    if flagged > 0 {
+        let mut exact = vec![ExactAccumulator::default(); flagged];
         for (x, &code) in values.zip(codes) {
-            if let Some(acc) = exact.get_mut(counts[code]) {
+            if let Some(acc) = exact.get_mut(replay[code]) {
                 acc.add(x);
             }
         }
-        for (g, &slot) in counts.iter().enumerate() {
+        for (g, &slot) in replay.iter().enumerate() {
             if let Some(acc) = exact.get(slot) {
                 out[g] = acc.finalize_checked().ok_or_else(|| {
                     SoError::NumericalInstability(format!(
@@ -542,34 +479,16 @@ pub fn group_sum_rows_coded(
         return Ok(out);
     }
 
-    let mut comp = vec![0.; n_groups];
-    let mut abs_sums = vec![0.; n_groups];
-    let mut counts = vec![0; n_groups];
+    let mut comp = vec![NeumaierSum::new(); n_groups];
     let columns = out
         .try_as_col_major_slice_mut()
         .ok_or_else(|| SoError::InvalidInput("expected column-major group output".to_owned()))?;
     for (j, sums) in columns.chunks_exact_mut(n_groups).enumerate() {
         let col = values.col(j).map_err(crate::map_error)?;
         if let Some(slice) = col.try_as_col_major_slice() {
-            sum_column(
-                slice.iter().copied(),
-                codes,
-                sums,
-                &mut comp,
-                &mut abs_sums,
-                &mut counts,
-                j * n,
-            )?;
+            sum_column(slice.iter().copied(), codes, sums, &mut comp, j * n)?;
         } else {
-            sum_column(
-                (0..n).map(|i| col[(i, 0)]),
-                codes,
-                sums,
-                &mut comp,
-                &mut abs_sums,
-                &mut counts,
-                j * n,
-            )?;
+            sum_column((0..n).map(|i| col[(i, 0)]), codes, sums, &mut comp, j * n)?;
         }
     }
 
@@ -709,7 +628,7 @@ mod tests {
             let codes = [0usize, 0, 0, 0, 0, 1, 1, 1, 1, 1];
             for vals in &perms {
                 let mut out = [0.0; 2];
-                let mut comp = [0.0; 2];
+                let mut comp = [linearspan::NeumaierSum::new(); 2];
                 group_sum_slice_coded_into(vals, &codes, &mut out, &mut comp).unwrap();
                 assert_eq!(out, [unit, -unit]);
 
@@ -737,7 +656,7 @@ mod tests {
             let codes = [0usize, 0, 0, 0, 1, 1, 1, 1];
             for vals in &perms {
                 let mut out = [0.0; 2];
-                let mut comp = [0.0; 2];
+                let mut comp = [linearspan::NeumaierSum::new(); 2];
                 group_sum_slice_coded_into(vals, &codes, &mut out, &mut comp).unwrap();
                 assert_eq!(out, [t, -t]);
 
@@ -762,7 +681,7 @@ mod tests {
         let vals = [1.0, 1e16, -2.0, 1.0, 5.0, -1e16];
         let codes = [0, 0, 1, 0, 1, 0];
         let mut out = [0.0; 2];
-        let mut comp = [0.0; 2];
+        let mut comp = [linearspan::NeumaierSum::new(); 2];
         group_sum_slice_coded_into(&vals, &codes, &mut out, &mut comp).unwrap();
         assert_eq!(out, [2.0, 3.0]);
 
@@ -812,7 +731,7 @@ mod tests {
     #[test]
     fn group_sum_rejects_mismatched_and_invalid_inputs() {
         let mut out = [0.0; 2];
-        let mut comp = [0.0; 2];
+        let mut comp = [linearspan::NeumaierSum::new(); 2];
         assert!(matches!(
             group_sum_slice_coded_into(&[1.0, 2.0], &[0], &mut out, &mut comp),
             Err(SoError::DimensionMismatch { .. })

@@ -4,7 +4,9 @@
 
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, validate_finite_slice, validate_positive};
-use so_linalg::{ColPivQrSolver, Mat, col_ref_from_slice, col_to_vec, l2_norm};
+use so_linalg::{
+    ColPivQrSolver, Mat, axpy, col_ref_from_slice, col_to_vec, column_dot, l2_norm, scal, xpby,
+};
 
 use crate::traits::{
     OptimConfig, OptimResult, OptimStatus, TwiceDiffObjective, inf_norm, validate_x0, vec_dot,
@@ -72,21 +74,21 @@ impl TrustRegionConfig {
 }
 
 /// Positive root $\tau \ge 0$ of $\|z + \tau d\|_2^2 = \Delta^2$ using cancellation-free quadratic branches.
-fn positive_boundary_step(z: &[f64], d: &[f64], radius: f64) -> f64 {
-    let a = vec_dot(d, d);
+fn positive_boundary_step(z: &[f64], d: &[f64], radius: f64) -> SoResult<f64> {
+    let a = vec_dot(d, d)?;
     if a <= 0.0 {
-        return 0.0;
+        return Ok(0.0);
     }
-    let b = vec_dot(z, d);
-    let c = vec_dot(z, z) - radius * radius;
+    let b = vec_dot(z, d)?;
+    let c = vec_dot(z, z)? - radius * radius;
     let disc = (b * b - a * c).max(0.0).sqrt();
-    if b <= 0.0 {
+    Ok(if b <= 0.0 {
         (-b + disc) / a
     } else if b + disc > 0.0 {
         (-c).max(0.0) / (b + disc)
     } else {
         0.0
-    }
+    })
 }
 
 struct SteihaugResult {
@@ -111,12 +113,14 @@ where
     let tol = (0.5_f64.min(g_norm.sqrt())) * g_norm;
 
     let mut z = vec![0.0_f64; n];
+    let mut z_next = vec![0.0_f64; n];
     let mut r = g.to_vec();
-    let mut d: Vec<f64> = r.iter().map(|&ri| -ri).collect();
+    let mut d = g.to_vec();
+    scal(-1.0, &mut d);
     let mut hd = vec![0.0_f64; n];
     let mut hz = vec![0.0_f64; n];
 
-    let mut r_sq = vec_dot(&r, &r);
+    let mut r_sq = vec_dot(&r, &r)?;
     if r_sq.sqrt() <= tol {
         return Ok(SteihaugResult {
             p: z,
@@ -127,17 +131,13 @@ where
 
     for _ in 0..cg_max_iter {
         apply_h(&d, &mut hd)?;
-        let d_hd = vec_dot(&d, &hd);
+        let d_hd = vec_dot(&d, &hd)?;
 
         // Negative or zero curvature: follow direction directly to trust-region boundary
         if d_hd <= 0.0 {
-            let tau = positive_boundary_step(&z, &d, radius);
-            for ((zi, &di), (hzi, &hdi)) in
-                z.iter_mut().zip(d.iter()).zip(hz.iter_mut().zip(hd.iter()))
-            {
-                *zi += tau * di;
-                *hzi += tau * hdi;
-            }
+            let tau = positive_boundary_step(&z, &d, radius)?;
+            axpy(tau, &d, &mut z)?;
+            axpy(tau, &hd, &mut hz)?;
             return Ok(SteihaugResult {
                 p: z,
                 hp: hz,
@@ -148,19 +148,12 @@ where
         let alpha = r_sq / d_hd;
 
         // Check if z + alpha * d crosses trust-region boundary
-        let mut z_next_sq = 0.0_f64;
-        for (&zi, &di) in z.iter().zip(d.iter()) {
-            let val = zi + alpha * di;
-            z_next_sq += val * val;
-        }
-        if z_next_sq.sqrt() >= radius {
-            let tau = positive_boundary_step(&z, &d, radius);
-            for ((zi, &di), (hzi, &hdi)) in
-                z.iter_mut().zip(d.iter()).zip(hz.iter_mut().zip(hd.iter()))
-            {
-                *zi += tau * di;
-                *hzi += tau * hdi;
-            }
+        z_next.copy_from_slice(&z);
+        axpy(alpha, &d, &mut z_next)?;
+        if l2_norm(&z_next) >= radius {
+            let tau = positive_boundary_step(&z, &d, radius)?;
+            axpy(tau, &d, &mut z)?;
+            axpy(tau, &hd, &mut hz)?;
             return Ok(SteihaugResult {
                 p: z,
                 hp: hz,
@@ -168,18 +161,11 @@ where
             });
         }
 
-        for (((zi, &di), (hzi, &hdi)), ri) in z
-            .iter_mut()
-            .zip(d.iter())
-            .zip(hz.iter_mut().zip(hd.iter()))
-            .zip(r.iter_mut())
-        {
-            *zi += alpha * di;
-            *hzi += alpha * hdi;
-            *ri += alpha * hdi;
-        }
+        std::mem::swap(&mut z, &mut z_next);
+        axpy(alpha, &hd, &mut hz)?;
+        axpy(alpha, &hd, &mut r)?;
 
-        let r_next_sq = vec_dot(&r, &r);
+        let r_next_sq = vec_dot(&r, &r)?;
         if r_next_sq.sqrt() <= tol {
             return Ok(SteihaugResult {
                 p: z,
@@ -189,9 +175,8 @@ where
         }
 
         let beta = r_next_sq / r_sq;
-        for (di, &ri) in d.iter_mut().zip(r.iter()) {
-            *di = -ri + beta * (*di);
-        }
+        xpby(&r, -beta, &mut d)?;
+        scal(-1.0, &mut d);
         r_sq = r_next_sq;
     }
 
@@ -280,7 +265,7 @@ pub fn minimize_trust_region_ncg<F: TwiceDiffObjective + ?Sized>(
         };
 
         let p_norm = l2_norm(&sub.p);
-        let pred = -(vec_dot(&g, &sub.p) + 0.5 * vec_dot(&sub.p, &sub.hp));
+        let pred = -(vec_dot(&g, &sub.p)? + 0.5 * vec_dot(&sub.p, &sub.hp)?);
 
         for ((xt, &xi), &pi) in x_trial.iter_mut().zip(x.iter()).zip(sub.p.iter()) {
             *xt = xi + pi;
@@ -477,7 +462,7 @@ pub fn minimize_levenberg_marquardt<F: LeastSquaresObjective + ?Sized>(
     validate_finite_slice("residuals(x0)", &r)?;
     let mut n_evals = 1usize;
 
-    let mut f = 0.5 * vec_dot(&r, &r);
+    let mut f = 0.5 * vec_dot(&r, &r)?;
     let mut jac = obj.jacobian(&x)?;
     if jac.nrows() != m || jac.ncols() != p {
         return Err(SoError::DimensionMismatch {
@@ -497,11 +482,7 @@ pub fn minimize_levenberg_marquardt<F: LeastSquaresObjective + ?Sized>(
     // Initialize lambda = initial_damping * max_j (J^T J)_{jj}
     let mut max_diag = 0.0_f64;
     for j in 0..p {
-        let mut col_sq = 0.0_f64;
-        for i in 0..m {
-            let v = jac[(i, j)];
-            col_sq += v * v;
-        }
+        let col_sq = column_dot(jac.as_ref(), j, jac.as_ref(), j)?;
         max_diag = max_diag.max(col_sq);
     }
     let mut lambda =
@@ -550,7 +531,7 @@ pub fn minimize_levenberg_marquardt<F: LeastSquaresObjective + ?Sized>(
         }
 
         // Predicted reduction = 0.5 * (lambda * ||p||^2 - g^T p)
-        let pred = 0.5 * (lambda * step_norm * step_norm - vec_dot(&g, &step));
+        let pred = 0.5 * (lambda * step_norm * step_norm - vec_dot(&g, &step)?);
 
         for ((xt, &xi), &si) in x_trial.iter_mut().zip(x.iter()).zip(step.iter()) {
             *xt = xi + si;
@@ -561,7 +542,7 @@ pub fn minimize_levenberg_marquardt<F: LeastSquaresObjective + ?Sized>(
             obj.residuals(&x_trial, &mut r_trial).is_ok() && r_trial.iter().all(|v| v.is_finite());
 
         let rho = if trial_ok && pred > 0.0 {
-            let f_trial = 0.5 * vec_dot(&r_trial, &r_trial);
+            let f_trial = 0.5 * vec_dot(&r_trial, &r_trial)?;
             if f_trial.is_finite() {
                 (f - f_trial) / pred
             } else {
@@ -574,7 +555,7 @@ pub fn minimize_levenberg_marquardt<F: LeastSquaresObjective + ?Sized>(
         if rho > 0.0 {
             x.copy_from_slice(&x_trial);
             r.copy_from_slice(&r_trial);
-            f = 0.5 * vec_dot(&r, &r);
+            f = 0.5 * vec_dot(&r, &r)?;
             jac = obj.jacobian(&x)?;
             so_linalg::mat_vec_mul_into(jac.as_ref().transpose(), &r, &mut g)?;
 

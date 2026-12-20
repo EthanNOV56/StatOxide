@@ -24,7 +24,8 @@ use so_core::{
 use so_dist::{ContinuousDist, Exponential, LogLogistic, LogNormal, Weibull};
 use so_formula::NaturalSplineBasis;
 use so_linalg::{
-    Col, ColPivQrSolver, Mat, MatRef, mat_mul, mat_mul_t, mat_vec_mul, validate_finite_mat,
+    Col, ColPivQrSolver, Mat, MatRef, axpy, invert_symmetric_spd, l2_norm, mat_mul, mat_mul_t,
+    mat_vec_mul, mat_vec_mul_into, mat_vec_update, validate_finite_mat,
 };
 use so_optim::{
     Bounds, DiffObjective, LbfgsConfig, OptimConfig, ScalarObjective, minimize_bfgs,
@@ -38,9 +39,9 @@ use so_special::{
 use crate::nonparametric::KaplanMeier;
 use crate::utils::{
     HALF_LN_2PI, SummarySpec, build_summary_table, build_wald_inference, check_design_full_rank,
-    equilibrate_design, invert_spd_fisher, log_norm_cdf_deriv, log_norm_sf_deriv,
-    resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize, validate_alpha,
-    validate_design_survival, validate_weights_opt,
+    equilibrate_design, log_norm_cdf_deriv, log_norm_sf_deriv, resolve_col_names, serde_mat,
+    std_errors_from_vcov, symmetrize, validate_alpha, validate_design_survival,
+    validate_weights_opt,
 };
 
 /// Map equilibrated parameters and covariance back to original covariate coordinates via
@@ -75,7 +76,14 @@ fn unscale_affine_params_vcov(
     let theta = mat_vec_mul(jac.as_ref(), theta_eq)?;
     let tmp = mat_mul(jac.as_ref(), vcov_eq)?;
     let mut vcov = mat_mul_t(tmp.as_ref(), jac.as_ref())?;
-    symmetrize(&mut vcov);
+    symmetrize(&mut vcov)?;
+    if validate_finite_slice("theta", &theta).is_err()
+        || validate_finite_mat("vcov", vcov.as_ref()).is_err()
+    {
+        return Err(SoError::NumericalInstability(
+            "affine parameter/covariance unscaling overflowed f64".to_owned(),
+        ));
+    }
     Ok((theta, vcov))
 }
 
@@ -895,15 +903,15 @@ impl LocScaleAftObj<'_> {
         let (intercept, beta, sigma, q) = self.unpack(theta)?;
         let n = self.x.nrows();
         let p = self.x.ncols();
+        let mut mu_vec = vec![intercept; n];
+        if p > 0 {
+            mat_vec_update(1.0, &mut mu_vec, 1.0, self.x, beta)?;
+        }
         let mut ll = 0.0_f64;
-        for i in 0..n {
+        for (i, &mu) in mu_vec.iter().enumerate() {
             let wi = self.weights[i];
             if wi == 0.0 {
                 continue;
-            }
-            let mut mu = intercept;
-            for (j, &bj) in beta.iter().enumerate().take(p) {
-                mu += self.x[(i, j)] * bj;
             }
             let (lli, _, _) = obs_loc_scale_eval(self.kind, self.obs[i], mu, sigma, q)?;
             ll += wi * lli;
@@ -918,15 +926,15 @@ impl LocScaleAftObj<'_> {
     fn eval_censored_ll(&self, intercept: f64, beta: &[f64], sigma: f64, q: f64) -> SoResult<f64> {
         let n = self.x.nrows();
         let p = self.x.ncols();
+        let mut mu_vec = vec![intercept; n];
+        if p > 0 {
+            mat_vec_update(1.0, &mut mu_vec, 1.0, self.x, beta)?;
+        }
         let mut ll = 0.0_f64;
-        for i in 0..n {
+        for (i, &mu) in mu_vec.iter().enumerate() {
             let wi = self.weights[i];
             if wi == 0.0 || matches!(self.obs[i], CensorObs::Exact(_)) {
                 continue;
-            }
-            let mut mu = intercept;
-            for (j, &bj) in beta.iter().enumerate().take(p) {
-                mu += self.x[(i, j)] * bj;
             }
             let (lli, _, _) = obs_loc_scale_eval(self.kind, self.obs[i], mu, sigma, q)?;
             ll += wi * lli;
@@ -944,7 +952,12 @@ impl ScalarObjective for LocScaleAftObj<'_> {
     fn value(&self, theta: &[f64]) -> SoResult<f64> {
         let (_, beta, _, _) = self.unpack(theta)?;
         let ll = self.eval_unpenalized_ll(theta)?;
-        let pen = 0.5 * self.ridge * beta.iter().map(|&b| b * b).sum::<f64>();
+        let pen = if self.ridge > 0.0 && !beta.is_empty() {
+            let nrm = l2_norm(beta);
+            0.5 * self.ridge * nrm * nrm
+        } else {
+            0.0
+        };
         Ok(-ll + pen)
     }
 }
@@ -963,17 +976,18 @@ impl DiffObjective for LocScaleAftObj<'_> {
         let inv_sig = 1.0 / sigma;
         let log_sig = sigma.ln();
 
+        let mut mu_vec = vec![intercept; n];
+        if p > 0 {
+            mat_vec_update(1.0, &mut mu_vec, 1.0, self.x, beta)?;
+        }
+
         let mut ll = 0.0_f64;
         let mut ll_censored = 0.0_f64;
         let mut has_censored = false;
-        for i in 0..n {
+        for (i, &mu) in mu_vec.iter().enumerate() {
             let wi = self.weights[i];
             if wi == 0.0 {
                 continue;
-            }
-            let mut mu = intercept;
-            for (j, &bj) in beta.iter().enumerate().take(p) {
-                mu += self.x[(i, j)] * bj;
             }
             let (lli, d_mu, d_psi) = if has_shape && let CensorObs::Exact(t) = self.obs[i] {
                 let y = t.ln();
@@ -1020,11 +1034,10 @@ impl DiffObjective for LocScaleAftObj<'_> {
         }
 
         let mut pen = 0.0_f64;
-        if self.ridge > 0.0 {
-            for (j, &bj) in beta.iter().enumerate() {
-                pen += 0.5 * self.ridge * bj * bj;
-                grad[beta_offset + j] += self.ridge * bj;
-            }
+        if self.ridge > 0.0 && !beta.is_empty() {
+            let nrm = l2_norm(beta);
+            pen = 0.5 * self.ridge * nrm * nrm;
+            axpy(self.ridge, beta, &mut grad[beta_offset..(beta_offset + p)])?;
         }
 
         let val = -ll + pen;
@@ -1098,15 +1111,15 @@ impl PiecewiseExpObj<'_> {
         }
 
         let n = self.x.nrows();
+        let mut lin_vec = vec![0.0_f64; n];
+        if p > 0 {
+            mat_vec_mul_into(self.x, beta, &mut lin_vec)?;
+        }
         let mut ll = 0.0_f64;
-        for i in 0..n {
+        for (i, &lin) in lin_vec.iter().enumerate() {
             let wi = self.weights[i];
             if wi == 0.0 {
                 continue;
-            }
-            let mut lin = 0.0_f64;
-            for (j, &bj) in beta.iter().enumerate() {
-                lin += self.x[(i, j)] * bj;
             }
             if !lin.is_finite() || lin.abs() > 50.0 {
                 return Err(SoError::NumericalInstability(
@@ -1223,12 +1236,11 @@ impl PiecewiseExpObj<'_> {
         }
 
         let mut pen = 0.0_f64;
-        if self.ridge > 0.0 {
-            for (j, &bj) in beta.iter().enumerate() {
-                pen += 0.5 * self.ridge * bj * bj;
-                if let Some(ref mut g) = grad_opt {
-                    g[m_bins + j] += self.ridge * bj;
-                }
+        if self.ridge > 0.0 && !beta.is_empty() {
+            let nrm = l2_norm(beta);
+            pen = 0.5 * self.ridge * nrm * nrm;
+            if let Some(ref mut g) = grad_opt {
+                axpy(self.ridge, beta, &mut g[m_bins..(m_bins + p)])?;
             }
         }
         let val = -ll + pen;
@@ -1295,7 +1307,7 @@ fn hessian_from_grad<F: DiffObjective>(obj: &F, theta: &[f64]) -> SoResult<Mat<f
             (Err(e), Err(_)) => return Err(e),
         }
     }
-    symmetrize(&mut h_mat);
+    symmetrize(&mut h_mat)?;
     Ok(h_mat)
 }
 
@@ -1413,19 +1425,14 @@ fn init_loc_scale_theta(
                     coef[j] = sol[j];
                 }
             }
-            let mut rss = 0.0_f64;
-            for r_idx in 0..m {
-                let mut pred = 0.0_f64;
-                for (j, &cj) in coef.iter().enumerate() {
-                    pred += x_sub[(r_idx, j)] * cj;
+            if let Ok(preds) = mat_vec_mul(x_sub.as_ref(), &coef) {
+                let resids: Vec<f64> = (0..m).map(|r_idx| y_sub[r_idx] - preds[r_idx]).collect();
+                let norm = l2_norm(&resids);
+                let df = (m.saturating_sub(d_lin)).max(1) as f64;
+                let sd = norm / df.sqrt();
+                if sd.is_finite() && sd > 0.05 {
+                    resid_sd = sd.clamp(0.1, 5.0);
                 }
-                let e = y_sub[r_idx] - pred;
-                rss += e * e;
-            }
-            let df = (m.saturating_sub(d_lin)).max(1) as f64;
-            let sd = (rss / df).sqrt();
-            if sd.is_finite() && sd > 0.05 {
-                resid_sd = sd.clamp(0.1, 5.0);
             }
         }
     }
@@ -1587,7 +1594,7 @@ impl AftModel {
         }
 
         let (x_opt_owned, centers, scales) = if config.ridge == 0.0 && p > 0 {
-            equilibrate_design(x, config.fit_intercept)
+            equilibrate_design(x, config.fit_intercept)?
         } else {
             (x.to_owned_mat(), vec![0.0; p], vec![1.0; p])
         };
@@ -1634,7 +1641,7 @@ impl AftModel {
         let ll = obj.eval_unpenalized_ll(&theta_eq)?;
 
         let hess = hessian_from_grad(&obj, &theta_eq)?;
-        let vcov_eq = invert_spd_fisher(hess.as_ref(), "AftModel::fit")?;
+        let vcov_eq = invert_symmetric_spd(hess.as_ref(), "AftModel::fit")?;
 
         let (theta, vcov) = if config.ridge == 0.0 && p > 0 {
             let intercept_idx: &[usize] = if config.fit_intercept { &[0] } else { &[] };
@@ -1723,7 +1730,7 @@ impl AftModel {
             check_design_full_rank(x, true, "AftModel::fit(PiecewiseExponential)")?;
         }
         let (x_opt_owned, centers, scales) = if config.ridge == 0.0 && p > 0 {
-            equilibrate_design(x, true)
+            equilibrate_design(x, true)?
         } else {
             (x.to_owned_mat(), vec![0.0; p], vec![1.0; p])
         };
@@ -1812,7 +1819,7 @@ impl AftModel {
         let ll = -obj_unpen.value(&theta_eq)?;
 
         let hess = hessian_from_grad(&obj, &theta_eq)?;
-        let vcov_eq = invert_spd_fisher(hess.as_ref(), "AftModel::fit(PiecewiseExponential)")?;
+        let vcov_eq = invert_symmetric_spd(hess.as_ref(), "AftModel::fit(PiecewiseExponential)")?;
 
         let (theta, vcov) = if config.ridge == 0.0 && p > 0 {
             let bin_indices: Vec<usize> = (0..m_bins).collect();
@@ -1888,13 +1895,9 @@ impl AftFit {
         validate_finite_mat("x", x)?;
         let base = self.intercept.unwrap_or(0.0);
         let n = x.nrows();
-        let mut out = Vec::with_capacity(n);
-        for i in 0..n {
-            let mut lin = base;
-            for j in 0..p {
-                lin += x[(i, j)] * self.coefficients[j];
-            }
-            out.push(lin);
+        let mut out = vec![base; n];
+        if n > 0 && p > 0 {
+            mat_vec_update(1.0, &mut out, 1.0, x, &self.coefficients)?;
         }
         Ok(out)
     }
@@ -2403,17 +2406,17 @@ impl RoystonParmarObj<'_> {
             g.fill(0.0);
         }
 
+        let mut eta_vec = vec![g0; n];
+        mat_vec_update(1.0, &mut eta_vec, 1.0, self.b_mat, gamma)?;
+        if p > 0 {
+            mat_vec_update(1.0, &mut eta_vec, 1.0, self.x, beta)?;
+        }
+        let eta_p_vec = mat_vec_mul(self.b_prime, gamma)?;
+
         let mut ll = 0.0_f64;
         for i in 0..n {
-            let mut eta = g0;
-            let mut eta_p = 0.0_f64;
-            for (k, &gk) in gamma.iter().enumerate() {
-                eta += self.b_mat[(i, k)] * gk;
-                eta_p += self.b_prime[(i, k)] * gk;
-            }
-            for (j, &bj) in beta.iter().enumerate() {
-                eta += self.x[(i, j)] * bj;
-            }
+            let eta = eta_vec[i];
+            let eta_p = eta_p_vec[i];
             if !eta.is_finite() || eta.abs() > 500.0 {
                 return Err(SoError::NumericalInstability(
                     "Royston-Parmar linear predictor out of safe range".to_owned(),
@@ -2546,15 +2549,12 @@ fn init_royston_parmar_theta(
     if m > 1 + df
         && let Ok(qr) = ColPivQrSolver::factor(design.as_ref(), None)
         && let Ok(sol) = qr.solve_ls(y_ev.as_ref())
+        && let Ok(ep_all) = mat_vec_mul(b_prime, &sol.as_slice()[1..(1 + df)])
     {
-        let mut min_deriv = f64::INFINITY;
-        for &i in &ev_indices {
-            let mut ep = 0.0_f64;
-            for k in 0..df {
-                ep += b_prime[(i, k)] * sol[1 + k];
-            }
-            min_deriv = min_deriv.min(ep);
-        }
+        let min_deriv = ev_indices
+            .iter()
+            .map(|&i| ep_all[i])
+            .fold(f64::INFINITY, f64::min);
         if min_deriv > 1e-4 && sol.iter().all(|v| v.is_finite()) {
             for j in 0..(1 + df) {
                 gamma_full[j] = sol[j];
@@ -2651,7 +2651,7 @@ impl RoystonParmarModel {
 
         check_design_full_rank(x, true, "RoystonParmarModel::fit")?;
         let (x_eq, centers, scales) = if p > 0 {
-            equilibrate_design(x, true)
+            equilibrate_design(x, true)?
         } else {
             (x.to_owned_mat(), Vec::new(), Vec::new())
         };
@@ -2692,7 +2692,7 @@ impl RoystonParmarModel {
         let ll = -opt.value;
 
         let hess = hessian_from_grad(&obj, &theta_eq)?;
-        let vcov_eq = invert_spd_fisher(hess.as_ref(), "RoystonParmarModel::fit")?;
+        let vcov_eq = invert_symmetric_spd(hess.as_ref(), "RoystonParmarModel::fit")?;
         let (theta, vcov) = if p > 0 {
             unscale_affine_params_vcov(
                 &theta_eq,
@@ -2778,22 +2778,19 @@ impl RoystonParmarFit {
         let log_times: Vec<f64> = times.iter().map(|&t| t.ln()).collect();
         let b_t = self.spline_basis.eval(&log_times)?;
         let m_t = times.len();
-        let mut s_u = Vec::with_capacity(m_t);
-        for k in 0..m_t {
-            let mut val = self.gamma_intercept;
-            for (j, &gj) in self.gamma.iter().enumerate() {
-                val += b_t[(k, j)] * gj;
-            }
-            s_u.push(val);
+        let mut s_u = vec![self.gamma_intercept; m_t];
+        if m_t > 0 {
+            mat_vec_update(1.0, &mut s_u, 1.0, b_t.as_ref(), &self.gamma)?;
         }
 
         let n = x.nrows();
+        let xb_vec = if n > 0 && p > 0 {
+            mat_vec_mul(x, &self.coefficients)?
+        } else {
+            vec![0.0_f64; n]
+        };
         let mut surv = Mat::<f64>::zeros(n, m_t);
-        for i in 0..n {
-            let mut xb = 0.0_f64;
-            for j in 0..p {
-                xb += x[(i, j)] * self.coefficients[j];
-            }
+        for (i, &xb) in xb_vec.iter().enumerate() {
             for (k, &su_k) in s_u.iter().enumerate() {
                 let eta = su_k + xb;
                 let s = match self.scale {
@@ -2830,26 +2827,22 @@ impl RoystonParmarFit {
         let log_times: Vec<f64> = times.iter().map(|&t| t.ln()).collect();
         let (b_t, b_tp) = eval_natural_spline_and_deriv(&self.spline_basis, &log_times)?;
         let m_t = times.len();
-        let mut s_u = Vec::with_capacity(m_t);
-        let mut sp_u = Vec::with_capacity(m_t);
-        for k in 0..m_t {
-            let mut v = self.gamma_intercept;
-            let mut vp = 0.0_f64;
-            for (j, &gj) in self.gamma.iter().enumerate() {
-                v += b_t[(k, j)] * gj;
-                vp += b_tp[(k, j)] * gj;
-            }
-            s_u.push(v);
-            sp_u.push(vp);
-        }
+        let mut s_u = vec![self.gamma_intercept; m_t];
+        let sp_u = if m_t > 0 {
+            mat_vec_update(1.0, &mut s_u, 1.0, b_t.as_ref(), &self.gamma)?;
+            mat_vec_mul(b_tp.as_ref(), &self.gamma)?
+        } else {
+            Vec::new()
+        };
 
         let n = x.nrows();
+        let xb_vec = if n > 0 && p > 0 {
+            mat_vec_mul(x, &self.coefficients)?
+        } else {
+            vec![0.0_f64; n]
+        };
         let mut haz = Mat::<f64>::zeros(n, m_t);
-        for i in 0..n {
-            let mut xb = 0.0_f64;
-            for j in 0..p {
-                xb += x[(i, j)] * self.coefficients[j];
-            }
+        for (i, &xb) in xb_vec.iter().enumerate() {
             for k in 0..m_t {
                 let eta = s_u[k] + xb;
                 let eta_p = sp_u[k].max(0.0);

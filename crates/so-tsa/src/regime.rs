@@ -4,7 +4,10 @@
 
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, validate_positive};
-use so_linalg::{ColPivQrSolver, LuSolver, Mat, MatRef, col_ref_from_slice, validate_finite_mat};
+use so_linalg::{
+    ColPivQrSolver, L2NormAccumulator, LuSolver, Mat, MatRef, col_ref_from_slice, frobenius_norm,
+    inf_norm, mat_vec_mul, mat_vec_mul_into, validate_finite_mat, weighted_l2_norm,
+};
 use so_optim::{FiniteDiffObjective, LbfgsConfig, OptimConfig, ScalarObjective, minimize_lbfgs};
 use so_special::logsumexp;
 
@@ -123,9 +126,13 @@ fn hamilton_kim_pass(
     trans: MatRef<'_, f64>,
 ) -> SoResult<HamiltonKimPass> {
     let n = y.len();
-    let m = w.ncols();
     let k = coefs.len();
     let ergodic = ergodic_distribution(trans);
+    let yhat_all: Vec<Vec<f64>> = coefs
+        .iter()
+        .map(|c| mat_vec_mul(w, c))
+        .collect::<SoResult<_>>()?;
+    let trans_t = trans.transpose();
 
     let mut pred = vec![vec![0.0_f64; k]; n + 1];
     pred[0].copy_from_slice(&ergodic);
@@ -143,11 +150,7 @@ fn hamilton_kim_pass(
                     "non-positive variance in Hamilton filter".to_owned(),
                 ));
             }
-            let mut yhat = 0.0_f64;
-            for c in 0..m {
-                yhat += w[(t, c)] * coefs[j][c];
-            }
-            let err = yt - yhat;
+            let err = yt - yhat_all[j][t];
             let log_emit = -HALF_LN_2PI - 0.5 * s2.ln() - 0.5 * err * err / s2;
             let prior = pred[t][j].max(1e-300);
             log_joint[j] = prior.ln() + log_emit;
@@ -165,13 +168,7 @@ fn hamilton_kim_pass(
             *f_slot = (lj - log_c).exp();
         }
 
-        for next_j in 0..k {
-            let mut p_next = 0.0_f64;
-            for i in 0..k {
-                p_next += filt[t][i] * trans[(i, next_j)];
-            }
-            pred[t + 1][next_j] = p_next;
-        }
+        mat_vec_mul_into(trans_t, &filt[t], &mut pred[t + 1])?;
     }
 
     // Kim (1994) backward smoother + exact two-slice joint expectations.
@@ -219,8 +216,15 @@ fn hamilton_loglik_only(
     variances: &[f64],
     trans: MatRef<'_, f64>,
 ) -> f64 {
-    let m = w.ncols();
     let k = coefs.len();
+    let Ok(yhat_all) = coefs
+        .iter()
+        .map(|c| mat_vec_mul(w, c))
+        .collect::<SoResult<Vec<_>>>()
+    else {
+        return f64::NEG_INFINITY;
+    };
+    let trans_t = trans.transpose();
     let mut pred = ergodic_distribution(trans);
     let mut filt = vec![0.0_f64; k];
     let mut next_pred = vec![0.0_f64; k];
@@ -233,11 +237,7 @@ fn hamilton_loglik_only(
             if !s2.is_finite() || s2 <= 1e-14 {
                 return f64::NEG_INFINITY;
             }
-            let mut yhat = 0.0_f64;
-            for c in 0..m {
-                yhat += w[(t, c)] * coefs[j][c];
-            }
-            let err = yt - yhat;
+            let err = yt - yhat_all[j][t];
             let log_emit = -HALF_LN_2PI - 0.5 * s2.ln() - 0.5 * err * err / s2;
             log_joint[j] = pred[j].max(1e-300).ln() + log_emit;
         }
@@ -249,12 +249,8 @@ fn hamilton_loglik_only(
         for (f_slot, &lj) in filt.iter_mut().zip(log_joint.iter()) {
             *f_slot = (lj - log_c).exp();
         }
-        for (next_j, slot) in next_pred.iter_mut().enumerate() {
-            let mut acc = 0.0_f64;
-            for (i, &fi) in filt.iter().enumerate() {
-                acc += fi * trans[(i, next_j)];
-            }
-            *slot = acc;
+        if mat_vec_mul_into(trans_t, &filt, &mut next_pred).is_err() {
+            return f64::NEG_INFINITY;
         }
         pred.copy_from_slice(&next_pred);
     }
@@ -316,7 +312,7 @@ impl MarkovSwitchingModel {
 
         let y_eff_raw: &[f64] = &y[ar_order..];
         let raw_sd = variance_slice(y_eff_raw, 1).sqrt();
-        let raw_max_abs = y_eff_raw.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        let raw_max_abs = inf_norm(y_eff_raw);
         let scale_y = if raw_sd.is_finite() && raw_sd > 0.0 {
             exact_pow2_scale(raw_sd)
         } else if raw_max_abs.is_finite() && raw_max_abs > 0.0 {
@@ -326,17 +322,14 @@ impl MarkovSwitchingModel {
         };
         let inv_scale_y = 1.0 / scale_y;
         let x_scales: Vec<f64> = if let Some(x) = x_opt {
+            let x_eff = x.subrows(ar_order, n_obs).map_err(so_linalg::map_error)?;
+            let inv_sqrt_n = 1.0 / (n_obs as f64).sqrt();
             (0..k_x)
                 .map(|j| {
-                    let mut ss = 0.0_f64;
-                    for r in ar_order..t_total {
-                        let v = x[(r, j)];
-                        ss += v * v;
-                    }
-                    let rms = (ss / (n_obs as f64)).sqrt();
-                    exact_pow2_scale(rms)
+                    let col = x_eff.col(j).map_err(so_linalg::map_error)?;
+                    Ok(exact_pow2_scale(frobenius_norm(col)? * inv_sqrt_n))
                 })
-                .collect()
+                .collect::<SoResult<Vec<f64>>>()?
         } else {
             Vec::new()
         };
@@ -424,39 +417,39 @@ impl MarkovSwitchingModel {
                 }
             }
 
-            // M-step 2: Update regime variances.
+            // M-step 2: Update regime variances via overflow-safe weighted L2 norms.
             if switching_variance {
                 for (j, var_slot) in variances.iter_mut().enumerate() {
-                    let mut num = 0.0_f64;
-                    let mut den = 0.0_f64;
-                    for (t, &yt) in y_eff.iter().enumerate() {
-                        let wt = pass.smoothed[(t, j)].max(0.0);
-                        let mut yhat = 0.0_f64;
-                        for c in 0..m {
-                            yhat += w[(t, c)] * coefs[j][c];
-                        }
-                        let e = yt - yhat;
-                        num += wt * e * e;
-                        den += wt;
-                    }
+                    let yhat = mat_vec_mul(w.as_ref(), &coefs[j])?;
+                    let resid: Vec<f64> = y_eff
+                        .iter()
+                        .zip(yhat.iter())
+                        .map(|(&yt, &yh)| yt - yh)
+                        .collect();
+                    let wt_j: Vec<f64> =
+                        (0..n_obs).map(|t| pass.smoothed[(t, j)].max(0.0)).collect();
+                    let den: f64 = wt_j.iter().sum();
                     if den > 1e-6 {
-                        *var_slot = (num / den).max(var_floor);
+                        let w_norm = weighted_l2_norm(&resid, &wt_j)?;
+                        *var_slot = (w_norm / den.sqrt()).powi(2).max(var_floor);
                     }
                 }
             } else {
-                let mut total_num = 0.0_f64;
+                let mut pooled_acc = L2NormAccumulator::new();
                 for (j, coef_j) in coefs.iter().enumerate() {
-                    for (t, &yt) in y_eff.iter().enumerate() {
-                        let wt = pass.smoothed[(t, j)].max(0.0);
-                        let mut yhat = 0.0_f64;
-                        for c in 0..m {
-                            yhat += w[(t, c)] * coef_j[c];
-                        }
-                        let e = yt - yhat;
-                        total_num += wt * e * e;
-                    }
+                    let yhat = mat_vec_mul(w.as_ref(), coef_j)?;
+                    let resid: Vec<f64> = y_eff
+                        .iter()
+                        .zip(yhat.iter())
+                        .map(|(&yt, &yh)| yt - yh)
+                        .collect();
+                    let wt_j: Vec<f64> =
+                        (0..n_obs).map(|t| pass.smoothed[(t, j)].max(0.0)).collect();
+                    pooled_acc.add(weighted_l2_norm(&resid, &wt_j)?);
                 }
-                let pooled = (total_num / (n_obs as f64)).max(var_floor);
+                let pooled = (pooled_acc.finish() / (n_obs as f64).sqrt())
+                    .powi(2)
+                    .max(var_floor);
                 variances.fill(pooled);
             }
 

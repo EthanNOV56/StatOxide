@@ -7,10 +7,19 @@
 //! Independence Criterion (HSIC), QR-residualized partial correlation, and SIMD-backed
 //! covariance/correlation matrices.
 
+use std::f64::consts::SQRT_2;
+
 use serde::{Deserialize, Serialize};
-use so_core::{Alternative, ConfInt, HypothesisTest, SoError, SoResult, validate_positive};
+use so_core::{
+    Alternative, ConfInt, HypothesisTest, SoError, SoResult, validate_finite_slice,
+    validate_positive,
+};
 use so_dist::{ContinuousDist, Normal, StudentT};
-use so_linalg::{Mat, MatRef, col_ref_from_slice, gram_xtx, validate_finite_mat};
+use so_linalg::{
+    Mat, MatRef, axpy, col_ref_from_slice, compensated_dot, dd_add_with_err, gram_xtx, l2_norm,
+    mat_scal_in_place, mat_vec_mul_into, pow2_exponent, scale_by_pow2_exp, sterbenz_anchor,
+    two_prod, two_sum, validate_finite_mat,
+};
 use so_special::{NeumaierSum, norm_ppf};
 
 use crate::descriptive::{
@@ -295,6 +304,383 @@ pub fn pearson_corr(x: &[f64], y: &[f64]) -> SoResult<f64> {
         });
     }
     pearson_r_core(x, y, true)
+}
+
+/// Sample covariance $\frac{1}{n - \mathrm{ddof}} \sum_{i=1}^n (x_i - \bar{x})(y_i - \bar{y})$
+/// computed with zero heap allocations using independent Sterbenz-anchored, power-of-two
+/// equilibrated scales (accurately handling cross-scales such as $x \sim 10^{-300}$,
+/// $y \sim 10^{+300}$ without intermediate overflow or underflow).
+///
+/// # Errors
+///
+/// Returns [`SoError::DimensionMismatch`] if `x.len() != y.len()`,
+/// [`SoError::InsufficientObservations`] if `x.len() <= ddof`,
+/// [`SoError::NonFiniteInput`] if any entry is non-finite, or
+/// [`SoError::NumericalInstability`] if the true covariance overflows `f64::MAX`.
+pub fn covariance(x: &[f64], y: &[f64], ddof: usize) -> SoResult<f64> {
+    validate_same_len_finite("covariance", "x", x, "y", y, ddof.saturating_add(1))?;
+    let Some((px, ax, mux, sx)) = equilibrated_center(x) else {
+        return Ok(0.0);
+    };
+    let Some((py, ay, muy, sy)) = equilibrated_center(y) else {
+        return Ok(0.0);
+    };
+
+    let n = x.len();
+    let nf = n as f64;
+    let mut sxy = NeumaierSum::new();
+    let mut sx1 = NeumaierSum::new();
+    let mut sy1 = NeumaierSum::new();
+    for (&xi, &yi) in x.iter().zip(y.iter()) {
+        let ux = ((xi * px - ax) - mux) / sx;
+        let uy = ((yi * py - ay) - muy) / sy;
+        sxy.add(ux * uy);
+        sx1.add(ux);
+        sy1.add(uy);
+    }
+    let c_tilde = (sxy.sum() - (sx1.sum() * sy1.sum()) / nf) / ((n - ddof) as f64);
+    let e_px = if px == 1.0 { 0 } else { -512 };
+    let e_py = if py == 1.0 { 0 } else { -512 };
+    let exp = (pow2_exponent(sx) - e_px) + (pow2_exponent(sy) - e_py);
+    let cov = scale_by_pow2_exp(c_tilde, exp);
+    if !cov.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "covariance overflows f64 range".to_owned(),
+        ));
+    }
+    Ok(cov)
+}
+
+/// Summary returned by zero-allocation 1D simple linear regression ([`ols_1d`] and [`wls_1d`]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Ols1dResult {
+    /// Estimated slope $\hat{\beta}_1$.
+    pub slope: f64,
+    /// Estimated intercept $\hat{\beta}_0$.
+    pub intercept: f64,
+    /// Coefficient of determination $R^2 \in [0, 1]$ (`1.0` when $y$ is constant).
+    pub r_squared: f64,
+    /// Residual standard error $\sqrt{\mathrm{RSS}_w / (n_{\mathrm{eff}} - 2)}$ (`f64::NAN` at $n_{\mathrm{eff}} == 2$).
+    pub residual_se: f64,
+    /// Number of active observations ($n$ for OLS; count with $w_i > 0$ for WLS).
+    pub n_obs: usize,
+}
+
+fn linear_1d_core(
+    x: &[f64],
+    y: &[f64],
+    weights: Option<&[f64]>,
+    context: &str,
+) -> SoResult<Ols1dResult> {
+    let n = x.len();
+    if y.len() != n {
+        return Err(SoError::DimensionMismatch {
+            context: format!("{context} y"),
+            expected: n,
+            actual: y.len(),
+        });
+    }
+    if let Some(w) = weights
+        && w.len() != n
+    {
+        return Err(SoError::DimensionMismatch {
+            context: format!("{context} weights"),
+            expected: n,
+            actual: w.len(),
+        });
+    }
+    validate_finite_slice("x", x)?;
+    validate_finite_slice("y", y)?;
+    if let Some(w) = weights {
+        validate_finite_slice("weights", w)?;
+    }
+
+    let (n_eff, w_max) = if let Some(w) = weights {
+        let mut cnt = 0usize;
+        let mut wmax = 0.0_f64;
+        for (idx, &wi) in w.iter().enumerate() {
+            if wi < 0.0 {
+                return Err(SoError::InvalidInput(format!(
+                    "{context}: weight at index {idx} must be non-negative, got {wi}"
+                )));
+            }
+            if wi > 0.0 {
+                cnt += 1;
+                wmax = wmax.max(wi);
+            }
+        }
+        (cnt, wmax)
+    } else {
+        (n, 1.0)
+    };
+
+    if n_eff < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: context.to_owned(),
+            required: 2,
+            actual: n_eff,
+        });
+    }
+
+    let e_w = if weights.is_some() {
+        pow2_exponent(w_max)
+    } else {
+        0
+    };
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_abs_x = 0.0_f64;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut max_abs_y = 0.0_f64;
+    let mut sum_w_acc = NeumaierSum::new();
+
+    for (i, (&xi, &yi)) in x.iter().zip(y.iter()).enumerate() {
+        let wi = weights.map_or(1.0, |w| w[i]);
+        if wi > 0.0 {
+            sum_w_acc.add(scale_by_pow2_exp(wi, -e_w));
+            min_x = min_x.min(xi);
+            max_x = max_x.max(xi);
+            max_abs_x = max_abs_x.max(xi.abs());
+            min_y = min_y.min(yi);
+            max_y = max_y.max(yi);
+            max_abs_y = max_abs_y.max(yi.abs());
+        }
+    }
+    if min_x == max_x {
+        return Err(SoError::SingularMatrix(format!(
+            "{context}: predictor x is constant across active observations"
+        )));
+    }
+    if min_y == max_y {
+        return Ok(Ols1dResult {
+            slope: 0.0,
+            intercept: min_y,
+            r_squared: 1.0,
+            residual_se: if n_eff == 2 { f64::NAN } else { 0.0 },
+            n_obs: n_eff,
+        });
+    }
+
+    let sum_w = sum_w_acc.sum();
+    let e_px = if max_abs_x > 1.0e300 { -512 } else { 0 };
+    let e_py = if max_abs_y > 1.0e300 { -512 } else { 0 };
+    let ax = sterbenz_anchor(
+        scale_by_pow2_exp(min_x, e_px),
+        scale_by_pow2_exp(max_x, e_px),
+    );
+    let ay = sterbenz_anchor(
+        scale_by_pow2_exp(min_y, e_py),
+        scale_by_pow2_exp(max_y, e_py),
+    );
+
+    let mut sx0 = NeumaierSum::new();
+    let mut sy0 = NeumaierSum::new();
+    for (i, (&xi, &yi)) in x.iter().zip(y.iter()).enumerate() {
+        let wi = weights.map_or(1.0, |w| w[i]);
+        if wi > 0.0 {
+            let wt = scale_by_pow2_exp(wi, -e_w);
+            sx0.add(wt * (scale_by_pow2_exp(xi, e_px) - ax));
+            sy0.add(wt * (scale_by_pow2_exp(yi, e_py) - ay));
+        }
+    }
+    let mux0 = sx0.sum() / sum_w;
+    let muy0 = sy0.sum() / sum_w;
+
+    let mut sx_corr = NeumaierSum::new();
+    let mut sy_corr = NeumaierSum::new();
+    for (i, (&xi, &yi)) in x.iter().zip(y.iter()).enumerate() {
+        let wi = weights.map_or(1.0, |w| w[i]);
+        if wi > 0.0 {
+            let wt = scale_by_pow2_exp(wi, -e_w);
+            sx_corr.add(wt * ((scale_by_pow2_exp(xi, e_px) - ax) - mux0));
+            sy_corr.add(wt * ((scale_by_pow2_exp(yi, e_py) - ay) - muy0));
+        }
+    }
+    let d_mux = sx_corr.sum() / sum_w;
+    let d_muy = sy_corr.sum() / sum_w;
+
+    let mut max_dx = 0.0_f64;
+    let mut max_dy = 0.0_f64;
+    for (i, (&xi, &yi)) in x.iter().zip(y.iter()).enumerate() {
+        let wi = weights.map_or(1.0, |w| w[i]);
+        if wi > 0.0 {
+            let dx = ((scale_by_pow2_exp(xi, e_px) - ax) - mux0) - d_mux;
+            let dy = ((scale_by_pow2_exp(yi, e_py) - ay) - muy0) - d_muy;
+            max_dx = max_dx.max(dx.abs());
+            max_dy = max_dy.max(dy.abs());
+        }
+    }
+    if max_dx == 0.0 || !max_dx.is_finite() {
+        return Err(SoError::SingularMatrix(format!(
+            "{context}: predictor x is constant across active observations"
+        )));
+    }
+    if max_dy == 0.0 {
+        return Ok(Ols1dResult {
+            slope: 0.0,
+            intercept: min_y,
+            r_squared: 1.0,
+            residual_se: if n_eff == 2 { f64::NAN } else { 0.0 },
+            n_obs: n_eff,
+        });
+    }
+
+    let e_x = pow2_exponent(max_dx);
+    let e_y = pow2_exponent(max_dy);
+
+    let mut s_xx_acc = NeumaierSum::new();
+    let mut s_yy_acc = NeumaierSum::new();
+    let mut s_xy_acc = NeumaierSum::new();
+    for (i, (&xi, &yi)) in x.iter().zip(y.iter()).enumerate() {
+        let wi = weights.map_or(1.0, |w| w[i]);
+        if wi > 0.0 {
+            let wt = scale_by_pow2_exp(wi, -e_w);
+            let ux = scale_by_pow2_exp(((scale_by_pow2_exp(xi, e_px) - ax) - mux0) - d_mux, -e_x);
+            let uy = scale_by_pow2_exp(((scale_by_pow2_exp(yi, e_py) - ay) - muy0) - d_muy, -e_y);
+            s_xx_acc.add(wt * ux * ux);
+            s_yy_acc.add(wt * uy * uy);
+            s_xy_acc.add(wt * ux * uy);
+        }
+    }
+    let s_xx = s_xx_acc.sum();
+    let s_yy = s_yy_acc.sum();
+    let s_xy = s_xy_acc.sum();
+    if s_xx <= 0.0 || !s_xx.is_finite() {
+        return Err(SoError::SingularMatrix(format!(
+            "{context}: predictor x has zero active variance"
+        )));
+    }
+
+    let beta1_tilde = s_xy / s_xx;
+
+    // Direct residual pass (never S_yy - beta1 * S_xy) to eliminate R^2 cancellation.
+    let mut rss_acc = NeumaierSum::new();
+    for (i, (&xi, &yi)) in x.iter().zip(y.iter()).enumerate() {
+        let wi = weights.map_or(1.0, |w| w[i]);
+        if wi > 0.0 {
+            let wt = scale_by_pow2_exp(wi, -e_w);
+            let ux = scale_by_pow2_exp(((scale_by_pow2_exp(xi, e_px) - ax) - mux0) - d_mux, -e_x);
+            let uy = scale_by_pow2_exp(((scale_by_pow2_exp(yi, e_py) - ay) - muy0) - d_muy, -e_y);
+            let r = uy - beta1_tilde * ux;
+            rss_acc.add(wt * r * r);
+        }
+    }
+    let rss_tilde = rss_acc.sum().max(0.0);
+
+    let r_squared = if s_yy <= 0.0 {
+        1.0
+    } else if rss_tilde <= 0.5 * s_yy {
+        (1.0 - rss_tilde / s_yy).clamp(0.0, 1.0)
+    } else {
+        ((s_xy / s_xx) * (s_xy / s_yy)).clamp(0.0, 1.0)
+    };
+
+    let slope = scale_by_pow2_exp(beta1_tilde, (e_y - e_py) - (e_x - e_px));
+    if !slope.is_finite() {
+        return Err(SoError::NumericalInstability(format!(
+            "{context}: slope overflows f64 range"
+        )));
+    }
+
+    // Two-limb (106-bit) compensated intercept y_bar - slope * x_bar.
+    let (xs_hi0, xs_lo1) = two_sum(ax, mux0);
+    let (xs_hi, xs_lo2) = two_sum(xs_hi0, d_mux);
+    let x_hi = scale_by_pow2_exp(xs_hi, -e_px);
+    let x_lo = scale_by_pow2_exp(xs_lo1 + xs_lo2, -e_px);
+
+    let (ys_hi0, ys_lo1) = two_sum(ay, muy0);
+    let (ys_hi, ys_lo2) = two_sum(ys_hi0, d_muy);
+    let y_hi = scale_by_pow2_exp(ys_hi, -e_py);
+    let y_lo = scale_by_pow2_exp(ys_lo1 + ys_lo2, -e_py);
+
+    // Scale by 2^-2 before two_prod so |slope * x_bar| up to 2 * f64::MAX never overflows
+    // prematurely when the true intercept y_bar - slope * x_bar is finite.
+    let q_exp = if x_hi.abs().max(y_hi.abs()) > 1.0e-300 {
+        -2
+    } else {
+        0
+    };
+    let x_hi_q = scale_by_pow2_exp(x_hi, q_exp);
+    let x_lo_q = scale_by_pow2_exp(x_lo, q_exp);
+    let y_hi_q = scale_by_pow2_exp(y_hi, q_exp);
+    let y_lo_q = scale_by_pow2_exp(y_lo, q_exp);
+
+    let (p_hi, p_lo1) = two_prod(slope, x_hi_q);
+    let p_lo = p_lo1 + slope * x_lo_q;
+    if !p_hi.is_finite() || !p_lo.is_finite() {
+        return Err(SoError::NumericalInstability(format!(
+            "{context}: intercept overflows f64 range"
+        )));
+    }
+    let ((int_hi, int_lo), _) = dd_add_with_err(y_hi_q, y_lo_q, -p_hi, -p_lo)?;
+    let intercept = scale_by_pow2_exp(int_hi + int_lo, -q_exp);
+    if !intercept.is_finite() {
+        return Err(SoError::NumericalInstability(format!(
+            "{context}: intercept overflows f64 range"
+        )));
+    }
+
+    let residual_se = if n_eff == 2 {
+        f64::NAN
+    } else {
+        let rms_tilde = (rss_tilde / ((n_eff - 2) as f64)).sqrt();
+        let half_ew = e_w.div_euclid(2);
+        let rms_adj = if e_w.rem_euclid(2) == 1 {
+            rms_tilde * SQRT_2
+        } else {
+            rms_tilde
+        };
+        let rse = scale_by_pow2_exp(rms_adj, (e_y - e_py) + half_ew);
+        if !rse.is_finite() {
+            return Err(SoError::NumericalInstability(format!(
+                "{context}: residual_se overflows f64 range"
+            )));
+        }
+        rse
+    };
+
+    Ok(Ols1dResult {
+        slope,
+        intercept,
+        r_squared,
+        residual_se,
+        n_obs: n_eff,
+    })
+}
+
+/// Zero-allocation scale- and shift-invariant simple 1D ordinary least squares
+/// $y_i = \beta_0 + \beta_1 x_i + \varepsilon_i$.
+///
+/// Uses power-of-two equilibration, direct residual pass for $R^2$ (preserving full accuracy
+/// both near $R^2 \approx 1$ and $R^2 \approx 0$), and two-limb double-double intercept
+/// recovery.
+///
+/// # Errors
+///
+/// Returns [`SoError::DimensionMismatch`] if `x.len() != y.len()`,
+/// [`SoError::InsufficientObservations`] if `x.len() < 2`, [`SoError::NonFiniteInput`] on
+/// non-finite entries, [`SoError::SingularMatrix`] if `x` is constant, or
+/// [`SoError::NumericalInstability`] if unscaled estimates overflow `f64::MAX`.
+pub fn ols_1d(x: &[f64], y: &[f64]) -> SoResult<Ols1dResult> {
+    linear_1d_core(x, y, None, "ols_1d")
+}
+
+/// Zero-allocation scale- and shift-invariant weighted 1D simple linear regression
+/// minimizing $\sum_{i=1}^n w_i (y_i - \beta_0 - \beta_1 x_i)^2$ with non-negative `weights`.
+///
+/// Zero-weight observations are excluded from the active count `n_obs`; `residual_se` equals
+/// $\sqrt{\mathrm{RSS}_w / (n_{\mathrm{eff}} - 2)}$ (matching `so_reg::WlsModel`).
+///
+/// # Errors
+///
+/// Returns [`SoError::DimensionMismatch`] on length mismatch, [`SoError::NonFiniteInput`] on
+/// non-finite entries, [`SoError::InvalidInput`] on negative weights,
+/// [`SoError::InsufficientObservations`] if fewer than two observations have `weights[i] > 0`,
+/// [`SoError::SingularMatrix`] if active `x` is constant, or
+/// [`SoError::NumericalInstability`] on overflow.
+pub fn wls_1d(x: &[f64], y: &[f64], weights: &[f64]) -> SoResult<Ols1dResult> {
+    linear_1d_core(x, y, Some(weights), "wls_1d")
 }
 
 /// Exact-mean Spearman rank correlation on validated equal-length 1-based average-tie
@@ -922,12 +1308,9 @@ pub fn hsic(x: &[f64], y: &[f64], sigma_x: Option<f64>, sigma_y: Option<f64>) ->
 
     let kc = doubly_centered_rbf(x, sx);
     let lc = doubly_centered_rbf(y, sy);
-    let mut sum = NeumaierSum::new();
-    for (&ki, &li) in kc.iter().zip(lc.iter()) {
-        sum.add(ki * li);
-    }
+    let inner = compensated_dot(&kc, &lc)?;
     let n = x.len() as f64;
-    Ok((sum.sum() / (n * n)).max(0.0))
+    Ok((inner / (n * n)).max(0.0))
 }
 
 /// Partial Pearson correlation between `x` and `y` controlling for `controls`,
@@ -975,7 +1358,8 @@ pub fn partial_correlation(
         }
     }
 
-    let (qr, _scales, design_eq) = crate::descriptive::factor_equilibrated_qr(design.as_ref())?;
+    let (qr, _scales, _, design_eq) =
+        so_linalg::factor_equilibrated_qr_mat(design.as_ref(), design.nrows())?;
     let rank = qr.rank();
     if n <= rank + 1 {
         return Err(SoError::InsufficientObservations {
@@ -988,19 +1372,14 @@ pub fn partial_correlation(
     let bx = qr.solve_ls(col_ref_from_slice(x))?;
     let by = qr.solve_ls(col_ref_from_slice(y))?;
 
-    let mut ex = vec![0.0_f64; n];
-    let mut ey = vec![0.0_f64; n];
-    for i in 0..n {
-        let mut pred_x = 0.0_f64;
-        let mut pred_y = 0.0_f64;
-        for j in 0..=k {
-            let d = design_eq[(i, j)];
-            pred_x += d * bx[j];
-            pred_y += d * by[j];
-        }
-        ex[i] = x[i] - pred_x;
-        ey[i] = y[i] - pred_y;
-    }
+    let mut pred_x = vec![0.0_f64; n];
+    let mut pred_y = vec![0.0_f64; n];
+    mat_vec_mul_into(design_eq.as_ref(), bx.as_slice(), &mut pred_x)?;
+    mat_vec_mul_into(design_eq.as_ref(), by.as_slice(), &mut pred_y)?;
+    let mut ex = x.to_vec();
+    let mut ey = y.to_vec();
+    axpy(-1.0, &pred_x, &mut ex)?;
+    axpy(-1.0, &pred_y, &mut ey)?;
 
     let r = pearson_r_raw(&ex, &ey)?;
     let df = (n - rank - 1) as f64;
@@ -1058,11 +1437,7 @@ pub fn cov_matrix(data: MatRef<'_, f64>, ddof: usize) -> SoResult<Mat<f64>> {
 
     let mut gram = gram_xtx(centered.as_ref())?;
     let inv_denom = 1.0 / ((n - ddof) as f64);
-    for j in 0..p {
-        for i in 0..p {
-            gram[(i, j)] *= inv_denom;
-        }
-    }
+    mat_scal_in_place(inv_denom, gram.as_mut())?;
     Ok(gram)
 }
 
@@ -1113,13 +1488,10 @@ pub fn corr_matrix(data: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
             sum_u.add(u);
         }
         let u_bar = sum_u.sum() / nf;
-        let mut norm_sq = NeumaierSum::new();
         for slot in &mut col_buf {
-            let w = *slot - u_bar;
-            *slot = w;
-            norm_sq.add(w * w);
+            *slot -= u_bar;
         }
-        let norm = norm_sq.sum().sqrt();
+        let norm = l2_norm(&col_buf);
         if norm <= 0.0 || !norm.is_finite() {
             return Err(SoError::InvalidInput(format!(
                 "corr_matrix: column {j} has zero variance"
@@ -1511,6 +1883,124 @@ mod tests {
         assert!(matches!(
             spearman_r(&[1.0, 2.0, 3.0, 4.0], &[0.1; 4], Alternative::TwoSided),
             Err(SoError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn covariance_ols_1d_and_wls_1d_extreme_scales_cancellation_and_negatives() {
+        // 1. covariance: matches cov_matrix and survives cross-scale (1e-300, 1e+300) + shift.
+        let x = [1.0, 2.0, 3.0, 4.0, 5.0];
+        let y = [2.5, 4.0, 5.25, 8.75, 9.5];
+        let c1 = covariance(&x, &y, 1).unwrap();
+        let data = mat_from_row_major(&[1.0, 2.5, 2.0, 4.0, 3.0, 5.25, 4.0, 8.75, 5.0, 9.5], 5, 2)
+            .unwrap();
+        let cm = cov_matrix(data.as_ref(), 1).unwrap();
+        assert!((c1 - cm[(0, 1)]).abs() < 1e-14);
+        assert_eq!(covariance(&[3.0; 5], &y, 1).unwrap(), 0.0);
+
+        // Cross-scale 1e-300 * 1e+300 => exact O(1) covariance
+        let x_tiny: Vec<f64> = x.iter().map(|&v| v * 1.0e-300).collect();
+        let y_huge: Vec<f64> = y.iter().map(|&v| v * 1.0e300).collect();
+        assert!(((covariance(&x_tiny, &y_huge, 1).unwrap() - c1) / c1).abs() < 1e-12);
+
+        // +1e12 shift invariance
+        let x_sh: Vec<f64> = x.iter().map(|&v| v + 1.0e12).collect();
+        let y_sh: Vec<f64> = y.iter().map(|&v| v + 1.0e12).collect();
+        assert!(((covariance(&x_sh, &y_sh, 1).unwrap() - c1) / c1).abs() < 1e-11);
+
+        // 2. ols_1d: exact line, near-1 R^2 (1 - R^2 ~ 1e-14), near-0 R^2 (~ 1e-20), n = 2 NaN rse.
+        let fit = ols_1d(&x, &y).unwrap();
+        assert_eq!(fit.n_obs, 5);
+        assert!((fit.slope - c1 / covariance(&x, &x, 1).unwrap()).abs() < 1e-14);
+        let x_bar = 3.0;
+        let y_bar = y.iter().sum::<f64>() / 5.0;
+        assert!((fit.intercept - (y_bar - fit.slope * x_bar)).abs() < 1e-14);
+        let r_ref = pearson_corr(&x, &y).unwrap();
+        assert!((fit.r_squared - r_ref * r_ref).abs() < 1e-14);
+        let rss_ref: f64 = x
+            .iter()
+            .zip(y.iter())
+            .map(|(&xi, &yi)| (yi - (fit.intercept + fit.slope * xi)).powi(2))
+            .sum();
+        assert!((fit.residual_se - (rss_ref / 3.0).sqrt()).abs() < 1e-14);
+
+        // 1 - R^2 = 1e-14 precision check
+        let x4 = [-2.0, -1.0, 1.0, 2.0];
+        let eps = 1.0e-7;
+        let y_near1 = [-2.0 + eps, -1.0 - 2.0 * eps, 1.0 + 2.0 * eps, 2.0 - eps];
+        let fit_near1 = ols_1d(&x4, &y_near1).unwrap();
+        let expected_1mr2 = (10.0 * eps * eps) / (10.0 + 10.0 * eps * eps);
+        assert!(
+            (fit_near1.r_squared - (1.0 - expected_1mr2)).abs() <= 2.0 * f64::EPSILON,
+            "1-R^2={:e} vs {:e}",
+            1.0 - fit_near1.r_squared,
+            expected_1mr2
+        );
+
+        // R^2 ~ 1e-20 (nearly orthogonal) precision check
+        let eps_small = 1.0e-10;
+        let y_near0 = [
+            1.0 - 2.0 * eps_small,
+            -2.0 - eps_small,
+            2.0 + eps_small,
+            -1.0 + 2.0 * eps_small,
+        ];
+        let fit_near0 = ols_1d(&x4, &y_near0).unwrap();
+        assert!(fit_near0.r_squared > 0.0 && fit_near0.r_squared < 1e-18);
+
+        // +1e12 shift cancellation-free intercept
+        let x_off: Vec<f64> = x4.iter().map(|&v| v + 1.0e12).collect();
+        let y_off: Vec<f64> = x4.iter().map(|&v| 2.0 + 3.0 * v + 3.0e12).collect();
+        let fit_off = ols_1d(&x_off, &y_off).unwrap();
+        assert!((fit_off.slope - 3.0).abs() < 1e-12);
+        assert!((fit_off.intercept - 2.0).abs() < 1e-10);
+
+        // n == 2 gives NaN residual_se
+        let fit2 = ols_1d(&[1.0, 3.0], &[2.0, 6.0]).unwrap();
+        assert!((fit2.slope - 2.0).abs() < 1e-15);
+        assert!(fit2.intercept.abs() < 1e-15);
+        assert!(fit2.residual_se.is_nan());
+
+        // 3. wls_1d: zero weights excluded, matches replicated OLS, odd pow2 weight scaling.
+        let w = [2.0, 0.0, 4.0, 2.0, 8.0];
+        let wfit = wls_1d(&x, &y, &w).unwrap();
+        assert_eq!(wfit.n_obs, 4);
+        // Scale weights by 2^3 (odd exponent): slope, intercept, r_squared invariant; rse scales by 2^(3/2).
+        let w_scaled: Vec<f64> = w.iter().map(|&wi| wi * 8.0).collect();
+        let wfit_sc = wls_1d(&x, &y, &w_scaled).unwrap();
+        assert!((wfit.slope - wfit_sc.slope).abs() < 1e-14);
+        assert!((wfit.intercept - wfit_sc.intercept).abs() < 1e-14);
+        assert!((wfit.r_squared - wfit_sc.r_squared).abs() < 1e-14);
+        assert!((wfit_sc.residual_se - wfit.residual_se * 8.0_f64.sqrt()).abs() < 1e-13);
+
+        // Phase C Finding #5 regression: finite intercept near f64::MAX when |slope * x_bar| > f64::MAX.
+        let fit_huge_int =
+            ols_1d(&[0.6e308, 1.0e308, 1.4e308], &[-0.2e308, 0.6e308, 1.4e308]).unwrap();
+        assert!((fit_huge_int.slope - 2.0).abs() < 1e-13);
+        assert!(
+            ((fit_huge_int.intercept - (-1.4e308)) / 1.4e308).abs() < 1e-13,
+            "intercept={:e}",
+            fit_huge_int.intercept
+        );
+        assert!((fit_huge_int.r_squared - 1.0).abs() <= 1e-14);
+        assert!(fit_huge_int.residual_se <= 1e295);
+
+        // 4. Negative tests: constant x -> SingularMatrix, negative weight -> InvalidInput, NaN -> NonFiniteInput.
+        assert!(matches!(
+            ols_1d(&[2.0; 4], &[1.0, 2.0, 3.0, 4.0]),
+            Err(SoError::SingularMatrix(_))
+        ));
+        assert!(matches!(
+            wls_1d(&x, &y, &[1.0, -1.0, 1.0, 1.0, 1.0]),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            wls_1d(&x, &y, &[1.0, 0.0, 0.0, 0.0, 0.0]),
+            Err(SoError::InsufficientObservations { .. })
+        ));
+        assert!(matches!(
+            ols_1d(&[1.0, f64::NAN], &[1.0, 2.0]),
+            Err(SoError::NonFiniteInput { .. })
         ));
     }
 }

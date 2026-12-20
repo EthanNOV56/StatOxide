@@ -8,10 +8,12 @@ use so_core::{
 };
 use so_dist::{ChiSquared, ContinuousDist};
 use so_linalg::{
-    CholeskySolver, ColPivQrSolver, Mat, MatRef, SymEigSolver, col_ref_from_slice,
-    mat_from_row_major, mat_to_row_major, mat_vec_mul, validate_finite_mat,
+    CholeskyJitterPolicy, CholeskySolver, EquilibratedCholesky, Mat, MatRef, SymEigSolver,
+    accurate_mean_and_residuals, col_ref_from_slice, col_to_vec, factor_equilibrated_qr_mat,
+    inf_norm, invert_symmetric_spd, l2_norm, mat_from_row_major, mat_max_abs, mat_to_row_major,
+    mat_vec_mul, neumaier_sum, validate_finite_mat, weighted_l2_norm,
 };
-use so_special::{NeumaierSum, log_norm_sf, norm_ppf, norm_sf};
+use so_special::{log_norm_sf, norm_ppf, norm_sf};
 
 /// Exact value of $\frac{1}{2} \ln(2\pi)$.
 pub(crate) const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;
@@ -227,99 +229,86 @@ pub(crate) fn build_wald_inference(
     Ok((z_values, p_values, conf_int))
 }
 
-/// Symmetrize a square matrix in place by averaging off-diagonal pairs.
-pub(crate) fn symmetrize(m: &mut Mat<f64>) {
-    let p = m.nrows();
-    for j in 0..p {
-        for i in (j + 1)..p {
-            let avg = 0.5 * (m[(i, j)] + m[(j, i)]);
-            m[(i, j)] = avg;
-            m[(j, i)] = avg;
+pub(crate) use so_linalg::symmetrize;
+
+/// Evaluate $v^\top M v$, mapping bounded nonzero subnormal underflow (`< 2^-1075`) to `0.0`.
+pub(crate) fn quad_form(v: &[f64], m: MatRef<'_, f64>) -> SoResult<f64> {
+    match so_linalg::quad_form(v, m) {
+        Ok(q) => Ok(q),
+        Err(SoError::NumericalInstability(_)) if inf_norm(v) <= 1e80 && mat_max_abs(m)? <= 1e80 => {
+            Ok(0.0)
         }
+        Err(e) => Err(e),
     }
 }
 
-/// Symmetric quadratic form $v^\top M v$.
-pub(crate) fn quad_form(v: &[f64], m: MatRef<'_, f64>) -> f64 {
-    let p = v.len();
-    let mut acc = 0.0_f64;
-    for i in 0..p {
-        let vi = v[i];
-        if vi == 0.0 {
-            continue;
+/// Compute $X^\top X$ via [`so_linalg::gram_xtx`], falling back on bounded subnormal
+/// underflow (`< 2^-1075`) to exact squared Euclidean diagonal norms and bounded off-diagonal
+/// inner products mapped to `0.0`.
+pub(crate) fn safe_gram_xtx(x: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+    match so_linalg::gram_xtx(x) {
+        Ok(g) => Ok(g),
+        Err(SoError::NumericalInstability(_)) if mat_max_abs(x)? <= 1e100 => {
+            let n = x.nrows();
+            let p = x.ncols();
+            let mut g = Mat::<f64>::zeros(p, p);
+            let mut col_i = vec![0.0_f64; n];
+            let mut col_j = vec![0.0_f64; n];
+            for j in 0..p {
+                for (r, slot) in col_j.iter_mut().enumerate() {
+                    *slot = x[(r, j)];
+                }
+                let nrm = l2_norm(&col_j);
+                g[(j, j)] = nrm * nrm;
+                for i in 0..j {
+                    for (r, slot) in col_i.iter_mut().enumerate() {
+                        *slot = x[(r, i)];
+                    }
+                    let d = match so_linalg::dot(&col_i, &col_j) {
+                        Ok(v) => v,
+                        Err(SoError::NumericalInstability(_)) => 0.0,
+                        Err(e) => return Err(e),
+                    };
+                    g[(i, j)] = d;
+                    g[(j, i)] = d;
+                }
+            }
+            Ok(g)
         }
-        let mut row_dot = 0.0_f64;
-        for (j, &vj) in v.iter().enumerate() {
-            row_dot += m[(i, j)] * vj;
-        }
-        acc += vi * row_dot;
+        Err(e) => Err(e),
     }
-    acc
 }
 
 /// Invert a symmetric positive-semidefinite information matrix, returning `(inverse, effective_rank)`.
 ///
 /// Uses exact Cholesky inversion when strictly positive definite, falling back to symmetric
 /// eigendecomposition Moore–Penrose pseudoinverse on positive eigenvalues exceeding
-/// `1e-12 * max_eig`.
+/// `p * 1e-12 * max_eig`.
 pub(crate) fn invert_info_matrix(info: MatRef<'_, f64>) -> SoResult<(Mat<f64>, usize)> {
     let p = info.nrows();
     if p == 0 {
         return Ok((Mat::<f64>::zeros(0, 0), 0));
     }
-    let sym = Mat::from_fn(p, p, |i, j| 0.5 * (info[(i, j)] + info[(j, i)]));
+    let sym = Mat::from_fn(p, p, |i, j| info[(i, j)].midpoint(info[(j, i)]));
     if let Ok(chol) = CholeskySolver::factor(sym.as_ref()) {
         let mut inv = chol.inverse()?;
-        symmetrize(&mut inv);
+        symmetrize(&mut inv)?;
         if so_linalg::validate_finite_mat("inverse", inv.as_ref()).is_ok() {
             return Ok((inv, p));
         }
     }
 
     let eig = SymEigSolver::factor(sym.as_ref())?;
-    let evals = eig.eigenvalues();
-    let evecs = eig.eigenvectors();
-    let max_ev = evals.iter().copied().fold(0.0_f64, f64::max);
-    if max_ev <= 0.0 || !max_ev.is_finite() {
+    let (inv, rank) = eig.psd_pinv_with_rank((p as f64) * 1e-12)?;
+    if rank == 0 {
         return Err(SoError::SingularMatrix(
-            "information matrix has no positive eigenvalues".to_owned(),
+            "information matrix has no positive eigenvalues".into(),
         ));
     }
-    let tol = (p as f64) * 1e-12 * max_ev;
-    let mut rank = 0usize;
-    let mut inv = Mat::<f64>::zeros(p, p);
-    for (k, &ev) in evals.iter().enumerate() {
-        if ev > tol {
-            rank += 1;
-            let inv_ev = 1.0 / ev;
-            for j in 0..p {
-                let u_jk = evecs[(j, k)] * inv_ev;
-                for i in 0..p {
-                    inv[(i, j)] += evecs[(i, k)] * u_jk;
-                }
-            }
-        }
-    }
-    symmetrize(&mut inv);
     Ok((inv, rank))
 }
 
-/// Exact power-of-two scale factor `2^floor(log2(v))` for finite positive `v`.
-#[inline]
-pub(crate) fn exact_pow2_scale(v: f64) -> f64 {
-    if !v.is_finite() || v <= 0.0 {
-        return 1.0;
-    }
-    let bits = v.to_bits();
-    let exp_bits = (bits >> 52) & 0x7ff;
-    if exp_bits == 0 {
-        let scaled = v * f64::from_bits((1023_u64 + 64) << 52);
-        let e = (((scaled.to_bits() >> 52) & 0x7ff) as i32) - 1023 - 64;
-        2.0_f64.powi(e)
-    } else {
-        f64::from_bits(exp_bits << 52)
-    }
-}
+pub(crate) use so_linalg::exact_pow2_scale;
 
 /// Verify that design matrix `x` (optionally augmented with a leading constant intercept column)
 /// has full numerical column rank via power-of-two column-equilibrated pivoted QR.
@@ -339,34 +328,32 @@ pub(crate) fn check_design_full_rank(
             "{context}: design matrix has fewer rows ({n}) than columns ({total_cols})"
         )));
     }
-    let mut x_eq = Mat::<f64>::zeros(n, total_cols);
+    let mut x_aug = Mat::<f64>::zeros(n, total_cols);
     let offset = usize::from(include_intercept);
     if include_intercept {
         for i in 0..n {
-            x_eq[(i, 0)] = 1.0;
+            x_aug[(i, 0)] = 1.0;
         }
     }
-    let nf = n as f64;
+    let mut col_buf = vec![0.0_f64; n];
     for j in 0..p {
-        let mean_j = if include_intercept {
-            let mut acc = NeumaierSum::new();
-            for i in 0..n {
-                acc.add(x[(i, j)]);
-            }
-            acc.sum() / nf
-        } else {
-            0.0
-        };
-        let mut max_abs = 0.0_f64;
-        for i in 0..n {
-            let v = if include_intercept {
-                x[(i, j)] - mean_j
-            } else {
-                x[(i, j)]
-            };
-            max_abs = max_abs.max(v.abs());
+        for (i, slot) in col_buf.iter_mut().enumerate() {
+            *slot = x[(i, j)];
         }
-        if !max_abs.is_finite() || max_abs == 0.0 {
+        if include_intercept {
+            let parts = accurate_mean_and_residuals(&col_buf)?;
+            for (i, &r) in parts.residuals.iter().enumerate() {
+                x_aug[(i, offset + j)] = r;
+            }
+        } else {
+            for (i, &v) in col_buf.iter().enumerate() {
+                x_aug[(i, offset + j)] = v;
+            }
+        }
+    }
+    let (qr, _, is_zero, _) = factor_equilibrated_qr_mat(x_aug.as_ref(), n)?;
+    for j in 0..p {
+        if is_zero[offset + j] {
             let detail = if include_intercept {
                 format!("{context}: design column {j} is constant (collinear with intercept)")
             } else {
@@ -374,17 +361,7 @@ pub(crate) fn check_design_full_rank(
             };
             return Err(SoError::SingularMatrix(detail));
         }
-        let s = exact_pow2_scale(max_abs);
-        for i in 0..n {
-            let v = if include_intercept {
-                x[(i, j)] - mean_j
-            } else {
-                x[(i, j)]
-            };
-            x_eq[(i, offset + j)] = v / s;
-        }
     }
-    let qr = ColPivQrSolver::factor(x_eq.as_ref(), None)?;
     if qr.rank() < total_cols {
         return Err(SoError::SingularMatrix(format!(
             "{context}: design matrix is rank-deficient (rank {} < {total_cols})",
@@ -399,49 +376,47 @@ pub(crate) fn check_design_full_rank(
 pub(crate) fn equilibrate_design(
     x: MatRef<'_, f64>,
     center: bool,
-) -> (Mat<f64>, Vec<f64>, Vec<f64>) {
+) -> SoResult<(Mat<f64>, Vec<f64>, Vec<f64>)> {
     let n = x.nrows();
     let p = x.ncols();
     let nf = (n.max(1)) as f64;
     let mut centers = vec![0.0_f64; p];
     let mut scales = vec![1.0_f64; p];
     let mut x_eq = Mat::<f64>::zeros(n, p);
+    if n == 0 || p == 0 {
+        return Ok((x_eq, centers, scales));
+    }
+    let mut col_buf = vec![0.0_f64; n];
     for j in 0..p {
-        let cj = if center && n > 0 {
-            let mut acc = NeumaierSum::new();
-            for i in 0..n {
-                acc.add(x[(i, j)]);
-            }
-            acc.sum() / nf
+        for (i, slot) in col_buf.iter_mut().enumerate() {
+            *slot = x[(i, j)];
+        }
+        let (cj, vals) = if center {
+            let parts = accurate_mean_and_residuals(&col_buf)?;
+            (parts.mean, parts.residuals)
         } else {
-            0.0
+            (0.0, col_buf.clone())
         };
         centers[j] = cj;
-        let mut ss = 0.0_f64;
-        let mut max_abs = 0.0_f64;
-        for i in 0..n {
-            let d = x[(i, j)] - cj;
-            ss += d * d;
-            max_abs = max_abs.max(d.abs());
-        }
-        let rms = (ss / nf).sqrt();
+        let norm = l2_norm(&vals);
+        let rms = norm / nf.sqrt();
+        let max_abs = inf_norm(&vals);
         let ref_scale = if rms.is_finite() && rms > 0.0 {
             rms
         } else {
             max_abs
         };
         let sj = if ref_scale.is_finite() && ref_scale > 0.0 {
-            exact_pow2_scale(ref_scale)
+            exact_pow2_scale(ref_scale).max(f64::MIN_POSITIVE)
         } else {
             1.0
         };
         scales[j] = sj;
-        let inv_sj = 1.0 / sj;
-        for i in 0..n {
-            x_eq[(i, j)] = (x[(i, j)] - cj) * inv_sj;
+        for (i, &d) in vals.iter().enumerate() {
+            x_eq[(i, j)] = d / sj;
         }
     }
-    (x_eq, centers, scales)
+    Ok((x_eq, centers, scales))
 }
 
 /// Compute exact power-of-two column RMS scales for a row-major centered design matrix.
@@ -450,88 +425,54 @@ pub(crate) fn compute_centered_col_scales(
     n: usize,
     p: usize,
     weights: Option<&[f64]>,
-) -> Vec<f64> {
+) -> SoResult<Vec<f64>> {
     let mut scales = vec![1.0_f64; p];
     if n == 0 || p == 0 {
-        return scales;
+        return Ok(scales);
     }
-    let w_tot = weights.map_or(n as f64, |w| w.iter().sum::<f64>().max(1e-300));
-    for (j, slot) in scales.iter_mut().enumerate() {
-        let mut ss = 0.0_f64;
-        let mut max_abs = 0.0_f64;
-        for i in 0..n {
-            let v = x_centered_rm[i * p + j];
-            let wi = weights.map_or(1.0, |w| w[i]);
-            ss += wi * v * v;
-            max_abs = max_abs.max(v.abs());
+    let w_norm_opt = if let Some(w) = weights {
+        let w_max = inf_norm(w);
+        if w_max.is_finite() && w_max > 0.0 {
+            let w_scale = exact_pow2_scale(w_max);
+            let w_norm: Vec<f64> = w.iter().map(|&wi| wi / w_scale).collect();
+            let w_tot = neumaier_sum(&w_norm)?.max(f64::MIN_POSITIVE);
+            Some((w_norm, w_tot.sqrt()))
+        } else {
+            None
         }
-        let rms = (ss / w_tot).sqrt();
+    } else {
+        None
+    };
+    let n_sqrt = (n as f64).sqrt();
+    let mut col_buf = vec![0.0_f64; n];
+    for (j, slot) in scales.iter_mut().enumerate() {
+        for (i, dst) in col_buf.iter_mut().enumerate() {
+            *dst = x_centered_rm[i * p + j];
+        }
+        let max_abs = inf_norm(&col_buf);
+        if !max_abs.is_finite() || max_abs == 0.0 {
+            continue;
+        }
+        let sx = exact_pow2_scale(max_abs);
+        for v in &mut col_buf {
+            *v /= sx;
+        }
+        let norm = match &w_norm_opt {
+            Some((w_norm, _)) => weighted_l2_norm(&col_buf, w_norm)?,
+            None => l2_norm(&col_buf),
+        };
+        let denom = w_norm_opt.as_ref().map_or(n_sqrt, |(_, s)| *s);
+        let rms = (norm / denom) * sx;
         let ref_scale = if rms.is_finite() && rms > 0.0 {
             rms
         } else {
             max_abs
         };
         if ref_scale.is_finite() && ref_scale > 0.0 {
-            *slot = exact_pow2_scale(ref_scale);
+            *slot = exact_pow2_scale(ref_scale).max(f64::MIN_POSITIVE);
         }
     }
-    scales
-}
-
-/// Strictly invert a symmetric positive-definite observed Fisher information matrix via
-/// diagonal equilibration, spectral condition verification, and exact Cholesky inversion.
-///
-/// Rejects rank-deficient, indefinite, or non-finite Fisher matrices loudly with
-/// [`SoError::SingularMatrix`] (zero Moore–Penrose pseudoinverse fallback).
-pub(crate) fn invert_spd_fisher(info: MatRef<'_, f64>, context: &str) -> SoResult<Mat<f64>> {
-    let p = info.nrows();
-    if p == 0 {
-        return Ok(Mat::<f64>::zeros(0, 0));
-    }
-    let sym = Mat::from_fn(p, p, |i, j| 0.5 * (info[(i, j)] + info[(j, i)]));
-    let mut diag_sqrt = Vec::with_capacity(p);
-    for j in 0..p {
-        let djj = sym[(j, j)];
-        if !djj.is_finite() || djj <= 0.0 {
-            return Err(SoError::SingularMatrix(format!(
-                "{context}: observed Fisher information is not positive definite (diagonal[{j}] = {djj:.3e})"
-            )));
-        }
-        diag_sqrt.push(djj.sqrt());
-    }
-    let mut corr = Mat::from_fn(p, p, |i, j| {
-        if i == j {
-            1.0
-        } else {
-            (sym[(i, j)] / diag_sqrt[i]) / diag_sqrt[j]
-        }
-    });
-    symmetrize(&mut corr);
-
-    let eig = SymEigSolver::factor(corr.as_ref())?;
-    let evals = eig.eigenvalues();
-    let lmin = evals.iter().copied().fold(f64::INFINITY, f64::min);
-    let lmax = evals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if !lmin.is_finite() || !lmax.is_finite() || lmax <= 0.0 || lmin <= (p as f64) * 1e-12 * lmax {
-        return Err(SoError::SingularMatrix(format!(
-            "{context}: observed Fisher information is rank-deficient or non-positive-definite (min_eig = {lmin:.3e}, max_eig = {lmax:.3e})"
-        )));
-    }
-
-    let chol = CholeskySolver::factor(corr.as_ref()).map_err(|_| {
-        SoError::SingularMatrix(format!(
-            "{context}: observed Fisher information failed SPD Cholesky factorization"
-        ))
-    })?;
-    let c_inv = chol.inverse()?;
-    let mut inv = Mat::from_fn(p, p, |i, j| (c_inv[(i, j)] / diag_sqrt[i]) / diag_sqrt[j]);
-    symmetrize(&mut inv);
-    if so_linalg::validate_finite_mat("inverse", inv.as_ref()).is_err() {
-        return Err(SoError::SingularMatrix(format!(
-            "{context}: inverted Fisher information contains non-finite entries"
-        )));
-    }
-    Ok(inv)
+    Ok(scales)
 }
 
 /// Validated null-equilibrated Cholesky factorization of a Cox partial-likelihood observed
@@ -543,28 +484,21 @@ pub(crate) struct CoxFisherFactor {
 }
 
 impl CoxFisherFactor {
-    /// Solve $\hat{I}(\hat{\beta})\, c = u$ in equilibrated coordinates via exact Cholesky
-    /// triangular solves (never forming a pseudoinverse).
-    pub(crate) fn solve(&self, u: &[f64]) -> SoResult<Vec<f64>> {
+    /// Batched solve $\hat{I}(\hat{\beta})\, C = U$ for a $p \times m$ matrix `u_mat`
+    /// in equilibrated coordinates via exact Cholesky triangular solves.
+    pub(crate) fn solve_mat(&self, u_mat: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
         let p = self.d0.len();
-        if p == 0 {
-            return Ok(Vec::new());
+        let m = u_mat.ncols();
+        if p == 0 || m == 0 {
+            return Ok(Mat::<f64>::zeros(p, m));
         }
-        let rhs: Vec<f64> = u
-            .iter()
-            .zip(self.d0.iter())
-            .map(|(&ui, &d)| ui / d)
-            .collect();
-        let sol_c1 = self.chol_c1.solve(col_ref_from_slice(&rhs))?;
-        let mut out = Vec::with_capacity(p);
-        for (i, &si) in sol_c1.iter().enumerate() {
-            let v = si / self.d0[i];
-            if !v.is_finite() {
-                return Err(SoError::NumericalInstability(
-                    "Cox Fisher Cholesky solve produced non-finite contribution".to_owned(),
-                ));
-            }
-            out.push(v);
+        let rhs = Mat::from_fn(p, m, |i, k| u_mat[(i, k)] / self.d0[i]);
+        let sol_c1 = self.chol_c1.solve_mat(rhs.as_ref())?;
+        let out = Mat::from_fn(p, m, |i, k| sol_c1[(i, k)] / self.d0[i]);
+        if validate_finite_mat("Cox Fisher Cholesky solve", out.as_ref()).is_err() {
+            return Err(SoError::NumericalInstability(
+                "Cox Fisher Cholesky solve produced non-finite contribution".to_owned(),
+            ));
         }
         Ok(out)
     }
@@ -577,7 +511,7 @@ impl CoxFisherFactor {
         }
         let c1_inv = self.chol_c1.inverse()?;
         let mut inv = Mat::from_fn(p, p, |i, j| (c1_inv[(i, j)] / self.d0[i]) / self.d0[j]);
-        symmetrize(&mut inv);
+        symmetrize(&mut inv)?;
         if so_linalg::validate_finite_mat("inverse", inv.as_ref()).is_err() {
             return Err(SoError::NumericalInstability(format!(
                 "{context}: inverted observed Fisher information contains non-finite entries"
@@ -607,7 +541,7 @@ pub(crate) fn validate_and_factor_cox_fisher(
             "{context}: empty Fisher information matrix"
         )));
     }
-    let sym0 = Mat::from_fn(p, p, |i, j| 0.5 * (info_null[(i, j)] + info_null[(j, i)]));
+    let sym0 = Mat::from_fn(p, p, |i, j| info_null[(i, j)].midpoint(info_null[(j, i)]));
     let mut d0 = Vec::with_capacity(p);
     for j in 0..p {
         let i0jj = sym0[(j, j)];
@@ -625,7 +559,7 @@ pub(crate) fn validate_and_factor_cox_fisher(
             (sym0[(i, j)] / d0[i]) / d0[j]
         }
     });
-    symmetrize(&mut c0);
+    symmetrize(&mut c0)?;
 
     let eig0 = SymEigSolver::factor(c0.as_ref())?;
     let ev0 = eig0.eigenvalues();
@@ -642,7 +576,7 @@ pub(crate) fn validate_and_factor_cox_fisher(
         )));
     }
 
-    let sym1 = Mat::from_fn(p, p, |i, j| 0.5 * (info_final[(i, j)] + info_final[(j, i)]));
+    let sym1 = Mat::from_fn(p, p, |i, j| info_final[(i, j)].midpoint(info_final[(j, i)]));
     for j in 0..p {
         let ratio = sym1[(j, j)] / sym0[(j, j)];
         if !ratio.is_finite() || ratio <= 1e-8 {
@@ -652,7 +586,7 @@ pub(crate) fn validate_and_factor_cox_fisher(
         }
     }
     let mut c1 = Mat::from_fn(p, p, |i, j| (sym1[(i, j)] / d0[i]) / d0[j]);
-    symmetrize(&mut c1);
+    symmetrize(&mut c1)?;
 
     let eig1 = SymEigSolver::factor(c1.as_ref())?;
     let ev1 = eig1.eigenvalues();
@@ -715,7 +649,10 @@ pub(crate) fn invert_penalized_cox_fisher(
         return validate_and_invert_cox_fisher(info_null, info_final, context).map(|(v, _)| v);
     }
     if l1_ratio < 1.0 {
-        return invert_spd_fisher(info_final, context);
+        if info_final.nrows() == 0 {
+            return Ok(Mat::<f64>::zeros(0, 0));
+        }
+        return invert_symmetric_spd(info_final, context);
     }
     let p = beta.len();
     let active: Vec<usize> = beta
@@ -728,82 +665,65 @@ pub(crate) fn invert_penalized_cox_fisher(
     }
     let k = active.len();
     let sub_info = Mat::from_fn(k, k, |a, b| info_final[(active[a], active[b])]);
-    let sub_inv = invert_spd_fisher(sub_info.as_ref(), context)?;
+    let sub_inv = invert_symmetric_spd(sub_info.as_ref(), context)?;
     let mut full = Mat::<f64>::zeros(p, p);
     for a in 0..k {
         for b in 0..k {
             full[(active[a], active[b])] = sub_inv[(a, b)];
         }
     }
-    symmetrize(&mut full);
+    symmetrize(&mut full)?;
     Ok(full)
 }
 
 /// Solve $(I + \delta I_p) \Delta = g$ for Newton–Raphson ascent on a concave log-likelihood.
 ///
-/// Uses Cholesky directly when $I$ is strictly SPD, otherwise applies escalating Levenberg–Marquardt
-/// diagonal damping so the returned step is always a strict ascent direction ($g^\top \Delta > 0$).
+/// Uses diagonally equilibrated Cholesky with adaptive relative damping when positive curvature
+/// exists, falling back to spectral ascent when `info` has non-positive diagonals or damping fails.
 pub(crate) fn solve_damped_spd(info: MatRef<'_, f64>, rhs: &[f64]) -> SoResult<Vec<f64>> {
     let p = info.nrows();
     if p == 0 {
         return Ok(Vec::new());
     }
-    let sym = Mat::from_fn(p, p, |i, j| 0.5 * (info[(i, j)] + info[(j, i)]));
-    let max_diag = (0..p).map(|i| sym[(i, i)].abs()).fold(0.0_f64, f64::max);
-    if !max_diag.is_finite() || max_diag == 0.0 {
+    let sym = Mat::from_fn(p, p, |i, j| info[(i, j)].midpoint(info[(j, i)]));
+    let mut max_abs = 0.0_f64;
+    let mut max_pos_diag = 0.0_f64;
+    for i in 0..p {
+        let d = sym[(i, i)];
+        if !d.is_finite() {
+            return Ok(vec![0.0; p]);
+        }
+        max_abs = max_abs.max(d.abs());
+        if d > 0.0 {
+            max_pos_diag = max_pos_diag.max(d);
+        }
+    }
+    if max_abs == 0.0 || max_pos_diag == 0.0 {
         return Ok(vec![0.0; p]);
     }
-    let fallback_s = exact_pow2_scale(max_diag.sqrt());
-    let scales: Vec<f64> = (0..p)
-        .map(|i| {
-            let d = sym[(i, i)].abs();
-            if d.is_finite() && d > 0.0 {
-                exact_pow2_scale(d.sqrt())
-            } else {
-                fallback_s
-            }
-        })
-        .collect();
-    let eq = Mat::from_fn(p, p, |i, j| (sym[(i, j)] / scales[i]) / scales[j]);
-    let rhs_eq: Vec<f64> = (0..p).map(|i| rhs[i] / scales[i]).collect();
-    let rhs_col = col_ref_from_slice(&rhs_eq);
-
-    if let Ok(chol) = CholeskySolver::factor(eq.as_ref()) {
-        let sol = chol.solve(rhs_col)?;
-        let out: Vec<f64> = sol
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| v / scales[i])
-            .collect();
-        if out.iter().all(|v| v.is_finite()) {
-            return Ok(out);
-        }
-    }
-
-    let eq_max = (0..p).map(|i| eq[(i, i)].abs()).fold(0.0_f64, f64::max);
-    let mut damp = 1e-8 * eq_max.max(f64::MIN_POSITIVE);
-    let mut damped = eq;
-    for _ in 0..16 {
-        for i in 0..p {
-            damped[(i, i)] += damp;
-        }
-        if let Ok(chol) = CholeskySolver::factor(damped.as_ref()) {
-            let sol = chol.solve(rhs_col)?;
-            let out: Vec<f64> = sol
-                .iter()
-                .enumerate()
-                .map(|(i, &v)| v / scales[i])
-                .collect();
-            if out.iter().all(|v| v.is_finite()) {
-                return Ok(out);
-            }
-        }
-        damp *= 10.0;
+    let policy = CholeskyJitterPolicy::AdaptiveRelative {
+        initial_jitter: 1e-8,
+        growth: 10.0,
+        max_retries: 16,
+    };
+    if let Ok(chol) = EquilibratedCholesky::factor_with_policy(sym.as_ref(), policy)
+        && let Ok(sol) = chol.solve(col_ref_from_slice(rhs))
+        && sol.as_slice().iter().all(|v| v.is_finite())
+    {
+        return Ok(col_to_vec(sol.as_ref()));
     }
 
     // Spectral fallback ensuring strict ascent along positive-curvature directions.
-    let (inv, _) = invert_info_matrix(info)?;
-    mat_vec_mul(inv.as_ref(), rhs)
+    // If curvature has completely collapsed (no positive eigenvalues or non-finite step),
+    // return a zero step so Newton exits and delegates collinearity vs. separation
+    // classification to `validate_and_factor_cox_fisher`.
+    match invert_info_matrix(info) {
+        Ok((inv, _)) => match mat_vec_mul(inv.as_ref(), rhs) {
+            Ok(step) if step.iter().all(|v| v.is_finite()) => Ok(step),
+            _ => Ok(vec![0.0; p]),
+        },
+        Err(_) => Ok(vec![0.0; p]),
+    }
 }
 
 /// Inputs bundled for constructing a formatted [`SummaryTable`].

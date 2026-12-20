@@ -163,10 +163,7 @@ fn eval_phi_diff<F: DiffObjective + ?Sized>(
     if !f_val.is_finite() || !scratch.g_trial.iter().all(|g| g.is_finite()) {
         return None;
     }
-    let dg = vec_dot(scratch.g_trial, dir);
-    if !dg.is_finite() {
-        return None;
-    }
+    let dg = vec_dot(scratch.g_trial, dir).ok()?;
     Some((f_val, dg))
 }
 
@@ -330,7 +327,7 @@ pub fn strong_wolfe_line_search<F: DiffObjective + ?Sized>(
         });
     }
 
-    let dg0 = vec_dot(point.grad, dir);
+    let dg0 = vec_dot(point.grad, dir)?;
     if !dg0.is_finite() || dg0 >= 0.0 {
         return Err(SoError::InvalidInput(format!(
             "strong_wolfe_line_search: direction is not a descent direction (g^T d = {dg0:.3e})"

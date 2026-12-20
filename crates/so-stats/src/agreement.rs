@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 use so_core::{ConfInt, SoError, SoResult};
-use so_linalg::{MatRef, validate_finite_mat};
+use so_linalg::{MatRef, dot, validate_finite_mat};
 use so_special::{NeumaierSum, norm_ppf, norm_sf};
 
 /// Agreement weighting scheme for [`cohens_kappa`].
@@ -188,12 +188,12 @@ pub fn cohens_kappa(table: MatRef<'_, f64>, weights: KappaWeights) -> SoResult<K
     };
     let p_value = (2.0 * norm_sf(z_stat.abs())).clamp(0.0, 1.0);
 
-    let mut agree_exp_unw = 0.0_f64;
-    let mut min_marg_sum = 0.0_f64;
-    for i in 0..k {
-        agree_exp_unw += row_p[i] * col_p[i];
-        min_marg_sum += row_p[i].min(col_p[i]);
-    }
+    let agree_exp_unw = dot(&row_p, &col_p)?;
+    let min_marg_sum: f64 = row_p
+        .iter()
+        .zip(col_p.iter())
+        .map(|(&rp, &cp)| rp.min(cp))
+        .sum();
     let kappa_max = if 1.0 - agree_exp_unw > 0.0 {
         Some((min_marg_sum - agree_exp_unw) / (1.0 - agree_exp_unw))
     } else {

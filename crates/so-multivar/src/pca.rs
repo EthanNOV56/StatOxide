@@ -15,8 +15,9 @@ use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, SoRng, validate_non_negative, validate_positive};
 use so_dist::{ChiSquared, ContinuousDist, FisherF};
 use so_linalg::{
-    CholeskySolver, LuSolver, Mat, MatRef, SvdSolver, SymEigSolver, frobenius_norm, gram_xtx,
-    mat_mul, mat_mul_t, validate_finite_mat,
+    CholeskySolver, LowRankPlusDiag, LuSolver, Mat, MatRef, SvdSolver, SymEigSolver, Workspace,
+    frobenius_norm, gram_xtx, map_error, mat_axpy_in_place, mat_mul, mat_mul_t, mat_scal_in_place,
+    mat_sub, syrk_plus_diag_into, validate_finite_mat,
 };
 use so_optim::{
     Bounds, CoordinateDescentConfig, DiffObjective, LbfgsConfig, OptimConfig, ScalarObjective,
@@ -25,8 +26,8 @@ use so_optim::{
 use so_stats::corr_matrix;
 
 use crate::utils::{
-    aic_bic, center_and_scale, deterministic_sign_flip, invert_symmetric_safe, orthonormal_basis,
-    serde_mat, solve_upper_from_lower_t, symmetrize, validate_data_mat,
+    aic_bic, center_and_scale, deterministic_sign_flip, invert_symmetric_safe, serde_mat,
+    symmetrize, validate_data_mat,
 };
 
 // ============================================================================
@@ -252,13 +253,13 @@ impl RandomizedPca {
         let omega = Mat::from_fn(p, l, |_, _| rng.standard_normal());
 
         let y0 = mat_mul(x_c.as_ref(), omega.as_ref())?;
-        let mut q = orthonormal_basis(y0.as_ref());
+        let mut q = so_linalg::ordered_q_columns(y0.as_ref(), 0..y0.ncols(), None)?;
 
         for _ in 0..n_power_iter {
             let z = mat_mul(x_c.as_ref().transpose(), q.as_ref())?;
-            let q_z = orthonormal_basis(z.as_ref());
+            let q_z = so_linalg::ordered_q_columns(z.as_ref(), 0..z.ncols(), None)?;
             let y = mat_mul(x_c.as_ref(), q_z.as_ref())?;
-            q = orthonormal_basis(y.as_ref());
+            q = so_linalg::ordered_q_columns(y.as_ref(), 0..y.ncols(), None)?;
         }
 
         let b = mat_mul(q.as_ref().transpose(), x_c.as_ref())?;
@@ -466,6 +467,29 @@ impl ProbabilisticPca {
         })
     }
 
+    /// Zero-copy low-rank-plus-diagonal marginal covariance operator
+    /// $\hat{C} = \hat{W}\hat{W}^\top + \hat{\sigma}^2 I_p$.
+    ///
+    /// # Errors
+    /// Returns [`SoError::DimensionMismatch`] for inconsistent loading dimensions or
+    /// [`SoError::NonFiniteInput`] if `w_loadings` or `noise_variance` is non-finite.
+    pub fn covariance_operator(&self) -> SoResult<LowRankPlusDiag<'_>> {
+        let w = self.w_loadings.as_ref();
+        for (axis, expected, actual) in [
+            ("rows", self.n_features, w.nrows()),
+            ("columns", self.n_components, w.ncols()),
+        ] {
+            if actual != expected {
+                return Err(SoError::DimensionMismatch {
+                    context: format!("ProbabilisticPca::covariance_operator loading {axis}"),
+                    expected,
+                    actual,
+                });
+            }
+        }
+        LowRankPlusDiag::with_scalar_diag(1.0, w.transpose(), self.noise_variance)
+    }
+
     /// Model-implied marginal covariance $\hat{C} = \hat{W}\hat{W}^\top + \hat{\sigma}^2 I_p$.
     ///
     /// # Errors
@@ -485,10 +509,10 @@ impl ProbabilisticPca {
                 });
             }
         }
-        let mut c = gram_xtx(w.transpose())?;
-        for i in 0..self.n_features {
-            c[(i, i)] += self.noise_variance;
-        }
+        let diag = vec![self.noise_variance; self.n_features];
+        let mut c = Mat::<f64>::zeros(self.n_features, self.n_features);
+        let mut ws = Workspace::new();
+        syrk_plus_diag_into(c.as_mut(), &diag, 1.0, w.transpose(), &mut ws)?;
         if validate_finite_mat("PPCA covariance", c.as_ref()).is_err() {
             return Err(SoError::NumericalInstability(
                 "PPCA covariance outside finite range".to_owned(),
@@ -523,15 +547,14 @@ fn ppca_posterior_mean(
     noise_var: f64,
 ) -> SoResult<Mat<f64>> {
     let q = w.ncols();
-    let mut m_mat = gram_xtx(w)?;
-    for i in 0..q {
-        m_mat[(i, i)] += noise_var;
-    }
+    let diag = vec![noise_var; q];
+    let mut m_mat = Mat::<f64>::zeros(q, q);
+    let mut ws = Workspace::new();
+    syrk_plus_diag_into(m_mat.as_mut(), &diag, 1.0, w, &mut ws)?;
     let chol = CholeskySolver::factor(m_mat.as_ref())?;
     let xw = mat_mul(x_c, w)?; // n x q
-    let rhs = Mat::from_fn(q, x_c.nrows(), |i, j| xw[(j, i)]);
-    let sol = chol.solve_mat(rhs.as_ref())?; // q x n
-    Ok(Mat::from_fn(x_c.nrows(), q, |i, j| sol[(j, i)]))
+    let sol = chol.solve_mat(xw.as_ref().transpose())?; // q x n
+    Ok(sol.as_ref().transpose().to_owned_mat())
 }
 
 // ============================================================================
@@ -646,6 +669,7 @@ impl SparsePca {
         let mut converged = false;
         let mut iterations = 0usize;
         let mut y_k = vec![0.0_f64; n];
+        let mut direction = vec![0.0; p];
 
         for iter in 0..max_iter {
             iterations = iter + 1;
@@ -653,13 +677,10 @@ impl SparsePca {
 
             // Step 1: Update each column beta_k via L1+L2 coordinate descent on y_k = X_c a_k
             for k in 0..n_components {
-                for (i, slot) in y_k.iter_mut().enumerate() {
-                    let mut acc = 0.0_f64;
-                    for j in 0..p {
-                        acc += x_c[(i, j)] * a_mat[(j, k)];
-                    }
-                    *slot = acc;
+                for (j, value) in direction.iter_mut().enumerate() {
+                    *value = a_mat[(j, k)];
                 }
+                so_linalg::mat_vec_mul_into(x_c.as_ref(), &direction, &mut y_k)?;
                 let en = solve_elastic_net_cd(x_c.as_ref(), &y_k, None, lambda_cd, &cd_cfg)?;
                 for j in 0..p {
                     b_mat[(j, k)] = en.coef[j];
@@ -674,16 +695,9 @@ impl SparsePca {
             }
 
             // Convergence check on normalized difference
-            let mut diff_sq = 0.0_f64;
-            let mut prev_sq = 0.0_f64;
-            for j in 0..n_components {
-                for i in 0..p {
-                    let d = b_mat[(i, j)] - b_prev[(i, j)];
-                    diff_sq += d * d;
-                    prev_sq += b_prev[(i, j)] * b_prev[(i, j)];
-                }
-            }
-            if diff_sq.sqrt() <= tol * prev_sq.sqrt().max(1.0) {
+            let prev_norm = frobenius_norm(b_prev.as_ref())?;
+            let diff = mat_sub(b_prev.as_ref(), b_mat.as_ref())?;
+            if frobenius_norm(diff.as_ref())? <= tol * prev_norm.max(1.0) {
                 converged = true;
                 break;
             }
@@ -692,11 +706,7 @@ impl SparsePca {
         // Normalize columns of B to unit L2 norm with deterministic sign convention
         let mut components = Mat::<f64>::zeros(p, n_components);
         for k in 0..n_components {
-            let mut norm_sq = 0.0_f64;
-            for i in 0..p {
-                norm_sq += b_mat[(i, k)] * b_mat[(i, k)];
-            }
-            let norm = norm_sq.sqrt();
+            let norm = frobenius_norm(b_mat.as_ref().col(k).map_err(so_linalg::map_error)?)?;
             if norm > 1e-14 {
                 for i in 0..p {
                     components[(i, k)] = b_mat[(i, k)] / norm;
@@ -711,7 +721,7 @@ impl SparsePca {
         let denom = (n - 1) as f64;
         let fnorm = frobenius_norm(x_c.as_ref())?;
         let total_var = (fnorm * fnorm) / denom;
-        let q_scores = orthonormal_basis(scores.as_ref());
+        let q_scores = so_linalg::ordered_q_columns(scores.as_ref(), 0..scores.ncols(), None)?;
         let r_scores = mat_mul(q_scores.as_ref().transpose(), scores.as_ref())?;
         let mut adjusted_explained_variance = vec![0.0_f64; n_components];
         let mut explained_variance_ratio = vec![0.0_f64; n_components];
@@ -1176,7 +1186,7 @@ impl FactorAnalysis {
         };
 
         // Order factors by descending variance accounted for, preserving L Phi L^T invariance
-        order_and_orient_factors(&mut loadings, &mut factor_corr);
+        order_and_orient_factors(&mut loadings, &mut factor_corr)?;
 
         let communalities: Vec<f64> = uniquenesses
             .iter()
@@ -1344,10 +1354,8 @@ fn extract_efa_paf(
 
         let mut max_diff = 0.0_f64;
         for (i, slot) in h2.iter_mut().enumerate() {
-            let mut new_h2 = 0.0_f64;
-            for k in 0..n_factors {
-                new_h2 += loadings[(i, k)] * loadings[(i, k)];
-            }
+            let rows = loadings.as_ref().transpose();
+            let new_h2 = so_linalg::column_dot(rows, i, rows, i)?;
             let clamped = new_h2.clamp(0.0, 1.0 - heywood_lo);
             max_diff = max_diff.max((clamped - *slot).abs());
             *slot = clamped;
@@ -1406,11 +1414,7 @@ fn varimax_rotate(loadings: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
     let m = loadings.ncols();
     let mut row_norms = vec![1.0_f64; p];
     for (i, slot) in row_norms.iter_mut().enumerate() {
-        let mut s = 0.0_f64;
-        for j in 0..m {
-            s += loadings[(i, j)] * loadings[(i, j)];
-        }
-        let nrm = s.sqrt();
+        let nrm = frobenius_norm(loadings.row(i).map_err(so_linalg::map_error)?)?;
         *slot = if nrm > 1e-12 { nrm } else { 1.0 };
     }
 
@@ -1422,10 +1426,7 @@ fn varimax_rotate(loadings: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
         let b = mat_mul(a.as_ref(), rot.as_ref())?;
         let mut col_mean_sq = vec![0.0_f64; m];
         for (k, slot) in col_mean_sq.iter_mut().enumerate() {
-            let mut acc = 0.0_f64;
-            for i in 0..p {
-                acc += b[(i, k)] * b[(i, k)];
-            }
+            let acc = so_linalg::column_dot(b.as_ref(), k, b.as_ref(), k)?;
             *slot = acc / (p as f64);
         }
         let g = Mat::from_fn(p, m, |i, k| {
@@ -1482,7 +1483,7 @@ fn promax_rotate(loadings: MatRef<'_, f64>, power: f64) -> SoResult<(Mat<f64>, M
             (utu_inv[(i, j)] / (d_diag[i] * d_diag[j])).clamp(-0.999_999, 0.999_999)
         }
     });
-    symmetrize(&mut phi);
+    symmetrize(&mut phi)?;
     Ok((pattern, phi))
 }
 
@@ -1525,34 +1526,25 @@ fn oblimin_quartimin_rotate(loadings: MatRef<'_, f64>) -> SoResult<(Mat<f64>, Ma
     for _ in 0..500 {
         // Tangent-space projection onto oblique manifold (unit-norm columns of T)
         let mut proj = Mat::<f64>::zeros(m, m);
-        let mut grad_sq = 0.0_f64;
         for j in 0..m {
-            let mut dot_tg = 0.0_f64;
+            let dot_tg = so_linalg::column_dot(t_mat.as_ref(), j, g_t.as_ref(), j)?;
             for i in 0..m {
-                dot_tg += t_mat[(i, j)] * g_t[(i, j)];
-            }
-            for i in 0..m {
-                let p_ij = g_t[(i, j)] - dot_tg * t_mat[(i, j)];
-                proj[(i, j)] = p_ij;
-                grad_sq += p_ij * p_ij;
+                proj[(i, j)] = g_t[(i, j)] - dot_tg * t_mat[(i, j)];
             }
         }
-        if grad_sq.sqrt() < 1e-7 {
+        let grad_norm = frobenius_norm(proj.as_ref())?;
+        if grad_norm < 1e-7 {
             break;
         }
+        let grad_sq = grad_norm * grad_norm;
 
         let mut alpha = (2.0 * step).min(1.0);
         let mut accepted = false;
         for _ in 0..30 {
-            let mut t_try = Mat::<f64>::zeros(m, m);
+            let mut t_try = t_mat.clone();
+            mat_axpy_in_place(-alpha, proj.as_ref(), t_try.as_mut())?;
             for j in 0..m {
-                let mut col_sq = 0.0_f64;
-                for i in 0..m {
-                    let v = t_mat[(i, j)] - alpha * proj[(i, j)];
-                    t_try[(i, j)] = v;
-                    col_sq += v * v;
-                }
-                let nrm = col_sq.sqrt().max(1e-12);
+                let nrm = frobenius_norm(t_try.as_ref().col(j).map_err(map_error)?)?.max(1e-12);
                 for i in 0..m {
                     t_try[(i, j)] /= nrm;
                 }
@@ -1579,26 +1571,20 @@ fn oblimin_quartimin_rotate(loadings: MatRef<'_, f64>) -> SoResult<(Mat<f64>, Ma
     for i in 0..m {
         phi[(i, i)] = 1.0;
     }
-    symmetrize(&mut phi);
+    symmetrize(&mut phi)?;
     Ok((l_cur, phi))
 }
 
 /// Sort factors by descending sum of squared loadings and enforce deterministic column signs,
 /// transforming both `loadings` and `factor_corr` consistently so $\Lambda \Phi \Lambda^\top$ is invariant.
-fn order_and_orient_factors(loadings: &mut Mat<f64>, factor_corr: &mut Mat<f64>) {
+fn order_and_orient_factors(loadings: &mut Mat<f64>, factor_corr: &mut Mat<f64>) -> SoResult<()> {
     let p = loadings.nrows();
     let m = loadings.ncols();
 
     let mut order: Vec<usize> = (0..m).collect();
     let ss: Vec<f64> = (0..m)
-        .map(|k| {
-            let mut acc = 0.0_f64;
-            for i in 0..p {
-                acc += loadings[(i, k)] * loadings[(i, k)];
-            }
-            acc
-        })
-        .collect();
+        .map(|k| so_linalg::column_dot(loadings.as_ref(), k, loadings.as_ref(), k))
+        .collect::<SoResult<_>>()?;
     order.sort_by(|&a, &b| ss[b].total_cmp(&ss[a]).then_with(|| a.cmp(&b)));
 
     let mut l_sorted = Mat::from_fn(p, m, |i, j| loadings[(i, order[j])]);
@@ -1627,9 +1613,10 @@ fn order_and_orient_factors(loadings: &mut Mat<f64>, factor_corr: &mut Mat<f64>)
             phi_sorted[(i, j)] *= signs[i] * signs[j];
         }
     }
-    symmetrize(&mut phi_sorted);
+    symmetrize(&mut phi_sorted)?;
     *loadings = l_sorted;
     *factor_corr = phi_sorted;
+    Ok(())
 }
 
 // ============================================================================
@@ -1752,34 +1739,24 @@ impl Cca {
         let mut s_xx = gram_xtx(x_c.as_ref())?;
         let mut s_yy = gram_xtx(y_c.as_ref())?;
         let mut s_xy = mat_mul(x_c.as_ref().transpose(), y_c.as_ref())?;
+        mat_scal_in_place(inv_df, s_xx.as_mut())?;
         for j in 0..px {
-            for i in 0..px {
-                s_xx[(i, j)] *= inv_df;
-            }
             s_xx[(j, j)] += reg_x;
         }
+        mat_scal_in_place(inv_df, s_yy.as_mut())?;
         for j in 0..py {
-            for i in 0..py {
-                s_yy[(i, j)] *= inv_df;
-            }
             s_yy[(j, j)] += reg_y;
         }
-        for j in 0..py {
-            for i in 0..px {
-                s_xy[(i, j)] *= inv_df;
-            }
-        }
+        mat_scal_in_place(inv_df, s_xy.as_mut())?;
 
         let chol_x = CholeskySolver::factor(s_xx.as_ref())?;
         let chol_y = CholeskySolver::factor(s_yy.as_ref())?;
 
         // Whitened cross-covariance K = L_x^{-1} S_{xy} L_y^{-T}
         let lx_inv_sxy = chol_x.solve_lower_mat(s_xy.as_ref())?; // px x py
-        let lhs_t = Mat::from_fn(py, px, |i, j| lx_inv_sxy[(j, i)]);
-        let k_t = chol_y.solve_lower_mat(lhs_t.as_ref())?; // py x px
-        let k_mat = Mat::from_fn(px, py, |i, j| k_t[(j, i)]);
+        let k_t = chol_y.solve_lower_mat(lx_inv_sxy.as_ref().transpose())?; // py x px
 
-        let svd = SvdSolver::factor_thin(k_mat.as_ref())?;
+        let svd = SvdSolver::factor_thin(k_t.as_ref().transpose())?;
         let all_correlations: Vec<f64> = svd
             .singular_values()
             .iter()
@@ -1791,8 +1768,8 @@ impl Cca {
         let v_k = Mat::from_fn(py, n_components, |i, j| svd.v()[(i, j)]);
 
         // Canonical weights: L_x^T A = U_k, L_y^T B = V_k
-        let mut x_weights = solve_upper_from_lower_t(chol_x.lower_factor(), u_k.as_ref());
-        let mut y_weights = solve_upper_from_lower_t(chol_y.lower_factor(), v_k.as_ref());
+        let mut x_weights = chol_x.solve_upper_t_mat(u_k.as_ref())?;
+        let mut y_weights = chol_y.solve_upper_t_mat(v_k.as_ref())?;
         deterministic_sign_flip(&mut x_weights, Some(&mut y_weights));
 
         let x_scores = mat_mul(x_c.as_ref(), x_weights.as_ref())?;

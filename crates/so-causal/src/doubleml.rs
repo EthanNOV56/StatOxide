@@ -22,8 +22,8 @@ use so_reg::{Cr0Estimability, check_design_cr0_estimability};
 use crate::utils::{
     build_folds, cross_fit_classifier, cross_fit_classifier_strict, cross_fit_regressor,
     cross_fit_subset_classifier, cross_fit_subset_regressor, median_in_place, normal_crit,
-    normal_one_sided_crit, normal_two_sided_p, serde_mat, validate_alpha, validate_binary_slice,
-    validate_propensity_clip, validate_vec_len, validate_x_and_y,
+    normal_one_sided_crit, normal_two_sided_p, safe_gram_xtx, serde_mat, validate_alpha,
+    validate_binary_slice, validate_propensity_clip, validate_vec_len, validate_x_and_y,
 };
 
 /// Unified configuration shared across all DoubleML models.
@@ -218,7 +218,7 @@ pub(crate) fn validate_dml_jacobian_1d(psi_a: &[f64], context: &str) -> SoResult
     }
     let nf = n as f64;
     let j_mean = psi_a.iter().sum::<f64>() / nf;
-    let psi_a_rms = (psi_a.iter().map(|&a| a * a).sum::<f64>() / nf).sqrt();
+    let psi_a_rms = so_linalg::l2_norm(psi_a) / nf.sqrt();
     if !j_mean.is_finite()
         || !psi_a_rms.is_finite()
         || psi_a_rms == 0.0
@@ -250,10 +250,6 @@ pub(crate) fn validate_dml_jacobian_mat(
             actual: rhs.len(),
         });
     }
-    let pow2 = |val: f64| -> f64 {
-        let exp = (val.log2().round() as i32).clamp(-1022, 1023);
-        2.0_f64.powi(exp)
-    };
     let mut r_scales = Vec::with_capacity(p);
     let mut c_scales = Vec::with_capacity(p);
     for (r, &rms_r) in row_rms.iter().enumerate().take(p) {
@@ -262,7 +258,7 @@ pub(crate) fn validate_dml_jacobian_mat(
                 "{context}: residualized treatment instrument column {r} has zero variance"
             )));
         }
-        r_scales.push(pow2(rms_r));
+        r_scales.push(so_linalg::nearest_pow2_scale(rms_r));
     }
     for (c, &rms_c) in col_rms.iter().enumerate().take(p) {
         if !rms_c.is_finite() || rms_c <= 0.0 {
@@ -270,10 +266,10 @@ pub(crate) fn validate_dml_jacobian_mat(
                 "{context}: treatment column {c} has zero variance"
             )));
         }
-        c_scales.push(pow2(rms_c));
+        c_scales.push(so_linalg::nearest_pow2_scale(rms_c));
     }
 
-    let j_eq = Mat::from_fn(p, p, |r, c| j_mat[(r, c)] / (r_scales[r] * c_scales[c]));
+    let j_eq = Mat::from_fn(p, p, |r, c| (j_mat[(r, c)] / r_scales[r]) / c_scales[c]);
     let svd = SvdSolver::factor_thin(j_eq.as_ref())?;
     let svals = svd.singular_values();
     let smax = svals[0];
@@ -296,7 +292,7 @@ pub(crate) fn validate_dml_jacobian_mat(
         .map(|(&t, &sc)| t / sc)
         .collect();
     let inv_eq = lu.inverse()?;
-    let j_inv = Mat::from_fn(p, p, |i, j| inv_eq[(i, j)] / (c_scales[i] * r_scales[j]));
+    let j_inv = Mat::from_fn(p, p, |i, j| (inv_eq[(i, j)] / c_scales[i]) / r_scales[j]);
     Ok((theta, j_inv))
 }
 
@@ -320,15 +316,12 @@ fn solve_scalar_score(
 
     let variance = match clusters {
         None => {
-            let sum_sq: f64 = psi.iter().map(|&v| v * v).sum();
-            sum_sq / (nf * nf * j_mean * j_mean)
+            let ratio = so_linalg::l2_norm(&psi) / nf / j_mean.abs();
+            ratio * ratio
         }
         Some(cl) => {
-            let mut sums: BTreeMap<usize, f64> = BTreeMap::new();
-            for (&gid, &p_val) in cl.iter().zip(psi.iter()) {
-                *sums.entry(gid).or_insert(0.0) += p_val;
-            }
-            let g = sums.len();
+            let (_, grouped) = so_linalg::group_sum_rows(col_ref_from_slice(&psi).as_mat(), cl)?;
+            let g = grouped.nrows();
             if g < 2 {
                 return Err(SoError::InsufficientObservations {
                     context: format!("{context} clustered variance"),
@@ -337,8 +330,8 @@ fn solve_scalar_score(
                 });
             }
             let gf = g as f64;
-            let cl_sq: f64 = sums.values().map(|&s| s * s).sum();
-            (gf / (gf - 1.0)) * cl_sq / (nf * nf * j_mean * j_mean)
+            let cl_ratio = so_linalg::frobenius_norm(grouped.as_ref())? / nf / j_mean.abs();
+            (gf / (gf - 1.0)) * cl_ratio * cl_ratio
         }
     };
 
@@ -491,6 +484,47 @@ pub enum PlrScore {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DmlPlr;
 
+type PlrJacobianSystem = (Mat<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
+
+fn assemble_plr_jacobian(
+    y_rhs: &[f64],
+    v_cols: &[Vec<f64>],
+    a_cols: &[Vec<f64>],
+) -> SoResult<PlrJacobianSystem> {
+    let nf = y_rhs.len() as f64;
+    let sqrt_nf = nf.sqrt();
+    let p_d = v_cols.len();
+    let mut j_mat = Mat::<f64>::zeros(p_d, p_d);
+    let mut rhs = vec![0.0_f64; p_d];
+    let row_rms: Vec<f64> = v_cols
+        .iter()
+        .map(|col| so_linalg::l2_norm(col) / sqrt_nf)
+        .collect();
+    let col_rms: Vec<f64> = a_cols
+        .iter()
+        .map(|col| so_linalg::l2_norm(col) / sqrt_nf)
+        .collect();
+
+    for r in 0..p_d {
+        rhs[r] = -so_linalg::compensated_dot(&v_cols[r], y_rhs)? / nf;
+        for (c_idx, a_col) in a_cols.iter().enumerate() {
+            j_mat[(r, c_idx)] = -so_linalg::compensated_dot(&v_cols[r], a_col)? / nf;
+        }
+    }
+
+    Ok((j_mat, rhs, row_rms, col_rms))
+}
+
+fn solve_plr_jacobian(
+    y_rhs: &[f64],
+    v_cols: &[Vec<f64>],
+    a_cols: &[Vec<f64>],
+    context: &str,
+) -> SoResult<(Vec<f64>, Mat<f64>)> {
+    let (j_mat, rhs, row_rms, col_rms) = assemble_plr_jacobian(y_rhs, v_cols, a_cols)?;
+    validate_dml_jacobian_mat(j_mat.as_ref(), &rhs, &row_rms, &col_rms, context)
+}
+
 fn solve_plr_system(
     y_tilde: &[f64],
     v_cols: &[Vec<f64>],
@@ -515,7 +549,8 @@ fn solve_plr_system(
             .zip(a.iter())
             .map(|(&yi, &ai)| yi - ai * theta)
             .collect();
-        let v_sq_mean = v.iter().map(|&vi| vi * vi).sum::<f64>() / (n as f64);
+        let v_rms = so_linalg::l2_norm(v) / (n as f64).sqrt();
+        let v_sq_mean = v_rms * v_rms;
         if v_sq_mean > 0.0 && (1.0 / v_sq_mean).is_finite() {
             let nu2 = 1.0 / v_sq_mean;
             let riesz_rep: Vec<f64> = v.iter().map(|&vi| vi * nu2).collect();
@@ -525,144 +560,65 @@ fn solve_plr_system(
     }
 
     let nf = n as f64;
-    let mut j_mat = Mat::<f64>::zeros(p_d, p_d);
-    let mut rhs = vec![0.0_f64; p_d];
-    let row_rms: Vec<f64> = v_cols
-        .iter()
-        .map(|col| (col.iter().map(|&v| v * v).sum::<f64>() / nf).sqrt())
-        .collect();
-    let col_rms: Vec<f64> = a_cols
-        .iter()
-        .map(|col| (col.iter().map(|&a| a * a).sum::<f64>() / nf).sqrt())
-        .collect();
-    for r in 0..p_d {
-        let mut b_acc = 0.0_f64;
-        for (i, &yi) in y_tilde.iter().enumerate() {
-            b_acc += v_cols[r][i] * yi;
-        }
-        rhs[r] = -b_acc / nf;
-        for (c, a_col) in a_cols.iter().enumerate() {
-            let mut j_acc = 0.0_f64;
-            for (&vr, &ac) in v_cols[r].iter().zip(a_col.iter()) {
-                j_acc -= vr * ac;
-            }
-            j_mat[(r, c)] = j_acc / nf;
-        }
-    }
-
-    let (theta, j_inv) =
-        validate_dml_jacobian_mat(j_mat.as_ref(), &rhs, &row_rms, &col_rms, "DmlPlr")?;
+    let sqrt_nf = nf.sqrt();
+    let (theta, j_inv) = solve_plr_jacobian(y_tilde, v_cols, a_cols, "DmlPlr")?;
 
     // Score rows psi_raw[i][k] = v_{ik} * (y_tilde_i - sum_l a_{il} * theta_l).
-    let mut psi_raw = vec![vec![0.0_f64; p_d]; n];
-    let mut resids = Vec::with_capacity(n);
-    for (i, (raw_row, &yi)) in psi_raw.iter_mut().zip(y_tilde.iter()).enumerate() {
-        let mut lin = 0.0_f64;
-        for (l, &th) in theta.iter().enumerate() {
-            lin += a_cols[l][i] * th;
-        }
-        let resid = yi - lin;
-        resids.push(resid);
-        for (slot, v_col) in raw_row.iter_mut().zip(v_cols.iter()) {
-            *slot = v_col[i] * resid;
-        }
-    }
+    let a_mat = Mat::from_fn(n, p_d, |i, l| a_cols[l][i]);
+    let a_theta = so_linalg::mat_vec_mul(a_mat.as_ref(), &theta)?;
+    let resids: Vec<f64> = y_tilde
+        .iter()
+        .zip(a_theta.iter())
+        .map(|(&yi, &lin)| yi - lin)
+        .collect();
+    let psi_raw = Mat::from_fn(n, p_d, |i, k| v_cols[k][i] * resids[i]);
 
-    // Sandwich meat M.
-    let mut meat = Mat::<f64>::zeros(p_d, p_d);
-    match clusters {
-        None => {
-            for row in &psi_raw {
-                for r in 0..p_d {
-                    for c in 0..p_d {
-                        meat[(r, c)] += row[r] * row[c];
-                    }
-                }
-            }
+    let mut meat = if let Some(cl) = clusters {
+        let (_, grouped) = so_linalg::group_sum_rows(psi_raw.as_ref(), cl)?;
+        let g = grouped.nrows();
+        if g < 2 {
+            return Err(SoError::InsufficientObservations {
+                context: "DmlPlr multi-treatment clustered variance".into(),
+                required: 2,
+                actual: g,
+            });
         }
-        Some(cl) => {
-            let mut grouped: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
-            for (&gid, row) in cl.iter().zip(psi_raw.iter()) {
-                let entry = grouped.entry(gid).or_insert_with(|| vec![0.0_f64; p_d]);
-                for (slot, &val) in entry.iter_mut().zip(row.iter()) {
-                    *slot += val;
-                }
-            }
-            let g = grouped.len();
-            if g < 2 {
-                return Err(SoError::InsufficientObservations {
-                    context: "DmlPlr multi-treatment clustered variance".to_owned(),
-                    required: 2,
-                    actual: g,
-                });
-            }
-            let gf = g as f64;
-            let scale = gf / (gf - 1.0);
-            for s_vec in grouped.values() {
-                for r in 0..p_d {
-                    for c in 0..p_d {
-                        meat[(r, c)] += scale * s_vec[r] * s_vec[c];
-                    }
-                }
-            }
-        }
-    }
-
-    // V = (1 / n^2) * J^{-1} M (J^{-1})^T.
-    let mut tmp = Mat::<f64>::zeros(p_d, p_d);
-    for r in 0..p_d {
-        for c in 0..p_d {
-            let mut acc = 0.0_f64;
-            for l in 0..p_d {
-                acc += j_inv[(r, l)] * meat[(l, c)];
-            }
-            tmp[(r, c)] = acc;
-        }
-    }
-    let inv_n2 = 1.0 / (nf * nf);
-    let mut vcov = Mat::<f64>::zeros(p_d, p_d);
-    for r in 0..p_d {
-        for c in 0..p_d {
-            let mut acc = 0.0_f64;
-            for l in 0..p_d {
-                acc += tmp[(r, l)] * j_inv[(c, l)];
-            }
-            vcov[(r, c)] = acc * inv_n2;
-        }
-    }
-
+        let gf = g as f64;
+        let mut m = safe_gram_xtx(grouped.as_ref())?;
+        so_linalg::mat_scal_in_place(gf / (gf - 1.0), m.as_mut())?;
+        m
+    } else {
+        safe_gram_xtx(psi_raw.as_ref())?
+    };
+    let tmp = so_linalg::mat_mul(j_inv.as_ref(), meat.as_ref())?;
+    so_linalg::mat_mul_into(0., &mut meat, tmp.as_ref(), j_inv.as_ref().transpose())?;
+    let mut vcov = meat;
+    so_linalg::mat_scal_in_place(1.0 / (nf * nf), vcov.as_mut())?;
+    so_linalg::symmetrize(&mut vcov)?;
     let std_error: Vec<f64> = (0..p_d).map(|k| vcov[(k, k)].max(0.0).sqrt()).collect();
 
     // Linearized influence representation matching exact joint Vcov & multiplier bootstrap:
     // psi_eff[k][i] = -(J^{-1} psi_raw[i])_k, psi_a_eff[k][i] = -1.0, psi_b_eff[k][i] = theta_k + psi_eff[k][i].
+    let psi_trans = so_linalg::mat_mul_t(j_inv.as_ref(), psi_raw.as_ref())?;
     let mut psi_eff = vec![vec![0.0_f64; n]; p_d];
     let psi_a_eff = vec![vec![-1.0_f64; n]; p_d];
     let mut psi_b_eff = vec![vec![0.0_f64; n]; p_d];
-    for (i, row) in psi_raw.iter().enumerate() {
-        for k in 0..p_d {
-            let mut u_k = 0.0_f64;
-            for (l, &pl) in row.iter().enumerate() {
-                u_k -= j_inv[(k, l)] * pl;
-            }
+    for k in 0..p_d {
+        let th_k = theta[k];
+        for i in 0..n {
+            let u_k = -psi_trans[(k, i)];
             psi_eff[k][i] = u_k;
-            psi_b_eff[k][i] = theta[k] + u_k;
+            psi_b_eff[k][i] = th_k + u_k;
         }
     }
 
+    let v_mat = Mat::from_fn(n, p_d, |i, l| v_cols[l][i]);
+    let riesz_mat = so_linalg::mat_mul_t(j_inv.as_ref(), v_mat.as_ref())?;
     let mut sens_elements = Vec::with_capacity(p_d);
     for k in 0..p_d {
-        let mut riesz_k = Vec::with_capacity(n);
-        let mut alpha_sq_sum = 0.0_f64;
-        for i in 0..n {
-            let mut a_ki = 0.0_f64;
-            for (l, v_col) in v_cols.iter().enumerate() {
-                a_ki -= j_inv[(k, l)] * v_col[i];
-            }
-            alpha_sq_sum += a_ki * a_ki;
-            riesz_k.push(a_ki);
-        }
-        let nu2_k = alpha_sq_sum / nf;
-        sens_elements.push(sensitivity_for_plr(&resids, riesz_k, nu2_k));
+        let riesz_k: Vec<f64> = (0..n).map(|i| -riesz_mat[(k, i)]).collect();
+        let alpha_rms = so_linalg::l2_norm(&riesz_k) / sqrt_nf;
+        sens_elements.push(sensitivity_for_plr(&resids, riesz_k, alpha_rms * alpha_rms));
     }
 
     Ok(SingleRepOutput {
@@ -813,19 +769,6 @@ fn dml_unverified_assumptions() -> Vec<UnverifiedAssumption> {
     ]
 }
 
-/// Exact power-of-two equilibration scale for a strictly positive finite norm.
-#[inline]
-fn exact_pow2_scale(norm: f64) -> f64 {
-    if !norm.is_finite() || norm <= 0.0 {
-        return 1.0;
-    }
-    if norm >= f64::MIN_POSITIVE {
-        f64::from_bits(norm.to_bits() & 0x7ff0_0000_0000_0000)
-    } else {
-        norm
-    }
-}
-
 /// Column-equilibrate a design matrix by exact power-of-two 2-norms and run
 /// `so_reg::check_design_cr0_estimability` across `target_cols`.
 fn check_matrix_loco_cr0(
@@ -839,11 +782,9 @@ fn check_matrix_loco_cr0(
     let p = x.ncols();
     let mut scales = Vec::with_capacity(p);
     for j in 0..p {
-        let mut max_abs = 0.0_f64;
-        for i in 0..n {
-            max_abs = max_abs.max(x[(i, j)].abs());
-        }
-        if !max_abs.is_finite() || max_abs == 0.0 {
+        let col = x.col(j).map_err(so_linalg::map_error)?;
+        let col_norm = so_linalg::frobenius_norm(col)?;
+        if !col_norm.is_finite() || col_norm == 0.0 {
             return Ok(target_cols
                 .iter()
                 .map(|&col| {
@@ -853,31 +794,27 @@ fn check_matrix_loco_cr0(
                 })
                 .collect());
         }
-        let mut ss = 0.0_f64;
-        for i in 0..n {
-            let v = x[(i, j)] / max_abs;
-            ss += v * v;
-        }
-        scales.push(exact_pow2_scale(max_abs * ss.sqrt()));
+        scales.push(so_linalg::exact_pow2_scale(col_norm));
     }
     let x_eq = Mat::from_fn(n, p, |i, j| x[(i, j)] / scales[j]);
     let qr = ColPivQrSolver::factor(x_eq.as_ref(), None)?;
     if qr.rank() < p {
         // Rank-deficient design (e.g., constant or collinear treatment): mark affected targets.
         let svd = SvdSolver::factor_thin(x_eq.as_ref())?;
-        let s = svd.singular_values();
-        let s_max = s.first().copied().unwrap_or(0.0);
-        let tol = (n.max(p) as f64) * 1e-12 * s_max.max(1e-300);
-        let rank = s.iter().filter(|&&sv| sv > tol).count();
+        let rank = svd.rank(Some((n.max(p) as f64) * 1e-12))?;
         let v_mat = svd.v();
         let mut out = Vec::with_capacity(target_cols.len());
         for &col in target_cols {
-            let mut null_sq = 0.0_f64;
-            for k in rank..v_mat.ncols() {
-                let entry = v_mat[(col, k)];
-                null_sq += entry * entry;
-            }
-            if null_sq.sqrt() >= 1e-6 {
+            let null_dist = if rank < v_mat.ncols() {
+                so_linalg::frobenius_norm(
+                    v_mat
+                        .submatrix(col, rank, 1, v_mat.ncols() - rank)
+                        .map_err(so_linalg::map_error)?,
+                )?
+            } else {
+                0.0
+            };
+            if null_dist >= 1e-6 {
                 out.push(Cr0Estimability::StructuralDependence(format!(
                     "{context}: column {col} is rank-deficient in the treatment design"
                 )));
@@ -955,15 +892,11 @@ fn check_dml_plr_loco_cr0(
         }
         PlrScore::IvType => {
             let nf = n as f64;
+            let sqrt_nf = nf.sqrt();
             let col_rms = |cols: &[Vec<f64>]| -> Vec<f64> {
                 cols.iter()
                     .map(|col| {
-                        let max_abs = col.iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
-                        if max_abs == 0.0 || !max_abs.is_finite() {
-                            return 1.0;
-                        }
-                        let ss: f64 = col.iter().map(|&v| (v / max_abs).powi(2)).sum();
-                        let rms = max_abs * (ss / nf).sqrt();
+                        let rms = so_linalg::l2_norm(col) / sqrt_nf;
                         if rms > 0.0 && rms.is_finite() {
                             rms
                         } else {
@@ -999,16 +932,10 @@ fn check_dml_plr_loco_cr0(
             }
             let mut j_eq = Mat::<f64>::zeros(p_d, p_d);
             for mat in &j_g_eq {
-                for r in 0..p_d {
-                    for c in 0..p_d {
-                        j_eq[(r, c)] += mat[(r, c)];
-                    }
-                }
+                so_linalg::mat_axpy_in_place(1.0, mat.as_ref(), j_eq.as_mut())?;
             }
 
-            let j_eq_inv = match LuSolver::factor(j_eq.as_ref())
-                .and_then(|lu| lu.solve_mat(Mat::<f64>::identity(p_d, p_d).as_ref()))
-            {
+            let j_eq_inv = match LuSolver::factor(j_eq.as_ref()).and_then(|lu| lu.inverse()) {
                 Ok(inv) if so_linalg::validate_finite_mat("inv", inv.as_ref()).is_ok() => inv,
                 _ => {
                     return Ok(vec![
@@ -1022,6 +949,7 @@ fn check_dml_plr_loco_cr0(
             };
 
             let mut iv_outcomes = vec![Cr0Estimability::Estimable; p_d];
+            let mut projected = Mat::zeros(p_d, p_d);
             for jg in &j_g_eq {
                 if iv_outcomes
                     .iter()
@@ -1030,23 +958,17 @@ fn check_dml_plr_loco_cr0(
                     break;
                 }
                 // Submultiplicative necessary pre-screen: ||J_eq^{-1} J_{g, eq}||_F >= 1 - 1e-6.
-                let mut frob_sq = 0.0_f64;
-                for r in 0..p_d {
-                    for c in 0..p_d {
-                        let mut prod = 0.0_f64;
-                        for l in 0..p_d {
-                            prod += j_eq_inv[(r, l)] * jg[(l, c)];
-                        }
-                        frob_sq += prod * prod;
-                    }
-                }
-                let frob = frob_sq.sqrt();
-                if frob.is_finite() && frob < 1.0 - 1e-6 {
+                // A failed screen cannot establish estimability. Fall through to the exact check.
+                if so_linalg::mat_mul_into(0., &mut projected, j_eq_inv.as_ref(), jg.as_ref())
+                    .is_ok()
+                    && let Ok(frob) = so_linalg::frobenius_norm(projected.as_ref())
+                    && frob < 1.0 - 1e-6
+                {
                     continue;
                 }
 
                 // Exact LOCO Jacobian verification on J_{eq, (-g)} = J_eq - J_{g, eq}.
-                let j_mg = Mat::from_fn(p_d, p_d, |r, c| j_eq[(r, c)] - jg[(r, c)]);
+                let j_mg = so_linalg::mat_sub(j_eq.as_ref(), jg.as_ref())?;
                 if p_d == 1 {
                     let full_abs = j_eq[(0, 0)].abs();
                     let mg_abs = j_mg[(0, 0)].abs();
@@ -1066,20 +988,21 @@ fn check_dml_plr_loco_cr0(
                         let s = svd.singular_values();
                         let s_max = s.first().copied().unwrap_or(0.0);
                         let s_min = s.last().copied().unwrap_or(0.0);
-                        let tol_lo = (p_d as f64) * 1e-12 * s_max.max(1e-300);
                         let tol_hi = (p_d as f64) * 1e-9 * s_max.max(1e-300);
                         if !lu_ok || !s_min.is_finite() || s_min <= tol_hi {
-                            let rank_lo = s.iter().filter(|&&sv| sv > tol_lo).count();
-                            let rank_hi = s.iter().filter(|&&sv| sv > tol_hi).count();
+                            let rank_lo = svd.rank(Some((p_d as f64) * 1e-12))?;
+                            let rank_hi = svd.rank(Some((p_d as f64) * 1e-9))?;
                             let v_mat = svd.v();
                             for (k, slot) in iv_outcomes.iter_mut().enumerate() {
                                 let null_dist = |rk: usize| -> f64 {
-                                    let mut sq = 0.0_f64;
-                                    for j in rk..v_mat.ncols() {
-                                        let entry = v_mat[(k, j)];
-                                        sq += entry * entry;
+                                    if rk >= v_mat.ncols() {
+                                        return 0.0;
                                     }
-                                    sq.sqrt()
+                                    v_mat
+                                        .submatrix(k, rk, 1, v_mat.ncols() - rk)
+                                        .ok()
+                                        .and_then(|sub| so_linalg::frobenius_norm(sub).ok())
+                                        .unwrap_or(0.0)
                                 };
                                 let dist_lo = null_dist(rank_lo);
                                 let dist_hi = null_dist(rank_hi);
@@ -1163,62 +1086,27 @@ fn solve_plr_contributions(
         return Ok((vec![theta], vec![c]));
     }
 
-    let mut j_mat = Mat::<f64>::zeros(p_d, p_d);
-    let mut rhs = vec![0.0_f64; p_d];
-    let row_rms: Vec<f64> = v_cols
-        .iter()
-        .map(|col| (col.iter().map(|&v| v * v).sum::<f64>() / nf).sqrt())
-        .collect();
-    let col_rms: Vec<f64> = a_cols
-        .iter()
-        .map(|col| (col.iter().map(|&a| a * a).sum::<f64>() / nf).sqrt())
-        .collect();
-
-    let mut prod_buf = vec![0.0_f64; n];
-    for r in 0..p_d {
-        for (slot, (&vr, &yi)) in prod_buf.iter_mut().zip(v_cols[r].iter().zip(y_rhs.iter())) {
-            *slot = vr * yi;
-        }
-        rhs[r] = -neumaier_sum(&prod_buf)? / nf;
-        for (c_idx, a_col) in a_cols.iter().enumerate() {
-            for (slot, (&vr, &ac)) in prod_buf.iter_mut().zip(v_cols[r].iter().zip(a_col.iter())) {
-                *slot = -vr * ac;
-            }
-            j_mat[(r, c_idx)] = neumaier_sum(&prod_buf)? / nf;
-        }
-    }
-
-    let (theta, j_inv) =
-        validate_dml_jacobian_mat(j_mat.as_ref(), &rhs, &row_rms, &col_rms, context)?;
+    let (theta, j_inv) = solve_plr_jacobian(y_rhs, v_cols, a_cols, context)?;
     if theta.iter().any(|v| !v.is_finite()) {
         return Err(SoError::SingularMatrix(format!(
             "{context}: multi-treatment orthogonal score point estimate is non-finite"
         )));
     }
 
+    let a_mat = Mat::from_fn(n, p_d, |i, l| a_cols[l][i]);
+    let a_theta = so_linalg::mat_vec_mul(a_mat.as_ref(), &theta)?;
+    let psi_raw = Mat::from_fn(n, p_d, |i, k| v_cols[k][i] * (y_rhs[i] - a_theta[i]));
+    let contrib_mat = so_linalg::mat_mul_t(j_inv.as_ref(), psi_raw.as_ref())?;
     let mut c_cols = vec![vec![0.0_f64; n]; p_d];
-    let mut psi_i = vec![0.0_f64; p_d];
-    for i in 0..n {
-        let mut lin = 0.0_f64;
-        for (l, &th) in theta.iter().enumerate() {
-            lin += a_cols[l][i] * th;
-        }
-        let resid = y_rhs[i] - lin;
-        for (slot, v_col) in psi_i.iter_mut().zip(v_cols.iter()) {
-            *slot = v_col[i] * resid;
-        }
-        for k in 0..p_d {
-            let mut acc = 0.0_f64;
-            for (l, &pl) in psi_i.iter().enumerate() {
-                acc -= j_inv[(k, l)] * pl;
-            }
-            let c_ki = acc / nf;
+    for (k, c_col) in c_cols.iter_mut().enumerate() {
+        for (i, slot) in c_col.iter_mut().enumerate() {
+            let c_ki = -contrib_mat[(k, i)] / nf;
             if !c_ki.is_finite() {
                 return Err(SoError::NumericalInstability(format!(
                     "{context}: non-finite signed influence contribution at row {i}, treatment {k}"
                 )));
             }
-            c_cols[k][i] = c_ki;
+            *slot = c_ki;
         }
     }
 
@@ -1301,14 +1189,11 @@ impl DmlPlr {
                 PlrScore::IvType => {
                     let pilot =
                         solve_plr_system(&y_tilde, &v_cols, &v_cols, config.clusters.as_deref())?;
-                    let y_minus_dtheta: Vec<f64> = (0..n)
-                        .map(|i| {
-                            let mut dt = 0.0_f64;
-                            for (k, &th) in pilot.coef.iter().enumerate() {
-                                dt += d_cols[k][i] * th;
-                            }
-                            y[i] - dt
-                        })
+                    let d_theta = so_linalg::mat_vec_mul(d, &pilot.coef)?;
+                    let y_minus_dtheta: Vec<f64> = y
+                        .iter()
+                        .zip(d_theta.iter())
+                        .map(|(&yi, &dt)| yi - dt)
                         .collect();
                     let g_hat = cross_fit_regressor(
                         x,
@@ -1468,14 +1353,11 @@ impl DmlPlr {
             PlrScore::IvType => {
                 let (pilot_theta, _) =
                     solve_plr_contributions(&y_tilde, &v_cols, &v_cols, "DmlPlr::estimate_all")?;
-                let y_minus_dtheta: Vec<f64> = (0..n)
-                    .map(|i| {
-                        let mut dt = 0.0_f64;
-                        for (k, &th) in pilot_theta.iter().enumerate() {
-                            dt += d_cols[k][i] * th;
-                        }
-                        y[i] - dt
-                    })
+                let d_theta = so_linalg::mat_vec_mul(d, &pilot_theta)?;
+                let y_minus_dtheta: Vec<f64> = y
+                    .iter()
+                    .zip(d_theta.iter())
+                    .map(|(&yi, &dt)| yi - dt)
                     .collect();
                 let g_hat = cross_fit_regressor(
                     x,
@@ -2726,7 +2608,7 @@ pub fn multiplier_bootstrap(
     let mut std_errors = Vec::with_capacity(k_dim);
     let mut t_stats = Vec::with_capacity(k_dim);
     let mut unadjusted_p_values = Vec::with_capacity(k_dim);
-    let mut norm_scores: Vec<Vec<f64>> = Vec::with_capacity(k_dim);
+    let mut norm_scores = Mat::<f64>::zeros(k_dim, n);
 
     for k in 0..k_dim {
         validate_vec_len("multiplier_bootstrap psi_k", psi_list[k].len(), n)?;
@@ -2738,20 +2620,18 @@ pub fn multiplier_bootstrap(
             &psi_a_list[k],
             &format!("multiplier_bootstrap coordinate {k}"),
         )?;
-        let ss_psi: f64 = psi_list[k].iter().map(|&v| v * v).sum();
-        let se_k = (ss_psi / (nf * nf * j_k * j_k)).max(0.0).sqrt();
+        let se_k = so_linalg::l2_norm(&psi_list[k]) / nf / j_k.abs();
         let t_k = if se_k > 0.0 { estimates[k] / se_k } else { 0.0 };
         std_errors.push(se_k);
         t_stats.push(t_k);
         unadjusted_p_values.push(normal_two_sided_p(t_k));
 
         let denom = nf * j_k * se_k;
-        let scaled: Vec<f64> = if denom.abs() > 0.0 && (1.0 / denom).is_finite() {
-            psi_list[k].iter().map(|&v| v / denom).collect()
-        } else {
-            vec![0.0_f64; n]
-        };
-        norm_scores.push(scaled);
+        if denom.abs() > 0.0 && (1.0 / denom).is_finite() {
+            for (i, &v) in psi_list[k].iter().enumerate() {
+                norm_scores[(k, i)] = v / denom;
+            }
+        }
     }
 
     let sqrt5 = 5.0_f64.sqrt();
@@ -2784,22 +2664,19 @@ pub fn multiplier_bootstrap(
                 };
                 xi.push(w);
             }
-            let mut row = Vec::with_capacity(k_dim);
-            for s_k in &norm_scores {
-                let mut acc = 0.0_f64;
-                for (&x_i, &s_i) in xi.iter().zip(s_k.iter()) {
-                    acc += x_i * s_i;
-                }
-                row.push(acc.abs());
+            let mut row = vec![0.0_f64; k_dim];
+            so_linalg::mat_vec_mul_into(norm_scores.as_ref(), &xi, &mut row)?;
+            for v in &mut row {
+                *v = v.abs();
             }
-            row
+            Ok(row)
         })
-        .collect();
+        .collect::<SoResult<_>>()?;
 
     // Simultaneous critical value c_{1 - alpha} = quantile_{1 - alpha}(max_k |t_{b, k}^*|).
     let mut max_stats: Vec<f64> = boot_abs_t
         .iter()
-        .map(|row| row.iter().copied().fold(0.0_f64, f64::max))
+        .map(|row| so_linalg::inf_norm(row))
         .collect();
     max_stats.sort_by(f64::total_cmp);
     let q_idx = (((1.0 - alpha) * (n_boot as f64)).ceil() as usize)
@@ -3186,25 +3063,33 @@ pub fn dml_sensitivity_bounds(
     let (v_tt, v_ts, v_ss) = match config.clusters.as_deref() {
         None => {
             let inv_n2 = 1.0 / (nf * nf);
-            let mut s_tt = 0.0_f64;
-            let mut s_ts = 0.0_f64;
-            let mut s_ss = 0.0_f64;
-            for (&a, &b) in if_theta.iter().zip(psi_max_bias.iter()) {
-                s_tt += a * a;
-                s_ts += a * b;
-                s_ss += b * b;
-            }
-            (s_tt * inv_n2, s_ts * inv_n2, s_ss * inv_n2)
+            let norm_t = so_linalg::l2_norm(&if_theta);
+            let norm_s = so_linalg::l2_norm(&psi_max_bias);
+            let v_tt = (norm_t / nf).powi(2);
+            let v_ss = (norm_s / nf).powi(2);
+            let s_ts = match so_linalg::dot(&if_theta, &psi_max_bias) {
+                Ok(v) => v,
+                Err(SoError::NumericalInstability(_))
+                    if so_linalg::inf_norm(&if_theta) <= 1e100
+                        && so_linalg::inf_norm(&psi_max_bias) <= 1e100 =>
+                {
+                    0.0
+                }
+                Err(err) => return Err(err),
+            };
+            (v_tt, s_ts * inv_n2, v_ss)
         }
         Some(cl) => {
             validate_vec_len("dml_sensitivity_bounds clusters", cl.len(), n)?;
-            let mut grouped: BTreeMap<usize, (f64, f64)> = BTreeMap::new();
-            for ((&gid, &a), &b) in cl.iter().zip(if_theta.iter()).zip(psi_max_bias.iter()) {
-                let entry = grouped.entry(gid).or_insert((0.0, 0.0));
-                entry.0 += a;
-                entry.1 += b;
-            }
-            let g = grouped.len();
+            let pairs = Mat::from_fn(
+                n,
+                2,
+                |i, j| {
+                    if j == 0 { if_theta[i] } else { psi_max_bias[i] }
+                },
+            );
+            let (_, grouped) = so_linalg::group_sum_rows(pairs.as_ref(), cl)?;
+            let g = grouped.nrows();
             if g < 2 {
                 return Err(SoError::InsufficientObservations {
                     context: "dml_sensitivity_bounds clustered variance".to_owned(),
@@ -3214,15 +3099,12 @@ pub fn dml_sensitivity_bounds(
             }
             let gf = g as f64;
             let scale = (gf / (gf - 1.0)) / (nf * nf);
-            let mut s_tt = 0.0_f64;
-            let mut s_ts = 0.0_f64;
-            let mut s_ss = 0.0_f64;
-            for &(ag, bg) in grouped.values() {
-                s_tt += ag * ag;
-                s_ts += ag * bg;
-                s_ss += bg * bg;
-            }
-            (s_tt * scale, s_ts * scale, s_ss * scale)
+            let gram = safe_gram_xtx(grouped.as_ref())?;
+            (
+                gram[(0, 0)] * scale,
+                gram[(0, 1)] * scale,
+                gram[(1, 1)] * scale,
+            )
         }
     };
 
@@ -3857,34 +3739,16 @@ impl DmlApo {
                 }
             }
 
-            let mut vcov = Mat::<f64>::zeros(k_levels, k_levels);
-            match config.clusters.as_deref() {
+            let psi_mat = Mat::from_fn(n, k_levels, |i, k| psi[k][i]);
+            let vcov = match config.clusters.as_deref() {
                 None => {
-                    let inv_n2 = 1.0 / (nf * nf);
-                    for r in 0..k_levels {
-                        for c in r..k_levels {
-                            let cov = psi[r]
-                                .iter()
-                                .zip(psi[c].iter())
-                                .map(|(&a, &b)| a * b)
-                                .sum::<f64>()
-                                * inv_n2;
-                            vcov[(r, c)] = cov;
-                            vcov[(c, r)] = cov;
-                        }
-                    }
+                    let mut m = safe_gram_xtx(psi_mat.as_ref())?;
+                    so_linalg::mat_scal_in_place(1.0 / (nf * nf), m.as_mut())?;
+                    m
                 }
                 Some(cl) => {
-                    let mut grouped: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
-                    for (i, &gid) in cl.iter().enumerate() {
-                        let entry = grouped
-                            .entry(gid)
-                            .or_insert_with(|| vec![0.0_f64; k_levels]);
-                        for (slot, psi_k) in entry.iter_mut().zip(psi.iter()) {
-                            *slot += psi_k[i];
-                        }
-                    }
-                    let g = grouped.len();
+                    let (_, grouped) = so_linalg::group_sum_rows(psi_mat.as_ref(), cl)?;
+                    let g = grouped.nrows();
                     if g < 2 {
                         return Err(SoError::InsufficientObservations {
                             context: "DmlApo::fit_all clustered variance".to_owned(),
@@ -3893,20 +3757,11 @@ impl DmlApo {
                         });
                     }
                     let gf = g as f64;
-                    let scale = (gf / (gf - 1.0)) / (nf * nf);
-                    for s_vec in grouped.values() {
-                        for r in 0..k_levels {
-                            for c in r..k_levels {
-                                let contrib = scale * s_vec[r] * s_vec[c];
-                                vcov[(r, c)] += contrib;
-                                if r != c {
-                                    vcov[(c, r)] += contrib;
-                                }
-                            }
-                        }
-                    }
+                    let mut m = safe_gram_xtx(grouped.as_ref())?;
+                    so_linalg::mat_scal_in_place((gf / (gf - 1.0)) / (nf * nf), m.as_mut())?;
+                    m
                 }
-            }
+            };
 
             let std_error: Vec<f64> = (0..k_levels)
                 .map(|k| vcov[(k, k)].max(0.0).sqrt())
@@ -3923,5 +3778,150 @@ impl DmlApo {
         }
 
         aggregate_dml_reps(reps, config.alpha)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solve_plr_jacobian_dyadic_scaling_zero_ulp_mantissa_invariance() {
+        let v_cols = vec![
+            vec![1.25, -0.75, 2.5, -1.5, 0.5, -2.25, 1.75, -0.25],
+            vec![-0.5, 1.5, -0.75, 2.0, -1.25, 0.25, -1.0, 1.75],
+        ];
+        let a_cols = vec![
+            vec![0.75, -1.25, 1.5, -0.5, 1.25, -1.75, 0.5, -0.75],
+            vec![-1.0, 0.5, -1.25, 1.5, -0.75, 1.0, -0.25, 1.25],
+        ];
+        let y_rhs = vec![2.25, -1.5, 3.0, -0.75, 1.5, -2.5, 0.5, 1.25];
+
+        let (j0, rhs0, _, _) = assemble_plr_jacobian(&y_rhs, &v_cols, &a_cols).unwrap();
+        let (theta0, j_inv0) = solve_plr_jacobian(&y_rhs, &v_cols, &a_cols, "base").unwrap();
+
+        // Dyadic scaling D -> 2^200 D, Y -> 2^-150 Y must preserve every mantissa bit (0 ULP).
+        let s_d = 2.0_f64.powi(200);
+        let s_y = 2.0_f64.powi(-150);
+        let v_scaled: Vec<Vec<f64>> = v_cols
+            .iter()
+            .map(|c| c.iter().map(|&x| x * s_d).collect())
+            .collect();
+        let a_scaled: Vec<Vec<f64>> = a_cols
+            .iter()
+            .map(|c| c.iter().map(|&x| x * s_d).collect())
+            .collect();
+        let y_scaled: Vec<f64> = y_rhs.iter().map(|&x| x * s_y).collect();
+
+        let (j1, rhs1, _, _) = assemble_plr_jacobian(&y_scaled, &v_scaled, &a_scaled).unwrap();
+        let (theta1, j_inv1) =
+            solve_plr_jacobian(&y_scaled, &v_scaled, &a_scaled, "scaled").unwrap();
+
+        for r in 0..2 {
+            assert_eq!(
+                ((rhs1[r] / s_d) / s_y).to_bits(),
+                rhs0[r].to_bits(),
+                "rhs[{r}] mantissa changed under dyadic scaling"
+            );
+            assert_eq!(
+                ((theta1[r] * s_d) / s_y).to_bits(),
+                theta0[r].to_bits(),
+                "theta[{r}] mantissa changed under dyadic scaling"
+            );
+            for c in 0..2 {
+                assert_eq!(
+                    ((j1[(r, c)] / s_d) / s_d).to_bits(),
+                    j0[(r, c)].to_bits(),
+                    "j_mat[({r}, {c})] mantissa changed under dyadic scaling"
+                );
+                assert_eq!(
+                    (j_inv1[(r, c)] * s_d * s_d).to_bits(),
+                    j_inv0[(r, c)].to_bits(),
+                    "j_inv[({r}, {c})] mantissa changed under dyadic scaling"
+                );
+            }
+        }
+
+        // Exact reference check (<= 1 ULP): J = -I_2 * (1/2), rhs = -[3/2, -5/2] => theta = [3, -5].
+        let v_ref = vec![vec![1.0, 0.0, 1.0, 0.0], vec![0.0, 1.0, 0.0, 1.0]];
+        let a_ref = v_ref.clone();
+        let y_ref = vec![3.0, -5.0, 3.0, -5.0];
+        let (theta_ref, _) = solve_plr_jacobian(&y_ref, &v_ref, &a_ref, "exact_ref").unwrap();
+        assert!((theta_ref[0] - 3.0).abs() <= f64::EPSILON * 3.0);
+        assert!((theta_ref[1] + 5.0).abs() <= f64::EPSILON * 5.0);
+    }
+
+    #[test]
+    fn solve_plr_jacobian_18_digit_cancellation_recovers_exact_one() {
+        // 18-digit cancellation in y_rhs: sum([1e18, 1.0, -1e18]) == 1.0 exactly.
+        let v_cols = vec![vec![1.0, 1.0, 1.0]];
+        let a_cols = vec![vec![1.0, 0.0, 0.0]];
+        let y_rhs = vec![1e18, 1.0, -1e18];
+
+        let (j_mat, rhs, _, _) = assemble_plr_jacobian(&y_rhs, &v_cols, &a_cols).unwrap();
+        assert_eq!(-rhs[0] * 3.0, 1.0);
+        assert_eq!(-j_mat[(0, 0)] * 3.0, 1.0);
+        let (theta, _) = solve_plr_jacobian(&y_rhs, &v_cols, &a_cols, "cancel_y").unwrap();
+        assert_eq!(theta[0], 1.0);
+
+        // 18-digit cancellation in Jacobian column a_cols: sum([1e18, 1.0, -1e18]) == 1.0 exactly.
+        let a_cancel = vec![vec![1e18, 1.0, -1e18]];
+        let y_unit = vec![1.0, 0.0, 0.0];
+        let (j_cancel, rhs_unit, _, _) =
+            assemble_plr_jacobian(&y_unit, &v_cols, &a_cancel).unwrap();
+        assert_eq!(-j_cancel[(0, 0)] * 3.0, 1.0);
+        assert_eq!(-rhs_unit[0] * 3.0, 1.0);
+    }
+
+    #[test]
+    fn dml_sensitivity_bounds_handles_subnormal_psi_max_bias_at_n512() {
+        let n = 512usize;
+        let psi_a = vec![-1.0_f64; n];
+        let tiny_vec: Vec<f64> = (0..n)
+            .map(|i| if i % 2 == 0 { 1e-170 } else { -1e-170 })
+            .collect();
+        let elems = DmlSensitivityElements {
+            sigma2: 1.0,
+            nu2: 1.0,
+            psi_sigma2: tiny_vec.clone(),
+            psi_nu2: tiny_vec.clone(),
+            riesz_rep: vec![1.0; n],
+        };
+        let cfg = DmlSensitivityConfig::default();
+
+        // Case 1: O(1) score with ~1e-170 psi_max_bias (self-dot of psi_max_bias underflows < 2^-1075 at n = 512).
+        let psi_unit: Vec<f64> = (0..n)
+            .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
+            .collect();
+        let res_unit = dml_sensitivity_bounds(2.0, &psi_unit, &psi_a, &elems, &cfg).unwrap();
+        let expected_se = 1.0 / (n as f64).sqrt();
+        assert!((res_unit.se - expected_se).abs() <= 1e-14);
+        assert!((res_unit.se_lower - expected_se).abs() <= 1e-14);
+        assert!((res_unit.se_upper - expected_se).abs() <= 1e-14);
+        assert!(res_unit.ci_lower.is_finite() && res_unit.ci_upper.is_finite());
+
+        // Case 2: Both score and psi_max_bias at ~1e-170 (cross-dot also underflows < 2^-1075 at n = 512).
+        let res_tiny = dml_sensitivity_bounds(2.0, &tiny_vec, &psi_a, &elems, &cfg).unwrap();
+        assert!(res_tiny.se.is_finite() && res_tiny.se == 0.0);
+        assert!(res_tiny.se_lower.is_finite() && res_tiny.se_upper.is_finite());
+        assert!(res_tiny.ci_lower.is_finite() && res_tiny.ci_upper.is_finite());
+
+        // Case 3: Clustered branch (Some(cl)) exercises safe_gram_xtx on nonzero subnormal-square
+        // cluster sums (+/-1.28e-168) for both O(1) and ~1e-170 scores.
+        let cfg_cl = DmlSensitivityConfig {
+            clusters: Some((0..n).map(|i| i % 4).collect()),
+            ..DmlSensitivityConfig::default()
+        };
+        let res_cl_unit = dml_sensitivity_bounds(2.0, &psi_unit, &psi_a, &elems, &cfg_cl).unwrap();
+        let expected_cl_se = (1.0_f64 / 3.0).sqrt();
+        assert!((res_cl_unit.se - expected_cl_se).abs() <= 1e-14);
+        assert!((res_cl_unit.se_lower - expected_cl_se).abs() <= 1e-14);
+        assert!((res_cl_unit.se_upper - expected_cl_se).abs() <= 1e-14);
+        assert!(res_cl_unit.ci_lower.is_finite() && res_cl_unit.ci_upper.is_finite());
+
+        let res_cl_tiny = dml_sensitivity_bounds(2.0, &tiny_vec, &psi_a, &elems, &cfg_cl).unwrap();
+        assert!(res_cl_tiny.se.is_finite() && res_cl_tiny.se == 0.0);
+        assert!(res_cl_tiny.se_lower.is_finite() && res_cl_tiny.se_upper.is_finite());
+        assert!(res_cl_tiny.ci_lower.is_finite() && res_cl_tiny.ci_upper.is_finite());
     }
 }

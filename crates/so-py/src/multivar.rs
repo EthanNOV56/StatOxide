@@ -249,8 +249,9 @@ fn parse_evt_method(name: &str) -> PyResult<EvtMethod> {
     match name.to_ascii_lowercase().as_str() {
         "mle" | "ml" => Ok(EvtMethod::Mle),
         "pwm" | "lmoments" | "l_moments" => Ok(EvtMethod::Pwm),
+        "mom" | "moments" => Ok(EvtMethod::Mom),
         other => Err(PyValueError::new_err(format!(
-            "invalid EVT method `{other}` (expected 'mle' or 'pwm')"
+            "invalid EVT method `{other}` (expected 'mle', 'pwm', or 'mom')"
         ))),
     }
 }
@@ -259,6 +260,7 @@ fn evt_method_label(m: EvtMethod) -> &'static str {
     match m {
         EvtMethod::Mle => "mle",
         EvtMethod::Pwm => "pwm",
+        EvtMethod::Mom => "mom",
     }
 }
 

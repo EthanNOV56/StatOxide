@@ -9,7 +9,10 @@ use so_core::{
     Alternative, ConfInt, HypothesisTest, SoError, SoResult, SummaryTable, validate_finite_slice,
     validate_non_negative, validate_positive,
 };
-use so_linalg::{Mat, MatRef, mat_mul, validate_finite_mat};
+use so_linalg::{
+    Mat, MatRef, accurate_mean_and_residuals, dot, inf_norm, mat_mul, mat_ref_row_major,
+    mat_vec_mul, mat_vec_mul_into, mirror_lower_to_upper_in_place, syr_into, validate_finite_mat,
+};
 use so_special::NeumaierSum;
 
 use crate::cox::run_penalized_newton;
@@ -439,21 +442,17 @@ impl FineGrayPrepared {
         let n = self.n;
         let k_ev = self.target_blocks_asc.len();
 
+        let x_rm = mat_ref_row_major(&self.x_centered_rm, n, p)?;
         let mut eta = vec![0.0_f64; n];
+        mat_vec_mul_into(x_rm, beta, &mut eta)?;
         let mut eta_shift = f64::NEG_INFINITY;
-        for (i, slot) in eta.iter_mut().enumerate() {
-            let row = self.row(i);
-            let mut lin = 0.0_f64;
-            for (&xij, &bj) in row.iter().zip(beta.iter()) {
-                lin += xij * bj;
-            }
+        for &lin in &eta {
             if !lin.is_finite() || lin.abs() > 500.0 {
                 return Err(SoError::NumericalInstability(
                     "Fine-Gray linear predictor overflowed safe exp range".to_owned(),
                 ));
             }
             eta_shift = eta_shift.max(lin);
-            *slot = lin;
         }
 
         // 1. Descending pass over all subjects to build A^{(0, 1, 2)}(t_k) for k = k_ev-1..0.
@@ -566,18 +565,14 @@ impl FineGrayPrepared {
                     let base = a * p;
                     for b in a..p {
                         let s2_ab = a2_arr[k][base + b] + gk * cur_b2[base + b];
-                        info[(a, b)] += d_k * (s2_ab / s0 - xbar[a] * xbar[b]);
+                        info[(b, a)] += d_k * (s2_ab / s0 - xbar[a] * xbar[b]);
                     }
                 }
             }
         }
 
         if need_info {
-            for a in 0..p {
-                for b in (a + 1)..p {
-                    info[(b, a)] = info[(a, b)];
-                }
-            }
+            mirror_lower_to_upper_in_place(info.as_mut())?;
         }
 
         Ok((ll, grad, info))
@@ -598,17 +593,10 @@ fn compute_fine_gray_postfit(
     let p = prep.p;
     let k_ev = prep.target_blocks_asc.len();
 
+    let x_rm = mat_ref_row_major(&prep.x_centered_rm, n, p)?;
     let mut eta = vec![0.0_f64; n];
-    for (i, slot) in eta.iter_mut().enumerate() {
-        let row = prep.row(i);
-        *slot = row.iter().zip(beta.iter()).map(|(&x, &b)| x * b).sum();
-    }
-    let mean_linpred: f64 = prep
-        .x_mean
-        .iter()
-        .zip(beta.iter())
-        .map(|(&m, &b)| m * b)
-        .sum();
+    mat_vec_mul_into(x_rm, beta, &mut eta)?;
+    let mean_linpred = dot(&prep.x_mean, beta)?;
     let uncenter_scale = (-mean_linpred).exp();
 
     // 1. Recompute S^{(0)}(t_k) and xbar(t_k) at beta_hat (without eta_shift so baseline scale is exact).
@@ -829,20 +817,25 @@ fn compute_fine_gray_postfit(
     // 5. Assemble sandwich covariance V_FG = I^{-1} (sum_i u_i u_i^T) I^{-1}.
     let mut meat = Mat::<f64>::zeros(p, p);
     for u in &total_score {
-        for a in 0..p {
-            for b in a..p {
-                meat[(a, b)] += u[a] * u[b];
+        if let Err(err) = syr_into(1.0, meat.as_mut(), 1.0, u) {
+            if matches!(err, SoError::NumericalInstability(_)) && inf_norm(u) <= 1e100 {
+                for a in 0..p {
+                    for b in a..p {
+                        let v = u[a] * u[b];
+                        meat[(a, b)] += v;
+                        if a != b {
+                            meat[(b, a)] += v;
+                        }
+                    }
+                }
+            } else {
+                return Err(err);
             }
-        }
-    }
-    for a in 0..p {
-        for b in (a + 1)..p {
-            meat[(b, a)] = meat[(a, b)];
         }
     }
     let tmp = mat_mul(inv_info, meat.as_ref())?;
     let mut robust_vcov = mat_mul(tmp.as_ref(), inv_info)?;
-    symmetrize(&mut robust_vcov);
+    symmetrize(&mut robust_vcov)?;
 
     Ok((
         baseline_times,
@@ -930,23 +923,21 @@ impl FineGrayModel {
             .collect();
 
         // Center covariates for overflow-safe linear predictor.
-        let n_f = n as f64;
         let mut x_mean = vec![0.0_f64; p];
+        let mut x_centered_rm = vec![0.0_f64; n * p];
+        let mut col_buf = vec![0.0_f64; n];
         for (j, mean_slot) in x_mean.iter_mut().enumerate() {
-            let mut acc = NeumaierSum::new();
-            for i in 0..n {
-                acc.add(x[(i, j)]);
+            for (i, dst) in col_buf.iter_mut().enumerate() {
+                *dst = x[(i, j)];
             }
-            *mean_slot = acc.sum() / n_f;
-        }
-        let mut x_centered_rm = Vec::with_capacity(n * p);
-        for i in 0..n {
-            for (j, &mj) in x_mean.iter().enumerate() {
-                x_centered_rm.push(x[(i, j)] - mj);
+            let parts = accurate_mean_and_residuals(&col_buf)?;
+            *mean_slot = parts.mean;
+            for (i, &r) in parts.residuals.iter().enumerate() {
+                x_centered_rm[i * p + j] = r;
             }
         }
         let col_scales = if config.penalizer == 0.0 {
-            compute_centered_col_scales(&x_centered_rm, n, p, None)
+            compute_centered_col_scales(&x_centered_rm, n, p, None)?
         } else {
             vec![1.0_f64; p]
         };
@@ -1059,11 +1050,11 @@ impl FineGrayModel {
         let mut naive_vcov = Mat::from_fn(p, p, |a, b| {
             (naive_vcov_eq[(a, b)] / col_scales[a]) / col_scales[b]
         });
-        symmetrize(&mut naive_vcov);
+        symmetrize(&mut naive_vcov)?;
         let mut robust_vcov = Mat::from_fn(p, p, |a, b| {
             (robust_vcov_eq[(a, b)] / col_scales[a]) / col_scales[b]
         });
-        symmetrize(&mut robust_vcov);
+        symmetrize(&mut robust_vcov)?;
 
         let std_errors = std_errors_from_vcov(robust_vcov.as_ref());
         let (z_values, p_values, conf_int) =
@@ -1092,7 +1083,7 @@ impl FineGrayModel {
             conf_int: None,
         };
         let wald_stat = match invert_info_matrix(robust_vcov_eq.as_ref()) {
-            Ok((v_inv, _)) => quad_form(&newton.beta, v_inv.as_ref()).max(0.0),
+            Ok((v_inv, _)) => quad_form(&newton.beta, v_inv.as_ref())?.max(0.0),
             Err(_) => 0.0,
         };
         let wald_test = HypothesisTest {
@@ -1154,13 +1145,13 @@ impl FineGrayFit {
         }
         validate_finite_mat("x", x)?;
         let n = x.nrows();
-        let mut out = Vec::with_capacity(n);
-        for i in 0..n {
-            let mut lin = 0.0_f64;
-            for j in 0..p {
-                lin += (x[(i, j)] - self.x_mean[j]) * self.coefficients[j];
-            }
-            out.push(lin.exp());
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let x_c = Mat::from_fn(n, p, |i, j| x[(i, j)] - self.x_mean[j]);
+        let mut out = mat_vec_mul(x_c.as_ref(), &self.coefficients)?;
+        for v in &mut out {
+            *v = v.exp();
         }
         Ok(out)
     }

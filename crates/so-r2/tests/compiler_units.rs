@@ -417,3 +417,77 @@ hardened_idioms <- function(X, y) {
     assert!(!artifact.rust_source.contains(".expect("));
     assert!(!artifact.rust_source.contains("panic!("));
 }
+
+#[test]
+fn codegen_emits_so_linalg_primitives_for_mat_ops_crossprod_scale_and_hessian() {
+    let src = r#"
+linalg_emit_test <- function(A, B, y) {
+  C <- A + B
+  D <- C - B
+  cp <- crossprod(D, y)
+  sc <- scale(D, center = FALSE, scale = TRUE)
+  obj <- function(par) {
+    -sum((par - cp)^2)
+  }
+  fit <- optim(c(0.0, 0.0), obj, method = "BFGS", control = list(fnscale = -1), hessian = TRUE)
+  list(par = fit$par, sc = sc, h = fit$hessian)
+}
+"#;
+    let mut ov = TypeOverrides::default();
+    ov.insert_spec("A=mat_f64").expect("A");
+    ov.insert_spec("B=mat_f64").expect("B");
+    ov.insert_spec("y=vec_f64").expect("y");
+
+    let cfg_graph = CodegenConfig {
+        module_name: "linalg_emit_graph".to_owned(),
+        ad_mode: AutodiffMode::ReverseGraph,
+        require_ad: true,
+        overrides: ov.clone(),
+        ..CodegenConfig::default()
+    };
+    let art_graph = compile_r_to_rust(
+        src,
+        "linalg_emit_test.R",
+        &TraceArtifact::empty("linalg_emit_test.R", "offline"),
+        &cfg_graph,
+    )
+    .expect("compile ReverseGraph");
+    assert!(art_graph.rust_source.contains("so_linalg::mat_add("));
+    assert!(art_graph.rust_source.contains("so_linalg::mat_sub("));
+    assert!(!art_graph.rust_source.contains("so_r2_mat_binop("));
+    assert!(
+        art_graph
+            .rust_source
+            .contains("so_linalg::compensated_gemv_t_into(0.0_f64, &mut out, 1.0_f64, x, y)?")
+    );
+    assert!(
+        art_graph
+            .rust_source
+            .contains("so_linalg::l2_norm(&col_buf)")
+    );
+    assert!(
+        art_graph
+            .rust_source
+            .contains("so_linalg::mat_scal_in_place(-1.0_f64, __h.as_mut())?")
+    );
+
+    let cfg_dual = CodegenConfig {
+        module_name: "linalg_emit_dual".to_owned(),
+        ad_mode: AutodiffMode::ForwardDual,
+        require_ad: true,
+        overrides: ov,
+        ..CodegenConfig::default()
+    };
+    let art_dual = compile_r_to_rust(
+        src,
+        "linalg_emit_test.R",
+        &TraceArtifact::empty("linalg_emit_test.R", "offline"),
+        &cfg_dual,
+    )
+    .expect("compile ForwardDual");
+    assert!(
+        art_dual
+            .rust_source
+            .contains("so_linalg::symmetrize(&mut __hmat)?")
+    );
+}

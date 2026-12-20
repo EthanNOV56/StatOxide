@@ -15,15 +15,53 @@ use serde::{Deserialize, Serialize};
 use so_core::{ConfInt, SoError, SoResult, SoRng, validate_non_negative, validate_positive};
 use so_dist::{ContinuousDist, Normal};
 use so_linalg::{
-    CholeskySolver, Mat, MatRef, col_ref_from_slice, col_to_vec, mat_vec_mul, validate_finite_mat,
+    CholeskySolver, L2NormAccumulator, Mat, MatRef, accurate_mean_and_residuals, axpy,
+    col_ref_from_slice, col_to_vec, dot, l2_norm, mat_max_abs, mat_vec_mul, validate_finite_mat,
 };
 use so_optim::{IpmConfig, solve_qp};
 
-use crate::utils::{exact_pow2_scale, normal_two_sided_p, symmetrize, validate_alpha};
+use crate::utils::{exact_pow2_scale, normal_two_sided_p, validate_alpha};
 
 // ============================================================================
 // Shared Simplex QP Helper
 // ============================================================================
+
+/// Minimize ||X w - y||² + ridge ||w||² on the simplex, optionally
+/// weighting feature rows. Divide the whole objective by two to avoid overflow.
+fn simplex_fit(
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    weights: Option<&[f64]>,
+    ridge: f64,
+    tol: f64,
+) -> SoResult<Vec<f64>> {
+    let mut h = match weights {
+        Some(w) => so_linalg::gram_xtwx(x, w)?,
+        None => so_linalg::gram_xtx(x)?,
+    };
+    let weighted;
+    let target = if let Some(w) = weights {
+        weighted = y
+            .iter()
+            .zip(w)
+            .map(|(&yi, &wi)| yi * wi)
+            .collect::<Vec<_>>();
+        weighted.as_slice()
+    } else {
+        y
+    };
+    let mut c = mat_vec_mul(x.transpose(), target)?;
+    for j in 0..x.ncols() {
+        c[j] = -c[j];
+        h[(j, j)] += ridge;
+        if !h[(j, j)].is_finite() {
+            return Err(SoError::NumericalInstability(
+                "simplex ridge penalty overflow".into(),
+            ));
+        }
+    }
+    solve_simplex_qp(h.as_ref(), &c, tol)
+}
 
 /// Solve $\min_{w \in \Delta^d} \frac{1}{2} w^\top H w + c^\top w$ via [`so_optim::solve_qp`].
 fn solve_simplex_qp(h_mat: MatRef<'_, f64>, c_vec: &[f64], tol: f64) -> SoResult<Vec<f64>> {
@@ -42,13 +80,13 @@ fn solve_simplex_qp(h_mat: MatRef<'_, f64>, c_vec: &[f64], tol: f64) -> SoResult
     for i in 0..d {
         scale_ref = scale_ref.max(h_mat[(i, i)].abs()).max(c_vec[i].abs());
     }
-    if !scale_ref.is_finite() || scale_ref <= 0.0 {
+    if scale_ref == 0.0 {
         return Ok(vec![1.0 / (d as f64); d]);
     }
     let s_qp = exact_pow2_scale(scale_ref);
     let inv_sqp = 1.0 / s_qp;
 
-    let mut h_sym = Mat::from_fn(d, d, |i, j| 0.5 * (h_mat[(i, j)] + h_mat[(j, i)]) * inv_sqp);
+    let mut h_sym = Mat::from_fn(d, d, |i, j| h_mat[(i, j)].midpoint(h_mat[(j, i)]) * inv_sqp);
     let c_scaled: Vec<f64> = c_vec.iter().map(|&v| v * inv_sqp).collect();
     let eq_a = Mat::from_fn(1, d, |_, _| 1.0);
     let eq_b = [1.0_f64];
@@ -322,64 +360,27 @@ fn fit_scm_single_unit(
         }
     }
 
-    // QP: min 0.5 w' (2 * (X0' V X0 + ridge I)) w + (-2 * X0' V x1)' w  s.t. 1'w = 1, w >= 0.
-    let mut h_qp = Mat::<f64>::zeros(n_donors, n_donors);
-    let mut c_qp = vec![0.0_f64; n_donors];
-    for j in 0..n_donors {
-        let mut cj = 0.0_f64;
-        for f in 0..n_features {
-            cj += v_diag[f] * x0[(f, j)] * x1[f];
-        }
-        c_qp[j] = -2.0 * cj;
-        for i in j..n_donors {
-            let mut hij = 0.0_f64;
-            for f in 0..n_features {
-                hij += v_diag[f] * x0[(f, i)] * x0[(f, j)];
-            }
-            let val = 2.0 * hij;
-            h_qp[(i, j)] = val;
-            h_qp[(j, i)] = val;
-        }
-        h_qp[(j, j)] += 2.0 * config.ridge;
-    }
+    // QP: min 0.5 w' (X0' V X0 + ridge I) w - (X0' V x1)' w  s.t. 1'w = 1, w >= 0.
+    let weights = simplex_fit(x0.as_ref(), &x1, Some(v_diag), config.ridge, config.ipm_tol)?;
 
-    let weights = solve_simplex_qp(h_qp.as_ref(), &c_qp, config.ipm_tol)?;
-
-    let mut treated_outcome = Vec::with_capacity(n_periods);
-    let mut synthetic_outcome = Vec::with_capacity(n_periods);
-    let mut att_by_period = Vec::with_capacity(n_periods);
-    for t in 0..n_periods {
-        let yt = y_panel[(treated_unit, t)];
-        let mut y_syn = 0.0_f64;
-        for (&du, &w) in donor_units.iter().zip(weights.iter()) {
-            y_syn += w * y_panel[(du, t)];
-        }
-        treated_outcome.push(yt);
-        synthetic_outcome.push(y_syn);
-        att_by_period.push(yt - y_syn);
+    let mut w_full = vec![0.0_f64; n_units];
+    for (&du, &w) in donor_units.iter().zip(weights.iter()) {
+        w_full[du] = w;
     }
+    let synthetic_outcome = mat_vec_mul(y_panel.transpose(), &w_full)?;
+    let treated_outcome: Vec<f64> = (0..n_periods).map(|t| y_panel[(treated_unit, t)]).collect();
+    let att_by_period: Vec<f64> = treated_outcome
+        .iter()
+        .zip(synthetic_outcome.iter())
+        .map(|(&yt, &ys)| yt - ys)
+        .collect();
 
     let t_pre = treat_time as f64;
     let t_post = (n_periods - treat_time) as f64;
-    let pre_mse: f64 = att_by_period[..treat_time]
-        .iter()
-        .map(|&g| g * g)
-        .sum::<f64>()
-        / t_pre;
-    let post_mse: f64 = att_by_period[treat_time..]
-        .iter()
-        .map(|&g| g * g)
-        .sum::<f64>()
-        / t_post;
     let att: f64 = att_by_period[treat_time..].iter().sum::<f64>() / t_post;
-    let pre_rmspe = pre_mse.max(0.0).sqrt();
-    let post_rmspe = post_mse.max(0.0).sqrt();
-    let mut y_max_abs = 0.0_f64;
-    for t in 0..n_periods {
-        for u in 0..n_units {
-            y_max_abs = y_max_abs.max(y_panel[(u, t)].abs());
-        }
-    }
+    let pre_rmspe = l2_norm(&att_by_period[..treat_time]) / t_pre.sqrt();
+    let post_rmspe = l2_norm(&att_by_period[treat_time..]) / t_post.sqrt();
+    let y_max_abs = mat_max_abs(y_panel)?;
     let rmspe_tol = 64.0 * f64::EPSILON * y_max_abs;
     let rmspe_ratio = if pre_rmspe > rmspe_tol {
         post_rmspe / pre_rmspe
@@ -563,24 +564,21 @@ impl SyntheticDid {
 
         // Exact power-of-two panel equilibration for scale-equivariant SDID estimation & SEs.
         let n_cells = (n_units * n_periods) as f64;
+        let y_max_abs = mat_max_abs(y_panel)?;
         let mut y_sum = 0.0_f64;
-        let mut y_max_abs = 0.0_f64;
         for t in 0..n_periods {
             for u in 0..n_units {
-                let v = y_panel[(u, t)];
-                y_sum += v;
-                y_max_abs = y_max_abs.max(v.abs());
+                y_sum += y_panel[(u, t)];
             }
         }
         let y_mean = y_sum / n_cells;
-        let mut y_ss = 0.0_f64;
+        let mut y_norm = L2NormAccumulator::new();
         for t in 0..n_periods {
             for u in 0..n_units {
-                let d = y_panel[(u, t)] - y_mean;
-                y_ss += d * d;
+                y_norm.add(y_panel[(u, t)] - y_mean);
             }
         }
-        let y_sd = (y_ss / (n_cells - 1.0).max(1.0)).sqrt();
+        let y_sd = y_norm.finish() / (n_cells - 1.0).max(1.0).sqrt();
         let scale_y = if y_sd.is_finite() && y_sd > 0.0 {
             exact_pow2_scale(y_sd)
         } else if y_max_abs.is_finite() && y_max_abs > 0.0 {
@@ -813,26 +811,7 @@ fn sdid_core(
     }
 
     let reg_u = zeta_unit * zeta_unit * (t_pre as f64);
-    let mut h_u = Mat::<f64>::zeros(n_co, n_co);
-    let mut c_u = vec![0.0_f64; n_co];
-    for j in 0..n_co {
-        let mut cj = 0.0_f64;
-        for (t, &ytc) in y_tr_c.iter().enumerate() {
-            cj += y_co_c[(t, j)] * ytc;
-        }
-        c_u[j] = -2.0 * cj;
-        for i in j..n_co {
-            let mut hij = 0.0_f64;
-            for t in 0..t_pre {
-                hij += y_co_c[(t, i)] * y_co_c[(t, j)];
-            }
-            let val = 2.0 * hij;
-            h_u[(i, j)] = val;
-            h_u[(j, i)] = val;
-        }
-        h_u[(j, j)] += 2.0 * reg_u;
-    }
-    let omega = solve_simplex_qp(h_u.as_ref(), &c_u, config.ipm_tol)?;
+    let omega = simplex_fit(y_co_c.as_ref(), &y_tr_c, None, reg_u, config.ipm_tol)?;
 
     // 3. Time weights lambda in Delta^{t_pre} (eliminating intercept lambda_0 via unit-demeaning).
     let mut y_co_post = vec![0.0_f64; n_co];
@@ -852,26 +831,7 @@ fn sdid_core(
     }
 
     let reg_t = zeta_time * zeta_time * (n_co as f64);
-    let mut h_t = Mat::<f64>::zeros(t_pre, t_pre);
-    let mut c_t = vec![0.0_f64; t_pre];
-    for j in 0..t_pre {
-        let mut cj = 0.0_f64;
-        for (i, &ypc) in y_post_c.iter().enumerate() {
-            cj += y_time_c[(i, j)] * ypc;
-        }
-        c_t[j] = -2.0 * cj;
-        for i in j..t_pre {
-            let mut hij = 0.0_f64;
-            for r in 0..n_co {
-                hij += y_time_c[(r, i)] * y_time_c[(r, j)];
-            }
-            let val = 2.0 * hij;
-            h_t[(i, j)] = val;
-            h_t[(j, i)] = val;
-        }
-        h_t[(j, j)] += 2.0 * reg_t;
-    }
-    let lambda = solve_simplex_qp(h_t.as_ref(), &c_t, config.ipm_tol)?;
+    let lambda = simplex_fit(y_time_c.as_ref(), &y_post_c, None, reg_t, config.ipm_tol)?;
 
     // 4. Weighted two-way FE SDID contrast.
     let mut y_tr_post_mean = 0.0_f64;
@@ -882,26 +842,21 @@ fn sdid_core(
     }
     y_tr_post_mean /= (n_tr * t_post) as f64;
 
-    let y_tr_pre_lam: f64 = y_tr_pre
-        .iter()
-        .zip(lambda.iter())
-        .map(|(&yt, &lt)| yt * lt)
-        .sum();
+    let y_tr_pre_lam = dot(&y_tr_pre, &lambda)?;
+    let y_co_post_om = dot(&y_co_post, &omega)?;
 
-    let y_co_post_om: f64 = y_co_post
-        .iter()
-        .zip(omega.iter())
-        .map(|(&yp, &wi)| yp * wi)
-        .sum();
-
-    let mut y_co_pre_om_lam = 0.0_f64;
+    let mut om_full = vec![0.0_f64; y_panel.nrows()];
     for (&u, &wi) in co_units.iter().zip(omega.iter()) {
-        let mut row_lam = 0.0_f64;
-        for (t, &lt) in lambda.iter().enumerate() {
-            row_lam += lt * y_panel[(u, t)];
-        }
-        y_co_pre_om_lam += wi * row_lam;
+        om_full[u] = wi;
     }
+    let y_pre_om = mat_vec_mul(
+        y_panel
+            .subcols(0, t_pre)
+            .map_err(so_linalg::map_error)?
+            .transpose(),
+        &om_full,
+    )?;
+    let y_co_pre_om_lam = dot(&y_pre_om, &lambda)?;
 
     let att = (y_tr_post_mean - y_tr_pre_lam) - (y_co_post_om - y_co_pre_om_lam);
     Ok(SdidCoreOutput {
@@ -923,9 +878,8 @@ fn sample_sd(vals: &[f64]) -> SoResult<f64> {
             actual: n,
         });
     }
-    let mean = vals.iter().sum::<f64>() / (n as f64);
-    let ss: f64 = vals.iter().map(|&v| (v - mean).powi(2)).sum();
-    Ok((ss / ((n - 1) as f64)).max(0.0).sqrt())
+    let parts = accurate_mean_and_residuals(vals)?;
+    Ok(l2_norm(&parts.residuals) / ((n - 1) as f64).sqrt())
 }
 
 // ============================================================================
@@ -1020,24 +974,21 @@ impl AugmentedSynth {
         }
         validate_finite_mat("y_panel", y_panel)?;
         let n_cells = (n_units * n_periods) as f64;
+        let y_max_abs = mat_max_abs(y_panel)?;
         let mut y_sum = 0.0_f64;
-        let mut y_max_abs = 0.0_f64;
         for t in 0..n_periods {
             for u in 0..n_units {
-                let v = y_panel[(u, t)];
-                y_sum += v;
-                y_max_abs = y_max_abs.max(v.abs());
+                y_sum += y_panel[(u, t)];
             }
         }
         let y_mean = y_sum / n_cells;
-        let mut y_ss = 0.0_f64;
+        let mut y_norm = L2NormAccumulator::new();
         for t in 0..n_periods {
             for u in 0..n_units {
-                let d = y_panel[(u, t)] - y_mean;
-                y_ss += d * d;
+                y_norm.add(y_panel[(u, t)] - y_mean);
             }
         }
-        let y_sd = (y_ss / (n_cells - 1.0).max(1.0)).sqrt();
+        let y_sd = y_norm.finish() / (n_cells - 1.0).max(1.0).sqrt();
         let scale_y = if y_sd.is_finite() && y_sd > 0.0 {
             exact_pow2_scale(y_sd)
         } else if y_max_abs.is_finite() && y_max_abs > 0.0 {
@@ -1074,7 +1025,7 @@ impl AugmentedSynth {
 
         // Pre-treatment SCM residual r_pre = Y_{1,pre} - Y_{0,pre}' w_scm (in scaled units).
         let r_pre: Vec<f64> = scm.att_by_period[..t_pre].to_vec();
-        let l2_imbalance_scm = r_pre.iter().map(|&v| v * v).sum::<f64>().sqrt() * scale_y;
+        let l2_imbalance_scm = l2_norm(&r_pre) * scale_y;
 
         // Select Ridge penalty lambda via leave-one-period-out CV if not provided (in scaled units).
         let lambda_s = match config.lambda {
@@ -1090,44 +1041,28 @@ impl AugmentedSynth {
         let lambda = lambda_s * (scale_y * scale_y);
 
         // Augmented weights: w_ascm = w_scm + X0_tilde (X0_tilde' X0_tilde + lambda_s I)^{-1} r_pre.
-        let mut gram = Mat::<f64>::zeros(t_pre, t_pre);
+        let mut gram = so_linalg::gram_xtx(x0_tilde.as_ref())?;
         for c in 0..t_pre {
-            for r in c..t_pre {
-                let mut s = 0.0_f64;
-                for j in 0..n_donors {
-                    s += x0_tilde[(j, r)] * x0_tilde[(j, c)];
-                }
-                gram[(r, c)] = s;
-                gram[(c, r)] = s;
-            }
             gram[(c, c)] += lambda_s;
         }
-        symmetrize(&mut gram);
         let chol = CholeskySolver::factor(gram.as_ref())?;
         let alpha_ridge = col_to_vec(chol.solve(col_ref_from_slice(&r_pre))?.as_ref());
         let delta_w = mat_vec_mul(x0_tilde.as_ref(), &alpha_ridge)?;
-        let ascm_weights: Vec<f64> = scm
-            .weights
-            .iter()
-            .zip(delta_w.iter())
-            .map(|(&w, &dw)| w + dw)
-            .collect();
+        let mut ascm_weights = scm.weights.clone();
+        axpy(1.0, &delta_w, &mut ascm_weights)?;
 
         let synthetic_scm: Vec<f64> = scm.synthetic_outcome.iter().map(|&v| v * scale_y).collect();
-        let mut synthetic_ascm = Vec::with_capacity(n_periods);
-        let mut att_by_period = Vec::with_capacity(n_periods);
-        for t in 0..n_periods {
-            let mut y_hat = 0.0_f64;
-            for (&du, &w) in scm.donor_units.iter().zip(ascm_weights.iter()) {
-                y_hat += w * y_panel[(du, t)];
-            }
-            synthetic_ascm.push(y_hat);
-            att_by_period.push(y_panel[(treated_unit, t)] - y_hat);
+        let mut w_full = vec![0.0_f64; n_units];
+        for (&du, &w) in scm.donor_units.iter().zip(ascm_weights.iter()) {
+            w_full[du] = w;
         }
+        let synthetic_ascm = mat_vec_mul(y_panel.transpose(), &w_full)?;
+        let att_by_period: Vec<f64> = (0..n_periods)
+            .map(|t| y_panel[(treated_unit, t)] - synthetic_ascm[t])
+            .collect();
 
-        let pre_ss_ascm: f64 = att_by_period[..t_pre].iter().map(|&g| g * g).sum();
-        let l2_imbalance_ascm = pre_ss_ascm.max(0.0).sqrt();
-        let pre_rmspe_ascm = (pre_ss_ascm / (t_pre as f64)).max(0.0).sqrt();
+        let l2_imbalance_ascm = l2_norm(&att_by_period[..t_pre]);
+        let pre_rmspe_ascm = l2_imbalance_ascm / (t_pre as f64).sqrt();
         let att: f64 = att_by_period[t_pre..].iter().sum::<f64>() / ((n_periods - t_pre) as f64);
 
         Ok(AugSynthFit {
@@ -1210,16 +1145,8 @@ fn select_ascm_lambda(
             let mean_hold = y_hold_donors.iter().sum::<f64>() / (n_donors as f64);
             let y_hold_c: Vec<f64> = y_hold_donors.iter().map(|&v| v - mean_hold).collect();
 
-            let mut gram = Mat::<f64>::zeros(k_t, k_t);
+            let mut gram = so_linalg::gram_xtx(x_sub.as_ref())?;
             for c in 0..k_t {
-                for r in c..k_t {
-                    let mut s = 0.0_f64;
-                    for j in 0..n_donors {
-                        s += x_sub[(j, r)] * x_sub[(j, c)];
-                    }
-                    gram[(r, c)] = s;
-                    gram[(c, r)] = s;
-                }
                 gram[(c, c)] += lam;
             }
             let Ok(chol) = CholeskySolver::factor(gram.as_ref()) else {
@@ -1234,7 +1161,7 @@ fn select_ascm_lambda(
             for (&du, &w) in donor_units.iter().zip(scm_weights.iter()) {
                 y_scm_hold += w * y_panel[(du, hold_t)];
             }
-            let corr: f64 = r_sub.iter().zip(eta_v.iter()).map(|(&a, &b)| a * b).sum();
+            let corr = dot(&r_sub, &eta_v)?;
             let pred = y_scm_hold + corr;
             let err = y_panel[(treated_unit, hold_t)] - pred;
             cv_err += err * err;
@@ -1245,4 +1172,28 @@ fn select_ascm_lambda(
         }
     }
     Ok(best_lam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simplex_fit_preserves_large_finite_objectives() -> SoResult<()> {
+        let scale = 1e154;
+        let design = Mat::from_fn(2, 2, |i, j| if i == j { scale } else { 0. });
+        let w = simplex_fit(
+            design.as_ref(),
+            &[scale * 0.8, scale * 0.2],
+            None,
+            0.,
+            1e-10,
+        )?;
+        assert!((w[0] - 0.8).abs() < 1e-7);
+        assert!(matches!(
+            simplex_fit(design.as_ref(), &[0.; 2], None, f64::MAX, 1e-10),
+            Err(SoError::NumericalInstability(_))
+        ));
+        Ok(())
+    }
 }

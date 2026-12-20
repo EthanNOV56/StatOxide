@@ -7,7 +7,9 @@
 
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, validate_finite_slice, validate_non_negative};
-use so_linalg::{ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, validate_finite_mat};
+use so_linalg::{
+    ColPivQrSolver, Mat, MatRef, axpy, col_ref_from_slice, col_to_vec, dot, validate_finite_mat,
+};
 
 use crate::traits::{OptimStatus, inf_norm, serde_opt_mat};
 
@@ -115,20 +117,18 @@ fn compute_eta(
 ) -> SoResult<()> {
     so_linalg::mat_vec_mul_into(x, beta, out)?;
     if let Some(off) = offset {
-        for (e, &o) in out.iter_mut().zip(off.iter()) {
-            *e += o;
-        }
+        axpy(1.0, off, out)?;
     }
     Ok(())
 }
 
-fn ridge_deviance_penalty(beta: &[f64], config: &IrlsConfig) -> f64 {
+fn ridge_deviance_penalty(beta: &[f64], config: &IrlsConfig) -> SoResult<f64> {
     if config.ridge == 0.0 {
-        return 0.0;
+        return Ok(0.0);
     }
     let start = usize::from(!config.penalize_first);
-    let sq: f64 = beta.iter().skip(start).map(|&b| b * b).sum();
-    config.ridge * sq
+    let tail = &beta[start..];
+    Ok(config.ridge * dot(tail, tail)?)
 }
 
 fn fill_weighted_qr_system(
@@ -239,7 +239,7 @@ pub fn solve_irls<M: IrlsModel + ?Sized>(
             "solve_irls: initial deviance is non-finite".to_owned(),
         ));
     }
-    let mut dev_pen = dev + ridge_deviance_penalty(&beta, config);
+    let mut dev_pen = dev + ridge_deviance_penalty(&beta, config)?;
 
     let aug_rows = if config.ridge > 0.0 { n + p } else { n };
     let mut wx = Mat::<f64>::zeros(aug_rows, p);
@@ -305,7 +305,7 @@ pub fn solve_irls<M: IrlsModel + ?Sized>(
                 && let Ok(d_try) = model.deviance(&eta_try)
                 && d_try.is_finite()
             {
-                let d_pen_try = d_try + ridge_deviance_penalty(&beta_try, config);
+                let d_pen_try = d_try + ridge_deviance_penalty(&beta_try, config)?;
                 if d_pen_try <= dev_pen + wiggle {
                     accepted = Some((d_try, d_pen_try));
                     break;

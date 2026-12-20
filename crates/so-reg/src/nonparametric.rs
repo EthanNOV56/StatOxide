@@ -10,7 +10,8 @@ use so_core::{
 use so_formula::BSplineBasis;
 use so_linalg::{
     CholeskySolver, ColPivQrSolver, Mat, accurate_mean_and_residuals, col_ref_from_slice,
-    col_to_vec, mat_mul, mat_vec_mul, solve_banded_spd,
+    col_to_vec, gram_xtwx, inf_norm, l2_norm, mat_add, mat_mul, mat_vec_mul, mat_vec_update,
+    solve_banded_spd,
 };
 use so_optim::brent_min;
 
@@ -495,18 +496,8 @@ impl KernelReg {
 
         let nf = n as f64;
         let x_parts = accurate_mean_and_residuals(x)?;
-        let max_abs_x = x.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
-        let max_r = x_parts
-            .residuals
-            .iter()
-            .fold(0.0_f64, |acc, &r| acc.max(r.abs()));
-        let x_sd = if max_r > 0.0 && max_r.is_finite() {
-            let s = so_linalg::exact_pow2_scale(max_r);
-            let ss: f64 = x_parts.residuals.iter().map(|&r| (r / s).powi(2)).sum();
-            s * (ss / (nf - 1.0)).sqrt()
-        } else {
-            0.0
-        };
+        let max_abs_x = inf_norm(x);
+        let x_sd = l2_norm(&x_parts.residuals) / (nf - 1.0).sqrt();
         if !x_sd.is_finite() || x_sd == 0.0 || x_sd <= 64.0 * f64::EPSILON * max_abs_x {
             return Err(SoError::SingularMatrix(
                 "KernelReg::fit: predictor x is constant".to_owned(),
@@ -1013,17 +1004,16 @@ impl GamFit {
                     actual: xs.len(),
                 });
             }
-            let b_mat = self.bases[s_idx].eval(xs)?;
+            let mut b_mat = self.bases[s_idx].eval(xs)?;
             let means = &self.basis_col_means[s_idx];
             let coefs = &self.smooth_coefs[s_idx];
             let k = coefs.len();
-            for (i, e_slot) in eta.iter_mut().enumerate() {
-                let mut acc = 0.0_f64;
-                for j in 0..k {
-                    acc += (b_mat[(i, j)] - means[j]) * coefs[j];
+            for (j, &mj) in means.iter().enumerate().take(k) {
+                for i in 0..n {
+                    b_mat[(i, j)] -= mj;
                 }
-                *e_slot += acc;
             }
+            mat_vec_update(1.0, &mut eta, 1.0, b_mat.as_ref(), coefs)?;
         }
         Ok(eta.into_iter().map(|e| self.link.inv_link(e)).collect())
     }
@@ -1037,14 +1027,12 @@ impl GamFit {
 fn sum_to_zero_nullspace(col_means: &[f64]) -> Mat<f64> {
     let k = col_means.len();
     let km1 = k.saturating_sub(1);
-    let norm = col_means.iter().map(|&v| v * v).sum::<f64>().sqrt();
+    let norm = so_linalg::l2_norm(col_means);
     if norm <= 1e-15 || km1 == 0 {
         return Mat::from_fn(k, km1, |i, j| if i == j + 1 { 1.0 } else { 0.0 });
     }
     let mut v = col_means.to_vec();
-    v[0] += norm.copysign(col_means[0]);
-    let v_norm2: f64 = v.iter().map(|&x| x * x).sum();
-    let beta = 2.0 / v_norm2;
+    let (_, beta) = so_linalg::householder_reflector(&mut v);
     Mat::from_fn(k, km1, |i, j| {
         let col = j + 1;
         let delta = if i == col { 1.0 } else { 0.0 };
@@ -1126,26 +1114,15 @@ fn solve_gam_pirls(prob: &GamPirlsProblem<'_>, lambdas: &[f64]) -> SoResult<Pirl
     beta[0] = link.link(mu0_mean);
     let mut eta = mat_vec_mul(design, &beta)?;
 
-    let eval_pen_dev = |eta_v: &[f64], b_v: &[f64]| -> f64 {
+    let eval_pen_dev = |eta_v: &[f64], b_v: &[f64]| -> SoResult<f64> {
         let mut dev = 0.0_f64;
         for (&ei, &yi) in eta_v.iter().zip(y.iter()) {
             dev += family.unit_deviance(yi, link.inv_link(ei));
         }
-        let mut pen = 0.0_f64;
-        for j in 0..p_tot {
-            let bj = b_v[j];
-            if bj != 0.0 {
-                let mut col_dot = 0.0_f64;
-                for (i, &bi) in b_v.iter().enumerate() {
-                    col_dot += bi * p_tot_mat[(i, j)];
-                }
-                pen += col_dot * bj;
-            }
-        }
-        dev + pen
+        Ok(dev + crate::utils::quad_form(b_v, p_tot_mat.as_ref())?)
     };
 
-    let mut cur_pen_dev = eval_pen_dev(&eta, &beta);
+    let mut cur_pen_dev = eval_pen_dev(&eta, &beta)?;
     let mut converged = false;
     let mut iterations = 0usize;
     let mut last_xtwx = Mat::<f64>::zeros(p_tot, p_tot);
@@ -1170,27 +1147,16 @@ fn solve_gam_pirls(prob: &GamPirlsProblem<'_>, lambdas: &[f64]) -> SoResult<Pirl
         }
 
         // Form X^T W X and X^T W z.
-        let mut xtwx = Mat::<f64>::zeros(p_tot, p_tot);
-        let mut xtwz = vec![0.0_f64; p_tot];
-        for i in 0..n {
-            let wi = w_vec[i];
-            let wz = wi * z_vec[i];
-            for c in 0..p_tot {
-                let xic = design[(i, c)];
-                xtwz[c] += wz * xic;
-                let w_xic = wi * xic;
-                for r in c..p_tot {
-                    let add = w_xic * design[(i, r)];
-                    xtwx[(r, c)] += add;
-                    if r != c {
-                        xtwx[(c, r)] += add;
-                    }
-                }
-            }
-        }
+        let xtwx = gram_xtwx(design, &w_vec)?;
+        let wz_vec: Vec<f64> = w_vec
+            .iter()
+            .zip(z_vec.iter())
+            .map(|(&w, &z)| w * z)
+            .collect();
+        let xtwz = mat_vec_mul(design.transpose(), &wz_vec)?;
 
-        let mut h_mat = Mat::from_fn(p_tot, p_tot, |i, j| xtwx[(i, j)] + p_tot_mat[(i, j)]);
-        symmetrize(&mut h_mat);
+        let mut h_mat = mat_add(xtwx.as_ref(), p_tot_mat.as_ref())?;
+        symmetrize(&mut h_mat)?;
 
         let beta_cand = match CholeskySolver::factor(h_mat.as_ref()) {
             Ok(chol) => col_to_vec(chol.solve(col_ref_from_slice(&xtwz))?.as_ref()),
@@ -1214,7 +1180,11 @@ fn solve_gam_pirls(prob: &GamPirlsProblem<'_>, lambdas: &[f64]) -> SoResult<Pirl
                 .collect();
             let eta_try = mat_vec_mul(design, &b_try)?;
             if eta_try.iter().all(|&e| link.is_valid_eta_for(family, e)) {
-                let pd_try = eval_pen_dev(&eta_try, &b_try);
+                let pd_try = match eval_pen_dev(&eta_try, &b_try) {
+                    Ok(pd) => pd,
+                    Err(SoError::NumericalInstability(_)) => f64::INFINITY,
+                    Err(err) => return Err(err),
+                };
                 if pd_try.is_finite() && pd_try <= cur_pen_dev + 1e-10 * cur_pen_dev.abs().max(1.0)
                 {
                     accepted = Some((b_try, eta_try, pd_try));
@@ -1254,10 +1224,7 @@ fn solve_gam_pirls(prob: &GamPirlsProblem<'_>, lambdas: &[f64]) -> SoResult<Pirl
     let h_inv = invert_symmetric_matrix(last_h_mat.as_ref())?;
     let mut diag_hat = vec![0.0_f64; p_tot];
     for (j, slot) in diag_hat.iter_mut().enumerate() {
-        let mut acc = 0.0_f64;
-        for k in 0..p_tot {
-            acc += h_inv[(j, k)] * last_xtwx[(k, j)];
-        }
+        let acc = so_linalg::column_dot(h_inv.as_ref().transpose(), j, last_xtwx.as_ref(), j)?;
         *slot = acc.clamp(0.0, 1.0);
     }
 
@@ -1366,7 +1333,7 @@ impl GamModel {
             let s_raw = second_diff_penalty(k);
             let sz = mat_mul(s_raw.as_ref(), z_s.as_ref())?;
             let mut s_proj = mat_mul(z_s.as_ref().transpose(), sz.as_ref())?;
-            symmetrize(&mut s_proj);
+            symmetrize(&mut s_proj)?;
 
             let km1 = z_s.ncols();
             offsets.push(p_tot);

@@ -17,7 +17,10 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_autodiff::{lower_tri_index, lower_tri_len};
 use so_core::{SoError, SoResult, SoRng, validate_finite_slice, validate_positive};
-use so_linalg::{CholeskySolver, Mat, SymEigSolver, col_ref_from_slice};
+use so_linalg::{
+    CholeskySolver, EquilibratedCholesky, Mat, SymEigSolver, Workspace, col_ref_from_slice,
+    nearest_pow2_scale,
+};
 use so_optim::{DiffObjective, LbfgsConfig, OptimConfig, ScalarObjective, minimize_lbfgs};
 use so_special::logsumexp;
 
@@ -27,14 +30,6 @@ use crate::model::{LogDensity, LogDensityEval};
 
 const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;
 const HALF_ONE_PLUS_LN_2PI: f64 = 1.418_938_533_204_672_7; // 0.5 * (1 + ln(2*pi))
-
-fn exact_pow2_scale(val: f64) -> f64 {
-    if !val.is_finite() || val <= 0.0 {
-        return 1.0;
-    }
-    let exp = (val.log2().round() as i32).clamp(-1022, 1023);
-    2.0_f64.powi(exp)
-}
 
 // =============================================================================
 // Shared Helper: Assemble Single-Chain InferenceData from Approximate Draws
@@ -85,20 +80,18 @@ fn build_approx_inference_data<D: LogDensity + ?Sized>(
 }
 
 /// Evaluate $\ln \mathcal{N}(z \mid \mu, L L^\top)$ in $O(d^2)$ via forward substitution.
-fn mvn_chol_log_pdf(z: &[f64], mean: &[f64], chol_l: &Mat<f64>, log_det_l: f64) -> f64 {
-    let d = mean.len();
-    let mut sol = vec![0.0_f64; d];
-    let mut quad = 0.0_f64;
-    for i in 0..d {
-        let mut acc = z[i] - mean[i];
-        for (j, &sj) in sol.iter().enumerate().take(i) {
-            acc -= chol_l[(i, j)] * sj;
-        }
-        let si = acc / chol_l[(i, i)];
-        sol[i] = si;
-        quad += si * si;
+fn mvn_chol_log_pdf(
+    z: &[f64],
+    mean: &[f64],
+    chol_l: &Mat<f64>,
+    log_det_l: f64,
+    sol: &mut [f64],
+) -> SoResult<f64> {
+    for ((v, &zi), &mu) in sol.iter_mut().zip(z).zip(mean) {
+        *v = zi - mu;
     }
-    -(d as f64) * HALF_LN_2PI - log_det_l - 0.5 * quad
+    so_linalg::solve_lower_in_place(chol_l.as_ref(), sol)?;
+    Ok(-(mean.len() as f64) * HALF_LN_2PI - log_det_l - 0.5 * so_linalg::dot(sol, sol)?)
 }
 
 // =============================================================================
@@ -373,9 +366,7 @@ pub fn fit_advi<D: LogDensity + ?Sized>(target: &D, config: &AdviConfig) -> SoRe
         }
 
         let inv_m = 1.0 / (valid_mc as f64);
-        for g in &mut grad_phi {
-            *g *= inv_m;
-        }
+        so_linalg::scal(inv_m, &mut grad_phi);
         // Add exact entropy gradient (+1 on each log-diagonal omega_i).
         match config.mode {
             AdviMode::MeanField => {
@@ -394,12 +385,9 @@ pub fn fit_advi<D: LogDensity + ?Sized>(target: &D, config: &AdviConfig) -> SoRe
         elbo_history.push(elbo);
 
         // Global L2 gradient clipping.
-        let g_norm = grad_phi.iter().map(|&g| g * g).sum::<f64>().sqrt();
-        if g_norm > config.max_grad_norm {
-            let scale = config.max_grad_norm / g_norm;
-            for g in &mut grad_phi {
-                *g *= scale;
-            }
+        let g_norm = so_linalg::l2_norm(&grad_phi);
+        if g_norm.is_finite() && g_norm > config.max_grad_norm {
+            so_linalg::scal(config.max_grad_norm / g_norm, &mut grad_phi);
         }
 
         // Adam ascent step on ELBO.
@@ -487,6 +475,7 @@ pub fn fit_advi<D: LogDensity + ?Sized>(target: &D, config: &AdviConfig) -> SoRe
     };
 
     // Sample constrained posterior draws from fitted Gaussian q(z) = N(mean, L L^T).
+    let chol_ref = so_linalg::mat_ref_row_major(&chol_row_major, d, d)?;
     let mut draw_rng = SoRng::seed(config.seed).split_stream(1);
     let mut unc_draws = Vec::with_capacity(config.n_draws);
     let mut lps = Vec::with_capacity(config.n_draws);
@@ -494,14 +483,12 @@ pub fn fit_advi<D: LogDensity + ?Sized>(target: &D, config: &AdviConfig) -> SoRe
         for e in &mut eps_buf {
             *e = draw_rng.standard_normal();
         }
-        let mut z = vec![0.0_f64; d];
-        for i in 0..d {
-            let mut delta = 0.0_f64;
-            for (j, &ej) in eps_buf.iter().enumerate().take(i + 1) {
-                delta += chol_row_major[i * d + j] * ej;
-            }
-            z[i] = mean[i] + delta;
-        }
+        so_linalg::trmv_lower_in_place(chol_ref, &mut eps_buf)?;
+        let z: Vec<f64> = mean
+            .iter()
+            .zip(eps_buf.iter())
+            .map(|(&m, &delta)| m + delta)
+            .collect();
         let lp = eval.eval_logp(&z).unwrap_or(f64::NEG_INFINITY);
         unc_draws.push(z);
         lps.push(lp);
@@ -605,7 +592,7 @@ struct WinningGaussian {
 
 /// Form exact symmetric positive-definite L-BFGS inverse-Hessian approximation $H_k$
 /// from the retained curvature pairs `(s_j, y_j)` using exact rank-2 BFGS recursion.
-fn build_lbfgs_inv_hessian(
+pub(crate) fn build_lbfgs_inv_hessian(
     dim: usize,
     s_hist: &[Vec<f64>],
     y_hist: &[Vec<f64>],
@@ -621,8 +608,9 @@ fn build_lbfgs_inv_hessian(
     }
     let s_last = &s_hist[m - 1];
     let y_last = &y_hist[m - 1];
-    let sy_last: f64 = s_last.iter().zip(y_last.iter()).map(|(&a, &b)| a * b).sum();
-    let yy_last: f64 = y_last.iter().map(|&b| b * b).sum();
+    let sy_last = so_linalg::dot(s_last, y_last).unwrap_or(0.0);
+    let y_last_norm = so_linalg::l2_norm(y_last);
+    let yy_last = y_last_norm * y_last_norm;
     let gamma = if sy_last > 0.0 && yy_last > 0.0 && (sy_last / yy_last).is_finite() {
         (sy_last / yy_last).clamp(1e-200, 1e200)
     } else {
@@ -636,29 +624,35 @@ fn build_lbfgs_inv_hessian(
 
     let mut hy = vec![0.0_f64; dim];
     for (s, y) in s_hist.iter().zip(y_hist.iter()) {
-        let sy: f64 = s.iter().zip(y.iter()).map(|(&a, &b)| a * b).sum();
-        let sn = s.iter().map(|&a| a * a).sum::<f64>().sqrt();
-        let yn = y.iter().map(|&b| b * b).sum::<f64>().sqrt();
+        let sy = so_linalg::dot(s, y).unwrap_or(0.0);
+        let sn = so_linalg::l2_norm(s);
+        let yn = so_linalg::l2_norm(y);
         if !sy.is_finite() || sn <= 0.0 || yn <= 0.0 || sy <= 1e-12 * sn * yn {
             continue;
         }
         let rho = 1.0 / sy;
-        for (i, hyi) in hy.iter_mut().enumerate().take(dim) {
-            let mut acc = 0.0_f64;
-            for (j, &yj) in y.iter().enumerate().take(dim) {
-                acc += h[(i, j)] * yj;
-            }
-            *hyi = acc;
+        if so_linalg::symv_into(0.0, &mut hy, 1.0, h.as_ref(), y).is_err() {
+            continue;
         }
-        let yhy: f64 = y.iter().zip(hy.iter()).map(|(&a, &b)| a * b).sum();
+        let yhy = so_linalg::dot(y, &hy).unwrap_or(f64::NAN);
+        if !yhy.is_finite() {
+            continue;
+        }
         let coef = 1.0 + rho * yhy;
-        for j in 0..dim {
-            let sj = s[j];
-            let hyj = hy[j];
-            for i in j..dim {
-                let updated = h[(i, j)] + rho * (coef * s[i] * sj - (hy[i] * sj + s[i] * hyj));
-                h[(i, j)] = updated;
-                h[(j, i)] = updated;
+        let mut h_next = h.clone();
+        if so_linalg::syr_into(1.0, h_next.as_mut(), rho * coef, s).is_ok()
+            && so_linalg::syr2_into(1.0, h_next.as_mut(), -rho, s, &hy).is_ok()
+        {
+            h = h_next;
+        } else {
+            for j in 0..dim {
+                let sj = s[j];
+                let hyj = hy[j];
+                for i in j..dim {
+                    let updated = h[(i, j)] + rho * (coef * s[i] * sj - (hy[i] * sj + s[i] * hyj));
+                    h[(i, j)] = updated;
+                    h[(j, i)] = updated;
+                }
             }
         }
     }
@@ -671,27 +665,24 @@ fn factor_spd_cov(cov: &Mat<f64>) -> SoResult<(Mat<f64>, f64)> {
     let d = cov.nrows();
     let mut diag_ok = true;
     let mut scales = Vec::with_capacity(d);
-    let mut trace_sum = 0.0_f64;
     for i in 0..d {
         let v = cov[(i, i)];
         if !v.is_finite() || v <= 0.0 {
             diag_ok = false;
             scales.push(1.0);
         } else {
-            trace_sum += v;
-            scales.push(exact_pow2_scale(v.sqrt()).recip());
+            scales.push(nearest_pow2_scale(v.sqrt()).recip());
         }
     }
     if diag_ok {
-        let c = Mat::from_fn(d, d, |i, j| {
-            scales[i] * (0.5 * (cov[(i, j)] + cov[(j, i)])) * scales[j]
-        });
+        let mut c = Mat::from_fn(d, d, |i, j| scales[i] * cov[(i, j)] * scales[j]);
+        so_linalg::symmetrize(&mut c)?;
         let chol_c = match CholeskySolver::factor(c.as_ref()) {
             Ok(ch) => ch,
             Err(_) => {
-                let evd = SymEigSolver::factor(c.as_ref())?;
-                let psd_c = evd.nearest_psd(1e-12)?;
-                CholeskySolver::factor(psd_c.as_ref())?
+                let mut ws = Workspace::new();
+                SymEigSolver::nearest_psd_in_place(c.as_mut(), 1e-12, &mut ws)?;
+                CholeskySolver::factor(c.as_ref())?
             }
         };
         let lc = chol_c.lower_factor();
@@ -707,19 +698,10 @@ fn factor_spd_cov(cov: &Mat<f64>) -> SoResult<(Mat<f64>, f64)> {
         return Ok((l_mat, log_det_l));
     }
 
-    let trace_avg = (trace_sum / (d as f64)).max(1e-300);
-    let evd = SymEigSolver::factor(cov.as_ref())?;
-    let psd = evd.nearest_psd(1e-12 * trace_avg)?;
+    let psd = SymEigSolver::nearest_psd_with_rel_floor(cov.as_ref(), 1e-300, 1e-12)?;
     let ch = CholeskySolver::factor(psd.as_ref())?;
-    let l = ch.lower_factor();
-    let mut l_mat = Mat::<f64>::zeros(d, d);
-    let mut log_det_l = 0.0_f64;
-    for i in 0..d {
-        for j in 0..=i {
-            l_mat[(i, j)] = l[(i, j)];
-        }
-        log_det_l += l[(i, i)].ln();
-    }
+    let log_det_l = 0.5 * ch.log_det();
+    let l_mat = ch.lower_factor().to_owned_mat();
     Ok((l_mat, log_det_l))
 }
 
@@ -731,7 +713,7 @@ fn estimate_initial_inv_hess_diag(
     eval: &mut dyn LogDensityEval,
 ) -> Vec<f64> {
     let d = z.len();
-    let g_inf = g_neg.iter().map(|g| g.abs()).fold(0.0_f64, f64::max);
+    let g_inf = so_linalg::inf_norm(g_neg);
     let fallback_scale = if g_inf > 0.0 && g_inf.is_finite() {
         (1.0 / g_inf).clamp(1e-200, 1e200)
     } else {
@@ -836,23 +818,20 @@ fn run_single_pathfinder_path<D: LogDensity + ?Sized>(
             };
             // Zhang et al. (2022) Eq. 4 quasi-Newton center: mu = z - Sigma * grad(-logp).
             let mut mu = vec![0.0_f64; d];
-            for i in 0..d {
-                let mut step = 0.0_f64;
-                for (j, &gj) in g_cur.iter().enumerate().take(d) {
-                    step += cov[(i, j)] * gj;
-                }
-                mu[i] = z_cur[i] - step;
+            if so_linalg::symv_into(0.0, &mut mu, -1.0, cov.as_ref(), g_cur).is_err()
+                || so_linalg::axpy(1.0, z_cur, &mut mu).is_err()
+            {
+                return;
             }
             let entropy = (d as f64) * HALF_ONE_PLUS_LN_2PI + log_det_l;
             let mut lp_sum = 0.0_f64;
             let mut ok_count = 0usize;
             for eps in &probes {
-                for i in 0..d {
-                    let mut delta = 0.0_f64;
-                    for (j, &ej) in eps.iter().enumerate().take(i + 1) {
-                        delta += l_mat[(i, j)] * ej;
-                    }
-                    z_probe[i] = mu[i] + delta;
+                z_probe.copy_from_slice(eps);
+                if so_linalg::trmv_lower_in_place(l_mat.as_ref(), &mut z_probe).is_err()
+                    || so_linalg::axpy(1.0, &mu, &mut z_probe).is_err()
+                {
+                    continue;
                 }
                 if let Ok(lp) = ev.eval_logp(&z_probe)
                     && lp.is_finite()
@@ -878,17 +857,13 @@ fn run_single_pathfinder_path<D: LogDensity + ?Sized>(
     evaluate_candidate(&z, &g_neg, &h_init, eval.as_mut());
 
     for iter in 0..config.max_iter {
-        let g_inf = g_neg.iter().map(|g| g.abs()).fold(0.0_f64, f64::max);
+        let g_inf = so_linalg::inf_norm(&g_neg);
         // Compute L-BFGS search direction p = -H_k g_k.
         let h_cur = build_lbfgs_inv_hessian(d, &s_hist, &y_hist, &init_diag);
-        for (i, di) in dir.iter_mut().enumerate().take(d) {
-            let mut acc = 0.0_f64;
-            for (j, &gj) in g_neg.iter().enumerate().take(d) {
-                acc += h_cur[(i, j)] * gj;
-            }
-            *di = -acc;
+        if so_linalg::symv_into(0.0, &mut dir, -1.0, h_cur.as_ref(), &g_neg).is_err() {
+            dir.fill(0.0);
         }
-        let mut dg: f64 = dir.iter().zip(g_neg.iter()).map(|(&a, &b)| a * b).sum();
+        let mut dg = so_linalg::dot(&dir, &g_neg).unwrap_or(f64::NAN);
         let newton_dec = (-dg).max(0.0).sqrt();
         if g_inf == 0.0 || (iter > 0 && g_inf <= config.grad_tol && newton_dec <= config.grad_tol) {
             break;
@@ -897,12 +872,13 @@ fn run_single_pathfinder_path<D: LogDensity + ?Sized>(
             for (di, (&gi, &hi)) in dir.iter_mut().zip(g_neg.iter().zip(init_diag.iter())) {
                 *di = -hi * gi;
             }
-            dg = dir.iter().zip(g_neg.iter()).map(|(&a, &b)| a * b).sum();
+            dg = so_linalg::dot(&dir, &g_neg).unwrap_or(f64::NAN);
             if dg >= 0.0 || !dg.is_finite() {
                 for (di, &gi) in dir.iter_mut().zip(g_neg.iter()) {
                     *di = -gi;
                 }
-                dg = -g_neg.iter().map(|&g| g * g).sum::<f64>();
+                let g_norm = so_linalg::l2_norm(&g_neg);
+                dg = -(g_norm * g_norm);
             }
         }
 
@@ -940,9 +916,9 @@ fn run_single_pathfinder_path<D: LogDensity + ?Sized>(
             .zip(g_neg.iter())
             .map(|(&a, &b)| a - b)
             .collect();
-        let sy: f64 = s_vec.iter().zip(y_vec.iter()).map(|(&a, &b)| a * b).sum();
-        let sn = s_vec.iter().map(|&a| a * a).sum::<f64>().sqrt();
-        let yn = y_vec.iter().map(|&a| a * a).sum::<f64>().sqrt();
+        let sy = so_linalg::dot(&s_vec, &y_vec).unwrap_or(0.0);
+        let sn = so_linalg::l2_norm(&s_vec);
+        let yn = so_linalg::l2_norm(&y_vec);
 
         z.copy_from_slice(&z_next);
         g_neg.copy_from_slice(&g_next);
@@ -968,14 +944,12 @@ fn run_single_pathfinder_path<D: LogDensity + ?Sized>(
         for e in &mut eps {
             *e = rng.standard_normal();
         }
-        let mut cand = vec![0.0_f64; d];
-        for i in 0..d {
-            let mut delta = 0.0_f64;
-            for (j, &ej) in eps.iter().enumerate().take(i + 1) {
-                delta += best_chol[(i, j)] * ej;
-            }
-            cand[i] = best_mean[i] + delta;
-        }
+        so_linalg::trmv_lower_in_place(best_chol.as_ref(), &mut eps)?;
+        let cand: Vec<f64> = best_mean
+            .iter()
+            .zip(eps.iter())
+            .map(|(&m, &delta)| m + delta)
+            .collect();
         let lp = eval.eval_logp(&cand).unwrap_or(f64::NEG_INFINITY);
         candidates.push((cand, lp));
     }
@@ -1046,6 +1020,7 @@ pub fn fit_pathfinder<D: LogDensity + ?Sized>(
     let mut pool_lp = Vec::with_capacity(paths.len() * config.draws_per_path);
     let mut log_ratios = Vec::with_capacity(paths.len() * config.draws_per_path);
     let mut comp_lqs = vec![0.0_f64; paths.len()];
+    let mut sol = vec![0.; target.dim()];
 
     for path in &paths {
         for (cand, lp) in &path.candidates {
@@ -1053,7 +1028,7 @@ pub fn fit_pathfinder<D: LogDensity + ?Sized>(
                 continue;
             }
             for (slot, comp) in comp_lqs.iter_mut().zip(paths.iter()) {
-                *slot = mvn_chol_log_pdf(cand, &comp.mean, &comp.chol_l, comp.log_det_l);
+                *slot = mvn_chol_log_pdf(cand, &comp.mean, &comp.chol_l, comp.log_det_l, &mut sol)?;
             }
             let log_q_mix = logsumexp(&comp_lqs) - ln_p;
             let lr = *lp - log_q_mix;
@@ -1243,7 +1218,7 @@ fn estimate_laplace_scales<D: LogDensity + ?Sized>(target: &D, z: &[f64]) -> Vec
         for i in 0..d {
             let p_ii = -h[(i, i)];
             if p_ii.is_finite() && p_ii > 0.0 {
-                let s = exact_pow2_scale(p_ii.sqrt().recip());
+                let s = nearest_pow2_scale(p_ii.sqrt().recip());
                 scales.push(s.clamp(1e-100, 1e100));
                 any_pos = true;
             } else {
@@ -1266,7 +1241,7 @@ fn estimate_laplace_scales<D: LogDensity + ?Sized>(target: &D, z: &[f64]) -> Vec
         let inv_h = estimate_initial_inv_hess_diag(z, &g_neg, &mut *eval);
         return inv_h
             .into_iter()
-            .map(|v| exact_pow2_scale(v.sqrt()).clamp(1e-100, 1e100))
+            .map(|v| nearest_pow2_scale(v.sqrt()).clamp(1e-100, 1e100))
             .collect();
     }
     vec![1.0_f64; d]
@@ -1296,23 +1271,15 @@ fn damped_newton_polish<D: LogDensity + ?Sized>(
     }
     let mut iters = 0usize;
     let mut converged = false;
-    let mut last_grad_metric = g.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    let mut last_grad_metric = so_linalg::inf_norm(&g);
 
     for step_idx in 0..=max_iters {
-        let h = target.hessian(&z).ok()?;
-        let mut prec = Mat::<f64>::zeros(d, d);
-        for i in 0..d {
-            for j in 0..d {
-                let pij = -0.5 * (h[(i, j)] + h[(j, i)]);
-                if !pij.is_finite() {
-                    return None;
-                }
-                prec[(i, j)] = pij;
-            }
-        }
+        let mut prec = target.hessian(&z).ok()?;
+        so_linalg::symmetrize(&mut prec).ok()?;
+        so_linalg::mat_scal_in_place(-1.0, prec.as_mut()).ok()?;
         let max_diag = (0..d).map(|i| prec[(i, i)].abs()).fold(0.0_f64, f64::max);
         let fallback_d = if max_diag > 0.0 && max_diag.is_finite() {
-            exact_pow2_scale(max_diag.sqrt()).recip()
+            nearest_pow2_scale(max_diag.sqrt()).recip()
         } else {
             1.0
         };
@@ -1320,7 +1287,7 @@ fn damped_newton_polish<D: LogDensity + ?Sized>(
             .map(|i| {
                 let diag = prec[(i, i)].abs();
                 if diag > 0.0 && diag.is_finite() {
-                    exact_pow2_scale(diag.sqrt()).recip()
+                    nearest_pow2_scale(diag.sqrt()).recip()
                 } else {
                     fallback_d
                 }
@@ -1328,7 +1295,7 @@ fn damped_newton_polish<D: LogDensity + ?Sized>(
             .collect();
         let c_p = Mat::from_fn(d, d, |i, j| d_p[i] * prec[(i, j)] * d_p[j]);
         let rhs: Vec<f64> = (0..d).map(|i| d_p[i] * g[i]).collect();
-        let scaled_g_inf = rhs.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        let scaled_g_inf = so_linalg::inf_norm(&rhs);
 
         // Undamped SPD Newton step + exact Newton decrement convergence test.
         let mut undamped_spd = false;
@@ -1338,7 +1305,7 @@ fn damped_newton_polish<D: LogDensity + ?Sized>(
             && let Ok(u_col) = chol.solve(col_ref_from_slice(&rhs))
         {
             let step: Vec<f64> = (0..d).map(|i| d_p[i] * u_col[i]).collect();
-            let g_dot_d: f64 = g.iter().zip(step.iter()).map(|(&gi, &di)| gi * di).sum();
+            let g_dot_d = so_linalg::dot(&g, &step).unwrap_or(f64::NAN);
             if step.iter().all(|v| v.is_finite()) && g_dot_d.is_finite() && g_dot_d >= 0.0 {
                 let newton_dec = g_dot_d.sqrt();
                 last_grad_metric = newton_dec.min(scaled_g_inf);
@@ -1370,7 +1337,7 @@ fn damped_newton_polish<D: LogDensity + ?Sized>(
                     && let Ok(u_col) = chol.solve(col_ref_from_slice(&rhs))
                 {
                     let step: Vec<f64> = (0..d).map(|i| d_p[i] * u_col[i]).collect();
-                    let g_dot_d: f64 = g.iter().zip(step.iter()).map(|(&gi, &di)| gi * di).sum();
+                    let g_dot_d = so_linalg::dot(&g, &step).unwrap_or(f64::NAN);
                     if step.iter().all(|v| v.is_finite()) && g_dot_d > 0.0 {
                         delta = Some(step);
                         break;
@@ -1383,7 +1350,7 @@ fn damped_newton_polish<D: LogDensity + ?Sized>(
         let Some(step) = delta else {
             break;
         };
-        let g_dot_d: f64 = g.iter().zip(step.iter()).map(|(&gi, &di)| gi * di).sum();
+        let g_dot_d = so_linalg::dot(&g, &step).unwrap_or(f64::NAN);
         if !g_dot_d.is_finite() || g_dot_d <= 0.0 {
             break;
         }
@@ -1591,87 +1558,48 @@ pub fn fit_laplace<D: LogDensity + ?Sized>(
     let mode_constrained = target.constrain(&z_hat)?;
 
     // Exact Hessian H = nabla^2 logp(z_hat), precision P = -0.5 * (H + H^T).
-    let h = target.hessian(&z_hat)?;
-    let mut prec = Mat::<f64>::zeros(d, d);
-    for i in 0..d {
-        for j in 0..d {
-            let pij = -0.5 * (h[(i, j)] + h[(j, i)]);
-            if !pij.is_finite() {
-                return Err(SoError::NumericalInstability(
-                    "fit_laplace: non-finite entry in MAP Hessian".to_owned(),
-                ));
-            }
-            prec[(i, j)] = pij;
-        }
-    }
-
-    // Strict diagonally-equilibrated SPD precision factorization (zero jitter / nearest_psd fallback).
-    let mut d_p = Vec::with_capacity(d);
-    for i in 0..d {
-        let diag = prec[(i, i)];
-        if diag <= 0.0 {
-            return Err(SoError::NumericalInstability(format!(
-                "fit_laplace: MAP Hessian is not negative-definite (precision diagonal[{i}] = {diag:.3e}; saddle point or flat direction)"
-            )));
-        }
-        d_p.push(exact_pow2_scale(diag.sqrt()).recip());
-    }
-    let c_p = Mat::from_fn(d, d, |i, j| d_p[i] * prec[(i, j)] * d_p[j]);
-    let evd = SymEigSolver::factor(c_p.as_ref())?;
-    let evals = evd.eigenvalues();
-    let lmin = evals[0];
-    let lmax = evals[d - 1];
-    if !lmin.is_finite() || !lmax.is_finite() || lmax <= 0.0 || lmin <= (d as f64) * 1e-12 * lmax {
-        return Err(SoError::NumericalInstability(format!(
-            "fit_laplace: MAP precision matrix is singular or indefinite (lmin={lmin:.3e}, lmax={lmax:.3e})"
-        )));
-    }
-    let chol_c = CholeskySolver::factor(c_p.as_ref()).map_err(|_| {
-        SoError::NumericalInstability(
-            "fit_laplace: equilibrated MAP precision matrix failed strict Cholesky factorization"
-                .to_owned(),
-        )
+    let mut prec = target.hessian(&z_hat)?;
+    so_linalg::symmetrize(&mut prec).map_err(|_| {
+        SoError::NumericalInstability("fit_laplace: non-finite entry in MAP Hessian".to_owned())
+    })?;
+    so_linalg::mat_scal_in_place(-1.0, prec.as_mut()).map_err(|_| {
+        SoError::NumericalInstability("fit_laplace: non-finite entry in MAP Hessian".to_owned())
     })?;
 
-    let sum_log_dp: f64 = d_p.iter().map(|&di| di.ln()).sum();
-    let log_det_prec = chol_c.log_det() - 2.0 * sum_log_dp;
-    let c_inv = chol_c.inverse()?;
-    let cov = Mat::from_fn(d, d, |i, j| {
-        0.5 * (c_inv[(i, j)] + c_inv[(j, i)]) * d_p[i] * d_p[j]
-    });
-    let l_c = chol_c.lower_factor();
+    // Strict diagonally-equilibrated SPD precision factorization (zero jitter / nearest_psd fallback).
+    let eq_chol = EquilibratedCholesky::factor_strict(prec.as_ref(), "fit_laplace").map_err(
+        |err| match err {
+            SoError::SingularMatrix(msg) => SoError::NumericalInstability(msg),
+            other => other,
+        },
+    )?;
+
+    let log_det_prec = eq_chol.log_det();
+    let cov = eq_chol.inverse()?;
 
     let log_marginal_likelihood =
         logp_at_mode + 0.5 * (d as f64) * (2.0 * PI).ln() - 0.5 * log_det_prec;
 
-    let mut cov_row_major = Vec::with_capacity(d * d);
-    let mut std_unconstrained = Vec::with_capacity(d);
-    for i in 0..d {
-        std_unconstrained.push(cov[(i, i)].max(0.0).sqrt());
-        for j in 0..d {
-            cov_row_major.push(cov[(i, j)]);
-        }
-    }
+    let cov_row_major = so_linalg::mat_to_row_major(cov.as_ref());
+    let std_unconstrained: Vec<f64> = (0..d).map(|i| cov[(i, i)].max(0.0).sqrt()).collect();
 
-    // Draw posterior samples via exact triangular back-substitution on precision factor:
-    // L_C^T u = eps ~ N(0, I_d), z = z_hat + D_P u => Cov(z) = D_P C_P^{-1} D_P = P^{-1}.
+    // Draw posterior samples via non-materializing equilibrated triangular back-substitution:
+    // L^T delta = eps ~ N(0, I_d), z = z_hat + delta => Cov(z) = (L L^T)^{-1} = P^{-1}.
     let mut eval = target.make_evaluator();
     let mut rng = SoRng::seed(config.seed);
-    let mut u_buf = vec![0.0_f64; d];
+    let mut eps = vec![0.0_f64; d];
     let mut unc_draws = Vec::with_capacity(config.n_draws);
     let mut lps = Vec::with_capacity(config.n_draws);
     for _ in 0..config.n_draws {
-        for u in &mut u_buf {
-            *u = rng.standard_normal();
+        for e in &mut eps {
+            *e = rng.standard_normal();
         }
-        for i in (0..d).rev() {
-            let mut acc = u_buf[i];
-            for k in (i + 1)..d {
-                acc -= l_c[(k, i)] * u_buf[k];
-            }
-            u_buf[i] = acc / l_c[(i, i)];
-        }
-        let z: Vec<f64> = (0..d).map(|i| z_hat[i] + d_p[i] * u_buf[i]).collect();
+        eq_chol.solve_upper_t_in_place(&mut eps)?;
+        let z: Vec<f64> = z_hat
+            .iter()
+            .zip(eps.iter())
+            .map(|(&m, &delta)| m + delta)
+            .collect();
         let lp = eval.eval_logp(&z).unwrap_or(f64::NEG_INFINITY);
         unc_draws.push(z);
         lps.push(lp);

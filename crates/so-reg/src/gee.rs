@@ -7,8 +7,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use so_core::{ConfInt, SoError, SoResult, SummaryTable, validate_positive};
 use so_linalg::{
-    CholeskySolver, Mat, MatRef, SymEigSolver, col_ref_from_slice, col_to_vec, mat_mul, mat_mul_t,
-    mat_vec_mul, validate_finite_mat,
+    CholeskySolver, Mat, MatRef, ProductWorkspace, SymEigSolver, col_ref_from_slice, col_to_vec,
+    gram_xtwx, inf_norm, mat_mul, mat_mul_t, mat_vec_mul, mat_vec_update, syr_into,
+    validate_finite_mat,
 };
 
 use crate::glm::{GlmConfig, GlmFamily, GlmLink, GlmModel};
@@ -415,6 +416,7 @@ impl GeeModel {
             // Assemble GEE Fisher scoring information I_0 = sum D_g^T V_g^{-1} D_g and score U.
             let mut info_mat = Mat::<f64>::zeros(p, p);
             let mut score = vec![0.0_f64; p];
+            let mut ws = ProductWorkspace::default();
 
             for rows in &clusters {
                 let m = rows.len();
@@ -433,27 +435,26 @@ impl GeeModel {
                 let mut v_g = Mat::from_fn(m, m, |a, b| {
                     scale * sqrt_v[a] * working_corr[(a, b)] * sqrt_v[b]
                 });
-                symmetrize(&mut v_g);
+                symmetrize(&mut v_g)?;
                 let chol_v = factor_cluster_cov(v_g.as_ref())?;
 
                 let vinv_d = chol_v.solve_mat(d_g.as_ref())?;
                 let vinv_e = col_to_vec(chol_v.solve(col_ref_from_slice(&resid_g))?.as_ref());
 
-                let h_g = mat_mul(d_g.as_ref().transpose(), vinv_d.as_ref())?;
-                let u_g = mat_vec_mul(d_g.as_ref().transpose(), &vinv_e)?;
-
-                for j in 0..p {
-                    score[j] += u_g[j];
-                    for i in 0..p {
-                        info_mat[(i, j)] += h_g[(i, j)];
-                    }
-                }
+                ws.mul_into(
+                    1.0,
+                    info_mat.as_mut(),
+                    1.0,
+                    d_g.as_ref().transpose(),
+                    vinv_d.as_ref(),
+                )?;
+                mat_vec_update(1.0, &mut score, 1.0, d_g.as_ref().transpose(), &vinv_e)?;
             }
-            symmetrize(&mut info_mat);
+            symmetrize(&mut info_mat)?;
 
             let inv_info = invert_symmetric_matrix(info_mat.as_ref())?;
             let step = mat_vec_mul(inv_info.as_ref(), &score)?;
-            let step_inf = step.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+            let step_inf = inf_norm(&step);
             let damp = if step_inf > 5.0 { 5.0 / step_inf } else { 1.0 };
 
             let mut max_delta = 0.0_f64;
@@ -501,6 +502,7 @@ impl GeeModel {
             (pearson_sq_sum / df_resid).max(1e-12)
         };
 
+        let mut ws_final = ProductWorkspace::default();
         for rows in &clusters {
             let m = rows.len();
             let mut d_g = Mat::<f64>::zeros(m, p);
@@ -517,26 +519,27 @@ impl GeeModel {
             let mut v_g = Mat::from_fn(m, m, |a, b| {
                 scale * sqrt_v[a] * working_corr[(a, b)] * sqrt_v[b]
             });
-            symmetrize(&mut v_g);
+            symmetrize(&mut v_g)?;
             let chol_v = factor_cluster_cov(v_g.as_ref())?;
             let vinv_d = chol_v.solve_mat(d_g.as_ref())?;
             let vinv_e = col_to_vec(chol_v.solve(col_ref_from_slice(&resid_g))?.as_ref());
-            let h_g = mat_mul(d_g.as_ref().transpose(), vinv_d.as_ref())?;
+            ws_final.mul_into(
+                1.0,
+                info_mat.as_mut(),
+                1.0,
+                d_g.as_ref().transpose(),
+                vinv_d.as_ref(),
+            )?;
             let u_g = mat_vec_mul(d_g.as_ref().transpose(), &vinv_e)?;
-            for j in 0..p {
-                for i in 0..p {
-                    info_mat[(i, j)] += h_g[(i, j)];
-                    meat_mat[(i, j)] += u_g[i] * u_g[j];
-                }
-            }
+            syr_into(1.0, meat_mat.as_mut(), 1.0, &u_g)?;
         }
-        symmetrize(&mut info_mat);
-        symmetrize(&mut meat_mat);
+        symmetrize(&mut info_mat)?;
+        symmetrize(&mut meat_mat)?;
 
         let vcov_naive = invert_symmetric_matrix(info_mat.as_ref())?;
         let tmp = mat_mul(vcov_naive.as_ref(), meat_mat.as_ref())?;
         let mut vcov = mat_mul_t(tmp.as_ref(), vcov_naive.as_ref())?;
-        symmetrize(&mut vcov);
+        symmetrize(&mut vcov)?;
 
         let std_errors = std_errors_from_vcov(vcov.as_ref());
         let naive_std_errors = std_errors_from_vcov(vcov_naive.as_ref());
@@ -544,28 +547,16 @@ impl GeeModel {
 
         // Pan (2001) QIC & QICu: QIC = -2 Q(beta_hat) + 2 tr(Omega_I * V_rob).
         let q_val = config.family.quasi_log_likelihood(y, &mu_final);
-        let mut omega_i = Mat::<f64>::zeros(p, p);
-        for i in 0..n {
-            let dmu = link.dmu_deta(eta_final[i]);
-            let var = config.family.variance(mu_final[i]).max(1e-15);
-            let wi = (dmu * dmu) / (scale * var);
-            for c in 0..p {
-                let w_xc = wi * x[(i, c)];
-                for r in c..p {
-                    let add = w_xc * x[(i, r)];
-                    omega_i[(r, c)] += add;
-                    if r != c {
-                        omega_i[(c, r)] += add;
-                    }
-                }
-            }
-        }
-        let mut trace_penalty = 0.0_f64;
-        for i in 0..p {
-            for j in 0..p {
-                trace_penalty += omega_i[(i, j)] * vcov[(j, i)];
-            }
-        }
+        let omega_weights: Vec<f64> = (0..n)
+            .map(|i| {
+                let dmu = link.dmu_deta(eta_final[i]);
+                let var = config.family.variance(mu_final[i]).max(1e-15);
+                (dmu * dmu) / (scale * var)
+            })
+            .collect();
+        let omega_i = gram_xtwx(x, &omega_weights)?;
+        let trace_penalty =
+            so_linalg::frobenius_inner(omega_i.as_ref(), vcov.as_ref().transpose())?;
         let qic = -2.0 * q_val + 2.0 * trace_penalty;
         let qic_u = -2.0 * q_val + 2.0 * (p as f64);
 

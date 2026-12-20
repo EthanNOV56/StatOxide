@@ -1441,3 +1441,477 @@ fn shrinkage_estimators_share_canonical_unity_limit_and_woodbury_safety() {
         Err(so_core::SoError::InsufficientObservations { .. })
     ));
 }
+
+#[test]
+fn low_rank_plus_diag_operators_match_dense_matvec_and_quad_form() {
+    let x = Mat::from_fn(14, 5, |i, j| {
+        let a = (i + 1) as f64;
+        let b = (j + 1) as f64;
+        (a * 0.41 + b * 0.73).sin() + 0.25 * a / b
+    });
+    let v = [1.2, -0.7, 0.5, 2.1, -1.4];
+
+    // 1. LowRankLedoitWolfResult operator vs dense ledoit_wolf_cov
+    for ddof in [0usize, 1usize] {
+        let dense = ledoit_wolf_cov_with_ddof(x.as_ref(), ddof).unwrap();
+        let lr = ledoit_wolf_cov_low_rank_with_ddof(x.as_ref(), ddof).unwrap();
+        let mv_dense = so_linalg::mat_vec_mul(dense.covariance.as_ref(), &v).unwrap();
+        let mv_lr = lr.matvec(&v).unwrap();
+        for j in 0..v.len() {
+            let rel = (mv_lr[j] - mv_dense[j]).abs() / mv_dense[j].abs().max(1.0);
+            assert!(
+                rel <= 1e-13,
+                "LW LowRankPlusDiag matvec mismatch (ddof={ddof}, j={j}): rel={rel:.3e}"
+            );
+        }
+        let q_dense = so_linalg::quad_form(&v, dense.covariance.as_ref()).unwrap();
+        let q_lr = lr.quad_form(&v).unwrap();
+        let rel_q = (q_lr - q_dense).abs() / q_dense.abs().max(1.0);
+        assert!(
+            rel_q <= 1e-13,
+            "LW LowRankPlusDiag quad_form mismatch (ddof={ddof}): rel={rel_q:.3e}"
+        );
+    }
+
+    // 2. Isotropic LowRankLedoitWolfResult preserves shrinkage == 1.0, diag_shift == mu > 0, factor == 0
+    let iso_x = mat_from_row_major(
+        &[
+            1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+            -1.0,
+        ],
+        6,
+        3,
+    )
+    .unwrap();
+    let lr_iso = ledoit_wolf_cov_low_rank_with_ddof(iso_x.as_ref(), 0).unwrap();
+    let mu_expected = 2.0 / 6.0;
+    assert_eq!(lr_iso.shrinkage, 1.0);
+    assert!((lr_iso.diag_shift - mu_expected).abs() <= 1e-15);
+    assert_eq!(frobenius_norm(lr_iso.factor.as_ref()).unwrap(), 0.0);
+    let v3 = [2.0, -3.0, 1.5];
+    let mv_iso = lr_iso.matvec(&v3).unwrap();
+    for j in 0..3 {
+        assert!((mv_iso[j] - mu_expected * v3[j]).abs() <= 1e-14);
+    }
+    let q_iso = lr_iso.quad_form(&v3).unwrap();
+    let v3_sq: f64 = v3.iter().map(|&a| a * a).sum();
+    assert!((q_iso - mu_expected * v3_sq).abs() <= 1e-14);
+
+    // 3. ProbabilisticPca::covariance_operator vs ProbabilisticPca::covariance
+    let ppca = ProbabilisticPca::fit(x.as_ref(), 2).unwrap();
+    let c_dense = ppca.covariance().unwrap();
+    let op = ppca.covariance_operator().unwrap();
+    let mv_p_dense = so_linalg::mat_vec_mul(c_dense.as_ref(), &v).unwrap();
+    let mv_p_op = op.matvec(&v).unwrap();
+    for j in 0..v.len() {
+        let rel = (mv_p_op[j] - mv_p_dense[j]).abs() / mv_p_dense[j].abs().max(1.0);
+        assert!(
+            rel <= 1e-13,
+            "PPCA LowRankPlusDiag matvec mismatch (j={j}): rel={rel:.3e}"
+        );
+    }
+    let q_p_dense = so_linalg::quad_form(&v, c_dense.as_ref()).unwrap();
+    let q_p_op = op.quad_form(&v).unwrap();
+    let rel_qp = (q_p_op - q_p_dense).abs() / q_p_dense.abs().max(1.0);
+    assert!(
+        rel_qp <= 1e-13,
+        "PPCA LowRankPlusDiag quad_form mismatch: rel={rel_qp:.3e}"
+    );
+}
+
+#[test]
+fn ledoit_wolf_ddof_three_way_parity_invariance_and_low_overlap_policy() {
+    let mut rng = SoRng::seed(14_001);
+    let t_obs = 18;
+    let n_vars = 5;
+    let x = Mat::from_fn(t_obs, n_vars, |i, j| {
+        let common = (i as f64 * 0.37).sin();
+        common * (1.0 + 0.4 * j as f64) + rng.standard_normal() * (0.5 + 0.3 * j as f64)
+    });
+
+    // 1. 3-way complete-data parity for both ddof = 0 and ddof = 1.
+    for ddof in [0usize, 1usize] {
+        let dense = ledoit_wolf_cov_with_ddof(x.as_ref(), ddof).unwrap();
+        let lr = ledoit_wolf_cov_low_rank_with_ddof(x.as_ref(), ddof).unwrap();
+        let pw =
+            ledoit_wolf_cov_pairwise_nan_with_options(x.as_ref(), 2, ddof, LowOverlapPolicy::Error)
+                .unwrap();
+
+        assert!(
+            (dense.shrinkage - lr.shrinkage).abs() <= 1e-13,
+            "ddof={ddof}: dense vs lr shrinkage"
+        );
+        assert!(
+            (dense.shrinkage - pw.shrinkage).abs() <= 1e-13,
+            "ddof={ddof}: dense vs pw shrinkage"
+        );
+        assert!(
+            (dense.target_scale - lr.target_scale).abs() <= 1e-13 * dense.target_scale.max(1.0),
+            "ddof={ddof}: dense vs lr target_scale"
+        );
+        assert!(
+            (dense.target_scale - pw.target_scale).abs() <= 1e-13 * dense.target_scale.max(1.0),
+            "ddof={ddof}: dense vs pw target_scale"
+        );
+
+        let ftf = so_linalg::gram_xtx(lr.factor.as_ref()).unwrap();
+        for i in 0..n_vars {
+            for j in 0..n_vars {
+                let rec = ftf[(i, j)] + if i == j { lr.diag_shift } else { 0.0 };
+                let scale = dense.covariance[(i, j)].abs().max(1.0);
+                assert!(
+                    (dense.covariance[(i, j)] - rec).abs() <= 1e-13 * scale,
+                    "ddof={ddof}: dense vs lr cov ({i},{j})"
+                );
+                assert!(
+                    (dense.covariance[(i, j)] - pw.covariance[(i, j)]).abs() <= 1e-13 * scale,
+                    "ddof={ddof}: dense vs pw cov ({i},{j})"
+                );
+            }
+        }
+    }
+
+    // Verify 0-config wrappers preserve exact defaults (ddof=0 for dense/lr, ddof=1 for pairwise).
+    let def_dense = ledoit_wolf_cov(x.as_ref()).unwrap();
+    let d0_dense = ledoit_wolf_cov_with_ddof(x.as_ref(), 0).unwrap();
+    assert_eq!(def_dense.shrinkage, d0_dense.shrinkage);
+    assert_eq!(def_dense.target_scale, d0_dense.target_scale);
+    let def_pw = ledoit_wolf_cov_pairwise_nan(x.as_ref(), 2).unwrap();
+    let d1_pw =
+        ledoit_wolf_cov_pairwise_nan_with_options(x.as_ref(), 2, 1, LowOverlapPolicy::Error)
+            .unwrap();
+    assert_eq!(def_pw.shrinkage, d1_pw.shrinkage);
+    assert_eq!(def_pw.target_scale, d1_pw.target_scale);
+
+    // 2. Shift & extreme scale invariance for ddof = 1.
+    // Compare X_shifted = X_q + 1e9 against X_q = (X + 1e9) - 1e9 (exact +1e9 shift with zero
+    // IEEE-754 input quantization) to verify exact Sterbenz-anchored shift invariance to 1e-13.
+    let shifted = Mat::from_fn(t_obs, n_vars, |i, j| x[(i, j)] + 1e9);
+    let x_unshifted = Mat::from_fn(t_obs, n_vars, |i, j| shifted[(i, j)] - 1e9);
+    let base_q = ledoit_wolf_cov_with_ddof(x_unshifted.as_ref(), 1).unwrap();
+    let res_shift = ledoit_wolf_cov_with_ddof(shifted.as_ref(), 1).unwrap();
+    assert!(
+        (res_shift.shrinkage - base_q.shrinkage).abs() <= 1e-13,
+        "shift invariance failed: base={} shifted={}",
+        base_q.shrinkage,
+        res_shift.shrinkage
+    );
+    for i in 0..n_vars {
+        for j in 0..n_vars {
+            let scale = base_q.covariance[(i, j)].abs().max(1.0);
+            assert!(
+                (res_shift.covariance[(i, j)] - base_q.covariance[(i, j)]).abs() <= 1e-13 * scale,
+                "shift cov invariance failed at ({i},{j})"
+            );
+        }
+    }
+    let base = ledoit_wolf_cov_with_ddof(x.as_ref(), 1).unwrap();
+    for c in [1e-100_f64, 1e100_f64] {
+        let scaled = Mat::from_fn(t_obs, n_vars, |i, j| x[(i, j)] * c);
+        let res_s = ledoit_wolf_cov_with_ddof(scaled.as_ref(), 1).unwrap();
+        assert!(
+            (res_s.shrinkage - base.shrinkage).abs() <= 1e-13,
+            "scale {c:e} shrinkage drift"
+        );
+        let c2 = c * c;
+        for i in 0..n_vars {
+            for j in 0..n_vars {
+                let want = base.covariance[(i, j)] * c2;
+                let rel = (res_s.covariance[(i, j)] - want).abs() / want.abs().max(1e-300);
+                assert!(rel <= 1e-12, "scale {c:e} cov ({i},{j}) rel={rel:.3e}");
+            }
+        }
+    }
+
+    // 3. LowOverlapPolicy::ZeroOffDiag vs Error on low off-diagonal overlap + diagonal guard.
+    let mut x_sparse = Mat::from_fn(10, 3, |i, j| {
+        (i as f64) * (j as f64 + 1.0) + 0.1 * (i % 3) as f64
+    });
+    // Make col 0 observed on rows 0..5 and col 1 observed on rows 5..10 (0 overlap!), col 2 on all 10.
+    for i in 5..10 {
+        x_sparse[(i, 0)] = f64::NAN;
+    }
+    for i in 0..5 {
+        x_sparse[(i, 1)] = f64::NAN;
+    }
+    assert!(matches!(
+        ledoit_wolf_cov_pairwise_nan_with_options(x_sparse.as_ref(), 3, 1, LowOverlapPolicy::Error),
+        Err(so_core::SoError::InsufficientObservations { .. })
+    ));
+    let zero_off = ledoit_wolf_cov_pairwise_nan_with_options(
+        x_sparse.as_ref(),
+        3,
+        1,
+        LowOverlapPolicy::ZeroOffDiag,
+    )
+    .unwrap();
+    assert!(zero_off.covariance[(0, 1)].abs() <= 1e-15);
+    let eig = so_linalg::SymEigSolver::factor(zero_off.covariance.as_ref()).unwrap();
+    assert!(
+        eig.eigenvalues()[0] >= -1e-13 * eig.eigenvalues()[2].max(1.0),
+        "ZeroOffDiag result must be PSD, got min eig {}",
+        eig.eigenvalues()[0]
+    );
+
+    // Diagonal column with < min_periods finite entries MUST still fail even under ZeroOffDiag.
+    let mut x_bad_diag = x_sparse.clone();
+    for i in 0..9 {
+        x_bad_diag[(i, 2)] = f64::NAN;
+    }
+    assert!(matches!(
+        ledoit_wolf_cov_pairwise_nan_with_options(
+            x_bad_diag.as_ref(),
+            3,
+            1,
+            LowOverlapPolicy::ZeroOffDiag
+        ),
+        Err(so_core::SoError::InsufficientObservations { .. })
+    ));
+
+    // 4. Negative guards: ddof = 2 -> InvalidInput; +-Inf -> NonFiniteInput.
+    assert!(matches!(
+        ledoit_wolf_cov_with_ddof(x.as_ref(), 2),
+        Err(so_core::SoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        ledoit_wolf_cov_low_rank_with_ddof(x.as_ref(), 2),
+        Err(so_core::SoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        ledoit_wolf_cov_pairwise_nan_with_options(x.as_ref(), 2, 2, LowOverlapPolicy::Error),
+        Err(so_core::SoError::InvalidInput(_))
+    ));
+    let mut x_inf = x.clone();
+    x_inf[(0, 0)] = f64::INFINITY;
+    assert!(matches!(
+        ledoit_wolf_cov_pairwise_nan_with_options(
+            x_inf.as_ref(),
+            2,
+            1,
+            LowOverlapPolicy::ZeroOffDiag
+        ),
+        Err(so_core::SoError::NonFiniteInput { .. })
+    ));
+}
+
+#[test]
+fn sample_cov_low_rank_parity_shift_invariance_and_guards() {
+    let x = Mat::from_fn(12, 6, |i, j| {
+        ((i + 1) as f64 * 0.53 + (j + 1) as f64 * 0.29).cos() * 2.5 + (j as f64)
+    });
+
+    for ddof in [0usize, 1usize] {
+        let factor = sample_cov_low_rank(x.as_ref(), ddof).unwrap();
+        assert_eq!(factor.nrows(), 12);
+        assert_eq!(factor.ncols(), 6);
+        let gram = so_linalg::gram_xtx(factor.as_ref()).unwrap();
+        let ref_cov = cov_matrix(x.as_ref(), ddof).unwrap();
+        for i in 0..6 {
+            for j in 0..6 {
+                let scale = ref_cov[(i, j)].abs().max(1.0);
+                assert!(
+                    (gram[(i, j)] - ref_cov[(i, j)]).abs() <= 1e-13 * scale,
+                    "sample_cov_low_rank parity failed (ddof={ddof}, {i},{j})"
+                );
+            }
+        }
+    }
+
+    // Constant-offset X_q + 1e9 exact shift invariance (zero IEEE-754 input quantization).
+    let x_shifted = Mat::from_fn(12, 6, |i, j| x[(i, j)] + 1e9);
+    let x_unshifted = Mat::from_fn(12, 6, |i, j| x_shifted[(i, j)] - 1e9);
+    let b_orig = sample_cov_low_rank(x_unshifted.as_ref(), 1).unwrap();
+    let b_shift = sample_cov_low_rank(x_shifted.as_ref(), 1).unwrap();
+    let g_orig = so_linalg::gram_xtx(b_orig.as_ref()).unwrap();
+    let g_shift = so_linalg::gram_xtx(b_shift.as_ref()).unwrap();
+    for i in 0..6 {
+        for j in 0..6 {
+            assert!(
+                (g_orig[(i, j)] - g_shift[(i, j)]).abs() <= 1e-13 * g_orig[(i, j)].abs().max(1.0),
+                "shift invariance failed at ({i},{j})"
+            );
+        }
+    }
+
+    // T = 1, ddof = 0 returns exact zero matrix.
+    let one_row = mat_from_row_major(&[3.0, -2.0, 5.0], 1, 3).unwrap();
+    let b1 = sample_cov_low_rank(one_row.as_ref(), 0).unwrap();
+    assert_eq!(frobenius_norm(b1.as_ref()).unwrap(), 0.0);
+
+    // Negative guards: t_obs <= ddof -> InsufficientObservations, non-finite -> NonFiniteInput.
+    assert!(matches!(
+        sample_cov_low_rank(one_row.as_ref(), 1),
+        Err(so_core::SoError::InsufficientObservations { .. })
+    ));
+    let mut bad = x.clone();
+    bad[(1, 1)] = f64::NAN;
+    assert!(matches!(
+        sample_cov_low_rank(bad.as_ref(), 1),
+        Err(so_core::SoError::NonFiniteInput { .. })
+    ));
+}
+
+#[test]
+fn gpd_mom_analytical_vcov_invariance_bounded_tail_and_guards() {
+    // 1. Exact Hosking-Wallis (1987) analytical V_MoM at xi = 0:
+    // y = [2 - sqrt(3), 2 + sqrt(3), 2 - sqrt(3), 2 + sqrt(3)] => y_bar = 2, s_y = 2 => r = 1, xi = 0, sigma = 2.
+    let s3 = 3.0_f64.sqrt();
+    let y_xi0 = [2.0 - s3, 2.0 + s3, 2.0 - s3, 2.0 + s3];
+    let fit0 = GpdFit::fit(&y_xi0, 0.0, EvtMethod::Mom).unwrap();
+    assert_eq!(fit0.method, EvtMethod::Mom);
+    assert!(
+        fit0.shape.abs() <= 1e-14,
+        "expected xi=0, got {}",
+        fit0.shape
+    );
+    assert!(
+        (fit0.scale - 2.0).abs() <= 1e-14,
+        "expected sigma=2, got {}",
+        fit0.scale
+    );
+    let n0 = 4.0_f64;
+    let sig0 = fit0.scale;
+    assert!((fit0.vcov[(0, 0)] - (2.0 * sig0 * sig0) / n0).abs() <= 1e-13);
+    assert!((fit0.vcov[(0, 1)] - (-sig0 / n0)).abs() <= 1e-13);
+    assert!((fit0.vcov[(1, 0)] - (-sig0 / n0)).abs() <= 1e-13);
+    assert!((fit0.vcov[(1, 1)] - (1.0 / n0)).abs() <= 1e-13);
+
+    // 2. Exact Hosking-Wallis (1987) analytical V_MoM at xi = -1:
+    // y = [1, 3, 1, 3] => y_bar = 2, s_y^2 = 4/3 => r = 3, xi = -1, sigma = 4.
+    let y_xim1 = [1.0, 3.0, 1.0, 3.0];
+    let fitm1 = GpdFit::fit(&y_xim1, 0.0, EvtMethod::Mom).unwrap();
+    assert!((fitm1.shape - (-1.0)).abs() <= 1e-14);
+    assert!((fitm1.scale - 4.0).abs() <= 1e-14);
+    let sigm1 = fitm1.scale;
+    assert!((fitm1.vcov[(0, 0)] - ((38.0 / 15.0) * sigm1 * sigm1 / n0)).abs() <= 1e-12);
+    assert!((fitm1.vcov[(0, 1)] - (-(17.0 / 5.0) * sigm1 / n0)).abs() <= 1e-12);
+    assert!((fitm1.vcov[(1, 0)] - (-(17.0 / 5.0) * sigm1 / n0)).abs() <= 1e-12);
+    assert!((fitm1.vcov[(1, 1)] - ((24.0 / 5.0) / n0)).abs() <= 1e-12);
+
+    // 3. Scale (c * data, c * u) equivariance & shift (data + c, u + c) invariance.
+    let sample = [0.2, 0.5, 1.1, 1.8, 2.4, 3.3, 4.9, 6.2, 8.5, 12.0];
+    let u = 1.0;
+    let base = GpdFit::fit(&sample, u, EvtMethod::Mom).unwrap();
+    for c in [1e-100_f64, 7.5_f64, 1e100_f64] {
+        let scaled: Vec<f64> = sample.iter().map(|&v| v * c).collect();
+        let fit_s = GpdFit::fit(&scaled, u * c, EvtMethod::Mom).unwrap();
+        assert!(
+            (fit_s.shape - base.shape).abs() <= 1e-13,
+            "scale {c:e} shape drift"
+        );
+        assert!(
+            (fit_s.scale - base.scale * c).abs() <= 1e-13 * (base.scale * c).abs(),
+            "scale {c:e} scale drift"
+        );
+        assert!(
+            (fit_s.se_shape - base.se_shape).abs() <= 1e-13,
+            "scale {c:e} se_shape drift"
+        );
+        assert!(
+            (fit_s.se_scale - base.se_scale * c).abs() <= 1e-13 * (base.se_scale * c).abs(),
+            "scale {c:e} se_scale drift"
+        );
+    }
+    let shifted: Vec<f64> = sample.iter().map(|&v| v + 1e6).collect();
+    let fit_sh = GpdFit::fit(&shifted, u + 1e6, EvtMethod::Mom).unwrap();
+    assert!((fit_sh.shape - base.shape).abs() <= 1e-10);
+    assert!((fit_sh.scale - base.scale).abs() <= 1e-10 * base.scale);
+
+    // 4. Bounded-tail sample [1.0; 9] ++ [1.6] where y_max > -sigma / xi succeeds with finite SEs.
+    let bounded = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.6];
+    let fit_b = GpdFit::fit(&bounded, 0.0, EvtMethod::Mom).unwrap();
+    assert!(fit_b.shape < 0.0);
+    assert!(1.6 > -fit_b.scale / fit_b.shape);
+    assert!(fit_b.scale > 0.0 && fit_b.scale.is_finite());
+    assert!(fit_b.se_scale > 0.0 && fit_b.se_scale.is_finite());
+    assert!(fit_b.se_shape > 0.0 && fit_b.se_shape.is_finite());
+
+    // 5. Infinite 4th moment regime (0.25 <= xi < 0.5) sets vcov & SEs to NaN cleanly.
+    let heavy = [0.1, 0.1, 0.1, 0.1, 0.1, 10.0];
+    let fit_h = GpdFit::fit(&heavy, 0.0, EvtMethod::Mom).unwrap();
+    assert!(fit_h.shape >= 0.25 && fit_h.shape < 0.5);
+    assert!(fit_h.se_scale.is_nan() && fit_h.se_shape.is_nan());
+    assert!(fit_h.vcov[(0, 0)].is_nan() && fit_h.vcov[(1, 1)].is_nan());
+
+    // 6. Negative guards: constant exceedances -> InvalidInput; GevFit(..., Mom) -> UnsupportedOperation.
+    let const_exc = [2.0, 2.0, 2.0, 2.0, 2.0];
+    assert!(matches!(
+        GpdFit::fit(&const_exc, 0.0, EvtMethod::Mom),
+        Err(so_core::SoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        GevFit::fit(&sample, EvtMethod::Mom),
+        Err(so_core::SoError::UnsupportedOperation(_))
+    ));
+}
+
+#[test]
+fn subnormal_equilibration_graphical_lasso_and_low_rank_underflow_regressions() {
+    // Finding #4a: subnormal data (~1e-310) where 1.0 / exact_pow2_scale overflows must not fail.
+    let x_sub = mat_from_row_major(&[0.0, 0.0, 1e-310, 2e-310, -1e-310, -2e-310], 3, 2).unwrap();
+    let lw_sub = ledoit_wolf_cov_with_ddof(x_sub.as_ref(), 0).unwrap();
+    assert!(lw_sub.shrinkage.is_finite() && lw_sub.target_scale.is_finite());
+    assert!(lw_sub.covariance[(0, 0)].is_finite() && lw_sub.covariance[(1, 1)].is_finite());
+    let lr_sub = ledoit_wolf_cov_low_rank_with_ddof(x_sub.as_ref(), 0).unwrap();
+    assert!(lr_sub.shrinkage.is_finite() && lr_sub.diag_shift.is_finite());
+    let b_sub = sample_cov_low_rank(x_sub.as_ref(), 1).unwrap();
+    assert!(frobenius_norm(b_sub.as_ref()).unwrap().is_finite());
+    let oas_sub = oas_cov(x_sub.as_ref()).unwrap();
+    assert!(oas_sub.shrinkage.is_finite() && oas_sub.target_scale.is_finite());
+
+    // Finding #4b: graphical_lasso on subnormal diagonal covariance must return NumericalInstability,
+    // never Ok with NaN dual_gap or Inf precision.
+    let s_sub = mat_from_row_major(&[1e-310, 0.0, 0.0, 1e-310], 2, 2).unwrap();
+    let gl_res = graphical_lasso(s_sub.as_ref(), 1.0, 1e-6, 100);
+    assert!(
+        matches!(gl_res, Err(so_core::SoError::NumericalInstability(_))),
+        "expected NumericalInstability on subnormal graphical_lasso, got {gl_res:?}"
+    );
+
+    // Finding #5: LowRankLedoitWolfResult matvec/quad_form underflow on tiny factor or tiny v.
+    let x_tiny = mat_from_row_major(&[0.0, 0.0, 1e-180, 2e-180, -1e-180, -2e-180], 3, 2).unwrap();
+    let lr_tiny = ledoit_wolf_cov_low_rank_with_ddof(x_tiny.as_ref(), 0).unwrap();
+    assert_eq!(lr_tiny.quad_form(&[1.0, 1.0]).unwrap(), 0.0);
+    let mv_tiny = lr_tiny.matvec(&[1.0, 1.0]).unwrap();
+    assert_eq!(mv_tiny.as_slice(), &[0.0, 0.0]);
+
+    let x_norm = mat_from_row_major(&[0.0, 0.0, 1.0, 2.0, -1.0, -2.0], 3, 2).unwrap();
+    let lr_norm = ledoit_wolf_cov_low_rank_with_ddof(x_norm.as_ref(), 0).unwrap();
+    assert_eq!(lr_norm.quad_form(&[1e-170, 1e-170]).unwrap(), 0.0);
+    let mv_norm = lr_norm.matvec(&[1e-170, 1e-170]).unwrap();
+    assert!(mv_norm.as_slice().iter().all(|v| v.is_finite()));
+
+    // Mixed-scale columns [O(1), O(1e-200)] must not fail in safe_gram_xtx during shrinkage cov.
+    let x_mix = mat_from_row_major(&[0.0, 0.0, 1.0, 2e-200, -1.0, -2e-200], 3, 2).unwrap();
+    let lw_mix = ledoit_wolf_cov_with_ddof(x_mix.as_ref(), 0).unwrap();
+    assert!(lw_mix.shrinkage.is_finite() && lw_mix.covariance[(0, 0)].is_finite());
+    let lr_mix = ledoit_wolf_cov_low_rank_with_ddof(x_mix.as_ref(), 0).unwrap();
+    assert!(lr_mix.shrinkage.is_finite() && lr_mix.diag_shift.is_finite());
+}
+
+#[test]
+fn gpd_mom_return_level_extreme_scale_equivariance_regression() {
+    // Finding #6: GpdFit::return_level(EvtMethod::Mom) must remain scale-equivariant across
+    // c = 1e-200 and c = 1e200 without vcov[(0,0)] = sigma^2 underflow or overflow.
+    let base = [0.0, 1.0, 2.0, 4.0, 7.0, 11.0];
+    let u = 0.5;
+    let fit_ref = GpdFit::fit(&base, u, EvtMethod::Mom).unwrap();
+    let rl_ref = fit_ref.return_level(10.0, 0.05).unwrap();
+    assert!(rl_ref.std_error.is_finite() && rl_ref.std_error > 0.0);
+
+    for c in [1e-200_f64, 1e200_f64] {
+        let scaled: Vec<f64> = base.iter().map(|&v| v * c).collect();
+        let fit_s = GpdFit::fit(&scaled, u * c, EvtMethod::Mom).unwrap();
+        let rl_s = fit_s.return_level(10.0, 0.05).unwrap();
+        assert!(
+            rl_s.level.is_finite() && rl_s.std_error.is_finite() && rl_s.std_error > 0.0,
+            "scale {c:e} produced non-finite or non-positive return level SE: {rl_s:?}"
+        );
+        let rel_lvl = (rl_s.level - rl_ref.level * c).abs() / (rl_ref.level * c).abs();
+        let rel_se = (rl_s.std_error - rl_ref.std_error * c).abs() / (rl_ref.std_error * c).abs();
+        assert!(
+            rel_lvl <= 1e-12 && rel_se <= 1e-12,
+            "scale {c:e} drift: rel_lvl={rel_lvl:.3e}, rel_se={rel_se:.3e}"
+        );
+    }
+}

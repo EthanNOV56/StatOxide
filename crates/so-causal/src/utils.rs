@@ -155,18 +155,55 @@ pub(crate) fn append_col(x: MatRef<'_, f64>, col: &[f64]) -> Mat<f64> {
     )
 }
 
-/// Quadratic form $v^\top M v$ for square matrix `m`.
-pub(crate) fn quad_form_vec(v: &[f64], m: MatRef<'_, f64>) -> f64 {
-    let p = v.len();
-    let mut acc = 0.0_f64;
-    for (i, &vi) in v.iter().enumerate().take(p) {
-        let mut row_dot = 0.0_f64;
-        for (j, &vj) in v.iter().enumerate().take(p) {
-            row_dot += m[(i, j)] * vj;
+/// Compute quadratic form $v^\top M v$, mapping benign subnormal underflow (`< 2^-1075`)
+/// to `0.0` while propagating genuine overflow and non-finite/dimension errors.
+pub(crate) fn quad_form(v: &[f64], m: MatRef<'_, f64>) -> SoResult<f64> {
+    match so_linalg::quad_form(v, m) {
+        Ok(val) => Ok(val),
+        Err(SoError::NumericalInstability(_))
+            if so_linalg::inf_norm(v) <= 1e80 && so_linalg::mat_max_abs(m)? <= 1e80 =>
+        {
+            Ok(0.0)
         }
-        acc += vi * row_dot;
+        Err(err) => Err(err),
     }
-    acc
+}
+
+/// Compute $X^\top X$, falling back on benign subnormal underflow (`< 2^-1075`) to exact
+/// column norms and bounded off-diagonal inner products while propagating genuine overflows.
+pub(crate) fn safe_gram_xtx(x: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+    match so_linalg::gram_xtx(x) {
+        Ok(g) => Ok(g),
+        Err(SoError::NumericalInstability(_)) if so_linalg::mat_max_abs(x)? <= 1e100 => {
+            let (n, p) = (x.nrows(), x.ncols());
+            let mut cols = Vec::with_capacity(p);
+            for j in 0..p {
+                let col = x.col(j).map_err(so_linalg::map_error)?;
+                let v: Vec<f64> = if let Some(slice) = col.try_as_col_major_slice() {
+                    slice.to_vec()
+                } else {
+                    (0..n).map(|i| col[(i, 0)]).collect()
+                };
+                cols.push(v);
+            }
+            let mut out = Mat::<f64>::zeros(p, p);
+            for i in 0..p {
+                let ni = so_linalg::l2_norm(&cols[i]);
+                out[(i, i)] = ni * ni;
+                for j in (i + 1)..p {
+                    let dij = match so_linalg::dot(&cols[i], &cols[j]) {
+                        Ok(v) => v,
+                        Err(SoError::NumericalInstability(_)) => 0.0,
+                        Err(err) => return Err(err),
+                    };
+                    out[(i, j)] = dij;
+                    out[(j, i)] = dij;
+                }
+            }
+            Ok(out)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Two-sided standard normal critical value $z_{1 - \alpha / 2}$.

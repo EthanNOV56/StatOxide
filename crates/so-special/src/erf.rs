@@ -169,6 +169,28 @@ pub fn erfcx(x: f64) -> f64 {
     FRAC_1_SQRT_PI / (x * f)
 }
 
+/// Computes the standard normal probability density function
+/// $\phi(x) = \frac{1}{\sqrt{2\pi}} e^{-x^2 / 2}$.
+///
+/// Uses a 26-bit significand split $x = x_0 + x_1$ (so $x_0^2$ is exact in IEEE-754 binary64)
+/// and half-exponent staging to maintain $\le 2\text{ ULP}$ accuracy across the full normal
+/// and subnormal tail range $|x| < 38.6$.
+#[inline]
+#[must_use]
+pub fn norm_pdf(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    let ax = x.abs();
+    if ax >= 38.6 {
+        return 0.0;
+    }
+    let x0 = f64::from_bits(ax.to_bits() & !0x07ff_ffff);
+    let x1 = ax - x0;
+    let h = (-0.25 * x0 * x0).exp();
+    ((INV_SQRT_2PI * (-0.5 * (ax + x0) * x1).exp()) * h) * h
+}
+
 /// Computes the standard normal cumulative distribution function $\Phi(x)$.
 #[inline]
 #[must_use]

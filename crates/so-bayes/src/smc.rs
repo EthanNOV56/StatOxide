@@ -341,31 +341,14 @@ fn weighted_covariance_and_chol(
     dim: usize,
 ) -> SoResult<(Mat<f64>, Mat<f64>)> {
     let mut mean = vec![0.0_f64; dim];
-    let mut sum_w2 = 0.0_f64;
+    let sum_w2 = so_linalg::dot(weights, weights)?;
     for (p, &w) in particles.iter().zip(weights.iter()) {
-        sum_w2 += w * w;
-        for (m, &pi) in mean.iter_mut().zip(p.iter()) {
-            *m += w * pi;
-        }
+        so_linalg::axpy(w, p, &mut mean)?;
     }
     let denom = (1.0 - sum_w2).max(1e-6);
-    let mut cov = Mat::<f64>::zeros(dim, dim);
-    for (p, &w) in particles.iter().zip(weights.iter()) {
-        for i in 0..dim {
-            let di = p[i] - mean[i];
-            for j in 0..=i {
-                let inc = w * di * (p[j] - mean[j]);
-                cov[(i, j)] += inc;
-            }
-        }
-    }
-    for i in 0..dim {
-        for j in 0..=i {
-            let v = cov[(i, j)] / denom;
-            cov[(i, j)] = v;
-            cov[(j, i)] = v;
-        }
-    }
+    let centered = Mat::from_fn(particles.len(), dim, |i, j| particles[i][j] - mean[j]);
+    let mut cov = so_linalg::gram_xtwx(centered.as_ref(), weights)?;
+    so_linalg::mat_scal_in_place(1.0 / denom, cov.as_mut())?;
 
     let trace_avg = (0..dim).map(|i| cov[(i, i)].max(0.0)).sum::<f64>() / (dim as f64);
     so_linalg::validate_finite_mat("weighted SMC covariance", cov.as_ref())?;
@@ -499,13 +482,9 @@ fn run_smc_chain<T: SmcTarget + ?Sized>(
                         for x in &mut xi {
                             *x = rng.standard_normal();
                         }
-                        for i in 0..dim {
-                            let mut delta = 0.0_f64;
-                            for (j, &xj) in xi.iter().enumerate().take(i + 1) {
-                                delta += chol_l[(i, j)] * xj;
-                            }
-                            prop[i] = particles[idx][i] + scale * delta;
-                        }
+                        so_linalg::trmv_lower_in_place(chol_l.as_ref(), &mut xi)?;
+                        prop.copy_from_slice(&particles[idx]);
+                        so_linalg::axpy(scale, &xi, &mut prop)?;
                         if let Ok((p_lp, p_ll)) = target.eval_prior_and_lik(&prop) {
                             let p_temp = p_lp + beta * p_ll;
                             if p_temp.is_finite() {
@@ -537,28 +516,11 @@ fn run_smc_chain<T: SmcTarget + ?Sized>(
                         for x in &mut p_mom {
                             *x = rng.standard_normal();
                         }
-                        for i in (0..dim).rev() {
-                            let mut acc = p_mom[i];
-                            for k in (i + 1)..dim {
-                                acc -= chol_l[(k, i)] * p_mom[k];
-                            }
-                            p_mom[i] = acc / chol_l[(i, i)];
-                        }
+                        so_linalg::solve_lower_transpose_in_place(chol_l.as_ref(), &mut p_mom)?;
 
                         // Initial kinetic energy 0.5 * p^T Sigma p
-                        for (i, vi) in vel.iter_mut().enumerate().take(dim) {
-                            let mut s = 0.0_f64;
-                            for (j, &pj) in p_mom.iter().enumerate().take(dim) {
-                                s += cov_w[(i, j)] * pj;
-                            }
-                            *vi = s;
-                        }
-                        let k0 = 0.5
-                            * p_mom
-                                .iter()
-                                .zip(vel.iter())
-                                .map(|(&a, &b)| a * b)
-                                .sum::<f64>();
+                        so_linalg::symv_into(0.0, &mut vel, 1.0, cov_w.as_ref(), &p_mom)?;
+                        let k0 = 0.5 * so_linalg::dot(&p_mom, &vel)?;
 
                         let Ok((lp0, ll0)) = target.eval_prior_and_lik_grad(
                             &particles[idx],
@@ -577,18 +539,13 @@ fn run_smc_chain<T: SmcTarget + ?Sized>(
                         let mut cur_ll = ll0;
                         let mut ok = true;
                         for _ in 0..config.hmc_leapfrog {
-                            for i in 0..dim {
-                                p_mom[i] += 0.5 * hmc_eps * g_comb[i];
-                            }
-                            for (i, vi) in vel.iter_mut().enumerate().take(dim) {
-                                let mut s = 0.0_f64;
-                                for (j, &pj) in p_mom.iter().enumerate().take(dim) {
-                                    s += cov_w[(i, j)] * pj;
-                                }
-                                *vi = s;
-                            }
-                            for i in 0..dim {
-                                prop[i] += hmc_eps * vel[i];
+                            if so_linalg::axpy(0.5 * hmc_eps, &g_comb, &mut p_mom).is_err()
+                                || so_linalg::symv_into(0.0, &mut vel, 1.0, cov_w.as_ref(), &p_mom)
+                                    .is_err()
+                                || so_linalg::axpy(hmc_eps, &vel, &mut prop).is_err()
+                            {
+                                ok = false;
+                                break;
                             }
                             match target.eval_prior_and_lik_grad(&prop, &mut g_prior, &mut g_lik) {
                                 Ok((p_lp, p_ll))
@@ -601,7 +558,11 @@ fn run_smc_chain<T: SmcTarget + ?Sized>(
                                     cur_ll = p_ll;
                                     for i in 0..dim {
                                         g_comb[i] = g_prior[i] + beta * g_lik[i];
-                                        p_mom[i] += 0.5 * hmc_eps * g_comb[i];
+                                    }
+                                    if so_linalg::axpy(0.5 * hmc_eps, &g_comb, &mut p_mom).is_err()
+                                    {
+                                        ok = false;
+                                        break;
                                     }
                                 }
                                 _ => {
@@ -613,19 +574,14 @@ fn run_smc_chain<T: SmcTarget + ?Sized>(
                         if !ok {
                             continue;
                         }
-                        for (i, vi) in vel.iter_mut().enumerate().take(dim) {
-                            let mut s = 0.0_f64;
-                            for (j, &pj) in p_mom.iter().enumerate().take(dim) {
-                                s += cov_w[(i, j)] * pj;
-                            }
-                            *vi = s;
+                        if so_linalg::symv_into(0.0, &mut vel, 1.0, cov_w.as_ref(), &p_mom).is_err()
+                        {
+                            continue;
                         }
-                        let k1 = 0.5
-                            * p_mom
-                                .iter()
-                                .zip(vel.iter())
-                                .map(|(&a, &b)| a * b)
-                                .sum::<f64>();
+                        let Ok(p_dot_v) = so_linalg::dot(&p_mom, &vel) else {
+                            continue;
+                        };
+                        let k1 = 0.5 * p_dot_v;
                         let h1 = -(cur_lp + beta * cur_ll) + k1;
                         if h1.is_finite() {
                             let log_a = (h0 - h1).min(0.0);

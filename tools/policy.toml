@@ -57,6 +57,7 @@ pyo3 = ["so-py"]
 numpy = ["so-py"]
 arborsum-core = ["so-learners"]
 arborsum-gbdt = ["so-learners"]
+arborsum-forest = ["so-learners"]
 
 [unsafe_audit]
 forbid_crates = [

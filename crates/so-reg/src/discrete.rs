@@ -9,8 +9,10 @@ use so_core::{
 };
 use so_dist::Bijector;
 use so_linalg::{
-    CholeskySolver, ColPivQrSolver, Mat, MatRef, SymEigSolver, accurate_mean_and_residuals,
-    col_ref_from_slice, col_to_vec, mat_mul, mat_mul_t, mat_vec_mul, validate_finite_mat,
+    CholeskySolver, ColPivQrSolver, Mat, MatRef, SymEigSolver, accurate_mean_and_residuals, axpy,
+    col_ref_from_slice, col_to_vec, dot, gram_xtwx, inf_norm, l2_norm, mat_axpy_in_place, mat_mul,
+    mat_mul_t, mat_ref_row_major, mat_scal_in_place, mat_vec_mul, mat_vec_mul_into,
+    validate_finite_mat,
 };
 use so_optim::{
     Bounds, DiffObjective, FiniteDiffObjective, IrlsConfig, LbfgsConfig, OptimConfig,
@@ -257,25 +259,22 @@ impl ScalarObjective for MnLogitObj<'_> {
         let n = self.x.nrows();
         let p = self.x.ncols();
         let km1 = self.n_classes - 1;
+        let theta_mat = mat_ref_row_major(theta, km1, p)?;
+        let eta_mat = mat_mul_t(self.x, theta_mat)?;
         let mut nll = 0.0_f64;
         let mut logits = vec![0.0_f64; self.n_classes];
 
         for (i, &yi) in self.y.iter().enumerate().take(n) {
             logits[0] = 0.0;
             for c in 0..km1 {
-                let mut dot = 0.0_f64;
-                let base = c * p;
-                for j in 0..p {
-                    dot += self.x[(i, j)] * theta[base + j];
-                }
-                logits[c + 1] = dot;
+                logits[c + 1] = eta_mat[(i, c)];
             }
             let lse = logsumexp(&logits);
             nll += lse - logits[yi];
         }
         if self.ridge > 0.0 {
-            let pen: f64 = theta.iter().map(|&v| v * v).sum();
-            nll += 0.5 * self.ridge * pen;
+            let nrm = l2_norm(theta);
+            nll += 0.5 * self.ridge * (nrm * nrm);
         }
         Ok(nll)
     }
@@ -286,20 +285,16 @@ impl DiffObjective for MnLogitObj<'_> {
         let n = self.x.nrows();
         let p = self.x.ncols();
         let km1 = self.n_classes - 1;
-        grad.fill(0.0);
-
+        let theta_mat = mat_ref_row_major(theta, km1, p)?;
+        let eta_mat = mat_mul_t(self.x, theta_mat)?;
+        let mut diff_mat = Mat::<f64>::zeros(n, km1);
         let mut nll = 0.0_f64;
         let mut logits = vec![0.0_f64; self.n_classes];
 
         for (i, &yi) in self.y.iter().enumerate().take(n) {
             logits[0] = 0.0;
             for c in 0..km1 {
-                let mut dot = 0.0_f64;
-                let base = c * p;
-                for j in 0..p {
-                    dot += self.x[(i, j)] * theta[base + j];
-                }
-                logits[c + 1] = dot;
+                logits[c + 1] = eta_mat[(i, c)];
             }
             let lse = logsumexp(&logits);
             nll += lse - logits[yi];
@@ -307,20 +302,20 @@ impl DiffObjective for MnLogitObj<'_> {
             for c in 0..km1 {
                 let prob = (logits[c + 1] - lse).exp();
                 let target = if yi == c + 1 { 1.0 } else { 0.0 };
-                let diff = prob - target;
-                let base = c * p;
-                for j in 0..p {
-                    grad[base + j] += diff * self.x[(i, j)];
-                }
+                diff_mat[(i, c)] = prob - target;
+            }
+        }
+        let grad_mat = mat_mul(diff_mat.as_ref().transpose(), self.x)?;
+        for c in 0..km1 {
+            let base = c * p;
+            for j in 0..p {
+                grad[base + j] = grad_mat[(c, j)];
             }
         }
         if self.ridge > 0.0 {
-            let mut pen = 0.0_f64;
-            for (g, &t) in grad.iter_mut().zip(theta.iter()) {
-                pen += t * t;
-                *g += self.ridge * t;
-            }
-            nll += 0.5 * self.ridge * pen;
+            let nrm = l2_norm(theta);
+            nll += 0.5 * self.ridge * (nrm * nrm);
+            axpy(self.ridge, theta, grad)?;
         }
         Ok(nll)
     }
@@ -332,39 +327,43 @@ impl TwiceDiffObjective for MnLogitObj<'_> {
         let p = self.x.ncols();
         let km1 = self.n_classes - 1;
         let dim = km1 * p;
-        let mut hess = Mat::<f64>::zeros(dim, dim);
+        let theta_mat = mat_ref_row_major(theta, km1, p)?;
+        let eta_mat = mat_mul_t(self.x, theta_mat)?;
+        let mut probs = Mat::<f64>::zeros(n, km1);
         let mut logits = vec![0.0_f64; self.n_classes];
-        let mut probs = vec![0.0_f64; km1];
 
         for i in 0..n {
             logits[0] = 0.0;
             for c in 0..km1 {
-                let mut dot = 0.0_f64;
-                let base = c * p;
-                for j in 0..p {
-                    dot += self.x[(i, j)] * theta[base + j];
-                }
-                logits[c + 1] = dot;
+                logits[c + 1] = eta_mat[(i, c)];
             }
             let lse = logsumexp(&logits);
-            for (prob, &lg) in probs.iter_mut().zip(logits[1..].iter()) {
-                *prob = (lg - lse).exp();
-            }
-
             for c in 0..km1 {
-                let pc = probs[c];
-                for (d, &pd) in probs.iter().enumerate().take(km1).skip(c) {
-                    let w = if c == d { pc * (1.0 - pc) } else { -pc * pd };
-                    let row_off = c * p;
-                    let col_off = d * p;
+                probs[(i, c)] = (logits[c + 1] - lse).exp();
+            }
+        }
+
+        let mut hess = Mat::<f64>::zeros(dim, dim);
+        let mut w_cd = vec![0.0_f64; n];
+        for c in 0..km1 {
+            let row_off = c * p;
+            for d in c..km1 {
+                let col_off = d * p;
+                for (i, slot) in w_cd.iter_mut().enumerate() {
+                    let pc = probs[(i, c)];
+                    *slot = if c == d {
+                        pc * (1.0 - pc)
+                    } else {
+                        -pc * probs[(i, d)]
+                    };
+                }
+                let block = gram_xtwx(self.x, &w_cd)?;
+                for b in 0..p {
                     for a in 0..p {
-                        let wxa = w * self.x[(i, a)];
-                        for b in 0..p {
-                            let val = wxa * self.x[(i, b)];
-                            hess[(row_off + a, col_off + b)] += val;
-                            if c != d {
-                                hess[(col_off + b, row_off + a)] += val;
-                            }
+                        let val = block[(a, b)];
+                        hess[(row_off + a, col_off + b)] = val;
+                        if c != d {
+                            hess[(col_off + b, row_off + a)] = val;
                         }
                     }
                 }
@@ -375,7 +374,7 @@ impl TwiceDiffObjective for MnLogitObj<'_> {
                 hess[(k, k)] += self.ridge;
             }
         }
-        symmetrize(&mut hess);
+        symmetrize(&mut hess)?;
         Ok(hess)
     }
 }
@@ -434,18 +433,14 @@ impl MultinomialLogitFit {
         validate_finite_mat("x_new", x_new)?;
         let n = x_new.nrows();
         let k = self.n_classes;
-        let km1 = k - 1;
         let mut out = Mat::<f64>::zeros(n, k);
         let mut logits = vec![0.0_f64; k];
+        let mut row = vec![0.0; p];
         for i in 0..n {
-            logits[0] = 0.0;
-            for c in 0..km1 {
-                let mut dot = 0.0_f64;
-                for j in 0..p {
-                    dot += x_new[(i, j)] * self.coefficients[(c, j)];
-                }
-                logits[c + 1] = dot;
+            for (j, v) in row.iter_mut().enumerate() {
+                *v = x_new[(i, j)];
             }
+            so_linalg::mat_vec_mul_into(self.coefficients.as_ref(), &row, &mut logits[1..])?;
             let lse = logsumexp(&logits);
             for c in 0..k {
                 out[(i, c)] = (logits[c] - lse).exp();
@@ -461,13 +456,7 @@ fn pop_sd_from_residuals(residuals: &[f64]) -> f64 {
     if residuals.is_empty() {
         return 0.0;
     }
-    let max_r = residuals.iter().fold(0.0_f64, |acc, &r| acc.max(r.abs()));
-    if max_r == 0.0 || !max_r.is_finite() {
-        return 0.0;
-    }
-    let s = so_linalg::exact_pow2_scale(max_r);
-    let ss: f64 = residuals.iter().map(|&r| (r / s).powi(2)).sum();
-    s * (ss / (residuals.len() as f64)).sqrt()
+    l2_norm(residuals) / (residuals.len() as f64).sqrt()
 }
 
 /// Compute minimum relative eigenvalue of `h_final` whitened by the diagonal of null
@@ -486,7 +475,7 @@ fn min_relative_fisher_eig(h_null: MatRef<'_, f64>, h_final: MatRef<'_, f64>) ->
         inv_sqrt.push(1.0 / dj.sqrt());
     }
     let rel = Mat::from_fn(d, d, |i, j| {
-        0.5 * (h_final[(i, j)] + h_final[(j, i)]) * inv_sqrt[i] * inv_sqrt[j]
+        h_final[(i, j)].midpoint(h_final[(j, i)]) * inv_sqrt[i] * inv_sqrt[j]
     });
     if so_linalg::validate_finite_mat("rel", rel.as_ref()).is_err() {
         return None;
@@ -539,7 +528,7 @@ fn apply_block_j1_vcov(
             }
         }
     }
-    symmetrize(&mut out);
+    symmetrize(&mut out)?;
     Ok(out)
 }
 
@@ -559,7 +548,7 @@ fn solve_mnlogit_objective(
     if dim <= 250 {
         let mut f = obj.value_and_grad(&theta, &mut grad)?;
         for iter in 0..config.optim.max_iter {
-            let gnorm = grad.iter().fold(0.0_f64, |acc, &g| acc.max(g.abs()));
+            let gnorm = inf_norm(&grad);
             if gnorm <= config.optim.grad_tol {
                 converged = true;
                 iters = iter;
@@ -590,7 +579,7 @@ fn solve_mnlogit_objective(
             let Some(dir) = step_opt else {
                 break;
             };
-            let g_dot_d: f64 = grad.iter().zip(dir.iter()).map(|(&g, &d)| g * d).sum();
+            let g_dot_d = dot(&grad, &dir)?;
             if !g_dot_d.is_finite() || g_dot_d >= 0.0 {
                 break;
             }
@@ -620,8 +609,8 @@ fn solve_mnlogit_objective(
                 .fold(0.0_f64, |acc, &d| acc.max((alpha * d).abs()));
             theta.copy_from_slice(&cand);
             f = obj.value_and_grad(&theta, &mut grad)?;
-            let gnorm_new = grad.iter().fold(0.0_f64, |acc, &g| acc.max(g.abs()));
-            let theta_norm = theta.iter().fold(1.0_f64, |acc, &t| acc.max(t.abs()));
+            let gnorm_new = inf_norm(&grad);
+            let theta_norm = inf_norm(&theta).max(1.0);
             if gnorm_new <= config.optim.grad_tol
                 || (step_norm <= config.optim.x_tol * theta_norm
                     && gnorm_new <= config.optim.grad_tol * 100.0)
@@ -747,7 +736,7 @@ impl MultinomialLogit {
         let (theta_final, converged, iterations, vcov) = if config.ridge == 0.0 {
             let hess_null = std_obj.hessian(&theta_std0)?;
             let hess_std = std_obj.hessian(&theta_std)?;
-            let max_abs_theta = theta_std.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+            let max_abs_theta = inf_norm(&theta_std);
             let min_rel = min_relative_fisher_eig(hess_null.as_ref(), hess_std.as_ref());
             let sep_collapsed = min_rel.is_none_or(|ev| !ev.is_finite() || ev <= 1e-6)
                 && (max_abs_theta >= 10.0 || !conv_std);
@@ -770,7 +759,7 @@ impl MultinomialLogit {
             if !conv_std {
                 let mut g_end = vec![0.0_f64; dim];
                 let _ = std_obj.value_and_grad(&theta_std, &mut g_end);
-                let gnorm = g_end.iter().fold(0.0_f64, |acc, &g| acc.max(g.abs()));
+                let gnorm = inf_norm(&g_end);
                 return Err(SoError::ConvergenceFailure {
                     algorithm: "MultinomialLogit".to_owned(),
                     iterations: iters_std,
@@ -794,7 +783,7 @@ impl MultinomialLogit {
             if !conv_pen {
                 let mut g_end = vec![0.0_f64; dim];
                 let _ = pen_obj.value_and_grad(&theta_pen, &mut g_end);
-                let gnorm = g_end.iter().fold(0.0_f64, |acc, &g| acc.max(g.abs()));
+                let gnorm = inf_norm(&g_end);
                 return Err(SoError::ConvergenceFailure {
                     algorithm: "MultinomialLogit".to_owned(),
                     iterations: iters_pen,
@@ -915,19 +904,19 @@ struct OrderedUnconstrainedObj<'a> {
 }
 
 impl OrderedUnconstrainedObj<'_> {
-    fn eval_from_beta_alpha(&self, beta: &[f64], alpha: &[f64]) -> (f64, Vec<f64>, Vec<f64>) {
+    fn eval_from_beta_alpha(
+        &self,
+        beta: &[f64],
+        alpha: &[f64],
+    ) -> SoResult<(f64, Vec<f64>, Vec<f64>)> {
         let n = self.x.nrows();
-        let p = self.x.ncols();
         let km1 = self.n_levels - 1;
+        let eta_vec = mat_vec_mul(self.x, beta)?;
         let mut nll = so_special::NeumaierSum::new();
-        let mut g_beta = vec![0.0_f64; p];
+        let mut d_eta_vec = Vec::with_capacity(n);
         let mut g_alpha = vec![0.0_f64; km1];
 
-        for (i, &yi) in self.y.iter().enumerate().take(n) {
-            let mut eta = 0.0_f64;
-            for (j, &bj) in beta.iter().enumerate() {
-                eta += self.x[(i, j)] * bj;
-            }
+        for (&yi, &eta) in self.y.iter().zip(eta_vec.iter()).take(n) {
             let (f_hi, pdf_hi) = if yi < km1 {
                 let u = alpha[yi] - eta;
                 (self.link.cdf(u), self.link.pdf(u))
@@ -943,10 +932,7 @@ impl OrderedUnconstrainedObj<'_> {
             let prob = (f_hi - f_lo).max(1e-300);
             nll.add(-prob.ln());
 
-            let d_eta = (pdf_hi - pdf_lo) / prob;
-            for (j, gb) in g_beta.iter_mut().enumerate() {
-                *gb += d_eta * self.x[(i, j)];
-            }
+            d_eta_vec.push((pdf_hi - pdf_lo) / prob);
             if yi < km1 {
                 g_alpha[yi] -= pdf_hi / prob;
             }
@@ -954,14 +940,14 @@ impl OrderedUnconstrainedObj<'_> {
                 g_alpha[yi - 1] += pdf_lo / prob;
             }
         }
+        let mut g_beta = mat_vec_mul(self.x.transpose(), &d_eta_vec)?;
 
         if self.ridge > 0.0 {
-            for (gb, &bj) in g_beta.iter_mut().zip(beta.iter()) {
-                nll.add(0.5 * self.ridge * bj * bj);
-                *gb += self.ridge * bj;
-            }
+            let nrm = l2_norm(beta);
+            nll.add(0.5 * self.ridge * (nrm * nrm));
+            axpy(self.ridge, beta, &mut g_beta)?;
         }
-        (nll.sum(), g_beta, g_alpha)
+        Ok((nll.sum(), g_beta, g_alpha))
     }
 }
 
@@ -971,7 +957,7 @@ impl ScalarObjective for OrderedUnconstrainedObj<'_> {
         let beta = &params[..p];
         let z_cut = &params[p..];
         let alpha = Bijector::Ordered.forward(z_cut)?;
-        let (nll, _, _) = self.eval_from_beta_alpha(beta, &alpha);
+        let (nll, _, _) = self.eval_from_beta_alpha(beta, &alpha)?;
         Ok(nll)
     }
 }
@@ -983,7 +969,7 @@ impl DiffObjective for OrderedUnconstrainedObj<'_> {
         let beta = &params[..p];
         let z_cut = &params[p..];
         let alpha = Bijector::Ordered.forward(z_cut)?;
-        let (nll, g_beta, g_alpha) = self.eval_from_beta_alpha(beta, &alpha);
+        let (nll, g_beta, g_alpha) = self.eval_from_beta_alpha(beta, &alpha)?;
 
         grad[..p].copy_from_slice(&g_beta);
         // Chain rule for Ordered bijector: alpha_m = z_0 + sum_{r=1}^m exp(z_r).
@@ -1008,7 +994,9 @@ struct OrderedDirectObj<'a> {
 impl ScalarObjective for OrderedDirectObj<'_> {
     fn value(&self, params: &[f64]) -> SoResult<f64> {
         let p = self.inner.x.ncols();
-        let (nll, _, _) = self.inner.eval_from_beta_alpha(&params[..p], &params[p..]);
+        let (nll, _, _) = self
+            .inner
+            .eval_from_beta_alpha(&params[..p], &params[p..])?;
         Ok(nll)
     }
 }
@@ -1245,7 +1233,7 @@ impl OrderedModel {
             direct_std_params.extend_from_slice(&alpha_std);
             let hess_std = fd.hessian(&direct_std_params)?;
 
-            let max_abs_beta = beta_std.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+            let max_abs_beta = inf_norm(&beta_std);
             let min_rel = min_relative_fisher_eig(hess_null.as_ref(), hess_std.as_ref());
             if min_rel.is_none_or(|ev| !ev.is_finite() || ev <= 1e-6)
                 && (max_abs_beta >= 10.0 || !res.converged)
@@ -1282,7 +1270,7 @@ impl OrderedModel {
                 .zip(stds.iter())
                 .map(|(&b, &s)| b / s)
                 .collect();
-            let shift: f64 = beta.iter().zip(means.iter()).map(|(&b, &m)| b * m).sum();
+            let shift = dot(&beta, &means)?;
             let cutpoints: Vec<f64> = alpha_std.iter().map(|&a| a + shift).collect();
 
             let dim = p + km1;
@@ -1341,7 +1329,7 @@ impl OrderedModel {
             link,
             ridge: 0.0,
         };
-        let (nll, _, _) = unpen_obj.eval_from_beta_alpha(&beta, &cutpoints);
+        let (nll, _, _) = unpen_obj.eval_from_beta_alpha(&beta, &cutpoints)?;
         let ll = -nll;
         let n_params = (p + km1) as f64;
         let aic = -2.0 * ll + 2.0 * n_params;
@@ -1383,13 +1371,10 @@ impl ScalarObjective for NegBinObj<'_> {
         let beta = &params[..p];
         let alpha = params[p].clamp(-40.0, 20.0).exp();
         let r = 1.0 / alpha;
+        let eta_vec = mat_vec_mul(self.x, beta)?;
         let mut nll = 0.0_f64;
 
-        for (i, &yi) in self.y.iter().enumerate().take(n) {
-            let mut eta = 0.0_f64;
-            for (j, &bj) in beta.iter().enumerate() {
-                eta += self.x[(i, j)] * bj;
-            }
+        for (&yi, &eta) in self.y.iter().zip(eta_vec.iter()).take(n) {
             let eta_c = eta.clamp(-30.0, 30.0);
             let mu = eta_c.exp();
             let (ll_i, _) = nb2_log_pmf_and_ln_p0(yi, eta_c, mu, alpha, r);
@@ -1406,26 +1391,22 @@ impl DiffObjective for NegBinObj<'_> {
         let beta = &params[..p];
         let alpha = params[p].clamp(-40.0, 20.0).exp();
         let r = 1.0 / alpha;
+        let eta_vec = mat_vec_mul(self.x, beta)?;
         grad.fill(0.0);
+        let mut neg_score_eta = Vec::with_capacity(n);
         let mut nll = 0.0_f64;
 
-        for (i, &yi) in self.y.iter().enumerate().take(n) {
-            let mut eta = 0.0_f64;
-            for (j, &bj) in beta.iter().enumerate() {
-                eta += self.x[(i, j)] * bj;
-            }
+        for (&yi, &eta) in self.y.iter().zip(eta_vec.iter()).take(n) {
             let eta_c = eta.clamp(-30.0, 30.0);
             let mu = eta_c.exp();
             let (ll_i, _) = nb2_log_pmf_and_ln_p0(yi, eta_c, mu, alpha, r);
             nll -= ll_i;
 
-            let score_eta = (yi - mu) / (1.0 + alpha * mu);
-            for (j, slot) in grad[..p].iter_mut().enumerate() {
-                *slot -= score_eta * self.x[(i, j)];
-            }
+            neg_score_eta.push(-(yi - mu) / (1.0 + alpha * mu));
             let (r2_g_r, _) = nb2_neg_dalpha_terms(yi, mu, alpha, r);
             grad[p] += alpha * r2_g_r;
         }
+        mat_vec_mul_into(self.x.transpose(), &neg_score_eta, &mut grad[..p])?;
         Ok(nll)
     }
 }
@@ -1620,7 +1601,7 @@ struct ZeroInflatedObj<'a> {
 }
 
 impl ZeroInflatedObj<'_> {
-    fn obs_log_likelihoods(&self, params: &[f64]) -> Vec<f64> {
+    fn obs_log_likelihoods(&self, params: &[f64]) -> SoResult<Vec<f64>> {
         let n = self.x_count.nrows();
         let pc = self.x_count.ncols();
         let pz = self.x_inflate.ncols();
@@ -1630,19 +1611,19 @@ impl ZeroInflatedObj<'_> {
             ZeroInflatedKind::Zip => 0.0,
             ZeroInflatedKind::Zinb => params[pc + pz].clamp(-40.0, 20.0).exp(),
         };
+        let eta_c_vec = mat_vec_mul(self.x_count, beta)?;
+        let eta_z_vec = mat_vec_mul(self.x_inflate, gamma)?;
         let mut lls = Vec::with_capacity(n);
 
-        for (i, &yi) in self.y.iter().enumerate().take(n) {
-            let mut eta_c = 0.0_f64;
-            for (j, &bj) in beta.iter().enumerate() {
-                eta_c += self.x_count[(i, j)] * bj;
-            }
+        for ((&yi, &eta_c), &eta_z) in self
+            .y
+            .iter()
+            .zip(eta_c_vec.iter())
+            .zip(eta_z_vec.iter())
+            .take(n)
+        {
             let eta_c_clamped = eta_c.clamp(-25.0, 25.0);
             let mu = eta_c_clamped.exp();
-            let mut eta_z = 0.0_f64;
-            for (j, &gj) in gamma.iter().enumerate() {
-                eta_z += self.x_inflate[(i, j)] * gj;
-            }
             let ln_pi = -softplus(-eta_z);
             let ln_1m_pi = -softplus(eta_z);
 
@@ -1667,19 +1648,19 @@ impl ZeroInflatedObj<'_> {
             };
             lls.push(ll_i);
         }
-        lls
+        Ok(lls)
     }
 }
 
 impl ScalarObjective for ZeroInflatedObj<'_> {
     fn value(&self, params: &[f64]) -> SoResult<f64> {
-        let lls = self.obs_log_likelihoods(params);
+        let lls = self.obs_log_likelihoods(params)?;
         let mut nll: f64 = -lls.iter().sum::<f64>();
         if self.ridge > 0.0 {
             let pc = self.x_count.ncols();
             let pz = self.x_inflate.ncols();
-            let pen: f64 = params[..pc + pz].iter().map(|&v| v * v).sum();
-            nll += 0.5 * self.ridge * pen;
+            let nrm = l2_norm(&params[..pc + pz]);
+            nll += 0.5 * self.ridge * (nrm * nrm);
         }
         Ok(nll)
     }
@@ -1696,21 +1677,22 @@ impl DiffObjective for ZeroInflatedObj<'_> {
             ZeroInflatedKind::Zip => 0.0,
             ZeroInflatedKind::Zinb => params[pc + pz].clamp(-40.0, 20.0).exp(),
         };
+        let eta_c_vec = mat_vec_mul(self.x_count, beta)?;
+        let eta_z_vec = mat_vec_mul(self.x_inflate, gamma)?;
         grad.fill(0.0);
+        let mut neg_d_ec = Vec::with_capacity(n);
+        let mut neg_d_ez = Vec::with_capacity(n);
         let mut nll = 0.0_f64;
 
-        for (i, &yi) in self.y.iter().enumerate().take(n) {
-            let mut eta_c = 0.0_f64;
-            for (j, &bj) in beta.iter().enumerate() {
-                eta_c += self.x_count[(i, j)] * bj;
-            }
+        for ((&yi, &eta_c), &eta_z) in self
+            .y
+            .iter()
+            .zip(eta_c_vec.iter())
+            .zip(eta_z_vec.iter())
+            .take(n)
+        {
             let eta_c_clamped = eta_c.clamp(-25.0, 25.0);
             let mu = eta_c_clamped.exp();
-
-            let mut eta_z = 0.0_f64;
-            for (j, &gj) in gamma.iter().enumerate() {
-                eta_z += self.x_inflate[(i, j)] * gj;
-            }
             let pi = expit(eta_z);
             let ln_pi = -softplus(-eta_z);
             let ln_1m_pi = -softplus(eta_z);
@@ -1734,14 +1716,8 @@ impl DiffObjective for ZeroInflatedObj<'_> {
                 let w_cnt = (ln_1m_pi + ln_p0 - ln_tot).exp();
 
                 // d(ll)/d(eta_z) = w_struct * (1 - pi) - w_cnt * pi = w_struct - pi.
-                let d_ez = w_struct - pi;
-                for (j, slot) in grad[pc..pc + pz].iter_mut().enumerate() {
-                    *slot -= d_ez * self.x_inflate[(i, j)];
-                }
-                let d_ec = w_cnt * dlnp0_deta_c;
-                for (j, slot) in grad[..pc].iter_mut().enumerate() {
-                    *slot -= d_ec * self.x_count[(i, j)];
-                }
+                neg_d_ez.push(-(w_struct - pi));
+                neg_d_ec.push(-(w_cnt * dlnp0_deta_c));
                 if matches!(self.kind, ZeroInflatedKind::Zinb) {
                     grad[pc + pz] += alpha * w_cnt * neg_dlnp0_da;
                 }
@@ -1761,23 +1737,24 @@ impl DiffObjective for ZeroInflatedObj<'_> {
                 nll -= ln_1m_pi + ln_cnt;
 
                 // d(ln(1 - pi))/d(eta_z) = -pi.
-                for (j, slot) in grad[pc..pc + pz].iter_mut().enumerate() {
-                    *slot += pi * self.x_inflate[(i, j)];
-                }
-                for (j, slot) in grad[..pc].iter_mut().enumerate() {
-                    *slot -= d_ec * self.x_count[(i, j)];
-                }
+                neg_d_ez.push(pi);
+                neg_d_ec.push(-d_ec);
                 if matches!(self.kind, ZeroInflatedKind::Zinb) {
                     grad[pc + pz] += alpha * neg_d_da;
                 }
             }
         }
+        mat_vec_mul_into(self.x_count.transpose(), &neg_d_ec, &mut grad[..pc])?;
+        mat_vec_mul_into(
+            self.x_inflate.transpose(),
+            &neg_d_ez,
+            &mut grad[pc..pc + pz],
+        )?;
 
         if self.ridge > 0.0 {
-            for (g, &t) in grad[..pc + pz].iter_mut().zip(params[..pc + pz].iter()) {
-                nll += 0.5 * self.ridge * t * t;
-                *g += self.ridge * t;
-            }
+            let nrm = l2_norm(&params[..pc + pz]);
+            nll += 0.5 * self.ridge * (nrm * nrm);
+            axpy(self.ridge, &params[..pc + pz], &mut grad[..pc + pz])?;
         }
         Ok(nll)
     }
@@ -2052,7 +2029,7 @@ impl ZeroInflatedModel {
         let count_std_errors = all_se[..pc].to_vec();
         let inflate_std_errors = all_se[pc..pc + pz].to_vec();
 
-        let zi_obs_ll = obj.obs_log_likelihoods(&res.x);
+        let zi_obs_ll = obj.obs_log_likelihoods(&res.x)?;
         let ll: f64 = zi_obs_ll.iter().sum();
 
         // Vuong (1989) closeness test statistic comparing ZI vs standard count model.
@@ -2180,13 +2157,10 @@ impl ScalarObjective for TruncCountObj<'_> {
             HurdleKind::Poisson => 0.0,
             HurdleKind::NegBin => params[p].clamp(-40.0, 20.0).exp(),
         };
+        let eta_vec = mat_vec_mul(self.x_pos, beta)?;
         let mut nll = 0.0_f64;
 
-        for (i, &yi) in self.y_pos.iter().enumerate().take(n) {
-            let mut eta = 0.0_f64;
-            for (j, &bj) in beta.iter().enumerate() {
-                eta += self.x_pos[(i, j)] * bj;
-            }
+        for (&yi, &eta) in self.y_pos.iter().zip(eta_vec.iter()).take(n) {
             let eta_c = eta.clamp(-25.0, 25.0);
             let mu = eta_c.exp();
             let (ln_cnt, ln_p0) = match self.kind {
@@ -2212,14 +2186,12 @@ impl DiffObjective for TruncCountObj<'_> {
             HurdleKind::Poisson => 0.0,
             HurdleKind::NegBin => params[p].clamp(-40.0, 20.0).exp(),
         };
+        let eta_vec = mat_vec_mul(self.x_pos, beta)?;
         grad.fill(0.0);
+        let mut neg_d_eta = Vec::with_capacity(n);
         let mut nll = 0.0_f64;
 
-        for (i, &yi) in self.y_pos.iter().enumerate().take(n) {
-            let mut eta = 0.0_f64;
-            for (j, &bj) in beta.iter().enumerate() {
-                eta += self.x_pos[(i, j)] * bj;
-            }
+        for (&yi, &eta) in self.y_pos.iter().zip(eta_vec.iter()).take(n) {
             let eta_c = eta.clamp(-25.0, 25.0);
             let mu = eta_c.exp();
 
@@ -2231,9 +2203,7 @@ impl DiffObjective for TruncCountObj<'_> {
 
                     let p0_over_om = mu.exp_m1().recip();
                     let d_eta = (yi - mu) - mu * p0_over_om;
-                    for (j, slot) in grad[..p].iter_mut().enumerate() {
-                        *slot -= d_eta * self.x_pos[(i, j)];
-                    }
+                    neg_d_eta.push(-d_eta);
                 }
                 HurdleKind::NegBin => {
                     let r = 1.0 / alpha;
@@ -2246,15 +2216,14 @@ impl DiffObjective for TruncCountObj<'_> {
                     let dl_ec = (yi - mu) * inv_1p_amu;
                     let dlnp0_ec = -mu * inv_1p_amu;
                     let d_eta = dl_ec + p0_over_om * dlnp0_ec;
-                    for (j, slot) in grad[..p].iter_mut().enumerate() {
-                        *slot -= d_eta * self.x_pos[(i, j)];
-                    }
+                    neg_d_eta.push(-d_eta);
 
                     let (r2_g_r, r2_dlnp0_dr) = nb2_neg_dalpha_terms(yi, mu, alpha, r);
                     grad[p] += alpha * (r2_g_r + p0_over_om * r2_dlnp0_dr);
                 }
             }
         }
+        mat_vec_mul_into(self.x_pos.transpose(), &neg_d_eta, &mut grad[..p])?;
         Ok(nll)
     }
 }
@@ -2516,13 +2485,10 @@ impl ScalarObjective for TobitOlsenObj<'_> {
             ));
         }
         let ln_h = h.ln();
+        let xg_vec = mat_vec_mul(self.x, gamma)?;
         let mut nll = 0.0_f64;
 
-        for (i, &yi) in self.y.iter().enumerate().take(n) {
-            let mut xg = 0.0_f64;
-            for (j, &gj) in gamma.iter().enumerate() {
-                xg += self.x[(i, j)] * gj;
-            }
+        for (i, (&yi, &xg)) in self.y.iter().zip(xg_vec.iter()).enumerate().take(n) {
             if self.censor_flags[i] < 0 {
                 let lo = self.lower.unwrap_or(yi);
                 nll -= log_ndtr(h * lo - xg);
@@ -2551,23 +2517,19 @@ impl DiffObjective for TobitOlsenObj<'_> {
         }
         let ln_h = h.ln();
         let inv_h = 1.0 / h;
+        let xg_vec = mat_vec_mul(self.x, gamma)?;
         grad.fill(0.0);
+        let mut d_xg = Vec::with_capacity(n);
         let mut nll = 0.0_f64;
 
-        for (i, &yi) in self.y.iter().enumerate().take(n) {
-            let mut xg = 0.0_f64;
-            for (j, &gj) in gamma.iter().enumerate() {
-                xg += self.x[(i, j)] * gj;
-            }
+        for (i, (&yi, &xg)) in self.y.iter().zip(xg_vec.iter()).enumerate().take(n) {
             if self.censor_flags[i] < 0 {
                 let lo = self.lower.unwrap_or(yi);
                 let a = h * lo - xg;
                 nll -= log_ndtr(a);
                 let imr = inverse_mills_ratio(a);
                 // d(-ln Phi(a))/da = -imr; da/dgamma = -x, da/dh = lo.
-                for (j, slot) in grad[..p].iter_mut().enumerate() {
-                    *slot += imr * self.x[(i, j)];
-                }
+                d_xg.push(imr);
                 grad[p] -= imr * lo;
             } else if self.censor_flags[i] > 0 {
                 let hi = self.upper.unwrap_or(yi);
@@ -2575,20 +2537,17 @@ impl DiffObjective for TobitOlsenObj<'_> {
                 nll -= log_norm_sf(b);
                 let umr = upper_mills_ratio(b);
                 // d(-ln (1 - Phi(b)))/db = +umr; db/dgamma = -x, db/dh = hi.
-                for (j, slot) in grad[..p].iter_mut().enumerate() {
-                    *slot -= umr * self.x[(i, j)];
-                }
+                d_xg.push(-umr);
                 grad[p] += umr * hi;
             } else {
                 let z = h * yi - xg;
                 nll -= ln_h - HALF_LN_2PI - 0.5 * z * z;
                 // d(0.5 z^2 - ln h)/dgamma = -z x; /dh = z y - 1/h.
-                for (j, slot) in grad[..p].iter_mut().enumerate() {
-                    *slot -= z * self.x[(i, j)];
-                }
+                d_xg.push(-z);
                 grad[p] += z * yi - inv_h;
             }
         }
+        mat_vec_mul_into(self.x.transpose(), &d_xg, &mut grad[..p])?;
         Ok(nll)
     }
 }
@@ -2792,7 +2751,7 @@ impl TobitModel {
             let parts = accurate_mean_and_residuals(y)?;
             pop_sd_from_residuals(&parts.residuals)
         };
-        let max_abs_y = y.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        let max_abs_y = inf_norm(y);
         let s_y = if unc_sd > 0.0 && unc_sd.is_finite() {
             so_linalg::exact_pow2_scale(unc_sd)
         } else if all_sd > 0.0 && all_sd.is_finite() {
@@ -3061,13 +3020,11 @@ impl HeckmanTwoStep {
         let v_gamma = probit.glm.vcov;
 
         // Compute Inverse Mills Ratio lambda_i and delta_i = lambda_i * (lambda_i + z_i' gamma).
+        let z_sel = Mat::from_fn(n1, m, |r, j| z_select[(sel_idx[r], j)]);
+        let zg_vec = mat_vec_mul(z_sel.as_ref(), &gamma)?;
         let mut imr = Vec::with_capacity(n1);
         let mut delta = Vec::with_capacity(n1);
-        for &idx in &sel_idx {
-            let mut zg = 0.0_f64;
-            for j in 0..m {
-                zg += z_select[(idx, j)] * gamma[j];
-            }
+        for &zg in &zg_vec {
             let lam = inverse_mills_ratio(zg);
             let del = (lam * (lam + zg)).clamp(0.0, 1.0);
             imr.push(lam);
@@ -3105,35 +3062,22 @@ impl HeckmanTwoStep {
         // Exact Greene (1981) corrected covariance:
         // V = sigma^2 * (W'W)^{-1} [ W' D W + Q ] (W'W)^{-1}
         // where D = diag(1 - rho^2 * delta_i), Q = rho^2 * (W' Delta Z1) V_gamma (Z1' Delta W).
-        let mut w_d_w = Mat::<f64>::zeros(p + 1, p + 1);
-        for (r, &del_r) in delta.iter().enumerate() {
-            let d_r = (1.0 - rho2 * del_r).max(1e-12);
-            for a in 0..(p + 1) {
-                let d_wa = d_r * w_mat[(r, a)];
-                for b in a..(p + 1) {
-                    let val = d_wa * w_mat[(r, b)];
-                    w_d_w[(a, b)] += val;
-                    if a != b {
-                        w_d_w[(b, a)] += val;
-                    }
-                }
-            }
-        }
+        let d_weights: Vec<f64> = delta
+            .iter()
+            .map(|&del_r| (1.0 - rho2 * del_r).max(1e-12))
+            .collect();
+        let mut inner = gram_xtwx(w_mat.as_ref(), &d_weights)?;
 
-        let delta_z1 = Mat::from_fn(n1, m, |r, j| delta[r] * z_select[(sel_idx[r], j)]);
+        let delta_z1 = Mat::from_fn(n1, m, |r, j| delta[r] * z_sel[(r, j)]);
         let wt_dz = mat_mul(w_mat.as_ref().transpose(), delta_z1.as_ref())?;
         let wt_dz_vg = mat_mul(wt_dz.as_ref(), v_gamma.as_ref())?;
         let q_mat = mat_mul_t(wt_dz_vg.as_ref(), wt_dz.as_ref())?;
 
-        let inner = Mat::from_fn(p + 1, p + 1, |i, j| w_d_w[(i, j)] + rho2 * q_mat[(i, j)]);
+        mat_axpy_in_place(rho2, q_mat.as_ref(), inner.as_mut())?;
         let tmp = mat_mul(wtw_inv.as_ref(), inner.as_ref())?;
         let mut vcov = mat_mul_t(tmp.as_ref(), wtw_inv.as_ref())?;
-        for j in 0..(p + 1) {
-            for i in 0..(p + 1) {
-                vcov[(i, j)] *= sigma2;
-            }
-        }
-        symmetrize(&mut vcov);
+        mat_scal_in_place(sigma2, vcov.as_mut())?;
+        symmetrize(&mut vcov)?;
 
         let std_errors = std_errors_from_vcov(vcov.as_ref());
         let (z_values, p_values, conf_int) = normal_inference(&theta_hat, &std_errors, 0.05)?;

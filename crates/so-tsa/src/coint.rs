@@ -17,7 +17,8 @@ use std::f64::consts::PI;
 use serde::{Deserialize, Serialize};
 use so_core::{ConfInt, HacKernel, SoError, SoResult, validate_non_negative};
 use so_linalg::{
-    ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, gram_xtx, mat_mul, mat_vec_mul,
+    ColPivQrSolver, Mat, MatRef, accurate_mean_and_residuals, col_ref_from_slice, col_to_vec, dot,
+    gram_xtx, l2_norm, mat_axpy_in_place, mat_mul, mat_mul_t, mat_scal_in_place, mat_vec_mul,
     validate_finite_mat,
 };
 use so_reg::OlsModel;
@@ -26,7 +27,10 @@ use so_special::{NeumaierSum, norm_ppf, norm_sf};
 use crate::tests_ts::{
     AdfTrend, CriticalValues, mackinnon_critical_values, mackinnon_p_value, probit_interp_from_cvs,
 };
-use crate::utils::{invert_symmetric_safe, serde_mat, symmetrize, validate_series};
+use crate::utils::{
+    invert_symmetric_safe, safe_compensated_dot, safe_compensated_gemv_into, safe_norm_sq,
+    serde_mat, symmetrize, validate_series,
+};
 
 /// Phillips–Ouliaris (1990) residual-based cointegration test statistic variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -264,26 +268,30 @@ pub fn andrews_bandwidth(u: MatRef<'_, f64>, kernel: HacKernel) -> SoResult<f64>
     let mut num = 0.0_f64;
     let mut den = 0.0_f64;
 
+    let mut col_buf = Vec::new();
+    let mut err_buf = vec![0.0_f64; n - 1];
     for j in 0..p {
-        let mut s_xy = NeumaierSum::new();
-        let mut s_xx = NeumaierSum::new();
-        for t in 1..n {
-            let prev = u[(t - 1, j)];
-            let curr = u[(t, j)];
-            s_xy.add(prev * curr);
-            s_xx.add(prev * prev);
-        }
-        let xx = s_xx.sum();
+        let col_view = u.col(j).map_err(so_linalg::map_error)?;
+        let col_slice: &[f64] = if let Some(s) = col_view.try_as_col_major_slice() {
+            s
+        } else {
+            col_buf.clear();
+            col_buf.extend((0..n).map(|t| u[(t, j)]));
+            &col_buf
+        };
+        let xx = safe_norm_sq(&col_slice[..(n - 1)])?;
         if xx <= 1e-24 {
             continue;
         }
-        let rho = (s_xy.sum() / xx).clamp(-0.97, 0.97);
-        let mut rss = NeumaierSum::new();
-        for t in 1..n {
-            let err = u[(t, j)] - rho * u[(t - 1, j)];
-            rss.add(err * err);
+        let s_xy = safe_compensated_dot(&col_slice[..(n - 1)], &col_slice[1..])?;
+        let rho = (s_xy / xx).clamp(-0.97, 0.97);
+        for (slot, (&curr, &prev)) in err_buf
+            .iter_mut()
+            .zip(col_slice[1..].iter().zip(col_slice[..(n - 1)].iter()))
+        {
+            *slot = curr - rho * prev;
         }
-        let sigma2 = rss.sum() / ((n - 1) as f64);
+        let sigma2 = safe_norm_sq(&err_buf)? / ((n - 1) as f64);
         let sigma4 = sigma2 * sigma2;
         let om_rho = 1.0 - rho;
         let op_rho = 1.0 + rho;
@@ -348,12 +356,8 @@ fn compute_long_run_cov(
     };
 
     let mut gamma0 = gram_xtx(v)?;
-    for j in 0..m {
-        for i in 0..m {
-            gamma0[(i, j)] /= nf;
-        }
-    }
-    symmetrize(&mut gamma0);
+    mat_scal_in_place(1.0 / nf, gamma0.as_mut())?;
+    symmetrize(&mut gamma0)?;
 
     let mut delta = gamma0.clone();
     let (max_lag, b_eff) = if bw <= 0.0 {
@@ -368,26 +372,38 @@ fn compute_long_run_cov(
         }
     };
 
+    let mut col_buf = Vec::new();
+    let mut col_out = vec![0.0_f64; m];
     for lag in 1..=max_lag {
         let w = hac_kernel_weight(kernel, (lag as f64) / b_eff);
         if w.abs() <= 1e-15 {
             continue;
         }
         let scale = w / nf;
-        for a in 0..m {
-            for b in 0..m {
-                let mut acc = NeumaierSum::new();
-                for t in lag..n {
-                    // (Gamma_lag^T)_{a, b} = (1/T) sum_{t=lag}^{T-1} v_{t-lag, a} * v_{t, b}
-                    acc.add(v[(t - lag, a)] * v[(t, b)]);
-                }
-                delta[(a, b)] += scale * acc.sum();
+        let len = n - lag;
+        let v_prev_t = v.subrows(0, len).map_err(so_linalg::map_error)?.transpose();
+        let v_curr = v.subrows(lag, len).map_err(so_linalg::map_error)?;
+        for b in 0..m {
+            let col_b = v_curr.col(b).map_err(so_linalg::map_error)?;
+            let col_slice: &[f64] = if let Some(s) = col_b.try_as_col_major_slice() {
+                s
+            } else {
+                col_buf.clear();
+                col_buf.extend((0..len).map(|s| v_curr[(s, b)]));
+                &col_buf
+            };
+            // (Gamma_lag^T)_{a, b} = (1/T) sum_{t=lag}^{T-1} v_{t-lag, a} * v_{t, b}
+            safe_compensated_gemv_into(0.0, &mut col_out, scale, v_prev_t, col_slice)?;
+            for (a, &val) in col_out.iter().enumerate() {
+                delta[(a, b)] += val;
             }
         }
     }
 
-    let mut omega = Mat::from_fn(m, m, |i, j| delta[(i, j)] + delta[(j, i)] - gamma0[(i, j)]);
-    symmetrize(&mut omega);
+    let mut omega = delta.clone();
+    mat_axpy_in_place(1.0, delta.as_ref().transpose(), omega.as_mut())?;
+    mat_axpy_in_place(-1.0, gamma0.as_ref(), omega.as_mut())?;
+    symmetrize(&mut omega)?;
 
     Ok(LongRunCov {
         gamma0,
@@ -514,19 +530,13 @@ pub fn phillips_ouliaris_test(
     // Stage 2: No-intercept AR(1) on first-stage residuals: u_t = alpha * u_{t-1} + k_t.
     let t_eff = n - 1;
     let tf = t_eff as f64;
-    let mut sum_uu = NeumaierSum::new();
-    let mut sum_ulag = NeumaierSum::new();
-    for t in 1..n {
-        sum_uu.add(u[t - 1] * u[t - 1]);
-        sum_ulag.add(u[t - 1] * u[t]);
-    }
-    let u_lag_ss = sum_uu.sum();
+    let u_lag_ss = safe_norm_sq(&u[..t_eff])?;
     if !u_lag_ss.is_finite() || u_lag_ss <= 1e-300 {
         return Err(SoError::NumericalInstability(
             "phillips_ouliaris_test: first-stage residuals have zero variance".to_owned(),
         ));
     }
-    let alpha_hat = sum_ulag.sum() / u_lag_ss;
+    let alpha_hat = safe_compensated_dot(&u[..t_eff], &u[1..])? / u_lag_ss;
     let k_mat = Mat::from_fn(t_eff, 1, |i, _| u[i + 1] - alpha_hat * u[i]);
 
     let lrc = compute_long_run_cov(k_mat.as_ref(), kernel, bandwidth)?;
@@ -620,27 +630,16 @@ fn build_coint_reg_fit(input: CointFitBuild) -> SoResult<CointRegFit> {
         conf_int.push(ConfInt::new(coef - half, coef + half, level)?);
     }
 
-    let mut rss = NeumaierSum::new();
-    for &r in &input.residuals {
-        rss.add(r * r);
-    }
-    let tss = if input.trend == CointTrend::NoConst {
-        let mut s = NeumaierSum::new();
-        for &yv in &input.y_eff {
-            s.add(yv * yv);
-        }
-        s.sum()
+    let rss_norm = l2_norm(&input.residuals);
+    let tss_norm = if input.trend == CointTrend::NoConst {
+        l2_norm(&input.y_eff)
+    } else if input.y_eff.is_empty() {
+        0.0
     } else {
-        let y_mean = NeumaierSum::from_slice(&input.y_eff).sum() / (n_obs.max(1) as f64);
-        let mut s = NeumaierSum::new();
-        for &yv in &input.y_eff {
-            let d = yv - y_mean;
-            s.add(d * d);
-        }
-        s.sum()
+        l2_norm(&accurate_mean_and_residuals(&input.y_eff)?.residuals)
     };
-    let r_squared = if tss > 0.0 {
-        1.0 - rss.sum() / tss
+    let r_squared = if tss_norm > 0.0 {
+        1.0 - (rss_norm / tss_norm).powi(2)
     } else {
         0.0
     };
@@ -804,7 +803,7 @@ pub fn fit_dols(y: &[f64], x: MatRef<'_, f64>, config: &CointRegConfig) -> SoRes
     };
     let cov_scale = omega_ee * df_scale;
     let mut vcov = Mat::from_fn(p_coint, p_coint, |i, j| cov_scale * wtw_inv[(i, j)]);
-    symmetrize(&mut vcov);
+    symmetrize(&mut vcov)?;
 
     let coefficients = theta_full[..p_coint].to_vec();
     let coint_design = build_coint_design(x, config.trend, t_start, t_end);
@@ -886,16 +885,17 @@ fn prepare_fmols_ccr_stage1(
     });
 
     let lrc = compute_long_run_cov(w_mat.as_ref(), config.kernel, config.bandwidth)?;
-    let omega_22 = Mat::from_fn(k, k, |i, j| lrc.omega[(i + 1, j + 1)]);
-    let omega_22_inv = invert_symmetric_safe(omega_22.as_ref())?;
+    let omega_22 = lrc
+        .omega
+        .as_ref()
+        .submatrix(1, 1, k, k)
+        .map_err(so_linalg::map_error)?;
+    let omega_22_inv = invert_symmetric_safe(omega_22)?;
     let omega_21: Vec<f64> = (0..k).map(|i| lrc.omega[(i + 1, 0)]).collect();
     // omega_22^{-1} omega_21 == (omega_12 omega_22^{-1})^T since omega is symmetric.
     let omega_12_inv22 = mat_vec_mul(omega_22_inv.as_ref(), &omega_21)?;
 
-    let mut quad = 0.0_f64;
-    for (&a, &b) in omega_21.iter().zip(omega_12_inv22.iter()) {
-        quad += a * b;
-    }
+    let quad = dot(&omega_21, &omega_12_inv22)?;
     let omega_11 = lrc.omega[(0, 0)];
     let raw_cond = omega_11 - quad;
     let omega_11_2 = if raw_cond > 0.0 {
@@ -937,19 +937,22 @@ pub fn fit_fmols(y: &[f64], x: MatRef<'_, f64>, config: &CointRegConfig) -> SoRe
     let st1 = prepare_fmols_ccr_stage1(y, x, config)?;
 
     // Endogeneity-corrected dependent variable: y_t^+ = y_t - omega_12 omega_22^{-1} u_{2t}.
-    let mut y_plus = Vec::with_capacity(n_eff);
-    for i in 0..n_eff {
-        let mut adj = 0.0_f64;
-        for (j, &w_j) in st1.omega_12_inv22.iter().enumerate() {
-            adj += w_j * st1.u2[(i, j)];
-        }
-        y_plus.push(y[i + 1] - adj);
-    }
+    let y_adj = mat_vec_mul(st1.u2.as_ref(), &st1.omega_12_inv22)?;
+    let y_plus: Vec<f64> = y[1..n]
+        .iter()
+        .zip(y_adj.iter())
+        .map(|(&yi, &adj)| yi - adj)
+        .collect();
 
     // Second-order serial-correlation bias vector:
     // delta_21^+ = delta_21 - delta_22 * omega_22^{-1} * omega_21.
-    let delta_22 = Mat::from_fn(k, k, |i, j| st1.lrc.delta[(i + 1, j + 1)]);
-    let d22_corr = mat_vec_mul(delta_22.as_ref(), &st1.omega_12_inv22)?;
+    let delta_22 = st1
+        .lrc
+        .delta
+        .as_ref()
+        .submatrix(1, 1, k, k)
+        .map_err(so_linalg::map_error)?;
+    let d22_corr = mat_vec_mul(delta_22, &st1.omega_12_inv22)?;
     let mut bias_vec = vec![0.0_f64; p_coint];
     let nf = n_eff as f64;
     for (j, &corr_j) in d22_corr.iter().enumerate() {
@@ -981,8 +984,9 @@ pub fn fit_fmols(y: &[f64], x: MatRef<'_, f64>, config: &CointRegConfig) -> SoRe
         1.0
     };
     let cov_scale = st1.omega_11_2 * df_scale;
-    let mut vcov = Mat::from_fn(p_coint, p_coint, |i, j| cov_scale * ztz_inv[(i, j)]);
-    symmetrize(&mut vcov);
+    let mut vcov = ztz_inv;
+    mat_scal_in_place(cov_scale, vcov.as_mut())?;
+    symmetrize(&mut vcov)?;
 
     let y_eff = y[1..n].to_vec();
     let fitted = mat_vec_mul(z_eff.as_ref(), &coefficients)?;
@@ -1032,42 +1036,34 @@ pub fn fit_ccr(y: &[f64], x: MatRef<'_, f64>, config: &CointRegConfig) -> SoResu
     //   x_t^* = x_t - A * w_t
     //   y_t^* = y_t - (beta_OLS^T * A + [0, omega_12 omega_22^{-1}]) * w_t
     let sigma_inv = invert_symmetric_safe(st1.lrc.gamma0.as_ref())?;
-    let delta_2 = Mat::from_fn(k, 1 + k, |i, j| st1.lrc.delta[(i + 1, j)]);
-    let a_mat = mat_mul(delta_2.as_ref(), sigma_inv.as_ref())?; // k x (1 + k)
+    let delta_2 = st1
+        .lrc
+        .delta
+        .as_ref()
+        .submatrix(1, 0, k, 1 + k)
+        .map_err(so_linalg::map_error)?;
+    let a_mat = mat_mul(delta_2, sigma_inv.as_ref())?; // k x (1 + k)
 
     // Precompute row vector c_y = beta_OLS^T A + [0, omega_12 omega_22^{-1}] of length (1 + k).
-    let mut c_y = vec![0.0_f64; 1 + k];
-    for (col, slot) in c_y.iter_mut().enumerate() {
-        let mut acc = 0.0_f64;
-        for (row, &b_r) in st1.beta_ols.iter().enumerate() {
-            acc += b_r * a_mat[(row, col)];
-        }
-        if col >= 1 {
-            acc += st1.omega_12_inv22[col - 1];
-        }
-        *slot = acc;
+    let mut c_y = mat_vec_mul(a_mat.as_ref().transpose(), &st1.beta_ols)?;
+    for (c, adjustment) in c_y[1..].iter_mut().zip(&st1.omega_12_inv22) {
+        *c += adjustment;
     }
-
-    let z_star = Mat::from_fn(n_eff, p_coint, |i, col| {
-        if col < n_det {
-            if col == 0 { 1.0 } else { (i + 2) as f64 }
-        } else {
-            let var_idx = col - n_det;
-            let mut shift = 0.0_f64;
-            for c in 0..(1 + k) {
-                shift += a_mat[(var_idx, c)] * st1.w_mat[(i, c)];
-            }
-            x[(i + 1, var_idx)] - shift
+    let mut z_star = Mat::zeros(n_eff, p_coint);
+    for col in 0..n_det {
+        for i in 0..n_eff {
+            z_star[(i, col)] = if col == 0 { 1. } else { (i + 2) as f64 };
         }
-    });
-
-    let mut y_star = Vec::with_capacity(n_eff);
-    for i in 0..n_eff {
-        let mut shift = 0.0_f64;
-        for (c, &cy_c) in c_y.iter().enumerate() {
-            shift += cy_c * st1.w_mat[(i, c)];
+    }
+    let x_shift = mat_mul_t(st1.w_mat.as_ref(), a_mat.as_ref())?;
+    for var in 0..k {
+        for i in 0..n_eff {
+            z_star[(i, n_det + var)] = x[(i + 1, var)] - x_shift[(i, var)];
         }
-        y_star.push(y[i + 1] - shift);
+    }
+    let mut y_star = mat_vec_mul(st1.w_mat.as_ref(), &c_y)?;
+    for (i, value) in y_star.iter_mut().enumerate() {
+        *value = y[i + 1] - *value;
     }
 
     // OLS of y^* on Z^* = [D, X^*].
@@ -1088,7 +1084,7 @@ pub fn fit_ccr(y: &[f64], x: MatRef<'_, f64>, config: &CointRegConfig) -> SoResu
     };
     let cov_scale = st1.omega_11_2 * df_scale;
     let mut vcov = Mat::from_fn(p_coint, p_coint, |i, j| cov_scale * zszs_inv[(i, j)]);
-    symmetrize(&mut vcov);
+    symmetrize(&mut vcov)?;
 
     // Original-scale cointegrating residuals: y_t - [d_t, x_t] theta_CCR.
     let z_orig = build_coint_design(x, config.trend, 1, n);

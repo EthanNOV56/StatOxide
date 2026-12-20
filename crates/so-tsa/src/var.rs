@@ -10,14 +10,17 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{HacKernel, SoError, SoResult, SoRng, VcovKind, validate_finite_slice};
 use so_dist::{ChiSquared, ContinuousDist, FisherF};
-use so_linalg::{Mat, MatRef, SymEigSolver, mat_mul, mat_mul_t, mat_vec_mul, validate_finite_mat};
+use so_linalg::{
+    GenSymEig, Mat, MatRef, axpy, frobenius_inner, gram_xtx, mat_axpy_in_place, mat_mul, mat_mul_t,
+    mat_scal_in_place, mat_vec_mul, mat_vec_update, validate_finite_mat,
+};
 use so_optim::{FiniteDiffObjective, LbfgsConfig, OptimConfig, ScalarObjective, minimize_lbfgs};
 use so_reg::{OlsModel, VcovRequest};
 use so_special::{Complex64, norm_ppf};
 
 use crate::utils::{
     EquilibratedCholesky, EquilibratedLu, HALF_LN_2PI, equilibrated_ls_full_rank,
-    invert_symmetric_safe, mat_add, mat_sub, quad_aba_t, real_matrix_eigenvalues, serde_mat,
+    invert_symmetric_safe, mat_sub, quad_aba_t, real_matrix_eigenvalues, safe_quad_form, serde_mat,
     serde_vec_complex, serde_vec_mat, symmetrize,
 };
 
@@ -265,15 +268,15 @@ impl VarModel {
         } else {
             Mat::<f64>::zeros(n_obs, k)
         };
-        let residuals = mat_sub(y_eff.as_ref(), fitted.as_ref());
+        let residuals = mat_sub(y_eff.as_ref(), fitted.as_ref())?;
 
-        let ete = mat_mul(residuals.as_ref().transpose(), residuals.as_ref())?;
+        let ete = gram_xtx(residuals.as_ref())?;
         let nf = n_obs as f64;
         let df_f = df_resid as f64;
-        let mut sigma_mle = Mat::from_fn(k, k, |i, j| ete[(i, j)] / nf);
-        let mut sigma = Mat::from_fn(k, k, |i, j| ete[(i, j)] / df_f);
-        symmetrize(&mut sigma_mle);
-        symmetrize(&mut sigma);
+        let mut sigma_mle = ete.clone();
+        mat_scal_in_place(1.0 / nf, sigma_mle.as_mut())?;
+        let mut sigma = ete;
+        mat_scal_in_place(1.0 / df_f, sigma.as_mut())?;
 
         let intercept = if n_det >= 1 {
             Some((0..k).map(|i| coef_matrix[(0, i)]).collect())
@@ -454,7 +457,7 @@ impl VarFit {
             let lim = h.min(self.lags);
             for j in 1..=lim {
                 let prod = mat_mul(phi[h - j].as_ref(), self.coefs_ar[j - 1].as_ref())?;
-                acc = mat_add(acc.as_ref(), prod.as_ref());
+                mat_axpy_in_place(1.0, prod.as_ref(), acc.as_mut())?;
             }
             phi.push(acc);
         }
@@ -515,13 +518,7 @@ impl VarFit {
         });
 
         let v_inv = invert_symmetric_safe(v_restr.as_ref())?;
-        let v_inv_theta = mat_vec_mul(v_inv.as_ref(), &theta)?;
-        let wald: f64 = theta
-            .iter()
-            .zip(v_inv_theta.iter())
-            .map(|(&a, &b)| a * b)
-            .sum::<f64>()
-            .max(0.0);
+        let wald = safe_quad_form(&theta, v_inv.as_ref())?.max(0.0);
 
         let chi2 = ChiSquared::new(q as f64)?;
         let wald_p = chi2.sf(wald);
@@ -570,7 +567,7 @@ impl VarFit {
         let phi = self.ma_coefs(steps)?;
         let responses = if orthogonalized {
             let chol = EquilibratedCholesky::factor_strict(self.sigma.as_ref(), "VarFit::oirf")?;
-            let p_mat = chol.lower_factor();
+            let p_mat = chol.lower_factor()?;
             phi.iter()
                 .map(|ph| mat_mul(ph.as_ref(), p_mat.as_ref()))
                 .collect::<SoResult<_>>()?
@@ -626,9 +623,11 @@ impl VarFit {
                         y_sim[(r, j)] = self.y_init[(r, j)];
                     }
                 }
+                let mut y_row = vec![0.0_f64; k];
+                let mut lag_buf = vec![0.0_f64; k];
                 for (step_i, &draw_t) in idxs.iter().enumerate() {
                     let t_idx = p + step_i;
-                    for i in 0..k {
+                    for (i, slot) in y_row.iter_mut().enumerate() {
                         let mut val = e_centered[(draw_t, i)];
                         if let Some(ref c) = self.intercept {
                             val += c[i];
@@ -636,11 +635,15 @@ impl VarFit {
                         if let Some(ref tr) = self.trend_coefs {
                             val += tr[i] * ((t_idx + 1) as f64);
                         }
-                        for (lag, a_l) in self.coefs_ar.iter().enumerate() {
-                            for j in 0..k {
-                                val += a_l[(i, j)] * y_sim[(t_idx - lag - 1, j)];
-                            }
+                        *slot = val;
+                    }
+                    for (lag, a_l) in self.coefs_ar.iter().enumerate() {
+                        for (j, slot) in lag_buf.iter_mut().enumerate() {
+                            *slot = y_sim[(t_idx - lag - 1, j)];
                         }
+                        mat_vec_update(1.0, &mut y_row, 1.0, a_l.as_ref(), &lag_buf).ok()?;
+                    }
+                    for (i, &val) in y_row.iter().enumerate() {
                         y_sim[(t_idx, i)] = val;
                     }
                 }
@@ -735,21 +738,17 @@ impl VarFit {
         for h in 0..steps {
             let t_idx = self.n_total + h;
             let mut next_y = vec![0.0_f64; k];
-            for (i, slot) in next_y.iter_mut().enumerate() {
-                let mut val = 0.0;
-                if let Some(ref c) = self.intercept {
-                    val += c[i];
-                }
-                if let Some(ref tr) = self.trend_coefs {
-                    val += tr[i] * ((t_idx + 1) as f64);
-                }
-                for (lag, a_l) in self.coefs_ar.iter().enumerate() {
-                    let prev = &hist[hist.len() - 1 - lag];
-                    for (j, &pj) in prev.iter().enumerate() {
-                        val += a_l[(i, j)] * pj;
-                    }
-                }
-                *slot = val;
+            if let Some(ref c) = self.intercept {
+                next_y.copy_from_slice(c);
+            }
+            if let Some(ref tr) = self.trend_coefs {
+                axpy((t_idx + 1) as f64, tr, &mut next_y)?;
+            }
+            for (lag, a_l) in self.coefs_ar.iter().enumerate() {
+                let prev = &hist[hist.len() - 1 - lag];
+                mat_vec_update(1.0, &mut next_y, 1.0, a_l.as_ref(), prev)?;
+            }
+            for (i, &val) in next_y.iter().enumerate() {
                 mean[(h, i)] = val;
             }
             hist.push(next_y);
@@ -760,8 +759,8 @@ impl VarFit {
         let mut cum = Mat::<f64>::zeros(k, k);
         for ph in &phi {
             let term = quad_aba_t(ph.as_ref(), self.sigma.as_ref())?;
-            cum = mat_add(cum.as_ref(), term.as_ref());
-            symmetrize(&mut cum);
+            mat_axpy_in_place(1.0, term.as_ref(), cum.as_mut())?;
+            symmetrize(&mut cum)?;
             covs.push(cum.clone());
         }
 
@@ -886,7 +885,7 @@ impl SvarModel {
         // Compute long-run multiplier Psi(1) = (I - sum A_j)^{-1} if invertible.
         let mut i_minus_sum = Mat::<f64>::identity(k, k);
         for a_l in &var_fit.coefs_ar {
-            i_minus_sum = mat_sub(i_minus_sum.as_ref(), a_l.as_ref());
+            i_minus_sum = mat_sub(i_minus_sum.as_ref(), a_l.as_ref())?;
         }
         let psi1_opt = EquilibratedLu::factor(i_minus_sum.as_ref())
             .ok()
@@ -897,7 +896,7 @@ impl SvarModel {
             SvarIdent::Cholesky => {
                 let chol =
                     EquilibratedCholesky::factor_strict(var_fit.sigma.as_ref(), "SvarModel::fit")?;
-                let b = chol.lower_factor();
+                let b = chol.lower_factor()?;
                 let a = Mat::<f64>::identity(k, k);
                 (a, b.clone(), b)
             }
@@ -912,7 +911,7 @@ impl SvarModel {
                     omega_lr.as_ref(),
                     "SvarModel::BlanchardQuah",
                 )?;
-                let c_lr = chol_lr.lower_factor();
+                let c_lr = chol_lr.lower_factor()?;
                 // B_0 = (I - sum A_j) C so Psi(1) B_0 = C (lower triangular!)
                 let b0 = mat_mul(i_minus_sum.as_ref(), c_lr.as_ref())?;
                 (Mat::<f64>::identity(k, k), b0.clone(), b0)
@@ -977,7 +976,7 @@ impl SvarModel {
                         var_fit.sigma_mle.as_ref(),
                         "SvarModel::ABModel",
                     )?;
-                    let low = chol.lower_factor();
+                    let low = chol.lower_factor()?;
                     let mut x0 = Vec::with_capacity(n_free);
                     for &(i, j) in &free_a {
                         x0.push(if i == j { 1.0 } else { 0.0 });
@@ -1028,12 +1027,8 @@ impl SvarModel {
                                 Ok(m) => m,
                                 Err(_) => return Ok(1e30),
                             };
-                            let prec = mat_mul(b_inv_a.as_ref().transpose(), b_inv_a.as_ref())?;
-                            let prod = mat_mul(prec.as_ref(), self.sigma)?;
-                            let mut tr = 0.0_f64;
-                            for i in 0..self.k {
-                                tr += prod[(i, i)];
-                            }
+                            let prec = gram_xtx(b_inv_a.as_ref())?;
+                            let tr = frobenius_inner(prec.as_ref(), self.sigma.transpose())?;
                             // Negative concentrated log-likelihood (up to constant).
                             let nll = self.n_obs * (log_abs_b - log_abs_a + 0.5 * tr);
                             if nll.is_finite() { Ok(nll) } else { Ok(1e30) }
@@ -1074,12 +1069,8 @@ impl SvarModel {
         let log_a = lu_a.log_abs_det();
         let log_b = lu_b.log_abs_det();
         let b_inv_a = lu_b.solve_mat(a_mat.as_ref())?;
-        let prec = mat_mul(b_inv_a.as_ref().transpose(), b_inv_a.as_ref())?;
-        let prod = mat_mul(prec.as_ref(), var_fit.sigma_mle.as_ref())?;
-        let mut tr = 0.0_f64;
-        for i in 0..k {
-            tr += prod[(i, i)];
-        }
+        let prec = gram_xtx(b_inv_a.as_ref())?;
+        let tr = frobenius_inner(prec.as_ref(), var_fit.sigma_mle.as_ref().transpose())?;
         let nf = var_fit.n_obs as f64;
         let log_likelihood = -nf * (k as f64) * HALF_LN_2PI + nf * (log_a - log_b - 0.5 * tr);
 
@@ -1377,56 +1368,37 @@ fn johansen_core(
         let fit0 = mat_mul(z_unrest.as_ref(), b0.as_ref())?;
         let fit1 = mat_mul(z_unrest.as_ref(), b1.as_ref())?;
         (
-            mat_sub(dy_eff.as_ref(), fit0.as_ref()),
-            mat_sub(y_lag1_aug.as_ref(), fit1.as_ref()),
+            mat_sub(dy_eff.as_ref(), fit0.as_ref())?,
+            mat_sub(y_lag1_aug.as_ref(), fit1.as_ref())?,
         )
     } else {
         (dy_eff.clone(), y_lag1_aug.clone())
     };
 
     let inv_n = 1.0 / (n_obs as f64);
-    let mut s00 = mat_mul(r0.as_ref().transpose(), r0.as_ref())?;
-    let s01_raw = mat_mul(r0.as_ref().transpose(), r1.as_ref())?;
-    let mut s11 = mat_mul(r1.as_ref().transpose(), r1.as_ref())?;
-    for i in 0..k {
-        for j in 0..k {
-            s00[(i, j)] *= inv_n;
-        }
-    }
-    let s01 = Mat::from_fn(k, k_star, |i, j| s01_raw[(i, j)] * inv_n);
-    for i in 0..k_star {
-        for j in 0..k_star {
-            s11[(i, j)] *= inv_n;
-        }
-    }
-    symmetrize(&mut s00);
-    symmetrize(&mut s11);
+    let mut s00 = gram_xtx(r0.as_ref())?;
+    let mut s01 = mat_mul(r0.as_ref().transpose(), r1.as_ref())?;
+    let mut s11 = gram_xtx(r1.as_ref())?;
+    mat_scal_in_place(inv_n, s00.as_mut())?;
+    mat_scal_in_place(inv_n, s01.as_mut())?;
+    mat_scal_in_place(inv_n, s11.as_mut())?;
 
     // Solve generalized symmetric eigenproblem |lambda S11 - S10 S00^{-1} S01| = 0.
     let chol0 = EquilibratedCholesky::factor_strict(s00.as_ref(), "johansen_core S00")?;
-    let chol1 = EquilibratedCholesky::factor_strict(s11.as_ref(), "johansen_core S11")?;
+    let _ = EquilibratedCholesky::factor_strict(s11.as_ref(), "johansen_core S11")?;
     let s00_inv_s01 = chol0.solve_mat(s01.as_ref())?;
     let mut c_mat = mat_mul(s01.as_ref().transpose(), s00_inv_s01.as_ref())?;
-    symmetrize(&mut c_mat);
+    symmetrize(&mut c_mat)?;
 
-    // Transform to standard symmetric eigenproblem: M = L1^{-1} C L1^{-T}.
-    let l1_inv_c = chol1.solve_lower_mat(c_mat.as_ref())?;
-    let l1_inv_c_t = l1_inv_c.as_ref().transpose().to_owned_mat();
-    let mut m_sym = chol1.solve_lower_mat(l1_inv_c_t.as_ref())?;
-    symmetrize(&mut m_sym);
-
-    let eig = SymEigSolver::factor(m_sym.as_ref())?;
+    let eig = GenSymEig::factor(c_mat.as_ref(), s11.as_ref())?;
     let raw_vals = eig.eigenvalues(); // ascending
     let raw_vecs = eig.eigenvectors();
 
-    // Sort descending and recover V = L1^{-T} U (first K columns correspond to K non-zero roots).
-    let u_desc = Mat::from_fn(k_star, k, |r, c| raw_vecs[(r, k_star - 1 - c)]);
+    // Sort descending (first K columns correspond to K non-zero canonical correlations).
     let eigenvalues: Vec<f64> = (0..k)
         .map(|c| raw_vals[k_star - 1 - c].clamp(0.0, 1.0 - 1e-15))
         .collect();
-
-    // Solve L1^T V = U_desc via equilibrated backward substitution.
-    let eigenvectors = chol1.solve_upper_t_mat(u_desc.as_ref());
+    let eigenvectors = Mat::from_fn(k_star, k, |r, c| raw_vecs[(r, k_star - 1 - c)]);
 
     Ok(JohansenCore {
         eigenvalues,
@@ -1585,7 +1557,7 @@ impl VecmModel {
             mat_mul(core.y_lag1_aug.as_ref(), beta.as_ref())?.as_ref(),
             alpha.as_ref(),
         )?;
-        let lhs = mat_sub(core.dy_eff.as_ref(), ec_term.as_ref());
+        let lhs = mat_sub(core.dy_eff.as_ref(), ec_term.as_ref())?;
         let m_z = core.z_unrest.ncols();
         let k_ar_diff = lags - 1;
         let n_unrest = m_z - k * k_ar_diff;
@@ -1594,7 +1566,7 @@ impl VecmModel {
             let (psi, _) =
                 equilibrated_ls_full_rank(core.z_unrest.as_ref(), lhs.as_ref(), "VecmModel::fit")?;
             let fit_sr = mat_mul(core.z_unrest.as_ref(), psi.as_ref())?;
-            let res = mat_sub(lhs.as_ref(), fit_sr.as_ref());
+            let res = mat_sub(lhs.as_ref(), fit_sr.as_ref())?;
 
             let mut gammas = Vec::with_capacity(k_ar_diff);
             for lag in 0..k_ar_diff {
@@ -1608,9 +1580,8 @@ impl VecmModel {
         };
 
         let nf = core.n_obs as f64;
-        let ete = mat_mul(residuals.as_ref().transpose(), residuals.as_ref())?;
-        let mut sigma = Mat::from_fn(k, k, |i, j| ete[(i, j)] / nf);
-        symmetrize(&mut sigma);
+        let mut sigma = gram_xtx(residuals.as_ref())?;
+        mat_scal_in_place(1.0 / nf, sigma.as_mut())?;
 
         // Exact reduced-rank Gaussian log-likelihood using S00 and top r eigenvalues.
         let chol0 = EquilibratedCholesky::factor_strict(core.s00.as_ref(), "VecmModel::fit S00")?;
@@ -1655,7 +1626,6 @@ impl VecmFit {
             ));
         }
         let k = self.alpha.nrows();
-        let r = self.coint_rank;
         let mut hist: Vec<Vec<f64>> = (0..self.lags)
             .map(|row| (0..k).map(|j| self.y_tail[(row, j)]).collect())
             .collect();
@@ -1674,14 +1644,7 @@ impl VecmFit {
             }
 
             // Error correction: alpha * (beta^T y_aug)
-            let mut ec = vec![0.0_f64; r];
-            for (c, slot) in ec.iter_mut().enumerate() {
-                let mut acc = 0.0;
-                for (row, &val) in y_aug.iter().enumerate() {
-                    acc += self.beta[(row, c)] * val;
-                }
-                *slot = acc;
-            }
+            let ec = mat_vec_mul(self.beta.as_ref().transpose(), &y_aug)?;
             let mut dy = mat_vec_mul(self.alpha.as_ref(), &ec)?;
 
             // Short-run lagged differences Gamma_l * (Y_{t-l} - Y_{t-l-1})
@@ -1693,10 +1656,7 @@ impl VecmFit {
                     .zip(hist[prev_idx].iter())
                     .map(|(&a, &b)| a - b)
                     .collect();
-                let contrib = mat_vec_mul(g_l.as_ref(), &diff_l)?;
-                for (slot, &v) in dy.iter_mut().zip(contrib.iter()) {
-                    *slot += v;
-                }
+                mat_vec_update(1.0, &mut dy, 1.0, g_l.as_ref(), &diff_l)?;
             }
 
             // Unrestricted deterministic terms.

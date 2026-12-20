@@ -9,8 +9,8 @@ use so_core::{
     ConfInt, SoError, SoResult, SoRng, SummaryTable, validate_finite_slice, validate_positive,
 };
 use so_linalg::{
-    ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, gram_xtwx, gram_xtx, mat_mul,
-    mat_mul_t, mat_vec_mul, validate_finite_mat,
+    ColPivQrSolver, Mat, MatRef, col_ref_from_slice, col_to_vec, gram_xtwx, gram_xtx, inf_norm,
+    l2_norm, mat_mul, mat_mul_t, mat_scal_in_place, mat_vec_mul, validate_finite_mat,
 };
 use so_special::{norm_cdf, norm_ppf, norm_sf};
 
@@ -407,7 +407,8 @@ fn compute_rlm_vcov(
     let var_psip = psi_derivs.iter().map(|&d| (d - m).powi(2)).sum::<f64>() / nf;
     let k_huber = 1.0 + (pf / nf) * (var_psip / (m_safe * m_safe));
 
-    let psi_sq_mean = psi_vals.iter().map(|&v| v * v).sum::<f64>() / df_resid;
+    let psi_norm = l2_norm(&psi_vals);
+    let psi_sq_mean = (psi_norm * psi_norm) / df_resid;
     let s2 = scale * scale;
 
     let xtx = gram_xtx(x)?;
@@ -416,24 +417,28 @@ fn compute_rlm_vcov(
     let mut vcov = match cov_type {
         RlmCovType::H1 => {
             let factor = k_huber * k_huber * (psi_sq_mean / (m_safe * m_safe)) * s2;
-            Mat::from_fn(p, p, |i, j| factor * xtx_inv[(i, j)])
+            let mut out = xtx_inv;
+            mat_scal_in_place(factor, out.as_mut())?;
+            out
         }
         RlmCovType::H2 => {
             let x_w_x = gram_xtwx(x, &psi_derivs)?;
-            let inv_xwx = invert_symmetric_matrix(x_w_x.as_ref())?;
+            let mut inv_xwx = invert_symmetric_matrix(x_w_x.as_ref())?;
             let factor = k_huber * (psi_sq_mean / m_safe) * s2;
-            Mat::from_fn(p, p, |i, j| factor * inv_xwx[(i, j)])
+            mat_scal_in_place(factor, inv_xwx.as_mut())?;
+            inv_xwx
         }
         RlmCovType::H3 => {
             let x_w_x = gram_xtwx(x, &psi_derivs)?;
             let inv_xwx = invert_symmetric_matrix(x_w_x.as_ref())?;
             let tmp = mat_mul(inv_xwx.as_ref(), xtx.as_ref())?;
-            let sand = mat_mul_t(tmp.as_ref(), inv_xwx.as_ref())?;
+            let mut sand = mat_mul_t(tmp.as_ref(), inv_xwx.as_ref())?;
             let factor = (psi_sq_mean / k_huber) * s2;
-            Mat::from_fn(p, p, |i, j| factor * sand[(i, j)])
+            mat_scal_in_place(factor, sand.as_mut())?;
+            sand
         }
     };
-    symmetrize(&mut vcov);
+    symmetrize(&mut vcov)?;
     Ok(vcov)
 }
 
@@ -489,7 +494,7 @@ fn run_rlm_irls(
             .iter()
             .zip(beta.iter())
             .fold(0.0_f64, |acc, (&a, &b)| acc.max((a - b).abs()));
-        let beta_scale = beta_new.iter().fold(1.0_f64, |acc, &v| acc.max(v.abs()));
+        let beta_scale = inf_norm(&beta_new).max(1.0);
 
         beta = beta_new;
         fitted = mat_vec_mul(x, &beta)?;

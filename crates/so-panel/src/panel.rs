@@ -16,18 +16,19 @@ use so_core::{
 use so_formula::{Formula, FormulaEncoding};
 use so_infer::{CheckOutcome, Estimate, Rows, StageIdentity, UnverifiedAssumption, VerifiedCheck};
 use so_linalg::{
-    ColPivQrSolver, HdfeResult, HdfeSpec, Mat, MatRef, SvdSolver, col_ref_from_slice, col_to_vec,
-    mat_mul, mat_mul_t, mat_vec_mul, validate_finite_mat,
+    ColPivQrSolver, HdfeResult, HdfeSpec, L2NormAccumulator, Mat, MatRef, ProductWorkspace,
+    SvdSolver, col_ref_from_slice, col_to_vec, dot, frobenius_norm, inf_norm, l2_norm,
+    mat_axpy_in_place, mat_mul, mat_mul_t, mat_sub, mat_vec_mul, mat_vec_mul_into, mat_vec_update,
+    syr2_into, validate_finite_mat, weighted_l2_norm,
 };
 use so_reg::{Cr0Estimability, check_design_cr0_estimability};
 
 use crate::utils::{
-    CoefTableInput, SandwichInputs, build_summary_table, chi2_sf, compute_panel_vcov,
-    count_distinct, equilibrated_ls_vec, equilibrated_qr_full_rank, equilibrated_xtx_inv,
-    exact_pow2_scale, f_sf, has_constant_column, invert_symmetric, mat_from_col_vecs,
-    mat_to_col_vecs, normal_inference, normal_two_sided_p, psd_pinv_with_rank, quad_form,
-    resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize, t_inference, validate_alpha,
-    validate_xy, wald_linear_test,
+    CoefTableInput, SandwichInputs, build_summary_table, chi2_sf, column_scales,
+    compute_panel_vcov, count_distinct, equilibrated_qr_full_rank, exact_pow2_scale, f_sf,
+    has_constant_column, invert_symmetric, mat_from_col_vecs, mat_to_col_vecs, normal_inference,
+    normal_two_sided_p, psd_pinv_with_rank, quad_form, resolve_col_names, safe_gram_xtx, serde_mat,
+    std_errors_from_vcov, symmetrize, t_inference, validate_alpha, validate_xy, wald_linear_test,
 };
 
 /// Covariance estimator specification shared across panel, IV, and event-study models.
@@ -637,13 +638,9 @@ impl PreparedFeOls {
             .collect();
 
         let rss_unscaled: f64 = if let Some(w) = active_weights {
-            residuals
-                .iter()
-                .zip(w.iter())
-                .map(|(&e, &wi)| wi * e * e)
-                .sum()
+            weighted_l2_norm(&residuals, w)?.powi(2)
         } else {
-            residuals.iter().map(|&e| e * e).sum()
+            l2_norm(&residuals).powi(2)
         };
         if !rss_unscaled.is_finite() {
             return Err(SoError::NumericalInstability(
@@ -680,7 +677,7 @@ impl PreparedFeOls {
                 )));
             }
             let mut out = Mat::from_fn(p, p, |i, j| sigma2_unscaled * self.bread[(i, j)]);
-            symmetrize(&mut out);
+            symmetrize(&mut out)?;
             (out, Some(self.df_resid))
         } else {
             // Scores for sandwich covariance: s_i = w_i * x_tilde_i * e_i.
@@ -1121,30 +1118,23 @@ impl PreparedFeOls {
         let local_cl: Vec<u32> = codes.iter().map(|&c| root_to_local[c] as u32).collect();
 
         // Full-sample post-demeaned whitened 2-norms ||W^{1/2} X_tilde[:, j]||_2 (strictly
-        // X -> X + F*Gamma invariant; computed with max-abs scaling to avoid overflow/underflow).
+        // X -> X + F*Gamma invariant; computed with dlassq scaling to avoid overflow/underflow).
         let mut tilde_col_norms = Vec::with_capacity(p);
         for j in 0..p {
-            let mut max_abs = 0.0_f64;
+            let mut acc = L2NormAccumulator::new();
             for i in 0..n_active {
                 let v = self.x_tilde[(i, j)];
-                let wv = sqrt_w.as_ref().map_or(v, |sw| sw[i] * v).abs();
-                max_abs = max_abs.max(wv);
+                acc.add(sqrt_w.as_ref().map_or(v, |sw| sw[i] * v));
             }
-            if !max_abs.is_finite() || max_abs == 0.0 {
-                return Err(SoError::SingularMatrix(format!(
-                    "PreparedFeOls::estimate_outcome: demeaned regressor column {j} is identically zero"
-                )));
-            }
-            let mut ss = 0.0_f64;
-            for i in 0..n_active {
-                let v = self.x_tilde[(i, j)];
-                let wv = sqrt_w.as_ref().map_or(v, |sw| sw[i] * v) / max_abs;
-                ss += wv * wv;
-            }
-            let norm = max_abs * ss.sqrt();
-            if !norm.is_finite() || norm == 0.0 {
+            let norm = acc.finish();
+            if !norm.is_finite() {
                 return Err(SoError::NumericalInstability(format!(
                     "PreparedFeOls::estimate_outcome: non-finite demeaned column norm at column {j}"
+                )));
+            }
+            if norm == 0.0 {
+                return Err(SoError::SingularMatrix(format!(
+                    "PreparedFeOls::estimate_outcome: demeaned regressor column {j} is identically zero"
                 )));
             }
             tilde_col_norms.push(norm);
@@ -1240,28 +1230,12 @@ impl PreparedFeOls {
                     for j in 0..p {
                         s_rem[j] = s_t[j] - s_tg[j];
                     }
-                    let mut max_u = 0.0_f64;
-                    for (k, slot) in u_buf.iter_mut().enumerate() {
-                        let mut acc = 0.0_f64;
-                        for (j, &sj) in s_rem.iter().enumerate() {
-                            acc += m_inv_t[(k, j)] * sj;
-                        }
-                        *slot = acc;
-                        max_u = max_u.max(acc.abs());
-                    }
-                    let norm_sq = if max_u == 0.0 {
-                        0.0
-                    } else if !max_u.is_finite() {
-                        f64::INFINITY
+                    if mat_vec_mul_into(m_inv_t.as_ref(), &s_rem, &mut u_buf).is_err() {
+                        force_candidate[g] = true;
                     } else {
-                        let mut ss = 0.0_f64;
-                        for &uk in &u_buf {
-                            let scaled = uk / max_u;
-                            ss += scaled * scaled;
-                        }
-                        (max_u * max_u) * ss
-                    };
-                    extra_lev[g] += norm_sq / rem_w;
+                        let u_norm = l2_norm(&u_buf);
+                        extra_lev[g] += (u_norm * u_norm) / rem_w;
+                    }
 
                     sub_start = sub_end;
                 }
@@ -1471,14 +1445,11 @@ impl PreparedFeOls {
             }
 
             // Column 2-norms on the LOCO complement (relative to unit full-sample norm).
-            let mut col_norms = vec![0.0_f64; p];
-            for (j, slot) in col_norms.iter_mut().enumerate() {
-                let mut ss = 0.0_f64;
-                for i in 0..m_rem {
-                    let v = x_loco_norm[(i, j)];
-                    ss += v * v;
-                }
-                *slot = ss.sqrt();
+            let mut col_norms = Vec::with_capacity(p);
+            for j in 0..p {
+                col_norms.push(frobenius_norm(
+                    x_loco_norm.as_ref().col(j).map_err(so_linalg::map_error)?,
+                )?);
             }
 
             let svd = match SvdSolver::factor_thin(x_loco_norm.as_ref()) {
@@ -1961,13 +1932,12 @@ impl FeOlsModel {
         // at O(1) inside ColPivQrSolver.
         let mut col_scales = Vec::with_capacity(p);
         for j in 0..p {
-            let mut ss = 0.0_f64;
+            let mut acc = L2NormAccumulator::new();
             for (pos, &orig_i) in active_indices.iter().enumerate() {
                 let v = x[(orig_i, j)];
-                let wv = active_weights.map_or(v, |w| w[pos].sqrt() * v);
-                ss += wv * wv;
+                acc.add(active_weights.map_or(v, |w| w[pos].sqrt() * v));
             }
-            let norm = ss.sqrt();
+            let norm = acc.finish();
             col_scales.push(if norm.is_finite() && norm > 0.0 {
                 exact_pow2_scale(norm)
             } else {
@@ -2001,7 +1971,7 @@ impl FeOlsModel {
         let mut bread = Mat::from_fn(p, p, |i, j| {
             (bread_eq[(i, j)] / col_scales[i]) / col_scales[j]
         });
-        symmetrize(&mut bread);
+        symmetrize(&mut bread)?;
         let default_active_vcov = config.vcov.subset(active_indices, n_input)?;
         let default_df_resid_vcov = compute_vcov_df_resid(
             n_active,
@@ -2517,17 +2487,13 @@ fn confirm_loco_col_unit_scaled(
 /// `w_max` lies outside `[2^-20, 2^20]` so `sqrt(w)`, `qr.xtx_pinv()`, and sandwich
 /// scores stay within IEEE-754 normal range without altering mantissa bits.
 fn normalize_active_weights(active_w: &[f64]) -> (Option<Vec<f64>>, f64) {
-    let w_max = active_w.iter().copied().fold(0.0_f64, f64::max);
+    let w_max = inf_norm(active_w);
     let lo = 2.0_f64.powi(-20);
     let hi = 2.0_f64.powi(20);
-    if w_max == 0.0 || (lo..=hi).contains(&w_max) {
+    if !w_max.is_finite() || w_max == 0.0 || (lo..=hi).contains(&w_max) {
         return (None, 1.0);
     }
-    let s_w = if w_max >= f64::MIN_POSITIVE {
-        f64::from_bits(w_max.to_bits() & 0x7ff0_0000_0000_0000)
-    } else {
-        w_max
-    };
+    let s_w = so_linalg::exact_pow2_scale(w_max);
     if !s_w.is_finite() || s_w <= 0.0 {
         return (None, 1.0);
     }
@@ -2985,20 +2951,7 @@ impl RandomEffectsModel {
         // Pre-demeaned input column scales so variance-component QR stages handle mixed-scale
         // regressors (e.g. [1, 1e-10, 1e10]) without dropping valid small-scale columns while
         // still dropping time-invariant columns (e.g. intercept) in within-demeaned regressions.
-        let mut x_scales = Vec::with_capacity(p);
-        for j in 0..p {
-            let mut ss = 0.0_f64;
-            for i in 0..n {
-                let v = x[(i, j)];
-                ss += v * v;
-            }
-            let norm = ss.sqrt();
-            x_scales.push(if norm.is_finite() && norm > 0.0 {
-                exact_pow2_scale(norm)
-            } else {
-                1.0
-            });
-        }
+        let x_scales = column_scales(x, 1.0)?;
 
         let (sigma_u2, sigma_alpha2) = match config.method {
             ReVarianceMethod::SwamyArora => {
@@ -3080,7 +3033,7 @@ impl RandomEffectsModel {
                 // Fixed effects alpha_i = y_bar_i - x_bar_i' beta_w.
                 let mut alphas = Vec::with_capacity(n_entities);
                 for (_, _, y_bar, x_bar) in &entity_list {
-                    let xb: f64 = x_bar.iter().zip(beta_w.iter()).map(|(&a, &b)| a * b).sum();
+                    let xb = dot(x_bar, &beta_w)?;
                     alphas.push(y_bar - xb);
                 }
                 let mean_a = alphas.iter().sum::<f64>() / (n_entities as f64);
@@ -3122,8 +3075,7 @@ impl RandomEffectsModel {
             x[(r, j)] - thetas[ei] * entity_list[ei].3[j]
         });
 
-        let (qr_gls, gls_scales) =
-            equilibrated_qr_full_rank(x_star.as_ref(), "RandomEffectsModel")?;
+        let qr_gls = equilibrated_qr_full_rank(x_star.as_ref(), "RandomEffectsModel")?;
         let rank = qr_gls.rank();
         let df_resid = (n as f64) - (rank as f64);
         if df_resid <= 0.0 {
@@ -3134,8 +3086,12 @@ impl RandomEffectsModel {
             });
         }
 
-        let coefficients = equilibrated_ls_vec(&qr_gls, &gls_scales, &y_star)?;
-        let bread = equilibrated_xtx_inv(&qr_gls, &gls_scales)?;
+        let coefficients = so_linalg::col_to_vec(
+            qr_gls
+                .solve_ls(so_linalg::col_ref_from_slice(&y_star))?
+                .as_ref(),
+        );
+        let bread = qr_gls.xtx_pinv()?;
         let hat_diag = qr_gls.hat_diag()?;
 
         let fitted_gls = mat_vec_mul(x_star.as_ref(), &coefficients)?;
@@ -3386,7 +3342,7 @@ fn fit_panel_linear_core(
 ) -> SoResult<PanelLinearFit> {
     let n = x.nrows();
     let p = x.ncols();
-    let (qr, x_scales) = equilibrated_qr_full_rank(x, estimator_name)?;
+    let qr = equilibrated_qr_full_rank(x, estimator_name)?;
     let rank = qr.rank();
     let df_resid = (n as f64) - (rank as f64);
     if df_resid <= 0.0 {
@@ -3397,8 +3353,9 @@ fn fit_panel_linear_core(
         });
     }
 
-    let coefficients = equilibrated_ls_vec(&qr, &x_scales, y)?;
-    let bread = equilibrated_xtx_inv(&qr, &x_scales)?;
+    let coefficients =
+        so_linalg::col_to_vec(qr.solve_ls(so_linalg::col_ref_from_slice(y))?.as_ref());
+    let bread = qr.xtx_pinv()?;
     let hat_diag = qr.hat_diag()?;
     let fitted = mat_vec_mul(x, &coefficients)?;
     let residuals: Vec<f64> = y
@@ -3694,14 +3651,19 @@ pub fn hausman_test(
         .zip(re_beta.iter())
         .map(|(&f, &r)| f - r)
         .collect();
-    let mut v_diff = Mat::from_fn(k, k, |i, j| fe_vcov[(i, j)] - re_vcov[(i, j)]);
-    symmetrize(&mut v_diff);
+    if diff.iter().any(|value| !value.is_finite()) {
+        return Err(SoError::NumericalInstability(
+            "hausman_test: coefficient difference overflow".to_owned(),
+        ));
+    }
+    let mut v_diff = mat_sub(fe_vcov, re_vcov)?;
+    symmetrize(&mut v_diff)?;
 
     // Diagonal equilibration preserves the inverse quadratic form in the
     // full-rank SPD case, but changes the positive eigenspace otherwise.
     let (pinv, equilibrated_rank) = psd_pinv_with_rank(v_diff.as_ref(), 1e-10)?;
     let (stat, rank) = if equilibrated_rank == k {
-        (quad_form(&diff, pinv.as_ref()), k)
+        (quad_form(&diff, pinv.as_ref())?, k)
     } else {
         let eig = so_linalg::SymEigSolver::factor(v_diff.as_ref())?;
         let projected = so_linalg::mat_vec_mul(eig.eigenvectors().transpose(), &diff)?;
@@ -4328,27 +4290,16 @@ impl DynamicPanelGmm {
         let mut ztw = Mat::<f64>::zeros(n_instruments, k_params);
         let mut zty = vec![0.0_f64; n_instruments];
         let mut a1 = Mat::<f64>::zeros(n_instruments, n_instruments);
+        let mut prod_ws = ProductWorkspace::default();
 
         for blk in &blocks {
-            let ztw_i = mat_mul(blk.z.as_ref().transpose(), blk.w.as_ref())?;
-            let zty_i = mat_vec_mul(blk.z.as_ref().transpose(), &blk.y)?;
+            let zt = blk.z.as_ref().transpose();
+            prod_ws.mul_into(1.0, ztw.as_mut(), 1.0, zt, blk.w.as_ref())?;
+            mat_vec_update(1.0, &mut zty, 1.0, zt, &blk.y)?;
             let hz_i = mat_mul(blk.h.as_ref(), blk.z.as_ref())?;
-            let zhz_i = mat_mul(blk.z.as_ref().transpose(), hz_i.as_ref())?;
-            for j in 0..k_params {
-                for r in 0..n_instruments {
-                    ztw[(r, j)] += ztw_i[(r, j)];
-                }
-            }
-            for (slot, &val) in zty.iter_mut().zip(zty_i.iter()) {
-                *slot += val;
-            }
-            for c in 0..n_instruments {
-                for r in 0..n_instruments {
-                    a1[(r, c)] += zhz_i[(r, c)];
-                }
-            }
+            prod_ws.mul_into(1.0, a1.as_mut(), 1.0, zt, hz_i.as_ref())?;
         }
-        symmetrize(&mut a1);
+        symmetrize(&mut a1)?;
 
         let (w1, _) = psd_pinv_with_rank(a1.as_ref(), 1e-10)?;
         let (theta1, b1) = solve_gmm_step(ztw.as_ref(), &zty, w1.as_ref())?;
@@ -4416,10 +4367,7 @@ impl DynamicPanelGmm {
         let hansen_j = if w_rank > k_params {
             let mut g_sum = vec![0.0_f64; n_instruments];
             for (blk, e_i) in blocks.iter().zip(active_e.iter()) {
-                let gi = mat_vec_mul(blk.z.as_ref().transpose(), e_i)?;
-                for (slot, &val) in g_sum.iter_mut().zip(gi.iter()) {
-                    *slot += val;
-                }
+                mat_vec_update(1.0, &mut g_sum, 1.0, blk.z.as_ref().transpose(), e_i)?;
             }
             let w_opt = if config.two_step {
                 active_w.clone()
@@ -4427,7 +4375,7 @@ impl DynamicPanelGmm {
                 let (s_inv, _) = psd_pinv_with_rank(s1.as_ref(), 1e-10)?;
                 s_inv
             };
-            let j_stat = quad_form(&g_sum, w_opt.as_ref()).max(0.0);
+            let j_stat = quad_form(&g_sum, w_opt.as_ref())?.max(0.0);
             let df_j = (w_rank - k_params) as f64;
             let p_j = chi2_sf(j_stat, df_j)?;
             Some(HypothesisTest {
@@ -4495,7 +4443,7 @@ fn solve_gmm_step(
 ) -> SoResult<(Vec<f64>, Mat<f64>)> {
     let wztw = mat_mul(w_mat, ztw)?;
     let mut denom = mat_mul(ztw.transpose(), wztw.as_ref())?;
-    symmetrize(&mut denom);
+    symmetrize(&mut denom)?;
     let bread = invert_symmetric(denom.as_ref())?;
     let wzty = mat_vec_mul(w_mat, zty)?;
     let rhs = mat_vec_mul(ztw.transpose(), &wzty)?;
@@ -4523,21 +4471,15 @@ fn compute_moment_meat(
     resids: &[Vec<f64>],
     n_inst: usize,
 ) -> SoResult<Mat<f64>> {
-    let mut s = Mat::<f64>::zeros(n_inst, n_inst);
-    for (blk, e_i) in blocks.iter().zip(resids.iter()) {
-        let gi = mat_vec_mul(blk.z.as_ref().transpose(), e_i)?;
-        for c in 0..n_inst {
-            let gc = gi[c];
-            for r in c..n_inst {
-                let prod = gi[r] * gc;
-                s[(r, c)] += prod;
-                if r != c {
-                    s[(c, r)] += prod;
-                }
-            }
+    let mut g_mat = Mat::<f64>::zeros(blocks.len(), n_inst);
+    let mut gi = vec![0.0_f64; n_inst];
+    for (row, (blk, e_i)) in blocks.iter().zip(resids.iter()).enumerate() {
+        mat_vec_mul_into(blk.z.as_ref().transpose(), e_i, &mut gi)?;
+        for (col, &val) in gi.iter().enumerate() {
+            g_mat[(row, col)] = val;
         }
     }
-    Ok(s)
+    safe_gram_xtx(g_mat.as_ref())
 }
 
 fn gmm_sandwich(
@@ -4552,7 +4494,7 @@ fn gmm_sandwich(
     let meat = mat_mul_t(qs.as_ref(), q.as_ref())?;
     let bm = mat_mul(bread, meat.as_ref())?;
     let mut v = mat_mul_t(bm.as_ref(), bread)?;
-    symmetrize(&mut v);
+    symmetrize(&mut v)?;
     Ok(v)
 }
 
@@ -4571,31 +4513,25 @@ fn windmeijer_vcov(
 
     let mut g2_sum = vec![0.0_f64; l];
     for (blk, e2) in blocks.iter().zip(e2_list.iter()) {
-        let gi = mat_vec_mul(blk.z.as_ref().transpose(), e2)?;
-        for (slot, &val) in g2_sum.iter_mut().zip(gi.iter()) {
-            *slot += val;
-        }
+        mat_vec_update(1.0, &mut g2_sum, 1.0, blk.z.as_ref().transpose(), e2)?;
     }
     let w2_g2 = mat_vec_mul(w2, &g2_sum)?;
     let pre = mat_mul(b2, mat_mul(ztw.transpose(), w2)?.as_ref())?; // k x l
 
+    let z_e_list: Vec<Vec<f64>> = blocks
+        .iter()
+        .zip(e1_list.iter())
+        .map(|(blk, e1)| mat_vec_mul(blk.z.as_ref().transpose(), e1))
+        .collect::<SoResult<Vec<_>>>()?;
+
     let mut d_mat = Mat::<f64>::zeros(k, k);
     for j in 0..k {
         let mut ds_j = Mat::<f64>::zeros(l, l);
-        for (blk, e1) in blocks.iter().zip(e1_list.iter()) {
+        for (blk, z_e) in blocks.iter().zip(z_e_list.iter()) {
             let m_i = blk.y.len();
             let w_col_j: Vec<f64> = (0..m_i).map(|r| blk.w[(r, j)]).collect();
             let z_w = mat_vec_mul(blk.z.as_ref().transpose(), &w_col_j)?;
-            let z_e = mat_vec_mul(blk.z.as_ref().transpose(), e1)?;
-            for c in 0..l {
-                for r in c..l {
-                    let entry = -(z_w[r] * z_e[c] + z_e[r] * z_w[c]);
-                    ds_j[(r, c)] += entry;
-                    if r != c {
-                        ds_j[(c, r)] += entry;
-                    }
-                }
-            }
+            syr2_into(1.0, ds_j.as_mut(), -1.0, &z_w, z_e)?;
         }
         let ds_vec = mat_vec_mul(ds_j.as_ref(), &w2_g2)?;
         let d_col = mat_vec_mul(pre.as_ref(), &ds_vec)?;
@@ -4607,11 +4543,11 @@ fn windmeijer_vcov(
     // V_W = B2 + D B2 + B2 D' + D V1 D'
     let db2 = mat_mul(d_mat.as_ref(), b2)?;
     let dv1 = mat_mul(d_mat.as_ref(), v1)?;
-    let dv1dt = mat_mul_t(dv1.as_ref(), d_mat.as_ref())?;
-    let mut vw = Mat::from_fn(k, k, |i, j| {
-        b2[(i, j)] + db2[(i, j)] + db2[(j, i)] + dv1dt[(i, j)]
-    });
-    symmetrize(&mut vw);
+    let mut vw = mat_mul_t(dv1.as_ref(), d_mat.as_ref())?;
+    mat_axpy_in_place(1.0, b2, vw.as_mut())?;
+    mat_axpy_in_place(1.0, db2.as_ref(), vw.as_mut())?;
+    mat_axpy_in_place(1.0, db2.as_ref().transpose(), vw.as_mut())?;
+    symmetrize(&mut vw)?;
     Ok(vw)
 }
 
@@ -4630,18 +4566,18 @@ fn arellano_bond_ar_test(
 
     // Scale residuals by an exact power of two of their RMS so quartic variance terms
     // never underflow/overflow at extreme outcome scales.
-    let mut sum_e2 = 0.0_f64;
+    let mut e_norm_acc = L2NormAccumulator::new();
     let mut cnt_e = 0usize;
     for (blk, e_i) in blocks.iter().zip(resids.iter()) {
-        for &ei in e_i.iter().take(blk.n_diff) {
-            sum_e2 += ei * ei;
-            cnt_e += 1;
-        }
+        let slice = &e_i[..blk.n_diff.min(e_i.len())];
+        e_norm_acc.add_slice(slice);
+        cnt_e += slice.len();
     }
-    if cnt_e == 0 || !sum_e2.is_finite() || sum_e2 <= 0.0 {
+    let e_l2 = e_norm_acc.finish();
+    if cnt_e == 0 || !e_l2.is_finite() || e_l2 <= 0.0 {
         return Ok(None);
     }
-    let r_scale = exact_pow2_scale((sum_e2 / (cnt_e as f64)).sqrt());
+    let r_scale = exact_pow2_scale(e_l2 / (cnt_e as f64).sqrt());
     let inv_r = 1.0 / r_scale;
 
     let mut w_stat_norm = 0.0_f64;
@@ -4670,26 +4606,25 @@ fn arellano_bond_ar_test(
         if !has_pair {
             continue;
         }
-        let mut prod_i = 0.0_f64;
-        for (&el, &ei) in e_lag.iter().zip(e_i.iter().take(nd)) {
-            prod_i += el * (ei * inv_r);
-        }
+        let e_norm: Vec<f64> = e_i.iter().map(|&v| v * inv_r).collect();
+        let prod_i = dot(&e_lag, &e_norm[..nd])?;
         w_stat_norm += prod_i;
         d0_norm += prod_i * prod_i;
 
-        for (j, slot) in q_norm.iter_mut().enumerate() {
-            let mut acc = 0.0_f64;
-            for (r, &el) in e_lag.iter().enumerate() {
-                acc += el * blk.w[(r, j)];
-            }
-            *slot += acc;
-        }
-
-        let e_norm: Vec<f64> = e_i.iter().map(|&v| v * inv_r).collect();
-        let gi = mat_vec_mul(blk.z.as_ref().transpose(), &e_norm)?;
-        for (slot, &g_val) in c_norm.iter_mut().zip(gi.iter()) {
-            *slot += prod_i * g_val;
-        }
+        let w_diff_t = blk
+            .w
+            .as_ref()
+            .subrows(0, nd)
+            .map_err(so_linalg::map_error)?
+            .transpose();
+        mat_vec_update(1.0, &mut q_norm, 1.0, w_diff_t, &e_lag)?;
+        mat_vec_update(
+            1.0,
+            &mut c_norm,
+            prod_i,
+            blk.z.as_ref().transpose(),
+            &e_norm,
+        )?;
     }
 
     if pair_count < 2 {
@@ -4701,14 +4636,9 @@ fn arellano_bond_ar_test(
     let wc = mat_vec_mul(w_mat, &c_norm)?;
     let ztw_wc = mat_vec_mul(ztw.transpose(), &wc)?;
     let b_ztw_wc = mat_vec_mul(bread, &ztw_wc)?;
-    let d2_norm: f64 = -2.0
-        * q_norm
-            .iter()
-            .zip(b_ztw_wc.iter())
-            .map(|(&q, &v)| q * v)
-            .sum::<f64>();
+    let d2_norm = -2.0 * dot(&q_norm, &b_ztw_wc)?;
     let vcov_norm = Mat::from_fn(k, k, |i, j| (vcov[(i, j)] * inv_r) * inv_r);
-    let d3_norm = quad_form(&q_norm, vcov_norm.as_ref());
+    let d3_norm = quad_form(&q_norm, vcov_norm.as_ref())?;
     let var_norm = d0_norm + d2_norm + d3_norm;
     let var_tol = 64.0 * f64::EPSILON * d0_norm;
     let denom_norm = if var_norm > var_tol && var_norm.is_finite() {

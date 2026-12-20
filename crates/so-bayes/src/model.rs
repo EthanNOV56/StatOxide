@@ -132,13 +132,7 @@ pub trait LogDensity: Sync {
                 h[(i, j)] = (gp[i] - gm[i]) * inv_2h;
             }
         }
-        for j in 0..d {
-            for i in (j + 1)..d {
-                let avg = 0.5 * (h[(i, j)] + h[(j, i)]);
-                h[(i, j)] = avg;
-                h[(j, i)] = avg;
-            }
-        }
+        so_linalg::symmetrize(&mut h)?;
         Ok(h)
     }
 
@@ -811,6 +805,38 @@ impl CompiledObsTerm {
         }
     }
 
+    fn eval_linear_eta(
+        z: &[f64],
+        x_row_major: &[f64],
+        n_obs: usize,
+        n_feat: usize,
+        beta: &[CompiledGraph],
+        intercept: Option<&CompiledGraph>,
+    ) -> SoResult<Vec<f64>> {
+        let alpha = match intercept {
+            Some(g) => {
+                let mut ws = g.new_workspace();
+                g.eval_value(z, &mut ws)?
+            }
+            None => 0.0,
+        };
+        let mut b_vals = Vec::with_capacity(n_feat);
+        for bg in beta {
+            let mut ws = bg.new_workspace();
+            b_vals.push(bg.eval_value(z, &mut ws)?);
+        }
+        let mut eta = vec![alpha; n_obs];
+        if n_obs > 0 && n_feat > 0 {
+            let x = so_linalg::mat_ref_row_major(x_row_major, n_obs, n_feat)?;
+            if alpha == 0.0 {
+                so_linalg::mat_vec_mul_into(x, &b_vals, &mut eta)?;
+            } else {
+                so_linalg::mat_vec_update(1.0, &mut eta, 1.0, x, &b_vals)?;
+            }
+        }
+        Ok(eta)
+    }
+
     fn eval_pointwise_into(&self, z: &[f64], out: &mut Vec<f64>) -> SoResult<()> {
         match self {
             Self::NormalScalar { mu, sigma, y, .. } => {
@@ -856,25 +882,16 @@ impl CompiledObsTerm {
                 ..
             } => {
                 let s = sigma.eval(z)?;
-                let alpha = match intercept {
-                    Some(g) => {
-                        let mut ws = g.new_workspace();
-                        g.eval_value(z, &mut ws)?
-                    }
-                    None => 0.0,
-                };
-                let mut b_vals = Vec::with_capacity(*n_feat);
-                for bg in beta {
-                    let mut ws = bg.new_workspace();
-                    b_vals.push(bg.eval_value(z, &mut ws)?);
-                }
-                for i in 0..*n_obs {
-                    let mut eta = alpha;
-                    let row = &x_row_major[(i * n_feat)..((i + 1) * n_feat)];
-                    for (&xij, &bj) in row.iter().zip(b_vals.iter()) {
-                        eta += xij * bj;
-                    }
-                    out.push(Normal::new(eta, s)?.log_pdf(y[i]));
+                let etas = Self::eval_linear_eta(
+                    z,
+                    x_row_major,
+                    *n_obs,
+                    *n_feat,
+                    beta,
+                    intercept.as_ref(),
+                )?;
+                for (&eta, &yi) in etas.iter().zip(y.iter()) {
+                    out.push(Normal::new(eta, s)?.log_pdf(yi));
                 }
             }
             Self::BernoulliProb { p, y, .. } => {
@@ -919,25 +936,16 @@ impl CompiledObsTerm {
                 y,
                 ..
             } => {
-                let alpha = match intercept {
-                    Some(g) => {
-                        let mut ws = g.new_workspace();
-                        g.eval_value(z, &mut ws)?
-                    }
-                    None => 0.0,
-                };
-                let mut b_vals = Vec::with_capacity(*n_feat);
-                for bg in beta {
-                    let mut ws = bg.new_workspace();
-                    b_vals.push(bg.eval_value(z, &mut ws)?);
-                }
-                for i in 0..*n_obs {
-                    let mut eta = alpha;
-                    let row = &x_row_major[(i * n_feat)..((i + 1) * n_feat)];
-                    for (&xij, &bj) in row.iter().zip(b_vals.iter()) {
-                        eta += xij * bj;
-                    }
-                    out.push(y[i] * eta - softplus(eta));
+                let etas = Self::eval_linear_eta(
+                    z,
+                    x_row_major,
+                    *n_obs,
+                    *n_feat,
+                    beta,
+                    intercept.as_ref(),
+                )?;
+                for (&eta, &yi) in etas.iter().zip(y.iter()) {
+                    out.push(yi * eta - softplus(eta));
                 }
             }
             Self::PoissonLog { log_rate, y, .. } => {
@@ -956,25 +964,16 @@ impl CompiledObsTerm {
                 y,
                 ..
             } => {
-                let alpha = match intercept {
-                    Some(g) => {
-                        let mut ws = g.new_workspace();
-                        g.eval_value(z, &mut ws)?
-                    }
-                    None => 0.0,
-                };
-                let mut b_vals = Vec::with_capacity(*n_feat);
-                for bg in beta {
-                    let mut ws = bg.new_workspace();
-                    b_vals.push(bg.eval_value(z, &mut ws)?);
-                }
-                for i in 0..*n_obs {
-                    let mut lr = alpha;
-                    let row = &x_row_major[(i * n_feat)..((i + 1) * n_feat)];
-                    for (&xij, &bj) in row.iter().zip(b_vals.iter()) {
-                        lr += xij * bj;
-                    }
-                    out.push(y[i] * lr - lr.exp() - lgamma(y[i] + 1.0));
+                let lrs = Self::eval_linear_eta(
+                    z,
+                    x_row_major,
+                    *n_obs,
+                    *n_feat,
+                    beta,
+                    intercept.as_ref(),
+                )?;
+                for (&lr, &yi) in lrs.iter().zip(y.iter()) {
+                    out.push(yi * lr - lr.exp() - lgamma(yi + 1.0));
                 }
             }
             Self::StudentT {
@@ -1083,24 +1082,15 @@ impl CompiledObsTerm {
                 ..
             } => {
                 let s = sigma.eval(z)?;
-                let alpha = match intercept {
-                    Some(g) => {
-                        let mut ws = g.new_workspace();
-                        g.eval_value(z, &mut ws)?
-                    }
-                    None => 0.0,
-                };
-                let mut b_vals = Vec::with_capacity(*n_feat);
-                for bg in beta {
-                    let mut ws = bg.new_workspace();
-                    b_vals.push(bg.eval_value(z, &mut ws)?);
-                }
-                for i in 0..*n_obs {
-                    let mut eta = alpha;
-                    let row = &x_row_major[(i * n_feat)..((i + 1) * n_feat)];
-                    for (&xij, &bj) in row.iter().zip(b_vals.iter()) {
-                        eta += xij * bj;
-                    }
+                let etas = Self::eval_linear_eta(
+                    z,
+                    x_row_major,
+                    *n_obs,
+                    *n_feat,
+                    beta,
+                    intercept.as_ref(),
+                )?;
+                for eta in etas {
                     out.push(Normal::new(eta, s)?.sample(rng));
                 }
             }
@@ -1134,24 +1124,15 @@ impl CompiledObsTerm {
                 intercept,
                 ..
             } => {
-                let alpha = match intercept {
-                    Some(g) => {
-                        let mut ws = g.new_workspace();
-                        g.eval_value(z, &mut ws)?
-                    }
-                    None => 0.0,
-                };
-                let mut b_vals = Vec::with_capacity(*n_feat);
-                for bg in beta {
-                    let mut ws = bg.new_workspace();
-                    b_vals.push(bg.eval_value(z, &mut ws)?);
-                }
-                for i in 0..*n_obs {
-                    let mut eta = alpha;
-                    let row = &x_row_major[(i * n_feat)..((i + 1) * n_feat)];
-                    for (&xij, &bj) in row.iter().zip(b_vals.iter()) {
-                        eta += xij * bj;
-                    }
+                let etas = Self::eval_linear_eta(
+                    z,
+                    x_row_major,
+                    *n_obs,
+                    *n_feat,
+                    beta,
+                    intercept.as_ref(),
+                )?;
+                for eta in etas {
                     let pv = expit(eta).clamp(1e-12, 1.0 - 1e-12);
                     out.push(Bernoulli::new(pv)?.sample(rng) as f64);
                 }
@@ -1171,24 +1152,15 @@ impl CompiledObsTerm {
                 intercept,
                 ..
             } => {
-                let alpha = match intercept {
-                    Some(g) => {
-                        let mut ws = g.new_workspace();
-                        g.eval_value(z, &mut ws)?
-                    }
-                    None => 0.0,
-                };
-                let mut b_vals = Vec::with_capacity(*n_feat);
-                for bg in beta {
-                    let mut ws = bg.new_workspace();
-                    b_vals.push(bg.eval_value(z, &mut ws)?);
-                }
-                for i in 0..*n_obs {
-                    let mut lr = alpha;
-                    let row = &x_row_major[(i * n_feat)..((i + 1) * n_feat)];
-                    for (&xij, &bj) in row.iter().zip(b_vals.iter()) {
-                        lr += xij * bj;
-                    }
+                let lrs = Self::eval_linear_eta(
+                    z,
+                    x_row_major,
+                    *n_obs,
+                    *n_feat,
+                    beta,
+                    intercept.as_ref(),
+                )?;
+                for lr in lrs {
                     let lam = lr.clamp(-30.0, 20.0).exp();
                     out.push(Poisson::new(lam)?.sample(rng) as f64);
                 }

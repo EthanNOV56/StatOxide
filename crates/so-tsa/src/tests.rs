@@ -1230,3 +1230,62 @@ fn bootstrap_ts_spa_and_mcs() {
         assert_eq!(mcs.elimination_order.len(), 4);
     }
 }
+
+#[test]
+fn johansen_collinear_i1_series_returns_singular_matrix() {
+    use so_core::SoError;
+
+    // Two collinear I(1) series (y_{t,2} == y_{t,1}): S11 is rank-1 < 2, so the
+    // statistical conditioning gate on S11 must reject with SingularMatrix even if
+    // raw floating-point Cholesky pivots are tiny positive roundoff.
+    let rw = simulate_random_walk(120, 0.05, 1.0, 901);
+    let y_collinear = Mat::from_fn(rw.len(), 2, |t, _| rw[t]);
+    assert!(matches!(
+        johansen_test(y_collinear.as_ref(), 2, JohansenDetOrder::Const),
+        Err(SoError::SingularMatrix(_))
+    ));
+}
+
+#[test]
+fn subnormal_underflow_counterexamples_do_not_crash() {
+    use so_core::SoError;
+
+    use crate::tests_ts::{burg, yule_walker};
+    use crate::utils::{safe_compensated_dot, safe_compensated_gemv_into};
+
+    // Realized variance & kernel on tiny returns whose squared sum underflows below 2^-1075.
+    assert_eq!(realized_variance(&[1e-200, -1e-200]).unwrap(), 0.0);
+    assert_eq!(
+        realized_kernel(&[1e-200, -1e-200, 1e-200, -1e-200], 2).unwrap(),
+        0.0
+    );
+    assert!(matches!(
+        realized_variance(&[1e200, 1e200]),
+        Err(SoError::NumericalInstability(_))
+    ));
+
+    // Constant 1e-150 series leaves ~1e-166 1-ULP demeaning residuals: must hit the
+    // contracted InvalidInput zero-variance diagnostic rather than NumericalInstability.
+    let const_tiny = [1e-150_f64; 20];
+    assert!(matches!(
+        yule_walker(&const_tiny, 2, false, true),
+        Err(SoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        burg(&const_tiny, 2, true),
+        Err(SoError::InvalidInput(_))
+    ));
+
+    // safe_compensated_dot / safe_compensated_gemv_into map bounded subnormal underflow
+    // to 0.0 while preserving nonzero rows and overflow diagnostics.
+    assert_eq!(safe_compensated_dot(&[1e-200], &[1e-200]).unwrap(), 0.0);
+    assert!(matches!(
+        safe_compensated_dot(&[f64::MAX], &[2.0]),
+        Err(SoError::NumericalInstability(_))
+    ));
+    let a = mat_from_row_major(&[1.0, 2.0, 0.0, 1e-200], 2, 2).unwrap();
+    let mut y_out = [0.0_f64; 2];
+    safe_compensated_gemv_into(0.0, &mut y_out, 1.0, a.as_ref(), &[3.0, 1e-200]).unwrap();
+    assert!((y_out[0] - 3.0).abs() <= 1e-15);
+    assert_eq!(y_out[1], 0.0);
+}

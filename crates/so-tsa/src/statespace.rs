@@ -12,8 +12,9 @@ use std::f64::consts::PI;
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, SoRng, validate_positive};
 use so_linalg::{
-    CholeskySolver, LuSolver, Mat, MatRef, SvdSolver, col_ref_from_slice, mat_mul, mat_mul_t,
-    mat_vec_mul, mat_vec_mul_into, solve_discrete_lyapunov, validate_finite_mat,
+    CholeskySolver, LuSolver, Mat, MatRef, SvdSolver, axpy, col_ref_from_slice, dot,
+    frobenius_norm, ger_into, inf_norm, mat_axpy_in_place, mat_mul, mat_mul_t, mat_scal_in_place,
+    mat_vec_mul, mat_vec_mul_into, scal, solve_discrete_lyapunov, syr_into, validate_finite_mat,
 };
 use so_optim::{
     Bounds, FiniteDiffObjective, LbfgsConfig, OptimConfig, ScalarObjective, minimize_lbfgs_b,
@@ -21,8 +22,8 @@ use so_optim::{
 
 use crate::utils::{
     HALF_LN_2PI, cholesky_with_jitter, exact_pow2_scale, info_criteria, invert_symmetric_safe,
-    mat_add, mat_sub, psd_sampling_factor, quad_aba_t, serde_mat, serde_vec_mat, symmetrize,
-    variance_slice,
+    mat_add, mat_sub, psd_sampling_factor, quad_aba_t, safe_norm_sq, safe_quad_form, serde_mat,
+    serde_vec_mat, symmetrize, variance_slice,
 };
 
 // Filtering requires all frames. Forecasting starts after the observed series
@@ -298,12 +299,8 @@ impl StateSpaceSpec {
                 actual: process.nrows(),
             });
         }
-        for j in 0..next.ncols() {
-            for i in 0..next.nrows() {
-                next[(i, j)] += process[(i, j)];
-            }
-        }
-        symmetrize(&mut next);
+        mat_axpy_in_place(1.0, process.as_ref(), next.as_mut())?;
+        symmetrize(&mut next)?;
         Ok(next)
     }
 
@@ -392,7 +389,7 @@ impl StateSpaceSpec {
                 so_core::validate_finite_slice("StateInit::Known mean", mean)?;
                 validate_finite_mat("StateInit::Known cov", cov.as_ref())?;
                 let mut p0 = cov.clone();
-                symmetrize(&mut p0);
+                symmetrize(&mut p0)?;
                 Ok((mean.clone(), p0))
             }
             StateInit::Diffuse { kappa } => {
@@ -528,7 +525,7 @@ impl KalmanFilterResult {
             for i in 0..p {
                 mean[(h, i)] = za[i] + d_t[i];
             }
-            let f_h = mat_add(quad_aba_t(z_t, p_mat.as_ref())?.as_ref(), h_t);
+            let f_h = mat_add(quad_aba_t(z_t, p_mat.as_ref())?.as_ref(), h_t)?;
             covs.push(f_h);
             state_means.push(a.clone());
             state_covs.push(p_mat.clone());
@@ -661,8 +658,8 @@ fn kalman_filter_internal(
         let f_full = if reuse {
             innovation_covs[t - 1].clone()
         } else {
-            let mut f = mat_add(quad_aba_t(z_t, p_mat.as_ref())?.as_ref(), h_t);
-            symmetrize(&mut f);
+            let mut f = mat_add(quad_aba_t(z_t, p_mat.as_ref())?.as_ref(), h_t)?;
+            symmetrize(&mut f)?;
             f
         };
 
@@ -703,7 +700,7 @@ fn kalman_filter_internal(
             };
             let log_det = chol.log_det();
             let std_col = chol.solve_lower(col_ref_from_slice(v_obs))?;
-            let quad: f64 = (0..p_obs).map(|i| std_col[i] * std_col[i]).sum();
+            let quad = safe_norm_sq(std_col.as_slice())?;
             log_lik -= (p_obs as f64) * HALF_LN_2PI + 0.5 * (log_det + quad);
             n_obs_valid += p_obs;
 
@@ -715,21 +712,19 @@ fn kalman_filter_internal(
                 (mat_mul_t(p_mat.as_ref(), f_inv_z.as_ref())?, Some(f_inv_z))
             };
             let mut a_filt = mat_vec_mul(k_filt.as_ref(), v_obs)?;
-            for (delta, &ai) in a_filt.iter_mut().zip(&a) {
-                *delta += ai;
-            }
+            axpy(1.0, &a, &mut a_filt)?;
 
             // Joseph-stabilized filtered covariance:
             // P_{t|t} = (I - K_filt Z_obs) P_t (I - K_filt Z_obs)^T + K_filt H_obs K_filt^T
             let p_filt = if reuse {
                 filtered_covs[t - 1].clone()
             } else {
-                let ikz = mat_sub(eye_m.as_ref(), mat_mul(k_filt.as_ref(), z_obs)?.as_ref());
+                let ikz = mat_sub(eye_m.as_ref(), mat_mul(k_filt.as_ref(), z_obs)?.as_ref())?;
                 let mut p_filt = mat_add(
                     quad_aba_t(ikz.as_ref(), p_mat.as_ref())?.as_ref(),
                     quad_aba_t(k_filt.as_ref(), h_obs)?.as_ref(),
-                );
-                symmetrize(&mut p_filt);
+                )?;
+                symmetrize(&mut p_filt)?;
                 p_filt
             };
 
@@ -742,7 +737,7 @@ fn kalman_filter_internal(
                 let f_inv_v = chol.solve(col_ref_from_slice(v_obs))?.into_vec();
                 let (f_inv_z, k_pred, l_dk) = if let Some(f_inv_z) = f_inv_z {
                     let k_pred = mat_mul(t_mat, k_filt.as_ref())?;
-                    let l_dk = mat_sub(t_mat, mat_mul(k_pred.as_ref(), z_obs)?.as_ref());
+                    let l_dk = mat_sub(t_mat, mat_mul(k_pred.as_ref(), z_obs)?.as_ref())?;
                     (f_inv_z, k_pred, l_dk)
                 } else {
                     let prev = &steps[t - 1];
@@ -889,42 +884,31 @@ pub fn kalman_smoother(
 
             // r_{t-1} = Z_obs^T F_obs^{-1} v_obs + L_t^T r_t
             mat_vec_mul_into(z_obs.transpose(), &aux.f_inv_v, &mut zt_fv)?;
-            for (ri, &zi) in r_prev.iter_mut().zip(&zt_fv) {
-                *ri += zi;
-            }
+            axpy(1.0, &zt_fv, &mut r_prev)?;
 
             // N_{t-1} = Z_obs^T F_obs^{-1} Z_obs + L_t^T N_t L_t
             let zt_finv_z = mat_mul(z_obs.transpose(), aux.f_inv_z.as_ref())?;
-            for j in 0..m {
-                for i in 0..m {
-                    n_prev[(i, j)] += zt_finv_z[(i, j)];
-                }
-            }
+            mat_axpy_in_place(1.0, zt_finv_z.as_ref(), n_prev.as_mut())?;
         }
-        symmetrize(&mut n_prev);
+        symmetrize(&mut n_prev)?;
 
         // Smoothed state alpha_{t|T} = a_t + P_t r_{t-1}
         let p_t = &filter.predicted_covs[t];
         mat_vec_mul_into(p_t.as_ref(), &r_prev, &mut smoothed_states[t])?;
-        for (pi, &ai) in smoothed_states[t]
-            .iter_mut()
-            .zip(&filter.predicted_states[t])
-        {
-            *pi += ai;
-        }
+        axpy(1.0, &filter.predicted_states[t], &mut smoothed_states[t])?;
 
         // Reuse P_t N_{t-1} for both covariance outputs during the backward pass.
         let pn = mat_mul(p_t.as_ref(), n_prev.as_ref())?;
         let mut pnp = mat_mul_t(pn.as_ref(), p_t.as_ref())?;
-        symmetrize(&mut pnp);
-        let mut v_t = mat_sub(p_t.as_ref(), pnp.as_ref());
-        symmetrize(&mut v_t);
+        symmetrize(&mut pnp)?;
+        let mut v_t = mat_sub(p_t.as_ref(), pnp.as_ref())?;
+        symmetrize(&mut v_t)?;
         smoothed_covs.push(v_t);
 
         // Cov(alpha_t, alpha_{t-1} | Y) = (I - P_t N_{t-1}) L_{t-1} P_{t-1}
         if t > 0 {
             let p_prev = filter.predicted_covs[t - 1].as_ref();
-            let i_minus_pn = mat_sub(eye_m.as_ref(), pn.as_ref());
+            let i_minus_pn = mat_sub(eye_m.as_ref(), pn.as_ref())?;
             let lp = mat_mul(aux_steps[t - 1].l_dk.as_ref(), p_prev)?;
             lag_one_covs.push(mat_mul(i_minus_pn.as_ref(), lp.as_ref())?);
         }
@@ -1288,7 +1272,7 @@ impl UnobservedComponentsModel {
         }
 
         let raw_sd = variance_slice(&valid, 1).sqrt();
-        let raw_max_abs = valid.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        let raw_max_abs = inf_norm(&valid);
         let scale_y = if raw_sd.is_finite() && raw_sd > 0.0 {
             exact_pow2_scale(raw_sd)
         } else if raw_max_abs.is_finite() && raw_max_abs > 0.0 {
@@ -1457,26 +1441,17 @@ impl UnobservedComponentsModel {
         };
 
         // Unscale state-space spec and forward Kalman filter back to original y units.
-        let scale_mat = |m: &mut Mat<f64>, factor: f64| {
-            for j in 0..m.ncols() {
-                for i in 0..m.nrows() {
-                    m[(i, j)] *= factor;
-                }
-            }
-        };
         if let TimeMatrix::Constant { ref mut mat } = spec.q {
-            scale_mat(mat, scale_y2);
+            mat_scal_in_place(scale_y2, mat.as_mut())?;
         }
         if let TimeMatrix::Constant { ref mut mat } = spec.h {
-            scale_mat(mat, scale_y2);
+            mat_scal_in_place(scale_y2, mat.as_mut())?;
         }
         match &mut spec.init {
             StateInit::Diffuse { kappa } => *kappa *= scale_y2,
             StateInit::Known { mean, cov } => {
-                for v in mean.iter_mut() {
-                    *v *= scale_y;
-                }
-                scale_mat(cov, scale_y2);
+                scal(scale_y, mean);
+                mat_scal_in_place(scale_y2, cov.as_mut())?;
             }
             StateInit::Stationary => {}
         }
@@ -1485,18 +1460,12 @@ impl UnobservedComponentsModel {
         let mut filter = smooth.filter;
         filter.log_likelihood = ll;
         for st in &mut filter.predicted_states {
-            for v in st.iter_mut() {
-                *v *= scale_y;
-            }
+            scal(scale_y, st);
         }
         for st in &mut filter.filtered_states {
-            for v in st.iter_mut() {
-                *v *= scale_y;
-            }
+            scal(scale_y, st);
         }
-        for v in &mut filter.next_state {
-            *v *= scale_y;
-        }
+        scal(scale_y, &mut filter.next_state);
         for inn in &mut filter.innovations {
             for v in inn.iter_mut() {
                 if !v.is_nan() {
@@ -1505,14 +1474,14 @@ impl UnobservedComponentsModel {
             }
         }
         for cov in &mut filter.predicted_covs {
-            scale_mat(cov, scale_y2);
+            mat_scal_in_place(scale_y2, cov.as_mut())?;
         }
         for cov in &mut filter.filtered_covs {
-            scale_mat(cov, scale_y2);
+            mat_scal_in_place(scale_y2, cov.as_mut())?;
         }
-        scale_mat(&mut filter.next_cov, scale_y2);
+        mat_scal_in_place(scale_y2, filter.next_cov.as_mut())?;
         for cov in &mut filter.innovation_covs {
-            scale_mat(cov, scale_y2);
+            mat_scal_in_place(scale_y2, cov.as_mut())?;
         }
 
         let (aic, _, bic) = info_criteria(ll, theta.len(), filter.n_obs_valid);
@@ -1753,7 +1722,7 @@ impl DynamicFactorModel {
                 (v - means[j]) / col_scales[j]
             }
         });
-        let y_imputed = Mat::from_fn(t_len, n_series, |i, j| {
+        let mut y_imputed = Mat::from_fn(t_len, n_series, |i, j| {
             let v = y_centered[(i, j)];
             if v.is_nan() { 0.0 } else { v }
         });
@@ -1765,18 +1734,18 @@ impl DynamicFactorModel {
         let mut loadings = Mat::from_fn(n_series, k, |i, c| {
             svd.v()[(i, c)] * svd.singular_values()[c] / scale_f
         });
+        // Overwrite the imputed observations with fitted minus observed values.
+        so_linalg::mat_mul_into(
+            -1.,
+            &mut y_imputed,
+            f_init.as_ref(),
+            loadings.as_ref().transpose(),
+        )?;
         let mut obs_noise_var = vec![0.0_f64; n_series];
         for (i, slot) in obs_noise_var.iter_mut().enumerate() {
-            let mut rss = 0.0_f64;
-            for t in 0..t_len {
-                let mut pred = 0.0_f64;
-                for c in 0..k {
-                    pred += loadings[(i, c)] * f_init[(t, c)];
-                }
-                let e = y_imputed[(t, i)] - pred;
-                rss += e * e;
-            }
-            *slot = (rss / (t_len as f64)).max(1e-4);
+            let col_norm =
+                frobenius_norm(y_imputed.as_ref().col(i).map_err(so_linalg::map_error)?)?;
+            *slot = ((col_norm * col_norm) / (t_len as f64)).max(1e-4);
         }
 
         // Initialize VAR(p) on PCA factors via stabilized OLS.
@@ -1826,14 +1795,14 @@ impl DynamicFactorModel {
                         continue;
                     }
                     n_i += 1;
-                    let a_t = &smooth.smoothed_states[t];
-                    let v_t = &smooth.smoothed_covs[t];
-                    for r in 0..k {
-                        s_yf[r] += yi * a_t[r];
-                        for c in 0..k {
-                            s_ff[(r, c)] += a_t[r] * a_t[c] + v_t[(r, c)];
-                        }
-                    }
+                    let a_k = &smooth.smoothed_states[t][..k];
+                    let v_kk = smooth.smoothed_covs[t]
+                        .as_ref()
+                        .submatrix(0, 0, k, k)
+                        .map_err(so_linalg::map_error)?;
+                    axpy(yi, a_k, &mut s_yf)?;
+                    syr_into(1.0, s_ff.as_mut(), 1.0, a_k)?;
+                    mat_axpy_in_place(1.0, v_kk, s_ff.as_mut())?;
                 }
                 if n_i == 0 {
                     continue;
@@ -1851,16 +1820,14 @@ impl DynamicFactorModel {
                     if yi.is_nan() {
                         continue;
                     }
-                    let a_t = &smooth.smoothed_states[t];
-                    let v_t = &smooth.smoothed_covs[t];
-                    let fit_i: f64 = lam_i.iter().zip(a_t.iter()).map(|(&l, &a)| l * a).sum();
+                    let a_k = &smooth.smoothed_states[t][..k];
+                    let v_kk = smooth.smoothed_covs[t]
+                        .as_ref()
+                        .submatrix(0, 0, k, k)
+                        .map_err(so_linalg::map_error)?;
+                    let fit_i = dot(&lam_i, a_k)?;
                     let err = yi - fit_i;
-                    let mut var_term = 0.0_f64;
-                    for r in 0..k {
-                        for c in 0..k {
-                            var_term += lam_i[r] * v_t[(r, c)] * lam_i[c];
-                        }
-                    }
+                    let var_term = safe_quad_form(&lam_i, v_kk)?;
                     rss_i += err * err + var_term;
                 }
                 obs_noise_var[i] = (rss_i / (n_i as f64)).max(1e-5);
@@ -1875,25 +1842,24 @@ impl DynamicFactorModel {
             let t_pairs = (t_len - 1) as f64;
 
             for t in 1..t_len {
-                let a_cur = &smooth.smoothed_states[t];
+                let a_cur_k = &smooth.smoothed_states[t][..k];
                 let a_prev = &smooth.smoothed_states[t - 1];
-                let v_cur = &smooth.smoothed_covs[t];
-                let v_prev = &smooth.smoothed_covs[t - 1];
-                let v_lag = &smooth.lag_one_covs[t - 1];
+                let v_cur_kk = smooth.smoothed_covs[t]
+                    .as_ref()
+                    .submatrix(0, 0, k, k)
+                    .map_err(so_linalg::map_error)?;
+                let v_prev = smooth.smoothed_covs[t - 1].as_ref();
+                let v_lag_k = smooth.lag_one_covs[t - 1]
+                    .as_ref()
+                    .subrows(0, k)
+                    .map_err(so_linalg::map_error)?;
 
-                for r in 0..k {
-                    for c in 0..k {
-                        s11[(r, c)] += a_cur[r] * a_cur[c] + v_cur[(r, c)];
-                    }
-                    for c in 0..m_state {
-                        s10[(r, c)] += a_cur[r] * a_prev[c] + v_lag[(r, c)];
-                    }
-                }
-                for r in 0..m_state {
-                    for c in 0..m_state {
-                        s00[(r, c)] += a_prev[r] * a_prev[c] + v_prev[(r, c)];
-                    }
-                }
+                syr_into(1.0, s11.as_mut(), 1.0, a_cur_k)?;
+                mat_axpy_in_place(1.0, v_cur_kk, s11.as_mut())?;
+                ger_into(1.0, a_cur_k, a_prev, s10.as_mut())?;
+                mat_axpy_in_place(1.0, v_lag_k, s10.as_mut())?;
+                syr_into(1.0, s00.as_mut(), 1.0, a_prev)?;
+                mat_axpy_in_place(1.0, v_prev, s00.as_mut())?;
             }
 
             let s00_inv = invert_symmetric_safe(s00.as_ref())?;
@@ -1907,8 +1873,9 @@ impl DynamicFactorModel {
             }
 
             let phi_s01 = mat_mul_t(phi_all.as_ref(), s10.as_ref())?;
-            let mut q_new = Mat::from_fn(k, k, |r, c| (s11[(r, c)] - phi_s01[(r, c)]) / t_pairs);
-            symmetrize(&mut q_new);
+            let mut q_new = mat_sub(s11.as_ref(), phi_s01.as_ref())?;
+            mat_scal_in_place(1.0 / t_pairs, q_new.as_mut())?;
+            symmetrize(&mut q_new)?;
             // Project Q to strictly positive definite for numerical stability.
             if CholeskySolver::factor(q_new.as_ref()).is_err() {
                 let eig = so_linalg::SymEigSolver::factor(q_new.as_ref())?;

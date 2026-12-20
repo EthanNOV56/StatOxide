@@ -1266,3 +1266,198 @@ fn proposal_factor_reconstructs_scaled_covariance_and_rejects_nan() {
     bad[(0, 1)] = f64::NAN;
     assert!(crate::mcmc::proposal_factor(bad, 0.0).is_err());
 }
+
+struct QuadraticTarget {
+    mode: Vec<f64>,
+    prec: so_linalg::Mat<f64>,
+    const_term: f64,
+}
+
+impl LogDensity for QuadraticTarget {
+    fn dim(&self) -> usize {
+        self.mode.len()
+    }
+
+    fn logp_and_grad(&self, z: &[f64], grad: &mut [f64]) -> so_core::SoResult<f64> {
+        let d = self.dim();
+        let delta: Vec<f64> = (0..d).map(|i| z[i] - self.mode[i]).collect();
+        let mut p_delta = vec![0.0_f64; d];
+        so_linalg::mat_vec_mul_into(self.prec.as_ref(), &delta, &mut p_delta)?;
+        let quad = so_linalg::dot(&delta, &p_delta)?;
+        for (g, &pd) in grad.iter_mut().zip(p_delta.iter()) {
+            *g = -pd;
+        }
+        Ok(self.const_term - 0.5 * quad)
+    }
+
+    fn hessian(&self, _z: &[f64]) -> so_core::SoResult<so_linalg::Mat<f64>> {
+        let mut h = self.prec.clone();
+        so_linalg::mat_scal_in_place(-1.0, h.as_mut())?;
+        Ok(h)
+    }
+}
+
+#[test]
+fn fit_laplace_extreme_diagonal_invariance_and_draw_covariance() {
+    // 1. Moderate 3x3 correlated SPD precision: verify log_marginal_likelihood & cov vs dense Cholesky inverse (<= 1e-12 rel).
+    let prec_3 =
+        mat_from_row_major(&[4.0, 1.2, -0.8, 1.2, 3.0, 0.6, -0.8, 0.6, 2.5], 3, 3).unwrap();
+    let target_3 = QuadraticTarget {
+        mode: vec![1.5, -0.5, 2.0],
+        prec: prec_3.clone(),
+        const_term: -1.25,
+    };
+    let lap_3 = fit_laplace(
+        &target_3,
+        &LaplaceConfig {
+            init: Some(vec![0.0, 0.0, 0.0]),
+            n_draws: 100,
+            seed: 901,
+            ..LaplaceConfig::default()
+        },
+    )
+    .unwrap();
+    let dense_chol = so_linalg::CholeskySolver::factor(prec_3.as_ref()).unwrap();
+    let dense_inv = dense_chol.inverse().unwrap();
+    let expected_lml_3 = -1.25 + 1.5 * (2.0 * PI).ln() - 0.5 * dense_chol.log_det();
+    let rel_lml_3 = (lap_3.log_marginal_likelihood - expected_lml_3).abs() / expected_lml_3.abs();
+    assert!(
+        rel_lml_3 <= 1e-12,
+        "3x3 Laplace LML rel err {rel_lml_3:.3e} > 1e-12"
+    );
+    for i in 0..3 {
+        for j in 0..3 {
+            let got = lap_3.cov_row_major[i * 3 + j];
+            let want = dense_inv[(i, j)];
+            let rel = (got - want).abs() / want.abs().max(1e-15);
+            assert!(
+                rel <= 1e-12,
+                "3x3 cov[{i},{j}] rel err {rel:.3e} > 1e-12 (got={got:.15e}, want={want:.15e})"
+            );
+        }
+    }
+
+    // 2. Extreme 1e-120..1e120 diagonal span with rho = 0.5 off-diagonal coupling:
+    // P = [[1e-120, 0.5], [0.5, 1e120]], det(P) = 0.75, P^{-1} = (4/3) * [[1e120, -0.5], [-0.5, 1e-120]].
+    let prec_ext = mat_from_row_major(&[1e-120, 0.5, 0.5, 1e120], 2, 2).unwrap();
+    let target_ext = QuadraticTarget {
+        mode: vec![0.0, 0.0],
+        prec: prec_ext,
+        const_term: 2.5,
+    };
+    let n_draws = 20_000usize;
+    let lap_ext = fit_laplace(
+        &target_ext,
+        &LaplaceConfig {
+            init: Some(vec![1e59, -1e-61]),
+            n_draws,
+            seed: 902,
+            ..LaplaceConfig::default()
+        },
+    )
+    .unwrap();
+    let expected_lml_ext = 2.5 + (2.0 * PI).ln() - 0.5 * (0.75_f64).ln();
+    let rel_lml_ext =
+        (lap_ext.log_marginal_likelihood - expected_lml_ext).abs() / expected_lml_ext.abs();
+    assert!(
+        rel_lml_ext <= 1e-12,
+        "extreme-diagonal Laplace LML rel err {rel_lml_ext:.3e} > 1e-12"
+    );
+    let expected_cov = [1e120 / 0.75, -0.5 / 0.75, -0.5 / 0.75, 1e-120 / 0.75];
+    for (idx, (&got, &want)) in lap_ext
+        .cov_row_major
+        .iter()
+        .zip(expected_cov.iter())
+        .enumerate()
+    {
+        let rel = (got - want).abs() / want.abs();
+        assert!(
+            rel <= 1e-12,
+            "extreme-diagonal cov[{idx}] rel err {rel:.3e} > 1e-12 (got={got:.15e}, want={want:.15e})"
+        );
+    }
+
+    // Verify draw covariance at B = 20,000 matches standardized [[1.0, -0.5], [-0.5, 1.0]] within MC SE.
+    let s0 = expected_cov[0].sqrt();
+    let s1 = expected_cov[3].sqrt();
+    let draws = &lap_ext.draws.unconstrained_draws[0];
+    let mut sum00 = 0.0_f64;
+    let mut sum01 = 0.0_f64;
+    let mut sum11 = 0.0_f64;
+    for d in draws {
+        let u0 = d[0] / s0;
+        let u1 = d[1] / s1;
+        sum00 += u0 * u0;
+        sum01 += u0 * u1;
+        sum11 += u1 * u1;
+    }
+    let nf = n_draws as f64;
+    let var0 = sum00 / nf;
+    let cov01 = sum01 / nf;
+    let var1 = sum11 / nf;
+    // MC SE at B = 20,000: sqrt(2/B) = 0.01 for variances, sqrt((1 + rho^2)/B) ~ 0.0079 for cov01.
+    assert!(
+        (var0 - 1.0).abs() < 0.05,
+        "standardized draw var0={var0:.4} outside 5 MC SE of 1.0"
+    );
+    assert!(
+        (var1 - 1.0).abs() < 0.05,
+        "standardized draw var1={var1:.4} outside 5 MC SE of 1.0"
+    );
+    assert!(
+        (cov01 - (-0.5)).abs() < 0.04,
+        "standardized draw cov01={cov01:.4} outside 5 MC SE of -0.5"
+    );
+}
+
+#[test]
+fn fit_laplace_rejects_non_pd_and_ill_conditioned_map_hessian() {
+    let cases = [
+        ("negative diagonal", [1.0, 0.0, 0.0, -1.0]),
+        ("zero diagonal", [1.0, 0.0, 0.0, 0.0]),
+        ("ill-conditioned", [1.0, 1.0 - 1e-14, 1.0 - 1e-14, 1.0]),
+    ];
+    for (label, entries) in cases {
+        let target = QuadraticTarget {
+            mode: vec![0.0, 0.0],
+            prec: mat_from_row_major(&entries, 2, 2).unwrap(),
+            const_term: 0.0,
+        };
+        let err = fit_laplace(
+            &target,
+            &LaplaceConfig {
+                init: Some(vec![0.0, 0.0]),
+                n_draws: 10,
+                seed: 903,
+                ..LaplaceConfig::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, so_core::SoError::NumericalInstability(_)),
+            "{label}: expected NumericalInstability, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn build_lbfgs_inv_hessian_atomic_fallback_preserves_spd_on_subnormal_step() {
+    // Regression test for half-applied BFGS secant update when syr_into underflows < 2^-1075
+    // on s = [1e-5, 1e-322], y = [1e5, 1e5]: true H_1 = [[1.5e-10, -5e-11], [-5e-11, 5e-11]] is SPD.
+    let s_hist = vec![vec![1e-5, 1e-322]];
+    let y_hist = vec![vec![1e5, 1e5]];
+    let init_diag = [1.0, 1.0];
+
+    let h = crate::vi::build_lbfgs_inv_hessian(2, &s_hist, &y_hist, &init_diag);
+    assert_close(h[(0, 0)], 1.5e-10, 1e-22, "H[0,0]");
+    assert_close(h[(0, 1)], -5e-11, 1e-22, "H[0,1]");
+    assert_close(h[(1, 0)], -5e-11, 1e-22, "H[1,0]");
+    assert_close(h[(1, 1)], 5e-11, 1e-22, "H[1,1]");
+    assert_eq!(h[(0, 1)], h[(1, 0)]);
+    let det = h[(0, 0)] * h[(1, 1)] - h[(0, 1)] * h[(1, 0)];
+    assert!(det > 0.0, "expected strictly positive det, got {det:.3e}");
+    assert!(
+        so_linalg::CholeskySolver::factor(h.as_ref()).is_ok(),
+        "L-BFGS inverse Hessian must remain strictly SPD"
+    );
+}

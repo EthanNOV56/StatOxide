@@ -11,7 +11,9 @@ use so_core::{
     validate_probability,
 };
 use so_dist::{ContinuousDist, NoncentralT, Normal, StudentT};
-use so_linalg::{Mat, MatRef, col_ref_from_slice, gram_xtwx, validate_finite_mat};
+use so_linalg::{
+    Mat, MatRef, col_ref_from_slice, gram_xtwx, mat_vec_mul_into, quad_form, validate_finite_mat,
+};
 use so_optim::brent_root;
 use so_special::{
     NeumaierSum, gauss_legendre_nodes_weights, norm_cdf, norm_isf, norm_ppf, norm_sf,
@@ -119,6 +121,27 @@ pub struct GroupSequentialBound {
 // =============================================================================
 // 1. Power & Sample Size
 // =============================================================================
+
+/// Two-sided Wald $z$-test statistical power for a true effect size `effect` with
+/// standard error `se` at significance level `alpha`:
+///
+/// $$\operatorname{Power}(\delta, \mathrm{SE}, \alpha) = \bar{\Phi}(z_{1 - \alpha/2} - |\delta| / \mathrm{SE}) + \bar{\Phi}(z_{1 - \alpha/2} + |\delta| / \mathrm{SE}).$$
+///
+/// # Errors
+///
+/// Returns [`SoError::NonFiniteInput`] if `effect`, `se`, or `alpha` is non-finite, or
+/// [`SoError::InvalidInput`] if `se <= 0` or `alpha` does not lie strictly in `(0, 1)`.
+pub fn statistical_power(effect: f64, se: f64, alpha: f64) -> SoResult<f64> {
+    validate_finite_scalar("effect", effect)?;
+    validate_positive("se", se)?;
+    validate_alpha("alpha", alpha)?;
+    if effect == 0.0 {
+        return Ok(alpha);
+    }
+    let z_crit = norm_isf(0.5 * alpha);
+    let mu = effect.abs() / se;
+    Ok((norm_sf(z_crit - mu) + norm_sf(z_crit + mu)).clamp(alpha, 1.0))
+}
 
 /// Exact power of a balanced two-sample $t$-test with `n_per_group` observations per arm,
 /// mean difference `delta`, common standard deviation `sigma > 0`, and level `alpha`,
@@ -622,7 +645,7 @@ pub fn cupac_lin_ab_test(
         }
     }
 
-    let (qr, scales, w_eq) = crate::descriptive::factor_equilibrated_qr(w.as_ref())?;
+    let (qr, scales, _, w_eq) = so_linalg::factor_equilibrated_qr_mat(w.as_ref(), w.nrows())?;
     let rank = qr.rank();
     if n <= rank {
         return Err(SoError::InsufficientObservations {
@@ -637,31 +660,24 @@ pub fn cupac_lin_ab_test(
 
     // HC2 leverage-adjusted sandwich variance for beta[1] in equilibrated coordinates.
     let hat = qr.hat_diag()?;
+    let mut pred = vec![0.0_f64; n];
+    mat_vec_mul_into(w_eq.as_ref(), beta_eq.as_slice(), &mut pred)?;
     let mut omega = vec![0.0_f64; n];
-    for (i, (&yi, &hi)) in y.iter().zip(hat.iter()).enumerate() {
+    for (i, ((&yi, &pi), &hi)) in y.iter().zip(pred.iter()).zip(hat.iter()).enumerate() {
         if 1.0 - hi <= 1e-12 {
             return Err(SoError::NumericalInstability(format!(
                 "cupac_lin_ab_test: HC2 leverage h[{i}] = {hi:.6} is too close to 1.0 for finite variance division"
             )));
         }
-        let mut pred = 0.0_f64;
-        for j in 0..ncols {
-            pred += w_eq[(i, j)] * beta_eq[j];
-        }
-        let resid = yi - pred;
+        let resid = yi - pi;
         omega[i] = (resid * resid) / (1.0 - hi);
     }
 
     let bread_eq = qr.xtx_pinv()?;
     let meat_eq = gram_xtwx(w_eq.as_ref(), &omega)?;
-    let mut var_tau = NeumaierSum::new();
-    for a in 0..ncols {
-        let b1a = bread_eq[(1, a)];
-        for c in 0..ncols {
-            var_tau.add(b1a * meat_eq[(a, c)] * bread_eq[(1, c)]);
-        }
-    }
-    let adj_var = var_tau.sum() / (scales[1] * scales[1]);
+    let bread_row: Vec<f64> = (0..ncols).map(|a| bread_eq[(1, a)]).collect();
+    let var_tau = quad_form(&bread_row, meat_eq.as_ref())?;
+    let adj_var = var_tau / (scales[1] * scales[1]);
     if adj_var <= 0.0 {
         return Err(SoError::InvalidInput(
             "cupac_lin_ab_test: HC2 variance of treatment effect is zero".to_owned(),
@@ -1191,5 +1207,53 @@ mod tests {
             "POC2={}",
             poc[1].z_bound
         );
+    }
+
+    #[test]
+    fn statistical_power_exact_null_scale_invariance_overflow_and_negatives() {
+        // Exact 0-ULP null equality: Power(0, se, alpha) == alpha.
+        assert_eq!(statistical_power(0.0, 0.25, 0.05).unwrap(), 0.05);
+        assert_eq!(statistical_power(-0.0, 1.0, 0.01).unwrap(), 0.01);
+
+        // Sign symmetry and (c * effect, c * se) scale invariance.
+        let p_pos = statistical_power(0.5, 0.2, 0.05).unwrap();
+        let p_neg = statistical_power(-0.5, 0.2, 0.05).unwrap();
+        assert_eq!(p_pos, p_neg);
+        let p_sc = statistical_power(5.0e100, 2.0e100, 0.05).unwrap();
+        assert!((p_pos - p_sc).abs() < 1e-15);
+
+        // At |effect| / se == z_{1 - alpha/2}, power = 0.5 + norm_sf(2 * z_crit) > 0.5.
+        let zc = norm_isf(0.025);
+        let p_mid = statistical_power(zc, 1.0, 0.05).unwrap();
+        assert!((p_mid - (0.5 + norm_sf(2.0 * zc))).abs() < 1e-15);
+
+        // Extreme finite |effect| / se overflowing to +Inf cleanly saturates to 1.0.
+        assert_eq!(statistical_power(1.0e300, 1.0e-300, 0.05).unwrap(), 1.0);
+
+        // Negative validation checks.
+        assert!(matches!(
+            statistical_power(1.0, 0.0, 0.05),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            statistical_power(1.0, -0.5, 0.05),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            statistical_power(1.0, 0.5, 0.0),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            statistical_power(1.0, 0.5, 1.0),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            statistical_power(f64::NAN, 0.5, 0.05),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+        assert!(matches!(
+            statistical_power(f64::INFINITY, 0.5, 0.05),
+            Err(SoError::NonFiniteInput { .. })
+        ));
     }
 }
