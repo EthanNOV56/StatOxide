@@ -19,42 +19,42 @@ Every crate specification (`<tier>/<crate>.md`) follows a uniform outline:
 ## Specification Registry by Tier
 
 > [!NOTE]
-> **20 Workspace Crates + Companion R Surface (`0.6.0` shipped on crates.io &amp; PyPI; development branch verified locally):** All **8** Tier-1 `kernel/` crates (including **`so-infer`**), all **9** Tier-2 `domain/` crates, and all **3** Tier-3 `surface/` crates (`statoxide`, `so-py`, and `so-r2` with `26/26` tests incl. `--infer-adapter` and 10 mature-R 3-way triangulations) are verified alongside companion **`EthanNOV56/r-statoxide`** (**15/15** locked domains, **135** exports, **168** `so$` bindings, **49** user S3 methods, **1,580** `testthat` tests, `R CMD check` `0/0/0`). Across the ecosystem, verification totals **648** Rust tests, **54** Python surface tests, **607** full-suite live Python/R oracles, and **1,580** R `testthat` tests.
+> **20 Workspace Crates + Companion R Surface (`0.7.0`):** All **8** Tier-1 `kernel/` crates (including **`so-infer`**), all **9** Tier-2 `domain/` crates, and all **3** Tier-3 `surface/` crates (`statoxide`, `so-py`, and `so-r2` with `26/26` tests incl. `--infer-adapter` and 10 mature-R 3-way triangulations) are verified alongside companion **`EthanNOV56/r-statoxide`** (**15/15** locked domains, **135** exports, **168** `so$` bindings, **49** user S3 methods, **1,580** `testthat` tests, `R CMD check` `0/0/0`). Across the ecosystem, verification totals **648** Rust tests, **54** Python surface tests, **607** full-suite live Python/R oracles, and **1,580** R `testthat` tests.
 
 ### Tier 1 — Kernel (`kernel/`, 8 Crates)
 
 | Crate | Specification | Wave / Track | Status |
 | :--- | :--- | :---: | :--- |
-| `so-core` | [kernel/so-core.md](kernel/so-core.md) | W1 / P4A | **0.6.0** |
-| `so-special` | [kernel/so-special.md](kernel/so-special.md) | W1 / V11, V17 | **0.6.0** |
-| `so-linalg` | [kernel/so-linalg.md](kernel/so-linalg.md) | W1 / P3 / V14 / ADR-004 | **0.6.0** (dev: `LinearSpan 0.1.4`) |
-| `so-autodiff` | [kernel/so-autodiff.md](kernel/so-autodiff.md) | W1 | **0.6.0** |
-| `so-optim` | [kernel/so-optim.md](kernel/so-optim.md) | W1 / V13 | **0.6.0** |
-| `so-dist` | [kernel/so-dist.md](kernel/so-dist.md) | W1 / V11, V17 | **0.6.0** |
-| `so-formula` | [kernel/so-formula.md](kernel/so-formula.md) | W1 / V17 | **0.6.0** |
-| `so-infer` | [kernel/so-infer.md](kernel/so-infer.md) | ADR-003 / P6 | **0.6.0** |
+| `so-core` | [kernel/so-core.md](kernel/so-core.md) | W1 / P4A | **0.7.0** |
+| `so-special` | [kernel/so-special.md](kernel/so-special.md) | W1 / V11, V17 | **0.7.0** |
+| `so-linalg` | [kernel/so-linalg.md](kernel/so-linalg.md) | W1 / P3 / V14 / ADR-004 | **0.7.0** (`LinearSpan 0.1.4`) |
+| `so-autodiff` | [kernel/so-autodiff.md](kernel/so-autodiff.md) | W1 | **0.7.0** |
+| `so-optim` | [kernel/so-optim.md](kernel/so-optim.md) | W1 / V13 | **0.7.0** |
+| `so-dist` | [kernel/so-dist.md](kernel/so-dist.md) | W1 / V11, V17 | **0.7.0** |
+| `so-formula` | [kernel/so-formula.md](kernel/so-formula.md) | W1 / V17 | **0.7.0** |
+| `so-infer` | [kernel/so-infer.md](kernel/so-infer.md) | ADR-003 / P6 | **0.7.0** |
 
 ### Tier 2 — Modeling Domains (`domain/`, 9 Crates)
 
 | Crate | Specification | Wave | Status |
 | :--- | :--- | :---: | :--- |
-| `so-stats` | [domain/so-stats.md](domain/so-stats.md) | W2 | **0.6.0** |
-| `so-reg` | [domain/so-reg.md](domain/so-reg.md) | W2 | **0.6.0** |
-| `so-panel` | [domain/so-panel.md](domain/so-panel.md) | W3 | **0.6.0** |
-| `so-tsa` | [domain/so-tsa.md](domain/so-tsa.md) | W3 | **0.6.0** |
-| `so-learners` | [domain/so-learners.md](domain/so-learners.md) | W4 / ADR-004 | **0.6.0** (dev: `ArborSum 0.2.0`) |
-| `so-causal` | [domain/so-causal.md](domain/so-causal.md) | W4 | **0.6.0** |
-| `so-survival` | [domain/so-survival.md](domain/so-survival.md) | W5 | **0.6.0** |
-| `so-multivar` | [domain/so-multivar.md](domain/so-multivar.md) | W5 | **0.6.0** |
-| `so-bayes` | [domain/so-bayes.md](domain/so-bayes.md) | W5 | **0.6.0** |
+| `so-stats` | [domain/so-stats.md](domain/so-stats.md) | W2 | **0.7.0** |
+| `so-reg` | [domain/so-reg.md](domain/so-reg.md) | W2 | **0.7.0** |
+| `so-panel` | [domain/so-panel.md](domain/so-panel.md) | W3 | **0.7.0** |
+| `so-tsa` | [domain/so-tsa.md](domain/so-tsa.md) | W3 | **0.7.0** |
+| `so-learners` | [domain/so-learners.md](domain/so-learners.md) | W4 / ADR-004 | **0.7.0** (`ArborSum 0.2.1`) |
+| `so-causal` | [domain/so-causal.md](domain/so-causal.md) | W4 | **0.7.0** |
+| `so-survival` | [domain/so-survival.md](domain/so-survival.md) | W5 | **0.7.0** |
+| `so-multivar` | [domain/so-multivar.md](domain/so-multivar.md) | W5 | **0.7.0** |
+| `so-bayes` | [domain/so-bayes.md](domain/so-bayes.md) | W5 | **0.7.0** |
 
 ### Tier 3 — Surfaces (`surface/`, 3 Workspace Crates + Companion R Package)
 
 | Crate / Package | Surface Specification / Contract Reference | Release / Wave | Status |
 | :--- | :--- | :---: | :--- |
-| `statoxide` | Feature gates &amp; **875**-symbol `prelude` defined across `kernel/*.md`, `domain/*.md`, and [Architecture Overview](../architecture/overview.md) | W1–W5 / P1–P6 | **0.6.0** |
-| `so-py` | **561** exported public Python symbols across **15** zero-copy submodules + `statoxide.bayes_dsl.Model`, Arrow PyCapsule interop &amp; sklearn callback bridge defined across `kernel/*.md`, `domain/*.md`, and [Architecture Overview](../architecture/overview.md) | W1–W5 / P1–P6 | **0.6.0** |
-| `so-r2` | [surface/so-r2.md](surface/so-r2.md) — Tier-3 independent sibling crate (`crates/so-r2`, `#![forbid(unsafe_code)]`, `no_build_rs`, zero C/C++ build deps): pure-Rust R-to-Rust compiler with zero-annotation `Rscript` tracing, Typed Statistical IR, automatic `so-autodiff` (`ReverseGraph` + `ForwardDual`), opt-in `--infer-adapter` bridge, and R-oracle parity tests (**26/26** tests) | ADR-002 / P5A | **0.6.0** |
+| `statoxide` | Feature gates &amp; **875**-symbol `prelude` defined across `kernel/*.md`, `domain/*.md`, and [Architecture Overview](../architecture/overview.md) | W1–W5 / P1–P6 | **0.7.0** |
+| `so-py` | **561** exported public Python symbols across **15** zero-copy submodules + `statoxide.bayes_dsl.Model`, Arrow PyCapsule interop &amp; sklearn callback bridge defined across `kernel/*.md`, `domain/*.md`, and [Architecture Overview](../architecture/overview.md) | W1–W5 / P1–P6 | **0.7.0** |
+| `so-r2` | [surface/so-r2.md](surface/so-r2.md) — Tier-3 independent sibling crate (`crates/so-r2`, `#![forbid(unsafe_code)]`, `no_build_rs`, zero C/C++ build deps): pure-Rust R-to-Rust compiler with zero-annotation `Rscript` tracing, Typed Statistical IR, automatic `so-autodiff` (`ReverseGraph` + `ForwardDual`), opt-in `--infer-adapter` bridge, and R-oracle parity tests (**26/26** tests) | ADR-002 / P5A | **0.7.0** |
 | `r-statoxide` | [surface/r-statoxide.md](surface/r-statoxide.md) — Separate companion R package (`EthanNOV56/r-statoxide`, `savvy` + `{nanoarrow}`, zero-copy column-major matrices &amp; NA validation, `so-formula` single truth, **135** exports, **168** `so$` bindings across **15/15** domains, **49** user S3 methods, **1,580** `testthat` tests, `R CMD check` `0/0/0`) | ADR-002 / ADR-003 | **0.5.0** |
 
 ---

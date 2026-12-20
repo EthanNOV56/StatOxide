@@ -1563,7 +1563,7 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
   <div class="lp-container lp-hero-inner">
     <a class="lp-badge" href="changelog.html">
       <span class="lp-badge-dot" aria-hidden="true"></span>
-      <span>v0.6.0 &middot; MIT OR Apache-2.0 &middot; Pure Rust &middot; 19/20 #![forbid(unsafe_code)]</span>
+      <span>v0.7.0 &middot; MIT OR Apache-2.0 &middot; Pure Rust &middot; 19/20 #![forbid(unsafe_code)]</span>
       <span class="lp-badge-arrow" aria-hidden="true">&rarr;</span>
     </a>
 
@@ -1934,7 +1934,7 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
         </a>
         <p class="lp-footer-tag">So we know more. So we know sooner.</p>
         <p class="lp-footer-license">
-          v0.6.0 &middot; Pure Rust &middot; Dual-licensed under MIT OR Apache-2.0.
+          v0.7.0 &middot; Pure Rust &middot; Dual-licensed under MIT OR Apache-2.0.
         </p>
       </div>
 

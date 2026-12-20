@@ -12,7 +12,7 @@ need banded solves and effective degrees of freedom. Callers should be able to
 borrow either matrix layout and receive a typed error on an invalid solve.
 Keeping separate implementations of scaling, pivoting and sparse storage in
 StatOxide and LinearSpan would require maintaining the same safeguards twice.
-The `ArborSum` `0.2.0` tree and forest crates also build on `LinearSpan` `0.1.4`
+The `ArborSum` `0.2.1` tree and forest crates also build on `LinearSpan` `0.1.4`
 for views and vector kernels, avoiding duplicate numerical dependencies in the
 workspace lockfile.
 
@@ -26,7 +26,7 @@ operations through Rust callers and retain zero-copy input at the Python
 boundary. Delegate CART decision trees, Breiman and Honest Random Forests,
 Generalized Random Forests (GRF), and native `f64` Histogram GBDT in
 `so-learners` to `arborsum-core`, `arborsum-forest`, and `arborsum-gbdt`
-`0.2.0` (isolated exclusively to `so-learners` in `tools/policy.toml`).
+`0.2.1` (isolated exclusively to `so-learners` in `tools/policy.toml`).
 
 ## Alternatives considered and rejected
 
@@ -238,12 +238,12 @@ factors checks only each lower row prefix after checking the upper triangle.
 
 ### Completed upstream delegation &amp; permanent local boundaries (development branch)
 
-With `LinearSpan 0.1.4` and `ArborSum 0.2.0` published and adopted across the workspace (reducing external Cargo dependencies from **137** to **52**), the domain-neutral primitives tracked during migration have landed upstream and are wired through `so-linalg` and `so-learners`:
+With `LinearSpan 0.1.4` and `ArborSum 0.2.1` published and adopted across the workspace (reducing external Cargo dependencies from **137** to **52**), the domain-neutral primitives tracked during migration have landed upstream and are wired through `so-linalg` and `so-learners`:
 
 **Adopted from `LinearSpan 0.1.4` (`so-linalg` boundary):**
 - Ordered unpivoted QR ([LinearSpan #8](https://github.com/EthanNOV56/LinearSpan/issues/8)), Givens streaming QR updates/merges ([LinearSpan #9](https://github.com/EthanNOV56/LinearSpan/issues/9)), packed lower-triangular Cholesky and triangular solves ([LinearSpan #10](https://github.com/EthanNOV56/LinearSpan/issues/10)), non-materializing equilibrated triangular solves ([LinearSpan #11](https://github.com/EthanNOV56/LinearSpan/issues/11)), exact-replay compensated dot and Frobenius products ([LinearSpan #12](https://github.com/EthanNOV56/LinearSpan/issues/12)), triangular multiplication ([LinearSpan #13](https://github.com/EthanNOV56/LinearSpan/issues/13)), `SymEig::condition_number`, `LowRankPlusDiag`, and relative-floor PSD projection ([LinearSpan #14](https://github.com/EthanNOV56/LinearSpan/issues/14), [#18](https://github.com/EthanNOV56/LinearSpan/issues/18)), streaming norms and BLAS elementwise/rank-update/compensated-matvec kernels ([LinearSpan #19](https://github.com/EthanNOV56/LinearSpan/issues/19), [#20](https://github.com/EthanNOV56/LinearSpan/issues/20)), dense `Cholesky::solve_refined_into` / `EquilibratedCholesky::solve_refined_into` / blocked `row_quad_form_inv_into` ([LinearSpan #21](https://github.com/EthanNOV56/LinearSpan/issues/21)), symmetric Toeplitz / Levinson–Durbin ([LinearSpan #22](https://github.com/EthanNOV56/LinearSpan/issues/22)), and matrix-free SPD Conjugate Gradient ([LinearSpan #23](https://github.com/EthanNOV56/LinearSpan/issues/23)).
 
-**Adopted from `ArborSum 0.2.0` (`so-learners` boundary):**
+**Adopted from `ArborSum 0.2.1` (`so-learners` boundary):**
 - Native `f64` targets and weights ([ArborSum #4](https://github.com/EthanNOV56/ArborSum/issues/4)), honest subsampling and sparse leaf membership ([ArborSum #6](https://github.com/EthanNOV56/ArborSum/issues/6)), exact numeric split search ([ArborSum #10](https://github.com/EthanNOV56/ArborSum/issues/10)), extensible custom split scoring for GRF ([ArborSum #11](https://github.com/EthanNOV56/ArborSum/issues/11)), `RowBlockView` leaf routing ([ArborSum #12](https://github.com/EthanNOV56/ArborSum/issues/12)), early-stopping `rtol` ([ArborSum #13](https://github.com/EthanNOV56/ArborSum/issues/13)), `GbdtModel::into_ensemble` ([ArborSum #14](https://github.com/EthanNOV56/ArborSum/issues/14)), pool-free sequential `RowBlockView`/`ColMajorView` prediction ([ArborSum #17](https://github.com/EthanNOV56/ArborSum/issues/17)), and forest API and edge-case parity ([ArborSum #18](https://github.com/EthanNOV56/ArborSum/issues/18)).
 
 **Permanent StatOxide local boundaries (intentionally kept in StatOxide):**

@@ -24,7 +24,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.97"
 authors = ["EthanNOV56 <EthanNOV56@users.noreply.github.com>"]
@@ -33,23 +33,23 @@ repository = "https://github.com/EthanNOV56/StatOxide"
 
 [workspace.dependencies]
 # Internal workspace crates
-so-core = { path = "crates/so-core", version = "0.6.0" }
-so-special = { path = "crates/so-special", version = "0.6.0" }
-so-linalg = { path = "crates/so-linalg", version = "0.6.0" }
-so-autodiff = { path = "crates/so-autodiff", version = "0.6.0" }
-so-optim = { path = "crates/so-optim", version = "0.6.0" }
-so-dist = { path = "crates/so-dist", version = "0.6.0" }
-so-formula = { path = "crates/so-formula", version = "0.6.0" }
-so-infer = { path = "crates/so-infer", version = "0.6.0" }
-so-stats = { path = "crates/so-stats", version = "0.6.0" }
-so-reg = { path = "crates/so-reg", version = "0.6.0" }
-so-panel = { path = "crates/so-panel", version = "0.6.0" }
-so-tsa = { path = "crates/so-tsa", version = "0.6.0" }
-so-learners = { path = "crates/so-learners", version = "0.6.0" }
-so-causal = { path = "crates/so-causal", version = "0.6.0" }
-so-survival = { path = "crates/so-survival", version = "0.6.0" }
-so-multivar = { path = "crates/so-multivar", version = "0.6.0" }
-so-bayes = { path = "crates/so-bayes", version = "0.6.0" }
+so-core = { path = "crates/so-core", version = "0.7.0" }
+so-special = { path = "crates/so-special", version = "0.7.0" }
+so-linalg = { path = "crates/so-linalg", version = "0.7.0" }
+so-autodiff = { path = "crates/so-autodiff", version = "0.7.0" }
+so-optim = { path = "crates/so-optim", version = "0.7.0" }
+so-dist = { path = "crates/so-dist", version = "0.7.0" }
+so-formula = { path = "crates/so-formula", version = "0.7.0" }
+so-infer = { path = "crates/so-infer", version = "0.7.0" }
+so-stats = { path = "crates/so-stats", version = "0.7.0" }
+so-reg = { path = "crates/so-reg", version = "0.7.0" }
+so-panel = { path = "crates/so-panel", version = "0.7.0" }
+so-tsa = { path = "crates/so-tsa", version = "0.7.0" }
+so-learners = { path = "crates/so-learners", version = "0.7.0" }
+so-causal = { path = "crates/so-causal", version = "0.7.0" }
+so-survival = { path = "crates/so-survival", version = "0.7.0" }
+so-multivar = { path = "crates/so-multivar", version = "0.7.0" }
+so-bayes = { path = "crates/so-bayes", version = "0.7.0" }
 
 # Core / error / serialization / collections / parallelism
 thiserror = "2.0"
@@ -63,9 +63,9 @@ libm = "0.2"
 linearspan = { version = "0.1.4", features = ["serde"] }
 
 # Pure-Rust tree & GBDT engines (isolated to `so-learners` per tools/policy.toml)
-arborsum-core = "0.2.0"
-arborsum-gbdt = "0.2.0"
-arborsum-forest = "0.2.0"
+arborsum-core = "0.2.1"
+arborsum-gbdt = "0.2.1"
+arborsum-forest = "0.2.1"
 
 # Python bindings (maturin enables `pyo3/extension-module` via `so-py/extension-module`)
 pyo3 = { version = "0.28.3", features = ["abi3-py311"] }

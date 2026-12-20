@@ -27,7 +27,7 @@
 
 - **Zero C/C++ ML FFI:** Strictly pure Rust + Rayon; never wraps LightGBM, XGBoost, CatBoost, or C++ GRF libraries.
 - **No causal identification / DML / PolicyTree orchestration:** DAG identification, DoubleML (PLR/PLIV/IRM/IIVM), DR-Learner, and PolicyTree belong in `so-causal` (Wave 4B), which consumes `so-learners` via `RegressorFactory`, `ClassifierFactory`, and `GrfCausalForest`.
-- **Strict tier & dependency isolation:** Depends exclusively on `so-core`, `so-special`, `so-linalg`, `so-optim`, `so-formula`, `so-reg`, `arborsum-core`, `arborsum-forest`, `arborsum-gbdt` (`0.2.0`, isolated exclusively to `so-learners` by `tools/policy.toml`), `rayon`, and `serde`. Zero direct `linearspan`, zero `faer`, zero direct `libm`, zero `pyo3`, and `#![forbid(unsafe_code)]`.
+- **Strict tier & dependency isolation:** Depends exclusively on `so-core`, `so-special`, `so-linalg`, `so-optim`, `so-formula`, `so-reg`, `arborsum-core`, `arborsum-forest`, `arborsum-gbdt` (`0.2.1`, isolated exclusively to `so-learners` by `tools/policy.toml`), `rayon`, and `serde`. Zero direct `linearspan`, zero `faer`, zero direct `libm`, zero `pyo3`, and `#![forbid(unsafe_code)]`.
 
 ---
 

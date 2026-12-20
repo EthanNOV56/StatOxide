@@ -17,10 +17,10 @@ Every claim in this directory corresponds to an executable test target in this r
 
 ---
 
-## Verification scope (development branch &amp; `0.6.0` baseline)
+## Verification scope (`0.7.0` &amp; `0.6.0` baseline)
 
-The [development measurements](reproducibility-manifest.md) compare the
-LinearSpan migration with the published `0.6.0` `faer` release, including the LU and HP filter costs.
+The [reproducibility manifest](reproducibility-manifest.md) compares the
+`0.7.0` LinearSpan migration with the `0.6.0` `faer` release, including the LU and HP filter costs.
 
 | Verification Layer | Verified Scope | Entry Point |
 | :--- | :--- | :--- |
@@ -28,7 +28,7 @@ LinearSpan migration with the published `0.6.0` `faer` release, including the LU
 | **Python Surface, Arrow PyCapsule &amp; Policy Tests** | **54** passing tests covering zero-copy Polars/PyArrow/Pandas Arrow PyCapsule interop, 3-place AST `.pyi` stub parity across all **15** native submodules + `statoxide.bayes_dsl` (**561** exported public symbols), `statoxide.infer` (incl. `BlockBootstrapPlan`, DML, HDFE, Cox PH, `PosteriorEstimate`, `EvidenceReport`), and workspace policy invariants | `just test-py` |
 | **Live Cross-Ecosystem Oracle Suites** | **607** full-suite live oracle checks (`597` Wave 1–5 + `10` AutoInference/multi-stage) running side-by-side against SciPy, statsmodels, linearmodels, arch, scikit-learn, LightGBM, DoWhy, DoubleML, EconML, lifelines, PyMC, ArviZ, live R, and NIST StRD (**222/222** verified passing in the default local oracle env; full suite requires `--all-extras` + `mpmath`/`clarabel`) | `just oracle` |
 | **Companion Native R Package (`r-statoxide`)** | **1,580** passing `testthat` assertions across all **15/15** locked domains (**135** exports, **168** `so$` bindings, **49** user S3 methods) + clean `R CMD check` (`0` errors / `0` warnings / `0` notes) | `Rscript -e "testthat::test_local()"` |
-| **Static Policy, Supply Chain &amp; Rustdoc Gates** | `rustfmt`, strict `clippy -D warnings`, `ruff`, `cargo-deny` (**52** external crates on dev, down from `137` in `0.6.0`; **0** `rand` crates), `tools/check_policy.py` (`5/5` checks), `RUSTDOCFLAGS="-D warnings"`, and zero-Node HTML site link/hygiene verification | `just check`, `just doc-check`, `just docs-site` |
+| **Static Policy, Supply Chain &amp; Rustdoc Gates** | `rustfmt`, strict `clippy -D warnings`, `ruff`, `cargo-deny` (**52** external crates in `0.7.0`, down from `137` in `0.6.0`; **0** `rand` crates), `tools/check_policy.py` (`5/5` checks), `RUSTDOCFLAGS="-D warnings"`, and zero-Node HTML site link/hygiene verification | `just check`, `just doc-check`, `just docs-site` |
 
 ---
 

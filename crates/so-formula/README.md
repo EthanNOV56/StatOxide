@@ -16,7 +16,7 @@ Pure-Rust Wilkinson-Rogers formula compiler, categorical contrast coding, spline
 
 ```toml
 [dependencies]
-so-formula = "0.6.0"
+so-formula = "0.7.0"
 ```
 
 ## Documentation

@@ -19,7 +19,7 @@
 
 ```toml
 [dependencies]
-so-autodiff = "0.6.0"
+so-autodiff = "0.7.0"
 ```
 
 ---

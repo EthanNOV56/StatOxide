@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "statoxide"
-version = "0.6.0"
+version = "0.7.0"
 description = "Pure-Rust statistical computing library with composable inference and zero-copy Python bindings."
 readme = "README.md"
 requires-python = ">=3.11"

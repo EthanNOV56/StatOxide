@@ -15,7 +15,7 @@ Pure-Rust continuous, discrete, and multivariate probability distributions, unco
 
 ```toml
 [dependencies]
-so-dist = "0.6.0"
+so-dist = "0.7.0"
 ```
 
 ## Documentation

@@ -16,7 +16,7 @@ Pure-Rust descriptive statistics, correlation, hypothesis testing, multiple test
 
 ```toml
 [dependencies]
-so-stats = "0.6.0"
+so-stats = "0.7.0"
 ```
 
 ## Documentation

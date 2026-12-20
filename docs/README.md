@@ -1,6 +1,6 @@
 # StatOxide Documentation
 
-Welcome to the documentation hub for **StatOxide** (published **`0.6.0`** on crates.io &amp; PyPI; development branch verified locally at [`https://statoxide.ethannov56.dev`](https://statoxide.ethannov56.dev)): a **20-crate** (**52** external Cargo dependencies, **0** `rand` crates) pure-Rust statistical computing library (**875** curated `prelude` symbols), paired with an ultra-thin zero-copy Python (`abi3-py311`) facade (**561** exported public symbols across **15** native submodules + `statoxide.bayes_dsl.Model`), the pure-Rust **`so-r2`** R-to-Rust compiler (**26/26** tests incl. **10** mature-R 3-way triangulations + `--infer-adapter`), and the companion native R package repository **[`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide)** (**15/15** locked domains, **135** exports, **168** `so$` domain bindings, **49** user S3 methods, **1,580** `testthat` tests, `R CMD check` `0/0/0`).
+Welcome to the documentation hub for **StatOxide `0.7.0`** ([`https://statoxide.ethannov56.dev`](https://statoxide.ethannov56.dev)): a **20-crate** (**52** external Cargo dependencies, **0** `rand` crates) pure-Rust statistical computing library (**875** curated `prelude` symbols), paired with an ultra-thin zero-copy Python (`abi3-py311`) facade (**561** exported public symbols across **15** native submodules + `statoxide.bayes_dsl.Model`), the pure-Rust **`so-r2`** R-to-Rust compiler (**26/26** tests incl. **10** mature-R 3-way triangulations + `--infer-adapter`), and the companion native R package repository **[`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide)** (**15/15** locked domains, **135** exports, **168** `so$` domain bindings, **49** user S3 methods, **1,580** `testthat` tests, `R CMD check` `0/0/0`).
 
 ---
 
@@ -22,7 +22,7 @@ Welcome to the documentation hub for **StatOxide** (published **`0.6.0`** on cra
 
 ### Project Root
 - [Project README](../README.md) — Capability matrix across all 20 workspace crates + companion `r-statoxide`, Verification Corpus highlights, and Rust/Python/R/`so-r2` quickstarts
-- [Changelog](../CHANGELOG.md) — Release notes through `0.6.0` and `[Unreleased]` development changes
+- [Changelog](../CHANGELOG.md) — Release notes through `0.7.0`
 - [Task Runner (`justfile`)](../justfile) — Cross-platform build, test, lint, policy, rustdoc, and static docs site commands
 - [Engineering Guidelines](../AGENTS.md) — Repository invariants, resource budgets, and verification commands
 - **Licenses:** Dual-licensed under [LICENSE-MIT](../LICENSE-MIT) and [LICENSE-APACHE](../LICENSE-APACHE) (`MIT OR Apache-2.0`)

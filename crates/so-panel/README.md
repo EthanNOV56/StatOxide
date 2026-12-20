@@ -15,7 +15,7 @@ Pure-Rust panel econometrics, instrumental variables, equation systems, and quas
 
 ```toml
 [dependencies]
-so-panel = "0.6.0"
+so-panel = "0.7.0"
 ```
 
 ## Documentation

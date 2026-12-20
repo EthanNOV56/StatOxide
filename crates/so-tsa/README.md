@@ -16,7 +16,7 @@ Pure-Rust time series analysis, state-space Kalman filtering/smoothing, ARIMA/ET
 
 ```toml
 [dependencies]
-so-tsa = "0.6.0"
+so-tsa = "0.7.0"
 ```
 
 ## Documentation

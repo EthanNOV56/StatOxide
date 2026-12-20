@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-21
+
 ### Added
 
 - **General Statistical Primitives Across `so-optim`, `so-reg`, `so-multivar`, `so-special`, and `so-stats`:**
@@ -18,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Breaking Rust API Change — `LinearSpan 0.1.4` Workspace Migration (`so-linalg` &amp; all 20 crates):** Replaced `faer` with [`linearspan`](https://crates.io/crates/linearspan) `0.1.4` behind the single `so-linalg` policy boundary, reducing workspace external Cargo dependencies from **137** to **52**. Import matrix and vector types through `so_linalg` (or `statoxide::prelude`), use checked matrix products (`mat_mul`, `mat_mul_t`, `ProductWorkspace`), and propagate `SoResult` from Gram matrices, inverses, leverage, SVD rank and pseudoinverse, PSD projections, sparse-to-dense conversion, `ProbabilisticPca::covariance`, `SvarFit::irf`, and multivariate sampling/covariance (`matrix_normal.sample_mat(&mut rng)?`, `MultivariateDist::{sample, cov}`). Pass a mutable slice of `so_linalg::NeumaierSum` to `group_sum_slice_coded_into`. See [ADR-004](docs/developer/decisions/ADR-004-linearspan.md) and the [LinearSpan migration guide](docs/user-guide/README.md#linearspan-migration). Python return types and sampling signatures remain unchanged.
-- **Breaking Rust API Change — `ArborSum 0.2.0` Delegation (`so-learners`):** Migrated CART decision trees, Breiman &amp; Honest Random Forests, Generalized Random Forests (GRF), and native `f64` Histogram GBDT to [`arborsum-core`](https://crates.io/crates/arborsum-core), [`arborsum-forest`](https://crates.io/crates/arborsum-forest), and [`arborsum-gbdt`](https://crates.io/crates/arborsum-gbdt) `0.2.0` (isolated exclusively to `so-learners` in `tools/policy.toml`), keeping statistical/causal estimating equations, BLB half-sample variance, and `so-causal::PolicyTree` local.
+- **Breaking Rust API Change — `ArborSum 0.2.1` Delegation (`so-learners`):** Migrated CART decision trees, Breiman &amp; Honest Random Forests, Generalized Random Forests (GRF), and native `f64` Histogram GBDT to [`arborsum-core`](https://crates.io/crates/arborsum-core), [`arborsum-forest`](https://crates.io/crates/arborsum-forest), and [`arborsum-gbdt`](https://crates.io/crates/arborsum-gbdt) `0.2.1` (isolated exclusively to `so-learners` in `tools/policy.toml`), adopting `0.2.1`'s AVX2 unconstrained split scanner, 4-buffer deterministic histogram accumulation, hybrid `FlatArrayTree` inference, and packed `f32` Exact RF storage while keeping statistical/causal estimating equations, BLB half-sample variance, and `so-causal::PolicyTree` local.
 - **Checked Shared Linear Algebra &amp; Thin-Facade Cleanup (`so-linalg`, domain crates, `so-py`):** Consolidated dense, sparse, banded, packed-lower, triangular, compensated dot/Frobenius, Toeplitz, and matrix-free SPD CG kernels across kernel and domain crates; reused `ProductWorkspace` buffers in LP, quantile LP, QP, L-BFGS-B free-variable solves, and bounded-panel mixed-model residual accumulation; moved residual standardization, ElasticNet unscaling/prediction, and linear sandwich covariance helpers (`standardize_columns`, `unscale_elastic_net`, `compute_linear_sandwich_vcov`, `ElasticNetModel::predict`) out of `so-py` into `so-reg` to enforce zero statistical math in language facades.
 
 ### Fixed

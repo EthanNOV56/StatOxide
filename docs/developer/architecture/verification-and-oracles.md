@@ -98,14 +98,14 @@ Every commit and pull request must pass automated repository-wide checks (orches
 - **Architecture &amp; Hygiene Gate:** `just policy` (`python3 tools/check_policy.py`) validates the declarative rules in [tools/policy.toml](../../../tools/policy.toml) (strict 3-tier dependency DAG, forbidden dependencies such as `statrs` / system BLAS / C++ ML FFI, and OSS-clean repository hygiene).
 - **Strict Lint Ratchet:** `just fmt` and `just lint` (`cargo clippy --workspace --lib --no-deps -- -D warnings` + `ruff check`) enforce zero warnings, no panics/unwraps in library code, and documented `unsafe` boundaries.
 - **Rustdoc &amp; Static Docs Site Gates:** `just doc-check` (`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude so-py --no-deps`) and `just docs-site` (`python3 tools/build_docs_site.py --verify`) enforce zero broken intra-doc links, zero broken HTML links/assets, and zero OSS leaks.
-- **Supply-Chain &amp; License Gate:** `just deny` (`cargo deny check advisories bans sources licenses`) validates [deny.toml](../../../deny.toml) for `MIT OR Apache-2.0`-compatible licenses, security advisories, and banned crates (**52** external crates on the development branch, down from `137` in `0.6.0`; **0** `rand` crates).
+- **Supply-Chain &amp; License Gate:** `just deny` (`cargo deny check advisories bans sources licenses`) validates [deny.toml](../../../deny.toml) for `MIT OR Apache-2.0`-compatible licenses, security advisories, and banned crates (**52** external crates in `0.7.0`, down from `137` in `0.6.0`; **0** `rand` crates).
 - **Test &amp; Oracle Gates:** `just test-rust` (`cargo test --workspace --exclude so-py`), `just test-py`, and `just oracle` (`pytest -m oracle`) run offline golden vectors, V1–V18 adversarial boundary suites, and live cross-ecosystem oracle parity checks.
 
 ---
 
 ## 8. Verified Cross-Ecosystem Inventory (Development Workspace + `r-statoxide`)
 
-Across the **20-crate** `StatOxide` workspace (published `0.6.0` on crates.io &amp; PyPI; development branch verified locally) and the companion **`EthanNOV56/r-statoxide`** R repository (`0.5.0` on R-universe), verification spans **648 Rust tests**, **54 Python unit/Arrow/surface tests**, **607 full-suite live Python/R ecosystem oracles** (**222/222** verified passing in the default local oracle environment; full `--all-extras` environment also installs `mpmath`, `clarabel`, `doubleml`, and `arviz`), and **1,580 R `testthat` tests** (`R CMD check` `0/0/0`), catalogued in the **[Public Verification Corpus (V1–V18)](../../verification/README.md)**:
+Across the **20-crate** `StatOxide` `0.7.0` workspace and the companion **`EthanNOV56/r-statoxide`** R repository (`0.5.0` on R-universe), verification spans **648 Rust tests**, **54 Python unit/Arrow/surface tests**, **607 full-suite live Python/R ecosystem oracles** (**222/222** verified passing in the default local oracle environment; full `--all-extras` environment also installs `mpmath`, `clarabel`, `doubleml`, and `arviz`), and **1,580 R `testthat` tests** (`R CMD check` `0/0/0`), catalogued in the **[Public Verification Corpus (V1–V18)](../../verification/README.md)**:
 
 | Verification Layer | Suite Count &amp; Scope | Verified Count | Location |
 | :--- | :--- | :---: | :--- |

@@ -16,7 +16,7 @@ Pure-Rust numerical optimization kernel for [StatOxide](https://github.com/Ethan
 
 ```toml
 [dependencies]
-so-optim = "0.6.0"
+so-optim = "0.7.0"
 ```
 
 ## Documentation

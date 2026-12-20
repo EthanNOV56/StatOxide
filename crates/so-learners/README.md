@@ -8,15 +8,15 @@
 ## Capabilities
 
 - **Linear & spline learners:** Ridge, ElasticNet/Lasso, penalized logistic regression, and spline GAM regressors/classifiers.
-- **Trees & ensembles:** CART regression/classification trees and Breiman & Honest Random Forests backed by [`arborsum-core`](https://crates.io/crates/arborsum-core) and [`arborsum-forest`](https://crates.io/crates/arborsum-forest) (`0.2.0`) with deterministic per-tree seeds (`SoRng`).
-- **Histogram GBDT:** histogram gradient boosted trees for regression (`Squared`, `Huber`, `Quantile`) and binary classification (`HistGbdtRegressor`, `HistGbdtClassifier`), backed by the pure-Rust [`arborsum-gbdt`](https://crates.io/crates/arborsum-gbdt) (`0.2.0`) native `f64` engine with monotone constraints and holdout early stopping.
+- **Trees & ensembles:** CART regression/classification trees and Breiman & Honest Random Forests backed by [`arborsum-core`](https://crates.io/crates/arborsum-core) and [`arborsum-forest`](https://crates.io/crates/arborsum-forest) (`0.2.1`) with deterministic per-tree seeds (`SoRng`).
+- **Histogram GBDT:** histogram gradient boosted trees for regression (`Squared`, `Huber`, `Quantile`) and binary classification (`HistGbdtRegressor`, `HistGbdtClassifier`), backed by the pure-Rust [`arborsum-gbdt`](https://crates.io/crates/arborsum-gbdt) (`0.2.1`) native `f64` engine with monotone constraints and holdout early stopping.
 - **Generalized Random Forests (GRF):** Athey-Tibshirani-Wager honest Regression, Quantile, Causal, and Instrumental-Variable forests (`GrfCausalForest`, `GrfQuantileForest`, `GrfIvForest`) delegating exact custom-split forest growth to `arborsum-forest` with bootstrap-of-little-bags variance estimation.
 
 ## Usage
 
 ```toml
 [dependencies]
-so-learners = "0.6.0"
+so-learners = "0.7.0"
 ```
 
 ## Documentation

@@ -1,6 +1,6 @@
 # StatOxide User Guide
 
-Welcome to the **StatOxide User Guide** (published **`0.6.0`** on crates.io &amp; PyPI; development branch targeting the next release; [`https://statoxide.ethannov56.dev`](https://statoxide.ethannov56.dev)). StatOxide serves Rust, Python, and R practitioners plus statistical algorithm contributors from a single pure-Rust numerical stack:
+Welcome to the **StatOxide `0.7.0` User Guide** ([`https://statoxide.ethannov56.dev`](https://statoxide.ethannov56.dev)). StatOxide serves Rust, Python, and R practitioners plus statistical algorithm contributors from a single pure-Rust numerical stack:
 
 - **Rust practitioners** consuming the pure-Rust `statoxide` umbrella crate directly (**875** curated `prelude` symbols across all 17 kernel &amp; domain crates, including composable `so-infer`).
 - **Python practitioners** consuming the thin `abi3-py311` facade (`import statoxide as so`; **15** native submodules including **`so.infer`** + `statoxide.bayes_dsl.Model`, **561** exported public symbols) with borrowed dense NumPy buffers, Arrow PyCapsule ingestion (Polars, PyArrow, Pandas), GIL-free multithreaded Rust execution, and optional scikit-learn nuisance estimator callbacks.
@@ -23,10 +23,10 @@ Or select granular Cargo features in your `Cargo.toml` so your application compi
 
 ```toml
 # Default: enables `full` (all 8 kernel crates + all 9 domain crates)
-statoxide = "0.6.0"
+statoxide = "0.7.0"
 
 # Granular domains only:
-statoxide = { version = "0.6.0", default-features = false, features = ["reg", "panel", "causal"] }
+statoxide = { version = "0.7.0", default-features = false, features = ["reg", "panel", "causal"] }
 
 # Or track the main repository directly:
 statoxide = { git = "https://github.com/EthanNOV56/StatOxide.git" }

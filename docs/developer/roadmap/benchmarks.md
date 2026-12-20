@@ -2,7 +2,7 @@
 
 > **Scope &amp; Baseline:** This specification defines StatOxide's unified performance benchmarking and accuracy-oracle verification architecture across the **20-crate** Rust/Python/`so-r2` workspace and companion [`r-statoxide`](https://github.com/EthanNOV56/r-statoxide) package. It adheres strictly to [AGENTS.md](../../../AGENTS.md) &sect;5 (numerical and statistical red lines), &sect;7 (`CARGO_BUILD_JOBS=4`, `RAYON_NUM_THREADS=4`, strictly serialized Cargo builds), and &sect;10 verification gates.
 >
-> **Published vs. Development Status:** Published **`0.6.0`** shipped with 6 Python benchmark scripts under `py-statoxide/benches/` and zero Rust `benches/` targets. On the **`so-dev` development branch** (`LinearSpan 0.1.4` + `ArborSum 0.2.0`, `52` external Cargo deps), StatOxide introduces **9 pure-Rust zero-dependency Layer-1 benchmark suites (48 cases)**, the reusable Python benchmark harness (`py-statoxide/benches/harness.py`), the unified benchmark orchestrator (`tools/run_benchmarks.py`), the ecosystem coverage &amp; registry auditor (`tools/coverage_report.py`), and `justfile` / CI automation.
+> **Release Status:** StatOxide **`0.7.0`** (`LinearSpan 0.1.4` + `ArborSum 0.2.1`, `52` external Cargo deps) ships **9 pure-Rust zero-dependency Layer-1 benchmark suites (48 cases)**, the reusable Python benchmark harness (`py-statoxide/benches/harness.py`), the unified benchmark orchestrator (`tools/run_benchmarks.py`), the ecosystem coverage &amp; registry auditor (`tools/coverage_report.py`), and `justfile` / CI automation (expanding the 6 Python benchmark scripts from `0.6.0`).
 
 ---
 
