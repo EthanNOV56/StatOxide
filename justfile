@@ -8,6 +8,7 @@ export RAYON_NUM_THREADS := env_var_or_default("RAYON_NUM_THREADS", "4")
 
 python := if os_family() == "windows" { "python" } else { "python3" }
 uv_py := "uv run --project py-statoxide --no-sync"
+uv_bench := "uv run --project benches --no-sync"
 
 # Show all available recipes
 default:
@@ -16,6 +17,10 @@ default:
 # Sync Python development environment (`maturin`, `pytest`, `ruff`)
 sync:
     uv --directory py-statoxide sync --extra dev
+
+# Sync isolated Python 3.12 oracle & mature-rival environment (`benches/.venv`)
+sync-oracles:
+    uv --directory benches sync --python 3.12
 
 # Build the `--release` `so-py` Python extension into the local `uv` venv
 build:
@@ -34,7 +39,7 @@ fmt:
 # Run strict Rust Clippy (`-D warnings`) and Python `ruff` checks (incl. `tools/` and `benches/`)
 lint:
     cargo clippy --workspace --lib --no-deps -- -D warnings
-    {{uv_py}} ruff check --config py-statoxide/pyproject.toml py-statoxide/statoxide/ py-statoxide/tests/ py-statoxide/benches/ tools/
+    {{uv_py}} ruff check --config py-statoxide/pyproject.toml py-statoxide/statoxide/ py-statoxide/tests/ benches/ tools/
 
 # Audit third-party licenses, RustSec advisories, banned crates, and sources
 deny:
@@ -70,11 +75,11 @@ test-py:
 # Run Rust workspace tests followed by Python non-oracle tests
 test: test-rust test-py
 
-# Run live external Python/R ecosystem oracle parity tests (`pytest -m oracle`)
+# Run live external Python/R ecosystem oracle parity tests (`pytest -m oracle`) via `benches/` uv env
 oracle:
-    uv --directory py-statoxide run --no-sync pytest tests/ -m oracle -q
+    {{uv_bench}} pytest -c py-statoxide/pyproject.toml py-statoxide/tests/ -m oracle -q
 
-# Run full pure-Rust Layer-1 benchmarks (`crates/*/benches/*.rs`) with pinned threads
+# Run full pure-Rust Layer-1 unified benchmark suite (`crates/so-bench`) with pinned threads
 bench:
     {{python}} tools/run_benchmarks.py --layer rust --threads 4
 
@@ -82,7 +87,7 @@ bench:
 bench-quick:
     {{python}} tools/run_benchmarks.py --layer all --quick --threads 4
 
-# Run the full Python macro benchmark suite (`bench_wave*.py`) with pinned threads
+# Run the full Python macro & mature-rival benchmark suite (`benches/`) with pinned threads
 bench-macro:
     {{python}} tools/run_benchmarks.py --layer py --threads 4
 

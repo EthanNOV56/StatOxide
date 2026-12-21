@@ -704,7 +704,7 @@ def check_hygiene(repo_root: Path = REPO_ROOT) -> CheckResult:
                 continue
             rel = p.relative_to(repo_root).as_posix()
             if (
-                rel.startswith((".git/", "target/", "py-statoxide/.venv/"))
+                rel.startswith((".git/", "target/", "py-statoxide/.venv/", "benches/.venv/"))
                 or rel == "tools/check_policy.py"
             ):
                 continue

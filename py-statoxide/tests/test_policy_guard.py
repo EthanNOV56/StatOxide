@@ -65,14 +65,14 @@ def test_repo_policy_config_uses_three_tier_architecture() -> None:
     kernel_crates = {name for name, tier in tiers.items() if tier == "kernel"}
     surface_crates = {name for name, tier in tiers.items() if tier == "surface"}
     assert required_kernel <= kernel_crates
-    assert surface_crates == {"statoxide", "so-py", "so-r2"}
+    assert surface_crates == {"statoxide", "so-py", "so-r2", "so-bench"}
 
-    # Root zero-dependency kernels and build-script prohibition on kernel crates and `so-r2`.
+    # Root zero-dependency kernels and build-script prohibition on kernel crates, `so-r2`, and `so-bench`.
     assert {"so-core", "so-special"} <= set(arch["zero_workspace_deps"])
-    assert (kernel_crates | {"so-r2"}) <= set(arch["no_build_rs"])
+    assert (kernel_crates | {"so-r2", "so-bench"}) <= set(arch["no_build_rs"])
 
     # Sibling surfaces must never depend on each other in either direction.
-    assert ["statoxide", "so-py", "so-r2"] in arch["independent_siblings"]
+    assert ["statoxide", "so-py", "so-r2", "so-bench"] in arch["independent_siblings"]
 
     # Heavy dependencies remain strictly isolated to their designated owner crates.
     required_heavy_deps = {
@@ -86,17 +86,22 @@ def test_repo_policy_config_uses_three_tier_architecture() -> None:
 
     # Every pure-Rust crate (all non-FFI crates) forbids unsafe code; the sole audited
     # unsafe allowlist entry is the Arrow C Data/Stream PyCapsule bridge in `so-py`.
-    pure_rust_lib_rs = {
-        f"crates/{crate}/src/lib.rs" for crate in workspace_crates if crate != "so-py"
-    }
-    assert pure_rust_lib_rs <= set(cfg["unsafe_audit"]["forbid_crates"])
+    def _crate_root_file(crate: str) -> str:
+        main_rs = REPO_ROOT / "crates" / crate / "src" / "main.rs"
+        lib_rs = REPO_ROOT / "crates" / crate / "src" / "lib.rs"
+        if not lib_rs.is_file() and main_rs.is_file():
+            return f"crates/{crate}/src/main.rs"
+        return f"crates/{crate}/src/lib.rs"
+
+    pure_rust_roots = {_crate_root_file(crate) for crate in workspace_crates if crate != "so-py"}
+    assert pure_rust_roots <= set(cfg["unsafe_audit"]["forbid_crates"])
     allowed_files: dict[str, str] = cfg["unsafe_audit"]["allowed_files"]
     assert set(allowed_files.keys()) == {"crates/so-py/src/arrow_bridge.rs"}
     assert all(reason.strip() for reason in allowed_files.values())
 
     # Strict lint ratchet covers every workspace crate and never drops baseline lints.
-    all_lib_rs = {f"crates/{crate}/src/lib.rs" for crate in workspace_crates}
-    assert all_lib_rs <= set(cfg["strict_lint_ratchet"]["crates"])
+    all_crate_roots = {_crate_root_file(crate) for crate in workspace_crates}
+    assert all_crate_roots <= set(cfg["strict_lint_ratchet"]["crates"])
     assert {
         "unreachable_pub",
         "unused_crate_dependencies",

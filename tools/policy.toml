@@ -9,15 +9,16 @@
 #   surface (2) -> public Rust umbrella (`statoxide`) and thin Python extension (`so-py`)
 # Dependency edges must be acyclic (including within the same tier) and monotonic:
 # rank(crate) >= rank(dependency).
-no_build_rs = ["so-core", "so-special", "so-linalg", "so-autodiff", "so-optim", "so-dist", "so-formula", "so-infer", "so-r2"]
+no_build_rs = ["so-core", "so-special", "so-linalg", "so-autodiff", "so-optim", "so-dist", "so-formula", "so-infer", "so-r2", "so-bench"]
 zero_workspace_deps = ["so-core", "so-special"]
 
 # Independent sibling crates must not depend on each other in either direction.
 # `so-py` binds directly to kernel/domain crates rather than going through `statoxide`,
-# keeping the Rust umbrella and Python binding surface independent siblings.
+# keeping the Rust umbrella, Python binding surface, `so-r2` compiler, and `so-bench`
+# benchmark harness mutually independent siblings.
 # Orthogonal domain crates will be added here as later waves land.
 independent_siblings = [
-    ["statoxide", "so-py", "so-r2"],
+    ["statoxide", "so-py", "so-r2", "so-bench"],
     ["so-stats", "so-reg"],
     ["so-panel", "so-tsa"],
     ["so-causal", "so-survival", "so-multivar", "so-bayes"],
@@ -44,6 +45,7 @@ so-bayes = "domain"
 statoxide = "surface"
 so-py = "surface"
 so-r2 = "surface"
+so-bench = "surface"
 
 [architecture.heavy_deps]
 libm = ["so-special"]
@@ -80,6 +82,7 @@ forbid_crates = [
     "crates/so-bayes/src/lib.rs",
     "crates/statoxide/src/lib.rs",
     "crates/so-r2/src/lib.rs",
+    "crates/so-bench/src/main.rs",
 ]
 
 # Audited FFI boundary allowlist (sole permitted unsafe boundary in the workspace).
@@ -118,4 +121,5 @@ crates = [
     "crates/statoxide/src/lib.rs",
     "crates/so-py/src/lib.rs",
     "crates/so-r2/src/lib.rs",
+    "crates/so-bench/src/main.rs",
 ]

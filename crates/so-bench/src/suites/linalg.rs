@@ -1,0 +1,489 @@
+//! Layer-1 benchmark suite for `so-linalg` (including explicit `RowMajor` + `ColMajor` layouts).
+
+use std::hint::black_box;
+
+use so_core::SoRng;
+use so_linalg::{
+    CholeskySolver, ColPivQrSolver, HdfeSpec, Mat, MatRef, SparseCsc, SvdSolver,
+    col_ref_from_slice, frobenius_norm, gram_xtx, mat_ref_col_major, mat_ref_row_major,
+    mat_to_row_major, max_asymmetry, solve_banded_spd,
+};
+
+use crate::harness::{BenchCaseResult, RunConfig, matches_filter, run_case};
+
+const CRATE_NAME: &str = "so-linalg";
+const BENCH_NAME: &str = "linalg_kernels";
+
+fn mat_to_col_major(m: MatRef<'_, f64>) -> Vec<f64> {
+    let mut out = Vec::with_capacity(m.nrows() * m.ncols());
+    for j in 0..m.ncols() {
+        for i in 0..m.nrows() {
+            out.push(m[(i, j)]);
+        }
+    }
+    out
+}
+
+fn bench_gram_xtx_dense(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p) = if cfg.quick { (2_000, 32) } else { (10_000, 64) };
+    let mut rng = SoRng::seed(101);
+    let x = Mat::from_fn(n, p, |_, _| rng.standard_normal());
+    let frob_sq = frobenius_norm(x.as_ref())
+        .map_err(|e| e.to_string())?
+        .powi(2);
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 13) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "gram_xtx_dense",
+        warmup,
+        iters,
+        || {
+            let g = gram_xtx(black_box(x.as_ref())).map_err(|e| e.to_string())?;
+            let asym = max_asymmetry(g.as_ref()).map_err(|e| e.to_string())?;
+            let tr: f64 = (0..p).map(|j| g[(j, j)]).sum();
+            let rel_tr_err = (tr - frob_sq).abs() / frob_sq.max(1.0);
+            let max_err = asym.max(rel_tr_err);
+            if !max_err.is_finite() || max_err > 1e-9 {
+                return Err(format!("gram_xtx_dense accuracy failed: {max_err:.3e}"));
+            }
+            Ok(Some(max_err))
+        },
+    )
+}
+
+fn bench_gram_xtx_col_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p) = if cfg.quick { (2_000, 32) } else { (10_000, 64) };
+    let mut rng = SoRng::seed(101);
+    let x_mat = Mat::from_fn(n, p, |_, _| rng.standard_normal());
+    let x_col_buf = mat_to_col_major(x_mat.as_ref());
+    let x_col = mat_ref_col_major(&x_col_buf, n, p).map_err(|e| e.to_string())?;
+    let frob_sq = frobenius_norm(x_col).map_err(|e| e.to_string())?.powi(2);
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 13) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "gram_xtx_col_major",
+        warmup,
+        iters,
+        || {
+            let g = gram_xtx(black_box(x_col)).map_err(|e| e.to_string())?;
+            let asym = max_asymmetry(g.as_ref()).map_err(|e| e.to_string())?;
+            let tr: f64 = (0..p).map(|j| g[(j, j)]).sum();
+            let rel_tr_err = (tr - frob_sq).abs() / frob_sq.max(1.0);
+            let max_err = asym.max(rel_tr_err);
+            if !max_err.is_finite() || max_err > 1e-9 {
+                return Err(format!("gram_xtx_col_major accuracy failed: {max_err:.3e}"));
+            }
+            Ok(Some(max_err))
+        },
+    )
+}
+
+fn bench_gram_xtx_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p) = if cfg.quick { (2_000, 32) } else { (10_000, 64) };
+    let mut rng = SoRng::seed(101);
+    let x_mat = Mat::from_fn(n, p, |_, _| rng.standard_normal());
+    let g_ref = gram_xtx(x_mat.as_ref()).map_err(|e| e.to_string())?;
+    let x_row_buf = mat_to_row_major(x_mat.as_ref());
+    let x_row = mat_ref_row_major(&x_row_buf, n, p).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 13) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "gram_xtx_row_major",
+        warmup,
+        iters,
+        || {
+            let g = gram_xtx(black_box(x_row)).map_err(|e| e.to_string())?;
+            let asym = max_asymmetry(g.as_ref()).map_err(|e| e.to_string())?;
+            let mut layout_diff = 0.0_f64;
+            for j in 0..p {
+                for i in 0..p {
+                    layout_diff = layout_diff.max((g[(i, j)] - g_ref[(i, j)]).abs());
+                }
+            }
+            let max_err = asym.max(layout_diff);
+            if !max_err.is_finite() || max_err > 1e-9 {
+                return Err(format!(
+                    "gram_xtx_row_major accuracy failed: asym={asym:.3e}, layout_diff={layout_diff:.3e}"
+                ));
+            }
+            Ok(Some(max_err))
+        },
+    )
+}
+
+fn make_qr_ls_problem(n: usize, p: usize, seed: u64) -> (Mat<f64>, Vec<f64>, Vec<f64>) {
+    let mut rng = SoRng::seed(seed);
+    let x = Mat::from_fn(
+        n,
+        p,
+        |_, j| if j == 0 { 1.0 } else { rng.standard_normal() },
+    );
+    let beta_true: Vec<f64> = (0..p)
+        .map(|j| 0.5 * ((j as f64) - 0.5 * (p as f64)) / (p as f64))
+        .collect();
+    let mut y = vec![0.0_f64; n];
+    for (i, yi) in y.iter_mut().enumerate() {
+        let mut s = 0.0_f64;
+        for (j, &bj) in beta_true.iter().enumerate() {
+            s += x[(i, j)] * bj;
+        }
+        *yi = s;
+    }
+    (x, y, beta_true)
+}
+
+fn bench_col_piv_qr_ls(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p) = if cfg.quick { (1_000, 24) } else { (4_000, 48) };
+    let (x, y, beta_true) = make_qr_ls_problem(n, p, 202);
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "col_piv_qr_ls",
+        warmup,
+        iters,
+        || {
+            let qr =
+                ColPivQrSolver::factor(black_box(x.as_ref()), None).map_err(|e| e.to_string())?;
+            let beta_hat = qr
+                .solve_ls(col_ref_from_slice(&y))
+                .map_err(|e| e.to_string())?;
+            let max_err = beta_true
+                .iter()
+                .enumerate()
+                .map(|(j, &bt)| (beta_hat[j] - bt).abs())
+                .fold(0.0_f64, f64::max);
+            if qr.rank() != p || !max_err.is_finite() || max_err > 1e-10 {
+                return Err(format!(
+                    "col_piv_qr_ls accuracy failed: rank={}, max_abs_err={max_err:.3e}",
+                    qr.rank()
+                ));
+            }
+            Ok(Some(max_err))
+        },
+    )
+}
+
+fn bench_col_piv_qr_ls_col_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p) = if cfg.quick { (1_000, 24) } else { (4_000, 48) };
+    let (x_mat, y, beta_true) = make_qr_ls_problem(n, p, 202);
+    let x_col_buf = mat_to_col_major(x_mat.as_ref());
+    let x_col = mat_ref_col_major(&x_col_buf, n, p).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "col_piv_qr_ls_col_major",
+        warmup,
+        iters,
+        || {
+            let qr = ColPivQrSolver::factor(black_box(x_col), None).map_err(|e| e.to_string())?;
+            let beta_hat = qr
+                .solve_ls(col_ref_from_slice(&y))
+                .map_err(|e| e.to_string())?;
+            let max_err = beta_true
+                .iter()
+                .enumerate()
+                .map(|(j, &bt)| (beta_hat[j] - bt).abs())
+                .fold(0.0_f64, f64::max);
+            if qr.rank() != p || !max_err.is_finite() || max_err > 1e-10 {
+                return Err(format!(
+                    "col_piv_qr_ls_col_major accuracy failed: rank={}, max_abs_err={max_err:.3e}",
+                    qr.rank()
+                ));
+            }
+            Ok(Some(max_err))
+        },
+    )
+}
+
+fn bench_col_piv_qr_ls_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p) = if cfg.quick { (1_000, 24) } else { (4_000, 48) };
+    let (x_mat, y, beta_true) = make_qr_ls_problem(n, p, 202);
+    let x_row_buf = mat_to_row_major(x_mat.as_ref());
+    let x_row = mat_ref_row_major(&x_row_buf, n, p).map_err(|e| e.to_string())?;
+    let ref_qr = ColPivQrSolver::factor(x_mat.as_ref(), None).map_err(|e| e.to_string())?;
+    let beta_ref = ref_qr
+        .solve_ls(col_ref_from_slice(&y))
+        .map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "col_piv_qr_ls_row_major",
+        warmup,
+        iters,
+        || {
+            let qr = ColPivQrSolver::factor(black_box(x_row), None).map_err(|e| e.to_string())?;
+            let beta_hat = qr
+                .solve_ls(col_ref_from_slice(&y))
+                .map_err(|e| e.to_string())?;
+            let true_err = beta_true
+                .iter()
+                .enumerate()
+                .map(|(j, &bt)| (beta_hat[j] - bt).abs())
+                .fold(0.0_f64, f64::max);
+            let layout_diff = (0..p)
+                .map(|j| (beta_hat[j] - beta_ref[j]).abs())
+                .fold(0.0_f64, f64::max);
+            let max_err = true_err.max(layout_diff);
+            if qr.rank() != p || !max_err.is_finite() || max_err > 1e-10 {
+                return Err(format!(
+                    "col_piv_qr_ls_row_major accuracy failed: rank={}, true_err={true_err:.3e}, layout_diff={layout_diff:.3e}",
+                    qr.rank()
+                ));
+            }
+            Ok(Some(max_err))
+        },
+    )
+}
+
+fn bench_cholesky_factor_solve(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let d = if cfg.quick { 128 } else { 384 };
+    let mut rng = SoRng::seed(303);
+    let m = Mat::from_fn(d, d, |_, _| rng.standard_normal() / (d as f64).sqrt());
+    let mut a = gram_xtx(m.as_ref()).map_err(|e| e.to_string())?;
+    for i in 0..d {
+        a[(i, i)] += 2.0;
+    }
+    let x_true: Vec<f64> = (0..d).map(|_| rng.standard_normal()).collect();
+    let mut b = vec![0.0_f64; d];
+    for (i, bi) in b.iter_mut().enumerate() {
+        let mut s = 0.0_f64;
+        for (j, &xj) in x_true.iter().enumerate() {
+            s += a[(i, j)] * xj;
+        }
+        *bi = s;
+    }
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "cholesky_factor_solve",
+        warmup,
+        iters,
+        || {
+            let chol = CholeskySolver::factor(black_box(a.as_ref())).map_err(|e| e.to_string())?;
+            let x_hat = chol
+                .solve(col_ref_from_slice(&b))
+                .map_err(|e| e.to_string())?;
+            let max_err = x_true
+                .iter()
+                .enumerate()
+                .map(|(i, &xt)| (x_hat[i] - xt).abs())
+                .fold(0.0_f64, f64::max);
+            if !chol.log_det().is_finite() || !max_err.is_finite() || max_err > 1e-9 {
+                return Err(format!(
+                    "cholesky_factor_solve accuracy failed: max_abs_err={max_err:.3e}"
+                ));
+            }
+            Ok(Some(max_err))
+        },
+    )
+}
+
+fn bench_svd_thin_factor(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p) = if cfg.quick { (400, 32) } else { (1_500, 64) };
+    let mut rng = SoRng::seed(404);
+    let x = Mat::from_fn(n, p, |_, _| rng.standard_normal());
+    let frob_sq = frobenius_norm(x.as_ref())
+        .map_err(|e| e.to_string())?
+        .powi(2);
+    let (warmup, iters) = if cfg.quick { (2, 5) } else { (2, 9) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "svd_thin_factor",
+        warmup,
+        iters,
+        || {
+            let svd = SvdSolver::factor_thin(black_box(x.as_ref())).map_err(|e| e.to_string())?;
+            let s_sq: f64 = svd.singular_values().iter().map(|&s| s * s).sum();
+            let rel_err = (s_sq - frob_sq).abs() / frob_sq.max(1.0);
+            if !rel_err.is_finite() || rel_err > 1e-10 {
+                return Err(format!(
+                    "svd_thin_factor accuracy failed: rel_err={rel_err:.3e}"
+                ));
+            }
+            Ok(Some(rel_err))
+        },
+    )
+}
+
+fn bench_hdfe_two_way_demean(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, g1_count, g2_count) = if cfg.quick {
+        (4_000, 200, 40)
+    } else {
+        (25_000, 1_000, 100)
+    };
+    let mut rng = SoRng::seed(505);
+    let mut g1 = Vec::with_capacity(n);
+    let mut g2 = Vec::with_capacity(n);
+    let mut y = Vec::with_capacity(n);
+    let mut x1 = Vec::with_capacity(n);
+    let mut x2 = Vec::with_capacity(n);
+    for i in 0..n {
+        let u = i % g1_count;
+        let t = (i / g1_count + (i * 7)) % g2_count;
+        g1.push(u);
+        g2.push(t);
+        let fe1 = ((u % 17) as f64) * 0.25;
+        let fe2 = ((t % 11) as f64) * -0.15;
+        let v1 = rng.standard_normal() + 0.3 * fe1;
+        let v2 = rng.standard_normal() + 0.2 * fe2;
+        x1.push(v1);
+        x2.push(v2);
+        y.push(fe1 + fe2 + 1.5 * v1 - 0.8 * v2 + 0.5 * rng.standard_normal());
+    }
+    let spec = HdfeSpec::new(&[&g1, &g2])
+        .map_err(|e| e.to_string())?
+        .with_tol(1e-10)
+        .map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "hdfe_two_way_demean",
+        warmup,
+        iters,
+        || {
+            let prep = spec.prepare().map_err(|e| e.to_string())?;
+            let (demeaned, _iters, max_res) = prep
+                .demean_slices(black_box(&[&y, &x1, &x2]))
+                .map_err(|e| e.to_string())?;
+            if demeaned.len() != 3 || !max_res.is_finite() || max_res > 1e-8 {
+                return Err(format!(
+                    "hdfe_two_way_demean accuracy failed: max_res={max_res:.3e}"
+                ));
+            }
+            Ok(Some(max_res))
+        },
+    )
+}
+
+fn bench_sparse_spd_cg_and_banded(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n_band = if cfg.quick { 4_096 } else { 16_384 };
+    let n_cg = if cfg.quick { 512 } else { 2_048 };
+    let mut rng = SoRng::seed(606);
+
+    // Pentadiagonal SPD matrix: diag = 6, sub1 = -1.5, sub2 = 0.25.
+    let lower_bands = vec![
+        vec![6.0_f64; n_band],
+        vec![-1.5_f64; n_band.saturating_sub(1)],
+        vec![0.25_f64; n_band.saturating_sub(2)],
+    ];
+    let x_band_true: Vec<f64> = (0..n_band).map(|_| rng.standard_normal()).collect();
+    let mut b_band = vec![0.0_f64; n_band];
+    for (i, bi) in b_band.iter_mut().enumerate() {
+        let mut s = 6.0 * x_band_true[i];
+        if i >= 1 {
+            s += -1.5 * x_band_true[i - 1];
+        }
+        if i + 1 < n_band {
+            s += -1.5 * x_band_true[i + 1];
+        }
+        if i >= 2 {
+            s += 0.25 * x_band_true[i - 2];
+        }
+        if i + 2 < n_band {
+            s += 0.25 * x_band_true[i + 2];
+        }
+        *bi = s;
+    }
+
+    // Sparse SPD tridiagonal matrix for CG.
+    let mut triplets = Vec::with_capacity(n_cg * 4);
+    for i in 0..n_cg {
+        triplets.push((i, i, 5.0_f64));
+        if i + 1 < n_cg {
+            triplets.push((i, i + 1, -1.0_f64));
+            triplets.push((i + 1, i, -1.0_f64));
+        }
+    }
+    let sp = SparseCsc::from_triplets(n_cg, n_cg, &triplets).map_err(|e| e.to_string())?;
+    let x_cg_true: Vec<f64> = (0..n_cg).map(|_| rng.standard_normal()).collect();
+    let b_cg = sp.spmv(&x_cg_true).map_err(|e| e.to_string())?;
+
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 13) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "sparse_spd_cg_and_banded",
+        warmup,
+        iters,
+        || {
+            let x_band = solve_banded_spd(black_box(&lower_bands), black_box(&b_band))
+                .map_err(|e| e.to_string())?;
+            let x_cg = sp
+                .solve_spd_cg(black_box(&b_cg), 1e-11, 500)
+                .map_err(|e| e.to_string())?;
+            let err_band = x_band
+                .iter()
+                .zip(x_band_true.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            let err_cg = x_cg
+                .iter()
+                .zip(x_cg_true.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            let max_err = err_band.max(err_cg);
+            if !max_err.is_finite() || max_err > 1e-7 {
+                return Err(format!(
+                    "sparse_spd_cg_and_banded accuracy failed: max_abs_err={max_err:.3e}"
+                ));
+            }
+            Ok(Some(max_err))
+        },
+    )
+}
+
+pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
+    type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
+    let cases: [(&str, CaseFn); 10] = [
+        ("gram_xtx_dense", bench_gram_xtx_dense),
+        ("gram_xtx_col_major", bench_gram_xtx_col_major),
+        ("gram_xtx_row_major", bench_gram_xtx_row_major),
+        ("col_piv_qr_ls", bench_col_piv_qr_ls),
+        ("col_piv_qr_ls_col_major", bench_col_piv_qr_ls_col_major),
+        ("col_piv_qr_ls_row_major", bench_col_piv_qr_ls_row_major),
+        ("cholesky_factor_solve", bench_cholesky_factor_solve),
+        ("svd_thin_factor", bench_svd_thin_factor),
+        ("hdfe_two_way_demean", bench_hdfe_two_way_demean),
+        ("sparse_spd_cg_and_banded", bench_sparse_spd_cg_and_banded),
+    ];
+
+    let mut out = Vec::with_capacity(cases.len());
+    for (name, func) in cases {
+        if !matches_filter(cfg, CRATE_NAME, BENCH_NAME, name) {
+            continue;
+        }
+        if let Some(res) = func(cfg)? {
+            out.push(res);
+        }
+    }
+    Ok(out)
+}

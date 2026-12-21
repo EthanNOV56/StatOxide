@@ -30,7 +30,3 @@ workspace = true
 
 [lib]
 bench = false
-
-[[bench]]
-name = "stats_kernels"
-harness = false

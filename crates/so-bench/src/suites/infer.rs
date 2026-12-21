@@ -1,0 +1,665 @@
+//! Layer-1 benchmark suite for `so-infer` (including explicit `RowMajor` + `ColMajor` layouts).
+
+use std::hint::black_box;
+
+use so_core::{HacKernel, SoRng};
+use so_infer::{
+    BootstrapCiMethod, BootstrapEstimate, BootstrapJointEstimate, Estimate, HacSpec,
+    InferenceRequest, InferenceStatus, InferenceVcov, PosteriorEstimate, ResamplingPlan,
+    ResamplingScheme, Sample, ess_bulk_chains, ess_tail_chains, hdi_samples, mcse_mean_chains,
+    r_hat_chains,
+};
+use so_linalg::{mat_ref_col_major, mat_ref_row_major, mat_to_row_major, max_asymmetry};
+
+use crate::harness::{BenchCaseResult, RunConfig, matches_filter, run_case};
+
+const CRATE_NAME: &str = "so-infer";
+const BENCH_NAME: &str = "infer_kernels";
+
+fn bench_estimate_compose_hc0_cr0(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, n_clusters) = if cfg.quick {
+        (4_000, 100)
+    } else {
+        (25_000, 500)
+    };
+    let mut rng = SoRng::seed(101);
+    let ids: Vec<i64> = (0..n).map(|i| (i as i64) + 1).collect();
+    let clusters: Vec<i64> = (0..n).map(|i| (i % n_clusters) as i64).collect();
+    let scale = 1.0 / (n as f64);
+    let ca: Vec<f64> = (0..n).map(|_| rng.standard_normal() * scale).collect();
+    let cb: Vec<f64> = (0..n)
+        .map(|i| 0.6 * ca[i] + 0.8 * rng.standard_normal() * scale)
+        .collect();
+    let cm: Vec<f64> = (0..n)
+        .map(|_| 0.4 * rng.standard_normal() * scale)
+        .collect();
+
+    let a_val = 2.0_f64;
+    let b_val = 4.5_f64;
+    let m_val = 3.0_f64;
+    let lift_val = (b_val - a_val) / m_val;
+
+    // Exact delta-method HC0 variance for lift = (b - a) / m.
+    let mut exact_hc0 = 0.0_f64;
+    let mut cluster_sums = vec![0.0_f64; n_clusters];
+    for (i, ((&cai, &cbi), &cmi)) in ca.iter().zip(cb.iter()).zip(cm.iter()).enumerate() {
+        let d_i = (cbi - cai) / m_val - (lift_val / m_val) * cmi;
+        exact_hc0 += d_i * d_i;
+        cluster_sums[i % n_clusters] += d_i;
+    }
+    let exact_cr0: f64 = cluster_sums.iter().map(|&s| s * s).sum();
+
+    let sample = Sample::new(&ids, Some(&clusters)).map_err(|e| e.to_string())?;
+    let rows = sample.rows();
+    let a = Estimate::from_contributions(&rows, a_val, &ca, "a").map_err(|e| e.to_string())?;
+    let b = Estimate::from_contributions(&rows, b_val, &cb, "b").map_err(|e| e.to_string())?;
+    let m = Estimate::from_contributions(&rows, m_val, &cm, "m").map_err(|e| e.to_string())?;
+
+    let hc0_req = InferenceRequest::new(InferenceVcov::Hc0);
+    let cr0_req = InferenceRequest::new(InferenceVcov::Cr0);
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 15) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "estimate_compose_hc0_cr0",
+        warmup,
+        iters,
+        || {
+            let diff = b.try_sub(&a).map_err(|e| e.to_string())?;
+            let lift = diff.try_div(&m).map_err(|e| e.to_string())?;
+            let inf_hc0 = lift.infer(&hc0_req).map_err(|e| e.to_string())?;
+            let inf_cr0 = lift.infer(&cr0_req).map_err(|e| e.to_string())?;
+            if inf_hc0.status != InferenceStatus::Ok || inf_cr0.status != InferenceStatus::Ok {
+                return Err("unexpected non-Ok inference status".to_owned());
+            }
+            let se_hc0 = inf_hc0
+                .std_error
+                .ok_or_else(|| "missing HC0 std_error".to_owned())?;
+            let se_cr0 = inf_cr0
+                .std_error
+                .ok_or_else(|| "missing CR0 std_error".to_owned())?;
+            let err_hc0 = (se_hc0 * se_hc0 - exact_hc0).abs();
+            let err_cr0 = (se_cr0 * se_cr0 - exact_cr0).abs();
+            let max_err = err_hc0.max(err_cr0);
+            if !max_err.is_finite() || max_err > 1e-12 {
+                return Err(format!(
+                    "estimate_compose_hc0_cr0 accuracy failed: max_abs_err={max_err:.3e}"
+                ));
+            }
+            Ok(Some(max_err))
+        },
+    )
+}
+
+fn bench_estimate_hac_newey_west(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let t_len = if cfg.quick { 2_000 } else { 10_000 };
+    let lags = 8_usize;
+    let mut rng = SoRng::seed(202);
+    let ids: Vec<i64> = (0..t_len).map(|i| (i as i64) + 1).collect();
+    let ts: Vec<i64> = (0..t_len).map(|i| i as i64).collect();
+    let scale = 1.0 / (t_len as f64);
+    let mut contrib = Vec::with_capacity(t_len);
+    let mut prev = 0.0_f64;
+    for _ in 0..t_len {
+        prev = 0.65 * prev + rng.standard_normal();
+        contrib.push(prev * scale);
+    }
+
+    // Exact Bartlett Newey-West variance for fixed lags.
+    let mut exact_var: f64 = contrib.iter().map(|&c| c * c).sum();
+    for lag in 1..=lags {
+        let w = 1.0 - (lag as f64) / ((lags + 1) as f64);
+        let cov: f64 = contrib
+            .iter()
+            .skip(lag)
+            .zip(contrib.iter())
+            .map(|(&ct, &cl)| ct * cl)
+            .sum();
+        exact_var += 2.0 * w * cov;
+    }
+
+    let sample = Sample::new(&ids, None)
+        .map_err(|e| e.to_string())?
+        .with_time_axis(&ts)
+        .map_err(|e| e.to_string())?;
+    let rows = sample.rows();
+    let est = Estimate::from_contributions(&rows, 1.25, &contrib, "mean:ar1")
+        .map_err(|e| e.to_string())?;
+    let req_fixed = InferenceRequest::new(InferenceVcov::Hac(HacSpec::newey_west(lags)));
+    let req_auto = InferenceRequest::new(InferenceVcov::Hac(HacSpec::andrews(HacKernel::Bartlett)));
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 15) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "estimate_hac_newey_west",
+        warmup,
+        iters,
+        || {
+            let inf_fixed = est
+                .infer(black_box(&req_fixed))
+                .map_err(|e| e.to_string())?;
+            let inf_auto = est.infer(black_box(&req_auto)).map_err(|e| e.to_string())?;
+            let se_fixed = inf_fixed
+                .std_error
+                .ok_or_else(|| "missing HAC fixed std_error".to_owned())?;
+            let se_auto = inf_auto
+                .std_error
+                .ok_or_else(|| "missing HAC auto std_error".to_owned())?;
+            let err = (se_fixed * se_fixed - exact_var).abs();
+            if !se_auto.is_finite() || se_auto <= 0.0 || !err.is_finite() || err > 1e-12 {
+                return Err(format!(
+                    "estimate_hac_newey_west accuracy failed: err={err:.3e}"
+                ));
+            }
+            Ok(Some(err))
+        },
+    )
+}
+
+fn bench_estimate_driscoll_kraay(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n_units, t_periods) = if cfg.quick { (20, 100) } else { (50, 200) };
+    let n = n_units * t_periods;
+    let lags = 4_usize;
+    let mut rng = SoRng::seed(303);
+    let ids: Vec<i64> = (0..n).map(|i| (i as i64) + 1).collect();
+    let mut ts = Vec::with_capacity(n);
+    let mut contrib = Vec::with_capacity(n);
+    let mut period_sums = vec![0.0_f64; t_periods];
+    let scale = 1.0 / (n as f64);
+
+    let mut common = vec![0.0_f64; t_periods];
+    let mut prev = 0.0_f64;
+    for c in &mut common {
+        prev = 0.6 * prev + rng.standard_normal();
+        *c = prev;
+    }
+
+    for u in 0..n_units {
+        for (t, &ct) in common.iter().enumerate() {
+            ts.push(t as i64);
+            let val = (0.7 * ct + 0.7 * rng.standard_normal() + 0.01 * (u as f64)) * scale;
+            contrib.push(val);
+            period_sums[t] += val;
+        }
+    }
+
+    let mut exact_var: f64 = period_sums.iter().map(|&s| s * s).sum();
+    for lag in 1..=lags {
+        let w = 1.0 - (lag as f64) / ((lags + 1) as f64);
+        let cov: f64 = period_sums
+            .iter()
+            .skip(lag)
+            .zip(period_sums.iter())
+            .map(|(&a, &b)| a * b)
+            .sum();
+        exact_var += 2.0 * w * cov;
+    }
+
+    let sample = Sample::new(&ids, None)
+        .map_err(|e| e.to_string())?
+        .with_time_axis(&ts)
+        .map_err(|e| e.to_string())?;
+    let rows = sample.rows();
+    let est = Estimate::from_contributions(&rows, 0.75, &contrib, "panel:dk")
+        .map_err(|e| e.to_string())?;
+    let req = InferenceRequest::new(InferenceVcov::DriscollKraay(HacSpec::newey_west(lags)));
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 15) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "estimate_driscoll_kraay",
+        warmup,
+        iters,
+        || {
+            let inf = est.infer(black_box(&req)).map_err(|e| e.to_string())?;
+            let se = inf
+                .std_error
+                .ok_or_else(|| "missing Driscoll-Kraay std_error".to_owned())?;
+            let err = (se * se - exact_var).abs();
+            if !err.is_finite() || err > 1e-12 {
+                return Err(format!(
+                    "estimate_driscoll_kraay accuracy failed: err={err:.3e}"
+                ));
+            }
+            Ok(Some(err))
+        },
+    )
+}
+
+fn bench_resampling_cluster_bca(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, n_clusters, n_reps) = if cfg.quick {
+        (2_000, 50, 199)
+    } else {
+        (8_000, 100, 799)
+    };
+    let mut rng = SoRng::seed(404);
+    let ids: Vec<i64> = (0..n).map(|i| (i as i64) + 1).collect();
+    let clusters: Vec<i64> = (0..n).map(|i| (i % n_clusters) as i64).collect();
+    let cluster_eff: Vec<f64> = (0..n_clusters)
+        .map(|_| 0.4 * rng.standard_normal())
+        .collect();
+    let y: Vec<f64> = (0..n)
+        .map(|i| 2.0 + cluster_eff[i % n_clusters] + rng.standard_normal())
+        .collect();
+
+    let total_sum: f64 = y.iter().sum();
+    let point_mean = total_sum / (n as f64);
+
+    let sample = Sample::new(&ids, Some(&clusters)).map_err(|e| e.to_string())?;
+    let rows = sample.rows();
+    let plan = ResamplingPlan::one_way_cluster(&rows, n_reps, 777).map_err(|e| e.to_string())?;
+
+    // Exact cluster delete-1 jackknife means for BCa acceleration.
+    let mut jackknife_loo = Vec::with_capacity(n_clusters);
+    for c in 0..n_clusters {
+        let members = plan
+            .cluster_members(c)
+            .ok_or_else(|| format!("missing cluster members for cluster {c}"))?;
+        let c_sum: f64 = members.iter().map(|&idx| y[idx]).sum();
+        let rem_n = n - members.len();
+        jackknife_loo.push((total_sum - c_sum) / (rem_n as f64));
+    }
+
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 9) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "resampling_cluster_bca",
+        warmup,
+        iters,
+        || {
+            let mut counts = vec![0_u32; n];
+            let mut boot_vals = Vec::with_capacity(n_reps);
+            for b in 0..n_reps {
+                let total_m = plan
+                    .draw_replicate_multiplicities(b, &mut counts)
+                    .map_err(|e| e.to_string())?;
+                let weighted_sum: f64 = counts
+                    .iter()
+                    .zip(y.iter())
+                    .map(|(&w, &yi)| (w as f64) * yi)
+                    .sum();
+                boot_vals.push(weighted_sum / (total_m as f64));
+            }
+            let boot = BootstrapEstimate::from_replicates(
+                plan.clone(),
+                point_mean,
+                boot_vals,
+                Some(jackknife_loo.clone()),
+            )
+            .map_err(|e| e.to_string())?;
+            let ci = boot
+                .ci(BootstrapCiMethod::Bca, 0.05)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "missing BCa confidence interval".to_owned())?;
+            let se = boot.std_error();
+            let err = (boot.replicate_mean() - point_mean).abs();
+            if !se.is_finite() || se <= 0.0 || !(ci.lower < point_mean && point_mean < ci.upper) {
+                return Err(format!(
+                    "resampling_cluster_bca sanity failed: se={se}, ci=[{}, {}], est={point_mean}",
+                    ci.lower, ci.upper
+                ));
+            }
+            Ok(Some(err))
+        },
+    )
+}
+
+fn bench_posterior_rhat_ess(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n_chains = 4_usize;
+    let n_draws = if cfg.quick { 500 } else { 2_000 };
+    let mut rng = SoRng::seed(505);
+    let mut chains = Vec::with_capacity(n_chains);
+    let mut flat = Vec::with_capacity(n_chains * n_draws);
+    for _ in 0..n_chains {
+        let mut chain = Vec::with_capacity(n_draws);
+        let mut cur = rng.standard_normal();
+        for _ in 0..n_draws {
+            cur = 0.5 * cur + 0.866_025_403_784_438_6 * rng.standard_normal();
+            chain.push(cur);
+            flat.push(cur);
+        }
+        chains.push(chain);
+    }
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 15) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "posterior_rhat_ess",
+        warmup,
+        iters,
+        || {
+            let rhat = r_hat_chains(black_box(&chains)).map_err(|e| e.to_string())?;
+            let ess_b = ess_bulk_chains(black_box(&chains)).map_err(|e| e.to_string())?;
+            let ess_t = ess_tail_chains(black_box(&chains)).map_err(|e| e.to_string())?;
+            let mcse = mcse_mean_chains(black_box(&chains)).map_err(|e| e.to_string())?;
+            let (hdi_lo, hdi_hi) =
+                hdi_samples(black_box(&flat), 0.94).map_err(|e| e.to_string())?;
+            let err = (rhat - 1.0).abs();
+            if !rhat.is_finite()
+                || !ess_b.is_finite()
+                || !ess_t.is_finite()
+                || !mcse.is_finite()
+                || !hdi_lo.is_finite()
+                || !hdi_hi.is_finite()
+                || hdi_lo >= hdi_hi
+                || err > 0.15
+            {
+                return Err(format!(
+                    "posterior_rhat_ess sanity failed: rhat={rhat}, ess_b={ess_b}, ess_t={ess_t}"
+                ));
+            }
+            Ok(Some(err))
+        },
+    )
+}
+
+struct JointBootstrapFixture {
+    plan: ResamplingPlan,
+    estimates: Vec<f64>,
+    reps_rm: Vec<f64>,
+    reps_cm: Vec<f64>,
+}
+
+fn make_joint_bootstrap_fixture(n_reps: usize, p: usize) -> Result<JointBootstrapFixture, String> {
+    let ids: Vec<i64> = (0..64_i64).map(|i| i + 1).collect();
+    let sample = Sample::new(&ids, None).map_err(|e| e.to_string())?;
+    let rows = sample.rows();
+    let plan = ResamplingPlan::new(&rows, ResamplingScheme::IidUnits, n_reps, 707)
+        .map_err(|e| e.to_string())?;
+
+    let mut rng = SoRng::seed(707);
+    let estimates: Vec<f64> = (0..p).map(|j| 0.5 + 0.1 * (j as f64)).collect();
+    let mut reps_rm = vec![0.0_f64; n_reps * p];
+    for b in 0..n_reps {
+        let common = 0.25 * rng.standard_normal();
+        let row_base = b * p;
+        for (j, &est_j) in estimates.iter().enumerate() {
+            reps_rm[row_base + j] = est_j + common + 0.15 * rng.standard_normal();
+        }
+    }
+    let mut reps_cm = vec![0.0_f64; n_reps * p];
+    for j in 0..p {
+        let col_base = j * n_reps;
+        for b in 0..n_reps {
+            reps_cm[col_base + b] = reps_rm[b * p + j];
+        }
+    }
+    Ok(JointBootstrapFixture {
+        plan,
+        estimates,
+        reps_rm,
+        reps_cm,
+    })
+}
+
+fn bench_joint_bootstrap_vcov_row_major(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let (n_reps, p) = if cfg.quick { (400, 12) } else { (1_500, 24) };
+    let JointBootstrapFixture {
+        plan,
+        estimates,
+        reps_rm,
+        reps_cm: _,
+    } = make_joint_bootstrap_fixture(n_reps, p)?;
+    let reps_row = mat_ref_row_major(&reps_rm, n_reps, p).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 13) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "joint_bootstrap_vcov_row_major",
+        warmup,
+        iters,
+        || {
+            let flat = mat_to_row_major(black_box(reps_row));
+            let joint = BootstrapJointEstimate::from_replicates(
+                plan.clone(),
+                estimates.clone(),
+                flat,
+                None,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            let vcov = joint.vcov();
+            let ses = joint.std_errors();
+            let asym = max_asymmetry(vcov.as_ref()).map_err(|e| e.to_string())?;
+            let diag_err = ses
+                .iter()
+                .enumerate()
+                .map(|(j, &se)| (vcov[(j, j)].sqrt() - se).abs())
+                .fold(0.0_f64, f64::max);
+            let max_err = asym.max(diag_err);
+            if !max_err.is_finite() || max_err > 1e-12 {
+                return Err(format!(
+                    "joint_bootstrap_vcov_row_major failed: asym={asym:.3e}, diag_err={diag_err:.3e}"
+                ));
+            }
+            Ok(Some(max_err))
+        },
+    )
+}
+
+fn bench_joint_bootstrap_vcov_col_major(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let (n_reps, p) = if cfg.quick { (400, 12) } else { (1_500, 24) };
+    let JointBootstrapFixture {
+        plan,
+        estimates,
+        reps_rm,
+        reps_cm,
+    } = make_joint_bootstrap_fixture(n_reps, p)?;
+    let reps_col = mat_ref_col_major(&reps_cm, n_reps, p).map_err(|e| e.to_string())?;
+    let ref_joint = BootstrapJointEstimate::from_replicates(
+        plan.clone(),
+        estimates.clone(),
+        reps_rm,
+        None,
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    let vcov_ref = ref_joint.vcov();
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 13) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "joint_bootstrap_vcov_col_major",
+        warmup,
+        iters,
+        || {
+            let flat = mat_to_row_major(black_box(reps_col));
+            let joint = BootstrapJointEstimate::from_replicates(
+                plan.clone(),
+                estimates.clone(),
+                flat,
+                None,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            let vcov = joint.vcov();
+            let mut max_diff = 0.0_f64;
+            for j in 0..p {
+                for i in 0..p {
+                    max_diff = max_diff.max((vcov[(i, j)] - vcov_ref[(i, j)]).abs());
+                }
+            }
+            if !max_diff.is_finite() || max_diff > 1e-12 {
+                return Err(format!(
+                    "joint_bootstrap_vcov_col_major layout drift: max_diff={max_diff:.3e}"
+                ));
+            }
+            Ok(Some(max_diff))
+        },
+    )
+}
+
+fn make_posterior_matrix_fixture(n_chains: usize, n_draws: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut rng = SoRng::seed(808);
+    let mut draws_rm = vec![0.0_f64; n_chains * n_draws];
+    for c in 0..n_chains {
+        let mut cur = rng.standard_normal();
+        let row_base = c * n_draws;
+        for d in 0..n_draws {
+            cur = 0.5 * cur + 0.866_025_403_784_438_6 * rng.standard_normal();
+            draws_rm[row_base + d] = cur;
+        }
+    }
+    let mut draws_cm = vec![0.0_f64; n_chains * n_draws];
+    for d in 0..n_draws {
+        let col_base = d * n_chains;
+        for c in 0..n_chains {
+            draws_cm[col_base + c] = draws_rm[c * n_draws + d];
+        }
+    }
+    (draws_rm, draws_cm)
+}
+
+fn bench_posterior_matrix_diag_row_major(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let n_chains = 4_usize;
+    let n_draws = if cfg.quick { 500 } else { 2_000 };
+    let (draws_rm, _draws_cm) = make_posterior_matrix_fixture(n_chains, n_draws);
+    let draws_row = mat_ref_row_major(&draws_rm, n_chains, n_draws).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 15) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "posterior_matrix_diag_row_major",
+        warmup,
+        iters,
+        || {
+            let view = black_box(draws_row);
+            let slice = view
+                .try_as_row_major_slice()
+                .ok_or_else(|| "expected contiguous row-major posterior slice".to_owned())?;
+            let rhat = PosteriorEstimate::r_hat_matrix(slice, n_chains, n_draws)
+                .map_err(|e| e.to_string())?;
+            let ess_b = PosteriorEstimate::ess_bulk_matrix(slice, n_chains, n_draws)
+                .map_err(|e| e.to_string())?;
+            let ess_t = PosteriorEstimate::ess_tail_matrix(slice, n_chains, n_draws)
+                .map_err(|e| e.to_string())?;
+            let mcse = PosteriorEstimate::mcse_mean_matrix(slice, n_chains, n_draws)
+                .map_err(|e| e.to_string())?;
+            let err = (rhat - 1.0).abs();
+            if !rhat.is_finite()
+                || !ess_b.is_finite()
+                || ess_b <= 0.0
+                || !ess_t.is_finite()
+                || ess_t <= 0.0
+                || !mcse.is_finite()
+                || mcse <= 0.0
+                || err > 0.15
+            {
+                return Err(format!(
+                    "posterior_matrix_diag_row_major sanity failed: rhat={rhat}, ess_b={ess_b}, ess_t={ess_t}"
+                ));
+            }
+            Ok(Some(err))
+        },
+    )
+}
+
+fn bench_posterior_matrix_diag_col_major(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let n_chains = 4_usize;
+    let n_draws = if cfg.quick { 500 } else { 2_000 };
+    let (draws_rm, draws_cm) = make_posterior_matrix_fixture(n_chains, n_draws);
+    let draws_col = mat_ref_col_major(&draws_cm, n_chains, n_draws).map_err(|e| e.to_string())?;
+    let rhat_ref =
+        PosteriorEstimate::r_hat_matrix(&draws_rm, n_chains, n_draws).map_err(|e| e.to_string())?;
+    let ess_b_ref = PosteriorEstimate::ess_bulk_matrix(&draws_rm, n_chains, n_draws)
+        .map_err(|e| e.to_string())?;
+    let ess_t_ref = PosteriorEstimate::ess_tail_matrix(&draws_rm, n_chains, n_draws)
+        .map_err(|e| e.to_string())?;
+    let mcse_ref = PosteriorEstimate::mcse_mean_matrix(&draws_rm, n_chains, n_draws)
+        .map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 15) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "posterior_matrix_diag_col_major",
+        warmup,
+        iters,
+        || {
+            let flat = mat_to_row_major(black_box(draws_col));
+            let rhat = PosteriorEstimate::r_hat_matrix(&flat, n_chains, n_draws)
+                .map_err(|e| e.to_string())?;
+            let ess_b = PosteriorEstimate::ess_bulk_matrix(&flat, n_chains, n_draws)
+                .map_err(|e| e.to_string())?;
+            let ess_t = PosteriorEstimate::ess_tail_matrix(&flat, n_chains, n_draws)
+                .map_err(|e| e.to_string())?;
+            let mcse = PosteriorEstimate::mcse_mean_matrix(&flat, n_chains, n_draws)
+                .map_err(|e| e.to_string())?;
+            let max_err = (rhat - rhat_ref)
+                .abs()
+                .max((ess_b - ess_b_ref).abs())
+                .max((ess_t - ess_t_ref).abs())
+                .max((mcse - mcse_ref).abs());
+            if !max_err.is_finite() || max_err > 1e-12 {
+                return Err(format!(
+                    "posterior_matrix_diag_col_major layout drift: max_err={max_err:.3e}"
+                ));
+            }
+            Ok(Some(max_err))
+        },
+    )
+}
+
+pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
+    type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
+    let cases: [(&str, CaseFn); 9] = [
+        ("estimate_compose_hc0_cr0", bench_estimate_compose_hc0_cr0),
+        ("estimate_hac_newey_west", bench_estimate_hac_newey_west),
+        ("estimate_driscoll_kraay", bench_estimate_driscoll_kraay),
+        ("resampling_cluster_bca", bench_resampling_cluster_bca),
+        ("posterior_rhat_ess", bench_posterior_rhat_ess),
+        (
+            "joint_bootstrap_vcov_row_major",
+            bench_joint_bootstrap_vcov_row_major,
+        ),
+        (
+            "joint_bootstrap_vcov_col_major",
+            bench_joint_bootstrap_vcov_col_major,
+        ),
+        (
+            "posterior_matrix_diag_row_major",
+            bench_posterior_matrix_diag_row_major,
+        ),
+        (
+            "posterior_matrix_diag_col_major",
+            bench_posterior_matrix_diag_col_major,
+        ),
+    ];
+
+    let mut out = Vec::with_capacity(cases.len());
+    for (name, func) in cases {
+        if !matches_filter(cfg, CRATE_NAME, BENCH_NAME, name) {
+            continue;
+        }
+        if let Some(res) = func(cfg)? {
+            out.push(res);
+        }
+    }
+    Ok(out)
+}

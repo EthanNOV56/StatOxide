@@ -27,7 +27,3 @@ workspace = true
 
 [lib]
 bench = false
-
-[[bench]]
-name = "dist_kernels"
-harness = false

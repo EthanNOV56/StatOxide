@@ -1,0 +1,33 @@
+[package]
+name = "so-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Unified pure-Rust Layer-1 benchmark runner for all 17 StatOxide kernel and domain crates."
+
+[dependencies]
+rayon.workspace = true
+so-autodiff.workspace = true
+so-bayes.workspace = true
+so-causal.workspace = true
+so-core.workspace = true
+so-dist.workspace = true
+so-formula.workspace = true
+so-infer.workspace = true
+so-learners.workspace = true
+so-linalg.workspace = true
+so-multivar.workspace = true
+so-optim.workspace = true
+so-panel.workspace = true
+so-reg.workspace = true
+so-special.workspace = true
+so-stats.workspace = true
+so-survival.workspace = true
+so-tsa.workspace = true
+
+[lints]
+workspace = true

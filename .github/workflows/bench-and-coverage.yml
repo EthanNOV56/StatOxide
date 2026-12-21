@@ -94,10 +94,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Set up Python 3.11
+      - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
@@ -113,6 +113,8 @@ jobs:
         run: uv run --no-sync maturin develop --release
 
       - name: Run quick Rust + Python smoke benchmarks
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/py-statoxide/.venv
         run: |
           python3 tools/run_benchmarks.py --layer all --quick --threads 4 \
             --out target/benches/latest.json \

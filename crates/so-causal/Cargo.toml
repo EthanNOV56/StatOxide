@@ -31,7 +31,3 @@ workspace = true
 
 [lib]
 bench = false
-
-[[bench]]
-name = "causal_hot"
-harness = false

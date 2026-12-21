@@ -27,7 +27,3 @@ workspace = true
 
 [lib]
 bench = false
-
-[[bench]]
-name = "survival_hot"
-harness = false

@@ -47,27 +47,8 @@ dev = [
     "pytest>=8.0",
     "ruff>=0.6",
 ]
-oracles = [
-    "numpy",
-    "scipy",
-    "statsmodels",
-    "linearmodels",
-    "arch",
-    "lifelines",
-    "pandas",
-    "polars",
-    "pyarrow",
-    "scikit-learn",
-]
-causal-oracles = [
-    "doubleml",
-    "econml",
-    "dowhy",
-]
-bayes-oracles = [
-    "pymc",
-    "arviz",
-]
+# Heavy scientific-Python oracle & mature-rival dependencies live in the isolated
+# Python 3.12 uv environment at `benches/pyproject.toml` (`just sync-oracles`).
 
 [project.urls]
 Homepage = "https://github.com/EthanNOV56/StatOxide"
@@ -79,7 +60,7 @@ Issues = "https://github.com/EthanNOV56/StatOxide/issues"
 [tool.pytest.ini_options]
 pythonpath = ["."]
 markers = [
-    "oracle: scientific-Python oracle parity tests (requires --extra oracles)",
+    "oracle: scientific-Python oracle parity tests (run via benches/ uv env: just sync-oracles && just oracle)",
     "slow: slow stress or benchmark tests",
 ]
 
@@ -101,7 +82,6 @@ module-name = "statoxide._core"
 features = ["extension-module"]
 exclude = [
     "tests/**",
-    "benches/**",
     "uv.lock",
     ".venv/**",
     ".pytest_cache/**",

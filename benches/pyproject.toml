@@ -1,0 +1,44 @@
+[project]
+name = "statoxide-benches"
+version = "0.7.0"
+description = "Isolated Python 3.12 benchmark, oracle, and mature-rival environment for StatOxide."
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "statoxide",
+    "pytest>=8.0",
+    "numpy",
+    "scipy",
+    "statsmodels",
+    "linearmodels",
+    "arch",
+    "lifelines",
+    "pandas",
+    "polars",
+    "pyarrow",
+    "scikit-learn",
+    "lightgbm",
+    "doubleml",
+    "econml",
+    "dowhy",
+    "pymc",
+    "arviz",
+    "pyhdfe",
+    "clarabel",
+    "mpmath",
+    "patsy",
+    # Hardcore mature rivals (verified clean binary resolution on Linux x86-64 Python 3.12)
+    "pyfixest",
+    "xgboost",
+    "statsforecast",
+    "nutpie",
+    "scikit-survival",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.config-settings-package]
+statoxide = { build-args = "--profile=release" }
+
+[tool.uv.sources]
+statoxide = { path = "../py-statoxide", editable = true }

@@ -33,7 +33,3 @@ workspace = true
 
 [lib]
 bench = false
-
-[[bench]]
-name = "learners_hot"
-harness = false

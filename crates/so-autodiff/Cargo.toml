@@ -22,7 +22,3 @@ workspace = true
 
 [lib]
 bench = false
-
-[[bench]]
-name = "autodiff_graph"
-harness = false

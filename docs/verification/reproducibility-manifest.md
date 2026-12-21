@@ -161,14 +161,14 @@ local product loops in six domain crates. The second build uses
 `so-linalg` for these products and includes the model-specific changes
 in [ADR-004](../developer/decisions/ADR-004-linearspan.md).
 
-Use the [dense product benchmark](../../py-statoxide/benches/bench_dense_products.py)
+Use the [dense product benchmark](../../benches/bench_dense_products.py)
 from the second tree with each release extension built by `just build`.
 Select the matching package with `PYTHONPATH`. From the repository root
 save the reference once on the baseline, then time each build against it.
 
 ```bash
 export RAYON_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1
-bench=py-statoxide/benches/bench_dense_products.py
+bench=benches/bench_dense_products.py
 ref="$(mktemp -d)/dense.npz"
 taskset -c 0-3 python "$bench" --extended --save-reference "$ref"
 taskset -c 0-3 /usr/bin/time -f '%M' python "$bench" --extended --compare-reference "$ref"
@@ -234,7 +234,7 @@ The figures below describe earlier workloads and releases.
 
 ### 3.2 End-to-End Python `--release` Benchmarks (4-Thread Budget)
 
-Reproducible after `just build` (`maturin develop --release`) via `uv --directory py-statoxide run --no-sync python benches/bench_wave*.py` under `RAYON_NUM_THREADS=4`, `OMP_NUM_THREADS=4`, `OPENBLAS_NUM_THREADS=4`:
+Reproducible after `just build` (`maturin develop --release`) and `just sync-oracles` via `uv run --project benches --no-sync python benches/bench_wave*.py` under `RAYON_NUM_THREADS=4`, `OMP_NUM_THREADS=4`, `OPENBLAS_NUM_THREADS=4`:
 
 | Domain | Benchmark Workload | Live Reference Oracle | Measured Speedup | Script |
 | :--- | :--- | :--- | ---: | :--- |

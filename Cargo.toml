@@ -21,6 +21,7 @@ members = [
     "crates/statoxide",
     "crates/so-py",
     "crates/so-r2",
+    "crates/so-bench",
 ]
 
 [workspace.package]

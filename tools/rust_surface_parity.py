@@ -3,16 +3,17 @@
 Stdlib-only Python 3.11+ module consumed by `tools/coverage_report.py`.
 Scans all non-surface Rust crates declared in `tools/policy.toml` alongside
 `crates/statoxide/src/lib.rs`, `crates/so-py/src/*.rs`, `py-statoxide/statoxide/*.pyi`,
-`crates/*/benches/*.rs`, Rust tests, and (when present) the optional companion
+`crates/so-bench/src/suites/*.rs`, Rust tests, and (when present) the optional companion
 `r-statoxide` repository.
 
-Enforces a permanent shrinking ratchet on:
+Enforces permanent shrinking ratchets on:
   1. Complete non-surface crate re-exports in `crates/statoxide/src/lib.rs`.
   2. Zero `crates/so-py/src/*.rs` <-> `py-statoxide/statoxide/*.pyi` stub drift.
   3. Zero new untracked Rust Tier-A APIs (top-level items or tracked methods)
      missing from `so-py`, and zero stale entries in `TRACKED_PYTHON_TIER_A_GAPS`.
   4. Zero new zero-direct-test Rust-only Tier-A APIs, and zero stale entries in
      `TRACKED_ZERO_TEST_RUST_APIS`.
+  5. Zero missing Tier-A/B enum variants on exposed enums in `so-py`.
 
 All emitted paths are strictly relative and OSS-clean.
 """
@@ -53,6 +54,13 @@ RE_TRUE_ROW_MAJOR = re.compile(r"\b(?:mat_ref_row_major|from_row_major_slice|Row
 RE_COPY_ROW_MAJOR = re.compile(r"\bmat_from_row_major\b")
 RE_COL_MAJOR = re.compile(
     r"\b(?:mat_ref_col_major|from_col_major_slice|ColMajor|Mat::from_fn|Mat::zeros|Mat::try_zeros)\b"
+)
+RE_UNIFIED_RUN_CASE = re.compile(
+    r"\brun_case\s*\(\s*[^,]+,\s*"
+    r'(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_:]*)\s*,\s*'
+    r'(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_:]*)\s*,\s*'
+    r'"([^"]+)"',
+    re.DOTALL,
 )
 RE_RUN_CASE = re.compile(r'\b(?:run_case|bench_case)\s*\(\s*"([^"]+)"')
 RE_CFG_TEST = re.compile(r"#\s*\[\s*cfg\s*\([^]]*\btest\b[^]]*\)\s*\]")
@@ -1767,10 +1775,18 @@ def scan_rust_benches_and_dual_layout(repo_root: Path, inventory: dict[str, Any]
     per_crate_bench: dict[str, Any] = {}
     dual_layout_per_crate: dict[str, Any] = {}
 
+    suites_dir = repo_root / "crates" / "so-bench" / "src" / "suites"
+
     for crate, cinfo in inventory.items():
         snake_crate = crate.replace("-", "_")
-        bdir = repo_root / "crates" / crate / "benches"
-        bfiles = sorted(bdir.glob("*.rs")) if bdir.is_dir() else []
+        suite_stem = crate.removeprefix("so-")
+        suite_file = suites_dir / f"{suite_stem}.rs"
+        bfiles: list[Path] = []
+        if suite_file.is_file():
+            bfiles.append(suite_file)
+        legacy_bdir = repo_root / "crates" / crate / "benches"
+        if legacy_bdir.is_dir():
+            bfiles.extend(sorted(legacy_bdir.glob("*.rs")))
 
         bench_cases: list[str] = []
         bench_used_items: set[str] = set()
@@ -1784,7 +1800,10 @@ def scan_rust_benches_and_dual_layout(repo_root: Path, inventory: dict[str, Any]
             raw = bfile.read_text(encoding="utf-8")
             code_str = strip_rust_comments_and_strings(raw, preserve_strings=True)
             code = strip_rust_comments_and_strings(raw, preserve_strings=False)
-            bench_cases.extend(RE_RUN_CASE.findall(code_str))
+            found_cases = RE_UNIFIED_RUN_CASE.findall(code_str)
+            if not found_cases:
+                found_cases = RE_RUN_CASE.findall(code_str)
+            bench_cases.extend(found_cases)
             for match in re.finditer(rf"\buse\s+({snake_crate}::[^;]+);", code, re.DOTALL):
                 for full_path, _ in parse_use_tree(match.group(1)):
                     bench_used_items.add(full_path.split("::")[-1])
@@ -2113,6 +2132,19 @@ def evaluate_ratchet(
             + " — remove from tools/rust_surface_parity.py to shrink the ratchet"
         )
 
+    # Gate 5: Zero missing Tier-A/B enum variants on exposed enums in `so-py`.
+    enum_variant_gaps: list[dict[str, Any]] = list(python_surface["missing_enum_variants"])
+    total_missing_enum_variants = int(python_surface["total_missing_enum_variants"])
+    if enum_variant_gaps or total_missing_enum_variants > 0:
+        gap_details = "; ".join(
+            f"{eg['crate']}::{eg['enum']} missing {', '.join(eg['missing_variants'])}"
+            for eg in enum_variant_gaps
+        )
+        errors.append(
+            f"so-py missing enum variants on exposed enums "
+            f"({total_missing_enum_variants} variant(s)): {gap_details}"
+        )
+
     return {
         "ok": len(errors) == 0,
         "umbrella_missing_crates": umbrella_missing,
@@ -2128,6 +2160,11 @@ def evaluate_ratchet(
             "actual_count": len(actual_zero_test),
             "new_untracked": [f"{c}::{s}" for c, s in new_zero_test],
             "stale_tracked": [f"{c}::{s}" for c, s in stale_zero_test],
+        },
+        "enum_variant_gaps": {
+            "enum_count": len(enum_variant_gaps),
+            "missing_variant_count": total_missing_enum_variants,
+            "gaps": enum_variant_gaps,
         },
         "errors": errors,
     }
@@ -2303,7 +2340,8 @@ def render_markdown_section(parity: dict[str, Any]) -> list[str]:
             f"`{len(py_rat['new_untracked'])}` new, `{len(py_rat['stale_tracked'])}` stale), "
             f"Zero-direct-test Rust-only Tier-A ratchet "
             f"`{zt_rat['actual_count']}/{zt_rat['baseline_count']}` "
-            f"(`{len(zt_rat['new_untracked'])}` new, `{len(zt_rat['stale_tracked'])}` stale)."
+            f"(`{len(zt_rat['new_untracked'])}` new, `{len(zt_rat['stale_tracked'])}` stale), "
+            f"Enum variant gaps `{py['total_missing_enum_variants']}`."
         ),
         (
             f"- **Rust Public API Inventory ({len(parity['non_surface_crates'])} non-surface "
@@ -2489,7 +2527,8 @@ def render_stdout_lines(parity: dict[str, Any]) -> list[str]:
             f"  Py Tier-A Ratchet: {py_rat['actual_count']}/{py_rat['baseline_count']} tracked "
             f"({py['total_genuine_tier_a_items_missing']} items + "
             f"{py['total_tracked_tier_a_methods_missing']} methods; "
-            f"{len(py_rat['new_untracked'])} new, {len(py_rat['stale_tracked'])} stale)"
+            f"{len(py_rat['new_untracked'])} new, {len(py_rat['stale_tracked'])} stale) | "
+            f"enum variant gaps: {py['total_missing_enum_variants']}"
         ),
         (
             f"  Zero-Test Ratchet: {zt_rat['actual_count']}/{zt_rat['baseline_count']} tracked "

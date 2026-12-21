@@ -62,11 +62,11 @@ Statistical computing is often split across slow scripting loops, fragile C/Fort
 
 ## Architecture Overview
 
-StatOxide enforces an acyclic **3-tier** hierarchy across **20 workspace crates** via [`tools/policy.toml`](tools/policy.toml) + [`tools/check_policy.py`](tools/check_policy.py) (`#![forbid(unsafe_code)]` on 19 of 20 crates; 1 audited PyO3 Arrow C-ABI file in `so-py`), paired with companion **[`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide)**:
+StatOxide enforces an acyclic **3-tier** hierarchy across **21 workspace crates** (20 public crates + internal `publish = false` Layer-1 runner `so-bench`) via [`tools/policy.toml`](tools/policy.toml) + [`tools/check_policy.py`](tools/check_policy.py) (`#![forbid(unsafe_code)]` on 20 of 21 crates; 1 audited PyO3 Arrow C-ABI file in `so-py`), paired with companion **[`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide)**:
 
 ```text
 Kernel (kernel)  ──▶  Modeling Domains (domain)  ──▶  Surfaces (surface)
-   8 crates                   9 crates                  3 workspace crates (statoxide, so-py, so-r2)
+   8 crates                   9 crates                  4 workspace crates (statoxide, so-py, so-r2, so-bench)
                                                       + companion R repo (EthanNOV56/r-statoxide)
 ```
 
@@ -103,13 +103,14 @@ See [Architecture Overview](docs/developer/architecture/overview.md), [ADR-001](
 | `so-multivar` | Exact SVD PCA, Randomized PCA, PPCA, Sparse PCA, FastICA, NIPALS PLS1/PLS2, ML/MinRes EFA (rotations), regularized CCA; `lavaan`-syntax SEM with RAM analytic gradients/Jacobians (ML/GLS/ULS/DWLS), Satorra–Bentler robust SEs &amp; Modification Indices; Hotelling $T^2$, MANOVA, Box's $M$, Mardia &amp; Henze–Zirkler, LDA/QDA, parallel GMM-EM, equilibrated `ledoit_wolf_cov`/`oas_cov`, dual-Gram `ledoit_wolf_cov_low_rank`, `ledoit_wolf_cov_pairwise_nan`, `ewma_cov` &amp; Graphical Lasso; Elliptical/Archimedean/Vine Copulas; EVT (GEV/GPD/return levels/MRL/Hill/Pickands) | `lavaan`, `scikit-learn`, `scipy`, R `MASS`/`VineCopula` | W5 / V12, V18 | **0.7.0** |
 | `so-bayes` | Pure-Rust PPL `ModelBuilder` &rarr; 3-tape `CompiledBayesModel` with automatic `Bijector` Jacobians &amp; fused likelihood nodes; non-recursive Rayon-parallel dynamic multinomial NUTS, HMC, Slice, adaptive MH &amp; adaptive-tempering SMC ($\ln Z$); ADVI (row-scaled Full-Rank), Pathfinder, HVP-exact Laplace; `InferenceData::posterior_estimate` (`PosteriorDrawPlan`) &amp; shared ArviZ-grade diagnostics (rank-$\hat R$, Bulk/Tail ESS, MCSE, HDI/ETI, BFMI, PSIS-LOO, WAIC, Stacking, Bayes Factors, PPC) | `PyMC`, `ArviZ`, Stan | W5 / P4B, V17 | **0.7.0** |
 
-### Tier 3 — Surfaces (`surface`, 3 Workspace Crates + Companion R Repository)
+### Tier 3 — Surfaces (`surface`, 4 Workspace Crates + Companion R Repository)
 
 | Crate / Surface | Scope | Wave / Track | Status |
 | :--- | :--- | :---: | :--- |
 | [`statoxide`](crates/statoxide/README.md) | Pure-Rust umbrella crate with granular Cargo features (`full`, `kernel`, `domain`, and per-crate flags) exposing all 17 kernel &amp; domain crates (**875** curated `prelude` symbols) | W1–W5 / P1–P6 | **0.7.0** |
 | [`so-py`](py-statoxide/README.md) (`crates/so-py/`, `py-statoxide/`) | Independent thin PyO3 `abi3-py311` facade exposing **15** native submodules + `statoxide.bayes_dsl.Model` (**561** exported public symbols), borrowed NumPy &amp; Arrow PyCapsule interop, Python `NuisanceLearner` callback bridge, and AST-verified `.pyi` stubs (`py.typed`) | W1–W5 / P1–P6 | **0.7.0** |
 | [`so-r2`](crates/so-r2/README.md) (`crates/so-r2/`) | Independent `#![forbid(unsafe_code)]`, zero-C-dep (`no_build_rs`) pure-Rust R-to-Rust compiler (`cargo install so-r2`): sandboxed `Rscript` tracing, Typed Statistical IR, automatic `so-autodiff` gradient synthesis (`ReverseGraph` + `ForwardDual`), opt-in `--infer-adapter` / `--infer-obs-param` bridge, panic-free Rust codegen &amp; R-oracle parity tests (**26/26** tests) | ADR-002 / P5A | **0.7.0** |
+| `so-bench` (`crates/so-bench/`, internal `publish = false`) | Unified `#![forbid(unsafe_code)]` pure-Rust Layer-1 benchmark binary covering all 17 kernel &amp; domain crates (`crates/so-bench/src/suites/*.rs`), paired with top-level Python rival suites &amp; locked Python 3.12 `uv` oracle environment (`benches/`) | Benchmarks / CI | **Internal** |
 | [`r-statoxide`](https://github.com/EthanNOV56/r-statoxide) | Companion native R package (`savvy` + `{nanoarrow}`, zero-copy column-major matrices &amp; explicit `NA` validation, `so-formula` single truth, **135** exports, **168** `so$` domain bindings across **15/15** locked domains, **49** user S3 methods, **1,580** `testthat` tests, `R CMD check` `0/0/0`) | ADR-002 / ADR-003 | **0.5.0** on R-universe |
 
 ---
@@ -123,7 +124,7 @@ StatOxide maintains an executable, reproducible **[Public Verification Corpus](d
 - **[Adversarial Numerical Boundaries (V1–V18)](docs/verification/adversarial-numerical-boundaries.md):** Frozen-Stage-1 SE collapse (`2×–5.5×`), squared-meat underflow/overflow, HDFE Gram inflation, `1e300`-spike rolling QR &amp; $\mathcal{F}_t$-causal RLS, $n=60$ BCa pole crossing, `1e13`-offset `jackknife_deltas`, subgroup HAC zero-padding &amp; `QuadraticSpectral` Bochner PSD/Taylor, stuck-chain FFT ESS &amp; Cauchy ratio guards, `EvidenceReport` epistemic split, kernel-only external plugins, TOMS 708/Temme `betainc` up to $\nu = 10^{200}$, equilibrated `so-stats`/`so-multivar`, continuous Ridge &amp; $O(p^2)$ Gram CV, explicit-`Par` `so-linalg`, paired `BlockBootstrapPlan`/BoB-ACF, cross-domain DML/HDFE/Cox bridges, 31 legacy boundary fixes, and hot-loop primitives (`quantile_sorted`, `pearson_corr`, `hac_mean_test`, dual-Gram LW, `hannan_rissanen_arma`).
 - **[Reproducibility Manifest](docs/verification/reproducibility-manifest.md):** Exact `just` / `cargo test` / `pytest` / `Rscript` reproduction commands and verified `--release` benchmark tables.
 
-Headline verified `--release` speedups measured under a fair 4-thread budget (`RAYON_NUM_THREADS=4`, `OMP_NUM_THREADS=4`, `OPENBLAS_NUM_THREADS=4`; reproducible via `py-statoxide/benches/bench_wave*.py` and Phase 3–5 Rust harnesses):
+Headline verified `--release` speedups measured under a fair 4-thread budget (`RAYON_NUM_THREADS=4`, `OMP_NUM_THREADS=4`, `OPENBLAS_NUM_THREADS=4`; reproducible via `benches/bench_wave*.py`, `benches/bench_rivals_*.py`, and `crates/so-bench/`):
 
 | Domain | Benchmark Workload | Live Reference / Baseline | Verified Result |
 | :--- | :--- | :--- | ---: |
@@ -341,8 +342,9 @@ so-r2 verify estimator.R --example example.R --require-ad --infer-adapter
 git clone https://github.com/EthanNOV56/StatOxide.git
 cd StatOxide
 
-# Sync Python dev environment (maturin, pytest, ruff)
+# Sync Python dev environment (maturin, pytest, ruff) and isolated Python 3.12 oracle/rival env (`benches/`)
 just sync
+just sync-oracles
 
 # Run all static checks (fmt, clippy + ruff, cargo-deny, 3-tier architecture policy, cargo check)
 just check

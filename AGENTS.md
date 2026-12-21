@@ -43,18 +43,18 @@ When the benefit is speculative, keep the implementation local and revisit it af
 
 ## 3. Three-Tier Architecture (`kernel` → `domain` → `surface`)
 
-StatOxide uses a **20-crate** acyclic three-tier statistical computing workspace topology (see [Architecture Overview](docs/developer/architecture/overview.md), [ADR-001](docs/developer/decisions/ADR-001-first-principles-statistical-workspace.md), [ADR-002](docs/developer/decisions/ADR-002-r-surface-and-so-r2-compiler.md), and [ADR-003](docs/developer/decisions/ADR-003-composable-inference.md)), paired with the external companion R package repository `EthanNOV56/r-statoxide`:
+StatOxide uses a **21-crate** acyclic three-tier statistical computing workspace topology (`20` public/published crates + `1` internal `publish = false` pure-Rust Layer-1 benchmark runner `so-bench`; see [Architecture Overview](docs/developer/architecture/overview.md), [ADR-001](docs/developer/decisions/ADR-001-first-principles-statistical-workspace.md), [ADR-002](docs/developer/decisions/ADR-002-r-surface-and-so-r2-compiler.md), and [ADR-003](docs/developer/decisions/ADR-003-composable-inference.md)), paired with the external companion R package repository `EthanNOV56/r-statoxide`:
 
 | Tier | Crates | Dependency Rule |
 | :--- | :--- | :--- |
 | **Kernel (`kernel`, 8)** | `so-core`, `so-special`, `so-linalg`, `so-autodiff`, `so-optim`, `so-dist`, `so-formula`, `so-infer` | May depend only on lower `kernel` crates; **never** on `domain` or `surface`. |
 | **Modeling Domains (`domain`, 9)** | `so-stats`, `so-reg`, `so-panel`, `so-tsa`, `so-survival`, `so-multivar`, `so-learners`, `so-causal`, `so-bayes` | Depend on `kernel` and strictly whitelisted peer `domain` edges declared in [tools/policy.toml](tools/policy.toml). **Never** on `surface`. |
-| **Surfaces (`surface`, 3)** | `statoxide` (pure-Rust umbrella crate), `so-py` (PyO3 `abi3-py311` facade: `crates/so-py/` + `py-statoxide/`), `so-r2` (pure-Rust R-to-Rust contributor compiler: `crates/so-r2/`) | Independent sibling surfaces (`independent_siblings = ["statoxide", "so-py", "so-r2"]`): depend directly on `kernel` (and `domain` for `statoxide`/`so-py`), never on each other. Zero duplicated math. |
+| **Surfaces (`surface`, 4)** | `statoxide` (pure-Rust umbrella crate), `so-py` (PyO3 `abi3-py311` facade: `crates/so-py/` + `py-statoxide/`), `so-r2` (pure-Rust R-to-Rust contributor compiler: `crates/so-r2/`), `so-bench` (internal `publish = false` pure-Rust Layer-1 benchmark runner: `crates/so-bench/`) | Independent sibling surfaces (`independent_siblings = ["statoxide", "so-py", "so-r2", "so-bench"]`): depend directly on `kernel` (and `domain` for `statoxide`/`so-py`/`so-bench`), never on each other. Zero duplicated math. |
 
 ### Structural Invariants
 
 - **Clean root kernel (`so-core`):** `so-core` has zero workspace dependencies and no `build.rs` (enforced by [tools/policy.toml](tools/policy.toml)).
-- **Independent sibling surfaces:** `statoxide`, `so-py`, and `so-r2` are mutually independent siblings (`tools/policy.toml`); `so-py` binds directly to `kernel` and `domain` crates rather than depending on `statoxide`, and `so-r2` never depends on `statoxide` or `so-py`.
+- **Independent sibling surfaces:** `statoxide`, `so-py`, `so-r2`, and `so-bench` are mutually independent siblings (`tools/policy.toml`); `so-py` binds directly to `kernel` and `domain` crates rather than depending on `statoxide`, `so-r2` never depends on `statoxide` or `so-py`, and `crates/so-bench/` stays 100% pure Rust (`Cargo.toml` + `src/` only, `#![forbid(unsafe_code)]`, `no_build_rs`, `publish = false`), while Python benchmark scripts and the isolated Python 3.12 `uv` oracle/rival environment live at top-level `benches/` (`benches/pyproject.toml` + `benches/uv.lock`, synced via `just sync-oracles`).
 - **Pure-Rust `so-r2` compiler invariants:** `crates/so-r2` enforces `#![forbid(unsafe_code)]`, `no_build_rs`, zero C/C++ build dependencies (never linking `libR`; `Rscript` is strictly an optional runtime subprocess), and the full workspace lint ratchet. Production `kernel`/`domain` crates absorb human-reviewed `.rs` output and never depend on `so-r2`.
 - **Polars-style companion R repository (`EthanNOV56/r-statoxide`):** Lives in a separate repository with `DESCRIPTION` at root, binds directly to published `so-*` crates via `savvy` + `{nanoarrow}` (zero duplicated statistical math, single-truth `so-formula`), and isolates any Arrow C Data Interface `unsafe` to a single audited `arrow_bridge.rs` file.
 - **No toy built-in DataFrame:** Operate on zero-copy columnar/table views (`ColumnView`, `TableView`) in `so-core` and exchange data at language boundaries via zero-copy NumPy buffers, Arrow PyCapsule (`__arrow_c_array__` / `__arrow_c_stream__` in `so-py`), and `{nanoarrow}` / column-major `so_linalg::MatRef` (in `r-statoxide`).
@@ -119,8 +119,8 @@ Every public API and optimization slice falls into one of three verification tie
 
 **Internal Regression Benches vs. Mandatory Mature-Rival Pairing (Red Line):**
 
-- **Internal Regression Benches** — Layer-1 pure-Rust suites (`crates/*/benches/*.rs`) and `py-statoxide/benches/bench_dense_products.py` catch self-regressions, `RowMajor`/`ColMajor` layout cliffs, heap allocations, and `1T`/`4T` thread-scaling drops. They are necessary but **never sufficient** to establish external competitiveness or statistical correctness.
-- **Mandatory Mature-Rival Paired Benchmarks & Oracles** — Layer-2 cross-ecosystem benchmarks (`py-statoxide/benches/bench_wave*.py`, `bench_rival*.py`) and live external oracle suites (`py-statoxide/tests/oracles/`). A Tier-A estimator or fast-path is **NOT** considered performance-validated or accuracy-validated until it is paired head-to-head against a mature external rival (`SciPy`, `statsmodels`, `linearmodels`, `pyfixest`/`fixest`, `arch`, `statsforecast`, `lifelines`, `scikit-learn`, `LightGBM`/`XGBoost`, `DoubleML`, `EconML`, `PyMC`/`ArviZ`/`Stan`/`nutpie`, or R `stats`/`MASS`/`survival`/`sandwich`/`lavaan`/`grf`), reporting **both** speedup **and** `Max Abs Err` on identical inputs, convergence tolerances, and pinned thread budgets.
+- **Internal Regression Benches** — Layer-1 unified pure-Rust suites (`crates/so-bench/src/suites/*.rs`) and `benches/bench_dense_products.py` catch self-regressions, `RowMajor`/`ColMajor` layout cliffs, heap allocations, and `1T`/`4T` thread-scaling drops. They are necessary but **never sufficient** to establish external competitiveness or statistical correctness.
+- **Mandatory Mature-Rival Paired Benchmarks & Oracles** — Layer-2 cross-ecosystem benchmarks (`benches/bench_wave*.py`, `benches/bench_rivals_*.py`) and live external oracle suites (`py-statoxide/tests/oracles/`), executed via the isolated Python 3.12 `uv` environment in `benches/` (`just sync-oracles`). A Tier-A estimator or fast-path is **NOT** considered performance-validated or accuracy-validated until it is paired head-to-head against a mature external rival (`SciPy`, `statsmodels`, `linearmodels`, `pyfixest`/`fixest`, `arch`, `statsforecast`, `lifelines`, `scikit-learn`, `LightGBM`/`XGBoost`, `DoubleML`, `EconML`, `PyMC`/`ArviZ`/`Stan`/`nutpie`, or R `stats`/`MASS`/`survival`/`sandwich`/`lavaan`/`grf`), reporting **both** speedup **and** `Max Abs Err` on identical inputs, convergence tolerances, and pinned thread budgets.
 
 **Zero Host-Specific Performance Hacking (Portable-First Performance Red Line):**
 
@@ -207,5 +207,6 @@ just docs-site     # python3 tools/build_docs_site.py --verify (target/docs-site
 just test-rust     # CARGO_BUILD_JOBS=4 cargo test --workspace --exclude so-py
 just build-dev     # build `so-py` extension module via maturin
 just test-py       # pytest suite (non-oracle unit/integration tests)
-just oracle        # external oracle parity test suite (`pytest -m oracle`)
+just sync-oracles  # uv --directory benches sync --python 3.12 (isolated oracle & rival venv)
+just oracle        # external oracle parity test suite (`pytest -m oracle` via `benches/` uv env)
 ```

@@ -1,8 +1,8 @@
 # 4-Layer Benchmark &amp; Accuracy-Oracle Specification
 
-> **Scope &amp; Baseline:** This specification defines StatOxide's unified performance benchmarking and accuracy-oracle verification architecture across the **20-crate** Rust/Python/`so-r2` workspace and companion [`r-statoxide`](https://github.com/EthanNOV56/r-statoxide) package. It adheres strictly to [AGENTS.md](../../../AGENTS.md) &sect;5 (numerical and statistical red lines), &sect;7 (`CARGO_BUILD_JOBS=4`, `RAYON_NUM_THREADS=4`, strictly serialized Cargo builds), and &sect;10 verification gates.
+> **Scope &amp; Baseline:** This specification defines StatOxide's unified performance benchmarking and accuracy-oracle verification architecture across the **21-crate** Rust/Python/`so-r2`/`so-bench` workspace and companion [`r-statoxide`](https://github.com/EthanNOV56/r-statoxide) package. It adheres strictly to [AGENTS.md](../../../AGENTS.md) &sect;5 (numerical and statistical red lines), &sect;7 (`CARGO_BUILD_JOBS=4`, `RAYON_NUM_THREADS=4`, strictly serialized Cargo builds), and &sect;10 verification gates.
 >
-> **Release Status:** StatOxide **`0.7.0`** (`LinearSpan 0.1.4` + `ArborSum 0.2.1`, `52` external Cargo deps) ships **9 pure-Rust zero-dependency Layer-1 benchmark suites (48 cases)**, the reusable Python benchmark harness (`py-statoxide/benches/harness.py`), the unified benchmark orchestrator (`tools/run_benchmarks.py`), the ecosystem coverage &amp; registry auditor (`tools/coverage_report.py`), and `justfile` / CI automation (expanding the 6 Python benchmark scripts from `0.6.0`).
+> **Release Status:** StatOxide **`0.7.0`** (`LinearSpan 0.1.4` + `ArborSum 0.2.1`, `52` external Cargo deps) ships the unified pure-Rust Layer-1 benchmark runner **`crates/so-bench/`** (`publish = false`, **17/17** non-surface crate suites in `crates/so-bench/src/suites/*.rs` with **11/11** matrix crates exercising dual `RowMajor` + `ColMajor` layouts), the top-level Python benchmark &amp; isolated Python 3.12 `uv` oracle/rival environment **`benches/`** (`benches/pyproject.toml` + `benches/uv.lock`, `benches/harness.py`, and **11** Python benchmark scripts), the unified benchmark orchestrator (`tools/run_benchmarks.py` with OSS-clean hardware/toolchain metadata headers), the ecosystem coverage &amp; registry auditor (`tools/coverage_report.py` with locked 100% `.pyi` Symbol Oracle and 0 enum-variant gap `--verify` gates), and `justfile` / CI automation.
 
 ---
 
@@ -11,12 +11,15 @@
 Run all commands sequentially (never run concurrent Cargo builds against the same `target/` directory):
 
 ```bash
-# Ecosystem coverage & 20-crate benchmark registry audit
+# Sync isolated Python 3.12 oracle & mature-rival environment (`benches/.venv`)
+just sync-oracles      # uv --directory benches sync --python 3.12
+
+# Ecosystem coverage & 21-crate benchmark registry audit
 just coverage-audit    # python3 tools/coverage_report.py --verify --json target/coverage/ecosystem-coverage.json --markdown target/coverage/ecosystem-coverage.md
 just cov-rust          # cargo llvm-cov --workspace --exclude so-py --lcov --output-path target/coverage/rust.lcov
 just cov-py            # pytest coverage on py-statoxide -> target/coverage/
 
-# Layer-1 Rust & Layer-2 Python benchmarks
+# Layer-1 Rust (`crates/so-bench`) & Layer-2 Python (`benches/`) benchmarks
 just bench             # python3 tools/run_benchmarks.py --layer rust --threads 4
 just bench-quick       # python3 tools/run_benchmarks.py --layer all --quick --threads 4
 just bench-macro       # python3 tools/run_benchmarks.py --layer py --threads 4
@@ -28,31 +31,36 @@ python3 tools/run_benchmarks.py --layer all --quick --threads 4 --compare target
 
 | Tool / Helper | Role | Key CLI Flags / Exports |
 | :--- | :--- | :--- |
-| `tools/coverage_report.py` | Stdlib-only Python 3.11+ auditor scanning [tools/policy.toml](../../../tools/policy.toml), `crates/*/benches/*.rs` (targets, parsed cases, and layout/concurrency hints), `py-statoxide/benches/*.py`, AST-level `.pyi` symbol coverage across `py-statoxide/statoxide/*.pyi` and `py-statoxide/tests/oracles/`, [coverage-matrix.md](coverage-matrix.md), and the mechanical Rust/Python/R surface parity ratchet (`tools/rust_surface_parity.py`) | `--verify`, `--json <path>`, `--markdown <path>`, `--r-repo <path>`, `--no-r-repo`, `--quiet` |
-| `tools/run_benchmarks.py` | Stdlib-only Python 3.11+ unified runner orchestrating Layer-1 Rust (`BENCH_JSON:{...}` stdout stream) and Layer-2 Python scripts with pinned thread counts, rival detection, and regression guards | `--layer {rust,py,all}`, `--quick`, `--threads <N>`, `--filter <substr>`, `--out <path>`, `--markdown <path>`, `--compare <baseline.json>`, `--max-regression-pct <pct>` |
-| `py-statoxide/benches/harness.py` | Reusable Python benchmark helper providing thread-pinning env setup, warmup + `time.perf_counter_ns` median/IQR/min timing, Linux `/proc/self/status` `VmHWM` (`resource.getrusage` fallback) peak RSS, `BenchRecord` JSON/Markdown serialization, and optional `detect_rivals()` | `BenchRecord`, `detect_rivals()`, thread-pinning &amp; RSS helpers |
+| `tools/coverage_report.py` | Stdlib-only Python 3.11+ auditor scanning [tools/policy.toml](../../../tools/policy.toml), unified Rust Layer-1 suites (`crates/so-bench/src/suites/*.rs`), Python benchmark scripts (`benches/*.py`), AST-level `.pyi` symbol coverage across `py-statoxide/statoxide/*.pyi` and `py-statoxide/tests/oracles/`, [coverage-matrix.md](coverage-matrix.md), and the mechanical Rust/Python/R surface parity ratchet (`tools/rust_surface_parity.py`) | `--verify`, `--json <path>`, `--markdown <path>`, `--r-repo <path>`, `--no-r-repo`, `--quiet` |
+| `tools/run_benchmarks.py` | Stdlib-only Python 3.11+ unified runner building &amp; running `crates/so-bench` (`--suite all --threads <N> --json`) and `benches/bench_*.py` via `uv run --project benches --no-sync python`, emitting OSS-clean hardware/toolchain/rival metadata headers and regression guards | `--layer {rust,py,all}`, `--quick`, `--threads <N>`, `--filter <substr>`, `--out <path>`, `--markdown <path>`, `--compare <baseline.json>`, `--max-regression-pct <pct>` |
+| `benches/harness.py` | Reusable Python benchmark helper providing thread-pinning env setup, warmup + `time.perf_counter_ns` median/IQR/min timing, Linux `/proc/self/status` `VmHWM` (`resource.getrusage` fallback) peak RSS, `BenchRecord` JSON/Markdown serialization, and optional `detect_rivals()` | `BenchRecord`, `detect_rivals()`, thread-pinning &amp; RSS helpers |
 
 ---
 
 ## 2. Existing Benchmark Audit &amp; Consolidation Policy
 
-### 2.1 Existing Python Benchmark Scripts (`py-statoxide/benches/`, 42 Workloads across 6 Scripts)
+### 2.1 Python Benchmark Scripts (`benches/`, 11 Scripts + Locked Python 3.12 `uv` Environment)
 
-| Script | Workloads | Covered Scope &amp; Scale | Current External Rivals |
-| :--- | :---: | :--- | :--- |
-| `py-statoxide/benches/bench_dense_products.py` | 12 | Internal accuracy &amp; latency regression guard (`--save-reference`/`--compare-reference`): `ols`, `logit`, `reml`, `iv`, `match`, `filter1`, `smooth1`, `filter4`, `smooth4`, `var`, `rpca`, and `cox`, reporting max abs error and median &mu;s | Self-reference regression only |
-| `py-statoxide/benches/bench_wave1_kernel.py` | 5 | Special functions ($N = 100\text{k}$), 2-way HDFE ($N = 50\text{k}, 2000 \times 50$), pentadiagonal HP filter ($100\text{k}$), IPM QuantReg ($N \in \{500, 5\text{k}, 20\text{k}\}, p = 10$), ElasticNet CD ($5\text{k} \times 50$) | `scipy.special`, `pyhdfe`, `statsmodels` (`hpfilter`, `QuantReg`), `sklearn.ElasticNet` |
-| `py-statoxide/benches/bench_wave2_stats_reg.py` | 7 | `kendall_tau` ($100\text{k}$), `mann_whitney_u` ($50\text{k}$ vs $50\text{k}$), FFT `kde1d_eval` ($100\text{k}, M = 512$), `fit_ols`+HC3/2-way cluster ($50\text{k} \times 20$), `fit_glm` Logit ($50\text{k} \times 15$), `fit_lmm` REML ($10\text{k}$, 200 groups), `lowess` ($5\text{k}$) | `scipy.stats`, `statsmodels` (`OLS`, `GLM`, `MixedLM`, `lowess`) |
-| `py-statoxide/benches/bench_wave3_panel_tsa.py` | 6 | `fit_fe_ols` 2-way FE + 2-way cluster ($50\text{k} \times 10$), `fit_iv` 2SLS+cluster ($50\text{k}$), `fit_garch` GARCH(1,1)-$t$ ($T = 5\text{k}$), `fit_arima` ARMA(2,1) ($T = 2\text{k}$), `fit_var` VAR(4)+OIRF ($5\text{k}, K = 5$), `stl_decompose` ($10\text{k}, m = 12$) | `linearmodels`, `arch`, `statsmodels` (`SARIMAX`, `VAR`, `STL`) |
-| `py-statoxide/benches/bench_wave4.py` | 6 | `fit_hist_gbdt_regressor` ($20\text{k} \times 20$, 100 trees), `fit_random_forest_regressor` ($5\text{k} \times 15$), `fit_dml_plr` (Ridge &amp; HistGBDT, $5\text{k} \times 20$), `fit_dml_irm`, `fit_linear_dml`, `fit_causal_forest_dml` ($2\text{k} \times 10$) | `sklearn`, `lightgbm`, `doubleml`, `econml` |
-| `py-statoxide/benches/bench_wave5.py` | 6 | `fit_cox_ph` ($20\text{k} \times 10$), `kaplan_meier` ($100\text{k}$), `concordance_index` ($50\text{k}$), `ledoit_wolf_cov` &amp; `fit_gmm` ($10\text{k} \times 30$), Bayesian NUTS (4&times;1000+1000: LinReg/LogReg, Eight Schools), `psis_loo` &amp; `ess_bulk` | `lifelines`, `sklearn`, `pymc`, `arviz` |
+| Script | Scope &amp; Scale | Current External Rivals |
+| :--- | :--- | :--- |
+| `benches/bench_dense_products.py` | 12 internal accuracy &amp; latency regression guard workloads (`--save-reference`/`--compare-reference`): `ols`, `logit`, `reml`, `iv`, `match`, `filter1`, `smooth1`, `filter4`, `smooth4`, `var`, `rpca`, and `cox` | Self-reference regression only |
+| `benches/bench_wave1_kernel.py` | Special functions ($N = 100\text{k}$), 2-way HDFE ($N = 50\text{k}, 2000 \times 50$), pentadiagonal HP filter ($100\text{k}$), IPM QuantReg ($N \in \{500, 5\text{k}, 20\text{k}\}, p = 10$), ElasticNet CD ($5\text{k} \times 50$) | `scipy.special`, `pyhdfe`, `statsmodels` (`hpfilter`, `QuantReg`), `sklearn.ElasticNet` |
+| `benches/bench_wave2_stats_reg.py` | `kendall_tau` ($100\text{k}$), `mann_whitney_u` ($50\text{k}$ vs $50\text{k}$), FFT `kde1d_eval` ($100\text{k}, M = 512$), `fit_ols`+HC3/2-way cluster ($50\text{k} \times 20$), `fit_glm` Logit ($50\text{k} \times 15$), `fit_lmm` REML ($10\text{k}$, 200 groups), `lowess` ($5\text{k}$) | `scipy.stats`, `statsmodels` (`OLS`, `GLM`, `MixedLM`, `lowess`) |
+| `benches/bench_wave3_panel_tsa.py` | `fit_fe_ols` 2-way FE + 2-way cluster ($50\text{k} \times 10$), `fit_iv` 2SLS+cluster ($50\text{k}$), `fit_garch` GARCH(1,1)-$t$ ($T = 5\text{k}$), `fit_arima` ARMA(2,1) ($T = 2\text{k}$), `fit_var` VAR(4)+OIRF ($5\text{k}, K = 5$), `stl_decompose` ($10\text{k}, m = 12$) | `linearmodels`, `arch`, `statsmodels` (`SARIMAX`, `VAR`, `STL`) |
+| `benches/bench_wave4.py` | `fit_hist_gbdt_regressor` ($20\text{k} \times 20$, 100 trees), `fit_random_forest_regressor` ($5\text{k} \times 15$), `fit_dml_plr` (Ridge &amp; HistGBDT, $5\text{k} \times 20$), `fit_dml_irm`, `fit_linear_dml`, `fit_causal_forest_dml` ($2\text{k} \times 10$) | `sklearn`, `lightgbm`, `doubleml`, `econml` |
+| `benches/bench_wave5.py` | `fit_cox_ph` ($20\text{k} \times 10$), `kaplan_meier` ($100\text{k}$), `concordance_index` ($50\text{k}$), `ledoit_wolf_cov` &amp; `fit_gmm` ($10\text{k} \times 30$), Bayesian NUTS (4&times;1000+1000: LinReg/LogReg, Eight Schools), `psis_loo` &amp; `ess_bulk` | `lifelines`, `sklearn`, `pymc`, `arviz` |
+| `benches/bench_rivals_gaps.py` | Rival-paired coverage across `dist`, `formula`, `infer`, `multivar` (RPCA, PCA), `tsa` (Kalman filter/smoother, ETS), `causal` (matching), `reg` (Poisson GLM, Ridge C/F), `stats` (Pearson/Spearman), `survival` (Weibull AFT) | `scipy`, `statsmodels`, `patsy`, `sklearn`, `lifelines` |
+| `benches/bench_rivals_tier_a_reg_stats.py` | Tier-A paired regression &amp; stats suite: GEE, MNLogit, Ordered, NegBin, ZIP, RLM, MM, GLMM, GAM, BetaReg, RollingOLS, RecursiveLS, ElasticNet/path/CV (C &amp; F order), ANOVA, Tukey, KS, Kruskal, BH, meta-analysis, Shapiro–Wilk | `statsmodels`, `scipy`, `sklearn`, R (`MASS`, `mgcv`) |
+| `benches/bench_rivals_tier_a_panel_tsa.py` | Tier-A paired panel &amp; TSA suite: RE, FD, Between, PooledOLS, Fama–MacBeth, SUR, 3SLS, IV (LIML/GMM), RDD, Theta, MSTL, VECM, Markov Switching, UCM, DFM, ADF/KPSS, ACF/PACF, GJR/EGARCH, SPA, MCS | `linearmodels`, `statsmodels`, `arch` |
+| `benches/bench_rivals_tier_a_multivar_surv.py` | Tier-A paired multivariate &amp; survival suite: FA, FastICA, PLS, CCA, LDA/QDA, OAS (C &amp; F order), Graphical Lasso, GEV/GPD, MANOVA, Hotelling $T^2$, Nelson–Aalen, Log-Rank, Cox PH/TV, AFT, Aalen–Johansen, Fine–Gray | `sklearn`, `scipy`, `statsmodels`, `lifelines`, R (`survival`) |
+| `benches/bench_rivals_tier_a_causal_learners_bayes.py` | Tier-A paired learners, causal, Bayes, linalg (C &amp; F order) &amp; optim suite: HistGBDT/RF classifiers, CART, GRF, Penalized Logit, DML PLIV/IIVM, DR/S/T/X/R learners, ADVI/Laplace/diagnostics, QR/SVD/Chol/SymEig, LP/QP | `sklearn`, `lightgbm`, `doubleml`, `econml`, `pymc`, `arviz`, `scipy`, `clarabel` |
 
 ### 2.2 Remaining Coverage Gaps &amp; Replace-Don't-Append Consolidation
 
-1. **Remaining Layer-1 Rust crates to add in Wave A:** `so-dev` lands pure-Rust Layer-1 suites for **9 flagship crates (48 cases)** (`so-special`, `so-linalg`, `so-autodiff`, `so-infer`, `so-reg`, `so-panel`, `so-tsa`, `so-survival`, `so-bayes`); the remaining 7 compute crates (`so-optim`, `so-dist`, `so-formula`, `so-stats`, `so-learners`, `so-causal`, `so-multivar`) plus `so-core` and `so-r2` are scheduled next.
-2. **Remaining unbenchmarked domain subsystems:** Additional staggered DiD estimators (`SunAbraham`/`BorusyakImputation`), SCM/SDID/ASCM, Dynamic Panel GMM, SUR/3SLS; GEE, discrete choice (MNLogit/Ordered/ZIP/ZINB/Hurdle/Tobit/Heckman), GLMM, GAM, RLM/MM, Debiased Lasso, CR2/Wild Cluster Bootstrap; `AutoArima`, `EtsModel`, `ThetaModel`, `mstl_decompose`, `UnobservedComponents`, `DynamicFactor`, `MarkovSwitching`, `DccGarch`, `Vecm`, `LocalProjections`, streaming SPA/MCS; `RoystonParmarModel`, `AalenJohansen`, `CoxTimeVarying`, IPCW metrics; `SemModel`, `VineCopula`, EVT, `FastIca`, `PlsRegression`, `graphical_lasso`; `GrfCausalForest`/`Quantile`/`Iv`, `Tmle`, `DrLearner`/`XLearner`/`RLearner`, `PolicyTree`; `sample_smc` and high-dimensional NUTS ($D \ge 100\text{–}1000$).
-3. **Missing cross-ecosystem macro rivals:** R (`fixest`, `survival`, `lme4`, `glmmTMB`, `mgcv`, `grf`, `lavaan`, `did`, `rdrobust`, `survey`, `forecast`), Julia (`FixedEffectModels.jl`, `MixedModels.jl`, `OnlineStats.jl`, `Turing.jl`, `RxInfer.jl`), Stan / `nutpie` / `nuts-rs` / `NumPyro` / `BlackJAX`, `pyfixest` (Rust core), `statsforecast` / `augurs`, `XGBoost` / `CatBoost` / `scikit-survival` / `MAPIE` / `spreg` / `mgwr`.
-4. **Consolidation policy (Replace, Don't Append):** Keep `py-statoxide/benches/bench_dense_products.py` as a fast internal accuracy+latency guard; migrate the 30 workloads from `bench_wave1`–`bench_wave5` onto `py-statoxide/benches/harness.py` and modular domain suites managed by `tools/run_benchmarks.py`, retiring the older ad-hoc scripts once migrated.
+1. **Unified Layer-1 Rust binary (`crates/so-bench/`):** All **17/17** non-surface kernel &amp; domain crates now live as unified modules in `crates/so-bench/src/suites/*.rs` compiled into one `--release` binary (`so-bench`), replacing fragmented per-crate `crates/*/benches/*.rs` binaries. All **11/11** matrix-taking crates exercise explicit `RowMajor` + `ColMajor` dual-layout cases.
+2. **Isolated Python 3.12 `uv` Oracle &amp; Rival Environment (`benches/`):** `benches/pyproject.toml` + `benches/uv.lock` lock Python `>=3.11,<3.13` with editable `statoxide` (`../py-statoxide`), all core scientific-Python oracles, and hardcore rivals (`pyfixest`, `xgboost`, `statsforecast`, `nutpie`, `scikit-survival`) cleanly separated from `py-statoxide/pyproject.toml` (which keeps `dependencies = []`).
+3. **Remaining cross-ecosystem macro rivals to wire into benchmarks:** R (`fixest`, `lme4`, `glmmTMB`, `grf`, `lavaan`, `did`, `rdrobust`, `survey`, `forecast`), Julia (`FixedEffectModels.jl`, `MixedModels.jl`, `OnlineStats.jl`, `Turing.jl`, `RxInfer.jl`), Stan / `NumPyro` / `BlackJAX`, `CatBoost`, `MAPIE`, `spreg`, `mgwr`, plus additional head-to-head workloads exercising the locked `pyfixest`, `xgboost`, `statsforecast`, `nutpie`, and `scikit-survival` rivals.
+4. **Consolidation policy (Replace, Don't Append):** Keep `benches/bench_dense_products.py` as a fast internal accuracy+latency guard; manage all Layer-2 cross-ecosystem suites under `benches/` via `tools/run_benchmarks.py` and `benches/harness.py`.
 
 ---
 
@@ -60,7 +68,7 @@ python3 tools/run_benchmarks.py --layer all --quick --threads 4 --compare target
 
 ```mermaid
 flowchart TD
-    L1["Layer 1: Pure-Rust Micro & Kernel Benches (crates/*/benches/ + just bench + 0-alloc guards)"]
+    L1["Layer 1: Pure-Rust Unified Micro & Kernel Benches (crates/so-bench/ + just bench + 0-alloc guards)"]
     L2["Layer 2: Cross-Ecosystem Macro CPU Suite (Python + R + Julia + Stan/nutpie, Fair Pinning & VmHWM)"]
     L3["Layer 3: Accuracy-vs-Speed Pareto & Adversarial Oracle (NIST StRD, posteriordb, SBC, BH-FDR, V1-V18+)"]
     L4["Layer 4: Future GPU vs CPU Crossover Harness (N/B/C/S Grid, E2E vs Device-Resident, StrictF64 Audit)"]
@@ -70,46 +78,49 @@ flowchart TD
 
 ---
 
-### Layer 1: Pure-Rust Zero-Dependency Micro &amp; Kernel Benchmarks (`crates/*/benches/` + `just bench`)
+### Layer 1: Pure-Rust Zero-Dependency Micro &amp; Kernel Benchmarks (`crates/so-bench/` + `just bench`)
 
 #### 3.1 Zero-Dependency Design &amp; Shared CLI / `BENCH_JSON` Contract
-- **Zero new Cargo dependencies:** To keep StatOxide's external dependency count at **52**, Layer-1 benchmark binaries use self-contained `[[bench]] harness = false` targets built strictly on `std::time::Instant`, `std::hint::black_box`, and deterministic seeded generators (`SoRng` where `so-core` is already a dependency, or a deterministic PRNG in `zero_workspace_deps` crates such as `so-special`).
-- **Strict lint &amp; safety hygiene:** Every benchmark binary enforces `#![forbid(unsafe_code)]`, zero `.unwrap()`/`.expect()`/`panic!()` (returning `std::process::ExitCode`), and explicit `reason = "..."` on `clippy::print_stdout`/`clippy::print_stderr` allows.
+- **Single unified binary, zero new Cargo dependencies:** To keep StatOxide's external dependency count at **52** and eliminate per-crate benchmark link multiplication, all 17 non-surface suites compile into one internal `publish = false` binary crate (`crates/so-bench/`, `crates/so-bench/src/suites/*.rs`) using strictly `std::time::Instant`, `std::hint::black_box`, `rayon`, and workspace crates.
+- **Strict lint &amp; safety hygiene:** `crates/so-bench/src/main.rs` enforces `#![forbid(unsafe_code)]`, `no_build_rs`, zero `.unwrap()`/`.expect()`/`panic!()` (returning `std::process::ExitCode`), and explicit `reason = "..."` on `clippy::print_stdout`/`clippy::print_stderr` allows.
 - **Shared CLI contract (consumed by `tools/run_benchmarks.py` and `just bench-quick`):**
-  - `--bench` — ignored cleanly (passed automatically by `cargo bench`).
-  - `--quick` — runs compact smoke workloads and fewer iterations so all binaries finish in a few seconds.
-  - `--filter <substr>` — executes only cases whose `name` contains `<substr>`.
+  - `--suite <all|kernel|domain|so-<crate>|<crate>>` — selects one or more registered suites.
+  - `--threads <N>` — pins Rayon worker thread pool to `N` threads (defaulting to `RAYON_NUM_THREADS`).
+  - `--quick` — runs compact smoke workloads and fewer iterations so all 17 suites finish in a few seconds.
+  - `--filter <substr>` — executes only cases whose crate/bench/name contains `<substr>`.
   - `--json` — emits one `BENCH_JSON:{...}` line per case containing:
     `{"crate":"<crate>","bench":"<bench>","name":"<case>","iters":N,"median_us":F,"iqr_us":F,"min_us":F,"max_abs_err":F_or_null,"threads":T}`
-- **Thread sweeps &amp; zero-allocation verification:** Benchmarks respect `RAYON_NUM_THREADS` (default `4` via `justfile`) and validate a finite/known accuracy invariant (`max_abs_err`) on every workload. Hot loops in `so-autodiff`, `so-optim`, `so-bayes`, and `so-infer` are additionally paired with counting-allocator 0-heap-allocation regression checks.
+  - `--list` — lists all 17 registered suites and exits.
+- **Thread sweeps &amp; zero-allocation verification:** `so-bench` respects `--threads` / `RAYON_NUM_THREADS` (default `4` via `justfile`) and validates a finite/known accuracy invariant (`max_abs_err`) on every workload. Hot loops in `so-autodiff`, `so-optim`, `so-bayes`, and `so-infer` are additionally paired with counting-allocator 0-heap-allocation regression checks.
 
-#### 3.2 Crate-by-Crate Layer-1 Hot-Path Matrix (9 Active Suites / 48 Cases + Planned Wave A)
+#### 3.2 Crate-by-Crate Layer-1 Hot-Path Matrix (17/17 Non-Surface Suites in `crates/so-bench/src/suites/`)
 
-| Crate | Target File | Status | Core Hot-Path Workloads | Key Metrics &amp; Guards |
+| Crate | Suite Module | Status | Core Hot-Path Workloads | Key Metrics &amp; Guards |
 | :--- | :--- | :---: | :--- | :--- |
-| `so-special` | `crates/so-special/benches/special_kernels.rs` | Active (`so-dev`, 6 cases) | `norm_ppf_erf_roundtrip`, `gammainc_and_inv`, `betainc_and_inv`, `bessel_j_k_wronskian`, `fft_rfft_autocov`, `quad_adaptive_and_gh` | &mu;s/call, `max_abs_err` round-trip/Wronskian checks |
-| `so-linalg` | `crates/so-linalg/benches/linalg_kernels.rs` | Active (`so-dev`, 6 cases) | `gram_xtx_dense`, `col_piv_qr_ls`, `cholesky_factor_solve`, `svd_thin_factor`, `hdfe_two_way_demean`, `sparse_spd_cg_and_banded` | &mu;s/solve, residual `max_abs_err`, pinned threads |
-| `so-autodiff` | `crates/so-autodiff/benches/autodiff_graph.rs` | Active (`so-dev`, 5 cases) | `graph_logistic_val_grad`, `graph_normal_val_grad`, `graph_logistic_hvp`, `graph_cholesky_logdet_quad`, `forward_hyperdual_hessian` | &mu;s/eval, analytic/FD `max_abs_err`, `EvalWorkspace` reuse |
-| `so-infer` | `crates/so-infer/benches/infer_kernels.rs` | Active (`so-dev`, 5 cases) | `estimate_compose_hc0_cr0`, `estimate_hac_newey_west`, `estimate_driscoll_kraay`, `resampling_cluster_bca`, `posterior_rhat_ess` | &mu;s/op, SE/CI/diagnostic accuracy checks, $O(m)$ scratch |
-| `so-reg` | `crates/so-reg/benches/reg_hot.rs` | Active (`so-dev`, 6 cases) | `ols_fit_hc3`, `glm_binomial_logit_irls`, `glm_poisson_log_irls`, `lmm_reml_random_intercept`, `ridge_and_elastic_net`, `quantreg_ipm_median` | &mu;s/fit, recovery &amp; optimality `max_abs_err` |
-| `so-panel` | `crates/so-panel/benches/panel_hot.rs` | Active (`so-dev`, 5 cases) | `fe_ols_two_way_hdfe`, `fe_ols_prepared_multi_outcome`, `iv_2sls_clustered`, `did_callaway_santanna`, `rdd_sharp_cct` | &mu;s/fit, FWL / DGP recovery `max_abs_err` |
-| `so-tsa` | `crates/so-tsa/benches/tsa_hot.rs` | Active (`so-dev`, 5 cases) | `kalman_filter_smoother`, `arima_101_mle`, `garch_11_mle`, `var_p4_oirf`, `stl_decompose_seasonal` | &mu;s/fit, log-lik / reconstruction `max_abs_err` |
-| `so-survival` | `crates/so-survival/benches/survival_hot.rs` | Active (`so-dev`, 5 cases) | `kaplan_meier_rmst`, `cox_ph_efron`, `aft_weibull_mle`, `concordance_index_nlogn`, `fine_gray_competing_risks` | &mu;s/fit, concordance / partial-lik accuracy checks |
-| `so-bayes` | `crates/so-bayes/benches/bayes_hot.rs` | Active (`so-dev`, 5 cases) | `nuts_linear_regression`, `nuts_eight_schools_ncp`, `advi_meanfield_logistic`, `pathfinder_multipath_logistic`, `laplace_exact_hessian` | &mu;s/run, posterior / ELBO / Hessian checks |
-| `so-optim` | `crates/so-optim/benches/optim_solvers.rs` | Planned (Wave A) | `minimize_lbfgs_b`, `minimize_trust_region_ncg`, `solve_quantile_lp`, Gram ElasticNet CV path | ms/solve, iter/s, 0-alloc inner loop |
-| `so-dist` | `crates/so-dist/benches/dist_kernels.rs` | Planned (Wave A) | Representative distribution `log_pdf`/`cdf`/`sample` + 9 `Bijector` forward/inverse Jacobians | ns/eval, 0 alloc |
-| `so-formula` | `crates/so-formula/benches/formula_materialize.rs` | Planned (Wave A) | Wilkinson–Rogers + `C()` + `bs()` + HDFE parse, `FormulaEncoding::fit` &amp; `transform` ($N = 100\text{k}$) | ms/fit, ms/transform, peak bytes |
-| `so-stats` | `crates/so-stats/benches/stats_kernels.rs` | Planned (Wave A) | `kendall_tau`, `mann_whitney_u`, FFT `Kde1d`, `dCor`, `romano_wolf_stepdown`, `cqr_intervals` | ms/call, thread scaling |
-| `so-learners` | `crates/so-learners/benches/learners_hot.rs` | Planned (Wave A) | `ArborSum` `HistGbdtRegressor` ($100\text{k} \times 50$), `GrfCausalForest` honest splits &amp; sparse leaf weights | ms/tree, thread scaling |
-| `so-causal` | `crates/so-causal/benches/causal_hot.rs` | Planned (Wave A) | `DmlPlr`/`DmlIrm` cross-fitting, `CausalForestDml`, `PolicyTree`, ADMG `ID` | ms/fit, orthogonal score check |
-| `so-multivar` | `crates/so-multivar/benches/multivar_hot.rs` | Planned (Wave A) | `SemModel` ML/DWLS, `VineCopula`, `ledoit_wolf_cov` (full &amp; low-rank), `RandomizedPca`, `GevFit`/`GpdFit` | ms/fit, objective check |
+| `so-core` | `crates/so-bench/src/suites/core.rs` | Active | `SoRng` ChaCha8 generation, `ColumnView`/`TableView` validation, `Weights` | &mu;s/call, deterministic seed checks |
+| `so-special` | `crates/so-bench/src/suites/special.rs` | Active | `norm_ppf_erf_roundtrip`, `gammainc_and_inv`, `betainc_and_inv`, `bessel_j_k_wronskian`, `fft_rfft_autocov`, `quad_adaptive_and_gh` | &mu;s/call, `max_abs_err` round-trip/Wronskian checks |
+| `so-linalg` | `crates/so-bench/src/suites/linalg.rs` | Active | `gram_xtx_dense`, `col_piv_qr_ls`, `cholesky_factor_solve`, `svd_thin_factor`, `hdfe_two_way_demean`, `sparse_spd_cg_and_banded`, dual `RowMajor`/`ColMajor` | &mu;s/solve, residual `max_abs_err`, dual layout |
+| `so-autodiff` | `crates/so-bench/src/suites/autodiff.rs` | Active | `graph_logistic_val_grad`, `graph_normal_val_grad`, `graph_logistic_hvp`, `graph_cholesky_logdet_quad`, `forward_hyperdual_hessian` | &mu;s/eval, analytic/FD `max_abs_err`, `EvalWorkspace` reuse |
+| `so-optim` | `crates/so-bench/src/suites/optim.rs` | Active | `minimize_lbfgs_b`, `minimize_trust_region_ncg`, `solve_quantile_lp`, Gram ElasticNet CD path, dual `RowMajor`/`ColMajor` | &mu;s/solve, iter/s, dual layout |
+| `so-dist` | `crates/so-bench/src/suites/dist.rs` | Active | Representative continuous/discrete/multivariate `log_pdf`/`cdf`/`sample` + `Bijector` Jacobians | &mu;s/eval, analytic invariant checks |
+| `so-formula` | `crates/so-bench/src/suites/formula.rs` | Active | Wilkinson–Rogers + `C()` + `bs()` + HDFE parse, `FormulaEncoding::fit` &amp; `transform` | &mu;s/fit, &mu;s/transform |
+| `so-infer` | `crates/so-bench/src/suites/infer.rs` | Active | `estimate_compose_hc0_cr0`, `estimate_hac_newey_west`, `estimate_driscoll_kraay`, `resampling_cluster_bca`, `posterior_rhat_ess`, dual `RowMajor`/`ColMajor` | &mu;s/op, SE/CI/diagnostic accuracy checks, $O(m)$ scratch |
+| `so-stats` | `crates/so-bench/src/suites/stats.rs` | Active | `kendall_tau`, `mann_whitney_u`, FFT `Kde1d`, `dCor`, `romano_wolf_stepdown`, dual `RowMajor`/`ColMajor` | &mu;s/call, dual layout |
+| `so-reg` | `crates/so-bench/src/suites/reg.rs` | Active | `ols_fit_hc3`, `ols_fit_col_major`/`row_major`, `glm_binomial_logit_irls`, `glm_poisson_log_irls`, `lmm_reml_random_intercept`, `ridge_and_elastic_net`, `quantreg_ipm_median` | &mu;s/fit, recovery &amp; optimality `max_abs_err`, dual layout |
+| `so-panel` | `crates/so-bench/src/suites/panel.rs` | Active | `fe_ols_two_way_hdfe`, `fe_ols_col_major`/`row_major`, `fe_ols_prepared_multi_outcome`, `iv_2sls_clustered`, `did_callaway_santanna`, `rdd_sharp_cct` | &mu;s/fit, FWL / DGP recovery `max_abs_err`, dual layout |
+| `so-tsa` | `crates/so-bench/src/suites/tsa.rs` | Active | `kalman_filter_smoother`, `arima_101_mle`, `garch_11_mle`, `var_p4_oirf`, `var_p4_col_major`/`row_major`, `stl_decompose_seasonal` | &mu;s/fit, log-lik / reconstruction `max_abs_err`, dual layout |
+| `so-learners` | `crates/so-bench/src/suites/learners.rs` | Active | `ArborSum` `HistGbdtRegressor`, `RandomForestRegressor`, `GrfCausalForest`, `RidgeLearner` dual `RowMajor`/`ColMajor` | &mu;s/fit, dual layout |
+| `so-causal` | `crates/so-bench/src/suites/causal.rs` | Active | `DmlPlr`/`DmlIrm` cross-fitting (dual `RowMajor`/`ColMajor`), `CausalForestDml`, `PolicyTree`, ADMG `ID` | &mu;s/fit, orthogonal score check, dual layout |
+| `so-survival` | `crates/so-bench/src/suites/survival.rs` | Active | `kaplan_meier_rmst`, `cox_ph_efron`, `cox_ph_col_major`/`row_major`, `aft_weibull_mle`, `concordance_index_nlogn`, `fine_gray_competing_risks` | &mu;s/fit, concordance / partial-lik accuracy checks, dual layout |
+| `so-multivar` | `crates/so-bench/src/suites/multivar.rs` | Active | `SemModel`, `VineCopula`, `ledoit_wolf_cov` (dual `RowMajor`/`ColMajor`), `RandomizedPca`, `GevFit`/`GpdFit` | &mu;s/fit, objective check, dual layout |
+| `so-bayes` | `crates/so-bench/src/suites/bayes.rs` | Active | `nuts_linear_regression`, `nuts_eight_schools_ncp`, `advi_meanfield_logistic`, `pathfinder_multipath_logistic`, `laplace_exact_hessian` | &mu;s/run, posterior / ELBO / Hessian checks |
 
 ---
 
 ### Layer 2: Cross-Ecosystem Macro CPU Suite (Python + R + Julia + Stan/`nutpie`)
 
 #### 3.3 Fair Pinning Protocol
-Every Layer-2 comparison run through `tools/run_benchmarks.py` and `py-statoxide/benches/harness.py` enforces four fairness invariants:
+Every Layer-2 comparison run through `tools/run_benchmarks.py` and `benches/harness.py` enforces four fairness invariants:
 
 1. **Identical thread budget &amp; process isolation:** Pin `N_THREADS` (`1`, `4`, or physical cores) simultaneously across `RAYON_NUM_THREADS`, `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS`, `NUMBA_NUM_THREADS`, `JULIA_NUM_THREADS`, and `STAN_NUM_THREADS`. Run each rival in an isolated subprocess to avoid cross-library allocator or BLAS pool interference.
 2. **Cold start vs. warm steady state:** Separate `cold_start_ms` (including Numba JIT, Julia first-call compilation, Stan C++ compilation, or PyTensor graph compilation) from `warm_median_ms` (1–2 warmup passes followed by $R \ge 5$ timed runs reporting **median, IQR [P25, P75], and min**).
@@ -206,9 +217,9 @@ GPU benchmarks are forbidden from reporting cherry-picked kernel-only speedups. 
 
 | Phase | Core Deliverables | Status &amp; Consolidation |
 | :--- | :--- | :--- |
-| **Phase 0 (Tooling &amp; CI Foundation)** | `tools/coverage_report.py`, `tools/run_benchmarks.py`, `py-statoxide/benches/harness.py`, `justfile` (`coverage-audit`, `cov-rust`, `cov-py`, `bench-quick`, `bench-macro`), CI registry check in `.github/workflows/ci.yml`, and weekly/manual `.github/workflows/bench-and-coverage.yml` | **Active in `so-dev`** |
-| **Phase 1 (Layer-1 Pure-Rust Suites)** | Initial **9** pure-Rust zero-dep `crates/*/benches/*.rs` suites (**48 cases** across `so-special`, `so-linalg`, `so-autodiff`, `so-infer`, `so-reg`, `so-panel`, `so-tsa`, `so-survival`, `so-bayes`), followed by the remaining 7 compute crates + counting-allocator 0-alloc guards | **9 suites (48 cases) active in `so-dev`**; remaining 7 crates in Wave A |
-| **Phase 2 (Layer-2 Cross-Ecosystem CPU)** | Modular domain benchmarks built on `py-statoxide/benches/harness.py` comparing against R `fixest`/`lme4`/`survival`/`grf`/`lavaan`, Julia `FixedEffectModels.jl`/`MixedModels.jl`, `nutpie`/CmdStan, `statsforecast`/`augurs`, and `XGBoost`/`LightGBM` | Planned (Wave A–B); retires legacy `bench_wave1`–`5.py` once migrated |
+| **Phase 0 (Tooling &amp; CI Foundation)** | `tools/coverage_report.py`, `tools/run_benchmarks.py`, `benches/harness.py`, `benches/pyproject.toml` + `benches/uv.lock`, `justfile` (`sync-oracles`, `coverage-audit`, `cov-rust`, `cov-py`, `bench-quick`, `bench-macro`), CI registry check in `.github/workflows/ci.yml`, and weekly/manual `.github/workflows/bench-and-coverage.yml` | **Active in `so-dev`** |
+| **Phase 1 (Layer-1 Pure-Rust Suites)** | Unified pure-Rust **`crates/so-bench/`** binary covering all **17/17** non-surface kernel &amp; domain crates (`crates/so-bench/src/suites/*.rs`) with **11/11** matrix crates exercising dual `RowMajor` + `ColMajor` layouts | **17/17 crates active in `so-dev`** |
+| **Phase 2 (Layer-2 Cross-Ecosystem CPU)** | Modular rival-paired Python benchmarks in `benches/` (`bench_wave*.py`, `bench_rivals_*.py`) with locked Python 3.12 `uv` rivals (`scipy`, `statsmodels`, `linearmodels`, `arch`, `lifelines`, `scikit-learn`, `lightgbm`, `doubleml`, `econml`, `pymc`, `arviz`, `clarabel`, `pyfixest`, `xgboost`, `statsforecast`, `nutpie`, `scikit-survival`) + live `Rscript` | **Active &amp; expanding in `so-dev`** |
 | **Phase 3 (Layer-3 Pareto &amp; Calibration)** | `so-bayes::diagnostics::sbc`, `nutpie`-style BH-FDR ($q = 0.001$) moment checks, 15–20 model `posteriordb` suite, 10 extended adversarial sentinels, and automated Pareto summaries under `docs/verification/` | Planned (Wave A4) |
 | **Phase 4 (Layer-4 GPU Crossover)** | Activated alongside `so-autodiff::BatchedComputeBackend`, `so-gpu-core`, `so-gpu-cubecl`, and `so-gpu-cuda` | Planned (Wave D, strictly feature-gated) |
 
@@ -223,7 +234,7 @@ GPU benchmarks are forbidden from reporting cherry-picked kernel-only speedups. 
 
 ### 4.3 Unified Result JSON Schema (`target/benches/latest.json`)
 
-`tools/run_benchmarks.py` and `py-statoxide/benches/harness.py` emit a unified JSON envelope so Layer-1 Rust (`BENCH_JSON`), Layer-2 Python/cross-ecosystem (`BenchRecord`), and future Layer-3/4 records share one comparison and archival format:
+`tools/run_benchmarks.py` and `benches/harness.py` emit a unified JSON envelope with an OSS-clean hardware + git + rustc + build-profile + symmetric-thread-budget + rival-versions metadata header (zero hostnames, zero usernames, zero local home paths):
 
 ```json
 {
@@ -231,9 +242,34 @@ GPU benchmarks are forbidden from reporting cherry-picked kernel-only speedups. 
   "timestamp_utc": "2026-06-01T12:00:00+00:00",
   "git_sha": "abcdef0123456789",
   "git_dirty": false,
-  "platform": "Linux-x86_64",
+  "hardware": {
+    "cpu_model": "Example x86_64 CPU",
+    "physical_cores": 16,
+    "logical_cores": 16,
+    "ram_total_gib": 32.0,
+    "os": "Linux 6.x",
+    "arch": "x86_64"
+  },
+  "toolchain": {
+    "statoxide_version": "0.7.0",
+    "rustc_version": "rustc 1.97.0",
+    "build_profile": "release (lto=thin, strip=symbols)",
+    "rustflags": "portable (unset)",
+    "portable_build": true,
+    "python_version": "3.12.12",
+    "symmetric_thread_budget": 4,
+    "pinned_thread_env_vars": [
+      "RAYON_NUM_THREADS",
+      "OMP_NUM_THREADS",
+      "OPENBLAS_NUM_THREADS",
+      "MKL_NUM_THREADS",
+      "VECLIB_MAXIMUM_THREADS",
+      "NUMBA_NUM_THREADS"
+    ]
+  },
+  "platform": "Linux 6.x",
   "machine": "x86_64",
-  "python_version": "3.14.0",
+  "python_version": "3.12.12",
   "cpu_count": 16,
   "threads": 4,
   "layer": "all",
@@ -241,7 +277,7 @@ GPU benchmarks are forbidden from reporting cherry-picked kernel-only speedups. 
   "filter": null,
   "available_rivals": {
     "python": {
-      "scipy": { "available": true, "version": "1.18.1" },
+      "scipy": { "available": true, "version": "1.15.3" },
       "statsmodels": { "available": true, "version": "0.15.0" }
     },
     "cli": {
@@ -251,8 +287,8 @@ GPU benchmarks are forbidden from reporting cherry-picked kernel-only speedups. 
     }
   },
   "summary": {
-    "total": 60,
-    "ok": 60,
+    "total": 110,
+    "ok": 110,
     "skipped": 0,
     "failed": 0,
     "duration_s": 10.048
@@ -311,8 +347,8 @@ Benchmarking every builder or getter bloats CI and obscures real regressions, wh
 
 StatOxide strictly separates internal regression harnesses from external rival validation:
 
-- **Internal Regression Benches (Layer-1 Rust `crates/*/benches/*.rs` + `py-statoxide/benches/bench_dense_products.py`):** Catch self-regressions, `RowMajor` vs. `ColMajor` layout cliffs, heap-allocation regressions, and `1T`/`4T` thread-scaling drops. Because they compare StatOxide only against itself, they cannot establish external speed competitiveness or independent statistical accuracy.
-- **Mandatory Mature-Rival Paired Benchmarks &amp; Oracles (Layer-2 `py-statoxide/benches/bench_wave*.py` / `bench_rival*.py` + `py-statoxide/tests/oracles/`):** A Tier-A estimator or fast-path is **not** considered performance-validated or accuracy-validated until it is paired head-to-head against a mature external rival (`SciPy`, `statsmodels`, `linearmodels`, `pyfixest`/`fixest`, `arch`, `statsforecast`, `lifelines`, `scikit-learn`, `LightGBM`/`XGBoost`, `DoubleML`, `EconML`, `PyMC`/`ArviZ`/`Stan`/`nutpie`, or R `stats`/`MASS`/`survival`/`sandwich`/`lavaan`/`grf`), reporting **both** speedup **and** `Max Abs Err` on identical inputs, convergence tolerances, and pinned thread budgets.
+- **Internal Regression Benches (Layer-1 Rust `crates/so-bench/src/suites/*.rs` + `benches/bench_dense_products.py`):** Catch self-regressions, `RowMajor` vs. `ColMajor` layout cliffs, heap-allocation regressions, and `1T`/`4T` thread-scaling drops. Because they compare StatOxide only against itself, they cannot establish external speed competitiveness or independent statistical accuracy.
+- **Mandatory Mature-Rival Paired Benchmarks &amp; Oracles (Layer-2 `benches/bench_wave*.py` / `benches/bench_rivals_*.py` + `py-statoxide/tests/oracles/`):** A Tier-A estimator or fast-path is **not** considered performance-validated or accuracy-validated until it is paired head-to-head against a mature external rival (`SciPy`, `statsmodels`, `linearmodels`, `pyfixest`/`fixest`, `arch`, `statsforecast`, `lifelines`, `scikit-learn`, `LightGBM`/`XGBoost`, `DoubleML`, `EconML`, `PyMC`/`ArviZ`/`Stan`/`nutpie`, or R `stats`/`MASS`/`survival`/`sandwich`/`lavaan`/`grf`), reporting **both** speedup **and** `Max Abs Err` on identical inputs, convergence tolerances, and pinned thread budgets.
 - **Portable-First Performance (Zero Host-Specific Hacking):** All benchmarks and release optimizations must target default portable release builds without `-C target-cpu=native`, hardcoded ISA flags (`+avx2`/`+avx512f`/`+fma`), host-specific cache/core/NUMA tuning, asymmetric CPU affinity pinning, benchmark-shape special-casing, or relaxed tolerances. Any future architecture-specific acceleration must use safe runtime feature dispatch paired with a verified portable fallback.
 
 ### 6.2 Non-Homologous Oracle Policy &amp; Standard Adversarial Vectors
@@ -328,16 +364,18 @@ Tier-A and Tier-B verification suites draw from a shared adversarial numerical v
 
 ### 6.3 Symbol-Level Self-Audit &amp; Rust/Python/R Surface Parity Gate (`just coverage-audit`)
 
-`just coverage-audit` (`python3 tools/coverage_report.py --verify --json target/coverage/ecosystem-coverage.json --markdown target/coverage/ecosystem-coverage.md`) enforces 20-crate registry integrity, valid status tags, declared benchmark file existence, and a permanent **Rust/Python/R cross-surface parity shrinking ratchet** (`tools/rust_surface_parity.py`), while emitting an AST-based **Tier-A Self-Audit Summary** (`symbol_audit` and `rust_surface_parity` in JSON plus dedicated tables in Markdown):
+`just coverage-audit` (`python3 tools/coverage_report.py --verify --json target/coverage/ecosystem-coverage.json --markdown target/coverage/ecosystem-coverage.md`) enforces 21-crate registry integrity, valid status tags, unified Layer-1 suite presence, **100.0% `.pyi` Symbol Oracle coverage**, **zero missing enum variants in `so-py`**, and a permanent **Rust/Python/R cross-surface parity shrinking ratchet** (`tools/rust_surface_parity.py`), while emitting an AST-based **Tier-A Self-Audit Summary** (`symbol_audit` and `rust_surface_parity` in JSON plus dedicated tables in Markdown):
 
-- **Submodule `.pyi` Oracle Coverage:** Parses all non-private `.pyi` stubs (`py-statoxide/statoxide/*.pyi`, excluding `__init__.pyi` and `_core.pyi`), cross-references exported public symbols against `py-statoxide/tests/oracles/*.py`, and prints the exact sorted list of uncovered Oracle symbols grouped by module (distinguishing callable entrypoints from return-type handle classes) so gaps remain visible.
-- **Separated Rival-Paired vs. Self-Only Benchmark Coverage:** Audits `py-statoxide/benches/*.py` via AST rival-import detection, reporting **Rival-Paired Benchmark Coverage** (`bench_wave*.py` / `bench_rival*.py` running head-to-head against external ecosystems) separately from **Self-Only Regression Coverage** (`bench_dense_products.py`) and flagging symbols that have self-regression tests without rival pairing.
-- **Rust Layer-1 Targets, Cases &amp; Layout/Concurrency Hints:** Parses Layer-1 Rust benchmark targets and individual case names from `crates/*/benches/*.rs`, lists every non-surface crate that still lacks a Rust benchmark suite, and scans for explicit `RowMajor` (C-order) + `ColMajor` (F-order) coverage, `RAYON_NUM_THREADS` configurability, and in-process multi-thread sweeps so dual-layout and `1T`/`4T` bench gaps are surfaced automatically on every audit run.
-- **Permanent Shrinking Ratchet (`--verify` hard gates via `tools/rust_surface_parity.py`):**
+- **Submodule `.pyi` Oracle Coverage (hard-enforced at 100.0%):** Parses all non-private `.pyi` stubs (`py-statoxide/statoxide/*.pyi`, excluding `__init__.pyi` and `_core.pyi`), cross-references exported public symbols against `py-statoxide/tests/oracles/*.py`, and hard-fails `--verify` if ANY exported `.pyi` symbol lacks an oracle test (`oracle_uncovered_count > 0`).
+- **Separated Rival-Paired vs. Self-Only Benchmark Coverage:** Audits `benches/*.py` via AST rival-import detection, reporting **Rival-Paired Benchmark Coverage** (`benches/bench_wave*.py` / `benches/bench_rivals_*.py` running head-to-head against external ecosystems) separately from **Self-Only Regression Coverage** (`benches/bench_dense_products.py`) and flagging symbols that have self-regression tests without rival pairing.
+- **Rust Layer-1 Suites, Cases &amp; Layout/Concurrency Hints:** Parses Layer-1 Rust benchmark suites and individual case names from `crates/so-bench/src/suites/*.rs`, lists every non-surface crate that still lacks a Rust benchmark suite, and scans for explicit `RowMajor` (C-order) + `ColMajor` (F-order) coverage, `RAYON_NUM_THREADS` configurability, and in-process multi-thread sweeps so dual-layout and `1T`/`4T` bench gaps are surfaced automatically on every audit run.
+- **Permanent Shrinking Ratchet &amp; Hard Gates (`--verify` via `tools/coverage_report.py` + `tools/rust_surface_parity.py`):**
   1. **Umbrella completeness:** Hard-fails if any non-surface crate in [tools/policy.toml](../../../tools/policy.toml) is missing from `crates/statoxide/src/lib.rs`.
   2. **`so-py` &harr; `.pyi` stub sync:** Hard-fails on any symbol or submodule drift between `crates/so-py/src/*.rs` and `py-statoxide/statoxide/*.pyi`.
-  3. **Python Tier-A surface parity ratchet:** Hard-fails on any newly added Rust Tier-A API (top-level item or tracked struct method) missing from `so-py` that is not explicitly documented in `TRACKED_PYTHON_TIER_A_GAPS`, **and** hard-fails on stale entries once bound so the tracked baseline strictly shrinks over time.
-  4. **Zero-direct-test Rust-only Tier-A ratchet:** Hard-fails on any newly introduced zero-direct-test Rust-only Tier-A API outside `TRACKED_ZERO_TEST_RUST_APIS`, **and** hard-fails on stale entries once tested so the baseline strictly shrinks to `0`.
+  3. **100.0% `.pyi` Symbol Oracle coverage:** Hard-fails if `oracle_uncovered_count > 0` across any non-private `.pyi` submodule.
+  4. **Zero missing enum variants in `so-py`:** Hard-fails if any exposed Tier-A/B Rust enum has unexposed variants in `crates/so-py/src/` (`enum_variant_gaps > 0`).
+  5. **Python Tier-A surface parity ratchet:** Hard-fails on any newly added Rust Tier-A API (top-level item or tracked struct method) missing from `so-py` that is not explicitly documented in `TRACKED_PYTHON_TIER_A_GAPS`, **and** hard-fails on stale entries once bound (locked at `0`).
+  6. **Zero-direct-test Rust-only Tier-A ratchet:** Hard-fails on any newly introduced zero-direct-test Rust-only Tier-A API outside `TRACKED_ZERO_TEST_RUST_APIS`, **and** hard-fails on stale entries once tested (locked at `0`).
 - **Informational Cross-Surface &amp; Dual-Layout Telemetry (non-blocking):** Records `statoxide::prelude` omissions, per-crate Layer-1 Rust Tier-A benchmark gaps, dual-layout Rust bench &amp; non-empty `RowMajor` Rust test coverage across matrix-taking crates, and optional read-only companion `r-statoxide` parity. When `../r-statoxide/DESCRIPTION` is present (or supplied via `--r-repo <path>`), strictly relative paths are scanned and embedded; in single-repo CI checkouts (or with `--no-r-repo`), `r_surface` records `{"available": false}` cleanly without failing `--verify`.
 
 ---

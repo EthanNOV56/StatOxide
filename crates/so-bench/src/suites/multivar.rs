@@ -1,0 +1,330 @@
+use std::hint::black_box;
+
+use so_core::SoRng;
+use so_dist::{ContinuousDist, GeneralizedExtremeValue, GeneralizedPareto};
+use so_linalg::{
+    Mat, MatRef, mat_ref_col_major, mat_ref_row_major, mat_to_row_major, max_asymmetry,
+};
+use so_multivar::{
+    EvtMethod, GaussianMixture, GevFit, GmmConfig, GmmCovType, GpdFit, Pca, RandomizedPca,
+    SemConfig, SemModel, SemModelSpec, ledoit_wolf_cov,
+};
+
+use crate::harness::{BenchCaseResult, RunConfig, run_case};
+
+const CRATE_NAME: &str = "so-multivar";
+const BENCH_NAME: &str = "multivar_hot";
+
+fn make_factor_matrix(n: usize, p: usize, seed: u64) -> Mat<f64> {
+    let mut rng = SoRng::seed(seed);
+    let f1: Vec<f64> = (0..n).map(|_| rng.standard_normal()).collect();
+    let f2: Vec<f64> = (0..n).map(|_| rng.standard_normal()).collect();
+    Mat::from_fn(n, p, |i, j| {
+        let load1 = 0.7 * (((j % 7) as f64) - 3.0) / 3.0;
+        let load2 = 0.5 * if j.is_multiple_of(2) { 1.0 } else { -1.0 };
+        load1 * f1[i] + load2 * f2[i] + 0.8 * rng.standard_normal()
+    })
+}
+
+fn mat_to_col_major(m: MatRef<'_, f64>) -> Vec<f64> {
+    let mut out = Vec::with_capacity(m.nrows() * m.ncols());
+    for j in 0..m.ncols() {
+        for i in 0..m.nrows() {
+            out.push(m[(i, j)]);
+        }
+    }
+    out
+}
+
+fn bench_ledoit_wolf_cov_col_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p) = if cfg.quick { (1_000, 32) } else { (4_000, 64) };
+    let x_mat = make_factor_matrix(n, p, 101);
+    let x_col_buf = mat_to_col_major(x_mat.as_ref());
+    let x_col = mat_ref_col_major(&x_col_buf, n, p).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "ledoit_wolf_cov_col_major",
+        warmup,
+        iters,
+        || {
+            let res = ledoit_wolf_cov(black_box(x_col)).map_err(|e| e.to_string())?;
+            let asym = max_asymmetry(res.covariance.as_ref()).map_err(|e| e.to_string())?;
+            let diag_ok = (0..p).all(|j| {
+                let v = res.covariance[(j, j)];
+                v.is_finite() && v > 0.0
+            });
+            if !diag_ok
+                || !res.shrinkage.is_finite()
+                || !(0.0..=1.0).contains(&res.shrinkage)
+                || !res.target_scale.is_finite()
+                || res.target_scale <= 0.0
+                || asym > 1e-12
+            {
+                return Err(format!(
+                    "ledoit_wolf_cov_col_major failed: shrink={:.4}, asym={asym:.3e}",
+                    res.shrinkage
+                ));
+            }
+            Ok(Some(asym))
+        },
+    )
+}
+
+fn bench_ledoit_wolf_cov_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p) = if cfg.quick { (1_000, 32) } else { (4_000, 64) };
+    let x_col = make_factor_matrix(n, p, 101);
+    let x_row_buf = mat_to_row_major(x_col.as_ref());
+    let x_row = mat_ref_row_major(&x_row_buf, n, p).map_err(|e| e.to_string())?;
+    let ref_res = ledoit_wolf_cov(x_col.as_ref()).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "ledoit_wolf_cov_row_major",
+        warmup,
+        iters,
+        || {
+            let res = ledoit_wolf_cov(black_box(x_row)).map_err(|e| e.to_string())?;
+            let mut max_diff = (res.shrinkage - ref_res.shrinkage)
+                .abs()
+                .max((res.target_scale - ref_res.target_scale).abs());
+            for j in 0..p {
+                for i in 0..p {
+                    max_diff =
+                        max_diff.max((res.covariance[(i, j)] - ref_res.covariance[(i, j)]).abs());
+                }
+            }
+            if !max_diff.is_finite() || max_diff > 1e-10 {
+                return Err(format!(
+                    "ledoit_wolf_cov_row_major layout parity failed: max_diff={max_diff:.3e}"
+                ));
+            }
+            Ok(Some(max_diff))
+        },
+    )
+}
+
+fn bench_gmm_full_k3_n5k_p20(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p) = if cfg.quick { (1_500, 12) } else { (5_000, 20) };
+    let mut rng = SoRng::seed(202);
+    let mut x = Mat::<f64>::zeros(n, p);
+    for i in 0..n {
+        let cluster = i % 3;
+        let common = 0.4 * rng.standard_normal();
+        for j in 0..p {
+            let shift = if j < 3 {
+                match cluster {
+                    0 => -3.5,
+                    2 => 3.5,
+                    _ => 0.0,
+                }
+            } else {
+                0.0
+            };
+            x[(i, j)] = shift + common + 0.9 * rng.standard_normal();
+        }
+    }
+    let gmm_cfg = GmmConfig {
+        n_init: if cfg.quick { 2 } else { 3 },
+        max_iter: 100,
+        tol: 1e-5,
+        reg_covar: 1e-5,
+        seed: 42,
+    };
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 7) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "gmm_full_k3_n5k_p20",
+        warmup,
+        iters,
+        || {
+            let gmm = GaussianMixture::fit(black_box(x.as_ref()), 3, GmmCovType::Full, &gmm_cfg)
+                .map_err(|e| e.to_string())?;
+            let w_sum: f64 = gmm.weights.iter().sum();
+            let w_err = (w_sum - 1.0).abs();
+            let balanced = gmm.weights.iter().all(|&w| w > 0.15 && w < 0.55);
+            if !gmm.converged
+                || !gmm.log_likelihood.is_finite()
+                || !w_err.is_finite()
+                || w_err > 1e-10
+                || !balanced
+            {
+                return Err(format!(
+                    "gmm_full_k3_n5k_p20 failed: conv={}, w_sum={w_sum:.6}, weights={:?}",
+                    gmm.converged, gmm.weights
+                ));
+            }
+            Ok(Some(w_err))
+        },
+    )
+}
+
+fn bench_randomized_pca_n5k_p32(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p, k) = if cfg.quick {
+        (1_500, 24, 6)
+    } else {
+        (5_000, 32, 8)
+    };
+    let mut rng = SoRng::seed(303);
+    let factors = Mat::from_fn(n, k, |_, _| rng.standard_normal());
+    let loadings = Mat::from_fn(k, p, |r, _| {
+        let scale = 3.0 / ((r + 1) as f64).sqrt();
+        scale * rng.standard_normal()
+    });
+    let mut x = Mat::<f64>::zeros(n, p);
+    for i in 0..n {
+        for j in 0..p {
+            let mut s = 0.0_f64;
+            for r in 0..k {
+                s += factors[(i, r)] * loadings[(r, j)];
+            }
+            x[(i, j)] = s + 0.25 * rng.standard_normal();
+        }
+    }
+    let pca_ref = Pca::fit(x.as_ref(), k, false).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "randomized_pca_n5k_p32",
+        warmup,
+        iters,
+        || {
+            let rpca = RandomizedPca::fit(black_box(x.as_ref()), k, 8, 2, 42)
+                .map_err(|e| e.to_string())?;
+            let sv_rel_err = rpca
+                .singular_values
+                .iter()
+                .zip(pca_ref.singular_values.iter())
+                .map(|(&a, &b)| (a - b).abs() / b.max(1e-12))
+                .fold(0.0_f64, f64::max);
+            if !sv_rel_err.is_finite() || sv_rel_err > 1e-2 {
+                return Err(format!(
+                    "randomized_pca_n5k_p32 accuracy failed: sv_rel_err={sv_rel_err:.3e}"
+                ));
+            }
+            Ok(Some(sv_rel_err))
+        },
+    )
+}
+
+fn bench_sem_cfa_ml_fit(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 800 } else { 2_500 };
+    let mut rng = SoRng::seed(404);
+    let mut data = Mat::<f64>::zeros(n, 6);
+    for i in 0..n {
+        let f1 = rng.standard_normal();
+        let f2 = 0.4 * f1 + (1.0 - 0.16_f64).sqrt() * rng.standard_normal();
+        data[(i, 0)] = 1.0 * f1 + 0.6 * rng.standard_normal();
+        data[(i, 1)] = 0.8 * f1 + 0.6 * rng.standard_normal();
+        data[(i, 2)] = 0.9 * f1 + 0.6 * rng.standard_normal();
+        data[(i, 3)] = 1.0 * f2 + 0.6 * rng.standard_normal();
+        data[(i, 4)] = 0.75 * f2 + 0.6 * rng.standard_normal();
+        data[(i, 5)] = 1.1 * f2 + 0.6 * rng.standard_normal();
+    }
+    let syntax = "f1 =~ x1 + x2 + x3\nf2 =~ x4 + x5 + x6";
+    let spec = SemModelSpec::parse(syntax).map_err(|e| e.to_string())?;
+    let cols = ["x1", "x2", "x3", "x4", "x5", "x6"];
+    let sem_cfg = SemConfig::default();
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "sem_cfa_ml_fit",
+        warmup,
+        iters,
+        || {
+            let fit = SemModel::fit(&spec, black_box(data.as_ref()), &cols, &sem_cfg)
+                .map_err(|e| e.to_string())?;
+            let srmr = fit.fit_indices.srmr;
+            if !fit.converged
+                || !srmr.is_finite()
+                || fit.fit_indices.cfi < 0.95
+                || fit.fit_indices.rmsea > 0.08
+                || srmr > 0.06
+            {
+                return Err(format!(
+                    "sem_cfa_ml_fit failed: conv={}, cfi={:.4}, rmsea={:.4}, srmr={srmr:.4}",
+                    fit.converged, fit.fit_indices.cfi, fit.fit_indices.rmsea
+                ));
+            }
+            Ok(Some(srmr))
+        },
+    )
+}
+
+fn bench_gev_gpd_evt_mle(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 1_000 } else { 4_000 };
+    let mut rng = SoRng::seed(505);
+    let gev_true = GeneralizedExtremeValue::new(10.0, 2.0, 0.2).map_err(|e| e.to_string())?;
+    let maxima = gev_true.sample_vec(&mut rng, n);
+
+    let gpd_true = GeneralizedPareto::new(1.0, 2.0, 0.25).map_err(|e| e.to_string())?;
+    let mut pot_data = Vec::with_capacity(2 * n);
+    for _ in 0..n {
+        pot_data.push(rng.next_f64());
+    }
+    for _ in 0..n {
+        pot_data.push(gpd_true.sample(&mut rng));
+    }
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "gev_gpd_evt_mle",
+        warmup,
+        iters,
+        || {
+            let gev = GevFit::fit(black_box(&maxima), EvtMethod::Mle).map_err(|e| e.to_string())?;
+            let gpd = GpdFit::fit(black_box(&pot_data), 1.0, EvtMethod::Mle)
+                .map_err(|e| e.to_string())?;
+            let param_err = (gev.loc - 10.0)
+                .abs()
+                .max((gev.scale - 2.0).abs())
+                .max((gev.shape - 0.2).abs())
+                .max((gpd.scale - 2.0).abs())
+                .max((gpd.shape - 0.25).abs());
+            if !gev.converged || !gpd.converged || !param_err.is_finite() || param_err > 0.45 {
+                return Err(format!(
+                    "gev_gpd_evt_mle failed: gev_conv={}, gpd_conv={}, param_err={param_err:.3e}",
+                    gev.converged, gpd.converged
+                ));
+            }
+            Ok(Some(param_err))
+        },
+    )
+}
+
+pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
+    type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
+    let cases: [CaseFn; 6] = [
+        bench_ledoit_wolf_cov_col_major,
+        bench_ledoit_wolf_cov_row_major,
+        bench_gmm_full_k3_n5k_p20,
+        bench_randomized_pca_n5k_p32,
+        bench_sem_cfa_ml_fit,
+        bench_gev_gpd_evt_mle,
+    ];
+    let mut results = Vec::with_capacity(cases.len());
+    for func in cases {
+        if let Some(res) = func(cfg)? {
+            results.push(res);
+        }
+    }
+    Ok(results)
+}

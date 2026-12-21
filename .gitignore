@@ -6,6 +6,7 @@
 # Python environments, lockfile & caches
 py-statoxide/.venv
 py-statoxide/uv.lock
+benches/.venv/
 **/__pycache__
 *.py[cod]
 .pytest_cache

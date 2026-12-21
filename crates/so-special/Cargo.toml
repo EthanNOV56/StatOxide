@@ -20,7 +20,3 @@ workspace = true
 
 [lib]
 bench = false
-
-[[bench]]
-name = "special_kernels"
-harness = false

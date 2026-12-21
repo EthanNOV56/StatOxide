@@ -3,20 +3,21 @@
 
 Zero-dependency stdlib Python 3.11+ script that inventories:
   1. Authoritative workspace crates and 3-tier topology from `tools/policy.toml`
-  2. Rust Layer-1 benchmark targets (`crates/*/benches/*.rs`), parsed benchmark
-     case names, `Cargo.toml` `[[bench]]` declarations, and layout/concurrency hints
-  3. Python benchmark scripts (`py-statoxide/benches/*.py`)
+  2. Unified pure-Rust Layer-1 benchmark suites (`crates/so-bench/src/suites/*.rs`),
+     parsed benchmark case names, and layout/concurrency hints
+  3. Python benchmark scripts (`benches/*.py`)
   4. Python exported symbol counts and AST-based symbol-level Oracle & Python-bench
      coverage across all non-private `.pyi` submodules (`py-statoxide/statoxide/*.pyi`,
-     excluding `__init__.pyi` / `_core.pyi`)
+     excluding `__init__.pyi` / `_core.pyi`) — hard-enforced at 100.0% in `--verify`
   5. Oracle verification test files and test functions (`py-statoxide/tests/oracles/`)
   6. `docs/developer/roadmap/coverage-matrix.md` crate registry completeness and
      machine-parseable status tag breakdown (`[Shipped]`, `[Partial]`,
      `[Gap:P0]`, `[Gap:P1]`, `[Gap:P2]`, `[Anti-Goal]`)
   7. Mechanical Rust public API & cross-surface parity (`tools/rust_surface_parity.py`),
      enforcing permanent shrinking ratchets on `statoxide` umbrella re-exports,
-     `so-py` <-> `.pyi` stub sync, Python Tier-A gaps, and zero-direct-test Rust-only
-     Tier-A APIs, plus optional read-only companion `r-statoxide` parity
+     `so-py` <-> `.pyi` stub sync, zero missing enum variants in `so-py`, Python
+     Tier-A gaps, and zero-direct-test Rust-only Tier-A APIs, plus optional read-only
+     companion `r-statoxide` parity
 
 Usage:
     python3 tools/coverage_report.py
@@ -66,6 +67,13 @@ RE_HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
 RE_MD_SEP_CELL = re.compile(r"^:?-{3,}:?$")
 
 RE_RUST_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', re.DOTALL)
+RE_RUST_UNIFIED_RUN_CASE = re.compile(
+    r"\brun_case\s*\(\s*[^,]+,\s*"
+    r'(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_:]*)\s*,\s*'
+    r'(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_:]*)\s*,\s*'
+    r'"([^"]+)"',
+    re.DOTALL,
+)
 RE_RUST_RUN_CASE = re.compile(r'\b(?:run_case|bench_case)\s*\(\s*"([^"]+)"')
 RE_RUST_CRITERION_CASE = re.compile(
     r'(?:\.bench_function\s*\(\s*|BenchmarkId::new\s*\(\s*)"([^"]+)"'
@@ -194,12 +202,19 @@ def _dedupe_preserve_order(items: list[str]) -> list[str]:
     return out
 
 
-def _analyze_rust_bench_file(repo_root: Path, rel_path: str) -> dict[str, Any]:
-    """Parse case names and layout/concurrency hints from a Rust benchmark file."""
+def _analyze_rust_bench_file(
+    repo_root: Path,
+    rel_path: str,
+    *,
+    unified_rayon_configurable: bool = False,
+) -> dict[str, Any]:
+    """Parse case names and layout/concurrency hints from a Rust benchmark suite file."""
     path = repo_root / rel_path
     code = _strip_rust_comments(path.read_text(encoding="utf-8"))
 
-    cases = _dedupe_preserve_order(RE_RUST_RUN_CASE.findall(code))
+    cases = _dedupe_preserve_order(RE_RUST_UNIFIED_RUN_CASE.findall(code))
+    if not cases:
+        cases = _dedupe_preserve_order(RE_RUST_RUN_CASE.findall(code))
     if not cases:
         cases = _dedupe_preserve_order(RE_RUST_CRITERION_CASE.findall(code))
     if not cases:
@@ -212,7 +227,7 @@ def _analyze_rust_bench_file(repo_root: Path, rel_path: str) -> dict[str, Any]:
     has_col_major = bool(RE_RUST_COL_MAJOR.search(code)) or any(
         "col_major" in c or "f_order" in c or "col_and_row" in c for c in lower_cases
     )
-    respects_rayon_threads = '"RAYON_NUM_THREADS"' in code
+    respects_rayon_threads = unified_rayon_configurable or ('"RAYON_NUM_THREADS"' in code)
     has_thread_case_pair = any("1t" in c for c in lower_cases) and any(
         "4t" in c for c in lower_cases
     )
@@ -231,13 +246,30 @@ def _analyze_rust_bench_file(repo_root: Path, rel_path: str) -> dict[str, Any]:
 
 
 def scan_rust_benches(repo_root: Path, crate_tiers: dict[str, str]) -> dict[str, Any]:
-    """Scan Rust `crates/*/benches/*.rs` files, case names, and `Cargo.toml` `[[bench]]` entries."""
+    """Scan unified Rust Layer-1 suites (`crates/so-bench/src/suites/*.rs`) mapped to crates."""
     per_crate: dict[str, dict[str, Any]] = {}
     missing_declared: list[dict[str, str]] = []
     missing_crates: list[str] = []
     total_bench_files = 0
     total_bench_cases = 0
     total_declared_benches = 0
+
+    suites_dir = repo_root / "crates" / "so-bench" / "src" / "suites"
+    so_bench_main = repo_root / "crates" / "so-bench" / "src" / "main.rs"
+    unified_rayon_configurable = (
+        so_bench_main.is_file()
+        and '"RAYON_NUM_THREADS"' in so_bench_main.read_text(encoding="utf-8")
+    )
+
+    suite_by_crate: dict[str, list[str]] = {}
+    if suites_dir.is_dir():
+        for path in sorted(suites_dir.glob("*.rs")):
+            if path.stem == "mod":
+                continue
+            target_crate = f"so-{path.stem}"
+            suite_by_crate.setdefault(target_crate, []).append(
+                path.relative_to(repo_root).as_posix()
+            )
 
     for crate, tier in crate_tiers.items():
         crate_dir = repo_root / "crates" / crate
@@ -247,7 +279,7 @@ def scan_rust_benches(repo_root: Path, crate_tiers: dict[str, str]) -> dict[str,
         if not cargo_toml.is_file():
             missing_crates.append(crate)
 
-        discovered_files: list[str] = []
+        discovered_files: list[str] = list(suite_by_crate.get(crate, []))
         if benches_dir.is_dir():
             for path in sorted(benches_dir.glob("*.rs")):
                 discovered_files.append(path.relative_to(repo_root).as_posix())
@@ -302,11 +334,19 @@ def scan_rust_benches(repo_root: Path, crate_tiers: dict[str, str]) -> dict[str,
                         }
                     )
 
-        # Combine discovered files and existing explicit-path declared benches without duplicates.
         existing_paths = sorted(
             set(discovered_files) | {d["path"] for d in declared if d["exists"]}
         )
-        bench_details = [_analyze_rust_bench_file(repo_root, rel) for rel in existing_paths]
+        bench_details = [
+            _analyze_rust_bench_file(
+                repo_root,
+                rel,
+                unified_rayon_configurable=(
+                    unified_rayon_configurable and rel.startswith("crates/so-bench/src/suites/")
+                ),
+            )
+            for rel in existing_paths
+        ]
         crate_cases = [case for detail in bench_details for case in detail["cases"]]
 
         total_bench_files += len(existing_paths)
@@ -373,8 +413,8 @@ def _detect_external_rivals(path: Path) -> list[str]:
 
 
 def scan_python_benches(repo_root: Path) -> dict[str, Any]:
-    """Scan `py-statoxide/benches/*.py` separating rival-paired, self-only, and helper modules."""
-    benches_dir = repo_root / "py-statoxide" / "benches"
+    """Scan `benches/*.py` separating rival-paired, self-only, and helper modules."""
+    benches_dir = repo_root / "benches"
     scripts: list[str] = []
     rival_paired_scripts: list[str] = []
     self_only_scripts: list[str] = []
@@ -1174,11 +1214,21 @@ def collect_report(
     if coverage_matrix["present"] and coverage_matrix["total_tagged_items"] == 0:
         errors.append(f"{coverage_matrix['path']} contains zero valid status tags")
     if rust_benches["total_bench_files"] == 0:
-        errors.append("zero Rust benchmarks found under crates/*/benches/*.rs")
+        errors.append("zero Rust benchmark suites found under crates/so-bench/src/suites/*.rs")
     for missing in rust_benches["missing_declared_benches"]:
         errors.append(
             f"declared Rust bench `{missing['name']}` in `{missing['crate']}` "
             f"missing file `{missing['expected_path']}`"
+        )
+    if symbol_audit["oracle_uncovered_count"] > 0:
+        uncov_details = "; ".join(
+            f"{mod}: {', '.join(syms)}"
+            for mod, syms in sorted(symbol_audit["oracle_uncovered_by_module"].items())
+        )
+        errors.append(
+            f"incomplete .pyi Symbol Oracle coverage "
+            f"({symbol_audit['oracle_covered_symbols']}/{symbol_audit['total_symbols']}, "
+            f"{symbol_audit['oracle_coverage_pct']:.2f}% < 100.0%): {uncov_details}"
         )
     errors.extend(parity["ratchet"]["errors"])
 
@@ -1354,7 +1404,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"`{sa['rival_paired_bench_covered_symbols']} / {sa['total_symbols']}` "
             f"(`{sa['rival_paired_bench_coverage_pct']:.2f}%`) across "
             f"`{len(sa['rival_paired_scripts'])}` rival-paired scripts "
-            "(`py-statoxide/benches/bench_wave*.py` / `bench_rival*.py`)."
+            "(`benches/bench_wave*.py` / `benches/bench_rivals_*.py`)."
         ),
         (
             f"- **Self-Only Regression Coverage (excluded from rival-paired count):** "
@@ -1377,14 +1427,14 @@ def render_markdown(report: dict[str, Any]) -> str:
         (
             f"- **Non-Surface Rust Layer-1 Bench Coverage:** "
             f"`{rba['non_surface_crates_with_benches']} / {rba['non_surface_crates_total']}` "
-            f"crates (`{rba['total_targets']}` targets, `{rba['total_cases']}` parsed cases). "
+            f"crates (`{rba['total_targets']}` suites, `{rba['total_cases']}` parsed cases). "
             + (
-                "Missing `crates/*/benches/*.rs` suites "
+                "Missing `crates/so-bench/src/suites/*.rs` suites "
                 f"({len(rba['non_surface_crates_missing_benches'])}): "
                 + ", ".join(f"`{c}`" for c in rba["non_surface_crates_missing_benches"])
                 + "."
                 if rba["non_surface_crates_missing_benches"]
-                else "All non-surface crates have a Rust benchmark suite."
+                else "All non-surface crates have a unified Rust Layer-1 benchmark suite."
             )
         ),
         f"- **Layout & Concurrency Audit Hint:** {lca['hint']}",
@@ -1643,9 +1693,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=(
             "Exit non-zero if any crate in tools/policy.toml is missing from "
             "docs/developer/roadmap/coverage-matrix.md or crates/statoxide/src/lib.rs, "
-            "if declared bench files fail to exist, if so-py <-> .pyi stubs drift, "
-            "or if the Rust/Python Tier-A or zero-direct-test ratchets regress or contain "
-            "stale entries."
+            "if .pyi Symbol Oracle coverage is below 100.0%%, if so-py has missing enum "
+            "variants on exposed enums, if declared bench files fail to exist, if "
+            "so-py <-> .pyi stubs drift, or if the Rust/Python Tier-A or zero-direct-test "
+            "ratchets regress or contain stale entries."
         ),
     )
     r_group = parser.add_mutually_exclusive_group()

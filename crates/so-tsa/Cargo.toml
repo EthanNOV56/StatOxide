@@ -28,7 +28,3 @@ workspace = true
 
 [lib]
 bench = false
-
-[[bench]]
-name = "tsa_hot"
-harness = false

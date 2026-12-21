@@ -25,7 +25,3 @@ workspace = true
 
 [lib]
 bench = false
-
-[[bench]]
-name = "core_kernels"
-harness = false

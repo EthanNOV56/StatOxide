@@ -31,7 +31,3 @@ workspace = true
 
 [lib]
 bench = false
-
-[[bench]]
-name = "multivar_hot"
-harness = false

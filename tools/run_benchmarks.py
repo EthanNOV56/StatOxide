@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-HARNESS_PATH = REPO_ROOT / "py-statoxide" / "benches" / "harness.py"
+HARNESS_PATH = REPO_ROOT / "benches" / "harness.py"
 DEFAULT_JSON_OUT = Path("target/benches/latest.json")
 DEFAULT_MD_OUT = Path("target/benches/latest.md")
 
@@ -41,10 +41,17 @@ RE_DENSE_LINE = re.compile(
     r"(?:\s+max_abs_diff=(?P<err>[0-9eE.+\-a-zA-Z]+))?\s*$"
 )
 RE_MISSING_MOD = re.compile(r"ModuleNotFoundError:\s+No module named ['\"]([^'\"]+)['\"]")
+RE_HOME_PATH = re.compile(
+    r"/(?:home|Users)/[A-Za-z0-9._-]+/|[A-Za-z]:[/\\]Users[/\\][A-Za-z0-9._-]+[/\\]",
+    re.IGNORECASE,
+)
+RE_HOST_SPECIFIC_RUSTFLAGS = re.compile(
+    r"target-cpu\s*=|\+(?:avx|avx2|avx512|fma|sse4|neon|sve)", re.IGNORECASE
+)
 
 
 def _load_harness_module() -> Any:
-    """Dynamically load `py-statoxide/benches/harness.py` without external deps."""
+    """Dynamically load `benches/harness.py` without external deps."""
     spec = importlib.util.spec_from_file_location("statoxide_bench_harness", HARNESS_PATH)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"failed to load benchmark harness at {HARNESS_PATH}")
@@ -56,6 +63,23 @@ def _load_harness_module() -> Any:
 
 HARNESS = _load_harness_module()
 BenchRecord = HARNESS.BenchRecord
+
+
+def _sanitize_oss_text(text: str) -> str:
+    """Strip any local user home-directory prefixes from emitted metadata strings."""
+    return RE_HOME_PATH.sub("<redacted>/", text)
+
+
+def _uv_subprocess_env(repo_root: Path, base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Prepare subprocess env for `uv run --project benches`, honoring `UV_PROJECT_ENVIRONMENT`."""
+    env = dict(os.environ if base_env is None else base_env)
+    raw_override = env.get("UV_PROJECT_ENVIRONMENT", "").strip()
+    if raw_override:
+        p = Path(raw_override)
+        if not p.is_absolute():
+            p = (repo_root / p).resolve()
+        env["UV_PROJECT_ENVIRONMENT"] = str(p)
+    return env
 
 
 def _git_metadata(repo_root: Path) -> tuple[str, bool]:
@@ -87,22 +111,180 @@ def _git_metadata(repo_root: Path) -> tuple[str, bool]:
     return sha, dirty
 
 
-def _probe_available_rivals(repo_root: Path) -> dict[str, Any]:
-    """Probe rival libraries inside `py-statoxide`'s `uv` environment, with local fallback."""
+def _collect_hardware_metadata() -> dict[str, Any]:
+    """Collect OSS-clean hardware specs (CPU model, physical/logical cores, RAM, OS/arch)."""
+    cpu_model = "unknown"
+    physical_cores: int | None = None
+    ram_total_gib: float | None = None
+
+    cpuinfo = Path("/proc/cpuinfo")
+    if cpuinfo.is_file():
+        try:
+            text = cpuinfo.read_text(encoding="utf-8", errors="replace")
+            for key in ("model name", "Hardware", "Processor"):
+                for line in text.splitlines():
+                    if ":" in line:
+                        lhs, rhs = line.split(":", 1)
+                        if lhs.strip().lower() == key.lower() and rhs.strip():
+                            cpu_model = rhs.strip()
+                            break
+                if cpu_model != "unknown":
+                    break
+
+            core_pairs: set[tuple[str, str]] = set()
+            cur_phys: str | None = None
+            cur_core: str | None = None
+            fallback_cores: int | None = None
+            for line in [*text.splitlines(), ""]:
+                if not line.strip():
+                    if cur_phys is not None and cur_core is not None:
+                        core_pairs.add((cur_phys, cur_core))
+                    cur_phys = None
+                    cur_core = None
+                    continue
+                if ":" in line:
+                    lhs, rhs = line.split(":", 1)
+                    k = lhs.strip().lower()
+                    v = rhs.strip()
+                    if k == "physical id":
+                        cur_phys = v
+                    elif k == "core id":
+                        cur_core = v
+                    elif k == "cpu cores" and v.isdigit() and fallback_cores is None:
+                        fallback_cores = int(v)
+            if core_pairs:
+                physical_cores = len(core_pairs)
+            elif fallback_cores is not None:
+                physical_cores = fallback_cores
+        except OSError:
+            pass
+    elif sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                cpu_model = proc.stdout.strip()
+            p_cores = subprocess.run(
+                ["sysctl", "-n", "hw.physicalcpu"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            if p_cores.returncode == 0 and p_cores.stdout.strip().isdigit():
+                physical_cores = int(p_cores.stdout.strip())
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    if cpu_model == "unknown":
+        proc_name = platform.processor().strip()
+        if proc_name:
+            cpu_model = proc_name
+
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            for line in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        ram_total_gib = round(int(parts[1]) / (1024.0 * 1024.0), 2)
+                    break
+        except OSError:
+            pass
+
+    return {
+        "cpu_model": _sanitize_oss_text(cpu_model),
+        "physical_cores": physical_cores,
+        "logical_cores": os.cpu_count(),
+        "ram_total_gib": ram_total_gib,
+        "os": f"{platform.system()} {platform.release()}",
+        "arch": platform.machine(),
+    }
+
+
+def _collect_toolchain_metadata(
+    repo_root: Path,
+    *,
+    threads: int,
+    py_env_version: str | None,
+) -> dict[str, Any]:
+    """Collect OSS-clean toolchain, build profile, RUSTFLAGS portability, and thread metadata."""
+    rustc_version = "unknown"
+    try:
+        proc = subprocess.run(
+            ["rustc", "--version"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            rustc_version = proc.stdout.strip().splitlines()[0].strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+    statoxide_version = "unknown"
+    build_profile = "release"
+    cargo_toml = repo_root / "Cargo.toml"
+    if cargo_toml.is_file():
+        try:
+            manifest = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+            statoxide_version = str(
+                manifest.get("workspace", {}).get("package", {}).get("version", "unknown")
+            )
+            rel_prof = manifest.get("profile", {}).get("release", {})
+            if isinstance(rel_prof, dict) and rel_prof:
+                opts = ", ".join(f"{k}={v}" for k, v in sorted(rel_prof.items()))
+                build_profile = f"release ({opts})"
+        except (OSError, tomllib.TOMLDecodeError):
+            pass
+
+    raw_rustflags = os.environ.get("RUSTFLAGS", "").strip()
+    if not raw_rustflags:
+        rustflags_display = "portable (unset)"
+        portable_build = True
+    else:
+        rustflags_display = _sanitize_oss_text(raw_rustflags)
+        portable_build = not bool(RE_HOST_SPECIFIC_RUSTFLAGS.search(raw_rustflags))
+
+    return {
+        "statoxide_version": statoxide_version,
+        "rustc_version": rustc_version,
+        "build_profile": build_profile,
+        "rustflags": rustflags_display,
+        "portable_build": portable_build,
+        "python_version": py_env_version or platform.python_version(),
+        "symmetric_thread_budget": threads,
+        "pinned_thread_env_vars": list(HARNESS.THREAD_ENV_VARS),
+    }
+
+
+def _probe_available_rivals(repo_root: Path) -> tuple[dict[str, Any], str | None]:
+    """Probe rival libraries inside `benches`'s `uv` environment, with local fallback."""
     probe_code = (
-        "import importlib.util, json, pathlib, sys; "
-        "p = pathlib.Path('py-statoxide/benches/harness.py').resolve(); "
+        "import importlib.util, json, pathlib, platform, sys; "
+        "p = pathlib.Path('benches/harness.py').resolve(); "
         "spec = importlib.util.spec_from_file_location('_so_harness', p); "
         "mod = importlib.util.module_from_spec(spec); "
         "sys.modules[spec.name] = mod; "
         "spec.loader.exec_module(mod); "
-        "print(json.dumps(mod.detect_rivals()))"
+        "print(json.dumps({'rivals': mod.detect_rivals(), "
+        "'python_version': platform.python_version()}))"
     )
-    cmd = ["uv", "run", "--project", "py-statoxide", "--no-sync", "python", "-c", probe_code]
+    cmd = ["uv", "run", "--project", "benches", "--no-sync", "python", "-c", probe_code]
+    env = _uv_subprocess_env(repo_root)
     try:
         proc = subprocess.run(
             cmd,
             cwd=repo_root,
+            env=env,
             capture_output=True,
             text=True,
             timeout=15.0,
@@ -111,11 +293,14 @@ def _probe_available_rivals(repo_root: Path) -> dict[str, Any]:
         if proc.returncode == 0 and proc.stdout.strip():
             last_line = proc.stdout.strip().splitlines()[-1]
             data = json.loads(last_line)
-            if isinstance(data, dict) and "python" in data and "cli" in data:
-                return data
+            if isinstance(data, dict) and isinstance(data.get("rivals"), dict):
+                rivals = data["rivals"]
+                if "python" in rivals and "cli" in rivals:
+                    py_ver = data.get("python_version")
+                    return rivals, str(py_ver) if py_ver else None
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
         pass
-    return HARNESS.detect_rivals()
+    return HARNESS.detect_rivals(), None
 
 
 def _parse_float(val: Any) -> tuple[float | None, bool]:
@@ -138,32 +323,17 @@ def _matches_filter(substr: str | None, *fields: str) -> bool:
     return any(needle in field.lower() for field in fields)
 
 
-def discover_rust_benches(repo_root: Path) -> list[tuple[str, str]]:
-    """Discover `(crate, bench_name)` pairs for `harness = false` `[[bench]]` targets.
-
-    Excludes `so-py` (PyO3 cdylib) and skips default `libtest` targets (`harness = true`)
-    so Cargo does not pass `--json`/`--quick` to crates without custom Layer-1 bench harnesses.
-    """
-    targets: list[tuple[str, str]] = []
-    crates_dir = repo_root / "crates"
-    if not crates_dir.is_dir():
-        return targets
-
-    for cargo_toml in sorted(crates_dir.glob("*/Cargo.toml")):
-        with cargo_toml.open("rb") as fh:
-            manifest = tomllib.load(fh)
-        pkg_name = str(manifest.get("package", {}).get("name", cargo_toml.parent.name))
-        if pkg_name == "so-py":
-            continue
-        for entry in manifest.get("bench", []):
-            if not isinstance(entry, dict):
-                continue
-            if entry.get("harness", True) is not False:
-                continue
-            bench_name = str(entry.get("name", "")).strip()
-            if bench_name:
-                targets.append((pkg_name, bench_name))
-    return targets
+def _so_bench_binary_path(repo_root: Path) -> Path:
+    """Resolve the release `so-bench` executable path, honoring `CARGO_TARGET_DIR`."""
+    raw_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if raw_target:
+        target_dir = Path(raw_target)
+        if not target_dir.is_absolute():
+            target_dir = repo_root / target_dir
+    else:
+        target_dir = repo_root / "target"
+    exe = "so-bench.exe" if os.name == "nt" else "so-bench"
+    return target_dir / "release" / exe
 
 
 def run_rust_layer(
@@ -173,15 +343,28 @@ def run_rust_layer(
     threads: int,
     filter_substr: str | None,
 ) -> tuple[list[Any], bool]:
-    """Execute Rust Layer-1 benchmarks via `cargo bench` and parse `BENCH_JSON:` lines."""
-    discovered = discover_rust_benches(repo_root)
-    if not discovered:
+    """Build and run the unified pure-Rust `crates/so-bench` binary and parse `BENCH_JSON:`."""
+    env = HARNESS.pinned_thread_env(threads)
+    env["CARGO_BUILD_JOBS"] = "4"
+
+    build_cmd = ["cargo", "build", "--release", "-p", "so-bench"]
+    sys.stderr.write(f"[rust] building: {' '.join(build_cmd)}\n")
+    try:
+        build_proc = subprocess.run(
+            build_cmd,
+            cwd=repo_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
         return (
             [
                 BenchRecord(
                     layer="rust",
-                    domain="workspace",
-                    workload="rust_bench_discovery",
+                    domain="so-bench",
+                    workload="cargo_build",
                     library="statoxide",
                     n_threads=threads,
                     median_us=None,
@@ -190,47 +373,75 @@ def run_rust_layer(
                     peak_rss_kib=None,
                     max_abs_err=None,
                     rel_err=None,
-                    status="skipped",
-                    notes="no harness=false [[bench]] targets declared under crates/*/Cargo.toml",
+                    status="failed",
+                    notes=f"failed to invoke cargo: {exc}",
                 )
             ],
-            True,
+            False,
         )
 
-    selected = discovered
-    forward_case_filter = filter_substr
-    if filter_substr:
-        needle = filter_substr.lower()
-        target_matches = [
-            (crate, bench)
-            for crate, bench in discovered
-            if needle in crate.lower() or needle in bench.lower()
-        ]
-        if target_matches:
-            selected = target_matches
-            forward_case_filter = None
+    if build_proc.returncode != 0:
+        err_tail = (build_proc.stderr or build_proc.stdout or "").strip().splitlines()
+        excerpt = err_tail[-1][:160] if err_tail else f"exit code {build_proc.returncode}"
+        return (
+            [
+                BenchRecord(
+                    layer="rust",
+                    domain="so-bench",
+                    workload="cargo_build",
+                    library="statoxide",
+                    n_threads=threads,
+                    median_us=None,
+                    iqr_us=None,
+                    min_us=None,
+                    peak_rss_kib=None,
+                    max_abs_err=None,
+                    rel_err=None,
+                    status="failed",
+                    notes=f"cargo build -p so-bench exited with {build_proc.returncode}: {excerpt}",
+                )
+            ],
+            False,
+        )
 
-    cmd = ["cargo", "bench"]
-    seen_crates: set[str] = set()
-    for crate, _bench in selected:
-        if crate not in seen_crates:
-            seen_crates.add(crate)
-            cmd.extend(["-p", crate])
-    for _crate, bench in selected:
-        cmd.extend(["--bench", bench])
-    cmd.extend(["--", "--json"])
+    bin_path = _so_bench_binary_path(repo_root)
+    if not bin_path.is_file():
+        return (
+            [
+                BenchRecord(
+                    layer="rust",
+                    domain="so-bench",
+                    workload="so_bench_binary",
+                    library="statoxide",
+                    n_threads=threads,
+                    median_us=None,
+                    iqr_us=None,
+                    min_us=None,
+                    peak_rss_kib=None,
+                    max_abs_err=None,
+                    rel_err=None,
+                    status="failed",
+                    notes="compiled so-bench release binary not found after cargo build",
+                )
+            ],
+            False,
+        )
+
+    run_cmd = [str(bin_path), "--suite", "all", "--threads", str(threads), "--json"]
     if quick:
-        cmd.append("--quick")
-    if forward_case_filter:
-        cmd.extend(["--filter", forward_case_filter])
+        run_cmd.append("--quick")
+    if filter_substr:
+        run_cmd.extend(["--filter", filter_substr])
 
-    env = HARNESS.pinned_thread_env(threads)
-    env["CARGO_BUILD_JOBS"] = "4"
-
-    sys.stderr.write(f"[rust] running: {' '.join(cmd)}\n")
+    disp_bin = (
+        bin_path.relative_to(repo_root).as_posix()
+        if bin_path.is_relative_to(repo_root)
+        else bin_path.name
+    )
+    sys.stderr.write(f"[rust] running: {' '.join([disp_bin, *run_cmd[1:]])}\n")
     try:
         proc = subprocess.run(
-            cmd,
+            run_cmd,
             cwd=repo_root,
             env=env,
             capture_output=True,
@@ -240,8 +451,8 @@ def run_rust_layer(
     except OSError as exc:
         rec = BenchRecord(
             layer="rust",
-            domain="workspace",
-            workload="cargo_bench",
+            domain="so-bench",
+            workload="so_bench_exec",
             library="statoxide",
             n_threads=threads,
             median_us=None,
@@ -251,7 +462,7 @@ def run_rust_layer(
             max_abs_err=None,
             rel_err=None,
             status="failed",
-            notes=f"failed to invoke cargo: {exc}",
+            notes=f"failed to execute so-bench binary: {exc}",
         )
         return [rec], False
 
@@ -270,7 +481,7 @@ def run_rust_layer(
             records.append(
                 BenchRecord(
                     layer="rust",
-                    domain="workspace",
+                    domain="so-bench",
                     workload="invalid_bench_json",
                     library="statoxide",
                     n_threads=threads,
@@ -337,8 +548,8 @@ def run_rust_layer(
         records.append(
             BenchRecord(
                 layer="rust",
-                domain="workspace",
-                workload="cargo_bench_exit",
+                domain="so-bench",
+                workload="so_bench_exit",
                 library="statoxide",
                 n_threads=threads,
                 median_us=None,
@@ -348,7 +559,7 @@ def run_rust_layer(
                 max_abs_err=None,
                 rel_err=None,
                 status="failed",
-                notes=f"cargo bench exited with {proc.returncode}: {excerpt}",
+                notes=f"so-bench exited with {proc.returncode}: {excerpt}",
             )
         )
 
@@ -361,7 +572,7 @@ def _run_py_dense_products(
     threads: int,
     filter_substr: str | None,
 ) -> tuple[list[Any], bool]:
-    script = repo_root / "py-statoxide" / "benches" / "bench_dense_products.py"
+    script = repo_root / "benches" / "bench_dense_products.py"
     if not script.is_file():
         return (
             [
@@ -389,12 +600,12 @@ def _run_py_dense_products(
         "uv",
         "run",
         "--project",
-        "py-statoxide",
+        "benches",
         "--no-sync",
         "python",
         rel_script,
     ]
-    env = HARNESS.pinned_thread_env(threads)
+    env = _uv_subprocess_env(repo_root, HARNESS.pinned_thread_env(threads))
     sys.stderr.write(f"[py] running: {' '.join(cmd)}\n")
     try:
         proc = subprocess.run(
@@ -516,9 +727,9 @@ def _run_py_wave_scripts(
     threads: int,
     filter_substr: str | None,
 ) -> tuple[list[Any], bool]:
-    benches_dir = repo_root / "py-statoxide" / "benches"
+    benches_dir = repo_root / "benches"
     scripts = sorted(
-        set(benches_dir.glob("bench_wave*.py")) | set(benches_dir.glob("bench_rivals_*.py"))
+        p for p in benches_dir.glob("bench_*.py") if p.name != "bench_dense_products.py"
     )
     if not scripts:
         return (
@@ -536,13 +747,13 @@ def _run_py_wave_scripts(
                     max_abs_err=None,
                     rel_err=None,
                     status="skipped",
-                    notes="no py-statoxide/benches/bench_wave*.py or bench_rivals_*.py scripts found",
+                    notes="no benches/bench_*.py rival/wave scripts found",
                 )
             ],
             True,
         )
 
-    env = HARNESS.pinned_thread_env(threads)
+    env = _uv_subprocess_env(repo_root, HARNESS.pinned_thread_env(threads))
     records: list[Any] = []
     overall_ok = True
 
@@ -553,7 +764,7 @@ def _run_py_wave_scripts(
             "uv",
             "run",
             "--project",
-            "py-statoxide",
+            "benches",
             "--no-sync",
             "python",
             rel_script,
@@ -860,16 +1071,37 @@ def render_markdown_report(metadata: dict[str, Any], records: list[Any]) -> str:
     ]
 
     summary = metadata["summary"]
+    hw = metadata.get("hardware", {})
+    tc = metadata.get("toolchain", {})
+    phys_cores = hw.get("physical_cores")
+    log_cores = hw.get("logical_cores", metadata.get("cpu_count"))
+    cores_desc = (
+        f"{phys_cores} physical / {log_cores} logical cores"
+        if phys_cores is not None
+        else f"{log_cores} logical cores"
+    )
+    ram_gib = hw.get("ram_total_gib")
+    ram_desc = f"{ram_gib:.2f} GiB" if isinstance(ram_gib, (int, float)) else "unknown"
+    os_desc = f"{hw.get('os', metadata.get('platform', 'unknown'))} ({hw.get('arch', metadata.get('machine', 'unknown'))})"
+    portable_tag = "portable" if tc.get("portable_build", True) else "NON-PORTABLE"
+
     lines: list[str] = [
         "# StatOxide Benchmark Report",
         "",
         f"- **Timestamp (UTC):** `{metadata['timestamp_utc']}`",
-        f"- **Git SHA:** `{metadata['git_sha']}`"
+        f"- **StatOxide / Git:** `v{tc.get('statoxide_version', 'unknown')}` @ `{metadata['git_sha']}`"
         + (" *(dirty working tree)*" if metadata.get("git_dirty") else ""),
-        f"- **Platform:** `{metadata['platform']}` (`{metadata['cpu_count']}` CPUs)",
+        f"- **Hardware:** `{hw.get('cpu_model', 'unknown')}` | `{cores_desc}` | RAM `{ram_desc}` | `{os_desc}`",
         (
-            f"- **Layer / Mode:** `{metadata['layer']}` "
-            f"(`{'quick' if metadata['quick'] else 'full'}`, threads=`{metadata['threads']}`)"
+            f"- **Toolchain & Build Profile:** `{tc.get('rustc_version', 'unknown')}` | "
+            f"`{tc.get('build_profile', 'release')}` | "
+            f"RUSTFLAGS=`{tc.get('rustflags', 'portable (unset)')}` (`{portable_tag}`) | "
+            f"Python `{tc.get('python_version', metadata.get('python_version', 'unknown'))}`"
+        ),
+        (
+            f"- **Symmetric Thread Budget & Mode:** `{metadata['threads']}` thread(s) "
+            "(pinned across Rayon/OpenMP/OpenBLAS/MKL/vecLib/Numba) | "
+            f"layer=`{metadata['layer']}` (`{'quick' if metadata['quick'] else 'full'}`)"
         ),
         (
             f"- **Summary:** total=`{summary['total']}`, ok=`{summary['ok']}`, "
@@ -1004,7 +1236,11 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.monotonic()
 
     git_sha, git_dirty = _git_metadata(REPO_ROOT)
-    rivals = _probe_available_rivals(REPO_ROOT)
+    rivals, py_env_version = _probe_available_rivals(REPO_ROOT)
+    hardware = _collect_hardware_metadata()
+    toolchain = _collect_toolchain_metadata(
+        REPO_ROOT, threads=args.threads, py_env_version=py_env_version
+    )
 
     records: list[Any] = []
     run_ok = True
@@ -1078,10 +1314,12 @@ def main(argv: list[str] | None = None) -> int:
         "timestamp_utc": datetime.now(UTC).isoformat(),
         "git_sha": git_sha,
         "git_dirty": git_dirty,
-        "platform": platform.platform(),
-        "machine": platform.machine(),
-        "python_version": platform.python_version(),
-        "cpu_count": os.cpu_count(),
+        "hardware": hardware,
+        "toolchain": toolchain,
+        "platform": hardware["os"],
+        "machine": hardware["arch"],
+        "python_version": toolchain["python_version"],
+        "cpu_count": hardware["logical_cores"],
         "threads": args.threads,
         "layer": args.layer,
         "quick": args.quick,
