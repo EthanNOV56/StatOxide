@@ -351,16 +351,16 @@ pub(crate) fn validate_design_inner(
 
             let mut first_uncertainty: Option<(&str, &str)> = None;
             for leaf_record in inner.leaves() {
-                let leaf = leaf_record.info();
-                if let Some(ref restriction) = leaf.cr0_restriction {
+                let leaf_label = leaf_record.label();
+                if let Some(restriction) = leaf_record.cr0_restriction() {
                     match restriction.kind {
                         Cr0RestrictionKind::InsufficientIndependentClusters {
                             effective_clusters,
                         } => {
                             return Err(SoError::InsufficientObservations {
                                 context: format!(
-                                    "CR0 rejected for participating leaf `{}`: {}",
-                                    leaf.label, restriction.reason
+                                    "CR0 rejected for participating leaf `{leaf_label}`: {}",
+                                    restriction.reason
                                 ),
                                 required: 2,
                                 actual: effective_clusters,
@@ -368,18 +368,16 @@ pub(crate) fn validate_design_inner(
                         }
                         Cr0RestrictionKind::NumericalUncertainty => {
                             if first_uncertainty.is_none() {
-                                first_uncertainty =
-                                    Some((leaf.label.as_str(), restriction.reason.as_str()));
+                                first_uncertainty = Some((leaf_label, restriction.reason.as_str()));
                             }
                         }
                     }
                 }
-                let leaf_clusters = leaf.active_clusters.unwrap_or(0);
+                let leaf_clusters = leaf_record.active_clusters().unwrap_or(0);
                 if leaf_clusters < 2 {
                     return Err(SoError::InsufficientObservations {
                         context: format!(
-                            "CR0 requires at least 2 active clusters for participating leaf `{}`",
-                            leaf.label
+                            "CR0 requires at least 2 active clusters for participating leaf `{leaf_label}`"
                         ),
                         required: 2,
                         actual: leaf_clusters,
@@ -413,138 +411,497 @@ pub(crate) fn validate_design_inner(
     Ok(union_clusters)
 }
 
-/// Shared 1D HAC variance/SE reduction over a regularly-spaced contribution slice `series`
-/// using caller-provided scratch `norm_buf` (same length as `series`), enabling zero-heap
-/// stack fast paths in [`crate::hac_mean_test`] while sharing 100% of kernel/bandwidth math
-/// with [`crate::Estimate::infer`].
-pub(crate) fn reduce_hac_1d_slice(
-    series: &[f64],
-    spec: HacSpec,
-    norm_buf: &mut [f64],
-) -> SoResult<(f64, HacReductionMeta)> {
-    let t_periods = series.len();
-    if norm_buf.len() != t_periods {
-        return Err(SoError::DimensionMismatch {
-            context: "reduce_hac_1d_slice norm_buf".to_owned(),
-            expected: t_periods,
-            actual: norm_buf.len(),
-        });
-    }
+/// L1-resident tile width for streaming multi-lag HAC reductions.
+pub(crate) const HAC_STREAM_BLOCK: usize = 256;
 
-    let mut max_abs = 0.0_f64;
-    for &v in series {
-        if !v.is_finite() {
-            return Err(SoError::NumericalInstability(
-                "HAC calendar contribution series contains non-finite value".to_owned(),
-            ));
-        }
-        let a = v.abs();
-        if a > max_abs {
-            max_abs = a;
-        }
-    }
-    if max_abs == 0.0 {
-        return Ok((
-            0.0,
-            HacReductionMeta {
-                time_periods: t_periods,
-                resolved_bandwidth: 0.0,
-                resolved_max_lag: 0,
-            },
-        ));
-    }
+/// Maximum lag count eligible for zero-heap L1-tiled streaming autocovariance accumulation.
+pub(crate) const HAC_STREAM_MAX_LAG: usize = 64;
 
-    // Fast 0-ULP path for FixedLags(0): matches HC0 (1D) and one-way time CR0 (panel) bit-for-bit.
-    if let HacBandwidth::FixedLags(0) = spec.bandwidth {
-        let se = scaled_se_checked(series)?;
-        return Ok((
-            se,
-            HacReductionMeta {
-                time_periods: t_periods,
-                resolved_bandwidth: 0.0,
-                resolved_max_lag: 0,
-            },
-        ));
-    }
-
-    // Exact 0-ULP power-of-two equilibration eliminates overflow/underflow across 2^-1074..f64::MAX.
-    // Guard against subnormal `scale` where `1.0 / scale` overflows `f64::MAX` (> 2^1023).
-    let scale = exact_pow2_scale(max_abs);
-    if scale >= f64::MIN_POSITIVE {
-        let inv_scale = 1.0 / scale;
-        for (dst, &src) in norm_buf.iter_mut().zip(series.iter()) {
-            *dst = src * inv_scale;
-        }
-    } else {
-        for (dst, &src) in norm_buf.iter_mut().zip(series.iter()) {
-            *dst = src / scale;
-        }
-    }
-    reduce_hac_1d_normalized(norm_buf, scale, spec)
-}
-
-/// Core 1D HAC standard-error reduction on an already-equilibrated slice `norm_buf`
-/// representing `series[t] = scale * norm_buf[t]` with `scale > 0`.
-pub(crate) fn reduce_hac_1d_normalized(
-    norm_buf: &[f64],
-    scale: f64,
-    spec: HacSpec,
-) -> SoResult<(f64, HacReductionMeta)> {
-    let t_periods = norm_buf.len();
-    let (bw, max_lag) = match spec.bandwidth {
-        HacBandwidth::FixedLags(0) => (0.0, 0),
+/// Resolve `(bandwidth, max_lag)` directly without scanning data when `spec.bandwidth` is
+/// fixed (`FixedLags` or `FixedBandwidth`); returns `None` for automatic bandwidth rules.
+#[inline]
+pub(crate) fn fixed_hac_bandwidth_and_lag(t_periods: usize, spec: HacSpec) -> Option<(f64, usize)> {
+    match spec.bandwidth {
+        HacBandwidth::FixedLags(0) => Some((0.0, 0)),
         HacBandwidth::FixedLags(lags) => match spec.kernel {
-            HacKernel::Bartlett | HacKernel::Parzen => ((lags + 1) as f64, lags),
-            HacKernel::QuadraticSpectral => (lags as f64, t_periods - 1),
+            HacKernel::Bartlett | HacKernel::Parzen => Some(((lags + 1) as f64, lags)),
+            HacKernel::QuadraticSpectral => Some((lags as f64, t_periods - 1)),
         },
         HacBandwidth::FixedBandwidth(bw) => {
             let max_lag = match spec.kernel {
                 HacKernel::QuadraticSpectral => t_periods - 1,
                 HacKernel::Bartlett | HacKernel::Parzen => floor_cap_lag(bw, t_periods - 1),
             };
-            (bw, max_lag)
+            Some((bw, max_lag))
         }
-        HacBandwidth::AutoAndrews1991 => {
-            let bw = auto_bandwidth_andrews_1d(norm_buf, spec.kernel)?;
-            if bw <= 0.0 {
-                (0.0, 0)
-            } else {
-                let max_lag = match spec.kernel {
-                    HacKernel::QuadraticSpectral => t_periods - 1,
-                    HacKernel::Bartlett | HacKernel::Parzen => floor_cap_lag(bw, t_periods - 1),
-                };
-                (bw, max_lag)
-            }
-        }
-        HacBandwidth::AutoNeweyWest1994 => {
-            let bw_raw = auto_bandwidth_newey_west_1d(norm_buf, spec.kernel)?;
-            match spec.kernel {
-                HacKernel::Bartlett => {
-                    let lags_nw = floor_cap_lag(bw_raw, t_periods - 1);
-                    if lags_nw == 0 {
-                        (0.0, 0)
-                    } else {
-                        ((lags_nw + 1) as f64, lags_nw)
-                    }
-                }
-                HacKernel::Parzen => {
-                    if bw_raw <= 0.0 {
-                        (0.0, 0)
-                    } else {
-                        (bw_raw, floor_cap_lag(bw_raw, t_periods - 1))
-                    }
-                }
-                HacKernel::QuadraticSpectral => {
-                    if bw_raw <= 0.0 {
-                        (0.0, 0)
-                    } else {
-                        (bw_raw, t_periods - 1)
-                    }
-                }
-            }
-        }
-    };
+        HacBandwidth::AutoAndrews1991 | HacBandwidth::AutoNeweyWest1994 => None,
+    }
+}
 
+#[inline]
+fn dot4_self(cur: &[f64]) -> f64 {
+    let (chunks, rem) = cur.as_chunks::<4>();
+    let mut a = [0.0_f64; 4];
+    for &[c0, c1, c2, c3] in chunks {
+        a[0] += c0 * c0;
+        a[1] += c1 * c1;
+        a[2] += c2 * c2;
+        a[3] += c3 * c3;
+    }
+    let mut s = (a[0] + a[1]) + (a[2] + a[3]);
+    for &c in rem {
+        s += c * c;
+    }
+    s
+}
+
+#[inline]
+fn dot4_single(cur: &[f64], p0: &[f64]) -> f64 {
+    let (c_chunks, c_rem) = cur.as_chunks::<4>();
+    let (q0_chunks, q0_rem) = p0.as_chunks::<4>();
+    let mut a0 = [0.0_f64; 4];
+    for (&[c0, c1, c2, c3], &[x0, x1, x2, x3]) in c_chunks.iter().zip(q0_chunks) {
+        a0[0] += c0 * x0;
+        a0[1] += c1 * x1;
+        a0[2] += c2 * x2;
+        a0[3] += c3 * x3;
+    }
+    let mut s0 = (a0[0] + a0[1]) + (a0[2] + a0[3]);
+    for (&c, &x) in c_rem.iter().zip(q0_rem) {
+        s0 += c * x;
+    }
+    s0
+}
+
+#[inline]
+fn dot4_pair(cur: &[f64], p0: &[f64], p1: &[f64]) -> [f64; 2] {
+    let (c_chunks, c_rem) = cur.as_chunks::<4>();
+    let (q0_chunks, q0_rem) = p0.as_chunks::<4>();
+    let (q1_chunks, q1_rem) = p1.as_chunks::<4>();
+    let mut a0 = [0.0_f64; 4];
+    let mut a1 = [0.0_f64; 4];
+    for ((&[c0, c1, c2, c3], &[x0, x1, x2, x3]), &[y0, y1, y2, y3]) in
+        c_chunks.iter().zip(q0_chunks).zip(q1_chunks)
+    {
+        a0[0] += c0 * x0;
+        a0[1] += c1 * x1;
+        a0[2] += c2 * x2;
+        a0[3] += c3 * x3;
+
+        a1[0] += c0 * y0;
+        a1[1] += c1 * y1;
+        a1[2] += c2 * y2;
+        a1[3] += c3 * y3;
+    }
+    let mut s0 = (a0[0] + a0[1]) + (a0[2] + a0[3]);
+    let mut s1 = (a1[0] + a1[1]) + (a1[2] + a1[3]);
+    for ((&c, &x), &y) in c_rem.iter().zip(q0_rem).zip(q1_rem) {
+        s0 += c * x;
+        s1 += c * y;
+    }
+    [s0, s1]
+}
+
+#[inline]
+fn dot4_triple(cur: &[f64], p0: &[f64], p1: &[f64], p2: &[f64]) -> [f64; 3] {
+    let (c_chunks, c_rem) = cur.as_chunks::<4>();
+    let (q0_chunks, q0_rem) = p0.as_chunks::<4>();
+    let (q1_chunks, q1_rem) = p1.as_chunks::<4>();
+    let (q2_chunks, q2_rem) = p2.as_chunks::<4>();
+    let mut a0 = [0.0_f64; 4];
+    let mut a1 = [0.0_f64; 4];
+    let mut a2 = [0.0_f64; 4];
+    for (((&[c0, c1, c2, c3], &[x0, x1, x2, x3]), &[y0, y1, y2, y3]), &[z0, z1, z2, z3]) in
+        c_chunks.iter().zip(q0_chunks).zip(q1_chunks).zip(q2_chunks)
+    {
+        a0[0] += c0 * x0;
+        a0[1] += c1 * x1;
+        a0[2] += c2 * x2;
+        a0[3] += c3 * x3;
+
+        a1[0] += c0 * y0;
+        a1[1] += c1 * y1;
+        a1[2] += c2 * y2;
+        a1[3] += c3 * y3;
+
+        a2[0] += c0 * z0;
+        a2[1] += c1 * z1;
+        a2[2] += c2 * z2;
+        a2[3] += c3 * z3;
+    }
+    let mut s0 = (a0[0] + a0[1]) + (a0[2] + a0[3]);
+    let mut s1 = (a1[0] + a1[1]) + (a1[2] + a1[3]);
+    let mut s2 = (a2[0] + a2[1]) + (a2[2] + a2[3]);
+    for (((&c, &x), &y), &z) in c_rem.iter().zip(q0_rem).zip(q1_rem).zip(q2_rem) {
+        s0 += c * x;
+        s1 += c * y;
+        s2 += c * z;
+    }
+    [s0, s1, s2]
+}
+
+#[inline]
+fn dot4_quad(cur: &[f64], p0: &[f64], p1: &[f64], p2: &[f64], p3: &[f64]) -> [f64; 4] {
+    let (c_chunks, c_rem) = cur.as_chunks::<4>();
+    let (q0_chunks, q0_rem) = p0.as_chunks::<4>();
+    let (q1_chunks, q1_rem) = p1.as_chunks::<4>();
+    let (q2_chunks, q2_rem) = p2.as_chunks::<4>();
+    let (q3_chunks, q3_rem) = p3.as_chunks::<4>();
+    let mut a0 = [0.0_f64; 4];
+    let mut a1 = [0.0_f64; 4];
+    let mut a2 = [0.0_f64; 4];
+    let mut a3 = [0.0_f64; 4];
+    for (
+        (((&[c0, c1, c2, c3], &[x0, x1, x2, x3]), &[y0, y1, y2, y3]), &[z0, z1, z2, z3]),
+        &[w0, w1, w2, w3],
+    ) in c_chunks
+        .iter()
+        .zip(q0_chunks)
+        .zip(q1_chunks)
+        .zip(q2_chunks)
+        .zip(q3_chunks)
+    {
+        a0[0] += c0 * x0;
+        a0[1] += c1 * x1;
+        a0[2] += c2 * x2;
+        a0[3] += c3 * x3;
+
+        a1[0] += c0 * y0;
+        a1[1] += c1 * y1;
+        a1[2] += c2 * y2;
+        a1[3] += c3 * y3;
+
+        a2[0] += c0 * z0;
+        a2[1] += c1 * z1;
+        a2[2] += c2 * z2;
+        a2[3] += c3 * z3;
+
+        a3[0] += c0 * w0;
+        a3[1] += c1 * w1;
+        a3[2] += c2 * w2;
+        a3[3] += c3 * w3;
+    }
+    let mut s0 = (a0[0] + a0[1]) + (a0[2] + a0[3]);
+    let mut s1 = (a1[0] + a1[1]) + (a1[2] + a1[3]);
+    let mut s2 = (a2[0] + a2[1]) + (a2[2] + a2[3]);
+    let mut s3 = (a3[0] + a3[1]) + (a3[2] + a3[3]);
+    for ((((&c, &x), &y), &z), &w) in c_rem.iter().zip(q0_rem).zip(q1_rem).zip(q2_rem).zip(q3_rem) {
+        s0 += c * x;
+        s1 += c * y;
+        s2 += c * z;
+        s3 += c * w;
+    }
+    [s0, s1, s2, s3]
+}
+
+fn dot_blocked_self(a: &[f64]) -> f64 {
+    let mut acc = NeumaierSum::new();
+    let mut pos = 0usize;
+    let n = a.len();
+    while pos < n {
+        let end = (pos + HAC_STREAM_BLOCK).min(n);
+        acc.add(dot4_self(&a[pos..end]));
+        pos = end;
+    }
+    acc.sum()
+}
+
+fn dot_blocked_single(a: &[f64], b: &[f64]) -> f64 {
+    let mut acc = NeumaierSum::new();
+    let mut pos = 0usize;
+    let n = a.len();
+    while pos < n {
+        let end = (pos + HAC_STREAM_BLOCK).min(n);
+        acc.add(dot4_single(&a[pos..end], &b[pos..end]));
+        pos = end;
+    }
+    acc.sum()
+}
+
+fn dot_blocked_quad(cur: &[f64], p0: &[f64], p1: &[f64], p2: &[f64], p3: &[f64]) -> [f64; 4] {
+    let mut acc0 = NeumaierSum::new();
+    let mut acc1 = NeumaierSum::new();
+    let mut acc2 = NeumaierSum::new();
+    let mut acc3 = NeumaierSum::new();
+    let mut pos = 0usize;
+    let n = cur.len();
+    while pos < n {
+        let end = (pos + HAC_STREAM_BLOCK).min(n);
+        let [d0, d1, d2, d3] = dot4_quad(
+            &cur[pos..end],
+            &p0[pos..end],
+            &p1[pos..end],
+            &p2[pos..end],
+            &p3[pos..end],
+        );
+        acc0.add(d0);
+        acc1.add(d1);
+        acc2.add(d2);
+        acc3.add(d3);
+        pos = end;
+    }
+    [acc0.sum(), acc1.sum(), acc2.sum(), acc3.sum()]
+}
+
+/// Zero-heap L1-blocked streaming lag-0 variance/SE reduction over equilibrated tiles
+/// (`|u_t| <= 1.0`). Because all squared terms are non-negative, there is zero cancellation.
+pub(crate) fn reduce_hac_1d_streaming_l0<F>(
+    t_periods: usize,
+    scale: f64,
+    mut fill_tile: F,
+) -> SoResult<f64>
+where
+    F: FnMut(usize, &mut [f64]),
+{
+    let mut tile = [0.0_f64; HAC_STREAM_BLOCK];
+    let mut acc = NeumaierSum::new();
+    let mut start = 0usize;
+    while start < t_periods {
+        let len = (t_periods - start).min(HAC_STREAM_BLOCK);
+        let cur = &mut tile[..len];
+        fill_tile(start, cur);
+        acc.add(dot4_self(cur));
+        start += len;
+    }
+    let v_norm = acc.sum();
+    if !v_norm.is_finite() || v_norm <= 0.0 {
+        return Err(SoError::NumericalInstability(
+            "HAC variance evaluated to non-positive or non-finite value".to_owned(),
+        ));
+    }
+    let se = scale * v_norm.sqrt();
+    if !se.is_finite() || se == 0.0 {
+        return Err(SoError::NumericalInstability(
+            "HAC standard error overflowed or underflowed to non-finite/zero value".to_owned(),
+        ));
+    }
+    Ok(se)
+}
+
+/// Zero-heap L1-blocked streaming 1D HAC standard-error reduction over equilibrated tiles
+/// (`|u_t| <= 1.0`, `1 <= max_lag <= HAC_STREAM_MAX_LAG`, `bw > 0.0`).
+///
+/// Accumulates all `0..=eff_max_lag` autocovariances simultaneously inside a 2.5 KB L1-resident
+/// stack tile using 4-lag-grouped pure `*`/`+` kernels with per-block `NeumaierSum` reduction.
+/// Returns `Ok(None)` whenever cancellation or non-positive LRV triggers exact `compensated_dot`
+/// replay (`v_norm < 0.05 * (1.0 + sum_abs_w) * gamma_0`).
+pub(crate) fn reduce_hac_1d_streaming<F>(
+    t_periods: usize,
+    scale: f64,
+    kernel: HacKernel,
+    bw: f64,
+    max_lag: usize,
+    mut fill_tile: F,
+) -> SoResult<Option<f64>>
+where
+    F: FnMut(usize, &mut [f64]),
+{
+    if max_lag == 0 || max_lag > HAC_STREAM_MAX_LAG || bw <= 0.0 {
+        return Ok(None);
+    }
+
+    let mut weights = [0.0_f64; HAC_STREAM_MAX_LAG];
+    let mut sum_abs_w = 0.0_f64;
+    let mut eff_max_lag = 0usize;
+    for (idx, w_slot) in weights[..max_lag].iter_mut().enumerate() {
+        let lag = idx + 1;
+        let w = 2.0 * hac_kernel_weight(kernel, (lag as f64) / bw);
+        if w != 0.0 {
+            *w_slot = w;
+            sum_abs_w += w.abs();
+            eff_max_lag = lag;
+        }
+    }
+    if eff_max_lag == 0 {
+        return reduce_hac_1d_streaming_l0(t_periods, scale, fill_tile).map(Some);
+    }
+
+    let mut tile = [0.0_f64; HAC_STREAM_BLOCK + HAC_STREAM_MAX_LAG];
+    let mut gamma_acc = [NeumaierSum::new(); HAC_STREAM_MAX_LAG + 1];
+    let n_lags_total = eff_max_lag + 1;
+
+    let mut start = 0usize;
+    while start < t_periods {
+        let len = (t_periods - start).min(HAC_STREAM_BLOCK);
+        fill_tile(start, &mut tile[eff_max_lag..eff_max_lag + len]);
+        let cur = &tile[eff_max_lag..eff_max_lag + len];
+
+        let mut lag = 0usize;
+        while lag + 4 <= n_lags_total {
+            let off0 = eff_max_lag - lag;
+            let p0 = &tile[off0..off0 + len];
+            let p1 = &tile[off0 - 1..off0 - 1 + len];
+            let p2 = &tile[off0 - 2..off0 - 2 + len];
+            let p3 = &tile[off0 - 3..off0 - 3 + len];
+            let [d0, d1, d2, d3] = dot4_quad(cur, p0, p1, p2, p3);
+            gamma_acc[lag].add(d0);
+            gamma_acc[lag + 1].add(d1);
+            gamma_acc[lag + 2].add(d2);
+            gamma_acc[lag + 3].add(d3);
+            lag += 4;
+        }
+        match n_lags_total - lag {
+            3 => {
+                let off0 = eff_max_lag - lag;
+                let p0 = &tile[off0..off0 + len];
+                let p1 = &tile[off0 - 1..off0 - 1 + len];
+                let p2 = &tile[off0 - 2..off0 - 2 + len];
+                let [d0, d1, d2] = dot4_triple(cur, p0, p1, p2);
+                gamma_acc[lag].add(d0);
+                gamma_acc[lag + 1].add(d1);
+                gamma_acc[lag + 2].add(d2);
+            }
+            2 => {
+                let off0 = eff_max_lag - lag;
+                let p0 = &tile[off0..off0 + len];
+                let p1 = &tile[off0 - 1..off0 - 1 + len];
+                let [d0, d1] = dot4_pair(cur, p0, p1);
+                gamma_acc[lag].add(d0);
+                gamma_acc[lag + 1].add(d1);
+            }
+            1 => {
+                let off0 = eff_max_lag - lag;
+                let p0 = &tile[off0..off0 + len];
+                gamma_acc[lag].add(dot4_single(cur, p0));
+            }
+            _ => {}
+        }
+
+        start += len;
+        if start < t_periods {
+            // Retain trailing `eff_max_lag` normalized entries as prefix for next tile.
+            tile.copy_within(len..len + eff_max_lag, 0);
+        }
+    }
+
+    let gamma_0 = gamma_acc[0].sum();
+    let mut v_acc = NeumaierSum::new();
+    v_acc.add(gamma_0);
+    for (&w, acc) in weights[..eff_max_lag]
+        .iter()
+        .zip(&gamma_acc[1..=eff_max_lag])
+    {
+        if w != 0.0 {
+            v_acc.add(w * acc.sum());
+        }
+    }
+    let v_norm = v_acc.sum();
+    if !gamma_0.is_finite()
+        || gamma_0 <= 0.0
+        || !v_norm.is_finite()
+        || v_norm < 0.05 * (1.0 + sum_abs_w) * gamma_0
+    {
+        return Ok(None);
+    }
+
+    let se = scale * v_norm.sqrt();
+    if !se.is_finite() || se == 0.0 {
+        return Err(SoError::NumericalInstability(
+            "HAC standard error overflowed or underflowed to non-finite/zero value".to_owned(),
+        ));
+    }
+    Ok(Some(se))
+}
+
+/// Fast blocked 4-lag HAC reduction for `max_lag > HAC_STREAM_MAX_LAG` (including full-lag
+/// Bochner PSD `QuadraticSpectral` over `1..=T-1`), returning `Ok(None)` to trigger exact
+/// `compensated_dot` replay on any near-cancelling or non-positive LRV.
+fn reduce_hac_1d_normalized_fast_large(
+    norm_buf: &[f64],
+    scale: f64,
+    kernel: HacKernel,
+    bw: f64,
+    max_lag: usize,
+) -> SoResult<Option<f64>> {
+    let t_periods = norm_buf.len();
+    let gamma_0 = dot_blocked_self(norm_buf);
+    if !gamma_0.is_finite() || gamma_0 <= 0.0 {
+        return Ok(None);
+    }
+
+    let mut v_acc = NeumaierSum::new();
+    v_acc.add(gamma_0);
+    let mut sum_abs_w = 0.0_f64;
+
+    let mut lag = 1usize;
+    while lag + 3 <= max_lag {
+        let w0 = 2.0 * hac_kernel_weight(kernel, (lag as f64) / bw);
+        let w1 = 2.0 * hac_kernel_weight(kernel, ((lag + 1) as f64) / bw);
+        let w2 = 2.0 * hac_kernel_weight(kernel, ((lag + 2) as f64) / bw);
+        let w3 = 2.0 * hac_kernel_weight(kernel, ((lag + 3) as f64) / bw);
+        if w0 == 0.0 && w1 == 0.0 && w2 == 0.0 && w3 == 0.0 {
+            lag += 4;
+            continue;
+        }
+        let common = t_periods - (lag + 3);
+        let [mut g0, mut g1, mut g2, g3] = dot_blocked_quad(
+            &norm_buf[lag + 3..],
+            &norm_buf[3..3 + common],
+            &norm_buf[2..2 + common],
+            &norm_buf[1..1 + common],
+            &norm_buf[..common],
+        );
+        let n0 = norm_buf[0];
+        let n1 = norm_buf[1];
+        let n2 = norm_buf[2];
+        let xl0 = norm_buf[lag];
+        let xl1 = norm_buf[lag + 1];
+        let xl2 = norm_buf[lag + 2];
+        g0 += xl0 * n0 + xl1 * n1 + xl2 * n2;
+        g1 += xl1 * n0 + xl2 * n1;
+        g2 += xl2 * n0;
+
+        if w0 != 0.0 {
+            v_acc.add(w0 * g0);
+            sum_abs_w += w0.abs();
+        }
+        if w1 != 0.0 {
+            v_acc.add(w1 * g1);
+            sum_abs_w += w1.abs();
+        }
+        if w2 != 0.0 {
+            v_acc.add(w2 * g2);
+            sum_abs_w += w2.abs();
+        }
+        if w3 != 0.0 {
+            v_acc.add(w3 * g3);
+            sum_abs_w += w3.abs();
+        }
+        lag += 4;
+    }
+    while lag <= max_lag {
+        let w = 2.0 * hac_kernel_weight(kernel, (lag as f64) / bw);
+        if w != 0.0 {
+            let g = dot_blocked_single(&norm_buf[lag..], &norm_buf[..t_periods - lag]);
+            v_acc.add(w * g);
+            sum_abs_w += w.abs();
+        }
+        lag += 1;
+    }
+
+    let v_norm = v_acc.sum();
+    if !v_norm.is_finite() || v_norm < 0.05 * (1.0 + sum_abs_w) * gamma_0 {
+        return Ok(None);
+    }
+    let se = scale * v_norm.sqrt();
+    if !se.is_finite() || se == 0.0 {
+        return Err(SoError::NumericalInstability(
+            "HAC standard error overflowed or underflowed to non-finite/zero value".to_owned(),
+        ));
+    }
+    Ok(Some(se))
+}
+
+/// Exact compensated-dot 1D HAC evaluation over an already-equilibrated slice `norm_buf`.
+/// Used as the exact fallback whenever fast streaming/blocked paths encounter cancellation.
+pub(crate) fn reduce_hac_1d_normalized_exact(
+    norm_buf: &[f64],
+    scale: f64,
+    kernel: HacKernel,
+    bw: f64,
+    max_lag: usize,
+) -> SoResult<(f64, HacReductionMeta)> {
+    let t_periods = norm_buf.len();
     if max_lag == 0 || bw <= 0.0 {
         let v_norm = so_linalg::compensated_dot(norm_buf, norm_buf)?;
         if !v_norm.is_finite() || v_norm <= 0.0 {
@@ -571,7 +928,7 @@ pub(crate) fn reduce_hac_1d_normalized(
     let mut v_acc = NeumaierSum::new();
     v_acc.add(so_linalg::compensated_dot(norm_buf, norm_buf)?);
     for lag in 1..=max_lag {
-        let w = hac_kernel_weight(spec.kernel, (lag as f64) / bw);
+        let w = hac_kernel_weight(kernel, (lag as f64) / bw);
         if w == 0.0 {
             continue;
         }
@@ -600,6 +957,279 @@ pub(crate) fn reduce_hac_1d_normalized(
     ))
 }
 
+/// Core 1D HAC standard-error reduction on an already-equilibrated slice `norm_buf`
+/// representing `series[t] = scale * norm_buf[t]` with `scale > 0`.
+pub(crate) fn reduce_hac_1d_normalized(
+    norm_buf: &[f64],
+    scale: f64,
+    spec: HacSpec,
+) -> SoResult<(f64, HacReductionMeta)> {
+    let t_periods = norm_buf.len();
+    let (bw, max_lag) = if let Some(pair) = fixed_hac_bandwidth_and_lag(t_periods, spec) {
+        pair
+    } else {
+        match spec.bandwidth {
+            HacBandwidth::AutoAndrews1991 => {
+                let bw = auto_bandwidth_andrews_1d(norm_buf, spec.kernel)?;
+                if bw <= 0.0 {
+                    (0.0, 0)
+                } else {
+                    let max_lag = match spec.kernel {
+                        HacKernel::QuadraticSpectral => t_periods - 1,
+                        HacKernel::Bartlett | HacKernel::Parzen => floor_cap_lag(bw, t_periods - 1),
+                    };
+                    (bw, max_lag)
+                }
+            }
+            HacBandwidth::AutoNeweyWest1994 => {
+                let bw_raw = auto_bandwidth_newey_west_1d(norm_buf, spec.kernel)?;
+                match spec.kernel {
+                    HacKernel::Bartlett => {
+                        let lags_nw = floor_cap_lag(bw_raw, t_periods - 1);
+                        if lags_nw == 0 {
+                            (0.0, 0)
+                        } else {
+                            ((lags_nw + 1) as f64, lags_nw)
+                        }
+                    }
+                    HacKernel::Parzen => {
+                        if bw_raw <= 0.0 {
+                            (0.0, 0)
+                        } else {
+                            (bw_raw, floor_cap_lag(bw_raw, t_periods - 1))
+                        }
+                    }
+                    HacKernel::QuadraticSpectral => {
+                        if bw_raw <= 0.0 {
+                            (0.0, 0)
+                        } else {
+                            (bw_raw, t_periods - 1)
+                        }
+                    }
+                }
+            }
+            HacBandwidth::FixedLags(_) | HacBandwidth::FixedBandwidth(_) => (0.0, 0),
+        }
+    };
+
+    if max_lag == 0 || bw <= 0.0 {
+        let v_norm = dot_blocked_self(norm_buf);
+        if v_norm.is_finite() && v_norm > 0.0 {
+            let se = scale * v_norm.sqrt();
+            if !se.is_finite() || se == 0.0 {
+                return Err(SoError::NumericalInstability(
+                    "HAC standard error overflowed or underflowed to non-finite/zero value"
+                        .to_owned(),
+                ));
+            }
+            return Ok((
+                se,
+                HacReductionMeta {
+                    time_periods: t_periods,
+                    resolved_bandwidth: bw,
+                    resolved_max_lag: 0,
+                },
+            ));
+        }
+        return reduce_hac_1d_normalized_exact(norm_buf, scale, spec.kernel, bw, 0);
+    }
+
+    let fast_se = if max_lag <= HAC_STREAM_MAX_LAG {
+        reduce_hac_1d_streaming(t_periods, scale, spec.kernel, bw, max_lag, |start, dst| {
+            let len = dst.len();
+            dst.copy_from_slice(&norm_buf[start..start + len]);
+        })?
+    } else {
+        reduce_hac_1d_normalized_fast_large(norm_buf, scale, spec.kernel, bw, max_lag)?
+    };
+    if let Some(se) = fast_se {
+        return Ok((
+            se,
+            HacReductionMeta {
+                time_periods: t_periods,
+                resolved_bandwidth: bw,
+                resolved_max_lag: max_lag,
+            },
+        ));
+    }
+    reduce_hac_1d_normalized_exact(norm_buf, scale, spec.kernel, bw, max_lag)
+}
+
+/// Branchless 4-wide finiteness validation and `max_abs` scan for 1D HAC contribution slices.
+fn scan_hac_max_abs(series: &[f64]) -> SoResult<f64> {
+    let (chunks, rem) = series.as_chunks::<4>();
+    let mut m0 = 0.0_f64;
+    let mut m1 = 0.0_f64;
+    let mut m2 = 0.0_f64;
+    let mut m3 = 0.0_f64;
+    let mut ok0 = true;
+    let mut ok1 = true;
+    let mut ok2 = true;
+    let mut ok3 = true;
+    for &[a, b, c, d] in chunks {
+        let aa = a.abs();
+        let bb = b.abs();
+        let cc = c.abs();
+        let dd = d.abs();
+        ok0 &= aa.is_finite();
+        ok1 &= bb.is_finite();
+        ok2 &= cc.is_finite();
+        ok3 &= dd.is_finite();
+        if aa > m0 {
+            m0 = aa;
+        }
+        if bb > m1 {
+            m1 = bb;
+        }
+        if cc > m2 {
+            m2 = cc;
+        }
+        if dd > m3 {
+            m3 = dd;
+        }
+    }
+    let mut max_abs = m0.max(m1).max(m2.max(m3));
+    let mut ok = ok0 & ok1 & ok2 & ok3;
+    for &v in rem {
+        let av = v.abs();
+        ok &= av.is_finite();
+        if av > max_abs {
+            max_abs = av;
+        }
+    }
+    if !ok {
+        return Err(SoError::NumericalInstability(
+            "HAC calendar contribution series contains non-finite value".to_owned(),
+        ));
+    }
+    Ok(max_abs)
+}
+
+/// Shared 1D HAC variance/SE reduction over a regularly-spaced contribution slice `series`,
+/// streaming directly in L1 tiles with zero heap allocation on fixed-lag/fixed-bandwidth specs
+/// (`max_lag <= HAC_STREAM_MAX_LAG`) and using `norm_buf_scratch` only when full-series
+/// normalization is required (auto-bandwidth, large lags, or exact cancellation replay).
+fn reduce_hac_1d_direct(
+    series: &[f64],
+    spec: HacSpec,
+    norm_buf_scratch: &mut Vec<f64>,
+) -> SoResult<(f64, HacReductionMeta)> {
+    let t_periods = series.len();
+    let max_abs = scan_hac_max_abs(series)?;
+    if max_abs == 0.0 {
+        return Ok((
+            0.0,
+            HacReductionMeta {
+                time_periods: t_periods,
+                resolved_bandwidth: 0.0,
+                resolved_max_lag: 0,
+            },
+        ));
+    }
+
+    // Fast 0-ULP path for FixedLags(0): matches HC0 (1D) and one-way time CR0 (panel) bit-for-bit.
+    if let HacBandwidth::FixedLags(0) = spec.bandwidth {
+        let se = scaled_se_checked(series)?;
+        return Ok((
+            se,
+            HacReductionMeta {
+                time_periods: t_periods,
+                resolved_bandwidth: 0.0,
+                resolved_max_lag: 0,
+            },
+        ));
+    }
+
+    // Exact 0-ULP power-of-two equilibration eliminates overflow/underflow across 2^-1074..f64::MAX.
+    // Guard against subnormal `scale` where `1.0 / scale` overflows `f64::MAX` (> 2^1023).
+    let scale = exact_pow2_scale(max_abs);
+
+    // Zero-heap L1-blocked streaming fast path for fixed bandwidth/lags with `max_lag <= 64`.
+    if let Some((bw, max_lag)) = fixed_hac_bandwidth_and_lag(t_periods, spec)
+        && max_lag <= HAC_STREAM_MAX_LAG
+    {
+        if max_lag == 0 || bw <= 0.0 {
+            let se = if scale >= f64::MIN_POSITIVE {
+                let inv_scale = 1.0 / scale;
+                reduce_hac_1d_streaming_l0(t_periods, scale, |start, dst| {
+                    let src_slice = &series[start..start + dst.len()];
+                    for (slot, &src) in dst.iter_mut().zip(src_slice) {
+                        *slot = src * inv_scale;
+                    }
+                })?
+            } else {
+                reduce_hac_1d_streaming_l0(t_periods, scale, |start, dst| {
+                    let src_slice = &series[start..start + dst.len()];
+                    for (slot, &src) in dst.iter_mut().zip(src_slice) {
+                        *slot = src / scale;
+                    }
+                })?
+            };
+            return Ok((
+                se,
+                HacReductionMeta {
+                    time_periods: t_periods,
+                    resolved_bandwidth: bw,
+                    resolved_max_lag: 0,
+                },
+            ));
+        }
+
+        let streamed = if scale >= f64::MIN_POSITIVE {
+            let inv_scale = 1.0 / scale;
+            reduce_hac_1d_streaming(t_periods, scale, spec.kernel, bw, max_lag, |start, dst| {
+                let src_slice = &series[start..start + dst.len()];
+                for (slot, &src) in dst.iter_mut().zip(src_slice) {
+                    *slot = src * inv_scale;
+                }
+            })?
+        } else {
+            reduce_hac_1d_streaming(t_periods, scale, spec.kernel, bw, max_lag, |start, dst| {
+                let src_slice = &series[start..start + dst.len()];
+                for (slot, &src) in dst.iter_mut().zip(src_slice) {
+                    *slot = src / scale;
+                }
+            })?
+        };
+        if let Some(se) = streamed {
+            return Ok((
+                se,
+                HacReductionMeta {
+                    time_periods: t_periods,
+                    resolved_bandwidth: bw,
+                    resolved_max_lag: max_lag,
+                },
+            ));
+        }
+        // Cancellation fallback: materialize normalized slice once and run exact compensated replay.
+        if norm_buf_scratch.len() != t_periods {
+            norm_buf_scratch.resize(t_periods, 0.0);
+        }
+        equilibrate_slice(series, scale, norm_buf_scratch);
+        return reduce_hac_1d_normalized_exact(norm_buf_scratch, scale, spec.kernel, bw, max_lag);
+    }
+
+    if norm_buf_scratch.len() != t_periods {
+        norm_buf_scratch.resize(t_periods, 0.0);
+    }
+    equilibrate_slice(series, scale, norm_buf_scratch);
+    reduce_hac_1d_normalized(norm_buf_scratch, scale, spec)
+}
+
+#[inline]
+fn equilibrate_slice(series: &[f64], scale: f64, norm_buf: &mut [f64]) {
+    if scale >= f64::MIN_POSITIVE {
+        let inv_scale = 1.0 / scale;
+        for (dst, &src) in norm_buf.iter_mut().zip(series.iter()) {
+            *dst = src * inv_scale;
+        }
+    } else {
+        for (dst, &src) in norm_buf.iter_mut().zip(series.iter()) {
+            *dst = src / scale;
+        }
+    }
+}
+
 fn reduce_hac_se_with_meta(
     inner: &EstimateInner,
     spec: HacSpec,
@@ -614,31 +1244,33 @@ fn reduce_hac_se_with_meta(
     };
 
     let contrib = inner.contributions();
-    if scratch.sums.len() != t_periods {
-        scratch.sums.resize(t_periods, 0.0);
-    }
     if driscoll_kraay && ta.has_duplicates {
+        if scratch.sums.len() != t_periods {
+            scratch.sums.resize(t_periods, 0.0);
+        }
         if scratch.comp.len() != t_periods {
             scratch
                 .comp
                 .resize(t_periods, so_linalg::NeumaierSum::new());
         }
-        group_sum_slice_coded_into(
-            contrib,
-            &ta.period_codes,
-            &mut scratch.sums,
-            &mut scratch.comp,
-        )?;
-    } else {
-        for (t, &root_idx) in ta.sorted_root_order.iter().enumerate() {
+        let Some(codes) = ta.period_codes.as_deref() else {
+            return Err(SoError::InvalidInput(
+                "DriscollKraay requires period codes for duplicate timestamps".to_owned(),
+            ));
+        };
+        group_sum_slice_coded_into(contrib, codes, &mut scratch.sums, &mut scratch.comp)?;
+        reduce_hac_1d_direct(&scratch.sums, spec, &mut scratch.norm_buf)
+    } else if let Some(order) = ta.sorted_root_order.as_deref() {
+        if scratch.sums.len() != t_periods {
+            scratch.sums.resize(t_periods, 0.0);
+        }
+        for (t, &root_idx) in order.iter().enumerate() {
             scratch.sums[t] = contrib[root_idx];
         }
+        reduce_hac_1d_direct(&scratch.sums, spec, &mut scratch.norm_buf)
+    } else {
+        reduce_hac_1d_direct(contrib, spec, &mut scratch.norm_buf)
     }
-
-    if scratch.norm_buf.len() != t_periods {
-        scratch.norm_buf.resize(t_periods, 0.0);
-    }
-    reduce_hac_1d_slice(&scratch.sums, spec, &mut scratch.norm_buf)
 }
 
 /// Compute the raw HC0, one-way CR0, HAC, or Driscoll–Kraay standard error of `inner`

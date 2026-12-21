@@ -3,18 +3,20 @@
 //! Hyndman–Khandakar stepwise Auto-ARIMA, innovation state-space ETS (Exponential
 //! Smoothing / Holt–Winters), and the Hyndman–Billah Theta forecasting model.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult};
 use so_linalg::{
     ColPivQrSolver, ColRef, Mat, MatRef, Par, accurate_mean_and_residuals, axpy,
-    col_ref_from_slice, inf_norm, l2_norm, mat_vec_mul, outer_product, solve_discrete_lyapunov,
-    validate_finite_mat,
+    cholesky_packed_lower_in_place, col_ref_from_slice, dot, inf_norm, l2_norm, mat_vec_mul,
+    outer_product, packed_lower_len, solve_discrete_lyapunov, trsv_packed_lower_in_place,
+    trsv_packed_lower_t_in_place, validate_finite_mat,
 };
 use so_optim::{
-    Bounds, FiniteDiffObjective, LbfgsConfig, NelderMeadConfig, OptimConfig, ScalarObjective,
-    TwiceDiffObjective, brent_min, minimize_lbfgs, minimize_lbfgs_b, nelder_mead,
+    Bounds, DiffObjective, FiniteDiffObjective, LbfgsConfig, NelderMeadConfig, OptimConfig,
+    ScalarObjective, TwiceDiffObjective, brent_min, minimize_lbfgs, minimize_lbfgs_b, nelder_mead,
 };
 use so_reg::OlsModel;
 use so_special::{NeumaierSum, norm_ppf, norm_sf};
@@ -2093,68 +2095,1138 @@ struct EtsEvalOut {
     final_seasonal: Vec<f64>,
 }
 
-fn eval_ets(y: &[f64], spec: EtsSpec, params: &[f64]) -> Option<EtsEvalOut> {
-    let n = y.len();
-    let has_trend = spec.trend != EtsTrend::None;
-    let is_damped = spec.trend == EtsTrend::AdditiveDamped;
-    let has_seas = spec.seasonal != EtsSeasonal::None;
-    let m = if has_seas {
-        spec.period.unwrap_or(1)
-    } else {
-        1
-    };
+#[derive(Debug, Clone, Copy)]
+struct EtsDims {
+    has_trend: bool,
+    is_damped: bool,
+    has_seas: bool,
+    m: usize,
+    /// Number of smoothing parameters (`alpha`, optional `u_beta`, `u_gamma`, `phi`).
+    n_smooth: usize,
+    /// Number of free initial-state parameters (`l0`, optional `b0`, `s0..s_{m-2}`).
+    n_init: usize,
+}
 
+impl EtsDims {
+    fn new(spec: EtsSpec, m: usize) -> Self {
+        let has_trend = spec.trend != EtsTrend::None;
+        let is_damped = spec.trend == EtsTrend::AdditiveDamped;
+        let has_seas = spec.seasonal != EtsSeasonal::None;
+        let n_smooth = 1 + usize::from(has_trend) + usize::from(has_seas) + usize::from(is_damped);
+        let n_init = 1 + usize::from(has_trend) + if has_seas { m - 1 } else { 0 };
+        Self {
+            has_trend,
+            is_damped,
+            has_seas,
+            m,
+            n_smooth,
+            n_init,
+        }
+    }
+
+    #[inline]
+    fn total_params(self) -> usize {
+        self.n_smooth + self.n_init
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EtsSmooth {
+    alpha: f64,
+    u_beta: f64,
+    beta: f64,
+    u_gamma: f64,
+    gamma: f64,
+    phi: f64,
+}
+
+/// Unpack box-constrained smoothing parameters `(alpha, u_beta, u_gamma, phi)` from the
+/// prefix of `params`:
+/// - `beta = alpha * u_beta` (`0 < beta < alpha`)
+/// - `gamma = (1 - alpha) * u_gamma` (`0 < gamma < 1 - alpha`)
+fn unpack_ets_smooth(dims: EtsDims, params: &[f64]) -> Option<EtsSmooth> {
+    if params.len() < dims.n_smooth {
+        return None;
+    }
     let mut pos = 0usize;
     let alpha = params[pos];
     pos += 1;
-    // Smooth box-constrained reparameterization:
-    //   beta  = alpha * u_beta       with u_beta  in [eps, 1 - eps] => 0 < beta < alpha
-    //   gamma = (1 - alpha) * u_gamma with u_gamma in [eps, 1 - eps] => 0 < gamma < 1 - alpha
-    let beta = if has_trend {
-        let u_beta = params[pos];
+    if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
+        return None;
+    }
+    let (u_beta, beta) = if dims.has_trend {
+        let u = params[pos];
         pos += 1;
-        alpha * u_beta
+        if !u.is_finite() {
+            return None;
+        }
+        (u, alpha * u)
     } else {
-        0.0
+        (0.0, 0.0)
     };
-    let gamma = if has_seas {
-        let u_gamma = params[pos];
+    let (u_gamma, gamma) = if dims.has_seas {
+        let u = params[pos];
         pos += 1;
-        (1.0 - alpha) * u_gamma
+        if !u.is_finite() {
+            return None;
+        }
+        (u, (1.0 - alpha) * u)
     } else {
-        0.0
+        (0.0, 0.0)
     };
-    let phi = if is_damped {
+    let phi = if dims.is_damped {
         let v = params[pos];
-        pos += 1;
+        if !v.is_finite() {
+            return None;
+        }
         v
     } else {
         1.0
     };
+    Some(EtsSmooth {
+        alpha,
+        u_beta,
+        beta,
+        u_gamma,
+        gamma,
+        phi,
+    })
+}
+
+/// Reusable zero-allocation scratch workspace for full-space ETS forward + reverse-mode adjoint.
+struct EtsFullScratch {
+    seas: Vec<f64>,
+    deltas: Vec<f64>,
+    /// Stores `lt_bt` when `seasonal == Multiplicative`, or `mu` when `error == Multiplicative`.
+    a_buf: Vec<f64>,
+    /// Stores `s_prev` when `seasonal == Multiplicative`.
+    s_buf: Vec<f64>,
+    /// Stores `b_prev` when `is_damped`.
+    b_buf: Vec<f64>,
+    lam_s: Vec<f64>,
+}
+
+impl EtsFullScratch {
+    fn new(n: usize, spec: EtsSpec, dims: EtsDims) -> Self {
+        let is_mul_seas = spec.seasonal == EtsSeasonal::Multiplicative;
+        let is_mul_err = spec.error == EtsError::Multiplicative;
+        Self {
+            seas: vec![0.0; if dims.has_seas { dims.m } else { 0 }],
+            deltas: vec![0.0; n],
+            a_buf: vec![0.0; if is_mul_seas || is_mul_err { n } else { 0 }],
+            s_buf: vec![0.0; if is_mul_seas { n } else { 0 }],
+            b_buf: vec![0.0; if dims.is_damped { n } else { 0 }],
+            lam_s: vec![0.0; if dims.has_seas { dims.m } else { 0 }],
+        }
+    }
+}
+
+/// Zero-allocation ETS Gaussian profile NLL and exact reverse-mode adjoint gradient over
+/// all parameters `(smoothing..., l0, b0?, s0..s_{m-2}?)` for any of the 18 [`EtsSpec`] models.
+fn eval_ets_full_core(
+    y: &[f64],
+    spec: EtsSpec,
+    dims: EtsDims,
+    params: &[f64],
+    scratch: &mut EtsFullScratch,
+    grad_out: Option<&mut [f64]>,
+) -> Option<f64> {
+    let n = y.len();
+    if params.len() != dims.total_params() {
+        return None;
+    }
+    let sm = unpack_ets_smooth(dims, params)?;
+    let (alpha, beta, gamma, phi) = (sm.alpha, sm.beta, sm.gamma, sm.phi);
+    let m = dims.m;
+
+    let mut pos = dims.n_smooth;
     let mut level = params[pos];
     pos += 1;
-    let mut trend = if has_trend {
+    let mut trend = if dims.has_trend {
         let v = params[pos];
         pos += 1;
         v
     } else {
         0.0
     };
+    if !level.is_finite() || !trend.is_finite() {
+        return None;
+    }
 
-    // Seasonal buffer: last m-1 params explicitly optimized; final slot satisfies exact normalization.
-    let mut seas = if has_seas {
+    if dims.has_seas {
+        let free = &params[pos..(pos + m - 1)];
+        let sum: f64 = free.iter().sum();
+        if !sum.is_finite() {
+            return None;
+        }
+        scratch.seas[..(m - 1)].copy_from_slice(free);
+        match spec.seasonal {
+            EtsSeasonal::Additive => scratch.seas[m - 1] = -sum,
+            EtsSeasonal::Multiplicative => {
+                let last = (m as f64) - sum;
+                if !last.is_finite() || last <= 1e-6 {
+                    return None;
+                }
+                scratch.seas[m - 1] = last;
+            }
+            EtsSeasonal::None => {}
+        }
+    }
+
+    let is_mul_err = spec.error == EtsError::Multiplicative;
+    let record_trace = grad_out.is_some();
+    let mut sse = NeumaierSum::new();
+    let mut sum_log_mu = NeumaierSum::new();
+
+    if spec.seasonal == EtsSeasonal::Multiplicative {
+        let mut s_idx = 0usize;
+        for (t, &yt) in y.iter().enumerate() {
+            let b_prev = if dims.has_trend { trend } else { 0.0 };
+            let s_prev = scratch.seas[s_idx];
+            let lt_bt = level + phi * b_prev;
+            let mu = lt_bt * s_prev;
+            if !mu.is_finite() || (is_mul_err && mu <= 1e-9) {
+                return None;
+            }
+            let add_err = yt - mu;
+            let err = if is_mul_err { add_err / mu } else { add_err };
+            sse.add(err * err);
+            if is_mul_err {
+                sum_log_mu.add(mu.ln());
+            }
+            if record_trace {
+                scratch.deltas[t] = add_err;
+                scratch.a_buf[t] = lt_bt;
+                scratch.s_buf[t] = s_prev;
+                if dims.is_damped {
+                    scratch.b_buf[t] = b_prev;
+                }
+            }
+            if s_prev.abs() <= 1e-12 || lt_bt.abs() <= 1e-12 {
+                return None;
+            }
+            let q = add_err / s_prev;
+            let r = add_err / lt_bt;
+            level = lt_bt + alpha * q;
+            if dims.has_trend {
+                trend = phi * b_prev + beta * q;
+            }
+            let next_s = s_prev + gamma * r;
+            if !next_s.is_finite() || next_s <= 1e-9 {
+                return None;
+            }
+            scratch.seas[s_idx] = next_s;
+            s_idx += 1;
+            if s_idx == m {
+                s_idx = 0;
+            }
+        }
+    } else {
+        let mut s_idx = 0usize;
+        for (t, &yt) in y.iter().enumerate() {
+            let b_prev = if dims.has_trend { trend } else { 0.0 };
+            let s_prev = if dims.has_seas {
+                scratch.seas[s_idx]
+            } else {
+                0.0
+            };
+            let lt_bt = level + phi * b_prev;
+            let mu = if dims.has_seas { lt_bt + s_prev } else { lt_bt };
+            if !mu.is_finite() || (is_mul_err && mu <= 1e-9) {
+                return None;
+            }
+            let add_err = yt - mu;
+            let err = if is_mul_err { add_err / mu } else { add_err };
+            sse.add(err * err);
+            if is_mul_err {
+                sum_log_mu.add(mu.ln());
+            }
+            if record_trace {
+                scratch.deltas[t] = add_err;
+                if is_mul_err {
+                    scratch.a_buf[t] = mu;
+                }
+                if dims.is_damped {
+                    scratch.b_buf[t] = b_prev;
+                }
+            }
+            level = lt_bt + alpha * add_err;
+            if dims.has_trend {
+                trend = phi * b_prev + beta * add_err;
+            }
+            if dims.has_seas {
+                scratch.seas[s_idx] = s_prev + gamma * add_err;
+                s_idx += 1;
+                if s_idx == m {
+                    s_idx = 0;
+                }
+            }
+        }
+    }
+
+    let nf = n as f64;
+    let sse_val = sse.sum();
+    if !sse_val.is_finite() {
+        return None;
+    }
+    let s2 = (sse_val / nf).max(1e-300);
+    let mut nll = nf * HALF_LN_2PI + 0.5 * nf * (1.0 + s2.ln());
+    if is_mul_err {
+        nll += sum_log_mu.sum();
+    }
+    if !nll.is_finite() {
+        return None;
+    }
+
+    if let Some(grad) = grad_out {
+        if grad.len() != dims.total_params() {
+            return None;
+        }
+        let w = if sse_val > nf * 1e-300 {
+            nf / sse_val
+        } else {
+            0.0
+        };
+        let mut lam_l = 0.0_f64;
+        let mut lam_b = 0.0_f64;
+        if dims.has_seas {
+            scratch.lam_s.fill(0.0);
+        }
+        let mut g_alpha = 0.0_f64;
+        let mut g_beta = 0.0_f64;
+        let mut g_gamma = 0.0_f64;
+        let mut g_phi = 0.0_f64;
+
+        let mut s_idx = if dims.has_seas { (n - 1) % m } else { 0 };
+        if spec.seasonal == EtsSeasonal::Multiplicative {
+            let one_m_alpha = 1.0 - alpha;
+            let one_m_gamma = 1.0 - gamma;
+            for t in (0..n).rev() {
+                let yt = y[t];
+                let dt = scratch.deltas[t];
+                let at = scratch.a_buf[t];
+                let st = scratch.s_buf[t];
+                let mu = at * st;
+                let mu_bar_dir = if is_mul_err {
+                    let et = dt / mu;
+                    (1.0 - w * et * (yt / mu)) / mu
+                } else {
+                    -w * dt
+                };
+                let ls_out = scratch.lam_s[s_idx];
+                let inv_s = 1.0 / st;
+                let inv_a = 1.0 / at;
+                let qt = dt * inv_s;
+                let rt = dt * inv_a;
+                g_alpha += lam_l * qt;
+                if dims.has_trend {
+                    g_beta += lam_b * qt;
+                }
+                g_gamma += ls_out * rt;
+                let a_bar =
+                    one_m_alpha * lam_l - beta * lam_b - gamma * ls_out * (yt * inv_a * inv_a)
+                        + mu_bar_dir * st;
+                scratch.lam_s[s_idx] = one_m_gamma * ls_out
+                    - (alpha * lam_l + beta * lam_b) * (yt * inv_s * inv_s)
+                    + mu_bar_dir * at;
+                lam_l = a_bar;
+                if dims.has_trend {
+                    let ab_sum = a_bar + lam_b;
+                    if dims.is_damped {
+                        g_phi += scratch.b_buf[t] * ab_sum;
+                    }
+                    lam_b = phi * ab_sum;
+                }
+                s_idx = if s_idx == 0 { m - 1 } else { s_idx - 1 };
+            }
+        } else {
+            for t in (0..n).rev() {
+                let dt = scratch.deltas[t];
+                let mu_bar_dir = if is_mul_err {
+                    let yt = y[t];
+                    let mu = scratch.a_buf[t];
+                    let et = dt / mu;
+                    (1.0 - w * et * (yt / mu)) / mu
+                } else {
+                    -w * dt
+                };
+                let ls_out = if dims.has_seas {
+                    scratch.lam_s[s_idx]
+                } else {
+                    0.0
+                };
+                g_alpha += lam_l * dt;
+                if dims.has_trend {
+                    g_beta += lam_b * dt;
+                }
+                if dims.has_seas {
+                    g_gamma += ls_out * dt;
+                }
+                let delta_bar = alpha * lam_l + beta * lam_b + gamma * ls_out;
+                let mu_bar = mu_bar_dir - delta_bar;
+                let a_bar = lam_l + mu_bar;
+                if dims.has_seas {
+                    scratch.lam_s[s_idx] = ls_out + mu_bar;
+                }
+                lam_l = a_bar;
+                if dims.has_trend {
+                    let ab_sum = a_bar + lam_b;
+                    if dims.is_damped {
+                        g_phi += scratch.b_buf[t] * ab_sum;
+                    }
+                    lam_b = phi * ab_sum;
+                }
+                if dims.has_seas {
+                    s_idx = if s_idx == 0 { m - 1 } else { s_idx - 1 };
+                }
+            }
+        }
+
+        let mut gpos = 0usize;
+        let g_a_tot = g_alpha
+            + if dims.has_trend {
+                sm.u_beta * g_beta
+            } else {
+                0.0
+            }
+            - if dims.has_seas {
+                sm.u_gamma * g_gamma
+            } else {
+                0.0
+            };
+        grad[gpos] = g_a_tot;
+        gpos += 1;
+        if dims.has_trend {
+            grad[gpos] = alpha * g_beta;
+            gpos += 1;
+        }
+        if dims.has_seas {
+            grad[gpos] = (1.0 - alpha) * g_gamma;
+            gpos += 1;
+        }
+        if dims.is_damped {
+            grad[gpos] = g_phi;
+            gpos += 1;
+        }
+        grad[gpos] = lam_l;
+        gpos += 1;
+        if dims.has_trend {
+            grad[gpos] = lam_b;
+            gpos += 1;
+        }
+        if dims.has_seas {
+            let last_ls = scratch.lam_s[m - 1];
+            for (dst, &ls_j) in grad[gpos..(gpos + m - 1)]
+                .iter_mut()
+                .zip(scratch.lam_s.iter().take(m - 1))
+            {
+                *dst = ls_j - last_ls;
+            }
+        }
+        if !grad.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+    }
+
+    Some(nll)
+}
+
+/// Reusable workspace for Golub–Pereyra variable-projection (exact profiled initial states)
+/// on all 6 linear-state additive-error ETS models (`ANN`, `AAN`, `AAdN`, `ANA`, `AAA`, `AAdA`).
+struct ProfiledEtsScratch {
+    r: Vec<f64>,
+    hl: Vec<f64>,
+    hb: Vec<f64>,
+    hs: Vec<f64>,
+    s_r: Vec<f64>,
+    s_l: Vec<f64>,
+    s_b: Vec<f64>,
+    s_s: Vec<f64>,
+    p_l: Vec<f64>,
+    p_b: Vec<f64>,
+    p_r: Vec<f64>,
+    a_seas: Vec<f64>,
+    gram_full: Vec<f64>,
+    gram_packed: Vec<f64>,
+    rhs: Vec<f64>,
+    col_scale: Vec<f64>,
+    x0: Vec<f64>,
+    deltas: Vec<f64>,
+    b_buf: Vec<f64>,
+    lam_s: Vec<f64>,
+}
+
+impl ProfiledEtsScratch {
+    fn new(n: usize, dims: EtsDims) -> SoResult<Self> {
+        let m_buf = if dims.has_seas { dims.m } else { 0 };
+        let d = dims.n_init;
+        let packed_len = packed_lower_len(d)?;
+        Ok(Self {
+            r: vec![0.0; n],
+            hl: vec![0.0; n],
+            hb: vec![0.0; if dims.has_trend { n } else { 0 }],
+            hs: vec![0.0; if dims.has_seas { n } else { 0 }],
+            s_r: vec![0.0; m_buf],
+            s_l: vec![0.0; m_buf],
+            s_b: vec![
+                0.0;
+                if dims.has_trend && dims.has_seas {
+                    dims.m
+                } else {
+                    0
+                }
+            ],
+            s_s: vec![0.0; m_buf],
+            p_l: vec![0.0; m_buf],
+            p_b: vec![
+                0.0;
+                if dims.has_trend && dims.has_seas {
+                    dims.m
+                } else {
+                    0
+                }
+            ],
+            p_r: vec![0.0; m_buf],
+            a_seas: vec![0.0; m_buf * m_buf],
+            gram_full: vec![0.0; d * d],
+            gram_packed: vec![0.0; packed_len],
+            rhs: vec![0.0; d],
+            col_scale: vec![0.0; d],
+            x0: vec![0.0; d],
+            deltas: vec![0.0; n],
+            b_buf: vec![0.0; if dims.is_damped { n } else { 0 }],
+            lam_s: vec![0.0; m_buf],
+        })
+    }
+}
+
+/// Fused single-pass computation of the zero-initial-state data residual $r_t$ and unit
+/// impulse responses $h_\ell[t], h_b[t], h_s[t]$ for linear-state additive ETS.
+///
+/// By cyclic shift invariance of the additive seasonal ring buffer, starting from $s_k = 1$
+/// produces $0$ for $t < k$ and $h_s[t - k]$ for $t \ge k$, so a single scalar impulse
+/// sequence $h_s$ represents all $m$ seasonal initial states.
+fn fill_profiled_impulses(
+    y: &[f64],
+    dims: EtsDims,
+    sm: EtsSmooth,
+    scratch: &mut ProfiledEtsScratch,
+) -> Option<()> {
+    let (alpha, beta, gamma, phi) = (sm.alpha, sm.beta, sm.gamma, sm.phi);
+    let m = dims.m;
+
+    match (dims.has_trend, dims.has_seas) {
+        (true, true) => {
+            scratch.s_r.fill(0.0);
+            scratch.s_l.fill(0.0);
+            scratch.s_b.fill(0.0);
+            scratch.s_s.fill(0.0);
+            scratch.s_s[0] = 1.0;
+
+            let (mut lr, mut br) = (0.0_f64, 0.0_f64);
+            let (mut ll, mut bl) = (1.0_f64, 0.0_f64);
+            let (mut lb, mut bb) = (0.0_f64, 1.0_f64);
+            let (mut ls, mut bs) = (0.0_f64, 0.0_f64);
+            let mut s_idx = 0usize;
+
+            for (t, &yt) in y.iter().enumerate() {
+                let ar = lr + phi * br;
+                let er = yt - (ar + scratch.s_r[s_idx]);
+                scratch.r[t] = er;
+                lr = ar + alpha * er;
+                br = phi * br + beta * er;
+                scratch.s_r[s_idx] += gamma * er;
+
+                let al = ll + phi * bl;
+                let mul = al + scratch.s_l[s_idx];
+                scratch.hl[t] = mul;
+                ll = al - alpha * mul;
+                bl = phi * bl - beta * mul;
+                scratch.s_l[s_idx] -= gamma * mul;
+
+                let ab = lb + phi * bb;
+                let mub = ab + scratch.s_b[s_idx];
+                scratch.hb[t] = mub;
+                lb = ab - alpha * mub;
+                bb = phi * bb - beta * mub;
+                scratch.s_b[s_idx] -= gamma * mub;
+
+                let as_ = ls + phi * bs;
+                let mus = as_ + scratch.s_s[s_idx];
+                scratch.hs[t] = mus;
+                ls = as_ - alpha * mus;
+                bs = phi * bs - beta * mus;
+                scratch.s_s[s_idx] -= gamma * mus;
+
+                s_idx += 1;
+                if s_idx == m {
+                    s_idx = 0;
+                }
+            }
+            if !lr.is_finite()
+                || !br.is_finite()
+                || !ll.is_finite()
+                || !bl.is_finite()
+                || !lb.is_finite()
+                || !bb.is_finite()
+                || !ls.is_finite()
+                || !bs.is_finite()
+            {
+                return None;
+            }
+        }
+        (false, true) => {
+            scratch.s_r.fill(0.0);
+            scratch.s_l.fill(0.0);
+            scratch.s_s.fill(0.0);
+            scratch.s_s[0] = 1.0;
+
+            let (mut lr, mut ll, mut ls) = (0.0_f64, 1.0_f64, 0.0_f64);
+            let mut s_idx = 0usize;
+
+            for (t, &yt) in y.iter().enumerate() {
+                let er = yt - (lr + scratch.s_r[s_idx]);
+                scratch.r[t] = er;
+                lr += alpha * er;
+                scratch.s_r[s_idx] += gamma * er;
+
+                let mul = ll + scratch.s_l[s_idx];
+                scratch.hl[t] = mul;
+                ll -= alpha * mul;
+                scratch.s_l[s_idx] -= gamma * mul;
+
+                let mus = ls + scratch.s_s[s_idx];
+                scratch.hs[t] = mus;
+                ls -= alpha * mus;
+                scratch.s_s[s_idx] -= gamma * mus;
+
+                s_idx += 1;
+                if s_idx == m {
+                    s_idx = 0;
+                }
+            }
+            if !lr.is_finite() || !ll.is_finite() || !ls.is_finite() {
+                return None;
+            }
+        }
+        (true, false) => {
+            let (mut lr, mut br) = (0.0_f64, 0.0_f64);
+            let (mut ll, mut bl) = (1.0_f64, 0.0_f64);
+            let (mut lb, mut bb) = (0.0_f64, 1.0_f64);
+
+            for (t, &yt) in y.iter().enumerate() {
+                let ar = lr + phi * br;
+                let er = yt - ar;
+                scratch.r[t] = er;
+                lr = ar + alpha * er;
+                br = phi * br + beta * er;
+
+                let al = ll + phi * bl;
+                scratch.hl[t] = al;
+                ll = al - alpha * al;
+                bl = phi * bl - beta * al;
+
+                let ab = lb + phi * bb;
+                scratch.hb[t] = ab;
+                lb = ab - alpha * ab;
+                bb = phi * bb - beta * ab;
+            }
+            if !lr.is_finite()
+                || !br.is_finite()
+                || !ll.is_finite()
+                || !bl.is_finite()
+                || !lb.is_finite()
+                || !bb.is_finite()
+            {
+                return None;
+            }
+        }
+        (false, false) => {
+            let (mut lr, mut ll) = (0.0_f64, 1.0_f64);
+            let one_m_alpha = 1.0 - alpha;
+
+            for (t, &yt) in y.iter().enumerate() {
+                let er = yt - lr;
+                scratch.r[t] = er;
+                lr += alpha * er;
+
+                scratch.hl[t] = ll;
+                ll *= one_m_alpha;
+            }
+            if !lr.is_finite() || !ll.is_finite() {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+/// Solve $\min_{x_0} \|r - Z x_0\|_2^2$ via $O(n m + d^3)$ equilibrated shift-invariant
+/// Gram + packed Cholesky, falling back automatically to [`ColPivQrSolver::factor_equilibrated`]
+/// whenever the scaled Cholesky pivot drops below $\varepsilon_{\text{mach}}^{1/4}$.
+fn solve_profiled_x0(n: usize, dims: EtsDims, scratch: &mut ProfiledEtsScratch) -> Option<()> {
+    let d = dims.n_init;
+    let m = dims.m;
+
+    if d == 1 {
+        let g00 = dot(&scratch.hl, &scratch.hl).ok()?;
+        let c0 = dot(&scratch.hl, &scratch.r).ok()?;
+        if !g00.is_finite() || !c0.is_finite() {
+            return None;
+        }
+        scratch.x0[0] = if g00 > 0.0 { c0 / g00 } else { 0.0 };
+        return scratch.x0[0].is_finite().then_some(());
+    }
+
+    scratch.gram_full[0] = dot(&scratch.hl, &scratch.hl).ok()?;
+    scratch.rhs[0] = dot(&scratch.hl, &scratch.r).ok()?;
+
+    if dims.has_trend {
+        let g01 = dot(&scratch.hl, &scratch.hb).ok()?;
+        let g11 = dot(&scratch.hb, &scratch.hb).ok()?;
+        scratch.gram_full[1] = g01;
+        scratch.gram_full[d] = g01;
+        scratch.gram_full[d + 1] = g11;
+        scratch.rhs[1] = dot(&scratch.hb, &scratch.r).ok()?;
+    }
+
+    if dims.has_seas {
+        for k in 0..m {
+            let len = n - k;
+            scratch.p_l[k] = dot(&scratch.hl[k..], &scratch.hs[..len]).ok()?;
+            if dims.has_trend {
+                scratch.p_b[k] = dot(&scratch.hb[k..], &scratch.hs[..len]).ok()?;
+            }
+            scratch.p_r[k] = dot(&scratch.r[k..], &scratch.hs[..len]).ok()?;
+        }
+
+        // Exact shift-invariant seasonal Gram block A[j, k] via pure backward addition
+        // (zero subtraction cancellation, O(n m) total flops).
+        let base_len = n - m + 1;
+        for lag in 0..m {
+            let mut acc = dot(&scratch.hs[lag..(lag + base_len)], &scratch.hs[..base_len]).ok()?;
+            let j_max = m - 1 - lag;
+            scratch.a_seas[j_max * m + (j_max + lag)] = acc;
+            scratch.a_seas[(j_max + lag) * m + j_max] = acc;
+            for j in (0..j_max).rev() {
+                let u = n - 1 - (j + lag);
+                acc += scratch.hs[u + lag] * scratch.hs[u];
+                scratch.a_seas[j * m + (j + lag)] = acc;
+                scratch.a_seas[(j + lag) * m + j] = acc;
+            }
+        }
+
+        let c = if dims.has_trend { 2 } else { 1 };
+        let last = m - 1;
+        let a_ll = scratch.a_seas[last * m + last];
+        for k in 0..(m - 1) {
+            let row_k = c + k;
+            let glk = scratch.p_l[k] - scratch.p_l[last];
+            scratch.gram_full[row_k] = glk;
+            scratch.gram_full[row_k * d] = glk;
+            if dims.has_trend {
+                let gbk = scratch.p_b[k] - scratch.p_b[last];
+                scratch.gram_full[d + row_k] = gbk;
+                scratch.gram_full[row_k * d + 1] = gbk;
+            }
+            scratch.rhs[row_k] = scratch.p_r[k] - scratch.p_r[last];
+            let a_kl = scratch.a_seas[k * m + last];
+            for j in 0..=k {
+                let row_j = c + j;
+                let val = scratch.a_seas[j * m + k] - scratch.a_seas[j * m + last] - a_kl + a_ll;
+                scratch.gram_full[row_k * d + row_j] = val;
+                scratch.gram_full[row_j * d + row_k] = val;
+            }
+        }
+    }
+
+    if !scratch.gram_full.iter().all(|v| v.is_finite())
+        || !scratch.rhs.iter().all(|v| v.is_finite())
+    {
+        return None;
+    }
+
+    let qr_fallback_pivot = f64::EPSILON.sqrt().sqrt();
+    let mut cholesky_ok = true;
+    for (i, scale_slot) in scratch.col_scale.iter_mut().enumerate() {
+        let dii = scratch.gram_full[i * d + i];
+        if !dii.is_finite() || dii <= 0.0 {
+            cholesky_ok = false;
+            break;
+        }
+        *scale_slot = dii.sqrt();
+    }
+
+    if cholesky_ok {
+        let mut p_idx = 0usize;
+        for (i, &si) in scratch.col_scale.iter().enumerate() {
+            let row_off = i * d;
+            for (j, &sj) in scratch.col_scale.iter().take(i + 1).enumerate() {
+                scratch.gram_packed[p_idx] = if i == j {
+                    1.0
+                } else {
+                    scratch.gram_full[row_off + j] / (si * sj)
+                };
+                p_idx += 1;
+            }
+        }
+        if cholesky_packed_lower_in_place(d, &mut scratch.gram_packed).is_ok() {
+            let mut min_diag = f64::INFINITY;
+            for i in 0..d {
+                let diag_i = scratch.gram_packed[i * (i + 1) / 2 + i];
+                if diag_i < min_diag {
+                    min_diag = diag_i;
+                }
+            }
+            if min_diag >= qr_fallback_pivot {
+                for ((x_slot, &rhs_i), &si) in scratch
+                    .x0
+                    .iter_mut()
+                    .zip(scratch.rhs.iter())
+                    .zip(scratch.col_scale.iter())
+                {
+                    *x_slot = rhs_i / si;
+                }
+                if trsv_packed_lower_in_place(d, &scratch.gram_packed, &mut scratch.x0).is_ok()
+                    && trsv_packed_lower_t_in_place(d, &scratch.gram_packed, &mut scratch.x0)
+                        .is_ok()
+                {
+                    for (x_slot, &si) in scratch.x0.iter_mut().zip(scratch.col_scale.iter()) {
+                        *x_slot /= si;
+                    }
+                } else {
+                    cholesky_ok = false;
+                }
+            } else {
+                cholesky_ok = false;
+            }
+        } else {
+            cholesky_ok = false;
+        }
+    }
+
+    if !cholesky_ok {
+        let mut z_mat = Mat::<f64>::zeros(n, d);
+        for (t, &v) in scratch.hl.iter().enumerate() {
+            z_mat[(t, 0)] = v;
+        }
+        if dims.has_trend {
+            for (t, &v) in scratch.hb.iter().enumerate() {
+                z_mat[(t, 1)] = v;
+            }
+        }
+        if dims.has_seas {
+            let c = if dims.has_trend { 2 } else { 1 };
+            let last = m - 1;
+            for k in 0..(m - 1) {
+                let col = c + k;
+                for (u, &v) in scratch.hs[..(n - k)].iter().enumerate() {
+                    z_mat[(k + u, col)] = v;
+                }
+                for (u, &v) in scratch.hs[..(n - last)].iter().enumerate() {
+                    z_mat[(last + u, col)] -= v;
+                }
+            }
+        }
+        let qr = ColPivQrSolver::factor_equilibrated(z_mat.as_ref()).ok()?;
+        let sol = qr.solve_ls(col_ref_from_slice(&scratch.r)).ok()?;
+        scratch.x0.copy_from_slice(sol.as_slice());
+    }
+
+    scratch.x0.iter().all(|v| v.is_finite()).then_some(())
+}
+
+/// Evaluate exact profiled NLL $\tilde{f}(\theta) = \min_{x_0} \text{NLL}(\theta, x_0)$ and,
+/// when `grad_out` is `Some`, its exact Golub–Pereyra / Envelope Theorem gradient
+/// $\nabla_\theta \tilde{f}(\theta) = \nabla_\theta \text{NLL}(\theta, \hat{x}_0(\theta))$.
+fn eval_profiled_additive_core(
+    y: &[f64],
+    dims: EtsDims,
+    theta: &[f64],
+    scratch: &mut ProfiledEtsScratch,
+    grad_out: Option<&mut [f64]>,
+) -> Option<f64> {
+    let n = y.len();
+    if theta.len() != dims.n_smooth {
+        return None;
+    }
+    let sm = unpack_ets_smooth(dims, theta)?;
+    fill_profiled_impulses(y, dims, sm, scratch)?;
+    solve_profiled_x0(n, dims, scratch)?;
+
+    let (alpha, beta, gamma, phi) = (sm.alpha, sm.beta, sm.gamma, sm.phi);
+    let m = dims.m;
+    let mut level = scratch.x0[0];
+    let mut trend = if dims.has_trend { scratch.x0[1] } else { 0.0 };
+    if dims.has_seas {
+        let c = if dims.has_trend { 2 } else { 1 };
+        let free = &scratch.x0[c..(c + m - 1)];
+        let sum: f64 = free.iter().sum();
+        scratch.s_r[..(m - 1)].copy_from_slice(free);
+        scratch.s_r[m - 1] = -sum;
+    }
+
+    let record_trace = grad_out.is_some();
+    let mut sse = NeumaierSum::new();
+    let mut s_idx = 0usize;
+    for (t, &yt) in y.iter().enumerate() {
+        let b_prev = if dims.has_trend { trend } else { 0.0 };
+        let s_prev = if dims.has_seas {
+            scratch.s_r[s_idx]
+        } else {
+            0.0
+        };
+        let lt_bt = level + phi * b_prev;
+        let mu = if dims.has_seas { lt_bt + s_prev } else { lt_bt };
+        if !mu.is_finite() {
+            return None;
+        }
+        let dt = yt - mu;
+        sse.add(dt * dt);
+        if record_trace {
+            scratch.deltas[t] = dt;
+            if dims.is_damped {
+                scratch.b_buf[t] = b_prev;
+            }
+        }
+        level = lt_bt + alpha * dt;
+        if dims.has_trend {
+            trend = phi * b_prev + beta * dt;
+        }
+        if dims.has_seas {
+            scratch.s_r[s_idx] = s_prev + gamma * dt;
+            s_idx += 1;
+            if s_idx == m {
+                s_idx = 0;
+            }
+        }
+    }
+
+    let nf = n as f64;
+    let sse_val = sse.sum();
+    if !sse_val.is_finite() {
+        return None;
+    }
+    let s2 = (sse_val / nf).max(1e-300);
+    let nll = nf * HALF_LN_2PI + 0.5 * nf * (1.0 + s2.ln());
+    if !nll.is_finite() {
+        return None;
+    }
+
+    if let Some(grad) = grad_out {
+        if grad.len() != dims.n_smooth {
+            return None;
+        }
+        let w = if sse_val > nf * 1e-300 {
+            nf / sse_val
+        } else {
+            0.0
+        };
+        let mut lam_l = 0.0_f64;
+        let mut lam_b = 0.0_f64;
+        if dims.has_seas {
+            scratch.lam_s.fill(0.0);
+        }
+        let mut g_alpha = 0.0_f64;
+        let mut g_beta = 0.0_f64;
+        let mut g_gamma = 0.0_f64;
+        let mut g_phi = 0.0_f64;
+
+        let mut s_idx = if dims.has_seas { (n - 1) % m } else { 0 };
+        for t in (0..n).rev() {
+            let dt = scratch.deltas[t];
+            let ls_out = if dims.has_seas {
+                scratch.lam_s[s_idx]
+            } else {
+                0.0
+            };
+            g_alpha += lam_l * dt;
+            if dims.has_trend {
+                g_beta += lam_b * dt;
+            }
+            if dims.has_seas {
+                g_gamma += ls_out * dt;
+            }
+            let delta_bar = alpha * lam_l + beta * lam_b + gamma * ls_out;
+            let mu_bar = -w * dt - delta_bar;
+            let a_bar = lam_l + mu_bar;
+            if dims.has_seas {
+                scratch.lam_s[s_idx] = ls_out + mu_bar;
+            }
+            lam_l = a_bar;
+            if dims.has_trend {
+                let ab_sum = a_bar + lam_b;
+                if dims.is_damped {
+                    g_phi += scratch.b_buf[t] * ab_sum;
+                }
+                lam_b = phi * ab_sum;
+            }
+            if dims.has_seas {
+                s_idx = if s_idx == 0 { m - 1 } else { s_idx - 1 };
+            }
+        }
+
+        let mut gpos = 0usize;
+        let g_a_tot = g_alpha
+            + if dims.has_trend {
+                sm.u_beta * g_beta
+            } else {
+                0.0
+            }
+            - if dims.has_seas {
+                sm.u_gamma * g_gamma
+            } else {
+                0.0
+            };
+        grad[gpos] = g_a_tot;
+        gpos += 1;
+        if dims.has_trend {
+            grad[gpos] = alpha * g_beta;
+            gpos += 1;
+        }
+        if dims.has_seas {
+            grad[gpos] = (1.0 - alpha) * g_gamma;
+            gpos += 1;
+        }
+        if dims.is_damped {
+            grad[gpos] = g_phi;
+        }
+        if !grad.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+    }
+
+    Some(nll)
+}
+
+struct ProfiledEtsObj<'a> {
+    y: &'a [f64],
+    dims: EtsDims,
+    scratch: RefCell<ProfiledEtsScratch>,
+}
+
+impl ProfiledEtsObj<'_> {
+    fn reconstruct_full_params(&self, theta: &[f64]) -> Option<Vec<f64>> {
+        let mut scratch = self.scratch.try_borrow_mut().ok()?;
+        eval_profiled_additive_core(self.y, self.dims, theta, &mut scratch, None)?;
+        let mut full = Vec::with_capacity(self.dims.total_params());
+        full.extend_from_slice(theta);
+        full.extend_from_slice(&scratch.x0);
+        Some(full)
+    }
+}
+
+impl ScalarObjective for ProfiledEtsObj<'_> {
+    fn value(&self, x: &[f64]) -> SoResult<f64> {
+        let mut scratch = self.scratch.try_borrow_mut().map_err(|_| {
+            SoError::NumericalInstability("ProfiledEtsObj scratch borrow conflict".to_owned())
+        })?;
+        eval_profiled_additive_core(self.y, self.dims, x, &mut scratch, None).ok_or_else(|| {
+            SoError::NumericalInstability("ETS profiled evaluation outside valid domain".to_owned())
+        })
+    }
+}
+
+impl DiffObjective for ProfiledEtsObj<'_> {
+    fn value_and_grad(&self, x: &[f64], grad: &mut [f64]) -> SoResult<f64> {
+        if grad.len() != x.len() {
+            return Err(SoError::DimensionMismatch {
+                context: "ProfiledEtsObj::value_and_grad".to_owned(),
+                expected: x.len(),
+                actual: grad.len(),
+            });
+        }
+        let mut scratch = self.scratch.try_borrow_mut().map_err(|_| {
+            SoError::NumericalInstability("ProfiledEtsObj scratch borrow conflict".to_owned())
+        })?;
+        eval_profiled_additive_core(self.y, self.dims, x, &mut scratch, Some(grad)).ok_or_else(
+            || {
+                SoError::NumericalInstability(
+                    "ETS profiled gradient outside valid domain".to_owned(),
+                )
+            },
+        )
+    }
+}
+
+struct FullEtsObj<'a> {
+    y: &'a [f64],
+    spec: EtsSpec,
+    dims: EtsDims,
+    scratch: RefCell<EtsFullScratch>,
+}
+
+impl ScalarObjective for FullEtsObj<'_> {
+    fn value(&self, x: &[f64]) -> SoResult<f64> {
+        let mut scratch = self.scratch.try_borrow_mut().map_err(|_| {
+            SoError::NumericalInstability("FullEtsObj scratch borrow conflict".to_owned())
+        })?;
+        eval_ets_full_core(self.y, self.spec, self.dims, x, &mut scratch, None).ok_or_else(|| {
+            SoError::NumericalInstability("ETS evaluation outside valid state domain".to_owned())
+        })
+    }
+}
+
+impl DiffObjective for FullEtsObj<'_> {
+    fn value_and_grad(&self, x: &[f64], grad: &mut [f64]) -> SoResult<f64> {
+        if grad.len() != x.len() {
+            return Err(SoError::DimensionMismatch {
+                context: "FullEtsObj::value_and_grad".to_owned(),
+                expected: x.len(),
+                actual: grad.len(),
+            });
+        }
+        let mut scratch = self.scratch.try_borrow_mut().map_err(|_| {
+            SoError::NumericalInstability("FullEtsObj scratch borrow conflict".to_owned())
+        })?;
+        eval_ets_full_core(self.y, self.spec, self.dims, x, &mut scratch, Some(grad)).ok_or_else(
+            || {
+                SoError::NumericalInstability(
+                    "ETS adjoint gradient outside valid state domain".to_owned(),
+                )
+            },
+        )
+    }
+}
+
+/// Final single-pass ETS evaluation populating in-sample fitted values, residuals, and terminal
+/// states once optimization has converged.
+fn eval_ets_final(y: &[f64], spec: EtsSpec, dims: EtsDims, params: &[f64]) -> Option<EtsEvalOut> {
+    let n = y.len();
+    if params.len() != dims.total_params() {
+        return None;
+    }
+    let sm = unpack_ets_smooth(dims, params)?;
+    let (alpha, beta, gamma, phi) = (sm.alpha, sm.beta, sm.gamma, sm.phi);
+    let m = dims.m;
+
+    let mut pos = dims.n_smooth;
+    let mut level = params[pos];
+    pos += 1;
+    let mut trend = if dims.has_trend {
+        let v = params[pos];
+        pos += 1;
+        v
+    } else {
+        0.0
+    };
+    if !level.is_finite() || !trend.is_finite() {
+        return None;
+    }
+
+    let mut seas = if dims.has_seas {
         let mut s = Vec::with_capacity(m);
         let free = &params[pos..(pos + m - 1)];
+        let sum: f64 = free.iter().sum();
+        if !sum.is_finite() {
+            return None;
+        }
         s.extend_from_slice(free);
         match spec.seasonal {
-            EtsSeasonal::Additive => {
-                let sum: f64 = free.iter().sum();
-                s.push(-sum);
-            }
+            EtsSeasonal::Additive => s.push(-sum),
             EtsSeasonal::Multiplicative => {
-                let sum: f64 = free.iter().sum();
                 let last = (m as f64) - sum;
-                if last <= 1e-6 {
+                if !last.is_finite() || last <= 1e-6 {
                     return None;
                 }
                 s.push(last);
@@ -2166,86 +3238,82 @@ fn eval_ets(y: &[f64], spec: EtsSpec, params: &[f64]) -> Option<EtsEvalOut> {
         Vec::new()
     };
 
-    if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
-        return None;
-    }
-
+    let is_mul_err = spec.error == EtsError::Multiplicative;
     let mut fitted = Vec::with_capacity(n);
     let mut residuals = Vec::with_capacity(n);
     let mut sse = NeumaierSum::new();
     let mut sum_log_mu = NeumaierSum::new();
+    let mut s_idx = 0usize;
 
-    for (t, &yt) in y.iter().enumerate() {
-        let l_prev = level;
-        let b_prev = if has_trend { trend } else { 0.0 };
-        let s_idx = if has_seas { t % m } else { 0 };
-        let s_prev = if has_seas { seas[s_idx] } else { 0.0 };
-
-        let lt_bt = l_prev + phi * b_prev;
+    for &yt in y {
+        let b_prev = if dims.has_trend { trend } else { 0.0 };
+        let s_prev = if dims.has_seas { seas[s_idx] } else { 0.0 };
+        let lt_bt = level + phi * b_prev;
         let mu = match spec.seasonal {
             EtsSeasonal::None => lt_bt,
             EtsSeasonal::Additive => lt_bt + s_prev,
             EtsSeasonal::Multiplicative => lt_bt * s_prev,
         };
-        if !mu.is_finite() {
-            return None;
-        }
-        if spec.error == EtsError::Multiplicative && mu <= 1e-9 {
+        if !mu.is_finite() || (is_mul_err && mu <= 1e-9) {
             return None;
         }
 
-        let err = match spec.error {
-            EtsError::Additive => yt - mu,
-            EtsError::Multiplicative => (yt - mu) / mu,
-        };
         let add_err = yt - mu;
+        let err = if is_mul_err { add_err / mu } else { add_err };
         sse.add(err * err);
-        if spec.error == EtsError::Multiplicative {
-            sum_log_mu.add(mu.abs().ln());
+        if is_mul_err {
+            sum_log_mu.add(mu.ln());
         }
         fitted.push(mu);
         residuals.push(err);
 
-        // Hyndman et al. (2008) Table 2.2 state update equations.
-        let level_inc = match spec.seasonal {
+        match spec.seasonal {
             EtsSeasonal::Multiplicative => {
-                if s_prev.abs() <= 1e-12 {
+                if s_prev.abs() <= 1e-12 || lt_bt.abs() <= 1e-12 {
                     return None;
                 }
-                alpha * add_err / s_prev
-            }
-            EtsSeasonal::None | EtsSeasonal::Additive => alpha * add_err,
-        };
-        level = lt_bt + level_inc;
-        if has_trend {
-            let trend_inc = match spec.seasonal {
-                EtsSeasonal::Multiplicative => beta * add_err / s_prev,
-                EtsSeasonal::None | EtsSeasonal::Additive => beta * add_err,
-            };
-            trend = phi * b_prev + trend_inc;
-        }
-        if has_seas {
-            seas[s_idx] = match spec.seasonal {
-                EtsSeasonal::Additive => s_prev + gamma * add_err,
-                EtsSeasonal::Multiplicative => {
-                    if lt_bt.abs() <= 1e-12 {
-                        return None;
-                    }
-                    let next_s = s_prev + gamma * add_err / lt_bt;
-                    if next_s <= 1e-9 {
-                        return None;
-                    }
-                    next_s
+                let q = add_err / s_prev;
+                let r = add_err / lt_bt;
+                level = lt_bt + alpha * q;
+                if dims.has_trend {
+                    trend = phi * b_prev + beta * q;
                 }
-                EtsSeasonal::None => s_prev,
-            };
+                let next_s = s_prev + gamma * r;
+                if !next_s.is_finite() || next_s <= 1e-9 {
+                    return None;
+                }
+                seas[s_idx] = next_s;
+            }
+            EtsSeasonal::Additive => {
+                level = lt_bt + alpha * add_err;
+                if dims.has_trend {
+                    trend = phi * b_prev + beta * add_err;
+                }
+                seas[s_idx] = s_prev + gamma * add_err;
+            }
+            EtsSeasonal::None => {
+                level = lt_bt + alpha * add_err;
+                if dims.has_trend {
+                    trend = phi * b_prev + beta * add_err;
+                }
+            }
+        }
+        if dims.has_seas {
+            s_idx += 1;
+            if s_idx == m {
+                s_idx = 0;
+            }
         }
     }
 
     let nf = n as f64;
-    let s2 = (sse.sum() / nf).max(1e-300);
+    let sse_val = sse.sum();
+    if !sse_val.is_finite() {
+        return None;
+    }
+    let s2 = (sse_val / nf).max(1e-300);
     let mut nll = nf * HALF_LN_2PI + 0.5 * nf * (1.0 + s2.ln());
-    if spec.error == EtsError::Multiplicative {
+    if is_mul_err {
         nll += sum_log_mu.sum();
     }
     if !nll.is_finite() {
@@ -2253,7 +3321,7 @@ fn eval_ets(y: &[f64], spec: EtsSpec, params: &[f64]) -> Option<EtsEvalOut> {
     }
 
     // Reorder terminal seasonal vector so index 0 corresponds to step h = 1 (i.e. t = n mod m).
-    let final_seasonal = if has_seas {
+    let final_seasonal = if dims.has_seas {
         (0..m).map(|h| seas[(n + h) % m]).collect()
     } else {
         Vec::new()
@@ -2270,12 +3338,572 @@ fn eval_ets(y: &[f64], spec: EtsSpec, params: &[f64]) -> Option<EtsEvalOut> {
     })
 }
 
+struct EtsFitContext {
+    y_len: usize,
+    spec: EtsSpec,
+    dims: EtsDims,
+    shift_y: f64,
+    shift_y_lo: f64,
+    scale_y: f64,
+}
+
+fn build_ets_fit_output(ctx: EtsFitContext, p_vec: &[f64], best: EtsEvalOut) -> EtsFit {
+    let dims = ctx.dims;
+    let scale_y = ctx.scale_y;
+    let shift_y = ctx.shift_y;
+    let shift_y_lo = ctx.shift_y_lo;
+
+    let mut pos = 0usize;
+    let alpha = p_vec[pos];
+    pos += 1;
+    let beta = if dims.has_trend {
+        let u_beta = p_vec[pos];
+        pos += 1;
+        Some(alpha * u_beta)
+    } else {
+        None
+    };
+    let gamma = if dims.has_seas {
+        let u_gamma = p_vec[pos];
+        pos += 1;
+        Some((1.0 - alpha) * u_gamma)
+    } else {
+        None
+    };
+    let phi = if dims.is_damped {
+        let v = p_vec[pos];
+        pos += 1;
+        Some(v)
+    } else {
+        None
+    };
+    let init_level = (p_vec[pos] * scale_y + shift_y_lo) + shift_y;
+    pos += 1;
+    let init_trend = if dims.has_trend {
+        let v = p_vec[pos] * scale_y;
+        pos += 1;
+        Some(v)
+    } else {
+        None
+    };
+    let init_seasonal = if dims.has_seas {
+        let mut s = p_vec[pos..(pos + dims.m - 1)].to_vec();
+        match ctx.spec.seasonal {
+            EtsSeasonal::Additive => {
+                s.push(-s.iter().sum::<f64>());
+                for v in &mut s {
+                    *v *= scale_y;
+                }
+            }
+            EtsSeasonal::Multiplicative => s.push((dims.m as f64) - s.iter().sum::<f64>()),
+            EtsSeasonal::None => {}
+        }
+        Some(s)
+    } else {
+        None
+    };
+
+    let sigma2 = match ctx.spec.error {
+        EtsError::Additive => best.sigma2 * scale_y * scale_y,
+        EtsError::Multiplicative => best.sigma2,
+    };
+    let fitted: Vec<f64> = best
+        .fitted
+        .iter()
+        .map(|&v| (v * scale_y + shift_y_lo) + shift_y)
+        .collect();
+    let residuals: Vec<f64> = match ctx.spec.error {
+        EtsError::Additive => best.residuals.iter().map(|&v| v * scale_y).collect(),
+        EtsError::Multiplicative => best.residuals,
+    };
+    let final_level = (best.final_level * scale_y + shift_y_lo) + shift_y;
+    let final_trend = best.final_trend * scale_y;
+    let final_seasonal = match ctx.spec.seasonal {
+        EtsSeasonal::Additive => best.final_seasonal.iter().map(|&v| v * scale_y).collect(),
+        EtsSeasonal::Multiplicative | EtsSeasonal::None => best.final_seasonal,
+    };
+
+    let ll = -best.nll - (ctx.y_len as f64) * scale_y.ln();
+    let k_params = p_vec.len() + 1;
+    let (aic, aicc, bic) = info_criteria(ll, k_params, ctx.y_len);
+
+    EtsFit {
+        spec: ctx.spec,
+        alpha,
+        beta,
+        gamma,
+        phi,
+        sigma2,
+        init_level,
+        init_trend,
+        init_seasonal,
+        fitted,
+        residuals,
+        final_level,
+        final_trend,
+        final_seasonal,
+        log_likelihood: ll,
+        aic,
+        aicc,
+        bic,
+        n_obs: ctx.y_len,
+    }
+}
+
+fn ets_smooth_bounds(dims: EtsDims) -> Vec<(Option<f64>, Option<f64>)> {
+    let mut bounds_vec = Vec::with_capacity(dims.n_smooth);
+    // alpha in [1e-4, 0.9999]
+    bounds_vec.push((Some(1e-4), Some(0.9999)));
+    // u_beta in [1e-5, 0.9999] where beta = alpha * u_beta
+    if dims.has_trend {
+        bounds_vec.push((Some(1e-5), Some(0.9999)));
+    }
+    // u_gamma in [1e-5, 0.9999] where gamma = (1 - alpha) * u_gamma
+    if dims.has_seas {
+        bounds_vec.push((Some(1e-5), Some(0.9999)));
+    }
+    // phi in [0.80, 0.98]
+    if dims.is_damped {
+        bounds_vec.push((Some(0.80), Some(0.98)));
+    }
+    bounds_vec
+}
+
+fn ets_lbfgs_config(config: &EtsConfig) -> LbfgsConfig {
+    LbfgsConfig {
+        optim: OptimConfig {
+            max_iter: config.max_iter.max(20),
+            grad_tol: 1e-6,
+            f_tol: 1e-11,
+            x_tol: 1e-11,
+        },
+        ..LbfgsConfig::default()
+    }
+}
+
+/// Exact Golub–Pereyra profiled MLE for linear-state additive-error ETS (`ANN`, `AAN`, `AAdN`,
+/// `ANA`, `AAA`, `AAdA`): reduces optimization to 1D–4D smoothing space with shift+scale
+/// equilibration and exact Envelope Theorem adjoint gradients.
+fn fit_ets_profiled_additive(
+    y: &[f64],
+    spec: EtsSpec,
+    dims: EtsDims,
+    config: &EtsConfig,
+) -> SoResult<EtsFit> {
+    // Exact mean centering + power-of-two equilibration for full shift & scale invariance.
+    let parts = accurate_mean_and_residuals(y)?;
+    let shift_y = parts.mean;
+    let shift_y_lo = parts.mean_lo;
+    let rms_y = l2_norm(&parts.residuals) / (y.len() as f64).sqrt();
+    let scale_y = exact_pow2_scale(rms_y);
+    let y_scaled: Vec<f64> = parts.residuals.iter().map(|&v| v / scale_y).collect();
+    let y_opt: &[f64] = &y_scaled;
+
+    let obj = ProfiledEtsObj {
+        y: y_opt,
+        dims,
+        scratch: RefCell::new(ProfiledEtsScratch::new(y_opt.len(), dims)?),
+    };
+    let bounds = Bounds::new(ets_smooth_bounds(dims))?;
+    let lbfgs_cfg = ets_lbfgs_config(config);
+
+    let make_theta = |a: f64, ub: f64, ug: f64, ph: f64| -> Vec<f64> {
+        let mut v = Vec::with_capacity(dims.n_smooth);
+        v.push(a);
+        if dims.has_trend {
+            v.push(ub);
+        }
+        if dims.has_seas {
+            v.push(ug);
+        }
+        if dims.is_damped {
+            v.push(ph);
+        }
+        v
+    };
+
+    let mut candidates = vec![
+        make_theta(0.005, 0.01, 0.01, 0.95),
+        make_theta(0.1, 0.1, 0.1, 0.92),
+        make_theta(0.2, 0.25, 0.125, 0.92),
+        make_theta(0.55, 0.1, 0.1, 0.85),
+    ];
+    if dims.is_damped {
+        candidates.push(make_theta(0.2, 0.25, 0.125, 0.97));
+        candidates.push(make_theta(0.8, 0.05, 0.05, 0.85));
+    } else if !dims.has_trend && !dims.has_seas {
+        candidates.push(make_theta(0.85, 0.0, 0.0, 1.0));
+    } else if dims.has_seas {
+        candidates.push(make_theta(0.3, 0.1, 0.2, 0.92));
+    }
+
+    let mut scored: Vec<(f64, Vec<f64>)> = Vec::with_capacity(candidates.len());
+    for cand in candidates {
+        if let Ok(nll) = obj.value(&cand)
+            && nll.is_finite()
+        {
+            scored.push((nll, cand));
+        }
+    }
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut starts: Vec<Vec<f64>> = Vec::with_capacity(2);
+    if let Some((_, first)) = scored.first() {
+        starts.push(first.clone());
+        for (_, cand) in scored.iter().skip(1) {
+            let dist_sq: f64 = first
+                .iter()
+                .zip(cand.iter())
+                .map(|(&a, &b)| {
+                    let diff = a - b;
+                    diff * diff
+                })
+                .sum();
+            if dist_sq > 0.01 {
+                starts.push(cand.clone());
+                break;
+            }
+        }
+    }
+
+    let mut best: Option<(f64, Vec<f64>)> = scored.first().map(|(nll, th)| (*nll, th.clone()));
+    for start in &starts {
+        if let Ok(opt) = minimize_lbfgs_b(&obj, start, &bounds, &lbfgs_cfg)
+            && opt.value.is_finite()
+        {
+            let replace = match &best {
+                Some((cur_nll, _)) => opt.value < *cur_nll,
+                None => true,
+            };
+            if replace {
+                best = Some((opt.value, opt.x));
+            }
+        }
+    }
+
+    let (_, best_theta) = best.ok_or_else(|| {
+        SoError::NumericalInstability(
+            "EtsModel::fit failed to evaluate valid additive state recursion".to_owned(),
+        )
+    })?;
+    let p_vec = obj.reconstruct_full_params(&best_theta).ok_or_else(|| {
+        SoError::NumericalInstability(
+            "EtsModel::fit failed to reconstruct optimal additive initial states".to_owned(),
+        )
+    })?;
+    let eval_out = eval_ets_final(y_opt, spec, dims, &p_vec).ok_or_else(|| {
+        SoError::NumericalInstability(
+            "EtsModel::fit failed to evaluate final additive state trajectory".to_owned(),
+        )
+    })?;
+
+    Ok(build_ets_fit_output(
+        EtsFitContext {
+            y_len: y.len(),
+            spec,
+            dims,
+            shift_y,
+            shift_y_lo,
+            scale_y,
+        },
+        &p_vec,
+        eval_out,
+    ))
+}
+
+/// Exact full-space adjoint L-BFGS-B MLE for multiplicative-error or multiplicative-seasonal ETS.
+fn fit_ets_full_adjoint(
+    y: &[f64],
+    spec: EtsSpec,
+    dims: EtsDims,
+    config: &EtsConfig,
+) -> SoResult<EtsFit> {
+    let m = dims.m;
+    let rms_y = l2_norm(y) / (y.len() as f64).sqrt();
+    let scale_y = exact_pow2_scale(rms_y);
+    let y_scaled: Vec<f64> = y.iter().map(|&v| v / scale_y).collect();
+    let y_opt: &[f64] = &y_scaled;
+
+    // Heuristic initialization of (l0, b0, s0..s_{m-2}).
+    let (l0_raw, b0_init, s0_raw) = if dims.has_seas {
+        let dec_kind = match spec.seasonal {
+            EtsSeasonal::Multiplicative => DecomposeKind::Multiplicative,
+            _ => DecomposeKind::Additive,
+        };
+        let s_vec = if let Ok(dec) = classical_decompose(y_opt, m, dec_kind) {
+            dec.seasonal[..m].to_vec()
+        } else if dec_kind == DecomposeKind::Multiplicative {
+            vec![1.0; m]
+        } else {
+            vec![0.0; m]
+        };
+        let first_mean = mean_slice(&y_opt[..m]);
+        let second_mean = mean_slice(&y_opt[m..(2 * m)]);
+        let b0 = (second_mean - first_mean) / (m as f64);
+        (first_mean, b0, s_vec)
+    } else {
+        let k_init = y_opt.len().min(10);
+        let x_lin = Mat::from_fn(
+            k_init,
+            2,
+            |i, col| if col == 0 { 1.0 } else { (i + 1) as f64 },
+        );
+        match OlsModel::fit(x_lin.as_ref(), &y_opt[..k_init], None) {
+            Ok(fit) => (fit.coefficients[0], fit.coefficients[1], Vec::new()),
+            Err(_) => (y_opt[0], 0.0, Vec::new()),
+        }
+    };
+
+    let l0_init = l0_raw.max(1e-4);
+    let s0_init = if spec.seasonal == EtsSeasonal::Multiplicative {
+        let mut sv: Vec<f64> = s0_raw
+            .iter()
+            .take(m)
+            .map(|&v| {
+                if v.is_finite() {
+                    v.clamp(0.05, 10.0)
+                } else {
+                    1.0
+                }
+            })
+            .collect();
+        let sum: f64 = sv.iter().sum();
+        if sum.is_finite() && sum > 0.0 {
+            let factor = (m as f64) / sum;
+            for v in &mut sv {
+                *v *= factor;
+            }
+            let free_sum: f64 = sv[..(m - 1)].iter().sum();
+            let last = (m as f64) - free_sum;
+            if sv[..(m - 1)].iter().all(|&v| (1e-4..=10.0).contains(&v)) && last > 1e-4 {
+                sv
+            } else {
+                vec![1.0; m]
+            }
+        } else {
+            vec![1.0; m]
+        }
+    } else {
+        s0_raw
+    };
+
+    let mut x0 = Vec::with_capacity(dims.total_params());
+    let mut bounds_vec = ets_smooth_bounds(dims);
+    x0.push(0.2);
+    if dims.has_trend {
+        x0.push(0.25);
+    }
+    if dims.has_seas {
+        x0.push(0.125);
+    }
+    if dims.is_damped {
+        x0.push(0.92);
+    }
+    x0.push(l0_init);
+    bounds_vec.push((Some(1e-6), None));
+    if dims.has_trend {
+        x0.push(b0_init);
+        bounds_vec.push((None, None));
+    }
+    if dims.has_seas {
+        for &sv in s0_init.iter().take(m - 1) {
+            if spec.seasonal == EtsSeasonal::Multiplicative {
+                x0.push(sv);
+                bounds_vec.push((Some(1e-4), Some(10.0)));
+            } else {
+                x0.push(sv);
+                bounds_vec.push((None, None));
+            }
+        }
+    }
+
+    let obj = FullEtsObj {
+        y: y_opt,
+        spec,
+        dims,
+        scratch: RefCell::new(EtsFullScratch::new(y_opt.len(), spec, dims)),
+    };
+    let bounds = Bounds::new(bounds_vec)?;
+    let lbfgs_cfg = ets_lbfgs_config(config);
+
+    let mut candidates = vec![x0.clone()];
+    let mut s_low_opt: Option<Vec<f64>> = None;
+    if dims.has_trend || dims.has_seas {
+        let mut s1 = x0.clone();
+        s1[0] = 0.1;
+        let mut idx = 1usize;
+        if dims.has_trend {
+            s1[idx] = 0.1;
+            idx += 1;
+        }
+        if dims.has_seas {
+            s1[idx] = 0.1;
+        }
+        candidates.push(s1);
+
+        let mut s_low = x0.clone();
+        s_low[0] = 0.005;
+        let mut idx_low = 1usize;
+        if dims.has_trend {
+            s_low[idx_low] = 0.01;
+            idx_low += 1;
+        }
+        if dims.has_seas {
+            s_low[idx_low] = 0.01;
+            idx_low += 1;
+        }
+        if dims.is_damped {
+            idx_low += 1;
+        }
+        if !dims.has_seas {
+            let x_full = Mat::from_fn(
+                y_opt.len(),
+                2,
+                |i, col| if col == 0 { 1.0 } else { (i + 1) as f64 },
+            );
+            if let Ok(fit) = OlsModel::fit(x_full.as_ref(), y_opt, None) {
+                s_low[idx_low] = fit.coefficients[0].max(1e-4);
+                s_low[idx_low + 1] = fit.coefficients[1];
+            }
+        }
+        s_low_opt = Some(s_low.clone());
+        candidates.push(s_low);
+    }
+    if dims.has_seas {
+        let mut s2 = x0.clone();
+        s2[0] = 0.3;
+        let mut idx = 1usize;
+        if dims.has_trend {
+            s2[idx] = 0.1;
+            idx += 1;
+        }
+        s2[idx] = 0.2;
+        candidates.push(s2);
+    }
+
+    let mut scored: Vec<(f64, Vec<f64>)> = Vec::with_capacity(candidates.len());
+    for cand in candidates {
+        if let Ok(nll) = obj.value(&cand)
+            && nll.is_finite()
+        {
+            scored.push((nll, cand));
+        }
+    }
+
+    // Safe strictly positive fallback start if heuristic slope drove trial states non-positive.
+    if scored.is_empty() {
+        let mut safe = Vec::with_capacity(dims.total_params());
+        safe.push(0.1);
+        if dims.has_trend {
+            safe.push(0.01);
+        }
+        if dims.has_seas {
+            safe.push(0.01);
+        }
+        if dims.is_damped {
+            safe.push(0.92);
+        }
+        safe.push(mean_slice(y_opt).max(1e-4));
+        if dims.has_trend {
+            safe.push(0.0);
+        }
+        if dims.has_seas {
+            let fill = if spec.seasonal == EtsSeasonal::Multiplicative {
+                1.0
+            } else {
+                0.0
+            };
+            for _ in 0..(m - 1) {
+                safe.push(fill);
+            }
+        }
+        if let Ok(nll) = obj.value(&safe)
+            && nll.is_finite()
+        {
+            scored.push((nll, safe));
+        }
+    }
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let smooth_dist_sq = |a: &[f64], b: &[f64]| -> f64 {
+        a[..dims.n_smooth]
+            .iter()
+            .zip(b[..dims.n_smooth].iter())
+            .map(|(&u, &v)| {
+                let d = u - v;
+                d * d
+            })
+            .sum()
+    };
+
+    let mut starts: Vec<Vec<f64>> = Vec::with_capacity(3);
+    if let Some((_, first)) = scored.first() {
+        starts.push(first.clone());
+        for (_, cand) in scored.iter().skip(1) {
+            if smooth_dist_sq(first, cand) > 0.01 {
+                starts.push(cand.clone());
+                break;
+            }
+        }
+        if let Some(ref s_low) = s_low_opt
+            && obj.value(s_low).is_ok()
+            && starts.iter().all(|s| smooth_dist_sq(s, s_low) > 0.01)
+        {
+            starts.push(s_low.clone());
+        }
+    }
+
+    let mut best: Option<(f64, Vec<f64>)> = scored.first().map(|(nll, p)| (*nll, p.clone()));
+    for start in &starts {
+        if let Ok(opt) = minimize_lbfgs_b(&obj, start, &bounds, &lbfgs_cfg)
+            && opt.value.is_finite()
+        {
+            let replace = match &best {
+                Some((cur_nll, _)) => opt.value < *cur_nll,
+                None => true,
+            };
+            if replace {
+                best = Some((opt.value, opt.x));
+            }
+        }
+    }
+
+    let (_, p_vec) = best.ok_or_else(|| {
+        SoError::NumericalInstability(
+            "EtsModel::fit failed to evaluate valid state recursion".to_owned(),
+        )
+    })?;
+    let eval_out = eval_ets_final(y_opt, spec, dims, &p_vec).ok_or_else(|| {
+        SoError::NumericalInstability(
+            "EtsModel::fit failed to evaluate final state trajectory".to_owned(),
+        )
+    })?;
+
+    Ok(build_ets_fit_output(
+        EtsFitContext {
+            y_len: y.len(),
+            spec,
+            dims,
+            shift_y: 0.0,
+            shift_y_lo: 0.0,
+            scale_y,
+        },
+        &p_vec,
+        eval_out,
+    ))
+}
+
 /// Innovation state-space Exponential Smoothing (ETS / Holt–Winters) estimator.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EtsModel;
 
 impl EtsModel {
     /// Fit an `ETS(Error, Trend, Seasonal)` model via exact Gaussian profile MLE (`minimize_lbfgs_b`).
+    ///
+    /// Linear-state additive-error models (`ANN`, `AAN`, `AAdN`, `ANA`, `AAA`, `AAdA`) use exact
+    /// Golub–Pereyra variable projection (eliminating all initial states via linear least squares
+    /// and optimizing only the 1–4 smoothing parameters with exact Envelope Theorem adjoint
+    /// gradients); multiplicative models use exact single-pass reverse-mode adjoint gradients.
     ///
     /// # Errors
     ///
@@ -2309,300 +3937,12 @@ impl EtsModel {
             ));
         }
 
-        let has_trend = spec.trend != EtsTrend::None;
-        let is_damped = spec.trend == EtsTrend::AdditiveDamped;
-
-        // Exact power-of-two series equilibration for scale-invariant ETS optimization.
-        let rms_y = l2_norm(y) / (y.len() as f64).sqrt();
-        let scale_y = exact_pow2_scale(rms_y);
-        let inv_scale_y = 1.0 / scale_y;
-        let y_scaled: Vec<f64> = y.iter().map(|&v| v * inv_scale_y).collect();
-        let y_opt: &[f64] = &y_scaled;
-
-        // Heuristic initialization of (l0, b0, s0..s_{m-2}).
-        let (l0_init, b0_init, s0_init) = if has_seas {
-            let dec_kind = match spec.seasonal {
-                EtsSeasonal::Multiplicative => DecomposeKind::Multiplicative,
-                _ => DecomposeKind::Additive,
-            };
-            let s_vec = if let Ok(dec) = classical_decompose(y_opt, m, dec_kind) {
-                dec.seasonal[..m].to_vec()
-            } else if dec_kind == DecomposeKind::Multiplicative {
-                vec![1.0; m]
-            } else {
-                vec![0.0; m]
-            };
-            let first_mean = mean_slice(&y_opt[..m]);
-            let second_mean = mean_slice(&y_opt[m..(2 * m)]);
-            let b0 = (second_mean - first_mean) / (m as f64);
-            (first_mean, b0, s_vec)
+        let dims = EtsDims::new(spec, m);
+        if spec.error == EtsError::Additive && spec.seasonal != EtsSeasonal::Multiplicative {
+            fit_ets_profiled_additive(y, spec, dims, config)
         } else {
-            let k_init = y_opt.len().min(10);
-            let x_lin = Mat::from_fn(
-                k_init,
-                2,
-                |i, col| if col == 0 { 1.0 } else { (i + 1) as f64 },
-            );
-            match OlsModel::fit(x_lin.as_ref(), &y_opt[..k_init], None) {
-                Ok(fit) => (fit.coefficients[0], fit.coefficients[1], Vec::new()),
-                Err(_) => (y_opt[0], 0.0, Vec::new()),
-            }
-        };
-
-        let mut x0 = Vec::new();
-        let mut bounds_vec: Vec<(Option<f64>, Option<f64>)> = Vec::new();
-        // alpha in [1e-4, 0.9999]
-        x0.push(0.2);
-        bounds_vec.push((Some(1e-4), Some(0.9999)));
-        // u_beta in [1e-5, 0.9999] where beta = alpha * u_beta
-        if has_trend {
-            x0.push(0.25);
-            bounds_vec.push((Some(1e-5), Some(0.9999)));
+            fit_ets_full_adjoint(y, spec, dims, config)
         }
-        // u_gamma in [1e-5, 0.9999] where gamma = (1 - alpha) * u_gamma
-        if has_seas {
-            x0.push(0.125);
-            bounds_vec.push((Some(1e-5), Some(0.9999)));
-        }
-        // phi
-        if is_damped {
-            x0.push(0.92);
-            bounds_vec.push((Some(0.80), Some(0.98)));
-        }
-        // l0
-        x0.push(l0_init);
-        let l0_bound = if spec.error == EtsError::Multiplicative
-            || spec.seasonal == EtsSeasonal::Multiplicative
-        {
-            (Some(1e-6), None)
-        } else {
-            (None, None)
-        };
-        bounds_vec.push(l0_bound);
-        // b0
-        if has_trend {
-            x0.push(b0_init);
-            bounds_vec.push((None, None));
-        }
-        // s0..s_{m-2}
-        if has_seas {
-            for &sv in s0_init.iter().take(m - 1) {
-                if spec.seasonal == EtsSeasonal::Multiplicative {
-                    x0.push(sv.max(0.05));
-                    bounds_vec.push((Some(1e-4), Some(10.0)));
-                } else {
-                    x0.push(sv);
-                    bounds_vec.push((None, None));
-                }
-            }
-        }
-
-        struct EtsObj<'a> {
-            y: &'a [f64],
-            spec: EtsSpec,
-        }
-        impl ScalarObjective for EtsObj<'_> {
-            fn value(&self, x: &[f64]) -> SoResult<f64> {
-                Ok(eval_ets(self.y, self.spec, x).map_or(1e30, |ev| ev.nll))
-            }
-        }
-
-        let obj = EtsObj { y: y_opt, spec };
-        let fd = FiniteDiffObjective::new(&obj);
-        let bounds = Bounds::new(bounds_vec)?;
-        let lbfgs_cfg = LbfgsConfig {
-            optim: OptimConfig {
-                max_iter: config.max_iter.max(20),
-                grad_tol: 1e-6,
-                f_tol: 1e-11,
-                x_tol: 1e-11,
-            },
-            ..LbfgsConfig::default()
-        };
-
-        // Multi-start over smoothing fractions (alpha, u_beta, u_gamma) to avoid local optima,
-        // including a low-smoothing deterministic-component basin (anchored by global OLS for
-        // non-seasonal models so near-deterministic linear trends do not stall on the beta=alpha ridge).
-        let mut starts = vec![x0.clone()];
-        if has_trend || has_seas {
-            let mut s1 = x0.clone();
-            s1[0] = 0.1;
-            let mut idx = 1usize;
-            if has_trend {
-                s1[idx] = 0.1;
-                idx += 1;
-            }
-            if has_seas {
-                s1[idx] = 0.1;
-            }
-            starts.push(s1);
-
-            let mut s_low = x0.clone();
-            s_low[0] = 0.005;
-            let mut idx_low = 1usize;
-            if has_trend {
-                s_low[idx_low] = 0.01;
-                idx_low += 1;
-            }
-            if has_seas {
-                s_low[idx_low] = 0.01;
-                idx_low += 1;
-            }
-            if is_damped {
-                idx_low += 1;
-            }
-            if !has_seas {
-                let x_full =
-                    Mat::from_fn(
-                        y_opt.len(),
-                        2,
-                        |i, col| if col == 0 { 1.0 } else { (i + 1) as f64 },
-                    );
-                if has_trend {
-                    if let Ok(fit) = OlsModel::fit(x_full.as_ref(), y_opt, None) {
-                        let l_full = if spec.error == EtsError::Multiplicative {
-                            fit.coefficients[0].max(1e-4)
-                        } else {
-                            fit.coefficients[0]
-                        };
-                        s_low[idx_low] = l_full;
-                        s_low[idx_low + 1] = fit.coefficients[1];
-                    }
-                } else {
-                    let m_full = mean_slice(y_opt);
-                    s_low[idx_low] = if spec.error == EtsError::Multiplicative {
-                        m_full.max(1e-4)
-                    } else {
-                        m_full
-                    };
-                }
-            }
-            starts.push(s_low);
-        }
-        if has_seas {
-            let mut s2 = x0.clone();
-            s2[0] = 0.3;
-            let mut idx = 1usize;
-            if has_trend {
-                s2[idx] = 0.1;
-                idx += 1;
-            }
-            s2[idx] = 0.2;
-            starts.push(s2);
-        }
-
-        let mut best_pair: Option<(Vec<f64>, EtsEvalOut)> =
-            eval_ets(y_opt, spec, &x0).map(|ev| (x0.clone(), ev));
-        for start in &starts {
-            if let Ok(opt) = minimize_lbfgs_b(&fd, start, &bounds, &lbfgs_cfg)
-                && let Some(ev) = eval_ets(y_opt, spec, &opt.x)
-            {
-                let replace = match &best_pair {
-                    Some((_, cur)) => ev.nll < cur.nll,
-                    None => true,
-                };
-                if replace {
-                    best_pair = Some((opt.x, ev));
-                }
-            }
-        }
-        let (p_vec, best) = best_pair.ok_or_else(|| {
-            SoError::NumericalInstability(
-                "EtsModel::fit failed to evaluate valid state recursion".to_owned(),
-            )
-        })?;
-
-        let mut pos = 0usize;
-        let alpha = p_vec[pos];
-        pos += 1;
-        let beta = if has_trend {
-            let u_beta = p_vec[pos];
-            pos += 1;
-            Some(alpha * u_beta)
-        } else {
-            None
-        };
-        let gamma = if has_seas {
-            let u_gamma = p_vec[pos];
-            pos += 1;
-            Some((1.0 - alpha) * u_gamma)
-        } else {
-            None
-        };
-        let phi = if is_damped {
-            let v = p_vec[pos];
-            pos += 1;
-            Some(v)
-        } else {
-            None
-        };
-        let init_level = p_vec[pos] * scale_y;
-        pos += 1;
-        let init_trend = if has_trend {
-            let v = p_vec[pos] * scale_y;
-            pos += 1;
-            Some(v)
-        } else {
-            None
-        };
-        let init_seasonal = if has_seas {
-            let mut s = p_vec[pos..(pos + m - 1)].to_vec();
-            match spec.seasonal {
-                EtsSeasonal::Additive => {
-                    s.push(-s.iter().sum::<f64>());
-                    for v in &mut s {
-                        *v *= scale_y;
-                    }
-                }
-                EtsSeasonal::Multiplicative => s.push((m as f64) - s.iter().sum::<f64>()),
-                EtsSeasonal::None => {}
-            }
-            Some(s)
-        } else {
-            None
-        };
-
-        let sigma2 = match spec.error {
-            EtsError::Additive => best.sigma2 * scale_y * scale_y,
-            EtsError::Multiplicative => best.sigma2,
-        };
-        let fitted: Vec<f64> = best.fitted.iter().map(|&v| v * scale_y).collect();
-        let residuals: Vec<f64> = match spec.error {
-            EtsError::Additive => best.residuals.iter().map(|&v| v * scale_y).collect(),
-            EtsError::Multiplicative => best.residuals,
-        };
-        let final_level = best.final_level * scale_y;
-        let final_trend = best.final_trend * scale_y;
-        let final_seasonal = match spec.seasonal {
-            EtsSeasonal::Additive => best.final_seasonal.iter().map(|&v| v * scale_y).collect(),
-            EtsSeasonal::Multiplicative | EtsSeasonal::None => best.final_seasonal,
-        };
-
-        let ll = -best.nll - (y.len() as f64) * scale_y.ln();
-        let k_params = p_vec.len() + 1;
-        let (aic, aicc, bic) = info_criteria(ll, k_params, y.len());
-
-        Ok(EtsFit {
-            spec,
-            alpha,
-            beta,
-            gamma,
-            phi,
-            sigma2,
-            init_level,
-            init_trend,
-            init_seasonal,
-            fitted,
-            residuals,
-            final_level,
-            final_trend,
-            final_seasonal,
-            log_likelihood: ll,
-            aic,
-            aicc,
-            bic,
-            n_obs: y.len(),
-        })
     }
 }
 
@@ -2869,5 +4209,883 @@ impl ThetaFit {
             upper,
             alpha,
         })
+    }
+}
+
+#[cfg(test)]
+mod ets_tests {
+    use std::f64::consts::PI;
+
+    use so_core::SoRng;
+
+    use super::*;
+
+    /// Independent textbook Hyndman et al. (2008) Table 2.2 ETS Gaussian profile NLL.
+    /// Shares zero recursion, shift-invariance, or adjoint helpers with the optimized solver.
+    fn ref_ets_nll(y: &[f64], spec: EtsSpec, params: &[f64]) -> Option<f64> {
+        let n = y.len();
+        let has_trend = spec.trend != EtsTrend::None;
+        let is_damped = spec.trend == EtsTrend::AdditiveDamped;
+        let has_seas = spec.seasonal != EtsSeasonal::None;
+        let m = if has_seas { spec.period? } else { 1 };
+
+        let mut p = 0usize;
+        let alpha = params[p];
+        p += 1;
+        let beta = if has_trend {
+            let ub = params[p];
+            p += 1;
+            alpha * ub
+        } else {
+            0.0
+        };
+        let gamma = if has_seas {
+            let ug = params[p];
+            p += 1;
+            (1.0 - alpha) * ug
+        } else {
+            0.0
+        };
+        let phi = if is_damped {
+            let v = params[p];
+            p += 1;
+            v
+        } else {
+            1.0
+        };
+        let mut l = params[p];
+        p += 1;
+        let mut b = if has_trend {
+            let v = params[p];
+            p += 1;
+            v
+        } else {
+            0.0
+        };
+        let mut s = if has_seas {
+            let mut sv = params[p..(p + m - 1)].to_vec();
+            let sum: f64 = sv.iter().sum();
+            match spec.seasonal {
+                EtsSeasonal::Additive => sv.push(-sum),
+                EtsSeasonal::Multiplicative => {
+                    let last = (m as f64) - sum;
+                    if last <= 1e-6 {
+                        return None;
+                    }
+                    sv.push(last);
+                }
+                EtsSeasonal::None => {}
+            }
+            sv
+        } else {
+            Vec::new()
+        };
+
+        let mut sse = 0.0_f64;
+        let mut sum_log_mu = 0.0_f64;
+        for (t, &yt) in y.iter().enumerate() {
+            let lt_bt = l + phi * b;
+            let st = if has_seas { s[t % m] } else { 0.0 };
+            let mu = match spec.seasonal {
+                EtsSeasonal::None => lt_bt,
+                EtsSeasonal::Additive => lt_bt + st,
+                EtsSeasonal::Multiplicative => lt_bt * st,
+            };
+            if !mu.is_finite() || (spec.error == EtsError::Multiplicative && mu <= 1e-9) {
+                return None;
+            }
+            let diff = yt - mu;
+            let err = match spec.error {
+                EtsError::Additive => diff,
+                EtsError::Multiplicative => diff / mu,
+            };
+            sse += err * err;
+            if spec.error == EtsError::Multiplicative {
+                sum_log_mu += mu.abs().ln();
+            }
+            match spec.seasonal {
+                EtsSeasonal::Multiplicative => {
+                    if st.abs() <= 1e-12 || lt_bt.abs() <= 1e-12 {
+                        return None;
+                    }
+                    l = lt_bt + alpha * diff / st;
+                    if has_trend {
+                        b = phi * b + beta * diff / st;
+                    }
+                    let ns = st + gamma * diff / lt_bt;
+                    if ns <= 1e-9 {
+                        return None;
+                    }
+                    s[t % m] = ns;
+                }
+                EtsSeasonal::Additive => {
+                    l = lt_bt + alpha * diff;
+                    if has_trend {
+                        b = phi * b + beta * diff;
+                    }
+                    s[t % m] = st + gamma * diff;
+                }
+                EtsSeasonal::None => {
+                    l = lt_bt + alpha * diff;
+                    if has_trend {
+                        b = phi * b + beta * diff;
+                    }
+                }
+            }
+        }
+        let nf = n as f64;
+        let s2 = (sse / nf).max(1e-300);
+        let mut nll = 0.5 * nf * ((2.0 * PI).ln() + 1.0 + s2.ln());
+        if spec.error == EtsError::Multiplicative {
+            nll += sum_log_mu;
+        }
+        nll.is_finite().then_some(nll)
+    }
+
+    /// Independent textbook ETS multi-step point forecast from raw `params`.
+    fn ref_ets_forecast(
+        y: &[f64],
+        spec: EtsSpec,
+        params: &[f64],
+        steps: usize,
+    ) -> Option<Vec<f64>> {
+        let n = y.len();
+        let has_trend = spec.trend != EtsTrend::None;
+        let is_damped = spec.trend == EtsTrend::AdditiveDamped;
+        let has_seas = spec.seasonal != EtsSeasonal::None;
+        let m = if has_seas { spec.period? } else { 1 };
+
+        let mut p = 0usize;
+        let alpha = params[p];
+        p += 1;
+        let beta = if has_trend {
+            let ub = params[p];
+            p += 1;
+            alpha * ub
+        } else {
+            0.0
+        };
+        let gamma = if has_seas {
+            let ug = params[p];
+            p += 1;
+            (1.0 - alpha) * ug
+        } else {
+            0.0
+        };
+        let phi = if is_damped {
+            let v = params[p];
+            p += 1;
+            v
+        } else {
+            1.0
+        };
+        let mut l = params[p];
+        p += 1;
+        let mut b = if has_trend {
+            let v = params[p];
+            p += 1;
+            v
+        } else {
+            0.0
+        };
+        let mut s = if has_seas {
+            let mut sv = params[p..(p + m - 1)].to_vec();
+            let sum: f64 = sv.iter().sum();
+            match spec.seasonal {
+                EtsSeasonal::Additive => sv.push(-sum),
+                EtsSeasonal::Multiplicative => sv.push((m as f64) - sum),
+                EtsSeasonal::None => {}
+            }
+            sv
+        } else {
+            Vec::new()
+        };
+
+        for (t, &yt) in y.iter().enumerate() {
+            let lt_bt = l + phi * b;
+            let st = if has_seas { s[t % m] } else { 0.0 };
+            let mu = match spec.seasonal {
+                EtsSeasonal::None => lt_bt,
+                EtsSeasonal::Additive => lt_bt + st,
+                EtsSeasonal::Multiplicative => lt_bt * st,
+            };
+            let diff = yt - mu;
+            match spec.seasonal {
+                EtsSeasonal::Multiplicative => {
+                    l = lt_bt + alpha * diff / st;
+                    if has_trend {
+                        b = phi * b + beta * diff / st;
+                    }
+                    s[t % m] = st + gamma * diff / lt_bt;
+                }
+                EtsSeasonal::Additive => {
+                    l = lt_bt + alpha * diff;
+                    if has_trend {
+                        b = phi * b + beta * diff;
+                    }
+                    s[t % m] = st + gamma * diff;
+                }
+                EtsSeasonal::None => {
+                    l = lt_bt + alpha * diff;
+                    if has_trend {
+                        b = phi * b + beta * diff;
+                    }
+                }
+            }
+        }
+
+        let mut phi_sum = 0.0_f64;
+        let mut phi_pow = 1.0_f64;
+        let mut out = Vec::with_capacity(steps);
+        for h in 0..steps {
+            phi_pow *= phi;
+            phi_sum += phi_pow;
+            let base = if has_trend { l + phi_sum * b } else { l };
+            let sh = if has_seas { s[(n + h) % m] } else { 0.0 };
+            out.push(match spec.seasonal {
+                EtsSeasonal::None => base,
+                EtsSeasonal::Additive => base + sh,
+                EtsSeasonal::Multiplicative => base * sh,
+            });
+        }
+        Some(out)
+    }
+
+    /// Independent textbook profiled NLL for additive linear-state ETS built by explicitly
+    /// running the naive state recursion per unit initial-state basis column and solving via QR.
+    fn ref_profiled_additive_nll(y: &[f64], spec: EtsSpec, theta: &[f64]) -> f64 {
+        let n = y.len();
+        let has_trend = spec.trend != EtsTrend::None;
+        let is_damped = spec.trend == EtsTrend::AdditiveDamped;
+        let has_seas = spec.seasonal != EtsSeasonal::None;
+        let m = if has_seas { spec.period.unwrap() } else { 1 };
+        let d = 1 + usize::from(has_trend) + if has_seas { m - 1 } else { 0 };
+
+        let mut idx = 0usize;
+        let alpha = theta[idx];
+        idx += 1;
+        let beta = if has_trend {
+            let ub = theta[idx];
+            idx += 1;
+            alpha * ub
+        } else {
+            0.0
+        };
+        let gamma = if has_seas {
+            let ug = theta[idx];
+            idx += 1;
+            (1.0 - alpha) * ug
+        } else {
+            0.0
+        };
+        let phi = if is_damped { theta[idx] } else { 1.0 };
+
+        let run_mu = |obs: &[f64], init: &[f64]| -> Vec<f64> {
+            let mut l = init[0];
+            let mut b = if has_trend { init[1] } else { 0.0 };
+            let mut s = if has_seas {
+                let c = 1 + usize::from(has_trend);
+                let mut sv = init[c..(c + m - 1)].to_vec();
+                sv.push(-sv.iter().sum::<f64>());
+                sv
+            } else {
+                Vec::new()
+            };
+            let mut out = Vec::with_capacity(n);
+            for (t, &yt) in obs.iter().enumerate() {
+                let lt_bt = l + phi * b;
+                let mu = if has_seas { lt_bt + s[t % m] } else { lt_bt };
+                let err = yt - mu;
+                out.push(mu);
+                l = lt_bt + alpha * err;
+                if has_trend {
+                    b = phi * b + beta * err;
+                }
+                if has_seas {
+                    s[t % m] += gamma * err;
+                }
+            }
+            out
+        };
+
+        let zeros_y = vec![0.0; n];
+        let zero_init = vec![0.0; d];
+        let mu0 = run_mu(y, &zero_init);
+        let r: Vec<f64> = y.iter().zip(mu0.iter()).map(|(&yi, &mi)| yi - mi).collect();
+
+        let mut z = Mat::<f64>::zeros(n, d);
+        for col in 0..d {
+            let mut ej = vec![0.0; d];
+            ej[col] = 1.0;
+            let mu_col = run_mu(&zeros_y, &ej);
+            for (t, &v) in mu_col.iter().enumerate() {
+                z[(t, col)] = v;
+            }
+        }
+        let qr = ColPivQrSolver::factor_equilibrated(z.as_ref()).unwrap();
+        let x0 = qr.solve_ls(col_ref_from_slice(&r)).unwrap();
+        let mut full = theta.to_vec();
+        full.extend_from_slice(x0.as_slice());
+        ref_ets_nll(y, spec, &full).unwrap()
+    }
+
+    fn make_positive_seasonal_series(n: usize, m: usize, seed: u64) -> Vec<f64> {
+        let mut rng = SoRng::seed(seed);
+        (0..n)
+            .map(|t| {
+                let tf = t as f64;
+                (30.0 + 0.25 * tf) * (1.0 + 0.18 * (2.0 * PI * tf / (m as f64)).sin())
+                    + 0.4 * rng.standard_normal()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ets_exact_full_adjoint_gradient_matches_textbook_fd_all_18_specs() {
+        let m = 4usize;
+        let y = make_positive_seasonal_series(72, m, 2026);
+        let fd_scale = f64::EPSILON.cbrt();
+
+        for error in [EtsError::Additive, EtsError::Multiplicative] {
+            for trend in [EtsTrend::None, EtsTrend::Additive, EtsTrend::AdditiveDamped] {
+                for seasonal in [
+                    EtsSeasonal::None,
+                    EtsSeasonal::Additive,
+                    EtsSeasonal::Multiplicative,
+                ] {
+                    let spec = EtsSpec {
+                        error,
+                        trend,
+                        seasonal,
+                        period: if seasonal == EtsSeasonal::None {
+                            None
+                        } else {
+                            Some(m)
+                        },
+                    };
+                    let dims = EtsDims::new(spec, if dims_has_seas(spec) { m } else { 1 });
+
+                    let mut params = vec![0.23];
+                    if dims.has_trend {
+                        params.push(0.17);
+                    }
+                    if dims.has_seas {
+                        params.push(0.31);
+                    }
+                    if dims.is_damped {
+                        params.push(0.91);
+                    }
+                    params.push(28.5);
+                    if dims.has_trend {
+                        params.push(0.22);
+                    }
+                    match seasonal {
+                        EtsSeasonal::Additive => params.extend_from_slice(&[-1.2, 0.7, 0.9]),
+                        EtsSeasonal::Multiplicative => {
+                            params.extend_from_slice(&[0.92, 1.08, 1.04]);
+                        }
+                        EtsSeasonal::None => {}
+                    }
+
+                    let mut scratch = EtsFullScratch::new(y.len(), spec, dims);
+                    let mut grad_an = vec![0.0; params.len()];
+                    let nll_an = eval_ets_full_core(
+                        &y,
+                        spec,
+                        dims,
+                        &params,
+                        &mut scratch,
+                        Some(&mut grad_an),
+                    )
+                    .unwrap();
+                    let nll_ref = ref_ets_nll(&y, spec, &params).unwrap();
+                    assert!(
+                        (nll_an - nll_ref).abs() < 1e-11 * nll_ref.abs().max(1.0),
+                        "NLL mismatch for {spec:?}: {nll_an} vs {nll_ref}"
+                    );
+
+                    for k in 0..params.len() {
+                        let h = fd_scale * params[k].abs().max(1.0);
+                        let mut p_hi = params.clone();
+                        let mut p_lo = params.clone();
+                        p_hi[k] += h;
+                        p_lo[k] -= h;
+                        let f_hi = ref_ets_nll(&y, spec, &p_hi).unwrap();
+                        let f_lo = ref_ets_nll(&y, spec, &p_lo).unwrap();
+                        let fd = (f_hi - f_lo) / (2.0 * h);
+                        let rel = (grad_an[k] - fd).abs() / fd.abs().max(1.0);
+                        assert!(
+                            rel < 1e-7,
+                            "Full adjoint grad mismatch for {spec:?} param {k}: analytic={}, fd={}, rel={rel:.3e}",
+                            grad_an[k],
+                            fd
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn dims_has_seas(spec: EtsSpec) -> bool {
+        spec.seasonal != EtsSeasonal::None
+    }
+
+    #[test]
+    fn ets_profiled_envelope_gradient_matches_textbook_qr_fd_all_6_additive_specs() {
+        let m = 4usize;
+        let y = make_positive_seasonal_series(80, m, 31415);
+        let fd_scale = f64::EPSILON.cbrt();
+
+        for trend in [EtsTrend::None, EtsTrend::Additive, EtsTrend::AdditiveDamped] {
+            for seasonal in [EtsSeasonal::None, EtsSeasonal::Additive] {
+                let spec = EtsSpec {
+                    error: EtsError::Additive,
+                    trend,
+                    seasonal,
+                    period: if seasonal == EtsSeasonal::None {
+                        None
+                    } else {
+                        Some(m)
+                    },
+                };
+                let dims = EtsDims::new(spec, if dims_has_seas(spec) { m } else { 1 });
+
+                let mut theta = vec![0.21];
+                if dims.has_trend {
+                    theta.push(0.18);
+                }
+                if dims.has_seas {
+                    theta.push(0.14);
+                }
+                if dims.is_damped {
+                    theta.push(0.91);
+                }
+
+                let mut scratch = ProfiledEtsScratch::new(y.len(), dims).unwrap();
+                let mut grad_an = vec![0.0; theta.len()];
+                let nll_an =
+                    eval_profiled_additive_core(&y, dims, &theta, &mut scratch, Some(&mut grad_an))
+                        .unwrap();
+                let nll_ref = ref_profiled_additive_nll(&y, spec, &theta);
+                assert!(
+                    (nll_an - nll_ref).abs() < 1e-10 * nll_ref.abs().max(1.0),
+                    "Profiled NLL mismatch for {spec:?}: {nll_an} vs {nll_ref}"
+                );
+
+                for k in 0..theta.len() {
+                    let h = fd_scale * theta[k].abs().max(1.0);
+                    let mut t_hi = theta.clone();
+                    let mut t_lo = theta.clone();
+                    t_hi[k] += h;
+                    t_lo[k] -= h;
+                    let f_hi = ref_profiled_additive_nll(&y, spec, &t_hi);
+                    let f_lo = ref_profiled_additive_nll(&y, spec, &t_lo);
+                    let fd = (f_hi - f_lo) / (2.0 * h);
+                    let rel = (grad_an[k] - fd).abs() / fd.abs().max(1.0);
+                    assert!(
+                        rel < 1e-7,
+                        "Profiled Envelope grad mismatch for {spec:?} param {k}: analytic={}, fd={}, rel={rel:.3e}",
+                        grad_an[k],
+                        fd
+                    );
+                }
+            }
+        }
+
+        // Verify ill-conditioned / non-invertible AAA parameters trigger QR fallback cleanly
+        // and still match the textbook QR-profiled NLL.
+        let m12 = 12usize;
+        let y12 = make_positive_seasonal_series(144, m12, 999);
+        let spec_aaa = EtsSpec::aaa(m12);
+        let dims_aaa = EtsDims::new(spec_aaa, m12);
+        let mut scratch = ProfiledEtsScratch::new(y12.len(), dims_aaa).unwrap();
+        let unstable_theta = [0.5, 0.5, 0.5];
+        let nll_fast =
+            eval_profiled_additive_core(&y12, dims_aaa, &unstable_theta, &mut scratch, None)
+                .unwrap();
+        let nll_ref = ref_profiled_additive_nll(&y12, spec_aaa, &unstable_theta);
+        assert!(
+            (nll_fast - nll_ref).abs() < 1e-8 * nll_ref.abs().max(1.0),
+            "QR fallback mismatch: {nll_fast} vs {nll_ref}"
+        );
+    }
+
+    #[test]
+    fn ets_fast_fit_matches_or_beats_brute_force_fd_reference() {
+        let m = 4usize;
+        let y = make_positive_seasonal_series(64, m, 777);
+
+        struct RefObj<'a> {
+            y: &'a [f64],
+            spec: EtsSpec,
+        }
+        impl ScalarObjective for RefObj<'_> {
+            fn value(&self, x: &[f64]) -> SoResult<f64> {
+                Ok(ref_ets_nll(self.y, self.spec, x).unwrap_or(1e30))
+            }
+        }
+
+        let specs = [
+            EtsSpec::ann(),
+            EtsSpec::aan(),
+            EtsSpec::aadn(),
+            EtsSpec {
+                error: EtsError::Additive,
+                trend: EtsTrend::None,
+                seasonal: EtsSeasonal::Additive,
+                period: Some(m),
+            },
+            EtsSpec::aaa(m),
+            EtsSpec {
+                error: EtsError::Additive,
+                trend: EtsTrend::AdditiveDamped,
+                seasonal: EtsSeasonal::Additive,
+                period: Some(m),
+            },
+            EtsSpec {
+                error: EtsError::Multiplicative,
+                trend: EtsTrend::None,
+                seasonal: EtsSeasonal::None,
+                period: None,
+            },
+            EtsSpec {
+                error: EtsError::Multiplicative,
+                trend: EtsTrend::Additive,
+                seasonal: EtsSeasonal::None,
+                period: None,
+            },
+            EtsSpec::mam(m),
+        ];
+
+        for spec in specs {
+            let fit = EtsModel::fit(&y, spec, &EtsConfig::default()).unwrap();
+            let dims = EtsDims::new(spec, if dims_has_seas(spec) { m } else { 1 });
+
+            // Re-evaluate returned fit parameters with the independent textbook NLL.
+            let mut fit_params = vec![fit.alpha];
+            if dims.has_trend {
+                fit_params.push(fit.beta.unwrap() / fit.alpha);
+            }
+            if dims.has_seas {
+                fit_params.push(fit.gamma.unwrap() / (1.0 - fit.alpha));
+            }
+            if dims.is_damped {
+                fit_params.push(fit.phi.unwrap());
+            }
+            fit_params.push(fit.init_level);
+            if dims.has_trend {
+                fit_params.push(fit.init_trend.unwrap());
+            }
+            if dims.has_seas {
+                let s = fit.init_seasonal.as_ref().unwrap();
+                fit_params.extend_from_slice(&s[..(m - 1)]);
+            }
+            let ll_ref_at_fit = -ref_ets_nll(&y, spec, &fit_params).unwrap();
+            assert!(
+                (fit.log_likelihood - ll_ref_at_fit).abs() < 1e-8 * ll_ref_at_fit.abs().max(1.0),
+                "Returned ll mismatch vs textbook NLL for {spec:?}: {} vs {ll_ref_at_fit}",
+                fit.log_likelihood
+            );
+
+            // Brute-force FD L-BFGS-B reference from heuristic start.
+            let mut x0 = vec![0.2];
+            let mut bnds = ets_smooth_bounds(dims);
+            if dims.has_trend {
+                x0.push(0.25);
+            }
+            if dims.has_seas {
+                x0.push(0.125);
+            }
+            if dims.is_damped {
+                x0.push(0.92);
+            }
+            x0.push(mean_slice(&y[..m.min(y.len())]));
+            bnds.push(
+                if spec.error == EtsError::Multiplicative
+                    || spec.seasonal == EtsSeasonal::Multiplicative
+                {
+                    (Some(1e-6), None)
+                } else {
+                    (None, None)
+                },
+            );
+            if dims.has_trend {
+                x0.push(0.2);
+                bnds.push((None, None));
+            }
+            if dims.has_seas {
+                for _ in 0..(m - 1) {
+                    if spec.seasonal == EtsSeasonal::Multiplicative {
+                        x0.push(1.0);
+                        bnds.push((Some(1e-4), Some(10.0)));
+                    } else {
+                        x0.push(0.0);
+                        bnds.push((None, None));
+                    }
+                }
+            }
+
+            let ref_obj = RefObj { y: &y, spec };
+            let fd = FiniteDiffObjective::new(&ref_obj);
+            let bounds = Bounds::new(bnds).unwrap();
+            let cfg = ets_lbfgs_config(&EtsConfig::default());
+            if let Ok(brute) = minimize_lbfgs_b(&fd, &x0, &bounds, &cfg) {
+                let brute_ll = -brute.value;
+                assert!(
+                    fit.log_likelihood >= brute_ll - 1e-3,
+                    "Fast fit worse than brute FD for {spec:?}: fast={}, brute={brute_ll}",
+                    fit.log_likelihood
+                );
+                if (fit.log_likelihood - brute_ll).abs() < 1e-2 {
+                    let fc_fast = fit.forecast(4, 0.05).unwrap();
+                    let fc_brute = ref_ets_forecast(&y, spec, &brute.x, 4).unwrap();
+                    for (&a, &b) in fc_fast.mean.iter().zip(fc_brute.iter()) {
+                        let rel = (a - b).abs() / b.abs().max(1.0);
+                        assert!(
+                            rel < 1e-2,
+                            "Forecast mismatch vs brute FD for {spec:?}: fast={a}, brute={b}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ets_scale_and_shift_equivariance() {
+        let m = 4usize;
+        let y = make_positive_seasonal_series(64, m, 4242);
+
+        // Scale equivariance across 1e-140, 1e-6, 1e6, and 1e140 for AAA, AAdA, MAM.
+        for spec in [
+            EtsSpec::aaa(m),
+            EtsSpec {
+                error: EtsError::Additive,
+                trend: EtsTrend::AdditiveDamped,
+                seasonal: EtsSeasonal::Additive,
+                period: Some(m),
+            },
+            EtsSpec::mam(m),
+        ] {
+            let base = EtsModel::fit(&y, spec, &EtsConfig::default()).unwrap();
+            let base_fc = base.forecast(4, 0.05).unwrap();
+            for scale in [1e-140_f64, 1e-6_f64, 1e6_f64, 1e140_f64] {
+                let ys: Vec<f64> = y.iter().map(|&v| v * scale).collect();
+                let scaled = EtsModel::fit(&ys, spec, &EtsConfig::default()).unwrap();
+                let scaled_fc = scaled.forecast(4, 0.05).unwrap();
+
+                let expected_ll = base.log_likelihood - (y.len() as f64) * scale.ln();
+                assert!(
+                    (scaled.log_likelihood - expected_ll).abs() < 1e-3,
+                    "Scale={scale} ll mismatch for {spec:?}: {} vs {expected_ll}",
+                    scaled.log_likelihood
+                );
+                assert!(
+                    (scaled.alpha - base.alpha).abs() < 1e-3,
+                    "Scale={scale} alpha mismatch for {spec:?}: {} vs {}",
+                    scaled.alpha,
+                    base.alpha
+                );
+                for (a, b) in scaled_fc.mean.iter().zip(base_fc.mean.iter()) {
+                    let rel = (a / scale - b).abs() / b.abs().max(1.0);
+                    assert!(
+                        rel < 1e-3,
+                        "Scale={scale} forecast mismatch for {spec:?}: {} vs {b}",
+                        a / scale
+                    );
+                }
+            }
+        }
+
+        // Shift equivariance (+1e6 and exact dyadic +2^48) for additive linear-state models.
+        let shift = 1e6_f64;
+        let y_shift: Vec<f64> = y.iter().map(|&v| v + shift).collect();
+        let dyadic_shift = 2.0_f64.powi(48);
+        let y_dyadic: Vec<f64> = y.iter().map(|&v| (v * 4.0).round() * 0.25).collect();
+        let y_dyadic_shift: Vec<f64> = y_dyadic.iter().map(|&v| v + dyadic_shift).collect();
+        for spec in [
+            EtsSpec::ann(),
+            EtsSpec::aan(),
+            EtsSpec::aadn(),
+            EtsSpec::aaa(m),
+            EtsSpec {
+                error: EtsError::Additive,
+                trend: EtsTrend::AdditiveDamped,
+                seasonal: EtsSeasonal::Additive,
+                period: Some(m),
+            },
+        ] {
+            let base = EtsModel::fit(&y, spec, &EtsConfig::default()).unwrap();
+            let shifted = EtsModel::fit(&y_shift, spec, &EtsConfig::default()).unwrap();
+            let base_fc = base.forecast(4, 0.05).unwrap();
+            let shifted_fc = shifted.forecast(4, 0.05).unwrap();
+
+            assert!(
+                (shifted.log_likelihood - base.log_likelihood).abs() < 1e-4,
+                "Shift ll mismatch for {spec:?}: {} vs {}",
+                shifted.log_likelihood,
+                base.log_likelihood
+            );
+            assert!((shifted.alpha - base.alpha).abs() < 1e-4);
+            assert!(((shifted.init_level - shift) - base.init_level).abs() < 1e-2);
+            for (&sf, &bf) in shifted_fc.mean.iter().zip(base_fc.mean.iter()) {
+                assert!(
+                    ((sf - shift) - bf).abs() < 1e-2,
+                    "Shift forecast mismatch for {spec:?}: {} vs {bf}",
+                    sf - shift
+                );
+            }
+
+            let base_d = EtsModel::fit(&y_dyadic, spec, &EtsConfig::default()).unwrap();
+            let shift_d = EtsModel::fit(&y_dyadic_shift, spec, &EtsConfig::default()).unwrap();
+            let base_d_fc = base_d.forecast(4, 0.05).unwrap();
+            let shift_d_fc = shift_d.forecast(4, 0.05).unwrap();
+            assert!(
+                (shift_d.log_likelihood - base_d.log_likelihood).abs() < 1e-10,
+                "2^48 shift ll mismatch for {spec:?}: {} vs {}",
+                shift_d.log_likelihood,
+                base_d.log_likelihood
+            );
+            assert!((shift_d.alpha - base_d.alpha).abs() < 1e-10);
+            assert!((shift_d.sigma2 - base_d.sigma2).abs() < 1e-10);
+            assert!(((shift_d.init_level - dyadic_shift) - base_d.init_level).abs() <= 0.0625);
+            for (&sf, &bf) in shift_d_fc.mean.iter().zip(base_d_fc.mean.iter()) {
+                assert!(
+                    ((sf - dyadic_shift) - bf).abs() <= 0.0625,
+                    "2^48 shift forecast mismatch for {spec:?}: {} vs {bf}",
+                    sf - dyadic_shift
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ets_adversarial_constant_short_and_error_handling() {
+        // Constant positive and zero series.
+        let y_const = vec![42.0; 48];
+        for spec in [
+            EtsSpec::ann(),
+            EtsSpec::aan(),
+            EtsSpec::aadn(),
+            EtsSpec::aaa(4),
+            EtsSpec {
+                error: EtsError::Additive,
+                trend: EtsTrend::AdditiveDamped,
+                seasonal: EtsSeasonal::Additive,
+                period: Some(4),
+            },
+            EtsSpec {
+                error: EtsError::Multiplicative,
+                trend: EtsTrend::None,
+                seasonal: EtsSeasonal::None,
+                period: None,
+            },
+            EtsSpec::mam(4),
+        ] {
+            let fit = EtsModel::fit(&y_const, spec, &EtsConfig::default()).unwrap();
+            assert!(fit.log_likelihood.is_finite());
+            let fc = fit.forecast(4, 0.05).unwrap();
+            for &m_hat in &fc.mean {
+                assert!(
+                    (m_hat - 42.0).abs() < 1e-4,
+                    "Constant forecast drift for {spec:?}: {m_hat}"
+                );
+            }
+        }
+
+        let y_zero = vec![0.0; 32];
+        let zero_fit = EtsModel::fit(&y_zero, EtsSpec::aaa(4), &EtsConfig::default()).unwrap();
+        assert!(zero_fit.log_likelihood.is_finite());
+        assert!(zero_fit.residuals.iter().all(|&r| r.abs() < 1e-12));
+
+        // Minimum-length short series.
+        let y_short4 = [10.0, 12.0, 11.5, 13.0];
+        for spec in [
+            EtsSpec::ann(),
+            EtsSpec::aan(),
+            EtsSpec::aadn(),
+            EtsSpec {
+                error: EtsError::Multiplicative,
+                trend: EtsTrend::None,
+                seasonal: EtsSeasonal::None,
+                period: None,
+            },
+        ] {
+            let fit = EtsModel::fit(&y_short4, spec, &EtsConfig::default()).unwrap();
+            assert!(fit.log_likelihood.is_finite());
+            assert!(
+                fit.forecast(2, 0.05)
+                    .unwrap()
+                    .mean
+                    .iter()
+                    .all(|v| v.is_finite())
+            );
+        }
+        let y_short8 = [10.0, 14.0, 12.0, 8.0, 11.0, 15.0, 13.0, 9.0];
+        for spec in [EtsSpec::aaa(4), EtsSpec::mam(4)] {
+            let fit = EtsModel::fit(&y_short8, spec, &EtsConfig::default()).unwrap();
+            assert!(fit.log_likelihood.is_finite());
+            assert!(
+                fit.forecast(4, 0.05)
+                    .unwrap()
+                    .mean
+                    .iter()
+                    .all(|v| v.is_finite())
+            );
+        }
+
+        // Non-finite, non-positive multiplicative, short, and invalid-period errors.
+        let mut y_nan = y_short8.to_vec();
+        y_nan[3] = f64::NAN;
+        assert!(matches!(
+            EtsModel::fit(&y_nan, EtsSpec::ann(), &EtsConfig::default()),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+        let mut y_inf = y_short8.to_vec();
+        y_inf[2] = f64::INFINITY;
+        assert!(matches!(
+            EtsModel::fit(&y_inf, EtsSpec::aaa(4), &EtsConfig::default()),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+
+        let y_nonpos = [5.0, 4.0, 0.0, 3.0, 6.0, 5.0, 2.0, 4.0];
+        assert!(matches!(
+            EtsModel::fit(&y_nonpos, EtsSpec::mam(4), &EtsConfig::default()),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            EtsModel::fit(
+                &y_nonpos,
+                EtsSpec {
+                    error: EtsError::Multiplicative,
+                    trend: EtsTrend::None,
+                    seasonal: EtsSeasonal::None,
+                    period: None,
+                },
+                &EtsConfig::default(),
+            ),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            EtsModel::fit(&[1.0, 2.0, 3.0], EtsSpec::ann(), &EtsConfig::default()),
+            Err(SoError::InsufficientObservations { .. })
+        ));
+        assert!(matches!(
+            EtsModel::fit(
+                &y_short8,
+                EtsSpec {
+                    error: EtsError::Additive,
+                    trend: EtsTrend::None,
+                    seasonal: EtsSeasonal::Additive,
+                    period: None,
+                },
+                &EtsConfig::default(),
+            ),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            EtsModel::fit(&y_short8, EtsSpec::aaa(1), &EtsConfig::default()),
+            Err(SoError::InvalidInput(_))
+        ));
     }
 }

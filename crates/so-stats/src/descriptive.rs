@@ -630,15 +630,20 @@ pub fn mean_estimate(rows: &Rows, y: &[f64]) -> SoResult<Estimate> {
             actual: m,
         });
     }
-    validate_finite_slice("y", y)?;
 
-    let parts = mean_estimate_parts(y)?;
-    Estimate::from_contributions_two_part(
+    let parts = mean_estimate_parts(y).map_err(|err| match err {
+        SoError::NonFiniteInput { index, .. } => SoError::NonFiniteInput {
+            name: "y".to_owned(),
+            index,
+        },
+        other => other,
+    })?;
+    Estimate::from_owned_contributions_two_part(
         rows,
         parts.mean,
         parts.mean_lo,
         parts.err_bound,
-        &parts.contributions,
+        parts.contributions,
         "mean",
     )
 }
@@ -689,8 +694,8 @@ fn two_part_mean_local(
             }
             contribs.push(c);
         }
-        return Estimate::from_contributions_two_part(
-            rows, mean_hi, mean_lo, total_err, &contribs, label,
+        return Estimate::from_owned_contributions_two_part(
+            rows, mean_hi, mean_lo, total_err, contribs, label,
         );
     }
 
@@ -700,12 +705,12 @@ fn two_part_mean_local(
             "{context}: mean error bound overflowed"
         )));
     }
-    Estimate::from_contributions_two_part(
+    Estimate::from_owned_contributions_two_part(
         rows,
         parts.mean,
         parts.mean_lo,
         total_err,
-        &parts.contributions,
+        parts.contributions,
         label,
     )
 }

@@ -10,9 +10,11 @@ use so_core::{
     validate_positive, validate_probability,
 };
 use so_linalg::{
-    Mat, MatRef, Par, SvdSolver, SymEigSolver, accurate_mean, accurate_mean_and_residuals, dot,
-    frobenius_norm, gram_xtx, inf_norm, l2_norm, mat_max_abs, mat_mul, mat_mul_t,
-    mat_scal_in_place, mat_vec_mul, mat_vec_update, scal, two_sum, validate_finite_mat,
+    CholeskySolver, Mat, MatRef, Par, ProductWorkspace, SvdSolver, SymEigSolver, Workspace,
+    accurate_mean, accurate_mean_and_residuals, dot, frobenius_norm, get_global_parallelism,
+    gram_xtx, inf_norm, l2_norm, map_error, mat_max_abs, mat_mul, mat_mul_t, mat_scal_in_place,
+    mat_vec_mul, mat_vec_mul_into, mat_vec_update, scal, solve_lower_in_place,
+    solve_lower_transpose_in_place, syrk_plus_diag_into, two_sum, validate_finite_mat,
 };
 use so_optim::{
     CoordinateDescentConfig, ElasticNetPathResult, ElasticNetResult, GramSufficientStats,
@@ -185,6 +187,7 @@ impl RidgeSvdCache {
         };
 
         // O(n * k) exact residuals and exact hat-matrix diagonal h_ii(lambda).
+        // Accumulate h_diag column-by-column over contiguous column-major U slices.
         let d_uty: Vec<f64> = d_fac
             .iter()
             .zip(self.u_t_yc.iter())
@@ -192,17 +195,32 @@ impl RidgeSvdCache {
             .collect();
         let fit_c_vec = mat_vec_mul(u, &d_uty)?;
         let base_h = if self.fit_intercept { 1.0 / nf } else { 0.0 };
+        let mut h_diag = vec![base_h; n];
+        if let Some(u_flat) = u.try_as_col_major_slice() {
+            for (u_col, &dc) in u_flat.chunks_exact(n).zip(d_fac.iter()) {
+                if dc != 0.0 {
+                    for (h, &uic) in h_diag.iter_mut().zip(u_col.iter()) {
+                        *h += dc * uic * uic;
+                    }
+                }
+            }
+        } else {
+            for (c, &dc) in d_fac.iter().enumerate() {
+                if dc != 0.0 {
+                    for (i, h) in h_diag.iter_mut().enumerate() {
+                        let uic = u[(i, c)];
+                        *h += dc * uic * uic;
+                    }
+                }
+            }
+        }
+
         let mut fitted = Vec::with_capacity(n);
         let mut residuals = Vec::with_capacity(n);
         let mut rss = 0.0_f64;
         let mut loocv_sum = 0.0_f64;
 
-        for (i, (&yci, &fit_c)) in self.y_c.iter().zip(fit_c_vec.iter()).enumerate() {
-            let mut hii = base_h;
-            for (c, &dc) in d_fac.iter().enumerate() {
-                let uic = u[(i, c)];
-                hii += dc * uic * uic;
-            }
+        for ((&yci, &fit_c), &hii) in self.y_c.iter().zip(fit_c_vec.iter()).zip(h_diag.iter()) {
             let r = yci - fit_c;
             fitted.push((fit_c + self.y_mean_lo) + self.y_mean_hi);
             residuals.push(r);
@@ -226,6 +244,43 @@ impl RidgeSvdCache {
             fitted,
             residuals,
         })
+    }
+
+    /// Evaluate `(gcv, effective_df)` in $O(k)$ from the orthogonal residual norm
+    /// $r_\perp^2 = \|y_c - U(U^\top y_c)\|_2^2$ without allocating `fitted`/`residuals`.
+    fn eval_gcv_fast(&self, lambda: f64, r_perp_sq: f64) -> Option<(f64, f64)> {
+        let n = self.y_c.len();
+        let p = self.x_mean_hi.len();
+        let nf = n as f64;
+        let s = self.svd.singular_values();
+        let s_max = s.first().copied().unwrap_or(0.0);
+        let thresh = (n.max(p) as f64) * f64::EPSILON * s_max;
+        let mut df = if self.fit_intercept { 1.0 } else { 0.0 };
+        let mut rss = r_perp_sq;
+        for (&sc, &uty) in s.iter().zip(self.u_t_yc.iter()) {
+            let (d, om_d) = if s_max <= 0.0 || sc <= thresh {
+                (0.0, 1.0)
+            } else if lambda == 0.0 {
+                (1.0, 0.0)
+            } else {
+                let lam_over_s = lambda / sc;
+                let eff = sc + lam_over_s;
+                if eff.is_finite() && eff > 0.0 {
+                    (sc / eff, lam_over_s / eff)
+                } else {
+                    (0.0, 1.0)
+                }
+            };
+            df += d;
+            let term = om_d * uty;
+            rss += term * term;
+        }
+        if !rss.is_finite() || !df.is_finite() {
+            return None;
+        }
+        let denom_gcv = (1.0 - df / nf).max(1e-12);
+        let gcv = (rss / nf) / (denom_gcv * denom_gcv);
+        gcv.is_finite().then_some((gcv, df))
     }
 }
 
@@ -767,12 +822,1664 @@ impl CenteredXyData {
     }
 }
 
+/// Cache-friendly tile height for tiled leverage `Z = X * M` GEMM (`256 x p` stays L2-resident
+/// and aligns cleanly with LinearSpan's `MR = 8` AVX2 micro-kernel).
+const RIDGE_DIAG_TILE_ROWS: usize = 256;
+
+/// Minimum `n * p * p` work volume to dispatch Rayon row-chunk parallelism across chunks.
+const RIDGE_PAR_MIN_WORK: usize = 2_000_000;
+
+/// Minimum row count to enable Rayon row-chunk parallelism.
+const RIDGE_PAR_MIN_ROWS: usize = 2_048;
+
+#[inline]
+fn ridge_chunk_rows(n: usize, p: usize) -> usize {
+    // Keep each chunk's x_chunk <= ~256 KiB (L2-resident) and <= 1024 rows so LinearSpan's
+    // single-pass checked AVX2+FMA GEMV fast path (CAPACITY = 1024) stays active.
+    let target_bytes = 262_144_usize;
+    let row_bytes = p.saturating_mul(8).max(8);
+    let raw = (target_bytes / row_bytes).clamp(256, 1024);
+    let aligned = (raw / 16) * 16;
+    let floor = aligned.max(256);
+    floor.min(n.max(1))
+}
+
+#[inline]
+fn ridge_use_par(n: usize, p: usize, chunk_rows: usize) -> bool {
+    n >= RIDGE_PAR_MIN_ROWS
+        && n > chunk_rows
+        && n.saturating_mul(p).saturating_mul(p) >= RIDGE_PAR_MIN_WORK
+        && get_global_parallelism() != Par::Seq
+        && rayon::current_thread_index().is_none()
+        && rayon::current_num_threads() > 1
+}
+
+struct FastCenteredY {
+    y_c_owned: Option<Vec<f64>>,
+    y_mean_hi: f64,
+    y_mean_lo: f64,
+    y_max: f64,
+    y_non_finite: bool,
+}
+
+fn scan_and_center_y(y: &[f64], fit_intercept: bool) -> SoResult<FastCenteredY> {
+    let n = y.len();
+    let mut ys0 = 0.0_f64;
+    let mut ys1 = 0.0_f64;
+    let mut ys2 = 0.0_f64;
+    let mut ys3 = 0.0_f64;
+    let mut ym0 = 0.0_f64;
+    let mut ym1 = 0.0_f64;
+    let mut ym2 = 0.0_f64;
+    let mut ym3 = 0.0_f64;
+    let (chunks, rem) = y.as_chunks::<4>();
+    for ch in chunks {
+        ys0 += ch[0];
+        ys1 += ch[1];
+        ys2 += ch[2];
+        ys3 += ch[3];
+        let a0 = ch[0].abs();
+        let a1 = ch[1].abs();
+        let a2 = ch[2].abs();
+        let a3 = ch[3].abs();
+        if a0 > ym0 {
+            ym0 = a0;
+        }
+        if a1 > ym1 {
+            ym1 = a1;
+        }
+        if a2 > ym2 {
+            ym2 = a2;
+        }
+        if a3 > ym3 {
+            ym3 = a3;
+        }
+    }
+    let mut y_sum = (ys0 + ys1) + (ys2 + ys3);
+    let mut y_max = ym0.max(ym1).max(ym2.max(ym3));
+    for &v in rem {
+        y_sum += v;
+        let av = v.abs();
+        if av > y_max {
+            y_max = av;
+        }
+    }
+    let y_non_finite = !y_sum.is_finite();
+    if y_non_finite || !fit_intercept || (y_max > 0.0 && !(1e-100..=1e100).contains(&y_max)) {
+        return Ok(FastCenteredY {
+            y_c_owned: None,
+            y_mean_hi: 0.0,
+            y_mean_lo: 0.0,
+            y_max,
+            y_non_finite,
+        });
+    }
+
+    let nf = n as f64;
+    let m0 = y_sum / nf;
+    let mut y_c = Vec::with_capacity(n);
+    let mut corr = 0.0_f64;
+    let mut max_dev = 0.0_f64;
+    for &yi in y {
+        let d = yi - m0;
+        y_c.push(d);
+        corr += d;
+        let ad = d.abs();
+        if ad > max_dev {
+            max_dev = ad;
+        }
+    }
+    // Severe shift risk (e.g. y + 1e7 or constant nonzero y): use exact two-part centering.
+    if y_max > 0.0 && max_dev <= 1e-3 * y_max {
+        let parts = accurate_mean_and_residuals(y)?;
+        return Ok(FastCenteredY {
+            y_c_owned: Some(parts.residuals),
+            y_mean_hi: parts.mean,
+            y_mean_lo: parts.mean_lo,
+            y_max,
+            y_non_finite: false,
+        });
+    }
+    corr /= nf;
+    let (y_mean_hi, y_mean_lo) = two_sum(m0, corr);
+    for v in &mut y_c {
+        *v -= corr;
+    }
+    Ok(FastCenteredY {
+        y_c_owned: Some(y_c),
+        y_mean_hi,
+        y_mean_lo,
+        y_max,
+        y_non_finite: false,
+    })
+}
+
+fn scan_x_chunk(x_chunk: MatRef<'_, f64>, x_sums: &mut [f64]) -> (f64, bool) {
+    let len = x_chunk.nrows();
+    let p = x_chunk.ncols();
+    x_sums.fill(0.0);
+    let mut x_max = 0.0_f64;
+    let mut non_finite_x = false;
+
+    if let Some((data, col_stride)) = x_chunk.try_strided_col_major() {
+        for (j, sum_slot) in x_sums.iter_mut().enumerate() {
+            let col = &data[j * col_stride..j * col_stride + len];
+            let mut s0 = 0.0_f64;
+            let mut s1 = 0.0_f64;
+            let mut s2 = 0.0_f64;
+            let mut s3 = 0.0_f64;
+            let mut m0 = 0.0_f64;
+            let mut m1 = 0.0_f64;
+            let mut m2 = 0.0_f64;
+            let mut m3 = 0.0_f64;
+            let (chunks, rem) = col.as_chunks::<4>();
+            for ch in chunks {
+                s0 += ch[0];
+                s1 += ch[1];
+                s2 += ch[2];
+                s3 += ch[3];
+                let a0 = ch[0].abs();
+                let a1 = ch[1].abs();
+                let a2 = ch[2].abs();
+                let a3 = ch[3].abs();
+                if a0 > m0 {
+                    m0 = a0;
+                }
+                if a1 > m1 {
+                    m1 = a1;
+                }
+                if a2 > m2 {
+                    m2 = a2;
+                }
+                if a3 > m3 {
+                    m3 = a3;
+                }
+            }
+            let mut csum = (s0 + s1) + (s2 + s3);
+            let mut cmax = m0.max(m1).max(m2.max(m3));
+            for &v in rem {
+                csum += v;
+                let av = v.abs();
+                if av > cmax {
+                    cmax = av;
+                }
+            }
+            if !csum.is_finite() {
+                non_finite_x = true;
+            }
+            *sum_slot = csum;
+            if cmax > x_max {
+                x_max = cmax;
+            }
+        }
+    } else if let Some((data, row_stride)) = x_chunk.try_strided_row_major() {
+        let mut col_max = vec![0.0_f64; p];
+        for r in 0..len {
+            let row = &data[r * row_stride..r * row_stride + p];
+            for ((sum_slot, max_slot), &v) in
+                x_sums.iter_mut().zip(col_max.iter_mut()).zip(row.iter())
+            {
+                *sum_slot += v;
+                let av = v.abs();
+                if av > *max_slot {
+                    *max_slot = av;
+                }
+            }
+        }
+        for (&s, &m) in x_sums.iter().zip(col_max.iter()) {
+            if !s.is_finite() {
+                non_finite_x = true;
+            }
+            if m > x_max {
+                x_max = m;
+            }
+        }
+    } else {
+        for (j, sum_slot) in x_sums.iter_mut().enumerate() {
+            let mut csum = 0.0_f64;
+            let mut cmax = 0.0_f64;
+            for i in 0..len {
+                let v = x_chunk[(i, j)];
+                csum += v;
+                let av = v.abs();
+                if av > cmax {
+                    cmax = av;
+                }
+            }
+            if !csum.is_finite() {
+                non_finite_x = true;
+            }
+            *sum_slot = csum;
+            if cmax > x_max {
+                x_max = cmax;
+            }
+        }
+    }
+
+    (x_max, non_finite_x)
+}
+
+enum ChunkGramData {
+    Zero,
+    Computed { gram: Mat<f64>, xty: Vec<f64> },
+    OverflowOrInvalid,
+}
+
+struct GramChunkResult {
+    x_sums: Vec<f64>,
+    x_max: f64,
+    non_finite_x: bool,
+    data: ChunkGramData,
+}
+
+fn eval_gram_chunk(
+    x_chunk: MatRef<'_, f64>,
+    yc_chunk: &[f64],
+    zero_diag: &[f64],
+    ws: &mut Workspace,
+) -> SoResult<GramChunkResult> {
+    let p = x_chunk.ncols();
+    let mut x_sums = vec![0.0_f64; p];
+    let (x_max, non_finite_x) = scan_x_chunk(x_chunk, &mut x_sums);
+    if non_finite_x || x_max > 1e100 {
+        return Ok(GramChunkResult {
+            x_sums,
+            x_max,
+            non_finite_x,
+            data: ChunkGramData::OverflowOrInvalid,
+        });
+    }
+    if x_max == 0.0 {
+        return Ok(GramChunkResult {
+            x_sums,
+            x_max,
+            non_finite_x: false,
+            data: ChunkGramData::Zero,
+        });
+    }
+    let mut gram = Mat::<f64>::zeros(p, p);
+    match syrk_plus_diag_into(gram.as_mut(), zero_diag, 1.0, x_chunk, ws) {
+        Ok(()) => {}
+        Err(SoError::NumericalInstability(_)) => {
+            return Ok(GramChunkResult {
+                x_sums,
+                x_max,
+                non_finite_x: false,
+                data: ChunkGramData::OverflowOrInvalid,
+            });
+        }
+        Err(err) => return Err(err),
+    }
+    let mut xty = vec![0.0_f64; p];
+    match mat_vec_mul_into(x_chunk.transpose(), yc_chunk, &mut xty) {
+        Ok(()) => {}
+        Err(SoError::NumericalInstability(_)) => {
+            return Ok(GramChunkResult {
+                x_sums,
+                x_max,
+                non_finite_x: false,
+                data: ChunkGramData::OverflowOrInvalid,
+            });
+        }
+        Err(err) => return Err(err),
+    }
+    Ok(GramChunkResult {
+        x_sums,
+        x_max,
+        non_finite_x: false,
+        data: ChunkGramData::Computed { gram, xty },
+    })
+}
+
+struct MergedRawGram {
+    x_sums: Vec<f64>,
+    x_max: f64,
+    non_finite_x: bool,
+    gram_opt: Option<(Mat<f64>, Vec<f64>)>,
+}
+
+fn merge_compensated_gram_and_xty(
+    g_hi: &mut Mat<f64>,
+    g_lo: &mut [f64],
+    c_hi: &mut [f64],
+    c_lo: &mut [f64],
+    g_part: MatRef<'_, f64>,
+    c_part: &[f64],
+) {
+    let p = c_hi.len();
+    for r in 0..p {
+        let row_off = r * p;
+        for c in 0..=r {
+            let (s, e) = two_sum(g_hi[(r, c)], g_part[(r, c)]);
+            g_hi[(r, c)] = s;
+            g_lo[row_off + c] += e;
+        }
+    }
+    for ((hi, lo), &v) in c_hi.iter_mut().zip(c_lo.iter_mut()).zip(c_part.iter()) {
+        let (s, e) = two_sum(*hi, v);
+        *hi = s;
+        *lo += e;
+    }
+}
+
+fn finalize_compensated_gram_and_xty(
+    mut g_hi: Mat<f64>,
+    g_lo: &[f64],
+    mut c_hi: Vec<f64>,
+    c_lo: &[f64],
+) -> Option<(Mat<f64>, Vec<f64>)> {
+    let p = c_hi.len();
+    for r in 0..p {
+        let row_off = r * p;
+        for c in 0..=r {
+            let val = g_hi[(r, c)] + g_lo[row_off + c];
+            if !val.is_finite() {
+                return None;
+            }
+            g_hi[(r, c)] = val;
+            g_hi[(c, r)] = val;
+        }
+    }
+    for (hi, &lo) in c_hi.iter_mut().zip(c_lo.iter()) {
+        let val = *hi + lo;
+        if !val.is_finite() {
+            return None;
+        }
+        *hi = val;
+    }
+    Some((g_hi, c_hi))
+}
+
+fn compute_raw_gram_and_xty(
+    x: MatRef<'_, f64>,
+    y_c: &[f64],
+    chunk_rows: usize,
+    use_par: bool,
+) -> SoResult<MergedRawGram> {
+    let n = x.nrows();
+    let p = x.ncols();
+    let n_chunks = n.div_ceil(chunk_rows);
+    let zero_diag = vec![0.0_f64; p];
+
+    let mut x_sums_hi = vec![0.0_f64; p];
+    let mut x_sums_lo = vec![0.0_f64; p];
+    let mut g_hi = Mat::<f64>::zeros(p, p);
+    let mut g_lo = vec![0.0_f64; p * p];
+    let mut c_hi = vec![0.0_f64; p];
+    let mut c_lo = vec![0.0_f64; p];
+    let mut x_max = 0.0_f64;
+    let mut non_finite_x = false;
+    let mut any_overflow = false;
+
+    if use_par {
+        let partials: Vec<GramChunkResult> = (0..n_chunks)
+            .into_par_iter()
+            .map_init(Workspace::new, |ws, c_idx| {
+                let start = c_idx * chunk_rows;
+                let len = (n - start).min(chunk_rows);
+                let x_chunk = x.subrows(start, len).map_err(map_error)?;
+                let yc_chunk = &y_c[start..start + len];
+                eval_gram_chunk(x_chunk, yc_chunk, &zero_diag, ws)
+            })
+            .collect::<SoResult<Vec<_>>>()?;
+
+        for part in partials {
+            non_finite_x |= part.non_finite_x;
+            if part.x_max > x_max {
+                x_max = part.x_max;
+            }
+            for ((hi, lo), &v) in x_sums_hi
+                .iter_mut()
+                .zip(x_sums_lo.iter_mut())
+                .zip(part.x_sums.iter())
+            {
+                let (s, e) = two_sum(*hi, v);
+                *hi = s;
+                *lo += e;
+            }
+            match part.data {
+                ChunkGramData::Zero => {}
+                ChunkGramData::Computed { gram, xty } => {
+                    if !any_overflow {
+                        merge_compensated_gram_and_xty(
+                            &mut g_hi,
+                            &mut g_lo,
+                            &mut c_hi,
+                            &mut c_lo,
+                            gram.as_ref(),
+                            &xty,
+                        );
+                    }
+                }
+                ChunkGramData::OverflowOrInvalid => {
+                    any_overflow = true;
+                }
+            }
+        }
+    } else {
+        let mut ws = Workspace::new();
+        let mut x_sums_part = vec![0.0_f64; p];
+        let mut g_part = Mat::<f64>::zeros(p, p);
+        let mut c_part = vec![0.0_f64; p];
+
+        for c_idx in 0..n_chunks {
+            let start = c_idx * chunk_rows;
+            let len = (n - start).min(chunk_rows);
+            let x_chunk = x.subrows(start, len).map_err(map_error)?;
+            let yc_chunk = &y_c[start..start + len];
+
+            let (c_max, c_nf) = scan_x_chunk(x_chunk, &mut x_sums_part);
+            non_finite_x |= c_nf;
+            if c_max > x_max {
+                x_max = c_max;
+            }
+            for ((hi, lo), &v) in x_sums_hi
+                .iter_mut()
+                .zip(x_sums_lo.iter_mut())
+                .zip(x_sums_part.iter())
+            {
+                let (s, e) = two_sum(*hi, v);
+                *hi = s;
+                *lo += e;
+            }
+            if c_nf || c_max > 1e100 {
+                any_overflow = true;
+                continue;
+            }
+            if any_overflow || c_max == 0.0 {
+                continue;
+            }
+            match syrk_plus_diag_into(g_part.as_mut(), &zero_diag, 1.0, x_chunk, &mut ws) {
+                Ok(()) => {}
+                Err(SoError::NumericalInstability(_)) => {
+                    any_overflow = true;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+            match mat_vec_mul_into(x_chunk.transpose(), yc_chunk, &mut c_part) {
+                Ok(()) => {}
+                Err(SoError::NumericalInstability(_)) => {
+                    any_overflow = true;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+            merge_compensated_gram_and_xty(
+                &mut g_hi,
+                &mut g_lo,
+                &mut c_hi,
+                &mut c_lo,
+                g_part.as_ref(),
+                &c_part,
+            );
+        }
+    }
+
+    let mut x_sums = Vec::with_capacity(p);
+    for (&hi, &lo) in x_sums_hi.iter().zip(x_sums_lo.iter()) {
+        let s = hi + lo;
+        if !s.is_finite() {
+            non_finite_x = true;
+        }
+        x_sums.push(s);
+    }
+
+    let gram_opt = if non_finite_x || any_overflow {
+        None
+    } else {
+        finalize_compensated_gram_and_xty(g_hi, &g_lo, c_hi, &c_lo)
+    };
+
+    Ok(MergedRawGram {
+        x_sums,
+        x_max,
+        non_finite_x,
+        gram_opt,
+    })
+}
+
+fn compute_centered_gram_and_xty(
+    x_c: MatRef<'_, f64>,
+    y_c: &[f64],
+    chunk_rows: usize,
+    use_par: bool,
+) -> SoResult<Option<(Mat<f64>, Vec<f64>)>> {
+    let n = x_c.nrows();
+    let p = x_c.ncols();
+    let n_chunks = n.div_ceil(chunk_rows);
+    let zero_diag = vec![0.0_f64; p];
+
+    let mut g_hi = Mat::<f64>::zeros(p, p);
+    let mut g_lo = vec![0.0_f64; p * p];
+    let mut c_hi = vec![0.0_f64; p];
+    let mut c_lo = vec![0.0_f64; p];
+
+    if use_par {
+        let partials: Vec<Option<(Mat<f64>, Vec<f64>)>> = (0..n_chunks)
+            .into_par_iter()
+            .map_init(Workspace::new, |ws, c_idx| {
+                let start = c_idx * chunk_rows;
+                let len = (n - start).min(chunk_rows);
+                let x_chunk = x_c.subrows(start, len).map_err(map_error)?;
+                let yc_chunk = &y_c[start..start + len];
+                let mut gram = Mat::<f64>::zeros(p, p);
+                match syrk_plus_diag_into(gram.as_mut(), &zero_diag, 1.0, x_chunk, ws) {
+                    Ok(()) => {}
+                    Err(SoError::NumericalInstability(_)) => return Ok(None),
+                    Err(err) => return Err(err),
+                }
+                let mut xty = vec![0.0_f64; p];
+                match mat_vec_mul_into(x_chunk.transpose(), yc_chunk, &mut xty) {
+                    Ok(()) => {}
+                    Err(SoError::NumericalInstability(_)) => return Ok(None),
+                    Err(err) => return Err(err),
+                }
+                Ok(Some((gram, xty)))
+            })
+            .collect::<SoResult<Vec<_>>>()?;
+
+        for part_opt in partials {
+            let Some((gram, xty)) = part_opt else {
+                return Ok(None);
+            };
+            merge_compensated_gram_and_xty(
+                &mut g_hi,
+                &mut g_lo,
+                &mut c_hi,
+                &mut c_lo,
+                gram.as_ref(),
+                &xty,
+            );
+        }
+    } else {
+        let mut ws = Workspace::new();
+        let mut g_part = Mat::<f64>::zeros(p, p);
+        let mut c_part = vec![0.0_f64; p];
+        for c_idx in 0..n_chunks {
+            let start = c_idx * chunk_rows;
+            let len = (n - start).min(chunk_rows);
+            let x_chunk = x_c.subrows(start, len).map_err(map_error)?;
+            let yc_chunk = &y_c[start..start + len];
+            match syrk_plus_diag_into(g_part.as_mut(), &zero_diag, 1.0, x_chunk, &mut ws) {
+                Ok(()) => {}
+                Err(SoError::NumericalInstability(_)) => return Ok(None),
+                Err(err) => return Err(err),
+            }
+            match mat_vec_mul_into(x_chunk.transpose(), yc_chunk, &mut c_part) {
+                Ok(()) => {}
+                Err(SoError::NumericalInstability(_)) => return Ok(None),
+                Err(err) => return Err(err),
+            }
+            merge_compensated_gram_and_xty(
+                &mut g_hi,
+                &mut g_lo,
+                &mut c_hi,
+                &mut c_lo,
+                g_part.as_ref(),
+                &c_part,
+            );
+        }
+    }
+
+    Ok(finalize_compensated_gram_and_xty(g_hi, &g_lo, c_hi, &c_lo))
+}
+
+#[inline]
+fn sum_sq_diff(a: &[f64], b: &[f64]) -> f64 {
+    let mut s0 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    let mut s3 = 0.0_f64;
+    let (ac, ar) = a.as_chunks::<4>();
+    let (bc, br) = b.as_chunks::<4>();
+    for (ca, cb) in ac.iter().zip(bc.iter()) {
+        let d0 = ca[0] - cb[0];
+        let d1 = ca[1] - cb[1];
+        let d2 = ca[2] - cb[2];
+        let d3 = ca[3] - cb[3];
+        s0 += d0 * d0;
+        s1 += d1 * d1;
+        s2 += d2 * d2;
+        s3 += d3 * d3;
+    }
+    let mut rem = 0.0_f64;
+    for (&va, &vb) in ar.iter().zip(br.iter()) {
+        let d = va - vb;
+        rem += d * d;
+    }
+    ((s0 + s1) + (s2 + s3)) + rem
+}
+
+#[inline]
+fn sum_sq_slice(a: &[f64]) -> f64 {
+    let mut s0 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    let mut s3 = 0.0_f64;
+    let (ac, ar) = a.as_chunks::<4>();
+    for ca in ac {
+        s0 += ca[0] * ca[0];
+        s1 += ca[1] * ca[1];
+        s2 += ca[2] * ca[2];
+        s3 += ca[3] * ca[3];
+    }
+    let mut rem = 0.0_f64;
+    for &va in ar {
+        rem += va * va;
+    }
+    ((s0 + s1) + (s2 + s3)) + rem
+}
+
+#[inline]
+fn add_col_sq_diff(h_tile: &mut [f64], col: &[f64], u_j: f64) {
+    if u_j == 0.0 {
+        for (h, &z) in h_tile.iter_mut().zip(col.iter()) {
+            *h += z * z;
+        }
+    } else {
+        for (h, &z) in h_tile.iter_mut().zip(col.iter()) {
+            let d = z - u_j;
+            *h += d * d;
+        }
+    }
+}
+
+/// Pre-inverted triangular Cholesky leverage operator $M = D^{-1} L^{-\top}$ laid out to hit
+/// LinearSpan's zero-packing `DirectColumns` AVX2+FMA GEMM micro-kernel on both row-major and
+/// column-major inputs with zero $N \times p$ temporary allocation.
+enum LeverageFactor {
+    RowMajorSingle {
+        m_pad: Mat<f64>,
+        u_pad: Vec<f64>,
+    },
+    RowMajorTwoBand {
+        p_mid: usize,
+        m_top: Mat<f64>,
+        m_bot: Mat<f64>,
+        u_top: Vec<f64>,
+        u_bot: Vec<f64>,
+    },
+    ColMajorSingle {
+        m_upper: Mat<f64>,
+        u: Vec<f64>,
+    },
+    ColMajorTwoBand {
+        p_mid: usize,
+        m_left: Mat<f64>,
+        m_right: Mat<f64>,
+        u: Vec<f64>,
+    },
+}
+
+impl LeverageFactor {
+    fn from_lower_m_t(m_t: MatRef<'_, f64>, u_vec: Vec<f64>, use_row_major_kernel: bool) -> Self {
+        let p = m_t.nrows();
+        if use_row_major_kernel {
+            if p >= 48 {
+                let p_mid = ((p / 2) / 8) * 8;
+                let bot_active = p - p_mid;
+                let p_bot_pad = bot_active.div_ceil(8) * 8;
+                let mut m_top = Mat::<f64>::zeros(p_mid, p_mid);
+                for k in 0..p_mid {
+                    for i in k..p_mid {
+                        m_top[(i, k)] = m_t[(i, k)];
+                    }
+                }
+                let mut m_bot = Mat::<f64>::zeros(p_bot_pad, p);
+                for i in p_mid..p {
+                    for k in 0..=i {
+                        m_bot[(i - p_mid, k)] = m_t[(i, k)];
+                    }
+                }
+                let u_top = u_vec[..p_mid].to_vec();
+                let mut u_bot = vec![0.0_f64; p_bot_pad];
+                u_bot[..bot_active].copy_from_slice(&u_vec[p_mid..p]);
+                Self::RowMajorTwoBand {
+                    p_mid,
+                    m_top,
+                    m_bot,
+                    u_top,
+                    u_bot,
+                }
+            } else {
+                let p_pad = p.div_ceil(8) * 8;
+                let mut m_pad = Mat::<f64>::zeros(p_pad, p);
+                for k in 0..p {
+                    for i in k..p {
+                        m_pad[(i, k)] = m_t[(i, k)];
+                    }
+                }
+                let mut u_pad = vec![0.0_f64; p_pad];
+                u_pad[..p].copy_from_slice(&u_vec);
+                Self::RowMajorSingle { m_pad, u_pad }
+            }
+        } else if p >= 48 {
+            let p_mid = ((p / 2) / 6) * 6;
+            let right_cols = p - p_mid;
+            let mut m_left = Mat::<f64>::zeros(p_mid, p_mid);
+            for j in 0..p_mid {
+                for k in 0..=j {
+                    m_left[(k, j)] = m_t[(j, k)];
+                }
+            }
+            let mut m_right = Mat::<f64>::zeros(p, right_cols);
+            for j in p_mid..p {
+                for k in 0..=j {
+                    m_right[(k, j - p_mid)] = m_t[(j, k)];
+                }
+            }
+            Self::ColMajorTwoBand {
+                p_mid,
+                m_left,
+                m_right,
+                u: u_vec,
+            }
+        } else {
+            let mut m_upper = Mat::<f64>::zeros(p, p);
+            for j in 0..p {
+                for k in 0..=j {
+                    m_upper[(k, j)] = m_t[(j, k)];
+                }
+            }
+            Self::ColMajorSingle { m_upper, u: u_vec }
+        }
+    }
+}
+
+struct DiagScratch {
+    prod_ws: ProductWorkspace,
+    z_a: Mat<f64>,
+    z_b: Mat<f64>,
+    h_tile: Vec<f64>,
+}
+
+impl DiagScratch {
+    fn new(factor: &LeverageFactor, tile_rows: usize) -> Self {
+        match factor {
+            LeverageFactor::RowMajorSingle { m_pad, .. } => Self {
+                prod_ws: ProductWorkspace::default(),
+                z_a: Mat::<f64>::zeros(m_pad.nrows(), tile_rows),
+                z_b: Mat::<f64>::zeros(0, 0),
+                h_tile: Vec::new(),
+            },
+            LeverageFactor::RowMajorTwoBand { m_top, m_bot, .. } => Self {
+                prod_ws: ProductWorkspace::default(),
+                z_a: Mat::<f64>::zeros(m_top.nrows(), tile_rows),
+                z_b: Mat::<f64>::zeros(m_bot.nrows(), tile_rows),
+                h_tile: Vec::new(),
+            },
+            LeverageFactor::ColMajorSingle { m_upper, .. } => Self {
+                prod_ws: ProductWorkspace::default(),
+                z_a: Mat::<f64>::zeros(tile_rows, m_upper.ncols()),
+                z_b: Mat::<f64>::zeros(0, 0),
+                h_tile: vec![0.0_f64; tile_rows],
+            },
+            LeverageFactor::ColMajorTwoBand { p_mid, m_right, .. } => Self {
+                prod_ws: ProductWorkspace::default(),
+                z_a: Mat::<f64>::zeros(tile_rows, (*p_mid).max(m_right.ncols())),
+                z_b: Mat::<f64>::zeros(0, 0),
+                h_tile: vec![0.0_f64; tile_rows],
+            },
+        }
+    }
+}
+
+struct RidgeDiagCtx<'a> {
+    x_src: MatRef<'a, f64>,
+    coefficients: &'a [f64],
+    factor: &'a LeverageFactor,
+    mean_shift: f64,
+    y_mean_hi: f64,
+    y_mean_lo: f64,
+    base_h: f64,
+    subtract_mean: bool,
+    tile_rows: usize,
+}
+
+struct DiagChunkAccum {
+    df: NeumaierSum,
+    rss: NeumaierSum,
+    loocv: NeumaierSum,
+}
+
+impl DiagChunkAccum {
+    fn new() -> Self {
+        Self {
+            df: NeumaierSum::new(),
+            rss: NeumaierSum::new(),
+            loocv: NeumaierSum::new(),
+        }
+    }
+}
+
+struct DiagChunkStats {
+    df: f64,
+    rss: f64,
+    loocv: f64,
+    non_finite: bool,
+}
+
+impl DiagChunkStats {
+    fn non_finite() -> Self {
+        Self {
+            df: 0.0,
+            rss: 0.0,
+            loocv: 0.0,
+            non_finite: true,
+        }
+    }
+}
+
+#[inline]
+fn accumulate_diag_row(
+    ctx: &RidgeDiagCtx<'_>,
+    hci: f64,
+    yci: f64,
+    fit_slot: &mut f64,
+    res_slot: &mut f64,
+    acc: &mut DiagChunkAccum,
+) -> bool {
+    let fit_c = *fit_slot - ctx.mean_shift;
+    let resid = yci - fit_c;
+    let fitted_val = (fit_c + ctx.y_mean_lo) + ctx.y_mean_hi;
+    if !(hci.is_finite() && resid.is_finite() && fitted_val.is_finite()) {
+        return false;
+    }
+    *fit_slot = fitted_val;
+    *res_slot = resid;
+    acc.df.add(hci);
+    acc.rss.add(resid * resid);
+    let om_h = (1.0 - (ctx.base_h + hci)).max(1e-12);
+    let loo_r = resid / om_h;
+    acc.loocv.add(loo_r * loo_r);
+    true
+}
+
+fn eval_diag_chunk(
+    ctx: &RidgeDiagCtx<'_>,
+    start: usize,
+    fit_chunk: &mut [f64],
+    res_chunk: &mut [f64],
+    yc_chunk: &[f64],
+    scratch: &mut DiagScratch,
+) -> SoResult<DiagChunkStats> {
+    let len = fit_chunk.len();
+    let x_chunk = ctx.x_src.subrows(start, len).map_err(map_error)?;
+    match mat_vec_mul_into(x_chunk, ctx.coefficients, fit_chunk) {
+        Ok(()) => {}
+        Err(SoError::NumericalInstability(_)) => return Ok(DiagChunkStats::non_finite()),
+        Err(err) => return Err(err),
+    }
+
+    let mut acc = DiagChunkAccum::new();
+    let mut t0 = 0_usize;
+    while t0 < len {
+        let kb = (len - t0).min(ctx.tile_rows);
+        let x_tile = x_chunk.subrows(t0, kb).map_err(map_error)?;
+        let fit_tile = &mut fit_chunk[t0..t0 + kb];
+        let res_tile = &mut res_chunk[t0..t0 + kb];
+        let yc_tile = &yc_chunk[t0..t0 + kb];
+
+        match ctx.factor {
+            LeverageFactor::RowMajorSingle { m_pad, u_pad } => {
+                let xt_tile = x_tile.transpose();
+                let z_mut = scratch.z_a.as_mut().subcols_mut(0, kb).map_err(map_error)?;
+                match scratch
+                    .prod_ws
+                    .mul_into(0.0, z_mut, 1.0, m_pad.as_ref(), xt_tile)
+                {
+                    Ok(()) => {}
+                    Err(SoError::NumericalInstability(_)) => {
+                        return Ok(DiagChunkStats::non_finite());
+                    }
+                    Err(err) => return Err(err),
+                }
+                let z_ref = scratch.z_a.as_ref().subcols(0, kb).map_err(map_error)?;
+                let Some(z_flat) = z_ref.try_as_col_major_slice() else {
+                    return Ok(DiagChunkStats::non_finite());
+                };
+                let p_pad = m_pad.nrows();
+                for (((z_col, &yci), fit_slot), res_slot) in z_flat
+                    .chunks_exact(p_pad)
+                    .zip(yc_tile.iter())
+                    .zip(fit_tile.iter_mut())
+                    .zip(res_tile.iter_mut())
+                {
+                    let hci = if ctx.subtract_mean {
+                        sum_sq_diff(z_col, u_pad)
+                    } else {
+                        sum_sq_slice(z_col)
+                    };
+                    if !accumulate_diag_row(ctx, hci, yci, fit_slot, res_slot, &mut acc) {
+                        return Ok(DiagChunkStats::non_finite());
+                    }
+                }
+            }
+            LeverageFactor::RowMajorTwoBand {
+                p_mid,
+                m_top,
+                m_bot,
+                u_top,
+                u_bot,
+            } => {
+                let xt_tile = x_tile.transpose();
+                let xt_top = xt_tile.subrows(0, *p_mid).map_err(map_error)?;
+                let z_top_mut = scratch.z_a.as_mut().subcols_mut(0, kb).map_err(map_error)?;
+                match scratch
+                    .prod_ws
+                    .mul_into(0.0, z_top_mut, 1.0, m_top.as_ref(), xt_top)
+                {
+                    Ok(()) => {}
+                    Err(SoError::NumericalInstability(_)) => {
+                        return Ok(DiagChunkStats::non_finite());
+                    }
+                    Err(err) => return Err(err),
+                }
+                let z_bot_mut = scratch.z_b.as_mut().subcols_mut(0, kb).map_err(map_error)?;
+                match scratch
+                    .prod_ws
+                    .mul_into(0.0, z_bot_mut, 1.0, m_bot.as_ref(), xt_tile)
+                {
+                    Ok(()) => {}
+                    Err(SoError::NumericalInstability(_)) => {
+                        return Ok(DiagChunkStats::non_finite());
+                    }
+                    Err(err) => return Err(err),
+                }
+                let z_top_ref = scratch.z_a.as_ref().subcols(0, kb).map_err(map_error)?;
+                let z_bot_ref = scratch.z_b.as_ref().subcols(0, kb).map_err(map_error)?;
+                let (Some(zt_flat), Some(zb_flat)) = (
+                    z_top_ref.try_as_col_major_slice(),
+                    z_bot_ref.try_as_col_major_slice(),
+                ) else {
+                    return Ok(DiagChunkStats::non_finite());
+                };
+                let top_rows = m_top.nrows();
+                let bot_rows = m_bot.nrows();
+                for ((((zt_col, zb_col), &yci), fit_slot), res_slot) in zt_flat
+                    .chunks_exact(top_rows)
+                    .zip(zb_flat.chunks_exact(bot_rows))
+                    .zip(yc_tile.iter())
+                    .zip(fit_tile.iter_mut())
+                    .zip(res_tile.iter_mut())
+                {
+                    let hci = if ctx.subtract_mean {
+                        sum_sq_diff(zt_col, u_top) + sum_sq_diff(zb_col, u_bot)
+                    } else {
+                        sum_sq_slice(zt_col) + sum_sq_slice(zb_col)
+                    };
+                    if !accumulate_diag_row(ctx, hci, yci, fit_slot, res_slot, &mut acc) {
+                        return Ok(DiagChunkStats::non_finite());
+                    }
+                }
+            }
+            LeverageFactor::ColMajorSingle { m_upper, u } => {
+                let p = m_upper.ncols();
+                let z_mut = scratch
+                    .z_a
+                    .as_mut()
+                    .submatrix_mut(0, 0, kb, p)
+                    .map_err(map_error)?;
+                match scratch
+                    .prod_ws
+                    .mul_into(0.0, z_mut, 1.0, x_tile, m_upper.as_ref())
+                {
+                    Ok(()) => {}
+                    Err(SoError::NumericalInstability(_)) => {
+                        return Ok(DiagChunkStats::non_finite());
+                    }
+                    Err(err) => return Err(err),
+                }
+                let z_ref = scratch
+                    .z_a
+                    .as_ref()
+                    .submatrix(0, 0, kb, p)
+                    .map_err(map_error)?;
+                let Some((z_data, z_stride)) = z_ref.try_strided_col_major() else {
+                    return Ok(DiagChunkStats::non_finite());
+                };
+                let h_slice = &mut scratch.h_tile[..kb];
+                h_slice.fill(0.0);
+                for (j, &uj) in u.iter().enumerate() {
+                    add_col_sq_diff(h_slice, &z_data[j * z_stride..j * z_stride + kb], uj);
+                }
+                for (((&hci, &yci), fit_slot), res_slot) in h_slice
+                    .iter()
+                    .zip(yc_tile.iter())
+                    .zip(fit_tile.iter_mut())
+                    .zip(res_tile.iter_mut())
+                {
+                    if !accumulate_diag_row(ctx, hci, yci, fit_slot, res_slot, &mut acc) {
+                        return Ok(DiagChunkStats::non_finite());
+                    }
+                }
+            }
+            LeverageFactor::ColMajorTwoBand {
+                p_mid,
+                m_left,
+                m_right,
+                u,
+            } => {
+                let right_cols = m_right.ncols();
+                let h_slice = &mut scratch.h_tile[..kb];
+                h_slice.fill(0.0);
+
+                let x_left = x_tile.subcols(0, *p_mid).map_err(map_error)?;
+                let z_left_mut = scratch
+                    .z_a
+                    .as_mut()
+                    .submatrix_mut(0, 0, kb, *p_mid)
+                    .map_err(map_error)?;
+                match scratch
+                    .prod_ws
+                    .mul_into(0.0, z_left_mut, 1.0, x_left, m_left.as_ref())
+                {
+                    Ok(()) => {}
+                    Err(SoError::NumericalInstability(_)) => {
+                        return Ok(DiagChunkStats::non_finite());
+                    }
+                    Err(err) => return Err(err),
+                }
+                let z_left_ref = scratch
+                    .z_a
+                    .as_ref()
+                    .submatrix(0, 0, kb, *p_mid)
+                    .map_err(map_error)?;
+                let Some((zl_data, zl_stride)) = z_left_ref.try_strided_col_major() else {
+                    return Ok(DiagChunkStats::non_finite());
+                };
+                for (j, &uj) in u[..*p_mid].iter().enumerate() {
+                    add_col_sq_diff(h_slice, &zl_data[j * zl_stride..j * zl_stride + kb], uj);
+                }
+
+                let z_right_mut = scratch
+                    .z_a
+                    .as_mut()
+                    .submatrix_mut(0, 0, kb, right_cols)
+                    .map_err(map_error)?;
+                match scratch
+                    .prod_ws
+                    .mul_into(0.0, z_right_mut, 1.0, x_tile, m_right.as_ref())
+                {
+                    Ok(()) => {}
+                    Err(SoError::NumericalInstability(_)) => {
+                        return Ok(DiagChunkStats::non_finite());
+                    }
+                    Err(err) => return Err(err),
+                }
+                let z_right_ref = scratch
+                    .z_a
+                    .as_ref()
+                    .submatrix(0, 0, kb, right_cols)
+                    .map_err(map_error)?;
+                let Some((zr_data, zr_stride)) = z_right_ref.try_strided_col_major() else {
+                    return Ok(DiagChunkStats::non_finite());
+                };
+                for (j, &uj) in u[*p_mid..].iter().enumerate() {
+                    add_col_sq_diff(h_slice, &zr_data[j * zr_stride..j * zr_stride + kb], uj);
+                }
+
+                for (((&hci, &yci), fit_slot), res_slot) in h_slice
+                    .iter()
+                    .zip(yc_tile.iter())
+                    .zip(fit_tile.iter_mut())
+                    .zip(res_tile.iter_mut())
+                {
+                    if !accumulate_diag_row(ctx, hci, yci, fit_slot, res_slot, &mut acc) {
+                        return Ok(DiagChunkStats::non_finite());
+                    }
+                }
+            }
+        }
+        t0 += kb;
+    }
+
+    Ok(DiagChunkStats {
+        df: acc.df.sum(),
+        rss: acc.rss.sum(),
+        loocv: acc.loocv.sum(),
+        non_finite: false,
+    })
+}
+
+/// Equilibrated-Cholesky + tiled BLAS-3 leverage fast path for fixed-$\lambda$ Ridge regression
+/// ($\lambda > 0$, $p \le n$).
+///
+/// Returns `Ok(None)` to trigger exact SVD fallback (`RidgeSvdCache`) whenever $\lambda = 0$,
+/// $p > n$, scales risk overflow/underflow, a column lies near SVD's singular-value truncation
+/// boundary, Cholesky fails, the equilibrated spectral condition upper bound exceeds $4 \times 10^3$,
+/// or the KKT normal-equation residual exceeds $10^{-11}$.
+fn try_fit_ridge_cholesky(
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    lambda: f64,
+    fit_intercept: bool,
+) -> SoResult<Option<RidgeFit>> {
+    let n = x.nrows();
+    let p = x.ncols();
+    let chunk_rows = ridge_chunk_rows(n.max(1), p.max(1));
+    let use_par = ridge_use_par(n, p, chunk_rows);
+    try_fit_ridge_cholesky_with_par(x, y, lambda, fit_intercept, use_par)
+}
+
+fn try_fit_ridge_cholesky_with_par(
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    lambda: f64,
+    fit_intercept: bool,
+    use_par: bool,
+) -> SoResult<Option<RidgeFit>> {
+    let n = x.nrows();
+    let p = x.ncols();
+    if n == 0 || p == 0 {
+        return Err(SoError::InvalidInput(format!(
+            "RidgeModel: design matrix must be non-empty, got {n}x{p}"
+        )));
+    }
+    if y.len() != n {
+        return Err(SoError::DimensionMismatch {
+            context: "RidgeModel response y".to_owned(),
+            expected: n,
+            actual: y.len(),
+        });
+    }
+    if lambda <= 0.0 || p > n || !(1e-100..=1e100).contains(&lambda) {
+        return Ok(None);
+    }
+
+    // Phase 0: Scan & center `y`. If `y` is non-finite or outside ordinary scale, validate `x`
+    // first (preserving `validate_xy` error precedence) before reporting `y` or falling back to SVD.
+    let cy = scan_and_center_y(y, fit_intercept)?;
+    if cy.y_non_finite || (cy.y_max > 0.0 && !(1e-100..=1e100).contains(&cy.y_max)) {
+        validate_finite_mat("x", x)?;
+        validate_finite_slice("y", y)?;
+        return Ok(None);
+    }
+    let y_c: &[f64] = cy.y_c_owned.as_deref().unwrap_or(y);
+
+    // Phase 1: Fused layout-aware scan + deterministic chunked Gram + X^T y_c.
+    let chunk_rows = ridge_chunk_rows(n, p);
+    let par_enabled = use_par && n > chunk_rows;
+    let raw = compute_raw_gram_and_xty(x, y_c, chunk_rows, par_enabled)?;
+    if raw.non_finite_x {
+        validate_finite_mat("x", x)?;
+        return Ok(None);
+    }
+    if raw.x_max == 0.0 || !(1e-100..=1e100).contains(&raw.x_max) {
+        return Ok(None);
+    }
+    let Some((g_raw, c_raw)) = raw.gram_opt else {
+        return Ok(None);
+    };
+
+    // Phase 2: Centering check (zero-copy shift-safe vs explicit 2-pass / two-part exact).
+    let nf = n as f64;
+    let mut x_mean_hi = vec![0.0_f64; p];
+    let mut x_mean_lo = vec![0.0_f64; p];
+    let mut x_c_owned: Option<Mat<f64>> = None;
+
+    let (g_c, rhs_c) = if !fit_intercept {
+        (g_raw, c_raw)
+    } else {
+        for (dst, &s) in x_mean_hi.iter_mut().zip(raw.x_sums.iter()) {
+            *dst = s / nf;
+        }
+        let mut needs_explicit_center = false;
+        let mut needs_exact_center = false;
+        for (j, &xm) in x_mean_hi.iter().enumerate() {
+            let g_jj = g_raw[(j, j)];
+            if !g_jj.is_finite() || g_jj < 0.0 {
+                return Ok(None);
+            }
+            let mean_term = nf * xm * xm;
+            if mean_term > 0.25 * g_jj {
+                needs_explicit_center = true;
+                if mean_term > 0.999_999 * g_jj {
+                    needs_exact_center = true;
+                    break;
+                }
+            }
+        }
+
+        if !needs_explicit_center {
+            // Zero-copy centered Gram: G_c = X^T X - n * x_mean * x_mean^T (<= 0.5 bit loss).
+            let mut g = g_raw;
+            for (j, &xmj) in x_mean_hi.iter().enumerate() {
+                let n_xmj = nf * xmj;
+                for (i, &xmi) in x_mean_hi.iter().enumerate().take(j + 1) {
+                    let val = g[(i, j)] - xmi * n_xmj;
+                    g[(i, j)] = val;
+                    g[(j, i)] = val;
+                }
+                if g[(j, j)] < 0.0 {
+                    g[(j, j)] = 0.0;
+                }
+            }
+            let mut c = c_raw;
+            let mut yc_sum = NeumaierSum::new();
+            for &yi in y_c {
+                yc_sum.add(yi);
+            }
+            let yc_total = yc_sum.sum();
+            if yc_total != 0.0 {
+                for (cj, &xmj) in c.iter_mut().zip(x_mean_hi.iter()) {
+                    *cj -= xmj * yc_total;
+                }
+            }
+            (g, c)
+        } else if !needs_exact_center {
+            // Moderately shifted columns (e.g. Uniform(0, 1)): layout-aware fast 2-pass centering.
+            let mut x_c = Mat::<f64>::zeros(n, p);
+            if let Some(src_col) = x.try_as_col_major_slice()
+                && let Some(dst) = x_c.try_as_col_major_slice_mut()
+            {
+                for (j, (s_col, d_col)) in src_col
+                    .chunks_exact(n)
+                    .zip(dst.chunks_exact_mut(n))
+                    .enumerate()
+                {
+                    let m0 = x_mean_hi[j];
+                    let mut corr = 0.0_f64;
+                    for &v in s_col {
+                        corr += v - m0;
+                    }
+                    corr /= nf;
+                    let (mh, ml) = two_sum(m0, corr);
+                    x_mean_hi[j] = mh;
+                    x_mean_lo[j] = ml;
+                    for (out_v, &in_v) in d_col.iter_mut().zip(s_col.iter()) {
+                        *out_v = (in_v - m0) - corr;
+                    }
+                }
+            } else if let Some(src_row) = x.try_as_row_major_slice() {
+                let mut corrs = vec![0.0_f64; p];
+                for row in src_row.chunks_exact(p) {
+                    for ((corr_slot, &v), &m0) in
+                        corrs.iter_mut().zip(row.iter()).zip(x_mean_hi.iter())
+                    {
+                        *corr_slot += v - m0;
+                    }
+                }
+                let m0_orig = x_mean_hi.clone();
+                for (((xmh, xml), corr_slot), &m0) in x_mean_hi
+                    .iter_mut()
+                    .zip(x_mean_lo.iter_mut())
+                    .zip(corrs.iter_mut())
+                    .zip(m0_orig.iter())
+                {
+                    *corr_slot /= nf;
+                    let (mh, ml) = two_sum(m0, *corr_slot);
+                    *xmh = mh;
+                    *xml = ml;
+                }
+                for (i, row) in src_row.chunks_exact(p).enumerate() {
+                    for (j, ((&v, &m0), &corr)) in
+                        row.iter().zip(m0_orig.iter()).zip(corrs.iter()).enumerate()
+                    {
+                        x_c[(i, j)] = (v - m0) - corr;
+                    }
+                }
+            } else {
+                for (j, (xmh, xml)) in x_mean_hi.iter_mut().zip(x_mean_lo.iter_mut()).enumerate() {
+                    let m0 = *xmh;
+                    let mut corr = 0.0_f64;
+                    for i in 0..n {
+                        corr += x[(i, j)] - m0;
+                    }
+                    corr /= nf;
+                    let (mh, ml) = two_sum(m0, corr);
+                    *xmh = mh;
+                    *xml = ml;
+                    for i in 0..n {
+                        x_c[(i, j)] = (x[(i, j)] - m0) - corr;
+                    }
+                }
+            }
+            let Some((g, c)) =
+                compute_centered_gram_and_xty(x_c.as_ref(), y_c, chunk_rows, par_enabled)?
+            else {
+                return Ok(None);
+            };
+            x_c_owned = Some(x_c);
+            (g, c)
+        } else {
+            // Severely shifted or constant columns (+1e7, +2^48): exact two-part centering.
+            let mut x_c = Mat::<f64>::zeros(n, p);
+            let mut col_buf = vec![0.0_f64; n];
+            for (j, (xmh, xml)) in x_mean_hi.iter_mut().zip(x_mean_lo.iter_mut()).enumerate() {
+                if let Some(src_col) = x.try_as_col_major_slice() {
+                    col_buf.copy_from_slice(&src_col[j * n..(j + 1) * n]);
+                } else {
+                    for (i, slot) in col_buf.iter_mut().enumerate() {
+                        *slot = x[(i, j)];
+                    }
+                }
+                let parts = accurate_mean_and_residuals(&col_buf)?;
+                *xmh = parts.mean;
+                *xml = parts.mean_lo;
+                if let Some(dst) = x_c.try_as_col_major_slice_mut() {
+                    dst[j * n..(j + 1) * n].copy_from_slice(&parts.residuals);
+                } else {
+                    for (i, &r) in parts.residuals.iter().enumerate() {
+                        x_c[(i, j)] = r;
+                    }
+                }
+            }
+            let Some((g, c)) =
+                compute_centered_gram_and_xty(x_c.as_ref(), y_c, chunk_rows, par_enabled)?
+            else {
+                return Ok(None);
+            };
+            x_c_owned = Some(x_c);
+            (g, c)
+        }
+    };
+
+    // Guard against zero-variance designs or near-zero columns at SVD's truncation boundary.
+    let mut g_max = 0.0_f64;
+    for j in 0..p {
+        let gjj = g_c[(j, j)];
+        if !gjj.is_finite() || gjj < 0.0 {
+            return Ok(None);
+        }
+        if gjj > g_max {
+            g_max = gjj;
+        }
+    }
+    if g_max == 0.0 {
+        return Ok(None);
+    }
+    let thresh_ratio = 10.0 * (n.max(p) as f64) * f64::EPSILON;
+    let trunc_sq = thresh_ratio * thresh_ratio * (p as f64) * g_max;
+    for (j, &cj) in rhs_c.iter().enumerate() {
+        let gjj = g_c[(j, j)];
+        if gjj <= trunc_sq && (gjj > 0.0 || cj != 0.0) {
+            return Ok(None);
+        }
+    }
+
+    // Unit-diagonal equilibration: A_eq = D^{-1} (G_c + lambda I) D^{-1}.
+    let mut inv_d = Vec::with_capacity(p);
+    for j in 0..p {
+        let a_jj = g_c[(j, j)] + lambda;
+        if !a_jj.is_finite() || a_jj <= 0.0 {
+            return Ok(None);
+        }
+        let s = 1.0 / a_jj.sqrt();
+        if !s.is_finite() || s == 0.0 {
+            return Ok(None);
+        }
+        inv_d.push(s);
+    }
+
+    let mut a_eq = Mat::<f64>::zeros(p, p);
+    let mut norm1_a_eq = 0.0_f64;
+    for (j, &idj) in inv_d.iter().enumerate() {
+        a_eq[(j, j)] = 1.0;
+        let mut col_l1 = 1.0_f64;
+        for (i, &idi) in inv_d.iter().enumerate() {
+            if i != j {
+                let sym_ij = g_c[(i, j)].midpoint(g_c[(j, i)]);
+                let val = (sym_ij * idi) * idj;
+                if !val.is_finite() {
+                    return Ok(None);
+                }
+                a_eq[(i, j)] = val;
+                col_l1 += val.abs();
+            }
+        }
+        if col_l1 > norm1_a_eq {
+            norm1_a_eq = col_l1;
+        }
+    }
+
+    let chol = match if !par_enabled || p <= 128 {
+        CholeskySolver::factor_with_par(a_eq.as_ref(), Par::Seq)
+    } else {
+        CholeskySolver::factor(a_eq.as_ref())
+    } {
+        Ok(c) => c,
+        Err(_) => return Ok(None),
+    };
+
+    let l = chol.lower_factor();
+    for j in 0..p {
+        let ljj = l[(j, j)];
+        if !ljj.is_finite() || ljj <= 1e-3 {
+            return Ok(None);
+        }
+    }
+
+    // Simultaneously invert L -> L^{-1} for:
+    // (a) rigorous spectral condition bound kappa_2(A_eq) <= ||A_eq||_1 * ||L^{-1}||_F^2 <= 4000,
+    // (b) lower-triangular scaled leverage factor M^T = L^{-1} D^{-1}.
+    let mut frob_l_inv_sq = 0.0_f64;
+    let mut m_t = Mat::<f64>::zeros(p, p);
+    let mut col_u = vec![0.0_f64; p];
+    for (k, &idk) in inv_d.iter().enumerate() {
+        let diag_val = 1.0 / l[(k, k)];
+        col_u[k] = diag_val;
+        let scaled_diag = diag_val * idk;
+        if !scaled_diag.is_finite() {
+            return Ok(None);
+        }
+        m_t[(k, k)] = scaled_diag;
+        let mut col_sq = diag_val * diag_val;
+        for i in (k + 1)..p {
+            let mut sum = 0.0_f64;
+            for (offset, &um) in col_u[k..i].iter().enumerate() {
+                sum += l[(i, k + offset)] * um;
+            }
+            let ui = -sum / l[(i, i)];
+            col_u[i] = ui;
+            col_sq += ui * ui;
+            let scaled = ui * idk;
+            if !scaled.is_finite() {
+                return Ok(None);
+            }
+            m_t[(i, k)] = scaled;
+        }
+        frob_l_inv_sq += col_sq;
+    }
+    let cond_upper = norm1_a_eq * frob_l_inv_sq;
+    if !cond_upper.is_finite() || cond_upper > 4_000.0 {
+        return Ok(None);
+    }
+
+    // Solve L L^T z = D^{-1} c in place and unscale beta = D^{-1} z.
+    let mut sol = Vec::with_capacity(p);
+    for (&cj, &idj) in rhs_c.iter().zip(inv_d.iter()) {
+        let v = cj * idj;
+        if !v.is_finite() {
+            return Ok(None);
+        }
+        sol.push(v);
+    }
+    if solve_lower_in_place(l, &mut sol).is_err()
+        || solve_lower_transpose_in_place(l, &mut sol).is_err()
+    {
+        return Ok(None);
+    }
+    for (bj, &idj) in sol.iter_mut().zip(inv_d.iter()) {
+        *bj *= idj;
+        if !bj.is_finite() {
+            return Ok(None);
+        }
+    }
+    let coefficients = sol;
+
+    // Exact KKT normal-equation residual guard: ||(G_c + lambda I) beta - c||_inf.
+    let mut max_res = 0.0_f64;
+    let mut max_scale = 0.0_f64;
+    for (i, (&ci, &bi)) in rhs_c.iter().zip(coefficients.iter()).enumerate() {
+        let mut lhs = lambda * bi;
+        let mut abs_lhs = lhs.abs();
+        for (j, &bj) in coefficients.iter().enumerate() {
+            let term = g_c[(i, j)] * bj;
+            lhs += term;
+            abs_lhs += term.abs();
+        }
+        let res = (lhs - ci).abs();
+        if !res.is_finite() {
+            return Ok(None);
+        }
+        if res > max_res {
+            max_res = res;
+        }
+        let sc = ci.abs().max(abs_lhs);
+        if sc > max_scale {
+            max_scale = sc;
+        }
+    }
+    if max_scale > 0.0 && max_res > 1e-11 * max_scale {
+        return Ok(None);
+    }
+
+    let intercept = if fit_intercept {
+        let Ok(b0) = compensated_intercept(
+            cy.y_mean_hi,
+            cy.y_mean_lo,
+            &x_mean_hi,
+            Some(&x_mean_lo),
+            &coefficients,
+        ) else {
+            return Ok(None);
+        };
+        b0
+    } else {
+        0.0
+    };
+
+    // Phase 3: Parallel L2-tiled BLAS-3 exact diagnostics (`fitted`, `residuals`, `effective_df`,
+    // `gcv`, `loocv`) with zero N x p temporary allocation.
+    let x_src = match x_c_owned {
+        Some(ref xc) => xc.as_ref(),
+        None => x,
+    };
+    let subtract_mean = x_c_owned.is_none() && fit_intercept;
+    let mean_shift = if subtract_mean {
+        match dot(&x_mean_hi, &coefficients) {
+            Ok(v) if v.is_finite() => v,
+            _ => return Ok(None),
+        }
+    } else {
+        0.0
+    };
+
+    let mut u_vec = vec![0.0_f64; p];
+    if subtract_mean {
+        for (i, u_slot) in u_vec.iter_mut().enumerate() {
+            let mut acc = 0.0_f64;
+            for (k, &xmk) in x_mean_hi.iter().enumerate().take(i + 1) {
+                acc += m_t[(i, k)] * xmk;
+            }
+            if !acc.is_finite() {
+                return Ok(None);
+            }
+            *u_slot = acc;
+        }
+    }
+
+    let use_row_major_kernel = x_src.is_row_major() && !x_src.is_col_major();
+    let factor = LeverageFactor::from_lower_m_t(m_t.as_ref(), u_vec, use_row_major_kernel);
+    let tile_rows = RIDGE_DIAG_TILE_ROWS.min(chunk_rows);
+    let base_df = if fit_intercept { 1.0 } else { 0.0 };
+    let base_h = if fit_intercept { 1.0 / nf } else { 0.0 };
+    let diag_ctx = RidgeDiagCtx {
+        x_src,
+        coefficients: &coefficients,
+        factor: &factor,
+        mean_shift,
+        y_mean_hi: cy.y_mean_hi,
+        y_mean_lo: cy.y_mean_lo,
+        base_h,
+        subtract_mean,
+        tile_rows,
+    };
+
+    let mut fitted = vec![0.0_f64; n];
+    let mut residuals = vec![0.0_f64; n];
+
+    let chunk_stats: Vec<DiagChunkStats> = if par_enabled {
+        fitted
+            .par_chunks_mut(chunk_rows)
+            .zip(residuals.par_chunks_mut(chunk_rows))
+            .zip(y_c.par_chunks(chunk_rows))
+            .enumerate()
+            .map_init(
+                || DiagScratch::new(&factor, tile_rows),
+                |scratch, (c_idx, ((fit_chunk, res_chunk), yc_chunk))| {
+                    let start = c_idx * chunk_rows;
+                    eval_diag_chunk(&diag_ctx, start, fit_chunk, res_chunk, yc_chunk, scratch)
+                },
+            )
+            .collect::<SoResult<Vec<_>>>()?
+    } else {
+        let mut scratch = DiagScratch::new(&factor, tile_rows);
+        let mut out = Vec::with_capacity(n.div_ceil(chunk_rows));
+        for (c_idx, ((fit_chunk, res_chunk), yc_chunk)) in fitted
+            .chunks_mut(chunk_rows)
+            .zip(residuals.chunks_mut(chunk_rows))
+            .zip(y_c.chunks(chunk_rows))
+            .enumerate()
+        {
+            let start = c_idx * chunk_rows;
+            out.push(eval_diag_chunk(
+                &diag_ctx,
+                start,
+                fit_chunk,
+                res_chunk,
+                yc_chunk,
+                &mut scratch,
+            )?);
+        }
+        out
+    };
+
+    let mut df_sum = NeumaierSum::new();
+    let mut rss_sum = NeumaierSum::new();
+    let mut loocv_sum = NeumaierSum::new();
+    for st in chunk_stats {
+        if st.non_finite {
+            return Ok(None);
+        }
+        df_sum.add(st.df);
+        rss_sum.add(st.rss);
+        loocv_sum.add(st.loocv);
+    }
+
+    let effective_df = base_df + df_sum.sum();
+    let rss = rss_sum.sum();
+    let denom_gcv = (1.0 - effective_df / nf).max(1e-12);
+    let gcv = (rss / nf) / (denom_gcv * denom_gcv);
+    let loocv = loocv_sum.sum() / nf;
+    if !effective_df.is_finite() || !gcv.is_finite() || !loocv.is_finite() {
+        return Ok(None);
+    }
+
+    Ok(Some(RidgeFit {
+        intercept,
+        coefficients,
+        lambda,
+        effective_df,
+        gcv,
+        loocv,
+        fitted,
+        residuals,
+    }))
+}
+
 /// SVD closed-form Ridge regression with $O(np)$ analytic GCV and LOOCV, plus non-negative Ridge.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RidgeModel;
 
 impl RidgeModel {
     /// Fit Ridge regression at fixed penalty `lambda >= 0`.
+    ///
+    /// Uses an equilibrated-Cholesky + tiled BLAS-3 leverage fast path for well-conditioned
+    /// $\lambda > 0, p \le n$, falling back seamlessly to exact thin SVD (`RidgeSvdCache`)
+    /// for $\lambda = 0$, $p > n$, extreme scales, or ill-conditioned designs.
     ///
     /// # Errors
     ///
@@ -784,6 +2491,9 @@ impl RidgeModel {
         fit_intercept: bool,
     ) -> SoResult<RidgeFit> {
         validate_non_negative("lambda", lambda)?;
+        if let Some(fast_fit) = try_fit_ridge_cholesky(x, y, lambda, fit_intercept)? {
+            return Ok(fast_fit);
+        }
         let cache = RidgeSvdCache::build(x, y, fit_intercept)?;
         cache.eval_lambda(lambda)
     }
@@ -877,6 +2587,26 @@ impl RidgeModel {
         non_negative: bool,
     ) -> SoResult<RidgeCvFit> {
         if !non_negative {
+            if let Some([lam]) = lambdas
+                && lam.is_finite()
+                && *lam > 0.0
+            {
+                let fit = Self::fit(x, y, *lam, fit_intercept)?;
+                let sc = match criterion {
+                    RidgeCvCriterion::Gcv => fit.gcv,
+                    RidgeCvCriterion::Loocv => fit.loocv,
+                };
+                let df = fit.effective_df;
+                return Ok(RidgeCvFit {
+                    best_fit: fit,
+                    best_lambda: *lam,
+                    lambdas: vec![*lam],
+                    scores: vec![sc],
+                    effective_dfs: vec![df],
+                    criterion,
+                });
+            }
+
             let cache = RidgeSvdCache::build(x, y, fit_intercept)?;
             let grid: Vec<f64> = match lambdas {
                 Some(lams) => {
@@ -905,6 +2635,54 @@ impl RidgeModel {
 
             let mut scores = Vec::with_capacity(grid.len());
             let mut effective_dfs = Vec::with_capacity(grid.len());
+
+            if criterion == RidgeCvCriterion::Gcv {
+                let proj_full = mat_vec_mul(cache.svd.u(), &cache.u_t_yc)?;
+                let mut r_perp_sum = NeumaierSum::new();
+                for (&yci, &pi) in cache.y_c.iter().zip(proj_full.iter()) {
+                    let diff = yci - pi;
+                    r_perp_sum.add(diff * diff);
+                }
+                let r_perp_sq = r_perp_sum.sum();
+                if r_perp_sq.is_finite() {
+                    let mut best_idx: Option<usize> = None;
+                    let mut best_score = f64::INFINITY;
+                    let mut fast_ok = true;
+                    for (idx, &lam) in grid.iter().enumerate() {
+                        if let Some((sc, df)) = cache.eval_gcv_fast(lam, r_perp_sq) {
+                            scores.push(sc);
+                            effective_dfs.push(df);
+                            if sc < best_score {
+                                best_score = sc;
+                                best_idx = Some(idx);
+                            }
+                        } else {
+                            fast_ok = false;
+                            break;
+                        }
+                    }
+                    if fast_ok {
+                        let win_idx = best_idx.ok_or_else(|| {
+                            SoError::NumericalInstability(
+                                "RidgeModel::fit_cv found no finite score".to_owned(),
+                            )
+                        })?;
+                        let best = cache.eval_lambda(grid[win_idx])?;
+                        let best_lambda = best.lambda;
+                        return Ok(RidgeCvFit {
+                            best_fit: best,
+                            best_lambda,
+                            lambdas: grid,
+                            scores,
+                            effective_dfs,
+                            criterion,
+                        });
+                    }
+                    scores.clear();
+                    effective_dfs.clear();
+                }
+            }
+
             let mut best_fit: Option<RidgeFit> = None;
             let mut best_score = f64::INFINITY;
 
@@ -1913,5 +3691,535 @@ impl DebiasedLasso {
             n_obs: n,
             col_names: names,
         })
+    }
+}
+
+#[cfg(test)]
+mod ridge_fast_tests {
+    use super::*;
+    use so_linalg::{mat_ref_col_major, mat_ref_row_major, mat_to_row_major};
+
+    fn forced_svd_fit(x: MatRef<'_, f64>, y: &[f64], lambda: f64, fit_intercept: bool) -> RidgeFit {
+        RidgeSvdCache::build(x, y, fit_intercept)
+            .unwrap()
+            .eval_lambda(lambda)
+            .unwrap()
+    }
+
+    fn assert_ridge_fit_close(got: &RidgeFit, expected: &RidgeFit, tol: f64, ctx: &str) {
+        let int_scale = expected.intercept.abs().max(1.0);
+        assert!(
+            (got.intercept - expected.intercept).abs() <= tol * int_scale,
+            "{ctx}: intercept {} vs {} (scale={int_scale:e})",
+            got.intercept,
+            expected.intercept
+        );
+        assert_eq!(got.coefficients.len(), expected.coefficients.len());
+        for (j, (&a, &b)) in got
+            .coefficients
+            .iter()
+            .zip(expected.coefficients.iter())
+            .enumerate()
+        {
+            let sc = b.abs().max(1.0);
+            assert!(
+                (a - b).abs() <= tol * sc,
+                "{ctx}: coef[{j}] {a} vs {b} (err={:e})",
+                (a - b).abs()
+            );
+        }
+        assert!(
+            (got.effective_df - expected.effective_df).abs()
+                <= tol * expected.effective_df.abs().max(1.0),
+            "{ctx}: effective_df {} vs {}",
+            got.effective_df,
+            expected.effective_df
+        );
+        assert!(
+            (got.gcv - expected.gcv).abs() <= tol * expected.gcv.abs().max(1.0),
+            "{ctx}: gcv {} vs {}",
+            got.gcv,
+            expected.gcv
+        );
+        assert!(
+            (got.loocv - expected.loocv).abs() <= tol * expected.loocv.abs().max(1.0),
+            "{ctx}: loocv {} vs {}",
+            got.loocv,
+            expected.loocv
+        );
+        for (i, (&a, &b)) in got.fitted.iter().zip(expected.fitted.iter()).enumerate() {
+            let sc = b.abs().max(1.0);
+            assert!((a - b).abs() <= tol * sc, "{ctx}: fitted[{i}] {a} vs {b}");
+        }
+        for (i, (&a, &b)) in got
+            .residuals
+            .iter()
+            .zip(expected.residuals.iter())
+            .enumerate()
+        {
+            let sc = b.abs().max(1.0);
+            assert!(
+                (a - b).abs() <= tol * sc,
+                "{ctx}: residuals[{i}] {a} vs {b}"
+            );
+        }
+    }
+
+    fn make_synthetic_xy(n: usize, p: usize, seed: u64, shift: f64) -> (Mat<f64>, Vec<f64>) {
+        let mut rng = SoRng::seed(seed);
+        let x = Mat::from_fn(n, p, |_, _| shift + rng.standard_normal());
+        let beta: Vec<f64> = (0..p)
+            .map(|j| 0.35 * if j.is_multiple_of(2) { 1.0 } else { -1.0 } / ((j % 5 + 1) as f64))
+            .collect();
+        let y: Vec<f64> = (0..n)
+            .map(|i| {
+                let mut acc = 1.75;
+                for (j, &bj) in beta.iter().enumerate() {
+                    acc += (x[(i, j)] - shift) * bj;
+                }
+                acc + 0.5 * rng.standard_normal()
+            })
+            .collect();
+        (x, y)
+    }
+
+    #[test]
+    fn fast_cholesky_matches_forced_svd_across_layouts_bands_and_intercepts() {
+        // Test p=1, p=12 (single-band), p=50 (two-band, benchmark width), and p=64 (two-band,
+        // exact multiple of 8) across both C-order (row-major) and F-order (col-major).
+        for &(n, p, lam) in &[
+            (40, 1, 2.5),
+            (120, 12, 3.0),
+            (1400, 50, 10.0),
+            (800, 64, 7.5),
+        ] {
+            let (x_col, y) = make_synthetic_xy(n, p, 9001 + (p as u64), 0.0);
+            let x_row_data = mat_to_row_major(x_col.as_ref());
+            let x_row = mat_ref_row_major(&x_row_data, n, p).unwrap();
+
+            for fit_intercept in [true, false] {
+                let svd_ref = forced_svd_fit(x_col.as_ref(), &y, lam, fit_intercept);
+
+                let fast_f = try_fit_ridge_cholesky(x_col.as_ref(), &y, lam, fit_intercept)
+                    .unwrap()
+                    .expect("well-conditioned F-order Ridge should hit Cholesky fast path");
+                let fast_c = try_fit_ridge_cholesky(x_row, &y, lam, fit_intercept)
+                    .unwrap()
+                    .expect("well-conditioned C-order Ridge should hit Cholesky fast path");
+
+                assert_ridge_fit_close(
+                    &fast_f,
+                    &svd_ref,
+                    1e-12,
+                    &format!("F-order n={n} p={p} int={fit_intercept}"),
+                );
+                assert_ridge_fit_close(
+                    &fast_c,
+                    &svd_ref,
+                    1e-12,
+                    &format!("C-order n={n} p={p} int={fit_intercept}"),
+                );
+                assert_ridge_fit_close(
+                    &fast_c,
+                    &fast_f,
+                    1e-12,
+                    &format!("C-vs-F n={n} p={p} int={fit_intercept}"),
+                );
+
+                // Public RidgeModel::fit and single-lambda fit_cv must agree identically.
+                let pub_c = RidgeModel::fit(x_row, &y, lam, fit_intercept).unwrap();
+                assert_ridge_fit_close(&pub_c, &svd_ref, 1e-12, "public fit C-order");
+                let cv1 = RidgeModel::fit_cv(
+                    x_row,
+                    &y,
+                    Some(&[lam]),
+                    RidgeCvCriterion::Loocv,
+                    fit_intercept,
+                )
+                .unwrap();
+                assert_ridge_fit_close(&cv1.best_fit, &svd_ref, 1e-12, "single-lambda fit_cv");
+            }
+        }
+    }
+
+    #[test]
+    fn fast_cholesky_is_bit_exact_between_sequential_and_parallel_chunking() {
+        let (n, p, lam) = (1500, 50, 10.0);
+        let (x_col, y) = make_synthetic_xy(n, p, 2026, 0.0);
+        let x_row_data = mat_to_row_major(x_col.as_ref());
+        let x_row = mat_ref_row_major(&x_row_data, n, p).unwrap();
+
+        for (label, view) in [("F-order", x_col.as_ref()), ("C-order", x_row)] {
+            for fit_intercept in [true, false] {
+                let seq = try_fit_ridge_cholesky_with_par(view, &y, lam, fit_intercept, false)
+                    .unwrap()
+                    .expect("seq fast path");
+                let par = try_fit_ridge_cholesky_with_par(view, &y, lam, fit_intercept, true)
+                    .unwrap()
+                    .expect("par fast path");
+                assert_eq!(
+                    seq.intercept.to_bits(),
+                    par.intercept.to_bits(),
+                    "{label} int={fit_intercept} intercept bits"
+                );
+                assert_eq!(
+                    seq.effective_df.to_bits(),
+                    par.effective_df.to_bits(),
+                    "{label} int={fit_intercept} df bits"
+                );
+                assert_eq!(
+                    seq.gcv.to_bits(),
+                    par.gcv.to_bits(),
+                    "{label} int={fit_intercept} gcv bits"
+                );
+                assert_eq!(
+                    seq.loocv.to_bits(),
+                    par.loocv.to_bits(),
+                    "{label} int={fit_intercept} loocv bits"
+                );
+                for j in 0..p {
+                    assert_eq!(
+                        seq.coefficients[j].to_bits(),
+                        par.coefficients[j].to_bits(),
+                        "{label} int={fit_intercept} coef[{j}] bits"
+                    );
+                }
+                for i in 0..n {
+                    assert_eq!(seq.fitted[i].to_bits(), par.fitted[i].to_bits());
+                    assert_eq!(seq.residuals[i].to_bits(), par.residuals[i].to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_cholesky_matches_literal_leave_one_out_refit_oracle() {
+        // Non-homologous textbook oracle: literally drop each row i, refit Ridge via SVD on the
+        // remaining n-1 rows, and average squared out-of-sample prediction errors (y_i - yhat_{-i})^2.
+        let (n, p, lam) = (28, 6, 4.5);
+        let (x_col, y) = make_synthetic_xy(n, p, 7711, 0.0);
+        let x_row_data = mat_to_row_major(x_col.as_ref());
+        let x_row = mat_ref_row_major(&x_row_data, n, p).unwrap();
+
+        for fit_intercept in [true, false] {
+            let mut literal_loo_sum = 0.0_f64;
+            for drop_i in 0..n {
+                let x_sub = Mat::from_fn(n - 1, p, |r, j| {
+                    let src = if r < drop_i { r } else { r + 1 };
+                    x_col[(src, j)]
+                });
+                let y_sub: Vec<f64> = (0..n).filter(|&r| r != drop_i).map(|r| y[r]).collect();
+                let sub_fit = forced_svd_fit(x_sub.as_ref(), &y_sub, lam, fit_intercept);
+                let mut pred_i = sub_fit.intercept;
+                for j in 0..p {
+                    pred_i += x_col[(drop_i, j)] * sub_fit.coefficients[j];
+                }
+                let err = y[drop_i] - pred_i;
+                literal_loo_sum += err * err;
+            }
+            let literal_loocv = literal_loo_sum / (n as f64);
+
+            for view in [x_col.as_ref(), x_row] {
+                let fast = try_fit_ridge_cholesky(view, &y, lam, fit_intercept)
+                    .unwrap()
+                    .expect("literal LOO test should hit fast Cholesky");
+                assert!(
+                    (fast.loocv - literal_loocv).abs() <= 1e-12 * literal_loocv.max(1.0),
+                    "int={fit_intercept}: fast loocv {} vs literal refit {}",
+                    fast.loocv,
+                    literal_loocv
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fast_cholesky_handles_weighted_standardized_and_shifted_designs() {
+        let (n, p, lam) = (180, 14, 5.0);
+        let (x_base, y_base) = make_synthetic_xy(n, p, 31415, 0.0);
+        let mut rng = SoRng::seed(27182);
+
+        // 1. Moderately shifted (+0.8, exercises 2-pass centering) and severely shifted (+1e7 on X and y).
+        for &(x_shift, y_shift) in &[(0.8_f64, 0.0_f64), (1e7_f64, 5e6_f64)] {
+            let x_sh = Mat::from_fn(n, p, |i, j| x_base[(i, j)] + x_shift);
+            let x_sh_row_data = mat_to_row_major(x_sh.as_ref());
+            let x_sh_row = mat_ref_row_major(&x_sh_row_data, n, p).unwrap();
+            let y_sh: Vec<f64> = y_base.iter().map(|&v| v + y_shift).collect();
+
+            let svd_ref = forced_svd_fit(x_sh.as_ref(), &y_sh, lam, true);
+            for view in [x_sh.as_ref(), x_sh_row] {
+                let fast = try_fit_ridge_cholesky(view, &y_sh, lam, true)
+                    .unwrap()
+                    .expect("shifted design should hit fast Cholesky");
+                assert_ridge_fit_close(
+                    &fast,
+                    &svd_ref,
+                    1e-11,
+                    &format!("shift x={x_shift:e} y={y_shift:e}"),
+                );
+            }
+        }
+
+        // 1b. Exact dyadic +2^48 shift (ulp(2^48) = 0.0625): verify 0-ULP shift invariance against
+        // BOTH shifted forced-SVD and the unshifted forced-SVD oracle across C-order and F-order.
+        let shift_48 = 2.0_f64.powi(48);
+        let x_dyadic = Mat::from_fn(n, p, |_, _| (rng.standard_normal() * 16.0).round() * 0.0625);
+        let x_dyadic_sh = Mat::from_fn(n, p, |i, j| x_dyadic[(i, j)] + shift_48);
+        let x_dyadic_sh_row_data = mat_to_row_major(x_dyadic_sh.as_ref());
+        let x_dyadic_sh_row = mat_ref_row_major(&x_dyadic_sh_row_data, n, p).unwrap();
+        let svd_unshifted = forced_svd_fit(x_dyadic.as_ref(), &y_base, lam, true);
+        let svd_shifted_48 = forced_svd_fit(x_dyadic_sh.as_ref(), &y_base, lam, true);
+        for (label, view) in [
+            ("shift +2^48 F-order", x_dyadic_sh.as_ref()),
+            ("shift +2^48 C-order", x_dyadic_sh_row),
+        ] {
+            let fast = try_fit_ridge_cholesky(view, &y_base, lam, true)
+                .unwrap()
+                .expect("+2^48 dyadic shifted design should hit fast Cholesky");
+            assert_ridge_fit_close(&fast, &svd_shifted_48, 1e-12, label);
+            for (j, (&got, &exp)) in fast
+                .coefficients
+                .iter()
+                .zip(svd_unshifted.coefficients.iter())
+                .enumerate()
+            {
+                assert!(
+                    (got - exp).abs() <= 1e-12 * exp.abs().max(1.0),
+                    "{label} vs unshifted coef[{j}]: {got} vs {exp}"
+                );
+            }
+            assert!(
+                (fast.effective_df - svd_unshifted.effective_df).abs() <= 1e-12,
+                "{label} vs unshifted effective_df: {} vs {}",
+                fast.effective_df,
+                svd_unshifted.effective_df
+            );
+            assert!(
+                (fast.gcv - svd_unshifted.gcv).abs() <= 1e-12 * svd_unshifted.gcv.max(1.0),
+                "{label} vs unshifted gcv: {} vs {}",
+                fast.gcv,
+                svd_unshifted.gcv
+            );
+            assert!(
+                (fast.loocv - svd_unshifted.loocv).abs() <= 1e-12 * svd_unshifted.loocv.max(1.0),
+                "{label} vs unshifted loocv: {} vs {}",
+                fast.loocv,
+                svd_unshifted.loocv
+            );
+            for (i, (&got, &exp)) in fast
+                .residuals
+                .iter()
+                .zip(svd_unshifted.residuals.iter())
+                .enumerate()
+            {
+                assert!(
+                    (got - exp).abs() <= 1e-12 * exp.abs().max(1.0),
+                    "{label} vs unshifted resid[{i}]: {got} vs {exp}"
+                );
+            }
+        }
+
+        // 2. Standardized vs unstandardized designs.
+        let mut col_mean = vec![0.0_f64; p];
+        let mut col_sd = vec![0.0_f64; p];
+        for j in 0..p {
+            let m: f64 = (0..n).map(|i| x_base[(i, j)]).sum::<f64>() / (n as f64);
+            let sd =
+                ((0..n).map(|i| (x_base[(i, j)] - m).powi(2)).sum::<f64>() / (n as f64)).sqrt();
+            col_mean[j] = m;
+            col_sd[j] = sd;
+        }
+        let x_std = Mat::from_fn(n, p, |i, j| (x_base[(i, j)] - col_mean[j]) / col_sd[j]);
+        let x_unstd = Mat::from_fn(n, p, |i, j| x_base[(i, j)] * (1.0 + 0.5 * (j as f64)));
+        for (tag, mat) in [("standardized", &x_std), ("unstandardized", &x_unstd)] {
+            let svd_ref = forced_svd_fit(mat.as_ref(), &y_base, lam, true);
+            let fast = try_fit_ridge_cholesky(mat.as_ref(), &y_base, lam, true)
+                .unwrap()
+                .expect(tag);
+            assert_ridge_fit_close(&fast, &svd_ref, 1e-12, tag);
+        }
+
+        // 3. Weighted Ridge via exact sqrt(w_i) transformation.
+        let weights: Vec<f64> = (0..n).map(|_| 0.2 + 3.0 * rng.next_f64()).collect();
+        let x_w = Mat::from_fn(n, p, |i, j| weights[i].sqrt() * x_base[(i, j)]);
+        let y_w: Vec<f64> = y_base
+            .iter()
+            .zip(weights.iter())
+            .map(|(&yi, &wi)| wi.sqrt() * yi)
+            .collect();
+        let svd_w = forced_svd_fit(x_w.as_ref(), &y_w, lam, false);
+        let fast_w = try_fit_ridge_cholesky(x_w.as_ref(), &y_w, lam, false)
+            .unwrap()
+            .expect("weighted sqrt(w) Ridge should hit fast Cholesky");
+        assert_ridge_fit_close(&fast_w, &svd_w, 1e-12, "weighted");
+    }
+
+    #[test]
+    fn fast_cholesky_scale_equivariance_collinear_and_svd_fallbacks() {
+        let (n, p) = (80, 8);
+        let (x_base, y_base) = make_synthetic_xy(n, p, 4242, 0.0);
+        let lam_base = 2.0_f64;
+
+        let base_fit = forced_svd_fit(x_base.as_ref(), &y_base, lam_base, true);
+
+        // Extreme scales: 1e-8 and 1e8 hit fast Cholesky; 1e-140 and 1e140 fall back cleanly to SVD.
+        for &(scale, expect_fast) in &[
+            (1e-8_f64, true),
+            (1e8_f64, true),
+            (1e-140_f64, false),
+            (1e140_f64, false),
+        ] {
+            let x_s = Mat::from_fn(n, p, |i, j| x_base[(i, j)] * scale);
+            let y_s: Vec<f64> = y_base.iter().map(|&v| v * scale).collect();
+            let lam_s = lam_base * scale * scale;
+
+            let maybe_fast = try_fit_ridge_cholesky(x_s.as_ref(), &y_s, lam_s, true).unwrap();
+            assert_eq!(
+                maybe_fast.is_some(),
+                expect_fast,
+                "scale={scale:e}: expected fast={expect_fast}"
+            );
+            let fit = RidgeModel::fit(x_s.as_ref(), &y_s, lam_s, true).unwrap();
+            let svd_ref = forced_svd_fit(x_s.as_ref(), &y_s, lam_s, true);
+            assert_ridge_fit_close(&fit, &svd_ref, 1e-12, &format!("scale={scale:e}"));
+
+            // True scale equivariance against unscaled base_fit (non-vacuous at 1e-140).
+            assert!(
+                (fit.intercept / scale - base_fit.intercept).abs()
+                    <= 1e-11 * base_fit.intercept.abs().max(1.0),
+                "scale={scale:e}: intercept/scale mismatch"
+            );
+            assert!(
+                (fit.effective_df - base_fit.effective_df).abs() <= 1e-11,
+                "scale={scale:e}: effective_df mismatch"
+            );
+            for (j, (&got, &exp)) in fit
+                .coefficients
+                .iter()
+                .zip(base_fit.coefficients.iter())
+                .enumerate()
+            {
+                assert!(
+                    (got - exp).abs() <= 1e-11 * exp.abs().max(1.0),
+                    "scale={scale:e} coef[{j}]: {got} vs {exp}"
+                );
+            }
+        }
+
+        // Perfectly collinear columns: moderate lambda hits Cholesky and matches SVD;
+        // lambda = 0 and tiny lambda = 1e-35 fall back to continuous SVD (V13 safeguard).
+        let x_coll = Mat::from_fn(n, 4, |i, j| match j {
+            0 => x_base[(i, 0)],
+            1 => x_base[(i, 1)],
+            2 => x_base[(i, 0)] + x_base[(i, 1)],
+            3 => 2.0 * x_base[(i, 0)] - x_base[(i, 1)],
+            _ => 0.0,
+        });
+        let fit_coll_mod = try_fit_ridge_cholesky(x_coll.as_ref(), &y_base, 2.0, true)
+            .unwrap()
+            .expect("moderate lambda on collinear design should succeed via Cholesky");
+        let svd_coll_mod = forced_svd_fit(x_coll.as_ref(), &y_base, 2.0, true);
+        assert_ridge_fit_close(&fit_coll_mod, &svd_coll_mod, 1e-12, "collinear lam=2.0");
+
+        for &tiny_lam in &[0.0_f64, 1e-35_f64, 1e-300_f64] {
+            assert!(
+                try_fit_ridge_cholesky(x_coll.as_ref(), &y_base, tiny_lam, true)
+                    .unwrap()
+                    .is_none(),
+                "collinear lam={tiny_lam:e} must fall back to SVD"
+            );
+            let fit = RidgeModel::fit(x_coll.as_ref(), &y_base, tiny_lam, true).unwrap();
+            let svd_ref = forced_svd_fit(x_coll.as_ref(), &y_base, tiny_lam, true);
+            assert_ridge_fit_close(
+                &fit,
+                &svd_ref,
+                1e-12,
+                &format!("collinear lam={tiny_lam:e}"),
+            );
+            assert!((fit.effective_df - 3.0).abs() <= 1e-12);
+        }
+
+        // High-dimensional p > n must fall back to SVD and match exactly.
+        let (x_wide, y_wide) = make_synthetic_xy(15, 25, 5555, 0.0);
+        assert!(
+            try_fit_ridge_cholesky(x_wide.as_ref(), &y_wide, 1.5, true)
+                .unwrap()
+                .is_none()
+        );
+        let fit_wide = RidgeModel::fit(x_wide.as_ref(), &y_wide, 1.5, true).unwrap();
+        let svd_wide = forced_svd_fit(x_wide.as_ref(), &y_wide, 1.5, true);
+        assert_ridge_fit_close(&fit_wide, &svd_wide, 1e-12, "p > n wide");
+
+        // All-zero design must fall back to SVD cleanly.
+        let x_zero = Mat::<f64>::zeros(20, 4);
+        assert!(
+            try_fit_ridge_cholesky(x_zero.as_ref(), &y_base[..20], 1.0, true)
+                .unwrap()
+                .is_none()
+        );
+        let fit_zero = RidgeModel::fit(x_zero.as_ref(), &y_base[..20], 1.0, true).unwrap();
+        let svd_zero = forced_svd_fit(x_zero.as_ref(), &y_base[..20], 1.0, true);
+        assert_ridge_fit_close(&fit_zero, &svd_zero, 1e-12, "all-zero X");
+    }
+
+    #[test]
+    fn fast_cholesky_rejects_non_finite_and_invalid_inputs_canonically() {
+        let (n, p) = (32, 6);
+        let (x_col, y) = make_synthetic_xy(n, p, 8888, 0.0);
+
+        for &bad_val in &[f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            // Non-finite in X (F-order and C-order) reports column-major index with name "x".
+            let mut x_bad_col = x_col.clone();
+            x_bad_col[(7, 3)] = bad_val;
+            let expected_idx = 3 * n + 7;
+            let err_f = RidgeModel::fit(x_bad_col.as_ref(), &y, 1.0, true).unwrap_err();
+            assert!(
+                matches!(err_f, SoError::NonFiniteInput { ref name, index } if name == "x" && index == expected_idx),
+                "F-order bad_val={bad_val}: got {err_f:?}"
+            );
+
+            let x_bad_row_data = mat_to_row_major(x_bad_col.as_ref());
+            let x_bad_row = mat_ref_row_major(&x_bad_row_data, n, p).unwrap();
+            let err_c = RidgeModel::fit(x_bad_row, &y, 1.0, true).unwrap_err();
+            assert!(
+                matches!(err_c, SoError::NonFiniteInput { ref name, index } if name == "x" && index == expected_idx),
+                "C-order bad_val={bad_val}: got {err_c:?}"
+            );
+
+            // Non-finite in y reports index with name "y".
+            let mut y_bad = y.clone();
+            y_bad[11] = bad_val;
+            let err_y = RidgeModel::fit(x_col.as_ref(), &y_bad, 1.0, true).unwrap_err();
+            assert!(
+                matches!(err_y, SoError::NonFiniteInput { ref name, index } if name == "y" && index == 11),
+                "y bad_val={bad_val}: got {err_y:?}"
+            );
+
+            // Non-finite in both X and y must report X first (matching validate_xy precedence).
+            let err_both = RidgeModel::fit(x_bad_col.as_ref(), &y_bad, 1.0, true).unwrap_err();
+            assert!(
+                matches!(err_both, SoError::NonFiniteInput { ref name, index } if name == "x" && index == expected_idx),
+                "both bad_val={bad_val}: got {err_both:?}"
+            );
+        }
+
+        // Negative / non-finite lambda, dimension mismatch, and empty inputs.
+        assert!(matches!(
+            RidgeModel::fit(x_col.as_ref(), &y, -1.0, true),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            RidgeModel::fit(x_col.as_ref(), &y, f64::NAN, true),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+        assert!(matches!(
+            RidgeModel::fit(x_col.as_ref(), &y[..n - 1], 1.0, true),
+            Err(SoError::DimensionMismatch { .. })
+        ));
+        let empty = mat_ref_col_major(&[], 0, 0).unwrap();
+        assert!(matches!(
+            RidgeModel::fit(empty, &[], 1.0, true),
+            Err(SoError::InvalidInput(_))
+        ));
     }
 }

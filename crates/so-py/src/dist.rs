@@ -10,6 +10,7 @@ use numpy::{PyArray1, PyArray2, PyArray3, PyArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use rayon::prelude::*;
 use so_core::{SoResult, SoRng};
 use so_dist::{
     Bernoulli, Beta, BetaBinomial, BetaPrime, Bijector, Binomial, Categorical, Cauchy, ChiSquared,
@@ -108,12 +109,337 @@ fn req_mat_f64<'py>(
     )))
 }
 
+/// Element-count threshold above which continuous distribution evaluators switch to Rayon.
+const DIST_PAR_THRESHOLD: usize = 4_096;
+/// Minimum Rayon chunk size for distribution array kernels.
+const DIST_PAR_MIN_CHUNK: usize = 1_024;
+
+/// Zero-copy 1D `f64` input holder supporting either a Python scalar or a contiguous 1D array.
+enum F64Input<'py> {
+    Scalar([f64; 1]),
+    Array(Array1F64<'py>),
+}
+
+impl<'py> F64Input<'py> {
+    fn extract(obj: &Bound<'py, PyAny>) -> PyResult<Self> {
+        if let Ok(scalar) = obj.extract::<f64>() {
+            return Ok(Self::Scalar([scalar]));
+        }
+        Ok(Self::Array(Array1F64::extract(obj)?))
+    }
+
+    fn as_slice(&self) -> PyResult<&[f64]> {
+        match self {
+            Self::Scalar(s) => Ok(s.as_slice()),
+            Self::Array(a) => a.as_slice(),
+        }
+    }
+}
+
 fn extract_f64_1d_or_scalar(obj: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
     if let Ok(scalar) = obj.extract::<f64>() {
         return Ok(vec![scalar]);
     }
     let holder = Array1F64::extract(obj)?;
     Ok(holder.as_slice()?.to_vec())
+}
+
+#[inline]
+fn exp_log_pdf(lp: f64) -> f64 {
+    if lp.is_nan() {
+        f64::NAN
+    } else if lp == f64::NEG_INFINITY {
+        0.0
+    } else {
+        lp.exp()
+    }
+}
+
+#[inline]
+fn log_from_cdf_sf(primary: f64, complement: f64) -> f64 {
+    if primary.is_nan() {
+        f64::NAN
+    } else if primary <= 0.0 {
+        f64::NEG_INFINITY
+    } else if primary >= 1.0 {
+        0.0
+    } else if primary > 0.5 {
+        if complement <= 0.0 {
+            0.0
+        } else {
+            (-complement).ln_1p()
+        }
+    } else {
+        primary.ln()
+    }
+}
+
+struct ContinuousEvalOutput {
+    pdf: Vec<f64>,
+    log_pdf: Vec<f64>,
+    cdf: Vec<f64>,
+    sf: Vec<f64>,
+    log_cdf: Vec<f64>,
+    log_sf: Vec<f64>,
+    ppf: Vec<f64>,
+    isf: Vec<f64>,
+    mean: Option<f64>,
+    var: Option<f64>,
+    skew: Option<f64>,
+    kurt: Option<f64>,
+    entropy: f64,
+    support: (f64, f64),
+}
+
+fn pack_continuous_output<'py>(
+    py: Python<'py>,
+    res: ContinuousEvalOutput,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("pdf", vec_f64_to_pyarray1(py, res.pdf))?;
+    out.set_item("log_pdf", vec_f64_to_pyarray1(py, res.log_pdf))?;
+    out.set_item("cdf", vec_f64_to_pyarray1(py, res.cdf))?;
+    out.set_item("sf", vec_f64_to_pyarray1(py, res.sf))?;
+    out.set_item("log_cdf", vec_f64_to_pyarray1(py, res.log_cdf))?;
+    out.set_item("log_sf", vec_f64_to_pyarray1(py, res.log_sf))?;
+    out.set_item("ppf", vec_f64_to_pyarray1(py, res.ppf))?;
+    out.set_item("isf", vec_f64_to_pyarray1(py, res.isf))?;
+    out.set_item("mean", res.mean)?;
+    out.set_item("variance", res.var)?;
+    out.set_item("skewness", res.skew)?;
+    out.set_item("excess_kurtosis", res.kurt)?;
+    out.set_item("entropy", res.entropy)?;
+    out.set_item("support", res.support)?;
+    Ok(out)
+}
+
+fn eval_student_t_continuous(dist: &StudentT, xs: &[f64], ps: &[f64]) -> ContinuousEvalOutput {
+    let nx = xs.len();
+    let np = ps.len();
+    let n_threads = rayon::current_num_threads();
+
+    let (pdf, log_pdf, cdf, sf, log_cdf, log_sf) = if nx == 0 {
+        (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    } else {
+        let mut pdf = vec![0.0_f64; nx];
+        let mut log_pdf = vec![0.0_f64; nx];
+        let mut cdf = vec![0.0_f64; nx];
+        let mut sf = vec![0.0_f64; nx];
+        let mut log_cdf = vec![0.0_f64; nx];
+        let mut log_sf = vec![0.0_f64; nx];
+
+        if nx >= DIST_PAR_THRESHOLD && n_threads > 1 {
+            let chunk_len = nx
+                .div_ceil(n_threads)
+                .next_multiple_of(64)
+                .max(DIST_PAR_MIN_CHUNK);
+            xs.par_chunks(chunk_len)
+                .zip(
+                    pdf.par_chunks_mut(chunk_len)
+                        .zip(log_pdf.par_chunks_mut(chunk_len)),
+                )
+                .zip(
+                    cdf.par_chunks_mut(chunk_len)
+                        .zip(sf.par_chunks_mut(chunk_len))
+                        .zip(
+                            log_cdf
+                                .par_chunks_mut(chunk_len)
+                                .zip(log_sf.par_chunks_mut(chunk_len)),
+                        ),
+                )
+                .for_each(|((x_c, (pdf_c, lp_c)), ((cdf_c, sf_c), (lc_c, ls_c)))| {
+                    for (i, &v) in x_c.iter().enumerate() {
+                        let lp = dist.log_pdf(v);
+                        lp_c[i] = lp;
+                        pdf_c[i] = exp_log_pdf(lp);
+                        let (c, s) = dist.cdf_sf_pair(v);
+                        cdf_c[i] = c;
+                        sf_c[i] = s;
+                        lc_c[i] = log_from_cdf_sf(c, s);
+                        ls_c[i] = log_from_cdf_sf(s, c);
+                    }
+                });
+        } else {
+            for (i, &v) in xs.iter().enumerate() {
+                let lp = dist.log_pdf(v);
+                log_pdf[i] = lp;
+                pdf[i] = exp_log_pdf(lp);
+                let (c, s) = dist.cdf_sf_pair(v);
+                cdf[i] = c;
+                sf[i] = s;
+                log_cdf[i] = log_from_cdf_sf(c, s);
+                log_sf[i] = log_from_cdf_sf(s, c);
+            }
+        }
+        (pdf, log_pdf, cdf, sf, log_cdf, log_sf)
+    };
+
+    let (ppf, isf) = if np == 0 {
+        (Vec::new(), Vec::new())
+    } else {
+        let mut ppf = vec![0.0_f64; np];
+        let mut isf = vec![0.0_f64; np];
+        if np >= DIST_PAR_THRESHOLD && n_threads > 1 {
+            let chunk_len = np
+                .div_ceil(n_threads)
+                .next_multiple_of(64)
+                .max(DIST_PAR_MIN_CHUNK);
+            ppf.par_chunks_mut(chunk_len)
+                .zip(isf.par_chunks_mut(chunk_len))
+                .zip(ps.par_chunks(chunk_len))
+                .for_each(|((ppf_c, isf_c), p_c)| {
+                    dist.ppf_isf_slice(p_c, ppf_c, isf_c);
+                });
+        } else {
+            dist.ppf_isf_slice(ps, &mut ppf, &mut isf);
+        }
+        (ppf, isf)
+    };
+
+    ContinuousEvalOutput {
+        pdf,
+        log_pdf,
+        cdf,
+        sf,
+        log_cdf,
+        log_sf,
+        ppf,
+        isf,
+        mean: dist.mean(),
+        var: dist.variance(),
+        skew: dist.skewness(),
+        kurt: dist.excess_kurtosis(),
+        entropy: dist.entropy(),
+        support: dist.support(),
+    }
+}
+
+fn eval_continuous_impl<D: ContinuousDist + Sync + ?Sized>(
+    dist: &D,
+    xs: &[f64],
+    ps: &[f64],
+) -> ContinuousEvalOutput {
+    let nx = xs.len();
+    let np = ps.len();
+    let n_threads = rayon::current_num_threads();
+
+    let (pdf, log_pdf, cdf, sf, log_cdf, log_sf) = if nx == 0 {
+        (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    } else if nx >= DIST_PAR_THRESHOLD && n_threads > 1 {
+        let mut pdf = vec![0.0_f64; nx];
+        let mut log_pdf = vec![0.0_f64; nx];
+        let mut cdf = vec![0.0_f64; nx];
+        let mut sf = vec![0.0_f64; nx];
+        let mut log_cdf = vec![0.0_f64; nx];
+        let mut log_sf = vec![0.0_f64; nx];
+        let chunk_len = nx
+            .div_ceil(n_threads)
+            .next_multiple_of(64)
+            .max(DIST_PAR_MIN_CHUNK);
+        xs.par_chunks(chunk_len)
+            .zip(
+                pdf.par_chunks_mut(chunk_len)
+                    .zip(log_pdf.par_chunks_mut(chunk_len)),
+            )
+            .zip(
+                cdf.par_chunks_mut(chunk_len)
+                    .zip(sf.par_chunks_mut(chunk_len))
+                    .zip(
+                        log_cdf
+                            .par_chunks_mut(chunk_len)
+                            .zip(log_sf.par_chunks_mut(chunk_len)),
+                    ),
+            )
+            .for_each(|((x_c, (pdf_c, lp_c)), ((cdf_c, sf_c), (lc_c, ls_c)))| {
+                for (i, &v) in x_c.iter().enumerate() {
+                    let lp = dist.log_pdf(v);
+                    lp_c[i] = lp;
+                    pdf_c[i] = exp_log_pdf(lp);
+                    cdf_c[i] = dist.cdf(v);
+                    sf_c[i] = dist.sf(v);
+                    lc_c[i] = dist.log_cdf(v);
+                    ls_c[i] = dist.log_sf(v);
+                }
+            });
+        (pdf, log_pdf, cdf, sf, log_cdf, log_sf)
+    } else {
+        let mut pdf = Vec::with_capacity(nx);
+        let mut log_pdf = Vec::with_capacity(nx);
+        let mut cdf = Vec::with_capacity(nx);
+        let mut sf = Vec::with_capacity(nx);
+        let mut log_cdf = Vec::with_capacity(nx);
+        let mut log_sf = Vec::with_capacity(nx);
+        for &v in xs {
+            let lp = dist.log_pdf(v);
+            log_pdf.push(lp);
+            pdf.push(exp_log_pdf(lp));
+            cdf.push(dist.cdf(v));
+            sf.push(dist.sf(v));
+            log_cdf.push(dist.log_cdf(v));
+            log_sf.push(dist.log_sf(v));
+        }
+        (pdf, log_pdf, cdf, sf, log_cdf, log_sf)
+    };
+
+    let (ppf, isf) = if np == 0 {
+        (Vec::new(), Vec::new())
+    } else if np >= DIST_PAR_THRESHOLD && n_threads > 1 {
+        let mut ppf = vec![0.0_f64; np];
+        let mut isf = vec![0.0_f64; np];
+        let chunk_len = np
+            .div_ceil(n_threads)
+            .next_multiple_of(64)
+            .max(DIST_PAR_MIN_CHUNK);
+        ppf.par_chunks_mut(chunk_len)
+            .zip(isf.par_chunks_mut(chunk_len))
+            .zip(ps.par_chunks(chunk_len))
+            .for_each(|((ppf_c, isf_c), p_c)| {
+                for (i, &p) in p_c.iter().enumerate() {
+                    ppf_c[i] = dist.ppf(p);
+                    isf_c[i] = dist.isf(p);
+                }
+            });
+        (ppf, isf)
+    } else {
+        let mut ppf = Vec::with_capacity(np);
+        let mut isf = Vec::with_capacity(np);
+        for &p in ps {
+            ppf.push(dist.ppf(p));
+            isf.push(dist.isf(p));
+        }
+        (ppf, isf)
+    };
+
+    ContinuousEvalOutput {
+        pdf,
+        log_pdf,
+        cdf,
+        sf,
+        log_cdf,
+        log_sf,
+        ppf,
+        isf,
+        mean: dist.mean(),
+        var: dist.variance(),
+        skew: dist.skewness(),
+        kurt: dist.excess_kurtosis(),
+        entropy: dist.entropy(),
+        support: dist.support(),
+    }
 }
 
 fn build_continuous(
@@ -520,57 +846,56 @@ fn eval_continuous<'py>(
     x: &Bound<'py, PyAny>,
     probs: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let dist = build_continuous(name, params)?;
-    let xs = extract_f64_1d_or_scalar(x)?;
-    let ps = match probs {
-        Some(p) => extract_f64_1d_or_scalar(p)?,
-        None => Vec::new(),
+    let x_holder = F64Input::extract(x)?;
+    let xs = x_holder.as_slice()?;
+    let p_holder = match probs {
+        Some(p) => Some(F64Input::extract(p)?),
+        None => None,
+    };
+    let ps = match &p_holder {
+        Some(h) => h.as_slice()?,
+        None => &[],
     };
 
-    let (pdf, log_pdf, cdf, sf, log_cdf, log_sf, ppf, isf, mean, var, skew, kurt, entropy, support) =
-        py.detach(|| {
-            let pdf: Vec<f64> = xs.iter().map(|&v| dist.pdf(v)).collect();
-            let log_pdf: Vec<f64> = xs.iter().map(|&v| dist.log_pdf(v)).collect();
-            let cdf: Vec<f64> = xs.iter().map(|&v| dist.cdf(v)).collect();
-            let sf: Vec<f64> = xs.iter().map(|&v| dist.sf(v)).collect();
-            let log_cdf: Vec<f64> = xs.iter().map(|&v| dist.log_cdf(v)).collect();
-            let log_sf: Vec<f64> = xs.iter().map(|&v| dist.log_sf(v)).collect();
-            let ppf: Vec<f64> = ps.iter().map(|&p| dist.ppf(p)).collect();
-            let isf: Vec<f64> = ps.iter().map(|&q| dist.isf(q)).collect();
-            (
-                pdf,
-                log_pdf,
-                cdf,
-                sf,
-                log_cdf,
-                log_sf,
-                ppf,
-                isf,
-                dist.mean(),
-                dist.variance(),
-                dist.skewness(),
-                dist.excess_kurtosis(),
-                dist.entropy(),
-                dist.support(),
+    let res = match name {
+        "student_t" => {
+            let dist =
+                StudentT::new(req_f64(params, &["df", "nu"], name)?).map_err(so_err_to_py)?;
+            py.detach(|| eval_student_t_continuous(&dist, xs, ps))
+        }
+        "normal" => {
+            let dist = Normal::new(
+                opt_f64(params, &["mu", "loc"], 0.0)?,
+                opt_f64(params, &["sigma", "scale"], 1.0)?,
             )
-        });
+            .map_err(so_err_to_py)?;
+            py.detach(|| eval_continuous_impl(&dist, xs, ps))
+        }
+        "gamma" => {
+            let shape = req_f64(params, &["shape", "a", "alpha"], name)?;
+            let dist = if has_key(params, "scale")? && !has_key(params, "rate")? {
+                Gamma::from_shape_scale(shape, req_f64(params, &["scale"], name)?)
+                    .map_err(so_err_to_py)?
+            } else {
+                Gamma::new(shape, opt_f64(params, &["rate", "beta"], 1.0)?).map_err(so_err_to_py)?
+            };
+            py.detach(|| eval_continuous_impl(&dist, xs, ps))
+        }
+        "beta" => {
+            let dist = Beta::new(
+                req_f64(params, &["alpha", "a"], name)?,
+                req_f64(params, &["beta", "b"], name)?,
+            )
+            .map_err(so_err_to_py)?;
+            py.detach(|| eval_continuous_impl(&dist, xs, ps))
+        }
+        _ => {
+            let dist = build_continuous(name, params)?;
+            py.detach(|| eval_continuous_impl(&*dist, xs, ps))
+        }
+    };
 
-    let out = PyDict::new(py);
-    out.set_item("pdf", vec_f64_to_pyarray1(py, pdf))?;
-    out.set_item("log_pdf", vec_f64_to_pyarray1(py, log_pdf))?;
-    out.set_item("cdf", vec_f64_to_pyarray1(py, cdf))?;
-    out.set_item("sf", vec_f64_to_pyarray1(py, sf))?;
-    out.set_item("log_cdf", vec_f64_to_pyarray1(py, log_cdf))?;
-    out.set_item("log_sf", vec_f64_to_pyarray1(py, log_sf))?;
-    out.set_item("ppf", vec_f64_to_pyarray1(py, ppf))?;
-    out.set_item("isf", vec_f64_to_pyarray1(py, isf))?;
-    out.set_item("mean", mean)?;
-    out.set_item("variance", var)?;
-    out.set_item("skewness", skew)?;
-    out.set_item("excess_kurtosis", kurt)?;
-    out.set_item("entropy", entropy)?;
-    out.set_item("support", support)?;
-    Ok(out)
+    pack_continuous_output(py, res)
 }
 
 /// Evaluate a discrete distribution family across integer points `k` and optional

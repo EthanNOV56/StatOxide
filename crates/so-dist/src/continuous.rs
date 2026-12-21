@@ -555,29 +555,838 @@ fn log_normal_interval_mass(a: f64, b: f64) -> f64 {
     }
 }
 
+/// Exact $\sqrt{3}$.
+const SQRT_3: f64 = 1.7320508075688772;
+
+/// Exact polynomial coefficients $d_k = \frac{(2k)!!}{(2k+1)!!}$ for odd integer
+/// Student-$t$ CDFs $\nu = 2m + 1 \in \{3, 5, \dots, 19\}$.
+const ODD_T_POLY: [f64; 9] = [
+    1.0,
+    2.0 / 3.0,
+    8.0 / 15.0,
+    16.0 / 35.0,
+    128.0 / 315.0,
+    256.0 / 693.0,
+    1024.0 / 3003.0,
+    2048.0 / 6435.0,
+    32768.0 / 109395.0,
+];
+
+/// Exact dyadic polynomial coefficients $c_k = \frac{(2k-1)!!}{(2k)!!}$ for even integer
+/// Student-$t$ CDFs $\nu = 2m \in \{4, 6, \dots, 20\}$.
+const EVEN_T_POLY: [f64; 10] = [
+    1.0,
+    0.5,
+    3.0 / 8.0,
+    5.0 / 16.0,
+    35.0 / 128.0,
+    63.0 / 256.0,
+    231.0 / 1024.0,
+    429.0 / 2048.0,
+    6435.0 / 32768.0,
+    12155.0 / 65536.0,
+];
+
+/// Maclaurin coefficients of $\frac{\ln(a\,B(a, 1/2))}{a} = 2\ln 2 + \sum_{k=2}^{12} \frac{(-1)^k \zeta(k)}{k}(2 - 2^k) a^{k-1}$
+/// via Legendre duplication, eliminating cancellation in `lbeta(a, 0.5) + a.ln()` for $a \le 0.02$.
+const LN_A_BETA_HALF_OVER_A_COEFFS: [f64; 12] = [
+    1.3862943611198906,
+    -1.6449340668482264,
+    2.4041138063191885,
+    -3.7881313179889826,
+    6.22156653086022,
+    -10.512544973839306,
+    18.15028699287461,
+    -31.87945605928472,
+    56.78047559347799,
+    -102.30164557806297,
+    186.0919190803662,
+    -341.2506231957701,
+];
+
+/// Evaluate a polynomial $\sum_{k=0}^{n-1} c_k x^k$ via pure `*`/`+` Horner's rule.
+#[inline(always)]
+fn eval_poly_horner(coeffs: &[f64], x: f64) -> f64 {
+    let mut acc = 0.0;
+    for &c in coeffs.iter().rev() {
+        acc = acc * x + c;
+    }
+    acc
+}
+
+/// 5-term Cornish-Fisher asymptotic expansion of $Q_\nu(1 - u)$ from $z = -\Phi^{-1}(u) > 0$.
+///
+/// Accurate to $< 10^{-15}$ relative error whenever $(z^2 + 1) \le 0.008\,\nu$, and
+/// overflow/underflow-safe up to $\nu = 10^{308}$.
+#[inline]
+fn student_t_cf_asymptotic(df: f64, z: f64) -> f64 {
+    let z2 = z * z;
+    let g1 = z * (z2 + 1.0) * 0.25;
+    let g2 = z * ((5.0 * z2 + 16.0) * z2 + 3.0) * (1.0 / 96.0);
+    let g3 = z * (((3.0 * z2 + 19.0) * z2 + 17.0) * z2 - 15.0) * (1.0 / 384.0);
+    let g4 =
+        z * ((((79.0 * z2 + 776.0) * z2 + 1482.0) * z2 - 1920.0) * z2 - 945.0) * (1.0 / 92160.0);
+    let g5 = z
+        * (((((27.0 * z2 + 339.0) * z2 + 930.0) * z2 - 1782.0) * z2 - 765.0) * z2 + 17955.0)
+        * (1.0 / 368640.0);
+    let inv = 1.0 / df;
+    z + inv * (g1 + inv * (g2 + inv * (g3 + inv * (g4 + inv * g5))))
+}
+
+/// Even-contracted Jacobi continued-fraction factor $Z_0$ for $I_x(a, \tfrac{1}{2})$
+/// satisfying $I_x(a, \tfrac{1}{2}) = \frac{2 t}{\nu} f_\nu(t) / Z_0$, where
+/// $a = \nu / 2$, $x = \nu / (\nu + t^2)$, $y = 1 - x$, and $(a + 1) y \ge \tfrac{3}{2} x$.
+///
+/// Uses the exact identity $1 - (\tfrac{1}{2} x - a y) = 1 + \tfrac{1}{2} x (t^2 - 1)$
+/// for cancellation-free initialization without FMA or `lbeta` calls.
+fn betainc_half_cf_factor(a: f64, x: f64, y: f64, t: f64) -> f64 {
+    const B: f64 = 0.5;
+    const TINY: f64 = 1e-300;
+    let scale_by_a = y <= 0.5 && a > 1.0;
+    let one_minus_diff = 1.0 + 0.5 * x * ((t - 1.0) * (t + 1.0));
+    let beta0 = if scale_by_a {
+        (a / (a + 1.0)) * one_minus_diff
+    } else if y <= 0.5 {
+        one_minus_diff / (a + 1.0)
+    } else {
+        1.0 - ((a + B) * x) / (a + 1.0)
+    };
+
+    let mut f = if beta0.abs() < TINY {
+        if beta0 < 0.0 { -TINY } else { TINY }
+    } else {
+        beta0
+    };
+    let mut c = f;
+    let mut d = 0.0_f64;
+
+    for m in 1..500u32 {
+        let mf = f64::from(m);
+        let m2 = 2.0 * mf;
+        let lead = if m == 1 {
+            1.0
+        } else {
+            (a + (mf - 1.0)) / (a + (m2 - 2.0))
+        };
+        let d_m1 = a + (m2 - 1.0);
+        let d_0 = a + m2;
+        let d_p1 = a + (m2 + 1.0);
+
+        let (alpha, beta) = if scale_by_a {
+            let ab_term = (a + (mf - 1.0) + B) / d_m1;
+            let al = lead * ab_term * (a / d_m1) * (a / d_0) * mf * (B - mf) * (x * x);
+            let be = a * y
+                + x * (2.0 * mf * ((a + mf) / d_p1) * (a / d_m1)
+                    + 0.5 * ((a - 1.0) / d_m1) * (a / d_p1));
+            (al, be)
+        } else if y <= 0.5 {
+            let ab_term = (a + (mf - 1.0) + B) / d_m1;
+            let al = lead * ab_term * (mf / d_m1) * ((B - mf) / d_0) * (x * x);
+            let be =
+                y + x * (2.0 * mf * ((a + mf) / d_p1) / d_m1 + 0.5 * ((a - 1.0) / d_m1) / d_p1);
+            (al, be)
+        } else {
+            let ab_x = ((a + (mf - 1.0)) * x + B * x) / d_m1;
+            let al = lead * (mf / d_m1) * ab_x * (((B - mf) * x) / d_0);
+            let ab_next_x = ((a + mf) * x + B * x) / d_p1;
+            let be = 1.0 + (mf / d_m1) * (((B - mf) * x) / d_0) - ((a + mf) / d_0) * ab_next_x;
+            (al, be)
+        };
+
+        d = beta + alpha * d;
+        if d.abs() < TINY {
+            d = TINY;
+        }
+        c = beta + alpha / c;
+        if c.abs() < TINY {
+            c = TINY;
+        }
+        d = 1.0 / d;
+        let delta = c * d;
+        f *= delta;
+        if (delta - 1.0).abs() <= 1e-15 {
+            break;
+        }
+    }
+
+    if scale_by_a { f / a } else { f }
+}
+
+/// Boundary and out-of-domain values for standard Student-$t$ PPF (`p <= 0`, `p >= 1`, or `NaN`).
+#[cold]
+fn student_t_ppf_special(p: f64) -> f64 {
+    if p == 0.0 {
+        f64::NEG_INFINITY
+    } else if p == 1.0 {
+        f64::INFINITY
+    } else {
+        f64::NAN
+    }
+}
+
+/// Precomputed degrees-of-freedom kernel for fast, tail-accurate Student-$t$
+/// quantile (`ppf`/`isf`), CDF/SF, and log-density evaluation.
+#[derive(Debug, Clone, Copy)]
+struct StudentTKernel {
+    df: f64,
+    a: f64,
+    sqrt_df: f64,
+    inv_df: f64,
+    inv_sqrt_df: f64,
+    ln_a_beta_over_a: f64,
+    ln_pdf_const: f64,
+    pdf_const: f64,
+    // 5-term Lagrange tail reversion coefficients for I_z(a, 1/2) = 2u
+    d1: f64,
+    d2: f64,
+    d3: f64,
+    d4: f64,
+    // Hill (1970, AS 396) normal-asymptotic initializer constants (for df >= 2.25)
+    ha: f64,
+    hb: f64,
+    hc: f64,
+    hd: f64,
+    u_hill_thresh: f64,
+    // Exact integer df in 3..=20 (uses elementary finite sum), or 0 otherwise
+    small_int_df: u8,
+    // True when df >= 2e5 (5-term Cornish-Fisher is exact across all f64 probs)
+    pure_cf: bool,
+}
+
+impl StudentTKernel {
+    fn new(df: f64) -> Self {
+        let a = 0.5 * df;
+        let sqrt_df = df.sqrt();
+        let inv_df = 1.0 / df;
+        let inv_sqrt_df = 1.0 / sqrt_df;
+
+        if df >= 2e5 {
+            let inv2 = inv_df * inv_df;
+            let ln_pdf_const = -HALF_LN_2PI - inv_df * (0.25 - inv2 * (1.0 / 24.0 - 0.05 * inv2));
+            return Self {
+                df,
+                a,
+                sqrt_df,
+                inv_df,
+                inv_sqrt_df,
+                ln_a_beta_over_a: 0.0,
+                ln_pdf_const,
+                pdf_const: ln_pdf_const.exp(),
+                d1: 0.0,
+                d2: 0.0,
+                d3: 0.0,
+                d4: 0.0,
+                ha: 0.0,
+                hb: 0.0,
+                hc: 0.0,
+                hd: 0.0,
+                u_hill_thresh: 0.0,
+                small_int_df: 0,
+                pure_cf: true,
+            };
+        }
+
+        let ln_beta = lbeta(a, 0.5);
+        let ln_a_beta_over_a = if a <= 0.02 {
+            eval_poly_horner(&LN_A_BETA_HALF_OVER_A_COEFFS, a)
+        } else {
+            (ln_beta + a.ln()) / a
+        };
+        let ln_pdf_const = if df >= 1000.0 {
+            let inv2 = inv_df * inv_df;
+            -HALF_LN_2PI - inv_df * (0.25 - inv2 * (1.0 / 24.0 - 0.05 * inv2))
+        } else {
+            -0.5 * df.ln() - ln_beta
+        };
+        let pdf_const = if ln_pdf_const > -700.0 {
+            ln_pdf_const.exp()
+        } else {
+            0.0
+        };
+
+        // Precompute Lagrange tail reversion coefficients d1..d4 without dividing by small a.
+        let r1 = 0.5 / (a + 1.0);
+        let r2 = 0.375 / (a + 2.0);
+        let r3 = 0.3125 / (a + 3.0);
+        let r4 = (35.0 / 128.0) / (a + 4.0);
+        let ar1 = a * r1;
+        let q1 = r1;
+        let q2 = r2 - 0.5 * ar1 * r1;
+        let q3 = r3 - ar1 * r2 + (1.0 / 3.0) * ar1 * ar1 * r1;
+        let q4 = r4 - ar1 * r3 - 0.5 * a * r2 * r2 + ar1 * ar1 * r2 - 0.25 * ar1 * ar1 * ar1 * r1;
+        let b1 = q1;
+        let b2 = q2 + 0.5 * q1 * q1;
+        let b3 = q3 + q1 * q2 + (1.0 / 6.0) * q1 * q1 * q1;
+        let b4 =
+            q4 + q1 * q3 + 0.5 * q2 * q2 + 0.5 * q1 * q1 * q2 + (1.0 / 24.0) * q1 * q1 * q1 * q1;
+        let b1_2 = b1 * b1;
+        let b1_3 = b1_2 * b1;
+        let b1_4 = b1_2 * b1_2;
+        let d1 = -b1;
+        let d2 = 2.0 * b1_2 - b2;
+        let d3 = -5.0 * b1_3 + 5.0 * b1 * b2 - b3;
+        let d4 = 14.0 * b1_4 - 21.0 * b1_2 * b2 + 6.0 * b1 * b3 + 3.0 * b2 * b2 - b4;
+
+        let (ha, hb, hc, hd, u_hill_thresh) = if df >= 2.25 {
+            let ha = 1.0 / (df - 0.5);
+            let hb = 48.0 / (ha * ha);
+            let hc = ((20_700.0 * ha / hb - 98.0) * ha - 16.0) * ha + 96.36;
+            let hd = ((94.5 / (hb + hc) - 3.0) / hb + 1.0) * (ha * 0.5 * PI).sqrt() * df;
+            let y_th = 0.05 + ha;
+            let ln_2u_th = a * y_th.ln() - hd.ln();
+            let u_th = if ln_2u_th > -700.0 {
+                0.5 * ln_2u_th.exp()
+            } else {
+                0.0
+            };
+            (ha, hb, hc, hd, u_th)
+        } else {
+            (0.0, 0.0, 0.0, 0.0, 0.0)
+        };
+
+        let df_round = df.round();
+        let small_int_df = if df == df_round && (3.0..=20.0).contains(&df_round) {
+            df_round as u8
+        } else {
+            0
+        };
+
+        Self {
+            df,
+            a,
+            sqrt_df,
+            inv_df,
+            inv_sqrt_df,
+            ln_a_beta_over_a,
+            ln_pdf_const,
+            pdf_const,
+            d1,
+            d2,
+            d3,
+            d4,
+            ha,
+            hb,
+            hc,
+            hd,
+            u_hill_thresh,
+            small_int_df,
+            pure_cf: false,
+        }
+    }
+
+    #[inline]
+    fn s0_z_w_lnz(&self, t: f64) -> (f64, f64, f64, f64, f64) {
+        let s0 = t * self.inv_sqrt_df;
+        if s0 > 1e150 {
+            return (s0, f64::INFINITY, 0.0, 1.0, -2.0 * s0.ln());
+        }
+        let s0_sq = s0 * s0;
+        if s0_sq <= 1.0 {
+            let z = 1.0 / (1.0 + s0_sq);
+            let w = s0_sq * z;
+            (s0, s0_sq, z, w, -s0_sq.ln_1p())
+        } else {
+            let inv_s0_sq = 1.0 / s0_sq;
+            let z = inv_s0_sq / (1.0 + inv_s0_sq);
+            let w = 1.0 / (1.0 + inv_s0_sq);
+            let ln_z = if z > 0.0 { z.ln() } else { -2.0 * s0.ln() };
+            (s0, s0_sq, z, w, ln_z)
+        }
+    }
+
+    #[inline]
+    fn ln_pdf_from_lnz(&self, ln_z: f64) -> f64 {
+        self.ln_pdf_const + 0.5 * (self.df + 1.0) * ln_z
+    }
+
+    #[inline]
+    fn pdf_from_z_lnz(&self, z: f64, ln_z: f64) -> f64 {
+        if self.small_int_df > 0 {
+            if self.small_int_df & 1 == 1 {
+                let exp = i32::from((self.small_int_df + 1) >> 1);
+                return self.pdf_const * z.powi(exp);
+            }
+            let m = i32::from(self.small_int_df >> 1);
+            return self.pdf_const * z.powi(m) * z.sqrt();
+        }
+        self.ln_pdf_from_lnz(ln_z).exp()
+    }
+
+    /// Evaluates $R(z)$ satisfying $I_z(a, \tfrac{1}{2}) = \frac{2 t}{\nu} f_\nu(t)\, R(z)$.
+    #[inline]
+    fn tail_ratio_r(&self, t: f64, z: f64, w: f64) -> f64 {
+        if z <= 0.30 {
+            let mut term = 1.0;
+            let mut total = 1.0;
+            let mut num = self.a + 0.5;
+            let mut den = self.a + 1.0;
+            for _ in 0..100u32 {
+                term *= (num / den) * z;
+                total += term;
+                if term <= 1e-16 * total {
+                    break;
+                }
+                num += 1.0;
+                den += 1.0;
+            }
+            return total;
+        }
+        1.0 / betainc_half_cf_factor(self.a, z, w, t)
+    }
+
+    #[inline]
+    fn eval_central_iw(&self, t: f64, s0: f64, z: f64, w: f64, pdf: f64) -> f64 {
+        if self.small_int_df > 0 {
+            if self.small_int_df & 1 == 1 {
+                let m = usize::from((self.small_int_df - 1) >> 1);
+                let p = eval_poly_horner(&ODD_T_POLY[..m], z);
+                return FRAC_2_PI * (s0.atan() + s0 * z * p);
+            }
+            let m = usize::from(self.small_int_df >> 1);
+            let p = eval_poly_horner(&EVEN_T_POLY[..m], z);
+            return (s0 * z.sqrt()) * p;
+        }
+        if z <= 0.30 {
+            return 1.0 - (2.0 * t * self.inv_df) * pdf * self.tail_ratio_r(t, z, w);
+        }
+        let pre = (2.0 * t) * pdf;
+        let mut term = 1.0;
+        let mut total = 1.0;
+        let mut num = self.a + 0.5;
+        let mut den = 1.5;
+        for _ in 0..200u32 {
+            term *= (num / den) * w;
+            total += term;
+            if term <= 1e-16 * total {
+                break;
+            }
+            num += 1.0;
+            den += 1.0;
+        }
+        pre * total
+    }
+
+    #[inline]
+    fn eval_tail_and_pdf(&self, t: f64) -> (f64, f64) {
+        let (s0, s0_sq, z, w, ln_z) = self.s0_z_w_lnz(t);
+        let pdf = self.pdf_from_z_lnz(z, ln_z);
+
+        if z <= 0.30 {
+            return (
+                (2.0 * t * self.inv_df) * pdf * self.tail_ratio_r(t, z, w),
+                pdf,
+            );
+        }
+
+        if self.small_int_df > 0 && (self.small_int_df <= 9 || z >= 0.60) {
+            let iz = if self.small_int_df & 1 == 1 {
+                let m = usize::from((self.small_int_df - 1) >> 1);
+                let p = eval_poly_horner(&ODD_T_POLY[..m], z);
+                FRAC_2_PI * ((1.0 / s0).atan() - s0 * z * p)
+            } else {
+                let m = usize::from(self.small_int_df >> 1);
+                let p = eval_poly_horner(&EVEN_T_POLY[..m], z);
+                1.0 - (s0 * z.sqrt()) * p
+            };
+            if iz > 0.05 {
+                return (iz, pdf);
+            }
+        }
+
+        if (self.df + 2.0) * s0_sq >= 3.0 {
+            (
+                (2.0 * t * self.inv_df) * pdf * self.tail_ratio_r(t, z, w),
+                pdf,
+            )
+        } else {
+            let iw = self.eval_central_iw(t, s0, z, w, pdf);
+            (1.0 - iw, pdf)
+        }
+    }
+
+    #[inline]
+    fn eval_central_and_pdf(&self, t: f64) -> (f64, f64) {
+        let (s0, _s0_sq, z, w, ln_z) = self.s0_z_w_lnz(t);
+        let pdf = self.pdf_from_z_lnz(z, ln_z);
+        (self.eval_central_iw(t, s0, z, w, pdf), pdf)
+    }
+
+    /// Log-space safeguarded Newton refinement for subnormal tails ($u < 10^{-290}$)
+    /// where linear density $f_\nu(t)$ would underflow.
+    #[cold]
+    fn refine_log_tail(&self, mut t: f64, u: f64) -> f64 {
+        let ln_2u = u.ln() + LN_2;
+        let mut lo = 0.0_f64;
+        let mut hi = f64::INFINITY;
+        for _ in 0..20u32 {
+            let (_s0, _s0_sq, z, w, ln_z) = self.s0_z_w_lnz(t);
+            let ln_pdf = self.ln_pdf_from_lnz(ln_z);
+            let r_val = self.tail_ratio_r(t, z, w);
+            let ln_iz = (2.0 * t * self.inv_df).ln() + ln_pdf + r_val.ln();
+            let err_ln = ln_2u - ln_iz;
+            if err_ln < 0.0 {
+                lo = lo.max(t);
+            } else if err_ln > 0.0 {
+                hi = hi.min(t);
+            } else {
+                return t;
+            }
+            let delta = -(err_ln * t * r_val) * self.inv_df;
+            let mut t_next = t + delta;
+            if delta.abs() <= 1e-15 * t.max(1e-300) {
+                return t_next.max(0.0);
+            }
+            if t_next <= lo || t_next >= hi || !t_next.is_finite() {
+                t_next = if hi.is_finite() {
+                    0.5 * (lo + hi)
+                } else if delta > 0.0 {
+                    t * 2.0
+                } else {
+                    0.5 * (lo + t)
+                };
+            }
+            t = t_next;
+        }
+        t
+    }
+
+    /// Positive standard Student-$t$ quantile $t \ge 0$ solving $P(T_\nu > t) = u$
+    /// for $u \in (0, 0.5]$, with cancellation-free central mass $c = 1 - 2u$.
+    #[inline]
+    fn ppf_pos(&self, u: f64, c: f64) -> f64 {
+        let df = self.df;
+        if self.pure_cf {
+            return student_t_cf_asymptotic(df, -norm_ppf(u));
+        }
+        if df == 1.0 {
+            return if u < 0.25 {
+                1.0 / (PI * u).tan()
+            } else {
+                (0.5 * PI * c).tan()
+            };
+        }
+        if df == 2.0 {
+            return c / (2.0 * u * (1.0 - u)).sqrt();
+        }
+        if df == 4.0 {
+            return if u < 0.25 {
+                let psi = (2.0 / 3.0) * u.sqrt().asin();
+                let h = (0.5 * psi).sin();
+                let om_s = 2.0 * h * h + SQRT_3 * psi.sin();
+                let s = 1.0 - om_s;
+                2.0 * s / (om_s * (1.0 + s)).sqrt()
+            } else {
+                let phi = (1.0 / 3.0) * c.asin();
+                let s = 2.0 * phi.sin();
+                2.0 * s / (1.0 - s * s).sqrt()
+            };
+        }
+
+        // Initializer (and 0-iteration fast paths for large df & extreme tails)
+        let mut t = if df >= 2.25 {
+            if u > self.u_hill_thresh {
+                let z_norm = -norm_ppf(u);
+                let y2 = z_norm * z_norm;
+                if df >= 1000.0 && y2 + 1.0 <= 0.008 * df {
+                    return student_t_cf_asymptotic(df, z_norm);
+                }
+                let mut hc = self.hc;
+                if df < 5.0 {
+                    hc += 0.3 * (df - 4.5) * (z_norm + 0.6);
+                }
+                hc += (((0.05 * self.hd * z_norm - 5.0) * z_norm - 7.0) * z_norm - 2.0) * z_norm
+                    + self.hb;
+                let y_lin = (((((0.4 * y2 + 6.3) * y2 + 36.0) * y2 + 94.5) / hc - y2 - 3.0)
+                    / self.hb
+                    + 1.0)
+                    * z_norm;
+                let y_exp = self.ha * y_lin * y_lin;
+                let y = if y_exp <= 0.05 {
+                    y_exp * (1.0 + y_exp * (0.5 + y_exp * (1.0 / 6.0 + (1.0 / 24.0) * y_exp)))
+                } else if y_exp < 700.0 {
+                    y_exp.exp() - 1.0
+                } else {
+                    y_exp.exp_m1()
+                };
+                (df * y.max(0.0)).sqrt()
+            } else {
+                let ln_2u = if u > 0.25 {
+                    (-c).ln_1p()
+                } else {
+                    u.ln() + LN_2
+                };
+                let ln_w0 = ln_2u / self.a + self.ln_a_beta_over_a;
+                if ln_w0 < -6.9 {
+                    if ln_w0 < -700.0 {
+                        let ln_t = 0.5 * df.ln() - 0.5 * ln_w0;
+                        return if ln_t > 709.78 {
+                            f64::INFINITY
+                        } else {
+                            ln_t.exp()
+                        };
+                    }
+                    let w0 = ln_w0.exp();
+                    let poly =
+                        1.0 + w0 * (self.d1 + w0 * (self.d2 + w0 * (self.d3 + w0 * self.d4)));
+                    let z_est = w0 * poly;
+                    return self.sqrt_df * (-0.5 * ln_w0).exp() * ((1.0 - z_est) / poly).sqrt();
+                }
+                let w0 = ln_w0.exp();
+                let poly = 1.0 + w0 * (self.d1 + w0 * (self.d2 + w0 * (self.d3 + w0 * self.d4)));
+                let z_est = (w0 * poly).clamp(1e-300, 1.0 - 1e-15);
+                (df * (1.0 - z_est) / z_est).sqrt()
+            }
+        } else {
+            let ln_2u = if u > 0.25 {
+                (-c).ln_1p()
+            } else {
+                u.ln() + LN_2
+            };
+            let ln_w0 = ln_2u / self.a + self.ln_a_beta_over_a;
+            if ln_w0 < -6.9 {
+                if ln_w0 < -700.0 {
+                    let ln_t = 0.5 * df.ln() - 0.5 * ln_w0;
+                    return if ln_t > 709.78 {
+                        f64::INFINITY
+                    } else {
+                        ln_t.exp()
+                    };
+                }
+                let w0 = ln_w0.exp();
+                let poly = 1.0 + w0 * (self.d1 + w0 * (self.d2 + w0 * (self.d3 + w0 * self.d4)));
+                let z_est = w0 * poly;
+                return self.sqrt_df * (-0.5 * ln_w0).exp() * ((1.0 - z_est) / poly).sqrt();
+            }
+            if ln_w0 < -0.5 {
+                let w0 = ln_w0.exp();
+                let z_est = if w0 < 0.2 {
+                    let poly =
+                        1.0 + w0 * (self.d1 + w0 * (self.d2 + w0 * (self.d3 + w0 * self.d4)));
+                    (w0 * poly).clamp(1e-300, 1.0 - 1e-15)
+                } else {
+                    (w0 / (1.0 + w0 / (df + 2.0))).clamp(1e-300, 0.999)
+                };
+                (df * (1.0 - z_est) / z_est).sqrt()
+            } else {
+                let v0 = c / (2.0 * self.pdf_const);
+                let v2 = v0 * v0;
+                if v2 < df {
+                    v0 * (1.0 + ((df + 1.0) / (6.0 * df)) * v2)
+                } else {
+                    v0.max(0.5)
+                }
+            }
+        };
+
+        if u < 1e-290 {
+            return self.refine_log_tail(t, u);
+        }
+
+        // Safeguarded 4th-order Householder-3 refinement (1 iteration on >99.9% of df >= 2.25)
+        let central_mode = u >= 0.25;
+        let target = if central_mode { c } else { 2.0 * u };
+        let mut lo = 0.0_f64;
+        let mut hi = f64::INFINITY;
+
+        for _ in 0..30u32 {
+            let (err, pdf) = if central_mode {
+                let (val, pdf) = self.eval_central_and_pdf(t);
+                (val - target, pdf)
+            } else {
+                let (val, pdf) = self.eval_tail_and_pdf(t);
+                (target - val, pdf)
+            };
+
+            if err < 0.0 {
+                lo = lo.max(t);
+            } else if err > 0.0 {
+                hi = hi.min(t);
+            } else {
+                return t;
+            }
+
+            if pdf == 0.0 || !pdf.is_finite() {
+                t = if hi.is_finite() {
+                    0.5 * (lo + hi)
+                } else if err > 0.0 {
+                    t * 0.5
+                } else {
+                    t * 2.0
+                };
+                continue;
+            }
+
+            let h = -err / (2.0 * pdf);
+            let t2 = t * t;
+            let inv_d = 1.0 / (df + t2);
+            let l1 = -(df + 1.0) * t * inv_d;
+            let l2 = (df + 1.0) * ((df + 2.0) * t2 - df) * (inv_d * inv_d);
+            let l1h = l1 * h;
+            let l2h2 = l2 * h * h;
+            let denom = 1.0 + l1h + (1.0 / 6.0) * l2h2;
+            let used_h3 = denom > 0.25 && l1h.abs() < 0.5;
+            let delta = if used_h3 {
+                h * (1.0 + 0.5 * l1h) / denom
+            } else {
+                let h_den = 1.0 + 0.5 * l1h;
+                if h_den > 0.25 { h / h_den } else { h }
+            };
+
+            let mut t_next = t + delta;
+            if delta.abs() <= 1e-15 * t.max(1e-300) {
+                return t_next.max(0.0);
+            }
+            if used_h3 && delta.abs() <= 2e-4 * t && l1h.abs() <= 2e-3 && l2h2.abs() <= 4e-6 {
+                return t_next.max(0.0);
+            }
+            if t_next <= lo || t_next >= hi || !t_next.is_finite() {
+                if hi.is_finite() {
+                    t_next = 0.5 * (lo + hi);
+                    if hi - lo <= 2e-15 * t_next.max(1e-300) {
+                        return t_next;
+                    }
+                } else if delta > 0.0 {
+                    t_next = t * 2.0;
+                } else {
+                    t_next = 0.5 * (lo + t);
+                }
+            }
+            t = t_next;
+        }
+        t
+    }
+
+    /// Standard Student-$t$ PPF $Q_\nu(p)$ for all $p \in \mathbb{R}$.
+    #[inline]
+    fn standard_ppf(&self, p: f64) -> f64 {
+        if p > 0.0 && p < 1.0 {
+            if p == 0.5 {
+                return 0.0;
+            }
+            let is_lower = p < 0.5;
+            let u = if is_lower { p } else { 1.0 - p };
+            let c = if (0.25..=0.75).contains(&p) {
+                (2.0 * p - 1.0).abs()
+            } else {
+                1.0 - 2.0 * u
+            };
+            let t = self.ppf_pos(u, c);
+            if is_lower { -t } else { t }
+        } else {
+            student_t_ppf_special(p)
+        }
+    }
+
+    /// Exact fast `(cdf, sf)` pair for small integer degrees of freedom $\nu \in \{1, 2, \dots, 20\}$.
+    #[inline]
+    fn eval_int_cdf_sf(&self, t: f64) -> (f64, f64) {
+        if t.is_nan() {
+            return (f64::NAN, f64::NAN);
+        }
+        if t == f64::NEG_INFINITY {
+            return (0.0, 1.0);
+        }
+        if t == f64::INFINITY {
+            return (1.0, 0.0);
+        }
+        if t == 0.0 {
+            return (0.5, 0.5);
+        }
+        let at = t.abs();
+        if self.df == 1.0 {
+            let (small, big) = if at <= 1.0 {
+                let half = (1.0 / PI) * at.atan();
+                (0.5 - half, 0.5 + half)
+            } else {
+                let small = (1.0 / at).atan() / PI;
+                (small, 1.0 - small)
+            };
+            return if t < 0.0 { (small, big) } else { (big, small) };
+        }
+        if self.df == 2.0 {
+            let (small, big) = if at <= 2.0 {
+                let half = 0.5 * at / (2.0 + at * at).sqrt();
+                (0.5 - half, 0.5 + half)
+            } else if at > 1e150 {
+                let small = 0.5 / (at * at);
+                (small, 1.0 - small)
+            } else {
+                let r = (2.0 + at * at).sqrt();
+                let small = 1.0 / (r * (r + at));
+                (small, 1.0 - small)
+            };
+            return if t < 0.0 { (small, big) } else { (big, small) };
+        }
+
+        let s0 = at * self.inv_sqrt_df;
+        if s0 > 1e150 {
+            return if t < 0.0 { (0.0, 1.0) } else { (1.0, 0.0) };
+        }
+        let s0_sq = s0 * s0;
+        let (z, w) = if s0_sq <= 1.0 {
+            let z = 1.0 / (1.0 + s0_sq);
+            (z, s0_sq * z)
+        } else {
+            let inv = 1.0 / s0_sq;
+            (inv / (1.0 + inv), 1.0 / (1.0 + inv))
+        };
+
+        let pdf = if self.small_int_df & 1 == 1 {
+            let exp = i32::from((self.small_int_df + 1) >> 1);
+            self.pdf_const * z.powi(exp)
+        } else {
+            let m = i32::from(self.small_int_df >> 1);
+            self.pdf_const * z.powi(m) * z.sqrt()
+        };
+
+        let (small, big) = if z <= 0.30 {
+            let iz = (2.0 * at * self.inv_df) * pdf * self.tail_ratio_r(at, z, w);
+            let s = 0.5 * iz;
+            (s, 1.0 - s)
+        } else if (self.df + 2.0) * s0_sq < 3.0 {
+            let iw = if self.small_int_df & 1 == 1 {
+                let m = usize::from((self.small_int_df - 1) >> 1);
+                let p = eval_poly_horner(&ODD_T_POLY[..m], z);
+                FRAC_2_PI * (s0.atan() + s0 * z * p)
+            } else {
+                let m = usize::from(self.small_int_df >> 1);
+                let p = eval_poly_horner(&EVEN_T_POLY[..m], z);
+                (s0 * z.sqrt()) * p
+            };
+            (0.5 - 0.5 * iw, 0.5 + 0.5 * iw)
+        } else {
+            if self.small_int_df <= 9 || z >= 0.65 {
+                let iz = if self.small_int_df & 1 == 1 {
+                    let m = usize::from((self.small_int_df - 1) >> 1);
+                    let p = eval_poly_horner(&ODD_T_POLY[..m], z);
+                    FRAC_2_PI * ((1.0 / s0).atan() - s0 * z * p)
+                } else {
+                    let m = usize::from(self.small_int_df >> 1);
+                    let p = eval_poly_horner(&EVEN_T_POLY[..m], z);
+                    1.0 - (s0 * z.sqrt()) * p
+                };
+                if iz > 0.1 {
+                    let s = 0.5 * iz;
+                    return if t < 0.0 { (s, 1.0 - s) } else { (1.0 - s, s) };
+                }
+            }
+            let iz = (2.0 * at * self.inv_df) * pdf * self.tail_ratio_r(at, z, w);
+            let s = 0.5 * iz;
+            (s, 1.0 - s)
+        };
+        if t < 0.0 { (small, big) } else { (big, small) }
+    }
+}
+
 /// Standard Student-$t$ PPF for $p \in (0, 1)$ without center or tail cancellation.
 fn standard_student_t_ppf(df: f64, p: f64) -> f64 {
-    if p.is_nan() || !(0.0..=1.0).contains(&p) {
-        return f64::NAN;
-    }
-    if p == 0.0 {
-        return f64::NEG_INFINITY;
-    }
-    if p == 1.0 {
-        return f64::INFINITY;
-    }
-    if p == 0.5 {
-        return 0.0;
-    }
-    if p > 0.5 {
-        return -standard_student_t_ppf(df, 1.0 - p);
-    }
-    if p < 0.25 {
-        let z = betaincinv(0.5 * df, 0.5, 2.0 * p);
-        -(df * (1.0 - z) / z).sqrt()
+    if p > 0.0 && p < 1.0 {
+        if p == 0.5 {
+            return 0.0;
+        }
+        StudentTKernel::new(df).standard_ppf(p)
     } else {
-        let w = betaincinv(0.5, 0.5 * df, 1.0 - 2.0 * p);
-        -(df * w / (1.0 - w)).sqrt()
+        student_t_ppf_special(p)
     }
 }
 
@@ -613,6 +1422,38 @@ fn standard_student_t_cdf(df: f64, t: f64) -> f64 {
             1.0 - 0.5 * betainc(0.5 * df, 0.5, z)
         }
     }
+}
+
+/// Simultaneous standard Student-$t$ `(cdf, sf)` pair via a single incomplete-beta evaluation.
+fn standard_student_t_cdf_sf(df: f64, t: f64) -> (f64, f64) {
+    if t.is_nan() {
+        return (f64::NAN, f64::NAN);
+    }
+    if t == f64::NEG_INFINITY {
+        return (0.0, 1.0);
+    }
+    if t == f64::INFINITY {
+        return (1.0, 0.0);
+    }
+    if t == 0.0 {
+        return (0.5, 0.5);
+    }
+    let t2 = t * t;
+    let (small, big) = if t2 <= df {
+        let u = t2 / (df + t2);
+        if u <= 1.5 / (0.5 * df + 2.5) {
+            let half = 0.5 * betainc(0.5, 0.5 * df, u);
+            (0.5 - half, 0.5 + half)
+        } else {
+            let small = 0.5 * betaincc(0.5, 0.5 * df, u);
+            (small, 1.0 - small)
+        }
+    } else {
+        let z = df / (df + t2);
+        let small = 0.5 * betainc(0.5 * df, 0.5, z);
+        (small, 1.0 - small)
+    };
+    if t < 0.0 { (small, big) } else { (big, small) }
 }
 
 fn standard_student_t_sf(df: f64, t: f64) -> f64 {
@@ -1625,12 +2466,47 @@ impl ContinuousDist for TruncatedNormal {
     }
 }
 
+/// Serializable parameter wire representation for [`StudentT`].
+#[derive(Serialize, Deserialize)]
+struct StudentTParams {
+    df: f64,
+    loc: f64,
+    scale: f64,
+}
+
 /// Student's $t$ distribution with degrees of freedom $\nu > 0$, location $\mu$, and scale $s > 0$.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(try_from = "StudentTParams", into = "StudentTParams")]
 pub struct StudentT {
     df: f64,
     loc: f64,
     scale: f64,
+    ln_scale: f64,
+    kernel: StudentTKernel,
+}
+
+impl PartialEq for StudentT {
+    fn eq(&self, other: &Self) -> bool {
+        self.df == other.df && self.loc == other.loc && self.scale == other.scale
+    }
+}
+
+impl From<StudentT> for StudentTParams {
+    fn from(dist: StudentT) -> Self {
+        Self {
+            df: dist.df,
+            loc: dist.loc,
+            scale: dist.scale,
+        }
+    }
+}
+
+impl TryFrom<StudentTParams> for StudentT {
+    type Error = SoError;
+
+    fn try_from(params: StudentTParams) -> Result<Self, Self::Error> {
+        Self::with_loc_scale(params.df, params.loc, params.scale)
+    }
 }
 
 impl StudentT {
@@ -1652,7 +2528,13 @@ impl StudentT {
         validate_positive("df", df)?;
         validate_finite_scalar("loc", loc)?;
         validate_positive("scale", scale)?;
-        Ok(Self { df, loc, scale })
+        Ok(Self {
+            df,
+            loc,
+            scale,
+            ln_scale: scale.ln(),
+            kernel: StudentTKernel::new(df),
+        })
     }
 
     /// Degrees of freedom $\nu > 0$.
@@ -1672,6 +2554,56 @@ impl StudentT {
     pub const fn scale(&self) -> f64 {
         self.scale
     }
+
+    /// Evaluate `(cdf(x), sf(x))` simultaneously from a single kernel evaluation.
+    #[inline]
+    #[must_use]
+    pub fn cdf_sf_pair(&self, x: f64) -> (f64, f64) {
+        let z = (x - self.loc) / self.scale;
+        if self.df == 1.0 || self.df == 2.0 || self.kernel.small_int_df > 0 {
+            self.kernel.eval_int_cdf_sf(z)
+        } else {
+            standard_student_t_cdf_sf(self.df, z)
+        }
+    }
+
+    /// Simultaneously evaluate `ppf(p)` and `isf(p)` for every probability in `ps`.
+    ///
+    /// Exploits exact Student-$t$ symmetry around `loc` to compute both quantiles from a
+    /// single standard-quantile evaluation per element.
+    pub fn ppf_isf_slice(&self, ps: &[f64], out_ppf: &mut [f64], out_isf: &mut [f64]) {
+        let len = ps.len().min(out_ppf.len()).min(out_isf.len());
+        if self.loc == 0.0 && self.scale == 1.0 {
+            for ((dst_p, dst_i), &p) in out_ppf[..len]
+                .iter_mut()
+                .zip(out_isf[..len].iter_mut())
+                .zip(ps[..len].iter())
+            {
+                let t = self.kernel.standard_ppf(p);
+                *dst_p = t;
+                *dst_i = 0.0 - t;
+            }
+        } else {
+            for ((dst_p, dst_i), &p) in out_ppf[..len]
+                .iter_mut()
+                .zip(out_isf[..len].iter_mut())
+                .zip(ps[..len].iter())
+            {
+                let t = self.kernel.standard_ppf(p);
+                let neg_t = -t;
+                *dst_p = if t.is_finite() {
+                    self.loc + self.scale * t
+                } else {
+                    t
+                };
+                *dst_i = if neg_t.is_finite() {
+                    self.loc + self.scale * neg_t
+                } else {
+                    neg_t
+                };
+            }
+        }
+    }
 }
 
 impl ContinuousDist for StudentT {
@@ -1683,24 +2615,41 @@ impl ContinuousDist for StudentT {
             return f64::NEG_INFINITY;
         }
         let t = (x - self.loc) / self.scale;
-        let nu = self.df;
-        lgamma(0.5 * (nu + 1.0))
-            - lgamma(0.5 * nu)
-            - 0.5 * (nu * PI).ln()
-            - self.scale.ln()
-            - 0.5 * (nu + 1.0) * (t * t / nu).ln_1p()
+        let at = t.abs();
+        let s0 = at * self.kernel.inv_sqrt_df;
+        let ln_tail = if s0 <= 1e-8 {
+            // Dimensionless s0^2 <= 1e-16: ln(1 + s0^2) = s0^2 to < 0.5 ULP with zero underflow.
+            -0.5 * (at * at) * (1.0 + self.kernel.inv_df)
+        } else if s0 > 1e150 {
+            let ln_s0 = s0.ln();
+            -(ln_s0 * self.df + ln_s0)
+        } else {
+            let l1p = (s0 * s0).ln_1p();
+            -0.5 * (l1p * self.df + l1p)
+        };
+        self.kernel.ln_pdf_const - self.ln_scale + ln_tail
     }
 
     fn cdf(&self, x: f64) -> f64 {
-        standard_student_t_cdf(self.df, (x - self.loc) / self.scale)
+        let z = (x - self.loc) / self.scale;
+        if self.df == 1.0 || self.df == 2.0 || self.kernel.small_int_df > 0 {
+            self.kernel.eval_int_cdf_sf(z).0
+        } else {
+            standard_student_t_cdf(self.df, z)
+        }
     }
 
     fn sf(&self, x: f64) -> f64 {
-        standard_student_t_sf(self.df, (x - self.loc) / self.scale)
+        let z = (x - self.loc) / self.scale;
+        if self.df == 1.0 || self.df == 2.0 || self.kernel.small_int_df > 0 {
+            self.kernel.eval_int_cdf_sf(z).1
+        } else {
+            standard_student_t_sf(self.df, z)
+        }
     }
 
     fn ppf(&self, p: f64) -> f64 {
-        let t = standard_student_t_ppf(self.df, p);
+        let t = self.kernel.standard_ppf(p);
         if t.is_finite() {
             self.loc + self.scale * t
         } else {
@@ -1709,7 +2658,7 @@ impl ContinuousDist for StudentT {
     }
 
     fn isf(&self, q: f64) -> f64 {
-        let t = -standard_student_t_ppf(self.df, q);
+        let t = -self.kernel.standard_ppf(q);
         if t.is_finite() {
             self.loc + self.scale * t
         } else {
@@ -1743,10 +2692,8 @@ impl ContinuousDist for StudentT {
 
     fn entropy(&self) -> f64 {
         let nu = self.df;
-        self.scale.ln()
-            + 0.5 * (nu + 1.0) * (digamma(0.5 * (nu + 1.0)) - digamma(0.5 * nu))
-            + 0.5 * nu.ln()
-            + lbeta(0.5 * nu, 0.5)
+        self.ln_scale + 0.5 * (nu + 1.0) * (digamma(0.5 * (nu + 1.0)) - digamma(0.5 * nu))
+            - self.kernel.ln_pdf_const
     }
 
     fn support(&self) -> (f64, f64) {
@@ -6907,6 +7854,446 @@ impl ContinuousDist for VonMises {
                 let sign = if u3 >= 0.5 { 1.0 } else { -1.0 };
                 return self.mu + sign * f.clamp(-1.0, 1.0).acos();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod student_t_tests {
+    use super::*;
+
+    /// Completely independent direct `betaincinv`/`betainccinv` Student-$t$ reference (non-homologous).
+    fn direct_betaincinv_student_t_ppf(df: f64, p: f64) -> f64 {
+        if p == 0.5 {
+            return 0.0;
+        }
+        if p > 0.5 {
+            return -direct_betaincinv_student_t_ppf(df, 1.0 - p);
+        }
+        if p < 0.25 {
+            if df >= 10.0 {
+                let w = betainccinv(0.5, 0.5 * df, 2.0 * p);
+                -(df * w / (1.0 - w)).sqrt()
+            } else {
+                let z = betaincinv(0.5 * df, 0.5, 2.0 * p);
+                -(df * (1.0 - z) / z).sqrt()
+            }
+        } else {
+            let w = betaincinv(0.5, 0.5 * df, 1.0 - 2.0 * p);
+            -(df * w / (1.0 - w)).sqrt()
+        }
+    }
+
+    fn assert_rel_close(got: f64, expected: f64, rel_tol: f64, ctx: &str) {
+        assert!(
+            got.is_finite() && expected.is_finite(),
+            "{ctx}: non-finite got={got}, expected={expected}"
+        );
+        let denom = expected.abs().max(1e-300);
+        let rel = (got - expected).abs() / denom;
+        assert!(
+            rel <= rel_tol,
+            "{ctx}: got={got:.17e}, expected={expected:.17e}, rel_err={rel:.3e} > tol={rel_tol:.3e}"
+        );
+    }
+
+    #[test]
+    fn student_t_ppf_isf_direct_betaincinv_parity_and_roundtrip() {
+        let dfs = [
+            0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 2.25, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.3, 6.0, 7.0,
+            10.0, 20.0, 30.0, 100.0, 500.0, 1000.0, 1e4,
+        ];
+        let probs = [
+            1e-12,
+            1e-6,
+            1e-4,
+            0.005,
+            0.01,
+            0.025,
+            0.05,
+            0.1,
+            0.249_999,
+            0.25,
+            0.250_001,
+            0.4,
+            0.499,
+            0.5,
+            0.501,
+            0.75,
+            0.975,
+            1.0 - 1e-4,
+            1.0 - 1e-12,
+        ];
+
+        for &df in &dfs {
+            let dist = StudentT::new(df).unwrap();
+            for &p in &probs {
+                let q = dist.ppf(p);
+                let isf_q = dist.isf(p);
+                assert_eq!(
+                    isf_q.to_bits(),
+                    (0.0 - q).to_bits(),
+                    "isf(p) == -ppf(p) for df={df}, p={p}"
+                );
+
+                // Independent direct betaincinv oracle (skip tiny df where z underflows f64)
+                let z_est = if q.is_finite() && q.abs() < 1e150 {
+                    df / (df + q * q)
+                } else {
+                    0.0
+                };
+                if z_est > 1e-280 && (1e-12..=1.0 - 1e-12).contains(&p) {
+                    let ref_q = direct_betaincinv_student_t_ppf(df, p);
+                    if ref_q.is_finite() {
+                        assert_rel_close(
+                            q,
+                            ref_q,
+                            1e-12,
+                            &format!("direct betaincinv parity df={df} p={p}"),
+                        );
+                    }
+                }
+
+                // Independent roundtrip via betainc/betaincc standard_student_t_cdf AND dist.cdf/sf
+                if q.is_finite() && q.abs() < 1e140 {
+                    let c_betainc = standard_student_t_cdf(df, q);
+                    let c_dist = dist.cdf(q);
+                    let s_dist = dist.sf(isf_q);
+                    if p <= 0.5 {
+                        let tail_tol = 1e-12 * p;
+                        assert!(
+                            (c_betainc - p).abs() <= tail_tol,
+                            "betainc roundtrip df={df} p={p:e} q={q:e}: got={c_betainc:.17e}, diff={:.3e}",
+                            (c_betainc - p).abs()
+                        );
+                        assert!(
+                            (c_dist - p).abs() <= tail_tol,
+                            "dist.cdf roundtrip df={df} p={p:e} q={q:e}: got={c_dist:.17e}, diff={:.3e}",
+                            (c_dist - p).abs()
+                        );
+                        assert!(
+                            (s_dist - p).abs() <= tail_tol,
+                            "dist.sf(isf) roundtrip df={df} p={p:e}: got={s_dist:.17e}, diff={:.3e}",
+                            (s_dist - p).abs()
+                        );
+                    } else {
+                        let tail = 1.0 - p;
+                        let tail_tol = 1e-12 * tail;
+                        assert!(
+                            (c_betainc - p).abs() <= 1e-13,
+                            "betainc upper roundtrip df={df} p={p:e}: got={c_betainc:.17e}"
+                        );
+                        assert!(
+                            (c_dist - p).abs() <= 1e-13,
+                            "dist.cdf upper roundtrip df={df} p={p:e}: got={c_dist:.17e}"
+                        );
+                        assert!(
+                            (dist.sf(q) - tail).abs() <= tail_tol,
+                            "dist.sf(ppf) upper tail df={df} p={p:e}: got={:.17e}, expected={tail:e}",
+                            dist.sf(q)
+                        );
+                        assert!(
+                            (s_dist - p).abs() <= 1e-13,
+                            "dist.sf(isf) upper roundtrip df={df} p={p:e}: got={s_dist:.17e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn student_t_closed_forms_large_df_extreme_tails_and_scipy_oracle() {
+        // Certified SciPy 1.18.1 reference table spanning tiny df, exact closed forms,
+        // fractional df, moderate/large df, and V11 df up to 1e200.
+        let scipy_cases: &[(f64, f64, f64)] = &[
+            (0.1, 0.0001, -1.6044257056665583e36),
+            (0.1, 0.25, -168.23607319770693),
+            (0.5, 1e-15, -1.0284911563163399e29),
+            (0.5, 0.0001, -10284911.56316338),
+            (0.5, 0.25, -1.5537739740300383),
+            (1.0, 1e-15, -318309886183790.7),
+            (1.0, 0.0001, -3183.0987571181513),
+            (1.0, 0.25, -1.0000000000000002),
+            (1.0, 0.75, 1.0000000000000002),
+            (1.5, 1e-15, -5219469427.344637),
+            (1.5, 0.0001, -242.2640988465063),
+            (1.5, 0.25, -0.8725946625415716),
+            (2.0, 1e-15, -22360679.77499786),
+            (2.0, 0.0001, -70.70007107496428),
+            (2.0, 0.25, -0.8164965809277261),
+            (3.0, 1e-15, -103311.08359284987),
+            (3.0, 0.0001, -22.203742273204178),
+            (3.0, 0.1, -1.6377443536962089),
+            (3.0, 0.4, -0.2766706623326898),
+            (4.0, 1e-15, -7400.827819722824),
+            (4.0, 0.0001, -13.033671720896455),
+            (4.0, 0.25, -0.7406970841126829),
+            (4.0, 0.9, 1.533206274058944),
+            (5.0, 1e-15, -1568.3911928228774),
+            (5.0, 1e-6, -24.771029720515948),
+            (5.0, 0.0001, -9.677566300882592),
+            (5.0, 0.005, -4.032142983555229),
+            (5.0, 0.025, -2.5705818356363155),
+            (5.0, 0.25, -0.7266868438004226),
+            (5.0, 0.4, -0.2671808657041451),
+            (5.0, 0.999999999999999, 1568.642029629608),
+            (5.3, 1e-15, -1108.803898043174),
+            (5.3, 0.0001, -9.07143791243198),
+            (5.3, 0.025, -2.527427788268118),
+            (5.3, 0.25, -0.7235675349172083),
+            (10.0, 1e-15, -81.04089088003934),
+            (10.0, 0.0001, -5.693820101457513),
+            (10.0, 0.25, -0.6998120613124317),
+            (30.0, 1e-100, -10810.645001143976),
+            (30.0, 1e-15, -14.925858475139002),
+            (30.0, 0.0001, -4.233985957272021),
+            (30.0, 0.25, -0.6827556933212927),
+            (100.0, 1e-100, -96.31474307783093),
+            (100.0, 1e-15, -9.40459275466728),
+            (100.0, 0.0001, -3.8615997909500597),
+            (100.0, 0.25, -0.6769510430114717),
+            (1e6, 1e-100, -21.27586598549062),
+            (1e6, 1e-15, -7.941472518403508),
+            (1e6, 0.0001, -3.7190302747625434),
+            (1e6, 0.25, -0.6744899955310875),
+            (1e12, 1e-100, -21.27345356337752),
+            (1e12, 1e-15, -7.941345326298188),
+            (1e12, 0.25, -0.6744897501963267),
+            (1e200, 1e-300, -37.04709629936121),
+            (1e200, 1e-100, -21.273453560965326),
+            (1e200, 1e-15, -7.941345326170997),
+            (1e200, 0.25, -0.6744897501960818),
+        ];
+
+        for &(df, p, expected) in scipy_cases {
+            let dist = StudentT::new(df).unwrap();
+            let got = dist.ppf(p);
+            assert_rel_close(
+                got,
+                expected,
+                1e-13,
+                &format!("scipy oracle df={df} p={p:e}"),
+            );
+            let got_isf = dist.isf(p);
+            assert_rel_close(
+                got_isf,
+                -expected,
+                1e-13,
+                &format!("scipy isf oracle df={df} p={p:e}"),
+            );
+        }
+
+        // Exact algebraic identity checks for df = 1, 2, 4 (zero cancellation near 0.5 and tails)
+        let t1 = StudentT::new(1.0).unwrap();
+        let t2 = StudentT::new(2.0).unwrap();
+        let t4 = StudentT::new(4.0).unwrap();
+        for &p in &[
+            1e-300,
+            1e-100,
+            1e-15,
+            0.01,
+            0.25,
+            0.5 - 1e-12,
+            0.75,
+            1.0 - 1e-15,
+        ] {
+            let q1 = t1.ppf(p);
+            assert!(q1.is_finite());
+            let q2 = t2.ppf(p);
+            assert!(q2.is_finite());
+            if (0.01..=0.99).contains(&p) {
+                let exact2 = (2.0 * p - 1.0) / (2.0 * p * (1.0 - p)).sqrt();
+                assert_rel_close(q2, exact2, 1e-14, "df=2 closed form");
+            }
+            let q4 = t4.ppf(p);
+            assert!(q4.is_finite());
+            // Verify df=4 cubic identity: s * (3 - s^2) / 2 == 2p - 1 where s = t / sqrt(4 + t^2)
+            if (1e-10..=1.0 - 1e-10).contains(&p) {
+                let s = q4 / (4.0 + q4 * q4).sqrt();
+                let lhs = 0.5 * s * (3.0 - s * s);
+                let rhs = 2.0 * p - 1.0;
+                assert!(
+                    (lhs - rhs).abs() <= 1e-14,
+                    "df=4 cubic identity p={p:e}: lhs={lhs:.17e}, rhs={rhs:.17e}"
+                );
+            }
+        }
+
+        // V11 large-df asymptotic convergence to Normal + exact leading (z^3 + z)/(4*df) correction
+        for &df in &[1e6_f64, 1e12, 1e16, 1e100, 1e200] {
+            let dist = StudentT::new(df).unwrap();
+            for &p in &[1e-300, 1e-100, 1e-15, 1e-4, 0.25, 0.5, 0.75, 1.0 - 1e-15] {
+                let got = dist.ppf(p);
+                let z = norm_ppf(p);
+                let z2 = z * z;
+                let z_cf1 = z + (z * z2 + z) / (4.0 * df);
+                let r = (z2 + 1.0) / df;
+                let tol = (1e-14 + 2.0 * r * r) * z.abs().max(1.0);
+                assert!(
+                    (got - z_cf1).abs() <= tol,
+                    "V11 large-df CF1 limit df={df:e} p={p:e}: got={got}, z_cf1={z_cf1}, diff={:.3e} > tol={tol:.3e}",
+                    (got - z_cf1).abs()
+                );
+                if df >= 1e20 {
+                    assert!(
+                        (got - z).abs() <= 1e-14 * z.abs().max(1.0),
+                        "V11 normal limit df={df:e} p={p:e}: got={got}, z={z}"
+                    );
+                }
+            }
+        }
+
+        // Extreme tail p = 1e-300 on moderate df=5 matches analytical power-law asymptote
+        let t5 = StudentT::new(5.0).unwrap();
+        let q5_300 = t5.ppf(1e-300);
+        assert_rel_close(q5_300, -1.568392559099332e60, 1e-13, "df=5 p=1e-300");
+        assert_rel_close(
+            t5.isf(1e-300),
+            1.568392559099332e60,
+            1e-13,
+            "df=5 isf 1e-300",
+        );
+    }
+
+    #[test]
+    fn student_t_boundaries_slices_loc_scale_and_serde() {
+        let std_t = StudentT::new(5.0).unwrap();
+        let shifted = StudentT::with_loc_scale(5.0, -2.25, 3.5).unwrap();
+
+        // Exact boundaries, out-of-range, and NaN
+        for dist in [std_t, shifted] {
+            assert_eq!(dist.ppf(0.0), f64::NEG_INFINITY);
+            assert_eq!(dist.ppf(-0.0), f64::NEG_INFINITY);
+            assert_eq!(dist.ppf(1.0), f64::INFINITY);
+            assert_eq!(dist.ppf(0.5), dist.loc());
+            assert_eq!(dist.isf(0.0), f64::INFINITY);
+            assert_eq!(dist.isf(1.0), f64::NEG_INFINITY);
+            assert_eq!(dist.isf(0.5), dist.loc());
+            for &bad in &[
+                -1e-300,
+                -0.5,
+                1.0 + f64::EPSILON,
+                2.0,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                f64::NAN,
+            ] {
+                assert!(dist.ppf(bad).is_nan(), "ppf({bad}) must be NaN");
+                assert!(dist.isf(bad).is_nan(), "isf({bad}) must be NaN");
+            }
+        }
+
+        // Bit-for-bit parity of slice methods vs scalar methods + location-scale equivariance
+        let ps = [
+            f64::NAN,
+            -0.1,
+            0.0,
+            1e-300,
+            1e-15,
+            1e-4,
+            0.005,
+            0.025,
+            0.25,
+            0.5,
+            0.75,
+            1.0 - 1e-4,
+            1.0 - 1e-15,
+            1.0,
+            1.5,
+        ];
+        for dist in [std_t, shifted] {
+            let mut fused_ppf = vec![0.0; ps.len()];
+            let mut fused_isf = vec![0.0; ps.len()];
+            dist.ppf_isf_slice(&ps, &mut fused_ppf, &mut fused_isf);
+            for (i, &p) in ps.iter().enumerate() {
+                let sp = dist.ppf(p);
+                let si = dist.isf(p);
+                if sp.is_nan() {
+                    assert!(fused_ppf[i].is_nan());
+                    assert!(fused_isf[i].is_nan());
+                } else {
+                    assert_eq!(fused_ppf[i].to_bits(), sp.to_bits(), "fused_ppf[{i}]");
+                    assert_eq!(fused_isf[i].to_bits(), si.to_bits(), "fused_isf[{i}]");
+                }
+            }
+        }
+
+        // Serde JSON wire compatibility: {"df":5.0,"loc":-2.25,"scale":3.5}
+        let json = serde_json::to_string(&shifted).unwrap();
+        assert!(
+            !json.contains("kernel"),
+            "serde wire format must only contain df/loc/scale"
+        );
+        let roundtrip: StudentT = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, shifted);
+        assert_rel_close(roundtrip.ppf(0.025), shifted.ppf(0.025), 1e-15, "serde ppf");
+        assert_rel_close(
+            roundtrip.log_pdf(1.5),
+            shifted.log_pdf(1.5),
+            1e-15,
+            "serde log_pdf",
+        );
+    }
+
+    #[test]
+    fn student_t_log_pdf_large_df_and_s0_boundary_continuity() {
+        // 260-digit certified reference values covering df in [1e16, 1e20, 1e200],
+        // the s0 = |t| / sqrt(df) == 1e-8 crossover, large x (9e5, 1e6, 1e7, 1e92, 1e93, 1e100),
+        // and tiny x = 1e-150 (regression for the old hardcoded at < 1e6 truncation jump).
+        let cases: &[(f64, f64, f64)] = &[
+            (1e16, 1e-150, -0.9189385332046728),
+            (1e16, 0.999999, -1.4189375332051728),
+            (1e16, 1.0, -1.418938533204673),
+            (1e16, 1.000001, -1.4189395332051729),
+            (1e16, 1e5, -4999997500.920606),
+            (1e16, 9e5, -404983598386.60016),
+            (1e16, 1e6, -499975001667.4607),
+            (1e16, 1e7, -49751654265841.336),
+            (1e20, 1e-150, -0.9189385332046728),
+            (1e20, 1.0, -1.4189385332046727),
+            (1e20, 9e5, -404999998360.66895),
+            (1e20, 1e6, -499999997500.91895),
+            (1e20, 1e7, -49999975000017.586),
+            (1e200, 1e-150, -0.9189385332046728),
+            (1e200, 1.0, -1.4189385332046727),
+            (1e200, 1e5, -5000000000.918939),
+            (1e200, 9e5, -405000000000.91895),
+            (1e200, 1e6, -500000000000.91895),
+            (1e200, 1e7, -50000000000000.92),
+            (1e200, 1e92, -5e183),
+            (1e200, 1e93, -4.999999999999975e185),
+            (1e200, 1e100, -3.4657359027997267e199),
+        ];
+
+        for &(df, x, expected) in cases {
+            let dist = StudentT::new(df).unwrap();
+            let got = dist.log_pdf(x);
+            assert_rel_close(
+                got,
+                expected,
+                1e-14,
+                &format!("StudentT::log_pdf df={df:e} x={x:e}"),
+            );
+            assert_eq!(
+                dist.log_pdf(-x).to_bits(),
+                got.to_bits(),
+                "even symmetry of log_pdf at df={df:e} x={x:e}"
+            );
+        }
+
+        // Strict continuity right across the dimensionless s0 = 1e-8 crossover
+        for &df in &[1e16_f64, 1e20, 1e200] {
+            let dist = StudentT::new(df).unwrap();
+            let x_cross = 1e-8 * df.sqrt();
+            let lo = dist.log_pdf(x_cross * (1.0 - 1e-12));
+            let mid = dist.log_pdf(x_cross);
+            let hi = dist.log_pdf(x_cross * (1.0 + 1e-12));
+            assert!(
+                lo >= mid && mid >= hi,
+                "monotonicity across s0=1e-8 for df={df:e}: lo={lo}, mid={mid}, hi={hi}"
+            );
+            assert_rel_close(lo, hi, 1e-10, &format!("s0=1e-8 continuity df={df:e}"));
         }
     }
 }

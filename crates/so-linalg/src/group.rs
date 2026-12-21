@@ -223,6 +223,219 @@ fn accurate_mean_core(
     }))
 }
 
+/// Fast 4-lane branchless Ogita–Rump–Oishi `Sum2` mean and two-part residual evaluation for
+/// finite, non-constant, ordinary-scale inputs (`max_abs < 1e140`, `span > 1e-140`).
+///
+/// Computes `m0 = plain_sum / m`, evaluates `sum_i (x_i - m0)` via 4-wide error-free `two_sum`
+/// compensated lanes with an explicit certified error bound, and falls back (`Ok(None)`) to
+/// [`accurate_mean_core`] (`ExactAccumulator`) whenever the certified residual error exceeds
+/// `1/16 ULP` of `mu_hi`, `mu_hi == 0.0`, or any output entry overflows/underflows.
+fn accurate_mean_fast(
+    xs: &[f64],
+    plain_sum: f64,
+    max_abs: f64,
+    span: f64,
+    mode: MeanOutputMode,
+) -> SoResult<Option<MeanCoreOutput>> {
+    let m = xs.len();
+    let mf = m as f64;
+    let m0 = plain_sum / mf;
+    if !m0.is_finite() {
+        return Ok(None);
+    }
+    let neg_m0 = -m0;
+
+    let (chunks, rem) = xs.as_chunks::<4>();
+    let mut s = [0.0_f64; 4];
+    let mut c = [0.0_f64; 4];
+    let mut abs_hi = [0.0_f64; 4];
+    let mut abs_lo = [0.0_f64; 4];
+    for &[x0, x1, x2, x3] in chunks {
+        let (h0, l0) = two_sum(x0, neg_m0);
+        let (ns0, e0) = two_sum(s[0], h0);
+        s[0] = ns0;
+        c[0] += e0 + l0;
+        abs_hi[0] += h0.abs();
+        abs_lo[0] += l0.abs();
+
+        let (h1, l1) = two_sum(x1, neg_m0);
+        let (ns1, e1) = two_sum(s[1], h1);
+        s[1] = ns1;
+        c[1] += e1 + l1;
+        abs_hi[1] += h1.abs();
+        abs_lo[1] += l1.abs();
+
+        let (h2, l2) = two_sum(x2, neg_m0);
+        let (ns2, e2) = two_sum(s[2], h2);
+        s[2] = ns2;
+        c[2] += e2 + l2;
+        abs_hi[2] += h2.abs();
+        abs_lo[2] += l2.abs();
+
+        let (h3, l3) = two_sum(x3, neg_m0);
+        let (ns3, e3) = two_sum(s[3], h3);
+        s[3] = ns3;
+        c[3] += e3 + l3;
+        abs_hi[3] += h3.abs();
+        abs_lo[3] += l3.abs();
+    }
+    for (k, &x) in rem.iter().enumerate() {
+        let (h, l) = two_sum(x, neg_m0);
+        let (ns, e) = two_sum(s[k], h);
+        s[k] = ns;
+        c[k] += e + l;
+        abs_hi[k] += h.abs();
+        abs_lo[k] += l.abs();
+    }
+
+    let Ok(corr_sum) = neumaier_sum(&[s[0], s[1], s[2], s[3], c[0], c[1], c[2], c[3]]) else {
+        return Ok(None);
+    };
+    let k_len = m.div_ceil(4) as f64;
+    let g = (k_len + 2.0) * (0.5 * f64::EPSILON);
+    if g >= 0.01 {
+        return Ok(None);
+    }
+    let abs_hi_tot = (abs_hi[0] + abs_hi[1]) + (abs_hi[2] + abs_hi[3]);
+    let abs_lo_tot = (abs_lo[0] + abs_lo[1]) + (abs_lo[2] + abs_lo[3]);
+    let corr_err = (2.0 * g * g) * abs_hi_tot + (2.0 * g) * abs_lo_tot;
+    let delta = corr_sum / mf;
+    let delta_sum2_err = corr_err / mf;
+    if !delta.is_finite() || !delta_sum2_err.is_finite() {
+        return Ok(None);
+    }
+
+    let (mu_hi, mu_lo) = two_sum(m0, delta);
+    if !mu_hi.is_finite() || !mu_lo.is_finite() || mu_hi == 0.0 {
+        return Ok(None);
+    }
+    if delta_sum2_err > 0.0625 * f64::EPSILON * mu_hi.abs() {
+        return Ok(None);
+    }
+    if delta.abs() > 4.0 * f64::EPSILON * max_abs + span / mf {
+        return Ok(None);
+    }
+
+    let raw_delta_err = 4.0 * f64::EPSILON * delta.abs();
+    let base_err = if delta != 0.0 && raw_delta_err == 0.0 {
+        f64::from_bits(1)
+    } else {
+        raw_delta_err
+    };
+    let err_bound = base_err + delta_sum2_err;
+    if !err_bound.is_finite() {
+        return Ok(None);
+    }
+
+    let neg_delta = -delta;
+    let out_vec = match mode {
+        MeanOutputMode::MeanOnly => Vec::new(),
+        MeanOutputMode::Residuals => {
+            let mut res = vec![0.0_f64; m];
+            let (dst_chunks, dst_rem) = res.as_chunks_mut::<4>();
+            let (src_chunks, src_rem) = xs.as_chunks::<4>();
+            let mut ok = true;
+            for (d, &[x0, x1, x2, x3]) in dst_chunks.iter_mut().zip(src_chunks) {
+                let (h0, l0) = two_sum(x0, neg_m0);
+                let (a0, e0) = two_sum(h0, neg_delta);
+                let (b0, f0) = two_sum(a0, l0);
+                let r0 = b0 + (e0 + f0);
+
+                let (h1, l1) = two_sum(x1, neg_m0);
+                let (a1, e1) = two_sum(h1, neg_delta);
+                let (b1, f1) = two_sum(a1, l1);
+                let r1 = b1 + (e1 + f1);
+
+                let (h2, l2) = two_sum(x2, neg_m0);
+                let (a2, e2) = two_sum(h2, neg_delta);
+                let (b2, f2) = two_sum(a2, l2);
+                let r2 = b2 + (e2 + f2);
+
+                let (h3, l3) = two_sum(x3, neg_m0);
+                let (a3, e3) = two_sum(h3, neg_delta);
+                let (b3, f3) = two_sum(a3, l3);
+                let r3 = b3 + (e3 + f3);
+
+                ok &= r0.is_finite() & r1.is_finite() & r2.is_finite() & r3.is_finite();
+                *d = [r0, r1, r2, r3];
+            }
+            for (slot, &x) in dst_rem.iter_mut().zip(src_rem) {
+                let (h, l) = two_sum(x, neg_m0);
+                let (a, e) = two_sum(h, neg_delta);
+                let (b, f) = two_sum(a, l);
+                let r = b + (e + f);
+                ok &= r.is_finite();
+                *slot = r;
+            }
+            if !ok {
+                return Ok(None);
+            }
+            res
+        }
+        MeanOutputMode::Contributions => {
+            let mut signed = vec![0.0_f64; m];
+            let (dst_chunks, dst_rem) = signed.as_chunks_mut::<4>();
+            let (src_chunks, src_rem) = xs.as_chunks::<4>();
+            let mut ok = true;
+            for (d, &[x0, x1, x2, x3]) in dst_chunks.iter_mut().zip(src_chunks) {
+                let (h0, l0) = two_sum(x0, neg_m0);
+                let (a0, e0) = two_sum(h0, neg_delta);
+                let (b0, f0) = two_sum(a0, l0);
+                let r0 = b0 + (e0 + f0);
+                let c0 = r0 / mf;
+
+                let (h1, l1) = two_sum(x1, neg_m0);
+                let (a1, e1) = two_sum(h1, neg_delta);
+                let (b1, f1) = two_sum(a1, l1);
+                let r1 = b1 + (e1 + f1);
+                let c1 = r1 / mf;
+
+                let (h2, l2) = two_sum(x2, neg_m0);
+                let (a2, e2) = two_sum(h2, neg_delta);
+                let (b2, f2) = two_sum(a2, l2);
+                let r2 = b2 + (e2 + f2);
+                let c2 = r2 / mf;
+
+                let (h3, l3) = two_sum(x3, neg_m0);
+                let (a3, e3) = two_sum(h3, neg_delta);
+                let (b3, f3) = two_sum(a3, l3);
+                let r3 = b3 + (e3 + f3);
+                let c3 = r3 / mf;
+
+                ok &= c0.is_finite()
+                    & ((r0 == 0.0) | (c0 != 0.0))
+                    & c1.is_finite()
+                    & ((r1 == 0.0) | (c1 != 0.0))
+                    & c2.is_finite()
+                    & ((r2 == 0.0) | (c2 != 0.0))
+                    & c3.is_finite()
+                    & ((r3 == 0.0) | (c3 != 0.0));
+                *d = [c0, c1, c2, c3];
+            }
+            for (slot, &x) in dst_rem.iter_mut().zip(src_rem) {
+                let (h, l) = two_sum(x, neg_m0);
+                let (a, e) = two_sum(h, neg_delta);
+                let (b, f) = two_sum(a, l);
+                let r = b + (e + f);
+                let c = r / mf;
+                ok &= c.is_finite() & ((r == 0.0) | (c != 0.0));
+                *slot = c;
+            }
+            if !ok {
+                return Ok(None);
+            }
+            signed
+        }
+    };
+
+    Ok(Some(MeanCoreOutput {
+        mean: mu_hi,
+        mean_lo: mu_lo,
+        err_bound,
+        values: out_vec,
+    }))
+}
+
 fn accurate_mean_dispatch(values: &[f64], mode: MeanOutputMode) -> SoResult<MeanCoreOutput> {
     let m = values.len();
     if m == 0 {
@@ -232,23 +445,101 @@ fn accurate_mean_dispatch(values: &[f64], mode: MeanOutputMode) -> SoResult<Mean
             actual: 0,
         });
     }
-    let mut max_abs = 0.0_f64;
+
+    // Fused 4-wide scan computing sum, min, and max without per-element finiteness branches.
+    // Any NaN or ±Inf forces `plain_sum` to be non-finite, triggering exact-index validation.
     let first = values[0];
-    let mut all_equal = true;
-    for (index, &v) in values.iter().enumerate() {
-        if !v.is_finite() {
-            return Err(SoError::NonFiniteInput {
-                name: "values".to_owned(),
-                index,
+    let (chunks, rem) = values.as_chunks::<4>();
+    let mut s0 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    let mut s3 = 0.0_f64;
+    let mut min0 = first;
+    let mut min1 = first;
+    let mut min2 = first;
+    let mut min3 = first;
+    let mut max0 = first;
+    let mut max1 = first;
+    let mut max2 = first;
+    let mut max3 = first;
+    for &[v0, v1, v2, v3] in chunks {
+        s0 += v0;
+        s1 += v1;
+        s2 += v2;
+        s3 += v3;
+        if v0 < min0 {
+            min0 = v0;
+        }
+        if v0 > max0 {
+            max0 = v0;
+        }
+        if v1 < min1 {
+            min1 = v1;
+        }
+        if v1 > max1 {
+            max1 = v1;
+        }
+        if v2 < min2 {
+            min2 = v2;
+        }
+        if v2 > max2 {
+            max2 = v2;
+        }
+        if v3 < min3 {
+            min3 = v3;
+        }
+        if v3 > max3 {
+            max3 = v3;
+        }
+    }
+    let mut min_v = min0.min(min1).min(min2.min(min3));
+    let mut max_v = max0.max(max1).max(max2.max(max3));
+    let mut s_rem = 0.0_f64;
+    for &v in rem {
+        s_rem += v;
+        if v < min_v {
+            min_v = v;
+        }
+        if v > max_v {
+            max_v = v;
+        }
+    }
+    let plain_sum = ((s0 + s1) + (s2 + s3)) + s_rem;
+    if !plain_sum.is_finite() {
+        let mut all_equal = true;
+        for (index, &v) in values.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(SoError::NonFiniteInput {
+                    name: "values".to_owned(),
+                    index,
+                });
+            }
+            if v != first {
+                all_equal = false;
+            }
+        }
+        if all_equal {
+            let out_vec = match mode {
+                MeanOutputMode::MeanOnly => Vec::new(),
+                MeanOutputMode::Residuals | MeanOutputMode::Contributions => vec![0.0_f64; m],
+            };
+            return Ok(MeanCoreOutput {
+                mean: first,
+                mean_lo: 0.0,
+                err_bound: 0.0,
+                values: out_vec,
             });
         }
-        if v != first {
-            all_equal = false;
-        }
-        max_abs = max_abs.max(v.abs());
+        // All elements are finite, but their unscaled sum overflowed: go straight to scaled core.
+        let scaled: Vec<f64> = values.iter().map(|&v| v * MEAN_HUGE_SCALE_DOWN).collect();
+        return accurate_mean_core(&scaled, MEAN_HUGE_SCALE_UP, mode)?.ok_or_else(|| {
+            SoError::NumericalInstability(
+                "accurate_mean: unable to evaluate mean safely in f64".to_owned(),
+            )
+        });
     }
 
-    if all_equal {
+    if min_v == max_v {
         let out_vec = match mode {
             MeanOutputMode::MeanOnly => Vec::new(),
             MeanOutputMode::Residuals | MeanOutputMode::Contributions => vec![0.0_f64; m],
@@ -261,13 +552,24 @@ fn accurate_mean_dispatch(values: &[f64], mode: MeanOutputMode) -> SoResult<Mean
         });
     }
 
+    let max_abs = min_v.abs().max(max_v.abs());
+    let span = max_v - min_v;
+
     if max_abs < MEAN_TINY_THRESHOLD {
         let scaled: Vec<f64> = values.iter().map(|&v| v * MEAN_TINY_SCALE_UP).collect();
         if let Some(res) = accurate_mean_core(&scaled, MEAN_TINY_SCALE_DOWN, mode)? {
             return Ok(res);
         }
-    } else if let Some(res) = accurate_mean_core(values, 1.0, mode)? {
-        return Ok(res);
+    } else {
+        if max_abs < 1.0e140
+            && span > 1.0e-140
+            && let Some(res) = accurate_mean_fast(values, plain_sum, max_abs, span, mode)?
+        {
+            return Ok(res);
+        }
+        if let Some(res) = accurate_mean_core(values, 1.0, mode)? {
+            return Ok(res);
+        }
     }
 
     // Overflow fallback for huge finite values (e.g. `[1.5e308, 1.5e308, -1.5e308]`).
@@ -834,6 +1136,121 @@ mod tests {
         assert!(matches!(
             mean_estimate_parts(&[0.0, f64::from_bits(1)]),
             Err(SoError::NumericalInstability(_))
+        ));
+    }
+
+    #[test]
+    fn accurate_mean_fast_matches_exact_accumulator_across_shifts_scales_and_errors() {
+        // Non-homologous reference using the 2176-bit ExactAccumulator directly.
+        let exact_ref = |xs: &[f64]| -> (f64, Vec<f64>) {
+            let mut acc = ExactAccumulator::new();
+            for &v in xs {
+                acc.add(v);
+            }
+            let sum = acc.finalize_checked().unwrap();
+            let nf = xs.len() as f64;
+            let m0 = sum / nf;
+            let mut corr = ExactAccumulator::new();
+            for &v in xs {
+                let (h, l) = two_sum(v, -m0);
+                corr.add(h);
+                corr.add(l);
+            }
+            let delta = corr.finalize_checked().unwrap() / nf;
+            let mu = m0 + delta;
+            let mut contribs = Vec::with_capacity(xs.len());
+            for &v in xs {
+                let mut r_acc = ExactAccumulator::new();
+                let (h, l) = two_sum(v, -m0);
+                r_acc.add(h);
+                r_acc.add(l);
+                r_acc.add(-delta);
+                contribs.push(r_acc.finalize_checked().unwrap() / nf);
+            }
+            (mu, contribs)
+        };
+
+        // 1. Ordinary 1,503-element (non-multiple of 4) autocorrelated series.
+        let n = 1_503usize;
+        let mut base = Vec::with_capacity(n);
+        let mut cur = 0.0_f64;
+        for i in 0..n {
+            let eps = ((i as f64) * 0.731_9).sin() + 0.35 * ((i as f64) * 1.913_7).cos();
+            cur = 0.6 * cur + eps;
+            base.push(1.5 + cur);
+        }
+        let (ref_mu, ref_c) = exact_ref(&base);
+        let parts = mean_estimate_parts(&base).unwrap();
+        let res_parts = accurate_mean_and_residuals(&base).unwrap();
+        assert!((parts.mean - ref_mu).abs() <= 2.0 * f64::EPSILON * ref_mu.abs());
+        assert!(
+            (accurate_mean(&base).unwrap() - ref_mu).abs() <= 2.0 * f64::EPSILON * ref_mu.abs()
+        );
+        assert_eq!(parts.contributions.len(), n);
+        for i in 0..n {
+            let diff = (parts.contributions[i] - ref_c[i]).abs();
+            assert!(
+                diff <= 8.0 * f64::EPSILON * ref_c[i].abs().max(1.0 / (n as f64)),
+                "base contrib mismatch at {i}: got={}, ref={}, diff={diff:.3e}",
+                parts.contributions[i],
+                ref_c[i]
+            );
+            let r_diff = (res_parts.residuals[i] / (n as f64) - ref_c[i]).abs();
+            assert!(r_diff <= 8.0 * f64::EPSILON * ref_c[i].abs().max(1.0 / (n as f64)));
+        }
+
+        // 2. Large shifts (+1e7, +2^24, +2^48) preserve exact two-part center and contributions.
+        for shift in [1.0e7_f64, 16_777_216.0_f64, 2.0_f64.powi(48)] {
+            let shifted: Vec<f64> = base.iter().map(|&v| v + shift).collect();
+            let (s_mu, s_c) = exact_ref(&shifted);
+            let s_parts = mean_estimate_parts(&shifted).unwrap();
+            assert!(
+                (s_parts.mean - s_mu).abs() <= 2.0 * f64::EPSILON * s_mu.abs(),
+                "shift={shift:e}: got={}, ref={s_mu}",
+                s_parts.mean
+            );
+            for i in 0..n {
+                let diff = (s_parts.contributions[i] - s_c[i]).abs();
+                assert!(
+                    diff <= 16.0 * f64::EPSILON * s_c[i].abs().max(1.0 / (n as f64)),
+                    "shift={shift:e} contrib mismatch at {i}: diff={diff:.3e}"
+                );
+            }
+        }
+
+        // 3. Extreme normal scales (1e-140, 1e140) and subnormal scale (2^-1030).
+        for scale in [1.0e-140_f64, 1.0e140_f64] {
+            let scaled: Vec<f64> = base.iter().map(|&v| v * scale).collect();
+            let s_parts = mean_estimate_parts(&scaled).unwrap();
+            assert!((s_parts.mean / (ref_mu * scale) - 1.0).abs() <= 1e-14);
+            for i in 0..n {
+                let err = (s_parts.contributions[i] - ref_c[i] * scale).abs();
+                assert!(err <= 1e-13 * scale);
+            }
+        }
+        let sub = f64::from_bits(1_u64 << 44); // 2^-1030 (subnormal)
+        assert!(sub.is_subnormal());
+        let sub_xs = [sub, 3.0 * sub, 5.0 * sub, 7.0 * sub];
+        let sub_parts = mean_estimate_parts(&sub_xs).unwrap();
+        assert!((sub_parts.mean / (4.0 * sub) - 1.0).abs() < 1e-6);
+
+        // 4. Exact zero mean and non-finite exact-index rejections.
+        let zero_mean = [-3.0, -1.0, 1.0, 3.0, -2.0, 2.0];
+        let zm = mean_estimate_parts(&zero_mean).unwrap();
+        assert_eq!(zm.mean, 0.0);
+        assert_eq!(zm.mean_lo, 0.0);
+
+        let mut with_nan = base.clone();
+        with_nan[777] = f64::NAN;
+        assert!(matches!(
+            mean_estimate_parts(&with_nan),
+            Err(SoError::NonFiniteInput { index: 777, .. })
+        ));
+        let mut with_inf = base.clone();
+        with_inf[1_501] = f64::NEG_INFINITY;
+        assert!(matches!(
+            mean_estimate_parts(&with_inf),
+            Err(SoError::NonFiniteInput { index: 1_501, .. })
         ));
     }
 }

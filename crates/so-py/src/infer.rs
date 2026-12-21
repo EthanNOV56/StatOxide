@@ -55,13 +55,23 @@ const MAX_EXACT_F64_INT: i64 = 1_i64 << 53;
 // ============================================================================
 
 fn parse_infer_hac_kernel(name: &str) -> PyResult<HacKernel> {
-    match name.to_ascii_lowercase().as_str() {
-        "bartlett" | "newey_west" | "newey-west" => Ok(HacKernel::Bartlett),
-        "parzen" => Ok(HacKernel::Parzen),
-        "quadratic_spectral" | "quadratic-spectral" | "qs" => Ok(HacKernel::QuadraticSpectral),
-        other => Err(so_err_to_py(SoError::InvalidInput(format!(
+    if name.eq_ignore_ascii_case("bartlett")
+        || name.eq_ignore_ascii_case("newey_west")
+        || name.eq_ignore_ascii_case("newey-west")
+    {
+        Ok(HacKernel::Bartlett)
+    } else if name.eq_ignore_ascii_case("parzen") {
+        Ok(HacKernel::Parzen)
+    } else if name.eq_ignore_ascii_case("quadratic_spectral")
+        || name.eq_ignore_ascii_case("quadratic-spectral")
+        || name.eq_ignore_ascii_case("qs")
+    {
+        Ok(HacKernel::QuadraticSpectral)
+    } else {
+        let other = name.to_ascii_lowercase();
+        Err(so_err_to_py(SoError::InvalidInput(format!(
             "invalid HAC kernel '{other}' (expected 'bartlett', 'parzen', or 'quadratic_spectral'/'qs')"
-        )))),
+        ))))
     }
 }
 
@@ -74,80 +84,91 @@ fn parse_infer_request(
     bandwidth: Option<&Bound<'_, PyAny>>,
     auto: Option<&str>,
 ) -> PyResult<InferenceRequest> {
-    let vcov_norm = vcov.to_ascii_lowercase();
     let has_lags = lags.is_some_and(|o| !o.is_none());
     let has_bw = bandwidth.is_some_and(|o| !o.is_none());
     let has_auto = auto.is_some();
 
-    let design = match vcov_norm.as_str() {
-        "hc0" | "cr0" => {
-            if kernel.is_some() || has_lags || has_bw || has_auto {
-                return Err(so_err_to_py(SoError::InvalidInput(format!(
-                    "HAC parameters (kernel, lags, bandwidth, auto) are not valid when vcov='{vcov_norm}'"
-                ))));
-            }
-            if vcov_norm == "hc0" {
-                InferenceVcov::Hc0
-            } else {
-                InferenceVcov::Cr0
-            }
-        }
-        "hac" | "driscoll_kraay" | "driscoll-kraay" => {
-            let k = match kernel {
-                None => HacKernel::Bartlett,
-                Some(name) => parse_infer_hac_kernel(name)?,
-            };
-            let n_specs = usize::from(has_lags) + usize::from(has_bw) + usize::from(has_auto);
-            if n_specs == 0 {
-                return Err(so_err_to_py(SoError::InvalidInput(format!(
-                    "vcov='{vcov_norm}' requires exactly one of `lags`, `bandwidth`, or `auto`"
-                ))));
-            }
-            if n_specs > 1 {
-                return Err(so_err_to_py(SoError::InvalidInput(format!(
-                    "vcov='{vcov_norm}' accepts at most one of `lags`, `bandwidth`, or `auto` (mutually exclusive)"
-                ))));
-            }
-            let bw = if let Some(l_obj) = lags
-                && !l_obj.is_none()
-            {
-                HacBandwidth::FixedLags(extract_strict_nonneg_usize(l_obj, "lags")?)
-            } else if let Some(b_obj) = bandwidth
-                && !b_obj.is_none()
-            {
-                HacBandwidth::FixedBandwidth(extract_strict_scalar_f64(b_obj, "bandwidth")?)
-            } else if let Some(auto_name) = auto {
-                match auto_name.to_ascii_lowercase().as_str() {
-                    "nw94" | "newey_west_1994" | "newey-west-1994" => {
-                        HacBandwidth::AutoNeweyWest1994
-                    }
-                    "andrews" | "andrews_1991" | "andrews-1991" => HacBandwidth::AutoAndrews1991,
-                    other => {
-                        return Err(so_err_to_py(SoError::InvalidInput(format!(
-                            "invalid HAC auto bandwidth rule '{other}' (expected 'nw94'/'newey_west_1994' or 'andrews'/'andrews_1991')"
-                        ))));
-                    }
-                }
-            } else {
-                return Err(so_err_to_py(SoError::InvalidInput(format!(
-                    "vcov='{vcov_norm}' requires one of `lags`, `bandwidth`, or `auto`"
-                ))));
-            };
-            let spec = HacSpec {
-                kernel: k,
-                bandwidth: bw,
-            };
-            if vcov_norm == "hac" {
-                InferenceVcov::Hac(spec)
-            } else {
-                InferenceVcov::DriscollKraay(spec)
-            }
-        }
-        other => {
-            return Err(so_err_to_py(SoError::UnsupportedOperation(format!(
-                "so-infer supports 'hc0', 'cr0', 'hac', and 'driscoll_kraay'; got '{other}'"
+    let is_hc0 = vcov.eq_ignore_ascii_case("hc0");
+    let is_cr0 = vcov.eq_ignore_ascii_case("cr0");
+    let is_hac = vcov.eq_ignore_ascii_case("hac");
+    let is_dk =
+        vcov.eq_ignore_ascii_case("driscoll_kraay") || vcov.eq_ignore_ascii_case("driscoll-kraay");
+
+    let design = if is_hc0 || is_cr0 {
+        if kernel.is_some() || has_lags || has_bw || has_auto {
+            let vcov_norm = vcov.to_ascii_lowercase();
+            return Err(so_err_to_py(SoError::InvalidInput(format!(
+                "HAC parameters (kernel, lags, bandwidth, auto) are not valid when vcov='{vcov_norm}'"
             ))));
         }
+        if is_hc0 {
+            InferenceVcov::Hc0
+        } else {
+            InferenceVcov::Cr0
+        }
+    } else if is_hac || is_dk {
+        let k = match kernel {
+            None => HacKernel::Bartlett,
+            Some(name) => parse_infer_hac_kernel(name)?,
+        };
+        let n_specs = usize::from(has_lags) + usize::from(has_bw) + usize::from(has_auto);
+        if n_specs == 0 {
+            let vcov_norm = vcov.to_ascii_lowercase();
+            return Err(so_err_to_py(SoError::InvalidInput(format!(
+                "vcov='{vcov_norm}' requires exactly one of `lags`, `bandwidth`, or `auto`"
+            ))));
+        }
+        if n_specs > 1 {
+            let vcov_norm = vcov.to_ascii_lowercase();
+            return Err(so_err_to_py(SoError::InvalidInput(format!(
+                "vcov='{vcov_norm}' accepts at most one of `lags`, `bandwidth`, or `auto` (mutually exclusive)"
+            ))));
+        }
+        let bw = if let Some(l_obj) = lags
+            && !l_obj.is_none()
+        {
+            HacBandwidth::FixedLags(extract_strict_nonneg_usize(l_obj, "lags")?)
+        } else if let Some(b_obj) = bandwidth
+            && !b_obj.is_none()
+        {
+            HacBandwidth::FixedBandwidth(extract_strict_scalar_f64(b_obj, "bandwidth")?)
+        } else if let Some(auto_name) = auto {
+            if auto_name.eq_ignore_ascii_case("nw94")
+                || auto_name.eq_ignore_ascii_case("newey_west_1994")
+                || auto_name.eq_ignore_ascii_case("newey-west-1994")
+            {
+                HacBandwidth::AutoNeweyWest1994
+            } else if auto_name.eq_ignore_ascii_case("andrews")
+                || auto_name.eq_ignore_ascii_case("andrews_1991")
+                || auto_name.eq_ignore_ascii_case("andrews-1991")
+            {
+                HacBandwidth::AutoAndrews1991
+            } else {
+                let auto_norm = auto_name.to_ascii_lowercase();
+                return Err(so_err_to_py(SoError::InvalidInput(format!(
+                    "invalid HAC auto bandwidth rule '{auto_norm}' (expected 'nw94'/'newey_west_1994' or 'andrews'/'andrews_1991')"
+                ))));
+            }
+        } else {
+            let vcov_norm = vcov.to_ascii_lowercase();
+            return Err(so_err_to_py(SoError::InvalidInput(format!(
+                "vcov='{vcov_norm}' requires one of `lags`, `bandwidth`, or `auto`"
+            ))));
+        };
+        let spec = HacSpec {
+            kernel: k,
+            bandwidth: bw,
+        };
+        if is_hac {
+            InferenceVcov::Hac(spec)
+        } else {
+            InferenceVcov::DriscollKraay(spec)
+        }
+    } else {
+        let vcov_norm = vcov.to_ascii_lowercase();
+        return Err(so_err_to_py(SoError::UnsupportedOperation(format!(
+            "so-infer supports 'hc0', 'cr0', 'hac', and 'driscoll_kraay'; got '{vcov_norm}'"
+        ))));
     };
 
     Ok(InferenceRequest::new(design)
@@ -372,6 +393,37 @@ fn status_str(status: InferenceStatus) -> &'static str {
         InferenceStatus::Ok => "ok",
         InferenceStatus::Degenerate => "degenerate",
         InferenceStatus::UnstableDenominator => "unstable_denominator",
+    }
+}
+
+/// Zero-copy holder for a strict non-missing 1D `i64` input (borrowed contiguous `int64`
+/// NumPy buffer or owned fallback via [`extract_strict_i64_vec`]).
+enum Array1StrictI64<'py> {
+    Borrowed(PyReadonlyArray1<'py, i64>),
+    Owned(Vec<i64>),
+}
+
+impl<'py> Array1StrictI64<'py> {
+    fn extract(obj: &Bound<'py, PyAny>, name: &str) -> PyResult<Self> {
+        reject_numpy_masked(obj, name)?;
+        if let Ok(arr) = obj.extract::<PyReadonlyArray1<'py, i64>>() {
+            if arr.as_slice().is_ok() {
+                return Ok(Self::Borrowed(arr));
+            }
+            return Ok(Self::Owned(arr.as_array().iter().copied().collect()));
+        }
+        extract_strict_i64_vec(obj, name).map(Self::Owned)
+    }
+
+    fn as_slice(&self) -> PyResult<&[i64]> {
+        match self {
+            Self::Borrowed(arr) => arr.as_slice().map_err(|e| {
+                so_err_to_py(SoError::InvalidInput(format!(
+                    "non-contiguous 1D i64 array: {e}"
+                )))
+            }),
+            Self::Owned(v) => Ok(v.as_slice()),
+        }
     }
 }
 
@@ -812,6 +864,21 @@ fn validate_py_numeric_scalar(elem: &Bound<'_, PyAny>, name: &str) -> PyResult<(
         }
     }
     Ok(())
+}
+
+/// Fast-path strict 1D `float64` extraction borrowing contiguous NumPy `float64` arrays
+/// zero-copy in O(1) without Python `dtype` attribute lookups, while delegating all non-`f64`
+/// inputs to [`validate_numeric_py_input`] + [`Array1F64::extract`] for identical validation.
+fn extract_strict_1d_f64<'py>(obj: &Bound<'py, PyAny>, name: &str) -> PyResult<Array1F64<'py>> {
+    reject_numpy_masked(obj, name)?;
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'py, f64>>() {
+        if arr.as_slice().is_ok() {
+            return Ok(Array1F64::Borrowed(arr));
+        }
+        return Ok(Array1F64::Owned(arr.as_array().iter().copied().collect()));
+    }
+    validate_numeric_py_input(obj, name)?;
+    Array1F64::extract(obj)
 }
 
 /// Reject masked arrays, boolean 1D/2D inputs, and lossy 64-bit integers exceeding ±2^53
@@ -1731,7 +1798,7 @@ impl PySample {
 
     #[getter]
     fn has_time_axis(&self) -> bool {
-        self.root.time_axis().is_some()
+        self.root.has_time_axis()
     }
 
     /// Construct a nominal-identity [`ResamplingPlan`] over this `Sample`'s selected rows.
@@ -1995,8 +2062,7 @@ impl PySample {
     /// Compute the sample mean [`Estimate`] directly from a 1D numeric array `y` aligned with
     /// this `Sample`'s selected rows.
     fn mean_values(&self, py: Python<'_>, y: &Bound<'_, PyAny>) -> PyResult<PyEstimate> {
-        validate_numeric_py_input(y, "y")?;
-        let y_arr = Array1F64::extract(y)?;
+        let y_arr = extract_strict_1d_f64(y, "y")?;
         let y_slice = y_arr.as_slice()?;
         let est = py
             .detach(|| mean_estimate(&self.rows, y_slice))
@@ -4657,19 +4723,28 @@ fn sample_from_ids(
     cluster_ids: Option<&Bound<'_, PyAny>>,
     time_ids: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PySample> {
-    let ids = extract_strict_i64_vec(unit_ids, "unit_ids")?;
+    let ids = Array1StrictI64::extract(unit_ids, "unit_ids")?;
     let clusters = match cluster_ids {
-        Some(obj) if !obj.is_none() => Some(extract_strict_i64_vec(obj, "cluster_ids")?),
+        Some(obj) if !obj.is_none() => Some(Array1StrictI64::extract(obj, "cluster_ids")?),
         _ => None,
     };
     let times = match time_ids {
-        Some(obj) if !obj.is_none() => Some(extract_strict_i64_vec(obj, "time_ids")?),
+        Some(obj) if !obj.is_none() => Some(Array1StrictI64::extract(obj, "time_ids")?),
         _ => None,
+    };
+    let ids_slice = ids.as_slice()?;
+    let clusters_slice = match clusters.as_ref() {
+        Some(c) => Some(c.as_slice()?),
+        None => None,
+    };
+    let times_slice = match times.as_ref() {
+        Some(t) => Some(t.as_slice()?),
+        None => None,
     };
     let root = py
         .detach(|| {
-            let s = Sample::new(&ids, clusters.as_deref())?;
-            match times.as_deref() {
+            let s = Sample::new(ids_slice, clusters_slice)?;
+            match times_slice {
                 Some(ts) => s.with_time_axis(ts),
                 None => Ok(s),
             }

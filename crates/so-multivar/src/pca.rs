@@ -11,13 +11,16 @@
 
 use std::f64::consts::PI;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, SoRng, validate_non_negative, validate_positive};
 use so_dist::{ChiSquared, ContinuousDist, FisherF};
 use so_linalg::{
-    CholeskySolver, LowRankPlusDiag, LuSolver, Mat, MatRef, SvdSolver, SymEigSolver, Workspace,
-    frobenius_norm, gram_xtx, map_error, mat_axpy_in_place, mat_mul, mat_mul_t, mat_scal_in_place,
-    mat_sub, syrk_plus_diag_into, validate_finite_mat,
+    CholeskySolver, L2NormAccumulator, LowRankPlusDiag, LuSolver, Mat, MatMut, MatRef, Par,
+    ProductWorkspace, SvdSolver, SymEigSolver, Workspace, accurate_mean_and_residuals,
+    frobenius_norm, gram_xtx, map_error, mat_axpy_in_place, mat_max_abs, mat_mul, mat_mul_t,
+    mat_scal_in_place, mat_sub, pow2_exponent, scale_by_pow2_exp, syrk_plus_diag_into, two_sum,
+    validate_finite_mat,
 };
 use so_optim::{
     Bounds, CoordinateDescentConfig, DiffObjective, LbfgsConfig, OptimConfig, ScalarObjective,
@@ -220,7 +223,7 @@ impl RandomizedPca {
     /// Fit randomized PCA using Halko–Martinsson–Tropp Algorithm 4.4.
     ///
     /// Uses Gaussian test matrix of width $l = \min(\min(n, p), K + \text{n\_oversamples})$
-    /// and `n_power_iter` QR-reorthogonalized subspace iterations seeded deterministically by `seed`.
+    /// and `n_power_iter` stabilized subspace iterations seeded deterministically by `seed`.
     ///
     /// # Errors
     ///
@@ -233,9 +236,41 @@ impl RandomizedPca {
         n_power_iter: usize,
         seed: u64,
     ) -> SoResult<Self> {
-        validate_data_mat("RandomizedPca::fit", x, 2, 1)?;
+        Self::fit_impl(x, n_components, n_oversamples, n_power_iter, seed, true)
+    }
+
+    fn fit_impl(
+        x: MatRef<'_, f64>,
+        n_components: usize,
+        n_oversamples: usize,
+        n_power_iter: usize,
+        seed: u64,
+        allow_parallel: bool,
+    ) -> SoResult<Self> {
         let n = x.nrows();
         let p = x.ncols();
+        if p < 1 {
+            return Err(SoError::InvalidInput(format!(
+                "RandomizedPca::fit: need at least 1 column(s), got {p}"
+            )));
+        }
+        if n < 2 {
+            return Err(SoError::InsufficientObservations {
+                context: "RandomizedPca::fit".to_owned(),
+                required: 2,
+                actual: n,
+            });
+        }
+
+        // Pass 1: fused layout-aware finiteness check, column sums, and global max-abs.
+        let (total_sums, mut max_abs) = rpca_pass1(x, allow_parallel)?;
+        let sums_finite = total_sums.iter().all(|v| v.is_finite());
+        if !sums_finite {
+            // Distinguishes NaN/±Inf (canonical NonFiniteInput) from finite overflow (e.g. 1e306).
+            validate_finite_mat("RandomizedPca::fit", x)?;
+            max_abs = mat_max_abs(x)?;
+        }
+
         let max_k = n.min(p);
         if n_components == 0 || n_components > max_k {
             return Err(SoError::InvalidInput(format!(
@@ -243,53 +278,133 @@ impl RandomizedPca {
             )));
         }
 
-        let (x_c, mean, _) = center_and_scale("RandomizedPca::fit", x, false)?;
-        let denom = (n - 1) as f64;
-        let fnorm = frobenius_norm(x_c.as_ref())?;
-        let total_variance = (fnorm * fnorm) / denom;
-
-        let l = (n_components.saturating_add(n_oversamples)).min(max_k);
-        let mut rng = SoRng::seed(seed);
-        let omega = Mat::from_fn(p, l, |_, _| rng.standard_normal());
-
-        let y0 = mat_mul(x_c.as_ref(), omega.as_ref())?;
-        let mut q = so_linalg::ordered_q_columns(y0.as_ref(), 0..y0.ncols(), None)?;
-
-        for _ in 0..n_power_iter {
-            let z = mat_mul(x_c.as_ref().transpose(), q.as_ref())?;
-            let q_z = so_linalg::ordered_q_columns(z.as_ref(), 0..z.ncols(), None)?;
-            let y = mat_mul(x_c.as_ref(), q_z.as_ref())?;
-            q = so_linalg::ordered_q_columns(y.as_ref(), 0..y.ncols(), None)?;
+        if max_abs == 0.0 {
+            return zero_rpca_result(n, p, n_components, vec![0.0_f64; p]);
         }
 
-        let b = mat_mul(q.as_ref().transpose(), x_c.as_ref())?;
-        let svd_b = SvdSolver::factor_thin(b.as_ref())?;
-        let u_full = mat_mul(q.as_ref(), svd_b.u())?;
-        let v_full = svd_b.v();
-        let sv_all = svd_b.singular_values();
+        let nf = n as f64;
+        let denom = (n - 1) as f64;
+        let (mean, total_sse_scaled, scale_exp, explicit_mat) =
+            if !sums_finite || !(RPCA_SAFE_SCALE_LO..=RPCA_SAFE_SCALE_HI).contains(&max_abs) {
+                let exp = pow2_exponent(max_abs);
+                let (x_c, mean, total_sse, any_nonzero) =
+                    rpca_build_scaled_centered(x, exp, allow_parallel)?;
+                if !any_nonzero {
+                    return zero_rpca_result(n, p, n_components, mean);
+                }
+                let total_sse = if total_sse == 0.0 {
+                    let fnorm = frobenius_norm(x_c.as_ref())?;
+                    fnorm * fnorm
+                } else {
+                    total_sse
+                };
+                if total_sse == 0.0 {
+                    return zero_rpca_result(n, p, n_components, mean);
+                }
+                (mean, total_sse, exp, Some(x_c))
+            } else {
+                // Pass 2: shifted residual refinement for two-part (mean_hi, mean_lo) and column SSE.
+                let m0: Vec<f64> = total_sums.iter().map(|&s| s / nf).collect();
+                let (corr, s2) = rpca_pass2(x, &m0, allow_parallel)?;
+                let mut mean = vec![0.0_f64; p];
+                let mut mean_lo = vec![0.0_f64; p];
+                let mut col_sse = vec![0.0_f64; p];
+                for j in 0..p {
+                    let (mh, ml) = two_sum(m0[j], corr[j] / nf);
+                    mean[j] = mh;
+                    mean_lo[j] = ml;
+                    col_sse[j] = (s2[j] - (corr[j] * corr[j]) / nf).max(0.0);
+                }
+                // Implicit centering X_c = X - 1 * mu^T is guaranteed to lose < 0.3 bits by
+                // Cauchy-Schwarz whenever mean[j]^2 <= 0.25 * var[j] for every column j.
+                let can_implicit = (0..p).all(|j| mean[j] * mean[j] <= 0.25 * (col_sse[j] / nf));
+                if can_implicit {
+                    let total_sse: f64 = col_sse.iter().sum();
+                    if total_sse == 0.0 {
+                        return zero_rpca_result(n, p, n_components, mean);
+                    }
+                    (mean, total_sse, 0_i32, None)
+                } else {
+                    let (x_c, total_sse) =
+                        rpca_build_explicit_centered(x, &mean, &mean_lo, allow_parallel)?;
+                    if total_sse == 0.0 {
+                        return zero_rpca_result(n, p, n_components, mean);
+                    }
+                    (mean, total_sse, 0_i32, Some(x_c))
+                }
+            };
 
-        let mut u_k = Mat::from_fn(n, n_components, |i, j| u_full[(i, j)]);
-        let mut v_k = Mat::from_fn(p, n_components, |i, j| v_full[(i, j)]);
-        deterministic_sign_flip(&mut v_k, Some(&mut u_k));
+        let op = match explicit_mat {
+            Some(mat) => CenteredMatrix::Explicit(mat),
+            None => CenteredMatrix::Implicit { x, mean: &mean },
+        };
 
-        let singular_values: Vec<f64> = sv_all[..n_components].to_vec();
-        let explained_variance: Vec<f64> =
-            singular_values.iter().map(|&s| (s * s) / denom).collect();
-        let explained_variance_ratio: Vec<f64> = explained_variance
+        let l = (n_components.saturating_add(n_oversamples)).min(max_k);
+        // Use Gram-accelerated subspace iteration when tall-skinny (n >= 2*p, p <= 1024)
+        // and either l == p (full right-space span) or q >= 1 with strictly fewer FLOPs
+        // than alternating HMT. Automatically falls back to un-squared Direct HMT whenever
+        // the spectrum is ill-conditioned or rank-deficient.
+        let use_gram = n >= 2 * p
+            && p <= 1024
+            && (l == p || (n_power_iter >= 1 && p + 2 * n_components < 4 * (n_power_iter + 1) * l));
+
+        let gram_fit = if use_gram {
+            rpca_try_fit_via_gram(&op, n_components, l, n_power_iter, seed, allow_parallel)?
+        } else {
+            None
+        };
+
+        let (sv_scaled, components, mut scores) = match gram_fit {
+            Some(res) => res,
+            None => {
+                rpca_fit_via_direct_hmt(&op, n_components, l, n_power_iter, seed, allow_parallel)?
+            }
+        };
+
+        let total_var_scaled = total_sse_scaled / denom;
+        let ev_scaled: Vec<f64> = sv_scaled.iter().map(|&s| (s * s) / denom).collect();
+        let explained_variance_ratio: Vec<f64> = ev_scaled
             .iter()
             .map(|&ev| {
-                if total_variance > 0.0 {
-                    ev / total_variance
+                if total_var_scaled > 0.0 {
+                    ev / total_var_scaled
                 } else {
                     0.0
                 }
             })
             .collect();
 
-        let scores = Mat::from_fn(n, n_components, |i, j| u_k[(i, j)] * singular_values[j]);
-        let loadings = Mat::from_fn(p, n_components, |i, j| {
-            v_k[(i, j)] * explained_variance[j].sqrt()
-        });
+        let (singular_values, explained_variance, total_variance, loadings) = if scale_exp == 0 {
+            let loadings = Mat::from_fn(p, n_components, |i, j| {
+                components[(i, j)] * ev_scaled[j].sqrt()
+            });
+            (sv_scaled, ev_scaled, total_var_scaled, loadings)
+        } else {
+            let exp2 = scale_exp.saturating_mul(2);
+            let singular_values: Vec<f64> = sv_scaled
+                .iter()
+                .map(|&s| scale_by_pow2_exp(s, scale_exp))
+                .collect();
+            let explained_variance: Vec<f64> = ev_scaled
+                .iter()
+                .map(|&ev| scale_by_pow2_exp(ev, exp2))
+                .collect();
+            let total_variance = scale_by_pow2_exp(total_var_scaled, exp2);
+            let loading_scales: Vec<f64> = ev_scaled
+                .iter()
+                .map(|&ev| scale_by_pow2_exp(ev.sqrt(), scale_exp))
+                .collect();
+            let loadings = Mat::from_fn(p, n_components, |i, j| {
+                components[(i, j)] * loading_scales[j]
+            });
+            rpca_scale_mat_pow2_in_place(&mut scores, scale_exp);
+            (
+                singular_values,
+                explained_variance,
+                total_variance,
+                loadings,
+            )
+        };
 
         Ok(Self {
             n_obs: n,
@@ -300,7 +415,7 @@ impl RandomizedPca {
             explained_variance,
             explained_variance_ratio,
             total_variance,
-            components: v_k,
+            components,
             scores,
             loadings,
         })
@@ -1883,5 +1998,1915 @@ impl Cca {
             mat_mul(xc.as_ref(), self.x_weights.as_ref())?,
             mat_mul(yc.as_ref(), self.y_weights.as_ref())?,
         ))
+    }
+}
+
+// ============================================================================
+// Internal RandomizedPca Kernels (Layout-Aware, Deterministic 1T == 4T)
+// ============================================================================
+
+/// Fixed row-chunk size matching LinearSpan's `KC = 256` BLIS depth panel for L2 cache
+/// residency, balanced 4-thread scheduling, and 0-ULP `1T == 4T` determinism.
+const RPCA_CHUNK_ROWS: usize = 256;
+
+/// Exact binary64 powers of two `(2^-150, 2^150)` inside which Gram products and
+/// sum-of-squares reductions never overflow or hit subnormal underflow.
+const RPCA_SAFE_SCALE_LO: f64 = f64::from_bits(((1023 - 150) as u64) << 52);
+const RPCA_SAFE_SCALE_HI: f64 = f64::from_bits(((1023 + 150) as u64) << 52);
+
+#[inline]
+fn rpca_should_parallelize(allow_parallel: bool, work: usize, threshold: usize) -> bool {
+    if !allow_parallel || work < threshold || rayon::current_thread_index().is_some() {
+        return false;
+    }
+    match so_linalg::get_global_parallelism() {
+        Par::Seq | Par::Threads(0 | 1) => false,
+        Par::Auto => rayon::current_num_threads() > 1,
+        Par::Threads(_) => true,
+    }
+}
+
+fn zero_rpca_result(
+    n: usize,
+    p: usize,
+    n_components: usize,
+    mean: Vec<f64>,
+) -> SoResult<RandomizedPca> {
+    let scores = Mat::from_row_major_vec(
+        vec![0.0_f64; n.saturating_mul(n_components)],
+        n,
+        n_components,
+    )
+    .map_err(map_error)?;
+    Ok(RandomizedPca {
+        n_obs: n,
+        n_features: p,
+        n_components,
+        mean,
+        singular_values: vec![0.0_f64; n_components],
+        explained_variance: vec![0.0_f64; n_components],
+        explained_variance_ratio: vec![0.0_f64; n_components],
+        total_variance: 0.0,
+        components: Mat::identity(p, n_components),
+        scores,
+        loadings: Mat::zeros(p, n_components),
+    })
+}
+
+fn rpca_scale_mat_pow2_in_place(m: &mut Mat<f64>, exp: i32) {
+    if exp == 0 || m.is_empty() {
+        return;
+    }
+    if let Some(flat) = m.try_as_row_major_slice_mut() {
+        for v in flat {
+            *v = scale_by_pow2_exp(*v, exp);
+        }
+        return;
+    }
+    if let Some(flat) = m.try_as_col_major_slice_mut() {
+        for v in flat {
+            *v = scale_by_pow2_exp(*v, exp);
+        }
+        return;
+    }
+    let nrows = m.nrows();
+    let ncols = m.ncols();
+    for j in 0..ncols {
+        for i in 0..nrows {
+            m[(i, j)] = scale_by_pow2_exp(m[(i, j)], exp);
+        }
+    }
+}
+
+/// Pass 1: fused layout-aware scan accumulating per-column sums and global `max_abs`
+/// in fixed `RPCA_CHUNK_ROWS` blocks for 0-ULP `1T == 4T` determinism.
+fn rpca_pass1(x: MatRef<'_, f64>, allow_parallel: bool) -> SoResult<(Vec<f64>, f64)> {
+    let n = x.nrows();
+    let p = x.ncols();
+    let num_chunks = n.div_ceil(RPCA_CHUNK_ROWS);
+    let work = n.saturating_mul(p);
+
+    let scan_chunk = |c: usize| -> SoResult<(Vec<f64>, f64)> {
+        let r0 = c * RPCA_CHUNK_ROWS;
+        let len = RPCA_CHUNK_ROWS.min(n - r0);
+        let sub = x.subrows(r0, len).map_err(map_error)?;
+        let mut sums = vec![0.0_f64; p];
+        let mut max_abs = 0.0_f64;
+        if let Some((data, row_stride)) = sub.try_strided_row_major() {
+            let mut col_max = vec![0.0_f64; p];
+            for i in 0..len {
+                let row = &data[i * row_stride..i * row_stride + p];
+                for j in 0..p {
+                    let v = row[j];
+                    sums[j] += v;
+                    let av = v.abs();
+                    if av > col_max[j] {
+                        col_max[j] = av;
+                    }
+                }
+            }
+            for &cm in &col_max {
+                if cm > max_abs {
+                    max_abs = cm;
+                }
+            }
+        } else if let Some((data, col_stride)) = sub.try_strided_col_major() {
+            for (j, sum_slot) in sums.iter_mut().enumerate() {
+                let col = &data[j * col_stride..j * col_stride + len];
+                let (chunks, rem) = col.as_chunks::<4>();
+                let (mut s0, mut s1, mut s2, mut s3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+                let (mut m0, mut m1, mut m2, mut m3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+                for &[v0, v1, v2, v3] in chunks {
+                    s0 += v0;
+                    s1 += v1;
+                    s2 += v2;
+                    s3 += v3;
+                    let a0 = v0.abs();
+                    let a1 = v1.abs();
+                    let a2 = v2.abs();
+                    let a3 = v3.abs();
+                    if a0 > m0 {
+                        m0 = a0;
+                    }
+                    if a1 > m1 {
+                        m1 = a1;
+                    }
+                    if a2 > m2 {
+                        m2 = a2;
+                    }
+                    if a3 > m3 {
+                        m3 = a3;
+                    }
+                }
+                let mut s_rem = 0.0_f64;
+                let mut m_rem = m0.max(m1).max(m2.max(m3));
+                for &v in rem {
+                    s_rem += v;
+                    let av = v.abs();
+                    if av > m_rem {
+                        m_rem = av;
+                    }
+                }
+                *sum_slot = ((s0 + s1) + (s2 + s3)) + s_rem;
+                if m_rem > max_abs {
+                    max_abs = m_rem;
+                }
+            }
+        } else {
+            for (j, sum_slot) in sums.iter_mut().enumerate() {
+                let mut s = 0.0_f64;
+                for i in 0..len {
+                    let v = sub[(i, j)];
+                    s += v;
+                    let av = v.abs();
+                    if av > max_abs {
+                        max_abs = av;
+                    }
+                }
+                *sum_slot = s;
+            }
+        }
+        Ok((sums, max_abs))
+    };
+
+    let partials: Vec<(Vec<f64>, f64)> =
+        if num_chunks > 1 && rpca_should_parallelize(allow_parallel, work, 32_768) {
+            (0..num_chunks)
+                .into_par_iter()
+                .map(scan_chunk)
+                .collect::<SoResult<Vec<_>>>()?
+        } else {
+            (0..num_chunks)
+                .map(scan_chunk)
+                .collect::<SoResult<Vec<_>>>()?
+        };
+
+    let mut total_sums = vec![0.0_f64; p];
+    let mut max_abs = 0.0_f64;
+    for (chunk_sums, chunk_max) in partials {
+        for (dst, &src) in total_sums.iter_mut().zip(chunk_sums.iter()) {
+            *dst += src;
+        }
+        if chunk_max > max_abs {
+            max_abs = chunk_max;
+        }
+    }
+    Ok((total_sums, max_abs))
+}
+
+/// Pass 2: shifted residual refinement `corr[j] = sum_i (x_{ij} - m0[j])` and
+/// `s2[j] = sum_i (x_{ij} - m0[j])^2` in fixed `RPCA_CHUNK_ROWS` blocks.
+fn rpca_pass2(
+    x: MatRef<'_, f64>,
+    m0: &[f64],
+    allow_parallel: bool,
+) -> SoResult<(Vec<f64>, Vec<f64>)> {
+    let n = x.nrows();
+    let p = x.ncols();
+    let num_chunks = n.div_ceil(RPCA_CHUNK_ROWS);
+    let work = n.saturating_mul(p);
+
+    let scan_chunk = |c: usize| -> SoResult<(Vec<f64>, Vec<f64>)> {
+        let r0 = c * RPCA_CHUNK_ROWS;
+        let len = RPCA_CHUNK_ROWS.min(n - r0);
+        let sub = x.subrows(r0, len).map_err(map_error)?;
+        let mut corr = vec![0.0_f64; p];
+        let mut s2 = vec![0.0_f64; p];
+        if let Some((data, row_stride)) = sub.try_strided_row_major() {
+            for i in 0..len {
+                let row = &data[i * row_stride..i * row_stride + p];
+                for j in 0..p {
+                    let d = row[j] - m0[j];
+                    corr[j] += d;
+                    s2[j] += d * d;
+                }
+            }
+        } else if let Some((data, col_stride)) = sub.try_strided_col_major() {
+            for j in 0..p {
+                let mj = m0[j];
+                let col = &data[j * col_stride..j * col_stride + len];
+                let (chunks, rem) = col.as_chunks::<4>();
+                let (mut c0, mut c1, mut c2, mut c3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+                let (mut q0, mut q1, mut q2, mut q3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+                for &[v0, v1, v2, v3] in chunks {
+                    let d0 = v0 - mj;
+                    let d1 = v1 - mj;
+                    let d2 = v2 - mj;
+                    let d3 = v3 - mj;
+                    c0 += d0;
+                    c1 += d1;
+                    c2 += d2;
+                    c3 += d3;
+                    q0 += d0 * d0;
+                    q1 += d1 * d1;
+                    q2 += d2 * d2;
+                    q3 += d3 * d3;
+                }
+                let mut c_rem = 0.0_f64;
+                let mut q_rem = 0.0_f64;
+                for &v in rem {
+                    let d = v - mj;
+                    c_rem += d;
+                    q_rem += d * d;
+                }
+                corr[j] = ((c0 + c1) + (c2 + c3)) + c_rem;
+                s2[j] = ((q0 + q1) + (q2 + q3)) + q_rem;
+            }
+        } else {
+            for j in 0..p {
+                let mj = m0[j];
+                let mut c_acc = 0.0_f64;
+                let mut q_acc = 0.0_f64;
+                for i in 0..len {
+                    let d = sub[(i, j)] - mj;
+                    c_acc += d;
+                    q_acc += d * d;
+                }
+                corr[j] = c_acc;
+                s2[j] = q_acc;
+            }
+        }
+        Ok((corr, s2))
+    };
+
+    let partials: Vec<(Vec<f64>, Vec<f64>)> =
+        if num_chunks > 1 && rpca_should_parallelize(allow_parallel, work, 32_768) {
+            (0..num_chunks)
+                .into_par_iter()
+                .map(scan_chunk)
+                .collect::<SoResult<Vec<_>>>()?
+        } else {
+            (0..num_chunks)
+                .map(scan_chunk)
+                .collect::<SoResult<Vec<_>>>()?
+        };
+
+    let mut corr_hi = vec![0.0_f64; p];
+    let mut corr_lo = vec![0.0_f64; p];
+    let mut s2_hi = vec![0.0_f64; p];
+    let mut s2_lo = vec![0.0_f64; p];
+    for (c_part, q_part) in partials {
+        for j in 0..p {
+            let (ch, ce) = two_sum(corr_hi[j], c_part[j]);
+            corr_hi[j] = ch;
+            corr_lo[j] += ce;
+            let (qh, qe) = two_sum(s2_hi[j], q_part[j]);
+            s2_hi[j] = qh;
+            s2_lo[j] += qe;
+        }
+    }
+    let corr = (0..p).map(|j| corr_hi[j] + corr_lo[j]).collect();
+    let s2 = (0..p).map(|j| s2_hi[j] + s2_lo[j]).collect();
+    Ok((corr, s2))
+}
+
+fn rpca_center_row_chunk(
+    x: MatRef<'_, f64>,
+    mean_hi: &[f64],
+    mean_lo: &[f64],
+    p: usize,
+    c: usize,
+    dst_slice: &mut [f64],
+) -> SoResult<(f64, f64)> {
+    let r0 = c * RPCA_CHUNK_ROWS;
+    let len = dst_slice.len() / p;
+    let sub = x.subrows(r0, len).map_err(map_error)?;
+    let mut hi = 0.0_f64;
+    let mut lo = 0.0_f64;
+    if let Some((src_data, row_stride)) = sub.try_strided_row_major() {
+        for i in 0..len {
+            let src_row = &src_data[i * row_stride..i * row_stride + p];
+            let dst_row = &mut dst_slice[i * p..(i + 1) * p];
+            for j in 0..p {
+                let d = (src_row[j] - mean_hi[j]) - mean_lo[j];
+                dst_row[j] = d;
+                let (s, e) = two_sum(hi, d * d);
+                hi = s;
+                lo += e;
+            }
+        }
+    } else {
+        for i in 0..len {
+            let dst_row = &mut dst_slice[i * p..(i + 1) * p];
+            for j in 0..p {
+                let d = (sub[(i, j)] - mean_hi[j]) - mean_lo[j];
+                dst_row[j] = d;
+                let (s, e) = two_sum(hi, d * d);
+                hi = s;
+                lo += e;
+            }
+        }
+    }
+    Ok((hi, lo))
+}
+
+fn rpca_center_col_chunk(
+    x: MatRef<'_, f64>,
+    mean_hi: &[f64],
+    mean_lo: &[f64],
+    j: usize,
+    dst_col: &mut [f64],
+) -> SoResult<(f64, f64)> {
+    let mh = mean_hi[j];
+    let ml = mean_lo[j];
+    let col = x.col(j).map_err(map_error)?;
+    let mut hi = 0.0_f64;
+    let mut lo = 0.0_f64;
+    if let Some(src_col) = col.try_as_col_major_slice() {
+        for (dst, &v) in dst_col.iter_mut().zip(src_col.iter()) {
+            let d = (v - mh) - ml;
+            *dst = d;
+            let (s, e) = two_sum(hi, d * d);
+            hi = s;
+            lo += e;
+        }
+    } else {
+        for (i, dst) in dst_col.iter_mut().enumerate() {
+            let d = (x[(i, j)] - mh) - ml;
+            *dst = d;
+            let (s, e) = two_sum(hi, d * d);
+            hi = s;
+            lo += e;
+        }
+    }
+    Ok((hi, lo))
+}
+
+/// Explicitly materialize centered `X_c` using two-part `(mean_hi, mean_lo)` subtraction,
+/// preserving the input layout (`RowMajor` stays `RowMajor`, `ColMajor`/strided produces
+/// `ColMajor`), and return `(X_c, exact_total_sse)`.
+fn rpca_build_explicit_centered(
+    x: MatRef<'_, f64>,
+    mean_hi: &[f64],
+    mean_lo: &[f64],
+    allow_parallel: bool,
+) -> SoResult<(Mat<f64>, f64)> {
+    let n = x.nrows();
+    let p = x.ncols();
+    let work = n.saturating_mul(p);
+
+    if x.is_row_major() {
+        let mut buf = vec![0.0_f64; work];
+        let chunk_elems = RPCA_CHUNK_ROWS.saturating_mul(p);
+        let num_chunks = n.div_ceil(RPCA_CHUNK_ROWS);
+
+        let chunk_sses: Vec<(f64, f64)> =
+            if num_chunks > 1 && rpca_should_parallelize(allow_parallel, work, 32_768) {
+                buf.par_chunks_mut(chunk_elems)
+                    .enumerate()
+                    .map(|(c, dst)| rpca_center_row_chunk(x, mean_hi, mean_lo, p, c, dst))
+                    .collect::<SoResult<Vec<_>>>()?
+            } else {
+                buf.chunks_mut(chunk_elems)
+                    .enumerate()
+                    .map(|(c, dst)| rpca_center_row_chunk(x, mean_hi, mean_lo, p, c, dst))
+                    .collect::<SoResult<Vec<_>>>()?
+            };
+
+        let mut total_hi = 0.0_f64;
+        let mut total_lo = 0.0_f64;
+        for (ch, cl) in chunk_sses {
+            let (s, e) = two_sum(total_hi, ch);
+            total_hi = s;
+            total_lo += e + cl;
+        }
+        let mat = Mat::from_row_major_vec(buf, n, p).map_err(map_error)?;
+        Ok((mat, (total_hi + total_lo).max(0.0)))
+    } else {
+        let mut buf = vec![0.0_f64; work];
+        let col_sses: Vec<(f64, f64)> =
+            if p > 1 && rpca_should_parallelize(allow_parallel, work, 32_768) {
+                buf.par_chunks_mut(n)
+                    .enumerate()
+                    .map(|(j, dst)| rpca_center_col_chunk(x, mean_hi, mean_lo, j, dst))
+                    .collect::<SoResult<Vec<_>>>()?
+            } else {
+                buf.chunks_mut(n)
+                    .enumerate()
+                    .map(|(j, dst)| rpca_center_col_chunk(x, mean_hi, mean_lo, j, dst))
+                    .collect::<SoResult<Vec<_>>>()?
+            };
+
+        let mut total_hi = 0.0_f64;
+        let mut total_lo = 0.0_f64;
+        for (ch, cl) in col_sses {
+            let (s, e) = two_sum(total_hi, ch);
+            total_hi = s;
+            total_lo += e + cl;
+        }
+        let mat = Mat::from_col_major_vec(buf, n, p).map_err(map_error)?;
+        Ok((mat, (total_hi + total_lo).max(0.0)))
+    }
+}
+
+fn rpca_scale_center_col(
+    x: MatRef<'_, f64>,
+    exp: i32,
+    inv_exp: i32,
+    j: usize,
+    dst_col: &mut [f64],
+) -> SoResult<(f64, f64, f64, bool)> {
+    let col = x.col(j).map_err(map_error)?;
+    if let Some(src_col) = col.try_as_col_major_slice() {
+        for (dst, &v) in dst_col.iter_mut().zip(src_col.iter()) {
+            *dst = scale_by_pow2_exp(v, inv_exp);
+        }
+    } else {
+        for (i, dst) in dst_col.iter_mut().enumerate() {
+            *dst = scale_by_pow2_exp(x[(i, j)], inv_exp);
+        }
+    }
+    let parts = accurate_mean_and_residuals(dst_col)?;
+    dst_col.copy_from_slice(&parts.residuals);
+    let mu_orig = scale_by_pow2_exp(parts.mean, exp) + scale_by_pow2_exp(parts.mean_lo, exp);
+    let mut hi = 0.0_f64;
+    let mut lo = 0.0_f64;
+    let mut any_nonzero = false;
+    for &d in dst_col.iter() {
+        if d != 0.0 {
+            any_nonzero = true;
+        }
+        let (s, e) = two_sum(hi, d * d);
+        hi = s;
+        lo += e;
+    }
+    Ok((mu_orig, hi, lo, any_nonzero))
+}
+
+/// Lossless power-of-two scaled and accurately centered `X_c` for extreme-magnitude inputs
+/// (`max_abs < 2^-150` or `max_abs > 2^150`).
+fn rpca_build_scaled_centered(
+    x: MatRef<'_, f64>,
+    exp: i32,
+    allow_parallel: bool,
+) -> SoResult<(Mat<f64>, Vec<f64>, f64, bool)> {
+    let n = x.nrows();
+    let p = x.ncols();
+    let inv_exp = exp.saturating_neg();
+    let work = n.saturating_mul(p);
+    let mut buf = vec![0.0_f64; work];
+
+    let col_meta: Vec<(f64, f64, f64, bool)> =
+        if p > 1 && rpca_should_parallelize(allow_parallel, work, 32_768) {
+            buf.par_chunks_mut(n)
+                .enumerate()
+                .map(|(j, dst)| rpca_scale_center_col(x, exp, inv_exp, j, dst))
+                .collect::<SoResult<Vec<_>>>()?
+        } else {
+            buf.chunks_mut(n)
+                .enumerate()
+                .map(|(j, dst)| rpca_scale_center_col(x, exp, inv_exp, j, dst))
+                .collect::<SoResult<Vec<_>>>()?
+        };
+
+    let mut mean = Vec::with_capacity(p);
+    let mut total_hi = 0.0_f64;
+    let mut total_lo = 0.0_f64;
+    let mut any_nonzero = false;
+    for (mu_orig, ch, cl, nz) in col_meta {
+        mean.push(mu_orig);
+        let (s, e) = two_sum(total_hi, ch);
+        total_hi = s;
+        total_lo += e + cl;
+        any_nonzero |= nz;
+    }
+    let mat = Mat::from_col_major_vec(buf, n, p).map_err(map_error)?;
+    Ok((mat, mean, (total_hi + total_lo).max(0.0), any_nonzero))
+}
+
+/// Centered data operator supporting zero-allocation implicit centering (`X - 1 * mu^T`)
+/// when well-centered and explicit layout-preserving `X_c` when shifted or scaled.
+enum CenteredMatrix<'a> {
+    Implicit { x: MatRef<'a, f64>, mean: &'a [f64] },
+    Explicit(Mat<f64>),
+}
+
+impl CenteredMatrix<'_> {
+    #[inline]
+    fn nrows(&self) -> usize {
+        match self {
+            Self::Implicit { x, .. } => x.nrows(),
+            Self::Explicit(m) => m.nrows(),
+        }
+    }
+
+    #[inline]
+    fn ncols(&self) -> usize {
+        match self {
+            Self::Implicit { x, .. } => x.ncols(),
+            Self::Explicit(m) => m.ncols(),
+        }
+    }
+
+    fn gram_xtx(&self, allow_parallel: bool) -> SoResult<Mat<f64>> {
+        match self {
+            Self::Implicit { x, mean } => {
+                let mut g = parallel_gram_xtx(*x, allow_parallel)?;
+                let nf = x.nrows() as f64;
+                let p = x.ncols();
+                for i in 0..p {
+                    let n_mi = nf * mean[i];
+                    for j in 0..=i {
+                        let val = g[(i, j)] - n_mi * mean[j];
+                        g[(i, j)] = val;
+                        g[(j, i)] = val;
+                    }
+                    if g[(i, i)] < 0.0 {
+                        g[(i, i)] = 0.0;
+                    }
+                }
+                Ok(g)
+            }
+            Self::Explicit(m) => parallel_gram_xtx(m.as_ref(), allow_parallel),
+        }
+    }
+
+    fn mul_right(&self, rhs: MatRef<'_, f64>, allow_parallel: bool) -> SoResult<Mat<f64>> {
+        match self {
+            Self::Implicit { x, mean } => {
+                parallel_mat_mul_rows(*x, rhs, Some(mean), allow_parallel)
+            }
+            Self::Explicit(m) => parallel_mat_mul_rows(m.as_ref(), rhs, None, allow_parallel),
+        }
+    }
+
+    fn mul_left_t(&self, lhs: MatRef<'_, f64>, allow_parallel: bool) -> SoResult<Mat<f64>> {
+        match self {
+            Self::Implicit { x, mean } => {
+                parallel_mat_t_mul_rows(*x, lhs, Some(mean), allow_parallel)
+            }
+            Self::Explicit(m) => parallel_mat_t_mul_rows(m.as_ref(), lhs, None, allow_parallel),
+        }
+    }
+}
+
+fn rpca_gram_chunk(
+    x: MatRef<'_, f64>,
+    zero_diag: &[f64],
+    chunk_rows: usize,
+    ws: &mut Workspace,
+    c: usize,
+) -> SoResult<Mat<f64>> {
+    let n = x.nrows();
+    let p = x.ncols();
+    let r0 = c * chunk_rows;
+    let len = chunk_rows.min(n - r0);
+    let sub = x.subrows(r0, len).map_err(map_error)?;
+    let mut partial = Mat::<f64>::try_zeros_row_major(p, p).map_err(map_error)?;
+    syrk_plus_diag_into(partial.as_mut(), zero_diag, 1.0, sub, ws)?;
+    Ok(partial)
+}
+
+/// Deterministic row-chunked parallel Gram matrix `X^T X` (`p x p`) using fixed chunk bounds
+/// below LinearSpan's auto-par threshold so `1T == 4T` is 0-ULP bit-identical.
+fn parallel_gram_xtx(x: MatRef<'_, f64>, allow_parallel: bool) -> SoResult<Mat<f64>> {
+    let n = x.nrows();
+    let p = x.ncols();
+    if p == 0 {
+        return Mat::try_zeros_row_major(0, 0).map_err(map_error);
+    }
+    let p_sq = p.saturating_mul(p).max(1);
+    let chunk_rows = RPCA_CHUNK_ROWS.min((16_000_000_usize / p_sq).max(1));
+    let num_chunks = n.div_ceil(chunk_rows);
+    let zero_diag = vec![0.0_f64; p];
+    let work = n.saturating_mul(p_sq);
+
+    let partials: Vec<Mat<f64>> =
+        if num_chunks > 1 && rpca_should_parallelize(allow_parallel, work, 131_072) {
+            (0..num_chunks)
+                .into_par_iter()
+                .map_init(Workspace::new, |ws, c| {
+                    rpca_gram_chunk(x, &zero_diag, chunk_rows, ws, c)
+                })
+                .collect::<SoResult<Vec<_>>>()?
+        } else {
+            let mut ws = Workspace::new();
+            let mut out = Vec::with_capacity(num_chunks);
+            for c in 0..num_chunks {
+                out.push(rpca_gram_chunk(x, &zero_diag, chunk_rows, &mut ws, c)?);
+            }
+            out
+        };
+
+    let mut iter = partials.into_iter();
+    let mut g = iter
+        .next()
+        .ok_or_else(|| SoError::InvalidInput("parallel_gram_xtx: empty matrix".to_owned()))?;
+    for part in iter {
+        if let (Some(dst), Some(src)) = (
+            g.try_as_row_major_slice_mut(),
+            part.try_as_row_major_slice(),
+        ) {
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                *d += s;
+            }
+        } else {
+            mat_axpy_in_place(1.0, part.as_ref(), g.as_mut())?;
+        }
+    }
+    Ok(g)
+}
+
+fn rpca_mul_row_chunk(
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+    offset: Option<&[f64]>,
+    r0: usize,
+    ws: &mut ProductWorkspace,
+    dst: &mut [f64],
+) -> SoResult<()> {
+    let cols = b.ncols();
+    let len = dst.len() / cols;
+    let a_sub = a.subrows(r0, len).map_err(map_error)?;
+    let c_sub = MatMut::from_row_major_slice_mut(dst, len, cols).map_err(map_error)?;
+    ws.mul_into(0.0, c_sub, 1.0, a_sub, b)?;
+    if let Some(off) = offset {
+        for row in dst.chunks_exact_mut(cols) {
+            for (slot, &o) in row.iter_mut().zip(off.iter()) {
+                *slot -= o;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deterministic row-chunked parallel matrix product `A * B` (or `A * B - 1 * (mean^T B)`)
+/// returning a row-major `Vec`-backed `Mat<f64>` for zero-copy Python interop.
+fn parallel_mat_mul_rows(
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+    mean_opt: Option<&[f64]>,
+    allow_parallel: bool,
+) -> SoResult<Mat<f64>> {
+    let m = a.nrows();
+    let inner = a.ncols();
+    let cols = b.ncols();
+    if m == 0 || cols == 0 {
+        return Mat::try_zeros_row_major(m, cols).map_err(map_error);
+    }
+    let offset: Option<Vec<f64>> = mean_opt.map(|mean| {
+        let mut off = vec![0.0_f64; cols];
+        for (c, slot) in off.iter_mut().enumerate() {
+            let mut s = 0.0_f64;
+            for (j, &mj) in mean.iter().enumerate() {
+                s += mj * b[(j, c)];
+            }
+            *slot = s;
+        }
+        off
+    });
+    let inner_cols = inner.saturating_mul(cols).max(1);
+    let chunk_rows = if cols < 64 {
+        RPCA_CHUNK_ROWS
+    } else {
+        RPCA_CHUNK_ROWS.min((16_000_000_usize / inner_cols).max(1))
+    };
+    let chunk_elems = chunk_rows.saturating_mul(cols);
+    let num_chunks = m.div_ceil(chunk_rows);
+    let mut out_buf = vec![0.0_f64; m.saturating_mul(cols)];
+    let work = m.saturating_mul(inner).saturating_mul(cols);
+
+    if num_chunks > 1 && rpca_should_parallelize(allow_parallel, work, 131_072) {
+        out_buf
+            .par_chunks_mut(chunk_elems)
+            .enumerate()
+            .try_for_each_init(ProductWorkspace::default, |ws, (c, dst)| {
+                rpca_mul_row_chunk(a, b, offset.as_deref(), c * chunk_rows, ws, dst)
+            })?;
+    } else {
+        let mut ws = ProductWorkspace::default();
+        for (c, dst) in out_buf.chunks_mut(chunk_elems).enumerate() {
+            rpca_mul_row_chunk(a, b, offset.as_deref(), c * chunk_rows, &mut ws, dst)?;
+        }
+    }
+    Mat::from_row_major_vec(out_buf, m, cols).map_err(map_error)
+}
+
+fn rpca_mul_t_chunk(
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+    chunk_rows: usize,
+    need_col_sums: bool,
+    ws: &mut ProductWorkspace,
+    c: usize,
+) -> SoResult<(Mat<f64>, Vec<f64>)> {
+    let n = a.nrows();
+    let p = a.ncols();
+    let cols = b.ncols();
+    let r0 = c * chunk_rows;
+    let len = chunk_rows.min(n - r0);
+    let a_sub = a.subrows(r0, len).map_err(map_error)?;
+    let b_sub = b.subrows(r0, len).map_err(map_error)?;
+    let mut partial = Mat::<f64>::try_zeros(p, cols).map_err(map_error)?;
+    ws.mul_into(0.0, partial.as_mut(), 1.0, a_sub.transpose(), b_sub)?;
+    let col_sums = if need_col_sums {
+        let mut cs = vec![0.0_f64; cols];
+        if let Some((data, row_stride)) = b_sub.try_strided_row_major() {
+            for i in 0..len {
+                let row = &data[i * row_stride..i * row_stride + cols];
+                for (slot, &v) in cs.iter_mut().zip(row.iter()) {
+                    *slot += v;
+                }
+            }
+        } else if let Some((data, col_stride)) = b_sub.try_strided_col_major() {
+            for (col_idx, slot) in cs.iter_mut().enumerate() {
+                let col_slice = &data[col_idx * col_stride..col_idx * col_stride + len];
+                let mut s = 0.0_f64;
+                for &v in col_slice {
+                    s += v;
+                }
+                *slot = s;
+            }
+        } else {
+            for (col_idx, slot) in cs.iter_mut().enumerate() {
+                let mut s = 0.0_f64;
+                for i in 0..len {
+                    s += b_sub[(i, col_idx)];
+                }
+                *slot = s;
+            }
+        }
+        cs
+    } else {
+        Vec::new()
+    };
+    Ok((partial, col_sums))
+}
+
+/// Deterministic row-chunked parallel matrix product `A^T * B` (or `(A - 1 * mean^T)^T * B`).
+fn parallel_mat_t_mul_rows(
+    a: MatRef<'_, f64>,
+    b: MatRef<'_, f64>,
+    mean_opt: Option<&[f64]>,
+    allow_parallel: bool,
+) -> SoResult<Mat<f64>> {
+    let n = a.nrows();
+    let p = a.ncols();
+    let cols = b.ncols();
+    if p == 0 || cols == 0 {
+        return Mat::try_zeros(p, cols).map_err(map_error);
+    }
+    let pm = p.saturating_mul(cols).max(1);
+    let chunk_rows = if p.min(cols) < 64 {
+        RPCA_CHUNK_ROWS
+    } else {
+        RPCA_CHUNK_ROWS.min((16_000_000_usize / pm).max(1))
+    };
+    let num_chunks = n.div_ceil(chunk_rows);
+    let need_col_sums = mean_opt.is_some();
+    let work = n.saturating_mul(p).saturating_mul(cols);
+
+    let partials: Vec<(Mat<f64>, Vec<f64>)> =
+        if num_chunks > 1 && rpca_should_parallelize(allow_parallel, work, 131_072) {
+            (0..num_chunks)
+                .into_par_iter()
+                .map_init(ProductWorkspace::default, |ws, c| {
+                    rpca_mul_t_chunk(a, b, chunk_rows, need_col_sums, ws, c)
+                })
+                .collect::<SoResult<Vec<_>>>()?
+        } else {
+            let mut ws = ProductWorkspace::default();
+            let mut out = Vec::with_capacity(num_chunks);
+            for c in 0..num_chunks {
+                out.push(rpca_mul_t_chunk(
+                    a,
+                    b,
+                    chunk_rows,
+                    need_col_sums,
+                    &mut ws,
+                    c,
+                )?);
+            }
+            out
+        };
+
+    let mut iter = partials.into_iter();
+    let (mut acc, mut total_col_sums) = iter
+        .next()
+        .ok_or_else(|| SoError::InvalidInput("parallel_mat_t_mul_rows: empty input".to_owned()))?;
+    for (part, cs) in iter {
+        if let (Some(dst), Some(src)) = (
+            acc.try_as_col_major_slice_mut(),
+            part.try_as_col_major_slice(),
+        ) {
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                *d += s;
+            }
+        } else {
+            mat_axpy_in_place(1.0, part.as_ref(), acc.as_mut())?;
+        }
+        if need_col_sums {
+            for (d, &s) in total_col_sums.iter_mut().zip(cs.iter()) {
+                *d += s;
+            }
+        }
+    }
+    if let Some(mean) = mean_opt {
+        for (col_idx, &b_sum) in total_col_sums.iter().enumerate() {
+            for (j, &mj) in mean.iter().enumerate() {
+                acc[(j, col_idx)] -= mj * b_sum;
+            }
+        }
+    }
+    Ok(acc)
+}
+
+fn rpca_chunk_col_ssq(slice: &[f64], k: usize) -> Vec<(f64, f64)> {
+    let mut hi = vec![0.0_f64; k];
+    let mut lo = vec![0.0_f64; k];
+    for row in slice.chunks_exact(k) {
+        for c in 0..k {
+            let v = row[c];
+            let (s, e) = two_sum(hi[c], v * v);
+            hi[c] = s;
+            lo[c] += e;
+        }
+    }
+    hi.into_iter().zip(lo).collect()
+}
+
+/// Exact compensated Euclidean column norms of a row-major `n x k` score matrix.
+fn column_l2_norms_row_major(scores: &Mat<f64>, allow_parallel: bool) -> Vec<f64> {
+    let n = scores.nrows();
+    let k = scores.ncols();
+    let fallback_col_norm = |c: usize| -> f64 {
+        let mut acc = L2NormAccumulator::new();
+        for i in 0..n {
+            acc.add(scores[(i, c)]);
+        }
+        acc.finish()
+    };
+    let Some(flat) = scores.try_as_row_major_slice() else {
+        return (0..k).map(fallback_col_norm).collect();
+    };
+    if n == 0 || k == 0 {
+        return vec![0.0_f64; k];
+    }
+
+    let chunk_elems = RPCA_CHUNK_ROWS.saturating_mul(k);
+    let num_chunks = n.div_ceil(RPCA_CHUNK_ROWS);
+    let work = n.saturating_mul(k);
+
+    let partials: Vec<Vec<(f64, f64)>> =
+        if num_chunks > 1 && rpca_should_parallelize(allow_parallel, work, 32_768) {
+            flat.par_chunks(chunk_elems)
+                .map(|slice| rpca_chunk_col_ssq(slice, k))
+                .collect()
+        } else {
+            flat.chunks(chunk_elems)
+                .map(|slice| rpca_chunk_col_ssq(slice, k))
+                .collect()
+        };
+
+    let mut total_hi = vec![0.0_f64; k];
+    let mut total_lo = vec![0.0_f64; k];
+    for part in partials {
+        for (c, (ph, pl)) in part.into_iter().enumerate() {
+            let (s, e) = two_sum(total_hi[c], ph);
+            total_hi[c] = s;
+            total_lo[c] += e + pl;
+        }
+    }
+    (0..k)
+        .map(|c| {
+            let sum = total_hi[c] + total_lo[c];
+            if sum.is_finite() && sum >= 0.0 {
+                sum.sqrt()
+            } else {
+                fallback_col_norm(c)
+            }
+        })
+        .collect()
+}
+
+/// Internal `(singular_values, components, scores)` bundle returned by RPCA solvers.
+type RpcaFactors = (Vec<f64>, Mat<f64>, Mat<f64>);
+
+/// Gram-accelerated randomized subspace iteration for well-conditioned tall-skinny matrices
+/// (`n >= 2 * p, p <= 1024`). Computes `G = X_c^T X_c` once, runs stabilized power iterations
+/// on tiny `p x p` `G`, extracts `V_k` via Rayleigh-Ritz on `G`, and computes exact
+/// non-squared singular values `||X_c v_j||_2` directly from `scores = X_c V_k`.
+///
+/// Returns `Ok(None)` to trigger seamless fallback to un-squared Direct HMT whenever the
+/// spectrum is rank-deficient or exceeds the `f64::EPSILON^(-1/3)` Gram condition gate.
+fn rpca_try_fit_via_gram(
+    op: &CenteredMatrix<'_>,
+    n_components: usize,
+    l: usize,
+    n_power_iter: usize,
+    seed: u64,
+    allow_parallel: bool,
+) -> SoResult<Option<RpcaFactors>> {
+    let n = op.nrows();
+    let p = op.ncols();
+    let g = match op.gram_xtx(allow_parallel) {
+        Ok(g) => g,
+        Err(SoError::NumericalInstability(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let g_finite = g.try_as_row_major_slice().map_or_else(
+        || validate_finite_mat("RandomizedPca Gram", g.as_ref()).is_ok(),
+        |s| s.iter().all(|v| v.is_finite()),
+    );
+    if !g_finite {
+        return Ok(None);
+    }
+
+    let mut trace_g = 0.0_f64;
+    for j in 0..p {
+        let diag = g[(j, j)];
+        if diag > 0.0 {
+            trace_g += diag;
+        }
+    }
+    if !trace_g.is_finite() || trace_g <= 0.0 {
+        return Ok(None);
+    }
+
+    // Derived from IEEE-754 f64::EPSILON: when trace(G) / lambda_k <= eps^(-1/3) (~1.65e5,
+    // sigma_1 / sigma_k <= ~406), Gram perturbation keeps subspace error <= ~1e-11 and
+    // direct Rayleigh-quotient norms ||X_c v_j||_2 preserve full machine precision.
+    let cond_sq_limit = f64::EPSILON.cbrt().recip();
+
+    let mut v_k = if l == p {
+        let eig = match SymEigSolver::factor(g.as_ref()) {
+            Ok(e) => e,
+            Err(SoError::NumericalInstability(_) | SoError::ConvergenceFailure { .. }) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        let evals = eig.eigenvalues();
+        let lambda_1 = evals[p - 1];
+        let lambda_k = evals[p - n_components];
+        if !lambda_1.is_finite()
+            || !lambda_k.is_finite()
+            || lambda_k <= 0.0
+            || trace_g.max(lambda_1) > lambda_k * cond_sq_limit
+        {
+            return Ok(None);
+        }
+        let evecs = eig.eigenvectors();
+        Mat::from_fn(p, n_components, |i, c| evecs[(i, p - 1 - c)])
+    } else {
+        let mut rng = SoRng::seed(seed);
+        let omega = Mat::from_fn(p, l, |_, _| rng.standard_normal());
+        let mut ws = ProductWorkspace::default();
+        let mut z = Mat::<f64>::try_zeros(p, l).map_err(map_error)?;
+        ws.mul_into(0.0, z.as_mut(), 1.0, g.as_ref(), omega.as_ref())?;
+        let mut q_z = so_linalg::ordered_q_columns(z.as_ref(), 0..l, None)?;
+        for _ in 0..n_power_iter {
+            ws.mul_into(0.0, z.as_mut(), 1.0, g.as_ref(), q_z.as_ref())?;
+            q_z = so_linalg::ordered_q_columns(z.as_ref(), 0..l, None)?;
+        }
+
+        // Rayleigh-Ritz projection H = Q_z^T G Q_z (l x l).
+        ws.mul_into(0.0, z.as_mut(), 1.0, g.as_ref(), q_z.as_ref())?;
+        let mut h = Mat::<f64>::try_zeros(l, l).map_err(map_error)?;
+        ws.mul_into(0.0, h.as_mut(), 1.0, q_z.as_ref().transpose(), z.as_ref())?;
+        symmetrize(&mut h)?;
+
+        let eig = match SymEigSolver::factor(h.as_ref()) {
+            Ok(e) => e,
+            Err(SoError::NumericalInstability(_) | SoError::ConvergenceFailure { .. }) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        let evals = eig.eigenvalues();
+        let lambda_1 = evals[l - 1];
+        let lambda_k = evals[l - n_components];
+        if !lambda_1.is_finite()
+            || !lambda_k.is_finite()
+            || lambda_k <= 0.0
+            || trace_g.max(lambda_1) > lambda_k * cond_sq_limit
+        {
+            return Ok(None);
+        }
+        let evecs = eig.eigenvectors();
+        let w_k = Mat::from_fn(l, n_components, |i, c| evecs[(i, l - 1 - c)]);
+        let mut v_out = Mat::<f64>::try_zeros(p, n_components).map_err(map_error)?;
+        ws.mul_into(0.0, v_out.as_mut(), 1.0, q_z.as_ref(), w_k.as_ref())?;
+        v_out
+    };
+
+    deterministic_sign_flip(&mut v_k, None);
+    let mut scores = op.mul_right(v_k.as_ref(), allow_parallel)?;
+    let mut singular_values = column_l2_norms_row_major(&scores, allow_parallel);
+    if !singular_values.iter().all(|v| v.is_finite()) {
+        return Ok(None);
+    }
+
+    // Ensure non-increasing singular value order even for degenerate tied eigenvalues.
+    if !singular_values.windows(2).all(|w| w[0] >= w[1]) {
+        let mut order: Vec<usize> = (0..n_components).collect();
+        order.sort_by(|&a, &b| singular_values[b].total_cmp(&singular_values[a]));
+        let sorted_sv: Vec<f64> = order.iter().map(|&idx| singular_values[idx]).collect();
+        let sorted_v = Mat::from_fn(p, n_components, |i, c| v_k[(i, order[c])]);
+        let mut sorted_scores_buf = vec![0.0_f64; n.saturating_mul(n_components)];
+        if let Some(src_flat) = scores.try_as_row_major_slice() {
+            for (dst_row, src_row) in sorted_scores_buf
+                .chunks_exact_mut(n_components)
+                .zip(src_flat.chunks_exact(n_components))
+            {
+                for (c, &src_c) in order.iter().enumerate() {
+                    dst_row[c] = src_row[src_c];
+                }
+            }
+        } else {
+            for i in 0..n {
+                for (c, &src_c) in order.iter().enumerate() {
+                    sorted_scores_buf[i * n_components + c] = scores[(i, src_c)];
+                }
+            }
+        }
+        singular_values = sorted_sv;
+        v_k = sorted_v;
+        scores = Mat::from_row_major_vec(sorted_scores_buf, n, n_components).map_err(map_error)?;
+    }
+
+    Ok(Some((singular_values, v_k, scores)))
+}
+
+/// Single CholeskyQR pass `Q = Y L^{-T}` for tall-skinny matrices (`n >= 4 * l`).
+/// Returns `Ok(None)` if `Y^T Y` is singular or `R`'s diagonal ratio exceeds `eps^(-1/4)`.
+fn try_cholesky_qr(y: MatRef<'_, f64>, allow_parallel: bool) -> SoResult<Option<Mat<f64>>> {
+    let l = y.ncols();
+    let g = match parallel_gram_xtx(y, allow_parallel) {
+        Ok(g) => g,
+        Err(SoError::NumericalInstability(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let chol = match CholeskySolver::factor(g.as_ref()) {
+        Ok(c) => c,
+        Err(
+            SoError::SingularMatrix(_)
+            | SoError::NumericalInstability(_)
+            | SoError::NonFiniteInput { .. },
+        ) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let lower = chol.lower_factor();
+    let mut d_min = f64::INFINITY;
+    let mut d_max = 0.0_f64;
+    for i in 0..l {
+        let d = lower[(i, i)];
+        if !d.is_finite() || d <= 0.0 {
+            return Ok(None);
+        }
+        if d < d_min {
+            d_min = d;
+        }
+        if d > d_max {
+            d_max = d;
+        }
+    }
+    // Derived from f64::EPSILON^(-1/4) (~8192): keeps CholeskyQR orthogonality loss <= sqrt(eps).
+    let max_diag_ratio = f64::EPSILON.sqrt().sqrt().recip();
+    if d_max > d_min * max_diag_ratio {
+        return Ok(None);
+    }
+    let eye = Mat::<f64>::identity(l, l);
+    let l_inv = match chol.solve_lower_mat(eye.as_ref()) {
+        Ok(m) => m,
+        Err(SoError::SingularMatrix(_) | SoError::NumericalInstability(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let q = parallel_mat_mul_rows(y, l_inv.as_ref().transpose(), None, allow_parallel)?;
+    Ok(Some(q))
+}
+
+/// Stabilize tall-skinny `n x l` basis `Y`: uses fast parallel CholeskyQR (intermediate)
+/// and verified CholeskyQR2 (final) with automatic fallback to exact Householder QR.
+fn rpca_orthonormalize_tall(
+    y: &Mat<f64>,
+    final_step: bool,
+    allow_parallel: bool,
+) -> SoResult<Mat<f64>> {
+    let n = y.nrows();
+    let l = y.ncols();
+    if n >= 4 * l
+        && (2..=256).contains(&l)
+        && let Some(q1) = try_cholesky_qr(y.as_ref(), allow_parallel)?
+    {
+        if !final_step {
+            return Ok(q1);
+        }
+        if let Some(q2) = try_cholesky_qr(q1.as_ref(), allow_parallel)? {
+            let gram = parallel_gram_xtx(q2.as_ref(), allow_parallel)?;
+            let ortho_tol = 64.0 * (l as f64) * f64::EPSILON;
+            let mut ok = true;
+            for j in 0..l {
+                for i in 0..=j {
+                    let target = if i == j { 1.0 } else { 0.0 };
+                    let err = (gram[(i, j)] - target).abs();
+                    if !err.is_finite() || err > ortho_tol {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if ok {
+                return Ok(q2);
+            }
+        }
+    }
+    so_linalg::ordered_q_columns(y.as_ref(), 0..l, None)
+}
+
+/// Full un-squared Halko–Martinsson–Tropp Algorithm 4.4 with parallel row-chunked BLAS-3
+/// products, CholeskyQR/Householder stabilization, and fused `Q * (U_b_k * diag(S_k))` scoring.
+fn rpca_fit_via_direct_hmt(
+    op: &CenteredMatrix<'_>,
+    n_components: usize,
+    l: usize,
+    n_power_iter: usize,
+    seed: u64,
+    allow_parallel: bool,
+) -> SoResult<RpcaFactors> {
+    let p = op.ncols();
+    let mut rng = SoRng::seed(seed);
+    let omega = Mat::from_fn(p, l, |_, _| rng.standard_normal());
+
+    let y0 = op.mul_right(omega.as_ref(), allow_parallel)?;
+    let mut q = rpca_orthonormalize_tall(&y0, n_power_iter == 0, allow_parallel)?;
+
+    for iter in 0..n_power_iter {
+        let z = op.mul_left_t(q.as_ref(), allow_parallel)?;
+        let q_z = so_linalg::ordered_q_columns(z.as_ref(), 0..l, None)?;
+        let y = op.mul_right(q_z.as_ref(), allow_parallel)?;
+        q = rpca_orthonormalize_tall(&y, iter + 1 == n_power_iter, allow_parallel)?;
+    }
+
+    // B^T = X_c^T * Q (p x l); SVD of B = (B^T)^T (l x p) without copying.
+    let b_t = op.mul_left_t(q.as_ref(), allow_parallel)?;
+    let svd_b = SvdSolver::factor_thin(b_t.as_ref().transpose())?;
+    let sv_all = svd_b.singular_values();
+    let u_b = svd_b.u();
+    let v_b = svd_b.v();
+
+    let singular_values: Vec<f64> = sv_all[..n_components].to_vec();
+    let mut u_b_k = Mat::from_fn(l, n_components, |i, j| u_b[(i, j)]);
+    let mut v_k = Mat::from_fn(p, n_components, |i, j| v_b[(i, j)]);
+    deterministic_sign_flip(&mut v_k, Some(&mut u_b_k));
+
+    // Fuse singular value scaling into tiny (l x k) factor before multiplying by Q (n x l).
+    for (j, &s) in singular_values.iter().enumerate() {
+        for i in 0..l {
+            u_b_k[(i, j)] *= s;
+        }
+    }
+    let scores = parallel_mat_mul_rows(q.as_ref(), u_b_k.as_ref(), None, allow_parallel)?;
+    Ok((singular_values, v_k, scores))
+}
+
+#[cfg(test)]
+mod rpca_tests {
+    use super::*;
+    use so_linalg::{mat_ref_col_major, mat_ref_row_major, mat_to_row_major};
+
+    fn make_low_rank_data(
+        n: usize,
+        p: usize,
+        rank: usize,
+        noise_sd: f64,
+        seed: u64,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let mut rng = SoRng::seed(seed);
+        let factors = Mat::from_fn(n, rank, |_, _| rng.standard_normal());
+        let loadings = Mat::from_fn(rank, p, |r, _| {
+            let scale = 5.0 - 3.5 * (r as f64) / (rank.max(2) as f64);
+            scale * rng.standard_normal()
+        });
+        let mut col_major = vec![0.0_f64; n * p];
+        let mut row_major = vec![0.0_f64; n * p];
+        for i in 0..n {
+            for j in 0..p {
+                let mut v = 0.0_f64;
+                for r in 0..rank {
+                    v += factors[(i, r)] * loadings[(r, j)];
+                }
+                if noise_sd > 0.0 {
+                    v += noise_sd * rng.standard_normal();
+                }
+                col_major[j * n + i] = v;
+                row_major[i * p + j] = v;
+            }
+        }
+        (row_major, col_major)
+    }
+
+    fn subspace_projector_err(v1: MatRef<'_, f64>, v2: MatRef<'_, f64>) -> f64 {
+        let p1 = mat_mul_t(v1, v1).expect("V1 V1^T");
+        let p2 = mat_mul_t(v2, v2).expect("V2 V2^T");
+        let diff = mat_sub(p1.as_ref(), p2.as_ref()).expect("projector diff");
+        frobenius_norm(diff.as_ref()).expect("projector norm")
+    }
+
+    fn ortho_err(v: MatRef<'_, f64>) -> f64 {
+        let k = v.ncols();
+        let gram = mat_mul(v.transpose(), v).expect("V^T V");
+        let eye = Mat::<f64>::identity(k, k);
+        let diff = mat_sub(gram.as_ref(), eye.as_ref()).expect("ortho diff");
+        frobenius_norm(diff.as_ref()).expect("ortho norm")
+    }
+
+    fn assert_matches_exact_pca(
+        x: MatRef<'_, f64>,
+        rpca: &RandomizedPca,
+        exact: &Pca,
+        sv_tol: f64,
+        subspace_tol: f64,
+        label: &str,
+    ) {
+        let k = exact.n_components;
+        assert_eq!(rpca.n_obs, exact.n_obs, "{label}: n_obs");
+        assert_eq!(rpca.n_features, exact.n_features, "{label}: n_features");
+        assert_eq!(rpca.n_components, k, "{label}: n_components");
+
+        let sv_scale = exact.singular_values[0].max(1.0);
+        for j in 0..k {
+            let sv_err = (rpca.singular_values[j] - exact.singular_values[j]).abs();
+            assert!(
+                sv_err <= sv_tol * sv_scale,
+                "{label}: sv[{j}] err={sv_err:.3e} (rpca={}, exact={})",
+                rpca.singular_values[j],
+                exact.singular_values[j]
+            );
+            let ev_scale = exact.explained_variance[0].max(1.0);
+            let ev_err = (rpca.explained_variance[j] - exact.explained_variance[j]).abs();
+            assert!(
+                ev_err <= sv_tol * ev_scale,
+                "{label}: ev[{j}] err={ev_err:.3e}"
+            );
+            let evr_err =
+                (rpca.explained_variance_ratio[j] - exact.explained_variance_ratio[j]).abs();
+            assert!(evr_err <= sv_tol, "{label}: evr[{j}] err={evr_err:.3e}");
+        }
+        let tv_scale = exact.total_variance.max(1.0);
+        assert!(
+            (rpca.total_variance - exact.total_variance).abs() <= 1e-11 * tv_scale,
+            "{label}: total_variance mismatch: {} vs {}",
+            rpca.total_variance,
+            exact.total_variance
+        );
+
+        let o_err = ortho_err(rpca.components.as_ref());
+        assert!(o_err < 1e-12, "{label}: V^T V - I error={o_err:.3e}");
+
+        let sub_err = subspace_projector_err(rpca.components.as_ref(), exact.components.as_ref());
+        assert!(
+            sub_err <= subspace_tol,
+            "{label}: subspace projector error={sub_err:.3e} > {subspace_tol:.3e}"
+        );
+
+        // Verify exact score identity T == X_c * V_k using exact two-part independent centering.
+        let mut xc_direct = Mat::<f64>::zeros(x.nrows(), x.ncols());
+        for j in 0..x.ncols() {
+            let col_vals: Vec<f64> = (0..x.nrows()).map(|i| x[(i, j)]).collect();
+            let parts = accurate_mean_and_residuals(&col_vals).expect("accurate residuals");
+            for (i, &r) in parts.residuals.iter().enumerate() {
+                xc_direct[(i, j)] = r;
+            }
+        }
+        let scores_direct = mat_mul(xc_direct.as_ref(), rpca.components.as_ref()).expect("Xc V");
+        let s_diff = mat_sub(rpca.scores.as_ref(), scores_direct.as_ref()).expect("scores diff");
+        let s_norm = frobenius_norm(scores_direct.as_ref())
+            .expect("scores norm")
+            .max(1.0);
+        let s_err = frobenius_norm(s_diff.as_ref()).expect("s_diff norm") / s_norm;
+        assert!(s_err < 1e-11, "{label}: scores != X_c V_k, rel={s_err:.3e}");
+    }
+
+    #[test]
+    fn rpca_matches_exact_pca_dual_layout_and_n_iter() {
+        // 1. Exact rank-5 data with n_iter = 0 (exercises Direct HMT + CholeskyQR2 on C & F order).
+        let (n, p, k) = (600, 24, 5);
+        let (row_exact, col_exact) = make_low_rank_data(n, p, k, 0.0, 101);
+        let x_c_exact = mat_ref_row_major(&row_exact, n, p).expect("row view");
+        let x_f_exact = mat_ref_col_major(&col_exact, n, p).expect("col view");
+        let pca_ref0 = Pca::fit(x_f_exact, k, false).expect("exact PCA rank-5");
+
+        let r0_c = RandomizedPca::fit(x_c_exact, k, 5, 0, 42).expect("rpca q=0 C");
+        let r0_f = RandomizedPca::fit(x_f_exact, k, 5, 0, 42).expect("rpca q=0 F");
+        assert_matches_exact_pca(x_c_exact, &r0_c, &pca_ref0, 1e-11, 1e-11, "q=0 C-order");
+        assert_matches_exact_pca(x_f_exact, &r0_f, &pca_ref0, 1e-11, 1e-11, "q=0 F-order");
+
+        // 2. Well-separated noisy low-rank data across n_iter in {2, 4} (exercises Gram path).
+        let (row_noisy, col_noisy) = make_low_rank_data(n, p, k, 0.004, 202);
+        let x_c_noisy = mat_ref_row_major(&row_noisy, n, p).expect("row view");
+        let x_f_noisy = mat_ref_col_major(&col_noisy, n, p).expect("col view");
+        let pca_ref = Pca::fit(x_f_noisy, k, false).expect("exact PCA noisy");
+
+        for n_iter in [2_usize, 4] {
+            let rc = RandomizedPca::fit(x_c_noisy, k, 8, n_iter, 42).expect("rpca C");
+            let rf = RandomizedPca::fit(x_f_noisy, k, 8, n_iter, 42).expect("rpca F");
+            assert_matches_exact_pca(
+                x_c_noisy,
+                &rc,
+                &pca_ref,
+                1e-11,
+                1e-11,
+                &format!("q={n_iter} C-order"),
+            );
+            assert_matches_exact_pca(
+                x_f_noisy,
+                &rf,
+                &pca_ref,
+                1e-11,
+                1e-11,
+                &format!("q={n_iter} F-order"),
+            );
+            for j in 0..k {
+                assert!(
+                    (rc.singular_values[j] - rf.singular_values[j]).abs()
+                        <= 1e-12 * pca_ref.singular_values[0],
+                    "C vs F sv mismatch at q={n_iter}, j={j}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rpca_direct_hmt_large_p_and_wide_matrices() {
+        // Near-square (n < 2*p): forces Direct HMT path with n_iter=4.
+        let (n1, p1, k1) = (120, 80, 4);
+        let (row1, col1) = make_low_rank_data(n1, p1, k1, 0.002, 303);
+        let xc1 = mat_ref_row_major(&row1, n1, p1).expect("row1");
+        let xf1 = mat_ref_col_major(&col1, n1, p1).expect("col1");
+        let exact1 = Pca::fit(xf1, k1, false).expect("exact1");
+        let rc1 = RandomizedPca::fit(xc1, k1, 6, 4, 19).expect("direct C");
+        let rf1 = RandomizedPca::fit(xf1, k1, 6, 4, 19).expect("direct F");
+        assert_matches_exact_pca(xc1, &rc1, &exact1, 1e-11, 1e-11, "direct n<2p C");
+        assert_matches_exact_pca(xf1, &rf1, &exact1, 1e-11, 1e-11, "direct n<2p F");
+
+        // Wide matrix (n < p): forces Direct HMT path.
+        let (n2, p2, k2) = (32, 120, 4);
+        let (row2, col2) = make_low_rank_data(n2, p2, k2, 0.002, 404);
+        let xc2 = mat_ref_row_major(&row2, n2, p2).expect("row2");
+        let xf2 = mat_ref_col_major(&col2, n2, p2).expect("col2");
+        let exact2 = Pca::fit(xf2, k2, false).expect("exact2");
+        let rc2 = RandomizedPca::fit(xc2, k2, 6, 4, 23).expect("wide C");
+        let rf2 = RandomizedPca::fit(xf2, k2, 6, 4, 23).expect("wide F");
+        assert_matches_exact_pca(xc2, &rc2, &exact2, 1e-11, 1e-11, "wide C");
+        assert_matches_exact_pca(xf2, &rf2, &exact2, 1e-11, 1e-11, "wide F");
+    }
+
+    #[test]
+    fn rpca_shift_invariance_1e7_dual_layout() {
+        let (n, p, k) = (400, 20, 4);
+        let (row0, col0) = make_low_rank_data(n, p, k, 0.003, 505);
+        let x0 = mat_ref_col_major(&col0, n, p).expect("x0");
+        let exact_unshifted = Pca::fit(x0, k, false).expect("exact unshifted");
+
+        let shift = 1.0e7_f64;
+        let row_shifted: Vec<f64> = row0
+            .iter()
+            .enumerate()
+            .map(|(idx, &v)| {
+                let col = idx % p;
+                v + if col % 2 == 0 { shift } else { -shift }
+            })
+            .collect();
+        let col_shifted: Vec<f64> = col0
+            .iter()
+            .enumerate()
+            .map(|(idx, &v)| {
+                let col = idx / n;
+                v + if col % 2 == 0 { shift } else { -shift }
+            })
+            .collect();
+
+        let xc = mat_ref_row_major(&row_shifted, n, p).expect("shifted row");
+        let xf = mat_ref_col_major(&col_shifted, n, p).expect("shifted col");
+        let exact_shifted = Pca::fit(xf, k, false).expect("exact shifted");
+
+        let rc = RandomizedPca::fit(xc, k, 8, 4, 42).expect("rpca shifted C");
+        let rf = RandomizedPca::fit(xf, k, 8, 4, 42).expect("rpca shifted F");
+        assert_matches_exact_pca(xc, &rc, &exact_shifted, 1e-11, 1e-11, "+1e7 C vs exact");
+        assert_matches_exact_pca(xf, &rf, &exact_shifted, 1e-11, 1e-11, "+1e7 F vs exact");
+
+        // Also check shift invariance against the unshifted oracle (bounded by input quantization).
+        for j in 0..k {
+            let rel_err = (rc.singular_values[j] - exact_unshifted.singular_values[j]).abs()
+                / exact_unshifted.singular_values[0];
+            assert!(
+                rel_err < 1e-7,
+                "+1e7 shift drift vs unshifted sv[{j}]: rel={rel_err:.3e}"
+            );
+        }
+
+        // Exact dyadic +2^48 shift (ulp(2^48) = 0.0625) with exact half-ULP column means
+        // (±0.03125 mod 0.0625): single-f64 centering injects ~1e-2 rank-1 bias, while
+        // two-part (mean_hi, mean_lo) centering matches the unshifted Pca::fit oracle to < 1e-12.
+        let (nd, pd, kd) = (256_usize, 12_usize, 2_usize);
+        let dyadic_shift = 2.0_f64.powi(48);
+        // f0 has exact mean 0.5 (integer entries), f1 has exact mean 0.0; w0 entries are odd
+        // multiples of 0.0625 so every column mean lies exactly halfway between adjacent floats
+        // at 2^48 while remaining 0-ULP representable and exactly rank 2.
+        let mut f0 = vec![0.0_f64; nd];
+        let mut f1 = vec![0.0_f64; nd];
+        for i in 0..nd {
+            f0[i] = if i % 4 < 2 { 3.0 } else { -2.0 }; // mean = 0.5 exactly
+            f1[i] = ((i % 8) as i64 * 2 - 7) as f64; // mean = 0.0 exactly
+        }
+        let w0: [f64; 12] = [
+            1.0, -3.0, 5.0, -7.0, 3.0, -1.0, 7.0, -5.0, 1.0, 3.0, -5.0, 7.0,
+        ];
+        let w1: [f64; 12] = [
+            2.0, 1.0, -2.0, 3.0, -1.0, 2.0, -3.0, 1.0, 2.0, -1.0, 3.0, -2.0,
+        ];
+        let mut z_col = vec![0.0_f64; nd * pd];
+        let mut x248_row = vec![0.0_f64; nd * pd];
+        let mut x248_col = vec![0.0_f64; nd * pd];
+        for i in 0..nd {
+            for j in 0..pd {
+                let z = (f0[i] * w0[j] + f1[i] * w1[j]) * 0.0625;
+                let shifted = dyadic_shift + z;
+                assert_eq!(
+                    shifted - dyadic_shift,
+                    z,
+                    "dyadic shift must be 0-ULP exact"
+                );
+                z_col[j * nd + i] = z;
+                x248_row[i * pd + j] = shifted;
+                x248_col[j * nd + i] = shifted;
+            }
+        }
+        let z_view = mat_ref_col_major(&z_col, nd, pd).expect("z_view");
+        let exact_z = Pca::fit(z_view, kd, false).expect("exact unshifted dyadic PCA");
+        let zc_exact = Mat::from_fn(nd, pd, |i, j| z_view[(i, j)] - exact_z.mean[j]);
+
+        let view_248_c = mat_ref_row_major(&x248_row, nd, pd).expect("2^48 row");
+        let view_248_f = mat_ref_col_major(&x248_col, nd, pd).expect("2^48 col");
+        for (layout, view) in [("C", view_248_c), ("F", view_248_f)] {
+            let fit = RandomizedPca::fit(view, kd, 4, 4, 42).expect("rpca +2^48");
+            let sv_scale = exact_z.singular_values[0];
+            for j in 0..kd {
+                let sv_err = (fit.singular_values[j] - exact_z.singular_values[j]).abs();
+                assert!(
+                    sv_err < 1e-12 * sv_scale,
+                    "+2^48 {layout}: sv[{j}] err={sv_err:.3e}"
+                );
+                let ev_err = (fit.explained_variance[j] - exact_z.explained_variance[j]).abs();
+                assert!(
+                    ev_err < 1e-12 * exact_z.explained_variance[0],
+                    "+2^48 {layout}: ev[{j}] err={ev_err:.3e}"
+                );
+                let evr_err =
+                    (fit.explained_variance_ratio[j] - exact_z.explained_variance_ratio[j]).abs();
+                assert!(
+                    evr_err < 1e-12,
+                    "+2^48 {layout}: evr[{j}] err={evr_err:.3e}"
+                );
+            }
+            assert!(
+                (fit.total_variance - exact_z.total_variance).abs()
+                    < 1e-12 * exact_z.total_variance,
+                "+2^48 {layout}: total_variance mismatch"
+            );
+            let sub_err =
+                subspace_projector_err(fit.components.as_ref(), exact_z.components.as_ref());
+            assert!(
+                sub_err < 1e-12,
+                "+2^48 {layout}: subspace projector err={sub_err:.3e}"
+            );
+            assert!(ortho_err(fit.components.as_ref()) < 1e-12);
+            let expected_scores =
+                mat_mul(zc_exact.as_ref(), fit.components.as_ref()).expect("zc V");
+            let s_diff = mat_sub(fit.scores.as_ref(), expected_scores.as_ref()).expect("s diff");
+            assert!(
+                frobenius_norm(s_diff.as_ref()).expect("s diff norm")
+                    < 1e-12 * frobenius_norm(expected_scores.as_ref()).expect("s norm"),
+                "+2^48 {layout}: scores diverged from exact unshifted z_c * V_k"
+            );
+        }
+    }
+
+    #[test]
+    fn rpca_extreme_scales_1e_8_1e8_1e_140_1e140() {
+        let (n, p, k) = (200, 16, 4);
+        let (row0, col0) = make_low_rank_data(n, p, k, 0.002, 606);
+        let x0 = mat_ref_col_major(&col0, n, p).expect("x0");
+        let exact0 = Pca::fit(x0, k, false).expect("exact unscaled");
+
+        for &scale in &[1e-140_f64, 1e-8, 1e8, 1e140] {
+            let row_s: Vec<f64> = row0.iter().map(|&v| v * scale).collect();
+            let col_s: Vec<f64> = col0.iter().map(|&v| v * scale).collect();
+            let xc = mat_ref_row_major(&row_s, n, p).expect("scaled row");
+            let xf = mat_ref_col_major(&col_s, n, p).expect("scaled col");
+
+            for (layout, view) in [("C", xc), ("F", xf)] {
+                let fit = RandomizedPca::fit(view, k, 6, 4, 42).expect("scaled rpca");
+                assert!(
+                    fit.total_variance.is_finite() && fit.total_variance > 0.0,
+                    "scale={scale:e} {layout}: non-finite total_variance={}",
+                    fit.total_variance
+                );
+                let tv_rel = (fit.total_variance / (scale * scale) - exact0.total_variance).abs()
+                    / exact0.total_variance;
+                assert!(
+                    tv_rel < 1e-11,
+                    "scale={scale:e} {layout}: total_variance rel err={tv_rel:.3e}"
+                );
+                for j in 0..k {
+                    let sv_rel = (fit.singular_values[j] / scale - exact0.singular_values[j]).abs()
+                        / exact0.singular_values[0];
+                    assert!(
+                        sv_rel < 1e-11,
+                        "scale={scale:e} {layout}: sv[{j}] rel err={sv_rel:.3e}"
+                    );
+                    let ev_rel = (fit.explained_variance[j] / (scale * scale)
+                        - exact0.explained_variance[j])
+                        .abs()
+                        / exact0.explained_variance[0];
+                    assert!(
+                        ev_rel < 1e-11,
+                        "scale={scale:e} {layout}: ev[{j}] rel err={ev_rel:.3e}"
+                    );
+                    let evr_err = (fit.explained_variance_ratio[j]
+                        - exact0.explained_variance_ratio[j])
+                        .abs();
+                    assert!(
+                        evr_err < 1e-11,
+                        "scale={scale:e} {layout}: evr[{j}] err={evr_err:.3e}"
+                    );
+                }
+                let sub_err =
+                    subspace_projector_err(fit.components.as_ref(), exact0.components.as_ref());
+                assert!(
+                    sub_err < 1e-11,
+                    "scale={scale:e} {layout}: subspace err={sub_err:.3e}"
+                );
+                assert!(validate_finite_mat("scaled scores", fit.scores.as_ref()).is_ok());
+                assert!(validate_finite_mat("scaled loadings", fit.loadings.as_ref()).is_ok());
+            }
+        }
+
+        // Subnormal scale 2^-1030: squared variance legitimately underflows to 0.0 in binary64,
+        // while power-of-two lifted singular values, EVR, subspace, scores, and loadings remain exact.
+        let sub_scale = f64::from_bits(1_u64 << 44); // exact 2^-1030
+        let row_sub: Vec<f64> = row0.iter().map(|&v| v * sub_scale).collect();
+        let col_sub: Vec<f64> = col0.iter().map(|&v| v * sub_scale).collect();
+        let xc_sub = mat_ref_row_major(&row_sub, n, p).expect("subnormal row");
+        let xf_sub = mat_ref_col_major(&col_sub, n, p).expect("subnormal col");
+        for (layout, view) in [("C", xc_sub), ("F", xf_sub)] {
+            let fit = RandomizedPca::fit(view, k, 6, 4, 42).expect("subnormal rpca");
+            assert_eq!(fit.total_variance, 0.0, "2^-1030 {layout}: tv underflow");
+            for j in 0..k {
+                assert!(
+                    fit.singular_values[j].is_finite() && fit.singular_values[j] > 0.0,
+                    "2^-1030 {layout}: sv[{j}]={}",
+                    fit.singular_values[j]
+                );
+                let sv_unscaled = scale_by_pow2_exp(fit.singular_values[j], 1030);
+                let sv_rel =
+                    (sv_unscaled - exact0.singular_values[j]).abs() / exact0.singular_values[0];
+                assert!(
+                    sv_rel < 1e-11,
+                    "2^-1030 {layout}: sv[{j}] rel err={sv_rel:.3e}"
+                );
+                let evr_err =
+                    (fit.explained_variance_ratio[j] - exact0.explained_variance_ratio[j]).abs();
+                assert!(
+                    evr_err < 1e-11,
+                    "2^-1030 {layout}: evr[{j}] err={evr_err:.3e}"
+                );
+            }
+            let sub_err =
+                subspace_projector_err(fit.components.as_ref(), exact0.components.as_ref());
+            assert!(
+                sub_err < 1e-11,
+                "2^-1030 {layout}: subspace err={sub_err:.3e}"
+            );
+            assert!(validate_finite_mat("subnormal scores", fit.scores.as_ref()).is_ok());
+            assert!(validate_finite_mat("subnormal loadings", fit.loadings.as_ref()).is_ok());
+        }
+    }
+
+    #[test]
+    fn rpca_ill_conditioned_rank_deficient_constant_and_full_k() {
+        // 1. Ill-conditioned spectrum (kappa = 1e8): Gram condition gate must fall back to
+        // un-squared Direct HMT and preserve small singular value sigma_4 = 1e-8.
+        let (n, p, k) = (200, 16, 4);
+        let mut rng = SoRng::seed(707);
+        let raw_u = Mat::from_fn(n, p, |_, _| rng.standard_normal());
+        let raw_v = Mat::from_fn(p, p, |_, _| rng.standard_normal());
+        let u_orth = so_linalg::ordered_q_columns(raw_u.as_ref(), 0..p, None).expect("U");
+        let v_orth = so_linalg::ordered_q_columns(raw_v.as_ref(), 0..p, None).expect("V");
+        let sigmas = [
+            1.0, 1e-2, 1e-5, 1e-8, 1e-13, 1e-13, 1e-13, 1e-13, 1e-14, 1e-14, 1e-14, 1e-14, 1e-14,
+            1e-14, 1e-14, 1e-14,
+        ];
+        let mut x_ill = Mat::<f64>::zeros(n, p);
+        for i in 0..n {
+            for j in 0..p {
+                let mut acc = 0.0_f64;
+                for r in 0..p {
+                    acc += u_orth[(i, r)] * sigmas[r] * v_orth[(j, r)];
+                }
+                x_ill[(i, j)] = acc;
+            }
+        }
+        let exact_ill = Pca::fit(x_ill.as_ref(), k, false).expect("exact ill");
+        let rpca_ill = RandomizedPca::fit(x_ill.as_ref(), k, 8, 4, 42).expect("rpca ill");
+        for j in 0..k {
+            let abs_err = (rpca_ill.singular_values[j] - exact_ill.singular_values[j]).abs();
+            assert!(
+                abs_err < 1e-11,
+                "ill-conditioned sv[{j}] abs err={abs_err:.3e}"
+            );
+        }
+        let s3_rel = (rpca_ill.singular_values[3] - exact_ill.singular_values[3]).abs()
+            / exact_ill.singular_values[3];
+        assert!(
+            s3_rel < 1e-4,
+            "ill-conditioned smallest retained sv[3] corrupted (rel={s3_rel:.3e})"
+        );
+
+        // 2. Rank-deficient matrix with constant nonzero columns, zero column, and duplicates.
+        let mut x_rd = Mat::<f64>::zeros(200, 10);
+        for i in 0..200 {
+            let f0 = rng.standard_normal();
+            let f1 = rng.standard_normal();
+            let f2 = rng.standard_normal();
+            x_rd[(i, 0)] = 3.0 * f0;
+            x_rd[(i, 1)] = 2.0 * f1;
+            x_rd[(i, 2)] = 1.5 * f2;
+            x_rd[(i, 3)] = 42.0; // constant nonzero
+            x_rd[(i, 4)] = -1.0e6; // large negative constant
+            x_rd[(i, 5)] = 0.0; // all zero
+            x_rd[(i, 6)] = x_rd[(i, 0)] + x_rd[(i, 1)]; // collinear
+            x_rd[(i, 7)] = -2.0 * x_rd[(i, 2)]; // collinear
+            x_rd[(i, 8)] = 0.5 * x_rd[(i, 0)]; // collinear
+            x_rd[(i, 9)] = 7.0; // constant nonzero
+        }
+        let exact_rd = Pca::fit(x_rd.as_ref(), 6, false).expect("exact rd");
+        let rpca_rd = RandomizedPca::fit(x_rd.as_ref(), 6, 4, 4, 42).expect("rpca rd");
+        for j in 0..3 {
+            assert!(
+                (rpca_rd.singular_values[j] - exact_rd.singular_values[j]).abs() < 1e-11,
+                "rank-deficient signal sv[{j}] mismatch"
+            );
+        }
+        for j in 3..6 {
+            assert!(
+                rpca_rd.singular_values[j].abs() < 1e-11,
+                "rank-deficient null sv[{j}]={}",
+                rpca_rd.singular_values[j]
+            );
+        }
+        assert!(ortho_err(rpca_rd.components.as_ref()) < 1e-12);
+
+        // 3. All-zero and all-constant matrices.
+        for &val in &[0.0_f64, 1.0e7] {
+            let x_const = Mat::from_fn(20, 5, |_, _| val);
+            let fit = RandomizedPca::fit(x_const.as_ref(), 3, 2, 2, 11).expect("const rpca");
+            assert_eq!(fit.total_variance, 0.0);
+            assert_eq!(fit.singular_values, vec![0.0; 3]);
+            assert_eq!(fit.explained_variance_ratio, vec![0.0; 3]);
+            assert!(ortho_err(fit.components.as_ref()) < 1e-12);
+            for &m in &fit.mean {
+                assert!((m - val).abs() <= 1e-12 * val.abs().max(1.0));
+            }
+        }
+
+        // 4. k == min(n, p) on both tall and wide matrices.
+        let (row_t, _) = make_low_rank_data(150, 12, 12, 0.2, 808);
+        let xt = mat_ref_row_major(&row_t, 150, 12).expect("tall full-k");
+        let exact_t = Pca::fit(xt, 12, false).expect("exact tall full-k");
+        let rpca_t = RandomizedPca::fit(xt, 12, 4, 4, 42).expect("rpca tall full-k");
+        assert_matches_exact_pca(xt, &rpca_t, &exact_t, 1e-11, 1e-11, "k==min(n,p) tall");
+        let ratio_sum: f64 = rpca_t.explained_variance_ratio.iter().sum();
+        assert!((ratio_sum - 1.0).abs() < 1e-12);
+        let rec = rpca_t
+            .inverse_transform(rpca_t.scores.as_ref())
+            .expect("recon tall full-k");
+        let rec_diff = mat_sub(rec.as_ref(), xt).expect("rec diff");
+        assert!(frobenius_norm(rec_diff.as_ref()).expect("rec norm") < 1e-10);
+
+        // For wide centered X_c (12 x 40) with k == min(n, p) == 12, centering constrains
+        // rank(X_c) <= n - 1 = 11, so sigma_12 == 0 and the 12th singular vector lies in the
+        // 29D nullspace (non-unique); the leading 11D row-space projector is unique.
+        let (row_w, _) = make_low_rank_data(12, 40, 12, 0.2, 909);
+        let xw = mat_ref_row_major(&row_w, 12, 40).expect("wide full-k");
+        let exact_w = Pca::fit(xw, 12, false).expect("exact wide full-k");
+        let rpca_w = RandomizedPca::fit(xw, 12, 4, 4, 42).expect("rpca wide full-k");
+        let sv_scale_w = exact_w.singular_values[0].max(1.0);
+        for j in 0..12 {
+            assert!(
+                (rpca_w.singular_values[j] - exact_w.singular_values[j]).abs()
+                    <= 1e-11 * sv_scale_w,
+                "k==min(n,p) wide: sv[{j}] mismatch"
+            );
+            assert!(
+                (rpca_w.explained_variance_ratio[j] - exact_w.explained_variance_ratio[j]).abs()
+                    <= 1e-11,
+                "k==min(n,p) wide: evr[{j}] mismatch"
+            );
+        }
+        assert!(
+            rpca_w.singular_values[11].abs() <= 1e-11 * sv_scale_w,
+            "k==min(n,p) wide: 12th sv of centered 12x40 matrix must be zero"
+        );
+        assert!(ortho_err(rpca_w.components.as_ref()) < 1e-12);
+        let sub_err_w = subspace_projector_err(
+            rpca_w
+                .components
+                .as_ref()
+                .subcols(0, 11)
+                .expect("rpca active cols"),
+            exact_w
+                .components
+                .as_ref()
+                .subcols(0, 11)
+                .expect("exact active cols"),
+        );
+        assert!(
+            sub_err_w < 1e-11,
+            "k==min(n,p) wide active 11D subspace err={sub_err_w:.3e}"
+        );
+        let ratio_sum_w: f64 = rpca_w.explained_variance_ratio.iter().sum();
+        assert!((ratio_sum_w - 1.0).abs() < 1e-12);
+        let rec_w = rpca_w
+            .inverse_transform(rpca_w.scores.as_ref())
+            .expect("recon wide full-k");
+        let rec_diff_w = mat_sub(rec_w.as_ref(), xw).expect("rec diff wide");
+        assert!(frobenius_norm(rec_diff_w.as_ref()).expect("rec norm wide") < 1e-10);
+    }
+
+    fn assert_rpca_bit_identical(a: &RandomizedPca, b: &RandomizedPca, label: &str) {
+        assert_eq!(
+            a.total_variance.to_bits(),
+            b.total_variance.to_bits(),
+            "{label}: tv"
+        );
+        for j in 0..a.n_features {
+            assert_eq!(
+                a.mean[j].to_bits(),
+                b.mean[j].to_bits(),
+                "{label}: mean[{j}]"
+            );
+        }
+        for j in 0..a.n_components {
+            assert_eq!(
+                a.singular_values[j].to_bits(),
+                b.singular_values[j].to_bits(),
+                "{label}: sv[{j}]"
+            );
+            assert_eq!(
+                a.explained_variance[j].to_bits(),
+                b.explained_variance[j].to_bits(),
+                "{label}: ev[{j}]"
+            );
+            assert_eq!(
+                a.explained_variance_ratio[j].to_bits(),
+                b.explained_variance_ratio[j].to_bits(),
+                "{label}: evr[{j}]"
+            );
+        }
+        let ac = mat_to_row_major(a.components.as_ref());
+        let bc = mat_to_row_major(b.components.as_ref());
+        assert_eq!(
+            ac.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            bc.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "{label}: components"
+        );
+        let as_ = mat_to_row_major(a.scores.as_ref());
+        let bs_ = mat_to_row_major(b.scores.as_ref());
+        assert_eq!(
+            as_.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            bs_.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "{label}: scores"
+        );
+        let al = mat_to_row_major(a.loadings.as_ref());
+        let bl = mat_to_row_major(b.loadings.as_ref());
+        assert_eq!(
+            al.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            bl.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "{label}: loadings"
+        );
+    }
+
+    #[test]
+    fn rpca_determinism_1t_equals_4t_and_nan_inf_rejection() {
+        // Test 0-ULP bit-for-bit equality between sequential (1T) and parallel (4T) paths
+        // across Gram C/F-order, Direct HMT (n_iter=0), and shifted explicit-centering paths.
+        let (n, p, k) = (1200, 32, 6);
+        let (row_data, col_data) = make_low_rank_data(n, p, k, 0.2, 1010);
+        let row_shifted: Vec<f64> = row_data.iter().map(|&v| v + 1.0e7).collect();
+
+        let cases: [(&str, MatRef<'_, f64>, usize); 4] = [
+            (
+                "gram C-order",
+                mat_ref_row_major(&row_data, n, p).expect("row"),
+                4,
+            ),
+            (
+                "gram F-order",
+                mat_ref_col_major(&col_data, n, p).expect("col"),
+                4,
+            ),
+            (
+                "direct q=0 C-order",
+                mat_ref_row_major(&row_data, n, p).expect("row"),
+                0,
+            ),
+            (
+                "shifted explicit C-order",
+                mat_ref_row_major(&row_shifted, n, p).expect("shifted"),
+                4,
+            ),
+        ];
+        for (label, view, q) in cases {
+            let seq = RandomizedPca::fit_impl(view, k, 8, q, 42, false).expect("1T fit");
+            let par = RandomizedPca::fit_impl(view, k, 8, q, 42, true).expect("par fit");
+            assert_rpca_bit_identical(&seq, &par, label);
+        }
+
+        // NaN, +Inf, -Inf rejection on both C-order and F-order layouts (first, middle, last row).
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for pos in [0_usize, 13 * 8 + 3, 29 * 8 + 7] {
+                let mut row_bad = vec![1.0_f64; 30 * 8];
+                row_bad[pos] = bad;
+                let view_c = mat_ref_row_major(&row_bad, 30, 8).expect("bad row");
+                assert!(
+                    matches!(
+                        RandomizedPca::fit(view_c, 3, 2, 2, 42),
+                        Err(SoError::NonFiniteInput { .. })
+                    ),
+                    "C-order failed to reject {bad} at {pos}"
+                );
+                let mut col_bad = vec![1.0_f64; 30 * 8];
+                col_bad[pos] = bad;
+                let view_f = mat_ref_col_major(&col_bad, 30, 8).expect("bad col");
+                assert!(
+                    matches!(
+                        RandomizedPca::fit(view_f, 3, 2, 2, 42),
+                        Err(SoError::NonFiniteInput { .. })
+                    ),
+                    "F-order failed to reject {bad} at {pos}"
+                );
+            }
+        }
+
+        // Invalid dimensions and n_components bounds.
+        let one_row = Mat::from_fn(1, 4, |_, j| j as f64);
+        assert!(matches!(
+            RandomizedPca::fit(one_row.as_ref(), 1, 0, 1, 1),
+            Err(SoError::InsufficientObservations { .. })
+        ));
+        let ok = Mat::from_fn(10, 4, |i, j| (i + j) as f64);
+        assert!(matches!(
+            RandomizedPca::fit(ok.as_ref(), 0, 2, 2, 1),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            RandomizedPca::fit(ok.as_ref(), 5, 2, 2, 1),
+            Err(SoError::InvalidInput(_))
+        ));
     }
 }

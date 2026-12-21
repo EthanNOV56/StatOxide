@@ -11,8 +11,10 @@ use so_special::{NeumaierSum, erfc, log_norm_sf, ndtri_exp, norm_isf};
 use crate::estimate::{EstimateInner, LeafInfo, LeafRecord};
 use crate::evidence::{CheckOutcome, EvidenceReport, UnverifiedAssumption, VerifiedCheck};
 use crate::reduce::{
-    ClusterScratch, HacReductionMeta, exact_pow2_scale, reduce_hac_1d_normalized, reduce_se_inner,
-    reduce_se_with_meta, validate_design_inner, validate_hac_spec_for_periods,
+    ClusterScratch, HAC_STREAM_MAX_LAG, HacReductionMeta, exact_pow2_scale,
+    fixed_hac_bandwidth_and_lag, reduce_hac_1d_normalized, reduce_hac_1d_normalized_exact,
+    reduce_hac_1d_streaming, reduce_hac_1d_streaming_l0, reduce_se_inner, reduce_se_with_meta,
+    validate_design_inner, validate_hac_spec_for_periods,
 };
 
 const REFERENCE_LAW: &str = "asymptotic normal (pointwise, two-sided, first-order)";
@@ -1036,19 +1038,64 @@ pub fn hac_mean_test(
     }
     validate_hac_spec_for_periods(n, spec, "hac_mean_test")?;
 
-    // Single fused pass for finiteness detection, range, and initial sum.
-    let mut min_x = x[0];
-    let mut max_x = x[0];
-    let mut sum_x = 0.0_f64;
-    for &v in x {
+    // Single fused 4-wide pass for finiteness detection, range, and initial sum.
+    let first = x[0];
+    let (x_chunks, x_rem) = x.as_chunks::<4>();
+    let mut min0 = first;
+    let mut min1 = first;
+    let mut min2 = first;
+    let mut min3 = first;
+    let mut max0 = first;
+    let mut max1 = first;
+    let mut max2 = first;
+    let mut max3 = first;
+    let mut s0 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    let mut s3 = 0.0_f64;
+    for &[v0, v1, v2, v3] in x_chunks {
+        s0 += v0;
+        s1 += v1;
+        s2 += v2;
+        s3 += v3;
+        if v0 < min0 {
+            min0 = v0;
+        }
+        if v0 > max0 {
+            max0 = v0;
+        }
+        if v1 < min1 {
+            min1 = v1;
+        }
+        if v1 > max1 {
+            max1 = v1;
+        }
+        if v2 < min2 {
+            min2 = v2;
+        }
+        if v2 > max2 {
+            max2 = v2;
+        }
+        if v3 < min3 {
+            min3 = v3;
+        }
+        if v3 > max3 {
+            max3 = v3;
+        }
+    }
+    let mut min_x = min0.min(min1).min(min2.min(min3));
+    let mut max_x = max0.max(max1).max(max2.max(max3));
+    let mut s_rem = 0.0_f64;
+    for &v in x_rem {
+        s_rem += v;
         if v < min_x {
             min_x = v;
         }
         if v > max_x {
             max_x = v;
         }
-        sum_x += v;
     }
+    let sum_x = ((s0 + s1) + (s2 + s3)) + s_rem;
     if !sum_x.is_finite() {
         validate_finite_slice("x", x)?;
     }
@@ -1073,11 +1120,21 @@ pub fn hac_mean_test(
         && max_abs <= 1.0e6 * span
     {
         let m0 = sum_x / nf;
-        let mut r_sum = 0.0_f64;
-        for &v in x {
-            r_sum += v - m0;
+        let mut r0 = 0.0_f64;
+        let mut r1 = 0.0_f64;
+        let mut r2 = 0.0_f64;
+        let mut r3 = 0.0_f64;
+        for &[v0, v1, v2, v3] in x_chunks {
+            r0 += v0 - m0;
+            r1 += v1 - m0;
+            r2 += v2 - m0;
+            r3 += v3 - m0;
         }
-        let d = r_sum / nf;
+        let mut r_rem = 0.0_f64;
+        for &v in x_rem {
+            r_rem += v - m0;
+        }
+        let d = (((r0 + r1) + (r2 + r3)) + r_rem) / nf;
         (m0 + d, 0.0, m0, d)
     } else {
         let min_s = min_x * pre_scale;
@@ -1122,44 +1179,84 @@ pub fn hac_mean_test(
     }
     let dev_scale = exact_pow2_scale(max_dev_scaled);
 
-    let fill_norm = |dst: &mut [f64]| {
+    let fill_norm_range = |start: usize, dst: &mut [f64]| {
+        let src = &x[start..start + dst.len()];
         if pre_scale == 1.0 && anchor == 0.0 && dev_scale >= f64::MIN_POSITIVE {
             let inv_dev_scale = 1.0 / dev_scale;
-            for (slot, &xi) in dst.iter_mut().zip(x.iter()) {
+            for (slot, &xi) in dst.iter_mut().zip(src.iter()) {
                 *slot = ((xi - mu0) - delta) * inv_dev_scale;
             }
         } else if pre_scale == 1.0 && dev_scale >= f64::MIN_POSITIVE {
             let inv_dev_scale = 1.0 / dev_scale;
-            for (slot, &xi) in dst.iter_mut().zip(x.iter()) {
+            for (slot, &xi) in dst.iter_mut().zip(src.iter()) {
                 *slot = (((xi - anchor) - mu0) - delta) * inv_dev_scale;
             }
         } else if pre_scale == 1.0 {
-            for (slot, &xi) in dst.iter_mut().zip(x.iter()) {
+            for (slot, &xi) in dst.iter_mut().zip(src.iter()) {
                 *slot = (((xi - anchor) - mu0) - delta) / dev_scale;
             }
         } else {
-            for (slot, &xi) in dst.iter_mut().zip(x.iter()) {
+            for (slot, &xi) in dst.iter_mut().zip(src.iter()) {
                 *slot = (((xi * pre_scale - anchor) - mu0) - delta) / dev_scale;
             }
         }
     };
 
-    // Single equilibrated buffer (0 heap allocations for n <= 512). Pass dimensionless scale = 1.0
-    // so sqrt(v_norm) = O(sqrt(n)) is divided by n before multiplying dev_scale, preventing
-    // premature subnormal underflow on dev_scale / n.
-    let (sqrt_v_norm, meta) = if n <= STACK_SMALL {
+    // Zero-heap L1-blocked streaming fast path for any `n` on fixed-lag/fixed-bandwidth specs
+    // with `max_lag <= HAC_STREAM_MAX_LAG`. Falls back to materialized exact compensated replay
+    // on cancellation, large lags, or automatic bandwidth selectors.
+    let (sqrt_v_norm, meta) = if let Some((bw, max_lag)) = fixed_hac_bandwidth_and_lag(n, spec)
+        && max_lag <= HAC_STREAM_MAX_LAG
+    {
+        if max_lag == 0 || bw <= 0.0 {
+            let se_norm = reduce_hac_1d_streaming_l0(n, 1.0, &fill_norm_range)?;
+            (
+                se_norm,
+                HacReductionMeta {
+                    time_periods: n,
+                    resolved_bandwidth: bw,
+                    resolved_max_lag: 0,
+                },
+            )
+        } else if let Some(se_norm) =
+            reduce_hac_1d_streaming(n, 1.0, spec.kernel, bw, max_lag, &fill_norm_range)?
+        {
+            (
+                se_norm,
+                HacReductionMeta {
+                    time_periods: n,
+                    resolved_bandwidth: bw,
+                    resolved_max_lag: max_lag,
+                },
+            )
+        } else if n <= STACK_SMALL {
+            let mut buf = [0.0_f64; STACK_SMALL];
+            let slice = &mut buf[..n];
+            fill_norm_range(0, slice);
+            reduce_hac_1d_normalized_exact(slice, 1.0, spec.kernel, bw, max_lag)?
+        } else if n <= STACK_CAP {
+            let mut buf = [0.0_f64; STACK_CAP];
+            let slice = &mut buf[..n];
+            fill_norm_range(0, slice);
+            reduce_hac_1d_normalized_exact(slice, 1.0, spec.kernel, bw, max_lag)?
+        } else {
+            let mut buf = vec![0.0_f64; n];
+            fill_norm_range(0, &mut buf);
+            reduce_hac_1d_normalized_exact(&buf, 1.0, spec.kernel, bw, max_lag)?
+        }
+    } else if n <= STACK_SMALL {
         let mut buf = [0.0_f64; STACK_SMALL];
         let slice = &mut buf[..n];
-        fill_norm(slice);
+        fill_norm_range(0, slice);
         reduce_hac_1d_normalized(slice, 1.0, spec)?
     } else if n <= STACK_CAP {
         let mut buf = [0.0_f64; STACK_CAP];
         let slice = &mut buf[..n];
-        fill_norm(slice);
+        fill_norm_range(0, slice);
         reduce_hac_1d_normalized(slice, 1.0, spec)?
     } else {
         let mut buf = vec![0.0_f64; n];
-        fill_norm(&mut buf);
+        fill_norm_range(0, &mut buf);
         reduce_hac_1d_normalized(&buf, 1.0, spec)?
     };
 
@@ -1208,4 +1305,430 @@ pub fn hac_mean_test(
         bandwidth: meta.resolved_bandwidth,
         n,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::PI;
+
+    use so_linalg::mean_estimate_parts;
+
+    use super::*;
+    use crate::estimate::Estimate;
+    use crate::sample::Sample;
+
+    /// Independent, unpruned textbook kernel formula (does NOT call `hac_kernel_weight`).
+    fn textbook_kernel(kernel: HacKernel, z: f64) -> f64 {
+        let az = z.abs();
+        match kernel {
+            HacKernel::Bartlett => (1.0 - az).max(0.0),
+            HacKernel::Parzen => {
+                if az <= 0.5 {
+                    1.0 - 6.0 * az * az + 6.0 * az * az * az
+                } else if az <= 1.0 {
+                    2.0 * (1.0 - az).powi(3)
+                } else {
+                    0.0
+                }
+            }
+            HacKernel::QuadraticSpectral => {
+                let x = 1.2 * PI * az;
+                if x < 1e-4 {
+                    let x2 = x * x;
+                    1.0 - x2 * (0.1 - x2 * (1.0 / 280.0 - x2 / 15_120.0))
+                } else {
+                    3.0 * (x.sin() / x - x.cos()) / (x * x)
+                }
+            }
+        }
+    }
+
+    /// Independent textbook exact-accumulator HAC SE for an already-scaled contribution series `c`
+    /// (does NOT share blocking, tiling, unrolling, or cancellation thresholds with `reduce.rs`).
+    fn textbook_hac_se_from_contribs(
+        contribs: &[f64],
+        kernel: HacKernel,
+        bw: f64,
+        max_lag: usize,
+    ) -> f64 {
+        let n = contribs.len();
+        if contribs.iter().all(|&v| v == 0.0) {
+            return 0.0;
+        }
+        let g0 = so_linalg::sum_triple_products(contribs.iter().map(|&v| [v, v, 1.0])).unwrap();
+        let mut weighted_terms = Vec::with_capacity(max_lag + 1);
+        weighted_terms.push([1.0, g0, 1.0]);
+        if bw > 0.0 {
+            for lag in 1..=max_lag {
+                let w = textbook_kernel(kernel, (lag as f64) / bw);
+                if w == 0.0 {
+                    continue;
+                }
+                let gl = so_linalg::sum_triple_products(
+                    (lag..n).map(|t| [contribs[t], contribs[t - lag], 1.0]),
+                )
+                .unwrap();
+                weighted_terms.push([2.0, w, gl]);
+            }
+        }
+        let total = so_linalg::sum_triple_products(weighted_terms).unwrap();
+        total.sqrt()
+    }
+
+    /// Independent textbook HAC mean test SE using two-pass compensated centering.
+    fn textbook_hac_mean_se(
+        x: &[f64],
+        kernel: HacKernel,
+        bw: f64,
+        max_lag: usize,
+        small_sample_adjust: bool,
+    ) -> (f64, f64) {
+        let n = x.len();
+        let nf = n as f64;
+        let anchor = x[0];
+        let mut s = NeumaierSum::new();
+        for &v in x {
+            s.add(v - anchor);
+        }
+        let mean_off = s.sum() / nf;
+        let mut r = NeumaierSum::new();
+        for &v in x {
+            r.add((v - anchor) - mean_off);
+        }
+        let delta = r.sum() / nf;
+        let mean = (anchor + mean_off) + delta;
+        let contribs: Vec<f64> = x
+            .iter()
+            .map(|&v| (((v - anchor) - mean_off) - delta) / nf)
+            .collect();
+        let raw_se = textbook_hac_se_from_contribs(&contribs, kernel, bw, max_lag);
+        let se = if small_sample_adjust {
+            raw_se * (nf / (nf - 1.0)).sqrt()
+        } else {
+            raw_se
+        };
+        (mean, se)
+    }
+
+    fn make_ar1_series(n: usize, phi: f64, shift: f64) -> Vec<f64> {
+        let mut out = Vec::with_capacity(n);
+        let mut state = 0.0_f64;
+        for t in 0..n {
+            let eps = ((t as f64) * 0.618_033_988_75).sin()
+                + 0.4 * ((t as f64) * 1.414_213_562_37).cos()
+                + 0.15 * ((t as f64) * 2.236_067_977_5).sin();
+            state = phi * state + eps;
+            out.push(shift + state);
+        }
+        out
+    }
+
+    #[test]
+    fn hac_streaming_and_large_lag_match_textbook_across_kernels_and_tile_boundaries() {
+        // 1. Multi-tile series (n = 1,037 crosses 4x256 tile boundaries + non-multiple-of-4 tail)
+        //    covering L=0, L=1, L=10, L=17, L=64 (streaming ceiling), and L=70 (>64 large path).
+        let x = make_ar1_series(1_037, 0.6, 1.5);
+        let ids: Vec<i64> = (0..x.len()).map(|i| i as i64).collect();
+        let sample = Sample::new(&ids, None)
+            .unwrap()
+            .with_time_axis(&ids)
+            .unwrap();
+        let parts = mean_estimate_parts(&x).unwrap();
+        let est = Estimate::from_owned_contributions_two_part(
+            &sample.rows(),
+            parts.mean,
+            parts.mean_lo,
+            parts.err_bound,
+            parts.contributions,
+            "mean:ar1",
+        )
+        .unwrap();
+
+        for kernel in [HacKernel::Bartlett, HacKernel::Parzen] {
+            for lags in [0_usize, 1, 4, 10, 17, 64, 70] {
+                let spec = HacSpec {
+                    kernel,
+                    bandwidth: HacBandwidth::FixedLags(lags),
+                };
+                let bw = if lags == 0 { 0.0 } else { (lags + 1) as f64 };
+                let (ref_mean, ref_se_raw) = textbook_hac_mean_se(&x, kernel, bw, lags, false);
+                let (_, ref_se_adj) = textbook_hac_mean_se(&x, kernel, bw, lags, true);
+
+                let fast_raw = hac_mean_test(&x, spec, false).unwrap();
+                let fast_adj = hac_mean_test(&x, spec, true).unwrap();
+                let est_inf = est
+                    .infer(&InferenceRequest::new(InferenceVcov::Hac(spec)))
+                    .unwrap();
+
+                assert!(
+                    (fast_raw.mean - ref_mean).abs() <= 1e-14 * ref_mean.abs().max(1.0),
+                    "mean mismatch for {kernel:?} L={lags}"
+                );
+                assert!(
+                    (fast_raw.se - ref_se_raw).abs() <= 1e-14 * ref_se_raw,
+                    "hac_mean_test raw SE mismatch for {kernel:?} L={lags}: got={}, ref={ref_se_raw}",
+                    fast_raw.se
+                );
+                assert!(
+                    (fast_adj.se - ref_se_adj).abs() <= 1e-14 * ref_se_adj,
+                    "hac_mean_test adj SE mismatch for {kernel:?} L={lags}: got={}, ref={ref_se_adj}",
+                    fast_adj.se
+                );
+                let est_se = est_inf.std_error.unwrap();
+                assert!(
+                    (est_se - ref_se_raw).abs() <= 1e-14 * ref_se_raw,
+                    "Estimate::infer SE mismatch for {kernel:?} L={lags}: got={est_se}, ref={ref_se_raw}"
+                );
+            }
+        }
+
+        // 2. FixedBandwidth edge cases: bw=0.5 (max_lag=0), bw=1.0 (eff_max_lag=0 for Bartlett),
+        //    and fractional bw=6.5.
+        for bw in [0.5_f64, 1.0, 6.5] {
+            for kernel in [HacKernel::Bartlett, HacKernel::Parzen] {
+                let spec = HacSpec::with_bandwidth(kernel, bw);
+                let max_lag = (bw.floor() as usize).min(x.len() - 1);
+                let (_, ref_se) = textbook_hac_mean_se(&x, kernel, bw, max_lag, false);
+                let fast = hac_mean_test(&x, spec, false).unwrap();
+                let est_inf = est
+                    .infer(&InferenceRequest::new(InferenceVcov::Hac(spec)))
+                    .unwrap();
+                assert!(
+                    (fast.se - ref_se).abs() <= 1e-14 * ref_se,
+                    "FixedBandwidth({bw}) {kernel:?} hac_mean_test mismatch"
+                );
+                assert!(
+                    (est_inf.std_error.unwrap() - ref_se).abs() <= 1e-14 * ref_se,
+                    "FixedBandwidth({bw}) {kernel:?} Estimate::infer mismatch"
+                );
+            }
+        }
+
+        // 3. QuadraticSpectral V7 Bochner PSD across both streaming (T=45 <= 65) and large-lag
+        //    (T=260 > 65) regimes: must sum all 1..=T-1 observable lags without truncation.
+        for t_len in [45_usize, 260] {
+            let x_qs = make_ar1_series(t_len, -0.75, 0.5);
+            let ids_qs: Vec<i64> = (0..t_len).map(|i| i as i64).collect();
+            let s_qs = Sample::new(&ids_qs, None)
+                .unwrap()
+                .with_time_axis(&ids_qs)
+                .unwrap();
+            let p_qs = mean_estimate_parts(&x_qs).unwrap();
+            let e_qs = Estimate::from_owned_contributions_two_part(
+                &s_qs.rows(),
+                p_qs.mean,
+                p_qs.mean_lo,
+                p_qs.err_bound,
+                p_qs.contributions,
+                "mean:qs",
+            )
+            .unwrap();
+            let spec_qs = HacSpec {
+                kernel: HacKernel::QuadraticSpectral,
+                bandwidth: HacBandwidth::FixedLags(6),
+            };
+            let (_, ref_se) =
+                textbook_hac_mean_se(&x_qs, HacKernel::QuadraticSpectral, 6.0, t_len - 1, false);
+            let fast_qs = hac_mean_test(&x_qs, spec_qs, false).unwrap();
+            let inf_qs = e_qs
+                .infer(&InferenceRequest::new(InferenceVcov::Hac(spec_qs)))
+                .unwrap();
+            assert!(fast_qs.long_run_variance > 0.0);
+            assert!(
+                (fast_qs.se - ref_se).abs() <= 1e-13 * ref_se,
+                "QS T={t_len} hac_mean_test mismatch: got={}, ref={ref_se}",
+                fast_qs.se
+            );
+            assert!(
+                (inf_qs.std_error.unwrap() - ref_se).abs() <= 1e-13 * ref_se,
+                "QS T={t_len} Estimate::infer mismatch: got={}, ref={ref_se}",
+                inf_qs.std_error.unwrap()
+            );
+        }
+
+        // 4. Inspecting lazy LeafInfo after infer preserves exact centering diagnostics.
+        let leaf = est.leaves().next().unwrap();
+        assert!(!leaf.all_zero_contributions);
+        assert!(leaf.centering_residual.abs() < 1e-13);
+        assert!(leaf.relative_centering_residual.unwrap() < 1e-12);
+    }
+
+    #[test]
+    fn hac_shift_invariance_extreme_scales_cancellation_subgroup_and_errors() {
+        // 1. Exact-dyadic +1e7 / +2^24 / +2^48 shift invariance (zero input quantization) and
+        //    continuous AR(1) +1e7 parity against quantized textbook reference.
+        let base_dyadic: Vec<f64> = (0_usize..600)
+            .map(|t| (((t * 17 + 3) % 31) as f64 - 15.0) * 0.25)
+            .collect();
+        let spec = HacSpec::newey_west(10);
+        let dyadic_base_res = hac_mean_test(&base_dyadic, spec, false).unwrap();
+        for shift in [1.0e7_f64, 16_777_216.0_f64, 2.0_f64.powi(48)] {
+            let shifted: Vec<f64> = base_dyadic.iter().map(|&v| v + shift).collect();
+            let shifted_res = hac_mean_test(&shifted, spec, false).unwrap();
+            assert!(
+                (shifted_res.se - dyadic_base_res.se).abs() <= 1e-14 * dyadic_base_res.se,
+                "exact dyadic shift={shift:e} SE drift: got={}, base={}",
+                shifted_res.se,
+                dyadic_base_res.se
+            );
+        }
+
+        let base = make_ar1_series(600, 0.55, 1.25);
+        let base_res = hac_mean_test(&base, spec, false).unwrap();
+        let x_1e7: Vec<f64> = base.iter().map(|&v| v + 1.0e7).collect();
+        let (_, ref_1e7_se) = textbook_hac_mean_se(&x_1e7, HacKernel::Bartlett, 11.0, 10, false);
+        let res_1e7 = hac_mean_test(&x_1e7, spec, false).unwrap();
+        assert!(
+            (res_1e7.se - ref_1e7_se).abs() <= 1e-14 * ref_1e7_se,
+            "+1e7 shift mismatch vs quantized textbook ref: got={}, ref={ref_1e7_se}",
+            res_1e7.se
+        );
+        assert!((res_1e7.se - base_res.se).abs() <= 1e-8 * base_res.se);
+        // End-to-end Sample + mean_estimate_parts + Estimate::infer on +1e7 shifted data.
+        let ids: Vec<i64> = (0..base.len()).map(|i| i as i64).collect();
+        let sample = Sample::new(&ids, None)
+            .unwrap()
+            .with_time_axis(&ids)
+            .unwrap();
+        let p_1e7 = mean_estimate_parts(&x_1e7).unwrap();
+        let e_1e7 = Estimate::from_owned_contributions_two_part(
+            &sample.rows(),
+            p_1e7.mean,
+            p_1e7.mean_lo,
+            p_1e7.err_bound,
+            p_1e7.contributions,
+            "mean:1e7",
+        )
+        .unwrap();
+        let inf_1e7 = e_1e7
+            .infer(&InferenceRequest::new(InferenceVcov::Hac(spec)))
+            .unwrap();
+        assert!((inf_1e7.std_error.unwrap() - ref_1e7_se).abs() <= 1e-14 * ref_1e7_se);
+
+        // 2. Extreme normal scales (1e-140 and 1e140) and subnormal scale (2^-1030) preserve
+        //    scale equivariance without overflow or underflow.
+        for scale in [1.0e-140_f64, 1.0e140_f64] {
+            let scaled: Vec<f64> = base.iter().map(|&v| v * scale).collect();
+            let r_scaled = hac_mean_test(&scaled, spec, false).unwrap();
+            let expected_se = base_res.se * scale;
+            assert!(
+                (r_scaled.se - expected_se).abs() <= 1e-13 * expected_se,
+                "scale={scale:e}: got={:e}, expected={expected_se:e}",
+                r_scaled.se
+            );
+        }
+        let sub_scale = f64::from_bits(1_u64 << 44); // 2^-1030 (subnormal)
+        assert!(sub_scale.is_subnormal());
+        let sub_series: Vec<f64> = base_dyadic.iter().map(|&v| v * sub_scale).collect();
+        let r_sub = hac_mean_test(&sub_series, spec, false).unwrap();
+        let expected_sub_se = dyadic_base_res.se * sub_scale;
+        assert!(r_sub.se.is_finite() && r_sub.se > 0.0);
+        assert!(
+            (r_sub.se - expected_sub_se).abs() <= 1e-9 * expected_sub_se,
+            "subnormal scale 2^-1030: got={:e}, expected={expected_sub_se:e}",
+            r_sub.se
+        );
+
+        // 3. Heavy-cancellation alternating series triggers exact compensated fallback cleanly.
+        let mut alt = Vec::with_capacity(300);
+        for t in 0_usize..300 {
+            let sign = if t.is_multiple_of(2) { 1.0 } else { -1.0 };
+            alt.push(sign + 1.0e-3 * ((t as f64) * 0.13).sin());
+        }
+        let spec_cancel = HacSpec::newey_west(12);
+        let (_, ref_cancel_se) = textbook_hac_mean_se(&alt, HacKernel::Bartlett, 13.0, 12, false);
+        let fast_cancel = hac_mean_test(&alt, spec_cancel, false).unwrap();
+        assert!(
+            (fast_cancel.se - ref_cancel_se).abs() <= 1e-13 * ref_cancel_se,
+            "cancellation fallback mismatch: got={}, ref={ref_cancel_se}",
+            fast_cancel.se
+        );
+
+        // 4. Zero-padding subgroup HAC and scrambled root timestamps match textbook exactly.
+        let t_sub = 320usize;
+        let sub_ids: Vec<i64> = (0..t_sub).map(|i| (i as i64) + 100).collect();
+        let sub_ts: Vec<i64> = (0..t_sub).map(|i| (i as i64) * 10).collect();
+        let s_sorted = Sample::new(&sub_ids, None)
+            .unwrap()
+            .with_time_axis(&sub_ts)
+            .unwrap();
+        let mask: Vec<bool> = (0..t_sub).map(|t| t % 3 != 1).collect();
+        let kept_rows = s_sorted.rows().filter(&mask).unwrap();
+        let y_sub = make_ar1_series(kept_rows.len(), 0.5, 2.0);
+        let p_sub = mean_estimate_parts(&y_sub).unwrap();
+        let mut zero_padded = vec![0.0_f64; t_sub];
+        let mut local_k = 0usize;
+        for (t, &keep) in mask.iter().enumerate() {
+            if keep {
+                zero_padded[t] = p_sub.contributions[local_k];
+                local_k += 1;
+            }
+        }
+        let est_sub = Estimate::from_owned_contributions_two_part(
+            &kept_rows,
+            p_sub.mean,
+            p_sub.mean_lo,
+            p_sub.err_bound,
+            p_sub.contributions,
+            "mean:subgroup",
+        )
+        .unwrap();
+        let ref_sub_se = textbook_hac_se_from_contribs(&zero_padded, HacKernel::Bartlett, 9.0, 8);
+        let inf_sub = est_sub
+            .infer(&InferenceRequest::new(InferenceVcov::Hac(
+                HacSpec::newey_west(8),
+            )))
+            .unwrap();
+        assert!((inf_sub.std_error.unwrap() - ref_sub_se).abs() <= 1e-14 * ref_sub_se);
+
+        // Scrambled root timestamp order must yield identical HAC SE.
+        let perm: Vec<usize> = (0..t_sub).rev().collect();
+        let scr_ids: Vec<i64> = perm.iter().map(|&i| sub_ids[i]).collect();
+        let scr_ts: Vec<i64> = perm.iter().map(|&i| sub_ts[i]).collect();
+        let scr_contribs: Vec<f64> = perm.iter().map(|&i| zero_padded[i]).collect();
+        let s_scr = Sample::new(&scr_ids, None)
+            .unwrap()
+            .with_time_axis(&scr_ts)
+            .unwrap();
+        let est_scr =
+            Estimate::from_contributions(&s_scr.rows(), p_sub.mean, &scr_contribs, "scr").unwrap();
+        let inf_scr = est_scr
+            .infer(&InferenceRequest::new(InferenceVcov::Hac(
+                HacSpec::newey_west(8),
+            )))
+            .unwrap();
+        assert!((inf_scr.std_error.unwrap() - ref_sub_se).abs() <= 1e-14 * ref_sub_se);
+
+        // 5. Validation & error rejections: L >= n, constant series, n < 2, NaN, ±Inf.
+        assert!(matches!(
+            hac_mean_test(&[1.0, 2.0, 3.0], HacSpec::newey_west(3), false),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            hac_mean_test(&[4.2; 32], HacSpec::newey_west(2), false),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            hac_mean_test(&[1.0], HacSpec::newey_west(0), false),
+            Err(SoError::InsufficientObservations { .. })
+        ));
+        let mut with_nan = base.clone();
+        with_nan[123] = f64::NAN;
+        assert!(matches!(
+            hac_mean_test(&with_nan, spec, false),
+            Err(SoError::NonFiniteInput { index: 123, .. })
+        ));
+        let mut with_inf = base.clone();
+        with_inf[599] = f64::INFINITY;
+        assert!(matches!(
+            hac_mean_test(&with_inf, spec, false),
+            Err(SoError::NonFiniteInput { index: 599, .. })
+        ));
+        let mut with_ninf = base;
+        with_ninf[0] = f64::NEG_INFINITY;
+        assert!(matches!(
+            hac_mean_test(&with_ninf, spec, false),
+            Err(SoError::NonFiniteInput { index: 0, .. })
+        ));
+    }
 }

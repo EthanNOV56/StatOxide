@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use so_core::{SoError, SoResult, TableView};
 
@@ -13,25 +13,127 @@ pub(crate) struct ClusterIndex {
     pub(crate) n_clusters: usize,
 }
 
+/// Compact storage for root timestamps avoiding 400 KB allocations on regular ascending axes.
+#[derive(Clone)]
+enum TimeAxisTimestamps {
+    Regular {
+        start: i64,
+        step: i128,
+        len: usize,
+        materialized: OnceLock<Box<[i64]>>,
+    },
+    Explicit(Box<[i64]>),
+}
+
+impl TimeAxisTimestamps {
+    #[inline]
+    fn as_slice(&self) -> &[i64] {
+        match self {
+            Self::Explicit(slice) => slice,
+            Self::Regular {
+                start,
+                step,
+                len,
+                materialized,
+            } => materialized.get_or_init(|| {
+                let mut v = Vec::with_capacity(*len);
+                let mut cur = i128::from(*start);
+                for _ in 0..*len {
+                    v.push(cur as i64);
+                    cur += *step;
+                }
+                v.into_boxed_slice()
+            }),
+        }
+    }
+}
+
 /// Cached chronological time-axis index aligned to root sample order.
 #[derive(Clone)]
 pub(crate) struct TimeAxisIndex {
-    pub(crate) timestamps: Box<[i64]>,
+    timestamps: TimeAxisTimestamps,
     /// Stable chronological permutation `t -> root_idx` sorting by `timestamps[root_idx]`.
-    pub(crate) sorted_root_order: Box<[usize]>,
+    /// `None` denotes the identity order `0..n` (timestamps already strictly ascending).
+    pub(crate) sorted_root_order: Option<Box<[usize]>>,
     /// `true` iff at least two root units share the same timestamp.
     pub(crate) has_duplicates: bool,
     /// `true` iff there are `n_periods >= 2` distinct timestamps with constant positive step.
     pub(crate) is_regular_distinct_grid: bool,
     /// Dense chronological period code `0..n_periods` aligned to root unit order.
-    pub(crate) period_codes: Box<[usize]>,
+    /// `None` denotes the identity mapping `root_idx -> root_idx`.
+    pub(crate) period_codes: Option<Box<[usize]>>,
     /// Number of distinct calendar timestamps $T_{\text{distinct}}$.
     pub(crate) n_periods: usize,
 }
 
 impl TimeAxisIndex {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[i64] {
+        self.timestamps.as_slice()
+    }
+
+    #[inline]
+    pub(crate) fn regular_identity_step(&self) -> Option<i128> {
+        match &self.timestamps {
+            TimeAxisTimestamps::Regular { step, .. } => Some(*step),
+            TimeAxisTimestamps::Explicit(_) => None,
+        }
+    }
+
     fn build(timestamps: &[i64]) -> Self {
         let n = timestamps.len();
+
+        // Fast O(n) zero-sort, zero-allocation path for strictly increasing timestamps.
+        if n == 0 {
+            return Self {
+                timestamps: TimeAxisTimestamps::Explicit(Box::new([])),
+                sorted_root_order: None,
+                has_duplicates: false,
+                is_regular_distinct_grid: false,
+                period_codes: None,
+                n_periods: 0,
+            };
+        }
+        let mut strictly_increasing = true;
+        let mut first_step: Option<i128> = None;
+        let mut all_steps_equal = true;
+        let mut prev = timestamps[0];
+        for &cur in &timestamps[1..] {
+            if cur <= prev {
+                strictly_increasing = false;
+                break;
+            }
+            let step = i128::from(cur) - i128::from(prev);
+            match first_step {
+                None => first_step = Some(step),
+                Some(expected) if step != expected => all_steps_equal = false,
+                Some(_) => {}
+            }
+            prev = cur;
+        }
+        if strictly_increasing {
+            let is_regular_distinct_grid =
+                n >= 2 && all_steps_equal && first_step.is_some_and(|s| s > 0);
+            let ts_storage = if is_regular_distinct_grid && let Some(step) = first_step {
+                TimeAxisTimestamps::Regular {
+                    start: timestamps[0],
+                    step,
+                    len: n,
+                    materialized: OnceLock::new(),
+                }
+            } else {
+                TimeAxisTimestamps::Explicit(timestamps.to_vec().into_boxed_slice())
+            };
+            return Self {
+                timestamps: ts_storage,
+                sorted_root_order: None,
+                has_duplicates: false,
+                is_regular_distinct_grid,
+                period_codes: None,
+                n_periods: n,
+            };
+        }
+
         let mut sorted_root_order: Vec<usize> = (0..n).collect();
         sorted_root_order.sort_by_key(|&r| timestamps[r]);
 
@@ -77,21 +179,120 @@ impl TimeAxisIndex {
             n_periods >= 2 && all_steps_equal && first_step.is_some_and(|s| s > 0);
 
         Self {
-            timestamps: timestamps.to_vec().into_boxed_slice(),
-            sorted_root_order: sorted_root_order.into_boxed_slice(),
+            timestamps: TimeAxisTimestamps::Explicit(timestamps.to_vec().into_boxed_slice()),
+            sorted_root_order: Some(sorted_root_order.into_boxed_slice()),
             has_duplicates,
             is_regular_distinct_grid,
-            period_codes: period_codes.into_boxed_slice(),
+            period_codes: Some(period_codes.into_boxed_slice()),
             n_periods,
         }
+    }
+}
+
+/// Compact root unit-ID storage eliminating HashMap overhead on contiguous/sorted unit axes.
+#[derive(Clone)]
+enum UnitIdStorage {
+    /// Strictly contiguous unit IDs `start, start + 1, ..., start + len - 1` (zero heap, O(1) lookup).
+    Contiguous { start: i64, len: usize },
+    /// Strictly ascending unique unit IDs (`ids[i - 1] < ids[i]`; zero HashMap, O(log n) lookup).
+    Sorted(Box<[i64]>),
+    /// Arbitrary-order unique unit IDs backed by a `HashMap`.
+    Hashed {
+        ids: Box<[i64]>,
+        id_to_root: HashMap<i64, usize>,
+    },
+}
+
+impl UnitIdStorage {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Contiguous { len, .. } => *len,
+            Self::Sorted(ids) | Self::Hashed { ids, .. } => ids.len(),
+        }
+    }
+
+    #[inline]
+    fn lookup(&self, id: i64) -> Option<usize> {
+        match self {
+            Self::Contiguous { start, len } => {
+                if id < *start {
+                    return None;
+                }
+                let diff = id.abs_diff(*start);
+                let idx = usize::try_from(diff).ok()?;
+                (idx < *len).then_some(idx)
+            }
+            Self::Sorted(ids) => ids.binary_search(&id).ok(),
+            Self::Hashed { id_to_root, .. } => id_to_root.get(&id).copied(),
+        }
+    }
+
+    #[inline]
+    fn id_at(&self, root_idx: usize) -> Option<i64> {
+        match self {
+            Self::Contiguous { start, len } => {
+                if root_idx >= *len {
+                    return None;
+                }
+                Some(start.wrapping_add_unsigned(root_idx as u64))
+            }
+            Self::Sorted(ids) | Self::Hashed { ids, .. } => ids.get(root_idx).copied(),
+        }
+    }
+
+    fn build(unit_ids: &[i64]) -> SoResult<Self> {
+        let n = unit_ids.len();
+        let first = unit_ids[0];
+        let mut is_contiguous = true;
+        let mut is_strictly_increasing = true;
+        let mut prev = first;
+        for (idx, &id) in unit_ids.iter().enumerate().skip(1) {
+            if id <= prev {
+                if id == prev {
+                    return Err(SoError::InvalidInput(format!(
+                        "Sample::new: duplicate unit id at indices {} and {idx}",
+                        idx - 1
+                    )));
+                }
+                is_strictly_increasing = false;
+                is_contiguous = false;
+                break;
+            }
+            if is_contiguous && prev.checked_add(1) != Some(id) {
+                is_contiguous = false;
+            }
+            prev = id;
+        }
+        if is_contiguous {
+            return Ok(Self::Contiguous {
+                start: first,
+                len: n,
+            });
+        }
+        if is_strictly_increasing {
+            return Ok(Self::Sorted(unit_ids.to_vec().into_boxed_slice()));
+        }
+
+        let mut id_to_root = HashMap::with_capacity(n);
+        for (idx, &id) in unit_ids.iter().enumerate() {
+            if let Some(prev_idx) = id_to_root.insert(id, idx) {
+                return Err(SoError::InvalidInput(format!(
+                    "Sample::new: duplicate unit id at indices {prev_idx} and {idx}"
+                )));
+            }
+        }
+        Ok(Self::Hashed {
+            ids: unit_ids.to_vec().into_boxed_slice(),
+            id_to_root,
+        })
     }
 }
 
 /// Immutable root sample backing storage; allocation address defines private root identity.
 #[derive(Clone)]
 pub(crate) struct SampleInner {
-    unit_ids: Box<[i64]>,
-    id_to_root: HashMap<i64, usize>,
+    unit_ids: UnitIdStorage,
     clusters: Option<ClusterIndex>,
     time_axis: Option<TimeAxisIndex>,
 }
@@ -100,6 +301,11 @@ impl SampleInner {
     #[inline]
     pub(crate) fn n_units(&self) -> usize {
         self.unit_ids.len()
+    }
+
+    #[inline]
+    pub(crate) fn lookup_root(&self, id: i64) -> Option<usize> {
+        self.unit_ids.lookup(id)
     }
 
     #[inline]
@@ -114,7 +320,7 @@ impl SampleInner {
 
     #[inline]
     pub(crate) fn time_axis(&self) -> Option<&[i64]> {
-        self.time_axis.as_ref().map(|ta| ta.timestamps.as_ref())
+        self.time_axis.as_ref().map(TimeAxisIndex::as_slice)
     }
 
     #[inline]
@@ -171,7 +377,7 @@ impl fmt::Debug for Sample {
         f.debug_struct("Sample")
             .field("n_units", &self.n_units())
             .field("n_clusters", &self.n_clusters())
-            .field("has_time_axis", &self.time_axis().is_some())
+            .field("has_time_axis", &self.has_time_axis())
             .finish()
     }
 }
@@ -207,14 +413,7 @@ impl Sample {
             });
         }
 
-        let mut id_to_root = HashMap::with_capacity(n);
-        for (idx, &id) in unit_ids.iter().enumerate() {
-            if let Some(prev) = id_to_root.insert(id, idx) {
-                return Err(SoError::InvalidInput(format!(
-                    "Sample::new: duplicate unit id at indices {prev} and {idx}"
-                )));
-            }
-        }
+        let unit_id_storage = UnitIdStorage::build(unit_ids)?;
 
         let clusters = cluster_ids.map(|cids| {
             let mut label_to_code: HashMap<i64, usize> = HashMap::new();
@@ -233,8 +432,7 @@ impl Sample {
 
         Ok(Self {
             inner: Arc::new(SampleInner {
-                unit_ids: unit_ids.to_vec().into_boxed_slice(),
-                id_to_root,
+                unit_ids: unit_id_storage,
                 clusters,
                 time_axis: None,
             }),
@@ -279,6 +477,13 @@ impl Sample {
     #[must_use]
     pub fn time_axis(&self) -> Option<&[i64]> {
         self.inner.time_axis()
+    }
+
+    /// Return `true` if a timestamp axis was attached via [`Sample::with_time_axis`].
+    #[inline]
+    #[must_use]
+    pub fn has_time_axis(&self) -> bool {
+        self.inner.time_axis_index().is_some()
     }
 
     /// Return the total number of unique units $N$ in this root sample.
@@ -332,7 +537,7 @@ impl Sample {
         if m <= n_root / 16 {
             let mut seen = HashSet::with_capacity(m);
             for (pos, &id) in unit_ids.iter().enumerate() {
-                let Some(&root_idx) = self.inner.id_to_root.get(&id) else {
+                let Some(root_idx) = self.inner.lookup_root(id) else {
                     return Err(SoError::InvalidInput(format!(
                         "Sample::select: unknown unit id at local index {pos}"
                     )));
@@ -347,7 +552,7 @@ impl Sample {
         } else {
             let mut seen = vec![0_u64; n_root.div_ceil(64)];
             for (pos, &id) in unit_ids.iter().enumerate() {
-                let Some(&root_idx) = self.inner.id_to_root.get(&id) else {
+                let Some(root_idx) = self.inner.lookup_root(id) else {
                     return Err(SoError::InvalidInput(format!(
                         "Sample::select: unknown unit id at local index {pos}"
                     )));
@@ -503,7 +708,7 @@ impl Rows {
     /// `Rows` order are non-increasing, duplicated, or irregularly spaced, or
     /// [`SoError::InsufficientObservations`] if `self.len() < 2`.
     pub fn validate_regular_time_axis(&self) -> SoResult<u64> {
-        let Some(root_ts) = self.sample.time_axis() else {
+        let Some(ta) = self.sample.time_axis_index() else {
             return Err(SoError::InvalidInput(
                 "regular time axis requires a Sample with an explicit TimeAxis; cross-sectional Sample rejected"
                     .to_owned(),
@@ -517,6 +722,14 @@ impl Rows {
                 actual: m,
             });
         }
+        if matches!(self.order, RowOrder::Identity)
+            && let Some(step) = ta.regular_identity_step()
+        {
+            return u64::try_from(step).map_err(|_| {
+                SoError::InvalidInput(format!("regular time axis step {step} exceeds u64::MAX"))
+            });
+        }
+        let root_ts = ta.as_slice();
         let ts_at = |local_idx: usize| -> i64 {
             match &self.order {
                 RowOrder::Identity => root_ts[local_idx],
@@ -792,7 +1005,7 @@ impl Rows {
         match &self.order {
             RowOrder::Identity => {
                 for (pos, &id) in unit_ids.iter().enumerate() {
-                    let Some(&root_idx) = self.sample.id_to_root.get(&id) else {
+                    let Some(root_idx) = self.sample.lookup_root(id) else {
                         return Err(SoError::InvalidInput(format!(
                             "Rows::map_unit_ids_to_local: unknown unit id at index {pos}"
                         )));
@@ -806,7 +1019,7 @@ impl Rows {
                     root_to_local.insert(root_idx, local_pos);
                 }
                 for (pos, &id) in unit_ids.iter().enumerate() {
-                    let Some(&root_idx) = self.sample.id_to_root.get(&id) else {
+                    let Some(root_idx) = self.sample.lookup_root(id) else {
                         return Err(SoError::InvalidInput(format!(
                             "Rows::map_unit_ids_to_local: unknown unit id at index {pos}"
                         )));
@@ -859,20 +1072,30 @@ impl Rows {
         }
 
         match &self.order {
-            RowOrder::Identity => {
-                for (pos, (&actual, &root_id)) in
-                    unit_ids.iter().zip(self.sample.unit_ids.iter()).enumerate()
-                {
-                    if actual != root_id {
-                        return Err(SoError::InvalidInput(format!(
-                            "Rows::verify_unit_ids: unit id mismatch at local index {pos}"
-                        )));
+            RowOrder::Identity => match &self.sample.unit_ids {
+                UnitIdStorage::Contiguous { start, .. } => {
+                    for (pos, &actual) in unit_ids.iter().enumerate() {
+                        let expected_id = start.wrapping_add_unsigned(pos as u64);
+                        if actual != expected_id {
+                            return Err(SoError::InvalidInput(format!(
+                                "Rows::verify_unit_ids: unit id mismatch at local index {pos}"
+                            )));
+                        }
                     }
                 }
-            }
+                UnitIdStorage::Sorted(ids) | UnitIdStorage::Hashed { ids, .. } => {
+                    for (pos, (&actual, &root_id)) in unit_ids.iter().zip(ids.iter()).enumerate() {
+                        if actual != root_id {
+                            return Err(SoError::InvalidInput(format!(
+                                "Rows::verify_unit_ids: unit id mismatch at local index {pos}"
+                            )));
+                        }
+                    }
+                }
+            },
             RowOrder::Mapped(indices) => {
                 for (pos, (&actual, &root_idx)) in unit_ids.iter().zip(indices.iter()).enumerate() {
-                    let Some(&root_id) = self.sample.unit_ids.get(root_idx) else {
+                    let Some(root_id) = self.sample.unit_ids.id_at(root_idx) else {
                         return Err(SoError::InvalidInput(format!(
                             "Rows::verify_unit_ids: invalid root index at local index {pos}"
                         )));
@@ -1147,6 +1370,91 @@ mod tests {
         assert!(matches!(
             sub.map_unit_ids_to_local(&[200, 100]),
             Err(SoError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn compact_unit_id_and_time_axis_storage_regimes_preserve_exact_semantics() {
+        // 1. Contiguous unit IDs across negative, zero, and i64::MIN / i64::MAX boundaries.
+        for ids in [
+            vec![0_i64, 1, 2, 3, 4],
+            vec![i64::MIN, i64::MIN + 1, i64::MIN + 2],
+            vec![i64::MAX - 2, i64::MAX - 1, i64::MAX],
+        ] {
+            let s = Sample::new(&ids, None).unwrap();
+            assert!(!s.has_time_axis());
+            assert!(s.rows().verify_unit_ids(&ids).is_ok());
+            let rev: Vec<i64> = ids.iter().copied().rev().collect();
+            let sub = s.select(&rev).unwrap();
+            assert!(sub.verify_unit_ids(&rev).is_ok());
+            assert_eq!(
+                s.rows().map_unit_ids_to_local(&rev).unwrap(),
+                (0..ids.len()).rev().collect::<Vec<_>>()
+            );
+            assert!(matches!(
+                s.select(&[ids[0], ids[0]]),
+                Err(SoError::InvalidInput(_))
+            ));
+            let missing = if ids[0] > i64::MIN {
+                ids[0] - 1
+            } else {
+                i64::MAX
+            };
+            assert!(matches!(
+                s.select(&[missing]),
+                Err(SoError::InvalidInput(_))
+            ));
+        }
+
+        // 2. Strictly ascending non-contiguous IDs (Sorted regime, including i64::MIN..i64::MAX).
+        let sorted_ids = [i64::MIN, -10, 0, 42, i64::MAX];
+        let s_sorted = Sample::new(&sorted_ids, None).unwrap();
+        assert!(s_sorted.rows().verify_unit_ids(&sorted_ids).is_ok());
+        let picked = s_sorted.select(&[i64::MAX, i64::MIN, 42]).unwrap();
+        assert!(picked.verify_unit_ids(&[i64::MAX, i64::MIN, 42]).is_ok());
+        assert_eq!(
+            s_sorted
+                .rows()
+                .map_unit_ids_to_local(&[42, i64::MIN])
+                .unwrap(),
+            vec![3, 0]
+        );
+        assert!(matches!(
+            Sample::new(&[1, 5, 5, 9], None),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        // 3. Scrambled IDs (Hashed regime) and duplicate detection.
+        assert!(matches!(
+            Sample::new(&[10, 5, 10], None),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            Sample::new(&[1, 2, 1], None),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        // 4. Regular ascending TimeAxisIndex materializes lazily and matches exact slice.
+        let ids: Vec<i64> = (0..10).collect();
+        let ts: Vec<i64> = (0..10).map(|t| 100 + t * 5).collect();
+        let s_ts = Sample::new(&ids, None)
+            .unwrap()
+            .with_time_axis(&ts)
+            .unwrap();
+        assert!(s_ts.has_time_axis());
+        assert_eq!(s_ts.rows().validate_regular_time_axis().unwrap(), 5);
+        assert_eq!(s_ts.time_axis().unwrap(), ts.as_slice());
+
+        // Single-unit TimeAxis is non-regular (requires >= 2 periods) and preserves exact slice.
+        let s_one = Sample::new(&[7], None)
+            .unwrap()
+            .with_time_axis(&[42])
+            .unwrap();
+        assert!(s_one.has_time_axis());
+        assert_eq!(s_one.time_axis().unwrap(), &[42]);
+        assert!(matches!(
+            s_one.rows().validate_regular_time_axis(),
+            Err(SoError::InsufficientObservations { .. })
         ));
     }
 }

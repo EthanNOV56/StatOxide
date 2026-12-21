@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use numpy::PyArray2;
+use numpy::{PyArray1, PyArray2, PyArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
@@ -574,6 +574,17 @@ fn fit_pca<'py>(
     Ok(out)
 }
 
+/// Convert an owned `Mat<f64>` into a C-contiguous 2D NumPy array, moving row-major
+/// `Vec`-backed storage directly without copying.
+fn owned_mat_to_pyarray2<'py>(py: Python<'py>, m: Mat<f64>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    if m.try_as_row_major_slice().is_some() {
+        let (nrows, ncols) = m.shape();
+        PyArray1::from_vec(py, m.into_vec()).reshape([nrows, ncols])
+    } else {
+        mat_to_pyarray2(py, m.as_ref())
+    }
+}
+
 /// Fit Halko–Martinsson–Tropp (2011) Randomized PCA.
 #[pyfunction]
 #[pyo3(signature = (x, n_components, n_oversamples = 10, n_iter = 4, seed = 42, x_new = None, scores_new = None))]
@@ -646,7 +657,7 @@ fn fit_randomized_pca<'py>(
         "singular_values",
         vec_f64_to_pyarray1(py, fit.singular_values),
     )?;
-    out.set_item("scores", mat_to_pyarray2(py, fit.scores.as_ref())?)?;
+    out.set_item("scores", owned_mat_to_pyarray2(py, fit.scores)?)?;
     out.set_item("loadings", mat_to_pyarray2(py, fit.loadings.as_ref())?)?;
     out.set_item("mean", vec_f64_to_pyarray1(py, fit.mean))?;
     match transformed {
