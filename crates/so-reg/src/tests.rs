@@ -6031,3 +6031,521 @@ fn phase_c_84_sandwich_vcov_subnormal_score_gram_xtx_underflow() {
         Err(SoError::NumericalInstability(_))
     ));
 }
+
+#[test]
+fn mnlogit_multiseed_reliability_kkt_scale_shift_and_adversarial_guards() {
+    let cfg = DiscreteConfig::default();
+    let p = 8usize;
+    let k = 3usize;
+
+    // 1. Multi-seed stress sweep across 30 seeds (25 at N=2,000 + 5 at N=10,000, p=8, K=3):
+    //    100% must converge cleanly in <= 15 iterations with exact zero-score KKT condition.
+    for seed_idx in 0..30u64 {
+        let n = if seed_idx < 25 {
+            2_000usize
+        } else {
+            10_000usize
+        };
+        let mut rng = SoRng::seed(1_000 + seed_idx);
+        let x = Mat::from_fn(
+            n,
+            p,
+            |_, j| if j == 0 { 1.0 } else { rng.standard_normal() },
+        );
+        let mut b_true = vec![0.0_f64; (k - 1) * p];
+        for slot in &mut b_true {
+            *slot = 0.35 * rng.standard_normal();
+        }
+        let mut y = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut l1 = 0.0_f64;
+            let mut l2 = 0.0_f64;
+            for j in 0..p {
+                l1 += x[(i, j)] * b_true[j];
+                l2 += x[(i, j)] * b_true[p + j];
+            }
+            let m = 0.0_f64.max(l1).max(l2);
+            let e0 = (-m).exp();
+            let e1 = (l1 - m).exp();
+            let e2 = (l2 - m).exp();
+            let inv_z = 1.0 / (e0 + e1 + e2);
+            let u = rng.next_f64();
+            y.push(if u < e0 * inv_z {
+                0
+            } else if u < (e0 + e1) * inv_z {
+                1
+            } else {
+                2
+            });
+        }
+
+        let fit = MultinomialLogit::fit(x.as_ref(), &y, k, &cfg).unwrap();
+        assert!(
+            fit.converged,
+            "MNLogit failed to converge on seed {seed_idx} (N={n})"
+        );
+        assert!(
+            fit.iterations <= 15,
+            "MNLogit took {} iterations on seed {seed_idx} (expected <= 15)",
+            fit.iterations
+        );
+
+        // Independent textbook score verification matching `solve_mnlogit_objective`'s
+        // `1/N`-scaled tolerance `(grad_tol / N).max(1e-12)` (with 2x margin for unstandardization).
+        let mut score_inf = 0.0_f64;
+        let probs = fit.predict_proba(x.as_ref()).unwrap();
+        for c in 0..(k - 1) {
+            for j in 0..p {
+                let mut acc = so_special::NeumaierSum::new();
+                for (i, &yi) in y.iter().enumerate() {
+                    let target = if yi == c + 1 { 1.0 } else { 0.0 };
+                    acc.add(x[(i, j)] * (probs[(i, c + 1)] - target));
+                }
+                score_inf = score_inf.max((acc.sum() / (n as f64)).abs());
+            }
+        }
+        let kkt_tol = (2.0 * cfg.optim.grad_tol / (n as f64)).max(2e-12);
+        assert!(
+            score_inf <= kkt_tol,
+            "MNLogit seed {seed_idx} (N={n}) KKT score_inf/N = {score_inf:.3e} > {kkt_tol:.3e}"
+        );
+        for c in 0..(k - 1) {
+            for j in 0..p {
+                assert!(fit.std_errors[(c, j)].is_finite() && fit.std_errors[(c, j)] > 0.0);
+            }
+        }
+    }
+
+    // 2. Extreme shift (+1e7) and scale (1e6 and 1e-6) invariance + ridge penalty path.
+    let mut rng = SoRng::seed(42_001);
+    let n_s = 300usize;
+    let x_base = Mat::from_fn(
+        n_s,
+        3,
+        |_, j| {
+            if j == 0 { 1.0 } else { rng.standard_normal() }
+        },
+    );
+    let mut y_s = Vec::with_capacity(n_s);
+    for i in 0..n_s {
+        let l1 = 0.2 + 0.8 * x_base[(i, 1)] - 0.5 * x_base[(i, 2)];
+        let l2 = -0.3 - 0.6 * x_base[(i, 1)] + 0.9 * x_base[(i, 2)];
+        let m = 0.0_f64.max(l1).max(l2);
+        let z = (-m).exp() + (l1 - m).exp() + (l2 - m).exp();
+        let u = rng.next_f64();
+        y_s.push(if u < (-m).exp() / z {
+            0
+        } else if u < ((-m).exp() + (l1 - m).exp()) / z {
+            1
+        } else {
+            2
+        });
+    }
+    let scale1 = 1e6_f64;
+    let scale2 = 1e-6_f64;
+    let x_shifted = Mat::from_fn(n_s, 3, |i, j| match j {
+        0 => 1.0,
+        1 => 1e7 + scale1 * x_base[(i, 1)],
+        _ => scale2 * x_base[(i, 2)],
+    });
+    let f_base = MultinomialLogit::fit(x_base.as_ref(), &y_s, 3, &cfg).unwrap();
+    let f_shift = MultinomialLogit::fit(x_shifted.as_ref(), &y_s, 3, &cfg).unwrap();
+    assert!((f_base.log_likelihood - f_shift.log_likelihood).abs() <= 1e-8);
+    for c in 0..2 {
+        assert!(
+            (f_shift.coefficients[(c, 1)] * scale1 - f_base.coefficients[(c, 1)]).abs() <= 1e-6
+        );
+        assert!(
+            (f_shift.coefficients[(c, 2)] * scale2 - f_base.coefficients[(c, 2)]).abs() <= 1e-6
+        );
+        assert!((f_shift.std_errors[(c, 1)] * scale1 - f_base.std_errors[(c, 1)]).abs() <= 1e-6);
+        assert!((f_shift.std_errors[(c, 2)] * scale2 - f_base.std_errors[(c, 2)]).abs() <= 1e-6);
+    }
+
+    let ridge_cfg = DiscreteConfig {
+        ridge: 0.5,
+        ..DiscreteConfig::default()
+    };
+    let f_ridge = MultinomialLogit::fit(x_base.as_ref(), &y_s, 3, &ridge_cfg).unwrap();
+    assert!(f_ridge.converged);
+    assert!(f_ridge.log_likelihood <= f_base.log_likelihood + 1e-10);
+
+    // 3. Adversarial guards: separation, collinearity, NaN/Inf rejection.
+    let n_sep = 24usize;
+    let x_sep = Mat::from_fn(
+        n_sep,
+        2,
+        |i, j| {
+            if j == 0 { 1.0 } else { (i as f64) - 11.5 }
+        },
+    );
+    let y_sep: Vec<usize> = (0..n_sep)
+        .map(|i| {
+            if i < 8 {
+                0
+            } else if i < 16 {
+                1
+            } else {
+                2
+            }
+        })
+        .collect();
+    assert!(matches!(
+        MultinomialLogit::fit(x_sep.as_ref(), &y_sep, 3, &cfg),
+        Err(SoError::NumericalInstability(_))
+    ));
+
+    let x_col = Mat::from_fn(n_s, 3, |i, j| match j {
+        0 => 1.0,
+        1 => x_base[(i, 1)],
+        _ => 2.0 * x_base[(i, 1)],
+    });
+    assert!(matches!(
+        MultinomialLogit::fit(x_col.as_ref(), &y_s, 3, &cfg),
+        Err(SoError::SingularMatrix(_))
+    ));
+
+    let mut x_nan = x_base.clone();
+    x_nan[(5, 1)] = f64::NAN;
+    assert!(matches!(
+        MultinomialLogit::fit(x_nan.as_ref(), &y_s, 3, &cfg),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+    let mut x_inf = x_base.clone();
+    x_inf[(5, 2)] = f64::INFINITY;
+    assert!(matches!(
+        MultinomialLogit::fit(x_inf.as_ref(), &y_s, 3, &cfg),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+}
+
+#[test]
+fn negbin_nb2_damped_newton_kkt_scale_shift_and_adversarial_guards() {
+    use so_dist::{ContinuousDist, DiscreteDist};
+
+    let cfg = DiscreteConfig::default();
+    let mut rng = SoRng::seed(42_002);
+    let n = 1_200usize;
+    let p = 5usize;
+    let x = Mat::from_fn(n, p, |_, j| {
+        if j == 0 {
+            1.0
+        } else {
+            0.5 * rng.standard_normal()
+        }
+    });
+    let beta_true = [0.8, 0.5, -0.35, 0.25, -0.2];
+    let alpha_true = 0.55_f64;
+    let r_true = 1.0 / alpha_true;
+    let mut y = Vec::with_capacity(n);
+    for i in 0..n {
+        let eta: f64 = (0..p).map(|j| x[(i, j)] * beta_true[j]).sum();
+        let mu = eta.exp();
+        // Gamma-Poisson mixture for exact NB2 counts.
+        let gamma_rate = so_dist::Gamma::new(r_true, r_true / mu)
+            .unwrap()
+            .sample(&mut rng);
+        let cnt = so_dist::Poisson::new(gamma_rate.max(1e-12))
+            .unwrap()
+            .sample(&mut rng) as f64;
+        y.push(cnt);
+    }
+
+    let fit = NegBinModel::fit(x.as_ref(), &y, &cfg).unwrap();
+    assert!(fit.converged);
+    assert!(
+        fit.iterations <= 20,
+        "NB2 damped Newton took {} iterations (expected <= 20)",
+        fit.iterations
+    );
+    assert!((fit.alpha - alpha_true).abs() < 0.15);
+    assert!(fit.alpha_std_error > 0.0 && fit.alpha_std_error.is_finite());
+    assert!(fit.std_errors.iter().all(|&s| s > 0.0 && s.is_finite()));
+
+    // Independent textbook NB2 score KKT verification (d(-ll)/d(beta) / N and d(-ll)/d(phi) / N).
+    let r_hat = 1.0 / fit.alpha;
+    let mut max_score = 0.0_f64;
+    let mut g_phi = 0.0_f64;
+    let mut g_beta = vec![0.0_f64; p];
+    for (i, &yi) in y.iter().enumerate() {
+        let eta: f64 = (0..p).map(|j| x[(i, j)] * fit.coefficients[j]).sum();
+        let mu = eta.exp();
+        let g_eta = (mu - yi) / (1.0 + fit.alpha * mu);
+        for j in 0..p {
+            g_beta[j] += x[(i, j)] * g_eta;
+        }
+        let dll_dphi = yi - r_hat * (so_special::digamma(yi + r_hat) - so_special::digamma(r_hat))
+            + r_hat * ((fit.alpha * mu).ln_1p() - (fit.alpha * mu) / (1.0 + fit.alpha * mu))
+            - yi * (fit.alpha * mu) / (1.0 + fit.alpha * mu);
+        g_phi -= dll_dphi;
+    }
+    for &gb in &g_beta {
+        max_score = max_score.max((gb / (n as f64)).abs());
+    }
+    max_score = max_score.max((g_phi / (n as f64)).abs());
+    assert!(
+        max_score <= 1e-10,
+        "NB2 KKT score_inf/N = {max_score:.3e} > 1e-10"
+    );
+
+    // Shift (+1e7) and scale (1e6 / 1e-6) invariance.
+    let s1 = 1e6_f64;
+    let s2 = 1e-6_f64;
+    let x_scaled = Mat::from_fn(n, p, |i, j| match j {
+        1 => 1e7 + s1 * x[(i, 1)],
+        2 => s2 * x[(i, 2)],
+        _ => x[(i, j)],
+    });
+    let fit_s = NegBinModel::fit(x_scaled.as_ref(), &y, &cfg).unwrap();
+    assert!((fit_s.log_likelihood - fit.log_likelihood).abs() <= 1e-7);
+    assert!((fit_s.alpha - fit.alpha).abs() <= 1e-7);
+    assert!((fit_s.alpha_std_error - fit.alpha_std_error).abs() <= 1e-7);
+    assert!((fit_s.coefficients[1] * s1 - fit.coefficients[1]).abs() <= 1e-6);
+    assert!((fit_s.coefficients[2] * s2 - fit.coefficients[2]).abs() <= 1e-6);
+    assert!((fit_s.std_errors[1] * s1 - fit.std_errors[1]).abs() <= 1e-6);
+    assert!((fit_s.std_errors[2] * s2 - fit.std_errors[2]).abs() <= 1e-6);
+
+    // Large counts (including y > 300) converge cleanly.
+    let mut y_big = y.clone();
+    y_big[0] = 350.0;
+    y_big[1] = 600.0;
+    let fit_big = NegBinModel::fit(x.as_ref(), &y_big, &cfg).unwrap();
+    assert!(fit_big.converged && fit_big.alpha > 0.0 && fit_big.log_likelihood.is_finite());
+
+    // Adversarial: underdispersed counts -> NumericalInstability (Poisson boundary).
+    let n_u = 80usize;
+    let x_u = Mat::from_fn(n_u, 2, |i, j| {
+        if j == 0 {
+            1.0
+        } else {
+            (i as f64) / (n_u as f64)
+        }
+    });
+    let y_u: Vec<f64> = (0..n_u).map(|i| 1.0 + ((i / 20) as f64)).collect();
+    assert!(matches!(
+        NegBinModel::fit(x_u.as_ref(), &y_u, &cfg),
+        Err(SoError::NumericalInstability(_))
+    ));
+
+    // Adversarial: collinear design, negative counts, NaN/Inf.
+    let x_col = Mat::from_fn(n_u, 3, |i, j| match j {
+        0 => 1.0,
+        1 => x_u[(i, 1)],
+        _ => 3.0 * x_u[(i, 1)],
+    });
+    assert!(matches!(
+        NegBinModel::fit(x_col.as_ref(), &y_u, &cfg),
+        Err(SoError::SingularMatrix(_))
+    ));
+    let mut y_neg = y[..n_u].to_vec();
+    y_neg[0] = -1.0;
+    assert!(matches!(
+        NegBinModel::fit(x_u.as_ref(), &y_neg, &cfg),
+        Err(SoError::InvalidInput(_))
+    ));
+    let mut y_nan = y[..n_u].to_vec();
+    y_nan[1] = f64::NAN;
+    assert!(matches!(
+        NegBinModel::fit(x_u.as_ref(), &y_nan, &cfg),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+    let mut x_inf = x_u.clone();
+    x_inf[(2, 1)] = f64::NEG_INFINITY;
+    assert!(matches!(
+        NegBinModel::fit(x_inf.as_ref(), &y_u, &cfg),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+}
+
+#[test]
+fn zip_damped_newton_kkt_scale_shift_ridge_and_adversarial_guards() {
+    use so_dist::DiscreteDist;
+
+    let cfg = DiscreteConfig::default();
+    let mut rng = SoRng::seed(42_003);
+    let n = 1_500usize;
+    let pc = 4usize;
+    let pz = 3usize;
+    let x_c = Mat::from_fn(n, pc, |_, j| {
+        if j == 0 {
+            1.0
+        } else {
+            0.5 * rng.standard_normal()
+        }
+    });
+    let x_z = Mat::from_fn(n, pz, |_, j| {
+        if j == 0 {
+            1.0
+        } else {
+            0.5 * rng.standard_normal()
+        }
+    });
+    let beta_true = [0.9, 0.45, -0.3, 0.25];
+    let gamma_true = [-0.6, 0.7, -0.5];
+    let mut y = Vec::with_capacity(n);
+    for i in 0..n {
+        let ez: f64 = (0..pz).map(|j| x_z[(i, j)] * gamma_true[j]).sum();
+        let pi = expit(ez);
+        if rng.next_f64() < pi {
+            y.push(0.0);
+        } else {
+            let ec: f64 = (0..pc).map(|j| x_c[(i, j)] * beta_true[j]).sum();
+            let mu = ec.exp();
+            let cnt = so_dist::Poisson::new(mu).unwrap().sample(&mut rng) as f64;
+            y.push(cnt);
+        }
+    }
+
+    let fit = ZeroInflatedModel::fit(x_c.as_ref(), x_z.as_ref(), &y, ZeroInflatedKind::Zip, &cfg)
+        .unwrap();
+    assert!(fit.converged);
+    assert!(
+        fit.iterations <= 25,
+        "ZIP damped Newton took {} iterations (expected <= 25)",
+        fit.iterations
+    );
+    assert!(fit.alpha.is_none());
+    assert!(fit.vuong_stat > 4.0 && fit.vuong_p_value < 1e-4);
+    assert!(
+        fit.count_std_errors
+            .iter()
+            .all(|&s| s > 0.0 && s.is_finite())
+    );
+    assert!(
+        fit.inflate_std_errors
+            .iter()
+            .all(|&s| s > 0.0 && s.is_finite())
+    );
+    let preds = fit.predict_mean(x_c.as_ref(), x_z.as_ref()).unwrap();
+    assert!(preds.iter().all(|&v| v > 0.0 && v.is_finite()));
+
+    // Independent textbook ZIP score KKT verification: ||grad||_inf / N <= 1e-10.
+    let mut g_c = vec![0.0_f64; pc];
+    let mut g_z = vec![0.0_f64; pz];
+    for (i, &yi) in y.iter().enumerate() {
+        let ec: f64 = (0..pc).map(|j| x_c[(i, j)] * fit.count_coefs[j]).sum();
+        let ez: f64 = (0..pz).map(|j| x_z[(i, j)] * fit.inflate_coefs[j]).sum();
+        let mu = ec.exp();
+        let pi = expit(ez);
+        let (dc, dz) = if yi == 0.0 {
+            let denom = pi + (1.0 - pi) * (-mu).exp();
+            let tau = pi / denom;
+            ((1.0 - tau) * mu, pi - tau)
+        } else {
+            (mu - yi, pi)
+        };
+        for j in 0..pc {
+            g_c[j] += x_c[(i, j)] * dc;
+        }
+        for j in 0..pz {
+            g_z[j] += x_z[(i, j)] * dz;
+        }
+    }
+    let score_inf = g_c
+        .iter()
+        .chain(g_z.iter())
+        .fold(0.0_f64, |acc, &v| acc.max((v / (n as f64)).abs()));
+    assert!(
+        score_inf <= 1e-10,
+        "ZIP KKT score_inf/N = {score_inf:.3e} > 1e-10"
+    );
+
+    // Shift (+1e7) and scale (1e6 / 1e-6) invariance on both x_count and x_inflate.
+    let sc = 1e6_f64;
+    let sz = 1e-6_f64;
+    let x_c_s = Mat::from_fn(n, pc, |i, j| match j {
+        1 => 1e7 + sc * x_c[(i, 1)],
+        2 => sz * x_c[(i, 2)],
+        _ => x_c[(i, j)],
+    });
+    let x_z_s = Mat::from_fn(n, pz, |i, j| match j {
+        1 => 1e7 + sc * x_z[(i, 1)],
+        2 => sz * x_z[(i, 2)],
+        _ => x_z[(i, j)],
+    });
+    let fit_s = ZeroInflatedModel::fit(
+        x_c_s.as_ref(),
+        x_z_s.as_ref(),
+        &y,
+        ZeroInflatedKind::Zip,
+        &cfg,
+    )
+    .unwrap();
+    assert!((fit_s.log_likelihood - fit.log_likelihood).abs() <= 1e-7);
+    assert!((fit_s.vuong_stat - fit.vuong_stat).abs() <= 1e-6);
+    assert!((fit_s.count_coefs[1] * sc - fit.count_coefs[1]).abs() <= 1e-6);
+    assert!((fit_s.count_std_errors[1] * sc - fit.count_std_errors[1]).abs() <= 1e-6);
+    assert!((fit_s.count_coefs[2] * sz - fit.count_coefs[2]).abs() <= 1e-6);
+    assert!((fit_s.count_std_errors[2] * sz - fit.count_std_errors[2]).abs() <= 1e-6);
+    assert!((fit_s.inflate_coefs[1] * sc - fit.inflate_coefs[1]).abs() <= 1e-6);
+    assert!((fit_s.inflate_std_errors[1] * sc - fit.inflate_std_errors[1]).abs() <= 1e-6);
+    assert!((fit_s.inflate_coefs[2] * sz - fit.inflate_coefs[2]).abs() <= 1e-6);
+    assert!((fit_s.inflate_std_errors[2] * sz - fit.inflate_std_errors[2]).abs() <= 1e-6);
+
+    // Ridge penalized ZIP path.
+    let ridge_cfg = DiscreteConfig {
+        ridge: 0.25,
+        ..DiscreteConfig::default()
+    };
+    let fit_r = ZeroInflatedModel::fit(
+        x_c.as_ref(),
+        x_z.as_ref(),
+        &y,
+        ZeroInflatedKind::Zip,
+        &ridge_cfg,
+    )
+    .unwrap();
+    assert!(fit_r.converged);
+    assert!(fit_r.log_likelihood <= fit.log_likelihood + 1e-10);
+
+    // Adversarial: collinear x_count / x_inflate, negative count, NaN/Inf.
+    let x_c_col = Mat::from_fn(n, 3, |i, j| match j {
+        0 => 1.0,
+        1 => x_c[(i, 1)],
+        _ => -2.0 * x_c[(i, 1)],
+    });
+    assert!(matches!(
+        ZeroInflatedModel::fit(
+            x_c_col.as_ref(),
+            x_z.as_ref(),
+            &y,
+            ZeroInflatedKind::Zip,
+            &cfg
+        ),
+        Err(SoError::SingularMatrix(_))
+    ));
+    assert!(matches!(
+        ZeroInflatedModel::fit(
+            x_c.as_ref(),
+            x_c_col.as_ref(),
+            &y,
+            ZeroInflatedKind::Zip,
+            &cfg
+        ),
+        Err(SoError::SingularMatrix(_))
+    ));
+    let mut y_neg = y.clone();
+    y_neg[0] = -2.0;
+    assert!(matches!(
+        ZeroInflatedModel::fit(
+            x_c.as_ref(),
+            x_z.as_ref(),
+            &y_neg,
+            ZeroInflatedKind::Zip,
+            &cfg
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+    let mut x_z_nan = x_z.clone();
+    x_z_nan[(3, 1)] = f64::NAN;
+    assert!(matches!(
+        ZeroInflatedModel::fit(
+            x_c.as_ref(),
+            x_z_nan.as_ref(),
+            &y,
+            ZeroInflatedKind::Zip,
+            &cfg
+        ),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+}

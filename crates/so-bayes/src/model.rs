@@ -158,6 +158,24 @@ pub trait LogDensity: Sync {
         Ok(z.to_vec())
     }
 
+    /// Map a batch of unconstrained draws $z^{(s)} \in \mathbb{R}^d$ to constrained
+    /// parameter space (plus any named deterministic expressions).
+    ///
+    /// The default implementation maps each draw via [`Self::constrain`].
+    /// [`CompiledBayesModel`] overrides this to reuse deterministic-expression
+    /// workspaces and avoid per-block intermediate allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed [`SoError`] if any draw has wrong dimension or fails transformation.
+    fn constrain_batch(&self, unconstrained: &[Vec<f64>]) -> SoResult<Vec<Vec<f64>>> {
+        let mut constrained = Vec::with_capacity(unconstrained.len());
+        for z in unconstrained {
+            constrained.push(self.constrain(z)?);
+        }
+        Ok(constrained)
+    }
+
     /// Create a per-chain reusable evaluator (zero-allocation hot path for compiled graphs).
     fn make_evaluator(&self) -> Box<dyn LogDensityEval + '_> {
         Box::new(BorrowingLogDensityEval { target: self })
@@ -3413,14 +3431,40 @@ impl CompiledBayesModel {
         let mut out = Vec::with_capacity(self.param_names.len());
         for pb in &self.prior_blocks {
             let z_slice = &z[pb.unconstrained_range.clone()];
-            let x_vals = pb.bijector.forward(z_slice)?;
-            out.extend_from_slice(&x_vals);
+            if matches!(pb.bijector, Bijector::Identity) {
+                out.extend_from_slice(z_slice);
+            } else {
+                let x_vals = pb.bijector.forward(z_slice)?;
+                out.extend_from_slice(&x_vals);
+            }
         }
         for dg in &self.det_graphs {
             let mut ws = dg.new_workspace();
             out.push(dg.eval_value(z, &mut ws)?);
         }
         Ok(out)
+    }
+
+    fn is_contiguous_identity_passthrough(&self) -> bool {
+        let d = self.unconstrained_dim();
+        if !self.det_graphs.is_empty()
+            || self.constrained_rv_dim != d
+            || self.param_names.len() != d
+        {
+            return false;
+        }
+        let mut cursor = 0usize;
+        for pb in &self.prior_blocks {
+            if !matches!(pb.bijector, Bijector::Identity)
+                || pb.unconstrained_range.start != cursor
+                || pb.unconstrained_range.end < pb.unconstrained_range.start
+                || pb.constrained_range != pb.unconstrained_range
+            {
+                return false;
+            }
+            cursor = pb.unconstrained_range.end;
+        }
+        cursor == d
     }
 
     /// Map a constrained RV vector (excluding named deterministics) back to
@@ -3600,6 +3644,59 @@ impl LogDensity for CompiledBayesModel {
 
     fn constrain(&self, z: &[f64]) -> SoResult<Vec<f64>> {
         self.constrain_draw(z)
+    }
+
+    fn constrain_batch(&self, unconstrained: &[Vec<f64>]) -> SoResult<Vec<Vec<f64>>> {
+        if unconstrained.is_empty() {
+            return Ok(Vec::new());
+        }
+        let d = self.unconstrained_dim();
+        if self.is_contiguous_identity_passthrough() {
+            for z in unconstrained {
+                if z.len() != d {
+                    return Err(SoError::DimensionMismatch {
+                        context: "CompiledBayesModel::constrain_batch".to_owned(),
+                        expected: d,
+                        actual: z.len(),
+                    });
+                }
+                validate_finite_slice("z", z)?;
+            }
+            return Ok(unconstrained.to_vec());
+        }
+
+        let out_dim = self.param_names.len();
+        let mut det_workspaces: Vec<EvalWorkspace> = self
+            .det_graphs
+            .iter()
+            .map(CompiledGraph::new_workspace)
+            .collect();
+        let mut constrained = Vec::with_capacity(unconstrained.len());
+        for z in unconstrained {
+            if z.len() != d {
+                return Err(SoError::DimensionMismatch {
+                    context: "CompiledBayesModel::constrain_batch".to_owned(),
+                    expected: d,
+                    actual: z.len(),
+                });
+            }
+            validate_finite_slice("z", z)?;
+            let mut out = Vec::with_capacity(out_dim);
+            for pb in &self.prior_blocks {
+                let z_slice = &z[pb.unconstrained_range.clone()];
+                if matches!(pb.bijector, Bijector::Identity) {
+                    out.extend_from_slice(z_slice);
+                } else {
+                    let x_vals = pb.bijector.forward(z_slice)?;
+                    out.extend_from_slice(&x_vals);
+                }
+            }
+            for (dg, ws) in self.det_graphs.iter().zip(det_workspaces.iter_mut()) {
+                out.push(dg.eval_value(z, ws)?);
+            }
+            constrained.push(out);
+        }
+        Ok(constrained)
     }
 
     fn make_evaluator(&self) -> Box<dyn LogDensityEval + '_> {

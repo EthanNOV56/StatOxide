@@ -387,3 +387,205 @@ impl PlsRegression {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use so_linalg::{CholeskySolver, mat_ref_col_major, mat_ref_row_major, mat_to_row_major};
+
+    fn make_pls_dataset(n: usize, p: usize, q: usize, offset: usize) -> (Mat<f64>, Mat<f64>) {
+        let x = Mat::from_fn(n, p, |i, j| {
+            let t = (i + offset + 1) as f64;
+            let k = (j + 1) as f64;
+            (0.23 * t * k).sin() + 0.6 * (0.11 * t + 0.7 * k).cos() + 0.05 * (t % 7.0)
+        });
+        let y = Mat::from_fn(n, q, |i, m| {
+            let t = (i + offset + 1) as f64;
+            let base = match m {
+                0 => 2.5 + 1.8 * x[(i, 0)] - 1.1 * x[(i, 1)] + 0.6 * x[(i, 2)],
+                1 => -1.0 + 0.7 * x[(i, 1)] + 1.4 * x[(i, 3 % p)] - 0.5 * x[(i, 0)],
+                _ => 0.8 - 0.9 * x[(i, 2 % p)] + 1.3 * x[(i, 4 % p)] + 0.4 * x[(i, 0)],
+            };
+            base + 0.15 * (0.37 * t + (m as f64)).sin()
+        });
+        (x, y)
+    }
+
+    #[test]
+    fn pls_transform_y_multi_target_identities_and_dual_layout() -> SoResult<()> {
+        let (x_train, y_train) = make_pls_dataset(40, 5, 3, 0);
+        let (x_new, y_new) = make_pls_dataset(12, 5, 3, 100);
+
+        for scale in [true, false] {
+            let pls = PlsRegression::fit(x_train.as_ref(), y_train.as_ref(), 2, scale, 500, 1e-12)?;
+
+            // 1. Independent Cholesky normal-equation projection oracle:
+            //    R_y = Q (Q^T Q)^{-1}, U_new = Y_scaled * R_y (independent of fit's SVD pinv).
+            let q = pls.y_loadings.as_ref();
+            let qtq = mat_mul(q.transpose(), q)?;
+            let qtq_inv = CholeskySolver::factor(qtq.as_ref())?.inverse()?;
+            let r_y_ref = mat_mul(q, qtq_inv.as_ref())?;
+            let y_new_scaled = Mat::from_fn(y_new.nrows(), 3, |i, j| {
+                (y_new[(i, j)] - pls.y_mean[j]) / pls.y_std[j]
+            });
+            let u_ref = mat_mul(y_new_scaled.as_ref(), r_y_ref.as_ref())?;
+
+            let u_cm = pls.transform_y(y_new.as_ref())?;
+            assert_eq!(u_cm.shape(), (12, 2));
+            for i in 0..12 {
+                for k in 0..2 {
+                    assert!(
+                        (u_cm[(i, k)] - u_ref[(i, k)]).abs() < 1e-12,
+                        "scale={scale} ({i},{k}): got={}, ref={}",
+                        u_cm[(i, k)],
+                        u_ref[(i, k)]
+                    );
+                }
+            }
+
+            // 2. Dual-layout parity: C-order (RowMajor) and F-order (ColMajor) match identically.
+            let rm_buf = mat_to_row_major(y_new.as_ref());
+            let y_new_ref = &y_new;
+            let cm_buf: Vec<f64> = (0..3)
+                .flat_map(|j| (0..12).map(move |i| y_new_ref[(i, j)]))
+                .collect();
+            let y_rm = mat_ref_row_major(&rm_buf, 12, 3)?;
+            let y_cm = mat_ref_col_major(&cm_buf, 12, 3)?;
+            let u_from_rm = pls.transform_y(y_rm)?;
+            let u_from_cm = pls.transform_y(y_cm)?;
+            for i in 0..12 {
+                for k in 0..2 {
+                    assert!((u_from_rm[(i, k)] - u_from_cm[(i, k)]).abs() < 1e-14);
+                }
+            }
+
+            // 3. Cross-block projection identity: since Y_hat_scaled = T Q^T and Q^T R_y = I_K,
+            //    transform_y(predict(X_new)) == transform(X_new) for full-column-rank Q (K <= q).
+            let y_hat = pls.predict(x_new.as_ref())?;
+            let u_from_pred = pls.transform_y(y_hat.as_ref())?;
+            let t_new = pls.transform(x_new.as_ref())?;
+            for i in 0..12 {
+                for k in 0..2 {
+                    assert!(
+                        (u_from_pred[(i, k)] - t_new[(i, k)]).abs() < 1e-11,
+                        "scale={scale} predict->transform_y mismatch ({i},{k}): {} vs {}",
+                        u_from_pred[(i, k)],
+                        t_new[(i, k)]
+                    );
+                }
+            }
+
+            // 4. Orthogonal projection residual and idempotence:
+            //    (Y_scaled - U Q^T) Q == 0 and transform_y(U Q^T D_y + y_mean) == U.
+            let y_proj_scaled = mat_mul_t(u_cm.as_ref(), q)?;
+            let resid = Mat::from_fn(12, 3, |i, j| y_new_scaled[(i, j)] - y_proj_scaled[(i, j)]);
+            let resid_q = mat_mul(resid.as_ref(), q)?;
+            for i in 0..12 {
+                for k in 0..2 {
+                    assert!(
+                        resid_q[(i, k)].abs() < 1e-12,
+                        "residual not orthogonal to Q at ({i},{k}): {}",
+                        resid_q[(i, k)]
+                    );
+                }
+            }
+            let y_proj = Mat::from_fn(12, 3, |i, j| {
+                y_proj_scaled[(i, j)] * pls.y_std[j] + pls.y_mean[j]
+            });
+            let u_idem = pls.transform_y(y_proj.as_ref())?;
+            for i in 0..12 {
+                for k in 0..2 {
+                    assert!((u_idem[(i, k)] - u_cm[(i, k)]).abs() < 1e-12);
+                }
+            }
+
+            // 5. Training mean vector maps to exact zero scores.
+            let mean_row = mat_ref_row_major(&pls.y_mean, 1, 3)?;
+            let u_zero = pls.transform_y(mean_row)?;
+            for k in 0..2 {
+                assert!(u_zero[(0, k)].abs() < 1e-15);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pls_transform_y_single_target_k1_k2_and_error_rejection() -> SoResult<()> {
+        let (x_train, y_train) = make_pls_dataset(30, 4, 1, 10);
+        let (_, y_new) = make_pls_dataset(8, 4, 1, 200);
+
+        // 1. PLS1 with K = 1: exact scalar projection matches y_scores on training data
+        //    and ((y - y_mean) / y_std) / q_0 on out-of-sample data across both layouts.
+        for scale in [true, false] {
+            let pls1 =
+                PlsRegression::fit(x_train.as_ref(), y_train.as_ref(), 1, scale, 500, 1e-12)?;
+            let u_train = pls1.transform_y(y_train.as_ref())?;
+            for i in 0..30 {
+                assert!((u_train[(i, 0)] - pls1.y_scores[(i, 0)]).abs() < 1e-12);
+            }
+
+            let y_rm_buf = mat_to_row_major(y_new.as_ref());
+            let y_rm = mat_ref_row_major(&y_rm_buf, 8, 1)?;
+            let u_cm = pls1.transform_y(y_new.as_ref())?;
+            let u_rm = pls1.transform_y(y_rm)?;
+            let q0 = pls1.y_loadings[(0, 0)];
+            for i in 0..8 {
+                let expected = ((y_new[(i, 0)] - pls1.y_mean[0]) / pls1.y_std[0]) / q0;
+                assert!((u_cm[(i, 0)] - expected).abs() < 1e-12);
+                assert!((u_rm[(i, 0)] - u_cm[(i, 0)]).abs() < 1e-14);
+            }
+        }
+
+        // 2. PLS1 with K = 2 (K > q = 1): rank-1 Moore–Penrose identity R_y = Q / ||Q||_2^2.
+        let pls1_k2 = PlsRegression::fit(x_train.as_ref(), y_train.as_ref(), 2, true, 500, 1e-12)?;
+        let q0 = pls1_k2.y_loadings[(0, 0)];
+        let q1 = pls1_k2.y_loadings[(0, 1)];
+        let q_norm_sq = q0 * q0 + q1 * q1;
+        let u_k2 = pls1_k2.transform_y(y_new.as_ref())?;
+        assert_eq!(u_k2.shape(), (8, 2));
+        for i in 0..8 {
+            let y_sc = (y_new[(i, 0)] - pls1_k2.y_mean[0]) / pls1_k2.y_std[0];
+            assert!((u_k2[(i, 0)] - y_sc * q0 / q_norm_sq).abs() < 1e-12);
+            assert!((u_k2[(i, 1)] - y_sc * q1 / q_norm_sq).abs() < 1e-12);
+        }
+
+        // 3. Error rejection: dimension mismatch and NaN/Inf on both RowMajor and ColMajor inputs.
+        let wrong_cols = Mat::<f64>::zeros(5, 2);
+        assert!(matches!(
+            pls1_k2.transform_y(wrong_cols.as_ref()),
+            Err(SoError::DimensionMismatch {
+                expected: 1,
+                actual: 2,
+                ..
+            })
+        ));
+
+        let (x2, y2) = make_pls_dataset(25, 4, 3, 5);
+        let pls2 = PlsRegression::fit(x2.as_ref(), y2.as_ref(), 2, true, 500, 1e-12)?;
+        assert!(matches!(
+            pls2.transform_y(wrong_cols.as_ref()),
+            Err(SoError::DimensionMismatch {
+                expected: 3,
+                actual: 2,
+                ..
+            })
+        ));
+
+        for bad_val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let bad_rm_data = [1.0, bad_val, 3.0, 4.0, 5.0, 6.0];
+            let bad_rm = mat_ref_row_major(&bad_rm_data, 2, 3)?;
+            assert!(matches!(
+                pls2.transform_y(bad_rm),
+                Err(SoError::NonFiniteInput { .. })
+            ));
+
+            let bad_cm_data = [1.0, 4.0, bad_val, 5.0, 3.0, 6.0];
+            let bad_cm = mat_ref_col_major(&bad_cm_data, 2, 3)?;
+            assert!(matches!(
+                pls2.transform_y(bad_cm),
+                Err(SoError::NonFiniteInput { .. })
+            ));
+        }
+        Ok(())
+    }
+}

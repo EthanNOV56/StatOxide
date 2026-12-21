@@ -708,14 +708,8 @@ TRACKED_PYTHON_TIER_A_GAPS: dict[tuple[str, str], str] = {
     ("so-tsa", "stationary_bootstrap"): "Politis-Romano stationary bootstrap generator",
 }
 
-# Zero-direct-test Rust-only Tier-A APIs (ratchet strictly shrinks to 0 as tests are added).
-TRACKED_ZERO_TEST_RUST_APIS: dict[tuple[str, str], str] = {
-    ("so-linalg", "SymEigSolver::inv_sqrt_psd"): "Needs direct Rust unit/oracle test",
-    ("so-linalg", "SymEigSolver::psd_pinv_with_rank"): "Needs direct Rust unit/oracle test",
-    ("so-linalg", "cholesky_with_jitter"): "Needs direct Rust unit test for jitter path",
-    ("so-linalg", "symmetric_inverse_or_pinv"): "Needs direct Rust unit test for SPD/pinv paths",
-    ("so-multivar", "PlsRegression::transform_y"): "Needs direct Rust unit/oracle test",
-}
+# Zero-direct-test Rust-only Tier-A APIs (permanent CI ratchet locked at 0).
+TRACKED_ZERO_TEST_RUST_APIS: dict[tuple[str, str], str] = {}
 
 
 # ---------------------------------------------------------------------------

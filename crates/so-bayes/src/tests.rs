@@ -1461,3 +1461,521 @@ fn build_lbfgs_inv_hessian_atomic_fallback_preserves_spd_on_subnormal_step() {
         "L-BFGS inverse Hessian must remain strictly SPD"
     );
 }
+
+#[test]
+fn fit_laplace_quadratic_surrogate_lp_matches_exact_logp_and_deterministic_seed() {
+    // 1. Correlated 3x3 QuadraticTarget: Laplace quadratic surrogate lp must match
+    // independent target.logp(&z_s) to <= 1e-13 across all draws, with bit-identical
+    // deterministic seed reproducibility.
+    let prec_3 =
+        mat_from_row_major(&[4.0, 1.2, -0.8, 1.2, 3.0, 0.6, -0.8, 0.6, 2.5], 3, 3).unwrap();
+    let target_3 = QuadraticTarget {
+        mode: vec![1.5, -0.5, 2.0],
+        prec: prec_3.clone(),
+        const_term: -1.25,
+    };
+    let cfg = LaplaceConfig {
+        init: Some(vec![0.0, 0.0, 0.0]),
+        grad_tol: 1e-14,
+        n_draws: 250,
+        seed: 1901,
+        ..LaplaceConfig::default()
+    };
+    let lap_a = fit_laplace(&target_3, &cfg).unwrap();
+    let lap_b = fit_laplace(&target_3, &cfg).unwrap();
+
+    assert_eq!(
+        lap_a.log_marginal_likelihood.to_bits(),
+        lap_b.log_marginal_likelihood.to_bits()
+    );
+    assert_eq!(lap_a.logp_at_mode.to_bits(), lap_b.logp_at_mode.to_bits());
+    for (&a, &b) in lap_a
+        .mode_unconstrained
+        .iter()
+        .zip(lap_b.mode_unconstrained.iter())
+    {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+    for (&a, &b) in lap_a.cov_row_major.iter().zip(lap_b.cov_row_major.iter()) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+
+    assert!(lap_a.draws.log_likelihood.is_none());
+    let mut p_delta = vec![0.0_f64; 3];
+    for s in 0..cfg.n_draws {
+        let z_s = &lap_a.draws.unconstrained_draws[0][s];
+        let z_b = &lap_b.draws.unconstrained_draws[0][s];
+        for (&va, &vb) in z_s.iter().zip(z_b.iter()) {
+            assert_eq!(va.to_bits(), vb.to_bits());
+        }
+        let lp_got = lap_a.draws.sample_stats.lp[0][s];
+        assert_eq!(
+            lp_got.to_bits(),
+            lap_b.draws.sample_stats.lp[0][s].to_bits()
+        );
+        assert_eq!(
+            lap_a.draws.sample_stats.energy[0][s].to_bits(),
+            (-lp_got).to_bits()
+        );
+
+        let delta: Vec<f64> = (0..3)
+            .map(|i| z_s[i] - lap_a.mode_unconstrained[i])
+            .collect();
+        so_linalg::mat_vec_mul_into(prec_3.as_ref(), &delta, &mut p_delta).unwrap();
+        let lp_quad_direct = lap_a.logp_at_mode - 0.5 * so_linalg::dot(&delta, &p_delta).unwrap();
+        assert_close(
+            lp_got,
+            lp_quad_direct,
+            1e-13,
+            "Laplace lp vs direct quadratic form",
+        );
+
+        let lp_exact = target_3.logp(z_s).unwrap();
+        assert_close(lp_got, lp_exact, 1e-13, "Laplace lp vs exact target.logp");
+    }
+
+    // 2. Extreme 1e-120..1e120 diagonal precision: surrogate lp stays finite and matches
+    // both direct quadratic evaluation and exact target logp.
+    let prec_ext = mat_from_row_major(&[1e-120, 0.5, 0.5, 1e120], 2, 2).unwrap();
+    let target_ext = QuadraticTarget {
+        mode: vec![0.0, 0.0],
+        prec: prec_ext.clone(),
+        const_term: 2.5,
+    };
+    let lap_ext = fit_laplace(
+        &target_ext,
+        &LaplaceConfig {
+            init: Some(vec![1e59, -1e-61]),
+            n_draws: 100,
+            seed: 1902,
+            ..LaplaceConfig::default()
+        },
+    )
+    .unwrap();
+    let mut p_delta_ext = vec![0.0_f64; 2];
+    for s in 0..100 {
+        let z_s = &lap_ext.draws.unconstrained_draws[0][s];
+        let lp_got = lap_ext.draws.sample_stats.lp[0][s];
+        let delta: Vec<f64> = (0..2)
+            .map(|i| z_s[i] - lap_ext.mode_unconstrained[i])
+            .collect();
+        so_linalg::mat_vec_mul_into(prec_ext.as_ref(), &delta, &mut p_delta_ext).unwrap();
+        let lp_quad_direct =
+            lap_ext.logp_at_mode - 0.5 * so_linalg::dot(&delta, &p_delta_ext).unwrap();
+        assert_close(
+            lp_got,
+            lp_quad_direct,
+            1e-13,
+            "extreme-diagonal Laplace lp vs direct quadratic form",
+        );
+        let lp_exact = target_ext.logp(z_s).unwrap();
+        assert_close(
+            lp_got,
+            lp_exact,
+            1e-8,
+            "extreme-diagonal Laplace lp vs exact target.logp",
+        );
+    }
+}
+
+#[test]
+fn fit_laplace_constrain_batch_bit_identical_across_bijectors_and_deterministics() {
+    // 1. Contiguous Bijector::Identity fast path (no deterministics):
+    // draws must be bit-identical to unconstrained_draws and per-draw constrain_draw.
+    {
+        let mut mb = ModelBuilder::new();
+        let a = mb.normal("a", 0.5, 2.0).unwrap();
+        let b = mb.normal_vec("b", 3, -0.25, 1.5).unwrap();
+        let x = mat_from_row_major(
+            &[
+                1.0, -0.5, 0.2, -0.4, 0.8, 0.3, 0.7, 0.1, -0.9, -0.2, -0.6, 0.5, 0.3, 0.4, 0.6,
+                -0.8, 0.2, -0.1,
+            ],
+            6,
+            3,
+        )
+        .unwrap();
+        let y = [0.6, 0.1, 0.9, -0.2, 0.8, -0.4];
+        mb.observe_linear_normal("y", x.as_ref(), b.vars(), Some(a.var()), 1.0, &y)
+            .unwrap();
+        let model = mb.compile().unwrap();
+
+        let lap = fit_laplace(
+            &model,
+            &LaplaceConfig {
+                n_draws: 120,
+                seed: 1903,
+                ..LaplaceConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(lap.converged);
+        assert!(lap.draws.log_likelihood.is_none());
+        for s in 0..120 {
+            let z = &lap.draws.unconstrained_draws[0][s];
+            let got = &lap.draws.draws[0][s];
+            let ref_c = model.constrain_draw(z).unwrap();
+            assert_eq!(got.len(), z.len());
+            for ((&g, &u), &r) in got.iter().zip(z.iter()).zip(ref_c.iter()) {
+                assert_eq!(g.to_bits(), u.to_bits());
+                assert_eq!(g.to_bits(), r.to_bits());
+            }
+        }
+
+        // Empty batch & validation errors on contiguous identity fast path
+        assert!(model.constrain_batch(&[]).unwrap().is_empty());
+        assert!(matches!(
+            model.constrain_batch(&[vec![0.0; 3]]),
+            Err(so_core::SoError::DimensionMismatch { .. })
+        ));
+        assert!(matches!(
+            model.constrain_batch(&[vec![0.0, f64::NAN, 0.0, 0.0]]),
+            Err(so_core::SoError::NonFiniteInput { .. })
+        ));
+    }
+
+    // 2. Mixed transforms: Identity + Exp (positive) + Interval (bounded) + Ordered +
+    // Simplex (Dirichlet) + trailing Identity + deterministic expressions (det_graphs),
+    // verifying bit-for-bit parity with per-draw constrain_draw and compute_log_lik false vs true.
+    {
+        let mut mb = ModelBuilder::new();
+        let mu = mb.normal("mu", 0.5, 2.0).unwrap();
+        let sigma = mb.half_normal("sigma", 2.0).unwrap();
+        let bounded = mb.uniform("bounded", -1.0, 3.0).unwrap();
+        let cut = mb.ordered_normal("cut", 3, 0.0, 2.0).unwrap();
+        let pi = mb.dirichlet("pi", &[2.0, 3.0, 4.0]).unwrap();
+        let beta = mb.normal_vec("beta", 2, 0.0, 2.0).unwrap();
+        let mu_plus_sigma = mb.add(mu.var(), sigma.var());
+        mb.deterministic("mu_plus_sigma", mu_plus_sigma);
+        let prod = mb.mul(bounded.var(), cut.vars()[1]);
+        mb.deterministic("bounded_times_cut1", prod);
+        let weighted = mb.add(pi.vars()[0], beta.vars()[0]);
+        mb.deterministic("pi0_plus_beta0", weighted);
+        mb.observe_normal("y", mu, sigma, &[0.3, 0.7, 0.9, 1.1, 0.4])
+            .unwrap();
+        let model = mb.compile().unwrap();
+
+        let cfg_no_ll = LaplaceConfig {
+            n_draws: 150,
+            compute_log_lik: false,
+            seed: 1904,
+            ..LaplaceConfig::default()
+        };
+        let cfg_with_ll = LaplaceConfig {
+            compute_log_lik: true,
+            ..cfg_no_ll.clone()
+        };
+        let lap_no_ll = fit_laplace(&model, &cfg_no_ll).unwrap();
+        let lap_with_ll = fit_laplace(&model, &cfg_with_ll).unwrap();
+
+        assert!(lap_no_ll.converged && lap_with_ll.converged);
+        assert!(lap_no_ll.draws.log_likelihood.is_none());
+        let ll = lap_with_ll.draws.log_likelihood.as_ref().unwrap();
+        assert_eq!(ll.len(), 1);
+        assert_eq!(ll[0].len(), 150);
+        assert_eq!(ll[0][0].len(), 5);
+
+        for s in 0..150 {
+            let z = &lap_no_ll.draws.unconstrained_draws[0][s];
+            let c_got = &lap_no_ll.draws.draws[0][s];
+            let c_ll = &lap_with_ll.draws.draws[0][s];
+            let c_ref = model.constrain_draw(z).unwrap();
+
+            assert_eq!(c_got.len(), c_ref.len());
+            for ((&g, &r), &cl) in c_got.iter().zip(c_ref.iter()).zip(c_ll.iter()) {
+                assert_eq!(g.to_bits(), r.to_bits());
+                assert_eq!(g.to_bits(), cl.to_bits());
+            }
+            assert_eq!(
+                lap_no_ll.draws.sample_stats.lp[0][s].to_bits(),
+                lap_with_ll.draws.sample_stats.lp[0][s].to_bits()
+            );
+
+            // [0]=mu, [1]=sigma, [2]=bounded, [3..6]=cut[0..3], [6..9]=pi[0..3],
+            // [9..11]=beta[0..2], [11]=mu_plus_sigma, [12]=bounded_times_cut1, [13]=pi0_plus_beta0
+            assert!(c_got[1] > 0.0, "Exp bijector must produce positive sigma");
+            assert!(
+                c_got[2] > -1.0 && c_got[2] < 3.0,
+                "Interval bijector must lie in (-1, 3)"
+            );
+            assert!(
+                c_got[3] < c_got[4] && c_got[4] < c_got[5],
+                "Ordered bijector must be strictly increasing"
+            );
+            assert!(c_got[6] > 0.0 && c_got[7] > 0.0 && c_got[8] > 0.0);
+            assert_close(c_got[6] + c_got[7] + c_got[8], 1.0, 1e-14, "Simplex sum");
+            assert_close(c_got[11], c_got[0] + c_got[1], 1e-15, "det mu_plus_sigma");
+            assert_close(
+                c_got[12],
+                c_got[2] * c_got[4],
+                1e-15,
+                "det bounded_times_cut1",
+            );
+            assert_close(c_got[13], c_got[6] + c_got[9], 1e-15, "det pi0_plus_beta0");
+        }
+
+        let ll_ref = model
+            .eval_pointwise_log_lik(&lap_with_ll.draws.unconstrained_draws)
+            .unwrap();
+        for s in 0..150 {
+            for i in 0..5 {
+                assert_eq!(ll[0][s][i].to_bits(), ll_ref[0][s][i].to_bits());
+            }
+        }
+        let loo_res = psis_loo(ll).unwrap();
+        let waic_res = waic(ll).unwrap();
+        assert!(loo_res.elpd_loo.is_finite() && waic_res.waic.is_finite());
+
+        // Negative validation on general constrain_batch path
+        let d = model.unconstrained_dim();
+        assert!(matches!(
+            model.constrain_batch(&[vec![0.0; d - 1]]),
+            Err(so_core::SoError::DimensionMismatch { .. })
+        ));
+        let mut bad = vec![0.0_f64; d];
+        bad[0] = f64::INFINITY;
+        assert!(matches!(
+            model.constrain_batch(&[bad]),
+            Err(so_core::SoError::NonFiniteInput { .. })
+        ));
+    }
+}
+
+#[test]
+fn fit_laplace_logistic_regression_exact_newton_oracle_parity_and_log_lik() {
+    // Non-homologous logistic regression parity test (matching the SciPy BFGS + cho_factor
+    // Tier-A benchmark workload): verify MAP, covariance, std_unconstrained, logp_at_mode,
+    // log_marginal_likelihood, quadratic surrogate sample_stats.lp, empirical draw moments,
+    // deterministic seed reproducibility, and both compute_log_lik=false and true.
+    let n = 250usize;
+    let p = 4usize;
+    let d = p + 1;
+    let beta_true = [0.9, -0.5, 0.35, -0.7];
+    let alpha_true = -0.2_f64;
+
+    let mut rng = SoRng::seed(202_604);
+    let mut x_flat = Vec::with_capacity(n * p);
+    let mut y = Vec::with_capacity(n);
+    for _ in 0..n {
+        let mut eta = alpha_true;
+        for &bj in &beta_true {
+            let xij = rng.standard_normal();
+            x_flat.push(xij);
+            eta += xij * bj;
+        }
+        let prob = so_special::expit(eta);
+        y.push(if rng.next_f64() < prob { 1.0 } else { 0.0 });
+    }
+    let x_mat = mat_from_row_major(&x_flat, n, p).unwrap();
+
+    // Independent textbook Newton-Raphson + dense Cholesky oracle for
+    // intercept ~ N(0, 5^2), beta[j] ~ N(0, 2.5^2), y_i ~ Bernoulli(expit(eta_i)).
+    let prior_sd = [5.0_f64, 2.5, 2.5, 2.5, 2.5];
+    let prior_prec: Vec<f64> = prior_sd.iter().map(|&s| 1.0 / (s * s)).collect();
+    let mut x_aug = vec![0.0_f64; n * d];
+    for i in 0..n {
+        x_aug[i * d] = 1.0;
+        for j in 0..p {
+            x_aug[i * d + 1 + j] = x_flat[i * p + j];
+        }
+    }
+
+    let mut theta_ref = vec![0.0_f64; d];
+    let mut h_neg = so_linalg::Mat::<f64>::zeros(d, d);
+    for _ in 0..40 {
+        let mut grad = vec![0.0_f64; d];
+        for i in 0..d {
+            for j in 0..d {
+                h_neg[(i, j)] = if i == j { prior_prec[i] } else { 0.0 };
+            }
+            grad[i] = prior_prec[i] * theta_ref[i];
+        }
+        for i in 0..n {
+            let row = &x_aug[i * d..(i + 1) * d];
+            let mut eta = 0.0_f64;
+            for j in 0..d {
+                eta += row[j] * theta_ref[j];
+            }
+            let prob = so_special::expit(eta);
+            let diff = prob - y[i];
+            let w = prob * (1.0 - prob);
+            for j in 0..d {
+                grad[j] += row[j] * diff;
+                for k in 0..d {
+                    h_neg[(j, k)] += w * row[j] * row[k];
+                }
+            }
+        }
+        let g_inf = grad.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        if g_inf <= 1e-13 {
+            break;
+        }
+        let chol = so_linalg::CholeskySolver::factor(h_neg.as_ref()).unwrap();
+        let step = chol.solve(so_linalg::col_ref_from_slice(&grad)).unwrap();
+        for j in 0..d {
+            theta_ref[j] -= step[j];
+        }
+    }
+
+    // Recompute exact observed negative Hessian and log-posterior at theta_ref.
+    for i in 0..d {
+        for j in 0..d {
+            h_neg[(i, j)] = if i == j { prior_prec[i] } else { 0.0 };
+        }
+    }
+    let mut ll_ref = 0.0_f64;
+    for i in 0..n {
+        let row = &x_aug[i * d..(i + 1) * d];
+        let mut eta = 0.0_f64;
+        for j in 0..d {
+            eta += row[j] * theta_ref[j];
+        }
+        ll_ref += y[i] * eta - so_special::softplus(eta);
+        let prob = so_special::expit(eta);
+        let w = prob * (1.0 - prob);
+        for j in 0..d {
+            for k in 0..d {
+                h_neg[(j, k)] += w * row[j] * row[k];
+            }
+        }
+    }
+    let mut lp_prior_ref = 0.0_f64;
+    for j in 0..d {
+        lp_prior_ref += -0.5 * (2.0 * PI).ln()
+            - prior_sd[j].ln()
+            - 0.5 * theta_ref[j] * theta_ref[j] * prior_prec[j];
+    }
+    let logp_ref = ll_ref + lp_prior_ref;
+    let chol_ref = so_linalg::CholeskySolver::factor(h_neg.as_ref()).unwrap();
+    let cov_ref = chol_ref.inverse().unwrap();
+    let std_ref: Vec<f64> = (0..d).map(|j| cov_ref[(j, j)].sqrt()).collect();
+    let lml_ref = logp_ref + 0.5 * (d as f64) * (2.0 * PI).ln() - 0.5 * chol_ref.log_det();
+
+    let mut mb = ModelBuilder::new();
+    let alpha = mb.normal("intercept", 0.0, 5.0).unwrap();
+    let beta = mb.normal_vec("beta", p, 0.0, 2.5).unwrap();
+    mb.observe_linear_bernoulli_logit("y", x_mat.as_ref(), beta.vars(), Some(alpha.var()), &y)
+        .unwrap();
+    let model = mb.compile().unwrap();
+
+    let n_draws = 1000usize;
+    let cfg_no_ll = LaplaceConfig {
+        max_iter: 500,
+        grad_tol: 1e-10,
+        n_draws,
+        compute_log_lik: false,
+        seed: 42,
+        ..LaplaceConfig::default()
+    };
+    let cfg_with_ll = LaplaceConfig {
+        compute_log_lik: true,
+        ..cfg_no_ll.clone()
+    };
+    let lap_a = fit_laplace(&model, &cfg_no_ll).unwrap();
+    let lap_b = fit_laplace(&model, &cfg_no_ll).unwrap();
+    let lap_ll = fit_laplace(&model, &cfg_with_ll).unwrap();
+
+    assert!(lap_a.converged);
+    assert!(lap_a.draws.log_likelihood.is_none());
+    assert_close(lap_a.logp_at_mode, logp_ref, 1e-10, "LogReg logp_at_mode");
+    assert_close(
+        lap_a.log_marginal_likelihood,
+        lml_ref,
+        1e-9,
+        "LogReg log_marginal_likelihood",
+    );
+    for j in 0..d {
+        assert_close(
+            lap_a.mode_unconstrained[j],
+            theta_ref[j],
+            1e-9,
+            "LogReg MAP",
+        );
+        assert_close(
+            lap_a.mode_constrained[j],
+            theta_ref[j],
+            1e-9,
+            "LogReg MAP constrained",
+        );
+        assert_close(lap_a.std_unconstrained[j], std_ref[j], 1e-9, "LogReg SD");
+        for k in 0..d {
+            assert_close(
+                lap_a.cov_row_major[j * d + k],
+                cov_ref[(j, k)],
+                1e-9,
+                "LogReg cov",
+            );
+        }
+    }
+
+    let mut h_delta = vec![0.0_f64; d];
+    let mut sum_draws = vec![0.0_f64; d];
+    for s in 0..n_draws {
+        let z_s = &lap_a.draws.unconstrained_draws[0][s];
+        let c_s = &lap_a.draws.draws[0][s];
+        let z_b = &lap_b.draws.unconstrained_draws[0][s];
+        let z_l = &lap_ll.draws.unconstrained_draws[0][s];
+        for j in 0..d {
+            assert_eq!(z_s[j].to_bits(), c_s[j].to_bits());
+            assert_eq!(z_s[j].to_bits(), z_b[j].to_bits());
+            assert_eq!(z_s[j].to_bits(), z_l[j].to_bits());
+            sum_draws[j] += z_s[j];
+        }
+        let delta: Vec<f64> = (0..d).map(|j| z_s[j] - theta_ref[j]).collect();
+        so_linalg::mat_vec_mul_into(h_neg.as_ref(), &delta, &mut h_delta).unwrap();
+        let quad_ref = so_linalg::dot(&delta, &h_delta).unwrap();
+        let lp_quad_ref = logp_ref - 0.5 * quad_ref;
+        let lp_got = lap_a.draws.sample_stats.lp[0][s];
+        assert_eq!(
+            lp_got.to_bits(),
+            lap_b.draws.sample_stats.lp[0][s].to_bits()
+        );
+        assert_eq!(
+            lp_got.to_bits(),
+            lap_ll.draws.sample_stats.lp[0][s].to_bits()
+        );
+        assert_close(lp_got, lp_quad_ref, 1e-8, "LogReg quadratic surrogate lp");
+    }
+
+    let nf = n_draws as f64;
+    for j in 0..d {
+        let emp_mean = sum_draws[j] / nf;
+        let mc_se = std_ref[j] / nf.sqrt();
+        assert!(
+            (emp_mean - theta_ref[j]).abs() <= 5.0 * mc_se,
+            "LogReg draw mean[{j}]={emp_mean:.4} outside 5 MCSE of {:.4}",
+            theta_ref[j]
+        );
+        let emp_var = lap_a.draws.unconstrained_draws[0]
+            .iter()
+            .map(|z| (z[j] - emp_mean).powi(2))
+            .sum::<f64>()
+            / (nf - 1.0);
+        assert!(
+            (emp_var.sqrt() / std_ref[j] - 1.0).abs() < 0.15,
+            "LogReg draw SD[{j}]={} vs ref {}",
+            emp_var.sqrt(),
+            std_ref[j]
+        );
+    }
+
+    let ll = lap_ll.draws.log_likelihood.as_ref().unwrap();
+    assert_eq!(ll.len(), 1);
+    assert_eq!(ll[0].len(), n_draws);
+    assert_eq!(ll[0][0].len(), n);
+    for s in [0usize, 17, 499, n_draws - 1] {
+        let z_s = &lap_ll.draws.unconstrained_draws[0][s];
+        for i in 0..n {
+            let row = &x_aug[i * d..(i + 1) * d];
+            let mut eta = 0.0_f64;
+            for j in 0..d {
+                eta += row[j] * z_s[j];
+            }
+            let expected = y[i] * eta - so_special::softplus(eta);
+            assert_close(ll[0][s][i], expected, 1e-13, "LogReg pointwise log_lik");
+        }
+    }
+    let loo_res = psis_loo(ll).unwrap();
+    let waic_res = waic(ll).unwrap();
+    assert!(loo_res.elpd_loo.is_finite() && waic_res.waic.is_finite());
+}

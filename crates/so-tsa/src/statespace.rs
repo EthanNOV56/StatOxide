@@ -7,6 +7,7 @@
 //! $$y_t = Z_t \alpha_t + d_t + \varepsilon_t, \qquad \varepsilon_t \sim N(0, H_t)$$
 //! $$\alpha_{t+1} = T_t \alpha_t + c_t + R_t \eta_t, \qquad \eta_t \sim N(0, Q_t)$$
 
+use std::cell::RefCell;
 use std::f64::consts::PI;
 
 use serde::{Deserialize, Serialize};
@@ -17,8 +18,9 @@ use so_linalg::{
     mat_vec_mul, mat_vec_mul_into, scal, solve_discrete_lyapunov, syr_into, validate_finite_mat,
 };
 use so_optim::{
-    Bounds, FiniteDiffObjective, LbfgsConfig, OptimConfig, ScalarObjective, minimize_lbfgs_b,
+    Bounds, DiffObjective, LbfgsConfig, OptimConfig, ScalarObjective, minimize_lbfgs_b,
 };
+use so_special::NeumaierSum;
 
 use crate::utils::{
     HALF_LN_2PI, cholesky_with_jitter, exact_pow2_scale, info_criteria, invert_symmetric_safe,
@@ -1112,6 +1114,982 @@ impl UcFit {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct UcLayout {
+    m: usize,
+    k: usize,
+    has_slope: bool,
+    has_trend_shock: bool,
+    seas_offset: usize,
+    seas_dim: usize,
+    seas_param: Option<usize>,
+    cyc_offset: usize,
+    has_cycle: bool,
+    cyc_var_param: Option<usize>,
+    cyc_rho_param: Option<usize>,
+    cyc_freq_param: Option<usize>,
+    z_idx: [usize; 3],
+    z_len: usize,
+}
+
+impl UcLayout {
+    fn from_config(config: &UcConfig) -> Self {
+        let has_slope = matches!(
+            config.level,
+            UcLevel::LocalLinearTrend | UcLevel::RandomWalkWithDrift
+        );
+        let has_trend_shock = config.level == UcLevel::LocalLinearTrend;
+        let seas_dim = config.seasonal.map_or(0, |s| s.saturating_sub(1));
+        let has_cycle = config.cycle;
+        let seas_offset = 1 + usize::from(has_slope);
+        let cyc_offset = seas_offset + seas_dim;
+        let m = cyc_offset + if has_cycle { 2 } else { 0 };
+
+        let mut z_idx = [0usize; 3];
+        let mut z_len = 1usize;
+        if seas_dim > 0 {
+            z_idx[z_len] = seas_offset;
+            z_len += 1;
+        }
+        if has_cycle {
+            z_idx[z_len] = cyc_offset;
+            z_len += 1;
+        }
+
+        let mut idx = 2usize; // 0: irregular, 1: level
+        if has_trend_shock {
+            idx += 1; // 2: trend
+        }
+        let seas_param = if seas_dim > 0 {
+            let p = idx;
+            idx += 1;
+            Some(p)
+        } else {
+            None
+        };
+        let (cyc_var_param, cyc_rho_param, cyc_freq_param) = if has_cycle {
+            let p = idx;
+            idx += 3;
+            (Some(p), Some(p + 1), Some(p + 2))
+        } else {
+            (None, None, None)
+        };
+
+        Self {
+            m,
+            k: idx,
+            has_slope,
+            has_trend_shock,
+            seas_offset,
+            seas_dim,
+            seas_param,
+            cyc_offset,
+            has_cycle,
+            cyc_var_param,
+            cyc_rho_param,
+            cyc_freq_param,
+            z_idx,
+            z_len,
+        }
+    }
+}
+
+struct UcFilterWorkspace {
+    a: Vec<f64>,
+    a_filt: Vec<f64>,
+    p: Vec<f64>,
+    p_filt: Vec<f64>,
+    q: Vec<f64>,
+    kg: Vec<f64>,
+    b_tmp: Vec<f64>,
+    zm_row: Vec<f64>,
+    tp_primal: Vec<f64>,
+    da: Vec<f64>,
+    da_filt: Vec<f64>,
+    dp: Vec<f64>,
+    dp_filt: Vec<f64>,
+    dq: Vec<f64>,
+    dkg: Vec<f64>,
+    grad_acc: Vec<NeumaierSum>,
+}
+
+impl UcFilterWorkspace {
+    fn empty() -> Self {
+        Self {
+            a: Vec::new(),
+            a_filt: Vec::new(),
+            p: Vec::new(),
+            p_filt: Vec::new(),
+            q: Vec::new(),
+            kg: Vec::new(),
+            b_tmp: Vec::new(),
+            zm_row: Vec::new(),
+            tp_primal: Vec::new(),
+            da: Vec::new(),
+            da_filt: Vec::new(),
+            dp: Vec::new(),
+            dp_filt: Vec::new(),
+            dq: Vec::new(),
+            dkg: Vec::new(),
+            grad_acc: Vec::new(),
+        }
+    }
+
+    fn new(m: usize, k: usize) -> Self {
+        let m2 = m * m;
+        Self {
+            a: vec![0.0; m],
+            a_filt: vec![0.0; m],
+            p: vec![0.0; m2],
+            p_filt: vec![0.0; m2],
+            q: vec![0.0; m],
+            kg: vec![0.0; m],
+            b_tmp: vec![0.0; m2],
+            zm_row: vec![0.0; m],
+            tp_primal: vec![0.0; m2],
+            da: vec![0.0; k * m],
+            da_filt: vec![0.0; k * m],
+            dp: vec![0.0; k * m2],
+            dp_filt: vec![0.0; k * m2],
+            dq: vec![0.0; m],
+            dkg: vec![0.0; m],
+            grad_acc: vec![NeumaierSum::new(); k],
+        }
+    }
+}
+
+struct JosephContext<'a> {
+    m: usize,
+    z_idx: &'a [usize],
+    kg: &'a [f64],
+    a_diag: &'a [f64],
+}
+
+#[derive(Default)]
+struct CycleTerms {
+    w_cyc: f64,
+    t_cc: f64,
+    t_cs: f64,
+    dt_rho_0: f64,
+    dt_rho_1: f64,
+    dt_freq_0: f64,
+    dt_freq_1: f64,
+    p0_cyc: f64,
+    dp0_cyc_rho: f64,
+}
+
+/// Compute $\operatorname{sym}(A M A^\top + \text{scale} \cdot k_g k_g^\top)$ in $O(m^2)$
+/// exploiting sparse $Z \in \{0, 1\}^{1 \times m}$ and cancellation-free $A_{u,u}$ entries.
+fn joseph_update_sym(
+    ctx: &JosephContext<'_>,
+    scale: f64,
+    p_in: &[f64],
+    zm_row: &mut [f64],
+    b_tmp: &mut [f64],
+    p_out: &mut [f64],
+) {
+    let m = ctx.m;
+    let z0 = ctx.z_idx[0];
+    zm_row.copy_from_slice(&p_in[z0 * m..(z0 + 1) * m]);
+    for &zu in &ctx.z_idx[1..] {
+        let row = &p_in[zu * m..(zu + 1) * m];
+        for (dst, &src) in zm_row.iter_mut().zip(row.iter()) {
+            *dst += src;
+        }
+    }
+
+    // B = A * M = (I - kg * Z) * M
+    for i in 0..m {
+        let ki = ctx.kg[i];
+        let in_row = &p_in[i * m..(i + 1) * m];
+        let out_row = &mut b_tmp[i * m..(i + 1) * m];
+        for ((dst, &src), &zm) in out_row.iter_mut().zip(in_row.iter()).zip(zm_row.iter()) {
+            *dst = src - ki * zm;
+        }
+    }
+    // Cancellation-free override for rows in Z using exact A_{u,u}.
+    for (pos, &zu) in ctx.z_idx.iter().enumerate() {
+        let auu = ctx.a_diag[pos];
+        let ku = ctx.kg[zu];
+        let in_u = &p_in[zu * m..(zu + 1) * m];
+        let out_u = &mut b_tmp[zu * m..(zu + 1) * m];
+        for ((j, out_j), &in_j) in out_u.iter_mut().enumerate().zip(in_u.iter()) {
+            let mut other = 0.0;
+            for (pos_w, &zw) in ctx.z_idx.iter().enumerate() {
+                if pos_w != pos {
+                    other += p_in[zw * m + j];
+                }
+            }
+            *out_j = auu * in_j - ku * other;
+        }
+    }
+
+    // C = B * A^T + scale * kg * kg^T
+    for i in 0..m {
+        let b_row = &b_tmp[i * m..(i + 1) * m];
+        let c_row = &mut p_out[i * m..(i + 1) * m];
+        let mut bz = 0.0;
+        for &zu in ctx.z_idx {
+            bz += b_row[zu];
+        }
+        let scale_ki = scale * ctx.kg[i];
+        for ((dst, &b_j), &k_j) in c_row.iter_mut().zip(b_row.iter()).zip(ctx.kg.iter()) {
+            *dst = (b_j - k_j * bz) + scale_ki * k_j;
+        }
+        for (pos, &zu) in ctx.z_idx.iter().enumerate() {
+            let mut other = 0.0;
+            for (pos_w, &zw) in ctx.z_idx.iter().enumerate() {
+                if pos_w != pos {
+                    other += b_row[zw];
+                }
+            }
+            c_row[zu] = (ctx.a_diag[pos] * b_row[zu] - ctx.kg[zu] * other) + scale_ki * ctx.kg[zu];
+        }
+    }
+
+    for i in 0..m {
+        for j in (i + 1)..m {
+            let avg = 0.5 * (p_out[i * m + j] + p_out[j * m + i]);
+            p_out[i * m + j] = avg;
+            p_out[j * m + i] = avg;
+        }
+    }
+}
+
+/// Apply block-structured UCM transition matrix $T$ to vector `x` in $O(m)$.
+fn apply_t_vec(layout: &UcLayout, t_cc: f64, t_cs: f64, x: &[f64], out: &mut [f64]) {
+    if layout.has_slope {
+        out[0] = x[0] + x[1];
+        out[1] = x[1];
+    } else {
+        out[0] = x[0];
+    }
+    if layout.seas_dim > 0 {
+        let s0 = layout.seas_offset;
+        let d_s = layout.seas_dim;
+        let sum: f64 = x[s0..s0 + d_s].iter().sum();
+        out[s0] = -sum;
+        out[s0 + 1..s0 + d_s].copy_from_slice(&x[s0..s0 + d_s - 1]);
+    }
+    if layout.has_cycle {
+        let c0 = layout.cyc_offset;
+        let x0 = x[c0];
+        let x1 = x[c0 + 1];
+        out[c0] = t_cc * x0 + t_cs * x1;
+        out[c0 + 1] = -t_cs * x0 + t_cc * x1;
+    }
+}
+
+/// Compute `out = T * mat` for row-major $m \times m$ matrix `mat` in $O(m^2)$.
+fn apply_t_left_mat(layout: &UcLayout, t_cc: f64, t_cs: f64, mat: &[f64], out: &mut [f64]) {
+    let m = layout.m;
+    if layout.has_slope {
+        for ((dst, &r0), &r1) in out[..m]
+            .iter_mut()
+            .zip(mat[..m].iter())
+            .zip(mat[m..2 * m].iter())
+        {
+            *dst = r0 + r1;
+        }
+        out[m..2 * m].copy_from_slice(&mat[m..2 * m]);
+    } else {
+        out[..m].copy_from_slice(&mat[..m]);
+    }
+    if layout.seas_dim > 0 {
+        let s0 = layout.seas_offset;
+        let d_s = layout.seas_dim;
+        let dst0 = &mut out[s0 * m..(s0 + 1) * m];
+        let src0 = &mat[s0 * m..(s0 + 1) * m];
+        for (dst, &src) in dst0.iter_mut().zip(src0.iter()) {
+            *dst = -src;
+        }
+        for l in 1..d_s {
+            let src_l = &mat[(s0 + l) * m..(s0 + l + 1) * m];
+            for (dst, &src) in dst0.iter_mut().zip(src_l.iter()) {
+                *dst -= src;
+            }
+        }
+        out[(s0 + 1) * m..(s0 + d_s) * m].copy_from_slice(&mat[s0 * m..(s0 + d_s - 1) * m]);
+    }
+    if layout.has_cycle {
+        let c0 = layout.cyc_offset;
+        let src0 = &mat[c0 * m..(c0 + 1) * m];
+        let src1 = &mat[(c0 + 1) * m..(c0 + 2) * m];
+        let (head, tail) = out.split_at_mut((c0 + 1) * m);
+        let dst0 = &mut head[c0 * m..(c0 + 1) * m];
+        let dst1 = &mut tail[..m];
+        for (((d0, d1), &x0), &x1) in dst0
+            .iter_mut()
+            .zip(dst1.iter_mut())
+            .zip(src0.iter())
+            .zip(src1.iter())
+        {
+            *d0 = t_cc * x0 + t_cs * x1;
+            *d1 = -t_cs * x0 + t_cc * x1;
+        }
+    }
+}
+
+/// Compute `out = sym(b_mat * T^T)` in $O(m^2)$ by applying $T$ to each row of `b_mat`.
+fn apply_t_right_trans_sym(
+    layout: &UcLayout,
+    t_cc: f64,
+    t_cs: f64,
+    b_mat: &[f64],
+    out: &mut [f64],
+) {
+    let m = layout.m;
+    for i in 0..m {
+        apply_t_vec(
+            layout,
+            t_cc,
+            t_cs,
+            &b_mat[i * m..(i + 1) * m],
+            &mut out[i * m..(i + 1) * m],
+        );
+    }
+    for i in 0..m {
+        for j in (i + 1)..m {
+            let avg = 0.5 * (out[i * m + j] + out[j * m + i]);
+            out[i * m + j] = avg;
+            out[j * m + i] = avg;
+        }
+    }
+}
+
+/// Add $\dot{T}^{(r)} P_{\text{filt}} T^\top + T P_{\text{filt}} (\dot{T}^{(r)})^\top$
+/// using $B_{\text{primal}} = T P_{\text{filt}}$ in $O(m)$ flops.
+fn add_cycle_dt_sym(m: usize, c0: usize, b_primal: &[f64], d0: f64, d1: f64, dp_out: &mut [f64]) {
+    for i in 0..m {
+        let b0 = b_primal[i * m + c0];
+        let b1 = b_primal[i * m + c0 + 1];
+        let g0 = b0 * d0 + b1 * d1;
+        let g1 = -b0 * d1 + b1 * d0;
+        dp_out[i * m + c0] += g0;
+        dp_out[c0 * m + i] += g0;
+        dp_out[i * m + c0 + 1] += g1;
+        dp_out[(c0 + 1) * m + i] += g1;
+    }
+}
+
+/// Zero-allocation exact forward-sensitivity analytic objective for Unobserved Components MLE.
+///
+/// Minimizes the $1 / n_{\text{valid}}$-scaled negative log-likelihood without bitwise Riccati
+/// covariance freezing so objective and gradient remain $C^\infty$-smooth for L-BFGS-B.
+pub(crate) struct UcMleObjective<'a> {
+    y_scaled: &'a [f64],
+    inv_n_valid: f64,
+    diffuse_kappa: f64,
+    layout: UcLayout,
+    ws: RefCell<UcFilterWorkspace>,
+}
+
+impl<'a> UcMleObjective<'a> {
+    pub(crate) fn new(
+        y_scaled: &'a [f64],
+        n_valid: usize,
+        config: &UcConfig,
+        diffuse_kappa: f64,
+    ) -> Self {
+        let layout = UcLayout::from_config(config);
+        let ws = if !layout.has_cycle && layout.seas_dim == 0 {
+            UcFilterWorkspace::empty()
+        } else {
+            UcFilterWorkspace::new(layout.m, layout.k)
+        };
+        Self {
+            y_scaled,
+            inv_n_valid: 1.0 / (n_valid.max(1) as f64),
+            diffuse_kappa,
+            layout,
+            ws: RefCell::new(ws),
+        }
+    }
+
+    fn eval<const WITH_GRAD: bool>(&self, x: &[f64], grad: Option<&mut [f64]>) -> SoResult<f64> {
+        if x.len() != self.layout.k {
+            return Err(SoError::DimensionMismatch {
+                context: "UcMleObjective parameter vector".to_owned(),
+                expected: self.layout.k,
+                actual: x.len(),
+            });
+        }
+        if !x.iter().all(|v| v.is_finite()) {
+            return Err(SoError::NumericalInstability(
+                "UcMleObjective received non-finite parameter".to_owned(),
+            ));
+        }
+        if self.layout.has_cycle || self.layout.seas_dim > 0 {
+            self.eval_general::<WITH_GRAD>(x, grad)
+        } else if self.layout.has_slope {
+            self.eval_m2::<WITH_GRAD>(x, grad)
+        } else {
+            self.eval_m1::<WITH_GRAD>(x, grad)
+        }
+    }
+
+    fn eval_m1<const WITH_GRAD: bool>(&self, x: &[f64], grad: Option<&mut [f64]>) -> SoResult<f64> {
+        let h = x[0].exp();
+        let w0 = x[1].exp();
+        if !h.is_finite() || !w0.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "UCM local-level variance overflowed finite precision".to_owned(),
+            ));
+        }
+
+        let mut a = 0.0_f64;
+        let mut p = self.diffuse_kappa;
+        let mut da0 = 0.0_f64;
+        let mut da1 = 0.0_f64;
+        let mut dp0 = 0.0_f64;
+        let mut dp1 = 0.0_f64;
+        let mut nll = NeumaierSum::new();
+        let mut g0 = NeumaierSum::new();
+        let mut g1 = NeumaierSum::new();
+
+        for &y_t in self.y_scaled {
+            if y_t.is_nan() {
+                p += w0;
+                if WITH_GRAD {
+                    dp1 += w0;
+                }
+                continue;
+            }
+
+            let v = y_t - a;
+            let f = p + h;
+            if !f.is_finite() || f <= 0.0 {
+                return Err(SoError::NumericalInstability(
+                    "UCM local-level innovation variance became non-positive or non-finite"
+                        .to_owned(),
+                ));
+            }
+            let inv_f = 1.0 / f;
+            let u = v * inv_f;
+            let k0 = p * inv_f;
+            let a00 = h * inv_f;
+
+            nll.add(HALF_LN_2PI + 0.5 * (f.ln() + v * u));
+
+            if WITH_GRAD {
+                let c_f = 0.5 * (inv_f - u * u);
+                let a00_sq = a00 * a00;
+                let k0_sq = k0 * k0;
+
+                let df0 = dp0 + h;
+                g0.add(c_f * df0 - u * da0);
+                let dk0 = inv_f * (a00 * dp0 - k0 * h);
+                da0 = a00 * da0 + dk0 * v;
+                dp0 = a00_sq * dp0 + h * k0_sq;
+
+                g1.add(c_f * dp1 - u * da1);
+                let dk1 = inv_f * (a00 * dp1);
+                da1 = a00 * da1 + dk1 * v;
+                dp1 = a00_sq * dp1 + w0;
+            }
+
+            a += k0 * v;
+            p = (a00 * a00 * p + h * k0 * k0) + w0;
+        }
+
+        let scaled_nll = nll.sum() * self.inv_n_valid;
+        if !scaled_nll.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "UCM local-level objective produced non-finite value".to_owned(),
+            ));
+        }
+        if WITH_GRAD && let Some(grad_out) = grad {
+            let v0 = g0.sum() * self.inv_n_valid;
+            let v1 = g1.sum() * self.inv_n_valid;
+            if !v0.is_finite() || !v1.is_finite() {
+                return Err(SoError::NumericalInstability(
+                    "UCM local-level analytic gradient produced non-finite value".to_owned(),
+                ));
+            }
+            grad_out[0] = v0;
+            grad_out[1] = v1;
+        }
+        Ok(scaled_nll)
+    }
+
+    fn eval_m2<const WITH_GRAD: bool>(&self, x: &[f64], grad: Option<&mut [f64]>) -> SoResult<f64> {
+        let has_trend_shock = self.layout.has_trend_shock;
+        let k = self.layout.k;
+        let h = x[0].exp();
+        let w0 = x[1].exp();
+        let w1 = if has_trend_shock { x[2].exp() } else { 0.0 };
+        if !h.is_finite() || !w0.is_finite() || !w1.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "UCM trend variance overflowed finite precision".to_owned(),
+            ));
+        }
+
+        let mut a0 = 0.0_f64;
+        let mut a1 = 0.0_f64;
+        let mut p00 = self.diffuse_kappa;
+        let mut p01 = 0.0_f64;
+        let mut p11 = self.diffuse_kappa;
+
+        let mut da0 = [0.0_f64; 3];
+        let mut da1 = [0.0_f64; 3];
+        let mut dp00 = [0.0_f64; 3];
+        let mut dp01 = [0.0_f64; 3];
+        let mut dp11 = [0.0_f64; 3];
+
+        let mut nll = NeumaierSum::new();
+        let mut grad_acc = [NeumaierSum::new(); 3];
+
+        for &y_t in self.y_scaled {
+            if y_t.is_nan() {
+                a0 += a1;
+                p00 = (p00 + p01) + (p01 + p11) + w0;
+                p01 += p11;
+                p11 += w1;
+                if WITH_GRAD {
+                    for r in 0..k {
+                        da0[r] += da1[r];
+                        let dw0 = if r == 1 { w0 } else { 0.0 };
+                        let dw1 = if has_trend_shock && r == 2 { w1 } else { 0.0 };
+                        dp00[r] = (dp00[r] + dp01[r]) + (dp01[r] + dp11[r]) + dw0;
+                        dp01[r] += dp11[r];
+                        dp11[r] += dw1;
+                    }
+                }
+                continue;
+            }
+
+            let v = y_t - a0;
+            let f = p00 + h;
+            if !f.is_finite() || f <= 0.0 {
+                return Err(SoError::NumericalInstability(
+                    "UCM trend innovation variance became non-positive or non-finite".to_owned(),
+                ));
+            }
+            let inv_f = 1.0 / f;
+            let u = v * inv_f;
+            let k0 = p00 * inv_f;
+            let k1 = p01 * inv_f;
+            let a00 = h * inv_f;
+
+            nll.add(HALF_LN_2PI + 0.5 * (f.ln() + v * u));
+
+            if WITH_GRAD {
+                let c_f = 0.5 * (inv_f - u * u);
+                let a00_sq = a00 * a00;
+                let k0_sq = k0 * k0;
+                let k0_k1 = k0 * k1;
+                let k1_sq = k1 * k1;
+
+                for r in 0..k {
+                    let dh = if r == 0 { h } else { 0.0 };
+                    let dw0 = if r == 1 { w0 } else { 0.0 };
+                    let dw1 = if has_trend_shock && r == 2 { w1 } else { 0.0 };
+
+                    let dq0 = dp00[r];
+                    let dq1 = dp01[r];
+                    let df = dq0 + dh;
+                    grad_acc[r].add(c_f * df - u * da0[r]);
+
+                    let dk0 = inv_f * (a00 * dq0 - k0 * dh);
+                    let dk1 = inv_f * (dq1 - k1 * df);
+
+                    let daf0 = a00 * da0[r] + dk0 * v;
+                    let daf1 = (da1[r] - k1 * da0[r]) + dk1 * v;
+                    da0[r] = daf0 + daf1;
+                    da1[r] = daf1;
+
+                    let b10 = dq1 - k1 * dq0;
+                    let b11 = dp11[r] - k1 * dq1;
+                    let dpf00 = a00_sq * dq0 + dh * k0_sq;
+                    let dpf01 = b10 * a00 + dh * k0_k1;
+                    let dpf11 = (b11 - b10 * k1) + dh * k1_sq;
+
+                    dp00[r] = (dpf00 + dpf01) + (dpf01 + dpf11) + dw0;
+                    dp01[r] = dpf01 + dpf11;
+                    dp11[r] = dpf11 + dw1;
+                }
+            }
+
+            let af0 = a0 + k0 * v;
+            let af1 = a1 + k1 * v;
+            a0 = af0 + af1;
+            a1 = af1;
+
+            let b10 = p01 - k1 * p00;
+            let b11 = p11 - k1 * p01;
+            let pf00 = a00 * a00 * p00 + h * k0 * k0;
+            let pf01 = b10 * a00 + h * k0 * k1;
+            let pf11 = (b11 - b10 * k1) + h * k1 * k1;
+
+            p00 = (pf00 + pf01) + (pf01 + pf11) + w0;
+            p01 = pf01 + pf11;
+            p11 = pf11 + w1;
+        }
+
+        let scaled_nll = nll.sum() * self.inv_n_valid;
+        if !scaled_nll.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "UCM trend objective produced non-finite value".to_owned(),
+            ));
+        }
+        if WITH_GRAD && let Some(grad_out) = grad {
+            for (dst, acc) in grad_out.iter_mut().zip(grad_acc.iter().take(k)) {
+                let g = acc.sum() * self.inv_n_valid;
+                if !g.is_finite() {
+                    return Err(SoError::NumericalInstability(
+                        "UCM trend analytic gradient produced non-finite value".to_owned(),
+                    ));
+                }
+                *dst = g;
+            }
+        }
+        Ok(scaled_nll)
+    }
+
+    fn eval_general<const WITH_GRAD: bool>(
+        &self,
+        x: &[f64],
+        grad: Option<&mut [f64]>,
+    ) -> SoResult<f64> {
+        let layout = &self.layout;
+        let m = layout.m;
+        let m2 = m * m;
+        let k = layout.k;
+        let z_len = layout.z_len;
+        let z_slice = &layout.z_idx[..z_len];
+
+        let h = x[0].exp();
+        let w_lvl = x[1].exp();
+        let w_trd = if layout.has_trend_shock {
+            x[2].exp()
+        } else {
+            0.0
+        };
+        let w_seas = layout.seas_param.map_or(0.0, |p| x[p].exp());
+
+        let cyc = if let (Some(vp), Some(rp), Some(fp)) = (
+            layout.cyc_var_param,
+            layout.cyc_rho_param,
+            layout.cyc_freq_param,
+        ) {
+            let w_cyc = x[vp].exp();
+            let u_rho = so_special::expit(x[rp]);
+            let om_u_rho = so_special::expit(-x[rp]);
+            let rho = 0.05 + 0.93 * u_rho;
+            let d_rho = 0.93 * u_rho * om_u_rho;
+
+            let u_freq = so_special::expit(x[fp]);
+            let om_u_freq = so_special::expit(-x[fp]);
+            let freq = 0.05 + (PI - 0.1) * u_freq;
+            let d_freq = (PI - 0.1) * u_freq * om_u_freq;
+
+            let (sin_f, cos_f) = freq.sin_cos();
+            let one_m_rho2 = 1.0 - rho * rho;
+            let p0_cyc = w_cyc / one_m_rho2;
+            let dp0_cyc_rho = w_cyc * (2.0 * rho * d_rho) / (one_m_rho2 * one_m_rho2);
+            CycleTerms {
+                w_cyc,
+                t_cc: rho * cos_f,
+                t_cs: rho * sin_f,
+                dt_rho_0: d_rho * cos_f,
+                dt_rho_1: d_rho * sin_f,
+                dt_freq_0: -rho * d_freq * sin_f,
+                dt_freq_1: rho * d_freq * cos_f,
+                p0_cyc,
+                dp0_cyc_rho,
+            }
+        } else {
+            CycleTerms::default()
+        };
+
+        if !h.is_finite()
+            || !w_lvl.is_finite()
+            || !w_trd.is_finite()
+            || !w_seas.is_finite()
+            || !cyc.w_cyc.is_finite()
+            || !cyc.p0_cyc.is_finite()
+            || !cyc.dp0_cyc_rho.is_finite()
+        {
+            return Err(SoError::NumericalInstability(
+                "UCM parameter transform overflowed finite precision".to_owned(),
+            ));
+        }
+
+        let mut ws_guard = self.ws.try_borrow_mut().map_err(|_| {
+            SoError::NumericalInstability("UcMleObjective workspace borrow conflict".to_owned())
+        })?;
+        let ws = &mut *ws_guard;
+
+        ws.a.fill(0.0);
+        ws.p.fill(0.0);
+        let non_cyc = if layout.has_cycle {
+            layout.cyc_offset
+        } else {
+            m
+        };
+        for i in 0..non_cyc {
+            ws.p[i * m + i] = self.diffuse_kappa;
+        }
+        if layout.has_cycle {
+            let c0 = layout.cyc_offset;
+            ws.p[c0 * m + c0] = cyc.p0_cyc;
+            ws.p[(c0 + 1) * m + (c0 + 1)] = cyc.p0_cyc;
+        }
+        if WITH_GRAD {
+            ws.da.fill(0.0);
+            ws.dp.fill(0.0);
+            ws.grad_acc.fill(NeumaierSum::new());
+            if let (Some(vp), Some(rp)) = (layout.cyc_var_param, layout.cyc_rho_param) {
+                let c0 = layout.cyc_offset;
+                ws.dp[vp * m2 + c0 * m + c0] = cyc.p0_cyc;
+                ws.dp[vp * m2 + (c0 + 1) * m + (c0 + 1)] = cyc.p0_cyc;
+                ws.dp[rp * m2 + c0 * m + c0] = cyc.dp0_cyc_rho;
+                ws.dp[rp * m2 + (c0 + 1) * m + (c0 + 1)] = cyc.dp0_cyc_rho;
+            }
+        }
+
+        let mut nll = NeumaierSum::new();
+
+        for &y_t in self.y_scaled {
+            if y_t.is_nan() {
+                ws.a_filt.copy_from_slice(&ws.a);
+                ws.p_filt.copy_from_slice(&ws.p);
+                if WITH_GRAD {
+                    ws.da_filt.copy_from_slice(&ws.da);
+                    ws.dp_filt.copy_from_slice(&ws.dp);
+                }
+            } else {
+                let mut za = 0.0;
+                for &zu in z_slice {
+                    za += ws.a[zu];
+                }
+                let v = y_t - za;
+
+                for (i, q_i) in ws.q.iter_mut().enumerate() {
+                    let mut sum = 0.0;
+                    for &zu in z_slice {
+                        sum += ws.p[i * m + zu];
+                    }
+                    *q_i = sum;
+                }
+
+                let mut zq = 0.0;
+                for &zu in z_slice {
+                    zq += ws.q[zu];
+                }
+                let f = zq + h;
+                if !f.is_finite() || f <= 0.0 {
+                    return Err(SoError::NumericalInstability(
+                        "UCM innovation variance became non-positive or non-finite".to_owned(),
+                    ));
+                }
+                let inv_f = 1.0 / f;
+                let u = v * inv_f;
+                for (k_i, &q_i) in ws.kg.iter_mut().zip(ws.q.iter()) {
+                    *k_i = inv_f * q_i;
+                }
+
+                let mut a_diag = [0.0_f64; 3];
+                for (pos, a_slot) in a_diag.iter_mut().enumerate().take(z_len) {
+                    let mut rest = h;
+                    for (pos_w, &zw) in z_slice.iter().enumerate() {
+                        if pos_w != pos {
+                            rest += ws.q[zw];
+                        }
+                    }
+                    *a_slot = rest * inv_f;
+                }
+
+                nll.add(HALF_LN_2PI + 0.5 * (f.ln() + v * u));
+
+                for ((af, &a_i), &k_i) in ws.a_filt.iter_mut().zip(ws.a.iter()).zip(ws.kg.iter()) {
+                    *af = a_i + k_i * v;
+                }
+
+                let j_ctx = JosephContext {
+                    m,
+                    z_idx: z_slice,
+                    kg: &ws.kg,
+                    a_diag: &a_diag[..z_len],
+                };
+                joseph_update_sym(
+                    &j_ctx,
+                    h,
+                    &ws.p,
+                    &mut ws.zm_row,
+                    &mut ws.b_tmp,
+                    &mut ws.p_filt,
+                );
+
+                if WITH_GRAD {
+                    let c_f = 0.5 * (inv_f - u * u);
+                    for r in 0..k {
+                        let dh = if r == 0 { h } else { 0.0 };
+                        let da_r = &ws.da[r * m..(r + 1) * m];
+                        let daf_r = &mut ws.da_filt[r * m..(r + 1) * m];
+                        let dp_r = &ws.dp[r * m2..(r + 1) * m2];
+                        let dpf_r = &mut ws.dp_filt[r * m2..(r + 1) * m2];
+
+                        let mut za_dot = 0.0;
+                        for &zu in z_slice {
+                            za_dot += da_r[zu];
+                        }
+                        let dv = -za_dot;
+
+                        for (i, dq_i) in ws.dq.iter_mut().enumerate() {
+                            let mut sum = 0.0;
+                            for &zu in z_slice {
+                                sum += dp_r[i * m + zu];
+                            }
+                            *dq_i = sum;
+                        }
+
+                        let mut z_dq = 0.0;
+                        for &zu in z_slice {
+                            z_dq += ws.dq[zu];
+                        }
+                        let df = z_dq + dh;
+                        ws.grad_acc[r].add(c_f * df + u * dv);
+
+                        for ((dk_i, &dq_i), &k_i) in
+                            ws.dkg.iter_mut().zip(ws.dq.iter()).zip(ws.kg.iter())
+                        {
+                            *dk_i = inv_f * (dq_i - k_i * df);
+                        }
+                        for (pos, &zu) in z_slice.iter().enumerate() {
+                            let mut rest = dh;
+                            for (pos_w, &zw) in z_slice.iter().enumerate() {
+                                if pos_w != pos {
+                                    rest += ws.dq[zw];
+                                }
+                            }
+                            ws.dkg[zu] = inv_f * (a_diag[pos] * ws.dq[zu] - ws.kg[zu] * rest);
+                        }
+
+                        for (((daf_i, &da_i), &k_i), &dk_i) in daf_r
+                            .iter_mut()
+                            .zip(da_r.iter())
+                            .zip(ws.kg.iter())
+                            .zip(ws.dkg.iter())
+                        {
+                            *daf_i = (da_i - k_i * za_dot) + dk_i * v;
+                        }
+                        for (pos, &zu) in z_slice.iter().enumerate() {
+                            let mut other = 0.0;
+                            for (pos_w, &zw) in z_slice.iter().enumerate() {
+                                if pos_w != pos {
+                                    other += da_r[zw];
+                                }
+                            }
+                            daf_r[zu] =
+                                (a_diag[pos] * da_r[zu] - ws.kg[zu] * other) + ws.dkg[zu] * v;
+                        }
+
+                        joseph_update_sym(&j_ctx, dh, dp_r, &mut ws.zm_row, &mut ws.b_tmp, dpf_r);
+                    }
+                }
+            }
+
+            // Time transition: a <- T * a_filt, P <- sym(T * P_filt * T^T + W)
+            apply_t_vec(layout, cyc.t_cc, cyc.t_cs, &ws.a_filt, &mut ws.a);
+            apply_t_left_mat(layout, cyc.t_cc, cyc.t_cs, &ws.p_filt, &mut ws.tp_primal);
+            apply_t_right_trans_sym(layout, cyc.t_cc, cyc.t_cs, &ws.tp_primal, &mut ws.p);
+
+            ws.p[0] += w_lvl;
+            if layout.has_trend_shock {
+                ws.p[m + 1] += w_trd;
+            }
+            if layout.seas_dim > 0 {
+                let s0 = layout.seas_offset;
+                ws.p[s0 * m + s0] += w_seas;
+            }
+            if layout.has_cycle {
+                let c0 = layout.cyc_offset;
+                ws.p[c0 * m + c0] += cyc.w_cyc;
+                ws.p[(c0 + 1) * m + (c0 + 1)] += cyc.w_cyc;
+            }
+
+            if WITH_GRAD {
+                for r in 0..k {
+                    let daf_r = &ws.da_filt[r * m..(r + 1) * m];
+                    let da_r = &mut ws.da[r * m..(r + 1) * m];
+                    apply_t_vec(layout, cyc.t_cc, cyc.t_cs, daf_r, da_r);
+
+                    let dpf_r = &ws.dp_filt[r * m2..(r + 1) * m2];
+                    let dp_r = &mut ws.dp[r * m2..(r + 1) * m2];
+                    apply_t_left_mat(layout, cyc.t_cc, cyc.t_cs, dpf_r, &mut ws.b_tmp);
+                    apply_t_right_trans_sym(layout, cyc.t_cc, cyc.t_cs, &ws.b_tmp, dp_r);
+
+                    if r == 1 {
+                        dp_r[0] += w_lvl;
+                    } else if layout.has_trend_shock && r == 2 {
+                        dp_r[m + 1] += w_trd;
+                    } else if layout.seas_param == Some(r) {
+                        let s0 = layout.seas_offset;
+                        dp_r[s0 * m + s0] += w_seas;
+                    } else if layout.cyc_var_param == Some(r) {
+                        let c0 = layout.cyc_offset;
+                        dp_r[c0 * m + c0] += cyc.w_cyc;
+                        dp_r[(c0 + 1) * m + (c0 + 1)] += cyc.w_cyc;
+                    } else if layout.cyc_rho_param == Some(r) {
+                        let c0 = layout.cyc_offset;
+                        let af0 = ws.a_filt[c0];
+                        let af1 = ws.a_filt[c0 + 1];
+                        da_r[c0] += cyc.dt_rho_0 * af0 + cyc.dt_rho_1 * af1;
+                        da_r[c0 + 1] += -cyc.dt_rho_1 * af0 + cyc.dt_rho_0 * af1;
+                        add_cycle_dt_sym(m, c0, &ws.tp_primal, cyc.dt_rho_0, cyc.dt_rho_1, dp_r);
+                    } else if layout.cyc_freq_param == Some(r) {
+                        let c0 = layout.cyc_offset;
+                        let af0 = ws.a_filt[c0];
+                        let af1 = ws.a_filt[c0 + 1];
+                        da_r[c0] += cyc.dt_freq_0 * af0 + cyc.dt_freq_1 * af1;
+                        da_r[c0 + 1] += -cyc.dt_freq_1 * af0 + cyc.dt_freq_0 * af1;
+                        add_cycle_dt_sym(m, c0, &ws.tp_primal, cyc.dt_freq_0, cyc.dt_freq_1, dp_r);
+                    }
+                }
+            }
+        }
+
+        let scaled_nll = nll.sum() * self.inv_n_valid;
+        if !scaled_nll.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "UCM objective produced non-finite negative log-likelihood".to_owned(),
+            ));
+        }
+        if WITH_GRAD && let Some(grad_out) = grad {
+            for (dst, acc) in grad_out.iter_mut().zip(ws.grad_acc.iter()) {
+                let g = acc.sum() * self.inv_n_valid;
+                if !g.is_finite() {
+                    return Err(SoError::NumericalInstability(
+                        "UCM analytic gradient produced non-finite component".to_owned(),
+                    ));
+                }
+                *dst = g;
+            }
+        }
+        Ok(scaled_nll)
+    }
+}
+
+impl ScalarObjective for UcMleObjective<'_> {
+    fn value(&self, x: &[f64]) -> SoResult<f64> {
+        self.eval::<false>(x, None)
+    }
+}
+
+impl DiffObjective for UcMleObjective<'_> {
+    fn value_and_grad(&self, x: &[f64], grad: &mut [f64]) -> SoResult<f64> {
+        if grad.len() != self.layout.k {
+            return Err(SoError::DimensionMismatch {
+                context: "UcMleObjective::value_and_grad grad".to_owned(),
+                expected: self.layout.k,
+                actual: grad.len(),
+            });
+        }
+        self.eval::<true>(x, Some(grad))
+    }
+}
+
 /// Unobserved Components (Harvey structural time-series) model fitted by exact Kalman MLE.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UnobservedComponentsModel;
@@ -1119,7 +2097,11 @@ pub struct UnobservedComponentsModel;
 impl UnobservedComponentsModel {
     /// Build state-space specification for `UcConfig` given unconstrained optimization vector `theta`
     /// and scale-relative approximate diffuse prior variance `diffuse_kappa`.
-    fn build_spec(config: &UcConfig, theta: &[f64], diffuse_kappa: f64) -> StateSpaceSpec {
+    pub(crate) fn build_spec(
+        config: &UcConfig,
+        theta: &[f64],
+        diffuse_kappa: f64,
+    ) -> StateSpaceSpec {
         let has_slope = matches!(
             config.level,
             UcLevel::LocalLinearTrend | UcLevel::RandomWalkWithDrift
@@ -1309,54 +2291,36 @@ impl UnobservedComponentsModel {
             bounds_vec.push((Some(-6.0), Some(6.0)));
         }
 
-        let y_mat = Mat::from_fn(y.len(), 1, |i, _| {
-            if y[i].is_nan() {
-                f64::NAN
-            } else {
-                y[i] * inv_scale_y
-            }
-        });
-
-        struct UcObj<'a> {
-            y_mat: MatRef<'a, f64>,
-            config: &'a UcConfig,
-            diffuse_kappa: f64,
-        }
-        impl ScalarObjective for UcObj<'_> {
-            fn value(&self, x: &[f64]) -> SoResult<f64> {
-                let spec =
-                    UnobservedComponentsModel::build_spec(self.config, x, self.diffuse_kappa);
-                match kalman_filter(self.y_mat, &spec) {
-                    Ok(res) if res.log_likelihood.is_finite() => Ok(-res.log_likelihood),
-                    _ => Ok(1e30),
+        let y_scaled: Vec<f64> = y
+            .iter()
+            .map(|&v| {
+                if v.is_nan() {
+                    f64::NAN
+                } else {
+                    v * inv_scale_y
                 }
-            }
-        }
+            })
+            .collect();
 
-        let obj = UcObj {
-            y_mat: y_mat.as_ref(),
-            config,
-            diffuse_kappa,
-        };
-        let fd = FiniteDiffObjective::new(&obj);
+        let obj = UcMleObjective::new(&y_scaled, valid.len(), config, diffuse_kappa);
         let bounds = Bounds::new(bounds_vec)?;
         let opt_cfg = LbfgsConfig {
             optim: OptimConfig {
                 max_iter: config.max_iter.max(10),
-                grad_tol: 1e-6,
-                f_tol: 1e-10,
+                grad_tol: 1e-7,
+                f_tol: 1e-12,
                 x_tol: 1e-10,
             },
             ..LbfgsConfig::default()
         };
-        let opt = minimize_lbfgs_b(&fd, &x0, &bounds, &opt_cfg)?;
+        let opt = minimize_lbfgs_b(&obj, &x0, &bounds, &opt_cfg)?;
         let mut theta = opt.x;
 
         if config.cycle {
             let mut x0_alt = x0.clone();
             let last_idx = x0_alt.len() - 1;
             x0_alt[last_idx] = -2.0; // lower frequency start (~0.41 rad)
-            if let Ok(opt_alt) = minimize_lbfgs_b(&fd, &x0_alt, &bounds, &opt_cfg)
+            if let Ok(opt_alt) = minimize_lbfgs_b(&obj, &x0_alt, &bounds, &opt_cfg)
                 && opt_alt.value.is_finite()
                 && opt_alt.value < opt.value
             {
@@ -1364,6 +2328,7 @@ impl UnobservedComponentsModel {
             }
         }
 
+        let y_mat = Mat::from_fn(y_scaled.len(), 1, |i, _| y_scaled[i]);
         let mut spec = Self::build_spec(config, &theta, diffuse_kappa);
         let smooth = kalman_smoother(y_mat.as_ref(), &spec)?;
         let t_len = y.len();

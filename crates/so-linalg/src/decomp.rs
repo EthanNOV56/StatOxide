@@ -891,7 +891,23 @@ impl SymEigSolver {
     /// `f64` range, or [`so_core::SoError::ConvergenceFailure`] if the tridiagonal EVD fails to
     /// converge.
     pub fn factor(a: MatRef<'_, f64>) -> SoResult<Self> {
-        Self::factor_with_par(a, auto_factor_par(a.nrows(), a.ncols()))
+        // Avoid Rayon per-panel barrier contention on small/medium symmetric EVD (n < 768).
+        let par = if a.nrows().min(a.ncols()) < 768 {
+            Par::Seq
+        } else {
+            match auto_factor_par(a.nrows(), a.ncols()) {
+                Par::Auto => {
+                    let budget = Par::Auto.partition_budget();
+                    if budget <= 1 {
+                        Par::Seq
+                    } else {
+                        Par::Threads(budget)
+                    }
+                }
+                other => other,
+            }
+        };
+        Self::factor_with_par(a, par)
     }
 
     /// Compute the symmetric eigendecomposition of `a` using an explicit parallelism
@@ -2545,6 +2561,489 @@ mod tests {
         let eig_ip = SymEigSolver::factor(indef.as_ref())?;
         assert!((eig_ip.eigenvalues()[0] - 0.25).abs() < 1e-13);
         assert!((eig_ip.eigenvalues()[1] - 3.0).abs() < 1e-13);
+        Ok(())
+    }
+
+    /// Exact 4x4 orthogonal Walsh–Hadamard matrix Q_4 (entries +/-0.5, 0-ULP Q_4^T Q_4 == I_4)
+    /// generating A = Q_4 diag(eigs) Q_4^T with exact known spectrum across arbitrary scales.
+    fn spectral_walsh_4(eigs: [f64; 4]) -> Mat<f64> {
+        const Q: [[f64; 4]; 4] = [
+            [0.5, 0.5, 0.5, 0.5],
+            [0.5, -0.5, 0.5, -0.5],
+            [0.5, 0.5, -0.5, -0.5],
+            [0.5, -0.5, -0.5, 0.5],
+        ];
+        Mat::from_fn(4, 4, |i, j| {
+            (0..4).map(|k| Q[i][k] * eigs[k] * Q[j][k]).sum()
+        })
+    }
+
+    #[test]
+    fn cholesky_with_jitter_spd_psd_near_singular_scales_and_errors() -> SoResult<()> {
+        // 1. Strict SPD succeeds with zero jitter on both ColMajor and RowMajor layouts.
+        let spd = spectral_walsh_4([0.5, 1.5, 3.0, 6.0]);
+        let spd_inv_ref = spectral_walsh_4([2.0, 1.0 / 1.5, 1.0 / 3.0, 1.0 / 6.0]);
+        let spd_rm_data = crate::mat_to_row_major(spd.as_ref());
+        let spd_rm = crate::mat_ref_row_major(&spd_rm_data, 4, 4)?;
+        for view in [spd.as_ref(), spd_rm] {
+            let chol = cholesky_with_jitter(view, 0.0)?;
+            let l = chol.lower_factor();
+            let recon = product(l, l.transpose());
+            assert!(frobenius_norm(diff(recon.as_ref(), spd.as_ref()).as_ref())? < 1e-13);
+            let inv = chol.inverse()?;
+            assert!(frobenius_norm(diff(inv.as_ref(), spd_inv_ref.as_ref()).as_ref())? < 1e-13);
+        }
+
+        // 2. Rank-deficient PSD fails strict Cholesky, succeeds via minimal 1e-12 relative jitter.
+        let psd = spectral_walsh_4([0.0, 0.0, 2.0, 6.0]);
+        assert!(matches!(
+            CholeskySolver::factor(psd.as_ref()),
+            Err(SoError::SingularMatrix(_))
+        ));
+        let max_diag_psd = (0..4).map(|i| psd[(i, i)].abs()).fold(0.0_f64, f64::max);
+        let chol_psd = cholesky_with_jitter(psd.as_ref(), 0.0)?;
+        let l_psd = chol_psd.lower_factor();
+        let recon_psd = product(l_psd, l_psd.transpose());
+        let expected_psd = Mat::from_fn(4, 4, |i, j| {
+            psd[(i, j)] + if i == j { 1e-12 * max_diag_psd } else { 0.0 }
+        });
+        assert!(frobenius_norm(diff(recon_psd.as_ref(), expected_psd.as_ref()).as_ref())? < 1e-12);
+        let rhs = Col::from_fn(4, |i| (i as f64) + 1.0);
+        let sol = chol_psd.solve(rhs.as_ref())?;
+        let ax = product(expected_psd.as_ref(), sol.as_mat());
+        let backward_err = frobenius_norm(diff(ax.as_ref(), rhs.as_mat()).as_ref())?
+            / (frobenius_norm(expected_psd.as_ref())? * frobenius_norm(sol.as_mat())?);
+        assert!(backward_err < 1e-13, "backward_err={backward_err:e}");
+
+        // 3. Near-singular with tiny negative eigenvalue (-5e-9): requires 1e-8 jitter tier.
+        let near_sing = spectral_walsh_4([-5e-9, 1.0, 2.0, 5.0]);
+        let max_diag_ns = (0..4)
+            .map(|i| near_sing[(i, i)].abs())
+            .fold(0.0_f64, f64::max);
+        let chol_ns = cholesky_with_jitter(near_sing.as_ref(), 0.0)?;
+        let l_ns = chol_ns.lower_factor();
+        let recon_ns = product(l_ns, l_ns.transpose());
+        let expected_ns = Mat::from_fn(4, 4, |i, j| {
+            near_sing[(i, j)] + if i == j { 1e-8 * max_diag_ns } else { 0.0 }
+        });
+        assert!(frobenius_norm(diff(recon_ns.as_ref(), expected_ns.as_ref()).as_ref())? < 1e-12);
+
+        // 4. Zero matrix respects scale_floor; strongly indefinite matrix still fails cleanly.
+        let zeros = Mat::<f64>::zeros(3, 3);
+        assert!(matches!(
+            cholesky_with_jitter(zeros.as_ref(), 0.0),
+            Err(SoError::SingularMatrix(_))
+        ));
+        let chol_z = cholesky_with_jitter(zeros.as_ref(), 1.0)?;
+        let l_z = chol_z.lower_factor();
+        for i in 0..3 {
+            assert!((l_z[(i, i)] - 1e-6).abs() < 1e-18);
+        }
+        let strong_indef = spectral_walsh_4([-1.0, 1.0, 2.0, 3.0]);
+        assert!(matches!(
+            cholesky_with_jitter(strong_indef.as_ref(), 1.0),
+            Err(SoError::SingularMatrix(_))
+        ));
+
+        // 5. Extreme scales (1e-120 and 1e120) for both SPD and rank-deficient PSD.
+        for &scale in &[1e-120_f64, 1e120] {
+            let spd_s = spectral_walsh_4([0.5 * scale, 1.5 * scale, 3.0 * scale, 6.0 * scale]);
+            let chol_s = cholesky_with_jitter(spd_s.as_ref(), 0.0)?;
+            let l_s = chol_s.lower_factor();
+            let rec_s = product(l_s, l_s.transpose());
+            let rel = frobenius_norm(diff(rec_s.as_ref(), spd_s.as_ref()).as_ref())?
+                / frobenius_norm(spd_s.as_ref())?;
+            assert!(rel < 1e-13, "SPD scale={scale:e}, rel={rel:e}");
+
+            let psd_s = spectral_walsh_4([0.0, 0.0, 2.0 * scale, 6.0 * scale]);
+            let chol_ps = cholesky_with_jitter(psd_s.as_ref(), 0.0)?;
+            let l_ps = chol_ps.lower_factor();
+            let rec_ps = product(l_ps, l_ps.transpose());
+            let rel_ps = frobenius_norm(diff(rec_ps.as_ref(), psd_s.as_ref()).as_ref())?
+                / frobenius_norm(psd_s.as_ref())?;
+            assert!(rel_ps < 1e-10, "PSD scale={scale:e}, rel={rel_ps:e}");
+        }
+
+        // 6. Error rejection: invalid scale_floor, NaN/Inf matrix entries, and non-square shape.
+        for bad_floor in [-1e-6, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(matches!(
+                cholesky_with_jitter(spd.as_ref(), bad_floor),
+                Err(SoError::InvalidInput(_))
+            ));
+        }
+        for bad_val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut poisoned = spd.clone();
+            poisoned[(0, 2)] = bad_val;
+            assert!(matches!(
+                cholesky_with_jitter(poisoned.as_ref(), 0.0),
+                Err(SoError::NonFiniteInput { .. })
+            ));
+        }
+        let rect = Mat::<f64>::zeros(2, 3);
+        assert!(matches!(
+            cholesky_with_jitter(rect.as_ref(), 0.0),
+            Err(SoError::DimensionMismatch { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn symmetric_inverse_or_pinv_spd_indefinite_singular_scales_and_errors() -> SoResult<()> {
+        let eye4 = Mat::<f64>::identity(4, 4);
+
+        // 1. Strict SPD (Cholesky fast path) across ColMajor and RowMajor layouts.
+        let spd = spectral_walsh_4([0.5, 1.0, 2.0, 8.0]);
+        let spd_exact = spectral_walsh_4([2.0, 1.0, 0.5, 0.125]);
+        let spd_rm_buf = crate::mat_to_row_major(spd.as_ref());
+        let spd_rm = crate::mat_ref_row_major(&spd_rm_buf, 4, 4)?;
+        for view in [spd.as_ref(), spd_rm] {
+            let inv = symmetric_inverse_or_pinv(view)?;
+            assert!(frobenius_norm(diff(inv.as_ref(), spd_exact.as_ref()).as_ref())? < 1e-13);
+            let prod = product(spd.as_ref(), inv.as_ref());
+            assert!(frobenius_norm(diff(prod.as_ref(), eye4.as_ref()).as_ref())? < 1e-13);
+            assert_eq!(crate::max_asymmetry(inv.as_ref())?, 0.0);
+        }
+
+        // 2. Nonsingular indefinite symmetric matrix (LU fallback path).
+        let indef = spectral_walsh_4([-4.0, -0.5, 2.0, 8.0]);
+        let indef_exact = spectral_walsh_4([-0.25, -2.0, 0.5, 0.125]);
+        let indef_inv = symmetric_inverse_or_pinv(indef.as_ref())?;
+        assert!(frobenius_norm(diff(indef_inv.as_ref(), indef_exact.as_ref()).as_ref())? < 1e-13);
+        assert!(
+            frobenius_norm(
+                diff(
+                    product(indef.as_ref(), indef_inv.as_ref()).as_ref(),
+                    eye4.as_ref()
+                )
+                .as_ref()
+            )? < 1e-13
+        );
+        assert_eq!(crate::max_asymmetry(indef_inv.as_ref())?, 0.0);
+
+        // 3. Rank-deficient PSD and rank-deficient indefinite (SVD pinv path):
+        //    verify exact spectral pinv and all four Moore–Penrose axioms.
+        for (eigs, pinv_eigs) in [
+            ([0.0, 0.0, 2.0, 8.0], [0.0, 0.0, 0.5, 0.125]),
+            ([-4.0, 0.0, 2.0, 0.0], [-0.25, 0.0, 0.5, 0.0]),
+        ] {
+            let a = spectral_walsh_4(eigs);
+            let expected = spectral_walsh_4(pinv_eigs);
+            let pinv = symmetric_inverse_or_pinv(a.as_ref())?;
+            assert!(frobenius_norm(diff(pinv.as_ref(), expected.as_ref()).as_ref())? < 1e-13);
+            assert_eq!(crate::max_asymmetry(pinv.as_ref())?, 0.0);
+
+            let a_pinv = product(a.as_ref(), pinv.as_ref());
+            let pinv_a = product(pinv.as_ref(), a.as_ref());
+            let a_pinv_a = product(a_pinv.as_ref(), a.as_ref());
+            let pinv_a_pinv = product(pinv_a.as_ref(), pinv.as_ref());
+            assert!(frobenius_norm(diff(a_pinv_a.as_ref(), a.as_ref()).as_ref())? < 1e-12);
+            assert!(frobenius_norm(diff(pinv_a_pinv.as_ref(), pinv.as_ref()).as_ref())? < 1e-12);
+            assert!(
+                frobenius_norm(diff(a_pinv.as_ref(), a_pinv.as_ref().transpose()).as_ref())?
+                    < 1e-13
+            );
+            assert!(
+                frobenius_norm(diff(pinv_a.as_ref(), pinv_a.as_ref().transpose()).as_ref())?
+                    < 1e-13
+            );
+        }
+
+        // 4. Zero matrix returns exact zero matrix.
+        let z_pinv = symmetric_inverse_or_pinv(Mat::<f64>::zeros(3, 3).as_ref())?;
+        assert_eq!(frobenius_norm(z_pinv.as_ref())?, 0.0);
+
+        // 5. Extreme scales (1e-120 and 1e120) for both SPD and rank-deficient PSD.
+        for &scale in &[1e-120_f64, 1e120] {
+            let inv_scale = 1.0 / scale;
+            let spd_s = spectral_walsh_4([0.5 * scale, 1.0 * scale, 2.0 * scale, 8.0 * scale]);
+            let exp_s = spectral_walsh_4([
+                2.0 * inv_scale,
+                1.0 * inv_scale,
+                0.5 * inv_scale,
+                0.125 * inv_scale,
+            ]);
+            let got_s = symmetric_inverse_or_pinv(spd_s.as_ref())?;
+            let rel_s = frobenius_norm(diff(got_s.as_ref(), exp_s.as_ref()).as_ref())?
+                / frobenius_norm(exp_s.as_ref())?;
+            assert!(rel_s < 1e-12, "SPD scale={scale:e}, rel={rel_s:e}");
+            assert!(
+                frobenius_norm(
+                    diff(
+                        product(spd_s.as_ref(), got_s.as_ref()).as_ref(),
+                        eye4.as_ref()
+                    )
+                    .as_ref()
+                )? < 1e-12
+            );
+
+            let psd_s = spectral_walsh_4([0.0, 0.0, 2.0 * scale, 8.0 * scale]);
+            let exp_ps = spectral_walsh_4([0.0, 0.0, 0.5 * inv_scale, 0.125 * inv_scale]);
+            let got_ps = symmetric_inverse_or_pinv(psd_s.as_ref())?;
+            let rel_ps = frobenius_norm(diff(got_ps.as_ref(), exp_ps.as_ref()).as_ref())?
+                / frobenius_norm(exp_ps.as_ref())?;
+            assert!(rel_ps < 1e-12, "PSD scale={scale:e}, rel={rel_ps:e}");
+            let a_pa = product(
+                product(psd_s.as_ref(), got_ps.as_ref()).as_ref(),
+                psd_s.as_ref(),
+            );
+            let rel_id = frobenius_norm(diff(a_pa.as_ref(), psd_s.as_ref()).as_ref())?
+                / frobenius_norm(psd_s.as_ref())?;
+            assert!(rel_id < 1e-12, "PSD A A+ A scale={scale:e}, rel={rel_id:e}");
+        }
+
+        // 6. Error rejection: NaN / Inf entries and non-square shape.
+        for bad_val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut bad = spd.clone();
+            bad[(1, 3)] = bad_val;
+            assert!(matches!(
+                symmetric_inverse_or_pinv(bad.as_ref()),
+                Err(SoError::NonFiniteInput { .. })
+            ));
+        }
+        assert!(matches!(
+            symmetric_inverse_or_pinv(Mat::<f64>::zeros(2, 3).as_ref()),
+            Err(SoError::DimensionMismatch { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn sym_eig_inv_sqrt_psd_and_psd_pinv_with_rank_identities_scales_and_errors() -> SoResult<()> {
+        let eye4 = Mat::<f64>::identity(4, 4);
+
+        // 1. Strict SPD across ColMajor and RowMajor layouts:
+        //    A^{-1/2} A A^{-1/2} = I, (A^{-1/2})^2 = A^{-1}, A A^+ A = A, rank == 4.
+        let spd = spectral_walsh_4([0.25, 1.0, 4.0, 16.0]);
+        let inv_sqrt_exact = spectral_walsh_4([2.0, 1.0, 0.5, 0.25]);
+        let pinv_exact = spectral_walsh_4([4.0, 1.0, 0.25, 0.0625]);
+        let chol_inv = CholeskySolver::factor(spd.as_ref())?.inverse()?;
+        let spd_rm_buf = crate::mat_to_row_major(spd.as_ref());
+        let spd_rm = crate::mat_ref_row_major(&spd_rm_buf, 4, 4)?;
+
+        for view in [spd.as_ref(), spd_rm] {
+            let eig = SymEigSolver::factor(view)?;
+            let inv_sqrt = eig.inv_sqrt_psd(1e-12)?;
+            assert!(
+                frobenius_norm(diff(inv_sqrt.as_ref(), inv_sqrt_exact.as_ref()).as_ref())? < 1e-13
+            );
+            assert_eq!(crate::max_asymmetry(inv_sqrt.as_ref())?, 0.0);
+
+            let whitened = product(
+                product(inv_sqrt.as_ref(), spd.as_ref()).as_ref(),
+                inv_sqrt.as_ref(),
+            );
+            assert!(frobenius_norm(diff(whitened.as_ref(), eye4.as_ref()).as_ref())? < 1e-13);
+
+            let sq = product(inv_sqrt.as_ref(), inv_sqrt.as_ref());
+            assert!(frobenius_norm(diff(sq.as_ref(), chol_inv.as_ref()).as_ref())? < 1e-13);
+
+            let root = eig.sqrt_psd()?;
+            let root_inv = product(inv_sqrt.as_ref(), root.as_ref());
+            assert!(frobenius_norm(diff(root_inv.as_ref(), eye4.as_ref()).as_ref())? < 1e-13);
+
+            let (pinv, rank) = eig.psd_pinv_with_rank(1e-12)?;
+            assert_eq!(rank, 4);
+            assert!(frobenius_norm(diff(pinv.as_ref(), pinv_exact.as_ref()).as_ref())? < 1e-13);
+            assert!(frobenius_norm(diff(pinv.as_ref(), chol_inv.as_ref()).as_ref())? < 1e-13);
+            assert_eq!(crate::max_asymmetry(pinv.as_ref())?, 0.0);
+            let a_pinv_a = product(product(spd.as_ref(), pinv.as_ref()).as_ref(), spd.as_ref());
+            assert!(frobenius_norm(diff(a_pinv_a.as_ref(), spd.as_ref()).as_ref())? < 1e-12);
+        }
+
+        // 2. Rank-deficient PSD (exact zeros and sub-threshold eigenvalue 1e-13 <= 1e-10 * 16).
+        let psd_exact_zero = spectral_walsh_4([0.0, 0.0, 4.0, 16.0]);
+        let psd_tiny = spectral_walsh_4([0.0, 1e-13, 4.0, 16.0]);
+        let exp_isqrt_r2 = spectral_walsh_4([0.0, 0.0, 0.5, 0.25]);
+        let exp_pinv_r2 = spectral_walsh_4([0.0, 0.0, 0.25, 0.0625]);
+        for mat in [&psd_exact_zero, &psd_tiny] {
+            let eig = SymEigSolver::factor(mat.as_ref())?;
+            let inv_sqrt = eig.inv_sqrt_psd(1e-10)?;
+            let (pinv, rank) = eig.psd_pinv_with_rank(1e-10)?;
+            assert_eq!(rank, 2);
+            assert!(
+                frobenius_norm(diff(inv_sqrt.as_ref(), exp_isqrt_r2.as_ref()).as_ref())? < 1e-13
+            );
+            assert!(frobenius_norm(diff(pinv.as_ref(), exp_pinv_r2.as_ref()).as_ref())? < 1e-13);
+            assert_eq!(crate::max_asymmetry(inv_sqrt.as_ref())?, 0.0);
+            assert_eq!(crate::max_asymmetry(pinv.as_ref())?, 0.0);
+
+            // (A^{+1/2})^2 == A^+ and P = A^{+1/2} A A^{+1/2} is orthogonal projector of rank 2.
+            let isqrt_sq = product(inv_sqrt.as_ref(), inv_sqrt.as_ref());
+            assert!(frobenius_norm(diff(isqrt_sq.as_ref(), pinv.as_ref()).as_ref())? < 1e-13);
+            let proj = product(
+                product(inv_sqrt.as_ref(), mat.as_ref()).as_ref(),
+                inv_sqrt.as_ref(),
+            );
+            let proj2 = product(proj.as_ref(), proj.as_ref());
+            assert!(frobenius_norm(diff(proj2.as_ref(), proj.as_ref()).as_ref())? < 1e-13);
+            assert!((crate::trace(proj.as_ref())? - 2.0).abs() < 1e-13);
+
+            let pinv_a_pinv = product(product(pinv.as_ref(), mat.as_ref()).as_ref(), pinv.as_ref());
+            assert!(frobenius_norm(diff(pinv_a_pinv.as_ref(), pinv.as_ref()).as_ref())? < 1e-13);
+        }
+        let eig_zero_psd = SymEigSolver::factor(psd_exact_zero.as_ref())?;
+        let (pinv_zero_psd, _) = eig_zero_psd.psd_pinv_with_rank(1e-10)?;
+        let a_pinv_a_psd = product(
+            product(psd_exact_zero.as_ref(), pinv_zero_psd.as_ref()).as_ref(),
+            psd_exact_zero.as_ref(),
+        );
+        assert!(
+            frobenius_norm(diff(a_pinv_a_psd.as_ref(), psd_exact_zero.as_ref()).as_ref())? < 1e-12
+        );
+
+        // 3. Indefinite matrix drops negative eigenvalues cleanly.
+        let indef = spectral_walsh_4([-9.0, 0.0, 4.0, 16.0]);
+        let eig_indef = SymEigSolver::factor(indef.as_ref())?;
+        let isqrt_indef = eig_indef.inv_sqrt_psd(1e-12)?;
+        let (pinv_indef, rank_indef) = eig_indef.psd_pinv_with_rank(1e-12)?;
+        assert_eq!(rank_indef, 2);
+        assert!(
+            frobenius_norm(diff(isqrt_indef.as_ref(), exp_isqrt_r2.as_ref()).as_ref())? < 1e-13
+        );
+        assert!(frobenius_norm(diff(pinv_indef.as_ref(), exp_pinv_r2.as_ref()).as_ref())? < 1e-13);
+
+        // 4. Negative-definite, diagonal nonpositive, and zero matrices return zero matrix and rank 0.
+        //    (Note: linearspan's relative cutoff uses `max(lambda_max, 0)`, so a dense rotated
+        //    matrix whose exact 0 eigenvalue perturbs to `+O(eps)` is tested via strictly negative
+        //    rotated spectrum plus exact-diagonal nonpositive spectrum.)
+        let neg_def = spectral_walsh_4([-4.0, -2.0, -1.0, -0.5]);
+        let diag_nonpos = Mat::from_fn(4, 4, |i, j| {
+            if i == j {
+                [-4.0, -2.0, -1.0, 0.0][i]
+            } else {
+                0.0
+            }
+        });
+        for m in [neg_def, diag_nonpos, Mat::<f64>::zeros(4, 4)] {
+            let eig = SymEigSolver::factor(m.as_ref())?;
+            let isqrt = eig.inv_sqrt_psd(1e-12)?;
+            let (pinv, rank) = eig.psd_pinv_with_rank(1e-12)?;
+            assert_eq!(rank, 0);
+            assert_eq!(frobenius_norm(isqrt.as_ref())?, 0.0);
+            assert_eq!(frobenius_norm(pinv.as_ref())?, 0.0);
+        }
+
+        // 5. Extreme scales (1e-120 and 1e120) preserve exact rank and algebraic identities.
+        for &scale in &[1e-120_f64, 1e120] {
+            let inv_s = 1.0 / scale;
+            let inv_sqrt_s = inv_s.sqrt();
+
+            let spd_s = spectral_walsh_4([0.25 * scale, scale, 4.0 * scale, 16.0 * scale]);
+            let eig_s = SymEigSolver::factor(spd_s.as_ref())?;
+            let isqrt_s = eig_s.inv_sqrt_psd(1e-12)?;
+            let exp_is_s = spectral_walsh_4([
+                2.0 * inv_sqrt_s,
+                inv_sqrt_s,
+                0.5 * inv_sqrt_s,
+                0.25 * inv_sqrt_s,
+            ]);
+            let rel_is = frobenius_norm(diff(isqrt_s.as_ref(), exp_is_s.as_ref()).as_ref())?
+                / frobenius_norm(exp_is_s.as_ref())?;
+            assert!(
+                rel_is < 1e-12,
+                "inv_sqrt_psd scale={scale:e}, rel={rel_is:e}"
+            );
+            let white_s = product(
+                product(isqrt_s.as_ref(), spd_s.as_ref()).as_ref(),
+                isqrt_s.as_ref(),
+            );
+            assert!(frobenius_norm(diff(white_s.as_ref(), eye4.as_ref()).as_ref())? < 1e-12);
+
+            let (pinv_s, rank_s) = eig_s.psd_pinv_with_rank(1e-12)?;
+            assert_eq!(rank_s, 4);
+            let exp_p_s = spectral_walsh_4([4.0 * inv_s, inv_s, 0.25 * inv_s, 0.0625 * inv_s]);
+            let rel_p = frobenius_norm(diff(pinv_s.as_ref(), exp_p_s.as_ref()).as_ref())?
+                / frobenius_norm(exp_p_s.as_ref())?;
+            assert!(
+                rel_p < 1e-12,
+                "psd_pinv_with_rank scale={scale:e}, rel={rel_p:e}"
+            );
+
+            let psd_s = spectral_walsh_4([0.0, 0.0, 4.0 * scale, 16.0 * scale]);
+            let eig_ps = SymEigSolver::factor(psd_s.as_ref())?;
+            let (pinv_ps, rank_ps) = eig_ps.psd_pinv_with_rank(1e-12)?;
+            assert_eq!(rank_ps, 2);
+            let a_pa = product(
+                product(psd_s.as_ref(), pinv_ps.as_ref()).as_ref(),
+                psd_s.as_ref(),
+            );
+            let rel_id = frobenius_norm(diff(a_pa.as_ref(), psd_s.as_ref()).as_ref())?
+                / frobenius_norm(psd_s.as_ref())?;
+            assert!(rel_id < 1e-12, "PSD A A+ A scale={scale:e}, rel={rel_id:e}");
+            let pa_p = product(
+                product(pinv_ps.as_ref(), psd_s.as_ref()).as_ref(),
+                pinv_ps.as_ref(),
+            );
+            let rel_id2 = frobenius_norm(diff(pa_p.as_ref(), pinv_ps.as_ref()).as_ref())?
+                / frobenius_norm(pinv_ps.as_ref())?;
+            assert!(
+                rel_id2 < 1e-12,
+                "PSD A+ A A+ scale={scale:e}, rel={rel_id2:e}"
+            );
+        }
+
+        // 6. Error rejection: invalid rel_tol and NaN/Inf input matrices.
+        let eig_spd = SymEigSolver::factor(spd.as_ref())?;
+        assert!(matches!(
+            eig_spd.inv_sqrt_psd(-1e-6),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            eig_spd.psd_pinv_with_rank(-1e-6),
+            Err(SoError::InvalidInput(_))
+        ));
+        for bad_tol in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(matches!(
+                eig_spd.inv_sqrt_psd(bad_tol),
+                Err(SoError::NonFiniteInput { .. })
+            ));
+            assert!(matches!(
+                eig_spd.psd_pinv_with_rank(bad_tol),
+                Err(SoError::NonFiniteInput { .. })
+            ));
+        }
+        for bad_val in [f64::NAN, f64::INFINITY] {
+            let mut bad = spd.clone();
+            bad[(2, 0)] = bad_val;
+            assert!(matches!(
+                SymEigSolver::factor(bad.as_ref()),
+                Err(SoError::NonFiniteInput { .. })
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sym_eig_factor_auto_par_resolution_matches_seq_across_layouts() -> SoResult<()> {
+        let n = 64usize;
+        let sym = Mat::from_fn(n, n, |i, j| {
+            let a = (i.min(j) + 1) as f64;
+            let b = (i.max(j) + 1) as f64;
+            let diag = if i == j { 4.0 } else { 0.0 };
+            diag + (0.17 * a + 0.31 * b).sin() / (1.0 + (b - a))
+        });
+        let rm_buf = crate::mat_to_row_major(sym.as_ref());
+        let rm = crate::mat_ref_row_major(&rm_buf, n, n)?;
+
+        let seq = SymEigSolver::factor_with_par(sym.as_ref(), Par::Seq)?;
+        for view in [sym.as_ref(), rm] {
+            let auto_fit = SymEigSolver::factor(view)?;
+            for (k, (&got, &expected)) in auto_fit
+                .eigenvalues()
+                .iter()
+                .zip(seq.eigenvalues().iter())
+                .enumerate()
+            {
+                assert!(
+                    (got - expected).abs() < 1e-11,
+                    "eigenvalue {k}: {got} vs {expected}"
+                );
+            }
+            let u = auto_fit.eigenvectors();
+            let u_lam = Mat::from_fn(n, n, |i, j| u[(i, j)] * auto_fit.eigenvalues()[j]);
+            let recon = product(u_lam.as_ref(), u.transpose());
+            assert!(frobenius_norm(diff(recon.as_ref(), sym.as_ref()).as_ref())? < 1e-11);
+        }
         Ok(())
     }
 }

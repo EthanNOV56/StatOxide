@@ -1289,3 +1289,541 @@ fn subnormal_underflow_counterexamples_do_not_crash() {
     assert!((y_out[0] - 3.0).abs() <= 1e-15);
     assert_eq!(y_out[1], 0.0);
 }
+
+#[test]
+fn ucm_analytic_objective_and_gradient_match_kalman_filter_and_4pt_fd() {
+    use so_core::SoError;
+    use so_optim::{DiffObjective, ScalarObjective};
+
+    use crate::statespace::{TimeMatrix, UcMleObjective};
+
+    // Non-homologous independent matrix Kalman oracle (disabling bitwise Riccati freeze via
+    // time-varying H frames so 4-point central FD is C^\infty-smooth).
+    let oracle_scaled_nll = |y_mat: &Mat<f64>,
+                             n_valid: usize,
+                             cfg: &UcConfig,
+                             theta: &[f64],
+                             kappa: f64,
+                             disable_freeze: bool|
+     -> f64 {
+        let mut spec = UnobservedComponentsModel::build_spec(cfg, theta, kappa);
+        if disable_freeze {
+            let h_mat = spec.h.at(0).to_owned_mat();
+            spec.h = TimeMatrix::varying(vec![h_mat; y_mat.nrows()]);
+        }
+        let kf = kalman_filter(y_mat.as_ref(), &spec).unwrap();
+        -kf.log_likelihood / (n_valid as f64)
+    };
+
+    let fd4_grad = |y_mat: &Mat<f64>,
+                    n_valid: usize,
+                    cfg: &UcConfig,
+                    theta: &[f64],
+                    kappa: f64,
+                    step: f64|
+     -> Vec<f64> {
+        let mut work = theta.to_vec();
+        let mut g = vec![0.0_f64; theta.len()];
+        for (j, (&xj, g_slot)) in theta.iter().zip(g.iter_mut()).enumerate() {
+            work[j] = xj + 2.0 * step;
+            let fp2 = oracle_scaled_nll(y_mat, n_valid, cfg, &work, kappa, true);
+            work[j] = xj + step;
+            let fp1 = oracle_scaled_nll(y_mat, n_valid, cfg, &work, kappa, true);
+            work[j] = xj - step;
+            let fm1 = oracle_scaled_nll(y_mat, n_valid, cfg, &work, kappa, true);
+            work[j] = xj - 2.0 * step;
+            let fm2 = oracle_scaled_nll(y_mat, n_valid, cfg, &work, kappa, true);
+            work[j] = xj;
+            *g_slot = (-fp2 + 8.0 * fp1 - 8.0 * fm1 + fm2) / (12.0 * step);
+        }
+        g
+    };
+
+    let mut rng = SoRng::seed(4242);
+    let n = 48usize;
+    let mut y_complete = Vec::with_capacity(n);
+    let mut lvl = 1.5_f64;
+    let mut slp = 0.08_f64;
+    for t in 0..n {
+        let tf = t as f64;
+        let seas = 1.2 * (0.5 * PI * tf).sin();
+        let cyc = 0.7 * (0.45 * tf).cos();
+        y_complete.push(lvl + seas + cyc + 0.6 * rng.standard_normal());
+        lvl += slp + 0.25 * rng.standard_normal();
+        slp += 0.04 * rng.standard_normal();
+    }
+    let mut y_gaps = y_complete.clone();
+    for &idx in &[0usize, 7, 8, 21, 35, n - 1] {
+        y_gaps[idx] = f64::NAN;
+    }
+
+    let cases: &[(UcLevel, Option<usize>, bool, &[f64])] = &[
+        (UcLevel::LocalLevel, None, false, &[-0.4, -1.1]),
+        (UcLevel::LocalLinearTrend, None, false, &[-0.3, -1.2, -2.5]),
+        (UcLevel::RandomWalkWithDrift, None, false, &[-0.5, -1.4]),
+        (UcLevel::LocalLevel, Some(4), false, &[-0.2, -1.0, -2.0]),
+        (
+            UcLevel::LocalLinearTrend,
+            Some(2),
+            false,
+            &[-0.4, -1.1, -2.3, -1.8],
+        ),
+        (
+            UcLevel::LocalLinearTrend,
+            None,
+            true,
+            &[-0.3, -1.2, -2.4, -0.8, 0.9, -0.7],
+        ),
+        (
+            UcLevel::LocalLinearTrend,
+            Some(4),
+            true,
+            &[-0.3, -1.0, -2.2, -1.6, -0.7, 0.8, -0.9],
+        ),
+        (
+            UcLevel::RandomWalkWithDrift,
+            Some(4),
+            true,
+            &[-0.4, -1.3, -1.9, -0.6, 0.5, 0.3],
+        ),
+    ];
+
+    // Verify exact value (<= 1e-13 rel at kappa=1e4; <= 1e-12 rel at kappa=1e6 where the
+    // dense matrix oracle's `I - K Z` incurs O(kappa * eps) diffuse roundoff) and 4-point central FD gradient.
+    for (kappa, fd_step, val_tol, grad_tol) in [
+        (1e4_f64, 1e-3_f64, 1e-13_f64, 1e-9_f64),
+        (1e6_f64, 5e-3_f64, 1e-12_f64, 1e-8_f64),
+    ] {
+        for series in [&y_complete, &y_gaps] {
+            let n_valid = series.iter().filter(|v| !v.is_nan()).count();
+            let y_mat = Mat::from_fn(series.len(), 1, |i, _| series[i]);
+            for &(level, seasonal, cycle, theta) in cases {
+                let cfg = UcConfig {
+                    level,
+                    seasonal,
+                    cycle,
+                    max_iter: 100,
+                };
+                let obj = UcMleObjective::new(series, n_valid, &cfg, kappa);
+                let val_only = obj.value(theta).unwrap();
+                let mut grad = vec![0.0_f64; theta.len()];
+                let val_grad = obj.value_and_grad(theta, &mut grad).unwrap();
+                assert!(
+                    (val_only - val_grad).abs() <= 1e-14 * val_grad.abs().max(1.0),
+                    "value vs value_and_grad mismatch for ({level:?}, {seasonal:?}, {cycle})"
+                );
+
+                let ref_const = oracle_scaled_nll(&y_mat, n_valid, &cfg, theta, kappa, false);
+                let ref_smooth = oracle_scaled_nll(&y_mat, n_valid, &cfg, theta, kappa, true);
+                assert!(
+                    (val_grad - ref_const).abs() <= val_tol * ref_const.abs().max(1.0),
+                    "NLL vs constant kalman_filter mismatch (kappa={kappa:e}): got={val_grad:.16e}, ref={ref_const:.16e}"
+                );
+                assert!(
+                    (val_grad - ref_smooth).abs() <= val_tol * ref_smooth.abs().max(1.0),
+                    "NLL vs unpruned kalman_filter mismatch (kappa={kappa:e}): got={val_grad:.16e}, ref={ref_smooth:.16e}"
+                );
+
+                let fd = fd4_grad(&y_mat, n_valid, &cfg, theta, kappa, fd_step);
+                for (j, (&g_an, &g_fd)) in grad.iter().zip(fd.iter()).enumerate() {
+                    let err = (g_an - g_fd).abs();
+                    let tol = grad_tol * g_fd.abs().max(1.0);
+                    assert!(
+                        err <= tol,
+                        "grad[{j}] mismatch for ({level:?}, {seasonal:?}, {cycle}, kappa={kappa:e}): \
+                         analytic={g_an:.12e}, fd4={g_fd:.12e}, err={err:.3e} > tol={tol:.3e}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Extreme kappa / h regime (10^10 and 10^18 where naive `1 - k_0` cancels to 0.0):
+    // verify exact A_{0,0} = h * inv_f guard preserves finite, smooth gradients.
+    let y_mat = Mat::from_fn(y_complete.len(), 1, |i, _| y_complete[i]);
+    let cfg_llt = UcConfig {
+        level: UcLevel::LocalLinearTrend,
+        seasonal: None,
+        cycle: false,
+        max_iter: 100,
+    };
+    let obj_llt = UcMleObjective::new(&y_complete, n, &cfg_llt, 1e6);
+    let theta_hi_ratio = [1e-4_f64.ln(), -1.0, -2.5]; // h = 1e-4, kappa/h = 1e10
+    let mut grad_hi = [0.0_f64; 3];
+    let val_hi = obj_llt
+        .value_and_grad(&theta_hi_ratio, &mut grad_hi)
+        .unwrap();
+    let ref_hi = oracle_scaled_nll(&y_mat, n, &cfg_llt, &theta_hi_ratio, 1e6, true);
+    let fd_hi = fd4_grad(&y_mat, n, &cfg_llt, &theta_hi_ratio, 1e6, 5e-3);
+    assert!((val_hi - ref_hi).abs() <= 1e-12 * ref_hi.abs().max(1.0));
+    for (j, (&g_an, &g_fd)) in grad_hi.iter().zip(fd_hi.iter()).enumerate() {
+        assert!(
+            (g_an - g_fd).abs() <= 1e-8 * g_fd.abs().max(1.0),
+            "kappa/h=1e10 grad[{j}]: got={g_an}, fd={g_fd}"
+        );
+    }
+
+    // Beyond 1/eps_mach (kappa/h = 1e18): finite value/grad matching independent Kalman value.
+    let theta_ultra = [1e-12_f64.ln(), -1.0, -2.5]; // h = 1e-12, kappa/h = 1e18
+    let mut grad_ultra = [0.0_f64; 3];
+    let val_ultra = obj_llt
+        .value_and_grad(&theta_ultra, &mut grad_ultra)
+        .unwrap();
+    let ref_ultra = oracle_scaled_nll(&y_mat, n, &cfg_llt, &theta_ultra, 1e6, true);
+    assert!(val_ultra.is_finite() && grad_ultra.iter().all(|v| v.is_finite()));
+    assert!((val_ultra - ref_ultra).abs() <= 1e-11 * ref_ultra.abs().max(1.0));
+
+    // Domain and dimension error contracts: non-finite / overflow returns NumericalInstability
+    // so Strong Wolfe / Armijo contracts steps cleanly.
+    assert!(matches!(
+        obj_llt.value(&[f64::NAN, 0.0, 0.0]),
+        Err(SoError::NumericalInstability(_))
+    ));
+    assert!(matches!(
+        obj_llt.value(&[1000.0, 0.0, 0.0]),
+        Err(SoError::NumericalInstability(_))
+    ));
+    assert!(matches!(
+        obj_llt.value(&[0.0, 0.0]),
+        Err(SoError::DimensionMismatch { .. })
+    ));
+    let mut bad_grad = [0.0_f64; 2];
+    assert!(matches!(
+        obj_llt.value_and_grad(&[0.0, 0.0, 0.0], &mut bad_grad),
+        Err(SoError::DimensionMismatch { .. })
+    ));
+}
+
+#[test]
+fn ucm_multiseed_llt_reliability_and_bench_dgp() {
+    let simulate_llt = |seed: u64, t_len: usize| -> Vec<f64> {
+        let mut rng = SoRng::seed(seed);
+        let mut slope = 0.05_f64;
+        let mut level = 0.0_f64;
+        let mut y = Vec::with_capacity(t_len);
+        for _ in 0..t_len {
+            slope += 0.05 * rng.standard_normal();
+            level += slope + 0.4 * rng.standard_normal();
+            y.push(level + rng.standard_normal());
+        }
+        y
+    };
+
+    let cfg = UcConfig {
+        level: UcLevel::LocalLinearTrend,
+        seasonal: None,
+        cycle: false,
+        max_iter: 80,
+    };
+
+    // Multi-seed sweep across diverse seeds (previously susceptible to Riccati-freeze stalls).
+    for seed in 0..12_u64 {
+        let y = simulate_llt(seed, 300);
+        let fit = UnobservedComponentsModel::fit(&y, &cfg).unwrap();
+        assert!(fit.log_likelihood.is_finite(), "seed={seed}");
+        assert!(fit.sigma2_irregular > 0.0 && fit.sigma2_level > 0.0);
+        assert!(fit.sigma2_trend.unwrap() > 0.0);
+        let y_mat = Mat::from_fn(y.len(), 1, |i, _| y[i]);
+        let kf = kalman_filter(y_mat.as_ref(), &fit.spec).unwrap();
+        assert!(
+            (fit.log_likelihood - kf.log_likelihood).abs()
+                <= 1e-9 * kf.log_likelihood.abs().max(1.0),
+            "seed={seed}: LL mismatch fit={} vs kf={}",
+            fit.log_likelihood,
+            kf.log_likelihood
+        );
+        let fc = fit.forecast(5).unwrap();
+        assert!(
+            so_linalg::mat_to_row_major(fc.mean.as_ref())
+                .iter()
+                .all(|v| v.is_finite())
+        );
+    }
+
+    // Benchmark-scale T = 2000 LocalLinearTrend workload (seed = 13, max_iter = 50).
+    let y_2k = simulate_llt(13, 2_000);
+    let fit_2k = UnobservedComponentsModel::fit(
+        &y_2k,
+        &UcConfig {
+            level: UcLevel::LocalLinearTrend,
+            seasonal: None,
+            cycle: false,
+            max_iter: 50,
+        },
+    )
+    .unwrap();
+    assert!(fit_2k.log_likelihood.is_finite());
+    assert!(
+        (0.5..1.8).contains(&fit_2k.sigma2_irregular),
+        "sigma2_irr={}",
+        fit_2k.sigma2_irregular
+    );
+    assert!(
+        (0.05..0.5).contains(&fit_2k.sigma2_level),
+        "sigma2_lvl={}",
+        fit_2k.sigma2_level
+    );
+    let s2_trd = fit_2k.sigma2_trend.unwrap();
+    assert!((2e-4..2e-2).contains(&s2_trd), "sigma2_trd={s2_trd}");
+    let fc_2k = fit_2k.forecast(5).unwrap();
+    assert_eq!(fc_2k.mean.nrows(), 5);
+}
+
+#[test]
+fn ucm_missing_nan_seasonal_and_cycle_end_to_end() {
+    let mut rng = SoRng::seed(777);
+    let n = 120usize;
+    let seas_pat = [2.5_f64, -1.0, -2.0, 0.5];
+    let mut y_seas = Vec::with_capacity(n);
+    let mut lvl = 10.0_f64;
+    for t in 0..n {
+        lvl += 0.2 * rng.standard_normal();
+        y_seas.push(lvl + seas_pat[t % 4] + 0.3 * rng.standard_normal());
+    }
+
+    // 1. Missing NaN observations (isolated + consecutive gap).
+    let mut y_miss = y_seas.clone();
+    let missing_idx = [10usize, 11, 45, 70, 71, 72];
+    for &idx in &missing_idx {
+        y_miss[idx] = f64::NAN;
+    }
+    let fit_miss = UnobservedComponentsModel::fit(
+        &y_miss,
+        &UcConfig {
+            level: UcLevel::LocalLinearTrend,
+            seasonal: None,
+            cycle: false,
+            max_iter: 120,
+        },
+    )
+    .unwrap();
+    assert_eq!(fit_miss.filter.n_obs_valid, n - missing_idx.len());
+    assert!(fit_miss.level.iter().all(|v| v.is_finite()));
+    assert!(
+        fit_miss
+            .trend
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|v| v.is_finite())
+    );
+    for &idx in &missing_idx {
+        assert!(fit_miss.irregular[idx].is_nan());
+    }
+    let y_miss_mat = Mat::from_fn(n, 1, |i, _| y_miss[i]);
+    let kf_miss = kalman_filter(y_miss_mat.as_ref(), &fit_miss.spec).unwrap();
+    assert!(
+        (fit_miss.log_likelihood - kf_miss.log_likelihood).abs()
+            <= 1e-9 * kf_miss.log_likelihood.abs().max(1.0)
+    );
+
+    // 2. Seasonal = 4 LocalLevel fit.
+    let fit_seas = UnobservedComponentsModel::fit(
+        &y_seas,
+        &UcConfig {
+            level: UcLevel::LocalLevel,
+            seasonal: Some(4),
+            cycle: false,
+            max_iter: 120,
+        },
+    )
+    .unwrap();
+    assert!(fit_seas.log_likelihood.is_finite());
+    assert_eq!(fit_seas.seasonal.as_ref().unwrap().len(), n);
+    assert!(fit_seas.sigma2_seasonal.unwrap() > 0.0);
+    let y_seas_mat = Mat::from_fn(n, 1, |i, _| y_seas[i]);
+    let kf_seas = kalman_filter(y_seas_mat.as_ref(), &fit_seas.spec).unwrap();
+    assert!(
+        (fit_seas.log_likelihood - kf_seas.log_likelihood).abs()
+            <= 1e-9 * kf_seas.log_likelihood.abs().max(1.0)
+    );
+
+    // 3. Combined seasonal = 4 + Harvey cycle + LocalLinearTrend (|Z| = 3).
+    let mut y_full = Vec::with_capacity(n);
+    let mut psi = 0.0_f64;
+    let mut psi_s = 0.0_f64;
+    let rho = 0.88_f64;
+    let lam = 0.45_f64;
+    for (t, &ys) in y_seas.iter().enumerate() {
+        let p_next = rho * (lam.cos() * psi + lam.sin() * psi_s) + 0.5 * rng.standard_normal();
+        let ps_next = rho * (-lam.sin() * psi + lam.cos() * psi_s) + 0.5 * rng.standard_normal();
+        psi = p_next;
+        psi_s = ps_next;
+        y_full.push(ys + 0.08 * (t as f64) + psi);
+    }
+    let fit_full = UnobservedComponentsModel::fit(
+        &y_full,
+        &UcConfig {
+            level: UcLevel::LocalLinearTrend,
+            seasonal: Some(4),
+            cycle: true,
+            max_iter: 120,
+        },
+    )
+    .unwrap();
+    assert!(fit_full.log_likelihood.is_finite());
+    assert!(fit_full.trend.is_some() && fit_full.seasonal.is_some() && fit_full.cycle.is_some());
+    let (rho_hat, lam_hat) = fit_full.cycle_params.unwrap();
+    assert!((0.05..=0.98).contains(&rho_hat), "rho_hat={rho_hat}");
+    assert!((0.05..=(PI - 0.05)).contains(&lam_hat), "lam_hat={lam_hat}");
+    let y_full_mat = Mat::from_fn(n, 1, |i, _| y_full[i]);
+    let kf_full = kalman_filter(y_full_mat.as_ref(), &fit_full.spec).unwrap();
+    assert!(
+        (fit_full.log_likelihood - kf_full.log_likelihood).abs()
+            <= 1e-9 * kf_full.log_likelihood.abs().max(1.0)
+    );
+}
+
+#[test]
+fn ucm_scale_shift_invariance_and_boundary_guards() {
+    use so_core::SoError;
+
+    let mut rng = SoRng::seed(9876);
+    let n = 100usize;
+    let mut lvl = 2.0_f64;
+    let mut slp = 0.1_f64;
+    let mut y = Vec::with_capacity(n);
+    for _ in 0..n {
+        y.push(lvl + 0.8 * rng.standard_normal());
+        lvl += slp + 0.3 * rng.standard_normal();
+        slp += 0.05 * rng.standard_normal();
+    }
+
+    let cfg = UcConfig {
+        level: UcLevel::LocalLinearTrend,
+        seasonal: None,
+        cycle: false,
+        max_iter: 150,
+    };
+    let fit_base = UnobservedComponentsModel::fit(&y, &cfg).unwrap();
+    let fc_base = fit_base.forecast(4).unwrap();
+
+    // 1. Invariance under y -> 10^7 + 2^30 * y
+    let scale = 2.0_f64.powi(30);
+    let shift = 1e7_f64;
+    let y_affine: Vec<f64> = y.iter().map(|&v| shift + scale * v).collect();
+    let fit_affine = UnobservedComponentsModel::fit(&y_affine, &cfg).unwrap();
+    let fc_affine = fit_affine.forecast(4).unwrap();
+    let ll_adj = fit_affine.log_likelihood + (n as f64) * scale.ln();
+    assert!(
+        (ll_adj - fit_base.log_likelihood).abs() < 1e-4,
+        "affine LL mismatch: adj={ll_adj}, base={}",
+        fit_base.log_likelihood
+    );
+    let scale2 = scale * scale;
+    assert!(
+        ((fit_affine.sigma2_irregular / scale2) - fit_base.sigma2_irregular).abs()
+            <= 1e-3 * fit_base.sigma2_irregular.max(1e-6)
+    );
+    assert!(
+        ((fit_affine.sigma2_level / scale2) - fit_base.sigma2_level).abs()
+            <= 1e-3 * fit_base.sigma2_level.max(1e-6)
+    );
+    assert!(
+        ((fit_affine.sigma2_trend.unwrap() / scale2) - fit_base.sigma2_trend.unwrap()).abs()
+            <= 1e-3 * fit_base.sigma2_trend.unwrap().max(1e-6)
+    );
+    for h in 0..4 {
+        let m_unscaled = (fc_affine.mean[(h, 0)] - shift) / scale;
+        assert!(
+            (m_unscaled - fc_base.mean[(h, 0)]).abs() < 1e-3,
+            "affine forecast[{h}] mismatch: {m_unscaled} vs {}",
+            fc_base.mean[(h, 0)]
+        );
+    }
+
+    // 2. Extreme power-of-two scale equivariance at ~1e-138 and ~1e138.
+    for exp2 in [-460_i32, 460_i32] {
+        let s = 2.0_f64.powi(exp2);
+        let s2 = s * s;
+        let y_s: Vec<f64> = y.iter().map(|&v| v * s).collect();
+        let fit_s = UnobservedComponentsModel::fit(&y_s, &cfg).unwrap();
+        let fc_s = fit_s.forecast(4).unwrap();
+        let ll_s_adj = fit_s.log_likelihood + (n as f64) * s.ln();
+        assert!(
+            (ll_s_adj - fit_base.log_likelihood).abs()
+                <= 1e-10 * fit_base.log_likelihood.abs().max(1.0),
+            "scale 2^{exp2} LL mismatch: {ll_s_adj} vs {}",
+            fit_base.log_likelihood
+        );
+        assert!(
+            ((fit_s.sigma2_irregular / s2) - fit_base.sigma2_irregular).abs()
+                <= 1e-10 * fit_base.sigma2_irregular
+        );
+        assert!(
+            ((fit_s.sigma2_level / s2) - fit_base.sigma2_level).abs()
+                <= 1e-10 * fit_base.sigma2_level
+        );
+        for h in 0..4 {
+            assert!(
+                ((fc_s.mean[(h, 0)] / s) - fc_base.mean[(h, 0)]).abs()
+                    <= 1e-10 * fc_base.mean[(h, 0)].abs().max(1.0)
+            );
+        }
+    }
+
+    // 3. Pure +1e7 level shift & constant series stay finite without NaN/overflow.
+    let y_shifted: Vec<f64> = y.iter().map(|&v| 1e7 + v).collect();
+    let fit_shift = UnobservedComponentsModel::fit(&y_shifted, &cfg).unwrap();
+    assert!(fit_shift.log_likelihood.is_finite());
+    assert!(fit_shift.sigma2_irregular > 0.0 && fit_shift.sigma2_level > 0.0);
+    let y_shifted_mat = Mat::from_fn(n, 1, |i, _| y_shifted[i]);
+    let kf_shift = kalman_filter(y_shifted_mat.as_ref(), &fit_shift.spec).unwrap();
+    assert!(
+        (fit_shift.log_likelihood - kf_shift.log_likelihood).abs()
+            <= 1e-9 * kf_shift.log_likelihood.abs().max(1.0)
+    );
+    let fc_shift = fit_shift.forecast(3).unwrap();
+    assert!(
+        so_linalg::mat_to_row_major(fc_shift.mean.as_ref())
+            .iter()
+            .all(|v| v.is_finite())
+    );
+
+    let y_const = [5.0_f64; 24];
+    let fit_const = UnobservedComponentsModel::fit(
+        &y_const,
+        &UcConfig {
+            level: UcLevel::LocalLevel,
+            seasonal: None,
+            cycle: false,
+            max_iter: 80,
+        },
+    )
+    .unwrap();
+    assert!(fit_const.log_likelihood.is_finite());
+    assert!((fit_const.forecast(2).unwrap().mean[(0, 0)] - 5.0).abs() < 1e-3);
+
+    // 4. Typed input validation errors.
+    let mut y_inf = y.clone();
+    y_inf[10] = f64::INFINITY;
+    assert!(matches!(
+        UnobservedComponentsModel::fit(&y_inf, &cfg),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+    y_inf[10] = f64::NEG_INFINITY;
+    assert!(matches!(
+        UnobservedComponentsModel::fit(&y_inf, &cfg),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+    assert!(matches!(
+        UnobservedComponentsModel::fit(&[1.0, 2.0, 3.0, 4.0, 5.0], &cfg),
+        Err(SoError::InsufficientObservations { .. })
+    ));
+    assert!(matches!(
+        UnobservedComponentsModel::fit(&[1.0, f64::NAN, 2.0, 3.0, f64::NAN, 4.0, 5.0], &cfg),
+        Err(SoError::InsufficientObservations { .. })
+    ));
+    assert!(matches!(
+        UnobservedComponentsModel::fit(
+            &y,
+            &UcConfig {
+                level: UcLevel::LocalLevel,
+                seasonal: Some(1),
+                cycle: false,
+                max_iter: 50,
+            }
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+}

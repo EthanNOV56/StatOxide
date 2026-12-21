@@ -11,6 +11,7 @@
 //!   and exact Forward-over-Reverse Hessian evaluation (`so-autodiff`), yielding posterior
 //!   covariance, exact Laplace log marginal likelihood $\ln \hat{Z}$, and constrained draws.
 
+use std::cell::RefCell;
 use std::f64::consts::PI;
 
 use rayon::prelude::*;
@@ -44,10 +45,7 @@ fn build_approx_inference_data<D: LogDensity + ?Sized>(
     sampler_name: &str,
 ) -> SoResult<InferenceData> {
     let n_draws = unconstrained.len();
-    let mut constrained = Vec::with_capacity(n_draws);
-    for z in &unconstrained {
-        constrained.push(target.constrain(z)?);
-    }
+    let constrained = target.constrain_batch(&unconstrained)?;
     let energies: Vec<f64> = lps.iter().map(|&lp| -lp).collect();
     let unc_chains = vec![unconstrained];
     let log_likelihood = if compute_log_lik {
@@ -1167,38 +1165,62 @@ pub struct LaplaceResult {
     /// Number of L-BFGS iterations performed.
     pub iterations: usize,
     /// Constrained posterior draws sampled from $\mathcal{N}(\hat{z}, (-H)^{-1})$.
+    ///
+    /// Its [`SampleStats::lp`] entries record the exact Laplace quadratic log-posterior
+    /// $\ln p(\hat{z}) - \frac{1}{2}(z - \hat{z})^\top (-H(\hat{z})) (z - \hat{z})$.
     pub draws: InferenceData,
 }
 
-struct ScaledNegLogDensityObj<'a, D: LogDensity + ?Sized> {
-    target: &'a D,
+struct ScaledNegLogDensityObj<'e, 'a> {
+    eval: RefCell<Box<dyn LogDensityEval + 'e>>,
     origin: &'a [f64],
     scales: &'a [f64],
+    z_buf: RefCell<Vec<f64>>,
 }
 
-impl<D: LogDensity + ?Sized> ScalarObjective for ScaledNegLogDensityObj<'_, D> {
-    fn value(&self, u: &[f64]) -> SoResult<f64> {
-        let z: Vec<f64> = self
-            .origin
-            .iter()
-            .zip(self.scales.iter())
+impl ScaledNegLogDensityObj<'_, '_> {
+    fn fill_z(&self, u: &[f64], z: &mut [f64]) -> SoResult<()> {
+        if u.len() != self.origin.len() || z.len() != self.origin.len() {
+            return Err(SoError::DimensionMismatch {
+                context: "ScaledNegLogDensityObj input".to_owned(),
+                expected: self.origin.len(),
+                actual: u.len(),
+            });
+        }
+        for ((zi, (&z0, &s)), &ui) in z
+            .iter_mut()
+            .zip(self.origin.iter().zip(self.scales.iter()))
             .zip(u.iter())
-            .map(|((&z0, &s), &ui)| z0 + s * ui)
-            .collect();
-        Ok(-self.target.logp(&z)?)
+        {
+            *zi = z0 + s * ui;
+        }
+        Ok(())
     }
 }
 
-impl<D: LogDensity + ?Sized> DiffObjective for ScaledNegLogDensityObj<'_, D> {
+impl ScalarObjective for ScaledNegLogDensityObj<'_, '_> {
+    fn value(&self, u: &[f64]) -> SoResult<f64> {
+        let mut z = self.z_buf.try_borrow_mut().map_err(|_| {
+            SoError::NumericalInstability("ScaledNegLogDensityObj z_buf borrow conflict".to_owned())
+        })?;
+        self.fill_z(u, z.as_mut_slice())?;
+        let mut eval = self.eval.try_borrow_mut().map_err(|_| {
+            SoError::NumericalInstability("ScaledNegLogDensityObj eval borrow conflict".to_owned())
+        })?;
+        Ok(-eval.eval_logp(z.as_slice())?)
+    }
+}
+
+impl DiffObjective for ScaledNegLogDensityObj<'_, '_> {
     fn value_and_grad(&self, u: &[f64], grad: &mut [f64]) -> SoResult<f64> {
-        let z: Vec<f64> = self
-            .origin
-            .iter()
-            .zip(self.scales.iter())
-            .zip(u.iter())
-            .map(|((&z0, &s), &ui)| z0 + s * ui)
-            .collect();
-        let lp = self.target.logp_and_grad(&z, grad)?;
+        let mut z = self.z_buf.try_borrow_mut().map_err(|_| {
+            SoError::NumericalInstability("ScaledNegLogDensityObj z_buf borrow conflict".to_owned())
+        })?;
+        self.fill_z(u, z.as_mut_slice())?;
+        let mut eval = self.eval.try_borrow_mut().map_err(|_| {
+            SoError::NumericalInstability("ScaledNegLogDensityObj eval borrow conflict".to_owned())
+        })?;
+        let lp = eval.eval_logp_and_grad(z.as_slice(), grad)?;
         for (g, &s) in grad.iter_mut().zip(self.scales.iter()) {
             *g = -(*g) * s;
         }
@@ -1265,7 +1287,8 @@ fn damped_newton_polish<D: LogDensity + ?Sized>(
     let d = z_init.len();
     let mut z = z_init.to_vec();
     let mut g = vec![0.0_f64; d];
-    let mut lp = target.logp_and_grad(&z, &mut g).ok()?;
+    let mut eval = target.make_evaluator();
+    let mut lp = eval.eval_logp_and_grad(&z, &mut g).ok()?;
     if !lp.is_finite() || !g.iter().all(|v| v.is_finite()) {
         return None;
     }
@@ -1363,7 +1386,7 @@ fn damped_newton_polish<D: LogDensity + ?Sized>(
             for i in 0..d {
                 z_try[i] = z[i] + alpha * step[i];
             }
-            if let Ok(lp_try) = target.logp_and_grad(&z_try, &mut g_try)
+            if let Ok(lp_try) = eval.eval_logp_and_grad(&z_try, &mut g_try)
                 && lp_try.is_finite()
                 && g_try.iter().all(|v| v.is_finite())
                 && lp_try >= lp + 1e-4 * alpha * g_dot_d
@@ -1402,9 +1425,10 @@ fn run_laplace_map_attempt<D: LogDensity + ?Sized>(
     let d = z_start.len();
     let scales = estimate_laplace_scales(target, z_start);
     let obj = ScaledNegLogDensityObj {
-        target,
+        eval: RefCell::new(target.make_evaluator()),
         origin: z_start,
         scales: &scales,
+        z_buf: RefCell::new(vec![0.0_f64; d]),
     };
     let lbfgs_cfg = LbfgsConfig {
         optim: OptimConfig {
@@ -1584,8 +1608,8 @@ pub fn fit_laplace<D: LogDensity + ?Sized>(
     let std_unconstrained: Vec<f64> = (0..d).map(|i| cov[(i, i)].max(0.0).sqrt()).collect();
 
     // Draw posterior samples via non-materializing equilibrated triangular back-substitution:
-    // L^T delta = eps ~ N(0, I_d), z = z_hat + delta => Cov(z) = (L L^T)^{-1} = P^{-1}.
-    let mut eval = target.make_evaluator();
+    // L^T delta = eps ~ N(0, I_d), z = z_hat + delta => Cov(z) = (L L^T)^{-1} = P^{-1},
+    // and (z - z_hat)^T P (z - z_hat) = ||L^T delta||_2^2 = ||eps||_2^2 identically.
     let mut rng = SoRng::seed(config.seed);
     let mut eps = vec![0.0_f64; d];
     let mut unc_draws = Vec::with_capacity(config.n_draws);
@@ -1594,13 +1618,14 @@ pub fn fit_laplace<D: LogDensity + ?Sized>(
         for e in &mut eps {
             *e = rng.standard_normal();
         }
+        let q_s = so_linalg::dot(&eps, &eps)?;
         eq_chol.solve_upper_t_in_place(&mut eps)?;
         let z: Vec<f64> = z_hat
             .iter()
             .zip(eps.iter())
             .map(|(&m, &delta)| m + delta)
             .collect();
-        let lp = eval.eval_logp(&z).unwrap_or(f64::NEG_INFINITY);
+        let lp = logp_at_mode - 0.5 * q_s;
         unc_draws.push(z);
         lps.push(lp);
     }

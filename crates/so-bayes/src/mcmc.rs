@@ -32,6 +32,11 @@ use crate::model::{LogDensity, LogDensityEval};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SampleStats {
     /// Target unconstrained log-posterior $\ln p(z)$ at each accepted draw (`[chain][draw]`).
+    ///
+    /// Note: [`crate::vi::fit_laplace`] records the exact Laplace quadratic log-posterior
+    /// $\ln p(\hat{z}) - \frac{1}{2}(z - \hat{z})^\top (-H(\hat{z})) (z - \hat{z})$
+    /// (algebraically identical to $\ln p(z)$ on Gaussian targets) rather than re-evaluating
+    /// the full target log-density on every Gaussian draw.
     pub lp: Vec<Vec<f64>>,
     /// Total Hamiltonian energy $H(q, p) = -\ln p(q) + K(p)$ (`[chain][draw]`).
     pub energy: Vec<Vec<f64>>,

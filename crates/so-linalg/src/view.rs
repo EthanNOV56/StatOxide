@@ -66,10 +66,23 @@ pub fn mat_from_row_major(data: &[f64], nrows: usize, ncols: usize) -> SoResult<
 pub fn mat_to_row_major(m: MatRef<'_, f64>) -> Vec<f64> {
     let nrows = m.nrows();
     let ncols = m.ncols();
-    let mut out = Vec::with_capacity(nrows.saturating_mul(ncols));
+    if nrows == 0 || ncols == 0 {
+        return Vec::new();
+    }
+    if let Some(slice) = m.try_as_row_major_slice() {
+        return slice.to_vec();
+    }
+    let len = nrows.saturating_mul(ncols);
+    let mut out = vec![0.0_f64; len];
+    if let Ok(dst) = MatMut::from_row_major_slice_mut(&mut out, nrows, ncols)
+        && blas::transpose_tile_col_to_row(m, dst).is_ok()
+    {
+        return out;
+    }
     for i in 0..nrows {
+        let row_base = i * ncols;
         for j in 0..ncols {
-            out.push(m[(i, j)]);
+            out[row_base + j] = m[(i, j)];
         }
     }
     out
@@ -1036,6 +1049,60 @@ mod tests {
         assert_eq!(sterbenz_anchor(-200.1, -100.0), 0.0);
         assert_eq!(sterbenz_anchor(-1.0, 1.0), 0.0);
         assert_eq!(sterbenz_anchor(0.0, 1.0), 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn mat_to_row_major_handles_empty_tiled_strided_row_major_and_nonfinite() -> SoResult<()> {
+        // 1. Empty shapes return empty Vec without error.
+        for (r, c) in [(0, 0), (0, 5), (5, 0)] {
+            let empty = mat_ref_col_major(&[], r, c)?;
+            assert!(mat_to_row_major(empty).is_empty());
+        }
+
+        // 2. Column-major owned matrices crossing 4x4 tile and 128-column strip boundaries.
+        for &(nrows, ncols) in &[(1, 1), (1, 7), (7, 1), (5, 7), (13, 19), (133, 131)] {
+            let m = Mat::from_fn(nrows, ncols, |i, j| (i * 1000 + j) as f64 * 0.25 - 3.5);
+            let rm = mat_to_row_major(m.as_ref());
+            assert_eq!(rm.len(), nrows * ncols);
+            for i in 0..nrows {
+                for j in 0..ncols {
+                    assert_eq!(rm[i * ncols + j], m[(i, j)]);
+                }
+            }
+        }
+
+        // 3. Strided column-major subview, contiguous row-major fast path, and transposed view.
+        let big = Mat::from_fn(25, 30, |i, j| (i as f64) * 100.0 + (j as f64));
+        let sub = big
+            .as_ref()
+            .subrows(3, 17)
+            .map_err(map_error)?
+            .subcols(5, 19)
+            .map_err(map_error)?;
+        let sub_rm = mat_to_row_major(sub);
+        assert_eq!(sub_rm.len(), 17 * 19);
+        for i in 0..17 {
+            for j in 0..19 {
+                assert_eq!(sub_rm[i * 19 + j], big[(i + 3, j + 5)]);
+            }
+        }
+
+        let row_src = [1.5, -2.5, 3.25, 4.0, -5.5, 6.75];
+        let row_view = mat_ref_row_major(&row_src, 2, 3)?;
+        assert_eq!(mat_to_row_major(row_view), row_src);
+        assert_eq!(
+            mat_to_row_major(row_view.transpose()),
+            [1.5, 4.0, -2.5, -5.5, 3.25, 6.75]
+        );
+
+        // 4. Non-finite entries are copied without panicking or losing bit patterns.
+        let special = mat_ref_col_major(&[1.0, f64::INFINITY, f64::NAN, f64::NEG_INFINITY], 2, 2)?;
+        let special_rm = mat_to_row_major(special);
+        assert_eq!(special_rm[0], 1.0);
+        assert!(special_rm[1].is_nan());
+        assert_eq!(special_rm[2], f64::INFINITY);
+        assert_eq!(special_rm[3], f64::NEG_INFINITY);
         Ok(())
     }
 }

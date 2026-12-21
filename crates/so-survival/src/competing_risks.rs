@@ -99,7 +99,7 @@ impl AalenJohansen {
         }
 
         let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|&a, &b| durations[a].total_cmp(&durations[b]));
+        order.sort_unstable_by(|&a, &b| durations[a].total_cmp(&durations[b]));
 
         let mut timeline = Vec::new();
         let mut n_target = Vec::new();
@@ -137,20 +137,39 @@ impl AalenJohansen {
             n_at_risk[j] = risk_acc;
         }
 
-        let mut s_left = Vec::with_capacity(m);
         let mut overall_survival = Vec::with_capacity(m);
         let mut cif = Vec::with_capacity(m);
+        let mut variance = Vec::with_capacity(m);
+        let mut std_error = Vec::with_capacity(m);
+        let mut ci_lower = Vec::with_capacity(m);
+        let mut ci_upper = Vec::with_capacity(m);
 
+        // Exact O(m) single-pass Aalen–Johansen variance via completed-square recurrence
+        // (algebraically identical to Aalen 1978 / Klein–Moeschberger eq. 4.5.3).
+        //
+        // Writing 1 - S_j = F_j + F_{c,j} transforms each 0 < d_l < n_l summand into
+        //   v_l(j) = c_{bin,l} + w_l (S_j + xi_{j,l})^2,
+        // where c_{bin,l} = (S_l^-)^2 d_{kl} d_{cl} / (n_l^2 d_l) >= 0,
+        // w_l = d_l / (n_l (n_l - d_l)) > 0, and xi_{j,l} = (F_{c,j} - F_{c,l}) - (d_{cl}/d_l) S_l.
+        // Because xi_{j,l} = xi_{j-1,l} + Delta_{c,j} with Delta_{c,j} = S_j^- d_{cj} / n_j,
+        // four Neumaier accumulators (B_j, W_j, M_j, V_j) update in O(1) per time step and
+        // reduce with zero subtractions to Greenwood variance S_j^2 W_j when d_{cl} == 0.
+        let z = z_critical(alpha);
         let mut s_curr = 1.0_f64;
         let mut cif_acc = NeumaierSum::new();
+        let mut b_acc = NeumaierSum::new();
+        let mut w_acc = NeumaierSum::new();
+        let mut m_acc = NeumaierSum::new();
+        let mut v_acc = NeumaierSum::new();
 
         for j in 0..m {
+            let s_prev = s_curr;
             let nj = n_at_risk[j];
             let dkj = n_target[j];
-            let dj = dkj + n_comp[j];
-            s_left.push(s_curr);
+            let dcj = n_comp[j];
+            let dj = dkj + dcj;
             if dkj > 0.0 && nj > 0.0 {
-                cif_acc.add(s_curr * (dkj / nj));
+                cif_acc.add(s_prev * (dkj / nj));
             }
             if dj > 0.0 && nj > 0.0 {
                 s_curr = if dj >= nj {
@@ -159,47 +178,41 @@ impl AalenJohansen {
                     (s_curr * (1.0 - dj / nj)).clamp(0.0, 1.0)
                 };
             }
+            let fk_t = cif_acc.sum().clamp(0.0, 1.0);
             overall_survival.push(s_curr);
-            cif.push(cif_acc.sum().clamp(0.0, 1.0));
-        }
+            cif.push(fk_t);
 
-        // Exact Aalen–Johansen variance via non-negative multinomial 3-square decomposition
-        // (algebraically identical to Aalen 1978 / Klein-Moeschberger eq. 4.5.3, and reduces
-        // identically to Greenwood variance when only one cause exists).
-        let z = z_critical(alpha);
-        let mut variance = Vec::with_capacity(m);
-        let mut std_error = Vec::with_capacity(m);
-        let mut ci_lower = Vec::with_capacity(m);
-        let mut ci_upper = Vec::with_capacity(m);
-
-        for j in 0..m {
-            let fk_t = cif[j];
-            let mut v_sum = NeumaierSum::new();
-            for l in 0..=j {
-                let nl = n_at_risk[l];
-                let dkl = n_target[l];
-                let dcl = n_comp[l];
-                let dl = dkl + dcl;
-                if dl <= 0.0 || nl <= 0.0 {
-                    continue;
+            if dcj > 0.0 && nj > 0.0 {
+                let delta_c = s_prev * (dcj / nj);
+                if delta_c > 0.0 {
+                    let m_prev = m_acc.sum();
+                    let w_prev = w_acc.sum();
+                    v_acc.add(2.0 * delta_c * m_prev + (delta_c * delta_c) * w_prev);
+                    m_acc.add(delta_c * w_prev);
                 }
-                let h_kl = dkl / nl;
-                let h_cl = dcl / nl;
-                let s_rem = (1.0 - dl / nl).max(0.0);
-                let r_l = if dl < nl {
-                    (fk_t - cif[l]) / s_rem
-                } else {
-                    0.0
-                };
-                let a_l = s_left[l] - r_l;
-                let b_l = -r_l;
-                let m_bar = h_kl * a_l + h_cl * b_l;
-                let da = a_l - m_bar;
-                let db = b_l - m_bar;
-                let vl = (h_kl * da * da + h_cl * db * db + s_rem * m_bar * m_bar) / nl;
-                v_sum.add(vl);
             }
-            let var_j = v_sum.sum().max(0.0);
+
+            if dj > 0.0 && dj < nj {
+                let c_bin = (s_prev * s_prev) * (dkj / nj) * (dcj / dj) / nj;
+                let wj = dj / (nj * (nj - dj));
+                let xi_jj = -(dcj / dj) * s_curr;
+                b_acc.add(c_bin);
+                w_acc.add(wj);
+                m_acc.add(wj * xi_jj);
+                v_acc.add(wj * xi_jj * xi_jj);
+            } else if dj >= nj && nj > 0.0 {
+                let h_k = dkj / nj;
+                b_acc.add((s_prev * s_prev) * h_k * (1.0 - h_k).max(0.0) / nj);
+            }
+
+            let var_j = if fk_t == 0.0 {
+                0.0
+            } else {
+                let quad =
+                    ((s_curr * s_curr) * w_acc.sum() + v_acc.sum() + 2.0 * s_curr * m_acc.sum())
+                        .max(0.0);
+                b_acc.sum() + quad
+            };
             let se_j = var_j.sqrt();
             let (lo, hi) = cif_loglog_ci(fk_t, se_j, z);
 
@@ -1235,5 +1248,322 @@ impl FineGrayFit {
                 "Standard errors: Fine & Gray (1999) IPCW-corrected sandwich variance".to_owned(),
             ],
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nonparametric::KaplanMeier;
+
+    /// Standalone non-homologous O(m^2) textbook Aalen (1978) / Klein & Moeschberger (2003)
+    /// eq. (4.5.3) three-term variance reference computed directly from event counts.
+    fn textbook_eq_4_5_3_o_m2_variance(fit: &AalenJohansenFit) -> Vec<f64> {
+        let m = fit.timeline.len();
+        let mut s_left = Vec::with_capacity(m);
+        let mut fk = Vec::with_capacity(m);
+        let mut s_curr = 1.0_f64;
+        let mut f_acc = 0.0_f64;
+        for j in 0..m {
+            let nj = fit.n_at_risk[j];
+            let dkj = fit.n_target_events[j];
+            let dj = dkj + fit.n_competing_events[j];
+            s_left.push(s_curr);
+            if dkj > 0.0 && nj > 0.0 {
+                f_acc += s_curr * (dkj / nj);
+            }
+            if dj > 0.0 && nj > 0.0 {
+                s_curr = if dj >= nj {
+                    0.0
+                } else {
+                    (s_curr * (1.0 - dj / nj)).clamp(0.0, 1.0)
+                };
+            }
+            fk.push(f_acc.clamp(0.0, 1.0));
+        }
+
+        let mut out = Vec::with_capacity(m);
+        for j in 0..m {
+            let fk_j = fk[j];
+            let mut sum = 0.0_f64;
+            for l in 0..=j {
+                let nl = fit.n_at_risk[l];
+                let dkl = fit.n_target_events[l];
+                let dl = dkl + fit.n_competing_events[l];
+                if dl <= 0.0 || nl <= 0.0 {
+                    continue;
+                }
+                let sl = s_left[l];
+                let t1 = (sl * sl) * dkl * (nl - dkl).max(0.0) / (nl * nl * nl);
+                if dl < nl {
+                    let df = fk_j - fk[l];
+                    let t2 = -2.0 * df * sl * dkl / (nl * nl);
+                    let t3 = df * df * dl / (nl * (nl - dl));
+                    sum += t1 + t2 + t3;
+                } else {
+                    sum += t1;
+                }
+            }
+            out.push(sum.max(0.0));
+        }
+        out
+    }
+
+    /// Standalone non-homologous O(m^2) unexpanded multinomial 3-square variance reference
+    /// (avoids the right-tail cancellation of the raw eq. 4.5.3 expansion on rare competing causes).
+    fn multinomial_o_m2_variance(fit: &AalenJohansenFit) -> Vec<f64> {
+        let m = fit.timeline.len();
+        let mut s_left = Vec::with_capacity(m);
+        let mut s_curr = 1.0_f64;
+        for j in 0..m {
+            s_left.push(s_curr);
+            let nj = fit.n_at_risk[j];
+            let dj = fit.n_target_events[j] + fit.n_competing_events[j];
+            if dj > 0.0 && nj > 0.0 {
+                s_curr = if dj >= nj {
+                    0.0
+                } else {
+                    (s_curr * (1.0 - dj / nj)).clamp(0.0, 1.0)
+                };
+            }
+        }
+        let mut out = Vec::with_capacity(m);
+        for j in 0..m {
+            let fk_j = fit.cif[j];
+            let mut v_sum = NeumaierSum::new();
+            for l in 0..=j {
+                let nl = fit.n_at_risk[l];
+                let dkl = fit.n_target_events[l];
+                let dcl = fit.n_competing_events[l];
+                let dl = dkl + dcl;
+                if dl <= 0.0 || nl <= 0.0 {
+                    continue;
+                }
+                let h_kl = dkl / nl;
+                let h_cl = dcl / nl;
+                let s_rem = (1.0 - dl / nl).max(0.0);
+                let r_l = if dl < nl {
+                    (fk_j - fit.cif[l]) / s_rem
+                } else {
+                    0.0
+                };
+                let a_l = s_left[l] - r_l;
+                let b_l = -r_l;
+                let m_bar = h_kl * a_l + h_cl * b_l;
+                let da = a_l - m_bar;
+                let db = b_l - m_bar;
+                v_sum.add((h_kl * da * da + h_cl * db * db + s_rem * m_bar * m_bar) / nl);
+            }
+            out.push(v_sum.sum().max(0.0));
+        }
+        out
+    }
+
+    #[test]
+    fn aalen_johansen_o_m_matches_textbook_o_m2_across_regimes() {
+        // Deterministic LCG generator for reproducible synthetic competing-risk cohorts.
+        let mut seed = 0x51a7_0001_u64;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed
+        };
+
+        // 1. Untied N = 2,500 with 3 causes + right censoring, unsorted input order.
+        let n = 2_500usize;
+        let mut durations_untied = Vec::with_capacity(n);
+        let mut events_untied = Vec::with_capacity(n);
+        for i in 0..n {
+            let r = next_u64();
+            let u = ((r >> 11) as f64) / ((1_u64 << 53) as f64);
+            durations_untied.push(0.01 + 100.0 * u + (i as f64) * 1e-7);
+            let ev = match (r >> 3) % 10 {
+                0..=3 => 1,
+                4..=6 => 2,
+                7 => 3,
+                _ => 0,
+            };
+            events_untied.push(ev);
+        }
+        let fit_untied = AalenJohansen::fit(&durations_untied, &events_untied, 1, 0.05).unwrap();
+        let ref_eq_untied = textbook_eq_4_5_3_o_m2_variance(&fit_untied);
+        let ref_mn_untied = multinomial_o_m2_variance(&fit_untied);
+        for j in 0..fit_untied.timeline.len() {
+            let got = fit_untied.variance[j];
+            let r_eq = ref_eq_untied[j];
+            let r_mn = ref_mn_untied[j];
+            let abs_eq = (got - r_eq).abs();
+            let rel_eq = if r_eq > 1e-15 { abs_eq / r_eq } else { 0.0 };
+            assert!(
+                abs_eq <= 1e-14 && rel_eq <= 1e-12,
+                "untied j={j}: got={got:e}, eq453={r_eq:e}, abs={abs_eq:e}, rel={rel_eq:e}"
+            );
+            let abs_mn = (got - r_mn).abs();
+            let rel_mn = if r_mn > 1e-15 { abs_mn / r_mn } else { 0.0 };
+            assert!(
+                abs_mn <= 1e-14 && rel_mn <= 1e-12,
+                "untied multinomial j={j}: got={got:e}, mn={r_mn:e}"
+            );
+            assert!((fit_untied.std_error[j] - got.sqrt()).abs() <= 1e-15);
+        }
+
+        // 2. Heavily tied N = 2,500 with pure-censoring intervals, zero-target prefix,
+        //    and terminal simultaneous failure (d_j == n_j across both target and competing causes).
+        let mut durations_tied = Vec::with_capacity(n);
+        let mut events_tied = Vec::with_capacity(n);
+        for i in 0..n {
+            if i < 40 {
+                // Pure censoring prefix (d_j == 0).
+                durations_tied.push(1.0);
+                events_tied.push(0);
+            } else if i < 120 {
+                // Competing-only prefix (d_kj == 0, F_k == 0 -> exact zero variance).
+                durations_tied.push(2.0 + ((i % 4) as f64));
+                events_tied.push(2);
+            } else if i >= n - 25 {
+                // Terminal simultaneous failure where all remaining 25 subjects fail (d_j == n_j).
+                durations_tied.push(100.0);
+                events_tied.push(if i % 3 == 0 { 1 } else { 2 });
+            } else {
+                let bin = (i % 45) + 6;
+                durations_tied.push(bin as f64);
+                // Insert pure-censoring bins at multiples of 11.
+                if bin % 11 == 0 {
+                    events_tied.push(0);
+                } else {
+                    let ev = match (next_u64() >> 5) % 5 {
+                        0 | 1 => 1,
+                        2 | 3 => 2,
+                        _ => 0,
+                    };
+                    events_tied.push(ev);
+                }
+            }
+        }
+        let fit_tied = AalenJohansen::fit(&durations_tied, &events_tied, 1, 0.05).unwrap();
+        let ref_eq_tied = textbook_eq_4_5_3_o_m2_variance(&fit_tied);
+        let m_tied = fit_tied.timeline.len();
+        // Zero-target prefix must have exact 0.0 variance and SE.
+        for j in 0..m_tied {
+            if fit_tied.cif[j] == 0.0 {
+                assert_eq!(fit_tied.variance[j], 0.0);
+                assert_eq!(fit_tied.std_error[j], 0.0);
+            }
+            let got = fit_tied.variance[j];
+            let r = ref_eq_tied[j];
+            let abs_err = (got - r).abs();
+            let rel_err = if r > 1e-15 { abs_err / r } else { 0.0 };
+            assert!(
+                abs_err <= 1e-14 && rel_err <= 1e-12,
+                "tied j={j}: got={got:e}, ref={r:e}, abs={abs_err:e}, rel={rel_err:e}"
+            );
+        }
+        // Terminal bin must satisfy d_j == n_j and S(t_last) == 0.0.
+        assert_eq!(fit_tied.overall_survival[m_tied - 1], 0.0);
+        assert_eq!(
+            fit_tied.n_target_events[m_tied - 1] + fit_tied.n_competing_events[m_tied - 1],
+            fit_tied.n_at_risk[m_tied - 1]
+        );
+
+        // 3. Rare competing cause (p_c = 1e-4, 1 competing event out of N = 10,000 across
+        //    500 distinct times) pushing S(t) into the right tail where naive expansion cancels.
+        let n_rare = 10_000usize;
+        let mut dur_rare = Vec::with_capacity(n_rare);
+        let mut ev_rare = Vec::with_capacity(n_rare);
+        for i in 0..n_rare {
+            let t = ((i / 20) + 1) as f64;
+            dur_rare.push(t);
+            if i == 1_234 {
+                ev_rare.push(2);
+            } else if i % 25 == 0 {
+                ev_rare.push(0);
+            } else {
+                ev_rare.push(1);
+            }
+        }
+        let fit_rare = AalenJohansen::fit(&dur_rare, &ev_rare, 1, 0.05).unwrap();
+        let ref_mn_rare = multinomial_o_m2_variance(&fit_rare);
+        for j in 0..fit_rare.timeline.len() {
+            let got = fit_rare.variance[j];
+            let r = ref_mn_rare[j];
+            let abs_err = (got - r).abs();
+            let rel_err = if r > 1e-15 { abs_err / r } else { 0.0 };
+            assert!(
+                abs_err <= 1e-14 && rel_err <= 1e-12,
+                "rare competing j={j}: got={got:e}, ref={r:e}, abs={abs_err:e}, rel={rel_err:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn aalen_johansen_single_cause_greenwood_uncensored_binomial_and_guards() {
+        // 1. Single-cause (d_cl == 0) reduces identically to Kaplan–Meier Greenwood variance
+        //    even deep into the right tail (N = 2,500) and at terminal d_j == n_j.
+        let n = 2_500usize;
+        let mut durations = Vec::with_capacity(n);
+        let mut ev_aj = Vec::with_capacity(n);
+        let mut ev_km = Vec::with_capacity(n);
+        for i in 0..n {
+            durations.push((i + 1) as f64 * 0.5);
+            let is_event = (i % 7 != 0) || (i == n - 1);
+            ev_aj.push(usize::from(is_event));
+            ev_km.push(is_event);
+        }
+        let aj = AalenJohansen::fit(&durations, &ev_aj, 1, 0.05).unwrap();
+        let km = KaplanMeier::fit(&durations, &ev_km, None, 0.05).unwrap();
+        assert_eq!(aj.timeline.len(), km.timeline.len());
+        for j in 0..aj.timeline.len() {
+            assert!((aj.cif[j] - (1.0 - km.survival[j])).abs() <= 1e-14);
+            let abs_err = (aj.variance[j] - km.variance[j]).abs();
+            let rel_err = if km.variance[j] > 1e-30 {
+                abs_err / km.variance[j]
+            } else {
+                0.0
+            };
+            assert!(
+                abs_err <= 1e-15 && rel_err <= 1e-13,
+                "single-cause j={j}: aj_var={:e}, km_var={:e}, abs={abs_err:e}, rel={rel_err:e}",
+                aj.variance[j],
+                km.variance[j]
+            );
+        }
+
+        // 2. Exact closed-form uncensored competing-risk binomial identity:
+        //    when censoring == 0 everywhere, Var(F_k(t)) == F_k(t) * (1 - F_k(t)) / n
+        //    identically even under arbitrary ties and multiple competing causes.
+        let uncens_dur = [1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 4.0, 4.0, 5.0, 5.0, 5.0, 5.0];
+        let uncens_ev = [1, 2, 1, 2, 3, 2, 1, 3, 1, 2, 2, 1];
+        let n_u = uncens_dur.len() as f64;
+        for cause in [1_usize, 2, 3] {
+            let fit = AalenJohansen::fit(&uncens_dur, &uncens_ev, cause, 0.05).unwrap();
+            for j in 0..fit.timeline.len() {
+                let expected = fit.cif[j] * (1.0 - fit.cif[j]) / n_u;
+                assert!(
+                    (fit.variance[j] - expected).abs() <= 1e-15,
+                    "uncensored cause={cause} j={j}: got={:e}, expected={:e}",
+                    fit.variance[j],
+                    expected
+                );
+            }
+        }
+
+        // 3. Edge-case guards: all-censored / zero-target events and invalid inputs.
+        let all_cens = AalenJohansen::fit(&[1.0, 2.0, 3.0], &[0, 0, 0], 1, 0.05).unwrap();
+        assert!(all_cens.cif.iter().all(|&v| v == 0.0));
+        assert!(all_cens.variance.iter().all(|&v| v == 0.0));
+        assert!(all_cens.std_error.iter().all(|&v| v == 0.0));
+
+        assert!(matches!(
+            AalenJohansen::fit(&[1.0, 2.0], &[1, 2], 0, 0.05),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            AalenJohansen::fit(&[1.0, 2.0], &[1], 1, 0.05),
+            Err(SoError::DimensionMismatch { .. })
+        ));
+        assert!(AalenJohansen::fit(&[-1.0, 2.0], &[1, 2], 1, 0.05).is_err());
+        assert!(AalenJohansen::fit(&[f64::NAN, 2.0], &[1, 2], 1, 0.05).is_err());
+        assert!(AalenJohansen::fit(&[f64::INFINITY, 2.0], &[1, 2], 1, 0.05).is_err());
     }
 }
