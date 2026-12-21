@@ -13,10 +13,15 @@ Zero-dependency stdlib Python 3.11+ script that inventories:
   6. `docs/developer/roadmap/coverage-matrix.md` crate registry completeness and
      machine-parseable status tag breakdown (`[Shipped]`, `[Partial]`,
      `[Gap:P0]`, `[Gap:P1]`, `[Gap:P2]`, `[Anti-Goal]`)
+  7. Mechanical Rust public API & cross-surface parity (`tools/rust_surface_parity.py`),
+     enforcing permanent shrinking ratchets on `statoxide` umbrella re-exports,
+     `so-py` <-> `.pyi` stub sync, Python Tier-A gaps, and zero-direct-test Rust-only
+     Tier-A APIs, plus optional read-only companion `r-statoxide` parity
 
 Usage:
     python3 tools/coverage_report.py
     python3 tools/coverage_report.py --verify
+    python3 tools/coverage_report.py --verify --no-r-repo --quiet
     python3 tools/coverage_report.py --verify \\
         --json target/coverage/ecosystem-coverage.json \\
         --markdown target/coverage/ecosystem-coverage.md
@@ -35,6 +40,11 @@ from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+try:
+    import rust_surface_parity
+except ImportError:
+    from tools import rust_surface_parity  # type: ignore[no-redef]
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_JSON_OUT = Path("target/coverage/ecosystem-coverage.json")
@@ -1111,7 +1121,12 @@ def parse_coverage_matrix(repo_root: Path, crate_tiers: dict[str, str]) -> dict[
     }
 
 
-def collect_report(repo_root: Path) -> dict[str, Any]:
+def collect_report(
+    repo_root: Path,
+    *,
+    r_repo: Path | None = None,
+    no_r_repo: bool = False,
+) -> dict[str, Any]:
     """Build the complete ecosystem coverage and benchmark registry report."""
     crate_tiers = load_policy_crates(repo_root)
     tier_counts = {tier: sum(1 for t in crate_tiers.values() if t == tier) for tier in TIER_ORDER}
@@ -1121,6 +1136,12 @@ def collect_report(repo_root: Path) -> dict[str, Any]:
     oracles = scan_oracles(repo_root)
     symbol_audit = audit_symbols(repo_root, rust_benches, py_benches)
     coverage_matrix = parse_coverage_matrix(repo_root, crate_tiers)
+    parity = rust_surface_parity.scan_rust_surface_parity(
+        repo_root,
+        crate_tiers,
+        r_repo=r_repo,
+        no_r_repo=no_r_repo,
+    )
 
     errors: list[str] = []
     if rust_benches["missing_crates"]:
@@ -1159,6 +1180,7 @@ def collect_report(repo_root: Path) -> dict[str, Any]:
             f"declared Rust bench `{missing['name']}` in `{missing['crate']}` "
             f"missing file `{missing['expected_path']}`"
         )
+    errors.extend(parity["ratchet"]["errors"])
 
     return {
         "schema_version": 1,
@@ -1175,6 +1197,7 @@ def collect_report(repo_root: Path) -> dict[str, Any]:
         "oracles": oracles,
         "symbol_audit": symbol_audit,
         "coverage_matrix": coverage_matrix,
+        "rust_surface_parity": parity,
         "verification": {
             "ok": len(errors) == 0,
             "errors": errors,
@@ -1193,6 +1216,14 @@ def render_markdown(report: dict[str, Any]) -> str:
     rba = sa["rust_bench_audit"]
     lca = sa["layout_and_concurrency_audit"]
     cm = report["coverage_matrix"]
+    parity = report["rust_surface_parity"]
+    p_totals = parity["inventory"]["totals"]
+    p_umb = parity["statoxide_umbrella"]
+    p_sync = parity["so_py_stub_sync"]
+    p_py = parity["python_surface"]
+    p_r = parity["r_surface"]
+    p_dl = parity["rust_verification"]["dual_layout_audit"]
+    p_rat = parity["ratchet"]
     ver = report["verification"]
 
     lines: list[str] = [
@@ -1261,6 +1292,50 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"| Coverage Matrix Registry | "
             f"{len(cm['registered_crates'])}/{ws['total_crates']} crates registered "
             f"(`{'present' if cm['present'] else 'missing'}`) |"
+        ),
+        (
+            f"| Rust Public API ({len(parity['non_surface_crates'])} crates) | "
+            f"{p_totals['total_items']} items ({p_totals['tier_a']} Tier A, "
+            f"{p_totals['tier_b']} Tier B, {p_totals['tier_c']} Tier C), "
+            f"{p_totals['pub_methods']} pub methods |"
+        ),
+        (
+            f"| Umbrella & `so-py` Stub Sync | "
+            f"{p_umb['crates_reexported_count']}/{p_umb['crates_expected_count']} crates in "
+            f"`statoxide`, {len(p_sync['drift_modules'])}/{p_sync['submodule_count']} `.pyi` drift |"
+        ),
+        (
+            f"| Python Tier-A Shrinking Ratchet | "
+            f"{p_rat['python_tier_a_gaps']['actual_count']}/"
+            f"{p_rat['python_tier_a_gaps']['baseline_count']} tracked "
+            f"({p_py['total_genuine_tier_a_items_missing']} items + "
+            f"{p_py['total_tracked_tier_a_methods_missing']} methods; "
+            f"{len(p_rat['python_tier_a_gaps']['new_untracked'])} new, "
+            f"{len(p_rat['python_tier_a_gaps']['stale_tracked'])} stale) |"
+        ),
+        (
+            f"| Zero-Test Rust-Only Tier-A Ratchet | "
+            f"{p_rat['zero_test_rust_apis']['actual_count']}/"
+            f"{p_rat['zero_test_rust_apis']['baseline_count']} tracked "
+            f"({len(p_rat['zero_test_rust_apis']['new_untracked'])} new, "
+            f"{len(p_rat['zero_test_rust_apis']['stale_tracked'])} stale) |"
+        ),
+        (
+            f"| Dual-Layout Audit ({p_dl['matrix_taking_crates_total']} matrix crates) | "
+            f"{p_dl['dual_layout_rust_bench_covered']}/{p_dl['matrix_taking_crates_total']} "
+            f"Rust benches, {p_dl['non_empty_row_major_tests_covered']}/"
+            f"{p_dl['matrix_taking_crates_total']} non-empty `RowMajor` test suites |"
+        ),
+        (
+            "| Companion R Surface (`r-statoxide`) | "
+            + (
+                f"`{p_r['repo_path']}` `v{p_r['r_package_version']}` — "
+                f"{p_r['total_genuine_tier_a_missing']} Tier-A missing "
+                f"({p_r['total_missing_exposed_in_py']} in Py + "
+                f"{p_r['total_missing_rust_only']} Rust-only) |"
+                if p_r.get("available")
+                else "not available (single-repo CI mode) |"
+            )
         ),
         "",
         "## Tier-A Self-Audit Summary",
@@ -1384,6 +1459,8 @@ def render_markdown(report: dict[str, Any]) -> str:
             lines.append(f"- **`statoxide.{mod}` ({len(syms)}):** {formatted}")
     else:
         lines.append("- None — 100% of exported `.pyi` symbols are covered in Oracle tests.")
+
+    lines.extend(rust_surface_parity.render_markdown_section(parity))
 
     lines.extend(
         [
@@ -1519,6 +1596,7 @@ def render_stdout_summary(report: dict[str, Any]) -> str:
                 else "none"
             )
         ),
+        *rust_surface_parity.render_stdout_lines(report["rust_surface_parity"]),
         "",
         "Coverage Matrix Tags:",
     ]
@@ -1564,8 +1642,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help=(
             "Exit non-zero if any crate in tools/policy.toml is missing from "
-            "docs/developer/roadmap/coverage-matrix.md, if zero Rust benchmarks exist, "
-            "or if any declared bench file fails to exist."
+            "docs/developer/roadmap/coverage-matrix.md or crates/statoxide/src/lib.rs, "
+            "if declared bench files fail to exist, if so-py <-> .pyi stubs drift, "
+            "or if the Rust/Python Tier-A or zero-direct-test ratchets regress or contain "
+            "stale entries."
+        ),
+    )
+    r_group = parser.add_mutually_exclusive_group()
+    r_group.add_argument(
+        "--r-repo",
+        dest="r_repo",
+        type=Path,
+        default=None,
+        help=(
+            "Optional path to companion r-statoxide checkout (defaults to sibling "
+            "../r-statoxide when DESCRIPTION is present)."
+        ),
+    )
+    r_group.add_argument(
+        "--no-r-repo",
+        action="store_true",
+        help=(
+            "Disable automatic sibling ../r-statoxide detection (useful to verify "
+            "single-repo GitHub Actions CI mode)."
         ),
     )
     parser.add_argument(
@@ -1599,7 +1698,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     repo_root = args.repo_root.resolve()
-    report = collect_report(repo_root)
+    report = collect_report(repo_root, r_repo=args.r_repo, no_r_repo=args.no_r_repo)
 
     if args.json_path is not None:
         json_out = args.json_path if args.json_path.is_absolute() else (repo_root / args.json_path)
