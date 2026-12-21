@@ -753,6 +753,15 @@ def _run_py_wave_scripts(
             True,
         )
 
+    if filter_substr:
+        matched_scripts = [
+            s
+            for s in scripts
+            if _matches_filter(filter_substr, s.stem.removeprefix("bench_"), s.stem, s.name)
+        ]
+        if matched_scripts:
+            scripts = matched_scripts
+
     env = _uv_subprocess_env(repo_root, HARNESS.pinned_thread_env(threads))
     records: list[Any] = []
     overall_ok = True
@@ -872,13 +881,29 @@ def _run_py_wave_scripts(
         for row in payload.get("results", []):
             workload = str(row.get("workload", "unnamed"))
             oracle_name = str(row.get("oracle_name", "oracle"))
-            if not _matches_filter(filter_substr, domain, workload, oracle_name, "statoxide"):
+            if not _matches_filter(
+                filter_substr,
+                domain,
+                script.stem,
+                script.name,
+                workload,
+                oracle_name,
+                "statoxide",
+            ):
                 continue
 
             so_ms, bad_so = _parse_float(row.get("statoxide_ms"))
+            so_iqr_ms, _ = _parse_float(row.get("statoxide_iqr_ms"))
+            so_min_ms, _ = _parse_float(row.get("statoxide_min_ms"))
             or_ms, _ = _parse_float(row.get("oracle_ms"))
+            or_iqr_ms, _ = _parse_float(row.get("oracle_iqr_ms"))
+            or_min_ms, _ = _parse_float(row.get("oracle_min_ms"))
             speedup, _ = _parse_float(row.get("speedup"))
             max_diff, bad_diff = _parse_float(row.get("max_abs_diff"))
+            so_rss = row.get("statoxide_peak_rss_kib")
+            so_rss_kib = int(so_rss) if isinstance(so_rss, (int, float)) else None
+            or_rss = row.get("oracle_peak_rss_kib")
+            or_rss_kib = int(or_rss) if isinstance(or_rss, (int, float)) else None
             note = str(row.get("note", "")).strip()
 
             note_parts: list[str] = [f"oracle={oracle_name}"]
@@ -907,9 +932,9 @@ def _run_py_wave_scripts(
                     library="statoxide",
                     n_threads=threads,
                     median_us=so_us,
-                    iqr_us=None,
-                    min_us=None,
-                    peak_rss_kib=None,
+                    iqr_us=so_iqr_ms * 1_000.0 if so_iqr_ms is not None else None,
+                    min_us=so_min_ms * 1_000.0 if so_min_ms is not None else None,
+                    peak_rss_kib=so_rss_kib,
                     max_abs_err=max_diff,
                     rel_err=None,
                     status=so_status,
@@ -926,9 +951,9 @@ def _run_py_wave_scripts(
                         library=oracle_name,
                         n_threads=threads,
                         median_us=or_ms * 1_000.0,
-                        iqr_us=None,
-                        min_us=None,
-                        peak_rss_kib=None,
+                        iqr_us=or_iqr_ms * 1_000.0 if or_iqr_ms is not None else None,
+                        min_us=or_min_ms * 1_000.0 if or_min_ms is not None else None,
+                        peak_rss_kib=or_rss_kib,
                         max_abs_err=None,
                         rel_err=None,
                         status="ok",
