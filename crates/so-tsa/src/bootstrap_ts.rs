@@ -12,7 +12,8 @@ use so_infer::{
     collect_bootstrap_outcomes, draw_time_block_replicate_indices,
 };
 use so_linalg::{
-    MatRef, accurate_mean, pow2_exponent, scale_by_pow2_exp, sterbenz_anchor, validate_finite_mat,
+    Mat, MatRef, accurate_mean, accurate_mean_and_residuals, mat_mul, mat_ref_row_major,
+    mat_scal_in_place, pow2_exponent, scale_by_pow2_exp, sterbenz_anchor, validate_finite_mat,
 };
 use so_special::{NeumaierSum, autocovariance_fft};
 
@@ -869,8 +870,18 @@ pub struct McsResult {
     pub n_models: usize,
 }
 
+/// Compact upper-triangle pair index for `0 <= i < j < m`.
+#[inline]
+const fn mcs_pair_index(m: usize, i: usize, j: usize) -> usize {
+    i * (2 * m - i - 1) / 2 + (j - i - 1)
+}
+
 /// Compute the Hansen–Lunde–Nason (2011) Model Confidence Set (MCS) over loss matrix
 /// `losses` (`T x M`, smaller values indicate better predictive accuracy).
+///
+/// Uses two-part shift-safe equilibrated loss deviations, a single BLAS-3 multiplicity GEMM
+/// $C = W \tilde{L}$ preserving the exact deterministic stationary-bootstrap RNG streams,
+/// and $O(M^2 B)$ precomputed elimination with zero per-step heap allocations.
 ///
 /// Sequentially eliminates the worst model using stationary-bootstrap equivalence tests
 /// ($T_R$ or $T_{\max}$) until no remaining model can be rejected at level `config.alpha`.
@@ -880,6 +891,10 @@ pub struct McsResult {
 /// Returns [`SoError`] if `losses` has fewer than 2 columns or fewer than 4 rows,
 /// contains non-finite values, or `config` parameters are invalid.
 pub fn model_confidence_set(losses: MatRef<'_, f64>, config: &McsConfig) -> SoResult<McsResult> {
+    const EQ_VAR_FLOOR: f64 = 1e-18;
+    const MAX_W_ELEMS: usize = 2_000_000;
+    const MAX_Z_TABLE_ELEMS: usize = 8_000_000;
+
     validate_finite_mat("model_confidence_set losses", losses)?;
     let t_len = losses.nrows();
     let m = losses.ncols();
@@ -915,141 +930,289 @@ pub fn model_confidence_set(losses: MatRef<'_, f64>, config: &McsConfig) -> SoRe
         ));
     }
 
-    let tf = t_len as f64;
-    let inv_t = 1.0 / tf;
+    // Build contiguous column-major centered loss matrix `l_tilde` (T x M) with exact two-part
+    // means (mean_losses, mean_lo) immune to large constant loss shifts (+1e9).
+    let mut l_tilde = Mat::<f64>::try_zeros(t_len, m).map_err(so_linalg::map_error)?;
     let mut mean_losses = Vec::with_capacity(m);
-    let mut col_buf = Vec::new();
-    for j in 0..m {
-        let col = losses.col(j).map_err(so_linalg::map_error)?;
-        let mean_j = if let Some(s) = col.try_as_col_major_slice() {
-            accurate_mean(s)?
-        } else {
-            col_buf.clear();
-            col_buf.extend((0..t_len).map(|t| losses[(t, j)]));
-            accurate_mean(&col_buf)?
-        };
-        mean_losses.push(mean_j);
+    let mut mean_lo = Vec::with_capacity(m);
+    let mut max_abs_dev = 0.0_f64;
+
+    if let Some((src, col_stride)) = losses.try_strided_col_major() {
+        let dst = l_tilde.try_as_col_major_slice_mut().ok_or_else(|| {
+            SoError::NumericalInstability(
+                "model_confidence_set: non-contiguous loss deviation buffer".to_owned(),
+            )
+        })?;
+        for j in 0..m {
+            let col_slice = &src[j * col_stride..j * col_stride + t_len];
+            let parts = accurate_mean_and_residuals(col_slice)?;
+            mean_losses.push(parts.mean);
+            mean_lo.push(parts.mean_lo);
+            let dst_col = &mut dst[j * t_len..(j + 1) * t_len];
+            for (d, &r) in dst_col.iter_mut().zip(parts.residuals.iter()) {
+                *d = r;
+                let ar = r.abs();
+                if ar > max_abs_dev {
+                    max_abs_dev = ar;
+                }
+            }
+        }
+    } else {
+        // Cache-tiled layout conversion for row-major / strided inputs, then in-place per-column centering.
+        l_tilde
+            .as_mut()
+            .copy_from(losses)
+            .map_err(so_linalg::map_error)?;
+        let dst = l_tilde.try_as_col_major_slice_mut().ok_or_else(|| {
+            SoError::NumericalInstability(
+                "model_confidence_set: non-contiguous loss deviation buffer".to_owned(),
+            )
+        })?;
+        for j in 0..m {
+            let col_mut = &mut dst[j * t_len..(j + 1) * t_len];
+            let parts = accurate_mean_and_residuals(col_mut)?;
+            mean_losses.push(parts.mean);
+            mean_lo.push(parts.mean_lo);
+            for (d, &r) in col_mut.iter_mut().zip(parts.residuals.iter()) {
+                *d = r;
+                let ar = r.abs();
+                if ar > max_abs_dev {
+                    max_abs_dev = ar;
+                }
+            }
+        }
     }
 
-    // Stream stationary-bootstrap indices in O(T) per-thread scratch to build B x M means.
+    // Shift-safe Sterbenz-anchored mean offsets and common power-of-two equilibration exponent `e_l`.
+    let mut mu_min = mean_losses[0];
+    let mut mu_max = mean_losses[0];
+    for &mu in &mean_losses[1..] {
+        if mu < mu_min {
+            mu_min = mu;
+        }
+        if mu > mu_max {
+            mu_max = mu;
+        }
+    }
+    let mu_anchor = sterbenz_anchor(mu_min, mu_max);
+    let mut max_mu_off = 0.0_f64;
+    for &mu in &mean_losses {
+        let off = (mu - mu_anchor).abs();
+        if off > max_mu_off {
+            max_mu_off = off;
+        }
+    }
+
+    let e_l = if max_abs_dev > 0.0 {
+        let e_dev = pow2_exponent(max_abs_dev);
+        if max_mu_off > 0.0 && pow2_exponent(max_mu_off).saturating_sub(e_dev) > 500 {
+            pow2_exponent(max_mu_off)
+        } else {
+            e_dev
+        }
+    } else if max_mu_off > 0.0 {
+        pow2_exponent(max_mu_off)
+    } else {
+        0
+    };
+
+    if max_abs_dev > 0.0 && e_l != 0 {
+        let dst = l_tilde.try_as_col_major_slice_mut().ok_or_else(|| {
+            SoError::NumericalInstability(
+                "model_confidence_set: non-contiguous loss deviation buffer".to_owned(),
+            )
+        })?;
+        let neg_e = -e_l;
+        if (-1022..=1023).contains(&neg_e) {
+            let scale = f64::from_bits(((1023 + neg_e) as u64) << 52);
+            for v in dst.iter_mut() {
+                *v *= scale;
+            }
+        } else {
+            for v in dst.iter_mut() {
+                *v = scale_by_pow2_exp(*v, neg_e);
+            }
+        }
+    }
+
+    let mu_tilde: Vec<f64> = mean_losses
+        .iter()
+        .zip(mean_lo.iter())
+        .map(|(&mu, &lo)| scale_by_pow2_exp(mu - mu_anchor, -e_l) + scale_by_pow2_exp(lo, -e_l))
+        .collect();
+
+    // Generate exact deterministic stationary-bootstrap multiplicities W (B x T) and compute
+    // centered bootstrap mean deviations C = (1 / T) * W * l_tilde (B x M) via BLAS-3 GEMM.
+    let n_boot = config.n_boot;
+    let inv_t = 1.0 / (t_len as f64);
     let sb_kind = TimeBlockKind::Stationary {
         avg_block_len: config.avg_block_len,
     };
-    let boot_means: Vec<Vec<f64>> = (0..config.n_boot)
-        .into_par_iter()
-        .map_init(
-            || Vec::<usize>::with_capacity(t_len),
-            |idxs, b| -> SoResult<Vec<f64>> {
-                draw_time_block_replicate_indices(sb_kind, t_len, config.seed, b, idxs)?;
-                let mut row = Vec::with_capacity(m);
-                for j in 0..m {
-                    let mut s = NeumaierSum::new();
-                    for &ti in idxs.iter() {
-                        s.add(losses[(ti, j)]);
-                    }
-                    row.push(s.sum() * inv_t);
-                }
-                Ok(row)
-            },
-        )
-        .collect::<SoResult<Vec<_>>>()?;
 
-    let n_boot = config.n_boot;
+    let c_mat = if max_abs_dev == 0.0 {
+        Mat::<f64>::try_zeros(n_boot, m).map_err(so_linalg::map_error)?
+    } else {
+        let batch_cap = (MAX_W_ELEMS / t_len).clamp(1, n_boot);
+        let mut w_data = vec![0.0_f64; batch_cap * t_len];
+        if batch_cap == n_boot {
+            w_data.par_chunks_mut(t_len).enumerate().try_for_each_init(
+                || Vec::<usize>::with_capacity(t_len),
+                |idxs, (b, w_row)| -> SoResult<()> {
+                    draw_time_block_replicate_indices(sb_kind, t_len, config.seed, b, idxs)?;
+                    for &ti in idxs.iter() {
+                        w_row[ti] += 1.0;
+                    }
+                    Ok(())
+                },
+            )?;
+            let w_ref = mat_ref_row_major(&w_data, n_boot, t_len)?;
+            let mut prod = mat_mul(w_ref, l_tilde.as_ref())?;
+            mat_scal_in_place(inv_t, prod.as_mut())?;
+            prod
+        } else {
+            let mut full_c = Mat::<f64>::try_zeros(n_boot, m).map_err(so_linalg::map_error)?;
+            let mut b0 = 0usize;
+            while b0 < n_boot {
+                let b1 = (b0 + batch_cap).min(n_boot);
+                let batch_len = b1 - b0;
+                let w_slice = &mut w_data[..batch_len * t_len];
+                if b0 > 0 {
+                    w_slice.fill(0.0);
+                }
+                w_slice
+                    .par_chunks_mut(t_len)
+                    .enumerate()
+                    .try_for_each_init(
+                        || Vec::<usize>::with_capacity(t_len),
+                        |idxs, (local_b, w_row)| -> SoResult<()> {
+                            draw_time_block_replicate_indices(
+                                sb_kind,
+                                t_len,
+                                config.seed,
+                                b0 + local_b,
+                                idxs,
+                            )?;
+                            for &ti in idxs.iter() {
+                                w_row[ti] += 1.0;
+                            }
+                            Ok(())
+                        },
+                    )?;
+                let w_ref = mat_ref_row_major(w_slice, batch_len, t_len)?;
+                let batch_c = mat_mul(w_ref, l_tilde.as_ref())?;
+                let dst_all = full_c.try_as_col_major_slice_mut().ok_or_else(|| {
+                    SoError::NumericalInstability(
+                        "model_confidence_set: non-contiguous C matrix".to_owned(),
+                    )
+                })?;
+                let src_all = batch_c.try_as_col_major_slice().ok_or_else(|| {
+                    SoError::NumericalInstability(
+                        "model_confidence_set: non-contiguous batch C matrix".to_owned(),
+                    )
+                })?;
+                for j in 0..m {
+                    let dst_col = &mut dst_all[j * n_boot + b0..j * n_boot + b1];
+                    let src_col = &src_all[j * batch_len..(j + 1) * batch_len];
+                    for (d, &s) in dst_col.iter_mut().zip(src_col.iter()) {
+                        *d = s * inv_t;
+                    }
+                }
+                b0 = b1;
+            }
+            full_c
+        }
+    };
+
+    let c_data = c_mat.try_as_col_major_slice().ok_or_else(|| {
+        SoError::NumericalInstability("model_confidence_set: non-contiguous C matrix".to_owned())
+    })?;
+
     let nb_f = n_boot as f64;
     let mut active: Vec<usize> = (0..m).collect();
     let mut p_values = vec![1.0_f64; m];
     let mut elimination_order = Vec::with_capacity(m);
     let mut prev_p = 0.0_f64;
+    let mut boot_stats = vec![0.0_f64; n_boot];
 
-    while active.len() > 1 {
-        let k = active.len();
-        let (obs_stat, boot_stats, elim_pos) = match config.stat {
-            McsStat::Max => {
-                // d_{i.} = L_i - avg_{j in active} L_j
-                let avg_loss: f64 =
-                    active.iter().map(|&i| mean_losses[i]).sum::<f64>() / (k as f64);
-                let d_bar: Vec<f64> = active.iter().map(|&i| mean_losses[i] - avg_loss).collect();
-
-                let boot_d: Vec<Vec<f64>> = boot_means
-                    .iter()
-                    .map(|bm| {
-                        let b_avg: f64 = active.iter().map(|&i| bm[i]).sum::<f64>() / (k as f64);
-                        active.iter().map(|&i| bm[i] - b_avg).collect()
-                    })
-                    .collect();
-
-                let mut se = vec![0.0_f64; k];
-                for pos in 0..k {
-                    let db = d_bar[pos];
-                    let var: f64 = boot_d
-                        .iter()
-                        .map(|bd| {
-                            let diff = bd[pos] - db;
-                            diff * diff
-                        })
-                        .sum::<f64>()
-                        / nb_f;
-                    se[pos] = var.max(1e-18).sqrt();
-                }
-
-                let mut t_max = f64::NEG_INFINITY;
-                let mut worst_pos = 0usize;
-                for pos in 0..k {
-                    let ti = d_bar[pos] / se[pos];
-                    if ti > t_max {
-                        t_max = ti;
-                        worst_pos = pos;
-                    }
-                }
-
-                let b_stats: Vec<f64> = boot_d
-                    .iter()
-                    .map(|bd| {
-                        let mut mx = f64::NEG_INFINITY;
-                        for (&bdv, (&db, &sv)) in bd.iter().zip(d_bar.iter().zip(se.iter())) {
-                            mx = mx.max((bdv - db) / sv);
-                        }
-                        mx
-                    })
-                    .collect();
-
-                (t_max, b_stats, worst_pos)
+    match config.stat {
+        McsStat::Range => {
+            enum RangeBootLookup {
+                ZTable(Vec<f64>),
+                InvSe(Vec<f64>),
             }
-            McsStat::Range => {
-                // Pairwise t_{ij} = (L_i - L_j) / se(L_i - L_j)
-                let mut d_pair = vec![0.0_f64; k * k];
-                let mut se_pair = vec![1.0_f64; k * k];
-                for a in 0..k {
-                    let ia = active[a];
-                    for b in (a + 1)..k {
-                        let ib = active[b];
-                        let dab = mean_losses[ia] - mean_losses[ib];
-                        let var: f64 = boot_means
-                            .iter()
-                            .map(|bm| {
-                                let diff = (bm[ia] - bm[ib]) - dab;
-                                diff * diff
-                            })
-                            .sum::<f64>()
-                            / nb_f;
-                        let s = var.max(1e-18).sqrt();
-                        d_pair[a * k + b] = dab;
-                        d_pair[b * k + a] = -dab;
-                        se_pair[a * k + b] = s;
-                        se_pair[b * k + a] = s;
-                    }
-                }
 
+            // Precompute all M*(M-1)/2 pairwise t-statistics, inverse SEs, and contiguous-in-b
+            // normalized bootstrap table Z once before the elimination loop (O(M^2 B) total).
+            let n_pairs = m * (m - 1) / 2;
+            let pairs: Vec<(usize, usize)> = (0..m)
+                .flat_map(|i| ((i + 1)..m).map(move |j| (i, j)))
+                .collect();
+            let mut t_mat = vec![0.0_f64; m * m];
+            let lookup = if n_pairs.saturating_mul(n_boot) <= MAX_Z_TABLE_ELEMS {
+                let mut z_table = vec![0.0_f64; n_pairs * n_boot];
+                let pair_t: Vec<f64> = z_table
+                    .par_chunks_mut(n_boot)
+                    .zip(pairs.par_iter())
+                    .map(|(z_row, &(i, j))| {
+                        let ci = &c_data[i * n_boot..(i + 1) * n_boot];
+                        let cj = &c_data[j * n_boot..(j + 1) * n_boot];
+                        let mut sum_sq = NeumaierSum::new();
+                        for (&vi, &vj) in ci.iter().zip(cj.iter()) {
+                            let diff = vi - vj;
+                            sum_sq.add(diff * diff);
+                        }
+                        let var = sum_sq.sum() / nb_f;
+                        let inv_se = 1.0 / var.max(EQ_VAR_FLOOR).sqrt();
+                        for ((dst, &vi), &vj) in z_row.iter_mut().zip(ci.iter()).zip(cj.iter()) {
+                            *dst = (vi - vj).abs() * inv_se;
+                        }
+                        (mu_tilde[i] - mu_tilde[j]) * inv_se
+                    })
+                    .collect();
+                for (&(i, j), &t_ij) in pairs.iter().zip(pair_t.iter()) {
+                    t_mat[i * m + j] = t_ij;
+                    t_mat[j * m + i] = -t_ij;
+                }
+                RangeBootLookup::ZTable(z_table)
+            } else {
+                let mut inv_se_mat = vec![0.0_f64; m * m];
+                let pair_stats: Vec<(f64, f64)> = pairs
+                    .par_iter()
+                    .map(|&(i, j)| {
+                        let ci = &c_data[i * n_boot..(i + 1) * n_boot];
+                        let cj = &c_data[j * n_boot..(j + 1) * n_boot];
+                        let mut sum_sq = NeumaierSum::new();
+                        for (&vi, &vj) in ci.iter().zip(cj.iter()) {
+                            let diff = vi - vj;
+                            sum_sq.add(diff * diff);
+                        }
+                        let var = sum_sq.sum() / nb_f;
+                        let inv_se = 1.0 / var.max(EQ_VAR_FLOOR).sqrt();
+                        let t_ij = (mu_tilde[i] - mu_tilde[j]) * inv_se;
+                        (t_ij, inv_se)
+                    })
+                    .collect();
+                for (&(i, j), &(t_ij, inv_se)) in pairs.iter().zip(pair_stats.iter()) {
+                    t_mat[i * m + j] = t_ij;
+                    t_mat[j * m + i] = -t_ij;
+                    inv_se_mat[i * m + j] = inv_se;
+                    inv_se_mat[j * m + i] = inv_se;
+                }
+                RangeBootLookup::InvSe(inv_se_mat)
+            };
+
+            while active.len() > 1 {
                 let mut t_range = 0.0_f64;
                 let mut worst_pos = 0usize;
                 let mut worst_score = f64::NEG_INFINITY;
-                for a in 0..k {
+                for (a, &ia) in active.iter().enumerate() {
+                    let row_off = ia * m;
                     let mut max_a = f64::NEG_INFINITY;
-                    for b in 0..k {
+                    for (b, &ib) in active.iter().enumerate() {
                         if a == b {
                             continue;
                         }
-                        let t_ab = d_pair[a * k + b] / se_pair[a * k + b];
+                        let t_ab = t_mat[row_off + ib];
                         t_range = t_range.max(t_ab.abs());
                         max_a = max_a.max(t_ab);
                     }
@@ -1059,34 +1222,144 @@ pub fn model_confidence_set(losses: MatRef<'_, f64>, config: &McsConfig) -> SoRe
                     }
                 }
 
-                let b_stats: Vec<f64> = boot_means
-                    .par_iter()
-                    .map(|bm| {
-                        let mut mx = 0.0_f64;
-                        for a in 0..k {
-                            let ia = active[a];
-                            for b in (a + 1)..k {
-                                let ib = active[b];
-                                let centered = (bm[ia] - bm[ib]) - d_pair[a * k + b];
-                                mx = mx.max((centered / se_pair[a * k + b]).abs());
+                boot_stats.fill(0.0);
+                match &lookup {
+                    RangeBootLookup::ZTable(z_table) => {
+                        for (a, &ia) in active.iter().enumerate() {
+                            for &ib in &active[(a + 1)..] {
+                                let p_idx = mcs_pair_index(m, ia, ib);
+                                let z_row = &z_table[p_idx * n_boot..(p_idx + 1) * n_boot];
+                                for (dst, &zv) in boot_stats.iter_mut().zip(z_row.iter()) {
+                                    if zv > *dst {
+                                        *dst = zv;
+                                    }
+                                }
                             }
                         }
-                        mx
-                    })
-                    .collect();
+                    }
+                    RangeBootLookup::InvSe(inv_se_mat) => {
+                        for (a, &ia) in active.iter().enumerate() {
+                            let ci = &c_data[ia * n_boot..(ia + 1) * n_boot];
+                            for &ib in &active[(a + 1)..] {
+                                let cj = &c_data[ib * n_boot..(ib + 1) * n_boot];
+                                let inv_se = inv_se_mat[ia * m + ib];
+                                for ((dst, &vi), &vj) in
+                                    boot_stats.iter_mut().zip(ci.iter()).zip(cj.iter())
+                                {
+                                    let zv = (vi - vj).abs() * inv_se;
+                                    if zv > *dst {
+                                        *dst = zv;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
-                (t_range, b_stats, worst_pos)
+                let p_step = if t_range <= 0.0 && boot_stats.iter().all(|&tb| tb <= 0.0) {
+                    1.0
+                } else {
+                    let exceed = boot_stats.iter().filter(|&&tb| tb > t_range).count();
+                    (exceed as f64) / nb_f
+                };
+                let p_mcs = p_step.max(prev_p).min(1.0);
+                prev_p = p_mcs;
+
+                let elim_model = active.remove(worst_pos);
+                p_values[elim_model] = p_mcs;
+                elimination_order.push(elim_model);
             }
-        };
+        }
+        McsStat::Max => {
+            // Reusable length-B scratch buffer (zero per-step heap allocations) with active[0]
+            // anchoring so identical-model subsets cancel to exact 0.0 without 1-ULP mean drift.
+            let mut avg_off_c = vec![0.0_f64; n_boot];
 
-        let exceed = boot_stats.iter().filter(|&&tb| tb > obs_stat).count();
-        let p_step = (exceed as f64) / nb_f;
-        let p_mcs = p_step.max(prev_p).min(1.0);
-        prev_p = p_mcs;
+            while active.len() > 1 {
+                let k = active.len();
+                let inv_k = 1.0 / (k as f64);
+                let i0 = active[0];
+                let mu0 = mu_tilde[i0];
+                let mut sum_mu_off = NeumaierSum::new();
+                for &i in &active[1..] {
+                    sum_mu_off.add(mu_tilde[i] - mu0);
+                }
+                let avg_mu_off = sum_mu_off.sum() * inv_k;
 
-        let elim_model = active.remove(elim_pos);
-        p_values[elim_model] = p_mcs;
-        elimination_order.push(elim_model);
+                let c0 = &c_data[i0 * n_boot..(i0 + 1) * n_boot];
+                avg_off_c.fill(0.0);
+                for &i in &active[1..] {
+                    let ci = &c_data[i * n_boot..(i + 1) * n_boot];
+                    for ((dst, &vi), &v0) in avg_off_c.iter_mut().zip(ci.iter()).zip(c0.iter()) {
+                        *dst += vi - v0;
+                    }
+                }
+                for v in &mut avg_off_c {
+                    *v *= inv_k;
+                }
+
+                let mut t_max = f64::NEG_INFINITY;
+                let mut worst_pos = 0usize;
+                boot_stats.fill(f64::NEG_INFINITY);
+
+                for (pos, &i) in active.iter().enumerate() {
+                    let mut sum_sq = NeumaierSum::new();
+                    if pos == 0 {
+                        for &avg_v in &avg_off_c {
+                            sum_sq.add(avg_v * avg_v);
+                        }
+                    } else {
+                        let ci = &c_data[i * n_boot..(i + 1) * n_boot];
+                        for ((&vi, &v0), &avg_v) in ci.iter().zip(c0.iter()).zip(avg_off_c.iter()) {
+                            let dev = (vi - v0) - avg_v;
+                            sum_sq.add(dev * dev);
+                        }
+                    }
+                    let var = sum_sq.sum() / nb_f;
+                    let inv_se = 1.0 / var.max(EQ_VAR_FLOOR).sqrt();
+                    let ti = ((mu_tilde[i] - mu0) - avg_mu_off) * inv_se;
+                    if ti > t_max {
+                        t_max = ti;
+                        worst_pos = pos;
+                    }
+
+                    if pos == 0 {
+                        for (dst, &avg_v) in boot_stats.iter_mut().zip(avg_off_c.iter()) {
+                            let z = -avg_v * inv_se;
+                            if z > *dst {
+                                *dst = z;
+                            }
+                        }
+                    } else {
+                        let ci = &c_data[i * n_boot..(i + 1) * n_boot];
+                        for (((dst, &vi), &v0), &avg_v) in boot_stats
+                            .iter_mut()
+                            .zip(ci.iter())
+                            .zip(c0.iter())
+                            .zip(avg_off_c.iter())
+                        {
+                            let z = ((vi - v0) - avg_v) * inv_se;
+                            if z > *dst {
+                                *dst = z;
+                            }
+                        }
+                    }
+                }
+
+                let p_step = if t_max <= 0.0 && boot_stats.iter().all(|&tb| tb <= 0.0) {
+                    1.0
+                } else {
+                    let exceed = boot_stats.iter().filter(|&&tb| tb > t_max).count();
+                    (exceed as f64) / nb_f
+                };
+                let p_mcs = p_step.max(prev_p).min(1.0);
+                prev_p = p_mcs;
+
+                let elim_model = active.remove(worst_pos);
+                p_values[elim_model] = p_mcs;
+                elimination_order.push(elim_model);
+            }
+        }
     }
 
     if let Some(&survivor) = active.first() {

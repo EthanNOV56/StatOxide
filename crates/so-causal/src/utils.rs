@@ -116,10 +116,56 @@ pub(crate) fn validate_propensity_clip(context: &str, clip: f64) -> SoResult<()>
     Ok(())
 }
 
-/// Extract selected rows of matrix `x` into a fresh owned matrix.
+/// Extract selected rows of matrix `x` into a fresh column-major owned matrix using
+/// layout-aware cache-tiled streaming.
 pub(crate) fn subset_mat(x: MatRef<'_, f64>, rows: &[usize]) -> Mat<f64> {
+    let n_src = x.nrows();
+    let n_sub = rows.len();
     let p = x.ncols();
-    Mat::from_fn(rows.len(), p, |i, j| x[(rows[i], j)])
+    if n_sub == 0 || p == 0 || n_src == 0 {
+        return Mat::<f64>::zeros(n_sub, p);
+    }
+    let mut out = Mat::<f64>::zeros(n_sub, p);
+    if let Some(dst) = out.try_as_col_major_slice_mut() {
+        if let Some((src, cs)) = x.try_strided_col_major() {
+            for (j, d_col) in dst.chunks_exact_mut(n_sub).enumerate() {
+                let s_col = &src[j * cs..j * cs + n_src];
+                for (d_slot, &r) in d_col.iter_mut().zip(rows.iter()) {
+                    *d_slot = s_col[r];
+                }
+            }
+            return out;
+        }
+        if let Some((src, rs)) = x.try_strided_row_major() {
+            const ROW_TILE: usize = 64;
+            const COL_TILE: usize = 16;
+            let mut tile = [0.0_f64; ROW_TILE * COL_TILE];
+            let mut r0 = 0usize;
+            while r0 < n_sub {
+                let r1 = (r0 + ROW_TILE).min(n_sub);
+                let row_slice = &rows[r0..r1];
+                let mut j0 = 0usize;
+                while j0 < p {
+                    let j1 = (j0 + COL_TILE).min(p);
+                    let cb = j1 - j0;
+                    for (lr, &r) in row_slice.iter().enumerate() {
+                        let s_row = &src[r * rs + j0..r * rs + j1];
+                        tile[lr * cb..lr * cb + cb].copy_from_slice(s_row);
+                    }
+                    for lc in 0..cb {
+                        let d_col = &mut dst[(j0 + lc) * n_sub + r0..(j0 + lc) * n_sub + r1];
+                        for (lr, d_slot) in d_col.iter_mut().enumerate() {
+                            *d_slot = tile[lr * cb + lc];
+                        }
+                    }
+                    j0 = j1;
+                }
+                r0 = r1;
+            }
+            return out;
+        }
+    }
+    Mat::from_fn(n_sub, p, |i, j| x[(rows[i], j)])
 }
 
 /// Extract selected entries of slice `v`.

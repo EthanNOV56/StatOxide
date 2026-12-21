@@ -362,6 +362,10 @@ INTENTIONAL_RUST_ONLY_PLUMBING: dict[tuple[str, str], str] = {
     ("so-core", "SoRng"): "Rust-only deterministic ChaCha8 RNG (surface APIs accept integer seed)",
     # so-special
     ("so-special", "NeumaierSum"): "Low-level compensated summation accumulator struct",
+    (
+        "so-special",
+        "correlate_fft_lags",
+    ): "Internal real-packed FFT lag-autocorrelation kernel primitive (consumed by `so-tsa`)",
     # so-autodiff
     ("so-autodiff", "CompiledGraph"): "Rust AD graph runtime (exposed via so-bayes ModelBuilder)",
     ("so-autodiff", "Dual"): "Forward-mode dual number primitive (Rust kernel plumbing)",

@@ -11,15 +11,16 @@ use so_core::{
 };
 use so_linalg::{
     CholeskySolver, Mat, MatRef, Par, ProductWorkspace, SvdSolver, SymEigSolver, Workspace,
-    accurate_mean, accurate_mean_and_residuals, dot, frobenius_norm, get_global_parallelism,
-    gram_xtx, inf_norm, l2_norm, map_error, mat_max_abs, mat_mul, mat_mul_t, mat_scal_in_place,
-    mat_vec_mul, mat_vec_mul_into, mat_vec_update, scal, solve_lower_in_place,
+    accurate_mean, accurate_mean_and_residuals, axpy, dot, exact_pow2_scale, frobenius_norm,
+    get_global_parallelism, gram_xtx, gram_xtx_with_par, inf_norm, l2_norm, map_error,
+    mat_axpy_in_place, mat_max_abs, mat_mul, mat_mul_t, mat_ref_col_major, mat_ref_row_major,
+    mat_scal_in_place, mat_vec_mul, mat_vec_mul_into, mat_vec_update, scal, solve_lower_in_place,
     solve_lower_transpose_in_place, syrk_plus_diag_into, two_sum, validate_finite_mat,
 };
 use so_optim::{
     CoordinateDescentConfig, ElasticNetPathResult, ElasticNetResult, GramSufficientStats,
-    compute_lambda_max, log_lambda_grid, solve_elastic_net_cd, solve_elastic_net_gram_path,
-    solve_elastic_net_path, solve_non_negative_gram_ridge_active_set,
+    compute_lambda_max, log_lambda_grid, solve_elastic_net_cd, solve_elastic_net_gram_cd,
+    solve_elastic_net_gram_path, solve_elastic_net_path, solve_non_negative_gram_ridge_active_set,
 };
 use so_special::{NeumaierSum, expit, softplus};
 
@@ -3106,8 +3107,705 @@ impl PenalizedLogitFit {
     }
 }
 
-/// ElasticNet-penalized logistic regression solved via outer Newton-IRLS + inner weighted
-/// coordinate descent (`glmnet` proximal Newton algorithm).
+/// Layout-aware single-pass per-column `(min, max)` scan and finiteness check over `x`.
+///
+/// Only falls back to `validate_finite_mat` to report canonical error indices if any column
+/// sum or extrema is non-finite.
+fn scan_col_min_max_validate(x: MatRef<'_, f64>) -> SoResult<(Vec<f64>, Vec<f64>)> {
+    let n = x.nrows();
+    let p = x.ncols();
+    let mut col_min = vec![f64::INFINITY; p];
+    let mut col_max = vec![f64::NEG_INFINITY; p];
+    if n == 0 || p == 0 {
+        return Ok((col_min, col_max));
+    }
+    let mut non_finite = false;
+    if let Some((src, cs)) = x.try_strided_col_major() {
+        for j in 0..p {
+            let col = &src[j * cs..j * cs + n];
+            let mut mn = col[0];
+            let mut mx = mn;
+            let mut csum = 0.0_f64;
+            for &v in col {
+                csum += v;
+                if v < mn {
+                    mn = v;
+                }
+                if v > mx {
+                    mx = v;
+                }
+            }
+            if !csum.is_finite() || !mn.is_finite() || !mx.is_finite() {
+                non_finite = true;
+            }
+            col_min[j] = mn;
+            col_max[j] = mx;
+        }
+    } else if let Some((src, rs)) = x.try_strided_row_major() {
+        let mut col_sum = vec![0.0_f64; p];
+        let first = &src[..p];
+        col_min.copy_from_slice(first);
+        col_max.copy_from_slice(first);
+        col_sum.copy_from_slice(first);
+        for i in 1..n {
+            let row = &src[i * rs..i * rs + p];
+            for (((mn, mx), cs_slot), &v) in col_min
+                .iter_mut()
+                .zip(col_max.iter_mut())
+                .zip(col_sum.iter_mut())
+                .zip(row.iter())
+            {
+                *cs_slot += v;
+                if v < *mn {
+                    *mn = v;
+                }
+                if v > *mx {
+                    *mx = v;
+                }
+            }
+        }
+        for ((&mn, &mx), &cs_val) in col_min.iter().zip(col_max.iter()).zip(col_sum.iter()) {
+            if !cs_val.is_finite() || !mn.is_finite() || !mx.is_finite() {
+                non_finite = true;
+                break;
+            }
+        }
+    } else {
+        for j in 0..p {
+            let mut mn = x[(0, j)];
+            let mut mx = mn;
+            let mut csum = 0.0_f64;
+            for i in 0..n {
+                let v = x[(i, j)];
+                csum += v;
+                if v < mn {
+                    mn = v;
+                }
+                if v > mx {
+                    mx = v;
+                }
+            }
+            if !csum.is_finite() || !mn.is_finite() || !mx.is_finite() {
+                non_finite = true;
+            }
+            col_min[j] = mn;
+            col_max[j] = mx;
+        }
+    }
+    if non_finite {
+        validate_finite_mat("x", x)?;
+    }
+    Ok((col_min, col_max))
+}
+
+#[inline]
+fn logit_chunk_count(n: usize, p: usize) -> usize {
+    if p <= 128 && n >= 2048 {
+        8
+    } else if p <= 128 && n >= 1024 {
+        4
+    } else {
+        1
+    }
+}
+
+#[inline]
+fn logit_chunk_bounds(n: usize, n_chunks: usize, idx: usize) -> (usize, usize) {
+    let start = idx * n / n_chunks;
+    let end = (idx + 1) * n / n_chunks;
+    (start, end)
+}
+
+/// Dimensionless dual convergence test requiring both unfloored parameter convergence and
+/// log-odds linear-predictor convergence (preventing premature exit on large-scale covariates).
+#[inline]
+fn logit_step_converged(
+    eta_b0_delta: f64,
+    max_delta: f64,
+    beta: &[f64],
+    next_b0: f64,
+    eta_xb_delta: f64,
+    xb_inf: f64,
+    tol: f64,
+) -> bool {
+    let beta_inf = inf_norm(beta);
+    let param_scale = if beta_inf > 0.0 {
+        next_b0.abs().max(beta_inf)
+    } else {
+        next_b0.abs().max(1.0)
+    };
+    let eta_delta = eta_b0_delta + eta_xb_delta;
+    let eta_scale = 1.0 + next_b0.abs() + xb_inf;
+    max_delta <= tol * param_scale && eta_delta <= tol * eta_scale
+}
+
+struct LogitL2ChunkOut {
+    gram: Mat<f64>,
+    xtg: Vec<f64>,
+    mw: Vec<f64>,
+    w_sum: f64,
+    g_sum: f64,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal L2-tiled Newton chunk assembler taking validated read-only logit buffers"
+)]
+fn assemble_logit_l2_chunk(
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    xb: &[f64],
+    b0: f64,
+    is_zero_xb: bool,
+    fit_intercept: bool,
+    c_start: usize,
+    c_end: usize,
+    par_gram: Par,
+) -> SoResult<LogitL2ChunkOut> {
+    let p = x.ncols();
+    let tile_base = (16_384 / p.max(1)).clamp(256, 512);
+    let buf_cap = (c_end - c_start).min(tile_base + 255);
+    let mut tile_buf = vec![0.0_f64; buf_cap * p];
+    let mut w_tile = vec![0.0_f64; buf_cap];
+    let mut sw_tile = vec![0.0_f64; buf_cap];
+    let mut g_tile = vec![0.0_f64; buf_cap];
+
+    let mut local_gram = Mat::<f64>::zeros(p, p);
+    let mut local_xtg = vec![0.0_f64; p];
+    let mut local_mw = if fit_intercept {
+        vec![0.0_f64; p]
+    } else {
+        Vec::new()
+    };
+    let mut w_sum = 0.0_f64;
+    let mut g_sum = 0.0_f64;
+
+    let prob0 = if is_zero_xb {
+        expit(b0.clamp(-30.0, 30.0))
+    } else {
+        0.0
+    };
+    let w0 = if is_zero_xb {
+        (prob0 * (1.0 - prob0)).max(1e-6)
+    } else {
+        0.0
+    };
+    let sw0 = if is_zero_xb { w0.sqrt() } else { 0.0 };
+
+    let mut prod_ws: Option<ProductWorkspace> = None;
+    let mut fallback_gram: Option<Mat<f64>> = None;
+
+    let mut t0 = c_start;
+    while t0 < c_end {
+        let rem = c_end - t0;
+        let t_rows = if rem <= buf_cap { rem } else { tile_base };
+        let t1 = t0 + t_rows;
+
+        if is_zero_xb {
+            w_sum += (t_rows as f64) * w0;
+            for (k, &yi) in y[t0..t1].iter().enumerate() {
+                let gi = prob0 - yi;
+                w_tile[k] = w0;
+                sw_tile[k] = sw0;
+                g_tile[k] = gi;
+                g_sum += gi;
+            }
+        } else {
+            for (k, (&yi, &xbi)) in y[t0..t1].iter().zip(xb[t0..t1].iter()).enumerate() {
+                let eta = (b0 + xbi).clamp(-30.0, 30.0);
+                let prob = expit(eta);
+                let wi = (prob * (1.0 - prob)).max(1e-6);
+                let gi = prob - yi;
+                w_tile[k] = wi;
+                sw_tile[k] = wi.sqrt();
+                g_tile[k] = gi;
+                w_sum += wi;
+                g_sum += gi;
+            }
+        }
+
+        let is_rm = if let Some((src, rs)) = x.try_strided_row_major() {
+            if fit_intercept {
+                for local_i in 0..t_rows {
+                    let s_row = &src[(t0 + local_i) * rs..(t0 + local_i) * rs + p];
+                    let d_row = &mut tile_buf[local_i * p..(local_i + 1) * p];
+                    let sw = sw_tile[local_i];
+                    let gi = g_tile[local_i];
+                    let wi = w_tile[local_i];
+                    for (((dst, &xv), g_acc), w_acc) in d_row
+                        .iter_mut()
+                        .zip(s_row.iter())
+                        .zip(local_xtg.iter_mut())
+                        .zip(local_mw.iter_mut())
+                    {
+                        *dst = sw * xv;
+                        *g_acc += gi * xv;
+                        *w_acc += wi * xv;
+                    }
+                }
+            } else {
+                for local_i in 0..t_rows {
+                    let s_row = &src[(t0 + local_i) * rs..(t0 + local_i) * rs + p];
+                    let d_row = &mut tile_buf[local_i * p..(local_i + 1) * p];
+                    let sw = sw_tile[local_i];
+                    let gi = g_tile[local_i];
+                    for ((dst, &xv), g_acc) in
+                        d_row.iter_mut().zip(s_row.iter()).zip(local_xtg.iter_mut())
+                    {
+                        *dst = sw * xv;
+                        *g_acc += gi * xv;
+                    }
+                }
+            }
+            true
+        } else if let Some((src, cs)) = x.try_strided_col_major() {
+            let sws = &sw_tile[..t_rows];
+            let gs = &g_tile[..t_rows];
+            let ws = &w_tile[..t_rows];
+            for j in 0..p {
+                let s_col = &src[j * cs + t0..j * cs + t1];
+                let d_col = &mut tile_buf[j * t_rows..(j + 1) * t_rows];
+                let mut g0 = 0.0_f64;
+                let mut g1 = 0.0_f64;
+                let mut g2 = 0.0_f64;
+                let mut g3 = 0.0_f64;
+                if fit_intercept {
+                    let mut w0_acc = 0.0_f64;
+                    let mut w1_acc = 0.0_f64;
+                    let mut w2_acc = 0.0_f64;
+                    let mut w3_acc = 0.0_f64;
+                    let (sq, srem) = s_col.as_chunks::<4>();
+                    let (dq, drem) = d_col.as_chunks_mut::<4>();
+                    let (swq, swrem) = sws.as_chunks::<4>();
+                    let (gq, grem) = gs.as_chunks::<4>();
+                    let (wq, wrem) = ws.as_chunks::<4>();
+                    for ((((sv, dv), swv), gv), wv) in
+                        sq.iter().zip(dq.iter_mut()).zip(swq).zip(gq).zip(wq)
+                    {
+                        dv[0] = swv[0] * sv[0];
+                        dv[1] = swv[1] * sv[1];
+                        dv[2] = swv[2] * sv[2];
+                        dv[3] = swv[3] * sv[3];
+                        g0 += gv[0] * sv[0];
+                        g1 += gv[1] * sv[1];
+                        g2 += gv[2] * sv[2];
+                        g3 += gv[3] * sv[3];
+                        w0_acc += wv[0] * sv[0];
+                        w1_acc += wv[1] * sv[1];
+                        w2_acc += wv[2] * sv[2];
+                        w3_acc += wv[3] * sv[3];
+                    }
+                    for ((((&xv, d_slot), &swv), &gv), &wv) in srem
+                        .iter()
+                        .zip(drem.iter_mut())
+                        .zip(swrem)
+                        .zip(grem)
+                        .zip(wrem)
+                    {
+                        *d_slot = swv * xv;
+                        g0 += gv * xv;
+                        w0_acc += wv * xv;
+                    }
+                    local_xtg[j] += (g0 + g1) + (g2 + g3);
+                    local_mw[j] += (w0_acc + w1_acc) + (w2_acc + w3_acc);
+                } else {
+                    let (sq, srem) = s_col.as_chunks::<4>();
+                    let (dq, drem) = d_col.as_chunks_mut::<4>();
+                    let (swq, swrem) = sws.as_chunks::<4>();
+                    let (gq, grem) = gs.as_chunks::<4>();
+                    for (((sv, dv), swv), gv) in sq.iter().zip(dq.iter_mut()).zip(swq).zip(gq) {
+                        dv[0] = swv[0] * sv[0];
+                        dv[1] = swv[1] * sv[1];
+                        dv[2] = swv[2] * sv[2];
+                        dv[3] = swv[3] * sv[3];
+                        g0 += gv[0] * sv[0];
+                        g1 += gv[1] * sv[1];
+                        g2 += gv[2] * sv[2];
+                        g3 += gv[3] * sv[3];
+                    }
+                    for (((&xv, d_slot), &swv), &gv) in
+                        srem.iter().zip(drem.iter_mut()).zip(swrem).zip(grem)
+                    {
+                        *d_slot = swv * xv;
+                        g0 += gv * xv;
+                    }
+                    local_xtg[j] += (g0 + g1) + (g2 + g3);
+                }
+            }
+            false
+        } else {
+            for j in 0..p {
+                let d_col = &mut tile_buf[j * t_rows..(j + 1) * t_rows];
+                let mut g_acc = 0.0_f64;
+                let mut w_acc = 0.0_f64;
+                for local_i in 0..t_rows {
+                    let xv = x[(t0 + local_i, j)];
+                    d_col[local_i] = sw_tile[local_i] * xv;
+                    g_acc += g_tile[local_i] * xv;
+                    if fit_intercept {
+                        w_acc += w_tile[local_i] * xv;
+                    }
+                }
+                local_xtg[j] += g_acc;
+                if fit_intercept {
+                    local_mw[j] += w_acc;
+                }
+            }
+            false
+        };
+
+        let slice = &tile_buf[..t_rows * p];
+        let tile_ref = if is_rm {
+            mat_ref_row_major(slice, t_rows, p)?
+        } else {
+            mat_ref_col_major(slice, t_rows, p)?
+        };
+        match gram_xtx_with_par(tile_ref, par_gram) {
+            Ok(g_part) => mat_axpy_in_place(1.0, g_part.as_ref(), local_gram.as_mut())?,
+            Err(SoError::NumericalInstability(_)) => {
+                let ws = prod_ws.get_or_insert_with(ProductWorkspace::default);
+                let fg = fallback_gram.get_or_insert_with(|| Mat::<f64>::zeros(p, p));
+                let x_sub = x.subrows(t0, t_rows).map_err(map_error)?;
+                ws.weighted_into(fg, x_sub, &w_tile[..t_rows])?;
+                mat_axpy_in_place(1.0, fg.as_ref(), local_gram.as_mut())?;
+            }
+            Err(err) => return Err(err),
+        }
+        t0 = t1;
+    }
+
+    Ok(LogitL2ChunkOut {
+        gram: local_gram,
+        xtg: local_xtg,
+        mw: local_mw,
+        w_sum,
+        g_sum,
+    })
+}
+
+/// Assemble `(H = X^T W X, xtg = X^T g, mw = X^T w, w_sum, g_sum)` in a single fused
+/// native-layout L2-tiled pass with fixed deterministic `0..n_chunks` reduction (`1T == 4T`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "fused logit Newton system assembler writing into preallocated caller buffers"
+)]
+fn assemble_logit_l2_system(
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    xb: &[f64],
+    b0: f64,
+    is_zero_xb: bool,
+    fit_intercept: bool,
+    h_mat: &mut Mat<f64>,
+    xtg: &mut [f64],
+    mw: &mut [f64],
+) -> SoResult<(f64, f64)> {
+    let n = x.nrows();
+    let p = x.ncols();
+    let n_chunks = logit_chunk_count(n, p);
+    if n_chunks > 1 {
+        let partials: Vec<SoResult<LogitL2ChunkOut>> = (0..n_chunks)
+            .into_par_iter()
+            .map(|idx| {
+                let (c_start, c_end) = logit_chunk_bounds(n, n_chunks, idx);
+                assemble_logit_l2_chunk(
+                    x,
+                    y,
+                    xb,
+                    b0,
+                    is_zero_xb,
+                    fit_intercept,
+                    c_start,
+                    c_end,
+                    Par::Seq,
+                )
+            })
+            .collect();
+
+        h_mat.as_mut().fill(0.0);
+        xtg.fill(0.0);
+        if fit_intercept {
+            mw.fill(0.0);
+        }
+        let mut w_sum = 0.0_f64;
+        let mut g_sum = 0.0_f64;
+        for part_res in partials {
+            let part = part_res?;
+            mat_axpy_in_place(1.0, part.gram.as_ref(), h_mat.as_mut())?;
+            for (dst, &v) in xtg.iter_mut().zip(part.xtg.iter()) {
+                *dst += v;
+            }
+            if fit_intercept {
+                for (dst, &v) in mw.iter_mut().zip(part.mw.iter()) {
+                    *dst += v;
+                }
+            }
+            w_sum += part.w_sum;
+            g_sum += part.g_sum;
+        }
+        Ok((w_sum, g_sum))
+    } else {
+        let par_gram = if p > 128 {
+            get_global_parallelism()
+        } else {
+            Par::Seq
+        };
+        let part =
+            assemble_logit_l2_chunk(x, y, xb, b0, is_zero_xb, fit_intercept, 0, n, par_gram)?;
+        h_mat
+            .as_mut()
+            .copy_from(part.gram.as_ref())
+            .map_err(map_error)?;
+        xtg.copy_from_slice(&part.xtg);
+        if fit_intercept {
+            mw.copy_from_slice(&part.mw);
+        }
+        Ok((part.w_sum, part.g_sum))
+    }
+}
+
+/// Compute `d_xb = X * d_beta`, full-step (`step = 1.0`) log-likelihood at `cand_b0_1`,
+/// and `||d_xb||_inf` in a single native-layout chunked pass with deterministic reduction.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "fused GEMV + step-1 log-likelihood + inf-norm pass for Newton logit"
+)]
+fn compute_logit_dxb_and_trial_ll(
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    xb: &[f64],
+    d_beta: &[f64],
+    cand_b0_1: f64,
+    d_xb: &mut [f64],
+) -> SoResult<(f64, f64)> {
+    let n = x.nrows();
+    let p = x.ncols();
+    let n_chunks = logit_chunk_count(n, p);
+
+    let eval_chunk = |start: usize, d_chunk: &mut [f64]| -> SoResult<(f64, f64)> {
+        let len = d_chunk.len();
+        let end = start + len;
+        let y_sub = &y[start..end];
+        let xb_sub = &xb[start..end];
+        let mut ll_local = 0.0_f64;
+        let mut max_dxb = 0.0_f64;
+
+        if let Some((src, rs)) = x.try_strided_row_major() {
+            let (bq, brem) = d_beta.as_chunks::<4>();
+            for (local_i, ((dst, &yi), &xbi)) in d_chunk
+                .iter_mut()
+                .zip(y_sub.iter())
+                .zip(xb_sub.iter())
+                .enumerate()
+            {
+                let row = &src[(start + local_i) * rs..(start + local_i) * rs + p];
+                let (rq, rrem) = row.as_chunks::<4>();
+                let mut s0 = 0.0_f64;
+                let mut s1 = 0.0_f64;
+                let mut s2 = 0.0_f64;
+                let mut s3 = 0.0_f64;
+                for (rv, bv) in rq.iter().zip(bq.iter()) {
+                    s0 += rv[0] * bv[0];
+                    s1 += rv[1] * bv[1];
+                    s2 += rv[2] * bv[2];
+                    s3 += rv[3] * bv[3];
+                }
+                for (&rv, &bv) in rrem.iter().zip(brem.iter()) {
+                    s0 += rv * bv;
+                }
+                let dxbi = (s0 + s1) + (s2 + s3);
+                *dst = dxbi;
+                let ad = dxbi.abs();
+                if ad > max_dxb {
+                    max_dxb = ad;
+                }
+                let eta = (cand_b0_1 + xbi + dxbi).clamp(-35.0, 35.0);
+                ll_local += yi * eta - softplus(eta);
+            }
+        } else if let Some((src, cs)) = x.try_strided_col_major() {
+            d_chunk.fill(0.0);
+            for (j, &dbj) in d_beta.iter().enumerate() {
+                if dbj == 0.0 {
+                    continue;
+                }
+                let s_col = &src[j * cs + start..j * cs + end];
+                for (dst, &xv) in d_chunk.iter_mut().zip(s_col.iter()) {
+                    *dst += dbj * xv;
+                }
+            }
+            for ((&dxbi, &yi), &xbi) in d_chunk.iter().zip(y_sub.iter()).zip(xb_sub.iter()) {
+                let ad = dxbi.abs();
+                if ad > max_dxb {
+                    max_dxb = ad;
+                }
+                let eta = (cand_b0_1 + xbi + dxbi).clamp(-35.0, 35.0);
+                ll_local += yi * eta - softplus(eta);
+            }
+        } else {
+            let x_sub = x.subrows(start, len).map_err(map_error)?;
+            mat_vec_mul_into(x_sub, d_beta, d_chunk)?;
+            for ((&dxbi, &yi), &xbi) in d_chunk.iter().zip(y_sub.iter()).zip(xb_sub.iter()) {
+                let ad = dxbi.abs();
+                if ad > max_dxb {
+                    max_dxb = ad;
+                }
+                let eta = (cand_b0_1 + xbi + dxbi).clamp(-35.0, 35.0);
+                ll_local += yi * eta - softplus(eta);
+            }
+        }
+
+        Ok((ll_local, max_dxb))
+    };
+
+    if n_chunks > 1 {
+        let chunk_len = n.div_ceil(n_chunks);
+        let partials: Vec<SoResult<(f64, f64)>> = d_xb
+            .par_chunks_mut(chunk_len)
+            .enumerate()
+            .map(|(c, d_chunk)| eval_chunk(c * chunk_len, d_chunk))
+            .collect();
+        let mut ll_total = 0.0_f64;
+        let mut max_dxb = 0.0_f64;
+        for part_res in partials {
+            let (ll_c, mx_c) = part_res?;
+            ll_total += ll_c;
+            if mx_c > max_dxb {
+                max_dxb = mx_c;
+            }
+        }
+        Ok((ll_total, max_dxb))
+    } else {
+        eval_chunk(0, d_xb)
+    }
+}
+
+/// Plain dot product without `f64::mul_add` for small $p$-length Newton vectors.
+#[inline]
+fn plain_dot_p(a: &[f64], b: &[f64]) -> f64 {
+    let mut acc = 0.0_f64;
+    for (&ai, &bi) in a.iter().zip(b.iter()) {
+        acc += ai * bi;
+    }
+    acc
+}
+
+/// Solve symmetric PSD/SPD Newton system $H \, d = \text{rhs}$ using unit-diagonal equilibrated
+/// sequential Cholesky with automatic Levenberg–Marquardt diagonal damping fallback when $H$
+/// is singular or rank-deficient (e.g. collinear columns at $\lambda = 0$).
+fn solve_logit_newton_spd(
+    h_mat: MatRef<'_, f64>,
+    rhs: &[f64],
+    g_eq: &mut Mat<f64>,
+    inv_scale: &mut [f64],
+    out: &mut [f64],
+) -> bool {
+    let p = h_mat.nrows();
+    let mut max_diag = 0.0_f64;
+    for j in 0..p {
+        let dj = h_mat[(j, j)].abs();
+        if dj.is_finite() && dj > max_diag {
+            max_diag = dj;
+        }
+    }
+    let diag_ref = max_diag.max(1.0);
+    let jitters = [0.0_f64, 1e-10, 1e-8, 1e-6, 1e-4, 1e-2, 1.0];
+
+    for &rel_jitter in &jitters {
+        let shift = rel_jitter * diag_ref;
+        let mut diags_ok = true;
+        for j in 0..p {
+            let diag = h_mat[(j, j)] + shift;
+            if !diag.is_finite() || diag <= 0.0 {
+                diags_ok = false;
+                break;
+            }
+            let inv_s = 1.0 / diag.sqrt();
+            if !inv_s.is_finite() {
+                diags_ok = false;
+                break;
+            }
+            inv_scale[j] = inv_s;
+        }
+        if !diags_ok {
+            continue;
+        }
+
+        let mut entries_ok = true;
+        for i in 0..p {
+            g_eq[(i, i)] = 1.0;
+            let si = inv_scale[i];
+            for j in (i + 1)..p {
+                let v = h_mat[(i, j)].midpoint(h_mat[(j, i)]) * si * inv_scale[j];
+                if !v.is_finite() {
+                    entries_ok = false;
+                    break;
+                }
+                g_eq[(i, j)] = v;
+                g_eq[(j, i)] = v;
+            }
+            if !entries_ok {
+                break;
+            }
+        }
+        if !entries_ok {
+            continue;
+        }
+
+        let Ok(chol) = CholeskySolver::factor_with_par(g_eq.as_ref(), Par::Seq) else {
+            continue;
+        };
+        let l = chol.lower_factor();
+        let mut min_l = f64::INFINITY;
+        let mut max_l = 0.0_f64;
+        for j in 0..p {
+            let d = l[(j, j)];
+            if !d.is_finite() || d <= 0.0 {
+                min_l = 0.0;
+                break;
+            }
+            min_l = min_l.min(d);
+            max_l = max_l.max(d);
+        }
+        if max_l <= 0.0 || (rel_jitter == 0.0 && min_l <= 1e-6 * max_l) {
+            continue;
+        }
+
+        let mut rhs_ok = true;
+        for ((dst, &rj), &sj) in out.iter_mut().zip(rhs.iter()).zip(inv_scale.iter()) {
+            let v = rj * sj;
+            if !v.is_finite() {
+                rhs_ok = false;
+                break;
+            }
+            *dst = v;
+        }
+        if !rhs_ok {
+            continue;
+        }
+        if solve_lower_in_place(l, out).is_err() || solve_lower_transpose_in_place(l, out).is_err()
+        {
+            continue;
+        }
+        let mut sol_ok = true;
+        for (dst, &sj) in out.iter_mut().zip(inv_scale.iter()) {
+            *dst *= sj;
+            if !dst.is_finite() {
+                sol_ok = false;
+                break;
+            }
+        }
+        if sol_ok && plain_dot_p(rhs, out) >= 0.0 {
+            return true;
+        }
+    }
+
+    out.fill(0.0);
+    false
+}
+
+/// ElasticNet-penalized logistic regression solved via exact $p \times p$ Schur-complement
+/// damped Newton-Cholesky for pure L2 ($\alpha = 0$) and outer proximal Newton-IRLS +
+/// warm-started weighted coordinate descent for L1 / ElasticNet ($\alpha > 0$).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PenalizedLogitModel;
 
@@ -3125,7 +3823,23 @@ impl PenalizedLogitModel {
         y: &[f64],
         config: &PenalizedLogitConfig,
     ) -> SoResult<PenalizedLogitFit> {
-        let (n, p) = validate_xy("PenalizedLogitModel::fit", x, y)?;
+        let n = x.nrows();
+        let p = x.ncols();
+        if n == 0 || p == 0 {
+            return Err(SoError::InsufficientObservations {
+                context: "PenalizedLogitModel::fit".to_owned(),
+                required: 1,
+                actual: n.min(p),
+            });
+        }
+        if y.len() != n {
+            return Err(SoError::DimensionMismatch {
+                context: "PenalizedLogitModel::fit y".to_owned(),
+                expected: n,
+                actual: y.len(),
+            });
+        }
+        validate_finite_slice("y", y)?;
         validate_non_negative("PenalizedLogitConfig::lambda", config.lambda)?;
         validate_probability("PenalizedLogitConfig::alpha", config.alpha)?;
         validate_positive("PenalizedLogitConfig::tol", config.tol)?;
@@ -3143,31 +3857,356 @@ impl PenalizedLogitModel {
         }
 
         let nf = n as f64;
-        let mut xb = vec![0.0; n];
-        let eval_obj = |b0: f64, beta: &[f64], xb: &mut [f64]| -> SoResult<(f64, f64)> {
-            so_linalg::mat_vec_mul_into(x, beta, xb)?;
-            let mut ll = 0.0_f64;
-            for (&yi, &xbi) in y.iter().zip(xb.iter()) {
-                let eta = (b0 + xbi).clamp(-35.0, 35.0);
-                ll += yi * eta - softplus(eta);
+        let (col_min, col_max) = scan_col_min_max_validate(x)?;
+
+        // Pre-check shift risk once (e.g. +1e7 constant offset on predictors with fit_intercept):
+        // stay 100% zero-copy on standard unshifted designs (both C-order and F-order).
+        let mut min_pos_span = f64::INFINITY;
+        let mut needs_center = false;
+        if config.fit_intercept {
+            for (&mn, &mx) in col_min.iter().zip(col_max.iter()) {
+                let span = mx - mn;
+                if span > 0.0 && span < min_pos_span {
+                    min_pos_span = span;
+                }
             }
-            let pen: f64 = beta
-                .iter()
-                .map(|&bj| {
-                    config.lambda * (config.alpha * bj.abs() + 0.5 * (1.0 - config.alpha) * bj * bj)
-                })
-                .sum();
-            Ok((-ll / nf + pen, ll))
+            for (&mn, &mx) in col_min.iter().zip(col_max.iter()) {
+                let span = mx - mn;
+                let mid = mn.midpoint(mx);
+                if (span > 0.0 && mid.abs() > 100.0 * span)
+                    || (span == 0.0 && min_pos_span.is_finite() && mid.abs() > 100.0 * min_pos_span)
+                {
+                    needs_center = true;
+                    break;
+                }
+            }
+        }
+
+        let (x_mean_hi, x_mean_lo, x_centered_owned) = if needs_center {
+            let mut m_hi = vec![0.0_f64; p];
+            let mut m_lo = vec![0.0_f64; p];
+            let mut x_c = Mat::<f64>::zeros(n, p);
+            let mut col_buf = vec![0.0_f64; n];
+            for j in 0..p {
+                for (i, slot) in col_buf.iter_mut().enumerate() {
+                    *slot = x[(i, j)];
+                }
+                let parts = accurate_mean_and_residuals(&col_buf)?;
+                m_hi[j] = parts.mean;
+                m_lo[j] = parts.mean_lo;
+                for (i, &r) in parts.residuals.iter().enumerate() {
+                    x_c[(i, j)] = r;
+                }
+            }
+            (m_hi, m_lo, Some(x_c))
+        } else {
+            (Vec::new(), Vec::new(), None)
         };
+        let x_after_center = x_centered_owned.as_ref().map_or(x, Mat::as_ref);
 
         let y_bar = (y.iter().sum::<f64>() / nf).clamp(1e-4, 1.0 - 1e-4);
-        let mut intercept = if config.fit_intercept {
+        let init_b0 = if config.fit_intercept {
             (y_bar / (1.0 - y_bar)).ln()
         } else {
             0.0
         };
+
+        // Fast Path 1: Exact p x p Schur-Complement Damped Newton-Cholesky for Pure L2 (alpha == 0).
+        if config.alpha == 0.0 {
+            // Check extreme column magnitudes (1e-140 / 1e140) and equilibrate by exact powers of 2
+            // ONLY when needed so normal-scale inputs remain zero-copy.
+            let mut col_mag = vec![0.0_f64; p];
+            for ((dst, &mn), &mx) in col_mag.iter_mut().zip(col_min.iter()).zip(col_max.iter()) {
+                let span = mx - mn;
+                *dst = if needs_center && span.is_finite() {
+                    span.abs()
+                } else {
+                    mn.abs().max(mx.abs())
+                };
+            }
+            let needs_scale = col_mag
+                .iter()
+                .any(|&m| m > 0.0 && !(1e-100..=1e100).contains(&m));
+            let mut col_scale = vec![1.0_f64; p];
+            if needs_scale {
+                for (j, &m) in col_mag.iter().enumerate() {
+                    if m > 0.0 && !(1e-100..=1e100).contains(&m) {
+                        let s_raw = exact_pow2_scale(m);
+                        col_scale[j] = if m > 1e100 || config.lambda == 0.0 {
+                            s_raw
+                        } else {
+                            let target = (nf * config.lambda) / (s_raw * s_raw);
+                            if target.is_finite() && target <= 1e250 {
+                                s_raw
+                            } else {
+                                let cap = ((nf * config.lambda) / 1e200).sqrt();
+                                if cap.is_finite() && cap > 0.0 {
+                                    exact_pow2_scale(cap)
+                                } else {
+                                    1.0
+                                }
+                            }
+                        };
+                    }
+                }
+            }
+            let x_scaled_owned = if needs_scale {
+                Some(Mat::from_fn(n, p, |i, j| {
+                    x_after_center[(i, j)] / col_scale[j]
+                }))
+            } else {
+                None
+            };
+            let x_work = x_scaled_owned.as_ref().map_or(x_after_center, Mat::as_ref);
+            let lam_vec: Vec<f64> = col_scale
+                .iter()
+                .map(|&sj| (config.lambda / sj) / sj)
+                .collect();
+
+            let mut b0 = init_b0;
+            let mut beta = vec![0.0_f64; p];
+            let mut xb = vec![0.0_f64; n];
+            let mut d_xb = vec![0.0_f64; n];
+            let mut mw = vec![0.0_f64; p];
+            let mut xtg = vec![0.0_f64; p];
+            let mut h_mat = Mat::<f64>::zeros(p, p);
+            let mut g_eq = Mat::<f64>::zeros(p, p);
+            let mut inv_scale = vec![0.0_f64; p];
+            let mut rhs = vec![0.0_f64; p];
+            let mut d_beta = vec![0.0_f64; p];
+            let mut cand_beta = vec![0.0_f64; p];
+
+            let eta0 = b0.clamp(-35.0, 35.0);
+            let sp0 = softplus(eta0);
+            let mut cur_ll = 0.0_f64;
+            for &yi in y {
+                cur_ll += yi * eta0 - sp0;
+            }
+            let mut cur_obj = -cur_ll / nf;
+
+            let mut converged = false;
+            let mut iterations = 0usize;
+
+            for iter in 0..config.max_iter {
+                iterations = iter + 1;
+                let (w_sum, g_sum) = assemble_logit_l2_system(
+                    x_work,
+                    y,
+                    &xb,
+                    b0,
+                    iter == 0,
+                    config.fit_intercept,
+                    &mut h_mat,
+                    &mut xtg,
+                    &mut mw,
+                )?;
+                if !w_sum.is_finite() || w_sum <= 0.0 {
+                    break;
+                }
+
+                if config.fit_intercept {
+                    scal(1.0 / w_sum, &mut mw);
+                    for ((((r_slot, &gj), &mj), &lj), &bj) in rhs
+                        .iter_mut()
+                        .zip(xtg.iter())
+                        .zip(mw.iter())
+                        .zip(lam_vec.iter())
+                        .zip(beta.iter())
+                    {
+                        *r_slot = -(gj - g_sum * mj + nf * lj * bj);
+                    }
+                    for j in 0..p {
+                        let w_mj = w_sum * mw[j];
+                        for i in 0..p {
+                            h_mat[(i, j)] -= mw[i] * w_mj;
+                        }
+                        h_mat[(j, j)] += nf * lam_vec[j];
+                    }
+                } else {
+                    for j in 0..p {
+                        rhs[j] = -(xtg[j] + nf * lam_vec[j] * beta[j]);
+                        h_mat[(j, j)] += nf * lam_vec[j];
+                    }
+                }
+
+                if !solve_logit_newton_spd(
+                    h_mat.as_ref(),
+                    &rhs,
+                    &mut g_eq,
+                    &mut inv_scale,
+                    &mut d_beta,
+                ) {
+                    break;
+                }
+                let d0 = if config.fit_intercept {
+                    -(g_sum / w_sum) - plain_dot_p(&mw, &d_beta)
+                } else {
+                    0.0
+                };
+                if !d0.is_finite() {
+                    break;
+                }
+
+                // Fused single-pass X * d_beta + full-step (step = 1.0) log-likelihood + ||d_xb||_inf.
+                let cand_b0_1 = b0 + d0;
+                let (ll_1, d_xb_inf) =
+                    compute_logit_dxb_and_trial_ll(x_work, y, &xb, &d_beta, cand_b0_1, &mut d_xb)?;
+                let mut pen_1 = 0.0_f64;
+                for (((cb, &bo), &db), &lj) in cand_beta
+                    .iter_mut()
+                    .zip(beta.iter())
+                    .zip(d_beta.iter())
+                    .zip(lam_vec.iter())
+                {
+                    let v = bo + db;
+                    *cb = v;
+                    pen_1 += 0.5 * lj * v * v;
+                }
+                let cand_obj_1 = -ll_1 / nf + pen_1;
+
+                let mut accepted = if cand_obj_1.is_finite()
+                    && cand_obj_1 <= cur_obj + 1e-12 * cur_obj.abs().max(1.0)
+                {
+                    Some((cand_b0_1, cand_obj_1, ll_1, 1.0_f64))
+                } else {
+                    None
+                };
+
+                if accepted.is_none() {
+                    let mut step = 0.5_f64;
+                    for _ in 1..30 {
+                        let cand_b0 = b0 + step * d0;
+                        let mut pen = 0.0_f64;
+                        for (((cb, &bo), &db), &lj) in cand_beta
+                            .iter_mut()
+                            .zip(beta.iter())
+                            .zip(d_beta.iter())
+                            .zip(lam_vec.iter())
+                        {
+                            let v = bo + step * db;
+                            *cb = v;
+                            pen += 0.5 * lj * v * v;
+                        }
+                        let mut ll = 0.0_f64;
+                        for ((&yi, &xbi), &dxbi) in y.iter().zip(xb.iter()).zip(d_xb.iter()) {
+                            let eta = (cand_b0 + xbi + step * dxbi).clamp(-35.0, 35.0);
+                            ll += yi * eta - softplus(eta);
+                        }
+                        let cand_obj = -ll / nf + pen;
+                        if cand_obj.is_finite()
+                            && cand_obj <= cur_obj + 1e-12 * cur_obj.abs().max(1.0)
+                        {
+                            accepted = Some((cand_b0, cand_obj, ll, step));
+                            break;
+                        }
+                        step *= 0.5;
+                    }
+                }
+
+                let Some((next_b0, next_obj, next_ll, acc_step)) = accepted else {
+                    let grad_inf = rhs.iter().fold(
+                        if config.fit_intercept {
+                            g_sum.abs()
+                        } else {
+                            0.0
+                        },
+                        |a, &v| a.max(v.abs()),
+                    ) / nf;
+                    if grad_inf <= config.tol {
+                        converged = true;
+                    }
+                    break;
+                };
+
+                let max_delta = (next_b0 - b0).abs().max(
+                    cand_beta
+                        .iter()
+                        .zip(beta.iter())
+                        .fold(0.0_f64, |acc, (&a, &b)| acc.max((a - b).abs())),
+                );
+
+                b0 = next_b0;
+                beta.copy_from_slice(&cand_beta);
+                let mut xb_inf = 0.0_f64;
+                if (iter + 1).is_multiple_of(16) {
+                    mat_vec_mul_into(x_work, &beta, &mut xb)?;
+                    xb_inf = inf_norm(&xb);
+                } else {
+                    for (xbi, &dxbi) in xb.iter_mut().zip(d_xb.iter()) {
+                        let v = *xbi + acc_step * dxbi;
+                        *xbi = v;
+                        let av = v.abs();
+                        if av > xb_inf {
+                            xb_inf = av;
+                        }
+                    }
+                }
+                cur_obj = next_obj;
+                cur_ll = next_ll;
+
+                if logit_step_converged(
+                    (acc_step * d0).abs(),
+                    max_delta,
+                    &beta,
+                    next_b0,
+                    acc_step * d_xb_inf,
+                    xb_inf,
+                    config.tol,
+                ) {
+                    converged = true;
+                    break;
+                }
+            }
+
+            let coefficients: Vec<f64> = if needs_scale {
+                let mut out = Vec::with_capacity(p);
+                for (j, (&bj, &sj)) in beta.iter().zip(col_scale.iter()).enumerate() {
+                    let v = bj / sj;
+                    if !v.is_finite() {
+                        return Err(SoError::NumericalInstability(format!(
+                            "PenalizedLogitModel::fit: unscaled coefficient[{j}] overflowed finite f64"
+                        )));
+                    }
+                    out.push(v);
+                }
+                out
+            } else {
+                beta
+            };
+
+            let intercept = if needs_center {
+                compensated_intercept(b0, 0.0, &x_mean_hi, Some(&x_mean_lo), &coefficients)?
+            } else {
+                b0
+            };
+
+            return Ok(PenalizedLogitFit {
+                intercept,
+                coefficients,
+                lambda: config.lambda,
+                alpha: config.alpha,
+                objective: cur_obj,
+                log_likelihood: cur_ll,
+                iterations,
+                converged,
+            });
+        }
+
+        // Fast Path 2 (alpha > 0.0): Warm-started weighted Gram CD for tall-skinny designs,
+        // or single-conversion column-major CD with single-GEMV backtracking line search.
+        let mut intercept = init_b0;
         let mut beta = vec![0.0_f64; p];
-        let (mut cur_obj, mut cur_ll) = eval_obj(intercept, &beta, &mut xb)?;
+        let mut xb = vec![0.0_f64; n];
+        let mut d_xb = vec![0.0_f64; n];
+        let mut d_beta = vec![0.0_f64; p];
+        let mut cand_beta = vec![0.0_f64; p];
+
+        let mut cur_ll = 0.0_f64;
+        for &yi in y {
+            let eta = intercept.clamp(-35.0, 35.0);
+            cur_ll += yi * eta - softplus(eta);
+        }
+        let mut cur_obj = -cur_ll / nf;
 
         let cd_cfg = CoordinateDescentConfig {
             alpha: config.alpha,
@@ -3178,82 +4217,196 @@ impl PenalizedLogitModel {
             penalty_factors: None,
         };
 
+        let normal_mag = col_min.iter().zip(col_max.iter()).all(|(&mn, &mx)| {
+            let m = mn.abs().max(mx.abs());
+            m == 0.0 || (1e-100..=1e100).contains(&m)
+        });
+        let try_gram_cd = p <= 256 && n >= 2 * p && (needs_center || normal_mag);
+
+        // Lazily materialize column-major X at most once across all outer iterations if direct CD is needed.
+        let mut x_col_owned: Option<Mat<f64>> =
+            if !try_gram_cd && x_after_center.try_strided_col_major().is_none() {
+                Some(x_after_center.to_owned_mat())
+            } else {
+                None
+            };
+
+        let mut prod_ws = ProductWorkspace::default();
+        let mut g_mat = if try_gram_cd {
+            Mat::<f64>::zeros(p, p)
+        } else {
+            Mat::<f64>::zeros(0, 0)
+        };
+        let mut mw = vec![0.0_f64; if try_gram_cd { p } else { 0 }];
+        let mut xtwz = vec![0.0_f64; if try_gram_cd { p } else { 0 }];
+        let mut wz = vec![0.0_f64; if try_gram_cd { n } else { 0 }];
+
         let mut converged = false;
         let mut iterations = 0usize;
-        let mut w = Vec::with_capacity(n);
-        let mut z = Vec::with_capacity(n);
+        let mut w = vec![0.0_f64; n];
+        let mut z = vec![0.0_f64; n];
 
         for iter in 0..config.max_iter {
             iterations = iter + 1;
-            // The last accepted evaluation left X beta in the shared buffer.
-            w.clear();
-            z.clear();
             let mut w_sum = 0.0_f64;
-            for (&yi, &xbi) in y.iter().zip(xb.iter()) {
+            let mut wz_sum = 0.0_f64;
+            for (((&yi, &xbi), wi_slot), zi_slot) in
+                y.iter().zip(xb.iter()).zip(w.iter_mut()).zip(z.iter_mut())
+            {
                 let eta = (intercept + xbi).clamp(-30.0, 30.0);
                 let prob = expit(eta);
                 let wi = (prob * (1.0 - prob)).max(1e-6);
+                let zi = eta + (yi - prob) / wi;
                 w_sum += wi;
-                w.push(wi);
-                z.push(eta + (yi - prob) / wi);
+                wz_sum += wi * zi;
+                *wi_slot = wi;
+                *zi_slot = zi;
             }
 
-            // `solve_elastic_net_cd` divides the quadratic loss by sum(w_i), whereas our outer
-            // objective divides by n; rescale lambda by n / sum(w_i) so the quadratic subproblem matches exactly!
-            let eff_lambda = config.lambda * (nf / w_sum);
-            let cd_res = solve_elastic_net_cd(x, &z, Some(&w), eff_lambda, &cd_cfg)?;
+            let mut gram_res = None;
+            if try_gram_cd {
+                for ((slot, &wi), &zi) in wz.iter_mut().zip(w.iter()).zip(z.iter()) {
+                    *slot = wi * zi;
+                }
+                if prod_ws
+                    .weighted_into(&mut g_mat, x_after_center, &w)
+                    .is_ok()
+                    && mat_vec_mul_into(x_after_center.transpose(), &wz, &mut xtwz).is_ok()
+                {
+                    if config.fit_intercept {
+                        if mat_vec_mul_into(x_after_center.transpose(), &w, &mut mw).is_ok() {
+                            scal(1.0 / w_sum, &mut mw);
+                            let z_bar = wz_sum / w_sum;
+                            for j in 0..p {
+                                let w_mj = w_sum * mw[j];
+                                for i in 0..p {
+                                    g_mat[(i, j)] -= mw[i] * w_mj;
+                                }
+                                xtwz[j] -= wz_sum * mw[j];
+                            }
+                            if symmetrize(&mut g_mat).is_ok() {
+                                let gram = GramSufficientStats {
+                                    xtx: g_mat.as_ref(),
+                                    xty: &xtwz,
+                                    n,
+                                    x_mean: Some(&mw),
+                                    y_mean: Some(z_bar),
+                                };
+                                if let Ok(res) = solve_elastic_net_gram_cd(
+                                    &gram,
+                                    config.lambda,
+                                    Some(&beta),
+                                    &cd_cfg,
+                                ) {
+                                    gram_res = Some(res);
+                                }
+                            }
+                        }
+                    } else {
+                        let gram = GramSufficientStats {
+                            xtx: g_mat.as_ref(),
+                            xty: &xtwz,
+                            n,
+                            x_mean: None,
+                            y_mean: None,
+                        };
+                        if let Ok(res) =
+                            solve_elastic_net_gram_cd(&gram, config.lambda, Some(&beta), &cd_cfg)
+                        {
+                            gram_res = Some(res);
+                        }
+                    }
+                }
+            }
 
-            // Backtracking line search along proximal Newton direction to guarantee descent.
+            let cd_res = match gram_res {
+                Some(res) => res,
+                None => {
+                    let x_cd = if x_after_center.try_strided_col_major().is_some() {
+                        x_after_center
+                    } else {
+                        x_col_owned
+                            .get_or_insert_with(|| x_after_center.to_owned_mat())
+                            .as_ref()
+                    };
+                    let eff_lambda = config.lambda * (nf / w_sum);
+                    solve_elastic_net_cd(x_cd, &z, Some(&w), eff_lambda, &cd_cfg)?
+                }
+            };
+
             let d0 = cd_res.intercept - intercept;
-            let d_beta: Vec<f64> = cd_res
-                .coef
-                .iter()
-                .zip(beta.iter())
-                .map(|(&cn, &co)| cn - co)
-                .collect();
+            for ((db, &cn), &co) in d_beta.iter_mut().zip(cd_res.coef.iter()).zip(beta.iter()) {
+                *db = cn - co;
+            }
+            mat_vec_mul_into(x_after_center, &d_beta, &mut d_xb)?;
 
             let mut step = 1.0_f64;
             let mut accepted = None;
-            let mut cand_beta = vec![0.0_f64; p];
             for _ in 0..25 {
                 let cand_b0 = intercept + step * d0;
+                let mut pen = 0.0_f64;
                 for ((cb, &bo), &db) in cand_beta.iter_mut().zip(beta.iter()).zip(d_beta.iter()) {
-                    *cb = bo + step * db;
+                    let v = bo + step * db;
+                    *cb = v;
+                    pen += config.lambda
+                        * (config.alpha * v.abs() + 0.5 * (1.0 - config.alpha) * v * v);
                 }
-                let (cand_obj, cand_ll) = eval_obj(cand_b0, &cand_beta, &mut xb)?;
-                if cand_obj <= cur_obj + 1e-12 * cur_obj.abs().max(1.0) {
-                    accepted = Some((cand_b0, cand_beta, cand_obj, cand_ll));
+                let mut ll = 0.0_f64;
+                for ((&yi, &xbi), &dxbi) in y.iter().zip(xb.iter()).zip(d_xb.iter()) {
+                    let eta = (cand_b0 + xbi + step * dxbi).clamp(-35.0, 35.0);
+                    ll += yi * eta - softplus(eta);
+                }
+                let cand_obj = -ll / nf + pen;
+                if cand_obj.is_finite() && cand_obj <= cur_obj + 1e-12 * cur_obj.abs().max(1.0) {
+                    accepted = Some((cand_b0, cand_obj, ll, step));
                     break;
                 }
                 step *= 0.5;
             }
 
-            let Some((next_b0, next_beta, next_obj, next_ll)) = accepted else {
+            let Some((next_b0, next_obj, next_ll, acc_step)) = accepted else {
                 break;
             };
             let max_delta = (next_b0 - intercept).abs().max(
-                next_beta
+                cand_beta
                     .iter()
                     .zip(beta.iter())
                     .fold(0.0_f64, |acc, (&a, &b)| acc.max((a - b).abs())),
             );
-            let scale = next_b0
-                .abs()
-                .max(next_beta.iter().fold(1.0_f64, |acc, &v| acc.max(v.abs())));
+            let d_xb_inf = inf_norm(&d_xb);
 
             intercept = next_b0;
-            beta = next_beta;
+            beta.copy_from_slice(&cand_beta);
+            axpy(acc_step, &d_xb, &mut xb)?;
+            if (iter + 1).is_multiple_of(16) {
+                mat_vec_mul_into(x_after_center, &beta, &mut xb)?;
+            }
+            let xb_inf = inf_norm(&xb);
             cur_obj = next_obj;
             cur_ll = next_ll;
 
-            if max_delta <= config.tol * scale {
+            if logit_step_converged(
+                (acc_step * d0).abs(),
+                max_delta,
+                &beta,
+                next_b0,
+                acc_step * d_xb_inf,
+                xb_inf,
+                config.tol,
+            ) {
                 converged = true;
                 break;
             }
         }
 
+        let final_intercept = if needs_center {
+            compensated_intercept(intercept, 0.0, &x_mean_hi, Some(&x_mean_lo), &beta)?
+        } else {
+            intercept
+        };
+
         Ok(PenalizedLogitFit {
-            intercept,
+            intercept: final_intercept,
             coefficients: beta,
             lambda: config.lambda,
             alpha: config.alpha,

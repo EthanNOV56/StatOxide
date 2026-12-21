@@ -12,12 +12,12 @@ use so_core::{
 };
 use so_dist::{ChiSquared, ContinuousDist, FisherF};
 use so_linalg::{
-    LuSolver, Mat, MatRef, Workspace, solve_symmetric_toeplitz_into, validate_finite_mat,
+    LuSolver, Mat, MatRef, Workspace, inf_norm, pow2_exponent, scale_by_pow2_exp,
+    solve_symmetric_toeplitz_into, sterbenz_anchor, validate_finite_mat,
 };
 use so_reg::OlsModel;
-use so_special::{
-    Complex64, NeumaierSum, autocovariance_fft, fft, ifft, norm_cdf, norm_ppf, norm_sf,
-};
+use so_special::fft::correlate_fft_lags;
+use so_special::{Complex64, NeumaierSum, fft, ifft, norm_cdf, norm_ppf, norm_sf};
 
 use crate::utils::{mean_slice, safe_compensated_dot, safe_norm_sq, validate_series};
 
@@ -282,8 +282,274 @@ pub struct EngleGrangerResult {
     pub trend: AdfTrend,
 }
 
+const CORR_BLOCK: usize = 256;
+
+/// Exact power-of-two scaling `v * 2^exp` in-place across the full binary64 exponent range
+/// (`[-1074, 1074]`) without intermediate overflow or subnormal precision loss.
+fn scale_slice_pow2_in_place(values: &mut [f64], exp: i32) {
+    if exp == 0 {
+        return;
+    }
+    if (-1022..=1023).contains(&exp) {
+        let scale = f64::from_bits(((1023 + exp) as u64) << 52);
+        for v in values.iter_mut() {
+            *v *= scale;
+        }
+    } else {
+        let half = exp / 2;
+        let rest = exp - half;
+        let s1 = f64::from_bits(((1023 + half) as u64) << 52);
+        let s2 = f64::from_bits(((1023 + rest) as u64) << 52);
+        for v in values.iter_mut() {
+            *v = (*v * s1) * s2;
+        }
+    }
+}
+
+/// Sterbenz-anchored two-pass compensated centering and power-of-two equilibration of a finite
+/// series `x`. Returns `None` if `x` has length <= 1 or is constant (`x_min == x_max`).
+///
+/// The returned tuple `(u, max_abs_x_scaled)` satisfies `max_t |u_t| in [0.25, 2.0]` across
+/// the full binary64 range (`1e-310..1e300`), eliminates catastrophic shift cancellation, and
+/// reports `max_t |x_t|` scaled by the same exact power of two as `u`.
+fn center_and_equilibrate_series(x: &[f64]) -> Option<(Vec<f64>, f64)> {
+    let n = x.len();
+    if n <= 1 {
+        return None;
+    }
+    let mut x_min = x[0];
+    let mut x_max = x[0];
+    for &v in &x[1..] {
+        if v < x_min {
+            x_min = v;
+        }
+        if v > x_max {
+            x_max = v;
+        }
+    }
+    if x_min == x_max {
+        return None;
+    }
+
+    let anchor = sterbenz_anchor(x_min, x_max);
+    let max_abs_x = x_min.abs().max(x_max.abs());
+    let max_d = if anchor != 0.0 {
+        (x_max - anchor).abs().max((x_min - anchor).abs())
+    } else {
+        max_abs_x
+    };
+    if !max_d.is_finite() || max_d == 0.0 {
+        return None;
+    }
+    let neg_e = -pow2_exponent(max_d);
+    let max_abs_x_scaled = scale_by_pow2_exp(max_abs_x, neg_e);
+
+    let mut u = vec![0.0_f64; n];
+    if (-1022..=1023).contains(&neg_e) {
+        let scale = f64::from_bits(((1023 + neg_e) as u64) << 52);
+        if anchor == 0.0 {
+            for (dst, &v) in u.iter_mut().zip(x.iter()) {
+                *dst = v * scale;
+            }
+        } else {
+            for (dst, &v) in u.iter_mut().zip(x.iter()) {
+                *dst = (v - anchor) * scale;
+            }
+        }
+    } else {
+        let half = neg_e / 2;
+        let rest = neg_e - half;
+        let s1 = f64::from_bits(((1023 + half) as u64) << 52);
+        let s2 = f64::from_bits(((1023 + rest) as u64) << 52);
+        if anchor == 0.0 {
+            for (dst, &v) in u.iter_mut().zip(x.iter()) {
+                *dst = (v * s1) * s2;
+            }
+        } else {
+            for (dst, &v) in u.iter_mut().zip(x.iter()) {
+                *dst = ((v - anchor) * s1) * s2;
+            }
+        }
+    }
+
+    // Pass 1: fast 4-lane sum on O(1) equilibrated values for m0.
+    let nf = n as f64;
+    let mut s0 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    let mut s3 = 0.0_f64;
+    let (quads, rem) = u.as_chunks::<4>();
+    for &[a0, a1, a2, a3] in quads {
+        s0 += a0;
+        s1 += a1;
+        s2 += a2;
+        s3 += a3;
+    }
+    for &a in rem {
+        s0 += a;
+    }
+    let m0 = ((s0 + s1) + (s2 + s3)) / nf;
+
+    // Pass 2: compensated residual mean correction delta.
+    let mut sum2 = NeumaierSum::new();
+    for slot in &mut u {
+        let d = *slot - m0;
+        *slot = d;
+        sum2.add(d);
+    }
+    let delta = sum2.sum() / nf;
+    if delta != 0.0 {
+        for slot in &mut u {
+            *slot -= delta;
+        }
+    }
+    Some((u, max_abs_x_scaled))
+}
+
+/// Compute $\sum_{t=0}^{n-1} u_t^2$ using 256-element 4-lane blocks into `NeumaierSum`.
+fn direct_correlate_lag0(u: &[f64]) -> f64 {
+    let mut acc = NeumaierSum::new();
+    for chunk in u.chunks(CORR_BLOCK) {
+        let mut a0 = 0.0_f64;
+        let mut a1 = 0.0_f64;
+        let mut a2 = 0.0_f64;
+        let mut a3 = 0.0_f64;
+        let (quads, rem) = chunk.as_chunks::<4>();
+        for &[v0, v1, v2, v3] in quads {
+            a0 += v0 * v0;
+            a1 += v1 * v1;
+            a2 += v2 * v2;
+            a3 += v3 * v3;
+        }
+        for &v in rem {
+            a0 += v * v;
+        }
+        acc.add((a0 + a1) + (a2 + a3));
+    }
+    acc.sum()
+}
+
+/// Compute 4 consecutive lag inner products $\sum_{t=0}^{n-1-(h+j)} u_t u_{t+h+j}$ ($j = 0..4$)
+/// in a single L2-resident streaming pass over `u` (requires `h + 3 < u.len()`).
+fn direct_correlate_4lag_block(u: &[f64], h: usize) -> [f64; 4] {
+    let n = u.len();
+    let common = n - (h + 3);
+    let mut n0 = NeumaierSum::new();
+    let mut n1 = NeumaierSum::new();
+    let mut n2 = NeumaierSum::new();
+    let mut n3 = NeumaierSum::new();
+    let mut b0 = 0usize;
+    while b0 < common {
+        let b1 = (b0 + CORR_BLOCK).min(common);
+        let len = b1 - b0;
+        let sb = &u[b0..b0 + len];
+        let s0 = &u[b0 + h..b0 + h + len];
+        let s1 = &u[b0 + h + 1..b0 + h + 1 + len];
+        let s2 = &u[b0 + h + 2..b0 + h + 2 + len];
+        let s3 = &u[b0 + h + 3..b0 + h + 3 + len];
+        let mut a0 = 0.0_f64;
+        let mut a1 = 0.0_f64;
+        let mut a2 = 0.0_f64;
+        let mut a3 = 0.0_f64;
+        for i in 0..len {
+            let ut = sb[i];
+            a0 += ut * s0[i];
+            a1 += ut * s1[i];
+            a2 += ut * s2[i];
+            a3 += ut * s3[i];
+        }
+        n0.add(a0);
+        n1.add(a1);
+        n2.add(a2);
+        n3.add(a3);
+        b0 = b1;
+    }
+    for t in common..(n - h) {
+        n0.add(u[t] * u[t + h]);
+    }
+    for t in common..(n - (h + 1)) {
+        n1.add(u[t] * u[t + h + 1]);
+    }
+    for t in common..(n - (h + 2)) {
+        n2.add(u[t] * u[t + h + 2]);
+    }
+    [n0.sum(), n1.sum(), n2.sum(), n3.sum()]
+}
+
+/// Compute single lag inner product $\sum_{t=0}^{n-1-h} u_t u_{t+h}$ via 256-element 4-lane blocks.
+fn direct_correlate_single_lag(u: &[f64], h: usize) -> f64 {
+    let limit = u.len() - h;
+    let mut acc = NeumaierSum::new();
+    let mut b0 = 0usize;
+    while b0 < limit {
+        let b1 = (b0 + CORR_BLOCK).min(limit);
+        let len = b1 - b0;
+        let sb = &u[b0..b0 + len];
+        let sh = &u[b0 + h..b0 + h + len];
+        let mut a0 = 0.0_f64;
+        let mut a1 = 0.0_f64;
+        let mut a2 = 0.0_f64;
+        let mut a3 = 0.0_f64;
+        let (q_b, r_b) = sb.as_chunks::<4>();
+        let (q_h, r_h) = sh.as_chunks::<4>();
+        for (&[x0, x1, x2, x3], &[y0, y1, y2, y3]) in q_b.iter().zip(q_h.iter()) {
+            a0 += x0 * y0;
+            a1 += x1 * y1;
+            a2 += x2 * y2;
+            a3 += x3 * y3;
+        }
+        for (&xv, &yv) in r_b.iter().zip(r_h.iter()) {
+            a0 += xv * yv;
+        }
+        acc.add((a0 + a1) + (a2 + a3));
+        b0 = b1;
+    }
+    acc.sum()
+}
+
+/// Decide whether 4-lag-blocked direct accumulation beats the real-packed FFT of size
+/// $M = \max(4, \operatorname{next\_pow2}(n + \text{nlags} + 1))$.
+#[inline]
+fn use_direct_lag_correlation(n: usize, nlags: usize) -> bool {
+    let m = n
+        .saturating_add(nlags)
+        .saturating_add(1)
+        .next_power_of_two()
+        .max(4);
+    let direct_work = nlags.saturating_add(1).saturating_mul(n);
+    let fft_threshold = 4usize.saturating_mul(m).saturating_mul(m.ilog2() as usize);
+    direct_work <= fft_threshold
+}
+
+/// Compute unnormalized linear correlations $R(h) = \sum_{t=0}^{n-1-h} u_t u_{t+h}$ for
+/// $h = 0, \dots, \text{nlags}$ on an equilibrated centered series `u`, choosing between
+/// 4-lag-blocked direct accumulation and real-packed FFT at the analytical $(T, L)$ crossover.
+fn correlate_centered_lags(u: &[f64], nlags: usize) -> Vec<f64> {
+    if use_direct_lag_correlation(u.len(), nlags) {
+        let mut out = Vec::with_capacity(nlags + 1);
+        out.push(direct_correlate_lag0(u));
+        let mut h = 1usize;
+        while h + 3 <= nlags {
+            let block = direct_correlate_4lag_block(u, h);
+            out.extend_from_slice(&block);
+            h += 4;
+        }
+        while h <= nlags {
+            out.push(direct_correlate_single_lag(u, h));
+            h += 1;
+        }
+        out
+    } else {
+        correlate_fft_lags(u, nlags)
+    }
+}
+
 /// Compute the FFT-accelerated sample autocorrelation function $\hat{\rho}(0), \dots, \hat{\rho}(K)$
 /// with Bartlett large-lag standard errors and 95% confidence bands.
+///
+/// Uses Sterbenz-anchored two-pass centering and power-of-two equilibration (scale-invariant
+/// across the full binary64 range), dispatching between 4-lag-blocked direct accumulation and
+/// real-packed FFT at the analytical $(T, L)$ crossover.
 ///
 /// When `adjusted` is `true`, uses unbiased autocovariance denominators $(n - k)$ instead of $n$,
 /// matching `statsmodels.tsa.stattools.acf(..., adjusted=...)`.
@@ -302,22 +568,28 @@ pub fn acf(x: &[f64], nlags: usize, adjusted: bool) -> SoResult<AcfResult> {
         )));
     }
 
-    let acov = autocovariance_fft(x);
-    let gamma0 = acov[0];
-    if gamma0 <= 1e-300 || !gamma0.is_finite() {
+    let Some((u, _)) = center_and_equilibrate_series(x) else {
+        return Err(SoError::InvalidInput(
+            "acf is undefined for a constant (zero-variance) series".to_owned(),
+        ));
+    };
+    let corr = correlate_centered_lags(&u, nlags);
+    let r0 = corr[0];
+    if r0 <= 0.0 || !r0.is_finite() {
         return Err(SoError::InvalidInput(
             "acf is undefined for a constant (zero-variance) series".to_owned(),
         ));
     }
 
     let nf = n as f64;
+    let inv_r0 = 1.0 / r0;
     let mut values = Vec::with_capacity(nlags + 1);
     values.push(1.0);
-    for (k, &gk) in acov.iter().enumerate().skip(1).take(nlags) {
+    for (k, &rk) in corr.iter().enumerate().skip(1) {
         let rho = if adjusted {
-            (gk * nf / ((n - k) as f64)) / gamma0
+            (rk * inv_r0) * (nf / ((n - k) as f64))
         } else {
-            gk / gamma0
+            rk * inv_r0
         };
         values.push(rho);
     }
@@ -351,7 +623,7 @@ pub fn acf(x: &[f64], nlags: usize, adjusted: bool) -> SoResult<AcfResult> {
 }
 
 /// Compute the sample partial autocorrelation function $\hat{\phi}_{kk}$ for $k = 0, \dots, K$
-/// via the exact Levinson–Durbin Yule–Walker recursion on FFT-computed autocovariances.
+/// via the exact Levinson–Durbin Yule–Walker recursion on equilibrated autocovariances.
 ///
 /// Guarantees positive-semidefinite Toeplitz denominators (`pacf[0] = 1.0`), matching
 /// `statsmodels.tsa.stattools.pacf(..., method="ywm")`.
@@ -367,17 +639,24 @@ pub fn pacf(x: &[f64], nlags: usize) -> SoResult<Vec<f64>> {
             "pacf requires nlags < x.len(), got nlags={nlags} for n={n}"
         )));
     }
-    let acov = autocovariance_fft(x);
-    if acov[0] <= 1e-300 || !acov[0].is_finite() {
+    let Some((u, _)) = center_and_equilibrate_series(x) else {
+        return Err(SoError::InvalidInput(
+            "pacf is undefined for a constant (zero-variance) series".to_owned(),
+        ));
+    };
+    let corr = correlate_centered_lags(&u, nlags);
+    let r0 = corr[0];
+    if r0 <= 0.0 || !r0.is_finite() {
         return Err(SoError::InvalidInput(
             "pacf is undefined for a constant (zero-variance) series".to_owned(),
         ));
     }
 
     let mut rho = Vec::with_capacity(nlags + 1);
-    let inv_g0 = 1.0 / acov[0];
-    for &g in acov.iter().take(nlags + 1) {
-        rho.push(g * inv_g0);
+    let inv_r0 = 1.0 / r0;
+    rho.push(1.0);
+    for &rk in corr.iter().skip(1) {
+        rho.push(rk * inv_r0);
     }
 
     let mut out = Vec::with_capacity(nlags + 1);
@@ -986,23 +1265,26 @@ fn adf_core(
     })
 }
 
-/// Hobijn–Franses–Ooms (1998) data-driven automatic Bartlett lag bandwidth (matching `statsmodels` `kpss(..., nlags="auto")`).
-fn kpss_auto_lags(resid: &[f64]) -> usize {
+/// Hobijn–Franses–Ooms (1998) data-driven automatic Bartlett lag bandwidth on already-centered
+/// equilibrated residuals (matching `statsmodels` `kpss(..., nlags="auto")`).
+fn kpss_auto_lags_equilibrated(resid: &[f64]) -> usize {
     let n = resid.len();
     let nf = n as f64;
-    let n_lags = (nf.powf(2.0 / 9.0)).floor() as usize;
-    let acov = autocovariance_fft(resid);
+    let n_lags = ((nf.powf(2.0 / 9.0)).floor() as usize).min(n.saturating_sub(1));
+    let corr = correlate_centered_lags(resid, n_lags);
 
-    let mut s0 = acov[0];
-    let mut s1 = 0.0_f64;
-    for (j, &gj) in acov.iter().enumerate().skip(1).take(n_lags) {
-        s0 += 2.0 * gj;
-        s1 += 2.0 * (j as f64) * gj;
+    let mut s0 = NeumaierSum::new();
+    s0.add(corr[0]);
+    let mut s1 = NeumaierSum::new();
+    for (j, &rj) in corr.iter().enumerate().skip(1) {
+        s0.add(2.0 * rj);
+        s1.add(2.0 * (j as f64) * rj);
     }
-    if s0.abs() <= 1e-300 {
+    let s0_val = s0.sum();
+    if s0_val.abs() <= 1e-300 * corr[0].abs().max(1.0) {
         return 0;
     }
-    let gamma_hat = s1 / s0;
+    let gamma_hat = s1.sum() / s0_val;
     let bw = 1.1447 * (gamma_hat * gamma_hat * nf).cbrt();
     if bw.is_finite() && bw >= 0.0 {
         (bw.floor() as usize).min(n.saturating_sub(1))
@@ -1011,23 +1293,99 @@ fn kpss_auto_lags(resid: &[f64]) -> usize {
     }
 }
 
-/// Newey–West Bartlett long-run variance estimator
-/// $\hat{\lambda}^2(L) = \hat{\gamma}_0 + 2 \sum_{\ell=1}^{L} \left(1 - \frac{\ell}{L+1}\right) \hat{\gamma}_\ell$.
-fn bartlett_lrv(resid: &[f64], lags: usize) -> SoResult<f64> {
-    let n = resid.len();
+/// Fast 4-lag-blocked Newey–West Bartlett long-run variance estimator on equilibrated residuals
+/// `e` with precomputed $\hat{\gamma}_0 = \frac{1}{n}\sum_t e_t^2$.
+///
+/// Falls back to exact `safe_compensated_dot` replay whenever the Bartlett sum suffers severe
+/// cancellation ($\hat{\lambda}^2(L) \le 10^{-12} \hat{\gamma}_0$).
+fn bartlett_lrv_equilibrated(e: &[f64], gamma0: f64, lags: usize) -> SoResult<f64> {
+    let n = e.len();
+    let used = lags.min(n.saturating_sub(1));
+    if used == 0 {
+        return Ok(gamma0);
+    }
+
     let nf = n as f64;
-    let mut lrv = safe_norm_sq(resid)? / nf;
+    let inv_n = 1.0 / nf;
     let denom = (lags + 1) as f64;
-    for l in 1..=lags.min(n.saturating_sub(1)) {
-        let w = 1.0 - (l as f64) / denom;
-        let gl = safe_compensated_dot(&resid[l..], &resid[..(n - l)])?;
-        lrv += 2.0 * w * (gl / nf);
+    let mut lrv_acc = NeumaierSum::new();
+    lrv_acc.add(gamma0);
+
+    if use_direct_lag_correlation(n, used) {
+        let mut h = 1usize;
+        while h + 3 <= used {
+            let block = direct_correlate_4lag_block(e, h);
+            let w0 = 1.0 - (h as f64) / denom;
+            let w1 = 1.0 - ((h + 1) as f64) / denom;
+            let w2 = 1.0 - ((h + 2) as f64) / denom;
+            let w3 = 1.0 - ((h + 3) as f64) / denom;
+            lrv_acc.add(2.0 * w0 * (block[0] * inv_n));
+            lrv_acc.add(2.0 * w1 * (block[1] * inv_n));
+            lrv_acc.add(2.0 * w2 * (block[2] * inv_n));
+            lrv_acc.add(2.0 * w3 * (block[3] * inv_n));
+            h += 4;
+        }
+        while h <= used {
+            let gh = direct_correlate_single_lag(e, h);
+            let wh = 1.0 - (h as f64) / denom;
+            lrv_acc.add(2.0 * wh * (gh * inv_n));
+            h += 1;
+        }
+    } else {
+        let corr = correlate_fft_lags(e, used);
+        for (h, &gh) in corr.iter().enumerate().skip(1) {
+            let wh = 1.0 - (h as f64) / denom;
+            lrv_acc.add(2.0 * wh * (gh * inv_n));
+        }
+    }
+
+    let mut lrv = lrv_acc.sum();
+    if !lrv.is_finite() || lrv <= 1e-12 * gamma0 {
+        let mut exact_acc = NeumaierSum::new();
+        exact_acc.add(safe_norm_sq(e)? * inv_n);
+        for l in 1..=used {
+            let w = 1.0 - (l as f64) / denom;
+            let gl = safe_compensated_dot(&e[l..], &e[..(n - l)])?;
+            exact_acc.add(2.0 * w * (gl * inv_n));
+        }
+        lrv = exact_acc.sum();
     }
     Ok(lrv)
 }
 
+/// Newey–West Bartlett long-run variance estimator
+/// $\hat{\lambda}^2(L) = \hat{\gamma}_0 + 2 \sum_{\ell=1}^{L} \left(1 - \frac{\ell}{L+1}\right) \hat{\gamma}_\ell$.
+fn bartlett_lrv(resid: &[f64], lags: usize) -> SoResult<f64> {
+    let n = resid.len();
+    if n == 0 {
+        return Ok(0.0);
+    }
+    let nf = n as f64;
+    let max_abs = inf_norm(resid);
+    if max_abs == 0.0 {
+        return Ok(0.0);
+    }
+    if (1e-100..=1e100).contains(&max_abs) {
+        let gamma0 = direct_correlate_lag0(resid) / nf;
+        return bartlett_lrv_equilibrated(resid, gamma0, lags);
+    }
+    let mut lrv = NeumaierSum::new();
+    lrv.add(safe_norm_sq(resid)? / nf);
+    let denom = (lags + 1) as f64;
+    for l in 1..=lags.min(n.saturating_sub(1)) {
+        let w = 1.0 - (l as f64) / denom;
+        let gl = safe_compensated_dot(&resid[l..], &resid[..(n - l)])?;
+        lrv.add(2.0 * w * (gl / nf));
+    }
+    Ok(lrv.sum())
+}
+
 /// Run the Kwiatkowski–Phillips–Schmidt–Shin (KPSS, 1992) stationarity test
 /// ($H_0$: level- or trend-stationary vs. $H_1$: unit root), matching `statsmodels.tsa.stattools.kpss`.
+///
+/// Uses closed-form orthogonal two-pass detrending (zero OLS design allocation), power-of-two
+/// residual equilibration, fused cumulative-sum + $\hat{\gamma}_0$ pass, and 4-lag-blocked
+/// Bartlett long-run variance accumulation.
 ///
 /// When `lags` is `None`, applies the Hobijn–Franses–Ooms (1998) automatic Bartlett bandwidth.
 ///
@@ -1037,35 +1395,110 @@ fn bartlett_lrv(resid: &[f64], lags: usize) -> SoResult<f64> {
 pub fn kpss_test(x: &[f64], trend: KpssTrend, lags: Option<usize>) -> SoResult<KpssResult> {
     validate_series("kpss_test", x, 4)?;
     let n = x.len();
+    let nf = n as f64;
+
     let resid = match trend {
         KpssTrend::Level => {
-            let m = mean_slice(x);
-            x.iter().map(|&v| v - m).collect::<Vec<f64>>()
+            center_and_equilibrate_series(x)
+                .ok_or_else(|| {
+                    SoError::NumericalInstability(
+                        "kpss_test: non-positive long-run variance estimate".to_owned(),
+                    )
+                })?
+                .0
         }
         KpssTrend::Trend => {
-            let design = Mat::from_fn(n, 2, |t, col| if col == 0 { 1.0 } else { (t + 1) as f64 });
-            OlsModel::fit(design.as_ref(), x, None)?.residuals
+            let (mut e, max_abs_x_scaled) = center_and_equilibrate_series(x).ok_or_else(|| {
+                SoError::NumericalInstability(
+                    "kpss_test: non-positive long-run variance estimate".to_owned(),
+                )
+            })?;
+            let max_yc = inf_norm(&e);
+            // Exact orthogonal centered time axis c_t = t - (T - 1) / 2 with
+            // sum_t c_t = 0 and S_cc = T (T^2 - 1) / 12.
+            let half_nm1 = 0.5 * ((n - 1) as f64);
+            let s_cc = ((nf - 1.0) * nf * (nf + 1.0)) / 12.0;
+
+            let mut s_cy = NeumaierSum::new();
+            for (t, &val) in e.iter().enumerate() {
+                s_cy.add(((t as f64) - half_nm1) * val);
+            }
+            let beta1 = s_cy.sum() / s_cc;
+
+            // Second-pass orthogonal residual refinement (mean + slope correction).
+            let mut sum_r = NeumaierSum::new();
+            let mut sum_cr = NeumaierSum::new();
+            for (t, slot) in e.iter_mut().enumerate() {
+                let c = (t as f64) - half_nm1;
+                let r = *slot - beta1 * c;
+                *slot = r;
+                sum_r.add(r);
+                sum_cr.add(c * r);
+            }
+            let delta0 = sum_r.sum() / nf;
+            let delta1 = sum_cr.sum() / s_cc;
+
+            let max_e = if delta0 != 0.0 || delta1 != 0.0 {
+                let mut mx = 0.0_f64;
+                for (t, slot) in e.iter_mut().enumerate() {
+                    let c = (t as f64) - half_nm1;
+                    let r = (*slot - delta0) - delta1 * c;
+                    *slot = r;
+                    let ar = r.abs();
+                    if ar > mx {
+                        mx = ar;
+                    }
+                }
+                mx
+            } else {
+                inf_norm(&e)
+            };
+
+            // Reject pure linear trends whose residuals are pure IEEE-754 input quantization
+            // or detrending floating-point roundoff.
+            let roundoff_floor =
+                (64.0 * f64::EPSILON * max_yc).max(4.0 * f64::EPSILON * max_abs_x_scaled);
+            if !max_e.is_finite() || max_e <= roundoff_floor {
+                return Err(SoError::NumericalInstability(
+                    "kpss_test: non-positive long-run variance estimate".to_owned(),
+                ));
+            }
+            if max_e < 0.25 {
+                scale_slice_pow2_in_place(&mut e, -pow2_exponent(max_e));
+            }
+            e
         }
     };
 
     let used_lags = match lags {
         Some(l) => l.min(n - 1),
-        None => kpss_auto_lags(&resid),
+        None => kpss_auto_lags_equilibrated(&resid),
     };
-    let lrv = bartlett_lrv(&resid, used_lags)?;
-    if lrv <= 1e-300 || !lrv.is_finite() {
+
+    // Fused pass: compensated cumulative partial sums S_t, sum_t S_t^2, and gamma0.
+    let mut partial = NeumaierSum::new();
+    let mut sum_sq = NeumaierSum::new();
+    let mut sum_e2 = NeumaierSum::new();
+    for &val in &resid {
+        partial.add(val);
+        let s = partial.sum();
+        sum_sq.add(s * s);
+        sum_e2.add(val * val);
+    }
+    let gamma0 = sum_e2.sum() / nf;
+    if gamma0 <= 0.0 || !gamma0.is_finite() {
         return Err(SoError::NumericalInstability(
             "kpss_test: non-positive long-run variance estimate".to_owned(),
         ));
     }
 
-    let mut partial = 0.0_f64;
-    let mut sum_sq = NeumaierSum::new();
-    for &e in &resid {
-        partial += e;
-        sum_sq.add(partial * partial);
+    let lrv = bartlett_lrv_equilibrated(&resid, gamma0, used_lags)?;
+    if lrv <= 1e-300 * gamma0 || !lrv.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "kpss_test: non-positive long-run variance estimate".to_owned(),
+        ));
     }
-    let nf = n as f64;
+
     let stat = sum_sq.sum() / (nf * nf * lrv);
 
     let (critical_values, cv_grid) = match trend {

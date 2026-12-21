@@ -5,8 +5,9 @@
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, validate_finite_slice, validate_positive};
 use so_linalg::{
-    CholeskySolver, ColMut, ColPivQrSolver, LuSolver, Mat, MatRef, ProductWorkspace, SvdSolver,
-    Workspace, axpy, col_ref_from_slice, col_to_vec, l2_norm, mat_axpy_in_place,
+    CholeskySolver, ColMut, ColPivQrSolver, LuSolver, Mat, MatRef, Par, ProductWorkspace,
+    SvdSolver, Workspace, axpy, col_ref_from_slice, col_to_vec, gram_xtx, gram_xtx_with_par,
+    l2_norm, mat_axpy_in_place, solve_lower_in_place, solve_lower_transpose_in_place, symv_into,
     syrk_plus_diag_into, validate_finite_mat,
 };
 
@@ -135,21 +136,45 @@ pub struct QpResult {
 // ============================================================================
 
 /// Factor a symmetric positive (semi-)definite matrix using diagonal-relative
-/// Tikhonov regularization so large active-set weights do not pollute $O(1)$ rows.
-fn factor_regularized_spd(m_unreg: MatRef<'_, f64>) -> SoResult<CholeskySolver> {
+/// Tikhonov regularization into caller-owned `work` (zero copy on unshifted fast path).
+///
+/// Returns `(chol, used_shift)`.
+fn factor_regularized_spd_into(
+    m_unreg: MatRef<'_, f64>,
+    work: &mut Mat<f64>,
+) -> SoResult<(CholeskySolver, f64)> {
     let n = m_unreg.nrows();
-    let shifts = [0.0, 1e-13, 1e-11, 1e-9, 1e-7, 1e-5, 1e-3];
-
-    let mut work = m_unreg.to_owned_mat();
-    for &shift in &shifts {
-        if shift > 0.0 {
-            for i in 0..n {
-                let diag = m_unreg[(i, i)];
-                work[(i, i)] = diag + shift * diag.abs().max(1.0);
-            }
+    let factor_mat = |mat: MatRef<'_, f64>| -> SoResult<CholeskySolver> {
+        if n <= 192 {
+            CholeskySolver::factor_with_par(mat, Par::Seq)
+        } else {
+            CholeskySolver::factor(mat)
         }
-        if let Ok(chol) = CholeskySolver::factor(work.as_ref()) {
-            return Ok(chol);
+    };
+
+    if let Ok(chol) = factor_mat(m_unreg) {
+        return Ok((chol, 0.0));
+    }
+
+    if let (Some(src), Some(dst)) = (
+        m_unreg.try_as_col_major_slice(),
+        work.try_as_col_major_slice_mut(),
+    ) {
+        dst.copy_from_slice(src);
+    } else {
+        work.as_mut()
+            .copy_from(m_unreg)
+            .map_err(so_linalg::map_error)?;
+    }
+
+    let shifts = [1e-13, 1e-11, 1e-9, 1e-7, 1e-5, 1e-3];
+    for &shift in &shifts {
+        for i in 0..n {
+            let diag = m_unreg[(i, i)];
+            work[(i, i)] = diag + shift * diag.abs().max(1.0);
+        }
+        if let Ok(chol) = factor_mat(work.as_ref()) {
+            return Ok((chol, shift));
         }
     }
     Err(SoError::SingularMatrix(
@@ -157,20 +182,87 @@ fn factor_regularized_spd(m_unreg: MatRef<'_, f64>) -> SoResult<CholeskySolver> 
     ))
 }
 
-fn solve_spd_refined(
-    chol: &CholeskySolver,
-    m_unreg: MatRef<'_, f64>,
+/// Factor a symmetric positive (semi-)definite matrix using diagonal-relative
+/// Tikhonov regularization so large active-set weights do not pollute $O(1)$ rows.
+fn factor_regularized_spd(m_unreg: MatRef<'_, f64>) -> SoResult<CholeskySolver> {
+    let n = m_unreg.nrows();
+    let mut work = Mat::<f64>::zeros(n, n);
+    let (chol, _) = factor_regularized_spd_into(m_unreg, &mut work)?;
+    Ok(chol)
+}
+
+struct SpdFactor<'a> {
+    chol: &'a CholeskySolver,
+    used_shift: f64,
+    m_unreg: MatRef<'a, f64>,
+}
+
+/// Solve `M x = rhs` via fast in-place triangular solves when well-conditioned and unshifted,
+/// automatically escalating to EFT `chol.solve_refined_into` when regularized, ill-conditioned
+/// (`max L_ii / min L_ii > 1e5`), or when the standard residual exceeds `1e-11 * ||rhs||_2`.
+fn solve_spd_adaptive_into(
+    spd: &SpdFactor<'_>,
     rhs: &[f64],
+    out: &mut [f64],
+    res_buf: &mut [f64],
     ws: &mut Workspace,
-) -> SoResult<Vec<f64>> {
-    let mut x = vec![0.0_f64; rhs.len()];
-    chol.solve_refined_into(
-        m_unreg,
-        col_ref_from_slice(rhs),
-        ColMut::from_slice_mut(&mut x),
-        ws,
-    )?;
-    Ok(x)
+) -> SoResult<()> {
+    let l = spd.chol.lower_factor();
+    let m = rhs.len();
+    let mut needs_refine = spd.used_shift > 0.0;
+    if !needs_refine {
+        let mut l_min = f64::INFINITY;
+        let mut l_max = 0.0_f64;
+        for i in 0..m {
+            let d = l[(i, i)].abs();
+            if d < l_min {
+                l_min = d;
+            }
+            if d > l_max {
+                l_max = d;
+            }
+        }
+        needs_refine =
+            !l_min.is_finite() || !l_max.is_finite() || l_min <= 0.0 || l_max > 1e5 * l_min;
+    }
+
+    if needs_refine {
+        return spd.chol.solve_refined_into(
+            spd.m_unreg,
+            col_ref_from_slice(rhs),
+            ColMut::from_slice_mut(out),
+            ws,
+        );
+    }
+
+    out.copy_from_slice(rhs);
+    solve_lower_in_place(l, out)?;
+    solve_lower_transpose_in_place(l, out)?;
+
+    let fast_ok = out.iter().all(|v| v.is_finite()) && {
+        res_buf.copy_from_slice(rhs);
+        symv_into(1.0, res_buf, -1.0, spd.m_unreg, out).is_ok()
+    };
+    if !fast_ok {
+        return spd.chol.solve_refined_into(
+            spd.m_unreg,
+            col_ref_from_slice(rhs),
+            ColMut::from_slice_mut(out),
+            ws,
+        );
+    }
+
+    let res_norm = l2_norm(res_buf);
+    let rhs_norm = l2_norm(rhs);
+    if !res_norm.is_finite() || (rhs_norm > 0.0 && res_norm > 1e-11 * rhs_norm) {
+        spd.chol.solve_refined_into(
+            spd.m_unreg,
+            col_ref_from_slice(rhs),
+            ColMut::from_slice_mut(out),
+            ws,
+        )?;
+    }
+    Ok(())
 }
 
 fn max_positive_step(v: &[f64], dv: &[f64]) -> f64 {
@@ -194,66 +286,109 @@ struct LpKktStep {
     dx: Vec<f64>,
     dy: Vec<f64>,
     ds: Vec<f64>,
+    at_dy: Vec<f64>,
+}
+
+impl LpKktStep {
+    fn new(m: usize, n: usize) -> Self {
+        Self {
+            dx: vec![0.0_f64; n],
+            dy: vec![0.0_f64; m],
+            ds: vec![0.0_f64; n],
+            at_dy: vec![0.0_f64; n],
+        }
+    }
+}
+
+struct LpScratch {
+    work_mat: Mat<f64>,
+    v: Vec<f64>,
+    av: Vec<f64>,
+    rhs: Vec<f64>,
+    res_buf: Vec<f64>,
+    aff: LpKktStep,
+    cor: LpKktStep,
+}
+
+impl LpScratch {
+    fn new(m: usize, n: usize) -> Self {
+        Self {
+            work_mat: Mat::<f64>::zeros(m, m),
+            v: vec![0.0_f64; n],
+            av: vec![0.0_f64; m],
+            rhs: vec![0.0_f64; m],
+            res_buf: vec![0.0_f64; m],
+            aff: LpKktStep::new(m, n),
+            cor: LpKktStep::new(m, n),
+        }
+    }
 }
 
 struct LpFactorContext<'a> {
-    a: MatRef<'a, f64>,
-    m_unreg: MatRef<'a, f64>,
-    chol: &'a CholeskySolver,
+    a_ref: MatRef<'a, f64>,
+    at_ref: MatRef<'a, f64>,
+    spd: SpdFactor<'a>,
     d: &'a [f64],
     s: &'a [f64],
 }
 
-fn solve_lp_kkt(
-    ctx: &LpFactorContext<'_>,
-    rp: &[f64],
-    rd: &[f64],
-    rc: &[f64],
-    ws: &mut Workspace,
-) -> SoResult<LpKktStep> {
-    let m = ctx.a.nrows();
-    let n = ctx.a.ncols();
+struct LpResiduals<'a> {
+    rp: &'a [f64],
+    rd: &'a [f64],
+    rc: &'a [f64],
+}
 
+struct LpKktWork<'a> {
+    v: &'a mut [f64],
+    av: &'a mut [f64],
+    rhs: &'a mut [f64],
+    res_buf: &'a mut [f64],
+}
+
+fn solve_lp_kkt_into(
+    ctx: &LpFactorContext<'_>,
+    res: &LpResiduals<'_>,
+    work: &mut LpKktWork<'_>,
+    step: &mut LpKktStep,
+    ws: &mut Workspace,
+) -> SoResult<()> {
     // v = D * r_d - S^{-1} * r_c, rhs = r_p + A * v
-    let mut v = vec![0.0_f64; n];
-    for (((vi, &di), &rdi), (&rci, &si)) in v
+    for (((vi, &di), &rdi), (&rci, &si)) in work
+        .v
         .iter_mut()
         .zip(ctx.d.iter())
-        .zip(rd.iter())
-        .zip(rc.iter().zip(ctx.s.iter()))
+        .zip(res.rd.iter())
+        .zip(res.rc.iter().zip(ctx.s.iter()))
     {
         *vi = di * rdi - rci / si.max(1e-30);
     }
 
-    let mut av = vec![0.0_f64; m];
-    so_linalg::mat_vec_mul_into(ctx.a, &v, &mut av)?;
-    let mut rhs = rp.to_vec();
-    axpy(1.0, &av, &mut rhs)?;
+    so_linalg::mat_vec_mul_into(ctx.a_ref, work.v, work.av)?;
+    for ((rhsi, &rpi), &avi) in work.rhs.iter_mut().zip(res.rp.iter()).zip(work.av.iter()) {
+        *rhsi = rpi + avi;
+    }
 
-    let dy = solve_spd_refined(ctx.chol, ctx.m_unreg, &rhs, ws)?;
+    solve_spd_adaptive_into(&ctx.spd, work.rhs, &mut step.dy, work.res_buf, ws)?;
+    so_linalg::mat_vec_mul_into(ctx.at_ref, &step.dy, &mut step.at_dy)?;
 
-    let mut at_dy = vec![0.0_f64; n];
-    so_linalg::mat_vec_mul_into(ctx.a.transpose(), &dy, &mut at_dy)?;
-
-    let mut ds = vec![0.0_f64; n];
-    let mut dx = vec![0.0_f64; n];
-    for (((dsi, dxi), (&rdi, &at_i)), ((&di, &rci), &si)) in ds
+    for (((dsi, dxi), (&rdi, &at_i)), ((&di, &rci), &si)) in step
+        .ds
         .iter_mut()
-        .zip(dx.iter_mut())
-        .zip(rd.iter().zip(at_dy.iter()))
-        .zip(ctx.d.iter().zip(rc.iter()).zip(ctx.s.iter()))
+        .zip(step.dx.iter_mut())
+        .zip(res.rd.iter().zip(step.at_dy.iter()))
+        .zip(ctx.d.iter().zip(res.rc.iter()).zip(ctx.s.iter()))
     {
         *dsi = rdi - at_i;
         *dxi = di * (at_i - rdi) + rci / si.max(1e-30);
     }
 
-    Ok(LpKktStep { dx, dy, ds })
+    Ok(())
 }
 
 /// Solve a standard-form Linear Program
 /// $$\min_{x \in \mathbb{R}^n} c^\top x \quad \text{s.t.} \quad A x = b, \; x \ge 0$$
 /// via Mehrotra's predictor-corrector primal-dual interior-point method with
-/// regularized Cholesky normal equations $A D A^\top$ and iterative refinement.
+/// regularized Cholesky normal equations $A D A^\top$ and adaptive iterative refinement.
 ///
 /// # Errors
 ///
@@ -292,19 +427,50 @@ pub fn solve_lp(
     validate_finite_slice("c", c)?;
     validate_finite_slice("b", b)?;
 
-    // Mehrotra (1992) starting point heuristic via A A^T
-    let mut ws = Workspace::new();
-    let aat = so_linalg::gram_xtx(a.transpose())?;
-    let aat_chol = factor_regularized_spd(aat.as_ref())?;
-    let u = solve_spd_refined(&aat_chol, aat.as_ref(), b, &mut ws)?;
-    let mut x = vec![0.0_f64; n];
-    so_linalg::mat_vec_mul_into(a.transpose(), &u, &mut x)?;
+    // Ensure contiguous column-major A^T (n x m) once: zero-copy when `a` is C-order RowMajor,
+    // single materialization when `a` is F-order ColMajor.
+    let at_owned = if a.transpose().try_as_col_major_slice().is_some() {
+        None
+    } else {
+        Some(a.transpose().to_owned_mat())
+    };
+    let at_ref = match &at_owned {
+        Some(m) => m.as_ref(),
+        None => a.transpose(),
+    };
+    let a_ref = at_ref.transpose();
 
-    let mut ac = vec![0.0_f64; m];
-    so_linalg::mat_vec_mul_into(a, c, &mut ac)?;
-    let mut y = solve_spd_refined(&aat_chol, aat.as_ref(), &ac, &mut ws)?;
+    let mut scratch = LpScratch::new(m, n);
+    let mut ws = Workspace::new();
+
+    // Mehrotra (1992) starting point heuristic via A A^T
+    let aat = if m <= 192 && m.saturating_mul(m).saturating_mul(n) < 4_000_000 {
+        gram_xtx_with_par(at_ref, Par::Seq)?
+    } else {
+        gram_xtx(at_ref)?
+    };
+    let (aat_chol, aat_shift) = factor_regularized_spd_into(aat.as_ref(), &mut scratch.work_mat)?;
+    let aat_spd = SpdFactor {
+        chol: &aat_chol,
+        used_shift: aat_shift,
+        m_unreg: aat.as_ref(),
+    };
+
+    solve_spd_adaptive_into(&aat_spd, b, &mut scratch.av, &mut scratch.res_buf, &mut ws)?;
+    let mut x = vec![0.0_f64; n];
+    so_linalg::mat_vec_mul_into(at_ref, &scratch.av, &mut x)?;
+
+    so_linalg::mat_vec_mul_into(a_ref, c, &mut scratch.rhs)?;
+    let mut y = vec![0.0_f64; m];
+    solve_spd_adaptive_into(
+        &aat_spd,
+        &scratch.rhs,
+        &mut y,
+        &mut scratch.res_buf,
+        &mut ws,
+    )?;
     let mut at_y = vec![0.0_f64; n];
-    so_linalg::mat_vec_mul_into(a.transpose(), &y, &mut at_y)?;
+    so_linalg::mat_vec_mul_into(at_ref, &y, &mut at_y)?;
     let mut s: Vec<f64> = c
         .iter()
         .zip(at_y.iter())
@@ -335,6 +501,8 @@ pub fn solve_lp(
 
     let b_norm = l2_norm(b);
     let c_norm = l2_norm(c);
+    let x_div_bound = 1e15 * (1.0 + b_norm);
+    let y_div_bound = 1e15 * (1.0 + c_norm);
 
     let mut ax = vec![0.0_f64; m];
     let mut rp = vec![0.0_f64; m];
@@ -350,10 +518,14 @@ pub fn solve_lp(
     let mut dual_residual = f64::INFINITY;
     let mut duality_gap = f64::INFINITY;
     let mut complementarity = f64::INFINITY;
+    let mut at_y_stale = false;
 
     for iter in 0..config.max_iter {
-        so_linalg::mat_vec_mul_into(a, &x, &mut ax)?;
-        so_linalg::mat_vec_mul_into(a.transpose(), &y, &mut at_y)?;
+        so_linalg::mat_vec_mul_into(a_ref, &x, &mut ax)?;
+        if iter > 0 && iter.is_multiple_of(8) {
+            so_linalg::mat_vec_mul_into(at_ref, &y, &mut at_y)?;
+            at_y_stale = false;
+        }
         for ((rpi, &bi), &axi) in rp.iter_mut().zip(b.iter()).zip(ax.iter()) {
             *rpi = bi - axi;
         }
@@ -375,13 +547,28 @@ pub fn solve_lp(
             && duality_gap <= config.tol
             && mu <= config.tol
         {
-            iterations = iter;
-            status = OptimStatus::Converged;
-            break;
+            if at_y_stale {
+                so_linalg::mat_vec_mul_into(at_ref, &y, &mut at_y)?;
+                for (((rdi, &ci), &ay), &si) in
+                    rd.iter_mut().zip(c.iter()).zip(at_y.iter()).zip(s.iter())
+                {
+                    *rdi = ci - ay - si;
+                }
+                dual_residual = l2_norm(&rd) / (1.0 + c_norm);
+            }
+            if dual_residual <= config.tol {
+                iterations = iter;
+                status = OptimStatus::Converged;
+                break;
+            }
         }
         iterations = iter + 1;
 
-        if !p_obj.is_finite() || !d_obj.is_finite() || l2_norm(&x) > 1e15 || l2_norm(&y) > 1e15 {
+        if !p_obj.is_finite()
+            || !d_obj.is_finite()
+            || l2_norm(&x) > x_div_bound
+            || l2_norm(&y) > y_div_bound
+        {
             status = OptimStatus::Stagnated;
             break;
         }
@@ -391,15 +578,21 @@ pub fn solve_lp(
         }
 
         // Form M = A diag(d) A^T (symmetric m x m)
-        gram.weighted_into(&mut m_mat, a.transpose(), &d)?;
-        let Ok(chol) = factor_regularized_spd(m_mat.as_ref()) else {
+        gram.weighted_into(&mut m_mat, at_ref, &d)?;
+        let Ok((chol, used_shift)) =
+            factor_regularized_spd_into(m_mat.as_ref(), &mut scratch.work_mat)
+        else {
             status = OptimStatus::Stagnated;
             break;
         };
         let ctx = LpFactorContext {
-            a,
-            m_unreg: m_mat.as_ref(),
-            chol: &chol,
+            a_ref,
+            at_ref,
+            spd: SpdFactor {
+                chol: &chol,
+                used_shift,
+                m_unreg: m_mat.as_ref(),
+            },
             d: &d,
             s: &s,
         };
@@ -408,17 +601,33 @@ pub fn solve_lp(
         for ((rci, &xi), &si) in rc.iter_mut().zip(x.iter()).zip(s.iter()) {
             *rci = -xi * si;
         }
-        let Ok(aff) = solve_lp_kkt(&ctx, &rp, &rd, &rc, &mut ws) else {
+        let aff_ok = {
+            let mut kkt_work = LpKktWork {
+                v: &mut scratch.v,
+                av: &mut scratch.av,
+                rhs: &mut scratch.rhs,
+                res_buf: &mut scratch.res_buf,
+            };
+            let res = LpResiduals {
+                rp: &rp,
+                rd: &rd,
+                rc: &rc,
+            };
+            solve_lp_kkt_into(&ctx, &res, &mut kkt_work, &mut scratch.aff, &mut ws).is_ok()
+        };
+        if !aff_ok {
             status = OptimStatus::Stagnated;
             break;
-        };
+        }
 
-        let alpha_p_aff = max_positive_step(&x, &aff.dx);
-        let alpha_d_aff = max_positive_step(&s, &aff.ds);
+        let alpha_p_aff = max_positive_step(&x, &scratch.aff.dx);
+        let alpha_d_aff = max_positive_step(&s, &scratch.aff.ds);
 
         let mut mu_aff = 0.0_f64;
-        for ((&xi, &dxi), (&si, &dsi)) in
-            x.iter().zip(aff.dx.iter()).zip(s.iter().zip(aff.ds.iter()))
+        for ((&xi, &dxi), (&si, &dsi)) in x
+            .iter()
+            .zip(scratch.aff.dx.iter())
+            .zip(s.iter().zip(scratch.aff.ds.iter()))
         {
             mu_aff += (xi + alpha_p_aff * dxi) * (si + alpha_d_aff * dsi);
         }
@@ -429,23 +638,37 @@ pub fn solve_lp(
             0.0
         };
 
-        // Corrector + centering step (reusing Cholesky factor)
+        // Corrector + centering step (reusing Cholesky factor and zero heap allocations)
         for (((rci, (&xi, &si)), &dxi), &dsi) in rc
             .iter_mut()
             .zip(x.iter().zip(s.iter()))
-            .zip(aff.dx.iter())
-            .zip(aff.ds.iter())
+            .zip(scratch.aff.dx.iter())
+            .zip(scratch.aff.ds.iter())
         {
             *rci = -xi * si - dxi * dsi + sigma * mu;
         }
-        let Ok(step) = solve_lp_kkt(&ctx, &rp, &rd, &rc, &mut ws) else {
+        let cor_ok = {
+            let mut kkt_work = LpKktWork {
+                v: &mut scratch.v,
+                av: &mut scratch.av,
+                rhs: &mut scratch.rhs,
+                res_buf: &mut scratch.res_buf,
+            };
+            let res = LpResiduals {
+                rp: &rp,
+                rd: &rd,
+                rc: &rc,
+            };
+            solve_lp_kkt_into(&ctx, &res, &mut kkt_work, &mut scratch.cor, &mut ws).is_ok()
+        };
+        if !cor_ok {
             status = OptimStatus::Stagnated;
             break;
-        };
+        }
 
         let eta = config.step_fraction;
-        let alpha_p = (eta * max_positive_step(&x, &step.dx)).min(1.0);
-        let alpha_d = (eta * max_positive_step(&s, &step.ds)).min(1.0);
+        let alpha_p = (eta * max_positive_step(&x, &scratch.cor.dx)).min(1.0);
+        let alpha_d = (eta * max_positive_step(&s, &scratch.cor.ds)).min(1.0);
 
         if alpha_p <= 1e-15 && alpha_d <= 1e-15 {
             status = OptimStatus::Stagnated;
@@ -454,13 +677,15 @@ pub fn solve_lp(
 
         for ((xi, &dxi), (si, &dsi)) in x
             .iter_mut()
-            .zip(step.dx.iter())
-            .zip(s.iter_mut().zip(step.ds.iter()))
+            .zip(scratch.cor.dx.iter())
+            .zip(s.iter_mut().zip(scratch.cor.ds.iter()))
         {
             *xi = (*xi + alpha_p * dxi).max(1e-30);
             *si = (*si + alpha_d * dsi).max(1e-30);
         }
-        axpy(alpha_d, &step.dy, &mut y)?;
+        axpy(alpha_d, &scratch.cor.dy, &mut y)?;
+        axpy(alpha_d, &scratch.cor.at_dy, &mut at_y)?;
+        at_y_stale = true;
     }
 
     let objective = vec_dot(c, &x)?;
@@ -1858,5 +2083,243 @@ mod tests {
         assert!((res_in.x[0] - 0.5).abs() < 1e-10);
         assert!((res_in.x[1] - 0.5).abs() < 1e-10);
         assert!((res_in.z[0] - 1.5).abs() < 1e-10);
+    }
+
+    /// Independent textbook LP KKT verifier (scalar loops, zero shared IPM helpers).
+    fn verify_lp_kkt_independently(
+        c: &[f64],
+        a: MatRef<'_, f64>,
+        b: &[f64],
+        res: &LpResult,
+        tol: f64,
+    ) {
+        let m = a.nrows();
+        let n = a.ncols();
+        assert!(res.converged, "LP failed to converge: {:?}", res.status);
+        assert_eq!(res.x.len(), n);
+        assert_eq!(res.y.len(), m);
+        assert_eq!(res.s.len(), n);
+
+        // Primal feasibility: A x = b, x >= 0.
+        let mut rp_sq = 0.0_f64;
+        let mut b_sq = 0.0_f64;
+        for (i, &bi) in b.iter().enumerate() {
+            let mut ax_i = 0.0_f64;
+            for (j, &xj) in res.x.iter().enumerate() {
+                ax_i += a[(i, j)] * xj;
+            }
+            let r = bi - ax_i;
+            rp_sq += r * r;
+            b_sq += bi * bi;
+        }
+        let p_res = rp_sq.sqrt() / (1.0 + b_sq.sqrt());
+        assert!(p_res <= tol, "independent primal residual={p_res:.3e}");
+        assert!(
+            res.x.iter().all(|&xi| xi.is_finite() && xi >= -1e-12),
+            "primal non-negativity violated"
+        );
+
+        // Dual feasibility: A^T y + s = c, s >= 0.
+        let mut rd_sq = 0.0_f64;
+        let mut c_sq = 0.0_f64;
+        for (j, &cj) in c.iter().enumerate() {
+            let mut aty_j = 0.0_f64;
+            for (i, &yi) in res.y.iter().enumerate() {
+                aty_j += a[(i, j)] * yi;
+            }
+            let r = cj - aty_j - res.s[j];
+            rd_sq += r * r;
+            c_sq += cj * cj;
+        }
+        let d_res = rd_sq.sqrt() / (1.0 + c_sq.sqrt());
+        assert!(d_res <= tol, "independent dual residual={d_res:.3e}");
+        assert!(
+            res.s.iter().all(|&si| si.is_finite() && si >= -1e-12),
+            "dual slack non-negativity violated"
+        );
+
+        // Strong duality & complementary slackness.
+        let p_obj: f64 = c.iter().zip(res.x.iter()).map(|(&ci, &xi)| ci * xi).sum();
+        let d_obj: f64 = b.iter().zip(res.y.iter()).map(|(&bi, &yi)| bi * yi).sum();
+        let gap = (p_obj - d_obj).abs() / (1.0 + p_obj.abs() + d_obj.abs());
+        assert!(gap <= tol, "independent duality gap={gap:.3e}");
+        let mu: f64 = res
+            .x
+            .iter()
+            .zip(res.s.iter())
+            .map(|(&xi, &si)| xi * si)
+            .sum::<f64>()
+            / (n as f64);
+        assert!(mu <= tol, "independent complementarity={mu:.3e}");
+    }
+
+    #[test]
+    fn solve_lp_c_and_f_order_exact_kkt_and_parity() -> SoResult<()> {
+        let m = 40usize;
+        let n_orig = 80usize;
+        let n = n_orig + m;
+        let mut rng = so_core::SoRng::seed(202640);
+
+        let mut a_row_data = vec![0.0_f64; m * n];
+        let mut x_feas = vec![0.0_f64; n_orig];
+        for xi in &mut x_feas {
+            *xi = 0.2 + 1.3 * rng.next_f64();
+        }
+        let mut b = vec![0.0_f64; m];
+        for i in 0..m {
+            let mut sum = 0.2 + 1.3 * rng.next_f64();
+            for j in 0..n_orig {
+                let v = 0.1 + 1.9 * rng.next_f64();
+                a_row_data[i * n + j] = v;
+                sum += v * x_feas[j];
+            }
+            a_row_data[i * n + (n_orig + i)] = 1.0;
+            b[i] = sum;
+        }
+        let mut c = vec![0.0_f64; n];
+        for cj in c.iter_mut().take(n_orig) {
+            *cj = -(1.0 + 9.0 * rng.next_f64());
+        }
+
+        let a_row = so_linalg::mat_ref_row_major(&a_row_data, m, n)?;
+        let a_col = mat_from_row_major(&a_row_data, m, n)?;
+        let cfg = IpmConfig {
+            tol: 1e-10,
+            ..IpmConfig::default()
+        };
+
+        let res_row = solve_lp(&c, a_row, &b, &cfg)?;
+        let res_col = solve_lp(&c, a_col.as_ref(), &b, &cfg)?;
+
+        verify_lp_kkt_independently(&c, a_row, &b, &res_row, 1e-10);
+        verify_lp_kkt_independently(&c, a_col.as_ref(), &b, &res_col, 1e-10);
+
+        let obj_scale = res_row.objective.abs().max(1.0);
+        assert!(
+            (res_row.objective - res_col.objective).abs() <= 1e-10 * obj_scale,
+            "C vs F objective mismatch: {} vs {}",
+            res_row.objective,
+            res_col.objective
+        );
+        for (j, (&xr, &xc)) in res_row.x.iter().zip(res_col.x.iter()).enumerate() {
+            assert!(
+                (xr - xc).abs() <= 1e-8 * xr.abs().max(1.0),
+                "C vs F x[{j}] mismatch: {xr} vs {xc}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn solve_lp_rank_deficient_degenerate_extreme_scales_and_errors() -> SoResult<()> {
+        let cfg = IpmConfig {
+            tol: 1e-10,
+            ..IpmConfig::default()
+        };
+
+        // 1. Rank-deficient / redundant equality rows trigger Tikhonov shift + `solve_refined_into`.
+        //    Base problem: min -3 x0 - 2 x1 s.t. x0 + x1 + s0 = 4, 2 x0 + x1 + s1 = 5, x >= 0
+        //    Add redundant row 2 = row 0 + row 1 and row 3 = 2*row 0 - row 1.
+        let c_red = [-3.0, -2.0, 0.0, 0.0];
+        let a_red_data = [
+            1.0, 1.0, 1.0, 0.0, // row 0
+            2.0, 1.0, 0.0, 1.0, // row 1
+            3.0, 2.0, 1.0, 1.0, // row 0 + row 1
+            0.0, 1.0, 2.0, -1.0, // 2*row 0 - row 1
+        ];
+        let b_red = [4.0, 5.0, 9.0, 3.0];
+        let a_red = mat_from_row_major(&a_red_data, 4, 4)?;
+        let mut work_chk = Mat::<f64>::zeros(4, 4);
+        let aat_red = gram_xtx(a_red.as_ref().transpose())?;
+        let (_, shift_used) = factor_regularized_spd_into(aat_red.as_ref(), &mut work_chk)?;
+        assert!(
+            shift_used > 0.0,
+            "redundant A A^T must trigger positive Tikhonov shift"
+        );
+        let res_red = solve_lp(&c_red, a_red.as_ref(), &b_red, &cfg)?;
+        verify_lp_kkt_independently(&c_red, a_red.as_ref(), &b_red, &res_red, 1e-10);
+        assert!((res_red.x[0] - 1.0).abs() < 1e-9);
+        assert!((res_red.x[1] - 3.0).abs() < 1e-9);
+        assert!((res_red.objective - (-9.0)).abs() < 1e-9);
+
+        // 2. Degenerate vertex: 3 inequalities simultaneously tight at (x0, x1) = (1, 1):
+        //    x0 + x1 <= 2, 2 x0 + x1 <= 3, x0 + 2 x1 <= 3, min -x0 - x1 => obj = -2.
+        let c_deg = [-1.0, -1.0, 0.0, 0.0, 0.0];
+        let a_deg_data = [
+            1.0, 1.0, 1.0, 0.0, 0.0, //
+            2.0, 1.0, 0.0, 1.0, 0.0, //
+            1.0, 2.0, 0.0, 0.0, 1.0, //
+        ];
+        let a_deg = so_linalg::mat_ref_row_major(&a_deg_data, 3, 5)?;
+        let b_deg = [2.0, 3.0, 3.0];
+        let res_deg = solve_lp(&c_deg, a_deg, &b_deg, &cfg)?;
+        verify_lp_kkt_independently(&c_deg, a_deg, &b_deg, &res_deg, 1e-10);
+        assert!((res_deg.x[0] - 1.0).abs() < 1e-9);
+        assert!((res_deg.x[1] - 1.0).abs() < 1e-9);
+        assert!((res_deg.objective - (-2.0)).abs() < 1e-9);
+
+        // 3. Extreme cost and RHS scales (1e-7 and 1e7) preserve exact optimality & KKT.
+        let a_base_data = [1.0, 1.0, 1.0, 0.0, 2.0, 1.0, 0.0, 1.0];
+        let a_base = so_linalg::mat_ref_row_major(&a_base_data, 2, 4)?;
+        for &(c_scale, b_scale) in &[(1e7, 1.0), (1e-7, 1.0), (1.0, 1e7), (1.0, 1e-7)] {
+            let c_sc: Vec<f64> = c_red.iter().map(|&v| v * c_scale).collect();
+            let b_sc = [4.0 * b_scale, 5.0 * b_scale];
+            let res_sc = solve_lp(&c_sc, a_base, &b_sc, &cfg)?;
+            verify_lp_kkt_independently(&c_sc, a_base, &b_sc, &res_sc, 1e-9);
+            let exp_obj = -9.0 * c_scale * b_scale;
+            assert!(
+                (res_sc.objective - exp_obj).abs() <= 1e-8 * exp_obj.abs().max(1.0),
+                "c_scale={c_scale:e}, b_scale={b_scale:e}: got={} exp={exp_obj}",
+                res_sc.objective
+            );
+        }
+
+        // 4. Adaptive SPD solver accurately triggers refinement on ill-conditioned SPD (kappa ~ 1e12).
+        let mut m_ill = Mat::<f64>::zeros(3, 3);
+        m_ill[(0, 0)] = 1.0;
+        m_ill[(1, 1)] = 1e6;
+        m_ill[(2, 2)] = 1e12;
+        m_ill[(0, 1)] = 1e2;
+        m_ill[(1, 0)] = 1e2;
+        m_ill[(1, 2)] = 1e8;
+        m_ill[(2, 1)] = 1e8;
+        let x_true = [1.5, -2.25, 0.75];
+        let mut rhs_ill = vec![0.0_f64; 3];
+        so_linalg::mat_vec_mul_into(m_ill.as_ref(), &x_true, &mut rhs_ill)?;
+        let mut work_ill = Mat::<f64>::zeros(3, 3);
+        let (chol_ill, shift_ill) = factor_regularized_spd_into(m_ill.as_ref(), &mut work_ill)?;
+        assert_eq!(shift_ill, 0.0);
+        let spd_ill = SpdFactor {
+            chol: &chol_ill,
+            used_shift: shift_ill,
+            m_unreg: m_ill.as_ref(),
+        };
+        let mut sol_ill = vec![0.0_f64; 3];
+        let mut res_ill = vec![0.0_f64; 3];
+        let mut ws_ill = Workspace::new();
+        solve_spd_adaptive_into(&spd_ill, &rhs_ill, &mut sol_ill, &mut res_ill, &mut ws_ill)?;
+        for (j, (&g, &e)) in sol_ill.iter().zip(x_true.iter()).enumerate() {
+            assert!((g - e).abs() <= 1e-8, "ill-cond sol[{j}]={g} vs {e}");
+        }
+
+        // 5. Non-finite inputs rejected with typed `SoError::NonFiniteInput`.
+        let mut c_nan = c_red;
+        c_nan[0] = f64::NAN;
+        assert!(matches!(
+            solve_lp(&c_nan, a_base, &[4.0, 5.0], &cfg),
+            Err(SoError::NonFiniteInput { ref name, .. }) if name == "c"
+        ));
+        let b_inf = [4.0, f64::INFINITY];
+        assert!(matches!(
+            solve_lp(&c_red, a_base, &b_inf, &cfg),
+            Err(SoError::NonFiniteInput { ref name, .. }) if name == "b"
+        ));
+        let a_nan_data = [1.0, f64::NAN, 1.0, 0.0, 2.0, 1.0, 0.0, 1.0];
+        let a_nan = so_linalg::mat_ref_row_major(&a_nan_data, 2, 4)?;
+        assert!(matches!(
+            solve_lp(&c_red, a_nan, &[4.0, 5.0], &cfg),
+            Err(SoError::NonFiniteInput { ref name, .. }) if name == "a"
+        ));
+        Ok(())
     }
 }

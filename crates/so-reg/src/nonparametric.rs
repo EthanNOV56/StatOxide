@@ -2,6 +2,8 @@
 //! Local Linear kernel regression with LOO-CV bandwidth selection, Reinsch $O(n)$ cubic
 //! smoothing splines with exact Takahashi GCV trace, and Eilers–Marx P-spline GAMs via PIRLS.
 
+use std::cell::RefCell;
+
 use serde::{Deserialize, Serialize};
 use so_core::{
     SoError, SoResult, validate_finite_slice, validate_non_empty, validate_non_negative,
@@ -9,14 +11,18 @@ use so_core::{
 };
 use so_formula::BSplineBasis;
 use so_linalg::{
-    CholeskySolver, ColPivQrSolver, Mat, accurate_mean_and_residuals, col_ref_from_slice,
-    col_to_vec, gram_xtwx, inf_norm, l2_norm, mat_add, mat_mul, mat_vec_mul, mat_vec_update,
-    solve_banded_spd,
+    CholeskySolver, ColPivQrSolver, Mat, MatRef, Par, ProductWorkspace, SvdSolver, SymEigSolver,
+    accurate_mean_and_residuals, col_ref_from_slice, exact_pow2_scale, inf_norm, l2_norm,
+    map_error, mat_mul, mat_vec_mul, mat_vec_mul_into, mat_vec_update, solve_banded_spd,
+    solve_lower_in_place, solve_lower_transpose_in_place, two_sum,
 };
-use so_optim::brent_min;
+use so_optim::{
+    Bounds, DiffObjective, LbfgsConfig, OptimConfig, ScalarObjective, WolfeConfig, brent_min,
+    minimize_lbfgs_b,
+};
 
 use crate::glm::{GlmFamily, GlmLink};
-use crate::utils::{invert_symmetric_matrix, median, norm_pdf, symmetrize};
+use crate::utils::{median, norm_pdf, quad_form, symmetrize};
 
 // ============================================================================
 // 1. Cleveland (1979) LOWESS (Locally Weighted Scatterplot Smoothing)
@@ -1070,7 +1076,7 @@ struct PirlsSolution {
 }
 
 struct GamPirlsProblem<'a> {
-    design: so_linalg::MatRef<'a, f64>,
+    design: MatRef<'a, f64>,
     y: &'a [f64],
     penalties: &'a [Mat<f64>],
     offsets: &'a [usize],
@@ -1080,7 +1086,641 @@ struct GamPirlsProblem<'a> {
     tol: f64,
 }
 
-fn solve_gam_pirls(prob: &GamPirlsProblem<'_>, lambdas: &[f64]) -> SoResult<PirlsSolution> {
+/// Reusable workspace for [`solve_gam_pirls`] eliminating per-iteration heap allocations.
+struct PirlsScratch {
+    p_tot_mat: Mat<f64>,
+    w_vec: Vec<f64>,
+    wz_vec: Vec<f64>,
+    xtwx: Mat<f64>,
+    h_mat: Mat<f64>,
+    xtwz: Vec<f64>,
+    beta_cand: Vec<f64>,
+    d_beta: Vec<f64>,
+    d_eta: Vec<f64>,
+    b_try: Vec<f64>,
+    eta_try: Vec<f64>,
+    prod_ws: ProductWorkspace,
+}
+
+impl PirlsScratch {
+    fn new(n: usize, p_tot: usize) -> Self {
+        Self {
+            p_tot_mat: Mat::<f64>::zeros(p_tot, p_tot),
+            w_vec: vec![0.0_f64; n],
+            wz_vec: vec![0.0_f64; n],
+            xtwx: Mat::<f64>::zeros(p_tot, p_tot),
+            h_mat: Mat::<f64>::zeros(p_tot, p_tot),
+            xtwz: vec![0.0_f64; p_tot],
+            beta_cand: vec![0.0_f64; p_tot],
+            d_beta: vec![0.0_f64; p_tot],
+            d_eta: vec![0.0_f64; n],
+            b_try: vec![0.0_f64; p_tot],
+            eta_try: vec![0.0_f64; n],
+            prod_ws: ProductWorkspace::default(),
+        }
+    }
+}
+
+/// Plain Euclidean inner product over slices of equal length (no `f64::mul_add`).
+#[inline]
+fn plain_dot(a: &[f64], b: &[f64]) -> f64 {
+    let mut acc = 0.0_f64;
+    for (&ai, &bi) in a.iter().zip(b.iter()) {
+        acc += ai * bi;
+    }
+    acc
+}
+
+/// Plain Frobenius inner product $\operatorname{tr}(A^\top B) = \sum_{i,j} A_{ij} B_{ij}$
+/// over column-major matrices of equal shape (no `f64::mul_add`).
+#[inline]
+fn plain_frobenius_inner(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> f64 {
+    if let (Some(sa), Some(sb)) = (a.try_as_col_major_slice(), b.try_as_col_major_slice()) {
+        return plain_dot(sa, sb);
+    }
+    let mut acc = 0.0_f64;
+    for j in 0..a.ncols() {
+        for i in 0..a.nrows() {
+            acc += a[(i, j)] * b[(i, j)];
+        }
+    }
+    acc
+}
+
+/// Check whether a Cholesky factor is well-conditioned enough for direct inversion without
+/// rank-deficient pivot blow-up ($\min_j L_{jj} > 10^{-7} \max_j L_{jj}$).
+#[inline]
+fn cholesky_diag_healthy(chol: &CholeskySolver) -> bool {
+    let l = chol.lower_factor();
+    let p = l.nrows();
+    let mut l_min = f64::INFINITY;
+    let mut l_max = 0.0_f64;
+    for j in 0..p {
+        let d = l[(j, j)];
+        if !d.is_finite() || d <= 0.0 {
+            return false;
+        }
+        l_min = l_min.min(d);
+        l_max = l_max.max(d);
+    }
+    l_max > 0.0 && l_min > 1e-7 * l_max
+}
+
+/// Factor symmetric PSD matrix `h` using sequential Cholesky when well-conditioned,
+/// falling back to symmetric PSD pseudoinverse (`SymEigSolver::psd_pinv_with_rank(1e-12)`)
+/// on rank-deficient or near-singular systems.
+fn solve_and_invert_psd(
+    h: MatRef<'_, f64>,
+    rhs: &[f64],
+    sol_out: &mut [f64],
+) -> SoResult<(Option<CholeskySolver>, Mat<f64>)> {
+    if let Ok(chol) = CholeskySolver::factor_with_par(h, Par::Seq)
+        && cholesky_diag_healthy(&chol)
+    {
+        let l = chol.lower_factor();
+        sol_out.copy_from_slice(rhs);
+        if solve_lower_in_place(l, sol_out).is_ok()
+            && solve_lower_transpose_in_place(l, sol_out).is_ok()
+            && sol_out.iter().all(|v| v.is_finite())
+            && let Ok(h_inv) = chol.inverse()
+            && h_inv
+                .try_as_col_major_slice()
+                .is_none_or(|s| s.iter().all(|v| v.is_finite()))
+        {
+            return Ok((Some(chol), h_inv));
+        }
+    }
+    let eig = SymEigSolver::factor_with_par(h, Par::Seq)?;
+    let (h_inv, _) = eig.psd_pinv_with_rank(1e-12)?;
+    mat_vec_mul_into(h_inv.as_ref(), rhs, sol_out)?;
+    Ok((None, h_inv))
+}
+
+/// Reusable scratch buffers for [`WoodCompressedGam`] ($O(S p^2)$ per evaluation).
+struct WoodGcvScratch {
+    h: Mat<f64>,
+    gamma: Vec<f64>,
+    res_f: Vec<f64>,
+    sigma_res: Vec<f64>,
+    w: Vec<f64>,
+    h_inv_sigma: Mat<f64>,
+    m_mat: Mat<f64>,
+    s_gamma: Vec<f64>,
+    lambdas: Vec<f64>,
+    prod_ws: ProductWorkspace,
+}
+
+impl WoodGcvScratch {
+    fn new(p: usize, s_count: usize) -> Self {
+        Self {
+            h: Mat::<f64>::zeros(p, p),
+            gamma: vec![0.0_f64; p],
+            res_f: vec![0.0_f64; p],
+            sigma_res: vec![0.0_f64; p],
+            w: vec![0.0_f64; p],
+            h_inv_sigma: Mat::<f64>::zeros(p, p),
+            m_mat: Mat::<f64>::zeros(p, p),
+            s_gamma: vec![0.0_f64; p],
+            lambdas: vec![0.0_f64; s_count],
+            prod_ws: ProductWorkspace::default(),
+        }
+    }
+}
+
+/// Exact Wood (2004/2017) thin-SVD compressed Gaussian / working-PIRLS GAM representation.
+///
+/// Compresses an $N \times p$ ($N \ge p$) weighted or unweighted design matrix $X = U \Sigma V^\top$
+/// once in $O(N p^2)$, reducing every GCV evaluation and exact analytic $\nabla_{\ln \lambda} V_{\text{GCV}}$
+/// evaluation to $O(S p^2 + p^3)$ independent of $N$.
+struct WoodCompressedGam {
+    n: usize,
+    p: usize,
+    s_count: usize,
+    u: Mat<f64>,
+    v: Mat<f64>,
+    sigma: Vec<f64>,
+    sigma_sq: Vec<f64>,
+    f: Vec<f64>,
+    sigma_f: Vec<f64>,
+    r_perp_sq: f64,
+    s_tildes: Vec<Mat<f64>>,
+    y_mean_hi: f64,
+    y_mean_lo: f64,
+    s_y: f64,
+    scratch: RefCell<WoodGcvScratch>,
+}
+
+impl WoodCompressedGam {
+    fn build(
+        design: MatRef<'_, f64>,
+        y: &[f64],
+        penalties: &[Mat<f64>],
+        offsets: &[usize],
+        center_y: bool,
+    ) -> SoResult<Self> {
+        let n = design.nrows();
+        let p = design.ncols();
+        let s_count = penalties.len();
+
+        let (y_mean_hi, y_mean_lo, y_c_vec) = if center_y {
+            let parts = accurate_mean_and_residuals(y)?;
+            (parts.mean, parts.mean_lo, parts.residuals)
+        } else {
+            (0.0, 0.0, y.to_vec())
+        };
+
+        let y_c_max = inf_norm(&y_c_vec);
+        let s_y = if y_c_max > 0.0 && !(1e-100..=1e100).contains(&y_c_max) {
+            exact_pow2_scale(y_c_max)
+        } else {
+            1.0
+        };
+        let y_tilde: Vec<f64> = if s_y == 1.0 {
+            y_c_vec
+        } else {
+            y_c_vec.iter().map(|&yi| yi / s_y).collect()
+        };
+
+        let svd = SvdSolver::factor_thin(design)?;
+        let u_ref = svd.u();
+        let v_ref = svd.v();
+        let raw_sigma = svd.singular_values();
+        let sigma_max = raw_sigma.first().copied().unwrap_or(0.0);
+        let thresh = (n.max(p) as f64) * f64::EPSILON * sigma_max;
+
+        let mut sigma = vec![0.0_f64; p];
+        let mut sigma_sq = vec![0.0_f64; p];
+        for (j, &sj) in raw_sigma.iter().enumerate().take(p) {
+            if sigma_max > 0.0 && sj > thresh {
+                sigma[j] = sj;
+                sigma_sq[j] = sj * sj;
+            }
+        }
+
+        let f = mat_vec_mul(u_ref.transpose(), &y_tilde)?;
+        // Explicit orthogonal residual y_perp = y_tilde - U f avoids catastrophic
+        // cancellation in ||y_tilde||^2 - ||f||^2 when R^2 -> 1.
+        let mut y_perp = y_tilde;
+        mat_vec_update(1.0, &mut y_perp, -1.0, u_ref, &f)?;
+        let r_perp_norm = l2_norm(&y_perp);
+        let r_perp_sq = r_perp_norm * r_perp_norm;
+
+        let sigma_f: Vec<f64> = sigma
+            .iter()
+            .zip(f.iter())
+            .map(|(&sj, &fj)| sj * fj)
+            .collect();
+
+        // Rotate each block-diagonal penalty once: S_tilde_s = sym(V_s^T S_s V_s).
+        let mut s_tildes = Vec::with_capacity(s_count);
+        for (p_s, &off) in penalties.iter().zip(offsets.iter()) {
+            let k_s = p_s.nrows();
+            let v_s = v_ref.subrows(off, k_s).map_err(map_error)?;
+            let sv = mat_mul(p_s.as_ref(), v_s)?;
+            let mut s_tilde = mat_mul(v_s.transpose(), sv.as_ref())?;
+            symmetrize(&mut s_tilde)?;
+            s_tildes.push(s_tilde);
+        }
+
+        Ok(Self {
+            n,
+            p,
+            s_count,
+            u: u_ref.to_owned_mat(),
+            v: v_ref.to_owned_mat(),
+            sigma,
+            sigma_sq,
+            f,
+            sigma_f,
+            r_perp_sq,
+            s_tildes,
+            y_mean_hi,
+            y_mean_lo,
+            s_y,
+            scratch: RefCell::new(WoodGcvScratch::new(p, s_count)),
+        })
+    }
+
+    /// Assemble $H(\lambda) = \Sigma^2 + \sum_s \lambda_s \tilde{S}_s$ into `h`.
+    fn assemble_h(&self, lambdas: &[f64], h: &mut Mat<f64>) {
+        let p = self.p;
+        if let Some(h_slice) = h.try_as_col_major_slice_mut() {
+            h_slice.fill(0.0);
+            for j in 0..p {
+                h_slice[j * p + j] = self.sigma_sq[j];
+            }
+            for (s_tilde, &lam) in self.s_tildes.iter().zip(lambdas.iter()) {
+                if lam != 0.0
+                    && let Some(s_slice) = s_tilde.try_as_col_major_slice()
+                {
+                    for (dst, &sv) in h_slice.iter_mut().zip(s_slice.iter()) {
+                        *dst += lam * sv;
+                    }
+                }
+            }
+        } else {
+            for j in 0..p {
+                for i in 0..p {
+                    h[(i, j)] = if i == j { self.sigma_sq[j] } else { 0.0 };
+                }
+            }
+            for (s_tilde, &lam) in self.s_tildes.iter().zip(lambdas.iter()) {
+                if lam != 0.0 {
+                    for j in 0..p {
+                        for i in 0..p {
+                            h[(i, j)] += lam * s_tilde[(i, j)];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Evaluate scaled GCV $V_{\text{GCV}}(\boldsymbol{\rho})$ and optionally its exact analytic
+    /// gradient $\nabla_{\boldsymbol{\rho}} V_{\text{GCV}}(\boldsymbol{\rho})$ in $O(S p^2 + p^3)$.
+    fn eval_rho(&self, rho: &[f64], grad_out: Option<&mut [f64]>) -> SoResult<f64> {
+        let mut sc = self.scratch.try_borrow_mut().map_err(|_| {
+            SoError::NumericalInstability("WoodCompressedGam scratch re-entrancy error".to_owned())
+        })?;
+        let p = self.p;
+        let nf = self.n as f64;
+        for (dst, &r) in sc.lambdas.iter_mut().zip(rho.iter()) {
+            *dst = r.exp();
+        }
+        let WoodGcvScratch {
+            h,
+            gamma,
+            res_f,
+            sigma_res,
+            w,
+            h_inv_sigma,
+            m_mat,
+            s_gamma,
+            lambdas,
+            prod_ws,
+        } = &mut *sc;
+
+        self.assemble_h(lambdas, h);
+        let (chol_opt, h_inv) = solve_and_invert_psd(h.as_ref(), &self.sigma_f, gamma)?;
+
+        let mut d_res_sq = 0.0_f64;
+        let mut tau = 0.0_f64;
+        for j in 0..p {
+            let rf = self.f[j] - self.sigma[j] * gamma[j];
+            res_f[j] = rf;
+            d_res_sq += rf * rf;
+            tau += self.sigma_sq[j] * h_inv[(j, j)];
+        }
+        let d_val = self.r_perp_sq + d_res_sq;
+        let delta_raw = nf - tau;
+        let delta = delta_raw.max(1e-6);
+        let inv_delta = 1.0 / delta;
+        let outer_scale = nf * inv_delta * inv_delta;
+        let gcv = d_val * outer_scale;
+        if !gcv.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "WoodCompressedGam::eval_rho produced non-finite GCV".to_owned(),
+            ));
+        }
+
+        if let Some(grad) = grad_out {
+            for ((dst, &sj), &rf) in sigma_res
+                .iter_mut()
+                .zip(self.sigma.iter())
+                .zip(res_f.iter())
+            {
+                *dst = sj * rf;
+            }
+            if let Some(ref chol) = chol_opt {
+                let l = chol.lower_factor();
+                w.copy_from_slice(sigma_res);
+                solve_lower_in_place(l, w)?;
+                solve_lower_transpose_in_place(l, w)?;
+            } else {
+                mat_vec_mul_into(h_inv.as_ref(), sigma_res, w)?;
+            }
+
+            // Form A = H^{-1} Sigma and M = A A^T = H^{-1} Sigma^2 H^{-1}.
+            for j in 0..p {
+                let sj = self.sigma[j];
+                for i in 0..p {
+                    h_inv_sigma[(i, j)] = h_inv[(i, j)] * sj;
+                }
+            }
+            prod_ws.mul_into(
+                0.0,
+                m_mat.as_mut(),
+                1.0,
+                h_inv_sigma.as_ref(),
+                h_inv_sigma.as_ref().transpose(),
+            )?;
+
+            let dtau_mult = if delta_raw > 1e-6 {
+                2.0 * d_val * inv_delta
+            } else {
+                0.0
+            };
+
+            for (s_idx, s_tilde) in self.s_tildes.iter().enumerate() {
+                let lam = lambdas[s_idx];
+                mat_vec_mul_into(s_tilde.as_ref(), gamma, s_gamma)?;
+                let d_d = 2.0 * lam * plain_dot(w, s_gamma);
+                let tr_sm = plain_frobenius_inner(s_tilde.as_ref(), m_mat.as_ref());
+                let d_tau = -lam * tr_sm;
+                grad[s_idx] = outer_scale * (d_d + dtau_mult * d_tau);
+            }
+        }
+
+        Ok(gcv)
+    }
+
+    /// Jointly optimize $\boldsymbol{\rho} = \ln \boldsymbol{\lambda} \in [-12, 16]^S$ via
+    /// 9-point isotropic warm-start scan + exact analytic-gradient L-BFGS-B.
+    fn optimize_gcv(&self, warm_rho: Option<&[f64]>) -> SoResult<(Vec<f64>, Vec<f64>)> {
+        let s_count = self.s_count;
+        let scan_lo = -8.0_f64;
+        let scan_hi = 10.0_f64;
+        let n_scan = 9usize;
+
+        let mut best_rho = vec![0.0_f64; s_count];
+        let mut best_gcv = f64::INFINITY;
+        let mut trial = vec![0.0_f64; s_count];
+
+        if let Some(wr) = warm_rho {
+            for (dst, &v) in trial.iter_mut().zip(wr.iter()) {
+                *dst = v.clamp(-12.0, 16.0);
+            }
+            if let Ok(val) = self.eval_rho(&trial, None)
+                && val.is_finite()
+            {
+                best_gcv = val;
+                best_rho.copy_from_slice(&trial);
+            }
+        }
+
+        for k in 0..n_scan {
+            let r_val = scan_lo + (scan_hi - scan_lo) * (k as f64) / ((n_scan - 1) as f64);
+            trial.fill(r_val);
+            if let Ok(val) = self.eval_rho(&trial, None)
+                && val.is_finite()
+                && (val < best_gcv || (val == 0.0 && best_gcv == 0.0 && r_val > best_rho[0]))
+            {
+                best_gcv = val;
+                best_rho.copy_from_slice(&trial);
+            }
+        }
+
+        if !best_gcv.is_finite() || best_gcv <= 0.0 {
+            let lams = best_rho.iter().map(|&r| r.exp()).collect();
+            return Ok((best_rho, lams));
+        }
+
+        // Normalize objective by 1 / best_gcv so grad_tol = 1e-7 is scale-invariant across
+        // arbitrary signal/noise ratios and y scales.
+        let obj = ScaledWoodGcvObj {
+            wood: self,
+            inv_scale: 1.0 / best_gcv,
+        };
+        let bounds = Bounds::uniform(s_count, Some(-12.0), Some(16.0))?;
+        let lbfgs_cfg = LbfgsConfig {
+            optim: OptimConfig {
+                max_iter: 80,
+                grad_tol: 1e-7,
+                f_tol: 1e-12,
+                x_tol: 1e-10,
+            },
+            memory: 8,
+            wolfe: WolfeConfig::default(),
+        };
+
+        if let Ok(res) = minimize_lbfgs_b(&obj, &best_rho, &bounds, &lbfgs_cfg)
+            && res.x.len() == s_count
+            && let Ok(val) = self.eval_rho(&res.x, None)
+            && val.is_finite()
+            && val <= best_gcv
+        {
+            best_rho = res.x;
+        }
+
+        let lams = best_rho.iter().map(|&r| r.exp()).collect();
+        Ok((best_rho, lams))
+    }
+
+    /// Solve for coefficients $\hat{\beta} = s_y V \gamma$ (plus uncentered intercept if centered)
+    /// at arbitrary non-negative `lambdas`.
+    fn solve_beta_only(&self, lambdas: &[f64]) -> SoResult<Vec<f64>> {
+        let mut sc = self.scratch.try_borrow_mut().map_err(|_| {
+            SoError::NumericalInstability("WoodCompressedGam scratch re-entrancy error".to_owned())
+        })?;
+        let WoodGcvScratch { h, gamma, .. } = &mut *sc;
+        self.assemble_h(lambdas, h);
+        let _ = solve_and_invert_psd(h.as_ref(), &self.sigma_f, gamma)?;
+        let mut beta = mat_vec_mul(self.v.as_ref(), gamma)?;
+        if self.s_y != 1.0 {
+            for b in &mut beta {
+                *b *= self.s_y;
+            }
+        }
+        if self.y_mean_hi != 0.0 || self.y_mean_lo != 0.0 {
+            let (b0_hi, b0_lo) = two_sum(self.y_mean_hi, beta[0]);
+            beta[0] = b0_hi + (b0_lo + self.y_mean_lo);
+        }
+        Ok(beta)
+    }
+
+    /// Recover full [`PirlsSolution`] for Gaussian + Identity at `lambdas` without re-factoring $X$.
+    fn recover_gaussian_solution(
+        &self,
+        lambdas: &[f64],
+        penalties: &[Mat<f64>],
+        offsets: &[usize],
+    ) -> SoResult<PirlsSolution> {
+        let p = self.p;
+        let nf = self.n as f64;
+        let mut sc = self.scratch.try_borrow_mut().map_err(|_| {
+            SoError::NumericalInstability("WoodCompressedGam scratch re-entrancy error".to_owned())
+        })?;
+        let WoodGcvScratch { h, gamma, .. } = &mut *sc;
+
+        self.assemble_h(lambdas, h);
+        let (_, h_inv) = solve_and_invert_psd(h.as_ref(), &self.sigma_f, gamma)?;
+
+        // Scaled residual deviance D = r_perp^2 + ||f - Sigma gamma||^2 and trace tau.
+        let mut d_res_sq = 0.0_f64;
+        let mut tau = 0.0_f64;
+        for j in 0..p {
+            let rf = self.f[j] - self.sigma[j] * gamma[j];
+            d_res_sq += rf * rf;
+            tau += self.sigma_sq[j] * h_inv[(j, j)];
+        }
+        let d_tilde = self.r_perp_sq + d_res_sq;
+
+        // Recover coefficients beta = s_y V gamma, restoring two-part y_mean into beta[0].
+        let mut beta = mat_vec_mul(self.v.as_ref(), gamma)?;
+        if self.s_y != 1.0 {
+            for b in &mut beta {
+                *b *= self.s_y;
+            }
+        }
+        let (b0_hi, b0_lo) = two_sum(self.y_mean_hi, beta[0]);
+        beta[0] = b0_hi + (b0_lo + self.y_mean_lo);
+
+        // Recover fitted values eta = mu = y_mean + s_y * U (Sigma gamma) without +1e7 cancellation.
+        let sigma_gamma: Vec<f64> = self
+            .sigma
+            .iter()
+            .zip(gamma.iter())
+            .map(|(&sj, &gj)| sj * gj)
+            .collect();
+        let mut eta = mat_vec_mul(self.u.as_ref(), &sigma_gamma)?;
+        for slot in &mut eta {
+            *slot = (*slot * self.s_y + self.y_mean_lo) + self.y_mean_hi;
+        }
+        let mu = eta.clone();
+
+        // Recover per-smooth EDF from diag(V H^{-1} Sigma^2 V^T).
+        let mut h_inv_s2 = Mat::<f64>::zeros(p, p);
+        for b in 0..p {
+            let s2 = self.sigma_sq[b];
+            for a in 0..p {
+                h_inv_s2[(a, b)] = h_inv[(a, b)] * s2;
+            }
+        }
+        let v_h_inv_s2 = mat_mul(self.v.as_ref(), h_inv_s2.as_ref())?;
+        let mut diag_hat = vec![0.0_f64; p];
+        for (j, slot) in diag_hat.iter_mut().enumerate() {
+            let mut acc = 0.0_f64;
+            for c in 0..p {
+                acc += v_h_inv_s2[(j, c)] * self.v[(j, c)];
+            }
+            *slot = acc;
+        }
+
+        let edf_total = tau.clamp(1.0, nf - 1e-6);
+        let mut edf_per_smooth = Vec::with_capacity(penalties.len());
+        for (p_s, &off) in penalties.iter().zip(offsets.iter()) {
+            let k = p_s.nrows();
+            let edf_s = diag_hat[off..off + k]
+                .iter()
+                .sum::<f64>()
+                .clamp(0.0, k as f64);
+            edf_per_smooth.push(edf_s);
+        }
+
+        let deviance = (d_tilde * self.s_y) * self.s_y;
+        let denom = (nf - edf_total).max(1e-6);
+        let gcv = deviance * ((nf / denom) / denom);
+
+        Ok(PirlsSolution {
+            beta,
+            eta,
+            mu,
+            deviance,
+            edf_total,
+            edf_per_smooth,
+            gcv,
+            converged: true,
+            iterations: 1,
+        })
+    }
+}
+
+struct ScaledWoodGcvObj<'a> {
+    wood: &'a WoodCompressedGam,
+    inv_scale: f64,
+}
+
+impl ScalarObjective for ScaledWoodGcvObj<'_> {
+    fn value(&self, x: &[f64]) -> SoResult<f64> {
+        Ok(self.wood.eval_rho(x, None)? * self.inv_scale)
+    }
+}
+
+impl DiffObjective for ScaledWoodGcvObj<'_> {
+    fn value_and_grad(&self, x: &[f64], grad: &mut [f64]) -> SoResult<f64> {
+        let v = self.wood.eval_rho(x, Some(grad))?;
+        for g in grad.iter_mut() {
+            *g *= self.inv_scale;
+        }
+        Ok(v * self.inv_scale)
+    }
+}
+
+fn fill_block_penalty(
+    penalties: &[Mat<f64>],
+    offsets: &[usize],
+    lambdas: &[f64],
+    p_tot_mat: &mut Mat<f64>,
+) {
+    if let Some(slice) = p_tot_mat.try_as_col_major_slice_mut() {
+        slice.fill(0.0);
+    } else {
+        for j in 0..p_tot_mat.ncols() {
+            for i in 0..p_tot_mat.nrows() {
+                p_tot_mat[(i, j)] = 0.0;
+            }
+        }
+    }
+    for (s_idx, (p_s, &off)) in penalties.iter().zip(offsets.iter()).enumerate() {
+        let k = p_s.nrows();
+        let lam = lambdas[s_idx];
+        if lam == 0.0 {
+            continue;
+        }
+        for j in 0..k {
+            for i in 0..k {
+                p_tot_mat[(off + i, off + j)] += lam * p_s[(i, j)];
+            }
+        }
+    }
+}
+
+fn solve_gam_pirls(
+    prob: &GamPirlsProblem<'_>,
+    lambdas: &[f64],
+    beta_init: Option<&[f64]>,
+    scratch: &mut PirlsScratch,
+) -> SoResult<PirlsSolution> {
     let design = prob.design;
     let y = prob.y;
     let penalties = prob.penalties;
@@ -1093,46 +1733,52 @@ fn solve_gam_pirls(prob: &GamPirlsProblem<'_>, lambdas: &[f64]) -> SoResult<Pirl
     let p_tot = design.ncols();
     let nf = n as f64;
 
-    // Assemble block-diagonal penalty matrix P_tot = diag(0, lambda_s * Z_s^T S_s Z_s).
-    // The exact Householder sum-to-zero projection removes the constant nullspace cleanly
-    // without requiring an artificial ridge that would introduce PIRLS drift.
-    let mut p_tot_mat = Mat::<f64>::zeros(p_tot, p_tot);
-    for (s_idx, (p_s, &off)) in penalties.iter().zip(offsets.iter()).enumerate() {
-        let k = p_s.nrows();
-        let lam = lambdas[s_idx];
-        for i in 0..k {
-            for j in 0..k {
-                p_tot_mat[(off + i, off + j)] += lam * p_s[(i, j)];
-            }
-        }
+    fill_block_penalty(penalties, offsets, lambdas, &mut scratch.p_tot_mat);
+
+    // Initialize beta from warm start if valid, otherwise constant mean intercept.
+    let mut beta = if let Some(b0) = beta_init
+        && b0.len() == p_tot
+        && b0.iter().all(|v| v.is_finite())
+    {
+        b0.to_vec()
+    } else {
+        let mu0_vec = family.initial_mu(y);
+        let mu0_mean = mu0_vec.iter().sum::<f64>() / nf;
+        let mut b = vec![0.0_f64; p_tot];
+        b[0] = link.link(mu0_mean);
+        b
+    };
+    let mut eta = mat_vec_mul(design, &beta)?;
+    if !eta.iter().all(|&e| link.is_valid_eta_for(family, e)) {
+        let mu0_vec = family.initial_mu(y);
+        let mu0_mean = mu0_vec.iter().sum::<f64>() / nf;
+        beta.fill(0.0);
+        beta[0] = link.link(mu0_mean);
+        mat_vec_mul_into(design, &beta, &mut eta)?;
     }
 
-    // Initialize beta with constant mean intercept.
-    let mu0_vec = family.initial_mu(y);
-    let mu0_mean = mu0_vec.iter().sum::<f64>() / nf;
-    let mut beta = vec![0.0_f64; p_tot];
-    beta[0] = link.link(mu0_mean);
-    let mut eta = mat_vec_mul(design, &beta)?;
-
-    let eval_pen_dev = |eta_v: &[f64], b_v: &[f64]| -> SoResult<f64> {
+    let eval_pen_dev = |eta_v: &[f64], b_v: &[f64], p_mat: MatRef<'_, f64>| -> SoResult<f64> {
         let mut dev = 0.0_f64;
         for (&ei, &yi) in eta_v.iter().zip(y.iter()) {
             dev += family.unit_deviance(yi, link.inv_link(ei));
         }
-        Ok(dev + crate::utils::quad_form(b_v, p_tot_mat.as_ref())?)
+        Ok(dev + quad_form(b_v, p_mat)?)
     };
 
-    let mut cur_pen_dev = eval_pen_dev(&eta, &beta)?;
+    let mut cur_pen_dev = eval_pen_dev(&eta, &beta, scratch.p_tot_mat.as_ref())?;
     let mut converged = false;
     let mut iterations = 0usize;
-    let mut last_xtwx = Mat::<f64>::zeros(p_tot, p_tot);
-    let mut last_h_mat = Mat::<f64>::zeros(p_tot, p_tot);
+    let mut last_chol: Option<CholeskySolver> = None;
+    let mut last_h_inv_fallback: Option<Mat<f64>> = None;
 
     for iter in 0..max_iter {
         iterations = iter + 1;
-        let mut w_vec = Vec::with_capacity(n);
-        let mut z_vec = Vec::with_capacity(n);
-        for (&ei, &yi) in eta.iter().zip(y.iter()) {
+        for (((&ei, &yi), w_slot), wz_slot) in eta
+            .iter()
+            .zip(y.iter())
+            .zip(scratch.w_vec.iter_mut())
+            .zip(scratch.wz_vec.iter_mut())
+        {
             let mu = link.inv_link(ei);
             let dmu = link.dmu_deta(ei);
             let var = family.variance(mu).max(1e-15);
@@ -1142,69 +1788,129 @@ fn solve_gam_pirls(prob: &GamPirlsProblem<'_>, lambdas: &[f64]) -> SoResult<Pirl
             } else {
                 dmu
             };
-            w_vec.push(wi);
-            z_vec.push(ei + (yi - mu) / dmu_safe);
+            let zi = ei + (yi - mu) / dmu_safe;
+            *w_slot = wi;
+            *wz_slot = wi * zi;
         }
 
-        // Form X^T W X and X^T W z.
-        let xtwx = gram_xtwx(design, &w_vec)?;
-        let wz_vec: Vec<f64> = w_vec
-            .iter()
-            .zip(z_vec.iter())
-            .map(|(&w, &z)| w * z)
-            .collect();
-        let xtwz = mat_vec_mul(design.transpose(), &wz_vec)?;
+        // Form X^T W X and X^T W z reusing ProductWorkspace and scratch buffers.
+        scratch
+            .prod_ws
+            .weighted_into(&mut scratch.xtwx, design, &scratch.w_vec)?;
+        mat_vec_mul_into(design.transpose(), &scratch.wz_vec, &mut scratch.xtwz)?;
 
-        let mut h_mat = mat_add(xtwx.as_ref(), p_tot_mat.as_ref())?;
-        symmetrize(&mut h_mat)?;
-
-        let beta_cand = match CholeskySolver::factor(h_mat.as_ref()) {
-            Ok(chol) => col_to_vec(chol.solve(col_ref_from_slice(&xtwz))?.as_ref()),
-            Err(_) => {
-                let inv = invert_symmetric_matrix(h_mat.as_ref())?;
-                mat_vec_mul(inv.as_ref(), &xtwz)?
+        if let (Some(h_s), Some(x_s), Some(p_s)) = (
+            scratch.h_mat.try_as_col_major_slice_mut(),
+            scratch.xtwx.try_as_col_major_slice(),
+            scratch.p_tot_mat.try_as_col_major_slice(),
+        ) {
+            for ((hd, &xv), &pv) in h_s.iter_mut().zip(x_s.iter()).zip(p_s.iter()) {
+                *hd = xv + pv;
             }
-        };
+        } else {
+            for j in 0..p_tot {
+                for i in 0..p_tot {
+                    scratch.h_mat[(i, j)] = scratch.xtwx[(i, j)] + scratch.p_tot_mat[(i, j)];
+                }
+            }
+        }
+        symmetrize(&mut scratch.h_mat)?;
 
-        last_xtwx = xtwx;
-        last_h_mat = h_mat;
+        let mut used_chol = None;
+        let mut used_inv = None;
+        if let Ok(chol) = CholeskySolver::factor_with_par(scratch.h_mat.as_ref(), Par::Seq)
+            && cholesky_diag_healthy(&chol)
+        {
+            let l = chol.lower_factor();
+            scratch.beta_cand.copy_from_slice(&scratch.xtwz);
+            if solve_lower_in_place(l, &mut scratch.beta_cand).is_ok()
+                && solve_lower_transpose_in_place(l, &mut scratch.beta_cand).is_ok()
+                && scratch.beta_cand.iter().all(|v| v.is_finite())
+            {
+                used_chol = Some(chol);
+            }
+        }
+        if used_chol.is_none() {
+            let eig = SymEigSolver::factor_with_par(scratch.h_mat.as_ref(), Par::Seq)?;
+            let (h_inv, _) = eig.psd_pinv_with_rank(1e-12)?;
+            mat_vec_mul_into(h_inv.as_ref(), &scratch.xtwz, &mut scratch.beta_cand)?;
+            used_inv = Some(h_inv);
+        }
+
+        last_chol = used_chol;
+        last_h_inv_fallback = used_inv;
+
+        // Compute d_eta = design * (beta_cand - beta) once so step-halving costs O(n).
+        for ((db, &bc), &bo) in scratch
+            .d_beta
+            .iter_mut()
+            .zip(scratch.beta_cand.iter())
+            .zip(beta.iter())
+        {
+            *db = bc - bo;
+        }
+        mat_vec_mul_into(design, &scratch.d_beta, &mut scratch.d_eta)?;
 
         // Step-halving safeguard for non-Gaussian families.
         let mut step = 1.0_f64;
         let mut accepted = None;
         for _ in 0..20 {
-            let b_try: Vec<f64> = beta
-                .iter()
-                .zip(beta_cand.iter())
-                .map(|(&bo, &bc)| bo + step * (bc - bo))
-                .collect();
-            let eta_try = mat_vec_mul(design, &b_try)?;
-            if eta_try.iter().all(|&e| link.is_valid_eta_for(family, e)) {
-                let pd_try = match eval_pen_dev(&eta_try, &b_try) {
+            for ((bt, &bo), &db) in scratch
+                .b_try
+                .iter_mut()
+                .zip(beta.iter())
+                .zip(scratch.d_beta.iter())
+            {
+                *bt = bo + step * db;
+            }
+            let mut valid = true;
+            for ((et, &eo), &de) in scratch
+                .eta_try
+                .iter_mut()
+                .zip(eta.iter())
+                .zip(scratch.d_eta.iter())
+            {
+                let e_val = eo + step * de;
+                if !link.is_valid_eta_for(family, e_val) {
+                    valid = false;
+                    break;
+                }
+                *et = e_val;
+            }
+            if valid {
+                let pd_try = match eval_pen_dev(
+                    &scratch.eta_try,
+                    &scratch.b_try,
+                    scratch.p_tot_mat.as_ref(),
+                ) {
                     Ok(pd) => pd,
                     Err(SoError::NumericalInstability(_)) => f64::INFINITY,
                     Err(err) => return Err(err),
                 };
                 if pd_try.is_finite() && pd_try <= cur_pen_dev + 1e-10 * cur_pen_dev.abs().max(1.0)
                 {
-                    accepted = Some((b_try, eta_try, pd_try));
+                    accepted = Some(pd_try);
                     break;
                 }
             }
             step *= 0.5;
         }
 
-        let Some((b_next, eta_next, pd_next)) = accepted else {
+        let Some(pd_next) = accepted else {
             break;
         };
-        let max_delta = b_next
+        let max_delta = scratch
+            .b_try
             .iter()
             .zip(beta.iter())
             .fold(0.0_f64, |acc, (&a, &b)| acc.max((a - b).abs()));
-        let b_scale = b_next.iter().fold(1.0_f64, |acc, &v| acc.max(v.abs()));
+        let b_scale = scratch
+            .b_try
+            .iter()
+            .fold(1.0_f64, |acc, &v| acc.max(v.abs()));
 
-        beta = b_next;
-        eta = eta_next;
+        beta.copy_from_slice(&scratch.b_try);
+        eta.copy_from_slice(&scratch.eta_try);
         cur_pen_dev = pd_next;
 
         if max_delta <= tol * b_scale {
@@ -1220,24 +1926,38 @@ fn solve_gam_pirls(prob: &GamPirlsProblem<'_>, lambdas: &[f64]) -> SoResult<Pirl
         .map(|(&yi, &mi)| family.unit_deviance(yi, mi))
         .sum();
 
-    // Compute exact effective degrees of freedom: diag((X^T W X + P)^{-1} X^T W X).
-    let h_inv = invert_symmetric_matrix(last_h_mat.as_ref())?;
+    // Reuse the last accepted Cholesky factor (or PSD fallback) for EDF without SymEig re-factoring.
+    let h_inv = if let Some(chol) = last_chol {
+        chol.inverse()?
+    } else if let Some(inv) = last_h_inv_fallback {
+        inv
+    } else {
+        let eig = SymEigSolver::factor_with_par(scratch.h_mat.as_ref(), Par::Seq)?;
+        eig.psd_pinv_with_rank(1e-12)?.0
+    };
+
     let mut diag_hat = vec![0.0_f64; p_tot];
     for (j, slot) in diag_hat.iter_mut().enumerate() {
-        let acc = so_linalg::column_dot(h_inv.as_ref().transpose(), j, last_xtwx.as_ref(), j)?;
-        *slot = acc.clamp(0.0, 1.0);
+        let mut acc = 0.0_f64;
+        for i in 0..p_tot {
+            acc += h_inv[(j, i)] * scratch.xtwx[(i, j)];
+        }
+        *slot = acc;
     }
 
     let edf_total: f64 = diag_hat.iter().sum::<f64>().clamp(1.0, nf - 1e-6);
     let mut edf_per_smooth = Vec::with_capacity(penalties.len());
     for (p_s, &off) in penalties.iter().zip(offsets.iter()) {
         let k = p_s.nrows();
-        let edf_s: f64 = diag_hat[off..off + k].iter().sum();
+        let edf_s: f64 = diag_hat[off..off + k]
+            .iter()
+            .sum::<f64>()
+            .clamp(0.0, k as f64);
         edf_per_smooth.push(edf_s);
     }
 
     let denom = (nf - edf_total).max(1e-6);
-    let gcv = (nf * deviance) / (denom * denom);
+    let gcv = deviance * ((nf / denom) / denom);
 
     Ok(PirlsSolution {
         beta,
@@ -1250,6 +1970,350 @@ fn solve_gam_pirls(prob: &GamPirlsProblem<'_>, lambdas: &[f64]) -> SoResult<Pirl
         converged,
         iterations,
     })
+}
+
+/// Wood (2004) Performance Iteration for non-Gaussian / non-identity auto-GCV selection.
+///
+/// Runs 4–6 outer working-PIRLS steps optimizing working GCV on compressed $\sqrt{W} X = U \Sigma V^\top$,
+/// returning warm-started `(lambdas, beta)` for final exact deviance-GCV PIRLS polishing.
+fn wood_performance_iteration(
+    prob: &GamPirlsProblem<'_>,
+    scratch: &mut PirlsScratch,
+) -> SoResult<(Vec<f64>, Vec<f64>)> {
+    let design = prob.design;
+    let y = prob.y;
+    let penalties = prob.penalties;
+    let offsets = prob.offsets;
+    let family = prob.family;
+    let link = prob.link;
+    let n = design.nrows();
+    let p_tot = design.ncols();
+    let s_count = penalties.len();
+    let nf = n as f64;
+
+    let mu0_vec = family.initial_mu(y);
+    let mu0_mean = mu0_vec.iter().sum::<f64>() / nf;
+    let mut beta = vec![0.0_f64; p_tot];
+    beta[0] = link.link(mu0_mean);
+    let mut eta = mat_vec_mul(design, &beta)?;
+    let mut lams = vec![1.0_f64; s_count];
+    let mut prev_rho: Option<Vec<f64>> = None;
+
+    let mut sqrt_w = vec![0.0_f64; n];
+    let mut wz_sqrt = vec![0.0_f64; n];
+    let mut wx = Mat::<f64>::zeros(n, p_tot);
+
+    for outer in 0..6 {
+        let mut all_finite = true;
+        for (((&ei, &yi), sw_slot), wz_slot) in eta
+            .iter()
+            .zip(y.iter())
+            .zip(sqrt_w.iter_mut())
+            .zip(wz_sqrt.iter_mut())
+        {
+            let mu = link.inv_link(ei);
+            let dmu = link.dmu_deta(ei);
+            let var = family.variance(mu).max(1e-15);
+            let wi = ((dmu * dmu) / var).max(1e-12);
+            let dmu_safe = if dmu.abs() < 1e-12 {
+                1e-12_f64.copysign(dmu)
+            } else {
+                dmu
+            };
+            let sw = wi.sqrt();
+            let zi = ei + (yi - mu) / dmu_safe;
+            let wz_val = sw * zi;
+            if !sw.is_finite() || !wz_val.is_finite() {
+                all_finite = false;
+                break;
+            }
+            *sw_slot = sw;
+            *wz_slot = wz_val;
+        }
+        if !all_finite {
+            break;
+        }
+
+        if let (Some(wx_s), Some(x_s)) = (
+            wx.try_as_col_major_slice_mut(),
+            design.try_as_col_major_slice(),
+        ) {
+            for j in 0..p_tot {
+                let off = j * n;
+                for ((dst, &sw), &xv) in wx_s[off..off + n]
+                    .iter_mut()
+                    .zip(sqrt_w.iter())
+                    .zip(x_s[off..off + n].iter())
+                {
+                    *dst = sw * xv;
+                }
+            }
+        } else {
+            for j in 0..p_tot {
+                for i in 0..n {
+                    wx[(i, j)] = sqrt_w[i] * design[(i, j)];
+                }
+            }
+        }
+
+        let Ok(wood) = WoodCompressedGam::build(wx.as_ref(), &wz_sqrt, penalties, offsets, false)
+        else {
+            break;
+        };
+        let Ok((rho_opt, lams_opt)) = wood.optimize_gcv(prev_rho.as_deref()) else {
+            break;
+        };
+        let Ok(beta_cand) = wood.solve_beta_only(&lams_opt) else {
+            break;
+        };
+
+        fill_block_penalty(penalties, offsets, &lams_opt, &mut scratch.p_tot_mat);
+        let cur_pen_dev = {
+            let mut dev = 0.0_f64;
+            for (&ei, &yi) in eta.iter().zip(y.iter()) {
+                dev += family.unit_deviance(yi, link.inv_link(ei));
+            }
+            match quad_form(&beta, scratch.p_tot_mat.as_ref()) {
+                Ok(q) => dev + q,
+                Err(_) => break,
+            }
+        };
+
+        for ((db, &bc), &bo) in scratch
+            .d_beta
+            .iter_mut()
+            .zip(beta_cand.iter())
+            .zip(beta.iter())
+        {
+            *db = bc - bo;
+        }
+        mat_vec_mul_into(design, &scratch.d_beta, &mut scratch.d_eta)?;
+
+        let mut step = 1.0_f64;
+        let mut accepted = false;
+        for _ in 0..20 {
+            for ((bt, &bo), &db) in scratch
+                .b_try
+                .iter_mut()
+                .zip(beta.iter())
+                .zip(scratch.d_beta.iter())
+            {
+                *bt = bo + step * db;
+            }
+            let mut valid = true;
+            for ((et, &eo), &de) in scratch
+                .eta_try
+                .iter_mut()
+                .zip(eta.iter())
+                .zip(scratch.d_eta.iter())
+            {
+                let e_val = eo + step * de;
+                if !link.is_valid_eta_for(family, e_val) {
+                    valid = false;
+                    break;
+                }
+                *et = e_val;
+            }
+            if valid {
+                let mut dev = 0.0_f64;
+                for (&ei, &yi) in scratch.eta_try.iter().zip(y.iter()) {
+                    dev += family.unit_deviance(yi, link.inv_link(ei));
+                }
+                if let Ok(q) = quad_form(&scratch.b_try, scratch.p_tot_mat.as_ref()) {
+                    let pd_try = dev + q;
+                    if pd_try.is_finite()
+                        && pd_try <= cur_pen_dev + 1e-10 * cur_pen_dev.abs().max(1.0)
+                    {
+                        accepted = true;
+                        break;
+                    }
+                }
+            }
+            step *= 0.5;
+        }
+
+        if !accepted {
+            lams = lams_opt;
+            break;
+        }
+
+        let max_delta_beta = scratch
+            .b_try
+            .iter()
+            .zip(beta.iter())
+            .fold(0.0_f64, |acc, (&a, &b)| acc.max((a - b).abs()));
+        let b_scale = scratch
+            .b_try
+            .iter()
+            .fold(1.0_f64, |acc, &v| acc.max(v.abs()));
+        let max_delta_rho = prev_rho.as_ref().map_or(f64::INFINITY, |pr| {
+            rho_opt
+                .iter()
+                .zip(pr.iter())
+                .fold(0.0_f64, |acc, (&a, &b)| acc.max((a - b).abs()))
+        });
+
+        beta.copy_from_slice(&scratch.b_try);
+        eta.copy_from_slice(&scratch.eta_try);
+        lams = lams_opt;
+        prev_rho = Some(rho_opt);
+
+        if outer >= 1 && max_delta_beta <= prob.tol * b_scale && max_delta_rho <= 1e-2 {
+            break;
+        }
+    }
+
+    Ok((lams, beta))
+}
+
+struct GamDesignBundle {
+    bases: Vec<BSplineBasis>,
+    basis_col_means: Vec<Vec<f64>>,
+    z_bases: Vec<Mat<f64>>,
+    penalties: Vec<Mat<f64>>,
+    offsets: Vec<usize>,
+    design: Mat<f64>,
+}
+
+fn build_gam_design(
+    x_smooths: &[&[f64]],
+    n: usize,
+    config: &GamConfig,
+) -> SoResult<GamDesignBundle> {
+    let s_count = x_smooths.len();
+    let nf = n as f64;
+    let mut bases = Vec::with_capacity(s_count);
+    let mut basis_col_means = Vec::with_capacity(s_count);
+    let mut z_bases = Vec::with_capacity(s_count);
+    let mut proj_mats = Vec::with_capacity(s_count);
+    let mut penalties = Vec::with_capacity(s_count);
+    let mut offsets = Vec::with_capacity(s_count);
+    let mut p_tot = 1usize;
+
+    for &xs in x_smooths {
+        let basis = BSplineBasis::fit(xs, config.n_basis, config.degree, true)?;
+        let mat = basis.eval(xs)?;
+        let k = basis.df();
+        let mut means = vec![0.0_f64; k];
+        for (j, slot) in means.iter_mut().enumerate() {
+            let mut sum = 0.0_f64;
+            for i in 0..n {
+                sum += mat[(i, j)];
+            }
+            *slot = sum / nf;
+        }
+        let z_s = sum_to_zero_nullspace(&means);
+        let b_proj = mat_mul(mat.as_ref(), z_s.as_ref())?;
+        let s_raw = second_diff_penalty(k);
+        let sz = mat_mul(s_raw.as_ref(), z_s.as_ref())?;
+        let mut s_proj = mat_mul(z_s.as_ref().transpose(), sz.as_ref())?;
+        symmetrize(&mut s_proj)?;
+
+        let km1 = z_s.ncols();
+        offsets.push(p_tot);
+        p_tot += km1;
+        penalties.push(s_proj);
+        bases.push(basis);
+        basis_col_means.push(means);
+        z_bases.push(z_s);
+        proj_mats.push(b_proj);
+    }
+
+    // Assemble full reduced design matrix [1, B_1 Z_1, ..., B_S Z_S].
+    let mut design = Mat::<f64>::zeros(n, p_tot);
+    if let Some(d_slice) = design.try_as_col_major_slice_mut() {
+        d_slice[..n].fill(1.0);
+        for (s_idx, b_proj) in proj_mats.iter().enumerate() {
+            let off = offsets[s_idx];
+            let km1 = b_proj.ncols();
+            if let Some(bp_slice) = b_proj.try_as_col_major_slice() {
+                d_slice[off * n..(off + km1) * n].copy_from_slice(bp_slice);
+            } else {
+                for j in 0..km1 {
+                    for i in 0..n {
+                        d_slice[(off + j) * n + i] = b_proj[(i, j)];
+                    }
+                }
+            }
+        }
+    } else {
+        for i in 0..n {
+            design[(i, 0)] = 1.0;
+        }
+        for (s_idx, b_proj) in proj_mats.iter().enumerate() {
+            let off = offsets[s_idx];
+            let km1 = b_proj.ncols();
+            for j in 0..km1 {
+                for i in 0..n {
+                    design[(i, off + j)] = b_proj[(i, j)];
+                }
+            }
+        }
+    }
+
+    Ok(GamDesignBundle {
+        bases,
+        basis_col_means,
+        z_bases,
+        penalties,
+        offsets,
+        design,
+    })
+}
+
+/// Test-only helper exposing Wood compressed Gaussian GCV value and exact analytic gradient
+/// for finite-difference and direct-PIRLS differential verification.
+#[cfg(test)]
+pub(crate) fn wood_gcv_value_and_grad_for_test(
+    x_smooths: &[&[f64]],
+    y: &[f64],
+    config: &GamConfig,
+    rho: &[f64],
+) -> SoResult<(f64, Vec<f64>)> {
+    let n = y.len();
+    let bundle = build_gam_design(x_smooths, n, config)?;
+    let wood = WoodCompressedGam::build(
+        bundle.design.as_ref(),
+        y,
+        &bundle.penalties,
+        &bundle.offsets,
+        true,
+    )?;
+    let mut grad = vec![0.0_f64; x_smooths.len()];
+    let raw_gcv = wood.eval_rho(rho, Some(&mut grad))?;
+    let s2 = wood.s_y * wood.s_y;
+    for g in &mut grad {
+        *g *= s2;
+    }
+    Ok((raw_gcv * s2, grad))
+}
+
+/// Test-only helper exposing direct uncompressed full-$N$ `solve_gam_pirls` evaluation
+/// `(gcv, deviance, edf_total, fitted)` at fixed `lambdas`.
+#[cfg(test)]
+pub(crate) fn direct_pirls_gcv_for_test(
+    x_smooths: &[&[f64]],
+    y: &[f64],
+    family: GlmFamily,
+    config: &GamConfig,
+    lambdas: &[f64],
+) -> SoResult<(f64, f64, f64, Vec<f64>)> {
+    let n = y.len();
+    let link = config.link.unwrap_or_else(|| family.default_link());
+    let bundle = build_gam_design(x_smooths, n, config)?;
+    let prob = GamPirlsProblem {
+        design: bundle.design.as_ref(),
+        y,
+        penalties: &bundle.penalties,
+        offsets: &bundle.offsets,
+        family,
+        link,
+        max_iter: config.max_iter,
+        tol: config.tol,
+    };
+    let mut scratch = PirlsScratch::new(n, bundle.design.ncols());
+    let sol = solve_gam_pirls(&prob, lambdas, None, &mut scratch)?;
+    Ok((sol.gcv, sol.deviance, sol.edf_total, sol.mu))
 }
 
 /// Penalized B-spline Generalized Additive Model (Eilers & Marx 1996 P-splines) via PIRLS.
@@ -1306,146 +2370,133 @@ impl GamModel {
             validate_finite_slice("x_smooth", xs)?;
         }
 
-        // Fit B-spline bases and exact Householder sum-to-zero projected blocks/penalties.
-        let nf = n as f64;
-        let mut bases = Vec::with_capacity(s_count);
-        let mut basis_col_means = Vec::with_capacity(s_count);
-        let mut z_bases = Vec::with_capacity(s_count);
-        let mut proj_mats = Vec::with_capacity(s_count);
-        let mut penalties = Vec::with_capacity(s_count);
-        let mut offsets = Vec::with_capacity(s_count);
-        let mut p_tot = 1usize;
-
-        for &xs in x_smooths {
-            let basis = BSplineBasis::fit(xs, config.n_basis, config.degree, true)?;
-            let mat = basis.eval(xs)?;
-            let k = basis.df();
-            let mut means = vec![0.0_f64; k];
-            for (j, slot) in means.iter_mut().enumerate() {
-                let mut sum = 0.0_f64;
-                for i in 0..n {
-                    sum += mat[(i, j)];
-                }
-                *slot = sum / nf;
+        if let Some(lams) = &config.lambdas {
+            if lams.len() != s_count {
+                return Err(SoError::DimensionMismatch {
+                    context: "GamConfig::lambdas".to_owned(),
+                    expected: s_count,
+                    actual: lams.len(),
+                });
             }
-            let z_s = sum_to_zero_nullspace(&means);
-            let b_proj = mat_mul(mat.as_ref(), z_s.as_ref())?;
-            let s_raw = second_diff_penalty(k);
-            let sz = mat_mul(s_raw.as_ref(), z_s.as_ref())?;
-            let mut s_proj = mat_mul(z_s.as_ref().transpose(), sz.as_ref())?;
-            symmetrize(&mut s_proj)?;
-
-            let km1 = z_s.ncols();
-            offsets.push(p_tot);
-            p_tot += km1;
-            penalties.push(s_proj);
-            bases.push(basis);
-            basis_col_means.push(means);
-            z_bases.push(z_s);
-            proj_mats.push(b_proj);
-        }
-
-        // Assemble full reduced design matrix [1, B_1 Z_1, ..., B_S Z_S].
-        let mut design = Mat::<f64>::zeros(n, p_tot);
-        for i in 0..n {
-            design[(i, 0)] = 1.0;
-        }
-        for (s_idx, b_proj) in proj_mats.iter().enumerate() {
-            let off = offsets[s_idx];
-            let km1 = b_proj.ncols();
-            for j in 0..km1 {
-                for i in 0..n {
-                    design[(i, off + j)] = b_proj[(i, j)];
-                }
+            for &lam in lams {
+                validate_non_negative("lambda", lam)?;
             }
         }
 
-        let pirls_prob = GamPirlsProblem {
-            design: design.as_ref(),
-            y,
-            penalties: &penalties,
-            offsets: &offsets,
-            family,
-            link,
-            max_iter: config.max_iter,
-            tol: config.tol,
-        };
+        let bundle = build_gam_design(x_smooths, n, config)?;
+        let p_tot = bundle.design.ncols();
 
-        // Select smoothing parameters by GCV when `config.lambdas` is `None`.
-        let lambdas: Vec<f64> = match &config.lambdas {
-            Some(lams) => {
-                if lams.len() != s_count {
-                    return Err(SoError::DimensionMismatch {
-                        context: "GamConfig::lambdas".to_owned(),
-                        expected: s_count,
-                        actual: lams.len(),
-                    });
+        // Exact Wood orthogonal thin-SVD compression for Gaussian + Identity when n >= p_tot.
+        let (lambdas, sol) = if family == GlmFamily::Gaussian
+            && link == GlmLink::Identity
+            && n >= p_tot
+        {
+            let wood = WoodCompressedGam::build(
+                bundle.design.as_ref(),
+                y,
+                &bundle.penalties,
+                &bundle.offsets,
+                true,
+            )?;
+            let lams = match &config.lambdas {
+                Some(explicit) => explicit.clone(),
+                None => wood.optimize_gcv(None)?.1,
+            };
+            let sol = wood.recover_gaussian_solution(&lams, &bundle.penalties, &bundle.offsets)?;
+            (lams, sol)
+        } else {
+            let pirls_prob = GamPirlsProblem {
+                design: bundle.design.as_ref(),
+                y,
+                penalties: &bundle.penalties,
+                offsets: &bundle.offsets,
+                family,
+                link,
+                max_iter: config.max_iter,
+                tol: config.tol,
+            };
+            let mut scratch = PirlsScratch::new(n, p_tot);
+            match &config.lambdas {
+                Some(explicit) => {
+                    let sol = solve_gam_pirls(&pirls_prob, explicit, None, &mut scratch)?;
+                    (explicit.clone(), sol)
                 }
-                for &lam in lams {
-                    validate_non_negative("lambda", lam)?;
+                None if n >= p_tot => {
+                    let (lams, beta_warm) = wood_performance_iteration(&pirls_prob, &mut scratch)?;
+                    let warm_sol =
+                        solve_gam_pirls(&pirls_prob, &lams, Some(&beta_warm), &mut scratch)?;
+                    let sol = if warm_sol.converged {
+                        warm_sol
+                    } else if let Ok(cold_sol) =
+                        solve_gam_pirls(&pirls_prob, &lams, None, &mut scratch)
+                        && (cold_sol.converged || cold_sol.gcv < warm_sol.gcv)
+                    {
+                        cold_sol
+                    } else {
+                        warm_sol
+                    };
+                    (lams, sol)
                 }
-                lams.clone()
-            }
-            None => {
-                let mut lams = vec![1.0_f64; s_count];
-                // Coordinate GCV search over log(lambda_s) using Brent minimization.
-                let rounds = if s_count == 1 { 1 } else { 2 };
-                for _ in 0..rounds {
-                    for s_idx in 0..s_count {
-                        let grid_lo = -6.0_f64;
-                        let grid_hi = 10.0_f64;
-                        let n_grid = 17usize;
-                        let mut best_g = 0usize;
-                        let mut best_val = f64::INFINITY;
-                        for g in 0..n_grid {
-                            let ll =
-                                grid_lo + (grid_hi - grid_lo) * (g as f64) / ((n_grid - 1) as f64);
-                            lams[s_idx] = ll.exp();
-                            if let Ok(sol) = solve_gam_pirls(&pirls_prob, &lams)
-                                && sol.gcv < best_val
-                            {
-                                best_val = sol.gcv;
-                                best_g = g;
+                None => {
+                    let mut lams = vec![1.0_f64; s_count];
+                    let rounds = if s_count == 1 { 1 } else { 2 };
+                    for _ in 0..rounds {
+                        for s_idx in 0..s_count {
+                            let grid_lo = -6.0_f64;
+                            let grid_hi = 10.0_f64;
+                            let n_grid = 17usize;
+                            let mut best_g = 0usize;
+                            let mut best_val = f64::INFINITY;
+                            for g in 0..n_grid {
+                                let ll = grid_lo
+                                    + (grid_hi - grid_lo) * (g as f64) / ((n_grid - 1) as f64);
+                                lams[s_idx] = ll.exp();
+                                if let Ok(sol) =
+                                    solve_gam_pirls(&pirls_prob, &lams, None, &mut scratch)
+                                    && sol.gcv < best_val
+                                {
+                                    best_val = sol.gcv;
+                                    best_g = g;
+                                }
                             }
+                            let a = if best_g == 0 {
+                                grid_lo
+                            } else {
+                                grid_lo
+                                    + (grid_hi - grid_lo) * ((best_g - 1) as f64)
+                                        / ((n_grid - 1) as f64)
+                            };
+                            let b = if best_g + 1 < n_grid {
+                                grid_lo
+                                    + (grid_hi - grid_lo) * ((best_g + 1) as f64)
+                                        / ((n_grid - 1) as f64)
+                            } else {
+                                grid_hi
+                            };
+                            let mut trial_lams = lams.clone();
+                            let (ll_star, _) = brent_min(
+                                |ll| {
+                                    trial_lams[s_idx] = ll.exp();
+                                    solve_gam_pirls(&pirls_prob, &trial_lams, None, &mut scratch)
+                                        .map_or(f64::INFINITY, |sol| sol.gcv)
+                                },
+                                a,
+                                b,
+                                1e-4,
+                                40,
+                            )?;
+                            lams[s_idx] = ll_star.exp();
                         }
-                        let a = if best_g == 0 {
-                            grid_lo
-                        } else {
-                            grid_lo
-                                + (grid_hi - grid_lo) * ((best_g - 1) as f64)
-                                    / ((n_grid - 1) as f64)
-                        };
-                        let b = if best_g + 1 < n_grid {
-                            grid_lo
-                                + (grid_hi - grid_lo) * ((best_g + 1) as f64)
-                                    / ((n_grid - 1) as f64)
-                        } else {
-                            grid_hi
-                        };
-                        let mut trial_lams = lams.clone();
-                        let (ll_star, _) = brent_min(
-                            |ll| {
-                                trial_lams[s_idx] = ll.exp();
-                                solve_gam_pirls(&pirls_prob, &trial_lams)
-                                    .map_or(f64::INFINITY, |sol| sol.gcv)
-                            },
-                            a,
-                            b,
-                            1e-4,
-                            40,
-                        )?;
-                        lams[s_idx] = ll_star.exp();
                     }
+                    let sol = solve_gam_pirls(&pirls_prob, &lams, None, &mut scratch)?;
+                    (lams, sol)
                 }
-                lams
             }
         };
-
-        let sol = solve_gam_pirls(&pirls_prob, &lambdas)?;
 
         let intercept = sol.beta[0];
         let mut smooth_coefs = Vec::with_capacity(s_count);
-        for (z_s, &off) in z_bases.iter().zip(offsets.iter()) {
+        for (z_s, &off) in bundle.z_bases.iter().zip(bundle.offsets.iter()) {
             let km1 = z_s.ncols();
             let gamma_full = mat_vec_mul(z_s.as_ref(), &sol.beta[off..off + km1])?;
             smooth_coefs.push(gamma_full);
@@ -1456,8 +2507,8 @@ impl GamModel {
             link,
             intercept,
             smooth_coefs,
-            bases,
-            basis_col_means,
+            bases: bundle.bases,
+            basis_col_means: bundle.basis_col_means,
             lambdas,
             edf_total: sol.edf_total,
             edf_per_smooth: sol.edf_per_smooth,

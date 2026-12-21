@@ -25,9 +25,10 @@ use so_core::{
 use so_dist::{ChiSquared, ContinuousDist, FisherF};
 use so_linalg::{
     CholeskySolver, Col, LowRankPlusDiag, Mat, MatMut, MatRef, Par, ProductWorkspace, SymEigSolver,
-    column_dot, gram_xtx_with_par, inf_norm, l2_norm, map_error, mat_axpy_in_place, mat_max_abs,
-    mat_ref_col_major, mat_ref_row_major, mat_scal_in_place, mirror_lower_to_upper_in_place,
-    solve_lower_in_place, sterbenz_anchor, syr_into, trace, validate_finite_mat,
+    column_dot, dd_add_with_err, gram_xtx_with_par, inf_norm, l2_norm, map_error,
+    mat_axpy_in_place, mat_max_abs, mat_ref_col_major, mat_ref_row_major, mat_scal_in_place,
+    mirror_lower_to_upper_in_place, pow2_exponent, scale_by_pow2_exp, solve_lower_in_place,
+    sterbenz_anchor, syr_into, trace, two_sum, validate_finite_mat,
 };
 use so_special::{NeumaierSum, logsumexp, norm_sf};
 use so_stats::cov_matrix;
@@ -58,6 +59,434 @@ pub struct HotellingResult {
     pub mean_diff: Vec<f64>,
 }
 
+/// Per-column Sterbenz-anchored, power-of-two equilibrated statistics for Hotelling's $T^2$.
+struct HotellingColEquil {
+    e_px: Vec<i32>,
+    anchors: Vec<f64>,
+    e_shift: Vec<i32>,
+    inv_scales: Vec<f64>,
+    use_mul_inv: Vec<bool>,
+    means_u: Vec<f64>,
+    is_const: Vec<bool>,
+    const_vals: Vec<f64>,
+    simple_fast: bool,
+}
+
+impl HotellingColEquil {
+    #[inline]
+    fn shift_scale_entry(&self, val: f64, j: usize) -> f64 {
+        let shifted = if self.e_px[j] == 0 {
+            val - self.anchors[j]
+        } else {
+            val * POW2_NEG_512 - self.anchors[j]
+        };
+        if self.use_mul_inv[j] {
+            shifted * self.inv_scales[j]
+        } else {
+            scale_by_pow2_exp(shifted, -self.e_shift[j])
+        }
+    }
+
+    #[inline]
+    fn center_scale_entry(&self, val: f64, j: usize) -> f64 {
+        if self.is_const[j] {
+            return 0.0;
+        }
+        if self.simple_fast {
+            val * self.inv_scales[j] - self.means_u[j]
+        } else {
+            self.shift_scale_entry(val, j) - self.means_u[j]
+        }
+    }
+
+    #[inline]
+    fn col_exp(&self, j: usize) -> i32 {
+        self.e_shift[j] - self.e_px[j]
+    }
+
+    #[inline]
+    fn mean_u_parts(&self, j: usize, e_pool: i32) -> (f64, f64) {
+        if self.is_const[j] {
+            (scale_by_pow2_exp(self.const_vals[j], -e_pool), 0.0)
+        } else {
+            let a_u = scale_by_pow2_exp(self.anchors[j], -self.e_px[j] - e_pool);
+            let d_u = scale_by_pow2_exp(self.means_u[j], self.col_exp(j) - e_pool);
+            (a_u, d_u)
+        }
+    }
+
+    #[inline]
+    fn fallback_mean(&self, j: usize) -> f64 {
+        if self.is_const[j] {
+            self.const_vals[j]
+        } else {
+            let anchor_unscaled = scale_by_pow2_exp(self.anchors[j], -self.e_px[j]);
+            let delta_unscaled = scale_by_pow2_exp(self.means_u[j], self.col_exp(j));
+            anchor_unscaled + delta_unscaled
+        }
+    }
+}
+
+fn fill_hotelling_native_tile_buf(
+    x: MatRef<'_, f64>,
+    params: &HotellingColEquil,
+    t0: usize,
+    t1: usize,
+    dst: &mut [f64],
+) -> bool {
+    let p = x.ncols();
+    let t_rows = t1 - t0;
+
+    if let Some((src, row_stride)) = x.try_strided_row_major() {
+        if params.simple_fast {
+            let inv_scales = &params.inv_scales;
+            let means_u = &params.means_u;
+            for local_i in 0..t_rows {
+                let s_row = &src[(t0 + local_i) * row_stride..(t0 + local_i) * row_stride + p];
+                let d_row = &mut dst[local_i * p..(local_i + 1) * p];
+                for ((o, &xv), (&inv_s, &mu)) in d_row
+                    .iter_mut()
+                    .zip(s_row.iter())
+                    .zip(inv_scales.iter().zip(means_u.iter()))
+                {
+                    *o = xv * inv_s - mu;
+                }
+            }
+        } else {
+            for local_i in 0..t_rows {
+                let s_row = &src[(t0 + local_i) * row_stride..(t0 + local_i) * row_stride + p];
+                let d_row = &mut dst[local_i * p..(local_i + 1) * p];
+                for (j, (o, &xv)) in d_row.iter_mut().zip(s_row.iter()).enumerate() {
+                    *o = params.center_scale_entry(xv, j);
+                }
+            }
+        }
+        true
+    } else if let Some((src, col_stride)) = x.try_strided_col_major() {
+        if params.simple_fast {
+            let inv_scales = &params.inv_scales;
+            let means_u = &params.means_u;
+            for j in 0..p {
+                let s_col = &src[j * col_stride + t0..j * col_stride + t1];
+                let d_col = &mut dst[j * t_rows..(j + 1) * t_rows];
+                let inv_s = inv_scales[j];
+                let mu = means_u[j];
+                for (o, &xv) in d_col.iter_mut().zip(s_col.iter()) {
+                    *o = xv * inv_s - mu;
+                }
+            }
+        } else {
+            for j in 0..p {
+                let d_col = &mut dst[j * t_rows..(j + 1) * t_rows];
+                if params.is_const[j] {
+                    d_col.fill(0.0);
+                    continue;
+                }
+                let s_col = &src[j * col_stride + t0..j * col_stride + t1];
+                for (o, &xv) in d_col.iter_mut().zip(s_col.iter()) {
+                    *o = params.center_scale_entry(xv, j);
+                }
+            }
+        }
+        false
+    } else {
+        for j in 0..p {
+            let d_col = &mut dst[j * t_rows..(j + 1) * t_rows];
+            if params.is_const[j] {
+                d_col.fill(0.0);
+                continue;
+            }
+            for (local_i, o) in d_col.iter_mut().enumerate() {
+                *o = params.center_scale_entry(x[(t0 + local_i, j)], j);
+            }
+        }
+        false
+    }
+}
+
+/// Fused single-validation, layout-aware, per-column equilibrated `(means, SSCP)` helper for
+/// Hotelling's one- and two-sample tests (zero full-$n \times p$ centered allocation).
+fn compute_hotelling_sample_stats(
+    context: &str,
+    x: MatRef<'_, f64>,
+) -> SoResult<(HotellingColEquil, Mat<f64>)> {
+    let n = x.nrows();
+    let p = x.ncols();
+    let nf = n as f64;
+    let (col_min, col_max, col_sum) = scan_col_min_max_sum(context, x)?;
+
+    let mut e_px = vec![0_i32; p];
+    let mut anchors = vec![0.0_f64; p];
+    let mut e_shift = vec![0_i32; p];
+    let mut inv_scales = vec![1.0_f64; p];
+    let mut use_mul_inv = vec![true; p];
+    let mut means_u = vec![0.0_f64; p];
+    let mut is_const = vec![false; p];
+    let mut const_vals = vec![0.0_f64; p];
+    let mut twopass_cols = Vec::new();
+
+    let mut any_non_const = false;
+    let mut any_const = false;
+    let mut any_px = false;
+    let mut any_anchored = false;
+    let mut all_use_mul_inv = true;
+
+    for j in 0..p {
+        if col_min[j] == col_max[j] {
+            is_const[j] = true;
+            const_vals[j] = col_min[j];
+            any_const = true;
+            continue;
+        }
+        any_non_const = true;
+        let max_abs_j = col_min[j].abs().max(col_max[j].abs());
+        let px_j = if max_abs_j > 1.0e300 {
+            e_px[j] = -512;
+            any_px = true;
+            POW2_NEG_512
+        } else {
+            1.0
+        };
+        let lo = col_min[j] * px_j;
+        let hi = col_max[j] * px_j;
+        let anchor = sterbenz_anchor(lo, hi);
+        anchors[j] = anchor;
+        if anchor != 0.0 {
+            any_anchored = true;
+        }
+        let span = (hi - anchor) - (lo - anchor);
+        let exp_j = pow2_exponent(span);
+        e_shift[j] = exp_j;
+        let mul_ok = (-1000..=1000).contains(&exp_j);
+        use_mul_inv[j] = mul_ok;
+        if mul_ok {
+            inv_scales[j] = scale_by_pow2_exp(1.0, -exp_j);
+        } else {
+            all_use_mul_inv = false;
+        }
+        let col_abs = lo.abs().max(hi.abs());
+        let needs_twopass = e_px[j] != 0
+            || anchor != 0.0
+            || !mul_ok
+            || !col_sum[j].is_finite()
+            || col_abs > 16.0 * span;
+        if needs_twopass {
+            twopass_cols.push(j);
+        } else {
+            means_u[j] = (col_sum[j] * inv_scales[j]) / nf;
+        }
+    }
+
+    let simple_fast = !any_const && !any_px && !any_anchored && all_use_mul_inv;
+    let mut params = HotellingColEquil {
+        e_px,
+        anchors,
+        e_shift,
+        inv_scales,
+        use_mul_inv,
+        means_u,
+        is_const,
+        const_vals,
+        simple_fast,
+    };
+
+    if !any_non_const {
+        return Ok((params, Mat::<f64>::zeros(p, p)));
+    }
+
+    if !twopass_cols.is_empty() {
+        let k_tp = twopass_cols.len();
+        if let Some((src, row_stride)) = x.try_strided_row_major() {
+            let mut s1: Vec<NeumaierSum> = (0..k_tp).map(|_| NeumaierSum::new()).collect();
+            for i in 0..n {
+                let row = &src[i * row_stride..i * row_stride + p];
+                for (slot, &j) in s1.iter_mut().zip(twopass_cols.iter()) {
+                    slot.add(params.shift_scale_entry(row[j], j));
+                }
+            }
+            let m0: Vec<f64> = s1.iter().map(|acc| acc.sum() / nf).collect();
+            let mut s2: Vec<NeumaierSum> = (0..k_tp).map(|_| NeumaierSum::new()).collect();
+            for i in 0..n {
+                let row = &src[i * row_stride..i * row_stride + p];
+                for ((slot, &j), &mj) in s2.iter_mut().zip(twopass_cols.iter()).zip(m0.iter()) {
+                    slot.add(params.shift_scale_entry(row[j], j) - mj);
+                }
+            }
+            for ((&j, &mj), acc) in twopass_cols.iter().zip(m0.iter()).zip(s2.iter()) {
+                params.means_u[j] = mj + acc.sum() / nf;
+            }
+        } else if let Some((src, col_stride)) = x.try_strided_col_major() {
+            for &j in &twopass_cols {
+                let col = &src[j * col_stride..j * col_stride + n];
+                let mut s1 = NeumaierSum::new();
+                for &v in col {
+                    s1.add(params.shift_scale_entry(v, j));
+                }
+                let m0 = s1.sum() / nf;
+                let mut s2 = NeumaierSum::new();
+                for &v in col {
+                    s2.add(params.shift_scale_entry(v, j) - m0);
+                }
+                params.means_u[j] = m0 + s2.sum() / nf;
+            }
+        } else {
+            for &j in &twopass_cols {
+                let mut s1 = NeumaierSum::new();
+                for i in 0..n {
+                    s1.add(params.shift_scale_entry(x[(i, j)], j));
+                }
+                let m0 = s1.sum() / nf;
+                let mut s2 = NeumaierSum::new();
+                for i in 0..n {
+                    s2.add(params.shift_scale_entry(x[(i, j)], j) - m0);
+                }
+                params.means_u[j] = m0 + s2.sum() / nf;
+            }
+        }
+    }
+
+    let sscp_u = if p <= 128 && n >= 512 {
+        let n_chunks = if n >= 2048 {
+            8
+        } else if n >= 1024 {
+            4
+        } else {
+            2
+        };
+        let tile_base = (16_384 / p.max(1)).clamp(256, 512);
+        let buf_cap = tile_base + 255;
+
+        let partials: Vec<SoResult<Mat<f64>>> = (0..n_chunks)
+            .into_par_iter()
+            .map(|idx| {
+                let (c_start, c_end) = chunk_bounds(n, n_chunks, idx);
+                let mut tile_buf = vec![0.0_f64; buf_cap * p];
+                let mut local_gram = Mat::<f64>::zeros(p, p);
+                let mut t0 = c_start;
+                while t0 < c_end {
+                    let rem = c_end - t0;
+                    let t_rows = if rem <= buf_cap { rem } else { tile_base };
+                    let t1 = t0 + t_rows;
+                    let is_rm = fill_hotelling_native_tile_buf(
+                        x,
+                        &params,
+                        t0,
+                        t1,
+                        &mut tile_buf[..t_rows * p],
+                    );
+                    let slice = &tile_buf[..t_rows * p];
+                    let tile_ref = if is_rm {
+                        mat_ref_row_major(slice, t_rows, p)?
+                    } else {
+                        mat_ref_col_major(slice, t_rows, p)?
+                    };
+                    let g_tile = safe_gram_xtx_with_par(tile_ref, Par::Seq)?;
+                    mat_axpy_in_place(1.0, g_tile.as_ref(), local_gram.as_mut())?;
+                    t0 = t1;
+                }
+                Ok(local_gram)
+            })
+            .collect();
+
+        let mut total = Mat::<f64>::zeros(p, p);
+        for part in partials {
+            let g_part = part?;
+            mat_axpy_in_place(1.0, g_part.as_ref(), total.as_mut())?;
+        }
+        total
+    } else {
+        let tile_base = if n <= 512 {
+            n
+        } else {
+            (16_384 / p.max(1)).clamp(128, 512)
+        };
+        let buf_cap = if n <= 512 { n } else { tile_base + 127 };
+        let use_seq = p <= 64;
+        let mut tile_buf = vec![0.0_f64; buf_cap * p];
+        if n <= buf_cap {
+            let is_rm = fill_hotelling_native_tile_buf(x, &params, 0, n, &mut tile_buf[..n * p]);
+            let slice = &tile_buf[..n * p];
+            let tile_ref = if is_rm {
+                mat_ref_row_major(slice, n, p)?
+            } else {
+                mat_ref_col_major(slice, n, p)?
+            };
+            if use_seq {
+                safe_gram_xtx_with_par(tile_ref, Par::Seq)?
+            } else {
+                safe_gram_xtx(tile_ref)?
+            }
+        } else {
+            let mut total = Mat::<f64>::zeros(p, p);
+            let mut t0 = 0usize;
+            while t0 < n {
+                let rem = n - t0;
+                let t_rows = if rem <= buf_cap { rem } else { tile_base };
+                let t1 = t0 + t_rows;
+                let is_rm =
+                    fill_hotelling_native_tile_buf(x, &params, t0, t1, &mut tile_buf[..t_rows * p]);
+                let slice = &tile_buf[..t_rows * p];
+                let tile_ref = if is_rm {
+                    mat_ref_row_major(slice, t_rows, p)?
+                } else {
+                    mat_ref_col_major(slice, t_rows, p)?
+                };
+                let g_tile = if use_seq {
+                    safe_gram_xtx_with_par(tile_ref, Par::Seq)?
+                } else {
+                    safe_gram_xtx(tile_ref)?
+                };
+                mat_axpy_in_place(1.0, g_tile.as_ref(), total.as_mut())?;
+                t0 = t1;
+            }
+            total
+        }
+    };
+
+    Ok((params, sscp_u))
+}
+
+/// Cancellation-free two-limb (106-bit) difference between two means represented in
+/// $2^{e_{\text{pool}}}$-normalized coordinates, returning `(diff_unscaled, diff_u)`.
+fn hotelling_diff_two_limb(
+    a1_u: f64,
+    d1_u: f64,
+    a2_u: f64,
+    d2_u: f64,
+    e_pool: i32,
+    fallback_m1: f64,
+    fallback_m2: f64,
+) -> SoResult<(f64, f64)> {
+    if a1_u.is_finite()
+        && a2_u.is_finite()
+        && d1_u.is_finite()
+        && d2_u.is_finite()
+        && a1_u.abs().max(a2_u.abs()) <= 1.0e300
+        && d1_u.abs().max(d2_u.abs()) <= 1.0e300
+    {
+        let (u1_hi, u1_lo) = two_sum(a1_u, d1_u);
+        let (u2_hi, u2_lo) = two_sum(a2_u, d2_u);
+        let ((du_hi, du_lo), _) = dd_add_with_err(u1_hi, u1_lo, -u2_hi, -u2_lo)?;
+        let diff_u = du_hi + du_lo;
+        let diff = scale_by_pow2_exp(diff_u, e_pool);
+        if !diff.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "Hotelling mean difference overflows f64 range".to_owned(),
+            ));
+        }
+        Ok((diff, diff_u))
+    } else {
+        let diff = fallback_m1 - fallback_m2;
+        if !diff.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "Hotelling mean difference overflows f64 range".to_owned(),
+            ));
+        }
+        let diff_u = scale_by_pow2_exp(diff, -e_pool);
+        Ok((diff, diff_u))
+    }
+}
+
 /// One-sample Hotelling's $T^2$ test of $H_0: \mu = \mu_0$ on an $n \times p$ sample matrix.
 ///
 /// # Errors
@@ -66,7 +495,19 @@ pub struct HotellingResult {
 /// if `mu0.len() != x.ncols()`, [`SoError::SingularMatrix`] if the sample covariance matrix
 /// is singular, or [`SoError::NonFiniteInput`] on non-finite values.
 pub fn hotelling_t2_1samp(x: MatRef<'_, f64>, mu0: &[f64]) -> SoResult<HotellingResult> {
-    validate_data_mat("hotelling_t2_1samp", x, 2, 1)?;
+    if x.ncols() < 1 {
+        return Err(SoError::InvalidInput(format!(
+            "hotelling_t2_1samp: need at least 1 column(s), got {}",
+            x.ncols()
+        )));
+    }
+    if x.nrows() < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "hotelling_t2_1samp".to_owned(),
+            required: 2,
+            actual: x.nrows(),
+        });
+    }
     let n = x.nrows();
     let p = x.ncols();
     if mu0.len() != p {
@@ -85,27 +526,55 @@ pub fn hotelling_t2_1samp(x: MatRef<'_, f64>, mu0: &[f64]) -> SoResult<Hotelling
         });
     }
 
-    let (means, _) = column_means_and_stds(x, 1);
-    let diff: Vec<f64> = means
-        .iter()
-        .zip(mu0.iter())
-        .map(|(&m, &m0)| m - m0)
-        .collect();
-    let s = cov_matrix(x, 1)?;
-    let chol = CholeskySolver::factor(s.as_ref())?;
-    let l = chol.lower_factor();
-    let mut z = diff.clone();
-    solve_lower_in_place(l, &mut z)?;
-    let z_norm = l2_norm(&z);
-    let quad = z_norm * z_norm;
+    let (stats, mut s_u) = compute_hotelling_sample_stats("hotelling_t2_1samp", x)?;
+    if stats.is_const.iter().any(|&c| c) {
+        return Err(SoError::SingularMatrix(
+            "hotelling_t2_1samp: sample covariance matrix is singular".to_owned(),
+        ));
+    }
+
+    let inv_df = 1.0 / ((n - 1) as f64);
+    mat_scal_in_place(inv_df, s_u.as_mut())?;
+    symmetrize(&mut s_u)?;
+
+    let chol = if p <= 128 {
+        CholeskySolver::factor_with_par(s_u.as_ref(), Par::Seq)?
+    } else {
+        CholeskySolver::factor(s_u.as_ref())?
+    };
+
+    let mut diff = Vec::with_capacity(p);
+    let mut diff_u = Vec::with_capacity(p);
+    for (j, &m0) in mu0.iter().enumerate() {
+        let e_col = stats.col_exp(j);
+        let (a1_u, d1_u) = stats.mean_u_parts(j, e_col);
+        let a2_u = scale_by_pow2_exp(m0, -e_col);
+        let (d_unscaled, d_norm) =
+            hotelling_diff_two_limb(a1_u, d1_u, a2_u, 0.0, e_col, stats.fallback_mean(j), m0)?;
+        diff.push(d_unscaled);
+        diff_u.push(d_norm);
+    }
 
     let nf = n as f64;
     let pf = p as f64;
-    let t2_stat = (nf * quad).max(0.0);
     let df1 = pf;
     let df2 = (n - p) as f64;
-    let f_stat = (df2 / (pf * (nf - 1.0))) * t2_stat;
-    let p_value = FisherF::new(df1, df2)?.sf(f_stat);
+    let (t2_stat, f_stat, p_value) = if diff_u.iter().any(|v| !v.is_finite()) {
+        (f64::INFINITY, f64::INFINITY, 0.0)
+    } else {
+        let l = chol.lower_factor();
+        solve_lower_in_place(l, &mut diff_u)?;
+        let z_norm = l2_norm(&diff_u);
+        let quad = z_norm * z_norm;
+        let t2 = (nf * quad).max(0.0);
+        let f_val = (df2 / (pf * (nf - 1.0))) * t2;
+        let p_val = if f_val.is_finite() {
+            FisherF::new(df1, df2)?.sf(f_val)
+        } else {
+            0.0
+        };
+        (t2, f_val, p_val)
+    };
 
     Ok(HotellingResult {
         t2_stat,
@@ -126,8 +595,32 @@ pub fn hotelling_t2_1samp(x: MatRef<'_, f64>, mu0: &[f64]) -> SoResult<Hotelling
 /// [`SoError::SingularMatrix`] if the pooled covariance matrix is singular, or
 /// [`SoError::NonFiniteInput`] on non-finite values.
 pub fn hotelling_t2_2samp(x1: MatRef<'_, f64>, x2: MatRef<'_, f64>) -> SoResult<HotellingResult> {
-    validate_data_mat("hotelling_t2_2samp x1", x1, 2, 1)?;
-    validate_data_mat("hotelling_t2_2samp x2", x2, 2, 1)?;
+    if x1.ncols() < 1 {
+        return Err(SoError::InvalidInput(format!(
+            "hotelling_t2_2samp x1: need at least 1 column(s), got {}",
+            x1.ncols()
+        )));
+    }
+    if x1.nrows() < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "hotelling_t2_2samp x1".to_owned(),
+            required: 2,
+            actual: x1.nrows(),
+        });
+    }
+    if x2.ncols() < 1 {
+        return Err(SoError::InvalidInput(format!(
+            "hotelling_t2_2samp x2: need at least 1 column(s), got {}",
+            x2.ncols()
+        )));
+    }
+    if x2.nrows() < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "hotelling_t2_2samp x2".to_owned(),
+            required: 2,
+            actual: x2.nrows(),
+        });
+    }
     let n1 = x1.nrows();
     let n2 = x2.nrows();
     let p = x1.ncols();
@@ -146,33 +639,86 @@ pub fn hotelling_t2_2samp(x1: MatRef<'_, f64>, x2: MatRef<'_, f64>) -> SoResult<
         });
     }
 
-    let (m1, _) = column_means_and_stds(x1, 1);
-    let (m2, _) = column_means_and_stds(x2, 1);
-    let diff: Vec<f64> = m1.iter().zip(m2.iter()).map(|(&a, &b)| a - b).collect();
-    let s1 = cov_matrix(x1, 1)?;
-    let s2 = cov_matrix(x2, 1)?;
+    let (s1, sscp1_u) = compute_hotelling_sample_stats("hotelling_t2_2samp x1", x1)?;
+    let (s2, sscp2_u) = compute_hotelling_sample_stats("hotelling_t2_2samp x2", x2)?;
 
-    let w1 = (n1 - 1) as f64;
-    let w2 = (n2 - 1) as f64;
+    let mut r1 = vec![0.0_f64; p];
+    let mut r2 = vec![0.0_f64; p];
+    let mut diff = Vec::with_capacity(p);
+    let mut diff_u = Vec::with_capacity(p);
+
+    for j in 0..p {
+        let e_pool = match (s1.is_const[j], s2.is_const[j]) {
+            (false, false) => s1.col_exp(j).max(s2.col_exp(j)),
+            (false, true) => s1.col_exp(j),
+            (true, false) => s2.col_exp(j),
+            (true, true) => {
+                return Err(SoError::SingularMatrix(
+                    "hotelling_t2_2samp: pooled covariance matrix is singular".to_owned(),
+                ));
+            }
+        };
+        if !s1.is_const[j] {
+            r1[j] = scale_by_pow2_exp(1.0, s1.col_exp(j) - e_pool);
+        }
+        if !s2.is_const[j] {
+            r2[j] = scale_by_pow2_exp(1.0, s2.col_exp(j) - e_pool);
+        }
+        let (a1_u, d1_u) = s1.mean_u_parts(j, e_pool);
+        let (a2_u, d2_u) = s2.mean_u_parts(j, e_pool);
+        let (d_unscaled, d_norm) = hotelling_diff_two_limb(
+            a1_u,
+            d1_u,
+            a2_u,
+            d2_u,
+            e_pool,
+            s1.fallback_mean(j),
+            s2.fallback_mean(j),
+        )?;
+        diff.push(d_unscaled);
+        diff_u.push(d_norm);
+    }
+
     let denom = (n1 + n2 - 2) as f64;
-    let mut s_pool = Mat::from_fn(p, p, |i, j| (w1 * s1[(i, j)] + w2 * s2[(i, j)]) / denom);
-    symmetrize(&mut s_pool)?;
+    let inv_denom = 1.0 / denom;
+    let mut s_pool_u = Mat::<f64>::zeros(p, p);
+    for j in 0..p {
+        let r1j = r1[j];
+        let r2j = r2[j];
+        for i in j..p {
+            let v = (r1[i] * r1j * sscp1_u[(i, j)] + r2[i] * r2j * sscp2_u[(i, j)]) * inv_denom;
+            s_pool_u[(i, j)] = v;
+            s_pool_u[(j, i)] = v;
+        }
+    }
 
-    let chol = CholeskySolver::factor(s_pool.as_ref())?;
-    let l = chol.lower_factor();
-    let mut z = diff.clone();
-    solve_lower_in_place(l, &mut z)?;
-    let z_norm = l2_norm(&z);
-    let quad = z_norm * z_norm;
+    let chol = if p <= 128 {
+        CholeskySolver::factor_with_par(s_pool_u.as_ref(), Par::Seq)?
+    } else {
+        CholeskySolver::factor(s_pool_u.as_ref())?
+    };
 
     let n1f = n1 as f64;
     let n2f = n2 as f64;
     let pf = p as f64;
-    let t2_stat = ((n1f * n2f) / (n1f + n2f) * quad).max(0.0);
     let df1 = pf;
     let df2 = (n1 + n2 - p - 1) as f64;
-    let f_stat = (df2 / (pf * denom)) * t2_stat;
-    let p_value = FisherF::new(df1, df2)?.sf(f_stat);
+    let (t2_stat, f_stat, p_value) = if diff_u.iter().any(|v| !v.is_finite()) {
+        (f64::INFINITY, f64::INFINITY, 0.0)
+    } else {
+        let l = chol.lower_factor();
+        solve_lower_in_place(l, &mut diff_u)?;
+        let z_norm = l2_norm(&diff_u);
+        let quad = z_norm * z_norm;
+        let t2 = ((n1f * n2f) / (n1f + n2f) * quad).max(0.0);
+        let f_val = (df2 / (pf * denom)) * t2;
+        let p_val = if f_val.is_finite() {
+            FisherF::new(df1, df2)?.sf(f_val)
+        } else {
+            0.0
+        };
+        (t2, f_val, p_val)
+    };
 
     Ok(HotellingResult {
         t2_stat,
@@ -4154,14 +4700,196 @@ pub fn ewma_cov(x: MatRef<'_, f64>, half_life: f64, diag_shrinkage: f64) -> SoRe
     Ok(cov)
 }
 
+/// Fill a centered+equilibrated tile for rows `t0..t1` in native input layout (`RowMajor` when
+/// `x` is strided row-major; `ColMajor` otherwise) without strided scatter or transpose.
+/// Returns `true` if `dst` is populated row-major, `false` if column-major.
+fn fill_centered_native_tile_buf(
+    x: MatRef<'_, f64>,
+    params: &ColCenterEquilParams,
+    t0: usize,
+    t1: usize,
+    dst: &mut [f64],
+) -> bool {
+    let p = x.ncols();
+    let t_rows = t1 - t0;
+
+    if let Some((data, row_stride)) = x.try_strided_row_major() {
+        if params.simple_fast {
+            let inv_scale = params.inv_scale;
+            let means_u = &params.means_u;
+            for local_i in 0..t_rows {
+                let src = &data[(t0 + local_i) * row_stride..(t0 + local_i) * row_stride + p];
+                let out_row = &mut dst[local_i * p..(local_i + 1) * p];
+                for ((o, &xv), &mu) in out_row.iter_mut().zip(src.iter()).zip(means_u.iter()) {
+                    *o = xv * inv_scale - mu;
+                }
+            }
+        } else {
+            for local_i in 0..t_rows {
+                let src = &data[(t0 + local_i) * row_stride..(t0 + local_i) * row_stride + p];
+                let out_row = &mut dst[local_i * p..(local_i + 1) * p];
+                for (j, (o, &xv)) in out_row.iter_mut().zip(src.iter()).enumerate() {
+                    *o = params.center_scale_entry(xv, j);
+                }
+            }
+        }
+        true
+    } else if let Some((data, col_stride)) = x.try_strided_col_major() {
+        if params.simple_fast {
+            let inv_scale = params.inv_scale;
+            let means_u = &params.means_u;
+            for (j, &mu) in means_u.iter().enumerate() {
+                let src = &data[j * col_stride + t0..j * col_stride + t1];
+                let out_col = &mut dst[j * t_rows..(j + 1) * t_rows];
+                for (o, &xv) in out_col.iter_mut().zip(src.iter()) {
+                    *o = xv * inv_scale - mu;
+                }
+            }
+        } else {
+            for j in 0..p {
+                let out_col = &mut dst[j * t_rows..(j + 1) * t_rows];
+                if params.is_const[j] {
+                    out_col.fill(0.0);
+                    continue;
+                }
+                let src = &data[j * col_stride + t0..j * col_stride + t1];
+                for (o, &xv) in out_col.iter_mut().zip(src.iter()) {
+                    *o = params.center_scale_entry(xv, j);
+                }
+            }
+        }
+        false
+    } else {
+        for j in 0..p {
+            let out_col = &mut dst[j * t_rows..(j + 1) * t_rows];
+            if params.is_const[j] {
+                out_col.fill(0.0);
+                continue;
+            }
+            for (local_i, o) in out_col.iter_mut().enumerate() {
+                *o = params.center_scale_entry(x[(t0 + local_i, j)], j);
+            }
+        }
+        false
+    }
+}
+
+/// Compute $X_{c,\text{tilde}}^\top X_{c,\text{tilde}}$ via L2-resident native-layout tiled
+/// streaming with deterministic chunk reduction (zero full-$n \times p$ allocation or transpose).
+fn centered_gram_native_tiled(
+    x: MatRef<'_, f64>,
+    params: &ColCenterEquilParams,
+) -> SoResult<Mat<f64>> {
+    let n = x.nrows();
+    let p = x.ncols();
+
+    if p <= 128 && n >= 512 {
+        let n_chunks = if n >= 2048 {
+            8
+        } else if n >= 1024 {
+            4
+        } else {
+            2
+        };
+        let tile_base = (16_384 / p.max(1)).clamp(256, 512);
+        let buf_cap = tile_base + 255;
+
+        let partials: Vec<SoResult<Mat<f64>>> = (0..n_chunks)
+            .into_par_iter()
+            .map(|idx| {
+                let (c_start, c_end) = chunk_bounds(n, n_chunks, idx);
+                let mut tile_buf = vec![0.0_f64; buf_cap * p];
+                let mut local_gram = Mat::<f64>::zeros(p, p);
+                let mut t0 = c_start;
+                while t0 < c_end {
+                    let rem = c_end - t0;
+                    let t_rows = if rem <= buf_cap { rem } else { tile_base };
+                    let t1 = t0 + t_rows;
+                    let is_rm = fill_centered_native_tile_buf(
+                        x,
+                        params,
+                        t0,
+                        t1,
+                        &mut tile_buf[..t_rows * p],
+                    );
+                    let slice = &tile_buf[..t_rows * p];
+                    let tile_ref = if is_rm {
+                        mat_ref_row_major(slice, t_rows, p)?
+                    } else {
+                        mat_ref_col_major(slice, t_rows, p)?
+                    };
+                    let g_tile = safe_gram_xtx_with_par(tile_ref, Par::Seq)?;
+                    mat_axpy_in_place(1.0, g_tile.as_ref(), local_gram.as_mut())?;
+                    t0 = t1;
+                }
+                Ok(local_gram)
+            })
+            .collect();
+
+        let mut total_gram = Mat::<f64>::zeros(p, p);
+        for part in partials {
+            let g_part = part?;
+            mat_axpy_in_place(1.0, g_part.as_ref(), total_gram.as_mut())?;
+        }
+        Ok(total_gram)
+    } else {
+        let tile_base = if n <= 512 {
+            n
+        } else {
+            (16_384 / p.max(1)).clamp(128, 512)
+        };
+        let buf_cap = if n <= 512 { n } else { tile_base + 127 };
+        let use_seq = p <= 64;
+        let mut tile_buf = vec![0.0_f64; buf_cap * p];
+        if n <= buf_cap {
+            let is_rm = fill_centered_native_tile_buf(x, params, 0, n, &mut tile_buf[..n * p]);
+            let slice = &tile_buf[..n * p];
+            let tile_ref = if is_rm {
+                mat_ref_row_major(slice, n, p)?
+            } else {
+                mat_ref_col_major(slice, n, p)?
+            };
+            if use_seq {
+                safe_gram_xtx_with_par(tile_ref, Par::Seq)
+            } else {
+                safe_gram_xtx(tile_ref)
+            }
+        } else {
+            let mut total_gram = Mat::<f64>::zeros(p, p);
+            let mut t0 = 0usize;
+            while t0 < n {
+                let rem = n - t0;
+                let t_rows = if rem <= buf_cap { rem } else { tile_base };
+                let t1 = t0 + t_rows;
+                let is_rm =
+                    fill_centered_native_tile_buf(x, params, t0, t1, &mut tile_buf[..t_rows * p]);
+                let slice = &tile_buf[..t_rows * p];
+                let tile_ref = if is_rm {
+                    mat_ref_row_major(slice, t_rows, p)?
+                } else {
+                    mat_ref_col_major(slice, t_rows, p)?
+                };
+                let g_tile = if use_seq {
+                    safe_gram_xtx_with_par(tile_ref, Par::Seq)?
+                } else {
+                    safe_gram_xtx(tile_ref)?
+                };
+                mat_axpy_in_place(1.0, g_tile.as_ref(), total_gram.as_mut())?;
+                t0 = t1;
+            }
+            Ok(total_gram)
+        }
+    }
+}
+
 /// Oracle Approximating Shrinkage (OAS — Chen, Wiesel, Eldar & Hero 2010) analytical
 /// shrinkage covariance estimator toward $\mu I_p$.
 ///
 /// Implements the exact Chen et al. (2010) Eq. (23) OAS shrinkage formula, including the
 /// $(1 - 2/p)\operatorname{tr}(\hat{\Sigma}^2)$ and $(n + 1 - 2/p)$ finite-$p$ terms
 /// (note that `scikit-learn`'s `OAS` drops the $2/p$ term). Uses exact power-of-two
-/// equilibration and a cancellation-free anisotropy norm for scale equivariance across
-/// $c \in [10^{-100}, 10^{+100}]$.
+/// equilibration, native-layout L2-tiled Gram streaming, and a cancellation-free anisotropy
+/// norm for scale equivariance across $c \in [10^{-100}, 10^{+100}]$.
 ///
 /// On $p = 1$, exact/numerical isotropy ($S = \mu I_p$), or all-constant inputs, StatOxide
 /// canonically reports `shrinkage = 1.0` — the exact continuous limit
@@ -4174,13 +4902,25 @@ pub fn ewma_cov(x: MatRef<'_, f64>, half_life: f64, diag_shrinkage: f64) -> SoRe
 /// $p == 0$, [`SoError::NonFiniteInput`] on non-finite values, or
 /// [`SoError::NumericalInstability`] if the rescaled covariance or target scale overflows `f64::MAX`.
 pub fn oas_cov(x: MatRef<'_, f64>) -> SoResult<ShrinkageCovResult> {
-    validate_data_mat("oas_cov", x, 2, 1)?;
+    if x.ncols() < 1 {
+        return Err(SoError::InvalidInput(format!(
+            "oas_cov: need at least 1 column(s), got {}",
+            x.ncols()
+        )));
+    }
+    if x.nrows() < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "oas_cov".to_owned(),
+            required: 2,
+            actual: x.nrows(),
+        });
+    }
     let n = x.nrows();
     let p = x.ncols();
     let nf = n as f64;
     let pf = p as f64;
 
-    let Some((x_c, scale, px)) = center_and_equilibrate(x)? else {
+    let Some(params) = compute_col_center_equil_params("oas_cov", x)? else {
         return Ok(ShrinkageCovResult {
             covariance: Mat::<f64>::zeros(p, p),
             shrinkage: 1.0,
@@ -4188,7 +4928,7 @@ pub fn oas_cov(x: MatRef<'_, f64>) -> SoResult<ShrinkageCovResult> {
         });
     };
 
-    let mut s_tilde = safe_gram_xtx(x_c.as_ref())?;
+    let mut s_tilde = centered_gram_native_tiled(x, &params)?;
     mat_scal_in_place(1.0 / nf, s_tilde.as_mut())?;
     let tr_s = trace(s_tilde.as_ref())?;
     let mu_tilde = tr_s / pf;
@@ -4219,9 +4959,9 @@ pub fn oas_cov(x: MatRef<'_, f64>) -> SoResult<ShrinkageCovResult> {
         } else {
             (1.0 - shrinkage) * s_tilde[(i, j)]
         };
-        unscale_cov_entry(v, scale, px)
+        unscale_cov_entry(v, params.scale, params.px)
     });
-    let target_scale = unscale_cov_entry(mu_tilde, scale, px);
+    let target_scale = unscale_cov_entry(mu_tilde, params.scale, params.px);
     if !target_scale.is_finite()
         || so_linalg::validate_finite_mat("covariance", covariance.as_ref()).is_err()
     {
@@ -5040,5 +5780,409 @@ mod tests {
                 assert!((resp_ts[(i, k)] - resp_tt[(i, k)]).abs() < 1e-11);
             }
         }
+    }
+
+    /// Independent unpruned textbook Chen et al. (2010) Eq. (23) OAS oracle.
+    fn textbook_oas_oracle(x: MatRef<'_, f64>) -> (f64, f64, Mat<f64>) {
+        let n = x.nrows();
+        let p = x.ncols();
+        let nf = n as f64;
+        let pf = p as f64;
+        let mut means = vec![0.0_f64; p];
+        for (j, slot) in means.iter_mut().enumerate() {
+            let mut s1 = NeumaierSum::new();
+            for i in 0..n {
+                s1.add(x[(i, j)]);
+            }
+            let m0 = s1.sum() / nf;
+            let mut s2 = NeumaierSum::new();
+            for i in 0..n {
+                s2.add(x[(i, j)] - m0);
+            }
+            *slot = m0 + s2.sum() / nf;
+        }
+        let mut s = Mat::<f64>::zeros(p, p);
+        for a in 0..p {
+            for b in a..p {
+                let mut acc = NeumaierSum::new();
+                for i in 0..n {
+                    acc.add((x[(i, a)] - means[a]) * (x[(i, b)] - means[b]));
+                }
+                let v = acc.sum() / nf;
+                s[(a, b)] = v;
+                s[(b, a)] = v;
+            }
+        }
+        let tr_s: f64 = (0..p).map(|j| s[(j, j)]).sum();
+        let mu = tr_s / pf;
+        let mut tr_s2 = 0.0_f64;
+        for a in 0..p {
+            for b in 0..p {
+                let v = s[(a, b)];
+                tr_s2 += v * v;
+            }
+        }
+        let d_aniso = (tr_s2 - pf * mu * mu).max(0.0);
+        let shrinkage = if p == 1 || d_aniso <= (pf * f64::EPSILON * mu).powi(2) * pf {
+            1.0
+        } else {
+            let num = (1.0 - 2.0 / pf) * tr_s2 + tr_s * tr_s;
+            let den = (nf + 1.0 - 2.0 / pf) * d_aniso;
+            (num / den).clamp(0.0, 1.0)
+        };
+        let cov = Mat::from_fn(p, p, |a, b| {
+            if a == b {
+                (1.0 - shrinkage) * s[(a, a)] + shrinkage * mu
+            } else {
+                (1.0 - shrinkage) * s[(a, b)]
+            }
+        });
+        (shrinkage, mu, cov)
+    }
+
+    /// Independent unpruned textbook two-sample Hotelling $T^2$ oracle.
+    fn textbook_hotelling_2samp_oracle(
+        x1: MatRef<'_, f64>,
+        x2: MatRef<'_, f64>,
+    ) -> SoResult<(f64, f64, f64, Vec<f64>)> {
+        let n1 = x1.nrows();
+        let n2 = x2.nrows();
+        let p = x1.ncols();
+        let n1f = n1 as f64;
+        let n2f = n2 as f64;
+        let pf = p as f64;
+        let denom = (n1 + n2 - 2) as f64;
+
+        let mean_of = |x: MatRef<'_, f64>| -> Vec<f64> {
+            let m = x.nrows();
+            let mf = m as f64;
+            let mut out = vec![0.0_f64; p];
+            for (j, slot) in out.iter_mut().enumerate() {
+                let mut s1 = NeumaierSum::new();
+                for i in 0..m {
+                    s1.add(x[(i, j)]);
+                }
+                let m0 = s1.sum() / mf;
+                let mut s2 = NeumaierSum::new();
+                for i in 0..m {
+                    s2.add(x[(i, j)] - m0);
+                }
+                *slot = m0 + s2.sum() / mf;
+            }
+            out
+        };
+
+        let m1 = mean_of(x1);
+        let m2 = mean_of(x2);
+        let diff: Vec<f64> = m1.iter().zip(m2.iter()).map(|(&a, &b)| a - b).collect();
+
+        let mut s_pool = Mat::<f64>::zeros(p, p);
+        for a in 0..p {
+            for b in a..p {
+                let mut acc = NeumaierSum::new();
+                for i in 0..n1 {
+                    acc.add((x1[(i, a)] - m1[a]) * (x1[(i, b)] - m1[b]));
+                }
+                for i in 0..n2 {
+                    acc.add((x2[(i, a)] - m2[a]) * (x2[(i, b)] - m2[b]));
+                }
+                let v = acc.sum() / denom;
+                s_pool[(a, b)] = v;
+                s_pool[(b, a)] = v;
+            }
+        }
+        let chol = CholeskySolver::factor_with_par(s_pool.as_ref(), Par::Seq)?;
+        let mut z = diff.clone();
+        solve_lower_in_place(chol.lower_factor(), &mut z)?;
+        let zn = l2_norm(&z);
+        let t2 = ((n1f * n2f) / (n1f + n2f) * (zn * zn)).max(0.0);
+        let df2 = (n1 + n2 - p - 1) as f64;
+        let f_stat = (df2 / (pf * denom)) * t2;
+        let p_val = FisherF::new(pf, df2)?.sf(f_stat);
+        Ok((t2, f_stat, p_val, diff))
+    }
+
+    #[test]
+    fn oas_cov_native_tiled_c_f_parity_shifts_and_extremes() -> SoResult<()> {
+        let mut rng = SoRng::seed(20_266);
+        let n = 2_400usize;
+        let p = 30usize;
+        let mut row_major = vec![0.0_f64; n * p];
+        for i in 0..n {
+            let f0 = rng.standard_normal();
+            let f1 = rng.standard_normal();
+            for j in 0..p {
+                let l0 = ((j + 1) as f64 * 0.19).sin();
+                let l1 = ((j + 1) as f64 * 0.29).cos();
+                row_major[i * p + j] = l0 * f0 + 0.5 * l1 * f1 + 0.6 * rng.standard_normal();
+            }
+        }
+        let mut col_major = vec![0.0_f64; n * p];
+        for j in 0..p {
+            for i in 0..n {
+                col_major[j * n + i] = row_major[i * p + j];
+            }
+        }
+
+        let x_c = mat_ref_row_major(&row_major, n, p)?;
+        let x_f = mat_ref_col_major(&col_major, n, p)?;
+        let oas_c = oas_cov(x_c)?;
+        let oas_f = oas_cov(x_f)?;
+        let (ref_shr, ref_mu, ref_cov) = textbook_oas_oracle(x_c);
+
+        assert!((oas_c.shrinkage - oas_f.shrinkage).abs() <= 1e-14);
+        assert!((oas_c.target_scale - oas_f.target_scale).abs() <= 1e-14);
+        assert!((oas_c.shrinkage - ref_shr).abs() <= 1e-14);
+        assert!((oas_c.target_scale - ref_mu).abs() <= 1e-14);
+        for a in 0..p {
+            for b in 0..p {
+                assert!(
+                    (oas_c.covariance[(a, b)] - oas_f.covariance[(a, b)]).abs() <= 1e-14,
+                    "OAS C vs F mismatch at ({a},{b})"
+                );
+                assert!(
+                    (oas_c.covariance[(a, b)] - ref_cov[(a, b)]).abs() <= 1e-14,
+                    "OAS vs textbook mismatch at ({a},{b})"
+                );
+            }
+        }
+
+        // +1e9 shift invariance on dyadic-exact base data for BOTH C-order and F-order.
+        let n_sh = 1_200usize;
+        let p_sh = 8usize;
+        let mut base_row = vec![0.0_f64; n_sh * p_sh];
+        for i in 0..n_sh {
+            for j in 0..p_sh {
+                base_row[i * p_sh + j] =
+                    (((i * 11 + j * 17 + (i % 7) * (j + 1)) % 29) as f64 - 14.0) * 0.25;
+            }
+        }
+        let sh_row: Vec<f64> = base_row.iter().map(|&v| v + 1.0e9).collect();
+        let mut sh_col = vec![0.0_f64; n_sh * p_sh];
+        for j in 0..p_sh {
+            for i in 0..n_sh {
+                sh_col[j * n_sh + i] = sh_row[i * p_sh + j];
+            }
+        }
+        let base_res = oas_cov(mat_ref_row_major(&base_row, n_sh, p_sh)?)?;
+        let sh_c = oas_cov(mat_ref_row_major(&sh_row, n_sh, p_sh)?)?;
+        let sh_f = oas_cov(mat_ref_col_major(&sh_col, n_sh, p_sh)?)?;
+        assert!((sh_c.shrinkage - base_res.shrinkage).abs() <= 1e-13);
+        assert!((sh_f.shrinkage - base_res.shrinkage).abs() <= 1e-13);
+        for a in 0..p_sh {
+            for b in 0..p_sh {
+                assert!((sh_c.covariance[(a, b)] - base_res.covariance[(a, b)]).abs() <= 1e-12);
+                assert!((sh_f.covariance[(a, b)] - base_res.covariance[(a, b)]).abs() <= 1e-12);
+            }
+        }
+
+        // Extreme scales (1e-140, 1e140), subnormal 1e-300, constant/isotropic, and NaN/Inf.
+        for &sc in &[1e-140_f64, 1e140_f64] {
+            let sc_col: Vec<f64> = col_major.iter().map(|&v| v * sc).collect();
+            let res = oas_cov(mat_ref_col_major(&sc_col, n, p)?)?;
+            assert!((res.shrinkage - oas_f.shrinkage).abs() <= 1e-13);
+            let sc2 = sc * sc;
+            let rel_mu = (res.target_scale - oas_f.target_scale * sc2).abs()
+                / (oas_f.target_scale * sc2).abs();
+            assert!(rel_mu <= 1e-12);
+        }
+
+        let sub_col: Vec<f64> = (0..18).map(|i| ((i % 5) as f64 - 2.0) * 1e-300).collect();
+        let oas_sub = oas_cov(mat_ref_col_major(&sub_col, 6, 3)?)?;
+        assert!(oas_sub.shrinkage.is_finite() && oas_sub.target_scale.is_finite());
+
+        let mut bad_col = col_major.clone();
+        bad_col[17] = f64::NAN;
+        assert!(matches!(
+            oas_cov(mat_ref_col_major(&bad_col, n, p)?),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+        bad_col[17] = f64::NEG_INFINITY;
+        assert!(matches!(
+            oas_cov(mat_ref_col_major(&bad_col, n, p)?),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn hotelling_t2_tiled_c_f_parity_shifts_extremes_and_negatives() -> SoResult<()> {
+        let mut rng = SoRng::seed(20_267);
+        let n1 = 2_400usize;
+        let n2 = 2_200usize;
+        let p = 15usize;
+        let mut row1 = vec![0.0_f64; n1 * p];
+        let mut row2 = vec![0.0_f64; n2 * p];
+        for i in 0..n1 {
+            let c = rng.standard_normal();
+            for j in 0..p {
+                row1[i * p + j] = 0.4 * c + 0.8 * rng.standard_normal();
+            }
+        }
+        for i in 0..n2 {
+            let c = rng.standard_normal();
+            for j in 0..p {
+                row2[i * p + j] = 0.07 * ((j % 3) as f64) + 0.4 * c + 0.8 * rng.standard_normal();
+            }
+        }
+        let mut col1 = vec![0.0_f64; n1 * p];
+        let mut col2 = vec![0.0_f64; n2 * p];
+        for j in 0..p {
+            for i in 0..n1 {
+                col1[j * n1 + i] = row1[i * p + j];
+            }
+            for i in 0..n2 {
+                col2[j * n2 + i] = row2[i * p + j];
+            }
+        }
+
+        let x1_c = mat_ref_row_major(&row1, n1, p)?;
+        let x2_c = mat_ref_row_major(&row2, n2, p)?;
+        let x1_f = mat_ref_col_major(&col1, n1, p)?;
+        let x2_f = mat_ref_col_major(&col2, n2, p)?;
+
+        let h2_c = hotelling_t2_2samp(x1_c, x2_c)?;
+        let h2_f = hotelling_t2_2samp(x1_f, x2_f)?;
+        let (ref_t2, ref_f, ref_p, ref_diff) = textbook_hotelling_2samp_oracle(x1_c, x2_c)?;
+
+        assert!((h2_c.t2_stat - h2_f.t2_stat).abs() <= 1e-13 * h2_c.t2_stat.max(1.0));
+        assert!((h2_c.f_stat - h2_f.f_stat).abs() <= 1e-13 * h2_c.f_stat.max(1.0));
+        assert!((h2_c.p_value - h2_f.p_value).abs() <= 1e-14);
+        assert!((h2_c.t2_stat - ref_t2).abs() <= 1e-12 * ref_t2.max(1.0));
+        assert!((h2_c.f_stat - ref_f).abs() <= 1e-12 * ref_f.max(1.0));
+        assert!((h2_c.p_value - ref_p).abs() <= 1e-13);
+        for j in 0..p {
+            assert!((h2_c.mean_diff[j] - h2_f.mean_diff[j]).abs() <= 1e-14);
+            assert!((h2_c.mean_diff[j] - ref_diff[j]).abs() <= 1e-14);
+        }
+
+        // One-sample C vs F parity.
+        let mu0 = vec![0.05_f64; p];
+        let h1_c = hotelling_t2_1samp(x1_c, &mu0)?;
+        let h1_f = hotelling_t2_1samp(x1_f, &mu0)?;
+        assert!((h1_c.t2_stat - h1_f.t2_stat).abs() <= 1e-13 * h1_c.t2_stat.max(1.0));
+        assert!((h1_c.p_value - h1_f.p_value).abs() <= 1e-14);
+
+        // +1e9 constant shift invariance on dyadic-exact base data (both C-order and F-order).
+        let ns = 800usize;
+        let ps = 5usize;
+        let mut b1 = vec![0.0_f64; ns * ps];
+        let mut b2 = vec![0.0_f64; ns * ps];
+        for i in 0..ns {
+            for j in 0..ps {
+                b1[i * ps + j] = (((i * 7 + j * 11 + (i % 5) * (j + 2)) % 23) as f64 - 11.0) * 0.25;
+                b2[i * ps + j] = (((i * 13 + j * 5 + (i % 7) * (j + 1)) % 23) as f64 - 10.5) * 0.25;
+            }
+        }
+        let s1_row: Vec<f64> = b1.iter().map(|&v| v + 1.0e9).collect();
+        let s2_row: Vec<f64> = b2.iter().map(|&v| v + 1.0e9).collect();
+        let mut s1_col = vec![0.0_f64; ns * ps];
+        let mut s2_col = vec![0.0_f64; ns * ps];
+        for j in 0..ps {
+            for i in 0..ns {
+                s1_col[j * ns + i] = s1_row[i * ps + j];
+                s2_col[j * ns + i] = s2_row[i * ps + j];
+            }
+        }
+        let base_h2 = hotelling_t2_2samp(
+            mat_ref_row_major(&b1, ns, ps)?,
+            mat_ref_row_major(&b2, ns, ps)?,
+        )?;
+        let sh_h2_c = hotelling_t2_2samp(
+            mat_ref_row_major(&s1_row, ns, ps)?,
+            mat_ref_row_major(&s2_row, ns, ps)?,
+        )?;
+        let sh_h2_f = hotelling_t2_2samp(
+            mat_ref_col_major(&s1_col, ns, ps)?,
+            mat_ref_col_major(&s2_col, ns, ps)?,
+        )?;
+        assert!((sh_h2_c.t2_stat - base_h2.t2_stat).abs() <= 1e-11 * base_h2.t2_stat.max(1.0));
+        assert!((sh_h2_f.t2_stat - base_h2.t2_stat).abs() <= 1e-11 * base_h2.t2_stat.max(1.0));
+        assert!((sh_h2_c.p_value - base_h2.p_value).abs() <= 1e-12);
+        assert!((sh_h2_f.p_value - base_h2.p_value).abs() <= 1e-12);
+
+        // Extreme scales: 1e-140, 1e140, subnormal 1e-300, and mixed-scale columns.
+        for &sc in &[1e-300_f64, 1e-140, 1e140] {
+            let sc1: Vec<f64> = b1.iter().map(|&v| v * sc).collect();
+            let sc2: Vec<f64> = b2.iter().map(|&v| v * sc).collect();
+            let res = hotelling_t2_2samp(
+                mat_ref_row_major(&sc1, ns, ps)?,
+                mat_ref_row_major(&sc2, ns, ps)?,
+            )?;
+            let rel = (res.t2_stat - base_h2.t2_stat).abs() / base_h2.t2_stat.max(1.0);
+            assert!(rel <= 1e-11, "Hotelling scale={sc:e} rel={rel:e}");
+        }
+
+        let col_scales = [1e-140_f64, 1e-70, 1.0, 1e70, 1e140];
+        let mut m1_row = vec![0.0_f64; ns * ps];
+        let mut m2_row = vec![0.0_f64; ns * ps];
+        for i in 0..ns {
+            for j in 0..ps {
+                m1_row[i * ps + j] = b1[i * ps + j] * col_scales[j];
+                m2_row[i * ps + j] = b2[i * ps + j] * col_scales[j];
+            }
+        }
+        let mix_h2 = hotelling_t2_2samp(
+            mat_ref_row_major(&m1_row, ns, ps)?,
+            mat_ref_row_major(&m2_row, ns, ps)?,
+        )?;
+        assert!(
+            (mix_h2.t2_stat - base_h2.t2_stat).abs() / base_h2.t2_stat.max(1.0) <= 1e-11,
+            "mixed-scale Hotelling drift"
+        );
+
+        // One sample constant in column 0, other sample non-constant => valid SPD pooled cov!
+        let mut c1_const = b1.clone();
+        for i in 0..ns {
+            c1_const[i * ps] = 2.5;
+        }
+        let x1_one_const = mat_ref_row_major(&c1_const, ns, ps)?;
+        let x2_base = mat_ref_row_major(&b2, ns, ps)?;
+        let h2_one_const = hotelling_t2_2samp(x1_one_const, x2_base)?;
+        let (ref_oc_t2, _, ref_oc_p, _) = textbook_hotelling_2samp_oracle(x1_one_const, x2_base)?;
+        assert!((h2_one_const.t2_stat - ref_oc_t2).abs() <= 1e-11 * ref_oc_t2.max(1.0));
+        assert!((h2_one_const.p_value - ref_oc_p).abs() <= 1e-12);
+
+        // Negative tests: singular collinear covariance, both-constant column, and NaN/Inf.
+        let mut coll1 = b1.clone();
+        let mut coll2 = b2.clone();
+        for i in 0..ns {
+            coll1[i * ps + 1] = 2.0 * coll1[i * ps];
+            coll2[i * ps + 1] = 2.0 * coll2[i * ps];
+        }
+        assert!(matches!(
+            hotelling_t2_2samp(
+                mat_ref_row_major(&coll1, ns, ps)?,
+                mat_ref_row_major(&coll2, ns, ps)?
+            ),
+            Err(SoError::SingularMatrix(_))
+        ));
+
+        let mut both_const2 = b2.clone();
+        for i in 0..ns {
+            both_const2[i * ps] = 3.0;
+        }
+        assert!(matches!(
+            hotelling_t2_2samp(x1_one_const, mat_ref_row_major(&both_const2, ns, ps)?),
+            Err(SoError::SingularMatrix(_))
+        ));
+
+        let mut bad1 = b1.clone();
+        bad1[9] = f64::NAN;
+        assert!(matches!(
+            hotelling_t2_2samp(
+                mat_ref_row_major(&bad1, ns, ps)?,
+                mat_ref_row_major(&b2, ns, ps)?
+            ),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+        bad1[9] = f64::INFINITY;
+        assert!(matches!(
+            hotelling_t2_1samp(mat_ref_row_major(&bad1, ns, ps)?, &[0.0; 5]),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+
+        Ok(())
     }
 }

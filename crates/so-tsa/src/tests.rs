@@ -1827,3 +1827,705 @@ fn ucm_scale_shift_invariance_and_boundary_guards() {
         Err(SoError::InvalidInput(_))
     ));
 }
+
+#[test]
+fn acf_direct_vs_fft_crossover_and_adversarial_invariance() -> so_core::SoResult<()> {
+    use so_core::SoError;
+    use so_linalg::accurate_mean_and_residuals;
+    use so_special::{NeumaierSum, autocovariance_fft};
+
+    // Independent non-homologous direct textbook O(T * L) ACF oracle (zero shared helpers).
+    let direct_acf_at_lags =
+        |series: &[f64], lags: &[usize], adjusted: bool| -> so_core::SoResult<Vec<f64>> {
+            let n = series.len();
+            let nf = n as f64;
+            let parts = accurate_mean_and_residuals(series)?;
+            let res = &parts.residuals;
+            let mut g0 = NeumaierSum::new();
+            for &e in res {
+                g0.add(e * e);
+            }
+            let r0 = g0.sum();
+            let mut out = Vec::with_capacity(lags.len());
+            for &h in lags {
+                let mut gh = NeumaierSum::new();
+                for t in 0..(n - h) {
+                    gh.add(res[t] * res[t + h]);
+                }
+                let val = if adjusted {
+                    (gh.sum() / ((n - h) as f64)) / (r0 / nf)
+                } else {
+                    gh.sum() / r0
+                };
+                out.push(val);
+            }
+            Ok(out)
+        };
+
+    // 1. Direct path (T = 50_000, L = 40) and FFT path (T = 50_000, L = 500) & (T = 4_096, L = 2_000).
+    let y_50k = simulate_ar1(50_000, 0.72, 1.0, 20261);
+    for adjusted in [false, true] {
+        let got_40 = acf(&y_50k, 40, adjusted)?;
+        let all_40: Vec<usize> = (0..=40).collect();
+        let ref_40 = direct_acf_at_lags(&y_50k, &all_40, adjusted)?;
+        for (h, (&g, &r)) in got_40.values.iter().zip(ref_40.iter()).enumerate() {
+            assert!(
+                (g - r).abs() <= 1e-13,
+                "acf(50k, 40, adj={adjusted}) lag {h}: got={g:.16e}, ref={r:.16e}"
+            );
+        }
+    }
+
+    let got_500 = acf(&y_50k, 500, false)?;
+    let probe_500 = [0usize, 1, 2, 5, 40, 105, 250, 499, 500];
+    let ref_500 = direct_acf_at_lags(&y_50k, &probe_500, false)?;
+    for (&h, &r) in probe_500.iter().zip(ref_500.iter()) {
+        let g = got_500.values[h];
+        assert!(
+            (g - r).abs() <= 1e-13,
+            "acf(50k, 500) FFT path lag {h}: got={g:.16e}, ref={r:.16e}"
+        );
+    }
+
+    let y_4k = simulate_ar1(4_096, 0.65, 1.0, 20262);
+    let got_2k = acf(&y_4k, 2_000, false)?;
+    let probe_2k = [0usize, 1, 17, 100, 512, 1024, 1999, 2000];
+    let ref_2k = direct_acf_at_lags(&y_4k, &probe_2k, false)?;
+    for (&h, &r) in probe_2k.iter().zip(ref_2k.iter()) {
+        let g = got_2k.values[h];
+        assert!(
+            (g - r).abs() <= 1e-13,
+            "acf(4096, 2000) FFT path lag {h}: got={g:.16e}, ref={r:.16e}"
+        );
+    }
+
+    // 2. Direct parity of so_special::autocovariance_fft on odd/prime lengths + shift/scale guards.
+    for &n_len in &[17usize, 63, 128] {
+        let sig = simulate_ar1(n_len, 0.6, 1.0, 20270 + n_len as u64);
+        let acov = autocovariance_fft(&sig);
+        let parts = accurate_mean_and_residuals(&sig)?;
+        let res = &parts.residuals;
+        for (h, &got) in acov.iter().enumerate() {
+            let mut sum = NeumaierSum::new();
+            for t in 0..(n_len - h) {
+                sum.add(res[t] * res[t + h]);
+            }
+            let exact = sum.sum() / (n_len as f64);
+            assert!(
+                (got - exact).abs() <= 1e-13 * acov[0].max(1.0),
+                "autocovariance_fft(n={n_len}) lag {h}: got={got:.16e}, exact={exact:.16e}"
+            );
+        }
+    }
+
+    // Shift invariance on dyadic-exact series (zero input quantization under +1e7 and +1e12).
+    let y_dyad: Vec<f64> = simulate_ar1(512, 0.7, 1.0, 20263)
+        .into_iter()
+        .map(|v| (v * 1024.0).round() / 1024.0)
+        .collect();
+    let base_direct = acf(&y_dyad, 20, false)?;
+    let base_fft = acf(&y_dyad, 250, false)?;
+    let base_pacf = pacf(&y_dyad, 12)?;
+    let base_acov = autocovariance_fft(&y_dyad);
+
+    for &shift in &[1e7_f64, 1e12_f64] {
+        let y_shift: Vec<f64> = y_dyad.iter().map(|&v| v + shift).collect();
+        let got_d = acf(&y_shift, 20, false)?;
+        let got_f = acf(&y_shift, 250, false)?;
+        let got_p = pacf(&y_shift, 12)?;
+        let got_acov = autocovariance_fft(&y_shift);
+        for h in 0..=20 {
+            assert!(
+                (got_d.values[h] - base_direct.values[h]).abs() <= 1e-13,
+                "acf direct shift={shift:e} lag {h}"
+            );
+        }
+        for h in [0usize, 1, 15, 120, 250] {
+            assert!(
+                (got_f.values[h] - base_fft.values[h]).abs() <= 1e-13,
+                "acf FFT shift={shift:e} lag {h}"
+            );
+        }
+        for h in 0..=12 {
+            assert!(
+                (got_p[h] - base_pacf[h]).abs() <= 1e-13,
+                "pacf shift={shift:e} lag {h}"
+            );
+        }
+        for h in [0usize, 1, 17, 250] {
+            assert!(
+                (got_acov[h] - base_acov[h]).abs() <= 1e-12 * base_acov[0].max(1.0),
+                "autocovariance_fft shift={shift:e} lag {h}"
+            );
+        }
+    }
+
+    // Extreme scale invariance: 1e-310 (subnormal), 1e-300, 1e-140, 1e140, 1e300.
+    for &scale in &[1e-310_f64, 1e-300, 1e-140, 1e140, 1e300] {
+        let y_sc: Vec<f64> = y_dyad.iter().map(|&v| v * scale).collect();
+        let got_d = acf(&y_sc, 20, false)?;
+        let got_f = acf(&y_sc, 250, false)?;
+        let got_p = pacf(&y_sc, 12)?;
+        for h in 0..=20 {
+            assert!(
+                (got_d.values[h] - base_direct.values[h]).abs() <= 1e-13,
+                "acf direct scale={scale:e} lag {h}"
+            );
+        }
+        for h in [0usize, 1, 15, 120, 250] {
+            assert!(
+                (got_f.values[h] - base_fft.values[h]).abs() <= 1e-13,
+                "acf FFT scale={scale:e} lag {h}"
+            );
+        }
+        for h in 0..=12 {
+            assert!(
+                (got_p[h] - base_pacf[h]).abs() <= 1e-13,
+                "pacf scale={scale:e} lag {h}"
+            );
+        }
+    }
+
+    // autocovariance_fft overflow/underflow safety at 1e-140, 1e140, and 1e154 boundary.
+    for &scale in &[1e-140_f64, 1e140] {
+        let y_sc: Vec<f64> = y_dyad.iter().map(|&v| v * scale).collect();
+        let got_acov = autocovariance_fft(&y_sc);
+        let s2 = scale * scale;
+        for h in [0usize, 1, 20, 200] {
+            let expected = base_acov[h] * s2;
+            let tol = 1e-12 * (base_acov[0] * s2).max(1e-300);
+            assert!(
+                (got_acov[h] - expected).abs() <= tol,
+                "autocovariance_fft scale={scale:e} lag {h}"
+            );
+        }
+    }
+    let acov_edge = autocovariance_fft(&[1e154, -1e154]);
+    assert!(acov_edge[0].is_finite() && ((acov_edge[0] / 1e308) - 1.0).abs() <= 1e-13);
+
+    // Constant plateau & non-finite rejection.
+    for c_val in [5.0_f64, 1e-310, 1e300] {
+        let c_arr = [c_val; 32];
+        assert!(matches!(
+            acf(&c_arr, 4, false),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(pacf(&c_arr, 4), Err(SoError::InvalidInput(_))));
+    }
+    let mut bad = y_dyad.clone();
+    bad[10] = f64::NAN;
+    assert!(matches!(
+        acf(&bad, 4, false),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+    bad[10] = f64::INFINITY;
+    assert!(matches!(
+        acf(&bad, 4, false),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn kpss_test_textbook_oracle_and_adversarial_invariance() -> so_core::SoResult<()> {
+    use so_core::SoError;
+    use so_linalg::accurate_mean_and_residuals;
+    use so_reg::OlsModel;
+    use so_special::NeumaierSum;
+
+    // Independent non-homologous textbook KPSS oracle using explicit OlsModel for Trend.
+    let textbook_kpss = |series: &[f64], trend: KpssTrend, lags: usize| -> so_core::SoResult<f64> {
+        let n = series.len();
+        let nf = n as f64;
+        let resid = match trend {
+            KpssTrend::Level => accurate_mean_and_residuals(series)?.residuals,
+            KpssTrend::Trend => {
+                let design =
+                    Mat::from_fn(n, 2, |t, col| if col == 0 { 1.0 } else { (t + 1) as f64 });
+                OlsModel::fit(design.as_ref(), series, None)?.residuals
+            }
+        };
+        let mut s_acc = NeumaierSum::new();
+        let mut s_sq = NeumaierSum::new();
+        let mut e2 = NeumaierSum::new();
+        for &e in &resid {
+            s_acc.add(e);
+            let s = s_acc.sum();
+            s_sq.add(s * s);
+            e2.add(e * e);
+        }
+        let mut lrv = NeumaierSum::new();
+        lrv.add(e2.sum() / nf);
+        let denom = (lags + 1) as f64;
+        for l in 1..=lags.min(n - 1) {
+            let mut gl = NeumaierSum::new();
+            for t in 0..(n - l) {
+                gl.add(resid[t] * resid[t + l]);
+            }
+            let w = 1.0 - (l as f64) / denom;
+            lrv.add(2.0 * w * (gl.sum() / nf));
+        }
+        Ok(s_sq.sum() / (nf * nf * lrv.sum()))
+    };
+
+    // 1. Exact textbook parity on stationary, trend-stationary, and large-lag FFT paths.
+    let y_ar = simulate_ar1(512, 0.55, 1.0, 20301);
+    let y_trd: Vec<f64> = y_ar
+        .iter()
+        .enumerate()
+        .map(|(t, &v)| 2.5 + 0.04 * (t as f64) + v)
+        .collect();
+
+    for trend in [KpssTrend::Level, KpssTrend::Trend] {
+        for &lags in &[0usize, 1, 7, 20, 250] {
+            let got = kpss_test(&y_trd, trend, Some(lags))?;
+            let exact = textbook_kpss(&y_trd, trend, lags)?;
+            assert!(
+                (got.statistic - exact).abs() <= 1e-13 * exact.abs().max(1.0),
+                "kpss({trend:?}, lags={lags}): got={:.16e}, exact={exact:.16e}",
+                got.statistic
+            );
+        }
+        // Auto-lag mode matches textbook oracle at the selected bandwidth.
+        let got_auto = kpss_test(&y_trd, trend, None)?;
+        let exact_auto = textbook_kpss(&y_trd, trend, got_auto.used_lags)?;
+        assert!(
+            (got_auto.statistic - exact_auto).abs() <= 1e-13 * exact_auto.abs().max(1.0),
+            "kpss auto ({trend:?}, used={}): got={:.16e}, exact={exact_auto:.16e}",
+            got_auto.used_lags,
+            got_auto.statistic
+        );
+    }
+
+    // 2. Near-zero LRV cancellation fallback (first-differenced white noise).
+    let wn = simulate_ar1(256, 0.0, 1.0, 20302);
+    let diff_wn: Vec<f64> = wn.windows(2).map(|w| w[1] - w[0]).collect();
+    let got_diff = kpss_test(&diff_wn, KpssTrend::Level, Some(15))?;
+    let exact_diff = textbook_kpss(&diff_wn, KpssTrend::Level, 15)?;
+    assert!(
+        (got_diff.statistic - exact_diff).abs() <= 1e-12 * exact_diff.abs().max(1.0),
+        "kpss differenced white noise: got={:.16e}, exact={exact_diff:.16e}",
+        got_diff.statistic
+    );
+
+    // 3. +1e7 / +1e12 level shift and linear-trend shift invariance on dyadic-exact series.
+    let y_dyad: Vec<f64> = simulate_ar1(256, 0.45, 1.0, 20303)
+        .into_iter()
+        .map(|v| (v * 1024.0).round() / 1024.0)
+        .collect();
+    let base_lvl = kpss_test(&y_dyad, KpssTrend::Level, Some(8))?;
+    let base_trd = kpss_test(&y_dyad, KpssTrend::Trend, Some(8))?;
+    let base_lvl_auto = kpss_test(&y_dyad, KpssTrend::Level, None)?;
+    let base_trd_auto = kpss_test(&y_dyad, KpssTrend::Trend, None)?;
+
+    for &shift in &[1e7_f64, 1e12_f64] {
+        let y_shift: Vec<f64> = y_dyad.iter().map(|&v| v + shift).collect();
+        let got_l = kpss_test(&y_shift, KpssTrend::Level, Some(8))?;
+        let got_t = kpss_test(&y_shift, KpssTrend::Trend, Some(8))?;
+        assert!(
+            (got_l.statistic - base_lvl.statistic).abs() <= 1e-13,
+            "kpss Level shift={shift:e}"
+        );
+        assert!(
+            (got_t.statistic - base_trd.statistic).abs() <= 1e-13,
+            "kpss Trend shift={shift:e}"
+        );
+    }
+    // Trend shift invariance: adding exact `1e7 + 32.0 * t` leaves Trend KPSS invariant.
+    let y_trd_shift: Vec<f64> = y_dyad
+        .iter()
+        .enumerate()
+        .map(|(t, &v)| 1e7 + 32.0 * (t as f64) + v)
+        .collect();
+    let got_ts = kpss_test(&y_trd_shift, KpssTrend::Trend, Some(8))?;
+    assert!(
+        (got_ts.statistic - base_trd.statistic).abs() <= 1e-10,
+        "kpss Trend affine shift: got={:.16e}, base={:.16e}",
+        got_ts.statistic,
+        base_trd.statistic
+    );
+
+    // 4. Extreme scale invariance across 1e-310 (subnormal), 1e-300, 1e-140, 1e140, 1e300.
+    for &scale in &[1e-310_f64, 1e-300, 1e-140, 1e140, 1e300] {
+        let y_sc: Vec<f64> = y_dyad.iter().map(|&v| v * scale).collect();
+        let got_l = kpss_test(&y_sc, KpssTrend::Level, Some(8))?;
+        let got_t = kpss_test(&y_sc, KpssTrend::Trend, Some(8))?;
+        let got_la = kpss_test(&y_sc, KpssTrend::Level, None)?;
+        let got_ta = kpss_test(&y_sc, KpssTrend::Trend, None)?;
+        assert!(
+            (got_l.statistic - base_lvl.statistic).abs() <= 1e-13,
+            "kpss Level scale={scale:e}"
+        );
+        assert!(
+            (got_t.statistic - base_trd.statistic).abs() <= 1e-13,
+            "kpss Trend scale={scale:e}"
+        );
+        assert_eq!(got_la.used_lags, base_lvl_auto.used_lags);
+        assert_eq!(got_ta.used_lags, base_trd_auto.used_lags);
+        assert!((got_la.statistic - base_lvl_auto.statistic).abs() <= 1e-13);
+        assert!((got_ta.statistic - base_trd_auto.statistic).abs() <= 1e-13);
+    }
+
+    // 5. Degenerate constant & pure-linear rejection, plus NaN/Inf rejection.
+    let const_ser = [4.25_f64; 64];
+    assert!(matches!(
+        kpss_test(&const_ser, KpssTrend::Level, Some(4)),
+        Err(SoError::NumericalInstability(_))
+    ));
+    assert!(matches!(
+        kpss_test(&const_ser, KpssTrend::Trend, Some(4)),
+        Err(SoError::NumericalInstability(_))
+    ));
+    let pure_lin: Vec<f64> = (0..128).map(|t| 1e7 + 0.37 * (t as f64)).collect();
+    assert!(matches!(
+        kpss_test(&pure_lin, KpssTrend::Trend, Some(4)),
+        Err(SoError::NumericalInstability(_))
+    ));
+    let mut bad = y_dyad.clone();
+    bad[5] = f64::NAN;
+    assert!(matches!(
+        kpss_test(&bad, KpssTrend::Level, Some(4)),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+    bad[5] = f64::NEG_INFINITY;
+    assert!(matches!(
+        kpss_test(&bad, KpssTrend::Trend, Some(4)),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn model_confidence_set_exact_oracle_layout_scale_shift_and_ties() -> so_core::SoResult<()> {
+    use so_core::SoError;
+    use so_infer::{TimeBlockKind, draw_time_block_replicate_indices};
+    use so_linalg::{accurate_mean, mat_ref_row_major, mat_to_row_major};
+    use so_special::NeumaierSum;
+
+    struct NaiveMcsOut {
+        elimination_order: Vec<usize>,
+        p_values: Vec<f64>,
+        included: Vec<usize>,
+        excluded: Vec<usize>,
+    }
+
+    // Independent non-homologous textbook Hansen-Lunde-Nason (2011) MCS oracle (no GEMM, no Z-table).
+    let naive_mcs_oracle =
+        |losses: so_linalg::MatRef<'_, f64>, cfg: &McsConfig| -> so_core::SoResult<NaiveMcsOut> {
+            let t_len = losses.nrows();
+            let m = losses.ncols();
+            let tf = t_len as f64;
+            let nb_f = cfg.n_boot as f64;
+            let mut means = Vec::with_capacity(m);
+            for j in 0..m {
+                let col: Vec<f64> = (0..t_len).map(|t| losses[(t, j)]).collect();
+                means.push(accurate_mean(&col)?);
+            }
+            let sb_kind = TimeBlockKind::Stationary {
+                avg_block_len: cfg.avg_block_len,
+            };
+            let mut idxs = Vec::with_capacity(t_len);
+            let mut boot_means = Vec::with_capacity(cfg.n_boot);
+            for b in 0..cfg.n_boot {
+                draw_time_block_replicate_indices(sb_kind, t_len, cfg.seed, b, &mut idxs)?;
+                let mut row = Vec::with_capacity(m);
+                for j in 0..m {
+                    let mut s = NeumaierSum::new();
+                    for &ti in &idxs {
+                        s.add(losses[(ti, j)]);
+                    }
+                    row.push(s.sum() / tf);
+                }
+                boot_means.push(row);
+            }
+            let mut active: Vec<usize> = (0..m).collect();
+            let mut p_values = vec![1.0_f64; m];
+            let mut elim_order = Vec::with_capacity(m);
+            let mut prev_p = 0.0_f64;
+            while active.len() > 1 {
+                let k = active.len();
+                let (obs_stat, boot_stats, worst_pos) = match cfg.stat {
+                    McsStat::Max => {
+                        let avg_l: f64 = active.iter().map(|&i| means[i]).sum::<f64>() / (k as f64);
+                        let d_bar: Vec<f64> = active.iter().map(|&i| means[i] - avg_l).collect();
+                        let boot_d: Vec<Vec<f64>> = boot_means
+                            .iter()
+                            .map(|bm| {
+                                let b_avg: f64 =
+                                    active.iter().map(|&i| bm[i]).sum::<f64>() / (k as f64);
+                                active.iter().map(|&i| bm[i] - b_avg).collect()
+                            })
+                            .collect();
+                        let mut se = vec![0.0_f64; k];
+                        for pos in 0..k {
+                            let db = d_bar[pos];
+                            let var: f64 = boot_d
+                                .iter()
+                                .map(|bd| {
+                                    let d = bd[pos] - db;
+                                    d * d
+                                })
+                                .sum::<f64>()
+                                / nb_f;
+                            se[pos] = var.max(1e-18).sqrt();
+                        }
+                        let mut t_max = f64::NEG_INFINITY;
+                        let mut wp = 0usize;
+                        for pos in 0..k {
+                            let ti = d_bar[pos] / se[pos];
+                            if ti > t_max {
+                                t_max = ti;
+                                wp = pos;
+                            }
+                        }
+                        let b_stats: Vec<f64> = boot_d
+                            .iter()
+                            .map(|bd| {
+                                let mut mx = f64::NEG_INFINITY;
+                                for pos in 0..k {
+                                    mx = mx.max((bd[pos] - d_bar[pos]) / se[pos]);
+                                }
+                                mx
+                            })
+                            .collect();
+                        (t_max, b_stats, wp)
+                    }
+                    McsStat::Range => {
+                        let mut d_pair = vec![0.0_f64; k * k];
+                        let mut se_pair = vec![1.0_f64; k * k];
+                        for a in 0..k {
+                            for b in (a + 1)..k {
+                                let ia = active[a];
+                                let ib = active[b];
+                                let dab = means[ia] - means[ib];
+                                let var: f64 = boot_means
+                                    .iter()
+                                    .map(|bm| {
+                                        let d = (bm[ia] - bm[ib]) - dab;
+                                        d * d
+                                    })
+                                    .sum::<f64>()
+                                    / nb_f;
+                                let s = var.max(1e-18).sqrt();
+                                d_pair[a * k + b] = dab;
+                                d_pair[b * k + a] = -dab;
+                                se_pair[a * k + b] = s;
+                                se_pair[b * k + a] = s;
+                            }
+                        }
+                        let mut t_range = 0.0_f64;
+                        let mut wp = 0usize;
+                        let mut w_score = f64::NEG_INFINITY;
+                        for a in 0..k {
+                            let mut max_a = f64::NEG_INFINITY;
+                            for b in 0..k {
+                                if a == b {
+                                    continue;
+                                }
+                                let t_ab = d_pair[a * k + b] / se_pair[a * k + b];
+                                t_range = t_range.max(t_ab.abs());
+                                max_a = max_a.max(t_ab);
+                            }
+                            if max_a > w_score {
+                                w_score = max_a;
+                                wp = a;
+                            }
+                        }
+                        let b_stats: Vec<f64> = boot_means
+                            .iter()
+                            .map(|bm| {
+                                let mut mx = 0.0_f64;
+                                for a in 0..k {
+                                    for b in (a + 1)..k {
+                                        let ia = active[a];
+                                        let ib = active[b];
+                                        let c = (bm[ia] - bm[ib]) - d_pair[a * k + b];
+                                        mx = mx.max((c / se_pair[a * k + b]).abs());
+                                    }
+                                }
+                                mx
+                            })
+                            .collect();
+                        (t_range, b_stats, wp)
+                    }
+                };
+                let exceed = boot_stats.iter().filter(|&&tb| tb > obs_stat).count();
+                let p_mcs = ((exceed as f64) / nb_f).max(prev_p).min(1.0);
+                prev_p = p_mcs;
+                let elim = active.remove(worst_pos);
+                p_values[elim] = p_mcs;
+                elim_order.push(elim);
+            }
+            if let Some(&surv) = active.first() {
+                p_values[surv] = 1.0;
+                elim_order.push(surv);
+            }
+            let included: Vec<usize> = p_values
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &p)| (p >= cfg.alpha).then_some(i))
+                .collect();
+            let excluded: Vec<usize> = p_values
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &p)| (p < cfg.alpha).then_some(i))
+                .collect();
+            Ok(NaiveMcsOut {
+                elimination_order: elim_order,
+                p_values,
+                included,
+                excluded,
+            })
+        };
+
+    // 1. Exact equivalence vs naive oracle & C-order vs F-order bit-identity on both Range & Max.
+    let mut rng = SoRng::seed(20401);
+    let t_len = 160usize;
+    let m = 6usize;
+    let base_means = [0.95_f64, 0.97, 1.05, 1.25, 1.55, 2.00];
+    let losses_f = Mat::from_fn(t_len, m, |_t, j| {
+        let raw = base_means[j] + 0.35 * rng.standard_normal();
+        (raw * 1024.0).round() / 1024.0
+    });
+    let row_buf = mat_to_row_major(losses_f.as_ref());
+    let losses_c = mat_ref_row_major(&row_buf, t_len, m)?;
+
+    for stat in [McsStat::Range, McsStat::Max] {
+        let cfg = McsConfig {
+            alpha: 0.05,
+            avg_block_len: 6.0,
+            n_boot: 120,
+            stat,
+            seed: 99,
+        };
+        let res_f = model_confidence_set(losses_f.as_ref(), &cfg)?;
+        let res_c = model_confidence_set(losses_c, &cfg)?;
+        let oracle = naive_mcs_oracle(losses_f.as_ref(), &cfg)?;
+
+        // Exact oracle equivalence.
+        assert_eq!(
+            res_f.elimination_order, oracle.elimination_order,
+            "oracle order ({stat:?})"
+        );
+        assert_eq!(
+            res_f.included, oracle.included,
+            "oracle included ({stat:?})"
+        );
+        assert_eq!(
+            res_f.excluded, oracle.excluded,
+            "oracle excluded ({stat:?})"
+        );
+        for (i, (&got_p, &exp_p)) in res_f
+            .p_values
+            .iter()
+            .zip(oracle.p_values.iter())
+            .enumerate()
+        {
+            assert!(
+                (got_p - exp_p).abs() <= 1e-15,
+                "oracle p[{i}] ({stat:?}): got={got_p}, ref={exp_p}"
+            );
+        }
+
+        // Bit-identical C-order vs F-order parity.
+        assert_eq!(res_c.elimination_order, res_f.elimination_order);
+        assert_eq!(res_c.included, res_f.included);
+        assert_eq!(res_c.excluded, res_f.excluded);
+        assert_eq!(res_c.p_values, res_f.p_values);
+        assert_eq!(res_c.mean_losses, res_f.mean_losses);
+
+        // 2. +1e9 constant shift invariance (exact dyadic 2^30 shift => bit-identical).
+        let shift_exact = 2.0_f64.powi(30);
+        let shifted_exact = Mat::from_fn(t_len, m, |t, j| losses_f[(t, j)] + shift_exact);
+        let res_se = model_confidence_set(shifted_exact.as_ref(), &cfg)?;
+        assert_eq!(res_se.elimination_order, res_f.elimination_order);
+        assert_eq!(res_se.included, res_f.included);
+        assert_eq!(res_se.excluded, res_f.excluded);
+        assert_eq!(res_se.p_values, res_f.p_values);
+
+        let shifted_1e9 = Mat::from_fn(t_len, m, |t, j| losses_f[(t, j)] + 1e9);
+        let res_s9 = model_confidence_set(shifted_1e9.as_ref(), &cfg)?;
+        assert_eq!(res_s9.elimination_order, res_f.elimination_order);
+        assert_eq!(res_s9.included, res_f.included);
+        assert_eq!(res_s9.excluded, res_f.excluded);
+        assert_eq!(res_s9.p_values, res_f.p_values);
+
+        // 3. Extreme scale invariance: exact pow2 (2^-460, 2^460) & decimal (1e-140, 1e140).
+        for &scale in &[2.0_f64.powi(-460), 2.0_f64.powi(460), 1e-140, 1e140] {
+            let scaled = Mat::from_fn(t_len, m, |t, j| losses_f[(t, j)] * scale);
+            let res_sc = model_confidence_set(scaled.as_ref(), &cfg)?;
+            assert_eq!(
+                res_sc.elimination_order, res_f.elimination_order,
+                "scale={scale:e} order ({stat:?})"
+            );
+            assert_eq!(
+                res_sc.included, res_f.included,
+                "scale={scale:e} included ({stat:?})"
+            );
+            assert_eq!(
+                res_sc.excluded, res_f.excluded,
+                "scale={scale:e} excluded ({stat:?})"
+            );
+            assert_eq!(
+                res_sc.p_values, res_f.p_values,
+                "scale={scale:e} p_values ({stat:?})"
+            );
+        }
+    }
+
+    // 4. Identical-model tie cases (non-constant identical, constant identical, constant distinct, mixed tie).
+    let common_series = simulate_ar1(64, 0.5, 1.0, 20402);
+    let ident_nonconst = Mat::from_fn(64, 4, |t, _| common_series[t]);
+    let ident_const = Mat::from_fn(64, 3, |_, _| 5.0);
+    let distinct_const = Mat::from_fn(64, 3, |_, j| if j < 2 { 1.0 } else { 3.0 });
+    let mixed_tie = Mat::from_fn(64, 3, |t, j| {
+        if j < 2 {
+            common_series[t]
+        } else {
+            common_series[t] + 4.0
+        }
+    });
+
+    for stat in [McsStat::Range, McsStat::Max] {
+        let cfg = McsConfig {
+            alpha: 0.05,
+            avg_block_len: 4.0,
+            n_boot: 60,
+            stat,
+            seed: 7,
+        };
+        let r_inc = model_confidence_set(ident_nonconst.as_ref(), &cfg)?;
+        assert_eq!(r_inc.included, vec![0, 1, 2, 3]);
+        assert!(r_inc.excluded.is_empty());
+        assert_eq!(r_inc.p_values, vec![1.0; 4]);
+
+        let r_ic = model_confidence_set(ident_const.as_ref(), &cfg)?;
+        assert_eq!(r_ic.included, vec![0, 1, 2]);
+        assert!(r_ic.excluded.is_empty());
+        assert_eq!(r_ic.p_values, vec![1.0; 3]);
+
+        let r_dc = model_confidence_set(distinct_const.as_ref(), &cfg)?;
+        assert_eq!(r_dc.included, vec![0, 1]);
+        assert_eq!(r_dc.excluded, vec![2]);
+
+        let r_mt = model_confidence_set(mixed_tie.as_ref(), &cfg)?;
+        assert_eq!(r_mt.included, vec![0, 1]);
+        assert_eq!(r_mt.excluded, vec![2]);
+        assert_eq!(r_mt.p_values[0], 1.0);
+        assert_eq!(r_mt.p_values[1], 1.0);
+    }
+
+    // 5. Non-finite rejection.
+    let mut bad = losses_f.clone();
+    bad[(3, 2)] = f64::NAN;
+    assert!(matches!(
+        model_confidence_set(bad.as_ref(), &McsConfig::default()),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+    bad[(3, 2)] = f64::INFINITY;
+    assert!(matches!(
+        model_confidence_set(bad.as_ref(), &McsConfig::default()),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+    Ok(())
+}

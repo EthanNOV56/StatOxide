@@ -1423,8 +1423,15 @@ impl XLearner {
         validate_vec_len("XLearner::fit t", t.len(), n)?;
         validate_binary_slice("XLearner::fit t", t)?;
 
-        let idx0: Vec<usize> = (0..n).filter(|&i| t[i] < 0.5).collect();
-        let idx1: Vec<usize> = (0..n).filter(|&i| t[i] >= 0.5).collect();
+        let mut idx0 = Vec::with_capacity(n);
+        let mut idx1 = Vec::with_capacity(n);
+        for (i, &ti) in t.iter().enumerate() {
+            if ti < 0.5 {
+                idx0.push(i);
+            } else {
+                idx1.push(i);
+            }
+        }
         if idx0.len() < 2 || idx1.len() < 2 {
             return Err(SoError::InsufficientObservations {
                 context: "XLearner::fit treatment arms".to_owned(),
@@ -1433,48 +1440,95 @@ impl XLearner {
             });
         }
 
+        // Pre-split all 5 deterministic stream seeds upfront so `1T == 4T` determinism is exact.
         let rng = SoRng::seed(seed);
-        let x0 = subset_mat(x, &idx0);
-        let y0 = subset_slice(y, &idx0);
-        let x1 = subset_mat(x, &idx1);
-        let y1 = subset_slice(y, &idx1);
+        let s1 = rng.split_stream(1).seed_value();
+        let s2 = rng.split_stream(2).seed_value();
+        let s3 = rng.split_stream(3).seed_value();
+        let s4 = rng.split_stream(4).seed_value();
+        let s5 = rng.split_stream(5).seed_value();
 
-        // Stage 1: arm outcome models.
-        let m0 = model_0.fit(x0.as_ref(), &y0, None, rng.split_stream(1).seed_value())?;
-        let m1 = model_1.fit(x1.as_ref(), &y1, None, rng.split_stream(2).seed_value())?;
+        // Execute Stage 3 (propensity) concurrently with the Stage 1 -> Stage 2 outcome/CATE DAG.
+        let (cate_res, prop_res) = rayon::join(
+            || -> SoResult<(Box<dyn Predictor>, Box<dyn Predictor>)> {
+                let ((x0, y0), (x1, y1)) = rayon::join(
+                    || (subset_mat(x, &idx0), subset_slice(y, &idx0)),
+                    || (subset_mat(x, &idx1), subset_slice(y, &idx1)),
+                );
 
-        // Stage 2: imputed treatment effects D^1 = Y^1 - mu_0(X^1), D^0 = mu_1(X^0) - Y^0.
-        let mu0_on_1 = m0.predict(x1.as_ref())?;
-        let d1: Vec<f64> = y1
-            .iter()
-            .zip(mu0_on_1.iter())
-            .map(|(&yi, &m)| yi - m)
-            .collect();
-        let mu1_on_0 = m1.predict(x0.as_ref())?;
-        let d0: Vec<f64> = mu1_on_0
-            .iter()
-            .zip(y0.iter())
-            .map(|(&m, &yi)| m - yi)
-            .collect();
+                // Stage 1: arm outcome models in parallel.
+                let (m0_res, m1_res) = rayon::join(
+                    || model_0.fit(x0.as_ref(), &y0, None, s1),
+                    || model_1.fit(x1.as_ref(), &y1, None, s2),
+                );
+                let m0 = m0_res?;
+                let m1 = m1_res?;
 
-        let tau1 = cate_1.fit(x1.as_ref(), &d1, None, rng.split_stream(3).seed_value())?;
-        let tau0 = cate_0.fit(x0.as_ref(), &d0, None, rng.split_stream(4).seed_value())?;
+                // Stage 2: imputed treatment effects D^1 = Y^1 - mu_0(X^1), D^0 = mu_1(X^0) - Y^0.
+                let (tau1_res, tau0_res) = rayon::join(
+                    || -> SoResult<Box<dyn Predictor>> {
+                        let mu0_on_1 = m0.predict(x1.as_ref())?;
+                        let d1: Vec<f64> = y1
+                            .iter()
+                            .zip(mu0_on_1.iter())
+                            .map(|(&yi, &m)| yi - m)
+                            .collect();
+                        cate_1.fit(x1.as_ref(), &d1, None, s3)
+                    },
+                    || -> SoResult<Box<dyn Predictor>> {
+                        let mu1_on_0 = m1.predict(x0.as_ref())?;
+                        let d0: Vec<f64> = mu1_on_0
+                            .iter()
+                            .zip(y0.iter())
+                            .map(|(&m, &yi)| m - yi)
+                            .collect();
+                        cate_0.fit(x0.as_ref(), &d0, None, s4)
+                    },
+                );
+                let tau1 = tau1_res?;
+                let tau0 = tau0_res?;
+                Ok((tau0, tau1))
+            },
+            || propensity_model.fit(x, t, None, s5),
+        );
 
-        // Stage 3: propensity weighting function g(x).
-        let prop = propensity_model.fit(x, t, None, rng.split_stream(5).seed_value())?;
+        let (tau0, tau1) = cate_res?;
+        let prop = prop_res?;
 
-        let learner = Self {
+        let mut learner = Self {
             cate_0: tau0,
             cate_1: tau1,
             propensity: prop,
             n_features: p,
             ate: 0.0,
         };
-        let train_cates = learner.effect(x)?;
-        Ok(Self {
-            ate: mean_slice(&train_cates),
-            ..learner
-        })
+        let train_cates = learner.effect_validated(x)?;
+        learner.ate = so_linalg::accurate_mean(&train_cates)?;
+        Ok(learner)
+    }
+
+    fn effect_validated(&self, x_test: MatRef<'_, f64>) -> SoResult<Vec<f64>> {
+        let (mut t0, t1, g) = if x_test.nrows().saturating_mul(self.n_features) >= 4_096 {
+            let ((t0_res, t1_res), g_res) = rayon::join(
+                || {
+                    rayon::join(
+                        || self.cate_0.predict(x_test),
+                        || self.cate_1.predict(x_test),
+                    )
+                },
+                || self.propensity.predict_proba(x_test),
+            );
+            (t0_res?, t1_res?, g_res?)
+        } else {
+            let t0 = self.cate_0.predict(x_test)?;
+            let t1 = self.cate_1.predict(x_test)?;
+            let g = self.propensity.predict_proba(x_test)?;
+            (t0, t1, g)
+        };
+        for ((v0, &v1), &gi) in t0.iter_mut().zip(t1.iter()).zip(g.iter()) {
+            *v0 = gi * *v0 + (1.0 - gi) * v1;
+        }
+        Ok(t0)
     }
 
     /// Predict propensity-weighted CATE $\hat{g}(x)\hat{\tau}_0(x) + (1 - \hat{g}(x))\hat{\tau}_1(x)$.
@@ -1491,15 +1545,7 @@ impl XLearner {
             });
         }
         validate_finite_mat("XLearner::effect x_test", x_test)?;
-        let t0 = self.cate_0.predict(x_test)?;
-        let t1 = self.cate_1.predict(x_test)?;
-        let g = self.propensity.predict_proba(x_test)?;
-        Ok(t0
-            .into_iter()
-            .zip(t1)
-            .zip(g)
-            .map(|((v0, v1), gi)| gi * v0 + (1.0 - gi) * v1)
-            .collect())
+        self.effect_validated(x_test)
     }
 
     /// Average predicted CATE across training covariates.
@@ -2517,5 +2563,371 @@ impl PolicyTree {
     #[must_use]
     pub fn root(&self) -> &PolicyNode {
         &self.root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use so_learners::{
+        ForestConfig, PenalizedLogitLearner, RandomForestRegressorFactory, RidgeLearner,
+    };
+    use so_linalg::{mat_ref_row_major, mat_to_row_major};
+
+    fn assert_close(got: f64, exp: f64, tol: f64, label: &str) {
+        let diff = (got - exp).abs();
+        let scale = exp.abs().max(1.0);
+        assert!(
+            diff <= tol * scale,
+            "{label}: got={got:.16e}, exp={exp:.16e}, diff={diff:.3e} (tol={:.3e})",
+            tol * scale
+        );
+    }
+
+    #[test]
+    fn subset_mat_tiled_matches_naive_across_layouts_and_tile_boundaries() -> SoResult<()> {
+        let mut rng = SoRng::seed(202630);
+        let n = 195usize;
+        for &p in &[1usize, 15, 16, 17, 20, 33] {
+            let x_col = Mat::from_fn(n, p, |_, _| rng.standard_normal());
+            let x_row_buf = mat_to_row_major(x_col.as_ref());
+            let x_row = mat_ref_row_major(&x_row_buf, n, p)?;
+            let x_sub_col = x_col
+                .as_ref()
+                .subrows(5, n - 10)
+                .map_err(so_linalg::map_error)?;
+            let x_sub_row = x_row.subrows(5, n - 10).map_err(so_linalg::map_error)?;
+
+            let row_sets: [Vec<usize>; 4] = [
+                Vec::new(),
+                vec![0, 63, 64, 65, 127, 128, 129, 170],
+                (0..150).rev().step_by(2).collect(),
+                vec![7, 7, 13, 0, 184, 64, 64, 1],
+            ];
+            for rows in &row_sets {
+                for &view in &[x_sub_col, x_sub_row] {
+                    let got = subset_mat(view, rows);
+                    assert_eq!(got.nrows(), rows.len());
+                    assert_eq!(got.ncols(), p);
+                    for (i, &r) in rows.iter().enumerate() {
+                        for j in 0..p {
+                            assert_eq!(got[(i, j)], view[(r, j)]);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Independent textbook Künzel et al. (2019) X-Learner reference (naive row gather,
+    /// sequential stages, zero shared DAG or tiled helpers).
+    fn independent_x_learner_reference(
+        y: &[f64],
+        t: &[f64],
+        x: MatRef<'_, f64>,
+        x_test: MatRef<'_, f64>,
+        ridge: &RidgeLearner,
+        logit: &PenalizedLogitLearner,
+        seed: u64,
+    ) -> SoResult<(Vec<f64>, f64)> {
+        let n = x.nrows();
+        let p = x.ncols();
+        let idx0: Vec<usize> = (0..n).filter(|&i| t[i] < 0.5).collect();
+        let idx1: Vec<usize> = (0..n).filter(|&i| t[i] >= 0.5).collect();
+        let x0 = Mat::from_fn(idx0.len(), p, |i, j| x[(idx0[i], j)]);
+        let y0: Vec<f64> = idx0.iter().map(|&i| y[i]).collect();
+        let x1 = Mat::from_fn(idx1.len(), p, |i, j| x[(idx1[i], j)]);
+        let y1: Vec<f64> = idx1.iter().map(|&i| y[i]).collect();
+
+        let rng = SoRng::seed(seed);
+        let m0 = RegressorFactory::fit(
+            ridge,
+            x0.as_ref(),
+            &y0,
+            None,
+            rng.split_stream(1).seed_value(),
+        )?;
+        let m1 = RegressorFactory::fit(
+            ridge,
+            x1.as_ref(),
+            &y1,
+            None,
+            rng.split_stream(2).seed_value(),
+        )?;
+
+        let mu0_on_1 = m0.predict(x1.as_ref())?;
+        let d1: Vec<f64> = y1
+            .iter()
+            .zip(mu0_on_1.iter())
+            .map(|(&a, &b)| a - b)
+            .collect();
+        let mu1_on_0 = m1.predict(x0.as_ref())?;
+        let d0: Vec<f64> = mu1_on_0
+            .iter()
+            .zip(y0.iter())
+            .map(|(&a, &b)| a - b)
+            .collect();
+
+        let tau1 = RegressorFactory::fit(
+            ridge,
+            x1.as_ref(),
+            &d1,
+            None,
+            rng.split_stream(3).seed_value(),
+        )?;
+        let tau0 = RegressorFactory::fit(
+            ridge,
+            x0.as_ref(),
+            &d0,
+            None,
+            rng.split_stream(4).seed_value(),
+        )?;
+        let prop = ClassifierFactory::fit(logit, x, t, None, rng.split_stream(5).seed_value())?;
+
+        let t0_tr = tau0.predict(x)?;
+        let t1_tr = tau1.predict(x)?;
+        let g_tr = prop.predict_proba(x)?;
+        let tr_cates: Vec<f64> = (0..n)
+            .map(|i| g_tr[i] * t0_tr[i] + (1.0 - g_tr[i]) * t1_tr[i])
+            .collect();
+        let ate = so_linalg::accurate_mean(&tr_cates)?;
+
+        let t0_te = tau0.predict(x_test)?;
+        let t1_te = tau1.predict(x_test)?;
+        let g_te = prop.predict_proba(x_test)?;
+        let eff: Vec<f64> = (0..x_test.nrows())
+            .map(|i| g_te[i] * t0_te[i] + (1.0 - g_te[i]) * t1_te[i])
+            .collect();
+        Ok((eff, ate))
+    }
+
+    #[test]
+    fn x_learner_matches_independent_reference_layouts_and_1t_4t_determinism() -> SoResult<()> {
+        let mut rng = SoRng::seed(202631);
+        let n = 420usize;
+        let p = 12usize;
+        let x_col = Mat::from_fn(n, p, |_, _| rng.standard_normal());
+        let x_row_buf = mat_to_row_major(x_col.as_ref());
+        let x_row = mat_ref_row_major(&x_row_buf, n, p)?;
+        let x_te_col = Mat::from_fn(400, p, |_, _| rng.standard_normal());
+        let x_te_row_buf = mat_to_row_major(x_te_col.as_ref());
+        let x_te_row = mat_ref_row_major(&x_te_row_buf, 400, p)?;
+
+        let mut t = Vec::with_capacity(n);
+        let mut y = Vec::with_capacity(n);
+        for i in 0..n {
+            let e = crate::utils::sigmoid(0.5 * x_col[(i, 0)] - 0.4 * x_col[(i, 1)]);
+            let ti = if rng.next_f64() < e { 1.0 } else { 0.0 };
+            let mu0 = 1.0 + 0.7 * x_col[(i, 0)] - 0.5 * x_col[(i, 2)];
+            let tau = 2.0 + 1.2 * x_col[(i, 0)] - 0.8 * x_col[(i, 1)];
+            t.push(ti);
+            y.push(mu0 + ti * tau + 0.25 * rng.standard_normal());
+        }
+
+        let ridge = RidgeLearner {
+            lambda: Some(1.0),
+            fit_intercept: true,
+            ..RidgeLearner::default()
+        };
+        let logit = PenalizedLogitLearner {
+            lambda: Some(1.0 / (n as f64)),
+            alpha: 0.0,
+            fit_intercept: true,
+            tol: 1e-10,
+            ..PenalizedLogitLearner::default()
+        };
+
+        let (ref_eff, ref_ate) = independent_x_learner_reference(
+            &y,
+            &t,
+            x_col.as_ref(),
+            x_te_col.as_ref(),
+            &ridge,
+            &logit,
+            77,
+        )?;
+        let fit_col = XLearner::fit(
+            &y,
+            &t,
+            x_col.as_ref(),
+            &ridge,
+            &ridge,
+            &ridge,
+            &ridge,
+            &logit,
+            77,
+        )?;
+        let fit_row = XLearner::fit(&y, &t, x_row, &ridge, &ridge, &ridge, &ridge, &logit, 77)?;
+        let eff_col = fit_col.effect(x_te_col.as_ref())?;
+        let eff_row = fit_row.effect(x_te_row)?;
+
+        assert_close(fit_col.ate(), ref_ate, 1e-13, "x_learner ate vs ref");
+        assert_close(fit_col.ate(), fit_row.ate(), 1e-14, "x_learner C vs F ate");
+        for (i, ((&ec, &er), &rf)) in eff_col
+            .iter()
+            .zip(eff_row.iter())
+            .zip(ref_eff.iter())
+            .enumerate()
+        {
+            assert_close(ec, rf, 1e-13, &format!("eff[{i}] vs ref"));
+            assert_close(ec, er, 1e-14, &format!("eff[{i}] C vs F"));
+        }
+
+        // Strict `1T == 4T` determinism with stochastic RandomForest + PenalizedLogit learners.
+        let rf = RandomForestRegressorFactory::new(ForestConfig {
+            n_trees: 16,
+            max_depth: 5,
+            min_samples_leaf: 4,
+            seed: 101,
+            ..ForestConfig::default()
+        });
+        let run_in_pool = |threads: usize| -> SoResult<(Vec<f64>, f64)> {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .map_err(|e| SoError::InvalidInput(format!("thread pool error: {e}")))?;
+            pool.install(|| {
+                let fitted = XLearner::fit(&y, &t, x_row, &rf, &rf, &ridge, &ridge, &logit, 2026)?;
+                let eff = fitted.effect(x_te_row)?;
+                Ok((eff, fitted.ate()))
+            })
+        };
+        let (eff_1t, ate_1t) = run_in_pool(1)?;
+        let (eff_4t, ate_4t) = run_in_pool(4)?;
+        assert_close(ate_1t, ate_4t, 1e-14, "1T vs 4T ate");
+        for (i, (&a, &b)) in eff_1t.iter().zip(eff_4t.iter()).enumerate() {
+            assert_close(a, b, 1e-14, &format!("1T vs 4T eff[{i}]"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn x_learner_adversarial_unbalanced_shift_scales_and_nonbinary_rejection() -> SoResult<()> {
+        let mut rng = SoRng::seed(202632);
+        let n = 220usize;
+        let p = 5usize;
+        let x_base = Mat::from_fn(n, p, |_, _| rng.standard_normal());
+        // Unbalanced 95% control / 5% treated arms (11 treated out of 220).
+        let mut t = vec![0.0_f64; n];
+        for slot in t.iter_mut().step_by(20) {
+            *slot = 1.0;
+        }
+        let y_base: Vec<f64> = (0..n)
+            .map(|i| {
+                let mu0 = 0.5 + 1.0 * x_base[(i, 0)] - 0.5 * x_base[(i, 1)];
+                let tau = 3.0 + 0.8 * x_base[(i, 0)];
+                mu0 + t[i] * tau + 0.1 * rng.standard_normal()
+            })
+            .collect();
+
+        let ridge = RidgeLearner {
+            lambda: Some(0.5),
+            fit_intercept: true,
+            ..RidgeLearner::default()
+        };
+        let logit = PenalizedLogitLearner {
+            lambda: Some(0.05),
+            alpha: 0.0,
+            fit_intercept: true,
+            tol: 1e-9,
+            ..PenalizedLogitLearner::default()
+        };
+
+        let base_fit = XLearner::fit(
+            &y_base,
+            &t,
+            x_base.as_ref(),
+            &ridge,
+            &ridge,
+            &ridge,
+            &ridge,
+            &logit,
+            55,
+        )?;
+        let base_eff = base_fit.effect(x_base.as_ref())?;
+        assert!((base_fit.ate() - 3.0).abs() < 0.6, "ate={}", base_fit.ate());
+
+        // 1. +1e7 covariate and outcome shift invariance.
+        let shift = 1e7_f64;
+        let x_sh = Mat::from_fn(n, p, |i, j| x_base[(i, j)] + shift);
+        let y_sh: Vec<f64> = y_base.iter().map(|&v| v + shift).collect();
+        let sh_fit = XLearner::fit(
+            &y_sh,
+            &t,
+            x_sh.as_ref(),
+            &ridge,
+            &ridge,
+            &ridge,
+            &ridge,
+            &logit,
+            55,
+        )?;
+        let sh_eff = sh_fit.effect(x_sh.as_ref())?;
+        assert_close(sh_fit.ate(), base_fit.ate(), 1e-7, "+1e7 shift ate");
+        for (i, (&a, &b)) in sh_eff.iter().zip(base_eff.iter()).enumerate() {
+            assert_close(a, b, 1e-7, &format!("+1e7 shift eff[{i}]"));
+        }
+
+        // 2. Extreme outcome scales (1e-140 and 1e140) scale CATE and ATE linearly.
+        for &scale in &[1e-140_f64, 1e140] {
+            let y_sc: Vec<f64> = y_base.iter().map(|&v| v * scale).collect();
+            let sc_fit = XLearner::fit(
+                &y_sc,
+                &t,
+                x_base.as_ref(),
+                &ridge,
+                &ridge,
+                &ridge,
+                &ridge,
+                &logit,
+                55,
+            )?;
+            let sc_eff = sc_fit.effect(x_base.as_ref())?;
+            assert_close(
+                sc_fit.ate() / scale,
+                base_fit.ate(),
+                1e-9,
+                &format!("scale={scale:e} ate"),
+            );
+            for (i, (&got, &exp)) in sc_eff.iter().zip(base_eff.iter()).enumerate() {
+                assert_close(got / scale, exp, 1e-9, &format!("scale={scale:e} eff[{i}]"));
+            }
+        }
+
+        // 3. Non-binary `t` and non-finite inputs rejected cleanly.
+        let mut t_bad = t.clone();
+        t_bad[3] = 0.5;
+        assert!(matches!(
+            XLearner::fit(
+                &y_base,
+                &t_bad,
+                x_base.as_ref(),
+                &ridge,
+                &ridge,
+                &ridge,
+                &ridge,
+                &logit,
+                55,
+            ),
+            Err(SoError::InvalidInput(_))
+        ));
+        let mut x_nan = x_base.clone();
+        x_nan[(1, 2)] = f64::NAN;
+        assert!(matches!(
+            XLearner::fit(
+                &y_base,
+                &t,
+                x_nan.as_ref(),
+                &ridge,
+                &ridge,
+                &ridge,
+                &ridge,
+                &logit,
+                55,
+            ),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+        Ok(())
     }
 }

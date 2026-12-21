@@ -6549,3 +6549,740 @@ fn zip_damped_newton_kkt_scale_shift_ridge_and_adversarial_guards() {
         Err(SoError::NonFiniteInput { .. })
     ));
 }
+
+#[test]
+fn batch2_gam_wood_svd_analytic_grad_parity_and_adversarial() -> so_core::SoResult<()> {
+    let mut rng = SoRng::seed(202_601);
+    let n = 160usize;
+    let x1: Vec<f64> = (0..n)
+        .map(|i| (i as f64) * 2.0 * PI / ((n - 1) as f64))
+        .collect();
+    let mut x2: Vec<f64> = (0..n)
+        .map(|i| -1.0 + 2.0 * (i as f64) / ((n - 1) as f64))
+        .collect();
+    rng.shuffle(&mut x2);
+    let y: Vec<f64> = x1
+        .iter()
+        .zip(x2.iter())
+        .map(|(&a, &b)| 2.0 + a.sin() + 0.6 * (2.0 * b).cos() + 0.15 * rng.standard_normal())
+        .collect();
+    let cfg = GamConfig::default();
+
+    // 1. Central finite-difference verification of exact analytic Wood GCV gradient (< 1e-8).
+    let h_fd = 1e-6_f64;
+    for rho in [[0.5, -1.5], [-4.0, 6.0], [2.5, 1.0]] {
+        let (_, grad) =
+            nonparametric::wood_gcv_value_and_grad_for_test(&[&x1, &x2], &y, &cfg, &rho)?;
+        for s in 0..2 {
+            let mut rho_p = rho;
+            let mut rho_m = rho;
+            rho_p[s] += h_fd;
+            rho_m[s] -= h_fd;
+            let (vp, _) =
+                nonparametric::wood_gcv_value_and_grad_for_test(&[&x1, &x2], &y, &cfg, &rho_p)?;
+            let (vm, _) =
+                nonparametric::wood_gcv_value_and_grad_for_test(&[&x1, &x2], &y, &cfg, &rho_m)?;
+            let fd = (vp - vm) / (2.0 * h_fd);
+            let rel = (grad[s] - fd).abs() / fd.abs().max(1.0);
+            assert!(
+                rel < 1e-8,
+                "Wood GCV grad mismatch at rho={rho:?}, s={s}: analytic={}, fd={}, rel={rel:.3e}",
+                grad[s],
+                fd
+            );
+        }
+    }
+
+    // 2. Auto-GCV parity vs direct full-N solve_gam_pirls at selected lambdas (< 1e-12)
+    //    plus non-homologous optimality check against an explicit full-N grid.
+    let gam = GamModel::fit(&[&x1, &x2], &y, GlmFamily::Gaussian, &cfg)?;
+    assert!(gam.converged);
+    let (pirls_gcv, pirls_dev, pirls_edf, pirls_mu) = nonparametric::direct_pirls_gcv_for_test(
+        &[&x1, &x2],
+        &y,
+        GlmFamily::Gaussian,
+        &cfg,
+        &gam.lambdas,
+    )?;
+    assert!((gam.gcv - pirls_gcv).abs() / pirls_gcv.abs().max(1.0) < 1e-12);
+    assert!((gam.deviance - pirls_dev).abs() / pirls_dev.abs().max(1.0) < 1e-12);
+    assert!((gam.edf_total - pirls_edf).abs() < 1e-12);
+    for (&f_w, &f_p) in gam.fitted.iter().zip(pirls_mu.iter()) {
+        assert!((f_w - f_p).abs() < 1e-12);
+    }
+    for l1 in [1e-3, 1e-1, 1.0, 10.0, 1e3] {
+        for l2 in [1e-3, 1e-1, 1.0, 10.0, 1e3] {
+            let (grid_gcv, _, _, _) = nonparametric::direct_pirls_gcv_for_test(
+                &[&x1, &x2],
+                &y,
+                GlmFamily::Gaussian,
+                &cfg,
+                &[l1, l2],
+            )?;
+            assert!(
+                gam.gcv <= grid_gcv + 1e-10,
+                "Wood GCV {} exceeded grid GCV {} at [{l1}, {l2}]",
+                gam.gcv,
+                grid_gcv
+            );
+        }
+    }
+
+    // 3. +1e7 constant shift invariance on y.
+    let y_shift: Vec<f64> = y.iter().map(|&yi| yi + 1e7).collect();
+    let gam_shift = GamModel::fit(&[&x1, &x2], &y_shift, GlmFamily::Gaussian, &cfg)?;
+    assert!(gam_shift.converged);
+    assert!((gam_shift.intercept - (gam.intercept + 1e7)).abs() < 1e-6);
+    assert!((gam_shift.deviance - gam.deviance).abs() / gam.deviance.max(1.0) < 1e-9);
+    assert!((gam_shift.gcv - gam.gcv).abs() / gam.gcv.max(1.0) < 1e-9);
+    assert!((gam_shift.edf_total - gam.edf_total).abs() < 1e-5);
+
+    // 4. 1e-140 and 1e140 y-scale equivariance.
+    for scale in [1e-140_f64, 1e140_f64] {
+        let y_s: Vec<f64> = y.iter().map(|&yi| yi * scale).collect();
+        let gam_s = GamModel::fit(&[&x1, &x2], &y_s, GlmFamily::Gaussian, &cfg)?;
+        assert!(gam_s.converged);
+        assert!(gam_s.deviance.is_finite() && gam_s.gcv.is_finite());
+        assert!((gam_s.edf_total - gam.edf_total).abs() < 1e-5);
+        for (&fs, &f0) in gam_s.fitted.iter().zip(gam.fitted.iter()) {
+            let rel = (fs / scale - f0).abs() / f0.abs().max(1.0);
+            assert!(
+                rel < 1e-8,
+                "GAM scale {scale:.1e} fitted rel err = {rel:.3e}"
+            );
+        }
+    }
+
+    // 5. Rank-deficient duplicate knots and collinear smooths.
+    let n_dup = 80usize;
+    let x_dup: Vec<f64> = (0..n_dup).map(|i| (i % 5) as f64 * 0.25).collect();
+    let y_dup: Vec<f64> = x_dup
+        .iter()
+        .map(|&xi| 1.0 + 2.0 * xi * xi + 0.05 * rng.standard_normal())
+        .collect();
+    let gam_dup1 = GamModel::fit(&[&x_dup], &y_dup, GlmFamily::Gaussian, &cfg)?;
+    let gam_dup2 = GamModel::fit(&[&x_dup, &x_dup], &y_dup, GlmFamily::Gaussian, &cfg)?;
+    let gam_dup_zero = GamModel::fit(
+        &[&x_dup],
+        &y_dup,
+        GlmFamily::Gaussian,
+        &GamConfig {
+            lambdas: Some(vec![0.0]),
+            ..GamConfig::default()
+        },
+    )?;
+    for fit in [&gam_dup1, &gam_dup2, &gam_dup_zero] {
+        assert!(fit.converged);
+        assert!(fit.gcv.is_finite() && fit.deviance.is_finite() && fit.edf_total.is_finite());
+        assert!(fit.fitted.iter().all(|v| v.is_finite()));
+    }
+
+    // 6. Non-Gaussian Performance Iteration (Poisson & Binomial) exact parity with direct PIRLS.
+    let y_bin: Vec<f64> = x1
+        .iter()
+        .map(|&a| {
+            let p = expit(0.2 + 1.2 * a.sin());
+            if rng.next_f64() < p { 1.0 } else { 0.0 }
+        })
+        .collect();
+    let gam_bin = GamModel::fit(&[&x1], &y_bin, GlmFamily::Binomial, &cfg)?;
+    assert!(gam_bin.converged && gam_bin.gcv.is_finite());
+    let (bin_gcv, bin_dev, bin_edf, _) = nonparametric::direct_pirls_gcv_for_test(
+        &[&x1],
+        &y_bin,
+        GlmFamily::Binomial,
+        &cfg,
+        &gam_bin.lambdas,
+    )?;
+    assert!((gam_bin.gcv - bin_gcv).abs() / bin_gcv.abs().max(1.0) < 1e-10);
+    assert!((gam_bin.deviance - bin_dev).abs() / bin_dev.abs().max(1.0) < 1e-10);
+    assert!((gam_bin.edf_total - bin_edf).abs() < 1e-10);
+
+    // 7. NaN / Inf rejection.
+    let mut y_nan = y.clone();
+    y_nan[3] = f64::NAN;
+    assert!(matches!(
+        GamModel::fit(&[&x1, &x2], &y_nan, GlmFamily::Gaussian, &cfg),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+    let mut x_inf = x1.clone();
+    x_inf[7] = f64::INFINITY;
+    assert!(matches!(
+        GamModel::fit(&[&x_inf, &x2], &y, GlmFamily::Gaussian, &cfg),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn batch2_mm_fast_s_breakdown_scales_layout_and_adversarial() -> so_core::SoResult<()> {
+    let mut rng = SoRng::seed(202_602);
+    let n = 200usize;
+    let p = 5usize;
+    let beta_true = [1.5, 2.0, -1.5, 0.8, -1.2];
+    let x = Mat::from_fn(
+        n,
+        p,
+        |_, j| if j == 0 { 1.0 } else { rng.standard_normal() },
+    );
+    let mut y: Vec<f64> = (0..n)
+        .map(|i| {
+            let mu: f64 = (0..p).map(|j| x[(i, j)] * beta_true[j]).sum();
+            mu + 0.15 * rng.standard_normal()
+        })
+        .collect();
+    // Corrupt 40% (80 / 200) of observations with gross outliers (testing 50% breakdown point).
+    for yi in y.iter_mut().take(80) {
+        *yi += 80.0;
+    }
+
+    let ols = OlsModel::fit(x.as_ref(), &y, None)?;
+    let mm = MmEstimator::fit(x.as_ref(), &y, 2026, None)?;
+    assert!(mm.converged);
+    let ols_err = ols
+        .coefficients
+        .iter()
+        .zip(beta_true.iter())
+        .fold(0.0_f64, |acc, (&a, &b)| acc.max((a - b).abs()));
+    let mm_err = mm
+        .coefficients
+        .iter()
+        .zip(beta_true.iter())
+        .fold(0.0_f64, |acc, (&a, &b)| acc.max((a - b).abs()));
+    assert!(ols_err > 5.0, "expected OLS corruption, got err={ols_err}");
+    assert!(mm_err < 0.12, "MM 40% outlier error too large: {mm_err}");
+    // At 40% gross contamination with sigma = 0.15, the exact 50%-breakdown M-scale satisfies
+    // 0.40 + 0.60 * E[rho_tilde(0.15 Z / (1.54764 s))] = 0.50 => theoretical s* ≈ 0.373.
+    assert!(
+        mm.scale > 0.15 && mm.scale < 0.55,
+        "unexpected 40%-contaminated M-scale: mm.scale={:.6}",
+        mm.scale
+    );
+    assert!(mm.weights.iter().take(80).all(|&w| w == 0.0));
+
+    // Independent textbook MM first-order M-estimating equation check (Tukey biweight c1 = 4.685):
+    // (1 / n) * sum_i psi_{4.685}(r_i / s_hat) * x_{ij} == 0.
+    let tukey = RobustNorm::TukeyBiweight(4.685);
+    for j in 0..p {
+        let score: f64 = (0..n)
+            .map(|i| tukey.psi(mm.residuals[i] / mm.scale) * x[(i, j)])
+            .sum::<f64>()
+            / (n as f64);
+        assert!(
+            score.abs() < 1e-7,
+            "MM M-estimating score[{j}] = {score:.3e} >= 1e-7"
+        );
+    }
+
+    // Exact zero-residual (s == 0) subsample recovery under 30% gross outliers.
+    let n_ex = 60usize;
+    let p_ex = 3usize;
+    let beta_ex = [2.0, 3.0, -1.5];
+    let x_ex = Mat::from_fn(
+        n_ex,
+        p_ex,
+        |_, j| {
+            if j == 0 { 1.0 } else { rng.standard_normal() }
+        },
+    );
+    let mut y_ex: Vec<f64> = (0..n_ex)
+        .map(|i| beta_ex[0] + beta_ex[1] * x_ex[(i, 1)] + beta_ex[2] * x_ex[(i, 2)])
+        .collect();
+    for yi in y_ex.iter_mut().take(18) {
+        *yi += 50.0;
+    }
+    let mm_ex = MmEstimator::fit(x_ex.as_ref(), &y_ex, 77, None)?;
+    assert!(mm_ex.scale <= 1e-12);
+    for (&b, &bt) in mm_ex.coefficients.iter().zip(beta_ex.iter()) {
+        assert!((b - bt).abs() < 1e-11);
+    }
+
+    // Near-collinear design hitting QR fallback + exact collinear rejection.
+    let x_near_col = Mat::from_fn(n, 3, |i, j| match j {
+        0 => 1.0,
+        1 => x[(i, 1)],
+        _ => x[(i, 1)] + 1e-4 * x[(i, 2)],
+    });
+    let y_near_col: Vec<f64> = (0..n)
+        .map(|i| {
+            1.0 + 2.0 * x_near_col[(i, 1)] - 0.5 * x_near_col[(i, 2)] + 0.05 * rng.standard_normal()
+        })
+        .collect();
+    let mm_near = MmEstimator::fit(x_near_col.as_ref(), &y_near_col, 99, None)?;
+    assert!(mm_near.converged && mm_near.coefficients.iter().all(|v| v.is_finite()));
+    assert!((mm_near.coefficients[0] - 1.0).abs() < 0.1);
+
+    let x_exact_col = Mat::from_fn(n, 3, |i, j| match j {
+        0 => 1.0,
+        1 => x[(i, 1)],
+        _ => 2.0 * x[(i, 1)],
+    });
+    assert!(matches!(
+        MmEstimator::fit(x_exact_col.as_ref(), &y_near_col, 99, None),
+        Err(SoError::SingularMatrix(_))
+    ));
+
+    // Extreme 1e-140 and 1e140 scale equivariance (both y-only and (x, y)-scaled).
+    for scale in [1e-140_f64, 1e140_f64] {
+        let y_s: Vec<f64> = y.iter().map(|&yi| yi * scale).collect();
+        let mm_ys = MmEstimator::fit(x.as_ref(), &y_s, 2026, None)?;
+        assert!(mm_ys.converged);
+        assert!((mm_ys.scale / scale - mm.scale).abs() / mm.scale < 1e-10);
+        for (j, (&bs, &b0)) in mm_ys
+            .coefficients
+            .iter()
+            .zip(mm.coefficients.iter())
+            .enumerate()
+        {
+            let rel_b = (bs / scale - b0).abs() / b0.abs().max(1.0);
+            assert!(
+                rel_b < 1e-10,
+                "MM y-scale {scale:.1e} beta[{j}] rel={rel_b:.3e}"
+            );
+            assert!((mm_ys.z_values[j] - mm.z_values[j]).abs() < 1e-8);
+        }
+
+        let x_s = Mat::from_fn(n, p, |i, j| x[(i, j)] * scale);
+        let mm_xys = MmEstimator::fit(x_s.as_ref(), &y_s, 2026, None)?;
+        assert!(mm_xys.converged);
+        for (j, (&bs, &b0)) in mm_xys
+            .coefficients
+            .iter()
+            .zip(mm.coefficients.iter())
+            .enumerate()
+        {
+            let rel_b = (bs - b0).abs() / b0.abs().max(1.0);
+            assert!(
+                rel_b < 1e-10,
+                "MM xy-scale {scale:.1e} beta[{j}] rel={rel_b:.3e}"
+            );
+        }
+    }
+
+    // C-order == F-order parity and deterministic bit-exact repeatability.
+    let x_row_data = so_linalg::mat_to_row_major(x.as_ref());
+    let x_row = so_linalg::mat_ref_row_major(&x_row_data, n, p)?;
+    let mm_row = MmEstimator::fit(x_row, &y, 2026, None)?;
+    let mm_rep = MmEstimator::fit(x.as_ref(), &y, 2026, None)?;
+    assert_eq!(mm.scale.to_bits(), mm_rep.scale.to_bits());
+    for (j, (&bc, &br)) in mm
+        .coefficients
+        .iter()
+        .zip(mm_rep.coefficients.iter())
+        .enumerate()
+    {
+        assert_eq!(bc.to_bits(), br.to_bits());
+        assert!((bc - mm_row.coefficients[j]).abs() < 1e-12);
+        assert!((mm.std_errors[j] - mm_row.std_errors[j]).abs() < 1e-12);
+    }
+    assert!((mm.scale - mm_row.scale).abs() < 1e-12);
+
+    // NaN / Inf rejection.
+    let mut y_nan = y.clone();
+    y_nan[10] = f64::NAN;
+    assert!(matches!(
+        MmEstimator::fit(x.as_ref(), &y_nan, 42, None),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn batch2_penalized_logit_schur_newton_kkt_parity_and_adversarial() -> so_core::SoResult<()> {
+    let mut rng = SoRng::seed(202_607);
+    let n = 400usize;
+    let p = 8usize;
+    let x = Mat::from_fn(n, p, |_, _| rng.standard_normal());
+    let true_b = [1.2, -0.9, 0.7, -0.5, 0.0, 0.0, 0.3, -0.2];
+    let y: Vec<f64> = (0..n)
+        .map(|i| {
+            let mut eta = 0.25_f64;
+            for j in 0..p {
+                eta += x[(i, j)] * true_b[j];
+            }
+            if rng.next_f64() < expit(eta) {
+                1.0
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let x_row_data = so_linalg::mat_to_row_major(x.as_ref());
+    let x_row = so_linalg::mat_ref_row_major(&x_row_data, n, p)?;
+
+    // 1. Exact textbook KKT check + non-homologous parity vs alpha = 1e-15 CD limit (< 1e-9)
+    //    + C-order == F-order parity for both fit_intercept = true and false.
+    let lam = 0.05_f64;
+    for fit_intercept in [true, false] {
+        let cfg_l2 = PenalizedLogitConfig {
+            lambda: lam,
+            alpha: 0.0,
+            fit_intercept,
+            max_iter: 100,
+            tol: 1e-10,
+        };
+        let cfg_cd = PenalizedLogitConfig {
+            lambda: lam,
+            alpha: 1e-15,
+            fit_intercept,
+            max_iter: 100,
+            tol: 1e-10,
+        };
+        let fit_col = PenalizedLogitModel::fit(x.as_ref(), &y, &cfg_l2)?;
+        let fit_row = PenalizedLogitModel::fit(x_row, &y, &cfg_l2)?;
+        let fit_cd = PenalizedLogitModel::fit(x.as_ref(), &y, &cfg_cd)?;
+        assert!(fit_col.converged && fit_row.converged && fit_cd.converged);
+
+        // Textbook first-order KKT optimality: ||grad F||_inf <= 1e-10.
+        let nf = n as f64;
+        let mut g0 = 0.0_f64;
+        let mut gb = vec![0.0_f64; p];
+        for (i, &yi) in y.iter().enumerate() {
+            let mut eta = fit_col.intercept;
+            for j in 0..p {
+                eta += x[(i, j)] * fit_col.coefficients[j];
+            }
+            let diff = expit(eta) - yi;
+            g0 += diff;
+            for j in 0..p {
+                gb[j] += x[(i, j)] * diff;
+            }
+        }
+        if fit_intercept {
+            assert!(
+                (g0 / nf).abs() < 1e-10,
+                "L2 logit intercept KKT = {:.3e}",
+                g0 / nf
+            );
+        } else {
+            assert_eq!(fit_col.intercept, 0.0);
+        }
+        for (j, (&gbj, &bj)) in gb.iter().zip(fit_col.coefficients.iter()).enumerate() {
+            let gj = gbj / nf + lam * bj;
+            assert!(gj.abs() < 1e-10, "L2 logit KKT[{j}] = {gj:.3e}");
+        }
+
+        // Parity vs alpha = 1e-15 CD limit (< 1e-9) and C-order vs F-order (< 1e-12).
+        assert!((fit_col.intercept - fit_cd.intercept).abs() < 1e-9);
+        assert!((fit_col.objective - fit_cd.objective).abs() < 1e-11);
+        assert!((fit_col.intercept - fit_row.intercept).abs() < 1e-12);
+        assert!((fit_col.objective - fit_row.objective).abs() < 1e-12);
+        for ((&bc, &bcd), &br) in fit_col
+            .coefficients
+            .iter()
+            .zip(fit_cd.coefficients.iter())
+            .zip(fit_row.coefficients.iter())
+        {
+            assert!((bc - bcd).abs() < 1e-9);
+            assert!((bc - br).abs() < 1e-12);
+        }
+    }
+
+    // Also verify C-order == F-order parity on L1 / ElasticNet (alpha > 0).
+    for alpha in [0.5_f64, 1.0_f64] {
+        let cfg_en = PenalizedLogitConfig {
+            lambda: 0.04,
+            alpha,
+            fit_intercept: true,
+            max_iter: 100,
+            tol: 1e-9,
+        };
+        let fc = PenalizedLogitModel::fit(x.as_ref(), &y, &cfg_en)?;
+        let fr = PenalizedLogitModel::fit(x_row, &y, &cfg_en)?;
+        assert!(fc.converged && fr.converged);
+        assert!((fc.intercept - fr.intercept).abs() < 1e-11);
+        for (&bc, &br) in fc.coefficients.iter().zip(fr.coefficients.iter()) {
+            assert!((bc - br).abs() < 1e-11);
+        }
+    }
+
+    // 2. +1e7 feature shift invariance (both alpha = 0.0 and alpha = 0.5).
+    let x_shift = Mat::from_fn(n, p, |i, j| x[(i, j)] + 1e7);
+    for alpha in [0.0_f64, 0.5_f64] {
+        let cfg = PenalizedLogitConfig {
+            lambda: 0.05,
+            alpha,
+            fit_intercept: true,
+            max_iter: 100,
+            tol: 1e-9,
+        };
+        let f_base = PenalizedLogitModel::fit(x.as_ref(), &y, &cfg)?;
+        let f_sh = PenalizedLogitModel::fit(x_shift.as_ref(), &y, &cfg)?;
+        assert!(f_base.converged && f_sh.converged);
+        assert!((f_base.log_likelihood - f_sh.log_likelihood).abs() < 1e-7);
+        for (&bb, &bs) in f_base.coefficients.iter().zip(f_sh.coefficients.iter()) {
+            assert!((bb - bs).abs() < 1e-7);
+        }
+        let p_base = f_base.predict_proba(x.as_ref())?;
+        let p_sh = f_sh.predict_proba(x_shift.as_ref())?;
+        for (&pb, &ps) in p_base.iter().zip(p_sh.iter()) {
+            assert!((pb - ps).abs() < 1e-7);
+        }
+    }
+
+    // 3. Extreme 1e-140 and 1e140 feature scales (lambda = 0.0 equivariance and lambda = 0.05).
+    let cfg_unreg = PenalizedLogitConfig {
+        lambda: 0.0,
+        alpha: 0.0,
+        fit_intercept: true,
+        max_iter: 100,
+        tol: 1e-9,
+    };
+    let f_unreg = PenalizedLogitModel::fit(x.as_ref(), &y, &cfg_unreg)?;
+    assert!(f_unreg.converged);
+    for scale in [1e-140_f64, 1e140_f64] {
+        let x_s = Mat::from_fn(n, p, |i, j| x[(i, j)] * scale);
+        let f_s0 = PenalizedLogitModel::fit(x_s.as_ref(), &y, &cfg_unreg)?;
+        assert!(f_s0.converged);
+        assert!((f_s0.log_likelihood - f_unreg.log_likelihood).abs() < 1e-7);
+        assert!((f_s0.intercept - f_unreg.intercept).abs() < 1e-7);
+        for (j, (&bs, &b0)) in f_s0
+            .coefficients
+            .iter()
+            .zip(f_unreg.coefficients.iter())
+            .enumerate()
+        {
+            assert!(
+                (bs * scale - b0).abs() < 1e-6,
+                "Logit scale {scale:.1e} coef[{j}] mismatch"
+            );
+        }
+        let cfg_pen = PenalizedLogitConfig {
+            lambda: 0.05,
+            alpha: 0.0,
+            fit_intercept: true,
+            max_iter: 100,
+            tol: 1e-9,
+        };
+        let f_sp = PenalizedLogitModel::fit(x_s.as_ref(), &y, &cfg_pen)?;
+        assert!(
+            f_sp.converged
+                && f_sp.intercept.is_finite()
+                && f_sp.objective.is_finite()
+                && f_sp.coefficients.iter().all(|v| v.is_finite())
+        );
+    }
+
+    // 4. Collinear columns with lambda > 0 and lambda = 0.
+    let x_col = Mat::from_fn(n, 3, |i, j| match j {
+        0 => x[(i, 0)],
+        1 => x[(i, 1)],
+        _ => 2.0 * x[(i, 1)],
+    });
+    let f_col_pen = PenalizedLogitModel::fit(
+        x_col.as_ref(),
+        &y,
+        &PenalizedLogitConfig {
+            lambda: 0.05,
+            alpha: 0.0,
+            fit_intercept: true,
+            max_iter: 100,
+            tol: 1e-10,
+        },
+    )?;
+    assert!(f_col_pen.converged);
+    // Exact ridge symmetry for x_2 = 2 * x_1 => beta_2 == 2 * beta_1.
+    assert!((f_col_pen.coefficients[2] - 2.0 * f_col_pen.coefficients[1]).abs() < 1e-10);
+
+    let f_col_zero = PenalizedLogitModel::fit(x_col.as_ref(), &y, &cfg_unreg)?;
+    assert!(
+        f_col_zero.converged
+            && f_col_zero.intercept.is_finite()
+            && f_col_zero.coefficients.iter().all(|v| v.is_finite())
+    );
+    let nf = n as f64;
+    for j in 0..3 {
+        let g_j: f64 = (0..n)
+            .map(|i| {
+                let eta = f_col_zero.intercept
+                    + x_col[(i, 0)] * f_col_zero.coefficients[0]
+                    + x_col[(i, 1)] * f_col_zero.coefficients[1]
+                    + x_col[(i, 2)] * f_col_zero.coefficients[2];
+                x_col[(i, j)] * (expit(eta) - y[i])
+            })
+            .sum::<f64>()
+            / nf;
+        assert!(
+            g_j.abs() < 1e-7,
+            "Collinear lambda=0 logit score[{j}] = {g_j:.3e}"
+        );
+    }
+
+    // 5. Complete separation with lambda > 0 and lambda = 0.
+    let n_sep = 40usize;
+    let x_sep = Mat::from_fn(n_sep, 1, |i, _| (i as f64) - 19.5);
+    let y_sep: Vec<f64> = (0..n_sep).map(|i| if i < 20 { 0.0 } else { 1.0 }).collect();
+    let f_sep_pen = PenalizedLogitModel::fit(
+        x_sep.as_ref(),
+        &y_sep,
+        &PenalizedLogitConfig {
+            lambda: 0.05,
+            alpha: 0.0,
+            fit_intercept: true,
+            max_iter: 100,
+            tol: 1e-9,
+        },
+    )?;
+    assert!(f_sep_pen.converged && f_sep_pen.coefficients[0] > 0.5);
+    let f_sep_zero = PenalizedLogitModel::fit(x_sep.as_ref(), &y_sep, &cfg_unreg)?;
+    assert!(
+        f_sep_zero.intercept.is_finite()
+            && f_sep_zero.coefficients[0].is_finite()
+            && f_sep_zero.coefficients[0] > 0.5
+            && f_sep_zero.objective.is_finite()
+    );
+    let probs_sep = f_sep_zero.predict_proba(x_sep.as_ref())?;
+    assert!(probs_sep[0] < 1e-3 && probs_sep[n_sep - 1] > 1.0 - 1e-3);
+
+    // 6. NaN / Inf / out-of-range y rejection.
+    let mut x_nan = x.clone();
+    x_nan[(2, 1)] = f64::NAN;
+    assert!(matches!(
+        PenalizedLogitModel::fit(x_nan.as_ref(), &y, &cfg_unreg),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+    let mut y_bad = y.clone();
+    y_bad[0] = 1.5;
+    assert!(matches!(
+        PenalizedLogitModel::fit(x.as_ref(), &y_bad, &cfg_unreg),
+        Err(SoError::InvalidInput(_))
+    ));
+
+    // 7. Phase C Finding #2 regression: X = 1e15 * Z (zero-copy band [1e-100, 1e100]),
+    // tol = 1e-10 must converge fully (iterations > 1) rather than exiting at Iteration 1.
+    let z4 = Mat::from_fn(n, 4, |_, _| rng.standard_normal());
+    let b4 = [1.2_f64, -0.9, 0.7, -0.5];
+    let y4: Vec<f64> = (0..n)
+        .map(|i| {
+            let eta =
+                b4[0] * z4[(i, 0)] + b4[1] * z4[(i, 1)] + b4[2] * z4[(i, 2)] + b4[3] * z4[(i, 3)];
+            if rng.next_f64() < expit(eta) {
+                1.0
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let x_1e15 = Mat::from_fn(n, 4, |i, j| 1e15 * z4[(i, j)]);
+    for fit_int in [false, true] {
+        let cfg15 = PenalizedLogitConfig {
+            lambda: 0.0,
+            alpha: 0.0,
+            fit_intercept: fit_int,
+            max_iter: 100,
+            tol: 1e-10,
+        };
+        let f_ref = PenalizedLogitModel::fit(z4.as_ref(), &y4, &cfg15)?;
+        let f_big = PenalizedLogitModel::fit(x_1e15.as_ref(), &y4, &cfg15)?;
+        assert!(f_big.converged && f_big.iterations > 1);
+        assert!((f_big.intercept - f_ref.intercept).abs() < 1e-8);
+        for j in 0..4 {
+            assert!(
+                (f_big.coefficients[j] * 1e15 - f_ref.coefficients[j]).abs() < 1e-8,
+                "1e15 fit_int={fit_int} coef[{j}] mismatch: got={}, ref={}",
+                f_big.coefficients[j] * 1e15,
+                f_ref.coefficients[j]
+            );
+        }
+    }
+
+    // 8. 1T == 4T bitwise determinism and C-order == F-order parity on parallel chunked L2 path (n >= 2048).
+    let n_par = 2_500usize;
+    let p_par = 12usize;
+    let x_par_f = Mat::from_fn(n_par, p_par, |_, _| rng.standard_normal());
+    let x_par_c_data = so_linalg::mat_to_row_major(x_par_f.as_ref());
+    let x_par_c = so_linalg::mat_ref_row_major(&x_par_c_data, n_par, p_par)?;
+    let y_par: Vec<f64> = (0..n_par)
+        .map(|i| {
+            let eta = -0.2 + 0.7 * x_par_f[(i, 0)] - 0.5 * x_par_f[(i, 1)] + 0.4 * x_par_f[(i, 2)];
+            if rng.next_f64() < expit(eta) {
+                1.0
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let cfg_par = PenalizedLogitConfig {
+        lambda: 1e-3,
+        alpha: 0.0,
+        fit_intercept: true,
+        max_iter: 100,
+        tol: 1e-10,
+    };
+    let run_in_pool =
+        |threads: usize, mat: so_linalg::MatRef<'_, f64>| -> so_core::SoResult<PenalizedLogitFit> {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .map_err(|e| SoError::InvalidInput(e.to_string()))?;
+            pool.install(|| PenalizedLogitModel::fit(mat, &y_par, &cfg_par))
+        };
+    let f_c_1t = run_in_pool(1, x_par_c)?;
+    let f_c_4t = run_in_pool(4, x_par_c)?;
+    let f_f_4t = run_in_pool(4, x_par_f.as_ref())?;
+    assert_eq!(f_c_1t.intercept.to_bits(), f_c_4t.intercept.to_bits());
+    for (j, (&a, &b)) in f_c_1t
+        .coefficients
+        .iter()
+        .zip(f_c_4t.coefficients.iter())
+        .enumerate()
+    {
+        assert_eq!(a.to_bits(), b.to_bits(), "1T vs 4T coef[{j}] bit drift");
+        assert!((a - f_f_4t.coefficients[j]).abs() < 1e-11);
+    }
+    assert!((f_c_4t.intercept - f_f_4t.intercept).abs() < 1e-11);
+    Ok(())
+}
+
+#[test]
+fn batch2_mm_phase_c_small_scale_vcov_and_overflow_guards() -> so_core::SoResult<()> {
+    let mut rng = SoRng::seed(202_698);
+    let n = 150usize;
+    let p = 4usize;
+    let x = Mat::from_fn(
+        n,
+        p,
+        |_, j| if j == 0 { 1.0 } else { rng.standard_normal() },
+    );
+    let beta_true = [1.5, 2.0, -1.2, 0.8];
+    let y: Vec<f64> = (0..n)
+        .map(|i| {
+            let mu: f64 = (0..p).map(|j| x[(i, j)] * beta_true[j]).sum();
+            mu + 0.15 * rng.standard_normal()
+        })
+        .collect();
+
+    let base = MmEstimator::fit(x.as_ref(), &y, 123, None)?;
+    assert!(base.std_errors.iter().all(|&se| se > 0.0 && se.is_finite()));
+
+    // Phase C Finding #3A: Intermediate small scale y = 1e-20 * y_base (inside [1e-100, 1e100],
+    // so s_y == 1.0) must preserve exact non-zero std_errors and scale-invariant z_values.
+    let sc_small = 1e-20_f64;
+    let y_small: Vec<f64> = y.iter().map(|&v| v * sc_small).collect();
+    let fit_small = MmEstimator::fit(x.as_ref(), &y_small, 123, None)?;
+    assert!(fit_small.converged);
+    for j in 0..p {
+        assert!(
+            fit_small.std_errors[j] > 0.0,
+            "y=1e-20 std_errors[{j}] zeroed out!"
+        );
+        let rel_se =
+            (fit_small.std_errors[j] / sc_small - base.std_errors[j]).abs() / base.std_errors[j];
+        assert!(rel_se < 1e-8, "y=1e-20 std_errors[{j}] rel={rel_se:.3e}");
+        assert!(
+            (fit_small.z_values[j] - base.z_values[j]).abs() < 1e-6,
+            "y=1e-20 z_values[{j}] mismatch: got={}, base={}",
+            fit_small.z_values[j],
+            base.z_values[j]
+        );
+    }
+
+    // Phase C Finding #3B: y = 1e160 * y_base with x ~ 1 makes vcov ~ 1e320 overflow f64::MAX
+    // and must return Err(SoError::NumericalInstability) rather than Ok with ±Inf in vcov.
+    let y_huge: Vec<f64> = y.iter().map(|&v| v * 1e160).collect();
+    assert!(matches!(
+        MmEstimator::fit(x.as_ref(), &y_huge, 123, None),
+        Err(SoError::NumericalInstability(_))
+    ));
+    Ok(())
+}

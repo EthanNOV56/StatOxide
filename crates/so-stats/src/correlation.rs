@@ -9,6 +9,7 @@
 
 use std::f64::consts::SQRT_2;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{
     Alternative, ConfInt, HypothesisTest, SoError, SoResult, validate_finite_slice,
@@ -16,15 +17,16 @@ use so_core::{
 };
 use so_dist::{ContinuousDist, Normal, StudentT};
 use so_linalg::{
-    Mat, MatRef, axpy, col_ref_from_slice, compensated_dot, dd_add_with_err, gram_xtx, l2_norm,
-    mat_scal_in_place, mat_vec_mul_into, pow2_exponent, scale_by_pow2_exp, sterbenz_anchor,
+    Mat, MatRef, Par, axpy, col_ref_from_slice, compensated_dot, dd_add_with_err, dot, gram_xtx,
+    gram_xtx_with_par, l2_norm, mat_axpy_in_place, mat_max_abs, mat_ref_col_major,
+    mat_ref_row_major, mat_vec_mul_into, pow2_exponent, scale_by_pow2_exp, sterbenz_anchor,
     two_prod, two_sum, validate_finite_mat,
 };
 use so_special::{NeumaierSum, norm_ppf};
 
 use crate::descriptive::{
-    TieMethod, equilibrated_center, mean_unchecked, quantile_sorted_unchecked, rank_data,
-    symmetric_p_value, validate_same_len_finite,
+    TieMethod, equilibrated_center, quantile_sorted_unchecked, rank_data, symmetric_p_value,
+    validate_same_len_finite,
 };
 
 /// Variant of Kendall's rank correlation coefficient.
@@ -1398,14 +1400,478 @@ pub fn partial_correlation(
     })
 }
 
+/// Exact power-of-two factor $2^{-512}$ for pre-scaling near-`f64::MAX` columns.
+const COV_POW2_NEG_512: f64 = f64::from_bits(((1023 - 512) as u64) << 52);
+
+/// Deterministic balanced partition of `0..n` into `n_chunks` contiguous ranges.
+#[inline]
+fn cov_chunk_bounds(n: usize, n_chunks: usize, idx: usize) -> (usize, usize) {
+    let base = n / n_chunks;
+    let rem = n % n_chunks;
+    let start = idx * base + idx.min(rem);
+    let len = base + usize::from(idx < rem);
+    (start, start + len)
+}
+
+/// Single-pass layout-aware scan computing column-wise `(min, max, sum)` while validating
+/// finiteness via the IEEE-754 absorbing non-finite sum invariant (falling back to
+/// `validate_finite_mat` for exact error indexing on any non-finite entry).
+fn scan_cov_min_max_sum(
+    context: &str,
+    data: MatRef<'_, f64>,
+) -> SoResult<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+    let n = data.nrows();
+    let p = data.ncols();
+    let n_chunks = if n >= 1024 && n.saturating_mul(p) >= 32_768 {
+        (n / 1024).clamp(1, 8)
+    } else {
+        1
+    };
+
+    let scan_chunk = |r0: usize, r1: usize| -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        let mut c_min = vec![f64::INFINITY; p];
+        let mut c_max = vec![f64::NEG_INFINITY; p];
+        let mut c_sum = vec![0.0_f64; p];
+        if let Some((src, row_stride)) = data.try_strided_row_major() {
+            let first_row = &src[r0 * row_stride..r0 * row_stride + p];
+            c_min.copy_from_slice(first_row);
+            c_max.copy_from_slice(first_row);
+            let mut blk_sum = vec![0.0_f64; p];
+            let mut i = r0;
+            while i < r1 {
+                let b_end = (i + 64).min(r1);
+                blk_sum.fill(0.0);
+                for row_idx in i..b_end {
+                    let row = &src[row_idx * row_stride..row_idx * row_stride + p];
+                    for (((mn, mx), bs), &v) in c_min
+                        .iter_mut()
+                        .zip(c_max.iter_mut())
+                        .zip(blk_sum.iter_mut())
+                        .zip(row.iter())
+                    {
+                        if v < *mn {
+                            *mn = v;
+                        }
+                        if v > *mx {
+                            *mx = v;
+                        }
+                        *bs += v;
+                    }
+                }
+                for (cs, &bs) in c_sum.iter_mut().zip(blk_sum.iter()) {
+                    *cs += bs;
+                }
+                i = b_end;
+            }
+        } else if let Some((src, col_stride)) = data.try_strided_col_major() {
+            for j in 0..p {
+                let col = &src[j * col_stride + r0..j * col_stride + r1];
+                let mut mn = col[0];
+                let mut mx = col[0];
+                let mut total = 0.0_f64;
+                for blk in col.chunks(64) {
+                    let mut b_sum = 0.0_f64;
+                    for &v in blk {
+                        if v < mn {
+                            mn = v;
+                        }
+                        if v > mx {
+                            mx = v;
+                        }
+                        b_sum += v;
+                    }
+                    total += b_sum;
+                }
+                c_min[j] = mn;
+                c_max[j] = mx;
+                c_sum[j] = total;
+            }
+        } else {
+            for j in 0..p {
+                let v0 = data[(r0, j)];
+                c_min[j] = v0;
+                c_max[j] = v0;
+            }
+            let mut blk_sum = vec![0.0_f64; p];
+            let mut i = r0;
+            while i < r1 {
+                let b_end = (i + 64).min(r1);
+                blk_sum.fill(0.0);
+                for row_idx in i..b_end {
+                    for j in 0..p {
+                        let v = data[(row_idx, j)];
+                        if v < c_min[j] {
+                            c_min[j] = v;
+                        }
+                        if v > c_max[j] {
+                            c_max[j] = v;
+                        }
+                        blk_sum[j] += v;
+                    }
+                }
+                for (cs, &bs) in c_sum.iter_mut().zip(blk_sum.iter()) {
+                    *cs += bs;
+                }
+                i = b_end;
+            }
+        }
+        (c_min, c_max, c_sum)
+    };
+
+    let (col_min, col_max, col_sum) = if n_chunks == 1 {
+        scan_chunk(0, n)
+    } else {
+        let parts: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> = (0..n_chunks)
+            .into_par_iter()
+            .map(|idx| {
+                let (r0, r1) = cov_chunk_bounds(n, n_chunks, idx);
+                scan_chunk(r0, r1)
+            })
+            .collect();
+        let mut iter = parts.into_iter();
+        let (mut mn, mut mx, mut sm) = match iter.next() {
+            Some(first) => first,
+            None => return Ok((vec![0.0; p], vec![0.0; p], vec![0.0; p])),
+        };
+        for (c_mn, c_mx, c_sm) in iter {
+            for (((a_mn, &b_mn), (a_mx, &b_mx)), (a_sm, &b_sm)) in mn
+                .iter_mut()
+                .zip(c_mn.iter())
+                .zip(mx.iter_mut().zip(c_mx.iter()))
+                .zip(sm.iter_mut().zip(c_sm.iter()))
+            {
+                if b_mn < *a_mn {
+                    *a_mn = b_mn;
+                }
+                if b_mx > *a_mx {
+                    *a_mx = b_mx;
+                }
+                *a_sm += b_sm;
+            }
+        }
+        (mn, mx, sm)
+    };
+
+    if col_sum.iter().any(|v| !v.is_finite())
+        || col_min.iter().any(|v| !v.is_finite())
+        || col_max.iter().any(|v| !v.is_finite())
+    {
+        validate_finite_mat(context, data)?;
+    }
+
+    Ok((col_min, col_max, col_sum))
+}
+
+struct CovColEquilParams {
+    e_px: Vec<i32>,
+    anchors: Vec<f64>,
+    e_shift: Vec<i32>,
+    inv_scales: Vec<f64>,
+    use_mul_inv: Vec<bool>,
+    means_u: Vec<f64>,
+    is_const: Vec<bool>,
+    simple_fast: bool,
+}
+
+impl CovColEquilParams {
+    #[inline]
+    fn shift_scale_entry(&self, val: f64, j: usize) -> f64 {
+        let shifted = if self.e_px[j] == 0 {
+            val - self.anchors[j]
+        } else {
+            val * COV_POW2_NEG_512 - self.anchors[j]
+        };
+        if self.use_mul_inv[j] {
+            shifted * self.inv_scales[j]
+        } else {
+            scale_by_pow2_exp(shifted, -self.e_shift[j])
+        }
+    }
+
+    #[inline]
+    fn center_scale_entry(&self, val: f64, j: usize) -> f64 {
+        if self.is_const[j] {
+            return 0.0;
+        }
+        if self.simple_fast {
+            val * self.inv_scales[j] - self.means_u[j]
+        } else {
+            self.shift_scale_entry(val, j) - self.means_u[j]
+        }
+    }
+}
+
+/// Compute per-column power-of-two equilibration and Sterbenz-anchored two-pass centered
+/// parameters for `data`. Returns `Ok(None)` when every column is constant.
+fn compute_cov_col_equil_params(
+    context: &str,
+    data: MatRef<'_, f64>,
+) -> SoResult<Option<CovColEquilParams>> {
+    let n = data.nrows();
+    let p = data.ncols();
+    let nf = n as f64;
+    let (col_min, col_max, col_sum) = scan_cov_min_max_sum(context, data)?;
+
+    let mut e_px = vec![0_i32; p];
+    let mut anchors = vec![0.0_f64; p];
+    let mut e_shift = vec![0_i32; p];
+    let mut inv_scales = vec![1.0_f64; p];
+    let mut use_mul_inv = vec![true; p];
+    let mut means_u = vec![0.0_f64; p];
+    let mut is_const = vec![false; p];
+    let mut twopass_cols = Vec::new();
+
+    let mut any_non_const = false;
+    let mut any_const = false;
+    let mut any_px = false;
+    let mut any_anchored = false;
+    let mut all_use_mul_inv = true;
+
+    for j in 0..p {
+        if col_min[j] == col_max[j] {
+            is_const[j] = true;
+            any_const = true;
+            continue;
+        }
+        any_non_const = true;
+        let max_abs_j = col_min[j].abs().max(col_max[j].abs());
+        let px_j = if max_abs_j > 1.0e300 {
+            e_px[j] = -512;
+            any_px = true;
+            COV_POW2_NEG_512
+        } else {
+            1.0
+        };
+        let lo = col_min[j] * px_j;
+        let hi = col_max[j] * px_j;
+        let anchor = sterbenz_anchor(lo, hi);
+        anchors[j] = anchor;
+        if anchor != 0.0 {
+            any_anchored = true;
+        }
+        let span = (hi - anchor) - (lo - anchor);
+        let exp_j = pow2_exponent(span);
+        e_shift[j] = exp_j;
+        let mul_ok = (-1000..=1000).contains(&exp_j);
+        use_mul_inv[j] = mul_ok;
+        if mul_ok {
+            inv_scales[j] = scale_by_pow2_exp(1.0, -exp_j);
+        } else {
+            all_use_mul_inv = false;
+        }
+
+        let col_abs = lo.abs().max(hi.abs());
+        let needs_twopass = e_px[j] != 0
+            || anchor != 0.0
+            || !mul_ok
+            || !col_sum[j].is_finite()
+            || col_abs > 16.0 * span;
+        if needs_twopass {
+            twopass_cols.push(j);
+        } else {
+            means_u[j] = (col_sum[j] * inv_scales[j]) / nf;
+        }
+    }
+
+    if !any_non_const {
+        return Ok(None);
+    }
+
+    let simple_fast = !any_const && !any_px && !any_anchored && all_use_mul_inv;
+    let mut params = CovColEquilParams {
+        e_px,
+        anchors,
+        e_shift,
+        inv_scales,
+        use_mul_inv,
+        means_u,
+        is_const,
+        simple_fast,
+    };
+
+    if !twopass_cols.is_empty() {
+        let k_tp = twopass_cols.len();
+        if let Some((src, row_stride)) = data.try_strided_row_major() {
+            let mut s1: Vec<NeumaierSum> = (0..k_tp).map(|_| NeumaierSum::new()).collect();
+            for i in 0..n {
+                let row = &src[i * row_stride..i * row_stride + p];
+                for (slot, &j) in s1.iter_mut().zip(twopass_cols.iter()) {
+                    slot.add(params.shift_scale_entry(row[j], j));
+                }
+            }
+            let m0: Vec<f64> = s1.iter().map(|acc| acc.sum() / nf).collect();
+            let mut s2: Vec<NeumaierSum> = (0..k_tp).map(|_| NeumaierSum::new()).collect();
+            for i in 0..n {
+                let row = &src[i * row_stride..i * row_stride + p];
+                for ((slot, &j), &mj) in s2.iter_mut().zip(twopass_cols.iter()).zip(m0.iter()) {
+                    slot.add(params.shift_scale_entry(row[j], j) - mj);
+                }
+            }
+            for ((&j, &mj), acc) in twopass_cols.iter().zip(m0.iter()).zip(s2.iter()) {
+                params.means_u[j] = mj + acc.sum() / nf;
+            }
+        } else if let Some((src, col_stride)) = data.try_strided_col_major() {
+            for &j in &twopass_cols {
+                let col = &src[j * col_stride..j * col_stride + n];
+                let mut s1 = NeumaierSum::new();
+                for &v in col {
+                    s1.add(params.shift_scale_entry(v, j));
+                }
+                let m0 = s1.sum() / nf;
+                let mut s2 = NeumaierSum::new();
+                for &v in col {
+                    s2.add(params.shift_scale_entry(v, j) - m0);
+                }
+                params.means_u[j] = m0 + s2.sum() / nf;
+            }
+        } else {
+            for &j in &twopass_cols {
+                let mut s1 = NeumaierSum::new();
+                for i in 0..n {
+                    s1.add(params.shift_scale_entry(data[(i, j)], j));
+                }
+                let m0 = s1.sum() / nf;
+                let mut s2 = NeumaierSum::new();
+                for i in 0..n {
+                    s2.add(params.shift_scale_entry(data[(i, j)], j) - m0);
+                }
+                params.means_u[j] = m0 + s2.sum() / nf;
+            }
+        }
+    }
+
+    Ok(Some(params))
+}
+
+/// Fill a centered+equilibrated tile for rows `t0..t1` in native input layout (`RowMajor` when
+/// input is strided row-major; `ColMajor` otherwise) without strided scatter.
+/// Returns `true` if `dst` is populated in row-major order, `false` if column-major.
+fn fill_cov_native_tile_buf(
+    data: MatRef<'_, f64>,
+    params: &CovColEquilParams,
+    t0: usize,
+    t1: usize,
+    dst: &mut [f64],
+) -> bool {
+    let p = data.ncols();
+    let t_rows = t1 - t0;
+
+    if let Some((src, row_stride)) = data.try_strided_row_major() {
+        if params.simple_fast {
+            let inv_scales = &params.inv_scales;
+            let means_u = &params.means_u;
+            for local_i in 0..t_rows {
+                let s_row = &src[(t0 + local_i) * row_stride..(t0 + local_i) * row_stride + p];
+                let d_row = &mut dst[local_i * p..(local_i + 1) * p];
+                for ((o, &xv), (&inv_s, &mu)) in d_row
+                    .iter_mut()
+                    .zip(s_row.iter())
+                    .zip(inv_scales.iter().zip(means_u.iter()))
+                {
+                    *o = xv * inv_s - mu;
+                }
+            }
+        } else {
+            for local_i in 0..t_rows {
+                let s_row = &src[(t0 + local_i) * row_stride..(t0 + local_i) * row_stride + p];
+                let d_row = &mut dst[local_i * p..(local_i + 1) * p];
+                for (j, (o, &xv)) in d_row.iter_mut().zip(s_row.iter()).enumerate() {
+                    *o = params.center_scale_entry(xv, j);
+                }
+            }
+        }
+        true
+    } else if let Some((src, col_stride)) = data.try_strided_col_major() {
+        if params.simple_fast {
+            let inv_scales = &params.inv_scales;
+            let means_u = &params.means_u;
+            for j in 0..p {
+                let s_col = &src[j * col_stride + t0..j * col_stride + t1];
+                let d_col = &mut dst[j * t_rows..(j + 1) * t_rows];
+                let inv_s = inv_scales[j];
+                let mu = means_u[j];
+                for (o, &xv) in d_col.iter_mut().zip(s_col.iter()) {
+                    *o = xv * inv_s - mu;
+                }
+            }
+        } else {
+            for j in 0..p {
+                let d_col = &mut dst[j * t_rows..(j + 1) * t_rows];
+                if params.is_const[j] {
+                    d_col.fill(0.0);
+                    continue;
+                }
+                let s_col = &src[j * col_stride + t0..j * col_stride + t1];
+                for (o, &xv) in d_col.iter_mut().zip(s_col.iter()) {
+                    *o = params.center_scale_entry(xv, j);
+                }
+            }
+        }
+        false
+    } else {
+        for j in 0..p {
+            let d_col = &mut dst[j * t_rows..(j + 1) * t_rows];
+            if params.is_const[j] {
+                d_col.fill(0.0);
+                continue;
+            }
+            for (local_i, o) in d_col.iter_mut().enumerate() {
+                *o = params.center_scale_entry(data[(t0 + local_i, j)], j);
+            }
+        }
+        false
+    }
+}
+
+/// Compute $X^\top X$ with optional explicit parallelism policy and bounded-subnormal fallback.
+fn safe_cov_gram_xtx(tile: MatRef<'_, f64>, par: Option<Par>) -> SoResult<Mat<f64>> {
+    let res = match par {
+        Some(policy) => gram_xtx_with_par(tile, policy),
+        None => gram_xtx(tile),
+    };
+    match res {
+        Ok(g) => Ok(g),
+        Err(SoError::NumericalInstability(_)) if mat_max_abs(tile)? <= 1e100 => {
+            let n = tile.nrows();
+            let p = tile.ncols();
+            let mut g = Mat::<f64>::zeros(p, p);
+            let mut col_i = vec![0.0_f64; n];
+            let mut col_j = vec![0.0_f64; n];
+            for j in 0..p {
+                for (r, slot) in col_j.iter_mut().enumerate() {
+                    *slot = tile[(r, j)];
+                }
+                let nrm = l2_norm(&col_j);
+                g[(j, j)] = nrm * nrm;
+                for i in 0..j {
+                    for (r, slot) in col_i.iter_mut().enumerate() {
+                        *slot = tile[(r, i)];
+                    }
+                    let d = match dot(&col_i, &col_j) {
+                        Ok(v) => v,
+                        Err(SoError::NumericalInstability(_)) => 0.0,
+                        Err(e) => return Err(e),
+                    };
+                    g[(i, j)] = d;
+                    g[(j, i)] = d;
+                }
+            }
+            Ok(g)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Sample covariance matrix ($p \times p$) for an $n \times p$ observation matrix,
-/// computed via centered SIMD Gram multiplication (`so_linalg::gram_xtx`).
+/// computed via layout-aware, Sterbenz-anchored, power-of-two equilibrated L2-tiled
+/// SIMD Gram accumulation (zero full-$n \times p$ centered matrix allocation).
 ///
 /// # Errors
 ///
 /// Returns [`SoError::InvalidInput`] if `data.ncols() == 0`,
-/// [`SoError::InsufficientObservations`] if `data.nrows() <= ddof`, or
-/// [`SoError::NonFiniteInput`] if any entry is non-finite.
+/// [`SoError::InsufficientObservations`] if `data.nrows() <= ddof`,
+/// [`SoError::NonFiniteInput`] if any entry is non-finite, or
+/// [`SoError::NumericalInstability`] if any rescaled covariance entry overflows `f64::MAX`.
 pub fn cov_matrix(data: MatRef<'_, f64>, ddof: usize) -> SoResult<Mat<f64>> {
     let n = data.nrows();
     let p = data.ncols();
@@ -1421,24 +1887,124 @@ pub fn cov_matrix(data: MatRef<'_, f64>, ddof: usize) -> SoResult<Mat<f64>> {
             actual: n,
         });
     }
-    validate_finite_mat("data", data)?;
 
-    let mut centered = Mat::<f64>::zeros(n, p);
-    let mut col_buf = vec![0.0_f64; n];
-    for j in 0..p {
-        for (i, slot) in col_buf.iter_mut().enumerate() {
-            *slot = data[(i, j)];
+    let Some(params) = compute_cov_col_equil_params("data", data)? else {
+        return Ok(Mat::<f64>::zeros(p, p));
+    };
+
+    let gram = if p <= 128 && n >= 512 {
+        let n_chunks = if n >= 2048 {
+            8
+        } else if n >= 1024 {
+            4
+        } else {
+            2
+        };
+        let tile_base = (16_384 / p.max(1)).clamp(256, 512);
+        let buf_cap = tile_base + 255;
+
+        let partials: Vec<SoResult<Mat<f64>>> = (0..n_chunks)
+            .into_par_iter()
+            .map(|idx| {
+                let (c_start, c_end) = cov_chunk_bounds(n, n_chunks, idx);
+                let mut tile_buf = vec![0.0_f64; buf_cap * p];
+                let mut local_gram = Mat::<f64>::zeros(p, p);
+                let mut t0 = c_start;
+                while t0 < c_end {
+                    let rem = c_end - t0;
+                    let t_rows = if rem <= buf_cap { rem } else { tile_base };
+                    let t1 = t0 + t_rows;
+                    let is_rm = fill_cov_native_tile_buf(
+                        data,
+                        &params,
+                        t0,
+                        t1,
+                        &mut tile_buf[..t_rows * p],
+                    );
+                    let slice = &tile_buf[..t_rows * p];
+                    let tile_ref = if is_rm {
+                        mat_ref_row_major(slice, t_rows, p)?
+                    } else {
+                        mat_ref_col_major(slice, t_rows, p)?
+                    };
+                    let g_tile = safe_cov_gram_xtx(tile_ref, Some(Par::Seq))?;
+                    mat_axpy_in_place(1.0, g_tile.as_ref(), local_gram.as_mut())?;
+                    t0 = t1;
+                }
+                Ok(local_gram)
+            })
+            .collect();
+
+        let mut total_gram = Mat::<f64>::zeros(p, p);
+        for part in partials {
+            let g_part = part?;
+            mat_axpy_in_place(1.0, g_part.as_ref(), total_gram.as_mut())?;
         }
-        let mu = mean_unchecked(&col_buf);
-        for (i, &v) in col_buf.iter().enumerate() {
-            centered[(i, j)] = v - mu;
+        total_gram
+    } else {
+        let tile_base = if n <= 512 {
+            n
+        } else {
+            (16_384 / p.max(1)).clamp(128, 512)
+        };
+        let buf_cap = if n <= 512 { n } else { tile_base + 127 };
+        let par_opt = if p > 64 { None } else { Some(Par::Seq) };
+        let mut tile_buf = vec![0.0_f64; buf_cap * p];
+        if n <= buf_cap {
+            let is_rm = fill_cov_native_tile_buf(data, &params, 0, n, &mut tile_buf[..n * p]);
+            let slice = &tile_buf[..n * p];
+            let tile_ref = if is_rm {
+                mat_ref_row_major(slice, n, p)?
+            } else {
+                mat_ref_col_major(slice, n, p)?
+            };
+            safe_cov_gram_xtx(tile_ref, par_opt)?
+        } else {
+            let mut total_gram = Mat::<f64>::zeros(p, p);
+            let mut t0 = 0usize;
+            while t0 < n {
+                let rem = n - t0;
+                let t_rows = if rem <= buf_cap { rem } else { tile_base };
+                let t1 = t0 + t_rows;
+                let is_rm =
+                    fill_cov_native_tile_buf(data, &params, t0, t1, &mut tile_buf[..t_rows * p]);
+                let slice = &tile_buf[..t_rows * p];
+                let tile_ref = if is_rm {
+                    mat_ref_row_major(slice, t_rows, p)?
+                } else {
+                    mat_ref_col_major(slice, t_rows, p)?
+                };
+                let g_tile = safe_cov_gram_xtx(tile_ref, par_opt)?;
+                mat_axpy_in_place(1.0, g_tile.as_ref(), total_gram.as_mut())?;
+                t0 = t1;
+            }
+            total_gram
+        }
+    };
+
+    let inv_denom = 1.0 / ((n - ddof) as f64);
+    let mut cov = Mat::<f64>::zeros(p, p);
+    for j in 0..p {
+        if params.is_const[j] {
+            continue;
+        }
+        let exp_j = params.e_shift[j] - params.e_px[j];
+        for i in j..p {
+            if params.is_const[i] {
+                continue;
+            }
+            let exp_i = params.e_shift[i] - params.e_px[i];
+            let val = scale_by_pow2_exp(gram[(i, j)] * inv_denom, exp_i + exp_j);
+            if !val.is_finite() {
+                return Err(SoError::NumericalInstability(
+                    "cov_matrix: covariance overflows f64 range".to_owned(),
+                ));
+            }
+            cov[(i, j)] = val;
+            cov[(j, i)] = val;
         }
     }
-
-    let mut gram = gram_xtx(centered.as_ref())?;
-    let inv_denom = 1.0 / ((n - ddof) as f64);
-    mat_scal_in_place(inv_denom, gram.as_mut())?;
-    Ok(gram)
+    Ok(cov)
 }
 
 /// Sample Pearson correlation matrix ($p \times p$) for an $n \times p$ observation matrix.
@@ -2002,5 +2568,198 @@ mod tests {
             ols_1d(&[1.0, f64::NAN], &[1.0, 2.0]),
             Err(SoError::NonFiniteInput { .. })
         ));
+    }
+
+    /// Independent unpruned two-pass textbook covariance oracle (zero tiling, zero anchoring).
+    fn textbook_cov_oracle(data: MatRef<'_, f64>, ddof: usize) -> Mat<f64> {
+        let n = data.nrows();
+        let p = data.ncols();
+        let nf = n as f64;
+        let denom = (n - ddof) as f64;
+        let mut means = vec![0.0_f64; p];
+        for (j, slot) in means.iter_mut().enumerate() {
+            let mut s1 = NeumaierSum::new();
+            for i in 0..n {
+                s1.add(data[(i, j)]);
+            }
+            let m0 = s1.sum() / nf;
+            let mut s2 = NeumaierSum::new();
+            for i in 0..n {
+                s2.add(data[(i, j)] - m0);
+            }
+            *slot = m0 + s2.sum() / nf;
+        }
+        let mut out = Mat::<f64>::zeros(p, p);
+        for a in 0..p {
+            for b in a..p {
+                let mut acc = NeumaierSum::new();
+                for i in 0..n {
+                    acc.add((data[(i, a)] - means[a]) * (data[(i, b)] - means[b]));
+                }
+                let v = acc.sum() / denom;
+                out[(a, b)] = v;
+                out[(b, a)] = v;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn cov_matrix_tiled_c_f_parity_shifts_and_extreme_scales() -> SoResult<()> {
+        let mut rng = SoRng::seed(20_265);
+        let n = 2_400usize;
+        let p = 16usize;
+        let mut row_buf = vec![0.0_f64; n * p];
+        for i in 0..n {
+            let f0 = rng.standard_normal();
+            let f1 = rng.standard_normal();
+            for j in 0..p {
+                let l0 = ((j + 1) as f64 * 0.21).sin();
+                let l1 = ((j + 1) as f64 * 0.37).cos();
+                row_buf[i * p + j] = l0 * f0 + 0.7 * l1 * f1 + 0.5 * rng.standard_normal();
+            }
+        }
+        let mut col_buf = vec![0.0_f64; n * p];
+        for j in 0..p {
+            for i in 0..n {
+                col_buf[j * n + i] = row_buf[i * p + j];
+            }
+        }
+
+        let x_c = mat_ref_row_major(&row_buf, n, p)?;
+        let x_f = mat_ref_col_major(&col_buf, n, p)?;
+
+        for ddof in [0usize, 1usize] {
+            let cov_c = cov_matrix(x_c, ddof)?;
+            let cov_f = cov_matrix(x_f, ddof)?;
+            let cov_ref = textbook_cov_oracle(x_c, ddof);
+            for a in 0..p {
+                for b in 0..p {
+                    assert!(
+                        (cov_c[(a, b)] - cov_f[(a, b)]).abs() <= 1e-14,
+                        "C vs F mismatch at ({a},{b}) ddof={ddof}"
+                    );
+                    assert!(
+                        (cov_c[(a, b)] - cov_ref[(a, b)]).abs() <= 1e-14,
+                        "C vs textbook mismatch at ({a},{b}) ddof={ddof}"
+                    );
+                    assert_eq!(cov_c[(a, b)].to_bits(), cov_c[(b, a)].to_bits());
+                    assert_eq!(cov_f[(a, b)].to_bits(), cov_f[(b, a)].to_bits());
+                }
+            }
+        }
+
+        // +1e9 constant shift invariance on dyadic-exact base data (both C-order and F-order).
+        let n_sh = 1_200usize;
+        let p_sh = 6usize;
+        let mut base_row = vec![0.0_f64; n_sh * p_sh];
+        for i in 0..n_sh {
+            for j in 0..p_sh {
+                let raw = (((i * 7 + j * 13 + (i % 5) * (j + 1)) % 31) as f64 - 15.0) * 0.25;
+                base_row[i * p_sh + j] = raw;
+            }
+        }
+        let shifted_row: Vec<f64> = base_row.iter().map(|&v| v + 1.0e9).collect();
+        let mut shifted_col = vec![0.0_f64; n_sh * p_sh];
+        for j in 0..p_sh {
+            for i in 0..n_sh {
+                shifted_col[j * n_sh + i] = shifted_row[i * p_sh + j];
+            }
+        }
+        let cov_base = cov_matrix(mat_ref_row_major(&base_row, n_sh, p_sh)?, 1)?;
+        let cov_sh_c = cov_matrix(mat_ref_row_major(&shifted_row, n_sh, p_sh)?, 1)?;
+        let cov_sh_f = cov_matrix(mat_ref_col_major(&shifted_col, n_sh, p_sh)?, 1)?;
+        for a in 0..p_sh {
+            for b in 0..p_sh {
+                assert!(
+                    (cov_sh_c[(a, b)] - cov_base[(a, b)]).abs() <= 1e-13,
+                    "+1e9 C-order shift drift at ({a},{b})"
+                );
+                assert!(
+                    (cov_sh_f[(a, b)] - cov_base[(a, b)]).abs() <= 1e-13,
+                    "+1e9 F-order shift drift at ({a},{b})"
+                );
+            }
+        }
+
+        // Extreme scales: 1e-140, 1e140, mixed [1e-140, 1.0, 1e140], and subnormal 1e-300.
+        let small_n = 32usize;
+        let small_p = 3usize;
+        let mut s_row = vec![0.0_f64; small_n * small_p];
+        for i in 0..small_n {
+            let t = i as f64;
+            s_row[i * small_p] = (t * 0.3).sin() + 0.2 * t;
+            s_row[i * small_p + 1] = (t * 0.5).cos() - 0.1 * t;
+            s_row[i * small_p + 2] = 0.7 * s_row[i * small_p] - 0.4 * s_row[i * small_p + 1];
+        }
+        let ref_small = textbook_cov_oracle(mat_ref_row_major(&s_row, small_n, small_p)?, 1);
+
+        for &sc in &[1e-140_f64, 1e140_f64] {
+            let scaled: Vec<f64> = s_row.iter().map(|&v| v * sc).collect();
+            let got = cov_matrix(mat_ref_row_major(&scaled, small_n, small_p)?, 1)?;
+            let sc2 = sc * sc;
+            for a in 0..small_p {
+                for b in 0..small_p {
+                    let want = ref_small[(a, b)] * sc2;
+                    let rel = (got[(a, b)] - want).abs() / want.abs().max(1e-300);
+                    assert!(rel <= 1e-12, "scale={sc:e} ({a},{b}) rel={rel:e}");
+                }
+            }
+        }
+
+        let scales = [1e-140_f64, 1.0_f64, 1e140_f64];
+        let mut mixed_row = vec![0.0_f64; small_n * small_p];
+        for i in 0..small_n {
+            for j in 0..small_p {
+                mixed_row[i * small_p + j] = s_row[i * small_p + j] * scales[j];
+            }
+        }
+        let got_mix = cov_matrix(mat_ref_row_major(&mixed_row, small_n, small_p)?, 1)?;
+        for a in 0..small_p {
+            for b in 0..small_p {
+                let want = ref_small[(a, b)] * scales[a] * scales[b];
+                let rel = (got_mix[(a, b)] - want).abs() / want.abs().max(1e-300);
+                assert!(rel <= 1e-12, "mixed ({a},{b}) rel={rel:e}");
+            }
+        }
+
+        // Subnormal (< 1e-290), single-row ddof=0, all-constant, overflow, and NaN/Inf guards.
+        let sub_row: Vec<f64> = s_row.iter().map(|&v| v * 1e-300).collect();
+        let cov_sub = cov_matrix(mat_ref_row_major(&sub_row, small_n, small_p)?, 1)?;
+        for a in 0..small_p {
+            for b in 0..small_p {
+                assert!(cov_sub[(a, b)].is_finite());
+            }
+        }
+
+        let one_row = mat_ref_row_major(&[3.0, 4.0], 1, 2)?;
+        let cov_one = cov_matrix(one_row, 0)?;
+        assert_eq!(cov_one[(0, 0)], 0.0);
+        assert_eq!(cov_one[(1, 1)], 0.0);
+
+        let all_const = Mat::from_fn(10, 3, |_, j| (j + 1) as f64);
+        let cov_const = cov_matrix(all_const.as_ref(), 1)?;
+        assert_eq!(cov_const[(0, 0)], 0.0);
+        assert_eq!(cov_const[(2, 2)], 0.0);
+
+        let huge_row: Vec<f64> = s_row.iter().map(|&v| v * 1e200).collect();
+        assert!(matches!(
+            cov_matrix(mat_ref_row_major(&huge_row, small_n, small_p)?, 1),
+            Err(SoError::NumericalInstability(_))
+        ));
+
+        let mut bad_row = s_row.clone();
+        bad_row[5] = f64::NAN;
+        assert!(matches!(
+            cov_matrix(mat_ref_row_major(&bad_row, small_n, small_p)?, 1),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+        bad_row[5] = f64::INFINITY;
+        assert!(matches!(
+            cov_matrix(mat_ref_row_major(&bad_row, small_n, small_p)?, 1),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+
+        Ok(())
     }
 }
