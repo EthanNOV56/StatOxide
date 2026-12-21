@@ -1473,3 +1473,223 @@ fn metrics_signed_zero_scores_canonicalized() {
     assert_eq!(auc_signed, auc_pos);
     assert_close(auc_signed, 0.5, 1e-15, "time_dependent_auc signed zero");
 }
+
+#[test]
+fn survival_row_major_col_major_parity() -> so_core::SoResult<()> {
+    use so_linalg::{mat_ref_row_major, mat_to_row_major};
+
+    let mut rng = SoRng::seed(202612);
+    let n = 80usize;
+    let p = 3usize;
+    let x_cm = Mat::from_fn(n, p, |_, _| rng.standard_normal());
+    let x_rm_buf = mat_to_row_major(x_cm.as_ref());
+    let x_rm = mat_ref_row_major(&x_rm_buf, n, p)?;
+
+    let x_probe_cm = Mat::from_fn(4, p, |i, j| ((i as f64) - 1.5) * 0.4 + 0.2 * (j as f64));
+    let x_probe_rm_buf = mat_to_row_major(x_probe_cm.as_ref());
+    let x_probe_rm = mat_ref_row_major(&x_probe_rm_buf, 4, p)?;
+
+    let mut durations = Vec::with_capacity(n);
+    let mut events = Vec::with_capacity(n);
+    let mut causes = Vec::with_capacity(n);
+    for i in 0..n {
+        let lp = 0.6 * x_cm[(i, 0)] - 0.4 * x_cm[(i, 1)] + 0.25 * x_cm[(i, 2)];
+        let t_ev = rng.standard_exponential() / lp.exp();
+        let t_cen = rng.standard_exponential() / 0.3;
+        if t_ev <= t_cen {
+            durations.push(t_ev.max(1e-3));
+            events.push(true);
+            causes.push(if i.is_multiple_of(3) { 2usize } else { 1usize });
+        } else {
+            durations.push(t_cen.max(1e-3));
+            events.push(false);
+            causes.push(0usize);
+        }
+    }
+
+    // 1. CoxPhModel (fit + predict_partial_hazard + predict_survival_function)
+    let cox_cfg = CoxConfig::default()
+        .with_tie_method(TieMethod::Efron)
+        .with_robust(true);
+    let cox_cm = CoxPhModel::fit(x_cm.as_ref(), &durations, &events, &cox_cfg)?;
+    let cox_rm = CoxPhModel::fit(x_rm, &durations, &events, &cox_cfg)?;
+    assert_close(
+        cox_rm.log_partial_likelihood,
+        cox_cm.log_partial_likelihood,
+        1e-12,
+        "CoxPH RM vs CM LL",
+    );
+    for j in 0..p {
+        assert_close(
+            cox_rm.coefficients[j],
+            cox_cm.coefficients[j],
+            1e-12,
+            "CoxPH RM vs CM beta",
+        );
+        assert_close(
+            cox_rm.std_errors[j],
+            cox_cm.std_errors[j],
+            1e-12,
+            "CoxPH RM vs CM SE",
+        );
+    }
+    let ph_cm = cox_cm.predict_partial_hazard(x_probe_cm.as_ref())?;
+    let ph_rm = cox_rm.predict_partial_hazard(x_probe_rm)?;
+    for i in 0..4 {
+        assert_close(ph_rm[i], ph_cm[i], 1e-12, "CoxPH RM vs CM partial hazard");
+    }
+    let horizons = [0.5, 1.5, 3.0];
+    let surv_cm = cox_cm.predict_survival_function(x_probe_cm.as_ref(), &horizons, None)?;
+    let surv_rm = cox_rm.predict_survival_function(x_probe_rm, &horizons, None)?;
+    for i in 0..4 {
+        for k in 0..horizons.len() {
+            assert_close(
+                surv_rm[(i, k)],
+                surv_cm[(i, k)],
+                1e-12,
+                "CoxPH RM vs CM survival",
+            );
+        }
+    }
+
+    // 2. CoxTimeVarying (Andersen-Gill)
+    let starts = vec![0.0_f64; n];
+    let ids: Vec<usize> = (0..n).collect();
+    let tv_cm = CoxTimeVarying::fit(
+        x_cm.as_ref(),
+        &starts,
+        &durations,
+        &events,
+        Some(&ids),
+        &cox_cfg,
+    )?;
+    let tv_rm = CoxTimeVarying::fit(x_rm, &starts, &durations, &events, Some(&ids), &cox_cfg)?;
+    assert_close(
+        tv_rm.log_partial_likelihood,
+        tv_cm.log_partial_likelihood,
+        1e-12,
+        "CoxTV RM vs CM LL",
+    );
+    for j in 0..p {
+        assert_close(
+            tv_rm.coefficients[j],
+            tv_cm.coefficients[j],
+            1e-12,
+            "CoxTV RM vs CM beta",
+        );
+    }
+
+    // 3. Weibull AftModel + predict_median
+    let aft_cfg = AftConfig::default();
+    let aft_cm = AftModel::fit(
+        x_cm.as_ref(),
+        &durations,
+        &events,
+        AftFamily::Weibull,
+        &aft_cfg,
+    )?;
+    let aft_rm = AftModel::fit(x_rm, &durations, &events, AftFamily::Weibull, &aft_cfg)?;
+    assert_close(
+        aft_rm.log_likelihood,
+        aft_cm.log_likelihood,
+        1e-11,
+        "AFT RM vs CM LL",
+    );
+    assert_close(aft_rm.scale, aft_cm.scale, 1e-11, "AFT RM vs CM scale");
+    for j in 0..p {
+        assert_close(
+            aft_rm.coefficients[j],
+            aft_cm.coefficients[j],
+            1e-11,
+            "AFT RM vs CM beta",
+        );
+    }
+    let med_cm = aft_cm.predict_median(x_probe_cm.as_ref())?;
+    let med_rm = aft_rm.predict_median(x_probe_rm)?;
+    for i in 0..4 {
+        assert_close(med_rm[i], med_cm[i], 1e-11, "AFT RM vs CM median");
+    }
+
+    // 4. RoystonParmarModel
+    let rp_cfg = RoystonParmarConfig::default();
+    let rp_cm = RoystonParmarModel::fit(
+        x_cm.as_ref(),
+        &durations,
+        &events,
+        2,
+        RoystonParmarScale::Hazard,
+        &rp_cfg,
+    )?;
+    let rp_rm = RoystonParmarModel::fit(
+        x_rm,
+        &durations,
+        &events,
+        2,
+        RoystonParmarScale::Hazard,
+        &rp_cfg,
+    )?;
+    assert_close(
+        rp_rm.log_likelihood,
+        rp_cm.log_likelihood,
+        1e-11,
+        "RP RM vs CM LL",
+    );
+    for j in 0..p {
+        assert_close(
+            rp_rm.coefficients[j],
+            rp_cm.coefficients[j],
+            1e-11,
+            "RP RM vs CM beta",
+        );
+    }
+
+    // 5. FineGrayModel + predict_cif
+    let fg_cfg = FineGrayConfig::default();
+    let fg_cm = FineGrayModel::fit(x_cm.as_ref(), &durations, &causes, 1, &fg_cfg)?;
+    let fg_rm = FineGrayModel::fit(x_rm, &durations, &causes, 1, &fg_cfg)?;
+    assert_close(
+        fg_rm.log_partial_likelihood,
+        fg_cm.log_partial_likelihood,
+        1e-12,
+        "FineGray RM vs CM LL",
+    );
+    for j in 0..p {
+        assert_close(
+            fg_rm.coefficients[j],
+            fg_cm.coefficients[j],
+            1e-12,
+            "FineGray RM vs CM beta",
+        );
+    }
+    let cif_cm = fg_cm.predict_cif(x_probe_cm.as_ref(), &horizons)?;
+    let cif_rm = fg_rm.predict_cif(x_probe_rm, &horizons)?;
+    for i in 0..4 {
+        for k in 0..horizons.len() {
+            assert_close(
+                cif_rm[(i, k)],
+                cif_cm[(i, k)],
+                1e-12,
+                "FineGray RM vs CM CIF",
+            );
+        }
+    }
+
+    // 6. integrated_brier_score on RowMajor vs ColMajor survival matrix
+    let s_all_cm = cox_cm.predict_survival_function(x_cm.as_ref(), &horizons, None)?;
+    let s_all_rm_buf = mat_to_row_major(s_all_cm.as_ref());
+    let s_all_rm = mat_ref_row_major(&s_all_rm_buf, n, horizons.len())?;
+    let ibs_cm = integrated_brier_score(
+        &durations,
+        &events,
+        &durations,
+        &events,
+        s_all_cm.as_ref(),
+        &horizons,
+    )?;
+    let ibs_rm = integrated_brier_score(
+        &durations, &events, &durations, &events, s_all_rm, &horizons,
+    )?;
+    assert_close(ibs_rm, ibs_cm, 1e-14, "IBS RM vs CM");
+
+    Ok(())
+}

@@ -20,8 +20,8 @@ use so_stats::{
     AdDistribution, AlphaSpending, BandwidthRule, BootstrapMethod, BoxCoxResult,
     ConformalIntervals, CupedResult, DiffEntropyMethod, KappaResult, KappaWeights, Kde1d, KdeNd,
     KendallVariant, KernelKind, LeveneCenter, LillieforsDist, MetaMethod, MsprtResult,
-    MultipleTestingMethod, PermutationKind, PostHocComparison, PropCiMethod, QuantileMethod,
-    TieMethod, WilcoxonZeroMethod,
+    MultipleTestingMethod, Ols1dResult, PermutationKind, PostHocComparison, PropCiMethod,
+    QuantileMethod, TieMethod, WilcoxonZeroMethod,
 };
 
 use crate::numpy_bridge::{
@@ -283,6 +283,16 @@ fn boxcox_to_dict<'py>(py: Python<'py>, res: BoxCoxResult) -> PyResult<Bound<'py
         Some(ci) => out.set_item("conf_int", conf_int_to_dict(py, ci)?)?,
         None => out.set_item("conf_int", py.None())?,
     }
+    Ok(out)
+}
+
+fn ols_1d_to_dict<'py>(py: Python<'py>, res: Ols1dResult) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("slope", res.slope)?;
+    out.set_item("intercept", res.intercept)?;
+    out.set_item("r_squared", res.r_squared)?;
+    out.set_item("residual_se", res.residual_se)?;
+    out.set_item("n_obs", res.n_obs)?;
     Ok(out)
 }
 
@@ -3021,6 +3031,222 @@ fn meta_analysis<'py>(
 }
 
 // ============================================================================
+// 9. Scalar Descriptive, Standardization, 1D Regression & Wald Power Primitives
+// ============================================================================
+
+/// Compensated arithmetic mean.
+#[pyfunction]
+fn mean(py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let xh = Array1F64::extract(x)?;
+    let xs = xh.as_slice()?;
+    py.detach(|| so_stats::mean(xs)).map_err(so_err_to_py)
+}
+
+/// Compensated variance with denominator `n - ddof` (defaults to `ddof = 1`).
+#[pyfunction]
+#[pyo3(signature = (x, ddof = 1))]
+fn variance(py: Python<'_>, x: &Bound<'_, PyAny>, ddof: usize) -> PyResult<f64> {
+    let xh = Array1F64::extract(x)?;
+    let xs = xh.as_slice()?;
+    py.detach(|| so_stats::variance(xs, ddof))
+        .map_err(so_err_to_py)
+}
+
+/// Compensated standard deviation with denominator `n - ddof` (defaults to `ddof = 1`).
+#[pyfunction]
+#[pyo3(signature = (x, ddof = 1))]
+fn std_dev(py: Python<'_>, x: &Bound<'_, PyAny>, ddof: usize) -> PyResult<f64> {
+    let xh = Array1F64::extract(x)?;
+    let xs = xh.as_slice()?;
+    py.detach(|| so_stats::std_dev(xs, ddof))
+        .map_err(so_err_to_py)
+}
+
+/// Sample median (Hyndman-Fan `R7`).
+#[pyfunction]
+fn median(py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let xh = Array1F64::extract(x)?;
+    let xs = xh.as_slice()?;
+    py.detach(|| so_stats::median(xs)).map_err(so_err_to_py)
+}
+
+/// Interquartile range `Q(0.75) - Q(0.25)` using Hyndman-Fan method (`r1`..`r9`).
+#[pyfunction]
+#[pyo3(signature = (x, method = "r7"))]
+fn iqr(py: Python<'_>, x: &Bound<'_, PyAny>, method: &str) -> PyResult<f64> {
+    let xh = Array1F64::extract(x)?;
+    let xs = xh.as_slice()?;
+    let qm = parse_quantile_method(method)?;
+    py.detach(|| so_stats::iqr(xs, qm)).map_err(so_err_to_py)
+}
+
+/// Median absolute deviation (`scale_to_normal=True` multiplies by `1 / Phi^{-1}(3/4)`).
+#[pyfunction]
+#[pyo3(signature = (x, scale_to_normal = true))]
+fn mad(py: Python<'_>, x: &Bound<'_, PyAny>, scale_to_normal: bool) -> PyResult<f64> {
+    let xh = Array1F64::extract(x)?;
+    let xs = xh.as_slice()?;
+    py.detach(|| so_stats::mad(xs, scale_to_normal))
+        .map_err(so_err_to_py)
+}
+
+/// Mean absolute deviation from the arithmetic mean.
+#[pyfunction]
+fn mean_abs_dev(py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let xh = Array1F64::extract(x)?;
+    let xs = xh.as_slice()?;
+    py.detach(|| so_stats::mean_abs_dev(xs))
+        .map_err(so_err_to_py)
+}
+
+/// Evaluate a Hyndman-Fan (`r1`..`r9`) quantile on a pre-sorted ascending 1D array in O(1) time.
+#[pyfunction]
+#[pyo3(signature = (sorted_x, q, method = "r7"))]
+fn quantile_sorted(
+    py: Python<'_>,
+    sorted_x: &Bound<'_, PyAny>,
+    q: f64,
+    method: &str,
+) -> PyResult<f64> {
+    let xh = Array1F64::extract(sorted_x)?;
+    let xs = xh.as_slice()?;
+    let qm = parse_quantile_method(method)?;
+    py.detach(|| so_stats::quantile_sorted(xs, q, qm))
+        .map_err(so_err_to_py)
+}
+
+/// Compute lower and upper quantile clamping bounds `(lo, hi)` for winsorization.
+#[pyfunction]
+#[pyo3(signature = (x, lower_q, upper_q, method = "r7"))]
+fn winsorize_bounds(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    lower_q: f64,
+    upper_q: f64,
+    method: &str,
+) -> PyResult<(f64, f64)> {
+    let xh = Array1F64::extract(x)?;
+    let xs = xh.as_slice()?;
+    let qm = parse_quantile_method(method)?;
+    py.detach(|| so_stats::winsorize_bounds(xs, lower_q, upper_q, qm))
+        .map_err(so_err_to_py)
+}
+
+/// Standardize `x` to z-scores `(x_i - mean) / std_dev(ddof)` (defaults to `ddof = 0`).
+#[pyfunction]
+#[pyo3(signature = (x, ddof = 0))]
+fn zscore<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    ddof: usize,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let xh = Array1F64::extract(x)?;
+    let xs = xh.as_slice()?;
+    let out = py
+        .detach(|| so_stats::zscore(xs, ddof))
+        .map_err(so_err_to_py)?;
+    Ok(vec_f64_to_pyarray1(py, out))
+}
+
+/// Standardize `x` using non-negative `weights` (optional Kish `reliability_weights` denominator).
+#[pyfunction]
+#[pyo3(signature = (x, weights, reliability_weights = false))]
+fn weighted_zscore<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    weights: &Bound<'py, PyAny>,
+    reliability_weights: bool,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let xh = Array1F64::extract(x)?;
+    let wh = Array1F64::extract(weights)?;
+    let xs = xh.as_slice()?;
+    let ws = wh.as_slice()?;
+    let out = py
+        .detach(|| so_stats::weighted_zscore(xs, ws, reliability_weights))
+        .map_err(so_err_to_py)?;
+    Ok(vec_f64_to_pyarray1(py, out))
+}
+
+/// Van der Waerden rank-based inverse-normal (Rank-Gauss) transformation.
+#[pyfunction]
+#[pyo3(signature = (x, method = "average"))]
+fn rank_gauss<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    method: &str,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let xh = Array1F64::extract(x)?;
+    let xs = xh.as_slice()?;
+    let tm = parse_tie_method(method)?;
+    let out = py
+        .detach(|| so_stats::rank_gauss(xs, tm))
+        .map_err(so_err_to_py)?;
+    Ok(vec_f64_to_pyarray1(py, out))
+}
+
+/// Sample covariance between `x` and `y` with denominator `n - ddof` (defaults to `ddof = 1`).
+#[pyfunction]
+#[pyo3(signature = (x, y, ddof = 1))]
+fn covariance(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    ddof: usize,
+) -> PyResult<f64> {
+    let xh = Array1F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let xs = xh.as_slice()?;
+    let ys = yh.as_slice()?;
+    py.detach(|| so_stats::covariance(xs, ys, ddof))
+        .map_err(so_err_to_py)
+}
+
+/// Closed-form scale- and shift-invariant 1D simple ordinary least squares (`y = intercept + slope * x`).
+#[pyfunction]
+fn ols_1d<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let xh = Array1F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let xs = xh.as_slice()?;
+    let ys = yh.as_slice()?;
+    let res = py
+        .detach(|| so_stats::ols_1d(xs, ys))
+        .map_err(so_err_to_py)?;
+    ols_1d_to_dict(py, res)
+}
+
+/// Closed-form scale- and shift-invariant weighted 1D simple linear regression.
+#[pyfunction]
+fn wls_1d<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    weights: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let xh = Array1F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let wh = Array1F64::extract(weights)?;
+    let xs = xh.as_slice()?;
+    let ys = yh.as_slice()?;
+    let ws = wh.as_slice()?;
+    let res = py
+        .detach(|| so_stats::wls_1d(xs, ys, ws))
+        .map_err(so_err_to_py)?;
+    ols_1d_to_dict(py, res)
+}
+
+/// Two-sided Wald z-test statistical power for `effect` with standard error `se` at level `alpha`.
+#[pyfunction]
+#[pyo3(signature = (effect, se, alpha = 0.05))]
+fn statistical_power(py: Python<'_>, effect: f64, se: f64, alpha: f64) -> PyResult<f64> {
+    py.detach(|| so_stats::statistical_power(effect, se, alpha))
+        .map_err(so_err_to_py)
+}
+
+// ============================================================================
 // Submodule registration
 // ============================================================================
 
@@ -3141,6 +3367,23 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(cohens_kappa, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fleiss_kappa, &sub)?)?;
     sub.add_function(wrap_pyfunction!(meta_analysis, &sub)?)?;
+    // Scalar descriptive, standardization, 1D regression & Wald power primitives
+    sub.add_function(wrap_pyfunction!(mean, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(variance, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(std_dev, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(median, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(iqr, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(mad, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(mean_abs_dev, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(quantile_sorted, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(winsorize_bounds, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(zscore, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(weighted_zscore, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(rank_gauss, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(covariance, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(ols_1d, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(wls_1d, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(statistical_power, &sub)?)?;
 
     parent.add_submodule(&sub)?;
     py.import("sys")?

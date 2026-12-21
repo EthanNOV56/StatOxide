@@ -9,8 +9,9 @@ Covers all remaining Tier-A rival-paired benchmark workloads across:
   - `so-reg`: `fit_gee`, `fit_mnlogit`, `fit_ordered`, `fit_negbin`, `fit_zip`,
     `fit_rlm`, `fit_mm`, `fit_glmm`, `fit_gam` (fixed-lambda vs `GLMGam` & GCV vs
     R `mgcv`), `fit_beta_reg`, `fit_rolling_ols`, `fit_recursive_ls`,
-    `fit_elastic_net` (20-lambda C/F-order vs `enet_path`), and
-    `fit_elastic_net_cv` (20-lambda 5-fold C/F-order vs `ElasticNetCV`)
+    `fit_elastic_net` (single-lambda C/F-order vs `ElasticNet`),
+    `fit_elastic_net_path` (20-lambda warm-started C/F-order vs `enet_path`),
+    and `fit_elastic_net_cv` (20-lambda 5-fold C/F-order vs `ElasticNetCV`)
   - `so-stats`: `anova_oneway`, `tukey_hsd`, `ks_2samp`, `kruskal_wallis`,
     `adjust_pvalues` (BH), `meta_analysis` (DL), and `shapiro_wilk`
 
@@ -750,14 +751,18 @@ def bench_rolling_and_recursive_ols_20k(rng: np.random.Generator) -> list[BenchR
 
 
 def bench_elastic_net_5k_dual_layout(rng: np.random.Generator) -> list[BenchRow]:
-    w_path_c = "reg.fit_elastic_net 20-lam (5k x 40, C)"
-    w_path_f = "reg.fit_elastic_net 20-lam (5k x 40, F)"
+    w_single_c = "reg.fit_elastic_net 1-lam (5k x 40, C)"
+    w_single_f = "reg.fit_elastic_net 1-lam (5k x 40, F)"
+    w_path_c = "reg.fit_elastic_net_path 20-lam (5k x 40, C)"
+    w_path_f = "reg.fit_elastic_net_path 20-lam (5k x 40, F)"
     w_cv_c = "reg.fit_elastic_net_cv 20-lam 5f (5k x 40, C)"
     w_cv_f = "reg.fit_elastic_net_cv 20-lam 5f (5k x 40, F)"
     try:
-        from sklearn.linear_model import ElasticNetCV, enet_path
+        from sklearn.linear_model import ElasticNet, ElasticNetCV, enet_path
     except ImportError as exc:
         return [
+            _skip_row(w_single_c, "sklearn.ElasticNet (C-order)", str(exc)),
+            _skip_row(w_single_f, "sklearn.ElasticNet (F-order)", str(exc)),
             _skip_row(w_path_c, "sklearn.enet_path (C-order)", str(exc)),
             _skip_row(w_path_f, "sklearn.enet_path (F-order)", str(exc)),
             _skip_row(w_cv_c, "sklearn.ElasticNetCV (C-order)", str(exc)),
@@ -779,18 +784,51 @@ def bench_elastic_net_5k_dual_layout(rng: np.random.Generator) -> list[BenchRow]
 
     rows: list[BenchRow] = []
 
-    # 1. 20-lambda grid via `fit_elastic_net` loop vs warm-started `sklearn.enet_path` (C & F)
+    # 1. Single-lambda `fit_elastic_net` vs `sklearn.ElasticNet` (C & F)
+    for w_name, or_name, x_mat in (
+        (w_single_c, "sklearn.ElasticNet (C-order)", x_c),
+        (w_single_f, "sklearn.ElasticNet (F-order)", x_f),
+    ):
+        t_so, r_so = _median_ms(
+            lambda xm=x_mat: so.reg.fit_elastic_net(
+                xm, y_raw, lam=0.05, alpha=0.5, fit_intercept=True, tol=1e-8
+            ),
+            warmup=1,
+            repeats=5,
+        )
+        t_sk, r_sk = _median_ms(
+            lambda xm=x_mat: ElasticNet(alpha=0.05, l1_ratio=0.5, fit_intercept=True, tol=1e-8).fit(
+                xm, y_raw
+            ),
+            warmup=1,
+            repeats=5,
+        )
+        diff = float(
+            max(
+                np.max(np.abs(r_so["coefficients"] - r_sk.coef_)),
+                abs(float(r_so["intercept"]) - float(r_sk.intercept_)),
+            )
+        )
+        rows.append(
+            _ok_row(
+                workload=w_name,
+                oracle_name=or_name,
+                statoxide_ms=t_so,
+                oracle_ms=t_sk,
+                max_abs_diff=diff,
+                note="single-lambda Gram CD vs sklearn.ElasticNet; max(|Δcoef|, |Δint|)",
+            )
+        )
+
+    # 2. Warm-started 20-lambda `fit_elastic_net_path` vs `sklearn.enet_path` (C & F)
     for w_name, or_name, x_mat in (
         (w_path_c, "sklearn.enet_path (C-order)", xc_cent),
         (w_path_f, "sklearn.enet_path (F-order)", xf_cent),
     ):
         t_so, r_so = _median_ms(
-            lambda xm=x_mat: [
-                so.reg.fit_elastic_net(
-                    xm, y_cent, lam=float(lv), alpha=0.5, fit_intercept=False, tol=1e-8
-                )
-                for lv in lams
-            ],
+            lambda xm=x_mat: so.reg.fit_elastic_net_path(
+                xm, y_cent, lambdas=lams, alpha=0.5, fit_intercept=False, tol=1e-8
+            ),
             warmup=1,
             repeats=5,
         )
@@ -799,7 +837,7 @@ def bench_elastic_net_5k_dual_layout(rng: np.random.Generator) -> list[BenchRow]
             warmup=1,
             repeats=5,
         )
-        so_coefs = np.column_stack([r["coefficients"] for r in r_so])
+        so_coefs = r_so["coefficients"].T
         diff = float(np.max(np.abs(so_coefs - sk_coefs)))
         rows.append(
             _ok_row(
@@ -808,11 +846,11 @@ def bench_elastic_net_5k_dual_layout(rng: np.random.Generator) -> list[BenchRow]
                 statoxide_ms=t_so,
                 oracle_ms=t_sk,
                 max_abs_diff=diff,
-                note="no Python path API: 20 cold calls vs warm enet_path",
+                note="warm-started Rust path (Gram CD + strong rules) vs enet_path",
             )
         )
 
-    # 2. Warm-started 20-lambda 5-fold CV (`fit_elastic_net_cv`) vs `sklearn.ElasticNetCV` (C & F)
+    # 3. Warm-started 20-lambda 5-fold CV (`fit_elastic_net_cv`) vs `sklearn.ElasticNetCV` (C & F)
     for w_name, or_name, x_mat in (
         (w_cv_c, "sklearn.ElasticNetCV (C-order)", x_c),
         (w_cv_f, "sklearn.ElasticNetCV (F-order)", x_f),

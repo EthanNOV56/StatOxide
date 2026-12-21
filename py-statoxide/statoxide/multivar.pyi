@@ -61,6 +61,7 @@ def fit_pls(
     max_iter: int = 500,
     tol: float = 1e-12,
     x_new: Any | None = None,
+    y_new: Any | None = None,
 ) -> dict[str, Any]: ...
 def fit_fast_ica(
     x: Any,
@@ -121,18 +122,40 @@ def fit_gmm(
     reg_covar: float = 1e-6,
     x_new: Any | None = None,
 ) -> dict[str, Any]: ...
+def gmm_score_samples(
+    x: Any,
+    weights: Any,
+    means: Any,
+    covariances: Any,
+    cov_type: str = "full",
+) -> Any: ...
 
 # High-dimensional shrinkage covariance & graphical lasso
-def ledoit_wolf_cov(x: Any) -> dict[str, Any]:
-    """Analytical Ledoit-Wolf (2004) optimal shrinkage covariance estimator (ML `1/n` convention).
+def ledoit_wolf_cov(x: Any, ddof: int | None = None) -> dict[str, Any]:
+    """Analytical Ledoit-Wolf (2004) optimal shrinkage covariance estimator.
 
-    Returns a dict with keys ``covariance`` (`(p, p)` array), ``shrinkage`` (`float` in `[0, 1]`),
-    and ``target_scale`` (`float`, `tr(S) / p`). On `p = 1`, exact/numerical isotropy
-    (`S = mu * I_p`), or all-constant columns, canonically reports ``shrinkage = 1.0``
-    (the continuous limit as anisotropy approaches `0+`, preserving non-singular Woodbury
-    diagonal shifts; ``scikit-learn`` reports ``0.0`` while returning the same covariance).
+    Uses the ML `1/n` convention by default (`ddof=None` or `0`), or the unbiased
+    `1/(n - 1)` convention when `ddof=1`. Returns a dict with keys ``covariance``
+    (`(p, p)` array), ``shrinkage`` (`float` in `[0, 1]`), and ``target_scale``
+    (`float`, `tr(S) / p`). On `p = 1`, exact/numerical isotropy (`S = mu * I_p`),
+    or all-constant columns, canonically reports ``shrinkage = 1.0`` (the continuous
+    limit as anisotropy approaches `0+`, preserving non-singular Woodbury diagonal
+    shifts; ``scikit-learn`` reports ``0.0`` while returning the same covariance).
     """
 
+def ledoit_wolf_cov_low_rank(x: Any, ddof: int | None = None) -> dict[str, Any]: ...
+def sample_cov_low_rank(x: Any, ddof: int = 1) -> Any: ...
+def ledoit_wolf_cov_pairwise_nan(
+    x: Any,
+    min_periods: int = 2,
+    ddof: int | None = None,
+    low_overlap: str | None = None,
+) -> dict[str, Any]: ...
+def ewma_cov(
+    x: Any,
+    half_life: float,
+    diag_shrinkage: float = 0.0,
+) -> Any: ...
 def oas_cov(x: Any) -> dict[str, Any]:
     """Oracle Approximating Shrinkage (Chen et al. 2010 Eq. 23, ML `1/n` convention).
 
@@ -160,6 +183,22 @@ def fit_bivariate_copula(
     n_samples: int | None = None,
     seed: int = 42,
 ) -> dict[str, Any]: ...
+def bivariate_copula_h_func(
+    u: Any,
+    v: Any,
+    family: str = "clayton",
+    theta: float | None = None,
+    rho: float | None = None,
+    df: float | None = None,
+) -> Any: ...
+def bivariate_copula_h_inv(
+    p: Any,
+    v: Any,
+    family: str = "clayton",
+    theta: float | None = None,
+    rho: float | None = None,
+    df: float | None = None,
+) -> Any: ...
 def fit_gaussian_copula(
     u: Any,
     n_samples: int | None = None,
@@ -203,7 +242,10 @@ def hill_estimator(x: Any, k: int) -> dict[str, Any]: ...
 def pickands_estimator(x: Any, k: int) -> dict[str, Any]: ...
 
 __all__ = [
+    "bivariate_copula_h_func",
+    "bivariate_copula_h_inv",
     "box_m_test",
+    "ewma_cov",
     "fit_bivariate_copula",
     "fit_cca",
     "fit_factor_analysis",
@@ -222,16 +264,20 @@ __all__ = [
     "fit_sparse_pca",
     "fit_student_t_copula",
     "fit_vine_copula",
+    "gmm_score_samples",
     "graphical_lasso",
     "henze_zirkler_test",
     "hill_estimator",
     "hotelling_t2_1samp",
     "hotelling_t2_2samp",
     "ledoit_wolf_cov",
+    "ledoit_wolf_cov_low_rank",
+    "ledoit_wolf_cov_pairwise_nan",
     "manova",
     "mardia_normality_test",
     "mean_residual_life",
     "oas_cov",
     "pickands_estimator",
     "pseudo_observations",
+    "sample_cov_low_rank",
 ]

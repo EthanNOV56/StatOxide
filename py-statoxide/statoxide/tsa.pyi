@@ -213,6 +213,13 @@ def fit_arima(
     exog_future: Any | None = None,
     alpha: float = 0.05,
 ) -> dict[str, Any]: ...
+def is_ar_stationary(phi: Any) -> bool: ...
+def hannan_rissanen_arma(
+    y: Any,
+    p: int = 1,
+    q: int = 1,
+    enforce_stability: bool = True,
+) -> dict[str, Any]: ...
 def fit_auto_arima(
     y: Any,
     max_p: int = 5,
@@ -336,6 +343,24 @@ def bns_jump_test(returns: Any) -> dict[str, Any]: ...
 def realized_kernel(returns: Any, bandwidth: int = 5) -> float: ...
 
 # Dependent time-series bootstrap, SPA & MCS
+def circular_block_bootstrap(
+    n: int,
+    block_len: int,
+    n_boot: int = 1000,
+    seed: int = 42,
+) -> npt.NDArray[np.int64]: ...
+def moving_block_bootstrap(
+    n: int,
+    block_len: int,
+    n_boot: int = 1000,
+    seed: int = 42,
+) -> npt.NDArray[np.int64]: ...
+def stationary_bootstrap(
+    n: int,
+    avg_block_len: float = 10.0,
+    n_boot: int = 1000,
+    seed: int = 42,
+) -> npt.NDArray[np.int64]: ...
 def stationary_bootstrap_mean_ci(
     x: Any,
     avg_block_len: float = 10.0,
@@ -387,6 +412,7 @@ __all__ = [
     "burg",
     "ccf",
     "cf_filter",
+    "circular_block_bootstrap",
     "circular_block_bootstrap_mean_ci",
     "classical_decompose",
     "df_gls_test",
@@ -408,13 +434,16 @@ __all__ = [
     "fit_var",
     "fit_vecm",
     "hamilton_filter",
+    "hannan_rissanen_arma",
     "hp_filter",
+    "is_ar_stationary",
     "johansen_test",
     "kalman_filter",
     "kalman_smoother",
     "kpss_test",
     "ljung_box_test",
     "model_confidence_set",
+    "moving_block_bootstrap",
     "moving_block_bootstrap_mean_ci",
     "mstl_decompose",
     "pacf",
@@ -426,6 +455,7 @@ __all__ = [
     "select_var_order",
     "simulation_smoother",
     "spa_test",
+    "stationary_bootstrap",
     "stationary_bootstrap_mean_ci",
     "stl_decompose",
     "variance_ratio_test",

@@ -7,7 +7,7 @@
 //! VAR/SVAR/Johansen/VECM/Local Projections, Markov regime-switching, GARCH/DCC
 //! volatility & realized measures, and stationary bootstrap / Hansen SPA / MCS tests.
 
-use numpy::{PyArray1, PyArrayMethods};
+use numpy::{PyArray1, PyArray2, PyArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyComplex, PyDict, PyList};
@@ -22,16 +22,16 @@ use so_tsa::{
     DecomposeKind, DecomposeResult, DfGlsResult, DfGlsTrend, DfmConfig, DfmFit, DynamicFactorModel,
     EngleGrangerResult, EtsConfig, EtsError, EtsFit, EtsModel, EtsSeasonal, EtsSpec, EtsTrend,
     ForecastResult, GarchConfig, GarchFit, GarchForecast, GarchModel, GrangerResult,
-    HamiltonFilterResult, InnovationDist, IrfBootstrapConfig, IrfResult, JohansenDetOrder,
-    JohansenResult, KalmanFilterResult, KalmanSmootherResult, KpssCriticalValues, KpssResult,
-    KpssTrend, LagSelection, LocalProjections, LocalProjectionsResult, MarkovSwitchingConfig,
-    MarkovSwitchingFit, MarkovSwitchingModel, McsConfig, McsResult, McsStat, MeanSpec, MstlConfig,
-    MstlResult, PhillipsOuliarisResult, PhillipsPerronResult, PoTestType, SeasonalOrder, SpaConfig,
-    SpaResult, SpectralDensity, StateInit, StateSpaceForecast, StateSpaceSpec, StlConfig, SvarFit,
-    SvarIdent, SvarModel, ThetaFit, ThetaModel, TimeMatrix, TimeVector, TrendCycleResult, UcConfig,
-    UcFit, UcLevel, UnobservedComponentsModel, VarFit, VarForecast, VarModel, VarOrderSelection,
-    VarTrend, VarianceRatioResult, VecmFit, VecmModel, VolForecastMethod, VolSpec, ZaBreak,
-    ZivotAndrewsResult,
+    HamiltonFilterResult, HannanRissanenFit, InnovationDist, IrfBootstrapConfig, IrfResult,
+    JohansenDetOrder, JohansenResult, KalmanFilterResult, KalmanSmootherResult, KpssCriticalValues,
+    KpssResult, KpssTrend, LagSelection, LocalProjections, LocalProjectionsResult,
+    MarkovSwitchingConfig, MarkovSwitchingFit, MarkovSwitchingModel, McsConfig, McsResult, McsStat,
+    MeanSpec, MstlConfig, MstlResult, PhillipsOuliarisResult, PhillipsPerronResult, PoTestType,
+    SeasonalOrder, SpaConfig, SpaResult, SpectralDensity, StateInit, StateSpaceForecast,
+    StateSpaceSpec, StlConfig, SvarFit, SvarIdent, SvarModel, ThetaFit, ThetaModel, TimeMatrix,
+    TimeVector, TrendCycleResult, UcConfig, UcFit, UcLevel, UnobservedComponentsModel, VarFit,
+    VarForecast, VarModel, VarOrderSelection, VarTrend, VarianceRatioResult, VecmFit, VecmModel,
+    VolForecastMethod, VolSpec, ZaBreak, ZivotAndrewsResult,
 };
 
 use crate::numpy_bridge::{
@@ -2154,6 +2154,40 @@ fn fit_arima<'py>(
     arima_fit_to_dict(py, fit, fc)
 }
 
+/// Schur–Cohn / step-down Levinson–Durbin stationarity criterion for an AR($p$) lag
+/// polynomial $\Phi(z) = 1 - \sum_{k=1}^p \phi_k z^k$.
+#[pyfunction]
+#[pyo3(signature = (phi,))]
+fn is_ar_stationary(py: Python<'_>, phi: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let ph = Array1F64::extract(phi)?;
+    let ps = ph.as_slice()?;
+    Ok(py.detach(|| so_tsa::is_ar_stationary(ps)))
+}
+
+/// Fast two-stage Hannan–Rissanen (1982) ARMA($p, q$) estimator via sequential pivoted QR.
+#[pyfunction]
+#[pyo3(signature = (y, p = 1, q = 1, enforce_stability = true))]
+fn hannan_rissanen_arma<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    p: usize,
+    q: usize,
+    enforce_stability: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let yh = Array1F64::extract(y)?;
+    let ys = yh.as_slice()?;
+    let fit: HannanRissanenFit = py
+        .detach(|| so_tsa::hannan_rissanen_arma(ys, p, q, enforce_stability))
+        .map_err(so_err_to_py)?;
+    let out = PyDict::new(py);
+    out.set_item("ar", vec_f64_to_pyarray1(py, fit.ar))?;
+    out.set_item("ma", vec_f64_to_pyarray1(py, fit.ma))?;
+    out.set_item("intercept", fit.intercept)?;
+    out.set_item("sigma2", fit.sigma2)?;
+    out.set_item("residuals", vec_f64_to_pyarray1(py, fit.residuals))?;
+    Ok(out)
+}
+
 /// Hyndman–Khandakar (2008) stepwise automatic ARIMA / SARIMA order selection & fitting.
 #[pyfunction]
 #[pyo3(signature = (
@@ -2976,6 +3010,78 @@ fn realized_kernel(py: Python<'_>, returns: &Bound<'_, PyAny>, bandwidth: usize)
 // 8. Dependent Time-Series Bootstrap, Hansen SPA & Model Confidence Set
 // ============================================================================
 
+fn vec_vec_usize_to_pyarray2<'py>(
+    py: Python<'py>,
+    rows: &[Vec<usize>],
+) -> PyResult<Bound<'py, PyArray2<i64>>> {
+    let nrows = rows.len();
+    let ncols = rows.first().map_or(0, Vec::len);
+    let mut flat = Vec::with_capacity(nrows * ncols);
+    for r in rows {
+        if r.len() != ncols {
+            return Err(PyValueError::new_err(format!(
+                "ragged 2D index output: expected row length {ncols}, got {}",
+                r.len()
+            )));
+        }
+        for &v in r {
+            flat.push(
+                i64::try_from(v)
+                    .map_err(|_| PyValueError::new_err(format!("index {v} exceeds i64::MAX")))?,
+            );
+        }
+    }
+    PyArray1::from_vec(py, flat).reshape([nrows, ncols])
+}
+
+/// Politis–Romano (1992) Circular Block Bootstrap deterministic `(n_boot, n)` index matrix.
+#[pyfunction]
+#[pyo3(signature = (n, block_len, n_boot = 1000, seed = 42))]
+fn circular_block_bootstrap<'py>(
+    py: Python<'py>,
+    n: usize,
+    block_len: usize,
+    n_boot: usize,
+    seed: u64,
+) -> PyResult<Bound<'py, PyArray2<i64>>> {
+    let samples = py
+        .detach(|| so_tsa::circular_block_bootstrap(n, block_len, n_boot, seed))
+        .map_err(so_err_to_py)?;
+    vec_vec_usize_to_pyarray2(py, &samples)
+}
+
+/// Künsch (1989) Moving Block Bootstrap deterministic `(n_boot, n)` index matrix.
+#[pyfunction]
+#[pyo3(signature = (n, block_len, n_boot = 1000, seed = 42))]
+fn moving_block_bootstrap<'py>(
+    py: Python<'py>,
+    n: usize,
+    block_len: usize,
+    n_boot: usize,
+    seed: u64,
+) -> PyResult<Bound<'py, PyArray2<i64>>> {
+    let samples = py
+        .detach(|| so_tsa::moving_block_bootstrap(n, block_len, n_boot, seed))
+        .map_err(so_err_to_py)?;
+    vec_vec_usize_to_pyarray2(py, &samples)
+}
+
+/// Politis–Romano (1994) Stationary Bootstrap deterministic `(n_boot, n)` index matrix.
+#[pyfunction]
+#[pyo3(signature = (n, avg_block_len = 10.0, n_boot = 1000, seed = 42))]
+fn stationary_bootstrap<'py>(
+    py: Python<'py>,
+    n: usize,
+    avg_block_len: f64,
+    n_boot: usize,
+    seed: u64,
+) -> PyResult<Bound<'py, PyArray2<i64>>> {
+    let samples = py
+        .detach(|| so_tsa::stationary_bootstrap(n, avg_block_len, n_boot, seed))
+        .map_err(so_err_to_py)?;
+    vec_vec_usize_to_pyarray2(py, &samples)
+}
+
 fn block_bootstrap_mean_ci_via_infer<F>(
     context: &str,
     xs: &[f64],
@@ -3242,6 +3348,8 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(fit_dfm, &sub)?)?;
     // ARIMA, ETS & Theta
     sub.add_function(wrap_pyfunction!(fit_arima, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(is_ar_stationary, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(hannan_rissanen_arma, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_auto_arima, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_ets, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_theta, &sub)?)?;
@@ -3262,6 +3370,9 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(bns_jump_test, &sub)?)?;
     sub.add_function(wrap_pyfunction!(realized_kernel, &sub)?)?;
     // Dependent time-series bootstrap, SPA & MCS
+    sub.add_function(wrap_pyfunction!(circular_block_bootstrap, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(moving_block_bootstrap, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(stationary_bootstrap, &sub)?)?;
     sub.add_function(wrap_pyfunction!(stationary_bootstrap_mean_ci, &sub)?)?;
     sub.add_function(wrap_pyfunction!(circular_block_bootstrap_mean_ci, &sub)?)?;
     sub.add_function(wrap_pyfunction!(moving_block_bootstrap_mean_ci, &sub)?)?;

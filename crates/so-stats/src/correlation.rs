@@ -2762,4 +2762,71 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn cov_and_corr_matrix_row_major_col_major_parity() -> SoResult<()> {
+        let n = 64usize;
+        let p = 5usize;
+        let mut row_buf = vec![0.0_f64; n * p];
+        for i in 0..n {
+            let t = (i as f64) * 0.17;
+            row_buf[i * p] = t.sin() + 0.15 * (i as f64);
+            row_buf[i * p + 1] = (1.3 * t).cos() - 0.08 * (i as f64);
+            row_buf[i * p + 2] = 0.6 * row_buf[i * p] - 0.35 * row_buf[i * p + 1] + (0.7 * t).sin();
+            row_buf[i * p + 3] = 1.0e8 + 0.25 * row_buf[i * p + 1] + (0.4 * t).cos();
+            row_buf[i * p + 4] = 1.0e-8 * (row_buf[i * p] + 0.5 * (0.9 * t).sin());
+        }
+        let mut col_buf = vec![0.0_f64; n * p];
+        for j in 0..p {
+            for i in 0..n {
+                col_buf[j * n + i] = row_buf[i * p + j];
+            }
+        }
+
+        let x_rm = mat_ref_row_major(&row_buf, n, p)?;
+        let x_cm = mat_ref_col_major(&col_buf, n, p)?;
+
+        for ddof in [0usize, 1usize] {
+            let cov_rm = cov_matrix(x_rm, ddof)?;
+            let cov_cm = cov_matrix(x_cm, ddof)?;
+            assert_eq!(cov_rm.nrows(), p);
+            assert_eq!(cov_rm.ncols(), p);
+            for a in 0..p {
+                for b in 0..p {
+                    let scale = (cov_cm[(a, a)] * cov_cm[(b, b)]).sqrt().max(1e-300);
+                    let diff = (cov_rm[(a, b)] - cov_cm[(a, b)]).abs();
+                    assert!(
+                        diff <= 1e-13 * scale,
+                        "cov_matrix RowMajor vs ColMajor mismatch at ({a},{b}) ddof={ddof}: rm={}, cm={}",
+                        cov_rm[(a, b)],
+                        cov_cm[(a, b)]
+                    );
+                    assert_eq!(cov_rm[(a, b)].to_bits(), cov_rm[(b, a)].to_bits());
+                    assert_eq!(cov_cm[(a, b)].to_bits(), cov_cm[(b, a)].to_bits());
+                }
+            }
+        }
+
+        let corr_rm = corr_matrix(x_rm)?;
+        let corr_cm = corr_matrix(x_cm)?;
+        assert_eq!(corr_rm.nrows(), p);
+        assert_eq!(corr_rm.ncols(), p);
+        for a in 0..p {
+            assert_eq!(corr_rm[(a, a)], 1.0);
+            assert_eq!(corr_cm[(a, a)], 1.0);
+            for b in 0..p {
+                let diff = (corr_rm[(a, b)] - corr_cm[(a, b)]).abs();
+                assert!(
+                    diff <= 1e-14,
+                    "corr_matrix RowMajor vs ColMajor mismatch at ({a},{b}): rm={}, cm={}",
+                    corr_rm[(a, b)],
+                    corr_cm[(a, b)]
+                );
+                assert_eq!(corr_rm[(a, b)].to_bits(), corr_rm[(b, a)].to_bits());
+                assert_eq!(corr_cm[(a, b)].to_bits(), corr_cm[(b, a)].to_bits());
+            }
+        }
+
+        Ok(())
+    }
 }

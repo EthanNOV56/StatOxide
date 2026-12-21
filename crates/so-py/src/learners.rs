@@ -19,6 +19,7 @@ use so_learners::{
 };
 use so_reg::RidgeCvCriterion;
 
+use crate::causal::parse_regressor_opt;
 use crate::numpy_bridge::{
     Array1F64, extract_design_2d, extract_i64_vec, mat_to_pyarray2, vec_f64_to_pyarray1,
     vec_i64_to_pyarray1, vec_usize_to_pyarray1,
@@ -1467,6 +1468,97 @@ fn fit_grf_causal_forest(
     Ok(PyGrfCausalForest { inner })
 }
 
+/// Fit an honest Generalized Random Forest Causal Forest using caller-supplied nuisance
+/// learners (`y_learner` for `E[Y | X]` and `w_learner` for `E[W | X]`) across `n_folds`
+/// deterministic cross-fitting folds.
+///
+/// Each learner may be a pure-Rust string spec (`"ridge"`, `"lasso"`, `"elastic_net"`,
+/// `"spline"`, `"tree"`, `"rf"`, `"honest_rf"`, `"gbdt"`), a hyperparameter config dict
+/// (e.g. `{"kind": "ridge", "lam": 1.0}`), or any scikit-learn-compatible Python regressor /
+/// zero-argument factory implementing `.fit(X, y)` and `.predict(X)`.
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    w,
+    y_learner = None,
+    w_learner = None,
+    n_folds = 5,
+    n_trees = 200,
+    sample_fraction = 0.5,
+    honesty = true,
+    honesty_fraction = 0.5,
+    min_node_size = 5,
+    max_depth = None,
+    mtry = None,
+    alpha_imbalance = 0.05,
+    num_groups = 50,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches GrfCausalForest::fit_with_nuisance learner, cross-fitting, and GrfConfig surface"
+)]
+fn fit_grf_causal_forest_with_nuisance(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    w: &Bound<'_, PyAny>,
+    y_learner: Option<&Bound<'_, PyAny>>,
+    w_learner: Option<&Bound<'_, PyAny>>,
+    n_folds: usize,
+    n_trees: usize,
+    sample_fraction: f64,
+    honesty: bool,
+    honesty_fraction: f64,
+    min_node_size: usize,
+    max_depth: Option<usize>,
+    mtry: Option<usize>,
+    alpha_imbalance: f64,
+    num_groups: usize,
+    seed: u64,
+) -> PyResult<PyGrfCausalForest> {
+    if n_folds < 2 {
+        return Err(PyValueError::new_err(format!(
+            "fit_grf_causal_forest_with_nuisance: `n_folds` must be at least 2, got {n_folds}"
+        )));
+    }
+    let xh = extract_design_2d(x)?;
+    let yh = Array1F64::extract(y)?;
+    let wh = Array1F64::extract(w)?;
+    let xr = xh.as_mat_ref()?;
+    let ys = yh.as_slice()?;
+    let ws = wh.as_slice()?;
+    let y_reg = parse_regressor_opt(y_learner, "honest_rf")?;
+    let w_reg = parse_regressor_opt(w_learner, "honest_rf")?;
+    let cfg = build_grf_config(
+        n_trees,
+        sample_fraction,
+        honesty,
+        honesty_fraction,
+        min_node_size,
+        max_depth,
+        mtry,
+        alpha_imbalance,
+        num_groups,
+        seed,
+    );
+    let inner = py
+        .detach(|| {
+            GrfCausalForest::fit_with_nuisance(
+                xr,
+                ys,
+                ws,
+                y_reg.as_ref(),
+                w_reg.as_ref(),
+                n_folds,
+                &cfg,
+            )
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyGrfCausalForest { inner })
+}
+
 /// Fitted GRF Instrumental Variable Forest for heterogeneous LATE (`so_learners::GrfIvForest`).
 #[pyclass(frozen, name = "GrfIvForest", module = "statoxide.learners")]
 struct PyGrfIvForest {
@@ -2360,6 +2452,7 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(fit_grf_regression_forest, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_grf_quantile_forest, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_grf_causal_forest, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_grf_causal_forest_with_nuisance, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_grf_iv_forest, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_ridge_learner, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_elastic_net_learner, &sub)?)?;

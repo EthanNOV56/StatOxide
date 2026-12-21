@@ -169,13 +169,22 @@ pub mod prelude {
 
     #[cfg(feature = "optim")]
     pub use so_optim::{
-        Bounds, CenteredGramStats, CoordinateDescentConfig, DiffObjective, ElasticNetPathResult,
-        ElasticNetResult, GramAccumulator, GramSufficientStats, IpmConfig, LbfgsConfig,
-        OptimConfig, OptimResult, OptimStatus, ScalarObjective, StandardizedColumns,
-        TwiceDiffObjective, ValidatedGram, center_gram_sufficient_stats, compute_gram_lambda_max,
-        log_lambda_grid, project_box_simplex, project_box_simplex_in_place,
-        solve_elastic_net_gram_cd, solve_elastic_net_gram_path,
-        solve_non_negative_gram_ridge_active_set, standardize_columns, unscale_elastic_net,
+        ArmijoConfig, Bounds, CenteredGramStats, CoordinateDescentConfig, DiffObjective,
+        ElasticNetPathResult, ElasticNetResult, FiniteDiffObjective, FistaConfig, GramAccumulator,
+        GramSufficientStats, IpmConfig, IrlsConfig, IrlsModel, IrlsResult, LbfgsConfig,
+        LeastSquaresObjective, LevenbergMarquardtConfig, LineSearchPoint, LineSearchResult,
+        LpResult, NelderMeadConfig, OptimConfig, OptimResult, OptimStatus, PowellConfig, QpResult,
+        QuantileLpResult, ScalarObjective, StandardizedColumns, TrustRegionConfig,
+        TwiceDiffObjective, ValidatedGram, WolfeConfig, armijo_backtracking, brent_min,
+        brent_min_try, brent_root, brent_root_try, center_gram_sufficient_stats,
+        compute_gram_lambda_max, compute_lambda_max, golden_section_min, golden_section_min_try,
+        log_lambda_grid, minimize_bfgs, minimize_fista, minimize_lbfgs, minimize_lbfgs_b,
+        minimize_levenberg_marquardt, minimize_trust_region_ncg, nelder_mead, powell,
+        project_box_simplex, project_box_simplex_in_place, project_simplex,
+        project_simplex_in_place, solve_elastic_net_cd, solve_elastic_net_gram_cd,
+        solve_elastic_net_gram_path, solve_elastic_net_path, solve_irls, solve_lp,
+        solve_non_negative_gram_ridge_active_set, solve_qp, solve_quantile_lp, standardize_columns,
+        strong_wolfe_line_search, unscale_elastic_net,
     };
 
     #[cfg(feature = "dist")]
@@ -187,7 +196,7 @@ pub mod prelude {
     #[cfg(feature = "formula")]
     pub use so_formula::{
         BSplineBasis, ContrastKind, DesignMatrix, Formula, FormulaEncoding, NaturalSplineBasis,
-        PolyState,
+        PolyState, contrast_matrix,
     };
 
     #[cfg(feature = "infer")]
@@ -229,21 +238,26 @@ pub mod prelude {
     #[cfg(feature = "reg")]
     pub use so_reg::{
         AnovaLmResult, AnovaLmRow, BetaLink, BetaRegConfig, BetaRegFit, BetaRegModel, ClusterSpec,
-        Cr0Estimability, DebiasedLasso, DebiasedLassoConfig, DebiasedLassoFit, DesignColumn,
-        DiscreteConfig, ElasticNetCvFit, ElasticNetModel, GamConfig, GamFit, GamModel, GeeConfig,
-        GeeFit, GeeModel, GlmConfig, GlmFamily, GlmFit, GlmLink, GlmModel, GlmmConfig, GlmmFamily,
-        GlmmFit, GlmmModel, GlsModel, GlsarModel, HeckmanTwoStep, HurdleModel, LinearFit,
-        LinearPrediction, LmmConfig, LmmFit, LmmModel, LogitModel, LogitStage, MmEstimator,
-        MultinomialLogit, NegBinModel, OlsModel, OlsStage, OrderedLink, OrderedModel, ProbitModel,
-        QuantRegConfig, QuantRegFit, QuantRegModel, RecursiveLs, RecursiveLsResult,
-        RidgeCvCriterion, RidgeCvFit, RidgeFit, RidgeGramFit, RidgeModel, RlmConfig, RlmCovType,
-        RlmFit, RlmModel, RobustNorm, RollingOls, RollingOlsConfig, RollingOlsResult,
-        SmoothingSpline, TobitModel, VcovRequest, WildBootstrapConfig, WlsModel,
-        WorkingCorrelation, ZeroInflatedKind, ZeroInflatedModel, anova_lm_nested,
-        check_design_cr0_estimability, compute_cr2_vcov, compute_linear_sandwich_vcov,
-        compute_sandwich_vcov, covratio, default_ridge_lambdas, dfbetas,
-        internally_studentized_residuals, lowess, solve_ridge_gram, solve_ridge_gram_path,
-        theil_sen_1d, wild_cluster_bootstrap,
+        Cr0Estimability, DebiasedLasso, DebiasedLassoConfig, DebiasedLassoFit, DeltaMethodResult,
+        DesignColumn, DiscreteConfig, ElasticNetCvFit, ElasticNetModel, GamConfig, GamFit,
+        GamModel, GeeConfig, GeeFit, GeeModel, GlmConfig, GlmFamily, GlmFit, GlmLink, GlmModel,
+        GlmmConfig, GlmmFamily, GlmmFit, GlmmModel, GlsModel, GlsarModel, HeckmanTwoStep,
+        HurdleKind, HurdleModel, KernelReg, KernelRegFit, KernelRegKind, LinearFit,
+        LinearPrediction, LmFTestResult, LmmConfig, LmmFit, LmmModel, LogitModel, LogitStage,
+        LowessResult, MarginalEffectKind, MarginalEffectsResult, MmEstimator, MultinomialLogit,
+        NegBinModel, OlsModel, OlsStage, OrderedLink, OrderedModel, PenalizedLogitConfig,
+        PenalizedLogitFit, PenalizedLogitModel, ProbitModel, QuantRegConfig, QuantRegFit,
+        QuantRegModel, QuantRegSeMethod, RecursiveLs, RecursiveLsResult, RestrictedLsFit,
+        RestrictedLsModel, RidgeCvCriterion, RidgeCvFit, RidgeFit, RidgeGramFit, RidgeModel,
+        RlmConfig, RlmCovType, RlmFit, RlmModel, RobustNorm, RollingOls, RollingOlsConfig,
+        RollingOlsResult, ScaleEstimator, ScaleMethod, SmoothKernel, SmoothingSpline,
+        SmoothingSplineFit, TheilSenResult, TobitModel, VcovRequest, WildBootstrapConfig,
+        WildBootstrapWeight, WlsModel, WorkingCorrelation, ZeroInflatedKind, ZeroInflatedModel,
+        anova_lm_nested, breusch_godfrey_test, breusch_pagan_test, check_design_cr0_estimability,
+        chow_test, compute_cr2_vcov, compute_linear_sandwich_vcov, compute_sandwich_vcov, covratio,
+        default_ridge_lambdas, delta_method, dfbetas, durbin_watson, goldfeld_quandt_test,
+        internally_studentized_residuals, likelihood_ratio_test, lowess, ramsey_reset_test,
+        solve_ridge_gram, solve_ridge_gram_path, theil_sen_1d, white_test, wild_cluster_bootstrap,
     };
 
     #[cfg(feature = "panel")]
@@ -348,9 +362,9 @@ pub mod prelude {
         BivariateCopula, BivariateCopulaFamily, BoxMResult, CanonicalTest, Cca, EvtMethod,
         FactorAnalysis, FactorAnalysisConfig, FactorMethod, FactorRotation, FactorScoreMethod,
         FastIca, FastIcaConfig, GaussianCopula, GaussianMixture, GevFit, GmmConfig, GmmCovType,
-        GpdFit, GraphicalLassoResult, HenzeZirklerResult, HotellingResult, IcaAlgorithm, IcaFun,
-        LdaModel, LowOverlapPolicy, LowRankLedoitWolfResult, ManovaResult, ManovaStat,
-        MardiaTestResult, MeanResidualLifePoint, ModificationIndex, Pca, PlsRegression,
+        GmmFitEvaluation, GpdFit, GraphicalLassoResult, HenzeZirklerResult, HotellingResult,
+        IcaAlgorithm, IcaFun, LdaModel, LowOverlapPolicy, LowRankLedoitWolfResult, ManovaResult,
+        ManovaStat, MardiaTestResult, MeanResidualLifePoint, ModificationIndex, Pca, PlsRegression,
         ProbabilisticPca, QdaModel, RandomizedPca, ReturnLevelResult, SemConfig, SemEstimator,
         SemFit, SemFitIndices, SemFormula, SemModel, SemModelSpec, SemOperator, SemParamEstimate,
         SemSeKind, SemTerm, ShrinkageCovResult, SparsePca, StudentTCopula, TailIndexEstimate,
@@ -372,11 +386,13 @@ pub mod prelude {
         PathfinderConfig, PathfinderResult, PosteriorSummary, PredictiveSamples, PsisLooResult,
         RvHandle, RvVecHandle, SampleStats, SavageDickeyResult, SigmaPrior, SliceConfig, SmcConfig,
         SmcKernel, SmcResult, SmcTarget, WaicResult, WeightMethod, bayes_factor,
-        bayesian_linear_regression, bayesian_logistic_regression, bfmi_per_chain, compare_models,
-        ess_bulk, ess_tail, eti, fit_advi, fit_hierarchical_normal, fit_laplace, fit_pathfinder,
-        hdi, hierarchical_normal_model, hierarchical_normal_model_configured, mcse_mean, mcse_sd,
-        psis_loo, psis_smooth_log_weights, r_hat, sample_hmc, sample_metropolis, sample_nuts,
-        sample_slice, sample_smc, savage_dickey_bf, summarize, waic,
+        bayesian_linear_regression, bayesian_logistic_regression, bfmi_per_chain,
+        bfmi_per_chain_matrix, compare_models, ess_bulk, ess_bulk_matrix, ess_tail,
+        ess_tail_matrix, eti, fit_advi, fit_hierarchical_normal, fit_laplace, fit_pathfinder, hdi,
+        hierarchical_normal_model, hierarchical_normal_model_configured, mcse_mean,
+        mcse_mean_matrix, mcse_sd, mcse_sd_matrix, psis_loo, psis_smooth_log_weights, r_hat,
+        r_hat_matrix, sample_hmc, sample_metropolis, sample_nuts, sample_slice, sample_smc,
+        savage_dickey_bf, summarize, waic,
     };
 }
 

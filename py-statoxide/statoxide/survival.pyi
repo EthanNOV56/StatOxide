@@ -12,6 +12,13 @@ def kaplan_meier(
     eval_times: Any | None = None,
     rmst_tau: float | None = None,
 ) -> dict[str, Any]: ...
+def kaplan_meier_life_table(
+    time: Any,
+    event: Any,
+    weights: Any | None = None,
+    alpha: float = 0.05,
+    ci_method: str = "loglog",
+) -> list[dict[str, Any]]: ...
 def nelson_aalen(
     time: Any,
     event: Any,
@@ -180,6 +187,7 @@ def uno_c_index(
     tau: float | None = None,
 ) -> float:
     """Uno et al. (2011) IPCW C-index (higher `risk_scores` = higher hazard)."""
+
 def ipcw_brier_score(
     train_time: Any,
     train_event: Any,
@@ -221,6 +229,7 @@ __all__ = [
     "integrated_brier_score",
     "ipcw_brier_score",
     "kaplan_meier",
+    "kaplan_meier_life_table",
     "logrank_test",
     "logrank_trend_test",
     "nelson_aalen",

@@ -2,6 +2,57 @@
 
 from typing import Any
 
+import numpy as np
+import numpy.typing as npt
+
+class PreparedFeOls:
+    """Prepared multi-way HDFE Panel OLS / WLS design handle reusable across outcomes."""
+
+    @property
+    def n_obs_input(self) -> int: ...
+    @property
+    def n_obs(self) -> int: ...
+    @property
+    def n_features(self) -> int: ...
+    @property
+    def n_singletons_dropped(self) -> int: ...
+    @property
+    def rank(self) -> int: ...
+    @property
+    def absorbed_dof(self) -> int: ...
+    @property
+    def connected_components(self) -> int: ...
+    @property
+    def hdfe_tol(self) -> float: ...
+    @property
+    def active_mask(self) -> npt.NDArray[np.bool_]: ...
+    def fit_outcome(
+        self,
+        y: Any,
+        vcov: str | None = None,
+        clusters: Any | None = None,
+        time_ids: Any | None = None,
+        hac_lags: int | None = None,
+        hac_kernel: str = "bartlett",
+        small_sample_correction: bool = True,
+        clip_psd: bool = True,
+        wald_r: Any | None = None,
+        wald_q: Any | None = None,
+    ) -> dict[str, Any]: ...
+    def fit_outcomes(
+        self,
+        ys: Any,
+        vcov: str | None = None,
+        clusters: Any | None = None,
+        time_ids: Any | None = None,
+        hac_lags: int | None = None,
+        hac_kernel: str = "bartlett",
+        small_sample_correction: bool = True,
+        clip_psd: bool = True,
+        wald_r: Any | None = None,
+        wald_q: Any | None = None,
+    ) -> list[dict[str, Any]]: ...
+
 # Panel linear & dynamic GMM
 def fit_fe_ols(
     y: Any,
@@ -24,6 +75,46 @@ def fit_fe_ols(
     wald_r: Any | None = None,
     wald_q: Any | None = None,
 ) -> dict[str, Any]: ...
+def prepare_fe_ols(
+    x: Any,
+    fe_groups: Any | None = None,
+    vcov: str = "homoskedastic",
+    clusters: Any | None = None,
+    time_ids: Any | None = None,
+    hac_lags: int | None = None,
+    hac_kernel: str = "bartlett",
+    small_sample_correction: bool = True,
+    clip_psd: bool = True,
+    weights: Any | None = None,
+    drop_singletons: bool = True,
+    nested_fe_dof_adjust: bool = True,
+    hdfe_tol: float = 1e-10,
+    hdfe_max_iter: int = 10000,
+    alpha: float = 0.05,
+    col_names: list[str] | None = None,
+) -> PreparedFeOls: ...
+def fit_fe_ols_multi(
+    ys: Any,
+    x: Any,
+    fe_groups: Any | None = None,
+    vcov: str = "homoskedastic",
+    clusters: Any | None = None,
+    time_ids: Any | None = None,
+    hac_lags: int | None = None,
+    hac_kernel: str = "bartlett",
+    small_sample_correction: bool = True,
+    clip_psd: bool = True,
+    weights: Any | None = None,
+    drop_singletons: bool = True,
+    nested_fe_dof_adjust: bool = True,
+    hdfe_tol: float = 1e-10,
+    hdfe_max_iter: int = 10000,
+    alpha: float = 0.05,
+    col_names: list[str] | None = None,
+    missing: str = "raise",
+    wald_r: Any | None = None,
+    wald_q: Any | None = None,
+) -> list[dict[str, Any]]: ...
 def fit_fe_ols_formula(
     formula: str,
     data: Any,
@@ -359,6 +450,7 @@ def fit_rdd(
 def rdd_density_test(running_var: Any, cutoff: float = 0.0) -> dict[str, Any]: ...
 
 __all__ = [
+    "PreparedFeOls",
     "fit_augmented_synth",
     "fit_between",
     "fit_borusyak_imputation",
@@ -368,6 +460,7 @@ __all__ = [
     "fit_fama_macbeth",
     "fit_fe_ols",
     "fit_fe_ols_formula",
+    "fit_fe_ols_multi",
     "fit_first_difference",
     "fit_iv",
     "fit_iv_formula",
@@ -384,5 +477,6 @@ __all__ = [
     "iv_c_statistic",
     "iv_endogeneity_c_statistic",
     "pesaran_cd_test",
+    "prepare_fe_ols",
     "rdd_density_test",
 ]

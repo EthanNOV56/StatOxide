@@ -39,9 +39,9 @@ pub use bessel::{
 pub use beta::{betainc, betaincc, betainccinv, betaincinv};
 pub use erf::{
     erf, erfc, erfcinv, erfcx, erfinv, log_ndtr, log_norm_sf, ndtri_exp, norm_cdf, norm_isf,
-    norm_pdf, norm_ppf, norm_sf, owens_t,
+    norm_pdf, norm_ppf, norm_ppf_slice, norm_sf, owens_t,
 };
-pub use fft::{Complex64, autocovariance_fft, fft, ifft, rfft};
+pub use fft::{Complex64, autocovariance_fft, correlate_fft_lags, fft, ifft, rfft};
 pub use gamma::{
     beta, digamma, gammainc, gammaincc, gammainccinv, gammaincinv, lbeta, lgamma, lgamma_sign,
     ln_binomial, ln_factorial, polygamma, tgamma, trigamma,

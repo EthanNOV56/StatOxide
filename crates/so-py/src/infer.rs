@@ -12,7 +12,10 @@
 
 use std::collections::HashMap;
 
-use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArrayDyn};
+use numpy::{
+    PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn,
+    PyUntypedArrayMethods,
+};
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{
@@ -22,11 +25,11 @@ use so_causal::{DmlConfig, DmlIrm, DmlPlr};
 use so_core::{ColumnView, ConfInt, HacKernel, OwnedColumn, SoError, SoResult, Table};
 use so_formula::{ArithExpr, Factor, Formula};
 use so_infer::{
-    BootstrapCiMethod, BootstrapEstimate, BootstrapStatus, Cr0RestrictionKind, DenominatorCheck,
-    Estimate, EvidenceReport, Explanation, GeneratedColumn, HacBandwidth, HacSpec, Inference,
-    InferenceRequest, InferenceStatus, InferenceVcov, LeafInfo, PosteriorEstimate,
-    PosteriorIntervalKind, PosteriorStatus, ResamplingPlan, ResamplingScheme, Rows, Sample,
-    TimeBlockKind,
+    BootstrapCiMethod, BootstrapEstimate, BootstrapJointEstimate, BootstrapStatus,
+    Cr0RestrictionKind, DenominatorCheck, Estimate, EvidenceReport, Explanation, GeneratedColumn,
+    HacBandwidth, HacSpec, Inference, InferenceRequest, InferenceStatus, InferenceVcov, LeafInfo,
+    PosteriorEstimate, PosteriorIntervalKind, PosteriorStatus, ResamplingPlan, ResamplingScheme,
+    Rows, Sample, TimeBlockKind,
 };
 use so_panel::{FeOlsConfig, FeOlsModel, PreparedFeOls};
 use so_reg::{DesignColumn, LogitModel, LogitStage, OlsModel, OlsStage};
@@ -41,8 +44,8 @@ use so_tsa::{bootstrap_acf_with_plan, bootstrap_sharpe_with_plan};
 use crate::arrow_bridge::extract_table;
 use crate::causal::{parse_classifier_opt, parse_irm_score, parse_plr_score, parse_regressor_opt};
 use crate::numpy_bridge::{
-    Array1F64, Array2F64, extract_bool_vec, extract_design_2d, extract_usize_vec,
-    reject_numpy_masked,
+    Array1F64, Array2F64, extract_bool_vec, extract_design_2d, extract_usize_vec, mat_to_pyarray2,
+    reject_numpy_masked, vec_f64_to_pyarray1,
 };
 use crate::panel::extract_fe_groups_opt;
 use crate::so_err_to_py;
@@ -4151,6 +4154,28 @@ impl PyResamplingPlan {
         })
     }
 
+    /// Bootstrap full-rank OLS directly on design matrix `x` and response vector `y` aligned
+    /// with this plan, returning the full joint [`BootstrapJointEstimate`] across all coefficients.
+    #[pyo3(signature = (x, y))]
+    fn ols_joint_xy(
+        &self,
+        py: Python<'_>,
+        x: &Bound<'_, PyAny>,
+        y: &Bound<'_, PyAny>,
+    ) -> PyResult<PyBootstrapJointEstimate> {
+        validate_numeric_py_input(x, "x")?;
+        validate_numeric_py_input(y, "y")?;
+        let x_arr = Array2F64::extract(x)?;
+        let y_arr = Array1F64::extract(y)?;
+        let x_ref = x_arr.as_mat_ref()?;
+        let y_slice = y_arr.as_slice()?;
+        let plan = self.inner.clone();
+        let inner = py
+            .detach(|| OlsModel::bootstrap_with_plan(x_ref, y_slice, &plan))
+            .map_err(so_err_to_py)?;
+        Ok(PyBootstrapJointEstimate { inner })
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "ResamplingPlan(scheme={:?}, n_units={}, n_replicates={}, seed={})",
@@ -4406,6 +4431,202 @@ impl PyBootstrapEstimate {
             self.label,
             self.inner.estimate(),
             bootstrap_status_str(self.inner.status()),
+            self.inner.plan().n_replicates()
+        )
+    }
+}
+
+/// Multi-parameter bootstrap estimate bound to a shared nominal [`ResamplingPlan`].
+///
+/// Retains a $p$-vector point estimate, a $(B, p)$ replicate matrix, and an optional
+/// $(U, p)$ delete-1 jackknife matrix so callers can compute the $p \times p$ bootstrap
+/// covariance matrix (`vcov()`), per-parameter standard errors (`std_errors()`), and
+/// paired scalar components (`component(index)`) or linear contrasts (`contrast(weights)`).
+#[pyclass(
+    frozen,
+    skip_from_py_object,
+    name = "BootstrapJointEstimate",
+    module = "statoxide.infer"
+)]
+#[derive(Clone)]
+struct PyBootstrapJointEstimate {
+    inner: BootstrapJointEstimate,
+}
+
+#[pymethods]
+impl PyBootstrapJointEstimate {
+    /// Construct a validated [`BootstrapJointEstimate`] from a [`ResamplingPlan`], 1D
+    /// `estimates` of length `p`, 2D `replicates` of shape `(n_replicates, p)`, optional 2D
+    /// `jackknife_loo` of shape `(n_jackknife_units, p)`, and optional `col_names`.
+    #[staticmethod]
+    #[pyo3(
+        signature = (plan, estimates, replicates, jackknife_loo = None, col_names = None),
+        text_signature = "(plan, estimates, replicates, jackknife_loo=None, col_names=None)"
+    )]
+    fn from_replicates(
+        py: Python<'_>,
+        plan: &PyResamplingPlan,
+        estimates: &Bound<'_, PyAny>,
+        replicates: &Bound<'_, PyAny>,
+        jackknife_loo: Option<&Bound<'_, PyAny>>,
+        col_names: Option<Vec<String>>,
+    ) -> PyResult<Self> {
+        validate_numeric_py_input(estimates, "estimates")?;
+        validate_numeric_py_input(replicates, "replicates")?;
+        let est_arr = Array1F64::extract(estimates)?;
+        let est_slice = est_arr.as_slice()?;
+        let reps_arr = Array2F64::extract(replicates)?;
+        let reps_ref = reps_arr.as_mat_ref()?;
+        let p = est_slice.len();
+        let b_len = plan.inner.n_replicates();
+        if reps_ref.nrows() != b_len || reps_ref.ncols() != p {
+            return Err(so_err_to_py(SoError::DimensionMismatch {
+                context: format!(
+                    "BootstrapJointEstimate.from_replicates replicates shape (expected ({b_len}, {p}), got ({}, {}))",
+                    reps_ref.nrows(),
+                    reps_ref.ncols()
+                ),
+                expected: b_len.saturating_mul(p),
+                actual: reps_ref.nrows().saturating_mul(reps_ref.ncols()),
+            }));
+        }
+        let loo_arr = match jackknife_loo {
+            Some(obj) if !obj.is_none() => {
+                validate_numeric_py_input(obj, "jackknife_loo")?;
+                Some(Array2F64::extract(obj)?)
+            }
+            _ => None,
+        };
+        let loo_ref = match loo_arr.as_ref() {
+            Some(a) => {
+                let m = a.as_mat_ref()?;
+                if m.ncols() != p {
+                    return Err(so_err_to_py(SoError::DimensionMismatch {
+                        context: "BootstrapJointEstimate.from_replicates jackknife_loo columns"
+                            .to_owned(),
+                        expected: p,
+                        actual: m.ncols(),
+                    }));
+                }
+                Some(m)
+            }
+            None => None,
+        };
+        let plan_inner = plan.inner.clone();
+        let est_vec = est_slice.to_vec();
+        let inner = py
+            .detach(|| {
+                let reps_flat = so_linalg::mat_to_row_major(reps_ref);
+                let loo_flat = loo_ref.map(so_linalg::mat_to_row_major);
+                BootstrapJointEstimate::from_replicates(
+                    plan_inner, est_vec, reps_flat, loo_flat, col_names,
+                )
+            })
+            .map_err(so_err_to_py)?;
+        Ok(Self { inner })
+    }
+
+    #[getter]
+    fn n_params(&self) -> usize {
+        self.inner.n_params()
+    }
+
+    #[getter]
+    fn n_replicates(&self) -> usize {
+        self.inner.plan().n_replicates()
+    }
+
+    #[getter]
+    fn estimates<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, self.inner.estimates())
+    }
+
+    #[getter]
+    fn replicates<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        PyArray1::from_slice(py, self.inner.replicates())
+            .reshape([self.inner.plan().n_replicates(), self.inner.n_params()])
+    }
+
+    #[getter]
+    fn jackknife_loo<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray2<f64>>>> {
+        let p = self.inner.n_params();
+        match self.inner.jackknife_loo() {
+            Some(flat) => {
+                let u_len = flat.len() / p;
+                Ok(Some(PyArray1::from_slice(py, flat).reshape([u_len, p])?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    #[getter]
+    fn col_names(&self) -> Option<Vec<String>> {
+        self.inner.col_names().map(<[String]>::to_vec)
+    }
+
+    /// Return `True` iff `self` and `other` originate from the exact same nominal `ResamplingPlan`.
+    fn same_plan(&self, other: &Self) -> bool {
+        self.inner.plan().is_same_plan(other.inner.plan())
+    }
+
+    /// Symmetric `(p, p)` bootstrap sample covariance matrix (`ddof = 1`, matching `vcovBS`).
+    fn vcov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let m = py.detach(|| self.inner.vcov());
+        mat_to_pyarray2(py, m.as_ref())
+    }
+
+    /// Per-parameter overflow/subnormal-safe bootstrap standard errors (`ddof = 1`).
+    fn std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        let ses = py.detach(|| self.inner.std_errors());
+        vec_f64_to_pyarray1(py, ses)
+    }
+
+    /// Extract 0-based parameter `index` as a composable [`BootstrapEstimate`] on the same plan.
+    #[pyo3(signature = (index), text_signature = "($self, index)")]
+    fn component(&self, py: Python<'_>, index: StrictUsize) -> PyResult<PyBootstrapEstimate> {
+        let idx = index.0;
+        let inner = py
+            .detach(|| self.inner.component(idx))
+            .map_err(so_err_to_py)?;
+        let label = self
+            .inner
+            .col_names()
+            .and_then(|names| names.get(idx))
+            .map_or_else(
+                || format!("param[{idx}]"),
+                |name| format_bounded_py_label(name.clone()),
+            );
+        Ok(PyBootstrapEstimate { inner, label })
+    }
+
+    /// Evaluate linear contrast `weights @ estimates` as a composable [`BootstrapEstimate`] on the same plan.
+    #[pyo3(
+        signature = (weights, label = None),
+        text_signature = "($self, weights, label=None)"
+    )]
+    fn contrast(
+        &self,
+        py: Python<'_>,
+        weights: &Bound<'_, PyAny>,
+        label: Option<&str>,
+    ) -> PyResult<PyBootstrapEstimate> {
+        validate_numeric_py_input(weights, "weights")?;
+        let w_arr = Array1F64::extract(weights)?;
+        let w_slice = w_arr.as_slice()?;
+        let inner = py
+            .detach(|| self.inner.contrast(w_slice))
+            .map_err(so_err_to_py)?;
+        let lbl = label.map_or_else(
+            || "contrast".to_owned(),
+            |s| format_bounded_py_label(s.to_owned()),
+        );
+        Ok(PyBootstrapEstimate { inner, label: lbl })
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "BootstrapJointEstimate(n_params={}, n_replicates={})",
+            self.inner.n_params(),
             self.inner.plan().n_replicates()
         )
     }
@@ -4780,6 +5001,204 @@ fn residual_mean_values(
     predicted.residual_mean_values(py, y)
 }
 
+enum Draws2DBorrow<'py> {
+    Borrowed2D {
+        arr: PyReadonlyArray2<'py, f64>,
+        n_chains: usize,
+        n_draws: usize,
+    },
+    Borrowed1D {
+        arr: PyReadonlyArray1<'py, f64>,
+        n_draws: usize,
+    },
+    Owned {
+        flat: Vec<f64>,
+        n_chains: usize,
+        n_draws: usize,
+    },
+}
+
+impl<'py> Draws2DBorrow<'py> {
+    fn extract(obj: &Bound<'py, PyAny>) -> PyResult<Self> {
+        validate_numeric_py_input(obj, "draws")?;
+        if let Ok(arr) = obj.extract::<PyReadonlyArray2<'py, f64>>() {
+            let shape = arr.shape();
+            let (n_chains, n_draws) = (shape[0], shape[1]);
+            if arr.is_c_contiguous() && arr.as_slice().is_ok() {
+                return Ok(Self::Borrowed2D {
+                    arr,
+                    n_chains,
+                    n_draws,
+                });
+            }
+            let view = arr.as_array();
+            let mut flat = Vec::with_capacity(n_chains.saturating_mul(n_draws));
+            for i in 0..n_chains {
+                for j in 0..n_draws {
+                    flat.push(view[(i, j)]);
+                }
+            }
+            return Ok(Self::Owned {
+                flat,
+                n_chains,
+                n_draws,
+            });
+        }
+        if let Ok(arr) = obj.extract::<PyReadonlyArray1<'py, f64>>() {
+            let n_draws = arr.len();
+            if arr.as_slice().is_ok() {
+                return Ok(Self::Borrowed1D { arr, n_draws });
+            }
+            let flat: Vec<f64> = arr.as_array().iter().copied().collect();
+            return Ok(Self::Owned {
+                flat,
+                n_chains: 1,
+                n_draws,
+            });
+        }
+        if let Ok(arr2) = Array2F64::extract(obj) {
+            let m = arr2.as_mat_ref()?;
+            let (n_chains, n_draws) = (m.nrows(), m.ncols());
+            let flat = so_linalg::mat_to_row_major(m);
+            return Ok(Self::Owned {
+                flat,
+                n_chains,
+                n_draws,
+            });
+        }
+        let arr1 = Array1F64::extract(obj)?;
+        let slice = arr1.as_slice()?;
+        Ok(Self::Owned {
+            flat: slice.to_vec(),
+            n_chains: 1,
+            n_draws: slice.len(),
+        })
+    }
+
+    fn as_slice_and_shape(&self) -> PyResult<(&[f64], usize, usize)> {
+        match self {
+            Self::Borrowed2D {
+                arr,
+                n_chains,
+                n_draws,
+            } => {
+                let s = arr.as_slice().map_err(|e| {
+                    so_err_to_py(SoError::InvalidInput(format!(
+                        "non-contiguous 2D draw array: {e}"
+                    )))
+                })?;
+                Ok((s, *n_chains, *n_draws))
+            }
+            Self::Borrowed1D { arr, n_draws } => {
+                let s = arr.as_slice().map_err(|e| {
+                    so_err_to_py(SoError::InvalidInput(format!(
+                        "non-contiguous 1D draw array: {e}"
+                    )))
+                })?;
+                Ok((s, 1, *n_draws))
+            }
+            Self::Owned {
+                flat,
+                n_chains,
+                n_draws,
+            } => Ok((flat.as_slice(), *n_chains, *n_draws)),
+        }
+    }
+}
+
+/// Split-chain basic Effective Sample Size (ESS) on a 2D `(n_chains, n_draws)` (or 1D single-chain)
+/// draw matrix.
+#[pyfunction]
+#[pyo3(signature = (draws))]
+fn ess_basic_matrix(py: Python<'_>, draws: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let holder = Draws2DBorrow::extract(draws)?;
+    let (slice, n_chains, n_draws) = holder.as_slice_and_shape()?;
+    py.detach(|| so_infer::ess_basic_matrix(slice, n_chains, n_draws))
+        .map_err(so_err_to_py)
+}
+
+/// Lightweight 1D HAC mean test for $H_0: \mu = 0$ on a regularly-spaced series `x`.
+///
+/// Accepts `kernel` (`"bartlett"`, `"parzen"`, or `"quadratic_spectral"` / `"qs"`),
+/// at most one of `lags` (integer >= 0), `bandwidth` (float > 0), or `auto` (`"nw94"` or
+/// `"andrews"`, defaulting to `"nw94"` when all three are omitted), and `small_sample_adjust`
+/// (scaling long-run variance by `n / (n - 1)` when `True`).
+#[pyfunction]
+#[pyo3(
+    signature = (x, *, kernel = "bartlett", lags = None, bandwidth = None, auto = None, small_sample_adjust = false),
+    text_signature = "(x, *, kernel='bartlett', lags=None, bandwidth=None, auto=None, small_sample_adjust=False)"
+)]
+fn hac_mean_test<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    kernel: &str,
+    lags: Option<&Bound<'py, PyAny>>,
+    bandwidth: Option<&Bound<'py, PyAny>>,
+    auto: Option<&str>,
+    small_sample_adjust: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    validate_numeric_py_input(x, "x")?;
+    let x_arr = Array1F64::extract(x)?;
+    let x_slice = x_arr.as_slice()?;
+
+    let k = parse_infer_hac_kernel(kernel)?;
+    let has_lags = lags.is_some_and(|o| !o.is_none());
+    let has_bw = bandwidth.is_some_and(|o| !o.is_none());
+    let has_auto = auto.is_some();
+    if usize::from(has_lags) + usize::from(has_bw) + usize::from(has_auto) > 1 {
+        return Err(so_err_to_py(SoError::InvalidInput(
+            "hac_mean_test accepts at most one of `lags`, `bandwidth`, or `auto` (mutually exclusive)"
+                .to_owned(),
+        )));
+    }
+    let bw = if let Some(l_obj) = lags
+        && !l_obj.is_none()
+    {
+        HacBandwidth::FixedLags(extract_strict_nonneg_usize(l_obj, "lags")?)
+    } else if let Some(b_obj) = bandwidth
+        && !b_obj.is_none()
+    {
+        HacBandwidth::FixedBandwidth(extract_strict_scalar_f64(b_obj, "bandwidth")?)
+    } else if let Some(auto_name) = auto {
+        if auto_name.eq_ignore_ascii_case("nw94")
+            || auto_name.eq_ignore_ascii_case("newey_west_1994")
+            || auto_name.eq_ignore_ascii_case("newey-west-1994")
+        {
+            HacBandwidth::AutoNeweyWest1994
+        } else if auto_name.eq_ignore_ascii_case("andrews")
+            || auto_name.eq_ignore_ascii_case("andrews_1991")
+            || auto_name.eq_ignore_ascii_case("andrews-1991")
+        {
+            HacBandwidth::AutoAndrews1991
+        } else {
+            let auto_norm = auto_name.to_ascii_lowercase();
+            return Err(so_err_to_py(SoError::InvalidInput(format!(
+                "invalid HAC auto bandwidth rule '{auto_norm}' (expected 'nw94'/'newey_west_1994' or 'andrews'/'andrews_1991')"
+            ))));
+        }
+    } else {
+        HacBandwidth::AutoNeweyWest1994
+    };
+    let spec = HacSpec {
+        kernel: k,
+        bandwidth: bw,
+    };
+
+    let res = py
+        .detach(|| so_infer::hac_mean_test(x_slice, spec, small_sample_adjust))
+        .map_err(so_err_to_py)?;
+
+    let out = PyDict::new(py);
+    out.set_item("mean", res.mean)?;
+    out.set_item("se", res.se)?;
+    out.set_item("t_stat", res.t_stat)?;
+    out.set_item("p_value", res.p_value)?;
+    out.set_item("long_run_variance", res.long_run_variance)?;
+    out.set_item("bandwidth", res.bandwidth)?;
+    out.set_item("n", res.n)?;
+    Ok(out)
+}
+
 pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(py, "infer")?;
     sub.add_class::<PySample>()?;
@@ -4790,6 +5209,7 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyEstimate>()?;
     sub.add_class::<PyResamplingPlan>()?;
     sub.add_class::<PyBootstrapEstimate>()?;
+    sub.add_class::<PyBootstrapJointEstimate>()?;
     sub.add_class::<PyPosteriorEstimate>()?;
     sub.add_class::<PyConfInt>()?;
     sub.add_class::<PyDenominatorCheck>()?;
@@ -4800,6 +5220,8 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(sample_from_ids, &sub)?)?;
     sub.add_function(wrap_pyfunction!(mean_generated, &sub)?)?;
     sub.add_function(wrap_pyfunction!(residual_mean_values, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(ess_basic_matrix, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(hac_mean_test, &sub)?)?;
     parent.add_submodule(&sub)?;
     Ok(())
 }

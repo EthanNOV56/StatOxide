@@ -9,14 +9,14 @@
 
 use std::collections::BTreeSet;
 
-use numpy::{PyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{PyArray1, PyArray2, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use so_core::{ColumnView, HacKernel, MissingPolicy, Table, VcovKind};
 use so_formula::Formula;
 use so_linalg::{Mat, MatRef};
-use so_optim::{CoordinateDescentConfig, IpmConfig, OptimConfig};
+use so_optim::{CoordinateDescentConfig, GramSufficientStats, IpmConfig, OptimConfig};
 use so_reg::{
     BetaLink, BetaRegConfig, BetaRegModel, BinaryChoiceFit, ClusterSpec, DebiasedLasso,
     DebiasedLassoConfig, DiscreteConfig, ElasticNetModel, GamConfig, GamModel, GeeConfig, GeeModel,
@@ -26,16 +26,17 @@ use so_reg::{
     MmEstimator, MultinomialLogit, NegBinModel, OlsModel, OrderedLink, OrderedModel,
     PenalizedLogitConfig, PenalizedLogitModel, ProbitModel, QuantRegConfig, QuantRegFit,
     QuantRegModel, QuantRegSeMethod, RecursiveLs, RestrictedLsModel, RidgeCvCriterion, RidgeModel,
-    RlmConfig, RlmCovType, RlmFit, RlmModel, RobustNorm, RollingOls, ScaleEstimator, ScaleMethod,
-    SmoothKernel, SmoothingSpline, TobitModel, VcovRequest, WildBootstrapConfig,
-    WildBootstrapWeight, WlsModel, WorkingCorrelation, ZeroInflatedFit, ZeroInflatedKind,
-    ZeroInflatedModel,
+    RlmConfig, RlmCovType, RlmFit, RlmModel, RobustNorm, RollingOls, RollingOlsConfig,
+    ScaleEstimator, ScaleMethod, SmoothKernel, SmoothingSpline, TobitModel, VcovRequest,
+    WildBootstrapConfig, WildBootstrapWeight, WlsModel, WorkingCorrelation, ZeroInflatedFit,
+    ZeroInflatedKind, ZeroInflatedModel,
 };
 
 use crate::arrow_bridge::extract_table;
 use crate::numpy_bridge::{
     Array1F64, Array2F64, extract_bool_vec, extract_cluster_ways, extract_design_2d,
-    extract_usize_vec, mat_to_pyarray2, vec_f64_to_pyarray1, vec_usize_to_pyarray1,
+    extract_usize_vec, mat_to_pyarray2, vec_bool_to_pyarray1, vec_f64_to_pyarray1,
+    vec_usize_to_pyarray1, vec_vec_f64_to_pyarray2,
 };
 use crate::{
     conf_int_to_dict, conf_ints_to_pylist, hypothesis_test_to_dict, parse_hac_kernel, so_err_to_py,
@@ -113,8 +114,34 @@ fn parse_glm_family(name: &str, nb_alpha: f64, tweedie_power: f64) -> PyResult<G
     }
 }
 
-fn parse_glm_link(name: &str) -> PyResult<GlmLink> {
-    match name.to_ascii_lowercase().as_str() {
+fn parse_glm_link(name: &str, link_power: Option<f64>) -> PyResult<GlmLink> {
+    let lower = name.to_ascii_lowercase();
+    if let Some(inner) = lower
+        .strip_prefix("power(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        if link_power.is_some() {
+            return Err(PyValueError::new_err(
+                "do not pass `link_power` together with inline `power(p)` link string",
+            ));
+        }
+        let p = inner.trim().parse::<f64>().map_err(|_| {
+            PyValueError::new_err(format!("invalid GLM power link exponent `{inner}`"))
+        })?;
+        return Ok(GlmLink::Power(p));
+    }
+    if lower == "power" {
+        let p = link_power.ok_or_else(|| {
+            PyValueError::new_err("link='power' requires `link_power` (finite float exponent)")
+        })?;
+        return Ok(GlmLink::Power(p));
+    }
+    if link_power.is_some() {
+        return Err(PyValueError::new_err(format!(
+            "`link_power` is only valid when link='power' or link=None, got link='{name}'"
+        )));
+    }
+    match lower.as_str() {
         "identity" => Ok(GlmLink::Identity),
         "log" => Ok(GlmLink::Log),
         "logit" => Ok(GlmLink::Logit),
@@ -126,6 +153,14 @@ fn parse_glm_link(name: &str) -> PyResult<GlmLink> {
         }
         "sqrt" => Ok(GlmLink::Sqrt),
         other => Err(PyValueError::new_err(format!("invalid GLM link `{other}`"))),
+    }
+}
+
+fn resolve_glm_link(link: Option<&str>, link_power: Option<f64>) -> PyResult<Option<GlmLink>> {
+    match (link, link_power) {
+        (Some(l), lp) => Ok(Some(parse_glm_link(l, lp)?)),
+        (None, Some(p)) => Ok(Some(GlmLink::Power(p))),
+        (None, None) => Ok(None),
     }
 }
 
@@ -1465,7 +1500,7 @@ fn ramsey_reset_test<'py>(
 /// Fit a Generalized Linear Model via QR step-halving IRLS with optional clustered/HAC SEs,
 /// AME/MEM marginal effects, and out-of-sample predictions.
 #[pyfunction]
-#[pyo3(signature = (x, y, family = "gaussian", link = None, vcov_kind = "homoskedastic", scale_method = "auto", offset = None, prior_weights = None, nb_alpha = 1.0, tweedie_power = 1.5, col_names = None, compute_ame = true, clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = true, compute_mem = false, x_new = None, offset_new = None))]
+#[pyo3(signature = (x, y, family = "gaussian", link = None, vcov_kind = "homoskedastic", scale_method = "auto", offset = None, prior_weights = None, nb_alpha = 1.0, tweedie_power = 1.5, col_names = None, compute_ame = true, clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = true, compute_mem = false, x_new = None, offset_new = None, link_power = None))]
 #[allow(
     clippy::too_many_arguments,
     reason = "matches GLM family/link/vcov/clusters/scale/offset/weights/marginal-effects/prediction surface"
@@ -1492,6 +1527,7 @@ fn fit_glm<'py>(
     compute_mem: bool,
     x_new: Option<&Bound<'py, PyAny>>,
     offset_new: Option<&Bound<'py, PyAny>>,
+    link_power: Option<f64>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
@@ -1527,8 +1563,8 @@ fn fit_glm<'py>(
 
     let fam = parse_glm_family(family, nb_alpha, tweedie_power)?;
     let mut cfg = GlmConfig::new(fam);
-    if let Some(l) = link {
-        cfg = cfg.with_link(parse_glm_link(l)?);
+    if let Some(l) = resolve_glm_link(link, link_power)? {
+        cfg = cfg.with_link(l);
     }
     cfg.vcov_kind = parse_vcov_kind(
         vcov_kind,
@@ -1589,7 +1625,7 @@ fn fit_glm<'py>(
 
 /// Fit a GLM directly from a Wilkinson-Rogers formula and Polars/PyArrow/Pandas table or dict.
 #[pyfunction]
-#[pyo3(signature = (formula, data, family = "gaussian", link = None, vcov_kind = "homoskedastic", scale_method = "auto", missing = "omit", nb_alpha = 1.0, tweedie_power = 1.5, compute_ame = true, clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = true, compute_mem = false, x_new = None, offset_new = None))]
+#[pyo3(signature = (formula, data, family = "gaussian", link = None, vcov_kind = "homoskedastic", scale_method = "auto", missing = "omit", nb_alpha = 1.0, tweedie_power = 1.5, compute_ame = true, clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = true, compute_mem = false, x_new = None, offset_new = None, link_power = None))]
 #[allow(
     clippy::too_many_arguments,
     reason = "matches formula GLM + clusters/HAC/marginal-effects/prediction configuration surface"
@@ -1614,6 +1650,7 @@ fn fit_glm_formula<'py>(
     compute_mem: bool,
     x_new: Option<&Bound<'py, PyAny>>,
     offset_new: Option<&Bound<'py, PyAny>>,
+    link_power: Option<f64>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let policy = parse_missing_policy(missing)?;
     let table = extract_table(py, data)?;
@@ -1649,8 +1686,8 @@ fn fit_glm_formula<'py>(
     let prelim_n_groups = count_first_way_groups(raw_cluster_ways.as_deref());
     let fam = parse_glm_family(family, nb_alpha, tweedie_power)?;
     let mut cfg = GlmConfig::new(fam);
-    if let Some(l) = link {
-        cfg = cfg.with_link(parse_glm_link(l)?);
+    if let Some(l) = resolve_glm_link(link, link_power)? {
+        cfg = cfg.with_link(l);
     }
     cfg.vcov_kind = parse_vcov_kind(
         vcov_kind,
@@ -1738,7 +1775,7 @@ fn fit_glm_formula<'py>(
 
 /// Fit Generalized Estimating Equations (GEE) with Liang-Zeger robust cluster SEs and QIC.
 #[pyfunction]
-#[pyo3(signature = (x, y, groups, family = "gaussian", link = None, corr_kind = "exchangeable", max_iter = 100, tol = 1e-8, col_names = None, x_new = None))]
+#[pyo3(signature = (x, y, groups, family = "gaussian", link = None, corr_kind = "exchangeable", max_iter = 100, tol = 1e-8, col_names = None, x_new = None, link_power = None))]
 #[allow(
     clippy::too_many_arguments,
     reason = "matches GEE family/link/working-correlation/prediction configuration surface"
@@ -1755,6 +1792,7 @@ fn fit_gee<'py>(
     tol: f64,
     col_names: Option<Vec<String>>,
     x_new: Option<&Bound<'py, PyAny>>,
+    link_power: Option<f64>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
@@ -1772,8 +1810,8 @@ fn fit_gee<'py>(
     let fam = parse_glm_family(family, 1.0, 1.5)?;
     let corr = parse_working_corr(corr_kind)?;
     let mut cfg = GeeConfig::new(fam, corr);
-    if let Some(l) = link {
-        cfg = cfg.with_link(parse_glm_link(l)?);
+    if let Some(l) = resolve_glm_link(link, link_power)? {
+        cfg = cfg.with_link(l);
     }
     cfg.max_iter = max_iter;
     cfg.tol = tol;
@@ -2655,9 +2693,10 @@ fn fit_glmm<'py>(
 // 7. Penalized & nonparametric regression
 // ============================================================================
 
-/// Fit SVD-cached Ridge regression with exact closed-form GCV or LOOCV lambda selection.
+/// Fit SVD-cached Ridge regression with exact closed-form GCV or LOOCV lambda selection,
+/// with optional non-negativity constraint (`non_negative=True`).
 #[pyfunction]
-#[pyo3(signature = (x, y, lambdas = None, criterion = "gcv", fit_intercept = true))]
+#[pyo3(signature = (x, y, lambdas = None, criterion = "gcv", fit_intercept = true, non_negative = false))]
 fn fit_ridge_cv<'py>(
     py: Python<'py>,
     x: &Bound<'py, PyAny>,
@@ -2665,6 +2704,7 @@ fn fit_ridge_cv<'py>(
     lambdas: Option<&Bound<'py, PyAny>>,
     criterion: &str,
     fit_intercept: bool,
+    non_negative: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
@@ -2680,7 +2720,7 @@ fn fit_ridge_cv<'py>(
     };
     let crit = parse_ridge_criterion(criterion)?;
     let fit = py
-        .detach(|| RidgeModel::fit_cv(xref, ys, ls, crit, fit_intercept))
+        .detach(|| RidgeModel::fit_cv_with_options(xref, ys, ls, crit, fit_intercept, non_negative))
         .map_err(so_err_to_py)?;
     let out = PyDict::new(py);
     out.set_item("intercept", fit.best_fit.intercept)?;
@@ -2896,7 +2936,7 @@ fn fit_smoothing_spline<'py>(
 
 /// Fit an Eilers-Marx P-spline Generalized Additive Model (GAM) via PIRLS with GCV smoothing selection.
 #[pyfunction]
-#[pyo3(signature = (x_smooths, y, family = "gaussian", link = None, n_basis = 10, degree = 3, lambdas = None, max_iter = 100, tol = 1e-8, x_new = None))]
+#[pyo3(signature = (x_smooths, y, family = "gaussian", link = None, n_basis = 10, degree = 3, lambdas = None, max_iter = 100, tol = 1e-8, x_new = None, link_power = None))]
 #[allow(
     clippy::too_many_arguments,
     reason = "matches GAM P-spline basis/family/smoothing/prediction configuration surface"
@@ -2913,6 +2953,7 @@ fn fit_gam<'py>(
     max_iter: usize,
     tol: f64,
     x_new: Option<&Bound<'py, PyAny>>,
+    link_power: Option<f64>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let yh = Array1F64::extract(y)?;
     let ys = yh.as_slice()?;
@@ -2923,10 +2964,7 @@ fn fit_gam<'py>(
         None => None,
     };
     let fam = parse_glm_family(family, 1.0, 1.5)?;
-    let parsed_link = match link {
-        Some(l) => Some(parse_glm_link(l)?),
-        None => None,
-    };
+    let parsed_link = resolve_glm_link(link, link_power)?;
     let lams = match lambdas {
         Some(l) => Some(Array1F64::extract(l)?.as_slice()?.to_vec()),
         None => None,
@@ -3187,18 +3225,31 @@ fn fit_restricted_ls<'py>(
 
 /// Fit sliding-window Ordinary Least Squares across contiguous windows of length `window`.
 #[pyfunction]
+#[pyo3(signature = (x, y, window, weights = None, missing = "raise", min_n_obs = None))]
 fn fit_rolling_ols<'py>(
     py: Python<'py>,
     x: &Bound<'py, PyAny>,
     y: &Bound<'py, PyAny>,
     window: usize,
+    weights: Option<&Bound<'py, PyAny>>,
+    missing: &str,
+    min_n_obs: Option<usize>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
     let xref = xh.as_mat_ref()?;
     let ys = yh.as_slice()?;
+    let weights_vec = match weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let cfg = RollingOlsConfig {
+        missing_policy: parse_missing_policy(missing)?,
+        weights: weights_vec,
+        min_n_obs,
+    };
     let res = py
-        .detach(|| RollingOls::fit(xref, ys, window))
+        .detach(|| RollingOls::fit_with_config(xref, ys, window, &cfg))
         .map_err(so_err_to_py)?;
     let out = PyDict::new(py);
     out.set_item("params", mat_to_pyarray2(py, res.params.as_ref())?)?;
@@ -3311,9 +3362,10 @@ fn fit_penalized_logit<'py>(
     Ok(out)
 }
 
-/// Fit SVD closed-form Ridge regression at fixed penalty `lam >= 0` with analytic GCV and LOOCV.
+/// Fit SVD closed-form Ridge regression at fixed penalty `lam >= 0` with analytic GCV and LOOCV,
+/// or active-set non-negative Ridge when `non_negative=True`.
 #[pyfunction]
-#[pyo3(signature = (x, y, lam, fit_intercept = true, x_new = None))]
+#[pyo3(signature = (x, y, lam, fit_intercept = true, x_new = None, non_negative = false))]
 fn fit_ridge<'py>(
     py: Python<'py>,
     x: &Bound<'py, PyAny>,
@@ -3321,6 +3373,7 @@ fn fit_ridge<'py>(
     lam: f64,
     fit_intercept: bool,
     x_new: Option<&Bound<'py, PyAny>>,
+    non_negative: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
@@ -3337,7 +3390,11 @@ fn fit_ridge<'py>(
     let (fit, pred) = py
         .detach(
             || -> so_core::SoResult<(so_reg::RidgeFit, Option<Vec<f64>>)> {
-                let f = RidgeModel::fit(xref, ys, lam, fit_intercept)?;
+                let f = if non_negative {
+                    RidgeModel::fit_non_negative(xref, ys, lam, fit_intercept)?
+                } else {
+                    RidgeModel::fit(xref, ys, lam, fit_intercept)?
+                };
                 let p = match xnref {
                     Some(xn) => Some(f.predict(xn)?),
                     None => None,
@@ -3425,6 +3482,235 @@ fn fit_elastic_net<'py>(
         Some(p) => out.set_item("predicted", vec_f64_to_pyarray1(py, p))?,
         None => out.set_item("predicted", py.None())?,
     }
+    Ok(out)
+}
+
+/// Fit a warm-started ElasticNet / Lasso regularization path across `lambdas` via active-set
+/// coordinate descent with Tibshirani sequential strong rules and $O(p^2)$ Gram acceleration.
+///
+/// When `lambdas` is `None`, generates a descending log-spaced grid of length `n_lambdas`
+/// starting at $\lambda_{\max}$.
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    lambdas = None,
+    alpha = 1.0,
+    fit_intercept = true,
+    non_negative = false,
+    weights = None,
+    penalty_factors = None,
+    n_lambdas = 100,
+    tol = 1e-10,
+    max_iter = 10_000,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches warm-started ElasticNet regularization path configuration surface"
+)]
+fn fit_elastic_net_path<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    lambdas: Option<&Bound<'py, PyAny>>,
+    alpha: f64,
+    fit_intercept: bool,
+    non_negative: bool,
+    weights: Option<&Bound<'py, PyAny>>,
+    penalty_factors: Option<&Bound<'py, PyAny>>,
+    n_lambdas: usize,
+    tol: f64,
+    max_iter: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let xh = Array2F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let lh = match lambdas {
+        Some(l) => Some(Array1F64::extract(l)?),
+        None => None,
+    };
+    let wh = match weights {
+        Some(w) => Some(Array1F64::extract(w)?),
+        None => None,
+    };
+    let pf_vec = match penalty_factors {
+        Some(pf) => Some(Array1F64::extract(pf)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    if lh.is_none() && n_lambdas == 0 {
+        return Err(PyValueError::new_err(
+            "fit_elastic_net_path: `n_lambdas` must be at least 1 when `lambdas` is None",
+        ));
+    }
+    let xref = xh.as_mat_ref()?;
+    let ys = yh.as_slice()?;
+    let ls = match &lh {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+    let ws = match &wh {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+    let cfg = CoordinateDescentConfig {
+        alpha,
+        fit_intercept,
+        non_negative,
+        max_iter,
+        tol,
+        penalty_factors: pf_vec,
+    };
+    let path = py
+        .detach(|| -> so_core::SoResult<so_optim::ElasticNetPathResult> {
+            let auto_lams: Vec<f64>;
+            let lam_slice: &[f64] = match ls {
+                Some(s) => s,
+                None => {
+                    let lam_max = so_optim::compute_lambda_max(xref, ys, ws, &cfg)?.max(1e-8);
+                    let min_ratio = if xref.nrows() < xref.ncols() {
+                        1e-2
+                    } else {
+                        1e-4
+                    };
+                    auto_lams = so_optim::log_lambda_grid(lam_max * min_ratio, lam_max, n_lambdas)?;
+                    &auto_lams
+                }
+            };
+            so_optim::solve_elastic_net_path(xref, ys, ws, lam_slice, &cfg)
+        })
+        .map_err(so_err_to_py)?;
+
+    let out = PyDict::new(py);
+    out.set_item("lambdas", vec_f64_to_pyarray1(py, path.lambdas))?;
+    out.set_item("intercepts", vec_f64_to_pyarray1(py, path.intercepts))?;
+    out.set_item("coefficients", vec_vec_f64_to_pyarray2(py, &path.coefs)?)?;
+    out.set_item("objectives", vec_f64_to_pyarray1(py, path.objectives))?;
+    out.set_item(
+        "max_kkt_violations",
+        vec_f64_to_pyarray1(py, path.max_kkt_violations),
+    )?;
+    out.set_item("iterations", vec_usize_to_pyarray1(py, path.iterations)?)?;
+    out.set_item("converged", vec_bool_to_pyarray1(py, path.converged))?;
+    Ok(out)
+}
+
+/// Solve Ridge regression directly from $p \times p$ sufficient statistics `(xtx, xty, n)`
+/// with optional `(x_mean, y_mean)` intercept recovery and non-negativity constraint.
+#[pyfunction]
+#[pyo3(signature = (xtx, xty, n, lam, x_mean = None, y_mean = None, non_negative = false))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches GramSufficientStats + lambda + non_negative Ridge Gram solver surface"
+)]
+fn solve_ridge_gram<'py>(
+    py: Python<'py>,
+    xtx: &Bound<'py, PyAny>,
+    xty: &Bound<'py, PyAny>,
+    n: usize,
+    lam: f64,
+    x_mean: Option<&Bound<'py, PyAny>>,
+    y_mean: Option<f64>,
+    non_negative: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let xtx_h = Array2F64::extract(xtx)?;
+    let xty_h = Array1F64::extract(xty)?;
+    let xm_h = match x_mean {
+        Some(xm) => Some(Array1F64::extract(xm)?),
+        None => None,
+    };
+    let xtx_ref = xtx_h.as_mat_ref()?;
+    let xty_s = xty_h.as_slice()?;
+    let xm_s = match &xm_h {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+    let fit = py
+        .detach(|| {
+            let gram = GramSufficientStats {
+                xtx: xtx_ref,
+                xty: xty_s,
+                n,
+                x_mean: xm_s,
+                y_mean,
+            };
+            so_reg::solve_ridge_gram(&gram, lam, non_negative)
+        })
+        .map_err(so_err_to_py)?;
+    let out = PyDict::new(py);
+    out.set_item("intercept", fit.intercept)?;
+    out.set_item("coefficients", vec_f64_to_pyarray1(py, fit.coefficients))?;
+    out.set_item("lam", fit.lambda)?;
+    out.set_item("effective_df", fit.effective_df)?;
+    out.set_item("converged", fit.converged)?;
+    out.set_item("iterations", fit.iterations)?;
+    Ok(out)
+}
+
+/// Solve a Ridge regression regularization path across `lambdas` directly from $p \times p$
+/// sufficient statistics `(xtx, xty, n)` using a single $O(p^3)$ PSD validation / EVD.
+#[pyfunction]
+#[pyo3(signature = (xtx, xty, n, lambdas, x_mean = None, y_mean = None, non_negative = false))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches GramSufficientStats + lambdas + non_negative Ridge Gram path solver surface"
+)]
+fn solve_ridge_gram_path<'py>(
+    py: Python<'py>,
+    xtx: &Bound<'py, PyAny>,
+    xty: &Bound<'py, PyAny>,
+    n: usize,
+    lambdas: &Bound<'py, PyAny>,
+    x_mean: Option<&Bound<'py, PyAny>>,
+    y_mean: Option<f64>,
+    non_negative: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let xtx_h = Array2F64::extract(xtx)?;
+    let xty_h = Array1F64::extract(xty)?;
+    let lam_h = Array1F64::extract(lambdas)?;
+    let xm_h = match x_mean {
+        Some(xm) => Some(Array1F64::extract(xm)?),
+        None => None,
+    };
+    let xtx_ref = xtx_h.as_mat_ref()?;
+    let xty_s = xty_h.as_slice()?;
+    let lam_s = lam_h.as_slice()?;
+    let xm_s = match &xm_h {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+    let fits = py
+        .detach(|| {
+            let gram = GramSufficientStats {
+                xtx: xtx_ref,
+                xty: xty_s,
+                n,
+                x_mean: xm_s,
+                y_mean,
+            };
+            so_reg::solve_ridge_gram_path(&gram, lam_s, non_negative)
+        })
+        .map_err(so_err_to_py)?;
+    let m = fits.len();
+    let mut out_lambdas = Vec::with_capacity(m);
+    let mut out_intercepts = Vec::with_capacity(m);
+    let mut out_coefs = Vec::with_capacity(m);
+    let mut out_dfs = Vec::with_capacity(m);
+    let mut out_converged = Vec::with_capacity(m);
+    let mut out_iterations = Vec::with_capacity(m);
+    for fit in fits {
+        out_lambdas.push(fit.lambda);
+        out_intercepts.push(fit.intercept);
+        out_coefs.push(fit.coefficients);
+        out_dfs.push(fit.effective_df);
+        out_converged.push(fit.converged);
+        out_iterations.push(fit.iterations);
+    }
+    let out = PyDict::new(py);
+    out.set_item("lambdas", vec_f64_to_pyarray1(py, out_lambdas))?;
+    out.set_item("intercepts", vec_f64_to_pyarray1(py, out_intercepts))?;
+    out.set_item("coefficients", vec_vec_f64_to_pyarray2(py, &out_coefs)?)?;
+    out.set_item("effective_dfs", vec_f64_to_pyarray1(py, out_dfs))?;
+    out.set_item("converged", vec_bool_to_pyarray1(py, out_converged))?;
+    out.set_item("iterations", vec_usize_to_pyarray1(py, out_iterations)?)?;
     Ok(out)
 }
 
@@ -3717,6 +4003,131 @@ fn compute_sandwich_vcov<'py>(
     Ok(mat_to_pyarray2(py, vcov.as_ref())?.into_any().unbind())
 }
 
+/// Compute a generalized sandwich covariance matrix $V = B M B^\top$ directly from an
+/// inverse-information bread matrix `bread` ($p \times p$) and observation-level score
+/// matrix `scores` ($n \times p$) via `so_reg::compute_sandwich_vcov`.
+#[pyfunction]
+#[pyo3(signature = (
+    bread,
+    scores,
+    vcov_kind = "hc0",
+    df_resid = None,
+    hat_diag = None,
+    sigma2 = None,
+    clusters = None,
+    time_ids = None,
+    hac_lags = None,
+    hac_kernel = "bartlett",
+    small_sample_correction = true,
+    clip_psd = true,
+    weights = None,
+    n_boot = 500,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full VcovRequest generalized sandwich covariance surface"
+)]
+fn compute_sandwich_vcov_from_scores<'py>(
+    py: Python<'py>,
+    bread: &Bound<'py, PyAny>,
+    scores: &Bound<'py, PyAny>,
+    vcov_kind: &str,
+    df_resid: Option<f64>,
+    hat_diag: Option<&Bound<'py, PyAny>>,
+    sigma2: Option<f64>,
+    clusters: Option<&Bound<'py, PyAny>>,
+    time_ids: Option<&Bound<'py, PyAny>>,
+    hac_lags: Option<usize>,
+    hac_kernel: &str,
+    small_sample_correction: bool,
+    clip_psd: bool,
+    weights: Option<&Bound<'py, PyAny>>,
+    n_boot: usize,
+    seed: u64,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let bh = Array2F64::extract(bread)?;
+    let sh = Array2F64::extract(scores)?;
+    let hh = match hat_diag {
+        Some(h) => Some(Array1F64::extract(h)?),
+        None => None,
+    };
+    let wh = match weights {
+        Some(w) => Some(Array1F64::extract(w)?),
+        None => None,
+    };
+    let bref = bh.as_mat_ref()?;
+    let sref = sh.as_mat_ref()?;
+    let hs = match &hh {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+    let ws = match &wh {
+        Some(w) => Some(w.as_slice()?),
+        None => None,
+    };
+    let cluster_ways = match clusters {
+        Some(c) => Some(extract_cluster_ways(c)?),
+        None => None,
+    };
+    let tids = match time_ids {
+        Some(t) => Some(extract_usize_vec(t)?),
+        None => None,
+    };
+    let n_groups = count_first_way_groups(cluster_ways.as_deref());
+    let kernel = parse_hac_kernel(hac_kernel)?;
+    let kind = parse_vcov_kind(
+        vcov_kind,
+        kernel,
+        hac_lags,
+        n_groups,
+        small_sample_correction,
+        n_boot,
+        seed,
+    )?;
+    let eff_df_resid = df_resid.unwrap_or_else(|| sref.nrows().saturating_sub(bref.nrows()) as f64);
+
+    let vcov = py
+        .detach(|| -> so_core::SoResult<Mat<f64>> {
+            let mut req = VcovRequest::new(kind, eff_df_resid).with_clip_psd(clip_psd);
+            if let Some(h) = hs {
+                req = req.with_hat_diag(h);
+            }
+            if let Some(w) = ws {
+                req = req.with_weights(w);
+            }
+            if let Some(s2) = sigma2 {
+                req = req.with_sigma2(s2);
+            }
+            if matches!(kind, VcovKind::Clustered { .. }) {
+                let ways = cluster_ways.as_deref().ok_or_else(|| {
+                    so_core::SoError::InvalidInput(
+                        "vcov_kind='clustered' requires `clusters` array(s)".to_owned(),
+                    )
+                })?;
+                if ways.len() == 1 {
+                    req = req.with_cluster(ClusterSpec::OneWay(&ways[0]));
+                } else {
+                    let ways_refs: Vec<&[usize]> = ways.iter().map(Vec::as_slice).collect();
+                    req = req.with_cluster(ClusterSpec::MultiWay(ways_refs));
+                }
+            } else if matches!(kind, VcovKind::DriscollKraay { .. }) {
+                let t = tids.as_deref().ok_or_else(|| {
+                    so_core::SoError::InvalidInput(
+                        "vcov_kind='driscoll_kraay' requires `time_ids` array".to_owned(),
+                    )
+                })?;
+                req = req.with_cluster(ClusterSpec::DriscollKraay {
+                    time_ids: t,
+                    lags: hac_lags,
+                });
+            }
+            so_reg::compute_sandwich_vcov(bref, sref, &req)
+        })
+        .map_err(so_err_to_py)?;
+    mat_to_pyarray2(py, vcov.as_ref())
+}
+
 /// Exact Belsley-Kuh-Welsch influence diagnostics (`dfbetas`, `covratio`, internal/external
 /// studentized residuals, Cook's distance, DFFITS, leverage diagonal) for OLS or WLS.
 #[pyfunction]
@@ -3972,13 +4383,17 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(fit_recursive_ls, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_penalized_logit, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_ridge, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(solve_ridge_gram, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(solve_ridge_gram_path, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_elastic_net, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_elastic_net_path, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_quantreg_multi, &sub)?)?;
     sub.add_function(wrap_pyfunction!(chow_test, &sub)?)?;
     sub.add_function(wrap_pyfunction!(goldfeld_quandt_test, &sub)?)?;
     sub.add_function(wrap_pyfunction!(likelihood_ratio_test, &sub)?)?;
     sub.add_function(wrap_pyfunction!(delta_method, &sub)?)?;
     sub.add_function(wrap_pyfunction!(compute_sandwich_vcov, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(compute_sandwich_vcov_from_scores, &sub)?)?;
     sub.add_function(wrap_pyfunction!(ols_influence_diagnostics, &sub)?)?;
     sub.add_function(wrap_pyfunction!(anova_lm_nested, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_beta_reg, &sub)?)?;

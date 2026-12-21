@@ -625,6 +625,12 @@ fn erfcinv<'py>(py: Python<'py>, y: &Bound<'py, PyAny>) -> PyResult<Bound<'py, P
     eval_unary(py, y, so_special::erfcinv)
 }
 
+/// Standard normal probability density function `phi(x) = exp(-x^2 / 2) / sqrt(2 * pi)`.
+#[pyfunction]
+fn norm_pdf<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    eval_unary(py, x, so_special::norm_pdf)
+}
+
 /// Standard normal cumulative distribution function `Phi(x)`.
 #[pyfunction]
 fn norm_cdf<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
@@ -783,6 +789,16 @@ fn nct_cdf<'py>(
     eval_ternary(py, x, df, nc, so_special::nct_cdf)
 }
 
+/// Cumulative distribution function of the central Student-t distribution with `df > 0`.
+#[pyfunction]
+fn student_t_cdf<'py>(
+    py: Python<'py>,
+    t: &Bound<'py, PyAny>,
+    df: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    eval_binary(py, t, df, so_special::student_t_cdf)
+}
+
 /// Cumulative distribution function of the noncentral F distribution.
 #[pyfunction]
 fn ncf_cdf<'py>(
@@ -793,6 +809,30 @@ fn ncf_cdf<'py>(
     nc: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     eval_quaternary(py, x, df1, df2, nc, so_special::ncf_cdf)
+}
+
+/// Survival function `1 - F(x)` of the noncentral F distribution.
+#[pyfunction]
+fn ncf_sf<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    df1: &Bound<'py, PyAny>,
+    df2: &Bound<'py, PyAny>,
+    nc: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    eval_quaternary(py, x, df1, df2, nc, so_special::ncf_sf)
+}
+
+/// Natural logarithm of the probability density function of the noncentral F distribution.
+#[pyfunction]
+fn ncf_log_pdf<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    df1: &Bound<'py, PyAny>,
+    df2: &Bound<'py, PyAny>,
+    nc: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    eval_quaternary(py, x, df1, df2, nc, so_special::ncf_log_pdf)
 }
 
 /// Confluent hypergeometric function of the first kind `1F1(a; b; z)` (Kummer's M).
@@ -1226,6 +1266,7 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(erfcx, &sub)?)?;
     sub.add_function(wrap_pyfunction!(erfinv, &sub)?)?;
     sub.add_function(wrap_pyfunction!(erfcinv, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(norm_pdf, &sub)?)?;
     sub.add_function(wrap_pyfunction!(norm_cdf, &sub)?)?;
     sub.add_function(wrap_pyfunction!(norm_sf, &sub)?)?;
     sub.add_function(wrap_pyfunction!(log_ndtr, &sub)?)?;
@@ -1263,7 +1304,10 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(nchisq_cdf, &sub)?)?;
     sub.add_function(wrap_pyfunction!(nchisq_sf, &sub)?)?;
     sub.add_function(wrap_pyfunction!(nct_cdf, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(student_t_cdf, &sub)?)?;
     sub.add_function(wrap_pyfunction!(ncf_cdf, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(ncf_sf, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(ncf_log_pdf, &sub)?)?;
     sub.add_function(wrap_pyfunction!(hyp1f1, &sub)?)?;
     sub.add_function(wrap_pyfunction!(hyp2f1, &sub)?)?;
     sub.add_function(wrap_pyfunction!(expit, &sub)?)?;

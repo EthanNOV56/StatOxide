@@ -607,6 +607,63 @@ fn kaplan_meier<'py>(
     Ok(out)
 }
 
+/// Compute the full structured actuarial Kaplan–Meier life table across all distinct
+/// observed times (`so_survival::KaplanMeierFit::life_table`).
+///
+/// Returns a list of row dicts with keys
+/// `{time, n_at_risk, n_events, n_censored, survival, std_error, ci_lower, ci_upper}`.
+#[pyfunction]
+#[pyo3(signature = (
+    time,
+    event,
+    weights = None,
+    alpha = 0.05,
+    ci_method = "loglog",
+))]
+fn kaplan_meier_life_table<'py>(
+    py: Python<'py>,
+    time: &Bound<'py, PyAny>,
+    event: &Bound<'py, PyAny>,
+    weights: Option<&Bound<'py, PyAny>>,
+    alpha: f64,
+    ci_method: &str,
+) -> PyResult<Bound<'py, PyList>> {
+    let th = Array1F64::extract(time)?;
+    let ts = th.as_slice()?;
+    let ev = extract_bool_vec(event)?;
+    let wh = match weights {
+        Some(w) => Some(Array1F64::extract(w)?),
+        None => None,
+    };
+    let ws = match &wh {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+    let ci_meth = parse_km_ci_method(ci_method)?;
+
+    let rows = py
+        .detach(|| -> so_core::SoResult<Vec<so_survival::LifeTableRow>> {
+            let fit = KaplanMeier::fit_with_ci(ts, &ev, ws, alpha, ci_meth)?;
+            Ok(fit.life_table())
+        })
+        .map_err(so_err_to_py)?;
+
+    let list = PyList::empty(py);
+    for row in rows {
+        let d = PyDict::new(py);
+        d.set_item("time", row.time)?;
+        d.set_item("n_at_risk", row.n_at_risk)?;
+        d.set_item("n_events", row.n_events)?;
+        d.set_item("n_censored", row.n_censored)?;
+        d.set_item("survival", row.survival)?;
+        d.set_item("std_error", row.std_error)?;
+        d.set_item("ci_lower", row.ci_lower)?;
+        d.set_item("ci_upper", row.ci_upper)?;
+        list.append(d)?;
+    }
+    Ok(list)
+}
+
 /// Fit a Nelson–Aalen non-parametric cumulative hazard estimator with Aalen variance
 /// and log-transformed confidence intervals.
 #[pyfunction]
@@ -1835,6 +1892,7 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     let sub = PyModule::new(py, "survival")?;
     // Non-parametric estimators & K-sample tests
     sub.add_function(wrap_pyfunction!(kaplan_meier, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(kaplan_meier_life_table, &sub)?)?;
     sub.add_function(wrap_pyfunction!(nelson_aalen, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fleming_harrington, &sub)?)?;
     sub.add_function(wrap_pyfunction!(logrank_test, &sub)?)?;

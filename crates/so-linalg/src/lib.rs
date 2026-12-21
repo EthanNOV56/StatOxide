@@ -51,12 +51,12 @@ pub fn get_global_parallelism() -> Par {
 
 pub use decomp::{
     CholeskyJitterPolicy, CholeskySolver, ColPivQrSolver, EquilibratedCholesky, EquilibratedLu,
-    GenSymEig, LuSolver, SvdSolver, SymEigSolver, cholesky_packed_lower_in_place,
-    cholesky_with_jitter, factor_equilibrated_qr_mat, generalized_eigenvalues,
-    givens_qr_merge_in_place, givens_qr_update_row_in_place, invert_symmetric_spd,
-    ordered_q_columns, packed_lower_len, real_eigenvalues, scale_upper_col_pow2_in_place,
-    solve_symmetric_toeplitz_into, symmetric_inverse_or_pinv, trsv_packed_lower_in_place,
-    trsv_packed_lower_t_in_place,
+    EquilibratedQrMat, GenSymEig, LuSolver, SvdSolver, SymEigSolver,
+    cholesky_packed_lower_in_place, cholesky_with_jitter, factor_equilibrated_qr_mat,
+    generalized_eigenvalues, givens_qr_merge_in_place, givens_qr_update_row_in_place,
+    invert_symmetric_spd, ordered_q_columns, packed_lower_len, real_eigenvalues,
+    scale_upper_col_pow2_in_place, solve_symmetric_toeplitz_into, symmetric_inverse_or_pinv,
+    trsv_packed_lower_in_place, trsv_packed_lower_t_in_place,
 };
 pub use group::{
     MeanEstimateParts, MeanResidualsParts, accurate_mean, accurate_mean_and_residuals,

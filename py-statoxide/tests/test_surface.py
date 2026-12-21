@@ -60,7 +60,8 @@ def _registered_pyfunctions(path: Path) -> set[str]:
     return {
         name
         for name in re.findall(
-            r"\b(?:m|sub)\.add_function\(wrap_pyfunction!\((?:\w+::)*(\w+),\s*&?(?:m|sub)\)\?\)\?;",
+            r"\b(?:m|sub)\.add_function\(\s*wrap_pyfunction!\(\s*"
+            r"(?:\w+::)*(\w+),\s*&?(?:m|sub),?\s*\)\?\s*\)\?;",
             source,
         )
         if not name.startswith("_")

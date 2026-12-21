@@ -107,6 +107,10 @@ def erfcinv(y: float) -> float: ...
 @overload
 def erfcinv(y: _FloatArrayLike) -> Any: ...
 @overload
+def norm_pdf(x: float) -> float: ...
+@overload
+def norm_pdf(x: _FloatArrayLike) -> Any: ...
+@overload
 def norm_cdf(x: float) -> float: ...
 @overload
 def norm_cdf(x: _FloatArrayLike) -> Any: ...
@@ -261,9 +265,31 @@ def nct_cdf(
     x: float | _FloatArrayLike, df: float | _FloatArrayLike, nc: float | _FloatArrayLike
 ) -> Any: ...
 @overload
+def student_t_cdf(t: float, df: float) -> float: ...
+@overload
+def student_t_cdf(t: float | _FloatArrayLike, df: float | _FloatArrayLike) -> Any: ...
+@overload
 def ncf_cdf(x: float, df1: float, df2: float, nc: float) -> float: ...
 @overload
 def ncf_cdf(
+    x: float | _FloatArrayLike,
+    df1: float | _FloatArrayLike,
+    df2: float | _FloatArrayLike,
+    nc: float | _FloatArrayLike,
+) -> Any: ...
+@overload
+def ncf_sf(x: float, df1: float, df2: float, nc: float) -> float: ...
+@overload
+def ncf_sf(
+    x: float | _FloatArrayLike,
+    df1: float | _FloatArrayLike,
+    df2: float | _FloatArrayLike,
+    nc: float | _FloatArrayLike,
+) -> Any: ...
+@overload
+def ncf_log_pdf(x: float, df1: float, df2: float, nc: float) -> float: ...
+@overload
+def ncf_log_pdf(
     x: float | _FloatArrayLike,
     df1: float | _FloatArrayLike,
     df2: float | _FloatArrayLike,
@@ -401,12 +427,15 @@ __all__ = [
     "logsubexp",
     "logsumexp",
     "ncf_cdf",
+    "ncf_log_pdf",
+    "ncf_sf",
     "nchisq_cdf",
     "nchisq_sf",
     "nct_cdf",
     "ndtri_exp",
     "norm_cdf",
     "norm_isf",
+    "norm_pdf",
     "norm_ppf",
     "norm_sf",
     "owens_t",
@@ -415,6 +444,7 @@ __all__ = [
     "rfft",
     "softplus",
     "spence",
+    "student_t_cdf",
     "tgamma",
     "trigamma",
     "wright_omega",

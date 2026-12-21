@@ -11,27 +11,29 @@
 
 use std::collections::BTreeMap;
 
-use numpy::{PyArray1, PyArray2, PyArrayMethods};
+use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray3, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use so_core::{ColumnView, SoRng, Table};
-use so_linalg::Mat;
+use so_linalg::{Mat, validate_finite_mat};
 use so_multivar::{
     BivariateCopula, BivariateCopulaFamily, BoxMResult, CanonicalTest, Cca, EvtMethod,
     FactorAnalysis, FactorAnalysisConfig, FactorMethod, FactorRotation, FactorScoreMethod, FastIca,
     FastIcaConfig, GaussianCopula, GaussianMixture, GevFit, GmmConfig, GmmCovType, GpdFit,
     GraphicalLassoResult, HenzeZirklerResult, HotellingResult, IcaAlgorithm, IcaFun, LdaModel,
-    ManovaResult, ManovaStat, MardiaTestResult, MeanResidualLifePoint, Pca, PlsRegression,
-    ProbabilisticPca, QdaModel, RandomizedPca, ReturnLevelResult, SemConfig, SemEstimator, SemFit,
-    SemModel, SemModelSpec, SemOperator, SemSeKind, ShrinkageCovResult, SparsePca, StudentTCopula,
-    TailIndexEstimate, VineCopula, VineCriterion, VineStructure,
+    LowOverlapPolicy, LowRankLedoitWolfResult, ManovaResult, ManovaStat, MardiaTestResult,
+    MeanResidualLifePoint, Pca, PlsRegression, ProbabilisticPca, QdaModel, RandomizedPca,
+    ReturnLevelResult, SemConfig, SemEstimator, SemFit, SemModel, SemModelSpec, SemOperator,
+    SemSeKind, ShrinkageCovResult, SparsePca, StudentTCopula, TailIndexEstimate, VineCopula,
+    VineCriterion, VineStructure,
 };
 
 use crate::arrow_bridge::extract_table;
 use crate::numpy_bridge::{
-    Array1F64, Array2F64, extract_design_2d, extract_usize_vec, mat_to_pyarray2,
-    vec_f64_to_pyarray1, vec_mat_to_pyarray3, vec_usize_to_pyarray1,
+    Array1F64, Array2F64, ScalarOrArray1, extract_design_2d, extract_usize_vec, mat_to_pyarray2,
+    reject_numpy_masked, resolve_broadcast_len, vec_f64_to_pyarray1, vec_mat_to_pyarray3,
+    vec_usize_to_pyarray1,
 };
 use crate::so_err_to_py;
 
@@ -298,6 +300,97 @@ fn ica_fun_label(f: IcaFun) -> &'static str {
         IcaFun::Exp => "exp",
         IcaFun::Cube => "cube",
     }
+}
+
+fn parse_low_overlap_policy(name: &str) -> PyResult<LowOverlapPolicy> {
+    match name.to_ascii_lowercase().as_str() {
+        "error" | "raise" => Ok(LowOverlapPolicy::Error),
+        "zero_off_diag" | "zero-off-diag" | "zero" => Ok(LowOverlapPolicy::ZeroOffDiag),
+        other => Err(PyValueError::new_err(format!(
+            "invalid low_overlap policy `{other}` (expected 'error' or 'zero_off_diag')"
+        ))),
+    }
+}
+
+fn build_bivar_copula(
+    family: &str,
+    theta: Option<f64>,
+    rho: Option<f64>,
+    df: Option<f64>,
+) -> PyResult<BivariateCopula> {
+    match parse_bivar_copula_family(family)? {
+        BivariateCopulaFamily::Independence => Ok(BivariateCopula::Independence),
+        BivariateCopulaFamily::Gaussian => {
+            let r = rho
+                .ok_or_else(|| PyValueError::new_err("Gaussian bivariate copula requires `rho`"))?;
+            Ok(BivariateCopula::Gaussian { rho: r })
+        }
+        BivariateCopulaFamily::StudentT => {
+            let r = rho.ok_or_else(|| {
+                PyValueError::new_err("Student-t bivariate copula requires `rho`")
+            })?;
+            let d = df
+                .ok_or_else(|| PyValueError::new_err("Student-t bivariate copula requires `df`"))?;
+            Ok(BivariateCopula::StudentT { rho: r, df: d })
+        }
+        BivariateCopulaFamily::Clayton => {
+            let t = theta.ok_or_else(|| {
+                PyValueError::new_err("Clayton bivariate copula requires `theta`")
+            })?;
+            Ok(BivariateCopula::Clayton { theta: t })
+        }
+        BivariateCopulaFamily::Gumbel => {
+            let t = theta
+                .ok_or_else(|| PyValueError::new_err("Gumbel bivariate copula requires `theta`"))?;
+            Ok(BivariateCopula::Gumbel { theta: t })
+        }
+        BivariateCopulaFamily::Frank => {
+            let t = theta
+                .ok_or_else(|| PyValueError::new_err("Frank bivariate copula requires `theta`"))?;
+            Ok(BivariateCopula::Frank { theta: t })
+        }
+        BivariateCopulaFamily::Joe => {
+            let t = theta
+                .ok_or_else(|| PyValueError::new_err("Joe bivariate copula requires `theta`"))?;
+            Ok(BivariateCopula::Joe { theta: t })
+        }
+    }
+}
+
+fn extract_cov_stack_3d(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Mat<f64>>> {
+    reject_numpy_masked(obj, "covariances")?;
+    if let Ok(arr) = obj.extract::<PyReadonlyArray3<'_, f64>>() {
+        let shape = arr.shape();
+        let (k, r, c) = (shape[0], shape[1], shape[2]);
+        let view = arr.as_array();
+        let mut mats = Vec::with_capacity(k);
+        for comp in 0..k {
+            mats.push(Mat::from_fn(r, c, |i, j| view[(comp, i, j)]));
+        }
+        return Ok(mats);
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray3<'_, f32>>() {
+        let shape = arr.shape();
+        let (k, r, c) = (shape[0], shape[1], shape[2]);
+        let view = arr.as_array();
+        let mut mats = Vec::with_capacity(k);
+        for comp in 0..k {
+            mats.push(Mat::from_fn(r, c, |i, j| f64::from(view[(comp, i, j)])));
+        }
+        return Ok(mats);
+    }
+    let iter = obj.try_iter().map_err(|_| {
+        PyTypeError::new_err(
+            "covariances must be a 3D float array of shape (K, p, p) or sequence of 2D (p, p) matrices",
+        )
+    })?;
+    let mut mats = Vec::new();
+    for item in iter {
+        let elem = item?;
+        let mh = Array2F64::extract(&elem)?;
+        mats.push(mh.as_mat_ref()?.to_owned_mat());
+    }
+    Ok(mats)
 }
 
 fn table_to_sem_matrix(table: &Table, spec: &SemModelSpec) -> PyResult<(Mat<f64>, Vec<String>)> {
@@ -984,7 +1077,7 @@ fn fit_cca<'py>(
 
 /// Fit Partial Least Squares (PLS1 / PLS2) regression via NIPALS Mode-A with regression deflation.
 #[pyfunction]
-#[pyo3(signature = (x, y, n_components = 2, scale = true, max_iter = 500, tol = 1e-12, x_new = None))]
+#[pyo3(signature = (x, y, n_components = 2, scale = true, max_iter = 500, tol = 1e-12, x_new = None, y_new = None))]
 #[allow(
     clippy::too_many_arguments,
     reason = "matches PlsRegression hyperparameters plus optional out-of-sample prediction/transform"
@@ -998,6 +1091,7 @@ fn fit_pls<'py>(
     max_iter: usize,
     tol: f64,
     x_new: Option<&Bound<'py, PyAny>>,
+    y_new: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let xh = extract_design_2d(x)?;
     let yh = extract_design_2d(y)?;
@@ -1011,15 +1105,27 @@ fn fit_pls<'py>(
         Some(h) => Some(h.as_mat_ref()?),
         None => None,
     };
+    let ynh = match y_new {
+        Some(yn) => Some(extract_design_2d(yn)?),
+        None => None,
+    };
+    let ynref = match &ynh {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
 
-    let (fit, predicted, transformed) = py
+    let (fit, predicted, transformed, transformed_y) = py
         .detach(|| -> so_core::SoResult<_> {
             let fit = PlsRegression::fit(xref, yref, n_components, scale, max_iter, tol)?;
             let (pred, tr) = match xnref {
                 Some(xn) => (Some(fit.predict(xn)?), Some(fit.transform(xn)?)),
                 None => (None, None),
             };
-            Ok((fit, pred, tr))
+            let tr_y = match ynref {
+                Some(yn) => Some(fit.transform_y(yn)?),
+                None => None,
+            };
+            Ok((fit, pred, tr, tr_y))
         })
         .map_err(so_err_to_py)?;
 
@@ -1061,6 +1167,10 @@ fn fit_pls<'py>(
     match transformed {
         Some(m) => out.set_item("transformed", mat_to_pyarray2(py, m.as_ref())?)?,
         None => out.set_item("transformed", py.None())?,
+    }
+    match transformed_y {
+        Some(m) => out.set_item("transformed_y", mat_to_pyarray2(py, m.as_ref())?)?,
+        None => out.set_item("transformed_y", py.None())?,
     }
     Ok(out)
 }
@@ -1639,18 +1749,18 @@ fn fit_gmm<'py>(
         None => None,
     };
 
-    let (model, labels, resp, scores, new_labels, new_resp) = py
+    let (model, labels, resp, scores, new_labels, new_resp, new_scores) = py
         .detach(|| -> so_core::SoResult<_> {
             let (model, labels, resp, scores) =
                 GaussianMixture::fit_and_evaluate(xref, n_components, ctype, &cfg)?;
-            let (nl, nr) = match xnref {
+            let (nl, nr, ns) = match xnref {
                 Some(xn) => {
-                    let (nl, nr, _) = model.evaluate(xn)?;
-                    (Some(nl), Some(nr))
+                    let (nl, nr, ns) = model.evaluate(xn)?;
+                    (Some(nl), Some(nr), Some(ns))
                 }
-                None => (None, None),
+                None => (None, None, None),
             };
-            Ok((model, labels, resp, scores, nl, nr))
+            Ok((model, labels, resp, scores, nl, nr, ns))
         })
         .map_err(so_err_to_py)?;
 
@@ -1679,7 +1789,119 @@ fn fit_gmm<'py>(
         Some(m) => out.set_item("new_responsibilities", mat_to_pyarray2(py, m.as_ref())?)?,
         None => out.set_item("new_responsibilities", py.None())?,
     }
+    match new_scores {
+        Some(v) => out.set_item("new_sample_log_likelihood", vec_f64_to_pyarray1(py, v))?,
+        None => out.set_item("new_sample_log_likelihood", py.None())?,
+    }
     Ok(out)
+}
+
+/// Evaluate per-observation Gaussian Mixture Model log-densities $\ln p(x_i)$
+/// given component `weights`, `means`, and `covariances` (`(K, p, p)` stack).
+#[pyfunction]
+#[pyo3(signature = (x, weights, means, covariances, cov_type = "full"))]
+fn gmm_score_samples<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    weights: &Bound<'py, PyAny>,
+    means: &Bound<'py, PyAny>,
+    covariances: &Bound<'py, PyAny>,
+    cov_type: &str,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let xh = extract_design_2d(x)?;
+    let xref = xh.as_mat_ref()?;
+    let wh = Array1F64::extract(weights)?;
+    let ws = wh.as_slice()?;
+    let mh = extract_design_2d(means)?;
+    let mref = mh.as_mat_ref()?;
+    let covs = extract_cov_stack_3d(covariances)?;
+    let ctype = parse_gmm_cov_type(cov_type)?;
+
+    let k = ws.len();
+    if k == 0 {
+        return Err(PyValueError::new_err(
+            "gmm_score_samples requires at least 1 mixture component",
+        ));
+    }
+    let mut w_sum = 0.0_f64;
+    for (idx, &w) in ws.iter().enumerate() {
+        if !w.is_finite() {
+            return Err(so_err_to_py(so_core::SoError::NonFiniteInput {
+                name: "weights".to_owned(),
+                index: idx,
+            }));
+        }
+        if w < 0.0 {
+            return Err(PyValueError::new_err(format!(
+                "gmm_score_samples weights must be non-negative, got {w} at index {idx}"
+            )));
+        }
+        w_sum += w;
+    }
+    if !w_sum.is_finite() || (w_sum - 1.0).abs() > 1e-6 {
+        return Err(PyValueError::new_err(format!(
+            "gmm_score_samples weights must sum to 1.0, got {w_sum}"
+        )));
+    }
+    let p = mref.ncols();
+    if p == 0 {
+        return Err(PyValueError::new_err(
+            "gmm_score_samples requires at least 1 feature column",
+        ));
+    }
+    if mref.nrows() != k {
+        return Err(PyValueError::new_err(format!(
+            "means row count ({}) must match weights length ({k})",
+            mref.nrows()
+        )));
+    }
+    validate_finite_mat("means", mref).map_err(so_err_to_py)?;
+    if covs.len() != k {
+        return Err(PyValueError::new_err(format!(
+            "covariances length ({}) must match weights length ({k})",
+            covs.len()
+        )));
+    }
+    for (comp, cov_k) in covs.iter().enumerate() {
+        if cov_k.nrows() != p || cov_k.ncols() != p {
+            return Err(PyValueError::new_err(format!(
+                "covariances[{comp}] has shape ({}, {}), expected ({p}, {p})",
+                cov_k.nrows(),
+                cov_k.ncols()
+            )));
+        }
+        validate_finite_mat("covariances", cov_k.as_ref()).map_err(so_err_to_py)?;
+        if matches!(ctype, GmmCovType::Diag | GmmCovType::Spherical) {
+            for j in 0..p {
+                if cov_k[(j, j)] <= 0.0 {
+                    return Err(so_err_to_py(so_core::SoError::SingularMatrix(format!(
+                        "gmm_score_samples: non-positive diagonal variance {} in component {comp}",
+                        cov_k[(j, j)]
+                    ))));
+                }
+            }
+        }
+    }
+
+    let model = GaussianMixture {
+        n_obs: 0,
+        n_features: p,
+        n_components: k,
+        cov_type: ctype,
+        weights: ws.to_vec(),
+        means: mref.to_owned_mat(),
+        covariances: covs,
+        log_likelihood: 0.0,
+        aic: 0.0,
+        bic: 0.0,
+        icl: 0.0,
+        iterations: 0,
+        converged: true,
+    };
+    let scores = py
+        .detach(|| model.score_samples(xref))
+        .map_err(so_err_to_py)?;
+    Ok(vec_f64_to_pyarray1(py, scores))
 }
 
 // ============================================================================
@@ -1702,14 +1924,114 @@ fn fit_gmm<'py>(
 /// that keeps low-rank Woodbury diagonal shifts non-singular (`diag_shift = mu > 0`)
 /// — whereas `scikit-learn` reports `0.0` (both yield the identical matrix $\mu I_p$).
 #[pyfunction]
-#[pyo3(signature = (x,))]
-fn ledoit_wolf_cov<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+#[pyo3(signature = (x, ddof = None))]
+fn ledoit_wolf_cov<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    ddof: Option<usize>,
+) -> PyResult<Bound<'py, PyDict>> {
     let xh = extract_design_2d(x)?;
     let xref = xh.as_mat_ref()?;
     let res = py
-        .detach(|| so_multivar::ledoit_wolf_cov(xref))
+        .detach(|| match ddof {
+            None => so_multivar::ledoit_wolf_cov(xref),
+            Some(d) => so_multivar::ledoit_wolf_cov_with_ddof(xref, d),
+        })
         .map_err(so_err_to_py)?;
     shrinkage_cov_to_dict(py, res)
+}
+
+/// Compact $O(T^2 N)$ Ledoit–Wolf (2004) shrinkage covariance estimator returning the
+/// factorized representation $\hat{\Sigma} = \texttt{diag\_shift} \cdot I_N + \texttt{factor}^\top \texttt{factor}$
+/// without allocating an $N \times N$ covariance matrix.
+#[pyfunction]
+#[pyo3(signature = (x, ddof = None))]
+fn ledoit_wolf_cov_low_rank<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    ddof: Option<usize>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let xh = extract_design_2d(x)?;
+    let xref = xh.as_mat_ref()?;
+    let res: LowRankLedoitWolfResult = py
+        .detach(|| match ddof {
+            None => so_multivar::ledoit_wolf_cov_low_rank(xref),
+            Some(d) => so_multivar::ledoit_wolf_cov_low_rank_with_ddof(xref, d),
+        })
+        .map_err(so_err_to_py)?;
+    let out = PyDict::new(py);
+    out.set_item("factor", mat_to_pyarray2(py, res.factor.as_ref())?)?;
+    out.set_item("diag_shift", res.diag_shift)?;
+    out.set_item("shrinkage", res.shrinkage)?;
+    out.set_item("target_scale", res.target_scale)?;
+    Ok(out)
+}
+
+/// Compact $O(T N)$ centered sample-covariance factor $B \in \mathbb{R}^{T \times N}$
+/// satisfying $B^\top B = \hat{\Sigma}_{\text{sample}}$ without forming an $N \times N$ matrix.
+#[pyfunction]
+#[pyo3(signature = (x, ddof = 1))]
+fn sample_cov_low_rank<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    ddof: usize,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let xh = extract_design_2d(x)?;
+    let xref = xh.as_mat_ref()?;
+    let factor = py
+        .detach(|| so_multivar::sample_cov_low_rank(xref, ddof))
+        .map_err(so_err_to_py)?;
+    mat_to_pyarray2(py, factor.as_ref())
+}
+
+/// Pairwise-complete NaN-aware Ledoit–Wolf shrinkage covariance estimator toward $\mu I_N$
+/// with exact positive-semidefiniteness floor and configurable `ddof` (`0` or `1`) and
+/// off-diagonal `low_overlap` policy (`"error"` or `"zero_off_diag"`).
+#[pyfunction]
+#[pyo3(signature = (x, min_periods = 2, ddof = None, low_overlap = None))]
+fn ledoit_wolf_cov_pairwise_nan<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    min_periods: usize,
+    ddof: Option<usize>,
+    low_overlap: Option<&str>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let xh = extract_design_2d(x)?;
+    let xref = xh.as_mat_ref()?;
+    let policy = match low_overlap {
+        Some(name) => Some(parse_low_overlap_policy(name)?),
+        None => None,
+    };
+    let res = py
+        .detach(|| match (ddof, policy) {
+            (None, None) => so_multivar::ledoit_wolf_cov_pairwise_nan(xref, min_periods),
+            (d_opt, p_opt) => so_multivar::ledoit_wolf_cov_pairwise_nan_with_options(
+                xref,
+                min_periods,
+                d_opt.unwrap_or(1),
+                p_opt.unwrap_or(LowOverlapPolicy::Error),
+            ),
+        })
+        .map_err(so_err_to_py)?;
+    shrinkage_cov_to_dict(py, res)
+}
+
+/// Causal exponentially weighted moving-average (EWMA) covariance estimator with unbiased
+/// reliability weights and optional variance-preserving diagonal shrinkage.
+#[pyfunction]
+#[pyo3(signature = (x, half_life, diag_shrinkage = 0.0))]
+fn ewma_cov<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    half_life: f64,
+    diag_shrinkage: f64,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let xh = extract_design_2d(x)?;
+    let xref = xh.as_mat_ref()?;
+    let cov = py
+        .detach(|| so_multivar::ewma_cov(xref, half_life, diag_shrinkage))
+        .map_err(so_err_to_py)?;
+    mat_to_pyarray2(py, cov.as_ref())
 }
 
 /// Oracle Approximating Shrinkage (OAS — Chen, Wiesel, Eldar & Hero 2010, Eq. 23)
@@ -1858,6 +2180,91 @@ fn fit_bivariate_copula<'py>(
         None => out.set_item("samples", py.None())?,
     }
     Ok(out)
+}
+
+/// Evaluate the bivariate copula conditional CDF ($h$-function)
+/// $h(u \mid v) = \partial C(u, v) / \partial v = P(U \le u \mid V = v)$
+/// for scalar or broadcastable 1D arrays `(u, v)`.
+#[pyfunction]
+#[pyo3(signature = (u, v, family = "clayton", theta = None, rho = None, df = None))]
+fn bivariate_copula_h_func<'py>(
+    py: Python<'py>,
+    u: &Bound<'py, PyAny>,
+    v: &Bound<'py, PyAny>,
+    family: &str,
+    theta: Option<f64>,
+    rho: Option<f64>,
+    df: Option<f64>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let cop = build_bivar_copula(family, theta, rho, df)?;
+    let vu = ScalarOrArray1::extract(u)?;
+    let vv = ScalarOrArray1::extract(v)?;
+    let n_opt = resolve_broadcast_len(&[vu.array_len()?, vv.array_len()?])?;
+    let u_view = vu.as_view()?;
+    let v_view = vv.as_view()?;
+    match n_opt {
+        None => {
+            let val = py
+                .detach(|| cop.h_func(u_view.get(0), v_view.get(0)))
+                .map_err(so_err_to_py)?;
+            Ok(val.into_pyobject(py)?.into_any())
+        }
+        Some(n) => {
+            let out = py
+                .detach(|| -> so_core::SoResult<Vec<f64>> {
+                    cop.validate()?;
+                    let mut vals = Vec::with_capacity(n);
+                    for i in 0..n {
+                        vals.push(cop.h_func(u_view.get(i), v_view.get(i))?);
+                    }
+                    Ok(vals)
+                })
+                .map_err(so_err_to_py)?;
+            Ok(vec_f64_to_pyarray1(py, out).into_any())
+        }
+    }
+}
+
+/// Evaluate the inverse bivariate copula conditional CDF $h^{-1}(p \mid v)$
+/// returning $u \in (0, 1)$ such that $h(u \mid v) = p$ for scalar or broadcastable 1D arrays.
+#[pyfunction]
+#[pyo3(signature = (p, v, family = "clayton", theta = None, rho = None, df = None))]
+fn bivariate_copula_h_inv<'py>(
+    py: Python<'py>,
+    p: &Bound<'py, PyAny>,
+    v: &Bound<'py, PyAny>,
+    family: &str,
+    theta: Option<f64>,
+    rho: Option<f64>,
+    df: Option<f64>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let cop = build_bivar_copula(family, theta, rho, df)?;
+    let vp = ScalarOrArray1::extract(p)?;
+    let vv = ScalarOrArray1::extract(v)?;
+    let n_opt = resolve_broadcast_len(&[vp.array_len()?, vv.array_len()?])?;
+    let p_view = vp.as_view()?;
+    let v_view = vv.as_view()?;
+    match n_opt {
+        None => {
+            let val = py
+                .detach(|| cop.h_inv(p_view.get(0), v_view.get(0)))
+                .map_err(so_err_to_py)?;
+            Ok(val.into_pyobject(py)?.into_any())
+        }
+        Some(n) => {
+            let out = py
+                .detach(|| -> so_core::SoResult<Vec<f64>> {
+                    cop.validate()?;
+                    let mut vals = Vec::with_capacity(n);
+                    for i in 0..n {
+                        vals.push(cop.h_inv(p_view.get(i), v_view.get(i))?);
+                    }
+                    Ok(vals)
+                })
+                .map_err(so_err_to_py)?;
+            Ok(vec_f64_to_pyarray1(py, out).into_any())
+        }
+    }
 }
 
 /// Fit a $d$-dimensional Gaussian Copula by normal-score MLE on pseudo-observations.
@@ -2281,13 +2688,20 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(fit_lda, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_qda, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_gmm, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(gmm_score_samples, &sub)?)?;
     // High-dimensional covariance & precision
     sub.add_function(wrap_pyfunction!(ledoit_wolf_cov, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(ledoit_wolf_cov_low_rank, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(sample_cov_low_rank, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(ledoit_wolf_cov_pairwise_nan, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(ewma_cov, &sub)?)?;
     sub.add_function(wrap_pyfunction!(oas_cov, &sub)?)?;
     sub.add_function(wrap_pyfunction!(graphical_lasso, &sub)?)?;
     // Copulas
     sub.add_function(wrap_pyfunction!(pseudo_observations, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_bivariate_copula, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(bivariate_copula_h_func, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(bivariate_copula_h_inv, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_gaussian_copula, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_student_t_copula, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_vine_copula, &sub)?)?;

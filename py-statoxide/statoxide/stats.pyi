@@ -395,6 +395,33 @@ def meta_analysis(
     alpha: float = 0.05,
 ) -> dict[str, Any]: ...
 
+# Scalar descriptive, standardization, 1D regression & Wald power primitives
+def mean(x: Any) -> float: ...
+def variance(x: Any, ddof: int = 1) -> float: ...
+def std_dev(x: Any, ddof: int = 1) -> float: ...
+def median(x: Any) -> float: ...
+def iqr(x: Any, method: str = "r7") -> float: ...
+def mad(x: Any, scale_to_normal: bool = True) -> float: ...
+def mean_abs_dev(x: Any) -> float: ...
+def quantile_sorted(sorted_x: Any, q: float, method: str = "r7") -> float: ...
+def winsorize_bounds(
+    x: Any,
+    lower_q: float,
+    upper_q: float,
+    method: str = "r7",
+) -> tuple[float, float]: ...
+def zscore(x: Any, ddof: int = 0) -> Any: ...
+def weighted_zscore(
+    x: Any,
+    weights: Any,
+    reliability_weights: bool = False,
+) -> Any: ...
+def rank_gauss(x: Any, method: str = "average") -> Any: ...
+def covariance(x: Any, y: Any, ddof: int = 1) -> float: ...
+def ols_1d(x: Any, y: Any) -> dict[str, Any]: ...
+def wls_1d(x: Any, y: Any, weights: Any) -> dict[str, Any]: ...
+def statistical_power(effect: float, se: float, alpha: float = 0.05) -> float: ...
+
 __all__ = [
     "adaptive_prediction_sets",
     "adjust_pvalues",
@@ -417,6 +444,7 @@ __all__ = [
     "cohens_kappa",
     "corr_matrix",
     "cov_matrix",
+    "covariance",
     "cqr_intervals",
     "cramer_von_mises_1samp",
     "cramer_von_mises_2samp",
@@ -439,6 +467,7 @@ __all__ = [
     "group_sequential_bounds",
     "hsic",
     "huber_location",
+    "iqr",
     "jackknife_mean",
     "jackknife_plus_intervals",
     "jarque_bera",
@@ -452,14 +481,19 @@ __all__ = [
     "kurtosis",
     "levene_test",
     "lilliefors_test",
+    "mad",
     "mann_whitney_u",
     "mcnemar_test",
+    "mean",
+    "mean_abs_dev",
+    "median",
     "meta_analysis",
     "mood_median_test",
     "mood_scale_test",
     "msprt_normal",
     "msprt_stream",
     "odds_ratio_2x2",
+    "ols_1d",
     "partial_correlation",
     "pearson_r",
     "permutation_test_two_sample",
@@ -469,7 +503,9 @@ __all__ = [
     "proportions_ztest",
     "qn_scale",
     "quantile",
+    "quantile_sorted",
     "rank_data",
+    "rank_gauss",
     "ratio_metric_ab_test",
     "relative_risk_2x2",
     "romano_wolf_stepdown",
@@ -485,6 +521,8 @@ __all__ = [
     "somers_d",
     "spearman_r",
     "split_conformal_regression",
+    "statistical_power",
+    "std_dev",
     "studentized_range_sf",
     "t_test_1samp",
     "t_test_ind",
@@ -492,13 +530,18 @@ __all__ = [
     "tost_ind",
     "trimmed_mean",
     "tukey_hsd",
+    "variance",
     "weighted_mean",
     "weighted_variance",
+    "weighted_zscore",
     "welch_anova",
     "wilcoxon_signed_rank",
     "winsorize",
+    "winsorize_bounds",
+    "wls_1d",
     "yeojohnson_llf",
     "yeojohnson_transform",
     "z_test_1samp",
     "z_test_2samp",
+    "zscore",
 ]

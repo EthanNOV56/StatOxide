@@ -10,11 +10,11 @@
 //! Borusyak–Jaravel–Spiess / Event Study / HonestDiD), Synthetic Control
 //! (SCM / Synthetic DiD / Ridge-Augmented SCM), and Sharp/Fuzzy RDD + CJM density test.
 
-use numpy::PyReadonlyArray1;
+use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
-use so_core::{ColumnView, HypothesisTest, Table};
+use so_core::{ColumnView, HypothesisTest, MissingPolicy, Table};
 use so_panel::{
     AttGtCell, AugSynthConfig, AugSynthFit, AugmentedSynth, BetweenModel, BorusyakConfig,
     BorusyakFit, BorusyakImputation, CallawaySantAnna, CallawaySantAnnaConfig, CallawaySantAnnaFit,
@@ -24,10 +24,11 @@ use so_panel::{
     FamaMacBethFit, FamaMacBethSeMethod, FeOlsConfig, FeOlsFit, FeOlsModel, FirstDifferenceModel,
     HonestDidMethod, HonestDidResult, HonestDidSensitivity, IvConfig, IvDiagnostics, IvEstimator,
     IvFit, IvModel, PanelLinearConfig, PanelLinearFit, PanelVcovSpec, PooledOlsModel,
-    RandomEffectsConfig, RandomEffectsFit, RandomEffectsModel, RddConfig, RddDensityTestResult,
-    RddFit, RddKernel, RddModel, ReVarianceMethod, SdidConfig, SdidFit, SdidSeMethod, SunAbraham,
-    SunAbrahamConfig, SunAbrahamFit, SurConfig, SurFit, SurModel, SynthConfig, SynthFit,
-    SyntheticControl, SyntheticDid, SystemEquation, ThreeSlsFit, ThreeSlsModel,
+    PreparedFeOls, RandomEffectsConfig, RandomEffectsFit, RandomEffectsModel, RddConfig,
+    RddDensityTestResult, RddFit, RddKernel, RddModel, ReVarianceMethod, SdidConfig, SdidFit,
+    SdidSeMethod, SunAbraham, SunAbrahamConfig, SunAbrahamFit, SurConfig, SurFit, SurModel,
+    SynthConfig, SynthFit, SyntheticControl, SyntheticDid, SystemEquation, ThreeSlsFit,
+    ThreeSlsModel,
 };
 
 use crate::arrow_bridge::extract_table;
@@ -84,6 +85,88 @@ pub(crate) fn extract_fe_groups_opt(obj: Option<&Bound<'_, PyAny>>) -> PyResult<
         return Ok(Vec::new());
     }
     extract_cluster_ways_fast(val)
+}
+
+fn parse_missing_policy(name: &str) -> PyResult<MissingPolicy> {
+    match name.to_ascii_lowercase().as_str() {
+        "omit" | "drop" => Ok(MissingPolicy::Omit),
+        "raise" => Ok(MissingPolicy::Raise),
+        "propagate" => Ok(MissingPolicy::Propagate),
+        other => Err(PyValueError::new_err(format!(
+            "invalid missing policy `{other}` (expected 'raise', 'omit', or 'propagate')"
+        ))),
+    }
+}
+
+/// Extract multi-outcome response matrix `ys` from either a 2D `(n_obs, k)` NumPy array
+/// (columns = outcomes) or a sequence of 1D outcome arrays `[y1, y2, ...]`.
+fn extract_multi_outcomes(obj: &Bound<'_, PyAny>, n_obs: usize) -> PyResult<Vec<Vec<f64>>> {
+    reject_numpy_masked(obj, "ys")?;
+    if let Ok(arr2) = obj.extract::<PyReadonlyArray2<'_, f64>>() {
+        let view = arr2.as_array();
+        let shape = arr2.shape();
+        let (nrows, k) = (shape[0], shape[1]);
+        if nrows != n_obs {
+            return Err(PyValueError::new_err(format!(
+                "ys 2D array row count ({nrows}) must match x row count ({n_obs})"
+            )));
+        }
+        return Ok((0..k)
+            .map(|j| (0..nrows).map(|i| view[(i, j)]).collect())
+            .collect());
+    }
+    if let Ok(arr2) = obj.extract::<PyReadonlyArray2<'_, i64>>() {
+        let view = arr2.as_array();
+        let shape = arr2.shape();
+        let (nrows, k) = (shape[0], shape[1]);
+        if nrows != n_obs {
+            return Err(PyValueError::new_err(format!(
+                "ys 2D array row count ({nrows}) must match x row count ({n_obs})"
+            )));
+        }
+        return Ok((0..k)
+            .map(|j| (0..nrows).map(|i| view[(i, j)] as f64).collect())
+            .collect());
+    }
+    if let Ok(arr2) = obj.extract::<PyReadonlyArray2<'_, f32>>() {
+        let view = arr2.as_array();
+        let shape = arr2.shape();
+        let (nrows, k) = (shape[0], shape[1]);
+        if nrows != n_obs {
+            return Err(PyValueError::new_err(format!(
+                "ys 2D array row count ({nrows}) must match x row count ({n_obs})"
+            )));
+        }
+        return Ok((0..k)
+            .map(|j| (0..nrows).map(|i| f64::from(view[(i, j)])).collect())
+            .collect());
+    }
+    let iter = obj.try_iter().map_err(|_| {
+        PyTypeError::new_err(
+            "ys must be a 2D (n, k) float array or a sequence of 1D outcome arrays",
+        )
+    })?;
+    let mut out = Vec::new();
+    for item in iter {
+        let elem = item?;
+        let h = Array1F64::extract(&elem)?;
+        out.push(h.as_slice()?.to_vec());
+    }
+    if out.len() == n_obs && out.first().is_some_and(|r| r.len() != n_obs) {
+        let k = out.first().map_or(0, Vec::len);
+        for (r_idx, row) in out.iter().enumerate() {
+            if row.len() != k {
+                return Err(PyValueError::new_err(format!(
+                    "ragged ys input: row {r_idx} has length {}, expected {k}",
+                    row.len()
+                )));
+            }
+        }
+        return Ok((0..k)
+            .map(|j| out.iter().map(|row| row[j]).collect())
+            .collect());
+    }
+    Ok(out)
 }
 
 /// Extract cluster column(s) from either integer array(s) or column name(s) inside a `Table`.
@@ -1143,6 +1226,419 @@ fn fit_fe_ols<'py>(
         })
         .map_err(so_err_to_py)?;
     fe_ols_fit_to_dict(py, fit, wald)
+}
+
+/// Prepared multi-way HDFE Panel OLS / WLS design handle caching singleton pruning,
+/// demeaned regressors, weighted rank-revealing QR factorization, and covariance bread
+/// across arbitrary outcomes (`so_panel::PreparedFeOls`).
+#[pyclass(frozen, name = "PreparedFeOls", module = "statoxide.panel")]
+struct PyPreparedFeOls {
+    inner: PreparedFeOls,
+}
+
+#[pymethods]
+impl PyPreparedFeOls {
+    #[getter]
+    fn n_obs_input(&self) -> usize {
+        self.inner.n_obs_input()
+    }
+
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.n_obs()
+    }
+
+    #[getter]
+    fn n_features(&self) -> usize {
+        self.inner.n_features()
+    }
+
+    #[getter]
+    fn n_singletons_dropped(&self) -> usize {
+        self.inner.n_singletons_dropped()
+    }
+
+    #[getter]
+    fn rank(&self) -> usize {
+        self.inner.rank()
+    }
+
+    #[getter]
+    fn absorbed_dof(&self) -> usize {
+        self.inner.absorbed_dof()
+    }
+
+    #[getter]
+    fn connected_components(&self) -> usize {
+        self.inner.connected_components()
+    }
+
+    #[getter]
+    fn hdfe_tol(&self) -> f64 {
+        self.inner.hdfe_tol()
+    }
+
+    #[getter]
+    fn active_mask<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<bool>> {
+        PyArray1::from_slice(py, self.inner.active_mask())
+    }
+
+    /// Fit a single complete outcome `y` against this prepared HDFE design, returning
+    /// a full `FeOlsFit` dict without recomputing regressor demeaning or QR factorization.
+    #[pyo3(signature = (
+        y,
+        vcov = None,
+        clusters = None,
+        time_ids = None,
+        hac_lags = None,
+        hac_kernel = "bartlett",
+        small_sample_correction = true,
+        clip_psd = true,
+        wald_r = None,
+        wald_q = None,
+    ))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches PreparedFeOls::fit_outcome optional vcov override and Wald test surface"
+    )]
+    fn fit_outcome<'py>(
+        &self,
+        py: Python<'py>,
+        y: &Bound<'py, PyAny>,
+        vcov: Option<&str>,
+        clusters: Option<&Bound<'py, PyAny>>,
+        time_ids: Option<&Bound<'py, PyAny>>,
+        hac_lags: Option<usize>,
+        hac_kernel: &str,
+        small_sample_correction: bool,
+        clip_psd: bool,
+        wald_r: Option<&Bound<'py, PyAny>>,
+        wald_q: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let yh = Array1F64::extract(y)?;
+        let ys = yh.as_slice()?;
+        let wald_spec = extract_wald_restriction(wald_r, wald_q)?;
+        let wald_ref = match &wald_spec {
+            Some((rm, qv)) => Some((rm.as_mat_ref()?, qv.as_slice())),
+            None => None,
+        };
+        let vcov_override = match vcov {
+            Some(v) => Some(parse_panel_vcov(
+                v,
+                clusters,
+                time_ids,
+                hac_lags,
+                hac_kernel,
+                small_sample_correction,
+                clip_psd,
+                None,
+            )?),
+            None => {
+                if clusters.is_some() || time_ids.is_some() || hac_lags.is_some() {
+                    return Err(PyValueError::new_err(
+                        "clusters, time_ids, and hac_lags overrides require `vcov` to be specified",
+                    ));
+                }
+                None
+            }
+        };
+        let (fit, wald) = py
+            .detach(|| -> so_core::SoResult<_> {
+                let fit = self.inner.fit_outcome(ys, vcov_override.as_ref())?;
+                let wald = match wald_ref {
+                    Some((rm, qv)) => Some(fit.wald_test(rm, qv)?),
+                    None => None,
+                };
+                Ok((fit, wald))
+            })
+            .map_err(so_err_to_py)?;
+        fe_ols_fit_to_dict(py, fit, wald)
+    }
+
+    /// Fit a batch of complete outcomes `ys` (2D `(n, k)` array or sequence of 1D arrays)
+    /// against this prepared HDFE design, returning a list of `FeOlsFit` dicts.
+    #[pyo3(signature = (
+        ys,
+        vcov = None,
+        clusters = None,
+        time_ids = None,
+        hac_lags = None,
+        hac_kernel = "bartlett",
+        small_sample_correction = true,
+        clip_psd = true,
+        wald_r = None,
+        wald_q = None,
+    ))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches PreparedFeOls::fit_outcomes optional vcov override and Wald test surface"
+    )]
+    fn fit_outcomes<'py>(
+        &self,
+        py: Python<'py>,
+        ys: &Bound<'py, PyAny>,
+        vcov: Option<&str>,
+        clusters: Option<&Bound<'py, PyAny>>,
+        time_ids: Option<&Bound<'py, PyAny>>,
+        hac_lags: Option<usize>,
+        hac_kernel: &str,
+        small_sample_correction: bool,
+        clip_psd: bool,
+        wald_r: Option<&Bound<'py, PyAny>>,
+        wald_q: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let ys_owned = extract_multi_outcomes(ys, self.inner.n_obs_input())?;
+        let wald_spec = extract_wald_restriction(wald_r, wald_q)?;
+        let wald_ref = match &wald_spec {
+            Some((rm, qv)) => Some((rm.as_mat_ref()?, qv.as_slice())),
+            None => None,
+        };
+        let vcov_override = match vcov {
+            Some(v) => Some(parse_panel_vcov(
+                v,
+                clusters,
+                time_ids,
+                hac_lags,
+                hac_kernel,
+                small_sample_correction,
+                clip_psd,
+                None,
+            )?),
+            None => {
+                if clusters.is_some() || time_ids.is_some() || hac_lags.is_some() {
+                    return Err(PyValueError::new_err(
+                        "clusters, time_ids, and hac_lags overrides require `vcov` to be specified",
+                    ));
+                }
+                None
+            }
+        };
+        let results = py
+            .detach(
+                || -> so_core::SoResult<Vec<(FeOlsFit, Option<HypothesisTest>)>> {
+                    let y_refs: Vec<&[f64]> = ys_owned.iter().map(Vec::as_slice).collect();
+                    let fits = self.inner.fit_outcomes(&y_refs, vcov_override.as_ref())?;
+                    let mut pairs = Vec::with_capacity(fits.len());
+                    for fit in fits {
+                        let wald = match wald_ref {
+                            Some((rm, qv)) => Some(fit.wald_test(rm, qv)?),
+                            None => None,
+                        };
+                        pairs.push((fit, wald));
+                    }
+                    Ok(pairs)
+                },
+            )
+            .map_err(so_err_to_py)?;
+        let list = PyList::empty(py);
+        for (fit, wald) in results {
+            list.append(fe_ols_fit_to_dict(py, fit, wald)?)?;
+        }
+        Ok(list)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PreparedFeOls(n_obs_input={}, n_obs={}, n_features={}, absorbed_dof={})",
+            self.inner.n_obs_input(),
+            self.inner.n_obs(),
+            self.inner.n_features(),
+            self.inner.absorbed_dof()
+        )
+    }
+}
+
+/// Prepare a reusable multi-way HDFE Panel OLS / WLS design handle (`PreparedFeOls`)
+/// that amortizes singleton pruning, regressor demeaning, QR factorization, and bread
+/// computation across multiple outcomes.
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    fe_groups = None,
+    vcov = "homoskedastic",
+    clusters = None,
+    time_ids = None,
+    hac_lags = None,
+    hac_kernel = "bartlett",
+    small_sample_correction = true,
+    clip_psd = true,
+    weights = None,
+    drop_singletons = true,
+    nested_fe_dof_adjust = true,
+    hdfe_tol = 1e-10,
+    hdfe_max_iter = 10000,
+    alpha = 0.05,
+    col_names = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full FeOlsConfig + PanelVcovSpec econometric surface for PreparedFeOls"
+)]
+fn prepare_fe_ols(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    fe_groups: Option<&Bound<'_, PyAny>>,
+    vcov: &str,
+    clusters: Option<&Bound<'_, PyAny>>,
+    time_ids: Option<&Bound<'_, PyAny>>,
+    hac_lags: Option<usize>,
+    hac_kernel: &str,
+    small_sample_correction: bool,
+    clip_psd: bool,
+    weights: Option<&Bound<'_, PyAny>>,
+    drop_singletons: bool,
+    nested_fe_dof_adjust: bool,
+    hdfe_tol: f64,
+    hdfe_max_iter: usize,
+    alpha: f64,
+    col_names: Option<Vec<String>>,
+) -> PyResult<PyPreparedFeOls> {
+    let xh = extract_design_2d(x)?;
+    let xref = xh.as_mat_ref()?;
+    let fe_owned = extract_fe_groups_opt(fe_groups)?;
+    let weights_vec = match weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let vcov_spec = parse_panel_vcov(
+        vcov,
+        clusters,
+        time_ids,
+        hac_lags,
+        hac_kernel,
+        small_sample_correction,
+        clip_psd,
+        None,
+    )?;
+    let cfg = FeOlsConfig {
+        vcov: vcov_spec,
+        weights: weights_vec,
+        drop_singletons,
+        nested_fe_dof_adjust,
+        hdfe_tol,
+        hdfe_max_iter,
+        alpha,
+        col_names,
+    };
+    let inner = py
+        .detach(|| {
+            let fe_refs: Vec<&[usize]> = fe_owned.iter().map(Vec::as_slice).collect();
+            FeOlsModel::prepare(xref, &fe_refs, &cfg)
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyPreparedFeOls { inner })
+}
+
+/// Fit multi-outcome High-Dimensional Fixed-Effects (HDFE) Panel OLS / WLS reusing
+/// regressor demeaning and QR factorization across all columns of `ys`
+/// (2D `(n, k)` array or sequence of 1D arrays).
+#[pyfunction]
+#[pyo3(signature = (
+    ys,
+    x,
+    fe_groups = None,
+    vcov = "homoskedastic",
+    clusters = None,
+    time_ids = None,
+    hac_lags = None,
+    hac_kernel = "bartlett",
+    small_sample_correction = true,
+    clip_psd = true,
+    weights = None,
+    drop_singletons = true,
+    nested_fe_dof_adjust = true,
+    hdfe_tol = 1e-10,
+    hdfe_max_iter = 10000,
+    alpha = 0.05,
+    col_names = None,
+    missing = "raise",
+    wald_r = None,
+    wald_q = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full FeOlsModel::fit_multi + FeOlsConfig + PanelVcovSpec surface"
+)]
+fn fit_fe_ols_multi<'py>(
+    py: Python<'py>,
+    ys: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    fe_groups: Option<&Bound<'py, PyAny>>,
+    vcov: &str,
+    clusters: Option<&Bound<'py, PyAny>>,
+    time_ids: Option<&Bound<'py, PyAny>>,
+    hac_lags: Option<usize>,
+    hac_kernel: &str,
+    small_sample_correction: bool,
+    clip_psd: bool,
+    weights: Option<&Bound<'py, PyAny>>,
+    drop_singletons: bool,
+    nested_fe_dof_adjust: bool,
+    hdfe_tol: f64,
+    hdfe_max_iter: usize,
+    alpha: f64,
+    col_names: Option<Vec<String>>,
+    missing: &str,
+    wald_r: Option<&Bound<'py, PyAny>>,
+    wald_q: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyList>> {
+    let xh = extract_design_2d(x)?;
+    let xref = xh.as_mat_ref()?;
+    let ys_owned = extract_multi_outcomes(ys, xref.nrows())?;
+    let fe_owned = extract_fe_groups_opt(fe_groups)?;
+    let weights_vec = match weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let missing_policy = parse_missing_policy(missing)?;
+    let wald_spec = extract_wald_restriction(wald_r, wald_q)?;
+    let wald_ref = match &wald_spec {
+        Some((rm, qv)) => Some((rm.as_mat_ref()?, qv.as_slice())),
+        None => None,
+    };
+    let vcov_spec = parse_panel_vcov(
+        vcov,
+        clusters,
+        time_ids,
+        hac_lags,
+        hac_kernel,
+        small_sample_correction,
+        clip_psd,
+        None,
+    )?;
+    let cfg = FeOlsConfig {
+        vcov: vcov_spec,
+        weights: weights_vec,
+        drop_singletons,
+        nested_fe_dof_adjust,
+        hdfe_tol,
+        hdfe_max_iter,
+        alpha,
+        col_names,
+    };
+    let results = py
+        .detach(
+            || -> so_core::SoResult<Vec<(FeOlsFit, Option<HypothesisTest>)>> {
+                let y_refs: Vec<&[f64]> = ys_owned.iter().map(Vec::as_slice).collect();
+                let fe_refs: Vec<&[usize]> = fe_owned.iter().map(Vec::as_slice).collect();
+                let fits = FeOlsModel::fit_multi(&y_refs, xref, &fe_refs, &cfg, missing_policy)?;
+                let mut pairs = Vec::with_capacity(fits.len());
+                for fit in fits {
+                    let wald = match wald_ref {
+                        Some((rm, qv)) => Some(fit.wald_test(rm, qv)?),
+                        None => None,
+                    };
+                    pairs.push((fit, wald));
+                }
+                Ok(pairs)
+            },
+        )
+        .map_err(so_err_to_py)?;
+    let list = PyList::empty(py);
+    for (fit, wald) in results {
+        list.append(fe_ols_fit_to_dict(py, fit, wald)?)?;
+    }
+    Ok(list)
 }
 
 /// Fit multi-way HDFE Panel OLS / WLS directly from a Wilkinson–Rogers formula
@@ -2753,7 +3249,10 @@ fn rdd_density_test<'py>(
 pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(py, "panel")?;
     // Panel linear & dynamic GMM
+    sub.add_class::<PyPreparedFeOls>()?;
     sub.add_function(wrap_pyfunction!(fit_fe_ols, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_fe_ols_multi, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(prepare_fe_ols, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_fe_ols_formula, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_random_effects, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_first_difference, &sub)?)?;

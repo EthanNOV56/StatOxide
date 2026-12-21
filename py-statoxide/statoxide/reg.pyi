@@ -125,6 +125,7 @@ def fit_glm(
     compute_mem: bool = False,
     x_new: Any | None = None,
     offset_new: Any | None = None,
+    link_power: float | None = None,
 ) -> dict[str, Any]: ...
 def fit_glm_formula(
     formula: str,
@@ -145,6 +146,7 @@ def fit_glm_formula(
     compute_mem: bool = False,
     x_new: Any | None = None,
     offset_new: Any | None = None,
+    link_power: float | None = None,
 ) -> dict[str, Any]: ...
 def fit_gee(
     x: Any,
@@ -157,6 +159,7 @@ def fit_gee(
     tol: float = 1e-8,
     col_names: list[str] | None = None,
     x_new: Any | None = None,
+    link_power: float | None = None,
 ) -> dict[str, Any]: ...
 
 # Discrete choice, count & selection
@@ -290,6 +293,7 @@ def fit_ridge_cv(
     lambdas: Any | None = None,
     criterion: str = "gcv",
     fit_intercept: bool = True,
+    non_negative: bool = False,
 ) -> dict[str, Any]: ...
 def fit_elastic_net_cv(
     x: Any,
@@ -338,6 +342,7 @@ def fit_gam(
     max_iter: int = 100,
     tol: float = 1e-8,
     x_new: Any | None = None,
+    link_power: float | None = None,
 ) -> dict[str, Any]: ...
 
 # Hurdle, kernel, constrained/rolling/penalized, beta regression, and inference diagnostics
@@ -364,7 +369,14 @@ def fit_restricted_ls(
     r_mat: Any,
     q_vec: Any,
 ) -> dict[str, Any]: ...
-def fit_rolling_ols(x: Any, y: Any, window: int) -> dict[str, Any]: ...
+def fit_rolling_ols(
+    x: Any,
+    y: Any,
+    window: int,
+    weights: Any | None = None,
+    missing: str = "raise",
+    min_n_obs: int | None = None,
+) -> dict[str, Any]: ...
 def fit_recursive_ls(x: Any, y: Any) -> dict[str, Any]: ...
 def fit_penalized_logit(
     x: Any,
@@ -382,6 +394,25 @@ def fit_ridge(
     lam: float,
     fit_intercept: bool = True,
     x_new: Any | None = None,
+    non_negative: bool = False,
+) -> dict[str, Any]: ...
+def solve_ridge_gram(
+    xtx: Any,
+    xty: Any,
+    n: int,
+    lam: float,
+    x_mean: Any | None = None,
+    y_mean: float | None = None,
+    non_negative: bool = False,
+) -> dict[str, Any]: ...
+def solve_ridge_gram_path(
+    xtx: Any,
+    xty: Any,
+    n: int,
+    lambdas: Any,
+    x_mean: Any | None = None,
+    y_mean: float | None = None,
+    non_negative: bool = False,
 ) -> dict[str, Any]: ...
 def fit_elastic_net(
     x: Any,
@@ -393,6 +424,19 @@ def fit_elastic_net(
     tol: float = 1e-10,
     max_iter: int = 10_000,
     x_new: Any | None = None,
+) -> dict[str, Any]: ...
+def fit_elastic_net_path(
+    x: Any,
+    y: Any,
+    lambdas: Any | None = None,
+    alpha: float = 1.0,
+    fit_intercept: bool = True,
+    non_negative: bool = False,
+    weights: Any | None = None,
+    penalty_factors: Any | None = None,
+    n_lambdas: int = 100,
+    tol: float = 1e-10,
+    max_iter: int = 10_000,
 ) -> dict[str, Any]: ...
 def fit_quantreg_multi(
     x: Any,
@@ -438,6 +482,23 @@ def compute_sandwich_vcov(
     n_boot: int = 500,
     seed: int = 42,
 ) -> Any: ...
+def compute_sandwich_vcov_from_scores(
+    bread: Any,
+    scores: Any,
+    vcov_kind: str = "hc0",
+    df_resid: float | None = None,
+    hat_diag: Any | None = None,
+    sigma2: float | None = None,
+    clusters: Any | None = None,
+    time_ids: Any | None = None,
+    hac_lags: int | None = None,
+    hac_kernel: str = "bartlett",
+    small_sample_correction: bool = True,
+    clip_psd: bool = True,
+    weights: Any | None = None,
+    n_boot: int = 500,
+    seed: int = 42,
+) -> Any: ...
 def ols_influence_diagnostics(
     x: Any,
     y: Any,
@@ -462,12 +523,14 @@ __all__ = [
     "chow_test",
     "compute_cr2_vcov",
     "compute_sandwich_vcov",
+    "compute_sandwich_vcov_from_scores",
     "delta_method",
     "durbin_watson",
     "fit_beta_reg",
     "fit_debiased_lasso",
     "fit_elastic_net",
     "fit_elastic_net_cv",
+    "fit_elastic_net_path",
     "fit_gam",
     "fit_gee",
     "fit_glm",
@@ -506,6 +569,8 @@ __all__ = [
     "lowess",
     "ols_influence_diagnostics",
     "ramsey_reset_test",
+    "solve_ridge_gram",
+    "solve_ridge_gram_path",
     "theil_sen_1d",
     "white_test",
     "wild_cluster_bootstrap",

@@ -17,14 +17,15 @@ use pyo3::types::PyDict;
 use so_core::{SoError, SoResult};
 use so_linalg::Mat;
 use so_optim::{
-    Bounds, CoordinateDescentConfig, DiffObjective, FiniteDiffObjective, FistaConfig, IpmConfig,
-    LbfgsConfig, LeastSquaresObjective, LevenbergMarquardtConfig, NelderMeadConfig, OptimConfig,
-    OptimResult, OptimStatus, PowellConfig, ScalarObjective, TrustRegionConfig, TwiceDiffObjective,
+    Bounds, CoordinateDescentConfig, DiffObjective, FiniteDiffObjective, FistaConfig,
+    GramSufficientStats, IpmConfig, LbfgsConfig, LeastSquaresObjective, LevenbergMarquardtConfig,
+    NelderMeadConfig, OptimConfig, OptimResult, OptimStatus, PowellConfig, ScalarObjective,
+    TrustRegionConfig, TwiceDiffObjective,
 };
 
 use crate::numpy_bridge::{
-    Array1F64, Array2F64, mat_to_pyarray2, vec_bool_to_pyarray1, vec_f64_to_pyarray1,
-    vec_usize_to_pyarray1, vec_vec_f64_to_pyarray2,
+    Array1F64, Array2F64, mat_to_pyarray2, reject_numpy_masked, vec_bool_to_pyarray1,
+    vec_f64_to_pyarray1, vec_usize_to_pyarray1, vec_vec_f64_to_pyarray2,
 };
 use crate::so_err_to_py;
 
@@ -984,6 +985,19 @@ fn minimize_levenberg_marquardt<'py>(
     optim_result_to_dict(py, solved)
 }
 
+fn extract_box_bound_array<'py>(obj: &Bound<'py, PyAny>, dim: usize) -> PyResult<Array1F64<'py>> {
+    reject_numpy_masked(obj, "bound")?;
+    if let Ok(arr) = Array1F64::extract(obj) {
+        return Ok(arr);
+    }
+    if let Ok(scalar) = obj.extract::<f64>() {
+        return Ok(Array1F64::Owned(vec![scalar; dim]));
+    }
+    Err(PyTypeError::new_err(
+        "expected a scalar float or 1D float64 NumPy array / numeric sequence for box bound",
+    ))
+}
+
 /// Exact Euclidean projection of `v` onto the probability simplex $\Delta_r$ (default $r = 1$).
 #[pyfunction]
 #[pyo3(signature = (v, radius = 1.0))]
@@ -996,6 +1010,32 @@ fn project_simplex<'py>(
     let v_slice = v_holder.as_slice()?;
     let proj = py
         .detach(|| so_optim::project_simplex(v_slice, radius))
+        .map_err(so_err_to_py)?;
+    Ok(vec_f64_to_pyarray1(py, proj))
+}
+
+/// Exact Euclidean projection of `v` onto the box-constrained simplex hyperplane
+/// $\{x \in \mathbb{R}^p : \ell_i \le x_i \le u_i,\; \sum_i x_i = \text{target\_sum}\}$.
+///
+/// Supports infinite one-sided or two-sided bounds (`-inf`, `+inf`) and scalar or 1D array
+/// `lb` / `ub`.
+#[pyfunction]
+#[pyo3(signature = (v, lb, ub, target_sum = 1.0))]
+fn project_box_simplex<'py>(
+    py: Python<'py>,
+    v: &Bound<'py, PyAny>,
+    lb: &Bound<'py, PyAny>,
+    ub: &Bound<'py, PyAny>,
+    target_sum: f64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let v_holder = Array1F64::extract(v)?;
+    let v_slice = v_holder.as_slice()?;
+    let lb_holder = extract_box_bound_array(lb, v_slice.len())?;
+    let ub_holder = extract_box_bound_array(ub, v_slice.len())?;
+    let lb_slice = lb_holder.as_slice()?;
+    let ub_slice = ub_holder.as_slice()?;
+    let proj = py
+        .detach(|| so_optim::project_box_simplex(v_slice, lb_slice, ub_slice, target_sum))
         .map_err(so_err_to_py)?;
     Ok(vec_f64_to_pyarray1(py, proj))
 }
@@ -1225,6 +1265,251 @@ fn minimize_fista<'py>(
     optim_result_to_dict(py, res.map_err(so_err_to_py)?)
 }
 
+/// Solve weighted ElasticNet ($L_1 + L_2$) directly from $p \times p$ sufficient statistics
+/// $(X^\top X, X^\top y, n)$ via $O(p^2)$ active-set coordinate descent.
+///
+/// When `x_mean` and `y_mean` are supplied, `xtx` and `xty` represent centered sufficient
+/// statistics ($G_c = X_c^\top X_c$, $c_c = X_c^\top y_c$) and `fit_intercept` defaults to
+/// `True`; otherwise `fit_intercept` defaults to `False`.
+#[pyfunction]
+#[pyo3(signature = (
+    xtx,
+    xty,
+    n,
+    lam,
+    alpha = 1.0,
+    fit_intercept = None,
+    non_negative = false,
+    x_mean = None,
+    y_mean = None,
+    warm_start = None,
+    penalty_factors = None,
+    tol = 1e-10,
+    max_iter = 10_000,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches Gram ElasticNet coordinate descent configuration surface"
+)]
+fn solve_elastic_net_gram_cd<'py>(
+    py: Python<'py>,
+    xtx: &Bound<'py, PyAny>,
+    xty: &Bound<'py, PyAny>,
+    n: usize,
+    lam: f64,
+    alpha: f64,
+    fit_intercept: Option<bool>,
+    non_negative: bool,
+    x_mean: Option<&Bound<'py, PyAny>>,
+    y_mean: Option<f64>,
+    warm_start: Option<&Bound<'py, PyAny>>,
+    penalty_factors: Option<&Bound<'py, PyAny>>,
+    tol: f64,
+    max_iter: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let xtx_holder = Array2F64::extract(xtx)?;
+    let xty_holder = Array1F64::extract(xty)?;
+    let x_mean_holder = match x_mean {
+        Some(xm) => Some(Array1F64::extract(xm)?),
+        None => None,
+    };
+    let ws_holder = match warm_start {
+        Some(ws) => Some(Array1F64::extract(ws)?),
+        None => None,
+    };
+    let pf_vec = match penalty_factors {
+        Some(pf) => Some(Array1F64::extract(pf)?.as_slice()?.to_vec()),
+        None => None,
+    };
+
+    let xtx_ref = xtx_holder.as_mat_ref()?;
+    let xty_slice = xty_holder.as_slice()?;
+    let x_mean_slice = match &x_mean_holder {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+    let ws_slice = match &ws_holder {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+
+    let fit_int = fit_intercept.unwrap_or(x_mean_slice.is_some() || y_mean.is_some());
+    let cfg = CoordinateDescentConfig {
+        alpha,
+        fit_intercept: fit_int,
+        non_negative,
+        max_iter,
+        tol,
+        penalty_factors: pf_vec,
+    };
+    let gram = GramSufficientStats {
+        xtx: xtx_ref,
+        xty: xty_slice,
+        n,
+        x_mean: x_mean_slice,
+        y_mean,
+    };
+
+    let res = py
+        .detach(|| so_optim::solve_elastic_net_gram_cd(&gram, lam, ws_slice, &cfg))
+        .map_err(so_err_to_py)?;
+
+    let out = PyDict::new(py);
+    out.set_item("intercept", res.intercept)?;
+    out.set_item("coef", vec_f64_to_pyarray1(py, res.coef))?;
+    out.set_item("lam", res.lambda)?;
+    out.set_item("objective", res.objective)?;
+    out.set_item("max_kkt_violation", res.max_kkt_violation)?;
+    out.set_item("iterations", res.iterations)?;
+    out.set_item("converged", res.converged)?;
+    Ok(out)
+}
+
+/// Solve a warm-started ElasticNet regularization path across `lambdas` directly from
+/// $p \times p$ sufficient statistics $(X^\top X, X^\top y, n)$.
+#[pyfunction]
+#[pyo3(signature = (
+    xtx,
+    xty,
+    n,
+    lambdas,
+    alpha = 1.0,
+    fit_intercept = None,
+    non_negative = false,
+    x_mean = None,
+    y_mean = None,
+    penalty_factors = None,
+    tol = 1e-8,
+    max_iter = 10_000,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches Gram ElasticNet regularization path configuration surface"
+)]
+fn solve_elastic_net_gram_path<'py>(
+    py: Python<'py>,
+    xtx: &Bound<'py, PyAny>,
+    xty: &Bound<'py, PyAny>,
+    n: usize,
+    lambdas: &Bound<'py, PyAny>,
+    alpha: f64,
+    fit_intercept: Option<bool>,
+    non_negative: bool,
+    x_mean: Option<&Bound<'py, PyAny>>,
+    y_mean: Option<f64>,
+    penalty_factors: Option<&Bound<'py, PyAny>>,
+    tol: f64,
+    max_iter: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let xtx_holder = Array2F64::extract(xtx)?;
+    let xty_holder = Array1F64::extract(xty)?;
+    let lam_holder = Array1F64::extract(lambdas)?;
+    let x_mean_holder = match x_mean {
+        Some(xm) => Some(Array1F64::extract(xm)?),
+        None => None,
+    };
+    let pf_vec = match penalty_factors {
+        Some(pf) => Some(Array1F64::extract(pf)?.as_slice()?.to_vec()),
+        None => None,
+    };
+
+    let xtx_ref = xtx_holder.as_mat_ref()?;
+    let xty_slice = xty_holder.as_slice()?;
+    let lam_slice = lam_holder.as_slice()?;
+    let x_mean_slice = match &x_mean_holder {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+
+    let fit_int = fit_intercept.unwrap_or(x_mean_slice.is_some() || y_mean.is_some());
+    let cfg = CoordinateDescentConfig {
+        alpha,
+        fit_intercept: fit_int,
+        non_negative,
+        max_iter,
+        tol,
+        penalty_factors: pf_vec,
+    };
+    let gram = GramSufficientStats {
+        xtx: xtx_ref,
+        xty: xty_slice,
+        n,
+        x_mean: x_mean_slice,
+        y_mean,
+    };
+
+    let res = py
+        .detach(|| so_optim::solve_elastic_net_gram_path(&gram, lam_slice, &cfg))
+        .map_err(so_err_to_py)?;
+
+    let k = res.len();
+    let mut lambdas_out = Vec::with_capacity(k);
+    let mut intercepts = Vec::with_capacity(k);
+    let mut coefs = Vec::with_capacity(k);
+    let mut objectives = Vec::with_capacity(k);
+    let mut max_kkt_violations = Vec::with_capacity(k);
+    let mut iterations = Vec::with_capacity(k);
+    let mut converged = Vec::with_capacity(k);
+    for item in res {
+        lambdas_out.push(item.lambda);
+        intercepts.push(item.intercept);
+        coefs.push(item.coef);
+        objectives.push(item.objective);
+        max_kkt_violations.push(item.max_kkt_violation);
+        iterations.push(item.iterations);
+        converged.push(item.converged);
+    }
+
+    let out = PyDict::new(py);
+    out.set_item("lambdas", vec_f64_to_pyarray1(py, lambdas_out))?;
+    out.set_item("intercepts", vec_f64_to_pyarray1(py, intercepts))?;
+    out.set_item("coefs", vec_vec_f64_to_pyarray2(py, &coefs)?)?;
+    out.set_item("objectives", vec_f64_to_pyarray1(py, objectives))?;
+    out.set_item(
+        "max_kkt_violations",
+        vec_f64_to_pyarray1(py, max_kkt_violations),
+    )?;
+    out.set_item("iterations", vec_usize_to_pyarray1(py, iterations)?)?;
+    out.set_item("converged", vec_bool_to_pyarray1(py, converged))?;
+    Ok(out)
+}
+
+/// Solve the non-negative Gram-matrix Ridge quadratic program
+/// $\min_{\beta \ge 0} \frac{1}{2}\beta^\top (G_{\text{PSD}} + \lambda I_p) \beta - c^\top \beta$
+/// via Lawson–Hanson active-set pivoting.
+#[pyfunction]
+#[pyo3(signature = (g_psd, xty, n, lam, init_coef = None, tol = 1e-12))]
+fn solve_non_negative_gram_ridge_active_set<'py>(
+    py: Python<'py>,
+    g_psd: &Bound<'py, PyAny>,
+    xty: &Bound<'py, PyAny>,
+    n: usize,
+    lam: f64,
+    init_coef: Option<&Bound<'py, PyAny>>,
+    tol: f64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let g_holder = Array2F64::extract(g_psd)?;
+    let xty_holder = Array1F64::extract(xty)?;
+    let init_holder = match init_coef {
+        Some(init) => Some(Array1F64::extract(init)?),
+        None => None,
+    };
+    let g_ref = g_holder.as_mat_ref()?;
+    let xty_slice = xty_holder.as_slice()?;
+    let init_slice = match &init_holder {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+    let coef = py
+        .detach(|| {
+            so_optim::solve_non_negative_gram_ridge_active_set(
+                g_ref, xty_slice, n, lam, init_slice, tol,
+            )
+        })
+        .map_err(so_err_to_py)?;
+    Ok(vec_f64_to_pyarray1(py, coef))
+}
+
 /// Register the `optim` submodule on `parent`.
 pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(py, "optim")?;
@@ -1239,9 +1524,16 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(minimize_trust_region_ncg, &sub)?)?;
     sub.add_function(wrap_pyfunction!(minimize_levenberg_marquardt, &sub)?)?;
     sub.add_function(wrap_pyfunction!(project_simplex, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(project_box_simplex, &sub)?)?;
     sub.add_function(wrap_pyfunction!(compute_lambda_max, &sub)?)?;
     sub.add_function(wrap_pyfunction!(solve_elastic_net_cd, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(solve_elastic_net_gram_cd, &sub)?)?;
     sub.add_function(wrap_pyfunction!(solve_elastic_net_path, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(solve_elastic_net_gram_path, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(
+        solve_non_negative_gram_ridge_active_set,
+        &sub
+    )?)?;
     sub.add_function(wrap_pyfunction!(minimize_fista, &sub)?)?;
     sub.add_function(wrap_pyfunction!(solve_lp, &sub)?)?;
     sub.add_function(wrap_pyfunction!(solve_quantile_lp, &sub)?)?;

@@ -386,6 +386,24 @@ def fit_grf_causal_forest(
     num_groups: int = 50,
     seed: int = 42,
 ) -> GrfCausalForest: ...
+def fit_grf_causal_forest_with_nuisance(
+    x: Any,
+    y: Any,
+    w: Any,
+    y_learner: Any | None = None,
+    w_learner: Any | None = None,
+    n_folds: int = 5,
+    n_trees: int = 200,
+    sample_fraction: float = 0.5,
+    honesty: bool = True,
+    honesty_fraction: float = 0.5,
+    min_node_size: int = 5,
+    max_depth: int | None = None,
+    mtry: int | None = None,
+    alpha_imbalance: float = 0.05,
+    num_groups: int = 50,
+    seed: int = 42,
+) -> GrfCausalForest: ...
 def fit_grf_iv_forest(
     x: Any,
     y: Any,
@@ -487,6 +505,7 @@ __all__ = [
     "fit_decision_tree_regressor",
     "fit_elastic_net_learner",
     "fit_grf_causal_forest",
+    "fit_grf_causal_forest_with_nuisance",
     "fit_grf_iv_forest",
     "fit_grf_quantile_forest",
     "fit_grf_regression_forest",

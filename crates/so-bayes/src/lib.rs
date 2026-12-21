@@ -56,9 +56,10 @@ pub mod vi;
 
 pub use diagnostics::{
     ModelComparisonResult, ModelComparisonRow, ParamSummary, PosteriorSummary, PsisLooResult,
-    SavageDickeyResult, WaicResult, WeightMethod, bfmi_per_chain, compare_models, ess_bulk,
-    ess_tail, eti, hdi, mcse_mean, mcse_sd, psis_loo, psis_smooth_log_weights, r_hat,
-    savage_dickey_bf, summarize, waic,
+    SavageDickeyResult, WaicResult, WeightMethod, bfmi_per_chain, bfmi_per_chain_matrix,
+    compare_models, ess_bulk, ess_bulk_matrix, ess_tail, ess_tail_matrix, eti, hdi, mcse_mean,
+    mcse_mean_matrix, mcse_sd, mcse_sd_matrix, psis_loo, psis_smooth_log_weights, r_hat,
+    r_hat_matrix, savage_dickey_bf, summarize, waic,
 };
 pub use mcmc::{
     HmcConfig, InferenceData, MassMatrixKind, MetropolisConfig, NutsConfig, SampleStats,

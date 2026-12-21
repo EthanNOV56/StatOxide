@@ -2529,3 +2529,119 @@ fn model_confidence_set_exact_oracle_layout_scale_shift_and_ties() -> so_core::S
     ));
     Ok(())
 }
+
+#[test]
+fn tsa_multivariate_row_major_col_major_parity() -> so_core::SoResult<()> {
+    use so_linalg::{mat_ref_row_major, mat_to_row_major};
+
+    let mut rng = SoRng::seed(202613);
+    let t_len = 160usize;
+    let k = 3usize;
+    let mut y_cm = Mat::<f64>::zeros(t_len, k);
+    for t in 1..t_len {
+        y_cm[(t, 0)] =
+            0.55 * y_cm[(t - 1, 0)] + 0.15 * y_cm[(t - 1, 1)] + 0.4 * rng.standard_normal();
+        y_cm[(t, 1)] =
+            0.20 * y_cm[(t - 1, 0)] + 0.45 * y_cm[(t - 1, 1)] + 0.4 * rng.standard_normal();
+        y_cm[(t, 2)] =
+            0.10 * y_cm[(t - 1, 1)] + 0.50 * y_cm[(t - 1, 2)] + 0.4 * rng.standard_normal();
+    }
+    let y_rm_buf = mat_to_row_major(y_cm.as_ref());
+    let y_rm = mat_ref_row_major(&y_rm_buf, t_len, k)?;
+
+    // 1. VarModel::fit + select_var_order
+    let var_cm = VarModel::fit(y_cm.as_ref(), 2, VarTrend::Const)?;
+    let var_rm = VarModel::fit(y_rm, 2, VarTrend::Const)?;
+    assert!((var_rm.log_likelihood - var_cm.log_likelihood).abs() <= 1e-12);
+    for lag in 0..2 {
+        for i in 0..k {
+            for j in 0..k {
+                assert!(
+                    (var_rm.coefs_ar[lag][(i, j)] - var_cm.coefs_ar[lag][(i, j)]).abs() <= 1e-12
+                );
+            }
+        }
+    }
+    let ord_cm = select_var_order(y_cm.as_ref(), 4, VarTrend::Const)?;
+    let ord_rm = select_var_order(y_rm, 4, VarTrend::Const)?;
+    assert_eq!(ord_rm.best_aic, ord_cm.best_aic);
+    assert_eq!(ord_rm.best_bic, ord_cm.best_bic);
+
+    // 2. Johansen test & VecmModel::fit on cointegrated bivariate system
+    let w = simulate_random_walk(t_len, 0.0, 1.0, 202614);
+    let ec = simulate_ar1(t_len, 0.3, 0.35, 202615);
+    let coint_cm = Mat::from_fn(
+        t_len,
+        2,
+        |t, j| if j == 0 { w[t] } else { 1.5 * w[t] + ec[t] },
+    );
+    let coint_rm_buf = mat_to_row_major(coint_cm.as_ref());
+    let coint_rm = mat_ref_row_major(&coint_rm_buf, t_len, 2)?;
+    let joh_cm = johansen_test(coint_cm.as_ref(), 2, JohansenDetOrder::Const)?;
+    let joh_rm = johansen_test(coint_rm, 2, JohansenDetOrder::Const)?;
+    for j in 0..2 {
+        assert!((joh_rm.trace_stats[j] - joh_cm.trace_stats[j]).abs() <= 1e-11);
+        assert!((joh_rm.max_eig_stats[j] - joh_cm.max_eig_stats[j]).abs() <= 1e-11);
+    }
+    let vecm_cm = VecmModel::fit(coint_cm.as_ref(), 2, 1, JohansenDetOrder::Const)?;
+    let vecm_rm = VecmModel::fit(coint_rm, 2, 1, JohansenDetOrder::Const)?;
+    for i in 0..vecm_cm.beta.nrows() {
+        assert!((vecm_rm.beta[(i, 0)] - vecm_cm.beta[(i, 0)]).abs() <= 1e-11);
+    }
+
+    // 3. DynamicFactorModel::fit
+    let dfm_cfg = DfmConfig {
+        n_factors: 1,
+        factor_order: 1,
+        max_iter: 25,
+        tol: 1e-6,
+    };
+    let dfm_cm = DynamicFactorModel::fit(y_cm.as_ref(), &dfm_cfg)?;
+    let dfm_rm = DynamicFactorModel::fit(y_rm, &dfm_cfg)?;
+    for i in 0..k {
+        assert!((dfm_rm.loadings[(i, 0)] - dfm_cm.loadings[(i, 0)]).abs() <= 1e-11);
+        assert!((dfm_rm.obs_noise_var[i] - dfm_cm.obs_noise_var[i]).abs() <= 1e-11);
+    }
+
+    // 4. LocalProjections::fit with RowMajor vs ColMajor controls
+    let y_lp: Vec<f64> = (0..t_len).map(|t| y_cm[(t, 0)]).collect();
+    let shock_lp: Vec<f64> = (0..t_len).map(|t| y_cm[(t, 1)]).collect();
+    let ctrl_cm = Mat::from_fn(t_len, 2, |t, j| y_cm[(t, j + 1)]);
+    let ctrl_rm_buf = mat_to_row_major(ctrl_cm.as_ref());
+    let ctrl_rm = mat_ref_row_major(&ctrl_rm_buf, t_len, 2)?;
+    let lp_cm = LocalProjections::fit(&y_lp, &shock_lp, Some(ctrl_cm.as_ref()), 4, 2, 0.05)?;
+    let lp_rm = LocalProjections::fit(&y_lp, &shock_lp, Some(ctrl_rm), 4, 2, 0.05)?;
+    for h in 0..lp_cm.irf.len() {
+        assert!((lp_rm.irf[h] - lp_cm.irf[h]).abs() <= 1e-12);
+        assert!((lp_rm.std_errors[h] - lp_cm.std_errors[h]).abs() <= 1e-12);
+    }
+
+    // 5. DccGarch::fit
+    let ret_cm = Mat::from_fn(t_len, 2, |t, j| y_cm[(t, j)]);
+    let ret_rm_buf = mat_to_row_major(ret_cm.as_ref());
+    let ret_rm = mat_ref_row_major(&ret_rm_buf, t_len, 2)?;
+    let dcc_cm = DccGarch::fit(ret_cm.as_ref(), &DccConfig::default())?;
+    let dcc_rm = DccGarch::fit(ret_rm, &DccConfig::default())?;
+    assert!((dcc_rm.a - dcc_cm.a).abs() <= 1e-11);
+    assert!((dcc_rm.b - dcc_cm.b).abs() <= 1e-11);
+    assert!((dcc_rm.total_log_likelihood - dcc_cm.total_log_likelihood).abs() <= 1e-10);
+
+    // 6. spa_test with RowMajor vs ColMajor model_losses
+    let bench: Vec<f64> = (0..t_len).map(|t| 1.0 + y_cm[(t, 0)].abs()).collect();
+    let losses_cm = Mat::from_fn(t_len, k, |t, j| 1.0 + 0.1 * (j as f64) + y_cm[(t, j)].abs());
+    let losses_rm_buf = mat_to_row_major(losses_cm.as_ref());
+    let losses_rm = mat_ref_row_major(&losses_rm_buf, t_len, k)?;
+    let spa_cfg = SpaConfig {
+        avg_block_len: 5.0,
+        n_boot: 80,
+        studentized: true,
+        seed: 42,
+    };
+    let spa_cm = spa_test(&bench, losses_cm.as_ref(), &spa_cfg)?;
+    let spa_rm = spa_test(&bench, losses_rm, &spa_cfg)?;
+    assert!((spa_rm.statistic - spa_cm.statistic).abs() <= 1e-14);
+    assert_eq!(spa_rm.p_consistent, spa_cm.p_consistent);
+    assert_eq!(spa_rm.best_model_index, spa_cm.best_model_index);
+
+    Ok(())
+}

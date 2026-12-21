@@ -7,13 +7,14 @@
 
 use std::collections::HashMap;
 
-use numpy::{PyArray1, PyArray2};
+use numpy::{Complex64 as NpComplex64, PyArray1, PyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 use so_linalg::{
-    CholeskySolver, ColPivQrSolver, HdfeSpec, LuSolver, Mat, SparseCsc, SvdSolver, SymEigSolver,
-    col_ref_from_slice, col_to_vec,
+    CholeskyJitterPolicy, CholeskySolver, ColPivQrSolver, EquilibratedCholesky, EquilibratedLu,
+    GenSymEig, HdfeSpec, LowRankPlusDiag, LuSolver, Mat, SparseCsc, SvdSolver, SymEigSolver,
+    Workspace, col_ref_from_slice, col_to_vec,
 };
 
 use crate::numpy_bridge::{
@@ -122,6 +123,23 @@ fn solve_discrete_lyapunov<'py>(
     mat_to_pyarray2(py, x.as_ref())
 }
 
+fn extract_lower_bands(lower_bands: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<f64>>> {
+    if let Ok(mat_holder) = Array2F64::extract(lower_bands) {
+        let m = mat_holder.as_mat_ref()?;
+        Ok((0..m.nrows())
+            .map(|r| (0..m.ncols()).map(|c| m[(r, c)]).collect())
+            .collect())
+    } else {
+        let mut out = Vec::new();
+        for item in lower_bands.try_iter()? {
+            let item = item?;
+            let arr = Array1F64::extract(&item)?;
+            out.push(arr.as_slice()?.to_vec());
+        }
+        Ok(out)
+    }
+}
+
 /// Solve a banded symmetric positive definite system $A x = b$ via $O(n b^2)$ banded Cholesky.
 ///
 /// Accepts `lower_bands` either as a 2D array `(bw + 1, n)` (SciPy `cholesky_banded` layout)
@@ -132,26 +150,27 @@ fn solve_banded_spd<'py>(
     lower_bands: &Bound<'py, PyAny>,
     b: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-    let bands: Vec<Vec<f64>> = if let Ok(mat_holder) = Array2F64::extract(lower_bands) {
-        let m = mat_holder.as_mat_ref()?;
-        (0..m.nrows())
-            .map(|r| (0..m.ncols()).map(|c| m[(r, c)]).collect())
-            .collect()
-    } else {
-        let mut out = Vec::new();
-        for item in lower_bands.try_iter()? {
-            let item = item?;
-            let arr = Array1F64::extract(&item)?;
-            out.push(arr.as_slice()?.to_vec());
-        }
-        out
-    };
+    let bands = extract_lower_bands(lower_bands)?;
     let b_holder = Array1F64::extract(b)?;
     let b_slice = b_holder.as_slice()?;
     let sol = py
         .detach(|| so_linalg::solve_banded_spd(&bands, b_slice))
         .map_err(so_err_to_py)?;
     Ok(vec_f64_to_pyarray1(py, sol))
+}
+
+/// Exact trace $\operatorname{tr}(A^{-1} B)$ for symmetric banded matrices in lower-band storage
+/// ($A$ strictly positive definite).
+#[pyfunction]
+fn banded_spd_trace_ainv_b(
+    py: Python<'_>,
+    a_lower_bands: &Bound<'_, PyAny>,
+    b_lower_bands: &Bound<'_, PyAny>,
+) -> PyResult<f64> {
+    let a_bands = extract_lower_bands(a_lower_bands)?;
+    let b_bands = extract_lower_bands(b_lower_bands)?;
+    py.detach(|| so_linalg::banded_spd_trace_ainv_b(&a_bands, &b_bands))
+        .map_err(so_err_to_py)
 }
 
 /// Multi-way High-Dimensional Fixed-Effects (HDFE) demeaning with optional weights
@@ -621,17 +640,393 @@ fn sparse_csc_solve_spd_cholesky<'py>(
     Ok(vec_f64_to_pyarray1(py, sol))
 }
 
+/// Compute the sparse CSC matrix-vector product $y = A x$.
+#[pyfunction]
+fn sparse_csc_spmv<'py>(
+    py: Python<'py>,
+    nrows: usize,
+    ncols: usize,
+    col_ptr: &Bound<'py, PyAny>,
+    row_idx: &Bound<'py, PyAny>,
+    values: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let col_ptr_vec = extract_usize_vec(col_ptr)?;
+    let row_idx_vec = extract_usize_vec(row_idx)?;
+    let val_holder = Array1F64::extract(values)?;
+    let val_slice = val_holder.as_slice()?;
+    let x_holder = Array1F64::extract(x)?;
+    let x_slice = x_holder.as_slice()?;
+    let triplets = csc_to_triplets(ncols, &col_ptr_vec, &row_idx_vec, val_slice)?;
+    let out = py
+        .detach(|| {
+            let sp = SparseCsc::from_triplets(nrows, ncols, &triplets)?;
+            sp.spmv(x_slice)
+        })
+        .map_err(so_err_to_py)?;
+    Ok(vec_f64_to_pyarray1(py, out))
+}
+
+/// Solve an SPD linear system $A x = b$ (1D or 2D RHS) via diagonally equilibrated Cholesky
+/// factorization ($A = D^{-1} L_C L_C^\top D^{-1}$).
+///
+/// When `adaptive_jitter=False` (default), enforces strict positive-definiteness via
+/// `EquilibratedCholesky::factor_strict`; when `adaptive_jitter=True`, uses
+/// `CholeskyJitterPolicy::default_adaptive()`.
+#[pyfunction]
+#[pyo3(signature = (a, b, adaptive_jitter = false))]
+fn equilibrated_cholesky_solve<'py>(
+    py: Python<'py>,
+    a: &Bound<'py, PyAny>,
+    b: &Bound<'py, PyAny>,
+    adaptive_jitter: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    let a_holder = Array2F64::extract(a)?;
+    let a_ref = a_holder.as_mat_ref()?;
+    if let Ok(b_mat) = Array2F64::extract(b) {
+        let b_ref = b_mat.as_mat_ref()?;
+        let sol = py
+            .detach(|| {
+                let chol = if adaptive_jitter {
+                    EquilibratedCholesky::factor_with_policy(
+                        a_ref,
+                        CholeskyJitterPolicy::default_adaptive(),
+                    )?
+                } else {
+                    EquilibratedCholesky::factor_strict(a_ref, "equilibrated_cholesky_solve")?
+                };
+                chol.solve_mat(b_ref)
+            })
+            .map_err(so_err_to_py)?;
+        Ok(mat_to_pyarray2(py, sol.as_ref())?.into_any())
+    } else {
+        let b_vec = Array1F64::extract(b)?;
+        let b_slice = b_vec.as_slice()?;
+        let sol = py
+            .detach(|| {
+                let chol = if adaptive_jitter {
+                    EquilibratedCholesky::factor_with_policy(
+                        a_ref,
+                        CholeskyJitterPolicy::default_adaptive(),
+                    )?
+                } else {
+                    EquilibratedCholesky::factor_strict(a_ref, "equilibrated_cholesky_solve")?
+                };
+                let x = chol.solve(col_ref_from_slice(b_slice))?;
+                Ok(col_to_vec(x.as_ref()))
+            })
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, sol).into_any())
+    }
+}
+
+/// Solve a square linear system $A x = b$ (1D or 2D RHS) via row- and column-equilibrated LU
+/// factorization, returning solutions in original units.
+#[pyfunction]
+fn equilibrated_lu_solve<'py>(
+    py: Python<'py>,
+    a: &Bound<'py, PyAny>,
+    b: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let a_holder = Array2F64::extract(a)?;
+    let a_ref = a_holder.as_mat_ref()?;
+    if let Ok(b_mat) = Array2F64::extract(b) {
+        let b_ref = b_mat.as_mat_ref()?;
+        let sol = py
+            .detach(|| EquilibratedLu::factor(a_ref)?.solve_mat(b_ref))
+            .map_err(so_err_to_py)?;
+        Ok(mat_to_pyarray2(py, sol.as_ref())?.into_any())
+    } else {
+        let b_vec = Array1F64::extract(b)?;
+        let b_slice = b_vec.as_slice()?;
+        let sol = py
+            .detach(|| {
+                let b_col = so_linalg::mat_ref_col_major(b_slice, b_slice.len(), 1)?;
+                let x = EquilibratedLu::factor(a_ref)?.solve_mat(b_col)?;
+                Ok((0..x.nrows()).map(|i| x[(i, 0)]).collect::<Vec<f64>>())
+            })
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, sol).into_any())
+    }
+}
+
+/// Generalized symmetric-definite eigendecomposition for $A v = \lambda B v$ ($B$ SPD),
+/// returning `(eigenvalues, eigenvectors)` in ascending order with $V^\top B V = I$.
+#[pyfunction]
+fn gen_sym_eig<'py>(
+    py: Python<'py>,
+    a: &Bound<'py, PyAny>,
+    b: &Bound<'py, PyAny>,
+) -> PyResult<SymEigOutput<'py>> {
+    let a_holder = Array2F64::extract(a)?;
+    let b_holder = Array2F64::extract(b)?;
+    let a_ref = a_holder.as_mat_ref()?;
+    let b_ref = b_holder.as_mat_ref()?;
+    let geig = py
+        .detach(|| GenSymEig::factor(a_ref, b_ref))
+        .map_err(so_err_to_py)?;
+    Ok((
+        vec_f64_to_pyarray1(py, geig.eigenvalues().to_vec()),
+        mat_to_pyarray2(py, geig.eigenvectors())?,
+    ))
+}
+
+/// Generalized eigenvalues in ascending order for $A v = \lambda B v$ ($B$ SPD).
+#[pyfunction]
+fn generalized_eigenvalues<'py>(
+    py: Python<'py>,
+    a: &Bound<'py, PyAny>,
+    b: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let a_holder = Array2F64::extract(a)?;
+    let b_holder = Array2F64::extract(b)?;
+    let a_ref = a_holder.as_mat_ref()?;
+    let b_ref = b_holder.as_mat_ref()?;
+    let eigs = py
+        .detach(|| so_linalg::generalized_eigenvalues(a_ref, b_ref))
+        .map_err(so_err_to_py)?;
+    Ok(vec_f64_to_pyarray1(py, eigs))
+}
+
+/// Eigenvalues of a general real square matrix (including complex conjugate pairs).
+#[pyfunction]
+fn real_eigenvalues<'py>(
+    py: Python<'py>,
+    a: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyArray1<NpComplex64>>> {
+    let a_holder = Array2F64::extract(a)?;
+    let a_ref = a_holder.as_mat_ref()?;
+    let roots = py
+        .detach(|| so_linalg::real_eigenvalues(a_ref))
+        .map_err(so_err_to_py)?;
+    let out: Vec<NpComplex64> = roots
+        .into_iter()
+        .map(|z| NpComplex64::new(z.re, z.im))
+        .collect();
+    Ok(PyArray1::from_vec(py, out))
+}
+
+/// Evaluate $(\alpha B^\top B + \text{diag} \cdot I) v$ using `LowRankPlusDiag` without
+/// materializing $B^\top B$.
+#[pyfunction]
+fn low_rank_plus_diag_matvec<'py>(
+    py: Python<'py>,
+    alpha: f64,
+    b: &Bound<'py, PyAny>,
+    diag: f64,
+    v: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let b_holder = Array2F64::extract(b)?;
+    let v_holder = Array1F64::extract(v)?;
+    let b_ref = b_holder.as_mat_ref()?;
+    let v_slice = v_holder.as_slice()?;
+    let y = py
+        .detach(|| {
+            let op = LowRankPlusDiag::with_scalar_diag(alpha, b_ref, diag)?;
+            Ok(col_to_vec(op.matvec(v_slice)?.as_ref()))
+        })
+        .map_err(so_err_to_py)?;
+    Ok(vec_f64_to_pyarray1(py, y))
+}
+
+/// Evaluate the quadratic form $v^\top (\alpha B^\top B + \text{diag} \cdot I) v$ using
+/// `LowRankPlusDiag` without materializing $B^\top B$.
+#[pyfunction]
+fn low_rank_plus_diag_quad_form(
+    py: Python<'_>,
+    alpha: f64,
+    b: &Bound<'_, PyAny>,
+    diag: f64,
+    v: &Bound<'_, PyAny>,
+) -> PyResult<f64> {
+    let b_holder = Array2F64::extract(b)?;
+    let v_holder = Array1F64::extract(v)?;
+    let b_ref = b_holder.as_mat_ref()?;
+    let v_slice = v_holder.as_slice()?;
+    py.detach(|| {
+        let op = LowRankPlusDiag::with_scalar_diag(alpha, b_ref, diag)?;
+        op.quad_form(v_slice)
+    })
+    .map_err(so_err_to_py)
+}
+
+/// Cholesky factorization with adaptive diagonal jitter (`1e-12` through `1e-6` of the max
+/// diagonal, floored by `scale_floor`), returning `{"lower": L, "log_det": ln|A + jitter*I|}`.
+#[pyfunction]
+#[pyo3(signature = (a, scale_floor = 0.0))]
+fn cholesky_with_jitter<'py>(
+    py: Python<'py>,
+    a: &Bound<'py, PyAny>,
+    scale_floor: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let a_holder = Array2F64::extract(a)?;
+    let a_ref = a_holder.as_mat_ref()?;
+    let chol = py
+        .detach(|| so_linalg::cholesky_with_jitter(a_ref, scale_floor))
+        .map_err(so_err_to_py)?;
+    let out = PyDict::new(py);
+    out.set_item("lower", mat_to_pyarray2(py, chol.lower_factor())?)?;
+    out.set_item("log_det", chol.log_det())?;
+    Ok(out)
+}
+
+/// Column-equilibrated QR factorization returning `rank`, `pivot_order`, power-of-two
+/// `scales`, `is_zero` mask, and `a_equilibrated`.
+#[pyfunction]
+#[pyo3(signature = (a, rel_tol_rows = None))]
+fn factor_equilibrated_qr_mat<'py>(
+    py: Python<'py>,
+    a: &Bound<'py, PyAny>,
+    rel_tol_rows: Option<usize>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let a_holder = Array2F64::extract(a)?;
+    let a_ref = a_holder.as_mat_ref()?;
+    let tol_rows = rel_tol_rows.unwrap_or_else(|| a_ref.nrows());
+    let (qr, scales, is_zero, a_eq) = py
+        .detach(|| so_linalg::factor_equilibrated_qr_mat(a_ref, tol_rows))
+        .map_err(so_err_to_py)?;
+    let out = PyDict::new(py);
+    out.set_item("rank", qr.rank())?;
+    out.set_item("pivot_order", qr.pivot_order())?;
+    out.set_item("scales", vec_f64_to_pyarray1(py, scales))?;
+    out.set_item("is_zero", vec_bool_to_pyarray1(py, is_zero))?;
+    out.set_item("a_equilibrated", mat_to_pyarray2(py, a_eq.as_ref())?)?;
+    Ok(out)
+}
+
+/// Compute the symmetric Gram matrix $X^\top X$.
+#[pyfunction]
+fn gram_xtx<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let x_holder = Array2F64::extract(x)?;
+    let x_ref = x_holder.as_mat_ref()?;
+    let g = py
+        .detach(|| so_linalg::gram_xtx(x_ref))
+        .map_err(so_err_to_py)?;
+    mat_to_pyarray2(py, g.as_ref())
+}
+
+/// Compute the symmetric weighted Gram matrix $X^\top \operatorname{diag}(w) X$.
+#[pyfunction]
+fn gram_xtwx<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    w: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let x_holder = Array2F64::extract(x)?;
+    let w_holder = Array1F64::extract(w)?;
+    let x_ref = x_holder.as_mat_ref()?;
+    let w_slice = w_holder.as_slice()?;
+    let g = py
+        .detach(|| so_linalg::gram_xtwx(x_ref, w_slice))
+        .map_err(so_err_to_py)?;
+    mat_to_pyarray2(py, g.as_ref())
+}
+
+/// Solve an $n \times n$ symmetric positive-definite Toeplitz system $T x = b$ via Levinson–Durbin.
+#[pyfunction]
+fn solve_symmetric_toeplitz<'py>(
+    py: Python<'py>,
+    first_col: &Bound<'py, PyAny>,
+    rhs: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let fc_holder = Array1F64::extract(first_col)?;
+    let rhs_holder = Array1F64::extract(rhs)?;
+    let fc_slice = fc_holder.as_slice()?;
+    let rhs_slice = rhs_holder.as_slice()?;
+    let sol = py
+        .detach(|| {
+            let mut out = vec![0.0_f64; fc_slice.len()];
+            let mut ws = Workspace::new();
+            so_linalg::solve_symmetric_toeplitz_into(fc_slice, rhs_slice, &mut out, &mut ws)?;
+            Ok(out)
+        })
+        .map_err(so_err_to_py)?;
+    Ok(vec_f64_to_pyarray1(py, sol))
+}
+
+/// Invert a symmetric matrix using Cholesky for SPD, LU for nonsingular indefinite, and
+/// relative-cutoff (`1e-10`) SVD pseudoinverse for singular matrices.
+#[pyfunction]
+fn symmetric_inverse_or_pinv<'py>(
+    py: Python<'py>,
+    a: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let a_holder = Array2F64::extract(a)?;
+    let a_ref = a_holder.as_mat_ref()?;
+    let inv = py
+        .detach(|| so_linalg::symmetric_inverse_or_pinv(a_ref))
+        .map_err(so_err_to_py)?;
+    mat_to_pyarray2(py, inv.as_ref())
+}
+
+/// Symmetric PSD inverse square root $A^{-1/2}$ on the retained positive eigenspace
+/// ($\lambda_i > \text{rel\_tol} \cdot \lambda_{\max}$).
+#[pyfunction]
+#[pyo3(signature = (a, rel_tol = 1e-12))]
+fn inv_sqrt_psd<'py>(
+    py: Python<'py>,
+    a: &Bound<'py, PyAny>,
+    rel_tol: f64,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let a_holder = Array2F64::extract(a)?;
+    let a_ref = a_holder.as_mat_ref()?;
+    let out = py
+        .detach(|| SymEigSolver::factor(a_ref)?.inv_sqrt_psd(rel_tol))
+        .map_err(so_err_to_py)?;
+    mat_to_pyarray2(py, out.as_ref())
+}
+
+/// Nearest symmetric positive-semidefinite matrix projection clipping eigenvalues to at least
+/// `min_eig` (default `0.0`).
+#[pyfunction]
+#[pyo3(signature = (a, min_eig = 0.0))]
+fn nearest_psd<'py>(
+    py: Python<'py>,
+    a: &Bound<'py, PyAny>,
+    min_eig: f64,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let a_holder = Array2F64::extract(a)?;
+    let a_ref = a_holder.as_mat_ref()?;
+    let out = py
+        .detach(|| SymEigSolver::factor(a_ref)?.nearest_psd(min_eig))
+        .map_err(so_err_to_py)?;
+    mat_to_pyarray2(py, out.as_ref())
+}
+
+type PsdPinvOutput<'py> = (Bound<'py, PyArray2<f64>>, usize);
+
+/// Symmetric PSD pseudoinverse $A^+$ on the retained positive eigenspace, returning `(pinv, rank)`.
+#[pyfunction]
+#[pyo3(signature = (a, rel_tol = 1e-12))]
+fn psd_pinv<'py>(
+    py: Python<'py>,
+    a: &Bound<'py, PyAny>,
+    rel_tol: f64,
+) -> PyResult<PsdPinvOutput<'py>> {
+    let a_holder = Array2F64::extract(a)?;
+    let a_ref = a_holder.as_mat_ref()?;
+    let (pinv, rank) = py
+        .detach(|| SymEigSolver::factor(a_ref)?.psd_pinv_with_rank(rel_tol))
+        .map_err(so_err_to_py)?;
+    Ok((mat_to_pyarray2(py, pinv.as_ref())?, rank))
+}
+
 /// Register the `linalg` submodule on `parent`.
 pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(py, "linalg")?;
     sub.add_function(wrap_pyfunction!(col_piv_qr_ls, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(factor_equilibrated_qr_mat, &sub)?)?;
     sub.add_function(wrap_pyfunction!(lu_solve, &sub)?)?;
     sub.add_function(wrap_pyfunction!(lu_inverse, &sub)?)?;
     sub.add_function(wrap_pyfunction!(lu_det, &sub)?)?;
     sub.add_function(wrap_pyfunction!(lu_log_abs_det, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(equilibrated_lu_solve, &sub)?)?;
     sub.add_function(wrap_pyfunction!(cholesky_logdet, &sub)?)?;
     sub.add_function(wrap_pyfunction!(cholesky_solve, &sub)?)?;
     sub.add_function(wrap_pyfunction!(cholesky_inverse, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(cholesky_with_jitter, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(equilibrated_cholesky_solve, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(symmetric_inverse_or_pinv, &sub)?)?;
     sub.add_function(wrap_pyfunction!(svd, &sub)?)?;
     sub.add_function(wrap_pyfunction!(svd_pinv, &sub)?)?;
     sub.add_function(wrap_pyfunction!(svd_solve_ls, &sub)?)?;
@@ -639,14 +1034,27 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(svd_rank, &sub)?)?;
     sub.add_function(wrap_pyfunction!(sym_eig, &sub)?)?;
     sub.add_function(wrap_pyfunction!(sym_eig_sqrt_psd, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(inv_sqrt_psd, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(nearest_psd, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(psd_pinv, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(gen_sym_eig, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(generalized_eigenvalues, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(real_eigenvalues, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(gram_xtx, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(gram_xtwx, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(low_rank_plus_diag_matvec, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(low_rank_plus_diag_quad_form, &sub)?)?;
     sub.add_function(wrap_pyfunction!(solve_discrete_lyapunov, &sub)?)?;
     sub.add_function(wrap_pyfunction!(solve_discrete_sylvester, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(solve_symmetric_toeplitz, &sub)?)?;
     sub.add_function(wrap_pyfunction!(kronecker, &sub)?)?;
     sub.add_function(wrap_pyfunction!(khatri_rao, &sub)?)?;
     sub.add_function(wrap_pyfunction!(woodbury_update, &sub)?)?;
     sub.add_function(wrap_pyfunction!(solve_banded_spd, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(banded_spd_trace_ainv_b, &sub)?)?;
     sub.add_function(wrap_pyfunction!(sparse_csc_solve_spd_cg, &sub)?)?;
     sub.add_function(wrap_pyfunction!(sparse_csc_solve_spd_cholesky, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(sparse_csc_spmv, &sub)?)?;
     sub.add_function(wrap_pyfunction!(hdfe_demean, &sub)?)?;
     parent.add_submodule(&sub)?;
     py.import("sys")?

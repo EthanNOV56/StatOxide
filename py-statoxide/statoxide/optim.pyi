@@ -77,6 +77,7 @@ def minimize_levenberg_marquardt(
     max_iter: int = 500,
 ) -> dict[str, Any]: ...
 def project_simplex(v: Any, radius: float = 1.0) -> Any: ...
+def project_box_simplex(v: Any, lb: Any, ub: Any, target_sum: float = 1.0) -> Any: ...
 def compute_lambda_max(
     x: Any,
     y: Any,
@@ -97,6 +98,21 @@ def solve_elastic_net_cd(
     tol: float = 1e-10,
     max_iter: int = 10_000,
 ) -> dict[str, Any]: ...
+def solve_elastic_net_gram_cd(
+    xtx: Any,
+    xty: Any,
+    n: int,
+    lam: float,
+    alpha: float = 1.0,
+    fit_intercept: bool | None = None,
+    non_negative: bool = False,
+    x_mean: Any | None = None,
+    y_mean: float | None = None,
+    warm_start: Any | None = None,
+    penalty_factors: Any | None = None,
+    tol: float = 1e-10,
+    max_iter: int = 10_000,
+) -> dict[str, Any]: ...
 def solve_elastic_net_path(
     x: Any,
     y: Any,
@@ -109,6 +125,28 @@ def solve_elastic_net_path(
     tol: float = 1e-8,
     max_iter: int = 10_000,
 ) -> dict[str, Any]: ...
+def solve_elastic_net_gram_path(
+    xtx: Any,
+    xty: Any,
+    n: int,
+    lambdas: Any,
+    alpha: float = 1.0,
+    fit_intercept: bool | None = None,
+    non_negative: bool = False,
+    x_mean: Any | None = None,
+    y_mean: float | None = None,
+    penalty_factors: Any | None = None,
+    tol: float = 1e-8,
+    max_iter: int = 10_000,
+) -> dict[str, Any]: ...
+def solve_non_negative_gram_ridge_active_set(
+    g_psd: Any,
+    xty: Any,
+    n: int,
+    lam: float,
+    init_coef: Any | None = None,
+    tol: float = 1e-12,
+) -> Any: ...
 def minimize_fista(
     func: Callable[[Any], float],
     grad: Callable[[Any], Any] | None,
@@ -156,10 +194,14 @@ __all__ = [
     "minimize_trust_region_ncg",
     "nelder_mead",
     "powell",
+    "project_box_simplex",
     "project_simplex",
     "solve_elastic_net_cd",
+    "solve_elastic_net_gram_cd",
+    "solve_elastic_net_gram_path",
     "solve_elastic_net_path",
     "solve_lp",
+    "solve_non_negative_gram_ridge_active_set",
     "solve_qp",
     "solve_quantile_lp",
 ]
