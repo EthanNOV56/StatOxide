@@ -7286,3 +7286,548 @@ fn batch2_mm_phase_c_small_scale_vcov_and_overflow_guards() -> so_core::SoResult
     ));
     Ok(())
 }
+
+#[test]
+fn ols_parallel_layout_parity_and_1t_4t_determinism() -> so_core::SoResult<()> {
+    let run_in_pool = |threads: usize,
+                       mat: so_linalg::MatRef<'_, f64>,
+                       y: &[f64]|
+     -> so_core::SoResult<LinearFit> {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .map_err(|e| SoError::InvalidInput(e.to_string()))?;
+        pool.install(|| OlsModel::fit(mat, y, None))
+    };
+
+    // Exercise both single-band (p = 20 < 48) and two-band (p = 51 >= 48) parallel BLAS-3
+    // leverage kernels, plus moderate-kappa (kappa ~ 25, cond_sq_bound > 100) direct TRSM
+    // + compensated refinement fallback.
+    for &(n, p, correlated) in &[
+        (5_200usize, 20usize, false),
+        (4_096, 51, false),
+        (4_096, 12, true),
+    ] {
+        let mut rng = SoRng::seed(202_800 + (p as u64) * 17 + u64::from(correlated));
+        let x_f = Mat::from_fn(n, p, |i, j| {
+            if j == 0 {
+                1.0
+            } else if correlated && j == p - 1 {
+                let z = ((i as f64) * 0.07).sin();
+                z + 0.03 * rng.standard_normal()
+            } else if correlated && j == p - 2 {
+                let z = ((i as f64) * 0.07).sin();
+                z + 0.04 * rng.standard_normal()
+            } else {
+                rng.standard_normal()
+            }
+        });
+        let x_c_data = so_linalg::mat_to_row_major(x_f.as_ref());
+        let x_c = so_linalg::mat_ref_row_major(&x_c_data, n, p)?;
+        let beta_true: Vec<f64> = (0..p)
+            .map(|j| {
+                if j == 0 {
+                    1.5
+                } else {
+                    rng.standard_normal() * 0.5
+                }
+            })
+            .collect();
+        let signal = so_linalg::mat_vec_mul(x_f.as_ref(), &beta_true)?;
+        let y: Vec<f64> = signal.iter().map(|&s| s + rng.standard_normal()).collect();
+
+        let fit_c_1t = run_in_pool(1, x_c, &y)?;
+        let fit_c_4t = run_in_pool(4, x_c, &y)?;
+        let fit_f_1t = run_in_pool(1, x_f.as_ref(), &y)?;
+        let fit_f_4t = run_in_pool(4, x_f.as_ref(), &y)?;
+
+        // 1. Exact bitwise 1T == 4T determinism on BOTH C-order and F-order.
+        for (tag, a, b) in [
+            ("C-order", &fit_c_1t, &fit_c_4t),
+            ("F-order", &fit_f_1t, &fit_f_4t),
+        ] {
+            assert_eq!(
+                a.rss.to_bits(),
+                b.rss.to_bits(),
+                "{tag} p={p} rss bit drift"
+            );
+            assert_eq!(
+                a.tss.to_bits(),
+                b.tss.to_bits(),
+                "{tag} p={p} tss bit drift"
+            );
+            assert_eq!(
+                a.r_squared.to_bits(),
+                b.r_squared.to_bits(),
+                "{tag} p={p} r2 bit drift"
+            );
+            for j in 0..p {
+                assert_eq!(
+                    a.coefficients[j].to_bits(),
+                    b.coefficients[j].to_bits(),
+                    "{tag} p={p} coef[{j}] 1T!=4T"
+                );
+                assert_eq!(
+                    a.std_errors[j].to_bits(),
+                    b.std_errors[j].to_bits(),
+                    "{tag} p={p} se[{j}] 1T!=4T"
+                );
+                assert_eq!(
+                    a.vif[j].to_bits(),
+                    b.vif[j].to_bits(),
+                    "{tag} p={p} vif[{j}] 1T!=4T"
+                );
+            }
+            for i in 0..n {
+                assert_eq!(
+                    a.hat_diag[i].to_bits(),
+                    b.hat_diag[i].to_bits(),
+                    "{tag} p={p} hat_diag[{i}] 1T!=4T"
+                );
+                assert_eq!(
+                    a.fitted[i].to_bits(),
+                    b.fitted[i].to_bits(),
+                    "{tag} p={p} fitted[{i}] 1T!=4T"
+                );
+                assert_eq!(
+                    a.residuals[i].to_bits(),
+                    b.residuals[i].to_bits(),
+                    "{tag} p={p} residuals[{i}] 1T!=4T"
+                );
+                assert_eq!(
+                    a.cooks_distance[i].to_bits(),
+                    b.cooks_distance[i].to_bits(),
+                    "{tag} p={p} cooks_distance[{i}] 1T!=4T"
+                );
+                assert_eq!(
+                    a.dffits[i].to_bits(),
+                    b.dffits[i].to_bits(),
+                    "{tag} p={p} dffits[{i}] 1T!=4T"
+                );
+                assert_eq!(
+                    a.studentized_residuals[i].to_bits(),
+                    b.studentized_residuals[i].to_bits(),
+                    "{tag} p={p} studentized_residuals[{i}] 1T!=4T"
+                );
+            }
+        }
+
+        // 2. C-order == F-order parity (<= 1e-14 on well-conditioned designs) across all diagnostics.
+        let layout_tol = if correlated { 1e-13 } else { 1e-14 };
+        let qr_tol = if correlated { 1e-12 } else { 1e-13 };
+        for j in 0..p {
+            let coef_err = (fit_c_4t.coefficients[j] - fit_f_4t.coefficients[j]).abs();
+            assert!(
+                coef_err <= layout_tol * fit_f_4t.coefficients[j].abs().max(1.0),
+                "p={p} C vs F coef[{j}] err={coef_err:e}"
+            );
+            let se_err = (fit_c_4t.std_errors[j] - fit_f_4t.std_errors[j]).abs();
+            assert!(
+                se_err <= layout_tol * fit_f_4t.std_errors[j].abs().max(1.0),
+                "p={p} C vs F se[{j}] err={se_err:e}"
+            );
+            let vif_err = (fit_c_4t.vif[j] - fit_f_4t.vif[j]).abs();
+            assert!(
+                vif_err <= 1e-12 * fit_f_4t.vif[j].abs().max(1.0),
+                "p={p} C vs F vif[{j}] err={vif_err:e}"
+            );
+        }
+        for i in 0..n {
+            let h_err = (fit_c_4t.hat_diag[i] - fit_f_4t.hat_diag[i]).abs();
+            assert!(
+                h_err <= layout_tol,
+                "p={p} C vs F hat_diag[{i}] err={h_err:e}"
+            );
+            let fit_err = (fit_c_4t.fitted[i] - fit_f_4t.fitted[i]).abs();
+            assert!(
+                fit_err <= 1e-13 * fit_f_4t.fitted[i].abs().max(1.0),
+                "p={p} C vs F fitted[{i}] err={fit_err:e}"
+            );
+            let res_err = (fit_c_4t.residuals[i] - fit_f_4t.residuals[i]).abs();
+            assert!(
+                res_err <= 1e-13 * fit_f_4t.residuals[i].abs().max(1.0),
+                "p={p} C vs F residuals[{i}] err={res_err:e}"
+            );
+            let cd_err = (fit_c_4t.cooks_distance[i] - fit_f_4t.cooks_distance[i]).abs();
+            assert!(
+                cd_err <= 1e-13 * fit_f_4t.cooks_distance[i].abs().max(1.0),
+                "p={p} C vs F cooks_distance[{i}] err={cd_err:e}"
+            );
+            let df_err = (fit_c_4t.dffits[i] - fit_f_4t.dffits[i]).abs();
+            assert!(
+                df_err <= 1e-13 * fit_f_4t.dffits[i].abs().max(1.0),
+                "p={p} C vs F dffits[{i}] err={df_err:e}"
+            );
+            let sr_err =
+                (fit_c_4t.studentized_residuals[i] - fit_f_4t.studentized_residuals[i]).abs();
+            assert!(
+                sr_err <= 1e-13 * fit_f_4t.studentized_residuals[i].abs().max(1.0),
+                "p={p} C vs F studentized_residuals[{i}] err={sr_err:e}"
+            );
+        }
+
+        // 3. Non-homologous independent textbook Householder QR oracle parity.
+        let qr_ref = so_linalg::ColPivQrSolver::factor(x_f.as_ref(), None)?;
+        let beta_qr = qr_ref.solve_ls(so_linalg::col_ref_from_slice(&y))?;
+        let hat_qr = qr_ref.hat_diag()?;
+        let xtx_inv_qr = qr_ref.xtx_pinv()?;
+        let fit_qr = so_linalg::mat_vec_mul(x_f.as_ref(), beta_qr.as_slice())?;
+        let rss_qr: f64 = y
+            .iter()
+            .zip(fit_qr.iter())
+            .map(|(&yi, &fi)| {
+                let d = yi - fi;
+                d * d
+            })
+            .sum();
+        let sigma2_qr = rss_qr / ((n - p) as f64);
+
+        for j in 0..p {
+            let b_err = (fit_c_4t.coefficients[j] - beta_qr[j]).abs();
+            assert!(
+                b_err <= qr_tol * beta_qr[j].abs().max(1.0),
+                "p={p} vs QR beta[{j}] err={b_err:e}"
+            );
+            let se_qr = (sigma2_qr * xtx_inv_qr[(j, j)]).max(0.0).sqrt();
+            let se_err = (fit_c_4t.std_errors[j] - se_qr).abs();
+            assert!(
+                se_err <= qr_tol * se_qr.max(1.0),
+                "p={p} vs QR se[{j}] err={se_err:e}"
+            );
+        }
+        for i in 0..n {
+            let h_err = (fit_c_4t.hat_diag[i] - hat_qr[i]).abs();
+            assert!(h_err <= qr_tol, "p={p} vs QR hat_diag[{i}] err={h_err:e}");
+        }
+        let hat_sum: f64 = fit_c_4t.hat_diag.iter().sum();
+        assert!((hat_sum - (p as f64)).abs() <= 1e-11);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn ols_shift_invariance_extreme_scales_and_ill_conditioned_poly_qr_parity() -> so_core::SoResult<()>
+{
+    let mut rng = SoRng::seed(202_855);
+
+    // 1. +1e7 response shift invariance on BOTH exact-unit intercept and non-unit constant (2.0)
+    //    design matrices (C-order & F-order) vs independent textbook QR.
+    let n_shift = 400usize;
+    let p_shift = 6usize;
+    let shift = 1e7_f64;
+    for &c0 in &[1.0_f64, 2.0_f64] {
+        let x_f = Mat::from_fn(n_shift, p_shift, |_, j| {
+            if j == 0 { c0 } else { rng.standard_normal() }
+        });
+        let x_c_data = so_linalg::mat_to_row_major(x_f.as_ref());
+        let x_c = so_linalg::mat_ref_row_major(&x_c_data, n_shift, p_shift)?;
+        let beta_true = [1.2 / c0, -0.7, 0.45, -1.1, 0.3, 0.85];
+        let sig = so_linalg::mat_vec_mul(x_f.as_ref(), &beta_true)?;
+        let y_base: Vec<f64> = sig
+            .iter()
+            .map(|&s| s + 0.5 * rng.standard_normal())
+            .collect();
+        let y_shifted: Vec<f64> = y_base.iter().map(|&v| v + shift).collect();
+        // Recover the exact Sterbenz-unshifted response (`y_exact_base + shift == y_shifted` to
+        // 0 ULP) so the oracle compares true solver shift invariance without measuring the
+        // ~1 ULP(1e7) = 1.86e-9 input quantization lost when forming `y_base + shift`.
+        let y_exact_base: Vec<f64> = y_shifted.iter().map(|&v| v - shift).collect();
+
+        let qr_ref = so_linalg::ColPivQrSolver::factor(x_f.as_ref(), None)?;
+        let beta_base_qr = qr_ref.solve_ls(so_linalg::col_ref_from_slice(&y_exact_base))?;
+        let hat_qr = qr_ref.hat_diag()?;
+
+        let fit_c = OlsModel::fit(x_c, &y_shifted, None)?;
+        let fit_f = OlsModel::fit(x_f.as_ref(), &y_shifted, None)?;
+        for (tag, fit) in [("C-order", &fit_c), ("F-order", &fit_f)] {
+            let int_expected = beta_base_qr[0] + shift / c0;
+            let int_rel = (fit.coefficients[0] - int_expected).abs() / int_expected.abs();
+            assert!(
+                int_rel <= 1e-13,
+                "c0={c0} {tag} +1e7 intercept rel err={int_rel:e}"
+            );
+            for j in 1..p_shift {
+                let slope_err = (fit.coefficients[j] - beta_base_qr[j]).abs();
+                assert!(
+                    slope_err <= 1e-11 * beta_base_qr[j].abs().max(1.0),
+                    "c0={c0} {tag} +1e7 slope[{j}] err={slope_err:e}: got={}, ref={}",
+                    fit.coefficients[j],
+                    beta_base_qr[j]
+                );
+            }
+            for i in 0..n_shift {
+                assert!(
+                    (fit.hat_diag[i] - hat_qr[i]).abs() <= 1e-13,
+                    "c0={c0} {tag} +1e7 hat_diag[{i}] mismatch"
+                );
+            }
+        }
+    }
+
+    // 2. Ill-conditioned polynomial LRE parity against independent textbook QR:
+    //    (a) degree-6 polynomial on [-1, 1] (kappa ~ 50 -> EquilibratedChol + compensated refinement)
+    //    (b) degree-3 shifted polynomial on [5, 6] (kappa ~ 8e3 -> automatic QR fallback).
+    let n_poly = 120usize;
+    let p_deg6 = 7usize;
+    let x_deg6_f = Mat::from_fn(n_poly, p_deg6, |i, j| {
+        let t = -1.0 + 2.0 * (i as f64) / ((n_poly - 1) as f64);
+        t.powi(j as i32)
+    });
+    let x_deg6_c_data = so_linalg::mat_to_row_major(x_deg6_f.as_ref());
+    let x_deg6_c = so_linalg::mat_ref_row_major(&x_deg6_c_data, n_poly, p_deg6)?;
+    let beta_deg6 = [1.0, -2.0, 3.0, -1.5, 0.75, -0.5, 0.25];
+    let y_deg6 = so_linalg::mat_vec_mul(x_deg6_f.as_ref(), &beta_deg6)?;
+    let qr_deg6 = so_linalg::ColPivQrSolver::factor(x_deg6_f.as_ref(), None)?;
+    let beta_deg6_qr = qr_deg6.solve_ls(so_linalg::col_ref_from_slice(&y_deg6))?;
+    let fit_deg6_c = OlsModel::fit(x_deg6_c, &y_deg6, None)?;
+    let fit_deg6_f = OlsModel::fit(x_deg6_f.as_ref(), &y_deg6, None)?;
+    for j in 0..p_deg6 {
+        let denom = beta_deg6[j].abs().max(1.0);
+        assert!(
+            (fit_deg6_c.coefficients[j] - beta_deg6[j]).abs() / denom <= 1e-12,
+            "deg6 C-order LRE < 12 on beta[{j}]"
+        );
+        assert!(
+            (fit_deg6_f.coefficients[j] - beta_deg6[j]).abs() / denom <= 1e-12,
+            "deg6 F-order LRE < 12 on beta[{j}]"
+        );
+        assert!(
+            (fit_deg6_c.coefficients[j] - beta_deg6_qr[j]).abs() / denom <= 1e-12,
+            "deg6 C-order vs QR mismatch on beta[{j}]"
+        );
+    }
+
+    let p_deg3 = 4usize;
+    let x_deg3_f = Mat::from_fn(n_poly, p_deg3, |i, j| {
+        let t = 5.0 + (i as f64) / ((n_poly - 1) as f64);
+        t.powi(j as i32)
+    });
+    let x_deg3_c_data = so_linalg::mat_to_row_major(x_deg3_f.as_ref());
+    let x_deg3_c = so_linalg::mat_ref_row_major(&x_deg3_c_data, n_poly, p_deg3)?;
+    let beta_deg3 = [2.5, -1.25, 0.5, -0.125];
+    let y_deg3 = so_linalg::mat_vec_mul(x_deg3_f.as_ref(), &beta_deg3)?;
+    let qr_deg3 = so_linalg::ColPivQrSolver::factor_equilibrated(x_deg3_f.as_ref())?;
+    let beta_deg3_qr = qr_deg3.solve_ls(so_linalg::col_ref_from_slice(&y_deg3))?;
+    let fit_deg3_c = OlsModel::fit(x_deg3_c, &y_deg3, None)?;
+    let fit_deg3_f = OlsModel::fit(x_deg3_f.as_ref(), &y_deg3, None)?;
+    for j in 0..p_deg3 {
+        let denom = beta_deg3[j].abs().max(1.0);
+        assert!(
+            (fit_deg3_c.coefficients[j] - beta_deg3[j]).abs() / denom <= 1e-9,
+            "shifted deg3 C-order vs exact mismatch on beta[{j}]"
+        );
+        assert!(
+            (fit_deg3_c.coefficients[j] - beta_deg3_qr[j]).abs() / denom <= 1e-9,
+            "shifted deg3 C-order vs equilibrated QR mismatch on beta[{j}]"
+        );
+        assert_eq!(
+            fit_deg3_c.coefficients[j].to_bits(),
+            fit_deg3_f.coefficients[j].to_bits(),
+            "shifted deg3 QR fallback C vs F bit drift on beta[{j}]"
+        );
+    }
+
+    // 3. Extreme scale invariance (1e-140 and 1e140) across C-order & F-order.
+    let n_sc = 80usize;
+    let p_sc = 4usize;
+    let x_base = Mat::from_fn(
+        n_sc,
+        p_sc,
+        |_, j| {
+            if j == 0 { 1.0 } else { rng.standard_normal() }
+        },
+    );
+    let y_sc: Vec<f64> = (0..n_sc)
+        .map(|i| {
+            1.0 + 0.8 * x_base[(i, 1)] - 0.6 * x_base[(i, 2)]
+                + 0.4 * x_base[(i, 3)]
+                + 0.3 * rng.standard_normal()
+        })
+        .collect();
+    let base_fit = OlsModel::fit(x_base.as_ref(), &y_sc, None)?;
+    for &scale in &[1e-14_f64, 1e-140_f64, 1e140_f64] {
+        let x_s_f = Mat::from_fn(n_sc, p_sc, |i, j| x_base[(i, j)] * scale);
+        let x_s_c_data = so_linalg::mat_to_row_major(x_s_f.as_ref());
+        let x_s_c = so_linalg::mat_ref_row_major(&x_s_c_data, n_sc, p_sc)?;
+        for fit_s in [
+            OlsModel::fit(x_s_c, &y_sc, None)?,
+            OlsModel::fit(x_s_f.as_ref(), &y_sc, None)?,
+        ] {
+            assert!((fit_s.r_squared - base_fit.r_squared).abs() <= 1e-12);
+            for j in 0..p_sc {
+                let b_rel = (fit_s.coefficients[j] * scale - base_fit.coefficients[j]).abs()
+                    / base_fit.coefficients[j].abs().max(1.0);
+                assert!(b_rel <= 1e-12, "scale={scale:e} beta[{j}] rel={b_rel:e}");
+                let se_rel = (fit_s.std_errors[j] * scale - base_fit.std_errors[j]).abs()
+                    / base_fit.std_errors[j].abs().max(1.0);
+                assert!(se_rel <= 1e-12, "scale={scale:e} se[{j}] rel={se_rel:e}");
+                let vif_rel = (fit_s.vif[j] - base_fit.vif[j]).abs() / base_fit.vif[j].max(1.0);
+                assert!(
+                    vif_rel <= 1e-12,
+                    "scale={scale:e} vif[{j}] rel={vif_rel:e} (got={}, base={})",
+                    fit_s.vif[j],
+                    base_fit.vif[j]
+                );
+            }
+            for i in 0..n_sc {
+                assert!(
+                    (fit_s.hat_diag[i] - base_fit.hat_diag[i]).abs() <= 1e-12,
+                    "scale={scale:e} hat_diag[{i}] drift"
+                );
+            }
+        }
+    }
+
+    // 4. Canonical NaN/Inf reporting and x-before-y error precedence on fused Pass 1 (n >= 4*p).
+    let mut x_nan_f = x_base.clone();
+    x_nan_f[(7, 2)] = f64::NAN;
+    let x_nan_c_data = so_linalg::mat_to_row_major(x_nan_f.as_ref());
+    let x_nan_c = so_linalg::mat_ref_row_major(&x_nan_c_data, n_sc, p_sc)?;
+    let mut y_nan = y_sc.clone();
+    y_nan[3] = f64::INFINITY;
+    let expected_idx = 2 * n_sc + 7;
+    for x_view in [x_nan_c, x_nan_f.as_ref()] {
+        assert!(matches!(
+            OlsModel::fit(x_view, &y_sc, None),
+            Err(SoError::NonFiniteInput { ref name, index }) if name == "x" && index == expected_idx
+        ));
+        assert!(matches!(
+            OlsModel::fit(x_view, &y_nan, None),
+            Err(SoError::NonFiniteInput { ref name, index }) if name == "x" && index == expected_idx
+        ));
+    }
+    assert!(matches!(
+        OlsModel::fit(x_base.as_ref(), &y_nan, None),
+        Err(SoError::NonFiniteInput { ref name, index }) if name == "y" && index == 3
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn phase_c_231_multiscale_refinement_and_vif_scale_invariance() -> so_core::SoResult<()> {
+    // 1. Finding #2: Multi-scale zero-mean coefficient vector (`beta_true = [0, 2^38, 1]`)
+    //    on a well-conditioned correlated dyadic design (`cond_sq_bound ~ 4.58 <= 64`, `mean(y) == 0`).
+    //    `needs_compensated_refinement` must escalate via dynamic-range ratio so `beta[2]` and `rss`
+    //    preserve full precision instead of suffering ~6.5% RSS corruption.
+    let n = 512usize;
+    let p = 3usize;
+    let mut z0 = vec![0.0_f64; n];
+    let mut z1 = vec![0.0_f64; n];
+    let mut e_true = vec![0.0_f64; n];
+    // Construct exact dyadic zero-mean u_i orthogonal to [1, z0], and e_true orthogonal to
+    // [1, z0, z1]: on each 4-row sub-block z0 = (+1,-1,+1,-1) and u = (+0.5,+0.5,-0.5,-0.5),
+    // while e_true is constant per 4-row sub-block and alternates (+1/64, -1/64, 0, 0) across
+    // 16-row blocks so sum(e) = sum(z0*e) = sum(z1*e) = 0 identically.
+    for i in 0..n {
+        let s = if i % 2 == 0 { 1.0 } else { -1.0 };
+        let u_sub = if (i % 4) < 2 { 0.5 } else { -0.5 };
+        let w_e = match (i / 4) % 4 {
+            0 => 1.0 / 64.0,
+            1 => -1.0 / 64.0,
+            _ => 0.0,
+        };
+        z0[i] = s;
+        z1[i] = 0.5 * s + u_sub;
+        e_true[i] = w_e;
+    }
+    // Verify exact orthogonality of e_true to [1, z0, z1] (all dyadic sums exact 0.0).
+    let sum_e: f64 = e_true.iter().sum();
+    let dot_z0_e: f64 = z0.iter().zip(e_true.iter()).map(|(&a, &b)| a * b).sum();
+    let dot_z1_e: f64 = z1.iter().zip(e_true.iter()).map(|(&a, &b)| a * b).sum();
+    assert_eq!(sum_e, 0.0);
+    assert_eq!(dot_z0_e, 0.0);
+    assert_eq!(dot_z1_e, 0.0);
+
+    let rss_true: f64 = e_true.iter().map(|&e| e * e).sum();
+    let big = (1u64 << 38) as f64;
+    let x_f = Mat::from_fn(n, p, |i, j| match j {
+        0 => 1.0,
+        1 => z0[i],
+        _ => z1[i],
+    });
+    let x_c_data = so_linalg::mat_to_row_major(x_f.as_ref());
+    let x_c = so_linalg::mat_ref_row_major(&x_c_data, n, p)?;
+    let y: Vec<f64> = (0..n)
+        .map(|i| big * z0[i] + 1.0 * z1[i] + e_true[i])
+        .collect();
+
+    for (tag, xv) in [("C-order", x_c), ("F-order", x_f.as_ref())] {
+        let fit = OlsModel::fit(xv, &y, None)?;
+        assert!(
+            fit.coefficients[0].abs() <= 1e-12,
+            "{tag} multi-scale intercept drift: {}",
+            fit.coefficients[0]
+        );
+        assert!(
+            (fit.coefficients[1] - big).abs() / big <= 1e-14,
+            "{tag} multi-scale beta[1] drift: {}",
+            fit.coefficients[1]
+        );
+        assert!(
+            (fit.coefficients[2] - 1.0).abs() <= 1e-12,
+            "{tag} multi-scale beta[2] LRE loss: got={}",
+            fit.coefficients[2]
+        );
+        assert!(
+            (fit.rss - rss_true).abs() / rss_true <= 1e-10,
+            "{tag} multi-scale RSS corruption: got={}, true={rss_true}",
+            fit.rss
+        );
+    }
+
+    // 2. Finding #3: VIF scale invariance at 1e-14, 1e-140, and 1e140 on strongly correlated
+    //    predictors (VIF ~ 55.5) AND on rank-deficient collinear micro-scale predictors (VIF = inf).
+    let mut rng = SoRng::seed(202_899);
+    let n_v = 80usize;
+    let z_a: Vec<f64> = (0..n_v).map(|_| rng.standard_normal()).collect();
+    let z_b: Vec<f64> = (0..n_v).map(|_| rng.standard_normal()).collect();
+    let rho = 0.99_f64;
+    let s_rho = (1.0 - rho * rho).sqrt();
+    let x_corr_base = Mat::from_fn(n_v, 3, |i, j| match j {
+        0 => 1.0,
+        1 => z_a[i],
+        _ => rho * z_a[i] + s_rho * z_b[i],
+    });
+    let y_v: Vec<f64> = (0..n_v)
+        .map(|i| {
+            1.0 + 0.5 * x_corr_base[(i, 1)] - 0.3 * x_corr_base[(i, 2)]
+                + 0.2 * rng.standard_normal()
+        })
+        .collect();
+    let base_corr_fit = OlsModel::fit(x_corr_base.as_ref(), &y_v, None)?;
+    assert!(base_corr_fit.vif[1] > 40.0 && base_corr_fit.vif[2] > 40.0);
+
+    for &scale in &[1e-14_f64, 1e-140_f64, 1e140_f64] {
+        let x_s_f = Mat::from_fn(n_v, 3, |i, j| x_corr_base[(i, j)] * scale);
+        let x_s_c_data = so_linalg::mat_to_row_major(x_s_f.as_ref());
+        let x_s_c = so_linalg::mat_ref_row_major(&x_s_c_data, n_v, 3)?;
+        for (tag, xv) in [("C-order", x_s_c), ("F-order", x_s_f.as_ref())] {
+            let fit = OlsModel::fit(xv, &y_v, None)?;
+            assert_eq!(fit.vif[0], 1.0, "{tag} scale={scale:e} intercept VIF");
+            for j in 1..3 {
+                let rel = (fit.vif[j] - base_corr_fit.vif[j]).abs() / base_corr_fit.vif[j];
+                assert!(
+                    rel <= 1e-12,
+                    "{tag} scale={scale:e} correlated VIF[{j}] rel={rel:e} (got={}, base={})",
+                    fit.vif[j],
+                    base_corr_fit.vif[j]
+                );
+            }
+        }
+    }
+
+    // Collinear micro-scale predictors (`x_2 = 2 * x_1` scaled by `1e-140`): VIF must be `[1.0, inf, inf]`.
+    let x_collin_micro = Mat::from_fn(n_v, 3, |i, j| match j {
+        0 => 1e-140,
+        1 => z_a[i] * 1e-140,
+        _ => (2.0 * z_a[i]) * 1e-140,
+    });
+    let fit_collin = OlsModel::fit(x_collin_micro.as_ref(), &y_v, None)?;
+    assert_eq!(fit_collin.vif[0], 1.0);
+    assert!(fit_collin.vif[1].is_infinite());
+    assert!(fit_collin.vif[2].is_infinite());
+
+    Ok(())
+}

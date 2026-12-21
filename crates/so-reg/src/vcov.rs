@@ -213,6 +213,34 @@ fn andrews_ar1_bandwidth(scores: MatRef<'_, f64>, kernel: HacKernel) -> f64 {
     }
 }
 
+/// Populate `out = lhs * rhs` via per-entry `dot`, mapping bounded subnormal inner-product
+/// underflow (`< 2^-1075`) to `0.0` while preserving non-finite errors (mirroring `safe_gram_xtx`).
+fn safe_mat_mul_fallback_into(
+    mut out: so_linalg::MatMut<'_, f64>,
+    lhs: MatRef<'_, f64>,
+    rhs: MatRef<'_, f64>,
+) -> SoResult<()> {
+    let m = lhs.nrows();
+    let k = lhs.ncols();
+    let n = rhs.ncols();
+    let rows_lhs: Vec<Vec<f64>> = (0..m)
+        .map(|i| (0..k).map(|t| lhs[(i, t)]).collect())
+        .collect();
+    let cols_rhs: Vec<Vec<f64>> = (0..n)
+        .map(|j| (0..k).map(|t| rhs[(t, j)]).collect())
+        .collect();
+    for i in 0..m {
+        for j in 0..n {
+            out[(i, j)] = match dot(&rows_lhs[i], &cols_rhs[j]) {
+                Ok(v) => v,
+                Err(SoError::NumericalInstability(_)) => 0.0,
+                Err(err) => return Err(err),
+            };
+        }
+    }
+    Ok(())
+}
+
 /// Compute HAC meat matrix $M = \Gamma_0 + \sum_{\ell \ge 1} k(\ell/b)(\Gamma_\ell + \Gamma_\ell^\top)$.
 fn compute_hac_meat(
     scores: MatRef<'_, f64>,
@@ -260,7 +288,16 @@ fn compute_hac_meat(
         let len = n - lag;
         let s_hi = scores.subrows(lag, len).map_err(so_linalg::map_error)?;
         let s_lo = scores.subrows(0, len).map_err(so_linalg::map_error)?;
-        ws.mul_into(0.0, gamma.as_mut(), 1.0, s_hi.transpose(), s_lo)?;
+        match ws.mul_into(0.0, gamma.as_mut(), 1.0, s_hi.transpose(), s_lo) {
+            Ok(()) => {}
+            Err(SoError::NumericalInstability(_))
+                if so_linalg::mat_max_abs(s_hi)? <= 1e100
+                    && so_linalg::mat_max_abs(s_lo)? <= 1e100 =>
+            {
+                safe_mat_mul_fallback_into(gamma.as_mut(), s_hi.transpose(), s_lo)?;
+            }
+            Err(err) => return Err(err),
+        }
         mat_axpy_in_place(w, gamma.as_ref(), meat.as_mut())?;
         mat_axpy_in_place(w, gamma.as_ref().transpose(), meat.as_mut())?;
     }
@@ -377,8 +414,30 @@ fn multi_way_cluster_meat(
 
 /// Sandwich contraction $B M B^\top$ with explicit symmetrization.
 fn sandwich_contract(bread: MatRef<'_, f64>, meat: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
-    let bm = mat_mul(bread, meat)?;
-    let mut vcov = mat_mul_t(bm.as_ref(), bread)?;
+    let bm = match mat_mul(bread, meat) {
+        Ok(m) => m,
+        Err(SoError::NumericalInstability(_))
+            if so_linalg::mat_max_abs(bread)? <= 1e100
+                && so_linalg::mat_max_abs(meat)? <= 1e100 =>
+        {
+            let mut m = Mat::<f64>::zeros(bread.nrows(), meat.ncols());
+            safe_mat_mul_fallback_into(m.as_mut(), bread, meat)?;
+            m
+        }
+        Err(err) => return Err(err),
+    };
+    let mut vcov = match mat_mul_t(bm.as_ref(), bread) {
+        Ok(m) => m,
+        Err(SoError::NumericalInstability(_))
+            if so_linalg::mat_max_abs(bm.as_ref())? <= 1e100
+                && so_linalg::mat_max_abs(bread)? <= 1e100 =>
+        {
+            let mut m = Mat::<f64>::zeros(bm.nrows(), bread.nrows());
+            safe_mat_mul_fallback_into(m.as_mut(), bm.as_ref(), bread.transpose())?;
+            m
+        }
+        Err(err) => return Err(err),
+    };
     symmetrize(&mut vcov)?;
     Ok(vcov)
 }

@@ -7,11 +7,18 @@
 //! analytic observation weights.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
+use linearspan::core::execute_chunks;
 use so_core::{SoError, SoResult, validate_finite_slice, validate_positive};
+
+use crate::Par;
 
 const DEFAULT_HDFE_TOL: f64 = 1e-10;
 const DEFAULT_HDFE_MAX_ITER: usize = 10_000;
+const PARALLEL_WORK_THRESHOLD: usize = 65_536;
+const MAX_DIRECT_LUT_SPAN: usize = 2_097_152;
 
 /// Disjoint-set union (Union–Find) with path halving and union by rank.
 struct DisjointSet {
@@ -313,17 +320,46 @@ impl HdfeSpec {
         let n_fe_dims = self.fe_groups.len();
 
         // Compact raw group labels to dense 0..k_init indices for fast singleton pruning.
+        // Use a direct O(1) lookup table when raw labels occupy a compact integer span and
+        // fall back to HashMap otherwise; both paths assign identical first-appearance IDs.
         let mut dense_full: Vec<Vec<usize>> = Vec::with_capacity(n_fe_dims);
         let mut init_counts: Vec<usize> = Vec::with_capacity(n_fe_dims);
+        let lut_cap = n_obs.saturating_mul(2).clamp(65_536, MAX_DIRECT_LUT_SPAN);
+        let fits_u32_id = u32::try_from(n_obs).is_ok_and(|n| n < u32::MAX);
         for grp in &self.fe_groups {
-            let mut map: HashMap<usize, usize> = HashMap::new();
-            let mut ids = Vec::with_capacity(n_obs);
+            let mut min_raw = usize::MAX;
+            let mut max_raw = 0usize;
             for &raw in grp {
-                let next_id = map.len();
-                let id = *map.entry(raw).or_insert(next_id);
-                ids.push(id);
+                min_raw = min_raw.min(raw);
+                max_raw = max_raw.max(raw);
             }
-            init_counts.push(map.len());
+            let span = max_raw - min_raw;
+            let mut ids = Vec::with_capacity(n_obs);
+            if fits_u32_id && span < lut_cap {
+                let mut lut = vec![u32::MAX; span + 1];
+                let mut next_id = 0u32;
+                for &raw in grp {
+                    let slot = &mut lut[raw - min_raw];
+                    let id = if *slot == u32::MAX {
+                        let assigned = next_id;
+                        *slot = assigned;
+                        next_id += 1;
+                        assigned
+                    } else {
+                        *slot
+                    };
+                    ids.push(id as usize);
+                }
+                init_counts.push(next_id as usize);
+            } else {
+                let mut map: HashMap<usize, usize> = HashMap::new();
+                for &raw in grp {
+                    let next_id = map.len();
+                    let id = *map.entry(raw).or_insert(next_id);
+                    ids.push(id);
+                }
+                init_counts.push(map.len());
+            }
             dense_full.push(ids);
         }
 
@@ -649,22 +685,22 @@ impl HdfeDemeanOutput {
     }
 }
 
+type DemeanedColumn = (Vec<f64>, usize, f64);
+
 struct CgScratch {
     group_sums: Vec<f64>,
     r: Vec<f64>,
     p: Vec<f64>,
     q: Vec<f64>,
-    tmp: Vec<f64>,
 }
 
 impl CgScratch {
-    fn new(n_active: usize, max_groups: usize) -> Self {
+    fn new(cg_vec_len: usize, max_groups: usize) -> Self {
         Self {
             group_sums: vec![0.0_f64; max_groups],
-            r: vec![0.0_f64; n_active],
-            p: vec![0.0_f64; n_active],
-            q: vec![0.0_f64; n_active],
-            tmp: vec![0.0_f64; n_active],
+            r: vec![0.0_f64; cg_vec_len],
+            p: vec![0.0_f64; cg_vec_len],
+            q: vec![0.0_f64; cg_vec_len],
         }
     }
 }
@@ -833,10 +869,10 @@ impl HdfeResult {
     }
 
     fn compute_operator_residual(&self, e: &[f64], scratch: &mut CgScratch) -> SoResult<f64> {
-        scratch.tmp.copy_from_slice(e);
-        self.apply_sym_demeaning(&mut scratch.tmp, &mut scratch.group_sums);
-        for ((ri, &ei), &ti) in scratch.r.iter_mut().zip(e.iter()).zip(scratch.tmp.iter()) {
-            *ri = ei - ti;
+        scratch.r.copy_from_slice(e);
+        self.apply_sym_demeaning(&mut scratch.r, &mut scratch.group_sums);
+        for (ri, &ei) in scratch.r.iter_mut().zip(e.iter()) {
+            *ri = ei - *ri;
         }
         self.weighted_norm_sq(&scratch.r)
     }
@@ -940,15 +976,10 @@ impl HdfeResult {
         scratch.p.copy_from_slice(&scratch.r);
 
         for iter in 1..=self.max_iter {
-            scratch.tmp.copy_from_slice(&scratch.p);
-            self.apply_sym_demeaning(&mut scratch.tmp, &mut scratch.group_sums);
-            for ((qi, &pi), &ti) in scratch
-                .q
-                .iter_mut()
-                .zip(scratch.p.iter())
-                .zip(scratch.tmp.iter())
-            {
-                *qi = pi - ti;
+            scratch.q.copy_from_slice(&scratch.p);
+            self.apply_sym_demeaning(&mut scratch.q, &mut scratch.group_sums);
+            for (qi, &pi) in scratch.q.iter_mut().zip(scratch.p.iter()) {
+                *qi = pi - *qi;
             }
 
             let p_q = self.weighted_dot(&scratch.p, &scratch.q)?;
@@ -1025,17 +1056,53 @@ impl HdfeResult {
         })
     }
 
-    /// Demean each supplied column (length `self.n_obs`) sequentially against this prepared
-    /// HDFE structure, reusing a single CG scratch allocation and streaming each demeaned
-    /// active-sample vector directly to `on_column(col_idx, demeaned, iterations, residual)`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SoError::DimensionMismatch`] if any column length differs from `self.n_obs`,
-    /// [`SoError::NonFiniteInput`] if any active observation is non-finite,
-    /// [`SoError::ConvergenceFailure`] if CG fails to converge within `max_iter`, or any
-    /// error returned by `on_column`.
-    pub fn for_each_demeaned_slice<F>(&self, cols: &[&[f64]], mut on_column: F) -> SoResult<()>
+    fn resolve_parallel_workers(&self, n_cols: usize, par: Par) -> usize {
+        if n_cols < 2 || self.n_active.saturating_mul(n_cols) < PARALLEL_WORK_THRESHOLD {
+            return 1;
+        }
+        par.partition_budget().min(n_cols).max(1)
+    }
+
+    fn extract_and_demean_col(
+        &self,
+        c_idx: usize,
+        col: &[f64],
+        scratch: &mut CgScratch,
+        y_active: &mut Vec<f64>,
+    ) -> SoResult<DemeanedColumn> {
+        if self.n_active == self.n_obs {
+            for (orig_idx, &v) in col.iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: format!("col[{c_idx}]"),
+                        index: orig_idx,
+                    });
+                }
+            }
+            self.demean_single_active(col, scratch)
+        } else {
+            y_active.clear();
+            for &orig_idx in &self.active_indices {
+                let v = col[orig_idx];
+                if !v.is_finite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: format!("col[{c_idx}]"),
+                        index: orig_idx,
+                    });
+                }
+                y_active.push(v);
+            }
+            self.demean_single_active(y_active, scratch)
+        }
+    }
+
+    fn for_each_demeaned_slice_with_par<F>(
+        &self,
+        cols: &[&[f64]],
+        par: Par,
+        bounded_stream: bool,
+        mut on_column: F,
+    ) -> SoResult<()>
     where
         F: FnMut(usize, Vec<f64>, usize, f64) -> SoResult<()>,
     {
@@ -1048,29 +1115,144 @@ impl HdfeResult {
                 });
             }
         }
+        if cols.is_empty() {
+            return Ok(());
+        }
 
         let max_groups = self.group_counts.iter().copied().max().unwrap_or(0);
-        let mut scratch = CgScratch::new(self.n_active, max_groups);
-        let mut y_active = Vec::with_capacity(self.n_active);
+        let cg_vec_len = if self.n_fe_dims == 1 {
+            0
+        } else {
+            self.n_active
+        };
+        let active_buf_cap = if self.n_active == self.n_obs {
+            0
+        } else {
+            self.n_active
+        };
+        let workers = self.resolve_parallel_workers(cols.len(), par);
 
-        for (c_idx, col) in cols.iter().enumerate() {
-            y_active.clear();
-            for &orig_idx in &self.active_indices {
-                let v = col[orig_idx];
-                if !v.is_finite() {
-                    return Err(SoError::NonFiniteInput {
-                        name: format!("col[{c_idx}]"),
-                        index: orig_idx,
-                    });
+        if workers <= 1 {
+            let mut scratch = CgScratch::new(cg_vec_len, max_groups);
+            let mut y_active = Vec::with_capacity(active_buf_cap);
+            for (c_idx, col) in cols.iter().enumerate() {
+                let (res_col, iters, err) =
+                    self.extract_and_demean_col(c_idx, col, &mut scratch, &mut y_active)?;
+                on_column(c_idx, res_col, iters, err)?;
+            }
+            return Ok(());
+        }
+
+        // Allocate exactly one CgScratch (+ optional active-gather buffer) per worker
+        // partition, never per column, and reuse them across streaming batches.
+        let scratches: Vec<Mutex<(CgScratch, Vec<f64>)>> = (0..workers)
+            .map(|_| {
+                Mutex::new((
+                    CgScratch::new(cg_vec_len, max_groups),
+                    Vec::with_capacity(active_buf_cap),
+                ))
+            })
+            .collect();
+
+        let batch_size = if bounded_stream { workers } else { cols.len() };
+        let mut batch_start = 0usize;
+        while batch_start < cols.len() {
+            let batch_end = (batch_start + batch_size).min(cols.len());
+            let batch_cols = &cols[batch_start..batch_end];
+            let batch_len = batch_cols.len();
+            let batch_workers = workers.min(batch_len);
+
+            let next_col = AtomicUsize::new(0);
+            let first_err = AtomicUsize::new(usize::MAX);
+            let slots: Vec<Mutex<Option<SoResult<DemeanedColumn>>>> =
+                (0..batch_len).map(|_| Mutex::new(None)).collect();
+
+            execute_chunks(par, batch_workers, 1, |start, _| {
+                let mut guard = scratches[start]
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let (scratch, y_active) = &mut *guard;
+                loop {
+                    let local_idx = next_col.fetch_add(1, Ordering::Relaxed);
+                    if local_idx >= batch_len || local_idx >= first_err.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let res = self.extract_and_demean_col(
+                        batch_start + local_idx,
+                        batch_cols[local_idx],
+                        scratch,
+                        y_active,
+                    );
+                    if res.is_err() {
+                        first_err.fetch_min(local_idx, Ordering::Relaxed);
+                    }
+                    *slots[local_idx]
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(res);
                 }
-                y_active.push(v);
+            });
+
+            for (local_idx, slot_mutex) in slots.into_iter().enumerate() {
+                let Some(col_res) = slot_mutex
+                    .into_inner()
+                    .unwrap_or_else(PoisonError::into_inner)
+                else {
+                    return Err(SoError::NumericalInstability(
+                        "HDFE parallel column demeaning did not populate slot".to_owned(),
+                    ));
+                };
+                let (res_col, iters, err) = col_res?;
+                on_column(batch_start + local_idx, res_col, iters, err)?;
             }
 
-            let (res_col, iters, err) = self.demean_single_active(&y_active, &mut scratch)?;
-            on_column(c_idx, res_col, iters, err)?;
+            batch_start = batch_end;
         }
 
         Ok(())
+    }
+
+    fn demean_slices_with_par(
+        &self,
+        cols: &[&[f64]],
+        par: Par,
+    ) -> SoResult<(Vec<Vec<f64>>, Vec<usize>, f64)> {
+        let mut demeaned = Vec::with_capacity(cols.len());
+        let mut iterations = Vec::with_capacity(cols.len());
+        let mut max_residual = 0.0_f64;
+        self.for_each_demeaned_slice_with_par(cols, par, false, |_, res_col, iters, err| {
+            demeaned.push(res_col);
+            iterations.push(iters);
+            max_residual = max_residual.max(err);
+            Ok(())
+        })?;
+        Ok((demeaned, iterations, max_residual))
+    }
+
+    /// Demean each supplied column (length `self.n_obs`) against this prepared HDFE structure
+    /// and stream each demeaned active-sample vector in deterministic `0..cols.len()` order
+    /// to `on_column(col_idx, demeaned, iterations, residual)`.
+    ///
+    /// When `cols.len() >= 2` and `self.n_active * cols.len() >= 65_536` under a multi-threaded
+    /// parallelism budget, columns are demeaned in bounded parallel batches of at most
+    /// `min(threads, cols.len())` reusable per-worker CG scratch buffers while delivering
+    /// bit-identical results and error ordering to single-threaded execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if any column length differs from `self.n_obs`,
+    /// [`SoError::NonFiniteInput`] if any active observation is non-finite,
+    /// [`SoError::ConvergenceFailure`] if CG fails to converge within `max_iter`, or any
+    /// error returned by `on_column`.
+    pub fn for_each_demeaned_slice<F>(&self, cols: &[&[f64]], on_column: F) -> SoResult<()>
+    where
+        F: FnMut(usize, Vec<f64>, usize, f64) -> SoResult<()>,
+    {
+        self.for_each_demeaned_slice_with_par(
+            cols,
+            crate::get_global_parallelism(),
+            true,
+            on_column,
+        )
     }
 
     /// Demean all supplied columns (each of length `self.n_obs`) against the prepared
@@ -1085,16 +1267,7 @@ impl HdfeResult {
     /// [`SoError::NonFiniteInput`] if any active observation is non-finite, or
     /// [`SoError::ConvergenceFailure`] if CG fails to converge within `max_iter`.
     pub fn demean_slices(&self, cols: &[&[f64]]) -> SoResult<(Vec<Vec<f64>>, Vec<usize>, f64)> {
-        let mut demeaned = Vec::with_capacity(cols.len());
-        let mut iterations = Vec::with_capacity(cols.len());
-        let mut max_residual = 0.0_f64;
-        self.for_each_demeaned_slice(cols, |_, res_col, iters, err| {
-            demeaned.push(res_col);
-            iterations.push(iters);
-            max_residual = max_residual.max(err);
-            Ok(())
-        })?;
-        Ok((demeaned, iterations, max_residual))
+        self.demean_slices_with_par(cols, crate::get_global_parallelism())
     }
 
     /// Demean all supplied columns (each of length `self.n_obs`) against the prepared
@@ -1588,5 +1761,374 @@ mod tests {
         let tiny = [1e-170_f64; 6];
         assert_eq!(hdfe.weighted_norm_sq(&tiny).unwrap(), 0.0);
         assert_eq!(hdfe.weighted_dot(&tiny, &tiny).unwrap(), 0.0);
+    }
+
+    /// Independent raw-label weighted group-mean orthogonality norm $\max_g \|P_g e\|_W / \|y\|_W$
+    /// computed directly from raw FE labels without reusing any `HdfeResult` helper or scratch.
+    fn independent_relative_orthogonality_error(
+        raw_fe_groups: &[&[usize]],
+        active_mask: &[bool],
+        orig_col: &[f64],
+        demeaned_active: &[f64],
+        weights: Option<&[f64]>,
+    ) -> f64 {
+        let mut max_abs = 0.0_f64;
+        for (&is_active, &v) in active_mask.iter().zip(orig_col.iter()) {
+            if is_active {
+                max_abs = max_abs.max(v.abs());
+            }
+        }
+        if max_abs == 0.0 {
+            return 0.0;
+        }
+
+        let mut y_norm_sq = 0.0_f64;
+        for (i, (&is_active, &v)) in active_mask.iter().zip(orig_col.iter()).enumerate() {
+            if is_active {
+                let w = weights.map_or(1.0, |ws| ws[i]);
+                let vs = v / max_abs;
+                y_norm_sq += w * vs * vs;
+            }
+        }
+        let y_norm = y_norm_sq.sqrt();
+        if y_norm == 0.0 {
+            return 0.0;
+        }
+
+        let mut max_orth = 0.0_f64;
+        for grp in raw_fe_groups {
+            let mut sums: HashMap<usize, (f64, f64)> = HashMap::new();
+            let mut active_pos = 0usize;
+            for (i, (&is_active, &label)) in active_mask.iter().zip(grp.iter()).enumerate() {
+                if !is_active {
+                    continue;
+                }
+                let w = weights.map_or(1.0, |ws| ws[i]);
+                let es = demeaned_active[active_pos] / max_abs;
+                active_pos += 1;
+                let entry = sums.entry(label).or_insert((0.0, 0.0));
+                entry.0 += w * es;
+                entry.1 += w;
+            }
+            let mut dim_norm_sq = 0.0_f64;
+            for &(w_sum_e, w_sum) in sums.values() {
+                let mean = w_sum_e / w_sum;
+                dim_norm_sq += mean * w_sum_e;
+            }
+            max_orth = max_orth.max(dim_norm_sq.sqrt());
+        }
+        max_orth / y_norm
+    }
+
+    fn assert_cols_bit_identical(lhs: &[Vec<f64>], rhs: &[Vec<f64>]) {
+        assert_eq!(lhs.len(), rhs.len());
+        for (c, (col_a, col_b)) in lhs.iter().zip(rhs.iter()).enumerate() {
+            assert_eq!(col_a.len(), col_b.len(), "col {c} length mismatch");
+            for (i, (&va, &vb)) in col_a.iter().zip(col_b.iter()).enumerate() {
+                assert_eq!(va.to_bits(), vb.to_bits(), "bit drift in col {c} row {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_hdfe_parallel_2way_20k_1t_4t_bit_identical_and_guards() -> SoResult<()> {
+        let n_ent = 500usize;
+        let n_time = 50usize;
+        let n_core = 19_996usize;
+        let n_obs = n_core + 4;
+        let p = 8usize;
+        let tol = 1e-12_f64;
+
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next_u64 = || -> u64 {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        // Connected unbalanced 2-way panel (500 x 50, n_core = 19,996) plus 4 cascading
+        // singletons (2 pruned in pass 1, 2 pruned in pass 2).
+        let mut fe1 = Vec::with_capacity(n_obs);
+        let mut fe2 = Vec::with_capacity(n_obs);
+        for k in 0..n_ent {
+            fe1.push(k);
+            fe2.push(k % n_time);
+            fe1.push(k);
+            fe2.push((k + 1) % n_time);
+        }
+        for _ in (2 * n_ent)..n_core {
+            let e = ((next_u64() % 250) + (next_u64() % 251)) as usize;
+            let t = (next_u64() % (n_time as u64)) as usize;
+            fe1.push(e);
+            fe2.push(t);
+        }
+        // Cascading singletons: time 9000/9001 have count 1 -> drop pass 1 -> entities
+        // 10000/10001 fall to count 1 -> drop pass 2.
+        fe1.extend_from_slice(&[10_000, 10_000, 10_001, 10_001]);
+        fe2.extend_from_slice(&[9_000, 0, 9_001, 1]);
+
+        let u_ent: Vec<f64> = (0..n_ent)
+            .map(|e| ((e as f64) * 0.37).sin() * 2.5)
+            .collect();
+        let u_time: Vec<f64> = (0..n_time)
+            .map(|t| ((t as f64) * 0.71).cos() * 1.5)
+            .collect();
+
+        let mut next_unit = || -> f64 {
+            let bits = next_u64() >> 11;
+            let u = (bits as f64) * (1.0 / ((1_u64 << 53) as f64));
+            2.0 * u - 1.0
+        };
+
+        let mut cols_owned: Vec<Vec<f64>> = Vec::with_capacity(p);
+        for c in 0..5 {
+            let mut col = Vec::with_capacity(n_obs);
+            for (&g1, &g2) in fe1.iter().zip(fe2.iter()) {
+                let fe_e = if g1 < n_ent { u_ent[g1] } else { 10.0 };
+                let fe_t = if g2 < n_time { u_time[g2] } else { -10.0 };
+                let val =
+                    (c as f64 + 1.0) * 0.4 * fe_e + (5.0 - c as f64) * 0.3 * fe_t + next_unit();
+                col.push(val);
+            }
+            cols_owned.push(col);
+        }
+        // Col 5: +1e7 constant shift of Col 0.
+        cols_owned.push(cols_owned[0].iter().map(|&v| v + 1.0e7).collect());
+        // Col 6: extreme small scale 1e-140 of Col 1.
+        cols_owned.push(cols_owned[1].iter().map(|&v| 1.0e-140 * v).collect());
+        // Col 7: extreme large scale 1e140 of Col 2.
+        cols_owned.push(cols_owned[2].iter().map(|&v| 1.0e140 * v).collect());
+
+        let col_refs: Vec<&[f64]> = cols_owned.iter().map(Vec::as_slice).collect();
+        let hdfe = HdfeSpec::new(&[&fe1, &fe2])?.with_tol(tol)?.prepare()?;
+
+        // Verify exact Correia cascading singleton pruning and bipartite connected-component DOF.
+        assert_eq!(hdfe.n_obs, n_obs);
+        assert_eq!(hdfe.n_active, n_core);
+        assert_eq!(hdfe.n_singletons_dropped, 4);
+        assert_eq!(hdfe.group_counts.as_slice(), &[n_ent, n_time]);
+        assert_eq!(hdfe.connected_components, 1);
+        assert_eq!(hdfe.absorbed_dof, n_ent + n_time - 1);
+        assert!(hdfe.active_mask[..n_core].iter().all(|&a| a));
+        assert!(hdfe.active_mask[n_core..].iter().all(|&a| !a));
+
+        // 1. 1T vs 4T bit-identical parity on demean_slices (work = 19,996 * 8 = 159,968 >= 65,536).
+        let (dem_1t, iters_1t, res_1t) = hdfe.demean_slices_with_par(&col_refs, Par::Seq)?;
+        let (dem_4t, iters_4t, res_4t) = hdfe.demean_slices_with_par(&col_refs, Par::Threads(4))?;
+        assert_eq!(dem_1t.len(), p);
+        assert_eq!(iters_1t, iters_4t);
+        assert_eq!(res_1t.to_bits(), res_4t.to_bits());
+        assert_cols_bit_identical(&dem_1t, &dem_4t);
+
+        // 2. Bounded-batch streaming `for_each_demeaned_slice` parity (full 8 cols and 5-col tail).
+        for slice_len in [p, 5] {
+            let sub_refs = &col_refs[..slice_len];
+            let mut order_1t = Vec::with_capacity(slice_len);
+            let mut stream_1t = Vec::with_capacity(slice_len);
+            hdfe.for_each_demeaned_slice_with_par(
+                sub_refs,
+                Par::Seq,
+                true,
+                |idx, col, iters, err| {
+                    order_1t.push((idx, iters, err.to_bits()));
+                    stream_1t.push(col);
+                    Ok(())
+                },
+            )?;
+            let mut order_4t = Vec::with_capacity(slice_len);
+            let mut stream_4t = Vec::with_capacity(slice_len);
+            hdfe.for_each_demeaned_slice_with_par(
+                sub_refs,
+                Par::Threads(4),
+                true,
+                |idx, col, iters, err| {
+                    order_4t.push((idx, iters, err.to_bits()));
+                    stream_4t.push(col);
+                    Ok(())
+                },
+            )?;
+            assert_eq!(order_1t, order_4t);
+            for (c, entry) in order_4t.iter().enumerate() {
+                assert_eq!(entry.0, c);
+            }
+            assert_cols_bit_identical(&stream_1t, &stream_4t);
+            assert_cols_bit_identical(&stream_4t, &dem_1t[..slice_len]);
+        }
+
+        // 3. Public default entry points match 1T bit-identically.
+        let (dem_pub, iters_pub, res_pub) = hdfe.demean_slices(&col_refs)?;
+        assert_eq!(iters_pub, iters_1t);
+        assert_eq!(res_pub.to_bits(), res_1t.to_bits());
+        assert_cols_bit_identical(&dem_pub, &dem_1t);
+
+        // 4. Independent non-homologous orthogonality <= tol on all 8 columns, plus shift/scale guards.
+        for (c, (&orig, dem_col)) in col_refs.iter().zip(dem_4t.iter()).enumerate() {
+            let rel_orth = independent_relative_orthogonality_error(
+                &[&fe1, &fe2],
+                &hdfe.active_mask,
+                orig,
+                dem_col,
+                None,
+            );
+            assert!(
+                rel_orth <= 1.05 * tol,
+                "col {c} independent orthogonality residual {rel_orth:.3e} exceeded tol {tol:.3e}"
+            );
+        }
+
+        // Shift guard (+1e7 on Col 5 vs Col 0).
+        let diff_shift_sq: f64 = dem_4t[5]
+            .iter()
+            .zip(dem_4t[0].iter())
+            .map(|(&a, &b)| {
+                let d = a - b;
+                d * d
+            })
+            .sum();
+        let norm0 = crate::l2_norm(&dem_4t[0]);
+        let y5_norm = crate::l2_norm(&cols_owned[5][..n_core]);
+        assert!(
+            diff_shift_sq.sqrt() / norm0 <= 1e-3 && diff_shift_sq.sqrt() / y5_norm <= 1e-9,
+            "+1e7 shift invariance drift too large: rel_base={:.3e}, rel_y5={:.3e}",
+            diff_shift_sq.sqrt() / norm0,
+            diff_shift_sq.sqrt() / y5_norm
+        );
+
+        // Scale equivariance guards (1e-140 on Col 6 vs Col 1; 1e140 on Col 7 vs Col 2).
+        let norm1 = crate::l2_norm(&dem_4t[1]);
+        let max_small_rel = dem_4t[6]
+            .iter()
+            .zip(dem_4t[1].iter())
+            .map(|(&got, &base)| (got / 1.0e-140 - base).abs() / norm1)
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_small_rel <= 1e-10,
+            "1e-140 scale equivariance drift: {max_small_rel:.3e}"
+        );
+
+        let norm2 = crate::l2_norm(&dem_4t[2]);
+        let max_large_rel = dem_4t[7]
+            .iter()
+            .zip(dem_4t[2].iter())
+            .map(|(&got, &base)| (got / 1.0e140 - base).abs() / norm2)
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_large_rel <= 1e-10,
+            "1e140 scale equivariance drift: {max_large_rel:.3e}"
+        );
+
+        // 5. Full-active zero-copy path (n_active == n_obs) & weighted 2-way 1T == 4T parity.
+        let fe1_core = &fe1[..n_core];
+        let fe2_core = &fe2[..n_core];
+        let weights_core: Vec<f64> = (0..n_core)
+            .map(|i| 0.5 + ((i * 7) % 11) as f64 * 0.25)
+            .collect();
+        let core_refs: Vec<&[f64]> = cols_owned.iter().map(|c| &c[..n_core]).collect();
+        let hdfe_w = HdfeSpec::new(&[fe1_core, fe2_core])?
+            .with_weights(&weights_core)?
+            .with_tol(tol)?
+            .prepare()?;
+        assert_eq!(hdfe_w.n_active, hdfe_w.n_obs);
+        let (wdem_1t, witers_1t, wres_1t) = hdfe_w.demean_slices_with_par(&core_refs, Par::Seq)?;
+        let (wdem_4t, witers_4t, wres_4t) =
+            hdfe_w.demean_slices_with_par(&core_refs, Par::Threads(4))?;
+        assert_eq!(witers_1t, witers_4t);
+        assert_eq!(wres_1t.to_bits(), wres_4t.to_bits());
+        assert_cols_bit_identical(&wdem_1t, &wdem_4t);
+        for (c, (&orig, dem_col)) in core_refs.iter().zip(wdem_4t.iter()).enumerate() {
+            let rel_orth_w = independent_relative_orthogonality_error(
+                &[fe1_core, fe2_core],
+                &hdfe_w.active_mask,
+                orig,
+                dem_col,
+                Some(&weights_core),
+            );
+            assert!(
+                rel_orth_w <= 1.05 * tol,
+                "weighted col {c} orthogonality residual {rel_orth_w:.3e} > tol"
+            );
+        }
+
+        // 6. 1-way FE parallel parity (zero-length CG vector scratch path).
+        let hdfe_1w = HdfeSpec::new(&[fe1_core])?.with_tol(tol)?.prepare()?;
+        let (d1w_1t, i1w_1t, r1w_1t) = hdfe_1w.demean_slices_with_par(&core_refs, Par::Seq)?;
+        let (d1w_4t, i1w_4t, r1w_4t) =
+            hdfe_1w.demean_slices_with_par(&core_refs, Par::Threads(4))?;
+        assert_eq!(i1w_1t, i1w_4t);
+        assert_eq!(r1w_1t.to_bits(), r1w_4t.to_bits());
+        assert_cols_bit_identical(&d1w_1t, &d1w_4t);
+
+        // 7. Direct LUT vs HashMap label compaction parity (sparse huge labels > MAX_DIRECT_LUT_SPAN).
+        let fe1_sparse: Vec<usize> = fe1.iter().map(|&v| v * 1_000_000 + 13).collect();
+        let fe2_sparse: Vec<usize> = fe2.iter().map(|&v| v * 1_000_000 + 29).collect();
+        let hdfe_sparse = HdfeSpec::new(&[&fe1_sparse, &fe2_sparse])?
+            .with_tol(tol)?
+            .prepare()?;
+        assert_eq!(hdfe_sparse.n_active, hdfe.n_active);
+        assert_eq!(hdfe_sparse.n_singletons_dropped, hdfe.n_singletons_dropped);
+        assert_eq!(hdfe_sparse.active_mask, hdfe.active_mask);
+        assert_eq!(hdfe_sparse.group_counts, hdfe.group_counts);
+        assert_eq!(hdfe_sparse.absorbed_dof, hdfe.absorbed_dof);
+        assert_eq!(hdfe_sparse.compact_group_ids(0), hdfe.compact_group_ids(0));
+        assert_eq!(hdfe_sparse.compact_group_ids(1), hdfe.compact_group_ids(1));
+        let (dem_sparse, iters_sparse, res_sparse) =
+            hdfe_sparse.demean_slices_with_par(&col_refs, Par::Threads(4))?;
+        assert_eq!(iters_sparse, iters_1t);
+        assert_eq!(res_sparse.to_bits(), res_1t.to_bits());
+        assert_cols_bit_identical(&dem_sparse, &dem_1t);
+
+        // 8. Deterministic 1T == 4T error ordering when multiple columns contain non-finite entries.
+        let mut bad_col2 = cols_owned[2].clone();
+        let mut bad_col5 = cols_owned[5].clone();
+        bad_col2[17] = f64::NAN;
+        bad_col5[3] = f64::INFINITY;
+        let bad_refs = [
+            col_refs[0],
+            col_refs[1],
+            bad_col2.as_slice(),
+            col_refs[3],
+            col_refs[4],
+            bad_col5.as_slice(),
+            col_refs[6],
+            col_refs[7],
+        ];
+        let mut seen_1t = Vec::new();
+        let err_1t =
+            hdfe.for_each_demeaned_slice_with_par(&bad_refs, Par::Seq, true, |idx, _, _, _| {
+                seen_1t.push(idx);
+                Ok(())
+            });
+        let mut seen_4t = Vec::new();
+        let err_4t = hdfe.for_each_demeaned_slice_with_par(
+            &bad_refs,
+            Par::Threads(4),
+            true,
+            |idx, _, _, _| {
+                seen_4t.push(idx);
+                Ok(())
+            },
+        );
+        let expected_err = Err(SoError::NonFiniteInput {
+            name: "col[2]".to_owned(),
+            index: 17,
+        });
+        assert_eq!(err_1t, expected_err);
+        assert_eq!(err_4t, expected_err);
+        assert_eq!(seen_1t.as_slice(), &[0, 1]);
+        assert_eq!(seen_4t.as_slice(), &[0, 1]);
+
+        // 9. Outer Rayon nesting guard preserves bit-identical output inside a Rayon worker.
+        #[cfg(feature = "rayon")]
+        {
+            let (nested_dem, nested_iters, nested_res) =
+                rayon::join(|| hdfe.demean_slices(&col_refs), || ()).0?;
+            assert_eq!(nested_iters, iters_1t);
+            assert_eq!(nested_res.to_bits(), res_1t.to_bits());
+            assert_cols_bit_identical(&nested_dem, &dem_1t);
+        }
+
+        Ok(())
     }
 }

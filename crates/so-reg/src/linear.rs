@@ -21,12 +21,14 @@ use so_infer::{
     collect_bootstrap_outcomes,
 };
 use so_linalg::{
-    CholeskySolver, ColPivQrSolver, Mat, MatRef, SvdSolver, Workspace, accurate_mean_and_residuals,
-    col_ref_from_slice, col_to_vec, compensated_gemv_into, compensated_gemv_t_into,
-    dd_add_with_err, dot, frobenius_norm, givens_qr_merge_in_place, givens_qr_update_row_in_place,
-    gram_xtx, inf_norm, l2_norm, mat_mul, mat_mul_t, mat_vec_mul, mat_vec_update,
-    mean_estimate_parts, pow2_exponent, scale_by_pow2_exp, scale_upper_col_pow2_in_place, two_sum,
-    validate_finite_mat,
+    CholeskySolver, ColPivQrSolver, Mat, MatRef, Par, ProductWorkspace, SvdSolver, Workspace,
+    accurate_mean_and_residuals, col_ref_from_slice, col_to_vec, compensated_gemv_into,
+    compensated_gemv_t_into, dd_add_with_err, dot, frobenius_norm, get_global_parallelism,
+    givens_qr_merge_in_place, givens_qr_update_row_in_place, gram_xtx, inf_norm, l2_norm,
+    map_error, mat_mul, mat_mul_t, mat_ref_col_major, mat_ref_row_major, mat_vec_mul,
+    mat_vec_mul_into, mat_vec_update, mean_estimate_parts, pow2_exponent, scale_by_pow2_exp,
+    scale_upper_col_pow2_in_place, solve_lower_in_place, solve_lower_tri_mat, syrk_plus_diag_into,
+    two_sum, validate_finite_mat,
 };
 use so_special::norm_isf;
 
@@ -453,15 +455,45 @@ impl LinearFit {
     }
 }
 
+/// Precomputed per-column variance statistics shared between Pass 1 and `compute_vif`
+/// for scale-invariant $O(p)$ VIF calculation without hardcoded absolute thresholds.
+struct PrecomputedColVifStats {
+    tss: Vec<f64>,
+    is_const: Vec<bool>,
+    col_max: Vec<f64>,
+}
+
+/// Scale-invariant constant-column check: column `j` is treated as constant iff every entry
+/// equals row 0 or its centered sum-of-squares lies within floating-point rounding noise
+/// $n \cdot (4 \varepsilon_{\text{mach}} \max_i |x_{ij}|)^2$.
+#[inline]
+fn is_effectively_constant_col(n: usize, tss_j: f64, is_const: bool, col_max: f64) -> bool {
+    if is_const || tss_j <= 0.0 {
+        return true;
+    }
+    let tol = 4.0 * f64::EPSILON * col_max;
+    tss_j <= (n as f64) * (tol * tol)
+}
+
 /// Exact per-column QR fallback for rank-deficient / collinear design matrices so that
 /// every column participating in a linear dependence receives `f64::INFINITY` while
-/// orthogonal independent columns retain exact finite VIFs.
-fn compute_vif_collinear_qr(x: MatRef<'_, f64>, tss: &[f64]) -> SoResult<Vec<f64>> {
+/// orthogonal independent columns retain exact finite VIFs across arbitrary predictor scales.
+fn compute_vif_collinear_qr(
+    x: MatRef<'_, f64>,
+    tss: &[f64],
+    is_const: &[bool],
+    col_max: &[f64],
+) -> SoResult<Vec<f64>> {
     let n = x.nrows();
     let p = x.ncols();
     let mut vifs = Vec::with_capacity(p);
-    for (target, &tss_t) in tss.iter().enumerate() {
-        if tss_t <= 1e-24 {
+    for (target, ((&tss_t, &const_t), &max_t)) in tss
+        .iter()
+        .zip(is_const.iter())
+        .zip(col_max.iter())
+        .enumerate()
+    {
+        if is_effectively_constant_col(n, tss_t, const_t, max_t) {
             vifs.push(1.0);
             continue;
         }
@@ -470,24 +502,24 @@ fn compute_vif_collinear_qr(x: MatRef<'_, f64>, tss: &[f64]) -> SoResult<Vec<f64
             x[(i, src)]
         });
         let y_t: Vec<f64> = (0..n).map(|i| x[(i, target)]).collect();
-        let r2 = match ColPivQrSolver::factor(x_other.as_ref(), None)
-            .and_then(|qr| qr.solve_ls(col_ref_from_slice(&y_t)))
-        {
-            Ok(beta_t) => {
-                let b_vec = col_to_vec(beta_t.as_ref());
-                let fit_t = mat_vec_mul(x_other.as_ref(), &b_vec)?;
-                let rss_t: f64 = y_t
-                    .iter()
-                    .zip(fit_t.iter())
-                    .map(|(&yi, &fi)| {
-                        let d = yi - fi;
-                        d * d
-                    })
-                    .sum();
-                (1.0 - rss_t / tss_t).clamp(0.0, 1.0)
-            }
-            Err(_) => 1.0,
-        };
+        let r2 =
+            match factor_equilibrated_qr(x_other.as_ref(), n).and_then(|(qr, scales, is_zero)| {
+                solve_equilibrated_qr_rhs(&qr, &scales, &is_zero, &y_t)
+            }) {
+                Ok(b_vec) => {
+                    let fit_t = mat_vec_mul(x_other.as_ref(), &b_vec)?;
+                    let rss_t: f64 = y_t
+                        .iter()
+                        .zip(fit_t.iter())
+                        .map(|(&yi, &fi)| {
+                            let d = yi - fi;
+                            d * d
+                        })
+                        .sum();
+                    (1.0 - rss_t / tss_t).clamp(0.0, 1.0)
+                }
+                Err(_) => 1.0,
+            };
         let om_r2 = 1.0 - r2;
         if om_r2 <= 1e-15 {
             vifs.push(f64::INFINITY);
@@ -508,21 +540,210 @@ fn finalize_vif_ratio(ratio: f64) -> f64 {
     }
 }
 
+/// Layout-aware pass computing column means, centered sums of squares $S_{jj}$, exact
+/// constant-column flags, and per-column max magnitudes without column-stride cache misses
+/// on row-major design matrices.
+fn compute_col_means_and_tss(x: MatRef<'_, f64>) -> (Vec<f64>, PrecomputedColVifStats) {
+    let n = x.nrows();
+    let p = x.ncols();
+    let mut means = vec![0.0_f64; p];
+    let mut tss = vec![0.0_f64; p];
+    let mut is_const = vec![true; p];
+    let mut col_max = vec![0.0_f64; p];
+    if n == 0 || p == 0 {
+        return (
+            means,
+            PrecomputedColVifStats {
+                tss,
+                is_const,
+                col_max,
+            },
+        );
+    }
+    let nf = n as f64;
+    if let Some((src, cs)) = x.try_strided_col_major() {
+        for (j, (((mean_slot, tss_slot), const_slot), max_slot)) in means
+            .iter_mut()
+            .zip(tss.iter_mut())
+            .zip(is_const.iter_mut())
+            .zip(col_max.iter_mut())
+            .enumerate()
+        {
+            let col = &src[j * cs..j * cs + n];
+            let first = col[0];
+            let mut all_eq = true;
+            let (chunks, rem) = col.as_chunks::<4>();
+            let (mut s0, mut s1, mut s2, mut s3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            let (mut m0, mut m1, mut m2, mut m3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            for ch in chunks {
+                if ch[0] != first || ch[1] != first || ch[2] != first || ch[3] != first {
+                    all_eq = false;
+                }
+                s0 += ch[0];
+                s1 += ch[1];
+                s2 += ch[2];
+                s3 += ch[3];
+                let a0 = ch[0].abs();
+                let a1 = ch[1].abs();
+                let a2 = ch[2].abs();
+                let a3 = ch[3].abs();
+                if a0 > m0 {
+                    m0 = a0;
+                }
+                if a1 > m1 {
+                    m1 = a1;
+                }
+                if a2 > m2 {
+                    m2 = a2;
+                }
+                if a3 > m3 {
+                    m3 = a3;
+                }
+            }
+            let mut s = (s0 + s1) + (s2 + s3);
+            let mut cmax = m0.max(m1).max(m2.max(m3));
+            for &v in rem {
+                if v != first {
+                    all_eq = false;
+                }
+                s += v;
+                let av = v.abs();
+                if av > cmax {
+                    cmax = av;
+                }
+            }
+            *const_slot = all_eq;
+            *max_slot = cmax;
+            if all_eq {
+                *mean_slot = first;
+                *tss_slot = 0.0;
+                continue;
+            }
+            let m = s / nf;
+            *mean_slot = m;
+            let (mut q0, mut q1, mut q2, mut q3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            for ch in chunks {
+                let d0 = ch[0] - m;
+                let d1 = ch[1] - m;
+                let d2 = ch[2] - m;
+                let d3 = ch[3] - m;
+                q0 += d0 * d0;
+                q1 += d1 * d1;
+                q2 += d2 * d2;
+                q3 += d3 * d3;
+            }
+            let mut ss = (q0 + q1) + (q2 + q3);
+            for &v in rem {
+                let d = v - m;
+                ss += d * d;
+            }
+            *tss_slot = ss;
+        }
+    } else if let Some((src, rs)) = x.try_strided_row_major() {
+        let first_row = &src[..p];
+        for i in 0..n {
+            let row = &src[i * rs..i * rs + p];
+            for ((((sum_slot, max_slot), const_slot), &first), &v) in means
+                .iter_mut()
+                .zip(col_max.iter_mut())
+                .zip(is_const.iter_mut())
+                .zip(first_row.iter())
+                .zip(row.iter())
+            {
+                *sum_slot += v;
+                let av = v.abs();
+                if av > *max_slot {
+                    *max_slot = av;
+                }
+                if v != first {
+                    *const_slot = false;
+                }
+            }
+        }
+        for ((slot, &c), &first) in means.iter_mut().zip(is_const.iter()).zip(first_row.iter()) {
+            *slot = if c { first } else { *slot / nf };
+        }
+        for i in 0..n {
+            let row = &src[i * rs..i * rs + p];
+            for (((tss_slot, &m), &c), &v) in tss
+                .iter_mut()
+                .zip(means.iter())
+                .zip(is_const.iter())
+                .zip(row.iter())
+            {
+                if !c {
+                    let d = v - m;
+                    *tss_slot += d * d;
+                }
+            }
+        }
+    } else {
+        for (j, (((mean_slot, tss_slot), const_slot), max_slot)) in means
+            .iter_mut()
+            .zip(tss.iter_mut())
+            .zip(is_const.iter_mut())
+            .zip(col_max.iter_mut())
+            .enumerate()
+        {
+            let first = x[(0, j)];
+            let mut all_eq = true;
+            let mut s = 0.0_f64;
+            let mut cmax = 0.0_f64;
+            for i in 0..n {
+                let v = x[(i, j)];
+                if v != first {
+                    all_eq = false;
+                }
+                s += v;
+                let av = v.abs();
+                if av > cmax {
+                    cmax = av;
+                }
+            }
+            *const_slot = all_eq;
+            *max_slot = cmax;
+            if all_eq {
+                *mean_slot = first;
+                *tss_slot = 0.0;
+                continue;
+            }
+            let m = s / nf;
+            *mean_slot = m;
+            let mut ss = 0.0_f64;
+            for i in 0..n {
+                let d = x[(i, j)] - m;
+                ss += d * d;
+            }
+            *tss_slot = ss;
+        }
+    }
+    (
+        means,
+        PrecomputedColVifStats {
+            tss,
+            is_const,
+            col_max,
+        },
+    )
+}
+
 /// Compute Variance Inflation Factors (VIF) for every column of `x`.
 ///
-/// - **Fast $O(n p)$ path (full-rank OLS):** When `xtx_inv_full_rank` is supplied
-///   ($(X^\top X)^{-1}$ already obtained from $R^{-1} R^{-\top}$), the exact
-///   Schur-complement identity gives $\operatorname{RSS}(x_j \sim X_{-j}) = 1 / (X^\top X)^{-1}_{jj}$,
+/// - **Fast $O(p)$ / $O(n p)$ path (full-rank OLS):** When `xtx_inv_full_rank` is supplied
+///   ($(X^\top X)^{-1}$ already obtained from $R^{-1} R^{-\top}$ or equilibrated Cholesky),
+///   the exact Schur-complement identity gives
+///   $\operatorname{RSS}(x_j \sim X_{-j}) = 1 / (X^\top X)^{-1}_{jj}$,
 ///   so $\operatorname{VIF}_j = S_{jj} \cdot (X^\top X)^{-1}_{jj}$ for every non-constant column
-///   with zero extra matrix factorizations.
+///   with zero extra matrix factorizations (and $O(p)$ time when `precomputed_stats` is supplied).
 /// - **Fast $O(n p^2 + p^3)$ Gram/Correlation path (WLS/GLS/GLSAR):** Computes a single
 ///   scale-invariant Gram matrix (`gram_xtx`) plus one $p \times p$ Cholesky inverse.
-/// - **Collinear fallback:** Falls back to exact per-column `ColPivQrSolver` when the
+/// - **Collinear fallback:** Falls back to exact per-column equilibrated QR when the
 ///   predictor matrix is rank-deficient.
 fn compute_vif(
     x: MatRef<'_, f64>,
     xtx_inv_full_rank: Option<MatRef<'_, f64>>,
     has_intercept: bool,
+    precomputed_stats: Option<&PrecomputedColVifStats>,
 ) -> SoResult<Vec<f64>> {
     let n = x.nrows();
     let p = x.ncols();
@@ -530,30 +751,44 @@ fn compute_vif(
         return Ok(vec![1.0; p]);
     }
 
-    // Single cache-friendly column-major pass for column means and centered sum-of-squares S_jj.
-    let nf = n as f64;
-    let mut means = vec![0.0_f64; p];
-    let mut tss = vec![0.0_f64; p];
-    for (j, (mean_slot, tss_slot)) in means.iter_mut().zip(tss.iter_mut()).enumerate() {
-        let mut s = 0.0_f64;
-        for i in 0..n {
-            s += x[(i, j)];
+    // Path 0: O(p) reuse of precomputed centered column sums-of-squares + (X^T X)^{-1}.
+    if let (Some(xtx_inv), Some(stats)) = (xtx_inv_full_rank, precomputed_stats)
+        && stats.tss.len() == p
+        && stats.is_const.len() == p
+        && stats.col_max.len() == p
+    {
+        let mut vifs = Vec::with_capacity(p);
+        for (j, ((&tss_j, &const_j), &max_j)) in stats
+            .tss
+            .iter()
+            .zip(stats.is_const.iter())
+            .zip(stats.col_max.iter())
+            .enumerate()
+        {
+            if is_effectively_constant_col(n, tss_j, const_j, max_j) {
+                vifs.push(1.0);
+            } else {
+                vifs.push(finalize_vif_ratio(tss_j * xtx_inv[(j, j)]));
+            }
         }
-        let m = s / nf;
-        *mean_slot = m;
-        let mut ss = 0.0_f64;
-        for i in 0..n {
-            let d = x[(i, j)] - m;
-            ss += d * d;
-        }
-        *tss_slot = ss;
+        return Ok(vifs);
     }
+
+    let (means, stats) = compute_col_means_and_tss(x);
+    let tss = &stats.tss;
+    let is_const = &stats.is_const;
+    let col_max = &stats.col_max;
 
     // Path 1: O(n p) exact Schur-complement reuse of QR-derived (X^T X)^{-1}.
     if let Some(xtx_inv) = xtx_inv_full_rank {
         let mut vifs = Vec::with_capacity(p);
-        for (j, &tss_j) in tss.iter().enumerate() {
-            if tss_j <= 1e-24 {
+        for (j, ((&tss_j, &const_j), &max_j)) in tss
+            .iter()
+            .zip(is_const.iter())
+            .zip(col_max.iter())
+            .enumerate()
+        {
+            if is_effectively_constant_col(n, tss_j, const_j, max_j) {
                 vifs.push(1.0);
             } else {
                 vifs.push(finalize_vif_ratio(tss_j * xtx_inv[(j, j)]));
@@ -564,7 +799,9 @@ fn compute_vif(
 
     // Path 2: O(n p^2 + p^3) single scale-invariant Gram matrix + Cholesky inverse.
     if has_intercept {
-        let nonconst: Vec<usize> = (0..p).filter(|&j| tss[j] > 1e-24).collect();
+        let nonconst: Vec<usize> = (0..p)
+            .filter(|&j| !is_effectively_constant_col(n, tss[j], is_const[j], col_max[j]))
+            .collect();
         let q = nonconst.len();
         if q <= 1 {
             return Ok(vec![1.0; p]);
@@ -588,7 +825,7 @@ fn compute_vif(
         let mut all_nonzero = true;
         for (j, slot) in col_norms.iter_mut().enumerate() {
             let norm = frobenius_norm(x.col(j).map_err(so_linalg::map_error)?)?;
-            if norm <= 1e-24 {
+            if norm == 0.0 {
                 all_nonzero = false;
                 break;
             }
@@ -600,11 +837,18 @@ fn compute_vif(
             if let Ok(chol) = CholeskySolver::factor(g_norm.as_ref()) {
                 let g_inv = chol.inverse()?;
                 let mut vifs = Vec::with_capacity(p);
-                for (j, (&tss_j, &norm_j)) in tss.iter().zip(col_norms.iter()).enumerate() {
-                    if tss_j <= 1e-24 {
+                for (j, (((&tss_j, &const_j), &max_j), &norm_j)) in tss
+                    .iter()
+                    .zip(is_const.iter())
+                    .zip(col_max.iter())
+                    .zip(col_norms.iter())
+                    .enumerate()
+                {
+                    if is_effectively_constant_col(n, tss_j, const_j, max_j) {
                         vifs.push(1.0);
                     } else {
-                        let ratio = tss_j * g_inv[(j, j)] / (norm_j * norm_j);
+                        let s_over_norm = tss_j.sqrt() / norm_j;
+                        let ratio = (s_over_norm * s_over_norm) * g_inv[(j, j)];
                         vifs.push(finalize_vif_ratio(ratio));
                     }
                 }
@@ -614,7 +858,472 @@ fn compute_vif(
     }
 
     // Path 3: Rank-deficient / collinear fallback.
-    compute_vif_collinear_qr(x, &tss)
+    compute_vif_collinear_qr(x, tss, is_const, col_max)
+}
+
+/// Cache-friendly tile height for tiled leverage `Z = X * M` GEMM (`256 x p` stays L2-resident
+/// and aligns cleanly with LinearSpan's micro-kernels).
+const OLS_DIAG_TILE_ROWS: usize = 256;
+
+/// Minimum `n * p * p` work volume to dispatch Rayon row-chunk parallelism across chunks.
+const OLS_PAR_MIN_WORK: usize = 2_000_000;
+
+/// Minimum row count to enable Rayon row-chunk parallelism.
+const OLS_PAR_MIN_ROWS: usize = 2_048;
+
+/// Minimum row count to parallelize $O(n)$ influence diagnostics.
+const OLS_INFLUENCE_PAR_MIN_ROWS: usize = 16_384;
+
+#[inline]
+fn ols_chunk_rows(n: usize, p: usize) -> usize {
+    // Keep each chunk's x_chunk <= ~256 KiB (L2-resident) and <= 1024 rows so LinearSpan's
+    // single-pass checked GEMV fast path stays active, aligned to 64 rows for tile cleanliness.
+    let target_bytes = 262_144_usize;
+    let row_bytes = p.saturating_mul(8).max(8);
+    let raw = (target_bytes / row_bytes).clamp(256, 1024);
+    let aligned = (raw / 64) * 64;
+    let floor = aligned.max(256);
+    floor.min(n.max(1))
+}
+
+#[inline]
+fn ols_use_par(n: usize, p: usize, chunk_rows: usize) -> bool {
+    n >= OLS_PAR_MIN_ROWS
+        && n > chunk_rows
+        && n.saturating_mul(p).saturating_mul(p) >= OLS_PAR_MIN_WORK
+        && get_global_parallelism() != Par::Seq
+        && rayon::current_num_threads() > 1
+}
+
+#[inline]
+fn trsm_panel_rows(p: usize, max_rows: usize) -> usize {
+    let base = if (8..=128).contains(&p) { 256 } else { 64 };
+    base.min(max_rows.max(1))
+}
+
+/// 4-way unrolled sum of squares without `f64::mul_add` so portable builds auto-vectorize cleanly.
+#[inline]
+fn sum_sq_slice(xs: &[f64]) -> f64 {
+    let (chunks, rem) = xs.as_chunks::<4>();
+    let mut s0 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    let mut s3 = 0.0_f64;
+    for ch in chunks {
+        s0 += ch[0] * ch[0];
+        s1 += ch[1] * ch[1];
+        s2 += ch[2] * ch[2];
+        s3 += ch[3] * ch[3];
+    }
+    let mut tail = 0.0_f64;
+    for &v in rem {
+        tail += v * v;
+    }
+    ((s0 + s1) + (s2 + s3)) + tail
+}
+
+/// Accumulate `acc[i] += col[i] * col[i]` in 4-way unrolled unit-stride chunks without `f64::mul_add`.
+#[inline]
+fn add_col_sq(acc: &mut [f64], col: &[f64]) {
+    let (aq, arem) = acc.as_chunks_mut::<4>();
+    let (cq, crem) = col.as_chunks::<4>();
+    for (a, c) in aq.iter_mut().zip(cq.iter()) {
+        a[0] += c[0] * c[0];
+        a[1] += c[1] * c[1];
+        a[2] += c[2] * c[2];
+        a[3] += c[3] * c[3];
+    }
+    for (a, &c) in arem.iter_mut().zip(crem.iter()) {
+        *a += c * c;
+    }
+}
+
+/// Pre-packed lower-triangular leverage factor $M^\top = \tilde{L}^{-1} S$ (or its upper-triangular
+/// transpose $M = S \tilde{L}^{-\top}$) for zero-copy BLAS-3 tiled leverage evaluation
+/// $h_i = \|M^\top x_i\|_2^2$ on well-conditioned designs ($\kappa_2(\tilde{L}) \le 10$).
+///
+/// Exploits triangular sparsity via two-band splitting for $p \ge 48$ ($\frac{3}{4} N p^2$ FMAs)
+/// and preserves native layout access for both C-order (row-major) and F-order (column-major) inputs.
+enum OlsLeverageFactor {
+    RowMajorSingle {
+        m_pad: Mat<f64>,
+    },
+    RowMajorTwoBand {
+        p_mid: usize,
+        m_top: Mat<f64>,
+        m_bot: Mat<f64>,
+    },
+    ColMajorSingle {
+        m_upper: Mat<f64>,
+    },
+    ColMajorTwoBand {
+        p_mid: usize,
+        m_left: Mat<f64>,
+        m_right: Mat<f64>,
+    },
+}
+
+impl OlsLeverageFactor {
+    fn from_lower_m_t(m_t: MatRef<'_, f64>, use_row_major_kernel: bool) -> Self {
+        let p = m_t.nrows();
+        if use_row_major_kernel {
+            if p >= 48 {
+                let p_mid = ((p / 2) / 8) * 8;
+                let bot_active = p - p_mid;
+                let p_bot_pad = bot_active.div_ceil(8) * 8;
+                let mut m_top = Mat::<f64>::zeros(p_mid, p_mid);
+                for k in 0..p_mid {
+                    for i in k..p_mid {
+                        m_top[(i, k)] = m_t[(i, k)];
+                    }
+                }
+                let mut m_bot = Mat::<f64>::zeros(p_bot_pad, p);
+                for i in p_mid..p {
+                    for k in 0..=i {
+                        m_bot[(i - p_mid, k)] = m_t[(i, k)];
+                    }
+                }
+                Self::RowMajorTwoBand {
+                    p_mid,
+                    m_top,
+                    m_bot,
+                }
+            } else {
+                let p_pad = p.div_ceil(8) * 8;
+                let mut m_pad = Mat::<f64>::zeros(p_pad, p);
+                for k in 0..p {
+                    for i in k..p {
+                        m_pad[(i, k)] = m_t[(i, k)];
+                    }
+                }
+                Self::RowMajorSingle { m_pad }
+            }
+        } else if p >= 48 {
+            let p_mid = ((p / 2) / 6) * 6;
+            let right_cols = p - p_mid;
+            let mut m_left = Mat::<f64>::zeros(p_mid, p_mid);
+            for j in 0..p_mid {
+                for k in 0..=j {
+                    m_left[(k, j)] = m_t[(j, k)];
+                }
+            }
+            let mut m_right = Mat::<f64>::zeros(p, right_cols);
+            for j in p_mid..p {
+                for k in 0..=j {
+                    m_right[(k, j - p_mid)] = m_t[(j, k)];
+                }
+            }
+            Self::ColMajorTwoBand {
+                p_mid,
+                m_left,
+                m_right,
+            }
+        } else {
+            let mut m_upper = Mat::<f64>::zeros(p, p);
+            for j in 0..p {
+                for k in 0..=j {
+                    m_upper[(k, j)] = m_t[(j, k)];
+                }
+            }
+            Self::ColMajorSingle { m_upper }
+        }
+    }
+}
+
+struct OlsLeverageScratch {
+    prod_ws: ProductWorkspace,
+    z_a: Mat<f64>,
+    z_b: Mat<f64>,
+}
+
+impl OlsLeverageScratch {
+    fn new(factor: &OlsLeverageFactor, tile_rows: usize) -> Self {
+        match factor {
+            OlsLeverageFactor::RowMajorSingle { m_pad } => Self {
+                prod_ws: ProductWorkspace::default(),
+                z_a: Mat::<f64>::zeros(m_pad.nrows(), tile_rows),
+                z_b: Mat::<f64>::zeros(0, 0),
+            },
+            OlsLeverageFactor::RowMajorTwoBand { m_top, m_bot, .. } => Self {
+                prod_ws: ProductWorkspace::default(),
+                z_a: Mat::<f64>::zeros(m_top.nrows(), tile_rows),
+                z_b: Mat::<f64>::zeros(m_bot.nrows(), tile_rows),
+            },
+            OlsLeverageFactor::ColMajorSingle { m_upper } => Self {
+                prod_ws: ProductWorkspace::default(),
+                z_a: Mat::<f64>::zeros(tile_rows, m_upper.ncols()),
+                z_b: Mat::<f64>::zeros(0, 0),
+            },
+            OlsLeverageFactor::ColMajorTwoBand { p_mid, m_right, .. } => Self {
+                prod_ws: ProductWorkspace::default(),
+                z_a: Mat::<f64>::zeros(tile_rows, (*p_mid).max(m_right.ncols())),
+                z_b: Mat::<f64>::zeros(0, 0),
+            },
+        }
+    }
+}
+
+fn eval_leverage_tile(
+    factor: &OlsLeverageFactor,
+    a_tile: MatRef<'_, f64>,
+    hat_tile: &mut [f64],
+    scratch: &mut OlsLeverageScratch,
+) -> bool {
+    let kb = a_tile.nrows();
+    if kb == 0 {
+        return true;
+    }
+    match factor {
+        OlsLeverageFactor::RowMajorSingle { m_pad } => {
+            let at_tile = a_tile.transpose();
+            let Ok(z_mut) = scratch.z_a.as_mut().subcols_mut(0, kb) else {
+                return false;
+            };
+            if scratch
+                .prod_ws
+                .mul_into(0.0, z_mut, 1.0, m_pad.as_ref(), at_tile)
+                .is_err()
+            {
+                return false;
+            }
+            let Ok(z_ref) = scratch.z_a.as_ref().subcols(0, kb) else {
+                return false;
+            };
+            let Some((z_data, z_ld)) = z_ref.try_strided_col_major() else {
+                return false;
+            };
+            let m_rows = m_pad.nrows();
+            for (r, slot) in hat_tile.iter_mut().enumerate() {
+                let h = sum_sq_slice(&z_data[r * z_ld..r * z_ld + m_rows]);
+                if !h.is_finite() {
+                    return false;
+                }
+                *slot = h;
+            }
+        }
+        OlsLeverageFactor::RowMajorTwoBand {
+            p_mid,
+            m_top,
+            m_bot,
+        } => {
+            let at_tile = a_tile.transpose();
+            let Ok(at_top) = at_tile.subrows(0, *p_mid) else {
+                return false;
+            };
+            let Ok(z_top_mut) = scratch.z_a.as_mut().subcols_mut(0, kb) else {
+                return false;
+            };
+            if scratch
+                .prod_ws
+                .mul_into(0.0, z_top_mut, 1.0, m_top.as_ref(), at_top)
+                .is_err()
+            {
+                return false;
+            }
+            let Ok(z_bot_mut) = scratch.z_b.as_mut().subcols_mut(0, kb) else {
+                return false;
+            };
+            if scratch
+                .prod_ws
+                .mul_into(0.0, z_bot_mut, 1.0, m_bot.as_ref(), at_tile)
+                .is_err()
+            {
+                return false;
+            }
+            let Ok(z_top_ref) = scratch.z_a.as_ref().subcols(0, kb) else {
+                return false;
+            };
+            let Ok(z_bot_ref) = scratch.z_b.as_ref().subcols(0, kb) else {
+                return false;
+            };
+            let (Some((zt_data, zt_ld)), Some((zb_data, zb_ld))) = (
+                z_top_ref.try_strided_col_major(),
+                z_bot_ref.try_strided_col_major(),
+            ) else {
+                return false;
+            };
+            let top_rows = m_top.nrows();
+            let bot_rows = m_bot.nrows();
+            for (r, slot) in hat_tile.iter_mut().enumerate() {
+                let h = sum_sq_slice(&zt_data[r * zt_ld..r * zt_ld + top_rows])
+                    + sum_sq_slice(&zb_data[r * zb_ld..r * zb_ld + bot_rows]);
+                if !h.is_finite() {
+                    return false;
+                }
+                *slot = h;
+            }
+        }
+        OlsLeverageFactor::ColMajorSingle { m_upper } => {
+            let p = m_upper.ncols();
+            let Ok(z_mut) = scratch.z_a.as_mut().submatrix_mut(0, 0, kb, p) else {
+                return false;
+            };
+            if scratch
+                .prod_ws
+                .mul_into(0.0, z_mut, 1.0, a_tile, m_upper.as_ref())
+                .is_err()
+            {
+                return false;
+            }
+            let Ok(z_ref) = scratch.z_a.as_ref().submatrix(0, 0, kb, p) else {
+                return false;
+            };
+            let Some((z_data, z_ld)) = z_ref.try_strided_col_major() else {
+                return false;
+            };
+            hat_tile.fill(0.0);
+            for j in 0..p {
+                add_col_sq(hat_tile, &z_data[j * z_ld..j * z_ld + kb]);
+            }
+            if !hat_tile.iter().all(|v| v.is_finite()) {
+                return false;
+            }
+        }
+        OlsLeverageFactor::ColMajorTwoBand {
+            p_mid,
+            m_left,
+            m_right,
+        } => {
+            let right_cols = m_right.ncols();
+            hat_tile.fill(0.0);
+
+            let Ok(a_left) = a_tile.subcols(0, *p_mid) else {
+                return false;
+            };
+            let Ok(z_left_mut) = scratch.z_a.as_mut().submatrix_mut(0, 0, kb, *p_mid) else {
+                return false;
+            };
+            if scratch
+                .prod_ws
+                .mul_into(0.0, z_left_mut, 1.0, a_left, m_left.as_ref())
+                .is_err()
+            {
+                return false;
+            }
+            let Ok(z_left_ref) = scratch.z_a.as_ref().submatrix(0, 0, kb, *p_mid) else {
+                return false;
+            };
+            let Some((zl_data, zl_ld)) = z_left_ref.try_strided_col_major() else {
+                return false;
+            };
+            for j in 0..*p_mid {
+                add_col_sq(hat_tile, &zl_data[j * zl_ld..j * zl_ld + kb]);
+            }
+
+            let Ok(z_right_mut) = scratch.z_a.as_mut().submatrix_mut(0, 0, kb, right_cols) else {
+                return false;
+            };
+            if scratch
+                .prod_ws
+                .mul_into(0.0, z_right_mut, 1.0, a_tile, m_right.as_ref())
+                .is_err()
+            {
+                return false;
+            }
+            let Ok(z_right_ref) = scratch.z_a.as_ref().submatrix(0, 0, kb, right_cols) else {
+                return false;
+            };
+            let Some((zr_data, zr_ld)) = z_right_ref.try_strided_col_major() else {
+                return false;
+            };
+            for j in 0..right_cols {
+                add_col_sq(hat_tile, &zr_data[j * zr_ld..j * zr_ld + kb]);
+            }
+            if !hat_tile.iter().all(|v| v.is_finite()) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+struct TrsmHatScratch {
+    panel_buf: Vec<f64>,
+    ws: Workspace,
+}
+
+impl TrsmHatScratch {
+    fn new(panel_rows: usize, p: usize) -> Self {
+        Self {
+            panel_buf: vec![0.0_f64; panel_rows * p],
+            ws: Workspace::new(),
+        }
+    }
+}
+
+struct FusedOlsPass2 {
+    hat_diag: Vec<f64>,
+    fitted: Vec<f64>,
+    residuals: Vec<f64>,
+    rss: f64,
+}
+
+/// Finalize `residuals = y_solve - fitted_shifted`, restore `fitted += shift`, and accumulate
+/// chunk RSS in 4-way unrolled scalar/vector arithmetic without `f64::mul_add`.
+fn finalize_chunk_residuals(
+    fit_chunk: &mut [f64],
+    res_chunk: &mut [f64],
+    y_chunk: &[f64],
+    shift: f64,
+) -> Option<f64> {
+    let mut rss0 = 0.0_f64;
+    let mut rss1 = 0.0_f64;
+    let mut rss2 = 0.0_f64;
+    let mut rss3 = 0.0_f64;
+    let (fq, frem) = fit_chunk.as_chunks_mut::<4>();
+    let (rq, rrem) = res_chunk.as_chunks_mut::<4>();
+    let (yq, yrem) = y_chunk.as_chunks::<4>();
+    if shift == 0.0 {
+        for ((f, r), y) in fq.iter_mut().zip(rq.iter_mut()).zip(yq.iter()) {
+            let e0 = y[0] - f[0];
+            let e1 = y[1] - f[1];
+            let e2 = y[2] - f[2];
+            let e3 = y[3] - f[3];
+            r[0] = e0;
+            r[1] = e1;
+            r[2] = e2;
+            r[3] = e3;
+            rss0 += e0 * e0;
+            rss1 += e1 * e1;
+            rss2 += e2 * e2;
+            rss3 += e3 * e3;
+        }
+        for ((f, r), &y) in frem.iter_mut().zip(rrem.iter_mut()).zip(yrem.iter()) {
+            let e = y - *f;
+            *r = e;
+            rss0 += e * e;
+        }
+    } else {
+        for ((f, r), y) in fq.iter_mut().zip(rq.iter_mut()).zip(yq.iter()) {
+            let e0 = y[0] - f[0];
+            let e1 = y[1] - f[1];
+            let e2 = y[2] - f[2];
+            let e3 = y[3] - f[3];
+            f[0] += shift;
+            f[1] += shift;
+            f[2] += shift;
+            f[3] += shift;
+            r[0] = e0;
+            r[1] = e1;
+            r[2] = e2;
+            r[3] = e3;
+            rss0 += e0 * e0;
+            rss1 += e1 * e1;
+            rss2 += e2 * e2;
+            rss3 += e3 * e3;
+        }
+        for ((f, r), &y) in frem.iter_mut().zip(rrem.iter_mut()).zip(yrem.iter()) {
+            let e = y - *f;
+            *f += shift;
+            *r = e;
+            rss0 += e * e;
+        }
+        if !fit_chunk.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+    }
+    let rss_chunk = (rss0 + rss1) + (rss2 + rss3);
+    rss_chunk.is_finite().then_some(rss_chunk)
 }
 
 /// Condition-guarded, diagonally equilibrated Cholesky factor of a symmetric positive
@@ -628,6 +1337,8 @@ pub(crate) struct EquilibratedChol {
     chol: CholeskySolver,
     inv_scale: Vec<f64>,
     g_eq_inv: Mat<f64>,
+    g_eq_inv_inf_norm: f64,
+    cond_sq_bound: f64,
 }
 
 impl EquilibratedChol {
@@ -719,6 +1430,8 @@ impl EquilibratedChol {
             chol,
             inv_scale,
             g_eq_inv,
+            g_eq_inv_inf_norm,
+            cond_sq_bound,
         })
     }
 
@@ -772,11 +1485,220 @@ impl EquilibratedChol {
         Some(inv)
     }
 
+    /// Build a zero-copy BLAS-3 leverage factor $M^\top = \tilde{L}^{-1} S$ when $\kappa_2(\tilde{L}) \le 10$
+    /// and all scaling and factor entries lie safely inside LinearSpan's ordinary fast range.
+    fn try_leverage_factor(&self, use_row_major_kernel: bool) -> Option<OlsLeverageFactor> {
+        const GEMM_COND_SQ_MAX: f64 = 100.0;
+        const ORDINARY_MIN: f64 = 1e-40;
+        const ORDINARY_MAX: f64 = 1e40;
+        const FACTOR_MIN: f64 = 1e-60;
+        const FACTOR_MAX: f64 = 1e60;
+
+        if self.cond_sq_bound > GEMM_COND_SQ_MAX {
+            return None;
+        }
+        if self
+            .inv_scale
+            .iter()
+            .any(|&s| !s.is_finite() || s < ORDINARY_MIN || s > ORDINARY_MAX)
+        {
+            return None;
+        }
+        let p = self.inv_scale.len();
+        let mut s_diag = Mat::<f64>::zeros(p, p);
+        for (j, &sj) in self.inv_scale.iter().enumerate() {
+            s_diag[(j, j)] = sj;
+        }
+        let m_t = self.chol.solve_lower_mat(s_diag.as_ref()).ok()?;
+        for i in 0..p {
+            for k in 0..=i {
+                let v = m_t[(i, k)];
+                if !v.is_finite() {
+                    return None;
+                }
+                let av = v.abs();
+                if av > FACTOR_MAX || (av > 0.0 && av < FACTOR_MIN) {
+                    return None;
+                }
+            }
+        }
+        Some(OlsLeverageFactor::from_lower_m_t(
+            m_t.as_ref(),
+            use_row_major_kernel,
+        ))
+    }
+
+    /// Direct equilibrated triangular solve for $h_i = \|\tilde{L}^{-1}(S a_i)\|_2^2$ on a single
+    /// row chunk using native-layout tile loading (zero column-stride cache misses on C-order).
+    fn eval_hat_diag_trsm_chunk(
+        &self,
+        a_chunk: MatRef<'_, f64>,
+        hat_chunk: &mut [f64],
+        scratch: &mut TrsmHatScratch,
+    ) -> bool {
+        let len = a_chunk.nrows();
+        let p = self.inv_scale.len();
+        if len == 0 {
+            return true;
+        }
+        if (8..=128).contains(&p) {
+            const TRSM_PANEL_ROWS: usize = 256;
+            let l = self.chol.lower_factor();
+            let rm = a_chunk.try_strided_row_major();
+            let cm = a_chunk.try_strided_col_major();
+            let mut r0 = 0usize;
+            while r0 < len {
+                let kb = (len - r0).min(TRSM_PANEL_ROWS);
+                let panel = &mut scratch.panel_buf[..kb * p];
+                if let Some((src, rs)) = rm {
+                    for r in 0..kb {
+                        let src_row = &src[(r0 + r) * rs..(r0 + r) * rs + p];
+                        let dst_col = &mut panel[r * p..(r + 1) * p];
+                        for ((dst, &av), &sj) in dst_col
+                            .iter_mut()
+                            .zip(src_row.iter())
+                            .zip(self.inv_scale.iter())
+                        {
+                            *dst = av * sj;
+                        }
+                    }
+                } else if let Some((src, cs)) = cm {
+                    let mut j = 0usize;
+                    while j + 4 <= p {
+                        let s0 = self.inv_scale[j];
+                        let s1 = self.inv_scale[j + 1];
+                        let s2 = self.inv_scale[j + 2];
+                        let s3 = self.inv_scale[j + 3];
+                        let c0 = &src[j * cs + r0..j * cs + r0 + kb];
+                        let c1 = &src[(j + 1) * cs + r0..(j + 1) * cs + r0 + kb];
+                        let c2 = &src[(j + 2) * cs + r0..(j + 2) * cs + r0 + kb];
+                        let c3 = &src[(j + 3) * cs + r0..(j + 3) * cs + r0 + kb];
+                        for r in 0..kb {
+                            let base = r * p + j;
+                            panel[base] = c0[r] * s0;
+                            panel[base + 1] = c1[r] * s1;
+                            panel[base + 2] = c2[r] * s2;
+                            panel[base + 3] = c3[r] * s3;
+                        }
+                        j += 4;
+                    }
+                    while j < p {
+                        let sj = self.inv_scale[j];
+                        let cj = &src[j * cs + r0..j * cs + r0 + kb];
+                        for r in 0..kb {
+                            panel[r * p + j] = cj[r] * sj;
+                        }
+                        j += 1;
+                    }
+                } else {
+                    for r in 0..kb {
+                        let dst_col = &mut panel[r * p..(r + 1) * p];
+                        for (j, (dst, &sj)) in
+                            dst_col.iter_mut().zip(self.inv_scale.iter()).enumerate()
+                        {
+                            *dst = a_chunk[(r0 + r, j)] * sj;
+                        }
+                    }
+                }
+                if !panel.iter().all(|v| v.is_finite()) {
+                    return false;
+                }
+                if kb == 1 {
+                    if solve_lower_in_place(l, panel).is_err() {
+                        return false;
+                    }
+                    let h = sum_sq_slice(panel);
+                    if !h.is_finite() {
+                        return false;
+                    }
+                    hat_chunk[r0] = h;
+                } else {
+                    let Ok(panel_ref) = mat_ref_col_major(panel, p, kb) else {
+                        return false;
+                    };
+                    let Ok(solved) = solve_lower_tri_mat(l, panel_ref) else {
+                        return false;
+                    };
+                    let Some((z_data, z_ld)) = solved.as_ref().try_strided_col_major() else {
+                        return false;
+                    };
+                    for (r, slot) in hat_chunk[r0..r0 + kb].iter_mut().enumerate() {
+                        let h = sum_sq_slice(&z_data[r * z_ld..r * z_ld + p]);
+                        if !h.is_finite() {
+                            return false;
+                        }
+                        *slot = h;
+                    }
+                }
+                r0 += kb;
+            }
+            return true;
+        }
+
+        const QUAD_PANEL_ROWS: usize = 64;
+        let rm = a_chunk.try_strided_row_major();
+        let cm = a_chunk.try_strided_col_major();
+        let mut r0 = 0usize;
+        while r0 < len {
+            let kb = (len - r0).min(QUAD_PANEL_ROWS);
+            let panel = &mut scratch.panel_buf[..kb * p];
+            let panel_view = if let Some((src, rs)) = rm {
+                for r in 0..kb {
+                    let src_row = &src[(r0 + r) * rs..(r0 + r) * rs + p];
+                    let dst_row = &mut panel[r * p..(r + 1) * p];
+                    for ((dst, &av), &sj) in dst_row
+                        .iter_mut()
+                        .zip(src_row.iter())
+                        .zip(self.inv_scale.iter())
+                    {
+                        *dst = av * sj;
+                    }
+                }
+                let Ok(v) = mat_ref_row_major(panel, kb, p) else {
+                    return false;
+                };
+                v
+            } else if let Some((src, cs)) = cm {
+                for (j, &sj) in self.inv_scale.iter().enumerate() {
+                    let src_col = &src[j * cs + r0..j * cs + r0 + kb];
+                    let dst_col = &mut panel[j * kb..(j + 1) * kb];
+                    for (dst, &av) in dst_col.iter_mut().zip(src_col.iter()) {
+                        *dst = av * sj;
+                    }
+                }
+                let Ok(v) = mat_ref_col_major(panel, kb, p) else {
+                    return false;
+                };
+                v
+            } else {
+                for r in 0..kb {
+                    let dst_row = &mut panel[r * p..(r + 1) * p];
+                    for (j, (dst, &sj)) in dst_row.iter_mut().zip(self.inv_scale.iter()).enumerate()
+                    {
+                        *dst = a_chunk[(r0 + r, j)] * sj;
+                    }
+                }
+                let Ok(v) = mat_ref_row_major(panel, kb, p) else {
+                    return false;
+                };
+                v
+            };
+            if self
+                .chol
+                .row_quad_form_inv_into(panel_view, &mut hat_chunk[r0..r0 + kb], &mut scratch.ws)
+                .is_err()
+            {
+                return false;
+            }
+            r0 += kb;
+        }
+        true
+    }
+
     /// Compute the leverage diagonal $h_i = a_i^\top G^{-1} a_i = \|\tilde{L}^{-1}(S a_i)\|_2^2$
-    /// in 64-row cache-blocked panels via [`CholeskySolver::row_quad_form_inv_into`], returning
-    /// `None` if scaling or triangular solves fail so callers seamlessly fall back to QR.
+    /// in deterministic layout-aware row chunks (parallelized with Rayon on large designs),
+    /// returning `None` if scaling or triangular solves fail so callers fall back to QR.
     pub(crate) fn hat_diag(&self, a: MatRef<'_, f64>) -> Option<Vec<f64>> {
-        const PANEL_ROWS: usize = 64;
         let n = a.nrows();
         let p = self.inv_scale.len();
         if a.ncols() != p {
@@ -786,31 +1708,1148 @@ impl EquilibratedChol {
         if n == 0 || p == 0 {
             return Some(hat_diag);
         }
-        let mut panel = Mat::<f64>::zeros(PANEL_ROWS.min(n), p);
-        let mut ws = Workspace::new();
-        let mut r0 = 0usize;
-        while r0 < n {
-            let kb = (n - r0).min(PANEL_ROWS);
-            for (j, &sj) in self.inv_scale.iter().enumerate() {
-                for r in 0..kb {
-                    let v = a[(r0 + r, j)] * sj;
-                    if !v.is_finite() {
-                        return None;
+
+        let chunk_rows = ols_chunk_rows(n, p);
+        let use_par = ols_use_par(n, p, chunk_rows);
+        let use_row_major_kernel = a.is_row_major() && !a.is_col_major();
+
+        if let Some(factor) = self.try_leverage_factor(use_row_major_kernel) {
+            let tile_rows = OLS_DIAG_TILE_ROWS.min(chunk_rows);
+            let eval_chunk = |c_idx: usize,
+                              hat_chunk: &mut [f64],
+                              scratch: &mut OlsLeverageScratch|
+             -> bool {
+                let start = c_idx * chunk_rows;
+                let len = hat_chunk.len();
+                let Ok(a_chunk) = a.subrows(start, len) else {
+                    return false;
+                };
+                let mut t0 = 0usize;
+                while t0 < len {
+                    let kb = (len - t0).min(tile_rows);
+                    let Ok(a_tile) = a_chunk.subrows(t0, kb) else {
+                        return false;
+                    };
+                    if !eval_leverage_tile(&factor, a_tile, &mut hat_chunk[t0..t0 + kb], scratch) {
+                        return false;
                     }
-                    panel[(r, j)] = v;
+                    t0 += kb;
+                }
+                true
+            };
+
+            let ok = if use_par {
+                hat_diag
+                    .par_chunks_mut(chunk_rows)
+                    .enumerate()
+                    .map_init(
+                        || OlsLeverageScratch::new(&factor, tile_rows),
+                        |scratch, (c_idx, hat_chunk)| eval_chunk(c_idx, hat_chunk, scratch),
+                    )
+                    .reduce(|| true, |lhs, rhs| lhs && rhs)
+            } else {
+                let mut scratch = OlsLeverageScratch::new(&factor, tile_rows);
+                let mut all_ok = true;
+                for (c_idx, hat_chunk) in hat_diag.chunks_mut(chunk_rows).enumerate() {
+                    if !eval_chunk(c_idx, hat_chunk, &mut scratch) {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                all_ok
+            };
+            return ok.then_some(hat_diag);
+        }
+
+        let panel_rows = trsm_panel_rows(p, chunk_rows);
+        let ok = if use_par {
+            hat_diag
+                .par_chunks_mut(chunk_rows)
+                .enumerate()
+                .map_init(
+                    || TrsmHatScratch::new(panel_rows, p),
+                    |scratch, (c_idx, hat_chunk)| {
+                        let start = c_idx * chunk_rows;
+                        let Ok(a_chunk) = a.subrows(start, hat_chunk.len()) else {
+                            return false;
+                        };
+                        self.eval_hat_diag_trsm_chunk(a_chunk, hat_chunk, scratch)
+                    },
+                )
+                .reduce(|| true, |lhs, rhs| lhs && rhs)
+        } else {
+            let mut scratch = TrsmHatScratch::new(panel_rows, p);
+            let mut all_ok = true;
+            for (c_idx, hat_chunk) in hat_diag.chunks_mut(chunk_rows).enumerate() {
+                let start = c_idx * chunk_rows;
+                let Ok(a_chunk) = a.subrows(start, hat_chunk.len()) else {
+                    all_ok = false;
+                    break;
+                };
+                if !self.eval_hat_diag_trsm_chunk(a_chunk, hat_chunk, &mut scratch) {
+                    all_ok = false;
+                    break;
                 }
             }
-            let panel_view = panel.as_ref().subrows(0, kb).ok()?;
-            self.chol
-                .row_quad_form_inv_into(panel_view, &mut hat_diag[r0..(r0 + kb)], &mut ws)
-                .ok()?;
-            r0 += kb;
-        }
-        if !hat_diag.iter().all(|v| v.is_finite()) {
+            all_ok
+        };
+        ok.then_some(hat_diag)
+    }
+
+    /// Fused Pass 2 for unweighted OLS: computes `hat_diag`, `fitted`, `residuals`, and
+    /// compensated `rss` in a single L2-resident deterministic parallel pass over `a`.
+    fn hat_diag_and_fitted_residuals(
+        &self,
+        a: MatRef<'_, f64>,
+        y_solve: &[f64],
+        beta: &[f64],
+        shift: f64,
+    ) -> Option<FusedOlsPass2> {
+        let n = a.nrows();
+        let p = self.inv_scale.len();
+        if a.ncols() != p || y_solve.len() != n || beta.len() != p {
             return None;
         }
-        Some(hat_diag)
+        let mut hat_diag = vec![0.0_f64; n];
+        let mut fitted = vec![0.0_f64; n];
+        let mut residuals = vec![0.0_f64; n];
+        if n == 0 || p == 0 {
+            return Some(FusedOlsPass2 {
+                hat_diag,
+                fitted,
+                residuals,
+                rss: 0.0,
+            });
+        }
+
+        let chunk_rows = ols_chunk_rows(n, p);
+        let use_par = ols_use_par(n, p, chunk_rows);
+        let use_row_major_kernel = a.is_row_major() && !a.is_col_major();
+
+        let chunk_rss: Option<Vec<f64>> = if let Some(factor) =
+            self.try_leverage_factor(use_row_major_kernel)
+        {
+            let tile_rows = OLS_DIAG_TILE_ROWS.min(chunk_rows);
+            let eval_chunk = |c_idx: usize,
+                              hat_chunk: &mut [f64],
+                              fit_chunk: &mut [f64],
+                              res_chunk: &mut [f64],
+                              y_chunk: &[f64],
+                              scratch: &mut OlsLeverageScratch|
+             -> Option<f64> {
+                let start = c_idx * chunk_rows;
+                let len = hat_chunk.len();
+                let a_chunk = a.subrows(start, len).ok()?;
+                mat_vec_mul_into(a_chunk, beta, fit_chunk).ok()?;
+                let mut t0 = 0usize;
+                while t0 < len {
+                    let kb = (len - t0).min(tile_rows);
+                    let a_tile = a_chunk.subrows(t0, kb).ok()?;
+                    if !eval_leverage_tile(&factor, a_tile, &mut hat_chunk[t0..t0 + kb], scratch) {
+                        return None;
+                    }
+                    t0 += kb;
+                }
+                finalize_chunk_residuals(fit_chunk, res_chunk, y_chunk, shift)
+            };
+
+            if use_par {
+                hat_diag
+                    .par_chunks_mut(chunk_rows)
+                    .zip(fitted.par_chunks_mut(chunk_rows))
+                    .zip(residuals.par_chunks_mut(chunk_rows))
+                    .zip(y_solve.par_chunks(chunk_rows))
+                    .enumerate()
+                    .map_init(
+                        || OlsLeverageScratch::new(&factor, tile_rows),
+                        |scratch, (c_idx, (((hat_c, fit_c), res_c), y_c))| {
+                            eval_chunk(c_idx, hat_c, fit_c, res_c, y_c, scratch)
+                        },
+                    )
+                    .collect::<Option<Vec<f64>>>()
+            } else {
+                let mut scratch = OlsLeverageScratch::new(&factor, tile_rows);
+                hat_diag
+                    .chunks_mut(chunk_rows)
+                    .zip(fitted.chunks_mut(chunk_rows))
+                    .zip(residuals.chunks_mut(chunk_rows))
+                    .zip(y_solve.chunks(chunk_rows))
+                    .enumerate()
+                    .map(|(c_idx, (((hat_c, fit_c), res_c), y_c))| {
+                        eval_chunk(c_idx, hat_c, fit_c, res_c, y_c, &mut scratch)
+                    })
+                    .collect::<Option<Vec<f64>>>()
+            }
+        } else {
+            let panel_rows = trsm_panel_rows(p, chunk_rows);
+            let eval_chunk = |c_idx: usize,
+                              hat_chunk: &mut [f64],
+                              fit_chunk: &mut [f64],
+                              res_chunk: &mut [f64],
+                              y_chunk: &[f64],
+                              scratch: &mut TrsmHatScratch|
+             -> Option<f64> {
+                let start = c_idx * chunk_rows;
+                let len = hat_chunk.len();
+                let a_chunk = a.subrows(start, len).ok()?;
+                mat_vec_mul_into(a_chunk, beta, fit_chunk).ok()?;
+                if !self.eval_hat_diag_trsm_chunk(a_chunk, hat_chunk, scratch) {
+                    return None;
+                }
+                finalize_chunk_residuals(fit_chunk, res_chunk, y_chunk, shift)
+            };
+
+            if use_par {
+                hat_diag
+                    .par_chunks_mut(chunk_rows)
+                    .zip(fitted.par_chunks_mut(chunk_rows))
+                    .zip(residuals.par_chunks_mut(chunk_rows))
+                    .zip(y_solve.par_chunks(chunk_rows))
+                    .enumerate()
+                    .map_init(
+                        || TrsmHatScratch::new(panel_rows, p),
+                        |scratch, (c_idx, (((hat_c, fit_c), res_c), y_c))| {
+                            eval_chunk(c_idx, hat_c, fit_c, res_c, y_c, scratch)
+                        },
+                    )
+                    .collect::<Option<Vec<f64>>>()
+            } else {
+                let mut scratch = TrsmHatScratch::new(panel_rows, p);
+                hat_diag
+                    .chunks_mut(chunk_rows)
+                    .zip(fitted.chunks_mut(chunk_rows))
+                    .zip(residuals.chunks_mut(chunk_rows))
+                    .zip(y_solve.chunks(chunk_rows))
+                    .enumerate()
+                    .map(|(c_idx, (((hat_c, fit_c), res_c), y_c))| {
+                        eval_chunk(c_idx, hat_c, fit_c, res_c, y_c, &mut scratch)
+                    })
+                    .collect::<Option<Vec<f64>>>()
+            }
+        };
+
+        let rss_parts = chunk_rss?;
+        let mut rss_hi = 0.0_f64;
+        let mut rss_lo = 0.0_f64;
+        for rss_c in rss_parts {
+            let (s, e) = two_sum(rss_hi, rss_c);
+            rss_hi = s;
+            rss_lo += e;
+        }
+        let rss = rss_hi + rss_lo;
+        if !rss.is_finite() {
+            return None;
+        }
+        Some(FusedOlsPass2 {
+            hat_diag,
+            fitted,
+            residuals,
+            rss,
+        })
     }
+}
+
+struct OlsChunkColStats {
+    len: usize,
+    col_mean: Vec<f64>,
+    col_m2: Vec<f64>,
+    col_first: Vec<f64>,
+    col_const: Vec<bool>,
+    m2_overflow: bool,
+}
+
+enum OlsChunkGramData {
+    Zero,
+    Computed { gram: Mat<f64>, xty: Vec<f64> },
+    OverflowOrInvalid,
+}
+
+struct OlsPass1Chunk {
+    col_max: Vec<f64>,
+    non_finite_x: bool,
+    stats: Option<OlsChunkColStats>,
+    data: OlsChunkGramData,
+}
+
+struct OlsPass1Result {
+    gram_and_xty: Option<(Mat<f64>, Vec<f64>)>,
+    col_vif_stats: Option<PrecomputedColVifStats>,
+    has_intercept: bool,
+}
+
+fn scan_ols_x_chunk_bounds(x_chunk: MatRef<'_, f64>, col_max: &mut [f64]) -> (f64, bool) {
+    let len = x_chunk.nrows();
+    let p = x_chunk.ncols();
+    col_max.fill(0.0);
+    let mut x_max = 0.0_f64;
+    let mut non_finite_x = false;
+
+    if let Some((src, cs)) = x_chunk.try_strided_col_major() {
+        for (j, max_slot) in col_max.iter_mut().enumerate() {
+            let col = &src[j * cs..j * cs + len];
+            let mut s0 = 0.0_f64;
+            let mut s1 = 0.0_f64;
+            let mut s2 = 0.0_f64;
+            let mut s3 = 0.0_f64;
+            let mut m0 = 0.0_f64;
+            let mut m1 = 0.0_f64;
+            let mut m2 = 0.0_f64;
+            let mut m3 = 0.0_f64;
+            let (chunks, rem) = col.as_chunks::<4>();
+            for ch in chunks {
+                s0 += ch[0];
+                s1 += ch[1];
+                s2 += ch[2];
+                s3 += ch[3];
+                let a0 = ch[0].abs();
+                let a1 = ch[1].abs();
+                let a2 = ch[2].abs();
+                let a3 = ch[3].abs();
+                if a0 > m0 {
+                    m0 = a0;
+                }
+                if a1 > m1 {
+                    m1 = a1;
+                }
+                if a2 > m2 {
+                    m2 = a2;
+                }
+                if a3 > m3 {
+                    m3 = a3;
+                }
+            }
+            let mut csum = (s0 + s1) + (s2 + s3);
+            let mut cmax = m0.max(m1).max(m2.max(m3));
+            for &v in rem {
+                csum += v;
+                let av = v.abs();
+                if av > cmax {
+                    cmax = av;
+                }
+            }
+            if !csum.is_finite() || !cmax.is_finite() {
+                non_finite_x = true;
+            }
+            *max_slot = cmax;
+            if cmax > x_max {
+                x_max = cmax;
+            }
+        }
+    } else if let Some((src, rs)) = x_chunk.try_strided_row_major() {
+        let mut col_sum = vec![0.0_f64; p];
+        for r in 0..len {
+            let row = &src[r * rs..r * rs + p];
+            for ((sum_slot, max_slot), &v) in
+                col_sum.iter_mut().zip(col_max.iter_mut()).zip(row.iter())
+            {
+                *sum_slot += v;
+                let av = v.abs();
+                if av > *max_slot {
+                    *max_slot = av;
+                }
+            }
+        }
+        for (&s, &m) in col_sum.iter().zip(col_max.iter()) {
+            if !s.is_finite() || !m.is_finite() {
+                non_finite_x = true;
+            }
+            if m > x_max {
+                x_max = m;
+            }
+        }
+    } else {
+        for (j, max_slot) in col_max.iter_mut().enumerate() {
+            let mut csum = 0.0_f64;
+            let mut cmax = 0.0_f64;
+            for i in 0..len {
+                let v = x_chunk[(i, j)];
+                csum += v;
+                let av = v.abs();
+                if av > cmax {
+                    cmax = av;
+                }
+            }
+            if !csum.is_finite() || !cmax.is_finite() {
+                non_finite_x = true;
+            }
+            *max_slot = cmax;
+            if cmax > x_max {
+                x_max = cmax;
+            }
+        }
+    }
+
+    (x_max, non_finite_x)
+}
+
+/// Single-pass native-layout chunk scan computing per-column `col_max`, exact constant flags,
+/// finiteness detection, and anchored-at-row-0 Chan `(mean, M2)` with automatic 2-pass exact
+/// replay whenever a row-0 outlier threatens cancellation.
+fn scan_ols_x_chunk_stats(
+    x_chunk: MatRef<'_, f64>,
+    col_max: &mut [f64],
+) -> (f64, bool, OlsChunkColStats) {
+    let len = x_chunk.nrows();
+    let p = x_chunk.ncols();
+    let len_f = len as f64;
+    col_max.fill(0.0);
+    let mut col_mean = vec![0.0_f64; p];
+    let mut col_m2 = vec![0.0_f64; p];
+    let mut col_first = vec![0.0_f64; p];
+    let mut col_const = vec![true; p];
+    let mut x_max = 0.0_f64;
+    let mut non_finite_x = false;
+    let mut m2_overflow = false;
+
+    if let Some((src, cs)) = x_chunk.try_strided_col_major() {
+        for j in 0..p {
+            let col = &src[j * cs..j * cs + len];
+            let first = col[0];
+            col_first[j] = first;
+            if !first.is_finite() {
+                non_finite_x = true;
+                col_const[j] = false;
+                continue;
+            }
+            let mut d0_sum = 0.0_f64;
+            let mut d1_sum = 0.0_f64;
+            let mut d2_sum = 0.0_f64;
+            let mut d3_sum = 0.0_f64;
+            let mut q0_sum = 0.0_f64;
+            let mut q1_sum = 0.0_f64;
+            let mut q2_sum = 0.0_f64;
+            let mut q3_sum = 0.0_f64;
+            let mut m0 = 0.0_f64;
+            let mut m1 = 0.0_f64;
+            let mut m2 = 0.0_f64;
+            let mut m3 = 0.0_f64;
+            let mut is_const = true;
+            let (chunks, rem) = col.as_chunks::<4>();
+            for ch in chunks {
+                let v0 = ch[0];
+                let v1 = ch[1];
+                let v2 = ch[2];
+                let v3 = ch[3];
+                if v0 != first || v1 != first || v2 != first || v3 != first {
+                    is_const = false;
+                }
+                let d0 = v0 - first;
+                let d1 = v1 - first;
+                let d2 = v2 - first;
+                let d3 = v3 - first;
+                d0_sum += d0;
+                d1_sum += d1;
+                d2_sum += d2;
+                d3_sum += d3;
+                q0_sum += d0 * d0;
+                q1_sum += d1 * d1;
+                q2_sum += d2 * d2;
+                q3_sum += d3 * d3;
+                let a0 = v0.abs();
+                let a1 = v1.abs();
+                let a2 = v2.abs();
+                let a3 = v3.abs();
+                if a0 > m0 {
+                    m0 = a0;
+                }
+                if a1 > m1 {
+                    m1 = a1;
+                }
+                if a2 > m2 {
+                    m2 = a2;
+                }
+                if a3 > m3 {
+                    m3 = a3;
+                }
+            }
+            let mut s1 = (d0_sum + d1_sum) + (d2_sum + d3_sum);
+            let mut s2 = (q0_sum + q1_sum) + (q2_sum + q3_sum);
+            let mut cmax = m0.max(m1).max(m2.max(m3));
+            for &v in rem {
+                if v != first {
+                    is_const = false;
+                }
+                let d = v - first;
+                s1 += d;
+                s2 += d * d;
+                let av = v.abs();
+                if av > cmax {
+                    cmax = av;
+                }
+            }
+            col_const[j] = is_const;
+            col_max[j] = cmax;
+            if cmax > x_max {
+                x_max = cmax;
+            }
+            if !s1.is_finite() || !cmax.is_finite() {
+                non_finite_x = true;
+            } else if is_const {
+                col_mean[j] = first;
+                col_m2[j] = 0.0;
+            } else {
+                let shift = s1 / len_f;
+                let mean = first + shift;
+                col_mean[j] = mean;
+                let m2_raw = s2 - s1 * shift;
+                if !s2.is_finite() || !m2_raw.is_finite() {
+                    m2_overflow = true;
+                } else if s2 > 0.0 && m2_raw <= 1e-4 * s2 {
+                    let mut ss = 0.0_f64;
+                    for &v in col {
+                        let d = v - mean;
+                        ss += d * d;
+                    }
+                    if ss.is_finite() {
+                        col_m2[j] = ss;
+                    } else {
+                        m2_overflow = true;
+                    }
+                } else {
+                    col_m2[j] = m2_raw.max(0.0);
+                }
+            }
+        }
+    } else if let Some((src, rs)) = x_chunk.try_strided_row_major() {
+        let first_row = &src[..p];
+        col_first.copy_from_slice(first_row);
+        for (max_slot, &v) in col_max.iter_mut().zip(first_row.iter()) {
+            if !v.is_finite() {
+                non_finite_x = true;
+            }
+            *max_slot = v.abs();
+        }
+        let mut col_s1 = vec![0.0_f64; p];
+        let mut col_s2 = vec![0.0_f64; p];
+        for r in 1..len {
+            let row = &src[r * rs..r * rs + p];
+            for (((((s1_slot, s2_slot), max_slot), const_slot), &first), &v) in col_s1
+                .iter_mut()
+                .zip(col_s2.iter_mut())
+                .zip(col_max.iter_mut())
+                .zip(col_const.iter_mut())
+                .zip(col_first.iter())
+                .zip(row.iter())
+            {
+                let d = v - first;
+                *s1_slot += d;
+                *s2_slot += d * d;
+                let av = v.abs();
+                if av > *max_slot {
+                    *max_slot = av;
+                }
+                if v != first {
+                    *const_slot = false;
+                }
+            }
+        }
+        let mut repass_cols = Vec::new();
+        for j in 0..p {
+            let cmax = col_max[j];
+            if cmax > x_max {
+                x_max = cmax;
+            }
+            if !col_first[j].is_finite() || !col_s1[j].is_finite() || !cmax.is_finite() {
+                non_finite_x = true;
+            } else if col_const[j] {
+                col_mean[j] = col_first[j];
+                col_m2[j] = 0.0;
+            } else {
+                let shift = col_s1[j] / len_f;
+                let mean = col_first[j] + shift;
+                col_mean[j] = mean;
+                let m2_raw = col_s2[j] - col_s1[j] * shift;
+                if !col_s2[j].is_finite() || !m2_raw.is_finite() {
+                    m2_overflow = true;
+                } else if col_s2[j] > 0.0 && m2_raw <= 1e-4 * col_s2[j] {
+                    repass_cols.push(j);
+                } else {
+                    col_m2[j] = m2_raw.max(0.0);
+                }
+            }
+        }
+        if !repass_cols.is_empty() {
+            for r in 0..len {
+                let row = &src[r * rs..r * rs + p];
+                for &j in &repass_cols {
+                    let d = row[j] - col_mean[j];
+                    col_m2[j] += d * d;
+                }
+            }
+            for &j in &repass_cols {
+                if !col_m2[j].is_finite() {
+                    m2_overflow = true;
+                    col_m2[j] = 0.0;
+                }
+            }
+        }
+    } else {
+        for j in 0..p {
+            let first = x_chunk[(0, j)];
+            col_first[j] = first;
+            if !first.is_finite() {
+                non_finite_x = true;
+                col_const[j] = false;
+                continue;
+            }
+            let mut s1 = 0.0_f64;
+            let mut s2 = 0.0_f64;
+            let mut cmax = first.abs();
+            let mut is_const = true;
+            for r in 1..len {
+                let v = x_chunk[(r, j)];
+                if v != first {
+                    is_const = false;
+                }
+                let d = v - first;
+                s1 += d;
+                s2 += d * d;
+                let av = v.abs();
+                if av > cmax {
+                    cmax = av;
+                }
+            }
+            col_const[j] = is_const;
+            col_max[j] = cmax;
+            if cmax > x_max {
+                x_max = cmax;
+            }
+            if !s1.is_finite() || !cmax.is_finite() {
+                non_finite_x = true;
+            } else if is_const {
+                col_mean[j] = first;
+                col_m2[j] = 0.0;
+            } else {
+                let shift = s1 / len_f;
+                let mean = first + shift;
+                col_mean[j] = mean;
+                let m2_raw = s2 - s1 * shift;
+                if !s2.is_finite() || !m2_raw.is_finite() {
+                    m2_overflow = true;
+                } else if s2 > 0.0 && m2_raw <= 1e-4 * s2 {
+                    let mut ss = 0.0_f64;
+                    for r in 0..len {
+                        let d = x_chunk[(r, j)] - mean;
+                        ss += d * d;
+                    }
+                    if ss.is_finite() {
+                        col_m2[j] = ss;
+                    } else {
+                        m2_overflow = true;
+                    }
+                } else {
+                    col_m2[j] = m2_raw.max(0.0);
+                }
+            }
+        }
+    }
+
+    (
+        x_max,
+        non_finite_x,
+        OlsChunkColStats {
+            len,
+            col_mean,
+            col_m2,
+            col_first,
+            col_const,
+            m2_overflow,
+        },
+    )
+}
+
+fn eval_ols_pass1_chunk(
+    x_chunk: MatRef<'_, f64>,
+    y_chunk: &[f64],
+    zero_diag: &[f64],
+    want_stats: bool,
+    skip_gram: bool,
+    ws: &mut Workspace,
+) -> SoResult<OlsPass1Chunk> {
+    let p = x_chunk.ncols();
+    let mut col_max = vec![0.0_f64; p];
+    let (x_max, non_finite_x, stats) = if want_stats {
+        let (xm, nf, st) = scan_ols_x_chunk_stats(x_chunk, &mut col_max);
+        (xm, nf, Some(st))
+    } else {
+        let (xm, nf) = scan_ols_x_chunk_bounds(x_chunk, &mut col_max);
+        (xm, nf, None)
+    };
+
+    if skip_gram || non_finite_x || x_max > 1e130 {
+        return Ok(OlsPass1Chunk {
+            col_max,
+            non_finite_x,
+            stats,
+            data: OlsChunkGramData::OverflowOrInvalid,
+        });
+    }
+    if x_max == 0.0 {
+        return Ok(OlsPass1Chunk {
+            col_max,
+            non_finite_x: false,
+            stats,
+            data: OlsChunkGramData::Zero,
+        });
+    }
+    let mut gram = Mat::<f64>::zeros(p, p);
+    match syrk_plus_diag_into(gram.as_mut(), zero_diag, 1.0, x_chunk, ws) {
+        Ok(()) => {}
+        Err(SoError::NumericalInstability(_)) => {
+            return Ok(OlsPass1Chunk {
+                col_max,
+                non_finite_x: false,
+                stats,
+                data: OlsChunkGramData::OverflowOrInvalid,
+            });
+        }
+        Err(err) => return Err(err),
+    }
+    let mut xty = vec![0.0_f64; p];
+    match mat_vec_mul_into(x_chunk.transpose(), y_chunk, &mut xty) {
+        Ok(()) => {}
+        Err(SoError::NumericalInstability(_)) => {
+            return Ok(OlsPass1Chunk {
+                col_max,
+                non_finite_x: false,
+                stats,
+                data: OlsChunkGramData::OverflowOrInvalid,
+            });
+        }
+        Err(err) => return Err(err),
+    }
+    Ok(OlsPass1Chunk {
+        col_max,
+        non_finite_x: false,
+        stats,
+        data: OlsChunkGramData::Computed { gram, xty },
+    })
+}
+
+fn merge_ols_gram_and_xty(
+    g_hi: &mut Mat<f64>,
+    g_lo: &mut [f64],
+    c_hi: &mut [f64],
+    c_lo: &mut [f64],
+    g_part: MatRef<'_, f64>,
+    c_part: &[f64],
+) {
+    let p = c_hi.len();
+    for r in 0..p {
+        let row_off = r * p;
+        for c in 0..=r {
+            let (s, e) = two_sum(g_hi[(r, c)], g_part[(r, c)]);
+            g_hi[(r, c)] = s;
+            g_lo[row_off + c] += e;
+        }
+    }
+    for ((hi, lo), &v) in c_hi.iter_mut().zip(c_lo.iter_mut()).zip(c_part.iter()) {
+        let (s, e) = two_sum(*hi, v);
+        *hi = s;
+        *lo += e;
+    }
+}
+
+fn finalize_ols_gram_and_xty(
+    mut g_hi: Mat<f64>,
+    g_lo: &[f64],
+    mut c_hi: Vec<f64>,
+    c_lo: &[f64],
+) -> Option<(Mat<f64>, Vec<f64>)> {
+    let p = c_hi.len();
+    for r in 0..p {
+        let row_off = r * p;
+        for c in 0..=r {
+            let val = g_hi[(r, c)] + g_lo[row_off + c];
+            if !val.is_finite() {
+                return None;
+            }
+            g_hi[(r, c)] = val;
+            g_hi[(c, r)] = val;
+        }
+    }
+    for (hi, &lo) in c_hi.iter_mut().zip(c_lo.iter()) {
+        let val = *hi + lo;
+        if !val.is_finite() {
+            return None;
+        }
+        *hi = val;
+    }
+    Some((g_hi, c_hi))
+}
+
+/// Fused deterministic parallel Pass 1: computes $(X^\top X, X^\top y)$ via L2-resident
+/// `syrk_plus_diag_into` + `mat_vec_mul_into` with error-free `two_sum` chunk reduction,
+/// optionally fused with finiteness validation, exact constant-column detection, and Chan
+/// column centered sums-of-squares for $O(p)$ VIF.
+fn run_ols_pass1(a: MatRef<'_, f64>, b: &[f64], want_stats: bool) -> SoResult<OlsPass1Result> {
+    let n = a.nrows();
+    let p = a.ncols();
+
+    let (y_chunks, y_rem) = b.as_chunks::<4>();
+    let (mut ys0, mut ys1, mut ys2, mut ys3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut ym0, mut ym1, mut ym2, mut ym3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for ch in y_chunks {
+        ys0 += ch[0];
+        ys1 += ch[1];
+        ys2 += ch[2];
+        ys3 += ch[3];
+        let a0 = ch[0].abs();
+        let a1 = ch[1].abs();
+        let a2 = ch[2].abs();
+        let a3 = ch[3].abs();
+        if a0 > ym0 {
+            ym0 = a0;
+        }
+        if a1 > ym1 {
+            ym1 = a1;
+        }
+        if a2 > ym2 {
+            ym2 = a2;
+        }
+        if a3 > ym3 {
+            ym3 = a3;
+        }
+    }
+    let mut y_sum = (ys0 + ys1) + (ys2 + ys3);
+    let mut y_max = ym0.max(ym1).max(ym2.max(ym3));
+    for &v in y_rem {
+        y_sum += v;
+        let av = v.abs();
+        if av > y_max {
+            y_max = av;
+        }
+    }
+    if !y_sum.is_finite() || !y_max.is_finite() {
+        validate_finite_mat("x", a)?;
+        validate_finite_slice("y", b)?;
+    }
+    let y_scale_unsafe = y_max > 1e130 || (y_max > 0.0 && y_max < 1e-120);
+    if y_scale_unsafe && !want_stats {
+        return Ok(OlsPass1Result {
+            gram_and_xty: None,
+            col_vif_stats: None,
+            has_intercept: false,
+        });
+    }
+
+    let chunk_rows = ols_chunk_rows(n, p);
+    let n_chunks = n.div_ceil(chunk_rows);
+    let use_par = ols_use_par(n, p, chunk_rows);
+    let zero_diag = vec![0.0_f64; p];
+
+    let partials: Vec<OlsPass1Chunk> = if use_par {
+        (0..n_chunks)
+            .into_par_iter()
+            .map_init(Workspace::new, |ws, c_idx| {
+                let start = c_idx * chunk_rows;
+                let len = (n - start).min(chunk_rows);
+                let x_chunk = a.subrows(start, len).map_err(map_error)?;
+                let y_chunk = &b[start..start + len];
+                eval_ols_pass1_chunk(x_chunk, y_chunk, &zero_diag, want_stats, y_scale_unsafe, ws)
+            })
+            .collect::<SoResult<Vec<_>>>()?
+    } else {
+        let mut ws = Workspace::new();
+        let mut out = Vec::with_capacity(n_chunks);
+        for c_idx in 0..n_chunks {
+            let start = c_idx * chunk_rows;
+            let len = (n - start).min(chunk_rows);
+            let x_chunk = a.subrows(start, len).map_err(map_error)?;
+            let y_chunk = &b[start..start + len];
+            out.push(eval_ols_pass1_chunk(
+                x_chunk,
+                y_chunk,
+                &zero_diag,
+                want_stats,
+                y_scale_unsafe,
+                &mut ws,
+            )?);
+        }
+        out
+    };
+
+    let mut g_hi = Mat::<f64>::zeros(p, p);
+    let mut g_lo = vec![0.0_f64; p * p];
+    let mut c_hi = vec![0.0_f64; p];
+    let mut c_lo = vec![0.0_f64; p];
+    let mut global_col_max = vec![0.0_f64; p];
+    let mut non_finite_x = false;
+    let mut any_overflow = y_scale_unsafe;
+
+    let mut n_acc = 0.0_f64;
+    let mut mean_acc = if want_stats {
+        vec![0.0_f64; p]
+    } else {
+        Vec::new()
+    };
+    let mut m2_acc = if want_stats {
+        vec![0.0_f64; p]
+    } else {
+        Vec::new()
+    };
+    let mut const_val = if want_stats {
+        vec![0.0_f64; p]
+    } else {
+        Vec::new()
+    };
+    let mut is_const = if want_stats {
+        vec![true; p]
+    } else {
+        Vec::new()
+    };
+    let mut m2_overflow = false;
+
+    for (idx, part) in partials.into_iter().enumerate() {
+        non_finite_x |= part.non_finite_x;
+        for (gm, &cm) in global_col_max.iter_mut().zip(part.col_max.iter()) {
+            if cm > *gm {
+                *gm = cm;
+            }
+        }
+        if let Some(st) = part.stats {
+            m2_overflow |= st.m2_overflow;
+            let n_b = st.len as f64;
+            if idx == 0 {
+                n_acc = n_b;
+                mean_acc.copy_from_slice(&st.col_mean);
+                m2_acc.copy_from_slice(&st.col_m2);
+                const_val.copy_from_slice(&st.col_first);
+                is_const.copy_from_slice(&st.col_const);
+            } else {
+                let n_new = n_acc + n_b;
+                let w_b = n_b / n_new;
+                let w_ab = n_acc * w_b;
+                for (((((c_slot, m_slot), m2_slot), &c_val), &st_c), (&st_f, (&st_m, &st_m2))) in
+                    is_const
+                        .iter_mut()
+                        .zip(mean_acc.iter_mut())
+                        .zip(m2_acc.iter_mut())
+                        .zip(const_val.iter())
+                        .zip(st.col_const.iter())
+                        .zip(
+                            st.col_first
+                                .iter()
+                                .zip(st.col_mean.iter().zip(st.col_m2.iter())),
+                        )
+                {
+                    let c_ok = *c_slot && st_c && st_f == c_val;
+                    *c_slot = c_ok;
+                    if c_ok {
+                        *m_slot = c_val;
+                        *m2_slot = 0.0;
+                    } else if !m2_overflow {
+                        let delta = st_m - *m_slot;
+                        *m_slot += delta * w_b;
+                        *m2_slot += st_m2 + delta * delta * w_ab;
+                    }
+                }
+                n_acc = n_new;
+            }
+        }
+        match part.data {
+            OlsChunkGramData::Zero => {}
+            OlsChunkGramData::Computed { gram, xty } => {
+                if !any_overflow {
+                    merge_ols_gram_and_xty(
+                        &mut g_hi,
+                        &mut g_lo,
+                        &mut c_hi,
+                        &mut c_lo,
+                        gram.as_ref(),
+                        &xty,
+                    );
+                }
+            }
+            OlsChunkGramData::OverflowOrInvalid => {
+                any_overflow = true;
+            }
+        }
+    }
+
+    if non_finite_x {
+        validate_finite_mat("x", a)?;
+        any_overflow = true;
+    }
+    let col_scale_unsafe = global_col_max
+        .iter()
+        .any(|&m| !m.is_finite() || m > 1e130 || (m > 0.0 && m < 1e-120));
+    if col_scale_unsafe {
+        any_overflow = true;
+    }
+
+    let gram_and_xty = if any_overflow {
+        None
+    } else {
+        finalize_ols_gram_and_xty(g_hi, &g_lo, c_hi, &c_lo)
+    };
+
+    let has_intercept = want_stats
+        && is_const
+            .iter()
+            .zip(const_val.iter())
+            .any(|(&c, &v)| c && v != 0.0 && v.is_finite());
+
+    let col_vif_stats =
+        if want_stats && !non_finite_x && !m2_overflow && m2_acc.iter().all(|v| v.is_finite()) {
+            Some(PrecomputedColVifStats {
+                tss: m2_acc,
+                is_const,
+                col_max: global_col_max,
+            })
+        } else {
+            None
+        };
+
+    Ok(OlsPass1Result {
+        gram_and_xty,
+        col_vif_stats,
+        has_intercept,
+    })
+}
+
+/// Decide whether normal-equation coefficients from `eq_chol` require double-double
+/// observation-space iterative refinement (`r = b - A beta`, `d = G^{-1} A^T r`).
+///
+/// Escalates conservatively whenever:
+/// 1. Equilibrated $\kappa_2(\tilde{A}) > 8$ (`cond_sq_bound > 64`),
+/// 2. Response mean shift exceeds $16\times$ centered spread (`+1e7` shifts),
+/// 3. High-$R^2$ / small-residual regime where $\|b\|_2^2 - \hat{\beta}^\top (A^\top b) \le 10^{-3} \|b\|_2^2$
+///    ($R^2 \ge 0.999$, covering near-noiseless fits, NIST Norris, and multi-scale designs where
+///    normal-equation cross-coupling could otherwise corrupt small slopes or RSS/SE), or
+/// 4. Low-$R^2$ residual/RHS amplification $\|\tilde{G}^{-1}\|_\infty \|b\|_2 > 64 \|\tilde{\beta}\|_\infty$.
+fn needs_compensated_refinement(
+    eq_chol: &EquilibratedChol,
+    coefficients: &[f64],
+    projected: &[f64],
+    b: &[f64],
+) -> bool {
+    const COND_SQ_FAST_MAX: f64 = 64.0;
+    const RHS_AMP_FAST_MAX: f64 = 64.0;
+    const SHIFT_RATIO_MAX: f64 = 16.0;
+    const HIGH_R2_RESID_FRAC: f64 = 1e-3;
+
+    if eq_chol.cond_sq_bound > COND_SQ_FAST_MAX {
+        return true;
+    }
+
+    let n = b.len();
+    if n == 0 {
+        return false;
+    }
+    let (chunks, rem) = b.as_chunks::<4>();
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut q0, mut q1, mut q2, mut q3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for ch in chunks {
+        s0 += ch[0];
+        s1 += ch[1];
+        s2 += ch[2];
+        s3 += ch[3];
+        q0 += ch[0] * ch[0];
+        q1 += ch[1] * ch[1];
+        q2 += ch[2] * ch[2];
+        q3 += ch[3] * ch[3];
+    }
+    let mut sum_b = (s0 + s1) + (s2 + s3);
+    let mut sum_sq_b = (q0 + q1) + (q2 + q3);
+    for &v in rem {
+        sum_b += v;
+        sum_sq_b += v * v;
+    }
+    if !sum_b.is_finite() || !sum_sq_b.is_finite() {
+        return true;
+    }
+    if sum_sq_b == 0.0 {
+        // Exact all-zero response needs no refinement; subnormal-square nonzero response does.
+        return !b.iter().all(|&v| v == 0.0);
+    }
+
+    let nf = n as f64;
+    let mean_b = sum_b / nf;
+    let mean_sq_energy = nf * mean_b * mean_b;
+    let shift_sq = SHIFT_RATIO_MAX * SHIFT_RATIO_MAX;
+    if (shift_sq + 1.0) * mean_sq_energy > shift_sq * sum_sq_b {
+        return true;
+    }
+
+    // O(p) high-R^2 / multi-scale RSS-sensitivity guard: ||r||_2^2 = ||b||_2^2 - beta^T (A^T b).
+    // When ||r||_2^2 <= 1e-3 * ||b||_2^2 (R^2 >= 0.999), normal-equation perturbation on
+    // high-signal / multi-scale designs can exceed residual scale, so escalate to DD refinement.
+    let y_hat_sq: f64 = coefficients
+        .iter()
+        .zip(projected.iter())
+        .map(|(&c, &rhs)| c * rhs)
+        .sum();
+    let rss_est = sum_sq_b - y_hat_sq;
+    if !y_hat_sq.is_finite() || !rss_est.is_finite() || rss_est <= HIGH_R2_RESID_FRAC * sum_sq_b {
+        return true;
+    }
+
+    let norm_b = sum_sq_b.sqrt();
+    let mut norm_beta_eq_inf = 0.0_f64;
+    for (&c, &inv_s) in coefficients.iter().zip(eq_chol.inv_scale.iter()) {
+        let v = (c / inv_s).abs();
+        if !v.is_finite() {
+            return true;
+        }
+        if v > norm_beta_eq_inf {
+            norm_beta_eq_inf = v;
+        }
+    }
+    if norm_beta_eq_inf == 0.0 {
+        return true;
+    }
+    eq_chol.g_eq_inv_inf_norm * norm_b > RHS_AMP_FAST_MAX * norm_beta_eq_inf
+}
+
+/// Apply one step of double-double observation-space iterative refinement (`r = b - A beta`,
+/// `delta = G^{-1} A^T r`) to remove normal-equation rounding error in moderate-$\kappa$,
+/// low-$R^2$, or shifted-response regimes.
+fn refine_equilibrated_cholesky_ls(
+    eq_chol: &EquilibratedChol,
+    a: MatRef<'_, f64>,
+    b: &[f64],
+    coefficients: &mut Vec<f64>,
+) -> SoResult<Option<()>> {
+    let p = coefficients.len();
+    let mut residual = b.to_vec();
+    let Some(()) = cholesky_candidate(compensated_gemv_into(
+        1.0,
+        &mut residual,
+        -1.0,
+        a,
+        coefficients,
+    ))?
+    else {
+        return Ok(None);
+    };
+    let mut projected = vec![0.0_f64; p];
+    let Some(()) = cholesky_candidate(compensated_gemv_t_into(
+        0.0,
+        &mut projected,
+        1.0,
+        a,
+        &residual,
+    ))?
+    else {
+        return Ok(None);
+    };
+    if let Some(delta) = eq_chol.solve(&projected) {
+        let mut refined = Vec::with_capacity(p);
+        let mut all_finite = true;
+        for (&c, &d) in coefficients.iter().zip(delta.iter()) {
+            let v = c + d;
+            if !v.is_finite() {
+                all_finite = false;
+                break;
+            }
+            refined.push(v);
+        }
+        if all_finite {
+            *coefficients = refined;
+        }
+    }
+    Ok(Some(()))
 }
 
 type CholLsSolution = (Vec<f64>, Mat<f64>, Option<Vec<f64>>);
@@ -867,7 +2906,7 @@ fn cholesky_candidate<T>(step: SoResult<T>) -> SoResult<Option<T>> {
 }
 
 /// Attempt tall-skinny well-conditioned least-squares solve via equilibrated Cholesky
-/// with one step of normal-equation iterative refinement.
+/// with conditional observation-space iterative refinement.
 ///
 /// Only activates when $p \ge 2$ and $n \ge 4 p$; returns `None` on any condition or
 /// numerical guard failure so callers seamlessly fall back to [`ColPivQrSolver`].
@@ -884,56 +2923,21 @@ pub(crate) fn try_equilibrated_cholesky_ls(
         return Ok(None);
     }
 
-    let Some(gram) = cholesky_candidate(gram_xtx(a))? else {
+    let pass1 = run_ols_pass1(a, b, false)?;
+    let Some((gram, projected)) = pass1.gram_and_xty else {
         return Ok(None);
     };
     let Some(eq_chol) = EquilibratedChol::try_factor(gram.as_ref()) else {
-        return Ok(None);
-    };
-    let Some(mut projected) = cholesky_candidate(mat_vec_mul(a.transpose(), b))? else {
         return Ok(None);
     };
     let Some(mut coefficients) = eq_chol.solve(&projected) else {
         return Ok(None);
     };
 
-    // One step of observation-space iterative refinement (r_obs = b - A beta) removes
-    // residual-amplified normal-equation rounding error even in low-R^2 regimes.
-    let mut residual = b.to_vec();
-    let Some(()) = cholesky_candidate(compensated_gemv_into(
-        1.0,
-        &mut residual,
-        -1.0,
-        a,
-        &coefficients,
-    ))?
-    else {
+    if needs_compensated_refinement(&eq_chol, &coefficients, &projected, b)
+        && refine_equilibrated_cholesky_ls(&eq_chol, a, b, &mut coefficients)?.is_none()
+    {
         return Ok(None);
-    };
-    let Some(()) = cholesky_candidate(compensated_gemv_t_into(
-        0.0,
-        &mut projected,
-        1.0,
-        a,
-        &residual,
-    ))?
-    else {
-        return Ok(None);
-    };
-    if let Some(delta) = eq_chol.solve(&projected) {
-        let mut refined = Vec::with_capacity(p);
-        let mut all_finite = true;
-        for (&c, &d) in coefficients.iter().zip(delta.iter()) {
-            let v = c + d;
-            if !v.is_finite() {
-                all_finite = false;
-                break;
-            }
-            refined.push(v);
-        }
-        if all_finite {
-            coefficients = refined;
-        }
     }
 
     let Some(xtx_pinv) = eq_chol.inverse() else {
@@ -969,8 +2973,30 @@ struct LinearFitComponents<'a> {
 pub(crate) fn exact_unit_intercept_column(x: MatRef<'_, f64>) -> Option<usize> {
     let n = x.nrows();
     let p = x.ncols();
-    if n == 0 {
+    if n == 0 || p == 0 {
         return None;
+    }
+    if let Some((src, cs)) = x.try_strided_col_major() {
+        return (0..p).find(|&j| src[j * cs..j * cs + n].iter().all(|&v| v == 1.0));
+    }
+    if let Some((src, rs)) = x.try_strided_row_major() {
+        let first_row = &src[..p];
+        let mut candidates: Vec<usize> = first_row
+            .iter()
+            .enumerate()
+            .filter_map(|(j, &v)| (v == 1.0).then_some(j))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        for i in 1..n {
+            let row = &src[i * rs..i * rs + p];
+            candidates.retain(|&j| row[j] == 1.0);
+            if candidates.is_empty() {
+                return None;
+            }
+        }
+        return candidates.first().copied();
     }
     (0..p).find(|&j| (0..n).all(|i| x[(i, j)] == 1.0))
 }
@@ -1142,136 +3168,439 @@ fn solve_equilibrated_qr_rhs(
     solve_equilibrated_qr_rhs_parts(qr, scales, is_zero, rhs).map(|(beta, _, _)| beta)
 }
 
+struct PrecomputedOlsPass1 {
+    exact_shift: Option<(usize, f64, Vec<f64>)>,
+    gram_and_xty: Option<(Mat<f64>, Vec<f64>)>,
+    col_vif_stats: Option<PrecomputedColVifStats>,
+    has_intercept: bool,
+}
+
+fn prepare_ols_pass1(x: MatRef<'_, f64>, y: &[f64]) -> SoResult<PrecomputedOlsPass1> {
+    if !y.iter().all(|v| v.is_finite()) {
+        validate_finite_mat("x", x)?;
+        validate_finite_slice("y", y)?;
+    }
+    let exact_shift = select_exact_response_shift(y)
+        .and_then(|(s, ys)| exact_unit_intercept_column(x).map(|j0| (j0, s, ys)));
+    let y_solve = exact_shift.as_ref().map_or(y, |(_, _, ys)| ys.as_slice());
+    let pass1 = run_ols_pass1(x, y_solve, true)?;
+    Ok(PrecomputedOlsPass1 {
+        exact_shift,
+        gram_and_xty: pass1.gram_and_xty,
+        col_vif_stats: pass1.col_vif_stats,
+        has_intercept: pass1.has_intercept,
+    })
+}
+
+struct InfluenceCtx {
+    rf_sigma2: f64,
+    sigma2: f64,
+    sigma: f64,
+    rss: f64,
+    df_resid: f64,
+    df_m1: f64,
+}
+
+fn fill_influence_unweighted(
+    ctx: &InfluenceCtx,
+    hat_s: &[f64],
+    res_s: &[f64],
+    cook_s: &mut [f64],
+    stud_s: &mut [f64],
+    dff_s: &mut [f64],
+) {
+    if ctx.sigma2 <= 0.0 {
+        return;
+    }
+    for ((((&hi, &ei), cook_slot), stud_slot), dff_slot) in hat_s
+        .iter()
+        .zip(res_s.iter())
+        .zip(cook_s.iter_mut())
+        .zip(stud_s.iter_mut())
+        .zip(dff_s.iter_mut())
+    {
+        let om_h = 1.0 - hi;
+        if om_h <= 1e-12 {
+            continue;
+        }
+        let ei2 = ei * ei;
+        *cook_slot = (ei2 / ctx.rf_sigma2) * (hi / (om_h * om_h));
+
+        let stud = if ctx.df_resid > 1.0 {
+            let rss_del = (ctx.rss - ei2 / om_h).max(0.0);
+            let s_del = (rss_del / ctx.df_m1).sqrt();
+            if s_del > 0.0 {
+                ei / (s_del * om_h.sqrt())
+            } else {
+                0.0
+            }
+        } else {
+            ei / (ctx.sigma * om_h.sqrt())
+        };
+        *stud_slot = stud;
+        *dff_slot = stud * (hi / om_h).sqrt();
+    }
+}
+
+fn fill_influence_weighted(
+    ctx: &InfluenceCtx,
+    hat_s: &mut [f64],
+    res_s: &[f64],
+    w_s: &[f64],
+    cook_s: &mut [f64],
+    stud_s: &mut [f64],
+    dff_s: &mut [f64],
+) {
+    for (((((hat_slot, &ei), &wi), cook_slot), stud_slot), dff_slot) in hat_s
+        .iter_mut()
+        .zip(res_s.iter())
+        .zip(w_s.iter())
+        .zip(cook_s.iter_mut())
+        .zip(stud_s.iter_mut())
+        .zip(dff_s.iter_mut())
+    {
+        if wi == 0.0 {
+            *hat_slot = 0.0;
+            continue;
+        }
+        let hi = *hat_slot;
+        let om_h = 1.0 - hi;
+        if om_h <= 1e-12 || ctx.sigma2 <= 0.0 {
+            continue;
+        }
+        let ei2 = ei * ei;
+        *cook_slot = (ei2 / ctx.rf_sigma2) * (hi / (om_h * om_h));
+
+        let stud = if ctx.df_resid > 1.0 {
+            let rss_del = (ctx.rss - ei2 / om_h).max(0.0);
+            let s_del = (rss_del / ctx.df_m1).sqrt();
+            if s_del > 0.0 {
+                ei / (s_del * om_h.sqrt())
+            } else {
+                0.0
+            }
+        } else {
+            ei / (ctx.sigma * om_h.sqrt())
+        };
+        *stud_slot = stud;
+        *dff_slot = stud * (hi / om_h).sqrt();
+    }
+}
+
+/// 4-way unrolled centered total sum of squares $\sum (y_i - \bar{y})^2$.
+fn centered_tss_slice(y: &[f64], nf: f64) -> f64 {
+    let (chunks, rem) = y.as_chunks::<4>();
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for ch in chunks {
+        s0 += ch[0];
+        s1 += ch[1];
+        s2 += ch[2];
+        s3 += ch[3];
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for &v in rem {
+        sum += v;
+    }
+    let y_bar = sum / nf;
+    let (mut q0, mut q1, mut q2, mut q3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for ch in chunks {
+        let d0 = ch[0] - y_bar;
+        let d1 = ch[1] - y_bar;
+        let d2 = ch[2] - y_bar;
+        let d3 = ch[3] - y_bar;
+        q0 += d0 * d0;
+        q1 += d1 * d1;
+        q2 += d2 * d2;
+        q3 += d3 * d3;
+    }
+    let mut tss = (q0 + q1) + (q2 + q3);
+    for &v in rem {
+        let d = v - y_bar;
+        tss += d * d;
+    }
+    tss
+}
+
+struct LinearCoreSolution {
+    rank: usize,
+    coefficients: Vec<f64>,
+    xtx_pinv: Mat<f64>,
+    hat_diag: Vec<f64>,
+    shift_applied: bool,
+}
+
+fn solve_linear_fit_qr_fallback(
+    x_eff: MatRef<'_, f64>,
+    y_eff: &[f64],
+    y_solve_candidate: &[f64],
+    has_exact_shift: bool,
+) -> SoResult<LinearCoreSolution> {
+    let n = x_eff.nrows();
+    let p = x_eff.ncols();
+    let (qr, scales, is_zero) = factor_equilibrated_qr(x_eff, n)?;
+    let rank = qr.rank();
+    if rank == 0 {
+        return Err(SoError::SingularMatrix(
+            "design matrix has numerical rank 0".to_owned(),
+        ));
+    }
+    if n <= rank {
+        return Err(SoError::InsufficientObservations {
+            context: "linear regression residual degrees of freedom".to_owned(),
+            required: rank + 1,
+            actual: n,
+        });
+    }
+
+    // Only apply the exact response shift to full-column-rank OLS designs.
+    let use_shift = has_exact_shift && rank == p;
+    let rhs = if use_shift { y_solve_candidate } else { y_eff };
+    let coefficients = solve_equilibrated_qr_rhs(&qr, &scales, &is_zero, rhs)?;
+    let xtx_pinv_eq = qr.xtx_pinv()?;
+    let mut xtx_pinv = Mat::<f64>::zeros(p, p);
+    for j in 0..p {
+        if is_zero[j] {
+            continue;
+        }
+        let dj = scales[j];
+        for i in 0..p {
+            if is_zero[i] {
+                continue;
+            }
+            let val = (xtx_pinv_eq[(i, j)] / scales[i]) / dj;
+            if !val.is_finite() {
+                return Err(SoError::NumericalInstability(
+                    "equilibrated QR (X'X)^+ unscaling overflowed finite precision".to_owned(),
+                ));
+            }
+            xtx_pinv[(i, j)] = val;
+        }
+    }
+    symmetrize(&mut xtx_pinv)?;
+    let hat_diag = qr.hat_diag()?;
+    Ok(LinearCoreSolution {
+        rank,
+        coefficients,
+        xtx_pinv,
+        hat_diag,
+        shift_applied: use_shift,
+    })
+}
+
+type FinalizedResiduals = (Vec<f64>, Vec<f64>, Option<Vec<f64>>);
+
+fn finalize_fitted_and_residuals(
+    x_orig: MatRef<'_, f64>,
+    y_orig: &[f64],
+    coefficients: &mut [f64],
+    shift_applied: bool,
+    exact_shift: Option<(usize, f64, Vec<f64>)>,
+) -> SoResult<FinalizedResiduals> {
+    if shift_applied && let Some((j0, shift, y_shifted)) = exact_shift {
+        let fitted_shifted = mat_vec_mul(x_orig, coefficients)?;
+        let residuals: Vec<f64> = y_shifted
+            .iter()
+            .zip(fitted_shifted.iter())
+            .map(|(&yi, &fi)| yi - fi)
+            .collect();
+        coefficients[j0] += shift;
+        let fitted: Vec<f64> = fitted_shifted.iter().map(|&fi| fi + shift).collect();
+        Ok((fitted, residuals, Some(y_shifted)))
+    } else {
+        let fitted = mat_vec_mul(x_orig, coefficients)?;
+        let residuals: Vec<f64> = y_orig
+            .iter()
+            .zip(fitted.iter())
+            .map(|(&yi, &fi)| yi - fi)
+            .collect();
+        Ok((fitted, residuals, None))
+    }
+}
+
 fn assemble_linear_fit(comp: LinearFitComponents<'_>) -> SoResult<LinearFit> {
+    assemble_linear_fit_with_pass1(comp, None)
+}
+
+fn assemble_linear_fit_with_pass1(
+    comp: LinearFitComponents<'_>,
+    precomputed: Option<PrecomputedOlsPass1>,
+) -> SoResult<LinearFit> {
     #[cfg(test)]
     bump_solver_count(|c| c.full_fits += 1);
     let n = comp.x_orig.nrows();
     let p = comp.x_orig.ncols();
-    let intercept_col = comp
-        .is_unweighted
-        .then(|| exact_unit_intercept_column(comp.x_orig))
-        .flatten();
 
-    // Unweighted intercept-only OLS (`X = [1, ..., 1]^T`): reuse exact TwoSum mean & residuals
-    // so constant vectors (e.g. `[1, 1, 1]`) never emit spurious ~1e-16 QR residuals.
+    let mut has_intercept_pre: Option<bool> = None;
+    let mut col_vif_pre: Option<PrecomputedColVifStats> = None;
+    let mut precomputed_rss: Option<f64> = None;
+    let mut intercept_only_p1 = false;
+
     let (rank, coefficients, xtx_pinv, hat_diag, fitted, residuals, shift_y_for_tss) =
-        if comp.is_unweighted && p == 1 && intercept_col == Some(0) {
-            if n <= 1 {
-                return Err(SoError::InsufficientObservations {
-                    context: "linear regression residual degrees of freedom".to_owned(),
-                    required: 2,
-                    actual: n,
-                });
-            }
-            let parts = accurate_mean_and_residuals(comp.y_orig)?;
-            let mu = parts.mean;
-            let residuals = parts.residuals;
-            let inv_n = 1.0 / (n as f64);
-            let xtx_pinv = Mat::from_fn(1, 1, |_, _| inv_n);
-            let hat_diag = vec![inv_n; n];
-            let fitted = vec![mu; n];
-            (
-                1usize,
-                vec![mu],
-                xtx_pinv,
-                hat_diag,
-                fitted,
-                residuals,
-                None,
-            )
-        } else {
-            let exact_shift = intercept_col
-                .and_then(|j0| select_exact_response_shift(comp.y_orig).map(|(s, ys)| (j0, s, ys)));
+        if let Some(p1) = precomputed {
+            has_intercept_pre = Some(p1.has_intercept);
+            col_vif_pre = p1.col_vif_stats;
+            let exact_shift = p1.exact_shift;
             let y_solve_candidate = exact_shift
                 .as_ref()
                 .map_or(comp.y_eff, |(_, _, ys)| ys.as_slice());
+            let shift_val = exact_shift.as_ref().map_or(0.0, |(_, s, _)| *s);
 
-            let (rank, mut coefficients, xtx_pinv, hat_diag, shift_applied) =
-                if let Some((coeffs, xtx_inv, Some(hat))) =
+            #[cfg(test)]
+            bump_solver_count(|c| c.cholesky_attempts += 1);
+
+            let mut fast_solution: Option<(Vec<f64>, Mat<f64>, FusedOlsPass2)> = None;
+            if let Some((gram, projected)) = p1.gram_and_xty
+                && let Some(eq_chol) = EquilibratedChol::try_factor(gram.as_ref())
+                && let Some(mut coeffs) = eq_chol.solve(&projected)
+                && let Some(xtx_inv) = eq_chol.inverse()
+            {
+                let refined_ok = if needs_compensated_refinement(
+                    &eq_chol,
+                    &coeffs,
+                    &projected,
+                    y_solve_candidate,
+                ) {
+                    refine_equilibrated_cholesky_ls(
+                        &eq_chol,
+                        comp.x_eff,
+                        y_solve_candidate,
+                        &mut coeffs,
+                    )?
+                    .is_some()
+                } else {
+                    true
+                };
+                if refined_ok
+                    && let Some(pass2) = eq_chol.hat_diag_and_fitted_residuals(
+                        comp.x_orig,
+                        y_solve_candidate,
+                        &coeffs,
+                        shift_val,
+                    )
+                {
+                    fast_solution = Some((coeffs, xtx_inv, pass2));
+                }
+            }
+
+            if let Some((mut coeffs, xtx_inv, pass2)) = fast_solution {
+                let shift_y_for_tss = if let Some((j0, shift, y_shifted)) = exact_shift {
+                    coeffs[j0] += shift;
+                    Some(y_shifted)
+                } else {
+                    None
+                };
+                precomputed_rss = Some(pass2.rss);
+                (
+                    p,
+                    coeffs,
+                    xtx_inv,
+                    pass2.hat_diag,
+                    pass2.fitted,
+                    pass2.residuals,
+                    shift_y_for_tss,
+                )
+            } else {
+                let mut core = solve_linear_fit_qr_fallback(
+                    comp.x_eff,
+                    comp.y_eff,
+                    y_solve_candidate,
+                    exact_shift.is_some(),
+                )?;
+                let (fitted, residuals, shift_y_for_tss) = finalize_fitted_and_residuals(
+                    comp.x_orig,
+                    comp.y_orig,
+                    &mut core.coefficients,
+                    core.shift_applied,
+                    exact_shift,
+                )?;
+                (
+                    core.rank,
+                    core.coefficients,
+                    core.xtx_pinv,
+                    core.hat_diag,
+                    fitted,
+                    residuals,
+                    shift_y_for_tss,
+                )
+            }
+        } else {
+            let intercept_col = comp
+                .is_unweighted
+                .then(|| exact_unit_intercept_column(comp.x_orig))
+                .flatten();
+
+            // Unweighted intercept-only OLS (`X = [1, ..., 1]^T`): reuse exact TwoSum mean & residuals
+            // so constant vectors (e.g. `[1, 1, 1]`) never emit spurious ~1e-16 QR residuals.
+            if comp.is_unweighted && p == 1 && intercept_col == Some(0) {
+                intercept_only_p1 = true;
+                if n <= 1 {
+                    return Err(SoError::InsufficientObservations {
+                        context: "linear regression residual degrees of freedom".to_owned(),
+                        required: 2,
+                        actual: n,
+                    });
+                }
+                let parts = accurate_mean_and_residuals(comp.y_orig)?;
+                let mu = parts.mean;
+                let residuals = parts.residuals;
+                let inv_n = 1.0 / (n as f64);
+                let xtx_pinv = Mat::from_fn(1, 1, |_, _| inv_n);
+                let hat_diag = vec![inv_n; n];
+                let fitted = vec![mu; n];
+                (
+                    1usize,
+                    vec![mu],
+                    xtx_pinv,
+                    hat_diag,
+                    fitted,
+                    residuals,
+                    None,
+                )
+            } else {
+                let exact_shift = intercept_col.and_then(|j0| {
+                    select_exact_response_shift(comp.y_orig).map(|(s, ys)| (j0, s, ys))
+                });
+                let y_solve_candidate = exact_shift
+                    .as_ref()
+                    .map_or(comp.y_eff, |(_, _, ys)| ys.as_slice());
+
+                let mut core = if let Some((coeffs, xtx_inv, Some(hat))) =
                     try_equilibrated_cholesky_ls(comp.x_eff, y_solve_candidate, true)?
                 {
-                    (p, coeffs, xtx_inv, hat, exact_shift.is_some())
+                    LinearCoreSolution {
+                        rank: p,
+                        coefficients: coeffs,
+                        xtx_pinv: xtx_inv,
+                        hat_diag: hat,
+                        shift_applied: exact_shift.is_some(),
+                    }
                 } else {
-                    let (qr, scales, is_zero) = factor_equilibrated_qr(comp.x_eff, n)?;
-                    let rank = qr.rank();
-                    if rank == 0 {
-                        return Err(SoError::SingularMatrix(
-                            "design matrix has numerical rank 0".to_owned(),
-                        ));
-                    }
-                    if n <= rank {
-                        return Err(SoError::InsufficientObservations {
-                            context: "linear regression residual degrees of freedom".to_owned(),
-                            required: rank + 1,
-                            actual: n,
-                        });
-                    }
-
-                    // Only apply the exact response shift to full-column-rank OLS designs.
-                    let use_shift = exact_shift.is_some() && rank == p;
-                    let rhs = if use_shift {
-                        y_solve_candidate
-                    } else {
-                        comp.y_eff
-                    };
-                    let coefficients = solve_equilibrated_qr_rhs(&qr, &scales, &is_zero, rhs)?;
-                    let xtx_pinv_eq = qr.xtx_pinv()?;
-                    let mut xtx_pinv = Mat::<f64>::zeros(p, p);
-                    for j in 0..p {
-                        if is_zero[j] {
-                            continue;
-                        }
-                        let dj = scales[j];
-                        for i in 0..p {
-                            if is_zero[i] {
-                                continue;
-                            }
-                            let val = (xtx_pinv_eq[(i, j)] / scales[i]) / dj;
-                            if !val.is_finite() {
-                                return Err(SoError::NumericalInstability(
-                                    "equilibrated QR (X'X)^+ unscaling overflowed finite precision"
-                                        .to_owned(),
-                                ));
-                            }
-                            xtx_pinv[(i, j)] = val;
-                        }
-                    }
-                    symmetrize(&mut xtx_pinv)?;
-                    let hat_diag = qr.hat_diag()?;
-                    (rank, coefficients, xtx_pinv, hat_diag, use_shift)
+                    solve_linear_fit_qr_fallback(
+                        comp.x_eff,
+                        comp.y_eff,
+                        y_solve_candidate,
+                        exact_shift.is_some(),
+                    )?
                 };
 
-            let (fitted, residuals, shift_y_for_tss) =
-                if shift_applied && let Some((j0, shift, y_shifted)) = exact_shift {
-                    let fitted_shifted = mat_vec_mul(comp.x_orig, &coefficients)?;
-                    let residuals: Vec<f64> = y_shifted
-                        .iter()
-                        .zip(fitted_shifted.iter())
-                        .map(|(&yi, &fi)| yi - fi)
-                        .collect();
-                    coefficients[j0] += shift;
-                    let fitted: Vec<f64> = fitted_shifted.iter().map(|&fi| fi + shift).collect();
-                    (fitted, residuals, Some(y_shifted))
-                } else {
-                    let fitted = mat_vec_mul(comp.x_orig, &coefficients)?;
-                    let residuals: Vec<f64> = comp
-                        .y_orig
-                        .iter()
-                        .zip(fitted.iter())
-                        .map(|(&yi, &fi)| yi - fi)
-                        .collect();
-                    (fitted, residuals, None)
-                };
+                let (fitted, residuals, shift_y_for_tss) = finalize_fitted_and_residuals(
+                    comp.x_orig,
+                    comp.y_orig,
+                    &mut core.coefficients,
+                    core.shift_applied,
+                    exact_shift,
+                )?;
 
-            (
-                rank,
-                coefficients,
-                xtx_pinv,
-                hat_diag,
-                fitted,
-                residuals,
-                shift_y_for_tss,
-            )
+                (
+                    core.rank,
+                    core.coefficients,
+                    core.xtx_pinv,
+                    core.hat_diag,
+                    fitted,
+                    residuals,
+                    shift_y_for_tss,
+                )
+            }
         };
 
     let n_eff = comp
@@ -1299,14 +3628,20 @@ fn assemble_linear_fit(comp: LinearFitComponents<'_>) -> SoResult<LinearFit> {
         )
     };
     let resid_eff: &[f64] = resid_eff_storage.as_deref().unwrap_or(&residuals);
-    let rss: f64 = resid_eff.iter().map(|&r| r * r).sum();
+    let rss: f64 = if let Some(r) = precomputed_rss {
+        r
+    } else {
+        sum_sq_slice(resid_eff)
+    };
     if !rss.is_finite() {
         return Err(SoError::NumericalInstability(
             "linear regression residual sum of squares overflowed finite precision".to_owned(),
         ));
     }
 
-    let has_intercept = if let Some(w) = &comp.weights {
+    let has_intercept = if let Some(h) = has_intercept_pre {
+        h
+    } else if let Some(w) = &comp.weights {
         crate::utils::has_constant_column_active(comp.x_orig, w)
     } else {
         has_constant_column(comp.x_orig)
@@ -1333,15 +3668,14 @@ fn assemble_linear_fit(comp: LinearFitComponents<'_>) -> SoResult<LinearFit> {
                 .zip(comp.y_orig.iter())
                 .map(|(&wi, &yi)| wi * (yi - y_bar).powi(2))
                 .sum()
-        } else if comp.is_unweighted && p == 1 && intercept_col == Some(0) {
+        } else if intercept_only_p1 {
             rss
         } else {
             let y_tss = shift_y_for_tss.as_deref().unwrap_or(comp.y_eff);
-            let y_bar = y_tss.iter().sum::<f64>() / nf;
-            y_tss.iter().map(|&yi| (yi - y_bar).powi(2)).sum()
+            centered_tss_slice(y_tss, nf)
         }
     } else {
-        comp.y_eff.iter().map(|&yi| yi * yi).sum()
+        sum_sq_slice(comp.y_eff)
     };
 
     if !tss.is_finite() {
@@ -1391,47 +3725,74 @@ fn assemble_linear_fit(comp: LinearFitComponents<'_>) -> SoResult<LinearFit> {
 
     // Influence diagnostics: Cook's distance, externally studentized residuals, DFFITS.
     let mut hat_diag = hat_diag;
-    let mut cooks_distance = Vec::with_capacity(n);
-    let mut studentized_residuals = Vec::with_capacity(n);
-    let mut dffits = Vec::with_capacity(n);
+    let mut cooks_distance = vec![0.0_f64; n];
+    let mut studentized_residuals = vec![0.0_f64; n];
+    let mut dffits = vec![0.0_f64; n];
 
-    for i in 0..n {
-        if comp.weights.as_ref().is_some_and(|w| w[i] == 0.0) {
-            hat_diag[i] = 0.0;
-            cooks_distance.push(0.0);
-            studentized_residuals.push(0.0);
-            dffits.push(0.0);
-            continue;
-        }
-        let ei = resid_eff[i];
-        let hi = hat_diag[i];
-        let om_h = 1.0 - hi;
-        if om_h <= 1e-12 || sigma2 <= 0.0 {
-            cooks_distance.push(0.0);
-            studentized_residuals.push(0.0);
-            dffits.push(0.0);
-            continue;
-        }
-        let cook = (ei * ei / (rf * sigma2)) * (hi / (om_h * om_h));
-        cooks_distance.push(cook);
-
-        let stud = if df_resid > 1.0 {
-            let rss_del = (rss - ei * ei / om_h).max(0.0);
-            let s_del = (rss_del / (df_resid - 1.0)).sqrt();
-            if s_del > 0.0 {
-                ei / (s_del * om_h.sqrt())
-            } else {
-                0.0
-            }
+    let influence_ctx = InfluenceCtx {
+        rf_sigma2: rf * sigma2,
+        sigma2,
+        sigma,
+        rss,
+        df_resid,
+        df_m1: df_resid - 1.0,
+    };
+    let par_influence = n >= OLS_INFLUENCE_PAR_MIN_ROWS
+        && get_global_parallelism() != Par::Seq
+        && rayon::current_num_threads() > 1;
+    if let Some(w) = comp.weights.as_deref() {
+        if par_influence {
+            const INF_CHUNK: usize = 4_096;
+            hat_diag
+                .par_chunks_mut(INF_CHUNK)
+                .zip(resid_eff.par_chunks(INF_CHUNK))
+                .zip(w.par_chunks(INF_CHUNK))
+                .zip(cooks_distance.par_chunks_mut(INF_CHUNK))
+                .zip(studentized_residuals.par_chunks_mut(INF_CHUNK))
+                .zip(dffits.par_chunks_mut(INF_CHUNK))
+                .for_each(|(((((hs, rs), ws), cs), ss), ds)| {
+                    fill_influence_weighted(&influence_ctx, hs, rs, ws, cs, ss, ds);
+                });
         } else {
-            ei / (sigma * om_h.sqrt())
-        };
-        studentized_residuals.push(stud);
-        dffits.push(stud * (hi / om_h).sqrt());
+            fill_influence_weighted(
+                &influence_ctx,
+                &mut hat_diag,
+                resid_eff,
+                w,
+                &mut cooks_distance,
+                &mut studentized_residuals,
+                &mut dffits,
+            );
+        }
+    } else if par_influence {
+        const INF_CHUNK: usize = 4_096;
+        hat_diag
+            .par_chunks(INF_CHUNK)
+            .zip(resid_eff.par_chunks(INF_CHUNK))
+            .zip(cooks_distance.par_chunks_mut(INF_CHUNK))
+            .zip(studentized_residuals.par_chunks_mut(INF_CHUNK))
+            .zip(dffits.par_chunks_mut(INF_CHUNK))
+            .for_each(|((((hs, rs), cs), ss), ds)| {
+                fill_influence_unweighted(&influence_ctx, hs, rs, cs, ss, ds);
+            });
+    } else {
+        fill_influence_unweighted(
+            &influence_ctx,
+            &hat_diag,
+            resid_eff,
+            &mut cooks_distance,
+            &mut studentized_residuals,
+            &mut dffits,
+        );
     }
 
     let xtx_inv_opt = (comp.is_unweighted && rank == p).then_some(xtx_pinv.as_ref());
-    let vif = compute_vif(comp.x_orig, xtx_inv_opt, has_intercept)?;
+    let vif = compute_vif(
+        comp.x_orig,
+        xtx_inv_opt,
+        has_intercept,
+        col_vif_pre.as_ref(),
+    )?;
 
     let rss_per_n = (rss / nf).max(1e-300);
     let log_likelihood =
@@ -1496,19 +3857,52 @@ impl OlsModel {
     /// Returns [`SoError`] on dimension mismatch, non-finite inputs, zero-rank design, or
     /// insufficient observations ($n \le \operatorname{rank}(X)$).
     pub fn fit(x: MatRef<'_, f64>, y: &[f64], col_names: Option<&[String]>) -> SoResult<LinearFit> {
-        let (_, p) = validate_xy("OlsModel::fit", x, y)?;
+        let n = x.nrows();
+        let p = x.ncols();
+        if n == 0 || p == 0 {
+            return Err(SoError::InvalidInput(format!(
+                "OlsModel::fit: design matrix must be non-empty, got {n}x{p}"
+            )));
+        }
+        if y.len() != n {
+            return Err(SoError::DimensionMismatch {
+                context: "OlsModel::fit response y".to_owned(),
+                expected: n,
+                actual: y.len(),
+            });
+        }
+        if p < 2 || n < 4 * p {
+            validate_finite_mat("x", x)?;
+            validate_finite_slice("y", y)?;
+            let names = resolve_col_names(p, col_names)?;
+            return assemble_linear_fit(LinearFitComponents {
+                x_orig: x,
+                y_orig: y,
+                x_eff: x,
+                y_eff: y,
+                is_unweighted: true,
+                col_names: names,
+                weights: None,
+                log_lik_adjust: 0.0,
+                encoding: None,
+            });
+        }
+        let pass1 = prepare_ols_pass1(x, y)?;
         let names = resolve_col_names(p, col_names)?;
-        assemble_linear_fit(LinearFitComponents {
-            x_orig: x,
-            y_orig: y,
-            x_eff: x,
-            y_eff: y,
-            is_unweighted: true,
-            col_names: names,
-            weights: None,
-            log_lik_adjust: 0.0,
-            encoding: None,
-        })
+        assemble_linear_fit_with_pass1(
+            LinearFitComponents {
+                x_orig: x,
+                y_orig: y,
+                x_eff: x,
+                y_eff: y,
+                is_unweighted: true,
+                col_names: names,
+                weights: None,
+                log_lik_adjust: 0.0,
+                encoding: None,
+            },
+            Some(pass1),
+        )
     }
 
     /// Parse a Wilkinson–Rogers `formula`, materialize it against `table`, and fit OLS.
@@ -1531,17 +3925,28 @@ impl OlsModel {
             )
         })?;
         let y = col_to_vec(y_col.as_ref());
-        assemble_linear_fit(LinearFitComponents {
-            x_orig: dm.x.as_ref(),
-            y_orig: &y,
-            x_eff: dm.x.as_ref(),
-            y_eff: &y,
-            is_unweighted: true,
-            col_names: dm.col_names,
-            weights: None,
-            log_lik_adjust: 0.0,
-            encoding: Some(dm.encoding),
-        })
+        let x_ref = dm.x.as_ref();
+        let n = x_ref.nrows();
+        let p = x_ref.ncols();
+        let precomputed = if p >= 2 && n >= 4 * p {
+            Some(prepare_ols_pass1(x_ref, &y)?)
+        } else {
+            None
+        };
+        assemble_linear_fit_with_pass1(
+            LinearFitComponents {
+                x_orig: x_ref,
+                y_orig: &y,
+                x_eff: x_ref,
+                y_eff: &y,
+                is_unweighted: true,
+                col_names: dm.col_names,
+                weights: None,
+                log_lik_adjust: 0.0,
+                encoding: Some(dm.encoding),
+            },
+            precomputed,
+        )
     }
 
     /// Estimate a single full-column-rank OLS coefficient and its root-aligned signed

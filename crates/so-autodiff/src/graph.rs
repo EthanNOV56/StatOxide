@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use so_core::{SoError, SoResult, validate_finite_slice};
 use so_linalg::{
-    Mat, MatRef, cholesky_packed_lower_in_place, l2_norm, mat_to_row_major, packed_lower_len,
-    symmetrize, trsv_packed_lower_in_place, trsv_packed_lower_t_in_place, validate_finite_mat,
+    Mat, MatRef, cholesky_packed_lower_in_place, dot, l2_norm, mat_ref_row_major, mat_to_row_major,
+    mat_vec_mul_into, mat_vec_update, packed_lower_len, symmetrize, trsv_packed_lower_in_place,
+    trsv_packed_lower_t_in_place, validate_finite_mat,
 };
 use so_special::NeumaierSum;
 
@@ -301,6 +302,7 @@ enum CompiledOp {
         sigma: usize,
         x_start: usize,
         y_start: usize,
+        cache_start: usize,
         n_obs: usize,
         n_feat: usize,
     },
@@ -308,6 +310,7 @@ enum CompiledOp {
         beta_start: usize,
         x_start: usize,
         y_start: usize,
+        cache_start: usize,
         n_obs: usize,
         n_feat: usize,
     },
@@ -927,6 +930,8 @@ impl GraphBuilder {
         let mut f64_pool = Vec::new();
         let mut max_vec_dim = 0usize;
         let mut max_chol_packed = 0usize;
+        let mut max_linear_feat = 0usize;
+        let mut linear_cache_len = 0usize;
 
         for id in 0..total {
             if !reachable[id] {
@@ -1098,11 +1103,15 @@ impl GraphBuilder {
                     f64_pool.extend_from_slice(x_row_major);
                     let y_start = f64_pool.len();
                     f64_pool.extend_from_slice(y);
+                    let cache_start = linear_cache_len;
+                    linear_cache_len += *n_obs + 1;
+                    max_linear_feat = max_linear_feat.max(*n_feat);
                     CompiledOp::LinearNormalLogpdfSum {
                         beta_start,
                         sigma: map_var(*sigma, &remap)?,
                         x_start,
                         y_start,
+                        cache_start,
                         n_obs: *n_obs,
                         n_feat: *n_feat,
                     }
@@ -1122,10 +1131,14 @@ impl GraphBuilder {
                     f64_pool.extend_from_slice(x_row_major);
                     let y_start = f64_pool.len();
                     f64_pool.extend_from_slice(y);
+                    let cache_start = linear_cache_len;
+                    linear_cache_len += *n_obs;
+                    max_linear_feat = max_linear_feat.max(*n_feat);
                     CompiledOp::LinearBernoulliLogitLogpmfSum {
                         beta_start,
                         x_start,
                         y_start,
+                        cache_start,
                         n_obs: *n_obs,
                         n_feat: *n_feat,
                     }
@@ -1153,6 +1166,8 @@ impl GraphBuilder {
             output_node,
             max_vec_dim,
             max_chol_packed,
+            max_linear_feat,
+            linear_cache_len,
         })
     }
 }
@@ -1275,6 +1290,11 @@ pub struct EvalWorkspace {
     dual_vec_b: Vec<Dual>,
     dual_chol_l: Vec<Dual>,
     dual_chol_l_bar: Vec<Dual>,
+    linear_beta: Vec<f64>,
+    linear_grad: Vec<f64>,
+    linear_cache: Vec<f64>,
+    dual_lin_val: Vec<f64>,
+    dual_lin_deriv: Vec<f64>,
 }
 
 impl EvalWorkspace {
@@ -1303,6 +1323,19 @@ impl EvalWorkspace {
             self.hvp_out.capacity(),
         )
     }
+
+    /// Capacities of pre-allocated fused linear-op scratch buffers for zero-reallocation tests.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn linear_buffer_capacities(&self) -> (usize, usize, usize, usize, usize) {
+        (
+            self.linear_beta.capacity(),
+            self.linear_grad.capacity(),
+            self.linear_cache.capacity(),
+            self.dual_lin_val.capacity(),
+            self.dual_lin_deriv.capacity(),
+        )
+    }
 }
 
 /// Compiled static reverse-mode autodiff graph.
@@ -1321,6 +1354,8 @@ pub struct CompiledGraph {
     output_node: usize,
     max_vec_dim: usize,
     max_chol_packed: usize,
+    max_linear_feat: usize,
+    linear_cache_len: usize,
 }
 
 impl CompiledGraph {
@@ -1423,6 +1458,11 @@ impl CompiledGraph {
             dual_vec_b: vec![Dual::constant(0.0); self.max_vec_dim],
             dual_chol_l: vec![Dual::constant(0.0); self.max_chol_packed],
             dual_chol_l_bar: vec![Dual::constant(0.0); self.max_chol_packed],
+            linear_beta: vec![0.0_f64; self.max_linear_feat],
+            linear_grad: vec![0.0_f64; self.max_linear_feat],
+            linear_cache: vec![0.0_f64; self.linear_cache_len],
+            dual_lin_val: vec![0.0_f64; self.linear_cache_len],
+            dual_lin_deriv: vec![0.0_f64; self.linear_cache_len],
         }
     }
 
@@ -1558,6 +1598,8 @@ impl CompiledGraph {
         let values = &mut ws.values;
         let vec_a = &mut ws.vec_a;
         let chol_l = &mut ws.chol_l;
+        let linear_beta = &mut ws.linear_beta;
+        let linear_cache = &mut ws.linear_cache;
 
         for (node_idx, &op) in self.nodes.iter().enumerate() {
             let val = match op {
@@ -1767,6 +1809,7 @@ impl CompiledGraph {
                     sigma,
                     x_start,
                     y_start,
+                    cache_start,
                     n_obs,
                     n_feat,
                 } => {
@@ -1779,38 +1822,49 @@ impl CompiledGraph {
                     let beta_vars = &self.var_pool[beta_start..beta_start + n_feat];
                     let x_data = &self.f64_pool[x_start..x_start + n_obs * n_feat];
                     let y_data = &self.f64_pool[y_start..y_start + n_obs];
-                    let mut q = 0.0_f64;
-                    for (i, &yi) in y_data.iter().enumerate() {
-                        let row = &x_data[i * n_feat..(i + 1) * n_feat];
-                        let mut pred = 0.0_f64;
-                        for (&xij, &b_idx) in row.iter().zip(beta_vars.iter()) {
-                            pred += xij * values[b_idx];
-                        }
-                        let r = pred - yi;
-                        q += r * r;
+                    let beta_buf = &mut linear_beta[..n_feat];
+                    for (slot, &b_idx) in beta_buf.iter_mut().zip(beta_vars.iter()) {
+                        *slot = values[b_idx];
                     }
-                    let nf = n_obs as f64;
+                    let cache_slice = &mut linear_cache[cache_start..cache_start + n_obs + 1];
+                    let (z_cache, q_slot) = cache_slice.split_at_mut(n_obs);
+                    gemv_row_major_into(x_data, n_obs, n_feat, beta_buf, z_cache)?;
                     let inv_s = 1.0 / s;
-                    -nf * (HALF_LN_2PI + s.ln()) - 0.5 * q * inv_s * inv_s
+                    let use_mul = inv_s.is_finite() && inv_s >= f64::MIN_POSITIVE;
+                    let mut q_acc = NeumaierSum::new();
+                    for (slot, &yi) in z_cache.iter_mut().zip(y_data.iter()) {
+                        let r = *slot - yi;
+                        let z = if use_mul { r * inv_s } else { r / s };
+                        *slot = z;
+                        q_acc.add(z * z);
+                    }
+                    let q_z = q_acc.sum();
+                    q_slot[0] = q_z;
+                    let nf = n_obs as f64;
+                    -nf * (HALF_LN_2PI + s.ln()) - 0.5 * q_z
                 }
                 CompiledOp::LinearBernoulliLogitLogpmfSum {
                     beta_start,
                     x_start,
                     y_start,
+                    cache_start,
                     n_obs,
                     n_feat,
                 } => {
                     let beta_vars = &self.var_pool[beta_start..beta_start + n_feat];
                     let x_data = &self.f64_pool[x_start..x_start + n_obs * n_feat];
                     let y_data = &self.f64_pool[y_start..y_start + n_obs];
+                    let beta_buf = &mut linear_beta[..n_feat];
+                    for (slot, &b_idx) in beta_buf.iter_mut().zip(beta_vars.iter()) {
+                        *slot = values[b_idx];
+                    }
+                    let cache = &mut linear_cache[cache_start..cache_start + n_obs];
+                    gemv_row_major_into(x_data, n_obs, n_feat, beta_buf, cache)?;
                     let mut acc = NeumaierSum::new();
-                    for (i, &yi) in y_data.iter().enumerate() {
-                        let row = &x_data[i * n_feat..(i + 1) * n_feat];
-                        let mut eta = 0.0_f64;
-                        for (&xij, &b_idx) in row.iter().zip(beta_vars.iter()) {
-                            eta += xij * values[b_idx];
-                        }
-                        acc.add(yi * eta - so_special::softplus(eta));
+                    for (slot, &yi) in cache.iter_mut().zip(y_data.iter()) {
+                        let (ll_i, resid_i) = bernoulli_logit_logpmf_and_resid(*slot, yi);
+                        acc.add(ll_i);
+                        *slot = resid_i;
                     }
                     acc.sum()
                 }
@@ -1838,6 +1892,8 @@ impl CompiledGraph {
         let vec_b = &mut ws.vec_b;
         let chol_l = &mut ws.chol_l;
         let chol_l_bar = &mut ws.chol_l_bar;
+        let linear_grad = &mut ws.linear_grad;
+        let linear_cache = &ws.linear_cache;
 
         for node_idx in (0..self.nodes.len()).rev() {
             let adj = adjoints[node_idx];
@@ -2069,53 +2125,50 @@ impl CompiledGraph {
                     beta_start,
                     sigma,
                     x_start,
-                    y_start,
+                    y_start: _,
+                    cache_start,
                     n_obs,
                     n_feat,
                 } => {
                     let beta_vars = &self.var_pool[beta_start..beta_start + n_feat];
                     let x_data = &self.f64_pool[x_start..x_start + n_obs * n_feat];
-                    let y_data = &self.f64_pool[y_start..y_start + n_obs];
+                    let z_cache = &linear_cache[cache_start..cache_start + n_obs];
+                    let q_z = linear_cache[cache_start + n_obs];
                     let nf = n_obs as f64;
-                    let inv_s = 1.0 / values[sigma];
-                    let inv_s2 = inv_s * inv_s;
-                    let scale = -adj * inv_s2;
-                    let mut q = 0.0_f64;
-                    for (i, &yi) in y_data.iter().enumerate() {
-                        let row = &x_data[i * n_feat..(i + 1) * n_feat];
-                        let mut pred = 0.0_f64;
-                        for (&xij, &b_idx) in row.iter().zip(beta_vars.iter()) {
-                            pred += xij * values[b_idx];
+                    let s = values[sigma];
+                    let inv_s_adj = adj / s;
+                    let grad_buf = &mut linear_grad[..n_feat];
+                    if inv_s_adj.is_finite() && (inv_s_adj != 0.0 || adj == 0.0) {
+                        gemv_row_major_t_into(
+                            x_data, n_obs, n_feat, -inv_s_adj, z_cache, grad_buf,
+                        )?;
+                        for (&b_idx, &g) in beta_vars.iter().zip(grad_buf.iter()) {
+                            adjoints[b_idx] += g;
                         }
-                        let r = pred - yi;
-                        q += r * r;
-                        let w = scale * r;
-                        for (&xij, &b_idx) in row.iter().zip(beta_vars.iter()) {
-                            adjoints[b_idx] += w * xij;
+                        adjoints[sigma] += inv_s_adj * (-nf + q_z);
+                    } else {
+                        gemv_row_major_t_into(x_data, n_obs, n_feat, -adj, z_cache, grad_buf)?;
+                        for (&b_idx, &g) in beta_vars.iter().zip(grad_buf.iter()) {
+                            adjoints[b_idx] += g / s;
                         }
+                        adjoints[sigma] += (adj * (-nf + q_z)) / s;
                     }
-                    adjoints[sigma] += adj * (-nf + q * inv_s2) * inv_s;
                 }
                 CompiledOp::LinearBernoulliLogitLogpmfSum {
                     beta_start,
                     x_start,
-                    y_start,
+                    y_start: _,
+                    cache_start,
                     n_obs,
                     n_feat,
                 } => {
                     let beta_vars = &self.var_pool[beta_start..beta_start + n_feat];
                     let x_data = &self.f64_pool[x_start..x_start + n_obs * n_feat];
-                    let y_data = &self.f64_pool[y_start..y_start + n_obs];
-                    for (i, &yi) in y_data.iter().enumerate() {
-                        let row = &x_data[i * n_feat..(i + 1) * n_feat];
-                        let mut eta = 0.0_f64;
-                        for (&xij, &b_idx) in row.iter().zip(beta_vars.iter()) {
-                            eta += xij * values[b_idx];
-                        }
-                        let w = adj * (yi - so_special::expit(eta));
-                        for (&xij, &b_idx) in row.iter().zip(beta_vars.iter()) {
-                            adjoints[b_idx] += w * xij;
-                        }
+                    let resid_cache = &linear_cache[cache_start..cache_start + n_obs];
+                    let grad_buf = &mut linear_grad[..n_feat];
+                    gemv_row_major_t_into(x_data, n_obs, n_feat, adj, resid_cache, grad_buf)?;
+                    for (&b_idx, &g) in beta_vars.iter().zip(grad_buf.iter()) {
+                        adjoints[b_idx] += g;
                     }
                 }
             }
@@ -2144,6 +2197,10 @@ impl CompiledGraph {
         let dvals = &mut ws.dual_vals;
         let dvec_a = &mut ws.dual_vec_a;
         let dchol_l = &mut ws.dual_chol_l;
+        let lin_beta_val = &mut ws.linear_beta;
+        let lin_beta_deriv = &mut ws.linear_grad;
+        let dual_lin_val = &mut ws.dual_lin_val;
+        let dual_lin_deriv = &mut ws.dual_lin_deriv;
 
         for (node_idx, &op) in self.nodes.iter().enumerate() {
             let val = match op {
@@ -2345,6 +2402,7 @@ impl CompiledGraph {
                     sigma,
                     x_start,
                     y_start,
+                    cache_start,
                     n_obs,
                     n_feat,
                 } => {
@@ -2358,40 +2416,94 @@ impl CompiledGraph {
                     let beta_vars = &self.var_pool[beta_start..beta_start + n_feat];
                     let x_data = &self.f64_pool[x_start..x_start + n_obs * n_feat];
                     let y_data = &self.f64_pool[y_start..y_start + n_obs];
-                    let mut q = Dual::constant(0.0);
-                    for (i, &yi) in y_data.iter().enumerate() {
-                        let row = &x_data[i * n_feat..(i + 1) * n_feat];
-                        let mut pred = Dual::constant(0.0);
-                        for (&xij, &b_idx) in row.iter().zip(beta_vars.iter()) {
-                            pred += dvals[b_idx] * xij;
-                        }
-                        q += (pred - yi).square();
+                    let bv = &mut lin_beta_val[..n_feat];
+                    let bd = &mut lin_beta_deriv[..n_feat];
+                    for ((sv, sd), &b_idx) in bv.iter_mut().zip(bd.iter_mut()).zip(beta_vars.iter())
+                    {
+                        let db = dvals[b_idx];
+                        *sv = db.val;
+                        *sd = db.deriv;
                     }
+                    let (zv_cache, qv_slot) =
+                        dual_lin_val[cache_start..cache_start + n_obs + 1].split_at_mut(n_obs);
+                    let (zd_cache, qd_slot) =
+                        dual_lin_deriv[cache_start..cache_start + n_obs + 1].split_at_mut(n_obs);
+                    gemv_row_major_into(x_data, n_obs, n_feat, bv, zv_cache)?;
+                    if bd.iter().all(|&v| v == 0.0) {
+                        zd_cache.fill(0.0);
+                    } else {
+                        gemv_row_major_into(x_data, n_obs, n_feat, bd, zd_cache)?;
+                    }
+                    let inv_sv = 1.0 / s.val;
+                    let use_mul = inv_sv.is_finite() && inv_sv >= f64::MIN_POSITIVE;
+                    let mut q_val = NeumaierSum::new();
+                    let mut q_deriv = NeumaierSum::new();
+                    for ((pv, pd), &yi) in zv_cache
+                        .iter_mut()
+                        .zip(zd_cache.iter_mut())
+                        .zip(y_data.iter())
+                    {
+                        let rv = *pv - yi;
+                        let rd = *pd;
+                        let (zv, zd) = if use_mul {
+                            let zv = rv * inv_sv;
+                            let zd = (rd - zv * s.deriv) * inv_sv;
+                            (zv, zd)
+                        } else {
+                            let zv = rv / s.val;
+                            let zd = (rd - zv * s.deriv) / s.val;
+                            (zv, zd)
+                        };
+                        *pv = zv;
+                        *pd = zd;
+                        q_val.add(zv * zv);
+                        q_deriv.add(2.0 * zv * zd);
+                    }
+                    let q_z = Dual::new(q_val.sum(), q_deriv.sum());
+                    qv_slot[0] = q_z.val;
+                    qd_slot[0] = q_z.deriv;
                     let nf = n_obs as f64;
-                    let inv_s = s.recip();
-                    let inv_s2 = inv_s.square();
-                    -(s.ln() + HALF_LN_2PI) * nf - q * inv_s2 * 0.5
+                    -(s.ln() + HALF_LN_2PI) * nf - q_z * 0.5
                 }
                 CompiledOp::LinearBernoulliLogitLogpmfSum {
                     beta_start,
                     x_start,
                     y_start,
+                    cache_start,
                     n_obs,
                     n_feat,
                 } => {
                     let beta_vars = &self.var_pool[beta_start..beta_start + n_feat];
                     let x_data = &self.f64_pool[x_start..x_start + n_obs * n_feat];
                     let y_data = &self.f64_pool[y_start..y_start + n_obs];
-                    let mut acc = Dual::constant(0.0);
-                    for (i, &yi) in y_data.iter().enumerate() {
-                        let row = &x_data[i * n_feat..(i + 1) * n_feat];
-                        let mut eta = Dual::constant(0.0);
-                        for (&xij, &b_idx) in row.iter().zip(beta_vars.iter()) {
-                            eta += dvals[b_idx] * xij;
-                        }
-                        acc += eta * yi - eta.softplus();
+                    let bv = &mut lin_beta_val[..n_feat];
+                    let bd = &mut lin_beta_deriv[..n_feat];
+                    for ((sv, sd), &b_idx) in bv.iter_mut().zip(bd.iter_mut()).zip(beta_vars.iter())
+                    {
+                        let db = dvals[b_idx];
+                        *sv = db.val;
+                        *sd = db.deriv;
                     }
-                    acc
+                    let eta_v = &mut dual_lin_val[cache_start..cache_start + n_obs];
+                    let eta_d = &mut dual_lin_deriv[cache_start..cache_start + n_obs];
+                    gemv_row_major_into(x_data, n_obs, n_feat, bv, eta_v)?;
+                    if bd.iter().all(|&v| v == 0.0) {
+                        eta_d.fill(0.0);
+                    } else {
+                        gemv_row_major_into(x_data, n_obs, n_feat, bd, eta_d)?;
+                    }
+                    let mut ll_val = NeumaierSum::new();
+                    let mut ll_deriv = NeumaierSum::new();
+                    for ((sv, sd), &yi) in eta_v.iter_mut().zip(eta_d.iter_mut()).zip(y_data.iter())
+                    {
+                        let (ll_i, resid_i) =
+                            bernoulli_logit_logpmf_and_resid_dual(Dual::new(*sv, *sd), yi);
+                        ll_val.add(ll_i.val);
+                        ll_deriv.add(ll_i.deriv);
+                        *sv = resid_i.val;
+                        *sd = resid_i.deriv;
+                    }
+                    Dual::new(ll_val.sum(), ll_deriv.sum())
                 }
             };
 
@@ -2419,6 +2531,10 @@ impl CompiledGraph {
         let dvec_b = &mut ws.dual_vec_b;
         let dchol_l = &mut ws.dual_chol_l;
         let dchol_l_bar = &mut ws.dual_chol_l_bar;
+        let lin_grad_val = &mut ws.linear_beta;
+        let lin_grad_deriv = &mut ws.linear_grad;
+        let dual_lin_val = &ws.dual_lin_val;
+        let dual_lin_deriv = &ws.dual_lin_deriv;
 
         for node_idx in (0..self.nodes.len()).rev() {
             let adj = dadjs[node_idx];
@@ -2665,53 +2781,81 @@ impl CompiledGraph {
                     beta_start,
                     sigma,
                     x_start,
-                    y_start,
+                    y_start: _,
+                    cache_start,
                     n_obs,
                     n_feat,
                 } => {
                     let beta_vars = &self.var_pool[beta_start..beta_start + n_feat];
                     let x_data = &self.f64_pool[x_start..x_start + n_obs * n_feat];
-                    let y_data = &self.f64_pool[y_start..y_start + n_obs];
+                    let zv = &dual_lin_val[cache_start..cache_start + n_obs];
+                    let zd = &dual_lin_deriv[cache_start..cache_start + n_obs];
+                    let q_z = Dual::new(
+                        dual_lin_val[cache_start + n_obs],
+                        dual_lin_deriv[cache_start + n_obs],
+                    );
                     let nf = n_obs as f64;
-                    let inv_s = dvals[sigma].recip();
-                    let inv_s2 = inv_s.square();
-                    let scale = -adj * inv_s2;
-                    let mut q = Dual::constant(0.0);
-                    for (i, &yi) in y_data.iter().enumerate() {
-                        let row = &x_data[i * n_feat..(i + 1) * n_feat];
-                        let mut pred = Dual::constant(0.0);
-                        for (&xij, &b_idx) in row.iter().zip(beta_vars.iter()) {
-                            pred += dvals[b_idx] * xij;
+                    let s = dvals[sigma];
+                    let inv_sv = 1.0 / s.val;
+                    let gv = &mut lin_grad_val[..n_feat];
+                    let gd = &mut lin_grad_deriv[..n_feat];
+                    let need_gd = adj.val != 0.0 && !zd.iter().all(|&v| v == 0.0);
+                    if inv_sv.is_finite() && inv_sv >= f64::MIN_POSITIVE {
+                        gemv_row_major_t_into(x_data, n_obs, n_feat, inv_sv, zv, gv)?;
+                        if need_gd {
+                            gemv_row_major_t_into(x_data, n_obs, n_feat, inv_sv, zd, gd)?;
+                        } else {
+                            gd.fill(0.0);
                         }
-                        let r = pred - yi;
-                        q += r.square();
-                        let w = scale * r;
-                        for (&xij, &b_idx) in row.iter().zip(beta_vars.iter()) {
-                            dadjs[b_idx] += w * xij;
+                        let s_ratio = s.deriv * inv_sv;
+                        for ((&b_idx, &g_v), &g_d) in beta_vars.iter().zip(gv.iter()).zip(gd.iter())
+                        {
+                            let q_j = Dual::new(g_v, g_d - g_v * s_ratio);
+                            dadjs[b_idx] -= adj * q_j;
+                        }
+                    } else {
+                        gemv_row_major_t_into(x_data, n_obs, n_feat, 1.0, zv, gv)?;
+                        if need_gd {
+                            gemv_row_major_t_into(x_data, n_obs, n_feat, 1.0, zd, gd)?;
+                        } else {
+                            gd.fill(0.0);
+                        }
+                        for ((&b_idx, &g_v), &g_d) in beta_vars.iter().zip(gv.iter()).zip(gd.iter())
+                        {
+                            let g_dual = Dual::new(g_v, g_d);
+                            let q_j = g_dual / s;
+                            let contrib = if q_j.is_finite() {
+                                adj * q_j
+                            } else {
+                                (adj * g_dual) / s
+                            };
+                            dadjs[b_idx] -= contrib;
                         }
                     }
-                    dadjs[sigma] += adj * (q * inv_s2 - nf) * inv_s;
+                    dadjs[sigma] += (adj * (q_z - nf)) / s;
                 }
                 CompiledOp::LinearBernoulliLogitLogpmfSum {
                     beta_start,
                     x_start,
-                    y_start,
+                    y_start: _,
+                    cache_start,
                     n_obs,
                     n_feat,
                 } => {
                     let beta_vars = &self.var_pool[beta_start..beta_start + n_feat];
                     let x_data = &self.f64_pool[x_start..x_start + n_obs * n_feat];
-                    let y_data = &self.f64_pool[y_start..y_start + n_obs];
-                    for (i, &yi) in y_data.iter().enumerate() {
-                        let row = &x_data[i * n_feat..(i + 1) * n_feat];
-                        let mut eta = Dual::constant(0.0);
-                        for (&xij, &b_idx) in row.iter().zip(beta_vars.iter()) {
-                            eta += dvals[b_idx] * xij;
-                        }
-                        let w = adj * (Dual::constant(yi) - eta.expit());
-                        for (&xij, &b_idx) in row.iter().zip(beta_vars.iter()) {
-                            dadjs[b_idx] += w * xij;
-                        }
+                    let rv = &dual_lin_val[cache_start..cache_start + n_obs];
+                    let rd = &dual_lin_deriv[cache_start..cache_start + n_obs];
+                    let gv = &mut lin_grad_val[..n_feat];
+                    let gd = &mut lin_grad_deriv[..n_feat];
+                    gemv_row_major_t_into(x_data, n_obs, n_feat, 1.0, rv, gv)?;
+                    if adj.val != 0.0 && !rd.iter().all(|&v| v == 0.0) {
+                        gemv_row_major_t_into(x_data, n_obs, n_feat, 1.0, rd, gd)?;
+                    } else {
+                        gd.fill(0.0);
+                    }
+                    for ((&b_idx, &g_v), &g_d) in beta_vars.iter().zip(gv.iter()).zip(gd.iter()) {
+                        dadjs[b_idx] += Dual::new(adj.val * g_v, adj.deriv * g_v + adj.val * g_d);
                     }
                 }
             }
@@ -2725,6 +2869,287 @@ impl CompiledGraph {
             }
         }
         Ok(())
+    }
+}
+
+// =============================================================================
+// Fused linear-GLM zero-allocation GEMV & link kernels (f64 & Dual)
+// =============================================================================
+
+/// Row block size matching LinearSpan's single-pass checked AVX2+FMA stack staging limit.
+const GEMV_ROW_BLOCK: usize = 1024;
+
+/// Single-`exp`, branch-minimized, cancellation-free evaluation of both
+/// `ll_i = y_i * eta - softplus(eta)` and `resid_i = y_i - expit(eta)`.
+#[inline]
+fn bernoulli_logit_logpmf_and_resid(eta: f64, y: f64) -> (f64, f64) {
+    let a = eta.abs();
+    let (sp_tail, q) = if a > 37.0 {
+        if a > 746.0 {
+            (0.0, 0.0)
+        } else {
+            let e = (-a).exp();
+            // For |eta| > 37, exp(-|eta|) < f64::EPSILON / 2, so ln_1p(e) == e
+            // and e / (1 + e) == e to 0 ULP.
+            (e, e)
+        }
+    } else {
+        let e = (-a).exp();
+        (e.ln_1p(), e / (1.0 + e))
+    };
+    let non_neg = eta >= 0.0;
+    let coeff = if non_neg { y - 1.0 } else { y };
+    let ll_i = coeff * eta - sp_tail;
+    let resid_i = if non_neg { coeff + q } else { coeff - q };
+    (ll_i, resid_i)
+}
+
+/// Dual-number counterpart of [`bernoulli_logit_logpmf_and_resid`] computing both
+/// `y * eta - softplus(eta)` and `y - expit(eta)` from a single `exp(-|eta.val|)`.
+#[inline]
+fn bernoulli_logit_logpmf_and_resid_dual(eta: Dual, y: f64) -> (Dual, Dual) {
+    let a = eta.val.abs();
+    let (sp_tail, q, pq) = if a > 37.0 {
+        if a > 746.0 {
+            (0.0, 0.0, 0.0)
+        } else {
+            let e = (-a).exp();
+            // For |eta| > 37, 1 + e == 1 to 0 ULP, so e / (1 + e)^2 == e.
+            (e, e, e)
+        }
+    } else {
+        let e = (-a).exp();
+        let inv = 1.0 / (1.0 + e);
+        let q = e * inv;
+        (e.ln_1p(), q, q * inv)
+    };
+    let non_neg = eta.val >= 0.0;
+    let coeff = if non_neg { y - 1.0 } else { y };
+    let ll_val = coeff * eta.val - sp_tail;
+    let resid_val = if non_neg { coeff + q } else { coeff - q };
+    let ll = Dual::new(ll_val, resid_val * eta.deriv);
+    let resid = Dual::new(resid_val, -pq * eta.deriv);
+    (ll, resid)
+}
+
+/// Contiguous row-major fallback `out = X * v` in plain IEEE-754 arithmetic
+/// (zero `f64::mul_add`), used when LinearSpan's exact range replay rejects
+/// benign underflow of tiny nonzero products to `0.0`.
+#[cold]
+fn gemv_row_major_fallback(x_data: &[f64], n_feat: usize, v: &[f64], out: &mut [f64]) {
+    if n_feat == 0 {
+        out.fill(0.0);
+        return;
+    }
+    let (v4, v_rem) = v.as_chunks::<4>();
+    for (dst, row) in out.iter_mut().zip(x_data.chunks_exact(n_feat)) {
+        let (r4, r_rem) = row.as_chunks::<4>();
+        let mut s0 = 0.0_f64;
+        let mut s1 = 0.0_f64;
+        let mut s2 = 0.0_f64;
+        let mut s3 = 0.0_f64;
+        for (rc, vc) in r4.iter().zip(v4.iter()) {
+            s0 += rc[0] * vc[0];
+            s1 += rc[1] * vc[1];
+            s2 += rc[2] * vc[2];
+            s3 += rc[3] * vc[3];
+        }
+        let mut rem = 0.0_f64;
+        for (&xij, &vj) in r_rem.iter().zip(v_rem.iter()) {
+            rem += xij * vj;
+        }
+        *dst = ((s0 + s1) + (s2 + s3)) + rem;
+    }
+}
+
+/// Zero-allocation contiguous row-major matrix-vector product `out = X * v`
+/// for finite row-major `x_data` (`n_obs x n_feat`) and finite `v` (`n_feat`).
+fn gemv_row_major_into(
+    x_data: &[f64],
+    n_obs: usize,
+    n_feat: usize,
+    v: &[f64],
+    out: &mut [f64],
+) -> SoResult<()> {
+    match n_feat {
+        0 => {
+            out.fill(0.0);
+            Ok(())
+        }
+        1 => {
+            let b0 = v[0];
+            for (dst, &x0) in out.iter_mut().zip(x_data.iter()) {
+                *dst = x0 * b0;
+            }
+            Ok(())
+        }
+        2 => {
+            let (b0, b1) = (v[0], v[1]);
+            for (dst, row) in out.iter_mut().zip(x_data.as_chunks::<2>().0) {
+                *dst = row[0] * b0 + row[1] * b1;
+            }
+            Ok(())
+        }
+        3 => {
+            let (b0, b1, b2) = (v[0], v[1], v[2]);
+            for (dst, row) in out.iter_mut().zip(x_data.as_chunks::<3>().0) {
+                *dst = (row[0] * b0 + row[1] * b1) + row[2] * b2;
+            }
+            Ok(())
+        }
+        _ => {
+            let mut row_start = 0usize;
+            while row_start < n_obs {
+                let row_end = (row_start + GEMV_ROW_BLOCK).min(n_obs);
+                let chunk_rows = row_end - row_start;
+                let x_slice = &x_data[row_start * n_feat..row_end * n_feat];
+                let out_slice = &mut out[row_start..row_end];
+                let x_mat = mat_ref_row_major(x_slice, chunk_rows, n_feat)?;
+                match mat_vec_mul_into(x_mat, v, out_slice) {
+                    Ok(()) => {}
+                    Err(SoError::NumericalInstability(_)) => {
+                        gemv_row_major_fallback(x_slice, n_feat, v, out_slice);
+                    }
+                    Err(err) => return Err(err),
+                }
+                row_start = row_end;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Contiguous row-major transposed fallback `out = alpha * X^T * w` in plain IEEE-754
+/// arithmetic (zero `f64::mul_add`), used when `n_obs < 4` or when LinearSpan's exact
+/// range replay rejects benign underflow of tiny nonzero products to `0.0`.
+fn gemv_row_major_t_fallback(
+    x_data: &[f64],
+    n_feat: usize,
+    alpha: f64,
+    w: &[f64],
+    out: &mut [f64],
+) {
+    out.fill(0.0);
+    if n_feat == 0 || alpha == 0.0 {
+        return;
+    }
+    for (row, &wi) in x_data.chunks_exact(n_feat).zip(w.iter()) {
+        if wi == 0.0 {
+            continue;
+        }
+        let awi = alpha * wi;
+        if awi != 0.0 && awi.is_finite() {
+            for (dst, &xij) in out.iter_mut().zip(row.iter()) {
+                *dst += awi * xij;
+            }
+        } else {
+            for (dst, &xij) in out.iter_mut().zip(row.iter()) {
+                *dst += alpha * (wi * xij);
+            }
+        }
+    }
+}
+
+/// Zero-allocation contiguous row-major transposed matrix-vector product
+/// `out = alpha * X^T * w` for finite row-major `x_data` (`n_obs x n_feat`) and
+/// finite `w` (`n_obs`).
+fn gemv_row_major_t_into(
+    x_data: &[f64],
+    n_obs: usize,
+    n_feat: usize,
+    alpha: f64,
+    w: &[f64],
+    out: &mut [f64],
+) -> SoResult<()> {
+    if n_feat == 0 {
+        return Ok(());
+    }
+    if !alpha.is_finite() {
+        return Err(SoError::NumericalInstability(format!(
+            "non-finite scalar factor {alpha} in transposed linear gradient"
+        )));
+    }
+    if alpha == 0.0 || n_obs == 0 {
+        out.fill(0.0);
+        return Ok(());
+    }
+    match n_feat {
+        1 => {
+            let s = match dot(x_data, w) {
+                Ok(v) => v,
+                Err(SoError::NumericalInstability(_)) => {
+                    let (x4, xr) = x_data.as_chunks::<4>();
+                    let (w4, wr) = w.as_chunks::<4>();
+                    let mut s0 = 0.0_f64;
+                    let mut s1 = 0.0_f64;
+                    let mut s2 = 0.0_f64;
+                    let mut s3 = 0.0_f64;
+                    for (xc, wc) in x4.iter().zip(w4.iter()) {
+                        s0 += xc[0] * wc[0];
+                        s1 += xc[1] * wc[1];
+                        s2 += xc[2] * wc[2];
+                        s3 += xc[3] * wc[3];
+                    }
+                    let mut rem = 0.0_f64;
+                    for (&xi, &wi) in xr.iter().zip(wr.iter()) {
+                        rem += xi * wi;
+                    }
+                    ((s0 + s1) + (s2 + s3)) + rem
+                }
+                Err(err) => return Err(err),
+            };
+            out[0] = alpha * s;
+            if !out[0].is_finite() {
+                gemv_row_major_t_fallback(x_data, n_feat, alpha, w, out);
+            }
+            Ok(())
+        }
+        2 => {
+            let mut g0 = 0.0_f64;
+            let mut g1 = 0.0_f64;
+            for (row, &wi) in x_data.as_chunks::<2>().0.iter().zip(w.iter()) {
+                g0 += wi * row[0];
+                g1 += wi * row[1];
+            }
+            out[0] = alpha * g0;
+            out[1] = alpha * g1;
+            if !out[0].is_finite() || !out[1].is_finite() {
+                gemv_row_major_t_fallback(x_data, n_feat, alpha, w, out);
+            }
+            Ok(())
+        }
+        3 => {
+            let mut g0 = 0.0_f64;
+            let mut g1 = 0.0_f64;
+            let mut g2 = 0.0_f64;
+            for (row, &wi) in x_data.as_chunks::<3>().0.iter().zip(w.iter()) {
+                g0 += wi * row[0];
+                g1 += wi * row[1];
+                g2 += wi * row[2];
+            }
+            out[0] = alpha * g0;
+            out[1] = alpha * g1;
+            out[2] = alpha * g2;
+            if !out[0].is_finite() || !out[1].is_finite() || !out[2].is_finite() {
+                gemv_row_major_t_fallback(x_data, n_feat, alpha, w, out);
+            }
+            Ok(())
+        }
+        _ if n_obs < 4 => {
+            gemv_row_major_t_fallback(x_data, n_feat, alpha, w, out);
+            Ok(())
+        }
+        _ => {
+            let x_mat = mat_ref_row_major(x_data, n_obs, n_feat)?;
+            match mat_vec_update(0.0, out, alpha, x_mat.transpose(), w) {
+                Ok(()) => Ok(()),
+                Err(SoError::NumericalInstability(_)) => {
+                    gemv_row_major_t_fallback(x_data, n_feat, alpha, w, out);
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
+        }
     }
 }
 

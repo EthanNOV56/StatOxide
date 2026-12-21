@@ -2394,10 +2394,25 @@ def test_bayes_eval_logp_and_grad_vs_pymc_and_finite_differences() -> None:
     z_lr = np.array([0.4, 1.1, -0.7, -0.3])
     lp_so, g_so = m_so.eval_logp_and_grad(z_lr)
     _assert_close(lp_so, m_so.eval_logp(z_lr), rtol=1e-14, atol=1e-14)
+    sig_lr = float(np.exp(z_lr[3]))
+    lp_scipy = float(
+        sp_stats.norm.logpdf(z_lr[0], loc=0.0, scale=3.0)
+        + sp_stats.norm.logpdf(z_lr[1:3], loc=0.0, scale=2.0).sum()
+        + sp_stats.halfnorm.logpdf(sig_lr, scale=2.0)
+        + z_lr[3]
+        + sp_stats.norm.logpdf(y_lr, loc=z_lr[0] + X_lr @ z_lr[1:3], scale=sig_lr).sum()
+    )
+    _assert_close(lp_so, lp_scipy, rtol=1e-13, atol=1e-13, label="Linear-Normal logp vs SciPy")
     pt = {"a": z_lr[0], "b": z_lr[1:3], "s_log__": z_lr[3]}
     lp_pm = float(m_pm.compile_logp(mode="FAST_COMPILE")(pt))
     g_pm = np.asarray(m_pm.compile_dlogp(mode="FAST_COMPILE")(pt), dtype=float).ravel()
-    _assert_close(lp_so, lp_pm, rtol=1e-12, atol=1e-12, label="Linear-Normal logp vs PyMC")
+    # PyMC 6.3.x evaluates Normal/HalfNormal log-constants (e.g. ln 2) in float32 (~2e-9/term),
+    # while gradients match to 1e-12; relax only PyMC logp tolerance on PyMC < 6.5.
+    pymc_ver = tuple(int(part) for part in pm.__version__.split(".")[:2])
+    pymc_lp_tol = 1e-7 if pymc_ver < (6, 5) else 1e-10
+    _assert_close(
+        lp_so, lp_pm, rtol=pymc_lp_tol, atol=pymc_lp_tol, label="Linear-Normal logp vs PyMC"
+    )
     _assert_close(g_so, g_pm, rtol=1e-11, atol=1e-11, label="Linear-Normal dlogp vs PyMC")
 
     # 2. ALL 10 scalar priors: exact analytical logpdf + bijector Jacobian & FD gradient

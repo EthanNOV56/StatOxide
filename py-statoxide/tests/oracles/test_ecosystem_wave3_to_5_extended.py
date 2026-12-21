@@ -2978,10 +2978,22 @@ class TestBayesExtendedOracles:
         pm_logp = pm_p.compile_logp()
         pm_dlogp = pm_p.compile_dlogp()
 
+        # PyMC 6.3.x evaluates Normal/HalfNormal/StudentT log-constants (e.g. ln 2) in float32
+        # (~2e-9 per term, ~1e-7 total), while gradients match to 1e-12. Always assert <= 1e-13
+        # float64 exactness against scipy.stats, and apply 1e-7 logp tolerance only on PyMC < 6.5.
+        pymc_ver = tuple(int(part) for part in pm.__version__.split(".")[:2])
+        pymc_lp_tol = 1e-7 if pymc_ver < (6, 5) else 1e-10
+
         for z_pt in [np.array([0.5, 0.3, -0.2]), np.array([-0.1, 0.6, -0.4])]:
             lp_so, grad_so = cm_p.eval_logp_and_grad(z_pt)
+            lp_scipy = float(
+                sp_stats.norm.logpdf(z_pt[0], loc=0.0, scale=2.0)
+                + sp_stats.norm.logpdf(z_pt[1:], loc=0.0, scale=2.0).sum()
+                + sp_stats.poisson.logpmf(y_pois, np.exp(z_pt[0] + X @ z_pt[1:])).sum()
+            )
+            _assert_close(lp_so, lp_scipy, rtol=1e-13, atol=1e-13)
             pt = {"b0": z_pt[0], "b": z_pt[1:]}
-            _assert_close(lp_so, float(pm_logp(pt)), rtol=1e-12, atol=1e-12)
+            _assert_close(lp_so, float(pm_logp(pt)), rtol=pymc_lp_tol, atol=pymc_lp_tol)
             _assert_close(grad_so, pm_dlogp(pt), rtol=1e-12, atol=1e-12)
 
         idata_p = cm_p.sample_nuts(n_draws=300, n_warmup=300, n_chains=2, seed=42)
@@ -3023,8 +3035,17 @@ class TestBayesExtendedOracles:
 
         for z_pt in [np.array([1.2, 2.0, -0.3]), np.array([1.6, 2.3, 0.1])]:
             lp_so, grad_so = cm_t.eval_logp_and_grad(z_pt)
+            sig = float(np.exp(z_pt[2]))
+            lp_scipy = float(
+                sp_stats.norm.logpdf(z_pt[0], loc=0.0, scale=5.0)
+                + sp_stats.norm.logpdf(z_pt[1], loc=0.0, scale=5.0)
+                + sp_stats.halfnorm.logpdf(sig, scale=2.0)
+                + z_pt[2]
+                + sp_stats.t.logpdf(y_r, df=3.0, loc=z_pt[0] + z_pt[1] * x_r, scale=sig).sum()
+            )
+            _assert_close(lp_so, lp_scipy, rtol=1e-13, atol=1e-13)
             pt_t = {"a": z_pt[0], "slope": z_pt[1], "sigma_log__": z_pt[2]}
-            _assert_close(lp_so, float(pm_t_logp(pt_t)), rtol=1e-11, atol=1e-11)
+            _assert_close(lp_so, float(pm_t_logp(pt_t)), rtol=pymc_lp_tol, atol=pymc_lp_tol)
             _assert_close(grad_so, pm_t_dlogp(pt_t), rtol=1e-11, atol=1e-11)
 
         idata_t = cm_t.sample_nuts(n_draws=300, n_warmup=300, n_chains=2, seed=42)

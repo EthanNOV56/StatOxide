@@ -40,7 +40,7 @@ pub use graph::{CompiledGraph, EvalWorkspace, GraphBuilder, Var, lower_tri_index
 mod tests {
     use std::f64::consts::PI;
 
-    use so_core::SoError;
+    use so_core::{SoError, SoResult};
     use so_linalg::{CholeskySolver, Mat, mat_from_row_major};
 
     use super::*;
@@ -1085,5 +1085,788 @@ mod tests {
         let (v2, grad2) = g2.eval_value_and_grad(&tiny, &mut ws2).unwrap();
         assert_eq!(v2, 0.0);
         assert_close(grad2[0], 2e-170, 1e-14, "SymCholeskyQuadForm 512d grad[0]");
+    }
+
+    fn assert_rel_close(got: f64, expected: f64, rel_tol: f64, abs_tol: f64, ctx: &str) {
+        assert!(
+            got.is_finite() && expected.is_finite(),
+            "{ctx}: non-finite comparison got={got}, expected={expected}"
+        );
+        let bound = (expected.abs() * rel_tol).max(abs_tol);
+        let err = (got - expected).abs();
+        assert!(
+            err <= bound,
+            "{ctx}: got={got:.16e}, expected={expected:.16e}, err={err:.3e}, bound={bound:.3e}"
+        );
+    }
+
+    /// Standalone non-homologous textbook reference for Bernoulli-logit log-likelihood,
+    /// gradient, and Hessian-vector product (zero shared helpers with `graph.rs`).
+    fn textbook_bernoulli_logit(
+        x_row_major: &[f64],
+        y: &[f64],
+        beta: &[f64],
+        tangent: &[f64],
+    ) -> (f64, Vec<f64>, Vec<f64>) {
+        let d = beta.len();
+        let mut ll = so_special::NeumaierSum::new();
+        let mut grad = vec![0.0_f64; d];
+        let mut hvp = vec![0.0_f64; d];
+        for (i, &yi) in y.iter().enumerate() {
+            let row = &x_row_major[i * d..(i + 1) * d];
+            let mut eta = 0.0_f64;
+            let mut d_eta = 0.0_f64;
+            for j in 0..d {
+                eta += row[j] * beta[j];
+                d_eta += row[j] * tangent[j];
+            }
+            ll.add(yi * eta - so_special::softplus(eta));
+            let p = so_special::expit(eta);
+            let q = so_special::expit(-eta);
+            let w = yi - p;
+            let pq = p * q;
+            for j in 0..d {
+                grad[j] += w * row[j];
+                hvp[j] -= pq * d_eta * row[j];
+            }
+        }
+        (ll.sum(), grad, hvp)
+    }
+
+    /// Standalone non-homologous textbook reference for linear-Gaussian log-likelihood,
+    /// gradient, and Hessian-vector product (zero shared helpers with `graph.rs`).
+    fn textbook_linear_normal(
+        x_row_major: &[f64],
+        y: &[f64],
+        beta: &[f64],
+        sigma: f64,
+        tangent_beta: &[f64],
+        tangent_sigma: f64,
+    ) -> (f64, Vec<f64>, f64, Vec<f64>, f64) {
+        let n = y.len();
+        let d = beta.len();
+        let half_ln_2pi = 0.5 * (2.0 * PI).ln();
+        let mut sum_z2 = so_special::NeumaierSum::new();
+        let mut sum_z_dz = so_special::NeumaierSum::new();
+        let mut grad_beta = vec![0.0_f64; d];
+        let mut hvp_beta = vec![0.0_f64; d];
+        for (i, &yi) in y.iter().enumerate() {
+            let row = &x_row_major[i * d..(i + 1) * d];
+            let mut pred = 0.0_f64;
+            let mut d_pred = 0.0_f64;
+            for j in 0..d {
+                pred += row[j] * beta[j];
+                d_pred += row[j] * tangent_beta[j];
+            }
+            let z = (pred - yi) / sigma;
+            let dz = (d_pred - z * tangent_sigma) / sigma;
+            sum_z2.add(z * z);
+            sum_z_dz.add(z * dz);
+            let w_g = -z / sigma;
+            let w_h = (z * (tangent_sigma / sigma) - dz) / sigma;
+            for j in 0..d {
+                grad_beta[j] += w_g * row[j];
+                hvp_beta[j] += w_h * row[j];
+            }
+        }
+        let nf = n as f64;
+        let q_z = sum_z2.sum();
+        let ll = -nf * (half_ln_2pi + sigma.ln()) - 0.5 * q_z;
+        let grad_sigma = (-nf + q_z) / sigma;
+        let hvp_sigma =
+            (2.0 * sum_z_dz.sum()) / sigma - ((-nf + q_z) * (tangent_sigma / sigma)) / sigma;
+        (ll, grad_beta, grad_sigma, hvp_beta, hvp_sigma)
+    }
+
+    fn synth_design_and_targets(n: usize, d: usize, seed_shift: f64) -> (Vec<f64>, Vec<f64>) {
+        let mut x = Vec::with_capacity(n * d);
+        let scale = if d > 1 { 1.0 / (d as f64).sqrt() } else { 1.0 };
+        for i in 0..n {
+            for j in 0..d {
+                if j == 0 && d > 1 {
+                    x.push(1.0);
+                } else {
+                    let arg = 0.37 * (i as f64 + 1.0) + 0.73 * (j as f64 + 1.0) + seed_shift;
+                    x.push(arg.sin() * scale);
+                }
+            }
+        }
+        let y: Vec<f64> = (0..n)
+            .map(|i| match i % 5 {
+                0 | 2 => 1.0,
+                1 | 3 => 0.0,
+                _ => 0.35,
+            })
+            .collect();
+        (x, y)
+    }
+
+    #[test]
+    fn linear_bernoulli_logit_parity_across_dimensions_and_workspace_zero_alloc() -> SoResult<()> {
+        let shapes: &[(usize, usize)] = &[
+            (1, 1),
+            (3, 5),
+            (37, 0),
+            (64, 1),
+            (48, 2),
+            (48, 3),
+            (120, 20),
+            (128, 100),
+            (1050, 20),
+        ];
+
+        for &(n, d) in shapes {
+            let (x_data, y_data) = synth_design_and_targets(n, d, 0.25);
+            let x_mat = if d == 0 {
+                Mat::<f64>::zeros(n, 0)
+            } else {
+                mat_from_row_major(&x_data, n, d)?
+            };
+
+            let mut gb = GraphBuilder::new();
+            let beta_vars = gb.params("beta", d);
+            let ll = gb.linear_bernoulli_logit_logpmf_sum(&beta_vars, x_mat.as_ref(), &y_data)?;
+            let scale_c = gb.constant(1.75);
+            let out = gb.mul(scale_c, ll);
+            let graph = gb.compile(out)?;
+            let mut ws = graph.new_workspace();
+
+            let caps0 = ws.buffer_capacities();
+            let lin_caps0 = ws.linear_buffer_capacities();
+
+            let beta: Vec<f64> = (0..d)
+                .map(|j| 0.3 * ((j as f64 * 0.41 + 0.17).cos()))
+                .collect();
+            let tangent: Vec<f64> = (0..d)
+                .map(|j| 0.5 * ((j as f64 * 0.29 - 0.11).sin()))
+                .collect();
+
+            let (ref_ll, ref_grad, ref_hvp) =
+                textbook_bernoulli_logit(&x_data, &y_data, &beta, &tangent);
+            let ref_val = 1.75 * ref_ll;
+
+            let v_only = graph.eval_value(&beta, &mut ws)?;
+            assert_rel_close(v_only, ref_val, 1e-13, 1e-13, &format!("val n={n} d={d}"));
+
+            let (v_g, grad_ref) = graph.eval_value_and_grad(&beta, &mut ws)?;
+            let grad = grad_ref.to_vec();
+            assert_rel_close(v_g, ref_val, 1e-13, 1e-13, &format!("vg val n={n} d={d}"));
+            for j in 0..d {
+                assert_rel_close(
+                    grad[j],
+                    1.75 * ref_grad[j],
+                    1e-13,
+                    1e-13,
+                    &format!("grad[{j}] n={n} d={d}"),
+                );
+            }
+
+            let (v_h, g_h_ref, hv_ref) = graph.eval_hvp(&beta, &tangent, &mut ws)?;
+            let g_h = g_h_ref.to_vec();
+            let hv = hv_ref.to_vec();
+            assert_rel_close(v_h, ref_val, 1e-13, 1e-13, &format!("hvp val n={n} d={d}"));
+            for j in 0..d {
+                assert_rel_close(
+                    g_h[j],
+                    1.75 * ref_grad[j],
+                    1e-13,
+                    1e-13,
+                    &format!("hvp grad[{j}] n={n} d={d}"),
+                );
+                assert_rel_close(
+                    hv[j],
+                    1.75 * ref_hvp[j],
+                    1e-13,
+                    1e-13,
+                    &format!("hvp[{j}] n={n} d={d}"),
+                );
+            }
+
+            // Repeated leapfrog-style workspace reuse must perform zero reallocations.
+            let mut pt = beta.clone();
+            for step in 0..24 {
+                for (j, slot) in pt.iter_mut().enumerate() {
+                    *slot = beta[j] + 0.01 * f64::from(step) * tangent[j];
+                }
+                let _ = graph.eval_value(&pt, &mut ws)?;
+                let _ = graph.eval_value_and_grad(&pt, &mut ws)?;
+                let _ = graph.eval_hvp(&pt, &tangent, &mut ws)?;
+                assert_eq!(ws.buffer_capacities(), caps0);
+                assert_eq!(ws.linear_buffer_capacities(), lin_caps0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn linear_bernoulli_and_normal_extreme_scales_and_large_shifts() -> SoResult<()> {
+        // 1. Extreme complementary scales (x ~ 1e-100, beta ~ 1e100) and (x ~ 1e100, beta ~ 1e-100)
+        //    across D = 1, 20, 100 verifying true relative accuracy <= 1e-13.
+        for &d in &[1usize, 20, 100] {
+            let n = 48usize;
+            let (base_x, y_data) = synth_design_and_targets(n, d, 0.6);
+            let base_beta: Vec<f64> = (0..d)
+                .map(|j| 0.25 * ((j as f64 * 0.53 + 0.2).cos()))
+                .collect();
+            let base_tan: Vec<f64> = (0..d)
+                .map(|j| 0.2 * ((j as f64 * 0.31 + 0.1).sin()))
+                .collect();
+
+            for &(x_scale, b_scale, label) in &[
+                (1e-100_f64, 1e100_f64, "tiny_x_huge_beta"),
+                (1e100_f64, 1e-100_f64, "huge_x_tiny_beta"),
+                (1.0_f64, 1e-100_f64, "unit_x_tiny_beta"),
+                (1.0_f64, 1e100_f64, "unit_x_huge_beta"),
+            ] {
+                let x_scaled: Vec<f64> = base_x.iter().map(|&v| v * x_scale).collect();
+                let beta_scaled: Vec<f64> = base_beta.iter().map(|&v| v * b_scale).collect();
+                let tan_scaled: Vec<f64> = base_tan.iter().map(|&v| v * b_scale).collect();
+                let x_mat = mat_from_row_major(&x_scaled, n, d)?;
+
+                let mut gb = GraphBuilder::new();
+                let b_vars = gb.params("beta", d);
+                let ll = gb.linear_bernoulli_logit_logpmf_sum(&b_vars, x_mat.as_ref(), &y_data)?;
+                let graph = gb.compile(ll)?;
+                let mut ws = graph.new_workspace();
+
+                let (ref_v, ref_g, _) =
+                    textbook_bernoulli_logit(&x_scaled, &y_data, &beta_scaled, &tan_scaled);
+                let (val, grad) = graph.eval_value_and_grad(&beta_scaled, &mut ws)?;
+                assert_rel_close(val, ref_v, 1e-13, 0.0, &format!("{label} val d={d}"));
+                let grad_scale = ref_g.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+                for j in 0..d {
+                    assert_rel_close(
+                        grad[j],
+                        ref_g[j],
+                        1e-13,
+                        grad_scale * 1e-13,
+                        &format!("{label} grad[{j}] d={d}"),
+                    );
+                }
+            }
+        }
+
+        // 2. Benign subnormal underflow in product (x ~ 1e-200, beta ~ 1e-200 => eta rounds to 0.0).
+        {
+            let n = 16usize;
+            let d = 20usize;
+            let (base_x, y_data) = synth_design_and_targets(n, d, 0.4);
+            let x_tiny: Vec<f64> = base_x.iter().map(|&v| v * 1e-200).collect();
+            let beta_tiny = vec![1e-200_f64; d];
+            let x_mat = mat_from_row_major(&x_tiny, n, d)?;
+
+            let mut gb = GraphBuilder::new();
+            let b_vars = gb.params("beta", d);
+            let ll = gb.linear_bernoulli_logit_logpmf_sum(&b_vars, x_mat.as_ref(), &y_data)?;
+            let graph = gb.compile(ll)?;
+            let mut ws = graph.new_workspace();
+
+            let (val, grad) = graph.eval_value_and_grad(&beta_tiny, &mut ws)?;
+            let expected_val = -(n as f64) * std::f64::consts::LN_2;
+            assert_rel_close(val, expected_val, 1e-14, 0.0, "subnormal underflow val");
+            for j in 0..d {
+                let expected_g: f64 = (0..n).map(|i| (y_data[i] - 0.5) * x_tiny[i * d + j]).sum();
+                assert_rel_close(
+                    grad[j],
+                    expected_g,
+                    1e-13,
+                    1e-213,
+                    &format!("subnormal underflow grad[{j}]"),
+                );
+            }
+        }
+
+        // 3. Cancellation-free moderate/large positive tail (eta = 25, 40, -40) with binary y.
+        {
+            let x_mat = mat_from_row_major(&[1.0, 1.0, -1.0], 3, 1)?;
+            let y_bin = [1.0, 1.0, 0.0];
+            let mut gb = GraphBuilder::new();
+            let b = gb.params("beta", 1);
+            let ll = gb.linear_bernoulli_logit_logpmf_sum(&b, x_mat.as_ref(), &y_bin)?;
+            let graph = gb.compile(ll)?;
+            let mut ws = graph.new_workspace();
+
+            for &eta0 in &[25.0_f64, 40.0] {
+                let (val, grad) = graph.eval_value_and_grad(&[eta0], &mut ws)?;
+                // Exact: ln(expit(eta0)) + ln(expit(eta0)) + ln(1 - expit(-eta0)) = -3 * ln1p(exp(-eta0))
+                let e = (-eta0).exp();
+                let exact_v = -3.0 * e.ln_1p();
+                // Exact grad: 2 * expit(-eta0) + (-expit(-eta0)) * (-1) = 3 * e / (1 + e)
+                let exact_g = 3.0 * (e / (1.0 + e));
+                assert_rel_close(val, exact_v, 1e-14, 0.0, &format!("tail val eta={eta0}"));
+                assert_rel_close(
+                    grad[0],
+                    exact_g,
+                    1e-14,
+                    0.0,
+                    &format!("tail grad eta={eta0}"),
+                );
+            }
+        }
+
+        // 4. +1e7 intercept shift and +1e7 feature shift across D = 20 and D = 100.
+        for &d in &[20usize, 100] {
+            let n = 64usize;
+            let (base_x, y_data) = synth_design_and_targets(n, d, 0.9);
+            let y_bin: Vec<f64> = y_data
+                .iter()
+                .map(|&v| if v >= 0.5 { 1.0 } else { 0.0 })
+                .collect();
+
+            // 4a. +1e7 intercept shift
+            let mut beta_int: Vec<f64> = (0..d).map(|j| 0.2 * ((j as f64 * 0.37).cos())).collect();
+            beta_int[0] = 1e7;
+            let zero_tan = vec![0.0_f64; d];
+            let x_mat = mat_from_row_major(&base_x, n, d)?;
+            let mut gb = GraphBuilder::new();
+            let b_vars = gb.params("beta", d);
+            let ll = gb.linear_bernoulli_logit_logpmf_sum(&b_vars, x_mat.as_ref(), &y_bin)?;
+            let graph = gb.compile(ll)?;
+            let mut ws = graph.new_workspace();
+
+            let (ref_v, ref_g, _) = textbook_bernoulli_logit(&base_x, &y_bin, &beta_int, &zero_tan);
+            let (val, grad) = graph.eval_value_and_grad(&beta_int, &mut ws)?;
+            assert_rel_close(val, ref_v, 1e-13, 0.0, &format!("+1e7 intercept val d={d}"));
+            let g_scale = ref_g.iter().map(|v| v.abs()).fold(1.0_f64, f64::max);
+            for j in 0..d {
+                assert_rel_close(
+                    grad[j],
+                    ref_g[j],
+                    1e-13,
+                    g_scale * 1e-13,
+                    &format!("+1e7 intercept grad[{j}] d={d}"),
+                );
+            }
+
+            // 4b. +1e7 feature shift on X
+            let x_shifted: Vec<f64> = base_x.iter().map(|&v| v + 1e7).collect();
+            let beta_pos: Vec<f64> = (0..d)
+                .map(|j| (0.1 + 0.01 * ((j % 7) as f64)) / (d as f64))
+                .collect();
+            let x_shift_mat = mat_from_row_major(&x_shifted, n, d)?;
+            let mut gb_s = GraphBuilder::new();
+            let b_s = gb_s.params("beta", d);
+            let ll_s =
+                gb_s.linear_bernoulli_logit_logpmf_sum(&b_s, x_shift_mat.as_ref(), &y_bin)?;
+            let graph_s = gb_s.compile(ll_s)?;
+            let mut ws_s = graph_s.new_workspace();
+
+            let (ref_vs, ref_gs, _) =
+                textbook_bernoulli_logit(&x_shifted, &y_bin, &beta_pos, &zero_tan);
+            let (vs, gs) = graph_s.eval_value_and_grad(&beta_pos, &mut ws_s)?;
+            assert_rel_close(vs, ref_vs, 1e-13, 0.0, &format!("+1e7 x-shift val d={d}"));
+            let gs_scale = ref_gs.iter().map(|v| v.abs()).fold(1.0_f64, f64::max);
+            for j in 0..d {
+                assert_rel_close(
+                    gs[j],
+                    ref_gs[j],
+                    1e-13,
+                    gs_scale * 1e-13,
+                    &format!("+1e7 x-shift grad[{j}] d={d}"),
+                );
+            }
+        }
+
+        // 5. LinearNormalLogpdfSum extreme scales (1e-100 and 1e100) & +1e7 intercept shift.
+        for &d in &[1usize, 20, 100] {
+            let n = 48usize;
+            let (x_data, _) = synth_design_and_targets(n, d, 1.3);
+            let x_mat = mat_from_row_major(&x_data, n, d)?;
+            let base_beta: Vec<f64> = (0..d)
+                .map(|j| 0.3 * ((j as f64 * 0.27 + 0.1).sin()))
+                .collect();
+
+            for &(scale, label) in &[(1e-100_f64, "normal_1e-100"), (1e100_f64, "normal_1e100")] {
+                let beta: Vec<f64> = base_beta.iter().map(|&v| v * scale).collect();
+                let sigma = 1.4 * scale;
+                let y: Vec<f64> = (0..n)
+                    .map(|i| {
+                        let pred: f64 = (0..d).map(|j| x_data[i * d + j] * beta[j]).sum();
+                        pred + (0.25 * ((i as f64 * 0.7).cos())) * sigma
+                    })
+                    .collect();
+
+                let mut gb = GraphBuilder::new();
+                let b_vars = gb.params("beta", d);
+                let s_var = gb.param("sigma");
+                let ll = gb.linear_normal_logpdf_sum(&b_vars, s_var, x_mat.as_ref(), &y)?;
+                let graph = gb.compile(ll)?;
+                let mut ws = graph.new_workspace();
+
+                let mut params = beta.clone();
+                params.push(sigma);
+                let zero_tb = vec![0.0_f64; d];
+                let (ref_v, ref_gb, ref_gs, _, _) =
+                    textbook_linear_normal(&x_data, &y, &beta, sigma, &zero_tb, 0.0);
+                let (val, grad) = graph.eval_value_and_grad(&params, &mut ws)?;
+
+                assert_rel_close(val, ref_v, 1e-13, 0.0, &format!("{label} val d={d}"));
+                let gb_scale = ref_gb.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+                for j in 0..d {
+                    assert_rel_close(
+                        grad[j],
+                        ref_gb[j],
+                        1e-13,
+                        gb_scale * 1e-13,
+                        &format!("{label} grad_beta[{j}] d={d}"),
+                    );
+                }
+                assert_rel_close(
+                    grad[d],
+                    ref_gs,
+                    1e-13,
+                    0.0,
+                    &format!("{label} grad_sigma d={d}"),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn linear_normal_parity_multi_node_and_aliased_vars() -> SoResult<()> {
+        // 1. LinearNormalLogpdfSum value, grad, and HVP parity across D = 1, 2, 3, 20, 100 and N > 1024.
+        let shapes: &[(usize, usize)] = &[
+            (3, 5),
+            (48, 1),
+            (48, 2),
+            (48, 3),
+            (120, 20),
+            (128, 100),
+            (1050, 20),
+        ];
+        for &(n, d) in shapes {
+            let (x_data, _) = synth_design_and_targets(n, d, 2.1);
+            let x_mat = mat_from_row_major(&x_data, n, d)?;
+            let beta: Vec<f64> = (0..d)
+                .map(|j| 0.35 * ((j as f64 * 0.43 + 0.1).cos()))
+                .collect();
+            let sigma = 1.25_f64;
+            let y: Vec<f64> = (0..n)
+                .map(|i| {
+                    let pred: f64 = (0..d).map(|j| x_data[i * d + j] * beta[j]).sum();
+                    pred + 0.6 * ((i as f64 * 0.51).sin())
+                })
+                .collect();
+            let tan_beta: Vec<f64> = (0..d)
+                .map(|j| 0.25 * ((j as f64 * 0.19 - 0.3).sin()))
+                .collect();
+            let tan_sigma = 0.4_f64;
+
+            let mut gb = GraphBuilder::new();
+            let b_vars = gb.params("beta", d);
+            let s_var = gb.param("sigma");
+            let ll = gb.linear_normal_logpdf_sum(&b_vars, s_var, x_mat.as_ref(), &y)?;
+            let graph = gb.compile(ll)?;
+            let mut ws = graph.new_workspace();
+            let caps0 = ws.buffer_capacities();
+            let lin_caps0 = ws.linear_buffer_capacities();
+
+            let mut params = beta.clone();
+            params.push(sigma);
+            let mut tangent = tan_beta.clone();
+            tangent.push(tan_sigma);
+
+            let (ref_v, ref_gb, ref_gs, ref_hb, ref_hs) =
+                textbook_linear_normal(&x_data, &y, &beta, sigma, &tan_beta, tan_sigma);
+
+            let (v_g, g_ref) = graph.eval_value_and_grad(&params, &mut ws)?;
+            let g = g_ref.to_vec();
+            assert_rel_close(v_g, ref_v, 1e-13, 1e-13, &format!("normal val n={n} d={d}"));
+            let gb_scale = ref_gb.iter().map(|v| v.abs()).fold(1.0_f64, f64::max);
+            for j in 0..d {
+                assert_rel_close(
+                    g[j],
+                    ref_gb[j],
+                    1e-13,
+                    gb_scale * 1e-13,
+                    &format!("normal grad_beta[{j}] n={n} d={d}"),
+                );
+            }
+            assert_rel_close(
+                g[d],
+                ref_gs,
+                1e-13,
+                1e-13,
+                &format!("normal grad_sigma n={n} d={d}"),
+            );
+
+            let (v_h, g_h_ref, hv_ref) = graph.eval_hvp(&params, &tangent, &mut ws)?;
+            let g_h = g_h_ref.to_vec();
+            let hv = hv_ref.to_vec();
+            assert_rel_close(
+                v_h,
+                ref_v,
+                1e-13,
+                1e-13,
+                &format!("normal hvp val n={n} d={d}"),
+            );
+            let hb_scale = ref_hb.iter().map(|v| v.abs()).fold(1.0_f64, f64::max);
+            for j in 0..d {
+                assert_rel_close(
+                    g_h[j],
+                    ref_gb[j],
+                    1e-13,
+                    gb_scale * 1e-13,
+                    &format!("normal hvp grad_beta[{j}] n={n} d={d}"),
+                );
+                assert_rel_close(
+                    hv[j],
+                    ref_hb[j],
+                    1e-13,
+                    hb_scale * 1e-13,
+                    &format!("normal hvp_beta[{j}] n={n} d={d}"),
+                );
+            }
+            assert_rel_close(
+                hv[d],
+                ref_hs,
+                1e-13,
+                1e-13,
+                &format!("normal hvp_sigma n={n} d={d}"),
+            );
+            assert_eq!(ws.buffer_capacities(), caps0);
+            assert_eq!(ws.linear_buffer_capacities(), lin_caps0);
+        }
+
+        // 2. Multiple fused linear ops in ONE CompiledGraph + aliased/duplicate beta Vars.
+        let (x1_data, y1) = synth_design_and_targets(60, 20, 0.3);
+        let (x2_data, y2) = synth_design_and_targets(80, 100, 1.7);
+        let (x3_data, _) = synth_design_and_targets(50, 6, 3.1);
+        let y3: Vec<f64> = (0..50).map(|i| 0.8 * ((i as f64 * 0.4).sin())).collect();
+
+        let x1_mat = mat_from_row_major(&x1_data, 60, 20)?;
+        let x2_mat = mat_from_row_major(&x2_data, 80, 100)?;
+        let x3_mat = mat_from_row_major(&x3_data, 50, 6)?;
+
+        let mut gb = GraphBuilder::new();
+        let b1 = gb.params("b1", 20);
+        let b2 = gb.params("b2", 100);
+        let b3 = gb.params("b3", 4);
+        let sigma_v = gb.param("sigma");
+
+        // Tie parameters across columns of x3: [b3[0], b3[1], b3[0], b3[2], b3[1], b3[3]]
+        let b3_tied = [b3[0], b3[1], b3[0], b3[2], b3[1], b3[3]];
+        let ll1 = gb.linear_bernoulli_logit_logpmf_sum(&b1, x1_mat.as_ref(), &y1)?;
+        let ll2 = gb.linear_bernoulli_logit_logpmf_sum(&b2, x2_mat.as_ref(), &y2)?;
+        let ll3 = gb.linear_normal_logpdf_sum(&b3_tied, sigma_v, x3_mat.as_ref(), &y3)?;
+        let w1 = gb.constant(1.2);
+        let w2 = gb.constant(0.75);
+        let w3 = gb.constant(0.5);
+        let t1 = gb.mul(w1, ll1);
+        let t2 = gb.mul(w2, ll2);
+        let t3 = gb.mul(w3, ll3);
+        let out = gb.sum(&[t1, t2, t3]);
+        let graph = gb.compile(out)?;
+        let mut ws = graph.new_workspace();
+        let caps0 = ws.buffer_capacities();
+        let lin_caps0 = ws.linear_buffer_capacities();
+
+        let p_b1: Vec<f64> = (0..20).map(|j| 0.2 * ((j as f64 * 0.3).sin())).collect();
+        let p_b2: Vec<f64> = (0..100).map(|j| 0.15 * ((j as f64 * 0.2).cos())).collect();
+        let p_b3 = [0.4, -0.3, 0.25, -0.5];
+        let p_sig = 1.15_f64;
+
+        let t_b1: Vec<f64> = (0..20).map(|j| 0.1 * ((j as f64 * 0.5).cos())).collect();
+        let t_b2: Vec<f64> = (0..100).map(|j| 0.1 * ((j as f64 * 0.4).sin())).collect();
+        let t_b3 = [0.2, 0.3, -0.15, 0.4];
+        let t_sig = 0.25_f64;
+
+        let mut params = Vec::with_capacity(125);
+        params.extend_from_slice(&p_b1);
+        params.extend_from_slice(&p_b2);
+        params.extend_from_slice(&p_b3);
+        params.push(p_sig);
+
+        let mut tangent = Vec::with_capacity(125);
+        tangent.extend_from_slice(&t_b1);
+        tangent.extend_from_slice(&t_b2);
+        tangent.extend_from_slice(&t_b3);
+        tangent.push(t_sig);
+
+        let (v1, g1, h1) = textbook_bernoulli_logit(&x1_data, &y1, &p_b1, &t_b1);
+        let (v2, g2, h2) = textbook_bernoulli_logit(&x2_data, &y2, &p_b2, &t_b2);
+        let p_b3_exp = [p_b3[0], p_b3[1], p_b3[0], p_b3[2], p_b3[1], p_b3[3]];
+        let t_b3_exp = [t_b3[0], t_b3[1], t_b3[0], t_b3[2], t_b3[1], t_b3[3]];
+        let (v3, g3_exp, g3_s, h3_exp, h3_s) =
+            textbook_linear_normal(&x3_data, &y3, &p_b3_exp, p_sig, &t_b3_exp, t_sig);
+
+        let ref_val = 1.2 * v1 + 0.75 * v2 + 0.5 * v3;
+        let mut ref_grad = vec![0.0_f64; 125];
+        let mut ref_hvp = vec![0.0_f64; 125];
+        for j in 0..20 {
+            ref_grad[j] = 1.2 * g1[j];
+            ref_hvp[j] = 1.2 * h1[j];
+        }
+        for j in 0..100 {
+            ref_grad[20 + j] = 0.75 * g2[j];
+            ref_hvp[20 + j] = 0.75 * h2[j];
+        }
+        let tie_map = [0usize, 1, 0, 2, 1, 3];
+        for (col, &slot) in tie_map.iter().enumerate() {
+            ref_grad[120 + slot] += 0.5 * g3_exp[col];
+            ref_hvp[120 + slot] += 0.5 * h3_exp[col];
+        }
+        ref_grad[124] = 0.5 * g3_s;
+        ref_hvp[124] = 0.5 * h3_s;
+
+        let (val, grad_ref) = graph.eval_value_and_grad(&params, &mut ws)?;
+        let grad = grad_ref.to_vec();
+        let (val_h, g_h_ref, hv_ref) = graph.eval_hvp(&params, &tangent, &mut ws)?;
+        let g_h = g_h_ref.to_vec();
+        let hv = hv_ref.to_vec();
+
+        assert_rel_close(val, ref_val, 1e-13, 1e-13, "multi-node val");
+        assert_rel_close(val_h, ref_val, 1e-13, 1e-13, "multi-node hvp val");
+        for i in 0..125 {
+            assert_rel_close(
+                grad[i],
+                ref_grad[i],
+                1e-13,
+                1e-13,
+                &format!("multi-node grad[{i}]"),
+            );
+            assert_rel_close(
+                g_h[i],
+                ref_grad[i],
+                1e-13,
+                1e-13,
+                &format!("multi-node hvp grad[{i}]"),
+            );
+            assert_rel_close(
+                hv[i],
+                ref_hvp[i],
+                1e-13,
+                1e-13,
+                &format!("multi-node hvp[{i}]"),
+            );
+        }
+        assert_eq!(ws.buffer_capacities(), caps0);
+        assert_eq!(ws.linear_buffer_capacities(), lin_caps0);
+        Ok(())
+    }
+
+    #[test]
+    fn phase_c_231_linear_normal_subnormal_large_sigma_and_small_d_overflow() -> SoResult<()> {
+        // 1a. Subnormal sigma = 1e-310 in eval_value_and_grad: 1/s overflows to +inf, yet exact
+        //     gradient (grad_beta, grad_sigma) = (1.0, 0.0) is O(1) finite.
+        {
+            let x_mat = mat_from_row_major(&[1e-310_f64], 1, 1)?;
+            let y = [2e-310_f64];
+            let mut gb = GraphBuilder::new();
+            let b = gb.params("b", 1);
+            let s = gb.param("s");
+            let ll = gb.linear_normal_logpdf_sum(&b, s, x_mat.as_ref(), &y)?;
+            let g = gb.compile(ll)?;
+            let mut ws = g.new_workspace();
+            let (val, grad) = g.eval_value_and_grad(&[1.0, 1e-310], &mut ws)?;
+            let expected_val = -(0.5 * (2.0 * PI).ln() + (1e-310_f64).ln()) - 0.5;
+            assert_rel_close(val, expected_val, 1e-13, 1e-13, "subnormal sigma val");
+            assert_rel_close(grad[0], 1.0, 1e-13, 1e-13, "subnormal sigma grad_beta");
+            assert_rel_close(grad[1], 0.0, 1e-13, 1e-13, "subnormal sigma grad_sigma");
+        }
+
+        // 1b. Subnormal sigma = 1e-310 in eval_hvp with scaled output `out = 1e-20 * ll`.
+        {
+            let x_mat = mat_from_row_major(&[1e-310_f64], 1, 1)?;
+            let y = [1e-310_f64];
+            let mut gb = GraphBuilder::new();
+            let b = gb.params("b", 1);
+            let s = gb.param("s");
+            let ll = gb.linear_normal_logpdf_sum(&b, s, x_mat.as_ref(), &y)?;
+            let c = gb.constant(1e-20);
+            let out = gb.mul(c, ll);
+            let g = gb.compile(out)?;
+            let mut ws = g.new_workspace();
+            let (_, grad_ref, hv_ref) = g.eval_hvp(&[1.0, 1e-310], &[1.0, 0.0], &mut ws)?;
+            let grad = grad_ref.to_vec();
+            let hv = hv_ref.to_vec();
+            assert_rel_close(grad[0], 0.0, 1e-13, 1e-13, "subnormal hvp grad_beta");
+            assert_rel_close(grad[1], -1e290, 1e-13, 1e-13, "subnormal hvp grad_sigma");
+            assert_rel_close(hv[0], -1e-20, 1e-13, 1e-33, "subnormal hvp hv_beta");
+            assert_rel_close(hv[1], 0.0, 1e-13, 1e-13, "subnormal hvp hv_sigma");
+        }
+
+        // 2. Large-scale sigma = 1.4e165 (and 1e160): avoids Dual::recip squaring s^2 underflow,
+        //    preserving exact off-diagonal Hessian H_{beta,sigma} and Schwarz symmetry.
+        for &(x0, y0, beta0, sig0) in &[
+            (1e165_f64, 0.65e165_f64, 0.3_f64, 1.4e165_f64),
+            (1e160_f64, 0.65e160_f64, 0.3_f64, 1.4e160_f64),
+        ] {
+            let x_mat = mat_from_row_major(&[x0], 1, 1)?;
+            let y = [y0];
+            let mut gb = GraphBuilder::new();
+            let b = gb.params("b", 1);
+            let s = gb.param("s");
+            let ll = gb.linear_normal_logpdf_sum(&b, s, x_mat.as_ref(), &y)?;
+            let g = gb.compile(ll)?;
+            let mut ws = g.new_workspace();
+
+            // Analytic H_{beta, sigma} = 2 * x0 * (x0 * beta0 - y0) / sig0^3
+            //                          = 2 * (x0 / sig0) * ((x0 * beta0 - y0) / sig0) / sig0
+            let expected_h_bs = 2.0 * (x0 / sig0) * ((x0 * beta0 - y0) / sig0) / sig0;
+
+            let (_, _, hv_e1_ref) = g.eval_hvp(&[beta0, sig0], &[0.0, 1.0], &mut ws)?;
+            let hv_e1 = hv_e1_ref.to_vec();
+            let (_, _, hv_e0_ref) = g.eval_hvp(&[beta0, sig0], &[1.0, 0.0], &mut ws)?;
+            let hv_e0 = hv_e0_ref.to_vec();
+
+            assert_rel_close(
+                hv_e1[0],
+                expected_h_bs,
+                1e-13,
+                0.0,
+                "large sigma HVP H_{beta,sigma} (tangent e_sigma)",
+            );
+            assert_rel_close(
+                hv_e0[1],
+                expected_h_bs,
+                1e-13,
+                0.0,
+                "large sigma HVP H_{sigma,beta} (tangent e_beta)",
+            );
+            assert_rel_close(
+                hv_e1[0],
+                hv_e0[1],
+                1e-13,
+                0.0,
+                "large sigma HVP Schwarz symmetry",
+            );
+        }
+
+        // 3. Small-d (n_feat in 1..=3) transposed GEMV overflow fallback parity:
+        //    x = [[1e160, 1.0, ...]], y = [1e250], beta = 0, sigma = 1e100 => grad_beta[0] = 1e210.
+        for d in 1..=3usize {
+            let mut x_row = vec![1.0_f64; d];
+            x_row[0] = 1e160;
+            let x_mat = mat_from_row_major(&x_row, 1, d)?;
+            let y = [1e250_f64];
+            let mut gb = GraphBuilder::new();
+            let b = gb.params("b", d);
+            let s = gb.param("s");
+            let ll = gb.linear_normal_logpdf_sum(&b, s, x_mat.as_ref(), &y)?;
+            let g = gb.compile(ll)?;
+            let mut ws = g.new_workspace();
+            let mut params = vec![0.0_f64; d + 1];
+            params[d] = 1e100;
+            let (_, grad) = g.eval_value_and_grad(&params, &mut ws)?;
+            assert_rel_close(
+                grad[0],
+                1e210,
+                1e-13,
+                0.0,
+                &format!("small-d (d={d}) overflow fallback grad[0]"),
+            );
+            for j in 1..d {
+                assert_rel_close(
+                    grad[j],
+                    1e50,
+                    1e-13,
+                    0.0,
+                    &format!("small-d (d={d}) overflow fallback grad[{j}]"),
+                );
+            }
+        }
+        Ok(())
     }
 }
