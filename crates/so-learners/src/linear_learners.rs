@@ -5,10 +5,15 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{
-    SoError, SoResult, SoRng, validate_non_negative, validate_positive, validate_probability,
+    SoError, SoResult, SoRng, validate_finite_slice, validate_non_negative, validate_positive,
+    validate_probability,
 };
 use so_formula::{BSplineBasis, NaturalSplineBasis};
-use so_linalg::{Mat, MatRef, axpy, dot, mat_vec_mul_into, scal};
+use so_linalg::{
+    CholeskySolver, Mat, MatRef, Par, Workspace, accurate_mean_and_residuals, axpy, dot, gram_xtx,
+    gram_xtx_with_par, mat_vec_mul, mat_vec_mul_into, scal, solve_lower_in_place,
+    solve_lower_transpose_in_place, two_prod, two_sum, validate_finite_mat,
+};
 use so_optim::{
     CoordinateDescentConfig, ElasticNetResult, compute_lambda_max, solve_elastic_net_cd,
     solve_elastic_net_path,
@@ -77,8 +82,775 @@ impl Predictor for FittedRidge {
     }
 }
 
+/// Lightweight fitted linear predictor returned by [`RidgeLearner`] via [`RegressorFactory::fit`]
+/// when full [`RidgeFit`] diagnostics (`fitted`, `residuals`, `gcv`, `loocv`) are not needed.
+struct FastRidgePredictor {
+    intercept: f64,
+    coefficients: Vec<f64>,
+}
+
+impl Predictor for FastRidgePredictor {
+    fn predict(&self, x: MatRef<'_, f64>) -> SoResult<Vec<f64>> {
+        validate_predict_x("FastRidgePredictor::predict", x, self.coefficients.len())?;
+        linear_predict(x, &self.coefficients, self.intercept)
+    }
+}
+
+struct ScannedXy {
+    x_sums: Vec<f64>,
+    x_max: f64,
+    y_sum: f64,
+    y_max: f64,
+}
+
+/// Validate finiteness/dimensions of `(x, y)` while simultaneously scanning per-column sums
+/// and global `max_abs` in a single cache-friendly pass.
+///
+/// Any `NaN` or `±Inf` poisons the floating-point sum to non-finite under IEEE-754 arithmetic,
+/// triggering exact column-major / index error reporting via `validate_finite_mat` /
+/// `validate_finite_slice`.
+fn validate_and_scan_xy(context: &str, x: MatRef<'_, f64>, y: &[f64]) -> SoResult<ScannedXy> {
+    let n = x.nrows();
+    let p = x.ncols();
+    if n == 0 {
+        return Err(SoError::InsufficientObservations {
+            context: context.to_owned(),
+            required: 1,
+            actual: 0,
+        });
+    }
+    if p == 0 {
+        return Err(SoError::InvalidInput(format!(
+            "{context}: feature matrix `x` must have at least 1 column"
+        )));
+    }
+    if y.len() != n {
+        return Err(SoError::DimensionMismatch {
+            context: format!("{context} target `y`"),
+            expected: n,
+            actual: y.len(),
+        });
+    }
+
+    let mut x_sums = vec![0.0_f64; p];
+    let mut x_max = 0.0_f64;
+    let mut any_non_finite_x = false;
+
+    if let Some(col_slice) = x.try_as_col_major_slice() {
+        for (j, col) in col_slice.chunks_exact(n).enumerate() {
+            let mut s0 = 0.0_f64;
+            let mut s1 = 0.0_f64;
+            let mut s2 = 0.0_f64;
+            let mut s3 = 0.0_f64;
+            let mut m0 = 0.0_f64;
+            let mut m1 = 0.0_f64;
+            let mut m2 = 0.0_f64;
+            let mut m3 = 0.0_f64;
+            let (chunks, rem) = col.as_chunks::<4>();
+            for ch in chunks {
+                s0 += ch[0];
+                s1 += ch[1];
+                s2 += ch[2];
+                s3 += ch[3];
+                m0 = m0.max(ch[0].abs());
+                m1 = m1.max(ch[1].abs());
+                m2 = m2.max(ch[2].abs());
+                m3 = m3.max(ch[3].abs());
+            }
+            let mut csum = (s0 + s1) + (s2 + s3);
+            let mut cmax = m0.max(m1).max(m2.max(m3));
+            for &v in rem {
+                csum += v;
+                cmax = cmax.max(v.abs());
+            }
+            if !csum.is_finite() {
+                any_non_finite_x = true;
+            }
+            x_sums[j] = csum;
+            x_max = x_max.max(cmax);
+        }
+    } else if let Some(row_slice) = x.try_as_row_major_slice() {
+        for row in row_slice.chunks_exact(p) {
+            for (slot, &v) in x_sums.iter_mut().zip(row.iter()) {
+                *slot += v;
+                x_max = x_max.max(v.abs());
+            }
+        }
+        any_non_finite_x = x_sums.iter().any(|s| !s.is_finite());
+    } else {
+        for (j, slot) in x_sums.iter_mut().enumerate() {
+            let mut csum = 0.0_f64;
+            for i in 0..n {
+                let v = x[(i, j)];
+                csum += v;
+                x_max = x_max.max(v.abs());
+            }
+            if !csum.is_finite() {
+                any_non_finite_x = true;
+            }
+            *slot = csum;
+        }
+    }
+    if any_non_finite_x {
+        validate_finite_mat("x", x)?;
+    }
+
+    let mut ys0 = 0.0_f64;
+    let mut ys1 = 0.0_f64;
+    let mut ys2 = 0.0_f64;
+    let mut ys3 = 0.0_f64;
+    let mut ym0 = 0.0_f64;
+    let mut ym1 = 0.0_f64;
+    let mut ym2 = 0.0_f64;
+    let mut ym3 = 0.0_f64;
+    let (y_chunks, y_rem) = y.as_chunks::<4>();
+    for ch in y_chunks {
+        ys0 += ch[0];
+        ys1 += ch[1];
+        ys2 += ch[2];
+        ys3 += ch[3];
+        ym0 = ym0.max(ch[0].abs());
+        ym1 = ym1.max(ch[1].abs());
+        ym2 = ym2.max(ch[2].abs());
+        ym3 = ym3.max(ch[3].abs());
+    }
+    let mut y_sum = (ys0 + ys1) + (ys2 + ys3);
+    let mut y_max = ym0.max(ym1).max(ym2.max(ym3));
+    for &v in y_rem {
+        y_sum += v;
+        y_max = y_max.max(v.abs());
+    }
+    if !y_sum.is_finite() {
+        validate_finite_slice("y", y)?;
+    }
+
+    Ok(ScannedXy {
+        x_sums,
+        x_max,
+        y_sum,
+        y_max,
+    })
+}
+
+struct CenteredY {
+    y_c: Vec<f64>,
+    y_mean_hi: f64,
+    y_mean_lo: f64,
+}
+
+fn center_y_fast(y: &[f64], y_sum: f64, y_max: f64, fit_intercept: bool) -> SoResult<CenteredY> {
+    if !fit_intercept {
+        return Ok(CenteredY {
+            y_c: y.to_vec(),
+            y_mean_hi: 0.0,
+            y_mean_lo: 0.0,
+        });
+    }
+    let n = y.len();
+    let nf = n as f64;
+    let m0 = y_sum / nf;
+    let mut corr = 0.0_f64;
+    let mut max_dev = 0.0_f64;
+    for &yi in y {
+        let d = yi - m0;
+        corr += d;
+        max_dev = max_dev.max(d.abs());
+    }
+    // Severe shift risk (e.g. y + 1e7 or constant nonzero y): use exact two-part centering.
+    if y_max > 0.0 && max_dev <= 1e-3 * y_max {
+        let parts = accurate_mean_and_residuals(y)?;
+        return Ok(CenteredY {
+            y_c: parts.residuals,
+            y_mean_hi: parts.mean,
+            y_mean_lo: parts.mean_lo,
+        });
+    }
+    corr /= nf;
+    let (y_mean_hi, y_mean_lo) = two_sum(m0, corr);
+    let mut y_c = Vec::with_capacity(n);
+    for &yi in y {
+        y_c.push((yi - m0) - corr);
+    }
+    Ok(CenteredY {
+        y_c,
+        y_mean_hi,
+        y_mean_lo,
+    })
+}
+
+fn xt_vec_mul_fast(x: MatRef<'_, f64>, v: &[f64]) -> SoResult<Vec<f64>> {
+    let n = x.nrows();
+    let p = x.ncols();
+    if let Some(col_slice) = x.try_as_col_major_slice() {
+        let mut out = Vec::with_capacity(p);
+        for col in col_slice.chunks_exact(n) {
+            out.push(dot(col, v)?);
+        }
+        return Ok(out);
+    }
+    mat_vec_mul(x.transpose(), v)
+}
+
+fn ridge_compensated_intercept(
+    y_mean_hi: f64,
+    y_mean_lo: f64,
+    x_mean_hi: &[f64],
+    x_mean_lo: &[f64],
+    coefficients: &[f64],
+) -> Option<f64> {
+    let mut hi = y_mean_hi;
+    let mut lo = y_mean_lo;
+    let mut comp = 0.0_f64;
+    for ((&xm_hi, &xm_lo), &bj) in x_mean_hi
+        .iter()
+        .zip(x_mean_lo.iter())
+        .zip(coefficients.iter())
+    {
+        let (prod_hi, prod_lo) = two_prod(xm_hi, bj);
+        if !prod_hi.is_finite() || !prod_lo.is_finite() {
+            return None;
+        }
+        let (s, e1) = two_sum(hi, -prod_hi);
+        if !s.is_finite() || !e1.is_finite() {
+            return None;
+        }
+        hi = s;
+        let term_lo = xm_lo * bj;
+        if !term_lo.is_finite() {
+            return None;
+        }
+        let (t, e2) = two_sum(lo, (e1 - prod_lo) - term_lo);
+        if !t.is_finite() || !e2.is_finite() {
+            return None;
+        }
+        lo = t;
+        comp += e2;
+    }
+    let out = hi + (lo + comp);
+    out.is_finite().then_some(out)
+}
+
+enum CholeskyRidgeOutput {
+    PredictOnly {
+        intercept: f64,
+        coefficients: Vec<f64>,
+    },
+    FullFit(RidgeFit),
+}
+
+/// Equilibrated-Cholesky fast path for fixed-$\lambda$ Ridge regression ($\lambda > 0$, $p \le n$).
+///
+/// Returns `Ok(None)` to trigger exact SVD fallback (`RidgeModel::fit`) whenever $\lambda = 0$,
+/// $p > n$, scales risk overflow/underflow, a column lies near SVD's singular-value truncation
+/// boundary, Cholesky fails, the equilibrated condition upper bound exceeds $4 \times 10^3$, or
+/// the KKT normal-equation residual exceeds $10^{-11}$.
+fn try_fit_ridge_cholesky(
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    scanned: &ScannedXy,
+    lambda: f64,
+    fit_intercept: bool,
+    compute_diagnostics: bool,
+) -> SoResult<Option<CholeskyRidgeOutput>> {
+    let n = x.nrows();
+    let p = x.ncols();
+
+    if lambda <= 0.0 || p > n {
+        return Ok(None);
+    }
+    if scanned.x_max == 0.0 || !(1e-100..=1e100).contains(&scanned.x_max) {
+        return Ok(None);
+    }
+    if scanned.y_max > 0.0 && !(1e-100..=1e100).contains(&scanned.y_max) {
+        return Ok(None);
+    }
+    if !(1e-100..=1e100).contains(&lambda) {
+        return Ok(None);
+    }
+
+    let nf = n as f64;
+    let use_seq = rayon::current_thread_index().is_some()
+        || n.saturating_mul(p).saturating_mul(p) < 4_000_000;
+
+    let cy = center_y_fast(y, scanned.y_sum, scanned.y_max, fit_intercept)?;
+
+    let mut x_mean_hi = vec![0.0_f64; p];
+    let mut x_mean_lo = vec![0.0_f64; p];
+    let mut x_c_owned: Option<Mat<f64>> = None;
+
+    let (g_c, rhs_c) = if !fit_intercept {
+        let g = if use_seq {
+            gram_xtx_with_par(x, Par::Seq)?
+        } else {
+            gram_xtx(x)?
+        };
+        let c = xt_vec_mul_fast(x, &cy.y_c)?;
+        (g, c)
+    } else {
+        for (dst, &s) in x_mean_hi.iter_mut().zip(scanned.x_sums.iter()) {
+            *dst = s / nf;
+        }
+        let g_raw = if use_seq {
+            gram_xtx_with_par(x, Par::Seq)?
+        } else {
+            gram_xtx(x)?
+        };
+
+        let mut needs_explicit_center = false;
+        let mut needs_exact_center = false;
+        for (j, &xm) in x_mean_hi.iter().enumerate() {
+            let g_jj = g_raw[(j, j)];
+            let mean_term = nf * xm * xm;
+            if mean_term > 0.25 * g_jj {
+                needs_explicit_center = true;
+                if mean_term > 0.999_999 * g_jj {
+                    needs_exact_center = true;
+                    break;
+                }
+            }
+        }
+
+        if !needs_explicit_center {
+            // Zero-copy centered Gram: G_c = X^T X - n * x_mean * x_mean^T (<= 0.5 bit loss).
+            let mut g = g_raw;
+            for (j, &xmj) in x_mean_hi.iter().enumerate() {
+                let n_xmj = nf * xmj;
+                for (i, &xmi) in x_mean_hi.iter().enumerate().take(j + 1) {
+                    let val = g[(i, j)] - xmi * n_xmj;
+                    g[(i, j)] = val;
+                    g[(j, i)] = val;
+                }
+                if g[(j, j)] < 0.0 {
+                    g[(j, j)] = 0.0;
+                }
+            }
+            let mut c = xt_vec_mul_fast(x, &cy.y_c)?;
+            let yc_sum: f64 = cy.y_c.iter().sum();
+            if yc_sum != 0.0 {
+                for (cj, &xmj) in c.iter_mut().zip(x_mean_hi.iter()) {
+                    *cj -= xmj * yc_sum;
+                }
+            }
+            (g, c)
+        } else if !needs_exact_center {
+            // Moderately shifted columns (e.g. Uniform(0, 1)): fast 2-pass explicit centering.
+            let mut x_c = Mat::<f64>::zeros(n, p);
+            if let Some(dst) = x_c.try_as_col_major_slice_mut() {
+                if let Some(src_col) = x.try_as_col_major_slice() {
+                    for (j, (s_col, d_col)) in src_col
+                        .chunks_exact(n)
+                        .zip(dst.chunks_exact_mut(n))
+                        .enumerate()
+                    {
+                        let m0 = x_mean_hi[j];
+                        let mut corr = 0.0_f64;
+                        for &v in s_col {
+                            corr += v - m0;
+                        }
+                        corr /= nf;
+                        let (mh, ml) = two_sum(m0, corr);
+                        x_mean_hi[j] = mh;
+                        x_mean_lo[j] = ml;
+                        for (out_v, &in_v) in d_col.iter_mut().zip(s_col.iter()) {
+                            *out_v = (in_v - m0) - corr;
+                        }
+                    }
+                } else {
+                    for (j, d_col) in dst.chunks_exact_mut(n).enumerate() {
+                        let m0 = x_mean_hi[j];
+                        let mut corr = 0.0_f64;
+                        for (i, out_v) in d_col.iter_mut().enumerate() {
+                            let diff = x[(i, j)] - m0;
+                            corr += diff;
+                            *out_v = diff;
+                        }
+                        corr /= nf;
+                        let (mh, ml) = two_sum(m0, corr);
+                        x_mean_hi[j] = mh;
+                        x_mean_lo[j] = ml;
+                        for out_v in d_col.iter_mut() {
+                            *out_v -= corr;
+                        }
+                    }
+                }
+            } else {
+                for (j, (xmh, xml)) in x_mean_hi.iter_mut().zip(x_mean_lo.iter_mut()).enumerate() {
+                    let m0 = *xmh;
+                    let mut corr = 0.0_f64;
+                    for i in 0..n {
+                        corr += x[(i, j)] - m0;
+                    }
+                    corr /= nf;
+                    let (mh, ml) = two_sum(m0, corr);
+                    *xmh = mh;
+                    *xml = ml;
+                    for i in 0..n {
+                        x_c[(i, j)] = (x[(i, j)] - m0) - corr;
+                    }
+                }
+            }
+            let g = if use_seq {
+                gram_xtx_with_par(x_c.as_ref(), Par::Seq)?
+            } else {
+                gram_xtx(x_c.as_ref())?
+            };
+            let c = xt_vec_mul_fast(x_c.as_ref(), &cy.y_c)?;
+            x_c_owned = Some(x_c);
+            (g, c)
+        } else {
+            // Severely shifted or constant columns (+1e7, +2^48): exact two-part centering.
+            let mut x_c = Mat::<f64>::zeros(n, p);
+            let mut col_buf = vec![0.0_f64; n];
+            for (j, (xmh, xml)) in x_mean_hi.iter_mut().zip(x_mean_lo.iter_mut()).enumerate() {
+                if let Some(src_col) = x.try_as_col_major_slice() {
+                    col_buf.copy_from_slice(&src_col[j * n..(j + 1) * n]);
+                } else {
+                    for (i, slot) in col_buf.iter_mut().enumerate() {
+                        *slot = x[(i, j)];
+                    }
+                }
+                let parts = accurate_mean_and_residuals(&col_buf)?;
+                *xmh = parts.mean;
+                *xml = parts.mean_lo;
+                if let Some(dst) = x_c.try_as_col_major_slice_mut() {
+                    dst[j * n..(j + 1) * n].copy_from_slice(&parts.residuals);
+                } else {
+                    for (i, &r) in parts.residuals.iter().enumerate() {
+                        x_c[(i, j)] = r;
+                    }
+                }
+            }
+            let g = if use_seq {
+                gram_xtx_with_par(x_c.as_ref(), Par::Seq)?
+            } else {
+                gram_xtx(x_c.as_ref())?
+            };
+            let c = xt_vec_mul_fast(x_c.as_ref(), &cy.y_c)?;
+            x_c_owned = Some(x_c);
+            (g, c)
+        }
+    };
+
+    // Guard against zero-variance designs or near-zero noise columns near SVD's truncation boundary.
+    let mut g_max = 0.0_f64;
+    for j in 0..p {
+        let gjj = g_c[(j, j)];
+        if !gjj.is_finite() || gjj < 0.0 {
+            return Ok(None);
+        }
+        g_max = g_max.max(gjj);
+    }
+    if g_max == 0.0 {
+        return Ok(None);
+    }
+    let thresh_ratio = 10.0 * (n.max(p) as f64) * f64::EPSILON;
+    let trunc_sq = thresh_ratio * thresh_ratio * (p as f64) * g_max;
+    for j in 0..p {
+        let gjj = g_c[(j, j)];
+        if gjj > 0.0 && gjj <= trunc_sq {
+            return Ok(None);
+        }
+    }
+
+    // Unit-diagonal equilibration: A_eq = D^{-1} (G_c + lambda I) D^{-1}.
+    let mut inv_d = Vec::with_capacity(p);
+    for j in 0..p {
+        let a_jj = g_c[(j, j)] + lambda;
+        if !a_jj.is_finite() || a_jj <= 0.0 {
+            return Ok(None);
+        }
+        let s = 1.0 / a_jj.sqrt();
+        if !s.is_finite() || s == 0.0 {
+            return Ok(None);
+        }
+        inv_d.push(s);
+    }
+
+    let mut a_eq = Mat::<f64>::zeros(p, p);
+    let mut norm1_a_eq = 0.0_f64;
+    for (j, &idj) in inv_d.iter().enumerate() {
+        a_eq[(j, j)] = 1.0;
+        let mut col_l1 = 1.0_f64;
+        for (i, &idi) in inv_d.iter().enumerate() {
+            if i != j {
+                let sym_ij = g_c[(i, j)].midpoint(g_c[(j, i)]);
+                let val = (sym_ij * idi) * idj;
+                if !val.is_finite() {
+                    return Ok(None);
+                }
+                a_eq[(i, j)] = val;
+                col_l1 += val.abs();
+            }
+        }
+        norm1_a_eq = norm1_a_eq.max(col_l1);
+    }
+
+    let chol = match if use_seq || p <= 128 {
+        CholeskySolver::factor_with_par(a_eq.as_ref(), Par::Seq)
+    } else {
+        CholeskySolver::factor(a_eq.as_ref())
+    } {
+        Ok(c) => c,
+        Err(_) => return Ok(None),
+    };
+
+    let l = chol.lower_factor();
+    for j in 0..p {
+        let ljj = l[(j, j)];
+        if !ljj.is_finite() || ljj <= 1e-3 {
+            return Ok(None);
+        }
+    }
+
+    // Rigorous spectral condition bound: kappa_2(A_eq) <= ||A_eq||_1 * ||L^{-1}||_F^2.
+    // Requiring <= 4000 guarantees forward error <= kappa_2(A_eq) * eps < 1e-12.
+    let mut frob_l_inv_sq = 0.0_f64;
+    let mut col_u = vec![0.0_f64; p];
+    for j in 0..p {
+        let diag_val = 1.0 / l[(j, j)];
+        col_u[j] = diag_val;
+        let mut col_sq = diag_val * diag_val;
+        for i in (j + 1)..p {
+            let mut sum = 0.0_f64;
+            for (offset, &uk) in col_u[j..i].iter().enumerate() {
+                sum += l[(i, j + offset)] * uk;
+            }
+            let ui = -sum / l[(i, i)];
+            col_u[i] = ui;
+            col_sq += ui * ui;
+        }
+        frob_l_inv_sq += col_sq;
+    }
+    let cond_upper = norm1_a_eq * frob_l_inv_sq;
+    if !cond_upper.is_finite() || cond_upper > 4_000.0 {
+        return Ok(None);
+    }
+
+    // Solve L L^T z = D^{-1} c in place and unscale beta = D^{-1} z.
+    let mut sol = Vec::with_capacity(p);
+    for (&cj, &idj) in rhs_c.iter().zip(inv_d.iter()) {
+        let v = cj * idj;
+        if !v.is_finite() {
+            return Ok(None);
+        }
+        sol.push(v);
+    }
+    if solve_lower_in_place(l, &mut sol).is_err()
+        || solve_lower_transpose_in_place(l, &mut sol).is_err()
+    {
+        return Ok(None);
+    }
+    for (bj, &idj) in sol.iter_mut().zip(inv_d.iter()) {
+        *bj *= idj;
+        if !bj.is_finite() {
+            return Ok(None);
+        }
+    }
+    let coefficients = sol;
+
+    // Exact KKT normal-equation residual guard: ||(G_c + lambda I) beta - c||_inf.
+    let mut max_res = 0.0_f64;
+    let mut max_scale = 0.0_f64;
+    for (i, (&ci, &bi)) in rhs_c.iter().zip(coefficients.iter()).enumerate() {
+        let mut lhs = lambda * bi;
+        let mut abs_lhs = lhs.abs();
+        for (j, &bj) in coefficients.iter().enumerate() {
+            let term = g_c[(i, j)] * bj;
+            lhs += term;
+            abs_lhs += term.abs();
+        }
+        let res = (lhs - ci).abs();
+        if !res.is_finite() {
+            return Ok(None);
+        }
+        max_res = max_res.max(res);
+        max_scale = max_scale.max(ci.abs()).max(abs_lhs);
+    }
+    if max_scale > 0.0 && max_res > 1e-11 * max_scale {
+        return Ok(None);
+    }
+
+    let intercept = if fit_intercept {
+        let Some(b0) = ridge_compensated_intercept(
+            cy.y_mean_hi,
+            cy.y_mean_lo,
+            &x_mean_hi,
+            &x_mean_lo,
+            &coefficients,
+        ) else {
+            return Ok(None);
+        };
+        b0
+    } else {
+        0.0
+    };
+
+    if !compute_diagnostics {
+        return Ok(Some(CholeskyRidgeOutput::PredictOnly {
+            intercept,
+            coefficients,
+        }));
+    }
+
+    // Full RidgeFit diagnostics (`fitted`, `residuals`, `effective_df`, `gcv`, `loocv`)
+    // via 64-row cache-blocked `CholeskySolver::row_quad_form_inv_into`.
+    let fit_c_vec = if let Some(ref xc) = x_c_owned {
+        mat_vec_mul(xc.as_ref(), &coefficients)?
+    } else if fit_intercept {
+        let mut raw_fit = mat_vec_mul(x, &coefficients)?;
+        let mean_shift = dot(&x_mean_hi, &coefficients)?;
+        for v in &mut raw_fit {
+            *v -= mean_shift;
+        }
+        raw_fit
+    } else {
+        mat_vec_mul(x, &coefficients)?
+    };
+
+    const PANEL_ROWS: usize = 64;
+    let mut h_c = vec![0.0_f64; n];
+    let mut panel = Mat::<f64>::zeros(PANEL_ROWS.min(n), p);
+    let mut ws = Workspace::new();
+    let mut r0 = 0usize;
+    while r0 < n {
+        let kb = (n - r0).min(PANEL_ROWS);
+        if let Some(ref xc) = x_c_owned {
+            for (j, &idj) in inv_d.iter().enumerate() {
+                for r in 0..kb {
+                    let v = xc[(r0 + r, j)] * idj;
+                    if !v.is_finite() {
+                        return Ok(None);
+                    }
+                    panel[(r, j)] = v;
+                }
+            }
+        } else if fit_intercept {
+            for (j, (&xmj, &idj)) in x_mean_hi.iter().zip(inv_d.iter()).enumerate() {
+                for r in 0..kb {
+                    let v = (x[(r0 + r, j)] - xmj) * idj;
+                    if !v.is_finite() {
+                        return Ok(None);
+                    }
+                    panel[(r, j)] = v;
+                }
+            }
+        } else {
+            for (j, &idj) in inv_d.iter().enumerate() {
+                for r in 0..kb {
+                    let v = x[(r0 + r, j)] * idj;
+                    if !v.is_finite() {
+                        return Ok(None);
+                    }
+                    panel[(r, j)] = v;
+                }
+            }
+        }
+        let Ok(panel_view) = panel.as_ref().subrows(0, kb) else {
+            return Ok(None);
+        };
+        if chol
+            .row_quad_form_inv_into(panel_view, &mut h_c[r0..(r0 + kb)], &mut ws)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        r0 += kb;
+    }
+
+    let base_df = if fit_intercept { 1.0 } else { 0.0 };
+    let base_h = if fit_intercept { 1.0 / nf } else { 0.0 };
+    let mut effective_df = base_df;
+    let mut fitted = Vec::with_capacity(n);
+    let mut residuals = Vec::with_capacity(n);
+    let mut rss = 0.0_f64;
+    let mut loocv_sum = 0.0_f64;
+
+    for ((&yci, &fit_c), &hci) in cy.y_c.iter().zip(fit_c_vec.iter()).zip(h_c.iter()) {
+        if !hci.is_finite() {
+            return Ok(None);
+        }
+        effective_df += hci;
+        let hii = base_h + hci;
+        let r = yci - fit_c;
+        let f = (fit_c + cy.y_mean_lo) + cy.y_mean_hi;
+        if !r.is_finite() || !f.is_finite() {
+            return Ok(None);
+        }
+        fitted.push(f);
+        residuals.push(r);
+        rss += r * r;
+        let om_h = (1.0 - hii).max(1e-12);
+        let loo_r = r / om_h;
+        loocv_sum += loo_r * loo_r;
+    }
+
+    let denom_gcv = (1.0 - effective_df / nf).max(1e-12);
+    let gcv = (rss / nf) / (denom_gcv * denom_gcv);
+    let loocv = loocv_sum / nf;
+    if !gcv.is_finite() || !loocv.is_finite() || !effective_df.is_finite() {
+        return Ok(None);
+    }
+
+    Ok(Some(CholeskyRidgeOutput::FullFit(RidgeFit {
+        intercept,
+        coefficients,
+        lambda,
+        effective_df,
+        gcv,
+        loocv,
+        fitted,
+        residuals,
+    })))
+}
+
+struct WeightedRidgeXy {
+    x_w: Mat<f64>,
+    y_w: Vec<f64>,
+    x_mean: Vec<f64>,
+    y_mean: f64,
+}
+
+fn build_weighted_ridge_xy(
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    w: &[f64],
+    n: usize,
+    p: usize,
+    fit_intercept: bool,
+) -> SoResult<WeightedRidgeXy> {
+    let w_sum: f64 = w.iter().sum();
+    let scale = (n as f64) / w_sum;
+    let (x_mean, y_mean) = if fit_intercept {
+        let mut xm = vec![0.0_f64; p];
+        mat_vec_mul_into(x.transpose(), w, &mut xm)?;
+        scal(1.0 / w_sum, &mut xm);
+        let ym = dot(w, y)? / w_sum;
+        (xm, ym)
+    } else {
+        (vec![0.0_f64; p], 0.0)
+    };
+
+    let sqrt_w: Vec<f64> = w.iter().map(|&wi| (wi * scale).sqrt()).collect();
+    let x_w = Mat::from_fn(n, p, |i, j| sqrt_w[i] * (x[(i, j)] - x_mean[j]));
+    let y_w: Vec<f64> = y
+        .iter()
+        .zip(sqrt_w.iter())
+        .map(|(&yi, &sw)| sw * (yi - y_mean))
+        .collect();
+    Ok(WeightedRidgeXy {
+        x_w,
+        y_w,
+        x_mean,
+        y_mean,
+    })
+}
+
 impl RidgeLearner {
     /// Fit a Ridge regression model with optional observation `weights`.
+    ///
+    /// Uses an equilibrated-Cholesky fast path for fixed $\lambda > 0$ and $p \le n$ with
+    /// automatic fallback to exact SVD (`so_reg::RidgeModel::fit`) whenever $\lambda = 0$,
+    /// $p > n$, extreme scales, or ill-conditioning arise.
     ///
     /// # Errors
     ///
@@ -89,15 +861,19 @@ impl RidgeLearner {
         y: &[f64],
         weights: Option<&[f64]>,
     ) -> SoResult<FittedRidge> {
-        let (n, p) = validate_xyw("RidgeLearner", x, y, weights)?;
-        if let Some(lam) = self.lambda {
-            validate_non_negative("RidgeLearner::lambda", lam)?;
-        }
-
         let fit = match weights {
-            None => match self.lambda {
-                Some(lam) => RidgeModel::fit(x, y, lam, self.fit_intercept)?,
-                None => {
+            None => {
+                let scanned = validate_and_scan_xy("RidgeLearner", x, y)?;
+                if let Some(lam) = self.lambda {
+                    validate_non_negative("RidgeLearner::lambda", lam)?;
+                    if let Some(CholeskyRidgeOutput::FullFit(fast_fit)) =
+                        try_fit_ridge_cholesky(x, y, &scanned, lam, self.fit_intercept, true)?
+                    {
+                        fast_fit
+                    } else {
+                        RidgeModel::fit(x, y, lam, self.fit_intercept)?
+                    }
+                } else {
                     RidgeModel::fit_cv(
                         x,
                         y,
@@ -107,31 +883,37 @@ impl RidgeLearner {
                     )?
                     .best_fit
                 }
-            },
+            }
             Some(w) => {
-                // Exact weighted Ridge via weighted centering + normalized sqrt(w_i) scaling.
-                let w_sum: f64 = w.iter().sum();
-                let scale = (n as f64) / w_sum;
-                let (x_mean, y_mean) = if self.fit_intercept {
-                    let mut xm = vec![0.0_f64; p];
-                    mat_vec_mul_into(x.transpose(), w, &mut xm)?;
-                    scal(1.0 / w_sum, &mut xm);
-                    let ym = dot(w, y)? / w_sum;
-                    (xm, ym)
-                } else {
-                    (vec![0.0_f64; p], 0.0)
-                };
-
-                let sqrt_w: Vec<f64> = w.iter().map(|&wi| (wi * scale).sqrt()).collect();
-                let x_w = Mat::from_fn(n, p, |i, j| sqrt_w[i] * (x[(i, j)] - x_mean[j]));
-                let y_w: Vec<f64> = y
-                    .iter()
-                    .zip(sqrt_w.iter())
-                    .map(|(&yi, &sw)| sw * (yi - y_mean))
-                    .collect();
+                let (n, p) = validate_xyw("RidgeLearner", x, y, Some(w))?;
+                if let Some(lam) = self.lambda {
+                    validate_non_negative("RidgeLearner::lambda", lam)?;
+                }
+                let WeightedRidgeXy {
+                    x_w,
+                    y_w,
+                    x_mean,
+                    y_mean,
+                } = build_weighted_ridge_xy(x, y, w, n, p, self.fit_intercept)?;
 
                 let mut base = match self.lambda {
-                    Some(lam) => RidgeModel::fit(x_w.as_ref(), &y_w, lam, false)?,
+                    Some(lam) => {
+                        let scanned_w = validate_and_scan_xy("RidgeLearner", x_w.as_ref(), &y_w)?;
+                        if let Some(CholeskyRidgeOutput::FullFit(fast_fit)) =
+                            try_fit_ridge_cholesky(
+                                x_w.as_ref(),
+                                &y_w,
+                                &scanned_w,
+                                lam,
+                                false,
+                                true,
+                            )?
+                        {
+                            fast_fit
+                        } else {
+                            RidgeModel::fit(x_w.as_ref(), &y_w, lam, false)?
+                        }
+                    }
                     None => {
                         RidgeModel::fit_cv(
                             x_w.as_ref(),
@@ -170,6 +952,61 @@ impl RegressorFactory for RidgeLearner {
         weights: Option<&[f64]>,
         _seed: u64,
     ) -> SoResult<Box<dyn Predictor>> {
+        if let Some(lam) = self.lambda {
+            match weights {
+                None => {
+                    let scanned = validate_and_scan_xy("RidgeLearner", x, y)?;
+                    validate_non_negative("RidgeLearner::lambda", lam)?;
+                    if let Some(CholeskyRidgeOutput::PredictOnly {
+                        intercept,
+                        coefficients,
+                    }) = try_fit_ridge_cholesky(x, y, &scanned, lam, self.fit_intercept, false)?
+                    {
+                        return Ok(Box::new(FastRidgePredictor {
+                            intercept,
+                            coefficients,
+                        }));
+                    }
+                    let fit = RidgeModel::fit(x, y, lam, self.fit_intercept)?;
+                    return Ok(Box::new(FittedRidge { fit }));
+                }
+                Some(w) => {
+                    let (n, p) = validate_xyw("RidgeLearner", x, y, Some(w))?;
+                    validate_non_negative("RidgeLearner::lambda", lam)?;
+                    let WeightedRidgeXy {
+                        x_w,
+                        y_w,
+                        x_mean,
+                        y_mean,
+                    } = build_weighted_ridge_xy(x, y, w, n, p, self.fit_intercept)?;
+                    let scanned_w = validate_and_scan_xy("RidgeLearner", x_w.as_ref(), &y_w)?;
+                    let coefficients =
+                        if let Some(CholeskyRidgeOutput::PredictOnly { coefficients, .. }) =
+                            try_fit_ridge_cholesky(
+                                x_w.as_ref(),
+                                &y_w,
+                                &scanned_w,
+                                lam,
+                                false,
+                                false,
+                            )?
+                        {
+                            coefficients
+                        } else {
+                            RidgeModel::fit(x_w.as_ref(), &y_w, lam, false)?.coefficients
+                        };
+                    let intercept = if self.fit_intercept {
+                        y_mean - dot(&x_mean, &coefficients)?
+                    } else {
+                        0.0
+                    };
+                    return Ok(Box::new(FastRidgePredictor {
+                        intercept,
+                        coefficients,
+                    }));
+                }
+            }
+        }
         Ok(Box::new(self.fit_model(x, y, weights)?))
     }
 }
@@ -1241,5 +2078,332 @@ impl ClassifierFactory for SplineGamLearner {
         seed: u64,
     ) -> SoResult<Box<dyn ProbPredictor>> {
         Ok(Box::new(self.fit_classifier(x, y, weights, seed)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use so_linalg::{mat_ref_row_major, mat_to_row_major};
+
+    fn assert_close(got: f64, exp: f64, tol: f64, label: &str) {
+        let diff = (got - exp).abs();
+        let scale = exp.abs().max(1.0);
+        assert!(
+            diff <= tol * scale,
+            "{label}: got={got:.16e}, exp={exp:.16e}, diff={diff:.3e} (tol={:.3e})",
+            tol * scale
+        );
+    }
+
+    fn assert_ridge_fit_parity(got: &RidgeFit, exp: &RidgeFit, tol: f64, label: &str) {
+        assert_close(
+            got.intercept,
+            exp.intercept,
+            tol,
+            &format!("{label} intercept"),
+        );
+        assert_eq!(got.coefficients.len(), exp.coefficients.len());
+        for (j, (&a, &b)) in got
+            .coefficients
+            .iter()
+            .zip(exp.coefficients.iter())
+            .enumerate()
+        {
+            assert_close(a, b, tol, &format!("{label} coef[{j}]"));
+        }
+        assert_close(
+            got.effective_df,
+            exp.effective_df,
+            tol,
+            &format!("{label} effective_df"),
+        );
+        assert_close(got.gcv, exp.gcv, tol, &format!("{label} gcv"));
+        assert_close(got.loocv, exp.loocv, tol, &format!("{label} loocv"));
+        for (i, (&a, &b)) in got.fitted.iter().zip(exp.fitted.iter()).enumerate() {
+            assert_close(a, b, tol, &format!("{label} fitted[{i}]"));
+        }
+        for (i, (&a, &b)) in got.residuals.iter().zip(exp.residuals.iter()).enumerate() {
+            assert_close(a, b, tol, &format!("{label} residuals[{i}]"));
+        }
+    }
+
+    #[test]
+    fn ridge_cholesky_matches_svd_unweighted_weighted_standardized_unstandardized() {
+        let mut rng = SoRng::seed(202612);
+        let n = 320usize;
+        let p = 12usize;
+        let x_std = Mat::from_fn(n, p, |_, _| rng.standard_normal());
+        let x_te = Mat::from_fn(40, p, |_, _| rng.standard_normal());
+        let beta_true: Vec<f64> = (0..p)
+            .map(|j| if j % 2 == 0 { 1.2 } else { -0.7 } / ((j + 1) as f64).sqrt())
+            .collect();
+        let y: Vec<f64> = (0..n)
+            .map(|i| {
+                let mut lin = 2.5;
+                for (j, &bj) in beta_true.iter().enumerate() {
+                    lin += x_std[(i, j)] * bj;
+                }
+                lin + 0.4 * rng.standard_normal()
+            })
+            .collect();
+        let weights: Vec<f64> = (0..n).map(|_| 0.25 + 2.5 * rng.next_f64()).collect();
+
+        // Unstandardized positively shifted design with heterogeneous column scales.
+        let x_unstd = Mat::from_fn(n, p, |i, j| {
+            let scale = if j % 3 == 0 {
+                50.0
+            } else if j % 3 == 1 {
+                0.05
+            } else {
+                3.0
+            };
+            scale * (x_std[(i, j)] + 2.0)
+        });
+        let x_unstd_te = Mat::from_fn(40, p, |i, j| {
+            let scale = if j % 3 == 0 {
+                50.0
+            } else if j % 3 == 1 {
+                0.05
+            } else {
+                3.0
+            };
+            scale * (x_te[(i, j)] + 2.0)
+        });
+        let x_std_row_buf = mat_to_row_major(x_std.as_ref());
+        let x_std_row = mat_ref_row_major(&x_std_row_buf, n, p).unwrap();
+
+        for &fit_intercept in &[true, false] {
+            for &lam in &[0.05_f64, 1.0, 25.0] {
+                let learner = RidgeLearner {
+                    lambda: Some(lam),
+                    fit_intercept,
+                    ..RidgeLearner::default()
+                };
+
+                // 1. Standardized column-major & row-major (Tier 1 zero-copy fast path).
+                let scanned = validate_and_scan_xy("test", x_std.as_ref(), &y).unwrap();
+                assert!(
+                    try_fit_ridge_cholesky(x_std.as_ref(), &y, &scanned, lam, fit_intercept, false)
+                        .unwrap()
+                        .is_some(),
+                    "standardized design must hit Cholesky fast path"
+                );
+                let svd_ref = RidgeModel::fit(x_std.as_ref(), &y, lam, fit_intercept).unwrap();
+                let fast_col = learner.fit_model(x_std.as_ref(), &y, None).unwrap();
+                let fast_row = learner.fit_model(x_std_row, &y, None).unwrap();
+                assert_ridge_fit_parity(&fast_col.fit, &svd_ref, 1e-12, "std col");
+                assert_ridge_fit_parity(&fast_row.fit, &svd_ref, 1e-12, "std row");
+
+                let fac_pred = RegressorFactory::fit(&learner, x_std.as_ref(), &y, None, 0)
+                    .unwrap()
+                    .predict(x_te.as_ref())
+                    .unwrap();
+                let svd_pred = svd_ref.predict(x_te.as_ref()).unwrap();
+                for (i, (&a, &b)) in fac_pred.iter().zip(svd_pred.iter()).enumerate() {
+                    assert_close(a, b, 1e-12, &format!("std factory pred[{i}]"));
+                }
+
+                // 2. Unstandardized positively shifted & multi-scale (Tier 2 fast centering).
+                let scanned_u = validate_and_scan_xy("test", x_unstd.as_ref(), &y).unwrap();
+                assert!(
+                    try_fit_ridge_cholesky(
+                        x_unstd.as_ref(),
+                        &y,
+                        &scanned_u,
+                        lam,
+                        fit_intercept,
+                        true
+                    )
+                    .unwrap()
+                    .is_some(),
+                    "unstandardized well-conditioned design must hit Cholesky fast path"
+                );
+                let svd_u = RidgeModel::fit(x_unstd.as_ref(), &y, lam, fit_intercept).unwrap();
+                let fast_u = learner.fit_model(x_unstd.as_ref(), &y, None).unwrap();
+                assert_ridge_fit_parity(&fast_u.fit, &svd_u, 1e-12, "unstd");
+
+                let fac_u_pred = RegressorFactory::fit(&learner, x_unstd.as_ref(), &y, None, 0)
+                    .unwrap()
+                    .predict(x_unstd_te.as_ref())
+                    .unwrap();
+                let svd_u_pred = svd_u.predict(x_unstd_te.as_ref()).unwrap();
+                for (i, (&a, &b)) in fac_u_pred.iter().zip(svd_u_pred.iter()).enumerate() {
+                    assert_close(a, b, 1e-12, &format!("unstd factory pred[{i}]"));
+                }
+
+                // 3. Weighted Ridge parity vs direct SVD on weighted transformed system.
+                let WeightedRidgeXy {
+                    x_w,
+                    y_w,
+                    x_mean,
+                    y_mean,
+                } = build_weighted_ridge_xy(x_std.as_ref(), &y, &weights, n, p, fit_intercept)
+                    .unwrap();
+                let mut svd_w = RidgeModel::fit(x_w.as_ref(), &y_w, lam, false).unwrap();
+                if fit_intercept {
+                    svd_w.intercept = y_mean - dot(&x_mean, &svd_w.coefficients).unwrap();
+                }
+                svd_w.fitted =
+                    linear_predict(x_std.as_ref(), &svd_w.coefficients, svd_w.intercept).unwrap();
+                svd_w.residuals = y
+                    .iter()
+                    .zip(svd_w.fitted.iter())
+                    .map(|(&yi, &fi)| yi - fi)
+                    .collect();
+
+                let fast_w = learner
+                    .fit_model(x_std.as_ref(), &y, Some(&weights))
+                    .unwrap();
+                assert_ridge_fit_parity(&fast_w.fit, &svd_w, 1e-12, "weighted");
+
+                let fac_w_pred =
+                    RegressorFactory::fit(&learner, x_std.as_ref(), &y, Some(&weights), 0)
+                        .unwrap()
+                        .predict(x_te.as_ref())
+                        .unwrap();
+                let svd_w_pred = svd_w.predict(x_te.as_ref()).unwrap();
+                for (i, (&a, &b)) in fac_w_pred.iter().zip(svd_w_pred.iter()).enumerate() {
+                    assert_close(a, b, 1e-12, &format!("weighted factory pred[{i}]"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ridge_cholesky_shifted_collinear_zero_lambda_high_dim_and_scale_safeguards() {
+        let mut rng = SoRng::seed(202613);
+        let n = 120usize;
+        let p = 5usize;
+        let x_base = Mat::from_fn(n, p, |_, _| rng.standard_normal());
+        let y_base: Vec<f64> = (0..n)
+            .map(|i| {
+                1.5 + 2.0 * x_base[(i, 0)] - 1.0 * x_base[(i, 1)]
+                    + 0.5 * x_base[(i, 2)]
+                    + 0.2 * rng.standard_normal()
+            })
+            .collect();
+
+        // 1. Shifted (+1e7) X and (+1e7) y: exact two-part centering path matches SVD to < 1e-12.
+        let shift = 1e7_f64;
+        let x_sh = Mat::from_fn(n, p, |i, j| x_base[(i, j)] + shift * ((j + 1) as f64));
+        let y_sh: Vec<f64> = y_base.iter().map(|&v| v + shift).collect();
+        let learner_1 = RidgeLearner {
+            lambda: Some(1.0),
+            fit_intercept: true,
+            ..RidgeLearner::default()
+        };
+        let scanned_sh = validate_and_scan_xy("shift", x_sh.as_ref(), &y_sh).unwrap();
+        assert!(
+            try_fit_ridge_cholesky(x_sh.as_ref(), &y_sh, &scanned_sh, 1.0, true, true)
+                .unwrap()
+                .is_some(),
+            "shifted well-conditioned design must stay fast with exact two-part centering"
+        );
+        let fast_sh = learner_1.fit_model(x_sh.as_ref(), &y_sh, None).unwrap();
+        let svd_sh = RidgeModel::fit(x_sh.as_ref(), &y_sh, 1.0, true).unwrap();
+        assert_ridge_fit_parity(&fast_sh.fit, &svd_sh, 1e-12, "shifted +1e7");
+
+        // 2. Exact collinearity (col2 = col0 + col1) across lambda = 1.0, 1e-12, 1e-35, 0.0.
+        let x_col = Mat::from_fn(n, 3, |i, j| match j {
+            0 => x_base[(i, 0)],
+            1 => x_base[(i, 1)],
+            2 => x_base[(i, 0)] + x_base[(i, 1)],
+            _ => 0.0,
+        });
+        for &lam in &[1.0_f64, 1e-8, 1e-35, 0.0] {
+            let l = RidgeLearner {
+                lambda: Some(lam),
+                fit_intercept: true,
+                ..RidgeLearner::default()
+            };
+            let got = l.fit_model(x_col.as_ref(), &y_base, None).unwrap();
+            let exp = RidgeModel::fit(x_col.as_ref(), &y_base, lam, true).unwrap();
+            assert_ridge_fit_parity(&got.fit, &exp, 1e-12, &format!("collinear lam={lam:e}"));
+            let fac_p = RegressorFactory::fit(&l, x_col.as_ref(), &y_base, None, 0)
+                .unwrap()
+                .predict(x_col.as_ref())
+                .unwrap();
+            let svd_p = exp.predict(x_col.as_ref()).unwrap();
+            for (i, (&a, &b)) in fac_p.iter().zip(svd_p.iter()).enumerate() {
+                assert_close(a, b, 1e-12, &format!("collinear lam={lam:e} pred[{i}]"));
+            }
+        }
+        // Tiny/zero lambda on collinear design must fall back to SVD (return None from Cholesky).
+        let scanned_col = validate_and_scan_xy("col", x_col.as_ref(), &y_base).unwrap();
+        for &tiny_lam in &[0.0_f64, 1e-35, 1e-12] {
+            assert!(
+                try_fit_ridge_cholesky(
+                    x_col.as_ref(),
+                    &y_base,
+                    &scanned_col,
+                    tiny_lam,
+                    true,
+                    false
+                )
+                .unwrap()
+                .is_none(),
+                "collinear design with lam={tiny_lam:e} must fall back to SVD"
+            );
+        }
+
+        // 3. High-dimensional p > n must fall back to SVD and match exactly.
+        let x_wide = Mat::from_fn(15, 30, |_, _| rng.standard_normal());
+        let y_wide: Vec<f64> = (0..15).map(|i| y_base[i]).collect();
+        let scanned_w = validate_and_scan_xy("wide", x_wide.as_ref(), &y_wide).unwrap();
+        assert!(
+            try_fit_ridge_cholesky(x_wide.as_ref(), &y_wide, &scanned_w, 1.0, true, false)
+                .unwrap()
+                .is_none(),
+            "p > n must fall back to SVD"
+        );
+        let got_wide = learner_1.fit_model(x_wide.as_ref(), &y_wide, None).unwrap();
+        let exp_wide = RidgeModel::fit(x_wide.as_ref(), &y_wide, 1.0, true).unwrap();
+        assert_ridge_fit_parity(&got_wide.fit, &exp_wide, 1e-12, "p > n");
+
+        // 4. Extreme scales: y * 1e-9 stays on fast path; x * 1e150 / 1e-150 falls back to SVD.
+        let y_tiny: Vec<f64> = y_base.iter().map(|&v| v * 1e-9).collect();
+        let got_tiny = learner_1.fit_model(x_base.as_ref(), &y_tiny, None).unwrap();
+        let exp_tiny = RidgeModel::fit(x_base.as_ref(), &y_tiny, 1.0, true).unwrap();
+        assert_ridge_fit_parity(&got_tiny.fit, &exp_tiny, 1e-12, "y * 1e-9");
+
+        for &scale in &[1e150_f64, 1e-150] {
+            let x_ext = Mat::from_fn(n, p, |i, j| x_base[(i, j)] * scale);
+            let scanned_e = validate_and_scan_xy("ext", x_ext.as_ref(), &y_base).unwrap();
+            assert!(
+                try_fit_ridge_cholesky(x_ext.as_ref(), &y_base, &scanned_e, 1.0, true, false)
+                    .unwrap()
+                    .is_none()
+            );
+            let got_ext = learner_1.fit_model(x_ext.as_ref(), &y_base, None).unwrap();
+            let exp_ext = RidgeModel::fit(x_ext.as_ref(), &y_base, 1.0, true).unwrap();
+            assert_ridge_fit_parity(&got_ext.fit, &exp_ext, 1e-12, &format!("scale={scale:e}"));
+        }
+
+        // 5. Constant nonzero column mixed with continuous features matches SVD to < 1e-12.
+        let x_const = Mat::from_fn(n, 3, |i, j| match j {
+            0 => 7.25,
+            1 => x_base[(i, 0)],
+            _ => x_base[(i, 1)],
+        });
+        let got_c = learner_1
+            .fit_model(x_const.as_ref(), &y_base, None)
+            .unwrap();
+        let exp_c = RidgeModel::fit(x_const.as_ref(), &y_base, 1.0, true).unwrap();
+        assert_ridge_fit_parity(&got_c.fit, &exp_c, 1e-12, "constant col");
+
+        // 6. Non-finite inputs return exact NonFiniteInput errors.
+        let mut x_nan = x_base.clone();
+        x_nan[(3, 2)] = f64::NAN;
+        assert!(matches!(
+            learner_1.fit_model(x_nan.as_ref(), &y_base, None),
+            Err(SoError::NonFiniteInput { ref name, .. }) if name == "x"
+        ));
+        let mut y_inf = y_base.clone();
+        y_inf[5] = f64::INFINITY;
+        assert!(matches!(
+            learner_1.fit_model(x_base.as_ref(), &y_inf, None),
+            Err(SoError::NonFiniteInput { ref name, .. }) if name == "y"
+        ));
     }
 }

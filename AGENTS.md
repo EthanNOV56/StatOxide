@@ -107,6 +107,34 @@ Keep a permanent regression test for every bug fix. Check affected behavior and 
 
 Keep compact deterministic cases in routine CI. Run expensive simulations and scale benchmarks as reproducible extended checks. Report what ran, what failed and what remains unverified. A documentation-only change needs link, policy, diff and applicable example checks. Preserve the full release checks for implementation slices.
 
+### Three-Tier API Verification & Benchmark Governance
+
+Every public API and optimization slice falls into one of three verification tiers (see [4-Layer Benchmark & Accuracy-Oracle Specification](docs/developer/roadmap/benchmarks.md)):
+
+| Tier | Scope | Mandatory Gate |
+| :--- | :--- | :--- |
+| **Tier A** | Core mathematical estimators, algorithmic fast-paths (e.g., Gram coordinate descent, Cholesky-IRLS, minimax rational approximations, analytic score recursions, single-QR projections, batched triangular solves), SIMD/vectorized slice paths, and multi-layout matrix entry points | **Independent Mature-Rival Oracle + `1T`/`4T` & Layout Bench Gate.** Must test and benchmark **both** `RowMajor` (C-order) and `ColMajor` (F-order) inputs on multi-layout entry points, plus **both** `1T` and `4T` (`RAYON_NUM_THREADS=1` and `4`) to catch single-thread regressions and thread-scaling cliffs. Every new Tier-A estimator or fast-path PR MUST ship its independent oracle AND Tier-A benchmark in the same vertical slice. |
+| **Tier B** | Cross-feature combinations (`weights × offset × missing × cluster × non_negative × penalty_factors`), convergence/early-stopping boundaries, scale/shift/permutation equivariance, and `1T == 4T` determinism | **Property, Combinatorial & Adversarial Oracle.** No separate micro-benchmark required. |
+| **Tier C** | Builders, configuration structs, getters, display/formatting helpers, and re-exports | **Standard Unit Tests only.** Explicitly do **not** add low-signal micro-benchmarks for Tier-C APIs. |
+
+**Internal Regression Benches vs. Mandatory Mature-Rival Pairing (Red Line):**
+
+- **Internal Regression Benches** — Layer-1 pure-Rust suites (`crates/*/benches/*.rs`) and `py-statoxide/benches/bench_dense_products.py` catch self-regressions, `RowMajor`/`ColMajor` layout cliffs, heap allocations, and `1T`/`4T` thread-scaling drops. They are necessary but **never sufficient** to establish external competitiveness or statistical correctness.
+- **Mandatory Mature-Rival Paired Benchmarks & Oracles** — Layer-2 cross-ecosystem benchmarks (`py-statoxide/benches/bench_wave*.py`, `bench_rival*.py`) and live external oracle suites (`py-statoxide/tests/oracles/`). A Tier-A estimator or fast-path is **NOT** considered performance-validated or accuracy-validated until it is paired head-to-head against a mature external rival (`SciPy`, `statsmodels`, `linearmodels`, `pyfixest`/`fixest`, `arch`, `statsforecast`, `lifelines`, `scikit-learn`, `LightGBM`/`XGBoost`, `DoubleML`, `EconML`, `PyMC`/`ArviZ`/`Stan`/`nutpie`, or R `stats`/`MASS`/`survival`/`sandwich`/`lavaan`/`grf`), reporting **both** speedup **and** `Max Abs Err` on identical inputs, convergence tolerances, and pinned thread budgets.
+
+**Banned Anti-Pattern — Homologous / Shared-Pruning Oracles:** A differential reference or oracle implementation in tests MUST **never** share any non-trivial pruning rule, threshold guard, reparameterization, cancellation check, active-set heuristic, or fast-path helper with the optimized implementation under test. Always verify fast paths against a genuinely independent, unpruned textbook/direct reference or an external statistical ecosystem oracle (R, SciPy, statsmodels, `mpmath`, NIST StRD).
+
+**Standard Adversarial Numerical Vector Checklist (Tier A & Tier B):** Cover all applicable boundary inputs for each estimator or kernel:
+
+- Extreme magnitudes (`1e-140`, `1e-8`, `1e8`, `1e140`) and IEEE-754 subnormals (`< 1e-290`).
+- Large constant shifts (`+1e7`) and $2^{40}$ accumulation/catastrophic-cancellation drift.
+- Constant, all-zero, perfectly collinear, rank-deficient, and underdetermined ($p > n$) design matrices.
+- Complete and quasi-complete separation (Logit, Probit, Cox PH, FE-GLM).
+- Single-cluster, single-group, singleton-FE, and zero-weight boundaries.
+- `NaN` and `±Inf` inputs verifying canonical typed `SoError` reporting (zero silent dropping or panics).
+
+Run `just coverage-audit` (`python3 tools/coverage_report.py --verify`) to surface exact symbol-level Oracle coverage, uncovered `.pyi` symbols, separated **Rival-Paired Benchmark Coverage** vs. **Self-Only Regression Coverage**, Rust Layer-1 bench case counts, and layout/concurrency gaps before opening a PR.
+
 ---
 
 ## 6. Coordinator–Subagent Delegation Protocol

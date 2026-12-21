@@ -20,3 +20,10 @@ so-linalg.workspace = true
 
 [lints]
 workspace = true
+
+[lib]
+bench = false
+
+[[bench]]
+name = "formula_materialize"
+harness = false

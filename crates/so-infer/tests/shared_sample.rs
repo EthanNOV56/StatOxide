@@ -1255,19 +1255,20 @@ fn round4_same_leaf_restriction_precedence_and_two_part_precision_boundaries() {
         Err(SoError::NumericalInstability(_))
     ));
 
-    // 3. Two-part denominator stability resolves `|threshold + half_ulp| > threshold` cleanly
-    //    even though `d.value() == threshold` in single f64, while exact `threshold` stays unstable.
+    // 3. Two-part denominator stability resolves `|threshold + quarter_ulp| > threshold` cleanly
+    //    even though `d.value() == threshold` in single f64 (independent of LSB parity under RNE),
+    //    while exact `threshold` stays unstable.
     let z95 = norm_isf(0.025);
     let exact_se = 0.5_f64; // l2_norm([0.25, -0.25, 0.25, -0.25]) == 0.5 exactly
-    let threshold = z95 * exact_se; // in (0.5, 1.0), so half-ulp is 2^-54
-    let half_ulp = 2.0_f64.powi(-54);
+    let threshold = z95 * exact_se; // in (0.5, 1.0), so 1 ULP is 2^-53 and 0.25 ULP is 2^-55
+    let quarter_ulp = 2.0_f64.powi(-55);
     let d_two_part = Estimate::from_contributions_two_part(
         &rows,
         threshold,
-        half_ulp,
+        quarter_ulp,
         0.0,
         &[0.25, -0.25, 0.25, -0.25, 0.0, 0.0, 0.0, 0.0],
-        "denom_threshold_plus_half_ulp",
+        "denom_threshold_plus_quarter_ulp",
     )
     .unwrap();
     assert_eq!(d_two_part.value(), threshold);

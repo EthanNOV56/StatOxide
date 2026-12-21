@@ -8,8 +8,8 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use numpy::{
-    PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray3,
-    PyUntypedArrayMethods,
+    PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
+    PyReadonlyArray3, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -25,8 +25,8 @@ use so_bayes::{
 use so_core::SoRng;
 
 use crate::numpy_bridge::{
-    Array1F64, Array2F64, extract_design_2d, extract_i64_vec, vec_f64_to_pyarray1,
-    vec_usize_to_pyarray1, vec_vec_f64_to_pyarray2,
+    Array1F64, Array2F64, extract_design_2d, extract_i64_vec, reject_numpy_masked,
+    vec_f64_to_pyarray1, vec_usize_to_pyarray1, vec_vec_f64_to_pyarray2,
 };
 use crate::so_err_to_py;
 
@@ -124,25 +124,116 @@ fn extract_opt_vec_f64(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<f6
     }
 }
 
-fn extract_chains_2d(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<f64>>> {
-    if let Ok(arr2) = Array2F64::extract(obj) {
-        let m = arr2.as_mat_ref()?;
-        let mut out = Vec::with_capacity(m.nrows());
-        for i in 0..m.nrows() {
-            let mut row = Vec::with_capacity(m.ncols());
-            for j in 0..m.ncols() {
-                row.push(m[(i, j)]);
+/// Zero-copy holder for a 2D `(n_chains, n_draws)` row-major draw matrix (or 1D single-chain
+/// array), borrowing C-contiguous `float64` NumPy buffers directly without heap allocation.
+enum Chains2DBorrow<'py> {
+    Borrowed2D {
+        arr: PyReadonlyArray2<'py, f64>,
+        n_chains: usize,
+        n_draws: usize,
+    },
+    Borrowed1D {
+        arr: PyReadonlyArray1<'py, f64>,
+        n_draws: usize,
+    },
+    Owned {
+        flat: Vec<f64>,
+        n_chains: usize,
+        n_draws: usize,
+    },
+}
+
+impl<'py> Chains2DBorrow<'py> {
+    fn extract(obj: &Bound<'py, PyAny>) -> PyResult<Self> {
+        reject_numpy_masked(obj, "chains")?;
+        if let Ok(arr) = obj.extract::<PyReadonlyArray2<'py, f64>>() {
+            let shape = arr.shape();
+            let (n_chains, n_draws) = (shape[0], shape[1]);
+            if arr.is_c_contiguous() && arr.as_slice().is_ok() {
+                return Ok(Self::Borrowed2D {
+                    arr,
+                    n_chains,
+                    n_draws,
+                });
             }
-            out.push(row);
+            let view = arr.as_array();
+            let mut flat = Vec::with_capacity(n_chains.saturating_mul(n_draws));
+            for i in 0..n_chains {
+                for j in 0..n_draws {
+                    flat.push(view[(i, j)]);
+                }
+            }
+            return Ok(Self::Owned {
+                flat,
+                n_chains,
+                n_draws,
+            });
         }
-        return Ok(out);
+        if let Ok(arr) = obj.extract::<PyReadonlyArray1<'py, f64>>() {
+            let n_draws = arr.len();
+            if arr.as_slice().is_ok() {
+                return Ok(Self::Borrowed1D { arr, n_draws });
+            }
+            let flat: Vec<f64> = arr.as_array().iter().copied().collect();
+            return Ok(Self::Owned {
+                flat,
+                n_chains: 1,
+                n_draws,
+            });
+        }
+        if let Ok(arr2) = Array2F64::extract(obj) {
+            let m = arr2.as_mat_ref()?;
+            let (n_chains, n_draws) = (m.nrows(), m.ncols());
+            let mut flat = Vec::with_capacity(n_chains.saturating_mul(n_draws));
+            for i in 0..n_chains {
+                for j in 0..n_draws {
+                    flat.push(m[(i, j)]);
+                }
+            }
+            return Ok(Self::Owned {
+                flat,
+                n_chains,
+                n_draws,
+            });
+        }
+        if let Ok(arr1) = Array1F64::extract(obj) {
+            let slice = arr1.as_slice()?;
+            return Ok(Self::Owned {
+                flat: slice.to_vec(),
+                n_chains: 1,
+                n_draws: slice.len(),
+            });
+        }
+        Err(PyTypeError::new_err(
+            "expected a 2D float64 NumPy array (n_chains, n_draws) or 1D draw array",
+        ))
     }
-    if let Ok(arr1) = Array1F64::extract(obj) {
-        return Ok(vec![arr1.as_slice()?.to_vec()]);
+
+    fn as_row_major(&self) -> PyResult<(&[f64], usize, usize)> {
+        match self {
+            Self::Borrowed2D {
+                arr,
+                n_chains,
+                n_draws,
+            } => {
+                let s = arr.as_slice().map_err(|e| {
+                    PyValueError::new_err(format!("non-contiguous 2D chain array: {e}"))
+                })?;
+                Ok((s, *n_chains, *n_draws))
+            }
+            Self::Borrowed1D { arr, n_draws } => {
+                let s = arr.as_slice().map_err(|e| {
+                    PyValueError::new_err(format!("non-contiguous 1D draw array: {e}"))
+                })?;
+                Ok((s, 1, *n_draws))
+            }
+            Self::Owned {
+                flat,
+                n_chains,
+                n_draws,
+            } => Ok((flat.as_slice(), *n_chains, *n_draws)),
+        }
     }
-    Err(PyTypeError::new_err(
-        "expected a 2D float64 NumPy array (n_chains, n_draws) or 1D draw array",
-    ))
 }
 
 fn try_extract_3d_numpy(obj: &Bound<'_, PyAny>) -> Option<Vec<Vec<Vec<f64>>>> {
@@ -2600,16 +2691,19 @@ fn hierarchical_normal_model(
 #[pyfunction]
 #[pyo3(signature = (chains_2d,))]
 fn r_hat(py: Python<'_>, chains_2d: &Bound<'_, PyAny>) -> PyResult<f64> {
-    let chains = extract_chains_2d(chains_2d)?;
-    py.detach(|| so_bayes::r_hat(&chains)).map_err(so_err_to_py)
+    let borrowed = Chains2DBorrow::extract(chains_2d)?;
+    let (draws, n_chains, n_draws) = borrowed.as_row_major()?;
+    py.detach(|| so_bayes::diagnostics::r_hat_matrix(draws, n_chains, n_draws))
+        .map_err(so_err_to_py)
 }
 
 /// Compute Vehtari et al. (2021) Rank-Normalized Bulk ESS directly on a 2D array `(n_chains, n_draws)`.
 #[pyfunction]
 #[pyo3(signature = (chains_2d,))]
 fn ess_bulk(py: Python<'_>, chains_2d: &Bound<'_, PyAny>) -> PyResult<f64> {
-    let chains = extract_chains_2d(chains_2d)?;
-    py.detach(|| so_bayes::ess_bulk(&chains))
+    let borrowed = Chains2DBorrow::extract(chains_2d)?;
+    let (draws, n_chains, n_draws) = borrowed.as_row_major()?;
+    py.detach(|| so_bayes::diagnostics::ess_bulk_matrix(draws, n_chains, n_draws))
         .map_err(so_err_to_py)
 }
 
@@ -2617,8 +2711,9 @@ fn ess_bulk(py: Python<'_>, chains_2d: &Bound<'_, PyAny>) -> PyResult<f64> {
 #[pyfunction]
 #[pyo3(signature = (chains_2d,))]
 fn ess_tail(py: Python<'_>, chains_2d: &Bound<'_, PyAny>) -> PyResult<f64> {
-    let chains = extract_chains_2d(chains_2d)?;
-    py.detach(|| so_bayes::ess_tail(&chains))
+    let borrowed = Chains2DBorrow::extract(chains_2d)?;
+    let (draws, n_chains, n_draws) = borrowed.as_row_major()?;
+    py.detach(|| so_bayes::diagnostics::ess_tail_matrix(draws, n_chains, n_draws))
         .map_err(so_err_to_py)
 }
 
@@ -2626,8 +2721,9 @@ fn ess_tail(py: Python<'_>, chains_2d: &Bound<'_, PyAny>) -> PyResult<f64> {
 #[pyfunction]
 #[pyo3(signature = (chains_2d,))]
 fn mcse_mean(py: Python<'_>, chains_2d: &Bound<'_, PyAny>) -> PyResult<f64> {
-    let chains = extract_chains_2d(chains_2d)?;
-    py.detach(|| so_bayes::mcse_mean(&chains))
+    let borrowed = Chains2DBorrow::extract(chains_2d)?;
+    let (draws, n_chains, n_draws) = borrowed.as_row_major()?;
+    py.detach(|| so_bayes::diagnostics::mcse_mean_matrix(draws, n_chains, n_draws))
         .map_err(so_err_to_py)
 }
 
@@ -2635,8 +2731,9 @@ fn mcse_mean(py: Python<'_>, chains_2d: &Bound<'_, PyAny>) -> PyResult<f64> {
 #[pyfunction]
 #[pyo3(signature = (chains_2d,))]
 fn mcse_sd(py: Python<'_>, chains_2d: &Bound<'_, PyAny>) -> PyResult<f64> {
-    let chains = extract_chains_2d(chains_2d)?;
-    py.detach(|| so_bayes::mcse_sd(&chains))
+    let borrowed = Chains2DBorrow::extract(chains_2d)?;
+    let (draws, n_chains, n_draws) = borrowed.as_row_major()?;
+    py.detach(|| so_bayes::diagnostics::mcse_sd_matrix(draws, n_chains, n_draws))
         .map_err(so_err_to_py)
 }
 
@@ -2665,9 +2762,10 @@ fn bfmi<'py>(
     py: Python<'py>,
     energies_2d: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-    let energies = extract_chains_2d(energies_2d)?;
+    let borrowed = Chains2DBorrow::extract(energies_2d)?;
+    let (energies, n_chains, n_draws) = borrowed.as_row_major()?;
     let vals = py
-        .detach(|| so_bayes::bfmi_per_chain(&energies))
+        .detach(|| so_bayes::diagnostics::bfmi_per_chain_matrix(energies, n_chains, n_draws))
         .map_err(so_err_to_py)?;
     Ok(vec_f64_to_pyarray1(py, vals))
 }

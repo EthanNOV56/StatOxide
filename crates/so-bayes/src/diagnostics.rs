@@ -19,8 +19,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{SoError, SoResult, SoRng, validate_finite_slice};
 use so_infer::{
-    ess_basic_matrix, ess_bulk_chains, ess_tail_chains, eti_samples, hdi_samples, mcse_mean_chains,
-    mcse_sd_chains, r_hat_chains,
+    PosteriorEstimate, ess_basic_matrix, ess_bulk_chains, ess_tail_chains, eti_samples,
+    hdi_samples, mcse_mean_chains, mcse_sd_chains, r_hat_chains,
 };
 use so_optim::{
     DiffObjective, FistaConfig, OptimConfig, ScalarObjective, minimize_fista,
@@ -91,14 +91,35 @@ pub fn r_hat(chains: &[Vec<f64>]) -> SoResult<f64> {
     r_hat_chains(chains)
 }
 
+/// Zero-copy Vehtari et al. (2021) Split Rank-Normalized $\hat{R}$ over a contiguous
+/// row-major `(n_chains, n_draws)` draw slice.
+///
+/// # Errors
+///
+/// Returns [`SoError::InsufficientObservations`], [`SoError::DimensionMismatch`], or
+/// [`SoError::NonFiniteInput`] on invalid matrix inputs.
+pub fn r_hat_matrix(draws_row_major: &[f64], n_chains: usize, n_draws: usize) -> SoResult<f64> {
+    PosteriorEstimate::r_hat_matrix(draws_row_major, n_chains, n_draws)
+}
+
 /// Vehtari et al. (2021) Rank-Normalized Bulk Effective Sample Size (Bulk-ESS)
-/// computed via FFT autocovariance (`so_special::autocovariance_fft`).
+/// computed via FFT autocovariance.
 ///
 /// # Errors
 ///
 /// Returns validation errors if chains are empty, ragged, non-finite, or have fewer than 4 draws.
 pub fn ess_bulk(chains: &[Vec<f64>]) -> SoResult<f64> {
     ess_bulk_chains(chains)
+}
+
+/// Zero-copy Vehtari et al. (2021) Rank-Normalized Bulk Effective Sample Size (Bulk-ESS)
+/// over a contiguous row-major `(n_chains, n_draws)` draw slice.
+///
+/// # Errors
+///
+/// Returns validation errors if the matrix is empty, mismatched, non-finite, or has fewer than 4 draws.
+pub fn ess_bulk_matrix(draws_row_major: &[f64], n_chains: usize, n_draws: usize) -> SoResult<f64> {
+    PosteriorEstimate::ess_bulk_matrix(draws_row_major, n_chains, n_draws)
 }
 
 /// Vehtari et al. (2021) Tail Effective Sample Size (Tail-ESS): minimum of the
@@ -111,6 +132,16 @@ pub fn ess_tail(chains: &[Vec<f64>]) -> SoResult<f64> {
     ess_tail_chains(chains)
 }
 
+/// Zero-copy Vehtari et al. (2021) Tail Effective Sample Size (Tail-ESS) over a contiguous
+/// row-major `(n_chains, n_draws)` draw slice.
+///
+/// # Errors
+///
+/// Returns validation errors if the matrix is empty, mismatched, non-finite, or has fewer than 4 draws.
+pub fn ess_tail_matrix(draws_row_major: &[f64], n_chains: usize, n_draws: usize) -> SoResult<f64> {
+    PosteriorEstimate::ess_tail_matrix(draws_row_major, n_chains, n_draws)
+}
+
 /// Monte Carlo Standard Error of the posterior mean: $\widehat{\text{SD}} / \sqrt{\text{ESS}_{\text{mean}}}$.
 ///
 /// # Errors
@@ -120,6 +151,16 @@ pub fn mcse_mean(chains: &[Vec<f64>]) -> SoResult<f64> {
     mcse_mean_chains(chains)
 }
 
+/// Zero-copy Monte Carlo Standard Error of the posterior mean over a contiguous
+/// row-major `(n_chains, n_draws)` draw slice.
+///
+/// # Errors
+///
+/// Returns validation errors on invalid matrix inputs.
+pub fn mcse_mean_matrix(draws_row_major: &[f64], n_chains: usize, n_draws: usize) -> SoResult<f64> {
+    PosteriorEstimate::mcse_mean_matrix(draws_row_major, n_chains, n_draws)
+}
+
 /// Monte Carlo Standard Error of the posterior standard deviation (Vehtari et al. 2021).
 ///
 /// # Errors
@@ -127,6 +168,16 @@ pub fn mcse_mean(chains: &[Vec<f64>]) -> SoResult<f64> {
 /// Returns validation errors on invalid chain inputs.
 pub fn mcse_sd(chains: &[Vec<f64>]) -> SoResult<f64> {
     mcse_sd_chains(chains)
+}
+
+/// Zero-copy Monte Carlo Standard Error of the posterior standard deviation over a contiguous
+/// row-major `(n_chains, n_draws)` draw slice.
+///
+/// # Errors
+///
+/// Returns validation errors on invalid matrix inputs.
+pub fn mcse_sd_matrix(draws_row_major: &[f64], n_chains: usize, n_draws: usize) -> SoResult<f64> {
+    PosteriorEstimate::mcse_sd_matrix(draws_row_major, n_chains, n_draws)
 }
 
 /// Exact shortest contiguous Highest Density Interval (HDI) containing `prob`
@@ -149,6 +200,17 @@ pub fn eti(samples: &[f64], prob: f64) -> SoResult<(f64, f64)> {
     eti_samples(samples, prob)
 }
 
+fn bfmi_single_chain(ch: &[f64]) -> f64 {
+    let n = ch.len() as f64;
+    let mean = ch.iter().sum::<f64>() / n;
+    let denom: f64 = ch.iter().map(|&e| (e - mean) * (e - mean)).sum();
+    if denom <= 0.0 {
+        return 1.0;
+    }
+    let numer: f64 = ch.windows(2).map(|w| (w[1] - w[0]) * (w[1] - w[0])).sum();
+    numer / denom
+}
+
 /// Betancourt (2016) Energy Bayesian Fraction of Missing Information (E-BFMI) per chain.
 ///
 /// Values below `0.3` indicate poor momentum-energy exploration (e.g. heavy funnel geometry).
@@ -160,15 +222,53 @@ pub fn bfmi_per_chain(energies: &[Vec<f64>]) -> SoResult<Vec<f64>> {
     let _ = validate_chains(energies, 2)?;
     let mut out = Vec::with_capacity(energies.len());
     for ch in energies {
-        let n = ch.len() as f64;
-        let mean = ch.iter().sum::<f64>() / n;
-        let denom: f64 = ch.iter().map(|&e| (e - mean) * (e - mean)).sum();
-        if denom <= 0.0 {
-            out.push(1.0);
-            continue;
-        }
-        let numer: f64 = ch.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum();
-        out.push(numer / denom);
+        out.push(bfmi_single_chain(ch));
+    }
+    Ok(out)
+}
+
+/// Zero-copy Betancourt (2016) Energy Bayesian Fraction of Missing Information (E-BFMI)
+/// per chain over a contiguous row-major `(n_chains, n_draws)` energy slice.
+///
+/// # Errors
+///
+/// Returns [`SoError::InsufficientObservations`], [`SoError::DimensionMismatch`],
+/// [`SoError::NonFiniteInput`], or [`SoError::NumericalInstability`].
+pub fn bfmi_per_chain_matrix(
+    energies_row_major: &[f64],
+    n_chains: usize,
+    n_draws: usize,
+) -> SoResult<Vec<f64>> {
+    if n_chains == 0 {
+        return Err(SoError::InsufficientObservations {
+            context: "MCMC chains".to_owned(),
+            required: 1,
+            actual: 0,
+        });
+    }
+    if n_draws < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "draws per MCMC chain".to_owned(),
+            required: 2,
+            actual: n_draws,
+        });
+    }
+    let expected = n_chains.checked_mul(n_draws).ok_or_else(|| {
+        SoError::NumericalInstability("MCMC chain draw count overflow".to_owned())
+    })?;
+    if energies_row_major.len() != expected {
+        return Err(SoError::DimensionMismatch {
+            context: "MCMC energy matrix".to_owned(),
+            expected,
+            actual: energies_row_major.len(),
+        });
+    }
+    validate_finite_slice("energies", energies_row_major)?;
+    let mut out = Vec::with_capacity(n_chains);
+    for c in 0..n_chains {
+        out.push(bfmi_single_chain(
+            &energies_row_major[c * n_draws..(c + 1) * n_draws],
+        ));
     }
     Ok(out)
 }

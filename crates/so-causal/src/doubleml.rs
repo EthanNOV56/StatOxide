@@ -486,6 +486,155 @@ pub struct DmlPlr;
 
 type PlrJacobianSystem = (Mat<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
 
+type SharedRegressorTarget<'a> = (&'a [f64], &'a dyn RegressorFactory, u64);
+
+/// Extract selected rows of `x` into a column-major [`Mat<f64>`] using contiguous slice
+/// fast paths (tiled sequential reads on C-contiguous row-major inputs).
+fn subset_mat_fast(x: MatRef<'_, f64>, rows: &[usize]) -> Mat<f64> {
+    let n_src = x.nrows();
+    let n_sub = rows.len();
+    let p = x.ncols();
+    if n_sub == 0 || p == 0 || n_src == 0 {
+        return Mat::<f64>::zeros(n_sub, p);
+    }
+    let mut out = Mat::<f64>::zeros(n_sub, p);
+    if let Some(dst) = out.try_as_col_major_slice_mut() {
+        if let Some(src_col) = x.try_as_col_major_slice() {
+            for (s_col, d_col) in src_col.chunks_exact(n_src).zip(dst.chunks_exact_mut(n_sub)) {
+                for (d_slot, &r) in d_col.iter_mut().zip(rows.iter()) {
+                    *d_slot = s_col[r];
+                }
+            }
+            return out;
+        }
+        if let Some(src_row) = x.try_as_row_major_slice() {
+            const COL_TILE: usize = 32;
+            let mut j0 = 0usize;
+            while j0 < p {
+                let j1 = (j0 + COL_TILE).min(p);
+                for (i_dst, &r) in rows.iter().enumerate() {
+                    let s_row = &src_row[r * p..(r + 1) * p];
+                    for (offset, &val) in s_row[j0..j1].iter().enumerate() {
+                        dst[(j0 + offset) * n_sub + i_dst] = val;
+                    }
+                }
+                j0 = j1;
+            }
+            return out;
+        }
+    }
+    Mat::from_fn(n_sub, p, |i, j| x[(rows[i], j)])
+}
+
+/// Cross-fit multiple regression targets sharing identical `folds` and `x` design matrix.
+///
+/// Builds `x_tr` and `x_val` once per fold (eliminating redundant $(1 + p_d)\times$ copies)
+/// and dispatches target fits within each fold via Rayon work-stealing, preserving exact
+/// per-target, per-fold RNG seeds and bit-identical determinism across thread counts.
+fn cross_fit_shared_regressors(
+    x: MatRef<'_, f64>,
+    folds: &[Vec<usize>],
+    targets: &[SharedRegressorTarget<'_>],
+) -> SoResult<Vec<Vec<f64>>> {
+    let n = x.nrows();
+    let n_folds = folds.len();
+    let n_targets = targets.len();
+    if n_targets == 0 {
+        return Ok(Vec::new());
+    }
+
+    let per_target_seeds: Vec<Vec<u64>> = targets
+        .iter()
+        .map(|&(_, _, seed)| {
+            SoRng::seed(seed)
+                .split_streams(n_folds)
+                .into_iter()
+                .map(|rng| rng.seed_value())
+                .collect()
+        })
+        .collect();
+
+    let fold_results: Vec<SoResult<Vec<Vec<f64>>>> = (0..n_folds)
+        .into_par_iter()
+        .map(|fold_idx| {
+            let val_rows = &folds[fold_idx];
+            let mut is_val = vec![false; n];
+            for &idx in val_rows {
+                is_val[idx] = true;
+            }
+            let train_rows: Vec<usize> = (0..n).filter(|&i| !is_val[i]).collect();
+            if train_rows.len() < 2 {
+                return Err(SoError::InsufficientObservations {
+                    context: "cross-fitting regressor training fold".to_owned(),
+                    required: 2,
+                    actual: train_rows.len(),
+                });
+            }
+            let x_tr = subset_mat_fast(x, &train_rows);
+            let x_val = subset_mat_fast(x, val_rows);
+
+            let fit_one = |t_idx: usize| -> SoResult<Vec<f64>> {
+                let (y_full, learner, _) = targets[t_idx];
+                let y_tr: Vec<f64> = train_rows.iter().map(|&i| y_full[i]).collect();
+                let fitted = learner.fit(
+                    x_tr.as_ref(),
+                    &y_tr,
+                    None,
+                    per_target_seeds[t_idx][fold_idx],
+                )?;
+                fitted.predict(x_val.as_ref())
+            };
+
+            if n_targets == 2 {
+                let (r0, r1) = rayon::join(|| fit_one(0), || fit_one(1));
+                Ok(vec![r0?, r1?])
+            } else {
+                let target_res: Vec<SoResult<Vec<f64>>> =
+                    (0..n_targets).into_par_iter().map(fit_one).collect();
+                let mut fold_preds = Vec::with_capacity(n_targets);
+                for res in target_res {
+                    fold_preds.push(res?);
+                }
+                Ok(fold_preds)
+            }
+        })
+        .collect();
+
+    let mut outs = vec![vec![0.0_f64; n]; n_targets];
+    for (res, val_rows) in fold_results.into_iter().zip(folds.iter()) {
+        let fold_preds = res?;
+        for (out_t, preds_t) in outs.iter_mut().zip(fold_preds) {
+            if preds_t.len() != val_rows.len() {
+                return Err(SoError::DimensionMismatch {
+                    context: "cross-fitting regressor predict".to_owned(),
+                    expected: val_rows.len(),
+                    actual: preds_t.len(),
+                });
+            }
+            for (&row_idx, val) in val_rows.iter().zip(preds_t) {
+                out_t[row_idx] = val;
+            }
+        }
+    }
+    Ok(outs)
+}
+
+fn extract_matrix_cols(mat: MatRef<'_, f64>) -> Vec<Vec<f64>> {
+    let n = mat.nrows();
+    let p = mat.ncols();
+    (0..p)
+        .map(|k| {
+            if let Ok(col) = mat.col(k)
+                && let Some(slice) = col.try_as_col_major_slice()
+            {
+                slice.to_vec()
+            } else {
+                (0..n).map(|i| mat[(i, k)]).collect()
+            }
+        })
+        .collect()
+}
+
 fn assemble_plr_jacobian(
     y_rhs: &[f64],
     v_cols: &[Vec<f64>],
@@ -1141,9 +1290,7 @@ impl DmlPlr {
         config.validate("DmlPlr::fit", n)?;
 
         let p_d = d.ncols();
-        let d_cols: Vec<Vec<f64>> = (0..p_d)
-            .map(|k| (0..n).map(|i| d[(i, k)]).collect())
-            .collect();
+        let d_cols = extract_matrix_cols(d);
 
         let rep_streams = SoRng::seed(config.seed).split_streams(config.n_rep);
         let mut reps = Vec::with_capacity(config.n_rep);
@@ -1157,17 +1304,24 @@ impl DmlPlr {
                 &mut rep_rng,
             )?;
 
-            let l_hat =
-                cross_fit_regressor(x, y, &folds, ml_l, rep_rng.split_stream(1).seed_value())?;
-            let mut v_cols = Vec::with_capacity(p_d);
+            let mut targets: Vec<SharedRegressorTarget<'_>> = Vec::with_capacity(1 + p_d);
+            targets.push((y, ml_l, rep_rng.split_stream(1).seed_value()));
             for (k, dk) in d_cols.iter().enumerate() {
-                let m_hat = cross_fit_regressor(
-                    x,
-                    dk,
-                    &folds,
+                targets.push((
+                    dk.as_slice(),
                     ml_m,
                     rep_rng.split_stream((k + 2) as u64).seed_value(),
-                )?;
+                ));
+            }
+            let cross_preds = cross_fit_shared_regressors(x, &folds, &targets)?;
+            let mut pred_iter = cross_preds.into_iter();
+            let Some(l_hat) = pred_iter.next() else {
+                return Err(SoError::InvalidInput(
+                    "DmlPlr::fit internal cross-fit target mismatch".to_owned(),
+                ));
+            };
+            let mut v_cols = Vec::with_capacity(p_d);
+            for (dk, m_hat) in d_cols.iter().zip(pred_iter) {
                 let vk: Vec<f64> = dk
                     .iter()
                     .zip(m_hat.iter())
@@ -1304,9 +1458,7 @@ impl DmlPlr {
         let resolved_cl = resolve_dml_clusters_for_rows(rows, config, "DmlPlr::estimate_all")?;
 
         let p_d = d.ncols();
-        let d_cols: Vec<Vec<f64>> = (0..p_d)
-            .map(|k| (0..n).map(|i| d[(i, k)]).collect())
-            .collect();
+        let d_cols = extract_matrix_cols(d);
 
         let mut rep_streams = SoRng::seed(config.seed).split_streams(1);
         let mut rep_rng = rep_streams.remove(0);
@@ -1319,18 +1471,26 @@ impl DmlPlr {
         )?;
         verify_folds_respect_sample_clusters(&folds, n, resolved_cl.sample_clusters.as_deref())?;
 
-        let l_hat = cross_fit_regressor(x, y, &folds, ml_l, rep_rng.split_stream(1).seed_value())?;
+        let mut targets: Vec<SharedRegressorTarget<'_>> = Vec::with_capacity(1 + p_d);
+        targets.push((y, ml_l, rep_rng.split_stream(1).seed_value()));
+        for (k, dk) in d_cols.iter().enumerate() {
+            targets.push((
+                dk.as_slice(),
+                ml_m,
+                rep_rng.split_stream((k + 2) as u64).seed_value(),
+            ));
+        }
+        let cross_preds = cross_fit_shared_regressors(x, &folds, &targets)?;
+        let mut pred_iter = cross_preds.into_iter();
+        let Some(l_hat) = pred_iter.next() else {
+            return Err(SoError::InvalidInput(
+                "DmlPlr::estimate_all internal cross-fit target mismatch".to_owned(),
+            ));
+        };
         validate_finite_slice("DmlPlr::estimate_all l_hat", &l_hat)?;
 
         let mut v_cols = Vec::with_capacity(p_d);
-        for (k, dk) in d_cols.iter().enumerate() {
-            let m_hat = cross_fit_regressor(
-                x,
-                dk,
-                &folds,
-                ml_m,
-                rep_rng.split_stream((k + 2) as u64).seed_value(),
-            )?;
+        for (dk, m_hat) in d_cols.iter().zip(pred_iter) {
             validate_finite_slice("DmlPlr::estimate_all m_hat", &m_hat)?;
             let vk: Vec<f64> = dk
                 .iter()
@@ -1515,12 +1675,20 @@ impl DmlPliv {
                 config.clusters.as_deref(),
                 &mut rep_rng,
             )?;
-            let l_hat =
-                cross_fit_regressor(x, y, &folds, ml_l, rep_rng.split_stream(1).seed_value())?;
-            let m_hat =
-                cross_fit_regressor(x, z, &folds, ml_m, rep_rng.split_stream(2).seed_value())?;
-            let r_hat =
-                cross_fit_regressor(x, d, &folds, ml_r, rep_rng.split_stream(3).seed_value())?;
+            let targets: [SharedRegressorTarget<'_>; 3] = [
+                (y, ml_l, rep_rng.split_stream(1).seed_value()),
+                (z, ml_m, rep_rng.split_stream(2).seed_value()),
+                (d, ml_r, rep_rng.split_stream(3).seed_value()),
+            ];
+            let cross_preds = cross_fit_shared_regressors(x, &folds, &targets)?;
+            let mut pred_iter = cross_preds.into_iter();
+            let (Some(l_hat), Some(m_hat), Some(r_hat)) =
+                (pred_iter.next(), pred_iter.next(), pred_iter.next())
+            else {
+                return Err(SoError::InvalidInput(
+                    "DmlPliv::fit internal cross-fit target mismatch".to_owned(),
+                ));
+            };
 
             let mut psi_a = Vec::with_capacity(n);
             let mut psi_b = Vec::with_capacity(n);
@@ -3923,5 +4091,179 @@ mod tests {
         assert!(res_cl_tiny.se.is_finite() && res_cl_tiny.se == 0.0);
         assert!(res_cl_tiny.se_lower.is_finite() && res_cl_tiny.se_upper.is_finite());
         assert!(res_cl_tiny.ci_lower.is_finite() && res_cl_tiny.ci_upper.is_finite());
+    }
+
+    #[test]
+    fn dml_plr_shared_fold_determinism_1t_vs_4t_and_svd_ridge_parity() {
+        use so_learners::{Predictor, RidgeLearner};
+        use so_linalg::{mat_ref_row_major, mat_to_row_major};
+        use so_reg::{RidgeFit, RidgeModel};
+
+        struct SvdOnlyRidge(f64);
+        struct SvdOnlyRidgePred(RidgeFit);
+        impl Predictor for SvdOnlyRidgePred {
+            fn predict(&self, x: MatRef<'_, f64>) -> SoResult<Vec<f64>> {
+                self.0.predict(x)
+            }
+        }
+        impl RegressorFactory for SvdOnlyRidge {
+            fn fit(
+                &self,
+                x: MatRef<'_, f64>,
+                y: &[f64],
+                _weights: Option<&[f64]>,
+                _seed: u64,
+            ) -> SoResult<Box<dyn Predictor>> {
+                Ok(Box::new(SvdOnlyRidgePred(RidgeModel::fit(
+                    x, y, self.0, true,
+                )?)))
+            }
+        }
+
+        let mut rng = SoRng::seed(202614);
+        let n = 360usize;
+        let p = 10usize;
+        let x = Mat::from_fn(n, p, |_, _| rng.standard_normal());
+        let x_row_buf = mat_to_row_major(x.as_ref());
+        let x_row = mat_ref_row_major(&x_row_buf, n, p).unwrap();
+
+        let d1: Vec<f64> = (0..n)
+            .map(|i| 0.5 * x[(i, 0)] - 0.3 * x[(i, 1)] + rng.standard_normal())
+            .collect();
+        let d2: Vec<f64> = (0..n)
+            .map(|i| -0.4 * x[(i, 2)] + 0.3 * x[(i, 3)] + rng.standard_normal())
+            .collect();
+        let d_mat = Mat::from_fn(n, 2, |i, j| if j == 0 { d1[i] } else { d2[i] });
+        let y: Vec<f64> = (0..n)
+            .map(|i| {
+                2.0 * d1[i] - 1.5 * d2[i] + 1.1 * x[(i, 0)] - 0.7 * x[(i, 1)]
+                    + 0.5 * rng.standard_normal()
+            })
+            .collect();
+
+        let fast_ridge = RidgeLearner {
+            lambda: Some(1.0),
+            fit_intercept: true,
+            ..RidgeLearner::default()
+        };
+        let svd_ridge = SvdOnlyRidge(1.0);
+        let cfg = DmlConfig {
+            n_folds: 5,
+            n_rep: 1,
+            seed: 42,
+            ..DmlConfig::default()
+        };
+
+        // 1. Exact < 1e-12 parity between fast Cholesky RidgeLearner and pure SVD RidgeModel.
+        let r_fast_po = DmlPlr::fit_single(
+            &y,
+            &d1,
+            x.as_ref(),
+            &fast_ridge,
+            &fast_ridge,
+            PlrScore::PartiallingOut,
+            &cfg,
+        )
+        .unwrap();
+        let r_svd_po = DmlPlr::fit_single(
+            &y,
+            &d1,
+            x.as_ref(),
+            &svd_ridge,
+            &svd_ridge,
+            PlrScore::PartiallingOut,
+            &cfg,
+        )
+        .unwrap();
+        assert!((r_fast_po.coef[0] - r_svd_po.coef[0]).abs() < 1e-12);
+        assert!((r_fast_po.std_error[0] - r_svd_po.std_error[0]).abs() < 1e-12);
+        assert!((r_fast_po.t_stat[0] - r_svd_po.t_stat[0]).abs() < 1e-12);
+
+        // 2. Row-major vs column-major bit-exact parity.
+        let r_fast_row = DmlPlr::fit_single(
+            &y,
+            &d1,
+            x_row,
+            &fast_ridge,
+            &fast_ridge,
+            PlrScore::PartiallingOut,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(r_fast_po.coef[0].to_bits(), r_fast_row.coef[0].to_bits());
+        assert_eq!(
+            r_fast_po.std_error[0].to_bits(),
+            r_fast_row.std_error[0].to_bits()
+        );
+
+        // 3. Bit-exact determinism across 1-thread vs 4-thread Rayon pools (single & multi-treatment,
+        //    both PartiallingOut and IvType).
+        let pool1 = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let pool4 = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+
+        let (m1_po, m1_iv) = pool1.install(|| {
+            (
+                DmlPlr::fit(
+                    &y,
+                    d_mat.as_ref(),
+                    x_row,
+                    &fast_ridge,
+                    &fast_ridge,
+                    PlrScore::PartiallingOut,
+                    &cfg,
+                )
+                .unwrap(),
+                DmlPlr::fit(
+                    &y,
+                    d_mat.as_ref(),
+                    x_row,
+                    &fast_ridge,
+                    &fast_ridge,
+                    PlrScore::IvType,
+                    &cfg,
+                )
+                .unwrap(),
+            )
+        });
+        let (m4_po, m4_iv) = pool4.install(|| {
+            (
+                DmlPlr::fit(
+                    &y,
+                    d_mat.as_ref(),
+                    x_row,
+                    &fast_ridge,
+                    &fast_ridge,
+                    PlrScore::PartiallingOut,
+                    &cfg,
+                )
+                .unwrap(),
+                DmlPlr::fit(
+                    &y,
+                    d_mat.as_ref(),
+                    x_row,
+                    &fast_ridge,
+                    &fast_ridge,
+                    PlrScore::IvType,
+                    &cfg,
+                )
+                .unwrap(),
+            )
+        });
+
+        for (a, b) in [(&m1_po, &m4_po), (&m1_iv, &m4_iv)] {
+            for k in 0..2 {
+                assert_eq!(a.coef[k].to_bits(), b.coef[k].to_bits());
+                assert_eq!(a.std_error[k].to_bits(), b.std_error[k].to_bits());
+                for (pa, pb) in a.psi[k].iter().zip(b.psi[k].iter()) {
+                    assert_eq!(pa.to_bits(), pb.to_bits());
+                }
+            }
+        }
     }
 }

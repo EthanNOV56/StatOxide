@@ -3,8 +3,6 @@
 
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI, LN_2, PI, SQRT_2};
 
-use crate::numerics::horner;
-
 /// Exact $1 / \sqrt{\pi}$.
 const FRAC_1_SQRT_PI: f64 = 0.5 * FRAC_2_SQRT_PI;
 
@@ -20,66 +18,86 @@ const SQRT_2_OVER_PI: f64 = 0.7978845608028654;
 /// Exact $2\pi$.
 const TWO_PI: f64 = 2.0 * PI;
 
-// Wichura (1988) AS 241 minimax rational coefficients for `norm_ppf`.
-const AS241_A: [f64; 8] = [
-    3.3871328727963665,
-    133.14166789178438,
-    1971.5909503065513,
-    13731.69376550946,
-    45921.95393154987,
-    67265.7709270087,
-    33430.57558358813,
-    2509.0809287301227,
+/// Half-width of the central `norm_ppf` rational approximation (`|p - 0.5| <= 0.425`,
+/// covering 85% of uniform $(0, 1)$ probabilities).
+const NORM_PPF_CENTRAL_HALF: f64 = 0.425;
+
+// 3-regime 60-digit Remez minimax rational coefficients for `norm_ppf`:
+//
+// 1. Central (`|q| <= 0.425`, `q = p - 0.5`, `r = (0.425 - |q|)(0.425 + |q|)`):
+//    `Phi^{-1}(p) = 2*q + (q * P_c(r) / Q_c(r) + q_err * dz_dq(r))`
+//    where `q_err = p - (q + 0.5)` recovers low mantissa bits lost when `p < 0.25`.
+//    Max relative approximation error: 6.58e-18 (< 0.03 ULP); `Q_c(r) >= 1e-3` on all `p in [0, 1]`.
+const NORM_PPF_C_NUM: [f64; 9] = [
+    1.3871328727963668,
+    52.318333321852386,
+    715.151566160581,
+    4162.539369592474,
+    7904.963260518076,
+    -11281.595501932816,
+    -45353.54225981616,
+    -26645.922838982824,
+    -576.9074865816567,
 ];
-const AS241_B: [f64; 8] = [
+const NORM_PPF_C_DEN: [f64; 8] = [
     1.0,
-    42.31333070160091,
-    687.1870074920579,
-    5394.196021424751,
-    21213.794301586597,
-    39307.89580009271,
-    28729.085735721943,
-    5226.495278852854,
+    45.05519264421618,
+    792.3280576561771,
+    6897.03427978939,
+    31153.209521321434,
+    70026.7567141345,
+    68179.63259748377,
+    20053.915074153538,
 ];
-const AS241_C: [f64; 8] = [
-    1.4234371107496835,
-    4.630337846156546,
-    5.769497221460691,
-    3.6478483247632045,
-    1.2704582524523684,
-    0.2417807251774506,
-    0.022723844989269184,
-    0.0007745450142783414,
+// Quadratic approximation to `d(Phi^{-1})/dp` in `r` on `p in [0.075, 0.25]` for the
+// sub-ULP `q_err` compensation term (zero identically for `p >= 0.25`).
+const NORM_PPF_DZ_DQ: [f64; 3] = [6.84694, -57.255261, 226.834466];
+
+// 2. Intermediate tail (`s = sqrt(-2 * ln(tail)) in [2.25, 8.0]`, `t = s - 2.25`):
+//    `|Phi^{-1}(p)| = s - P_1(t) / Q_1(t)`. Max relative error: 3.99e-18 (< 0.02 ULP).
+const NORM_PPF_T1_NUM: [f64; 9] = [
+    0.8419592959009244,
+    1.0092267976935554,
+    0.46679165253314325,
+    0.10656397602794837,
+    0.012639138804844853,
+    0.0007156184046457528,
+    1.429810049706741e-5,
+    2.0881559855378448e-8,
+    -7.72232955605243e-11,
 ];
-const AS241_D: [f64; 8] = [
+const NORM_PPF_T1_DEN: [f64; 8] = [
     1.0,
-    2.053191626637759,
-    1.6763848301838038,
-    0.6897673349851,
-    0.14810397642748008,
-    0.015198666563616457,
-    0.0005475938084995345,
-    1.0507500716444169e-9,
+    1.4470595311970837,
+    0.8398659404768829,
+    0.2519781709513489,
+    0.04189051913113098,
+    0.003791052258848363,
+    0.00016467572462517308,
+    2.4083217371733214e-6,
 ];
-const AS241_E: [f64; 8] = [
-    6.657904643501103,
-    5.463784911164114,
-    1.7848265399172913,
-    0.29656057182850487,
-    0.026532189526576124,
-    0.0012426609473880784,
-    2.7115555687434876e-5,
-    2.0103343992922881e-7,
+
+// 3. Extreme tail (`s = sqrt(-2 * ln(tail)) in [8.0, 38.7]`, `t = s - 8.0`, down to 5e-324):
+//    `|Phi^{-1}(p)| = s - P_2(t) / Q_2(t)`. Max relative error: 7.87e-18 (< 0.04 ULP).
+const NORM_PPF_T2_NUM: [f64; 8] = [
+    0.37980017474477473,
+    0.11745845882876507,
+    0.013257083111013803,
+    0.0006762789594293449,
+    1.5732118185649284e-5,
+    1.4858966709610202e-7,
+    4.072226118935701e-10,
+    4.582306760589383e-14,
 ];
-const AS241_F: [f64; 8] = [
+const NORM_PPF_T2_DEN: [f64; 8] = [
     1.0,
-    0.599832206555888,
-    0.1369298809227358,
-    0.014875361290850615,
-    0.0007868691311456133,
-    1.8463183175100548e-5,
-    1.421511758316446e-7,
-    2.0442631033899397e-15,
+    0.39516062515539674,
+    0.06041766112353512,
+    0.004511102434382983,
+    0.00017132508661965687,
+    3.144697551337184e-6,
+    2.3913977995381776e-8,
+    5.092935990712017e-11,
 ];
 
 /// Positive 32-point Gauss-Legendre `(node, weight)` pairs on $(0, 1)$ for Owen's $T$ function.
@@ -239,54 +257,169 @@ pub fn log_norm_sf(x: f64) -> f64 {
     log_ndtr(-x)
 }
 
-/// Wichura AS 241 raw rational approximation for $\Phi^{-1}(p)$, $p \in (0, 1)$.
-fn norm_ppf_as241(p: f64) -> f64 {
-    let q = p - 0.5;
-    if q.abs() <= 0.425 {
-        let r = 0.180625 - q * q;
-        return q * horner(&AS241_A, r) / horner(&AS241_B, r);
-    }
-    let tail = if q < 0.0 { p } else { 1.0 - p };
-    let r = (-tail.ln()).sqrt();
-    let val = if r <= 5.0 {
-        let t = r - 1.6;
-        horner(&AS241_C, t) / horner(&AS241_D, t)
+/// Evaluates a degree-7 polynomial via Estrin's parallel binary tree (pure `*`/`+`, SIMD-friendly).
+#[inline(always)]
+fn eval_estrin_8(c: &[f64; 8], x: f64, x2: f64, x4: f64) -> f64 {
+    let t0 = c[0] + c[1] * x;
+    let t1 = c[2] + c[3] * x;
+    let t2 = c[4] + c[5] * x;
+    let t3 = c[6] + c[7] * x;
+    (t0 + t1 * x2) + (t2 + t3 * x2) * x4
+}
+
+/// Evaluates a degree-8 polynomial via Estrin's parallel binary tree (pure `*`/`+`, SIMD-friendly).
+#[inline(always)]
+fn eval_estrin_9(c: &[f64; 9], x: f64, x2: f64, x4: f64) -> f64 {
+    let t0 = c[0] + c[1] * x;
+    let t1 = c[2] + c[3] * x;
+    let t2 = c[4] + c[5] * x;
+    let t3 = c[6] + c[7] * x;
+    (t0 + t1 * x2) + ((t2 + t3 * x2) + c[8] * x4) * x4
+}
+
+/// Evaluates a degree-7 polynomial via 2-way even/odd Horner for low latency on larger arguments.
+#[inline(always)]
+fn eval_even_odd_8(c: &[f64; 8], x: f64, x2: f64) -> f64 {
+    let even = ((c[6] * x2 + c[4]) * x2 + c[2]) * x2 + c[0];
+    let odd = ((c[7] * x2 + c[5]) * x2 + c[3]) * x2 + c[1];
+    even + x * odd
+}
+
+/// Evaluates a degree-8 polynomial via 2-way even/odd Horner for low latency on larger arguments.
+#[inline(always)]
+fn eval_even_odd_9(c: &[f64; 9], x: f64, x2: f64) -> f64 {
+    let even = (((c[8] * x2 + c[6]) * x2 + c[4]) * x2 + c[2]) * x2 + c[0];
+    let odd = ((c[7] * x2 + c[5]) * x2 + c[3]) * x2 + c[1];
+    even + x * odd
+}
+
+/// Branchless central-region evaluation of $\Phi^{-1}(p)$ for $|p - 0.5| \le 0.425$.
+#[inline(always)]
+fn norm_ppf_central(p: f64, q: f64, aq: f64) -> f64 {
+    let q_err = p - (q + 0.5);
+    let r = (NORM_PPF_CENTRAL_HALF - aq) * (NORM_PPF_CENTRAL_HALF + aq);
+    let r2 = r * r;
+    let r4 = r2 * r2;
+    let num = eval_estrin_9(&NORM_PPF_C_NUM, r, r2, r4);
+    let den = eval_estrin_8(&NORM_PPF_C_DEN, r, r2, r4);
+    let dz_dq = NORM_PPF_DZ_DQ[0] + NORM_PPF_DZ_DQ[1] * r + NORM_PPF_DZ_DQ[2] * r2;
+    2.0 * q + (q * (num / den) + q_err * dz_dq)
+}
+
+/// Boundary and out-of-domain values for `norm_ppf` (`p <= 0`, `p >= 1`, or `NaN`).
+#[cold]
+fn norm_ppf_special(p: f64) -> f64 {
+    if p == 0.0 {
+        f64::NEG_INFINITY
+    } else if p == 1.0 {
+        f64::INFINITY
     } else {
-        let t = r - 5.0;
-        horner(&AS241_E, t) / horner(&AS241_F, t)
-    };
-    if q < 0.0 { -val } else { val }
+        f64::NAN
+    }
+}
+
+/// Tail and special-value evaluation of $\Phi^{-1}(p)$ for $|p - 0.5| > 0.425$ or `NaN`.
+#[inline]
+fn norm_ppf_tail_or_special(p: f64) -> f64 {
+    if p > 0.0 && p < 1.0 {
+        let is_lower = p < 0.5;
+        let tail = if is_lower { p } else { 1.0 - p };
+        let s = (-2.0 * tail.ln()).sqrt();
+        let val = if s <= 8.0 {
+            let t = s - 2.25;
+            let t2 = t * t;
+            s - eval_even_odd_9(&NORM_PPF_T1_NUM, t, t2) / eval_even_odd_8(&NORM_PPF_T1_DEN, t, t2)
+        } else {
+            let t = s - 8.0;
+            let t2 = t * t;
+            s - eval_even_odd_8(&NORM_PPF_T2_NUM, t, t2) / eval_even_odd_8(&NORM_PPF_T2_DEN, t, t2)
+        };
+        if is_lower { -val } else { val }
+    } else {
+        norm_ppf_special(p)
+    }
 }
 
 /// Computes the standard normal inverse CDF (quantile function) $\Phi^{-1}(p)$
-/// via Wichura AS 241 followed by one Halley polish step to full 53-bit precision.
+/// via a 3-regime full-precision Remez minimax rational approximation accurate to
+/// $\le 1\text{--}2\text{ ULP}$ across $(0, 1)$, including subnormal lower tails
+/// down to $5 \times 10^{-324}$ and upper tails up to $1 - 2^{-53}$.
+#[inline]
 #[must_use]
 pub fn norm_ppf(p: f64) -> f64 {
-    if p.is_nan() || !(0.0..=1.0).contains(&p) {
-        return f64::NAN;
+    let q = p - 0.5;
+    let aq = q.abs();
+    if aq <= NORM_PPF_CENTRAL_HALF {
+        norm_ppf_central(p, q, aq)
+    } else {
+        norm_ppf_tail_or_special(p)
     }
-    if p == 0.0 {
-        return f64::NEG_INFINITY;
-    }
-    if p == 1.0 {
-        return f64::INFINITY;
-    }
-    if p == 0.5 {
-        return 0.0;
+}
+
+/// Computes the standard normal inverse CDF (quantile function) $\Phi^{-1}(p)$
+/// element-wise across `input`, writing bit-for-bit identical results to [`norm_ppf`]
+/// into `out`.
+///
+/// Processes 64-element L1-resident blocks with a branchless SIMD-vectorizable central
+/// fast path ($|p - 0.5| \le 0.425$, covering 85% of uniform $(0, 1)$ inputs) and sparse
+/// bitmask fixups for tail and boundary lanes. Processes `input.len().min(out.len())`
+/// elements if slice lengths differ.
+pub fn norm_ppf_slice(input: &[f64], out: &mut [f64]) {
+    const BLOCK: usize = 64;
+    let len = input.len().min(out.len());
+    let (in_blocks, in_rem) = input[..len].as_chunks::<BLOCK>();
+    let (out_blocks, out_rem) = out[..len].as_chunks_mut::<BLOCK>();
+
+    for (in_blk, out_blk) in in_blocks.iter().zip(out_blocks.iter_mut()) {
+        // Build 64-bit mask of central lanes in 8-wide independent groups (zero branches),
+        // then invert once so tail, boundary, and NaN lanes have their bit set in `mask`.
+        let mut central_mask: u64 = 0;
+        for (chunk_idx, grp) in in_blk.as_chunks::<8>().0.iter().enumerate() {
+            let c0 = u64::from((grp[0] - 0.5).abs() <= NORM_PPF_CENTRAL_HALF);
+            let c1 = u64::from((grp[1] - 0.5).abs() <= NORM_PPF_CENTRAL_HALF);
+            let c2 = u64::from((grp[2] - 0.5).abs() <= NORM_PPF_CENTRAL_HALF);
+            let c3 = u64::from((grp[3] - 0.5).abs() <= NORM_PPF_CENTRAL_HALF);
+            let c4 = u64::from((grp[4] - 0.5).abs() <= NORM_PPF_CENTRAL_HALF);
+            let c5 = u64::from((grp[5] - 0.5).abs() <= NORM_PPF_CENTRAL_HALF);
+            let c6 = u64::from((grp[6] - 0.5).abs() <= NORM_PPF_CENTRAL_HALF);
+            let c7 = u64::from((grp[7] - 0.5).abs() <= NORM_PPF_CENTRAL_HALF);
+            let byte = c0
+                | (c1 << 1)
+                | (c2 << 2)
+                | (c3 << 3)
+                | (c4 << 4)
+                | (c5 << 5)
+                | (c6 << 6)
+                | (c7 << 7);
+            central_mask |= byte << (chunk_idx * 8);
+        }
+        let mut mask = !central_mask;
+
+        if mask == u64::MAX {
+            // Pure tail/special block: skip central rational evaluation completely.
+            for (dst, &p) in out_blk.iter_mut().zip(in_blk.iter()) {
+                *dst = norm_ppf_tail_or_special(p);
+            }
+        } else {
+            // Pure straight-line branchless central rational across all 64 lanes.
+            for (dst, &p) in out_blk.iter_mut().zip(in_blk.iter()) {
+                let q = p - 0.5;
+                let aq = q.abs();
+                *dst = norm_ppf_central(p, q, aq);
+            }
+
+            // Overwrite only sparse tail/special lanes via trailing-zero bit iteration.
+            while mask != 0 {
+                let idx = (mask.trailing_zeros() as usize) & (BLOCK - 1);
+                mask &= mask - 1;
+                out_blk[idx] = norm_ppf_tail_or_special(in_blk[idx]);
+            }
+        }
     }
 
-    let mut x = norm_ppf_as241(p);
-    let pdf = (-0.5 * x * x).exp() * INV_SQRT_2PI;
-    if pdf > 0.0 {
-        let err = if p <= 0.5 {
-            norm_cdf(x) - p
-        } else {
-            (1.0 - p) - norm_sf(x)
-        };
-        let u = err / pdf;
-        x -= u / (1.0 + 0.5 * x * u);
+    for (dst, &p) in out_rem.iter_mut().zip(in_rem.iter()) {
+        *dst = norm_ppf(p);
     }
-    x
 }
 
 /// Computes the standard normal inverse survival function $\bar{\Phi}^{-1}(q) = -\Phi^{-1}(q)$
@@ -479,4 +612,214 @@ pub fn owens_t(h: f64, a: f64) -> f64 {
     };
 
     sign * val
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{norm_cdf, norm_ppf, norm_ppf_slice, norm_sf};
+
+    fn assert_same_bits_or_nan(got: f64, expected: f64, ctx: &str) {
+        if expected.is_nan() {
+            assert!(got.is_nan(), "{ctx}: expected NaN, got {got}");
+        } else {
+            assert_eq!(
+                got.to_bits(),
+                expected.to_bits(),
+                "{ctx}: bitwise mismatch got={got:.17e} (0x{:016x}) vs expected={expected:.17e} (0x{:016x})",
+                got.to_bits(),
+                expected.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn norm_ppf_reference_accuracy_and_boundaries() {
+        // Exact boundaries and invalid domain values
+        assert_eq!(norm_ppf(0.0), f64::NEG_INFINITY);
+        assert_eq!(norm_ppf(-0.0), f64::NEG_INFINITY);
+        assert_eq!(norm_ppf(1.0), f64::INFINITY);
+        assert_eq!(norm_ppf(0.5).to_bits(), 0.0_f64.to_bits());
+        for &bad in &[
+            -1e-300,
+            -0.1,
+            -1e100,
+            1.0 + f64::EPSILON,
+            1.1,
+            1e100,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NAN,
+        ] {
+            assert!(
+                norm_ppf(bad).is_nan(),
+                "norm_ppf({bad}) must be NaN, got {}",
+                norm_ppf(bad)
+            );
+        }
+
+        // Certified 60-digit f64-rounded values spanning subnormals, deep tails, transitions, and center
+        let cases: &[(f64, f64)] = &[
+            (f64::from_bits(1), -38.467405617144344),
+            (f64::MIN_POSITIVE, -37.5193793471445),
+            (1e-300, -37.0470962993612),
+            (1e-100, -21.273453560965326),
+            (1e-20, -9.262340089798407),
+            (1e-6, -4.753424308822899),
+            (0.025, -1.9599639845400543),
+            (0.075, -1.439531470938456),
+            (0.25, -0.6744897501960817),
+            (0.5, 0.0),
+            (0.75, 0.6744897501960817),
+            (0.925, 1.4395314709384561),
+            (0.975, 1.9599639845400538),
+            (1.0 - 1e-6, 4.753424308817087),
+            (1.0 - 1e-15, 7.941444487415978),
+            (1.0 - 0.5 * f64::EPSILON, 8.209536151601387),
+        ];
+        for &(p, expected) in cases {
+            let got = norm_ppf(p);
+            if expected == 0.0 {
+                assert_eq!(got, 0.0);
+            } else {
+                let ulp = got.to_bits().abs_diff(expected.to_bits());
+                assert!(
+                    ulp <= 2,
+                    "norm_ppf({p:e}): got={got:.17e}, expected={expected:.17e}, ulp={ulp} > 2"
+                );
+            }
+        }
+
+        // Exact antisymmetry on [0.5, 0.75] where 1.0 - p is Sterbenz-exact, plus roundtrips
+        for &p in &[0.5 + 1e-6, 0.5625, 0.625, 0.6875, 0.75] {
+            let hi = norm_ppf(p);
+            let lo = norm_ppf(1.0 - p);
+            assert_eq!(lo.to_bits(), (-hi).to_bits(), "antisymmetry at p={p}");
+            let cdf_err = (norm_cdf(lo) - (1.0 - p)).abs();
+            assert!(cdf_err <= 2e-15, "cdf roundtrip err={cdf_err:e} at p={p}");
+            let sf_err = (norm_sf(hi) - (1.0 - p)).abs();
+            assert!(sf_err <= 2e-15, "sf roundtrip err={sf_err:e} at p={p}");
+        }
+    }
+
+    #[test]
+    fn norm_ppf_slice_matches_scalar_bit_for_bit_across_all_regimes() {
+        let special_values: [f64; 31] = [
+            f64::NAN,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            -1e100,
+            -0.5,
+            -0.0,
+            0.0,
+            f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            1e-300,
+            1e-100,
+            1e-20,
+            (-32.0_f64).exp(),
+            1e-6,
+            0.01,
+            0.07499999999999998,
+            0.075,
+            0.07500000000000001,
+            0.125,
+            0.25,
+            0.5 - 0.5 * f64::EPSILON,
+            0.5,
+            0.5 + f64::EPSILON,
+            0.75,
+            0.925,
+            0.9250000000000002,
+            0.99,
+            1.0 - 1e-6,
+            1.0 - 1e-16,
+            1.0 - 0.5 * f64::EPSILON,
+            1.0,
+        ];
+
+        // 1. Pure central 64-element block (mask == 0)
+        let pure_central: Vec<f64> = (0..128)
+            .map(|i| 0.075 + 0.85 * ((i as f64) / 127.0))
+            .collect();
+        let mut out_central = vec![f64::NAN; pure_central.len()];
+        norm_ppf_slice(&pure_central, &mut out_central);
+        for (i, (&p, &got)) in pure_central.iter().zip(out_central.iter()).enumerate() {
+            assert_same_bits_or_nan(got, norm_ppf(p), &format!("pure_central[{i}] p={p:e}"));
+        }
+
+        // 2. Pure tail/special 64-element block (mask == u64::MAX)
+        let pure_tail: Vec<f64> = (0..128)
+            .map(|i| match i % 6 {
+                0 => 1e-300,
+                1 => 1e-6,
+                2 => 1.0 - 1e-15,
+                3 => 0.0,
+                4 => 1.0,
+                _ => f64::NAN,
+            })
+            .collect();
+        let mut out_tail = vec![0.0; pure_tail.len()];
+        norm_ppf_slice(&pure_tail, &mut out_tail);
+        for (i, (&p, &got)) in pure_tail.iter().zip(out_tail.iter()).enumerate() {
+            assert_same_bits_or_nan(got, norm_ppf(p), &format!("pure_tail[{i}] p={p:e}"));
+        }
+
+        // 3. Single tail/special lane at every bit position 0..64 inside a central block
+        for bit in 0..64 {
+            let mut block = [0.5_f64; 64];
+            for (j, slot) in block.iter_mut().enumerate() {
+                *slot = 0.1 + 0.8 * ((j as f64) / 63.0);
+            }
+            block[bit] = special_values[bit % special_values.len()];
+            let mut out = [0.0_f64; 64];
+            norm_ppf_slice(&block, &mut out);
+            for (j, (&p, &got)) in block.iter().zip(out.iter()).enumerate() {
+                assert_same_bits_or_nan(
+                    got,
+                    norm_ppf(p),
+                    &format!("single_bit={bit} lane={j} p={p:e}"),
+                );
+            }
+        }
+
+        // 4. Mixed lengths including empty, sub-block, exact multiples, and remainders
+        for &n in &[0usize, 1, 7, 63, 64, 65, 127, 128, 193, 515] {
+            let input: Vec<f64> = (0..n)
+                .map(|i| {
+                    if i % 5 == 0 {
+                        special_values[(i / 5) % special_values.len()]
+                    } else if i % 11 == 0 {
+                        1.5
+                    } else {
+                        0.001 + 0.998 * (((i * 37 + 13) % 997) as f64) / 997.0
+                    }
+                })
+                .collect();
+            let mut out = vec![-999.0; n];
+            norm_ppf_slice(&input, &mut out);
+            for (i, (&p, &got)) in input.iter().zip(out.iter()).enumerate() {
+                assert_same_bits_or_nan(
+                    got,
+                    norm_ppf(p),
+                    &format!("mixed len={n} idx={i} p={p:e}"),
+                );
+            }
+        }
+
+        // 5. Mismatched slice lengths process min(input.len(), out.len()) without panicking
+        let short_in = [0.1, 0.5, 0.9];
+        let mut long_out = [42.0_f64; 5];
+        norm_ppf_slice(&short_in, &mut long_out);
+        for (i, &p) in short_in.iter().enumerate() {
+            assert_same_bits_or_nan(long_out[i], norm_ppf(p), "short_in");
+        }
+        assert_eq!(long_out[3], 42.0);
+        assert_eq!(long_out[4], 42.0);
+
+        let long_in = [0.1, 0.5, 0.9, 1e-100, 1.0];
+        let mut short_out = [0.0_f64; 2];
+        norm_ppf_slice(&long_in, &mut short_out);
+        assert_same_bits_or_nan(short_out[0], norm_ppf(long_in[0]), "short_out[0]");
+        assert_same_bits_or_nan(short_out[1], norm_ppf(long_in[1]), "short_out[1]");
+    }
 }

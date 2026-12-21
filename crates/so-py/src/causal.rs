@@ -21,7 +21,7 @@
 //!   `fit_t_learner`, `fit_x_learner`, `fit_r_learner`, `blp_test`, `gates_test`,
 //!   `uplift_qini_autoc`, `fit_policy_tree`).
 
-use numpy::PyArray1;
+use numpy::{PyArray1, PyArray2, PyArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyType};
@@ -1131,16 +1131,28 @@ fn classical_result_to_dict<'py>(
     Ok(out)
 }
 
+fn owned_rows_to_pyarray2<'py>(
+    py: Python<'py>,
+    mut rows: Vec<Vec<f64>>,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    if rows.len() == 1 {
+        let row = rows.swap_remove(0);
+        let ncols = row.len();
+        return PyArray1::from_vec(py, row).reshape([1, ncols]);
+    }
+    vec_vec_f64_to_pyarray2(py, &rows)
+}
+
 fn dml_result_to_dict<'py>(py: Python<'py>, res: DmlResult) -> PyResult<Bound<'py, PyDict>> {
     let n_treat = res.coef.len();
     let estimate = res.estimate();
     let conf_int = conf_ints_to_pylist(py, &res.conf_int)?;
     let vcov = mat_to_pyarray2(py, res.vcov.as_ref())?;
-    let psi = vec_vec_f64_to_pyarray2(py, &res.psi)?;
-    let psi_a = vec_vec_f64_to_pyarray2(py, &res.psi_a)?;
-    let psi_b = vec_vec_f64_to_pyarray2(py, &res.psi_b)?;
-    let all_rep_coefs = vec_vec_f64_to_pyarray2(py, &res.all_rep_coefs)?;
-    let all_rep_ses = vec_vec_f64_to_pyarray2(py, &res.all_rep_ses)?;
+    let psi = owned_rows_to_pyarray2(py, res.psi)?;
+    let psi_a = owned_rows_to_pyarray2(py, res.psi_a)?;
+    let psi_b = owned_rows_to_pyarray2(py, res.psi_b)?;
+    let all_rep_coefs = owned_rows_to_pyarray2(py, res.all_rep_coefs)?;
+    let all_rep_ses = owned_rows_to_pyarray2(py, res.all_rep_ses)?;
     let se_copy = res.std_error.clone();
 
     let out = PyDict::new(py);
@@ -2377,8 +2389,16 @@ fn fit_dml_plr<'py>(
     seed: u64,
     alpha: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
+    enum TreatmentInput<'a> {
+        Single(Array1F64<'a>),
+        Multi(Array2F64<'a>),
+    }
+
     let yh = Array1F64::extract(y)?;
-    let dh = extract_design_2d(d)?;
+    let dh = match Array1F64::extract(d) {
+        Ok(d1) => TreatmentInput::Single(d1),
+        Err(_) => TreatmentInput::Multi(extract_design_2d(d)?),
+    };
     let xh = extract_design_2d(x)?;
     let cl = match clusters {
         Some(c) => Some(extract_usize_vec(c)?),
@@ -2396,11 +2416,21 @@ fn fit_dml_plr<'py>(
         clusters: cl,
     };
     let ys = yh.as_slice()?;
-    let dr = dh.as_mat_ref()?;
     let xr = xh.as_mat_ref()?;
-    let res = py
-        .detach(|| DmlPlr::fit(ys, dr, xr, l_reg.as_ref(), m_reg.as_ref(), score_kind, &cfg))
-        .map_err(so_err_to_py)?;
+    let res = match &dh {
+        TreatmentInput::Single(d1) => {
+            let ds = d1.as_slice()?;
+            py.detach(|| {
+                DmlPlr::fit_single(ys, ds, xr, l_reg.as_ref(), m_reg.as_ref(), score_kind, &cfg)
+            })
+            .map_err(so_err_to_py)?
+        }
+        TreatmentInput::Multi(d2) => {
+            let dr = d2.as_mat_ref()?;
+            py.detach(|| DmlPlr::fit(ys, dr, xr, l_reg.as_ref(), m_reg.as_ref(), score_kind, &cfg))
+                .map_err(so_err_to_py)?
+        }
+    };
     dml_result_to_dict(py, res)
 }
 

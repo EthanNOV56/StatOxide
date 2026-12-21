@@ -1932,7 +1932,7 @@ def test_reg_discrete_zinb_tobit_twosided_heckman_and_mm_oracles() -> None:
     y_hbk = hbk["Y"].to_numpy(dtype=np.float64)
     so_mm = so.reg.fit_mm(X_hbk, y_hbk, seed=42)
     r_mm = _run_r_json(
-        f"suppressMessages(library(MASS)); "
+        f"suppressMessages(library(MASS)); set.seed(42); "
         f"df <- data.frame(y={_r_vec(y_hbk)}, x1={_r_vec(hbk['X1'].to_numpy())}, "
         f"x2={_r_vec(hbk['X2'].to_numpy())}, x3={_r_vec(hbk['X3'].to_numpy())}); "
         f'f <- rlm(y ~ x1 + x2 + x3, data=df, method="MM", maxit=200); '

@@ -28,3 +28,10 @@ serde_json.workspace = true
 
 [lints]
 workspace = true
+
+[lib]
+bench = false
+
+[[bench]]
+name = "multivar_hot"
+harness = false

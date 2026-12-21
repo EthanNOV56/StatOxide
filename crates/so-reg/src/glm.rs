@@ -1,7 +1,12 @@
-//! Generalized Linear Models (GLM) powered by QR step-halving IRLS (`so_optim::solve_irls`),
-//! supporting exponential & quasi-likelihood families, canonical & non-canonical link functions,
+//! Generalized Linear Models (GLM) powered by condition-guarded equilibrated Cholesky IRLS
+//! with automatic column-equilibrated QR fallback (`so_optim::solve_irls`), supporting
+//! exponential & quasi-likelihood families, canonical & non-canonical link functions,
 //! offsets, prior weights, robust sandwich covariances, and Delta-method AME/MEM marginal effects.
 
+#[cfg(test)]
+use std::cell::Cell;
+
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{
     ConfInt, MissingPolicy, SoError, SoResult, SummaryTable, TableView, VcovKind,
@@ -9,9 +14,9 @@ use so_core::{
 };
 use so_formula::{Formula, FormulaEncoding};
 use so_linalg::{
-    ColPivQrSolver, Mat, MatRef, SvdSolver, col_ref_from_slice, col_to_vec, compensated_gemv_into,
-    compensated_gemv_t_into, dot, gram_xtx, inf_norm, mat_mul, mat_mul_t, mat_vec_mul,
-    mat_vec_mul_into, mat_vec_update, scal, validate_finite_mat,
+    ColPivQrSolver, Mat, MatRef, Par, ProductWorkspace, SvdSolver, col_ref_from_slice, col_to_vec,
+    compensated_gemv_t_into, dot, get_global_parallelism, gram_xtx, inf_norm, map_error, mat_mul,
+    mat_mul_t, mat_vec_mul, mat_vec_mul_into, mat_vec_update, scal, two_sum, validate_finite_mat,
 };
 use so_optim::{IrlsConfig, IrlsModel, solve_irls};
 use so_special::{expit, lgamma, log_ndtr, log_norm_sf, logit, norm_cdf, norm_ppf};
@@ -22,6 +27,46 @@ use crate::utils::{
     resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize, validate_xy,
 };
 use crate::vcov::{ClusterSpec, VcovRequest, compute_sandwich_vcov};
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct GlmSolverCounts {
+    chol_steps: usize,
+    qr_fallbacks: usize,
+    post_qr_checks: usize,
+    compensated_replays: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static GLM_SOLVER_COUNTS: Cell<GlmSolverCounts> = const {
+        Cell::new(GlmSolverCounts {
+            chol_steps: 0,
+            qr_fallbacks: 0,
+            post_qr_checks: 0,
+            compensated_replays: 0,
+        })
+    };
+}
+
+#[cfg(test)]
+fn reset_glm_solver_counts() {
+    GLM_SOLVER_COUNTS.with(|c| c.set(GlmSolverCounts::default()));
+}
+
+#[cfg(test)]
+fn glm_solver_counts() -> GlmSolverCounts {
+    GLM_SOLVER_COUNTS.with(Cell::get)
+}
+
+#[cfg(test)]
+fn bump_glm_solver_count(f: impl FnOnce(&mut GlmSolverCounts)) {
+    GLM_SOLVER_COUNTS.with(|c| {
+        let mut cur = c.get();
+        f(&mut cur);
+        c.set(cur);
+    });
+}
 
 /// Exponential-dispersion or quasi-likelihood GLM family.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -207,14 +252,20 @@ impl GlmFamily {
             Self::Gaussian => (y - mu).powi(2),
             Self::Binomial | Self::QuasiBinomial => {
                 let m = mu.clamp(1e-15, 1.0 - 1e-15);
-                let mut d = 0.0_f64;
-                if y > 0.0 {
-                    d += 2.0 * y * (y / m).ln();
+                if y == 1.0 {
+                    (-2.0 * m.ln()).max(0.0)
+                } else if y == 0.0 {
+                    (-2.0 * (1.0 - m).ln()).max(0.0)
+                } else {
+                    let mut d = 0.0_f64;
+                    if y > 0.0 {
+                        d += 2.0 * y * (y / m).ln();
+                    }
+                    if y < 1.0 {
+                        d += 2.0 * (1.0 - y) * ((1.0 - y) / (1.0 - m)).ln();
+                    }
+                    d.max(0.0)
                 }
-                if y < 1.0 {
-                    d += 2.0 * (1.0 - y) * ((1.0 - y) / (1.0 - m)).ln();
-                }
-                d.max(0.0)
             }
             Self::Poisson | Self::QuasiPoisson => {
                 let m = mu.max(1e-15);
@@ -313,7 +364,13 @@ impl GlmFamily {
                         continue;
                     }
                     let m = mi.clamp(1e-15, 1.0 - 1e-15);
-                    ll += wi * (yi * m.ln() + (1.0 - yi) * (1.0 - m).ln());
+                    if yi == 1.0 {
+                        ll += wi * m.ln();
+                    } else if yi == 0.0 {
+                        ll += wi * (1.0 - m).ln();
+                    } else {
+                        ll += wi * (yi * m.ln() + (1.0 - yi) * (1.0 - m).ln());
+                    }
                 }
                 ll
             }
@@ -1155,102 +1212,734 @@ fn ridge_deviance_penalty(beta: &[f64], config: &IrlsConfig) -> f64 {
     config.ridge * sq
 }
 
-/// Build ridge-augmented QR system $[\sqrt{W} X; \sqrt{\Lambda}]$ only on QR fallback.
-fn build_ridge_augmented_system(
-    wx: MatRef<'_, f64>,
-    wz: &[f64],
-    config: &IrlsConfig,
-) -> (Mat<f64>, Vec<f64>) {
-    let n = wx.nrows();
-    let p = wx.ncols();
-    let mut wx_aug = Mat::<f64>::zeros(n + p, p);
-    for j in 0..p {
-        for i in 0..n {
-            wx_aug[(i, j)] = wx[(i, j)];
-        }
-    }
-    let sr = config.ridge.sqrt();
-    let start = usize::from(!config.penalize_first);
-    for i in start..p {
-        wx_aug[(n + i, i)] = sr;
-    }
-    let mut wz_aug = vec![0.0_f64; n + p];
-    wz_aug[..n].copy_from_slice(wz);
-    (wx_aug, wz_aug)
+#[inline]
+fn glm_chunk_rows(p: usize) -> usize {
+    // Keep each chunk's x_chunk <= 128 KiB (L2-resident) and <= 1024 rows so
+    // `mat_vec_mul_into` hits LinearSpan's single-pass checked AVX2+FMA GEMV.
+    let target_bytes = 131_072usize;
+    let row_bytes = p.saturating_mul(8).max(8);
+    (target_bytes / row_bytes).clamp(256, 1024)
 }
 
-/// Solve one weighted IRLS subproblem $\min_\beta \|\sqrt{W} X \beta - w_z\|_2^2 + \beta^\top \Lambda \beta$
-/// via condition-guarded equilibrated Cholesky (with 1-step iterative refinement), seamlessly
-/// falling back to [`ColPivQrSolver`] whenever the weighted Gram matrix is ill-conditioned.
-fn solve_weighted_ls_step(
-    wx: MatRef<'_, f64>,
-    wz: &[f64],
-    config: &IrlsConfig,
-    resid_buf: &mut [f64],
-) -> SoResult<(usize, Vec<f64>)> {
-    let n = wx.nrows();
-    let p = wx.ncols();
-    let mut gram = gram_xtx(wx)?;
-    let ridge_start = usize::from(!config.penalize_first);
-    if config.ridge > 0.0 {
-        for j in ridge_start..p {
-            gram[(j, j)] += config.ridge;
+#[inline]
+fn glm_use_par(n: usize, p: usize) -> bool {
+    n >= 4096
+        && n.saturating_mul(p) >= 32_768
+        && get_global_parallelism() != Par::Seq
+        && rayon::current_thread_index().is_none()
+}
+
+/// Shared immutable context for chunked GLM IRLS and diagnostic passes.
+#[derive(Clone, Copy)]
+struct GlmEvalCtx<'a> {
+    x: MatRef<'a, f64>,
+    y: &'a [f64],
+    family: GlmFamily,
+    link: GlmLink,
+    offset: Option<&'a [f64]>,
+    prior_weights: Option<&'a [f64]>,
+    chunk_rows: usize,
+    use_par: bool,
+}
+
+/// Compute `(combined_weight, working_residual_i, score_i)` at row `i` from cached `mu`.
+#[inline]
+fn glm_row_weight_and_score(
+    ctx: GlmEvalCtx<'_>,
+    ei: f64,
+    mi: f64,
+    yi: f64,
+    pw: f64,
+    row_idx: usize,
+) -> SoResult<(f64, f64, f64)> {
+    if pw <= 0.0 {
+        return Ok((0.0, 0.0, 0.0));
+    }
+    let (ww, ri, si) = match (ctx.family, ctx.link) {
+        (GlmFamily::Binomial | GlmFamily::QuasiBinomial, GlmLink::Logit)
+            if (1e-12..=1.0 - 1e-12).contains(&mi) =>
+        {
+            let ww = mi * (1.0 - mi);
+            let diff = yi - mi;
+            let ri = diff / ww;
+            (ww, ri, pw * diff)
+        }
+        (GlmFamily::Poisson | GlmFamily::QuasiPoisson, GlmLink::Log) if mi >= 1e-12 => {
+            let diff = yi - mi;
+            let ri = diff / mi;
+            (mi, ri, pw * diff)
+        }
+        (GlmFamily::Gaussian, GlmLink::Identity) => {
+            let diff = yi - mi;
+            (1.0, diff, pw * diff)
+        }
+        _ => {
+            let dmu = ctx.link.dmu_deta_with_mean(ei, Some(mi));
+            let var = ctx.family.variance(mi).max(1e-15);
+            let ww = ((dmu * dmu) / var).max(1e-15);
+            let dmu_safe = if dmu.abs() < 1e-15 {
+                1e-15_f64.copysign(dmu)
+            } else {
+                dmu
+            };
+            let ri = (yi - mi) / dmu_safe;
+            (ww, ri, (ww * pw) * ri)
+        }
+    };
+    if !ww.is_finite() {
+        return Err(SoError::NonFiniteInput {
+            name: "working_weights".to_owned(),
+            index: row_idx,
+        });
+    }
+    if !ri.is_finite() || !(ei + ri).is_finite() {
+        return Err(SoError::NonFiniteInput {
+            name: "working_response".to_owned(),
+            index: row_idx,
+        });
+    }
+    let cw = ww * pw;
+    Ok((cw, ri, si))
+}
+
+/// Evaluate exact single-row terminal working weight without failing on non-finite entries.
+#[inline]
+fn glm_row_terminal_weight(ctx: GlmEvalCtx<'_>, ei: f64, mi: f64, yi: f64, pw: f64) -> Option<f64> {
+    if pw <= 0.0 {
+        return Some(0.0);
+    }
+    let (ww, ri) = match (ctx.family, ctx.link) {
+        (GlmFamily::Binomial | GlmFamily::QuasiBinomial, GlmLink::Logit)
+            if (1e-12..=1.0 - 1e-12).contains(&mi) =>
+        {
+            let ww = mi * (1.0 - mi);
+            (ww, (yi - mi) / ww)
+        }
+        (GlmFamily::Poisson | GlmFamily::QuasiPoisson, GlmLink::Log) if mi >= 1e-12 => {
+            (mi, (yi - mi) / mi)
+        }
+        (GlmFamily::Gaussian, GlmLink::Identity) => (1.0, yi - mi),
+        _ => {
+            let dmu = ctx.link.dmu_deta_with_mean(ei, Some(mi));
+            let var = ctx.family.variance(mi).max(1e-15);
+            let ww = ((dmu * dmu) / var).max(1e-15);
+            let dmu_safe = if dmu.abs() < 1e-15 {
+                1e-15_f64.copysign(dmu)
+            } else {
+                dmu
+            };
+            (ww, (yi - mi) / dmu_safe)
+        }
+    };
+    if !ww.is_finite() || ww < 0.0 || !ri.is_finite() || !(ei + ri).is_finite() {
+        return None;
+    }
+    Some(ww * pw)
+}
+
+/// Thread-local reusable buffers for chunked weighted Gram and RHS assembly.
+struct FisherChunkScratch {
+    ws: ProductWorkspace,
+    w_buf: Vec<f64>,
+    s_buf: Vec<f64>,
+    local_gram: Mat<f64>,
+    local_rhs: Vec<f64>,
+}
+
+impl FisherChunkScratch {
+    fn new(max_rows: usize, p: usize) -> Self {
+        Self {
+            ws: ProductWorkspace::default(),
+            w_buf: Vec::with_capacity(max_rows),
+            s_buf: Vec::with_capacity(max_rows),
+            local_gram: Mat::<f64>::zeros(p, p),
+            local_rhs: vec![0.0_f64; p],
+        }
+    }
+}
+
+struct ChunkFisher {
+    gram: Mat<f64>,
+    rhs: Vec<f64>,
+    rw_sq: f64,
+}
+
+fn assemble_fisher_chunk(
+    ctx: GlmEvalCtx<'_>,
+    eta: &[f64],
+    mu: &[f64],
+    start: usize,
+    end: usize,
+    scratch: &mut FisherChunkScratch,
+) -> SoResult<Option<f64>> {
+    let len = end - start;
+    scratch.w_buf.clear();
+    scratch.s_buf.clear();
+    let mut rw_sq = 0.0_f64;
+    for i in start..end {
+        let pw = ctx.prior_weights.map_or(1.0, |v| v[i]);
+        let (cw, ri, si) = glm_row_weight_and_score(ctx, eta[i], mu[i], ctx.y[i], pw, i)?;
+        scratch.w_buf.push(cw);
+        scratch.s_buf.push(si);
+        rw_sq += si * ri;
+    }
+
+    let x_chunk = ctx.x.subrows(start, len).map_err(map_error)?;
+    match scratch
+        .ws
+        .weighted_into(&mut scratch.local_gram, x_chunk, &scratch.w_buf)
+    {
+        Ok(()) => {}
+        Err(SoError::NumericalInstability(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    match mat_vec_mul_into(x_chunk.transpose(), &scratch.s_buf, &mut scratch.local_rhs) {
+        Ok(()) => {}
+        Err(SoError::NumericalInstability(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    Ok(Some(rw_sq))
+}
+
+/// Deterministically merge per-chunk symmetric Gram matrices and RHS vectors using `two_sum`.
+fn accumulate_gram_and_rhs(
+    gram_hi: &mut Mat<f64>,
+    gram_lo: &mut [f64],
+    rhs_hi: &mut [f64],
+    rhs_lo: &mut [f64],
+    part_gram: MatRef<'_, f64>,
+    part_rhs: &[f64],
+) {
+    let p = gram_hi.nrows();
+    for r in 0..p {
+        let row_off = r * p;
+        for c in 0..=r {
+            let (s, e) = two_sum(gram_hi[(r, c)], part_gram[(r, c)]);
+            gram_hi[(r, c)] = s;
+            gram_lo[row_off + c] += e;
+        }
+    }
+    for ((hi, lo), &pr) in rhs_hi
+        .iter_mut()
+        .zip(rhs_lo.iter_mut())
+        .zip(part_rhs.iter())
+    {
+        let (s, e) = two_sum(*hi, pr);
+        *hi = s;
+        *lo += e;
+    }
+}
+
+fn finalize_merged_gram(gram_hi: &mut Mat<f64>, gram_lo: &[f64]) -> bool {
+    let p = gram_hi.nrows();
+    for r in 0..p {
+        let row_off = r * p;
+        for c in 0..=r {
+            let v = gram_hi[(r, c)] + gram_lo[row_off + c];
+            if !v.is_finite() {
+                return false;
+            }
+            gram_hi[(r, c)] = v;
+            gram_hi[(c, r)] = v;
+        }
+    }
+    true
+}
+
+/// Assemble $G = X^\top W X$ and $g = X^\top s$ in one L2-resident (and Rayon-parallel when large)
+/// deterministic chunked pass with zero $n \times p$ temporary matrix allocation.
+///
+/// Returns `Ok(Some(rw_sq))` on success, or `Ok(None)` when Gram/RHS overflows finite precision
+/// (signaling automatic equilibrated QR fallback).
+fn assemble_fisher_system(
+    ctx: GlmEvalCtx<'_>,
+    eta: &[f64],
+    mu: &[f64],
+    gram_out: &mut Mat<f64>,
+    rhs_out: &mut [f64],
+    seq_scratch: &mut FisherChunkScratch,
+) -> SoResult<Option<f64>> {
+    let n = ctx.x.nrows();
+    let p = ctx.x.ncols();
+    let chunk_rows = ctx.chunk_rows;
+    let n_chunks = n.div_ceil(chunk_rows);
+
+    let mut gram_lo = vec![0.0_f64; p * p];
+    let mut rhs_lo = vec![0.0_f64; p];
+    for r in 0..p {
+        for c in 0..=r {
+            gram_out[(r, c)] = 0.0;
+        }
+    }
+    rhs_out.fill(0.0);
+    let mut rw_sq_total = 0.0_f64;
+
+    if ctx.use_par && n_chunks > 1 {
+        let partials: Vec<Option<ChunkFisher>> = (0..n_chunks)
+            .into_par_iter()
+            .map_init(
+                || FisherChunkScratch::new(chunk_rows, p),
+                |scratch, c| {
+                    let start = c * chunk_rows;
+                    let end = (start + chunk_rows).min(n);
+                    let Some(rw_sq) = assemble_fisher_chunk(ctx, eta, mu, start, end, scratch)?
+                    else {
+                        return Ok(None);
+                    };
+                    Ok(Some(ChunkFisher {
+                        gram: scratch.local_gram.clone(),
+                        rhs: scratch.local_rhs.clone(),
+                        rw_sq,
+                    }))
+                },
+            )
+            .collect::<SoResult<Vec<_>>>()?;
+
+        for part_opt in partials {
+            let Some(part) = part_opt else {
+                return Ok(None);
+            };
+            accumulate_gram_and_rhs(
+                gram_out,
+                &mut gram_lo,
+                rhs_out,
+                &mut rhs_lo,
+                part.gram.as_ref(),
+                &part.rhs,
+            );
+            rw_sq_total += part.rw_sq;
+        }
+    } else {
+        for c in 0..n_chunks {
+            let start = c * chunk_rows;
+            let end = (start + chunk_rows).min(n);
+            let Some(rw_sq) = assemble_fisher_chunk(ctx, eta, mu, start, end, seq_scratch)? else {
+                return Ok(None);
+            };
+            accumulate_gram_and_rhs(
+                gram_out,
+                &mut gram_lo,
+                rhs_out,
+                &mut rhs_lo,
+                seq_scratch.local_gram.as_ref(),
+                &seq_scratch.local_rhs,
+            );
+            rw_sq_total += rw_sq;
         }
     }
 
-    if let Some(eq_chol) = EquilibratedChol::try_factor(gram.as_ref()) {
-        let rhs = mat_vec_mul(wx.transpose(), wz)?;
-        if let Some(mut beta_cand) = eq_chol.solve(&rhs) {
-            // One step of observation-space iterative refinement:
-            // (W_X^T W_X + Lambda) delta = W_X^T (w_z - W_X beta) - Lambda beta.
-            resid_buf[..n].copy_from_slice(wz);
-            let mut dr = vec![0.0_f64; p];
-            if compensated_gemv_into(1.0, &mut resid_buf[..n], -1.0, wx, &beta_cand).is_ok()
-                && compensated_gemv_t_into(0.0, &mut dr, 1.0, wx, &resid_buf[..n]).is_ok()
-            {
-                if config.ridge > 0.0 {
-                    for (dr_j, &b_j) in dr.iter_mut().zip(beta_cand.iter()).skip(ridge_start) {
-                        *dr_j -= config.ridge * b_j;
+    if !finalize_merged_gram(gram_out, &gram_lo) {
+        return Ok(None);
+    }
+    for (hi, &lo) in rhs_out.iter_mut().zip(rhs_lo.iter()) {
+        *hi += lo;
+        if !hi.is_finite() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(rw_sq_total))
+}
+
+/// Upper bound on $\|\delta(\Delta \beta)\|_\infty$ caused by floating-point rounding in
+/// uncompensated $g = X^\top s$: $|\delta(\Delta \beta_i)| \le \gamma \|\sqrt{W} r\|_2 \sum_j |G^{-1}_{ij}| \sqrt{G_{jj}}$.
+fn rhs_rounding_error_bound(
+    gram: MatRef<'_, f64>,
+    inv: MatRef<'_, f64>,
+    norm_rw: f64,
+    chunk_rows: usize,
+) -> f64 {
+    let p = gram.nrows();
+    if p == 0 || !norm_rw.is_finite() || norm_rw == 0.0 {
+        return 0.0;
+    }
+    let mut sqrt_diag = Vec::with_capacity(p);
+    for j in 0..p {
+        let d = gram[(j, j)];
+        if !d.is_finite() || d <= 0.0 {
+            return f64::INFINITY;
+        }
+        sqrt_diag.push(d.sqrt());
+    }
+    let mut max_row_gain = 0.0_f64;
+    for i in 0..p {
+        let mut row_gain = 0.0_f64;
+        for (j, &sd) in sqrt_diag.iter().enumerate() {
+            row_gain += inv[(i, j)].abs() * sd;
+        }
+        max_row_gain = max_row_gain.max(row_gain);
+    }
+    let gamma = (chunk_rows as f64).sqrt().max(16.0) * f64::EPSILON;
+    gamma * norm_rw * max_row_gain
+}
+
+/// Build weighted QR system (optionally ridge-augmented) strictly on QR fallback.
+fn build_glm_qr_system(
+    ctx: GlmEvalCtx<'_>,
+    eta: &[f64],
+    mu: &[f64],
+    config: &IrlsConfig,
+    wx: &mut Mat<f64>,
+    wz: &mut [f64],
+) -> SoResult<()> {
+    let n = ctx.x.nrows();
+    let p = ctx.x.ncols();
+    if ctx.x.is_row_major() {
+        for i in 0..n {
+            let pw = ctx.prior_weights.map_or(1.0, |v| v[i]);
+            let (cw, ri, _) = glm_row_weight_and_score(ctx, eta[i], mu[i], ctx.y[i], pw, i)?;
+            let sw = cw.sqrt();
+            let off = ctx.offset.map_or(0.0, |o| o[i]);
+            wz[i] = sw * ((eta[i] - off) + ri);
+            for j in 0..p {
+                wx[(i, j)] = sw * ctx.x[(i, j)];
+            }
+        }
+    } else {
+        let mut sqrt_w = Vec::with_capacity(n);
+        for i in 0..n {
+            let pw = ctx.prior_weights.map_or(1.0, |v| v[i]);
+            let (cw, ri, _) = glm_row_weight_and_score(ctx, eta[i], mu[i], ctx.y[i], pw, i)?;
+            let sw = cw.sqrt();
+            let off = ctx.offset.map_or(0.0, |o| o[i]);
+            wz[i] = sw * ((eta[i] - off) + ri);
+            sqrt_w.push(sw);
+        }
+        for j in 0..p {
+            for (i, &sw) in sqrt_w.iter().enumerate() {
+                wx[(i, j)] = sw * ctx.x[(i, j)];
+            }
+        }
+    }
+    if config.ridge > 0.0 {
+        let sr = config.ridge.sqrt();
+        let start = usize::from(!config.penalize_first);
+        for i in 0..p {
+            wz[n + i] = 0.0;
+            for j in 0..p {
+                wx[(n + i, j)] = if i == j && i >= start { sr } else { 0.0 };
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Evaluate `eta_out = X beta + offset`, check active-row link/family domain, cache `mu_out`,
+/// and accumulate model deviance in one deterministic L2-resident (or Rayon-parallel) pass.
+fn eval_eta_mu_deviance(
+    ctx: GlmEvalCtx<'_>,
+    beta: &[f64],
+    eta_out: &mut [f64],
+    mu_out: &mut [f64],
+) -> Option<f64> {
+    let eval_chunk = |start: usize, eta_c: &mut [f64], mu_c: &mut [f64]| -> Option<f64> {
+        let len = eta_c.len();
+        let x_chunk = ctx.x.subrows(start, len).ok()?;
+        mat_vec_mul_into(x_chunk, beta, eta_c).ok()?;
+        if let Some(off) = ctx.offset {
+            for (e, &o) in eta_c.iter_mut().zip(off[start..start + len].iter()) {
+                *e += o;
+            }
+        }
+        let mut local_dev = 0.0_f64;
+        for (k, (&ei, m_slot)) in eta_c.iter().zip(mu_c.iter_mut()).enumerate() {
+            let i = start + k;
+            let pw = ctx.prior_weights.map_or(1.0, |w| w[i]);
+            if pw <= 0.0 {
+                continue;
+            }
+            if !is_valid_eta_pair(ctx.family, ctx.link, ei) {
+                return None;
+            }
+            let mi = ctx.link.inv_link(ei);
+            *m_slot = mi;
+            local_dev += pw * ctx.family.unit_deviance(ctx.y[i], mi);
+        }
+        local_dev.is_finite().then_some(local_dev)
+    };
+
+    let mut dev_hi = 0.0_f64;
+    let mut dev_lo = 0.0_f64;
+    if ctx.use_par {
+        let partials: Vec<Option<f64>> = eta_out
+            .par_chunks_mut(ctx.chunk_rows)
+            .zip(mu_out.par_chunks_mut(ctx.chunk_rows))
+            .enumerate()
+            .map(|(c, (eta_c, mu_c))| eval_chunk(c * ctx.chunk_rows, eta_c, mu_c))
+            .collect();
+        for part in partials {
+            let d = part?;
+            let (s, e) = two_sum(dev_hi, d);
+            dev_hi = s;
+            dev_lo += e;
+        }
+    } else {
+        for (c, (eta_c, mu_c)) in eta_out
+            .chunks_mut(ctx.chunk_rows)
+            .zip(mu_out.chunks_mut(ctx.chunk_rows))
+            .enumerate()
+        {
+            let d = eval_chunk(c * ctx.chunk_rows, eta_c, mu_c)?;
+            let (s, e) = two_sum(dev_hi, d);
+            dev_hi = s;
+            dev_lo += e;
+        }
+    }
+    let total = dev_hi + dev_lo;
+    total.is_finite().then_some(total)
+}
+
+/// Evaluate `mu_out = inv_link(eta)` and model deviance from an already computed `eta` vector.
+fn eval_mu_deviance_from_eta(
+    ctx: GlmEvalCtx<'_>,
+    eta: &[f64],
+    mu_out: &mut [f64],
+) -> SoResult<f64> {
+    let eval_chunk = |start: usize, eta_c: &[f64], mu_c: &mut [f64]| -> Option<f64> {
+        let mut local_dev = 0.0_f64;
+        for (k, (&ei, m_slot)) in eta_c.iter().zip(mu_c.iter_mut()).enumerate() {
+            let i = start + k;
+            let pw = ctx.prior_weights.map_or(1.0, |w| w[i]);
+            if pw <= 0.0 {
+                continue;
+            }
+            if !is_valid_eta_pair(ctx.family, ctx.link, ei) {
+                return None;
+            }
+            let mi = ctx.link.inv_link(ei);
+            *m_slot = mi;
+            local_dev += pw * ctx.family.unit_deviance(ctx.y[i], mi);
+        }
+        Some(local_dev)
+    };
+
+    let mut dev_hi = 0.0_f64;
+    let mut dev_lo = 0.0_f64;
+    if ctx.use_par {
+        let partials: Vec<Option<f64>> = eta
+            .par_chunks(ctx.chunk_rows)
+            .zip(mu_out.par_chunks_mut(ctx.chunk_rows))
+            .enumerate()
+            .map(|(c, (eta_c, mu_c))| eval_chunk(c * ctx.chunk_rows, eta_c, mu_c))
+            .collect();
+        for part in partials {
+            let Some(d) = part else {
+                return Err(SoError::InvalidInput(
+                    "solve_irls: initial beta produces invalid linear predictor eta".to_owned(),
+                ));
+            };
+            let (s, e) = two_sum(dev_hi, d);
+            dev_hi = s;
+            dev_lo += e;
+        }
+    } else {
+        for (c, (eta_c, mu_c)) in eta
+            .chunks(ctx.chunk_rows)
+            .zip(mu_out.chunks_mut(ctx.chunk_rows))
+            .enumerate()
+        {
+            let Some(d) = eval_chunk(c * ctx.chunk_rows, eta_c, mu_c) else {
+                return Err(SoError::InvalidInput(
+                    "solve_irls: initial beta produces invalid linear predictor eta".to_owned(),
+                ));
+            };
+            let (s, e) = two_sum(dev_hi, d);
+            dev_hi = s;
+            dev_lo += e;
+        }
+    }
+    let dev = dev_hi + dev_lo;
+    if !dev.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "solve_irls: initial deviance is non-finite".to_owned(),
+        ));
+    }
+    Ok(dev)
+}
+
+enum TerminalGramStatus {
+    Invalid,
+    OverflowFallback,
+    Ok,
+}
+
+/// Assemble terminal unpenalized Fisher information $X^\top W(\hat{\eta}) X$ directly from
+/// cached $(\hat{\eta}, \hat{\mu})$, optionally recording `combined_w` when leverage is needed.
+fn assemble_terminal_gram(
+    ctx: GlmEvalCtx<'_>,
+    eta: &[f64],
+    mu: &[f64],
+    gram_out: &mut Mat<f64>,
+    combined_w_out: &mut Option<Vec<f64>>,
+    seq_scratch: &mut FisherChunkScratch,
+) -> SoResult<TerminalGramStatus> {
+    let n = ctx.x.nrows();
+    let p = ctx.x.ncols();
+    let chunk_rows = ctx.chunk_rows;
+    let n_chunks = n.div_ceil(chunk_rows);
+    let need_w = combined_w_out.is_some();
+
+    let mut gram_lo = vec![0.0_f64; p * p];
+    for r in 0..p {
+        for c in 0..=r {
+            gram_out[(r, c)] = 0.0;
+        }
+    }
+
+    enum ChunkTerm {
+        Invalid,
+        Overflow(Vec<f64>),
+        Ok(Mat<f64>, Vec<f64>),
+    }
+
+    if ctx.use_par && n_chunks > 1 {
+        let partials: Vec<ChunkTerm> = (0..n_chunks)
+            .into_par_iter()
+            .map_init(
+                || FisherChunkScratch::new(chunk_rows, p),
+                |scratch, c| {
+                    let start = c * chunk_rows;
+                    let end = (start + chunk_rows).min(n);
+                    scratch.w_buf.clear();
+                    for i in start..end {
+                        let pw = ctx.prior_weights.map_or(1.0, |v| v[i]);
+                        let Some(cw) = glm_row_terminal_weight(ctx, eta[i], mu[i], ctx.y[i], pw)
+                        else {
+                            return Ok(ChunkTerm::Invalid);
+                        };
+                        scratch.w_buf.push(cw);
                     }
-                }
-                if let Some(delta) = eq_chol.solve(&dr) {
-                    let mut refined = Vec::with_capacity(p);
-                    let mut all_finite = true;
-                    for (&b, &d) in beta_cand.iter().zip(delta.iter()) {
-                        let v = b + d;
-                        if !v.is_finite() {
-                            all_finite = false;
-                            break;
+                    let x_chunk = ctx.x.subrows(start, end - start).map_err(map_error)?;
+                    match scratch
+                        .ws
+                        .weighted_into(&mut scratch.local_gram, x_chunk, &scratch.w_buf)
+                    {
+                        Ok(()) => Ok(ChunkTerm::Ok(
+                            scratch.local_gram.clone(),
+                            if need_w {
+                                scratch.w_buf.clone()
+                            } else {
+                                Vec::new()
+                            },
+                        )),
+                        Err(SoError::NumericalInstability(_)) => {
+                            Ok(ChunkTerm::Overflow(if need_w {
+                                scratch.w_buf.clone()
+                            } else {
+                                Vec::new()
+                            }))
                         }
-                        refined.push(v);
+                        Err(err) => Err(err),
                     }
-                    if all_finite {
-                        beta_cand = refined;
+                },
+            )
+            .collect::<SoResult<Vec<_>>>()?;
+
+        let mut any_overflow = false;
+        for (c, part) in partials.into_iter().enumerate() {
+            match part {
+                ChunkTerm::Invalid => return Ok(TerminalGramStatus::Invalid),
+                ChunkTerm::Overflow(part_w) => {
+                    if let Some(cw_all) = combined_w_out.as_mut() {
+                        let start = c * chunk_rows;
+                        cw_all[start..start + part_w.len()].copy_from_slice(&part_w);
+                    }
+                    any_overflow = true;
+                }
+                ChunkTerm::Ok(part_gram, part_w) => {
+                    if let Some(cw_all) = combined_w_out.as_mut() {
+                        let start = c * chunk_rows;
+                        cw_all[start..start + part_w.len()].copy_from_slice(&part_w);
+                    }
+                    for r in 0..p {
+                        let row_off = r * p;
+                        for col in 0..=r {
+                            let (s, e) = two_sum(gram_out[(r, col)], part_gram[(r, col)]);
+                            gram_out[(r, col)] = s;
+                            gram_lo[row_off + col] += e;
+                        }
                     }
                 }
             }
-            return Ok((p, beta_cand));
+        }
+        if any_overflow {
+            return Ok(TerminalGramStatus::OverflowFallback);
+        }
+    } else {
+        let mut any_overflow = false;
+        for c in 0..n_chunks {
+            let start = c * chunk_rows;
+            let end = (start + chunk_rows).min(n);
+            seq_scratch.w_buf.clear();
+            for i in start..end {
+                let pw = ctx.prior_weights.map_or(1.0, |v| v[i]);
+                let Some(cw) = glm_row_terminal_weight(ctx, eta[i], mu[i], ctx.y[i], pw) else {
+                    return Ok(TerminalGramStatus::Invalid);
+                };
+                seq_scratch.w_buf.push(cw);
+            }
+            if let Some(cw_all) = combined_w_out.as_mut() {
+                cw_all[start..end].copy_from_slice(&seq_scratch.w_buf);
+            }
+            if any_overflow {
+                continue;
+            }
+            let x_chunk = ctx.x.subrows(start, end - start).map_err(map_error)?;
+            match seq_scratch.ws.weighted_into(
+                &mut seq_scratch.local_gram,
+                x_chunk,
+                &seq_scratch.w_buf,
+            ) {
+                Ok(()) => {}
+                Err(SoError::NumericalInstability(_)) => {
+                    any_overflow = true;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+            for r in 0..p {
+                let row_off = r * p;
+                for col in 0..=r {
+                    let (s, e) = two_sum(gram_out[(r, col)], seq_scratch.local_gram[(r, col)]);
+                    gram_out[(r, col)] = s;
+                    gram_lo[row_off + col] += e;
+                }
+            }
+        }
+        if any_overflow {
+            return Ok(TerminalGramStatus::OverflowFallback);
         }
     }
 
-    // Seamless rank-revealing QR fallback on ill-conditioned or rank-deficient steps.
-    if config.ridge > 0.0 {
-        let (wx_aug, wz_aug) = build_ridge_augmented_system(wx, wz, config);
-        let qr = ColPivQrSolver::factor(wx_aug.as_ref(), None)?;
-        let beta = col_to_vec(qr.solve_ls(col_ref_from_slice(&wz_aug))?.as_ref());
-        Ok((qr.rank(), beta))
-    } else {
-        let qr = ColPivQrSolver::factor(wx, None)?;
-        let beta = col_to_vec(qr.solve_ls(col_ref_from_slice(wz))?.as_ref());
-        Ok((qr.rank(), beta))
+    if !finalize_merged_gram(gram_out, &gram_lo) {
+        return Ok(TerminalGramStatus::OverflowFallback);
     }
+    Ok(TerminalGramStatus::Ok)
+}
+
+/// Compute weighted leverage $h_i = w_i x_i^\top (X^\top W X)^{-1} x_i$ without materializing
+/// $\sqrt{W} X$, returning `None` if scaling or triangular solves overflow so callers fall back.
+fn weighted_hat_diag(
+    eq_chol: &EquilibratedChol,
+    x: MatRef<'_, f64>,
+    combined_w: &[f64],
+) -> Option<Vec<f64>> {
+    let mut h = eq_chol.hat_diag(x)?;
+    for (hi, &wi) in h.iter_mut().zip(combined_w.iter()) {
+        let v = *hi * wi;
+        if !v.is_finite() {
+            return None;
+        }
+        *hi = v;
+    }
+    Some(h)
 }
 
 /// Unified output of both the tall-skinny equilibrated Cholesky IRLS fast path and the
-/// general `so_optim::solve_irls` QR path.
+/// general `so_optim::solve_irls` path.
 struct GlmIrlsOutput {
     beta: Vec<f64>,
     eta: Vec<f64>,
+    mu: Vec<f64>,
     working_weights: Vec<f64>,
     deviance: f64,
     iterations: usize,
@@ -1260,50 +1949,69 @@ struct GlmIrlsOutput {
     hat_diag: Option<Vec<f64>>,
 }
 
+/// Optional pre-evaluated initial state passed into [`solve_glm_irls_fast_inner`].
+struct GlmInitState {
+    beta: Vec<f64>,
+    eta: Option<Vec<f64>>,
+    mu: Option<Vec<f64>>,
+    deviance: Option<f64>,
+}
+
 /// Condition-guarded equilibrated Cholesky IRLS engine for well-conditioned tall-skinny
-/// GLMs ($p \ge 2, n \ge 4 p$) with automatic per-iteration [`ColPivQrSolver`] fallback.
-fn solve_glm_irls_fast(
-    adapter: &GlmIrlsAdapter<'_>,
-    x: MatRef<'_, f64>,
-    beta_init: &[f64],
-    offset: Option<&[f64]>,
+/// GLMs ($p \ge 2, n \ge 4 p$) with zero $n \times p$ temporary matrix allocation on the
+/// Cholesky fast path, deterministic Rayon chunking for large $n$, exact cancellation-guarded
+/// score refinement, and automatic per-iteration column-equilibrated [`ColPivQrSolver`] fallback.
+fn solve_glm_irls_fast_inner<const FORCE_QR: bool>(
+    ctx: GlmEvalCtx<'_>,
+    init: GlmInitState,
     config: &IrlsConfig,
     need_hat_diag: bool,
 ) -> SoResult<GlmIrlsOutput> {
     config.validate()?;
-    let n = x.nrows();
-    let p = x.ncols();
-    let prior_weights = adapter.prior_weights;
-    validate_finite_mat("x", x)?;
-    validate_finite_slice("beta_init", beta_init)?;
+    let n = ctx.x.nrows();
+    let p = ctx.x.ncols();
+    let mut beta = init.beta;
+    validate_finite_slice("beta_init", &beta)?;
 
-    let mut beta = beta_init.to_vec();
-    let mut eta = vec![0.0_f64; n];
-    compute_eta_into(x, &beta, offset, &mut eta)?;
-    if !adapter.is_valid_eta(&eta) {
-        return Err(SoError::InvalidInput(
-            "solve_irls: initial beta produces invalid linear predictor eta".to_owned(),
-        ));
-    }
-
-    let mut dev = adapter.deviance(&eta)?;
-    if !dev.is_finite() {
-        return Err(SoError::NumericalInstability(
-            "solve_irls: initial deviance is non-finite".to_owned(),
-        ));
-    }
+    let mut eta = match init.eta {
+        Some(e) => e,
+        None => {
+            let mut e = vec![0.0_f64; n];
+            compute_eta_into(ctx.x, &beta, ctx.offset, &mut e)?;
+            e
+        }
+    };
+    let (mut mu, mut dev) = match (init.mu, init.deviance) {
+        (Some(m), Some(d)) => {
+            if !d.is_finite() {
+                return Err(SoError::NumericalInstability(
+                    "solve_irls: initial deviance is non-finite".to_owned(),
+                ));
+            }
+            (m, d)
+        }
+        _ => {
+            let mut m = vec![0.0_f64; n];
+            let d = eval_mu_deviance_from_eta(ctx, &eta, &mut m)?;
+            (m, d)
+        }
+    };
     let mut dev_pen = dev + ridge_deviance_penalty(&beta, config);
 
-    let mut wx = Mat::<f64>::zeros(n, p);
-    let mut wz = vec![0.0_f64; n];
-    let mut resid_buf = vec![0.0_f64; n];
-    let mut combined_w = vec![0.0_f64; n];
-    let mut sqrt_w = vec![0.0_f64; n];
+    let aug_rows = if config.ridge > 0.0 { n + p } else { n };
+    let mut qr_wx: Option<Mat<f64>> = None;
+    let mut qr_wz: Vec<f64> = Vec::new();
+    let mut s_full_buf: Option<Vec<f64>> = None;
+    let mut seq_scratch = FisherChunkScratch::new(ctx.chunk_rows, p);
+    let mut gram = Mat::<f64>::zeros(p, p);
+    let mut rhs = vec![0.0_f64; p];
     let mut delta = vec![0.0_f64; p];
     let mut beta_try = vec![0.0_f64; p];
     let mut eta_try = vec![0.0_f64; n];
+    let mut mu_try = vec![0.0_f64; n];
     let mut actual_step = vec![0.0_f64; p];
 
+    let ridge_start = usize::from(!config.penalize_first);
     let mut iterations = 0usize;
     let mut converged = false;
     let mut last_rank = 0usize;
@@ -1311,58 +2019,73 @@ fn solve_glm_irls_fast(
     for iter in 0..config.max_iter {
         iterations = iter + 1;
 
-        for i in 0..n {
-            let pw = prior_weights.map_or(1.0, |v| v[i]);
-            if pw <= 0.0 {
-                combined_w[i] = 0.0;
-                sqrt_w[i] = 0.0;
-                wz[i] = 0.0;
-                continue;
+        let mut resolved_chol = false;
+        if !FORCE_QR
+            && let Some(rw_sq) =
+                assemble_fisher_system(ctx, &eta, &mu, &mut gram, &mut rhs, &mut seq_scratch)?
+        {
+            if config.ridge > 0.0 {
+                for j in ridge_start..p {
+                    gram[(j, j)] += config.ridge;
+                    rhs[j] -= config.ridge * beta[j];
+                }
             }
-            let ei = eta[i];
-            let yi = adapter.y[i];
-            let mu = adapter.link.inv_link(ei);
-            let dmu = adapter.link.dmu_deta_with_mean(ei, Some(mu));
-            let var = adapter.family.variance(mu).max(1e-15);
-            let ww = ((dmu * dmu) / var).max(1e-15);
-            let dmu_safe = if dmu.abs() < 1e-15 {
-                1e-15_f64.copysign(dmu)
-            } else {
-                dmu
-            };
-            let zi = ei + (yi - mu) / dmu_safe;
-            if !ww.is_finite() {
-                return Err(SoError::NonFiniteInput {
-                    name: "working_weights".to_owned(),
-                    index: i,
-                });
+            if let Some(eq_chol) = EquilibratedChol::try_factor(gram.as_ref())
+                && let Some(mut d_chol) = eq_chol.solve(&rhs)
+                && let Some(inv) = eq_chol.inverse()
+            {
+                let err_bound = rhs_rounding_error_bound(
+                    gram.as_ref(),
+                    inv.as_ref(),
+                    rw_sq.sqrt(),
+                    ctx.chunk_rows,
+                );
+                let s = inf_norm(&beta).max(inf_norm(&d_chol));
+                let scale = if s > 0.0 { s } else { 1.0 };
+                let threshold = 0.1 * config.tol.max(1e-12) * scale;
+                if err_bound > threshold {
+                    let s_full = s_full_buf.get_or_insert_with(|| vec![0.0_f64; n]);
+                    for (i, slot) in s_full.iter_mut().enumerate() {
+                        let pw = ctx.prior_weights.map_or(1.0, |v| v[i]);
+                        let (_, _, si) =
+                            glm_row_weight_and_score(ctx, eta[i], mu[i], ctx.y[i], pw, i)?;
+                        *slot = si;
+                    }
+                    if compensated_gemv_t_into(0.0, &mut rhs, 1.0, ctx.x, s_full).is_ok() {
+                        #[cfg(test)]
+                        bump_glm_solver_count(|c| c.compensated_replays += 1);
+                        if config.ridge > 0.0 {
+                            for (rhs_j, &b_j) in rhs.iter_mut().zip(beta.iter()).skip(ridge_start) {
+                                *rhs_j -= config.ridge * b_j;
+                            }
+                        }
+                        if let Some(refined) = eq_chol.solve(&rhs) {
+                            d_chol = refined;
+                        }
+                    }
+                }
+                #[cfg(test)]
+                bump_glm_solver_count(|c| c.chol_steps += 1);
+                last_rank = p;
+                delta.copy_from_slice(&d_chol);
+                resolved_chol = true;
             }
-            if !zi.is_finite() {
-                return Err(SoError::NonFiniteInput {
-                    name: "working_response".to_owned(),
-                    index: i,
-                });
-            }
-            let cw = ww * pw;
-            let sw = cw.sqrt();
-            let off = offset.map_or(0.0, |o| o[i]);
-            combined_w[i] = cw;
-            sqrt_w[i] = sw;
-            wz[i] = sw * (zi - off);
         }
 
-        for j in 0..p {
-            for (i, &sw) in sqrt_w.iter().enumerate() {
-                wx[(i, j)] = sw * x[(i, j)];
+        if !resolved_chol {
+            #[cfg(test)]
+            bump_glm_solver_count(|c| c.qr_fallbacks += 1);
+            let wx = qr_wx.get_or_insert_with(|| Mat::<f64>::zeros(aug_rows, p));
+            if qr_wz.len() != aug_rows {
+                qr_wz.resize(aug_rows, 0.0);
             }
-        }
-
-        let (step_rank, beta_cand) =
-            solve_weighted_ls_step(wx.as_ref(), &wz, config, &mut resid_buf)?;
-        last_rank = step_rank;
-
-        for ((d, &bc), &bo) in delta.iter_mut().zip(beta_cand.iter()).zip(beta.iter()) {
-            *d = bc - bo;
+            build_glm_qr_system(ctx, &eta, &mu, config, wx, &mut qr_wz)?;
+            let qr = ColPivQrSolver::factor_equilibrated(wx.as_ref())?;
+            last_rank = qr.rank();
+            let beta_cand = col_to_vec(qr.solve_ls(col_ref_from_slice(&qr_wz))?.as_ref());
+            for ((d, &bc), &bo) in delta.iter_mut().zip(beta_cand.iter()).zip(beta.iter()) {
+                *d = bc - bo;
+            }
         }
 
         // Exact step-halving safeguard matching `so_optim::solve_irls`.
@@ -1374,11 +2097,7 @@ fn solve_glm_irls_fast(
             for ((bt, &bo), &di) in beta_try.iter_mut().zip(beta.iter()).zip(delta.iter()) {
                 *bt = bo + step * di;
             }
-            if compute_eta_into(x, &beta_try, offset, &mut eta_try).is_ok()
-                && adapter.is_valid_eta(&eta_try)
-                && let Ok(d_try) = adapter.deviance(&eta_try)
-                && d_try.is_finite()
-            {
+            if let Some(d_try) = eval_eta_mu_deviance(ctx, &beta_try, &mut eta_try, &mut mu_try) {
                 let d_pen_try = d_try + ridge_deviance_penalty(&beta_try, config);
                 if d_pen_try <= dev_pen + wiggle {
                     accepted = Some((d_try, d_pen_try));
@@ -1401,7 +2120,8 @@ fn solve_glm_irls_fast(
         let rel_step = inf_norm(&actual_step) / (inf_norm(&beta_try) + 1.0);
 
         beta.copy_from_slice(&beta_try);
-        eta.copy_from_slice(&eta_try);
+        std::mem::swap(&mut eta, &mut eta_try);
+        std::mem::swap(&mut mu, &mut mu_try);
         dev = dev_new;
         dev_pen = dev_pen_new;
 
@@ -1411,53 +2131,30 @@ fn solve_glm_irls_fast(
         }
     }
 
-    // Recompute terminal working weights, (X^T W X + Lambda)^+, and optional hat diagonal.
+    // Recompute terminal (X^T W X + Lambda)^+ and optional hat diagonal directly at terminal eta.
     let mut xtwx_pinv = None;
     let mut hat_diag = None;
-    let mut terminal_valid = true;
-    for i in 0..n {
-        let pw = prior_weights.map_or(1.0, |v| v[i]);
-        if pw <= 0.0 {
-            combined_w[i] = 0.0;
-            sqrt_w[i] = 0.0;
-            continue;
-        }
-        let ei = eta[i];
-        let yi = adapter.y[i];
-        let mu = adapter.link.inv_link(ei);
-        let dmu = adapter.link.dmu_deta_with_mean(ei, Some(mu));
-        let var = adapter.family.variance(mu).max(1e-15);
-        let ww = ((dmu * dmu) / var).max(1e-15);
-        let dmu_safe = if dmu.abs() < 1e-15 {
-            1e-15_f64.copysign(dmu)
-        } else {
-            dmu
-        };
-        let zi = ei + (yi - mu) / dmu_safe;
-        if !ww.is_finite() || ww < 0.0 || !zi.is_finite() {
-            terminal_valid = false;
-            break;
-        }
-        let cw = ww * pw;
-        combined_w[i] = cw;
-        sqrt_w[i] = cw.sqrt();
-    }
+    let mut combined_w_opt = need_hat_diag.then(|| vec![0.0_f64; n]);
 
-    if terminal_valid {
-        for j in 0..p {
-            for (i, &sw) in sqrt_w.iter().enumerate() {
-                wx[(i, j)] = sw * x[(i, j)];
-            }
-        }
+    let term_status = assemble_terminal_gram(
+        ctx,
+        &eta,
+        &mu,
+        &mut gram,
+        &mut combined_w_opt,
+        &mut seq_scratch,
+    )?;
 
-        let gram_unpen = gram_xtx(wx.as_ref())?;
+    if !matches!(term_status, TerminalGramStatus::Invalid) {
+        let gram_ready = !FORCE_QR && matches!(term_status, TerminalGramStatus::Ok);
         if config.ridge == 0.0 {
             let mut resolved = false;
-            if let Some(eq_chol) = EquilibratedChol::try_factor(gram_unpen.as_ref())
+            if gram_ready
+                && let Some(eq_chol) = EquilibratedChol::try_factor(gram.as_ref())
                 && let Some(inv) = eq_chol.inverse()
             {
-                let h_opt = if need_hat_diag {
-                    eq_chol.hat_diag(wx.as_ref())
+                let h_opt = if let Some(ref cw) = combined_w_opt {
+                    weighted_hat_diag(&eq_chol, ctx.x, cw)
                 } else {
                     None
                 };
@@ -1469,42 +2166,82 @@ fn solve_glm_irls_fast(
                 }
             }
             if !resolved {
-                let qr = ColPivQrSolver::factor(wx.as_ref(), None)?;
-                last_rank = qr.rank();
-                xtwx_pinv = qr.xtx_pinv().ok();
-                if need_hat_diag {
-                    hat_diag = Some(qr.hat_diag()?);
+                let wx = qr_wx.get_or_insert_with(|| Mat::<f64>::zeros(aug_rows, p));
+                if qr_wz.len() != aug_rows {
+                    qr_wz.resize(aug_rows, 0.0);
+                }
+                if build_glm_qr_system(ctx, &eta, &mu, config, wx, &mut qr_wz).is_ok()
+                    && let Ok(qr) = ColPivQrSolver::factor_equilibrated(wx.as_ref())
+                {
+                    last_rank = qr.rank();
+                    xtwx_pinv = qr.xtx_pinv().ok();
+                    if need_hat_diag {
+                        hat_diag = qr.hat_diag().ok();
+                    }
                 }
             }
         } else {
-            let mut gram_pen = gram_unpen.clone();
-            let ridge_start = usize::from(!config.penalize_first);
-            for j in ridge_start..p {
-                gram_pen[(j, j)] += config.ridge;
+            let mut resolved_pinv = false;
+            if gram_ready {
+                let mut gram_pen = gram.clone();
+                for j in ridge_start..p {
+                    gram_pen[(j, j)] += config.ridge;
+                }
+                if let Some(eq_chol) = EquilibratedChol::try_factor(gram_pen.as_ref())
+                    && let Some(inv) = eq_chol.inverse()
+                {
+                    last_rank = p;
+                    xtwx_pinv = Some(inv);
+                    resolved_pinv = true;
+                }
             }
-            if let Some(eq_chol) = EquilibratedChol::try_factor(gram_pen.as_ref())
-                && let Some(inv) = eq_chol.inverse()
-            {
-                last_rank = p;
-                xtwx_pinv = Some(inv);
-            } else {
-                let (wx_aug, _) = build_ridge_augmented_system(wx.as_ref(), &wz, config);
-                if let Ok(qr) = ColPivQrSolver::factor(wx_aug.as_ref(), None) {
+            if !resolved_pinv {
+                let wx = qr_wx.get_or_insert_with(|| Mat::<f64>::zeros(aug_rows, p));
+                if qr_wz.len() != aug_rows {
+                    qr_wz.resize(aug_rows, 0.0);
+                }
+                if build_glm_qr_system(ctx, &eta, &mu, config, wx, &mut qr_wz).is_ok()
+                    && let Ok(qr) = ColPivQrSolver::factor_equilibrated(wx.as_ref())
+                {
                     last_rank = qr.rank();
                     xtwx_pinv = qr.xtx_pinv().ok();
                 }
             }
-
             if need_hat_diag {
-                hat_diag = Some(
-                    if let Some(h) = EquilibratedChol::try_factor(gram_unpen.as_ref())
-                        .and_then(|c| c.hat_diag(wx.as_ref()))
+                let h_opt = if gram_ready
+                    && let Some(ref cw) = combined_w_opt
+                    && let Some(eq_chol) = EquilibratedChol::try_factor(gram.as_ref())
+                {
+                    weighted_hat_diag(&eq_chol, ctx.x, cw)
+                } else {
+                    None
+                };
+                if let Some(h) = h_opt {
+                    hat_diag = Some(h);
+                } else {
+                    let unpen_cfg = IrlsConfig {
+                        ridge: 0.0,
+                        ..config.clone()
+                    };
+                    let mut wx_unpen = Mat::<f64>::zeros(n, p);
+                    let mut wz_unpen = vec![0.0_f64; n];
+                    if build_glm_qr_system(ctx, &eta, &mu, &unpen_cfg, &mut wx_unpen, &mut wz_unpen)
+                        .is_ok()
                     {
-                        h
-                    } else {
-                        ColPivQrSolver::factor(wx.as_ref(), None)?.hat_diag()?
-                    },
-                );
+                        hat_diag = Some(
+                            ColPivQrSolver::factor_equilibrated(wx_unpen.as_ref())?.hat_diag()?,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Populate fitted mean `mu` on zero-weight dead rows to preserve exact `inv_link(eta)` parity.
+    if let Some(pw) = ctx.prior_weights {
+        for (i, &w) in pw.iter().enumerate() {
+            if w <= 0.0 {
+                mu[i] = ctx.link.inv_link(eta[i]);
             }
         }
     }
@@ -1512,7 +2249,8 @@ fn solve_glm_irls_fast(
     Ok(GlmIrlsOutput {
         beta,
         eta,
-        working_weights: combined_w,
+        mu,
+        working_weights: combined_w_opt.unwrap_or_default(),
         deviance: dev,
         iterations,
         rank: last_rank,
@@ -1522,38 +2260,96 @@ fn solve_glm_irls_fast(
     })
 }
 
-/// Compute safe initial coefficients $\beta_0$ whose linear predictor $\eta_0 = X \beta_0 + \text{offset}$
-/// lies strictly inside the valid domain of `(family, link)`.
-fn compute_initial_beta(
+/// Compute $X^\top X$ using deterministic chunking when `use_par` is enabled, returning
+/// `Ok(None)` on extreme-scale overflow so callers fall back cleanly to equilibrated QR.
+fn compute_gram_xtx_candidate(
+    x: MatRef<'_, f64>,
+    chunk_rows: usize,
+    use_par: bool,
+) -> SoResult<Option<Mat<f64>>> {
+    let n = x.nrows();
+    let p = x.ncols();
+    if !use_par || n <= chunk_rows {
+        return match gram_xtx(x) {
+            Ok(g) => Ok(Some(g)),
+            Err(SoError::NumericalInstability(_)) => Ok(None),
+            Err(err) => Err(err),
+        };
+    }
+    let n_chunks = n.div_ceil(chunk_rows);
+    let partials: Vec<Option<Mat<f64>>> = (0..n_chunks)
+        .into_par_iter()
+        .map(|c| {
+            let start = c * chunk_rows;
+            let end = (start + chunk_rows).min(n);
+            let x_chunk = x.subrows(start, end - start).map_err(map_error)?;
+            match gram_xtx(x_chunk) {
+                Ok(g) => Ok(Some(g)),
+                Err(SoError::NumericalInstability(_)) => Ok(None),
+                Err(err) => Err(err),
+            }
+        })
+        .collect::<SoResult<Vec<_>>>()?;
+
+    let mut gram_hi = Mat::<f64>::zeros(p, p);
+    let mut gram_lo = vec![0.0_f64; p * p];
+    for part_opt in partials {
+        let Some(part) = part_opt else {
+            return Ok(None);
+        };
+        for r in 0..p {
+            let row_off = r * p;
+            for c in 0..=r {
+                let (s, e) = two_sum(gram_hi[(r, c)], part[(r, c)]);
+                gram_hi[(r, c)] = s;
+                gram_lo[row_off + c] += e;
+            }
+        }
+    }
+    if !finalize_merged_gram(&mut gram_hi, &gram_lo) {
+        return Ok(None);
+    }
+    Ok(Some(gram_hi))
+}
+
+/// Compute safe initial coefficients $\beta_0$ (and optionally precomputed $\eta_0$) whose
+/// linear predictor $\eta_0 = X \beta_0 + \text{offset}$ lies strictly inside the valid domain.
+fn compute_initial_beta_and_eta(
     x: MatRef<'_, f64>,
     y: &[f64],
     family: GlmFamily,
     link: GlmLink,
     offset: Option<&[f64]>,
-) -> SoResult<Vec<f64>> {
+) -> SoResult<(Vec<f64>, Option<Vec<f64>>)> {
     let n = x.nrows();
     let p = x.ncols();
+    let chunk_rows = glm_chunk_rows(p);
+    let use_par = glm_use_par(n, p);
 
-    // Factor X once: use equilibrated Cholesky on tall-skinny well-conditioned X, else ColPivQR.
+    // Factor X once: equilibrated Cholesky on tall-skinny well-conditioned X, else equilibrated QR.
     let eq_chol = if p >= 2 && n >= 4 * p {
-        let gram = gram_xtx(x)?;
-        EquilibratedChol::try_factor(gram.as_ref())
+        compute_gram_xtx_candidate(x, chunk_rows, use_par)?
+            .and_then(|gram| EquilibratedChol::try_factor(gram.as_ref()))
     } else {
         None
     };
     let qr_fallback = if eq_chol.is_none() {
-        Some(ColPivQrSolver::factor(x, None)?)
+        Some(ColPivQrSolver::factor_equilibrated(x)?)
     } else {
         None
     };
 
     let mut eta_check = vec![0.0_f64; n];
-    let mut try_project = |target: &[f64]| -> SoResult<Option<Vec<f64>>> {
+    let mut try_project = |target: &[f64]| -> SoResult<Option<(Vec<f64>, Vec<f64>)>> {
         if !target.iter().all(|v| v.is_finite()) {
             return Ok(None);
         }
         let beta = if let Some(ref chol) = eq_chol {
-            let rhs = mat_vec_mul(x.transpose(), target)?;
+            let rhs = match mat_vec_mul(x.transpose(), target) {
+                Ok(v) => v,
+                Err(SoError::NumericalInstability(_)) => return Ok(None),
+                Err(err) => return Err(err),
+            };
             let Some(beta) = chol.solve(&rhs) else {
                 return Ok(None);
             };
@@ -1568,16 +2364,14 @@ fn compute_initial_beta(
         if compute_eta_into(x, &beta, offset, &mut eta_check).is_err() {
             return Ok(None);
         }
-        Ok(
-            if eta_check
-                .iter()
-                .all(|&e| is_valid_eta_pair(family, link, e))
-            {
-                Some(beta)
-            } else {
-                None
-            },
-        )
+        if eta_check
+            .iter()
+            .all(|&e| is_valid_eta_pair(family, link, e))
+        {
+            Ok(Some((beta, eta_check.clone())))
+        } else {
+            Ok(None)
+        }
     };
 
     // Try projecting link(mu_0) - offset onto column space of X.
@@ -1587,8 +2381,8 @@ fn compute_initial_beta(
         .enumerate()
         .map(|(i, &m)| link.link(m) - offset.map_or(0.0, |o| o[i]))
         .collect();
-    if let Some(beta) = try_project(&eta_target)? {
-        return Ok(beta);
+    if let Some((beta, eta)) = try_project(&eta_target)? {
+        return Ok((beta, Some(eta)));
     }
 
     // Fallback: project constant mean link(y_bar) onto X, or zero vector if valid.
@@ -1602,11 +2396,38 @@ fn compute_initial_beta(
     let const_target: Vec<f64> = (0..n)
         .map(|i| c_eta - offset.map_or(0.0, |o| o[i]))
         .collect();
-    if let Some(beta) = try_project(&const_target)? {
-        return Ok(beta);
+    if let Some((beta, eta)) = try_project(&const_target)? {
+        return Ok((beta, Some(eta)));
     }
 
-    Ok(vec![0.0_f64; p])
+    Ok((vec![0.0_f64; p], None))
+}
+
+/// Fast deviance evaluation at constant initial mean `mu0` (e.g. `eta = 0` for Binomial).
+fn eval_constant_mu_deviance(
+    y: &[f64],
+    family: GlmFamily,
+    mu0: f64,
+    prior_weights: Option<&[f64]>,
+) -> f64 {
+    let d0 = family.unit_deviance(0.0, mu0);
+    let d1 = family.unit_deviance(1.0, mu0);
+    let mut dev = 0.0_f64;
+    for (i, &yi) in y.iter().enumerate() {
+        let wi = prior_weights.map_or(1.0, |w| w[i]);
+        if wi <= 0.0 {
+            continue;
+        }
+        let du = if yi == 0.0 {
+            d0
+        } else if yi == 1.0 {
+            d1
+        } else {
+            family.unit_deviance(yi, mu0)
+        };
+        dev += wi * du;
+    }
+    dev
 }
 
 /// Compute intercept-only null deviance (respecting offset and prior weights).
@@ -1644,13 +2465,13 @@ fn compute_null_deviance(
         None => (0..n).collect(),
     };
     let x_null = Mat::from_fn(n, 1, |_, _| 1.0);
-    let b0 = if active_rows.len() < n && !active_rows.is_empty() {
+    let (b0, _) = if active_rows.len() < n && !active_rows.is_empty() {
         let x_act = Mat::from_fn(active_rows.len(), 1, |_, _| 1.0);
         let y_act: Vec<f64> = active_rows.iter().map(|&i| y[i]).collect();
         let off_act: Option<Vec<f64>> = offset.map(|o| active_rows.iter().map(|&i| o[i]).collect());
-        compute_initial_beta(x_act.as_ref(), &y_act, family, link, off_act.as_deref())
+        compute_initial_beta_and_eta(x_act.as_ref(), &y_act, family, link, off_act.as_deref())
     } else {
-        compute_initial_beta(x_null.as_ref(), y, family, link, offset)
+        compute_initial_beta_and_eta(x_null.as_ref(), y, family, link, offset)
     }?;
     let adapter = GlmIrlsAdapter {
         y,
@@ -1669,7 +2490,204 @@ fn compute_null_deviance(
     .deviance)
 }
 
-/// Generalized Linear Model estimator backed by QR step-halving IRLS.
+/// Summary accumulators produced by the fused post-fit residual pass.
+struct PostFitDiagSummary {
+    pearson_chi2: f64,
+    binomial_ll: f64,
+    w_sum: f64,
+    wy_sum: f64,
+    all_binary: bool,
+    deviance_residuals: Vec<f64>,
+    pearson_residuals: Vec<f64>,
+    working_residuals: Vec<f64>,
+}
+
+struct ChunkPostFit {
+    pearson_chi2: f64,
+    binomial_ll: f64,
+    w_sum: f64,
+    wy_sum: f64,
+    all_binary: bool,
+}
+
+/// Compute deviance/Pearson/working residuals, Pearson $\chi^2$, Binomial log-likelihood, and
+/// null-deviance sufficient statistics in a single deterministic chunked (or parallel) pass.
+fn compute_post_fit_diagnostics(
+    ctx: GlmEvalCtx<'_>,
+    eta: &[f64],
+    mu: &[f64],
+) -> PostFitDiagSummary {
+    let n = ctx.y.len();
+    let mut deviance_residuals = vec![0.0_f64; n];
+    let mut pearson_residuals = vec![0.0_f64; n];
+    let mut working_residuals = vec![0.0_f64; n];
+    let is_binomial = ctx.family == GlmFamily::Binomial;
+
+    let eval_chunk = |start: usize, dev_c: &mut [f64], pear_c: &mut [f64], work_c: &mut [f64]| {
+        let mut p_chi2 = 0.0_f64;
+        let mut b_ll = 0.0_f64;
+        let mut w_sum = 0.0_f64;
+        let mut wy_sum = 0.0_f64;
+        let mut all_binary = true;
+
+        for (k, ((d_slot, p_slot), w_slot)) in dev_c
+            .iter_mut()
+            .zip(pear_c.iter_mut())
+            .zip(work_c.iter_mut())
+            .enumerate()
+        {
+            let i = start + k;
+            let wi = ctx.prior_weights.map_or(1.0, |w| w[i]);
+            if wi <= 0.0 {
+                continue;
+            }
+            let yi = ctx.y[i];
+            let mi = mu[i];
+            let ei = eta[i];
+            w_sum += wi;
+            wy_sum += wi * yi;
+            if yi != 0.0 && yi != 1.0 {
+                all_binary = false;
+            }
+            let var = ctx.family.variance(mi).max(1e-15);
+            let diff = yi - mi;
+            let sqrt_wi = if ctx.prior_weights.is_some() {
+                wi.sqrt()
+            } else {
+                1.0
+            };
+            let p_res = sqrt_wi * diff / var.sqrt();
+            p_chi2 += p_res * p_res;
+            *p_slot = p_res;
+
+            let d_unit = if is_binomial {
+                let m = mi.clamp(1e-15, 1.0 - 1e-15);
+                if yi == 1.0 {
+                    let lm = m.ln();
+                    b_ll += wi * lm;
+                    (-2.0 * wi * lm).max(0.0)
+                } else if yi == 0.0 {
+                    let l1m = (1.0 - m).ln();
+                    b_ll += wi * l1m;
+                    (-2.0 * wi * l1m).max(0.0)
+                } else {
+                    let lm = m.ln();
+                    let l1m = (1.0 - m).ln();
+                    b_ll += wi * (yi * lm + (1.0 - yi) * l1m);
+                    (wi * (2.0 * yi * (yi.ln() - lm) + 2.0 * (1.0 - yi) * ((1.0 - yi).ln() - l1m)))
+                        .max(0.0)
+                }
+            } else {
+                (wi * ctx.family.unit_deviance(yi, mi)).max(0.0)
+            };
+            let sign = if diff < 0.0 { -1.0 } else { 1.0 };
+            *d_slot = sign * d_unit.sqrt();
+
+            let dmu = ctx.link.dmu_deta_with_mean(ei, Some(mi));
+            let dmu_safe = if dmu.abs() < 1e-15 {
+                1e-15_f64.copysign(dmu)
+            } else {
+                dmu
+            };
+            *w_slot = diff / dmu_safe;
+        }
+
+        ChunkPostFit {
+            pearson_chi2: p_chi2,
+            binomial_ll: b_ll,
+            w_sum,
+            wy_sum,
+            all_binary,
+        }
+    };
+
+    let partials: Vec<ChunkPostFit> = if ctx.use_par {
+        deviance_residuals
+            .par_chunks_mut(ctx.chunk_rows)
+            .zip(pearson_residuals.par_chunks_mut(ctx.chunk_rows))
+            .zip(working_residuals.par_chunks_mut(ctx.chunk_rows))
+            .enumerate()
+            .map(|(c, ((dev_c, pear_c), work_c))| {
+                eval_chunk(c * ctx.chunk_rows, dev_c, pear_c, work_c)
+            })
+            .collect()
+    } else {
+        deviance_residuals
+            .chunks_mut(ctx.chunk_rows)
+            .zip(pearson_residuals.chunks_mut(ctx.chunk_rows))
+            .zip(working_residuals.chunks_mut(ctx.chunk_rows))
+            .enumerate()
+            .map(|(c, ((dev_c, pear_c), work_c))| {
+                eval_chunk(c * ctx.chunk_rows, dev_c, pear_c, work_c)
+            })
+            .collect()
+    };
+
+    let mut chi2_hi = 0.0_f64;
+    let mut chi2_lo = 0.0_f64;
+    let mut ll_hi = 0.0_f64;
+    let mut ll_lo = 0.0_f64;
+    let mut w_sum = 0.0_f64;
+    let mut wy_sum = 0.0_f64;
+    let mut all_binary = true;
+    for part in partials {
+        let (s, e) = two_sum(chi2_hi, part.pearson_chi2);
+        chi2_hi = s;
+        chi2_lo += e;
+        let (ls, le) = two_sum(ll_hi, part.binomial_ll);
+        ll_hi = ls;
+        ll_lo += le;
+        w_sum += part.w_sum;
+        wy_sum += part.wy_sum;
+        all_binary &= part.all_binary;
+    }
+
+    PostFitDiagSummary {
+        pearson_chi2: chi2_hi + chi2_lo,
+        binomial_ll: ll_hi + ll_lo,
+        w_sum,
+        wy_sum,
+        all_binary,
+        deviance_residuals,
+        pearson_residuals,
+        working_residuals,
+    }
+}
+
+/// Lazily materialized equilibrated QR factorization of active design rows $X_{\text{act}}$.
+struct XActQrCache {
+    qr: ColPivQrSolver,
+    scales: Vec<f64>,
+    x_eq: Mat<f64>,
+}
+
+fn ensure_x_act_qr<'a>(
+    cache: &'a mut Option<XActQrCache>,
+    x: MatRef<'_, f64>,
+    active_rows_opt: Option<&[usize]>,
+    n_act: usize,
+) -> SoResult<&'a XActQrCache> {
+    if cache.is_none() {
+        #[cfg(test)]
+        bump_glm_solver_count(|c| c.post_qr_checks += 1);
+        let p = x.ncols();
+        let (qr, scales, _is_zero, x_eq) = if let Some(rows) = active_rows_opt {
+            let x_act = Mat::from_fn(n_act, p, |r, j| x[(rows[r], j)]);
+            crate::utils::factor_equilibrated_qr_mat(x_act.as_ref(), n_act)?
+        } else {
+            crate::utils::factor_equilibrated_qr_mat(x, n_act)?
+        };
+        *cache = Some(XActQrCache { qr, scales, x_eq });
+    }
+    cache.as_ref().ok_or_else(|| {
+        SoError::NumericalInstability(
+            "GlmModel::fit: failed to materialize equilibrated QR".to_owned(),
+        )
+    })
+}
+
+/// Generalized Linear Model estimator backed by condition-guarded equilibrated Cholesky IRLS
+/// with automatic column-equilibrated QR fallback.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GlmModel;
 
@@ -1694,7 +2712,7 @@ impl GlmModel {
             validate_positive("ScaleMethod::Fixed", s)?;
         }
         let names = resolve_col_names(p, col_names)?;
-        Self::fit_inner(x, y, config, link, names, None)
+        Self::fit_inner::<false>(x, y, config, link, names, None)
     }
 
     /// Parse a Wilkinson–Rogers formula (including any `offset(...)` terms), materialize it
@@ -1718,6 +2736,7 @@ impl GlmModel {
             )
         })?;
         let y = col_to_vec(y_col.as_ref());
+        validate_xy("GlmModel::fit_formula", dm.x.as_ref(), &y)?;
         let mut cfg = config.clone();
         if cfg.offset.is_none() && dm.offset.is_some() {
             cfg.offset = dm.offset;
@@ -1729,7 +2748,7 @@ impl GlmModel {
         if let ScaleMethod::Fixed(s) = cfg.scale_method {
             validate_positive("ScaleMethod::Fixed", s)?;
         }
-        Self::fit_inner(
+        Self::fit_inner::<false>(
             dm.x.as_ref(),
             &y,
             &cfg,
@@ -1739,7 +2758,7 @@ impl GlmModel {
         )
     }
 
-    fn fit_inner(
+    fn fit_inner<const FORCE_QR: bool>(
         x: MatRef<'_, f64>,
         y: &[f64],
         config: &GlmConfig,
@@ -1780,11 +2799,13 @@ impl GlmModel {
             }
         }
 
-        let active_rows: Vec<usize> = match prior_weights {
-            Some(pw) => (0..n).filter(|&i| pw[i] > 0.0).collect(),
-            None => (0..n).collect(),
+        let has_zero_prior = prior_weights.is_some_and(|pw| pw.iter().any(|&w| w <= 0.0));
+        let active_rows_opt: Option<Vec<usize>> = if has_zero_prior {
+            prior_weights.map(|pw| (0..n).filter(|&i| pw[i] > 0.0).collect())
+        } else {
+            None
         };
-        let n_act = active_rows.len();
+        let n_act = active_rows_opt.as_ref().map_or(n, Vec::len);
         if n_act == 0 {
             return Err(SoError::InsufficientObservations {
                 context: "GlmModel::fit active observations".to_owned(),
@@ -1793,38 +2814,93 @@ impl GlmModel {
             });
         }
 
-        let beta_init = if n_act < n {
+        // For Binomial/QuasiBinomial with monotone links and no offset, beta = 0 (eta = 0)
+        // is strictly in domain and globally majorizes Logit/Probit curvature, avoiding an
+        // unnecessary initial O(n p^2) OLS projection + 50k link evaluations.
+        let zero_init_eligible = offset.is_none()
+            && matches!(
+                config.family,
+                GlmFamily::Binomial | GlmFamily::QuasiBinomial
+            )
+            && matches!(link, GlmLink::Logit | GlmLink::Probit | GlmLink::CLogLog)
+            && config.irls.max_iter >= 15;
+
+        let init_state = if zero_init_eligible {
+            let mu0 = link.inv_link(0.0);
+            let dev0 = eval_constant_mu_deviance(y, config.family, mu0, prior_weights);
+            GlmInitState {
+                beta: vec![0.0_f64; p],
+                eta: Some(vec![0.0_f64; n]),
+                mu: Some(vec![mu0; n]),
+                deviance: Some(dev0),
+            }
+        } else if let Some(ref active_rows) = active_rows_opt {
             let x_act = Mat::from_fn(n_act, p, |r, j| x[(active_rows[r], j)]);
             let y_act: Vec<f64> = active_rows.iter().map(|&i| y[i]).collect();
             let off_act: Option<Vec<f64>> =
                 offset.map(|o| active_rows.iter().map(|&i| o[i]).collect());
-            compute_initial_beta(
+            let (beta, _) = compute_initial_beta_and_eta(
                 x_act.as_ref(),
                 &y_act,
                 config.family,
                 link,
                 off_act.as_deref(),
-            )
+            )?;
+            GlmInitState {
+                beta,
+                eta: None,
+                mu: None,
+                deviance: None,
+            }
         } else {
-            compute_initial_beta(x, y, config.family, link, offset)
-        }?;
-        let adapter = GlmIrlsAdapter {
-            y,
-            family: config.family,
-            link,
-            prior_weights,
+            let (beta, eta_opt) = compute_initial_beta_and_eta(x, y, config.family, link, offset)?;
+            GlmInitState {
+                beta,
+                eta: eta_opt,
+                mu: None,
+                deviance: None,
+            }
         };
+
         let need_hat_diag = matches!(
             config.vcov_kind,
             VcovKind::HC2 | VcovKind::HC3 | VcovKind::HC4
         );
+        let chunk_rows = glm_chunk_rows(p);
+        let use_par = glm_use_par(n, p);
+
+        let ctx = GlmEvalCtx {
+            x,
+            y,
+            family: config.family,
+            link,
+            offset,
+            prior_weights,
+            chunk_rows,
+            use_par,
+        };
         let irls_res = if p >= 2 && n >= 4 * p {
-            solve_glm_irls_fast(&adapter, x, &beta_init, offset, &config.irls, need_hat_diag)?
+            solve_glm_irls_fast_inner::<FORCE_QR>(ctx, init_state, &config.irls, need_hat_diag)?
         } else {
-            let res = solve_irls(&adapter, x, &beta_init, offset, prior_weights, &config.irls)?;
+            let adapter = GlmIrlsAdapter {
+                y,
+                family: config.family,
+                link,
+                prior_weights,
+            };
+            let res = solve_irls(
+                &adapter,
+                x,
+                &init_state.beta,
+                offset,
+                prior_weights,
+                &config.irls,
+            )?;
+            let mu = res.eta.iter().map(|&e| link.inv_link(e)).collect();
             GlmIrlsOutput {
                 beta: res.beta,
                 eta: res.eta,
+                mu,
                 working_weights: res.working_weights,
                 deviance: res.deviance,
                 iterations: res.iterations,
@@ -1845,15 +2921,22 @@ impl GlmModel {
         // Enforce unpenalized Fisher rank & Binomial/QuasiBinomial separation guards
         // BEFORE convergence failure so complete/quasi separation always raises
         // NumericalInstability deterministically (enabling caller ridge fallbacks).
+        //
+        // Equilibrated QR on X_act is materialized lazily ONLY when `rank < p` (since
+        // rank(X_act) <= p makes rank < rank(X_act) impossible at full rank) or when
+        // Binomial/QuasiBinomial hits the high-|eta| / non-convergence SVD check.
         if config.irls.ridge == 0.0 {
-            let x_act = Mat::from_fn(n_act, p, |r, j| x[(active_rows[r], j)]);
-            let (qr0, scales0, _is_zero0, x_act_eq) =
-                crate::utils::factor_equilibrated_qr_mat(x_act.as_ref(), n_act)?;
-            let rank_x0 = qr0.rank();
-            if rank < rank_x0 {
-                return Err(SoError::NumericalInstability(format!(
-                    "GlmModel::fit: Fisher working weights collapsed design rank ({rank} < {rank_x0}); possible separation"
-                )));
+            let mut x_act_qr_cache: Option<XActQrCache> = None;
+
+            if rank < p {
+                let cached =
+                    ensure_x_act_qr(&mut x_act_qr_cache, x, active_rows_opt.as_deref(), n_act)?;
+                let rank_x0 = cached.qr.rank();
+                if rank < rank_x0 {
+                    return Err(SoError::NumericalInstability(format!(
+                        "GlmModel::fit: Fisher working weights collapsed design rank ({rank} < {rank_x0}); possible separation"
+                    )));
+                }
             }
 
             if matches!(
@@ -1863,7 +2946,10 @@ impl GlmModel {
                 let mut max_abs_lin = 0.0_f64;
                 let mut all_binary = true;
                 let mut all_separated = true;
-                for &i in &active_rows {
+                for i in 0..n {
+                    if prior_weights.is_some_and(|pw| pw[i] <= 0.0) {
+                        continue;
+                    }
                     let off = offset.map_or(0.0, |o| o[i]);
                     let lin = irls_res.eta[i] - off;
                     max_abs_lin = max_abs_lin.max(lin.abs());
@@ -1898,77 +2984,84 @@ impl GlmModel {
                     // at index r = rank_x0 - 1 (without the 1e-15 inv_link/dmu_deta clamp) so
                     // converged aliased designs and interior outliers stay allowed while
                     // complete/quasi-complete separation fails loudly.
-                    let wx_act_eq = Mat::from_fn(n_act, p, |r, c| {
-                        let i = active_rows[r];
-                        let ei = irls_res.eta[i];
-                        let ww_true = match link {
-                            GlmLink::Logit => {
-                                let p1 = expit(ei);
-                                let p0 = expit(-ei);
-                                p1 * p0
-                            }
-                            GlmLink::Probit => {
-                                let ln_w = -ei * ei
-                                    - (2.0 * std::f64::consts::PI).ln()
-                                    - log_ndtr(ei)
-                                    - log_norm_sf(ei);
-                                if ln_w.is_finite() && ln_w > -745.0 {
-                                    ln_w.exp()
-                                } else {
-                                    0.0
+                    let cached =
+                        ensure_x_act_qr(&mut x_act_qr_cache, x, active_rows_opt.as_deref(), n_act)?;
+                    let rank_x0 = cached.qr.rank();
+                    if rank_x0 > 0 {
+                        let wx_act_eq = Mat::from_fn(n_act, p, |r, c| {
+                            let i = active_rows_opt.as_ref().map_or(r, |rows| rows[r]);
+                            let ei = irls_res.eta[i];
+                            let ww_true = match link {
+                                GlmLink::Logit => {
+                                    let p1 = expit(ei);
+                                    let p0 = expit(-ei);
+                                    p1 * p0
                                 }
-                            }
-                            GlmLink::CLogLog => {
-                                if ei > 30.0 || ei < -300.0 {
-                                    0.0
-                                } else {
-                                    let e = ei.exp();
-                                    let denom = -(-e).exp_m1();
-                                    if denom > 0.0 {
-                                        (e * e * (-e).exp()) / denom
+                                GlmLink::Probit => {
+                                    let ln_w = -ei * ei
+                                        - (2.0 * std::f64::consts::PI).ln()
+                                        - log_ndtr(ei)
+                                        - log_norm_sf(ei);
+                                    if ln_w.is_finite() && ln_w > -745.0 {
+                                        ln_w.exp()
                                     } else {
                                         0.0
                                     }
                                 }
-                            }
-                            _ => {
-                                let mi = link.inv_link(ei);
-                                let dmu = link.dmu_deta_with_mean(ei, Some(mi));
-                                let var = config.family.variance(mi);
-                                if var > 0.0 && dmu.is_finite() {
-                                    (dmu * dmu) / var
-                                } else {
-                                    0.0
+                                GlmLink::CLogLog => {
+                                    if ei > 30.0 || ei < -300.0 {
+                                        0.0
+                                    } else {
+                                        let e = ei.exp();
+                                        let denom = -(-e).exp_m1();
+                                        if denom > 0.0 {
+                                            (e * e * (-e).exp()) / denom
+                                        } else {
+                                            0.0
+                                        }
+                                    }
                                 }
-                            }
-                        };
-                        let pw = prior_weights.map_or(1.0, |w| w[i]);
-                        (ww_true * pw).max(0.0).sqrt() * x_act_eq[(r, c)]
-                    });
-                    let svd0 = SvdSolver::factor_thin(x_act_eq.as_ref())?;
-                    let svdw = SvdSolver::factor_thin(wx_act_eq.as_ref())?;
-                    let s0_min = svd0
-                        .singular_values()
-                        .get(rank_x0 - 1)
-                        .copied()
-                        .unwrap_or(0.0);
-                    let sw_min = svdw
-                        .singular_values()
-                        .get(rank_x0 - 1)
-                        .copied()
-                        .unwrap_or(0.0);
-                    let beta_eq_inf = irls_res
-                        .beta
-                        .iter()
-                        .zip(scales0.iter())
-                        .fold(0.0_f64, |acc, (&b, &s)| acc.max((b * s).abs()));
-                    if s0_min > 0.0
-                        && (!sw_min.is_finite() || sw_min <= 1e-5 * s0_min || beta_eq_inf > 200.0)
-                    {
-                        return Err(SoError::NumericalInstability(format!(
-                            "GlmModel::fit: complete or quasi-complete separation detected (Fisher sigma_W/sigma_0 = {:.3e}, max |eta| = {max_abs_lin:.2})",
-                            sw_min / s0_min
-                        )));
+                                _ => {
+                                    let mi = link.inv_link(ei);
+                                    let dmu = link.dmu_deta_with_mean(ei, Some(mi));
+                                    let var = config.family.variance(mi);
+                                    if var > 0.0 && dmu.is_finite() {
+                                        (dmu * dmu) / var
+                                    } else {
+                                        0.0
+                                    }
+                                }
+                            };
+                            let pw = prior_weights.map_or(1.0, |w| w[i]);
+                            (ww_true * pw).max(0.0).sqrt() * cached.x_eq[(r, c)]
+                        });
+                        let svd0 = SvdSolver::factor_thin(cached.x_eq.as_ref())?;
+                        let svdw = SvdSolver::factor_thin(wx_act_eq.as_ref())?;
+                        let s0_min = svd0
+                            .singular_values()
+                            .get(rank_x0 - 1)
+                            .copied()
+                            .unwrap_or(0.0);
+                        let sw_min = svdw
+                            .singular_values()
+                            .get(rank_x0 - 1)
+                            .copied()
+                            .unwrap_or(0.0);
+                        let beta_eq_inf = irls_res
+                            .beta
+                            .iter()
+                            .zip(cached.scales.iter())
+                            .fold(0.0_f64, |acc, (&b, &s)| acc.max((b * s).abs()));
+                        if s0_min > 0.0
+                            && (!sw_min.is_finite()
+                                || sw_min <= 1e-5 * s0_min
+                                || beta_eq_inf > 200.0)
+                        {
+                            return Err(SoError::NumericalInstability(format!(
+                                "GlmModel::fit: complete or quasi-complete separation detected (Fisher sigma_W/sigma_0 = {:.3e}, max |eta| = {max_abs_lin:.2})",
+                                sw_min / s0_min
+                            )));
+                        }
                     }
                 }
             }
@@ -1986,42 +3079,13 @@ impl GlmModel {
         }
 
         let df_resid = ((n_act as f64) - (rank as f64)).max(0.0);
-        let mu: Vec<f64> = irls_res.eta.iter().map(|&e| link.inv_link(e)).collect();
+        let mu = irls_res.mu;
 
-        let mut pearson_chi2 = 0.0_f64;
-        let mut deviance_residuals = Vec::with_capacity(n);
-        let mut pearson_residuals = Vec::with_capacity(n);
-        let mut working_residuals = Vec::with_capacity(n);
-
-        for i in 0..n {
-            let wi = prior_weights.map_or(1.0, |w| w[i]);
-            if wi <= 0.0 {
-                pearson_residuals.push(0.0);
-                deviance_residuals.push(0.0);
-                working_residuals.push(0.0);
-                continue;
-            }
-            let yi = y[i];
-            let mi = mu[i];
-            let ei = irls_res.eta[i];
-            let var = config.family.variance(mi).max(1e-15);
-            let diff = yi - mi;
-            let p_res = wi.sqrt() * diff / var.sqrt();
-            pearson_chi2 += p_res * p_res;
-            pearson_residuals.push(p_res);
-
-            let d_unit = (wi * config.family.unit_deviance(yi, mi)).max(0.0);
-            let sign = if diff < 0.0 { -1.0 } else { 1.0 };
-            deviance_residuals.push(sign * d_unit.sqrt());
-
-            let dmu = link.dmu_deta_with_mean(ei, Some(mi));
-            let dmu_safe = if dmu.abs() < 1e-15 {
-                1e-15_f64.copysign(dmu)
-            } else {
-                dmu
-            };
-            working_residuals.push(diff / dmu_safe);
-        }
+        let post = compute_post_fit_diagnostics(ctx, &irls_res.eta, &mu);
+        let pearson_chi2 = post.pearson_chi2;
+        let deviance_residuals = post.deviance_residuals;
+        let pearson_residuals = post.pearson_residuals;
+        let working_residuals = post.working_residuals;
 
         let scale = match config.scale_method {
             ScaleMethod::Auto => {
@@ -2064,7 +3128,7 @@ impl GlmModel {
             // and dead zero-weight clusters never distort HC1/HC4/Cluster finite-sample scaling.
             let slice_active = n_act < n && !matches!(config.vcov_kind, VcovKind::HAC { .. });
             let row_indices: Vec<usize> = if slice_active {
-                active_rows.clone()
+                active_rows_opt.clone().unwrap_or_else(|| (0..n).collect())
             } else {
                 (0..n).collect()
             };
@@ -2085,7 +3149,7 @@ impl GlmModel {
                     let wx = Mat::from_fn(n, p, |i, j| {
                         irls_res.working_weights[i].max(0.0).sqrt() * x[(i, j)]
                     });
-                    Some(ColPivQrSolver::factor(wx.as_ref(), None)?.hat_diag()?)
+                    Some(ColPivQrSolver::factor_equilibrated(wx.as_ref())?.hat_diag()?)
                 }
             } else {
                 None
@@ -2153,9 +3217,30 @@ impl GlmModel {
         let (z_values, p_values, conf_int) =
             normal_inference(&irls_res.beta, &std_errors, config.alpha)?;
 
-        let null_deviance =
-            compute_null_deviance(y, config.family, link, offset, prior_weights, &config.irls)?;
-        let log_likelihood = config.family.log_likelihood(y, &mu, prior_weights, scale);
+        let null_deviance = if offset.is_none()
+            && matches!(
+                config.family,
+                GlmFamily::Binomial | GlmFamily::QuasiBinomial
+            )
+            && post.all_binary
+        {
+            let mu0 = if post.w_sum > 0.0 {
+                post.wy_sum / post.w_sum
+            } else {
+                0.0
+            };
+            let d1 = config.family.unit_deviance(1.0, mu0);
+            let d0 = config.family.unit_deviance(0.0, mu0);
+            post.wy_sum * d1 + (post.w_sum - post.wy_sum).max(0.0) * d0
+        } else {
+            compute_null_deviance(y, config.family, link, offset, prior_weights, &config.irls)?
+        };
+
+        let log_likelihood = if config.family == GlmFamily::Binomial {
+            post.binomial_ll
+        } else {
+            config.family.log_likelihood(y, &mu, prior_weights, scale)
+        };
         let rf = rank as f64;
         let aic = -2.0 * log_likelihood + 2.0 * rf;
         let bic = -2.0 * log_likelihood + (n_act as f64).ln() * rf;
@@ -2197,6 +3282,76 @@ impl GlmModel {
 #[cfg(test)]
 mod derivative_tests {
     use super::*;
+    use so_core::SoRng;
+    use so_linalg::{mat_ref_row_major, mat_to_row_major};
+
+    fn fit_glm_force_qr(x: MatRef<'_, f64>, y: &[f64], config: &GlmConfig) -> SoResult<GlmFit> {
+        let (_, p) = validate_xy("fit_glm_force_qr", x, y)?;
+        config.family.validate()?;
+        config.family.validate_response(y)?;
+        let link = config.link.unwrap_or_else(|| config.family.default_link());
+        link.validate()?;
+        let names = resolve_col_names(p, None)?;
+        GlmModel::fit_inner::<true>(x, y, config, link, names, None)
+    }
+
+    fn assert_glm_parity(lhs: &GlmFit, rhs: &GlmFit, coef_tol: f64, se_tol: f64, label: &str) {
+        assert_eq!(lhs.converged, rhs.converged, "{label}: converged");
+        assert_eq!(lhs.rank, rhs.rank, "{label}: rank");
+        for (j, (&a, &b)) in lhs
+            .coefficients
+            .iter()
+            .zip(rhs.coefficients.iter())
+            .enumerate()
+        {
+            let err = (a - b).abs();
+            let scale = b.abs().max(1.0);
+            assert!(
+                err <= coef_tol * scale,
+                "{label}: coef[{j}] fast={a:.16e}, qr={b:.16e}, err={err:.3e}"
+            );
+        }
+        for (j, (&a, &b)) in lhs.std_errors.iter().zip(rhs.std_errors.iter()).enumerate() {
+            let err = (a - b).abs();
+            let scale = b.abs().max(1.0);
+            assert!(
+                err <= se_tol * scale,
+                "{label}: se[{j}] fast={a:.16e}, qr={b:.16e}, err={err:.3e}"
+            );
+        }
+        assert!(
+            (lhs.deviance - rhs.deviance).abs() <= coef_tol * rhs.deviance.abs().max(1.0),
+            "{label}: deviance fast={}, qr={}",
+            lhs.deviance,
+            rhs.deviance
+        );
+        assert!(
+            (lhs.null_deviance - rhs.null_deviance).abs()
+                <= se_tol * rhs.null_deviance.abs().max(1.0),
+            "{label}: null_deviance fast={}, qr={}",
+            lhs.null_deviance,
+            rhs.null_deviance
+        );
+        assert!(
+            (lhs.log_likelihood - rhs.log_likelihood).abs()
+                <= se_tol * rhs.log_likelihood.abs().max(1.0),
+            "{label}: log_likelihood fast={}, qr={}",
+            lhs.log_likelihood,
+            rhs.log_likelihood
+        );
+        assert!(
+            (lhs.aic - rhs.aic).abs() <= se_tol * rhs.aic.abs().max(1.0),
+            "{label}: aic fast={}, qr={}",
+            lhs.aic,
+            rhs.aic
+        );
+        assert!(
+            (lhs.bic - rhs.bic).abs() <= se_tol * rhs.bic.abs().max(1.0),
+            "{label}: bic fast={}, qr={}",
+            lhs.bic,
+            rhs.bic
+        );
+    }
 
     #[test]
     fn cached_inverse_link_derivatives_preserve_bits_at_extreme_predictors() {
@@ -2243,6 +3398,370 @@ mod derivative_tests {
                     assert_eq!(actual.to_bits(), expected.to_bits(), "{link:?}, eta={eta}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn glm_cholesky_fast_path_matches_qr_across_families_and_layouts() {
+        let mut rng = SoRng::seed(2026_11);
+        let n = 400usize;
+        let p = 6usize;
+        let x = Mat::from_fn(
+            n,
+            p,
+            |_, j| {
+                if j == 0 { 1.0 } else { rng.standard_normal() }
+            },
+        );
+        let x_rm_buf = mat_to_row_major(x.as_ref());
+        let x_rm = mat_ref_row_major(&x_rm_buf, n, p).unwrap();
+        let beta_true = [0.15, -0.45, 0.35, -0.2, 0.5, -0.3];
+        let eta_true = mat_vec_mul(x.as_ref(), &beta_true).unwrap();
+
+        let y_bin: Vec<f64> = eta_true
+            .iter()
+            .map(|&e| if rng.next_f64() < expit(e) { 1.0 } else { 0.0 })
+            .collect();
+        let y_pois: Vec<f64> = eta_true
+            .iter()
+            .map(|&e| (0.4 + 0.3 * e).exp().round().max(0.0))
+            .collect();
+        let y_gam: Vec<f64> = eta_true
+            .iter()
+            .map(|&e| (0.5 + 0.25 * e + 0.15 * rng.standard_normal()).exp())
+            .collect();
+        let y_gauss: Vec<f64> = eta_true
+            .iter()
+            .map(|&e| e + 0.6 * rng.standard_normal())
+            .collect();
+        let offset: Vec<f64> = (0..n).map(|i| 0.05 * ((i % 7) as f64 - 3.0)).collect();
+        let pw: Vec<f64> = (0..n).map(|i| 0.5 + ((i % 3) as f64) * 0.5).collect();
+
+        // 1. Binomial Logit on BOTH column-major and row-major views (incl. HC3 leverage).
+        for (layout, x_view) in [("col_major", x.as_ref()), ("row_major", x_rm)] {
+            let mut cfg = GlmConfig::new(GlmFamily::Binomial).with_vcov_kind(VcovKind::HC3);
+            cfg.irls.tol = 1e-12;
+            reset_glm_solver_counts();
+            let fast = GlmModel::fit(x_view, &y_bin, &cfg, None).unwrap();
+            let counts = glm_solver_counts();
+            assert!(
+                counts.chol_steps > 0 && counts.qr_fallbacks == 0 && counts.post_qr_checks == 0,
+                "{layout}: expected pure Cholesky fast path with zero post-QR, got {counts:?}"
+            );
+            let qr = fit_glm_force_qr(x_view, &y_bin, &cfg).unwrap();
+            assert_glm_parity(&fast, &qr, 1e-13, 1e-12, &format!("binomial_hc3_{layout}"));
+        }
+
+        // 2. Poisson Log with offset, prior weights, and HC2 leverage.
+        let mut cfg_p = GlmConfig::new(GlmFamily::Poisson)
+            .with_link(GlmLink::Log)
+            .with_offset(offset)
+            .with_prior_weights(pw.clone())
+            .with_vcov_kind(VcovKind::HC2);
+        cfg_p.irls.tol = 1e-12;
+        reset_glm_solver_counts();
+        let p_fast = GlmModel::fit(x_rm, &y_pois, &cfg_p, None).unwrap();
+        let p_counts = glm_solver_counts();
+        assert!(p_counts.chol_steps > 0 && p_counts.qr_fallbacks == 0);
+        let p_qr = fit_glm_force_qr(x_rm, &y_pois, &cfg_p).unwrap();
+        assert_glm_parity(&p_fast, &p_qr, 1e-13, 1e-12, "poisson_log");
+
+        // 3. Gamma Log + ridge penalty.
+        let mut cfg_g = GlmConfig::new(GlmFamily::Gamma).with_link(GlmLink::Log);
+        cfg_g.irls.tol = 1e-12;
+        cfg_g.irls.ridge = 0.75;
+        cfg_g.irls.penalize_first = false;
+        reset_glm_solver_counts();
+        let g_fast = GlmModel::fit(x.as_ref(), &y_gam, &cfg_g, None).unwrap();
+        assert!(glm_solver_counts().qr_fallbacks == 0);
+        let g_qr = fit_glm_force_qr(x.as_ref(), &y_gam, &cfg_g).unwrap();
+        assert_glm_parity(&g_fast, &g_qr, 1e-13, 1e-12, "gamma_log_ridge");
+
+        // 4. Gaussian Identity with prior weights.
+        let mut cfg_n = GlmConfig::new(GlmFamily::Gaussian).with_prior_weights(pw);
+        cfg_n.irls.tol = 1e-12;
+        reset_glm_solver_counts();
+        let n_fast = GlmModel::fit(x_rm, &y_gauss, &cfg_n, None).unwrap();
+        assert!(glm_solver_counts().qr_fallbacks == 0);
+        let n_qr = fit_glm_force_qr(x_rm, &y_gauss, &cfg_n).unwrap();
+        assert_glm_parity(&n_fast, &n_qr, 1e-13, 1e-12, "gaussian_id");
+    }
+
+    #[test]
+    fn glm_parallel_chunked_matches_sequential_deterministically() {
+        let mut rng = SoRng::seed(2026_22);
+        let n = 5_000usize;
+        let p = 8usize;
+        let x = Mat::from_fn(
+            n,
+            p,
+            |_, j| {
+                if j == 0 { 1.0 } else { rng.standard_normal() }
+            },
+        );
+        let x_rm_buf = mat_to_row_major(x.as_ref());
+        let x_rm = mat_ref_row_major(&x_rm_buf, n, p).unwrap();
+        let beta_true = [-0.1, 0.3, -0.25, 0.4, -0.2, 0.15, -0.35, 0.2];
+        let eta_true = mat_vec_mul(x_rm, &beta_true).unwrap();
+        let y: Vec<f64> = eta_true
+            .iter()
+            .map(|&e| if rng.next_f64() < expit(e) { 1.0 } else { 0.0 })
+            .collect();
+
+        let cfg = GlmConfig::new(GlmFamily::Binomial);
+        let chunk_rows = glm_chunk_rows(p);
+        let init_par = GlmInitState {
+            beta: vec![0.0; p],
+            eta: Some(vec![0.0; n]),
+            mu: Some(vec![0.5; n]),
+            deviance: Some(eval_constant_mu_deviance(
+                &y,
+                GlmFamily::Binomial,
+                0.5,
+                None,
+            )),
+        };
+        let init_seq = GlmInitState {
+            beta: vec![0.0; p],
+            eta: Some(vec![0.0; n]),
+            mu: Some(vec![0.5; n]),
+            deviance: Some(eval_constant_mu_deviance(
+                &y,
+                GlmFamily::Binomial,
+                0.5,
+                None,
+            )),
+        };
+        let ctx_par = GlmEvalCtx {
+            x: x_rm,
+            y: &y,
+            family: GlmFamily::Binomial,
+            link: GlmLink::Logit,
+            offset: None,
+            prior_weights: None,
+            chunk_rows,
+            use_par: true,
+        };
+        let ctx_seq = GlmEvalCtx {
+            use_par: false,
+            ..ctx_par
+        };
+        let r_par =
+            solve_glm_irls_fast_inner::<false>(ctx_par, init_par, &cfg.irls, false).unwrap();
+        let r_seq =
+            solve_glm_irls_fast_inner::<false>(ctx_seq, init_seq, &cfg.irls, false).unwrap();
+
+        assert_eq!(r_par.iterations, r_seq.iterations);
+        assert_eq!(r_par.rank, r_seq.rank);
+        for j in 0..p {
+            assert_eq!(
+                r_par.beta[j].to_bits(),
+                r_seq.beta[j].to_bits(),
+                "parallel vs sequential beta[{j}] must be bit-identical"
+            );
+        }
+        assert_eq!(r_par.deviance.to_bits(), r_seq.deviance.to_bits());
+
+        // Also compare parallel fast path directly against forced-QR reference (< 1e-13).
+        let fit_fast = GlmModel::fit(x_rm, &y, &cfg, None).unwrap();
+        let fit_qr = fit_glm_force_qr(x_rm, &y, &cfg).unwrap();
+        assert_glm_parity(&fit_fast, &fit_qr, 1e-13, 1e-12, "binomial_5k_par_vs_qr");
+    }
+
+    #[test]
+    fn glm_adversarial_collinear_ill_conditioned_separated_and_extreme_scales() {
+        let mut rng = SoRng::seed(2026_33);
+        let n = 160usize;
+        let x_base = Mat::from_fn(
+            n,
+            3,
+            |_, j| {
+                if j == 0 { 1.0 } else { rng.standard_normal() }
+            },
+        );
+        let y_bin: Vec<f64> = (0..n)
+            .map(|i| {
+                let lin = -0.1 + 0.6 * x_base[(i, 1)] - 0.5 * x_base[(i, 2)];
+                if rng.next_f64() < expit(lin) {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let mut cfg = GlmConfig::new(GlmFamily::Binomial);
+        cfg.irls.tol = 1e-12;
+
+        // 1. Exact collinearity -> automatic QR fallback with exact rank and SEs.
+        let x_col = Mat::from_fn(n, 4, |i, j| match j {
+            0 => x_base[(i, 0)],
+            1 => x_base[(i, 1)],
+            2 => x_base[(i, 2)],
+            _ => 2.0 * x_base[(i, 1)] - 0.5 * x_base[(i, 0)],
+        });
+        reset_glm_solver_counts();
+        let f_col = GlmModel::fit(x_col.as_ref(), &y_bin, &cfg, None).unwrap();
+        let counts_col = glm_solver_counts();
+        assert!(
+            counts_col.qr_fallbacks > 0 && counts_col.post_qr_checks > 0,
+            "collinear design must trigger QR fallback and rank check, got {counts_col:?}"
+        );
+        assert_eq!(f_col.rank, 3);
+        let f_col_qr = fit_glm_force_qr(x_col.as_ref(), &y_bin, &cfg).unwrap();
+        assert_glm_parity(&f_col, &f_col_qr, 1e-12, 1e-11, "collinear");
+
+        // 2. Near-collinear ill-conditioned (kappa ~ 1e5 > 1e3 guard) -> automatic QR fallback.
+        let x_ill = Mat::from_fn(n, 3, |i, j| match j {
+            0 => 1.0,
+            1 => x_base[(i, 1)],
+            _ => x_base[(i, 1)] + 1e-5 * x_base[(i, 2)],
+        });
+        reset_glm_solver_counts();
+        let f_ill = GlmModel::fit(x_ill.as_ref(), &y_bin, &cfg, None).unwrap();
+        assert!(glm_solver_counts().qr_fallbacks > 0);
+        let f_ill_qr = fit_glm_force_qr(x_ill.as_ref(), &y_bin, &cfg).unwrap();
+        assert_glm_parity(&f_ill, &f_ill_qr, 1e-12, 1e-10, "ill_conditioned");
+
+        // 3. Complete separation -> deterministic NumericalInstability.
+        let x_sep = Mat::from_fn(40, 2, |i, j| if j == 0 { 1.0 } else { (i as f64) - 19.5 });
+        let y_sep: Vec<f64> = (0..40).map(|i| if i >= 20 { 1.0 } else { 0.0 }).collect();
+        assert!(matches!(
+            GlmModel::fit(x_sep.as_ref(), &y_sep, &cfg, None),
+            Err(SoError::NumericalInstability(_))
+        ));
+
+        // 4. Near-separated (steep slopes, interior overlap) -> converges matching QR.
+        let mut y_ns: Vec<f64> = (0..n)
+            .map(|i| {
+                let lin = 3.2 * x_base[(i, 1)] - 2.6 * x_base[(i, 2)];
+                if rng.next_f64() < expit(lin) {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        if let Some(i_pos) = (0..n).find(|&i| 3.2 * x_base[(i, 1)] - 2.6 * x_base[(i, 2)] > 0.5) {
+            y_ns[i_pos] = 0.0;
+        }
+        if let Some(i_neg) = (0..n).find(|&i| 3.2 * x_base[(i, 1)] - 2.6 * x_base[(i, 2)] < -0.5) {
+            y_ns[i_neg] = 1.0;
+        }
+        let f_ns = GlmModel::fit(x_base.as_ref(), &y_ns, &cfg, None).unwrap();
+        let f_ns_qr = fit_glm_force_qr(x_base.as_ref(), &y_ns, &cfg).unwrap();
+        assert_glm_parity(&f_ns, &f_ns_qr, 1e-12, 1e-11, "near_separated");
+
+        // 5. Extreme mixed scales (1e8 and 1e-8) + Gram-overflow scale (1e150).
+        let f_ref = GlmModel::fit(x_base.as_ref(), &y_bin, &cfg, None).unwrap();
+        let scales8 = [1.0, 1e8, 1e-8];
+        let x_s8 = Mat::from_fn(n, 3, |i, j| x_base[(i, j)] * scales8[j]);
+        let f_s8 = GlmModel::fit(x_s8.as_ref(), &y_bin, &cfg, None).unwrap();
+        let f_s8_qr = fit_glm_force_qr(x_s8.as_ref(), &y_bin, &cfg).unwrap();
+        assert_glm_parity(&f_s8, &f_s8_qr, 1e-12, 1e-11, "scale_1e8");
+        for (j, &sc) in scales8.iter().enumerate() {
+            assert!(
+                (f_s8.coefficients[j] * sc - f_ref.coefficients[j]).abs() < 1e-12,
+                "scale 1e8 equivariance coef[{j}]"
+            );
+            assert!(
+                (f_s8.std_errors[j] * sc - f_ref.std_errors[j]).abs() < 1e-11,
+                "scale 1e8 equivariance se[{j}]"
+            );
+        }
+
+        let scales150 = [1.0, 1e150, 1.0];
+        let x_s150 = Mat::from_fn(n, 3, |i, j| x_base[(i, j)] * scales150[j]);
+        reset_glm_solver_counts();
+        let f_s150 = GlmModel::fit(x_s150.as_ref(), &y_bin, &cfg, None).unwrap();
+        assert!(
+            glm_solver_counts().qr_fallbacks > 0,
+            "1e150 scale must trigger equilibrated QR fallback"
+        );
+        let f_s150_qr = fit_glm_force_qr(x_s150.as_ref(), &y_bin, &cfg).unwrap();
+        assert_glm_parity(&f_s150, &f_s150_qr, 1e-12, 1e-11, "scale_1e150");
+    }
+
+    #[test]
+    fn glm_small_beta_scale_aware_compensated_gemv_trigger() {
+        // Low-R^2 Gaussian GLM (kappa ~ 140, ||r|| ~ 2e3 ||X beta||) with tiny beta ~ 1e-8
+        // via both `y * 1e-8` and uniform `X * 1e8`: verifies the scale-aware threshold triggers
+        // compensated GEMV replay and preserves relative QR parity without a `+ 1.0` floor.
+        let mut rng = SoRng::seed(2026_88);
+        let n = 400usize;
+        let p = 4usize;
+        let x = Mat::from_fn(n, p, |i, j| match j {
+            0 => 1.0,
+            1 => rng.standard_normal(),
+            2 => ((i as f64) * 0.13).sin() + 1e-2 * rng.standard_normal(),
+            _ => ((i as f64) * 0.13).sin() + 5e-3 * rng.standard_normal(),
+        });
+        let beta_unit = [1.0, -0.5, 0.75, -0.25];
+        let signal = mat_vec_mul(x.as_ref(), &beta_unit).unwrap();
+
+        let qr_ref = ColPivQrSolver::factor_equilibrated(x.as_ref()).unwrap();
+        let raw_noise: Vec<f64> = (0..n).map(|_| rng.standard_normal()).collect();
+        let noise_proj = qr_ref.solve_ls(col_ref_from_slice(&raw_noise)).unwrap();
+        let noise_fit = mat_vec_mul(x.as_ref(), noise_proj.as_slice()).unwrap();
+        let mut orth_noise: Vec<f64> = raw_noise
+            .iter()
+            .zip(noise_fit.iter())
+            .map(|(&a, &b)| a - b)
+            .collect();
+        let sig_norm = dot(&signal, &signal).unwrap().sqrt();
+        let noise_norm = dot(&orth_noise, &orth_noise).unwrap().sqrt();
+        scal((2e3 * sig_norm) / noise_norm, &mut orth_noise);
+        let y_unit: Vec<f64> = signal
+            .iter()
+            .zip(orth_noise.iter())
+            .map(|(&s, &e)| s + e)
+            .collect();
+
+        let cfg = GlmConfig::new(GlmFamily::Gaussian);
+
+        // 1. Response scaled by 1e-8 (beta ~ 1e-8).
+        let y_tiny: Vec<f64> = y_unit.iter().map(|&v| v * 1e-8).collect();
+        reset_glm_solver_counts();
+        let fit_tiny = GlmModel::fit(x.as_ref(), &y_tiny, &cfg, None).unwrap();
+        let counts_tiny = glm_solver_counts();
+        assert!(
+            counts_tiny.chol_steps > 0
+                && counts_tiny.qr_fallbacks == 0
+                && counts_tiny.compensated_replays > 0,
+            "GLM y * 1e-8 must run Cholesky with compensated GEMV replay, got {counts_tiny:?}"
+        );
+        let qr_tiny = fit_glm_force_qr(x.as_ref(), &y_tiny, &cfg).unwrap();
+        for j in 0..p {
+            let rel = (fit_tiny.coefficients[j] - qr_tiny.coefficients[j]).abs()
+                / qr_tiny.coefficients[j].abs();
+            assert!(
+                rel <= 1e-8,
+                "GLM y * 1e-8 coef[{j}] rel err={rel:.3e}: got={:.16e}, qr={:.16e}",
+                fit_tiny.coefficients[j],
+                qr_tiny.coefficients[j]
+            );
+        }
+
+        // 2. Uniformly scaled design X * 1e8 (beta ~ 1e-8).
+        let x_big = Mat::from_fn(n, p, |i, j| x[(i, j)] * 1e8);
+        reset_glm_solver_counts();
+        let fit_big = GlmModel::fit(x_big.as_ref(), &y_unit, &cfg, None).unwrap();
+        let counts_big = glm_solver_counts();
+        assert!(
+            counts_big.chol_steps > 0
+                && counts_big.qr_fallbacks == 0
+                && counts_big.compensated_replays > 0,
+            "GLM X * 1e8 must run Cholesky with compensated GEMV replay, got {counts_big:?}"
+        );
+        let qr_big = fit_glm_force_qr(x_big.as_ref(), &y_unit, &cfg).unwrap();
+        for j in 0..p {
+            let rel = (fit_big.coefficients[j] - qr_big.coefficients[j]).abs()
+                / qr_big.coefficients[j].abs();
+            assert!(
+                rel <= 1e-8,
+                "GLM X * 1e8 coef[{j}] rel err={rel:.3e}: got={:.16e}, qr={:.16e}",
+                fit_big.coefficients[j],
+                qr_big.coefficients[j]
+            );
         }
     }
 }

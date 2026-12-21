@@ -28,7 +28,7 @@ python3 tools/run_benchmarks.py --layer all --quick --threads 4 --compare target
 
 | Tool / Helper | Role | Key CLI Flags / Exports |
 | :--- | :--- | :--- |
-| `tools/coverage_report.py` | Stdlib-only Python 3.11+ auditor scanning [tools/policy.toml](../../../tools/policy.toml), `crates/*/benches/*.rs`, `py-statoxide/benches/*.py`, `py-statoxide/statoxide/*.pyi`, `py-statoxide/tests/oracles/`, and [coverage-matrix.md](coverage-matrix.md) | `--verify`, `--json <path>`, `--markdown <path>`, `--quiet` |
+| `tools/coverage_report.py` | Stdlib-only Python 3.11+ auditor scanning [tools/policy.toml](../../../tools/policy.toml), `crates/*/benches/*.rs` (targets, parsed cases, and layout/concurrency hints), `py-statoxide/benches/*.py`, AST-level `.pyi` symbol coverage across `py-statoxide/statoxide/*.pyi` and `py-statoxide/tests/oracles/`, and [coverage-matrix.md](coverage-matrix.md) | `--verify`, `--json <path>`, `--markdown <path>`, `--quiet` |
 | `tools/run_benchmarks.py` | Stdlib-only Python 3.11+ unified runner orchestrating Layer-1 Rust (`BENCH_JSON:{...}` stdout stream) and Layer-2 Python scripts with pinned thread counts, rival detection, and regression guards | `--layer {rust,py,all}`, `--quick`, `--threads <N>`, `--filter <substr>`, `--out <path>`, `--markdown <path>`, `--compare <baseline.json>`, `--max-regression-pct <pct>` |
 | `py-statoxide/benches/harness.py` | Reusable Python benchmark helper providing thread-pinning env setup, warmup + `time.perf_counter_ns` median/IQR/min timing, Linux `/proc/self/status` `VmHWM` (`resource.getrusage` fallback) peak RSS, `BenchRecord` JSON/Markdown serialization, and optional `detect_rivals()` | `BenchRecord`, `detect_rivals()`, thread-pinning &amp; RSS helpers |
 
@@ -294,6 +294,44 @@ All speed targets below are evaluated under **identical thread budgets, identica
 | **Bayesian &amp; PPL (`so-bayes`)** | `nutpie`/`nuts-rs`, `CmdStan`, `PyMC 5`, `NumPyro`, `BlackJAX` | Post-Wave A4: Bulk/Tail ESS/s $\ge 3\times\text{–}10\times$ vs. `PyMC 5`, $\ge 1.5\times\text{–}3\times$ vs. `CmdStan`, $0.8\times\text{–}1.2\times$ vs. `nutpie`; zero C++/PyTensor compile latency | Streaming columnar traces ($\ge 50\%$ RAM reduction on long high-$d$ chains) | `posteriordb` 1-Wasserstein parity; SBC passes; BH-FDR ($q = 0.001$) zero false positives; split $\hat R < 1.01$ |
 | **Stats / Multivar / Spatial / Survey / Conformal** | `scipy`, R `lavaan`, `spreg`/`mgwr`, R `survey`/`svy`, `MAPIE` | $\ge 5\times\text{–}50\times$ vs. `scipy` KDE/nonparam; parity/lead vs. `lavaan`; $\ge 10\times\text{–}50\times$ vs. `PySAL` `mgwr`; parity with `svy` ($\ge 5\times$ vs. R `survey`) | Zero-copy Arrow ingestion | $\le 10^{-9}$ vs. R `lavaan`/`survey`/`spdep`; conformal coverage strictly $\ge 1 - \alpha$ |
 | **Optional GPU (Wave D, Layer 4)** | `FixedEffectModels.jl` GPU, `BlackJAX`/`NumPyro` GPU, `XGBoost` CUDA, `cuML` | Past crossover only: `ChEES-HMC`/`MCLMC` ($C \ge 256$) **$10\times\text{–}100\times$**; batch TSA ($S \ge 10^4$) **$20\times\text{–}200\times$**; Wild Bootstrap GEMM ($B \ge 10^4$) **$20\times\text{–}500\times$**; large HDFE/GP/GBDT **$5\times\text{–}50\times$** | Device-resident iteration; VRAM $\le 1.2\times$ `cuML`/`JAX` | `StrictF64` within $\le 10^{-11}$ of CPU; zero silent `f32` downcasting |
+
+---
+
+## 6. Tier A / Tier B / Tier C Coverage Governance &amp; Non-Homologous Oracle Policy
+
+Benchmarking every builder or getter bloats CI and obscures real regressions, while skipping layout or single-thread checks lets fast-path optimizations silently regress C-order inputs or `1T` latency. StatOxide partitions its public surface into three verification tiers (aligned with [AGENTS.md](../../../AGENTS.md) &sect;5):
+
+| Tier | Covered API Surface | Required Verification &amp; Benchmark Gate |
+| :--- | :--- | :--- |
+| **Tier A** | Core mathematical estimators, safe algorithmic fast-paths (e.g., Gram coordinate descent, Cholesky-IRLS, minimax rational approximations, analytic score recursions, single-QR projections, batched triangular solves), SIMD/vectorized slice paths, and multi-layout matrix entry points | **Independent Mature-Rival Oracle + `1T`/`4T` &amp; Layout Bench Gate.** Multi-layout matrix paths must verify and benchmark **both** `RowMajor` (C-order) and `ColMajor` (F-order) inputs, and parallel paths must benchmark **both** `1T` and `4T` (`RAYON_NUM_THREADS=1` and `4`) to catch single-thread regressions and thread-scaling cliffs. Every Tier-A estimator or fast-path slice ships its independent oracle and benchmark in the same change. |
+| **Tier B** | Cross-feature combinations (`weights × offset × missing × cluster × non_negative × penalty_factors`), convergence/early-stopping boundaries, scale/shift/permutation equivariance, and `1T == 4T` determinism | **Property, Combinatorial &amp; Adversarial Oracle.** Verified through deterministic property and boundary tests; no separate micro-benchmark required. |
+| **Tier C** | Builders, configuration structs, getters, display/formatting helpers, and re-exports | **Standard Unit Tests only.** Do **not** add low-signal micro-benchmarks for Tier-C APIs. |
+
+### 6.1 Internal Regression Benches vs. Mandatory Mature-Rival Pairing
+
+StatOxide strictly separates internal regression harnesses from external rival validation:
+
+- **Internal Regression Benches (Layer-1 Rust `crates/*/benches/*.rs` + `py-statoxide/benches/bench_dense_products.py`):** Catch self-regressions, `RowMajor` vs. `ColMajor` layout cliffs, heap-allocation regressions, and `1T`/`4T` thread-scaling drops. Because they compare StatOxide only against itself, they cannot establish external speed competitiveness or independent statistical accuracy.
+- **Mandatory Mature-Rival Paired Benchmarks &amp; Oracles (Layer-2 `py-statoxide/benches/bench_wave*.py` / `bench_rival*.py` + `py-statoxide/tests/oracles/`):** A Tier-A estimator or fast-path is **not** considered performance-validated or accuracy-validated until it is paired head-to-head against a mature external rival (`SciPy`, `statsmodels`, `linearmodels`, `pyfixest`/`fixest`, `arch`, `statsforecast`, `lifelines`, `scikit-learn`, `LightGBM`/`XGBoost`, `DoubleML`, `EconML`, `PyMC`/`ArviZ`/`Stan`/`nutpie`, or R `stats`/`MASS`/`survival`/`sandwich`/`lavaan`/`grf`), reporting **both** speedup **and** `Max Abs Err` on identical inputs, convergence tolerances, and pinned thread budgets.
+
+### 6.2 Non-Homologous Oracle Policy &amp; Standard Adversarial Vectors
+
+Differential oracle tests **must never use a homologous or shared-pruning reference**. A test reference implementation must not share any non-trivial pruning condition, threshold guard, reparameterization, cancellation check, active-set heuristic, or fast-path helper with the optimized code under test. Fast paths are always validated against an independent, unpruned direct/textbook implementation or a mature external oracle (R, SciPy, statsmodels, `mpmath`, NIST StRD).
+
+Tier-A and Tier-B verification suites draw from a shared adversarial numerical vector checklist:
+- Extreme magnitudes (`1e-140`, `1e-8`, `1e8`, `1e140`) and IEEE-754 subnormals (`< 1e-290`);
+- Large constant shifts (`+1e7`) and $2^{40}$ accumulation/cancellation drift;
+- Constant, all-zero, perfectly collinear, rank-deficient, and underdetermined ($p > n$) inputs;
+- Complete and quasi-complete separation, single-cluster/single-group/singleton-FE boundaries, and zero weights;
+- `NaN` and `±Inf` inputs verifying canonical typed `SoError` reporting without silent dropping or panics.
+
+### 6.3 Symbol-Level Self-Audit (`just coverage-audit`)
+
+`just coverage-audit` (`python3 tools/coverage_report.py --verify --json target/coverage/ecosystem-coverage.json --markdown target/coverage/ecosystem-coverage.md`) enforces 20-crate registry integrity, valid status tags, and declared benchmark file existence while emitting an AST-based **Tier-A Self-Audit Summary** (`symbol_audit` in JSON and dedicated tables in Markdown):
+
+- **Submodule `.pyi` Oracle Coverage:** Parses all non-private `.pyi` stubs (`py-statoxide/statoxide/*.pyi`, excluding `__init__.pyi` and `_core.pyi`), cross-references exported public symbols against `py-statoxide/tests/oracles/*.py`, and prints the exact sorted list of uncovered Oracle symbols grouped by module (distinguishing callable entrypoints from return-type handle classes) so gaps remain visible.
+- **Separated Rival-Paired vs. Self-Only Benchmark Coverage:** Audits `py-statoxide/benches/*.py` via AST rival-import detection, reporting **Rival-Paired Benchmark Coverage** (`bench_wave*.py` / `bench_rival*.py` running head-to-head against external ecosystems) separately from **Self-Only Regression Coverage** (`bench_dense_products.py`) and flagging symbols that have self-regression tests without rival pairing.
+- **Rust Layer-1 Targets, Cases &amp; Layout/Concurrency Hints:** Parses Layer-1 Rust benchmark targets and individual case names from `crates/*/benches/*.rs`, lists every non-surface crate that still lacks a Rust benchmark suite, and scans for explicit `RowMajor` (C-order) + `ColMajor` (F-order) coverage, `RAYON_NUM_THREADS` configurability, and in-process multi-thread sweeps so dual-layout and `1T`/`4T` bench gaps are surfaced automatically on every audit run.
 
 ---
 

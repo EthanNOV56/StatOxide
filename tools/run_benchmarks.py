@@ -517,7 +517,9 @@ def _run_py_wave_scripts(
     filter_substr: str | None,
 ) -> tuple[list[Any], bool]:
     benches_dir = repo_root / "py-statoxide" / "benches"
-    scripts = sorted(benches_dir.glob("bench_wave*.py"))
+    scripts = sorted(
+        set(benches_dir.glob("bench_wave*.py")) | set(benches_dir.glob("bench_rivals_*.py"))
+    )
     if not scripts:
         return (
             [
@@ -534,7 +536,7 @@ def _run_py_wave_scripts(
                     max_abs_err=None,
                     rel_err=None,
                     status="skipped",
-                    notes="no py-statoxide/benches/bench_wave*.py scripts found",
+                    notes="no py-statoxide/benches/bench_wave*.py or bench_rivals_*.py scripts found",
                 )
             ],
             True,

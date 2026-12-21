@@ -9,10 +9,10 @@ use so_core::{
     validate_probability,
 };
 use so_linalg::{
-    Mat, MatRef, Par, SymEigSolver, axpy, compensated_dot, dd_add_with_err, l2_norm, mat_add,
-    mat_max_abs, mat_scal_in_place, mat_vec_mul_into, max_asymmetry, neumaier_sum, pow2_exponent,
-    quad_form, scal, scale_by_pow2_exp, symmetrize, syr_into, two_prod, two_sum,
-    validate_finite_mat, weighted_dot, weighted_l2_norm,
+    Mat, MatRef, Par, SymEigSolver, accurate_mean, axpy, compensated_dot, dd_add_with_err,
+    gram_xtwx, gram_xtx, l2_norm, mat_add, mat_max_abs, mat_scal_in_place, mat_vec_mul_into,
+    max_asymmetry, neumaier_sum, pow2_exponent, quad_form, scal, scale_by_pow2_exp, symmetrize,
+    syr_into, two_prod, two_sum, validate_finite_mat, weighted_dot, weighted_l2_norm,
 };
 
 use crate::traits::{
@@ -143,10 +143,381 @@ fn soft_threshold(z: f64, thresh: f64, non_negative: bool) -> f64 {
     }
 }
 
+/// Maximum feature dimension `p` for single-lambda $O(p^2)$ Gram-covariance coordinate descent.
+const GRAM_SINGLE_MAX_P: usize = 256;
+
+/// Maximum feature dimension `p` for multi-lambda regularization-path Gram-covariance CD.
+const GRAM_PATH_MAX_P: usize = 512;
+
+/// Column-contiguous backing view for direct residual-update coordinate descent.
+///
+/// Borrows `x` with zero copy when `x` is already column-major (including strided column-major
+/// subviews), and performs one cache-tiled transpose to column-major storage otherwise.
+enum XColStore<'a> {
+    Borrowed(MatRef<'a, f64>),
+    Owned(Mat<f64>),
+}
+
+impl<'a> XColStore<'a> {
+    fn from_mat_ref(x: MatRef<'a, f64>) -> SoResult<Self> {
+        if x.try_strided_col_major().is_some() {
+            Ok(Self::Borrowed(x))
+        } else {
+            Ok(Self::Owned(copy_to_col_major(x)?))
+        }
+    }
+
+    #[inline]
+    fn as_ref(&self) -> MatRef<'_, f64> {
+        match self {
+            Self::Borrowed(m) => *m,
+            Self::Owned(m) => m.as_ref(),
+        }
+    }
+
+    #[inline]
+    fn col_slice(&self, j: usize) -> Option<&[f64]> {
+        let m = self.as_ref();
+        let (data, col_stride) = m.try_strided_col_major()?;
+        let n = m.nrows();
+        let start = j * col_stride;
+        data.get(start..start + n)
+    }
+}
+
+fn copy_to_col_major(x: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+    let n = x.nrows();
+    let p = x.ncols();
+    let mut out = Mat::<f64>::try_zeros(n, p).map_err(so_linalg::map_error)?;
+    if let Some((src, col_stride)) = x.try_strided_col_major()
+        && let Some(dst) = out.try_as_col_major_slice_mut()
+    {
+        for j in 0..p {
+            let src_off = j * col_stride;
+            dst[j * n..(j + 1) * n].copy_from_slice(&src[src_off..src_off + n]);
+        }
+        return Ok(out);
+    }
+    if let Some((src, row_stride)) = x.try_strided_row_major()
+        && let Some(dst) = out.try_as_col_major_slice_mut()
+    {
+        const TILE: usize = 32;
+        for i0 in (0..n).step_by(TILE) {
+            let i_end = (i0 + TILE).min(n);
+            for j0 in (0..p).step_by(TILE) {
+                let j_end = (j0 + TILE).min(p);
+                for i in i0..i_end {
+                    let row_off = i * row_stride;
+                    for j in j0..j_end {
+                        dst[j * n + i] = src[row_off + j];
+                    }
+                }
+            }
+        }
+        return Ok(out);
+    }
+    for j in 0..p {
+        for i in 0..n {
+            out[(i, j)] = x[(i, j)];
+        }
+    }
+    Ok(out)
+}
+
+#[inline]
+fn effective_coord_penalties(lam1: f64, lam2: f64, gj: f64) -> (f64, f64) {
+    let l1 = if gj == 0.0 || lam1 == 0.0 {
+        0.0
+    } else {
+        lam1 * gj
+    };
+    let l2 = if gj == 0.0 || lam2 == 0.0 {
+        0.0
+    } else {
+        lam2 * gj
+    };
+    (l1, l2)
+}
+
+#[inline]
+fn kkt_violation_coord(bj: f64, g_loss_j: f64, l1: f64, l2: f64, non_negative: bool) -> f64 {
+    let g_smooth = g_loss_j + l2 * bj;
+    if non_negative {
+        if bj > 0.0 {
+            (g_smooth + l1).abs()
+        } else {
+            (-(g_smooth + l1)).max(0.0)
+        }
+    } else if bj > 0.0 {
+        (g_smooth + l1).abs()
+    } else if bj < 0.0 {
+        (g_smooth - l1).abs()
+    } else {
+        (g_smooth.abs() - l1).max(0.0)
+    }
+}
+
+/// Shared column-major Gram view driving $O(p^2)$ covariance-update coordinate descent for
+/// both raw-matrix [`solve_elastic_net_cd`] / [`solve_elastic_net_path`] and sufficient-statistic
+/// [`solve_elastic_net_gram_cd`] / [`solve_elastic_net_gram_path`].
+struct GramCdView<'a> {
+    a_mat: MatRef<'a, f64>,
+    a_flat: Option<&'a [f64]>,
+    a_diag: &'a [f64],
+    b_vec: &'a [f64],
+    gamma: &'a [f64],
+    config: &'a CoordinateDescentConfig,
+}
+
+#[inline]
+fn recompute_gram_grad_view(view: &GramCdView<'_>, coef: &[f64], g_loss: &mut [f64]) {
+    let p = coef.len();
+    for (slot, &bk) in g_loss.iter_mut().zip(view.b_vec.iter()) {
+        *slot = -bk;
+    }
+    if let Some(a_flat) = view.a_flat {
+        for (j, &bj) in coef.iter().enumerate() {
+            if bj != 0.0 {
+                let col = &a_flat[j * p..(j + 1) * p];
+                for (slot, &akj) in g_loss.iter_mut().zip(col.iter()) {
+                    *slot += bj * akj;
+                }
+            }
+        }
+    } else {
+        for (j, &bj) in coef.iter().enumerate() {
+            if bj != 0.0 {
+                for (k, slot) in g_loss.iter_mut().enumerate().take(p) {
+                    *slot += bj * view.a_mat[(k, j)];
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn gram_coord_step_view(
+    view: &GramCdView<'_>,
+    coef: &mut [f64],
+    g_loss: &mut [f64],
+    j: usize,
+    lam1: f64,
+    lam2: f64,
+) -> f64 {
+    let old = coef[j];
+    let adj = view.a_diag[j];
+    let z = adj * old - g_loss[j];
+    let (l1, l2) = effective_coord_penalties(lam1, lam2, view.gamma[j]);
+    let denom = adj + l2;
+    let new_val = if denom > 0.0 && denom.is_finite() {
+        soft_threshold(z, l1, view.config.non_negative) / denom
+    } else {
+        0.0
+    };
+    let delta = new_val - old;
+    if delta != 0.0 {
+        coef[j] = new_val;
+        let p = coef.len();
+        if let Some(a_flat) = view.a_flat {
+            let col = &a_flat[j * p..(j + 1) * p];
+            for (slot, &akj) in g_loss.iter_mut().zip(col.iter()) {
+                *slot += delta * akj;
+            }
+        } else {
+            for (k, slot) in g_loss.iter_mut().enumerate().take(p) {
+                *slot += delta * view.a_mat[(k, j)];
+            }
+        }
+    }
+    delta
+}
+
+fn check_gram_kkt_view(
+    view: &GramCdView<'_>,
+    coef: &[f64],
+    g_loss: &[f64],
+    lam1: f64,
+    lam2: f64,
+    violators: &mut Vec<usize>,
+) -> f64 {
+    let tol = view.config.tol;
+    let non_negative = view.config.non_negative;
+
+    violators.clear();
+    let mut max_viol = 0.0_f64;
+    for (j, ((&bj, &gj_loss), &gam)) in coef
+        .iter()
+        .zip(g_loss.iter())
+        .zip(view.gamma.iter())
+        .enumerate()
+    {
+        let (l1, l2) = effective_coord_penalties(lam1, lam2, gam);
+        let viol = kkt_violation_coord(bj, gj_loss, l1, l2, non_negative);
+        if viol > max_viol {
+            max_viol = viol;
+        }
+        if viol > tol {
+            violators.push(j);
+        }
+    }
+    max_viol
+}
+
+/// Core $O(p^2)$ active-set covariance-update coordinate descent with Tibshirani sequential
+/// strong rules and exact KKT certification.
+fn solve_gram_cd_core(
+    view: &GramCdView<'_>,
+    coef: &mut [f64],
+    g_loss: &mut [f64],
+    lam1: f64,
+    lam2: f64,
+    strong_thresh_base: Option<f64>,
+) -> (f64, usize, bool) {
+    let p = coef.len();
+    let tol = view.config.tol;
+    let max_iter = view.config.max_iter;
+    let non_negative = view.config.non_negative;
+    let inner_tol = tol * 0.1;
+
+    let mut in_strong = vec![false; p];
+    let mut in_active = vec![false; p];
+    let mut strong_set: Vec<usize> = Vec::with_capacity(p);
+    let mut active_set: Vec<usize> = Vec::with_capacity(p);
+
+    if let Some(thresh_base) = strong_thresh_base {
+        for j in 0..p {
+            let gj = view.gamma[j];
+            let is_act = coef[j] != 0.0 || gj == 0.0;
+            let keep = if is_act {
+                true
+            } else if non_negative {
+                -g_loss[j] >= thresh_base * gj
+            } else {
+                g_loss[j].abs() >= thresh_base * gj
+            };
+            if keep {
+                in_strong[j] = true;
+                strong_set.push(j);
+            }
+            if is_act {
+                in_active[j] = true;
+                active_set.push(j);
+            }
+        }
+    } else {
+        for j in 0..p {
+            in_strong[j] = true;
+            strong_set.push(j);
+            if coef[j] != 0.0 || view.gamma[j] == 0.0 {
+                in_active[j] = true;
+                active_set.push(j);
+            }
+        }
+    }
+
+    let mut iterations = 0usize;
+    let mut violators = Vec::with_capacity(p);
+    let mut fresh_grad = true;
+
+    while iterations < max_iter {
+        // Phase 1: Cycle over active set until gradient-unit step stabilizes.
+        let mut phase1_any_move = false;
+        let mut phase1_sweeps = 0usize;
+        while iterations < max_iter && !active_set.is_empty() {
+            iterations += 1;
+            phase1_sweeps += 1;
+            let mut max_step = 0.0_f64;
+            for &j in &active_set {
+                let d = gram_coord_step_view(view, coef, g_loss, j, lam1, lam2);
+                if d != 0.0 {
+                    phase1_any_move = true;
+                    let (_, l2) = effective_coord_penalties(lam1, lam2, view.gamma[j]);
+                    let g_step = (d * (view.a_diag[j] + l2)).abs();
+                    if g_step > max_step {
+                        max_step = g_step;
+                    }
+                }
+            }
+            if max_step <= inner_tol {
+                break;
+            }
+            if phase1_sweeps.is_multiple_of(256) {
+                recompute_gram_grad_view(view, coef, g_loss);
+            }
+        }
+
+        // Phase 2: Sweep features in strong set not yet in active set.
+        if iterations < max_iter {
+            let mut added_strong = false;
+            let was_empty = active_set.is_empty();
+            for &j in &strong_set {
+                if !in_active[j] {
+                    let d = gram_coord_step_view(view, coef, g_loss, j, lam1, lam2);
+                    if d != 0.0 {
+                        in_active[j] = true;
+                        active_set.push(j);
+                        added_strong = true;
+                    }
+                }
+            }
+            if added_strong || was_empty {
+                iterations += 1;
+            }
+            if added_strong {
+                fresh_grad = false;
+                continue;
+            }
+        }
+
+        // Phase 3: Exact O(p * |A|) gradient refresh and global KKT verification.
+        recompute_gram_grad_view(view, coef, g_loss);
+        let max_viol = check_gram_kkt_view(view, coef, g_loss, lam1, lam2, &mut violators);
+        if max_viol <= tol {
+            return (max_viol, iterations, true);
+        }
+
+        let mut added = false;
+        for &j in &violators {
+            if !in_strong[j] {
+                in_strong[j] = true;
+                strong_set.push(j);
+            }
+            if !in_active[j] {
+                in_active[j] = true;
+                active_set.push(j);
+                added = true;
+            }
+        }
+        if !added {
+            if !phase1_any_move && fresh_grad {
+                // Full active-set pass from exact gradient moved zero coordinates
+                // (e.g., degenerate zero diagonal with non-zero b_vec and lambda == 0,
+                // or sub-ULP tol fixed point).
+                return (max_viol, iterations, false);
+            }
+            if active_set.is_empty() {
+                for (j, slot) in in_active.iter_mut().enumerate().take(p) {
+                    if !*slot {
+                        *slot = true;
+                        active_set.push(j);
+                    }
+                }
+            }
+        }
+        fresh_grad = true;
+    }
+
+    recompute_gram_grad_view(view, coef, g_loss);
+    let max_viol = check_gram_kkt_view(view, coef, g_loss, lam1, lam2, &mut violators);
+    (max_viol, iterations, max_viol <= tol)
+}
+
 struct ElasticNetProblem<'a> {
-    x: MatRef<'a, f64>,
+    x_store: XColStore<'a>,
     y: &'a [f64],
-    w_tilde: Vec<f64>,
+    w_tilde: Option<&'a [f64]>,
+    inv_n: f64,
+    use_fast_dot: bool,
     a_diag: Vec<f64>,
     gamma: Vec<f64>,
     config: &'a CoordinateDescentConfig,
@@ -190,25 +561,12 @@ fn normalize_weights(n: usize, weights: Option<&[f64]>, context: &str) -> SoResu
     }
 }
 
-fn col_weighted_dot(x: MatRef<'_, f64>, j: usize, y: &[f64], w: &[f64]) -> SoResult<f64> {
-    if let Ok(col) = x.col(j)
-        && let Some(slice) = col.try_as_col_major_slice()
-    {
-        return weighted_dot(slice, y, w);
-    }
-    let mut col_buf = vec![0.0_f64; x.nrows()];
-    for (i, slot) in col_buf.iter_mut().enumerate() {
-        *slot = x[(i, j)];
-    }
-    weighted_dot(&col_buf, y, w)
-}
-
-fn prepare_elastic_net<'a>(
-    x: MatRef<'a, f64>,
-    y: &'a [f64],
+fn validate_elastic_net_inputs(
+    x: MatRef<'_, f64>,
+    y: &[f64],
     weights: Option<&[f64]>,
-    config: &'a CoordinateDescentConfig,
-) -> SoResult<ElasticNetProblem<'a>> {
+    config: &CoordinateDescentConfig,
+) -> SoResult<(usize, usize, Option<Vec<f64>>)> {
     let n = x.nrows();
     let p = x.ncols();
     if n == 0 || p == 0 {
@@ -216,7 +574,6 @@ fn prepare_elastic_net<'a>(
             "ElasticNet: design matrix must be non-empty, got {n}x{p}"
         )));
     }
-    validate_finite_mat("x", x)?;
     if y.len() != n {
         return Err(SoError::DimensionMismatch {
             context: "ElasticNet response y".to_owned(),
@@ -227,22 +584,159 @@ fn prepare_elastic_net<'a>(
     validate_finite_slice("y", y)?;
     config.validate(p)?;
 
-    let w_tilde = normalize_weights(n, weights, "ElasticNet")?;
+    let w_tilde = match weights {
+        Some(w) => Some(normalize_weights(n, Some(w), "ElasticNet")?),
+        None => None,
+    };
+    Ok((n, p, w_tilde))
+}
+
+#[inline]
+fn fast_weighted_dot(a: &[f64], b: &[f64], w: &[f64]) -> SoResult<f64> {
+    let (ca, ra) = a.as_chunks::<4>();
+    let (cb, rb) = b.as_chunks::<4>();
+    let (cw, rw) = w.as_chunks::<4>();
+    let mut s = [0.0_f64; 4];
+    for ((xa, xb), xw) in ca.iter().zip(cb.iter()).zip(cw.iter()) {
+        s[0] += (xa[0] * xw[0]) * xb[0];
+        s[1] += (xa[1] * xw[1]) * xb[1];
+        s[2] += (xa[2] * xw[2]) * xb[2];
+        s[3] += (xa[3] * xw[3]) * xb[3];
+    }
+    let mut rem = 0.0_f64;
+    for ((&xa, &xb), &xw) in ra.iter().zip(rb.iter()).zip(rw.iter()) {
+        rem += (xa * xw) * xb;
+    }
+    let sum = ((s[0] + s[1]) + (s[2] + s[3])) + rem;
+    if sum.is_finite() {
+        Ok(sum)
+    } else {
+        weighted_dot(a, b, w)
+    }
+}
+
+#[inline]
+fn slice_weighted_dot(
+    col: &[f64],
+    v: &[f64],
+    w_tilde: Option<&[f64]>,
+    inv_n: f64,
+    fast: bool,
+) -> SoResult<f64> {
+    match w_tilde {
+        Some(wt) => {
+            if fast {
+                fast_weighted_dot(col, v, wt)
+            } else {
+                weighted_dot(col, v, wt)
+            }
+        }
+        None => {
+            if fast {
+                Ok(vec_dot(col, v)? * inv_n)
+            } else {
+                match compensated_dot(col, v) {
+                    Ok(val) => Ok(val * inv_n),
+                    Err(SoError::NumericalInstability(_)) => {
+                        let uniform = vec![inv_n; col.len()];
+                        weighted_dot(col, v, &uniform)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    }
+}
+
+fn prob_col_dot(prob: &ElasticNetProblem<'_>, j: usize, v: &[f64], fast: bool) -> SoResult<f64> {
+    if let Some(col) = prob.x_store.col_slice(j) {
+        return slice_weighted_dot(col, v, prob.w_tilde, prob.inv_n, fast);
+    }
+    let xm = prob.x_store.as_ref();
+    let mut col_buf = vec![0.0_f64; xm.nrows()];
+    for (i, slot) in col_buf.iter_mut().enumerate() {
+        *slot = xm[(i, j)];
+    }
+    slice_weighted_dot(&col_buf, v, prob.w_tilde, prob.inv_n, fast)
+}
+
+#[inline]
+fn weighted_mean_slice(values: &[f64], w_tilde: Option<&[f64]>, inv_n: f64) -> SoResult<f64> {
+    match w_tilde {
+        Some(wt) => safe_compensated_dot(wt, values),
+        None => Ok(neumaier_sum(values)? * inv_n),
+    }
+}
+
+/// Compute a shift-invariant weighted mean with exact constant-slice preservation
+/// (including non-dyadic constants such as `1.0 / 3.0`).
+fn compute_accurate_mean_slice(values: &[f64], w_tilde: Option<&[f64]>) -> SoResult<f64> {
+    let (active_min, active_max) = match w_tilde {
+        Some(wt) => {
+            let mut mn = f64::INFINITY;
+            let mut mx = f64::NEG_INFINITY;
+            for (&v, &wi) in values.iter().zip(wt.iter()) {
+                if wi > 0.0 {
+                    mn = mn.min(v);
+                    mx = mx.max(v);
+                }
+            }
+            (mn, mx)
+        }
+        None => {
+            let mut mn = f64::INFINITY;
+            let mut mx = f64::NEG_INFINITY;
+            for &v in values {
+                mn = mn.min(v);
+                mx = mx.max(v);
+            }
+            (mn, mx)
+        }
+    };
+
+    if active_min == active_max {
+        Ok(active_min)
+    } else {
+        match w_tilde {
+            Some(wt) => safe_compensated_dot(wt, values),
+            None => accurate_mean(values),
+        }
+    }
+}
+
+fn prepare_elastic_net_validated<'a>(
+    x: MatRef<'a, f64>,
+    y: &'a [f64],
+    w_tilde: Option<&'a [f64]>,
+    config: &'a CoordinateDescentConfig,
+) -> SoResult<ElasticNetProblem<'a>> {
+    validate_finite_mat("x", x)?;
+    let n = x.nrows();
+    let p = x.ncols();
+    let inv_n = 1.0 / (n as f64);
+    let x_store = XColStore::from_mat_ref(x)?;
+
+    let y_max = inf_norm(y);
+    let w_tiny = w_tilde.is_some_and(|wt| wt.iter().any(|&wi| wi > 0.0 && wi < 1e-120));
+    let mut use_fast_dot = !w_tiny && (y_max == 0.0 || (1e-120..=1e120).contains(&y_max));
 
     let mut a_diag = vec![0.0_f64; p];
     let mut col_buf = Vec::new();
     for (j, slot) in a_diag.iter_mut().enumerate() {
-        if let Ok(col) = x.col(j)
-            && let Some(slice) = col.try_as_col_major_slice()
-        {
-            *slot = weighted_dot(slice, slice, &w_tilde)?;
+        let diag = if let Some(col) = x_store.col_slice(j) {
+            slice_weighted_dot(col, col, w_tilde, inv_n, false)?
         } else {
+            let xm = x_store.as_ref();
             col_buf.resize(n, 0.0);
             for (i, dst) in col_buf.iter_mut().enumerate() {
-                *dst = x[(i, j)];
+                *dst = xm[(i, j)];
             }
-            *slot = weighted_dot(&col_buf, &col_buf, &w_tilde)?;
+            slice_weighted_dot(&col_buf, &col_buf, w_tilde, inv_n, false)?
+        };
+        if !diag.is_finite() || diag > 1e240 || (diag > 0.0 && diag < 1e-240) {
+            use_fast_dot = false;
         }
+        *slot = diag;
     }
 
     let gamma = config
@@ -251,9 +745,11 @@ fn prepare_elastic_net<'a>(
         .unwrap_or_else(|| vec![1.0_f64; p]);
 
     Ok(ElasticNetProblem {
-        x,
+        x_store,
         y,
         w_tilde,
+        inv_n,
+        use_fast_dot,
         a_diag,
         gamma,
         config,
@@ -261,15 +757,20 @@ fn prepare_elastic_net<'a>(
 }
 
 fn recompute_residual(prob: &ElasticNetProblem<'_>, state: &mut ElasticNetState) {
-    let p = prob.x.ncols();
-    for (i, (r, &yi)) in state.resid.iter_mut().zip(prob.y.iter()).enumerate() {
-        let mut pred = state.intercept;
-        for (j, &bj) in state.coef.iter().enumerate().take(p) {
-            if bj != 0.0 {
-                pred += prob.x[(i, j)] * bj;
+    for (r, &yi) in state.resid.iter_mut().zip(prob.y.iter()) {
+        *r = yi - state.intercept;
+    }
+    let xm = prob.x_store.as_ref();
+    for (j, &bj) in state.coef.iter().enumerate() {
+        if bj != 0.0 {
+            if let Some(col) = prob.x_store.col_slice(j) {
+                let _ = axpy(-bj, col, &mut state.resid);
+            } else {
+                for (i, r) in state.resid.iter_mut().enumerate() {
+                    *r -= bj * xm[(i, j)];
+                }
             }
         }
-        *r = yi - pred;
     }
 }
 
@@ -278,11 +779,17 @@ fn compute_objective(
     state: &ElasticNetState,
     lambda: f64,
 ) -> SoResult<f64> {
-    let mse = 0.5 * weighted_dot(&state.resid, &state.resid, &prob.w_tilde)?;
+    let mse =
+        0.5 * slice_weighted_dot(&state.resid, &state.resid, prob.w_tilde, prob.inv_n, false)?;
     let alpha = prob.config.alpha;
+    let lam1 = lambda * alpha;
+    let lam2 = lambda * (1.0 - alpha);
     let mut pen = 0.0_f64;
     for (&bj, &gj) in state.coef.iter().zip(prob.gamma.iter()) {
-        pen += lambda * gj * (alpha * bj.abs() + 0.5 * (1.0 - alpha) * bj * bj);
+        if bj != 0.0 {
+            let (l1, l2) = effective_coord_penalties(lam1, lam2, gj);
+            pen += l1 * bj.abs() + 0.5 * l2 * bj * bj;
+        }
     }
     Ok(mse + pen)
 }
@@ -293,15 +800,15 @@ fn coordinate_step(
     j: usize,
     lambda: f64,
 ) -> SoResult<f64> {
-    let n = prob.x.nrows();
-    let corr = col_weighted_dot(prob.x, j, &state.resid, &prob.w_tilde)?;
+    let corr = prob_col_dot(prob, j, &state.resid, prob.use_fast_dot)?;
     let old = state.coef[j];
     let z = corr + prob.a_diag[j] * old;
 
-    let l1 = lambda * prob.config.alpha * prob.gamma[j];
-    let l2 = lambda * (1.0 - prob.config.alpha) * prob.gamma[j];
+    let lam1 = lambda * prob.config.alpha;
+    let lam2 = lambda * (1.0 - prob.config.alpha);
+    let (l1, l2) = effective_coord_penalties(lam1, lam2, prob.gamma[j]);
     let denom = prob.a_diag[j] + l2;
-    let new_val = if denom > 0.0 {
+    let new_val = if denom > 0.0 && denom.is_finite() {
         soft_threshold(z, l1, prob.config.non_negative) / denom
     } else {
         0.0
@@ -310,8 +817,13 @@ fn coordinate_step(
     let delta = new_val - old;
     if delta != 0.0 {
         state.coef[j] = new_val;
-        for i in 0..n {
-            state.resid[i] -= delta * prob.x[(i, j)];
+        if let Some(col) = prob.x_store.col_slice(j) {
+            axpy(-delta, col, &mut state.resid)?;
+        } else {
+            let xm = prob.x_store.as_ref();
+            for (i, r) in state.resid.iter_mut().enumerate() {
+                *r -= delta * xm[(i, j)];
+            }
         }
     }
     Ok(delta)
@@ -321,7 +833,29 @@ fn intercept_step(prob: &ElasticNetProblem<'_>, state: &mut ElasticNetState) -> 
     if !prob.config.fit_intercept {
         return Ok(0.0);
     }
-    let delta = vec_dot(&prob.w_tilde, &state.resid)?;
+    let delta = match prob.w_tilde {
+        Some(wt) => vec_dot(wt, &state.resid)?,
+        None => {
+            let (chunks, rem) = state.resid.as_chunks::<4>();
+            let mut s = [0.0_f64; 4];
+            for c in chunks {
+                s[0] += c[0];
+                s[1] += c[1];
+                s[2] += c[2];
+                s[3] += c[3];
+            }
+            let mut sr = 0.0_f64;
+            for &r in rem {
+                sr += r;
+            }
+            let sum = ((s[0] + s[1]) + (s[2] + s[3])) + sr;
+            if sum.is_finite() {
+                sum * prob.inv_n
+            } else {
+                neumaier_sum(&state.resid)? * prob.inv_n
+            }
+        }
+    };
     if delta != 0.0 {
         state.intercept += delta;
         for r in &mut state.resid {
@@ -339,39 +873,25 @@ fn check_kkt_all(
     lambda: f64,
     violators: &mut Vec<usize>,
 ) -> SoResult<f64> {
-    let p = prob.x.ncols();
+    let p = prob.x_store.as_ref().ncols();
     let alpha = prob.config.alpha;
+    let lam1 = lambda * alpha;
+    let lam2 = lambda * (1.0 - alpha);
     let tol = prob.config.tol;
 
     violators.clear();
     let mut max_viol = 0.0_f64;
 
     if prob.config.fit_intercept {
-        let g0 = vec_dot(&prob.w_tilde, &state.resid)?;
+        let g0 = weighted_mean_slice(&state.resid, prob.w_tilde, prob.inv_n)?;
         max_viol = max_viol.max(g0.abs());
     }
 
     for j in 0..p {
-        let grad_loss = -col_weighted_dot(prob.x, j, &state.resid, &prob.w_tilde)?;
+        let grad_loss = -prob_col_dot(prob, j, &state.resid, false)?;
         let bj = state.coef[j];
-        let l1 = lambda * alpha * prob.gamma[j];
-        let l2 = lambda * (1.0 - alpha) * prob.gamma[j];
-        let g_smooth = grad_loss + l2 * bj;
-
-        let viol = if prob.config.non_negative {
-            if bj > 0.0 {
-                (g_smooth + l1).abs()
-            } else {
-                (-(g_smooth + l1)).max(0.0)
-            }
-        } else if bj > 0.0 {
-            (g_smooth + l1).abs()
-        } else if bj < 0.0 {
-            (g_smooth - l1).abs()
-        } else {
-            (g_smooth.abs() - l1).max(0.0)
-        };
-
+        let (l1, l2) = effective_coord_penalties(lam1, lam2, prob.gamma[j]);
+        let viol = kkt_violation_coord(bj, grad_loss, l1, l2, prob.config.non_negative);
         if viol > max_viol {
             max_viol = viol;
         }
@@ -383,17 +903,18 @@ fn check_kkt_all(
 }
 
 /// Solve ElasticNet at a single `lambda` with Tibshirani sequential strong rules,
-/// active-set cycling, and full-coordinate KKT verification.
-fn solve_single_lambda(
+/// active-set cycling, and full-coordinate KKT verification within an explicit iteration budget.
+fn solve_single_lambda_budget(
     prob: &ElasticNetProblem<'_>,
     state: &mut ElasticNetState,
     lambda: f64,
     lambda_prev: Option<f64>,
+    max_iter: usize,
 ) -> SoResult<(f64, usize, bool)> {
-    let p = prob.x.ncols();
+    let p = prob.x_store.as_ref().ncols();
     let alpha = prob.config.alpha;
+    let lam2 = lambda * (1.0 - alpha);
     let tol = prob.config.tol;
-    let max_iter = prob.config.max_iter;
 
     // Initialize Tibshirani (2012) sequential strong set S
     let mut in_strong = vec![false; p];
@@ -403,18 +924,25 @@ fn solve_single_lambda(
 
     if let Some(lam_prev) = lambda_prev
         && alpha > 0.0
+        && lambda > 0.0
         && lam_prev >= lambda
     {
-        let thresh_base = alpha * (2.0 * lambda - lam_prev);
+        let thresh_base = (alpha * (lambda + (lambda - lam_prev))).max(0.0);
         for j in 0..p {
-            let active_now = state.coef[j] != 0.0;
-            let corr = col_weighted_dot(prob.x, j, &state.resid, &prob.w_tilde)?;
-            let score = if prob.config.non_negative {
-                corr
+            let gj = prob.gamma[j];
+            let active_now = state.coef[j] != 0.0 || gj == 0.0;
+            let keep = if active_now {
+                true
             } else {
-                corr.abs()
+                let corr = prob_col_dot(prob, j, &state.resid, prob.use_fast_dot)?;
+                let score = if prob.config.non_negative {
+                    corr
+                } else {
+                    corr.abs()
+                };
+                score >= gj * thresh_base
             };
-            if active_now || score >= prob.gamma[j] * thresh_base {
+            if keep {
                 in_strong[j] = true;
                 strong_set.push(j);
                 if active_now {
@@ -427,7 +955,7 @@ fn solve_single_lambda(
         for j in 0..p {
             in_strong[j] = true;
             strong_set.push(j);
-            if state.coef[j] != 0.0 {
+            if state.coef[j] != 0.0 || prob.gamma[j] == 0.0 {
                 in_active[j] = true;
                 active_set.push(j);
             }
@@ -436,7 +964,7 @@ fn solve_single_lambda(
 
     let mut iterations = 0usize;
     let mut violators = Vec::new();
-    let inner_tol = (tol * 0.1).max(1e-15);
+    let inner_tol = tol * 0.1;
 
     while iterations < max_iter {
         // 1. Cycle over active set until stabilized
@@ -445,10 +973,12 @@ fn solve_single_lambda(
             let mut max_change = intercept_step(prob, state)?.abs();
             for &j in &active_set {
                 let d = coordinate_step(prob, state, j, lambda)?;
-                let l2 = lambda * (1.0 - alpha) * prob.gamma[j];
-                let scaled = d.abs() * (prob.a_diag[j] + l2).max(1.0);
-                if scaled > max_change {
-                    max_change = scaled;
+                if d != 0.0 {
+                    let (_, l2) = effective_coord_penalties(0.0, lam2, prob.gamma[j]);
+                    let scaled = d.abs() * (prob.a_diag[j] + l2);
+                    if scaled > max_change {
+                        max_change = scaled;
+                    }
                 }
             }
             if max_change <= inner_tol {
@@ -456,22 +986,25 @@ fn solve_single_lambda(
             }
         }
 
-        // 2. Sweep remaining features in strong set S
+        // 2. Sweep remaining features in strong set S not yet in active set
         if iterations < max_iter {
-            iterations += 1;
-            let mut any_new_active = intercept_step(prob, state)?.abs() > inner_tol;
+            let was_empty = active_set.is_empty();
+            let mut any_new_active = false;
+            if was_empty && intercept_step(prob, state)?.abs() > inner_tol {
+                any_new_active = true;
+            }
             for &j in &strong_set {
-                let d = coordinate_step(prob, state, j, lambda)?;
-                if d != 0.0 {
-                    if !in_active[j] && state.coef[j] != 0.0 {
+                if !in_active[j] {
+                    let d = coordinate_step(prob, state, j, lambda)?;
+                    if d != 0.0 {
                         in_active[j] = true;
                         active_set.push(j);
-                    }
-                    let l2 = lambda * (1.0 - alpha) * prob.gamma[j];
-                    if d.abs() * (prob.a_diag[j] + l2).max(1.0) > inner_tol {
                         any_new_active = true;
                     }
                 }
+            }
+            if any_new_active || was_empty {
+                iterations += 1;
             }
             if any_new_active {
                 continue;
@@ -499,12 +1032,17 @@ fn solve_single_lambda(
                 added = true;
             }
         }
-        // If intercept alone violated or active_set empty, perform one more pass
+        // If intercept alone violated or active_set empty, update intercept / expand active set
         if !added && active_set.is_empty() {
-            for (j, slot) in in_active.iter_mut().enumerate().take(p) {
-                if !*slot {
-                    *slot = true;
-                    active_set.push(j);
+            if violators.is_empty() && prob.config.fit_intercept {
+                let _ = intercept_step(prob, state)?;
+                iterations += 1;
+            } else {
+                for (j, slot) in in_active.iter_mut().enumerate().take(p) {
+                    if !*slot {
+                        *slot = true;
+                        active_set.push(j);
+                    }
                 }
             }
         }
@@ -513,6 +1051,1135 @@ fn solve_single_lambda(
     recompute_residual(prob, state);
     let max_viol = check_kkt_all(prob, state, lambda, &mut violators)?;
     Ok((max_viol, iterations, max_viol <= tol))
+}
+
+fn solve_single_lambda(
+    prob: &ElasticNetProblem<'_>,
+    state: &mut ElasticNetState,
+    lambda: f64,
+    lambda_prev: Option<f64>,
+) -> SoResult<(f64, usize, bool)> {
+    solve_single_lambda_budget(prob, state, lambda, lambda_prev, prob.config.max_iter)
+}
+
+/// Precomputed $p \times p$ weighted Gram problem in raw gradient units for $O(p^2)$
+/// coordinate descent inside [`solve_elastic_net_cd`] and [`solve_elastic_net_path`].
+struct RawGramProblem<'a> {
+    a_mat: Mat<f64>,
+    a_diag: Vec<f64>,
+    b_vec: Vec<f64>,
+    x_mean: Vec<f64>,
+    x_mean_lo: Vec<f64>,
+    y_mean: f64,
+    y_mean_lo: f64,
+    y_ss: f64,
+    y_c: Vec<f64>,
+    centered_x: Option<Mat<f64>>,
+    gamma: Vec<f64>,
+    n: usize,
+    config: &'a CoordinateDescentConfig,
+}
+
+impl RawGramProblem<'_> {
+    #[inline]
+    fn as_view(&self) -> GramCdView<'_> {
+        GramCdView {
+            a_mat: self.a_mat.as_ref(),
+            a_flat: self.a_mat.try_as_col_major_slice(),
+            a_diag: &self.a_diag,
+            b_vec: &self.b_vec,
+            gamma: &self.gamma,
+            config: self.config,
+        }
+    }
+
+    fn recover_intercept(&self, coef: &[f64]) -> SoResult<f64> {
+        if !self.config.fit_intercept {
+            return Ok(0.0);
+        }
+        let hi = self.y_mean - safe_compensated_dot(&self.x_mean, coef)?;
+        let lo = if self.x_mean_lo.is_empty() {
+            self.y_mean_lo
+        } else {
+            self.y_mean_lo - safe_compensated_dot(&self.x_mean_lo, coef)?
+        };
+        Ok(hi + lo)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RawDataRef<'a> {
+    x: MatRef<'a, f64>,
+    y: &'a [f64],
+    w_tilde: Option<&'a [f64]>,
+}
+
+struct CenteredDesign {
+    x_c: Mat<f64>,
+    x_mean_lo: Vec<f64>,
+    xty: Vec<f64>,
+}
+
+/// Lazily materialized doubly-centered $(X_c, y_c)$ workspace used for shift-invariant
+/// residual-space KKT verification and polishing when `fit_intercept == true`.
+struct CenteredPolishStore<'a> {
+    x_c_store: XColStore<'a>,
+    y_c: Vec<f64>,
+    x_mean: Vec<f64>,
+    x_mean_lo: Vec<f64>,
+    y_mean: f64,
+    y_mean_lo: f64,
+    a_diag: Vec<f64>,
+    gamma: Vec<f64>,
+    inv_n: f64,
+    use_fast_dot: bool,
+    config_no_int: CoordinateDescentConfig,
+}
+
+impl CenteredPolishStore<'_> {
+    fn as_problem<'p>(&'p self, w_tilde: Option<&'p [f64]>) -> ElasticNetProblem<'p> {
+        ElasticNetProblem {
+            x_store: XColStore::Borrowed(self.x_c_store.as_ref()),
+            y: &self.y_c,
+            w_tilde,
+            inv_n: self.inv_n,
+            use_fast_dot: self.use_fast_dot,
+            a_diag: self.a_diag.clone(),
+            gamma: self.gamma.clone(),
+            config: &self.config_no_int,
+        }
+    }
+
+    fn recover_intercept(&self, coef: &[f64]) -> SoResult<f64> {
+        let hi = self.y_mean - safe_compensated_dot(&self.x_mean, coef)?;
+        let lo = self.y_mean_lo - safe_compensated_dot(&self.x_mean_lo, coef)?;
+        Ok(hi + lo)
+    }
+}
+
+#[derive(Default)]
+struct PolishCache<'a> {
+    uncentered: Option<ElasticNetProblem<'a>>,
+    centered: Option<CenteredPolishStore<'a>>,
+}
+
+struct GramStepOutcome {
+    intercept: f64,
+    objective: f64,
+    max_kkt_violation: f64,
+    iterations: usize,
+    converged: bool,
+}
+
+/// Single layout-aware streaming pass over `x` computing weighted column means (when
+/// `fit_intercept`) and cross-product `xty = X^T diag(w) y_eff`.
+fn scan_x_mean_and_xty(
+    x: MatRef<'_, f64>,
+    y_eff: &[f64],
+    w_tilde: Option<&[f64]>,
+    fit_intercept: bool,
+) -> (Vec<f64>, Vec<f64>) {
+    let n = x.nrows();
+    let p = x.ncols();
+    let inv_n = 1.0 / (n as f64);
+    let mut x_mean = vec![0.0_f64; p];
+    let mut xty = vec![0.0_f64; p];
+
+    if let Some(wt) = w_tilde {
+        let wy_eff: Vec<f64> = wt.iter().zip(y_eff.iter()).map(|(&w, &y)| w * y).collect();
+        if let Some((data, col_stride)) = x.try_strided_col_major() {
+            let (w_chunks, w_rem) = wt.as_chunks::<4>();
+            let (wy_chunks, wy_rem) = wy_eff.as_chunks::<4>();
+            for (j, (xm_slot, xy_slot)) in x_mean.iter_mut().zip(xty.iter_mut()).enumerate() {
+                let col = &data[j * col_stride..j * col_stride + n];
+                let (c_chunks, c_rem) = col.as_chunks::<4>();
+                if fit_intercept {
+                    let mut s = [0.0_f64; 4];
+                    let mut d = [0.0_f64; 4];
+                    for ((cx, cw), cwy) in
+                        c_chunks.iter().zip(w_chunks.iter()).zip(wy_chunks.iter())
+                    {
+                        s[0] += cx[0] * cw[0];
+                        s[1] += cx[1] * cw[1];
+                        s[2] += cx[2] * cw[2];
+                        s[3] += cx[3] * cw[3];
+                        d[0] += cx[0] * cwy[0];
+                        d[1] += cx[1] * cwy[1];
+                        d[2] += cx[2] * cwy[2];
+                        d[3] += cx[3] * cwy[3];
+                    }
+                    let (mut sr, mut dr) = (0.0_f64, 0.0_f64);
+                    for ((&v, &wi), &wyi) in c_rem.iter().zip(w_rem.iter()).zip(wy_rem.iter()) {
+                        sr += v * wi;
+                        dr += v * wyi;
+                    }
+                    *xm_slot = ((s[0] + s[1]) + (s[2] + s[3])) + sr;
+                    *xy_slot = ((d[0] + d[1]) + (d[2] + d[3])) + dr;
+                } else {
+                    let mut d = [0.0_f64; 4];
+                    for (cx, cwy) in c_chunks.iter().zip(wy_chunks.iter()) {
+                        d[0] += cx[0] * cwy[0];
+                        d[1] += cx[1] * cwy[1];
+                        d[2] += cx[2] * cwy[2];
+                        d[3] += cx[3] * cwy[3];
+                    }
+                    let mut dr = 0.0_f64;
+                    for (&v, &wyi) in c_rem.iter().zip(wy_rem.iter()) {
+                        dr += v * wyi;
+                    }
+                    *xy_slot = ((d[0] + d[1]) + (d[2] + d[3])) + dr;
+                }
+            }
+        } else if let Some((data, row_stride)) = x.try_strided_row_major() {
+            if fit_intercept {
+                for (i, (&wi, &wyi)) in wt.iter().zip(wy_eff.iter()).enumerate() {
+                    let row = &data[i * row_stride..i * row_stride + p];
+                    for ((xm, xy), &v) in x_mean.iter_mut().zip(xty.iter_mut()).zip(row.iter()) {
+                        *xm += v * wi;
+                        *xy += v * wyi;
+                    }
+                }
+            } else {
+                for (i, &wyi) in wy_eff.iter().enumerate() {
+                    let row = &data[i * row_stride..i * row_stride + p];
+                    for (xy, &v) in xty.iter_mut().zip(row.iter()) {
+                        *xy += v * wyi;
+                    }
+                }
+            }
+        } else if x.row_stride() > x.col_stride() {
+            for (i, (&wi, &wyi)) in wt.iter().zip(wy_eff.iter()).enumerate() {
+                for (j, (xm, xy)) in x_mean.iter_mut().zip(xty.iter_mut()).enumerate() {
+                    let v = x[(i, j)];
+                    if fit_intercept {
+                        *xm += v * wi;
+                    }
+                    *xy += v * wyi;
+                }
+            }
+        } else {
+            for (j, (xm, xy)) in x_mean.iter_mut().zip(xty.iter_mut()).enumerate() {
+                let (mut s, mut d) = (0.0_f64, 0.0_f64);
+                for (i, (&wi, &wyi)) in wt.iter().zip(wy_eff.iter()).enumerate() {
+                    let v = x[(i, j)];
+                    if fit_intercept {
+                        s += v * wi;
+                    }
+                    d += v * wyi;
+                }
+                *xm = s;
+                *xy = d;
+            }
+        }
+        return (x_mean, xty);
+    }
+
+    // Unweighted path: uniform weights 1 / n.
+    if let Some((data, col_stride)) = x.try_strided_col_major() {
+        let (y_chunks, y_rem) = y_eff.as_chunks::<4>();
+        for (j, (xm_slot, xy_slot)) in x_mean.iter_mut().zip(xty.iter_mut()).enumerate() {
+            let col = &data[j * col_stride..j * col_stride + n];
+            let (c_chunks, c_rem) = col.as_chunks::<4>();
+            if fit_intercept {
+                let mut s = [0.0_f64; 4];
+                let mut d = [0.0_f64; 4];
+                for (cx, cy) in c_chunks.iter().zip(y_chunks.iter()) {
+                    s[0] += cx[0];
+                    s[1] += cx[1];
+                    s[2] += cx[2];
+                    s[3] += cx[3];
+                    d[0] += cx[0] * cy[0];
+                    d[1] += cx[1] * cy[1];
+                    d[2] += cx[2] * cy[2];
+                    d[3] += cx[3] * cy[3];
+                }
+                let (mut sr, mut dr) = (0.0_f64, 0.0_f64);
+                for (&v, &yi) in c_rem.iter().zip(y_rem.iter()) {
+                    sr += v;
+                    dr += v * yi;
+                }
+                *xm_slot = (((s[0] + s[1]) + (s[2] + s[3])) + sr) * inv_n;
+                *xy_slot = (((d[0] + d[1]) + (d[2] + d[3])) + dr) * inv_n;
+            } else {
+                let mut d = [0.0_f64; 4];
+                for (cx, cy) in c_chunks.iter().zip(y_chunks.iter()) {
+                    d[0] += cx[0] * cy[0];
+                    d[1] += cx[1] * cy[1];
+                    d[2] += cx[2] * cy[2];
+                    d[3] += cx[3] * cy[3];
+                }
+                let mut dr = 0.0_f64;
+                for (&v, &yi) in c_rem.iter().zip(y_rem.iter()) {
+                    dr += v * yi;
+                }
+                *xy_slot = (((d[0] + d[1]) + (d[2] + d[3])) + dr) * inv_n;
+            }
+        }
+    } else if let Some((data, row_stride)) = x.try_strided_row_major() {
+        if fit_intercept {
+            for (i, &yi) in y_eff.iter().enumerate() {
+                let row = &data[i * row_stride..i * row_stride + p];
+                for ((xm, xy), &v) in x_mean.iter_mut().zip(xty.iter_mut()).zip(row.iter()) {
+                    *xm += v;
+                    *xy += v * yi;
+                }
+            }
+            scal(inv_n, &mut x_mean);
+            scal(inv_n, &mut xty);
+        } else {
+            for (i, &yi) in y_eff.iter().enumerate() {
+                let row = &data[i * row_stride..i * row_stride + p];
+                for (xy, &v) in xty.iter_mut().zip(row.iter()) {
+                    *xy += v * yi;
+                }
+            }
+            scal(inv_n, &mut xty);
+        }
+    } else if x.row_stride() > x.col_stride() {
+        for (i, &yi) in y_eff.iter().enumerate() {
+            for (j, (xm, xy)) in x_mean.iter_mut().zip(xty.iter_mut()).enumerate() {
+                let v = x[(i, j)];
+                if fit_intercept {
+                    *xm += v;
+                }
+                *xy += v * yi;
+            }
+        }
+        if fit_intercept {
+            scal(inv_n, &mut x_mean);
+        }
+        scal(inv_n, &mut xty);
+    } else {
+        for (j, (xm, xy)) in x_mean.iter_mut().zip(xty.iter_mut()).enumerate() {
+            let (mut s, mut d) = (0.0_f64, 0.0_f64);
+            for (i, &yi) in y_eff.iter().enumerate() {
+                let v = x[(i, j)];
+                if fit_intercept {
+                    s += v;
+                }
+                d += v * yi;
+            }
+            *xm = s * inv_n;
+            *xy = d * inv_n;
+        }
+    }
+
+    (x_mean, xty)
+}
+
+/// Compute shift-invariant weighted column means with exact constant-column preservation
+/// (including non-dyadic constants such as `1.0 / 3.0`).
+fn compute_accurate_col_means(x: MatRef<'_, f64>, w_tilde: Option<&[f64]>) -> SoResult<Vec<f64>> {
+    let n = x.nrows();
+    let p = x.ncols();
+    let mut means = vec![0.0_f64; p];
+    let mut col_buf = Vec::new();
+
+    for (j, mean_slot) in means.iter_mut().enumerate() {
+        let col_slice: &[f64] = if let Some((data, col_stride)) = x.try_strided_col_major() {
+            let start = j * col_stride;
+            &data[start..start + n]
+        } else {
+            col_buf.resize(n, 0.0);
+            for (i, dst) in col_buf.iter_mut().enumerate() {
+                *dst = x[(i, j)];
+            }
+            &col_buf
+        };
+        *mean_slot = compute_accurate_mean_slice(col_slice, w_tilde)?;
+    }
+    Ok(means)
+}
+
+/// Materialize doubly-centered $X_c = X - \mathbf{1}(\bar{x}_w + \bar{x}_{w,\text{lo}})^\top$
+/// (preserving row/column layout) and compute centered $X_c^\top \operatorname{diag}(\tilde{w}) y_c$.
+///
+/// The second-pass residual-mean correction eliminates floating-point rounding of large column
+/// means (such as $+10^7$ shifts) while preserving exact zero columns for constant features.
+fn build_centered_x_and_xty(
+    x: MatRef<'_, f64>,
+    x_mean: &[f64],
+    y_eff: &[f64],
+    w_tilde: Option<&[f64]>,
+) -> SoResult<Option<CenteredDesign>> {
+    let n = x.nrows();
+    let p = x.ncols();
+    let inv_n = 1.0 / (n as f64);
+    let mut x_mean_lo = vec![0.0_f64; p];
+    let mut xty = vec![0.0_f64; p];
+
+    let wy_buf: Option<Vec<f64>> =
+        w_tilde.map(|wt| wt.iter().zip(y_eff.iter()).map(|(&w, &y)| w * y).collect());
+    let y_scale = wy_buf.as_deref().unwrap_or(y_eff);
+
+    let x_c = if x.try_strided_col_major().is_none()
+        && let Some((src, row_stride)) = x.try_strided_row_major()
+    {
+        let mut xc = Mat::<f64>::try_zeros_row_major(n, p).map_err(so_linalg::map_error)?;
+        if let Some(dst) = xc.try_as_row_major_slice_mut() {
+            if let Some(wt) = w_tilde {
+                for (i, (&wi, dst_row)) in wt.iter().zip(dst.chunks_exact_mut(p)).enumerate() {
+                    let src_row = &src[i * row_stride..i * row_stride + p];
+                    for (((d_slot, lo_slot), &v), &mu) in dst_row
+                        .iter_mut()
+                        .zip(x_mean_lo.iter_mut())
+                        .zip(src_row.iter())
+                        .zip(x_mean.iter())
+                    {
+                        let c = v - mu;
+                        if !c.is_finite() {
+                            return Ok(None);
+                        }
+                        *d_slot = c;
+                        *lo_slot += wi * c;
+                    }
+                }
+            } else {
+                for (i, dst_row) in dst.chunks_exact_mut(p).enumerate() {
+                    let src_row = &src[i * row_stride..i * row_stride + p];
+                    for (((d_slot, lo_slot), &v), &mu) in dst_row
+                        .iter_mut()
+                        .zip(x_mean_lo.iter_mut())
+                        .zip(src_row.iter())
+                        .zip(x_mean.iter())
+                    {
+                        let c = v - mu;
+                        if !c.is_finite() {
+                            return Ok(None);
+                        }
+                        *d_slot = c;
+                        *lo_slot += c;
+                    }
+                }
+                scal(inv_n, &mut x_mean_lo);
+            }
+            if x_mean_lo.iter().any(|v| !v.is_finite()) {
+                return Ok(None);
+            }
+            for (&yi, dst_row) in y_scale.iter().zip(dst.chunks_exact_mut(p)) {
+                for ((d_slot, xy_slot), &mu_lo) in
+                    dst_row.iter_mut().zip(xty.iter_mut()).zip(x_mean_lo.iter())
+                {
+                    let c = *d_slot - mu_lo;
+                    if !c.is_finite() {
+                        return Ok(None);
+                    }
+                    *d_slot = c;
+                    *xy_slot += c * yi;
+                }
+            }
+        }
+        xc
+    } else {
+        let mut xc = Mat::<f64>::try_zeros(n, p).map_err(so_linalg::map_error)?;
+        if let Some(dst) = xc.try_as_col_major_slice_mut() {
+            for (j, (((dst_col, xy_slot), lo_slot), &mu)) in dst
+                .chunks_exact_mut(n)
+                .zip(xty.iter_mut())
+                .zip(x_mean_lo.iter_mut())
+                .zip(x_mean.iter())
+                .enumerate()
+            {
+                if let Some((src, col_stride)) = x.try_strided_col_major() {
+                    let src_col = &src[j * col_stride..j * col_stride + n];
+                    for (d_slot, &v) in dst_col.iter_mut().zip(src_col.iter()) {
+                        let c = v - mu;
+                        if !c.is_finite() {
+                            return Ok(None);
+                        }
+                        *d_slot = c;
+                    }
+                } else {
+                    for (i, d_slot) in dst_col.iter_mut().enumerate() {
+                        let c = x[(i, j)] - mu;
+                        if !c.is_finite() {
+                            return Ok(None);
+                        }
+                        *d_slot = c;
+                    }
+                }
+                let mu_lo = weighted_mean_slice(dst_col, w_tilde, inv_n)?;
+                if !mu_lo.is_finite() {
+                    return Ok(None);
+                }
+                *lo_slot = mu_lo;
+                let mut d = 0.0_f64;
+                if mu_lo != 0.0 {
+                    for (d_slot, &yi) in dst_col.iter_mut().zip(y_scale.iter()) {
+                        let c = *d_slot - mu_lo;
+                        if !c.is_finite() {
+                            return Ok(None);
+                        }
+                        *d_slot = c;
+                        d += c * yi;
+                    }
+                } else {
+                    for (&c, &yi) in dst_col.iter().zip(y_scale.iter()) {
+                        d += c * yi;
+                    }
+                }
+                *xy_slot = d;
+            }
+        }
+        xc
+    };
+
+    if w_tilde.is_none() {
+        scal(inv_n, &mut xty);
+    }
+    if xty.iter().any(|v| !v.is_finite()) {
+        return Ok(None);
+    }
+    Ok(Some(CenteredDesign {
+        x_c,
+        x_mean_lo,
+        xty,
+    }))
+}
+
+/// Attempt to construct a scale-safe, shift-invariant $p \times p$ weighted Gram problem.
+///
+/// Returns `Ok(None)` on extreme scales where forming $X^\top X$ risks overflow/underflow so
+/// callers fall back cleanly to the direct residual-update solver with exact replay.
+fn try_build_raw_gram_problem<'a>(
+    x: MatRef<'a, f64>,
+    y: &'a [f64],
+    w_tilde: Option<&[f64]>,
+    config: &'a CoordinateDescentConfig,
+) -> SoResult<Option<RawGramProblem<'a>>> {
+    let n = x.nrows();
+    let p = x.ncols();
+    let inv_n = 1.0 / (n as f64);
+
+    let y_max = inf_norm(y);
+    if y_max > 1e120 || (y_max > 0.0 && y_max < 1e-120) {
+        return Ok(None);
+    }
+    if let Some(wt) = w_tilde
+        && wt.iter().any(|&wi| wi > 0.0 && wi < 1e-120)
+    {
+        return Ok(None);
+    }
+
+    let y_mean = if config.fit_intercept {
+        compute_accurate_mean_slice(y, w_tilde)?
+    } else {
+        0.0
+    };
+    if !y_mean.is_finite() {
+        return Ok(None);
+    }
+
+    let mut y_c_buf = Vec::new();
+    let mut y_mean_lo = 0.0_f64;
+    let mut y_eff_mean = 0.0_f64;
+    let y_ss = if config.fit_intercept {
+        y_c_buf.resize(n, 0.0);
+        let mut ss = 0.0_f64;
+        if let Some(wt) = w_tilde {
+            for ((dst, &yi), &wi) in y_c_buf.iter_mut().zip(y.iter()).zip(wt.iter()) {
+                let yc = yi - y_mean;
+                *dst = yc;
+                y_eff_mean += wi * yc;
+                ss += (wi * yc) * yc;
+            }
+        } else {
+            let mut sum_yc = 0.0_f64;
+            for (dst, &yi) in y_c_buf.iter_mut().zip(y.iter()) {
+                let yc = yi - y_mean;
+                *dst = yc;
+                sum_yc += yc;
+                ss += yc * yc;
+            }
+            y_eff_mean = sum_yc * inv_n;
+            ss *= inv_n;
+        }
+        if y_eff_mean != 0.0 && y_mean * y_mean > ss {
+            let y_corr = weighted_mean_slice(&y_c_buf, w_tilde, inv_n)?;
+            if y_corr != 0.0 && y_corr.is_finite() {
+                y_mean_lo = y_corr;
+                let mut ss2 = 0.0_f64;
+                if let Some(wt) = w_tilde {
+                    for (dst, &wi) in y_c_buf.iter_mut().zip(wt.iter()) {
+                        *dst -= y_corr;
+                        ss2 += (wi * *dst) * *dst;
+                    }
+                } else {
+                    for dst in &mut y_c_buf {
+                        *dst -= y_corr;
+                        ss2 += *dst * *dst;
+                    }
+                    ss2 *= inv_n;
+                }
+                ss = ss2;
+                y_eff_mean = 0.0;
+            }
+        }
+        ss
+    } else if let Some(wt) = w_tilde {
+        fast_weighted_dot(y, y, wt)?
+    } else {
+        vec_dot(y, y)? * inv_n
+    };
+    if !y_ss.is_finite() || y_ss > 1e240 {
+        return Ok(None);
+    }
+
+    let y_eff: &[f64] = if config.fit_intercept { &y_c_buf } else { y };
+    let (mut x_mean, mut xty) = scan_x_mean_and_xty(x, y_eff, w_tilde, config.fit_intercept);
+    if config.fit_intercept && y_eff_mean != 0.0 {
+        for (xy, &xm) in xty.iter_mut().zip(x_mean.iter()) {
+            *xy -= xm * y_eff_mean;
+        }
+    }
+    if x_mean.iter().any(|v| !v.is_finite()) || xty.iter().any(|v| !v.is_finite()) {
+        validate_finite_mat("x", x)?;
+        return Ok(None);
+    }
+    if x_mean.iter().any(|v| v.abs() > 1e120) || xty.iter().any(|v| v.abs() > 1e240) {
+        return Ok(None);
+    }
+
+    let mut a_mat = match w_tilde {
+        Some(wt) => match gram_xtwx(x, wt) {
+            Ok(g) => g,
+            Err(SoError::NumericalInstability(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        },
+        None => match gram_xtx(x) {
+            Ok(g) => g,
+            Err(SoError::NumericalInstability(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        },
+    };
+    let gram_scale = if w_tilde.is_none() { inv_n } else { 1.0 };
+
+    let mut needs_explicit_centering = false;
+    for j in 0..p {
+        let g_jj = a_mat[(j, j)] * gram_scale;
+        if !g_jj.is_finite() || g_jj > 1e240 {
+            return Ok(None);
+        }
+        if g_jj == 0.0 && (x_mean[j] != 0.0 || xty[j] != 0.0) {
+            return Ok(None);
+        }
+        if g_jj > 0.0 && g_jj < 1e-240 {
+            return Ok(None);
+        }
+        if config.fit_intercept {
+            let mu = x_mean[j];
+            if mu * mu > 0.5 * g_jj {
+                needs_explicit_centering = true;
+            }
+        }
+    }
+
+    let mut x_mean_lo = Vec::new();
+    let mut centered_x = None;
+    if needs_explicit_centering {
+        x_mean = compute_accurate_col_means(x, w_tilde)?;
+        if x_mean.iter().any(|v| !v.is_finite()) {
+            return Ok(None);
+        }
+        let Some(centered) = build_centered_x_and_xty(x, &x_mean, y_eff, w_tilde)? else {
+            return Ok(None);
+        };
+        xty = centered.xty;
+        x_mean_lo = centered.x_mean_lo;
+        a_mat = match w_tilde {
+            Some(wt) => match gram_xtwx(centered.x_c.as_ref(), wt) {
+                Ok(g) => g,
+                Err(SoError::NumericalInstability(_)) => return Ok(None),
+                Err(e) => return Err(e),
+            },
+            None => {
+                let mut g = match gram_xtx(centered.x_c.as_ref()) {
+                    Ok(g) => g,
+                    Err(SoError::NumericalInstability(_)) => return Ok(None),
+                    Err(e) => return Err(e),
+                };
+                mat_scal_in_place(inv_n, g.as_mut())?;
+                g
+            }
+        };
+        for j in 0..p {
+            let a_jj = a_mat[(j, j)];
+            if !a_jj.is_finite() || a_jj > 1e240 || (a_jj > 0.0 && a_jj < 1e-240) {
+                return Ok(None);
+            }
+        }
+        centered_x = Some(centered.x_c);
+    } else if config.fit_intercept {
+        match syr_into(gram_scale, a_mat.as_mut(), -1.0, &x_mean) {
+            Ok(()) => {}
+            Err(SoError::NumericalInstability(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    } else if w_tilde.is_none() {
+        mat_scal_in_place(inv_n, a_mat.as_mut())?;
+    }
+
+    let a_diag: Vec<f64> = (0..p).map(|j| a_mat[(j, j)].max(0.0)).collect();
+    let gamma = config
+        .penalty_factors
+        .clone()
+        .unwrap_or_else(|| vec![1.0_f64; p]);
+
+    Ok(Some(RawGramProblem {
+        a_mat,
+        a_diag,
+        b_vec: xty,
+        x_mean,
+        x_mean_lo,
+        y_mean,
+        y_mean_lo,
+        y_ss,
+        y_c: y_c_buf,
+        centered_x,
+        gamma,
+        n,
+        config,
+    }))
+}
+
+fn compute_exact_mse(
+    raw: RawDataRef<'_>,
+    gram_prob: &RawGramProblem<'_>,
+    coef: &[f64],
+) -> SoResult<f64> {
+    let n = raw.x.nrows();
+    let fit_intercept = gram_prob.config.fit_intercept;
+    let mut resid = if fit_intercept && gram_prob.y_c.len() == n {
+        gram_prob.y_c.clone()
+    } else if fit_intercept {
+        raw.y.iter().map(|&yi| yi - gram_prob.y_mean).collect()
+    } else {
+        raw.y.to_vec()
+    };
+
+    if fit_intercept && let Some(xc) = gram_prob.centered_x.as_ref() {
+        let xm = xc.as_ref();
+        if let Some((data, col_stride)) = xm.try_strided_col_major() {
+            for (j, &bj) in coef.iter().enumerate() {
+                if bj != 0.0 {
+                    let start = j * col_stride;
+                    axpy(-bj, &data[start..start + n], &mut resid)?;
+                }
+            }
+        } else if let Some((data, row_stride)) = xm.try_strided_row_major() {
+            let active: Vec<(usize, f64)> = coef
+                .iter()
+                .enumerate()
+                .filter_map(|(j, &bj)| (bj != 0.0).then_some((j, bj)))
+                .collect();
+            if !active.is_empty() {
+                let p = xm.ncols();
+                for (i, r) in resid.iter_mut().enumerate() {
+                    let row = &data[i * row_stride..i * row_stride + p];
+                    let mut pred = 0.0_f64;
+                    for &(j, bj) in &active {
+                        pred += row[j] * bj;
+                    }
+                    *r -= pred;
+                }
+            }
+        } else {
+            for (i, r) in resid.iter_mut().enumerate() {
+                let mut pred = 0.0_f64;
+                for (j, &bj) in coef.iter().enumerate() {
+                    if bj != 0.0 {
+                        pred += xm[(i, j)] * bj;
+                    }
+                }
+                *r -= pred;
+            }
+        }
+        let inv_n = 1.0 / (n as f64);
+        return Ok(0.5 * slice_weighted_dot(&resid, &resid, raw.w_tilde, inv_n, false)?);
+    }
+
+    if !fit_intercept && let Some((data, col_stride)) = raw.x.try_strided_col_major() {
+        for (j, &bj) in coef.iter().enumerate() {
+            if bj != 0.0 {
+                let start = j * col_stride;
+                axpy(-bj, &data[start..start + n], &mut resid)?;
+            }
+        }
+    } else if let Some((data, col_stride)) = raw.x.try_strided_col_major() {
+        for (j, (&bj, &mu_j)) in coef.iter().zip(gram_prob.x_mean.iter()).enumerate() {
+            if bj != 0.0 {
+                let col = &data[j * col_stride..j * col_stride + n];
+                for (r, &xij) in resid.iter_mut().zip(col.iter()) {
+                    *r -= bj * (xij - mu_j);
+                }
+            }
+        }
+    } else if let Some((data, row_stride)) = raw.x.try_strided_row_major() {
+        let active: Vec<(usize, f64, f64)> = coef
+            .iter()
+            .zip(gram_prob.x_mean.iter())
+            .enumerate()
+            .filter_map(|(j, (&bj, &mu_j))| {
+                (bj != 0.0).then_some((j, bj, if fit_intercept { mu_j } else { 0.0 }))
+            })
+            .collect();
+        if !active.is_empty() {
+            let p = raw.x.ncols();
+            for (i, r) in resid.iter_mut().enumerate() {
+                let row = &data[i * row_stride..i * row_stride + p];
+                let mut pred = 0.0_f64;
+                for &(j, bj, mu_j) in &active {
+                    pred += (row[j] - mu_j) * bj;
+                }
+                *r -= pred;
+            }
+        }
+    } else {
+        for (i, r) in resid.iter_mut().enumerate() {
+            let mut pred = 0.0_f64;
+            for (j, (&bj, &mu_j)) in coef.iter().zip(gram_prob.x_mean.iter()).enumerate() {
+                if bj != 0.0 {
+                    let shift = if fit_intercept { mu_j } else { 0.0 };
+                    pred += (raw.x[(i, j)] - shift) * bj;
+                }
+            }
+            *r -= pred;
+        }
+    }
+
+    let inv_n = 1.0 / (n as f64);
+    Ok(0.5 * slice_weighted_dot(&resid, &resid, raw.w_tilde, inv_n, false)?)
+}
+
+/// Build the column-major doubly-centered $(X_c, y_c)$ store for residual-space KKT
+/// certification and polishing without shift-induced cancellation or intercept coupling.
+fn build_centered_polish_store<'a>(
+    raw: RawDataRef<'a>,
+    gram_prob: &'a RawGramProblem<'a>,
+) -> SoResult<CenteredPolishStore<'a>> {
+    let n = raw.x.nrows();
+    let p = raw.x.ncols();
+    let inv_n = 1.0 / (n as f64);
+
+    let (x_c_store, x_mean, x_mean_lo) = if let Some(xc) = gram_prob.centered_x.as_ref() {
+        let store = XColStore::from_mat_ref(xc.as_ref())?;
+        let lo = if gram_prob.x_mean_lo.is_empty() {
+            vec![0.0_f64; p]
+        } else {
+            gram_prob.x_mean_lo.clone()
+        };
+        (store, gram_prob.x_mean.clone(), lo)
+    } else {
+        validate_finite_mat("x", raw.x)?;
+        let x_mean = compute_accurate_col_means(raw.x, raw.w_tilde)?;
+        let mut x_c = copy_to_col_major(raw.x)?;
+        let mut x_mean_lo = vec![0.0_f64; p];
+        if let Some(dst) = x_c.try_as_col_major_slice_mut() {
+            for ((col, &mu), lo_slot) in dst
+                .chunks_exact_mut(n)
+                .zip(x_mean.iter())
+                .zip(x_mean_lo.iter_mut())
+            {
+                if mu != 0.0 {
+                    for v in col.iter_mut() {
+                        *v -= mu;
+                    }
+                }
+                let mu_lo = weighted_mean_slice(col, raw.w_tilde, inv_n)?;
+                if mu_lo != 0.0 && mu_lo.is_finite() {
+                    for v in col.iter_mut() {
+                        *v -= mu_lo;
+                    }
+                    *lo_slot = mu_lo;
+                }
+            }
+        }
+        (XColStore::Owned(x_c), x_mean, x_mean_lo)
+    };
+
+    let mut y_c = if gram_prob.y_c.len() == n {
+        gram_prob.y_c.clone()
+    } else {
+        raw.y.iter().map(|&yi| yi - gram_prob.y_mean).collect()
+    };
+    let mut y_mean_lo = gram_prob.y_mean_lo;
+    let y_corr = weighted_mean_slice(&y_c, raw.w_tilde, inv_n)?;
+    if y_corr != 0.0 && y_corr.is_finite() {
+        for v in &mut y_c {
+            *v -= y_corr;
+        }
+        y_mean_lo += y_corr;
+    }
+
+    let y_max = inf_norm(&y_c);
+    let w_tiny = raw
+        .w_tilde
+        .is_some_and(|wt| wt.iter().any(|&wi| wi > 0.0 && wi < 1e-120));
+    let mut use_fast_dot = !w_tiny && (y_max == 0.0 || (1e-120..=1e120).contains(&y_max));
+
+    let mut a_diag = vec![0.0_f64; p];
+    let mut col_buf = Vec::new();
+    for (j, slot) in a_diag.iter_mut().enumerate() {
+        let diag = if let Some(col) = x_c_store.col_slice(j) {
+            slice_weighted_dot(col, col, raw.w_tilde, inv_n, false)?
+        } else {
+            let xm = x_c_store.as_ref();
+            col_buf.resize(n, 0.0);
+            for (i, dst) in col_buf.iter_mut().enumerate() {
+                *dst = xm[(i, j)];
+            }
+            slice_weighted_dot(&col_buf, &col_buf, raw.w_tilde, inv_n, false)?
+        };
+        if !diag.is_finite() || diag > 1e240 || (diag > 0.0 && diag < 1e-240) {
+            use_fast_dot = false;
+        }
+        *slot = diag;
+    }
+
+    let mut config_no_int = gram_prob.config.clone();
+    config_no_int.fit_intercept = false;
+
+    Ok(CenteredPolishStore {
+        x_c_store,
+        y_c,
+        x_mean,
+        x_mean_lo,
+        y_mean: gram_prob.y_mean,
+        y_mean_lo,
+        a_diag,
+        gamma: gram_prob.gamma.clone(),
+        inv_n,
+        use_fast_dot,
+        config_no_int,
+    })
+}
+
+/// Verify KKT and, if needed, polish `coef` in residual space on a zero-intercept problem
+/// (either centered `(X_c, y_c)` when `fit_intercept == true`, or raw `(X, y)` otherwise).
+fn run_residual_polish(
+    prob: &ElasticNetProblem<'_>,
+    gram_prob: &RawGramProblem<'_>,
+    coef: &mut [f64],
+    g_loss: &mut [f64],
+    lambda: f64,
+    prior_iterations: usize,
+) -> SoResult<(f64, f64, usize, bool)> {
+    let mut state = ElasticNetState {
+        intercept: 0.0,
+        coef: coef.to_vec(),
+        resid: vec![0.0_f64; prob.y.len()],
+    };
+    recompute_residual(prob, &mut state);
+    let mut violators = Vec::new();
+    let true_viol = check_kkt_all(prob, &state, lambda, &mut violators)?;
+    if true_viol <= gram_prob.config.tol {
+        let objective = compute_objective(prob, &state, lambda)?;
+        return Ok((objective, true_viol, prior_iterations, true));
+    }
+    let rem_iter = gram_prob.config.max_iter.saturating_sub(prior_iterations);
+    let (pol_viol, pol_iters, pol_conv) =
+        solve_single_lambda_budget(prob, &mut state, lambda, None, rem_iter)?;
+    coef.copy_from_slice(&state.coef);
+    let view = gram_prob.as_view();
+    recompute_gram_grad_view(&view, coef, g_loss);
+    let objective = compute_objective(prob, &state, lambda)?;
+    Ok((objective, pol_viol, prior_iterations + pol_iters, pol_conv))
+}
+
+/// Certify a Gram-CD step against an a posteriori Gram-to-residual gradient error bound,
+/// lazily polishing in centered residual space (when `fit_intercept == true`) or raw residual
+/// space (when `fit_intercept == false`) whenever collinearity or tight tolerances require it.
+fn finalize_raw_gram_step<'a>(
+    raw: RawDataRef<'a>,
+    gram_prob: &'a RawGramProblem<'a>,
+    polish_cache: &mut PolishCache<'a>,
+    coef: &mut [f64],
+    g_loss: &mut [f64],
+    lambda: f64,
+    gram_status: (f64, usize, bool),
+) -> SoResult<GramStepOutcome> {
+    let (max_viol, iterations, converged) = gram_status;
+
+    let mut a_max_sqrt = 0.0_f64;
+    let mut s_beta = 0.0_f64;
+    for (&ad, &bj) in gram_prob.a_diag.iter().zip(coef.iter()) {
+        let sd = ad.sqrt();
+        if sd > a_max_sqrt {
+            a_max_sqrt = sd;
+        }
+        if bj != 0.0 {
+            s_beta += sd * bj.abs();
+        }
+    }
+    let s_y = gram_prob.y_ss.sqrt();
+    let eps_n = 16.0 * (gram_prob.n as f64).sqrt() * f64::EPSILON;
+    let gram_grad_err_bound = eps_n * a_max_sqrt * (s_beta + s_y);
+
+    let needs_residual_polish = iterations < gram_prob.config.max_iter
+        && (!converged || max_viol + gram_grad_err_bound > gram_prob.config.tol);
+
+    if needs_residual_polish {
+        if gram_prob.config.fit_intercept {
+            let store = match &mut polish_cache.centered {
+                Some(store) => store,
+                None => polish_cache
+                    .centered
+                    .insert(build_centered_polish_store(raw, gram_prob)?),
+            };
+            let centered_prob = store.as_problem(raw.w_tilde);
+            let (objective, final_viol, total_iters, final_conv) =
+                run_residual_polish(&centered_prob, gram_prob, coef, g_loss, lambda, iterations)?;
+            let intercept = store.recover_intercept(coef)?;
+            return Ok(GramStepOutcome {
+                intercept,
+                objective,
+                max_kkt_violation: final_viol,
+                iterations: total_iters,
+                converged: final_conv,
+            });
+        }
+
+        let direct_prob = match &mut polish_cache.uncentered {
+            Some(prob) => prob,
+            None => polish_cache
+                .uncentered
+                .insert(prepare_elastic_net_validated(
+                    raw.x,
+                    raw.y,
+                    raw.w_tilde,
+                    gram_prob.config,
+                )?),
+        };
+        let (objective, final_viol, total_iters, final_conv) =
+            run_residual_polish(direct_prob, gram_prob, coef, g_loss, lambda, iterations)?;
+        return Ok(GramStepOutcome {
+            intercept: 0.0,
+            objective,
+            max_kkt_violation: final_viol,
+            iterations: total_iters,
+            converged: final_conv,
+        });
+    }
+
+    let intercept = gram_prob.recover_intercept(coef)?;
+    let mut quad = 0.0_f64;
+    for ((&bj, &gj), &bk) in coef.iter().zip(g_loss.iter()).zip(gram_prob.b_vec.iter()) {
+        if bj != 0.0 {
+            quad += 0.5 * bj * (gj - bk);
+        }
+    }
+    let mse_gram = 0.5 * gram_prob.y_ss + quad;
+    let mse_err_bound = eps_n * (gram_prob.y_ss + s_beta * s_beta);
+    let mse = if s_beta == 0.0 || (mse_gram > 0.0 && mse_err_bound <= 1e-8 * mse_gram) {
+        mse_gram.max(0.0)
+    } else {
+        compute_exact_mse(raw, gram_prob, coef)?
+    };
+    let alpha = gram_prob.config.alpha;
+    let lam1 = lambda * alpha;
+    let lam2 = lambda * (1.0 - alpha);
+    let mut pen = 0.0_f64;
+    for (&bj, &gj) in coef.iter().zip(gram_prob.gamma.iter()) {
+        if bj != 0.0 {
+            let (l1, l2) = effective_coord_penalties(lam1, lam2, gj);
+            pen += l1 * bj.abs() + 0.5 * l2 * bj * bj;
+        }
+    }
+    Ok(GramStepOutcome {
+        intercept,
+        objective: mse + pen,
+        max_kkt_violation: max_viol,
+        iterations,
+        converged,
+    })
+}
+
+fn solve_elastic_net_cd_direct_validated(
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    w_tilde: Option<&[f64]>,
+    lambda: f64,
+    config: &CoordinateDescentConfig,
+) -> SoResult<ElasticNetResult> {
+    let prob = prepare_elastic_net_validated(x, y, w_tilde, config)?;
+    let intercept0 = if config.fit_intercept {
+        weighted_mean_slice(y, prob.w_tilde, prob.inv_n)?
+    } else {
+        0.0
+    };
+    let resid0: Vec<f64> = y.iter().map(|&yi| yi - intercept0).collect();
+    let mut state = ElasticNetState {
+        intercept: intercept0,
+        coef: vec![0.0_f64; x.ncols()],
+        resid: resid0,
+    };
+
+    let (max_kkt_violation, iterations, converged) =
+        solve_single_lambda(&prob, &mut state, lambda, None)?;
+    let objective = compute_objective(&prob, &state, lambda)?;
+
+    Ok(ElasticNetResult {
+        intercept: state.intercept,
+        coef: state.coef,
+        lambda,
+        objective,
+        max_kkt_violation,
+        iterations,
+        converged,
+    })
+}
+
+fn solve_elastic_net_path_direct_validated(
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    w_tilde: Option<&[f64]>,
+    lambdas: &[f64],
+    config: &CoordinateDescentConfig,
+) -> SoResult<ElasticNetPathResult> {
+    let prob = prepare_elastic_net_validated(x, y, w_tilde, config)?;
+    let intercept0 = if config.fit_intercept {
+        weighted_mean_slice(y, prob.w_tilde, prob.inv_n)?
+    } else {
+        0.0
+    };
+    let resid0: Vec<f64> = y.iter().map(|&yi| yi - intercept0).collect();
+    let mut state = ElasticNetState {
+        intercept: intercept0,
+        coef: vec![0.0_f64; x.ncols()],
+        resid: resid0,
+    };
+
+    let k = lambdas.len();
+    let mut intercepts = Vec::with_capacity(k);
+    let mut coefs = Vec::with_capacity(k);
+    let mut objectives = Vec::with_capacity(k);
+    let mut max_kkt_violations = Vec::with_capacity(k);
+    let mut iterations = Vec::with_capacity(k);
+    let mut converged = Vec::with_capacity(k);
+
+    let mut lam_prev: Option<f64> = None;
+    for &lam in lambdas {
+        let (kkt, iters, conv) = solve_single_lambda(&prob, &mut state, lam, lam_prev)?;
+        let obj = compute_objective(&prob, &state, lam)?;
+
+        intercepts.push(state.intercept);
+        coefs.push(state.coef.clone());
+        objectives.push(obj);
+        max_kkt_violations.push(kkt);
+        iterations.push(iters);
+        converged.push(conv);
+        lam_prev = Some(lam);
+    }
+
+    Ok(ElasticNetPathResult {
+        lambdas: lambdas.to_vec(),
+        intercepts,
+        coefs,
+        objectives,
+        max_kkt_violations,
+        iterations,
+        converged,
+    })
 }
 
 /// Standardized design matrix and per-column centering/scaling statistics produced by
@@ -783,13 +2450,14 @@ pub fn compute_lambda_max(
     weights: Option<&[f64]>,
     config: &CoordinateDescentConfig,
 ) -> SoResult<f64> {
-    let prob = prepare_elastic_net(x, y, weights, config)?;
+    let (n, p, w_tilde) = validate_elastic_net_inputs(x, y, weights, config)?;
+    validate_finite_mat("x", x)?;
+    let inv_n = 1.0 / (n as f64);
     let y_bar = if config.fit_intercept {
-        vec_dot(&prob.w_tilde, y)?
+        weighted_mean_slice(y, w_tilde.as_deref(), inv_n)?
     } else {
         0.0
     };
-    let p = x.ncols();
     let alpha_eff = if config.alpha > 0.0 {
         config.alpha
     } else {
@@ -798,12 +2466,22 @@ pub fn compute_lambda_max(
     let y_centered: Vec<f64> = y.iter().map(|&yi| yi - y_bar).collect();
 
     let mut lam_max = 0.0_f64;
+    let mut col_buf = Vec::new();
     for j in 0..p {
-        let gj = prob.gamma[j];
+        let gj = config.penalty_factors.as_ref().map_or(1.0, |pf| pf[j]);
         if gj <= 0.0 {
             continue;
         }
-        let corr = col_weighted_dot(x, j, &y_centered, &prob.w_tilde)?;
+        let corr = if let Some((data, col_stride)) = x.try_strided_col_major() {
+            let col = &data[j * col_stride..j * col_stride + n];
+            slice_weighted_dot(col, &y_centered, w_tilde.as_deref(), inv_n, false)?
+        } else {
+            col_buf.resize(n, 0.0);
+            for (i, dst) in col_buf.iter_mut().enumerate() {
+                *dst = x[(i, j)];
+            }
+            slice_weighted_dot(&col_buf, &y_centered, w_tilde.as_deref(), inv_n, false)?
+        };
         let num = if config.non_negative {
             corr.max(0.0)
         } else {
@@ -817,6 +2495,12 @@ pub fn compute_lambda_max(
 /// Solve weighted ElasticNet ($L_1 + L_2$) penalized least squares at a single penalty
 /// `lambda` using active-set coordinate descent with exact KKT verification.
 ///
+/// Automatically dispatches tall-skinny problems ($p \le 256$, $n \ge 2p$) onto BLAS-3
+/// weighted Gram formation plus $O(p^2)$ covariance-update coordinate descent with
+/// shift-invariant explicit centering and a posteriori residual verification/polishing,
+/// falling back cleanly to column-contiguous direct residual-update CD for wide ($p \gg n$),
+/// large-$p$, or extreme-scale inputs.
+///
 /// # Errors
 ///
 /// Returns [`SoError::InvalidInput`], [`SoError::DimensionMismatch`], or
@@ -829,33 +2513,45 @@ pub fn solve_elastic_net_cd(
     config: &CoordinateDescentConfig,
 ) -> SoResult<ElasticNetResult> {
     validate_non_negative("lambda", lambda)?;
-    let prob = prepare_elastic_net(x, y, weights, config)?;
+    let (n, p, w_tilde) = validate_elastic_net_inputs(x, y, weights, config)?;
 
-    let intercept0 = if config.fit_intercept {
-        vec_dot(&prob.w_tilde, y)?
-    } else {
-        0.0
-    };
-    let resid0: Vec<f64> = y.iter().map(|&yi| yi - intercept0).collect();
-    let mut state = ElasticNetState {
-        intercept: intercept0,
-        coef: vec![0.0_f64; x.ncols()],
-        resid: resid0,
-    };
+    if p <= GRAM_SINGLE_MAX_P
+        && n >= 2 * p
+        && let Some(gram_prob) = try_build_raw_gram_problem(x, y, w_tilde.as_deref(), config)?
+    {
+        let view = gram_prob.as_view();
+        let mut coef = vec![0.0_f64; p];
+        let mut g_loss: Vec<f64> = gram_prob.b_vec.iter().map(|&bk| -bk).collect();
+        let lam1 = lambda * config.alpha;
+        let lam2 = lambda * (1.0 - config.alpha);
+        let status = solve_gram_cd_core(&view, &mut coef, &mut g_loss, lam1, lam2, None);
+        let raw = RawDataRef {
+            x,
+            y,
+            w_tilde: w_tilde.as_deref(),
+        };
+        let mut polish_cache = PolishCache::default();
+        let out = finalize_raw_gram_step(
+            raw,
+            &gram_prob,
+            &mut polish_cache,
+            &mut coef,
+            &mut g_loss,
+            lambda,
+            status,
+        )?;
+        return Ok(ElasticNetResult {
+            intercept: out.intercept,
+            coef,
+            lambda,
+            objective: out.objective,
+            max_kkt_violation: out.max_kkt_violation,
+            iterations: out.iterations,
+            converged: out.converged,
+        });
+    }
 
-    let (max_kkt_violation, iterations, converged) =
-        solve_single_lambda(&prob, &mut state, lambda, None)?;
-    let objective = compute_objective(&prob, &state, lambda)?;
-
-    Ok(ElasticNetResult {
-        intercept: state.intercept,
-        coef: state.coef,
-        lambda,
-        objective,
-        max_kkt_violation,
-        iterations,
-        converged,
-    })
+    solve_elastic_net_cd_direct_validated(x, y, w_tilde.as_deref(), lambda, config)
 }
 
 /// Solve a warm-started ElasticNet regularization path across `lambdas` using
@@ -889,50 +2585,72 @@ pub fn solve_elastic_net_path(
         }
     }
 
-    let prob = prepare_elastic_net(x, y, weights, config)?;
-    let intercept0 = if config.fit_intercept {
-        vec_dot(&prob.w_tilde, y)?
-    } else {
-        0.0
-    };
-    let resid0: Vec<f64> = y.iter().map(|&yi| yi - intercept0).collect();
-    let mut state = ElasticNetState {
-        intercept: intercept0,
-        coef: vec![0.0_f64; x.ncols()],
-        resid: resid0,
-    };
+    let (n, p, w_tilde) = validate_elastic_net_inputs(x, y, weights, config)?;
+    let use_gram = (p <= GRAM_SINGLE_MAX_P && n >= 2 * p)
+        || (lambdas.len() >= 2 && p <= GRAM_PATH_MAX_P && n >= p);
 
-    let k = lambdas.len();
-    let mut intercepts = Vec::with_capacity(k);
-    let mut coefs = Vec::with_capacity(k);
-    let mut objectives = Vec::with_capacity(k);
-    let mut max_kkt_violations = Vec::with_capacity(k);
-    let mut iterations = Vec::with_capacity(k);
-    let mut converged = Vec::with_capacity(k);
+    if use_gram
+        && let Some(gram_prob) = try_build_raw_gram_problem(x, y, w_tilde.as_deref(), config)?
+    {
+        let view = gram_prob.as_view();
+        let mut coef = vec![0.0_f64; p];
+        let mut g_loss: Vec<f64> = gram_prob.b_vec.iter().map(|&bk| -bk).collect();
+        let k = lambdas.len();
+        let mut intercepts = Vec::with_capacity(k);
+        let mut coefs = Vec::with_capacity(k);
+        let mut objectives = Vec::with_capacity(k);
+        let mut max_kkt_violations = Vec::with_capacity(k);
+        let mut iterations = Vec::with_capacity(k);
+        let mut converged = Vec::with_capacity(k);
 
-    let mut lam_prev: Option<f64> = None;
-    for &lam in lambdas {
-        let (kkt, iters, conv) = solve_single_lambda(&prob, &mut state, lam, lam_prev)?;
-        let obj = compute_objective(&prob, &state, lam)?;
+        let raw = RawDataRef {
+            x,
+            y,
+            w_tilde: w_tilde.as_deref(),
+        };
+        let mut polish_cache = PolishCache::default();
+        let mut lam_prev: Option<f64> = None;
+        let alpha = config.alpha;
+        for &lam in lambdas {
+            let lam1 = lam * alpha;
+            let lam2 = lam * (1.0 - alpha);
+            let strong_thresh = lam_prev.and_then(|lp| {
+                (alpha > 0.0 && lam > 0.0 && lp >= lam)
+                    .then(|| (alpha * (lam + (lam - lp))).max(0.0))
+            });
+            let status =
+                solve_gram_cd_core(&view, &mut coef, &mut g_loss, lam1, lam2, strong_thresh);
+            let out = finalize_raw_gram_step(
+                raw,
+                &gram_prob,
+                &mut polish_cache,
+                &mut coef,
+                &mut g_loss,
+                lam,
+                status,
+            )?;
 
-        intercepts.push(state.intercept);
-        coefs.push(state.coef.clone());
-        objectives.push(obj);
-        max_kkt_violations.push(kkt);
-        iterations.push(iters);
-        converged.push(conv);
-        lam_prev = Some(lam);
+            intercepts.push(out.intercept);
+            coefs.push(coef.clone());
+            objectives.push(out.objective);
+            max_kkt_violations.push(out.max_kkt_violation);
+            iterations.push(out.iterations);
+            converged.push(out.converged);
+            lam_prev = Some(lam);
+        }
+
+        return Ok(ElasticNetPathResult {
+            lambdas: lambdas.to_vec(),
+            intercepts,
+            coefs,
+            objectives,
+            max_kkt_violations,
+            iterations,
+            converged,
+        });
     }
 
-    Ok(ElasticNetPathResult {
-        lambdas: lambdas.to_vec(),
-        intercepts,
-        coefs,
-        objectives,
-        max_kkt_violations,
-        iterations,
-        converged,
-    })
+    solve_elastic_net_path_direct_validated(x, y, w_tilde.as_deref(), lambdas, config)
 }
 
 // ============================================================================
@@ -2300,91 +4018,24 @@ fn build_gram_enet_problem<'a>(
     })
 }
 
+impl GramElasticNetProblem<'_> {
+    #[inline]
+    fn as_view(&self) -> GramCdView<'_> {
+        GramCdView {
+            a_mat: self.a_mat.as_ref(),
+            a_flat: self.a_mat.try_as_col_major_slice(),
+            a_diag: &self.a_diag,
+            b_vec: &self.b_vec,
+            gamma: &self.gamma,
+            config: self.config,
+        }
+    }
+}
+
 #[inline]
 fn recompute_gram_grad(prob: &GramElasticNetProblem<'_>, coef: &[f64], g_loss: &mut [f64]) {
-    let p = coef.len();
-    for (k, slot) in g_loss.iter_mut().enumerate().take(p) {
-        let mut acc = -prob.b_vec[k];
-        for (j, &bj) in coef.iter().enumerate().take(p) {
-            if bj != 0.0 {
-                acc += prob.a_mat[(k, j)] * bj;
-            }
-        }
-        *slot = acc;
-    }
-}
-
-#[inline]
-fn gram_coordinate_step(
-    prob: &GramElasticNetProblem<'_>,
-    coef: &mut [f64],
-    g_loss: &mut [f64],
-    j: usize,
-    lam1_eff: f64,
-    lam2_eff: f64,
-) -> f64 {
-    let old = coef[j];
-    let z = prob.a_diag[j] * old - g_loss[j];
-    let l1 = lam1_eff * prob.gamma[j];
-    let l2 = lam2_eff * prob.gamma[j];
-    let denom = prob.a_diag[j] + l2;
-    let new_val = if denom > 0.0 && denom.is_finite() {
-        soft_threshold(z, l1, prob.config.non_negative) / denom
-    } else {
-        0.0
-    };
-    let delta = new_val - old;
-    if delta != 0.0 {
-        coef[j] = new_val;
-        let p = coef.len();
-        for (k, slot) in g_loss.iter_mut().enumerate().take(p) {
-            *slot += delta * prob.a_mat[(k, j)];
-        }
-    }
-    delta
-}
-
-fn check_gram_kkt_all(
-    prob: &GramElasticNetProblem<'_>,
-    coef: &[f64],
-    g_loss: &[f64],
-    lam1_eff: f64,
-    lam2_eff: f64,
-    violators: &mut Vec<usize>,
-) -> f64 {
-    let p = coef.len();
-    let tol = prob.config.tol;
-
-    violators.clear();
-    let mut max_viol = 0.0_f64;
-    for j in 0..p {
-        let bj = coef[j];
-        let l1 = lam1_eff * prob.gamma[j];
-        let l2 = lam2_eff * prob.gamma[j];
-        let g_smooth = g_loss[j] + l2 * bj;
-
-        let viol = if prob.config.non_negative {
-            if bj > 0.0 {
-                (g_smooth + l1).abs()
-            } else {
-                (-(g_smooth + l1)).max(0.0)
-            }
-        } else if bj > 0.0 {
-            (g_smooth + l1).abs()
-        } else if bj < 0.0 {
-            (g_smooth - l1).abs()
-        } else {
-            (g_smooth.abs() - l1).max(0.0)
-        };
-
-        if viol > max_viol {
-            max_viol = viol;
-        }
-        if viol > tol {
-            violators.push(j);
-        }
-    }
-    max_viol
+    let view = prob.as_view();
+    recompute_gram_grad_view(&view, coef, g_loss);
 }
 
 fn compute_gram_objective(
@@ -2406,7 +4057,8 @@ fn compute_gram_objective(
     let mut pen = 0.0_f64;
     for (&bj, &gam) in coef.iter().zip(prob.gamma.iter()) {
         if bj != 0.0 {
-            pen += gam * (lam1_eff * bj.abs() + 0.5 * lam2_eff * bj * bj);
+            let (l1, l2) = effective_coord_penalties(lam1_eff, lam2_eff, gam);
+            pen += l1 * bj.abs() + 0.5 * l2 * bj * bj;
         }
     }
     ((quad + pen) * prob.s_b) * prob.coef_scale
@@ -2435,10 +4087,7 @@ fn solve_gram_single_lambda(
     lambda: f64,
     lambda_prev: Option<f64>,
 ) -> (f64, usize, bool) {
-    let p = coef.len();
     let alpha = prob.config.alpha;
-    let tol = prob.config.tol;
-    let max_iter = prob.config.max_iter;
     let (lam1_eff, lam2_eff) = gram_effective_penalties(prob, lambda);
 
     // Extreme-penalty exact zero limit when effective scaled penalty overflows f64.
@@ -2450,141 +4099,16 @@ fn solve_gram_single_lambda(
         return (0.0, 0, true);
     }
 
-    let mut in_strong = vec![false; p];
-    let mut in_active = vec![false; p];
-    let mut strong_set: Vec<usize> = Vec::with_capacity(p);
-    let mut active_set: Vec<usize> = Vec::with_capacity(p);
-
-    if let Some(lam_prev) = lambda_prev
-        && alpha > 0.0
-        && lambda > 0.0
-        && lam_prev >= lambda
-    {
-        let lam1_prev_eff = (lam_prev / prob.s_b) * alpha;
-        let thresh_base = (2.0 * lam1_eff - lam1_prev_eff).max(0.0);
-        for j in 0..p {
-            let gj = prob.gamma[j];
-            let keep = if coef[j] != 0.0 || gj == 0.0 {
-                true
-            } else if prob.config.non_negative {
-                -g_loss[j] >= thresh_base * gj
-            } else {
-                g_loss[j].abs() >= thresh_base * gj
-            };
-            if keep {
-                in_strong[j] = true;
-                strong_set.push(j);
-            }
-            if coef[j] != 0.0 || gj == 0.0 {
-                in_active[j] = true;
-                active_set.push(j);
-            }
+    let strong_thresh = lambda_prev.and_then(|lam_prev| {
+        if alpha > 0.0 && lambda > 0.0 && lam_prev >= lambda {
+            let lam1_prev_eff = (lam_prev / prob.s_b) * alpha;
+            Some((lam1_eff + (lam1_eff - lam1_prev_eff)).max(0.0))
+        } else {
+            None
         }
-    } else {
-        for j in 0..p {
-            in_strong[j] = true;
-            strong_set.push(j);
-            if coef[j] != 0.0 || prob.gamma[j] == 0.0 {
-                in_active[j] = true;
-                active_set.push(j);
-            }
-        }
-    }
-
-    if active_set.is_empty() {
-        for &j in &strong_set {
-            in_active[j] = true;
-            active_set.push(j);
-        }
-    }
-
-    let mut iterations = 0usize;
-    let mut violators = Vec::with_capacity(p);
-    let mut fresh_grad = true;
-
-    while iterations < max_iter {
-        // Phase 1: Cycle over active set until convergence (pure gradient-unit stopping).
-        let mut phase1_any_move = false;
-        loop {
-            if iterations >= max_iter {
-                break;
-            }
-            let mut max_step = 0.0_f64;
-            for &j in &active_set {
-                let d = gram_coordinate_step(prob, coef, g_loss, j, lam1_eff, lam2_eff);
-                if d != 0.0 {
-                    phase1_any_move = true;
-                    let l2 = lam2_eff * prob.gamma[j];
-                    let g_step = (d * (prob.a_diag[j] + l2)).abs();
-                    max_step = max_step.max(g_step);
-                }
-            }
-            iterations += 1;
-            if max_step <= tol * 0.1 {
-                break;
-            }
-        }
-
-        // Phase 2: One sweep over strong set.
-        let mut added_strong = false;
-        if iterations < max_iter {
-            for &j in &strong_set {
-                if !in_active[j] {
-                    let d = gram_coordinate_step(prob, coef, g_loss, j, lam1_eff, lam2_eff);
-                    if d != 0.0 {
-                        in_active[j] = true;
-                        active_set.push(j);
-                        added_strong = true;
-                    }
-                }
-            }
-            if added_strong {
-                iterations += 1;
-                fresh_grad = false;
-                continue;
-            }
-        }
-
-        // Phase 3: Exact O(p^2) gradient refresh and full normalized KKT verification.
-        recompute_gram_grad(prob, coef, g_loss);
-        let max_viol = check_gram_kkt_all(prob, coef, g_loss, lam1_eff, lam2_eff, &mut violators);
-        if max_viol <= tol {
-            return (max_viol, iterations, true);
-        }
-
-        let mut added = false;
-        for &j in &violators {
-            if !in_strong[j] {
-                in_strong[j] = true;
-                strong_set.push(j);
-            }
-            if !in_active[j] {
-                in_active[j] = true;
-                active_set.push(j);
-                added = true;
-            }
-        }
-        if !added {
-            if !phase1_any_move && fresh_grad {
-                // Full active-set pass from exact gradient moved zero coordinates:
-                // e.g. degenerate zero diagonal with non-zero xty and lambda == 0.
-                return (max_viol, iterations, false);
-            }
-            if active_set.is_empty() {
-                for (j, slot) in in_active.iter_mut().enumerate().take(p) {
-                    if !*slot {
-                        *slot = true;
-                        active_set.push(j);
-                    }
-                }
-            }
-        }
-        fresh_grad = true;
-    }
-
-    recompute_gram_grad(prob, coef, g_loss);
-    let max_viol = check_gram_kkt_all(prob, coef, g_loss, lam1_eff, lam2_eff, &mut violators);
-    (max_viol, iterations, max_viol <= tol)
+    });
+    let view = prob.as_view();
+    solve_gram_cd_core(&view, coef, g_loss, lam1_eff, lam2_eff, strong_thresh)
 }
 
 /// Solve ElasticNet ($L_1 + L_2$) directly from $p \times p$ sufficient statistics
@@ -4095,5 +5619,1030 @@ mod tests {
         assert_eq!(std_sub.means, vec![0.0]);
         assert!(std_sub.stds[0] > 0.0 && std_sub.stds[0].is_finite());
         assert!(so_linalg::validate_finite_mat("x_std_sub", std_sub.x.as_ref()).is_ok());
+    }
+
+    fn direct_cd_reference(
+        x: MatRef<'_, f64>,
+        y: &[f64],
+        weights: Option<&[f64]>,
+        lambda: f64,
+        config: &CoordinateDescentConfig,
+    ) -> ElasticNetResult {
+        validate_non_negative("lambda", lambda).unwrap();
+        let (_, _, w_tilde) = validate_elastic_net_inputs(x, y, weights, config).unwrap();
+        solve_elastic_net_cd_direct_validated(x, y, w_tilde.as_deref(), lambda, config).unwrap()
+    }
+
+    fn direct_path_reference(
+        x: MatRef<'_, f64>,
+        y: &[f64],
+        weights: Option<&[f64]>,
+        lambdas: &[f64],
+        config: &CoordinateDescentConfig,
+    ) -> ElasticNetPathResult {
+        let (_, _, w_tilde) = validate_elastic_net_inputs(x, y, weights, config).unwrap();
+        solve_elastic_net_path_direct_validated(x, y, w_tilde.as_deref(), lambdas, config).unwrap()
+    }
+
+    /// Independent two-pass weighted mean `(hi, lo)` and centered values for non-homologous
+    /// test oracles (shares zero solver helpers).
+    fn oracle_two_pass_center(vals: &[f64], w: &[f64]) -> (f64, f64, Vec<f64>) {
+        let mut active_min = f64::INFINITY;
+        let mut active_max = f64::NEG_INFINITY;
+        for (&v, &wi) in vals.iter().zip(w.iter()) {
+            if wi > 0.0 {
+                active_min = active_min.min(v);
+                active_max = active_max.max(v);
+            }
+        }
+        if active_min == active_max {
+            return (active_min, 0.0, vec![0.0_f64; vals.len()]);
+        }
+        let mu_hi = compensated_dot(w, vals).unwrap();
+        let mut centered: Vec<f64> = vals.iter().map(|&v| v - mu_hi).collect();
+        let mu_lo = compensated_dot(w, &centered).unwrap();
+        if mu_lo != 0.0 {
+            for v in &mut centered {
+                *v -= mu_lo;
+            }
+        }
+        (mu_hi, mu_lo, centered)
+    }
+
+    fn oracle_norm_weights(n: usize, weights: Option<&[f64]>) -> Vec<f64> {
+        match weights {
+            Some(raw) => {
+                let s: f64 = raw.iter().sum();
+                raw.iter().map(|&wi| wi / s).collect()
+            }
+            None => vec![1.0 / (n as f64); n],
+        }
+    }
+
+    /// Independent first-principles subgradient KKT, intercept optimality, and penalized
+    /// objective verifier (shares zero solver helpers, Gram logic, or screening heuristics).
+    fn verify_independent_kkt_and_objective(
+        x: MatRef<'_, f64>,
+        y: &[f64],
+        weights: Option<&[f64]>,
+        lambda: f64,
+        config: &CoordinateDescentConfig,
+        res: &ElasticNetResult,
+        label: &str,
+    ) {
+        let n = x.nrows();
+        let p = x.ncols();
+        let w = oracle_norm_weights(n, weights);
+
+        let mut x_eff = vec![vec![0.0_f64; n]; p];
+        let (y_eff, y_hi, y_lo, x_hi, x_lo) = if config.fit_intercept {
+            let (yh, yl, yc) = oracle_two_pass_center(y, &w);
+            let mut xh = vec![0.0_f64; p];
+            let mut xl = vec![0.0_f64; p];
+            for (j, ((mh_slot, ml_slot), col_dst)) in xh
+                .iter_mut()
+                .zip(xl.iter_mut())
+                .zip(x_eff.iter_mut())
+                .enumerate()
+            {
+                let col: Vec<f64> = (0..n).map(|i| x[(i, j)]).collect();
+                let (mh, ml, cc) = oracle_two_pass_center(&col, &w);
+                *mh_slot = mh;
+                *ml_slot = ml;
+                *col_dst = cc;
+            }
+            (yc, yh, yl, xh, xl)
+        } else {
+            for (j, col_dst) in x_eff.iter_mut().enumerate() {
+                for (i, slot) in col_dst.iter_mut().enumerate() {
+                    *slot = x[(i, j)];
+                }
+            }
+            (y.to_vec(), 0.0, 0.0, vec![0.0; p], vec![0.0; p])
+        };
+
+        if config.fit_intercept {
+            let expected_int = (y_hi - compensated_dot(&x_hi, &res.coef).unwrap())
+                + (y_lo - compensated_dot(&x_lo, &res.coef).unwrap());
+            let int_scale = y_hi.abs()
+                + x_hi
+                    .iter()
+                    .zip(res.coef.iter())
+                    .map(|(&m, &b)| (m * b).abs())
+                    .sum::<f64>();
+            let int_tol = 64.0 * f64::EPSILON * int_scale.max(1.0) + 1e-11;
+            assert!(
+                (res.intercept - expected_int).abs() <= int_tol,
+                "{label}: independent intercept mismatch {:.3e} > {int_tol:.3e} (got={}, expected={})",
+                (res.intercept - expected_int).abs(),
+                res.intercept,
+                expected_int
+            );
+        } else {
+            assert_eq!(res.intercept, 0.0, "{label}: intercept must be 0.0");
+        }
+
+        let mut resid = y_eff;
+        for (j, &bj) in res.coef.iter().enumerate() {
+            if bj != 0.0 {
+                for (r, &xij) in resid.iter_mut().zip(x_eff[j].iter()) {
+                    *r -= bj * xij;
+                }
+            }
+        }
+
+        let wr: Vec<f64> = w
+            .iter()
+            .zip(resid.iter())
+            .map(|(&wi, &ri)| wi * ri)
+            .collect();
+        let mut max_kkt = 0.0_f64;
+        let mut pen = 0.0_f64;
+        for (j, (&bj, x_col)) in res.coef.iter().zip(x_eff.iter()).enumerate() {
+            if config.non_negative {
+                assert!(bj >= 0.0, "{label}: non-negative violation coef[{j}]={bj}");
+            }
+            let gj = config.penalty_factors.as_ref().map_or(1.0, |pf| pf[j]);
+            let l1 = lambda * config.alpha * gj;
+            let l2 = lambda * (1.0 - config.alpha) * gj;
+            let g_loss = -compensated_dot(x_col, &wr).unwrap();
+            let g_smooth = g_loss + l2 * bj;
+            let viol = if config.non_negative {
+                if bj > 0.0 {
+                    (g_smooth + l1).abs()
+                } else {
+                    (-(g_smooth + l1)).max(0.0)
+                }
+            } else if bj > 0.0 {
+                (g_smooth + l1).abs()
+            } else if bj < 0.0 {
+                (g_smooth - l1).abs()
+            } else {
+                (g_smooth.abs() - l1).max(0.0)
+            };
+            max_kkt = max_kkt.max(viol);
+            pen += l1 * bj.abs() + 0.5 * l2 * bj * bj;
+        }
+
+        let kkt_bound = config.tol * 1.1 + 1e-14;
+        assert!(
+            max_kkt <= kkt_bound,
+            "{label}: independent KKT violation {max_kkt:.3e} > {kkt_bound:.3e} (reported={:.3e})",
+            res.max_kkt_violation
+        );
+
+        let expected_obj = 0.5 * compensated_dot(&wr, &resid).unwrap() + pen;
+        let obj_tol = (config.tol * 100.0).max(1e-11) * expected_obj.abs().max(1.0);
+        assert!(
+            (res.objective - expected_obj).abs() <= obj_tol,
+            "{label}: independent objective mismatch {:.3e} > {obj_tol:.3e} (got={}, expected={})",
+            (res.objective - expected_obj).abs(),
+            res.objective,
+            expected_obj
+        );
+    }
+
+    /// Genuinely non-homologous textbook full-sweep cyclic coordinate descent oracle:
+    /// no Gram matrix, no strong rules, no active-set screening, and independent two-pass
+    /// centering when `fit_intercept == true`.
+    fn naive_textbook_enet_cd(
+        x: MatRef<'_, f64>,
+        y: &[f64],
+        weights: Option<&[f64]>,
+        lambda: f64,
+        config: &CoordinateDescentConfig,
+    ) -> (f64, Vec<f64>, f64) {
+        let n = x.nrows();
+        let p = x.ncols();
+        let w = oracle_norm_weights(n, weights);
+
+        let mut x_cols = vec![vec![0.0_f64; n]; p];
+        let (y_eff, y_hi, y_lo, x_hi, x_lo) = if config.fit_intercept {
+            let (yh, yl, yc) = oracle_two_pass_center(y, &w);
+            let mut xh = vec![0.0_f64; p];
+            let mut xl = vec![0.0_f64; p];
+            for j in 0..p {
+                let col: Vec<f64> = (0..n).map(|i| x[(i, j)]).collect();
+                let (mh, ml, cc) = oracle_two_pass_center(&col, &w);
+                xh[j] = mh;
+                xl[j] = ml;
+                x_cols[j] = cc;
+            }
+            (yc, yh, yl, xh, xl)
+        } else {
+            for j in 0..p {
+                for i in 0..n {
+                    x_cols[j][i] = x[(i, j)];
+                }
+            }
+            (y.to_vec(), 0.0, 0.0, vec![0.0; p], vec![0.0; p])
+        };
+
+        let a_diag: Vec<f64> = (0..p)
+            .map(|j| {
+                w.iter()
+                    .zip(x_cols[j].iter())
+                    .map(|(&wi, &v)| wi * v * v)
+                    .sum::<f64>()
+            })
+            .collect();
+        let mut beta = vec![0.0_f64; p];
+        let mut resid = y_eff.clone();
+        let target_tol = config.tol * 0.25;
+
+        for iter in 0..config.max_iter {
+            let mut max_step = 0.0_f64;
+            for j in 0..p {
+                let gj = config.penalty_factors.as_ref().map_or(1.0, |pf| pf[j]);
+                let l1 = lambda * config.alpha * gj;
+                let l2 = lambda * (1.0 - config.alpha) * gj;
+                let denom = a_diag[j] + l2;
+                let old = beta[j];
+                let new_val = if denom > 0.0 {
+                    let corr: f64 = w
+                        .iter()
+                        .zip(x_cols[j].iter())
+                        .zip(resid.iter())
+                        .map(|((&wi, &xij), &ri)| wi * xij * ri)
+                        .sum();
+                    let z = corr + a_diag[j] * old;
+                    let shrunken = if config.non_negative {
+                        (z - l1).max(0.0)
+                    } else if z > l1 {
+                        z - l1
+                    } else if z < -l1 {
+                        z + l1
+                    } else {
+                        0.0
+                    };
+                    shrunken / denom
+                } else {
+                    0.0
+                };
+                let delta = new_val - old;
+                if delta != 0.0 {
+                    beta[j] = new_val;
+                    for (r, &xij) in resid.iter_mut().zip(x_cols[j].iter()) {
+                        *r -= delta * xij;
+                    }
+                    max_step = max_step.max(delta.abs() * denom);
+                }
+            }
+
+            if max_step <= target_tol || iter % 64 == 63 {
+                resid.copy_from_slice(&y_eff);
+                for (j, &bj) in beta.iter().enumerate() {
+                    if bj != 0.0 {
+                        for (r, &xij) in resid.iter_mut().zip(x_cols[j].iter()) {
+                            *r -= bj * xij;
+                        }
+                    }
+                }
+                let mut max_viol = 0.0_f64;
+                for j in 0..p {
+                    let gj = config.penalty_factors.as_ref().map_or(1.0, |pf| pf[j]);
+                    let l1 = lambda * config.alpha * gj;
+                    let l2 = lambda * (1.0 - config.alpha) * gj;
+                    let g_loss: f64 = -w
+                        .iter()
+                        .zip(x_cols[j].iter())
+                        .zip(resid.iter())
+                        .map(|((&wi, &xij), &ri)| wi * xij * ri)
+                        .sum::<f64>();
+                    let s = g_loss + l2 * beta[j];
+                    let v = if config.non_negative {
+                        if beta[j] > 0.0 {
+                            (s + l1).abs()
+                        } else {
+                            (-(s + l1)).max(0.0)
+                        }
+                    } else if beta[j] > 0.0 {
+                        (s + l1).abs()
+                    } else if beta[j] < 0.0 {
+                        (s - l1).abs()
+                    } else {
+                        (s.abs() - l1).max(0.0)
+                    };
+                    max_viol = max_viol.max(v);
+                }
+                if max_viol <= target_tol {
+                    break;
+                }
+            }
+        }
+
+        let intercept = if config.fit_intercept {
+            (y_hi - compensated_dot(&x_hi, &beta).unwrap())
+                + (y_lo - compensated_dot(&x_lo, &beta).unwrap())
+        } else {
+            0.0
+        };
+        let mut pen = 0.0_f64;
+        for (j, &bj) in beta.iter().enumerate() {
+            let gj = config.penalty_factors.as_ref().map_or(1.0, |pf| pf[j]);
+            pen += lambda * config.alpha * gj * bj.abs()
+                + 0.5 * lambda * (1.0 - config.alpha) * gj * bj * bj;
+        }
+        let mse: f64 = 0.5
+            * w.iter()
+                .zip(resid.iter())
+                .map(|(&wi, &ri)| wi * ri * ri)
+                .sum::<f64>();
+        (intercept, beta, mse + pen)
+    }
+
+    fn assert_enet_close(got: &ElasticNetResult, want: &ElasticNetResult, tol: f64, label: &str) {
+        assert!(
+            got.converged,
+            "{label}: fast solver failed to converge (kkt={:.3e})",
+            got.max_kkt_violation
+        );
+        assert!(
+            want.converged,
+            "{label}: direct solver failed to converge (kkt={:.3e})",
+            want.max_kkt_violation
+        );
+        assert!(
+            (got.intercept - want.intercept).abs() <= tol,
+            "{label}: intercept diff {:.3e} > {tol:.1e} (got={}, want={})",
+            (got.intercept - want.intercept).abs(),
+            got.intercept,
+            want.intercept
+        );
+        let max_coef_diff = got
+            .coef
+            .iter()
+            .zip(want.coef.iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_coef_diff <= tol,
+            "{label}: coef max_diff {:.3e} > {tol:.1e}",
+            max_coef_diff
+        );
+        assert!(
+            (got.objective - want.objective).abs() <= tol * want.objective.abs().max(1.0),
+            "{label}: objective diff {:.3e} (got={}, want={})",
+            (got.objective - want.objective).abs(),
+            got.objective,
+            want.objective
+        );
+    }
+
+    #[test]
+    fn fast_gram_cd_matches_direct_residual_cd_on_well_conditioned_both_layouts() {
+        let n = 160usize;
+        let p = 18usize;
+        let mut row_data = Vec::with_capacity(n * p);
+        let mut y = Vec::with_capacity(n);
+        let mut weights = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = (i as f64) * 0.13 + 0.07;
+            let mut row = [0.0_f64; 18];
+            for (j, slot) in row.iter_mut().enumerate() {
+                let jf = (j + 1) as f64;
+                *slot = (t * jf * 0.37 + jf * 0.5).sin() + 0.35 * (t * (jf * 0.23 + 0.11)).cos();
+            }
+            row_data.extend_from_slice(&row);
+            let yi = 1.75 + 2.2 * row[0] - 1.6 * row[1] + 0.95 * row[4] - 0.7 * row[9]
+                + 0.25 * (t * 3.1).sin();
+            y.push(yi);
+            weights.push(if i % 17 == 0 {
+                0.0
+            } else {
+                0.4 + ((i * 7) % 11) as f64 * 0.25
+            });
+        }
+        let x_rm = so_linalg::mat_ref_row_major(&row_data, n, p).unwrap();
+        let x_cm = mat_from_row_major(&row_data, n, p).unwrap();
+
+        let mut pf = vec![1.0_f64; p];
+        pf[0] = 0.0; // Unpenalized feature
+        pf[3] = 2.5;
+
+        let configs = [
+            (
+                "lasso_int",
+                0.08,
+                None,
+                CoordinateDescentConfig {
+                    alpha: 1.0,
+                    fit_intercept: true,
+                    non_negative: false,
+                    max_iter: 20_000,
+                    tol: 1e-12,
+                    penalty_factors: None,
+                },
+            ),
+            (
+                "enet_int_tol1e-8",
+                0.05,
+                None,
+                CoordinateDescentConfig {
+                    alpha: 0.5,
+                    fit_intercept: true,
+                    non_negative: false,
+                    max_iter: 20_000,
+                    tol: 1e-8,
+                    penalty_factors: None,
+                },
+            ),
+            (
+                "ridge_int",
+                0.25,
+                None,
+                CoordinateDescentConfig {
+                    alpha: 0.0,
+                    fit_intercept: true,
+                    non_negative: false,
+                    max_iter: 20_000,
+                    tol: 1e-12,
+                    penalty_factors: None,
+                },
+            ),
+            (
+                "enet_no_int_nn",
+                0.06,
+                None,
+                CoordinateDescentConfig {
+                    alpha: 0.7,
+                    fit_intercept: false,
+                    non_negative: true,
+                    max_iter: 20_000,
+                    tol: 1e-12,
+                    penalty_factors: None,
+                },
+            ),
+            (
+                "weighted_with_zeros_pf",
+                0.10,
+                Some(weights.as_slice()),
+                CoordinateDescentConfig {
+                    alpha: 0.6,
+                    fit_intercept: true,
+                    non_negative: false,
+                    max_iter: 20_000,
+                    tol: 1e-12,
+                    penalty_factors: Some(pf),
+                },
+            ),
+            (
+                "above_lambda_max",
+                50.0,
+                None,
+                CoordinateDescentConfig {
+                    alpha: 0.8,
+                    fit_intercept: true,
+                    non_negative: false,
+                    max_iter: 10_000,
+                    tol: 1e-12,
+                    penalty_factors: None,
+                },
+            ),
+        ];
+
+        for (label, lam, w_opt, cfg) in configs {
+            let tol_cmp = if cfg.tol <= 1e-11 { 1e-10 } else { 1e-7 };
+            let got_rm = solve_elastic_net_cd(x_rm, &y, w_opt, lam, &cfg).unwrap();
+            let got_cm = solve_elastic_net_cd(x_cm.as_ref(), &y, w_opt, lam, &cfg).unwrap();
+            let direct = direct_cd_reference(x_cm.as_ref(), &y, w_opt, lam, &cfg);
+            assert_enet_close(&got_rm, &direct, tol_cmp, label);
+            assert_enet_close(&got_cm, &direct, tol_cmp, label);
+            assert_enet_close(&got_rm, &got_cm, 1e-11, label);
+            verify_independent_kkt_and_objective(x_rm, &y, w_opt, lam, &cfg, &got_rm, label);
+            verify_independent_kkt_and_objective(
+                x_cm.as_ref(),
+                &y,
+                w_opt,
+                lam,
+                &cfg,
+                &got_cm,
+                label,
+            );
+            if label == "above_lambda_max" {
+                assert!(got_rm.coef.iter().all(|&b| b == 0.0));
+            }
+        }
+
+        // Regularization path parity (Gram path vs direct path, C-order and F-order).
+        let cfg_path = CoordinateDescentConfig {
+            alpha: 0.5,
+            fit_intercept: true,
+            non_negative: false,
+            max_iter: 20_000,
+            tol: 1e-11,
+            penalty_factors: None,
+        };
+        let lmax = compute_lambda_max(x_rm, &y, Some(&weights), &cfg_path).unwrap();
+        let path_lams: Vec<f64> = (0..8)
+            .map(|k| lmax * (0.02_f64).powf((k as f64) / 7.0))
+            .collect();
+        let fast_path_rm =
+            solve_elastic_net_path(x_rm, &y, Some(&weights), &path_lams, &cfg_path).unwrap();
+        let fast_path_cm =
+            solve_elastic_net_path(x_cm.as_ref(), &y, Some(&weights), &path_lams, &cfg_path)
+                .unwrap();
+        let direct_path =
+            direct_path_reference(x_cm.as_ref(), &y, Some(&weights), &path_lams, &cfg_path);
+        for k in 0..path_lams.len() {
+            assert!(fast_path_rm.converged[k] && fast_path_cm.converged[k]);
+            assert!((fast_path_rm.intercepts[k] - direct_path.intercepts[k]).abs() < 1e-10);
+            assert!((fast_path_cm.intercepts[k] - direct_path.intercepts[k]).abs() < 1e-10);
+            for j in 0..p {
+                assert!((fast_path_rm.coefs[k][j] - direct_path.coefs[k][j]).abs() < 1e-10);
+                assert!((fast_path_cm.coefs[k][j] - direct_path.coefs[k][j]).abs() < 1e-10);
+            }
+        }
+    }
+
+    #[test]
+    fn fast_gram_cd_adversarial_zero_constant_shifted_collinear_extreme_and_wide() {
+        // 1. Zero column, non-dyadic constant column [1/3; n], and +1e7 shifted columns
+        //    (triggers shift-invariant explicit centering path).
+        let n = 80usize;
+        let p = 6usize;
+        let shift = 1.0e7_f64;
+        let mut base_row = Vec::with_capacity(n * p);
+        let mut shifted_row = Vec::with_capacity(n * p);
+        let mut quantized_base_row = Vec::with_capacity(n * p);
+        let mut y_base = Vec::with_capacity(n);
+        let mut y_shifted = Vec::with_capacity(n);
+        let mut y_quantized_base = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = (i as f64) * 0.2 - 8.0;
+            let c0 = (t * 0.5).sin();
+            let c1 = (t * 0.9).cos();
+            let c2 = 0.0; // exact zero column
+            let c3 = 1.0 / 3.0; // exact non-dyadic constant column
+            let c4 = 0.4 * c0 - 0.5 * c1 + 0.3 * (t * 1.3).sin();
+            let c5 = (t * 0.35).cos();
+            let s0 = c0 + shift;
+            let s1 = c1 - shift;
+            let s4 = c4 + shift;
+            base_row.extend_from_slice(&[c0, c1, c2, c3, c4, c5]);
+            shifted_row.extend_from_slice(&[s0, s1, c2, c3, s4, c5]);
+            // Exact unshifted counterpart of the f64-quantized shifted inputs (since ulp(1e7) ~ 1.86e-9).
+            quantized_base_row.extend_from_slice(&[s0 - shift, s1 + shift, c2, c3, s4 - shift, c5]);
+            let yi = 2.0 + 1.5 * c0 - 1.2 * c1 + 0.8 * c4 + 0.1 * (t * 2.1).sin();
+            let ys = yi + 5.0e6;
+            y_base.push(yi);
+            y_shifted.push(ys);
+            y_quantized_base.push(ys - 5.0e6);
+        }
+        let x_base = so_linalg::mat_ref_row_major(&base_row, n, p).unwrap();
+        let x_shifted = so_linalg::mat_ref_row_major(&shifted_row, n, p).unwrap();
+        let x_quantized_base = so_linalg::mat_ref_row_major(&quantized_base_row, n, p).unwrap();
+        let cfg = CoordinateDescentConfig {
+            alpha: 0.5,
+            fit_intercept: true,
+            non_negative: false,
+            max_iter: 20_000,
+            tol: 1e-11,
+            penalty_factors: None,
+        };
+        let res_base = solve_elastic_net_cd(x_base, &y_base, None, 0.05, &cfg).unwrap();
+        let res_direct = direct_cd_reference(x_base, &y_base, None, 0.05, &cfg);
+        assert_enet_close(&res_base, &res_direct, 1e-10, "zero_and_const_col");
+        assert_eq!(res_base.coef[2], 0.0);
+        assert_eq!(res_base.coef[3], 0.0);
+
+        let res_qbase =
+            solve_elastic_net_cd(x_quantized_base, &y_quantized_base, None, 0.05, &cfg).unwrap();
+        let res_shifted = solve_elastic_net_cd(x_shifted, &y_shifted, None, 0.05, &cfg).unwrap();
+        assert!(res_shifted.converged);
+        assert_eq!(res_shifted.coef[2], 0.0);
+        assert_eq!(res_shifted.coef[3], 0.0);
+        verify_independent_kkt_and_objective(
+            x_shifted,
+            &y_shifted,
+            None,
+            0.05,
+            &cfg,
+            &res_shifted,
+            "shifted_non_dyadic",
+        );
+        for j in 0..p {
+            assert!(
+                (res_shifted.coef[j] - res_qbase.coef[j]).abs() < 1e-10,
+                "exact shift invariance failed at col {j}: shifted={} vs qbase={}",
+                res_shifted.coef[j],
+                res_qbase.coef[j]
+            );
+            assert!(
+                (res_shifted.coef[j] - res_base.coef[j]).abs() < 1e-9,
+                "quantized shift bound exceeded at col {j}: shifted={} vs base={}",
+                res_shifted.coef[j],
+                res_base.coef[j]
+            );
+        }
+
+        // 2. Strongly collinear columns (x1 = x0 + 1e-7 * z) with both regularized and tiny lambda
+        //    (verifies automatic a posteriori residual polishing when Gram rounding bound triggers).
+        let n_col = 100usize;
+        let p_col = 5usize;
+        let mut col_data = Vec::with_capacity(n_col * p_col);
+        let mut y_col = Vec::with_capacity(n_col);
+        for i in 0..n_col {
+            let t = (i as f64) * 0.17;
+            let x0 = (t * 0.8).sin();
+            let z = (t * 1.9).cos();
+            let x1 = x0 + 1.0e-7 * z;
+            let x2 = (t * 0.4).cos();
+            let x3 = 0.5 * x0 + 0.5 * x2 + 1.0e-7 * (t * 2.7).sin();
+            let x4 = (t * 1.3).sin();
+            col_data.extend_from_slice(&[x0, x1, x2, x3, x4]);
+            y_col.push(1.0 + 2.0 * x0 - 0.5 * x2 + 0.7 * x4 + 0.05 * z);
+        }
+        let x_coll = so_linalg::mat_ref_row_major(&col_data, n_col, p_col).unwrap();
+        for &lam in &[0.05_f64, 0.005] {
+            let cfg_coll = CoordinateDescentConfig {
+                alpha: 0.5,
+                fit_intercept: true,
+                non_negative: false,
+                max_iter: 50_000,
+                tol: 1e-13,
+                penalty_factors: None,
+            };
+            let got = solve_elastic_net_cd(x_coll, &y_col, None, lam, &cfg_coll).unwrap();
+            let want = direct_cd_reference(x_coll, &y_col, None, lam, &cfg_coll);
+            assert_enet_close(&got, &want, 1e-10, "collinear");
+        }
+
+        // 3. Noiseless exact fit at lambda = 0 (exercises exact residual MSE fallback).
+        let mut y_exact = Vec::with_capacity(n);
+        let mut fullrank_row = Vec::with_capacity(n * 4);
+        for i in 0..n {
+            let base = i * p;
+            let (c0, c1, c4, c5) = (
+                base_row[base],
+                base_row[base + 1],
+                base_row[base + 4],
+                base_row[base + 5],
+            );
+            fullrank_row.extend_from_slice(&[c0, c1, c4, c5]);
+            y_exact.push(1.25 + 2.0 * c0 - 1.5 * c1 + 0.5 * c5);
+        }
+        let cfg_ols = CoordinateDescentConfig {
+            alpha: 1.0,
+            fit_intercept: true,
+            non_negative: false,
+            max_iter: 20_000,
+            tol: 1e-12,
+            penalty_factors: None,
+        };
+        // 3a. With constant column c3 = 1/3 at lambda = 0, centered Gram CD puts exact 0 on
+        //     zero/constant columns and recovers the canonical true intercept (1.25), whereas
+        //     uncentered direct CD may split intercept + coef[3]/3 arbitrarily (same objective 0).
+        let got_ols = solve_elastic_net_cd(x_base, &y_exact, None, 0.0, &cfg_ols).unwrap();
+        let want_ols = direct_cd_reference(x_base, &y_exact, None, 0.0, &cfg_ols);
+        assert!(got_ols.converged && want_ols.converged);
+        assert!((got_ols.intercept - 1.25).abs() < 1e-11);
+        assert_eq!(got_ols.coef[2], 0.0);
+        assert_eq!(got_ols.coef[3], 0.0);
+        let expected_ols_coef = [2.0, -1.5, 0.0, 0.0, 0.0, 0.5];
+        for (j, (&got_j, &exp_j)) in got_ols
+            .coef
+            .iter()
+            .zip(expected_ols_coef.iter())
+            .enumerate()
+        {
+            assert!(
+                (got_j - exp_j).abs() < 1e-11,
+                "noiseless_ols_const_col: coef[{j}] got={got_j} expected={exp_j}"
+            );
+        }
+        assert!(got_ols.objective >= 0.0 && got_ols.objective < 1e-20);
+        assert!(want_ols.objective >= 0.0 && want_ols.objective < 1e-20);
+        assert!(((want_ols.intercept + want_ols.coef[3] / 3.0) - got_ols.intercept).abs() < 1e-10);
+        verify_independent_kkt_and_objective(
+            x_base,
+            &y_exact,
+            None,
+            0.0,
+            &cfg_ols,
+            &got_ols,
+            "noiseless_ols_const_col",
+        );
+
+        // 3b. Full-rank design without constant column has a unique lambda = 0 OLS solution.
+        let x_fullrank = so_linalg::mat_ref_row_major(&fullrank_row, n, 4).unwrap();
+        let got_ols_fr = solve_elastic_net_cd(x_fullrank, &y_exact, None, 0.0, &cfg_ols).unwrap();
+        let want_ols_fr = direct_cd_reference(x_fullrank, &y_exact, None, 0.0, &cfg_ols);
+        assert_enet_close(&got_ols_fr, &want_ols_fr, 1e-10, "noiseless_ols_fullrank");
+        assert!(got_ols_fr.objective >= 0.0 && got_ols_fr.objective < 1e-20);
+        verify_independent_kkt_and_objective(
+            x_fullrank,
+            &y_exact,
+            None,
+            0.0,
+            &cfg_ols,
+            &got_ols_fr,
+            "noiseless_ols_fullrank",
+        );
+
+        // 4. Extreme scales (1e-140 and 1e140 trigger direct fallback cleanly, plus mixed 1e4/1e-4).
+        let x_small =
+            mat_from_row_major(&[1.0, -0.5, 2.0, 1.0, -1.0, 2.0, 0.5, -1.5], 4, 2).unwrap();
+        let y_small = [1.5, 3.0, -0.5, 0.25];
+        for &scale in &[1.0e-140_f64, 1.0e140_f64] {
+            let x_ext = Mat::from_fn(4, 2, |i, j| x_small[(i, j)] * scale);
+            let y_ext: Vec<f64> = y_small.iter().map(|&v| v * scale).collect();
+            let cfg_ext = CoordinateDescentConfig {
+                alpha: 0.5,
+                fit_intercept: false,
+                non_negative: false,
+                max_iter: 20_000,
+                tol: 1e-10 * scale * scale,
+                penalty_factors: None,
+            };
+            let res_ext =
+                solve_elastic_net_cd(x_ext.as_ref(), &y_ext, None, 0.1 * scale * scale, &cfg_ext)
+                    .unwrap();
+            assert!(res_ext.converged);
+            assert!(res_ext.coef.iter().all(|v| v.is_finite()));
+            assert_eq!(res_ext.intercept, 0.0);
+        }
+
+        // Mixed column scales (1e4 vs 1e-4) in tall-skinny Gram regime.
+        let mut mixed_row = Vec::with_capacity(n * 4);
+        let mut y_mixed = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = (i as f64) * 0.15;
+            let m0 = 1.0e4 * (t * 0.7).sin();
+            let m1 = 1.0e-4 * (t * 1.1).cos();
+            let m2 = (t * 0.5).cos();
+            let m3 = 1.0e2 * (t * 1.7).sin();
+            mixed_row.extend_from_slice(&[m0, m1, m2, m3]);
+            y_mixed.push(0.5 + 1.0e-4 * m0 + 1.0e4 * m1 - 0.8 * m2);
+        }
+        let x_mixed = so_linalg::mat_ref_row_major(&mixed_row, n, 4).unwrap();
+        let cfg_mixed = CoordinateDescentConfig {
+            alpha: 0.5,
+            fit_intercept: true,
+            non_negative: false,
+            max_iter: 20_000,
+            tol: 1e-11,
+            penalty_factors: None,
+        };
+        let got_mixed = solve_elastic_net_cd(x_mixed, &y_mixed, None, 0.02, &cfg_mixed).unwrap();
+        let want_mixed = direct_cd_reference(x_mixed, &y_mixed, None, 0.02, &cfg_mixed);
+        assert_enet_close(&got_mixed, &want_mixed, 1e-10, "mixed_scale");
+
+        // 5. High-dimensional wide regime (p > n) across both C-order and F-order.
+        let n_w = 25usize;
+        let p_w = 70usize;
+        let mut wide_row = Vec::with_capacity(n_w * p_w);
+        let mut y_wide = Vec::with_capacity(n_w);
+        for i in 0..n_w {
+            let t = (i as f64) * 0.21;
+            let mut row = vec![0.0_f64; p_w];
+            for (j, slot) in row.iter_mut().enumerate() {
+                *slot = (t * ((j + 1) as f64) * 0.31 + (j as f64) * 0.7).sin();
+            }
+            wide_row.extend_from_slice(&row);
+            y_wide.push(1.0 + 1.8 * row[0] - 1.2 * row[5] + 0.9 * row[12]);
+        }
+        let x_wide_rm = so_linalg::mat_ref_row_major(&wide_row, n_w, p_w).unwrap();
+        let x_wide_cm = mat_from_row_major(&wide_row, n_w, p_w).unwrap();
+        let cfg_wide = CoordinateDescentConfig {
+            alpha: 0.8,
+            fit_intercept: true,
+            non_negative: false,
+            max_iter: 20_000,
+            tol: 1e-11,
+            penalty_factors: None,
+        };
+        let got_wide_rm = solve_elastic_net_cd(x_wide_rm, &y_wide, None, 0.15, &cfg_wide).unwrap();
+        let got_wide_cm =
+            solve_elastic_net_cd(x_wide_cm.as_ref(), &y_wide, None, 0.15, &cfg_wide).unwrap();
+        assert_enet_close(&got_wide_rm, &got_wide_cm, 1e-12, "wide_c_vs_f");
+
+        // 6. Non-finite x in Gram regime rejects with canonical column-major NonFiniteInput index.
+        let mut bad_row = base_row.clone();
+        // Put NaN at (row=3, col=1) -> canonical col-major index = 1 * n + 3.
+        bad_row[3 * p + 1] = f64::NAN;
+        let x_bad_rm = so_linalg::mat_ref_row_major(&bad_row, n, p).unwrap();
+        assert!(matches!(
+            solve_elastic_net_cd(x_bad_rm, &y_base, None, 0.05, &cfg),
+            Err(SoError::NonFiniteInput { name, index }) if name == "x" && index == n + 3
+        ));
+    }
+
+    #[test]
+    fn fast_gram_cd_shifted_1e7_tight_tol_1e_13_centered_polish_regression() {
+        // Regression for centered residual-space polish under +1e7 shifts and tol = 1e-13
+        // (guarantees Gram rounding bound > tol triggers polish across both C-order & F-order,
+        // unweighted & weighted with zeros, single-lambda & path, plus collinear polish loops).
+        let n = 80usize;
+        let p = 6usize;
+        let x_shift = 1.0e7_f64;
+        let y_shift = 5.0e6_f64;
+
+        // Exact dyadic features (multiples of 0.125 = 2^-3) so x + 1e7 is 0-ULP exact in f64.
+        let mut base_row = Vec::with_capacity(n * p);
+        let mut shifted_row = Vec::with_capacity(n * p);
+        let mut y_base = Vec::with_capacity(n);
+        let mut y_shifted = Vec::with_capacity(n);
+        let mut weights = Vec::with_capacity(n);
+        for i in 0..n {
+            let k0 = ((i as isize * 7) % 33) - 16;
+            let k1 = ((i as isize * 11 + 5) % 31) - 15;
+            let k4 = ((i as isize * 13 + 3) % 29) - 14;
+            let k5 = ((i as isize * 17 + 7) % 27) - 13;
+            let c0 = (k0 as f64) * 0.25;
+            let c1 = (k1 as f64) * 0.25;
+            let c2 = 0.0; // exact zero column
+            let c3 = 1.0 / 3.0; // exact non-dyadic constant column
+            let c4 = 0.5 * c0 - 0.5 * c1 + (k4 as f64) * 0.125;
+            let c5 = (k5 as f64) * 0.25;
+            let noise = (((i as isize * 19 + 1) % 9) - 4) as f64 * 0.125;
+
+            base_row.extend_from_slice(&[c0, c1, c2, c3, c4, c5]);
+            shifted_row.extend_from_slice(&[c0 + x_shift, c1 - x_shift, c2, c3, c4 + x_shift, c5]);
+            let yi = 2.0 + 1.5 * c0 - 1.25 * c1 + 0.75 * c4 + noise;
+            y_base.push(yi);
+            y_shifted.push(yi + y_shift);
+            weights.push(if i % 13 == 0 {
+                0.0
+            } else {
+                0.5 + ((i * 5) % 7) as f64 * 0.25
+            });
+        }
+
+        let x_base_rm = so_linalg::mat_ref_row_major(&base_row, n, p).unwrap();
+        let x_shift_rm = so_linalg::mat_ref_row_major(&shifted_row, n, p).unwrap();
+        let x_shift_cm = mat_from_row_major(&shifted_row, n, p).unwrap();
+
+        let cfg = CoordinateDescentConfig {
+            alpha: 0.5,
+            fit_intercept: true,
+            non_negative: false,
+            max_iter: 30_000,
+            tol: 1e-13,
+            penalty_factors: None,
+        };
+
+        for (w_label, w_opt) in [("unweighted", None), ("weighted", Some(weights.as_slice()))] {
+            let base = solve_elastic_net_cd(x_base_rm, &y_base, w_opt, 0.05, &cfg).unwrap();
+            let got_rm = solve_elastic_net_cd(x_shift_rm, &y_shifted, w_opt, 0.05, &cfg).unwrap();
+            let got_cm =
+                solve_elastic_net_cd(x_shift_cm.as_ref(), &y_shifted, w_opt, 0.05, &cfg).unwrap();
+            let (_, tb_coef, tb_obj) =
+                naive_textbook_enet_cd(x_shift_rm, &y_shifted, w_opt, 0.05, &cfg);
+
+            for (layout, res) in [("C", &got_rm), ("F", &got_cm)] {
+                let tag = format!("shifted_1e7_tol1e-13_{w_label}_{layout}");
+                assert!(
+                    res.converged && res.max_kkt_violation <= 1e-13,
+                    "{tag}: failed to converge to 1e-13 (conv={}, kkt={:.3e})",
+                    res.converged,
+                    res.max_kkt_violation
+                );
+                assert_eq!(res.coef[2], 0.0, "{tag}: zero column must have 0 coef");
+                assert_eq!(res.coef[3], 0.0, "{tag}: constant column must have 0 coef");
+                for j in 0..p {
+                    assert!(
+                        (res.coef[j] - base.coef[j]).abs() < 1e-12,
+                        "{tag}: shift invariance diff at col {j}: {:.3e}",
+                        (res.coef[j] - base.coef[j]).abs()
+                    );
+                    assert!(
+                        (res.coef[j] - tb_coef[j]).abs() < 1e-11,
+                        "{tag}: textbook CD diff at col {j}: {:.3e}",
+                        (res.coef[j] - tb_coef[j]).abs()
+                    );
+                }
+                assert!(
+                    (res.objective - tb_obj).abs() < 1e-11 * tb_obj.abs().max(1.0),
+                    "{tag}: objective diff vs textbook CD: {:.3e}",
+                    (res.objective - tb_obj).abs()
+                );
+                verify_independent_kkt_and_objective(
+                    x_shift_rm, &y_shifted, w_opt, 0.05, &cfg, res, &tag,
+                );
+            }
+        }
+
+        // Regularization path reuse of cached CenteredPolishStore across multiple lambdas.
+        let path_lams = [0.8, 0.25, 0.05, 0.01];
+        let base_path =
+            solve_elastic_net_path(x_base_rm, &y_base, Some(&weights), &path_lams, &cfg).unwrap();
+        let shift_path_rm =
+            solve_elastic_net_path(x_shift_rm, &y_shifted, Some(&weights), &path_lams, &cfg)
+                .unwrap();
+        let shift_path_cm = solve_elastic_net_path(
+            x_shift_cm.as_ref(),
+            &y_shifted,
+            Some(&weights),
+            &path_lams,
+            &cfg,
+        )
+        .unwrap();
+        for (k, &lam) in path_lams.iter().enumerate() {
+            for (layout, path) in [("C", &shift_path_rm), ("F", &shift_path_cm)] {
+                let tag = format!("shifted_1e7_path_{layout}_k{k}");
+                assert!(
+                    path.converged[k] && path.max_kkt_violations[k] <= 1e-13,
+                    "{tag}: path failed to converge (kkt={:.3e})",
+                    path.max_kkt_violations[k]
+                );
+                assert_eq!(path.coefs[k][2], 0.0);
+                assert_eq!(path.coefs[k][3], 0.0);
+                for j in 0..p {
+                    assert!(
+                        (path.coefs[k][j] - base_path.coefs[k][j]).abs() < 1e-12,
+                        "{tag}: coef[{j}] shift diff {:.3e}",
+                        (path.coefs[k][j] - base_path.coefs[k][j]).abs()
+                    );
+                }
+                let step_res = ElasticNetResult {
+                    intercept: path.intercepts[k],
+                    coef: path.coefs[k].clone(),
+                    lambda: lam,
+                    objective: path.objectives[k],
+                    max_kkt_violation: path.max_kkt_violations[k],
+                    iterations: path.iterations[k],
+                    converged: path.converged[k],
+                };
+                verify_independent_kkt_and_objective(
+                    x_shift_rm,
+                    &y_shifted,
+                    Some(&weights),
+                    lam,
+                    &cfg,
+                    &step_res,
+                    &tag,
+                );
+            }
+        }
+
+        // Strongly collinear +1e7-shifted design (x1 = x0 + 2^-20 * z, exact in f64 at +1e7,
+        // Gram cond ~ 10^12) at tol = 1e-13 forces multi-sweep centered residual CD polishing.
+        let n_c = 64usize;
+        let p_c = 4usize;
+        let eps_coll = f64::from_bits((1023u64 - 20) << 52); // exact 2^-20
+        let mut coll_base = Vec::with_capacity(n_c * p_c);
+        let mut coll_shift = Vec::with_capacity(n_c * p_c);
+        let mut yc_base = Vec::with_capacity(n_c);
+        let mut yc_shift = Vec::with_capacity(n_c);
+        for i in 0..n_c {
+            let x0 = (((i as isize * 7) % 33) - 16) as f64 * 0.25;
+            let z = (((i as isize * 13 + 3) % 17) - 8) as f64 * 0.25;
+            let x1 = x0 + eps_coll * z;
+            let x2 = (((i as isize * 11 + 5) % 29) - 14) as f64 * 0.25;
+            let x3 = (((i as isize * 17 + 1) % 25) - 12) as f64 * 0.25;
+            coll_base.extend_from_slice(&[x0, x1, x2, x3]);
+            coll_shift.extend_from_slice(&[x0 + x_shift, x1 + x_shift, x2 - x_shift, x3]);
+            let yi = 1.5 + 2.0 * x0 - 0.75 * x2 + 0.5 * x3 + 0.25 * z;
+            yc_base.push(yi);
+            yc_shift.push(yi + y_shift);
+        }
+        let x_cb = so_linalg::mat_ref_row_major(&coll_base, n_c, p_c).unwrap();
+        let x_cs = so_linalg::mat_ref_row_major(&coll_shift, n_c, p_c).unwrap();
+        let cfg_coll = CoordinateDescentConfig {
+            alpha: 0.5,
+            fit_intercept: true,
+            non_negative: false,
+            max_iter: 50_000,
+            tol: 1e-13,
+            penalty_factors: None,
+        };
+        let res_cb = solve_elastic_net_cd(x_cb, &yc_base, None, 0.05, &cfg_coll).unwrap();
+        let res_cs = solve_elastic_net_cd(x_cs, &yc_shift, None, 0.05, &cfg_coll).unwrap();
+        let (_, tb_coll_coef, tb_coll_obj) =
+            naive_textbook_enet_cd(x_cs, &yc_shift, None, 0.05, &cfg_coll);
+
+        assert!(
+            res_cs.converged && res_cs.max_kkt_violation <= 1e-13,
+            "collinear_shifted_1e7: failed to converge (conv={}, kkt={:.3e})",
+            res_cs.converged,
+            res_cs.max_kkt_violation
+        );
+        for j in 0..p_c {
+            assert!(
+                (res_cs.coef[j] - res_cb.coef[j]).abs() < 1e-10,
+                "collinear_shifted_1e7: shift diff at col {j}: {:.3e}",
+                (res_cs.coef[j] - res_cb.coef[j]).abs()
+            );
+            assert!(
+                (res_cs.coef[j] - tb_coll_coef[j]).abs() < 1e-10,
+                "collinear_shifted_1e7: textbook diff at col {j}: {:.3e}",
+                (res_cs.coef[j] - tb_coll_coef[j]).abs()
+            );
+        }
+        assert!(
+            (res_cs.objective - tb_coll_obj).abs() < 1e-11 * tb_coll_obj.abs().max(1.0),
+            "collinear_shifted_1e7: objective diff {:.3e}",
+            (res_cs.objective - tb_coll_obj).abs()
+        );
+        verify_independent_kkt_and_objective(
+            x_cs,
+            &yc_shift,
+            None,
+            0.05,
+            &cfg_coll,
+            &res_cs,
+            "collinear_shifted_1e7",
+        );
     }
 }

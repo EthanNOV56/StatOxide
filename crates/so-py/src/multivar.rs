@@ -1630,12 +1630,13 @@ fn fit_gmm<'py>(
 
     let (model, labels, resp, scores, new_labels, new_resp) = py
         .detach(|| -> so_core::SoResult<_> {
-            let model = GaussianMixture::fit(xref, n_components, ctype, &cfg)?;
-            let labels = model.predict(xref)?;
-            let resp = model.predict_proba(xref)?;
-            let scores = model.score_samples(xref)?;
+            let (model, labels, resp, scores) =
+                GaussianMixture::fit_and_evaluate(xref, n_components, ctype, &cfg)?;
             let (nl, nr) = match xnref {
-                Some(xn) => (Some(model.predict(xn)?), Some(model.predict_proba(xn)?)),
+                Some(xn) => {
+                    let (nl, nr, _) = model.evaluate(xn)?;
+                    (Some(nl), Some(nr))
+                }
                 None => (None, None),
             };
             Ok((model, labels, resp, scores, nl, nr))

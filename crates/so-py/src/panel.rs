@@ -33,7 +33,8 @@ use so_panel::{
 use crate::arrow_bridge::extract_table;
 use crate::numpy_bridge::{
     Array1F64, Array2F64, extract_cluster_ways, extract_design_2d, extract_usize_vec,
-    mat_to_pyarray2, vec_bool_to_pyarray1, vec_f64_to_pyarray1, vec_usize_to_pyarray1,
+    mat_to_pyarray2, reject_numpy_masked, vec_bool_to_pyarray1, vec_f64_to_pyarray1,
+    vec_usize_to_pyarray1,
 };
 use crate::{
     conf_int_to_dict, conf_ints_to_pylist, hypothesis_test_to_dict, parse_hac_kernel, so_err_to_py,
@@ -42,6 +43,35 @@ use crate::{
 // ============================================================================
 // Parsing & marshaling helpers
 // ============================================================================
+
+/// Fast-path cluster/group extraction for contiguous 1D `int64`/`int32` NumPy arrays,
+/// avoiding intermediate `Vec<i64>` copies and failed 2D/usize probes on the common case.
+fn extract_cluster_ways_fast(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<usize>>> {
+    reject_numpy_masked(obj, "cluster array")?;
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, i64>>()
+        && let Ok(slice) = arr.as_slice()
+    {
+        let mut out = Vec::with_capacity(slice.len());
+        for &v in slice {
+            out.push(usize::try_from(v).map_err(|_| {
+                PyValueError::new_err(format!("expected non-negative integer id, got {v}"))
+            })?);
+        }
+        return Ok(vec![out]);
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, i32>>()
+        && let Ok(slice) = arr.as_slice()
+    {
+        let mut out = Vec::with_capacity(slice.len());
+        for &v in slice {
+            out.push(usize::try_from(v).map_err(|_| {
+                PyValueError::new_err(format!("expected non-negative integer id, got {v}"))
+            })?);
+        }
+        return Ok(vec![out]);
+    }
+    extract_cluster_ways(obj)
+}
 
 /// Extract optional FE group dimensions (allows `None` or empty sequence for 0-way FE).
 pub(crate) fn extract_fe_groups_opt(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Vec<usize>>> {
@@ -53,7 +83,7 @@ pub(crate) fn extract_fe_groups_opt(obj: Option<&Bound<'_, PyAny>>) -> PyResult<
     {
         return Ok(Vec::new());
     }
-    extract_cluster_ways(val)
+    extract_cluster_ways_fast(val)
 }
 
 /// Extract cluster column(s) from either integer array(s) or column name(s) inside a `Table`.
@@ -119,7 +149,7 @@ fn extract_clusters_with_table(
             return Ok(ways);
         }
     }
-    extract_cluster_ways(obj)
+    extract_cluster_ways_fast(obj)
 }
 
 /// Extract time IDs either as a 1D integer array or (when `table` is provided) a column name.

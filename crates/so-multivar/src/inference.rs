@@ -24,10 +24,10 @@ use so_core::{
 };
 use so_dist::{ChiSquared, ContinuousDist, FisherF};
 use so_linalg::{
-    CholeskySolver, Col, LowRankPlusDiag, Mat, MatRef, SymEigSolver, accurate_mean_and_residuals,
-    column_dot, gram_xtwx, inf_norm, l2_norm, mat_axpy_in_place, mat_max_abs, mat_scal_in_place,
-    mirror_lower_to_upper_in_place, solve_lower_in_place, sterbenz_anchor, syr_into, trace,
-    validate_finite_mat,
+    CholeskySolver, Col, LowRankPlusDiag, Mat, MatMut, MatRef, Par, ProductWorkspace, SymEigSolver,
+    column_dot, gram_xtx_with_par, inf_norm, l2_norm, map_error, mat_axpy_in_place, mat_max_abs,
+    mat_ref_col_major, mat_ref_row_major, mat_scal_in_place, mirror_lower_to_upper_in_place,
+    solve_lower_in_place, sterbenz_anchor, syr_into, trace, validate_finite_mat,
 };
 use so_special::{NeumaierSum, logsumexp, norm_sf};
 use so_stats::cov_matrix;
@@ -1234,29 +1234,538 @@ struct GmmRunResult {
     weights: Vec<f64>,
     means: Mat<f64>,
     covariances: Vec<Mat<f64>>,
+    resp_row: Vec<f64>,
+    sample_ll: Vec<f64>,
     log_likelihood: f64,
     entropy: f64,
     iterations: usize,
     converged: bool,
 }
 
-fn kmeans_plus_plus_init(x: MatRef<'_, f64>, k: usize, rng: &mut SoRng) -> Mat<f64> {
-    let n = x.nrows();
-    let p = x.ncols();
-    let mut centers = Mat::<f64>::zeros(k, p);
+/// Zero-copy row-major view of a matrix when input is already strided row-major,
+/// or a single cache-tiled row-major copy for column-major / general strided inputs.
+enum RowMajorData<'a> {
+    Borrowed { data: &'a [f64], stride: usize },
+    Owned { data: Vec<f64>, stride: usize },
+}
+
+impl<'a> RowMajorData<'a> {
+    fn from_mat_ref(x: MatRef<'a, f64>) -> Self {
+        if let Some((data, stride)) = x.try_strided_row_major() {
+            return Self::Borrowed { data, stride };
+        }
+        let n = x.nrows();
+        let p = x.ncols();
+        let mut data = vec![0.0_f64; n * p];
+        if let Some((src, col_stride)) = x.try_strided_col_major() {
+            const TILE_R: usize = 64;
+            let mut r0 = 0usize;
+            while r0 < n {
+                let r1 = (r0 + TILE_R).min(n);
+                for j in 0..p {
+                    let col = &src[j * col_stride + r0..j * col_stride + r1];
+                    for (off, &v) in col.iter().enumerate() {
+                        data[(r0 + off) * p + j] = v;
+                    }
+                }
+                r0 = r1;
+            }
+        } else {
+            for i in 0..n {
+                let row = &mut data[i * p..(i + 1) * p];
+                for (j, slot) in row.iter_mut().enumerate() {
+                    *slot = x[(i, j)];
+                }
+            }
+        }
+        Self::Owned { data, stride: p }
+    }
+
+    #[inline]
+    fn as_parts(&self) -> (&[f64], usize) {
+        match self {
+            Self::Borrowed { data, stride } => (data, *stride),
+            Self::Owned { data, stride } => (data, *stride),
+        }
+    }
+}
+
+/// Deterministic balanced partition of `0..n` into `n_chunks` contiguous ranges.
+#[inline]
+fn chunk_bounds(n: usize, n_chunks: usize, idx: usize) -> (usize, usize) {
+    let base = n / n_chunks;
+    let rem = n % n_chunks;
+    let start = idx * base + idx.min(rem);
+    let len = base + usize::from(idx < rem);
+    (start, start + len)
+}
+
+/// Returns `true` when `v` is exact zero or well inside `linearspan`'s fast-path
+/// ordinary exponent range (`[2^-260, 2^260)` strictly inside `[2^-280, 2^280)`).
+#[inline]
+fn is_ordinary_or_zero(v: f64) -> bool {
+    const ORDINARY_MIN_BITS: u64 = (1023 - 260) << 52;
+    const ORDINARY_MAX_BITS: u64 = (1023 + 260) << 52;
+    let bits = v.to_bits() & (u64::MAX >> 1);
+    bits == 0 || (ORDINARY_MIN_BITS..ORDINARY_MAX_BITS).contains(&bits)
+}
+
+/// Compute $X^\top X$ with an explicit parallelism policy, preserving exact fallback on
+/// bounded subnormal underflow (`< 2^-1075`).
+fn safe_gram_xtx_with_par(x: MatRef<'_, f64>, par: Par) -> SoResult<Mat<f64>> {
+    match gram_xtx_with_par(x, par) {
+        Ok(g) => Ok(g),
+        Err(SoError::NumericalInstability(_)) if mat_max_abs(x)? <= 1e100 => {
+            let n = x.nrows();
+            let p = x.ncols();
+            let mut g = Mat::<f64>::zeros(p, p);
+            let mut col_i = vec![0.0_f64; n];
+            let mut col_j = vec![0.0_f64; n];
+            for j in 0..p {
+                for (r, slot) in col_j.iter_mut().enumerate() {
+                    *slot = x[(r, j)];
+                }
+                let nrm = l2_norm(&col_j);
+                g[(j, j)] = nrm * nrm;
+                for i in 0..j {
+                    for (r, slot) in col_i.iter_mut().enumerate() {
+                        *slot = x[(r, i)];
+                    }
+                    let d = match so_linalg::dot(&col_i, &col_j) {
+                        Ok(v) => v,
+                        Err(SoError::NumericalInstability(_)) => 0.0,
+                        Err(e) => return Err(e),
+                    };
+                    g[(i, j)] = d;
+                    g[(j, i)] = d;
+                }
+            }
+            Ok(g)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Reusable per-worker scratch buffers for tiled GMM E-step evaluation (zero per-iter allocs).
+struct GmmEstepScratch {
+    d_buf: Vec<f64>,
+    z_buf: Vec<f64>,
+    tile_log_wp: Vec<f64>,
+    prod_ws: ProductWorkspace,
+}
+
+impl GmmEstepScratch {
+    fn new(tile_rows: usize, p: usize, k_comp: usize, needs_mat_bufs: bool) -> Self {
+        let mat_len = if needs_mat_bufs { tile_rows * p } else { 0 };
+        Self {
+            d_buf: vec![0.0_f64; mat_len],
+            z_buf: vec![0.0_f64; mat_len],
+            tile_log_wp: vec![0.0_f64; tile_rows * k_comp],
+            prod_ws: ProductWorkspace::default(),
+        }
+    }
+}
+
+enum GmmCholeskyFactor {
+    /// Well-conditioned ordinary $L^{-1}$ enabling cache-blocked BLAS-3 GEMM whitening
+    /// $Z = L^{-1} D$, keeping `chol` for automatic fallback on extreme-scale tiles.
+    FastInv {
+        inv_l: Mat<f64>,
+        chol: CholeskySolver,
+    },
+    /// Direct batched triangular solve $L Z = D$ via [`CholeskySolver::solve_lower_mat`].
+    CholFallback(CholeskySolver),
+}
+
+impl GmmCholeskyFactor {
+    fn build(
+        cov: MatRef<'_, f64>,
+        eye_p: MatRef<'_, f64>,
+        allow_fast_inv: bool,
+    ) -> SoResult<(Self, f64)> {
+        let chol = cholesky_with_jitter(cov)?;
+        let log_det = chol.log_det();
+        let p = cov.nrows();
+        if allow_fast_inv && p >= 2 {
+            let l = chol.lower_factor();
+            let mut l_min = f64::INFINITY;
+            let mut l_max = 0.0_f64;
+            for j in 0..p {
+                let d = l[(j, j)];
+                if d < l_min {
+                    l_min = d;
+                }
+                if d > l_max {
+                    l_max = d;
+                }
+            }
+            if l_min > 0.0
+                && l_max <= 1.0e7 * l_min
+                && let Ok(inv_l) = chol.solve_lower_mat(eye_p)
+            {
+                let mut all_ord = true;
+                for col in 0..p {
+                    for row in col..p {
+                        if !is_ordinary_or_zero(inv_l[(row, col)]) {
+                            all_ord = false;
+                            break;
+                        }
+                    }
+                    if !all_ord {
+                        break;
+                    }
+                }
+                if all_ord {
+                    return Ok((Self::FastInv { inv_l, chol }, log_det));
+                }
+            }
+        }
+        Ok((Self::CholFallback(chol), log_det))
+    }
+
+    fn whiten_tile_into(
+        &self,
+        d_slice: &[f64],
+        z_dst: &mut [f64],
+        p: usize,
+        kb: usize,
+        prod_ws: &mut ProductWorkspace,
+    ) -> SoResult<()> {
+        let d_ref = mat_ref_col_major(d_slice, p, kb)?;
+        let chol_fallback = match self {
+            Self::FastInv { inv_l, chol } => {
+                let z_mut = MatMut::from_col_major_slice_mut(z_dst, p, kb).map_err(map_error)?;
+                match prod_ws.mul_into(0.0, z_mut, 1.0, inv_l.as_ref(), d_ref) {
+                    Ok(()) => return Ok(()),
+                    Err(SoError::NumericalInstability(_)) => chol,
+                    Err(e) => return Err(e),
+                }
+            }
+            Self::CholFallback(chol) => chol,
+        };
+        let z_mat = chol_fallback.solve_lower_mat(d_ref)?;
+        if let Some(src) = z_mat.try_as_col_major_slice() {
+            z_dst.copy_from_slice(src);
+        } else {
+            for c in 0..kb {
+                let dst_col = &mut z_dst[c * p..(c + 1) * p];
+                for (j, slot) in dst_col.iter_mut().enumerate() {
+                    *slot = z_mat[(j, c)];
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+enum GmmPreparedCovs {
+    Full {
+        factors: Vec<GmmCholeskyFactor>,
+        bases: Vec<f64>,
+    },
+    Tied {
+        factor: GmmCholeskyFactor,
+        bases: Vec<f64>,
+    },
+    Diag {
+        inv_vars: Vec<Vec<f64>>,
+        bases: Vec<f64>,
+    },
+    Spherical {
+        inv_vars: Vec<f64>,
+        bases: Vec<f64>,
+    },
+}
+
+impl GmmPreparedCovs {
+    fn prepare(
+        weights: &[f64],
+        covs: &[Mat<f64>],
+        cov_type: GmmCovType,
+        p: usize,
+        eye_p: Option<MatRef<'_, f64>>,
+        allow_fast_inv: bool,
+    ) -> SoResult<Self> {
+        let k_comp = weights.len();
+        if covs.len() != k_comp {
+            return Err(SoError::DimensionMismatch {
+                context: "GaussianMixture covariances count".to_owned(),
+                expected: k_comp,
+                actual: covs.len(),
+            });
+        }
+        let const_term = -(p as f64) * HALF_LN_2PI;
+        match cov_type {
+            GmmCovType::Full => {
+                let owned_eye;
+                let eye_ref = match eye_p {
+                    Some(r) => r,
+                    None => {
+                        owned_eye = Mat::<f64>::identity(p, p);
+                        owned_eye.as_ref()
+                    }
+                };
+                let mut factors = Vec::with_capacity(k_comp);
+                let mut bases = Vec::with_capacity(k_comp);
+                for (&wk, cov_k) in weights.iter().zip(covs.iter()) {
+                    let (fac, log_det) =
+                        GmmCholeskyFactor::build(cov_k.as_ref(), eye_ref, allow_fast_inv)?;
+                    bases.push(wk.max(1e-300).ln() + const_term - 0.5 * log_det);
+                    factors.push(fac);
+                }
+                Ok(Self::Full { factors, bases })
+            }
+            GmmCovType::Tied => {
+                let cov0 = covs.first().ok_or_else(|| {
+                    SoError::InvalidInput("GaussianMixture: missing tied covariance".to_owned())
+                })?;
+                let owned_eye;
+                let eye_ref = match eye_p {
+                    Some(r) => r,
+                    None => {
+                        owned_eye = Mat::<f64>::identity(p, p);
+                        owned_eye.as_ref()
+                    }
+                };
+                let (factor, log_det) =
+                    GmmCholeskyFactor::build(cov0.as_ref(), eye_ref, allow_fast_inv)?;
+                let shared_tail = const_term - 0.5 * log_det;
+                let bases = weights
+                    .iter()
+                    .map(|&wk| wk.max(1e-300).ln() + shared_tail)
+                    .collect();
+                Ok(Self::Tied { factor, bases })
+            }
+            GmmCovType::Diag => {
+                let mut inv_vars = Vec::with_capacity(k_comp);
+                let mut bases = Vec::with_capacity(k_comp);
+                for (&wk, cov_k) in weights.iter().zip(covs.iter()) {
+                    let mut log_det = 0.0_f64;
+                    let mut inv_v = vec![0.0_f64; p];
+                    for (j, slot) in inv_v.iter_mut().enumerate() {
+                        let v = cov_k[(j, j)].max(f64::MIN_POSITIVE);
+                        log_det += v.ln();
+                        *slot = 1.0 / v;
+                    }
+                    bases.push(wk.max(1e-300).ln() + const_term - 0.5 * log_det);
+                    inv_vars.push(inv_v);
+                }
+                Ok(Self::Diag { inv_vars, bases })
+            }
+            GmmCovType::Spherical => {
+                let mut inv_vars = Vec::with_capacity(k_comp);
+                let mut bases = Vec::with_capacity(k_comp);
+                let pf = p as f64;
+                for (&wk, cov_k) in weights.iter().zip(covs.iter()) {
+                    let v = cov_k[(0, 0)].max(f64::MIN_POSITIVE);
+                    bases.push(wk.max(1e-300).ln() + const_term - 0.5 * pf * v.ln());
+                    inv_vars.push(1.0 / v);
+                }
+                Ok(Self::Spherical { inv_vars, bases })
+            }
+        }
+    }
+}
+
+/// Multiple of `NR = 6` keeping L2-resident `p x TILE_ROWS` whitening panels.
+const GMM_ESTEP_TILE_ROWS: usize = 192;
+
+#[inline]
+fn sq_norm_contiguous(v: &[f64]) -> f64 {
+    let mut q0 = 0.0_f64;
+    let mut q1 = 0.0_f64;
+    let mut q2 = 0.0_f64;
+    let mut q3 = 0.0_f64;
+    let (chunks, rem) = v.as_chunks::<4>();
+    for c in chunks {
+        q0 += c[0] * c[0];
+        q1 += c[1] * c[1];
+        q2 += c[2] * c[2];
+        q3 += c[3] * c[3];
+    }
+    let mut tail = 0.0_f64;
+    for &x in rem {
+        tail += x * x;
+    }
+    ((q0 + q1) + (q2 + q3)) + tail
+}
+
+struct GmmEstepView<'a> {
+    x_data: &'a [f64],
+    x_stride: usize,
+    p: usize,
+    k_comp: usize,
+    means_row: &'a [f64],
+    prepared: &'a GmmPreparedCovs,
+}
+
+fn gmm_e_step_chunk(
+    view: &GmmEstepView<'_>,
+    chunk_start: usize,
+    resp_chunk: &mut [f64],
+    sample_ll_chunk: &mut [f64],
+    scratch: &mut GmmEstepScratch,
+) -> SoResult<(f64, f64)> {
+    let p = view.p;
+    let k_comp = view.k_comp;
+    let x_data = view.x_data;
+    let x_stride = view.x_stride;
+    let chunk_len = sample_ll_chunk.len();
+    let mut chunk_ll = 0.0_f64;
+    let mut chunk_ent = 0.0_f64;
+
+    let mut local_r = 0usize;
+    while local_r < chunk_len {
+        let kb = (chunk_len - local_r).min(GMM_ESTEP_TILE_ROWS);
+        let global_r0 = chunk_start + local_r;
+        let tile_lw = &mut scratch.tile_log_wp[..kb * k_comp];
+
+        match view.prepared {
+            GmmPreparedCovs::Full { factors, bases } => {
+                let d_slice = &mut scratch.d_buf[..kb * p];
+                let z_slice = &mut scratch.z_buf[..kb * p];
+                for (k, (fac, &base_k)) in factors.iter().zip(bases.iter()).enumerate() {
+                    let mu_k = &view.means_row[k * p..(k + 1) * p];
+                    for c in 0..kb {
+                        let x_row =
+                            &x_data[(global_r0 + c) * x_stride..(global_r0 + c) * x_stride + p];
+                        let d_col = &mut d_slice[c * p..(c + 1) * p];
+                        for ((d, &xv), &mv) in d_col.iter_mut().zip(x_row.iter()).zip(mu_k.iter()) {
+                            *d = xv - mv;
+                        }
+                    }
+                    fac.whiten_tile_into(d_slice, z_slice, p, kb, &mut scratch.prod_ws)?;
+                    for c in 0..kb {
+                        let quad = sq_norm_contiguous(&z_slice[c * p..(c + 1) * p]);
+                        tile_lw[c * k_comp + k] = base_k - 0.5 * quad;
+                    }
+                }
+            }
+            GmmPreparedCovs::Tied { factor, bases } => {
+                let d_slice = &mut scratch.d_buf[..kb * p];
+                let z_slice = &mut scratch.z_buf[..kb * p];
+                for (k, &base_k) in bases.iter().enumerate() {
+                    let mu_k = &view.means_row[k * p..(k + 1) * p];
+                    for c in 0..kb {
+                        let x_row =
+                            &x_data[(global_r0 + c) * x_stride..(global_r0 + c) * x_stride + p];
+                        let d_col = &mut d_slice[c * p..(c + 1) * p];
+                        for ((d, &xv), &mv) in d_col.iter_mut().zip(x_row.iter()).zip(mu_k.iter()) {
+                            *d = xv - mv;
+                        }
+                    }
+                    factor.whiten_tile_into(d_slice, z_slice, p, kb, &mut scratch.prod_ws)?;
+                    for c in 0..kb {
+                        let quad = sq_norm_contiguous(&z_slice[c * p..(c + 1) * p]);
+                        tile_lw[c * k_comp + k] = base_k - 0.5 * quad;
+                    }
+                }
+            }
+            GmmPreparedCovs::Diag { inv_vars, bases } => {
+                for (k, (iv_k, &base_k)) in inv_vars.iter().zip(bases.iter()).enumerate() {
+                    let mu_k = &view.means_row[k * p..(k + 1) * p];
+                    for c in 0..kb {
+                        let x_row =
+                            &x_data[(global_r0 + c) * x_stride..(global_r0 + c) * x_stride + p];
+                        let mut quad = 0.0_f64;
+                        for ((&xv, &mv), &iv) in x_row.iter().zip(mu_k.iter()).zip(iv_k.iter()) {
+                            let d = xv - mv;
+                            quad += (d * d) * iv;
+                        }
+                        tile_lw[c * k_comp + k] = base_k - 0.5 * quad;
+                    }
+                }
+            }
+            GmmPreparedCovs::Spherical { inv_vars, bases } => {
+                for (k, (&iv_k, &base_k)) in inv_vars.iter().zip(bases.iter()).enumerate() {
+                    let mu_k = &view.means_row[k * p..(k + 1) * p];
+                    for c in 0..kb {
+                        let x_row =
+                            &x_data[(global_r0 + c) * x_stride..(global_r0 + c) * x_stride + p];
+                        let mut sq = 0.0_f64;
+                        for (&xv, &mv) in x_row.iter().zip(mu_k.iter()) {
+                            let d = xv - mv;
+                            sq += d * d;
+                        }
+                        tile_lw[c * k_comp + k] = base_k - 0.5 * (sq * iv_k);
+                    }
+                }
+            }
+        }
+
+        for c in 0..kb {
+            let lw_row = &tile_lw[c * k_comp..(c + 1) * k_comp];
+            let lse = logsumexp(lw_row);
+            sample_ll_chunk[local_r + c] = lse;
+            chunk_ll += lse;
+            let r_row = &mut resp_chunk[(local_r + c) * k_comp..(local_r + c + 1) * k_comp];
+            for (r_slot, &lw) in r_row.iter_mut().zip(lw_row.iter()) {
+                let log_r = lw - lse;
+                let r = log_r.exp();
+                *r_slot = r;
+                if r > 1e-300 {
+                    chunk_ent -= r * log_r;
+                }
+            }
+        }
+        local_r += kb;
+    }
+
+    Ok((chunk_ll, chunk_ent))
+}
+
+fn gmm_e_step_fused(
+    view: &GmmEstepView<'_>,
+    resp_row: &mut [f64],
+    sample_ll: &mut [f64],
+    scratches: &mut [GmmEstepScratch],
+    chunk_rows: usize,
+) -> SoResult<(f64, f64)> {
+    let k_comp = view.k_comp;
+    if scratches.len() <= 1 {
+        return gmm_e_step_chunk(view, 0, resp_row, sample_ll, &mut scratches[0]);
+    }
+    let chunk_totals: Vec<SoResult<(f64, f64)>> = resp_row
+        .par_chunks_mut(chunk_rows * k_comp)
+        .zip(sample_ll.par_chunks_mut(chunk_rows))
+        .zip(scratches.par_iter_mut())
+        .enumerate()
+        .map(|(idx, ((r_ch, ll_ch), scr))| {
+            gmm_e_step_chunk(view, idx * chunk_rows, r_ch, ll_ch, scr)
+        })
+        .collect();
+    let mut ll = 0.0_f64;
+    let mut ent = 0.0_f64;
+    for res in chunk_totals {
+        let (c_ll, c_ent) = res?;
+        ll += c_ll;
+        ent += c_ent;
+    }
+    Ok((ll, ent))
+}
+
+fn kmeans_plus_plus_init_rm(
+    x_data: &[f64],
+    x_stride: usize,
+    n: usize,
+    p: usize,
+    k: usize,
+    rng: &mut SoRng,
+) -> Vec<f64> {
+    let mut centers = vec![0.0_f64; k * p];
 
     let first = ((rng.next_f64() * (n as f64)) as usize).min(n - 1);
-    for j in 0..p {
-        centers[(0, j)] = x[(first, j)];
-    }
+    centers[..p].copy_from_slice(&x_data[first * x_stride..first * x_stride + p]);
 
     let mut min_dist_sq = vec![f64::INFINITY; n];
     for c in 1..k {
+        let prev_center = &centers[(c - 1) * p..c * p];
         let mut total = 0.0_f64;
         for (i, d_slot) in min_dist_sq.iter_mut().enumerate() {
+            let x_row = &x_data[i * x_stride..i * x_stride + p];
             let mut d2 = 0.0_f64;
-            for j in 0..p {
-                let diff = x[(i, j)] - centers[(c - 1, j)];
+            for (&xv, &cv) in x_row.iter().zip(prev_center.iter()) {
+                let diff = xv - cv;
                 d2 += diff * diff;
             }
             if d2 < *d_slot {
@@ -1279,241 +1788,460 @@ fn kmeans_plus_plus_init(x: MatRef<'_, f64>, k: usize, rng: &mut SoRng) -> Mat<f
         } else {
             ((rng.next_f64() * (n as f64)) as usize).min(n - 1)
         };
-        for j in 0..p {
-            centers[(c, j)] = x[(chosen, j)];
-        }
+        centers[c * p..(c + 1) * p]
+            .copy_from_slice(&x_data[chosen * x_stride..chosen * x_stride + p]);
     }
     centers
 }
 
-fn gmm_log_weighted_prob(
-    x: MatRef<'_, f64>,
-    weights: &[f64],
-    means: MatRef<'_, f64>,
-    covs: &[Mat<f64>],
-    cov_type: GmmCovType,
-) -> SoResult<Mat<f64>> {
-    let n = x.nrows();
-    let p = x.ncols();
-    let k_comp = weights.len();
-    let const_term = -(p as f64) * HALF_LN_2PI;
-    let mut log_wp = Mat::<f64>::zeros(n, k_comp);
-
-    match cov_type {
-        GmmCovType::Diag | GmmCovType::Spherical => {
-            for (k, (&wk, cov_k)) in weights.iter().zip(covs.iter()).enumerate() {
-                let log_w = wk.max(1e-300).ln();
-                let mut log_det = 0.0_f64;
-                let mut inv_var = vec![0.0_f64; p];
-                for (j, slot) in inv_var.iter_mut().enumerate() {
-                    let v = cov_k[(j, j)].max(1e-12);
-                    log_det += v.ln();
-                    *slot = 1.0 / v;
-                }
-                let base = log_w + const_term - 0.5 * log_det;
-                for i in 0..n {
-                    let mut quad = 0.0_f64;
-                    for (j, &iv) in inv_var.iter().enumerate() {
-                        let d = x[(i, j)] - means[(k, j)];
-                        quad += d * d * iv;
-                    }
-                    log_wp[(i, k)] = base - 0.5 * quad;
-                }
-            }
-        }
-        GmmCovType::Full | GmmCovType::Tied => {
-            let mut diff = vec![0.0_f64; p];
-            for (k, (&wk, cov_k)) in weights.iter().zip(covs.iter()).enumerate() {
-                let log_w = wk.max(1e-300).ln();
-                let chol = cholesky_with_jitter(cov_k.as_ref())?;
-                let l = chol.lower_factor();
-                let base = log_w + const_term - 0.5 * chol.log_det();
-                for i in 0..n {
-                    for (j, slot) in diff.iter_mut().enumerate() {
-                        *slot = x[(i, j)] - means[(k, j)];
-                    }
-                    solve_lower_in_place(l, &mut diff)?;
-                    let z_norm = l2_norm(&diff);
-                    log_wp[(i, k)] = base - 0.5 * z_norm * z_norm;
-                }
-            }
-        }
-    }
-    Ok(log_wp)
-}
-
-fn run_single_gmm_em(
-    x: MatRef<'_, f64>,
+struct GmmMstepCtx<'a> {
+    x_data: &'a [f64],
+    x_stride: usize,
+    n: usize,
+    p: usize,
     k_comp: usize,
     cov_type: GmmCovType,
-    config: &GmmConfig,
-    mut rng: SoRng,
-) -> SoResult<GmmRunResult> {
-    let n = x.nrows();
-    let p = x.ncols();
-    let nf = n as f64;
-    let reg = config.reg_covar;
+    reg: f64,
+    max_x_span_sq: f64,
+    allow_inner_par: bool,
+}
 
-    // Initialize responsibilities from k-means++ nearest-center assignment
-    let centers = kmeans_plus_plus_init(x, k_comp, &mut rng);
-    let mut resp = Mat::<f64>::zeros(n, k_comp);
+fn gmm_m_step_cov_component(
+    ctx: &GmmMstepCtx<'_>,
+    k: usize,
+    nk: f64,
+    mu_k: &[f64],
+    resp_row: &[f64],
+    y_tile: &mut [f64],
+    tile_cap: usize,
+) -> SoResult<Mat<f64>> {
+    let n = ctx.n;
+    let p = ctx.p;
+    let k_comp = ctx.k_comp;
+    let nf = n as f64;
+    let x_data = ctx.x_data;
+    let x_stride = ctx.x_stride;
+
+    // Provable 0-ULP skip bound: even if every skipped row had r == r_skip, their combined
+    // contribution to every entry of Sigma_k is <= n * (r_skip / nk) * max_x_span_sq <= 1e-20 * reg.
+    let r_skip = if ctx.max_x_span_sq.is_finite() && ctx.max_x_span_sq > 0.0 {
+        (1e-20 * ctx.reg * nk / (nf * ctx.max_x_span_sq)).min(1e-24 * nk)
+    } else {
+        0.0
+    };
+    // Keep sqrt(r) >= 1e-20 >> 2^-280 so BLAS-3 Gram tiles stay inside linearspan's SIMD fast path.
+    let r_gemm_min = r_skip.max(1e-40);
+
+    let mut c_acc = Mat::<f64>::zeros(p, p);
+    let mut tile_count = 0usize;
+    let mut tiny_rows: Vec<usize> = Vec::new();
+
     for i in 0..n {
-        let mut best_k = 0usize;
-        let mut best_d = f64::INFINITY;
-        for k in 0..k_comp {
-            let mut d2 = 0.0_f64;
-            for j in 0..p {
-                let diff = x[(i, j)] - centers[(k, j)];
-                d2 += diff * diff;
+        let r = resp_row[i * k_comp + k];
+        if r <= r_skip {
+            continue;
+        }
+        if r < r_gemm_min {
+            tiny_rows.push(i);
+            continue;
+        }
+        let sw = r.sqrt();
+        let x_row = &x_data[i * x_stride..i * x_stride + p];
+        let dst = &mut y_tile[tile_count * p..(tile_count + 1) * p];
+        for ((d, &xv), &mv) in dst.iter_mut().zip(x_row.iter()).zip(mu_k.iter()) {
+            *d = sw * (xv - mv);
+        }
+        tile_count += 1;
+        if tile_count == tile_cap {
+            let y_ref = mat_ref_row_major(&y_tile[..tile_count * p], tile_count, p)?;
+            let g = safe_gram_xtx_with_par(y_ref, Par::Seq)?;
+            mat_axpy_in_place(1.0, g.as_ref(), c_acc.as_mut())?;
+            tile_count = 0;
+        }
+    }
+    if tile_count > 0 {
+        let y_ref = mat_ref_row_major(&y_tile[..tile_count * p], tile_count, p)?;
+        let g = safe_gram_xtx_with_par(y_ref, Par::Seq)?;
+        mat_axpy_in_place(1.0, g.as_ref(), c_acc.as_mut())?;
+    }
+    if !tiny_rows.is_empty() {
+        let mut diff = vec![0.0_f64; p];
+        for &i in &tiny_rows {
+            let r = resp_row[i * k_comp + k];
+            let x_row = &x_data[i * x_stride..i * x_stride + p];
+            for ((d, &xv), &mv) in diff.iter_mut().zip(x_row.iter()).zip(mu_k.iter()) {
+                *d = xv - mv;
             }
-            if d2 < best_d {
-                best_d = d2;
-                best_k = k;
+            for b in 0..p {
+                let rb = r * diff[b];
+                for a in b..p {
+                    c_acc[(a, b)] += diff[a] * rb;
+                }
             }
         }
-        resp[(i, best_k)] = 1.0;
+        mirror_lower_to_upper_in_place(c_acc.as_mut())?;
     }
+    Ok(c_acc)
+}
 
-    let mut weights = vec![1.0 / (k_comp as f64); k_comp];
-    let mut means = centers;
-    let mut covs = vec![Mat::<f64>::identity(p, p); k_comp];
+fn gmm_m_step_fast(
+    ctx: &GmmMstepCtx<'_>,
+    resp_row: &[f64],
+    weights: &mut [f64],
+    means_row: &mut [f64],
+    covs: &mut [Mat<f64>],
+    m_tile_bufs: &mut [Vec<f64>],
+    tile_cap: usize,
+) -> SoResult<()> {
+    let n = ctx.n;
+    let p = ctx.p;
+    let k_comp = ctx.k_comp;
+    let nf = n as f64;
+    let x_data = ctx.x_data;
+    let x_stride = ctx.x_stride;
+    let par_comp = ctx.allow_inner_par && k_comp > 1 && n.saturating_mul(p) >= 16_384;
 
-    let m_step = |resp: MatRef<'_, f64>,
-                  weights: &mut [f64],
-                  means: &mut Mat<f64>,
-                  covs: &mut [Mat<f64>]|
-     -> SoResult<()> {
-        so_linalg::mat_mul_into(0., means, resp.transpose(), x)?;
-        let mut nk_vec = vec![0.0_f64; k_comp];
-        for (k, nk_slot) in nk_vec.iter_mut().enumerate() {
+    // 1. Weights & means (skipping exact zero responsibilities; never hits exact_gemm cliff)
+    let mut nk_vec = vec![0.0_f64; k_comp];
+    if par_comp {
+        nk_vec
+            .par_iter_mut()
+            .zip(means_row.par_chunks_exact_mut(p))
+            .enumerate()
+            .for_each(|(k, (nk_slot, mean_k))| {
+                mean_k.fill(0.0);
+                let mut sum_r = 0.0_f64;
+                for i in 0..n {
+                    let r = resp_row[i * k_comp + k];
+                    if r > 0.0 {
+                        sum_r += r;
+                        let x_row = &x_data[i * x_stride..i * x_stride + p];
+                        for (m_slot, &xv) in mean_k.iter_mut().zip(x_row.iter()) {
+                            *m_slot += r * xv;
+                        }
+                    }
+                }
+                let nk = sum_r.max(1e-10);
+                *nk_slot = nk;
+                let inv_nk = 1.0 / nk;
+                for m_slot in mean_k.iter_mut() {
+                    *m_slot *= inv_nk;
+                }
+            });
+    } else {
+        for (k, (nk_slot, mean_k)) in nk_vec
+            .iter_mut()
+            .zip(means_row.chunks_exact_mut(p))
+            .enumerate()
+        {
+            mean_k.fill(0.0);
             let mut sum_r = 0.0_f64;
             for i in 0..n {
-                sum_r += resp[(i, k)];
+                let r = resp_row[i * k_comp + k];
+                if r > 0.0 {
+                    sum_r += r;
+                    let x_row = &x_data[i * x_stride..i * x_stride + p];
+                    for (m_slot, &xv) in mean_k.iter_mut().zip(x_row.iter()) {
+                        *m_slot += r * xv;
+                    }
+                }
             }
             let nk = sum_r.max(1e-10);
             *nk_slot = nk;
-            weights[k] = nk / nf;
-            for j in 0..p {
-                means[(k, j)] /= nk;
+            let inv_nk = 1.0 / nk;
+            for m_slot in mean_k.iter_mut() {
+                *m_slot *= inv_nk;
             }
         }
-        // Normalize weights strictly to sum to 1
-        let w_sum: f64 = weights.iter().sum();
-        if w_sum > 0.0 {
-            for w in weights.iter_mut() {
-                *w /= w_sum;
-            }
-        }
+    }
 
-        match cov_type {
-            GmmCovType::Full => {
-                let mut r_col = vec![0.0_f64; n];
-                for (k, cov_k) in covs.iter_mut().enumerate() {
+    let mut w_sum = 0.0_f64;
+    for (w_slot, &nk) in weights.iter_mut().zip(nk_vec.iter()) {
+        let w = nk / nf;
+        *w_slot = w;
+        w_sum += w;
+    }
+    if w_sum > 0.0 {
+        for w in weights.iter_mut() {
+            *w /= w_sum;
+        }
+    }
+
+    // 2. Covariances
+    match ctx.cov_type {
+        GmmCovType::Full => {
+            if par_comp {
+                let results: Vec<SoResult<Mat<f64>>> = (0..k_comp)
+                    .into_par_iter()
+                    .zip(m_tile_bufs.par_iter_mut())
+                    .map(|(k, y_tile)| {
+                        let nk = nk_vec[k];
+                        let mu_k = &means_row[k * p..(k + 1) * p];
+                        let mut c =
+                            gmm_m_step_cov_component(ctx, k, nk, mu_k, resp_row, y_tile, tile_cap)?;
+                        mat_scal_in_place(1.0 / nk, c.as_mut())?;
+                        for j in 0..p {
+                            c[(j, j)] += ctx.reg;
+                        }
+                        Ok(c)
+                    })
+                    .collect();
+                for (cov_k, res) in covs.iter_mut().zip(results) {
+                    *cov_k = res?;
+                }
+            } else {
+                for (k, (cov_k, y_tile)) in covs.iter_mut().zip(m_tile_bufs.iter_mut()).enumerate()
+                {
                     let nk = nk_vec[k];
-                    for (i, slot) in r_col.iter_mut().enumerate() {
-                        *slot = resp[(i, k)];
-                    }
-                    let x_ck = Mat::from_fn(n, p, |i, j| x[(i, j)] - means[(k, j)]);
-                    let mut c = gram_xtwx(x_ck.as_ref(), &r_col)?;
+                    let mu_k = &means_row[k * p..(k + 1) * p];
+                    let mut c =
+                        gmm_m_step_cov_component(ctx, k, nk, mu_k, resp_row, y_tile, tile_cap)?;
                     mat_scal_in_place(1.0 / nk, c.as_mut())?;
                     for j in 0..p {
-                        c[(j, j)] += reg;
-                    }
-                    *cov_k = c;
-                }
-            }
-            GmmCovType::Tied => {
-                let mut c = Mat::<f64>::zeros(p, p);
-                let mut r_col = vec![0.0_f64; n];
-                for k in 0..k_comp {
-                    for (i, slot) in r_col.iter_mut().enumerate() {
-                        *slot = resp[(i, k)];
-                    }
-                    let x_ck = Mat::from_fn(n, p, |i, j| x[(i, j)] - means[(k, j)]);
-                    let c_k = gram_xtwx(x_ck.as_ref(), &r_col)?;
-                    mat_axpy_in_place(1.0, c_k.as_ref(), c.as_mut())?;
-                }
-                mat_scal_in_place(1.0 / nf, c.as_mut())?;
-                for j in 0..p {
-                    c[(j, j)] += reg;
-                }
-                for cov_k in covs.iter_mut() {
-                    *cov_k = c.clone();
-                }
-            }
-            GmmCovType::Diag => {
-                for (k, cov_k) in covs.iter_mut().enumerate() {
-                    let nk = nk_vec[k];
-                    let mut c = Mat::<f64>::zeros(p, p);
-                    for j in 0..p {
-                        let mut acc = 0.0_f64;
-                        for i in 0..n {
-                            let d = x[(i, j)] - means[(k, j)];
-                            acc += resp[(i, k)] * d * d;
-                        }
-                        c[(j, j)] = acc / nk + reg;
-                    }
-                    *cov_k = c;
-                }
-            }
-            GmmCovType::Spherical => {
-                for (k, cov_k) in covs.iter_mut().enumerate() {
-                    let nk = nk_vec[k];
-                    let mut acc = 0.0_f64;
-                    for i in 0..n {
-                        let r = resp[(i, k)];
-                        if r > 0.0 {
-                            let mut d2 = 0.0_f64;
-                            for j in 0..p {
-                                let d = x[(i, j)] - means[(k, j)];
-                                d2 += d * d;
-                            }
-                            acc += r * d2;
-                        }
-                    }
-                    let var_k = acc / (nk * (p as f64)) + reg;
-                    let mut c = Mat::<f64>::zeros(p, p);
-                    for j in 0..p {
-                        c[(j, j)] = var_k;
+                        c[(j, j)] += ctx.reg;
                     }
                     *cov_k = c;
                 }
             }
         }
-        Ok(())
+        GmmCovType::Tied => {
+            let mut c = Mat::<f64>::zeros(p, p);
+            if par_comp {
+                let partials: Vec<SoResult<Mat<f64>>> = (0..k_comp)
+                    .into_par_iter()
+                    .zip(m_tile_bufs.par_iter_mut())
+                    .map(|(k, y_tile)| {
+                        let nk = nk_vec[k];
+                        let mu_k = &means_row[k * p..(k + 1) * p];
+                        gmm_m_step_cov_component(ctx, k, nk, mu_k, resp_row, y_tile, tile_cap)
+                    })
+                    .collect();
+                for partial in partials {
+                    let c_k = partial?;
+                    mat_axpy_in_place(1.0, c_k.as_ref(), c.as_mut())?;
+                }
+            } else {
+                for (k, y_tile) in m_tile_bufs.iter_mut().enumerate() {
+                    let nk = nk_vec[k];
+                    let mu_k = &means_row[k * p..(k + 1) * p];
+                    let c_k =
+                        gmm_m_step_cov_component(ctx, k, nk, mu_k, resp_row, y_tile, tile_cap)?;
+                    mat_axpy_in_place(1.0, c_k.as_ref(), c.as_mut())?;
+                }
+            }
+            mat_scal_in_place(1.0 / nf, c.as_mut())?;
+            for j in 0..p {
+                c[(j, j)] += ctx.reg;
+            }
+            for cov_k in covs.iter_mut() {
+                *cov_k = c.clone();
+            }
+        }
+        GmmCovType::Diag => {
+            let compute_diag = |k: usize| -> Mat<f64> {
+                let nk = nk_vec[k];
+                let mu_k = &means_row[k * p..(k + 1) * p];
+                let mut var_diag = vec![0.0_f64; p];
+                for i in 0..n {
+                    let r = resp_row[i * k_comp + k];
+                    if r > 0.0 {
+                        let x_row = &x_data[i * x_stride..i * x_stride + p];
+                        for ((acc, &xv), &mv) in
+                            var_diag.iter_mut().zip(x_row.iter()).zip(mu_k.iter())
+                        {
+                            let d = xv - mv;
+                            *acc += r * (d * d);
+                        }
+                    }
+                }
+                let mut c = Mat::<f64>::zeros(p, p);
+                for (j, &acc) in var_diag.iter().enumerate() {
+                    c[(j, j)] = acc / nk + ctx.reg;
+                }
+                c
+            };
+            if par_comp {
+                covs.par_iter_mut()
+                    .enumerate()
+                    .for_each(|(k, cov_k)| *cov_k = compute_diag(k));
+            } else {
+                for (k, cov_k) in covs.iter_mut().enumerate() {
+                    *cov_k = compute_diag(k);
+                }
+            }
+        }
+        GmmCovType::Spherical => {
+            let pf = p as f64;
+            let compute_sph = |k: usize| -> Mat<f64> {
+                let nk = nk_vec[k];
+                let mu_k = &means_row[k * p..(k + 1) * p];
+                let mut acc = 0.0_f64;
+                for i in 0..n {
+                    let r = resp_row[i * k_comp + k];
+                    if r > 0.0 {
+                        let x_row = &x_data[i * x_stride..i * x_stride + p];
+                        let mut d2 = 0.0_f64;
+                        for (&xv, &mv) in x_row.iter().zip(mu_k.iter()) {
+                            let d = xv - mv;
+                            d2 += d * d;
+                        }
+                        acc += r * d2;
+                    }
+                }
+                let var_k = acc / (nk * pf) + ctx.reg;
+                let mut c = Mat::<f64>::zeros(p, p);
+                for j in 0..p {
+                    c[(j, j)] = var_k;
+                }
+                c
+            };
+            if par_comp {
+                covs.par_iter_mut()
+                    .enumerate()
+                    .for_each(|(k, cov_k)| *cov_k = compute_sph(k));
+            } else {
+                for (k, cov_k) in covs.iter_mut().enumerate() {
+                    *cov_k = compute_sph(k);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn labels_from_resp_row(resp_row: &[f64], n: usize, k_comp: usize) -> Vec<usize> {
+    if k_comp == 0 || n == 0 {
+        return Vec::new();
+    }
+    let mut labels = Vec::with_capacity(n);
+    for row in resp_row.chunks_exact(k_comp) {
+        let mut best_k = 0usize;
+        let mut best_p = row[0];
+        for (k, &val) in row.iter().enumerate().skip(1) {
+            if val > best_p {
+                best_p = val;
+                best_k = k;
+            }
+        }
+        labels.push(best_k);
+    }
+    labels
+}
+
+fn run_single_gmm_em(
+    ctx: &GmmMstepCtx<'_>,
+    config: &GmmConfig,
+    mut rng: SoRng,
+) -> SoResult<GmmRunResult> {
+    let n = ctx.n;
+    let p = ctx.p;
+    let k_comp = ctx.k_comp;
+    let x_data = ctx.x_data;
+    let x_stride = ctx.x_stride;
+
+    // 1. k-means++ deterministic seeding + nearest-center initial responsibilities
+    let mut means_row = kmeans_plus_plus_init_rm(x_data, x_stride, n, p, k_comp, &mut rng);
+    let mut resp_row = vec![0.0_f64; n * k_comp];
+    let assign_chunk = |chunk_start: usize, r_chunk: &mut [f64]| {
+        for (local_i, r_row) in r_chunk.chunks_exact_mut(k_comp).enumerate() {
+            let x_row =
+                &x_data[(chunk_start + local_i) * x_stride..(chunk_start + local_i) * x_stride + p];
+            let mut best_k = 0usize;
+            let mut best_d = f64::INFINITY;
+            for k in 0..k_comp {
+                let c_row = &means_row[k * p..(k + 1) * p];
+                let mut d2 = 0.0_f64;
+                for (&xv, &cv) in x_row.iter().zip(c_row.iter()) {
+                    let diff = xv - cv;
+                    d2 += diff * diff;
+                }
+                if d2 < best_d {
+                    best_d = d2;
+                    best_k = k;
+                }
+            }
+            r_row[best_k] = 1.0;
+        }
     };
 
-    // Initial M-step from k-means++ assignment
-    m_step(resp.as_ref(), &mut weights, &mut means, &mut covs)?;
+    let use_estep_par = ctx.allow_inner_par && n >= 1024 && n.saturating_mul(p) >= 16_384;
+    let req_chunks = if use_estep_par { 4 } else { 1 };
+    let chunk_rows = n.div_ceil(req_chunks);
+    let actual_chunks = n.div_ceil(chunk_rows);
 
+    if actual_chunks > 1 {
+        resp_row
+            .par_chunks_mut(chunk_rows * k_comp)
+            .enumerate()
+            .for_each(|(idx, r_ch)| assign_chunk(idx * chunk_rows, r_ch));
+    } else {
+        assign_chunk(0, &mut resp_row);
+    }
+
+    let mut weights = vec![1.0 / (k_comp as f64); k_comp];
+    let mut covs = vec![Mat::<f64>::identity(p, p); k_comp];
+
+    // Pre-allocate all reusable EM scratch buffers once (zero per-iter heap allocations).
+    let needs_mat_bufs = matches!(ctx.cov_type, GmmCovType::Full | GmmCovType::Tied);
+    let mut scratches: Vec<GmmEstepScratch> = (0..actual_chunks)
+        .map(|_| GmmEstepScratch::new(GMM_ESTEP_TILE_ROWS, p, k_comp, needs_mat_bufs))
+        .collect();
+    let eye_p = if needs_mat_bufs {
+        Some(Mat::<f64>::identity(p, p))
+    } else {
+        None
+    };
+    let tile_cap = if needs_mat_bufs {
+        (16_384 / p.max(1)).clamp(256, 512)
+    } else {
+        0
+    };
+    let mut m_tile_bufs: Vec<Vec<f64>> = (0..k_comp).map(|_| vec![0.0_f64; tile_cap * p]).collect();
+    let allow_fast_inv = (1e-100..=1e100).contains(&ctx.max_x_span_sq);
+
+    // Initial M-step from k-means++ assignment
+    gmm_m_step_fast(
+        ctx,
+        &resp_row,
+        &mut weights,
+        &mut means_row,
+        &mut covs,
+        &mut m_tile_bufs,
+        tile_cap,
+    )?;
+
+    let mut sample_ll = vec![0.0_f64; n];
     let mut prev_ll = f64::NEG_INFINITY;
     let mut log_likelihood = f64::NEG_INFINITY;
     let mut entropy = 0.0_f64;
     let mut converged = false;
     let mut iterations = 0usize;
-    let mut row_buf = vec![0.0_f64; k_comp];
 
     for iter in 0..config.max_iter {
         iterations = iter + 1;
-        // E-step in log space
-        let log_wp = gmm_log_weighted_prob(x, &weights, means.as_ref(), &covs, cov_type)?;
-        let mut ll = 0.0_f64;
-        let mut ent = 0.0_f64;
-        for i in 0..n {
-            for (k, slot) in row_buf.iter_mut().enumerate() {
-                *slot = log_wp[(i, k)];
-            }
-            let lse = logsumexp(&row_buf);
-            ll += lse;
-            for (k, &v) in row_buf.iter().enumerate() {
-                let log_r = v - lse;
-                let r = log_r.exp();
-                resp[(i, k)] = r;
-                if r > 1e-300 {
-                    ent -= r * log_r;
-                }
-            }
-        }
+        let prepared = GmmPreparedCovs::prepare(
+            &weights,
+            &covs,
+            ctx.cov_type,
+            p,
+            eye_p.as_ref().map(Mat::as_ref),
+            allow_fast_inv,
+        )?;
+        let e_view = GmmEstepView {
+            x_data,
+            x_stride,
+            p,
+            k_comp,
+            means_row: &means_row,
+            prepared: &prepared,
+        };
+        let (ll, ent) = gmm_e_step_fused(
+            &e_view,
+            &mut resp_row,
+            &mut sample_ll,
+            &mut scratches,
+            chunk_rows,
+        )?;
         log_likelihood = ll;
         entropy = ent;
 
@@ -1523,20 +2251,163 @@ fn run_single_gmm_em(
         }
         prev_ll = ll;
 
-        // M-step
-        m_step(resp.as_ref(), &mut weights, &mut means, &mut covs)?;
+        gmm_m_step_fast(
+            ctx,
+            &resp_row,
+            &mut weights,
+            &mut means_row,
+            &mut covs,
+            &mut m_tile_bufs,
+            tile_cap,
+        )?;
     }
 
+    let means = Mat::from_fn(k_comp, p, |k, j| means_row[k * p + j]);
     Ok(GmmRunResult {
         weights,
         means,
         covariances: covs,
+        resp_row,
+        sample_ll,
         log_likelihood,
         entropy,
         iterations,
         converged,
     })
 }
+
+fn fit_gmm_internal(
+    x: MatRef<'_, f64>,
+    n_components: usize,
+    cov_type: GmmCovType,
+    config: &GmmConfig,
+) -> SoResult<(GaussianMixture, Vec<f64>, Vec<f64>)> {
+    if x.ncols() < 1 {
+        return Err(SoError::InvalidInput(format!(
+            "GaussianMixture::fit: need at least 1 column(s), got {}",
+            x.ncols()
+        )));
+    }
+    if x.nrows() < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "GaussianMixture::fit".to_owned(),
+            required: 2,
+            actual: x.nrows(),
+        });
+    }
+    let n = x.nrows();
+    let p = x.ncols();
+    if n_components == 0 || n_components > n {
+        return Err(SoError::InvalidInput(format!(
+            "GaussianMixture::fit: n_components must be in 1..={n}, got {n_components}"
+        )));
+    }
+    if config.max_iter == 0 || config.n_init == 0 {
+        return Err(SoError::InvalidInput(
+            "GaussianMixture::fit: max_iter and n_init must be at least 1".to_owned(),
+        ));
+    }
+    validate_non_negative("GmmConfig::tol", config.tol)?;
+    validate_positive("GmmConfig::reg_covar", config.reg_covar)?;
+
+    let (col_min, col_max, _) = scan_col_min_max_sum("GaussianMixture::fit", x)?;
+    let mut max_span = 0.0_f64;
+    for (&mn, &mx) in col_min.iter().zip(col_max.iter()) {
+        let sp = mx - mn;
+        if sp > max_span {
+            max_span = sp;
+        }
+    }
+    let max_x_span_sq = max_span * max_span;
+
+    let x_rm = RowMajorData::from_mat_ref(x);
+    let (x_data, x_stride) = x_rm.as_parts();
+    let streams = SoRng::seed(config.seed).split_streams(config.n_init);
+
+    let win = if streams.len() == 1 {
+        let ctx = GmmMstepCtx {
+            x_data,
+            x_stride,
+            n,
+            p,
+            k_comp: n_components,
+            cov_type,
+            reg: config.reg_covar,
+            max_x_span_sq,
+            allow_inner_par: true,
+        };
+        let mut iter = streams.into_iter();
+        let rng = iter.next().ok_or_else(|| {
+            SoError::NumericalInstability(
+                "GaussianMixture::fit produced no valid EM run".to_owned(),
+            )
+        })?;
+        run_single_gmm_em(&ctx, config, rng)?
+    } else {
+        let ctx = GmmMstepCtx {
+            x_data,
+            x_stride,
+            n,
+            p,
+            k_comp: n_components,
+            cov_type,
+            reg: config.reg_covar,
+            max_x_span_sq,
+            allow_inner_par: false,
+        };
+        let runs: Vec<SoResult<GmmRunResult>> = streams
+            .into_par_iter()
+            .map(|rng| run_single_gmm_em(&ctx, config, rng))
+            .collect();
+        let mut best: Option<GmmRunResult> = None;
+        for run in runs {
+            let res = run?;
+            let replace = match &best {
+                None => true,
+                Some(prev) => res.log_likelihood > prev.log_likelihood,
+            };
+            if replace {
+                best = Some(res);
+            }
+        }
+        best.ok_or_else(|| {
+            SoError::NumericalInstability(
+                "GaussianMixture::fit produced no valid EM run".to_owned(),
+            )
+        })?
+    };
+
+    let cov_params = match cov_type {
+        GmmCovType::Full => n_components * (p * (p + 1)) / 2,
+        GmmCovType::Tied => (p * (p + 1)) / 2,
+        GmmCovType::Diag => n_components * p,
+        GmmCovType::Spherical => n_components,
+    };
+    let n_params = (n_components - 1) + n_components * p + cov_params;
+    let (aic, bic) = aic_bic(win.log_likelihood, n_params, n);
+    let icl = bic + 2.0 * win.entropy;
+
+    let model = GaussianMixture {
+        n_obs: n,
+        n_features: p,
+        n_components,
+        cov_type,
+        weights: win.weights,
+        means: win.means,
+        covariances: win.covariances,
+        log_likelihood: win.log_likelihood,
+        aic,
+        bic,
+        icl,
+        iterations: win.iterations,
+        converged: win.converged,
+    };
+    Ok((model, win.resp_row, win.sample_ll))
+}
+
+/// Result tuple `(model, labels, responsibilities, sample_log_likelihood)` returned by
+/// [`GaussianMixture::fit_and_evaluate`].
+pub type GmmFitEvaluation = (GaussianMixture, Vec<usize>, Mat<f64>, Vec<f64>);
 
 impl GaussianMixture {
     /// Fit a Gaussian Mixture Model via multi-start $k$-means++ seeded EM.
@@ -1554,71 +2425,118 @@ impl GaussianMixture {
         cov_type: GmmCovType,
         config: &GmmConfig,
     ) -> SoResult<Self> {
-        validate_data_mat("GaussianMixture::fit", x, 2, 1)?;
+        let (model, _, _) = fit_gmm_internal(x, n_components, cov_type, config)?;
+        Ok(model)
+    }
+
+    /// Fit a Gaussian Mixture Model and return `(model, labels, responsibilities, sample_log_likelihood)`
+    /// without running redundant post-fit E-steps.
+    ///
+    /// When EM converges (breaking before a trailing M-step), the winning restart's final
+    /// responsibilities and per-sample log-likelihoods already match the fitted parameters
+    /// exactly and are reused directly. When `max_iter` is reached without converging, one
+    /// fused evaluation pass is executed against the final parameters.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`GaussianMixture::fit`] and [`GaussianMixture::evaluate`].
+    pub fn fit_and_evaluate(
+        x: MatRef<'_, f64>,
+        n_components: usize,
+        cov_type: GmmCovType,
+        config: &GmmConfig,
+    ) -> SoResult<GmmFitEvaluation> {
+        let (model, resp_row, sample_ll) = fit_gmm_internal(x, n_components, cov_type, config)?;
+        if model.converged {
+            let n = model.n_obs;
+            let k_comp = model.n_components;
+            let labels = labels_from_resp_row(&resp_row, n, k_comp);
+            let resp = Mat::from_row_major_vec(resp_row, n, k_comp).map_err(map_error)?;
+            Ok((model, labels, resp, sample_ll))
+        } else {
+            let (labels, resp, scores) = model.evaluate(x)?;
+            Ok((model, labels, resp, scores))
+        }
+    }
+
+    /// Evaluate component labels, posterior responsibilities $R \in [0, 1]^{m \times K}$,
+    /// and per-sample log densities $\ln p(x_i)$ in a single cache-blocked pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`], [`SoError::NonFiniteInput`], or
+    /// [`SoError::SingularMatrix`].
+    pub fn evaluate(&self, x: MatRef<'_, f64>) -> SoResult<(Vec<usize>, Mat<f64>, Vec<f64>)> {
+        let (resp_row, sample_ll) = self.evaluate_raw("GaussianMixture::evaluate", x)?;
         let n = x.nrows();
-        let p = x.ncols();
-        if n_components == 0 || n_components > n {
-            return Err(SoError::InvalidInput(format!(
-                "GaussianMixture::fit: n_components must be in 1..={n}, got {n_components}"
-            )));
-        }
-        if config.max_iter == 0 || config.n_init == 0 {
-            return Err(SoError::InvalidInput(
-                "GaussianMixture::fit: max_iter and n_init must be at least 1".to_owned(),
-            ));
-        }
-        validate_non_negative("GmmConfig::tol", config.tol)?;
-        validate_positive("GmmConfig::reg_covar", config.reg_covar)?;
+        let labels = labels_from_resp_row(&resp_row, n, self.n_components);
+        let resp = Mat::from_row_major_vec(resp_row, n, self.n_components).map_err(map_error)?;
+        Ok((labels, resp, sample_ll))
+    }
 
-        let streams = SoRng::seed(config.seed).split_streams(config.n_init);
-        let x_owned = x.to_owned_mat();
-        let runs: Vec<SoResult<GmmRunResult>> = streams
-            .into_par_iter()
-            .map(|rng| run_single_gmm_em(x_owned.as_ref(), n_components, cov_type, config, rng))
-            .collect();
+    fn evaluate_raw(&self, context: &str, x: MatRef<'_, f64>) -> SoResult<(Vec<f64>, Vec<f64>)> {
+        if x.ncols() != self.n_features {
+            return Err(SoError::DimensionMismatch {
+                context: format!("{context} columns"),
+                expected: self.n_features,
+                actual: x.ncols(),
+            });
+        }
+        validate_finite_mat(context, x)?;
+        let n = x.nrows();
+        let p = self.n_features;
+        let k_comp = self.n_components;
+        if n == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
 
-        let mut best: Option<GmmRunResult> = None;
-        for run in runs {
-            let res = run?;
-            let replace = match &best {
-                None => true,
-                Some(prev) => res.log_likelihood > prev.log_likelihood,
-            };
-            if replace {
-                best = Some(res);
+        let x_rm = RowMajorData::from_mat_ref(x);
+        let (x_data, x_stride) = x_rm.as_parts();
+        let mut means_row = vec![0.0_f64; k_comp * p];
+        for k in 0..k_comp {
+            let dst = &mut means_row[k * p..(k + 1) * p];
+            for (j, slot) in dst.iter_mut().enumerate() {
+                *slot = self.means[(k, j)];
             }
         }
-        let win = best.ok_or_else(|| {
-            SoError::NumericalInstability(
-                "GaussianMixture::fit produced no valid EM run".to_owned(),
-            )
-        })?;
-
-        let cov_params = match cov_type {
-            GmmCovType::Full => n_components * (p * (p + 1)) / 2,
-            GmmCovType::Tied => (p * (p + 1)) / 2,
-            GmmCovType::Diag => n_components * p,
-            GmmCovType::Spherical => n_components,
+        let needs_mat_bufs = matches!(self.cov_type, GmmCovType::Full | GmmCovType::Tied);
+        let prepared = GmmPreparedCovs::prepare(
+            &self.weights,
+            &self.covariances,
+            self.cov_type,
+            p,
+            None,
+            true,
+        )?;
+        let e_view = GmmEstepView {
+            x_data,
+            x_stride,
+            p,
+            k_comp,
+            means_row: &means_row,
+            prepared: &prepared,
         };
-        let n_params = (n_components - 1) + n_components * p + cov_params;
-        let (aic, bic) = aic_bic(win.log_likelihood, n_params, n);
-        let icl = bic + 2.0 * win.entropy;
 
-        Ok(Self {
-            n_obs: n,
-            n_features: p,
-            n_components,
-            cov_type,
-            weights: win.weights,
-            means: win.means,
-            covariances: win.covariances,
-            log_likelihood: win.log_likelihood,
-            aic,
-            bic,
-            icl,
-            iterations: win.iterations,
-            converged: win.converged,
-        })
+        let req_chunks = if n >= 1024 && n.saturating_mul(p) >= 32_768 {
+            4
+        } else {
+            1
+        };
+        let chunk_rows = n.div_ceil(req_chunks);
+        let actual_chunks = n.div_ceil(chunk_rows);
+        let mut scratches: Vec<GmmEstepScratch> = (0..actual_chunks)
+            .map(|_| GmmEstepScratch::new(GMM_ESTEP_TILE_ROWS, p, k_comp, needs_mat_bufs))
+            .collect();
+        let mut resp_row = vec![0.0_f64; n * k_comp];
+        let mut sample_ll = vec![0.0_f64; n];
+        let _ = gmm_e_step_fused(
+            &e_view,
+            &mut resp_row,
+            &mut sample_ll,
+            &mut scratches,
+            chunk_rows,
+        )?;
+        Ok((resp_row, sample_ll))
     }
 
     /// Compute per-sample log density $\ln p(x_i) = \ln \sum_{k=1}^K \hat{\pi}_k \mathcal{N}(x_i \mid \hat{\mu}_k, \hat{\Sigma}_k)$.
@@ -1627,30 +2545,8 @@ impl GaussianMixture {
     ///
     /// Returns [`SoError::DimensionMismatch`] or [`SoError::NonFiniteInput`].
     pub fn score_samples(&self, x: MatRef<'_, f64>) -> SoResult<Vec<f64>> {
-        if x.ncols() != self.n_features {
-            return Err(SoError::DimensionMismatch {
-                context: "GaussianMixture::score_samples columns".to_owned(),
-                expected: self.n_features,
-                actual: x.ncols(),
-            });
-        }
-        validate_finite_mat("GaussianMixture::score_samples", x)?;
-        let log_wp = gmm_log_weighted_prob(
-            x,
-            &self.weights,
-            self.means.as_ref(),
-            &self.covariances,
-            self.cov_type,
-        )?;
-        let mut out = Vec::with_capacity(x.nrows());
-        let mut row_buf = vec![0.0_f64; self.n_components];
-        for i in 0..x.nrows() {
-            for (k, slot) in row_buf.iter_mut().enumerate() {
-                *slot = log_wp[(i, k)];
-            }
-            out.push(logsumexp(&row_buf));
-        }
-        Ok(out)
+        let (_, sample_ll) = self.evaluate_raw("GaussianMixture::score_samples", x)?;
+        Ok(sample_ll)
     }
 
     /// Compute posterior responsibility matrix $R \in [0, 1]^{m \times K}$ for observations `x`.
@@ -1659,34 +2555,8 @@ impl GaussianMixture {
     ///
     /// Returns [`SoError::DimensionMismatch`] or [`SoError::NonFiniteInput`].
     pub fn predict_proba(&self, x: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
-        if x.ncols() != self.n_features {
-            return Err(SoError::DimensionMismatch {
-                context: "GaussianMixture::predict_proba columns".to_owned(),
-                expected: self.n_features,
-                actual: x.ncols(),
-            });
-        }
-        validate_finite_mat("GaussianMixture::predict_proba", x)?;
-        let log_wp = gmm_log_weighted_prob(
-            x,
-            &self.weights,
-            self.means.as_ref(),
-            &self.covariances,
-            self.cov_type,
-        )?;
-        let n = x.nrows();
-        let mut probs = Mat::<f64>::zeros(n, self.n_components);
-        let mut row_buf = vec![0.0_f64; self.n_components];
-        for i in 0..n {
-            for (k, slot) in row_buf.iter_mut().enumerate() {
-                *slot = log_wp[(i, k)];
-            }
-            let lse = logsumexp(&row_buf);
-            for (k, &v) in row_buf.iter().enumerate() {
-                probs[(i, k)] = (v - lse).exp();
-            }
-        }
-        Ok(probs)
+        let (resp_row, _) = self.evaluate_raw("GaussianMixture::predict_proba", x)?;
+        Mat::from_row_major_vec(resp_row, x.nrows(), self.n_components).map_err(map_error)
     }
 
     /// Predict the most probable component index `0..K` for each row of `x`.
@@ -1695,20 +2565,12 @@ impl GaussianMixture {
     ///
     /// Propagates errors from [`GaussianMixture::predict_proba`].
     pub fn predict(&self, x: MatRef<'_, f64>) -> SoResult<Vec<usize>> {
-        let probs = self.predict_proba(x)?;
-        let mut labels = Vec::with_capacity(x.nrows());
-        for i in 0..x.nrows() {
-            let mut best_k = 0usize;
-            let mut best_p = probs[(i, 0)];
-            for k in 1..self.n_components {
-                if probs[(i, k)] > best_p {
-                    best_p = probs[(i, k)];
-                    best_k = k;
-                }
-            }
-            labels.push(best_k);
-        }
-        Ok(labels)
+        let (resp_row, _) = self.evaluate_raw("GaussianMixture::predict_proba", x)?;
+        Ok(labels_from_resp_row(
+            &resp_row,
+            x.nrows(),
+            self.n_components,
+        ))
     }
 }
 
@@ -1758,10 +2620,440 @@ const POW2_NEG_512: f64 = f64::from_bits(((1023 - 512) as u64) << 52);
 /// Exact power-of-two factor $2^{+512}$ inverse to [`POW2_NEG_512`].
 const POW2_POS_512: f64 = f64::from_bits(((1023 + 512) as u64) << 52);
 
-/// Center `x` column-wise via pre-scaled, Sterbenz-anchored two-step compensated
-/// centering (`so_linalg::accurate_mean_and_residuals`) and equilibrate $X_c$ by an
-/// exact power of two $s = 2^k$ so $\max_{i,j} |\tilde{X}_{c,ij}| \in [1, 2)$ with zero
-/// mantissa rounding.
+/// Single-pass layout-aware scan computing column-wise `(min, max, sum)` while verifying
+/// finiteness via the IEEE-754 absorbing-non-finite sum invariant (falling back to
+/// `validate_finite_mat` for exact error indexing on any non-finite entry).
+fn scan_col_min_max_sum(
+    context: &str,
+    x: MatRef<'_, f64>,
+) -> SoResult<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+    let n = x.nrows();
+    let p = x.ncols();
+    let n_chunks = if n >= 1024 && n.saturating_mul(p) >= 32_768 {
+        (n / 1024).clamp(1, 8)
+    } else {
+        1
+    };
+
+    let scan_chunk = |r0: usize, r1: usize| -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        let mut c_min = vec![f64::INFINITY; p];
+        let mut c_max = vec![f64::NEG_INFINITY; p];
+        let mut c_sum = vec![0.0_f64; p];
+        if let Some((data, row_stride)) = x.try_strided_row_major() {
+            let first_row = &data[r0 * row_stride..r0 * row_stride + p];
+            c_min.copy_from_slice(first_row);
+            c_max.copy_from_slice(first_row);
+            let mut blk_sum = vec![0.0_f64; p];
+            let mut i = r0;
+            while i < r1 {
+                let b_end = (i + 64).min(r1);
+                blk_sum.fill(0.0);
+                for row_idx in i..b_end {
+                    let row = &data[row_idx * row_stride..row_idx * row_stride + p];
+                    for (((mn, mx), bs), &v) in c_min
+                        .iter_mut()
+                        .zip(c_max.iter_mut())
+                        .zip(blk_sum.iter_mut())
+                        .zip(row.iter())
+                    {
+                        if v < *mn {
+                            *mn = v;
+                        }
+                        if v > *mx {
+                            *mx = v;
+                        }
+                        *bs += v;
+                    }
+                }
+                for (cs, &bs) in c_sum.iter_mut().zip(blk_sum.iter()) {
+                    *cs += bs;
+                }
+                i = b_end;
+            }
+        } else if let Some((data, col_stride)) = x.try_strided_col_major() {
+            for j in 0..p {
+                let col = &data[j * col_stride + r0..j * col_stride + r1];
+                let mut mn = col[0];
+                let mut mx = col[0];
+                let mut total = 0.0_f64;
+                for blk in col.chunks(64) {
+                    let mut b_sum = 0.0_f64;
+                    for &v in blk {
+                        if v < mn {
+                            mn = v;
+                        }
+                        if v > mx {
+                            mx = v;
+                        }
+                        b_sum += v;
+                    }
+                    total += b_sum;
+                }
+                c_min[j] = mn;
+                c_max[j] = mx;
+                c_sum[j] = total;
+            }
+        } else {
+            for j in 0..p {
+                let v0 = x[(r0, j)];
+                c_min[j] = v0;
+                c_max[j] = v0;
+            }
+            let mut blk_sum = vec![0.0_f64; p];
+            let mut i = r0;
+            while i < r1 {
+                let b_end = (i + 64).min(r1);
+                blk_sum.fill(0.0);
+                for row_idx in i..b_end {
+                    for j in 0..p {
+                        let v = x[(row_idx, j)];
+                        if v < c_min[j] {
+                            c_min[j] = v;
+                        }
+                        if v > c_max[j] {
+                            c_max[j] = v;
+                        }
+                        blk_sum[j] += v;
+                    }
+                }
+                for (cs, &bs) in c_sum.iter_mut().zip(blk_sum.iter()) {
+                    *cs += bs;
+                }
+                i = b_end;
+            }
+        }
+        (c_min, c_max, c_sum)
+    };
+
+    let (col_min, col_max, col_sum) = if n_chunks == 1 {
+        scan_chunk(0, n)
+    } else {
+        let parts: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> = (0..n_chunks)
+            .into_par_iter()
+            .map(|idx| {
+                let (r0, r1) = chunk_bounds(n, n_chunks, idx);
+                scan_chunk(r0, r1)
+            })
+            .collect();
+        let mut iter = parts.into_iter();
+        let (mut mn, mut mx, mut sm) = match iter.next() {
+            Some(first) => first,
+            None => return Ok((vec![0.0; p], vec![0.0; p], vec![0.0; p])),
+        };
+        for (c_mn, c_mx, c_sm) in iter {
+            for (((a_mn, &b_mn), (a_mx, &b_mx)), (a_sm, &b_sm)) in mn
+                .iter_mut()
+                .zip(c_mn.iter())
+                .zip(mx.iter_mut().zip(c_mx.iter()))
+                .zip(sm.iter_mut().zip(c_sm.iter()))
+            {
+                if b_mn < *a_mn {
+                    *a_mn = b_mn;
+                }
+                if b_mx > *a_mx {
+                    *a_mx = b_mx;
+                }
+                *a_sm += b_sm;
+            }
+        }
+        (mn, mx, sm)
+    };
+
+    let any_non_finite = col_sum.iter().any(|v| !v.is_finite())
+        || col_min.iter().any(|v| !v.is_finite())
+        || col_max.iter().any(|v| !v.is_finite());
+    if any_non_finite {
+        validate_finite_mat(context, x)?;
+    }
+
+    Ok((col_min, col_max, col_sum))
+}
+
+struct ColCenterEquilParams {
+    px: f64,
+    scale: f64,
+    inv_scale: f64,
+    use_mul_inv: bool,
+    anchors: Vec<f64>,
+    means_u: Vec<f64>,
+    is_const: Vec<bool>,
+    simple_fast: bool,
+}
+
+impl ColCenterEquilParams {
+    #[inline]
+    fn center_scale_entry(&self, val: f64, j: usize) -> f64 {
+        if self.is_const[j] {
+            return 0.0;
+        }
+        if self.simple_fast {
+            val * self.inv_scale - self.means_u[j]
+        } else {
+            let shifted = if self.px == 1.0 {
+                val - self.anchors[j]
+            } else {
+                val * self.px - self.anchors[j]
+            };
+            let u = if self.use_mul_inv {
+                shifted * self.inv_scale
+            } else {
+                shifted / self.scale
+            };
+            u - self.means_u[j]
+        }
+    }
+}
+
+/// Compute exact power-of-two equilibration parameters and Sterbenz-anchored column means
+/// for `x`. Returns `Ok(None)` if all columns are constant ($X_c \equiv 0$).
+fn compute_col_center_equil_params(
+    context: &str,
+    x: MatRef<'_, f64>,
+) -> SoResult<Option<ColCenterEquilParams>> {
+    let n = x.nrows();
+    let p = x.ncols();
+    let nf = n as f64;
+    let (col_min, col_max, col_sum) = scan_col_min_max_sum(context, x)?;
+
+    let mut global_max_abs = 0.0_f64;
+    for (&mn, &mx) in col_min.iter().zip(col_max.iter()) {
+        let a = mn.abs().max(mx.abs());
+        if a > global_max_abs {
+            global_max_abs = a;
+        }
+    }
+    let px = if global_max_abs > 1.0e300 {
+        POW2_NEG_512
+    } else {
+        1.0
+    };
+
+    let mut anchors = vec![0.0_f64; p];
+    let mut is_const = vec![false; p];
+    let mut any_const = false;
+    let mut any_anchored = false;
+    let mut any_needs_twopass = px != 1.0;
+    let mut max_span = 0.0_f64;
+
+    for j in 0..p {
+        if col_min[j] == col_max[j] {
+            is_const[j] = true;
+            any_const = true;
+            continue;
+        }
+        let lo = col_min[j] * px;
+        let hi = col_max[j] * px;
+        let anchor = sterbenz_anchor(lo, hi);
+        anchors[j] = anchor;
+        if anchor != 0.0 {
+            any_anchored = true;
+            any_needs_twopass = true;
+        }
+        let span = (hi - anchor) - (lo - anchor);
+        if span > max_span {
+            max_span = span;
+        }
+        let col_abs = lo.abs().max(hi.abs());
+        if !col_sum[j].is_finite() || col_abs > 16.0 * span {
+            any_needs_twopass = true;
+        }
+    }
+
+    if max_span == 0.0 {
+        return Ok(None);
+    }
+
+    let scale = exact_pow2_scale(max_span);
+    let inv_scale = 1.0 / scale;
+    let use_mul_inv = inv_scale.is_finite();
+    if !use_mul_inv {
+        any_needs_twopass = true;
+    }
+
+    let mut means_u = vec![0.0_f64; p];
+    if !any_needs_twopass {
+        for j in 0..p {
+            if !is_const[j] {
+                means_u[j] = (col_sum[j] * inv_scale) / nf;
+            }
+        }
+    } else {
+        for j in 0..p {
+            if is_const[j] {
+                continue;
+            }
+            let anchor = anchors[j];
+            let mut s1 = NeumaierSum::new();
+            for i in 0..n {
+                let shifted = if px == 1.0 {
+                    x[(i, j)] - anchor
+                } else {
+                    x[(i, j)] * px - anchor
+                };
+                let u = if use_mul_inv {
+                    shifted * inv_scale
+                } else {
+                    shifted / scale
+                };
+                s1.add(u);
+            }
+            let m0 = s1.sum() / nf;
+            let mut s2 = NeumaierSum::new();
+            for i in 0..n {
+                let shifted = if px == 1.0 {
+                    x[(i, j)] - anchor
+                } else {
+                    x[(i, j)] * px - anchor
+                };
+                let u = if use_mul_inv {
+                    shifted * inv_scale
+                } else {
+                    shifted / scale
+                };
+                s2.add(u - m0);
+            }
+            means_u[j] = m0 + s2.sum() / nf;
+        }
+    }
+
+    let simple_fast = px == 1.0 && use_mul_inv && !any_const && !any_anchored;
+    Ok(Some(ColCenterEquilParams {
+        px,
+        scale,
+        inv_scale,
+        use_mul_inv,
+        anchors,
+        means_u,
+        is_const,
+        simple_fast,
+    }))
+}
+
+/// Fill row-major centered+equilibrated tile `dst[..t_rows * p]` for rows `t0..t1` of `x`
+/// and return $\sum_{i=t_0}^{t_1-1} \|x_{c,i}\|_2^4$ simultaneously in one cache-friendly pass.
+fn fill_centered_row_tile_and_norm4(
+    x: MatRef<'_, f64>,
+    params: &ColCenterEquilParams,
+    t0: usize,
+    t1: usize,
+    dst: &mut [f64],
+    r2_scratch: &mut [f64],
+) -> f64 {
+    let p = x.ncols();
+    let t_rows = t1 - t0;
+    let mut tile_norm4 = 0.0_f64;
+
+    if let Some((data, row_stride)) = x.try_strided_row_major() {
+        if params.simple_fast {
+            let inv_scale = params.inv_scale;
+            let means_u = &params.means_u;
+            for local_i in 0..t_rows {
+                let src = &data[(t0 + local_i) * row_stride..(t0 + local_i) * row_stride + p];
+                let out_row = &mut dst[local_i * p..(local_i + 1) * p];
+                let mut r2 = 0.0_f64;
+                for ((o, &xv), &mu) in out_row.iter_mut().zip(src.iter()).zip(means_u.iter()) {
+                    let v = xv * inv_scale - mu;
+                    *o = v;
+                    r2 += v * v;
+                }
+                tile_norm4 += r2 * r2;
+            }
+        } else {
+            for local_i in 0..t_rows {
+                let src = &data[(t0 + local_i) * row_stride..(t0 + local_i) * row_stride + p];
+                let out_row = &mut dst[local_i * p..(local_i + 1) * p];
+                let mut r2 = 0.0_f64;
+                for (j, (o, &xv)) in out_row.iter_mut().zip(src.iter()).enumerate() {
+                    let v = params.center_scale_entry(xv, j);
+                    *o = v;
+                    r2 += v * v;
+                }
+                tile_norm4 += r2 * r2;
+            }
+        }
+    } else if let Some((data, col_stride)) = x.try_strided_col_major() {
+        let r2_slice = &mut r2_scratch[..t_rows];
+        r2_slice.fill(0.0);
+        if params.simple_fast {
+            let inv_scale = params.inv_scale;
+            let means_u = &params.means_u;
+            for (j, &mu) in means_u.iter().enumerate() {
+                let col = &data[j * col_stride + t0..j * col_stride + t1];
+                for (local_i, (&xv, r2_slot)) in col.iter().zip(r2_slice.iter_mut()).enumerate() {
+                    let v = xv * inv_scale - mu;
+                    dst[local_i * p + j] = v;
+                    *r2_slot += v * v;
+                }
+            }
+        } else {
+            for j in 0..p {
+                if params.is_const[j] {
+                    for local_i in 0..t_rows {
+                        dst[local_i * p + j] = 0.0;
+                    }
+                    continue;
+                }
+                let col = &data[j * col_stride + t0..j * col_stride + t1];
+                for (local_i, (&xv, r2_slot)) in col.iter().zip(r2_slice.iter_mut()).enumerate() {
+                    let v = params.center_scale_entry(xv, j);
+                    dst[local_i * p + j] = v;
+                    *r2_slot += v * v;
+                }
+            }
+        }
+        for &r2 in r2_slice.iter() {
+            tile_norm4 += r2 * r2;
+        }
+    } else {
+        for local_i in 0..t_rows {
+            let out_row = &mut dst[local_i * p..(local_i + 1) * p];
+            let mut r2 = 0.0_f64;
+            for (j, o) in out_row.iter_mut().enumerate() {
+                let v = params.center_scale_entry(x[(t0 + local_i, j)], j);
+                *o = v;
+                r2 += v * v;
+            }
+            tile_norm4 += r2 * r2;
+        }
+    }
+
+    tile_norm4
+}
+
+/// Cancellation-free direct evaluation of $\sum_{i=0}^{n-1} \|x_{c,i} x_{c,i}^\top - S^{(0)}\|_F^2$
+/// invoked automatically when $\sum_i \|x_{c,i}\|_2^4$ and $n \|S^{(0)}\|_F^2$ nearly cancel.
+fn direct_lw_beta_sum_sq(
+    x: MatRef<'_, f64>,
+    params: &ColCenterEquilParams,
+    s0_tilde: MatRef<'_, f64>,
+) -> f64 {
+    let n = x.nrows();
+    let p = x.ncols();
+    let mut row = vec![0.0_f64; p];
+    let mut total = 0.0_f64;
+    for i in 0..n {
+        for (j, slot) in row.iter_mut().enumerate() {
+            *slot = params.center_scale_entry(x[(i, j)], j);
+        }
+        let mut row_acc = 0.0_f64;
+        for a in 0..p {
+            let ra = row[a];
+            let d_aa = ra * ra - s0_tilde[(a, a)];
+            row_acc += d_aa * d_aa;
+            let mut off = 0.0_f64;
+            for b in (a + 1)..p {
+                let d_ab = ra * row[b] - s0_tilde[(a, b)];
+                off += d_ab * d_ab;
+            }
+            row_acc += 2.0 * off;
+        }
+        total += row_acc;
+    }
+    total
+}
+
+/// Center `x` column-wise via pre-scaled, Sterbenz-anchored centering and equilibrate $X_c$
+/// by an exact power of two $s = 2^k$ with zero mantissa rounding.
 ///
 /// Returns `Ok(None)` if $X_c \equiv 0$ (all columns constant); otherwise returns
 /// `Ok(Some((x_c_tilde, scale, prescale)))` such that original centered data equals
@@ -1769,59 +3061,21 @@ const POW2_POS_512: f64 = f64::from_bits(((1023 + 512) as u64) << 52);
 fn center_and_equilibrate(x: MatRef<'_, f64>) -> SoResult<Option<(Mat<f64>, f64, f64)>> {
     let n = x.nrows();
     let p = x.ncols();
-
-    let global_max_abs = mat_max_abs(x)?;
-    let px = if global_max_abs > 1.0e300 {
-        POW2_NEG_512
-    } else {
-        1.0
-    };
-
-    let mut x_c = Mat::<f64>::zeros(n, p);
-    let mut y_buf = vec![0.0_f64; n];
-    let mut max_abs = 0.0_f64;
-
-    for j in 0..p {
-        let mut min_v = x[(0, j)];
-        let mut max_v = x[(0, j)];
-        for i in 1..n {
-            let v = x[(i, j)];
-            if v < min_v {
-                min_v = v;
-            }
-            if v > max_v {
-                max_v = v;
-            }
-        }
-        if min_v == max_v {
-            continue;
-        }
-
-        let anchor = sterbenz_anchor(min_v * px, max_v * px);
-        for (i, slot) in y_buf.iter_mut().enumerate() {
-            *slot = x[(i, j)] * px - anchor;
-        }
-        let parts = accurate_mean_and_residuals(&y_buf)?;
-        let col_max = inf_norm(&parts.residuals);
-        if col_max > max_abs {
-            max_abs = col_max;
-        }
-        for (i, &d) in parts.residuals.iter().enumerate() {
-            x_c[(i, j)] = d;
-        }
-    }
-
-    if max_abs == 0.0 {
+    let Some(params) = compute_col_center_equil_params("center_and_equilibrate", x)? else {
         return Ok(None);
-    }
-
-    let scale = exact_pow2_scale(max_abs);
-    for j in 0..p {
-        for i in 0..n {
-            x_c[(i, j)] /= scale;
+    };
+    let mut buf = vec![0.0_f64; n * p];
+    let mut r2_scratch = vec![
+        0.0_f64;
+        if x.try_strided_row_major().is_some() {
+            0
+        } else {
+            n
         }
-    }
-    Ok(Some((x_c, scale, px)))
+    ];
+    let _ = fill_centered_row_tile_and_norm4(x, &params, 0, n, &mut buf, &mut r2_scratch);
+    let x_c = Mat::from_row_major_vec(buf, n, p).map_err(map_error)?;
+    Ok(Some((x_c, params.scale, params.px)))
 }
 
 /// Exact analytical $O(n p^2)$ Ledoit–Wolf (2004) optimal shrinkage covariance estimator
@@ -1846,9 +3100,10 @@ pub fn ledoit_wolf_cov(x: MatRef<'_, f64>) -> SoResult<ShrinkageCovResult> {
 /// `ddof` (`0` for MLE $1/T$, `1` for unbiased $1/(T - 1)$ matching Schäfer–Strimmer 2005 /
 /// R `corpcor` and complete-data [`ledoit_wolf_cov_pairwise_nan`]).
 ///
-/// Uses exact power-of-two equilibration on centered data and a cancellation-free direct
-/// anisotropy norm so shrinkage intensity is scale-invariant and covariance estimates are
-/// scale-equivariant across $c \in [10^{-100}, 10^{+100}]$.
+/// Uses exact power-of-two equilibration on centered data, cache-blocked BLAS-3 Gram tiles,
+/// an $O(n p)$ quartic-norm $\beta^2$ identity with automatic cancellation fallback, and a
+/// cancellation-free direct anisotropy norm so shrinkage intensity is scale-invariant and
+/// covariance estimates are scale-equivariant across $c \in [10^{-140}, 10^{+140}]$.
 ///
 /// # Errors
 ///
@@ -1861,7 +3116,19 @@ pub fn ledoit_wolf_cov_with_ddof(x: MatRef<'_, f64>, ddof: usize) -> SoResult<Sh
             "ledoit_wolf_cov_with_ddof: ddof must be 0 or 1, got {ddof}"
         )));
     }
-    validate_data_mat("ledoit_wolf_cov_with_ddof", x, 2, 1)?;
+    if x.ncols() < 1 {
+        return Err(SoError::InvalidInput(format!(
+            "ledoit_wolf_cov_with_ddof: need at least 1 column(s), got {}",
+            x.ncols()
+        )));
+    }
+    if x.nrows() < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "ledoit_wolf_cov_with_ddof".to_owned(),
+            required: 2,
+            actual: x.nrows(),
+        });
+    }
     let n = x.nrows();
     let p = x.ncols();
     let nf = n as f64;
@@ -1869,7 +3136,7 @@ pub fn ledoit_wolf_cov_with_ddof(x: MatRef<'_, f64>, ddof: usize) -> SoResult<Sh
     let dof = (n - ddof) as f64;
     let scale_ratio = nf / dof;
 
-    let Some((x_c, scale, px)) = center_and_equilibrate(x)? else {
+    let Some(params) = compute_col_center_equil_params("ledoit_wolf_cov_with_ddof", x)? else {
         return Ok(ShrinkageCovResult {
             covariance: Mat::<f64>::zeros(p, p),
             shrinkage: 1.0,
@@ -1877,7 +3144,93 @@ pub fn ledoit_wolf_cov_with_ddof(x: MatRef<'_, f64>, ddof: usize) -> SoResult<Sh
         });
     };
 
-    let mut s0_tilde = safe_gram_xtx(x_c.as_ref())?;
+    let (mut s0_tilde, sum_norm4) = if p <= 64 && n >= 512 {
+        // L2-resident row-tiled streaming: avoids allocating a full n x p centered matrix,
+        // fuses sum_i ||x_{c,i}||_2^4 with centering, and hits linearspan's row-major AVX2 Gram.
+        let n_chunks = if n >= 2048 {
+            8
+        } else if n >= 1024 {
+            4
+        } else {
+            2
+        };
+        let tile_base = (16_384 / p.max(1)).clamp(256, 512);
+        let buf_cap = tile_base + 255;
+        let needs_r2_buf = x.try_strided_row_major().is_none();
+
+        let partials: Vec<SoResult<(Mat<f64>, f64)>> = (0..n_chunks)
+            .into_par_iter()
+            .map(|idx| {
+                let (c_start, c_end) = chunk_bounds(n, n_chunks, idx);
+                let mut tile_buf = vec![0.0_f64; buf_cap * p];
+                let mut r2_scratch = vec![0.0_f64; if needs_r2_buf { buf_cap } else { 0 }];
+                let mut local_gram = Mat::<f64>::zeros(p, p);
+                let mut local_norm4 = 0.0_f64;
+
+                let mut t0 = c_start;
+                while t0 < c_end {
+                    let rem = c_end - t0;
+                    let t_rows = if rem <= buf_cap { rem } else { tile_base };
+                    let t1 = t0 + t_rows;
+                    let tile_slice = &mut tile_buf[..t_rows * p];
+                    local_norm4 += fill_centered_row_tile_and_norm4(
+                        x,
+                        &params,
+                        t0,
+                        t1,
+                        tile_slice,
+                        &mut r2_scratch,
+                    );
+                    let tile_ref = mat_ref_row_major(tile_slice, t_rows, p)?;
+                    let g_tile = safe_gram_xtx_with_par(tile_ref, Par::Seq)?;
+                    mat_axpy_in_place(1.0, g_tile.as_ref(), local_gram.as_mut())?;
+                    t0 = t1;
+                }
+                Ok((local_gram, local_norm4))
+            })
+            .collect();
+
+        let mut total_gram = Mat::<f64>::zeros(p, p);
+        let mut total_norm4 = 0.0_f64;
+        for part in partials {
+            let (g_part, n4_part) = part?;
+            mat_axpy_in_place(1.0, g_part.as_ref(), total_gram.as_mut())?;
+            total_norm4 += n4_part;
+        }
+        (total_gram, total_norm4)
+    } else {
+        let mut x_c_row = vec![0.0_f64; n * p];
+        let needs_r2_buf = x.try_strided_row_major().is_none();
+        let total_norm4 = if n >= 512 && n.saturating_mul(p) >= 65_536 {
+            let req_chunks = 4usize;
+            let chunk_rows = n.div_ceil(req_chunks);
+            let chunk_n4: Vec<f64> = x_c_row
+                .par_chunks_mut(chunk_rows * p)
+                .enumerate()
+                .map(|(idx, dst)| {
+                    let t0 = idx * chunk_rows;
+                    let t_rows = dst.len() / p;
+                    let mut r2_scratch = vec![0.0_f64; if needs_r2_buf { t_rows } else { 0 }];
+                    fill_centered_row_tile_and_norm4(
+                        x,
+                        &params,
+                        t0,
+                        t0 + t_rows,
+                        dst,
+                        &mut r2_scratch,
+                    )
+                })
+                .collect();
+            chunk_n4.into_iter().sum()
+        } else {
+            let mut r2_scratch = vec![0.0_f64; if needs_r2_buf { n } else { 0 }];
+            fill_centered_row_tile_and_norm4(x, &params, 0, n, &mut x_c_row, &mut r2_scratch)
+        };
+        let x_c_ref = mat_ref_row_major(&x_c_row, n, p)?;
+        let g = safe_gram_xtx(x_c_ref)?;
+        (g, total_norm4)
+    };
+
     mat_scal_in_place(1.0 / nf, s0_tilde.as_mut())?;
     let tr_s0 = trace(s0_tilde.as_ref())?;
 
@@ -1895,17 +3248,17 @@ pub fn ledoit_wolf_cov_with_ddof(x: MatRef<'_, f64>, ddof: usize) -> SoResult<Sh
     let delta2_0 = d_aniso0 / pf;
     let tau_iso = (pf * f64::EPSILON * mu0_tilde).powi(2);
 
-    // Exact identity: sum_k ||x_k x_k^T - S^(0)||_F^2 = sum_k ||x_k||_2^4 - n ||S^(0)||_F^2
-    let mut sum_norm4 = 0.0_f64;
-    for i in 0..n {
-        let mut r2 = 0.0_f64;
-        for j in 0..p {
-            let v = x_c[(i, j)];
-            r2 += v * v;
-        }
-        sum_norm4 += r2 * r2;
-    }
-    let beta_bar2_0 = ((sum_norm4 - nf * s0_frob_sq) / (nf * nf * pf)).max(0.0);
+    // Exact O(n p) identity: sum_i ||x_i x_i^T - S^(0)||_F^2 = sum_i ||x_i||_2^4 - n ||S^(0)||_F^2,
+    // with automatic cancellation-free direct fallback whenever term1 and term2 nearly cancel.
+    let term1 = sum_norm4;
+    let term2 = nf * s0_frob_sq;
+    let raw_diff = term1 - term2;
+    let beta_sum_sq = if term1 > 0.0 && raw_diff < 1e-8 * term1 {
+        direct_lw_beta_sum_sq(x, &params, s0_tilde.as_ref())
+    } else {
+        raw_diff.max(0.0)
+    };
+    let beta_bar2_0 = (beta_sum_sq / (nf * nf * pf)).max(0.0);
     let shrinkage = if p == 1 || delta2_0 <= tau_iso {
         1.0
     } else {
@@ -1920,9 +3273,9 @@ pub fn ledoit_wolf_cov_with_ddof(x: MatRef<'_, f64>, ddof: usize) -> SoResult<Sh
         } else {
             (1.0 - shrinkage) * s_ij
         };
-        unscale_cov_entry(v, scale, px)
+        unscale_cov_entry(v, params.scale, params.px)
     });
-    let target_scale = unscale_cov_entry(mu_tilde, scale, px);
+    let target_scale = unscale_cov_entry(mu_tilde, params.scale, params.px);
     if !target_scale.is_finite()
         || so_linalg::validate_finite_mat("covariance", covariance.as_ref()).is_err()
     {
@@ -3175,4 +4528,517 @@ pub fn graphical_lasso(
         iterations,
         converged,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn brute_force_ledoit_wolf(x: MatRef<'_, f64>) -> (f64, f64, Mat<f64>) {
+        let n = x.nrows();
+        let p = x.ncols();
+        let nf = n as f64;
+        let pf = p as f64;
+        let mut means = vec![0.0_f64; p];
+        for j in 0..p {
+            let mut s = 0.0_f64;
+            for i in 0..n {
+                s += x[(i, j)];
+            }
+            means[j] = s / nf;
+        }
+        let xc = Mat::from_fn(n, p, |i, j| x[(i, j)] - means[j]);
+        let mut s = Mat::<f64>::zeros(p, p);
+        for i in 0..n {
+            for a in 0..p {
+                let xa = xc[(i, a)] / nf;
+                s[(a, a)] += xa * xc[(i, a)];
+                for b in (a + 1)..p {
+                    let v = xa * xc[(i, b)];
+                    s[(a, b)] += v;
+                    s[(b, a)] += v;
+                }
+            }
+        }
+        let mu = (0..p).map(|j| s[(j, j)]).sum::<f64>() / pf;
+        let mut d2 = 0.0_f64;
+        for a in 0..p {
+            let da = s[(a, a)] - mu;
+            d2 += da * da;
+            for b in (a + 1)..p {
+                let v = s[(a, b)];
+                d2 += 2.0 * v * v;
+            }
+        }
+        let delta2 = d2 / pf;
+
+        let mut b2 = 0.0_f64;
+        for i in 0..n {
+            for a in 0..p {
+                let xa = xc[(i, a)];
+                let daa = xa * xa - s[(a, a)];
+                b2 += daa * daa;
+                for b in (a + 1)..p {
+                    let dab = xa * xc[(i, b)] - s[(a, b)];
+                    b2 += 2.0 * dab * dab;
+                }
+            }
+        }
+        let beta_bar2 = b2 / (nf * nf * pf);
+        let shrinkage = if p == 1 || delta2 <= (pf * f64::EPSILON * mu).powi(2) {
+            1.0
+        } else {
+            (beta_bar2.min(delta2) / delta2).clamp(0.0, 1.0)
+        };
+        let cov = Mat::from_fn(p, p, |a, b| {
+            if a == b {
+                (1.0 - shrinkage) * s[(a, a)] + shrinkage * mu
+            } else {
+                (1.0 - shrinkage) * s[(a, b)]
+            }
+        });
+        (shrinkage, mu, cov)
+    }
+
+    fn brute_force_gmm_eval(x: MatRef<'_, f64>, model: &GaussianMixture) -> (Vec<f64>, Mat<f64>) {
+        let n = x.nrows();
+        let p = x.ncols();
+        let k_comp = model.n_components;
+        let const_term = -(p as f64) * HALF_LN_2PI;
+        let mut chols = Vec::with_capacity(k_comp);
+        for cov in &model.covariances {
+            chols.push(cholesky_with_jitter(cov.as_ref()).unwrap());
+        }
+        let mut sample_ll = Vec::with_capacity(n);
+        let mut resp = Mat::<f64>::zeros(n, k_comp);
+        let mut diff = vec![0.0_f64; p];
+        let mut lw = vec![0.0_f64; k_comp];
+        for i in 0..n {
+            for k in 0..k_comp {
+                for j in 0..p {
+                    diff[j] = x[(i, j)] - model.means[(k, j)];
+                }
+                solve_lower_in_place(chols[k].lower_factor(), &mut diff).unwrap();
+                let z = l2_norm(&diff);
+                lw[k] = model.weights[k].max(1e-300).ln() + const_term
+                    - 0.5 * chols[k].log_det()
+                    - 0.5 * z * z;
+            }
+            let lse = logsumexp(&lw);
+            sample_ll.push(lse);
+            for k in 0..k_comp {
+                resp[(i, k)] = (lw[k] - lse).exp();
+            }
+        }
+        (sample_ll, resp)
+    }
+
+    #[test]
+    fn ledoit_wolf_cov_cancellation_fallback_rank1_constant_and_tiled_parity() {
+        // 1. Exact antipodal rank-1: x_i = (-1)^i * v => sum ||x_i||^4 == n ||S||_F^2 (100% cancel!)
+        let v = [1.5_f64, -2.25, 0.75, 3.0];
+        let n_r1 = 16usize;
+        let p_r1 = v.len();
+        let x_antipodal = Mat::from_fn(n_r1, p_r1, |i, j| if i % 2 == 0 { v[j] } else { -v[j] });
+        let lw_r1 = ledoit_wolf_cov(x_antipodal.as_ref()).unwrap();
+        assert_eq!(
+            lw_r1.shrinkage, 0.0,
+            "antipodal rank-1 has zero sample covariance variance (beta^2 == 0)"
+        );
+        for a in 0..p_r1 {
+            for b in 0..p_r1 {
+                assert!((lw_r1.covariance[(a, b)] - v[a] * v[b]).abs() < 1e-14);
+            }
+        }
+
+        // 2. Near-antipodal perturbed rank-1: triggers `raw_diff < 1e-8 * term1` direct fallback!
+        let mut rng = SoRng::seed(20_261);
+        let x_near_r1 = Mat::from_fn(24, p_r1, |i, j| {
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let eps = 1e-6 * rng.standard_normal();
+            (sign + eps) * v[j]
+        });
+        let lw_near = ledoit_wolf_cov(x_near_r1.as_ref()).unwrap();
+        let (ref_shr, ref_mu, ref_cov) = brute_force_ledoit_wolf(x_near_r1.as_ref());
+        assert!(ref_shr > 0.0 && ref_shr < 1e-10);
+        let rel_shr = (lw_near.shrinkage - ref_shr).abs() / ref_shr;
+        assert!(
+            rel_shr < 1e-9,
+            "cancellation fallback shrinkage mismatch: got {:e}, ref {:e}, rel={rel_shr:e}",
+            lw_near.shrinkage,
+            ref_shr
+        );
+        assert!((lw_near.target_scale - ref_mu).abs() < 1e-13);
+        for a in 0..p_r1 {
+            for b in 0..p_r1 {
+                assert!((lw_near.covariance[(a, b)] - ref_cov[(a, b)]).abs() < 1e-13);
+            }
+        }
+
+        // 3. All-constant matrix -> canonical shrinkage == 1.0, zero covariance.
+        let x_const = Mat::from_fn(600, 6, |_, j| (j as f64 + 1.0) * 0.3);
+        let lw_const = ledoit_wolf_cov(x_const.as_ref()).unwrap();
+        assert_eq!(lw_const.shrinkage, 1.0);
+        assert_eq!(lw_const.target_scale, 0.0);
+        for a in 0..6 {
+            for b in 0..6 {
+                assert_eq!(lw_const.covariance[(a, b)], 0.0);
+            }
+        }
+
+        // 4. Tiled parallel path (n = 1500, p = 30) matches brute-force exact Ledoit-Wolf.
+        let n_big = 1_500usize;
+        let p_big = 30usize;
+        let mut row_data = vec![0.0_f64; n_big * p_big];
+        for i in 0..n_big {
+            let f0 = rng.standard_normal();
+            let f1 = rng.standard_normal();
+            for j in 0..p_big {
+                let loading0 = ((j + 1) as f64 * 0.17).sin();
+                let loading1 = ((j + 1) as f64 * 0.31).cos();
+                row_data[i * p_big + j] =
+                    loading0 * f0 + 0.6 * loading1 * f1 + 0.5 * rng.standard_normal();
+            }
+        }
+        let x_rm = mat_ref_row_major(&row_data, n_big, p_big).unwrap();
+        let lw_big = ledoit_wolf_cov(x_rm).unwrap();
+        let (big_shr, big_mu, big_cov) = brute_force_ledoit_wolf(x_rm);
+        assert!(
+            (lw_big.shrinkage - big_shr).abs() < 1e-14,
+            "tiled shrinkage err={:e}",
+            (lw_big.shrinkage - big_shr).abs()
+        );
+        assert!((lw_big.target_scale - big_mu).abs() < 1e-14);
+        for a in 0..p_big {
+            for b in 0..p_big {
+                assert!(
+                    (lw_big.covariance[(a, b)] - big_cov[(a, b)]).abs() < 1e-14,
+                    "tiled cov({a},{b}) mismatch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ledoit_wolf_cov_extreme_scales_and_c_vs_f_order_parity() {
+        let mut rng = SoRng::seed(20_262);
+        let n = 1_200usize;
+        let p = 12usize;
+        let mut row_major = vec![0.0_f64; n * p];
+        for i in 0..n {
+            let common = rng.standard_normal();
+            for j in 0..p {
+                row_major[i * p + j] =
+                    (0.4 + 0.15 * j as f64) * common + 0.7 * rng.standard_normal();
+            }
+        }
+        let mut col_major = vec![0.0_f64; n * p];
+        for j in 0..p {
+            for i in 0..n {
+                col_major[j * n + i] = row_major[i * p + j];
+            }
+        }
+
+        // Exact C-order vs F-order bit-for-bit parity on tiled parallel path.
+        let x_c = mat_ref_row_major(&row_major, n, p).unwrap();
+        let x_f = mat_ref_col_major(&col_major, n, p).unwrap();
+        let lw_c = ledoit_wolf_cov(x_c).unwrap();
+        let lw_f = ledoit_wolf_cov(x_f).unwrap();
+        assert_eq!(lw_c.shrinkage.to_bits(), lw_f.shrinkage.to_bits());
+        assert_eq!(lw_c.target_scale.to_bits(), lw_f.target_scale.to_bits());
+        for a in 0..p {
+            for b in 0..p {
+                assert_eq!(
+                    lw_c.covariance[(a, b)].to_bits(),
+                    lw_f.covariance[(a, b)].to_bits()
+                );
+            }
+        }
+
+        // Extreme scale equivariance at 1e-140 and 1e140 (where c^4 = 1e+-560 overflows/underflows).
+        for &scale_c in &[1e-140_f64, 1e140_f64] {
+            let scaled_rm: Vec<f64> = row_major.iter().map(|&v| v * scale_c).collect();
+            let x_s = mat_ref_row_major(&scaled_rm, n, p).unwrap();
+            let lw_s = ledoit_wolf_cov(x_s).unwrap();
+            assert!(
+                (lw_s.shrinkage - lw_c.shrinkage).abs() < 1e-13,
+                "scale={scale_c:e} shrinkage drift: {} vs {}",
+                lw_s.shrinkage,
+                lw_c.shrinkage
+            );
+            let c2 = scale_c * scale_c;
+            let rel_mu =
+                (lw_s.target_scale - lw_c.target_scale * c2).abs() / (lw_c.target_scale * c2);
+            assert!(rel_mu < 1e-12, "scale={scale_c:e} mu rel err={rel_mu:e}");
+            for a in 0..p {
+                for b in 0..p {
+                    let want = lw_c.covariance[(a, b)] * c2;
+                    let rel = (lw_s.covariance[(a, b)] - want).abs() / want.abs().max(1e-300);
+                    assert!(
+                        rel < 1e-12,
+                        "scale={scale_c:e} cov({a},{b}) rel err={rel:e}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gmm_all_cov_types_exact_ll_responsibilities_and_fit_and_evaluate_parity() {
+        let mut rng = SoRng::seed(20_263);
+        let n_per = 600usize;
+        let k_comp = 3usize;
+        let p = 10usize;
+        let n = n_per * k_comp;
+        // Strongly separated clusters produce extreme responsibilities (< 2^-280), exercising
+        // both the provable 0-ULP skip bound and the BLAS-3 ordinary-range guard.
+        let mut row_data = vec![0.0_f64; n * p];
+        for c in 0..k_comp {
+            for i in 0..n_per {
+                let row = c * n_per + i;
+                for j in 0..p {
+                    let shift = if c == 0 && j < 4 {
+                        -6.0
+                    } else if c == 1 && j < 4 {
+                        6.0
+                    } else if c == 2 && (4..8).contains(&j) {
+                        6.0
+                    } else {
+                        0.0
+                    };
+                    let noise = if c == 1 {
+                        1.25 * rng.standard_normal()
+                    } else {
+                        0.85 * rng.standard_normal()
+                    };
+                    row_data[row * p + j] = shift + noise;
+                }
+            }
+        }
+        let x_rm = mat_ref_row_major(&row_data, n, p).unwrap();
+        let x_cm = Mat::from_fn(n, p, |i, j| row_data[i * p + j]);
+
+        for cov_type in [
+            GmmCovType::Full,
+            GmmCovType::Tied,
+            GmmCovType::Diag,
+            GmmCovType::Spherical,
+        ] {
+            let cfg = GmmConfig {
+                max_iter: 100,
+                tol: 1e-6,
+                reg_covar: 1e-6,
+                n_init: 1,
+                seed: 42,
+            };
+            let (model_rm, labels_rm, resp_rm, scores_rm) =
+                GaussianMixture::fit_and_evaluate(x_rm, k_comp, cov_type, &cfg).unwrap();
+            let fit_cm = GaussianMixture::fit(x_cm.as_ref(), k_comp, cov_type, &cfg).unwrap();
+            assert!(model_rm.converged);
+            assert_eq!(model_rm.iterations, fit_cm.iterations);
+            assert_eq!(
+                model_rm.log_likelihood.to_bits(),
+                fit_cm.log_likelihood.to_bits(),
+                "C-order vs F-order bit parity failed for {cov_type:?}"
+            );
+
+            // Consistency between fused fit_and_evaluate and standalone predict/predict_proba/score_samples.
+            let pred_lbl = model_rm.predict(x_rm).unwrap();
+            let pred_resp = model_rm.predict_proba(x_rm).unwrap();
+            let pred_scores = model_rm.score_samples(x_rm).unwrap();
+            assert_eq!(labels_rm, pred_lbl);
+            for i in 0..n {
+                assert!((scores_rm[i] - pred_scores[i]).abs() < 1e-14);
+                for k in 0..k_comp {
+                    assert!((resp_rm[(i, k)] - pred_resp[(i, k)]).abs() < 1e-14);
+                }
+            }
+
+            // Independent brute-force Cholesky forward-substitution log-likelihood & responsibility check.
+            let (bf_ll, bf_resp) = brute_force_gmm_eval(x_rm, &model_rm);
+            let sum_bf_ll: f64 = bf_ll.iter().sum();
+            assert!(
+                (model_rm.log_likelihood - sum_bf_ll).abs() < 1e-10,
+                "{cov_type:?}: total LL mismatch {} vs {sum_bf_ll}",
+                model_rm.log_likelihood
+            );
+            for i in 0..n {
+                assert!(
+                    (scores_rm[i] - bf_ll[i]).abs() < 1e-11,
+                    "{cov_type:?}: row {i} LL mismatch"
+                );
+                for k in 0..k_comp {
+                    assert!(
+                        (resp_rm[(i, k)] - bf_resp[(i, k)]).abs() < 1e-11,
+                        "{cov_type:?}: row {i} comp {k} resp mismatch"
+                    );
+                }
+            }
+        }
+
+        // Non-converged (max_iter = 1) fit_and_evaluate must still match final-parameter predict_proba/score_samples.
+        let cfg_nc = GmmConfig {
+            max_iter: 1,
+            tol: 1e-9,
+            reg_covar: 1e-6,
+            n_init: 1,
+            seed: 42,
+        };
+        let (model_nc, labels_nc, resp_nc, scores_nc) =
+            GaussianMixture::fit_and_evaluate(x_rm, k_comp, GmmCovType::Full, &cfg_nc).unwrap();
+        assert!(!model_nc.converged);
+        assert_eq!(labels_nc, model_nc.predict(x_rm).unwrap());
+        let check_resp = model_nc.predict_proba(x_rm).unwrap();
+        let check_scores = model_nc.score_samples(x_rm).unwrap();
+        for i in 0..n {
+            assert!((scores_nc[i] - check_scores[i]).abs() < 1e-14);
+            for k in 0..k_comp {
+                assert!((resp_nc[(i, k)] - check_resp[(i, k)]).abs() < 1e-14);
+            }
+        }
+    }
+
+    #[test]
+    fn gmm_small_scale_1e_minus_8_diag_spherical_parity_with_full_tied() {
+        let mut rng = SoRng::seed(20_264);
+        let n_per = 120usize;
+        let k_comp = 3usize;
+        let p = 6usize;
+        let n = n_per * k_comp;
+        let mut base_row = vec![0.0_f64; n * p];
+        for c in 0..k_comp {
+            for i in 0..n_per {
+                let row = c * n_per + i;
+                for j in 0..p {
+                    let shift = if c == 0 && j < 2 {
+                        -5.0
+                    } else if c == 1 && j < 2 {
+                        5.0
+                    } else if c == 2 && (2..4).contains(&j) {
+                        5.0
+                    } else {
+                        0.0
+                    };
+                    base_row[row * p + j] = shift + 0.8 * rng.standard_normal();
+                }
+            }
+        }
+        let scale = 1.0e-8_f64;
+        let scaled_row: Vec<f64> = base_row.iter().map(|&v| v * scale).collect();
+        let x_base = mat_ref_row_major(&base_row, n, p).unwrap();
+        let x_scaled = mat_ref_row_major(&scaled_row, n, p).unwrap();
+
+        let cfg_base = GmmConfig {
+            max_iter: 100,
+            tol: 1e-7,
+            reg_covar: 1e-6,
+            n_init: 1,
+            seed: 7,
+        };
+        let cfg_scaled = GmmConfig {
+            max_iter: 100,
+            tol: 1e-7,
+            reg_covar: 1e-6 * scale * scale,
+            n_init: 1,
+            seed: 7,
+        };
+        let ll_shift = -((n * p) as f64) * scale.ln();
+
+        // 1. Scale-equivariance at 1e-8 (variances ~6.4e-17 << 1e-12) across all 4 covariance types.
+        let mut scaled_models = Vec::new();
+        let mut scaled_labels = Vec::new();
+        for cov_type in [
+            GmmCovType::Full,
+            GmmCovType::Tied,
+            GmmCovType::Diag,
+            GmmCovType::Spherical,
+        ] {
+            let (m_base, lbl_base, resp_base, _) =
+                GaussianMixture::fit_and_evaluate(x_base, k_comp, cov_type, &cfg_base).unwrap();
+            let (m_sc, lbl_sc, resp_sc, scores_sc) =
+                GaussianMixture::fit_and_evaluate(x_scaled, k_comp, cov_type, &cfg_scaled).unwrap();
+            assert!(m_base.converged && m_sc.converged);
+            assert_eq!(
+                lbl_sc, lbl_base,
+                "{cov_type:?} labels drifted at 1e-8 scale"
+            );
+            assert!(
+                ((m_sc.log_likelihood - (m_base.log_likelihood + ll_shift)).abs()) < 1e-8,
+                "{cov_type:?} LL scale shift mismatch: got {}, expected {}",
+                m_sc.log_likelihood,
+                m_base.log_likelihood + ll_shift
+            );
+            for i in 0..n {
+                for k in 0..k_comp {
+                    assert!(
+                        (resp_sc[(i, k)] - resp_base[(i, k)]).abs() < 1e-10,
+                        "{cov_type:?} resp drift at 1e-8 scale (row {i}, comp {k})"
+                    );
+                }
+            }
+
+            // Independent brute-force Cholesky full-covariance verification at 1e-8 scale.
+            let (bf_ll, bf_resp) = brute_force_gmm_eval(x_scaled, &m_sc);
+            for i in 0..n {
+                assert!(
+                    (scores_sc[i] - bf_ll[i]).abs() < 1e-11,
+                    "{cov_type:?} 1e-8 score vs brute-force mismatch at row {i}"
+                );
+                for k in 0..k_comp {
+                    assert!(
+                        (resp_sc[(i, k)] - bf_resp[(i, k)]).abs() < 1e-11,
+                        "{cov_type:?} 1e-8 resp vs brute-force mismatch at ({i},{k})"
+                    );
+                }
+            }
+            scaled_models.push(m_sc);
+            scaled_labels.push(lbl_sc);
+        }
+
+        // 2. Direct evaluation parity: Diag vs Full and Spherical vs Tied/Full on identical 1e-16-variance models.
+        assert_eq!(scaled_labels[2], scaled_labels[0]);
+        assert_eq!(scaled_labels[3], scaled_labels[1]);
+
+        let m_diag = &scaled_models[2];
+        let mut m_diag_as_full = m_diag.clone();
+        m_diag_as_full.cov_type = GmmCovType::Full;
+        let (lbl_d, resp_d, ll_d) = m_diag.evaluate(x_scaled).unwrap();
+        let (lbl_df, resp_df, ll_df) = m_diag_as_full.evaluate(x_scaled).unwrap();
+        assert_eq!(lbl_d, lbl_df);
+        for i in 0..n {
+            assert!((ll_d[i] - ll_df[i]).abs() < 1e-11);
+            for k in 0..k_comp {
+                assert!((resp_d[(i, k)] - resp_df[(i, k)]).abs() < 1e-11);
+            }
+        }
+
+        let m_sph = &scaled_models[3];
+        let mut m_sph_as_full = m_sph.clone();
+        m_sph_as_full.cov_type = GmmCovType::Full;
+        let (lbl_s, resp_s, ll_s) = m_sph.evaluate(x_scaled).unwrap();
+        let (lbl_sf, resp_sf, ll_sf) = m_sph_as_full.evaluate(x_scaled).unwrap();
+        assert_eq!(lbl_s, lbl_sf);
+        for i in 0..n {
+            assert!((ll_s[i] - ll_sf[i]).abs() < 1e-11);
+            for k in 0..k_comp {
+                assert!((resp_s[(i, k)] - resp_sf[(i, k)]).abs() < 1e-11);
+            }
+        }
+
+        // Tied spherical covariance evaluated as Spherical vs Tied must agree to machine precision.
+        let mut m_tied_iso = m_sph.clone();
+        let shared_cov = m_sph.covariances[0].clone();
+        m_tied_iso.covariances = vec![shared_cov; k_comp];
+        let mut m_tied_ref = m_tied_iso.clone();
+        m_tied_ref.cov_type = GmmCovType::Tied;
+        let (lbl_ts, resp_ts, ll_ts) = m_tied_iso.evaluate(x_scaled).unwrap();
+        let (lbl_tt, resp_tt, ll_tt) = m_tied_ref.evaluate(x_scaled).unwrap();
+        assert_eq!(lbl_ts, lbl_tt);
+        for i in 0..n {
+            assert!((ll_ts[i] - ll_tt[i]).abs() < 1e-11);
+            for k in 0..k_comp {
+                assert!((resp_ts[(i, k)] - resp_tt[(i, k)]).abs() < 1e-11);
+            }
+        }
+    }
 }

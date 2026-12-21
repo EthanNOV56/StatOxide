@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Ecosystem coverage, benchmark registry, and surface audit tool for StatOxide.
+"""Ecosystem coverage, benchmark registry, and symbol-level self-audit tool for StatOxide.
 
 Zero-dependency stdlib Python 3.11+ script that inventories:
   1. Authoritative workspace crates and 3-tier topology from `tools/policy.toml`
-  2. Rust Layer-1 benchmark targets (`crates/*/benches/*.rs` and `Cargo.toml` `[[bench]]`)
+  2. Rust Layer-1 benchmark targets (`crates/*/benches/*.rs`), parsed benchmark
+     case names, `Cargo.toml` `[[bench]]` declarations, and layout/concurrency hints
   3. Python benchmark scripts (`py-statoxide/benches/*.py`)
-  4. Python exported symbol counts (`py-statoxide/statoxide/*.pyi`)
+  4. Python exported symbol counts and AST-based symbol-level Oracle & Python-bench
+     coverage across all non-private `.pyi` submodules (`py-statoxide/statoxide/*.pyi`,
+     excluding `__init__.pyi` / `_core.pyi`)
   5. Oracle verification test files and test functions (`py-statoxide/tests/oracles/`)
   6. `docs/developer/roadmap/coverage-matrix.md` crate registry completeness and
      machine-parseable status tag breakdown (`[Shipped]`, `[Partial]`,
@@ -48,10 +51,61 @@ STATUS_TAGS: tuple[str, ...] = (
 )
 
 RE_STATUS_TAG = re.compile(r"\[(?:Shipped|Partial|Gap:P0|Gap:P1|Gap:P2|Anti-Goal)\]")
+RE_GAP_LIKE_TAG = re.compile(r"\[Gap:[^\]]+\]")
 RE_HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
 RE_MD_SEP_CELL = re.compile(r"^:?-{3,}:?$")
 
+RE_RUST_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', re.DOTALL)
+RE_RUST_RUN_CASE = re.compile(r'\b(?:run_case|bench_case)\s*\(\s*"([^"]+)"')
+RE_RUST_CRITERION_CASE = re.compile(
+    r'(?:\.bench_function\s*\(\s*|BenchmarkId::new\s*\(\s*)"([^"]+)"'
+)
+RE_RUST_BENCH_FN = re.compile(r"\bfn\s+(bench_[A-Za-z0-9_]+)\s*\(")
+RE_RUST_ROW_MAJOR = re.compile(
+    r"\b(?:RowMajor|mat_ref_row_major|mat_from_row_major|from_row_major_slice|"
+    r"row_major|c_order|c_contiguous)\b"
+)
+RE_RUST_COL_MAJOR = re.compile(
+    r"\b(?:ColMajor|mat_ref_col_major|mat_from_col_major|from_col_major_slice|"
+    r"col_major|f_order|f_contiguous)\b"
+)
+RE_RUST_THREAD_SWEEP = re.compile(r"\b(?:ThreadPoolBuilder|num_threads|thread_sweep)\b")
+
 REGISTRY_HEADING_CANON = "workspace crate coverage & benchmark registry"
+EXCLUDED_AUDIT_PYI_MODULES: frozenset[str] = frozenset({"__init__", "_core"})
+
+# External mature statistical / ML ecosystem libraries that qualify a Python benchmark
+# script as rival-paired (head-to-head comparison rather than self-only regression).
+EXTERNAL_RIVAL_IMPORTS: frozenset[str] = frozenset(
+    {
+        "arch",
+        "arviz",
+        "blackjax",
+        "catboost",
+        "cmdstanpy",
+        "doubleml",
+        "dowhy",
+        "econml",
+        "lifelines",
+        "lightgbm",
+        "linearmodels",
+        "mapie",
+        "mpmath",
+        "numba",
+        "numpyro",
+        "nutpie",
+        "pyfixest",
+        "pyhdfe",
+        "pymc",
+        "scipy",
+        "sklearn",
+        "sksurv",
+        "statsforecast",
+        "statsmodels",
+        "xgboost",
+    }
+)
+EXTERNAL_RIVAL_CLIS: frozenset[str] = frozenset({"Rscript", "julia", "cmdstan"})
 
 # Map workspace crate names to their corresponding `py-statoxide/statoxide/<mod>.pyi` stub.
 CRATE_TO_PYI_MODULE: dict[str, str] = {
@@ -71,6 +125,12 @@ CRATE_TO_PYI_MODULE: dict[str, str] = {
     "so-multivar": "multivar",
     "so-bayes": "bayes",
     "so-py": "__init__",
+}
+
+PYI_MODULE_TO_CRATE: dict[str, str] = {
+    mod: crate
+    for crate, mod in CRATE_TO_PYI_MODULE.items()
+    if mod not in EXCLUDED_AUDIT_PYI_MODULES
 }
 
 
@@ -102,12 +162,71 @@ def load_policy_crates(repo_root: Path) -> dict[str, str]:
     return {str(k): str(v) for k, v in tiers.items()}
 
 
+def _strip_rust_comments(source: str) -> str:
+    """Strip Rust `//` and `/* ... */` comments while preserving string literals."""
+
+    def _replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token.startswith('"'):
+            return token
+        return "\n" * token.count("\n")
+
+    return RE_RUST_TOKEN.sub(_replace, source)
+
+
+def _dedupe_preserve_order(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _analyze_rust_bench_file(repo_root: Path, rel_path: str) -> dict[str, Any]:
+    """Parse case names and layout/concurrency hints from a Rust benchmark file."""
+    path = repo_root / rel_path
+    code = _strip_rust_comments(path.read_text(encoding="utf-8"))
+
+    cases = _dedupe_preserve_order(RE_RUST_RUN_CASE.findall(code))
+    if not cases:
+        cases = _dedupe_preserve_order(RE_RUST_CRITERION_CASE.findall(code))
+    if not cases:
+        cases = _dedupe_preserve_order(RE_RUST_BENCH_FN.findall(code))
+
+    lower_cases = [c.lower() for c in cases]
+    has_row_major = bool(RE_RUST_ROW_MAJOR.search(code)) or any(
+        "row_major" in c or "c_order" in c for c in lower_cases
+    )
+    has_col_major = bool(RE_RUST_COL_MAJOR.search(code)) or any(
+        "col_major" in c or "f_order" in c or "col_and_row" in c for c in lower_cases
+    )
+    respects_rayon_threads = '"RAYON_NUM_THREADS"' in code
+    has_thread_case_pair = any("1t" in c for c in lower_cases) and any(
+        "4t" in c for c in lower_cases
+    )
+    has_in_process_thread_sweep = bool(RE_RUST_THREAD_SWEEP.search(code)) or has_thread_case_pair
+
+    return {
+        "path": rel_path,
+        "case_count": len(cases),
+        "cases": cases,
+        "has_row_major": has_row_major,
+        "has_col_major": has_col_major,
+        "has_both_layouts": has_row_major and has_col_major,
+        "respects_rayon_threads": respects_rayon_threads,
+        "has_in_process_thread_sweep": has_in_process_thread_sweep,
+    }
+
+
 def scan_rust_benches(repo_root: Path, crate_tiers: dict[str, str]) -> dict[str, Any]:
-    """Scan Rust `crates/*/benches/*.rs` files and `Cargo.toml` `[[bench]]` declarations."""
+    """Scan Rust `crates/*/benches/*.rs` files, case names, and `Cargo.toml` `[[bench]]` entries."""
     per_crate: dict[str, dict[str, Any]] = {}
     missing_declared: list[dict[str, str]] = []
     missing_crates: list[str] = []
     total_bench_files = 0
+    total_bench_cases = 0
     total_declared_benches = 0
 
     for crate, tier in crate_tiers.items():
@@ -177,18 +296,26 @@ def scan_rust_benches(repo_root: Path, crate_tiers: dict[str, str]) -> dict[str,
         existing_paths = sorted(
             set(discovered_files) | {d["path"] for d in declared if d["exists"]}
         )
+        bench_details = [_analyze_rust_bench_file(repo_root, rel) for rel in existing_paths]
+        crate_cases = [case for detail in bench_details for case in detail["cases"]]
+
         total_bench_files += len(existing_paths)
+        total_bench_cases += len(crate_cases)
         per_crate[crate] = {
             "tier": tier,
             "bench_files": existing_paths,
             "bench_count": len(existing_paths),
+            "case_count": len(crate_cases),
+            "cases": crate_cases,
+            "bench_details": bench_details,
             "declared_benches": declared,
         }
 
     crates_with_benches = sum(1 for info in per_crate.values() if info["bench_count"] > 0)
     non_surface_crates = [c for c, t in crate_tiers.items() if t != "surface"]
-    non_surface_with_benches = sum(
-        1 for c in non_surface_crates if per_crate[c]["bench_count"] > 0
+    non_surface_with_benches = sum(1 for c in non_surface_crates if per_crate[c]["bench_count"] > 0)
+    non_surface_missing_benches = sorted(
+        c for c in non_surface_crates if per_crate[c]["bench_count"] == 0
     )
 
     return {
@@ -203,28 +330,67 @@ def scan_rust_benches(repo_root: Path, crate_tiers: dict[str, str]) -> dict[str,
             if non_surface_crates
             else 0.0
         ),
+        "non_surface_missing_benches": non_surface_missing_benches,
         "total_bench_files": total_bench_files,
+        "total_bench_cases": total_bench_cases,
         "total_declared_benches": total_declared_benches,
         "missing_declared_benches": missing_declared,
         "missing_crates": missing_crates,
     }
 
 
+def _detect_external_rivals(path: Path) -> list[str]:
+    """Return sorted external rival libraries/CLIs imported or invoked by a Python bench script."""
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".", 1)[0]
+                if top in EXTERNAL_RIVAL_IMPORTS:
+                    found.add(top)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            top = node.module.split(".", 1)[0]
+            if top in EXTERNAL_RIVAL_IMPORTS:
+                found.add(top)
+        elif (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and node.value in EXTERNAL_RIVAL_CLIS
+        ):
+            found.add(node.value)
+    return sorted(found)
+
+
 def scan_python_benches(repo_root: Path) -> dict[str, Any]:
-    """Scan `py-statoxide/benches/*.py` separating benchmark scripts from helper modules."""
+    """Scan `py-statoxide/benches/*.py` separating rival-paired, self-only, and helper modules."""
     benches_dir = repo_root / "py-statoxide" / "benches"
     scripts: list[str] = []
+    rival_paired_scripts: list[str] = []
+    self_only_scripts: list[str] = []
+    script_rivals: dict[str, list[str]] = {}
     helpers: list[str] = []
     if benches_dir.is_dir():
         for path in sorted(benches_dir.glob("*.py")):
             rel = path.relative_to(repo_root).as_posix()
             if path.name.startswith("bench_"):
                 scripts.append(rel)
+                rivals = _detect_external_rivals(path)
+                script_rivals[rel] = rivals
+                if rivals:
+                    rival_paired_scripts.append(rel)
+                else:
+                    self_only_scripts.append(rel)
             else:
                 helpers.append(rel)
     return {
         "script_count": len(scripts),
         "scripts": scripts,
+        "rival_paired_script_count": len(rival_paired_scripts),
+        "rival_paired_scripts": rival_paired_scripts,
+        "self_only_script_count": len(self_only_scripts),
+        "self_only_scripts": self_only_scripts,
+        "script_rivals": script_rivals,
         "helpers": helpers,
         "total_files": len(scripts) + len(helpers),
     }
@@ -299,6 +465,435 @@ def scan_python_stubs(repo_root: Path) -> dict[str, Any]:
         "total_api_symbols": total_api_symbols,
         "total_exported_entries": total_exported_entries,
         "modules": modules,
+    }
+
+
+def _extract_pyi_symbol_inventory(path: Path) -> dict[str, list[str]]:
+    """Extract sorted public exports, callable entrypoints, and handle/result classes from `.pyi`."""
+    source = path.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(path))
+
+    all_symbols: list[str] | None = None
+    functions: set[str] = set()
+    constructible_classes: set[str] = set()
+    result_classes: set[str] = set()
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not node.name.startswith("_"):
+                functions.add(node.name)
+        elif isinstance(node, ast.ClassDef):
+            if not node.name.startswith("_"):
+                has_ctor = any(
+                    isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and (
+                        item.name == "__init__"
+                        or any(
+                            isinstance(dec, ast.Name) and dec.id in {"staticmethod", "classmethod"}
+                            for dec in item.decorator_list
+                        )
+                    )
+                    for item in node.body
+                )
+                if has_ctor:
+                    constructible_classes.add(node.name)
+                else:
+                    result_classes.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Name)
+                    and target.id == "__all__"
+                    and isinstance(node.value, (ast.List, ast.Tuple))
+                ):
+                    all_symbols = [
+                        elt.value
+                        for elt in node.value.elts
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                    ]
+
+    if all_symbols is not None:
+        exports = sorted({sym for sym in all_symbols if not sym.startswith("_")})
+    else:
+        exports = sorted(functions | constructible_classes | result_classes)
+
+    export_set = set(exports)
+    callables = sorted(export_set & (functions | constructible_classes))
+    handle_classes = sorted(export_set & result_classes)
+    return {
+        "exports": exports,
+        "callables": callables,
+        "result_classes": handle_classes,
+    }
+
+
+def _extract_constant_str_seq(node: ast.expr) -> list[str] | None:
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)) and all(
+        isinstance(elt, ast.Constant) and isinstance(elt.value, str) for elt in node.elts
+    ):
+        return [str(elt.value) for elt in node.elts if isinstance(elt, ast.Constant)]
+    return None
+
+
+def _resolve_statoxide_submodule(
+    expr: ast.expr,
+    root_aliases: set[str],
+    mod_aliases: dict[str, str],
+    valid_submodules: set[str],
+) -> str | None:
+    if (
+        isinstance(expr, ast.Attribute)
+        and isinstance(expr.value, ast.Name)
+        and expr.value.id in root_aliases
+        and expr.attr in valid_submodules
+    ):
+        return expr.attr
+    if isinstance(expr, ast.Name) and expr.id in mod_aliases:
+        return mod_aliases[expr.id]
+    return None
+
+
+def _collect_statoxide_symbol_refs(
+    paths: list[Path],
+    valid_submodules: set[str],
+) -> dict[str, set[str]]:
+    """Collect AST-verified references to `statoxide.<submodule>.<symbol>` across Python files."""
+    refs: dict[str, set[str]] = {mod: set() for mod in valid_submodules}
+
+    for path in paths:
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(path))
+
+        root_aliases: set[str] = set()
+        mod_aliases: dict[str, str] = {}
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "statoxide":
+                        root_aliases.add(alias.asname or "statoxide")
+                    elif alias.name.startswith("statoxide."):
+                        sub = alias.name.split(".", 1)[1]
+                        if sub in valid_submodules:
+                            if alias.asname:
+                                mod_aliases[alias.asname] = sub
+                            else:
+                                root_aliases.add("statoxide")
+            elif isinstance(node, ast.ImportFrom):
+                if node.module == "statoxide":
+                    for alias in node.names:
+                        if alias.name in valid_submodules:
+                            mod_aliases[alias.asname or alias.name] = alias.name
+                elif node.module and node.module.startswith("statoxide."):
+                    sub = node.module.split(".", 1)[1]
+                    if sub in valid_submodules:
+                        for alias in node.names:
+                            if alias.name != "*":
+                                refs[sub].add(alias.name)
+
+        # Track simple submodule alias bindings such as `sp = so.special`.
+        for node in ast.walk(tree):
+            value: ast.expr | None = None
+            target_names: list[str] = []
+            if isinstance(node, ast.Assign):
+                value = node.value
+                target_names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                value = node.value
+                target_names = [node.target.id]
+            if (
+                isinstance(value, ast.Attribute)
+                and isinstance(value.value, ast.Name)
+                and value.value.id in root_aliases
+                and value.attr in valid_submodules
+            ):
+                for name in target_names:
+                    mod_aliases[name] = value.attr
+
+        # Direct attribute accesses (`so.<mod>.<sym>` or `<mod_alias>.<sym>`).
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute):
+                mod = _resolve_statoxide_submodule(
+                    node.value, root_aliases, mod_aliases, valid_submodules
+                )
+                if mod is not None:
+                    refs[mod].add(node.attr)
+
+        # Static `getattr(so.<mod>, "sym")` and `for name in [...]: getattr(so.<mod>, name)`.
+        for scope in ast.walk(tree):
+            if not isinstance(scope, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            local_str_seqs: dict[str, list[str]] = {}
+            for node in ast.walk(scope):
+                if isinstance(node, ast.Assign):
+                    seq = _extract_constant_str_seq(node.value)
+                    if seq is not None:
+                        for target in node.targets:
+                            if isinstance(target, ast.Name):
+                                local_str_seqs[target.id] = seq
+            for node in ast.walk(scope):
+                if isinstance(node, ast.For) and isinstance(node.target, ast.Name):
+                    loop_var = node.target.id
+                    candidates = _extract_constant_str_seq(node.iter)
+                    if (
+                        candidates is None
+                        and isinstance(node.iter, ast.Name)
+                        and node.iter.id in local_str_seqs
+                    ):
+                        candidates = local_str_seqs[node.iter.id]
+                    if candidates:
+                        for sub in ast.walk(node):
+                            if (
+                                isinstance(sub, ast.Call)
+                                and isinstance(sub.func, ast.Name)
+                                and sub.func.id == "getattr"
+                                and len(sub.args) >= 2
+                            ):
+                                mod = _resolve_statoxide_submodule(
+                                    sub.args[0], root_aliases, mod_aliases, valid_submodules
+                                )
+                                arg = sub.args[1]
+                                if (
+                                    mod is not None
+                                    and isinstance(arg, ast.Name)
+                                    and arg.id == loop_var
+                                ):
+                                    refs[mod].update(candidates)
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id == "getattr"
+                    and len(node.args) >= 2
+                ):
+                    mod = _resolve_statoxide_submodule(
+                        node.args[0], root_aliases, mod_aliases, valid_submodules
+                    )
+                    arg = node.args[1]
+                    if (
+                        mod is not None
+                        and isinstance(arg, ast.Constant)
+                        and isinstance(arg.value, str)
+                    ):
+                        refs[mod].add(arg.value)
+
+    return refs
+
+
+def audit_symbols(
+    repo_root: Path,
+    rust_benches: dict[str, Any],
+    py_benches: dict[str, Any],
+) -> dict[str, Any]:
+    """Perform exact AST-based symbol-level Oracle, rival-bench, and Rust-bench self-auditing."""
+    pkg_dir = repo_root / "py-statoxide" / "statoxide"
+    pyi_files = (
+        sorted(
+            p
+            for p in pkg_dir.glob("*.pyi")
+            if p.stem not in EXCLUDED_AUDIT_PYI_MODULES and not p.stem.startswith("_")
+        )
+        if pkg_dir.is_dir()
+        else []
+    )
+
+    inventories: dict[str, dict[str, list[str]]] = {}
+    module_files: dict[str, str] = {}
+    for path in pyi_files:
+        inventories[path.stem] = _extract_pyi_symbol_inventory(path)
+        module_files[path.stem] = path.relative_to(repo_root).as_posix()
+
+    valid_submodules = set(inventories.keys())
+    oracles_dir = repo_root / "py-statoxide" / "tests" / "oracles"
+    oracle_paths = sorted(oracles_dir.glob("*.py")) if oracles_dir.is_dir() else []
+
+    rival_bench_paths = [repo_root / rel for rel in py_benches["rival_paired_scripts"]]
+    self_only_bench_paths = [repo_root / rel for rel in py_benches["self_only_scripts"]]
+
+    oracle_refs = _collect_statoxide_symbol_refs(oracle_paths, valid_submodules)
+    rival_bench_refs = _collect_statoxide_symbol_refs(rival_bench_paths, valid_submodules)
+    self_only_bench_refs = _collect_statoxide_symbol_refs(self_only_bench_paths, valid_submodules)
+
+    per_module: dict[str, dict[str, Any]] = {}
+    oracle_uncovered_by_module: dict[str, list[str]] = {}
+    oracle_uncovered_callables_by_module: dict[str, list[str]] = {}
+    self_only_without_rival_by_module: dict[str, list[str]] = {}
+
+    total_symbols = 0
+    total_callables = 0
+    total_result_classes = 0
+    total_oracle_covered = 0
+    total_oracle_callables_covered = 0
+    total_rival_bench_covered = 0
+    total_self_reg_covered = 0
+    total_self_only_without_rival = 0
+    total_py_bench_covered = 0
+
+    for mod in sorted(inventories.keys()):
+        inv = inventories[mod]
+        exports = inv["exports"]
+        callables = inv["callables"]
+        result_classes = inv["result_classes"]
+        export_set = set(exports)
+        callable_set = set(callables)
+
+        ora_covered = sorted(export_set & oracle_refs.get(mod, set()))
+        ora_uncovered = sorted(export_set - set(ora_covered))
+        ora_callable_covered = sorted(callable_set & set(ora_covered))
+        ora_callable_uncovered = sorted(callable_set - set(ora_covered))
+
+        rival_covered = sorted(export_set & rival_bench_refs.get(mod, set()))
+        self_reg_covered = sorted(export_set & self_only_bench_refs.get(mod, set()))
+        self_only_no_rival = sorted(set(self_reg_covered) - set(rival_covered))
+        py_bench_union = sorted(set(rival_covered) | set(self_reg_covered))
+
+        crate = PYI_MODULE_TO_CRATE.get(mod)
+        crate_bench = rust_benches["crates"].get(crate, {}) if crate else {}
+        rust_targets = int(crate_bench.get("bench_count", 0))
+        rust_cases = int(crate_bench.get("case_count", 0))
+
+        n_sym = len(exports)
+        n_cal = len(callables)
+        ora_pct = round(100.0 * len(ora_covered) / n_sym, 2) if n_sym else 0.0
+        cal_pct = round(100.0 * len(ora_callable_covered) / n_cal, 2) if n_cal else 0.0
+        rival_pct = round(100.0 * len(rival_covered) / n_sym, 2) if n_sym else 0.0
+        self_reg_pct = round(100.0 * len(self_reg_covered) / n_sym, 2) if n_sym else 0.0
+        bench_pct = round(100.0 * len(py_bench_union) / n_sym, 2) if n_sym else 0.0
+
+        total_symbols += n_sym
+        total_callables += n_cal
+        total_result_classes += len(result_classes)
+        total_oracle_covered += len(ora_covered)
+        total_oracle_callables_covered += len(ora_callable_covered)
+        total_rival_bench_covered += len(rival_covered)
+        total_self_reg_covered += len(self_reg_covered)
+        total_self_only_without_rival += len(self_only_no_rival)
+        total_py_bench_covered += len(py_bench_union)
+
+        if ora_uncovered:
+            oracle_uncovered_by_module[mod] = ora_uncovered
+        if ora_callable_uncovered:
+            oracle_uncovered_callables_by_module[mod] = ora_callable_uncovered
+        if self_only_no_rival:
+            self_only_without_rival_by_module[mod] = self_only_no_rival
+
+        per_module[mod] = {
+            "file": module_files[mod],
+            "crate": crate,
+            "total_symbols": n_sym,
+            "callable_symbols": n_cal,
+            "result_class_symbols": len(result_classes),
+            "oracle_covered_count": len(ora_covered),
+            "oracle_coverage_pct": ora_pct,
+            "oracle_callable_covered_count": len(ora_callable_covered),
+            "oracle_callable_coverage_pct": cal_pct,
+            "oracle_uncovered_symbols": ora_uncovered,
+            "oracle_uncovered_callables": ora_callable_uncovered,
+            "rival_bench_covered_count": len(rival_covered),
+            "rival_bench_coverage_pct": rival_pct,
+            "rival_bench_covered_symbols": rival_covered,
+            "self_regression_covered_count": len(self_reg_covered),
+            "self_regression_coverage_pct": self_reg_pct,
+            "self_regression_covered_symbols": self_reg_covered,
+            "self_only_without_rival_symbols": self_only_no_rival,
+            "py_bench_covered_count": len(py_bench_union),
+            "py_bench_coverage_pct": bench_pct,
+            "py_bench_covered_symbols": py_bench_union,
+            "rust_bench_targets": rust_targets,
+            "rust_bench_cases": rust_cases,
+        }
+
+    # Aggregate Rust bench per-crate target/case counts and layout/concurrency audit hints.
+    rust_per_crate: dict[str, dict[str, Any]] = {}
+    all_bench_details: list[dict[str, Any]] = []
+    for crate, info in rust_benches["crates"].items():
+        rust_per_crate[crate] = {
+            "tier": info["tier"],
+            "target_count": info["bench_count"],
+            "case_count": info["case_count"],
+            "cases": info["cases"],
+        }
+        all_bench_details.extend(info["bench_details"])
+
+    both_layouts = sorted(d["path"] for d in all_bench_details if d["has_both_layouts"])
+    row_major_only = sorted(
+        d["path"] for d in all_bench_details if d["has_row_major"] and not d["has_col_major"]
+    )
+    col_major_only = sorted(
+        d["path"] for d in all_bench_details if d["has_col_major"] and not d["has_row_major"]
+    )
+    rayon_env_benches = sorted(d["path"] for d in all_bench_details if d["respects_rayon_threads"])
+    fixed_1t_benches = sorted(
+        d["path"] for d in all_bench_details if not d["respects_rayon_threads"]
+    )
+    in_proc_sweep_benches = sorted(
+        d["path"] for d in all_bench_details if d["has_in_process_thread_sweep"]
+    )
+    n_bench_files = len(all_bench_details)
+
+    layout_hint = (
+        f"{len(both_layouts)}/{n_bench_files} Rust bench files exercise explicit RowMajor + "
+        f"ColMajor layouts; {len(rayon_env_benches)}/{n_bench_files} read RAYON_NUM_THREADS "
+        f"for external 1T/4T runs ({len(in_proc_sweep_benches)}/{n_bench_files} run an "
+        "in-process multi-thread sweep)."
+    )
+
+    return {
+        "excluded_stubs": sorted(EXCLUDED_AUDIT_PYI_MODULES),
+        "total_submodules": len(per_module),
+        "total_symbols": total_symbols,
+        "total_callable_symbols": total_callables,
+        "total_result_class_symbols": total_result_classes,
+        "oracle_covered_symbols": total_oracle_covered,
+        "oracle_coverage_pct": (
+            round(100.0 * total_oracle_covered / total_symbols, 2) if total_symbols else 0.0
+        ),
+        "oracle_callable_covered_symbols": total_oracle_callables_covered,
+        "oracle_callable_coverage_pct": (
+            round(100.0 * total_oracle_callables_covered / total_callables, 2)
+            if total_callables
+            else 0.0
+        ),
+        "oracle_uncovered_count": total_symbols - total_oracle_covered,
+        "oracle_uncovered_by_module": oracle_uncovered_by_module,
+        "oracle_uncovered_callables_by_module": oracle_uncovered_callables_by_module,
+        "rival_paired_scripts": py_benches["rival_paired_scripts"],
+        "rival_paired_bench_covered_symbols": total_rival_bench_covered,
+        "rival_paired_bench_coverage_pct": (
+            round(100.0 * total_rival_bench_covered / total_symbols, 2) if total_symbols else 0.0
+        ),
+        "self_only_scripts": py_benches["self_only_scripts"],
+        "self_only_regression_covered_symbols": total_self_reg_covered,
+        "self_only_regression_coverage_pct": (
+            round(100.0 * total_self_reg_covered / total_symbols, 2) if total_symbols else 0.0
+        ),
+        "self_only_without_rival_symbols": total_self_only_without_rival,
+        "self_only_without_rival_by_module": self_only_without_rival_by_module,
+        "py_bench_covered_symbols": total_py_bench_covered,
+        "py_bench_coverage_pct": (
+            round(100.0 * total_py_bench_covered / total_symbols, 2) if total_symbols else 0.0
+        ),
+        "rust_bench_audit": {
+            "total_targets": rust_benches["total_bench_files"],
+            "total_cases": rust_benches["total_bench_cases"],
+            "non_surface_crates_with_benches": rust_benches["non_surface_with_benches"],
+            "non_surface_crates_total": rust_benches["non_surface_crates"],
+            "non_surface_crates_missing_benches": rust_benches["non_surface_missing_benches"],
+            "per_crate": rust_per_crate,
+        },
+        "layout_and_concurrency_audit": {
+            "rust_bench_files_scanned": n_bench_files,
+            "both_layouts_count": len(both_layouts),
+            "both_layouts_benches": both_layouts,
+            "row_major_only_benches": row_major_only,
+            "col_major_only_benches": col_major_only,
+            "rayon_env_configurable_count": len(rayon_env_benches),
+            "rayon_env_configurable_benches": rayon_env_benches,
+            "fixed_single_thread_benches": fixed_1t_benches,
+            "in_process_thread_sweep_count": len(in_proc_sweep_benches),
+            "in_process_thread_sweep_benches": in_proc_sweep_benches,
+            "hint": layout_hint,
+        },
+        "modules": per_module,
     }
 
 
@@ -408,6 +1003,7 @@ def parse_coverage_matrix(repo_root: Path, crate_tiers: dict[str, str]) -> dict[
             "unknown_crates": [],
             "registry_rows": {},
             "status_tag_counts": tag_counts,
+            "invalid_status_tags": [],
             "total_tagged_items": 0,
         }
 
@@ -419,6 +1015,8 @@ def parse_coverage_matrix(repo_root: Path, crate_tiers: dict[str, str]) -> dict[
     registered_crates: list[str] = []
     registry_rows: dict[str, dict[str, str]] = {}
     counter: Counter[str] = Counter()
+    invalid_tags: set[str] = set()
+    valid_tag_set = set(STATUS_TAGS)
 
     idx = 0
     n_lines = len(lines)
@@ -484,6 +1082,9 @@ def parse_coverage_matrix(repo_root: Path, crate_tiers: dict[str, str]) -> dict[
                 for cell in row:
                     for tag in RE_STATUS_TAG.findall(cell):
                         counter[tag] += 1
+                    for gap_tag in RE_GAP_LIKE_TAG.findall(cell):
+                        if gap_tag not in valid_tag_set:
+                            invalid_tags.add(gap_tag)
             continue
 
         idx += 1
@@ -505,6 +1106,7 @@ def parse_coverage_matrix(repo_root: Path, crate_tiers: dict[str, str]) -> dict[
         "unknown_crates": unknown_crates,
         "registry_rows": registry_rows,
         "status_tag_counts": tag_counts,
+        "invalid_status_tags": sorted(invalid_tags),
         "total_tagged_items": sum(tag_counts.values()),
     }
 
@@ -512,13 +1114,12 @@ def parse_coverage_matrix(repo_root: Path, crate_tiers: dict[str, str]) -> dict[
 def collect_report(repo_root: Path) -> dict[str, Any]:
     """Build the complete ecosystem coverage and benchmark registry report."""
     crate_tiers = load_policy_crates(repo_root)
-    tier_counts = {
-        tier: sum(1 for t in crate_tiers.values() if t == tier) for tier in TIER_ORDER
-    }
+    tier_counts = {tier: sum(1 for t in crate_tiers.values() if t == tier) for tier in TIER_ORDER}
     rust_benches = scan_rust_benches(repo_root, crate_tiers)
     py_benches = scan_python_benches(repo_root)
     py_stubs = scan_python_stubs(repo_root)
     oracles = scan_oracles(repo_root)
+    symbol_audit = audit_symbols(repo_root, rust_benches, py_benches)
     coverage_matrix = parse_coverage_matrix(repo_root, crate_tiers)
 
     errors: list[str] = []
@@ -539,6 +1140,18 @@ def collect_report(repo_root: Path) -> dict[str, Any]:
             "crates missing from coverage-matrix.md registry: "
             + ", ".join(coverage_matrix["missing_crates"])
         )
+    if coverage_matrix["unknown_crates"]:
+        errors.append(
+            "unknown crates in coverage-matrix.md registry: "
+            + ", ".join(coverage_matrix["unknown_crates"])
+        )
+    if coverage_matrix["invalid_status_tags"]:
+        errors.append(
+            "invalid status tags in coverage-matrix.md: "
+            + ", ".join(coverage_matrix["invalid_status_tags"])
+        )
+    if coverage_matrix["present"] and coverage_matrix["total_tagged_items"] == 0:
+        errors.append(f"{coverage_matrix['path']} contains zero valid status tags")
     if rust_benches["total_bench_files"] == 0:
         errors.append("zero Rust benchmarks found under crates/*/benches/*.rs")
     for missing in rust_benches["missing_declared_benches"]:
@@ -560,6 +1173,7 @@ def collect_report(repo_root: Path) -> dict[str, Any]:
         "python_benchmarks": py_benches,
         "python_stubs": py_stubs,
         "oracles": oracles,
+        "symbol_audit": symbol_audit,
         "coverage_matrix": coverage_matrix,
         "verification": {
             "ok": len(errors) == 0,
@@ -575,6 +1189,9 @@ def render_markdown(report: dict[str, Any]) -> str:
     pb = report["python_benchmarks"]
     ps = report["python_stubs"]
     ora = report["oracles"]
+    sa = report["symbol_audit"]
+    rba = sa["rust_bench_audit"]
+    lca = sa["layout_and_concurrency_audit"]
     cm = report["coverage_matrix"]
     ver = report["verification"]
 
@@ -602,16 +1219,39 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"({rb['non_surface_coverage_pct']:.1f}%) |"
         ),
         (
-            f"| Rust Bench Targets | {rb['total_bench_files']} files "
-            f"({rb['total_declared_benches']} declared) |"
+            f"| Rust Bench Targets & Cases | {rb['total_bench_files']} files "
+            f"({rb['total_declared_benches']} declared), {rb['total_bench_cases']} parsed cases |"
         ),
         (
             f"| Python Bench Scripts | {pb['script_count']} scripts "
-            f"(+{len(pb['helpers'])} helper modules) |"
+            f"({pb['rival_paired_script_count']} rival-paired, "
+            f"{pb['self_only_script_count']} self-only regression, "
+            f"+{len(pb['helpers'])} helpers) |"
         ),
         (
             f"| Python Exported API Symbols | {ps['total_api_symbols']} symbols across "
-            f"{ps['module_count']} `.pyi` stubs |"
+            f"{ps['module_count']} `.pyi` stubs ({sa['total_symbols']} across "
+            f"{sa['total_submodules']} non-private submodules) |"
+        ),
+        (
+            f"| Submodule `.pyi` Oracle Coverage | "
+            f"{sa['oracle_covered_symbols']}/{sa['total_symbols']} "
+            f"({sa['oracle_coverage_pct']:.1f}%) — "
+            f"{sa['oracle_callable_covered_symbols']}/{sa['total_callable_symbols']} "
+            f"callables ({sa['oracle_callable_coverage_pct']:.1f}%) |"
+        ),
+        (
+            f"| Submodule `.pyi` Rival-Paired Bench Coverage | "
+            f"{sa['rival_paired_bench_covered_symbols']}/{sa['total_symbols']} "
+            f"({sa['rival_paired_bench_coverage_pct']:.1f}%) across "
+            f"{len(sa['rival_paired_scripts'])} rival-paired scripts |"
+        ),
+        (
+            f"| Submodule `.pyi` Self-Only Regression Coverage | "
+            f"{sa['self_only_regression_covered_symbols']}/{sa['total_symbols']} "
+            f"({sa['self_only_regression_coverage_pct']:.1f}%) across "
+            f"{len(sa['self_only_scripts'])} self-only script(s) "
+            f"({sa['self_only_without_rival_symbols']} symbols lack rival pairing) |"
         ),
         (
             f"| Oracle Test Suite | {ora['total_test_functions']} test functions across "
@@ -623,11 +1263,137 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"(`{'present' if cm['present'] else 'missing'}`) |"
         ),
         "",
-        "## Coverage Matrix Status Tag Breakdown",
+        "## Tier-A Self-Audit Summary",
         "",
-        "| Status Tag | Count |",
-        "| --- | ---: |",
+        (
+            f"- **Overall `.pyi` Symbol Oracle Coverage:** "
+            f"`{sa['oracle_covered_symbols']} / {sa['total_symbols']}` "
+            f"(`{sa['oracle_coverage_pct']:.2f}%`) across `{sa['total_submodules']}` non-private "
+            "submodules (excluding `__init__.pyi` and `_core.pyi`); "
+            f"`{sa['oracle_callable_covered_symbols']} / {sa['total_callable_symbols']}` "
+            f"(`{sa['oracle_callable_coverage_pct']:.2f}%`) callable entrypoints (`def` / "
+            f"constructible `class`), `{sa['oracle_uncovered_count']}` uncovered symbols total."
+        ),
+        (
+            f"- **Rival-Paired Benchmark Coverage (head-to-head external rivals):** "
+            f"`{sa['rival_paired_bench_covered_symbols']} / {sa['total_symbols']}` "
+            f"(`{sa['rival_paired_bench_coverage_pct']:.2f}%`) across "
+            f"`{len(sa['rival_paired_scripts'])}` rival-paired scripts "
+            "(`py-statoxide/benches/bench_wave*.py` / `bench_rival*.py`)."
+        ),
+        (
+            f"- **Self-Only Regression Coverage (excluded from rival-paired count):** "
+            f"`{sa['self_only_regression_covered_symbols']} / {sa['total_symbols']}` "
+            f"(`{sa['self_only_regression_coverage_pct']:.2f}%`) across "
+            f"`{len(sa['self_only_scripts'])}` self-only script(s) (`bench_dense_products.py`); "
+            f"`{sa['self_only_without_rival_symbols']}` symbol(s) have self-regression only and "
+            "still lack a mature-rival paired benchmark"
+            + (
+                ": "
+                + "; ".join(
+                    f"`{m}`: " + ", ".join(f"`{s}`" for s in syms)
+                    for m, syms in sa["self_only_without_rival_by_module"].items()
+                )
+                + "."
+                if sa["self_only_without_rival_by_module"]
+                else "."
+            )
+        ),
+        (
+            f"- **Non-Surface Rust Layer-1 Bench Coverage:** "
+            f"`{rba['non_surface_crates_with_benches']} / {rba['non_surface_crates_total']}` "
+            f"crates (`{rba['total_targets']}` targets, `{rba['total_cases']}` parsed cases). "
+            + (
+                "Missing `crates/*/benches/*.rs` suites "
+                f"({len(rba['non_surface_crates_missing_benches'])}): "
+                + ", ".join(f"`{c}`" for c in rba["non_surface_crates_missing_benches"])
+                + "."
+                if rba["non_surface_crates_missing_benches"]
+                else "All non-surface crates have a Rust benchmark suite."
+            )
+        ),
+        f"- **Layout & Concurrency Audit Hint:** {lca['hint']}",
     ]
+
+    if lca["both_layouts_benches"]:
+        lines.append(
+            "  - Explicit `RowMajor` + `ColMajor` Rust benches: "
+            + ", ".join(f"`{p}`" for p in lca["both_layouts_benches"])
+        )
+    else:
+        lines.append(
+            "  - Explicit `RowMajor` (C-order) + `ColMajor` (F-order) Rust benches: "
+            "none yet (add dual-layout views on Tier-A multi-layout entry points)."
+        )
+    if lca["fixed_single_thread_benches"]:
+        lines.append(
+            "  - Fixed `1T` Rust benches (not reading `RAYON_NUM_THREADS`): "
+            + ", ".join(f"`{p}`" for p in lca["fixed_single_thread_benches"])
+        )
+
+    lines.extend(
+        [
+            "",
+            "### Per-Module Symbol-Level Oracle & Benchmark Audit",
+            "",
+            (
+                "| Module (`.pyi`) | Crate | Pub Symbols | Oracle Covered | "
+                "Rival-Paired Bench | Self-Only Reg | Rust Targets (Cases) | Uncovered Oracle |"
+            ),
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+
+    for mod, info in sa["modules"].items():
+        crate_str = f"`{info['crate']}`" if info["crate"] else "-"
+        ora_cell = (
+            f"{info['oracle_covered_count']}/{info['total_symbols']} "
+            f"({info['oracle_coverage_pct']:.1f}%)"
+        )
+        rival_cell = (
+            f"{info['rival_bench_covered_count']}/{info['total_symbols']} "
+            f"({info['rival_bench_coverage_pct']:.1f}%)"
+        )
+        self_n = info["self_regression_covered_count"]
+        self_only_n = len(info["self_only_without_rival_symbols"])
+        self_cell = f"{self_n} ({self_only_n} no-rival)" if self_only_n else str(self_n)
+        rust_cell = f"{info['rust_bench_targets']} ({info['rust_bench_cases']})"
+        uncov_n = len(info["oracle_uncovered_symbols"])
+        uncov_cal_n = len(info["oracle_uncovered_callables"])
+        uncov_cell = f"{uncov_n} ({uncov_cal_n} callable)" if uncov_cal_n else str(uncov_n)
+        lines.append(
+            f"| `{mod}` | {crate_str} | {info['total_symbols']} | {ora_cell} | "
+            f"{rival_cell} | {self_cell} | {rust_cell} | {uncov_cell} |"
+        )
+
+    lines.extend(["", "### Exact Uncovered Oracle Symbols by Module", ""])
+    if sa["oracle_uncovered_by_module"]:
+        if sa["oracle_uncovered_callables_by_module"]:
+            cal_parts = [
+                f"`{mod}`: " + ", ".join(f"`{s}`" for s in syms)
+                for mod, syms in sa["oracle_uncovered_callables_by_module"].items()
+            ]
+            lines.append("- **Uncovered callable entrypoints:** " + "; ".join(cal_parts))
+        else:
+            lines.append("- **Uncovered callable entrypoints:** none (`100.0%` covered).")
+        for mod, syms in sa["oracle_uncovered_by_module"].items():
+            callables_set = set(sa["oracle_uncovered_callables_by_module"].get(mod, []))
+            formatted = ", ".join(
+                f"`{s}` *(callable)*" if s in callables_set else f"`{s}`" for s in syms
+            )
+            lines.append(f"- **`statoxide.{mod}` ({len(syms)}):** {formatted}")
+    else:
+        lines.append("- None — 100% of exported `.pyi` symbols are covered in Oracle tests.")
+
+    lines.extend(
+        [
+            "",
+            "## Coverage Matrix Status Tag Breakdown",
+            "",
+            "| Status Tag | Count |",
+            "| --- | ---: |",
+        ]
+    )
 
     for tag in STATUS_TAGS:
         lines.append(f"| `{tag}` | {cm['status_tag_counts'][tag]} |")
@@ -638,14 +1404,18 @@ def render_markdown(report: dict[str, Any]) -> str:
             "",
             "## Per-Crate Registry & Coverage",
             "",
-            "| Crate | Tier | Rust Benches | Python `.pyi` Symbols | In Matrix Registry |",
-            "| --- | --- | ---: | ---: | --- |",
+            (
+                "| Crate | Tier | Rust Benches | Rust Cases | "
+                "Python `.pyi` Symbols | In Matrix Registry |"
+            ),
+            "| --- | --- | ---: | ---: | ---: | --- |",
         ]
     )
 
     registered_set = set(cm["registered_crates"])
     for crate, tier in ws["crates"].items():
         b_count = rb["crates"][crate]["bench_count"]
+        c_count = rb["crates"][crate]["case_count"]
         pyi_mod = CRATE_TO_PYI_MODULE.get(crate)
         pyi_count = (
             str(ps["modules"][pyi_mod]["api_symbol_count"])
@@ -653,7 +1423,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             else "-"
         )
         in_reg = "yes" if crate in registered_set else "MISSING"
-        lines.append(f"| `{crate}` | `{tier}` | {b_count} | {pyi_count} | {in_reg} |")
+        lines.append(f"| `{crate}` | `{tier}` | {b_count} | {c_count} | {pyi_count} | {in_reg} |")
 
     if ver["errors"]:
         lines.extend(["", "## Verification Errors", ""])
@@ -670,6 +1440,9 @@ def render_stdout_summary(report: dict[str, Any]) -> str:
     pb = report["python_benchmarks"]
     ps = report["python_stubs"]
     ora = report["oracles"]
+    sa = report["symbol_audit"]
+    rba = sa["rust_bench_audit"]
+    lca = sa["layout_and_concurrency_audit"]
     cm = report["coverage_matrix"]
     ver = report["verification"]
 
@@ -687,12 +1460,34 @@ def render_stdout_summary(report: dict[str, Any]) -> str:
             f"({rb['coverage_pct']:.1f}%) | "
             f"{rb['non_surface_with_benches']}/{rb['non_surface_crates']} non-surface "
             f"({rb['non_surface_coverage_pct']:.1f}%) | "
-            f"{rb['total_bench_files']} files"
+            f"{rb['total_bench_files']} files, {rb['total_bench_cases']} cases"
         ),
-        f"Python Benches   : {pb['script_count']} scripts (+{len(pb['helpers'])} helpers)",
+        (
+            f"Python Benches   : {pb['script_count']} scripts "
+            f"({pb['rival_paired_script_count']} rival-paired, "
+            f"{pb['self_only_script_count']} self-only, +{len(pb['helpers'])} helpers)"
+        ),
         (
             f"Python Stubs     : {ps['total_api_symbols']} API symbols across "
-            f"{ps['module_count']} .pyi files"
+            f"{ps['module_count']} .pyi files "
+            f"({sa['total_symbols']} across {sa['total_submodules']} submodules)"
+        ),
+        (
+            f"Symbol Oracles   : {sa['oracle_covered_symbols']}/{sa['total_symbols']} "
+            f"({sa['oracle_coverage_pct']:.1f}%) | callables "
+            f"{sa['oracle_callable_covered_symbols']}/{sa['total_callable_symbols']} "
+            f"({sa['oracle_callable_coverage_pct']:.1f}%)"
+        ),
+        (
+            f"Rival PyBench    : {sa['rival_paired_bench_covered_symbols']}/{sa['total_symbols']} "
+            f"({sa['rival_paired_bench_coverage_pct']:.1f}%) across "
+            f"{len(sa['rival_paired_scripts'])} rival-paired scripts"
+        ),
+        (
+            f"Self-Only Reg    : {sa['self_only_regression_covered_symbols']}/{sa['total_symbols']} "
+            f"({sa['self_only_regression_coverage_pct']:.1f}%) across "
+            f"{len(sa['self_only_scripts'])} script(s) "
+            f"({sa['self_only_without_rival_symbols']} symbols lack rival pairing)"
         ),
         (
             f"Oracle Suite     : {ora['total_test_functions']} test functions across "
@@ -703,6 +1498,28 @@ def render_stdout_summary(report: dict[str, Any]) -> str:
             f"({'present' if cm['present'] else 'MISSING'})"
         ),
         "",
+        "Tier-A Self-Audit Hints:",
+        f"  Layout/Threads : {lca['hint']}",
+        (
+            "  Missing Rust   : "
+            + (
+                ", ".join(rba["non_surface_crates_missing_benches"])
+                if rba["non_surface_crates_missing_benches"]
+                else "none"
+            )
+        ),
+        (
+            "  Uncov Callables: "
+            + (
+                "; ".join(
+                    f"{m}: {', '.join(syms)}"
+                    for m, syms in sa["oracle_uncovered_callables_by_module"].items()
+                )
+                if sa["oracle_uncovered_callables_by_module"]
+                else "none"
+            )
+        ),
+        "",
         "Coverage Matrix Tags:",
     ]
     tag_parts = [f"{tag}={cm['status_tag_counts'][tag]}" for tag in STATUS_TAGS]
@@ -711,13 +1528,17 @@ def render_stdout_summary(report: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            f"{'Crate':<16} {'Tier':<9} {'Rust Benches':>12} {'Py Symbols':>10} {'Registry':>10}",
-            "-" * 61,
+            (
+                f"{'Crate':<16} {'Tier':<9} {'Rust Benches':>12} {'Cases':>6} "
+                f"{'Py Symbols':>10} {'Registry':>10}"
+            ),
+            "-" * 68,
         ]
     )
     registered_set = set(cm["registered_crates"])
     for crate, tier in ws["crates"].items():
         b_count = rb["crates"][crate]["bench_count"]
+        c_count = rb["crates"][crate]["case_count"]
         pyi_mod = CRATE_TO_PYI_MODULE.get(crate)
         pyi_str = (
             str(ps["modules"][pyi_mod]["api_symbol_count"])
@@ -725,9 +1546,11 @@ def render_stdout_summary(report: dict[str, Any]) -> str:
             else "-"
         )
         reg_str = "OK" if crate in registered_set else "MISSING"
-        lines.append(f"{crate:<16} {tier:<9} {b_count:>12} {pyi_str:>10} {reg_str:>10}")
+        lines.append(
+            f"{crate:<16} {tier:<9} {b_count:>12} {c_count:>6} {pyi_str:>10} {reg_str:>10}"
+        )
 
-    lines.append("-" * 61)
+    lines.append("-" * 68)
     lines.append(f"Audit status     : {'PASS' if ver['ok'] else 'FAIL'}")
     return "\n".join(lines) + "\n"
 
@@ -779,9 +1602,7 @@ def main(argv: list[str] | None = None) -> int:
     report = collect_report(repo_root)
 
     if args.json_path is not None:
-        json_out = (
-            args.json_path if args.json_path.is_absolute() else (repo_root / args.json_path)
-        )
+        json_out = args.json_path if args.json_path.is_absolute() else (repo_root / args.json_path)
         json_out.parent.mkdir(parents=True, exist_ok=True)
         json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 

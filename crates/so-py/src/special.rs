@@ -48,6 +48,45 @@ where
 }
 
 #[inline]
+fn eval_unary_slice<'py, FScalar, FSlice>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    f_scalar: FScalar,
+    f_slice: FSlice,
+) -> PyResult<Bound<'py, PyAny>>
+where
+    FScalar: Fn(f64) -> f64,
+    FSlice: Fn(&[f64], &mut [f64]) + Copy + Send + Sync,
+{
+    match ScalarOrArray1::extract(x)? {
+        ScalarOrArray1::Scalar(v) => Ok(f_scalar(v).into_pyobject(py)?.into_any()),
+        ScalarOrArray1::Array(arr) => {
+            let slice = arr.as_slice()?;
+            let n = slice.len();
+            let out = py.detach(|| {
+                let mut out = vec![0.0_f64; n];
+                let n_threads = rayon::current_num_threads();
+                if n >= PAR_THRESHOLD && n_threads > 1 {
+                    let chunk_len = n
+                        .div_ceil(n_threads)
+                        .next_multiple_of(64)
+                        .max(PAR_MIN_CHUNK);
+                    out.par_chunks_mut(chunk_len)
+                        .zip(slice.par_chunks(chunk_len))
+                        .for_each(|(out_chunk, in_chunk)| {
+                            f_slice(in_chunk, out_chunk);
+                        });
+                } else {
+                    f_slice(slice, &mut out);
+                }
+                out
+            });
+            Ok(vec_f64_to_pyarray1(py, out).into_any())
+        }
+    }
+}
+
+#[inline]
 fn eval_binary<'py, F>(
     py: Python<'py>,
     a: &Bound<'py, PyAny>,
@@ -607,13 +646,18 @@ fn log_ndtr<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, 
 /// Standard normal percent-point function (quantile) `Phi^{-1}(p)`.
 #[pyfunction]
 fn norm_ppf<'py>(py: Python<'py>, p: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-    eval_unary(py, p, so_special::norm_ppf)
+    eval_unary_slice(py, p, so_special::norm_ppf, so_special::erf::norm_ppf_slice)
 }
 
 /// Standard normal inverse survival function `Phi^{-1}(1 - q)`.
 #[pyfunction]
 fn norm_isf<'py>(py: Python<'py>, q: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-    eval_unary(py, q, so_special::norm_isf)
+    eval_unary_slice(py, q, so_special::norm_isf, |inp, out| {
+        so_special::erf::norm_ppf_slice(inp, out);
+        for v in out.iter_mut() {
+            *v = -*v;
+        }
+    })
 }
 
 /// Owen's T function `T(h, a)`.
