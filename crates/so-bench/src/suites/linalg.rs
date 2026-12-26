@@ -6,7 +6,8 @@ use so_core::SoRng;
 use so_linalg::{
     CholeskySolver, ColPivQrSolver, HdfeSpec, LuSolver, Mat, MatRef, SparseCsc, SvdSolver,
     SymEigSolver, col_ref_from_slice, frobenius_norm, gram_xtx, mat_ref_col_major,
-    mat_ref_row_major, mat_to_row_major, max_asymmetry, solve_banded_spd,
+    mat_ref_row_major, mat_to_row_major, max_asymmetry, shrink_off_diagonal_in_place,
+    solve_banded_spd,
 };
 
 use crate::harness::{BenchCaseResult, RunConfig, matches_filter, run_case};
@@ -545,9 +546,52 @@ fn bench_lu_factor_solve(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, Str
     )
 }
 
+fn bench_shrink_off_diagonal_in_place(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 150 } else { 400 };
+    let shrinkage = 0.35_f64;
+    let mut rng = SoRng::seed(1313);
+    let base = Mat::from_fn(n, n, |i, j| {
+        if i == j {
+            2.0 + 0.1 * rng.standard_normal().abs()
+        } else {
+            rng.standard_normal()
+        }
+    });
+    let diag_orig: Vec<f64> = (0..n).map(|i| base[(i, i)]).collect();
+    let off_expected = base[(0, 1)] * (1.0 - shrinkage);
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 13) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "shrink_off_diagonal_in_place",
+        warmup,
+        iters,
+        || {
+            let mut m = base.clone();
+            shrink_off_diagonal_in_place(black_box(m.as_mut()), black_box(shrinkage))
+                .map_err(|e| e.to_string())?;
+            let diag_err = diag_orig
+                .iter()
+                .enumerate()
+                .map(|(i, &d)| (m[(i, i)] - d).abs())
+                .fold(0.0_f64, f64::max);
+            let off_err = (m[(0, 1)] - off_expected).abs();
+            let max_err = diag_err.max(off_err);
+            if !max_err.is_finite() || max_err > 1e-13 {
+                return Err(format!(
+                    "shrink_off_diagonal_in_place accuracy failed: max_abs_err={max_err:.3e}"
+                ));
+            }
+            Ok(Some(max_err))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [(&str, CaseFn); 12] = [
+    let cases: [(&str, CaseFn); 13] = [
         ("gram_xtx_dense", bench_gram_xtx_dense),
         ("gram_xtx_col_major", bench_gram_xtx_col_major),
         ("gram_xtx_row_major", bench_gram_xtx_row_major),
@@ -560,6 +604,10 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         ("lu_factor_solve", bench_lu_factor_solve),
         ("hdfe_two_way_demean", bench_hdfe_two_way_demean),
         ("sparse_spd_cg_and_banded", bench_sparse_spd_cg_and_banded),
+        (
+            "shrink_off_diagonal_in_place",
+            bench_shrink_off_diagonal_in_place,
+        ),
     ];
 
     let mut out = Vec::with_capacity(cases.len());

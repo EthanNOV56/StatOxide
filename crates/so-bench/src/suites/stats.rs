@@ -7,7 +7,7 @@ use so_linalg::{Mat, MatRef, mat_ref_col_major, mat_ref_row_major, mat_to_row_ma
 use so_stats::{
     BandwidthRule, Kde1d, KendallVariant, KernelKind, QuantileMethod, WelfordAccumulator,
     cqr_intervals, jackknife_plus_intervals, kendall_tau, mann_whitney_u, mean, pearson_corr,
-    pearson_r, quantile_sorted, romano_wolf_stepdown, variance,
+    pearson_r, quantile_sorted, r2_oos, romano_wolf_stepdown, variance,
 };
 
 use crate::harness::{BenchCaseResult, RunConfig, run_case};
@@ -367,9 +367,46 @@ fn bench_welford_accumulator_100k(cfg: &RunConfig) -> Result<Option<BenchCaseRes
     )
 }
 
+fn bench_r2_oos_100k(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 25_000 } else { 100_000 };
+    let mut rng = SoRng::seed(808);
+    let y_true: Vec<f64> = (0..n).map(|_| 1.5 + 3.0 * rng.standard_normal()).collect();
+    let y_pred: Vec<f64> = y_true
+        .iter()
+        .map(|&y| y + 0.7 * rng.standard_normal())
+        .collect();
+    let y_bar = mean(&y_true).map_err(|e| e.to_string())?;
+    let sse: f64 = y_true
+        .iter()
+        .zip(y_pred.iter())
+        .map(|(&yt, &yp)| (yt - yp).powi(2))
+        .sum();
+    let sst: f64 = y_true.iter().map(|&yt| (yt - y_bar).powi(2)).sum();
+    let r2_ref = 1.0 - sse / sst;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 13) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "r2_oos_100k",
+        warmup,
+        iters,
+        || {
+            let r2 =
+                r2_oos(black_box(&y_true), black_box(&y_pred), false).map_err(|e| e.to_string())?;
+            let err = (r2 - r2_ref).abs();
+            if !r2.is_finite() || !err.is_finite() || err > 1e-12 {
+                return Err(format!("r2_oos_100k failed: r2={r2:.6}, err={err:.3e}"));
+            }
+            Ok(Some(err))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [CaseFn; 7] = [
+    let cases: [CaseFn; 8] = [
         bench_kendall_tau_n20k,
         bench_mann_whitney_u_n50k,
         bench_kde1d_fft_n50k,
@@ -377,6 +414,7 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         bench_conformal_cqr_and_jackknife_plus,
         bench_romano_wolf_stepdown,
         bench_welford_accumulator_100k,
+        bench_r2_oos_100k,
     ];
     let mut results = Vec::with_capacity(cases.len());
     for func in cases {

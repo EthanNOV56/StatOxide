@@ -139,7 +139,16 @@ Every public API and optimization slice falls into one of three verification tie
 - Single-cluster, single-group, singleton-FE, and zero-weight boundaries.
 - `NaN` and `±Inf` inputs verifying canonical typed `SoError` reporting (zero silent dropping or panics).
 
-Run `just coverage-audit` (`python3 tools/coverage_report.py --verify`) to surface exact symbol-level Oracle coverage, uncovered `.pyi` symbols, separated **Rival-Paired Benchmark Coverage** vs. **Self-Only Regression Coverage**, Rust Layer-1 bench case counts, and layout/concurrency gaps before opening a PR.
+Run `just coverage-audit` (`python3 tools/coverage_report.py --verify`) and `just cov-check` (`python3 tools/check_line_coverage.py --check`) before opening a PR. Every **new public Tier-A API** must pass all six permanent mechanical gates (ratchet-only, never weakened):
+
+| Gate | Mechanical Scope | Enforced By |
+| :--- | :--- | :--- |
+| **1. Symbol Oracles** | `100.0%` AST-verified `.pyi` Symbol Oracle coverage across all non-private submodules | `tools/coverage_report.py --verify` |
+| **2. Cross-Surface Parity** | `17/17` crates in `statoxide`, `0/15` `so-py` ↔ `.pyi` drift, `0/0` Rust→Py Tier-A gaps, `0` enum variant gaps, `0/0` zero-test Rust-only Tier-A APIs | `tools/coverage_report.py --verify` (`tools/rust_surface_parity.py`) |
+| **3. Rust Layer-1 Bench & Dual-Layout** | `17/17` non-surface `so-bench` suites, `11/11` dual-layout (`RowMajor` + `ColMajor`) Rust benches & non-empty `RowMajor` Rust tests, plus per-symbol Rust Tier-A shrinking ratchet (`0` new unbenched, `0` stale) | `tools/coverage_report.py --verify` (`tools/bench_coverage_ratchet.json`) |
+| **4. Python Layer-2 Mature-Rival Bench** | `0` self-only-without-rival symbols, non-regressing rival-paired symbol floor, plus per-symbol `.pyi` callable shrinking ratchet (`0` new unbenched, `0` stale) | `tools/coverage_report.py --verify` (`tools/bench_coverage_ratchet.json`) |
+| **5. Companion R Parity** | `0` genuine Tier-A parity gaps in companion `r-statoxide` when sibling checkout is present (single-repo CI passes `--no-r-repo`) | `tools/coverage_report.py --verify` |
+| **6. Line-Coverage Floors** | Non-regressing Python & Rust line-coverage floors (`>= 85%` on newly added Tier-A Rust modules) | `just cov-rust && just cov-py && just cov-check` (`tools/check_line_coverage.py`) |
 
 ---
 
@@ -209,4 +218,12 @@ just build-dev     # build `so-py` extension module via maturin
 just test-py       # pytest suite (non-oracle unit/integration tests)
 just sync-oracles  # uv --directory benches sync --python 3.12 (isolated oracle & rival venv)
 just oracle        # external oracle parity test suite (`pytest -m oracle` via `benches/` uv env)
+
+# 4. Mechanical New-API coverage, benchmark & line-coverage gates
+just coverage-audit  # python3 tools/coverage_report.py --verify (Gates 1-5; pass --no-r-repo in single-repo CI)
+just cov-py          # pytest-cov Python surface line coverage -> target/coverage/python-coverage.xml
+just cov-rust        # Rust LCOV via cargo-llvm-cov or sysroot llvm-cov -> target/coverage/rust.lcov
+just cov-check       # python3 tools/check_line_coverage.py --check (Gate 6 line-coverage floors)
+just bench-quick     # quick Layer-1 Rust + Python smoke benchmarks
+just bench-macro     # full Layer-2 mature-rival Python benchmark suite
 ```

@@ -95,13 +95,17 @@ bench-macro:
 coverage-audit:
     {{python}} tools/coverage_report.py --verify --json target/coverage/ecosystem-coverage.json --markdown target/coverage/ecosystem-coverage.md
 
-# Collect Rust line coverage into `target/coverage/rust.lcov` via `cargo-llvm-cov`
+# Collect Rust line coverage into `target/coverage/rust.lcov` (`cargo-llvm-cov` or sysroot `llvm-cov`)
 cov-rust:
-    {{python}} -c "import pathlib, subprocess, sys; pathlib.Path('target/coverage').mkdir(parents=True, exist_ok=True); probe = subprocess.run(['cargo', 'llvm-cov', '--version'], capture_output=True); sys.exit('error: cargo-llvm-cov is not installed. Install it via: cargo install cargo-llvm-cov') if probe.returncode != 0 else None; raise SystemExit(subprocess.call(['cargo', 'llvm-cov', '--workspace', '--exclude', 'so-py', '--lcov', '--output-path', 'target/coverage/rust.lcov']))"
+    {{python}} tools/check_line_coverage.py --collect-rust
 
 # Collect Python surface test coverage into `target/coverage/` via `pytest-cov`
 cov-py:
-    uv --directory py-statoxide run --no-sync python -c "import importlib.util, pathlib, subprocess, sys; pathlib.Path('../target/coverage').mkdir(parents=True, exist_ok=True); sys.exit('error: pytest-cov is not installed in py-statoxide/.venv. Install it via: uv --directory py-statoxide pip install pytest-cov') if importlib.util.find_spec('pytest_cov') is None else None; raise SystemExit(subprocess.call([sys.executable, '-m', 'pytest', 'tests/', '--ignore=tests/oracles', '-m', 'not oracle', '--cov=statoxide', '--cov-report=term-missing', '--cov-report=xml:../target/coverage/python-coverage.xml', '--cov-report=html:../target/coverage/python-htmlcov', '-q']))"
+    uv --directory py-statoxide run --no-sync python -c "import importlib.util, os, pathlib, subprocess, sys; pathlib.Path('../target/coverage').mkdir(parents=True, exist_ok=True); sys.exit('error: pytest-cov is not installed in py-statoxide/.venv. Install it via: uv --directory py-statoxide pip install pytest-cov') if importlib.util.find_spec('pytest_cov') is None else None; env = {**os.environ, 'COVERAGE_FILE': '../target/coverage/.coverage'}; raise SystemExit(subprocess.call([sys.executable, '-m', 'pytest', 'tests/', '--ignore=tests/oracles', '-m', 'not oracle', '--cov=statoxide', '--cov-report=term-missing', '--cov-report=xml:../target/coverage/python-coverage.xml', '--cov-report=html:../target/coverage/python-htmlcov', '-q'], env=env))"
+
+# Enforce non-regressing Rust & Python line-coverage floors (after `just cov-rust` and `just cov-py`)
+cov-check:
+    {{python}} tools/check_line_coverage.py --check
 
 # Build and verify the static documentation site in git-ignored `target/docs-site/`
 docs-site:

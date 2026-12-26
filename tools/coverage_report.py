@@ -8,7 +8,8 @@ Zero-dependency stdlib Python 3.11+ script that inventories:
   3. Python benchmark scripts (`benches/*.py`)
   4. Python exported symbol counts and AST-based symbol-level Oracle & Python-bench
      coverage across all non-private `.pyi` submodules (`py-statoxide/statoxide/*.pyi`,
-     excluding `__init__.pyi` / `_core.pyi`) — hard-enforced at 100.0% in `--verify`
+     excluding `__init__.pyi` / `_core.pyi`) — hard-enforced at 100.0% Oracle coverage,
+     0 self-only-without-rival symbols, and non-regressing rival-paired floor in `--verify`
   5. Oracle verification test files and test functions (`py-statoxide/tests/oracles/`)
   6. `docs/developer/roadmap/coverage-matrix.md` crate registry completeness and
      machine-parseable status tag breakdown (`[Shipped]`, `[Partial]`,
@@ -100,6 +101,7 @@ EXTERNAL_RIVAL_IMPORTS: frozenset[str] = frozenset(
         "arviz",
         "blackjax",
         "catboost",
+        "clarabel",
         "cmdstanpy",
         "doubleml",
         "dowhy",
@@ -124,6 +126,11 @@ EXTERNAL_RIVAL_IMPORTS: frozenset[str] = frozenset(
     }
 )
 EXTERNAL_RIVAL_CLIS: frozenset[str] = frozenset({"Rscript", "julia", "cmdstan"})
+
+# Mechanical non-regressing floor for rival-paired `.pyi` benchmark coverage (`--verify`).
+# Raise whenever new Tier-A rival-paired benchmarks land; never lower.
+MIN_RIVAL_PAIRED_BENCH_SYMBOLS: int = 150
+BENCH_RATCHET_REL_PATH: Path = Path("tools/bench_coverage_ratchet.json")
 
 # Map workspace crate names to their corresponding `py-statoxide/statoxide/<mod>.pyi` stub.
 CRATE_TO_PYI_MODULE: dict[str, str] = {
@@ -792,6 +799,7 @@ def audit_symbols(
         ora_callable_uncovered = sorted(callable_set - set(ora_covered))
 
         rival_covered = sorted(export_set & rival_bench_refs.get(mod, set()))
+        rival_uncovered_callables = sorted(callable_set - set(rival_covered))
         self_reg_covered = sorted(export_set & self_only_bench_refs.get(mod, set()))
         self_only_no_rival = sorted(set(self_reg_covered) - set(rival_covered))
         py_bench_union = sorted(set(rival_covered) | set(self_reg_covered))
@@ -841,6 +849,7 @@ def audit_symbols(
             "rival_bench_covered_count": len(rival_covered),
             "rival_bench_coverage_pct": rival_pct,
             "rival_bench_covered_symbols": rival_covered,
+            "rival_bench_uncovered_callables": rival_uncovered_callables,
             "self_regression_covered_count": len(self_reg_covered),
             "self_regression_coverage_pct": self_reg_pct,
             "self_regression_covered_symbols": self_reg_covered,
@@ -908,6 +917,7 @@ def audit_symbols(
         "oracle_uncovered_callables_by_module": oracle_uncovered_callables_by_module,
         "rival_paired_scripts": py_benches["rival_paired_scripts"],
         "rival_paired_bench_covered_symbols": total_rival_bench_covered,
+        "min_rival_paired_bench_symbols": MIN_RIVAL_PAIRED_BENCH_SYMBOLS,
         "rival_paired_bench_coverage_pct": (
             round(100.0 * total_rival_bench_covered / total_symbols, 2) if total_symbols else 0.0
         ),
@@ -1161,6 +1171,120 @@ def parse_coverage_matrix(repo_root: Path, crate_tiers: dict[str, str]) -> dict[
     }
 
 
+def _evaluate_bench_coverage_ratchet(
+    repo_root: Path,
+    symbol_audit: dict[str, Any],
+    parity: dict[str, Any],
+) -> dict[str, Any]:
+    """Enforce per-symbol Rust Layer-1 and Python Layer-2 rival-bench shrinking ratchets."""
+    ratchet_path = repo_root / BENCH_RATCHET_REL_PATH
+    actual_rust = sorted(
+        f"{crate}::{sym}"
+        for crate, b in parity["rust_verification"]["layer1_rust_benches"]["per_crate"].items()
+        for sym in b["tier_a_non_plumbing_missing_bench"]
+    )
+    actual_py = sorted(
+        f"{mod}.{sym}"
+        for mod, info in symbol_audit["modules"].items()
+        for sym in info["rival_bench_uncovered_callables"]
+    )
+
+    errors: list[str] = []
+    if not ratchet_path.is_file():
+        errors.append(f"missing benchmark coverage ratchet file: {BENCH_RATCHET_REL_PATH.as_posix()}")
+        return {
+            "path": BENCH_RATCHET_REL_PATH.as_posix(),
+            "ok": False,
+            "rust_layer1_tier_a": {
+                "baseline_count": 0,
+                "actual_count": len(actual_rust),
+                "new_unbenched": actual_rust,
+                "stale_grandfathered": [],
+            },
+            "python_layer2_rival_callables": {
+                "baseline_count": 0,
+                "actual_count": len(actual_py),
+                "new_unbenched": actual_py,
+                "stale_grandfathered": [],
+            },
+            "errors": errors,
+        }
+
+    data = json.loads(ratchet_path.read_text(encoding="utf-8"))
+    raw_rust = list(data.get("rust_layer1_tier_a_grandfathered", []))
+    raw_py = list(data.get("python_layer2_rival_callables_grandfathered", []))
+
+    if raw_rust != sorted(set(raw_rust)):
+        errors.append(
+            f"{BENCH_RATCHET_REL_PATH.as_posix()}: `rust_layer1_tier_a_grandfathered` "
+            "must be strictly sorted and deduplicated"
+        )
+    if raw_py != sorted(set(raw_py)):
+        errors.append(
+            f"{BENCH_RATCHET_REL_PATH.as_posix()}: `python_layer2_rival_callables_grandfathered` "
+            "must be strictly sorted and deduplicated"
+        )
+
+    rust_base_set = set(raw_rust)
+    rust_actual_set = set(actual_rust)
+    rust_new = sorted(rust_actual_set - rust_base_set)
+    rust_stale = sorted(rust_base_set - rust_actual_set)
+
+    if rust_new:
+        preview = ", ".join(rust_new[:10])
+        suffix = f" (+{len(rust_new) - 10} more)" if len(rust_new) > 10 else ""
+        errors.append(
+            f"new Rust Tier-A API(s) missing Layer-1 so-bench case ({len(rust_new)}): "
+            f"{preview}{suffix} — add a Layer-1 case in crates/so-bench/src/suites/"
+        )
+    if rust_stale:
+        preview = ", ".join(rust_stale[:10])
+        suffix = f" (+{len(rust_stale) - 10} more)" if len(rust_stale) > 10 else ""
+        errors.append(
+            f"stale rust_layer1_tier_a_grandfathered entries now benchmarked ({len(rust_stale)}): "
+            f"{preview}{suffix} — remove from {BENCH_RATCHET_REL_PATH.as_posix()} to shrink ratchet"
+        )
+
+    py_base_set = set(raw_py)
+    py_actual_set = set(actual_py)
+    py_new = sorted(py_actual_set - py_base_set)
+    py_stale = sorted(py_base_set - py_actual_set)
+
+    if py_new:
+        preview = ", ".join(py_new[:10])
+        suffix = f" (+{len(py_new) - 10} more)" if len(py_new) > 10 else ""
+        errors.append(
+            f"new Python .pyi callable(s) missing Layer-2 rival-paired benchmark ({len(py_new)}): "
+            f"{preview}{suffix} — add a mature-rival benchmark in benches/"
+        )
+    if py_stale:
+        preview = ", ".join(py_stale[:10])
+        suffix = f" (+{len(py_stale) - 10} more)" if len(py_stale) > 10 else ""
+        errors.append(
+            f"stale python_layer2_rival_callables_grandfathered entries now rival-benchmarked "
+            f"({len(py_stale)}): {preview}{suffix} — remove from "
+            f"{BENCH_RATCHET_REL_PATH.as_posix()} to shrink ratchet"
+        )
+
+    return {
+        "path": BENCH_RATCHET_REL_PATH.as_posix(),
+        "ok": len(errors) == 0,
+        "rust_layer1_tier_a": {
+            "baseline_count": len(rust_base_set),
+            "actual_count": len(rust_actual_set),
+            "new_unbenched": rust_new,
+            "stale_grandfathered": rust_stale,
+        },
+        "python_layer2_rival_callables": {
+            "baseline_count": len(py_base_set),
+            "actual_count": len(py_actual_set),
+            "new_unbenched": py_new,
+            "stale_grandfathered": py_stale,
+        },
+        "errors": errors,
+    }
+
+
 def collect_report(
     repo_root: Path,
     *,
@@ -1215,6 +1339,12 @@ def collect_report(
         errors.append(f"{coverage_matrix['path']} contains zero valid status tags")
     if rust_benches["total_bench_files"] == 0:
         errors.append("zero Rust benchmark suites found under crates/so-bench/src/suites/*.rs")
+    if rust_benches["non_surface_missing_benches"]:
+        errors.append(
+            "non-surface crates missing Layer-1 Rust benchmark suites under "
+            "crates/so-bench/src/suites/*.rs: "
+            + ", ".join(rust_benches["non_surface_missing_benches"])
+        )
     for missing in rust_benches["missing_declared_benches"]:
         errors.append(
             f"declared Rust bench `{missing['name']}` in `{missing['crate']}` "
@@ -1230,6 +1360,52 @@ def collect_report(
             f"({symbol_audit['oracle_covered_symbols']}/{symbol_audit['total_symbols']}, "
             f"{symbol_audit['oracle_coverage_pct']:.2f}% < 100.0%): {uncov_details}"
         )
+    if symbol_audit["self_only_without_rival_symbols"] > 0:
+        self_only_details = "; ".join(
+            f"{mod}: {', '.join(syms)}"
+            for mod, syms in sorted(symbol_audit["self_only_without_rival_by_module"].items())
+        )
+        errors.append(
+            f"self-only Python benchmark symbols lacking mature-rival pairing "
+            f"({symbol_audit['self_only_without_rival_symbols']}, AGENTS.md §5 red line): "
+            f"{self_only_details}"
+        )
+    if symbol_audit["rival_paired_bench_covered_symbols"] < MIN_RIVAL_PAIRED_BENCH_SYMBOLS:
+        errors.append(
+            f"rival-paired Python benchmark symbol coverage regressed below floor "
+            f"({symbol_audit['rival_paired_bench_covered_symbols']} < "
+            f"{MIN_RIVAL_PAIRED_BENCH_SYMBOLS} minimum)"
+        )
+    dual_layout = parity["rust_verification"]["dual_layout_audit"]
+    if dual_layout["dual_layout_rust_bench_missing"]:
+        errors.append(
+            "matrix-taking crates missing explicit RowMajor + ColMajor Rust Layer-1 benchmarks: "
+            + ", ".join(dual_layout["dual_layout_rust_bench_missing"])
+        )
+    if dual_layout["non_empty_row_major_tests_missing"]:
+        errors.append(
+            "matrix-taking crates missing non-empty RowMajor Rust test suites: "
+            + ", ".join(dual_layout["non_empty_row_major_tests_missing"])
+        )
+    bench_ratchet = _evaluate_bench_coverage_ratchet(repo_root, symbol_audit, parity)
+    errors.extend(bench_ratchet["errors"])
+
+    r_surface = parity["r_surface"]
+    if r_surface.get("available") and r_surface["total_genuine_tier_a_missing"] > 0:
+        r_missing_parts: list[str] = []
+        for crate, info in sorted(r_surface["per_crate"].items()):
+            missing_syms = [
+                *info.get("tier_a_missing_exposed_in_py", []),
+                *info.get("tier_a_missing_rust_only", []),
+            ]
+            if missing_syms:
+                r_missing_parts.append(f"{crate}: {', '.join(missing_syms)}")
+        errors.append(
+            f"companion r-statoxide has {r_surface['total_genuine_tier_a_missing']} "
+            f"genuine Tier-A parity gap(s) (pass --no-r-repo in single-repo CI): "
+            + "; ".join(r_missing_parts)
+        )
+
     errors.extend(parity["ratchet"]["errors"])
 
     return {
@@ -1246,6 +1422,7 @@ def collect_report(
         "python_stubs": py_stubs,
         "oracles": oracles,
         "symbol_audit": symbol_audit,
+        "bench_coverage_ratchet": bench_ratchet,
         "coverage_matrix": coverage_matrix,
         "rust_surface_parity": parity,
         "verification": {
@@ -1274,6 +1451,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     p_r = parity["r_surface"]
     p_dl = parity["rust_verification"]["dual_layout_audit"]
     p_rat = parity["ratchet"]
+    br = report["bench_coverage_ratchet"]
     ver = report["verification"]
 
     lines: list[str] = [
@@ -1324,7 +1502,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         (
             f"| Submodule `.pyi` Rival-Paired Bench Coverage | "
             f"{sa['rival_paired_bench_covered_symbols']}/{sa['total_symbols']} "
-            f"({sa['rival_paired_bench_coverage_pct']:.1f}%) across "
+            f"({sa['rival_paired_bench_coverage_pct']:.1f}%, floor >= "
+            f"{sa['min_rival_paired_bench_symbols']}) across "
             f"{len(sa['rival_paired_scripts'])} rival-paired scripts |"
         ),
         (
@@ -1375,6 +1554,17 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"{p_dl['dual_layout_rust_bench_covered']}/{p_dl['matrix_taking_crates_total']} "
             f"Rust benches, {p_dl['non_empty_row_major_tests_covered']}/"
             f"{p_dl['matrix_taking_crates_total']} non-empty `RowMajor` test suites |"
+        ),
+        (
+            f"| Bench Coverage Shrinking Ratchet | "
+            f"Rust L1 unbenched `{br['rust_layer1_tier_a']['actual_count']}/"
+            f"{br['rust_layer1_tier_a']['baseline_count']}` "
+            f"(`{len(br['rust_layer1_tier_a']['new_unbenched'])}` new, "
+            f"`{len(br['rust_layer1_tier_a']['stale_grandfathered'])}` stale) | "
+            f"Py L2 unbenched callables `{br['python_layer2_rival_callables']['actual_count']}/"
+            f"{br['python_layer2_rival_callables']['baseline_count']}` "
+            f"(`{len(br['python_layer2_rival_callables']['new_unbenched'])}` new, "
+            f"`{len(br['python_layer2_rival_callables']['stale_grandfathered'])}` stale) |"
         ),
         (
             "| Companion R Surface (`r-statoxide`) | "
@@ -1571,6 +1761,7 @@ def render_stdout_summary(report: dict[str, Any]) -> str:
     rba = sa["rust_bench_audit"]
     lca = sa["layout_and_concurrency_audit"]
     cm = report["coverage_matrix"]
+    br = report["bench_coverage_ratchet"]
     ver = report["verification"]
 
     lines: list[str] = [
@@ -1607,7 +1798,8 @@ def render_stdout_summary(report: dict[str, Any]) -> str:
         ),
         (
             f"Rival PyBench    : {sa['rival_paired_bench_covered_symbols']}/{sa['total_symbols']} "
-            f"({sa['rival_paired_bench_coverage_pct']:.1f}%) across "
+            f"({sa['rival_paired_bench_coverage_pct']:.1f}%, floor>="
+            f"{sa['min_rival_paired_bench_symbols']}) across "
             f"{len(sa['rival_paired_scripts'])} rival-paired scripts"
         ),
         (
@@ -1615,6 +1807,16 @@ def render_stdout_summary(report: dict[str, Any]) -> str:
             f"({sa['self_only_regression_coverage_pct']:.1f}%) across "
             f"{len(sa['self_only_scripts'])} script(s) "
             f"({sa['self_only_without_rival_symbols']} symbols lack rival pairing)"
+        ),
+        (
+            f"Bench Ratchet    : Rust L1 {br['rust_layer1_tier_a']['actual_count']}/"
+            f"{br['rust_layer1_tier_a']['baseline_count']} grandfathered "
+            f"({len(br['rust_layer1_tier_a']['new_unbenched'])} new, "
+            f"{len(br['rust_layer1_tier_a']['stale_grandfathered'])} stale) | "
+            f"Py L2 {br['python_layer2_rival_callables']['actual_count']}/"
+            f"{br['python_layer2_rival_callables']['baseline_count']} grandfathered "
+            f"({len(br['python_layer2_rival_callables']['new_unbenched'])} new, "
+            f"{len(br['python_layer2_rival_callables']['stale_grandfathered'])} stale)"
         ),
         (
             f"Oracle Suite     : {ora['total_test_functions']} test functions across "
@@ -1693,10 +1895,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=(
             "Exit non-zero if any crate in tools/policy.toml is missing from "
             "docs/developer/roadmap/coverage-matrix.md or crates/statoxide/src/lib.rs, "
-            "if .pyi Symbol Oracle coverage is below 100.0%%, if so-py has missing enum "
-            "variants on exposed enums, if declared bench files fail to exist, if "
-            "so-py <-> .pyi stubs drift, or if the Rust/Python Tier-A or zero-direct-test "
-            "ratchets regress or contain stale entries."
+            "if any non-surface crate is missing a Layer-1 Rust suite under "
+            "crates/so-bench/src/suites/*.rs, if any matrix-taking crate is missing "
+            "dual-layout Rust benches or non-empty RowMajor Rust tests, if .pyi Symbol "
+            "Oracle coverage is below 100.0%%, if any self-only Python bench symbol lacks "
+            "rival pairing, if rival-paired PyBench symbols drop below "
+            f"{MIN_RIVAL_PAIRED_BENCH_SYMBOLS}, if so-py has missing enum variants on "
+            "exposed enums, if declared bench files fail to exist, if so-py <-> .pyi stubs "
+            "drift, or if the Rust/Python Tier-A or zero-direct-test ratchets regress or "
+            "contain stale entries."
         ),
     )
     r_group = parser.add_mutually_exclusive_group()

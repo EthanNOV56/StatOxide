@@ -6,7 +6,8 @@ use std::hint::black_box;
 use so_special::{
     Complex64, autocovariance_fft, bessel_i0e, bessel_i1e, bessel_j0, bessel_j1, bessel_k0,
     bessel_k0e, bessel_k1, bessel_k1e, betainc, betaincinv, erf, erfinv, fft, gammainc,
-    gammaincinv, gauss_hermite_nodes_weights, ifft, norm_cdf, norm_ppf, quad_adaptive, rfft,
+    gammaincinv, gauss_hermite_nodes_weights, ifft, norm_cdf, norm_ppf, norm_ppf_slice,
+    quad_adaptive, rfft,
 };
 
 use crate::harness::{BenchCaseResult, RunConfig, matches_filter, run_case};
@@ -268,10 +269,44 @@ fn bench_quad_adaptive_and_gh(cfg: &RunConfig) -> Result<Option<BenchCaseResult>
     )
 }
 
+fn bench_norm_ppf_slice_100k(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 16_384 } else { 100_000 };
+    let mut rng = SplitMix64::new(707);
+    let ps: Vec<f64> = (0..n)
+        .map(|_| 1e-6 + (1.0 - 2e-6) * rng.next_unit_open())
+        .collect();
+    let mut out = vec![0.0_f64; n];
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 15) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "norm_ppf_slice_100k",
+        warmup,
+        iters,
+        || {
+            norm_ppf_slice(black_box(&ps), black_box(&mut out));
+            let mut max_err = 0.0_f64;
+            for i in (0..n).step_by(257) {
+                let err = (norm_cdf(out[i]) - ps[i]).abs();
+                max_err = max_err.max(err);
+            }
+            if !max_err.is_finite() || max_err > 1e-12 {
+                return Err(format!(
+                    "norm_ppf_slice_100k accuracy failed: max_abs_err={max_err:.3e}"
+                ));
+            }
+            Ok(Some(max_err))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [(&str, CaseFn); 6] = [
+    let cases: [(&str, CaseFn); 7] = [
         ("norm_ppf_erf_roundtrip", bench_norm_ppf_erf_roundtrip),
+        ("norm_ppf_slice_100k", bench_norm_ppf_slice_100k),
         ("gammainc_and_inv", bench_gammainc_and_inv),
         ("betainc_and_inv", bench_betainc_and_inv),
         ("bessel_j_k_wronskian", bench_bessel_j_k_wronskian),
