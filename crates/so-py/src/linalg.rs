@@ -7,14 +7,14 @@
 
 use std::collections::HashMap;
 
-use numpy::{Complex64 as NpComplex64, PyArray1, PyArray2};
+use numpy::{Complex64 as NpComplex64, PyArray1, PyArray2, PyArrayMethods, npyffi::NPY_ORDER};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 use so_linalg::{
     CholeskyJitterPolicy, CholeskySolver, ColPivQrSolver, EquilibratedCholesky, EquilibratedLu,
-    GenSymEig, HdfeSpec, LowRankPlusDiag, LuSolver, Mat, SparseCsc, SvdSolver, SymEigSolver,
-    Workspace, col_ref_from_slice, col_to_vec,
+    GenSymEig, HdfeSpec, LowRankPlusDiag, LuSolver, Mat, MatMut, SparseCsc, SvdSolver,
+    SymEigSolver, Workspace, col_ref_from_slice, col_to_vec,
 };
 
 use crate::numpy_bridge::{
@@ -1023,7 +1023,7 @@ fn nearest_psd<'py>(
 fn sym_eig_participation_ratio(py: Python<'_>, a: &Bound<'_, PyAny>) -> PyResult<f64> {
     let a_holder = Array2F64::extract(a)?;
     let a_ref = a_holder.as_mat_ref()?;
-    py.detach(|| Ok(SymEigSolver::factor(a_ref)?.participation_ratio()))
+    py.detach(|| SymEigSolver::participation_ratio_from_matrix(a_ref))
         .map_err(so_err_to_py)
 }
 
@@ -1035,16 +1035,64 @@ fn shrink_off_diagonal<'py>(
     a: &Bound<'py, PyAny>,
     shrinkage: f64,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    let a_holder = Array2F64::extract(a)?;
-    let a_ref = a_holder.as_mat_ref()?;
-    let out = py
-        .detach(|| {
-            let mut mat = a_ref.to_owned_mat();
-            so_linalg::shrink_off_diagonal_in_place(mat.as_mut(), shrinkage)?;
-            Ok(mat)
-        })
-        .map_err(so_err_to_py)?;
-    mat_to_pyarray2(py, out.as_ref())
+    match Array2F64::extract(a)? {
+        Array2F64::RowMajor { arr, nrows, ncols } => {
+            if nrows != ncols {
+                return Err(so_err_to_py(so_core::SoError::DimensionMismatch {
+                    context: "shrink_off_diagonal_in_place (must be square)".to_owned(),
+                    expected: nrows,
+                    actual: ncols,
+                }));
+            }
+            let slice = arr.as_slice().map_err(|e| {
+                PyValueError::new_err(format!("non-contiguous row-major 2D array: {e}"))
+            })?;
+            let buf = py
+                .detach(|| {
+                    let mut buf = slice.to_vec();
+                    let mat_mut = MatMut::from_row_major_slice_mut(&mut buf, nrows, ncols)
+                        .map_err(so_linalg::map_error)?;
+                    so_linalg::shrink_off_diagonal_in_place(mat_mut, shrinkage)?;
+                    Ok(buf)
+                })
+                .map_err(so_err_to_py)?;
+            PyArray1::from_vec(py, buf).reshape([nrows, ncols])
+        }
+        Array2F64::ColMajor { arr, nrows, ncols } => {
+            if nrows != ncols {
+                return Err(so_err_to_py(so_core::SoError::DimensionMismatch {
+                    context: "shrink_off_diagonal_in_place (must be square)".to_owned(),
+                    expected: nrows,
+                    actual: ncols,
+                }));
+            }
+            let slice = arr
+                .as_array()
+                .reversed_axes()
+                .to_slice()
+                .ok_or_else(|| PyValueError::new_err("non-contiguous column-major 2D array"))?;
+            let buf = py
+                .detach(|| {
+                    let mut buf = slice.to_vec();
+                    let mat_mut = MatMut::from_col_major_slice_mut(&mut buf, nrows, ncols)
+                        .map_err(so_linalg::map_error)?;
+                    so_linalg::shrink_off_diagonal_in_place(mat_mut, shrinkage)?;
+                    Ok(buf)
+                })
+                .map_err(so_err_to_py)?;
+            PyArray1::from_vec(py, buf)
+                .reshape_with_order([nrows, ncols], NPY_ORDER::NPY_FORTRANORDER)
+        }
+        Array2F64::Owned(mut mat) => {
+            let mat = py
+                .detach(|| {
+                    so_linalg::shrink_off_diagonal_in_place(mat.as_mut(), shrinkage)?;
+                    Ok(mat)
+                })
+                .map_err(so_err_to_py)?;
+            mat_to_pyarray2(py, mat.as_ref())
+        }
+    }
 }
 
 type PsdPinvOutput<'py> = (Bound<'py, PyArray2<f64>>, usize);

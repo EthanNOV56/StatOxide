@@ -67,7 +67,7 @@ StatOxide uses a **21-crate** acyclic three-tier statistical computing workspace
 
 Dependency boundaries are mechanically enforced by [tools/policy.toml](tools/policy.toml), [tools/check_policy.py](tools/check_policy.py), and [deny.toml](deny.toml):
 
-- **Single authoritative linalg core:** Direct dependencies on `linearspan` and its component crates are confined to `so-linalg`. Forbidden: `faer`, unnecessary matrix copies, system BLAS/LAPACK (`blas-src`, `lapack-src`, `openblas-src`), `nalgebra`.
+- **Single authoritative linalg core:** Direct dependencies on `linearspan` and its component crates are confined to `so-linalg`. Forbidden: `faer`, unnecessary matrix copies, system BLAS/LAPACK (`blas-src`, `lapack-src`, `openblas-src`), `nalgebra`. Never hand-roll dense or sparse linear-algebra loops (matrix scaling, GEMV/GEMM, Gram products, triangular solves, eigensolvers, or low-rank/Woodbury kernels) whenever `linearspan` / `so-linalg` provides the primitive.
 - **Pure-Rust special functions:** `libm` is isolated inside `so-special`. Forbidden: `statrs`.
 - **Pure-Rust nuisance learners:** `so-learners` is 100% pure Rust. Forbidden: C/C++ ML FFI bindings (e.g., LightGBM/XGBoost/GRF C++ wrappers).
 - **FFI isolation:** `pyo3`, `numpy`, and Arrow C Data Interface bindings live exclusively inside `so-py`, never in `kernel`, `domain`, `statoxide`, or `so-r2`. `so-r2` has zero C/C++ build dependencies and never links `libR`.

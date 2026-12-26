@@ -2289,6 +2289,259 @@ pub fn describe(x: &[f64]) -> SoResult<DescribeSummary> {
 /// zero benchmark, or constant `y_true` under the mean benchmark), or
 /// [`SoError::NumericalInstability`] if the squared error ratio overflows finite `f64`.
 pub fn r2_oos(y_true: &[f64], y_pred: &[f64], zero_benchmark: bool) -> SoResult<f64> {
+    let n = y_true.len();
+    if n != y_pred.len() {
+        return Err(SoError::DimensionMismatch {
+            context: "r2_oos".to_owned(),
+            expected: n,
+            actual: y_pred.len(),
+        });
+    }
+    if n < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "r2_oos".to_owned(),
+            required: 2,
+            actual: n,
+        });
+    }
+
+    // Zero-allocation ordinary-range fast path (`|y|, |p| <= 1e120`, and non-zero values
+    // `>= 1e-120` so squaring cannot overflow or underflow). Any non-finite value, extreme
+    // magnitude, or heavy constant shift falls through to the exact pow2-equilibrated path
+    // with canonical per-index `NonFiniteInput` reporting.
+    const FAST_MAX: f64 = 1.0e120;
+    const FAST_MIN: f64 = 1.0e-120;
+
+    if zero_benchmark {
+        let mut sy0 = 0.0_f64;
+        let mut sy1 = 0.0_f64;
+        let mut sy2 = 0.0_f64;
+        let mut sy3 = 0.0_f64;
+        let mut sr0 = 0.0_f64;
+        let mut sr1 = 0.0_f64;
+        let mut sr2 = 0.0_f64;
+        let mut sr3 = 0.0_f64;
+        let mut chk_y0 = 0.0_f64;
+        let mut chk_y1 = 0.0_f64;
+        let mut chk_p0 = 0.0_f64;
+        let mut chk_p1 = 0.0_f64;
+        let mut max_y0 = 0.0_f64;
+        let mut max_y1 = 0.0_f64;
+        let mut max_p0 = 0.0_f64;
+        let mut max_p1 = 0.0_f64;
+
+        let chunks = n / 4;
+        for c in 0..chunks {
+            let base = c * 4;
+            let yt0 = y_true[base];
+            let yt1 = y_true[base + 1];
+            let yt2 = y_true[base + 2];
+            let yt3 = y_true[base + 3];
+            let yp0 = y_pred[base];
+            let yp1 = y_pred[base + 1];
+            let yp2 = y_pred[base + 2];
+            let yp3 = y_pred[base + 3];
+            chk_y0 += yt0 + yt2;
+            chk_y1 += yt1 + yt3;
+            chk_p0 += yp0 + yp2;
+            chk_p1 += yp1 + yp3;
+            max_y0 = max_y0.max(yt0.abs()).max(yt2.abs());
+            max_y1 = max_y1.max(yt1.abs()).max(yt3.abs());
+            max_p0 = max_p0.max(yp0.abs()).max(yp2.abs());
+            max_p1 = max_p1.max(yp1.abs()).max(yp3.abs());
+            let e0 = yt0 - yp0;
+            let e1 = yt1 - yp1;
+            let e2 = yt2 - yp2;
+            let e3 = yt3 - yp3;
+            sy0 += yt0 * yt0;
+            sy1 += yt1 * yt1;
+            sy2 += yt2 * yt2;
+            sy3 += yt3 * yt3;
+            sr0 += e0 * e0;
+            sr1 += e1 * e1;
+            sr2 += e2 * e2;
+            sr3 += e3 * e3;
+        }
+        for i in (chunks * 4)..n {
+            let yt = y_true[i];
+            let yp = y_pred[i];
+            chk_y0 += yt;
+            chk_p0 += yp;
+            max_y0 = max_y0.max(yt.abs());
+            max_p0 = max_p0.max(yp.abs());
+            let e = yt - yp;
+            sy0 += yt * yt;
+            sr0 += e * e;
+        }
+
+        let ss_y = (sy0 + sy1) + (sy2 + sy3);
+        let ss_res = (sr0 + sr1) + (sr2 + sr3);
+        let max_y = max_y0.max(max_y1);
+        let max_p = max_p0.max(max_p1);
+        let finite_ok = (chk_y0 + chk_y1).is_finite()
+            && (chk_p0 + chk_p1).is_finite()
+            && max_y.is_finite()
+            && max_p.is_finite();
+        if finite_ok {
+            if max_y == 0.0 {
+                return Err(SoError::InvalidInput(
+                    "r2_oos: degenerate zero benchmark (all y_true entries are zero)".to_owned(),
+                ));
+            }
+            if (FAST_MIN..=FAST_MAX).contains(&max_y)
+                && max_p <= FAST_MAX
+                && (max_p == 0.0 || max_p >= FAST_MIN)
+                && ss_y.is_finite()
+                && ss_y > 0.0
+                && ss_res.is_finite()
+            {
+                if ss_res == 0.0 {
+                    return Ok(1.0);
+                }
+                let ratio_sq = ss_res / ss_y;
+                if ratio_sq.is_finite() {
+                    return Ok(1.0 - ratio_sq);
+                }
+            }
+        }
+    } else {
+        // Pass 1: fused sum, min, max over `y_true` with zero heap allocations.
+        let mut s0 = 0.0_f64;
+        let mut s1 = 0.0_f64;
+        let mut s2 = 0.0_f64;
+        let mut s3 = 0.0_f64;
+        let mut min0 = y_true[0];
+        let mut min1 = y_true[0];
+        let mut max0 = y_true[0];
+        let mut max1 = y_true[0];
+
+        let chunks = n / 4;
+        for c in 0..chunks {
+            let base = c * 4;
+            let v0 = y_true[base];
+            let v1 = y_true[base + 1];
+            let v2 = y_true[base + 2];
+            let v3 = y_true[base + 3];
+            s0 += v0;
+            s1 += v1;
+            s2 += v2;
+            s3 += v3;
+            min0 = min0.min(v0).min(v2);
+            min1 = min1.min(v1).min(v3);
+            max0 = max0.max(v0).max(v2);
+            max1 = max1.max(v1).max(v3);
+        }
+        for &v in &y_true[chunks * 4..] {
+            s0 += v;
+            min0 = min0.min(v);
+            max0 = max0.max(v);
+        }
+
+        let sum_y = (s0 + s1) + (s2 + s3);
+        let min_y = min0.min(min1);
+        let max_y = max0.max(max1);
+        let max_y_abs = min_y.abs().max(max_y.abs());
+        let span_y = max_y - min_y;
+        // Guard against non-finite inputs, extreme/subnormal magnitudes, constant inputs,
+        // and heavy constant shifts (where `max_y_abs >> span_y` would lose precision in `sum_y`).
+        if sum_y.is_finite()
+            && min_y.is_finite()
+            && max_y.is_finite()
+            && span_y > 0.0
+            && (FAST_MIN..=FAST_MAX).contains(&max_y_abs)
+            && max_y_abs <= 1.0e4 * span_y
+        {
+            let n_f = n as f64;
+            let mu = sum_y / n_f;
+            let mut sst0 = 0.0_f64;
+            let mut sst1 = 0.0_f64;
+            let mut sst2 = 0.0_f64;
+            let mut sst3 = 0.0_f64;
+            let mut sse0 = 0.0_f64;
+            let mut sse1 = 0.0_f64;
+            let mut sse2 = 0.0_f64;
+            let mut sse3 = 0.0_f64;
+            let mut cy0 = 0.0_f64;
+            let mut cy1 = 0.0_f64;
+            let mut chk_p0 = 0.0_f64;
+            let mut chk_p1 = 0.0_f64;
+            let mut max_p0 = 0.0_f64;
+            let mut max_p1 = 0.0_f64;
+
+            for c in 0..chunks {
+                let base = c * 4;
+                let yt0 = y_true[base];
+                let yt1 = y_true[base + 1];
+                let yt2 = y_true[base + 2];
+                let yt3 = y_true[base + 3];
+                let yp0 = y_pred[base];
+                let yp1 = y_pred[base + 1];
+                let yp2 = y_pred[base + 2];
+                let yp3 = y_pred[base + 3];
+                chk_p0 += yp0 + yp2;
+                chk_p1 += yp1 + yp3;
+                max_p0 = max_p0.max(yp0.abs()).max(yp2.abs());
+                max_p1 = max_p1.max(yp1.abs()).max(yp3.abs());
+                let yc0 = yt0 - mu;
+                let yc1 = yt1 - mu;
+                let yc2 = yt2 - mu;
+                let yc3 = yt3 - mu;
+                let e0 = yt0 - yp0;
+                let e1 = yt1 - yp1;
+                let e2 = yt2 - yp2;
+                let e3 = yt3 - yp3;
+                cy0 += yc0 + yc2;
+                cy1 += yc1 + yc3;
+                sst0 += yc0 * yc0;
+                sst1 += yc1 * yc1;
+                sst2 += yc2 * yc2;
+                sst3 += yc3 * yc3;
+                sse0 += e0 * e0;
+                sse1 += e1 * e1;
+                sse2 += e2 * e2;
+                sse3 += e3 * e3;
+            }
+            for i in (chunks * 4)..n {
+                let yt = y_true[i];
+                let yp = y_pred[i];
+                chk_p0 += yp;
+                max_p0 = max_p0.max(yp.abs());
+                let yc = yt - mu;
+                let e = yt - yp;
+                cy0 += yc;
+                sst0 += yc * yc;
+                sse0 += e * e;
+            }
+
+            let sum_p = chk_p0 + chk_p1;
+            let max_p = max_p0.max(max_p1);
+            let sum_yc = cy0 + cy1;
+            let sst_raw = (sst0 + sst1) + (sst2 + sst3);
+            let sse = (sse0 + sse1) + (sse2 + sse3);
+            if sum_p.is_finite()
+                && max_p.is_finite()
+                && max_p <= FAST_MAX
+                && (max_p == 0.0 || max_p >= FAST_MIN)
+                && sum_yc.is_finite()
+                && sst_raw.is_finite()
+                && sse.is_finite()
+            {
+                let sst = sst_raw - (sum_yc * sum_yc) / n_f;
+                if sst.is_finite() && sst > 0.0 {
+                    if sse == 0.0 {
+                        return Ok(1.0);
+                    }
+                    let ratio_sq = sse / sst;
+                    if ratio_sq.is_finite() {
+                        return Ok(1.0 - ratio_sq);
+                    }
+                }
+            }
+        }
+    }
+
+    // Exact pow2-equilibrated fallback for extreme/subnormal scales, heavy shifts,
+    // degenerate benchmarks, and canonical per-index `NonFiniteInput` diagnostics.
     validate_same_len_finite("r2_oos", "y_true", y_true, "y_pred", y_pred, 2)?;
 
     let max_y = inf_norm(y_true);
@@ -3216,5 +3469,37 @@ mod tests {
             r2_oos(&[1e-200, 2e-200], &[1e200, 2e200], true),
             Err(SoError::NumericalInstability(_))
         ));
+        // Constant y_true + NaN y_pred must still report NonFiniteInput before InvalidInput.
+        assert!(matches!(
+            r2_oos(&[5.0, 5.0, 5.0], &[5.0, f64::NAN, 5.0], false),
+            Err(SoError::NonFiniteInput { name, index: 1 }) if name == "y_pred"
+        ));
+        assert!(matches!(
+            r2_oos(&[0.0, 0.0, 0.0], &[0.0, 0.0, f64::INFINITY], true),
+            Err(SoError::NonFiniteInput { name, index: 2 }) if name == "y_pred"
+        ));
+        // Fast-path parity on larger odd-length ordinary vectors (both mean & zero benchmarks).
+        let mut rng = SoRng::seed(42);
+        let y_big: Vec<f64> = (0..1025)
+            .map(|_| rng.standard_normal() * 3.0 + 1.5)
+            .collect();
+        let p_big: Vec<f64> = y_big
+            .iter()
+            .map(|&v| v + rng.standard_normal() * 0.7)
+            .collect();
+        let mean_y = mean(&y_big).unwrap();
+        let sse_ref: f64 = y_big
+            .iter()
+            .zip(&p_big)
+            .map(|(&a, &b)| (a - b).powi(2))
+            .sum();
+        let sst_mean_ref: f64 = y_big.iter().map(|&a| (a - mean_y).powi(2)).sum();
+        let sst_zero_ref: f64 = y_big.iter().map(|&a| a * a).sum();
+        assert!(
+            (r2_oos(&y_big, &p_big, false).unwrap() - (1.0 - sse_ref / sst_mean_ref)).abs() < 1e-14
+        );
+        assert!(
+            (r2_oos(&y_big, &p_big, true).unwrap() - (1.0 - sse_ref / sst_zero_ref)).abs() < 1e-14
+        );
     }
 }

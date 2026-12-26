@@ -590,27 +590,26 @@ pub fn shrink_off_diagonal_in_place(mut mat: MatMut<'_, f64>, shrinkage: f64) ->
             "shrink_off_diagonal_in_place: shrinkage must lie in [0.0, 1.0], got {shrinkage}"
         )));
     }
-    validate_finite_mat("mat", mat.as_ref())?;
-    if n <= 1 || shrinkage == 0.0 {
+    if n == 0 {
         return Ok(());
     }
+    if n == 1 || shrinkage == 0.0 {
+        validate_finite_mat("mat", mat.as_ref())?;
+        return Ok(());
+    }
+    let mut diag = Vec::with_capacity(n);
+    for i in 0..n {
+        diag.push(mat[(i, i)]);
+    }
     if shrinkage == 1.0 {
-        for j in 0..n {
-            for i in 0..n {
-                if i != j {
-                    mat[(i, j)] = 0.0;
-                }
-            }
-        }
+        validate_finite_mat("mat", mat.as_ref())?;
+        mat.fill(0.0);
     } else {
         let keep = 1.0 - shrinkage;
-        for j in 0..n {
-            for i in 0..n {
-                if i != j {
-                    mat[(i, j)] *= keep;
-                }
-            }
-        }
+        blas::mat_scal_in_place(keep, mat.reborrow_mut()).map_err(map_error)?;
+    }
+    for (i, d) in diag.into_iter().enumerate() {
+        mat[(i, i)] = d;
     }
     Ok(())
 }

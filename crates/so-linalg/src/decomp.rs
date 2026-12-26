@@ -43,8 +43,7 @@ impl EquilibratedCholesky {
             d.push(crate::nearest_pow2_scale(diag.sqrt()).recip());
         }
         let c = Mat::from_fn(n, n, |i, j| d[i] * a[(i, j)].midpoint(a[(j, i)]) * d[j]);
-        let eig = SymEigSolver::factor(c.as_ref())?;
-        let vals = eig.eigenvalues();
+        let vals = SymEigSolver::eigenvalues_only(c.as_ref())?;
         let lmin = vals[0];
         let lmax = vals[n - 1];
         if !lmin.is_finite()
@@ -231,8 +230,7 @@ pub fn invert_symmetric_spd(a: MatRef<'_, f64>, context: &str) -> SoResult<Mat<f
     let chol = CholeskySolver::factor(corr.as_ref()).map_err(|_| {
         SoError::SingularMatrix(format!("{context}: matrix is rank-deficient or indefinite"))
     })?;
-    let eig = SymEigSolver::factor(corr.as_ref())?;
-    let evs = eig.eigenvalues();
+    let evs = SymEigSolver::eigenvalues_only(corr.as_ref())?;
     let lmin = evs[0];
     let lmax = evs[d - 1];
     if !lmin.is_finite() || !lmax.is_finite() || lmax <= 0.0 || lmin <= (d as f64) * 1e-12 * lmax {
@@ -938,6 +936,68 @@ impl SymEigSolver {
         linearspan::SymEig::factor_with_par(a, par)
             .map(Self)
             .map_err(map_error)
+    }
+
+    /// Compute only the eigenvalues of the symmetric part $\frac{1}{2}(A + A^\top)$ in
+    /// non-decreasing (ascending) order ($\lambda_0 \le \dots \le \lambda_{n-1}$) without
+    /// forming eigenvectors, using automatic parallelism dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as [`Self::factor`].
+    pub fn eigenvalues_only(a: MatRef<'_, f64>) -> SoResult<Vec<f64>> {
+        // Avoid Rayon per-panel barrier contention on small/medium symmetric EVD (n < 768),
+        // matching `Self::factor`.
+        let par = if a.nrows().min(a.ncols()) < 768 {
+            Par::Seq
+        } else {
+            auto_factor_par(a.nrows(), a.ncols())
+        };
+        Self::eigenvalues_only_with_par(a, par)
+    }
+
+    /// Compute only the eigenvalues of the symmetric part $\frac{1}{2}(A + A^\top)$ in
+    /// non-decreasing (ascending) order without forming eigenvectors, using an explicit
+    /// parallelism policy `par`.
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as [`Self::factor_with_par`].
+    pub fn eigenvalues_only_with_par(a: MatRef<'_, f64>, par: Par) -> SoResult<Vec<f64>> {
+        linearspan::SymEig::eigenvalues_only_with_par(a, par).map_err(map_error)
+    }
+
+    /// Effective number of active positive eigenvalues (inverse participation ratio)
+    /// $\operatorname{PR}(A) = (\sum_{\lambda_i > 0} \lambda_i)^2 / \sum_{\lambda_i > 0} \lambda_i^2$
+    /// computed directly from eigenvalues without forming eigenvectors.
+    ///
+    /// Returns `0.0` when no eigenvalues are strictly positive; otherwise bounded in `[1, n]`
+    /// with power-of-two scaling for 0-ULP dyadic scale invariance.
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as [`Self::eigenvalues_only`].
+    pub fn participation_ratio_from_matrix(a: MatRef<'_, f64>) -> SoResult<f64> {
+        let vals = Self::eigenvalues_only(a)?;
+        let max_pos = vals.iter().copied().fold(0.0_f64, f64::max);
+        if max_pos <= 0.0 || !max_pos.is_finite() {
+            return Ok(0.0);
+        }
+        let max_exp = crate::pow2_exponent(max_pos);
+        let mut sum_u = 0.0_f64;
+        let mut sum_u2 = 0.0_f64;
+        for &lam in &vals {
+            if lam > 0.0 {
+                let u = crate::scale_by_pow2_exp(lam, -max_exp);
+                sum_u += u;
+                sum_u2 = u.mul_add(u, sum_u2);
+            }
+        }
+        if sum_u2 > 0.0 && sum_u.is_finite() && sum_u2.is_finite() {
+            Ok(((sum_u * sum_u) / sum_u2).clamp(1.0, vals.len() as f64))
+        } else {
+            Ok(0.0)
+        }
     }
 
     /// Matrix dimension $n$.
@@ -3290,6 +3350,35 @@ mod tests {
             SymEigSolver::factor(neg.as_ref())?.participation_ratio(),
             0.0
         );
+        assert_eq!(
+            SymEigSolver::participation_ratio_from_matrix(neg.as_ref())?,
+            0.0
+        );
+
+        // Verify eigenvalues_only + participation_ratio_from_matrix match full SymEigSolver::factor
+        // across dense ColMajor and RowMajor layouts and extreme dyadic scales.
+        let dense_raw = [
+            4.0, 1.5, -0.5, 0.25, 1.5, 3.0, 0.75, -0.5, -0.5, 0.75, 2.5, 1.0, 0.25, -0.5, 1.0, 5.0,
+        ];
+        let dense_cm = mat_from_row_major(&dense_raw, 4, 4)?;
+        let dense_rm = crate::mat_ref_row_major(&dense_raw, 4, 4)?;
+        let full_eig = SymEigSolver::factor(dense_cm.as_ref())?;
+        let vals_cm = SymEigSolver::eigenvalues_only(dense_cm.as_ref())?;
+        let vals_rm = SymEigSolver::eigenvalues_only(dense_rm)?;
+        for (k, &v_ref) in full_eig.eigenvalues().iter().enumerate() {
+            assert!((vals_cm[k] - v_ref).abs() <= 1e-13);
+            assert!((vals_rm[k] - v_ref).abs() <= 1e-13);
+        }
+        let pr_full = full_eig.participation_ratio();
+        let pr_cm = SymEigSolver::participation_ratio_from_matrix(dense_cm.as_ref())?;
+        let pr_rm = SymEigSolver::participation_ratio_from_matrix(dense_rm)?;
+        assert!((pr_cm - pr_full).abs() <= 1e-13);
+        assert!((pr_rm - pr_full).abs() <= 1e-13);
+        for &exp in &[-500_i32, 500_i32] {
+            let scaled = Mat::from_fn(4, 4, |i, j| crate::scale_by_pow2_exp(dense_cm[(i, j)], exp));
+            let pr_s = SymEigSolver::participation_ratio_from_matrix(scaled.as_ref())?;
+            assert_eq!(pr_s.to_bits(), pr_cm.to_bits());
+        }
 
         // 2. nearest_psd_with_rel_floor_in_place matches nearest_psd_with_rel_floor bitwise
         //    on both ColMajor and RowMajor buffers, and leaves input untouched on error.
