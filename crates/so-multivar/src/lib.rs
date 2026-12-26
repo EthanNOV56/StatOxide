@@ -52,7 +52,7 @@ pub use inference::{
 };
 pub use pca::{
     CanonicalTest, Cca, FactorAnalysis, FactorAnalysisConfig, FactorMethod, FactorRotation,
-    FactorScoreMethod, Pca, ProbabilisticPca, RandomizedPca, SparsePca,
+    FactorScoreMethod, Pca, PcaConfig, ProbabilisticPca, RandomizedPca, SparsePca,
 };
 pub use pls::PlsRegression;
 pub use sem::{

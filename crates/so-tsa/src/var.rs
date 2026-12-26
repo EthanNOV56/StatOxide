@@ -1804,6 +1804,7 @@ impl LocalProjections {
                 VcovKind::HAC {
                     kernel: HacKernel::Bartlett,
                     lags: Some(h),
+                    small_sample_correction: false,
                 },
                 ols.df_resid,
             );

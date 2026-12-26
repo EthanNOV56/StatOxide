@@ -62,7 +62,7 @@ fn parse_vcov_kind(
     hac_kernel: HacKernel,
     hac_lags: Option<usize>,
     n_groups: usize,
-    small_sample_correction: bool,
+    small_sample_correction: Option<bool>,
     n_boot: usize,
     seed: u64,
 ) -> PyResult<VcovKind> {
@@ -76,10 +76,11 @@ fn parse_vcov_kind(
         "hac" | "newey_west" | "newey-west" | "nw" => Ok(VcovKind::HAC {
             kernel: hac_kernel,
             lags: hac_lags,
+            small_sample_correction: small_sample_correction.unwrap_or(false),
         }),
         "clustered" | "cluster" | "cl" => Ok(VcovKind::Clustered {
             groups: n_groups,
-            small_sample_correction,
+            small_sample_correction: small_sample_correction.unwrap_or(true),
         }),
         "driscoll_kraay" | "driscoll-kraay" | "dk" => {
             Ok(VcovKind::DriscollKraay { lags: hac_lags })
@@ -866,7 +867,7 @@ fn apply_linear_vcov(
 /// Fit Ordinary Least Squares (OLS) via column-pivoted QR with optional robust/HAC/cluster SEs,
 /// out-of-sample prediction intervals, and linear Wald F-tests.
 #[pyfunction]
-#[pyo3(signature = (x, y, vcov_kind = "homoskedastic", clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = true, clip_psd = true, n_boot = 500, seed = 42, col_names = None, x_new = None, pred_alpha = 0.05, wald_r = None, wald_q = None))]
+#[pyo3(signature = (x, y, vcov_kind = "homoskedastic", clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = None, clip_psd = true, n_boot = 500, seed = 42, col_names = None, x_new = None, pred_alpha = 0.05, wald_r = None, wald_q = None))]
 #[allow(
     clippy::too_many_arguments,
     reason = "matches unified OLS + sandwich/HAC/cluster/Driscoll-Kraay covariance, prediction, and Wald surface"
@@ -880,7 +881,7 @@ fn fit_ols<'py>(
     time_ids: Option<&Bound<'py, PyAny>>,
     hac_lags: Option<usize>,
     hac_kernel: &str,
-    small_sample_correction: bool,
+    small_sample_correction: Option<bool>,
     clip_psd: bool,
     n_boot: usize,
     seed: u64,
@@ -975,7 +976,7 @@ fn fit_ols<'py>(
 
 /// Fit OLS directly from a Wilkinson-Rogers formula and Polars/PyArrow/Pandas table or dict.
 #[pyfunction]
-#[pyo3(signature = (formula, data, vcov_kind = "homoskedastic", missing = "omit", clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = true, clip_psd = true, x_new = None, pred_alpha = 0.05, wald_r = None, wald_q = None))]
+#[pyo3(signature = (formula, data, vcov_kind = "homoskedastic", missing = "omit", clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = None, clip_psd = true, x_new = None, pred_alpha = 0.05, wald_r = None, wald_q = None))]
 #[allow(
     clippy::too_many_arguments,
     reason = "matches formula OLS + covariance, prediction, and Wald configuration surface"
@@ -990,7 +991,7 @@ fn fit_ols_formula<'py>(
     time_ids: Option<&Bound<'py, PyAny>>,
     hac_lags: Option<usize>,
     hac_kernel: &str,
-    small_sample_correction: bool,
+    small_sample_correction: Option<bool>,
     clip_psd: bool,
     x_new: Option<&Bound<'py, PyAny>>,
     pred_alpha: f64,
@@ -1116,7 +1117,7 @@ fn fit_ols_formula<'py>(
 
 /// Fit Weighted Least Squares (WLS) with precision weights and optional robust/HAC/cluster SEs.
 #[pyfunction]
-#[pyo3(signature = (x, y, weights, col_names = None, vcov_kind = "homoskedastic", clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = true, clip_psd = true, n_boot = 500, seed = 42, x_new = None, pred_alpha = 0.05))]
+#[pyo3(signature = (x, y, weights, col_names = None, vcov_kind = "homoskedastic", clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = None, clip_psd = true, n_boot = 500, seed = 42, x_new = None, pred_alpha = 0.05))]
 #[allow(
     clippy::too_many_arguments,
     reason = "matches WLS + robust/HAC/cluster covariance and prediction surface"
@@ -1132,7 +1133,7 @@ fn fit_wls<'py>(
     time_ids: Option<&Bound<'py, PyAny>>,
     hac_lags: Option<usize>,
     hac_kernel: &str,
-    small_sample_correction: bool,
+    small_sample_correction: Option<bool>,
     clip_psd: bool,
     n_boot: usize,
     seed: u64,
@@ -1206,7 +1207,7 @@ fn fit_wls<'py>(
 
 /// Fit Generalized Least Squares (GLS) with known SPD covariance `sigma` and optional robust SEs.
 #[pyfunction]
-#[pyo3(signature = (x, y, sigma, col_names = None, vcov_kind = "homoskedastic", clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = true, clip_psd = true, n_boot = 500, seed = 42, x_new = None, pred_alpha = 0.05))]
+#[pyo3(signature = (x, y, sigma, col_names = None, vcov_kind = "homoskedastic", clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = None, clip_psd = true, n_boot = 500, seed = 42, x_new = None, pred_alpha = 0.05))]
 #[allow(
     clippy::too_many_arguments,
     reason = "matches GLS + robust/HAC/cluster covariance and prediction surface"
@@ -1222,7 +1223,7 @@ fn fit_gls<'py>(
     time_ids: Option<&Bound<'py, PyAny>>,
     hac_lags: Option<usize>,
     hac_kernel: &str,
-    small_sample_correction: bool,
+    small_sample_correction: Option<bool>,
     clip_psd: bool,
     n_boot: usize,
     seed: u64,
@@ -1500,7 +1501,7 @@ fn ramsey_reset_test<'py>(
 /// Fit a Generalized Linear Model via QR step-halving IRLS with optional clustered/HAC SEs,
 /// AME/MEM marginal effects, and out-of-sample predictions.
 #[pyfunction]
-#[pyo3(signature = (x, y, family = "gaussian", link = None, vcov_kind = "homoskedastic", scale_method = "auto", offset = None, prior_weights = None, nb_alpha = 1.0, tweedie_power = 1.5, col_names = None, compute_ame = true, clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = true, compute_mem = false, x_new = None, offset_new = None, link_power = None))]
+#[pyo3(signature = (x, y, family = "gaussian", link = None, vcov_kind = "homoskedastic", scale_method = "auto", offset = None, prior_weights = None, nb_alpha = 1.0, tweedie_power = 1.5, col_names = None, compute_ame = true, clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = None, compute_mem = false, x_new = None, offset_new = None, link_power = None))]
 #[allow(
     clippy::too_many_arguments,
     reason = "matches GLM family/link/vcov/clusters/scale/offset/weights/marginal-effects/prediction surface"
@@ -1523,7 +1524,7 @@ fn fit_glm<'py>(
     time_ids: Option<&Bound<'py, PyAny>>,
     hac_lags: Option<usize>,
     hac_kernel: &str,
-    small_sample_correction: bool,
+    small_sample_correction: Option<bool>,
     compute_mem: bool,
     x_new: Option<&Bound<'py, PyAny>>,
     offset_new: Option<&Bound<'py, PyAny>>,
@@ -1625,7 +1626,7 @@ fn fit_glm<'py>(
 
 /// Fit a GLM directly from a Wilkinson-Rogers formula and Polars/PyArrow/Pandas table or dict.
 #[pyfunction]
-#[pyo3(signature = (formula, data, family = "gaussian", link = None, vcov_kind = "homoskedastic", scale_method = "auto", missing = "omit", nb_alpha = 1.0, tweedie_power = 1.5, compute_ame = true, clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = true, compute_mem = false, x_new = None, offset_new = None, link_power = None))]
+#[pyo3(signature = (formula, data, family = "gaussian", link = None, vcov_kind = "homoskedastic", scale_method = "auto", missing = "omit", nb_alpha = 1.0, tweedie_power = 1.5, compute_ame = true, clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = None, compute_mem = false, x_new = None, offset_new = None, link_power = None))]
 #[allow(
     clippy::too_many_arguments,
     reason = "matches formula GLM + clusters/HAC/marginal-effects/prediction configuration surface"
@@ -1646,7 +1647,7 @@ fn fit_glm_formula<'py>(
     time_ids: Option<&Bound<'py, PyAny>>,
     hac_lags: Option<usize>,
     hac_kernel: &str,
-    small_sample_correction: bool,
+    small_sample_correction: Option<bool>,
     compute_mem: bool,
     x_new: Option<&Bound<'py, PyAny>>,
     offset_new: Option<&Bound<'py, PyAny>>,
@@ -3918,7 +3919,7 @@ fn delta_method<'py>(
 /// Compute unified sandwich covariance matrix (`homoskedastic`, `hc0`..`hc4`, `hac`, `clustered`,
 /// `driscoll_kraay`, `bootstrap`) from design matrix `x` and residuals `resid`.
 #[pyfunction]
-#[pyo3(signature = (x, resid, vcov_kind = "hc3", clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = true, clip_psd = true, weights = None, n_boot = 500, seed = 42))]
+#[pyo3(signature = (x, resid, vcov_kind = "hc3", clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = None, clip_psd = true, weights = None, n_boot = 500, seed = 42))]
 #[allow(
     clippy::too_many_arguments,
     reason = "matches unified sandwich/HC/HAC/cluster/Driscoll-Kraay covariance surface"
@@ -3932,7 +3933,7 @@ fn compute_sandwich_vcov<'py>(
     time_ids: Option<&Bound<'py, PyAny>>,
     hac_lags: Option<usize>,
     hac_kernel: &str,
-    small_sample_correction: bool,
+    small_sample_correction: Option<bool>,
     clip_psd: bool,
     weights: Option<&Bound<'py, PyAny>>,
     n_boot: usize,
@@ -4018,7 +4019,7 @@ fn compute_sandwich_vcov<'py>(
     time_ids = None,
     hac_lags = None,
     hac_kernel = "bartlett",
-    small_sample_correction = true,
+    small_sample_correction = None,
     clip_psd = true,
     weights = None,
     n_boot = 500,
@@ -4040,7 +4041,7 @@ fn compute_sandwich_vcov_from_scores<'py>(
     time_ids: Option<&Bound<'py, PyAny>>,
     hac_lags: Option<usize>,
     hac_kernel: &str,
-    small_sample_correction: bool,
+    small_sample_correction: Option<bool>,
     clip_psd: bool,
     weights: Option<&Bound<'py, PyAny>>,
     n_boot: usize,

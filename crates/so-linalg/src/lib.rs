@@ -51,7 +51,7 @@ pub fn get_global_parallelism() -> Par {
 
 pub use decomp::{
     CholeskyJitterPolicy, CholeskySolver, ColPivQrSolver, EquilibratedCholesky, EquilibratedLu,
-    EquilibratedQrMat, GenSymEig, LuSolver, SvdSolver, SymEigSolver,
+    EquilibratedQrMat, GenSymEig, LowRankWoodbury, LuSolver, SvdSolver, SymEigSolver,
     cholesky_packed_lower_in_place, cholesky_with_jitter, factor_equilibrated_qr_mat,
     generalized_eigenvalues, givens_qr_merge_in_place, givens_qr_update_row_in_place,
     invert_symmetric_spd, ordered_q_columns, packed_lower_len, real_eigenvalues,
@@ -79,12 +79,13 @@ pub use view::{
     mat_max_abs, mat_mul, mat_mul_into, mat_mul_t, mat_ref_col_major, mat_ref_row_major,
     mat_scal_in_place, mat_sub, mat_to_row_major, mat_vec_mul, mat_vec_mul_into, mat_vec_update,
     max_asymmetry, mirror_lower_to_upper_in_place, nearest_pow2_scale, outer_product,
-    pow2_exponent, quad_form, scal, scale_by_pow2_exp, solve_lower_in_place,
-    solve_lower_transpose_in_place, solve_lower_tri_mat, solve_upper_in_place,
-    solve_upper_transpose_in_place, sterbenz_anchor, sum_triple_products, symmetrize, symv_into,
-    syr_into, syr2_into, syrk_plus_diag_into, trace, trmm_lower_left_in_place,
-    trmm_lower_lower_in_place, trmm_lower_t_right_in_place, trmv_lower_in_place,
-    trmv_lower_t_in_place, two_prod, validate_finite_mat, weighted_dot, weighted_l2_norm, xpby,
+    pow2_exponent, quad_form, scal, scale_by_pow2_exp, shrink_off_diagonal_in_place,
+    solve_lower_in_place, solve_lower_transpose_in_place, solve_lower_tri_mat,
+    solve_upper_in_place, solve_upper_transpose_in_place, sterbenz_anchor, sum_triple_products,
+    symmetrize, symv_into, syr_into, syr2_into, syrk_plus_diag_into, trace,
+    trmm_lower_left_in_place, trmm_lower_lower_in_place, trmm_lower_t_right_in_place,
+    trmv_lower_in_place, trmv_lower_t_in_place, two_prod, validate_finite_mat, weighted_dot,
+    weighted_l2_norm, xpby,
 };
 
 /// Convert a LinearSpan failure to the corresponding statistical diagnostic.

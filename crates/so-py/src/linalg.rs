@@ -18,8 +18,8 @@ use so_linalg::{
 };
 
 use crate::numpy_bridge::{
-    Array1F64, Array2F64, extract_i64_vec, extract_usize_vec, mat_to_pyarray2,
-    vec_bool_to_pyarray1, vec_f64_to_pyarray1,
+    Array1F64, Array2F64, ScalarOrArray1, ScalarOrSlice, extract_i64_vec, extract_usize_vec,
+    mat_to_pyarray2, vec_bool_to_pyarray1, vec_f64_to_pyarray1,
 };
 use crate::so_err_to_py;
 
@@ -806,45 +806,62 @@ fn real_eigenvalues<'py>(
     Ok(PyArray1::from_vec(py, out))
 }
 
-/// Evaluate $(\alpha B^\top B + \text{diag} \cdot I) v$ using `LowRankPlusDiag` without
-/// materializing $B^\top B$.
+/// Evaluate $(\alpha B^\top B + \operatorname{diag}(d)) v$ using `LowRankPlusDiag` without
+/// materializing $B^\top B$. `diag` may be either a scalar float or a 1D float64 array of length $N$.
 #[pyfunction]
 fn low_rank_plus_diag_matvec<'py>(
     py: Python<'py>,
     alpha: f64,
     b: &Bound<'py, PyAny>,
-    diag: f64,
+    diag: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let b_holder = Array2F64::extract(b)?;
+    let d_holder = ScalarOrArray1::extract(diag)?;
     let v_holder = Array1F64::extract(v)?;
     let b_ref = b_holder.as_mat_ref()?;
+    let d_view = match &d_holder {
+        ScalarOrArray1::Scalar(s) => ScalarOrSlice::Scalar(*s),
+        ScalarOrArray1::Array(a) => ScalarOrSlice::Slice(a.as_slice()?),
+    };
     let v_slice = v_holder.as_slice()?;
     let y = py
         .detach(|| {
-            let op = LowRankPlusDiag::with_scalar_diag(alpha, b_ref, diag)?;
+            let op = match d_view {
+                ScalarOrSlice::Scalar(d) => LowRankPlusDiag::with_scalar_diag(alpha, b_ref, d)?,
+                ScalarOrSlice::Slice(ds) => LowRankPlusDiag::with_diag(alpha, b_ref, ds)?,
+            };
             Ok(col_to_vec(op.matvec(v_slice)?.as_ref()))
         })
         .map_err(so_err_to_py)?;
     Ok(vec_f64_to_pyarray1(py, y))
 }
 
-/// Evaluate the quadratic form $v^\top (\alpha B^\top B + \text{diag} \cdot I) v$ using
-/// `LowRankPlusDiag` without materializing $B^\top B$.
+/// Evaluate the quadratic form $v^\top (\alpha B^\top B + \operatorname{diag}(d)) v$ using
+/// `LowRankPlusDiag` without materializing $B^\top B$. `diag` may be either a scalar float
+/// or a 1D float64 array of length $N$.
 #[pyfunction]
 fn low_rank_plus_diag_quad_form(
     py: Python<'_>,
     alpha: f64,
     b: &Bound<'_, PyAny>,
-    diag: f64,
+    diag: &Bound<'_, PyAny>,
     v: &Bound<'_, PyAny>,
 ) -> PyResult<f64> {
     let b_holder = Array2F64::extract(b)?;
+    let d_holder = ScalarOrArray1::extract(diag)?;
     let v_holder = Array1F64::extract(v)?;
     let b_ref = b_holder.as_mat_ref()?;
+    let d_view = match &d_holder {
+        ScalarOrArray1::Scalar(s) => ScalarOrSlice::Scalar(*s),
+        ScalarOrArray1::Array(a) => ScalarOrSlice::Slice(a.as_slice()?),
+    };
     let v_slice = v_holder.as_slice()?;
     py.detach(|| {
-        let op = LowRankPlusDiag::with_scalar_diag(alpha, b_ref, diag)?;
+        let op = match d_view {
+            ScalarOrSlice::Scalar(d) => LowRankPlusDiag::with_scalar_diag(alpha, b_ref, d)?,
+            ScalarOrSlice::Slice(ds) => LowRankPlusDiag::with_diag(alpha, b_ref, ds)?,
+        };
         op.quad_form(v_slice)
     })
     .map_err(so_err_to_py)
@@ -977,18 +994,55 @@ fn inv_sqrt_psd<'py>(
 }
 
 /// Nearest symmetric positive-semidefinite matrix projection clipping eigenvalues to at least
-/// `min_eig` (default `0.0`).
+/// `max(min_eig, rel_floor * max(lambda_max, 0))` (defaults: `min_eig = 0.0`, `rel_floor = 0.0`).
 #[pyfunction]
-#[pyo3(signature = (a, min_eig = 0.0))]
+#[pyo3(signature = (a, min_eig = 0.0, rel_floor = 0.0))]
 fn nearest_psd<'py>(
     py: Python<'py>,
     a: &Bound<'py, PyAny>,
     min_eig: f64,
+    rel_floor: f64,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
     let a_holder = Array2F64::extract(a)?;
     let a_ref = a_holder.as_mat_ref()?;
     let out = py
-        .detach(|| SymEigSolver::factor(a_ref)?.nearest_psd(min_eig))
+        .detach(|| {
+            if rel_floor == 0.0 {
+                SymEigSolver::factor(a_ref)?.nearest_psd(min_eig)
+            } else {
+                SymEigSolver::nearest_psd_with_rel_floor(a_ref, min_eig, rel_floor)
+            }
+        })
+        .map_err(so_err_to_py)?;
+    mat_to_pyarray2(py, out.as_ref())
+}
+
+/// Effective number of active positive eigenvalues (inverse participation ratio)
+/// $(\sum_{\lambda_i > 0} \lambda_i)^2 / \sum_{\lambda_i > 0} \lambda_i^2$ of a symmetric matrix.
+#[pyfunction]
+fn sym_eig_participation_ratio(py: Python<'_>, a: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let a_holder = Array2F64::extract(a)?;
+    let a_ref = a_holder.as_mat_ref()?;
+    py.detach(|| Ok(SymEigSolver::factor(a_ref)?.participation_ratio()))
+        .map_err(so_err_to_py)
+}
+
+/// Shrink off-diagonal entries of a square matrix by `(1.0 - shrinkage)` while preserving
+/// every diagonal entry bit-for-bit.
+#[pyfunction]
+fn shrink_off_diagonal<'py>(
+    py: Python<'py>,
+    a: &Bound<'py, PyAny>,
+    shrinkage: f64,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let a_holder = Array2F64::extract(a)?;
+    let a_ref = a_holder.as_mat_ref()?;
+    let out = py
+        .detach(|| {
+            let mut mat = a_ref.to_owned_mat();
+            so_linalg::shrink_off_diagonal_in_place(mat.as_mut(), shrinkage)?;
+            Ok(mat)
+        })
         .map_err(so_err_to_py)?;
     mat_to_pyarray2(py, out.as_ref())
 }
@@ -1033,10 +1087,12 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(svd_cond, &sub)?)?;
     sub.add_function(wrap_pyfunction!(svd_rank, &sub)?)?;
     sub.add_function(wrap_pyfunction!(sym_eig, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(sym_eig_participation_ratio, &sub)?)?;
     sub.add_function(wrap_pyfunction!(sym_eig_sqrt_psd, &sub)?)?;
     sub.add_function(wrap_pyfunction!(inv_sqrt_psd, &sub)?)?;
     sub.add_function(wrap_pyfunction!(nearest_psd, &sub)?)?;
     sub.add_function(wrap_pyfunction!(psd_pinv, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(shrink_off_diagonal, &sub)?)?;
     sub.add_function(wrap_pyfunction!(gen_sym_eig, &sub)?)?;
     sub.add_function(wrap_pyfunction!(generalized_eigenvalues, &sub)?)?;
     sub.add_function(wrap_pyfunction!(real_eigenvalues, &sub)?)?;

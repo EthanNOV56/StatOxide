@@ -393,6 +393,11 @@ fn invalid_sample() {
             groups: 4,
             small_sample_correction: true,
         },
+        VcovKind::HAC {
+            kernel: HacKernel::Bartlett,
+            lags: Some(4),
+            small_sample_correction: true,
+        },
         VcovKind::Bootstrap {
             n_boot: 99,
             seed: 1,
@@ -422,6 +427,7 @@ fn invalid_sample() {
         InferenceRequest::from_vcov_kind(VcovKind::HAC {
             kernel: HacKernel::Bartlett,
             lags: Some(4),
+            small_sample_correction: false,
         })
         .unwrap()
         .vcov,
@@ -431,6 +437,7 @@ fn invalid_sample() {
         InferenceRequest::from_vcov_kind(VcovKind::HAC {
             kernel: HacKernel::QuadraticSpectral,
             lags: None,
+            small_sample_correction: false,
         })
         .unwrap()
         .vcov,

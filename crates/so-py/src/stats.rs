@@ -3246,6 +3246,24 @@ fn statistical_power(py: Python<'_>, effect: f64, se: f64, alpha: f64) -> PyResu
         .map_err(so_err_to_py)
 }
 
+/// Out-of-sample predictive $R^2$ against the sample-mean (`zero_benchmark=False`) or
+/// zero (`zero_benchmark=True`) benchmark. Strictly rejects non-finite inputs.
+#[pyfunction]
+#[pyo3(signature = (y_true, y_pred, zero_benchmark = false))]
+fn r2_oos(
+    py: Python<'_>,
+    y_true: &Bound<'_, PyAny>,
+    y_pred: &Bound<'_, PyAny>,
+    zero_benchmark: bool,
+) -> PyResult<f64> {
+    let yt = Array1F64::extract(y_true)?;
+    let yp = Array1F64::extract(y_pred)?;
+    let yt_s = yt.as_slice()?;
+    let yp_s = yp.as_slice()?;
+    py.detach(|| so_stats::r2_oos(yt_s, yp_s, zero_benchmark))
+        .map_err(so_err_to_py)
+}
+
 // ============================================================================
 // Submodule registration
 // ============================================================================
@@ -3384,6 +3402,7 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(ols_1d, &sub)?)?;
     sub.add_function(wrap_pyfunction!(wls_1d, &sub)?)?;
     sub.add_function(wrap_pyfunction!(statistical_power, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(r2_oos, &sub)?)?;
 
     parent.add_submodule(&sub)?;
     py.import("sys")?

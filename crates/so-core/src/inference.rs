@@ -211,6 +211,9 @@ pub enum VcovKind {
         kernel: HacKernel,
         /// Explicit lag truncation bandwidth, or `None` for automatic plug-in selection.
         lags: Option<usize>,
+        /// Apply finite-sample `n / df_resid` degrees-of-freedom correction (default `false`).
+        #[serde(default)]
+        small_sample_correction: bool,
     },
     /// Cluster-robust sandwich covariance estimator.
     Clustered {
@@ -233,6 +236,34 @@ pub enum VcovKind {
     },
 }
 
+impl VcovKind {
+    /// Construct an unadjusted HAC covariance specification (`small_sample_correction = false`).
+    #[inline]
+    #[must_use]
+    pub const fn hac(kernel: HacKernel, lags: Option<usize>) -> Self {
+        Self::HAC {
+            kernel,
+            lags,
+            small_sample_correction: false,
+        }
+    }
+
+    /// Construct a HAC covariance specification with explicit finite-sample `n / df_resid` scaling.
+    #[inline]
+    #[must_use]
+    pub const fn hac_with_correction(
+        kernel: HacKernel,
+        lags: Option<usize>,
+        small_sample_correction: bool,
+    ) -> Self {
+        Self::HAC {
+            kernel,
+            lags,
+            small_sample_correction,
+        }
+    }
+}
+
 impl fmt::Display for VcovKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -242,9 +273,15 @@ impl fmt::Display for VcovKind {
             Self::HC2 => f.write_str("HC2"),
             Self::HC3 => f.write_str("HC3"),
             Self::HC4 => f.write_str("HC4"),
-            Self::HAC { kernel, lags } => match lags {
-                Some(l) => write!(f, "HAC ({kernel}, lags={l})"),
-                None => write!(f, "HAC ({kernel}, auto lags)"),
+            Self::HAC {
+                kernel,
+                lags,
+                small_sample_correction,
+            } => match (lags, small_sample_correction) {
+                (Some(l), false) => write!(f, "HAC ({kernel}, lags={l})"),
+                (Some(l), true) => write!(f, "HAC ({kernel}, lags={l}, ssc=true)"),
+                (None, false) => write!(f, "HAC ({kernel}, auto lags)"),
+                (None, true) => write!(f, "HAC ({kernel}, auto lags, ssc=true)"),
             },
             Self::Clustered {
                 groups,

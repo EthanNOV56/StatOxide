@@ -159,9 +159,9 @@ pub mod prelude {
     #[cfg(feature = "linalg")]
     pub use so_linalg::{
         CholeskySolver, Col, ColMut, ColPivQrSolver, ColRef, EquilibratedCholesky, EquilibratedLu,
-        HdfeDemeanOutput, HdfeResult, HdfeSpec, LuSolver, Mat, MatMut, MatRef, Par,
-        ProductWorkspace, SparseCsc, SvdSolver, SymEigSolver, get_global_parallelism,
-        set_global_parallelism,
+        HdfeDemeanOutput, HdfeResult, HdfeSpec, LowRankWoodbury, LuSolver, Mat, MatMut, MatRef,
+        Par, ProductWorkspace, SparseCsc, SvdSolver, SymEigSolver, get_global_parallelism,
+        set_global_parallelism, shrink_off_diagonal_in_place,
     };
 
     #[cfg(feature = "autodiff")]
@@ -228,7 +228,7 @@ pub mod prelude {
         group_sequential_bounds, kendall_tau, kruskal_wallis, lilliefors_test, mann_whitney_u,
         mean_abs_dev, mean_estimate, mean_generated, meta_analysis, mood_scale_test, msprt_normal,
         odds_ratio_2x2, ols_1d, pearson_corr, pearson_r, permutation_test, proportion_confint,
-        proportions_ztest, quantile_sorted, rank_data_into, rank_gauss, relative_risk_2x2,
+        proportions_ztest, quantile_sorted, r2_oos, rank_data_into, rank_gauss, relative_risk_2x2,
         residual_mean_estimate, residual_mean_table, shannon_entropy, shapiro_wilk, somers_d,
         spearman_corr, spearman_r, split_conformal_regression, statistical_power, t_test_1samp,
         t_test_ind, t_test_rel, tost_ind, tukey_hsd, weighted_zscore, wilcoxon_signed_rank,
@@ -364,16 +364,17 @@ pub mod prelude {
         FastIca, FastIcaConfig, GaussianCopula, GaussianMixture, GevFit, GmmConfig, GmmCovType,
         GmmFitEvaluation, GpdFit, GraphicalLassoResult, HenzeZirklerResult, HotellingResult,
         IcaAlgorithm, IcaFun, LdaModel, LowOverlapPolicy, LowRankLedoitWolfResult, ManovaResult,
-        ManovaStat, MardiaTestResult, MeanResidualLifePoint, ModificationIndex, Pca, PlsRegression,
-        ProbabilisticPca, QdaModel, RandomizedPca, ReturnLevelResult, SemConfig, SemEstimator,
-        SemFit, SemFitIndices, SemFormula, SemModel, SemModelSpec, SemOperator, SemParamEstimate,
-        SemSeKind, SemTerm, ShrinkageCovResult, SparsePca, StudentTCopula, TailIndexEstimate,
-        VineCopula, VineCriterion, VineStructure, box_m_test, ewma_cov, graphical_lasso,
-        henze_zirkler_test, hill_estimator, hotelling_t2_1samp, hotelling_t2_2samp,
-        ledoit_wolf_cov, ledoit_wolf_cov_low_rank, ledoit_wolf_cov_low_rank_with_ddof,
-        ledoit_wolf_cov_pairwise_nan, ledoit_wolf_cov_pairwise_nan_with_options,
-        ledoit_wolf_cov_with_ddof, manova, mardia_normality_test, mean_residual_life, oas_cov,
-        pickands_estimator, pseudo_observations, sample_cov_low_rank,
+        ManovaStat, MardiaTestResult, MeanResidualLifePoint, ModificationIndex, Pca, PcaConfig,
+        PlsRegression, ProbabilisticPca, QdaModel, RandomizedPca, ReturnLevelResult, SemConfig,
+        SemEstimator, SemFit, SemFitIndices, SemFormula, SemModel, SemModelSpec, SemOperator,
+        SemParamEstimate, SemSeKind, SemTerm, ShrinkageCovResult, SparsePca, StudentTCopula,
+        TailIndexEstimate, VineCopula, VineCriterion, VineStructure, box_m_test, ewma_cov,
+        graphical_lasso, henze_zirkler_test, hill_estimator, hotelling_t2_1samp,
+        hotelling_t2_2samp, ledoit_wolf_cov, ledoit_wolf_cov_low_rank,
+        ledoit_wolf_cov_low_rank_with_ddof, ledoit_wolf_cov_pairwise_nan,
+        ledoit_wolf_cov_pairwise_nan_with_options, ledoit_wolf_cov_with_ddof, manova,
+        mardia_normality_test, mean_residual_life, oas_cov, pickands_estimator,
+        pseudo_observations, sample_cov_low_rank,
     };
 
     #[cfg(feature = "bayes")]

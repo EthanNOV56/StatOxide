@@ -604,11 +604,14 @@ mod tests {
         assert!(!test.rejects_at(f64::NAN));
         assert!(test.to_string().contains("Welch t-test"));
 
-        let vcov = VcovKind::HAC {
-            kernel: HacKernel::QuadraticSpectral,
-            lags: Some(4),
-        };
+        let vcov = VcovKind::hac(HacKernel::QuadraticSpectral, Some(4));
         assert_eq!(vcov.to_string(), "HAC (Quadratic Spectral, lags=4)");
+        let vcov_ssc = VcovKind::hac_with_correction(HacKernel::Bartlett, Some(2), true);
+        assert_eq!(vcov_ssc.to_string(), "HAC (Bartlett, lags=2, ssc=true)");
+        assert_eq!(
+            VcovKind::hac_with_correction(HacKernel::Parzen, None, true).to_string(),
+            "HAC (Parzen, auto lags, ssc=true)"
+        );
 
         let mut summary = SummaryTable::new("OLS Regression Results");
         summary
@@ -688,6 +691,12 @@ mod tests {
             VcovKind::HAC {
                 kernel: HacKernel::Parzen,
                 lags: None,
+                small_sample_correction: false,
+            },
+            VcovKind::HAC {
+                kernel: HacKernel::Bartlett,
+                lags: Some(4),
+                small_sample_correction: true,
             },
             VcovKind::Clustered {
                 groups: 50,
@@ -704,6 +713,19 @@ mod tests {
             let back: VcovKind = serde_json::from_str(&s).expect("deserialize vcov");
             assert_eq!(v, back);
         }
+
+        // Backwards-compatible serde deserialization when `small_sample_correction` is omitted.
+        let legacy_hac_json = r#"{"kind":"h_a_c","kernel":"bartlett","lags":4}"#;
+        let legacy_hac: VcovKind =
+            serde_json::from_str(legacy_hac_json).expect("deserialize legacy HAC JSON");
+        assert_eq!(
+            legacy_hac,
+            VcovKind::HAC {
+                kernel: HacKernel::Bartlett,
+                lags: Some(4),
+                small_sample_correction: false,
+            }
+        );
 
         let diag = FitDiagnostics {
             n_obs: 120,

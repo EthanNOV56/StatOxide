@@ -377,6 +377,7 @@ mod phase4b {
                 VcovKind::HAC {
                     kernel: HacKernel::QuadraticSpectral,
                     lags: Some(4),
+                    small_sample_correction: false,
                 },
                 fit.df_resid,
             ),

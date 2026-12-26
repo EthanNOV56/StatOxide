@@ -474,11 +474,32 @@ impl<'a> LowRankPlusDiag<'a> {
             .map_err(map_error)
     }
 
+    /// Construct $H = \alpha B^\top B + \operatorname{diag}(d)$ for a $T \times N$ factor `b`
+    /// and coordinate-wise diagonal vector `diag` of length $N$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `diag.len() != b.ncols()`,
+    /// [`SoError::InvalidInput`] on addressable size overflow, or [`SoError::NonFiniteInput`]
+    /// if `alpha`, `diag`, or `b` contains `NaN` or infinite values.
+    pub fn with_diag(alpha: f64, b: MatRef<'a, f64>, diag: &'a [f64]) -> SoResult<Self> {
+        linearspan::LowRankPlusDiag::with_diag(alpha, b, diag)
+            .map(Self)
+            .map_err(map_error)
+    }
+
     /// Operator dimension $N = B.\text{ncols}()$.
     #[inline]
     #[must_use]
     pub const fn dim(&self) -> usize {
         self.0.dim()
+    }
+
+    /// Low-rank factor row dimension $T = B.\text{nrows}()$.
+    #[inline]
+    #[must_use]
+    pub const fn rank_dim(&self) -> usize {
+        self.0.rank_dim()
     }
 
     /// Scalar multiplier $\alpha$ on $B^\top B$.
@@ -536,6 +557,62 @@ pub fn quad_form(v: &[f64], m: MatRef<'_, f64>) -> SoResult<f64> {
 /// Average both triangles of a finite square matrix without overflowing.
 pub fn symmetrize(m: &mut Mat<f64>) -> SoResult<()> {
     blas::symmetrize_in_place(m.as_mut()).map_err(map_error)
+}
+
+/// Shrink off-diagonal entries of a square matrix in place by `(1.0 - shrinkage)` while
+/// preserving every diagonal entry bit-for-bit.
+///
+/// Validates finiteness and dimensions before mutating `mat`, so any error leaves `mat`
+/// completely unmodified.
+///
+/// # Errors
+///
+/// Returns [`SoError::DimensionMismatch`] if `mat` is not square, [`SoError::NonFiniteInput`]
+/// if `shrinkage` or any entry of `mat` is `NaN` or infinite, or [`SoError::InvalidInput`] if
+/// `shrinkage` lies outside `[0.0, 1.0]`.
+pub fn shrink_off_diagonal_in_place(mut mat: MatMut<'_, f64>, shrinkage: f64) -> SoResult<()> {
+    let n = mat.nrows();
+    if n != mat.ncols() {
+        return Err(SoError::DimensionMismatch {
+            context: "shrink_off_diagonal_in_place (must be square)".to_owned(),
+            expected: n,
+            actual: mat.ncols(),
+        });
+    }
+    if !shrinkage.is_finite() {
+        return Err(SoError::NonFiniteInput {
+            name: "shrinkage".to_owned(),
+            index: 0,
+        });
+    }
+    if !(0.0..=1.0).contains(&shrinkage) {
+        return Err(SoError::InvalidInput(format!(
+            "shrink_off_diagonal_in_place: shrinkage must lie in [0.0, 1.0], got {shrinkage}"
+        )));
+    }
+    validate_finite_mat("mat", mat.as_ref())?;
+    if n <= 1 || shrinkage == 0.0 {
+        return Ok(());
+    }
+    if shrinkage == 1.0 {
+        for j in 0..n {
+            for i in 0..n {
+                if i != j {
+                    mat[(i, j)] = 0.0;
+                }
+            }
+        }
+    } else {
+        let keep = 1.0 - shrinkage;
+        for j in 0..n {
+            for i in 0..n {
+                if i != j {
+                    mat[(i, j)] *= keep;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Solve L X = B for an explicit lower triangular factor.
@@ -1026,9 +1103,12 @@ mod tests {
 
     #[test]
     fn low_rank_plus_diag_and_sterbenz_anchor_contracts() -> SoResult<()> {
-        let b = mat_from_row_major(&[1.0, 2.0, -1.0, 0.0, 1.0, 2.0], 2, 3)?;
+        let b_raw = [1.0, 2.0, -1.0, 0.0, 1.0, 2.0];
+        let b = mat_from_row_major(&b_raw, 2, 3)?;
+        let b_rm = mat_ref_row_major(&b_raw, 2, 3)?;
         let op = LowRankPlusDiag::with_scalar_diag(0.5, b.as_ref(), 2.0)?;
         assert_eq!(op.dim(), 3);
+        assert_eq!(op.rank_dim(), 2);
         assert_eq!(op.alpha(), 0.5);
         assert_eq!(op.factor().shape(), (2, 3));
 
@@ -1041,6 +1121,43 @@ mod tests {
             Err(SoError::DimensionMismatch { .. })
         ));
 
+        // Vector diagonal: H = 0.5 * B^T B + diag([1.0, 2.0, 3.0]), both ColMajor & RowMajor.
+        let diag = [1.0, 2.0, 3.0];
+        let op_cm = LowRankPlusDiag::with_diag(0.5, b.as_ref(), &diag)?;
+        let op_rm = LowRankPlusDiag::with_diag(0.5, b_rm, &diag)?;
+        assert_eq!(op_cm.dim(), 3);
+        assert_eq!(op_cm.rank_dim(), 2);
+        assert_eq!(op_rm.dim(), 3);
+        assert_eq!(op_rm.rank_dim(), 2);
+        let y_vec_cm = op_cm.matvec(&v)?;
+        let y_vec_rm = op_rm.matvec(&v)?;
+        assert_eq!(y_vec_cm.as_slice(), &[1.5, -2.5, 4.5]);
+        assert_eq!(y_vec_rm.as_slice(), y_vec_cm.as_slice());
+        assert!((op_cm.quad_form(&v)? - 10.0).abs() <= 1e-14);
+        assert!((op_rm.quad_form(&v)? - 10.0).abs() <= 1e-14);
+
+        // Zero-rank (T = 0) factor matrix.
+        let b_empty = mat_ref_col_major(&[], 0, 3)?;
+        let op_zero_rank = LowRankPlusDiag::with_diag(1.5, b_empty, &diag)?;
+        assert_eq!(op_zero_rank.dim(), 3);
+        assert_eq!(op_zero_rank.rank_dim(), 0);
+        assert_eq!(op_zero_rank.matvec(&v)?.as_slice(), &[2.0, -2.0, 3.0]);
+        assert!((op_zero_rank.quad_form(&v)? - 9.0).abs() <= 1e-14);
+
+        // Validation: diag length mismatch & non-finite inputs.
+        assert!(matches!(
+            LowRankPlusDiag::with_diag(0.5, b.as_ref(), &[1.0, 2.0]),
+            Err(SoError::DimensionMismatch { .. })
+        ));
+        assert!(matches!(
+            LowRankPlusDiag::with_diag(f64::NAN, b.as_ref(), &diag),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+        assert!(matches!(
+            LowRankPlusDiag::with_diag(0.5, b.as_ref(), &[1.0, f64::INFINITY, 3.0]),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+
         // Sterbenz anchor: exact when same sign and max / min <= 2; zero otherwise.
         assert_eq!(sterbenz_anchor(100.0, 150.0), 100.0);
         assert_eq!(sterbenz_anchor(100.0, 200.0), 100.0);
@@ -1049,6 +1166,81 @@ mod tests {
         assert_eq!(sterbenz_anchor(-200.1, -100.0), 0.0);
         assert_eq!(sterbenz_anchor(-1.0, 1.0), 0.0);
         assert_eq!(sterbenz_anchor(0.0, 1.0), 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn shrink_off_diagonal_in_place_layouts_boundaries_and_atomic_errors() -> SoResult<()> {
+        let raw = [4.0, 1.2, -0.8, 1.2, 9.0, 2.4, -0.8, 2.4, 16.0];
+        let mut cm = mat_from_row_major(&raw, 3, 3)?;
+        let mut rm_buf = raw;
+        let rm_mut = MatMut::from_row_major_slice_mut(&mut rm_buf, 3, 3).map_err(map_error)?;
+
+        shrink_off_diagonal_in_place(cm.as_mut(), 0.25)?;
+        shrink_off_diagonal_in_place(rm_mut, 0.25)?;
+        assert_eq!(mat_to_row_major(cm.as_ref()), rm_buf);
+        for i in 0..3 {
+            assert_eq!(cm[(i, i)].to_bits(), raw[i * 3 + i].to_bits());
+            for j in 0..3 {
+                if i != j {
+                    assert!((cm[(i, j)] - 0.75 * raw[i * 3 + j]).abs() <= 1e-15);
+                }
+            }
+        }
+
+        // shrinkage = 0.0 is a bitwise no-op; shrinkage = 1.0 zeroes off-diagonals exactly.
+        let snap = mat_to_row_major(cm.as_ref());
+        shrink_off_diagonal_in_place(cm.as_mut(), 0.0)?;
+        assert_eq!(mat_to_row_major(cm.as_ref()), snap);
+        shrink_off_diagonal_in_place(cm.as_mut(), 1.0)?;
+        for i in 0..3 {
+            assert_eq!(cm[(i, i)].to_bits(), raw[i * 3 + i].to_bits());
+            for j in 0..3 {
+                if i != j {
+                    assert_eq!(cm[(i, j)].to_bits(), 0.0_f64.to_bits());
+                }
+            }
+        }
+
+        // Empty 0x0 and 1x1 matrices succeed cleanly.
+        let mut empty_buf: [f64; 0] = [];
+        let empty_mut =
+            MatMut::from_col_major_slice_mut(&mut empty_buf, 0, 0).map_err(map_error)?;
+        shrink_off_diagonal_in_place(empty_mut, 0.5)?;
+        let mut one_mat = mat_from_row_major(&[7.5], 1, 1)?;
+        shrink_off_diagonal_in_place(one_mat.as_mut(), 0.5)?;
+        assert_eq!(one_mat[(0, 0)], 7.5);
+
+        // Non-square, out-of-range shrinkage, non-finite shrinkage, and non-finite matrix
+        // must fail atomically without modifying input entries.
+        let mut rect = mat_from_row_major(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 2, 3)?;
+        assert!(matches!(
+            shrink_off_diagonal_in_place(rect.as_mut(), 0.5),
+            Err(SoError::DimensionMismatch { .. })
+        ));
+        let mut m = mat_from_row_major(&raw, 3, 3)?;
+        for bad in [-0.01, 1.01, -1.0] {
+            assert!(matches!(
+                shrink_off_diagonal_in_place(m.as_mut(), bad),
+                Err(SoError::InvalidInput(_))
+            ));
+        }
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(matches!(
+                shrink_off_diagonal_in_place(m.as_mut(), bad),
+                Err(SoError::NonFiniteInput { .. })
+            ));
+        }
+        assert_eq!(mat_to_row_major(m.as_ref()), raw);
+
+        let mut bad_m = mat_from_row_major(&raw, 3, 3)?;
+        bad_m[(2, 1)] = f64::NAN;
+        assert!(matches!(
+            shrink_off_diagonal_in_place(bad_m.as_mut(), 0.5),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+        assert_eq!(bad_m[(0, 1)], raw[1]);
+        assert_eq!(bad_m[(1, 0)], raw[3]);
         Ok(())
     }
 

@@ -2267,6 +2267,105 @@ pub fn describe(x: &[f64]) -> SoResult<DescribeSummary> {
     })
 }
 
+/// Out-of-sample predictive $R^2$ comparing predictions `y_pred` against realized values `y_true`.
+///
+/// Computes
+/// $$R^2_{\text{OOS}} = 1 - \frac{\sum_{i=1}^n (y_i - \hat{y}_i)^2}{\text{SS}_{\text{bench}}},$$
+/// where $\text{SS}_{\text{bench}} = \sum_{i=1}^n y_i^2$ when `zero_benchmark` is `true`
+/// (Campbell–Thompson zero benchmark) and $\text{SS}_{\text{bench}} = \sum_{i=1}^n (y_i - \bar{y})^2$
+/// when `zero_benchmark` is `false` (sample-mean benchmark, matching `sklearn.metrics.r2_score`).
+///
+/// Uses power-of-two equilibration and compensated centering so extreme scales (`1e-300`..`1e300`)
+/// and large constant shifts (`+1e12`) do not overflow, underflow, or suffer catastrophic cancellation.
+/// Strictly rejects non-finite entries (`NaN`, `±Inf`) with [`SoError::NonFiniteInput`]—never
+/// silently drops missing values.
+///
+/// # Errors
+///
+/// Returns [`SoError::DimensionMismatch`] if `y_true.len() != y_pred.len()`,
+/// [`SoError::InsufficientObservations`] if `y_true.len() < 2`,
+/// [`SoError::NonFiniteInput`] if either slice contains `NaN` or infinite values,
+/// [`SoError::InvalidInput`] if the benchmark denominator is zero (all-zero `y_true` under the
+/// zero benchmark, or constant `y_true` under the mean benchmark), or
+/// [`SoError::NumericalInstability`] if the squared error ratio overflows finite `f64`.
+pub fn r2_oos(y_true: &[f64], y_pred: &[f64], zero_benchmark: bool) -> SoResult<f64> {
+    validate_same_len_finite("r2_oos", "y_true", y_true, "y_pred", y_pred, 2)?;
+
+    let max_y = inf_norm(y_true);
+    let max_p = inf_norm(y_pred);
+
+    let (bench_norm_s, exp_b) = if zero_benchmark {
+        if max_y == 0.0 {
+            return Err(SoError::InvalidInput(
+                "r2_oos: degenerate zero benchmark (all y_true entries are zero)".to_owned(),
+            ));
+        }
+        let exp = pow2_exponent(max_y);
+        let y_s: Vec<f64> = if exp != 0 {
+            y_true.iter().map(|&v| scale_by_pow2_exp(v, -exp)).collect()
+        } else {
+            y_true.to_vec()
+        };
+        let norm = l2_norm(&y_s);
+        if !norm.is_finite() || norm == 0.0 {
+            return Err(SoError::InvalidInput(
+                "r2_oos: degenerate zero benchmark (all y_true entries are zero)".to_owned(),
+            ));
+        }
+        (norm, exp)
+    } else {
+        let first = y_true[0];
+        if y_true.iter().all(|&v| v == first) {
+            return Err(SoError::InvalidInput(
+                "r2_oos: degenerate zero-variance benchmark (y_true is constant)".to_owned(),
+            ));
+        }
+        let exp = pow2_exponent(max_y);
+        let y_s: Vec<f64> = if exp != 0 {
+            y_true.iter().map(|&v| scale_by_pow2_exp(v, -exp)).collect()
+        } else {
+            y_true.to_vec()
+        };
+        let parts = accurate_mean_and_residuals(&y_s)?;
+        let norm = l2_norm(&parts.residuals);
+        if !norm.is_finite() || norm == 0.0 {
+            return Err(SoError::InvalidInput(
+                "r2_oos: degenerate zero-variance benchmark (y_true is constant)".to_owned(),
+            ));
+        }
+        (norm, exp)
+    };
+
+    let max_all = max_y.max(max_p);
+    let exp_r = pow2_exponent(max_all);
+    let diffs: Vec<f64> = if exp_r != 0 {
+        y_true
+            .iter()
+            .zip(y_pred.iter())
+            .map(|(&yt, &yp)| scale_by_pow2_exp(yt, -exp_r) - scale_by_pow2_exp(yp, -exp_r))
+            .collect()
+    } else {
+        y_true
+            .iter()
+            .zip(y_pred.iter())
+            .map(|(&yt, &yp)| yt - yp)
+            .collect()
+    };
+    let res_norm_s = l2_norm(&diffs);
+    if res_norm_s == 0.0 {
+        return Ok(1.0);
+    }
+
+    let ratio = scale_by_pow2_exp(res_norm_s / bench_norm_s, exp_r.saturating_sub(exp_b));
+    let ratio_sq = ratio * ratio;
+    if !ratio.is_finite() || !ratio_sq.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "r2_oos: squared error ratio overflowed finite f64 range".to_owned(),
+        ));
+    }
+    Ok(1.0 - ratio_sq)
+}
+
 #[cfg(test)]
 mod tests {
     use so_core::SoRng;
@@ -3042,6 +3141,79 @@ mod tests {
         assert!(((huge.std_dev(1).unwrap() - expected_sd) / expected_sd).abs() < 1e-14);
         assert!(matches!(
             huge.variance(1),
+            Err(SoError::NumericalInstability(_))
+        ));
+    }
+
+    #[test]
+    fn r2_oos_exact_invariance_and_strict_pure_finite_guards() {
+        let y = [1.0, 2.0, 3.0, 4.0, 5.0];
+        let p = [1.2, 1.9, 3.1, 3.8, 5.2];
+        // SS_res = 0.04 + 0.01 + 0.01 + 0.04 + 0.04 = 0.14
+        // Mean bench: mean = 3.0, SS_tot = 4 + 1 + 0 + 1 + 4 = 10.0 -> R2 = 1 - 0.14/10 = 0.986
+        // Zero bench: SS_zero = 1 + 4 + 9 + 16 + 25 = 55.0 -> R2 = 1 - 0.14/55
+        let r2_mean = r2_oos(&y, &p, false).unwrap();
+        let r2_zero = r2_oos(&y, &p, true).unwrap();
+        assert!((r2_mean - 0.986).abs() < 1e-14);
+        assert!((r2_zero - (1.0 - 0.14 / 55.0)).abs() < 1e-14);
+
+        // Perfect predictions -> exact 1.0; benchmark predictions -> 0.0; poor predictions -> < 0.0.
+        assert_eq!(r2_oos(&y, &y, false).unwrap(), 1.0);
+        assert_eq!(r2_oos(&y, &y, true).unwrap(), 1.0);
+        assert!(r2_oos(&y, &[3.0; 5], false).unwrap().abs() < 1e-15);
+        assert!(r2_oos(&y, &[0.0; 5], true).unwrap().abs() < 1e-15);
+        assert!(r2_oos(&y, &[10.0, -5.0, 20.0, -10.0, 15.0], false).unwrap() < 0.0);
+
+        // Shift invariance (+1e12) for mean benchmark using dyadic residuals (exact after +1e12 shift)
+        // and extreme scale invariance (1e-140, 1e140, subnormals).
+        let p_dyadic = [1.25, 1.75, 3.25, 3.75, 5.25];
+        let r2_dyadic = r2_oos(&y, &p_dyadic, false).unwrap();
+        let y_shift: Vec<f64> = y.iter().map(|&v| v + 1e12).collect();
+        let p_shift: Vec<f64> = p_dyadic.iter().map(|&v| v + 1e12).collect();
+        assert!((r2_oos(&y_shift, &p_shift, false).unwrap() - r2_dyadic).abs() < 1e-14);
+
+        for &scale in &[1e-305_f64, 1e-140, 1e140, 1e300] {
+            let ys: Vec<f64> = y.iter().map(|&v| v * scale).collect();
+            let ps: Vec<f64> = p.iter().map(|&v| v * scale).collect();
+            assert!((r2_oos(&ys, &ps, false).unwrap() - r2_mean).abs() < 1e-12);
+            assert!((r2_oos(&ys, &ps, true).unwrap() - r2_zero).abs() < 1e-12);
+        }
+
+        // Strict pure-finite rejection (NEVER silently drop NaN/Inf).
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(matches!(
+                r2_oos(&[1.0, bad, 3.0], &[1.0, 2.0, 3.0], false),
+                Err(SoError::NonFiniteInput { .. })
+            ));
+            assert!(matches!(
+                r2_oos(&[1.0, 2.0, 3.0], &[1.0, bad, 3.0], true),
+                Err(SoError::NonFiniteInput { .. })
+            ));
+        }
+
+        // Dimension mismatch, insufficient obs, zero-variance / all-zero benchmark, overflow.
+        assert!(matches!(
+            r2_oos(&[1.0, 2.0], &[1.0], false),
+            Err(SoError::DimensionMismatch { .. })
+        ));
+        assert!(matches!(
+            r2_oos(&[], &[], false),
+            Err(SoError::InsufficientObservations { .. })
+        ));
+        assert!(matches!(
+            r2_oos(&[1.0], &[1.0], true),
+            Err(SoError::InsufficientObservations { .. })
+        ));
+        assert!(matches!(
+            r2_oos(&[5.0, 5.0, 5.0], &[5.0, 5.1, 4.9], false),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            r2_oos(&[0.0, 0.0, 0.0], &[0.1, 0.2, 0.3], true),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            r2_oos(&[1e-200, 2e-200], &[1e200, 2e200], true),
             Err(SoError::NumericalInstability(_))
         ));
     }

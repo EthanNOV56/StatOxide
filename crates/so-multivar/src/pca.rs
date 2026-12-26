@@ -18,9 +18,9 @@ use so_dist::{ChiSquared, ContinuousDist, FisherF};
 use so_linalg::{
     CholeskySolver, L2NormAccumulator, LowRankPlusDiag, LuSolver, Mat, MatMut, MatRef, Par,
     ProductWorkspace, SvdSolver, SymEigSolver, Workspace, accurate_mean_and_residuals,
-    frobenius_norm, gram_xtx, map_error, mat_axpy_in_place, mat_max_abs, mat_mul, mat_mul_t,
-    mat_scal_in_place, mat_sub, pow2_exponent, scale_by_pow2_exp, syrk_plus_diag_into, two_sum,
-    validate_finite_mat,
+    frobenius_norm, gram_xtx, l2_norm, map_error, mat_axpy_in_place, mat_max_abs, mat_mul,
+    mat_mul_t, mat_scal_in_place, mat_sub, pow2_exponent, scale_by_pow2_exp, syrk_plus_diag_into,
+    two_sum, validate_finite_mat,
 };
 use so_optim::{
     Bounds, CoordinateDescentConfig, DiffObjective, LbfgsConfig, OptimConfig, ScalarObjective,
@@ -37,6 +37,44 @@ use crate::utils::{
 // 1. Exact Thin-SVD PCA
 // ============================================================================
 
+const fn default_true() -> bool {
+    true
+}
+
+/// Configuration for exact thin-SVD Principal Component Analysis ([`Pca::fit_with_config`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PcaConfig {
+    /// Number of principal components to retain (`None` defaults to `min(n, p)`).
+    pub n_components: Option<usize>,
+    /// Whether to subtract training column means before SVD (default `true`).
+    ///
+    /// When `true`, exact constant columns are zeroed identically (`z[:, j] = 0.0`) to prevent
+    /// floating-point rounding dust from introducing spurious singular directions.
+    pub center: bool,
+    /// Whether to scale columns to unit sample dispersion (`ddof = 1`, default `false`).
+    ///
+    /// When `center == true`, divides by sample standard deviation $\sqrt{\sum (x_{ij} - \bar{x}_j)^2 / (n - 1)}$;
+    /// when `center == false`, divides by root-mean-square $\sqrt{\sum x_{ij}^2 / (n - 1)}$
+    /// (matching R `stats::prcomp(..., center = FALSE, scale. = TRUE)`).
+    pub standardize: bool,
+    /// When `true`, allow `n_components <= p` even when `n < p` or `x` is rank-deficient,
+    /// zero-padding trailing components, singular values, scores, loadings, and explained variance
+    /// for indices `>= r_eff` (where `r_eff` counts singular values exceeding
+    /// `max(n, p) * f64::EPSILON * sigma_0`). Default `false`.
+    pub zero_pad_rank_deficient: bool,
+}
+
+impl Default for PcaConfig {
+    fn default() -> Self {
+        Self {
+            n_components: None,
+            center: true,
+            standardize: false,
+            zero_pad_rank_deficient: false,
+        }
+    }
+}
+
 /// Exact Principal Component Analysis computed via thin SVD with deterministic sign convention.
 ///
 /// The right singular vectors (`components`, $p \times K$) are oriented so the largest-magnitude
@@ -49,11 +87,14 @@ pub struct Pca {
     pub n_features: usize,
     /// Number of retained components $K$.
     pub n_components: usize,
-    /// Whether columns were standardized to unit sample variance (`ddof = 1`).
+    /// Whether columns were centered by subtracting training means.
+    #[serde(default = "default_true")]
+    pub center: bool,
+    /// Whether columns were standardized to unit dispersion (`ddof = 1`).
     pub standardize: bool,
-    /// Training feature means $\hat{\mu} \in \mathbb{R}^p$.
+    /// Training feature means $\hat{\mu} \in \mathbb{R}^p$ (`0.0` when `!center`).
     pub mean: Vec<f64>,
-    /// Training feature scales (`1.0` when `!standardize`, sample SD when `standardize`).
+    /// Training feature scales (`1.0` when `!standardize`, sample SD/RMS when `standardize`).
     pub scale: Vec<f64>,
     /// Retained singular values $\sigma_1 \ge \dots \ge \sigma_K \ge 0$ of centered/scaled $Z$.
     pub singular_values: Vec<f64>,
@@ -61,9 +102,10 @@ pub struct Pca {
     pub explained_variance: Vec<f64>,
     /// Fraction of total variance explained by each retained component.
     pub explained_variance_ratio: Vec<f64>,
-    /// Total variance $\sum_{k=1}^{\min(n,p)} \lambda_k$ across all components.
+    /// Total variance $\sum_k \lambda_k$ across retained/effective components.
     pub total_variance: f64,
-    /// Orthonormal principal axes $V_K \in \mathbb{R}^{p \times K}$ (columns are eigenvectors).
+    /// Orthonormal principal axes $V_K \in \mathbb{R}^{p \times K}$ (columns are eigenvectors,
+    /// with trailing zero columns when `zero_pad_rank_deficient` is active beyond numerical rank).
     #[serde(with = "serde_mat")]
     pub components: Mat<f64>,
     /// Principal component scores $T = Z V_K \in \mathbb{R}^{n \times K}$.
@@ -74,8 +116,80 @@ pub struct Pca {
     pub loadings: Mat<f64>,
 }
 
+/// Preprocess design matrix `x` for [`Pca::fit_with_config`], zeroing exact constant columns
+/// identically when `center == true` so rounding dust never creates spurious singular directions.
+fn pca_preprocess_matrix(
+    x: MatRef<'_, f64>,
+    center: bool,
+    standardize: bool,
+) -> SoResult<(Mat<f64>, Vec<f64>, Vec<f64>)> {
+    let n = x.nrows();
+    let p = x.ncols();
+    let denom_sqrt = ((n - 1) as f64).sqrt();
+    let mut means = vec![0.0_f64; p];
+    let mut scales = vec![1.0_f64; p];
+    let mut z = Mat::<f64>::zeros(n, p);
+    let mut col_buf = vec![0.0_f64; n];
+
+    for j in 0..p {
+        for (i, slot) in col_buf.iter_mut().enumerate() {
+            *slot = x[(i, j)];
+        }
+        if center {
+            let first = col_buf[0];
+            if col_buf.iter().all(|&v| v == first) {
+                means[j] = first;
+                if standardize {
+                    return Err(SoError::InvalidInput(format!(
+                        "Pca::fit_with_config: column {j} has zero variance and cannot be standardized"
+                    )));
+                }
+                // Column j of `z` stays identically 0.0.
+                continue;
+            }
+            let parts = accurate_mean_and_residuals(&col_buf)?;
+            means[j] = parts.mean;
+            if standardize {
+                let sd = l2_norm(&parts.residuals) / denom_sqrt;
+                if !sd.is_finite() || sd <= 0.0 {
+                    return Err(SoError::InvalidInput(format!(
+                        "Pca::fit_with_config: column {j} has zero variance and cannot be standardized"
+                    )));
+                }
+                scales[j] = sd;
+                for (i, &r) in parts.residuals.iter().enumerate() {
+                    z[(i, j)] = r / sd;
+                }
+            } else {
+                for (i, &r) in parts.residuals.iter().enumerate() {
+                    z[(i, j)] = r;
+                }
+            }
+        } else if standardize {
+            let rms = l2_norm(&col_buf) / denom_sqrt;
+            if !rms.is_finite() || rms <= 0.0 {
+                return Err(SoError::InvalidInput(format!(
+                    "Pca::fit_with_config: column {j} has zero norm and cannot be standardized"
+                )));
+            }
+            scales[j] = rms;
+            for (i, &v) in col_buf.iter().enumerate() {
+                z[(i, j)] = v / rms;
+            }
+        } else {
+            for (i, &v) in col_buf.iter().enumerate() {
+                z[(i, j)] = v;
+            }
+        }
+    }
+    Ok((z, means, scales))
+}
+
 impl Pca {
-    /// Fit exact thin-SVD PCA retaining `n_components` principal components.
+    /// Fit exact thin-SVD PCA retaining `n_components` principal components (centered).
+    ///
+    /// Delegates to [`Self::fit_with_config`] with `center = true` and
+    /// `zero_pad_rank_deficient = false`.
     ///
     /// # Errors
     ///
@@ -83,59 +197,116 @@ impl Pca {
     /// `n_components == 0`, `n_components > min(n, p)`, or `standardize` encounters a constant
     /// column, or [`SoError::NonFiniteInput`] if `x` contains non-finite values.
     pub fn fit(x: MatRef<'_, f64>, n_components: usize, standardize: bool) -> SoResult<Self> {
-        validate_data_mat("Pca::fit", x, 2, 1)?;
+        Self::fit_with_config(
+            x,
+            &PcaConfig {
+                n_components: Some(n_components),
+                center: true,
+                standardize,
+                zero_pad_rank_deficient: false,
+            },
+        )
+    }
+
+    /// Fit exact thin-SVD PCA with explicit [`PcaConfig`] options (`center`, `standardize`,
+    /// `n_components`, and `zero_pad_rank_deficient`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InsufficientObservations`] if $n < 2$, [`SoError::InvalidInput`] if
+    /// `n_components` is out of bounds (`1..=min(n, p)` strictly, or `1..=p` when
+    /// `zero_pad_rank_deficient` is `true`) or `standardize` encounters a zero-dispersion column,
+    /// or [`SoError::NonFiniteInput`] if `x` contains non-finite values.
+    pub fn fit_with_config(x: MatRef<'_, f64>, config: &PcaConfig) -> SoResult<Self> {
+        validate_data_mat("Pca::fit_with_config", x, 2, 1)?;
         let n = x.nrows();
         let p = x.ncols();
-        let max_k = n.min(p);
+        let max_k = if config.zero_pad_rank_deficient {
+            p
+        } else {
+            n.min(p)
+        };
+        let n_components = config.n_components.unwrap_or_else(|| n.min(p));
         if n_components == 0 || n_components > max_k {
             return Err(SoError::InvalidInput(format!(
-                "Pca::fit: n_components must be in 1..={max_k}, got {n_components}"
+                "Pca::fit_with_config: n_components must be in 1..={max_k}, got {n_components}"
             )));
         }
 
-        let (z, mean, scale) = center_and_scale("Pca::fit", x, standardize)?;
+        let (z, mean, scale) = pca_preprocess_matrix(x, config.center, config.standardize)?;
         let svd = SvdSolver::factor_thin(z.as_ref())?;
         let all_sv = svd.singular_values();
         let denom = (n - 1) as f64;
-        let total_variance: f64 = all_sv.iter().map(|&s| (s * s) / denom).sum();
+
+        let active_rank = if config.zero_pad_rank_deficient {
+            let sigma_max = all_sv.first().copied().unwrap_or(0.0);
+            if sigma_max == 0.0 {
+                0
+            } else {
+                let tol = (n.max(p) as f64) * f64::EPSILON * sigma_max;
+                all_sv.iter().take_while(|&&s| s > tol).count()
+            }
+        } else {
+            all_sv.len()
+        };
+        let active_k = n_components.min(active_rank);
+
+        let total_variance: f64 = all_sv[..active_rank].iter().map(|&s| (s * s) / denom).sum();
 
         let u_full = svd.u();
         let v_full = svd.v();
-        let mut u_k = Mat::from_fn(n, n_components, |i, j| u_full[(i, j)]);
-        let mut v_k = Mat::from_fn(p, n_components, |i, j| v_full[(i, j)]);
-        deterministic_sign_flip(&mut v_k, Some(&mut u_k));
+        let mut u_active = Mat::from_fn(n, active_k, |i, j| u_full[(i, j)]);
+        let mut v_active = Mat::from_fn(p, active_k, |i, j| v_full[(i, j)]);
+        if active_k > 0 {
+            deterministic_sign_flip(&mut v_active, Some(&mut u_active));
+        }
 
-        let singular_values: Vec<f64> = all_sv[..n_components].to_vec();
-        let explained_variance: Vec<f64> =
-            singular_values.iter().map(|&s| (s * s) / denom).collect();
-        let explained_variance_ratio: Vec<f64> = explained_variance
-            .iter()
-            .map(|&ev| {
-                if total_variance > 0.0 {
-                    ev / total_variance
-                } else {
-                    0.0
-                }
-            })
-            .collect();
+        let mut singular_values = vec![0.0_f64; n_components];
+        let mut explained_variance = vec![0.0_f64; n_components];
+        let mut explained_variance_ratio = vec![0.0_f64; n_components];
+        for j in 0..active_k {
+            let s = all_sv[j];
+            let ev = (s * s) / denom;
+            singular_values[j] = s;
+            explained_variance[j] = ev;
+            explained_variance_ratio[j] = if total_variance > 0.0 {
+                ev / total_variance
+            } else {
+                0.0
+            };
+        }
 
-        let scores = Mat::from_fn(n, n_components, |i, j| u_k[(i, j)] * singular_values[j]);
+        let components = Mat::from_fn(p, n_components, |i, j| {
+            if j < active_k { v_active[(i, j)] } else { 0.0 }
+        });
+        let scores = Mat::from_fn(n, n_components, |i, j| {
+            if j < active_k {
+                u_active[(i, j)] * singular_values[j]
+            } else {
+                0.0
+            }
+        });
         let loadings = Mat::from_fn(p, n_components, |i, j| {
-            v_k[(i, j)] * explained_variance[j].sqrt()
+            if j < active_k {
+                v_active[(i, j)] * explained_variance[j].sqrt()
+            } else {
+                0.0
+            }
         });
 
         Ok(Self {
             n_obs: n,
             n_features: p,
             n_components,
-            standardize,
+            center: config.center,
+            standardize: config.standardize,
             mean,
             scale,
             singular_values,
             explained_variance,
             explained_variance_ratio,
             total_variance,
-            components: v_k,
+            components,
             scores,
             loadings,
         })
@@ -3908,5 +4079,178 @@ mod rpca_tests {
             RandomizedPca::fit(ok.as_ref(), 5, 2, 2, 1),
             Err(SoError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn pca_fit_with_config_uncentered_constant_col_zero_pad_and_layouts() {
+        // 1. Default config matches Pca::fit identically across RowMajor and ColMajor.
+        let n = 10usize;
+        let p = 4usize;
+        let mut raw = Vec::with_capacity(n * p);
+        for i in 0..n {
+            let t = i as f64;
+            raw.push(1.0 + 0.5 * t);
+            raw.push(2.0 - 0.3 * t + 0.1 * (t * t));
+            raw.push((0.7 * t).sin() + 3.0);
+            raw.push((0.4 * t).cos() - 1.5);
+        }
+        let x_rm = mat_ref_row_major(&raw, n, p).expect("row major");
+        let x_cm = Mat::from_fn(n, p, |i, j| raw[i * p + j]);
+
+        let fit_legacy = Pca::fit(x_cm.as_ref(), 3, false).expect("legacy");
+        let fit_cfg_cm = Pca::fit_with_config(
+            x_cm.as_ref(),
+            &PcaConfig {
+                n_components: Some(3),
+                ..PcaConfig::default()
+            },
+        )
+        .expect("cfg cm");
+        let fit_cfg_rm = Pca::fit_with_config(
+            x_rm,
+            &PcaConfig {
+                n_components: Some(3),
+                ..PcaConfig::default()
+            },
+        )
+        .expect("cfg rm");
+        assert!(fit_cfg_cm.center);
+        assert_eq!(fit_legacy.singular_values, fit_cfg_cm.singular_values);
+        for j in 0..3 {
+            assert!((fit_cfg_cm.singular_values[j] - fit_cfg_rm.singular_values[j]).abs() < 1e-13);
+            for i in 0..p {
+                assert!(
+                    (fit_cfg_cm.components[(i, j)] - fit_cfg_rm.components[(i, j)]).abs() < 1e-13
+                );
+            }
+        }
+
+        // 2. Uncentered PCA (center = false, standardize = false and true) + exact roundtrip.
+        for std_flag in [false, true] {
+            let fit_uc = Pca::fit_with_config(
+                x_rm,
+                &PcaConfig {
+                    n_components: None,
+                    center: false,
+                    standardize: std_flag,
+                    zero_pad_rank_deficient: false,
+                },
+            )
+            .expect("uncentered");
+            assert!(!fit_uc.center);
+            assert_eq!(fit_uc.mean, vec![0.0; p]);
+            if std_flag {
+                assert!((fit_uc.total_variance - (p as f64)).abs() < 1e-12);
+            }
+            let scores = fit_uc.transform(x_rm).expect("transform");
+            let recon = fit_uc.inverse_transform(scores.as_ref()).expect("inv");
+            for i in 0..n {
+                for j in 0..p {
+                    assert!((recon[(i, j)] - x_rm[(i, j)]).abs() < 1e-11);
+                }
+            }
+        }
+
+        // 3. Exact constant-column zeroing: 0.3 repeated must produce exact 0.0 singular value
+        //    and zero component entry on the constant feature (no 1e-17 dust).
+        let x_const = Mat::from_fn(9, 3, |i, j| match j {
+            0 => (i as f64) + 1.0,
+            1 => 0.3_f64,
+            _ => (i as f64 * 0.5).sin(),
+        });
+        let fit_c = Pca::fit_with_config(
+            x_const.as_ref(),
+            &PcaConfig {
+                n_components: Some(3),
+                center: true,
+                standardize: false,
+                zero_pad_rank_deficient: true,
+            },
+        )
+        .expect("const col");
+        assert_eq!(fit_c.mean[1], 0.3_f64);
+        assert_eq!(fit_c.singular_values[2], 0.0);
+        assert_eq!(fit_c.explained_variance[2], 0.0);
+        assert_eq!(fit_c.explained_variance_ratio[2], 0.0);
+        for r in 0..3 {
+            assert_eq!(fit_c.components[(r, 2)], 0.0);
+        }
+        assert!(fit_c.components[(1, 0)].abs() <= 1e-15);
+        assert!(fit_c.components[(1, 1)].abs() <= 1e-15);
+
+        // Standardizing a constant column still returns Err(InvalidInput).
+        assert!(matches!(
+            Pca::fit_with_config(
+                x_const.as_ref(),
+                &PcaConfig {
+                    n_components: Some(2),
+                    center: true,
+                    standardize: true,
+                    zero_pad_rank_deficient: false,
+                },
+            ),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        // 4. Wide rank-deficient matrix (n = 3 < p = 5): strict rejects k = 5, zero_pad allows k = 5.
+        let x_wide = Mat::from_fn(3, 5, |i, j| {
+            ((i + 1) * (j + 2)) as f64 + (i as f64).powi(2) * (j as f64)
+        });
+        assert!(matches!(
+            Pca::fit_with_config(
+                x_wide.as_ref(),
+                &PcaConfig {
+                    n_components: Some(5),
+                    center: true,
+                    standardize: false,
+                    zero_pad_rank_deficient: false,
+                },
+            ),
+            Err(SoError::InvalidInput(_))
+        ));
+        let fit_pad = Pca::fit_with_config(
+            x_wide.as_ref(),
+            &PcaConfig {
+                n_components: Some(5),
+                center: true,
+                standardize: false,
+                zero_pad_rank_deficient: true,
+            },
+        )
+        .expect("zero pad wide");
+        assert_eq!(fit_pad.n_components, 5);
+        assert_eq!(fit_pad.components.shape(), (5, 5));
+        assert_eq!(fit_pad.scores.shape(), (3, 5));
+        // Centered 3x5 has max rank 2, so columns 2, 3, 4 must be exact 0.0.
+        for j in 2..5 {
+            assert_eq!(fit_pad.singular_values[j], 0.0);
+            assert_eq!(fit_pad.explained_variance[j], 0.0);
+            assert_eq!(fit_pad.explained_variance_ratio[j], 0.0);
+            for r in 0..5 {
+                assert_eq!(fit_pad.components[(r, j)], 0.0);
+                assert_eq!(fit_pad.loadings[(r, j)], 0.0);
+            }
+            for r in 0..3 {
+                assert_eq!(fit_pad.scores[(r, j)], 0.0);
+            }
+        }
+        let evr_sum: f64 = fit_pad.explained_variance_ratio.iter().sum();
+        assert!((evr_sum - 1.0).abs() < 1e-13);
+
+        // 5. All-constant matrix with zero_pad_rank_deficient = true yields all-zero spectra cleanly.
+        let x_all_const = Mat::from_fn(4, 3, |_, j| (j as f64) + 0.3);
+        let fit_zero = Pca::fit_with_config(
+            x_all_const.as_ref(),
+            &PcaConfig {
+                n_components: Some(3),
+                center: true,
+                standardize: false,
+                zero_pad_rank_deficient: true,
+            },
+        )
+        .expect("all const");
+        assert_eq!(fit_zero.total_variance, 0.0);
+        assert_eq!(fit_zero.singular_values, vec![0.0; 3]);
+        assert_eq!(fit_zero.explained_variance_ratio, vec![0.0; 3]);
     }
 }

@@ -10,6 +10,7 @@ def fit_pca(
     scale: bool = False,
     x_new: Any | None = None,
     scores_new: Any | None = None,
+    zero_pad_rank_deficient: bool = False,
 ) -> dict[str, Any]: ...
 def fit_randomized_pca(
     x: Any,

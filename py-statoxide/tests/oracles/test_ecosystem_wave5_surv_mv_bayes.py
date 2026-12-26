@@ -1306,8 +1306,11 @@ def test_multivar_pca_scale_and_center_options_vs_sklearn_and_r(tmp_path: Path) 
     _assert_close(pca_sc["explained_variance"], pca_sk.explained_variance_, rtol=1e-12, atol=1e-12)
     _assert_close(pca_sc["singular_values"], pca_sk.singular_values_, rtol=1e-12, atol=1e-12)
 
-    with pytest.raises(ValueError, match="center"):
-        so.multivar.fit_pca(iris, center=False)
+    pca_uc = so.multivar.fit_pca(iris, center=False)
+    assert pca_uc["center"] is False
+    _s_uc = np.linalg.svd(iris, full_matrices=False, compute_uv=False)
+    _assert_close(pca_uc["singular_values"], _s_uc, rtol=1e-12, atol=1e-12)
+    _assert_close(pca_uc["mean"], np.zeros(iris.shape[1]), rtol=0.0, atol=0.0)
 
     if HAS_RSCRIPT:
         r_res = _run_r_json(

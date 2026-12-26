@@ -167,6 +167,7 @@ impl PanelVcovSpec {
             Self::Hac { kernel, lags } => VcovKind::HAC {
                 kernel: *kernel,
                 lags: *lags,
+                small_sample_correction: false,
             },
             Self::OneWayCluster {
                 clusters,

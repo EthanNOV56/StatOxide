@@ -51,7 +51,8 @@ pub struct VcovRequest<'a> {
     pub hat_diag: Option<&'a [f64]>,
     /// Optional observation weights (informational / forwarded when needed).
     pub weights: Option<&'a [f64]>,
-    /// Residual degrees of freedom (`n - k`), used by `HC1` and cluster finite-sample adjustments.
+    /// Residual degrees of freedom (`n - k`), used by `HC1`, `HAC` (when
+    /// `small_sample_correction` is enabled), and cluster finite-sample adjustments.
     pub df_resid: f64,
     /// Optional residual variance / dispersion scale $\hat{\sigma}^2$ (used by `Homoskedastic`).
     pub sigma2: Option<f64>,
@@ -574,9 +575,28 @@ pub fn compute_sandwich_vcov(
             let meat = safe_gram_xtx(scaled.as_ref())?;
             sandwich_contract(bread, meat.as_ref())
         }
-        VcovKind::HAC { kernel, lags } => {
+        VcovKind::HAC {
+            kernel,
+            lags,
+            small_sample_correction,
+        } => {
+            let factor = if small_sample_correction {
+                if !req.df_resid.is_finite() || req.df_resid <= 0.0 {
+                    return Err(SoError::InvalidInput(format!(
+                        "HAC small-sample correction requires positive df_resid, got {}",
+                        req.df_resid
+                    )));
+                }
+                Some((n as f64) / req.df_resid)
+            } else {
+                None
+            };
             let meat = compute_hac_meat(scores, kernel, lags)?;
-            sandwich_contract(bread, meat.as_ref())
+            let mut vcov = sandwich_contract(bread, meat.as_ref())?;
+            if let Some(f) = factor {
+                mat_scal_in_place(f, vcov.as_mut())?;
+            }
+            Ok(vcov)
         }
         VcovKind::Clustered {
             small_sample_correction,
@@ -1408,6 +1428,7 @@ mod hac_regression_tests {
             VcovKind::HAC {
                 kernel: HacKernel::QuadraticSpectral,
                 lags: None,
+                small_sample_correction: false,
             },
             (n - 2) as f64,
         );

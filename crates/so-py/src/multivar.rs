@@ -23,10 +23,10 @@ use so_multivar::{
     FastIcaConfig, GaussianCopula, GaussianMixture, GevFit, GmmConfig, GmmCovType, GpdFit,
     GraphicalLassoResult, HenzeZirklerResult, HotellingResult, IcaAlgorithm, IcaFun, LdaModel,
     LowOverlapPolicy, LowRankLedoitWolfResult, ManovaResult, ManovaStat, MardiaTestResult,
-    MeanResidualLifePoint, Pca, PlsRegression, ProbabilisticPca, QdaModel, RandomizedPca,
-    ReturnLevelResult, SemConfig, SemEstimator, SemFit, SemModel, SemModelSpec, SemOperator,
-    SemSeKind, ShrinkageCovResult, SparsePca, StudentTCopula, TailIndexEstimate, VineCopula,
-    VineCriterion, VineStructure,
+    MeanResidualLifePoint, Pca, PcaConfig, PlsRegression, ProbabilisticPca, QdaModel,
+    RandomizedPca, ReturnLevelResult, SemConfig, SemEstimator, SemFit, SemModel, SemModelSpec,
+    SemOperator, SemSeKind, ShrinkageCovResult, SparsePca, StudentTCopula, TailIndexEstimate,
+    VineCopula, VineCriterion, VineStructure,
 };
 
 use crate::arrow_bridge::extract_table;
@@ -576,7 +576,11 @@ fn sem_fit_to_dict<'py>(py: Python<'py>, fit: SemFit) -> PyResult<Bound<'py, PyD
 
 /// Fit exact thin-SVD Principal Component Analysis.
 #[pyfunction]
-#[pyo3(signature = (x, n_components = None, center = true, scale = false, x_new = None, scores_new = None))]
+#[pyo3(signature = (x, n_components = None, center = true, scale = false, x_new = None, scores_new = None, zero_pad_rank_deficient = false))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches PCA Python API options (x, n_components, center, scale, x_new, scores_new, zero_pad_rank_deficient)"
+)]
 fn fit_pca<'py>(
     py: Python<'py>,
     x: &Bound<'py, PyAny>,
@@ -585,12 +589,8 @@ fn fit_pca<'py>(
     scale: bool,
     x_new: Option<&Bound<'py, PyAny>>,
     scores_new: Option<&Bound<'py, PyAny>>,
+    zero_pad_rank_deficient: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
-    if !center {
-        return Err(PyValueError::new_err(
-            "so-multivar PCA always centers features; pass center=True",
-        ));
-    }
     let xh = Array2F64::extract(x)?;
     let xref = xh.as_mat_ref()?;
     let xnh = match x_new {
@@ -609,10 +609,15 @@ fn fit_pca<'py>(
         Some(h) => Some(h.as_mat_ref()?),
         None => None,
     };
-    let k = n_components.unwrap_or_else(|| xref.nrows().min(xref.ncols()));
+    let cfg = PcaConfig {
+        n_components,
+        center,
+        standardize: scale,
+        zero_pad_rank_deficient,
+    };
     let (fit, transformed, reconstructed, inv_transformed) = py
         .detach(|| -> so_core::SoResult<_> {
-            let fit = Pca::fit(xref, k, scale)?;
+            let fit = Pca::fit_with_config(xref, &cfg)?;
             let (tr, rec) = match xnref {
                 Some(xn) => {
                     let tr = fit.transform(xn)?;
@@ -633,6 +638,7 @@ fn fit_pca<'py>(
     out.set_item("n_obs", fit.n_obs)?;
     out.set_item("n_features", fit.n_features)?;
     out.set_item("n_components", fit.n_components)?;
+    out.set_item("center", fit.center)?;
     out.set_item("standardize", fit.standardize)?;
     out.set_item("components", mat_to_pyarray2(py, fit.components.as_ref())?)?;
     out.set_item(

@@ -240,7 +240,14 @@ fn vcov_hc0_to_hc4_hac_multiway_dk_cr2_and_wild_bootstrap() {
         HacKernel::Parzen,
         HacKernel::QuadraticSpectral,
     ] {
-        let req = VcovRequest::new(VcovKind::HAC { kernel, lags: None }, fit.df_resid);
+        let req = VcovRequest::new(
+            VcovKind::HAC {
+                kernel,
+                lags: None,
+                small_sample_correction: false,
+            },
+            fit.df_resid,
+        );
         let f_hac = fit.with_vcov(x.as_ref(), &req).unwrap();
         assert!(f_hac.std_errors.iter().all(|&s| s > 0.0 && s.is_finite()));
     }
@@ -5938,6 +5945,7 @@ fn phase_c_84_sandwich_vcov_subnormal_score_gram_xtx_underflow() {
         VcovKind::HAC {
             kernel: HacKernel::Bartlett,
             lags: Some(2),
+            small_sample_correction: false,
         },
         VcovKind::Bootstrap {
             n_boot: 32,
@@ -7828,6 +7836,108 @@ fn phase_c_231_multiscale_refinement_and_vif_scale_invariance() -> so_core::SoRe
     assert_eq!(fit_collin.vif[0], 1.0);
     assert!(fit_collin.vif[1].is_infinite());
     assert!(fit_collin.vif[2].is_infinite());
+
+    Ok(())
+}
+
+#[test]
+fn hac_small_sample_correction_scaling_and_df_resid_guard() -> so_core::SoResult<()> {
+    let mut rng = SoRng::seed(202_617);
+    let n = 64usize;
+    let p = 3usize;
+    let x = Mat::from_fn(n, p, |i, j| match j {
+        0 => 1.0,
+        1 => rng.standard_normal(),
+        _ => 0.4 * ((i as f64) * 0.2).sin() + rng.standard_normal(),
+    });
+    let mut eps = vec![0.0_f64; n];
+    for t in 0..n {
+        let prev = if t > 0 { eps[t - 1] } else { 0.0 };
+        eps[t] = 0.55 * prev + rng.standard_normal();
+    }
+    let y: Vec<f64> = (0..n)
+        .map(|i| 1.25 - 0.75 * x[(i, 1)] + 2.1 * x[(i, 2)] + eps[i])
+        .collect();
+
+    let fit = OlsModel::fit(x.as_ref(), &y, None)?;
+    let expected_ratio = (n as f64) / fit.df_resid;
+    let expected_se_ratio = expected_ratio.sqrt();
+
+    for kernel in [
+        HacKernel::Bartlett,
+        HacKernel::Parzen,
+        HacKernel::QuadraticSpectral,
+    ] {
+        for lags in [Some(0), Some(4), None] {
+            let req_unadj = VcovRequest::new(VcovKind::hac(kernel, lags), fit.df_resid);
+            let req_adj = VcovRequest::new(
+                VcovKind::hac_with_correction(kernel, lags, true),
+                fit.df_resid,
+            );
+            let fit_unadj = fit.with_vcov(x.as_ref(), &req_unadj)?;
+            let fit_adj = fit.with_vcov(x.as_ref(), &req_adj)?;
+
+            for i in 0..p {
+                for j in 0..p {
+                    let expected = fit_unadj.vcov[(i, j)] * expected_ratio;
+                    assert!(
+                        (fit_adj.vcov[(i, j)] - expected).abs() <= 1e-13 * expected.abs().max(1.0),
+                        "kernel={kernel:?} lags={lags:?} vcov({i},{j}): got {}, expected {expected}",
+                        fit_adj.vcov[(i, j)]
+                    );
+                }
+                let expected_se = fit_unadj.std_errors[i] * expected_se_ratio;
+                assert!(
+                    (fit_adj.std_errors[i] - expected_se).abs() <= 1e-13 * expected_se.max(1.0),
+                    "kernel={kernel:?} lags={lags:?} se[{i}]: got {}, expected {expected_se}",
+                    fit_adj.std_errors[i]
+                );
+            }
+        }
+    }
+
+    // Explicit `df_resid <= 0` / non-finite rejection when `small_sample_correction = true`.
+    let scores = Mat::from_fn(n, p, |i, j| x[(i, j)] * fit.residuals[i]);
+    let bread = so_linalg::ColPivQrSolver::factor(x.as_ref(), None)?.xtx_pinv()?;
+    for bad_df in [0.0, -2.0, f64::NAN, f64::INFINITY] {
+        let bad_req = VcovRequest::new(
+            VcovKind::hac_with_correction(HacKernel::Bartlett, Some(2), true),
+            bad_df,
+        );
+        assert!(matches!(
+            compute_sandwich_vcov(bread.as_ref(), scores.as_ref(), &bad_req),
+            Err(SoError::InvalidInput(_))
+        ));
+    }
+    // Unadjusted HAC with `df_resid == 0.0` remains valid (no division by df_resid).
+    let ok_req = VcovRequest::new(VcovKind::hac(HacKernel::Bartlett, Some(2)), 0.0);
+    assert!(compute_sandwich_vcov(bread.as_ref(), scores.as_ref(), &ok_req).is_ok());
+
+    // Saturated design (`n == p`, `df_resid == 0`) rejects HAC SSC cleanly in `compute_linear_sandwich_vcov`.
+    let x_sat = Mat::from_fn(p, p, |i, j| x[(i, j)]);
+    let resid_sat = vec![0.25_f64; p];
+    assert!(matches!(
+        compute_linear_sandwich_vcov(
+            x_sat.as_ref(),
+            &resid_sat,
+            None,
+            VcovKind::hac_with_correction(HacKernel::Bartlett, Some(1), true),
+            None,
+            true,
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+    assert!(
+        compute_linear_sandwich_vcov(
+            x_sat.as_ref(),
+            &resid_sat,
+            None,
+            VcovKind::hac(HacKernel::Bartlett, Some(1)),
+            None,
+            true,
+        )
+        .is_ok()
+    );
 
     Ok(())
 }

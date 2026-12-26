@@ -962,6 +962,16 @@ impl SymEigSolver {
         self.0.condition_number()
     }
 
+    /// Effective number of active positive eigenvalues (inverse participation ratio):
+    /// $\operatorname{PR}(A) = (\sum_{\lambda_i > 0} \lambda_i)^2 / \sum_{\lambda_i > 0} \lambda_i^2$.
+    ///
+    /// Returns `0.0` when no eigenvalues are strictly positive; otherwise bounded in `[1, n]`
+    /// with power-of-two scaling for 0-ULP dyadic scale invariance.
+    #[must_use]
+    pub fn participation_ratio(&self) -> f64 {
+        self.0.participation_ratio()
+    }
+
     /// Project onto the cone of symmetric matrices with eigenvalues at least
     /// `min_eig` by clipping the spectrum. The floor must be finite and nonnegative.
     pub fn nearest_psd(&self, min_eig: f64) -> SoResult<Mat<f64>> {
@@ -984,6 +994,20 @@ impl SymEigSolver {
         rel_floor: f64,
     ) -> SoResult<Mat<f64>> {
         linearspan::SymEig::nearest_psd_with_rel_floor(a, abs_floor, rel_floor).map_err(map_error)
+    }
+
+    /// Project a symmetric matrix `a` in place onto eigenvalues
+    /// $\ge \max(\text{abs\_floor}, \text{rel\_floor} \cdot \lambda_{\max}^+)$ using reusable
+    /// scratch `ws` (`0` heap allocations after warm-up). Matches [`Self::nearest_psd_with_rel_floor`]
+    /// bitwise and leaves `a` unmodified on error.
+    pub fn nearest_psd_with_rel_floor_in_place(
+        a: MatMut<'_, f64>,
+        abs_floor: f64,
+        rel_floor: f64,
+        ws: &mut Workspace,
+    ) -> SoResult<()> {
+        linearspan::SymEig::nearest_psd_with_rel_floor_in_place(a, abs_floor, rel_floor, ws)
+            .map_err(map_error)
     }
 
     /// Roy–Vetterli (2007) spectral-entropy effective rank:
@@ -1076,6 +1100,74 @@ impl LuSolver {
     /// element is $\sum_{i=0}^{n-1} \ln |U_{ii}|$.
     pub fn log_abs_det(&self) -> (f64, f64) {
         self.0.log_abs_det()
+    }
+}
+
+/// Reusable factored solver for symmetric positive-definite low-rank-plus-diagonal systems
+/// $H = \operatorname{diag}(d) + \alpha B^\top B$ ($d_i > 0$, $\alpha \ge 0$, $B \in \mathbb{R}^{K \times N}$),
+/// backed by [`linearspan::dense::LowRankWoodbury`].
+#[derive(Debug, Clone)]
+pub struct LowRankWoodbury(linearspan::dense::LowRankWoodbury);
+
+impl LowRankWoodbury {
+    /// Factor $H = \operatorname{diag}(\text{diag}) + \alpha B^\top B$ with automatic
+    /// parallelism dispatch (`auto_gemm_par`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `diag.len() != b.ncols()`,
+    /// [`SoError::NonFiniteInput`] if `alpha`, `diag`, or `b` contains `NaN` or infinite values,
+    /// [`SoError::InvalidInput`] if `alpha < 0.0` or `b`'s byte count overflows `usize`,
+    /// [`SoError::SingularMatrix`] if any `diag[i] <= 0.0`, or
+    /// [`SoError::NumericalInstability`] on allocation or numerical range failure.
+    pub fn factor_low_rank_plus_diag(
+        alpha: f64,
+        b: MatRef<'_, f64>,
+        diag: &[f64],
+    ) -> SoResult<Self> {
+        let par = crate::auto_gemm_par(b.nrows(), b.nrows(), b.ncols());
+        linearspan::dense::LowRankWoodbury::factor_low_rank_plus_diag_with_par(alpha, b, diag, par)
+            .map(Self)
+            .map_err(map_error)
+    }
+
+    /// Symmetric system dimension $N$.
+    #[inline]
+    #[must_use]
+    pub const fn dim(&self) -> usize {
+        self.0.dim()
+    }
+
+    /// Low-rank factor row dimension $K$.
+    #[inline]
+    #[must_use]
+    pub const fn rank_dim(&self) -> usize {
+        self.0.rank_dim()
+    }
+
+    /// Exact Matrix Determinant Lemma log-determinant
+    /// $\ln \det(H) = \sum_{i=0}^{N-1} \ln d_i + \ln \det(I_K + \alpha B D^{-1} B^\top)$.
+    #[inline]
+    #[must_use]
+    pub const fn log_det(&self) -> f64 {
+        self.0.log_det()
+    }
+
+    /// Required 64-byte aligned [`Workspace`] capacity in bytes for [`Self::solve_in_place`].
+    #[inline]
+    #[must_use]
+    pub const fn workspace_bytes(&self) -> usize {
+        self.0.workspace_bytes()
+    }
+
+    /// Solve $H x = \text{rhs}$ for a single right-hand side slice of length $N$.
+    pub fn solve(&self, rhs: &[f64]) -> SoResult<Col<f64>> {
+        self.0.solve(rhs).map_err(map_error)
+    }
+
+    /// Solve $H x = \text{rhs}$ in place using pre-allocated scratch `ws`.
+    pub fn solve_in_place(&self, rhs: &mut [f64], ws: &mut Workspace) -> SoResult<()> {
+        self.0.solve_in_place(rhs, ws).map_err(map_error)
     }
 }
 
@@ -3056,6 +3148,184 @@ mod tests {
             let recon = product(u_lam.as_ref(), u.transpose());
             assert!(frobenius_norm(diff(recon.as_ref(), sym.as_ref()).as_ref())? < 1e-11);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn low_rank_woodbury_matches_dense_cholesky_across_layouts_k0_and_errors() -> SoResult<()> {
+        let n = 6usize;
+        let k = 2usize;
+        let b_row = [
+            0.5, -1.2, 0.8, 0.3, -0.4, 1.1, -0.7, 0.4, 1.5, -0.9, 0.6, -0.2,
+        ];
+        let b_cm = mat_from_row_major(&b_row, k, n)?;
+        let b_rm = crate::mat_ref_row_major(&b_row, k, n)?;
+        let diag = [1.5, 2.0, 0.75, 4.0, 1.25, 3.5];
+        let alpha = 1.75;
+        let rhs = [1.0, -2.0, 0.5, 3.0, -1.5, 2.25];
+
+        // Dense reference H = diag(d) + alpha * B^T * B.
+        let btb = gram_xtx(b_cm.as_ref())?;
+        let mut h_dense = Mat::from_fn(n, n, |i, j| alpha * btb[(i, j)]);
+        for (i, &di) in diag.iter().enumerate() {
+            h_dense[(i, i)] += di;
+        }
+        let chol = CholeskySolver::factor(h_dense.as_ref())?;
+        let x_ref = chol.solve(crate::col_ref_from_slice(&rhs))?;
+
+        for view in [b_cm.as_ref(), b_rm] {
+            let factor = LowRankWoodbury::factor_low_rank_plus_diag(alpha, view, &diag)?;
+            assert_eq!(factor.dim(), n);
+            assert_eq!(factor.rank_dim(), k);
+            assert!((factor.log_det() - chol.log_det()).abs() <= 1e-12);
+
+            let x = factor.solve(&rhs)?;
+            let mut x_ip = rhs;
+            let mut ws =
+                Workspace::with_capacity_bytes(factor.workspace_bytes()).map_err(map_error)?;
+            factor.solve_in_place(&mut x_ip, &mut ws)?;
+            for i in 0..n {
+                assert!((x[i] - x_ref[i]).abs() <= 1e-12);
+                assert_eq!(x[i].to_bits(), x_ip[i].to_bits());
+            }
+        }
+
+        // High-contrast diagonal triggers stabilized QR fallback and stays accurate.
+        let diag_hc = [1e-4, 1.0, 1e4, 1e-3, 1e3, 2.0];
+        let mut h_hc = Mat::from_fn(n, n, |i, j| alpha * btb[(i, j)]);
+        for (i, &di) in diag_hc.iter().enumerate() {
+            h_hc[(i, i)] += di;
+        }
+        let chol_hc = CholeskySolver::factor(h_hc.as_ref())?;
+        let x_hc_ref = chol_hc.solve(crate::col_ref_from_slice(&rhs))?;
+        let factor_hc = LowRankWoodbury::factor_low_rank_plus_diag(alpha, b_rm, &diag_hc)?;
+        let x_hc = factor_hc.solve(&rhs)?;
+        assert!((factor_hc.log_det() - chol_hc.log_det()).abs() <= 1e-11);
+        for i in 0..n {
+            assert!((x_hc[i] - x_hc_ref[i]).abs() <= 1e-10 * x_hc_ref[i].abs().max(1.0));
+        }
+
+        // K = 0 (empty 0 x N factor) reduces to exact diagonal solve.
+        let b_k0 = crate::mat_ref_col_major(&[], 0, n)?;
+        let f_k0 = LowRankWoodbury::factor_low_rank_plus_diag(alpha, b_k0, &diag)?;
+        assert_eq!(f_k0.dim(), n);
+        assert_eq!(f_k0.rank_dim(), 0);
+        assert_eq!(f_k0.workspace_bytes(), 0);
+        let expected_ld: f64 = diag.iter().map(|d| d.ln()).sum();
+        assert!((f_k0.log_det() - expected_ld).abs() <= 1e-14);
+        let x_k0 = f_k0.solve(&rhs)?;
+        for i in 0..n {
+            assert!((x_k0[i] - rhs[i] / diag[i]).abs() <= 1e-15);
+        }
+
+        // Negative & non-finite error guards.
+        assert!(matches!(
+            LowRankWoodbury::factor_low_rank_plus_diag(-0.1, b_cm.as_ref(), &diag),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            LowRankWoodbury::factor_low_rank_plus_diag(f64::NAN, b_cm.as_ref(), &diag),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+        let mut diag_zero = diag;
+        diag_zero[2] = 0.0;
+        assert!(matches!(
+            LowRankWoodbury::factor_low_rank_plus_diag(alpha, b_cm.as_ref(), &diag_zero),
+            Err(SoError::SingularMatrix(_))
+        ));
+        let mut diag_nan = diag;
+        diag_nan[1] = f64::INFINITY;
+        assert!(matches!(
+            LowRankWoodbury::factor_low_rank_plus_diag(alpha, b_cm.as_ref(), &diag_nan),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+        let mut b_nan = b_cm.clone();
+        b_nan[(1, 4)] = f64::NAN;
+        assert!(matches!(
+            LowRankWoodbury::factor_low_rank_plus_diag(alpha, b_nan.as_ref(), &diag),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+        let f_ok = LowRankWoodbury::factor_low_rank_plus_diag(alpha, b_cm.as_ref(), &diag)?;
+        let mut bad_rhs = rhs;
+        bad_rhs[3] = f64::NAN;
+        assert!(matches!(
+            f_ok.solve(&bad_rhs),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+        assert!(matches!(
+            f_ok.solve(&[1.0, 2.0]),
+            Err(SoError::DimensionMismatch { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn sym_eig_participation_ratio_and_nearest_psd_rel_floor_in_place() -> SoResult<()> {
+        // 1. Participation ratio: identity -> n, rank-1 -> 1.0, mixed -> (sum lam+)^2 / sum lam+^2,
+        //    all non-positive -> 0.0, exact dyadic scale invariance across 2^±500.
+        let eye4 = Mat::from_fn(4, 4, |i, j| if i == j { 1.0 } else { 0.0 });
+        assert!((SymEigSolver::factor(eye4.as_ref())?.participation_ratio() - 4.0).abs() <= 1e-14);
+
+        let rank1 = mat_from_row_major(&[1.0, 2.0, 2.0, 4.0], 2, 2)?;
+        assert!((SymEigSolver::factor(rank1.as_ref())?.participation_ratio() - 1.0).abs() <= 1e-14);
+
+        let mixed = Mat::from_fn(5, 5, |i, j| {
+            if i == j {
+                [4.0, 2.0, 1.0, 0.0, -3.0][i]
+            } else {
+                0.0
+            }
+        });
+        // Positive eigenvalues: 4, 2, 1 => (7^2) / (16 + 4 + 1) = 49 / 21 = 7/3.
+        let pr_base = SymEigSolver::factor(mixed.as_ref())?.participation_ratio();
+        assert!((pr_base - 49.0 / 21.0).abs() <= 1e-14);
+        for &exp in &[-500_i32, 500_i32] {
+            let scaled = Mat::from_fn(5, 5, |i, j| crate::scale_by_pow2_exp(mixed[(i, j)], exp));
+            let pr_s = SymEigSolver::factor(scaled.as_ref())?.participation_ratio();
+            assert_eq!(pr_s.to_bits(), pr_base.to_bits());
+        }
+
+        let neg = Mat::from_fn(3, 3, |i, j| if i == j { -(i as f64) } else { 0.0 });
+        assert_eq!(
+            SymEigSolver::factor(neg.as_ref())?.participation_ratio(),
+            0.0
+        );
+
+        // 2. nearest_psd_with_rel_floor_in_place matches nearest_psd_with_rel_floor bitwise
+        //    on both ColMajor and RowMajor buffers, and leaves input untouched on error.
+        let raw = [2.0, 3.0, 0.5, 3.0, 1.0, -1.5, 0.5, -1.5, 4.0];
+        let a = mat_from_row_major(&raw, 3, 3)?;
+        let expected = SymEigSolver::nearest_psd_with_rel_floor(a.as_ref(), 1e-4, 0.1)?;
+
+        let mut cm = a.clone();
+        let mut ws = Workspace::new();
+        SymEigSolver::nearest_psd_with_rel_floor_in_place(cm.as_mut(), 1e-4, 0.1, &mut ws)?;
+        for j in 0..3 {
+            for i in 0..3 {
+                assert_eq!(cm[(i, j)].to_bits(), expected[(i, j)].to_bits());
+            }
+        }
+
+        let mut rm_buf = raw;
+        let rm_mut = MatMut::from_row_major_slice_mut(&mut rm_buf, 3, 3).map_err(map_error)?;
+        SymEigSolver::nearest_psd_with_rel_floor_in_place(rm_mut, 1e-4, 0.1, &mut ws)?;
+        assert_eq!(
+            rm_buf.as_slice(),
+            crate::mat_to_row_major(expected.as_ref()).as_slice()
+        );
+
+        // Atomic error preservation on invalid rel_floor / NaN input.
+        let mut untouched = a.clone();
+        assert!(matches!(
+            SymEigSolver::nearest_psd_with_rel_floor_in_place(
+                untouched.as_mut(),
+                0.0,
+                -0.1,
+                &mut ws
+            ),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert_eq!(crate::mat_to_row_major(untouched.as_ref()), raw);
         Ok(())
     }
 }

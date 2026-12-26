@@ -1081,23 +1081,18 @@ impl FamaMacBeth {
         let mut vcov_fm = Mat::from_fn(p_cs, p_cs, |i, j| ltl[(i, j)] / (tf * (tf - 1.0)));
         symmetrize(&mut vcov_fm)?;
 
-        // Newey-West HAC covariance on centered lambda_t sequence.
+        // Newey-West HAC covariance on centered lambda_t sequence (with finite-sample T / (T - 1) scaling).
         let bread_inv_t = Mat::from_fn(p_cs, p_cs, |i, j| if i == j { 1.0 / tf } else { 0.0 });
         let hac_req = VcovRequest::new(
             VcovKind::HAC {
                 kernel: HacKernel::Bartlett,
                 lags: config.hac_lags,
+                small_sample_correction: true,
             },
             tf - 1.0,
         );
         let mut vcov_hac =
             compute_sandwich_vcov(bread_inv_t.as_ref(), lambda_centered.as_ref(), &hac_req)?;
-        let ssc_t = tf / (tf - 1.0);
-        for j in 0..p_cs {
-            for i in 0..p_cs {
-                vcov_hac[(i, j)] *= ssc_t;
-            }
-        }
         symmetrize(&mut vcov_hac)?;
 
         // Shanken (1992) errors-in-variables correction:

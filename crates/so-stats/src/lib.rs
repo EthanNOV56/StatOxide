@@ -50,7 +50,7 @@ pub use correlation::{
 pub use descriptive::{
     DescribeSummary, QuantileMethod, TieMethod, WelfordAccumulator, describe, ecdf, huber_location,
     iqr, kurtosis, mad, mean, mean_abs_dev, mean_estimate, mean_generated, median, qn_scale,
-    quantile, quantile_sorted, quantiles, rank_data, rank_data_into, rank_gauss,
+    quantile, quantile_sorted, quantiles, r2_oos, rank_data, rank_data_into, rank_gauss,
     residual_mean_estimate, residual_mean_table, skewness, sn_scale, std_dev, trimmed_mean,
     variance, weighted_mean, weighted_variance, weighted_zscore, winsorize, winsorize_bounds,
     zscore,

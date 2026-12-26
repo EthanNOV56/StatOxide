@@ -152,16 +152,18 @@ impl InferenceRequest {
     }
 
     /// Translate a general [`VcovKind`] into an [`InferenceRequest`], explicitly rejecting
-    /// unsupported covariance modes (including finite-sample corrected clustering).
+    /// unsupported covariance modes (including finite-sample corrected clustering and HAC).
     ///
     /// Never interprets `VcovKind::Clustered.groups` as a cluster membership vector.
-    /// Maps `VcovKind::HAC { kernel, lags }` and `VcovKind::DriscollKraay { lags }` (`Bartlett`)
-    /// using `FixedLags(l)` for `Some(l)` and `AutoAndrews1991` for `None`.
+    /// Maps `VcovKind::HAC { kernel, lags, small_sample_correction: false }` and
+    /// `VcovKind::DriscollKraay { lags }` (`Bartlett`) using `FixedLags(l)` for `Some(l)` and
+    /// `AutoAndrews1991` for `None`.
     ///
     /// # Errors
     ///
     /// Returns [`SoError::UnsupportedOperation`] for any variant other than `VcovKind::HC0`,
-    /// `VcovKind::Clustered { small_sample_correction: false, .. }`, `VcovKind::HAC`, or
+    /// `VcovKind::Clustered { small_sample_correction: false, .. }`,
+    /// `VcovKind::HAC { small_sample_correction: false, .. }`, or
     /// `VcovKind::DriscollKraay`.
     pub fn from_vcov_kind(kind: VcovKind) -> SoResult<Self> {
         match kind {
@@ -170,7 +172,11 @@ impl InferenceRequest {
                 small_sample_correction: false,
                 ..
             } => Ok(Self::new(InferenceVcov::Cr0)),
-            VcovKind::HAC { kernel, lags } => {
+            VcovKind::HAC {
+                kernel,
+                lags,
+                small_sample_correction: false,
+            } => {
                 let bandwidth = match lags {
                     Some(l) => HacBandwidth::FixedLags(l),
                     None => HacBandwidth::AutoAndrews1991,
@@ -188,7 +194,7 @@ impl InferenceRequest {
                 })))
             }
             other => Err(SoError::UnsupportedOperation(format!(
-                "so-infer supports raw HC0, uncorrected one-way CR0, HAC, and Driscoll-Kraay; got {other}"
+                "so-infer supports raw HC0, uncorrected one-way CR0, uncorrected HAC, and Driscoll-Kraay; got {other}"
             ))),
         }
     }
