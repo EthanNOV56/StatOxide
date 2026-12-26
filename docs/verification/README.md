@@ -17,18 +17,19 @@ Every claim in this directory corresponds to an executable test target in this r
 
 ---
 
-## Verification scope (`0.7.0` &amp; `0.6.0` baseline)
+## Verification scope (`0.7.0` shipped baseline &amp; `[Unreleased]` `main`)
 
 The [reproducibility manifest](reproducibility-manifest.md) compares the
 `0.7.0` LinearSpan migration with the `0.6.0` `faer` release, including the LU and HP filter costs.
 
-| Verification Layer | Verified Scope | Entry Point |
+| Verification Layer | Verified Scope (`[Unreleased]` on `main` vs. shipped `0.7.0`) | Entry Point |
 | :--- | :--- | :--- |
-| **Rust Unit, Offline Ecosystem &amp; Integration Tests** | **648** passing tests (`4` extended `#[ignore]`) across **19** Rust crates (excl. `so-py` cdylib): **16** offline `ecosystem_*.rs` suites (incl. NIST StRD), composable inference / block-bootstrap / cross-domain / numerical-hardening / external-plugin integration suites, and **26** `so-r2` compiler + live-R triangulation tests | `just test-rust` |
-| **Python Surface, Arrow PyCapsule &amp; Policy Tests** | **54** passing tests covering zero-copy Polars/PyArrow/Pandas Arrow PyCapsule interop, 3-place AST `.pyi` stub parity across all **15** native submodules + `statoxide.bayes_dsl` (**561** exported public symbols), `statoxide.infer` (incl. `BlockBootstrapPlan`, DML, HDFE, Cox PH, `PosteriorEstimate`, `EvidenceReport`), and workspace policy invariants | `just test-py` |
-| **Live Cross-Ecosystem Oracle Suites** | **607** full-suite live oracle checks (`597` Wave 1–5 + `10` AutoInference/multi-stage) running side-by-side against SciPy, statsmodels, linearmodels, arch, scikit-learn, LightGBM, DoWhy, DoubleML, EconML, lifelines, PyMC, ArviZ, live R, and NIST StRD (**222/222** verified passing in the default local oracle env; full suite requires `--all-extras` + `mpmath`/`clarabel`) | `just oracle` |
+| **Rust Unit, Offline Ecosystem &amp; Integration Tests** | **789** passing tests (`4` extended `#[ignore]`) across **20** non-`so-py` Rust crates (`0.7.0` shipped: **648** across 19 crates): **16** offline `ecosystem_*.rs` suites (incl. NIST StRD), **11/11** matrix-taking crates with explicit `RowMajor` tests, composable inference / block-bootstrap / cross-domain / numerical-hardening / external-plugin / GH `#16`–`#18` suites, and **26** `so-r2` compiler + live-R triangulation tests | `just test-rust` |
+| **Python Surface, Arrow PyCapsule &amp; Policy Tests** | **54** passing tests covering zero-copy Polars/PyArrow/Pandas Arrow PyCapsule interop, 3-place AST `.pyi` stub parity across all **15** native submodules + `statoxide.bayes_dsl` (**625/625** `.pyi` Symbol Oracles &amp; `0` Tier-A parity gaps on `main`; **561** exported symbols in `0.7.0`), `statoxide.infer` (incl. `BlockBootstrapPlan`, DML, HDFE, Cox PH, `PosteriorEstimate`, `EvidenceReport`), and workspace policy invariants | `just test-py` |
+| **Live Cross-Ecosystem Oracle Suites** | **699/699** passing live external oracle tests across **24** oracle files (`0.7.0` shipped: **607** full-suite live oracles) running side-by-side against SciPy, statsmodels, linearmodels, arch, scikit-learn, LightGBM, DoWhy, DoubleML, EconML, lifelines, PyMC, ArviZ, Clarabel, `mpmath`, live R, and NIST StRD via the isolated Python 3.12 `benches/` `uv` env (`just sync-oracles`) | `just oracle` |
+| **Unified Pure-Rust Layer-1 Benchmark Suite (`so-bench`)** | **116** executable cases across all **17/17** non-surface crates (`11/11` dual-layout `RowMajor` + `ColMajor` matrix suites), verified under `CARGO_BUILD_JOBS=4 RAYON_NUM_THREADS=4` | `just bench` |
 | **Companion Native R Package (`r-statoxide`)** | **1,580** passing `testthat` assertions across all **15/15** locked domains (**135** exports, **168** `so$` bindings, **49** user S3 methods) + clean `R CMD check` (`0` errors / `0` warnings / `0` notes) | `Rscript -e "testthat::test_local()"` |
-| **Static Policy, Supply Chain &amp; Rustdoc Gates** | `rustfmt`, strict `clippy -D warnings`, `ruff`, `cargo-deny` (**52** external crates in `0.7.0`, down from `137` in `0.6.0`; **0** `rand` crates), `tools/check_policy.py` (`5/5` checks), `RUSTDOCFLAGS="-D warnings"`, and zero-Node HTML site link/hygiene verification | `just check`, `just doc-check`, `just docs-site` |
+| **Static Policy, Supply Chain &amp; Rustdoc Gates** | `rustfmt`, strict `clippy -D warnings`, `ruff`, `cargo-deny` (`LinearSpan 0.1.5` + `ArborSum 0.2.1`; **0** `rand` crates), `tools/check_policy.py` (`5/5` checks across **21** crates), `tools/coverage_report.py --verify` (`PASS`), `RUSTDOCFLAGS="-D warnings"`, and zero-Node HTML site link/hygiene verification | `just check`, `just coverage-audit`, `just doc-check`, `just docs-site` |
 
 ---
 
@@ -80,7 +81,7 @@ just check
 just doc-check
 just docs-site
 
-# 2. Full Rust verification suite (648 tests across 19 crates, incl. V1–V18 & so-r2)
+# 2. Full Rust verification suite (789 tests across 20 crates on main, incl. V1–V18 & so-r2)
 just test-rust
 
 # 3. Build so-py and run Python surface + live cross-ecosystem oracle suites

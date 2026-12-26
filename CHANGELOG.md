@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+*(Active development on `main` post-`0.7.0`; workspace crate version remains `0.7.0` until the next release cut.)*
+
+### Added
+
+- **Unified Pure-Rust Layer-1 Benchmark Runner (`so-bench`, 21st Workspace Crate, `publish = false`):**
+  - Consolidated all 17 kernel and domain benchmark suites into a single `#![forbid(unsafe_code)]`, `no_build_rs` pure-Rust runner (`crates/so-bench/`, **116** Layer-1 cases including **11/11** dual-layout `RowMajor` + `ColMajor` matrix suites), paired with an isolated Python 3.12 `uv` oracle/rival environment (`benches/pyproject.toml` + `benches/uv.lock`, synced via `just sync-oracles`), hardware/git headers, and permanent shrinking parity ratchets in `tools/coverage_report.py` (`tools/rust_surface_parity.py`).
+  - Added 1T/4T compiled-rival and big-data Python-surface benchmark suites covering `pyfixest`, `xgboost`, `lightgbm`, `statsforecast`, `nutpie`, and `scikit-survival`.
+- **Full Python Tier-A Surface Parity (`so-py`, `py-statoxide`, `statoxide`):**
+  - Closed all **70** tracked Python Tier-A glue gaps (`0` remaining) and all `5` zero-test Rust APIs, bringing `py-statoxide` to **625/625** `.pyi` submodule Symbol Oracles (**629** total `.pyi` symbols across 16 files, `0` `.pyi` drift, `0` enum variant gaps) and `statoxide::prelude` to **970** curated symbols; verified **11/11** matrix-taking crates with explicit `RowMajor` Rust tests.
+  - Added `fit_elastic_net_path` (`so-reg` / `so-py`, `4×–5×` vs `scikit-learn`).
+- **General Optimization, Linear Algebra, Statistics &amp; Cross-Validation Primitives (GH `#16`, `#17a/c/d/e`, `#18a/b/c`):**
+  - **Over-Relaxed Woodbury-ADMM Composite Convex QP (`so-optim::solve_woodbury_admm_qp`, GH `#16`):** Supports low-rank-plus-diagonal curvature $\operatorname{diag}(d_Q) + \gamma B^\top B$, standard minimization linear cost $+c^\top x$, scalar/coordinate-wise $L_1$ center regularization, box bounds, and two-sided linear bands, with 0-ULP dyadic Ruiz equilibration, `LowRankWoodbury` vs dense `CholeskySolver` KKT crossover, adaptive-$\rho$ with Fejér freeze, physical warm-start round-tripping, Hölder-tightened Farkas primal-infeasibility &amp; $L_1$-aware recession dual-infeasibility certificates (`OptimStatus::{PrimalInfeasible, DualInfeasible}`), and `clarabel`/`solve_qp` parity (`<= 1e-6`).
+  - **Strictly Convex Quadratic-Plus-Log-Barrier Solver (`so-optim::solve_log_barrier_qp`, GH `#18a`):** Solves $\min_{y > 0} \frac{1}{2} y^\top Q y - \sum_i b_i \ln y_i$ via 0-ULP even-exponent dyadic equilibration (`2^±400` immunity), Spinu self-concordant damped Cholesky-Newton + Roncalli cancellation-free CCD fallback, positive-orthant nullspace `SoError::SingularMatrix` rejection, and `scipy` / 50-digit `mpmath` parity (`<= 1e-10`).
+  - **Combinatorially Symmetric Cross-Validation (`so-tsa::cscv_overfitting_test`, GH `#18b`):** Exact complementary-pair enumeration, deterministic Floyd without-replacement combinadic unranking ($S \le 66$) and partial Fisher–Yates ($S > 66$) with `1T == 4T` bitwise determinism, Sterbenz-anchored `CscvMetric::Mean` (with 0-ULP global dyadic prescaling across `2^-1060..1.2e308`) and dyadically equilibrated Chan `CscvMetric::Studentized`, custom `run_with_metric`, 0-ULP antisymmetric mid-rank logits, and exact even/odd-$N$ null symmetry.
+  - **Core Kernel &amp; Domain Primitives (GH `#17a/c/d/e`, `#18c`):** Added `so_linalg::LowRankWoodbury` kernel wrapper, `LowRankPlusDiag::with_diag` (coordinate-wise vector diagonal), `SymEigSolver::participation_ratio`, `SymEigSolver::nearest_psd_with_rel_floor` / `nearest_psd_with_rel_floor_in_place`, `so_linalg::shrink_off_diagonal_in_place`, pure-finite out-of-sample `so_stats::r2_oos`, `PcaConfig` (zero-copy `Pca::fit_configured`), and `VcovKind::HAC` finite-sample `n / df_resid` small-sample correction (`so-core` / `so-reg` / `so-py`).
+
+### Changed
+
+- **`LinearSpan 0.1.5` Upgrade &amp; Multi-Domain Performance Engineering (`so-linalg`, `so-autodiff`, `so-optim`, `so-reg`, `so-panel`, `so-tsa`, `so-survival`, `so-multivar`, `so-learners`, `so-causal`, `so-bayes`):**
+  - Upgraded `linearspan` from `0.1.4` to **`0.1.5`** inside `so-linalg`, resolving `4T` small/medium Cholesky and Cox PH scaling cliffs.
+  - Delivered big-data NUTS (`3.4×`), `4T` HDFE (`4.1×–5.2×` vs `pyfixest`), 2-pass OLS (`10.3×` vs `scikit-learn`), and Batch-1/Batch-2 Tier-A hot-path optimizations across `ucm`, `laplace`, `negbin`, `zip`, `aalen_johansen`, and 10 cross-domain targets (`1.26×–6.29×` rival wins).
+  - Expanded verified test coverage on `main` to **789** Rust tests, **54** Python surface tests, and **699/699** live external oracle tests across 24 oracle suites.
+
+### Fixed
+
+- Fixed multinomial logit convergence edge cases (`so-reg`) and closed all Phase C adversarial audit findings across `solve_woodbury_admm_qp` (subnormal separable fast-path overflow, Hölder-tightened large-norm Farkas threshold, incompatible-scale warm-start fallback, intermediate overflow error mapping, Python `bool` rejection on `l1_weight`/`lb`/`ub`), `solve_log_barrier_qp` (ULP-guarded componentwise KKT under off-diagonal sign cancellation, extreme-`b` objective overflow mapping), and `cscv_overfitting_test` (scale-covariant degradation OLS floor and global dyadic `Mean` prescaling).
+
 ## [0.7.0] - 2026-12-21
 
 ### Added
