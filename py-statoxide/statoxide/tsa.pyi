@@ -398,6 +398,15 @@ def model_confidence_set(
     stat: str = "range",
     seed: int = 42,
 ) -> dict[str, Any]: ...
+def cscv_overfitting_test(
+    scores: Any,
+    n_blocks: int = 16,
+    metric: str = "mean",
+    ddof: int = 1,
+    max_combinations: int | None = None,
+    oos_threshold: float = 0.0,
+    seed: int = 42,
+) -> dict[str, Any]: ...
 
 __all__ = [
     "acf",
@@ -415,6 +424,7 @@ __all__ = [
     "circular_block_bootstrap",
     "circular_block_bootstrap_mean_ci",
     "classical_decompose",
+    "cscv_overfitting_test",
     "df_gls_test",
     "engle_granger_test",
     "fit_arima",

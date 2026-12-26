@@ -18,20 +18,21 @@ use so_stats::bootstrap_mean_with_plan;
 use so_tsa::{
     AcfResult, AdfResult, AdfTrend, ArEstimate, ArchLmResult, ArimaConfig, ArimaFit, ArimaModel,
     ArimaOrder, AutoArima, AutoArimaConfig, AutoArimaCriterion, BdsResult, BnsJumpTestResult,
-    CointRegConfig, CointRegFit, CointTrend, CriticalValues, DccConfig, DccGarch, DccGarchFit,
-    DecomposeKind, DecomposeResult, DfGlsResult, DfGlsTrend, DfmConfig, DfmFit, DynamicFactorModel,
-    EngleGrangerResult, EtsConfig, EtsError, EtsFit, EtsModel, EtsSeasonal, EtsSpec, EtsTrend,
-    ForecastResult, GarchConfig, GarchFit, GarchForecast, GarchModel, GrangerResult,
-    HamiltonFilterResult, HannanRissanenFit, InnovationDist, IrfBootstrapConfig, IrfResult,
-    JohansenDetOrder, JohansenResult, KalmanFilterResult, KalmanSmootherResult, KpssCriticalValues,
-    KpssResult, KpssTrend, LagSelection, LocalProjections, LocalProjectionsResult,
-    MarkovSwitchingConfig, MarkovSwitchingFit, MarkovSwitchingModel, McsConfig, McsResult, McsStat,
-    MeanSpec, MstlConfig, MstlResult, PhillipsOuliarisResult, PhillipsPerronResult, PoTestType,
-    SeasonalOrder, SpaConfig, SpaResult, SpectralDensity, StateInit, StateSpaceForecast,
-    StateSpaceSpec, StlConfig, SvarFit, SvarIdent, SvarModel, ThetaFit, ThetaModel, TimeMatrix,
-    TimeVector, TrendCycleResult, UcConfig, UcFit, UcLevel, UnobservedComponentsModel, VarFit,
-    VarForecast, VarModel, VarOrderSelection, VarTrend, VarianceRatioResult, VecmFit, VecmModel,
-    VolForecastMethod, VolSpec, ZaBreak, ZivotAndrewsResult,
+    CointRegConfig, CointRegFit, CointTrend, CriticalValues, CscvConfig, CscvMetric, CscvResult,
+    DccConfig, DccGarch, DccGarchFit, DecomposeKind, DecomposeResult, DfGlsResult, DfGlsTrend,
+    DfmConfig, DfmFit, DynamicFactorModel, EngleGrangerResult, EtsConfig, EtsError, EtsFit,
+    EtsModel, EtsSeasonal, EtsSpec, EtsTrend, ForecastResult, GarchConfig, GarchFit, GarchForecast,
+    GarchModel, GrangerResult, HamiltonFilterResult, HannanRissanenFit, InnovationDist,
+    IrfBootstrapConfig, IrfResult, JohansenDetOrder, JohansenResult, KalmanFilterResult,
+    KalmanSmootherResult, KpssCriticalValues, KpssResult, KpssTrend, LagSelection,
+    LocalProjections, LocalProjectionsResult, MarkovSwitchingConfig, MarkovSwitchingFit,
+    MarkovSwitchingModel, McsConfig, McsResult, McsStat, MeanSpec, MstlConfig, MstlResult,
+    PhillipsOuliarisResult, PhillipsPerronResult, PoTestType, SeasonalOrder, SpaConfig, SpaResult,
+    SpectralDensity, StateInit, StateSpaceForecast, StateSpaceSpec, StlConfig, SvarFit, SvarIdent,
+    SvarModel, ThetaFit, ThetaModel, TimeMatrix, TimeVector, TrendCycleResult, UcConfig, UcFit,
+    UcLevel, UnobservedComponentsModel, VarFit, VarForecast, VarModel, VarOrderSelection, VarTrend,
+    VarianceRatioResult, VecmFit, VecmModel, VolForecastMethod, VolSpec, ZaBreak,
+    ZivotAndrewsResult,
 };
 
 use crate::numpy_bridge::{
@@ -299,6 +300,16 @@ fn parse_mcs_stat(name: &str) -> PyResult<McsStat> {
         "max" | "tmax" => Ok(McsStat::Max),
         other => Err(PyValueError::new_err(format!(
             "invalid MCS stat `{other}` (expected 'range' or 'max')"
+        ))),
+    }
+}
+
+fn parse_cscv_metric(name: &str, ddof: usize) -> PyResult<CscvMetric> {
+    match name.to_ascii_lowercase().as_str() {
+        "mean" => Ok(CscvMetric::Mean),
+        "studentized" | "t_ratio" | "t-ratio" => Ok(CscvMetric::Studentized { ddof }),
+        other => Err(PyValueError::new_err(format!(
+            "invalid CSCV metric `{other}` (expected 'mean' or 'studentized')"
         ))),
     }
 }
@@ -3301,6 +3312,74 @@ fn model_confidence_set<'py>(
     Ok(out)
 }
 
+/// Combinatorially Symmetric Cross-Validation (CSCV) model-selection overfitting test.
+#[pyfunction]
+#[pyo3(signature = (scores, n_blocks = 16, metric = "mean", ddof = 1, max_combinations = None, oos_threshold = 0.0, seed = 42))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors CscvConfig fields plus metric/ddof options as Python keyword arguments"
+)]
+fn cscv_overfitting_test<'py>(
+    py: Python<'py>,
+    scores: &Bound<'py, PyAny>,
+    n_blocks: usize,
+    metric: &str,
+    ddof: usize,
+    max_combinations: Option<usize>,
+    oos_threshold: f64,
+    seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let sh = Array2F64::extract(scores)?;
+    let sref = sh.as_mat_ref()?;
+    let cfg = CscvConfig {
+        n_blocks,
+        metric: parse_cscv_metric(metric, ddof)?,
+        max_combinations,
+        oos_threshold,
+        seed,
+    };
+    let res: CscvResult = py
+        .detach(|| so_tsa::cscv_overfitting_test(sref, &cfg))
+        .map_err(so_err_to_py)?;
+    let out = PyDict::new(py);
+    out.set_item("p_overfit", res.p_overfit)?;
+    out.set_item("logit_mean", res.logit_mean)?;
+    out.set_item("logit_std", res.logit_std)?;
+    out.set_item("logit_median", res.logit_median)?;
+    out.set_item("logit_q05", res.logit_q05)?;
+    out.set_item("logit_q25", res.logit_q25)?;
+    out.set_item("logit_q75", res.logit_q75)?;
+    out.set_item("logit_q95", res.logit_q95)?;
+    out.set_item("degradation_slope", res.degradation_slope)?;
+    out.set_item("degradation_intercept", res.degradation_intercept)?;
+    out.set_item("prob_oos_below_threshold", res.prob_oos_below_threshold)?;
+    out.set_item("logits", vec_f64_to_pyarray1(py, res.logits))?;
+    out.set_item(
+        "relative_ranks",
+        vec_f64_to_pyarray1(py, res.relative_ranks),
+    )?;
+    out.set_item(
+        "selected_is_scores",
+        vec_f64_to_pyarray1(py, res.selected_is_scores),
+    )?;
+    out.set_item(
+        "selected_oos_scores",
+        vec_f64_to_pyarray1(py, res.selected_oos_scores),
+    )?;
+    out.set_item(
+        "selected_models",
+        vec_usize_to_pyarray1(py, res.selected_models)?,
+    )?;
+    out.set_item("n_combinations", res.n_combinations)?;
+    out.set_item("n_blocks", res.n_blocks)?;
+    out.set_item("block_len", res.block_len)?;
+    out.set_item("n_obs", res.n_obs)?;
+    out.set_item("n_models", res.n_models)?;
+    out.set_item("subsampled", res.subsampled)?;
+    out.set_item("oos_threshold", res.oos_threshold)?;
+    Ok(out)
+}
+
 // ============================================================================
 // Submodule registration
 // ============================================================================
@@ -3378,6 +3457,7 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(moving_block_bootstrap_mean_ci, &sub)?)?;
     sub.add_function(wrap_pyfunction!(spa_test, &sub)?)?;
     sub.add_function(wrap_pyfunction!(model_confidence_set, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(cscv_overfitting_test, &sub)?)?;
 
     parent.add_submodule(&sub)?;
     py.import("sys")?

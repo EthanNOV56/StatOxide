@@ -257,6 +257,10 @@ pub enum OptimStatus {
     LineSearchFailed,
     /// Iterate or objective stagnated at floating-point precision before reaching gradient tolerance.
     Stagnated,
+    /// Primal feasible set is empty (certified by Farkas dual ray or bound presolve).
+    PrimalInfeasible,
+    /// Objective is unbounded below on the feasible set (certified by a primal recession ray).
+    DualInfeasible,
 }
 
 /// Standard stopping and budget configuration shared across continuous optimizers.

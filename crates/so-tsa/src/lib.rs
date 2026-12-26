@@ -26,6 +26,7 @@
 pub mod arima;
 pub mod bootstrap_ts;
 pub mod coint;
+pub mod cscv;
 pub mod decomp;
 pub mod garch;
 pub mod regime;
@@ -48,6 +49,7 @@ pub use coint::{
     CointRegConfig, CointRegFit, CointTrend, PhillipsOuliarisResult, PoTestType, andrews_bandwidth,
     fit_ccr, fit_dols, fit_fmols, phillips_ouliaris_test,
 };
+pub use cscv::{CscvConfig, CscvMetric, CscvResult, cscv_overfitting_test};
 pub use decomp::{
     DecomposeKind, DecomposeResult, HamiltonFilterResult, MstlConfig, MstlResult, SpectralDensity,
     StlConfig, TrendCycleResult, bk_filter, cf_filter, classical_decompose, hamilton_filter,

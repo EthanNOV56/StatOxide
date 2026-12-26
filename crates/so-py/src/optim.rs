@@ -13,14 +13,15 @@ use std::cell::RefCell;
 use numpy::PyArray1;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyBool, PyDict};
 use so_core::{SoError, SoResult};
 use so_linalg::Mat;
 use so_optim::{
-    Bounds, CoordinateDescentConfig, DiffObjective, FiniteDiffObjective, FistaConfig,
-    GramSufficientStats, IpmConfig, LbfgsConfig, LeastSquaresObjective, LevenbergMarquardtConfig,
-    NelderMeadConfig, OptimConfig, OptimResult, OptimStatus, PowellConfig, ScalarObjective,
-    TrustRegionConfig, TwiceDiffObjective,
+    AdmmQpConfig, AdmmWarmStart, Bounds, CoordinateDescentConfig, DiffObjective,
+    FiniteDiffObjective, FistaConfig, GramSufficientStats, IpmConfig, LbfgsConfig,
+    LeastSquaresObjective, LevenbergMarquardtConfig, LogBarrierQpConfig, NelderMeadConfig,
+    OptimConfig, OptimResult, OptimStatus, PowellConfig, ScalarObjective, TrustRegionConfig,
+    TwiceDiffObjective,
 };
 
 use crate::numpy_bridge::{
@@ -304,6 +305,8 @@ fn optim_status_str(status: OptimStatus) -> &'static str {
         OptimStatus::MaxIterations => "max_iterations",
         OptimStatus::LineSearchFailed => "line_search_failed",
         OptimStatus::Stagnated => "stagnated",
+        OptimStatus::PrimalInfeasible => "primal_infeasible",
+        OptimStatus::DualInfeasible => "dual_infeasible",
     }
 }
 
@@ -987,6 +990,11 @@ fn minimize_levenberg_marquardt<'py>(
 
 fn extract_box_bound_array<'py>(obj: &Bound<'py, PyAny>, dim: usize) -> PyResult<Array1F64<'py>> {
     reject_numpy_masked(obj, "bound")?;
+    if obj.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(
+            "expected a scalar float or 1D float64 NumPy array / numeric sequence for box bound (not bool)",
+        ));
+    }
     if let Ok(arr) = Array1F64::extract(obj) {
         return Ok(arr);
     }
@@ -1510,6 +1518,268 @@ fn solve_non_negative_gram_ridge_active_set<'py>(
     Ok(vec_f64_to_pyarray1(py, coef))
 }
 
+fn extract_admm_warm_start(obj: &Bound<'_, PyAny>) -> PyResult<AdmmWarmStart> {
+    let dict = obj.cast::<PyDict>().map_err(|_| {
+        PyTypeError::new_err(
+            "`warm_start` must be a dict with keys 'x', 'z_box', 'z_lin', 'y_box', 'y_lin' (or empty dict)",
+        )
+    })?;
+    if dict.is_empty() {
+        return Ok(AdmmWarmStart::default());
+    }
+    let get_vec = |key: &str| -> PyResult<Vec<f64>> {
+        let item = dict.get_item(key)?.ok_or_else(|| {
+            PyValueError::new_err(format!("`warm_start` dict missing required key '{key}'"))
+        })?;
+        Ok(Array1F64::extract(&item)?.as_slice()?.to_vec())
+    };
+    Ok(AdmmWarmStart {
+        x: get_vec("x")?,
+        z_box: get_vec("z_box")?,
+        z_lin: get_vec("z_lin")?,
+        y_box: get_vec("y_box")?,
+        y_lin: get_vec("y_lin")?,
+    })
+}
+
+/// Solve a composite convex quadratic program with low-rank-plus-diagonal curvature,
+/// separable $L_1$ center regularization, coordinate box bounds, and linear band constraints
+/// via over-relaxed Woodbury-ADMM.
+///
+/// Minimizes $\frac{1}{2} x^\top (\operatorname{diag}(d_Q) + \gamma B^\top B) x + c^\top x
+/// + \sum_i \lambda_i |x_i - x_{0,i}|$ subject to $l_b \le x \le u_b$ and $l_A \le A x \le u_A$.
+///
+/// Note on sign convention: `c` is the linear **cost** $+c^\top x$ (matching `solve_qp` and
+/// `solve_lp`); to maximize $\mu^\top x - \frac{1}{2} x^\top Q x$, pass `c = -mu`.
+/// `l1_weight` accepts either a scalar float or a 1D float64 array of coordinate-wise weights.
+#[pyfunction]
+#[pyo3(signature = (
+    diag_q,
+    c,
+    low_rank_b = None,
+    gamma = 1.0,
+    l1_weight = None,
+    l1_center = None,
+    lb = None,
+    ub = None,
+    a_mat = None,
+    a_lo = None,
+    a_hi = None,
+    rho = None,
+    alpha_relax = 1.6,
+    tol = 1e-7,
+    max_iter = 1200,
+    adaptive_rho = true,
+    warm_start = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches canonical composite Woodbury-ADMM QP problem surface"
+)]
+fn solve_woodbury_admm_qp<'py>(
+    py: Python<'py>,
+    diag_q: &Bound<'py, PyAny>,
+    c: &Bound<'py, PyAny>,
+    low_rank_b: Option<&Bound<'py, PyAny>>,
+    gamma: f64,
+    l1_weight: Option<&Bound<'py, PyAny>>,
+    l1_center: Option<&Bound<'py, PyAny>>,
+    lb: Option<&Bound<'py, PyAny>>,
+    ub: Option<&Bound<'py, PyAny>>,
+    a_mat: Option<&Bound<'py, PyAny>>,
+    a_lo: Option<&Bound<'py, PyAny>>,
+    a_hi: Option<&Bound<'py, PyAny>>,
+    rho: Option<f64>,
+    alpha_relax: f64,
+    tol: f64,
+    max_iter: usize,
+    adaptive_rho: bool,
+    warm_start: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dq_holder = Array1F64::extract(diag_q)?;
+    let c_holder = Array1F64::extract(c)?;
+    let dq_slice = dq_holder.as_slice()?;
+    let c_slice = c_holder.as_slice()?;
+    let n = dq_slice.len();
+
+    let b_holder = match low_rank_b {
+        Some(b) => Some(Array2F64::extract(b)?),
+        None => None,
+    };
+    let b_ref = match &b_holder {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+
+    let (l1_scalar, l1_factors) = match l1_weight {
+        None => (0.0_f64, None),
+        Some(obj) => {
+            reject_numpy_masked(obj, "l1_weight")?;
+            if obj.is_instance_of::<PyBool>() {
+                return Err(PyTypeError::new_err(
+                    "`l1_weight` must be None, a scalar float, or a 1D float64 array (not bool)",
+                ));
+            }
+            if let Ok(arr) = Array1F64::extract(obj) {
+                (1.0_f64, Some(arr.as_slice()?.to_vec()))
+            } else if let Ok(scalar) = obj.extract::<f64>() {
+                (scalar, None)
+            } else {
+                return Err(PyTypeError::new_err(
+                    "`l1_weight` must be None, a scalar float, or a 1D float64 array",
+                ));
+            }
+        }
+    };
+
+    let x0_holder = match l1_center {
+        Some(x0) => Some(Array1F64::extract(x0)?),
+        None => None,
+    };
+    let x0_slice = match &x0_holder {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+
+    let lb_holder = match lb {
+        Some(obj) => extract_box_bound_array(obj, n)?,
+        None => Array1F64::Owned(vec![f64::NEG_INFINITY; n]),
+    };
+    let ub_holder = match ub {
+        Some(obj) => extract_box_bound_array(obj, n)?,
+        None => Array1F64::Owned(vec![f64::INFINITY; n]),
+    };
+    let lb_slice = lb_holder.as_slice()?;
+    let ub_slice = ub_holder.as_slice()?;
+
+    let a_holder = match a_mat {
+        Some(a) => Some(Array2F64::extract(a)?),
+        None => None,
+    };
+    let a_ref = match &a_holder {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+    if a_ref.is_none() && (a_lo.is_some() || a_hi.is_some()) {
+        return Err(so_err_to_py(SoError::InvalidInput(
+            "solve_woodbury_admm_qp: `a_lo`/`a_hi` provided while `a_mat` is None".to_owned(),
+        )));
+    }
+    let m = a_ref.map_or(0, |a| a.nrows());
+    let a_lo_holder = match a_lo {
+        Some(obj) => Some(extract_box_bound_array(obj, m)?),
+        None => None,
+    };
+    let a_hi_holder = match a_hi {
+        Some(obj) => Some(extract_box_bound_array(obj, m)?),
+        None => None,
+    };
+    let a_lo_slice = match &a_lo_holder {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+    let a_hi_slice = match &a_hi_holder {
+        Some(h) => Some(h.as_slice()?),
+        None => None,
+    };
+
+    let mut ws = match warm_start {
+        Some(obj) => extract_admm_warm_start(obj)?,
+        None => AdmmWarmStart::default(),
+    };
+
+    let cfg = AdmmQpConfig {
+        rho,
+        alpha_relax,
+        tol,
+        max_iter,
+        adaptive_rho,
+        l1_penalty_factors: l1_factors,
+    };
+
+    let res = py
+        .detach(|| {
+            so_optim::solve_woodbury_admm_qp(
+                dq_slice,
+                b_ref,
+                gamma,
+                c_slice,
+                l1_scalar,
+                x0_slice,
+                lb_slice,
+                ub_slice,
+                a_ref,
+                a_lo_slice,
+                a_hi_slice,
+                &cfg,
+                Some(&mut ws),
+            )
+        })
+        .map_err(so_err_to_py)?;
+
+    let out = PyDict::new(py);
+    out.set_item("x", vec_f64_to_pyarray1(py, res.x))?;
+    out.set_item("objective", res.objective)?;
+    out.set_item("primal_residual", res.primal_residual)?;
+    out.set_item("dual_residual", res.dual_residual)?;
+    out.set_item("max_constraint_violation", res.max_constraint_violation)?;
+    out.set_item("iterations", res.iterations)?;
+    out.set_item("converged", res.converged)?;
+    out.set_item("status", optim_status_str(res.status))?;
+    if ws.x.is_empty() {
+        out.set_item("warm_start", py.None())?;
+    } else {
+        let ws_dict = PyDict::new(py);
+        ws_dict.set_item("x", vec_f64_to_pyarray1(py, ws.x))?;
+        ws_dict.set_item("z_box", vec_f64_to_pyarray1(py, ws.z_box))?;
+        ws_dict.set_item("z_lin", vec_f64_to_pyarray1(py, ws.z_lin))?;
+        ws_dict.set_item("y_box", vec_f64_to_pyarray1(py, ws.y_box))?;
+        ws_dict.set_item("y_lin", vec_f64_to_pyarray1(py, ws.y_lin))?;
+        out.set_item("warm_start", ws_dict)?;
+    }
+    Ok(out)
+}
+
+/// Solve the strictly convex quadratic-plus-log-barrier optimization problem
+/// $\min_{y > 0} \frac{1}{2} y^\top Q y - \sum_i b_i \ln y_i$ via dyadic-equilibrated
+/// Spinu damped Newton with Roncalli cancellation-free CCD fallback.
+#[pyfunction]
+#[pyo3(signature = (q, b, tol = 1e-10, max_newton_iter = 100, max_ccd_iter = 5000))]
+fn solve_log_barrier_qp<'py>(
+    py: Python<'py>,
+    q: &Bound<'py, PyAny>,
+    b: &Bound<'py, PyAny>,
+    tol: f64,
+    max_newton_iter: usize,
+    max_ccd_iter: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let q_holder = Array2F64::extract(q)?;
+    let b_holder = Array1F64::extract(b)?;
+    let q_ref = q_holder.as_mat_ref()?;
+    let b_slice = b_holder.as_slice()?;
+    let cfg = LogBarrierQpConfig {
+        tol,
+        max_newton_iter,
+        max_ccd_iter,
+    };
+
+    let res = py
+        .detach(|| so_optim::solve_log_barrier_qp(q_ref, b_slice, &cfg))
+        .map_err(so_err_to_py)?;
+
+    let out = PyDict::new(py);
+    out.set_item("y", vec_f64_to_pyarray1(py, res.y))?;
+    out.set_item("weights", vec_f64_to_pyarray1(py, res.weights))?;
+    out.set_item("contributions", vec_f64_to_pyarray1(py, res.contributions))?;
+    out.set_item("objective", res.objective)?;
+    out.set_item("max_kkt_error", res.max_kkt_error)?;
+    out.set_item("iterations", res.iterations)?;
+    out.set_item("converged", res.converged)?;
+    out.set_item("used_ccd_fallback", res.used_ccd_fallback)?;
+    out.set_item("status", optim_status_str(res.status))?;
+    Ok(out)
+}
+
 /// Register the `optim` submodule on `parent`.
 pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(py, "optim")?;
@@ -1538,6 +1808,8 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(solve_lp, &sub)?)?;
     sub.add_function(wrap_pyfunction!(solve_quantile_lp, &sub)?)?;
     sub.add_function(wrap_pyfunction!(solve_qp, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(solve_woodbury_admm_qp, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(solve_log_barrier_qp, &sub)?)?;
     parent.add_submodule(&sub)?;
     py.import("sys")?
         .getattr("modules")?

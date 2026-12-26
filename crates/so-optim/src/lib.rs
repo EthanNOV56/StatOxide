@@ -24,6 +24,11 @@
 //!   and exact Duchi $O(p \log p)$ simplex projection.
 //! - [`ipm`]: Mehrotra predictor-corrector primal-dual interior-point methods for
 //!   LP, Quantile Regression LP (Portnoy–Koenker bounded dual), and Convex QP.
+//! - [`admm_qp`]: Over-relaxed Woodbury-ADMM solver for composite convex QPs with
+//!   low-rank-plus-diagonal curvature, separable $L_1$ center regularization, box
+//!   bounds, and linear band constraints.
+//! - [`log_barrier_qp`]: Dyadic-equilibrated Spinu damped Newton + Roncalli CCD
+//!   solver for strictly convex quadratic-plus-log-barrier problems on $\mathbb{R}^n_{>0}$.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -40,16 +45,19 @@
     )
 )]
 
+pub mod admm_qp;
 pub mod ipm;
 pub mod irls;
 pub mod lbfgs;
 pub mod line_search;
+pub mod log_barrier_qp;
 pub mod newton;
 pub mod proximal;
 pub mod root1d;
 pub mod simplex;
 pub mod traits;
 
+pub use admm_qp::{AdmmQpConfig, AdmmQpResult, AdmmWarmStart, solve_woodbury_admm_qp};
 pub use ipm::{
     IpmConfig, LpResult, QpResult, QuantileLpResult, solve_lp, solve_qp, solve_quantile_lp,
 };
@@ -59,6 +67,7 @@ pub use line_search::{
     ArmijoConfig, LineSearchPoint, LineSearchResult, WolfeConfig, armijo_backtracking,
     strong_wolfe_line_search,
 };
+pub use log_barrier_qp::{LogBarrierQpConfig, LogBarrierQpResult, solve_log_barrier_qp};
 pub use newton::{
     LeastSquaresObjective, LevenbergMarquardtConfig, TrustRegionConfig,
     minimize_levenberg_marquardt, minimize_trust_region_ncg,

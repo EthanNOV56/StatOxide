@@ -180,6 +180,32 @@ def solve_qp(
     tol: float = 1e-10,
     max_iter: int = 200,
 ) -> dict[str, Any]: ...
+def solve_woodbury_admm_qp(
+    diag_q: Any,
+    c: Any,
+    low_rank_b: Any | None = None,
+    gamma: float = 1.0,
+    l1_weight: Any | None = None,
+    l1_center: Any | None = None,
+    lb: Any | None = None,
+    ub: Any | None = None,
+    a_mat: Any | None = None,
+    a_lo: Any | None = None,
+    a_hi: Any | None = None,
+    rho: float | None = None,
+    alpha_relax: float = 1.6,
+    tol: float = 1e-7,
+    max_iter: int = 1200,
+    adaptive_rho: bool = True,
+    warm_start: dict[str, Any] | None = None,
+) -> dict[str, Any]: ...
+def solve_log_barrier_qp(
+    q: Any,
+    b: Any,
+    tol: float = 1e-10,
+    max_newton_iter: int = 100,
+    max_ccd_iter: int = 5000,
+) -> dict[str, Any]: ...
 
 __all__ = [
     "brent_min",
@@ -200,8 +226,10 @@ __all__ = [
     "solve_elastic_net_gram_cd",
     "solve_elastic_net_gram_path",
     "solve_elastic_net_path",
+    "solve_log_barrier_qp",
     "solve_lp",
     "solve_non_negative_gram_ridge_active_set",
     "solve_qp",
     "solve_quantile_lp",
+    "solve_woodbury_admm_qp",
 ]

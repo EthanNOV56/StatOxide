@@ -4,8 +4,9 @@ use std::hint::black_box;
 use so_core::SoRng;
 use so_linalg::{Mat, MatRef, mat_ref_col_major, mat_ref_row_major, mat_to_row_major};
 use so_tsa::{
-    ArimaConfig, ArimaModel, ArimaOrder, GarchConfig, GarchModel, SeasonalOrder, StateInit,
-    StateSpaceSpec, StlConfig, VarModel, VarTrend, kalman_filter, kalman_smoother, stl_decompose,
+    ArimaConfig, ArimaModel, ArimaOrder, CscvConfig, CscvMetric, GarchConfig, GarchModel,
+    SeasonalOrder, StateInit, StateSpaceSpec, StlConfig, VarModel, VarTrend, cscv_overfitting_test,
+    kalman_filter, kalman_smoother, stl_decompose,
 };
 
 use crate::harness::{BenchCaseResult, RunConfig, run_case};
@@ -323,9 +324,111 @@ fn bench_stl_decompose_seasonal(cfg: &RunConfig) -> Result<Option<BenchCaseResul
     )
 }
 
+fn make_cscv_scores(t_len: usize, n_models: usize, seed: u64) -> Mat<f64> {
+    let mut rng = SoRng::seed(seed);
+    Mat::from_fn(t_len, n_models, |_, j| {
+        let z = rng.standard_normal();
+        if j == 0 { 1.25 + z } else { z }
+    })
+}
+
+fn bench_cscv_studentized_col_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (t_len, n_models, n_blocks, expected_c) = if cfg.quick {
+        (504, 32, 12, 924)
+    } else {
+        (1_024, 64, 16, 12_870)
+    };
+    let scores_mat = make_cscv_scores(t_len, n_models, 606);
+    let scores_col_buf = mat_to_col_major(scores_mat.as_ref());
+    let scores_col =
+        mat_ref_col_major(&scores_col_buf, t_len, n_models).map_err(|e| e.to_string())?;
+    let cscv_cfg = CscvConfig {
+        n_blocks,
+        metric: CscvMetric::studentized(),
+        max_combinations: None,
+        oos_threshold: 0.0,
+        seed: 42,
+    };
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 7) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "cscv_studentized_col_major",
+        warmup,
+        iters,
+        || {
+            let res = cscv_overfitting_test(black_box(scores_col), &cscv_cfg)
+                .map_err(|e| e.to_string())?;
+            if res.n_combinations != expected_c
+                || !res.p_overfit.is_finite()
+                || !res.logit_median.is_finite()
+                || res.p_overfit > 0.01
+            {
+                return Err(format!(
+                    "cscv_studentized_col_major accuracy failed: c={}, p_overfit={}",
+                    res.n_combinations, res.p_overfit
+                ));
+            }
+            Ok(Some(res.p_overfit))
+        },
+    )
+}
+
+fn bench_cscv_studentized_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (t_len, n_models, n_blocks) = if cfg.quick {
+        (504, 32, 12)
+    } else {
+        (1_024, 64, 16)
+    };
+    let scores_mat = make_cscv_scores(t_len, n_models, 606);
+    let scores_row_buf = mat_to_row_major(scores_mat.as_ref());
+    let scores_row =
+        mat_ref_row_major(&scores_row_buf, t_len, n_models).map_err(|e| e.to_string())?;
+    let cscv_cfg = CscvConfig {
+        n_blocks,
+        metric: CscvMetric::studentized(),
+        max_combinations: None,
+        oos_threshold: 0.0,
+        seed: 42,
+    };
+    let ref_res =
+        cscv_overfitting_test(scores_mat.as_ref(), &cscv_cfg).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 7) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "cscv_studentized_row_major",
+        warmup,
+        iters,
+        || {
+            let res = cscv_overfitting_test(black_box(scores_row), &cscv_cfg)
+                .map_err(|e| e.to_string())?;
+            let mut layout_diff = (res.p_overfit - ref_res.p_overfit)
+                .abs()
+                .max((res.logit_mean - ref_res.logit_mean).abs())
+                .max((res.logit_std - ref_res.logit_std).abs())
+                .max((res.degradation_slope - ref_res.degradation_slope).abs())
+                .max((res.degradation_intercept - ref_res.degradation_intercept).abs());
+            for (&a, &b) in res.logits.iter().zip(ref_res.logits.iter()) {
+                layout_diff = layout_diff.max((a - b).abs());
+            }
+            if !layout_diff.is_finite() || layout_diff > 1e-14 {
+                return Err(format!(
+                    "cscv_studentized_row_major layout parity failed: diff={layout_diff:.3e}"
+                ));
+            }
+            Ok(Some(layout_diff))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [CaseFn; 7] = [
+    let cases: [CaseFn; 9] = [
         bench_kalman_filter_smoother,
         bench_arima_101_mle,
         bench_garch_11_mle,
@@ -333,6 +436,8 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         bench_var_p4_col_major,
         bench_var_p4_row_major,
         bench_stl_decompose_seasonal,
+        bench_cscv_studentized_col_major,
+        bench_cscv_studentized_row_major,
     ];
     let mut results = Vec::with_capacity(cases.len());
     for func in cases {

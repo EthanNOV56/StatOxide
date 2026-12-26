@@ -21,7 +21,7 @@ Every design note follows five core sections:
 > [!NOTE]
 > **16 Algorithm Design Notes (`0.4.0`–`0.7.0`):** All **7 Tier 1 Kernel (`kernel/`)** design notes (including `so-infer` influence functions &amp; multi-stage pullbacks) and all **9 Tier 2 Modeling Domain (`domain/`)** design notes are authored, implemented, and verified against **607** full-suite live external oracle tests and **V1–V18** adversarial boundaries.
 
-### Tier 1 — Kernel (`kernel/`, 7 Notes)
+### Tier 1 — Kernel (`kernel/`, 7 Notes + 2 Standalone Primitives)
 
 | Topic | Crate | Design Note | Wave / Track | Status |
 | :--- | :--- | :--- | :---: | :--- |
@@ -29,11 +29,13 @@ Every design note follows five core sections:
 | Rank-Revealing Decompositions, Matrix Equations, Banded/Sparse Cholesky &amp; CG-Accelerated HDFE | `so-linalg` | [kernel/hdfe-and-decompositions.md](kernel/hdfe-and-decompositions.md) | W1 / P3B / V14 / ADR-004 | **Shipped (`0.7.0`, `LinearSpan 0.1.4`)** |
 | Dual/Hyper-Dual Arithmetic, Static Compiled Reverse-Mode AD, Cholesky Pullback &amp; Forward-over-Reverse HVP | `so-autodiff` | [kernel/autodiff-graph.md](kernel/autodiff-graph.md) | W1 | **Shipped (`0.4.0`)** |
 | Optimization Solvers: Strong Wolfe, L-BFGS-B, Trust-Region Newton-CG, QR-IRLS, Strong-Rules CD, FISTA &amp; Mehrotra IPM LP/QP | `so-optim` | [kernel/optimization-solvers.md](kernel/optimization-solvers.md) | W1 | **Shipped (`0.4.0`)** |
+| Over-Relaxed Woodbury-ADMM Composite Convex QP (`solve_woodbury_admm_qp`) | `so-optim` | [woodbury_admm_qp.md](woodbury_admm_qp.md) | Stage 1C | **Implemented &amp; Verified** |
+| Strictly Convex Quadratic-Plus-Log-Barrier Solver (`solve_log_barrier_qp`) | `so-optim` | [log_barrier_qp.md](log_barrier_qp.md) | Stage 1C | **Implemented &amp; Verified** |
 | Wilkinson–Rogers Formula Algebra, Orthogonal Contrasts &amp; QR-Projected Natural Cubic Splines | `so-formula` | [kernel/formula-and-splines.md](kernel/formula-and-splines.md) | W1 | **Shipped (`0.4.0`)** |
 | Tail-Accurate Distributions, Exact Samplers, Matrix-Variate Priors &amp; Unconstrained Bijector Jacobians | `so-dist` | [kernel/distributions-and-bijectors.md](kernel/distributions-and-bijectors.md) | W1 | **Shipped (`0.4.0`)** |
 | First-Order Influence Functions, Multi-Stage Pullbacks, Composable HAC &amp; Paired Resampling | `so-infer` | [kernel/influence-functions.md](kernel/influence-functions.md) | ADR-003 | **Shipped (`0.5.0`–`0.6.0`)** |
 
-### Tier 2 — Modeling Domains (`domain/`, 9 Notes)
+### Tier 2 — Modeling Domains (`domain/`, 9 Notes + 1 Standalone Primitive)
 
 | Topic | Crate | Design Note | Wave | Status |
 | :--- | :--- | :--- | :---: | :--- |
@@ -41,6 +43,7 @@ Every design note follows five core sections:
 | Regression, Unified Sandwich/Cluster/CR2 & Wild Bootstrap Inference, Mixed-Effects, Debiased Lasso & Smoothing Splines/GAM | `so-reg` | [domain/regression-and-inference.md](domain/regression-and-inference.md) | W2 | **Shipped (`0.4.0`)** |
 | Panel HDFE/RE/Dynamic GMM, IV (2SLS/LIML/GMM/CUE/JIVE/UJIVE), SUR/3SLS/Fama–MacBeth, Staggered DiD (CS/SA/BJS)/HonestDiD, SCM/SDID/ASCM & CCT RDD/CJM Density | `so-panel` | [domain/panel-and-quasi-experiments.md](domain/panel-and-quasi-experiments.md) | W3 | **Shipped (`0.4.0`)** |
 | Unit-Root/Cointegration Tests, STL/HP/Spectral, Durbin–Koopman State-Space, SARIMAX/ETS, VAR/SVAR/Johansen VECM/LP, Markov Switching, GARCH/DCC/RV & SPA/MCS | `so-tsa` | [domain/tsa-statespace-and-garch.md](domain/tsa-statespace-and-garch.md) | W3 | **Shipped (`0.4.0`)** |
+| Combinatorially Symmetric Cross-Validation (`cscv_overfitting_test`) | `so-tsa` | [cscv.md](cscv.md) | Stage 1C | **Implemented &amp; Verified** |
 | Generalized Random Forests, Honest Forests & 256-Bin Histogram GBDT | `so-learners` | [domain/grf-and-hist-gbdt.md](domain/grf-and-hist-gbdt.md) | W4 / ADR-004 | **Shipped (`0.7.0`, `ArborSum 0.2.1`)** |
 | Causal Identification (`do`-Calculus / Shpitser–Pearl ID), Sensitivity Analysis, DoubleML, EconML & Optimal Policy Trees | `so-causal` | [domain/causal-identification-dml-econml.md](domain/causal-identification-dml-econml.md) | W4 | **Shipped (`0.4.0`)** |
 | Survival Analysis: Non-Parametric Estimators, Cox PH (Efron/Breslow/Exact), Parametric AFT, Royston–Parmar Splines & Competing Risks | `so-survival` | [domain/survival-cox-aft-competing-risks.md](domain/survival-cox-aft-competing-risks.md) | W5 | **Shipped (`0.4.0`)** |
