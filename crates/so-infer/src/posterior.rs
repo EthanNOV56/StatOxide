@@ -2810,4 +2810,65 @@ mod tests {
             Err(SoError::NonFiniteInput { index: 2, .. })
         ));
     }
+
+    #[test]
+    fn posterior_matrix_diagnostics_row_major_matches_col_major_zero_copy() {
+        use so_linalg::{mat_ref_col_major, mat_ref_row_major, mat_to_row_major};
+
+        let n_chains = 4_usize;
+        let n_draws = 120_usize;
+        let mut draws_rm = vec![0.0_f64; n_chains * n_draws];
+        for c in 0..n_chains {
+            let mut cur = (c as f64 - 1.5) * 0.25;
+            for d in 0..n_draws {
+                let df = d as f64;
+                let cf = (c + 1) as f64;
+                cur =
+                    0.55 * cur + 0.7 * (df * 0.29 + cf * 0.91).sin() + 0.3 * (df * 0.13 - cf).cos();
+                draws_rm[c * n_draws + d] = cur;
+            }
+        }
+        let mut draws_cm = vec![0.0_f64; n_chains * n_draws];
+        for d in 0..n_draws {
+            for c in 0..n_chains {
+                draws_cm[d * n_chains + c] = draws_rm[c * n_draws + d];
+            }
+        }
+
+        let rm_view = mat_ref_row_major(&draws_rm, n_chains, n_draws).unwrap();
+        let cm_view = mat_ref_col_major(&draws_cm, n_chains, n_draws).unwrap();
+        let rm_slice = rm_view.try_as_row_major_slice().unwrap();
+        let cm_as_rm = mat_to_row_major(cm_view);
+        assert_eq!(rm_slice, cm_as_rm.as_slice());
+
+        let rhat_rm = PosteriorEstimate::r_hat_matrix(rm_slice, n_chains, n_draws).unwrap();
+        let rhat_cm = PosteriorEstimate::r_hat_matrix(&cm_as_rm, n_chains, n_draws).unwrap();
+        assert!(rhat_rm.is_finite() && rhat_rm > 0.95 && rhat_rm < 1.25);
+        assert_eq!(rhat_rm.to_bits(), rhat_cm.to_bits());
+
+        let ess_b_rm = PosteriorEstimate::ess_bulk_matrix(rm_slice, n_chains, n_draws).unwrap();
+        let ess_b_cm = PosteriorEstimate::ess_bulk_matrix(&cm_as_rm, n_chains, n_draws).unwrap();
+        assert!(ess_b_rm.is_finite() && ess_b_rm > 0.0);
+        assert_eq!(ess_b_rm.to_bits(), ess_b_cm.to_bits());
+
+        let ess_t_rm = PosteriorEstimate::ess_tail_matrix(rm_slice, n_chains, n_draws).unwrap();
+        let ess_t_cm = PosteriorEstimate::ess_tail_matrix(&cm_as_rm, n_chains, n_draws).unwrap();
+        assert!(ess_t_rm.is_finite() && ess_t_rm > 0.0);
+        assert_eq!(ess_t_rm.to_bits(), ess_t_cm.to_bits());
+
+        let ess_basic_rm = ess_basic_matrix(rm_slice, n_chains, n_draws).unwrap();
+        let ess_basic_cm = ess_basic_matrix(&cm_as_rm, n_chains, n_draws).unwrap();
+        assert!(ess_basic_rm.is_finite() && ess_basic_rm > 0.0);
+        assert_eq!(ess_basic_rm.to_bits(), ess_basic_cm.to_bits());
+
+        let mcse_m_rm = PosteriorEstimate::mcse_mean_matrix(rm_slice, n_chains, n_draws).unwrap();
+        let mcse_m_cm = PosteriorEstimate::mcse_mean_matrix(&cm_as_rm, n_chains, n_draws).unwrap();
+        assert!(mcse_m_rm.is_finite() && mcse_m_rm > 0.0);
+        assert_eq!(mcse_m_rm.to_bits(), mcse_m_cm.to_bits());
+
+        let mcse_s_rm = PosteriorEstimate::mcse_sd_matrix(rm_slice, n_chains, n_draws).unwrap();
+        let mcse_s_cm = PosteriorEstimate::mcse_sd_matrix(&cm_as_rm, n_chains, n_draws).unwrap();
+        assert!(mcse_s_rm.is_finite() && mcse_s_rm > 0.0);
+        assert_eq!(mcse_s_rm.to_bits(), mcse_s_cm.to_bits());
+    }
 }

@@ -13,6 +13,7 @@ Cross-validates StatOxide live against:
 
 from __future__ import annotations
 
+import inspect
 import json
 import shutil
 import subprocess
@@ -22,6 +23,7 @@ import numpy as np
 import polars as pl
 import pyarrow as pa
 import pytest
+import scipy
 import statsmodels.api as sm
 import statsmodels.stats.diagnostic as smd
 from scipy import stats as sp_stats
@@ -288,10 +290,17 @@ def test_stats_t_tests_variance_tests_and_anova_vs_scipy() -> None:
         _assert_close(rp["statistic"], float(sp_p.statistic), rtol=1e-13)
         _assert_close(rp["p_value"], float(sp_p.pvalue), rtol=1e-12)
 
+    scipy_ver = tuple(int(part) for part in scipy.__version__.split(".")[:2])
     groups = [x, y, z]
     for center in ("mean", "median", "trimmed"):
         rl = so.stats.levene_test(groups, center=center, proportiontocut=0.1)
-        sl = sp_stats.levene(*groups, center=center, proportiontocut=0.1)
+        if center == "trimmed" and scipy_ver < (1, 16):
+            # SciPy < 1.16 trimmed observations via trimboth() instead of computing
+            # |X_ij - trim_mean(X_i)| on all observations (fixed in SciPy 1.16, gh-17761).
+            z_groups = [np.abs(g - sp_stats.trim_mean(g, 0.1)) for g in groups]
+            sl = sp_stats.f_oneway(*z_groups)
+        else:
+            sl = sp_stats.levene(*groups, center=center, proportiontocut=0.1)
         _assert_close(rl["statistic"], float(sl.statistic), rtol=1e-12)
         _assert_close(rl["p_value"], float(sl.pvalue), rtol=1e-11)
 
@@ -396,7 +405,10 @@ def test_stats_normality_and_gof_vs_scipy() -> None:
     _assert_close(dp_so["p_value"], float(dp_sp.pvalue), rtol=1e-11)
 
     ad_so = so.stats.anderson_darling_normal(x)
-    ad_sp = sp_stats.anderson(x, dist="norm", method="interpolate")
+    if "method" in inspect.signature(sp_stats.anderson).parameters:
+        ad_sp = sp_stats.anderson(x, dist="norm", method="interpolate")
+    else:
+        ad_sp = sp_stats.anderson(x, dist="norm")
     _assert_close(ad_so["statistic"], float(ad_sp.statistic), rtol=1e-12)
     assert 0.0 <= ad_so["p_value"] <= 1.0
 

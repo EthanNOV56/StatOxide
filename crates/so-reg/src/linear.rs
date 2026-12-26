@@ -2923,7 +2923,24 @@ pub(crate) fn try_equilibrated_cholesky_ls(
         return Ok(None);
     }
 
-    let pass1 = run_ols_pass1(a, b, false)?;
+    // Exact power-of-two response scaling preserves 0-ULP mantissas and keeps
+    // extreme-scale responses (subnormal or > 1e130) on the Cholesky fast path
+    // instead of prematurely falling back to QR.
+    let y_max = inf_norm(b);
+    let y_exp = if y_max.is_finite() && y_max > 0.0 && (y_max < 1e-120 || y_max > 1e130) {
+        pow2_exponent(y_max)
+    } else {
+        0
+    };
+    let b_scaled_buf: Vec<f64>;
+    let b_work: &[f64] = if y_exp != 0 {
+        b_scaled_buf = b.iter().map(|&v| scale_by_pow2_exp(v, -y_exp)).collect();
+        &b_scaled_buf
+    } else {
+        b
+    };
+
+    let pass1 = run_ols_pass1(a, b_work, false)?;
     let Some((gram, projected)) = pass1.gram_and_xty else {
         return Ok(None);
     };
@@ -2934,10 +2951,21 @@ pub(crate) fn try_equilibrated_cholesky_ls(
         return Ok(None);
     };
 
-    if needs_compensated_refinement(&eq_chol, &coefficients, &projected, b)
-        && refine_equilibrated_cholesky_ls(&eq_chol, a, b, &mut coefficients)?.is_none()
+    if (y_exp != 0 || needs_compensated_refinement(&eq_chol, &coefficients, &projected, b_work))
+        && refine_equilibrated_cholesky_ls(&eq_chol, a, b_work, &mut coefficients)?.is_none()
     {
         return Ok(None);
+    }
+
+    if y_exp != 0 {
+        for c in &mut coefficients {
+            let significant = c.abs() > 1e-12;
+            let rescaled = scale_by_pow2_exp(*c, y_exp);
+            if !rescaled.is_finite() || (significant && rescaled == 0.0) {
+                return Ok(None);
+            }
+            *c = rescaled;
+        }
     }
 
     let Some(xtx_pinv) = eq_chol.inverse() else {

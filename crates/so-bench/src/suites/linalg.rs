@@ -4,9 +4,9 @@ use std::hint::black_box;
 
 use so_core::SoRng;
 use so_linalg::{
-    CholeskySolver, ColPivQrSolver, HdfeSpec, Mat, MatRef, SparseCsc, SvdSolver,
-    col_ref_from_slice, frobenius_norm, gram_xtx, mat_ref_col_major, mat_ref_row_major,
-    mat_to_row_major, max_asymmetry, solve_banded_spd,
+    CholeskySolver, ColPivQrSolver, HdfeSpec, LuSolver, Mat, MatRef, SparseCsc, SvdSolver,
+    SymEigSolver, col_ref_from_slice, frobenius_norm, gram_xtx, mat_ref_col_major,
+    mat_ref_row_major, mat_to_row_major, max_asymmetry, solve_banded_spd,
 };
 
 use crate::harness::{BenchCaseResult, RunConfig, matches_filter, run_case};
@@ -461,9 +461,93 @@ fn bench_sparse_spd_cg_and_banded(cfg: &RunConfig) -> Result<Option<BenchCaseRes
     )
 }
 
+fn bench_sym_eig_factor(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let d = if cfg.quick { 128 } else { 400 };
+    let mut rng = SoRng::seed(707);
+    let m = Mat::from_fn(d, d, |_, _| rng.standard_normal() / (d as f64).sqrt());
+    let mut a = gram_xtx(m.as_ref()).map_err(|e| e.to_string())?;
+    for i in 0..d {
+        a[(i, i)] += 1.5;
+    }
+    let frob_sq = frobenius_norm(a.as_ref())
+        .map_err(|e| e.to_string())?
+        .powi(2);
+    let tr_ref: f64 = (0..d).map(|i| a[(i, i)]).sum();
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (2, 9) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "sym_eig_factor",
+        warmup,
+        iters,
+        || {
+            let eig = SymEigSolver::factor(black_box(a.as_ref())).map_err(|e| e.to_string())?;
+            let vals = eig.eigenvalues();
+            let tr_eig: f64 = vals.iter().sum();
+            let sq_eig: f64 = vals.iter().map(|&v| v * v).sum();
+            let tr_err = (tr_eig - tr_ref).abs() / tr_ref.abs().max(1.0);
+            let sq_err = (sq_eig - frob_sq).abs() / frob_sq.max(1.0);
+            let max_err = tr_err.max(sq_err);
+            if vals.len() != d || !max_err.is_finite() || max_err > 1e-10 {
+                return Err(format!(
+                    "sym_eig_factor accuracy failed: max_rel_err={max_err:.3e}"
+                ));
+            }
+            Ok(Some(max_err))
+        },
+    )
+}
+
+fn bench_lu_factor_solve(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let d = if cfg.quick { 128 } else { 384 };
+    let mut rng = SoRng::seed(808);
+    let mut a = Mat::from_fn(d, d, |_, _| rng.standard_normal() / (d as f64).sqrt());
+    for i in 0..d {
+        a[(i, i)] += 2.5;
+    }
+    let x_true: Vec<f64> = (0..d).map(|_| rng.standard_normal()).collect();
+    let mut b = vec![0.0_f64; d];
+    for (i, bi) in b.iter_mut().enumerate() {
+        let mut s = 0.0_f64;
+        for (j, &xj) in x_true.iter().enumerate() {
+            s += a[(i, j)] * xj;
+        }
+        *bi = s;
+    }
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "lu_factor_solve",
+        warmup,
+        iters,
+        || {
+            let lu = LuSolver::factor(black_box(a.as_ref())).map_err(|e| e.to_string())?;
+            let x_hat = lu
+                .solve(col_ref_from_slice(&b))
+                .map_err(|e| e.to_string())?;
+            let max_err = x_true
+                .iter()
+                .enumerate()
+                .map(|(i, &xt)| (x_hat[i] - xt).abs())
+                .fold(0.0_f64, f64::max);
+            if !lu.log_abs_det().1.is_finite() || !max_err.is_finite() || max_err > 1e-9 {
+                return Err(format!(
+                    "lu_factor_solve accuracy failed: max_abs_err={max_err:.3e}"
+                ));
+            }
+            Ok(Some(max_err))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [(&str, CaseFn); 10] = [
+    let cases: [(&str, CaseFn); 12] = [
         ("gram_xtx_dense", bench_gram_xtx_dense),
         ("gram_xtx_col_major", bench_gram_xtx_col_major),
         ("gram_xtx_row_major", bench_gram_xtx_row_major),
@@ -472,6 +556,8 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         ("col_piv_qr_ls_row_major", bench_col_piv_qr_ls_row_major),
         ("cholesky_factor_solve", bench_cholesky_factor_solve),
         ("svd_thin_factor", bench_svd_thin_factor),
+        ("sym_eig_factor", bench_sym_eig_factor),
+        ("lu_factor_solve", bench_lu_factor_solve),
         ("hdfe_two_way_demean", bench_hdfe_two_way_demean),
         ("sparse_spd_cg_and_banded", bench_sparse_spd_cg_and_banded),
     ];

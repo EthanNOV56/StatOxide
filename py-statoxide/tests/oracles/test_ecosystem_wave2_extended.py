@@ -23,6 +23,7 @@ Absorbs certified fixtures, reference results, and live-ecosystem parity for:
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import json
 import pathlib
 import subprocess
@@ -815,7 +816,10 @@ class TestStatsTierBScaleGofAndMultipleComparisons:
         ]:
             z = rng.exponential(2.0, 60) if d_so == "expon" else rng.normal(1.0, 2.0, 60)
             got = so.stats.anderson_darling_test(z, dist=d_so)
-            ref = sp_stats.anderson(z, dist=d_sp, method="interpolate")
+            if "method" in inspect.signature(sp_stats.anderson).parameters:
+                ref = sp_stats.anderson(z, dist=d_sp, method="interpolate")
+            else:
+                ref = sp_stats.anderson(z, dist=d_sp)
             _assert_close(got["statistic"], ref.statistic, rtol=1e-8, atol=1e-9, label=d_so)
             assert 0.0 <= got["p_value"] <= 1.0
 
@@ -1006,7 +1010,10 @@ class TestStatsTierBAssociationTransformsContingencyEntropyMeta:
         ]:
             for win, base in [(None, None), (7, 2.0)]:
                 got = so.stats.differential_entropy(x, method=m_so, window_length=win, base=base)
-                ref = sp_stats.differential_entropy(x, method=m_sp, window_length=win, base=base)
+                sp_kwargs: dict[str, Any] = {"method": m_sp, "base": base}
+                if win is not None:
+                    sp_kwargs["window_length"] = win
+                ref = sp_stats.differential_entropy(x, **sp_kwargs)
                 _assert_close(got, ref, rtol=1e-13, atol=1e-13, label=f"{m_so}/{win}/{base}")
 
     def test_cohens_kappa_fleiss_kappa_and_meta_analysis(self) -> None:

@@ -61,7 +61,7 @@ rayon = "1.12"
 
 # Kernel numerical primitives (isolated per tools/policy.toml)
 libm = "0.2"
-linearspan = { version = "0.1.4", features = ["serde"] }
+linearspan = { version = "0.1.5", features = ["serde"] }
 
 # Pure-Rust tree & GBDT engines (isolated to `so-learners` per tools/policy.toml)
 arborsum-core = "0.2.1"

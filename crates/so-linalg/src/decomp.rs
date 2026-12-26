@@ -4,6 +4,18 @@ pub use linearspan::CholeskyJitterPolicy;
 use linearspan::{Col, ColMut, ColRef, Mat, MatMut, MatRef, Par, Workspace};
 use so_core::{SoError, SoResult};
 
+/// Guard small/medium dense Cholesky (`n < 768`) onto sequential execution to avoid
+/// multi-thread panel DAG spin-wait and barrier cliffs on hybrid P/E-core CPUs while
+/// keeping large (`n >= 768`) factorizations parallel.
+#[inline]
+fn cholesky_auto_par(m: usize, n: usize) -> Par {
+    if m.min(n) < 768 {
+        Par::Seq
+    } else {
+        auto_factor_par(m, n)
+    }
+}
+
 /// Diagonally equilibrated strict SPD Cholesky factorization $A = D^{-1} C D^{-1}$ with
 /// $C = L_C L_C^\top$ and exact conditioning gate $\lambda_{\min}(C) > k \cdot 10^{-12} \lambda_{\max}(C)$.
 pub struct EquilibratedCholesky(linearspan::dense::EquilibratedCholesky);
@@ -51,7 +63,7 @@ impl EquilibratedCholesky {
         crate::symmetrize(&mut sym)?;
         linearspan::dense::EquilibratedCholesky::factor_with_par_and_policy(
             sym.as_ref(),
-            auto_factor_par(n, n),
+            cholesky_auto_par(n, n),
             linearspan::dense::CholeskyJitterPolicy::Strict,
         )
         .map(Self)
@@ -63,7 +75,7 @@ impl EquilibratedCholesky {
         crate::validate_finite_mat("a", a)?;
         linearspan::dense::EquilibratedCholesky::factor_with_par_and_policy(
             a,
-            auto_factor_par(a.nrows(), a.ncols()),
+            cholesky_auto_par(a.nrows(), a.ncols()),
             policy,
         )
         .map(Self)
@@ -761,7 +773,7 @@ impl CholeskySolver {
     /// if `a` is not square, [`so_core::SoError::NonFiniteInput`] if any entry is non-finite,
     /// or [`so_core::SoError::SingularMatrix`] if `a` is not strictly positive definite.
     pub fn factor(a: MatRef<'_, f64>) -> SoResult<Self> {
-        Self::factor_with_par(a, auto_factor_par(a.nrows(), a.ncols()))
+        Self::factor_with_par(a, cholesky_auto_par(a.nrows(), a.ncols()))
     }
 
     /// Factor a symmetric positive definite matrix $A = L L^\top$ using its lower triangle
@@ -1006,7 +1018,7 @@ impl LuSolver {
     /// if `a` is not square, [`so_core::SoError::NonFiniteInput`] if any entry is non-finite,
     /// or [`so_core::SoError::SingularMatrix`] if `a` is numerically singular.
     pub fn factor(a: MatRef<'_, f64>) -> SoResult<Self> {
-        Self::factor_with_par(a, auto_factor_par(a.nrows(), a.ncols()))
+        Self::factor_with_par(a, cholesky_auto_par(a.nrows(), a.ncols()))
     }
 
     /// Compute the partial-pivoting LU factorization of square matrix `a` using an

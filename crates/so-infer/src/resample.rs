@@ -3023,4 +3023,66 @@ mod tests {
             c.code == "denominator_sign_stability" && c.outcome == crate::CheckOutcome::Passed
         }));
     }
+
+    #[test]
+    fn joint_bootstrap_vcov_row_major_matches_col_major_zero_copy() {
+        use so_linalg::{mat_ref_col_major, mat_ref_row_major, mat_to_row_major};
+
+        let n_units = 32_usize;
+        let n_reps = 64_usize;
+        let p = 5_usize;
+        let ids: Vec<i64> = (0..n_units).map(|i| (i as i64) + 1).collect();
+        let sample = Sample::new(&ids, None).unwrap();
+        let plan = ResamplingPlan::iid(&sample.rows(), n_reps, 2026).unwrap();
+
+        let estimates = vec![1.2, -0.45, 0.8, 2.1, -1.35];
+        let mut reps_rm = vec![0.0_f64; n_reps * p];
+        for b in 0..n_reps {
+            let bf = b as f64;
+            for j in 0..p {
+                let jf = (j + 1) as f64;
+                reps_rm[b * p + j] = estimates[j]
+                    + 0.05 * ((bf * 0.37 + jf * 1.13).sin())
+                    + 0.02 * ((bf + jf).cos());
+            }
+        }
+        let mut reps_cm = vec![0.0_f64; n_reps * p];
+        for j in 0..p {
+            for b in 0..n_reps {
+                reps_cm[j * n_reps + b] = reps_rm[b * p + j];
+            }
+        }
+
+        let rm_view = mat_ref_row_major(&reps_rm, n_reps, p).unwrap();
+        let cm_view = mat_ref_col_major(&reps_cm, n_reps, p).unwrap();
+        let rm_slice = rm_view.try_as_row_major_slice().unwrap();
+        let cm_as_rm = mat_to_row_major(cm_view);
+        assert_eq!(rm_slice, cm_as_rm.as_slice());
+
+        let joint_rm = BootstrapJointEstimate::from_replicates(
+            plan.clone(),
+            estimates.clone(),
+            rm_slice.to_vec(),
+            None,
+            None,
+        )
+        .unwrap();
+        let joint_cm =
+            BootstrapJointEstimate::from_replicates(plan, estimates, cm_as_rm, None, None).unwrap();
+
+        let vcov_rm = joint_rm.vcov();
+        let vcov_cm = joint_cm.vcov();
+        for i in 0..p {
+            for j in 0..p {
+                assert_eq!(vcov_rm[(i, j)].to_bits(), vcov_cm[(i, j)].to_bits());
+            }
+        }
+        assert_eq!(joint_rm.std_errors(), joint_cm.std_errors());
+
+        let weights = [1.0, -0.5, 0.25, 0.0, 0.75];
+        let c_rm = joint_rm.contrast(&weights).unwrap();
+        let c_cm = joint_cm.contrast(&weights).unwrap();
+        assert_eq!(c_rm.estimate().to_bits(), c_cm.estimate().to_bits());
+        assert_eq!(c_rm.std_error().to_bits(), c_cm.std_error().to_bits());
+    }
 }

@@ -18,9 +18,11 @@ import subprocess
 from typing import Any
 
 import arch.univariate as arch_univ
+import mpmath
 import numpy as np
 import pyhdfe
 import pytest
+import scipy
 import scipy.integrate as spi
 import scipy.linalg as sla
 import scipy.optimize as sopt
@@ -37,6 +39,71 @@ pytestmark = pytest.mark.oracle
 
 HAS_RSCRIPT = shutil.which("Rscript") is not None
 requires_r = pytest.mark.skipif(not HAS_RSCRIPT, reason="Rscript not found in PATH")
+_SCIPY_VERSION = tuple(int(part) for part in scipy.__version__.split(".")[:2])
+
+
+def _mpmath_student_t_ppf(df: float, probs: np.ndarray) -> np.ndarray:
+    """50-digit mpmath Student-t quantile reference (avoids SciPy < 1.16 Cephes stdtrit 2.5e-12 drift)."""
+    with mpmath.workdps(50):
+        nu = mpmath.mpf(df)
+        half_nu = nu / 2
+        half = mpmath.mpf("0.5")
+        out = np.empty(len(probs), dtype=np.float64)
+        for i, p_val in enumerate(probs):
+            if p_val == 0.5:
+                out[i] = 0.0
+                continue
+            neg = p_val < 0.5
+            q = mpmath.mpf(p_val if neg else 1.0 - p_val)
+            x0 = mpmath.mpf(abs(float(stats.t(df=df).ppf(float(q)))))
+            root = mpmath.findroot(
+                lambda x, target=q: half
+                * mpmath.betainc(half_nu, half, 0, nu / (nu + x * x), regularized=True)
+                - target,
+                x0,
+            )
+            out[i] = float(-root if neg else root)
+        return out
+
+
+def _mpmath_hansen_skew_t_ppf(nu: float, lam: float, probs: np.ndarray) -> np.ndarray:
+    """50-digit mpmath Hansen (1994) Eq. 10 skewed-t quantile reference."""
+    with mpmath.workdps(50):
+        nu_m = mpmath.mpf(nu)
+        lam_m = mpmath.mpf(lam)
+        c = mpmath.gamma((nu_m + 1) / 2) / (
+            mpmath.sqrt(mpmath.pi * (nu_m - 2)) * mpmath.gamma(nu_m / 2)
+        )
+        a = 4 * lam_m * c * ((nu_m - 2) / (nu_m - 1))
+        b = mpmath.sqrt(1 + 3 * lam_m * lam_m - a * a)
+        scale_t = mpmath.sqrt((nu_m - 2) / nu_m)
+        p0 = (1 - lam_m) / 2
+        half_nu = nu_m / 2
+        half = mpmath.mpf("0.5")
+        out = np.empty(len(probs), dtype=np.float64)
+        for i, p_val in enumerate(probs):
+            p_m = mpmath.mpf(p_val)
+            if p_m < p0:
+                u = p_m / (1 - lam_m)
+                coef = (1 - lam_m) / b
+            else:
+                u = (p_m + lam_m) / (1 + lam_m)
+                coef = (1 + lam_m) / b
+            if u == half:
+                t_q = mpmath.mpf(0)
+            else:
+                neg = u < half
+                q = u if neg else 1 - u
+                x0 = mpmath.mpf(abs(float(stats.t(df=nu).ppf(float(q)))))
+                root = mpmath.findroot(
+                    lambda x, target=q: half
+                    * mpmath.betainc(half_nu, half, 0, nu_m / (nu_m + x * x), regularized=True)
+                    - target,
+                    x0,
+                )
+                t_q = -root if neg else root
+            out[i] = float(coef * scale_t * t_q - a / b)
+        return out
 
 
 def _run_r_json(r_body: str) -> dict[str, Any]:
@@ -641,8 +708,16 @@ def test_dist_continuous_vs_scipy(
     _assert_close(res["log_pdf"], sc_dist.logpdf(x_arr), rtol=tol, atol=tol, label=f"{name} log_pdf")
     _assert_close(res["cdf"], sc_dist.cdf(x_arr), rtol=tol, atol=tol, label=f"{name} cdf")
     _assert_close(res["sf"], sc_dist.sf(x_arr), rtol=tol, atol=tol, label=f"{name} sf")
-    _assert_close(res["ppf"], sc_dist.ppf(probs), rtol=tol, atol=tol, label=f"{name} ppf")
-    _assert_close(res["isf"], sc_dist.isf(probs), rtol=tol, atol=tol, label=f"{name} isf")
+    if name == "student_t" and _SCIPY_VERSION < (1, 16):
+        # SciPy < 1.16 uses legacy Cephes `stdtrit` (~2.5e-12 error at df=5, p=0.25);
+        # verify against exact 50-digit mpmath Student-t quantiles at full 1e-12 tolerance.
+        ref_ppf = _mpmath_student_t_ppf(float(params["df"]), probs)
+        ref_isf = -ref_ppf
+    else:
+        ref_ppf = sc_dist.ppf(probs)
+        ref_isf = sc_dist.isf(probs)
+    _assert_close(res["ppf"], ref_ppf, rtol=tol, atol=tol, label=f"{name} ppf")
+    _assert_close(res["isf"], ref_isf, rtol=tol, atol=tol, label=f"{name} isf")
 
     sc_mean = float(sc_dist.mean())
     if np.isfinite(sc_mean):
@@ -744,9 +819,17 @@ def test_dist_financial_volatility_vs_arch() -> None:
             atol=1e-12,
             label=f"hansen_skew_t cdf ({nu},{lam})",
         )
+        # `arch.univariate.SkewStudent.ppf` delegates to `scipy.stats.t.ppf`, which in
+        # SciPy < 1.16 uses Cephes `stdtrit` (~3.2e-11 error at nu=6.5, p=0.05). Verify
+        # against 50-digit mpmath Hansen (1994) Eq. 10 at full 1e-11 tolerance on SciPy < 1.16.
+        ref_skt_ppf = (
+            _mpmath_hansen_skew_t_ppf(nu, lam, probs)
+            if _SCIPY_VERSION < (1, 16)
+            else arch_skt.ppf(probs, arch_params)
+        )
         _assert_close(
             res["ppf"],
-            arch_skt.ppf(probs, arch_params),
+            ref_skt_ppf,
             rtol=1e-11,
             atol=1e-11,
             label=f"hansen_skew_t ppf ({nu},{lam})",
