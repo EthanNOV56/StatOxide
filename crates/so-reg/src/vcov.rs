@@ -9,7 +9,8 @@ use std::f64::consts::FRAC_1_SQRT_2;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{
-    HacKernel, SoError, SoResult, SoRng, VcovKind, validate_finite_slice, validate_non_empty,
+    HacKernel, SoError, SoResult, SoRng, VcovKind, WeightKind, Weights, validate_finite_slice,
+    validate_non_empty,
 };
 use so_infer::hac_kernel_weight;
 use so_linalg::{
@@ -47,11 +48,17 @@ pub struct VcovRequest<'a> {
     pub kind: VcovKind,
     /// Optional clustering or panel-time dependence specification.
     pub cluster: Option<ClusterSpec<'a>>,
-    /// Optional leverage diagonal $h_{ii}$ (required for `HC2`, `HC3`, `HC4`).
+    /// Optional leverage diagonal $h_{ii}$ (required for `HC2`, `HC3`, `HC4`; unit leverage
+    /// $h_{i,\text{unit}} = v_i x_i^\top B x_i$ under [`WeightKind::Frequency`], weighted
+    /// leverage $h_i = w_i v_i x_i^\top B x_i$ under [`WeightKind::Analytic`]).
     pub hat_diag: Option<&'a [f64]>,
-    /// Optional observation weights (informational / forwarded when needed).
+    /// Observation weight semantics (default [`WeightKind::Uniform`]).
+    pub weight_kind: WeightKind,
+    /// Optional observation weights aligned with `scores` rows (required when `weight_kind != Uniform`).
     pub weights: Option<&'a [f64]>,
-    /// Residual degrees of freedom (`n - k`), used by `HC1`, `HAC` (when
+    /// Whether interior rows were omitted by `MissingPolicy::Omit` (refuses 1D `HAC`).
+    pub has_interior_omission: bool,
+    /// Residual degrees of freedom (`n_eff - k - K_fe`), used by `HC1`, `HAC` (when
     /// `small_sample_correction` is enabled), and cluster finite-sample adjustments.
     pub df_resid: f64,
     /// Optional residual variance / dispersion scale $\hat{\sigma}^2$ (used by `Homoskedastic`).
@@ -68,7 +75,9 @@ impl<'a> VcovRequest<'a> {
             kind,
             cluster: None,
             hat_diag: None,
+            weight_kind: WeightKind::Uniform,
             weights: None,
+            has_interior_omission: false,
             df_resid,
             sigma2: None,
             clip_psd: true,
@@ -89,10 +98,33 @@ impl<'a> VcovRequest<'a> {
         self
     }
 
-    /// Attach observation weights.
+    /// Attach analytic observation weights (sets `weight_kind` to [`WeightKind::Analytic`]).
     #[must_use]
     pub fn with_weights(mut self, weights: &'a [f64]) -> Self {
+        self.weight_kind = WeightKind::Analytic;
         self.weights = Some(weights);
+        self
+    }
+
+    /// Attach typed observation [`Weights`] (`Uniform`, `Frequency`, `Analytic`, or `Sampling`).
+    #[must_use]
+    pub fn with_typed_weights(mut self, weights: &'a Weights) -> Self {
+        self.weight_kind = weights.kind();
+        self.weights = weights.as_slice();
+        self
+    }
+
+    /// Set the observation weight semantics explicitly.
+    #[must_use]
+    pub fn with_weight_kind(mut self, weight_kind: WeightKind) -> Self {
+        self.weight_kind = weight_kind;
+        self
+    }
+
+    /// Record whether interior rows were omitted by `MissingPolicy::Omit` (refuses 1D `HAC`).
+    #[must_use]
+    pub fn with_has_interior_omission(mut self, has_interior_omission: bool) -> Self {
+        self.has_interior_omission = has_interior_omission;
         self
     }
 
@@ -329,6 +361,7 @@ fn one_way_cluster_meat(
 fn multi_way_cluster_meat(
     scores: MatRef<'_, f64>,
     ways: &[&[usize]],
+    n_eff: f64,
     df_resid: f64,
     small_sample_correction: bool,
 ) -> SoResult<Mat<f64>> {
@@ -397,8 +430,7 @@ fn multi_way_cluster_meat(
                 )));
             }
             let gf = g_count as f64;
-            let nf = n as f64;
-            (gf / (gf - 1.0)) * ((nf - 1.0) / df_resid)
+            (gf / (gf - 1.0)) * ((n_eff - 1.0) / df_resid)
         } else {
             1.0
         };
@@ -443,7 +475,124 @@ fn sandwich_contract(bread: MatRef<'_, f64>, meat: MatRef<'_, f64>) -> SoResult<
     Ok(vcov)
 }
 
-/// Construct HC2/HC3/HC4 scores without requiring a second score matrix for OLS.
+/// Validate the ADR-005 `Weights × VcovKind` matrix and check for mandatory refusals.
+pub(crate) fn validate_weights_vcov_compatibility(
+    weight_kind: WeightKind,
+    kind: VcovKind,
+    has_interior_omission: bool,
+    has_zero_weight: bool,
+) -> SoResult<()> {
+    match weight_kind {
+        WeightKind::Sampling => match kind {
+            VcovKind::Homoskedastic => {
+                return Err(SoError::InvalidInput(
+                    "Weights::Sampling (pweight) does not support VcovKind::Homoskedastic; use a sandwich covariance estimator (HC0, HC1, Clustered, DriscollKraay, or Bootstrap)"
+                        .to_owned(),
+                ));
+            }
+            VcovKind::HC2 | VcovKind::HC3 | VcovKind::HC4 => {
+                return Err(SoError::UnsupportedOperation(format!(
+                    "Weights::Sampling (pweight) does not support leverage-adjusted {kind}; use HC0, HC1, Clustered, or DriscollKraay"
+                )));
+            }
+            VcovKind::HAC { .. } => {
+                return Err(SoError::UnsupportedOperation(
+                    "Weights::Sampling (pweight) does not support 1D HAC covariance; use DriscollKraay for panel time dependence"
+                        .to_owned(),
+                ));
+            }
+            _ => {}
+        },
+        WeightKind::Frequency => match kind {
+            VcovKind::HAC { .. } => {
+                return Err(SoError::UnsupportedOperation(
+                    "Weights::Frequency (fweight) does not support 1D HAC covariance because row replication breaks calendar lag spacing"
+                        .to_owned(),
+                ));
+            }
+            VcovKind::Bootstrap { .. } => {
+                return Err(SoError::UnsupportedOperation(
+                    "Weights::Frequency (fweight) does not support compressed-row multiplier Bootstrap covariance"
+                        .to_owned(),
+                ));
+            }
+            _ => {}
+        },
+        WeightKind::Uniform | WeightKind::Analytic => {}
+    }
+
+    if matches!(kind, VcovKind::HAC { .. }) {
+        if has_interior_omission {
+            return Err(SoError::InvalidInput(
+                "VcovKind::HAC is undefined when interior observations were omitted by MissingPolicy::Omit"
+                    .to_owned(),
+            ));
+        }
+        if has_zero_weight {
+            return Err(SoError::InvalidInput(
+                "VcovKind::HAC requires strictly positive weights (w_t > 0) for every retained observation"
+                    .to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Construct HC2/HC3/HC4 scores for active rows (supporting `Uniform`, `Analytic`, and
+/// `Frequency` with unit leverage + linear-$w_i$ meat scaling).
+fn leverage_adjusted_active_scores(
+    p: usize,
+    kind: VcovKind,
+    hat_act: &[f64],
+    weight_kind: WeightKind,
+    weights_act: Option<&[f64]>,
+    n_eff: f64,
+    score: impl Fn(usize, usize) -> f64,
+) -> SoResult<Mat<f64>> {
+    let n_act = hat_act.len();
+    let p_eff: f64 = if weight_kind == WeightKind::Frequency {
+        let w_act = weights_act.ok_or_else(|| {
+            SoError::InvalidInput("Frequency HC2/HC3/HC4 requires frequency weights".to_owned())
+        })?;
+        hat_act
+            .iter()
+            .zip(w_act.iter())
+            .map(|(&h, &w)| w * h)
+            .sum::<f64>()
+            .max(1.0)
+    } else {
+        hat_act.iter().sum::<f64>().max(1.0)
+    };
+
+    let mut multipliers = Vec::with_capacity(n_act);
+    for (i, &hi) in hat_act.iter().enumerate() {
+        let om_h = 1.0 - hi;
+        if om_h <= 1e-12 {
+            return Err(SoError::NumericalInstability(format!(
+                "{kind}: observation {i} has leverage h_ii = {hi:.6} >= 1; variance adjustment is undefined"
+            )));
+        }
+        let lev_mult = match kind {
+            VcovKind::HC2 => om_h.powf(-0.5),
+            VcovKind::HC3 => 1.0 / om_h,
+            VcovKind::HC4 => {
+                let delta = (n_eff * hi / p_eff).min(4.0);
+                om_h.powf(-0.5 * delta)
+            }
+            _ => 1.0,
+        };
+        let total_mult = if weight_kind == WeightKind::Frequency {
+            let wi = weights_act.map_or(1.0, |w| w[i]);
+            lev_mult / wi.sqrt()
+        } else {
+            lev_mult
+        };
+        multipliers.push(total_mult);
+    }
+    Ok(Mat::from_fn(n_act, p, |i, j| multipliers[i] * score(i, j)))
+}
+
+/// Construct HC2/HC3/HC4 scores without requiring a second score matrix for unweighted OLS.
 pub(crate) fn leverage_adjusted_scores(
     n: usize,
     p: usize,
@@ -464,31 +613,7 @@ pub(crate) fn leverage_adjusted_scores(
         });
     }
     validate_finite_slice("hat_diag", hat)?;
-    let p_eff: f64 = hat.iter().sum::<f64>().max(1.0);
-    let nf = n as f64;
-
-    let mut multipliers = Vec::with_capacity(n);
-    for (i, &hi) in hat.iter().enumerate() {
-        let om_h = 1.0 - hi;
-        if om_h <= 1e-12 {
-            return Err(SoError::NumericalInstability(format!(
-                "{}: observation {i} has leverage h_ii = {hi:.6} >= 1; variance adjustment is undefined",
-                req.kind
-            )));
-        }
-        let mult = match req.kind {
-            VcovKind::HC2 => om_h.powf(-0.5),
-            VcovKind::HC3 => 1.0 / om_h,
-            VcovKind::HC4 => {
-                let delta = (nf * hi / p_eff).min(4.0);
-                om_h.powf(-0.5 * delta)
-            }
-            _ => 1.0,
-        };
-        multipliers.push(mult);
-    }
-    // Compute each leverage adjustment once, then stream the score columns.
-    Ok(Mat::from_fn(n, p, |i, j| multipliers[i] * score(i, j)))
+    leverage_adjusted_active_scores(p, req.kind, hat, WeightKind::Uniform, None, n as f64, score)
 }
 
 /// Generalized sandwich covariance estimator $V = B M B^\top$ shared across OLS, WLS, GLM,
@@ -498,14 +623,20 @@ pub(crate) fn leverage_adjusted_scores(
 ///
 /// - `bread` ($B \in \mathbb{R}^{p \times p}$) is the inverse information / inverse Gram
 ///   matrix (e.g., $(X^\top X)^{-1}$ for OLS, $(X^\top W X)^{-1}$ for WLS/GLM, or $H^{-1}$ for MLE).
-/// - `scores` ($S \in \mathbb{R}^{n \times p}$) stores observation-level score vectors $s_i^\top$
-///   in row $i$ (e.g., $x_i e_i$ for OLS, $w_i x_i e_i$ for WLS, $\nabla_\theta \ell_i$ for MLE).
+/// - `scores` ($S \in \mathbb{R}^{n \times p}$) stores observation-level weighted score vectors
+///   $s_i^\top = w_i u_i x_i^\top$ in row $i$.
+/// - Enforces the full ADR-005 `Weights × VcovKind` contract (linear-$w_i$ meat, unit leverage,
+///   and $N_f$ DoF under [`WeightKind::Frequency`]; quadratic-$w_i$ meat and $n_{\text{act}}$ DoF
+///   under [`WeightKind::Analytic`] / [`WeightKind::Sampling`]; active-set zero-weight exclusion;
+///   and mandatory refusals for `Sampling + Homoskedastic`, `Sampling + HC2/HC3/HC4`,
+///   `Frequency/Sampling + HAC`, `Frequency + Bootstrap`, and interior-omitted or zero-weight `HAC`).
 ///
 /// # Errors
 ///
-/// Returns [`SoError::InvalidInput`], [`SoError::DimensionMismatch`], [`SoError::NonFiniteInput`],
+/// Returns [`SoError::InvalidInput`], [`SoError::UnsupportedOperation`],
+/// [`SoError::DimensionMismatch`], [`SoError::NonFiniteInput`],
 /// [`SoError::InsufficientObservations`], or [`SoError::NumericalInstability`] if dimensions,
-/// leverages, degrees of freedom, or cluster specifications are invalid.
+/// leverages, degrees of freedom, weight semantics, or cluster specifications are invalid.
 pub fn compute_sandwich_vcov(
     bread: MatRef<'_, f64>,
     scores: MatRef<'_, f64>,
@@ -530,48 +661,214 @@ pub fn compute_sandwich_vcov(
     validate_finite_mat("bread", bread)?;
     validate_finite_mat("scores", scores)?;
 
-    if let Some(w) = req.weights {
-        if w.len() != n {
+    let eff_weight_kind = match (req.weight_kind, req.weights) {
+        (WeightKind::Uniform, Some(_)) => WeightKind::Analytic,
+        (wk, _) => wk,
+    };
+
+    let (n_eff, active_indices_opt) = match eff_weight_kind {
+        WeightKind::Uniform => (n as f64, None),
+        WeightKind::Frequency => {
+            let w = req.weights.ok_or_else(|| {
+                SoError::InvalidInput(
+                    "VcovRequest with WeightKind::Frequency requires `weights`".to_owned(),
+                )
+            })?;
+            let typed = Weights::Frequency(w.to_vec());
+            let nf = typed.n_eff(n)?;
+            let active = if w.contains(&0.0) {
+                Some(typed.active_indices(n))
+            } else {
+                None
+            };
+            (nf, active)
+        }
+        WeightKind::Analytic | WeightKind::Sampling => {
+            let w = req.weights.ok_or_else(|| {
+                SoError::InvalidInput(format!(
+                    "VcovRequest with WeightKind::{eff_weight_kind:?} requires `weights`"
+                ))
+            })?;
+            let typed = if eff_weight_kind == WeightKind::Sampling {
+                Weights::Sampling(w.to_vec())
+            } else {
+                Weights::Analytic(w.to_vec())
+            };
+            let n_act_f = typed.n_eff(n)?;
+            let active = if w.contains(&0.0) {
+                Some(typed.active_indices(n))
+            } else {
+                None
+            };
+            (n_act_f, active)
+        }
+    };
+
+    let has_zero_weight = active_indices_opt.is_some();
+    validate_weights_vcov_compatibility(
+        eff_weight_kind,
+        req.kind,
+        req.has_interior_omission,
+        has_zero_weight,
+    )?;
+
+    if matches!(req.kind, VcovKind::Homoskedastic) {
+        let scale = req.sigma2.unwrap_or(1.0);
+        if !scale.is_finite() || scale < 0.0 {
+            return Err(SoError::InvalidInput(format!(
+                "Homoskedastic sigma2 must be finite and non-negative, got {scale}"
+            )));
+        }
+        let mut out = Mat::from_fn(p, p, |i, j| scale * bread[(i, j)]);
+        symmetrize(&mut out)?;
+        return Ok(out);
+    }
+
+    // Validate cluster / hat_diag lengths against full `n` BEFORE active-row slicing so
+    // dimension mismatches always fail cleanly even when zero-weight rows are present.
+    if let Some(hat) = req.hat_diag {
+        if hat.len() != n {
             return Err(SoError::DimensionMismatch {
-                context: "compute_sandwich_vcov weights".to_owned(),
+                context: "VcovRequest::hat_diag".to_owned(),
                 expected: n,
-                actual: w.len(),
+                actual: hat.len(),
             });
         }
-        validate_finite_slice("weights", w)?;
+        validate_finite_slice("hat_diag", hat)?;
     }
+    if let Some(spec) = &req.cluster {
+        match spec {
+            ClusterSpec::OneWay(c) => {
+                if c.len() != n {
+                    return Err(SoError::DimensionMismatch {
+                        context: "OneWay cluster".to_owned(),
+                        expected: n,
+                        actual: c.len(),
+                    });
+                }
+            }
+            ClusterSpec::MultiWay(ways) => {
+                for (dim_idx, way) in ways.iter().enumerate() {
+                    if way.len() != n {
+                        return Err(SoError::DimensionMismatch {
+                            context: format!("MultiWay cluster dimension {dim_idx}"),
+                            expected: n,
+                            actual: way.len(),
+                        });
+                    }
+                }
+            }
+            ClusterSpec::DriscollKraay { time_ids, .. } => {
+                if time_ids.len() != n {
+                    return Err(SoError::DimensionMismatch {
+                        context: "DriscollKraay time_ids".to_owned(),
+                        expected: n,
+                        actual: time_ids.len(),
+                    });
+                }
+            }
+        }
+    }
+
+    // Slice to strictly positive active rows (`w_i > 0`) when any zero-weight rows exist.
+    let active_scores_storage: Option<Mat<f64>>;
+    let active_weights_storage: Option<Vec<f64>>;
+    let active_hat_storage: Option<Vec<f64>>;
+    let active_c1_storage: Option<Vec<usize>>;
+    let active_cm_storage: Option<Vec<Vec<usize>>>;
+    let active_tids_storage: Option<Vec<usize>>;
+
+    let (scores_act, weights_act, hat_act, n_act) = if let Some(ref act) = active_indices_opt {
+        let na = act.len();
+        active_scores_storage = Some(Mat::from_fn(na, p, |r, j| scores[(act[r], j)]));
+        active_weights_storage = req
+            .weights
+            .map(|w| act.iter().map(|&i| w[i]).collect::<Vec<f64>>());
+        active_hat_storage = req
+            .hat_diag
+            .map(|h| act.iter().map(|&i| h[i]).collect::<Vec<f64>>());
+        active_c1_storage = match &req.cluster {
+            Some(ClusterSpec::OneWay(c)) => Some(act.iter().map(|&i| c[i]).collect()),
+            _ => None,
+        };
+        active_cm_storage = match &req.cluster {
+            Some(ClusterSpec::MultiWay(ways)) => Some(
+                ways.iter()
+                    .map(|w| act.iter().map(|&i| w[i]).collect())
+                    .collect(),
+            ),
+            _ => None,
+        };
+        active_tids_storage = match &req.cluster {
+            Some(ClusterSpec::DriscollKraay { time_ids, .. }) => {
+                Some(act.iter().map(|&i| time_ids[i]).collect())
+            }
+            _ => None,
+        };
+        (
+            active_scores_storage.as_ref().map_or(scores, Mat::as_ref),
+            active_weights_storage.as_deref(),
+            active_hat_storage.as_deref(),
+            na,
+        )
+    } else {
+        active_c1_storage = None;
+        active_cm_storage = None;
+        active_tids_storage = None;
+        (scores, req.weights, req.hat_diag, n)
+    };
 
     match req.kind {
         VcovKind::Homoskedastic => {
             let scale = req.sigma2.unwrap_or(1.0);
-            if !scale.is_finite() || scale < 0.0 {
-                return Err(SoError::InvalidInput(format!(
-                    "Homoskedastic sigma2 must be finite and non-negative, got {scale}"
-                )));
-            }
             let mut out = Mat::from_fn(p, p, |i, j| scale * bread[(i, j)]);
             symmetrize(&mut out)?;
             Ok(out)
         }
-        VcovKind::HC0 => {
-            let meat = safe_gram_xtx(scores)?;
-            sandwich_contract(bread, meat.as_ref())
-        }
-        VcovKind::HC1 => {
-            if !req.df_resid.is_finite() || req.df_resid <= 0.0 {
-                return Err(SoError::InvalidInput(format!(
-                    "HC1 requires positive df_resid, got {}",
-                    req.df_resid
-                )));
-            }
-            let factor = (n as f64) / req.df_resid;
-            let meat = safe_gram_xtx(scores)?;
+        VcovKind::HC0 | VcovKind::HC1 => {
+            let factor = if matches!(req.kind, VcovKind::HC1) {
+                if !req.df_resid.is_finite() || req.df_resid <= 0.0 {
+                    return Err(SoError::InvalidInput(format!(
+                        "HC1 requires positive df_resid, got {}",
+                        req.df_resid
+                    )));
+                }
+                n_eff / req.df_resid
+            } else {
+                1.0
+            };
+            let meat = if eff_weight_kind == WeightKind::Frequency {
+                let w_act = weights_act.ok_or_else(|| {
+                    SoError::InvalidInput("Frequency HC0/HC1 requires frequency weights".to_owned())
+                })?;
+                let inv_sqrt_w: Vec<f64> = w_act.iter().map(|&wi| 1.0 / wi.sqrt()).collect();
+                let s_freq = Mat::from_fn(n_act, p, |r, j| inv_sqrt_w[r] * scores_act[(r, j)]);
+                safe_gram_xtx(s_freq.as_ref())?
+            } else {
+                safe_gram_xtx(scores_act)?
+            };
             let mut vcov = sandwich_contract(bread, meat.as_ref())?;
-            mat_scal_in_place(factor, vcov.as_mut())?;
+            if factor != 1.0 {
+                mat_scal_in_place(factor, vcov.as_mut())?;
+            }
             Ok(vcov)
         }
         VcovKind::HC2 | VcovKind::HC3 | VcovKind::HC4 => {
-            let scaled = leverage_adjusted_scores(n, p, req, |i, j| scores[(i, j)])?;
+            let hat = hat_act.ok_or_else(|| {
+                SoError::InvalidInput(format!(
+                    "{} requires leverage diagonal `hat_diag` in VcovRequest",
+                    req.kind
+                ))
+            })?;
+            let scaled = leverage_adjusted_active_scores(
+                p,
+                req.kind,
+                hat,
+                eff_weight_kind,
+                weights_act,
+                n_eff,
+                |r, j| scores_act[(r, j)],
+            )?;
             let meat = safe_gram_xtx(scaled.as_ref())?;
             sandwich_contract(bread, meat.as_ref())
         }
@@ -587,11 +884,11 @@ pub fn compute_sandwich_vcov(
                         req.df_resid
                     )));
                 }
-                Some((n as f64) / req.df_resid)
+                Some(n_eff / req.df_resid)
             } else {
                 None
             };
-            let meat = compute_hac_meat(scores, kernel, lags)?;
+            let meat = compute_hac_meat(scores_act, kernel, lags)?;
             let mut vcov = sandwich_contract(bread, meat.as_ref())?;
             if let Some(f) = factor {
                 mat_scal_in_place(f, vcov.as_mut())?;
@@ -610,7 +907,8 @@ pub fn compute_sandwich_vcov(
             })?;
             match spec {
                 ClusterSpec::OneWay(clusters) => {
-                    let (mut meat, g_count) = one_way_cluster_meat(scores, clusters)?;
+                    let cl_act = active_c1_storage.as_deref().unwrap_or(clusters);
+                    let (mut meat, g_count) = one_way_cluster_meat(scores_act, cl_act)?;
                     if small_sample_correction {
                         if !req.df_resid.is_finite() || req.df_resid <= 0.0 {
                             return Err(SoError::InvalidInput(format!(
@@ -619,21 +917,28 @@ pub fn compute_sandwich_vcov(
                             )));
                         }
                         let gf = g_count as f64;
-                        let nf = n as f64;
-                        let factor = (gf / (gf - 1.0)) * ((nf - 1.0) / req.df_resid);
+                        let factor = (gf / (gf - 1.0)) * ((n_eff - 1.0) / req.df_resid);
                         mat_scal_in_place(factor, meat.as_mut())?;
                     }
                     sandwich_contract(bread, meat.as_ref())
                 }
                 ClusterSpec::MultiWay(ways) => {
+                    let ways_act_refs: Vec<&[usize]>;
+                    let ways_use: &[&[usize]] = if let Some(ref cm) = active_cm_storage {
+                        ways_act_refs = cm.iter().map(Vec::as_slice).collect();
+                        &ways_act_refs
+                    } else {
+                        ways
+                    };
                     let meat = multi_way_cluster_meat(
-                        scores,
-                        ways,
+                        scores_act,
+                        ways_use,
+                        n_eff,
                         req.df_resid,
                         small_sample_correction,
                     )?;
                     let vcov = sandwich_contract(bread, meat.as_ref())?;
-                    if req.clip_psd && ways.len() >= 2 {
+                    if req.clip_psd && ways_use.len() >= 2 {
                         let eig = SymEigSolver::factor(vcov.as_ref())?;
                         eig.nearest_psd(0.0)
                     } else {
@@ -663,14 +968,8 @@ pub fn compute_sandwich_vcov(
                     ));
                 }
             };
-            if time_ids.len() != n {
-                return Err(SoError::DimensionMismatch {
-                    context: "DriscollKraay time_ids".to_owned(),
-                    expected: n,
-                    actual: time_ids.len(),
-                });
-            }
-            let (keys, time_scores) = group_sum_rows(scores, time_ids)?;
+            let tids_act = active_tids_storage.as_deref().unwrap_or(time_ids);
+            let (keys, time_scores) = group_sum_rows(scores_act, tids_act)?;
             let t_count = keys.len();
             if t_count < 2 {
                 return Err(SoError::InsufficientObservations {
@@ -693,12 +992,12 @@ pub fn compute_sandwich_vcov(
             let boot_vecs: Vec<Vec<f64>> = streams
                 .into_par_iter()
                 .map(|mut rng| {
-                    let mut w_boot = Vec::with_capacity(n);
-                    for _ in 0..n {
+                    let mut w_boot = Vec::with_capacity(n_act);
+                    for _ in 0..n_act {
                         w_boot.push(if rng.next_u64() & 1 == 0 { 1.0 } else { -1.0 });
                     }
                     let mut s_sum = vec![0.0_f64; p];
-                    mat_vec_mul_into(scores.transpose(), &w_boot, &mut s_sum)?;
+                    mat_vec_mul_into(scores_act.transpose(), &w_boot, &mut s_sum)?;
                     mat_vec_mul(bread, &s_sum)
                 })
                 .collect::<SoResult<_>>()?;
@@ -717,14 +1016,51 @@ pub fn compute_sandwich_vcov(
     }
 }
 
+/// Equilibrate active weights into a full-length vector (with `0.0` on inactive rows)
+/// and return `(weights_full_eq, scale_factor)`.
+///
+/// - `Uniform`: `(None, 1.0)`
+/// - `Frequency`: `(Some(raw_w), 1.0)` (exact positive integer counts)
+/// - `Analytic` / `Sampling`: 0-ULP power-of-two equilibrated active weights so `max(w_eq) in [1, 2)`.
+pub(crate) fn equilibrate_full_weights(
+    weights: &Weights,
+    n_obs: usize,
+) -> SoResult<(Option<Vec<f64>>, f64)> {
+    weights.validate_len(n_obs)?;
+    match weights {
+        Weights::Uniform => Ok((None, 1.0)),
+        Weights::Frequency(w) => Ok((
+            Some(w.iter().map(|&v| if v == 0.0 { 0.0 } else { v }).collect()),
+            1.0,
+        )),
+        Weights::Analytic(w) | Weights::Sampling(w) => {
+            let active_eq = weights.equilibrated_active(n_obs)?;
+            let mut full_eq = vec![0.0_f64; n_obs];
+            let mut scale = 1.0_f64;
+            let mut eq_idx = 0usize;
+            for (i, &raw) in w.iter().enumerate() {
+                if raw > 0.0 {
+                    let eq_val = active_eq[eq_idx];
+                    if eq_idx == 0 {
+                        scale = raw / eq_val;
+                    }
+                    full_eq[i] = eq_val;
+                    eq_idx += 1;
+                }
+            }
+            Ok((Some(full_eq), scale))
+        }
+    }
+}
+
 /// Compute a sandwich covariance matrix directly from a linear design matrix `x`,
 /// residuals `resid`, optional non-negative observation `weights`, and covariance
 /// specification (`kind`, optional `cluster`, `clip_psd`).
 ///
-/// Internally computes the column-equilibrated weighted design QR factorization,
-/// bread $(X^\top W X)^+$, leverage diagonal, residual degrees of freedom, weighted
-/// score matrix $W X e$, and weighted residual variance before delegating to
-/// [`compute_sandwich_vcov`].
+/// Internally equilibrates `weights` via power-of-two scaling, computes the
+/// column-equilibrated weighted design QR factorization, bread $(X^\top W X)^+$,
+/// leverage diagonal, residual degrees of freedom, weighted score matrix $W X e$,
+/// and weighted residual variance before delegating to [`compute_sandwich_vcov`].
 ///
 /// # Errors
 ///
@@ -738,44 +1074,76 @@ pub fn compute_linear_sandwich_vcov(
     cluster: Option<ClusterSpec<'_>>,
     clip_psd: bool,
 ) -> SoResult<Mat<f64>> {
-    let (n, p) = validate_xy("compute_linear_sandwich_vcov", x, resid)?;
-    if let Some(w) = weights {
-        if w.len() != n {
-            return Err(SoError::DimensionMismatch {
-                context: "compute_linear_sandwich_vcov weights length".to_owned(),
-                expected: n,
-                actual: w.len(),
-            });
-        }
-        validate_finite_slice("weights", w)?;
-        for (idx, &wi) in w.iter().enumerate() {
-            if wi < 0.0 {
-                return Err(SoError::InvalidInput(format!(
-                    "compute_linear_sandwich_vcov weight at index {idx} must be non-negative, got {wi}"
-                )));
+    let (n, _) = validate_xy("compute_linear_sandwich_vcov", x, resid)?;
+    let typed = match weights {
+        Some(w) => {
+            if w.len() != n {
+                return Err(SoError::DimensionMismatch {
+                    context: "compute_linear_sandwich_vcov weights length".to_owned(),
+                    expected: n,
+                    actual: w.len(),
+                });
             }
+            Weights::analytic(w.to_vec())?
         }
-    }
+        None => Weights::Uniform,
+    };
+    compute_linear_sandwich_vcov_typed(x, resid, &typed, kind, cluster, clip_psd, false)
+}
 
-    let x_eff_storage = weights.map(|w| Mat::from_fn(n, p, |i, j| w[i].sqrt() * x[(i, j)]));
+/// Typed-weight internal implementation of linear sandwich covariance.
+pub(crate) fn compute_linear_sandwich_vcov_typed(
+    x: MatRef<'_, f64>,
+    resid: &[f64],
+    weights: &Weights,
+    kind: VcovKind,
+    cluster: Option<ClusterSpec<'_>>,
+    clip_psd: bool,
+    has_interior_omission: bool,
+) -> SoResult<Mat<f64>> {
+    let (n, p) = validate_xy("compute_linear_sandwich_vcov", x, resid)?;
+    let n_eff = weights.n_eff(n)?;
+    let (w_eq_opt, _) = equilibrate_full_weights(weights, n)?;
+    let has_zero_weight = w_eq_opt.as_ref().is_some_and(|w| w.contains(&0.0));
+    validate_weights_vcov_compatibility(
+        weights.kind(),
+        kind,
+        has_interior_omission,
+        has_zero_weight,
+    )?;
+
+    let x_eff_storage = w_eq_opt
+        .as_ref()
+        .map(|w| Mat::from_fn(n, p, |i, j| w[i].sqrt() * x[(i, j)]));
     let x_eff = x_eff_storage.as_ref().map_or(x, Mat::as_ref);
     let qr = ColPivQrSolver::factor_equilibrated(x_eff)?;
     let bread = qr.xtx_pinv()?;
-    let hat_diag = qr.hat_diag()?;
-    let df_resid = ((n as f64) - (qr.rank() as f64)).max(0.0);
+    let mut hat_diag = qr.hat_diag()?;
+    if let Some(ref w) = w_eq_opt {
+        for (h, &wi) in hat_diag.iter_mut().zip(w.iter()) {
+            if wi == 0.0 {
+                *h = 0.0;
+            } else if weights.kind() == WeightKind::Frequency {
+                *h /= wi;
+            }
+        }
+    }
+    let df_resid = (n_eff - (qr.rank() as f64)).max(0.0);
     let scores = Mat::from_fn(n, p, |i, j| {
-        let wi = weights.map_or(1.0, |w| w[i]);
+        let wi = w_eq_opt.as_ref().map_or(1.0, |w| w[i]);
         wi * x[(i, j)] * resid[i]
     });
 
     let mut req = VcovRequest::new(kind, df_resid)
         .with_hat_diag(&hat_diag)
+        .with_weight_kind(weights.kind())
+        .with_has_interior_omission(has_interior_omission)
         .with_clip_psd(clip_psd);
-    if let Some(w) = weights {
-        req = req.with_weights(w);
+    if let Some(ref w) = w_eq_opt {
+        req.weights = Some(w.as_slice());
     }
     if df_resid > 0.0 {
-        let r_norm = match weights {
+        let r_norm = match w_eq_opt.as_deref() {
             Some(w) => weighted_l2_norm(resid, w)?,
             None => l2_norm(resid),
         };

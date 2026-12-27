@@ -89,6 +89,258 @@ pub(crate) fn parse_hac_kernel(name: &str) -> PyResult<HacKernel> {
     }
 }
 
+/// Parse optional `weights` values and optional `weight_type` string into typed [`so_core::Weights`].
+///
+/// - When `weights` is `None` and `weight_type` is `None` or `"uniform"`, returns `Weights::Uniform`.
+/// - When `weights` is `Some(w)` and `weight_type` is `None`, defaults to `Weights::Analytic(w)`.
+/// - Supports all four ADR-005 variants: `"uniform"`, `"analytic"` (`"aweight"`),
+///   `"frequency"` (`"fweight"`), and `"sampling"` (`"pweight"`).
+pub(crate) fn parse_typed_weights(
+    weights: Option<Vec<f64>>,
+    weight_type: Option<&str>,
+) -> PyResult<so_core::Weights> {
+    match (weights, weight_type.map(str::to_ascii_lowercase)) {
+        (None, None) => Ok(so_core::Weights::Uniform),
+        (None, Some(ref wt)) if matches!(wt.as_str(), "uniform" | "none") => {
+            Ok(so_core::Weights::Uniform)
+        }
+        (None, Some(wt)) => Err(PyValueError::new_err(format!(
+            "weight_type='{wt}' requires `weights` to be provided"
+        ))),
+        (Some(w), None) => Ok(so_core::Weights::Analytic(w)),
+        (Some(w), Some(wt)) => match wt.as_str() {
+            "uniform" => {
+                if !w.is_empty() && w.iter().all(|&v| v == 1.0) {
+                    Ok(so_core::Weights::Uniform)
+                } else {
+                    Err(PyValueError::new_err(
+                        "weight_type='uniform' requires omitting `weights` or passing all-1.0 unit weights; use weight_type='analytic', 'frequency', or 'sampling'",
+                    ))
+                }
+            }
+            "analytic" | "aweight" | "precision" => Ok(so_core::Weights::Analytic(w)),
+            "frequency" | "fweight" | "freq" => Ok(so_core::Weights::Frequency(w)),
+            "sampling" | "pweight" | "survey" => Ok(so_core::Weights::Sampling(w)),
+            other => Err(PyValueError::new_err(format!(
+                "invalid weight_type `{other}` (expected 'uniform', 'analytic', 'frequency', or 'sampling')"
+            ))),
+        },
+    }
+}
+
+/// Deferred cluster ID source for formula endpoints so table-named columns are included in
+/// `Formula::materialize_with_aux` (`aux_table_cols`) BEFORE extracting integer codes on retained rows.
+pub(crate) enum DeferredClusters {
+    ColumnNames(Vec<String>),
+    RawArrays(Vec<Vec<usize>>),
+}
+
+impl DeferredClusters {
+    pub(crate) fn table_col_names(&self) -> &[String] {
+        match self {
+            Self::ColumnNames(names) => names.as_slice(),
+            Self::RawArrays(_) => &[],
+        }
+    }
+
+    pub(crate) fn resolve_on_rows(
+        &self,
+        view: &so_core::TableView<'_>,
+        kept_rows: &[usize],
+        orig_nrows: usize,
+    ) -> so_core::SoResult<Vec<Vec<usize>>> {
+        match self {
+            Self::ColumnNames(names) => names
+                .iter()
+                .map(|name| extract_table_id_col_rows(view, name, kept_rows))
+                .collect(),
+            Self::RawArrays(ways) => {
+                for (dim, w) in ways.iter().enumerate() {
+                    if w.len() != orig_nrows {
+                        return Err(SoError::DimensionMismatch {
+                            context: format!("clusters dimension {dim}"),
+                            expected: orig_nrows,
+                            actual: w.len(),
+                        });
+                    }
+                }
+                if kept_rows.len() == orig_nrows {
+                    Ok(ways.clone())
+                } else {
+                    Ok(ways
+                        .iter()
+                        .map(|w| kept_rows.iter().map(|&r| w[r]).collect())
+                        .collect())
+                }
+            }
+        }
+    }
+}
+
+/// Deferred time ID source for formula endpoints (`DriscollKraay`).
+pub(crate) enum DeferredTimeIds {
+    ColumnName(String),
+    RawArray(Vec<usize>),
+}
+
+impl DeferredTimeIds {
+    pub(crate) fn table_col_name(&self) -> Option<&str> {
+        match self {
+            Self::ColumnName(name) => Some(name.as_str()),
+            Self::RawArray(_) => None,
+        }
+    }
+
+    pub(crate) fn resolve_on_rows(
+        &self,
+        view: &so_core::TableView<'_>,
+        kept_rows: &[usize],
+        orig_nrows: usize,
+    ) -> so_core::SoResult<Vec<usize>> {
+        match self {
+            Self::ColumnName(name) => extract_table_id_col_rows(view, name, kept_rows),
+            Self::RawArray(tids) => {
+                if tids.len() != orig_nrows {
+                    return Err(SoError::DimensionMismatch {
+                        context: "time_ids".to_owned(),
+                        expected: orig_nrows,
+                        actual: tids.len(),
+                    });
+                }
+                if kept_rows.len() == orig_nrows {
+                    Ok(tids.clone())
+                } else {
+                    Ok(kept_rows.iter().map(|&r| tids[r]).collect())
+                }
+            }
+        }
+    }
+}
+
+/// Parse `clusters` as either table column name(s) (deferred until post-omission row alignment)
+/// or raw integer array(s).
+pub(crate) fn parse_deferred_clusters(
+    obj: &Bound<'_, PyAny>,
+    table: &so_core::Table,
+    extract_arrays: fn(&Bound<'_, PyAny>) -> PyResult<Vec<Vec<usize>>>,
+) -> PyResult<DeferredClusters> {
+    if let Ok(name) = obj.extract::<String>() {
+        let _ = table.as_view().column(&name).map_err(so_err_to_py)?;
+        return Ok(DeferredClusters::ColumnNames(vec![name]));
+    }
+    if let Ok(names) = obj.extract::<Vec<String>>() {
+        if names.is_empty() {
+            return Err(PyValueError::new_err(
+                "clusters column name list must not be empty",
+            ));
+        }
+        let view = table.as_view();
+        for name in &names {
+            let _ = view.column(name).map_err(so_err_to_py)?;
+        }
+        return Ok(DeferredClusters::ColumnNames(names));
+    }
+    Ok(DeferredClusters::RawArrays(extract_arrays(obj)?))
+}
+
+/// Parse `time_ids` as either a table column name (deferred until post-omission row alignment)
+/// or a raw integer array.
+pub(crate) fn parse_deferred_time_ids(
+    obj: &Bound<'_, PyAny>,
+    table: &so_core::Table,
+    extract_array: fn(&Bound<'_, PyAny>) -> PyResult<Vec<usize>>,
+) -> PyResult<DeferredTimeIds> {
+    if let Ok(name) = obj.extract::<String>() {
+        let _ = table.as_view().column(&name).map_err(so_err_to_py)?;
+        return Ok(DeferredTimeIds::ColumnName(name));
+    }
+    Ok(DeferredTimeIds::RawArray(extract_array(obj)?))
+}
+
+/// Extract non-negative integer group codes from table column `col_name` strictly on `kept_rows`.
+pub(crate) fn extract_table_id_col_rows(
+    view: &so_core::TableView<'_>,
+    col_name: &str,
+    kept_rows: &[usize],
+) -> so_core::SoResult<Vec<usize>> {
+    const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0; // 2^53
+    let col = view.column(col_name)?;
+    let mut out = Vec::with_capacity(kept_rows.len());
+    match col {
+        ColumnView::I64(vals) => {
+            for &r in kept_rows {
+                let v = vals[r];
+                let u = usize::try_from(v).map_err(|_| {
+                    SoError::InvalidInput(format!(
+                        "id column `{col_name}` must contain non-negative integers, got {v}"
+                    ))
+                })?;
+                out.push(u);
+            }
+        }
+        ColumnView::Categorical { codes, .. } => {
+            for &r in kept_rows {
+                let c = codes[r];
+                let u = usize::try_from(c).map_err(|_| {
+                    SoError::InvalidInput(format!(
+                        "categorical id column `{col_name}` contains missing code {c}"
+                    ))
+                })?;
+                out.push(u);
+            }
+        }
+        ColumnView::F64(vals) => {
+            for &r in kept_rows {
+                let v = vals[r];
+                if v.is_infinite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: col_name.to_owned(),
+                        index: r,
+                    });
+                }
+                if !v.is_finite() || v < 0.0 || v.fract() != 0.0 || v > MAX_EXACT_F64_INT {
+                    return Err(SoError::InvalidInput(format!(
+                        "id column `{col_name}` must contain non-negative integer values, got {v}"
+                    )));
+                }
+                out.push(v as usize);
+            }
+        }
+        ColumnView::Bool(vals) => {
+            for &r in kept_rows {
+                out.push(usize::from(vals[r]));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Run `Formula::validate_lossless_numeric_i64` while excluding auxiliary cluster/time table
+/// columns from `.` wildcard expansion so auxiliary `I64` IDs never trigger spurious numeric checks.
+pub(crate) fn validate_lossless_i64_excluding(
+    parsed: &so_formula::Formula,
+    context: &str,
+    view: &so_core::TableView<'_>,
+    aux_table_cols: &[&str],
+) -> so_core::SoResult<()> {
+    if parsed.contains_dot() && !aux_table_cols.is_empty() {
+        let lhs_var = match &parsed.lhs {
+            Some(so_formula::Factor::Var(v)) => Some(v.as_str()),
+            _ => None,
+        };
+        let mut filtered_cols = Vec::new();
+        for (name, col) in view.iter() {
+            if !aux_table_cols.contains(&name) || lhs_var == Some(name) {
+                filtered_cols.push((name, col));
+            }
+        }
+        let filtered_view = so_core::TableView::from_columns(filtered_cols)?;
+        parsed.validate_lossless_numeric_i64(context, &filtered_view)
+    } else {
+        parsed.validate_lossless_numeric_i64(context, view)
+    }
+}
+
 /// Convert a [`HypothesisTest`] into a standardized Python dict.
 pub(crate) fn hypothesis_test_to_dict<'py>(
     py: Python<'py>,

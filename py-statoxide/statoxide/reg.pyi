@@ -20,6 +20,9 @@ def fit_ols(
     pred_alpha: float = 0.05,
     wald_r: Any | None = None,
     wald_q: Any | None = None,
+    weights: Any | None = None,
+    weight_type: str | None = None,
+    missing: str | None = None,
 ) -> dict[str, Any]: ...
 def fit_ols_formula(
     formula: str,
@@ -36,6 +39,8 @@ def fit_ols_formula(
     pred_alpha: float = 0.05,
     wald_r: Any | None = None,
     wald_q: Any | None = None,
+    weights: Any | None = None,
+    weight_type: str | None = None,
 ) -> dict[str, Any]: ...
 def fit_wls(
     x: Any,
@@ -53,6 +58,8 @@ def fit_wls(
     seed: int = 42,
     x_new: Any | None = None,
     pred_alpha: float = 0.05,
+    weight_type: str | None = None,
+    missing: str | None = None,
 ) -> dict[str, Any]: ...
 def fit_gls(
     x: Any,
@@ -126,6 +133,9 @@ def fit_glm(
     x_new: Any | None = None,
     offset_new: Any | None = None,
     link_power: float | None = None,
+    weights: Any | None = None,
+    weight_type: str | None = None,
+    missing: str | None = None,
 ) -> dict[str, Any]: ...
 def fit_glm_formula(
     formula: str,
@@ -147,6 +157,9 @@ def fit_glm_formula(
     x_new: Any | None = None,
     offset_new: Any | None = None,
     link_power: float | None = None,
+    weights: Any | None = None,
+    weight_type: str | None = None,
+    prior_weights: Any | None = None,
 ) -> dict[str, Any]: ...
 def fit_gee(
     x: Any,
@@ -503,6 +516,7 @@ def ols_influence_diagnostics(
     x: Any,
     y: Any,
     weights: Any | None = None,
+    weight_type: str | None = None,
 ) -> dict[str, Any]: ...
 def anova_lm_nested(x_models: Any, y: Any) -> dict[str, Any]: ...
 def fit_beta_reg(

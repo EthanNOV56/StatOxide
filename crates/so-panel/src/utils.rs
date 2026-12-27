@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use so_core::{
     Alternative, CoefficientRow, ConfInt, HypothesisTest, SoError, SoResult, SummaryTable,
-    validate_finite_slice, validate_non_empty,
+    WeightKind, Weights, validate_finite_slice, validate_non_empty,
 };
 use so_dist::{ChiSquared, ContinuousDist, FisherF, Normal, StudentT};
 use so_linalg::{
@@ -613,10 +613,136 @@ pub(crate) struct SandwichInputs<'a> {
     pub(crate) hat_diag: Option<&'a [f64]>,
 }
 
+/// Validate ADR-005 `Weights × PanelVcovSpec` compatibility and mandatory refusals.
+pub(crate) fn validate_panel_vcov_for_weights(
+    spec: &PanelVcovSpec,
+    weight_kind: WeightKind,
+    has_interior_omission: bool,
+    has_zero_weight: bool,
+) -> SoResult<()> {
+    match weight_kind {
+        WeightKind::Sampling => match spec {
+            PanelVcovSpec::Homoskedastic => {
+                return Err(SoError::InvalidInput(
+                    "Weights::Sampling (pweight) does not support Homoskedastic covariance; use HC0, HC1, Clustered, or DriscollKraay"
+                        .to_owned(),
+                ));
+            }
+            PanelVcovSpec::HC2 | PanelVcovSpec::HC3 | PanelVcovSpec::HC4 => {
+                return Err(SoError::UnsupportedOperation(
+                    "Weights::Sampling (pweight) does not support leverage-adjusted HC2/HC3/HC4 covariance; use HC0, HC1, Clustered, or DriscollKraay"
+                        .to_owned(),
+                ));
+            }
+            PanelVcovSpec::Hac { .. } => {
+                return Err(SoError::UnsupportedOperation(
+                    "Weights::Sampling (pweight) does not support 1D HAC covariance; use DriscollKraay for panel time dependence"
+                        .to_owned(),
+                ));
+            }
+            _ => {}
+        },
+        WeightKind::Frequency => {
+            if matches!(spec, PanelVcovSpec::Hac { .. }) {
+                return Err(SoError::UnsupportedOperation(
+                    "Weights::Frequency (fweight) does not support 1D HAC covariance because row replication breaks calendar lag spacing"
+                        .to_owned(),
+                ));
+            }
+        }
+        WeightKind::Uniform | WeightKind::Analytic => {}
+    }
+
+    if matches!(spec, PanelVcovSpec::Hac { .. }) {
+        if has_interior_omission {
+            return Err(SoError::InvalidInput(
+                "HAC covariance is undefined when interior observations were omitted by MissingPolicy::Omit"
+                    .to_owned(),
+            ));
+        }
+        if has_zero_weight {
+            return Err(SoError::InvalidInput(
+                "HAC covariance requires strictly positive weights (w_t > 0) for every retained observation"
+                    .to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Extract active weights aligned to `active_indices` (already strictly positive after
+/// zero-weight and HDFE singleton pruning), equilibrating `Analytic`/`Sampling` weights by
+/// exact power-of-two scaling (0-ULP mantissa preserving) and returning
+/// `(active_weights_norm, weight_scale, n_eff)`.
+pub(crate) fn equilibrate_active_weights_for_panel(
+    weights: &Weights,
+    active_indices: &[usize],
+    n_input: usize,
+) -> SoResult<(Option<Vec<f64>>, f64, f64)> {
+    weights.validate_len(n_input)?;
+    let n_act = active_indices.len();
+    if n_act == 0 {
+        return Err(SoError::InsufficientObservations {
+            context: "panel active sample".to_owned(),
+            required: 1,
+            actual: 0,
+        });
+    }
+    match weights {
+        Weights::Uniform => Ok((None, 1.0, n_act as f64)),
+        Weights::Frequency(w) => {
+            let mut act_w = Vec::with_capacity(n_act);
+            let mut total: u64 = 0;
+            for &idx in active_indices {
+                let wi = w[idx];
+                act_w.push(wi);
+                total = total.checked_add(wi as u64).ok_or_else(|| {
+                    SoError::InvalidInput(
+                        "frequency weight sum overflowed u64 precision".to_owned(),
+                    )
+                })?;
+            }
+            if total == 0 {
+                return Err(SoError::InvalidInput(
+                    "sum of active frequency weights must be strictly positive".to_owned(),
+                ));
+            }
+            Ok((Some(act_w), 1.0, total as f64))
+        }
+        Weights::Analytic(w) | Weights::Sampling(w) => {
+            let raw_act: Vec<f64> = active_indices.iter().map(|&i| w[i]).collect();
+            let typed_act = if matches!(weights, Weights::Sampling(_)) {
+                Weights::Sampling(raw_act.clone())
+            } else {
+                Weights::Analytic(raw_act.clone())
+            };
+            let eq_act = typed_act.equilibrated_active(n_act)?;
+            let scale = raw_act[0] / eq_act[0];
+            Ok((Some(eq_act), scale, n_act as f64))
+        }
+    }
+}
+
 /// Dispatch [`PanelVcovSpec`] to [`so_reg::compute_sandwich_vcov`] and return `(vcov, t_df)`.
 pub(crate) fn compute_panel_vcov(inp: &SandwichInputs<'_>) -> SoResult<(Mat<f64>, Option<f64>)> {
+    compute_panel_vcov_weighted(inp, WeightKind::Uniform, None, false)
+}
+
+/// Dispatch [`PanelVcovSpec`] with ADR-005 weight semantics and interior-omission metadata
+/// to [`so_reg::compute_sandwich_vcov`] and return `(vcov, t_df)`.
+pub(crate) fn compute_panel_vcov_weighted(
+    inp: &SandwichInputs<'_>,
+    weight_kind: WeightKind,
+    weights: Option<&[f64]>,
+    has_interior_omission: bool,
+) -> SoResult<(Mat<f64>, Option<f64>)> {
     let kind = inp.spec.to_vcov_kind();
-    let mut req = VcovRequest::new(kind, inp.df_resid);
+    let mut req = VcovRequest::new(kind, inp.df_resid)
+        .with_weight_kind(weight_kind)
+        .with_has_interior_omission(has_interior_omission);
+    if let Some(w) = weights {
+        req.weights = Some(w);
+    }
     if let Some(s2) = inp.sigma2 {
         req = req.with_sigma2(s2);
     }

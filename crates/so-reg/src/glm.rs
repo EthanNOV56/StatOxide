@@ -9,14 +9,14 @@ use std::cell::Cell;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{
-    ConfInt, MissingPolicy, SoError, SoResult, SummaryTable, TableView, VcovKind,
-    validate_finite_slice, validate_positive,
+    ConfInt, FitDiagnostics, MissingPolicy, SoError, SoResult, SummaryTable, TableView, VcovKind,
+    WeightKind, Weights, validate_finite_slice, validate_positive,
 };
 use so_formula::{Formula, FormulaEncoding};
 use so_linalg::{
     ColPivQrSolver, Mat, MatRef, Par, ProductWorkspace, SvdSolver, col_ref_from_slice, col_to_vec,
     compensated_gemv_t_into, dot, get_global_parallelism, gram_xtx, inf_norm, map_error, mat_mul,
-    mat_mul_t, mat_vec_mul, mat_vec_mul_into, mat_vec_update, scal, two_sum, validate_finite_mat,
+    mat_mul_t, mat_vec_mul, mat_vec_mul_into, mat_vec_update, two_sum, validate_finite_mat,
 };
 use so_optim::{IrlsConfig, IrlsModel, solve_irls};
 use so_special::{expit, lgamma, log_ndtr, log_norm_sf, logit, norm_cdf, norm_ppf};
@@ -26,7 +26,10 @@ use crate::utils::{
     CoefTableInput, HALF_LN_2PI, build_summary_table, norm_pdf, normal_inference,
     resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize, validate_xy,
 };
-use crate::vcov::{ClusterSpec, VcovRequest, compute_sandwich_vcov};
+use crate::vcov::{
+    ClusterSpec, VcovRequest, compute_sandwich_vcov, equilibrate_full_weights,
+    validate_weights_vcov_compatibility,
+};
 
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -336,30 +339,59 @@ impl GlmFamily {
         prior_weights: Option<&[f64]>,
         scale: f64,
     ) -> f64 {
+        self.log_likelihood_typed(y, mu, prior_weights, WeightKind::Analytic, scale)
+    }
+
+    /// Evaluate the family log-likelihood honoring ADR-005 [`WeightKind`] semantics:
+    /// - [`WeightKind::Frequency`]: exact sum of $N_f$ unit log-densities (Gaussian uses $N_f$
+    ///   without $+\frac{1}{2}\sum\ln w_i$; Gamma uses unit shape $k = 1/\hat{\phi}$ outside $w_i$;
+    ///   InverseGaussian uses unit dispersion $\hat{\phi}$ outside $w_i$).
+    /// - [`WeightKind::Analytic`] / [`WeightKind::Uniform`] / EDM `prior_weights`: precision-scaled
+    ///   exponential dispersion densities invariant under $(w, \hat{\phi}) \mapsto (c w, c \hat{\phi})$.
+    #[must_use]
+    pub(crate) fn log_likelihood_typed(
+        &self,
+        y: &[f64],
+        mu: &[f64],
+        weights: Option<&[f64]>,
+        weight_kind: WeightKind,
+        scale: f64,
+    ) -> f64 {
         let phi = scale.max(1e-300);
+        let is_freq = weight_kind == WeightKind::Frequency;
         let mut ll = 0.0_f64;
 
         match *self {
             Self::Gaussian => {
                 let mut rss = 0.0_f64;
                 let mut log_w = 0.0_f64;
-                let mut n_eff = 0usize;
+                let mut n_act = 0usize;
+                let mut n_freq = 0.0_f64;
                 for (i, (&yi, &mi)) in y.iter().zip(mu.iter()).enumerate() {
-                    let wi = prior_weights.map_or(1.0, |w| w[i]);
+                    let wi = weights.map_or(1.0, |w| w[i]);
                     if wi <= 0.0 {
                         continue;
                     }
-                    n_eff += 1;
+                    n_act += 1;
+                    n_freq += wi;
                     rss += wi * (yi - mi).powi(2);
-                    log_w += wi.ln();
+                    if !is_freq {
+                        log_w += wi.ln();
+                    }
                 }
-                let nf = (n_eff.max(1)) as f64;
-                let s_mle = (rss / nf).max(1e-300);
-                -nf * HALF_LN_2PI - 0.5 * nf * (1.0 + s_mle.ln()) + 0.5 * log_w
+                if is_freq {
+                    let nf = n_freq.max(1.0);
+                    let s_mle = (rss / nf).max(1e-300);
+                    -nf * HALF_LN_2PI - 0.5 * nf * (1.0 + s_mle.ln())
+                } else {
+                    let nf = (n_act.max(1)) as f64;
+                    let s_mle = (rss / nf).max(1e-300);
+                    -nf * HALF_LN_2PI - 0.5 * nf * (1.0 + s_mle.ln()) + 0.5 * log_w
+                }
             }
             Self::Binomial => {
                 for (i, (&yi, &mi)) in y.iter().zip(mu.iter()).enumerate() {
-                    let wi = prior_weights.map_or(1.0, |w| w[i]);
+                    let wi = weights.map_or(1.0, |w| w[i]);
                     if wi <= 0.0 {
                         continue;
                     }
@@ -376,7 +408,7 @@ impl GlmFamily {
             }
             Self::Poisson => {
                 for (i, (&yi, &mi)) in y.iter().zip(mu.iter()).enumerate() {
-                    let wi = prior_weights.map_or(1.0, |w| w[i]);
+                    let wi = weights.map_or(1.0, |w| w[i]);
                     if wi <= 0.0 {
                         continue;
                     }
@@ -386,34 +418,50 @@ impl GlmFamily {
                 ll
             }
             Self::Gamma => {
+                let k_unit = (1.0 / phi).max(1e-12);
                 for (i, (&yi, &mi)) in y.iter().zip(mu.iter()).enumerate() {
-                    let wi = prior_weights.map_or(1.0, |w| w[i]);
+                    let wi = weights.map_or(1.0, |w| w[i]);
                     if wi <= 0.0 {
                         continue;
                     }
                     let m = mi.max(1e-15);
-                    let k = (wi / phi).max(1e-12);
-                    ll += k * (k / m).ln() + (k - 1.0) * yi.ln() - k * yi / m - lgamma(k);
+                    if is_freq {
+                        ll += wi
+                            * (k_unit * (k_unit / m).ln() + (k_unit - 1.0) * yi.ln()
+                                - k_unit * yi / m
+                                - lgamma(k_unit));
+                    } else {
+                        let k = (wi / phi).max(1e-12);
+                        ll += k * (k / m).ln() + (k - 1.0) * yi.ln() - k * yi / m - lgamma(k);
+                    }
                 }
                 ll
             }
             Self::InverseGaussian => {
                 for (i, (&yi, &mi)) in y.iter().zip(mu.iter()).enumerate() {
-                    let wi = prior_weights.map_or(1.0, |w| w[i]);
+                    let wi = weights.map_or(1.0, |w| w[i]);
                     if wi <= 0.0 {
                         continue;
                     }
                     let m = mi.max(1e-15);
-                    let denom = (phi / wi.max(1e-15)).max(1e-300);
-                    ll += -HALF_LN_2PI
-                        - 0.5 * (denom * yi.powi(3)).ln()
-                        - (yi - m).powi(2) / (2.0 * denom * m * m * yi);
+                    if is_freq {
+                        let denom = phi.max(1e-300);
+                        ll += wi
+                            * (-HALF_LN_2PI
+                                - 0.5 * (denom * yi.powi(3)).ln()
+                                - (yi - m).powi(2) / (2.0 * denom * m * m * yi));
+                    } else {
+                        let denom = (phi / wi.max(1e-15)).max(1e-300);
+                        ll += -HALF_LN_2PI
+                            - 0.5 * (denom * yi.powi(3)).ln()
+                            - (yi - m).powi(2) / (2.0 * denom * m * m * yi);
+                    }
                 }
                 ll
             }
             Self::NegativeBinomial { alpha } => {
                 for (i, (&yi, &mi)) in y.iter().zip(mu.iter()).enumerate() {
-                    let wi = prior_weights.map_or(1.0, |w| w[i]);
+                    let wi = weights.map_or(1.0, |w| w[i]);
                     if wi <= 0.0 {
                         continue;
                     }
@@ -433,7 +481,7 @@ impl GlmFamily {
             Self::Tweedie { .. } | Self::QuasiPoisson | Self::QuasiBinomial => {
                 let mut dev = 0.0_f64;
                 for (i, (&yi, &mi)) in y.iter().zip(mu.iter()).enumerate() {
-                    let wi = prior_weights.map_or(1.0, |w| w[i]);
+                    let wi = weights.map_or(1.0, |w| w[i]);
                     if wi <= 0.0 {
                         continue;
                     }
@@ -711,6 +759,10 @@ pub enum ScaleMethod {
     Fixed(f64),
 }
 
+const fn default_glm_missing() -> MissingPolicy {
+    MissingPolicy::Raise
+}
+
 /// Configuration for [`GlmModel::fit`] and [`GlmModel::fit_formula`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GlmConfig {
@@ -720,8 +772,15 @@ pub struct GlmConfig {
     pub link: Option<GlmLink>,
     /// Optional fixed offset vector added to the linear predictor $\eta = X \beta + \text{offset}$.
     pub offset: Option<Vec<f64>>,
-    /// Optional non-negative prior observation weights.
+    /// Optional exact EDM trial/exposure divisors (`var_weights`, e.g., grouped Binomial trials).
+    /// Mutually exclusive with non-`Uniform` [`Self::weights`].
     pub prior_weights: Option<Vec<f64>>,
+    /// Typed observation weights (`Uniform`, `Frequency`, `Analytic`, or `Sampling`; default `Uniform`).
+    #[serde(default)]
+    pub weights: Weights,
+    /// Missing-value policy (`Raise` or `Omit`; explicit default `Raise`, refuses `Propagate`).
+    #[serde(default = "default_glm_missing")]
+    pub missing: MissingPolicy,
     /// Covariance estimator kind (default `Homoskedastic`; supports `HC0`–`HC4`, `HAC`, `Clustered`, `DriscollKraay`).
     pub vcov_kind: VcovKind,
     /// Optional one-way or multi-way cluster identifiers (each vector of length `n`)
@@ -748,6 +807,8 @@ impl GlmConfig {
             link: None,
             offset: None,
             prior_weights: None,
+            weights: Weights::Uniform,
+            missing: MissingPolicy::Raise,
             vcov_kind: VcovKind::Homoskedastic,
             clusters: None,
             time_ids: None,
@@ -771,10 +832,24 @@ impl GlmConfig {
         self
     }
 
-    /// Attach prior observation weights.
+    /// Attach exact EDM trial/exposure divisors (`var_weights`).
     #[must_use]
     pub fn with_prior_weights(mut self, weights: Vec<f64>) -> Self {
         self.prior_weights = Some(weights);
+        self
+    }
+
+    /// Attach typed observation weights (`Uniform`, `Frequency`, `Analytic`, or `Sampling`).
+    #[must_use]
+    pub fn with_weights(mut self, weights: Weights) -> Self {
+        self.weights = weights;
+        self
+    }
+
+    /// Set the missing-value handling policy (`Raise` or `Omit`).
+    #[must_use]
+    pub fn with_missing(mut self, missing: MissingPolicy) -> Self {
+        self.missing = missing;
         self
     }
 
@@ -972,19 +1047,75 @@ pub struct GlmFit {
     pub iterations: usize,
     /// Numerical rank of the weighted design matrix.
     pub rank: usize,
-    /// Residual degrees of freedom `n_obs - rank`.
+    /// Residual degrees of freedom `n_eff - rank`.
     pub df_resid: f64,
-    /// Number of observations.
+    /// Number of retained observations.
     pub n_obs: usize,
+    /// Raw input observation count prior to [`MissingPolicy::Omit`].
+    #[serde(default)]
+    pub n_obs_raw: usize,
+    /// Number of strictly positive active observations (`w_i > 0`).
+    #[serde(default)]
+    pub n_active: usize,
+    /// Effective degrees-of-freedom sample size (`N_f` for `Frequency`, `n_active` otherwise).
+    #[serde(default)]
+    pub n_eff: f64,
+    /// Observation weight semantics used in estimation.
+    #[serde(default)]
+    pub weight_kind: WeightKind,
+    /// Whether interior rows were omitted by [`MissingPolicy::Omit`].
+    #[serde(default)]
+    pub has_interior_omission: bool,
     /// Predictor column names.
     pub col_names: Vec<String>,
     /// Fitted formula encoding when constructed via `fit_formula`.
     pub encoding: Option<FormulaEncoding>,
+    /// Optional normalized active observation weights $\tilde{w}_i = w_i / \sum_{r \in \mathcal{A}} w_r$
+    /// (`0.0` on inactive `w_i == 0` rows) retained for weighted AME/MEM.
+    #[serde(default)]
+    normalized_weights: Option<Vec<f64>>,
+    /// Optional retained observation offset vector matching `n_obs`, used in AME/MEM.
+    #[serde(default)]
+    retained_offset: Option<Vec<f64>>,
     /// Significance level retained for marginal effects.
     alpha: f64,
 }
 
 impl GlmFit {
+    /// Return standardized [`FitDiagnostics`] including ADR-005 weight semantics and sample counts.
+    #[must_use]
+    pub fn diagnostics(&self) -> FitDiagnostics {
+        let has_ll = self.weight_kind != WeightKind::Sampling && self.log_likelihood.is_finite();
+        let df_model = (self.rank as f64 - 1.0).max(0.0);
+        FitDiagnostics {
+            n_obs: self.n_obs,
+            df_model,
+            df_resid: self.df_resid,
+            log_likelihood: has_ll.then_some(self.log_likelihood),
+            aic: (has_ll && self.aic.is_finite()).then_some(self.aic),
+            bic: (has_ll && self.bic.is_finite()).then_some(self.bic),
+            r_squared: None,
+            adj_r_squared: None,
+            converged: self.converged,
+            iterations: self.iterations,
+            weight_kind: self.weight_kind,
+            n_raw: Some(if self.n_obs_raw > 0 {
+                self.n_obs_raw
+            } else {
+                self.n_obs
+            }),
+            n_active: Some(if self.n_active > 0 {
+                self.n_active
+            } else {
+                self.n_obs
+            }),
+            n_eff: Some(if self.n_eff > 0.0 {
+                self.n_eff
+            } else {
+                self.n_obs as f64
+            }),
+        }
+    }
     /// Predict linear predictor $\hat{\eta}_{\text{new}} = X_{\text{new}} \hat{\beta} + \text{offset}$.
     ///
     /// # Errors
@@ -1035,8 +1166,10 @@ impl GlmFit {
         Ok(eta.into_iter().map(|e| self.link.inv_link(e)).collect())
     }
 
-    /// Compute Average Marginal Effects (AME) $\frac{1}{n} \sum_{i=1}^n g'(\hat{\eta}_i) \hat{\beta}_j$
-    /// with exact analytical Delta-method standard errors, $z$-statistics, $p$-values, and CIs.
+    /// Compute Average Marginal Effects (AME) $\sum_{i \in \mathcal{A}} \tilde{w}_i g'(\hat{\eta}_i) \hat{\beta}_j$
+    /// (weighted by normalized active observation weights $\tilde{w}_i$ and incorporating any fitted
+    /// `offset`, excluding `w_i = 0` dead rows) with exact analytical Delta-method standard errors,
+    /// $z$-statistics, $p$-values, and CIs.
     ///
     /// # Errors
     ///
@@ -1053,21 +1186,55 @@ impl GlmFit {
         }
         validate_finite_mat("x", x)?;
 
-        let eta = mat_vec_mul(x, &self.coefficients)?;
-        let nf = n as f64;
-        let mut mean_d1 = 0.0_f64;
-        let mut d2_vec = Vec::with_capacity(n);
+        let nw_slice = self
+            .normalized_weights
+            .as_deref()
+            .filter(|nw| nw.len() == n);
+        let off_slice = self.retained_offset.as_deref().filter(|o| o.len() == n);
 
-        for &ei in &eta {
-            mean_d1 += self.link.dmu_deta(ei);
-            d2_vec.push(self.link.d2mu_deta2(ei));
+        let (x_eff_storage, nw_eff, off_eff): (Option<Mat<f64>>, Vec<f64>, Option<Vec<f64>>) =
+            if let Some(nw) = nw_slice {
+                let active: Vec<usize> = (0..n).filter(|&i| nw[i] > 0.0).collect();
+                if active.is_empty() {
+                    return Err(SoError::InvalidInput(
+                        "GlmFit::average_marginal_effects requires at least one positive-weight observation"
+                            .to_owned(),
+                    ));
+                }
+                if active.len() < n {
+                    let x_act = Mat::from_fn(active.len(), p, |r, j| x[(active[r], j)]);
+                    let w_act: Vec<f64> = active.iter().map(|&i| nw[i]).collect();
+                    let o_act = off_slice.map(|o| active.iter().map(|&i| o[i]).collect());
+                    (Some(x_act), w_act, o_act)
+                } else {
+                    (None, nw.to_vec(), off_slice.map(<[f64]>::to_vec))
+                }
+            } else {
+                (
+                    None,
+                    vec![1.0 / (n as f64); n],
+                    off_slice.map(<[f64]>::to_vec),
+                )
+            };
+        let x_use = x_eff_storage.as_ref().map_or(x, Mat::as_ref);
+        let m = x_use.nrows();
+
+        let mut eta = mat_vec_mul(x_use, &self.coefficients)?;
+        if let Some(ref off) = off_eff {
+            for (e, &o) in eta.iter_mut().zip(off.iter()) {
+                *e += o;
+            }
         }
-        mean_d1 /= nf;
-        let mut mean_d2_x = mat_vec_mul(x.transpose(), &d2_vec)?;
-        scal(1.0 / nf, &mut mean_d2_x);
+        let mut mean_d1 = 0.0_f64;
+        let mut w_d2_vec = Vec::with_capacity(m);
+        for (&ei, &wi) in eta.iter().zip(nw_eff.iter()) {
+            mean_d1 += wi * self.link.dmu_deta(ei);
+            w_d2_vec.push(wi * self.link.d2mu_deta2(ei));
+        }
+        let mean_d2_x = mat_vec_mul(x_use.transpose(), &w_d2_vec)?;
 
         let effects: Vec<f64> = self.coefficients.iter().map(|&b| mean_d1 * b).collect();
-        // Exact Jacobian J[j, k] = mean_d1 * delta_{jk} + beta_j * mean(g''(eta_i) * x_{ik}).
+        // Exact Jacobian J[j, k] = mean_d1 * delta_{jk} + beta_j * sum_i w_tilde_i * g''(eta_i) * x_{ik}.
         let jac = Mat::from_fn(p, p, |j, k| {
             let diag = if j == k { mean_d1 } else { 0.0 };
             diag + self.coefficients[j] * mean_d2_x[k]
@@ -1092,8 +1259,10 @@ impl GlmFit {
         })
     }
 
-    /// Compute Marginal Effects at Means (MEM) $g'(\bar{x}^\top \hat{\beta}) \hat{\beta}_j$
-    /// with exact analytical Delta-method standard errors and confidence intervals.
+    /// Compute Marginal Effects at Means (MEM) $g'(\bar{x}_w^\top \hat{\beta} + \bar{o}_w) \hat{\beta}_j$
+    /// (weighted by normalized active observation weights $\tilde{w}_i$ and incorporating any fitted
+    /// `offset`, excluding `w_i = 0` dead rows) with exact analytical Delta-method standard errors
+    /// and confidence intervals.
     ///
     /// # Errors
     ///
@@ -1110,10 +1279,44 @@ impl GlmFit {
         }
         validate_finite_mat("x", x)?;
 
-        let nf = n as f64;
-        let ones = vec![1.0 / nf; n];
-        let x_bar = mat_vec_mul(x.transpose(), &ones)?;
-        let eta_bar = dot(&x_bar, &self.coefficients)?;
+        let nw_slice = self
+            .normalized_weights
+            .as_deref()
+            .filter(|nw| nw.len() == n);
+        let off_slice = self.retained_offset.as_deref().filter(|o| o.len() == n);
+
+        let (x_eff_storage, nw_eff, off_eff): (Option<Mat<f64>>, Vec<f64>, Option<Vec<f64>>) =
+            if let Some(nw) = nw_slice {
+                let active: Vec<usize> = (0..n).filter(|&i| nw[i] > 0.0).collect();
+                if active.is_empty() {
+                    return Err(SoError::InvalidInput(
+                        "GlmFit::marginal_effects_at_means requires at least one positive-weight observation"
+                            .to_owned(),
+                    ));
+                }
+                if active.len() < n {
+                    let x_act = Mat::from_fn(active.len(), p, |r, j| x[(active[r], j)]);
+                    let w_act: Vec<f64> = active.iter().map(|&i| nw[i]).collect();
+                    let o_act = off_slice.map(|o| active.iter().map(|&i| o[i]).collect());
+                    (Some(x_act), w_act, o_act)
+                } else {
+                    (None, nw.to_vec(), off_slice.map(<[f64]>::to_vec))
+                }
+            } else {
+                (
+                    None,
+                    vec![1.0 / (n as f64); n],
+                    off_slice.map(<[f64]>::to_vec),
+                )
+            };
+        let x_use = x_eff_storage.as_ref().map_or(x, Mat::as_ref);
+
+        let x_bar = mat_vec_mul(x_use.transpose(), &nw_eff)?;
+        let off_bar = match off_eff {
+            Some(ref off) => dot(&nw_eff, off)?,
+            None => 0.0,
+        };
+        let eta_bar = dot(&x_bar, &self.coefficients)? + off_bar;
         let d1 = self.link.dmu_deta(eta_bar);
         let d2 = self.link.d2mu_deta2(eta_bar);
 
@@ -2696,39 +2899,132 @@ impl GlmModel {
     ///
     /// # Errors
     ///
-    /// Returns [`SoError`] if inputs, family/link domain, weights, offsets, or configuration are invalid.
+    /// Returns [`SoError`] if inputs, family/link domain, weights, offsets, missing policy,
+    /// or configuration are invalid.
     pub fn fit(
         x: MatRef<'_, f64>,
         y: &[f64],
         config: &GlmConfig,
         col_names: Option<&[String]>,
     ) -> SoResult<GlmFit> {
-        let (_, p) = validate_xy("GlmModel::fit", x, y)?;
+        config.missing.validate_for_estimation("GlmModel::fit")?;
+        if !config.weights.is_uniform() && config.prior_weights.is_some() {
+            return Err(SoError::InvalidInput(
+                "GlmConfig cannot specify both non-uniform `weights` and `prior_weights` (var_weights)"
+                    .to_owned(),
+            ));
+        }
+        let n_raw = x.nrows();
+        let p = x.ncols();
+        if n_raw == 0 || p == 0 {
+            return Err(SoError::InvalidInput(format!(
+                "GlmModel::fit: design matrix must be non-empty, got {n_raw}x{p}"
+            )));
+        }
+        if y.len() != n_raw {
+            return Err(SoError::DimensionMismatch {
+                context: "GlmModel::fit response y".to_owned(),
+                expected: n_raw,
+                actual: y.len(),
+            });
+        }
+        validate_glm_aux_lengths(config, n_raw)?;
         config.family.validate()?;
-        config.family.validate_response(y)?;
         let link = config.link.unwrap_or_else(|| config.family.default_link());
         link.validate()?;
         if let ScaleMethod::Fixed(s) = config.scale_method {
             validate_positive("ScaleMethod::Fixed", s)?;
         }
         let names = resolve_col_names(p, col_names)?;
-        Self::fit_inner::<false>(x, y, config, link, names, None)
+
+        if config.missing == MissingPolicy::Raise {
+            validate_finite_mat("x", x)?;
+            validate_finite_slice("y", y)?;
+            config.family.validate_response(y)?;
+            return Self::fit_inner::<false>(x, y, config, link, names, None, n_raw, false);
+        }
+
+        // MissingPolicy::Omit: scan y, all columns of X, offset, weights, and prior_weights
+        // unconditionally for ±Inf and drop NaN rows listwise.
+        let x_cols: Vec<Vec<f64>> = (0..p)
+            .map(|j| (0..n_raw).map(|i| x[(i, j)]).collect())
+            .collect();
+        let mut scan_cols: Vec<(&str, &[f64])> = Vec::with_capacity(p + 4);
+        scan_cols.push(("y", y));
+        for col in &x_cols {
+            scan_cols.push(("x", col.as_slice()));
+        }
+        if let Some(ref off) = config.offset {
+            scan_cols.push(("offset", off.as_slice()));
+        }
+        if let Some(w_raw) = config.weights.as_slice() {
+            scan_cols.push(("weights", w_raw));
+        }
+        if let Some(ref pw) = config.prior_weights {
+            scan_cols.push(("prior_weights", pw.as_slice()));
+        }
+        let kept_rows = config.missing.listwise_kept_rows(n_raw, &scan_cols)?;
+        let has_interior = MissingPolicy::has_interior_omission(&kept_rows);
+        let mut cfg_sub = subset_glm_config(config, &kept_rows)?;
+        cfg_sub.missing = MissingPolicy::Raise;
+
+        if kept_rows.len() == n_raw {
+            config.family.validate_response(y)?;
+            return Self::fit_inner::<false>(x, y, &cfg_sub, link, names, None, n_raw, false);
+        }
+
+        let n_ret = kept_rows.len();
+        let x_sub = Mat::from_fn(n_ret, p, |r, j| x[(kept_rows[r], j)]);
+        let y_sub: Vec<f64> = kept_rows.iter().map(|&i| y[i]).collect();
+        config.family.validate_response(&y_sub)?;
+        Self::fit_inner::<false>(
+            x_sub.as_ref(),
+            &y_sub,
+            &cfg_sub,
+            link,
+            names,
+            None,
+            n_raw,
+            has_interior,
+        )
     }
 
-    /// Parse a Wilkinson–Rogers formula (including any `offset(...)` terms), materialize it
-    /// against `table`, and fit a GLM.
+    /// Parse a Wilkinson–Rogers formula (including any `offset(...)` terms), atomically
+    /// listwise-align formula columns and auxiliary arrays (`weights`, `prior_weights`,
+    /// `offset`, `clusters`, `time_ids`) via [`Formula::materialize_with_aux`], and fit a GLM.
     ///
     /// # Errors
     ///
-    /// Returns [`SoError`] on formula errors, missing response, or GLM estimation errors.
+    /// Returns [`SoError`] on `MissingPolicy::Propagate`, `±Inf` in formula or auxiliary arrays,
+    /// formula errors, missing response, or GLM estimation errors.
     pub fn fit_formula(
         formula: &str,
         table: &TableView<'_>,
         missing: MissingPolicy,
         config: &GlmConfig,
     ) -> SoResult<GlmFit> {
+        missing.validate_for_estimation("GlmModel::fit_formula")?;
+        if !config.weights.is_uniform() && config.prior_weights.is_some() {
+            return Err(SoError::InvalidInput(
+                "GlmConfig cannot specify both non-uniform `weights` and `prior_weights` (var_weights)"
+                    .to_owned(),
+            ));
+        }
+        let n_raw = table.nrows();
+        validate_glm_aux_lengths(config, n_raw)?;
+
         let parsed = Formula::parse(formula)?;
-        let dm = parsed.materialize(table, missing)?;
+        let mut aux_numeric: Vec<(&str, &[f64])> = Vec::new();
+        if let Some(ref off) = config.offset {
+            aux_numeric.push(("offset", off.as_slice()));
+        }
+        if let Some(w_raw) = config.weights.as_slice() {
+            aux_numeric.push(("weights", w_raw));
+        }
+        if let Some(ref pw) = config.prior_weights {
+            aux_numeric.push(("prior_weights", pw.as_slice()));
+        }
+        let dm = parsed.materialize_with_aux(table, missing, &aux_numeric, &[])?;
         let y_col = dm.y.as_ref().ok_or_else(|| {
             SoError::FormulaError(
                 "GlmModel::fit_formula requires a two-sided formula with a response variable"
@@ -2737,7 +3033,10 @@ impl GlmModel {
         })?;
         let y = col_to_vec(y_col.as_ref());
         validate_xy("GlmModel::fit_formula", dm.x.as_ref(), &y)?;
-        let mut cfg = config.clone();
+
+        let has_interior = dm.has_interior_omission();
+        let mut cfg = subset_glm_config(config, &dm.kept_rows)?;
+        cfg.missing = MissingPolicy::Raise;
         if cfg.offset.is_none() && dm.offset.is_some() {
             cfg.offset = dm.offset;
         }
@@ -2755,9 +3054,15 @@ impl GlmModel {
             link,
             dm.col_names,
             Some(dm.encoding),
+            n_raw,
+            has_interior,
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal IRLS fit assembly with full sample-lineage metadata"
+    )]
     fn fit_inner<const FORCE_QR: bool>(
         x: MatRef<'_, f64>,
         y: &[f64],
@@ -2765,11 +3070,19 @@ impl GlmModel {
         link: GlmLink,
         col_names: Vec<String>,
         encoding: Option<FormulaEncoding>,
+        n_obs_raw: usize,
+        has_interior_omission: bool,
     ) -> SoResult<GlmFit> {
         let n = x.nrows();
         let p = x.ncols();
         let offset = config.offset.as_deref();
-        let prior_weights = config.prior_weights.as_deref();
+
+        if !config.weights.is_uniform() && config.prior_weights.is_some() {
+            return Err(SoError::InvalidInput(
+                "GlmConfig cannot specify both non-uniform `weights` and `prior_weights` (var_weights)"
+                    .to_owned(),
+            ));
+        }
 
         if let Some(off) = offset {
             if off.len() != n {
@@ -2781,7 +3094,11 @@ impl GlmModel {
             }
             validate_finite_slice("offset", off)?;
         }
-        if let Some(pw) = prior_weights {
+
+        // Resolve typed weight semantics vs legacy EDM `prior_weights` (`var_weights`).
+        let (weight_kind, w_irls_owned, weight_scale, n_eff) = if let Some(ref pw) =
+            config.prior_weights
+        {
             if pw.len() != n {
                 return Err(SoError::DimensionMismatch {
                     context: "GlmModel::fit prior_weights".to_owned(),
@@ -2790,16 +3107,74 @@ impl GlmModel {
                 });
             }
             validate_finite_slice("prior_weights", pw)?;
+            let mut n_pos = 0usize;
             for (idx, &w) in pw.iter().enumerate() {
                 if w < 0.0 {
                     return Err(SoError::InvalidInput(format!(
                         "GlmModel::fit: prior weight at index {idx} is negative ({w})"
                     )));
                 }
+                if w > 0.0 {
+                    n_pos += 1;
+                }
             }
-        }
+            if n_pos == 0 {
+                return Err(SoError::InsufficientObservations {
+                    context: "GlmModel::fit active observations".to_owned(),
+                    required: 1,
+                    actual: 0,
+                });
+            }
+            (WeightKind::Analytic, Some(pw.clone()), 1.0, n_pos as f64)
+        } else {
+            let wk = config.weights.kind();
+            let ne = config.weights.n_eff(n)?;
+            match wk {
+                WeightKind::Uniform => (WeightKind::Uniform, None, 1.0, ne),
+                WeightKind::Frequency => {
+                    let (w_opt, _) = equilibrate_full_weights(&config.weights, n)?;
+                    (WeightKind::Frequency, w_opt, 1.0, ne)
+                }
+                WeightKind::Analytic => {
+                    let is_fixed_phi = matches!(config.scale_method, ScaleMethod::Fixed(_))
+                        || (matches!(config.scale_method, ScaleMethod::Auto)
+                            && config.family.has_unit_dispersion());
+                    if is_fixed_phi && matches!(config.vcov_kind, VcovKind::Homoskedastic) {
+                        return Err(SoError::InvalidInput(
+                            "GLM with Weights::Analytic and fixed dispersion (Binomial/Poisson/NegativeBinomial with ScaleMethod::Auto, or ScaleMethod::Fixed) does not support VcovKind::Homoskedastic because analytic weights are only defined up to a positive scale; use Weights::Frequency for replicate counts, prior_weights (var_weights) for exact trial/exposure divisors, Quasi*/ScaleMethod::Pearson for estimated dispersion, or a sandwich VcovKind (HC0–HC4/Clustered)"
+                                .to_owned(),
+                        ));
+                    }
+                    let (w_opt, scale_w) = equilibrate_full_weights(&config.weights, n)?;
+                    (WeightKind::Analytic, w_opt, scale_w, ne)
+                }
+                WeightKind::Sampling => {
+                    let (w_eq_opt, _) = equilibrate_full_weights(&config.weights, n)?;
+                    let w_eq = w_eq_opt.unwrap_or_default();
+                    let w_sum: f64 = w_eq.iter().sum();
+                    if !w_sum.is_finite() || w_sum <= 0.0 {
+                        return Err(SoError::NumericalInstability(
+                            "GlmModel::fit: failed to normalize Sampling weights".to_owned(),
+                        ));
+                    }
+                    let norm_factor = ne / w_sum;
+                    let w_norm: Vec<f64> = w_eq
+                        .into_iter()
+                        .map(|wi| if wi > 0.0 { wi * norm_factor } else { 0.0 })
+                        .collect();
+                    (WeightKind::Sampling, Some(w_norm), 1.0, ne)
+                }
+            }
+        };
 
+        let prior_weights = w_irls_owned.as_deref();
         let has_zero_prior = prior_weights.is_some_and(|pw| pw.iter().any(|&w| w <= 0.0));
+        validate_weights_vcov_compatibility(
+            weight_kind,
+            config.vcov_kind,
+            has_interior_omission,
+            has_zero_prior,
+        )?;
         let active_rows_opt: Option<Vec<usize>> = if has_zero_prior {
             prior_weights.map(|pw| (0..n).filter(|&i| pw[i] > 0.0).collect())
         } else {
@@ -3078,28 +3453,28 @@ impl GlmModel {
             });
         }
 
-        let df_resid = ((n_act as f64) - (rank as f64)).max(0.0);
+        let df_resid = (n_eff - (rank as f64)).max(0.0);
         let mu = irls_res.mu;
 
         let post = compute_post_fit_diagnostics(ctx, &irls_res.eta, &mu);
-        let pearson_chi2 = post.pearson_chi2;
+        let pearson_chi2_eq = post.pearson_chi2;
         let deviance_residuals = post.deviance_residuals;
         let pearson_residuals = post.pearson_residuals;
         let working_residuals = post.working_residuals;
 
-        let scale = match config.scale_method {
+        let scale_eq = match config.scale_method {
             ScaleMethod::Auto => {
                 if config.family.has_unit_dispersion() {
                     1.0
                 } else if df_resid > 0.0 {
-                    pearson_chi2 / df_resid
+                    pearson_chi2_eq / df_resid
                 } else {
                     1.0
                 }
             }
             ScaleMethod::Pearson => {
                 if df_resid > 0.0 {
-                    pearson_chi2 / df_resid
+                    pearson_chi2_eq / df_resid
                 } else {
                     1.0
                 }
@@ -3111,88 +3486,74 @@ impl GlmModel {
                     1.0
                 }
             }
-            ScaleMethod::Fixed(s) => s,
+            ScaleMethod::Fixed(s) => s / weight_scale,
         };
+        let scale = match config.scale_method {
+            ScaleMethod::Fixed(s) => s,
+            _ => scale_eq * weight_scale,
+        };
+        let deviance = irls_res.deviance * weight_scale;
+        let pearson_chi2 = pearson_chi2_eq * weight_scale;
 
         let bread = irls_res
             .xtwx_pinv
             .unwrap_or_else(|| Mat::<f64>::zeros(p, p));
 
         let vcov = if matches!(config.vcov_kind, VcovKind::Homoskedastic) {
-            let mut v = Mat::from_fn(p, p, |i, j| scale * bread[(i, j)]);
+            let mut v = Mat::from_fn(p, p, |i, j| scale_eq * bread[(i, j)]);
             symmetrize(&mut v)?;
             v
         } else {
             // Exact GLM score vectors: s_i = w_i * (y_i - mu_i) / V(mu_i) * g'(eta_i) * x_i.
-            // For non-HAC estimators, slice to active rows (prior_w > 0) so zero-weight rows
-            // and dead zero-weight clusters never distort HC1/HC4/Cluster finite-sample scaling.
-            let slice_active = n_act < n && !matches!(config.vcov_kind, VcovKind::HAC { .. });
-            let row_indices: Vec<usize> = if slice_active {
-                active_rows_opt.clone().unwrap_or_else(|| (0..n).collect())
-            } else {
-                (0..n).collect()
-            };
-            let n_v = row_indices.len();
-            let scores = Mat::from_fn(n_v, p, |r, j| {
-                let i = row_indices[r];
+            let scores = Mat::from_fn(n, p, |i, j| {
                 let wi = prior_weights.map_or(1.0, |w| w[i]);
+                if wi <= 0.0 {
+                    return 0.0;
+                }
                 let mi = mu[i];
                 let dmu = link.dmu_deta_with_mean(irls_res.eta[i], Some(mi));
                 let var = config.family.variance(mi).max(1e-15);
                 wi * (y[i] - mi) * (dmu / var) * x[(i, j)]
             });
             // Reuse equilibrated Cholesky hat diagonal when available; otherwise QR fallback.
-            let full_hat = if need_hat_diag {
-                if let Some(hat) = irls_res.hat_diag {
-                    Some(hat)
+            // Under Frequency weights, convert aggregated leverage to unit leverage h_i^{agg} / w_i.
+            let hat_diag: Option<Vec<f64>> = if need_hat_diag {
+                let mut h = if let Some(hat) = irls_res.hat_diag {
+                    hat
                 } else {
                     let wx = Mat::from_fn(n, p, |i, j| {
                         irls_res.working_weights[i].max(0.0).sqrt() * x[(i, j)]
                     });
-                    Some(ColPivQrSolver::factor_equilibrated(wx.as_ref())?.hat_diag()?)
+                    ColPivQrSolver::factor_equilibrated(wx.as_ref())?.hat_diag()?
+                };
+                if let Some(pw) = prior_weights {
+                    for (hi, &wi) in h.iter_mut().zip(pw.iter()) {
+                        if wi <= 0.0 {
+                            *hi = 0.0;
+                        } else if weight_kind == WeightKind::Frequency {
+                            *hi /= wi;
+                        }
+                    }
                 }
+                Some(h)
             } else {
                 None
             };
-            let hat_diag: Option<Vec<f64>> = full_hat.map(|h| {
-                if slice_active {
-                    row_indices.iter().map(|&i| h[i]).collect()
-                } else {
-                    h
-                }
-            });
-            let mut req = VcovRequest::new(config.vcov_kind, df_resid).with_sigma2(scale);
+            let mut req = VcovRequest::new(config.vcov_kind, df_resid)
+                .with_sigma2(scale_eq)
+                .with_weight_kind(weight_kind)
+                .with_has_interior_omission(has_interior_omission);
+            if let Some(pw) = prior_weights {
+                req.weights = Some(pw);
+            }
             if let Some(ref h) = hat_diag {
                 req = req.with_hat_diag(h);
             }
-            let active_clusters: Vec<Vec<usize>> = if slice_active {
-                config
-                    .clusters
-                    .as_ref()
-                    .map(|ways| {
-                        ways.iter()
-                            .map(|w| row_indices.iter().map(|&i| w[i]).collect())
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let active_tids: Vec<usize> = if slice_active {
-                config
-                    .time_ids
-                    .as_ref()
-                    .map(|tids| row_indices.iter().map(|&i| tids[i]).collect())
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
             if let Some(ref ways) = config.clusters {
-                let src = if slice_active { &active_clusters } else { ways };
-                if src.len() == 1 {
-                    req = req.with_cluster(ClusterSpec::OneWay(&src[0]));
-                } else if !src.is_empty() {
-                    let refs: Vec<&[usize]> = src.iter().map(Vec::as_slice).collect();
+                if ways.len() == 1 {
+                    req = req.with_cluster(ClusterSpec::OneWay(&ways[0]));
+                } else if !ways.is_empty() {
+                    let refs: Vec<&[usize]> = ways.iter().map(Vec::as_slice).collect();
                     req = req.with_cluster(ClusterSpec::MultiWay(refs));
                 }
             } else if let Some(ref tids) = config.time_ids {
@@ -3200,13 +3561,8 @@ impl GlmModel {
                     VcovKind::DriscollKraay { lags } => lags,
                     _ => None,
                 };
-                let tid_slice = if slice_active {
-                    active_tids.as_slice()
-                } else {
-                    tids.as_slice()
-                };
                 req = req.with_cluster(ClusterSpec::DriscollKraay {
-                    time_ids: tid_slice,
+                    time_ids: tids.as_slice(),
                     lags,
                 });
             }
@@ -3217,7 +3573,7 @@ impl GlmModel {
         let (z_values, p_values, conf_int) =
             normal_inference(&irls_res.beta, &std_errors, config.alpha)?;
 
-        let null_deviance = if offset.is_none()
+        let null_deviance_eq = if offset.is_none()
             && matches!(
                 config.family,
                 GlmFamily::Binomial | GlmFamily::QuasiBinomial
@@ -3235,15 +3591,33 @@ impl GlmModel {
         } else {
             compute_null_deviance(y, config.family, link, offset, prior_weights, &config.irls)?
         };
+        let null_deviance = null_deviance_eq * weight_scale;
 
-        let log_likelihood = if config.family == GlmFamily::Binomial {
-            post.binomial_ll
-        } else {
-            config.family.log_likelihood(y, &mu, prior_weights, scale)
-        };
         let rf = rank as f64;
-        let aic = -2.0 * log_likelihood + 2.0 * rf;
-        let bic = -2.0 * log_likelihood + (n_act as f64).ln() * rf;
+        let (log_likelihood, aic, bic) = if weight_kind == WeightKind::Sampling {
+            (f64::NAN, f64::NAN, f64::NAN)
+        } else {
+            let ll = if config.family == GlmFamily::Binomial {
+                post.binomial_ll
+            } else {
+                config
+                    .family
+                    .log_likelihood_typed(y, &mu, prior_weights, weight_kind, scale_eq)
+            };
+            (ll, -2.0 * ll + 2.0 * rf, -2.0 * ll + n_eff.ln() * rf)
+        };
+
+        let normalized_weights = prior_weights.map(|w| {
+            let s: f64 = w.iter().copied().filter(|&v| v > 0.0).sum();
+            if s > 0.0 && s.is_finite() {
+                w.iter()
+                    .map(|&v| if v > 0.0 { v / s } else { 0.0 })
+                    .collect()
+            } else {
+                vec![0.0; w.len()]
+            }
+        });
+        let retained_offset = offset.map(<[f64]>::to_vec);
 
         Ok(GlmFit {
             family: config.family,
@@ -3257,7 +3631,7 @@ impl GlmModel {
             conf_int,
             mu,
             eta: irls_res.eta,
-            deviance: irls_res.deviance,
+            deviance,
             null_deviance,
             pearson_chi2,
             scale,
@@ -3272,11 +3646,118 @@ impl GlmModel {
             rank,
             df_resid,
             n_obs: n,
+            n_obs_raw,
+            n_active: n_act,
+            n_eff,
+            weight_kind,
+            has_interior_omission,
             col_names,
             encoding,
+            normalized_weights,
+            retained_offset,
             alpha: config.alpha,
         })
     }
+}
+
+fn validate_glm_aux_lengths(config: &GlmConfig, n_raw: usize) -> SoResult<()> {
+    if let Some(ref off) = config.offset
+        && off.len() != n_raw
+    {
+        return Err(SoError::DimensionMismatch {
+            context: "GlmConfig offset".to_owned(),
+            expected: n_raw,
+            actual: off.len(),
+        });
+    }
+    if let Some(w_raw) = config.weights.as_slice()
+        && w_raw.len() != n_raw
+    {
+        return Err(SoError::DimensionMismatch {
+            context: "GlmConfig weights".to_owned(),
+            expected: n_raw,
+            actual: w_raw.len(),
+        });
+    }
+    if let Some(ref pw) = config.prior_weights
+        && pw.len() != n_raw
+    {
+        return Err(SoError::DimensionMismatch {
+            context: "GlmConfig prior_weights".to_owned(),
+            expected: n_raw,
+            actual: pw.len(),
+        });
+    }
+    if let Some(ref ways) = config.clusters {
+        for (idx, way) in ways.iter().enumerate() {
+            if way.len() != n_raw {
+                return Err(SoError::DimensionMismatch {
+                    context: format!("GlmConfig clusters[{idx}]"),
+                    expected: n_raw,
+                    actual: way.len(),
+                });
+            }
+        }
+    }
+    if let Some(ref tids) = config.time_ids
+        && tids.len() != n_raw
+    {
+        return Err(SoError::DimensionMismatch {
+            context: "GlmConfig time_ids".to_owned(),
+            expected: n_raw,
+            actual: tids.len(),
+        });
+    }
+    Ok(())
+}
+
+fn subset_glm_config(config: &GlmConfig, kept_rows: &[usize]) -> SoResult<GlmConfig> {
+    let mut out = config.clone();
+    if !config.weights.is_uniform() {
+        out.weights = config.weights.select_rows(kept_rows)?;
+    }
+    if let Some(ref pw) = config.prior_weights {
+        let mut sliced = Vec::with_capacity(kept_rows.len());
+        let mut has_pos = false;
+        for (pos, &r) in kept_rows.iter().enumerate() {
+            let v = pw[r];
+            if !v.is_finite() {
+                return Err(SoError::NonFiniteInput {
+                    name: "prior_weights".to_owned(),
+                    index: pos,
+                });
+            }
+            if v < 0.0 {
+                return Err(SoError::InvalidInput(format!(
+                    "GlmModel::fit: prior weight at index {pos} is negative ({v})"
+                )));
+            }
+            if v > 0.0 {
+                has_pos = true;
+            }
+            sliced.push(v);
+        }
+        if !has_pos {
+            return Err(SoError::InvalidInput(
+                "sum of prior_weights must be strictly positive".to_owned(),
+            ));
+        }
+        out.prior_weights = Some(sliced);
+    }
+    if let Some(ref off) = config.offset {
+        out.offset = Some(kept_rows.iter().map(|&r| off[r]).collect());
+    }
+    if let Some(ref ways) = config.clusters {
+        out.clusters = Some(
+            ways.iter()
+                .map(|w| kept_rows.iter().map(|&r| w[r]).collect())
+                .collect(),
+        );
+    }
+    if let Some(ref tids) = config.time_ids {
+        out.time_ids = Some(kept_rows.iter().map(|&r| tids[r]).collect());
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -3292,7 +3773,7 @@ mod derivative_tests {
         let link = config.link.unwrap_or_else(|| config.family.default_link());
         link.validate()?;
         let names = resolve_col_names(p, None)?;
-        GlmModel::fit_inner::<true>(x, y, config, link, names, None)
+        GlmModel::fit_inner::<true>(x, y, config, link, names, None, x.nrows(), false)
     }
 
     fn assert_glm_parity(lhs: &GlmFit, rhs: &GlmFit, coef_tol: f64, se_tol: f64, label: &str) {
@@ -3709,7 +4190,7 @@ mod derivative_tests {
             .collect();
         let sig_norm = dot(&signal, &signal).unwrap().sqrt();
         let noise_norm = dot(&orth_noise, &orth_noise).unwrap().sqrt();
-        scal((2e3 * sig_norm) / noise_norm, &mut orth_noise);
+        so_linalg::scal((2e3 * sig_norm) / noise_norm, &mut orth_noise);
         let y_unit: Vec<f64> = signal
             .iter()
             .zip(orth_noise.iter())

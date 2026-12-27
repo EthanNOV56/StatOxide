@@ -11,8 +11,9 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{
-    ColumnView, ConfInt, HypothesisTest, MissingPolicy, SoError, SoResult, SummaryTable, TableView,
-    VcovKind, validate_finite_slice, validate_positive,
+    ColumnView, ConfInt, FitDiagnostics, HypothesisTest, MissingPolicy, SoError, SoResult,
+    SummaryTable, TableView, VcovKind, WeightKind, Weights, validate_finite_slice,
+    validate_positive,
 };
 use so_dist::{ContinuousDist, FisherF, StudentT};
 use so_formula::{Factor, Formula, FormulaEncoding};
@@ -37,7 +38,10 @@ use crate::utils::{
     has_constant_column, quad_form, resolve_col_names, serde_mat, serde_opt_mat,
     std_errors_from_vcov, symmetrize, t_inference, validate_xy, wald_linear_test,
 };
-use crate::vcov::{ClusterSpec, VcovRequest, compute_sandwich_vcov, leverage_adjusted_scores};
+use crate::vcov::{
+    ClusterSpec, VcovRequest, compute_sandwich_vcov, equilibrate_full_weights,
+    leverage_adjusted_scores,
+};
 
 /// Point predictions paired with $(1 - \alpha)$ mean confidence intervals and
 /// new-observation prediction intervals, returned by [`LinearFit::predict_with_intervals`].
@@ -119,23 +123,51 @@ pub struct LinearFit {
     pub df_resid: f64,
     /// Numerical rank of the design matrix detected by column-pivoted QR.
     pub rank: usize,
-    /// Number of observations $n$.
+    /// Number of observations $n$ retained after missing-value omission.
     pub n_obs: usize,
+    /// Raw input observation count prior to [`MissingPolicy::Omit`].
+    #[serde(default)]
+    pub n_obs_raw: usize,
+    /// Number of strictly positive active observations (`w_i > 0`).
+    #[serde(default)]
+    pub n_active: usize,
+    /// Effective degrees-of-freedom sample size (`N_f` for `Frequency`, `n_active` otherwise).
+    #[serde(default)]
+    pub n_eff: f64,
+    /// Observation weight semantics used in estimation.
+    #[serde(default)]
+    pub weight_kind: WeightKind,
+    /// Whether interior rows were omitted by [`MissingPolicy::Omit`] (disallows 1D `HAC`).
+    #[serde(default)]
+    pub has_interior_omission: bool,
     /// Predictor column names.
     pub col_names: Vec<String>,
     /// Fitted formula encoding when constructed via `fit_formula`.
     pub encoding: Option<FormulaEncoding>,
-    /// Bread matrix $(X^\top X)^+$ or $(X^\top W X)^+$ retained for instant `with_vcov`.
+    /// Bread matrix $(X^\top X)^+$ or $(X^\top W_{\text{eq}} X)^+$ retained for instant `with_vcov`.
     #[serde(with = "serde_mat")]
     xtx_pinv: Mat<f64>,
-    /// Optional WLS observation weights retained for `with_vcov`.
+    /// Optional equilibrated observation weights retained for `with_vcov` and influence diagnostics.
     weights: Option<Vec<f64>>,
+    /// Exact power-of-two weight scale factor applied for `Analytic`/`Sampling` equilibration (`1.0` otherwise).
+    #[serde(default = "default_unit_scale")]
+    weight_scale: f64,
+    /// Residual sum of squares in equilibrated weight coordinates (matches `xtx_pinv` and `weights`).
+    #[serde(default)]
+    rss_eq: f64,
+    /// Residual variance $\hat{\sigma}^2_{\text{eq}} = \text{rss\_eq} / \text{df\_resid}$ in equilibrated coordinates.
+    #[serde(default)]
+    sigma2_eq: f64,
     /// Precomputed whitened score matrix $X_w \odot e_w$ retained for GLS / GLSAR so
     /// `with_vcov` evaluates exact whitened sandwich covariances matching `statsmodels.GLS`.
     #[serde(default, with = "serde_opt_mat")]
     whitened_scores: Option<Mat<f64>>,
     /// Significance level for confidence intervals (default `0.05`).
     alpha: f64,
+}
+
+const fn default_unit_scale() -> f64 {
+    1.0
 }
 
 impl LinearFit {
@@ -161,16 +193,28 @@ impl LinearFit {
         if req_eff.hat_diag.is_none() {
             req_eff.hat_diag = Some(&self.hat_diag);
         }
+        let default_sigma2 = if self.sigma2_eq > 0.0 || self.rss_eq == 0.0 {
+            self.sigma2_eq
+        } else {
+            self.sigma * self.sigma
+        };
         if req_eff.sigma2.is_none() {
-            req_eff.sigma2 = Some(self.sigma * self.sigma);
+            req_eff.sigma2 = Some(default_sigma2);
         }
         if req_eff.df_resid <= 0.0 {
             req_eff.df_resid = self.df_resid;
         }
+        if self.weight_kind != WeightKind::Uniform {
+            req_eff.weight_kind = self.weight_kind;
+            req_eff.weights = self.weights.as_deref();
+        }
+        req_eff.has_interior_omission = req_eff.has_interior_omission || self.has_interior_omission;
+
         let scores_storage;
         let scores_ref = if let Some(ws) = &self.whitened_scores {
             ws.as_ref()
         } else if self.weights.is_none()
+            && self.weight_kind == WeightKind::Uniform
             && matches!(req.kind, VcovKind::HC2 | VcovKind::HC3 | VcovKind::HC4)
         {
             if self.residuals.len() != n {
@@ -193,75 +237,7 @@ impl LinearFit {
             scores_storage.as_ref()
         };
 
-        let has_zero_weight = self.weights.as_ref().is_some_and(|w| w.contains(&0.0));
-        let slice_active = has_zero_weight && !matches!(req.kind, VcovKind::HAC { .. });
-
-        let vcov = if slice_active {
-            let weights = self.weights.as_deref().unwrap_or(&[]);
-            let active: Vec<usize> = weights
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &wi)| (wi > 0.0).then_some(i))
-                .collect();
-            let n_act = active.len();
-            let active_scores = Mat::from_fn(n_act, p, |r, j| scores_ref[(active[r], j)]);
-            let hat_src = req.hat_diag.unwrap_or(&self.hat_diag);
-            let active_hat: Vec<f64> = active.iter().map(|&i| hat_src[i]).collect();
-            let active_weights: Option<Vec<f64>> = req
-                .weights
-                .map(|rw| active.iter().map(|&i| rw[i]).collect());
-            let mut active_c1: Vec<usize> = Vec::new();
-            let mut active_cm: Vec<Vec<usize>> = Vec::new();
-            let mut active_tids: Vec<usize> = Vec::new();
-            let mut active_dk_lags: Option<usize> = None;
-            let cluster_tag = match &req.cluster {
-                Some(ClusterSpec::OneWay(c)) => {
-                    active_c1 = active.iter().map(|&i| c[i]).collect();
-                    1u8
-                }
-                Some(ClusterSpec::MultiWay(ways)) => {
-                    active_cm = ways
-                        .iter()
-                        .map(|w| active.iter().map(|&i| w[i]).collect())
-                        .collect();
-                    2u8
-                }
-                Some(ClusterSpec::DriscollKraay { time_ids, lags }) => {
-                    active_tids = active.iter().map(|&i| time_ids[i]).collect();
-                    active_dk_lags = *lags;
-                    3u8
-                }
-                None => 0u8,
-            };
-            let active_cm_refs: Vec<&[usize]> = active_cm.iter().map(Vec::as_slice).collect();
-            let mut req_act = VcovRequest {
-                kind: req.kind,
-                cluster: match cluster_tag {
-                    1 => Some(ClusterSpec::OneWay(&active_c1)),
-                    2 => Some(ClusterSpec::MultiWay(active_cm_refs)),
-                    3 => Some(ClusterSpec::DriscollKraay {
-                        time_ids: &active_tids,
-                        lags: active_dk_lags,
-                    }),
-                    _ => None,
-                },
-                hat_diag: Some(&active_hat),
-                weights: active_weights.as_deref(),
-                df_resid: if req.df_resid <= 0.0 {
-                    self.df_resid
-                } else {
-                    req.df_resid
-                },
-                sigma2: req.sigma2.or(Some(self.sigma * self.sigma)),
-                clip_psd: req.clip_psd,
-            };
-            if req_act.df_resid <= 0.0 {
-                req_act.df_resid = self.df_resid;
-            }
-            compute_sandwich_vcov(self.xtx_pinv.as_ref(), active_scores.as_ref(), &req_act)?
-        } else {
-            compute_sandwich_vcov(self.xtx_pinv.as_ref(), scores_ref, &req_eff)?
-        };
+        let vcov = compute_sandwich_vcov(self.xtx_pinv.as_ref(), scores_ref, &req_eff)?;
         let std_errors = std_errors_from_vcov(vcov.as_ref());
         let (t_values, p_values, conf_int) =
             t_inference(&self.coefficients, &std_errors, self.df_resid, self.alpha)?;
@@ -298,6 +274,10 @@ impl LinearFit {
     /// prediction intervals (matching `statsmodels` `get_prediction().summary_frame(alpha)` and
     /// R `predict.lm(..., interval = "confidence" | "prediction")`).
     ///
+    /// Under [`WeightKind::Analytic`], defaults to the mean active training weight $\bar{w}_{\mathcal{A}}$
+    /// so prediction intervals remain strictly invariant under positive weight rescaling $w \mapsto c w$.
+    /// Use [`Self::predict_with_intervals_weighted`] to specify per-row `new_weights`.
+    ///
     /// # Errors
     ///
     /// Returns [`SoError::DimensionMismatch`] if `x_new.ncols() != p`,
@@ -307,6 +287,22 @@ impl LinearFit {
         &self,
         x_new: MatRef<'_, f64>,
         alpha: f64,
+    ) -> SoResult<LinearPrediction> {
+        self.predict_with_intervals_weighted(x_new, alpha, None)
+    }
+
+    /// Predict responses with confidence and prediction intervals, optionally supplying
+    /// strictly positive observation precision weights `new_weights` for analytic WLS fits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`], [`SoError::NonFiniteInput`], or
+    /// [`SoError::InvalidInput`] if `x_new`, `alpha`, or `new_weights` are invalid.
+    pub fn predict_with_intervals_weighted(
+        &self,
+        x_new: MatRef<'_, f64>,
+        alpha: f64,
+        new_weights: Option<&[f64]>,
     ) -> SoResult<LinearPrediction> {
         let p = self.coefficients.len();
         if x_new.ncols() != p {
@@ -324,13 +320,60 @@ impl LinearFit {
         }
 
         let m = x_new.nrows();
+        if let Some(nw) = new_weights {
+            if self.weight_kind != WeightKind::Analytic {
+                return Err(SoError::InvalidInput(format!(
+                    "LinearFit::predict_with_intervals_weighted: `new_weights` is only supported for WeightKind::Analytic fits (got {:?})",
+                    self.weight_kind
+                )));
+            }
+            if nw.len() != m {
+                return Err(SoError::DimensionMismatch {
+                    context: "LinearFit::predict_with_intervals new_weights".to_owned(),
+                    expected: m,
+                    actual: nw.len(),
+                });
+            }
+            validate_finite_slice("new_weights", nw)?;
+            for (i, &w) in nw.iter().enumerate() {
+                if w <= 0.0 {
+                    return Err(SoError::InvalidInput(format!(
+                        "LinearFit::predict_with_intervals new_weights[{i}] must be strictly positive, got {w}"
+                    )));
+                }
+            }
+        }
+
         let mean = mat_vec_mul(x_new, &self.coefficients)?;
         let crit = if self.df_resid.is_finite() && self.df_resid > 0.0 {
             StudentT::new(self.df_resid)?.isf(0.5 * alpha)
         } else {
             norm_isf(0.5 * alpha)
         };
-        let sigma2 = self.sigma * self.sigma;
+
+        let default_obs_var = if self.weight_kind == WeightKind::Analytic {
+            if let Some(ref w_eq) = self.weights {
+                let mut sum_w = 0.0_f64;
+                let mut cnt = 0usize;
+                for &wi in w_eq {
+                    if wi > 0.0 {
+                        sum_w += wi;
+                        cnt += 1;
+                    }
+                }
+                let mean_w_eq = if cnt > 0 { sum_w / (cnt as f64) } else { 1.0 };
+                let s2_eq = if self.sigma2_eq > 0.0 || self.rss_eq == 0.0 {
+                    self.sigma2_eq
+                } else {
+                    self.sigma * self.sigma / self.weight_scale
+                };
+                s2_eq / mean_w_eq
+            } else {
+                self.sigma * self.sigma
+            }
+        } else {
+            self.sigma * self.sigma
+        };
 
         let mut se_mean = Vec::with_capacity(m);
         let mut ci_lower = Vec::with_capacity(m);
@@ -345,8 +388,20 @@ impl LinearFit {
                 *slot = x_new[(i, j)];
             }
             let var_m = quad_form(&row, self.vcov.as_ref())?.max(0.0);
+            let obs_var = match new_weights {
+                Some(nw) if self.weight_kind == WeightKind::Analytic => {
+                    let s2_eq = if self.sigma2_eq > 0.0 || self.rss_eq == 0.0 {
+                        self.sigma2_eq
+                    } else {
+                        self.sigma * self.sigma / self.weight_scale
+                    };
+                    s2_eq / (nw[i] / self.weight_scale)
+                }
+                Some(nw) => (self.sigma * self.sigma) / nw[i],
+                None => default_obs_var,
+            };
             let sm = var_m.sqrt();
-            let so = (sigma2 + var_m).max(0.0).sqrt();
+            let so = (obs_var + var_m).max(0.0).sqrt();
             se_mean.push(sm);
             ci_lower.push(mu_i - crit * sm);
             ci_upper.push(mu_i + crit * sm);
@@ -366,14 +421,71 @@ impl LinearFit {
         })
     }
 
-    /// Borrow the stored bread matrix $(X^\top X)^+$ (or $(X^\top W X)^+$) for internal diagnostics.
+    /// Borrow the stored bread matrix $(X^\top X)^+$ (or $(X^\top W_{\text{eq}} X)^+$) for internal diagnostics.
     pub(crate) fn xtx_pinv(&self) -> MatRef<'_, f64> {
         self.xtx_pinv.as_ref()
     }
 
-    /// Borrow optional WLS weights for internal influence diagnostics.
+    /// Borrow optional equilibrated observation weights for internal influence diagnostics.
     pub(crate) fn weights(&self) -> Option<&[f64]> {
         self.weights.as_deref()
+    }
+
+    /// Return RSS in equilibrated weight coordinates matching `xtx_pinv` and `weights`.
+    pub(crate) fn rss_equilibrated(&self) -> f64 {
+        if self.rss_eq > 0.0 || self.rss == 0.0 {
+            self.rss_eq
+        } else {
+            self.rss
+        }
+    }
+
+    /// Return residual standard error in equilibrated weight coordinates matching `xtx_pinv` and `weights`.
+    pub(crate) fn sigma_equilibrated(&self) -> f64 {
+        if self.sigma2_eq > 0.0 || self.rss == 0.0 {
+            self.sigma2_eq.sqrt()
+        } else {
+            self.sigma
+        }
+    }
+
+    /// Return the exact power-of-two weight equilibration scale factor (`1.0` for `Uniform`/`Frequency`).
+    pub(crate) fn weight_scale(&self) -> f64 {
+        self.weight_scale
+    }
+
+    /// Return standardized [`FitDiagnostics`] including ADR-005 weight semantics and sample-size counts.
+    #[must_use]
+    pub fn diagnostics(&self) -> FitDiagnostics {
+        let has_ll = self.weight_kind != WeightKind::Sampling && self.log_likelihood.is_finite();
+        FitDiagnostics {
+            n_obs: self.n_obs,
+            df_model: self.df_model,
+            df_resid: self.df_resid,
+            log_likelihood: has_ll.then_some(self.log_likelihood),
+            aic: (has_ll && self.aic.is_finite()).then_some(self.aic),
+            bic: (has_ll && self.bic.is_finite()).then_some(self.bic),
+            r_squared: Some(self.r_squared),
+            adj_r_squared: Some(self.adj_r_squared),
+            converged: true,
+            iterations: 1,
+            weight_kind: self.weight_kind,
+            n_raw: Some(if self.n_obs_raw > 0 {
+                self.n_obs_raw
+            } else {
+                self.n_obs
+            }),
+            n_active: Some(if self.n_active > 0 {
+                self.n_active
+            } else {
+                self.n_obs
+            }),
+            n_eff: Some(if self.n_eff > 0.0 {
+                self.n_eff
+            } else {
+                self.n_obs as f64
+            }),
+        }
     }
 
     /// Predict responses on a new [`TableView`] using the stored [`FormulaEncoding`].
@@ -859,6 +971,173 @@ fn compute_vif(
 
     // Path 3: Rank-deficient / collinear fallback.
     compute_vif_collinear_qr(x, tss, is_const, col_max)
+}
+
+/// Compute weighted Variance Inflation Factors (VIF) strictly over active rows (`w[i] > 0`).
+///
+/// - Zero-weight dead rows (`w[i] == 0`) are excluded identically.
+/// - Under `Frequency`, matches expanded unweighted VIF to machine precision.
+/// - Under `Analytic`/`Sampling`, invariant under $w \mapsto c w$ for any $c > 0$.
+fn compute_vif_weighted(
+    x: MatRef<'_, f64>,
+    w_eq: &[f64],
+    xtx_inv_full_rank: Option<MatRef<'_, f64>>,
+    has_intercept: bool,
+) -> SoResult<Vec<f64>> {
+    let n = x.nrows();
+    let p = x.ncols();
+    if p <= 1 {
+        return Ok(vec![1.0; p]);
+    }
+    let active: Vec<usize> = (0..n).filter(|&i| w_eq[i] > 0.0).collect();
+    let n_act = active.len();
+    if n_act == 0 {
+        return Ok(vec![1.0; p]);
+    }
+    let w_sum: f64 = active.iter().map(|&i| w_eq[i]).sum();
+    if !w_sum.is_finite() || w_sum <= 0.0 {
+        return Ok(vec![1.0; p]);
+    }
+
+    let mut means = vec![0.0_f64; p];
+    let mut tss = vec![0.0_f64; p];
+    let mut is_const = vec![true; p];
+    let mut col_max = vec![0.0_f64; p];
+    let mut w_norms = vec![0.0_f64; p];
+    let first_idx = active[0];
+    for j in 0..p {
+        let first = x[(first_idx, j)];
+        let mut all_eq = true;
+        let mut s_wx = 0.0_f64;
+        let mut s_wx2 = 0.0_f64;
+        let mut cmax = 0.0_f64;
+        for &i in &active {
+            let v = x[(i, j)];
+            let wi = w_eq[i];
+            if v != first {
+                all_eq = false;
+            }
+            s_wx += wi * v;
+            s_wx2 += wi * v * v;
+            let av = v.abs();
+            if av > cmax {
+                cmax = av;
+            }
+        }
+        is_const[j] = all_eq;
+        col_max[j] = cmax;
+        w_norms[j] = s_wx2.sqrt();
+        if all_eq {
+            means[j] = first;
+            tss[j] = 0.0;
+        } else {
+            let m = s_wx / w_sum;
+            means[j] = m;
+            let mut ss = 0.0_f64;
+            for &i in &active {
+                let d = x[(i, j)] - m;
+                ss += w_eq[i] * d * d;
+            }
+            tss[j] = ss;
+        }
+    }
+
+    let is_const_w = |j: usize| -> bool {
+        if is_const[j] || tss[j] <= 0.0 {
+            return true;
+        }
+        let scale = w_sum * col_max[j] * col_max[j];
+        tss[j] <= 1e-24 * scale.max(1e-300)
+    };
+
+    // Path 1: O(p) exact weighted Schur-complement reuse when full-rank with intercept.
+    if has_intercept && let Some(xtx_inv) = xtx_inv_full_rank {
+        let mut vifs = Vec::with_capacity(p);
+        for j in 0..p {
+            if is_const_w(j) {
+                vifs.push(1.0);
+            } else {
+                vifs.push(finalize_vif_ratio(tss[j] * xtx_inv[(j, j)]));
+            }
+        }
+        return Ok(vifs);
+    }
+
+    // Path 2: Single weighted Gram matrix + Cholesky inverse on active rows.
+    if has_intercept {
+        let nonconst: Vec<usize> = (0..p).filter(|&j| !is_const_w(j)).collect();
+        let q = nonconst.len();
+        if q <= 1 {
+            return Ok(vec![1.0; p]);
+        }
+        let inv_sds: Vec<f64> = nonconst.iter().map(|&j| 1.0 / tss[j].sqrt()).collect();
+        let z_std = Mat::from_fn(n_act, q, |r, c| {
+            let i = active[r];
+            let j = nonconst[c];
+            w_eq[i].sqrt() * (x[(i, j)] - means[j]) * inv_sds[c]
+        });
+        let r_xx = gram_xtx(z_std.as_ref())?;
+        if let Ok(chol) = CholeskySolver::factor(r_xx.as_ref()) {
+            let r_inv = chol.inverse()?;
+            let mut vifs = vec![1.0; p];
+            for (c, &j) in nonconst.iter().enumerate() {
+                vifs[j] = finalize_vif_ratio(r_inv[(c, c)]);
+            }
+            return Ok(vifs);
+        }
+    } else if w_norms.iter().all(|&nm| nm > 0.0) {
+        let x_norm = Mat::from_fn(n_act, p, |r, j| {
+            let i = active[r];
+            w_eq[i].sqrt() * x[(i, j)] / w_norms[j]
+        });
+        let g_norm = gram_xtx(x_norm.as_ref())?;
+        if let Ok(chol) = CholeskySolver::factor(g_norm.as_ref()) {
+            let g_inv = chol.inverse()?;
+            let mut vifs = Vec::with_capacity(p);
+            for j in 0..p {
+                if is_const_w(j) {
+                    vifs.push(1.0);
+                } else {
+                    let s_over_norm = tss[j].sqrt() / w_norms[j];
+                    let ratio = (s_over_norm * s_over_norm) * g_inv[(j, j)];
+                    vifs.push(finalize_vif_ratio(ratio));
+                }
+            }
+            return Ok(vifs);
+        }
+    }
+
+    // Path 3: Rank-deficient / collinear active-row weighted QR fallback.
+    let x_act_w = Mat::from_fn(n_act, p, |r, j| {
+        let i = active[r];
+        w_eq[i].sqrt() * x[(i, j)]
+    });
+    let mut vifs = Vec::with_capacity(p);
+    for j in 0..p {
+        if is_const_w(j) {
+            vifs.push(1.0);
+            continue;
+        }
+        let x_other = Mat::from_fn(n_act, p - 1, |r, c| {
+            let col = if c < j { c } else { c + 1 };
+            x_act_w[(r, col)]
+        });
+        let target: Vec<f64> = (0..n_act).map(|r| x_act_w[(r, j)]).collect();
+        let (qr, scales, is_zero) = factor_equilibrated_qr(x_other.as_ref(), n_act)?;
+        let coef = solve_equilibrated_qr_rhs(&qr, &scales, &is_zero, &target)?;
+        let fitted = mat_vec_mul(x_other.as_ref(), &coef)?;
+        let rss_j: f64 = target
+            .iter()
+            .zip(fitted.iter())
+            .map(|(&a, &b)| (a - b) * (a - b))
+            .sum();
+        if rss_j <= 1e-24 * tss[j].max(1e-300) {
+            vifs.push(f64::INFINITY);
+        } else {
+            vifs.push(finalize_vif_ratio(tss[j] / rss_j));
+        }
+    }
+    Ok(vifs)
 }
 
 /// Cache-friendly tile height for tiled leverage `Z = X * M` GEMM (`256 x p` stays L2-resident
@@ -2992,6 +3271,12 @@ struct LinearFitComponents<'a> {
     is_unweighted: bool,
     col_names: Vec<String>,
     weights: Option<Vec<f64>>,
+    weight_kind: WeightKind,
+    weight_scale: f64,
+    n_obs_raw: usize,
+    n_eff: f64,
+    has_interior_omission: bool,
+    vcov_request: Option<&'a VcovRequest<'a>>,
     log_lik_adjust: f64,
     encoding: Option<FormulaEncoding>,
 }
@@ -3372,13 +3657,6 @@ fn solve_linear_fit_qr_fallback(
             "design matrix has numerical rank 0".to_owned(),
         ));
     }
-    if n <= rank {
-        return Err(SoError::InsufficientObservations {
-            context: "linear regression residual degrees of freedom".to_owned(),
-            required: rank + 1,
-            actual: n,
-        });
-    }
 
     // Only apply the exact response shift to full-column-rank OLS designs.
     let use_shift = has_exact_shift && rank == p;
@@ -3631,15 +3909,17 @@ fn assemble_linear_fit_with_pass1(
             }
         };
 
-    let n_eff = comp
+    let n_active = comp
         .weights
         .as_ref()
         .map_or(n, |w| w.iter().filter(|&&wi| wi > 0.0).count());
-    if n_eff <= rank {
+    let nf = comp.n_eff;
+    let rf = rank as f64;
+    if nf <= rf {
         return Err(SoError::InsufficientObservations {
             context: "linear regression residual degrees of freedom".to_owned(),
             required: rank + 1,
-            actual: n_eff,
+            actual: nf as usize,
         });
     }
 
@@ -3656,12 +3936,12 @@ fn assemble_linear_fit_with_pass1(
         )
     };
     let resid_eff: &[f64] = resid_eff_storage.as_deref().unwrap_or(&residuals);
-    let rss: f64 = if let Some(r) = precomputed_rss {
+    let rss_eq: f64 = if let Some(r) = precomputed_rss {
         r
     } else {
         sum_sq_slice(resid_eff)
     };
-    if !rss.is_finite() {
+    if !rss_eq.is_finite() {
         return Err(SoError::NumericalInstability(
             "linear regression residual sum of squares overflowed finite precision".to_owned(),
         ));
@@ -3674,8 +3954,6 @@ fn assemble_linear_fit_with_pass1(
     } else {
         has_constant_column(comp.x_orig)
     };
-    let nf = n_eff as f64;
-    let rf = rank as f64;
     let df_resid = nf - rf;
     let df_model = if has_intercept {
         (rf - 1.0).max(0.0)
@@ -3683,7 +3961,7 @@ fn assemble_linear_fit_with_pass1(
         rf
     };
 
-    let tss: f64 = if has_intercept {
+    let tss_eq: f64 = if has_intercept {
         if let Some(w) = &comp.weights {
             let w_sum: f64 = w.iter().sum();
             let y_bar: f64 = w
@@ -3697,7 +3975,7 @@ fn assemble_linear_fit_with_pass1(
                 .map(|(&wi, &yi)| wi * (yi - y_bar).powi(2))
                 .sum()
         } else if intercept_only_p1 {
-            rss
+            rss_eq
         } else {
             let y_tss = shift_y_for_tss.as_deref().unwrap_or(comp.y_eff);
             centered_tss_slice(y_tss, nf)
@@ -3706,22 +3984,22 @@ fn assemble_linear_fit_with_pass1(
         sum_sq_slice(comp.y_eff)
     };
 
-    if !tss.is_finite() {
+    if !tss_eq.is_finite() {
         return Err(SoError::NumericalInstability(
             "linear regression total sum of squares overflowed finite precision".to_owned(),
         ));
     }
 
-    let ess = (tss - rss).max(0.0_f64);
-    let r_squared = if tss > 0.0 {
-        (1.0 - rss / tss).clamp(0.0, 1.0)
-    } else if rss == 0.0 {
+    let ess_eq = (tss_eq - rss_eq).max(0.0_f64);
+    let r_squared = if tss_eq > 0.0 {
+        (1.0 - rss_eq / tss_eq).clamp(0.0, 1.0)
+    } else if rss_eq == 0.0 {
         1.0
     } else {
         0.0
     };
     let adj_r_squared = if has_intercept {
-        if df_resid > 0.0 && n_eff > 1 {
+        if df_resid > 0.0 && nf > 1.0 {
             1.0 - (1.0 - r_squared) * ((nf - 1.0) / df_resid)
         } else {
             r_squared
@@ -3732,38 +4010,110 @@ fn assemble_linear_fit_with_pass1(
         r_squared
     };
 
-    let sigma2 = rss / df_resid;
-    let sigma = sigma2.sqrt();
+    let sigma2_eq = rss_eq / df_resid;
+    let sigma_eq = sigma2_eq.sqrt();
 
-    let (f_statistic, f_p_value) = if df_model > 0.0 && sigma2 > 0.0 {
-        let f_stat = (ess / df_model) / sigma2;
+    let (f_statistic, f_p_value) = if df_model > 0.0 && sigma2_eq > 0.0 {
+        let f_stat = (ess_eq / df_model) / sigma2_eq;
         let p_val = FisherF::new(df_model, df_resid)?.sf(f_stat).clamp(0.0, 1.0);
         (f_stat, p_val)
-    } else if df_model > 0.0 && ess > 0.0 {
+    } else if df_model > 0.0 && ess_eq > 0.0 {
         (f64::INFINITY, 0.0)
     } else {
         (0.0, 1.0)
     };
 
-    let mut vcov = Mat::from_fn(p, p, |i, j| sigma2 * xtx_pinv[(i, j)]);
-    symmetrize(&mut vcov)?;
+    // Scale RSS / TSS / sigma according to ADR-005 weight semantics.
+    let (rss, tss, ess, sigma) = match comp.weight_kind {
+        WeightKind::Uniform | WeightKind::Frequency => (rss_eq, tss_eq, ess_eq, sigma_eq),
+        WeightKind::Analytic => {
+            let rss_raw = rss_eq * comp.weight_scale;
+            let tss_raw = tss_eq * comp.weight_scale;
+            let ess_raw = (tss_raw - rss_raw).max(0.0);
+            let sig_raw = sigma_eq * comp.weight_scale.sqrt();
+            (rss_raw, tss_raw, ess_raw, sig_raw)
+        }
+        WeightKind::Sampling => {
+            // Horvitz-Thompson / Hajek normalized superpopulation variance: w_tilde_i = w_i * n_act / W_1.
+            let w_sum: f64 = comp.weights.as_ref().map_or(nf, |w| w.iter().sum::<f64>());
+            let norm_factor = nf / w_sum;
+            let rss_pw = rss_eq * norm_factor;
+            let tss_pw = tss_eq * norm_factor;
+            let ess_pw = (tss_pw - rss_pw).max(0.0);
+            let sig_pw = (rss_pw / df_resid).max(0.0).sqrt();
+            (rss_pw, tss_pw, ess_pw, sig_pw)
+        }
+    };
+
+    // Convert aggregated leverage to unit leverage for Frequency weights and zero inactive rows.
+    let mut hat_diag = hat_diag;
+    if let Some(w) = comp.weights.as_deref() {
+        for (h, &wi) in hat_diag.iter_mut().zip(w.iter()) {
+            if wi == 0.0 {
+                *h = 0.0;
+            } else if comp.weight_kind == WeightKind::Frequency {
+                *h /= wi;
+            }
+        }
+    }
+
+    // Compute covariance (enforcing Sampling refusal on Homoskedastic and full ADR-005 matrix).
+    let (vcov, vcov_kind) = if let Some(req) = comp.vcov_request {
+        let mut req_eff = req.clone();
+        if req_eff.hat_diag.is_none() {
+            req_eff.hat_diag = Some(&hat_diag);
+        }
+        if req_eff.sigma2.is_none() {
+            req_eff.sigma2 = Some(sigma2_eq);
+        }
+        if req_eff.df_resid <= 0.0 {
+            req_eff.df_resid = df_resid;
+        }
+        req_eff.weight_kind = comp.weight_kind;
+        req_eff.weights = comp.weights.as_deref();
+        req_eff.has_interior_omission = req_eff.has_interior_omission || comp.has_interior_omission;
+
+        let scores = Mat::from_fn(n, p, |i, j| {
+            let wi = comp.weights.as_ref().map_or(1.0, |w| w[i]);
+            wi * comp.x_orig[(i, j)] * residuals[i]
+        });
+        let v = compute_sandwich_vcov(xtx_pinv.as_ref(), scores.as_ref(), &req_eff)?;
+        (v, req.kind)
+    } else {
+        if comp.weight_kind == WeightKind::Sampling {
+            return Err(SoError::InvalidInput(
+                "Weights::Sampling (pweight) does not support VcovKind::Homoskedastic; specify a sandwich covariance estimator (HC0, HC1, Clustered, DriscollKraay, or Bootstrap)"
+                    .to_owned(),
+            ));
+        }
+        let mut v = Mat::from_fn(p, p, |i, j| sigma2_eq * xtx_pinv[(i, j)]);
+        symmetrize(&mut v)?;
+        (v, VcovKind::Homoskedastic)
+    };
+
     let std_errors = std_errors_from_vcov(vcov.as_ref());
     let alpha = 0.05;
     let (t_values, p_values, conf_int) = t_inference(&coefficients, &std_errors, df_resid, alpha)?;
 
     // Influence diagnostics: Cook's distance, externally studentized residuals, DFFITS.
-    let mut hat_diag = hat_diag;
     let mut cooks_distance = vec![0.0_f64; n];
     let mut studentized_residuals = vec![0.0_f64; n];
     let mut dffits = vec![0.0_f64; n];
 
     let influence_ctx = InfluenceCtx {
-        rf_sigma2: rf * sigma2,
-        sigma2,
-        sigma,
-        rss,
+        rf_sigma2: rf * sigma2_eq,
+        sigma2: sigma2_eq,
+        sigma: sigma_eq,
+        rss: rss_eq,
         df_resid,
         df_m1: df_resid - 1.0,
+    };
+    // Under Frequency weights, deleting one replicated unit observation uses unit residual e_i
+    // and unit leverage h_{i,unit}; under Analytic/Sampling, weighted residual sqrt(w_i) e_i.
+    let inf_resid: &[f64] = if comp.weight_kind == WeightKind::Frequency {
+        &residuals
+    } else {
+        resid_eff
     };
     let par_influence = n >= OLS_INFLUENCE_PAR_MIN_ROWS
         && get_global_parallelism() != Par::Seq
@@ -3773,7 +4123,7 @@ fn assemble_linear_fit_with_pass1(
             const INF_CHUNK: usize = 4_096;
             hat_diag
                 .par_chunks_mut(INF_CHUNK)
-                .zip(resid_eff.par_chunks(INF_CHUNK))
+                .zip(inf_resid.par_chunks(INF_CHUNK))
                 .zip(w.par_chunks(INF_CHUNK))
                 .zip(cooks_distance.par_chunks_mut(INF_CHUNK))
                 .zip(studentized_residuals.par_chunks_mut(INF_CHUNK))
@@ -3785,7 +4135,7 @@ fn assemble_linear_fit_with_pass1(
             fill_influence_weighted(
                 &influence_ctx,
                 &mut hat_diag,
-                resid_eff,
+                inf_resid,
                 w,
                 &mut cooks_distance,
                 &mut studentized_residuals,
@@ -3796,7 +4146,7 @@ fn assemble_linear_fit_with_pass1(
         const INF_CHUNK: usize = 4_096;
         hat_diag
             .par_chunks(INF_CHUNK)
-            .zip(resid_eff.par_chunks(INF_CHUNK))
+            .zip(inf_resid.par_chunks(INF_CHUNK))
             .zip(cooks_distance.par_chunks_mut(INF_CHUNK))
             .zip(studentized_residuals.par_chunks_mut(INF_CHUNK))
             .zip(dffits.par_chunks_mut(INF_CHUNK))
@@ -3807,26 +4157,39 @@ fn assemble_linear_fit_with_pass1(
         fill_influence_unweighted(
             &influence_ctx,
             &hat_diag,
-            resid_eff,
+            inf_resid,
             &mut cooks_distance,
             &mut studentized_residuals,
             &mut dffits,
         );
     }
 
-    let xtx_inv_opt = (comp.is_unweighted && rank == p).then_some(xtx_pinv.as_ref());
-    let vif = compute_vif(
-        comp.x_orig,
-        xtx_inv_opt,
-        has_intercept,
-        col_vif_pre.as_ref(),
-    )?;
+    let vif = if let Some(w_eq) = comp.weights.as_deref() {
+        let xtx_inv_opt = (rank == p).then_some(xtx_pinv.as_ref());
+        compute_vif_weighted(comp.x_orig, w_eq, xtx_inv_opt, has_intercept)?
+    } else {
+        let xtx_inv_opt = (comp.is_unweighted && rank == p).then_some(xtx_pinv.as_ref());
+        compute_vif(
+            comp.x_orig,
+            xtx_inv_opt,
+            has_intercept,
+            col_vif_pre.as_ref(),
+        )?
+    };
 
-    let rss_per_n = (rss / nf).max(1e-300);
-    let log_likelihood =
-        -nf * HALF_LN_2PI - 0.5 * nf * (1.0 + rss_per_n.ln()) + comp.log_lik_adjust;
-    let aic = -2.0 * log_likelihood + 2.0 * rf;
-    let bic = -2.0 * log_likelihood + nf.ln() * rf;
+    let (log_likelihood, aic, bic) = match comp.weight_kind {
+        WeightKind::Sampling => (f64::NAN, f64::NAN, f64::NAN),
+        WeightKind::Frequency => {
+            let rss_per_n = (rss_eq / nf).max(1e-300);
+            let ll = -nf * HALF_LN_2PI - 0.5 * nf * (1.0 + rss_per_n.ln());
+            (ll, -2.0 * ll + 2.0 * rf, -2.0 * ll + nf.ln() * rf)
+        }
+        WeightKind::Analytic | WeightKind::Uniform => {
+            let rss_per_n = (rss_eq / nf).max(1e-300);
+            let ll = -nf * HALF_LN_2PI - 0.5 * nf * (1.0 + rss_per_n.ln()) + comp.log_lik_adjust;
+            (ll, -2.0 * ll + 2.0 * rf, -2.0 * ll + nf.ln() * rf)
+        }
+    };
 
     let whitened_scores = if !comp.is_unweighted && comp.weights.is_none() {
         Some(Mat::from_fn(n, p, |i, j| comp.x_eff[(i, j)] * resid_eff[i]))
@@ -3837,7 +4200,7 @@ fn assemble_linear_fit_with_pass1(
     Ok(LinearFit {
         coefficients,
         vcov,
-        vcov_kind: VcovKind::Homoskedastic,
+        vcov_kind,
         std_errors,
         t_values,
         p_values,
@@ -3864,10 +4227,18 @@ fn assemble_linear_fit_with_pass1(
         df_resid,
         rank,
         n_obs: n,
+        n_obs_raw: comp.n_obs_raw,
+        n_active,
+        n_eff: nf,
+        weight_kind: comp.weight_kind,
+        has_interior_omission: comp.has_interior_omission,
         col_names: comp.col_names,
         encoding: comp.encoding,
         xtx_pinv,
         weights: comp.weights,
+        weight_scale: comp.weight_scale,
+        rss_eq,
+        sigma2_eq,
         whitened_scores,
         alpha,
     })
@@ -3911,6 +4282,12 @@ impl OlsModel {
                 is_unweighted: true,
                 col_names: names,
                 weights: None,
+                weight_kind: WeightKind::Uniform,
+                weight_scale: 1.0,
+                n_obs_raw: n,
+                n_eff: n as f64,
+                has_interior_omission: false,
+                vcov_request: None,
                 log_lik_adjust: 0.0,
                 encoding: None,
             });
@@ -3926,6 +4303,12 @@ impl OlsModel {
                 is_unweighted: true,
                 col_names: names,
                 weights: None,
+                weight_kind: WeightKind::Uniform,
+                weight_scale: 1.0,
+                n_obs_raw: n,
+                n_eff: n as f64,
+                has_interior_omission: false,
+                vcov_request: None,
                 log_lik_adjust: 0.0,
                 encoding: None,
             },
@@ -3933,19 +4316,139 @@ impl OlsModel {
         )
     }
 
+    /// Fit linear regression with typed observation [`Weights`], explicit [`MissingPolicy`]
+    /// (`Raise` or `Omit`; `Propagate` is rejected), and optional covariance request [`VcovRequest`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on `MissingPolicy::Propagate`, `±Inf` under any policy, invalid weights,
+    /// incompatible `Weights × VcovKind` combinations (e.g., `Sampling + Homoskedastic`), or
+    /// insufficient residual degrees of freedom.
+    pub fn fit_with_options(
+        x: MatRef<'_, f64>,
+        y: &[f64],
+        weights: &Weights,
+        missing: MissingPolicy,
+        vcov: Option<&VcovRequest<'_>>,
+        col_names: Option<&[String]>,
+    ) -> SoResult<LinearFit> {
+        missing.validate_for_estimation("OlsModel::fit_with_options")?;
+        let n_raw = x.nrows();
+        let p = x.ncols();
+        if n_raw == 0 || p == 0 {
+            return Err(SoError::InvalidInput(format!(
+                "OlsModel::fit_with_options: design matrix must be non-empty, got {n_raw}x{p}"
+            )));
+        }
+        if y.len() != n_raw {
+            return Err(SoError::DimensionMismatch {
+                context: "OlsModel::fit_with_options response y".to_owned(),
+                expected: n_raw,
+                actual: y.len(),
+            });
+        }
+        if let Some(w_raw) = weights.as_slice()
+            && w_raw.len() != n_raw
+        {
+            return Err(SoError::DimensionMismatch {
+                context: "OlsModel::fit_with_options weights".to_owned(),
+                expected: n_raw,
+                actual: w_raw.len(),
+            });
+        }
+        validate_vcov_cluster_len(vcov, n_raw)?;
+        let names = resolve_col_names(p, col_names)?;
+
+        if missing == MissingPolicy::Raise {
+            validate_finite_mat("x", x)?;
+            validate_finite_slice("y", y)?;
+            return fit_weighted_retained(x, y, weights, n_raw, false, vcov, names, None);
+        }
+
+        // MissingPolicy::Omit: scan y, all columns of X, and weights unconditionally for ±Inf
+        // and omit NaN rows listwise before re-validating weights and fitting.
+        let x_cols: Vec<Vec<f64>> = (0..p)
+            .map(|j| (0..n_raw).map(|i| x[(i, j)]).collect())
+            .collect();
+        let mut scan_cols: Vec<(&str, &[f64])> = Vec::with_capacity(p + 2);
+        scan_cols.push(("y", y));
+        for col in &x_cols {
+            scan_cols.push(("x", col.as_slice()));
+        }
+        if let Some(w_raw) = weights.as_slice() {
+            scan_cols.push(("weights", w_raw));
+        }
+        let kept_rows = missing.listwise_kept_rows(n_raw, &scan_cols)?;
+        let has_interior = MissingPolicy::has_interior_omission(&kept_rows);
+        let weights_kept = weights.select_rows(&kept_rows)?;
+
+        if kept_rows.len() == n_raw {
+            return fit_weighted_retained(x, y, &weights_kept, n_raw, false, vcov, names, None);
+        }
+
+        let n_ret = kept_rows.len();
+        let x_sub = Mat::from_fn(n_ret, p, |r, j| x[(kept_rows[r], j)]);
+        let y_sub: Vec<f64> = kept_rows.iter().map(|&i| y[i]).collect();
+        fit_weighted_retained_with_sliced_vcov(
+            x_sub.as_ref(),
+            &y_sub,
+            &weights_kept,
+            n_raw,
+            has_interior,
+            &kept_rows,
+            vcov,
+            names,
+            None,
+        )
+    }
+
     /// Parse a Wilkinson–Rogers `formula`, materialize it against `table`, and fit OLS.
     ///
     /// # Errors
     ///
-    /// Returns [`SoError`] on formula syntax/materialization errors, missing LHS response, or
-    /// regression estimation errors.
+    /// Returns [`SoError`] on `MissingPolicy::Propagate`, formula syntax/materialization errors,
+    /// missing LHS response, or regression estimation errors.
     pub fn fit_formula(
         formula: &str,
         table: &TableView<'_>,
         missing: MissingPolicy,
     ) -> SoResult<LinearFit> {
+        Self::fit_formula_weighted(formula, table, &Weights::Uniform, missing, None)
+    }
+
+    /// Parse a Wilkinson–Rogers `formula`, atomically listwise-align formula terms and typed
+    /// `weights` via [`Formula::materialize_with_aux`], and fit linear regression.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on `MissingPolicy::Propagate`, `±Inf` in formula or weights,
+    /// invalid/all-zero retained weights, incompatible `Weights × VcovKind`, or estimation errors.
+    pub fn fit_formula_weighted(
+        formula: &str,
+        table: &TableView<'_>,
+        weights: &Weights,
+        missing: MissingPolicy,
+        vcov: Option<&VcovRequest<'_>>,
+    ) -> SoResult<LinearFit> {
+        missing.validate_for_estimation("OlsModel::fit_formula")?;
+        let n_raw = table.nrows();
+        if let Some(w_raw) = weights.as_slice()
+            && w_raw.len() != n_raw
+        {
+            return Err(SoError::DimensionMismatch {
+                context: "OlsModel::fit_formula weights".to_owned(),
+                expected: n_raw,
+                actual: w_raw.len(),
+            });
+        }
+        validate_vcov_cluster_len(vcov, n_raw)?;
+
         let parsed = Formula::parse(formula)?;
-        let dm = parsed.materialize(table, missing)?;
+        let mut aux_numeric: Vec<(&str, &[f64])> = Vec::new();
+        if let Some(w_raw) = weights.as_slice() {
+            aux_numeric.push(("weights", w_raw));
+        }
+        let dm = parsed.materialize_with_aux(table, missing, &aux_numeric, &[])?;
         let y_col = dm.y.as_ref().ok_or_else(|| {
             SoError::FormulaError(
                 "OlsModel::fit_formula requires a two-sided formula with a response variable"
@@ -3953,28 +4456,33 @@ impl OlsModel {
             )
         })?;
         let y = col_to_vec(y_col.as_ref());
-        let x_ref = dm.x.as_ref();
-        let n = x_ref.nrows();
-        let p = x_ref.ncols();
-        let precomputed = if p >= 2 && n >= 4 * p {
-            Some(prepare_ols_pass1(x_ref, &y)?)
+        let has_interior = dm.has_interior_omission();
+        let weights_kept = weights.select_rows(&dm.kept_rows)?;
+
+        if dm.kept_rows.len() == n_raw {
+            fit_weighted_retained(
+                dm.x.as_ref(),
+                &y,
+                &weights_kept,
+                n_raw,
+                has_interior,
+                vcov,
+                dm.col_names,
+                Some(dm.encoding),
+            )
         } else {
-            None
-        };
-        assemble_linear_fit_with_pass1(
-            LinearFitComponents {
-                x_orig: x_ref,
-                y_orig: &y,
-                x_eff: x_ref,
-                y_eff: &y,
-                is_unweighted: true,
-                col_names: dm.col_names,
-                weights: None,
-                log_lik_adjust: 0.0,
-                encoding: Some(dm.encoding),
-            },
-            precomputed,
-        )
+            fit_weighted_retained_with_sliced_vcov(
+                dm.x.as_ref(),
+                &y,
+                &weights_kept,
+                n_raw,
+                has_interior,
+                &dm.kept_rows,
+                vcov,
+                dm.col_names,
+                Some(dm.encoding),
+            )
+        }
     }
 
     /// Estimate a single full-column-rank OLS coefficient and its root-aligned signed
@@ -5822,7 +6330,7 @@ pub(crate) fn check_ols_cr0_estimability(
 pub struct WlsModel;
 
 impl WlsModel {
-    /// Fit WLS with non-negative precision weights `weights` (length $n$, positive sum).
+    /// Fit WLS with non-negative analytic precision weights `weights` (length $n$, positive sum).
     ///
     /// # Errors
     ///
@@ -5833,7 +6341,7 @@ impl WlsModel {
         weights: &[f64],
         col_names: Option<&[String]>,
     ) -> SoResult<LinearFit> {
-        let (n, p) = validate_xy("WlsModel::fit", x, y)?;
+        let (n, _) = validate_xy("WlsModel::fit", x, y)?;
         if weights.len() != n {
             return Err(SoError::DimensionMismatch {
                 context: "WlsModel::fit weights".to_owned(),
@@ -5841,49 +6349,229 @@ impl WlsModel {
                 actual: weights.len(),
             });
         }
-        validate_finite_slice("weights", weights)?;
-
-        let mut sqrt_w = Vec::with_capacity(n);
-        let mut w_sum = 0.0_f64;
-        let mut log_w_sum = 0.0_f64;
-        for (i, &wi) in weights.iter().enumerate() {
-            if wi < 0.0 {
-                return Err(SoError::InvalidInput(format!(
-                    "WlsModel::fit: weight at index {i} is negative ({wi})"
-                )));
-            }
-            w_sum += wi;
-            if wi > 0.0 {
-                log_w_sum += wi.ln();
-            }
-            sqrt_w.push(wi.sqrt());
-        }
-        if w_sum <= 0.0 || !w_sum.is_finite() {
-            return Err(SoError::InvalidInput(
-                "WlsModel::fit: weights must have a strictly positive finite sum".to_owned(),
-            ));
-        }
-
-        let x_w = Mat::from_fn(n, p, |i, j| sqrt_w[i] * x[(i, j)]);
-        let y_w: Vec<f64> = y
-            .iter()
-            .zip(sqrt_w.iter())
-            .map(|(&yi, &sw)| sw * yi)
-            .collect();
-        let names = resolve_col_names(p, col_names)?;
-
-        assemble_linear_fit(LinearFitComponents {
-            x_orig: x,
-            y_orig: y,
-            x_eff: x_w.as_ref(),
-            y_eff: &y_w,
-            is_unweighted: false,
-            col_names: names,
-            weights: Some(weights.to_vec()),
-            log_lik_adjust: 0.5 * log_w_sum,
-            encoding: None,
-        })
+        let typed = Weights::analytic(weights.to_vec())?;
+        Self::fit_weighted(x, y, &typed, MissingPolicy::Raise, None, col_names)
     }
+
+    /// Fit WLS with typed observation [`Weights`] (`Uniform`, `Frequency`, `Analytic`, `Sampling`),
+    /// explicit [`MissingPolicy`] (`Raise` or `Omit`), and optional covariance request [`VcovRequest`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on invalid inputs/weights, `MissingPolicy::Propagate`, or
+    /// incompatible `Weights × VcovKind` combinations (e.g., `Sampling + Homoskedastic`).
+    pub fn fit_weighted(
+        x: MatRef<'_, f64>,
+        y: &[f64],
+        weights: &Weights,
+        missing: MissingPolicy,
+        vcov: Option<&VcovRequest<'_>>,
+        col_names: Option<&[String]>,
+    ) -> SoResult<LinearFit> {
+        OlsModel::fit_with_options(x, y, weights, missing, vcov, col_names)
+    }
+}
+
+fn validate_vcov_cluster_len(vcov: Option<&VcovRequest<'_>>, n_raw: usize) -> SoResult<()> {
+    let Some(req) = vcov else {
+        return Ok(());
+    };
+    if let Some(ref spec) = req.cluster {
+        match spec {
+            ClusterSpec::OneWay(c) => {
+                if c.len() != n_raw {
+                    return Err(SoError::DimensionMismatch {
+                        context: "OneWay cluster".to_owned(),
+                        expected: n_raw,
+                        actual: c.len(),
+                    });
+                }
+            }
+            ClusterSpec::MultiWay(ways) => {
+                for (dim_idx, w) in ways.iter().enumerate() {
+                    if w.len() != n_raw {
+                        return Err(SoError::DimensionMismatch {
+                            context: format!("MultiWay cluster dimension {dim_idx}"),
+                            expected: n_raw,
+                            actual: w.len(),
+                        });
+                    }
+                }
+            }
+            ClusterSpec::DriscollKraay { time_ids, .. } => {
+                if time_ids.len() != n_raw {
+                    return Err(SoError::DimensionMismatch {
+                        context: "DriscollKraay time_ids".to_owned(),
+                        expected: n_raw,
+                        actual: time_ids.len(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper assembling retained weighted linear regression with equilibrated weights"
+)]
+fn fit_weighted_retained(
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    weights: &Weights,
+    n_obs_raw: usize,
+    has_interior_omission: bool,
+    vcov: Option<&VcovRequest<'_>>,
+    col_names: Vec<String>,
+    encoding: Option<FormulaEncoding>,
+) -> SoResult<LinearFit> {
+    let n = x.nrows();
+    let p = x.ncols();
+    let n_eff = weights.n_eff(n)?;
+    let (w_eq_opt, weight_scale) = equilibrate_full_weights(weights, n)?;
+
+    if w_eq_opt.is_none() {
+        let precomputed = if p >= 2 && n >= 4 * p {
+            Some(prepare_ols_pass1(x, y)?)
+        } else {
+            None
+        };
+        return assemble_linear_fit_with_pass1(
+            LinearFitComponents {
+                x_orig: x,
+                y_orig: y,
+                x_eff: x,
+                y_eff: y,
+                is_unweighted: true,
+                col_names,
+                weights: None,
+                weight_kind: WeightKind::Uniform,
+                weight_scale: 1.0,
+                n_obs_raw,
+                n_eff,
+                has_interior_omission,
+                vcov_request: vcov,
+                log_lik_adjust: 0.0,
+                encoding,
+            },
+            precomputed,
+        );
+    }
+
+    let w_eq = w_eq_opt.unwrap_or_default();
+    let mut sqrt_w = Vec::with_capacity(n);
+    let mut log_w_eq_sum = 0.0_f64;
+    for &wi in &w_eq {
+        if wi > 0.0 {
+            log_w_eq_sum += wi.ln();
+        }
+        sqrt_w.push(wi.sqrt());
+    }
+    let x_w = Mat::from_fn(n, p, |i, j| sqrt_w[i] * x[(i, j)]);
+    let y_w: Vec<f64> = y
+        .iter()
+        .zip(sqrt_w.iter())
+        .map(|(&yi, &sw)| sw * yi)
+        .collect();
+    let log_lik_adjust = if weights.kind() == WeightKind::Analytic {
+        0.5 * log_w_eq_sum
+    } else {
+        0.0
+    };
+
+    assemble_linear_fit(LinearFitComponents {
+        x_orig: x,
+        y_orig: y,
+        x_eff: x_w.as_ref(),
+        y_eff: &y_w,
+        is_unweighted: false,
+        col_names,
+        weights: Some(w_eq),
+        weight_kind: weights.kind(),
+        weight_scale,
+        n_obs_raw,
+        n_eff,
+        has_interior_omission,
+        vcov_request: vcov,
+        log_lik_adjust,
+        encoding,
+    })
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper slicing VcovRequest cluster/time_ids to listwise kept_rows"
+)]
+fn fit_weighted_retained_with_sliced_vcov(
+    x: MatRef<'_, f64>,
+    y: &[f64],
+    weights: &Weights,
+    n_obs_raw: usize,
+    has_interior_omission: bool,
+    kept_rows: &[usize],
+    vcov: Option<&VcovRequest<'_>>,
+    col_names: Vec<String>,
+    encoding: Option<FormulaEncoding>,
+) -> SoResult<LinearFit> {
+    let Some(req) = vcov else {
+        return fit_weighted_retained(
+            x,
+            y,
+            weights,
+            n_obs_raw,
+            has_interior_omission,
+            None,
+            col_names,
+            encoding,
+        );
+    };
+    let mut c1_buf: Vec<usize> = Vec::new();
+    let mut cm_buf: Vec<Vec<usize>> = Vec::new();
+    let mut tid_buf: Vec<usize> = Vec::new();
+    let mut dk_lags: Option<usize> = None;
+    let tag = match &req.cluster {
+        Some(ClusterSpec::OneWay(c)) => {
+            c1_buf = kept_rows.iter().map(|&i| c[i]).collect();
+            1u8
+        }
+        Some(ClusterSpec::MultiWay(ways)) => {
+            cm_buf = ways
+                .iter()
+                .map(|w| kept_rows.iter().map(|&i| w[i]).collect())
+                .collect();
+            2u8
+        }
+        Some(ClusterSpec::DriscollKraay { time_ids, lags }) => {
+            tid_buf = kept_rows.iter().map(|&i| time_ids[i]).collect();
+            dk_lags = *lags;
+            3u8
+        }
+        None => 0u8,
+    };
+    let cm_refs: Vec<&[usize]> = cm_buf.iter().map(Vec::as_slice).collect();
+    let mut sliced_req = req.clone();
+    sliced_req.cluster = match tag {
+        1 => Some(ClusterSpec::OneWay(&c1_buf)),
+        2 => Some(ClusterSpec::MultiWay(cm_refs)),
+        3 => Some(ClusterSpec::DriscollKraay {
+            time_ids: &tid_buf,
+            lags: dk_lags,
+        }),
+        _ => None,
+    };
+    sliced_req.hat_diag = None;
+    sliced_req.weights = None;
+    fit_weighted_retained(
+        x,
+        y,
+        weights,
+        n_obs_raw,
+        has_interior_omission,
+        Some(&sliced_req),
+        col_names,
+        encoding,
+    )
 }
 
 /// Generalized Least Squares (GLS) estimator with known SPD error covariance $\Sigma = L L^\top$
@@ -5928,6 +6616,12 @@ impl GlsModel {
             is_unweighted: false,
             col_names: names,
             weights: None,
+            weight_kind: WeightKind::Uniform,
+            weight_scale: 1.0,
+            n_obs_raw: n,
+            n_eff: n as f64,
+            has_interior_omission: false,
+            vcov_request: None,
             log_lik_adjust: -0.5 * chol.log_det(),
             encoding: None,
         })
@@ -6113,6 +6807,12 @@ impl GlsarModel {
                     is_unweighted: false,
                     col_names: names.clone(),
                     weights: None,
+                    weight_kind: WeightKind::Uniform,
+                    weight_scale: 1.0,
+                    n_obs_raw: n,
+                    n_eff: n as f64,
+                    has_interior_omission: false,
+                    vcov_request: None,
                     log_lik_adjust: 0.5 * (1.0 - r1 * r1).ln(),
                     encoding: None,
                 })?;
@@ -6146,6 +6846,12 @@ impl GlsarModel {
                     is_unweighted: false,
                     col_names: names.clone(),
                     weights: None,
+                    weight_kind: WeightKind::Uniform,
+                    weight_scale: 1.0,
+                    n_obs_raw: m,
+                    n_eff: m as f64,
+                    has_interior_omission: false,
+                    vcov_request: None,
                     log_lik_adjust: 0.0,
                     encoding: None,
                 })?;

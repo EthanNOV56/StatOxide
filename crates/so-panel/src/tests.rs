@@ -1,4 +1,4 @@
-use so_core::{HacKernel, MissingPolicy, OwnedColumn, SoError, SoRng, Table};
+use so_core::{HacKernel, MissingPolicy, OwnedColumn, SoError, SoRng, Table, Weights};
 use so_linalg::{ColPivQrSolver, HdfeSpec, Mat, col_ref_from_slice};
 use so_reg::{OlsModel, WlsModel};
 
@@ -1423,7 +1423,7 @@ fn test_bug_h2_hdfe_subnormal_weight_guard() {
     let x = Mat::from_fn(4, 1, |i, _| [1.0, 2.0, 3.0, 5.0][i]);
     let y = [1.0, 2.2, 2.9, 5.1];
     let cfg_sub = FeOlsConfig {
-        weights: Some(vec![1e-315, 1e-315, 1.0, 1.0]),
+        weights: Weights::Analytic(vec![1e-315, 1e-315, 1.0, 1.0]),
         ..FeOlsConfig::default()
     };
     let err = FeOlsModel::fit(&y, x.as_ref(), &[&g], &cfg_sub).unwrap_err();
@@ -1432,7 +1432,7 @@ fn test_bug_h2_hdfe_subnormal_weight_guard() {
     // Proportional subnormal rescaling via PreparedFeOls::fit_outcome_with_config is also guarded.
     let prepared = FeOlsModel::prepare(x.as_ref(), &[&g], &FeOlsConfig::default()).expect("prep");
     let cfg_all_sub = FeOlsConfig {
-        weights: Some(vec![1e-315; 4]),
+        weights: Weights::Analytic(vec![1e-315; 4]),
         ..FeOlsConfig::default()
     };
     let err_prop = prepared
@@ -1628,15 +1628,15 @@ fn test_hdfe_prepared_preconditions_c1_to_c4() {
     let w_c: Vec<f64> = w_b.iter().map(|&v| 7.5 * v).collect();
 
     let cfg_wa = FeOlsConfig {
-        weights: Some(w_a),
+        weights: Weights::Analytic(w_a),
         ..cfg.clone()
     };
     let cfg_wb = FeOlsConfig {
-        weights: Some(w_b.clone()),
+        weights: Weights::Analytic(w_b.clone()),
         ..cfg.clone()
     };
     let cfg_wc = FeOlsConfig {
-        weights: Some(w_c),
+        weights: Weights::Analytic(w_c),
         ..cfg.clone()
     };
     let prep_wa = FeOlsModel::prepare(x.as_ref(), &[&firms, &years], &cfg_wa).expect("prep wa");
@@ -1667,7 +1667,7 @@ fn test_hdfe_prepared_preconditions_c1_to_c4() {
     let mut w_c3 = vec![1.0_f64; 11];
     w_c3[7] = 0.0;
     let cfg_c3 = FeOlsConfig {
-        weights: Some(w_c3.clone()),
+        weights: Weights::Analytic(w_c3.clone()),
         ..cfg.clone()
     };
     assert!(matches!(
@@ -1846,7 +1846,11 @@ fn test_prepared_fe_ols_and_fit_multi_all_vcov_variants_and_dummy_parity() {
 
     for use_weights in [false, true] {
         let base_cfg = FeOlsConfig {
-            weights: use_weights.then(|| weights.clone()),
+            weights: if use_weights {
+                Weights::Analytic(weights.clone())
+            } else {
+                Weights::Uniform
+            },
             hdfe_tol: 1e-12,
             ..FeOlsConfig::default()
         };
@@ -1885,7 +1889,7 @@ fn test_prepared_fe_ols_and_fit_multi_all_vcov_variants_and_dummy_parity() {
                         yk,
                         &x,
                         &[&firms, &years],
-                        base_cfg.weights.as_deref(),
+                        base_cfg.weights.as_slice(),
                         true,
                     );
                     for j in 0..2 {
@@ -1907,7 +1911,7 @@ fn test_prepared_fe_ols_and_fit_multi_all_vcov_variants_and_dummy_parity() {
     let y1_sub = &y1[..n - 1];
     let y2_sub = &y2[..n - 1];
     let wls_cfg = FeOlsConfig {
-        weights: Some(w_sub.to_vec()),
+        weights: Weights::Analytic(w_sub.to_vec()),
         ..FeOlsConfig::default()
     };
     let unabs_fits = FeOlsModel::fit_multi(
@@ -1964,7 +1968,7 @@ fn test_fe_ols_proportional_weight_scale_invariance_extreme_c() {
     for (vcov_name, vcov) in &vcov_cases {
         let cfg_base = FeOlsConfig {
             vcov: vcov.clone(),
-            weights: Some(w_base.clone()),
+            weights: Weights::Analytic(w_base.clone()),
             hdfe_tol: 1e-12,
             ..FeOlsConfig::default()
         };
@@ -1976,7 +1980,7 @@ fn test_fe_ols_proportional_weight_scale_invariance_extreme_c() {
         for &c in &[1e-200_f64, 1e-165, 1.0, 1e160, 1e200] {
             let wc: Vec<f64> = w_base.iter().map(|&wi| c * wi).collect();
             let cfg_c = FeOlsConfig {
-                weights: Some(wc),
+                weights: Weights::Analytic(wc),
                 ..cfg_base.clone()
             };
             let direct_c = FeOlsModel::fit(&y, x.as_ref(), &[&firms, &years], &cfg_c)
@@ -2037,12 +2041,12 @@ fn test_fe_ols_proportional_weight_scale_invariance_extreme_c() {
     // Cross-extreme reuse: prepared at c=1e-200 queried at c=1e200 (and vice versa)
     // does not overflow intermediate c_B / c_A ratio!
     let cfg_lo = FeOlsConfig {
-        weights: Some(w_base.iter().map(|&w| 1e-200 * w).collect()),
+        weights: Weights::Analytic(w_base.iter().map(|&w| 1e-200 * w).collect()),
         hdfe_tol: 1e-12,
         ..FeOlsConfig::default()
     };
     let cfg_hi = FeOlsConfig {
-        weights: Some(w_base.iter().map(|&w| 1e200 * w).collect()),
+        weights: Weights::Analytic(w_base.iter().map(|&w| 1e200 * w).collect()),
         hdfe_tol: 1e-12,
         ..FeOlsConfig::default()
     };
@@ -2068,7 +2072,7 @@ fn test_unabsorbed_fe_ols_weight_guards_and_active_constant_column() {
     let y_small = [1.0, 2.2, 2.9, 4.1];
 
     let cfg_sub = FeOlsConfig {
-        weights: Some(vec![1e-315; 4]),
+        weights: Weights::Analytic(vec![1e-315; 4]),
         ..FeOlsConfig::default()
     };
     assert!(matches!(
@@ -2077,7 +2081,7 @@ fn test_unabsorbed_fe_ols_weight_guards_and_active_constant_column() {
     ));
 
     let cfg_ov = FeOlsConfig {
-        weights: Some(vec![1e308; 4]),
+        weights: Weights::Analytic(vec![1e308; 4]),
         ..FeOlsConfig::default()
     };
     assert!(matches!(
@@ -2098,7 +2102,7 @@ fn test_unabsorbed_fe_ols_weight_guards_and_active_constant_column() {
 
     // Extreme normal proportional weights work cleanly on Unabsorbed too.
     let cfg_1e200 = FeOlsConfig {
-        weights: Some(vec![1e200; 4]),
+        weights: Weights::Analytic(vec![1e200; 4]),
         ..FeOlsConfig::default()
     };
     let fit_unw = prep_unw.fit_outcome(&y_small, None).expect("unw");
@@ -2121,7 +2125,7 @@ fn test_unabsorbed_fe_ols_weight_guards_and_active_constant_column() {
     let y_dead = [1000.0, 2.1, 3.9, 6.2, 7.8, 10.1];
     let w_dead = [0.0, 1.0, 2.0, 1.5, 0.5, 1.0];
     let cfg_dead = FeOlsConfig {
-        weights: Some(w_dead.to_vec()),
+        weights: Weights::Analytic(w_dead.to_vec()),
         ..FeOlsConfig::default()
     };
     let fit_dead = FeOlsModel::fit(&y_dead, x_dead.as_ref(), &[], &cfg_dead).expect("dead row fit");
@@ -2130,7 +2134,7 @@ fn test_unabsorbed_fe_ols_weight_guards_and_active_constant_column() {
     let y_act = &y_dead[1..];
     let w_act = &w_dead[1..];
     let cfg_act = FeOlsConfig {
-        weights: Some(w_act.to_vec()),
+        weights: Weights::Analytic(w_act.to_vec()),
         ..FeOlsConfig::default()
     };
     let fit_act = FeOlsModel::fit(y_act, x_act.as_ref(), &[], &cfg_act).expect("active-only fit");
@@ -2658,7 +2662,7 @@ fn noiseless_tiny_scale_panel_iv_and_rdd_do_not_underflow_error() {
     assert!((fit_unw.coefficients[0] / scale - 2.5).abs() <= 1e-10);
 
     let cfg_w = FeOlsConfig {
-        weights: Some(w_fe),
+        weights: Weights::Analytic(w_fe),
         ..FeOlsConfig::default()
     };
     let fit_w = FeOlsModel::fit(&y_fe, x_fe.as_ref(), &[&firms, &years], &cfg_w)
@@ -2734,7 +2738,7 @@ fn subnormal_active_weights_preserve_exact_mantissa_ratios() {
         x.as_ref(),
         &[],
         &FeOlsConfig {
-            weights: Some(w_sub),
+            weights: Weights::Analytic(w_sub),
             ..FeOlsConfig::default()
         },
     )
@@ -2744,7 +2748,7 @@ fn subnormal_active_weights_preserve_exact_mantissa_ratios() {
         x.as_ref(),
         &[],
         &FeOlsConfig {
-            weights: Some(w_norm),
+            weights: Weights::Analytic(w_norm),
             ..FeOlsConfig::default()
         },
     )
@@ -2759,4 +2763,871 @@ fn subnormal_active_weights_preserve_exact_mantissa_ratios() {
             fit_norm.coefficients[j]
         );
     }
+}
+
+#[test]
+fn adr005_fe_ols_frequency_replication_and_compressed_singleton_rule() {
+    use so_core::{MissingPolicy, WeightKind, Weights};
+    use so_linalg::{mat_ref_col_major, mat_ref_row_major, mat_to_row_major};
+
+    // Group 0: 2 rows with fw=[2, 1] (sum=3)
+    // Group 1: 2 rows with fw=[1, 2] (sum=3)
+    // Group 2: 1 compressed row with fw=[3] (NOT a singleton under Frequency!)
+    // Group 3: 1 row with fw=[1] (TRUE singleton -> dropped!)
+    // Group 4: 1 row with fw=[0] (zero weight -> excluded!)
+    let fe = vec![0usize, 0, 1, 1, 2, 3, 4];
+    let cl = vec![0usize, 0, 1, 1, 2, 3, 99];
+    let x_vals = [1.0, 2.5, -0.5, 1.8, 0.7, 10.0, 100.0];
+    let x = Mat::from_fn(7, 1, |i, _| x_vals[i]);
+    let y = vec![2.3, 4.9, 1.2, 5.1, 3.8, -50.0, 999.0];
+    let fw = vec![2.0, 1.0, 1.0, 2.0, 3.0, 1.0, 0.0];
+
+    // Expanded dataset matching fw (Group 2 expands to 3 identical rows -> NOT singleton; Group 3 has 1 row -> singleton).
+    let mut fe_exp = Vec::new();
+    let mut cl_exp = Vec::new();
+    let mut x_exp_v = Vec::new();
+    let mut y_exp = Vec::new();
+    for i in 0..7 {
+        for _ in 0..(fw[i] as usize) {
+            fe_exp.push(fe[i]);
+            cl_exp.push(cl[i]);
+            x_exp_v.push(x_vals[i]);
+            y_exp.push(y[i]);
+        }
+    }
+    let x_exp = Mat::from_fn(y_exp.len(), 1, |i, _| x_exp_v[i]);
+
+    for (vcov_f, vcov_e) in [
+        (PanelVcovSpec::Homoskedastic, PanelVcovSpec::Homoskedastic),
+        (PanelVcovSpec::HC0, PanelVcovSpec::HC0),
+        (PanelVcovSpec::HC1, PanelVcovSpec::HC1),
+        (PanelVcovSpec::HC2, PanelVcovSpec::HC2),
+        (PanelVcovSpec::HC3, PanelVcovSpec::HC3),
+        (PanelVcovSpec::HC4, PanelVcovSpec::HC4),
+        (
+            PanelVcovSpec::OneWayCluster {
+                clusters: cl.clone(),
+                small_sample_correction: true,
+            },
+            PanelVcovSpec::OneWayCluster {
+                clusters: cl_exp.clone(),
+                small_sample_correction: true,
+            },
+        ),
+    ] {
+        let fit_f = FeOlsModel::fit(
+            &y,
+            x.as_ref(),
+            &[&fe],
+            &FeOlsConfig {
+                vcov: vcov_f,
+                weights: Weights::frequency(fw.clone()).expect("fw"),
+                missing: MissingPolicy::Raise,
+                drop_singletons: true,
+                ..FeOlsConfig::default()
+            },
+        )
+        .expect("compressed freq FeOls fit");
+        let fit_e = FeOlsModel::fit(
+            &y_exp,
+            x_exp.as_ref(),
+            &[&fe_exp],
+            &FeOlsConfig {
+                vcov: vcov_e,
+                drop_singletons: true,
+                ..FeOlsConfig::default()
+            },
+        )
+        .expect("expanded FeOls fit");
+
+        assert_eq!(fit_f.weight_kind, WeightKind::Frequency);
+        assert_eq!(fit_f.n_singletons_dropped, 1);
+        assert_eq!(fit_e.n_singletons_dropped, 1);
+        // Active rows in compressed: rows 0..=4 (5 rows, N_f = 9, absorbed_dof = 3, rank = 1, df_resid = 5).
+        assert_eq!(fit_f.n_obs, 5);
+        assert!((fit_f.n_eff - 9.0).abs() <= 1e-14);
+        assert_eq!(fit_f.absorbed_dof, 3);
+        assert!((fit_f.df_resid - fit_e.df_resid).abs() <= 1e-14);
+        assert!((fit_f.coefficients[0] - fit_e.coefficients[0]).abs() <= 1e-12);
+        assert!(
+            (fit_f.std_errors[0] - fit_e.std_errors[0]).abs() <= 1e-12,
+            "FeOls freq SE mismatch ({}): {} vs {}",
+            fit_f.vcov_kind,
+            fit_f.std_errors[0],
+            fit_e.std_errors[0]
+        );
+    }
+
+    // RowMajor == ColMajor parity for weighted FeOls.
+    let x_row_buf = mat_to_row_major(x.as_ref());
+    let x_row = mat_ref_row_major(&x_row_buf, 7, 1).expect("row major");
+    let x_col_buf: Vec<f64> = x_vals.to_vec();
+    let x_col = mat_ref_col_major(&x_col_buf, 7, 1).expect("col major");
+    let cfg_an = FeOlsConfig {
+        weights: Weights::analytic(vec![0.5, 1.5, 2.0, 0.8, 1.2, 0.0, 0.0]).expect("aw"),
+        ..FeOlsConfig::default()
+    };
+    let fit_rm = FeOlsModel::fit(&y, x_row, &[&fe], &cfg_an).expect("row major FeOls");
+    let fit_cm = FeOlsModel::fit(&y, x_col, &[&fe], &cfg_an).expect("col major FeOls");
+    assert!((fit_rm.coefficients[0] - fit_cm.coefficients[0]).abs() <= 1e-13);
+    assert!((fit_rm.std_errors[0] - fit_cm.std_errors[0]).abs() <= 1e-13);
+}
+
+#[test]
+fn adr005_fe_ols_and_iv_scale_invariance_missing_and_refusals() {
+    use so_core::{HacKernel, MissingPolicy, Table, Weights};
+
+    let mut rng = SoRng::seed(4242);
+    let n = 40usize;
+    let fe: Vec<usize> = (0..n).map(|i| i % 8).collect();
+    let cl: Vec<usize> = (0..n).map(|i| i % 8).collect();
+    let x_exog = Mat::from_fn(n, 1, |_, _| rng.standard_normal());
+    let z_excl = Mat::from_fn(n, 2, |_, _| rng.standard_normal());
+    let mut x_endog = Mat::<f64>::zeros(n, 1);
+    let mut y = Vec::with_capacity(n);
+    for i in 0..n {
+        let u = rng.standard_normal();
+        let d = 0.5 * x_exog[(i, 0)] + 0.8 * z_excl[(i, 0)] - 0.6 * z_excl[(i, 1)]
+            + 0.5 * u
+            + 0.5 * rng.standard_normal();
+        x_endog[(i, 0)] = d;
+        y.push(0.4 * (fe[i] as f64) + 1.2 * x_exog[(i, 0)] + 2.0 * d + u);
+    }
+    let aw: Vec<f64> = (0..n)
+        .map(|i| {
+            if i == n - 1 {
+                0.0
+            } else {
+                0.5 + ((i % 5) as f64) * 0.4
+            }
+        })
+        .collect();
+    let fw: Vec<f64> = (0..n)
+        .map(|i| {
+            if i == n - 1 {
+                0.0
+            } else {
+                (1 + (i % 3)) as f64
+            }
+        })
+        .collect();
+
+    // 1. IV 2SLS & Fuller Frequency row-replication identity with HDFE + HC0/HC1/HC3/Cluster.
+    let mut y_e = Vec::new();
+    let mut xe_rows = Vec::new();
+    let mut xd_rows = Vec::new();
+    let mut ze_rows = Vec::new();
+    let mut fe_e = Vec::new();
+    let mut cl_e = Vec::new();
+    for i in 0..n {
+        for _ in 0..(fw[i] as usize) {
+            y_e.push(y[i]);
+            xe_rows.push(x_exog[(i, 0)]);
+            xd_rows.push(x_endog[(i, 0)]);
+            ze_rows.push([z_excl[(i, 0)], z_excl[(i, 1)]]);
+            fe_e.push(fe[i]);
+            cl_e.push(cl[i]);
+        }
+    }
+    let m = y_e.len();
+    let xe_m = Mat::from_fn(m, 1, |i, _| xe_rows[i]);
+    let xd_m = Mat::from_fn(m, 1, |i, _| xd_rows[i]);
+    let ze_m = Mat::from_fn(m, 2, |i, j| ze_rows[i][j]);
+
+    for (est, vcov_f, vcov_e) in [
+        (
+            IvEstimator::TwoSls,
+            PanelVcovSpec::Homoskedastic,
+            PanelVcovSpec::Homoskedastic,
+        ),
+        (IvEstimator::TwoSls, PanelVcovSpec::HC0, PanelVcovSpec::HC0),
+        (IvEstimator::TwoSls, PanelVcovSpec::HC1, PanelVcovSpec::HC1),
+        (IvEstimator::TwoSls, PanelVcovSpec::HC3, PanelVcovSpec::HC3),
+        (
+            IvEstimator::Fuller(1.0),
+            PanelVcovSpec::OneWayCluster {
+                clusters: cl.clone(),
+                small_sample_correction: true,
+            },
+            PanelVcovSpec::OneWayCluster {
+                clusters: cl_e.clone(),
+                small_sample_correction: true,
+            },
+        ),
+    ] {
+        let fit_f = IvModel::fit(
+            &y,
+            Some(x_exog.as_ref()),
+            x_endog.as_ref(),
+            z_excl.as_ref(),
+            &IvConfig {
+                estimator: est,
+                vcov: vcov_f,
+                weights: Weights::frequency(fw.clone()).expect("fw"),
+                fe_groups: Some(vec![fe.clone()]),
+                ..IvConfig::default()
+            },
+        )
+        .expect("freq IV fit");
+        let fit_e = IvModel::fit(
+            &y_e,
+            Some(xe_m.as_ref()),
+            xd_m.as_ref(),
+            ze_m.as_ref(),
+            &IvConfig {
+                estimator: est,
+                vcov: vcov_e,
+                fe_groups: Some(vec![fe_e.clone()]),
+                ..IvConfig::default()
+            },
+        )
+        .expect("expanded IV fit");
+        for j in 0..2 {
+            assert!((fit_f.coefficients[j] - fit_e.coefficients[j]).abs() <= 1e-11);
+            assert!((fit_f.std_errors[j] - fit_e.std_errors[j]).abs() <= 1e-11);
+        }
+        assert!((fit_f.df_resid - fit_e.df_resid).abs() <= 1e-12);
+    }
+
+    // 2. IV Analytic positive-scale invariance (7.5, 1e120, dyadic 0-ULP 8.0).
+    let base_iv = IvModel::fit(
+        &y,
+        Some(x_exog.as_ref()),
+        x_endog.as_ref(),
+        z_excl.as_ref(),
+        &IvConfig {
+            weights: Weights::analytic(aw.clone()).expect("aw"),
+            fe_groups: Some(vec![fe.clone()]),
+            ..IvConfig::default()
+        },
+    )
+    .expect("base analytic IV");
+    for &c in &[7.5_f64, 1e120_f64, 8.0_f64] {
+        let sc_iv = IvModel::fit(
+            &y,
+            Some(x_exog.as_ref()),
+            x_endog.as_ref(),
+            z_excl.as_ref(),
+            &IvConfig {
+                weights: Weights::analytic(aw.iter().map(|&v| v * c).collect()).expect("aw_s"),
+                fe_groups: Some(vec![fe.clone()]),
+                ..IvConfig::default()
+            },
+        )
+        .expect("scaled analytic IV");
+        for j in 0..2 {
+            if c == 8.0 {
+                assert_eq!(
+                    sc_iv.coefficients[j].to_bits(),
+                    base_iv.coefficients[j].to_bits()
+                );
+                assert_eq!(
+                    sc_iv.std_errors[j].to_bits(),
+                    base_iv.std_errors[j].to_bits()
+                );
+            } else {
+                assert!((sc_iv.coefficients[j] - base_iv.coefficients[j]).abs() <= 1e-12);
+                assert!((sc_iv.std_errors[j] - base_iv.std_errors[j]).abs() <= 1e-12);
+            }
+        }
+    }
+
+    // 3. Sampling refusals & allowed paths on FeOls & IV.
+    let w_samp = Weights::sampling(aw.clone()).expect("pw");
+    assert!(matches!(
+        FeOlsModel::fit(
+            &y,
+            x_exog.as_ref(),
+            &[&fe],
+            &FeOlsConfig {
+                vcov: PanelVcovSpec::Homoskedastic,
+                weights: w_samp.clone(),
+                ..FeOlsConfig::default()
+            },
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+    for bad_vcov in [
+        PanelVcovSpec::HC2,
+        PanelVcovSpec::HC3,
+        PanelVcovSpec::HC4,
+        PanelVcovSpec::Hac {
+            kernel: HacKernel::Bartlett,
+            lags: Some(1),
+        },
+    ] {
+        assert!(matches!(
+            FeOlsModel::fit(
+                &y,
+                x_exog.as_ref(),
+                &[&fe],
+                &FeOlsConfig {
+                    vcov: bad_vcov.clone(),
+                    weights: w_samp.clone(),
+                    ..FeOlsConfig::default()
+                },
+            ),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+        assert!(matches!(
+            IvModel::fit(
+                &y,
+                Some(x_exog.as_ref()),
+                x_endog.as_ref(),
+                z_excl.as_ref(),
+                &IvConfig {
+                    vcov: bad_vcov,
+                    weights: w_samp.clone(),
+                    ..IvConfig::default()
+                },
+            ),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+    }
+    let fe_samp_hc1 = FeOlsModel::fit(
+        &y,
+        x_exog.as_ref(),
+        &[&fe],
+        &FeOlsConfig {
+            vcov: PanelVcovSpec::HC1,
+            weights: w_samp.clone(),
+            ..FeOlsConfig::default()
+        },
+    )
+    .expect("FeOls sampling HC1");
+    assert!(fe_samp_hc1.diagnostics().log_likelihood.is_none());
+
+    // 4. Formula MissingPolicy::Omit + weights + I64 FE column under `.` expansion + Propagate/Inf refusals.
+    let mut y_nan = y.clone();
+    y_nan[5] = f64::NAN;
+    let tbl = Table::from_columns([
+        ("y".to_owned(), so_core::OwnedColumn::F64(y_nan)),
+        (
+            "x1".to_owned(),
+            so_core::OwnedColumn::F64((0..n).map(|i| x_exog[(i, 0)]).collect()),
+        ),
+        (
+            "fe".to_owned(),
+            so_core::OwnedColumn::I64(fe.iter().map(|&g| g as i64).collect()),
+        ),
+    ])
+    .expect("table");
+    let fe_f = FeOlsModel::fit_formula(
+        "y ~ . | fe",
+        &tbl.as_view(),
+        &FeOlsConfig {
+            weights: Weights::analytic(aw.clone()).expect("aw"),
+            missing: MissingPolicy::Omit,
+            ..FeOlsConfig::default()
+        },
+    )
+    .expect("FeOls fit_formula with . | fe and Omit");
+    assert_eq!(fe_f.n_obs, n - 2); // 1 NaN + 1 zero-weight row
+
+    assert!(matches!(
+        FeOlsModel::fit_formula(
+            "y ~ x1 | fe",
+            &tbl.as_view(),
+            &FeOlsConfig {
+                missing: MissingPolicy::Propagate,
+                ..FeOlsConfig::default()
+            },
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn adr005_round2_audit_regressions() {
+    use crate::{c_statistic, endogeneity_c_statistic};
+    use so_core::{HacKernel, MissingPolicy, OwnedColumn, Table, Weights};
+    use so_infer::Sample;
+
+    // S1(a,b,c) + S2(a,b,c): 12-row overidentified IV with intercept & fw=[2,3,1,4,2,5,1,3,2,4,0,3] (N_f=30).
+    let mut rng = SoRng::seed(20261227);
+    let n = 12usize;
+    let fw = vec![2.0, 3.0, 1.0, 4.0, 2.0, 5.0, 1.0, 3.0, 2.0, 4.0, 0.0, 3.0];
+    let aw = vec![0.6, 1.4, 0.8, 2.2, 1.1, 1.9, 0.7, 1.3, 0.9, 1.6, 0.0, 1.5];
+    let cl: Vec<usize> = vec![0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 99, 3];
+    let tid: Vec<usize> = vec![0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 99, 1];
+    let x_exog = Mat::from_fn(
+        n,
+        2,
+        |_, j| if j == 0 { 1.0 } else { rng.standard_normal() },
+    );
+    let z_excl = Mat::from_fn(n, 2, |_, _| rng.standard_normal());
+    let mut x_endog = Mat::<f64>::zeros(n, 1);
+    let mut y = Vec::with_capacity(n);
+    for i in 0..n {
+        let u = rng.standard_normal();
+        let d = 0.5 + 0.4 * x_exog[(i, 1)] + 0.9 * z_excl[(i, 0)] - 0.7 * z_excl[(i, 1)]
+            + 0.6 * u
+            + 0.3 * rng.standard_normal();
+        x_endog[(i, 0)] = d;
+        y.push(1.5 + 0.8 * x_exog[(i, 1)] + 2.2 * d + u);
+    }
+
+    let mut y_e = Vec::new();
+    let mut xe_e_rows = Vec::new();
+    let mut xd_e_rows = Vec::new();
+    let mut ze_e_rows = Vec::new();
+    let mut cl_e = Vec::new();
+    let mut tid_e = Vec::new();
+    for i in 0..n {
+        for _ in 0..(fw[i] as usize) {
+            y_e.push(y[i]);
+            xe_e_rows.push([x_exog[(i, 0)], x_exog[(i, 1)]]);
+            xd_e_rows.push(x_endog[(i, 0)]);
+            ze_e_rows.push([z_excl[(i, 0)], z_excl[(i, 1)]]);
+            cl_e.push(cl[i]);
+            tid_e.push(tid[i]);
+        }
+    }
+    let m = y_e.len();
+    let xe_e = Mat::from_fn(m, 2, |i, j| xe_e_rows[i][j]);
+    let xd_e = Mat::from_fn(m, 1, |i, _| xd_e_rows[i]);
+    let ze_e = Mat::from_fn(m, 2, |i, j| ze_e_rows[i][j]);
+
+    // S1(a,b,c): Verify r_squared, first_stage_f, cragg_donald_f, kleibergen_paap_rk_f,
+    // anderson_rubin_test, overid_test (Sargan & Hansen J), centered_j_test, wu_hausman_test
+    // across Homoskedastic, HC1, OneWayCluster, and DriscollKraay.
+    for (vcov_f, vcov_e) in [
+        (PanelVcovSpec::Homoskedastic, PanelVcovSpec::Homoskedastic),
+        (PanelVcovSpec::HC1, PanelVcovSpec::HC1),
+        (
+            PanelVcovSpec::OneWayCluster {
+                clusters: cl.clone(),
+                small_sample_correction: true,
+            },
+            PanelVcovSpec::OneWayCluster {
+                clusters: cl_e.clone(),
+                small_sample_correction: true,
+            },
+        ),
+        (
+            PanelVcovSpec::DriscollKraay {
+                time_ids: tid.clone(),
+                lags: Some(1),
+            },
+            PanelVcovSpec::DriscollKraay {
+                time_ids: tid_e.clone(),
+                lags: Some(1),
+            },
+        ),
+    ] {
+        let fit_f = IvModel::fit(
+            &y,
+            Some(x_exog.as_ref()),
+            x_endog.as_ref(),
+            z_excl.as_ref(),
+            &IvConfig {
+                vcov: vcov_f,
+                weights: Weights::frequency(fw.clone()).expect("fw"),
+                ..IvConfig::default()
+            },
+        )
+        .expect("freq 2SLS");
+        let fit_e = IvModel::fit(
+            &y_e,
+            Some(xe_e.as_ref()),
+            xd_e.as_ref(),
+            ze_e.as_ref(),
+            &IvConfig {
+                vcov: vcov_e,
+                ..IvConfig::default()
+            },
+        )
+        .expect("exp 2SLS");
+
+        assert!(
+            (fit_f.r_squared - fit_e.r_squared).abs() <= 1e-11,
+            "S1(a) IV freq R^2 mismatch: {} vs {}",
+            fit_f.r_squared,
+            fit_e.r_squared
+        );
+        assert!(
+            (fit_f.diagnostics.first_stage_f[0] - fit_e.diagnostics.first_stage_f[0]).abs()
+                <= 1e-10
+        );
+        assert!(
+            (fit_f.diagnostics.cragg_donald_f - fit_e.diagnostics.cragg_donald_f).abs() <= 1e-10
+        );
+        assert!(
+            (fit_f.diagnostics.kleibergen_paap_rk_f - fit_e.diagnostics.kleibergen_paap_rk_f).abs()
+                <= 1e-10
+        );
+        assert!(
+            (fit_f.diagnostics.anderson_rubin_test.statistic
+                - fit_e.diagnostics.anderson_rubin_test.statistic)
+                .abs()
+                <= 1e-10
+                    * fit_e
+                        .diagnostics
+                        .anderson_rubin_test
+                        .statistic
+                        .abs()
+                        .max(1.0),
+            "AR mismatch ({}): {} vs {}",
+            fit_f.vcov_kind,
+            fit_f.diagnostics.anderson_rubin_test.statistic,
+            fit_e.diagnostics.anderson_rubin_test.statistic
+        );
+        assert!(
+            (fit_f.diagnostics.overid_test.as_ref().unwrap().statistic
+                - fit_e.diagnostics.overid_test.as_ref().unwrap().statistic)
+                .abs()
+                <= 1e-10
+        );
+        assert!(
+            (fit_f
+                .diagnostics
+                .centered_j_test
+                .as_ref()
+                .unwrap()
+                .statistic
+                - fit_e
+                    .diagnostics
+                    .centered_j_test
+                    .as_ref()
+                    .unwrap()
+                    .statistic)
+                .abs()
+                <= 1e-10,
+            "S1(c) centered_j mismatch ({}): {} vs {}",
+            fit_f.vcov_kind,
+            fit_f
+                .diagnostics
+                .centered_j_test
+                .as_ref()
+                .unwrap()
+                .statistic,
+            fit_e
+                .diagnostics
+                .centered_j_test
+                .as_ref()
+                .unwrap()
+                .statistic
+        );
+        assert!(
+            (fit_f.diagnostics.endogeneity_test.statistic
+                - fit_e.diagnostics.endogeneity_test.statistic)
+                .abs()
+                <= 1e-10
+        );
+    }
+
+    // S1(a) Analytic weighted centered R^2 verification.
+    let fit_a = IvModel::fit(
+        &y,
+        Some(x_exog.as_ref()),
+        x_endog.as_ref(),
+        z_excl.as_ref(),
+        &IvConfig {
+            weights: Weights::analytic(aw.clone()).expect("aw"),
+            ..IvConfig::default()
+        },
+    )
+    .expect("analytic 2SLS");
+    let active_aw: Vec<f64> = aw.iter().copied().filter(|&w| w > 0.0).collect();
+    let active_y: Vec<f64> = aw
+        .iter()
+        .zip(y.iter())
+        .filter_map(|(&w, &yi)| (w > 0.0).then_some(yi))
+        .collect();
+    let w_sum: f64 = active_aw.iter().sum();
+    let y_bar_w: f64 = active_aw
+        .iter()
+        .zip(active_y.iter())
+        .map(|(&w, &yi)| w * yi)
+        .sum::<f64>()
+        / w_sum;
+    let tss_w: f64 = active_aw
+        .iter()
+        .zip(active_y.iter())
+        .map(|(&w, &yi)| w * (yi - y_bar_w).powi(2))
+        .sum();
+    let rss_w: f64 = (0..n)
+        .filter(|&i| aw[i] > 0.0)
+        .map(|i| {
+            let yhat = fit_a.coefficients[0] * x_exog[(i, 0)]
+                + fit_a.coefficients[1] * x_exog[(i, 1)]
+                + fit_a.coefficients[2] * x_endog[(i, 0)];
+            aw[i] * (y[i] - yhat).powi(2)
+        })
+        .sum();
+    let expected_r2_w = 1.0 - rss_w / tss_w;
+    assert!(
+        (fit_a.r_squared - expected_r2_w).abs() <= 1e-12,
+        "Analytic IV R^2 mismatch: {} vs {}",
+        fit_a.r_squared,
+        expected_r2_w
+    );
+
+    // S2(a): CUE under Frequency (Homoskedastic & OneWayCluster) matches row-expanded CUE.
+    for (vcov_f, vcov_e) in [
+        (PanelVcovSpec::Homoskedastic, PanelVcovSpec::Homoskedastic),
+        (
+            PanelVcovSpec::OneWayCluster {
+                clusters: cl.clone(),
+                small_sample_correction: true,
+            },
+            PanelVcovSpec::OneWayCluster {
+                clusters: cl_e.clone(),
+                small_sample_correction: true,
+            },
+        ),
+    ] {
+        let cue_f = IvModel::fit(
+            &y,
+            Some(x_exog.as_ref()),
+            x_endog.as_ref(),
+            z_excl.as_ref(),
+            &IvConfig {
+                estimator: IvEstimator::Cue,
+                vcov: vcov_f,
+                weights: Weights::frequency(fw.clone()).expect("fw"),
+                ..IvConfig::default()
+            },
+        )
+        .expect("freq CUE");
+        let cue_e = IvModel::fit(
+            &y_e,
+            Some(xe_e.as_ref()),
+            xd_e.as_ref(),
+            ze_e.as_ref(),
+            &IvConfig {
+                estimator: IvEstimator::Cue,
+                vcov: vcov_e,
+                ..IvConfig::default()
+            },
+        )
+        .expect("exp CUE");
+        for j in 0..3 {
+            assert!(
+                (cue_f.coefficients[j] - cue_e.coefficients[j]).abs() <= 1e-6,
+                "S2(a) CUE coef mismatch at {j}: {} vs {}",
+                cue_f.coefficients[j],
+                cue_e.coefficients[j]
+            );
+            assert!((cue_f.std_errors[j] - cue_e.std_errors[j]).abs() <= 1e-6);
+        }
+    }
+
+    // S2(b): JIVE & UJIVE under Frequency (both small_sample=true & false) match row-expanded.
+    for est in [IvEstimator::Jive, IvEstimator::Ujive] {
+        for small_sample in [true, false] {
+            let jf = IvModel::fit(
+                &y,
+                Some(x_exog.as_ref()),
+                x_endog.as_ref(),
+                z_excl.as_ref(),
+                &IvConfig {
+                    estimator: est,
+                    weights: Weights::frequency(fw.clone()).expect("fw"),
+                    small_sample,
+                    ..IvConfig::default()
+                },
+            )
+            .expect("freq JIVE/UJIVE");
+            let je = IvModel::fit(
+                &y_e,
+                Some(xe_e.as_ref()),
+                xd_e.as_ref(),
+                ze_e.as_ref(),
+                &IvConfig {
+                    estimator: est,
+                    small_sample,
+                    ..IvConfig::default()
+                },
+            )
+            .expect("exp JIVE/UJIVE");
+            for j in 0..3 {
+                assert!(
+                    (jf.coefficients[j] - je.coefficients[j]).abs() <= 1e-11,
+                    "S2(b) {est:?} coef mismatch at {j}: {} vs {}",
+                    jf.coefficients[j],
+                    je.coefficients[j]
+                );
+                assert!((jf.std_errors[j] - je.std_errors[j]).abs() <= 1e-11);
+            }
+        }
+    }
+
+    // S2(c): c_statistic & endogeneity_c_statistic match row-expanded Frequency, support Omit,
+    // and enforce Sampling/HAC refusals.
+    let c_f = c_statistic(
+        &y,
+        Some(x_exog.as_ref()),
+        x_endog.as_ref(),
+        z_excl.as_ref(),
+        &[1],
+        &IvConfig {
+            vcov: PanelVcovSpec::HC1,
+            weights: Weights::frequency(fw.clone()).expect("fw"),
+            ..IvConfig::default()
+        },
+    )
+    .expect("freq c_stat");
+    let c_e = c_statistic(
+        &y_e,
+        Some(xe_e.as_ref()),
+        xd_e.as_ref(),
+        ze_e.as_ref(),
+        &[1],
+        &IvConfig {
+            vcov: PanelVcovSpec::HC1,
+            ..IvConfig::default()
+        },
+    )
+    .expect("exp c_stat");
+    assert!((c_f.statistic - c_e.statistic).abs() <= 1e-10);
+
+    let ec_f = endogeneity_c_statistic(
+        &y,
+        Some(x_exog.as_ref()),
+        x_endog.as_ref(),
+        z_excl.as_ref(),
+        None,
+        &IvConfig {
+            vcov: PanelVcovSpec::HC1,
+            weights: Weights::frequency(fw.clone()).expect("fw"),
+            ..IvConfig::default()
+        },
+    )
+    .expect("freq endog c_stat");
+    let ec_e = endogeneity_c_statistic(
+        &y_e,
+        Some(xe_e.as_ref()),
+        xd_e.as_ref(),
+        ze_e.as_ref(),
+        None,
+        &IvConfig {
+            vcov: PanelVcovSpec::HC1,
+            ..IvConfig::default()
+        },
+    )
+    .expect("exp endog c_stat");
+    assert!((ec_f.statistic - ec_e.statistic).abs() <= 1e-10);
+
+    // c_statistic Omit + Sampling refusal + interior HAC refusal.
+    let mut y_nan = y.clone();
+    y_nan[2] = f64::NAN;
+    assert!(
+        c_statistic(
+            &y_nan,
+            Some(x_exog.as_ref()),
+            x_endog.as_ref(),
+            z_excl.as_ref(),
+            &[1],
+            &IvConfig {
+                vcov: PanelVcovSpec::HC1,
+                weights: Weights::analytic(aw.clone()).expect("aw"),
+                missing: MissingPolicy::Omit,
+                ..IvConfig::default()
+            },
+        )
+        .is_ok()
+    );
+    assert!(matches!(
+        c_statistic(
+            &y,
+            Some(x_exog.as_ref()),
+            x_endog.as_ref(),
+            z_excl.as_ref(),
+            &[1],
+            &IvConfig {
+                vcov: PanelVcovSpec::Homoskedastic,
+                weights: Weights::sampling(aw.clone()).expect("pw"),
+                ..IvConfig::default()
+            },
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        c_statistic(
+            &y_nan,
+            Some(x_exog.as_ref()),
+            x_endog.as_ref(),
+            z_excl.as_ref(),
+            &[1],
+            &IvConfig {
+                vcov: PanelVcovSpec::Hac {
+                    kernel: HacKernel::Bartlett,
+                    lags: Some(1),
+                },
+                missing: MissingPolicy::Omit,
+                ..IvConfig::default()
+            },
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+
+    // S3: PreparedFeOls::estimate_outcome rejects Weights::Frequency in so-infer.
+    let fe_s3 = vec![0usize, 0, 1, 1, 2, 2, 0, 1, 2, 0, 1, 2];
+    let x_s3 = Mat::from_fn(n, 1, |i, _| x_exog[(i, 1)]);
+    let prep_freq = FeOlsModel::prepare(
+        x_s3.as_ref(),
+        &[&fe_s3],
+        &FeOlsConfig {
+            weights: Weights::frequency(fw.clone()).expect("fw"),
+            ..FeOlsConfig::default()
+        },
+    )
+    .expect("prepare freq");
+    let unit_ids: Vec<i64> = (0..n).map(|i| i as i64).collect();
+    let sample = Sample::new(&unit_ids, None).expect("sample");
+    let rows = sample.rows();
+    assert!(matches!(
+        prep_freq.estimate_outcome(&rows, &y, None, 0),
+        Err(SoError::InvalidInput(_))
+    ));
+
+    // S4: FeOlsModel::fit_multi omits NaN in config.weights under MissingPolicy::Omit.
+    let mut w_nan = aw.clone();
+    w_nan[1] = f64::NAN;
+    let y2: Vec<f64> = y.iter().map(|&v| v * 0.5 + 1.0).collect();
+    let multi_omit = FeOlsModel::fit_multi(
+        &[&y, &y2],
+        x_s3.as_ref(),
+        &[&fe_s3],
+        &FeOlsConfig {
+            weights: Weights::Analytic(w_nan),
+            ..FeOlsConfig::default()
+        },
+        MissingPolicy::Omit,
+    )
+    .expect("fit_multi Omit NaN weights");
+    assert_eq!(multi_omit.len(), 2);
+    assert_eq!(multi_omit[0].n_obs_input, n);
+    assert_eq!(multi_omit[0].n_obs, n - 2); // 1 NaN weight + 1 zero weight
+
+    // S7(b): IvModel::fit_formula rejects lossy I64 regressor > 2^53.
+    let tbl_i64 = Table::from_columns([
+        ("y".to_owned(), OwnedColumn::F64(y.clone())),
+        (
+            "big_x".to_owned(),
+            OwnedColumn::I64(vec![(1_i64 << 53) + 1; n]),
+        ),
+        (
+            "d".to_owned(),
+            OwnedColumn::F64((0..n).map(|i| x_endog[(i, 0)]).collect()),
+        ),
+        (
+            "z1".to_owned(),
+            OwnedColumn::F64((0..n).map(|i| z_excl[(i, 0)]).collect()),
+        ),
+        (
+            "z2".to_owned(),
+            OwnedColumn::F64((0..n).map(|i| z_excl[(i, 1)]).collect()),
+        ),
+    ])
+    .expect("table");
+    assert!(matches!(
+        IvModel::fit_formula(
+            "y ~ big_x | (d ~ z1 + z2)",
+            &tbl_i64.as_view(),
+            &IvConfig::default(),
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
 }

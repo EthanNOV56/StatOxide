@@ -14,7 +14,9 @@ use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods}
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
-use so_core::{ColumnView, HypothesisTest, MissingPolicy, Table};
+use so_core::{HypothesisTest, MissingPolicy};
+use so_formula::Formula;
+use so_linalg::col_to_vec;
 use so_panel::{
     AttGtCell, AugSynthConfig, AugSynthFit, AugmentedSynth, BetweenModel, BorusyakConfig,
     BorusyakFit, BorusyakImputation, CallawaySantAnna, CallawaySantAnnaConfig, CallawaySantAnnaFit,
@@ -38,7 +40,9 @@ use crate::numpy_bridge::{
     vec_usize_to_pyarray1,
 };
 use crate::{
-    conf_int_to_dict, conf_ints_to_pylist, hypothesis_test_to_dict, parse_hac_kernel, so_err_to_py,
+    conf_int_to_dict, conf_ints_to_pylist, hypothesis_test_to_dict, parse_deferred_clusters,
+    parse_deferred_time_ids, parse_hac_kernel, parse_typed_weights, so_err_to_py,
+    validate_lossless_i64_excluding,
 };
 
 // ============================================================================
@@ -169,99 +173,19 @@ fn extract_multi_outcomes(obj: &Bound<'_, PyAny>, n_obs: usize) -> PyResult<Vec<
     Ok(out)
 }
 
-/// Extract cluster column(s) from either integer array(s) or column name(s) inside a `Table`.
-fn extract_table_id_col(table: &Table, col_name: &str) -> PyResult<Vec<usize>> {
-    let view = table.as_view();
-    let col = view.column(col_name).map_err(so_err_to_py)?;
-    match col {
-        ColumnView::I64(vals) => vals
-            .iter()
-            .map(|&v| {
-                usize::try_from(v).map_err(|_| {
-                    PyValueError::new_err(format!(
-                        "id column `{col_name}` must contain non-negative integers, got {v}"
-                    ))
-                })
-            })
-            .collect(),
-        ColumnView::Categorical { codes, .. } => codes
-            .iter()
-            .map(|&c| {
-                usize::try_from(c).map_err(|_| {
-                    PyValueError::new_err(format!(
-                        "categorical id column `{col_name}` contains missing code {c}"
-                    ))
-                })
-            })
-            .collect(),
-        ColumnView::F64(vals) => vals
-            .iter()
-            .map(|&v| {
-                if !v.is_finite() || v < 0.0 || v.fract() != 0.0 {
-                    Err(PyValueError::new_err(format!(
-                        "id column `{col_name}` must contain non-negative integer values, got {v}"
-                    )))
-                } else {
-                    Ok(v as usize)
-                }
-            })
-            .collect(),
-        ColumnView::Bool(vals) => Ok(vals.iter().map(|&b| usize::from(b)).collect()),
-    }
-}
-
-/// Extract clusters either as integer arrays or (when `table` is provided) column name(s).
-fn extract_clusters_with_table(
-    obj: &Bound<'_, PyAny>,
-    table: Option<&Table>,
-) -> PyResult<Vec<Vec<usize>>> {
-    if let Some(tbl) = table {
-        if let Ok(name) = obj.extract::<String>() {
-            return Ok(vec![extract_table_id_col(tbl, &name)?]);
-        }
-        if let Ok(names) = obj.extract::<Vec<String>>() {
-            if names.is_empty() {
-                return Err(PyValueError::new_err(
-                    "clusters column name list must not be empty",
-                ));
-            }
-            let mut ways = Vec::with_capacity(names.len());
-            for name in &names {
-                ways.push(extract_table_id_col(tbl, name)?);
-            }
-            return Ok(ways);
-        }
-    }
-    extract_cluster_ways_fast(obj)
-}
-
-/// Extract time IDs either as a 1D integer array or (when `table` is provided) a column name.
-fn extract_time_ids_with_table(
-    obj: &Bound<'_, PyAny>,
-    table: Option<&Table>,
-) -> PyResult<Vec<usize>> {
-    if let Some(tbl) = table
-        && let Ok(name) = obj.extract::<String>()
-    {
-        return extract_table_id_col(tbl, &name);
-    }
-    extract_usize_vec(obj)
-}
-
 #[allow(
     clippy::too_many_arguments,
-    reason = "maps full PanelVcovSpec options from Python keyword arguments"
+    reason = "maps full PanelVcovSpec options from resolved cluster/time arrays"
 )]
-fn parse_panel_vcov(
+fn build_panel_vcov_from_resolved(
     vcov: &str,
-    clusters: Option<&Bound<'_, PyAny>>,
-    time_ids: Option<&Bound<'_, PyAny>>,
+    clusters: Option<Vec<Vec<usize>>>,
+    time_ids: Option<Vec<usize>>,
     hac_lags: Option<usize>,
-    hac_kernel: &str,
+    hac_kernel: so_core::HacKernel,
     small_sample_correction: bool,
     clip_psd: bool,
-    table: Option<&Table>,
-) -> PyResult<PanelVcovSpec> {
+) -> so_core::SoResult<PanelVcovSpec> {
     match vcov.to_ascii_lowercase().as_str() {
         "homoskedastic" | "classical" | "iid" | "nonrobust" | "unadjusted" => {
             Ok(PanelVcovSpec::Homoskedastic)
@@ -272,17 +196,17 @@ fn parse_panel_vcov(
         "hc3" => Ok(PanelVcovSpec::HC3),
         "hc4" => Ok(PanelVcovSpec::HC4),
         "hac" | "newey_west" | "newey-west" | "nw" => Ok(PanelVcovSpec::Hac {
-            kernel: parse_hac_kernel(hac_kernel)?,
+            kernel: hac_kernel,
             lags: hac_lags,
         }),
         "clustered" | "cluster" | "cl" | "one_way_cluster" | "multi_way_cluster"
         | "twoway_cluster" | "two_way_cluster" => {
-            let cl_obj = clusters.ok_or_else(|| {
-                PyValueError::new_err(
-                    "vcov='clustered' requires `clusters` to be provided (1D array, 2D array, or sequence of 1D arrays)",
+            let mut ways = clusters.ok_or_else(|| {
+                so_core::SoError::InvalidInput(
+                    "vcov='clustered' requires `clusters` to be provided (1D array, 2D array, or sequence of 1D arrays)"
+                        .to_owned(),
                 )
             })?;
-            let mut ways = extract_clusters_with_table(cl_obj, table)?;
             if ways.len() == 1 {
                 Ok(PanelVcovSpec::OneWayCluster {
                     clusters: ways.swap_remove(0),
@@ -297,19 +221,77 @@ fn parse_panel_vcov(
             }
         }
         "driscoll_kraay" | "driscoll-kraay" | "dk" | "kernel" => {
-            let tids_obj = time_ids.ok_or_else(|| {
-                PyValueError::new_err("vcov='driscoll_kraay' requires `time_ids` to be provided")
+            let tids = time_ids.ok_or_else(|| {
+                so_core::SoError::InvalidInput(
+                    "vcov='driscoll_kraay' requires `time_ids` to be provided".to_owned(),
+                )
             })?;
-            let tids = extract_time_ids_with_table(tids_obj, table)?;
             Ok(PanelVcovSpec::DriscollKraay {
                 time_ids: tids,
                 lags: hac_lags,
             })
         }
-        other => Err(PyValueError::new_err(format!(
+        other => Err(so_core::SoError::InvalidInput(format!(
             "invalid panel vcov `{other}` (expected 'homoskedastic', 'hc0'..'hc4', 'hac', 'clustered', or 'driscoll_kraay')"
         ))),
     }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "maps full PanelVcovSpec options from Python keyword arguments"
+)]
+fn parse_panel_vcov(
+    vcov: &str,
+    clusters: Option<&Bound<'_, PyAny>>,
+    time_ids: Option<&Bound<'_, PyAny>>,
+    hac_lags: Option<usize>,
+    hac_kernel: &str,
+    small_sample_correction: bool,
+    clip_psd: bool,
+) -> PyResult<PanelVcovSpec> {
+    let kernel = parse_hac_kernel(hac_kernel)?;
+    let lower = vcov.to_ascii_lowercase();
+    let cl_ways = if matches!(
+        lower.as_str(),
+        "clustered"
+            | "cluster"
+            | "cl"
+            | "one_way_cluster"
+            | "multi_way_cluster"
+            | "twoway_cluster"
+            | "two_way_cluster"
+    ) {
+        let cl_obj = clusters.ok_or_else(|| {
+            PyValueError::new_err(
+                "vcov='clustered' requires `clusters` to be provided (1D array, 2D array, or sequence of 1D arrays)",
+            )
+        })?;
+        Some(extract_cluster_ways_fast(cl_obj)?)
+    } else {
+        None
+    };
+    let tids = if matches!(
+        lower.as_str(),
+        "driscoll_kraay" | "driscoll-kraay" | "dk" | "kernel"
+    ) {
+        let tids_obj = time_ids.ok_or_else(|| {
+            PyValueError::new_err("vcov='driscoll_kraay' requires `time_ids` to be provided")
+        })?;
+        Some(extract_usize_vec(tids_obj)?)
+    } else {
+        None
+    };
+    build_panel_vcov_from_resolved(
+        vcov,
+        cl_ways,
+        tids,
+        hac_lags,
+        kernel,
+        small_sample_correction,
+        clip_psd,
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
 fn parse_re_method(name: &str) -> PyResult<ReVarianceMethod> {
@@ -1153,6 +1135,8 @@ fn rdd_fit_to_dict<'py>(py: Python<'py>, fit: RddFit) -> PyResult<Bound<'py, PyD
     col_names = None,
     wald_r = None,
     wald_q = None,
+    weight_type = None,
+    missing = None,
 ))]
 #[allow(
     clippy::too_many_arguments,
@@ -1179,6 +1163,8 @@ fn fit_fe_ols<'py>(
     col_names: Option<Vec<String>>,
     wald_r: Option<&Bound<'py, PyAny>>,
     wald_q: Option<&Bound<'py, PyAny>>,
+    weight_type: Option<&str>,
+    missing: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let yh = Array1F64::extract(y)?;
     let xh = extract_design_2d(x)?;
@@ -1188,6 +1174,11 @@ fn fit_fe_ols<'py>(
     let weights_vec = match weights {
         Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
         None => None,
+    };
+    let typed_weights = parse_typed_weights(weights_vec, weight_type)?;
+    let policy = match missing {
+        Some(m) => parse_missing_policy(m)?,
+        None => MissingPolicy::Raise,
     };
     let wald_spec = extract_wald_restriction(wald_r, wald_q)?;
     let wald_ref = match &wald_spec {
@@ -1202,11 +1193,11 @@ fn fit_fe_ols<'py>(
         hac_kernel,
         small_sample_correction,
         clip_psd,
-        None,
     )?;
     let cfg = FeOlsConfig {
         vcov: vcov_spec,
-        weights: weights_vec,
+        weights: typed_weights,
+        missing: policy,
         drop_singletons,
         nested_fe_dof_adjust,
         hdfe_tol,
@@ -1331,7 +1322,6 @@ impl PyPreparedFeOls {
                 hac_kernel,
                 small_sample_correction,
                 clip_psd,
-                None,
             )?),
             None => {
                 if clusters.is_some() || time_ids.is_some() || hac_lags.is_some() {
@@ -1402,7 +1392,6 @@ impl PyPreparedFeOls {
                 hac_kernel,
                 small_sample_correction,
                 clip_psd,
-                None,
             )?),
             None => {
                 if clusters.is_some() || time_ids.is_some() || hac_lags.is_some() {
@@ -1469,6 +1458,7 @@ impl PyPreparedFeOls {
     hdfe_max_iter = 10000,
     alpha = 0.05,
     col_names = None,
+    weight_type = None,
 ))]
 #[allow(
     clippy::too_many_arguments,
@@ -1492,6 +1482,7 @@ fn prepare_fe_ols(
     hdfe_max_iter: usize,
     alpha: f64,
     col_names: Option<Vec<String>>,
+    weight_type: Option<&str>,
 ) -> PyResult<PyPreparedFeOls> {
     let xh = extract_design_2d(x)?;
     let xref = xh.as_mat_ref()?;
@@ -1500,6 +1491,7 @@ fn prepare_fe_ols(
         Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
         None => None,
     };
+    let typed_weights = parse_typed_weights(weights_vec, weight_type)?;
     let vcov_spec = parse_panel_vcov(
         vcov,
         clusters,
@@ -1508,11 +1500,11 @@ fn prepare_fe_ols(
         hac_kernel,
         small_sample_correction,
         clip_psd,
-        None,
     )?;
     let cfg = FeOlsConfig {
         vcov: vcov_spec,
-        weights: weights_vec,
+        weights: typed_weights,
+        missing: MissingPolicy::Raise,
         drop_singletons,
         nested_fe_dof_adjust,
         hdfe_tol,
@@ -1554,6 +1546,7 @@ fn prepare_fe_ols(
     missing = "raise",
     wald_r = None,
     wald_q = None,
+    weight_type = None,
 ))]
 #[allow(
     clippy::too_many_arguments,
@@ -1581,6 +1574,7 @@ fn fit_fe_ols_multi<'py>(
     missing: &str,
     wald_r: Option<&Bound<'py, PyAny>>,
     wald_q: Option<&Bound<'py, PyAny>>,
+    weight_type: Option<&str>,
 ) -> PyResult<Bound<'py, PyList>> {
     let xh = extract_design_2d(x)?;
     let xref = xh.as_mat_ref()?;
@@ -1590,6 +1584,7 @@ fn fit_fe_ols_multi<'py>(
         Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
         None => None,
     };
+    let typed_weights = parse_typed_weights(weights_vec, weight_type)?;
     let missing_policy = parse_missing_policy(missing)?;
     let wald_spec = extract_wald_restriction(wald_r, wald_q)?;
     let wald_ref = match &wald_spec {
@@ -1604,11 +1599,11 @@ fn fit_fe_ols_multi<'py>(
         hac_kernel,
         small_sample_correction,
         clip_psd,
-        None,
     )?;
     let cfg = FeOlsConfig {
         vcov: vcov_spec,
-        weights: weights_vec,
+        weights: typed_weights,
+        missing: MissingPolicy::Raise,
         drop_singletons,
         nested_fe_dof_adjust,
         hdfe_tol,
@@ -1662,6 +1657,8 @@ fn fit_fe_ols_multi<'py>(
     alpha = 0.05,
     wald_r = None,
     wald_q = None,
+    weight_type = None,
+    missing = None,
 ))]
 #[allow(
     clippy::too_many_arguments,
@@ -1686,41 +1683,146 @@ fn fit_fe_ols_formula<'py>(
     alpha: f64,
     wald_r: Option<&Bound<'py, PyAny>>,
     wald_q: Option<&Bound<'py, PyAny>>,
+    weight_type: Option<&str>,
+    missing: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let table = extract_table(py, data)?;
     let weights_vec = match weights {
         Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
         None => None,
     };
+    let typed_weights = parse_typed_weights(weights_vec, weight_type)?;
+    let policy = match missing {
+        Some(m) => parse_missing_policy(m)?,
+        None => MissingPolicy::Omit,
+    };
     let wald_spec = extract_wald_restriction(wald_r, wald_q)?;
     let wald_ref = match &wald_spec {
         Some((rm, qv)) => Some((rm.as_mat_ref()?, qv.as_slice())),
         None => None,
     };
-    let vcov_spec = parse_panel_vcov(
+    let kernel = parse_hac_kernel(hac_kernel)?;
+    let deferred_clusters = match clusters {
+        Some(c) => Some(parse_deferred_clusters(
+            c,
+            &table,
+            extract_cluster_ways_fast,
+        )?),
+        None => None,
+    };
+    let deferred_tids = match time_ids {
+        Some(t) => Some(parse_deferred_time_ids(t, &table, extract_usize_vec)?),
+        None => None,
+    };
+    // Validate vcov name early before detaching GIL.
+    let _ = build_panel_vcov_from_resolved(
         vcov,
-        clusters,
-        time_ids,
+        deferred_clusters.as_ref().map(|_| vec![Vec::new()]),
+        deferred_tids.as_ref().map(|_| Vec::new()),
         hac_lags,
-        hac_kernel,
+        kernel,
         small_sample_correction,
         clip_psd,
-        Some(&table),
-    )?;
-    let cfg = FeOlsConfig {
-        vcov: vcov_spec,
-        weights: weights_vec,
-        drop_singletons,
-        nested_fe_dof_adjust,
-        hdfe_tol,
-        hdfe_max_iter,
-        alpha,
-        col_names: None,
-    };
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+
     let (fit, wald) = py
         .detach(|| -> so_core::SoResult<_> {
+            policy.validate_for_estimation("FeOlsModel::fit_formula")?;
             let view = table.as_view();
-            let fit = FeOlsModel::fit_formula(formula, &view, &cfg)?;
+            let orig_nrows = view.nrows();
+            if let Some(w_raw) = typed_weights.as_slice()
+                && w_raw.len() != orig_nrows
+            {
+                return Err(so_core::SoError::DimensionMismatch {
+                    context: "FeOlsModel::fit_formula weights".to_owned(),
+                    expected: orig_nrows,
+                    actual: w_raw.len(),
+                });
+            }
+            let mut aux_table_cols: Vec<&str> = Vec::new();
+            if let Some(ref dc) = deferred_clusters {
+                aux_table_cols.extend(dc.table_col_names().iter().map(String::as_str));
+            }
+            if let Some(ref dt) = deferred_tids
+                && let Some(name) = dt.table_col_name()
+            {
+                aux_table_cols.push(name);
+            }
+
+            let parsed = Formula::parse(formula)?;
+            if parsed.iv.is_some() {
+                return Err(so_core::SoError::FormulaError(
+                    "FeOlsModel::fit_formula does not accept IV clauses; use IvModel::fit_formula"
+                        .to_owned(),
+                ));
+            }
+            validate_lossless_i64_excluding(
+                &parsed,
+                "FeOlsModel::fit_formula",
+                &view,
+                &aux_table_cols,
+            )?;
+            let mut aux_numeric: Vec<(&str, &[f64])> = Vec::new();
+            if let Some(w_raw) = typed_weights.as_slice() {
+                aux_numeric.push(("weights", w_raw));
+            }
+            let dm =
+                parsed.materialize_with_aux(&view, policy, &aux_numeric, &aux_table_cols)?;
+            let Some(ref y_col) = dm.y else {
+                return Err(so_core::SoError::FormulaError(
+                    "FeOlsModel::fit_formula requires a response LHS".to_owned(),
+                ));
+            };
+            let y_vec = col_to_vec(y_col.as_ref());
+            let has_interior = dm.has_interior_omission();
+            let weights_kept = typed_weights.select_rows(&dm.kept_rows)?;
+            let kept_clusters = match &deferred_clusters {
+                Some(dc) => Some(dc.resolve_on_rows(&view, &dm.kept_rows, orig_nrows)?),
+                None => None,
+            };
+            let kept_tids = match &deferred_tids {
+                Some(dt) => Some(dt.resolve_on_rows(&view, &dm.kept_rows, orig_nrows)?),
+                None => None,
+            };
+            let vcov_spec = build_panel_vcov_from_resolved(
+                vcov,
+                kept_clusters,
+                kept_tids,
+                hac_lags,
+                kernel,
+                small_sample_correction,
+                clip_psd,
+            )?;
+            if has_interior && matches!(vcov_spec, PanelVcovSpec::Hac { .. }) {
+                return Err(so_core::SoError::InvalidInput(
+                    "VcovKind::HAC is undefined when interior observations were omitted by MissingPolicy::Omit"
+                        .to_owned(),
+                ));
+            }
+            let fe_refs: Vec<&[usize]> = dm.fe_groups.iter().map(|(_, v)| v.as_slice()).collect();
+            let cfg = FeOlsConfig {
+                vcov: vcov_spec,
+                weights: weights_kept,
+                missing: MissingPolicy::Raise,
+                drop_singletons,
+                nested_fe_dof_adjust,
+                hdfe_tol,
+                hdfe_max_iter,
+                alpha,
+                col_names: Some(dm.col_names),
+            };
+            let mut fit = FeOlsModel::fit(&y_vec, dm.x.as_ref(), &fe_refs, &cfg)?;
+            if dm.kept_rows.len() != orig_nrows {
+                let mut full_mask = vec![false; orig_nrows];
+                for (&orig_i, &is_act) in dm.kept_rows.iter().zip(fit.active_mask.iter()) {
+                    full_mask[orig_i] = is_act;
+                }
+                fit.n_obs_input = orig_nrows;
+                fit.active_mask = full_mask;
+            }
+            fit.has_interior_omission = has_interior;
+            fit.encoding = Some(dm.encoding);
             let wald = match wald_ref {
                 Some((rm, qv)) => Some(fit.wald_test(rm, qv)?),
                 None => None,
@@ -1782,7 +1884,6 @@ fn fit_random_effects<'py>(
         hac_kernel,
         small_sample_correction,
         clip_psd,
-        None,
     )?;
     let cfg = RandomEffectsConfig {
         method: re_method,
@@ -1847,7 +1948,6 @@ fn fit_first_difference<'py>(
         hac_kernel,
         small_sample_correction,
         clip_psd,
-        None,
     )?;
     let cfg = PanelLinearConfig {
         vcov: vcov_spec,
@@ -1909,7 +2009,6 @@ fn fit_between<'py>(
         hac_kernel,
         small_sample_correction,
         clip_psd,
-        None,
     )?;
     let cfg = PanelLinearConfig {
         vcov: vcov_spec,
@@ -1968,7 +2067,6 @@ fn fit_pooled_ols<'py>(
         hac_kernel,
         small_sample_correction,
         clip_psd,
-        None,
     )?;
     let cfg = PanelLinearConfig {
         vcov: vcov_spec,
@@ -2121,6 +2219,8 @@ fn fit_dynamic_panel_gmm<'py>(
     col_names = None,
     wald_r = None,
     wald_q = None,
+    weight_type = None,
+    missing = None,
 ))]
 #[allow(
     clippy::too_many_arguments,
@@ -2155,6 +2255,8 @@ fn fit_iv<'py>(
     col_names: Option<Vec<String>>,
     wald_r: Option<&Bound<'py, PyAny>>,
     wald_q: Option<&Bound<'py, PyAny>>,
+    weight_type: Option<&str>,
+    missing: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let yh = Array1F64::extract(y)?;
     let ys = yh.as_slice()?;
@@ -2184,17 +2286,22 @@ fn fit_iv<'py>(
         hac_kernel,
         small_sample_correction,
         clip_psd,
-        None,
     )?;
     let weights_vec = match weights {
         Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
         None => None,
     };
+    let typed_weights = parse_typed_weights(weights_vec, weight_type)?;
+    let policy = match missing {
+        Some(m) => parse_missing_policy(m)?,
+        None => MissingPolicy::Raise,
+    };
     let fe_vec = extract_fe_groups_opt(fe_groups)?;
     let cfg = IvConfig {
         estimator: est,
         vcov: vcov_spec,
-        weights: weights_vec,
+        weights: typed_weights,
+        missing: policy,
         fe_groups: if fe_vec.is_empty() {
             None
         } else {
@@ -2250,6 +2357,8 @@ fn fit_iv<'py>(
     tol = 1e-10,
     wald_r = None,
     wald_q = None,
+    weight_type = None,
+    missing = None,
 ))]
 #[allow(
     clippy::too_many_arguments,
@@ -2280,6 +2389,8 @@ fn fit_iv_formula<'py>(
     tol: f64,
     wald_r: Option<&Bound<'py, PyAny>>,
     wald_q: Option<&Bound<'py, PyAny>>,
+    weight_type: Option<&str>,
+    missing: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let table = extract_table(py, data)?;
     let wald_spec = extract_wald_restriction(wald_r, wald_q)?;
@@ -2288,39 +2399,155 @@ fn fit_iv_formula<'py>(
         None => None,
     };
     let est = parse_iv_estimator(estimator, fuller_alpha, gmm_steps)?;
-    let vcov_spec = parse_panel_vcov(
+    let kernel = parse_hac_kernel(hac_kernel)?;
+    let deferred_clusters = match clusters {
+        Some(c) => Some(parse_deferred_clusters(
+            c,
+            &table,
+            extract_cluster_ways_fast,
+        )?),
+        None => None,
+    };
+    let deferred_tids = match time_ids {
+        Some(t) => Some(parse_deferred_time_ids(t, &table, extract_usize_vec)?),
+        None => None,
+    };
+    let _ = build_panel_vcov_from_resolved(
         vcov,
-        clusters,
-        time_ids,
+        deferred_clusters.as_ref().map(|_| vec![Vec::new()]),
+        deferred_tids.as_ref().map(|_| Vec::new()),
         hac_lags,
-        hac_kernel,
+        kernel,
         small_sample_correction,
         clip_psd,
-        Some(&table),
-    )?;
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
     let weights_vec = match weights {
         Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
         None => None,
     };
-    let cfg = IvConfig {
-        estimator: est,
-        vcov: vcov_spec,
-        weights: weights_vec,
-        fe_groups: None,
-        drop_singletons,
-        nested_fe_dof_adjust,
-        hdfe_tol,
-        hdfe_max_iter,
-        small_sample,
-        alpha,
-        max_iter,
-        tol,
-        col_names: None,
+    let typed_weights = parse_typed_weights(weights_vec, weight_type)?;
+    let policy = match missing {
+        Some(m) => parse_missing_policy(m)?,
+        None => MissingPolicy::Omit,
     };
     let (fit, wald) = py
         .detach(|| -> so_core::SoResult<_> {
+            policy.validate_for_estimation("IvModel::fit_formula")?;
             let view = table.as_view();
-            let fit = IvModel::fit_formula(formula, &view, &cfg)?;
+            let orig_nrows = view.nrows();
+            if let Some(w_raw) = typed_weights.as_slice()
+                && w_raw.len() != orig_nrows
+            {
+                return Err(so_core::SoError::DimensionMismatch {
+                    context: "IvModel::fit_formula weights".to_owned(),
+                    expected: orig_nrows,
+                    actual: w_raw.len(),
+                });
+            }
+            let mut aux_table_cols: Vec<&str> = Vec::new();
+            if let Some(ref dc) = deferred_clusters {
+                aux_table_cols.extend(dc.table_col_names().iter().map(String::as_str));
+            }
+            if let Some(ref dt) = deferred_tids
+                && let Some(name) = dt.table_col_name()
+            {
+                aux_table_cols.push(name);
+            }
+
+            let parsed = Formula::parse(formula)?;
+            validate_lossless_i64_excluding(
+                &parsed,
+                "IvModel::fit_formula",
+                &view,
+                &aux_table_cols,
+            )?;
+            let mut aux_numeric: Vec<(&str, &[f64])> = Vec::new();
+            if let Some(w_raw) = typed_weights.as_slice() {
+                aux_numeric.push(("weights", w_raw));
+            }
+            let dm =
+                parsed.materialize_with_aux(&view, policy, &aux_numeric, &aux_table_cols)?;
+            let Some(ref y_col) = dm.y else {
+                return Err(so_core::SoError::FormulaError(
+                    "IvModel::fit_formula requires a response LHS".to_owned(),
+                ));
+            };
+            let Some((ref x_endog, ref endog_names)) = dm.iv_endog else {
+                return Err(so_core::SoError::FormulaError(
+                    "IvModel::fit_formula requires an IV block `| (endog ~ z1 + z2)`".to_owned(),
+                ));
+            };
+            let Some((ref z_excl, _)) = dm.iv_instruments else {
+                return Err(so_core::SoError::FormulaError(
+                    "IvModel::fit_formula requires excluded instruments inside `| (endog ~ z1 + z2)`"
+                        .to_owned(),
+                ));
+            };
+            let y_vec = col_to_vec(y_col.as_ref());
+            let mut names = dm.col_names.clone();
+            names.extend(endog_names.iter().cloned());
+            let has_interior = dm.has_interior_omission();
+            let weights_kept = typed_weights.select_rows(&dm.kept_rows)?;
+            let kept_clusters = match &deferred_clusters {
+                Some(dc) => Some(dc.resolve_on_rows(&view, &dm.kept_rows, orig_nrows)?),
+                None => None,
+            };
+            let kept_tids = match &deferred_tids {
+                Some(dt) => Some(dt.resolve_on_rows(&view, &dm.kept_rows, orig_nrows)?),
+                None => None,
+            };
+            let vcov_spec = build_panel_vcov_from_resolved(
+                vcov,
+                kept_clusters,
+                kept_tids,
+                hac_lags,
+                kernel,
+                small_sample_correction,
+                clip_psd,
+            )?;
+            if has_interior && matches!(vcov_spec, PanelVcovSpec::Hac { .. }) {
+                return Err(so_core::SoError::InvalidInput(
+                    "VcovKind::HAC is undefined when interior observations were omitted by MissingPolicy::Omit"
+                        .to_owned(),
+                ));
+            }
+            let fe_opt = if dm.fe_groups.is_empty() {
+                None
+            } else {
+                Some(dm.fe_groups.iter().map(|(_, v)| v.clone()).collect())
+            };
+            let cfg = IvConfig {
+                estimator: est,
+                vcov: vcov_spec,
+                weights: weights_kept,
+                missing: MissingPolicy::Raise,
+                fe_groups: fe_opt,
+                drop_singletons,
+                nested_fe_dof_adjust,
+                hdfe_tol,
+                hdfe_max_iter,
+                small_sample,
+                alpha,
+                max_iter,
+                tol,
+                col_names: Some(names),
+            };
+            let x_exog_opt = if dm.x.ncols() > 0 {
+                Some(dm.x.as_ref())
+            } else {
+                None
+            };
+            let mut fit = IvModel::fit(
+                &y_vec,
+                x_exog_opt,
+                x_endog.as_ref(),
+                z_excl.as_ref(),
+                &cfg,
+            )?;
+            fit.n_obs_raw = orig_nrows;
+            fit.has_interior_omission = has_interior;
+            fit.encoding = Some(dm.encoding);
             let wald = match wald_ref {
                 Some((rm, qv)) => Some(fit.wald_test(rm, qv)?),
                 None => None,
@@ -2355,10 +2582,12 @@ fn fit_iv_formula<'py>(
     hdfe_max_iter = 10000,
     small_sample = true,
     alpha = 0.05,
+    weight_type = None,
+    missing = None,
 ))]
 #[allow(
     clippy::too_many_arguments,
-    reason = "matches full IvConfig + PanelVcovSpec + HDFE surface for GMM C-statistic"
+    reason = "matches full IvConfig + PanelVcovSpec + HDFE + typed weights + missing policy surface for GMM C-statistic"
 )]
 fn iv_c_statistic<'py>(
     py: Python<'py>,
@@ -2382,6 +2611,8 @@ fn iv_c_statistic<'py>(
     hdfe_max_iter: usize,
     small_sample: bool,
     alpha: f64,
+    weight_type: Option<&str>,
+    missing: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let yh = Array1F64::extract(y)?;
     let ys = yh.as_slice()?;
@@ -2406,16 +2637,21 @@ fn iv_c_statistic<'py>(
         hac_kernel,
         small_sample_correction,
         clip_psd,
-        None,
     )?;
     let weights_vec = match weights {
         Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
         None => None,
     };
+    let typed_weights = parse_typed_weights(weights_vec, weight_type)?;
+    let policy = match missing {
+        Some(m) => parse_missing_policy(m)?,
+        None => MissingPolicy::Raise,
+    };
     let fe_vec = extract_fe_groups_opt(fe_groups)?;
     let cfg = IvConfig {
         vcov: vcov_spec,
-        weights: weights_vec,
+        weights: typed_weights,
+        missing: policy,
         fe_groups: if fe_vec.is_empty() {
             None
         } else {
@@ -2459,10 +2695,12 @@ fn iv_c_statistic<'py>(
     hdfe_max_iter = 10000,
     small_sample = true,
     alpha = 0.05,
+    weight_type = None,
+    missing = None,
 ))]
 #[allow(
     clippy::too_many_arguments,
-    reason = "matches full IvConfig + PanelVcovSpec + HDFE surface for endogeneity C-statistic"
+    reason = "matches full IvConfig + PanelVcovSpec + HDFE + typed weights + missing policy surface for endogeneity C-statistic"
 )]
 fn iv_endogeneity_c_statistic<'py>(
     py: Python<'py>,
@@ -2486,6 +2724,8 @@ fn iv_endogeneity_c_statistic<'py>(
     hdfe_max_iter: usize,
     small_sample: bool,
     alpha: f64,
+    weight_type: Option<&str>,
+    missing: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let yh = Array1F64::extract(y)?;
     let ys = yh.as_slice()?;
@@ -2513,16 +2753,21 @@ fn iv_endogeneity_c_statistic<'py>(
         hac_kernel,
         small_sample_correction,
         clip_psd,
-        None,
     )?;
     let weights_vec = match weights {
         Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
         None => None,
     };
+    let typed_weights = parse_typed_weights(weights_vec, weight_type)?;
+    let policy = match missing {
+        Some(m) => parse_missing_policy(m)?,
+        None => MissingPolicy::Raise,
+    };
     let fe_vec = extract_fe_groups_opt(fe_groups)?;
     let cfg = IvConfig {
         vcov: vcov_spec,
-        weights: weights_vec,
+        weights: typed_weights,
+        missing: policy,
         fe_groups: if fe_vec.is_empty() {
             None
         } else {

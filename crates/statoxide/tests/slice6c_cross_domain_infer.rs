@@ -667,7 +667,7 @@ fn slice6c_panel_hdfe_lsdv_parity_dk_identity_sur_and_conley_taber() {
     let rows_time = sample_time_cl.rows();
 
     let fe_cfg = FeOlsConfig {
-        weights: Some(weights.clone()),
+        weights: statoxide::core::Weights::Analytic(weights.clone()),
         drop_singletons: true,
         hdfe_tol: 1e-13,
         ..FeOlsConfig::default()
@@ -875,7 +875,7 @@ fn slice6c_panel_hdfe_lsdv_parity_dk_identity_sur_and_conley_taber() {
         &[firms.as_slice(), year_fe.as_slice()],
         0,
         &FeOlsConfig {
-            weights: Some(w_scaled),
+            weights: statoxide::core::Weights::Analytic(w_scaled),
             ..fe_cfg.clone()
         },
     )

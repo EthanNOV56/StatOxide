@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use linearspan::core::execute_chunks;
-use so_core::{SoError, SoResult, validate_finite_slice, validate_positive};
+use so_core::{SoError, SoResult, WeightKind, Weights, validate_finite_slice, validate_positive};
 
 use crate::Par;
 
@@ -132,8 +132,10 @@ pub struct HdfeSpec {
     /// Fixed-effect category labels per dimension (`fe_groups[g][i]` is the raw label
     /// of observation `i` in dimension `g`). Labels may be arbitrary `usize` values.
     pub fe_groups: Vec<Vec<usize>>,
-    /// Optional non-negative analytic observation weights of length `n`.
+    /// Optional non-negative observation weights of length `n`.
     pub weights: Option<Vec<f64>>,
+    /// Weight semantics (`Uniform`, `Frequency`, `Analytic`, or `Sampling`).
+    pub weight_kind: WeightKind,
     /// Relative convergence tolerance on weighted group-mean residuals (default: `1e-10`).
     pub tol: f64,
     /// Maximum CG iterations per demeaned column (default: `10_000`).
@@ -178,6 +180,7 @@ impl HdfeSpec {
         Ok(Self {
             fe_groups: fe_groups.iter().map(|s| s.to_vec()).collect(),
             weights: None,
+            weight_kind: WeightKind::Uniform,
             tol: DEFAULT_HDFE_TOL,
             max_iter: DEFAULT_HDFE_MAX_ITER,
             drop_singletons: true,
@@ -220,6 +223,28 @@ impl HdfeSpec {
             ));
         }
         self.weights = Some(weights.to_vec());
+        self.weight_kind = WeightKind::Analytic;
+        Ok(self)
+    }
+
+    /// Attach typed observation [`Weights`] (`Uniform`, `Frequency`, `Analytic`, or `Sampling`).
+    ///
+    /// - Rows with weight `0.0` are excluded from active rows and FE singleton counts.
+    /// - Under [`Weights::Frequency`], a fixed-effect level `g` is a singleton iff its frequency
+    ///   sum `sum_{i in g} w_i == 1` (a single compressed row with `fw >= 2` is not a singleton).
+    /// - Under `Uniform`, `Analytic`, and `Sampling`, a level `g` is a singleton iff its active
+    ///   row count `|{i in g : w_i > 0}| == 1`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any validation error from [`Weights::validate_len`].
+    pub fn with_typed_weights(mut self, weights: &Weights) -> SoResult<Self> {
+        let n = self.fe_groups.first().map_or(0, Vec::len);
+        weights.validate_len(n)?;
+        self.weight_kind = weights.kind();
+        self.weights = weights
+            .as_slice()
+            .map(|s| s.iter().map(|&v| if v == 0.0 { 0.0 } else { v }).collect());
         Ok(self)
     }
 
@@ -296,7 +321,19 @@ impl HdfeSpec {
         }
 
         let mut active_mask = vec![true; n_obs];
-        if let Some(ref w) = self.weights {
+        if self.weight_kind == WeightKind::Frequency {
+            let Some(ref w) = self.weights else {
+                return Err(SoError::InvalidInput(
+                    "HdfeSpec with WeightKind::Frequency requires frequency weights".to_owned(),
+                ));
+            };
+            Weights::Frequency(w.clone()).validate_len(n_obs)?;
+            for (&wi, mask) in w.iter().zip(active_mask.iter_mut()) {
+                if wi == 0.0 {
+                    *mask = false;
+                }
+            }
+        } else if let Some(ref w) = self.weights {
             if w.len() != n_obs {
                 return Err(SoError::DimensionMismatch {
                     context: "HdfeSpec weights".to_owned(),
@@ -373,19 +410,35 @@ impl HdfeSpec {
         }
 
         // Iterative singleton pruning (Correia 2015) until fixed point.
+        // Under Frequency weights, an FE level is a singleton iff sum_{i in g} w_i <= 1;
+        // under Uniform / Analytic / Sampling, iff active row count |{i in g : w_i > 0}| <= 1.
         let mut n_singletons_dropped = 0usize;
         if self.drop_singletons {
-            let mut counts: Vec<Vec<usize>> =
-                init_counts.iter().map(|&k| vec![0usize; k]).collect();
+            let freq_weights = if self.weight_kind == WeightKind::Frequency {
+                self.weights.as_deref()
+            } else {
+                None
+            };
+            let mut counts: Vec<Vec<u64>> = init_counts.iter().map(|&k| vec![0u64; k]).collect();
             loop {
                 for c in &mut counts {
                     c.fill(0);
                 }
                 for (g, ids) in dense_full.iter().enumerate() {
                     let c_g = &mut counts[g];
-                    for (&id, &is_active) in ids.iter().zip(active_mask.iter()) {
-                        if is_active {
-                            c_g[id] += 1;
+                    if let Some(fw) = freq_weights {
+                        for ((&id, &is_active), &wi) in
+                            ids.iter().zip(active_mask.iter()).zip(fw.iter())
+                        {
+                            if is_active {
+                                c_g[id] = c_g[id].saturating_add(wi as u64);
+                            }
+                        }
+                    } else {
+                        for (&id, &is_active) in ids.iter().zip(active_mask.iter()) {
+                            if is_active {
+                                c_g[id] += 1;
+                            }
                         }
                     }
                 }
@@ -600,6 +653,7 @@ impl HdfeSpec {
             raw_inv_weight_bounds,
             weight_scale,
             weight_scale_sqrt,
+            weight_kind: self.weight_kind,
             tol: self.tol,
             max_iter: self.max_iter,
         })
@@ -646,6 +700,7 @@ pub struct HdfeResult {
     raw_inv_weight_bounds: Option<(f64, f64)>,
     weight_scale: f64,
     weight_scale_sqrt: f64,
+    weight_kind: WeightKind,
     tol: f64,
     max_iter: usize,
 }
@@ -736,6 +791,12 @@ impl HdfeResult {
     #[must_use]
     pub fn weight_scale(&self) -> f64 {
         self.weight_scale
+    }
+
+    /// Observation weight semantics configured for this prepared HDFE projector.
+    #[must_use]
+    pub fn weight_kind(&self) -> WeightKind {
+        self.weight_kind
     }
 
     /// Compute absorbed fixed-effect degrees of freedom for a subset of prepared FE dimensions
@@ -2129,6 +2190,30 @@ mod tests {
             assert_cols_bit_identical(&nested_dem, &dem_1t);
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn hdfe_frequency_singleton_and_zero_weight_rules() -> SoResult<()> {
+        // Group 0: rows 0, 1 (fw=2, 1 => sum=3)
+        // Group 1: row 2 alone (fw=3 => sum=3, NOT a singleton under Frequency, IS a singleton under Analytic)
+        // Group 2: row 3 (fw=1) + row 4 (fw=0 dead row) => active sum=1, IS a singleton under both
+        let fe = [0usize, 0, 1, 2, 2];
+        let fw = Weights::frequency(vec![2.0, 1.0, 3.0, 1.0, 0.0])?;
+        let prep_freq = HdfeSpec::new(&[&fe])?.with_typed_weights(&fw)?.prepare()?;
+        assert_eq!(prep_freq.weight_kind(), WeightKind::Frequency);
+        assert_eq!(prep_freq.n_active, 3);
+        assert_eq!(prep_freq.n_singletons_dropped, 1);
+        assert_eq!(prep_freq.active_mask, vec![true, true, true, false, false]);
+        assert_eq!(prep_freq.absorbed_dof, 2);
+
+        let aw = Weights::analytic(vec![2.0, 1.0, 3.0, 1.0, 0.0])?;
+        let prep_aw = HdfeSpec::new(&[&fe])?.with_typed_weights(&aw)?.prepare()?;
+        assert_eq!(prep_aw.weight_kind(), WeightKind::Analytic);
+        assert_eq!(prep_aw.n_active, 2);
+        assert_eq!(prep_aw.n_singletons_dropped, 2);
+        assert_eq!(prep_aw.active_mask, vec![true, true, false, false, false]);
+        assert_eq!(prep_aw.absorbed_dof, 1);
         Ok(())
     }
 }

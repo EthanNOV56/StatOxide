@@ -1,11 +1,11 @@
 use std::hint::black_box;
 
-use so_core::{SoRng, VcovKind};
+use so_core::{MissingPolicy, SoRng, VcovKind, Weights};
 use so_linalg::{Mat, MatRef, mat_ref_col_major, mat_ref_row_major, mat_to_row_major};
 use so_optim::CoordinateDescentConfig;
 use so_reg::{
     ElasticNetModel, GlmConfig, GlmFamily, GlmLink, GlmModel, LmmConfig, LmmModel, OlsModel,
-    QuantRegConfig, QuantRegModel, RidgeModel, VcovRequest,
+    QuantRegConfig, QuantRegModel, RidgeModel, VcovRequest, WlsModel,
 };
 use so_special::expit;
 
@@ -488,14 +488,232 @@ fn bench_quantreg_ipm_median(cfg: &RunConfig) -> Result<Option<BenchCaseResult>,
     )
 }
 
+fn make_positive_weights(n: usize, seed: u64) -> Vec<f64> {
+    let mut rng = SoRng::seed(seed);
+    (0..n).map(|_| 0.25 + 2.5 * rng.next_f64()).collect()
+}
+
+fn bench_wls_weighted_col_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p) = if cfg.quick { (2_000, 12) } else { (10_000, 24) };
+    let (x_mat, y, beta_true) = make_ols_data(n, p, 109);
+    let weights = Weights::Analytic(make_positive_weights(n, 110));
+    let x_col_buf = mat_to_col_major(x_mat.as_ref());
+    let x_col = mat_ref_col_major(&x_col_buf, n, p).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "wls_weighted_col_major",
+        warmup,
+        iters,
+        || {
+            let fit = WlsModel::fit_weighted(
+                black_box(x_col),
+                black_box(&y),
+                &weights,
+                MissingPolicy::Raise,
+                None,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            let coef_err = fit
+                .coefficients
+                .iter()
+                .zip(beta_true.iter())
+                .map(|(&b, &bt)| (b - bt).abs())
+                .fold(0.0_f64, f64::max);
+            if !coef_err.is_finite()
+                || coef_err > 0.3
+                || fit.std_errors.iter().any(|&s| !s.is_finite() || s <= 0.0)
+            {
+                return Err(format!(
+                    "wls_weighted_col_major accuracy failed: coef_err={coef_err:.3e}"
+                ));
+            }
+            Ok(Some(coef_err))
+        },
+    )
+}
+
+fn bench_wls_weighted_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p) = if cfg.quick { (2_000, 12) } else { (10_000, 24) };
+    let (x_mat, y, _) = make_ols_data(n, p, 109);
+    let weights = Weights::Analytic(make_positive_weights(n, 110));
+    let x_row_buf = mat_to_row_major(x_mat.as_ref());
+    let x_row = mat_ref_row_major(&x_row_buf, n, p).map_err(|e| e.to_string())?;
+    let ref_fit = WlsModel::fit_weighted(
+        x_mat.as_ref(),
+        &y,
+        &weights,
+        MissingPolicy::Raise,
+        None,
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "wls_weighted_row_major",
+        warmup,
+        iters,
+        || {
+            let fit = WlsModel::fit_weighted(
+                black_box(x_row),
+                black_box(&y),
+                &weights,
+                MissingPolicy::Raise,
+                None,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            let coef_diff = fit
+                .coefficients
+                .iter()
+                .zip(ref_fit.coefficients.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            let se_diff = fit
+                .std_errors
+                .iter()
+                .zip(ref_fit.std_errors.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            let layout_diff = coef_diff.max(se_diff);
+            if !layout_diff.is_finite() || layout_diff > 1e-10 {
+                return Err(format!(
+                    "wls_weighted_row_major layout parity failed: diff={layout_diff:.3e}"
+                ));
+            }
+            Ok(Some(layout_diff))
+        },
+    )
+}
+
+fn bench_glm_weighted_col_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p) = if cfg.quick { (2_000, 10) } else { (8_000, 16) };
+    let mut rng = SoRng::seed(311);
+    let x_mat = Mat::from_fn(n, p, |_, j| {
+        if j == 0 {
+            1.0
+        } else {
+            0.35 * rng.standard_normal()
+        }
+    });
+    let y: Vec<f64> = (0..n)
+        .map(|i| {
+            let eta = 0.5 + 0.25 * x_mat[(i, 1)] - 0.2 * x_mat[(i, 2)];
+            let mu = eta.clamp(-2.0, 2.0).exp();
+            mu * (0.6 + 0.8 * rng.next_f64())
+        })
+        .collect();
+    let weights = Weights::Analytic(make_positive_weights(n, 312));
+    let glm_cfg = GlmConfig::new(GlmFamily::Gamma)
+        .with_link(GlmLink::Log)
+        .with_weights(weights);
+    let x_col_buf = mat_to_col_major(x_mat.as_ref());
+    let x_col = mat_ref_col_major(&x_col_buf, n, p).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "glm_weighted_col_major",
+        warmup,
+        iters,
+        || {
+            let fit = GlmModel::fit(black_box(x_col), black_box(&y), &glm_cfg, None)
+                .map_err(|e| e.to_string())?;
+            if !fit.converged
+                || !fit.deviance.is_finite()
+                || fit.std_errors.iter().any(|&s| !s.is_finite() || s <= 0.0)
+            {
+                return Err(format!(
+                    "glm_weighted_col_major failed: converged={}, dev={}",
+                    fit.converged, fit.deviance
+                ));
+            }
+            Ok(Some(fit.deviance / (n as f64)))
+        },
+    )
+}
+
+fn bench_glm_weighted_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p) = if cfg.quick { (2_000, 10) } else { (8_000, 16) };
+    let mut rng = SoRng::seed(311);
+    let x_mat = Mat::from_fn(n, p, |_, j| {
+        if j == 0 {
+            1.0
+        } else {
+            0.35 * rng.standard_normal()
+        }
+    });
+    let y: Vec<f64> = (0..n)
+        .map(|i| {
+            let eta = 0.5 + 0.25 * x_mat[(i, 1)] - 0.2 * x_mat[(i, 2)];
+            let mu = eta.clamp(-2.0, 2.0).exp();
+            mu * (0.6 + 0.8 * rng.next_f64())
+        })
+        .collect();
+    let weights = Weights::Analytic(make_positive_weights(n, 312));
+    let glm_cfg = GlmConfig::new(GlmFamily::Gamma)
+        .with_link(GlmLink::Log)
+        .with_weights(weights);
+    let x_row_buf = mat_to_row_major(x_mat.as_ref());
+    let x_row = mat_ref_row_major(&x_row_buf, n, p).map_err(|e| e.to_string())?;
+    let ref_fit = GlmModel::fit(x_mat.as_ref(), &y, &glm_cfg, None).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "glm_weighted_row_major",
+        warmup,
+        iters,
+        || {
+            let fit = GlmModel::fit(black_box(x_row), black_box(&y), &glm_cfg, None)
+                .map_err(|e| e.to_string())?;
+            let coef_diff = fit
+                .coefficients
+                .iter()
+                .zip(ref_fit.coefficients.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            let se_diff = fit
+                .std_errors
+                .iter()
+                .zip(ref_fit.std_errors.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            let layout_diff = coef_diff.max(se_diff);
+            if !fit.converged || !layout_diff.is_finite() || layout_diff > 1e-10 {
+                return Err(format!(
+                    "glm_weighted_row_major layout parity failed: diff={layout_diff:.3e}"
+                ));
+            }
+            Ok(Some(layout_diff))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [CaseFn; 8] = [
+    let cases: [CaseFn; 12] = [
         bench_ols_fit_hc3,
         bench_ols_fit_col_major,
         bench_ols_fit_row_major,
+        bench_wls_weighted_col_major,
+        bench_wls_weighted_row_major,
         bench_glm_binomial_logit_irls,
         bench_glm_poisson_log_irls,
+        bench_glm_weighted_col_major,
+        bench_glm_weighted_row_major,
         bench_lmm_reml_random_intercept,
         bench_ridge_and_elastic_net,
         bench_quantreg_ipm_median,

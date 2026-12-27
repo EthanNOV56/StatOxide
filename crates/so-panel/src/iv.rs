@@ -13,8 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{
-    Alternative, ConfInt, HacKernel, HypothesisTest, MissingPolicy, SoError, SoResult,
-    SummaryTable, TableView, VcovKind, validate_finite_slice, validate_positive,
+    Alternative, ConfInt, FitDiagnostics, HacKernel, HypothesisTest, MissingPolicy, SoError,
+    SoResult, SummaryTable, TableView, VcovKind, WeightKind, Weights, validate_finite_slice,
+    validate_positive,
 };
 use so_dist::{ChiSquared, ContinuousDist, FisherF};
 use so_formula::{Formula, FormulaEncoding};
@@ -33,12 +34,13 @@ use so_optim::{
 use crate::panel::PanelVcovSpec;
 use crate::utils::{
     CoefTableInput, SandwichInputs, build_summary_table, chi2_sf, column_equilibrated_qr,
-    column_scales, compute_panel_vcov, equilibrated_ls_vec, equilibrated_projected_qr_full_rank,
+    column_scales, compute_panel_vcov, compute_panel_vcov_weighted,
+    equilibrate_active_weights_for_panel, equilibrated_ls_vec, equilibrated_projected_qr_full_rank,
     equilibrated_psd_quad_form, equilibrated_xtx_inv, exact_pow2_scale, invert_symmetric,
     is_fe_nested_in_cluster, mat_from_col_vecs, mat_to_col_vecs, normal_inference, quad_form,
     resolve_col_names, safe_dot, safe_gram_xtx, safe_norm_sq, serde_mat,
     solve_equilibrated_symmetric_lu, std_errors_from_vcov, symmetrize, t_inference, validate_alpha,
-    wald_linear_test,
+    validate_panel_vcov_for_weights, wald_linear_test,
 };
 
 /// Instrumental-variables estimator family.
@@ -66,6 +68,10 @@ pub enum IvEstimator {
     Ujive,
 }
 
+const fn default_iv_missing() -> MissingPolicy {
+    MissingPolicy::Raise
+}
+
 /// Configuration for [`IvModel`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IvConfig {
@@ -73,8 +79,12 @@ pub struct IvConfig {
     pub estimator: IvEstimator,
     /// Covariance estimator specification (Homoskedastic, HC0–HC4, HAC, One-way/Multi-way Clustered, Driscoll–Kraay).
     pub vcov: PanelVcovSpec,
-    /// Optional non-negative analytic observation weights.
-    pub weights: Option<Vec<f64>>,
+    /// Typed observation weights (`Uniform`, `Frequency`, `Analytic`, or `Sampling`; default `Uniform`).
+    #[serde(default)]
+    pub weights: Weights,
+    /// Missing-value policy (`Raise` or `Omit`; explicit default `Raise`, refuses `Propagate`).
+    #[serde(default = "default_iv_missing")]
+    pub missing: MissingPolicy,
     /// Optional absorbed fixed-effect dimensions (each of length `n`).
     pub fe_groups: Option<Vec<Vec<usize>>>,
     /// Iteratively prune HDFE singletons (default `true`).
@@ -102,7 +112,8 @@ impl Default for IvConfig {
         Self {
             estimator: IvEstimator::TwoSls,
             vcov: PanelVcovSpec::Homoskedastic,
-            weights: None,
+            weights: Weights::Uniform,
+            missing: MissingPolicy::Raise,
             fe_groups: None,
             drop_singletons: true,
             nested_fe_dof_adjust: true,
@@ -119,6 +130,8 @@ impl Default for IvConfig {
 
 impl IvConfig {
     fn validate(&self) -> SoResult<()> {
+        self.missing.validate_for_estimation("IvConfig")?;
+        self.weights.validate()?;
         validate_alpha(self.alpha)?;
         validate_positive("IvConfig::hdfe_tol", self.hdfe_tol)?;
         validate_positive("IvConfig::tol", self.tol)?;
@@ -217,8 +230,20 @@ pub struct IvFit {
     pub n_endog: usize,
     /// Number of excluded instruments $l_2$.
     pub n_excl_instruments: usize,
-    /// Residual degrees of freedom (`n_obs - rank - absorbed_dof`).
+    /// Residual degrees of freedom (`n_eff - rank - absorbed_dof`).
     pub df_resid: f64,
+    /// Raw input observation count prior to [`MissingPolicy::Omit`].
+    #[serde(default)]
+    pub n_obs_raw: usize,
+    /// Effective degrees-of-freedom sample size (`N_f` for `Frequency`, `n_obs` otherwise).
+    #[serde(default)]
+    pub n_eff: f64,
+    /// Observation weight semantics used in estimation.
+    #[serde(default)]
+    pub weight_kind: WeightKind,
+    /// Whether interior rows were omitted by [`MissingPolicy::Omit`].
+    #[serde(default)]
+    pub has_interior_omission: bool,
     /// Combined regressor names (`[x_exog..., x_endog...]`).
     pub col_names: Vec<String>,
     /// Fitted formula encoding when constructed via [`IvModel::fit_formula`].
@@ -226,6 +251,34 @@ pub struct IvFit {
 }
 
 impl IvFit {
+    /// Return standardized [`FitDiagnostics`] including ADR-005 weight semantics and sample counts.
+    #[must_use]
+    pub fn diagnostics(&self) -> FitDiagnostics {
+        FitDiagnostics {
+            n_obs: self.n_obs,
+            df_model: (self.n_exog + self.n_endog) as f64,
+            df_resid: self.df_resid,
+            log_likelihood: None,
+            aic: None,
+            bic: None,
+            r_squared: Some(self.r_squared),
+            adj_r_squared: None,
+            converged: true,
+            iterations: 1,
+            weight_kind: self.weight_kind,
+            n_raw: Some(if self.n_obs_raw > 0 {
+                self.n_obs_raw
+            } else {
+                self.n_obs
+            }),
+            n_active: Some(self.n_obs),
+            n_eff: Some(if self.n_eff > 0.0 {
+                self.n_eff
+            } else {
+                self.n_obs as f64
+            }),
+        }
+    }
     /// Linear Wald test $H_0: R \beta = q$ using the fitted IV covariance matrix.
     ///
     /// # Errors
@@ -330,18 +383,149 @@ impl IvModel {
         z_excl: MatRef<'_, f64>,
         config: &IvConfig,
     ) -> SoResult<IvFit> {
-        Self::fit_inner(y, x_exog, x_endog, z_excl, config, None)
+        config.missing.validate_for_estimation("IvModel::fit")?;
+        if config.missing == MissingPolicy::Raise {
+            return Self::fit_inner(y, x_exog, x_endog, z_excl, config, None, y.len(), false);
+        }
+
+        // MissingPolicy::Omit: validate dimensions, scan all numeric inputs unconditionally
+        // for ±Inf, omit NaN rows listwise, slice all arrays, and re-validate weights.
+        let n_raw = y.len();
+        if n_raw == 0 {
+            return Err(SoError::InsufficientObservations {
+                context: "IvModel::fit".to_owned(),
+                required: 2,
+                actual: 0,
+            });
+        }
+        if x_endog.nrows() != n_raw || x_endog.ncols() == 0 {
+            return Err(SoError::DimensionMismatch {
+                context: "IvModel x_endog".to_owned(),
+                expected: n_raw,
+                actual: x_endog.nrows(),
+            });
+        }
+        if z_excl.nrows() != n_raw || z_excl.ncols() == 0 {
+            return Err(SoError::DimensionMismatch {
+                context: "IvModel z_excl".to_owned(),
+                expected: n_raw,
+                actual: z_excl.nrows(),
+            });
+        }
+        if let Some(xe) = x_exog
+            && xe.nrows() != n_raw
+        {
+            return Err(SoError::DimensionMismatch {
+                context: "IvModel x_exog rows".to_owned(),
+                expected: n_raw,
+                actual: xe.nrows(),
+            });
+        }
+        if let Some(w_raw) = config.weights.as_slice()
+            && w_raw.len() != n_raw
+        {
+            return Err(SoError::DimensionMismatch {
+                context: "IvModel weights".to_owned(),
+                expected: n_raw,
+                actual: w_raw.len(),
+            });
+        }
+        if let Some(ref fes) = config.fe_groups {
+            for (dim, grp) in fes.iter().enumerate() {
+                if grp.len() != n_raw {
+                    return Err(SoError::DimensionMismatch {
+                        context: format!("IvModel fe_groups[{dim}]"),
+                        expected: n_raw,
+                        actual: grp.len(),
+                    });
+                }
+            }
+        }
+
+        let k1 = x_exog.map_or(0, |m| m.ncols());
+        let k2 = x_endog.ncols();
+        let l2 = z_excl.ncols();
+        let mut owned_cols: Vec<Vec<f64>> = Vec::with_capacity(k1 + k2 + l2);
+        if let Some(xe) = x_exog {
+            owned_cols.extend(mat_to_col_vecs(xe));
+        }
+        owned_cols.extend(mat_to_col_vecs(x_endog));
+        owned_cols.extend(mat_to_col_vecs(z_excl));
+
+        let mut scan_cols: Vec<(&str, &[f64])> = Vec::with_capacity(owned_cols.len() + 2);
+        scan_cols.push(("y", y));
+        for col in &owned_cols {
+            scan_cols.push(("design", col.as_slice()));
+        }
+        if let Some(w_raw) = config.weights.as_slice() {
+            scan_cols.push(("weights", w_raw));
+        }
+        let kept_rows = config.missing.listwise_kept_rows(n_raw, &scan_cols)?;
+        let has_interior = MissingPolicy::has_interior_omission(&kept_rows);
+        let weights_kept = config.weights.select_rows(&kept_rows)?;
+
+        let mut cfg_sub = config.clone();
+        cfg_sub.weights = weights_kept;
+        cfg_sub.missing = MissingPolicy::Raise;
+
+        if kept_rows.len() == n_raw {
+            return Self::fit_inner(y, x_exog, x_endog, z_excl, &cfg_sub, None, n_raw, false);
+        }
+
+        let n_sub = kept_rows.len();
+        let y_sub: Vec<f64> = kept_rows.iter().map(|&i| y[i]).collect();
+        let xe_sub = x_exog.map(|m| Mat::from_fn(n_sub, k1, |r, c| m[(kept_rows[r], c)]));
+        let endog_sub = Mat::from_fn(n_sub, k2, |r, c| x_endog[(kept_rows[r], c)]);
+        let z_sub = Mat::from_fn(n_sub, l2, |r, c| z_excl[(kept_rows[r], c)]);
+        if let Some(ref fes) = config.fe_groups {
+            cfg_sub.fe_groups = Some(
+                fes.iter()
+                    .map(|g| kept_rows.iter().map(|&i| g[i]).collect())
+                    .collect(),
+            );
+        }
+        cfg_sub.vcov = config.vcov.subset(&kept_rows, n_raw)?;
+        Self::fit_inner(
+            &y_sub,
+            xe_sub.as_ref().map(Mat::as_ref),
+            endog_sub.as_ref(),
+            z_sub.as_ref(),
+            &cfg_sub,
+            None,
+            n_raw,
+            has_interior,
+        )
     }
 
     /// Fit an IV model from an econometric formula (e.g. `"y ~ x1 | fe1 + fe2 | (endog ~ z1 + z2)"`)
-    /// against a zero-copy [`TableView`].
+    /// against a zero-copy [`TableView`], atomically aligning formula columns, fixed effects,
+    /// typed `weights`, and cluster/time IDs via [`Formula::materialize_with_aux`].
     ///
     /// # Errors
     ///
-    /// Returns [`SoError`] on formula errors, missing IV block, or estimation failure.
+    /// Returns [`SoError`] on `MissingPolicy::Propagate`, `±Inf`, formula errors, missing IV block,
+    /// or estimation failure.
     pub fn fit_formula(formula: &str, table: &TableView<'_>, config: &IvConfig) -> SoResult<IvFit> {
+        config
+            .missing
+            .validate_for_estimation("IvModel::fit_formula")?;
+        let orig_nrows = table.nrows();
+        if let Some(w_raw) = config.weights.as_slice()
+            && w_raw.len() != orig_nrows
+        {
+            return Err(SoError::DimensionMismatch {
+                context: "IvModel::fit_formula weights".to_owned(),
+                expected: orig_nrows,
+                actual: w_raw.len(),
+            });
+        }
         let parsed = Formula::parse(formula)?;
-        let dm = parsed.materialize(table, MissingPolicy::Omit)?;
+        parsed.validate_lossless_numeric_i64("IvModel::fit_formula", table)?;
+        let mut aux_numeric: Vec<(&str, &[f64])> = Vec::new();
+        if let Some(w_raw) = config.weights.as_slice() {
+            aux_numeric.push(("weights", w_raw));
+        }
+        let dm = parsed.materialize_with_aux(table, config.missing, &aux_numeric, &[])?;
         let Some(ref y_col) = dm.y else {
             return Err(SoError::FormulaError(
                 "IvModel::fit_formula requires a response LHS".to_owned(),
@@ -363,20 +547,24 @@ impl IvModel {
         let mut names = dm.col_names.clone();
         names.extend(endog_names.iter().cloned());
 
+        let has_interior = dm.has_interior_omission();
+        let weights_kept = config.weights.select_rows(&dm.kept_rows)?;
         let mut cfg = config.clone();
         cfg.col_names = Some(names);
+        cfg.weights = weights_kept;
+        cfg.missing = MissingPolicy::Raise;
         if !dm.fe_groups.is_empty() {
             cfg.fe_groups = Some(dm.fe_groups.iter().map(|(_, v)| v.clone()).collect());
+        } else if let Some(ref fes) = config.fe_groups
+            && dm.kept_rows.len() != orig_nrows
+        {
+            cfg.fe_groups = Some(
+                fes.iter()
+                    .map(|g| dm.kept_rows.iter().map(|&i| g[i]).collect())
+                    .collect(),
+            );
         }
-        let orig_nrows = table.nrows();
-        if dm.kept_rows.len() != orig_nrows {
-            if let Some(ref w) = config.weights
-                && w.len() == orig_nrows
-            {
-                cfg.weights = Some(dm.kept_rows.iter().map(|&i| w[i]).collect());
-            }
-            cfg.vcov = config.vcov.subset(&dm.kept_rows, orig_nrows)?;
-        }
+        cfg.vcov = config.vcov.subset(&dm.kept_rows, orig_nrows)?;
 
         let x_exog_opt = if dm.x.ncols() > 0 {
             Some(dm.x.as_ref())
@@ -390,6 +578,8 @@ impl IvModel {
             z_excl.as_ref(),
             &cfg,
             Some(dm.encoding),
+            orig_nrows,
+            has_interior,
         )
     }
 
@@ -433,6 +623,10 @@ impl IvModel {
         endogeneity_c_statistic(y, x_exog, x_endog, z_excl, tested_endog_indices, config)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal IV fit assembly carrying sample-lineage metadata"
+    )]
     fn fit_inner(
         y: &[f64],
         x_exog: Option<MatRef<'_, f64>>,
@@ -440,6 +634,8 @@ impl IvModel {
         z_excl: MatRef<'_, f64>,
         config: &IvConfig,
         encoding: Option<FormulaEncoding>,
+        n_obs_raw: usize,
+        has_interior_omission: bool,
     ) -> SoResult<IvFit> {
         config.validate()?;
         let n_input = y.len();
@@ -499,153 +695,184 @@ impl IvModel {
             auto
         };
 
-        if let Some(ref w) = config.weights {
-            if w.len() != n_input {
-                return Err(SoError::DimensionMismatch {
-                    context: "IvModel weights".to_owned(),
-                    expected: n_input,
-                    actual: w.len(),
-                });
-            }
-            validate_finite_slice("weights", w)?;
-            for (i, &wi) in w.iter().enumerate() {
-                if wi < 0.0 {
-                    return Err(SoError::InvalidInput(format!(
-                        "IvModel weight at index {i} must be non-negative, got {wi}"
-                    )));
-                }
-            }
-        }
+        config.weights.validate_len(n_input)?;
+        let weight_kind = config.weights.kind();
+        let has_zero_weight = config.weights.as_slice().is_some_and(|w| w.contains(&0.0));
+        validate_panel_vcov_for_weights(
+            &config.vcov,
+            weight_kind,
+            has_interior_omission,
+            has_zero_weight,
+        )?;
 
         let fe_vecs = config.fe_groups.as_deref().unwrap_or(&[]);
 
         // Step 1: Single-pass matrix preparation (avoiding redundant copies on the common
         // unweighted, non-HDFE path while preserving identical finite/HDFE/weight validation).
-        let (decomp_inputs, active_vcov, active_indices_opt, absorbed_dof, n_singletons_dropped) =
-            if fe_vecs.is_empty() && config.weights.is_none() {
-                let x2_eq_res = copy_and_equilibrate("x_endog", x_endog)?;
-                let z2_eq_res = copy_and_equilibrate("z_excl", z_excl)?;
-                let (x1_eq, x1_scales, x1_zero_col, x1_const) = match x_exog_nonempty {
-                    Some(xe) => {
-                        let res = copy_and_equilibrate("x_exog", xe)?;
-                        (
-                            Some(res.mat),
-                            res.scales,
-                            res.first_zero_col,
-                            res.has_constant,
-                        )
-                    }
-                    None => (None, Vec::new(), None, false),
-                };
-                if l2 < k2 {
-                    return Err(SoError::InvalidInput(format!(
-                        "IvModel order condition violated: {l2} excluded instrument(s) < {k2} endogenous regressor(s)"
-                    )));
+        let (
+            decomp_inputs,
+            active_vcov,
+            active_indices_opt,
+            active_weights_opt,
+            weight_scale,
+            n_eff,
+            absorbed_dof,
+            n_singletons_dropped,
+        ) = if fe_vecs.is_empty() && config.weights.is_uniform() {
+            let x2_eq_res = copy_and_equilibrate("x_endog", x_endog)?;
+            let z2_eq_res = copy_and_equilibrate("z_excl", z_excl)?;
+            let (x1_eq, x1_scales, x1_zero_col, x1_const) = match x_exog_nonempty {
+                Some(xe) => {
+                    let res = copy_and_equilibrate("x_exog", xe)?;
+                    (
+                        Some(res.mat),
+                        res.scales,
+                        res.first_zero_col,
+                        res.has_constant,
+                    )
                 }
-                let (y_eq, y_scale) = equilibrate_vec(y);
-                (
-                    IvDecompInputs {
-                        x1_eq,
-                        x1_scales,
-                        x1_zero_col,
-                        z2_eq: z2_eq_res.mat,
-                        z2_scales: z2_eq_res.scales,
-                        x2_eq: x2_eq_res.mat,
-                        x2_scales: x2_eq_res.scales,
-                        x2_zero_col: x2_eq_res.first_zero_col,
-                        y_eq,
-                        y_scale,
-                        has_constant_x: x1_const || x2_eq_res.has_constant,
-                    },
-                    Cow::Borrowed(&config.vcov),
-                    None,
-                    0usize,
-                    0usize,
-                )
-            } else {
-                validate_finite_mat("x_endog", x_endog)?;
-                validate_finite_mat("z_excl", z_excl)?;
-                if let Some(xe) = x_exog_nonempty {
-                    validate_finite_mat("x_exog", xe)?;
-                }
-                if l2 < k2 {
-                    return Err(SoError::InvalidInput(format!(
-                        "IvModel order condition violated: {l2} excluded instrument(s) < {k2} endogenous regressor(s)"
-                    )));
-                }
-                let mut prep =
-                    prepare_iv_matrices(y, x_exog_nonempty, x_endog, z_excl, fe_vecs, config)?;
-
-                let active_vcov = Cow::Owned(config.vcov.subset(&prep.active_indices, n_input)?);
-                if let Some(ref w) = prep.active_weights {
-                    let sqrt_w: Vec<f64> = w.iter().map(|&wi| wi.sqrt()).collect();
-                    for (yi, &s) in prep.y.iter_mut().zip(sqrt_w.iter()) {
-                        *yi *= s;
-                    }
-                    if let Some(ref mut xe) = prep.x_exog {
-                        scale_rows_in_place(xe, &sqrt_w)?;
-                    }
-                    scale_rows_in_place(&mut prep.x_endog, &sqrt_w)?;
-                    scale_rows_in_place(&mut prep.z_excl, &sqrt_w)?;
-                }
-                let (y_eq, y_scale) = equilibrate_vec(&prep.y);
-                let x2_eq_res = equilibrate_owned_mat("x_endog", prep.x_endog)?;
-                let z2_eq_res = equilibrate_owned_mat("z_excl", prep.z_excl)?;
-                let (x1_eq, x1_scales, x1_zero_col, x1_const) = match prep.x_exog {
-                    Some(xe) => {
-                        let res = equilibrate_owned_mat("x_exog", xe)?;
-                        (
-                            Some(res.mat),
-                            res.scales,
-                            res.first_zero_col,
-                            res.has_constant,
-                        )
-                    }
-                    None => (None, Vec::new(), None, false),
-                };
-                (
-                    IvDecompInputs {
-                        x1_eq,
-                        x1_scales,
-                        x1_zero_col,
-                        z2_eq: z2_eq_res.mat,
-                        z2_scales: z2_eq_res.scales,
-                        x2_eq: x2_eq_res.mat,
-                        x2_scales: x2_eq_res.scales,
-                        x2_zero_col: x2_eq_res.first_zero_col,
-                        y_eq,
-                        y_scale,
-                        has_constant_x: x1_const || x2_eq_res.has_constant,
-                    },
-                    active_vcov,
-                    Some(prep.active_indices),
-                    prep.absorbed_dof,
-                    prep.n_singletons_dropped,
-                )
+                None => (None, Vec::new(), None, false),
             };
+            if l2 < k2 {
+                return Err(SoError::InvalidInput(format!(
+                    "IvModel order condition violated: {l2} excluded instrument(s) < {k2} endogenous regressor(s)"
+                )));
+            }
+            let (y_eq, y_scale) = equilibrate_vec(y);
+            (
+                IvDecompInputs {
+                    x1_eq,
+                    x1_scales,
+                    x1_zero_col,
+                    z2_eq: z2_eq_res.mat,
+                    z2_scales: z2_eq_res.scales,
+                    x2_eq: x2_eq_res.mat,
+                    x2_scales: x2_eq_res.scales,
+                    x2_zero_col: x2_eq_res.first_zero_col,
+                    y_eq,
+                    y_scale,
+                    has_constant_x: x1_const || x2_eq_res.has_constant,
+                },
+                Cow::Borrowed(&config.vcov),
+                None,
+                None,
+                1.0,
+                n_input as f64,
+                0usize,
+                0usize,
+            )
+        } else {
+            validate_finite_mat("x_endog", x_endog)?;
+            validate_finite_mat("z_excl", z_excl)?;
+            if let Some(xe) = x_exog_nonempty {
+                validate_finite_mat("x_exog", xe)?;
+            }
+            if l2 < k2 {
+                return Err(SoError::InvalidInput(format!(
+                    "IvModel order condition violated: {l2} excluded instrument(s) < {k2} endogenous regressor(s)"
+                )));
+            }
+            let mut prep =
+                prepare_iv_matrices(y, x_exog_nonempty, x_endog, z_excl, fe_vecs, config)?;
+
+            let active_vcov = Cow::Owned(config.vcov.subset(&prep.active_indices, n_input)?);
+            // Detect intercept constancy on raw (unweighted) active regressors BEFORE multiplying
+            // by sqrt(w_i), which otherwise destroys constancy under heterogeneous weights.
+            let raw_x1_const = prep.x_exog.as_ref().is_some_and(|xe| {
+                let r = xe.as_ref();
+                (0..r.ncols()).any(|j| {
+                    r.col(j)
+                        .ok()
+                        .and_then(|c| c.try_as_col_major_slice())
+                        .is_some_and(is_constant_col)
+                })
+            });
+            let raw_x2_const = {
+                let r = prep.x_endog.as_ref();
+                (0..r.ncols()).any(|j| {
+                    r.col(j)
+                        .ok()
+                        .and_then(|c| c.try_as_col_major_slice())
+                        .is_some_and(is_constant_col)
+                })
+            };
+            if let Some(ref w) = prep.active_weights {
+                let sqrt_w: Vec<f64> = w.iter().map(|&wi| wi.sqrt()).collect();
+                for (yi, &s) in prep.y.iter_mut().zip(sqrt_w.iter()) {
+                    *yi *= s;
+                }
+                if let Some(ref mut xe) = prep.x_exog {
+                    scale_rows_in_place(xe, &sqrt_w)?;
+                }
+                scale_rows_in_place(&mut prep.x_endog, &sqrt_w)?;
+                scale_rows_in_place(&mut prep.z_excl, &sqrt_w)?;
+            }
+            let (y_eq, y_scale) = equilibrate_vec(&prep.y);
+            let x2_eq_res = equilibrate_owned_mat("x_endog", prep.x_endog)?;
+            let z2_eq_res = equilibrate_owned_mat("z_excl", prep.z_excl)?;
+            let (x1_eq, x1_scales, x1_zero_col) = match prep.x_exog {
+                Some(xe) => {
+                    let res = equilibrate_owned_mat("x_exog", xe)?;
+                    (Some(res.mat), res.scales, res.first_zero_col)
+                }
+                None => (None, Vec::new(), None),
+            };
+            (
+                IvDecompInputs {
+                    x1_eq,
+                    x1_scales,
+                    x1_zero_col,
+                    z2_eq: z2_eq_res.mat,
+                    z2_scales: z2_eq_res.scales,
+                    x2_eq: x2_eq_res.mat,
+                    x2_scales: x2_eq_res.scales,
+                    x2_zero_col: x2_eq_res.first_zero_col,
+                    y_eq,
+                    y_scale,
+                    has_constant_x: raw_x1_const || raw_x2_const,
+                },
+                active_vcov,
+                Some(prep.active_indices),
+                prep.active_weights,
+                prep.weight_scale,
+                prep.n_eff,
+                prep.absorbed_dof,
+                prep.n_singletons_dropped,
+            )
+        };
 
         let n = decomp_inputs.y_eq.len();
         let fe_refs_orig: Vec<&[usize]> = fe_vecs.iter().map(Vec::as_slice).collect();
 
         // Pre-encode clustering / panel-time structure ONCE across structural VCOV and all diagnostics.
-        let prepared_vcov = PreparedVcov::new(active_vcov.as_ref(), n)?;
+        let prepared_vcov = PreparedVcov::with_weights(
+            active_vcov.as_ref(),
+            n,
+            VcovWeightCtx {
+                weight_kind,
+                active_weights: active_weights_opt.as_deref(),
+                n_eff,
+                has_interior_omission,
+            },
+            has_zero_weight,
+        )?;
 
         // Step 2: Single block-orthogonal IV decomposition shared across all estimators & diagnostics.
         let decomp = IvDecomp::build(decomp_inputs)?;
         let rank = k;
 
-        let df_resid = (n as f64) - (rank as f64) - (absorbed_dof as f64);
+        let df_resid = n_eff - (rank as f64) - (absorbed_dof as f64);
         if df_resid <= 0.0 {
             return Err(SoError::InsufficientObservations {
                 context: "IvModel residual degrees of freedom".to_owned(),
                 required: rank + absorbed_dof + 1,
-                actual: n,
+                actual: n_eff as usize,
             });
         }
 
         let df_resid_vcov = if let Some(ref act_idx) = active_indices_opt {
             compute_iv_vcov_df(
-                n,
+                n_eff,
                 rank,
                 absorbed_dof,
                 &fe_refs_orig,
@@ -687,12 +914,12 @@ impl IvModel {
                     let kappa_min = compute_liml_kappa_from_decomp(&decomp)?;
                     let kappa_val = match config.estimator {
                         IvEstimator::Fuller(alpha_f) => {
-                            let df_z = (n as f64) - (decomp.z_rank as f64) - (absorbed_dof as f64);
+                            let df_z = n_eff - (decomp.z_rank as f64) - (absorbed_dof as f64);
                             if df_z <= 0.0 {
                                 return Err(SoError::InsufficientObservations {
                                     context: "Fuller k-class denominator n - L - K_FE".to_owned(),
                                     required: decomp.z_rank + absorbed_dof + 1,
-                                    actual: n,
+                                    actual: n_eff as usize,
                                 });
                             }
                             kappa_min - alpha_f / df_z
@@ -765,8 +992,24 @@ impl IvModel {
             };
 
         let residuals = scale_vec(&resid_eq, decomp.y_scale);
-        let rss: f64 = safe_norm_sq(&residuals)?;
-        let sigma = (rss / df_resid).max(0.0).sqrt();
+        let rss_unscaled: f64 = safe_norm_sq(&residuals)?;
+        let (rss, sigma) = match weight_kind {
+            WeightKind::Sampling => {
+                let w_sum: f64 = active_weights_opt
+                    .as_ref()
+                    .map_or(n as f64, |w| w.iter().sum());
+                let rss_pw = rss_unscaled * ((n as f64) / w_sum);
+                (rss_pw, (rss_pw / df_resid).max(0.0).sqrt())
+            }
+            WeightKind::Analytic => {
+                let rss_raw = rss_unscaled * weight_scale;
+                let sig_raw = (rss_unscaled / df_resid).max(0.0).sqrt() * weight_scale.sqrt();
+                (rss_raw, sig_raw)
+            }
+            WeightKind::Uniform | WeightKind::Frequency => {
+                (rss_unscaled, (rss_unscaled / df_resid).max(0.0).sqrt())
+            }
+        };
 
         let std_errors = std_errors_from_vcov(vcov.as_ref());
         let (statistics, p_values, conf_int) = if config.small_sample {
@@ -776,11 +1019,30 @@ impl IvModel {
             normal_inference(&coefficients, &std_errors, config.alpha)?
         };
 
-        // Structural R^2 in equilibrated coordinates (overflow-free at extreme y scales).
+        // Structural R^2 in equilibrated coordinates (overflow-free at extreme y scales;
+        // weighted centered TSS = sum w_i (y_i - y_bar_w)^2 when an intercept is present).
         let rss_eq = safe_norm_sq(&resid_eq)?;
         let tss_eq: f64 = if fe_vecs.is_empty() && decomp.has_constant_x {
-            let y_mean = decomp.y_eq.iter().sum::<f64>() / (n as f64);
-            decomp.y_eq.iter().map(|&yi| (yi - y_mean).powi(2)).sum()
+            if let Some(ref w_act) = active_weights_opt {
+                let w_sum: f64 = w_act.iter().sum();
+                let wy_sum: f64 = w_act
+                    .iter()
+                    .zip(decomp.y_eq.iter())
+                    .map(|(&wi, &ye)| wi.sqrt() * ye)
+                    .sum();
+                let y_bar_eq = if w_sum > 0.0 { wy_sum / w_sum } else { 0.0 };
+                w_act
+                    .iter()
+                    .zip(decomp.y_eq.iter())
+                    .map(|(&wi, &ye)| {
+                        let d = ye - wi.sqrt() * y_bar_eq;
+                        d * d
+                    })
+                    .sum()
+            } else {
+                let y_mean = decomp.y_eq.iter().sum::<f64>() / (n as f64);
+                decomp.y_eq.iter().map(|&yi| (yi - y_mean).powi(2)).sum()
+            }
         } else {
             safe_norm_sq(&decomp.y_eq)?
         };
@@ -826,6 +1088,10 @@ impl IvModel {
             n_endog: k2,
             n_excl_instruments: l2,
             df_resid,
+            n_obs_raw,
+            n_eff,
+            weight_kind,
+            has_interior_omission,
             col_names,
             encoding,
         })
@@ -1409,20 +1675,36 @@ fn sandwich_contract(bread: MatRef<'_, f64>, meat: MatRef<'_, f64>) -> SoResult<
     Ok(vcov)
 }
 
-/// Center pre-summed cluster scores `S_g - n_g * g_mean` with automatic cancellation guard.
+/// Compute effective per-group unit counts (`sum_{i in g} w_i` under `Frequency`,
+/// `group_counts[g] as f64` otherwise) for centered cluster/period moment covariance.
+fn group_effective_counts(grouping: &EncodedGrouping, wctx: VcovWeightCtx<'_>) -> Vec<f64> {
+    if wctx.weight_kind == WeightKind::Frequency
+        && let Some(aw) = wctx.active_weights
+    {
+        let mut counts = vec![0.0_f64; grouping.n_groups];
+        for (&code, &wi) in grouping.codes.iter().zip(aw.iter()) {
+            counts[code] += wi;
+        }
+        counts
+    } else {
+        grouping.group_counts.iter().map(|&c| c as f64).collect()
+    }
+}
+
+/// Center pre-summed cluster scores `S_g - n_g_eff * g_mean` with automatic cancellation guard.
 /// Returns `Ok(None)` if severe cancellation is detected so the caller can run exact centered summation.
 fn try_center_group_sums(
     group_sums: MatRef<'_, f64>,
-    group_counts: &[usize],
+    group_eff_counts: &[f64],
     g_mean: &[f64],
 ) -> Option<Mat<f64>> {
     let g_cnt = group_sums.nrows();
     let l = group_sums.ncols();
     let mut cent = Mat::<f64>::zeros(g_cnt, l);
     for (j, &gm) in g_mean.iter().enumerate() {
-        for (g, &cnt) in group_counts.iter().enumerate() {
+        for (g, &cnt) in group_eff_counts.iter().enumerate() {
             let raw = group_sums[(g, j)];
-            let shift = (cnt as f64) * gm;
+            let shift = cnt * gm;
             let diff = raw - shift;
             if !diff.is_finite()
                 || (shift != 0.0 && raw != 0.0 && diff.abs() < 1e-2 * raw.abs().max(shift.abs()))
@@ -1455,21 +1737,33 @@ fn col_sums_neumaier(m: MatRef<'_, f64>) -> SoResult<Vec<f64>> {
     Ok(out)
 }
 
+#[derive(Clone, Copy)]
+struct VcovWeightCtx<'a> {
+    weight_kind: WeightKind,
+    active_weights: Option<&'a [f64]>,
+    n_eff: f64,
+    has_interior_omission: bool,
+}
+
 enum PreparedVcov<'a> {
     Homoskedastic {
         spec: &'a PanelVcovSpec,
+        wctx: VcovWeightCtx<'a>,
     },
     Hc {
         spec: &'a PanelVcovSpec,
+        wctx: VcovWeightCtx<'a>,
     },
     Hac {
         spec: &'a PanelVcovSpec,
         lags: Option<usize>,
+        wctx: VcovWeightCtx<'a>,
     },
     OneWayCluster {
         spec: &'a PanelVcovSpec,
         grouping: EncodedGrouping,
         small_sample_correction: bool,
+        wctx: VcovWeightCtx<'a>,
     },
     MultiWayCluster {
         spec: &'a PanelVcovSpec,
@@ -1478,24 +1772,41 @@ enum PreparedVcov<'a> {
         n_ways: usize,
         small_sample_correction: bool,
         clip_psd: bool,
+        wctx: VcovWeightCtx<'a>,
     },
     DriscollKraay {
         spec: &'a PanelVcovSpec,
         grouping: EncodedGrouping,
         lags: Option<usize>,
+        wctx: VcovWeightCtx<'a>,
     },
 }
 
 impl<'a> PreparedVcov<'a> {
-    fn new(spec: &'a PanelVcovSpec, n: usize) -> SoResult<Self> {
+    fn with_weights(
+        spec: &'a PanelVcovSpec,
+        n: usize,
+        wctx: VcovWeightCtx<'a>,
+        has_zero_weight: bool,
+    ) -> SoResult<Self> {
+        validate_panel_vcov_for_weights(
+            spec,
+            wctx.weight_kind,
+            wctx.has_interior_omission,
+            has_zero_weight,
+        )?;
         match spec {
-            PanelVcovSpec::Homoskedastic => Ok(Self::Homoskedastic { spec }),
+            PanelVcovSpec::Homoskedastic => Ok(Self::Homoskedastic { spec, wctx }),
             PanelVcovSpec::HC0
             | PanelVcovSpec::HC1
             | PanelVcovSpec::HC2
             | PanelVcovSpec::HC3
-            | PanelVcovSpec::HC4 => Ok(Self::Hc { spec }),
-            PanelVcovSpec::Hac { lags, .. } => Ok(Self::Hac { spec, lags: *lags }),
+            | PanelVcovSpec::HC4 => Ok(Self::Hc { spec, wctx }),
+            PanelVcovSpec::Hac { lags, .. } => Ok(Self::Hac {
+                spec,
+                lags: *lags,
+                wctx,
+            }),
             PanelVcovSpec::OneWayCluster {
                 clusters,
                 small_sample_correction,
@@ -1512,6 +1823,7 @@ impl<'a> PreparedVcov<'a> {
                     spec,
                     grouping,
                     small_sample_correction: *small_sample_correction,
+                    wctx,
                 })
             }
             PanelVcovSpec::MultiWayCluster {
@@ -1527,6 +1839,7 @@ impl<'a> PreparedVcov<'a> {
                     n_ways: clusters.len(),
                     small_sample_correction: *small_sample_correction,
                     clip_psd: *clip_psd,
+                    wctx,
                 })
             }
             PanelVcovSpec::DriscollKraay { time_ids, lags } => {
@@ -1542,15 +1855,31 @@ impl<'a> PreparedVcov<'a> {
                     spec,
                     grouping,
                     lags: *lags,
+                    wctx,
                 })
             }
         }
     }
 
+    fn wctx(&self) -> VcovWeightCtx<'a> {
+        match *self {
+            Self::Homoskedastic { wctx, .. }
+            | Self::Hc { wctx, .. }
+            | Self::Hac { wctx, .. }
+            | Self::OneWayCluster { wctx, .. }
+            | Self::MultiWayCluster { wctx, .. }
+            | Self::DriscollKraay { wctx, .. } => wctx,
+        }
+    }
+
+    fn n_eff(&self) -> f64 {
+        self.wctx().n_eff
+    }
+
     fn spec(&self) -> &'a PanelVcovSpec {
         match self {
-            Self::Homoskedastic { spec }
-            | Self::Hc { spec }
+            Self::Homoskedastic { spec, .. }
+            | Self::Hc { spec, .. }
             | Self::Hac { spec, .. }
             | Self::OneWayCluster { spec, .. }
             | Self::MultiWayCluster { spec, .. }
@@ -1613,7 +1942,7 @@ impl<'a> PreparedVcov<'a> {
     }
 
     fn cluster_ssc(
-        n: usize,
+        n_eff: f64,
         g_count: usize,
         df_resid: f64,
         small_sample_correction: bool,
@@ -1632,8 +1961,7 @@ impl<'a> PreparedVcov<'a> {
                 )));
             }
             let gf = g_count as f64;
-            let nf = n as f64;
-            Ok((gf / (gf - 1.0)) * ((nf - 1.0) / df_resid))
+            Ok((gf / (gf - 1.0)) * ((n_eff - 1.0) / df_resid))
         } else {
             Ok(1.0)
         }
@@ -1643,15 +1971,19 @@ impl<'a> PreparedVcov<'a> {
         design: MatRef<'_, f64>,
         resid: &[f64],
         subsets: &[MultiWaySubset],
+        n_eff: f64,
         df_resid: f64,
         small_sample_correction: bool,
     ) -> SoResult<Mat<f64>> {
-        let n = design.nrows();
         let p = design.ncols();
         let mut total_meat = Mat::<f64>::zeros(p, p);
         for sub in subsets {
-            let ssc =
-                Self::cluster_ssc(n, sub.grouping.n_groups, df_resid, small_sample_correction)?;
+            let ssc = Self::cluster_ssc(
+                n_eff,
+                sub.grouping.n_groups,
+                df_resid,
+                small_sample_correction,
+            )?;
             let group_sums = group_sum_weighted_cols(design, resid, &sub.grouping)?;
             let sub_meat = safe_gram_xtx(group_sums.as_ref())?;
             mat_axpy_in_place(sub.sign * ssc, sub_meat.as_ref(), total_meat.as_mut())?;
@@ -1669,8 +2001,9 @@ impl<'a> PreparedVcov<'a> {
         sigma2: Option<f64>,
         hat_diag: Option<&[f64]>,
     ) -> SoResult<(Mat<f64>, Option<f64>)> {
-        let n = design.nrows();
         let p = design.ncols();
+        let wctx = self.wctx();
+        let n_eff = wctx.n_eff;
         match self {
             Self::Homoskedastic { .. } => {
                 let scale = sigma2.unwrap_or(1.0);
@@ -1683,18 +2016,33 @@ impl<'a> PreparedVcov<'a> {
                 symmetrize(&mut out)?;
                 Ok((out, self.t_df(df_resid)))
             }
-            Self::Hc { spec } if matches!(spec, PanelVcovSpec::HC0 | PanelVcovSpec::HC1) => {
+            Self::Hc { spec, .. } if matches!(spec, PanelVcovSpec::HC0 | PanelVcovSpec::HC1) => {
                 let factor = if matches!(spec, PanelVcovSpec::HC1) {
                     if !df_resid.is_finite() || df_resid <= 0.0 {
                         return Err(SoError::InvalidInput(format!(
                             "HC1 requires positive df_resid, got {df_resid}"
                         )));
                     }
-                    (n as f64) / df_resid
+                    n_eff / df_resid
                 } else {
                     1.0
                 };
-                let (gram, r_scale) = weighted_resid_sq_gram(design, resid)?;
+                // Under Frequency weights, design already contains sqrt(w_i) * x_i and resid
+                // contains sqrt(w_i) * e_i; divide resid by sqrt(w_i) so meat is linear in w_i.
+                let freq_resid_buf: Option<Vec<f64>> = if wctx.weight_kind == WeightKind::Frequency
+                {
+                    wctx.active_weights.map(|w| {
+                        resid
+                            .iter()
+                            .zip(w.iter())
+                            .map(|(&r, &wi)| r / wi.sqrt())
+                            .collect()
+                    })
+                } else {
+                    None
+                };
+                let eff_resid = freq_resid_buf.as_deref().unwrap_or(resid);
+                let (gram, r_scale) = weighted_resid_sq_gram(design, eff_resid)?;
                 let mut vcov = if r_scale == 1.0 {
                     sandwich_contract(bread, gram.as_ref())?
                 } else {
@@ -1711,8 +2059,12 @@ impl<'a> PreparedVcov<'a> {
                 small_sample_correction,
                 ..
             } => {
-                let ssc =
-                    Self::cluster_ssc(n, grouping.n_groups, df_resid, *small_sample_correction)?;
+                let ssc = Self::cluster_ssc(
+                    n_eff,
+                    grouping.n_groups,
+                    df_resid,
+                    *small_sample_correction,
+                )?;
                 let group_sums = group_sum_weighted_cols(design, resid, grouping)?;
                 let mut meat = safe_gram_xtx(group_sums.as_ref())?;
                 if ssc != 1.0 {
@@ -1732,6 +2084,7 @@ impl<'a> PreparedVcov<'a> {
                     design,
                     resid,
                     subsets,
+                    n_eff,
                     df_resid,
                     *small_sample_correction,
                 )?;
@@ -1767,16 +2120,35 @@ impl<'a> PreparedVcov<'a> {
                 })?;
                 Ok((vcov, self.t_df(df_resid)))
             }
-            Self::Hc { spec } | Self::Hac { spec, .. } => {
+            Self::Hc { spec, .. } | Self::Hac { spec, .. } => {
                 let scores = scale_cols_by_vec(design, resid)?;
-                compute_panel_vcov(&SandwichInputs {
-                    bread,
-                    scores: scores.as_ref(),
-                    spec,
-                    df_resid,
-                    sigma2,
-                    hat_diag,
-                })
+                let unit_hat_buf: Option<Vec<f64>> = if wctx.weight_kind == WeightKind::Frequency
+                    && matches!(
+                        spec,
+                        PanelVcovSpec::HC2 | PanelVcovSpec::HC3 | PanelVcovSpec::HC4
+                    ) {
+                    match (hat_diag, wctx.active_weights) {
+                        (Some(h), Some(w)) => {
+                            Some(h.iter().zip(w.iter()).map(|(&hi, &wi)| hi / wi).collect())
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                compute_panel_vcov_weighted(
+                    &SandwichInputs {
+                        bread,
+                        scores: scores.as_ref(),
+                        spec,
+                        df_resid,
+                        sigma2,
+                        hat_diag: unit_hat_buf.as_deref().or(hat_diag),
+                    },
+                    wctx.weight_kind,
+                    wctx.active_weights,
+                    wctx.has_interior_omission,
+                )
             }
         }
     }
@@ -1790,35 +2162,50 @@ impl<'a> PreparedVcov<'a> {
     ) -> SoResult<(Mat<f64>, Option<f64>)> {
         let n = z.nrows();
         let l = z.ncols();
+        let wctx = self.wctx();
+        let n_eff = wctx.n_eff;
         if !centered {
             return match self {
                 Self::Homoskedastic { .. } => {
                     let rss = safe_norm_sq(resid)?;
-                    let s2 = rss / (n as f64);
+                    let s2 = rss / n_eff;
                     let mut s = gram_xtx(z)?;
                     mat_scal_in_place(s2, s.as_mut())?;
                     symmetrize(&mut s)?;
                     Ok((s, Some(df_resid)))
                 }
-                Self::Hc { spec } => {
+                Self::Hc { spec, .. } => {
                     let factor = if matches!(spec, PanelVcovSpec::HC1) {
                         if !df_resid.is_finite() || df_resid <= 0.0 {
                             return Err(SoError::InvalidInput(format!(
                                 "HC1 requires positive df_resid, got {df_resid}"
                             )));
                         }
-                        (n as f64) / df_resid
+                        n_eff / df_resid
                     } else {
                         1.0
                     };
-                    let (mut s, r_scale) = weighted_resid_sq_gram(z, resid)?;
+                    let freq_resid_buf: Option<Vec<f64>> =
+                        if wctx.weight_kind == WeightKind::Frequency {
+                            wctx.active_weights.map(|w| {
+                                resid
+                                    .iter()
+                                    .zip(w.iter())
+                                    .map(|(&r, &wi)| r / wi.sqrt())
+                                    .collect()
+                            })
+                        } else {
+                            None
+                        };
+                    let eff_resid = freq_resid_buf.as_deref().unwrap_or(resid);
+                    let (mut s, r_scale) = weighted_resid_sq_gram(z, eff_resid)?;
                     let total_scale = factor * (r_scale * r_scale);
                     if total_scale.is_finite() {
                         if total_scale != 1.0 {
                             mat_scal_in_place(total_scale, s.as_mut())?;
                         }
                     } else {
-                        let scores = scale_cols_by_vec(z, resid)?;
+                        let scores = scale_cols_by_vec(z, eff_resid)?;
                         s = safe_gram_xtx(scores.as_ref())?;
                         if factor != 1.0 {
                             mat_scal_in_place(factor, s.as_mut())?;
@@ -1834,8 +2221,10 @@ impl<'a> PreparedVcov<'a> {
             };
         }
 
-        // Centered moment covariance: g_i - g_bar.
-        let nf = n.max(1) as f64;
+        // Centered moment covariance: g_i - g_bar (accounting for unit replication under Frequency).
+        let nf = n_eff.max(1.0);
+        let wctx = self.wctx();
+        let is_freq = wctx.weight_kind == WeightKind::Frequency;
         match self {
             Self::Homoskedastic { .. } | Self::Hc { .. } => {
                 let is_hc1 = matches!(self.spec(), PanelVcovSpec::HC1);
@@ -1845,12 +2234,27 @@ impl<'a> PreparedVcov<'a> {
                             "HC1 requires positive df_resid, got {df_resid}"
                         )));
                     }
-                    (n as f64) / df_resid
+                    n_eff / df_resid
                 } else {
                     1.0
                 };
                 let g_sum = mat_vec_mul(z.transpose(), resid)?;
                 let g_mean: Vec<f64> = g_sum.iter().map(|&v| v / nf).collect();
+                if is_freq && let Some(aw) = wctx.active_weights {
+                    // Under Frequency, each cell represents w_i identical units with unit score
+                    // (z_{w,ij} * e_{w,i}) / w_i, so aggregated centered meat row is
+                    // sqrt(w_i) * (unit_score - g_mean) = z_{w,ij}*e_{w,i}/sqrt(w_i) - sqrt(w_i)*g_mean.
+                    let scores = Mat::from_fn(n, l, |i, j| {
+                        let sw = aw[i].sqrt();
+                        (z[(i, j)] * resid[i]) / sw - sw * g_mean[j]
+                    });
+                    let mut s = safe_gram_xtx(scores.as_ref())?;
+                    if factor != 1.0 {
+                        mat_scal_in_place(factor, s.as_mut())?;
+                    }
+                    symmetrize(&mut s)?;
+                    return Ok((s, Some(df_resid)));
+                }
                 let (mut s_uncent, r_scale) = weighted_resid_sq_gram(z, resid)?;
                 let g_mean_s: Vec<f64> = g_mean.iter().map(|&v| v / r_scale).collect();
                 let diag_before: Vec<f64> = (0..l).map(|j| s_uncent[(j, j)]).collect();
@@ -1883,17 +2287,29 @@ impl<'a> PreparedVcov<'a> {
                 small_sample_correction,
                 ..
             } => {
-                let ssc =
-                    Self::cluster_ssc(n, grouping.n_groups, df_resid, *small_sample_correction)?;
+                let ssc = Self::cluster_ssc(
+                    n_eff,
+                    grouping.n_groups,
+                    df_resid,
+                    *small_sample_correction,
+                )?;
                 let raw_sums = group_sum_weighted_cols(z, resid, grouping)?;
                 let g_sum = col_sums_neumaier(raw_sums.as_ref())?;
                 let g_mean: Vec<f64> = g_sum.iter().map(|&v| v / nf).collect();
+                let eff_counts = group_effective_counts(grouping, wctx);
                 let cent_sums = if let Some(c) =
-                    try_center_group_sums(raw_sums.as_ref(), &grouping.group_counts, &g_mean)
+                    try_center_group_sums(raw_sums.as_ref(), &eff_counts, &g_mean)
                 {
                     c
                 } else {
-                    let scores = Mat::from_fn(n, l, |i, j| z[(i, j)] * resid[i] - g_mean[j]);
+                    let scores = Mat::from_fn(n, l, |i, j| {
+                        let mult = if is_freq {
+                            wctx.active_weights.map_or(1.0, |aw| aw[i])
+                        } else {
+                            1.0
+                        };
+                        z[(i, j)] * resid[i] - mult * g_mean[j]
+                    });
                     group_sum_rows_coded(scores.as_ref(), &grouping.codes, grouping.n_groups)?
                 };
                 let mut s = safe_gram_xtx(cent_sums.as_ref())?;
@@ -1916,21 +2332,27 @@ impl<'a> PreparedVcov<'a> {
                 let mut exact_scores: Option<Mat<f64>> = None;
                 for sub in subsets {
                     let ssc = Self::cluster_ssc(
-                        n,
+                        n_eff,
                         sub.grouping.n_groups,
                         df_resid,
                         *small_sample_correction,
                     )?;
                     let raw_sums = group_sum_weighted_cols(z, resid, &sub.grouping)?;
-                    let cent_sums = if let Some(c) = try_center_group_sums(
-                        raw_sums.as_ref(),
-                        &sub.grouping.group_counts,
-                        &g_mean,
-                    ) {
+                    let eff_counts = group_effective_counts(&sub.grouping, wctx);
+                    let cent_sums = if let Some(c) =
+                        try_center_group_sums(raw_sums.as_ref(), &eff_counts, &g_mean)
+                    {
                         c
                     } else {
                         let sc = exact_scores.get_or_insert_with(|| {
-                            Mat::from_fn(n, l, |i, j| z[(i, j)] * resid[i] - g_mean[j])
+                            Mat::from_fn(n, l, |i, j| {
+                                let mult = if is_freq {
+                                    wctx.active_weights.map_or(1.0, |aw| aw[i])
+                                } else {
+                                    1.0
+                                };
+                                z[(i, j)] * resid[i] - mult * g_mean[j]
+                            })
                         });
                         group_sum_rows_coded(
                             sc.as_ref(),
@@ -1961,12 +2383,20 @@ impl<'a> PreparedVcov<'a> {
                 let raw_sums = group_sum_weighted_cols(z, resid, grouping)?;
                 let g_sum = col_sums_neumaier(raw_sums.as_ref())?;
                 let g_mean: Vec<f64> = g_sum.iter().map(|&v| v / nf).collect();
+                let eff_counts = group_effective_counts(grouping, wctx);
                 let cent_sums = if let Some(c) =
-                    try_center_group_sums(raw_sums.as_ref(), &grouping.group_counts, &g_mean)
+                    try_center_group_sums(raw_sums.as_ref(), &eff_counts, &g_mean)
                 {
                     c
                 } else {
-                    let scores = Mat::from_fn(n, l, |i, j| z[(i, j)] * resid[i] - g_mean[j]);
+                    let scores = Mat::from_fn(n, l, |i, j| {
+                        let mult = if is_freq {
+                            wctx.active_weights.map_or(1.0, |aw| aw[i])
+                        } else {
+                            1.0
+                        };
+                        z[(i, j)] * resid[i] - mult * g_mean[j]
+                    });
                     group_sum_rows_coded(scores.as_ref(), &grouping.codes, grouping.n_groups)?
                 };
                 let eye = Mat::<f64>::identity(l, l);
@@ -2526,11 +2956,8 @@ fn compute_kclass_vcov_and_z_sums(
     let k2 = decomp.k2;
     let l2 = decomp.l2;
     let k = k1 + k2;
-    let df_vcov = if small_sample {
-        df_resid_vcov
-    } else {
-        n as f64
-    };
+    let n_eff = prepared_vcov.n_eff();
+    let df_vcov = if small_sample { df_resid_vcov } else { n_eff };
 
     match prepared_vcov {
         PreparedVcov::Homoskedastic { .. } => {
@@ -2538,7 +2965,7 @@ fn compute_kclass_vcov_and_z_sums(
             let sigma2_eq = if small_sample {
                 rss_eq / df_resid
             } else {
-                rss_eq / (n as f64)
+                rss_eq / n_eff
             };
             let vcov_eq = Mat::from_fn(k, k, |i, j| sigma2_eq * decomp.bread_2sls_eq[(i, j)]);
             let vcov = decomp.unscale_vcov_eq(vcov_eq.as_ref())?;
@@ -2549,8 +2976,12 @@ fn compute_kclass_vcov_and_z_sums(
             small_sample_correction,
             ..
         } => {
-            let ssc =
-                PreparedVcov::cluster_ssc(n, grouping.n_groups, df_vcov, *small_sample_correction)?;
+            let ssc = PreparedVcov::cluster_ssc(
+                n_eff,
+                grouping.n_groups,
+                df_vcov,
+                *small_sample_correction,
+            )?;
 
             // Single fused pass over [x1_eq, e_eq, (z2_eq if overidentified)] weighted by resid_eq.
             let mut cols: Vec<&[f64]> =
@@ -2612,6 +3043,7 @@ fn compute_kclass_vcov_and_z_sums(
                 orth_design.as_ref(),
                 resid_eq,
                 subsets,
+                n_eff,
                 df_vcov,
                 *small_sample_correction,
             )?;
@@ -2683,6 +3115,8 @@ struct PreparedIvData {
     z_excl: Mat<f64>,
     active_indices: Vec<usize>,
     active_weights: Option<Vec<f64>>,
+    weight_scale: f64,
+    n_eff: f64,
     absorbed_dof: usize,
     n_singletons_dropped: usize,
 }
@@ -2706,8 +3140,8 @@ fn prepare_iv_matrices(
             .with_tol(config.hdfe_tol)?
             .with_max_iter(config.hdfe_max_iter)?
             .with_drop_singletons(config.drop_singletons);
-        if let Some(ref w) = config.weights {
-            spec = spec.with_weights(w)?;
+        if !config.weights.is_uniform() {
+            spec = spec.with_typed_weights(&config.weights)?;
         }
 
         let mut all_cols: Vec<Vec<f64>> = Vec::with_capacity(1 + k1 + k2 + l2);
@@ -2728,10 +3162,8 @@ fn prepare_iv_matrices(
             .enumerate()
             .filter_map(|(i, &a)| a.then_some(i))
             .collect();
-        let act_w = config
-            .weights
-            .as_ref()
-            .map(|w| act_idx.iter().map(|&i| w[i]).collect::<Vec<f64>>());
+        let (act_w, weight_scale, n_eff) =
+            equilibrate_active_weights_for_panel(&config.weights, &act_idx, n_input)?;
 
         let y_d = out.demeaned[0].clone();
         let xe_d = if k1 > 0 {
@@ -2749,18 +3181,13 @@ fn prepare_iv_matrices(
             z_excl: z_d,
             active_indices: act_idx,
             active_weights: act_w,
+            weight_scale,
+            n_eff,
             absorbed_dof: out.info.absorbed_dof,
             n_singletons_dropped: out.info.n_singletons_dropped,
         }
     } else {
-        let act_idx: Vec<usize> = match &config.weights {
-            Some(w) => w
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &wi)| (wi > 0.0).then_some(i))
-                .collect(),
-            None => (0..n_input).collect(),
-        };
+        let act_idx: Vec<usize> = config.weights.active_indices(n_input);
         if act_idx.is_empty() {
             return Err(SoError::InsufficientObservations {
                 context: "IvModel active sample".to_owned(),
@@ -2773,10 +3200,8 @@ fn prepare_iv_matrices(
         let xe_a = x_exog.map(|m| Mat::from_fn(n_act, k1, |r, c| m[(act_idx[r], c)]));
         let endog_a = Mat::from_fn(n_act, k2, |r, c| x_endog[(act_idx[r], c)]);
         let z_a = Mat::from_fn(n_act, l2, |r, c| z_excl[(act_idx[r], c)]);
-        let act_w = config
-            .weights
-            .as_ref()
-            .map(|w| act_idx.iter().map(|&i| w[i]).collect::<Vec<f64>>());
+        let (act_w, weight_scale, n_eff) =
+            equilibrate_active_weights_for_panel(&config.weights, &act_idx, n_input)?;
 
         PreparedIvData {
             y: y_a,
@@ -2785,6 +3210,8 @@ fn prepare_iv_matrices(
             z_excl: z_a,
             active_indices: act_idx,
             active_weights: act_w,
+            weight_scale,
+            n_eff,
             absorbed_dof: 0,
             n_singletons_dropped: 0,
         }
@@ -2822,7 +3249,7 @@ fn compute_resid(y: &[f64], x: MatRef<'_, f64>, beta: &[f64]) -> SoResult<Vec<f6
 }
 
 fn compute_iv_vcov_df(
-    n_active: usize,
+    n_eff: f64,
     rank: usize,
     absorbed_dof: usize,
     fe_groups: &[&[usize]],
@@ -2830,7 +3257,7 @@ fn compute_iv_vcov_df(
     active_vcov: &PanelVcovSpec,
     nested_fe_dof_adjust: bool,
 ) -> SoResult<f64> {
-    let base_df = (n_active as f64) - (rank as f64) - (absorbed_dof as f64);
+    let base_df = n_eff - (rank as f64) - (absorbed_dof as f64);
     if !nested_fe_dof_adjust || fe_groups.is_empty() {
         return Ok(base_df);
     }
@@ -2859,7 +3286,7 @@ fn compute_iv_vcov_df(
             .prepare()?
             .absorbed_dof
     };
-    Ok(((n_active as f64) - (rank as f64) - (eff_fe as f64)).max(1.0))
+    Ok((n_eff - (rank as f64) - (eff_fe as f64)).max(1.0))
 }
 
 /// Exact smallest generalized eigenvalue $\kappa_{\min} = \lambda_{\min}(W_1^{-1} W_0)$ for
@@ -3018,12 +3445,24 @@ fn solve_iv_jive(
     let k2 = decomp.k2;
     let k = k1 + k2;
 
-    let h_x1 = if let Some(ref qr_x1) = decomp.qr_x1 {
+    let wctx = prepared_vcov.wctx();
+    let mut h_x1 = if let Some(ref qr_x1) = decomp.qr_x1 {
         qr_x1.hat_diag()?
     } else {
         vec![0.0_f64; n]
     };
-    let h_z2 = decomp.qr_z2.hat_diag()?;
+    let mut h_z2 = decomp.qr_z2.hat_diag()?;
+    // Under Weights::Frequency, deleting 1 replicated unit uses unit leverages h_i / w_i
+    // (leaving w_i - 1 identical copies in the leave-one-out projection).
+    if wctx.weight_kind == WeightKind::Frequency
+        && let Some(aw) = wctx.active_weights
+    {
+        for i in 0..n {
+            let wi = aw[i];
+            h_x1[i] /= wi;
+            h_z2[i] /= wi;
+        }
+    }
     let h_z: Vec<f64> = h_x1.iter().zip(h_z2.iter()).map(|(&a, &b)| a + b).collect();
     for (i, &hi) in h_z.iter().enumerate() {
         if 1.0 - hi <= 1e-10 {
@@ -3083,10 +3522,11 @@ fn solve_iv_jive(
 
     let resid = compute_resid(&y_w, x_mat.as_ref(), &beta)?;
     let rss: f64 = safe_norm_sq(&resid)?;
+    let n_eff = prepared_vcov.n_eff();
     let sigma2 = if small_sample {
         rss / df_resid
     } else {
-        rss / (n as f64)
+        rss / n_eff
     };
 
     if matches!(prepared_vcov, PreparedVcov::Homoskedastic { .. }) {
@@ -3112,11 +3552,7 @@ fn solve_iv_jive(
         a_inv.as_ref(),
         w_mat.as_ref(),
         &resid,
-        if small_sample {
-            df_resid_vcov
-        } else {
-            n as f64
-        },
+        if small_sample { df_resid_vcov } else { n_eff },
         Some(sigma2),
         hat_w.as_deref(),
     )?;
@@ -3235,16 +3671,15 @@ impl DiffObjective for CueObjective<'_> {
         }
 
         let (q, resid, w) = self.eval_core(beta)?;
-        let n = self.y.len();
 
         match self.prepared_vcov {
-            PreparedVcov::Homoskedastic { .. } => {
+            PreparedVcov::Homoskedastic { wctx, .. } => {
                 let dg_term = mat_vec_mul(self.ztx.as_ref().transpose(), &w)?;
                 let zw = mat_vec_mul(self.z, &w)?;
                 let zw_sq: f64 = safe_norm_sq(&zw)?;
                 let rss: f64 = safe_norm_sq(&resid)?;
                 let y_ss: f64 = safe_norm_sq(self.y)?;
-                let nf = n as f64;
+                let nf = wctx.n_eff;
                 let s_factor = if rss > 1e-30 * y_ss.max(f64::MIN_POSITIVE) {
                     (2.0 / nf) * zw_sq
                 } else {
@@ -3255,18 +3690,26 @@ impl DiffObjective for CueObjective<'_> {
                     *g = -2.0 * dg + s_factor * xe;
                 }
             }
-            PreparedVcov::Hc { spec } => {
+            PreparedVcov::Hc { spec, wctx } => {
                 let dg_term = mat_vec_mul(self.ztx.as_ref().transpose(), &w)?;
                 let zw = mat_vec_mul(self.z, &w)?;
                 let scale = if matches!(spec, PanelVcovSpec::HC1) {
-                    (n as f64) / self.df_resid
+                    wctx.n_eff / self.df_resid
                 } else {
                     1.0
                 };
                 let weight_i: Vec<f64> = resid
                     .iter()
                     .zip(zw.iter())
-                    .map(|(&ei, &zwi)| 2.0 * scale * ei * zwi * zwi)
+                    .enumerate()
+                    .map(|(i, (&ei, &zwi))| {
+                        let inv_w = if wctx.weight_kind == WeightKind::Frequency {
+                            wctx.active_weights.map_or(1.0, |aw| 1.0 / aw[i])
+                        } else {
+                            1.0
+                        };
+                        2.0 * scale * inv_w * ei * zwi * zwi
+                    })
                     .collect();
                 let ds_term = mat_vec_mul(self.x.transpose(), &weight_i)?;
                 for ((g, &dg), &ds) in grad.iter_mut().zip(dg_term.iter()).zip(ds_term.iter()) {
@@ -3276,6 +3719,7 @@ impl DiffObjective for CueObjective<'_> {
             PreparedVcov::OneWayCluster {
                 grouping,
                 small_sample_correction,
+                wctx,
                 ..
             } => {
                 let dg_term = mat_vec_mul(self.ztx.as_ref().transpose(), &w)?;
@@ -3287,7 +3731,7 @@ impl DiffObjective for CueObjective<'_> {
                 }
                 let ssc = if *small_sample_correction && g_cnt >= 2 {
                     let gf = g_cnt as f64;
-                    let nf = n as f64;
+                    let nf = wctx.n_eff;
                     (gf / (gf - 1.0)) * ((nf - 1.0) / self.df_resid)
                 } else {
                     1.0
@@ -3443,7 +3887,8 @@ fn compute_iv_diagnostics(inp: &IvDiagInputs<'_>) -> SoResult<IvDiagnostics> {
     let k2 = decomp.k2;
     let l2 = decomp.l2;
     let l_total = k1 + l2;
-    let df_z = ((n as f64) - (l_total as f64) - (inp.absorbed_dof as f64)).max(1.0);
+    let n_eff = inp.prepared_vcov.n_eff();
+    let df_z = (n_eff - (l_total as f64) - (inp.absorbed_dof as f64)).max(1.0);
 
     let z2_tilde = decomp.z2_tilde()?;
     let pi2_eq = decomp.pi2_eq()?;
@@ -3496,8 +3941,12 @@ fn compute_iv_diagnostics(inp: &IvDiagInputs<'_>) -> SoResult<IvDiagnostics> {
         ..
     } = inp.prepared_vcov
     {
-        let ssc_z =
-            PreparedVcov::cluster_ssc(n, grouping.n_groups, df_z, *small_sample_correction)?;
+        let ssc_z = PreparedVcov::cluster_ssc(
+            inp.prepared_vcov.n_eff(),
+            grouping.n_groups,
+            df_z,
+            *small_sample_correction,
+        )?;
         let mut z2_cols: Vec<&[f64]> = Vec::with_capacity(l2);
         for c in 0..l2 {
             z2_cols.push(col_slice_of(&decomp.tilde_all, c)?);
@@ -3689,7 +4138,7 @@ fn compute_iv_diagnostics(inp: &IvDiagInputs<'_>) -> SoResult<IvDiagnostics> {
         ) = (&inp.cached_oneway_z_sums, inp.prepared_vcov)
         {
             let ssc_j = PreparedVcov::cluster_ssc(
-                n,
+                inp.prepared_vcov.n_eff(),
                 grouping.n_groups,
                 inp.df_resid_vcov,
                 *small_sample_correction,
@@ -3712,19 +4161,26 @@ fn compute_iv_diagnostics(inp: &IvDiagInputs<'_>) -> SoResult<IvDiagnostics> {
                 conf_int: None,
             });
 
-            let nf = n.max(1) as f64;
+            let wctx_j = inp.prepared_vcov.wctx();
+            let is_freq_j = wctx_j.weight_kind == WeightKind::Frequency;
+            let nf = n_eff.max(1.0);
             let g_mean: Vec<f64> = g_vec.iter().map(|&v| v / nf).collect();
-            let cent_sums = if let Some(c) =
-                try_center_group_sums(z_sums.as_ref(), &grouping.group_counts, &g_mean)
-            {
-                c
-            } else {
-                let z_full_eq = decomp.materialize_z_full_eq()?;
-                let scores = Mat::from_fn(n, l_total, |i, j| {
-                    z_full_eq[(i, j)] * inp.resid_eq[i] - g_mean[j]
-                });
-                group_sum_rows_coded(scores.as_ref(), &grouping.codes, grouping.n_groups)?
-            };
+            let eff_counts = group_effective_counts(grouping, wctx_j);
+            let cent_sums =
+                if let Some(c) = try_center_group_sums(z_sums.as_ref(), &eff_counts, &g_mean) {
+                    c
+                } else {
+                    let z_full_eq = decomp.materialize_z_full_eq()?;
+                    let scores = Mat::from_fn(n, l_total, |i, j| {
+                        let mult = if is_freq_j {
+                            wctx_j.active_weights.map_or(1.0, |aw| aw[i])
+                        } else {
+                            1.0
+                        };
+                        z_full_eq[(i, j)] * inp.resid_eq[i] - mult * g_mean[j]
+                    });
+                    group_sum_rows_coded(scores.as_ref(), &grouping.codes, grouping.n_groups)?
+                };
             let mut s_cent = safe_gram_xtx(cent_sums.as_ref())?;
             if ssc_j != 1.0 {
                 mat_scal_in_place(ssc_j, s_cent.as_mut())?;
@@ -3765,7 +4221,7 @@ fn compute_iv_diagnostics(inp: &IvDiagInputs<'_>) -> SoResult<IvDiagnostics> {
                 let num = num1 + safe_norm_sq(&p2)?;
                 let den = safe_norm_sq(inp.resid_eq)?;
                 let sargan = if den > 0.0 && den.is_finite() {
-                    ((n as f64) * num / den).max(0.0)
+                    (n_eff * num / den).max(0.0)
                 } else {
                     0.0
                 };
@@ -3910,7 +4366,7 @@ fn compute_wu_hausman(
             e_aug_eq.push(yt - b2 * ei - delta_eq * vi);
         }
 
-        let df_aug = ((n as f64) - ((k1 + 2) as f64) - (absorbed_dof as f64)).max(1.0);
+        let df_aug = (prepared_vcov.n_eff() - ((k1 + 2) as f64) - (absorbed_dof as f64)).max(1.0);
         let (v_gamma, df_t) = match prepared_vcov {
             PreparedVcov::Homoskedastic { .. } => {
                 let s2_aug = safe_norm_sq(&e_aug_eq)? / df_aug;
@@ -3923,7 +4379,7 @@ fn compute_wu_hausman(
                 ..
             } => {
                 let ssc = PreparedVcov::cluster_ssc(
-                    n,
+                    prepared_vcov.n_eff(),
                     grouping.n_groups,
                     df_aug,
                     *small_sample_correction,
@@ -3940,11 +4396,11 @@ fn compute_wu_hausman(
                 let var_g = ssc * safe_norm_sq(&g_sums)?;
                 (Mat::from_fn(1, 1, |_, _| var_g), prepared_vcov.t_df(df_aug))
             }
-            PreparedVcov::Hc { spec }
+            PreparedVcov::Hc { spec, wctx }
                 if matches!(spec, PanelVcovSpec::HC0 | PanelVcovSpec::HC1) =>
             {
                 let factor = if matches!(spec, PanelVcovSpec::HC1) {
-                    (n as f64) / df_aug
+                    wctx.n_eff / df_aug
                 } else {
                     1.0
                 };
@@ -3952,7 +4408,15 @@ fn compute_wu_hausman(
                     .iter()
                     .zip(e_col.iter())
                     .zip(e_aug_eq.iter())
-                    .map(|((&vi, &ei), &ea)| (inv_v * vi - inv_e * ei) * ea)
+                    .enumerate()
+                    .map(|(i, ((&vi, &ei), &ea))| {
+                        let inv_sw = if wctx.weight_kind == WeightKind::Frequency {
+                            wctx.active_weights.map_or(1.0, |aw| 1.0 / aw[i].sqrt())
+                        } else {
+                            1.0
+                        };
+                        inv_sw * (inv_v * vi - inv_e * ei) * ea
+                    })
                     .collect();
                 let var_g = factor * safe_norm_sq(&psi)?;
                 (Mat::from_fn(1, 1, |_, _| var_g), Some(df_aug))
@@ -4022,7 +4486,7 @@ fn compute_wu_hausman(
     mat_vec_update(1.0, &mut e_aug_eq, -1.0, e_view, beta2_eq)?;
     mat_vec_update(1.0, &mut e_aug_eq, -1.0, decomp.v_eq.as_ref(), &delta_eq)?;
 
-    let df_aug = ((n as f64) - ((k1 + 2 * k2) as f64) - (absorbed_dof as f64)).max(1.0);
+    let df_aug = (prepared_vcov.n_eff() - ((k1 + 2 * k2) as f64) - (absorbed_dof as f64)).max(1.0);
     let (v_gamma, df_t) = if matches!(prepared_vcov, PreparedVcov::Homoskedastic { .. }) {
         let s2_aug = safe_norm_sq(&e_aug_eq)? / df_aug;
         let mut vg = Mat::from_fn(k2, k2, |i, j| {
@@ -4094,7 +4558,7 @@ fn compute_wu_hausman_full(
         }
     });
     let (qr_aug, x_aug_eq, _) = column_equilibrated_qr(x_aug.as_ref())?;
-    let df_aug = ((n as f64) - (qr_aug.rank() as f64) - (absorbed_dof as f64)).max(1.0);
+    let df_aug = (prepared_vcov.n_eff() - (qr_aug.rank() as f64) - (absorbed_dof as f64)).max(1.0);
     let beta_aug = col_to_vec(qr_aug.solve_ls(col_ref_from_slice(&decomp.y_eq))?.as_ref());
     let bread_aug = qr_aug.xtx_pinv()?;
     let hat_aug = if prepared_vcov.needs_hat_diag() {
@@ -4677,7 +5141,7 @@ impl ArFastEval<'_> {
 /// Exact 1D Anderson–Rubin weak-IV robust confidence interval (`k2 == 1`).
 fn compute_anderson_rubin_ci_1d(inp: &ArCiInputs<'_>) -> SoResult<(Option<ConfInt>, bool)> {
     let decomp = inp.decomp;
-    let n = decomp.n;
+    let _n = decomp.n;
     let l2 = decomp.l2;
     let level = 1.0 - inp.alpha;
     let beta_unit_scale = decomp.y_scale / decomp.x2_scales[0];
@@ -4768,9 +5232,9 @@ fn compute_anderson_rubin_ci_1d(inp: &ArCiInputs<'_>) -> SoResult<(Option<ConfIn
                 }
             }
         }
-        (PreparedVcov::Hc { spec }, _) => {
+        (PreparedVcov::Hc { spec, wctx }, _) => {
             let factor = if matches!(spec, PanelVcovSpec::HC1) {
-                (n as f64) / inp.df_z
+                wctx.n_eff / inp.df_z
             } else {
                 1.0
             };
@@ -4778,23 +5242,33 @@ fn compute_anderson_rubin_ci_1d(inp: &ArCiInputs<'_>) -> SoResult<(Option<ConfIn
             let g_x = mat_vec_mul(inp.z2_tilde.transpose(), x2_tilde_eq)?;
             let s_r = exact_pow2_scale(inf_norm(r_ar_eq));
             let s_x = exact_pow2_scale(inf_norm(x2_tilde_eq));
+            let inv_w_at = |i: usize| -> f64 {
+                if wctx.weight_kind == WeightKind::Frequency {
+                    wctx.active_weights.map_or(1.0, |aw| 1.0 / aw[i])
+                } else {
+                    1.0
+                }
+            };
             let w_rr: Vec<f64> = r_ar_eq
                 .iter()
-                .map(|&v| {
+                .enumerate()
+                .map(|(i, &v)| {
                     let vs = v / s_r;
-                    vs * vs
+                    inv_w_at(i) * vs * vs
                 })
                 .collect();
             let w_rx: Vec<f64> = r_ar_eq
                 .iter()
                 .zip(x2_tilde_eq.iter())
-                .map(|(&rv, &xv)| (rv / s_r) * (xv / s_x))
+                .enumerate()
+                .map(|(i, (&rv, &xv))| inv_w_at(i) * (rv / s_r) * (xv / s_x))
                 .collect();
             let w_xx: Vec<f64> = x2_tilde_eq
                 .iter()
-                .map(|&v| {
+                .enumerate()
+                .map(|(i, &v)| {
                     let vs = v / s_x;
-                    vs * vs
+                    inv_w_at(i) * vs * vs
                 })
                 .collect();
             if let (Ok(m_rr), Ok(m_rx), Ok(m_xx)) = (
@@ -4849,7 +5323,7 @@ fn compute_anderson_rubin_ci_1d(inp: &ArCiInputs<'_>) -> SoResult<(Option<ConfIn
             let mut m_xx = Mat::<f64>::zeros(l2, l2);
             for sub in subsets {
                 let ssc = PreparedVcov::cluster_ssc(
-                    n,
+                    inp.prepared_vcov.n_eff(),
                     sub.grouping.n_groups,
                     inp.df_z,
                     *small_sample_correction,
@@ -4988,12 +5462,18 @@ fn compute_anderson_rubin_ci_1d(inp: &ArCiInputs<'_>) -> SoResult<(Option<ConfIn
 /// Core GMM C-statistic (Difference-in-Sargan / Difference-in-Hansen $J$) computation using
 /// the full-model moment covariance $\hat{S}_{\text{full}}$ and its principal submatrix
 /// $\hat{S}_{\text{sub}} = \hat{S}_{\text{full}}[\text{kept}, \text{kept}]$.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal GMM C-statistic core receives pre-aligned whitened matrices, weight context, and label"
+)]
 fn compute_gmm_c_stat_core(
     y: &[f64],
     x: MatRef<'_, f64>,
     z_full: MatRef<'_, f64>,
     kept_cols: &[usize],
     vcov_spec: &PanelVcovSpec,
+    wctx: VcovWeightCtx<'_>,
+    has_zero_weight: bool,
     df_resid_vcov: f64,
     test_name: &str,
 ) -> SoResult<HypothesisTest> {
@@ -5012,7 +5492,7 @@ fn compute_gmm_c_stat_core(
         )));
     }
     let q = l_full - l_sub;
-    let prepared_vcov = PreparedVcov::new(vcov_spec, n)?;
+    let prepared_vcov = PreparedVcov::with_weights(vcov_spec, n, wctx, has_zero_weight)?;
 
     // Equilibrate y, X, and Z_full by exact power-of-two column norms (C-statistic J_full - J_sub
     // is strictly invariant to positive column rescalings of Z, X, and scalar scaling of y).
@@ -5088,15 +5568,21 @@ fn compute_gmm_c_stat_core(
     })
 }
 
-/// Prepare whitened IV matrices and active VCOV / degrees of freedom for standalone C-statistic tests.
-type CStatPrepared = (
-    Vec<f64>,
-    Option<Mat<f64>>,
-    Mat<f64>,
-    Mat<f64>,
-    PanelVcovSpec,
-    f64,
-);
+/// Prepare whitened IV matrices and active VCOV / weight context / degrees of freedom
+/// for standalone C-statistic tests (supporting `MissingPolicy::Omit` and typed `Weights`).
+struct CStatPrepared {
+    y_w: Vec<f64>,
+    x_exog_w: Option<Mat<f64>>,
+    x_endog_w: Mat<f64>,
+    z_excl_w: Mat<f64>,
+    active_vcov: PanelVcovSpec,
+    active_weights: Option<Vec<f64>>,
+    weight_kind: WeightKind,
+    n_eff: f64,
+    has_interior_omission: bool,
+    has_zero_weight: bool,
+    df_resid_vcov: f64,
+}
 
 fn prepare_c_stat_inputs(
     y: &[f64],
@@ -5105,73 +5591,143 @@ fn prepare_c_stat_inputs(
     z_excl: MatRef<'_, f64>,
     config: &IvConfig,
 ) -> SoResult<CStatPrepared> {
-    config.validate()?;
-    let n_input = y.len();
-    if n_input == 0 {
+    config.missing.validate_for_estimation("c_statistic")?;
+    let n_raw = y.len();
+    if n_raw == 0 {
         return Err(SoError::InsufficientObservations {
             context: "c_statistic".to_owned(),
             required: 2,
             actual: 0,
         });
     }
-    validate_finite_slice("y", y)?;
-    if x_endog.nrows() != n_input || x_endog.ncols() == 0 {
+    if x_endog.nrows() != n_raw || x_endog.ncols() == 0 {
         return Err(SoError::DimensionMismatch {
             context: "c_statistic x_endog".to_owned(),
-            expected: n_input,
+            expected: n_raw,
             actual: x_endog.nrows(),
         });
     }
-    if z_excl.nrows() != n_input || z_excl.ncols() == 0 {
+    if z_excl.nrows() != n_raw || z_excl.ncols() == 0 {
         return Err(SoError::DimensionMismatch {
             context: "c_statistic z_excl".to_owned(),
-            expected: n_input,
+            expected: n_raw,
             actual: z_excl.nrows(),
         });
     }
-    validate_finite_mat("x_endog", x_endog)?;
-    validate_finite_mat("z_excl", z_excl)?;
-    if let Some(xe) = x_exog {
-        if xe.nrows() != n_input {
-            return Err(SoError::DimensionMismatch {
-                context: "c_statistic x_exog rows".to_owned(),
-                expected: n_input,
-                actual: xe.nrows(),
-            });
-        }
-        validate_finite_mat("x_exog", xe)?;
+    if let Some(xe) = x_exog
+        && xe.nrows() != n_raw
+    {
+        return Err(SoError::DimensionMismatch {
+            context: "c_statistic x_exog rows".to_owned(),
+            expected: n_raw,
+            actual: xe.nrows(),
+        });
     }
-    if let Some(ref w) = config.weights {
-        if w.len() != n_input {
-            return Err(SoError::DimensionMismatch {
-                context: "c_statistic weights".to_owned(),
-                expected: n_input,
-                actual: w.len(),
-            });
-        }
-        validate_finite_slice("weights", w)?;
-        for (i, &wi) in w.iter().enumerate() {
-            if wi < 0.0 {
-                return Err(SoError::InvalidInput(format!(
-                    "c_statistic weight at index {i} must be non-negative, got {wi}"
-                )));
+    config.weights.validate_len(n_raw)?;
+
+    let (y_work, xe_work, xd_work, ze_work, cfg_work, has_interior_omission) = if config.missing
+        == MissingPolicy::Omit
+    {
+        let k1 = x_exog.map_or(0, |m| m.ncols());
+        let k2 = x_endog.ncols();
+        let l2 = z_excl.ncols();
+        let mut x_cols: Vec<Vec<f64>> = Vec::with_capacity(k1 + k2 + l2);
+        if let Some(xe) = x_exog {
+            for j in 0..k1 {
+                x_cols.push((0..n_raw).map(|i| xe[(i, j)]).collect());
             }
         }
+        for j in 0..k2 {
+            x_cols.push((0..n_raw).map(|i| x_endog[(i, j)]).collect());
+        }
+        for j in 0..l2 {
+            x_cols.push((0..n_raw).map(|i| z_excl[(i, j)]).collect());
+        }
+        let mut scan: Vec<(&str, &[f64])> = Vec::with_capacity(x_cols.len() + 2);
+        scan.push(("y", y));
+        for col in &x_cols {
+            scan.push(("x", col.as_slice()));
+        }
+        if let Some(w_raw) = config.weights.as_slice() {
+            scan.push(("weights", w_raw));
+        }
+        let kept = config.missing.listwise_kept_rows(n_raw, &scan)?;
+        let has_int = MissingPolicy::has_interior_omission(&kept);
+        let weights_kept = config.weights.select_rows(&kept)?;
+        let mut sub_cfg = config.clone();
+        sub_cfg.weights = weights_kept;
+        sub_cfg.missing = MissingPolicy::Raise;
+        sub_cfg.vcov = config.vcov.subset(&kept, n_raw)?;
+        if let Some(ref fes) = config.fe_groups {
+            for (dim, g) in fes.iter().enumerate() {
+                if g.len() != n_raw {
+                    return Err(SoError::DimensionMismatch {
+                        context: format!("c_statistic fe_groups[{dim}]"),
+                        expected: n_raw,
+                        actual: g.len(),
+                    });
+                }
+            }
+            sub_cfg.fe_groups = Some(
+                fes.iter()
+                    .map(|g| kept.iter().map(|&i| g[i]).collect())
+                    .collect(),
+            );
+        }
+        let y_sub: Vec<f64> = kept.iter().map(|&i| y[i]).collect();
+        let xe_sub = x_exog.map(|xe| Mat::from_fn(kept.len(), xe.ncols(), |r, c| xe[(kept[r], c)]));
+        let xd_sub = Mat::from_fn(kept.len(), x_endog.ncols(), |r, c| x_endog[(kept[r], c)]);
+        let ze_sub = Mat::from_fn(kept.len(), z_excl.ncols(), |r, c| z_excl[(kept[r], c)]);
+        (
+            Cow::Owned(y_sub),
+            xe_sub,
+            Some(xd_sub),
+            Some(ze_sub),
+            Cow::Owned(sub_cfg),
+            has_int,
+        )
+    } else {
+        (
+            Cow::Borrowed(y),
+            None,
+            None,
+            None,
+            Cow::Borrowed(config),
+            false,
+        )
+    };
+
+    let y_use = y_work.as_ref();
+    let xe_use: Option<MatRef<'_, f64>> = match (&xe_work, x_exog) {
+        (Some(m), _) => Some(m.as_ref()),
+        (None, Some(xe)) => Some(xe),
+        (None, None) => None,
+    };
+    let xd_use = xd_work.as_ref().map_or(x_endog, Mat::as_ref);
+    let ze_use = ze_work.as_ref().map_or(z_excl, Mat::as_ref);
+    let cfg_use = cfg_work.as_ref();
+
+    cfg_use.validate()?;
+    let n_input = y_use.len();
+    validate_finite_slice("y", y_use)?;
+    validate_finite_mat("x_endog", xd_use)?;
+    validate_finite_mat("z_excl", ze_use)?;
+    if let Some(xe) = xe_use {
+        validate_finite_mat("x_exog", xe)?;
     }
 
-    let fe_vecs = config.fe_groups.as_deref().unwrap_or(&[]);
-    let prep = prepare_iv_matrices(y, x_exog, x_endog, z_excl, fe_vecs, config)?;
+    let fe_vecs = cfg_use.fe_groups.as_deref().unwrap_or(&[]);
+    let prep = prepare_iv_matrices(y_use, xe_use, xd_use, ze_use, fe_vecs, cfg_use)?;
 
-    let n = prep.y.len();
     let k = prep.x_exog.as_ref().map_or(0, Mat::ncols) + prep.x_endog.ncols();
-    if n <= k + prep.absorbed_dof {
+    if prep.n_eff <= (k + prep.absorbed_dof) as f64 {
         return Err(SoError::InsufficientObservations {
             context: "c_statistic residual degrees of freedom".to_owned(),
             required: k + prep.absorbed_dof + 1,
-            actual: n,
+            actual: prep.n_eff as usize,
         });
     }
-    let active_vcov = config.vcov.subset(&prep.active_indices, n_input)?;
+    let active_vcov = cfg_use.vcov.subset(&prep.active_indices, n_input)?;
     let fe_refs_orig: Vec<&[usize]> = fe_vecs.iter().map(Vec::as_slice).collect();
 
     let sqrt_w: Option<Vec<f64>> = prep
@@ -5194,23 +5750,30 @@ fn prepare_c_stat_inputs(
     let z_excl_w = scale_rows(prep.z_excl.as_ref(), sqrt_w.as_deref());
 
     let df_resid_vcov = compute_iv_vcov_df(
-        n,
+        prep.n_eff,
         k,
         prep.absorbed_dof,
         &fe_refs_orig,
         &prep.active_indices,
         &active_vcov,
-        config.nested_fe_dof_adjust,
+        cfg_use.nested_fe_dof_adjust,
     )?;
 
-    Ok((
+    let has_zero_weight = cfg_use.weights.as_slice().is_some_and(|w| w.contains(&0.0));
+
+    Ok(CStatPrepared {
         y_w,
         x_exog_w,
         x_endog_w,
         z_excl_w,
         active_vcov,
+        active_weights: prep.active_weights,
+        weight_kind: cfg_use.weights.kind(),
+        n_eff: prep.n_eff,
+        has_interior_omission,
+        has_zero_weight,
         df_resid_vcov,
-    ))
+    })
 }
 
 /// GMM C-statistic (Difference-in-Sargan / Difference-in-Hansen $J$ test) testing the
@@ -5260,11 +5823,16 @@ pub fn c_statistic(
         )));
     }
 
-    let (y_w, x_exog_w, x_endog_w, z_excl_w, active_vcov, df_resid_vcov) =
-        prepare_c_stat_inputs(y, x_exog, x_endog, z_excl, config)?;
-    let k1 = x_exog_w.as_ref().map_or(0, Mat::ncols);
-    let x_mat = hcat_opt(x_exog_w.as_ref().map(Mat::as_ref), x_endog_w.as_ref());
-    let z_full = hcat_opt(x_exog_w.as_ref().map(Mat::as_ref), z_excl_w.as_ref());
+    let prep = prepare_c_stat_inputs(y, x_exog, x_endog, z_excl, config)?;
+    let k1 = prep.x_exog_w.as_ref().map_or(0, Mat::ncols);
+    let x_mat = hcat_opt(
+        prep.x_exog_w.as_ref().map(Mat::as_ref),
+        prep.x_endog_w.as_ref(),
+    );
+    let z_full = hcat_opt(
+        prep.x_exog_w.as_ref().map(Mat::as_ref),
+        prep.z_excl_w.as_ref(),
+    );
 
     let mut kept_cols = Vec::with_capacity(k1 + l2 - suspect_set.len());
     for j in 0..k1 {
@@ -5277,12 +5845,19 @@ pub fn c_statistic(
     }
 
     compute_gmm_c_stat_core(
-        &y_w,
+        &prep.y_w,
         x_mat.as_ref(),
         z_full.as_ref(),
         &kept_cols,
-        &active_vcov,
-        df_resid_vcov,
+        &prep.active_vcov,
+        VcovWeightCtx {
+            weight_kind: prep.weight_kind,
+            active_weights: prep.active_weights.as_deref(),
+            n_eff: prep.n_eff,
+            has_interior_omission: prep.has_interior_omission,
+        },
+        prep.has_zero_weight,
+        prep.df_resid_vcov,
         "GMM C-statistic (instrument exogeneity)",
     )
 }
@@ -5339,21 +5914,23 @@ pub fn endogeneity_c_statistic(
         None => (0..k2).collect(),
     };
 
-    let (y_w, x_exog_w, x_endog_w, z_excl_w, active_vcov, df_resid_vcov) =
-        prepare_c_stat_inputs(y, x_exog, x_endog, z_excl, config)?;
-    let n = y_w.len();
-    let k1 = x_exog_w.as_ref().map_or(0, Mat::ncols);
+    let prep = prepare_c_stat_inputs(y, x_exog, x_endog, z_excl, config)?;
+    let n = prep.y_w.len();
+    let k1 = prep.x_exog_w.as_ref().map_or(0, Mat::ncols);
     let n_tested = tested.len();
 
-    let x_mat = hcat_opt(x_exog_w.as_ref().map(Mat::as_ref), x_endog_w.as_ref());
+    let x_mat = hcat_opt(
+        prep.x_exog_w.as_ref().map(Mat::as_ref),
+        prep.x_endog_w.as_ref(),
+    );
     // Z_full = [x_exog, tested_endog, z_excl]
     let z_full = Mat::from_fn(n, k1 + n_tested + l2, |i, j| {
         if j < k1 {
-            x_exog_w.as_ref().map_or(0.0, |m| m[(i, j)])
+            prep.x_exog_w.as_ref().map_or(0.0, |m| m[(i, j)])
         } else if j < k1 + n_tested {
-            x_endog_w[(i, tested[j - k1])]
+            prep.x_endog_w[(i, tested[j - k1])]
         } else {
-            z_excl_w[(i, j - k1 - n_tested)]
+            prep.z_excl_w[(i, j - k1 - n_tested)]
         }
     });
     let mut kept_cols = Vec::with_capacity(k1 + l2);
@@ -5365,12 +5942,19 @@ pub fn endogeneity_c_statistic(
     }
 
     compute_gmm_c_stat_core(
-        &y_w,
+        &prep.y_w,
         x_mat.as_ref(),
         z_full.as_ref(),
         &kept_cols,
-        &active_vcov,
-        df_resid_vcov,
+        &prep.active_vcov,
+        VcovWeightCtx {
+            weight_kind: prep.weight_kind,
+            active_weights: prep.active_weights.as_deref(),
+            n_eff: prep.n_eff,
+            has_interior_omission: prep.has_interior_omission,
+        },
+        prep.has_zero_weight,
+        prep.df_resid_vcov,
         "GMM C-statistic (regressor endogeneity)",
     )
 }
@@ -5503,7 +6087,18 @@ mod tests {
 
         let cragg_donald_f =
             compute_cragg_donald_f(x2_proj.as_ref(), v_fs.as_ref(), df_z, l2).unwrap();
-        let prep_ref = PreparedVcov::new(vcov_spec, n).unwrap();
+        let prep_ref = PreparedVcov::with_weights(
+            vcov_spec,
+            n,
+            VcovWeightCtx {
+                weight_kind: WeightKind::Uniform,
+                active_weights: None,
+                n_eff: n as f64,
+                has_interior_omission: false,
+            },
+            false,
+        )
+        .unwrap();
         let kleibergen_paap_rk_f = if k2 == 1 {
             first_stage_f[0]
         } else {
@@ -5899,7 +6494,18 @@ mod tests {
                     let pz = mat_mul(xe_eq.as_ref(), cz.as_ref()).unwrap();
                     let zt = mat_sub(z_excl.as_ref(), pz.as_ref()).unwrap();
                     let crit = ChiSquared::new(l2 as f64).unwrap().ppf(0.95);
-                    let prep = PreparedVcov::new(vcov_spec, n).unwrap();
+                    let prep = PreparedVcov::with_weights(
+                        vcov_spec,
+                        n,
+                        VcovWeightCtx {
+                            weight_kind: WeightKind::Uniform,
+                            active_weights: None,
+                            n_eff: n as f64,
+                            has_interior_omission: false,
+                        },
+                        false,
+                    )
+                    .unwrap();
                     let df_z = (n - k1 - l2) as f64;
                     for b_end in [ci.lower, ci.upper] {
                         let u: Vec<f64> = yt
@@ -6435,7 +7041,7 @@ mod tests {
             &IvConfig {
                 estimator: IvEstimator::TwoSls,
                 vcov: cl_vcov.clone(),
-                weights: Some(weights.clone()),
+                weights: Weights::Analytic(weights.clone()),
                 ..IvConfig::default()
             },
         )

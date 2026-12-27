@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use so_core::{
-    Alternative, ConfInt, HypothesisTest, SoError, SoResult, validate_finite_slice,
+    Alternative, ConfInt, HypothesisTest, SoError, SoResult, WeightKind, validate_finite_slice,
     validate_non_empty, validate_positive,
 };
 use so_dist::{ChiSquared, ContinuousDist, FisherF};
@@ -787,8 +787,9 @@ pub fn internally_studentized_residuals(fit: &LinearFit) -> SoResult<Vec<f64>> {
             actual: fit.residuals.len().min(fit.hat_diag.len()),
         });
     }
-    let sigma = fit.sigma;
+    let sigma = fit.sigma_equilibrated();
     let weights = fit.weights();
+    let is_freq = fit.weight_kind == WeightKind::Frequency;
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         let hi = fit.hat_diag[i];
@@ -797,6 +798,8 @@ pub fn internally_studentized_residuals(fit: &LinearFit) -> SoResult<Vec<f64>> {
             out.push(0.0);
         } else {
             let e_eff = match weights {
+                Some(w) if w[i] <= 0.0 => 0.0,
+                Some(_) if is_freq => fit.residuals[i],
                 Some(w) => w[i].max(0.0).sqrt() * fit.residuals[i],
                 None => fit.residuals[i],
             };
@@ -843,8 +846,19 @@ pub fn dfbetas(x: MatRef<'_, f64>, fit: &LinearFit) -> SoResult<Mat<f64>> {
 
     let bread = fit.xtx_pinv();
     let weights = fit.weights();
-    let a_eff_storage =
-        weights.map(|w| Mat::from_fn(n, p, |i, j| w[i].max(0.0).sqrt() * x[(i, j)]));
+    let is_freq = fit.weight_kind == WeightKind::Frequency;
+    let rss_eq = fit.rss_equilibrated();
+    let a_eff_storage = weights.map(|w| {
+        Mat::from_fn(n, p, |i, j| {
+            if w[i] <= 0.0 {
+                0.0
+            } else if is_freq {
+                x[(i, j)]
+            } else {
+                w[i].sqrt() * x[(i, j)]
+            }
+        })
+    });
     let a_eff = a_eff_storage.as_ref().map_or(x, Mat::as_ref);
     let c_mat = mat_mul(a_eff, bread)?;
 
@@ -858,10 +872,12 @@ pub fn dfbetas(x: MatRef<'_, f64>, fit: &LinearFit) -> SoResult<Mat<f64>> {
             continue;
         }
         let e_eff = match weights {
+            Some(w) if w[i] <= 0.0 => continue,
+            Some(_) if is_freq => fit.residuals[i],
             Some(w) => w[i].max(0.0).sqrt() * fit.residuals[i],
             None => fit.residuals[i],
         };
-        let rss_del = (fit.rss - e_eff * e_eff / om_h).max(0.0);
+        let rss_del = (rss_eq - e_eff * e_eff / om_h).max(0.0);
         let s_del = (rss_del / (fit.df_resid - 1.0)).sqrt();
         if s_del <= 0.0 || !s_del.is_finite() {
             continue;
@@ -897,7 +913,8 @@ pub fn covratio(fit: &LinearFit) -> SoResult<Vec<f64>> {
             actual: n,
         });
     }
-    let sigma2 = fit.sigma * fit.sigma;
+    let sigma_eq = fit.sigma_equilibrated();
+    let sigma2 = sigma_eq * sigma_eq;
     if sigma2 <= 0.0 || !sigma2.is_finite() {
         return Err(SoError::InvalidInput(
             "covratio is undefined when residual variance is zero".to_owned(),
@@ -905,6 +922,8 @@ pub fn covratio(fit: &LinearFit) -> SoResult<Vec<f64>> {
     }
 
     let weights = fit.weights();
+    let is_freq = fit.weight_kind == WeightKind::Frequency;
+    let rss_eq = fit.rss_equilibrated();
     let r_exp = fit.rank as i32;
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
@@ -915,10 +934,15 @@ pub fn covratio(fit: &LinearFit) -> SoResult<Vec<f64>> {
             continue;
         }
         let e_eff = match weights {
+            Some(w) if w[i] <= 0.0 => {
+                out.push(1.0);
+                continue;
+            }
+            Some(_) if is_freq => fit.residuals[i],
             Some(w) => w[i].max(0.0).sqrt() * fit.residuals[i],
             None => fit.residuals[i],
         };
-        let rss_del = (fit.rss - e_eff * e_eff / om_h).max(0.0);
+        let rss_del = (rss_eq - e_eff * e_eff / om_h).max(0.0);
         let s_del2 = rss_del / (fit.df_resid - 1.0);
         out.push((s_del2 / sigma2).powi(r_exp) / om_h);
     }
@@ -973,13 +997,105 @@ pub fn anova_lm_nested(fits: &[&LinearFit]) -> SoResult<AnovaLmResult> {
         });
     }
     let n_obs = fits[0].n_obs;
+    let n_active0 = if fits[0].n_active > 0 {
+        fits[0].n_active
+    } else {
+        n_obs
+    };
+    let n_eff0 = if fits[0].n_eff > 0.0 {
+        fits[0].n_eff
+    } else {
+        n_obs as f64
+    };
+    let wk0 = fits[0].weight_kind;
+    if wk0 == WeightKind::Sampling {
+        return Err(SoError::InvalidInput(
+            "anova_lm_nested does not support WeightKind::Sampling (pweight): classical RSS-ratio F-test is invalid under complex survey weights"
+                .to_owned(),
+        ));
+    }
+
+    let norm_weights = |fit: &LinearFit| -> SoResult<(f64, Option<Vec<f64>>)> {
+        if let Some(w) = fit.weights() {
+            let s: f64 = w.iter().copied().filter(|&v| v > 0.0).sum();
+            if !s.is_finite() || s <= 0.0 {
+                return Err(SoError::InvalidInput(
+                    "anova_lm_nested: model weights must have strictly positive finite sum"
+                        .to_owned(),
+                ));
+            }
+            let nw: Vec<f64> = w
+                .iter()
+                .map(|&v| if v > 0.0 { v / s } else { 0.0 })
+                .collect();
+            Ok((s, Some(nw)))
+        } else {
+            Ok((fit.n_obs as f64, None))
+        }
+    };
+
+    let (w_sum0, nw0) = norm_weights(fits[0])?;
+    let mut rss_norm = Vec::with_capacity(fits.len());
+    rss_norm.push(fits[0].rss_equilibrated() / w_sum0);
+
     for (idx, fit) in fits.iter().enumerate().skip(1) {
+        if fit.weight_kind == WeightKind::Sampling {
+            return Err(SoError::InvalidInput(
+                "anova_lm_nested does not support WeightKind::Sampling (pweight): classical RSS-ratio F-test is invalid under complex survey weights"
+                    .to_owned(),
+            ));
+        }
         if fit.n_obs != n_obs {
             return Err(SoError::DimensionMismatch {
                 context: format!("anova_lm_nested model[{idx}] n_obs"),
                 expected: n_obs,
                 actual: fit.n_obs,
             });
+        }
+        let n_active_i = if fit.n_active > 0 {
+            fit.n_active
+        } else {
+            fit.n_obs
+        };
+        let n_eff_i = if fit.n_eff > 0.0 {
+            fit.n_eff
+        } else {
+            fit.n_obs as f64
+        };
+        if fit.weight_kind != wk0 || n_active_i != n_active0 || (n_eff_i - n_eff0).abs() > 1e-9 {
+            return Err(SoError::InvalidInput(format!(
+                "anova_lm_nested requires matching weight_kind, n_active, and n_eff across nested models; model[0]=({wk0:?}, n_active={n_active0}, n_eff={n_eff0}) vs model[{idx}]=({:?}, n_active={n_active_i}, n_eff={n_eff_i})",
+                fit.weight_kind
+            )));
+        }
+        let (w_sum_i, nw_i) = norm_weights(fit)?;
+        match (wk0, fits[0].weights(), fit.weights()) {
+            (WeightKind::Frequency, Some(w0), Some(wi)) => {
+                if w0.len() != wi.len()
+                    || w0
+                        .iter()
+                        .zip(wi.iter())
+                        .any(|(&a, &b)| (a - b).abs() > 1e-12)
+                {
+                    return Err(SoError::InvalidInput(format!(
+                        "anova_lm_nested model[{idx}] frequency weights do not match model[0]"
+                    )));
+                }
+            }
+            (WeightKind::Analytic, Some(_), Some(_)) => {
+                if let (Some(a), Some(b)) = (&nw0, &nw_i)
+                    && (a.len() != b.len()
+                        || a.iter().zip(b.iter()).any(|(&x, &y)| {
+                            (x == 0.0) != (y == 0.0)
+                                || (x - y).abs() > 1e-10 * x.abs().max(y.abs()).max(1e-12)
+                        }))
+                {
+                    return Err(SoError::InvalidInput(format!(
+                        "anova_lm_nested model[{idx}] analytic weights are not proportional to model[0]"
+                    )));
+                }
+            }
+            _ => {}
         }
         if fit.df_resid >= fits[idx - 1].df_resid {
             return Err(SoError::InvalidInput(format!(
@@ -988,6 +1104,7 @@ pub fn anova_lm_nested(fits: &[&LinearFit]) -> SoResult<AnovaLmResult> {
                 fits[idx - 1].df_resid
             )));
         }
+        rss_norm.push(fit.rss_equilibrated() / w_sum_i);
     }
 
     let largest = fits[fits.len() - 1];
@@ -998,12 +1115,13 @@ pub fn anova_lm_nested(fits: &[&LinearFit]) -> SoResult<AnovaLmResult> {
         )));
     }
     let scale_df = largest.df_resid;
-    let scale = largest.rss / scale_df;
+    let scale_norm = rss_norm[fits.len() - 1] / scale_df;
+    let raw_scale0 = w_sum0 * fits[0].weight_scale();
 
     let mut rows = Vec::with_capacity(fits.len());
     rows.push(AnovaLmRow {
         df_resid: fits[0].df_resid,
-        ssr: fits[0].rss,
+        ssr: rss_norm[0] * raw_scale0,
         df_diff: None,
         ss_diff: None,
         f_statistic: None,
@@ -1012,10 +1130,11 @@ pub fn anova_lm_nested(fits: &[&LinearFit]) -> SoResult<AnovaLmResult> {
 
     for idx in 1..fits.len() {
         let df_diff = fits[idx - 1].df_resid - fits[idx].df_resid;
-        let ss_diff = fits[idx - 1].rss - fits[idx].rss;
-        let f_stat = if scale > 0.0 {
-            (ss_diff / df_diff) / scale
-        } else if ss_diff > 0.0 {
+        let ss_diff_norm = rss_norm[idx - 1] - rss_norm[idx];
+        let ss_diff = ss_diff_norm * raw_scale0;
+        let f_stat = if scale_norm > 0.0 {
+            (ss_diff_norm / df_diff) / scale_norm
+        } else if ss_diff_norm > 0.0 {
             f64::INFINITY
         } else {
             0.0
@@ -1029,7 +1148,7 @@ pub fn anova_lm_nested(fits: &[&LinearFit]) -> SoResult<AnovaLmResult> {
         };
         rows.push(AnovaLmRow {
             df_resid: fits[idx].df_resid,
-            ssr: fits[idx].rss,
+            ssr: rss_norm[idx] * raw_scale0,
             df_diff: Some(df_diff),
             ss_diff: Some(ss_diff),
             f_statistic: Some(f_stat),
@@ -1039,7 +1158,7 @@ pub fn anova_lm_nested(fits: &[&LinearFit]) -> SoResult<AnovaLmResult> {
 
     Ok(AnovaLmResult {
         rows,
-        scale,
+        scale: scale_norm * raw_scale0,
         scale_df,
     })
 }

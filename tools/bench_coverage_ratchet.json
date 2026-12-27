@@ -225,7 +225,6 @@
     "so-reg::RollingOls",
     "so-reg::SmoothingSpline",
     "so-reg::TobitModel",
-    "so-reg::WlsModel",
     "so-reg::ZeroInflatedModel",
     "so-reg::anova_lm_nested",
     "so-reg::breusch_godfrey_test",

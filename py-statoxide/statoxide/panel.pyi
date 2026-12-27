@@ -74,6 +74,8 @@ def fit_fe_ols(
     col_names: list[str] | None = None,
     wald_r: Any | None = None,
     wald_q: Any | None = None,
+    weight_type: str | None = None,
+    missing: str | None = None,
 ) -> dict[str, Any]: ...
 def prepare_fe_ols(
     x: Any,
@@ -92,6 +94,7 @@ def prepare_fe_ols(
     hdfe_max_iter: int = 10000,
     alpha: float = 0.05,
     col_names: list[str] | None = None,
+    weight_type: str | None = None,
 ) -> PreparedFeOls: ...
 def fit_fe_ols_multi(
     ys: Any,
@@ -114,6 +117,7 @@ def fit_fe_ols_multi(
     missing: str = "raise",
     wald_r: Any | None = None,
     wald_q: Any | None = None,
+    weight_type: str | None = None,
 ) -> list[dict[str, Any]]: ...
 def fit_fe_ols_formula(
     formula: str,
@@ -133,6 +137,8 @@ def fit_fe_ols_formula(
     alpha: float = 0.05,
     wald_r: Any | None = None,
     wald_q: Any | None = None,
+    weight_type: str | None = None,
+    missing: str | None = None,
 ) -> dict[str, Any]: ...
 def fit_random_effects(
     y: Any,
@@ -246,6 +252,8 @@ def fit_iv(
     col_names: list[str] | None = None,
     wald_r: Any | None = None,
     wald_q: Any | None = None,
+    weight_type: str | None = None,
+    missing: str | None = None,
 ) -> dict[str, Any]: ...
 def fit_iv_formula(
     formula: str,
@@ -271,6 +279,8 @@ def fit_iv_formula(
     tol: float = 1e-10,
     wald_r: Any | None = None,
     wald_q: Any | None = None,
+    weight_type: str | None = None,
+    missing: str | None = None,
 ) -> dict[str, Any]: ...
 def iv_c_statistic(
     y: Any,
@@ -293,6 +303,8 @@ def iv_c_statistic(
     hdfe_max_iter: int = 10000,
     small_sample: bool = True,
     alpha: float = 0.05,
+    weight_type: str | None = None,
+    missing: str | None = None,
 ) -> dict[str, Any]: ...
 def iv_endogeneity_c_statistic(
     y: Any,
@@ -315,6 +327,8 @@ def iv_endogeneity_c_statistic(
     hdfe_max_iter: int = 10000,
     small_sample: bool = True,
     alpha: float = 0.05,
+    weight_type: str | None = None,
+    missing: str | None = None,
 ) -> dict[str, Any]: ...
 
 # Multi-equation systems & asset pricing

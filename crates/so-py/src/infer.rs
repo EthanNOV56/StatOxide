@@ -2472,7 +2472,7 @@ impl PySample {
             _ => None,
         };
         let mut cfg = FeOlsConfig {
-            weights: w_vec,
+            weights: w_vec.map_or(so_core::Weights::Uniform, so_core::Weights::Analytic),
             drop_singletons,
             hdfe_tol: hdfe_tol.0,
             hdfe_max_iter: hdfe_max_iter.0,
@@ -2481,7 +2481,7 @@ impl PySample {
         let est = py
             .detach(|| {
                 let base_nrows = self.rows.len();
-                if let Some(ref w) = cfg.weights
+                if let Some(w) = cfg.weights.as_slice()
                     && w.len() != base_nrows
                 {
                     return Err(SoError::DimensionMismatch {
@@ -2499,9 +2499,9 @@ impl PySample {
                         &where_spec,
                     )?;
                 if let Some(ref kept_local) = kept_local_opt
-                    && let Some(ref w) = cfg.weights
+                    && !cfg.weights.is_uniform()
                 {
-                    cfg.weights = Some(kept_local.iter().map(|&i| w[i]).collect());
+                    cfg.weights = cfg.weights.select_rows(kept_local)?;
                 }
                 FeOlsModel::estimate_formula(
                     &active_rows,
@@ -2551,7 +2551,7 @@ impl PySample {
             _ => None,
         };
         let cfg = FeOlsConfig {
-            weights: w_vec,
+            weights: w_vec.map_or(so_core::Weights::Uniform, so_core::Weights::Analytic),
             drop_singletons,
             hdfe_tol: hdfe_tol.0,
             hdfe_max_iter: hdfe_max_iter.0,
@@ -2606,7 +2606,7 @@ impl PySample {
             _ => None,
         };
         let cfg = FeOlsConfig {
-            weights: w_vec,
+            weights: w_vec.map_or(so_core::Weights::Uniform, so_core::Weights::Analytic),
             drop_singletons,
             hdfe_tol: hdfe_tol.0,
             hdfe_max_iter: hdfe_max_iter.0,

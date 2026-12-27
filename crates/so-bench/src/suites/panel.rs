@@ -1,6 +1,6 @@
 use std::hint::black_box;
 
-use so_core::SoRng;
+use so_core::{SoRng, Weights};
 use so_linalg::{Mat, MatRef, mat_ref_col_major, mat_ref_row_major, mat_to_row_major};
 use so_panel::{
     CallawaySantAnna, CallawaySantAnnaConfig, DidAggregation, FeOlsConfig, FeOlsModel, IvConfig,
@@ -454,12 +454,114 @@ fn bench_rdd_sharp_cct(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, Strin
     )
 }
 
+fn bench_fe_ols_weighted_col_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n_firms, n_years, p) = if cfg.quick {
+        (200, 20, 5)
+    } else {
+        (1_000, 20, 8)
+    };
+    let n = n_firms * n_years;
+    let (x_mat, y, firms, years, beta_true) = make_two_way_hdfe_data(n_firms, n_years, p, 107);
+    let mut wrng = SoRng::seed(108);
+    let w: Vec<f64> = (0..n).map(|_| 0.25 + 2.5 * wrng.next_f64()).collect();
+    let x_col_buf = mat_to_col_major(x_mat.as_ref());
+    let x_col = mat_ref_col_major(&x_col_buf, n, p).map_err(|e| e.to_string())?;
+    let fe_cfg = FeOlsConfig {
+        weights: Weights::Analytic(w),
+        ..FeOlsConfig::default()
+    };
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 9) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "fe_ols_weighted_col_major",
+        warmup,
+        iters,
+        || {
+            let fit = FeOlsModel::fit(black_box(&y), black_box(x_col), &[&firms, &years], &fe_cfg)
+                .map_err(|e| e.to_string())?;
+            let coef_err = fit
+                .coefficients
+                .iter()
+                .zip(beta_true.iter())
+                .map(|(&b, &bt)| (b - bt).abs())
+                .fold(0.0_f64, f64::max);
+            if !coef_err.is_finite()
+                || coef_err > 0.25
+                || fit.std_errors.iter().any(|&s| !s.is_finite() || s <= 0.0)
+            {
+                return Err(format!(
+                    "fe_ols_weighted_col_major accuracy failed: coef_err={coef_err:.3e}"
+                ));
+            }
+            Ok(Some(coef_err))
+        },
+    )
+}
+
+fn bench_fe_ols_weighted_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n_firms, n_years, p) = if cfg.quick {
+        (200, 20, 5)
+    } else {
+        (1_000, 20, 8)
+    };
+    let n = n_firms * n_years;
+    let (x_mat, y, firms, years, _) = make_two_way_hdfe_data(n_firms, n_years, p, 107);
+    let mut wrng = SoRng::seed(108);
+    let w: Vec<f64> = (0..n).map(|_| 0.25 + 2.5 * wrng.next_f64()).collect();
+    let x_row_buf = mat_to_row_major(x_mat.as_ref());
+    let x_row = mat_ref_row_major(&x_row_buf, n, p).map_err(|e| e.to_string())?;
+    let fe_cfg = FeOlsConfig {
+        weights: Weights::Analytic(w),
+        ..FeOlsConfig::default()
+    };
+    let ref_fit = FeOlsModel::fit(&y, x_mat.as_ref(), &[&firms, &years], &fe_cfg)
+        .map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 9) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "fe_ols_weighted_row_major",
+        warmup,
+        iters,
+        || {
+            let fit = FeOlsModel::fit(black_box(&y), black_box(x_row), &[&firms, &years], &fe_cfg)
+                .map_err(|e| e.to_string())?;
+            let coef_diff = fit
+                .coefficients
+                .iter()
+                .zip(ref_fit.coefficients.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            let se_diff = fit
+                .std_errors
+                .iter()
+                .zip(ref_fit.std_errors.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            let layout_diff = coef_diff.max(se_diff);
+            if !layout_diff.is_finite() || layout_diff > 1e-10 {
+                return Err(format!(
+                    "fe_ols_weighted_row_major layout parity failed: diff={layout_diff:.3e}"
+                ));
+            }
+            Ok(Some(layout_diff))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [CaseFn; 7] = [
+    let cases: [CaseFn; 9] = [
         bench_fe_ols_two_way_hdfe,
         bench_fe_ols_col_major,
         bench_fe_ols_row_major,
+        bench_fe_ols_weighted_col_major,
+        bench_fe_ols_weighted_row_major,
         bench_fe_ols_prepared_multi_outcome,
         bench_iv_2sls_clustered,
         bench_did_callaway_santanna,

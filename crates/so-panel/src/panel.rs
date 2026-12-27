@@ -10,25 +10,28 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use so_core::{
-    Alternative, ConfInt, HacKernel, HypothesisTest, MissingPolicy, SoError, SoResult,
-    SummaryTable, TableView, VcovKind, validate_finite_slice, validate_positive,
+    Alternative, ConfInt, FitDiagnostics, HacKernel, HypothesisTest, MissingPolicy, SoError,
+    SoResult, SummaryTable, TableView, VcovKind, WeightKind, Weights, validate_finite_slice,
+    validate_positive,
 };
 use so_formula::{Formula, FormulaEncoding};
 use so_infer::{CheckOutcome, Estimate, Rows, StageIdentity, UnverifiedAssumption, VerifiedCheck};
 use so_linalg::{
     ColPivQrSolver, HdfeResult, HdfeSpec, L2NormAccumulator, Mat, MatRef, ProductWorkspace,
-    SvdSolver, col_ref_from_slice, col_to_vec, dot, frobenius_norm, inf_norm, l2_norm,
-    mat_axpy_in_place, mat_mul, mat_mul_t, mat_sub, mat_vec_mul, mat_vec_mul_into, mat_vec_update,
-    syr2_into, validate_finite_mat, weighted_l2_norm,
+    SvdSolver, col_ref_from_slice, col_to_vec, dot, frobenius_norm, l2_norm, mat_axpy_in_place,
+    mat_mul, mat_mul_t, mat_sub, mat_vec_mul, mat_vec_mul_into, mat_vec_update, syr2_into,
+    validate_finite_mat, weighted_l2_norm,
 };
 use so_reg::{Cr0Estimability, check_design_cr0_estimability};
 
 use crate::utils::{
     CoefTableInput, SandwichInputs, build_summary_table, chi2_sf, column_scales,
-    compute_panel_vcov, count_distinct, equilibrated_qr_full_rank, exact_pow2_scale, f_sf,
+    compute_panel_vcov, compute_panel_vcov_weighted, count_distinct,
+    equilibrate_active_weights_for_panel, equilibrated_qr_full_rank, exact_pow2_scale, f_sf,
     has_constant_column, invert_symmetric, mat_from_col_vecs, mat_to_col_vecs, normal_inference,
     normal_two_sided_p, psd_pinv_with_rank, quad_form, resolve_col_names, safe_gram_xtx, serde_mat,
-    std_errors_from_vcov, symmetrize, t_inference, validate_alpha, validate_xy, wald_linear_test,
+    std_errors_from_vcov, symmetrize, t_inference, validate_alpha, validate_panel_vcov_for_weights,
+    validate_xy, wald_linear_test,
 };
 
 /// Covariance estimator specification shared across panel, IV, and event-study models.
@@ -200,13 +203,21 @@ impl PanelVcovSpec {
 // 1. Multi-Way HDFE Panel OLS / WLS (`FeOlsModel`)
 // ============================================================================
 
+const fn default_panel_missing() -> MissingPolicy {
+    MissingPolicy::Raise
+}
+
 /// Configuration for [`FeOlsModel`] (multi-way HDFE Panel OLS / WLS).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FeOlsConfig {
     /// Covariance estimator specification (default `Homoskedastic`).
     pub vcov: PanelVcovSpec,
-    /// Optional non-negative analytic observation weights for WLS.
-    pub weights: Option<Vec<f64>>,
+    /// Typed observation weights (`Uniform`, `Frequency`, `Analytic`, or `Sampling`; default `Uniform`).
+    #[serde(default)]
+    pub weights: Weights,
+    /// Missing-value policy (`Raise` or `Omit`; explicit default `Raise`, refuses `Propagate`).
+    #[serde(default = "default_panel_missing")]
+    pub missing: MissingPolicy,
     /// Iteratively prune singleton fixed-effect observations (Correia 2015; default `true`).
     pub drop_singletons: bool,
     /// Exclude fixed effects strictly nested inside clustering dimensions from cluster SSC DOF
@@ -226,7 +237,8 @@ impl Default for FeOlsConfig {
     fn default() -> Self {
         Self {
             vcov: PanelVcovSpec::Homoskedastic,
-            weights: None,
+            weights: Weights::Uniform,
+            missing: MissingPolicy::Raise,
             drop_singletons: true,
             nested_fe_dof_adjust: true,
             hdfe_tol: 1e-10,
@@ -239,6 +251,8 @@ impl Default for FeOlsConfig {
 
 impl FeOlsConfig {
     fn validate(&self) -> SoResult<()> {
+        self.missing.validate_for_estimation("FeOlsConfig")?;
+        self.weights.validate()?;
         validate_positive("FeOlsConfig::hdfe_tol", self.hdfe_tol)?;
         if self.hdfe_max_iter == 0 {
             return Err(SoError::InvalidInput(
@@ -300,10 +314,19 @@ pub struct FeOlsFit {
     pub fe_group_counts: Vec<usize>,
     /// Connected components of the primary bipartite FE graph.
     pub connected_components: usize,
-    /// Residual degrees of freedom (`n_obs - rank - absorbed_dof`).
+    /// Residual degrees of freedom (`n_eff - rank - absorbed_dof`).
     pub df_resid: f64,
     /// Degrees of freedom used for Student-$t$ inference (`G - 1` when clustered, else `df_resid`).
     pub df_t: f64,
+    /// Observation weight semantics used in estimation.
+    #[serde(default)]
+    pub weight_kind: WeightKind,
+    /// Effective degrees-of-freedom sample size (`N_f` for `Frequency`, `n_obs` otherwise).
+    #[serde(default)]
+    pub n_eff: f64,
+    /// Whether interior rows were omitted by [`MissingPolicy::Omit`].
+    #[serde(default)]
+    pub has_interior_omission: bool,
     /// Predictor column names.
     pub col_names: Vec<String>,
     /// Fitted formula encoding when constructed via [`FeOlsModel::fit_formula`].
@@ -311,6 +334,30 @@ pub struct FeOlsFit {
 }
 
 impl FeOlsFit {
+    /// Return standardized [`FitDiagnostics`] including ADR-005 weight semantics and sample counts.
+    #[must_use]
+    pub fn diagnostics(&self) -> FitDiagnostics {
+        FitDiagnostics {
+            n_obs: self.n_obs,
+            df_model: self.rank as f64,
+            df_resid: self.df_resid,
+            log_likelihood: None,
+            aic: None,
+            bic: None,
+            r_squared: Some(self.within_r2),
+            adj_r_squared: Some(self.adj_within_r2),
+            converged: true,
+            iterations: 1,
+            weight_kind: self.weight_kind,
+            n_raw: Some(self.n_obs_input),
+            n_active: Some(self.n_obs),
+            n_eff: Some(if self.n_eff > 0.0 {
+                self.n_eff
+            } else {
+                self.n_obs as f64
+            }),
+        }
+    }
     /// Linear Wald test of $H_0: R \beta = q$ using the fitted covariance matrix.
     ///
     /// # Errors
@@ -375,7 +422,7 @@ impl FeOlsFit {
 
 #[derive(Debug, Clone)]
 enum PreparedFeState {
-    Absorbed(HdfeResult),
+    Absorbed(Box<HdfeResult>),
     Unabsorbed {
         active_mask: Vec<bool>,
         active_indices: Vec<usize>,
@@ -470,8 +517,12 @@ pub struct PreparedFeOls {
     hat_diag: OnceLock<SoResult<Vec<f64>>>,
     rank: usize,
     df_resid: f64,
+    n_eff: f64,
+    weight_kind: WeightKind,
+    has_zero_weight: bool,
+    has_interior_omission: bool,
     has_constant_x: bool,
-    input_weights: Option<Vec<f64>>,
+    input_weights: Weights,
     active_weights_norm: Option<Vec<f64>>,
     base_weight_scale: f64,
     drop_singletons: bool,
@@ -553,7 +604,7 @@ impl PreparedFeOls {
     fn active_weights(&self) -> Option<&[f64]> {
         self.active_weights_norm
             .as_deref()
-            .or(self.input_weights.as_deref())
+            .or_else(|| self.input_weights.as_slice())
     }
 
     fn hat_diag(&self) -> SoResult<&[f64]> {
@@ -579,7 +630,7 @@ impl PreparedFeOls {
             None => self.default_active_vcov.clone(),
         };
         let df_resid_vcov = compute_vcov_df_resid(
-            self.fe_state.n_active(),
+            self.n_eff,
             self.rank,
             &self.fe_state,
             &active_vcov,
@@ -631,6 +682,13 @@ impl PreparedFeOls {
         let p = self.n_features;
         let active_weights = self.active_weights();
 
+        validate_panel_vcov_for_weights(
+            active_vcov,
+            self.weight_kind,
+            self.has_interior_omission,
+            self.has_zero_weight,
+        )?;
+
         let fitted_tilde = mat_vec_mul(self.x_tilde.as_ref(), &coefficients)?;
         let residuals: Vec<f64> = y_tilde
             .iter()
@@ -657,19 +715,28 @@ impl PreparedFeOls {
         }
 
         let sigma2_unscaled = rss_unscaled / self.df_resid;
-        let rss = rss_unscaled * total_weight_scale;
-        if !rss.is_finite() {
-            return Err(SoError::NumericalInstability(
-                "FeOlsModel: weighted residual sum of squares overflowed finite precision"
-                    .to_owned(),
-            ));
-        }
-        let sigma = sigma2_unscaled.max(0.0).sqrt() * total_weight_scale.sqrt();
-        if !sigma.is_finite() {
-            return Err(SoError::NumericalInstability(
-                "FeOlsModel: residual standard error overflowed finite precision".to_owned(),
-            ));
-        }
+        let (rss, sigma) = if self.weight_kind == WeightKind::Sampling {
+            let w_sum: f64 = active_weights.map_or(n_active as f64, |w| w.iter().sum());
+            let norm_factor = (n_active as f64) / w_sum;
+            let rss_pw = rss_unscaled * norm_factor;
+            let sig_pw = (rss_pw / self.df_resid).max(0.0).sqrt();
+            (rss_pw, sig_pw)
+        } else {
+            let rss_raw = rss_unscaled * total_weight_scale;
+            if !rss_raw.is_finite() {
+                return Err(SoError::NumericalInstability(
+                    "FeOlsModel: weighted residual sum of squares overflowed finite precision"
+                        .to_owned(),
+                ));
+            }
+            let sig_raw = sigma2_unscaled.max(0.0).sqrt() * total_weight_scale.sqrt();
+            if !sig_raw.is_finite() {
+                return Err(SoError::NumericalInstability(
+                    "FeOlsModel: residual standard error overflowed finite precision".to_owned(),
+                ));
+            }
+            (rss_raw, sig_raw)
+        };
 
         let (vcov, df_t_opt) = if matches!(active_vcov, PanelVcovSpec::Homoskedastic) {
             if !sigma2_unscaled.is_finite() || sigma2_unscaled < 0.0 {
@@ -686,22 +753,45 @@ impl PreparedFeOls {
                 let wi = active_weights.map_or(1.0, |w| w[i]);
                 wi * self.x_tilde[(i, j)] * residuals[i]
             });
+            let unit_hat_buf: Option<Vec<f64>>;
             let hat_diag = if matches!(
                 active_vcov,
                 PanelVcovSpec::HC2 | PanelVcovSpec::HC3 | PanelVcovSpec::HC4
             ) {
-                Some(self.hat_diag()?)
+                let raw_hat = self.hat_diag()?;
+                if self.weight_kind == WeightKind::Frequency {
+                    let w_act = active_weights.ok_or_else(|| {
+                        SoError::InvalidInput(
+                            "Frequency HC2/HC3/HC4 requires frequency weights".to_owned(),
+                        )
+                    })?;
+                    unit_hat_buf = Some(
+                        raw_hat
+                            .iter()
+                            .zip(w_act.iter())
+                            .map(|(&h, &wi)| h / wi)
+                            .collect(),
+                    );
+                    unit_hat_buf.as_deref()
+                } else {
+                    Some(raw_hat)
+                }
             } else {
                 None
             };
-            compute_panel_vcov(&SandwichInputs {
-                bread: self.bread.as_ref(),
-                scores: scores.as_ref(),
-                spec: active_vcov,
-                df_resid: df_resid_vcov,
-                sigma2: Some(sigma2_unscaled),
-                hat_diag,
-            })?
+            compute_panel_vcov_weighted(
+                &SandwichInputs {
+                    bread: self.bread.as_ref(),
+                    scores: scores.as_ref(),
+                    spec: active_vcov,
+                    df_resid: df_resid_vcov,
+                    sigma2: Some(sigma2_unscaled),
+                    hat_diag,
+                },
+                self.weight_kind,
+                active_weights,
+                self.has_interior_omission,
+            )?
         };
 
         let df_t = df_t_opt.unwrap_or(self.df_resid);
@@ -725,11 +815,11 @@ impl PreparedFeOls {
             0.0
         };
         let within_den_df = if has_fe {
-            (n_active as f64) - (absorbed_dof as f64)
+            self.n_eff - (absorbed_dof as f64)
         } else if self.has_constant_x {
-            (n_active as f64) - 1.0
+            self.n_eff - 1.0
         } else {
-            n_active as f64
+            self.n_eff
         };
         let adj_within_r2 = if tss_within > 0.0 && within_den_df > 0.0 {
             1.0 - (rss_unscaled / self.df_resid) / (tss_within / within_den_df)
@@ -783,6 +873,9 @@ impl PreparedFeOls {
             connected_components: self.fe_state.connected_components(),
             df_resid: self.df_resid,
             df_t,
+            weight_kind: self.weight_kind,
+            n_eff: self.n_eff,
+            has_interior_omission: self.has_interior_omission,
             col_names,
             encoding: None,
         })
@@ -888,12 +981,31 @@ impl PreparedFeOls {
                 config.hdfe_tol, self.hdfe_tol
             )));
         }
+        let compatible_kind = config.weights.kind() == self.weight_kind
+            || matches!(
+                (self.weight_kind, config.weights.kind()),
+                (WeightKind::Uniform, WeightKind::Analytic)
+                    | (WeightKind::Analytic, WeightKind::Uniform)
+            );
+        if !compatible_kind {
+            return Err(SoError::InvalidInput(format!(
+                "PreparedFeOls: weight kind ({}) does not match prepared specification ({}); re-prepare with matching Weights",
+                config.weights.kind(),
+                self.weight_kind
+            )));
+        }
         let total_weight_scale = verify_proportional_weights(
-            self.input_weights.as_deref(),
+            self.input_weights.as_slice(),
             self.base_weight_scale,
-            config.weights.as_deref(),
+            config.weights.as_slice(),
             self.n_obs_input,
         )?;
+        if self.weight_kind == WeightKind::Frequency && (total_weight_scale - 1.0).abs() > 1e-12 {
+            return Err(SoError::InvalidInput(
+                "PreparedFeOls: frequency weights cannot be rescaled across calls (frequency weights are not scale-invariant); re-prepare with matching Weights::Frequency"
+                    .to_owned(),
+            ));
+        }
         match &self.fe_state {
             PreparedFeState::Absorbed(hdfe) => {
                 if let Some((raw_min_inv, raw_max_inv)) = hdfe.group_inv_weight_bounds() {
@@ -1567,6 +1679,12 @@ impl PreparedFeOls {
                 actual: rows.len(),
             });
         }
+        if self.weight_kind == WeightKind::Frequency {
+            return Err(SoError::InvalidInput(
+                "PreparedFeOls::estimate_outcome does not support compressed Weights::Frequency (fweight) in so-infer because HC0/IidUnits resampling requires unit-level rows; use FeOlsModel::fit for compressed frequency weights or expand to unit rows for so-infer"
+                    .to_owned(),
+            ));
+        }
         let p = self.n_features;
         for &col in target_cols {
             if col >= p {
@@ -1578,7 +1696,7 @@ impl PreparedFeOls {
         self.validate_outcome_slice("y", y)?;
         if let Some(w_req) = weights {
             verify_proportional_weights(
-                self.input_weights.as_deref(),
+                self.input_weights.as_slice(),
                 self.base_weight_scale,
                 Some(w_req),
                 self.n_obs_input,
@@ -1780,6 +1898,15 @@ impl FeOlsModel {
         fe_groups: &[&[usize]],
         config: &FeOlsConfig,
     ) -> SoResult<PreparedFeOls> {
+        Self::prepare_inner(x, fe_groups, config, false)
+    }
+
+    fn prepare_inner(
+        x: MatRef<'_, f64>,
+        fe_groups: &[&[usize]],
+        config: &FeOlsConfig,
+        has_interior_omission: bool,
+    ) -> SoResult<PreparedFeOls> {
         config.validate()?;
         let n_input = x.nrows();
         let p = x.ncols();
@@ -1790,143 +1917,120 @@ impl FeOlsModel {
         }
         validate_finite_mat("x", x)?;
         let col_names = resolve_col_names(p, config.col_names.as_deref())?;
+        config.weights.validate_len(n_input)?;
 
-        if let Some(ref w) = config.weights {
-            if w.len() != n_input {
-                return Err(SoError::DimensionMismatch {
-                    context: "FeOlsModel weights".to_owned(),
-                    expected: n_input,
-                    actual: w.len(),
-                });
+        let weight_kind = config.weights.kind();
+        let has_zero_weight = config.weights.as_slice().is_some_and(|w| w.contains(&0.0));
+        validate_panel_vcov_for_weights(
+            &config.vcov,
+            weight_kind,
+            has_interior_omission,
+            has_zero_weight,
+        )?;
+
+        let (fe_state, x_tilde, x_demean_iterations) = if !fe_groups.is_empty() {
+            let mut spec = HdfeSpec::new(fe_groups)?
+                .with_tol(config.hdfe_tol)?
+                .with_max_iter(config.hdfe_max_iter)?
+                .with_drop_singletons(config.drop_singletons);
+            if !config.weights.is_uniform() {
+                spec = spec.with_typed_weights(&config.weights)?;
             }
-            validate_finite_slice("weights", w)?;
-            for (i, &wi) in w.iter().enumerate() {
-                if wi < 0.0 {
-                    return Err(SoError::InvalidInput(format!(
-                        "FeOlsModel weight at index {i} must be non-negative, got {wi}"
-                    )));
-                }
-            }
-        }
+            let hdfe = spec.prepare()?;
 
-        let (fe_state, x_tilde, x_demean_iterations, base_weight_scale, active_weights_norm) =
-            if !fe_groups.is_empty() {
-                let mut spec = HdfeSpec::new(fe_groups)?
-                    .with_tol(config.hdfe_tol)?
-                    .with_max_iter(config.hdfe_max_iter)?
-                    .with_drop_singletons(config.drop_singletons);
-                if let Some(ref w) = config.weights {
-                    spec = spec.with_weights(w)?;
-                }
-                let hdfe = spec.prepare()?;
-
-                // Zero-copy column views for column-major matrices; fallback copy for strided views.
-                let contiguous_x_refs: Option<Vec<&[f64]>> =
-                    x.try_strided_col_major().map(|(data, stride)| {
-                        (0..p)
-                            .map(|j| &data[j * stride..j * stride + x.nrows()])
-                            .collect()
-                    });
-                let owned_x_cols: Vec<Vec<f64>>;
-                let x_col_refs: Vec<&[f64]> = if let Some(refs) = contiguous_x_refs {
-                    refs
-                } else {
-                    owned_x_cols = mat_to_col_vecs(x);
-                    owned_x_cols.iter().map(Vec::as_slice).collect()
-                };
-
-                let (demeaned_x, iters_x, _) = hdfe.demean_slices(&x_col_refs)?;
-                let n_act = hdfe.n_active;
-                let x_t = mat_from_col_vecs(&demeaned_x, n_act);
-                let s_w = hdfe.weight_scale();
-                let act_w_norm = config.weights.as_ref().and_then(|w| {
-                    if s_w != 1.0 {
-                        Some(
-                            hdfe.active_indices()
-                                .iter()
-                                .map(|&i| w[i] / s_w)
-                                .collect::<Vec<f64>>(),
-                        )
-                    } else if n_act < n_input {
-                        Some(
-                            hdfe.active_indices()
-                                .iter()
-                                .map(|&i| w[i])
-                                .collect::<Vec<f64>>(),
-                        )
-                    } else {
-                        None
-                    }
+            // Zero-copy column views for column-major matrices; fallback copy for strided views.
+            let contiguous_x_refs: Option<Vec<&[f64]>> =
+                x.try_strided_col_major().map(|(data, stride)| {
+                    (0..p)
+                        .map(|j| &data[j * stride..j * stride + x.nrows()])
+                        .collect()
                 });
-                (
-                    PreparedFeState::Absorbed(hdfe),
-                    x_t,
-                    iters_x,
-                    s_w,
-                    act_w_norm,
-                )
+            let owned_x_cols: Vec<Vec<f64>>;
+            let x_col_refs: Vec<&[f64]> = if let Some(refs) = contiguous_x_refs {
+                refs
             } else {
-                let mask: Vec<bool> = match &config.weights {
-                    Some(w) => w.iter().map(|&wi| wi > 0.0).collect(),
-                    None => vec![true; n_input],
-                };
-                let act_idx: Vec<usize> = mask
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, &a)| a.then_some(i))
-                    .collect();
-                if act_idx.is_empty() {
-                    return Err(SoError::InsufficientObservations {
-                        context: "FeOlsModel active sample".to_owned(),
-                        required: 1,
-                        actual: 0,
-                    });
-                }
-                let n_act = act_idx.len();
-                let (s_w, act_w_norm, norm_inv_weight_sum) = if let Some(ref w) = config.weights {
-                    let sum_w: f64 = act_idx.iter().map(|&i| w[i]).sum();
-                    if !sum_w.is_finite() {
-                        return Err(SoError::NumericalInstability(
-                            "FeOlsModel: active weight sum overflowed finite precision".to_owned(),
-                        ));
-                    }
-                    let inv_sum = 1.0 / sum_w;
-                    if !inv_sum.is_finite() || inv_sum <= 0.0 {
-                        return Err(SoError::NumericalInstability(
-                            "FeOlsModel: active weight sum underflowed reciprocal precision"
-                                .to_owned(),
-                        ));
-                    }
-                    let raw_act: Vec<f64> = act_idx.iter().map(|&i| w[i]).collect();
-                    let (norm_opt, scale) = normalize_active_weights(&raw_act);
-                    if let Some(norm_w) = norm_opt {
-                        let norm_sum: f64 = norm_w.iter().sum();
-                        (scale, Some(norm_w), 1.0 / norm_sum)
-                    } else {
-                        let subset = if n_act < n_input { Some(raw_act) } else { None };
-                        (1.0, subset, inv_sum)
-                    }
-                } else {
-                    (1.0, None, 1.0 / (n_act as f64))
-                };
-                let x_t = Mat::from_fn(n_act, p, |r, c| x[(act_idx[r], c)]);
-                (
-                    PreparedFeState::Unabsorbed {
-                        active_mask: mask,
-                        active_indices: act_idx,
-                        norm_inv_weight_sum,
-                    },
-                    x_t,
-                    vec![0usize; p],
-                    s_w,
-                    act_w_norm,
-                )
+                owned_x_cols = mat_to_col_vecs(x);
+                owned_x_cols.iter().map(Vec::as_slice).collect()
             };
 
+            let (demeaned_x, iters_x, _) = hdfe.demean_slices(&x_col_refs)?;
+            let n_act = hdfe.n_active;
+            let x_t = mat_from_col_vecs(&demeaned_x, n_act);
+            (PreparedFeState::Absorbed(Box::new(hdfe)), x_t, iters_x)
+        } else {
+            let mask: Vec<bool> = match config.weights.as_slice() {
+                Some(w) => w.iter().map(|&wi| wi > 0.0).collect(),
+                None => vec![true; n_input],
+            };
+            let act_idx: Vec<usize> = mask
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &a)| a.then_some(i))
+                .collect();
+            if act_idx.is_empty() {
+                return Err(SoError::InsufficientObservations {
+                    context: "FeOlsModel active sample".to_owned(),
+                    required: 1,
+                    actual: 0,
+                });
+            }
+            let n_act = act_idx.len();
+            let norm_inv_weight_sum = if let Some(w) = config.weights.as_slice() {
+                let sum_w: f64 = act_idx.iter().map(|&i| w[i]).sum();
+                if !sum_w.is_finite() {
+                    return Err(SoError::NumericalInstability(
+                        "FeOlsModel: active weight sum overflowed finite precision".to_owned(),
+                    ));
+                }
+                let inv_sum = 1.0 / sum_w;
+                if !inv_sum.is_finite() || inv_sum <= 0.0 {
+                    return Err(SoError::NumericalInstability(
+                        "FeOlsModel: active weight sum underflowed reciprocal precision".to_owned(),
+                    ));
+                }
+                inv_sum
+            } else {
+                1.0 / (n_act as f64)
+            };
+            let x_t = Mat::from_fn(n_act, p, |r, c| x[(act_idx[r], c)]);
+            (
+                PreparedFeState::Unabsorbed {
+                    active_mask: mask,
+                    active_indices: act_idx,
+                    norm_inv_weight_sum,
+                },
+                x_t,
+                vec![0usize; p],
+            )
+        };
+
         let n_active = fe_state.n_active();
+        let (active_weights_norm, base_weight_scale, n_eff) = equilibrate_active_weights_for_panel(
+            &config.weights,
+            fe_state.active_indices(),
+            n_input,
+        )?;
+        let fe_state = match fe_state {
+            PreparedFeState::Unabsorbed {
+                active_mask,
+                active_indices,
+                ..
+            } => {
+                let norm_inv_weight_sum = match &active_weights_norm {
+                    Some(w) => 1.0 / w.iter().sum::<f64>(),
+                    None => 1.0 / (n_active as f64),
+                };
+                PreparedFeState::Unabsorbed {
+                    active_mask,
+                    active_indices,
+                    norm_inv_weight_sum,
+                }
+            }
+            other => other,
+        };
         let active_indices = fe_state.active_indices();
         let input_weights = config.weights.clone();
-        let active_weights = active_weights_norm.as_deref().or(input_weights.as_deref());
+        let active_weights = active_weights_norm.as_deref();
 
         // Pre-demeaned weighted active column 2-norm scales preserve FE-absorbed / collinear
         // column dropping (`rank < p`) while keeping mixed-scale full-rank designs (e.g. [1e-10, 1e10])
@@ -1959,12 +2063,12 @@ impl FeOlsModel {
         }
 
         let absorbed_dof = fe_state.absorbed_dof();
-        let df_resid = (n_active as f64) - (rank as f64) - (absorbed_dof as f64);
+        let df_resid = n_eff - (rank as f64) - (absorbed_dof as f64);
         if df_resid <= 0.0 {
             return Err(SoError::InsufficientObservations {
                 context: "FeOlsModel residual degrees of freedom".to_owned(),
                 required: rank + absorbed_dof + 1,
-                actual: n_active,
+                actual: n_eff as usize,
             });
         }
 
@@ -1975,7 +2079,7 @@ impl FeOlsModel {
         symmetrize(&mut bread)?;
         let default_active_vcov = config.vcov.subset(active_indices, n_input)?;
         let default_df_resid_vcov = compute_vcov_df_resid(
-            n_active,
+            n_eff,
             rank,
             &fe_state,
             &default_active_vcov,
@@ -2002,6 +2106,10 @@ impl FeOlsModel {
             hat_diag: OnceLock::new(),
             rank,
             df_resid,
+            n_eff,
+            weight_kind,
+            has_zero_weight,
+            has_interior_omission,
             has_constant_x,
             input_weights,
             active_weights_norm,
@@ -2019,11 +2127,12 @@ impl FeOlsModel {
 
     /// Fit a multi-way HDFE OLS / WLS model absorbing arbitrary fixed-effect dimensions `fe_groups`.
     ///
-    /// Delegates directly to [`FeOlsModel::prepare`] + [`PreparedFeOls::fit_outcome`].
+    /// Supports [`MissingPolicy::Raise`] and [`MissingPolicy::Omit`] via `config.missing`
+    /// (rejecting [`MissingPolicy::Propagate`]), and typed observation [`Weights`].
     ///
     /// # Errors
     ///
-    /// Returns [`SoError`] on dimension mismatch, non-finite data, negative weights,
+    /// Returns [`SoError`] on dimension mismatch, non-finite data, negative/invalid weights,
     /// insufficient residual degrees of freedom, or HDFE CG non-convergence.
     pub fn fit(
         y: &[f64],
@@ -2031,7 +2140,95 @@ impl FeOlsModel {
         fe_groups: &[&[usize]],
         config: &FeOlsConfig,
     ) -> SoResult<FeOlsFit> {
-        Self::fit_with_encoding(y, x, fe_groups, config, None)
+        config.missing.validate_for_estimation("FeOlsModel::fit")?;
+        if config.missing == MissingPolicy::Raise {
+            return Self::fit_with_encoding(y, x, fe_groups, config, None, false);
+        }
+
+        // MissingPolicy::Omit: validate dimensions, scan y, X, weights unconditionally for ±Inf,
+        // listwise-omit NaN rows, slice all arrays, and remap active_mask back to n_raw.
+        let n_raw = x.nrows();
+        let p = x.ncols();
+        if n_raw == 0 || p == 0 {
+            return Err(SoError::InvalidInput(format!(
+                "FeOlsModel::fit: design matrix must be non-empty, got {n_raw}x{p}"
+            )));
+        }
+        if y.len() != n_raw {
+            return Err(SoError::DimensionMismatch {
+                context: "FeOlsModel::fit response y".to_owned(),
+                expected: n_raw,
+                actual: y.len(),
+            });
+        }
+        for (dim, grp) in fe_groups.iter().enumerate() {
+            if grp.len() != n_raw {
+                return Err(SoError::DimensionMismatch {
+                    context: format!("FeOlsModel::fit fixed-effect dimension {dim}"),
+                    expected: n_raw,
+                    actual: grp.len(),
+                });
+            }
+        }
+        if let Some(w_raw) = config.weights.as_slice()
+            && w_raw.len() != n_raw
+        {
+            return Err(SoError::DimensionMismatch {
+                context: "FeOlsModel weights".to_owned(),
+                expected: n_raw,
+                actual: w_raw.len(),
+            });
+        }
+        let x_cols: Vec<Vec<f64>> = (0..p)
+            .map(|j| (0..n_raw).map(|i| x[(i, j)]).collect())
+            .collect();
+        let mut scan_cols: Vec<(&str, &[f64])> = Vec::with_capacity(p + 2);
+        scan_cols.push(("y", y));
+        for col in &x_cols {
+            scan_cols.push(("x", col.as_slice()));
+        }
+        if let Some(w_raw) = config.weights.as_slice() {
+            scan_cols.push(("weights", w_raw));
+        }
+        let kept_rows = config.missing.listwise_kept_rows(n_raw, &scan_cols)?;
+        let has_interior = MissingPolicy::has_interior_omission(&kept_rows);
+        let weights_kept = config.weights.select_rows(&kept_rows)?;
+
+        if kept_rows.len() == n_raw {
+            let mut cfg_sub = config.clone();
+            cfg_sub.weights = weights_kept;
+            cfg_sub.missing = MissingPolicy::Raise;
+            return Self::fit_with_encoding(y, x, fe_groups, &cfg_sub, None, false);
+        }
+
+        let n_sub = kept_rows.len();
+        let y_sub: Vec<f64> = kept_rows.iter().map(|&i| y[i]).collect();
+        let x_sub = Mat::from_fn(n_sub, p, |r, c| x[(kept_rows[r], c)]);
+        let fe_sub: Vec<Vec<usize>> = fe_groups
+            .iter()
+            .map(|g| kept_rows.iter().map(|&i| g[i]).collect())
+            .collect();
+        let fe_sub_refs: Vec<&[usize]> = fe_sub.iter().map(Vec::as_slice).collect();
+        let mut cfg_sub = config.clone();
+        cfg_sub.weights = weights_kept;
+        cfg_sub.missing = MissingPolicy::Raise;
+        cfg_sub.vcov = config.vcov.subset(&kept_rows, n_raw)?;
+
+        let mut fit = Self::fit_with_encoding(
+            &y_sub,
+            x_sub.as_ref(),
+            &fe_sub_refs,
+            &cfg_sub,
+            None,
+            has_interior,
+        )?;
+        let mut full_mask = vec![false; n_raw];
+        for (&orig_i, &is_act) in kept_rows.iter().zip(fit.active_mask.iter()) {
+            full_mask[orig_i] = is_act;
+        }
+        fit.n_obs_input = n_raw;
+        fit.active_mask = full_mask;
+        Ok(fit)
     }
 
     /// Fit multiple outcomes `ys` on a shared regressor matrix `x` and fixed effects `fe_groups`.
@@ -2063,7 +2260,23 @@ impl FeOlsModel {
                 "FeOlsModel::fit_multi requires at least one outcome".to_owned(),
             ));
         }
-        config.validate()?;
+        if !config.alpha.is_finite() || config.alpha <= 0.0 || config.alpha >= 1.0 {
+            return Err(SoError::InvalidInput(format!(
+                "FeOlsConfig alpha must be in (0, 1), got {}",
+                config.alpha
+            )));
+        }
+        if !config.hdfe_tol.is_finite() || config.hdfe_tol <= 0.0 {
+            return Err(SoError::InvalidInput(format!(
+                "FeOlsConfig hdfe_tol must be finite and positive, got {}",
+                config.hdfe_tol
+            )));
+        }
+        if config.hdfe_max_iter == 0 {
+            return Err(SoError::InvalidInput(
+                "FeOlsConfig hdfe_max_iter must be >= 1".to_owned(),
+            ));
+        }
         let n_input = x.nrows();
         let p = x.ncols();
         if n_input == 0 || p == 0 {
@@ -2103,22 +2316,14 @@ impl FeOlsModel {
                 prepared.fit_outcomes(ys, None)
             }
             MissingPolicy::Omit => {
-                if let Some(ref w) = config.weights {
-                    if w.len() != n_input {
-                        return Err(SoError::DimensionMismatch {
-                            context: "FeOlsModel weights".to_owned(),
-                            expected: n_input,
-                            actual: w.len(),
-                        });
-                    }
-                    validate_finite_slice("weights", w)?;
-                    for (i, &wi) in w.iter().enumerate() {
-                        if wi < 0.0 {
-                            return Err(SoError::InvalidInput(format!(
-                                "FeOlsModel weight at index {i} must be non-negative, got {wi}"
-                            )));
-                        }
-                    }
+                if let Some(w_raw) = config.weights.as_slice()
+                    && w_raw.len() != n_input
+                {
+                    return Err(SoError::DimensionMismatch {
+                        context: "FeOlsModel weights".to_owned(),
+                        expected: n_input,
+                        actual: w_raw.len(),
+                    });
                 }
 
                 let mut kept_rows = Vec::with_capacity(n_input);
@@ -2148,21 +2353,39 @@ impl FeOlsModel {
                             row_ok = false;
                         }
                     }
+                    if let Some(w_raw) = config.weights.as_slice() {
+                        let wi = w_raw[i];
+                        if wi.is_infinite() {
+                            return Err(SoError::NonFiniteInput {
+                                name: "weights".to_owned(),
+                                index: i,
+                            });
+                        }
+                        if wi.is_nan() {
+                            row_ok = false;
+                        }
+                    }
                     if row_ok {
                         kept_rows.push(i);
                     }
                 }
 
-                if kept_rows.len() == n_input {
-                    let prepared = Self::prepare(x, fe_groups, config)?;
-                    return prepared.fit_outcomes(ys, None);
-                }
                 if kept_rows.is_empty() {
                     return Err(SoError::InsufficientObservations {
                         context: "FeOlsModel::fit_multi common sample".to_owned(),
                         required: 1,
                         actual: 0,
                     });
+                }
+                let has_interior = MissingPolicy::has_interior_omission(&kept_rows);
+                let weights_kept = config.weights.select_rows(&kept_rows)?;
+
+                if kept_rows.len() == n_input {
+                    let mut cfg_ok = config.clone();
+                    cfg_ok.weights = weights_kept;
+                    cfg_ok.missing = MissingPolicy::Raise;
+                    let prepared = Self::prepare_inner(x, fe_groups, &cfg_ok, false)?;
+                    return prepared.fit_outcomes(ys, None);
                 }
 
                 let n_sub = kept_rows.len();
@@ -2179,12 +2402,12 @@ impl FeOlsModel {
                 let fe_sub_refs: Vec<&[usize]> = fe_sub.iter().map(Vec::as_slice).collect();
 
                 let mut cfg_sub = config.clone();
-                if let Some(ref w) = config.weights {
-                    cfg_sub.weights = Some(kept_rows.iter().map(|&i| w[i]).collect());
-                }
+                cfg_sub.weights = weights_kept;
+                cfg_sub.missing = MissingPolicy::Raise;
                 cfg_sub.vcov = config.vcov.subset(&kept_rows, n_input)?;
 
-                let prepared = Self::prepare(x_sub.as_ref(), &fe_sub_refs, &cfg_sub)?;
+                let prepared =
+                    Self::prepare_inner(x_sub.as_ref(), &fe_sub_refs, &cfg_sub, has_interior)?;
                 let mut fits = prepared.fit_outcomes(&ys_sub_refs, None)?;
                 let mut full_mask = vec![false; n_input];
                 if let Some(first) = fits.first() {
@@ -2204,18 +2427,40 @@ impl FeOlsModel {
     /// Fit a multi-way HDFE panel model from an econometric Wilkinson–Rogers formula
     /// (e.g. `"y ~ x1 + x2 | firm + year"`) against a zero-copy [`TableView`].
     ///
+    /// Atomically aligns formula terms, fixed effects, typed `weights`, and cluster/time IDs
+    /// via [`Formula::materialize_with_aux`] under `config.missing`.
+    ///
     /// # Errors
     ///
-    /// Returns [`SoError`] on formula parse/materialization errors or estimation failures.
+    /// Returns [`SoError`] on `MissingPolicy::Propagate`, `±Inf`, formula parse/materialization
+    /// errors, or estimation failures.
     pub fn fit_formula(
         formula: &str,
         table: &TableView<'_>,
         config: &FeOlsConfig,
     ) -> SoResult<FeOlsFit> {
+        config
+            .missing
+            .validate_for_estimation("FeOlsModel::fit_formula")?;
+        let orig_nrows = table.nrows();
+        if let Some(w_raw) = config.weights.as_slice()
+            && w_raw.len() != orig_nrows
+        {
+            return Err(SoError::DimensionMismatch {
+                context: "FeOlsModel::fit_formula weights".to_owned(),
+                expected: orig_nrows,
+                actual: w_raw.len(),
+            });
+        }
         let parsed = Formula::parse(formula)?;
         validate_fe_ols_formula_clauses(&parsed, "FeOlsModel::fit_formula")?;
         parsed.validate_lossless_numeric_i64("FeOlsModel::fit_formula", table)?;
-        let dm = parsed.materialize(table, MissingPolicy::Omit)?;
+
+        let mut aux_numeric: Vec<(&str, &[f64])> = Vec::new();
+        if let Some(w_raw) = config.weights.as_slice() {
+            aux_numeric.push(("weights", w_raw));
+        }
+        let dm = parsed.materialize_with_aux(table, config.missing, &aux_numeric, &[])?;
         let Some(ref y_col) = dm.y else {
             return Err(SoError::FormulaError(
                 "FeOlsModel::fit_formula requires a two-sided formula with a response LHS"
@@ -2225,19 +2470,31 @@ impl FeOlsModel {
         let y_vec = col_to_vec(y_col.as_ref());
         let fe_refs: Vec<&[usize]> = dm.fe_groups.iter().map(|(_, v)| v.as_slice()).collect();
 
+        let has_interior = dm.has_interior_omission();
+        let weights_kept = config.weights.select_rows(&dm.kept_rows)?;
         let mut cfg = config.clone();
         cfg.col_names = Some(dm.col_names.clone());
-        let orig_nrows = table.nrows();
-        if dm.kept_rows.len() != orig_nrows {
-            if let Some(ref w) = config.weights
-                && w.len() == orig_nrows
-            {
-                cfg.weights = Some(dm.kept_rows.iter().map(|&i| w[i]).collect());
-            }
-            cfg.vcov = config.vcov.subset(&dm.kept_rows, orig_nrows)?;
-        }
+        cfg.weights = weights_kept;
+        cfg.missing = MissingPolicy::Raise;
+        cfg.vcov = config.vcov.subset(&dm.kept_rows, orig_nrows)?;
 
-        Self::fit_with_encoding(&y_vec, dm.x.as_ref(), &fe_refs, &cfg, Some(dm.encoding))
+        let mut fit = Self::fit_with_encoding(
+            &y_vec,
+            dm.x.as_ref(),
+            &fe_refs,
+            &cfg,
+            Some(dm.encoding),
+            has_interior,
+        )?;
+        if dm.kept_rows.len() != orig_nrows {
+            let mut full_mask = vec![false; orig_nrows];
+            for (&orig_i, &is_act) in dm.kept_rows.iter().zip(fit.active_mask.iter()) {
+                full_mask[orig_i] = is_act;
+            }
+            fit.n_obs_input = orig_nrows;
+            fit.active_mask = full_mask;
+        }
+        Ok(fit)
     }
 
     fn fit_with_encoding(
@@ -2246,10 +2503,11 @@ impl FeOlsModel {
         fe_groups: &[&[usize]],
         config: &FeOlsConfig,
         encoding: Option<FormulaEncoding>,
+        has_interior_omission: bool,
     ) -> SoResult<FeOlsFit> {
         config.validate()?;
         validate_xy("FeOlsModel::fit", x, y)?;
-        let prepared = Self::prepare(x, fe_groups, config)?;
+        let prepared = Self::prepare_inner(x, fe_groups, config, has_interior_omission)?;
         let mut fit = prepared.fit_outcome(y, None)?;
         fit.encoding = encoding;
         Ok(fit)
@@ -2316,20 +2574,40 @@ impl FeOlsModel {
         config.validate()?;
 
         let orig_nrows = table.nrows();
-        if let Some(ref w) = config.weights
-            && w.len() != orig_nrows
+        if let Some(w_raw) = config.weights.as_slice()
+            && w_raw.len() != orig_nrows
         {
             return Err(SoError::DimensionMismatch {
                 context: "FeOlsModel::estimate_formula weights".to_owned(),
                 expected: orig_nrows,
-                actual: w.len(),
+                actual: w_raw.len(),
             });
         }
 
         let parsed = Formula::parse(formula_fe)?;
         validate_fe_ols_formula_clauses(&parsed, "FeOlsModel::estimate_formula")?;
-        parsed.validate_lossless_numeric_i64("FeOlsModel::estimate_formula", table)?;
-        let dm = parsed.materialize(table, MissingPolicy::Omit)?;
+        // Heed ADR-005 / #100: when formula uses `.` wildcard, exclude auxiliary `unit_col`
+        // from numeric I64 lossless validation so arbitrary 64-bit unit IDs never falsely fail.
+        if parsed.contains_dot() {
+            let mut filtered_cols = Vec::with_capacity(table.ncols());
+            for name in table.column_names() {
+                if name != unit_col
+                    && let Ok(col) = table.column(name)
+                {
+                    filtered_cols.push((name, col));
+                }
+            }
+            let filtered_view = TableView::from_columns(filtered_cols)?;
+            parsed.validate_lossless_numeric_i64("FeOlsModel::estimate_formula", &filtered_view)?;
+        } else {
+            parsed.validate_lossless_numeric_i64("FeOlsModel::estimate_formula", table)?;
+        }
+        let mut aux_numeric: Vec<(&str, &[f64])> = Vec::new();
+        if let Some(w_raw) = config.weights.as_slice() {
+            aux_numeric.push(("weights", w_raw));
+        }
+        let dm =
+            parsed.materialize_with_aux(table, MissingPolicy::Omit, &aux_numeric, &[unit_col])?;
         let Some(ref y_col) = dm.y else {
             return Err(SoError::FormulaError(
                 "FeOlsModel::estimate_formula requires a two-sided formula with a response LHS"
@@ -2362,13 +2640,11 @@ impl FeOlsModel {
         let mut cfg = config.clone();
         cfg.col_names = Some(dm.col_names.clone());
         cfg.vcov = PanelVcovSpec::HC0;
-        if let Some(ref w) = config.weights
-            && dm.kept_rows.len() != orig_nrows
-        {
-            cfg.weights = Some(dm.kept_rows.iter().map(|&i| w[i]).collect());
-        }
+        cfg.weights = config.weights.select_rows(&dm.kept_rows)?;
+        cfg.missing = MissingPolicy::Raise;
 
-        let prepared = Self::prepare(dm.x.as_ref(), &fe_refs, &cfg)?;
+        let prepared =
+            Self::prepare_inner(dm.x.as_ref(), &fe_refs, &cfg, dm.has_interior_omission())?;
         prepared.estimate_outcome(&rows_kept, &y_vec, None, target_col)
     }
 }
@@ -2484,36 +2760,6 @@ fn confirm_loco_col_unit_scaled(
     Ok(u_dist_lo <= dist_in_row_max && u_dist_hi <= dist_in_row_max)
 }
 
-/// Normalize strictly positive active weights by an exact power-of-two scale when
-/// `w_max` lies outside `[2^-20, 2^20]` so `sqrt(w)`, `qr.xtx_pinv()`, and sandwich
-/// scores stay within IEEE-754 normal range without altering mantissa bits.
-fn normalize_active_weights(active_w: &[f64]) -> (Option<Vec<f64>>, f64) {
-    let w_max = inf_norm(active_w);
-    let lo = 2.0_f64.powi(-20);
-    let hi = 2.0_f64.powi(20);
-    if !w_max.is_finite() || w_max == 0.0 || (lo..=hi).contains(&w_max) {
-        return (None, 1.0);
-    }
-    let s_w = so_linalg::exact_pow2_scale(w_max);
-    if !s_w.is_finite() || s_w <= 0.0 {
-        return (None, 1.0);
-    }
-    let mut norm = Vec::with_capacity(active_w.len());
-    let mut norm_sum = 0.0_f64;
-    for &wi in active_w {
-        let wn = wi / s_w;
-        if !wn.is_finite() || wn <= 0.0 {
-            return (None, 1.0);
-        }
-        norm_sum += wn;
-        norm.push(wn);
-    }
-    if !norm_sum.is_finite() || !(1.0 / norm_sum).is_finite() {
-        return (None, 1.0);
-    }
-    (Some(norm), s_w)
-}
-
 /// Verify precondition (P3): `requested_weights` equals `c * prepared_weights` for a single
 /// strictly positive scalar `c > 0` across all `n_obs_input` rows, with identical zero-weight
 /// support. Returns the total effective weight scale `total_scale = c * base_weight_scale`
@@ -2615,14 +2861,14 @@ fn is_compact_fe_nested_in_cluster(fe_compact: &[u32], k_g: usize, cluster: &[us
 /// Compute `df_resid` for covariance finite-sample correction accounting for nested FEs
 /// under one-way or multi-way clustering (matching `fixest` / `reghdfe` / `linearmodels`).
 fn compute_vcov_df_resid(
-    n_active: usize,
+    n_eff: f64,
     rank: usize,
     fe_state: &PreparedFeState,
     active_vcov: &PanelVcovSpec,
     nested_fe_dof_adjust: bool,
 ) -> SoResult<f64> {
     let absorbed_dof = fe_state.absorbed_dof();
-    let base_df = (n_active as f64) - (rank as f64) - (absorbed_dof as f64);
+    let base_df = n_eff - (rank as f64) - (absorbed_dof as f64);
     let PreparedFeState::Absorbed(hdfe) = fe_state else {
         return Ok(base_df);
     };
@@ -2656,7 +2902,7 @@ fn compute_vcov_df_resid(
         hdfe.absorbed_dof_for_dims(&non_nested_dims)?
     };
 
-    let df_adj = (n_active as f64) - (rank as f64) - (eff_fe_dof as f64);
+    let df_adj = n_eff - (rank as f64) - (eff_fe_dof as f64);
     Ok(df_adj.max(1.0))
 }
 

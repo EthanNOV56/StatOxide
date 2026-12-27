@@ -7941,3 +7941,850 @@ fn hac_small_sample_correction_scaling_and_df_resid_guard() -> so_core::SoResult
 
     Ok(())
 }
+
+#[test]
+fn adr005_linear_15digit_fixtures_and_invariances() {
+    use so_core::{MissingPolicy, WeightKind, Weights};
+    use so_linalg::{mat_ref_col_major, mat_ref_row_major, mat_to_row_major};
+
+    let x_rows: [[f64; 2]; 6] = [
+        [1.0, 0.0],
+        [1.0, 1.0],
+        [1.0, 2.0],
+        [1.0, 3.0],
+        [1.0, 4.0],
+        [1.0, 99.0],
+    ];
+    let x = Mat::from_fn(6, 2, |i, j| x_rows[i][j]);
+    let y = vec![1.2, 2.1, 2.9, 4.2, 5.1, -500.0];
+    let fw = vec![2.0, 1.0, 3.0, 2.0, 1.0, 0.0];
+    let aw = vec![0.5, 1.5, 2.0, 0.8, 1.2, 0.0];
+
+    // 1. Frequency OLS: 15-digit fixtures + exact row-replication identity across Homoskedastic & HC0..HC4.
+    let w_freq = Weights::frequency(fw.clone()).expect("valid frequency weights");
+    let fit_f =
+        OlsModel::fit_with_options(x.as_ref(), &y, &w_freq, MissingPolicy::Raise, None, None)
+            .expect("freq OLS fit");
+    assert_eq!(fit_f.weight_kind, WeightKind::Frequency);
+    assert_eq!(fit_f.n_active, 5);
+    assert!((fit_f.n_eff - 9.0).abs() <= 1e-14);
+    assert!((fit_f.df_resid - 7.0).abs() <= 1e-14);
+    assert_eq!(fit_f.hat_diag[5], 0.0);
+    assert!((fit_f.coefficients[0] - 1.105_970_149_253_732_4).abs() <= 1e-12);
+    assert!((fit_f.coefficients[1] - 0.985_074_626_865_671_2).abs() <= 1e-12);
+    assert!((fit_f.sigma - 0.147_473_390_321_368).abs() <= 1e-12);
+    assert!((fit_f.std_errors[0] - 0.087_339_398_030_886_93).abs() <= 1e-12);
+    assert!((fit_f.std_errors[1] - 0.038_219_281_653_619_65).abs() <= 1e-12);
+
+    // Expanded unweighted dataset matching fw = [2,1,3,2,1,0].
+    let mut x_exp_rows = Vec::new();
+    let mut y_exp = Vec::new();
+    let mut cl_exp = Vec::new();
+    let cl_comp = vec![0usize, 0, 1, 1, 2, 99];
+    for i in 0..6 {
+        let reps = fw[i] as usize;
+        for _ in 0..reps {
+            x_exp_rows.push(x_rows[i]);
+            y_exp.push(y[i]);
+            cl_exp.push(cl_comp[i]);
+        }
+    }
+    let x_exp = Mat::from_fn(y_exp.len(), 2, |i, j| x_exp_rows[i][j]);
+    let fit_exp = OlsModel::fit(x_exp.as_ref(), &y_exp, None).expect("expanded OLS");
+    assert!((fit_f.log_likelihood - fit_exp.log_likelihood).abs() <= 1e-12);
+    assert!((fit_f.aic - fit_exp.aic).abs() <= 1e-12);
+    assert!((fit_f.bic - fit_exp.bic).abs() <= 1e-12);
+
+    for kind in [
+        VcovKind::HC0,
+        VcovKind::HC1,
+        VcovKind::HC2,
+        VcovKind::HC3,
+        VcovKind::HC4,
+    ] {
+        let req_f = VcovRequest::new(kind, 0.0);
+        let f_opt = OlsModel::fit_with_options(
+            x.as_ref(),
+            &y,
+            &w_freq,
+            MissingPolicy::Raise,
+            Some(&req_f),
+            None,
+        )
+        .expect("freq HC fit");
+        let f_wv = fit_f.with_vcov(x.as_ref(), &req_f).expect("freq with_vcov");
+        let e_wv = fit_exp
+            .with_vcov(x_exp.as_ref(), &VcovRequest::new(kind, fit_exp.df_resid))
+            .expect("expanded HC");
+        for j in 0..2 {
+            assert!(
+                (f_opt.std_errors[j] - e_wv.std_errors[j]).abs() <= 1e-12,
+                "freq {kind} SE mismatch at {j}: {} vs {}",
+                f_opt.std_errors[j],
+                e_wv.std_errors[j]
+            );
+            assert!((f_wv.std_errors[j] - e_wv.std_errors[j]).abs() <= 1e-12);
+        }
+        if kind == VcovKind::HC3 {
+            assert!((f_opt.std_errors[0] - 0.080_832_929_500_050_89).abs() <= 1e-12);
+            assert!((f_opt.std_errors[1] - 0.034_344_254_051_826_25).abs() <= 1e-12);
+        }
+    }
+    // Clustered frequency weights vs expanded (including dead cluster 99 with w=0).
+    let req_cl_f = VcovRequest::new(
+        VcovKind::Clustered {
+            groups: 3,
+            small_sample_correction: true,
+        },
+        0.0,
+    )
+    .with_cluster(ClusterSpec::OneWay(&cl_comp));
+    let f_cl = OlsModel::fit_with_options(
+        x.as_ref(),
+        &y,
+        &w_freq,
+        MissingPolicy::Raise,
+        Some(&req_cl_f),
+        None,
+    )
+    .expect("freq clustered");
+    let e_cl = fit_exp
+        .with_vcov(
+            x_exp.as_ref(),
+            &VcovRequest::new(
+                VcovKind::Clustered {
+                    groups: 3,
+                    small_sample_correction: true,
+                },
+                fit_exp.df_resid,
+            )
+            .with_cluster(ClusterSpec::OneWay(&cl_exp)),
+        )
+        .expect("expanded clustered");
+    for j in 0..2 {
+        assert!((f_cl.std_errors[j] - e_cl.std_errors[j]).abs() <= 1e-12);
+    }
+
+    // 2. Analytic WLS: 15-digit fixtures + scale invariance (7.5, 1e120, dyadic 0-ULP 8.0).
+    let w_an = Weights::analytic(aw.clone()).expect("valid analytic weights");
+    let fit_a = WlsModel::fit_weighted(x.as_ref(), &y, &w_an, MissingPolicy::Raise, None, None)
+        .expect("analytic WLS");
+    assert_eq!(fit_a.n_active, 5);
+    assert!((fit_a.df_resid - 3.0).abs() <= 1e-14);
+    assert!((fit_a.coefficients[0] - 1.052_300_868_600_997_8).abs() <= 1e-12);
+    assert!((fit_a.coefficients[1] - 1.001_275_180_188_504_7).abs() <= 1e-12);
+    assert!((fit_a.log_likelihood - 3.399_576_395_356_001).abs() <= 1e-12);
+    assert!((fit_a.std_errors[0] - 0.133_705_247_528_481_17).abs() <= 1e-12);
+    assert!((fit_a.std_errors[1] - 0.054_660_909_453_481_86).abs() <= 1e-12);
+
+    let fit_a_hc2 = fit_a
+        .with_vcov(x.as_ref(), &VcovRequest::new(VcovKind::HC2, 0.0))
+        .expect("analytic HC2");
+    assert!((fit_a_hc2.std_errors[0] - 0.106_343_425_071_002_13).abs() <= 1e-12);
+    assert!((fit_a_hc2.std_errors[1] - 0.033_429_900_636_153_545).abs() <= 1e-12);
+
+    let fit_a_hc3 = fit_a
+        .with_vcov(x.as_ref(), &VcovRequest::new(VcovKind::HC3, 0.0))
+        .expect("analytic HC3");
+    assert!((fit_a_hc3.std_errors[0] - 0.135_939_745_085_366_27).abs() <= 1e-12);
+    assert!((fit_a_hc3.std_errors[1] - 0.047_123_306_090_063_05).abs() <= 1e-12);
+
+    // Scale invariance: w -> 7.5*w, w -> 1e120*w, dyadic w -> 8.0*w (0 ULP!).
+    let x_pred = Mat::from_fn(2, 2, |i, j| if j == 0 { 1.0 } else { (i + 1) as f64 });
+    let pred_a = fit_a
+        .predict_with_intervals(x_pred.as_ref(), 0.05)
+        .expect("predict_with_intervals");
+    for &c in &[7.5_f64, 1e120_f64, 8.0_f64] {
+        let w_sc = Weights::analytic(aw.iter().map(|&v| v * c).collect()).expect("scaled weights");
+        let fit_s = WlsModel::fit_weighted(x.as_ref(), &y, &w_sc, MissingPolicy::Raise, None, None)
+            .expect("scaled analytic WLS");
+        let pred_s = fit_s
+            .predict_with_intervals(x_pred.as_ref(), 0.05)
+            .expect("scaled predict");
+        for j in 0..2 {
+            if c == 8.0 {
+                assert_eq!(
+                    fit_s.coefficients[j].to_bits(),
+                    fit_a.coefficients[j].to_bits()
+                );
+                assert_eq!(fit_s.std_errors[j].to_bits(), fit_a.std_errors[j].to_bits());
+            } else {
+                assert!((fit_s.coefficients[j] - fit_a.coefficients[j]).abs() <= 1e-13);
+                assert!((fit_s.std_errors[j] - fit_a.std_errors[j]).abs() <= 1e-13);
+            }
+        }
+        assert!((fit_s.log_likelihood - fit_a.log_likelihood).abs() <= 1e-12);
+        assert!((fit_s.aic - fit_a.aic).abs() <= 1e-12);
+        assert!((fit_s.bic - fit_a.bic).abs() <= 1e-12);
+        for i in 0..2 {
+            assert!((pred_s.se_obs[i] - pred_a.se_obs[i]).abs() <= 1e-13);
+        }
+    }
+
+    // 3. Sampling weights: normalized sigma^2, None in FitDiagnostics, scale-invariant HC1.
+    let w_samp = Weights::sampling(aw.clone()).expect("sampling weights");
+    let fit_p = WlsModel::fit_weighted(
+        x.as_ref(),
+        &y,
+        &w_samp,
+        MissingPolicy::Raise,
+        Some(&VcovRequest::new(VcovKind::HC1, 0.0)),
+        None,
+    )
+    .expect("sampling HC1");
+    let diag_p = fit_p.diagnostics();
+    assert!(diag_p.log_likelihood.is_none());
+    assert!(diag_p.aic.is_none());
+    assert!(diag_p.bic.is_none());
+    let w_samp_8 =
+        Weights::sampling(aw.iter().map(|&v| v * 8.0).collect()).expect("scaled pweight");
+    let fit_p8 = WlsModel::fit_weighted(
+        x.as_ref(),
+        &y,
+        &w_samp_8,
+        MissingPolicy::Raise,
+        Some(&VcovRequest::new(VcovKind::HC1, 0.0)),
+        None,
+    )
+    .expect("scaled sampling HC1");
+    assert_eq!(fit_p.sigma.to_bits(), fit_p8.sigma.to_bits());
+    for j in 0..2 {
+        assert_eq!(
+            fit_p.coefficients[j].to_bits(),
+            fit_p8.coefficients[j].to_bits()
+        );
+        assert_eq!(
+            fit_p.std_errors[j].to_bits(),
+            fit_p8.std_errors[j].to_bits()
+        );
+    }
+
+    // 4. RowMajor == ColMajor parity for weighted WLS.
+    let x_row_buf = mat_to_row_major(x.as_ref());
+    let x_row = mat_ref_row_major(&x_row_buf, 6, 2).expect("row major view");
+    let x_ref = x.as_ref();
+    let x_col_buf: Vec<f64> = (0..2)
+        .flat_map(|j| (0..6).map(move |i| x_ref[(i, j)]))
+        .collect();
+    let x_col = mat_ref_col_major(&x_col_buf, 6, 2).expect("col major view");
+    let fit_rm = WlsModel::fit_weighted(x_row, &y, &w_an, MissingPolicy::Raise, None, None)
+        .expect("row major WLS");
+    let fit_cm = WlsModel::fit_weighted(x_col, &y, &w_an, MissingPolicy::Raise, None, None)
+        .expect("col major WLS");
+    for j in 0..2 {
+        assert!((fit_rm.coefficients[j] - fit_cm.coefficients[j]).abs() <= 1e-13);
+        assert!((fit_rm.std_errors[j] - fit_cm.std_errors[j]).abs() <= 1e-13);
+    }
+}
+
+#[test]
+fn adr005_glm_15digit_fixtures_and_refusals() {
+    use so_core::{MissingPolicy, Weights};
+    use so_linalg::{mat_ref_row_major, mat_to_row_major};
+
+    let x_rows: [[f64; 2]; 6] = [
+        [1.0, 0.0],
+        [1.0, 1.0],
+        [1.0, 2.0],
+        [1.0, 3.0],
+        [1.0, 4.0],
+        [1.0, 99.0],
+    ];
+    let x = Mat::from_fn(6, 2, |i, j| x_rows[i][j]);
+    let y_pos = vec![1.0, 3.0, 2.0, 6.0, 8.0, 999.0];
+    let fw = vec![2.0, 1.0, 3.0, 2.0, 1.0, 0.0];
+    let aw = vec![0.5, 1.5, 2.0, 0.8, 1.2, 0.0];
+
+    // 1. Gamma(log) Frequency 15-digit fixture + exact row-replication identity.
+    let cfg_gf = GlmConfig::new(GlmFamily::Gamma)
+        .with_link(GlmLink::Log)
+        .with_weights(Weights::frequency(fw.clone()).expect("fw"));
+    let fit_gf = GlmModel::fit(x.as_ref(), &y_pos, &cfg_gf, None).expect("Gamma freq fit");
+    assert!((fit_gf.coefficients[0] - 0.071_299_366_594_706_2).abs() <= 1e-9);
+    assert!((fit_gf.coefficients[1] - 0.506_620_337_768_670_4).abs() <= 1e-9);
+    assert!((fit_gf.std_errors[0] - 0.211_168_784_710_080_5).abs() <= 1e-9);
+    assert!((fit_gf.std_errors[1] - 0.092_406_398_959_069_84).abs() <= 1e-9);
+    assert!((fit_gf.scale - 0.127_135_367_132_232).abs() <= 1e-9);
+
+    let mut x_exp_rows = Vec::new();
+    let mut y_exp = Vec::new();
+    for i in 0..6 {
+        for _ in 0..(fw[i] as usize) {
+            x_exp_rows.push(x_rows[i]);
+            y_exp.push(y_pos[i]);
+        }
+    }
+    let x_exp = Mat::from_fn(y_exp.len(), 2, |i, j| x_exp_rows[i][j]);
+    for (family, link) in [
+        (GlmFamily::Gaussian, GlmLink::Identity),
+        (GlmFamily::Poisson, GlmLink::Log),
+        (GlmFamily::Gamma, GlmLink::Log),
+        (GlmFamily::InverseGaussian, GlmLink::Log),
+    ] {
+        let cf = GlmConfig::new(family)
+            .with_link(link)
+            .with_weights(Weights::frequency(fw.clone()).expect("fw"));
+        let ce = GlmConfig::new(family).with_link(link);
+        let ff = GlmModel::fit(x.as_ref(), &y_pos, &cf, None).expect("freq GLM");
+        let fe = GlmModel::fit(x_exp.as_ref(), &y_exp, &ce, None).expect("expanded GLM");
+        for j in 0..2 {
+            assert!((ff.coefficients[j] - fe.coefficients[j]).abs() <= 1e-9);
+            assert!((ff.std_errors[j] - fe.std_errors[j]).abs() <= 1e-9);
+        }
+        assert!((ff.log_likelihood - fe.log_likelihood).abs() <= 1e-9);
+        assert!((ff.aic - fe.aic).abs() <= 1e-9);
+        assert!((ff.bic - fe.bic).abs() <= 1e-9);
+    }
+
+    // 2. Gamma(log) Analytic 15-digit SE + scale invariance (7.5, 1e120, dyadic 8.0) + RowMajor parity.
+    let cfg_ga = GlmConfig::new(GlmFamily::Gamma)
+        .with_link(GlmLink::Log)
+        .with_weights(Weights::analytic(aw.clone()).expect("aw"));
+    let fit_ga = GlmModel::fit(x.as_ref(), &y_pos, &cfg_ga, None).expect("Gamma analytic");
+    assert!((fit_ga.std_errors[0] - 0.375_234_220_573_918_5).abs() <= 1e-9);
+    assert!((fit_ga.std_errors[1] - 0.153_401_935_479_531_04).abs() <= 1e-9);
+
+    let x_row_buf = mat_to_row_major(x.as_ref());
+    let x_row = mat_ref_row_major(&x_row_buf, 6, 2).expect("row major");
+    let fit_ga_rm = GlmModel::fit(x_row, &y_pos, &cfg_ga, None).expect("row major Gamma");
+    for j in 0..2 {
+        assert!((fit_ga_rm.coefficients[j] - fit_ga.coefficients[j]).abs() <= 1e-12);
+        assert!((fit_ga_rm.std_errors[j] - fit_ga.std_errors[j]).abs() <= 1e-12);
+    }
+
+    for &c in &[7.5_f64, 1e120_f64, 8.0_f64] {
+        let cfg_sc = GlmConfig::new(GlmFamily::Gamma)
+            .with_link(GlmLink::Log)
+            .with_weights(Weights::analytic(aw.iter().map(|&v| v * c).collect()).expect("scaled"));
+        let fit_sc = GlmModel::fit(x.as_ref(), &y_pos, &cfg_sc, None).expect("scaled Gamma");
+        for j in 0..2 {
+            assert!((fit_sc.coefficients[j] - fit_ga.coefficients[j]).abs() <= 1e-12);
+            assert!((fit_sc.std_errors[j] - fit_ga.std_errors[j]).abs() <= 1e-12);
+        }
+    }
+
+    // 3. Mandatory GLM refusals.
+    // 3a. Analytic + fixed-dispersion (Poisson/Binomial/Fixed) + Homoskedastic -> InvalidInput; HC0 succeeds.
+    let cfg_pois_bad = GlmConfig::new(GlmFamily::Poisson)
+        .with_link(GlmLink::Log)
+        .with_weights(Weights::analytic(aw.clone()).expect("aw"));
+    assert!(matches!(
+        GlmModel::fit(x.as_ref(), &y_pos, &cfg_pois_bad, None),
+        Err(SoError::InvalidInput(_))
+    ));
+    let mut cfg_pois_hc0 = cfg_pois_bad.clone();
+    cfg_pois_hc0.vcov_kind = VcovKind::HC0;
+    assert!(GlmModel::fit(x.as_ref(), &y_pos, &cfg_pois_hc0, None).is_ok());
+
+    let mut cfg_fixed_bad = GlmConfig::new(GlmFamily::Gaussian)
+        .with_weights(Weights::analytic(aw.clone()).expect("aw"));
+    cfg_fixed_bad.scale_method = ScaleMethod::Fixed(1.0);
+    assert!(matches!(
+        GlmModel::fit(x.as_ref(), &y_pos, &cfg_fixed_bad, None),
+        Err(SoError::InvalidInput(_))
+    ));
+
+    // 3b. Mutual exclusion: both non-Uniform weights AND Some(prior_weights) -> InvalidInput.
+    let cfg_both = GlmConfig::new(GlmFamily::Gaussian)
+        .with_weights(Weights::analytic(aw.clone()).expect("aw"))
+        .with_prior_weights(vec![1.0; 6]);
+    assert!(matches!(
+        GlmModel::fit(x.as_ref(), &y_pos, &cfg_both, None),
+        Err(SoError::InvalidInput(_))
+    ));
+
+    // 3c. Sampling + Homoskedastic -> InvalidInput; Sampling + HC2 -> UnsupportedOperation; Sampling + HC1 -> Ok with None diagnostics.
+    let cfg_samp_hom = GlmConfig::new(GlmFamily::Poisson)
+        .with_link(GlmLink::Log)
+        .with_weights(Weights::sampling(aw.clone()).expect("pw"));
+    assert!(matches!(
+        GlmModel::fit(x.as_ref(), &y_pos, &cfg_samp_hom, None),
+        Err(SoError::InvalidInput(_))
+    ));
+    let mut cfg_samp_hc2 = cfg_samp_hom.clone();
+    cfg_samp_hc2.vcov_kind = VcovKind::HC2;
+    assert!(matches!(
+        GlmModel::fit(x.as_ref(), &y_pos, &cfg_samp_hc2, None),
+        Err(SoError::UnsupportedOperation(_))
+    ));
+    let mut cfg_samp_hc1 = cfg_samp_hom;
+    cfg_samp_hc1.vcov_kind = VcovKind::HC1;
+    let fit_sp = GlmModel::fit(x.as_ref(), &y_pos, &cfg_samp_hc1, None).expect("sampling HC1 GLM");
+    assert!(fit_sp.diagnostics().log_likelihood.is_none());
+    assert!(fit_sp.diagnostics().aic.is_none());
+    assert!(fit_sp.diagnostics().bic.is_none());
+
+    // 3d. MissingPolicy::Propagate rejected.
+    let cfg_prop = GlmConfig::new(GlmFamily::Gaussian).with_missing(MissingPolicy::Propagate);
+    assert!(matches!(
+        GlmModel::fit(x.as_ref(), &y_pos, &cfg_prop, None),
+        Err(SoError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn adr005_missing_policy_and_vcov_refusal_matrix() {
+    use so_core::{MissingPolicy, Table, Weights};
+
+    let x = Mat::from_fn(6, 2, |i, j| if j == 0 { 1.0 } else { i as f64 });
+    let y = vec![1.0, 2.1, 2.9, 4.2, 5.0, 6.1];
+    let aw = vec![1.0, 2.0, 1.5, 0.5, 1.0, 2.0];
+
+    // Propagate rejected.
+    assert!(matches!(
+        OlsModel::fit_with_options(
+            x.as_ref(),
+            &y,
+            &Weights::Uniform,
+            MissingPolicy::Propagate,
+            None,
+            None,
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+
+    // +-Inf rejected under Omit (in y, X, weights).
+    let mut y_inf = y.clone();
+    y_inf[2] = f64::INFINITY;
+    assert!(matches!(
+        OlsModel::fit_with_options(
+            x.as_ref(),
+            &y_inf,
+            &Weights::Uniform,
+            MissingPolicy::Omit,
+            None,
+            None,
+        ),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+    let mut w_inf = aw.clone();
+    w_inf[1] = f64::NEG_INFINITY;
+    assert!(matches!(
+        OlsModel::fit_with_options(
+            x.as_ref(),
+            &y,
+            &Weights::Analytic(w_inf),
+            MissingPolicy::Omit,
+            None,
+            None,
+        ),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+
+    // All-zero retained weights after Omit -> InvalidInput.
+    let mut y_nan = y.clone();
+    y_nan[0] = f64::NAN;
+    y_nan[1] = f64::NAN;
+    let w_zero_rest = Weights::Analytic(vec![1.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+    assert!(matches!(
+        OlsModel::fit_with_options(
+            x.as_ref(),
+            &y_nan,
+            &w_zero_rest,
+            MissingPolicy::Omit,
+            None,
+            None,
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+
+    // Interior-gapped Omit + HAC -> InvalidInput; leading-only Omit + HAC -> Ok.
+    let mut y_mid = y.clone();
+    y_mid[2] = f64::NAN;
+    let hac_req = VcovRequest::new(VcovKind::hac(HacKernel::Bartlett, Some(1)), 0.0);
+    assert!(matches!(
+        OlsModel::fit_with_options(
+            x.as_ref(),
+            &y_mid,
+            &Weights::Uniform,
+            MissingPolicy::Omit,
+            Some(&hac_req),
+            None,
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+    let mut y_lead = y.clone();
+    y_lead[0] = f64::NAN;
+    assert!(
+        OlsModel::fit_with_options(
+            x.as_ref(),
+            &y_lead,
+            &Weights::Uniform,
+            MissingPolicy::Omit,
+            Some(&hac_req),
+            None,
+        )
+        .is_ok()
+    );
+
+    // Zero-weight Analytic + HAC -> InvalidInput.
+    let w_has_zero = Weights::analytic(vec![1.0, 2.0, 0.0, 1.0, 1.0, 1.0]).expect("w");
+    assert!(matches!(
+        OlsModel::fit_with_options(
+            x.as_ref(),
+            &y,
+            &w_has_zero,
+            MissingPolicy::Raise,
+            Some(&hac_req),
+            None,
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+
+    // Sampling + Homoskedastic -> InvalidInput; Sampling + HC2/HC3/HC4/HAC -> UnsupportedOperation.
+    let w_s = Weights::sampling(aw.clone()).expect("s");
+    assert!(matches!(
+        OlsModel::fit_with_options(x.as_ref(), &y, &w_s, MissingPolicy::Raise, None, None),
+        Err(SoError::InvalidInput(_))
+    ));
+    for bad_kind in [
+        VcovKind::HC2,
+        VcovKind::HC3,
+        VcovKind::HC4,
+        VcovKind::hac(HacKernel::Bartlett, Some(1)),
+    ] {
+        assert!(matches!(
+            OlsModel::fit_with_options(
+                x.as_ref(),
+                &y,
+                &w_s,
+                MissingPolicy::Raise,
+                Some(&VcovRequest::new(bad_kind, 0.0)),
+                None,
+            ),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+    }
+
+    // Frequency + HAC / Bootstrap -> UnsupportedOperation.
+    let w_f = Weights::frequency(vec![1.0, 2.0, 1.0, 2.0, 1.0, 1.0]).expect("f");
+    for bad_kind in [
+        VcovKind::hac(HacKernel::Bartlett, Some(1)),
+        VcovKind::Bootstrap {
+            n_boot: 50,
+            seed: 1,
+        },
+    ] {
+        assert!(matches!(
+            OlsModel::fit_with_options(
+                x.as_ref(),
+                &y,
+                &w_f,
+                MissingPolicy::Raise,
+                Some(&VcovRequest::new(bad_kind, 0.0)),
+                None,
+            ),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+    }
+
+    // Formula finite-input domain error log(-2.0) refused even under MissingPolicy::Omit.
+    let tbl = Table::from_columns([
+        ("y".to_owned(), so_core::OwnedColumn::F64(y)),
+        (
+            "x".to_owned(),
+            so_core::OwnedColumn::F64(vec![1.0, -2.0, 3.0, 4.0, 5.0, 6.0]),
+        ),
+    ])
+    .expect("table");
+    assert!(
+        OlsModel::fit_formula_weighted(
+            "y ~ log(x)",
+            &tbl.as_view(),
+            &Weights::Uniform,
+            MissingPolicy::Omit,
+            None,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn adr005_round2_audit_regressions() {
+    use so_core::{MissingPolicy, Weights};
+
+    // S5(a): Weighted active-row VIF excludes w=0 dead rows, matches Frequency row replication,
+    // and is scale-invariant under Analytic weights.
+    let x_base_rows = [
+        [1.0, 0.0, 0.1],
+        [1.0, 1.0, 0.9],
+        [1.0, 2.0, 2.3],
+        [1.0, 3.0, 2.8],
+        [1.0, 4.0, 4.2],
+        [1.0, 5.0, 4.7],
+    ];
+    let y_base = vec![1.1, 2.3, 3.0, 4.4, 5.2, 6.1];
+    let fw_base = vec![2.0, 1.0, 3.0, 2.0, 1.0, 2.0];
+    let aw_base = vec![0.5, 1.5, 2.0, 0.8, 1.2, 0.9];
+
+    let x_pad = Mat::from_fn(7, 3, |i, j| {
+        if i < 6 {
+            x_base_rows[i][j]
+        } else if j == 0 {
+            1.0
+        } else {
+            1e7
+        }
+    });
+    let mut y_pad = y_base.clone();
+    y_pad.push(-1e7);
+    let mut fw_pad = fw_base.clone();
+    fw_pad.push(0.0);
+    let mut aw_pad = aw_base.clone();
+    aw_pad.push(0.0);
+
+    let x_base = Mat::from_fn(6, 3, |i, j| x_base_rows[i][j]);
+    let mut x_exp_rows = Vec::new();
+    let mut y_exp = Vec::new();
+    for i in 0..6 {
+        for _ in 0..(fw_base[i] as usize) {
+            x_exp_rows.push(x_base_rows[i]);
+            y_exp.push(y_base[i]);
+        }
+    }
+    let x_exp = Mat::from_fn(y_exp.len(), 3, |i, j| x_exp_rows[i][j]);
+
+    let fit_exp = OlsModel::fit(x_exp.as_ref(), &y_exp, None).expect("expanded OLS");
+    let fit_f_clean = OlsModel::fit_with_options(
+        x_base.as_ref(),
+        &y_base,
+        &Weights::frequency(fw_base.clone()).expect("fw"),
+        MissingPolicy::Raise,
+        None,
+        None,
+    )
+    .expect("freq clean");
+    let fit_f_pad = OlsModel::fit_with_options(
+        x_pad.as_ref(),
+        &y_pad,
+        &Weights::frequency(fw_pad).expect("fw_pad"),
+        MissingPolicy::Raise,
+        None,
+        None,
+    )
+    .expect("freq pad");
+    for j in 0..3 {
+        assert!(
+            (fit_f_clean.vif[j] - fit_exp.vif[j]).abs() <= 1e-11,
+            "S5(a) freq VIF mismatch at {j}: {} vs {}",
+            fit_f_clean.vif[j],
+            fit_exp.vif[j]
+        );
+        assert_eq!(
+            fit_f_pad.vif[j].to_bits(),
+            fit_f_clean.vif[j].to_bits(),
+            "S5(a) w=0 dead row corrupted VIF at {j}"
+        );
+    }
+
+    let fit_a_clean = WlsModel::fit_weighted(
+        x_base.as_ref(),
+        &y_base,
+        &Weights::analytic(aw_base.clone()).expect("aw"),
+        MissingPolicy::Raise,
+        None,
+        None,
+    )
+    .expect("analytic clean");
+    let fit_a_pad = WlsModel::fit_weighted(
+        x_pad.as_ref(),
+        &y_pad,
+        &Weights::analytic(aw_pad).expect("aw_pad"),
+        MissingPolicy::Raise,
+        None,
+        None,
+    )
+    .expect("analytic pad");
+    let fit_a_scaled = WlsModel::fit_weighted(
+        x_base.as_ref(),
+        &y_base,
+        &Weights::analytic(aw_base.iter().map(|&v| v * 1e120).collect()).expect("aw_1e120"),
+        MissingPolicy::Raise,
+        None,
+        None,
+    )
+    .expect("analytic 1e120");
+    for j in 0..3 {
+        assert_eq!(fit_a_pad.vif[j].to_bits(), fit_a_clean.vif[j].to_bits());
+        assert!((fit_a_scaled.vif[j] - fit_a_clean.vif[j]).abs() <= 1e-11);
+    }
+
+    // S5(b): dfbetas & covratio under Frequency match row-expanded unweighted values.
+    let dfb_f = dfbetas(x_pad.as_ref(), &fit_f_pad).expect("dfbetas freq");
+    let dfb_e = dfbetas(x_exp.as_ref(), &fit_exp).expect("dfbetas exp");
+    let cov_f = covratio(&fit_f_pad).expect("covratio freq");
+    let cov_e = covratio(&fit_exp).expect("covratio exp");
+    let mut exp_row = 0usize;
+    for i in 0..6 {
+        for j in 0..3 {
+            assert!(
+                (dfb_f[(i, j)] - dfb_e[(exp_row, j)]).abs() <= 1e-11,
+                "S5(b) freq dfbetas mismatch at ({i},{j}): {} vs {}",
+                dfb_f[(i, j)],
+                dfb_e[(exp_row, j)]
+            );
+        }
+        assert!((cov_f[i] - cov_e[exp_row]).abs() <= 1e-11);
+        exp_row += fw_base[i] as usize;
+    }
+    for j in 0..3 {
+        assert_eq!(dfb_f[(6, j)], 0.0);
+    }
+
+    // S5(c): anova_lm_nested rejects Sampling, rejects mismatched/non-proportional weights,
+    // matches row-expanded Frequency, and stays invariant under Analytic rescaling.
+    let x_small = Mat::from_fn(6, 2, |i, j| x_base_rows[i][j]);
+    let x_small_exp = Mat::from_fn(y_exp.len(), 2, |i, j| x_exp_rows[i][j]);
+    let m0_f = OlsModel::fit_with_options(
+        x_small.as_ref(),
+        &y_base,
+        &Weights::frequency(fw_base.clone()).expect("fw"),
+        MissingPolicy::Raise,
+        None,
+        None,
+    )
+    .expect("m0 freq");
+    let m0_e = OlsModel::fit(x_small_exp.as_ref(), &y_exp, None).expect("m0 exp");
+    let an_f = anova_lm_nested(&[&m0_f, &fit_f_clean]).expect("anova freq");
+    let an_e = anova_lm_nested(&[&m0_e, &fit_exp]).expect("anova exp");
+    assert!((an_f.rows[1].f_statistic.unwrap() - an_e.rows[1].f_statistic.unwrap()).abs() <= 1e-11);
+    assert!((an_f.rows[1].p_value.unwrap() - an_e.rows[1].p_value.unwrap()).abs() <= 1e-11);
+
+    let m0_a = WlsModel::fit_weighted(
+        x_small.as_ref(),
+        &y_base,
+        &Weights::analytic(aw_base.clone()).expect("aw"),
+        MissingPolicy::Raise,
+        None,
+        None,
+    )
+    .expect("m0 analytic");
+    let an_a1 = anova_lm_nested(&[&m0_a, &fit_a_clean]).expect("anova analytic");
+    let an_a2 = anova_lm_nested(&[&m0_a, &fit_a_scaled]).expect("anova proportional analytic");
+    assert!(
+        (an_a1.rows[1].f_statistic.unwrap() - an_a2.rows[1].f_statistic.unwrap()).abs() <= 1e-11
+    );
+
+    let m0_s = WlsModel::fit_weighted(
+        x_small.as_ref(),
+        &y_base,
+        &Weights::sampling(aw_base.clone()).expect("pw"),
+        MissingPolicy::Raise,
+        Some(&VcovRequest::new(VcovKind::HC1, 0.0)),
+        None,
+    )
+    .expect("m0 sampling");
+    let m1_s = WlsModel::fit_weighted(
+        x_base.as_ref(),
+        &y_base,
+        &Weights::sampling(aw_base.clone()).expect("pw"),
+        MissingPolicy::Raise,
+        Some(&VcovRequest::new(VcovKind::HC1, 0.0)),
+        None,
+    )
+    .expect("m1 sampling");
+    assert!(matches!(
+        anova_lm_nested(&[&m0_s, &m1_s]),
+        Err(SoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        anova_lm_nested(&[&m0_a, &fit_f_clean]),
+        Err(SoError::InvalidInput(_))
+    ));
+    let aw_diff = vec![1.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+    let m1_diff = WlsModel::fit_weighted(
+        x_base.as_ref(),
+        &y_base,
+        &Weights::analytic(aw_diff).expect("aw_diff"),
+        MissingPolicy::Raise,
+        None,
+        None,
+    )
+    .expect("m1 diff");
+    assert!(matches!(
+        anova_lm_nested(&[&m0_a, &m1_diff]),
+        Err(SoError::InvalidInput(_))
+    ));
+
+    // M1: predict_with_intervals_weighted rejects new_weights on non-Analytic fits.
+    let x_new = Mat::from_fn(2, 3, |i, j| x_base_rows[i][j]);
+    let nw = [1.0, 2.0];
+    assert!(
+        fit_a_clean
+            .predict_with_intervals_weighted(x_new.as_ref(), 0.05, Some(&nw))
+            .is_ok()
+    );
+    assert!(matches!(
+        fit_f_clean.predict_with_intervals_weighted(x_new.as_ref(), 0.05, Some(&nw)),
+        Err(SoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        m1_s.predict_with_intervals_weighted(x_new.as_ref(), 0.05, Some(&nw)),
+        Err(SoError::InvalidInput(_))
+    ));
+    let fit_u = OlsModel::fit(x_base.as_ref(), &y_base, None).expect("uniform OLS");
+    assert!(matches!(
+        fit_u.predict_with_intervals_weighted(x_new.as_ref(), 0.05, Some(&nw)),
+        Err(SoError::InvalidInput(_))
+    ));
+
+    // S6: GlmFit AME & MEM weight by active weights, exclude w=0 dead rows, and include offset.
+    let xb_rows = [
+        [1.0, -2.0],
+        [1.0, -1.0],
+        [1.0, 0.0],
+        [1.0, 1.0],
+        [1.0, 2.0],
+        [1.0, 99.0],
+    ];
+    let xb = Mat::from_fn(6, 2, |i, j| xb_rows[i][j]);
+    let yb = vec![0.0, 1.0, 0.0, 1.0, 1.0, 0.0];
+    let fwb = vec![3.0, 2.0, 4.0, 2.0, 3.0, 0.0];
+    let offb = vec![-0.2, 0.1, 0.0, 0.3, -0.1, 50.0];
+    let mut xb_exp_rows = Vec::new();
+    let mut yb_exp = Vec::new();
+    let mut offb_exp = Vec::new();
+    for i in 0..6 {
+        for _ in 0..(fwb[i] as usize) {
+            xb_exp_rows.push(xb_rows[i]);
+            yb_exp.push(yb[i]);
+            offb_exp.push(offb[i]);
+        }
+    }
+    let xb_exp = Mat::from_fn(yb_exp.len(), 2, |i, j| xb_exp_rows[i][j]);
+    let cfg_bf = GlmConfig::new(GlmFamily::Binomial)
+        .with_link(GlmLink::Logit)
+        .with_weights(Weights::frequency(fwb).expect("fwb"))
+        .with_offset(offb);
+    let cfg_be = GlmConfig::new(GlmFamily::Binomial)
+        .with_link(GlmLink::Logit)
+        .with_offset(offb_exp);
+    let fit_bf = GlmModel::fit(xb.as_ref(), &yb, &cfg_bf, None).expect("binom freq");
+    let fit_be = GlmModel::fit(xb_exp.as_ref(), &yb_exp, &cfg_be, None).expect("binom exp");
+    let ame_f = fit_bf.average_marginal_effects(xb.as_ref()).expect("ame f");
+    let ame_e = fit_be
+        .average_marginal_effects(xb_exp.as_ref())
+        .expect("ame e");
+    let mem_f = fit_bf
+        .marginal_effects_at_means(xb.as_ref())
+        .expect("mem f");
+    let mem_e = fit_be
+        .marginal_effects_at_means(xb_exp.as_ref())
+        .expect("mem e");
+    for j in 0..2 {
+        assert!(
+            (ame_f.effects[j] - ame_e.effects[j]).abs() <= 1e-10,
+            "S6 AME effect mismatch at {j}: {} vs {}",
+            ame_f.effects[j],
+            ame_e.effects[j]
+        );
+        assert!((ame_f.std_errors[j] - ame_e.std_errors[j]).abs() <= 1e-10);
+        assert!(
+            (mem_f.effects[j] - mem_e.effects[j]).abs() <= 1e-10,
+            "S6 MEM effect mismatch at {j}: {} vs {}",
+            mem_f.effects[j],
+            mem_e.effects[j]
+        );
+        assert!((mem_f.std_errors[j] - mem_e.std_errors[j]).abs() <= 1e-10);
+    }
+}

@@ -13,9 +13,9 @@ use numpy::{PyArray1, PyArray2, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
-use so_core::{ColumnView, HacKernel, MissingPolicy, Table, VcovKind};
+use so_core::{HacKernel, MissingPolicy, Table, VcovKind, WeightKind};
 use so_formula::Formula;
-use so_linalg::{Mat, MatRef};
+use so_linalg::{Mat, MatRef, col_to_vec};
 use so_optim::{CoordinateDescentConfig, GramSufficientStats, IpmConfig, OptimConfig};
 use so_reg::{
     BetaLink, BetaRegConfig, BetaRegModel, BinaryChoiceFit, ClusterSpec, DebiasedLasso,
@@ -39,7 +39,9 @@ use crate::numpy_bridge::{
     vec_usize_to_pyarray1, vec_vec_f64_to_pyarray2,
 };
 use crate::{
-    conf_int_to_dict, conf_ints_to_pylist, hypothesis_test_to_dict, parse_hac_kernel, so_err_to_py,
+    conf_int_to_dict, conf_ints_to_pylist, hypothesis_test_to_dict, parse_deferred_clusters,
+    parse_deferred_time_ids, parse_hac_kernel, parse_typed_weights, so_err_to_py,
+    validate_lossless_i64_excluding,
 };
 
 // ============================================================================
@@ -334,104 +336,6 @@ fn beta_link_name(link: BetaLink) -> &'static str {
         BetaLink::Logit => "logit",
         BetaLink::Probit => "probit",
         BetaLink::Cloglog => "cloglog",
-    }
-}
-
-fn extract_table_id_col(table: &Table, col_name: &str) -> PyResult<Vec<usize>> {
-    let view = table.as_view();
-    let col = view.column(col_name).map_err(so_err_to_py)?;
-    match col {
-        ColumnView::I64(vals) => vals
-            .iter()
-            .map(|&v| {
-                usize::try_from(v).map_err(|_| {
-                    PyValueError::new_err(format!(
-                        "id column `{col_name}` must contain non-negative integers, got {v}"
-                    ))
-                })
-            })
-            .collect(),
-        ColumnView::Categorical { codes, .. } => codes
-            .iter()
-            .map(|&c| {
-                usize::try_from(c).map_err(|_| {
-                    PyValueError::new_err(format!(
-                        "categorical id column `{col_name}` contains missing code {c}"
-                    ))
-                })
-            })
-            .collect(),
-        ColumnView::F64(vals) => vals
-            .iter()
-            .map(|&v| {
-                if !v.is_finite() || v < 0.0 || v.fract() != 0.0 {
-                    Err(PyValueError::new_err(format!(
-                        "id column `{col_name}` must contain non-negative integer values, got {v}"
-                    )))
-                } else {
-                    Ok(v as usize)
-                }
-            })
-            .collect(),
-        ColumnView::Bool(vals) => Ok(vals.iter().map(|&b| usize::from(b)).collect()),
-    }
-}
-
-fn extract_clusters_with_table(
-    obj: &Bound<'_, PyAny>,
-    table: Option<&Table>,
-) -> PyResult<Vec<Vec<usize>>> {
-    if let Some(tbl) = table {
-        if let Ok(name) = obj.extract::<String>() {
-            return Ok(vec![extract_table_id_col(tbl, &name)?]);
-        }
-        if let Ok(names) = obj.extract::<Vec<String>>() {
-            if names.is_empty() {
-                return Err(PyValueError::new_err(
-                    "clusters column name list must not be empty",
-                ));
-            }
-            let mut ways = Vec::with_capacity(names.len());
-            for name in &names {
-                ways.push(extract_table_id_col(tbl, name)?);
-            }
-            return Ok(ways);
-        }
-    }
-    extract_cluster_ways(obj)
-}
-
-fn extract_time_ids_with_table(
-    obj: &Bound<'_, PyAny>,
-    table: Option<&Table>,
-) -> PyResult<Vec<usize>> {
-    if let Some(tbl) = table
-        && let Ok(name) = obj.extract::<String>()
-    {
-        return extract_table_id_col(tbl, &name);
-    }
-    extract_usize_vec(obj)
-}
-
-fn subset_cluster_ways(
-    ways: &[Vec<usize>],
-    kept_rows: &[usize],
-    table_nrows: usize,
-) -> Vec<Vec<usize>> {
-    if kept_rows.len() < table_nrows && ways.iter().all(|w| w.len() == table_nrows) {
-        ways.iter()
-            .map(|w| kept_rows.iter().map(|&r| w[r]).collect())
-            .collect()
-    } else {
-        ways.to_vec()
-    }
-}
-
-fn subset_time_ids(tids: &[usize], kept_rows: &[usize], table_nrows: usize) -> Vec<usize> {
-    if kept_rows.len() < table_nrows && tids.len() == table_nrows {
-        kept_rows.iter().map(|&r| tids[r]).collect()
-    } else {
-        tids.to_vec()
     }
 }
 
@@ -818,6 +722,43 @@ fn rlm_fit_to_dict<'py>(
     Ok(out)
 }
 
+/// Build a [`VcovRequest`] borrowing optional cluster/time slices for linear models.
+fn build_linear_vcov_request<'a>(
+    vcov_kind: VcovKind,
+    cluster_ways: Option<&'a [Vec<usize>]>,
+    ways_refs: &'a mut Vec<&'a [usize]>,
+    time_ids: Option<&'a [usize]>,
+    hac_lags: Option<usize>,
+    clip_psd: bool,
+) -> so_core::SoResult<VcovRequest<'a>> {
+    let mut req = VcovRequest::new(vcov_kind, 0.0).with_clip_psd(clip_psd);
+    if matches!(vcov_kind, VcovKind::Clustered { .. }) {
+        let ways = cluster_ways.ok_or_else(|| {
+            so_core::SoError::InvalidInput(
+                "vcov_kind='clustered' requires `clusters` array(s)".to_owned(),
+            )
+        })?;
+        if ways.len() == 1 {
+            req = req.with_cluster(ClusterSpec::OneWay(&ways[0]));
+        } else {
+            ways_refs.clear();
+            ways_refs.extend(ways.iter().map(Vec::as_slice));
+            req = req.with_cluster(ClusterSpec::MultiWay(ways_refs.clone()));
+        }
+    } else if matches!(vcov_kind, VcovKind::DriscollKraay { .. }) {
+        let tids = time_ids.ok_or_else(|| {
+            so_core::SoError::InvalidInput(
+                "vcov_kind='driscoll_kraay' requires `time_ids` array".to_owned(),
+            )
+        })?;
+        req = req.with_cluster(ClusterSpec::DriscollKraay {
+            time_ids: tids,
+            lags: hac_lags,
+        });
+    }
+    Ok(req)
+}
+
 /// Apply a requested covariance estimator (`HC0`–`HC4`, `HAC`, `Clustered`, `DriscollKraay`,
 /// `Bootstrap`) to a fitted [`LinearFit`].
 fn apply_linear_vcov(
@@ -832,45 +773,26 @@ fn apply_linear_vcov(
     if matches!(vcov_kind, VcovKind::Homoskedastic) {
         return Ok(fit);
     }
-    let mut req = VcovRequest::new(vcov_kind, fit.df_resid).with_clip_psd(clip_psd);
-    let ways_refs: Vec<&[usize]>;
-    if matches!(vcov_kind, VcovKind::Clustered { .. }) {
-        let ways = cluster_ways.ok_or_else(|| {
-            so_core::SoError::InvalidInput(
-                "vcov_kind='clustered' requires `clusters` array(s)".to_owned(),
-            )
-        })?;
-        if ways.len() == 1 {
-            req = req.with_cluster(ClusterSpec::OneWay(&ways[0]));
-        } else {
-            ways_refs = ways.iter().map(Vec::as_slice).collect();
-            req = req.with_cluster(ClusterSpec::MultiWay(ways_refs));
-        }
-    } else if matches!(vcov_kind, VcovKind::DriscollKraay { .. }) {
-        let tids = time_ids.ok_or_else(|| {
-            so_core::SoError::InvalidInput(
-                "vcov_kind='driscoll_kraay' requires `time_ids` array".to_owned(),
-            )
-        })?;
-        req = req.with_cluster(ClusterSpec::DriscollKraay {
-            time_ids: tids,
-            lags: hac_lags,
-        });
-    }
+    let mut ways_refs = Vec::new();
+    let mut req = build_linear_vcov_request(
+        vcov_kind,
+        cluster_ways,
+        &mut ways_refs,
+        time_ids,
+        hac_lags,
+        clip_psd,
+    )?;
+    req.df_resid = fit.df_resid;
     fit.with_vcov(x, &req)
 }
 
-// ============================================================================
-// 1. Linear models & unified covariance / wild cluster bootstrap
-// ============================================================================
-
 /// Fit Ordinary Least Squares (OLS) via column-pivoted QR with optional robust/HAC/cluster SEs,
-/// out-of-sample prediction intervals, and linear Wald F-tests.
+/// typed weights, missing-value policy, out-of-sample prediction intervals, and linear Wald F-tests.
 #[pyfunction]
-#[pyo3(signature = (x, y, vcov_kind = "homoskedastic", clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = None, clip_psd = true, n_boot = 500, seed = 42, col_names = None, x_new = None, pred_alpha = 0.05, wald_r = None, wald_q = None))]
+#[pyo3(signature = (x, y, vcov_kind = "homoskedastic", clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = None, clip_psd = true, n_boot = 500, seed = 42, col_names = None, x_new = None, pred_alpha = 0.05, wald_r = None, wald_q = None, weights = None, weight_type = None, missing = None))]
 #[allow(
     clippy::too_many_arguments,
-    reason = "matches unified OLS + sandwich/HAC/cluster/Driscoll-Kraay covariance, prediction, and Wald surface"
+    reason = "matches unified OLS + sandwich/HAC/cluster/Driscoll-Kraay covariance, typed weights, missing policy, prediction, and Wald surface"
 )]
 fn fit_ols<'py>(
     py: Python<'py>,
@@ -890,6 +812,9 @@ fn fit_ols<'py>(
     pred_alpha: f64,
     wald_r: Option<&Bound<'py, PyAny>>,
     wald_q: Option<&Bound<'py, PyAny>>,
+    weights: Option<&Bound<'py, PyAny>>,
+    weight_type: Option<&str>,
+    missing: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
@@ -902,6 +827,15 @@ fn fit_ols<'py>(
     let xnref = match &xnh {
         Some(h) => Some(h.as_mat_ref()?),
         None => None,
+    };
+    let weights_vec = match weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let typed_weights = parse_typed_weights(weights_vec, weight_type)?;
+    let policy = match missing {
+        Some(m) => parse_missing_policy(m)?,
+        None => MissingPolicy::Raise,
     };
     let wald_spec = match wald_r {
         Some(r_obj) => {
@@ -937,16 +871,36 @@ fn fit_ols<'py>(
 
     let outputs = py
         .detach(|| -> so_core::SoResult<LinearOutputs> {
-            let base = OlsModel::fit(xref, ys, col_names.as_deref())?;
-            let fit = apply_linear_vcov(
-                base,
-                xref,
-                kind,
-                cluster_ways.as_deref(),
-                tids.as_deref(),
-                hac_lags,
-                clip_psd,
-            )?;
+            let fit = if typed_weights.is_uniform() && policy == MissingPolicy::Raise {
+                let base = OlsModel::fit(xref, ys, col_names.as_deref())?;
+                apply_linear_vcov(
+                    base,
+                    xref,
+                    kind,
+                    cluster_ways.as_deref(),
+                    tids.as_deref(),
+                    hac_lags,
+                    clip_psd,
+                )?
+            } else {
+                let mut ways_refs = Vec::new();
+                let req = build_linear_vcov_request(
+                    kind,
+                    cluster_ways.as_deref(),
+                    &mut ways_refs,
+                    tids.as_deref(),
+                    hac_lags,
+                    clip_psd,
+                )?;
+                OlsModel::fit_with_options(
+                    xref,
+                    ys,
+                    &typed_weights,
+                    policy,
+                    Some(&req),
+                    col_names.as_deref(),
+                )?
+            };
             let predictions = match xnref {
                 Some(xn) => Some(fit.predict_with_intervals(xn, pred_alpha)?),
                 None => None,
@@ -976,10 +930,10 @@ fn fit_ols<'py>(
 
 /// Fit OLS directly from a Wilkinson-Rogers formula and Polars/PyArrow/Pandas table or dict.
 #[pyfunction]
-#[pyo3(signature = (formula, data, vcov_kind = "homoskedastic", missing = "omit", clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = None, clip_psd = true, x_new = None, pred_alpha = 0.05, wald_r = None, wald_q = None))]
+#[pyo3(signature = (formula, data, vcov_kind = "homoskedastic", missing = "omit", clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = None, clip_psd = true, x_new = None, pred_alpha = 0.05, wald_r = None, wald_q = None, weights = None, weight_type = None))]
 #[allow(
     clippy::too_many_arguments,
-    reason = "matches formula OLS + covariance, prediction, and Wald configuration surface"
+    reason = "matches formula OLS + covariance, typed weights, prediction, and Wald configuration surface"
 )]
 fn fit_ols_formula<'py>(
     py: Python<'py>,
@@ -997,9 +951,16 @@ fn fit_ols_formula<'py>(
     pred_alpha: f64,
     wald_r: Option<&Bound<'py, PyAny>>,
     wald_q: Option<&Bound<'py, PyAny>>,
+    weights: Option<&Bound<'py, PyAny>>,
+    weight_type: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let policy = parse_missing_policy(missing)?;
     let table = extract_table(py, data)?;
+    let weights_vec = match weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let typed_weights = parse_typed_weights(weights_vec, weight_type)?;
     let pred_in = match x_new {
         Some(xn) => Some(extract_formula_pred_input(py, xn)?),
         None => None,
@@ -1024,22 +985,20 @@ fn fit_ols_formula<'py>(
         }
         None => None,
     };
-    let raw_cluster_ways = match clusters {
-        Some(c) => Some(extract_clusters_with_table(c, Some(&table))?),
+    let deferred_clusters = match clusters {
+        Some(c) => Some(parse_deferred_clusters(c, &table, extract_cluster_ways)?),
         None => None,
     };
-    let raw_tids = match time_ids {
-        Some(t) => Some(extract_time_ids_with_table(t, Some(&table))?),
+    let deferred_tids = match time_ids {
+        Some(t) => Some(parse_deferred_time_ids(t, &table, extract_usize_vec)?),
         None => None,
     };
     let kernel = parse_hac_kernel(hac_kernel)?;
-    let table_nrows = table.nrows();
-    let prelim_n_groups = count_first_way_groups(raw_cluster_ways.as_deref());
     let prelim_kind = parse_vcov_kind(
         vcov_kind,
         kernel,
         hac_lags,
-        prelim_n_groups,
+        0,
         small_sample_correction,
         500,
         42,
@@ -1047,42 +1006,141 @@ fn fit_ols_formula<'py>(
 
     let outputs = py
         .detach(|| -> so_core::SoResult<LinearOutputs> {
+            policy.validate_for_estimation("OlsModel::fit_formula")?;
             let view = table.as_view();
-            let base = OlsModel::fit_formula(formula, &view, policy)?;
-            let fit = if matches!(prelim_kind, VcovKind::Homoskedastic) {
-                base
-            } else {
-                let dm = Formula::parse(formula)?.materialize(&view, policy)?;
-                let aligned_clusters = raw_cluster_ways
-                    .as_deref()
-                    .map(|w| subset_cluster_ways(w, &dm.kept_rows, table_nrows));
-                let aligned_tids = raw_tids
-                    .as_deref()
-                    .map(|t| subset_time_ids(t, &dm.kept_rows, table_nrows));
-                let eff_kind = match prelim_kind {
+            let orig_nrows = view.nrows();
+            if let Some(w_raw) = typed_weights.as_slice()
+                && w_raw.len() != orig_nrows
+            {
+                return Err(so_core::SoError::DimensionMismatch {
+                    context: "OlsModel::fit_formula weights".to_owned(),
+                    expected: orig_nrows,
+                    actual: w_raw.len(),
+                });
+            }
+            let mut aux_table_cols: Vec<&str> = Vec::new();
+            if let Some(ref dc) = deferred_clusters {
+                aux_table_cols.extend(dc.table_col_names().iter().map(String::as_str));
+            }
+            if let Some(ref dt) = deferred_tids
+                && let Some(name) = dt.table_col_name()
+            {
+                aux_table_cols.push(name);
+            }
+
+            let (fit, enc_for_pred) = if aux_table_cols.is_empty() {
+                let raw_cluster_ways = match &deferred_clusters {
+                    Some(dc) => Some(dc.resolve_on_rows(
+                        &view,
+                        &(0..orig_nrows).collect::<Vec<_>>(),
+                        orig_nrows,
+                    )?),
+                    None => None,
+                };
+                let raw_tids = match &deferred_tids {
+                    Some(dt) => Some(dt.resolve_on_rows(
+                        &view,
+                        &(0..orig_nrows).collect::<Vec<_>>(),
+                        orig_nrows,
+                    )?),
+                    None => None,
+                };
+                let kind_eff = match prelim_kind {
                     VcovKind::Clustered {
                         small_sample_correction: ssc,
                         ..
                     } => VcovKind::Clustered {
-                        groups: count_first_way_groups(aligned_clusters.as_deref()),
+                        groups: count_first_way_groups(raw_cluster_ways.as_deref()),
                         small_sample_correction: ssc,
                     },
                     other => other,
                 };
-                apply_linear_vcov(
-                    base,
-                    dm.x.as_ref(),
-                    eff_kind,
-                    aligned_clusters.as_deref(),
-                    aligned_tids.as_deref(),
+                let mut ways_refs = Vec::new();
+                let req = build_linear_vcov_request(
+                    kind_eff,
+                    raw_cluster_ways.as_deref(),
+                    &mut ways_refs,
+                    raw_tids.as_deref(),
+                    hac_lags,
+                    clip_psd,
+                )?;
+                let fit = OlsModel::fit_formula_weighted(
+                    formula,
+                    &view,
+                    &typed_weights,
+                    policy,
+                    Some(&req),
+                )?;
+                let enc = fit.encoding.clone();
+                (fit, enc)
+            } else {
+                let parsed = Formula::parse(formula)?;
+                validate_lossless_i64_excluding(
+                    &parsed,
+                    "OlsModel::fit_formula",
+                    &view,
+                    &aux_table_cols,
+                )?;
+                let mut aux_numeric: Vec<(&str, &[f64])> = Vec::new();
+                if let Some(w_raw) = typed_weights.as_slice() {
+                    aux_numeric.push(("weights", w_raw));
+                }
+                let dm =
+                    parsed.materialize_with_aux(&view, policy, &aux_numeric, &aux_table_cols)?;
+                let Some(ref y_col) = dm.y else {
+                    return Err(so_core::SoError::FormulaError(
+                        "OlsModel::fit_formula requires a response LHS".to_owned(),
+                    ));
+                };
+                let y_vec = col_to_vec(y_col.as_ref());
+                let has_interior = dm.has_interior_omission();
+                let weights_kept = typed_weights.select_rows(&dm.kept_rows)?;
+                let kept_clusters = match &deferred_clusters {
+                    Some(dc) => Some(dc.resolve_on_rows(&view, &dm.kept_rows, orig_nrows)?),
+                    None => None,
+                };
+                let kept_tids = match &deferred_tids {
+                    Some(dt) => Some(dt.resolve_on_rows(&view, &dm.kept_rows, orig_nrows)?),
+                    None => None,
+                };
+                let kind_eff = match prelim_kind {
+                    VcovKind::Clustered {
+                        small_sample_correction: ssc,
+                        ..
+                    } => VcovKind::Clustered {
+                        groups: count_first_way_groups(kept_clusters.as_deref()),
+                        small_sample_correction: ssc,
+                    },
+                    other => other,
+                };
+                let mut ways_refs = Vec::new();
+                let req = build_linear_vcov_request(
+                    kind_eff,
+                    kept_clusters.as_deref(),
+                    &mut ways_refs,
+                    kept_tids.as_deref(),
                     hac_lags,
                     clip_psd,
                 )?
+                .with_has_interior_omission(has_interior);
+                let mut fit = OlsModel::fit_with_options(
+                    dm.x.as_ref(),
+                    &y_vec,
+                    &weights_kept,
+                    MissingPolicy::Raise,
+                    Some(&req),
+                    Some(&dm.col_names),
+                )?;
+                fit.n_obs_raw = orig_nrows;
+                fit.has_interior_omission = has_interior;
+                let enc = Some(dm.encoding);
+                fit.encoding = enc.clone();
+                (fit, enc)
             };
             let predictions = if let Some(xn) = xn_mat_ref {
                 Some(fit.predict_with_intervals(xn, pred_alpha)?)
             } else if let Some(tbl) = xn_table_ref {
-                let enc = fit.encoding.as_ref().ok_or_else(|| {
+                let enc = enc_for_pred.as_ref().ok_or_else(|| {
                     so_core::SoError::UnsupportedOperation(
                         "fit_ols_formula missing stored formula encoding".to_owned(),
                     )
@@ -1115,12 +1173,13 @@ fn fit_ols_formula<'py>(
     Ok(out)
 }
 
-/// Fit Weighted Least Squares (WLS) with precision weights and optional robust/HAC/cluster SEs.
+/// Fit Weighted Least Squares (WLS) with typed weights (`analytic` default, `frequency`, `sampling`,
+/// or `uniform`), optional missing-value policy, and optional robust/HAC/cluster SEs.
 #[pyfunction]
-#[pyo3(signature = (x, y, weights, col_names = None, vcov_kind = "homoskedastic", clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = None, clip_psd = true, n_boot = 500, seed = 42, x_new = None, pred_alpha = 0.05))]
+#[pyo3(signature = (x, y, weights, col_names = None, vcov_kind = "homoskedastic", clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = None, clip_psd = true, n_boot = 500, seed = 42, x_new = None, pred_alpha = 0.05, weight_type = None, missing = None))]
 #[allow(
     clippy::too_many_arguments,
-    reason = "matches WLS + robust/HAC/cluster covariance and prediction surface"
+    reason = "matches WLS + typed weights + missing policy + robust/HAC/cluster covariance and prediction surface"
 )]
 fn fit_wls<'py>(
     py: Python<'py>,
@@ -1139,6 +1198,8 @@ fn fit_wls<'py>(
     seed: u64,
     x_new: Option<&Bound<'py, PyAny>>,
     pred_alpha: f64,
+    weight_type: Option<&str>,
+    missing: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
@@ -1150,6 +1211,11 @@ fn fit_wls<'py>(
     let xref = xh.as_mat_ref()?;
     let ys = yh.as_slice()?;
     let ws = wh.as_slice()?;
+    let typed_weights = parse_typed_weights(Some(ws.to_vec()), weight_type)?;
+    let policy = match missing {
+        Some(m) => parse_missing_policy(m)?,
+        None => MissingPolicy::Raise,
+    };
     let xnref = match &xnh {
         Some(h) => Some(h.as_mat_ref()?),
         None => None,
@@ -1176,15 +1242,22 @@ fn fit_wls<'py>(
 
     let outputs = py
         .detach(|| -> so_core::SoResult<LinearOutputs> {
-            let base = WlsModel::fit(xref, ys, ws, col_names.as_deref())?;
-            let fit = apply_linear_vcov(
-                base,
-                xref,
+            let mut ways_refs = Vec::new();
+            let req = build_linear_vcov_request(
                 kind,
                 cluster_ways.as_deref(),
+                &mut ways_refs,
                 tids.as_deref(),
                 hac_lags,
                 clip_psd,
+            )?;
+            let fit = WlsModel::fit_weighted(
+                xref,
+                ys,
+                &typed_weights,
+                policy,
+                Some(&req),
+                col_names.as_deref(),
             )?;
             let predictions = match xnref {
                 Some(xn) => Some(fit.predict_with_intervals(xn, pred_alpha)?),
@@ -1501,10 +1574,10 @@ fn ramsey_reset_test<'py>(
 /// Fit a Generalized Linear Model via QR step-halving IRLS with optional clustered/HAC SEs,
 /// AME/MEM marginal effects, and out-of-sample predictions.
 #[pyfunction]
-#[pyo3(signature = (x, y, family = "gaussian", link = None, vcov_kind = "homoskedastic", scale_method = "auto", offset = None, prior_weights = None, nb_alpha = 1.0, tweedie_power = 1.5, col_names = None, compute_ame = true, clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = None, compute_mem = false, x_new = None, offset_new = None, link_power = None))]
+#[pyo3(signature = (x, y, family = "gaussian", link = None, vcov_kind = "homoskedastic", scale_method = "auto", offset = None, prior_weights = None, nb_alpha = 1.0, tweedie_power = 1.5, col_names = None, compute_ame = true, clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = None, compute_mem = false, x_new = None, offset_new = None, link_power = None, weights = None, weight_type = None, missing = None))]
 #[allow(
     clippy::too_many_arguments,
-    reason = "matches GLM family/link/vcov/clusters/scale/offset/weights/marginal-effects/prediction surface"
+    reason = "matches GLM family/link/vcov/clusters/scale/offset/weights/missing/marginal-effects/prediction surface"
 )]
 fn fit_glm<'py>(
     py: Python<'py>,
@@ -1529,6 +1602,9 @@ fn fit_glm<'py>(
     x_new: Option<&Bound<'py, PyAny>>,
     offset_new: Option<&Bound<'py, PyAny>>,
     link_power: Option<f64>,
+    weights: Option<&Bound<'py, PyAny>>,
+    weight_type: Option<&str>,
+    missing: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
@@ -1591,17 +1667,53 @@ fn fit_glm<'py>(
         let ph = Array1F64::extract(pw)?;
         cfg = cfg.with_prior_weights(ph.as_slice()?.to_vec());
     }
+    let weights_vec = match weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    cfg = cfg.with_weights(parse_typed_weights(weights_vec, weight_type)?);
+    let policy = match missing {
+        Some(m) => parse_missing_policy(m)?,
+        None => MissingPolicy::Raise,
+    };
+    cfg = cfg.with_missing(policy);
 
     let outputs = py
         .detach(|| -> so_core::SoResult<GlmOutputs> {
             let f = GlmModel::fit(xref, ys, &cfg, col_names.as_deref())?;
+            let x_me_storage = if (compute_ame || compute_mem) && f.n_obs < xref.nrows() {
+                let n_raw = xref.nrows();
+                let p = xref.ncols();
+                let x_cols: Vec<Vec<f64>> = (0..p)
+                    .map(|j| (0..n_raw).map(|i| xref[(i, j)]).collect())
+                    .collect();
+                let mut scan_cols: Vec<(&str, &[f64])> = Vec::with_capacity(p + 4);
+                scan_cols.push(("y", ys));
+                for col in &x_cols {
+                    scan_cols.push(("x", col.as_slice()));
+                }
+                if let Some(ref off) = cfg.offset {
+                    scan_cols.push(("offset", off.as_slice()));
+                }
+                if let Some(w_raw) = cfg.weights.as_slice() {
+                    scan_cols.push(("weights", w_raw));
+                }
+                if let Some(ref pw) = cfg.prior_weights {
+                    scan_cols.push(("prior_weights", pw.as_slice()));
+                }
+                let kept = policy.listwise_kept_rows(n_raw, &scan_cols)?;
+                Some(Mat::from_fn(kept.len(), p, |r, j| xref[(kept[r], j)]))
+            } else {
+                None
+            };
+            let x_me = x_me_storage.as_ref().map_or(xref, Mat::as_ref);
             let ame = if compute_ame {
-                Some(f.average_marginal_effects(xref)?)
+                Some(f.average_marginal_effects(x_me)?)
             } else {
                 None
             };
             let mem = if compute_mem {
-                Some(f.marginal_effects_at_means(xref)?)
+                Some(f.marginal_effects_at_means(x_me)?)
             } else {
                 None
             };
@@ -1626,10 +1738,10 @@ fn fit_glm<'py>(
 
 /// Fit a GLM directly from a Wilkinson-Rogers formula and Polars/PyArrow/Pandas table or dict.
 #[pyfunction]
-#[pyo3(signature = (formula, data, family = "gaussian", link = None, vcov_kind = "homoskedastic", scale_method = "auto", missing = "omit", nb_alpha = 1.0, tweedie_power = 1.5, compute_ame = true, clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = None, compute_mem = false, x_new = None, offset_new = None, link_power = None))]
+#[pyo3(signature = (formula, data, family = "gaussian", link = None, vcov_kind = "homoskedastic", scale_method = "auto", missing = "omit", nb_alpha = 1.0, tweedie_power = 1.5, compute_ame = true, clusters = None, time_ids = None, hac_lags = None, hac_kernel = "bartlett", small_sample_correction = None, compute_mem = false, x_new = None, offset_new = None, link_power = None, weights = None, weight_type = None, prior_weights = None))]
 #[allow(
     clippy::too_many_arguments,
-    reason = "matches formula GLM + clusters/HAC/marginal-effects/prediction configuration surface"
+    reason = "matches formula GLM + typed weights + clusters/HAC/marginal-effects/prediction configuration surface"
 )]
 fn fit_glm_formula<'py>(
     py: Python<'py>,
@@ -1652,9 +1764,21 @@ fn fit_glm_formula<'py>(
     x_new: Option<&Bound<'py, PyAny>>,
     offset_new: Option<&Bound<'py, PyAny>>,
     link_power: Option<f64>,
+    weights: Option<&Bound<'py, PyAny>>,
+    weight_type: Option<&str>,
+    prior_weights: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let policy = parse_missing_policy(missing)?;
     let table = extract_table(py, data)?;
+    let weights_vec = match weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let typed_weights = parse_typed_weights(weights_vec, weight_type)?;
+    let pw_vec = match prior_weights {
+        Some(pw) => Some(Array1F64::extract(pw)?.as_slice()?.to_vec()),
+        None => None,
+    };
     let pred_in = match x_new {
         Some(xn) => Some(extract_formula_pred_input(py, xn)?),
         None => None,
@@ -1675,16 +1799,15 @@ fn fit_glm_formula<'py>(
         Some(h) => Some(h.as_slice()?),
         None => None,
     };
-    let raw_cluster_ways = match clusters {
-        Some(c) => Some(extract_clusters_with_table(c, Some(&table))?),
+    let deferred_clusters = match clusters {
+        Some(c) => Some(parse_deferred_clusters(c, &table, extract_cluster_ways)?),
         None => None,
     };
-    let raw_tids = match time_ids {
-        Some(t) => Some(extract_time_ids_with_table(t, Some(&table))?),
+    let deferred_tids = match time_ids {
+        Some(t) => Some(parse_deferred_time_ids(t, &table, extract_usize_vec)?),
         None => None,
     };
     let kernel = parse_hac_kernel(hac_kernel)?;
-    let prelim_n_groups = count_first_way_groups(raw_cluster_ways.as_deref());
     let fam = parse_glm_family(family, nb_alpha, tweedie_power)?;
     let mut cfg = GlmConfig::new(fam);
     if let Some(l) = resolve_glm_link(link, link_power)? {
@@ -1694,53 +1817,122 @@ fn fit_glm_formula<'py>(
         vcov_kind,
         kernel,
         hac_lags,
-        prelim_n_groups,
+        0,
         small_sample_correction,
         500,
         42,
     )?;
     cfg.scale_method = parse_scale_method(scale_method)?;
-    let table_nrows = table.nrows();
+    cfg = cfg.with_weights(typed_weights);
+    if let Some(pw) = pw_vec {
+        cfg = cfg.with_prior_weights(pw);
+    }
 
     let outputs = py
         .detach(|| -> so_core::SoResult<GlmOutputs> {
+            policy.validate_for_estimation("GlmModel::fit_formula")?;
             let view = table.as_view();
-            let need_dm =
-                compute_ame || compute_mem || raw_cluster_ways.is_some() || raw_tids.is_some();
-            let dm_opt = if need_dm {
-                Some(Formula::parse(formula)?.materialize(&view, policy)?)
+            let orig_nrows = view.nrows();
+            if let Some(w_raw) = cfg.weights.as_slice()
+                && w_raw.len() != orig_nrows
+            {
+                return Err(so_core::SoError::DimensionMismatch {
+                    context: "GlmModel::fit_formula weights".to_owned(),
+                    expected: orig_nrows,
+                    actual: w_raw.len(),
+                });
+            }
+            if let Some(ref pw) = cfg.prior_weights
+                && pw.len() != orig_nrows
+            {
+                return Err(so_core::SoError::DimensionMismatch {
+                    context: "GlmModel::fit_formula prior_weights".to_owned(),
+                    expected: orig_nrows,
+                    actual: pw.len(),
+                });
+            }
+            let mut aux_table_cols: Vec<&str> = Vec::new();
+            if let Some(ref dc) = deferred_clusters {
+                aux_table_cols.extend(dc.table_col_names().iter().map(String::as_str));
+            }
+            if let Some(ref dt) = deferred_tids
+                && let Some(name) = dt.table_col_name()
+            {
+                aux_table_cols.push(name);
+            }
+
+            let parsed = Formula::parse(formula)?;
+            validate_lossless_i64_excluding(
+                &parsed,
+                "GlmModel::fit_formula",
+                &view,
+                &aux_table_cols,
+            )?;
+            let mut aux_numeric: Vec<(&str, &[f64])> = Vec::new();
+            if let Some(w_raw) = cfg.weights.as_slice() {
+                aux_numeric.push(("weights", w_raw));
+            }
+            if let Some(ref pw) = cfg.prior_weights {
+                aux_numeric.push(("prior_weights", pw.as_slice()));
+            }
+            let dm =
+                parsed.materialize_with_aux(&view, policy, &aux_numeric, &aux_table_cols)?;
+            let Some(ref y_col) = dm.y else {
+                return Err(so_core::SoError::FormulaError(
+                    "GlmModel::fit_formula requires a response LHS".to_owned(),
+                ));
+            };
+            let y_vec = col_to_vec(y_col.as_ref());
+            let has_interior = dm.has_interior_omission();
+            if has_interior && matches!(cfg.vcov_kind, VcovKind::HAC { .. }) {
+                return Err(so_core::SoError::InvalidInput(
+                    "VcovKind::HAC is undefined when interior observations were omitted by MissingPolicy::Omit"
+                        .to_owned(),
+                ));
+            }
+
+            let mut cfg_use = cfg.clone();
+            cfg_use.weights = cfg.weights.select_rows(&dm.kept_rows)?;
+            cfg_use.missing = MissingPolicy::Raise;
+            if let Some(ref pw) = cfg.prior_weights {
+                cfg_use.prior_weights = Some(dm.kept_rows.iter().map(|&r| pw[r]).collect());
+            }
+            if let Some(ref off) = dm.offset {
+                cfg_use.offset = Some(off.clone());
+            }
+            if let Some(ref dc) = deferred_clusters {
+                let ways = dc.resolve_on_rows(&view, &dm.kept_rows, orig_nrows)?;
+                if let VcovKind::Clustered {
+                    small_sample_correction: ssc,
+                    ..
+                } = cfg_use.vcov_kind
+                {
+                    cfg_use.vcov_kind = VcovKind::Clustered {
+                        groups: count_first_way_groups(Some(&ways)),
+                        small_sample_correction: ssc,
+                    };
+                }
+                cfg_use = cfg_use.with_clusters(ways);
+            }
+            if let Some(ref dt) = deferred_tids {
+                let tids = dt.resolve_on_rows(&view, &dm.kept_rows, orig_nrows)?;
+                cfg_use = cfg_use.with_time_ids(tids);
+            }
+
+            let mut f = GlmModel::fit(dm.x.as_ref(), &y_vec, &cfg_use, Some(&dm.col_names))?;
+            f.n_obs_raw = orig_nrows;
+            f.has_interior_omission = has_interior;
+            f.encoding = Some(dm.encoding.clone());
+
+            let ame = if compute_ame {
+                Some(f.average_marginal_effects(dm.x.as_ref())?)
             } else {
                 None
             };
-            let mut eff_cfg = cfg.clone();
-            if let Some(ref dm) = dm_opt {
-                if let Some(ref ways) = raw_cluster_ways {
-                    let aligned = subset_cluster_ways(ways, &dm.kept_rows, table_nrows);
-                    if let VcovKind::Clustered {
-                        small_sample_correction: ssc,
-                        ..
-                    } = eff_cfg.vcov_kind
-                    {
-                        eff_cfg.vcov_kind = VcovKind::Clustered {
-                            groups: count_first_way_groups(Some(&aligned)),
-                            small_sample_correction: ssc,
-                        };
-                    }
-                    eff_cfg = eff_cfg.with_clusters(aligned);
-                }
-                if let Some(ref tids) = raw_tids {
-                    eff_cfg =
-                        eff_cfg.with_time_ids(subset_time_ids(tids, &dm.kept_rows, table_nrows));
-                }
-            }
-            let f = GlmModel::fit_formula(formula, &view, policy, &eff_cfg)?;
-            let ame = match (&dm_opt, compute_ame) {
-                (Some(dm), true) => Some(f.average_marginal_effects(dm.x.as_ref())?),
-                _ => None,
-            };
-            let mem = match (&dm_opt, compute_mem) {
-                (Some(dm), true) => Some(f.marginal_effects_at_means(dm.x.as_ref())?),
-                _ => None,
+            let mem = if compute_mem {
+                Some(f.marginal_effects_at_means(dm.x.as_ref())?)
+            } else {
+                None
             };
             let (pred_mean, pred_linear) = if let Some(xn) = xn_mat_ref {
                 (
@@ -1748,12 +1940,7 @@ fn fit_glm_formula<'py>(
                     Some(f.predict_linear(xn, ons)?),
                 )
             } else if let Some(tbl) = xn_table_ref {
-                let enc = f.encoding.as_ref().ok_or_else(|| {
-                    so_core::SoError::UnsupportedOperation(
-                        "fit_glm_formula missing stored formula encoding".to_owned(),
-                    )
-                })?;
-                let dm_new = enc.transform(&tbl.as_view())?;
+                let dm_new = dm.encoding.transform(&tbl.as_view())?;
                 let off_use = ons.or(dm_new.offset.as_deref());
                 (
                     Some(f.predict_mean(dm_new.x.as_ref(), off_use)?),
@@ -4130,27 +4317,25 @@ fn compute_sandwich_vcov_from_scores<'py>(
 }
 
 /// Exact Belsley-Kuh-Welsch influence diagnostics (`dfbetas`, `covratio`, internal/external
-/// studentized residuals, Cook's distance, DFFITS, leverage diagonal) for OLS or WLS.
+/// studentized residuals, Cook's distance, DFFITS, leverage diagonal) for OLS or weighted OLS/WLS.
 #[pyfunction]
-#[pyo3(signature = (x, y, weights = None))]
+#[pyo3(signature = (x, y, weights = None, weight_type = None))]
 fn ols_influence_diagnostics<'py>(
     py: Python<'py>,
     x: &Bound<'py, PyAny>,
     y: &Bound<'py, PyAny>,
     weights: Option<&Bound<'py, PyAny>>,
+    weight_type: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let xh = Array2F64::extract(x)?;
     let yh = Array1F64::extract(y)?;
-    let wh = match weights {
-        Some(w) => Some(Array1F64::extract(w)?),
+    let weights_vec = match weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
         None => None,
     };
+    let typed_weights = parse_typed_weights(weights_vec, weight_type)?;
     let xref = xh.as_mat_ref()?;
     let ys = yh.as_slice()?;
-    let ws = match &wh {
-        Some(h) => Some(h.as_slice()?),
-        None => None,
-    };
     struct InfluenceOutputs {
         fit: LinearFit,
         dfbetas_mat: Mat<f64>,
@@ -4159,10 +4344,19 @@ fn ols_influence_diagnostics<'py>(
     }
     let res = py
         .detach(|| -> so_core::SoResult<InfluenceOutputs> {
-            let fit = match ws {
-                Some(w) => WlsModel::fit(xref, ys, w, None)?,
-                None => OlsModel::fit(xref, ys, None)?,
+            let hc1_req = VcovRequest::new(VcovKind::HC1, 0.0);
+            let vcov_req = match typed_weights.kind() {
+                WeightKind::Sampling => Some(&hc1_req),
+                WeightKind::Uniform | WeightKind::Frequency | WeightKind::Analytic => None,
             };
+            let fit = OlsModel::fit_with_options(
+                xref,
+                ys,
+                &typed_weights,
+                MissingPolicy::Raise,
+                vcov_req,
+                None,
+            )?;
             let dfbetas_mat = so_reg::dfbetas(xref, &fit)?;
             let covratio_vec = so_reg::covratio(&fit)?;
             let internal_stud = so_reg::internally_studentized_residuals(&fit)?;
