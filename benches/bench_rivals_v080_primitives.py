@@ -1122,6 +1122,228 @@ def bench_a1c_weighted_mean_and_aft_formula(
     return rows
 
 
+def bench_a4a_walnuts_and_mclmc(
+    rng: np.random.Generator, *, threads: int, quick: bool
+) -> list[BenchRow]:
+    """Mature-rival pairs for Wave A4a Bayesian samplers (`sample_walnuts`, `sample_mclmc`)."""
+    rows: list[BenchRow] = []
+    repeats = 2 if quick else 3
+
+    # 1. `bayes.sample_walnuts` (10-D Neal's Funnel) vs `scipy.stats.norm` analytic marginal
+    #    (paired head-to-head against `nutpie.sample` when available, else `scipy.stats.norm`)
+    n_chains_w = 2 if quick else 4
+    n_warmup_w = 150 if quick else 350
+    n_draws_w = 150 if quick else 350
+    w_walnuts = f"bayes.sample_walnuts Neal's Funnel 10-D ({n_chains_w}x({n_warmup_w}+{n_draws_w}))"
+    try:
+        from scipy import stats as sp_stats
+    except ImportError as exc:
+        rows.append(_skip_row(w_walnuts, "scipy.stats.norm / nutpie", str(exc)))
+    else:
+        mb_f = so.bayes.ModelBuilder()
+        v_var = mb_f.normal("v", 0.0, 3.0)
+        mb_f.normal_vec("x", 9, 0.0, (v_var * 0.5).exp())
+        cm_f = mb_f.compile()
+
+        so_med, so_iqr, so_min, so_rss, id_w = _measure_ms(
+            lambda: so.bayes.sample_walnuts(
+                cm_f,
+                n_draws=n_draws_w,
+                n_warmup=n_warmup_w,
+                n_chains=n_chains_w,
+                max_treedepth=8,
+                max_halving_level=9,
+                micro_energy_tol=0.5,
+                mass_matrix="fisher_diag",
+                compute_log_lik=False,
+                seed=808,
+            ),
+            warmup=1,
+            repeats=repeats,
+        )
+        v_flat = np.asarray(id_w.posterior()["v"], dtype=np.float64).ravel()
+        n_div = int(id_w.sample_stats()["n_divergences"])
+        v_ref = sp_stats.norm(loc=0.0, scale=3.0)
+
+        try:
+            import logging
+
+            import nutpie
+            import pymc as pm
+
+            for logger_name in ("pymc", "pytensor", "nutpie", "arviz"):
+                logging.getLogger(logger_name).setLevel(logging.ERROR)
+
+            with pm.Model() as pm_funnel:
+                pm_v = pm.Normal("v", mu=0.0, sigma=3.0)
+                pm.Normal("x", mu=0.0, sigma=pm.math.exp(0.5 * pm_v), shape=9)
+            compiled_np = nutpie.compile_pymc_model(pm_funnel)
+
+            or_med, or_iqr, or_min, or_rss, trace_np = _measure_ms(
+                lambda: nutpie.sample(
+                    compiled_np,
+                    draws=n_draws_w,
+                    tune=n_warmup_w,
+                    chains=n_chains_w,
+                    cores=min(threads, n_chains_w),
+                    seed=808,
+                    progress_bar=False,
+                ),
+                warmup=0,
+                repeats=repeats,
+            )
+            np_v = np.asarray(trace_np.posterior["v"].values, dtype=np.float64).ravel()
+            err_so = max(
+                abs(float(np.mean(v_flat)) - float(v_ref.mean())),
+                abs(float(np.std(v_flat, ddof=1)) - float(v_ref.std())),
+            )
+            err_np = max(
+                abs(float(np.mean(np_v)) - float(v_ref.mean())),
+                abs(float(np.std(np_v, ddof=1)) - float(v_ref.std())),
+            )
+            rows.append(
+                _ok_row(
+                    workload=w_walnuts,
+                    oracle_name="nutpie.sample + scipy.stats.norm(0, 3)",
+                    so_stats=(so_med, so_iqr, so_min, so_rss),
+                    or_stats=(or_med, or_iqr, or_min, or_rss),
+                    max_abs_diff=err_so,
+                    note=f"so_div={n_div}, err_vs_analytic so={err_so:.3f} vs nutpie={err_np:.3f}",
+                )
+            )
+        except ImportError:
+            total_draws = n_chains_w * n_draws_w
+            or_med, or_iqr, or_min, or_rss, v_sp = _measure_ms(
+                lambda: v_ref.rvs(size=total_draws, random_state=808),
+                warmup=1,
+                repeats=repeats,
+            )
+            err_so = max(
+                abs(float(np.mean(v_flat)) - float(v_ref.mean())),
+                abs(float(np.std(v_flat, ddof=1)) - float(v_ref.std())),
+            )
+            rows.append(
+                _ok_row(
+                    workload=w_walnuts,
+                    oracle_name="scipy.stats.norm(0, 3) analytic",
+                    so_stats=(so_med, so_iqr, so_min, so_rss),
+                    or_stats=(or_med, or_iqr, or_min, or_rss),
+                    max_abs_diff=err_so,
+                    note=f"so_div={n_div}, n_sp={len(v_sp)}; max(|Δmean|, |Δsd|) vs N(0,3)",
+                )
+            )
+
+    # 2. `bayes.sample_mclmc` (Anisotropic 16-D Gaussian) vs `scipy.stats.multivariate_normal`
+    #    (paired head-to-head against `nutpie.sample` when available, else `scipy.stats`)
+    dim_m = 16
+    n_chains_m = 2 if quick else 4
+    n_warmup_m = 400 if quick else 800
+    n_draws_m = 600 if quick else 1_200
+    w_mclmc = f"bayes.sample_mclmc Anisotropic {dim_m}-D Gaussian ({n_chains_m}x({n_warmup_m}+{n_draws_m}))"
+    try:
+        from scipy import stats as sp_stats
+    except ImportError as exc:
+        rows.append(_skip_row(w_mclmc, "scipy.stats.multivariate_normal / nutpie", str(exc)))
+    else:
+        mus_m = np.linspace(-1.5, 1.5, dim_m, dtype=np.float64)
+        sds_m = np.geomspace(0.25, 4.0, dim_m, dtype=np.float64)
+        mb_m = so.bayes.ModelBuilder()
+        for j in range(dim_m):
+            mb_m.normal(f"z{j}", float(mus_m[j]), float(sds_m[j]))
+        cm_m = mb_m.compile()
+
+        so_med, so_iqr, so_min, so_rss, id_m = _measure_ms(
+            lambda: so.bayes.sample_mclmc(
+                cm_m,
+                n_draws=n_draws_m,
+                n_warmup=n_warmup_m,
+                n_chains=n_chains_m,
+                compute_log_lik=False,
+                seed=909,
+            ),
+            warmup=1,
+            repeats=repeats,
+        )
+        m_arr = np.asarray(id_m.posterior_array(), dtype=np.float64)
+        m_means = m_arr.mean(axis=(0, 1))
+        m_sds = m_arr.std(axis=(0, 1), ddof=1)
+        rel_err_m = float(
+            max(
+                np.max(np.abs(m_means - mus_m) / sds_m),
+                np.max(np.abs(m_sds - sds_m) / sds_m),
+            )
+        )
+        diag_m = id_m.mclmc_diagnostics()
+        max_eevpd_obs = float(np.max(diag_m["eevpd"])) if diag_m is not None else float("nan")
+
+        try:
+            import logging
+
+            import nutpie
+            import pymc as pm
+
+            for logger_name in ("pymc", "pytensor", "nutpie", "arviz"):
+                logging.getLogger(logger_name).setLevel(logging.ERROR)
+
+            with pm.Model() as pm_gauss:
+                pm.Normal("z", mu=mus_m, sigma=sds_m, shape=dim_m)
+            compiled_np_g = nutpie.compile_pymc_model(pm_gauss)
+
+            or_med, or_iqr, or_min, or_rss, trace_np_g = _measure_ms(
+                lambda: nutpie.sample(
+                    compiled_np_g,
+                    draws=n_draws_m,
+                    tune=n_warmup_m,
+                    chains=n_chains_m,
+                    cores=min(threads, n_chains_m),
+                    seed=909,
+                    progress_bar=False,
+                ),
+                warmup=0,
+                repeats=repeats,
+            )
+            np_arr = np.asarray(trace_np_g.posterior["z"].values, dtype=np.float64)
+            np_rel_err = float(
+                max(
+                    np.max(np.abs(np_arr.mean(axis=(0, 1)) - mus_m) / sds_m),
+                    np.max(np.abs(np_arr.std(axis=(0, 1), ddof=1) - sds_m) / sds_m),
+                )
+            )
+            rows.append(
+                _ok_row(
+                    workload=w_mclmc,
+                    oracle_name="nutpie.sample + scipy.stats analytic",
+                    so_stats=(so_med, so_iqr, so_min, so_rss),
+                    or_stats=(or_med, or_iqr, or_min, or_rss),
+                    max_abs_diff=rel_err_m,
+                    note=(
+                        f"unadjusted=True, max_eevpd={max_eevpd_obs:.2e}; "
+                        f"rel_err so={rel_err_m:.3f} vs nutpie={np_rel_err:.3f}"
+                    ),
+                )
+            )
+        except ImportError:
+            mvn = sp_stats.multivariate_normal(mean=mus_m, cov=np.diag(sds_m**2))
+            or_med, or_iqr, or_min, or_rss, _ = _measure_ms(
+                lambda: mvn.rvs(size=n_chains_m * n_draws_m, random_state=909),
+                warmup=1,
+                repeats=repeats,
+            )
+            rows.append(
+                _ok_row(
+                    workload=w_mclmc,
+                    oracle_name="scipy.stats.multivariate_normal analytic",
+                    so_stats=(so_med, so_iqr, so_min, so_rss),
+                    or_stats=(or_med, or_iqr, or_min, or_rss),
+                    max_abs_diff=rel_err_m,
+                    note=f"unadjusted=True, max_eevpd={max_eevpd_obs:.2e}; max rel moment err",
+                )
+            )
+
+    _ = rng
+    return rows
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Layer-2 mature-rival paired benchmarks for v0.8.0 Stage 1B/1C Tier-A primitives."
@@ -1166,6 +1388,7 @@ def main() -> None:
         *bench_pca_and_ols_hac(rng, quick=quick),
         *bench_etable(rng, quick=quick),
         *bench_a1c_weighted_mean_and_aft_formula(rng, quick=quick),
+        *bench_a4a_walnuts_and_mclmc(rng, threads=threads, quick=quick),
     ]
 
     if args.filter:

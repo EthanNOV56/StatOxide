@@ -1803,9 +1803,6 @@ fn test_prepared_fe_ols_and_fit_multi_all_vcov_variants_and_dummy_parity() {
         ("Homoskedastic", PanelVcovSpec::Homoskedastic),
         ("HC0", PanelVcovSpec::HC0),
         ("HC1", PanelVcovSpec::HC1),
-        ("HC2", PanelVcovSpec::HC2),
-        ("HC3", PanelVcovSpec::HC3),
-        ("HC4", PanelVcovSpec::HC4),
         (
             "Hac",
             PanelVcovSpec::Hac {
@@ -2801,9 +2798,6 @@ fn adr005_fe_ols_frequency_replication_and_compressed_singleton_rule() {
         (PanelVcovSpec::Homoskedastic, PanelVcovSpec::Homoskedastic),
         (PanelVcovSpec::HC0, PanelVcovSpec::HC0),
         (PanelVcovSpec::HC1, PanelVcovSpec::HC1),
-        (PanelVcovSpec::HC2, PanelVcovSpec::HC2),
-        (PanelVcovSpec::HC3, PanelVcovSpec::HC3),
-        (PanelVcovSpec::HC4, PanelVcovSpec::HC4),
         (
             PanelVcovSpec::OneWayCluster {
                 clusters: cl.clone(),
@@ -2856,6 +2850,38 @@ fn adr005_fe_ols_frequency_replication_and_compressed_singleton_rule() {
             fit_f.std_errors[0],
             fit_e.std_errors[0]
         );
+    }
+
+    // Unabsorbed (fe_groups = &[], absorbed_dof == 0) preserves Frequency replication identity for HC2/HC3/HC4.
+    let x_unabs = Mat::from_fn(7, 2, |i, j| if j == 0 { 1.0 } else { x_vals[i] });
+    let x_unabs_exp = Mat::from_fn(y_exp.len(), 2, |i, j| if j == 0 { 1.0 } else { x_exp_v[i] });
+    for hc_spec in [PanelVcovSpec::HC2, PanelVcovSpec::HC3, PanelVcovSpec::HC4] {
+        let fit_uf = FeOlsModel::fit(
+            &y,
+            x_unabs.as_ref(),
+            &[],
+            &FeOlsConfig {
+                vcov: hc_spec.clone(),
+                weights: Weights::frequency(fw.clone()).expect("fw"),
+                ..FeOlsConfig::default()
+            },
+        )
+        .expect("unabsorbed freq HC2..HC4 fit");
+        let fit_ue = FeOlsModel::fit(
+            &y_exp,
+            x_unabs_exp.as_ref(),
+            &[],
+            &FeOlsConfig {
+                vcov: hc_spec,
+                ..FeOlsConfig::default()
+            },
+        )
+        .expect("unabsorbed expanded HC2..HC4 fit");
+        assert_eq!(fit_uf.absorbed_dof, 0);
+        for j in 0..2 {
+            assert!((fit_uf.coefficients[j] - fit_ue.coefficients[j]).abs() <= 1e-12);
+            assert!((fit_uf.std_errors[j] - fit_ue.std_errors[j]).abs() <= 1e-12);
+        }
     }
 
     // RowMajor == ColMajor parity for weighted FeOls.
@@ -2912,7 +2938,8 @@ fn adr005_fe_ols_and_iv_scale_invariance_missing_and_refusals() {
         })
         .collect();
 
-    // 1. IV 2SLS & Fuller Frequency row-replication identity with HDFE + HC0/HC1/HC3/Cluster.
+    // 1. IV 2SLS & Fuller Frequency row-replication identity with HDFE + HC0/HC1/Cluster
+    //    (and unabsorbed HC3 where absorbed_dof == 0; absorbed-FE HC2..HC4 are refused per ADR-007).
     let mut y_e = Vec::new();
     let mut xe_rows = Vec::new();
     let mut xd_rows = Vec::new();
@@ -2934,15 +2961,31 @@ fn adr005_fe_ols_and_iv_scale_invariance_missing_and_refusals() {
     let xd_m = Mat::from_fn(m, 1, |i, _| xd_rows[i]);
     let ze_m = Mat::from_fn(m, 2, |i, j| ze_rows[i][j]);
 
-    for (est, vcov_f, vcov_e) in [
+    for (est, vcov_f, vcov_e, use_fe) in [
         (
             IvEstimator::TwoSls,
             PanelVcovSpec::Homoskedastic,
             PanelVcovSpec::Homoskedastic,
+            true,
         ),
-        (IvEstimator::TwoSls, PanelVcovSpec::HC0, PanelVcovSpec::HC0),
-        (IvEstimator::TwoSls, PanelVcovSpec::HC1, PanelVcovSpec::HC1),
-        (IvEstimator::TwoSls, PanelVcovSpec::HC3, PanelVcovSpec::HC3),
+        (
+            IvEstimator::TwoSls,
+            PanelVcovSpec::HC0,
+            PanelVcovSpec::HC0,
+            true,
+        ),
+        (
+            IvEstimator::TwoSls,
+            PanelVcovSpec::HC1,
+            PanelVcovSpec::HC1,
+            true,
+        ),
+        (
+            IvEstimator::TwoSls,
+            PanelVcovSpec::HC3,
+            PanelVcovSpec::HC3,
+            false,
+        ),
         (
             IvEstimator::Fuller(1.0),
             PanelVcovSpec::OneWayCluster {
@@ -2953,6 +2996,7 @@ fn adr005_fe_ols_and_iv_scale_invariance_missing_and_refusals() {
                 clusters: cl_e.clone(),
                 small_sample_correction: true,
             },
+            true,
         ),
     ] {
         let fit_f = IvModel::fit(
@@ -2964,7 +3008,7 @@ fn adr005_fe_ols_and_iv_scale_invariance_missing_and_refusals() {
                 estimator: est,
                 vcov: vcov_f,
                 weights: Weights::frequency(fw.clone()).expect("fw"),
-                fe_groups: Some(vec![fe.clone()]),
+                fe_groups: use_fe.then(|| vec![fe.clone()]),
                 ..IvConfig::default()
             },
         )
@@ -2977,7 +3021,7 @@ fn adr005_fe_ols_and_iv_scale_invariance_missing_and_refusals() {
             &IvConfig {
                 estimator: est,
                 vcov: vcov_e,
-                fe_groups: Some(vec![fe_e.clone()]),
+                fe_groups: use_fe.then(|| vec![fe_e.clone()]),
                 ..IvConfig::default()
             },
         )
@@ -3630,4 +3674,222 @@ fn adr005_round2_audit_regressions() {
         ),
         Err(SoError::InvalidInput(_))
     ));
+}
+
+#[test]
+fn adr007_absorbed_fe_hc2_hc3_hc4_refusal_and_unabsorbed_allow() {
+    use so_core::{MissingPolicy, OwnedColumn, Table};
+
+    let mut rng = SoRng::seed(7007);
+    let n = 48usize;
+    let firms: Vec<usize> = (0..n).map(|i| i / 6).collect();
+    let years: Vec<usize> = (0..n).map(|i| i % 6).collect();
+    let x1: Vec<f64> = (0..n).map(|_| rng.standard_normal()).collect();
+    let z1: Vec<f64> = (0..n).map(|_| rng.standard_normal()).collect();
+    let z2: Vec<f64> = (0..n).map(|_| rng.standard_normal()).collect();
+    let mut endog = Vec::with_capacity(n);
+    let mut y = Vec::with_capacity(n);
+    for i in 0..n {
+        let u = rng.standard_normal();
+        let d = 0.6 * x1[i] + 0.9 * z1[i] - 0.5 * z2[i] + 0.4 * u + 0.5 * rng.standard_normal();
+        endog.push(d);
+        y.push(0.5 * (firms[i] as f64) - 0.3 * (years[i] as f64) + 1.4 * x1[i] + 2.1 * d + u);
+    }
+    let x_mat = Mat::from_fn(n, 2, |i, j| if j == 0 { x1[i] } else { endog[i] });
+    let x_exog = Mat::from_fn(n, 1, |i, _| x1[i]);
+    let x_endog = Mat::from_fn(n, 1, |i, _| endog[i]);
+    let z_excl = Mat::from_fn(n, 2, |i, j| if j == 0 { z1[i] } else { z2[i] });
+
+    let tbl = Table::from_columns([
+        ("y".to_owned(), OwnedColumn::F64(y.clone())),
+        ("x1".to_owned(), OwnedColumn::F64(x1.clone())),
+        ("d".to_owned(), OwnedColumn::F64(endog.clone())),
+        ("z1".to_owned(), OwnedColumn::F64(z1.clone())),
+        ("z2".to_owned(), OwnedColumn::F64(z2.clone())),
+        (
+            "firm".to_owned(),
+            OwnedColumn::I64(firms.iter().map(|&f| f as i64).collect()),
+        ),
+        (
+            "year".to_owned(),
+            OwnedColumn::I64(years.iter().map(|&t| t as i64).collect()),
+        ),
+    ])
+    .expect("table");
+
+    // 1. Prepare and fit base absorbed-FE models with allowed HC1 covariance.
+    let base_fit = FeOlsModel::fit(
+        &y,
+        x_mat.as_ref(),
+        &[&firms, &years],
+        &FeOlsConfig {
+            vcov: PanelVcovSpec::HC1,
+            ..FeOlsConfig::default()
+        },
+    )
+    .expect("absorbed FE HC1 fit");
+    assert!(base_fit.absorbed_dof > 0);
+    let prepared = FeOlsModel::prepare(x_mat.as_ref(), &[&firms, &years], &FeOlsConfig::default())
+        .expect("prepared FE");
+    let mut fit_with_prep = base_fit.clone();
+    fit_with_prep.attach_prepared(std::sync::Arc::new(prepared.clone()));
+
+    // 2. ADR-007 N1: HC2/HC3/HC4 MUST return Err(SoError::UnsupportedOperation) across all
+    //    absorbed-FE entry points (FeOlsModel, PreparedFeOls, FeOlsFit::with_vcov/recompute_vcov,
+    //    and IvModel fit/fit_formula/c_statistic).
+    for bad_hc in [PanelVcovSpec::HC2, PanelVcovSpec::HC3, PanelVcovSpec::HC4] {
+        let fe_cfg = FeOlsConfig {
+            vcov: bad_hc.clone(),
+            ..FeOlsConfig::default()
+        };
+        assert!(matches!(
+            FeOlsModel::fit(&y, x_mat.as_ref(), &[&firms, &years], &fe_cfg),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+        assert!(matches!(
+            FeOlsModel::prepare(x_mat.as_ref(), &[&firms, &years], &fe_cfg),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+        assert!(matches!(
+            FeOlsModel::fit_formula("y ~ x1 + d | firm + year", &tbl.as_view(), &fe_cfg),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+        assert!(matches!(
+            FeOlsModel::fit_multi(
+                &[&y],
+                x_mat.as_ref(),
+                &[&firms, &years],
+                &fe_cfg,
+                MissingPolicy::Raise,
+            ),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+        assert!(matches!(
+            prepared.fit_outcome(&y, Some(&bad_hc)),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+        assert!(matches!(
+            prepared.fit_outcome_with_config(&y, &fe_cfg),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+        assert!(matches!(
+            prepared.fit_outcomes(&[&y], Some(&bad_hc)),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+        assert!(matches!(
+            fit_with_prep.recompute_vcov(&bad_hc),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+        assert!(matches!(
+            fit_with_prep.with_vcov(&bad_hc),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+
+        let iv_cfg = IvConfig {
+            vcov: bad_hc.clone(),
+            fe_groups: Some(vec![firms.clone(), years.clone()]),
+            ..IvConfig::default()
+        };
+        assert!(matches!(
+            IvModel::fit(
+                &y,
+                Some(x_exog.as_ref()),
+                x_endog.as_ref(),
+                z_excl.as_ref(),
+                &iv_cfg,
+            ),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+        assert!(matches!(
+            IvModel::fit_formula(
+                "y ~ x1 | firm + year | (d ~ z1 + z2)",
+                &tbl.as_view(),
+                &IvConfig {
+                    vcov: bad_hc.clone(),
+                    ..IvConfig::default()
+                },
+            ),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+        assert!(matches!(
+            IvModel::c_statistic(
+                &y,
+                Some(x_exog.as_ref()),
+                x_endog.as_ref(),
+                z_excl.as_ref(),
+                &[1],
+                &iv_cfg,
+            ),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+    }
+
+    // 3. Allowed covariances on absorbed FEs: HC0, HC1, and Clustered succeed on with_vcov too.
+    for ok_vcov in [
+        PanelVcovSpec::HC0,
+        PanelVcovSpec::HC1,
+        PanelVcovSpec::OneWayCluster {
+            clusters: firms.clone(),
+            small_sample_correction: true,
+        },
+    ] {
+        let updated = fit_with_prep
+            .with_vcov(&ok_vcov)
+            .expect("allowed absorbed-FE vcov via with_vcov");
+        assert!(updated.std_errors.iter().all(|s| s.is_finite() && *s > 0.0));
+    }
+
+    // 4. Unabsorbed (absorbed_dof == 0, fe_groups = &[]) continues to allow HC2/HC3/HC4 across
+    //    FeOlsModel, FeOlsFit::with_vcov/recompute_vcov, and IvModel!
+    let x_unabs = Mat::from_fn(n, 3, |i, j| match j {
+        0 => 1.0,
+        1 => x1[i],
+        _ => endog[i],
+    });
+    let mut unabs_fit = FeOlsModel::fit(&y, x_unabs.as_ref(), &[], &FeOlsConfig::default())
+        .expect("unabsorbed base fit");
+    assert_eq!(unabs_fit.absorbed_dof, 0);
+    let unabs_prep =
+        FeOlsModel::prepare(x_unabs.as_ref(), &[], &FeOlsConfig::default()).expect("unabs prep");
+    unabs_fit.attach_prepared(std::sync::Arc::new(unabs_prep));
+
+    for hc in [PanelVcovSpec::HC2, PanelVcovSpec::HC3, PanelVcovSpec::HC4] {
+        let direct = FeOlsModel::fit(
+            &y,
+            x_unabs.as_ref(),
+            &[],
+            &FeOlsConfig {
+                vcov: hc.clone(),
+                ..FeOlsConfig::default()
+            },
+        )
+        .expect("unabsorbed FeOls HC2..HC4");
+        let switched = unabs_fit
+            .with_vcov(&hc)
+            .expect("unabsorbed with_vcov HC2..HC4");
+        assert_eq!(direct.absorbed_dof, 0);
+        for j in 0..3 {
+            assert!((direct.std_errors[j] - switched.std_errors[j]).abs() <= 1e-13);
+        }
+
+        let iv_unabs = IvModel::fit(
+            &y,
+            Some(x_exog.as_ref()),
+            x_endog.as_ref(),
+            z_excl.as_ref(),
+            &IvConfig {
+                vcov: hc,
+                fe_groups: None,
+                ..IvConfig::default()
+            },
+        )
+        .expect("unabsorbed IV HC2..HC4");
+        assert_eq!(iv_unabs.absorbed_dof, 0);
+        assert!(
+            iv_unabs
+                .std_errors
+                .iter()
+                .all(|s| s.is_finite() && *s > 0.0)
+        );
+    }
 }

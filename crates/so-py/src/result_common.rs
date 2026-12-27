@@ -132,7 +132,7 @@ pub(crate) fn predictor_only_encoding(
     pred_enc
 }
 
-fn is_py_or_np_bool(obj: &Bound<'_, PyAny>) -> bool {
+pub(crate) fn is_py_or_np_bool(obj: &Bound<'_, PyAny>) -> bool {
     obj.is_instance_of::<PyBool>()
         || obj
             .get_type()
@@ -217,6 +217,17 @@ pub(crate) fn extract_f64_no_bool_py(obj: &Bound<'_, PyAny>) -> PyResult<f64> {
         return Err(PyTypeError::new_err("expected a float, not bool"));
     }
     obj.extract::<f64>()
+}
+
+/// PyO3 `from_py_with` extractor for `Option<f64>` rejecting Python `bool` / `np.bool_`.
+pub(crate) fn extract_opt_f64_no_bool_py(obj: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
+    if obj.is_none() {
+        return Ok(None);
+    }
+    if is_py_or_np_bool(obj) {
+        return Err(PyTypeError::new_err("expected a float or None, not bool"));
+    }
+    Ok(Some(obj.extract::<f64>()?))
 }
 
 /// PyO3 `from_py_with` extractor for `(usize, usize, usize)` rejecting Python `bool` / `np.bool_`.

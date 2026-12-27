@@ -13,9 +13,11 @@
 //!   and exact log-determinant Jacobians, fused likelihoods, named deterministic
 //!   expressions, [`CompiledBayesModel`], [`LogDensity`], exact pointwise
 //!   log-likelihoods, and prior/posterior predictive simulation.
-//! - [`mcmc`]: Iterative dynamic multinomial NUTS ([`sample_nuts`]) with Stan
-//!   3-stage windowed Welford mass-matrix adaptation (`Unit`/`Diagonal`/`Dense`)
-//!   and Nesterov dual averaging, static HMC ([`sample_hmc`]), Neal (2003) Slice
+//! - [`mcmc`]: Iterative dynamic multinomial NUTS ([`sample_nuts`]) with windowed
+//!   Welford and score-informed Fisher-divergence mass-matrix adaptation
+//!   (`Unit`/`Diagonal`/`Dense`/`FisherDiag`/`LowRank`), Within-Orbit Adaptive
+//!   Leapfrog NUTS ([`sample_walnuts`]), unadjusted Microcanonical Langevin Monte
+//!   Carlo ([`sample_mclmc`]), static HMC ([`sample_hmc`]), Neal (2003) Slice
 //!   Sampling ([`sample_slice`]), and Haario–Saksman–Tamminen Adaptive Metropolis
 //!   ([`sample_metropolis`]).
 //! - [`vi`]: Mean-Field & Full-Rank ADVI ([`fit_advi`]), single- and multi-path
@@ -62,8 +64,9 @@ pub use diagnostics::{
     r_hat_matrix, savage_dickey_bf, summarize, waic,
 };
 pub use mcmc::{
-    HmcConfig, InferenceData, MassMatrixKind, MetropolisConfig, NutsConfig, SampleStats,
-    SliceConfig, sample_hmc, sample_metropolis, sample_nuts, sample_slice,
+    HmcConfig, InferenceData, MassMatrixKind, MclmcConfig, MclmcDiagnostics, MetropolisConfig,
+    NutsConfig, SampleStats, SliceConfig, WalnutsConfig, sample_hmc, sample_mclmc,
+    sample_metropolis, sample_nuts, sample_slice, sample_walnuts,
 };
 pub use model::{
     ClosureLogDensity, CompiledBayesModel, LogDensity, LogDensityEval, ModelBuilder, Param,

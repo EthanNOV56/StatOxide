@@ -17,16 +17,20 @@ use pyo3::types::{PyDict, PyList};
 use so_bayes::{
     AdviConfig, AdviMode, AdviResult, BayesFactorResult, BayesLinearConfig, BayesLogisticConfig,
     BayesRegressionResult, CompiledBayesModel, HierarchicalNormalConfig, HmcConfig, InferenceData,
-    LaplaceConfig, LaplaceResult, LogDensity, MassMatrixKind, MetropolisConfig, ModelBuilder,
-    ModelComparisonResult, NutsConfig, Param, ParamSummary, PathfinderConfig, PathfinderResult,
-    PredictiveSamples, PsisLooResult, SavageDickeyResult, SigmaPrior, SliceConfig, SmcConfig,
-    SmcKernel, SmcResult, WaicResult, WeightMethod,
+    LaplaceConfig, LaplaceResult, LogDensity, MassMatrixKind, MclmcConfig, MetropolisConfig,
+    ModelBuilder, ModelComparisonResult, NutsConfig, Param, ParamSummary, PathfinderConfig,
+    PathfinderResult, PredictiveSamples, PsisLooResult, SavageDickeyResult, SigmaPrior,
+    SliceConfig, SmcConfig, SmcKernel, SmcResult, WaicResult, WalnutsConfig, WeightMethod,
 };
 use so_core::SoRng;
 
 use crate::numpy_bridge::{
     Array1F64, Array2F64, extract_design_2d, extract_i64_vec, reject_numpy_masked,
     vec_f64_to_pyarray1, vec_usize_to_pyarray1, vec_vec_f64_to_pyarray2,
+};
+use crate::result_common::{
+    extract_f64_no_bool_py, extract_opt_f64_no_bool_py, extract_opt_usize_no_bool_py,
+    extract_u64_no_bool_py, extract_usize_no_bool_py, is_py_or_np_bool,
 };
 use crate::so_err_to_py;
 
@@ -39,13 +43,36 @@ fn lock_builder(b: &Arc<Mutex<ModelBuilder>>) -> PyResult<MutexGuard<'_, ModelBu
         .map_err(|_| PyRuntimeError::new_err("ModelBuilder lock poisoned"))
 }
 
-fn parse_mass_matrix(name: &str) -> PyResult<MassMatrixKind> {
-    match name.to_ascii_lowercase().as_str() {
-        "unit" | "identity" => Ok(MassMatrixKind::Unit),
-        "diagonal" | "diag" => Ok(MassMatrixKind::Diagonal),
-        "dense" | "full" => Ok(MassMatrixKind::Dense),
+const DEFAULT_LOW_RANK_MAX_RANK: usize = 20;
+
+fn parse_mass_matrix(name: &str, max_rank: Option<usize>) -> PyResult<MassMatrixKind> {
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        "low_rank" | "low-rank" | "lowrank" | "fisher_low_rank" | "fisher-low-rank" => {
+            let rank = max_rank.unwrap_or(DEFAULT_LOW_RANK_MAX_RANK);
+            if rank == 0 {
+                return Err(PyValueError::new_err(
+                    "max_rank must be >= 1 when mass_matrix='low_rank'",
+                ));
+            }
+            Ok(MassMatrixKind::LowRank { max_rank: rank })
+        }
+        "unit" | "identity" | "diagonal" | "diag" | "dense" | "full" | "fisher_diag"
+        | "fisher-diag" | "fisher" | "fisher_diagonal" => {
+            if max_rank.is_some() {
+                return Err(PyValueError::new_err(format!(
+                    "max_rank is only valid when mass_matrix='low_rank' (got mass_matrix='{name}')"
+                )));
+            }
+            match lower.as_str() {
+                "unit" | "identity" => Ok(MassMatrixKind::Unit),
+                "diagonal" | "diag" => Ok(MassMatrixKind::Diagonal),
+                "dense" | "full" => Ok(MassMatrixKind::Dense),
+                _ => Ok(MassMatrixKind::FisherDiag),
+            }
+        }
         other => Err(PyValueError::new_err(format!(
-            "invalid mass_matrix `{other}` (expected 'unit', 'diagonal', or 'dense')"
+            "invalid mass_matrix `{other}` (expected 'unit', 'diagonal', 'dense', 'fisher_diag', or 'low_rank')"
         ))),
     }
 }
@@ -118,10 +145,34 @@ fn extract_u64_vec(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
 }
 
 fn extract_opt_vec_f64(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<f64>>> {
-    match obj {
-        Some(o) => Ok(Some(Array1F64::extract(o)?.as_slice()?.to_vec())),
-        None => Ok(None),
+    let Some(o) = obj else {
+        return Ok(None);
+    };
+    if o.is_none() {
+        return Ok(None);
     }
+    reject_numpy_masked(o, "init")?;
+    if is_py_or_np_bool(o) || o.extract::<PyReadonlyArray1<'_, bool>>().is_ok() {
+        return Err(PyTypeError::new_err(
+            "expected a 1D float64 NumPy array or numeric sequence, not bool",
+        ));
+    }
+    if o.extract::<PyReadonlyArray1<'_, f64>>().is_err()
+        && o.extract::<PyReadonlyArray1<'_, f32>>().is_err()
+        && o.extract::<PyReadonlyArray1<'_, i64>>().is_err()
+        && o.extract::<PyReadonlyArray1<'_, i32>>().is_err()
+        && let Ok(iter) = o.try_iter()
+    {
+        for item in iter {
+            let elem = item?;
+            if is_py_or_np_bool(&elem) {
+                return Err(PyTypeError::new_err(
+                    "expected a numeric sequence for `init`, not bool",
+                ));
+            }
+        }
+    }
+    Ok(Some(Array1F64::extract(o)?.as_slice()?.to_vec()))
 }
 
 /// Zero-copy holder for a 2D `(n_chains, n_draws)` row-major draw matrix (or 1D single-chain
@@ -1683,12 +1734,11 @@ impl PyInferenceData {
         let n_chains = self.idata.n_chains;
         let n_draws = self.idata.n_draws;
         for (p_idx, name) in self.idata.param_names.iter().enumerate() {
-            let mut flat = Vec::with_capacity(n_chains * n_draws);
-            for chain in &self.idata.draws {
-                for draw in chain {
-                    flat.push(draw[p_idx]);
-                }
-            }
+            let flat = self
+                .idata
+                .param_slice_at(p_idx)
+                .map_err(so_err_to_py)?
+                .to_vec();
             let arr = PyArray1::from_vec(py, flat).reshape([n_chains, n_draws])?;
             out.set_item(name, arr)?;
         }
@@ -1741,6 +1791,20 @@ impl PyInferenceData {
         out.set_item("n_leapfrog", vec_vec_usize_to_pyarray2(py, &ss.n_leapfrog)?)?;
         out.set_item("n_divergences", self.idata.total_divergences())?;
         Ok(out)
+    }
+
+    /// Return explicit unadjusted MCLMC diagnostics (`unadjusted`, `eevpd`,
+    /// `l_adapted`, `step_size`) when produced by `sample_mclmc`, or `None` otherwise.
+    fn mclmc_diagnostics<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let Some(diag) = self.idata.mclmc_diagnostics() else {
+            return Ok(None);
+        };
+        let out = PyDict::new(py);
+        out.set_item("unadjusted", diag.unadjusted)?;
+        out.set_item("eevpd", vec_f64_to_pyarray1(py, diag.eevpd.clone()))?;
+        out.set_item("l_adapted", vec_f64_to_pyarray1(py, diag.l_adapted.clone()))?;
+        out.set_item("step_size", vec_f64_to_pyarray1(py, diag.step_size.clone()))?;
+        Ok(Some(out))
     }
 
     /// Compute an ArviZ-style per-parameter posterior diagnostic summary list of dicts.
@@ -1950,13 +2014,14 @@ impl PyCompiledModel {
         n_chains = 4,
         target_accept = 0.8,
         max_treedepth = 10,
-        mass_matrix = "diagonal",
+        mass_matrix = "fisher_diag",
         compute_log_lik = true,
         seed = 42,
         max_delta_h = 1000.0,
         init_step_size = None,
         init = None,
         init_radius = 1.0,
+        max_rank = None,
     ))]
     #[allow(
         clippy::too_many_arguments,
@@ -1965,18 +2030,19 @@ impl PyCompiledModel {
     fn sample_nuts(
         &self,
         py: Python<'_>,
-        n_draws: usize,
-        n_warmup: usize,
-        n_chains: usize,
-        target_accept: f64,
-        max_treedepth: usize,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_draws: usize,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_warmup: usize,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_chains: usize,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] target_accept: f64,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] max_treedepth: usize,
         mass_matrix: &str,
         compute_log_lik: bool,
-        seed: u64,
-        max_delta_h: f64,
-        init_step_size: Option<f64>,
+        #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] max_delta_h: f64,
+        #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] init_step_size: Option<f64>,
         init: Option<&Bound<'_, PyAny>>,
-        init_radius: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] init_radius: f64,
+        #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] max_rank: Option<usize>,
     ) -> PyResult<PyInferenceData> {
         let cfg = NutsConfig {
             n_chains,
@@ -1985,7 +2051,7 @@ impl PyCompiledModel {
             target_accept,
             max_treedepth,
             max_delta_h,
-            mass_matrix: parse_mass_matrix(mass_matrix)?,
+            mass_matrix: parse_mass_matrix(mass_matrix, max_rank)?,
             init_step_size,
             init: extract_opt_vec_f64(init)?,
             init_radius,
@@ -1998,6 +2064,127 @@ impl PyCompiledModel {
         Ok(PyInferenceData { idata })
     }
 
+    /// Sample from the posterior using Within-Orbit Adaptive Leapfrog NUTS (WALNUTS).
+    #[pyo3(signature = (
+        n_draws = 1000,
+        n_warmup = 1000,
+        n_chains = 4,
+        target_accept = 0.8,
+        max_treedepth = 10,
+        max_halving_level = 8,
+        micro_energy_tol = 0.25,
+        max_stop_prob = 0.85,
+        mass_matrix = "fisher_diag",
+        compute_log_lik = true,
+        seed = 42,
+        max_delta_h = 1000.0,
+        init_step_size = None,
+        init = None,
+        init_radius = 1.0,
+        max_rank = None,
+    ))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches full WalnutsConfig surface for Python callers"
+    )]
+    fn sample_walnuts(
+        &self,
+        py: Python<'_>,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_draws: usize,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_warmup: usize,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_chains: usize,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] target_accept: f64,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] max_treedepth: usize,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] max_halving_level: usize,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] micro_energy_tol: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] max_stop_prob: f64,
+        mass_matrix: &str,
+        compute_log_lik: bool,
+        #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] max_delta_h: f64,
+        #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] init_step_size: Option<f64>,
+        init: Option<&Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] init_radius: f64,
+        #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] max_rank: Option<usize>,
+    ) -> PyResult<PyInferenceData> {
+        let cfg = WalnutsConfig {
+            n_chains,
+            n_warmup,
+            n_draws,
+            target_accept,
+            max_treedepth,
+            max_delta_h,
+            max_halving_level,
+            micro_energy_tol,
+            max_stop_prob,
+            mass_matrix: parse_mass_matrix(mass_matrix, max_rank)?,
+            init_step_size,
+            init: extract_opt_vec_f64(init)?,
+            init_radius,
+            compute_log_lik,
+            seed,
+        };
+        let idata = py
+            .detach(|| so_bayes::sample_walnuts(&self.model, &cfg))
+            .map_err(so_err_to_py)?;
+        Ok(PyInferenceData { idata })
+    }
+
+    /// Sample from the posterior using unadjusted Microcanonical Langevin Monte Carlo (MCLMC).
+    #[pyo3(signature = (
+        n_draws = 1000,
+        n_warmup = 1000,
+        n_chains = 4,
+        target_eevpd = 5e-4,
+        max_eevpd = 0.05,
+        adapt_mass_matrix = true,
+        compute_log_lik = true,
+        seed = 42,
+        init_step_size = None,
+        init_l = None,
+        init = None,
+        init_radius = 1.0,
+    ))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches full MclmcConfig surface for Python callers"
+    )]
+    fn sample_mclmc(
+        &self,
+        py: Python<'_>,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_draws: usize,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_warmup: usize,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_chains: usize,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] target_eevpd: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] max_eevpd: f64,
+        adapt_mass_matrix: bool,
+        compute_log_lik: bool,
+        #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+        #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] init_step_size: Option<f64>,
+        #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] init_l: Option<f64>,
+        init: Option<&Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] init_radius: f64,
+    ) -> PyResult<PyInferenceData> {
+        let cfg = MclmcConfig {
+            n_chains,
+            n_warmup,
+            n_draws,
+            target_eevpd,
+            max_eevpd,
+            init_step_size,
+            init_l,
+            adapt_mass_matrix,
+            init: extract_opt_vec_f64(init)?,
+            init_radius,
+            compute_log_lik,
+            seed,
+        };
+        let idata = py
+            .detach(|| so_bayes::sample_mclmc(&self.model, &cfg))
+            .map_err(so_err_to_py)?;
+        Ok(PyInferenceData { idata })
+    }
+
     /// Sample from the posterior using static Euclidean HMC.
     #[pyo3(signature = (
         n_draws = 1000,
@@ -2005,13 +2192,14 @@ impl PyCompiledModel {
         n_chains = 4,
         n_leapfrog = 15,
         target_accept = 0.65,
-        mass_matrix = "diagonal",
+        mass_matrix = "fisher_diag",
         compute_log_lik = true,
         seed = 42,
         max_delta_h = 1000.0,
         init_step_size = None,
         init = None,
         init_radius = 1.0,
+        max_rank = None,
     ))]
     #[allow(
         clippy::too_many_arguments,
@@ -2020,18 +2208,19 @@ impl PyCompiledModel {
     fn sample_hmc(
         &self,
         py: Python<'_>,
-        n_draws: usize,
-        n_warmup: usize,
-        n_chains: usize,
-        n_leapfrog: usize,
-        target_accept: f64,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_draws: usize,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_warmup: usize,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_chains: usize,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_leapfrog: usize,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] target_accept: f64,
         mass_matrix: &str,
         compute_log_lik: bool,
-        seed: u64,
-        max_delta_h: f64,
-        init_step_size: Option<f64>,
+        #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] max_delta_h: f64,
+        #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] init_step_size: Option<f64>,
         init: Option<&Bound<'_, PyAny>>,
-        init_radius: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] init_radius: f64,
+        #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] max_rank: Option<usize>,
     ) -> PyResult<PyInferenceData> {
         let cfg = HmcConfig {
             n_chains,
@@ -2040,7 +2229,7 @@ impl PyCompiledModel {
             n_leapfrog,
             target_accept,
             max_delta_h,
-            mass_matrix: parse_mass_matrix(mass_matrix)?,
+            mass_matrix: parse_mass_matrix(mass_matrix, max_rank)?,
             init_step_size,
             init: extract_opt_vec_f64(init)?,
             init_radius,
@@ -2441,6 +2630,130 @@ impl PyCompiledModel {
 }
 
 // ============================================================================
+// Module-Level Sampler Entrypoints (WALNUTS / MCLMC)
+// ============================================================================
+
+/// Sample from a compiled model using Within-Orbit Adaptive Leapfrog NUTS (WALNUTS).
+#[pyfunction]
+#[pyo3(signature = (
+    model,
+    n_draws = 1000,
+    n_warmup = 1000,
+    n_chains = 4,
+    target_accept = 0.8,
+    max_treedepth = 10,
+    max_halving_level = 8,
+    micro_energy_tol = 0.25,
+    max_stop_prob = 0.85,
+    mass_matrix = "fisher_diag",
+    compute_log_lik = true,
+    seed = 42,
+    max_delta_h = 1000.0,
+    init_step_size = None,
+    init = None,
+    init_radius = 1.0,
+    max_rank = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches CompiledModel.sample_walnuts surface for module-level callers"
+)]
+fn sample_walnuts(
+    py: Python<'_>,
+    model: &Bound<'_, PyCompiledModel>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_draws: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_warmup: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_chains: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] target_accept: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_treedepth: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_halving_level: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] micro_energy_tol: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] max_stop_prob: f64,
+    mass_matrix: &str,
+    compute_log_lik: bool,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] max_delta_h: f64,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] init_step_size: Option<f64>,
+    init: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] init_radius: f64,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] max_rank: Option<usize>,
+) -> PyResult<PyInferenceData> {
+    model.get().sample_walnuts(
+        py,
+        n_draws,
+        n_warmup,
+        n_chains,
+        target_accept,
+        max_treedepth,
+        max_halving_level,
+        micro_energy_tol,
+        max_stop_prob,
+        mass_matrix,
+        compute_log_lik,
+        seed,
+        max_delta_h,
+        init_step_size,
+        init,
+        init_radius,
+        max_rank,
+    )
+}
+
+/// Sample from a compiled model using unadjusted Microcanonical Langevin Monte Carlo (MCLMC).
+#[pyfunction]
+#[pyo3(signature = (
+    model,
+    n_draws = 1000,
+    n_warmup = 1000,
+    n_chains = 4,
+    target_eevpd = 5e-4,
+    max_eevpd = 0.05,
+    adapt_mass_matrix = true,
+    compute_log_lik = true,
+    seed = 42,
+    init_step_size = None,
+    init_l = None,
+    init = None,
+    init_radius = 1.0,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches CompiledModel.sample_mclmc surface for module-level callers"
+)]
+fn sample_mclmc(
+    py: Python<'_>,
+    model: &Bound<'_, PyCompiledModel>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_draws: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_warmup: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_chains: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] target_eevpd: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] max_eevpd: f64,
+    adapt_mass_matrix: bool,
+    compute_log_lik: bool,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] init_step_size: Option<f64>,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] init_l: Option<f64>,
+    init: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] init_radius: f64,
+) -> PyResult<PyInferenceData> {
+    model.get().sample_mclmc(
+        py,
+        n_draws,
+        n_warmup,
+        n_chains,
+        target_eevpd,
+        max_eevpd,
+        adapt_mass_matrix,
+        compute_log_lik,
+        seed,
+        init_step_size,
+        init_l,
+        init,
+        init_radius,
+    )
+}
+
+// ============================================================================
 // High-Level Bayesian Presets
 // ============================================================================
 
@@ -2459,9 +2772,10 @@ impl PyCompiledModel {
     n_chains = 4,
     target_accept = 0.8,
     max_treedepth = 10,
-    mass_matrix = "diagonal",
+    mass_matrix = "fisher_diag",
     hdi_prob = 0.94,
     seed = 42,
+    max_rank = None,
 ))]
 #[allow(
     clippy::too_many_arguments,
@@ -2472,18 +2786,19 @@ fn bayesian_linear_regression<'py>(
     x: &Bound<'py, PyAny>,
     y: &Bound<'py, PyAny>,
     fit_intercept: bool,
-    beta_prior_sd: f64,
-    intercept_prior_sd: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] beta_prior_sd: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] intercept_prior_sd: f64,
     sigma_prior: &str,
-    sigma_prior_scale: f64,
-    n_draws: usize,
-    n_warmup: usize,
-    n_chains: usize,
-    target_accept: f64,
-    max_treedepth: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] sigma_prior_scale: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_draws: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_warmup: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_chains: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] target_accept: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_treedepth: usize,
     mass_matrix: &str,
-    hdi_prob: f64,
-    seed: u64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] hdi_prob: f64,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] max_rank: Option<usize>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let xh = extract_design_2d(x)?;
     let xref = xh.as_mat_ref()?;
@@ -2501,7 +2816,7 @@ fn bayesian_linear_regression<'py>(
             n_draws,
             target_accept,
             max_treedepth,
-            mass_matrix: parse_mass_matrix(mass_matrix)?,
+            mass_matrix: parse_mass_matrix(mass_matrix, max_rank)?,
             compute_log_lik: true,
             seed,
             ..NutsConfig::default()
@@ -2526,9 +2841,10 @@ fn bayesian_linear_regression<'py>(
     n_chains = 4,
     target_accept = 0.8,
     max_treedepth = 10,
-    mass_matrix = "diagonal",
+    mass_matrix = "fisher_diag",
     hdi_prob = 0.94,
     seed = 42,
+    max_rank = None,
 ))]
 #[allow(
     clippy::too_many_arguments,
@@ -2539,16 +2855,17 @@ fn bayesian_logistic_regression<'py>(
     x: &Bound<'py, PyAny>,
     y: &Bound<'py, PyAny>,
     fit_intercept: bool,
-    beta_prior_sd: f64,
-    intercept_prior_sd: f64,
-    n_draws: usize,
-    n_warmup: usize,
-    n_chains: usize,
-    target_accept: f64,
-    max_treedepth: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] beta_prior_sd: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] intercept_prior_sd: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_draws: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_warmup: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_chains: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] target_accept: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_treedepth: usize,
     mass_matrix: &str,
-    hdi_prob: f64,
-    seed: u64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] hdi_prob: f64,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] max_rank: Option<usize>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let xh = extract_design_2d(x)?;
     let xref = xh.as_mat_ref()?;
@@ -2565,7 +2882,7 @@ fn bayesian_logistic_regression<'py>(
             n_draws,
             target_accept,
             max_treedepth,
-            mass_matrix: parse_mass_matrix(mass_matrix)?,
+            mass_matrix: parse_mass_matrix(mass_matrix, max_rank)?,
             compute_log_lik: true,
             seed,
             ..NutsConfig::default()
@@ -2593,8 +2910,9 @@ fn bayesian_logistic_regression<'py>(
     mu_prior_scale = 5.0,
     tau_prior_scale = 5.0,
     max_treedepth = 10,
-    mass_matrix = "diagonal",
+    mass_matrix = "fisher_diag",
     hdi_prob = 0.94,
+    max_rank = None,
 ))]
 #[allow(
     clippy::too_many_arguments,
@@ -2605,17 +2923,18 @@ fn fit_hierarchical_normal<'py>(
     y: &Bound<'py, PyAny>,
     sigma: &Bound<'py, PyAny>,
     centered: bool,
-    n_draws: usize,
-    n_warmup: usize,
-    n_chains: usize,
-    target_accept: f64,
-    seed: u64,
-    mu_prior_loc: f64,
-    mu_prior_scale: f64,
-    tau_prior_scale: f64,
-    max_treedepth: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_draws: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_warmup: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_chains: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] target_accept: f64,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] mu_prior_loc: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] mu_prior_scale: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tau_prior_scale: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_treedepth: usize,
     mass_matrix: &str,
-    hdi_prob: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] hdi_prob: f64,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] max_rank: Option<usize>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let yh = Array1F64::extract(y)?;
     let ys = yh.as_slice()?;
@@ -2633,7 +2952,7 @@ fn fit_hierarchical_normal<'py>(
             n_draws,
             target_accept,
             max_treedepth,
-            mass_matrix: parse_mass_matrix(mass_matrix)?,
+            mass_matrix: parse_mass_matrix(mass_matrix, max_rank)?,
             compute_log_lik: true,
             seed,
             ..NutsConfig::default()
@@ -2955,6 +3274,9 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyModelBuilder>()?;
     sub.add_class::<PyCompiledModel>()?;
     sub.add_class::<PyInferenceData>()?;
+    // Module-level MCMC entrypoints
+    sub.add_function(wrap_pyfunction!(sample_walnuts, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(sample_mclmc, &sub)?)?;
     // High-level Bayesian presets
     sub.add_function(wrap_pyfunction!(bayesian_linear_regression, &sub)?)?;
     sub.add_function(wrap_pyfunction!(bayesian_logistic_regression, &sub)?)?;

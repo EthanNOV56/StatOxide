@@ -613,6 +613,29 @@ pub(crate) struct SandwichInputs<'a> {
     pub(crate) hat_diag: Option<&'a [f64]>,
 }
 
+/// Refuse leverage-adjusted `HC2`/`HC3`/`HC4` covariance whenever fixed effects are absorbed
+/// (`absorbed_dof > 0`), because demeaned-design leverage $\tilde{h}_{ii}$ omits the absorbed
+/// fixed-effect projection diagonal $(P_{D, W})_{ii} > 0$ and yields anti-conservative SEs.
+pub(crate) fn validate_panel_vcov_for_absorbed_fe(
+    spec: &PanelVcovSpec,
+    absorbed_dof: usize,
+) -> SoResult<()> {
+    if absorbed_dof > 0
+        && matches!(
+            spec,
+            PanelVcovSpec::HC2 | PanelVcovSpec::HC3 | PanelVcovSpec::HC4
+        )
+    {
+        return Err(SoError::UnsupportedOperation(
+            "HC2, HC3, and HC4 covariance are unsupported when fixed effects are absorbed (absorbed_dof > 0): \
+             demeaned-design leverage h_tilde_ii understates full-model leverage h_ii = (P_D)_ii + h_tilde_ii \
+             and produces anti-conservative standard errors; use HC0, HC1, or Clustered covariance instead"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Validate ADR-005 `Weights × PanelVcovSpec` compatibility and mandatory refusals.
 pub(crate) fn validate_panel_vcov_for_weights(
     spec: &PanelVcovSpec,

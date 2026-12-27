@@ -636,10 +636,10 @@ def test_infer_posterior_estimate_and_bayes_handles_vs_arviz_and_scipy() -> None
     assert math.isclose(logp, exp_logp, rel_tol=1e-11, abs_tol=1e-11)
     np.testing.assert_allclose(grad, exp_grad, rtol=1e-11, atol=1e-11)
 
-    idata = model.sample_nuts(n_draws=400, n_warmup=300, n_chains=4, seed=42)
+    idata = model.sample_nuts(n_draws=600, n_warmup=300, n_chains=4, seed=42)
     assert isinstance(idata, so.bayes.InferenceData)
     assert idata.n_chains == 4
-    assert idata.n_draws == 400
+    assert idata.n_draws == 600
 
     pe0 = idata.posterior_estimate("mu0")
     pe1 = idata.posterior_estimate("mu1")
@@ -660,7 +660,7 @@ def test_infer_posterior_estimate_and_bayes_handles_vs_arviz_and_scipy() -> None
     pe_diff = pe1 - pe0
     assert isinstance(pe_diff, so.infer.PosteriorEstimate)
     draws = np.asarray(pe_diff.draws, dtype=np.float64)
-    assert draws.shape == (4, 400)
+    assert draws.shape == (4, 600)
     az_idata = az.from_dict({"posterior": {"x": draws}})
 
     az_rhat = float(az.rhat(az_idata)["x"].item())

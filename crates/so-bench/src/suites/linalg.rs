@@ -4,8 +4,8 @@ use std::hint::black_box;
 
 use so_core::SoRng;
 use so_linalg::{
-    CholeskySolver, ColPivQrSolver, HdfeSpec, LuSolver, Mat, MatRef, SparseCsc, SvdSolver,
-    SymEigSolver, col_ref_from_slice, frobenius_norm, gram_xtx, mat_ref_col_major,
+    CholeskySolver, ColPivQrSolver, HdfeSlopeSpec, HdfeSpec, LuSolver, Mat, MatRef, SparseCsc,
+    SvdSolver, SymEigSolver, col_ref_from_slice, frobenius_norm, gram_xtx, mat_ref_col_major,
     mat_ref_row_major, mat_to_row_major, max_asymmetry, shrink_off_diagonal_in_place,
     solve_banded_spd,
 };
@@ -383,6 +383,118 @@ fn bench_hdfe_two_way_demean(cfg: &RunConfig) -> Result<Option<BenchCaseResult>,
     )
 }
 
+fn bench_hdfe_xor_peeling_cascade(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    // Deep cascading singleton chain appended to a dense 2-way core:
+    // linear-time O(N*G + sum_g K_g) 2-core XOR peeling peels the entire chain in one pass.
+    let (n_core, chain_pairs) = if cfg.quick {
+        (4_000, 1_500)
+    } else {
+        (20_000, 8_000)
+    };
+    let n_ent = 250usize;
+    let n_time = 40usize;
+    let mut g1 = Vec::with_capacity(n_core + 2 * chain_pairs);
+    let mut g2 = Vec::with_capacity(n_core + 2 * chain_pairs);
+    for i in 0..n_core {
+        g1.push(i % n_ent);
+        g2.push((i / n_ent + (i * 5)) % n_time);
+    }
+    // Chain of degree-2 links anchored at a single leaf at the tail -> full cascade of 2*chain_pairs rows.
+    for k in 0..chain_pairs {
+        let e_id = n_ent + k;
+        let t_prev = if k == 0 { 0 } else { n_time + k - 1 };
+        let t_curr = n_time + k;
+        g1.push(e_id);
+        g2.push(t_prev);
+        g1.push(e_id);
+        g2.push(t_curr);
+    }
+    let expected_dropped = 2 * chain_pairs;
+    let spec = HdfeSpec::new(&[&g1, &g2])
+        .map_err(|e| e.to_string())?
+        .with_drop_singletons(true);
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 13) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "hdfe_xor_peeling_cascade",
+        warmup,
+        iters,
+        || {
+            let prep = black_box(&spec).prepare().map_err(|e| e.to_string())?;
+            if prep.n_singletons_dropped != expected_dropped || prep.n_active != n_core {
+                return Err(format!(
+                    "hdfe_xor_peeling_cascade mismatch: dropped={} (expected {}), active={} (expected {})",
+                    prep.n_singletons_dropped, expected_dropped, prep.n_active, n_core
+                ));
+            }
+            Ok(Some(0.0))
+        },
+    )
+}
+
+fn bench_hdfe_varying_slopes(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n_firms, n_years) = if cfg.quick { (200, 12) } else { (1_000, 20) };
+    let n = n_firms * n_years;
+    let mut rng = SoRng::seed(515);
+    let mut firms = Vec::with_capacity(n);
+    let mut years = Vec::with_capacity(n);
+    let mut t_trend = Vec::with_capacity(n);
+    let mut y = Vec::with_capacity(n);
+    let mut x1 = Vec::with_capacity(n);
+    for f in 0..n_firms {
+        let alpha_f = ((f % 19) as f64) * 0.2 - 1.5;
+        let slope_f = ((f % 13) as f64) * 0.05 - 0.3;
+        for t in 0..n_years {
+            let tf = t as f64;
+            let gamma_t = ((t % 7) as f64) * -0.15;
+            let v1 = rng.standard_normal() + 0.2 * alpha_f + 0.1 * slope_f * tf;
+            firms.push(f);
+            years.push(t);
+            t_trend.push(tf);
+            x1.push(v1);
+            y.push(alpha_f + slope_f * tf + gamma_t + 1.25 * v1 + 0.4 * rng.standard_normal());
+        }
+    }
+    let expected_dof = (n_firms + n_years - 1) + n_firms - 1;
+    let slope_spec = HdfeSlopeSpec::new(0, true, &[&t_trend]).map_err(|e| e.to_string())?;
+    let spec = HdfeSpec::new(&[&firms, &years])
+        .map_err(|e| e.to_string())?
+        .with_slope(slope_spec)
+        .map_err(|e| e.to_string())?
+        .with_tol(1e-10)
+        .map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "hdfe_varying_slopes",
+        warmup,
+        iters,
+        || {
+            let prep = spec.prepare().map_err(|e| e.to_string())?;
+            let (demeaned, _iters, max_res) = prep
+                .demean_slices(black_box(&[&y, &x1]))
+                .map_err(|e| e.to_string())?;
+            if prep.absorbed_dof != expected_dof
+                || demeaned.len() != 2
+                || !max_res.is_finite()
+                || max_res > 1e-8
+            {
+                return Err(format!(
+                    "hdfe_varying_slopes accuracy failed: dof={} (expected {}), max_res={max_res:.3e}",
+                    prep.absorbed_dof, expected_dof
+                ));
+            }
+            Ok(Some(max_res))
+        },
+    )
+}
+
 fn bench_sparse_spd_cg_and_banded(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
     let n_band = if cfg.quick { 4_096 } else { 16_384 };
     let n_cg = if cfg.quick { 512 } else { 2_048 };
@@ -591,7 +703,7 @@ fn bench_shrink_off_diagonal_in_place(cfg: &RunConfig) -> Result<Option<BenchCas
 
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [(&str, CaseFn); 13] = [
+    let cases: [(&str, CaseFn); 15] = [
         ("gram_xtx_dense", bench_gram_xtx_dense),
         ("gram_xtx_col_major", bench_gram_xtx_col_major),
         ("gram_xtx_row_major", bench_gram_xtx_row_major),
@@ -603,6 +715,8 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         ("sym_eig_factor", bench_sym_eig_factor),
         ("lu_factor_solve", bench_lu_factor_solve),
         ("hdfe_two_way_demean", bench_hdfe_two_way_demean),
+        ("hdfe_xor_peeling_cascade", bench_hdfe_xor_peeling_cascade),
+        ("hdfe_varying_slopes", bench_hdfe_varying_slopes),
         ("sparse_spd_cg_and_banded", bench_sparse_spd_cg_and_banded),
         (
             "shrink_off_diagonal_in_place",

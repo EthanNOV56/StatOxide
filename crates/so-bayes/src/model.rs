@@ -54,6 +54,19 @@ pub trait LogDensityEval {
     ///
     /// Returns a typed [`SoError`] on dimension mismatch or non-finite output.
     fn eval_logp(&mut self, z: &[f64]) -> SoResult<f64>;
+
+    /// Optionally map unconstrained `z` into pre-allocated constrained output `out`
+    /// while reusing thread-local deterministic-expression workspaces.
+    ///
+    /// Returns `Ok(true)` if `out` was populated, or `Ok(false)` to fall back to
+    /// [`LogDensity::constrain_into`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed [`SoError`] on dimension mismatch or transformation failure.
+    fn try_constrain_into(&mut self, _z: &[f64], _out: &mut [f64]) -> SoResult<bool> {
+        Ok(false)
+    }
 }
 
 struct BorrowingLogDensityEval<'a, D: LogDensity + ?Sized> {
@@ -141,6 +154,11 @@ pub trait LogDensity: Sync {
         (0..self.dim()).map(|i| format!("z[{i}]")).collect()
     }
 
+    /// Number of constrained output parameters (plus named deterministics).
+    fn output_dim(&self) -> usize {
+        self.param_names().len()
+    }
+
     /// Map an unconstrained draw $z \in \mathbb{R}^d$ to constrained parameter space
     /// (plus any named deterministic expressions).
     ///
@@ -156,6 +174,25 @@ pub trait LogDensity: Sync {
             });
         }
         Ok(z.to_vec())
+    }
+
+    /// Map an unconstrained draw $z \in \mathbb{R}^d$ into caller-provided `out`
+    /// (`out.len() == self.output_dim()`) without per-draw heap allocation when supported.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed [`SoError`] if `z` or `out` has wrong dimension or fails transformation.
+    fn constrain_into(&self, z: &[f64], out: &mut [f64]) -> SoResult<()> {
+        let constrained = self.constrain(z)?;
+        if out.len() != constrained.len() {
+            return Err(SoError::DimensionMismatch {
+                context: "LogDensity::constrain_into".to_owned(),
+                expected: constrained.len(),
+                actual: out.len(),
+            });
+        }
+        out.copy_from_slice(&constrained);
+        Ok(())
     }
 
     /// Map a batch of unconstrained draws $z^{(s)} \in \mathbb{R}^d$ to constrained
@@ -269,6 +306,29 @@ where
 
     fn param_names(&self) -> Vec<String> {
         self.names.clone()
+    }
+
+    fn output_dim(&self) -> usize {
+        self.dim
+    }
+
+    fn constrain_into(&self, z: &[f64], out: &mut [f64]) -> SoResult<()> {
+        if z.len() != self.dim {
+            return Err(SoError::DimensionMismatch {
+                context: "ClosureLogDensity::constrain_into z".to_owned(),
+                expected: self.dim,
+                actual: z.len(),
+            });
+        }
+        if out.len() != self.dim {
+            return Err(SoError::DimensionMismatch {
+                context: "ClosureLogDensity::constrain_into out".to_owned(),
+                expected: self.dim,
+                actual: out.len(),
+            });
+        }
+        out.copy_from_slice(z);
+        Ok(())
     }
 }
 
@@ -385,14 +445,14 @@ enum ScalarExprSpec {
 #[derive(Debug, Clone)]
 enum CompiledScalarExpr {
     Const(f64),
-    Graph(CompiledGraph),
+    Graph(Box<CompiledGraph>),
 }
 
 impl CompiledScalarExpr {
     fn compile(gb: &GraphBuilder, spec: &ScalarExprSpec) -> SoResult<Self> {
         match *spec {
             ScalarExprSpec::Const(c) => Ok(Self::Const(c)),
-            ScalarExprSpec::Var(v) => Ok(Self::Graph(gb.compile(v)?)),
+            ScalarExprSpec::Var(v) => Ok(Self::Graph(Box::new(gb.compile(v)?))),
         }
     }
 
@@ -3229,15 +3289,20 @@ pub struct PredictiveSamples {
     pub obs_draws: Vec<Vec<f64>>,
 }
 
-/// Zero-allocation thread-local evaluator backed by a single [`EvalWorkspace`].
+/// Zero-allocation thread-local evaluator backed by a single [`EvalWorkspace`]
+/// plus reusable deterministic-expression workspaces for [`LogDensityEval::try_constrain_into`].
 struct CompiledModelEval<'a> {
-    graph: &'a CompiledGraph,
+    model: &'a CompiledBayesModel,
     ws: EvalWorkspace,
+    det_ws: Vec<EvalWorkspace>,
 }
 
 impl LogDensityEval for CompiledModelEval<'_> {
     fn eval_logp_and_grad(&mut self, z: &[f64], grad: &mut [f64]) -> SoResult<f64> {
-        let (val, g) = self.graph.eval_value_and_grad(z, &mut self.ws)?;
+        let (val, g) = self
+            .model
+            .joint_graph
+            .eval_value_and_grad(z, &mut self.ws)?;
         if grad.len() != g.len() {
             return Err(SoError::DimensionMismatch {
                 context: "CompiledModelEval grad".to_owned(),
@@ -3250,7 +3315,13 @@ impl LogDensityEval for CompiledModelEval<'_> {
     }
 
     fn eval_logp(&mut self, z: &[f64]) -> SoResult<f64> {
-        self.graph.eval_value(z, &mut self.ws)
+        self.model.joint_graph.eval_value(z, &mut self.ws)
+    }
+
+    fn try_constrain_into(&mut self, z: &[f64], out: &mut [f64]) -> SoResult<bool> {
+        self.model
+            .constrain_draw_into_with_ws(z, out, &mut self.det_ws)?;
+        Ok(true)
     }
 }
 
@@ -3420,29 +3491,143 @@ impl CompiledBayesModel {
     ///
     /// Returns dimension mismatch, bijector overflow, or deterministic evaluation errors.
     pub fn constrain_draw(&self, z: &[f64]) -> SoResult<Vec<f64>> {
-        if z.len() != self.unconstrained_dim() {
+        let mut out = vec![0.0_f64; self.param_names.len()];
+        self.constrain_draw_into(z, &mut out)?;
+        Ok(out)
+    }
+
+    /// Map an unconstrained coordinate vector $z$ into pre-allocated `out`
+    /// (`out.len() == self.total_output_dim()`) without per-draw output allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns dimension mismatch, bijector overflow, or deterministic evaluation errors.
+    pub fn constrain_draw_into(&self, z: &[f64], out: &mut [f64]) -> SoResult<()> {
+        let mut det_ws: Vec<EvalWorkspace> = self
+            .det_graphs
+            .iter()
+            .map(CompiledGraph::new_workspace)
+            .collect();
+        self.constrain_draw_into_with_ws(z, out, &mut det_ws)
+    }
+
+    fn constrain_draw_into_with_ws(
+        &self,
+        z: &[f64],
+        out: &mut [f64],
+        det_ws: &mut [EvalWorkspace],
+    ) -> SoResult<()> {
+        let d = self.unconstrained_dim();
+        if z.len() != d {
             return Err(SoError::DimensionMismatch {
-                context: "CompiledBayesModel::constrain_draw".to_owned(),
-                expected: self.unconstrained_dim(),
+                context: "CompiledBayesModel::constrain_draw_into z".to_owned(),
+                expected: d,
                 actual: z.len(),
             });
         }
+        let out_dim = self.param_names.len();
+        if out.len() != out_dim {
+            return Err(SoError::DimensionMismatch {
+                context: "CompiledBayesModel::constrain_draw_into out".to_owned(),
+                expected: out_dim,
+                actual: out.len(),
+            });
+        }
         validate_finite_slice("z", z)?;
-        let mut out = Vec::with_capacity(self.param_names.len());
+        if self.is_contiguous_identity_passthrough() {
+            out.copy_from_slice(z);
+            return Ok(());
+        }
+        let mut cursor = 0usize;
         for pb in &self.prior_blocks {
             let z_slice = &z[pb.unconstrained_range.clone()];
-            if matches!(pb.bijector, Bijector::Identity) {
-                out.extend_from_slice(z_slice);
-            } else {
-                let x_vals = pb.bijector.forward(z_slice)?;
-                out.extend_from_slice(&x_vals);
+            match &pb.bijector {
+                Bijector::Identity => {
+                    let len = z_slice.len();
+                    out[cursor..cursor + len].copy_from_slice(z_slice);
+                    cursor += len;
+                }
+                Bijector::Exp => {
+                    for &zi in z_slice {
+                        let x = zi.exp();
+                        if !x.is_finite() {
+                            return Err(SoError::NumericalInstability(format!(
+                                "Exp bijector overflowed at z = {zi}"
+                            )));
+                        }
+                        out[cursor] = x;
+                        cursor += 1;
+                    }
+                }
+                Bijector::LowerBound(a) => {
+                    let a = *a;
+                    for &zi in z_slice {
+                        let x = a + zi.exp();
+                        if !x.is_finite() {
+                            return Err(SoError::NumericalInstability(format!(
+                                "LowerBound bijector overflowed at z = {zi}"
+                            )));
+                        }
+                        out[cursor] = x;
+                        cursor += 1;
+                    }
+                }
+                Bijector::UpperBound(b) => {
+                    let b = *b;
+                    for &zi in z_slice {
+                        let x = b - zi.exp();
+                        if !x.is_finite() {
+                            return Err(SoError::NumericalInstability(format!(
+                                "UpperBound bijector overflowed at z = {zi}"
+                            )));
+                        }
+                        out[cursor] = x;
+                        cursor += 1;
+                    }
+                }
+                Bijector::Interval { low, high } => {
+                    let low = *low;
+                    let span = *high - low;
+                    for &zi in z_slice {
+                        out[cursor] = low + span * expit(zi);
+                        cursor += 1;
+                    }
+                }
+                Bijector::Ordered => {
+                    let Some((&first, rest)) = z_slice.split_first() else {
+                        return Err(SoError::InvalidInput(
+                            "Ordered bijector requires non-empty input".to_owned(),
+                        ));
+                    };
+                    let mut cur = first;
+                    out[cursor] = cur;
+                    cursor += 1;
+                    for &zi in rest {
+                        cur += zi.exp();
+                        if !cur.is_finite() {
+                            return Err(SoError::NumericalInstability(format!(
+                                "Ordered bijector overflowed at increment z = {zi}"
+                            )));
+                        }
+                        out[cursor] = cur;
+                        cursor += 1;
+                    }
+                }
+                Bijector::Simplex
+                | Bijector::CholeskyCorr { .. }
+                | Bijector::LowerCholeskyPosDiag { .. } => {
+                    let x_vals = pb.bijector.forward(z_slice)?;
+                    let len = x_vals.len();
+                    out[cursor..cursor + len].copy_from_slice(&x_vals);
+                    cursor += len;
+                }
             }
         }
-        for dg in &self.det_graphs {
-            let mut ws = dg.new_workspace();
-            out.push(dg.eval_value(z, &mut ws)?);
+        for (dg, ws) in self.det_graphs.iter().zip(det_ws.iter_mut()) {
+            out[cursor] = dg.eval_value(z, ws)?;
+            cursor += 1;
         }
-        Ok(out)
+        Ok(())
     }
 
     fn is_contiguous_identity_passthrough(&self) -> bool {
@@ -3642,8 +3827,16 @@ impl LogDensity for CompiledBayesModel {
         self.param_names.clone()
     }
 
+    fn output_dim(&self) -> usize {
+        self.param_names.len()
+    }
+
     fn constrain(&self, z: &[f64]) -> SoResult<Vec<f64>> {
         self.constrain_draw(z)
+    }
+
+    fn constrain_into(&self, z: &[f64], out: &mut [f64]) -> SoResult<()> {
+        self.constrain_draw_into(z, out)
     }
 
     fn constrain_batch(&self, unconstrained: &[Vec<f64>]) -> SoResult<Vec<Vec<f64>>> {
@@ -3701,8 +3894,13 @@ impl LogDensity for CompiledBayesModel {
 
     fn make_evaluator(&self) -> Box<dyn LogDensityEval + '_> {
         Box::new(CompiledModelEval {
-            graph: &self.joint_graph,
+            model: self,
             ws: self.joint_graph.new_workspace(),
+            det_ws: self
+                .det_graphs
+                .iter()
+                .map(CompiledGraph::new_workspace)
+                .collect(),
         })
     }
 

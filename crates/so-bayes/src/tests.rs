@@ -1979,3 +1979,813 @@ fn fit_laplace_logistic_regression_exact_newton_oracle_parity_and_log_lik() {
     let waic_res = waic(ll).unwrap();
     assert!(loo_res.elpd_loo.is_finite() && waic_res.waic.is_finite());
 }
+
+// =============================================================================
+// Wave A4a: FisherDiag, LowRank, WALNUTS, MCLMC, Columnar Traces & Refusals
+// =============================================================================
+
+#[test]
+fn test_fixture_f1_fisher_diag_and_low_rank() {
+    // ADR-008 Fixture F1: d = 4, m = 4 (columns of Z are samples z_t).
+    let d = 4usize;
+    let m = 4usize;
+    let z_cols = [
+        [1.0_f64, 0.2, 10.0, 0.5],
+        [-1.0, 0.4, -10.0, -0.5],
+        [2.0, -0.2, 5.0, -0.5],
+        [-2.0, -0.4, -5.0, 0.5],
+    ];
+    let prec = [
+        [0.5_f64, -0.3, 0.0, 0.0],
+        [-0.3, 10.0, 0.0, 0.0],
+        [0.0, 0.0, 0.02, -0.01],
+        [0.0, 0.0, -0.01, 2.0],
+    ];
+
+    let mut z_flat = Vec::with_capacity(m * d);
+    let mut g_flat = Vec::with_capacity(m * d);
+    for zt in &z_cols {
+        z_flat.extend_from_slice(zt);
+        for row in &prec {
+            let mut g_j = 0.0_f64;
+            for k in 0..d {
+                g_j -= row[k] * zt[k];
+            }
+            g_flat.push(g_j);
+        }
+    }
+
+    let prev_d = [1.0_f64; 4];
+    let p = [1.0_f64, -2.0, 0.5, 1.5];
+
+    let probe = crate::mcmc::probe_fisher_low_rank(d, m, &z_flat, &g_flat, &prev_d, 2, &p).unwrap();
+
+    let expected_d = [
+        2.009_669_677_645_352,
+        0.100_377_122_645_699_1,
+        50.481_877_734_615_22,
+        0.511_309_992_564_913_6,
+    ];
+    let expected_sigma = [1.075_917_733_522_541, 0.930_835_178_386_103_3];
+    let expected_v = [
+        1.944_645_115_447_655,
+        -0.154_910_326_493_296_5,
+        25.014_958_616_047_15,
+        0.788_804_079_134_673_8,
+    ];
+    let expected_ke = 7.972_575_597_579_915;
+
+    for j in 0..d {
+        assert_close(
+            probe.d_diag[j],
+            expected_d[j],
+            1e-13 * expected_d[j].abs().max(1.0),
+            &format!("F1 d_diag[{j}]"),
+        );
+        assert_close(
+            probe.velocity[j],
+            expected_v[j],
+            1e-13 * expected_v[j].abs().max(1.0),
+            &format!("F1 velocity[{j}]"),
+        );
+    }
+    assert_eq!(probe.sigma.len(), 2);
+    for i in 0..2 {
+        assert_close(
+            probe.sigma[i],
+            expected_sigma[i],
+            1e-13,
+            &format!("F1 sigma[{i}]"),
+        );
+    }
+    assert_close(
+        probe.kinetic_energy,
+        expected_ke,
+        1e-13 * expected_ke,
+        "F1 kinetic energy K(p)",
+    );
+}
+
+#[test]
+fn test_i1_fisher_extreme_scale_equivariance() {
+    // ADR-008 I1: Rescaling z_j -> 10^{s_j} z_j (s_j in [-40, +40]) scales
+    // FisherDiag d_j -> 10^{2 s_j} d_j (rel_err <= 1e-14) and leaves LowRank
+    // preconditioned spectrum invariant (<= 1e-12).
+    let d = 4usize;
+    let m = 4usize;
+    let z_cols = [
+        [1.0_f64, 0.2, 10.0, 0.5],
+        [-1.0, 0.4, -10.0, -0.5],
+        [2.0, -0.2, 5.0, -0.5],
+        [-2.0, -0.4, -5.0, 0.5],
+    ];
+    let prec = [
+        [0.5_f64, -0.3, 0.0, 0.0],
+        [-0.3, 10.0, 0.0, 0.0],
+        [0.0, 0.0, 0.02, -0.01],
+        [0.0, 0.0, -0.01, 2.0],
+    ];
+    let scales = [1e-40_f64, 1e-15, 1e20, 1e40];
+
+    let mut z_base = Vec::with_capacity(m * d);
+    let mut g_base = Vec::with_capacity(m * d);
+    let mut z_scaled = Vec::with_capacity(m * d);
+    let mut g_scaled = Vec::with_capacity(m * d);
+    for zt in &z_cols {
+        for j in 0..d {
+            z_base.push(zt[j]);
+            z_scaled.push(zt[j] * scales[j]);
+            let mut g_j = 0.0_f64;
+            for k in 0..d {
+                g_j -= prec[j][k] * zt[k];
+            }
+            g_base.push(g_j);
+            g_scaled.push(g_j / scales[j]);
+        }
+    }
+
+    let prev_d = [1.0_f64; 4];
+    let p_base = [1.0_f64, -2.0, 0.5, 1.5];
+    let p_scaled: Vec<f64> = p_base
+        .iter()
+        .zip(scales.iter())
+        .map(|(&pi, &si)| pi / si)
+        .collect();
+
+    let base =
+        crate::mcmc::probe_fisher_low_rank(d, m, &z_base, &g_base, &prev_d, 2, &p_base).unwrap();
+    let scaled =
+        crate::mcmc::probe_fisher_low_rank(d, m, &z_scaled, &g_scaled, &prev_d, 2, &p_scaled)
+            .unwrap();
+
+    for j in 0..d {
+        let expected_d = base.d_diag[j] * scales[j] * scales[j];
+        let rel_err = (scaled.d_diag[j] - expected_d).abs() / expected_d;
+        assert!(
+            rel_err <= 1e-14,
+            "I1 FisherDiag coord {j} scale equivariance rel_err={rel_err:.3e}"
+        );
+    }
+    assert_eq!(scaled.sigma.len(), base.sigma.len());
+    for i in 0..base.sigma.len() {
+        assert_close(
+            scaled.sigma[i],
+            base.sigma[i],
+            1e-12,
+            &format!("I1 LowRank sigma[{i}] invariance"),
+        );
+    }
+    assert_close(
+        scaled.kinetic_energy,
+        base.kinetic_energy,
+        1e-12 * base.kinetic_energy,
+        "I1 LowRank K(p) invariance",
+    );
+}
+
+fn neals_funnel_target(
+    dim: usize,
+) -> ClosureLogDensity<impl Fn(&[f64], &mut [f64]) -> so_core::SoResult<f64> + Sync> {
+    ClosureLogDensity::new(dim, move |z: &[f64], grad: &mut [f64]| {
+        let v = z[0];
+        let n_x = (dim - 1) as f64;
+        let inv_var = (-v).exp();
+        if !inv_var.is_finite() {
+            return Err(so_core::SoError::NumericalInstability(
+                "funnel exp(-v) overflow".into(),
+            ));
+        }
+        let mut lp = -0.5 * (v / 3.0) * (v / 3.0) - 0.5 * n_x * v;
+        let mut sum_x2 = 0.0_f64;
+        for j in 1..dim {
+            let xj = z[j];
+            sum_x2 += xj * xj;
+            lp -= 0.5 * xj * xj * inv_var;
+            grad[j] = -xj * inv_var;
+        }
+        grad[0] = -v / 9.0 - 0.5 * n_x + 0.5 * sum_x2 * inv_var;
+        Ok(lp)
+    })
+    .unwrap()
+}
+
+#[test]
+fn test_walnuts_detailed_balance_and_neals_funnel() {
+    let funnel = neals_funnel_target(10);
+
+    // 1. Pointwise detailed balance (<= 1e-14) across mouth-to-neck jumps and levels ell=0..=3.
+    let q_mouth = [1.2, 0.4, -0.3, 0.8, -0.5, 0.2, 0.6, -0.1, 0.3, -0.4];
+    let p_inward = [-1.8, 0.5, -0.4, 0.2, -0.6, 0.3, -0.2, 0.7, -0.3, 0.1];
+    let q_neck = [
+        -3.2, 0.08, -0.05, 0.12, -0.09, 0.04, 0.07, -0.03, 0.06, -0.02,
+    ];
+    let p_neck = [-0.7, 1.1, -0.9, 0.8, -1.2, 0.6, -0.5, 0.9, -0.4, 0.7];
+
+    for (label, q0, p0, eps) in [
+        ("mouth_to_neck", &q_mouth[..], &p_inward[..], 0.35),
+        ("deep_neck", &q_neck[..], &p_neck[..], 0.25),
+    ] {
+        for ell in 0..=3 {
+            let (db_err, sym_err) = crate::mcmc::probe_walnuts_detailed_balance(
+                &funnel, q0, p0, eps, ell, 6, 0.25, 0.85,
+            )
+            .unwrap();
+            assert!(
+                db_err <= 1e-14,
+                "WALNUTS detailed balance failed ({label}, ell={ell}): db_err={db_err:.3e}"
+            );
+            assert!(
+                sym_err <= 1e-11,
+                "WALNUTS symplectic reversibility failed ({label}, ell={ell}): sym_err={sym_err:.3e}"
+            );
+        }
+    }
+
+    // 2. End-to-end 10-D Neal's Funnel recovery with sample_walnuts.
+    let cfg = WalnutsConfig {
+        n_chains: 4,
+        n_warmup: 300,
+        n_draws: 350,
+        target_accept: 0.85,
+        max_treedepth: 8,
+        max_halving_level: 8,
+        micro_energy_tol: 0.25,
+        max_stop_prob: 0.85,
+        mass_matrix: MassMatrixKind::FisherDiag,
+        compute_log_lik: false,
+        seed: 2026,
+        ..WalnutsConfig::default()
+    };
+    let idata = sample_walnuts(&funnel, &cfg).unwrap();
+    assert_eq!(idata.total_divergences(), 0);
+    let v_slice = idata.param_slice("z[0]").unwrap();
+    let v_mean = v_slice.iter().sum::<f64>() / (v_slice.len() as f64);
+    let v_var =
+        v_slice.iter().map(|&x| (x - v_mean).powi(2)).sum::<f64>() / ((v_slice.len() - 1) as f64);
+    let v_sd = v_var.sqrt();
+    assert!(
+        v_mean.abs() < 0.75,
+        "WALNUTS Neal's funnel v_mean={v_mean:.3} drifted from 0.0"
+    );
+    assert!(
+        (2.1..=3.9).contains(&v_sd),
+        "WALNUTS Neal's funnel v_sd={v_sd:.3} failed to recover 3.0"
+    );
+}
+
+#[test]
+fn test_mclmc_gaussian_moment_recovery_and_diagnostics() {
+    // 10-D anisotropic Gaussian: verifies exact c = d - 1 Sundman measure
+    // (c = d would bias SD by +5.4% at d = 10).
+    let d = 10usize;
+    let mu_true = [0.5, -1.0, 0.25, 1.5, -0.75, 0.0, 2.0, -0.5, 0.8, -1.2];
+    let sd_true = [0.3, 0.5, 0.8, 1.0, 1.2, 1.5, 2.0, 2.5, 3.0, 4.0];
+    let target = ClosureLogDensity::new(d, move |z: &[f64], grad: &mut [f64]| {
+        let mut lp = 0.0_f64;
+        for j in 0..d {
+            let inv_v = 1.0 / (sd_true[j] * sd_true[j]);
+            let diff = z[j] - mu_true[j];
+            lp -= 0.5 * diff * diff * inv_v;
+            grad[j] = -diff * inv_v;
+        }
+        Ok(lp)
+    })
+    .unwrap();
+
+    let cfg = MclmcConfig {
+        n_chains: 4,
+        n_warmup: 1200,
+        n_draws: 3000,
+        target_eevpd: 5e-4,
+        max_eevpd: 0.05,
+        adapt_mass_matrix: true,
+        compute_log_lik: false,
+        seed: 777,
+        ..MclmcConfig::default()
+    };
+    let idata = sample_mclmc(&target, &cfg).unwrap();
+    let diag = idata
+        .mclmc_diagnostics()
+        .expect("sample_mclmc must populate mclmc_diagnostics");
+    assert!(diag.unadjusted);
+    assert_eq!(diag.eevpd.len(), 4);
+    assert_eq!(diag.l_adapted.len(), 4);
+    assert_eq!(diag.step_size.len(), 4);
+    for c in 0..4 {
+        assert!(diag.eevpd[c].is_finite() && diag.eevpd[c] <= cfg.max_eevpd);
+        assert!(diag.l_adapted[c].is_finite() && diag.l_adapted[c] > 0.0);
+        assert!(diag.step_size[c].is_finite() && diag.step_size[c] > 0.0);
+    }
+
+    let mut mean_sd_ratio = 0.0_f64;
+    for j in 0..d {
+        let slice = idata.param_slice_at(j).unwrap();
+        let m_hat = slice.iter().sum::<f64>() / (slice.len() as f64);
+        let v_hat =
+            slice.iter().map(|&x| (x - m_hat).powi(2)).sum::<f64>() / ((slice.len() - 1) as f64);
+        let sd_hat = v_hat.sqrt();
+        assert!(
+            (m_hat - mu_true[j]).abs() < 0.18 * sd_true[j],
+            "MCLMC mean[{j}]={m_hat:.4} vs true {}",
+            mu_true[j]
+        );
+        let ratio = sd_hat / sd_true[j];
+        assert!(
+            (ratio - 1.0).abs() < 0.10,
+            "MCLMC sd[{j}] ratio={ratio:.4} vs 1.0"
+        );
+        mean_sd_ratio += ratio;
+    }
+    mean_sd_ratio /= d as f64;
+    assert!(
+        (mean_sd_ratio - 1.0).abs() < 0.03,
+        "MCLMC average SD ratio={mean_sd_ratio:.4} indicates wrong Sundman measure (c=d biases +5.4%)"
+    );
+
+    // Serde round-trip preserves mclmc_diagnostics and columnar buffers.
+    let json = serde_json::to_string(&idata).unwrap();
+    let back: InferenceData = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.mclmc_diagnostics(), idata.mclmc_diagnostics());
+    assert_eq!(
+        back.param_slice("z[0]").unwrap(),
+        idata.param_slice("z[0]").unwrap()
+    );
+}
+
+#[test]
+fn test_i3_1t_vs_4t_bit_determinism_a4a() {
+    // Correlated 6-D Gaussian target exercising FisherDiag, LowRank, WALNUTS, and MCLMC
+    // under RAYON 1T vs 4T thread pools for bit-identical draws.
+    let d = 6usize;
+    let target = ClosureLogDensity::new(d, move |z: &[f64], grad: &mut [f64]| {
+        let mut lp = 0.0_f64;
+        for j in 0..d {
+            let scale = (j + 1) as f64;
+            let diff = if j == 0 { z[0] } else { z[j] - 0.5 * z[j - 1] };
+            let prec = scale;
+            lp -= 0.5 * prec * diff * diff;
+            grad[j] = -prec * diff;
+        }
+        for j in 0..(d - 1) {
+            let scale_next = (j + 2) as f64;
+            let diff_next = z[j + 1] - 0.5 * z[j];
+            grad[j] += 0.5 * scale_next * diff_next;
+        }
+        Ok(lp)
+    })
+    .unwrap();
+
+    let pool_1 = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let pool_4 = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+
+    // 1. NUTS FisherDiag
+    let nuts_fd = NutsConfig {
+        n_chains: 4,
+        n_warmup: 80,
+        n_draws: 40,
+        max_treedepth: 6,
+        mass_matrix: MassMatrixKind::FisherDiag,
+        compute_log_lik: false,
+        seed: 101,
+        ..NutsConfig::default()
+    };
+    let a1 = pool_1.install(|| sample_nuts(&target, &nuts_fd).unwrap());
+    let a4 = pool_4.install(|| sample_nuts(&target, &nuts_fd).unwrap());
+    assert_eq!(
+        a1.param_major_draws()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
+        a4.param_major_draws()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
+        "NUTS FisherDiag 1T vs 4T must be bit-identical"
+    );
+
+    // 2. NUTS LowRank
+    let nuts_lr = NutsConfig {
+        mass_matrix: MassMatrixKind::LowRank { max_rank: 4 },
+        ..nuts_fd
+    };
+    let b1 = pool_1.install(|| sample_nuts(&target, &nuts_lr).unwrap());
+    let b4 = pool_4.install(|| sample_nuts(&target, &nuts_lr).unwrap());
+    assert_eq!(
+        b1.param_major_draws()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
+        b4.param_major_draws()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
+        "NUTS LowRank 1T vs 4T must be bit-identical"
+    );
+
+    // 3. WALNUTS
+    let w_cfg = WalnutsConfig {
+        n_chains: 4,
+        n_warmup: 80,
+        n_draws: 40,
+        max_treedepth: 6,
+        max_halving_level: 5,
+        mass_matrix: MassMatrixKind::FisherDiag,
+        compute_log_lik: false,
+        seed: 202,
+        ..WalnutsConfig::default()
+    };
+    let w1 = pool_1.install(|| sample_walnuts(&target, &w_cfg).unwrap());
+    let w4 = pool_4.install(|| sample_walnuts(&target, &w_cfg).unwrap());
+    assert_eq!(
+        w1.param_major_draws()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
+        w4.param_major_draws()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
+        "WALNUTS 1T vs 4T must be bit-identical"
+    );
+
+    // 4. MCLMC
+    let m_cfg = MclmcConfig {
+        n_chains: 4,
+        n_warmup: 120,
+        n_draws: 60,
+        compute_log_lik: false,
+        seed: 303,
+        ..MclmcConfig::default()
+    };
+    let m1 = pool_1.install(|| sample_mclmc(&target, &m_cfg).unwrap());
+    let m4 = pool_4.install(|| sample_mclmc(&target, &m_cfg).unwrap());
+    assert_eq!(
+        m1.param_major_draws()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
+        m4.param_major_draws()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
+        "MCLMC 1T vs 4T must be bit-identical"
+    );
+}
+
+#[test]
+fn test_negative_refusals_n1_n2_n5() {
+    // N1: sample_mclmc with dim < 2 (dim = 0 via validate and dim = 1 via sample_mclmc).
+    assert!(matches!(
+        MclmcConfig::default().validate(0),
+        Err(so_core::SoError::InvalidInput(_))
+    ));
+    let target_1d = ClosureLogDensity::new(1, |z: &[f64], grad: &mut [f64]| {
+        grad[0] = -z[0];
+        Ok(-0.5 * z[0] * z[0])
+    })
+    .unwrap();
+    assert!(matches!(
+        sample_mclmc(&target_1d, &MclmcConfig::default()),
+        Err(so_core::SoError::InvalidInput(_))
+    ));
+
+    // N2: sample_mclmc with severe energy drift exceeding max_eevpd -> ConvergenceFailure.
+    let target_4d = ClosureLogDensity::new(4, |z: &[f64], grad: &mut [f64]| {
+        let mut lp = 0.0_f64;
+        for j in 0..4 {
+            let s = 10.0_f64;
+            lp -= 0.5 * s * z[j] * z[j];
+            grad[j] = -s * z[j];
+        }
+        Ok(lp)
+    })
+    .unwrap();
+    let drift_cfg = MclmcConfig {
+        n_chains: 2,
+        n_warmup: 0,
+        n_draws: 100,
+        init_step_size: Some(3.5),
+        max_eevpd: 0.05,
+        adapt_mass_matrix: false,
+        compute_log_lik: false,
+        seed: 55,
+        ..MclmcConfig::default()
+    };
+    assert!(matches!(
+        sample_mclmc(&target_4d, &drift_cfg),
+        Err(so_core::SoError::ConvergenceFailure { .. })
+    ));
+
+    // N5: FisherDiag & LowRank with flat zero-gradient coordinate (g == 0),
+    // stuck coordinate (z == const), and both-constant coordinate -> finite positive metric.
+    let d = 4usize;
+    let m = 5usize;
+    let mut z_flat = Vec::with_capacity(m * d);
+    let mut g_flat = Vec::with_capacity(m * d);
+    for t in 0..m {
+        let tf = (t as f64) - 2.0;
+        // coord 0: normal varying z and g
+        // coord 1: flat improper zero-gradient (g == 0, z varying)
+        // coord 2: stuck coordinate (z == 3.5, g varying)
+        // coord 3: both constant (z == 2.0, g == 0.0)
+        z_flat.extend_from_slice(&[tf, 0.5 * tf, 3.5, 2.0]);
+        g_flat.extend_from_slice(&[-2.0 * tf, 0.0, -0.4 * tf, 0.0]);
+    }
+    let prev_d = [1.0, 2.0, 3.0, 4.5];
+    let p = [1.0, -1.0, 0.5, 0.25];
+    let d_only = crate::mcmc::probe_fisher_diag(d, m, &z_flat, &g_flat, &prev_d).unwrap();
+    let lr = crate::mcmc::probe_fisher_low_rank(d, m, &z_flat, &g_flat, &prev_d, 2, &p).unwrap();
+
+    for j in 0..d {
+        assert!(d_only[j].is_finite() && d_only[j] > 0.0);
+        assert!(lr.d_diag[j].is_finite() && lr.d_diag[j] > 0.0);
+        assert!(lr.velocity[j].is_finite());
+    }
+    assert_close(d_only[3], 4.5, 1e-15, "N5 both-constant retains prev_d");
+    assert!(lr.kinetic_energy.is_finite() && lr.kinetic_energy > 0.0);
+}
+
+#[test]
+fn test_columnar_inference_data_and_constrain_into() {
+    let y = [28.0, 8.0, -3.0, 7.0, -1.0, 1.0, 18.0, 12.0];
+    let sigma = [15.0, 10.0, 16.0, 11.0, 9.0, 11.0, 10.0, 18.0];
+    let model = hierarchical_normal_model(&y, &sigma, false).unwrap();
+
+    let z = vec![0.3_f64; model.unconstrained_dim()];
+    let c_alloc = model.constrain_draw(&z).unwrap();
+    let mut c_into = vec![0.0_f64; model.total_output_dim()];
+    model.constrain_draw_into(&z, &mut c_into).unwrap();
+    for (a, b) in c_alloc.iter().zip(c_into.iter()) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+
+    let cfg = NutsConfig {
+        n_chains: 2,
+        n_warmup: 60,
+        n_draws: 50,
+        max_treedepth: 6,
+        mass_matrix: MassMatrixKind::FisherDiag,
+        compute_log_lik: false,
+        seed: 99,
+        ..NutsConfig::default()
+    };
+    let idata = sample_nuts(&model, &cfg).unwrap();
+    for (p_idx, name) in idata.param_names.iter().enumerate() {
+        let slice = idata.param_slice(name).unwrap();
+        let flat = idata.param_flat(name).unwrap();
+        assert_eq!(slice.len(), idata.n_chains * idata.n_draws);
+        assert_eq!(slice, flat.as_slice());
+        assert_eq!(slice, idata.param_slice_at(p_idx).unwrap());
+        let rh_mat = r_hat_matrix(slice, idata.n_chains, idata.n_draws).unwrap();
+        let rh_ch = r_hat(&idata.param_chains(name).unwrap()).unwrap();
+        assert_eq!(rh_mat.to_bits(), rh_ch.to_bits());
+    }
+}
+
+#[test]
+fn test_wave_a4a_phase_c_round1_regressions_s1_s2_s3_s4_m1() {
+    // S1a: Highly anisotropic 2-D Gaussian N(0, diag(1e6, 1e-6)) Window-0 trajectory
+    // (sigma_0 = 1000, sigma_1 = 0.001, step ~ 0.003 so sd_z[0] * sd_g[0] ~ 1e-11 << 1e-6).
+    let d = 2usize;
+    let m = 20usize;
+    let mut z_aniso = Vec::with_capacity(m * d);
+    let mut g_aniso = Vec::with_capacity(m * d);
+    for t in 0..m {
+        let tf = (t as f64) - 9.5;
+        let z0 = 500.0 + 0.003 * tf;
+        let z1 = 0.0005 + 0.0003 * (if t % 2 == 0 { 1.0 } else { -1.0 });
+        z_aniso.push(z0);
+        z_aniso.push(z1);
+        g_aniso.push(-z0 / 1e6);
+        g_aniso.push(-z1 / 1e-6);
+    }
+    let d_aniso = crate::mcmc::probe_fisher_diag(d, m, &z_aniso, &g_aniso, &[1.0, 1.0]).unwrap();
+    assert!(
+        (d_aniso[0] - 1e6).abs() / 1e6 < 1e-10,
+        "S1a anisotropic wide coordinate crushed: got {}, expected 1e6",
+        d_aniso[0]
+    );
+    assert!(
+        (d_aniso[1] - 1e-6).abs() / 1e-6 < 1e-10,
+        "S1a anisotropic narrow coordinate wrong: got {}, expected 1e-6",
+        d_aniso[1]
+    );
+
+    // S1b: Flat / constant-gradient coordinate (g == 3.0 + FMA roundoff) falls back to sd_z^2
+    // without 1e6x per-window exponential runaway.
+    let mut z_flat = Vec::with_capacity(m);
+    let mut g_flat = Vec::with_capacity(m);
+    for t in 0..m {
+        let tf = (t as f64) - 9.5;
+        z_flat.push(0.5 * tf);
+        g_flat.push(3.0 + 1e-16 * tf);
+    }
+    let d_flat = crate::mcmc::probe_fisher_diag(1, m, &z_flat, &g_flat, &[1.0]).unwrap();
+    let z_var: f64 = z_flat.iter().map(|&v| v * v).sum::<f64>() / ((m - 1) as f64);
+    assert_close(
+        d_flat[0],
+        z_var,
+        1e-12 * z_var,
+        "S1b constant-gradient coordinate must equal sample variance (zero runaway)",
+    );
+
+    // S1c: Tiny scale sd_z = 1e-101, sd_g = 1e+95 -> true d = 1e-196 (no premature squaring underflow).
+    let z_tiny = [-1e-101_f64, 1e-101_f64];
+    let g_tiny = [1e95_f64, -1e95_f64];
+    let d_tiny = crate::mcmc::probe_fisher_diag(1, 2, &z_tiny, &g_tiny, &[1.0]).unwrap();
+    assert!(
+        (d_tiny[0] - 1e-196).abs() / 1e-196 < 1e-13,
+        "S1c tiny scale underflowed: got {:e}, expected 1e-196",
+        d_tiny[0]
+    );
+
+    // S1d: median_diag_scale_ratio must not overflow on o / n > 1e308.
+    let med_extreme = crate::mcmc::probe_median_diag_scale_ratio(&[1e200], &[1e-200]);
+    assert!(
+        (med_extreme - 1e200).abs() / 1e200 < 1e-14,
+        "S1d median_diag_scale_ratio overflowed: got {med_extreme:e}"
+    );
+
+    // S2: ordered_normal(dim = 1) + Exp + LowerBound + UpperBound + Interval via constrain_draw_into & NUTS.
+    let mut mb = ModelBuilder::new();
+    let _cut1 = mb.ordered_normal("cut1", 1, 0.0, 1.0).unwrap();
+    let _cut3 = mb.ordered_normal("cut3", 3, 0.0, 1.0).unwrap();
+    let _sig = mb.half_normal("sig", 2.0).unwrap();
+    let _p = mb.beta("p", 2.0, 2.0).unwrap();
+    let _u = mb.uniform("u", -2.5, 4.5).unwrap();
+    let model = mb.compile().unwrap();
+    let z_pt = vec![0.3, -0.4, 0.2, 0.5, 0.7, -0.8, 1.1];
+    let c_alloc = model.constrain_draw(&z_pt).unwrap();
+    let mut c_into = vec![0.0_f64; model.total_output_dim()];
+    model.constrain_draw_into(&z_pt, &mut c_into).unwrap();
+    for (i, (&a, &b)) in c_alloc.iter().zip(c_into.iter()).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "S2 constrain_draw_into mismatch at {i}"
+        );
+    }
+    assert_eq!(c_into[0].to_bits(), z_pt[0].to_bits());
+    let s2_idata = sample_nuts(
+        &model,
+        &NutsConfig {
+            n_chains: 1,
+            n_warmup: 20,
+            n_draws: 20,
+            max_treedepth: 5,
+            compute_log_lik: false,
+            seed: 12,
+            ..NutsConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(s2_idata.n_draws, 20);
+
+    // S3a: esh_kick_in_place at dim = 512 with steep radial kick aligning u with e_buf
+    // (||u_perp||_2 in (0, 1e-165), triggering linearspan long_dot if dot(u_perp, u_perp) were used).
+    let d512 = 512usize;
+    let mut u = vec![0.0_f64; d512];
+    u[0] = 1.0;
+    u[1] = 1e-170;
+    let mut g_tilde = vec![0.0_f64; d512];
+    g_tilde[0] = 1e6;
+    let dk = crate::mcmc::probe_esh_kick(&mut u, &g_tilde, 0.5).unwrap();
+    assert!(dk.is_finite());
+    assert!((so_linalg::l2_norm(&u) - 1.0).abs() < 1e-14);
+
+    // Also test anti-aligned u_par < 0 with tiny u_perp at dim = 512.
+    u.fill(0.0);
+    u[0] = -1.0;
+    u[1] = 1e-170;
+    let dk_anti = crate::mcmc::probe_esh_kick(&mut u, &g_tilde, 0.5).unwrap();
+    assert!(dk_anti.is_finite());
+    assert!((so_linalg::l2_norm(&u) - 1.0).abs() < 1e-14);
+
+    // S3b: sample_mclmc warmup recovery from catastrophic initial step size & narrow sigma = 1e-7.
+    let target_narrow = ClosureLogDensity::new(4, |z: &[f64], grad: &mut [f64]| {
+        let inv_v = 1e14_f64;
+        let mut lp = 0.0_f64;
+        for j in 0..4 {
+            lp -= 0.5 * z[j] * z[j] * inv_v;
+            grad[j] = -z[j] * inv_v;
+        }
+        Ok(lp)
+    })
+    .unwrap();
+    let mclmc_narrow = sample_mclmc(
+        &target_narrow,
+        &MclmcConfig {
+            n_chains: 2,
+            n_warmup: 600,
+            n_draws: 200,
+            init_step_size: Some(1.0),
+            init: Some(vec![0.0; 4]),
+            init_radius: 1e-7,
+            adapt_mass_matrix: false,
+            compute_log_lik: false,
+            seed: 88,
+            ..MclmcConfig::default()
+        },
+    )
+    .unwrap();
+    let diag = mclmc_narrow.mclmc_diagnostics().unwrap();
+    assert!(diag.eevpd.iter().all(|&e| e.is_finite() && e <= 0.05));
+    assert!(diag.step_size.iter().all(|&e| e < 1e-6));
+
+    // S4: MassMatrixKind::LowRank { max_rank: usize::MAX } must clamp to dim (no overflow/OOM panic).
+    let target_3d = ClosureLogDensity::new(3, |z: &[f64], grad: &mut [f64]| {
+        let mut lp = 0.0_f64;
+        for j in 0..3 {
+            lp -= 0.5 * z[j] * z[j];
+            grad[j] = -z[j];
+        }
+        Ok(lp)
+    })
+    .unwrap();
+    let lr_max = MassMatrixKind::LowRank {
+        max_rank: usize::MAX,
+    };
+    let n_res = sample_nuts(
+        &target_3d,
+        &NutsConfig {
+            n_chains: 1,
+            n_warmup: 40,
+            n_draws: 20,
+            max_treedepth: 5,
+            mass_matrix: lr_max,
+            compute_log_lik: false,
+            seed: 7,
+            ..NutsConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(n_res.n_draws, 20);
+    let w_res = sample_walnuts(
+        &target_3d,
+        &WalnutsConfig {
+            n_chains: 1,
+            n_warmup: 40,
+            n_draws: 20,
+            max_treedepth: 5,
+            mass_matrix: lr_max,
+            compute_log_lik: false,
+            seed: 7,
+            ..WalnutsConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(w_res.n_draws, 20);
+    let h_res = sample_hmc(
+        &target_3d,
+        &HmcConfig {
+            n_chains: 1,
+            n_warmup: 40,
+            n_draws: 20,
+            n_leapfrog: 5,
+            mass_matrix: lr_max,
+            compute_log_lik: false,
+            seed: 7,
+            ..HmcConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(h_res.n_draws, 20);
+
+    // M1: sample_hmc validates init_radius and init length/finiteness cleanly.
+    assert!(matches!(
+        sample_hmc(
+            &target_3d,
+            &HmcConfig {
+                init: Some(vec![0.0, 1.0]),
+                ..HmcConfig::default()
+            }
+        ),
+        Err(so_core::SoError::DimensionMismatch { .. })
+    ));
+    assert!(matches!(
+        sample_hmc(
+            &target_3d,
+            &HmcConfig {
+                init: Some(vec![0.0, f64::NAN, 0.0]),
+                ..HmcConfig::default()
+            }
+        ),
+        Err(so_core::SoError::NonFiniteInput { .. })
+    ));
+    assert!(matches!(
+        sample_hmc(
+            &target_3d,
+            &HmcConfig {
+                init_radius: -0.5,
+                ..HmcConfig::default()
+            }
+        ),
+        Err(so_core::SoError::InvalidInput(_))
+    ));
+}

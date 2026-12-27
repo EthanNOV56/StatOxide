@@ -40,7 +40,7 @@ use crate::utils::{
     is_fe_nested_in_cluster, mat_from_col_vecs, mat_to_col_vecs, normal_inference, quad_form,
     resolve_col_names, safe_dot, safe_gram_xtx, safe_norm_sq, serde_mat,
     solve_equilibrated_symmetric_lu, std_errors_from_vcov, symmetrize, t_inference, validate_alpha,
-    validate_panel_vcov_for_weights, wald_linear_test,
+    validate_panel_vcov_for_absorbed_fe, validate_panel_vcov_for_weights, wald_linear_test,
 };
 
 /// Instrumental-variables estimator family.
@@ -928,6 +928,8 @@ impl IvModel {
 
         let n = decomp_inputs.y_eq.len();
         let fe_refs_orig: Vec<&[usize]> = fe_vecs.iter().map(Vec::as_slice).collect();
+
+        validate_panel_vcov_for_absorbed_fe(active_vcov.as_ref(), absorbed_dof)?;
 
         // Pre-encode clustering / panel-time structure ONCE across structural VCOV and all diagnostics.
         let prepared_vcov = PreparedVcov::with_weights(
@@ -3229,6 +3231,8 @@ fn prepare_iv_matrices(
         if !config.weights.is_uniform() {
             spec = spec.with_typed_weights(&config.weights)?;
         }
+        let hdfe = spec.prepare()?;
+        validate_panel_vcov_for_absorbed_fe(&config.vcov, hdfe.absorbed_dof)?;
 
         let mut all_cols: Vec<Vec<f64>> = Vec::with_capacity(1 + k1 + k2 + l2);
         all_cols.push(y.to_vec());
@@ -3239,7 +3243,7 @@ fn prepare_iv_matrices(
         all_cols.extend(mat_to_col_vecs(z_excl));
 
         let col_refs: Vec<&[f64]> = all_cols.iter().map(Vec::as_slice).collect();
-        let out = spec.demean_columns(&col_refs)?;
+        let out = hdfe.demean_columns(&col_refs)?;
         let n_act = out.info.n_active;
         let act_idx: Vec<usize> = out
             .info
@@ -7461,11 +7465,13 @@ mod tests {
         let x_endog = Mat::from_fn(n, 1, |i, _| endog[i]);
         let z_excl = Mat::from_fn(n, 2, |i, j| if j == 0 { z1[i] } else { z2[i] });
 
-        let mut cfg_cl = IvConfig::default();
-        cfg_cl.small_sample = true;
-        cfg_cl.vcov = PanelVcovSpec::OneWayCluster {
-            clusters: clusters.clone(),
-            small_sample_correction: true,
+        let cfg_cl = IvConfig {
+            small_sample: true,
+            vcov: PanelVcovSpec::OneWayCluster {
+                clusters: clusters.clone(),
+                small_sample_correction: true,
+            },
+            ..IvConfig::default()
         };
         let fit_cl = IvModel::fit(
             &y,

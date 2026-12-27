@@ -192,7 +192,8 @@ def test_fe_ols_wage_panel_munnell_grunfeld_wls_3way_nested_dof_vcov_and_arrow_p
     _assert_close(so_3fe.coefficients, als.params.values, rtol=1e-12, atol=1e-12, label="3FE")
     _assert_close(so_3fe.std_errors, als.std_errors.values, rtol=1e-12, atol=1e-12, label="3FE")
 
-    # 4. Classic `grunfeld` panel: `hc0..hc4` and Bartlett `hac` verification
+    # 4. Classic `grunfeld` panel: `hc0`/`hc1` FE parity, absorbed-FE `hc2..hc4` refusal (ADR-007),
+    #    unabsorbed `hc2..hc4` parity vs `sm.OLS`, and Bartlett `hac` verification
     gr = grunfeld.load_pandas().data
     yg = gr["invest"].to_numpy(float)
     xg = gr[["value", "capital"]].to_numpy(float)
@@ -203,23 +204,35 @@ def test_fe_ols_wage_panel_munnell_grunfeld_wls_3way_nested_dof_vcov_and_arrow_p
     d_firm = pd.get_dummies(gr["firm"], drop_first=False, dtype=float).to_numpy()
     ols_full = sm.OLS(yg, np.hstack([xg, d_firm])).fit()
 
-    for vcov_name, sm_name, ref_fit in [
-        ("hc0", "HC0", ols_full),
-        ("hc1", "HC1", ols_full),
-        ("hc2", "HC2", ols_dem),
-        ("hc3", "HC3", ols_dem),
-    ]:
+    for vcov_name, sm_name in [("hc0", "HC0"), ("hc1", "HC1")]:
         so_hc = so.panel.fit_fe_ols(yg, xg, [fg], vcov=vcov_name)
         _assert_close(
             so_hc.std_errors,
-            ref_fit.get_robustcov_results(cov_type=sm_name).bse[:2],
+            ols_full.get_robustcov_results(cov_type=sm_name).bse[:2],
             rtol=1e-11,
             atol=1e-11,
             label=f"Grunfeld FE {vcov_name}",
         )
 
-    # Exact HC4 formula (Cribari-Neto 2004): omega_i = e_i^2 / (1 - h_ii)^{min(4, n * h_ii / k)}
-    so_hc4 = so.panel.fit_fe_ols(yg, xg, [fg], vcov="hc4")
+    # ADR-007: absorbed FEs (absorbed_dof > 0) refuse leverage-adjusted HC2/HC3/HC4
+    for bad_hc in ("hc2", "hc3", "hc4"):
+        with pytest.raises(so.StatOxideError):
+            so.panel.fit_fe_ols(yg, xg, [fg], vcov=bad_hc)
+
+    # Unabsorbed (fe_groups=[], absorbed_dof == 0) permits HC2/HC3/HC4 matching sm.OLS
+    for vcov_name, sm_name in [("hc2", "HC2"), ("hc3", "HC3")]:
+        so_hc_unabs = so.panel.fit_fe_ols(yt, xt, [], vcov=vcov_name)
+        _assert_close(
+            so_hc_unabs.std_errors,
+            ols_dem.get_robustcov_results(cov_type=sm_name).bse,
+            rtol=1e-11,
+            atol=1e-11,
+            label=f"Grunfeld unabsorbed {vcov_name}",
+        )
+
+    # Exact HC4 formula (Cribari-Neto 2004) on unabsorbed design:
+    # omega_i = e_i^2 / (1 - h_ii)^{min(4, n * h_ii / k)}
+    so_hc4 = so.panel.fit_fe_ols(yt, xt, [], vcov="hc4")
     xtx_inv = np.linalg.inv(xt.T @ xt)
     h_ii = np.einsum("ij,jk,ik->i", xt, xtx_inv, xt)
     e_g = yt - xt @ so_hc4.coefficients
@@ -227,7 +240,11 @@ def test_fe_ols_wage_panel_munnell_grunfeld_wls_3way_nested_dof_vcov_and_arrow_p
     w_hc4 = (e_g**2) / ((1.0 - h_ii) ** delta_i)
     v_hc4 = xtx_inv @ ((xt * w_hc4[:, None]).T @ xt) @ xtx_inv
     _assert_close(
-        so_hc4.std_errors, np.sqrt(np.diag(v_hc4)), rtol=1e-11, atol=1e-11, label="Grunfeld HC4"
+        so_hc4.std_errors,
+        np.sqrt(np.diag(v_hc4)),
+        rtol=1e-11,
+        atol=1e-11,
+        label="Grunfeld unabsorbed HC4",
     )
 
     so_hac = so.panel.fit_fe_ols(yg, xg, [fg], vcov="hac", hac_lags=3, hac_kernel="bartlett")

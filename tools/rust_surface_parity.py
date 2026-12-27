@@ -314,6 +314,7 @@ _SO_LINALG_BLAS_PLUMBING: tuple[str, ...] = (
     "mat_mul",
     "mat_mul_into",
     "mat_mul_t",
+    "mat_mul_with_par",
     "mat_scal_in_place",
     "mat_sub",
     "mat_vec_mul",

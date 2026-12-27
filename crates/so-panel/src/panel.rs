@@ -30,8 +30,9 @@ use crate::utils::{
     equilibrate_active_weights_for_panel, equilibrated_qr_full_rank, exact_pow2_scale, f_sf,
     has_constant_column, invert_symmetric, mat_from_col_vecs, mat_to_col_vecs, normal_inference,
     normal_two_sided_p, psd_pinv_with_rank, quad_form, resolve_col_names, safe_gram_xtx, serde_mat,
-    std_errors_from_vcov, symmetrize, t_inference, validate_alpha, validate_panel_vcov_for_weights,
-    validate_xy, wald_linear_test,
+    std_errors_from_vcov, symmetrize, t_inference, validate_alpha,
+    validate_panel_vcov_for_absorbed_fe, validate_panel_vcov_for_weights, validate_xy,
+    wald_linear_test,
 };
 
 /// Covariance estimator specification shared across panel, IV, and event-study models.
@@ -797,6 +798,7 @@ impl PreparedFeOls {
             Some(spec) => spec.subset(self.fe_state.active_indices(), self.n_obs_input)?,
             None => self.default_active_vcov.clone(),
         };
+        validate_panel_vcov_for_absorbed_fe(&active_vcov, self.fe_state.absorbed_dof())?;
         let df_resid_vcov = compute_vcov_df_resid(
             self.n_eff,
             self.rank,
@@ -849,6 +851,7 @@ impl PreparedFeOls {
             has_interior_omission,
             self.has_zero_weight,
         )?;
+        validate_panel_vcov_for_absorbed_fe(active_vcov, self.fe_state.absorbed_dof())?;
 
         if matches!(active_vcov, PanelVcovSpec::Homoskedastic) {
             if !sigma2_unscaled.is_finite() || sigma2_unscaled < 0.0 {
@@ -2169,6 +2172,7 @@ impl FeOlsModel {
                 spec = spec.with_typed_weights(&config.weights)?;
             }
             let hdfe = spec.prepare()?;
+            validate_panel_vcov_for_absorbed_fe(&config.vcov, hdfe.absorbed_dof)?;
 
             // Zero-copy column views for column-major matrices; fallback copy for strided views.
             let contiguous_x_refs: Option<Vec<&[f64]>> =

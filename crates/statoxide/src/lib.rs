@@ -160,9 +160,9 @@ pub mod prelude {
     #[cfg(feature = "linalg")]
     pub use so_linalg::{
         CholeskySolver, Col, ColMut, ColPivQrSolver, ColRef, EquilibratedCholesky, EquilibratedLu,
-        HdfeDemeanOutput, HdfeResult, HdfeSpec, LowRankWoodbury, LuSolver, Mat, MatMut, MatRef,
-        Par, ProductWorkspace, SparseCsc, SvdSolver, SymEigSolver, get_global_parallelism,
-        set_global_parallelism, shrink_off_diagonal_in_place,
+        HdfeDemeanOutput, HdfeResult, HdfeSlopeSpec, HdfeSpec, LowRankWoodbury, LuSolver, Mat,
+        MatMut, MatRef, Par, PrevalidatedMat, ProductWorkspace, SparseCsc, SvdSolver, SymEigSolver,
+        get_global_parallelism, set_global_parallelism, shrink_off_diagonal_in_place,
     };
 
     #[cfg(feature = "autodiff")]
@@ -386,18 +386,19 @@ pub mod prelude {
         AdviConfig, AdviMode, AdviResult, BayesFactorResult, BayesLinearConfig,
         BayesLogisticConfig, BayesRegressionResult, ClosureLogDensity, CompiledBayesModel,
         HierarchicalNormalConfig, HmcConfig, InferenceData, LaplaceConfig, LaplaceResult,
-        LogDensity, LogDensityEval, MassMatrixKind, MetropolisConfig, ModelBuilder,
-        ModelComparisonResult, ModelComparisonRow, NutsConfig, Param, ParamSummary,
-        PathfinderConfig, PathfinderResult, PosteriorSummary, PredictiveSamples, PsisLooResult,
-        RvHandle, RvVecHandle, SampleStats, SavageDickeyResult, SigmaPrior, SliceConfig, SmcConfig,
-        SmcKernel, SmcResult, SmcTarget, WaicResult, WeightMethod, bayes_factor,
-        bayesian_linear_regression, bayesian_logistic_regression, bfmi_per_chain,
-        bfmi_per_chain_matrix, compare_models, ess_bulk, ess_bulk_matrix, ess_tail,
-        ess_tail_matrix, eti, fit_advi, fit_hierarchical_normal, fit_laplace, fit_pathfinder, hdi,
-        hierarchical_normal_model, hierarchical_normal_model_configured, mcse_mean,
-        mcse_mean_matrix, mcse_sd, mcse_sd_matrix, psis_loo, psis_smooth_log_weights, r_hat,
-        r_hat_matrix, sample_hmc, sample_metropolis, sample_nuts, sample_slice, sample_smc,
-        savage_dickey_bf, summarize, waic,
+        LogDensity, LogDensityEval, MassMatrixKind, MclmcConfig, MclmcDiagnostics,
+        MetropolisConfig, ModelBuilder, ModelComparisonResult, ModelComparisonRow, NutsConfig,
+        Param, ParamSummary, PathfinderConfig, PathfinderResult, PosteriorSummary,
+        PredictiveSamples, PsisLooResult, RvHandle, RvVecHandle, SampleStats, SavageDickeyResult,
+        SigmaPrior, SliceConfig, SmcConfig, SmcKernel, SmcResult, SmcTarget, WaicResult,
+        WalnutsConfig, WeightMethod, bayes_factor, bayesian_linear_regression,
+        bayesian_logistic_regression, bfmi_per_chain, bfmi_per_chain_matrix, compare_models,
+        ess_bulk, ess_bulk_matrix, ess_tail, ess_tail_matrix, eti, fit_advi,
+        fit_hierarchical_normal, fit_laplace, fit_pathfinder, hdi, hierarchical_normal_model,
+        hierarchical_normal_model_configured, mcse_mean, mcse_mean_matrix, mcse_sd, mcse_sd_matrix,
+        psis_loo, psis_smooth_log_weights, r_hat, r_hat_matrix, sample_hmc, sample_mclmc,
+        sample_metropolis, sample_nuts, sample_slice, sample_smc, sample_walnuts, savage_dickey_bf,
+        summarize, waic,
     };
 }
 
@@ -1443,9 +1444,13 @@ mod tests {
         let fe =
             FeOlsModel::fit_formula("y ~ x1 + x2 | firm + year", &view, &FeOlsConfig::default())
                 .expect("fe_ols");
-        let fe_hc3 = fe.with_vcov(&PanelVcovSpec::HC3).expect("fe with_vcov HC3");
-        assert_eq!(fe_hc3.vcov_kind, VcovKind::HC3);
-        assert_ne!(fe_hc3.std_errors, fe.std_errors);
+        assert!(matches!(
+            fe.with_vcov(&PanelVcovSpec::HC3),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+        let fe_hc1 = fe.with_vcov(&PanelVcovSpec::HC1).expect("fe with_vcov HC1");
+        assert_eq!(fe_hc1.vcov_kind, VcovKind::HC1);
+        assert_ne!(fe_hc1.std_errors, fe.std_errors);
 
         let iv = IvModel::fit_formula(
             "y ~ x1 | firm + year | (endog ~ z)",
@@ -1464,13 +1469,13 @@ mod tests {
                 .iter()
                 .any(|(k, _)| k == "Pseudo R2")
         );
-        assert_eq!(fe_hc3.model_label(), "FE-OLS");
+        assert_eq!(fe_hc1.model_label(), "FE-OLS");
         assert_eq!(
-            fe_hc3.absorbed_fixed_effects(),
+            fe_hc1.absorbed_fixed_effects(),
             vec![("firm".to_owned(), n_firms), ("year".to_owned(), n_years),]
         );
         assert!(
-            fe_hc3
+            fe_hc1
                 .extra_gof_metrics()
                 .iter()
                 .any(|(k, _)| k == "Within R2")
@@ -1482,7 +1487,7 @@ mod tests {
                 .any(|(k, _)| k == "First-Stage F")
         );
 
-        let tbl = etable(&[&ols, &glm, &fe_hc3, &iv])
+        let tbl = etable(&[&ols, &glm, &fe_hc1, &iv])
             .expect("etable")
             .with_title("Cross-Domain Model Comparison")
             .with_stars(StarPreset::Econometrics)
@@ -1509,7 +1514,7 @@ mod tests {
         assert!(console.contains("Within R2"));
         assert!(console.contains("Pseudo R2"));
         assert!(console.contains("First-Stage F"));
-        assert!(console.contains("HC3"));
+        assert!(console.contains("HC1"));
 
         assert!(tbl.render(TableFormat::Markdown).contains("| FE: firm |"));
         assert!(tbl.render(TableFormat::Latex).contains("\\toprule"));

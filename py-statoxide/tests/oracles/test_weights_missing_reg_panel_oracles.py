@@ -279,9 +279,6 @@ def test_panel_fe_ols_compressed_fw3_singleton_and_replication() -> None:
         ("homoskedastic", False),
         ("hc0", False),
         ("hc1", False),
-        ("hc2", False),
-        ("hc3", False),
-        ("hc4", False),
         ("cluster", True),
     ]:
         kw_f = {"clusters": cl} if use_cl else {}
@@ -303,6 +300,23 @@ def test_panel_fe_ols_compressed_fw3_singleton_and_replication() -> None:
             rtol=1e-12,
             atol=1e-12,
             err_msg=f"FeOls freq {vcov_name}",
+        )
+
+    # ADR-007: absorbed-FE HC2/HC3/HC4 must be explicitly refused; unabsorbed fe_groups=[] allowed
+    for hc_name in ("hc2", "hc3", "hc4"):
+        with pytest.raises(so.StatOxideError):
+            so.panel.fit_fe_ols(
+                y, x, [fe], vcov=hc_name, weights=fw, weight_type="frequency"
+            )
+        fit_f_unabs = so.panel.fit_fe_ols(
+            y, x, [], vcov=hc_name, weights=fw, weight_type="frequency"
+        )
+        fit_e_unabs = so.panel.fit_fe_ols(y_e, x_e, [], vcov=hc_name)
+        np.testing.assert_allclose(
+            fit_f_unabs.coefficients, fit_e_unabs.coefficients, rtol=1e-12, atol=1e-12
+        )
+        np.testing.assert_allclose(
+            fit_f_unabs.std_errors, fit_e_unabs.std_errors, rtol=1e-12, atol=1e-12
         )
 
     # Also test formula endpoint with compressed fw=3
@@ -389,7 +403,7 @@ def test_panel_iv_frequency_replication_and_analytic_scale_invariance() -> None:
     aw = np.array([0.5 + 0.3 * (i % 5) if i < n - 1 else 0.0 for i in range(n)], dtype=np.float64)
 
     fe_e, xe_e, d_e, z_e, y_e = _expand_by_fw(fe, x_exog, d[:, None], z_excl, y, fw=fw)
-    for vcov_name in ("homoskedastic", "hc0", "hc1", "hc3"):
+    for vcov_name in ("homoskedastic", "hc0", "hc1"):
         fit_f = so.panel.fit_iv(
             y, d[:, None], z_excl, x_exog=x_exog, fe_groups=[fe], vcov=vcov_name,
             weights=fw, weight_type="frequency",
@@ -403,6 +417,24 @@ def test_panel_iv_frequency_replication_and_analytic_scale_invariance() -> None:
         np.testing.assert_allclose(
             fit_f.std_errors, fit_e.std_errors, rtol=1e-11, atol=1e-11
         )
+
+    # ADR-007: absorbed-FE IV HC2/HC3/HC4 refused; unabsorbed IV HC3 matches expanded data
+    for hc_name in ("hc2", "hc3", "hc4"):
+        with pytest.raises(so.StatOxideError):
+            so.panel.fit_iv(
+                y, d[:, None], z_excl, x_exog=x_exog, fe_groups=[fe], vcov=hc_name,
+                weights=fw, weight_type="frequency",
+            )
+    fit_iv_f_unabs = so.panel.fit_iv(
+        y, d[:, None], z_excl, x_exog=x_exog, vcov="hc3", weights=fw, weight_type="frequency"
+    )
+    fit_iv_e_unabs = so.panel.fit_iv(y_e, d_e, z_e, x_exog=xe_e, vcov="hc3")
+    np.testing.assert_allclose(
+        fit_iv_f_unabs.coefficients, fit_iv_e_unabs.coefficients, rtol=1e-11, atol=1e-11
+    )
+    np.testing.assert_allclose(
+        fit_iv_f_unabs.std_errors, fit_iv_e_unabs.std_errors, rtol=1e-11, atol=1e-11
+    )
 
     # Analytic scale invariance including extreme 1e120 and exact 0-ULP dyadic 8.0
     base = so.panel.fit_iv(
@@ -878,7 +910,7 @@ def test_wave_a1b2_rich_result_handles_oracles_vcov_predict_and_dataframes() -> 
     assert isinstance(glm.to_polars(), pl.DataFrame) and isinstance(glm.to_pandas(), pd.DataFrame)
     assert isinstance(glm.summary(), so.SummaryTable)
 
-    # 3. FeOlsResult: refit-free clustered & HC3 VCOV parity without refitting HDFE + formula predict
+    # 3. FeOlsResult: refit-free clustered & HC1 VCOV parity without refitting HDFE + ADR-007 HC3 refusal
     ent = np.repeat(np.arange(20, dtype=np.int64), 6)
     tim = np.tile(np.arange(6, dtype=np.int64), 20)
     y_fe = 0.6 * ent - 0.4 * tim + 1.7 * x1 - 0.9 * x2 + rng.normal(scale=0.5, size=n)
@@ -888,11 +920,15 @@ def test_wave_a1b2_rich_result_handles_oracles_vcov_predict_and_dataframes() -> 
     fe_cl_fresh = so.panel.fit_fe_ols_formula(
         "y ~ x1 + x2 | ent + tim", df_fe, vcov="clustered", clusters=ent
     )
-    fe_hc3_fresh = so.panel.fit_fe_ols_formula("y ~ x1 + x2 | ent + tim", df_fe, vcov="hc3")
+    fe_hc1_fresh = so.panel.fit_fe_ols_formula("y ~ x1 + x2 | ent + tim", df_fe, vcov="hc1")
     np.testing.assert_allclose(
         fe.vcov("clustered", clusters=ent), fe_cl_fresh.vcov(), rtol=1e-13, atol=1e-13
     )
-    np.testing.assert_allclose(fe.vcov("hc3"), fe_hc3_fresh.vcov(), rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(fe.vcov("hc1"), fe_hc1_fresh.vcov(), rtol=1e-13, atol=1e-13)
+    with pytest.raises(so.StatOxideError):
+        so.panel.fit_fe_ols_formula("y ~ x1 + x2 | ent + tim", df_fe, vcov="hc3")
+    with pytest.raises(so.StatOxideError):
+        fe.vcov("hc3")
     np.testing.assert_allclose(
         fe.confint(level=0.95, vcov_kind="clustered", clusters=ent)[:, 0],
         [c["lower"] for c in fe_cl_fresh.conf_int],

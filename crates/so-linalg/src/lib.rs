@@ -63,7 +63,7 @@ pub use group::{
     dd_add_with_err, group_sum_rows, group_sum_rows_coded, group_sum_slice_coded_into,
     mean_estimate_parts, neumaier_sum, two_sum,
 };
-pub use hdfe::{HdfeDemeanOutput, HdfeResult, HdfeSpec};
+pub use hdfe::{HdfeDemeanOutput, HdfeResult, HdfeSlopeSpec, HdfeSpec};
 pub use matrix_eq::{
     khatri_rao, kronecker, solve_discrete_lyapunov, solve_discrete_sylvester, woodbury_update,
 };
@@ -72,17 +72,17 @@ pub use sparse::{
     solve_spd_cg_op_unpreconditioned_into,
 };
 pub use view::{
-    L2NormAccumulator, LowRankPlusDiag, ProductWorkspace, axpy, col_ref_from_slice, col_to_vec,
-    column_dot, compensated_dot, compensated_gemv_into, compensated_gemv_t_into, dot,
-    frobenius_inner, frobenius_norm, ger_into, gram_xtwx, gram_xtwx_with_par, gram_xtx,
-    gram_xtx_with_par, inf_norm, l2_norm, mat_add, mat_axpy_in_place, mat_from_row_major,
-    mat_max_abs, mat_mul, mat_mul_into, mat_mul_t, mat_ref_col_major, mat_ref_row_major,
-    mat_scal_in_place, mat_sub, mat_to_row_major, mat_vec_mul, mat_vec_mul_into, mat_vec_update,
-    max_asymmetry, mirror_lower_to_upper_in_place, nearest_pow2_scale, outer_product,
-    pow2_exponent, quad_form, scal, scale_by_pow2_exp, shrink_off_diagonal_in_place,
-    solve_lower_in_place, solve_lower_transpose_in_place, solve_lower_tri_mat,
-    solve_upper_in_place, solve_upper_transpose_in_place, sterbenz_anchor, sum_triple_products,
-    symmetrize, symv_into, syr_into, syr2_into, syrk_plus_diag_into, trace,
+    L2NormAccumulator, LowRankPlusDiag, PrevalidatedMat, ProductWorkspace, axpy,
+    col_ref_from_slice, col_to_vec, column_dot, compensated_dot, compensated_gemv_into,
+    compensated_gemv_t_into, dot, frobenius_inner, frobenius_norm, ger_into, gram_xtwx,
+    gram_xtwx_with_par, gram_xtx, gram_xtx_with_par, inf_norm, l2_norm, mat_add, mat_axpy_in_place,
+    mat_from_row_major, mat_max_abs, mat_mul, mat_mul_into, mat_mul_t, mat_mul_with_par,
+    mat_ref_col_major, mat_ref_row_major, mat_scal_in_place, mat_sub, mat_to_row_major,
+    mat_vec_mul, mat_vec_mul_into, mat_vec_update, max_asymmetry, mirror_lower_to_upper_in_place,
+    nearest_pow2_scale, outer_product, pow2_exponent, quad_form, scal, scale_by_pow2_exp,
+    shrink_off_diagonal_in_place, solve_lower_in_place, solve_lower_transpose_in_place,
+    solve_lower_tri_mat, solve_upper_in_place, solve_upper_transpose_in_place, sterbenz_anchor,
+    sum_triple_products, symmetrize, symv_into, syr_into, syr2_into, syrk_plus_diag_into, trace,
     trmm_lower_left_in_place, trmm_lower_lower_in_place, trmm_lower_t_right_in_place,
     trmv_lower_in_place, trmv_lower_t_in_place, two_prod, validate_finite_mat, weighted_dot,
     weighted_l2_norm, xpby,

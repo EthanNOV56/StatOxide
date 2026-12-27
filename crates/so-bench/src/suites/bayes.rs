@@ -1,9 +1,10 @@
 use std::hint::black_box;
 
 use so_bayes::{
-    AdviConfig, AdviMode, BayesLinearConfig, CompiledBayesModel, LaplaceConfig, ModelBuilder,
-    NutsConfig, PathfinderConfig, bayesian_linear_regression, fit_advi, fit_laplace,
-    fit_pathfinder, hierarchical_normal_model, r_hat, sample_nuts,
+    AdviConfig, AdviMode, BayesLinearConfig, ClosureLogDensity, CompiledBayesModel, LaplaceConfig,
+    MassMatrixKind, MclmcConfig, ModelBuilder, NutsConfig, PathfinderConfig, WalnutsConfig,
+    bayesian_linear_regression, fit_advi, fit_laplace, fit_pathfinder, hierarchical_normal_model,
+    r_hat, sample_mclmc, sample_nuts, sample_walnuts,
 };
 use so_core::SoRng;
 use so_linalg::Mat;
@@ -257,11 +258,202 @@ fn bench_laplace_exact_hessian(cfg: &RunConfig) -> Result<Option<BenchCaseResult
     )
 }
 
+fn bench_nuts_logreg_fisher_diag(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p, n_chains, n_warmup, n_draws) = if cfg.quick {
+        (300, 20, 2, 100, 100)
+    } else {
+        (1_200, 50, 4, 250, 250)
+    };
+    let (model, beta_true) = build_logistic_model(n, p, 606)?;
+    let nuts_cfg = NutsConfig {
+        n_chains,
+        n_warmup,
+        n_draws,
+        max_treedepth: 7,
+        mass_matrix: MassMatrixKind::FisherDiag,
+        compute_log_lik: false,
+        seed: 42,
+        ..NutsConfig::default()
+    };
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "nuts_logreg_fisher_diag",
+        warmup,
+        iters,
+        || {
+            let idata = sample_nuts(black_box(&model), &nuts_cfg).map_err(|e| e.to_string())?;
+            let mut max_err = 0.0_f64;
+            for (j, &bt) in beta_true.iter().enumerate() {
+                let s = idata.param_slice_at(j).map_err(|e| e.to_string())?;
+                let mean = s.iter().sum::<f64>() / (s.len() as f64);
+                max_err = max_err.max((mean - bt).abs());
+            }
+            if !max_err.is_finite() || max_err > 1.0 {
+                return Err(format!(
+                    "nuts_logreg_fisher_diag sanity failed: max_err={max_err:.3e}"
+                ));
+            }
+            Ok(Some(max_err))
+        },
+    )
+}
+
+fn bench_nuts_logreg_low_rank(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p, n_chains, n_warmup, n_draws) = if cfg.quick {
+        (300, 20, 2, 100, 100)
+    } else {
+        (1_200, 50, 4, 250, 250)
+    };
+    let (model, beta_true) = build_logistic_model(n, p, 707)?;
+    let nuts_cfg = NutsConfig {
+        n_chains,
+        n_warmup,
+        n_draws,
+        max_treedepth: 7,
+        mass_matrix: MassMatrixKind::LowRank { max_rank: 12 },
+        compute_log_lik: false,
+        seed: 42,
+        ..NutsConfig::default()
+    };
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "nuts_logreg_low_rank",
+        warmup,
+        iters,
+        || {
+            let idata = sample_nuts(black_box(&model), &nuts_cfg).map_err(|e| e.to_string())?;
+            let mut max_err = 0.0_f64;
+            for (j, &bt) in beta_true.iter().enumerate() {
+                let s = idata.param_slice_at(j).map_err(|e| e.to_string())?;
+                let mean = s.iter().sum::<f64>() / (s.len() as f64);
+                max_err = max_err.max((mean - bt).abs());
+            }
+            if !max_err.is_finite() || max_err > 1.0 {
+                return Err(format!(
+                    "nuts_logreg_low_rank sanity failed: max_err={max_err:.3e}"
+                ));
+            }
+            Ok(Some(max_err))
+        },
+    )
+}
+
+fn bench_walnuts_neals_funnel(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let dim = 10usize;
+    let funnel = ClosureLogDensity::new(dim, move |z: &[f64], grad: &mut [f64]| {
+        let v = z[0];
+        let n_x = (dim - 1) as f64;
+        let inv_var = (-v).exp();
+        let mut lp = -0.5 * (v / 3.0) * (v / 3.0) - 0.5 * n_x * v;
+        let mut sum_x2 = 0.0_f64;
+        for j in 1..dim {
+            let xj = z[j];
+            sum_x2 += xj * xj;
+            lp -= 0.5 * xj * xj * inv_var;
+            grad[j] = -xj * inv_var;
+        }
+        grad[0] = -v / 9.0 - 0.5 * n_x + 0.5 * sum_x2 * inv_var;
+        Ok(lp)
+    })
+    .map_err(|e| e.to_string())?;
+
+    let w_cfg = WalnutsConfig {
+        n_chains: if cfg.quick { 2 } else { 4 },
+        n_warmup: if cfg.quick { 150 } else { 300 },
+        n_draws: if cfg.quick { 150 } else { 300 },
+        max_treedepth: 7,
+        max_halving_level: 8,
+        compute_log_lik: false,
+        seed: 808,
+        ..WalnutsConfig::default()
+    };
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "walnuts_neals_funnel",
+        warmup,
+        iters,
+        || {
+            let idata = sample_walnuts(black_box(&funnel), &w_cfg).map_err(|e| e.to_string())?;
+            let v_slice = idata.param_slice_at(0).map_err(|e| e.to_string())?;
+            let v_mean = v_slice.iter().sum::<f64>() / (v_slice.len() as f64);
+            let err = v_mean.abs();
+            if !err.is_finite() || err > 1.5 {
+                return Err(format!(
+                    "walnuts_neals_funnel sanity failed: v_mean={v_mean:.3}"
+                ));
+            }
+            Ok(Some(err))
+        },
+    )
+}
+
+fn bench_mclmc_gaussian_d32(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let dim = 32usize;
+    let target = ClosureLogDensity::new(dim, move |z: &[f64], grad: &mut [f64]| {
+        let mut lp = 0.0_f64;
+        for j in 0..dim {
+            let sd = 0.5 + 0.1 * (j as f64);
+            let inv_v = 1.0 / (sd * sd);
+            lp -= 0.5 * z[j] * z[j] * inv_v;
+            grad[j] = -z[j] * inv_v;
+        }
+        Ok(lp)
+    })
+    .map_err(|e| e.to_string())?;
+
+    let m_cfg = MclmcConfig {
+        n_chains: if cfg.quick { 2 } else { 4 },
+        n_warmup: if cfg.quick { 400 } else { 1_000 },
+        n_draws: if cfg.quick { 600 } else { 1_500 },
+        compute_log_lik: false,
+        seed: 909,
+        ..MclmcConfig::default()
+    };
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "mclmc_gaussian_d32",
+        warmup,
+        iters,
+        || {
+            let idata = sample_mclmc(black_box(&target), &m_cfg).map_err(|e| e.to_string())?;
+            let s0 = idata.param_slice_at(0).map_err(|e| e.to_string())?;
+            let mean0 = s0.iter().sum::<f64>() / (s0.len() as f64);
+            let err = mean0.abs();
+            if !err.is_finite() || err > 0.5 {
+                return Err(format!(
+                    "mclmc_gaussian_d32 sanity failed: mean0={mean0:.3}"
+                ));
+            }
+            Ok(Some(err))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [CaseFn; 5] = [
+    let cases: [CaseFn; 9] = [
         bench_nuts_linear_regression,
         bench_nuts_eight_schools_ncp,
+        bench_nuts_logreg_fisher_diag,
+        bench_nuts_logreg_low_rank,
+        bench_walnuts_neals_funnel,
+        bench_mclmc_gaussian_d32,
         bench_advi_meanfield_logistic,
         bench_pathfinder_multipath_logistic,
         bench_laplace_exact_hessian,

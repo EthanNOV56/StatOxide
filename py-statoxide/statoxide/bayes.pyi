@@ -48,6 +48,7 @@ class InferenceData:
     def unconstrained_array(self) -> Any: ...
     def log_likelihood(self) -> Any | None: ...
     def sample_stats(self) -> dict[str, Any]: ...
+    def mclmc_diagnostics(self) -> dict[str, Any] | None: ...
     def summary(self, hdi_prob: float = 0.94) -> list[dict[str, Any]]: ...
     def psis_loo(self) -> dict[str, Any]: ...
     def waic(self) -> dict[str, Any]: ...
@@ -78,11 +79,46 @@ class CompiledModel:
         n_chains: int = 4,
         target_accept: float = 0.8,
         max_treedepth: int = 10,
-        mass_matrix: str = "diagonal",
+        mass_matrix: str = "fisher_diag",
         compute_log_lik: bool = True,
         seed: int = 42,
         max_delta_h: float = 1000.0,
         init_step_size: float | None = None,
+        init: Any | None = None,
+        init_radius: float = 1.0,
+        max_rank: int | None = None,
+    ) -> InferenceData: ...
+    def sample_walnuts(
+        self,
+        n_draws: int = 1000,
+        n_warmup: int = 1000,
+        n_chains: int = 4,
+        target_accept: float = 0.8,
+        max_treedepth: int = 10,
+        max_halving_level: int = 8,
+        micro_energy_tol: float = 0.25,
+        max_stop_prob: float = 0.85,
+        mass_matrix: str = "fisher_diag",
+        compute_log_lik: bool = True,
+        seed: int = 42,
+        max_delta_h: float = 1000.0,
+        init_step_size: float | None = None,
+        init: Any | None = None,
+        init_radius: float = 1.0,
+        max_rank: int | None = None,
+    ) -> InferenceData: ...
+    def sample_mclmc(
+        self,
+        n_draws: int = 1000,
+        n_warmup: int = 1000,
+        n_chains: int = 4,
+        target_eevpd: float = 5e-4,
+        max_eevpd: float = 0.05,
+        adapt_mass_matrix: bool = True,
+        compute_log_lik: bool = True,
+        seed: int = 42,
+        init_step_size: float | None = None,
+        init_l: float | None = None,
         init: Any | None = None,
         init_radius: float = 1.0,
     ) -> InferenceData: ...
@@ -93,13 +129,14 @@ class CompiledModel:
         n_chains: int = 4,
         n_leapfrog: int = 15,
         target_accept: float = 0.65,
-        mass_matrix: str = "diagonal",
+        mass_matrix: str = "fisher_diag",
         compute_log_lik: bool = True,
         seed: int = 42,
         max_delta_h: float = 1000.0,
         init_step_size: float | None = None,
         init: Any | None = None,
         init_radius: float = 1.0,
+        max_rank: int | None = None,
     ) -> InferenceData: ...
     def sample_slice(
         self,
@@ -378,6 +415,42 @@ class ModelBuilder:
     def add_potential(self, name: str, var: Var | float) -> None: ...
     def compile(self) -> CompiledModel: ...
 
+# Module-level MCMC entrypoints
+def sample_walnuts(
+    model: CompiledModel,
+    n_draws: int = 1000,
+    n_warmup: int = 1000,
+    n_chains: int = 4,
+    target_accept: float = 0.8,
+    max_treedepth: int = 10,
+    max_halving_level: int = 8,
+    micro_energy_tol: float = 0.25,
+    max_stop_prob: float = 0.85,
+    mass_matrix: str = "fisher_diag",
+    compute_log_lik: bool = True,
+    seed: int = 42,
+    max_delta_h: float = 1000.0,
+    init_step_size: float | None = None,
+    init: Any | None = None,
+    init_radius: float = 1.0,
+    max_rank: int | None = None,
+) -> InferenceData: ...
+def sample_mclmc(
+    model: CompiledModel,
+    n_draws: int = 1000,
+    n_warmup: int = 1000,
+    n_chains: int = 4,
+    target_eevpd: float = 5e-4,
+    max_eevpd: float = 0.05,
+    adapt_mass_matrix: bool = True,
+    compute_log_lik: bool = True,
+    seed: int = 42,
+    init_step_size: float | None = None,
+    init_l: float | None = None,
+    init: Any | None = None,
+    init_radius: float = 1.0,
+) -> InferenceData: ...
+
 # High-level Bayesian presets
 def bayesian_linear_regression(
     x: Any,
@@ -392,9 +465,10 @@ def bayesian_linear_regression(
     n_chains: int = 4,
     target_accept: float = 0.8,
     max_treedepth: int = 10,
-    mass_matrix: str = "diagonal",
+    mass_matrix: str = "fisher_diag",
     hdi_prob: float = 0.94,
     seed: int = 42,
+    max_rank: int | None = None,
 ) -> dict[str, Any]: ...
 def bayesian_logistic_regression(
     x: Any,
@@ -407,9 +481,10 @@ def bayesian_logistic_regression(
     n_chains: int = 4,
     target_accept: float = 0.8,
     max_treedepth: int = 10,
-    mass_matrix: str = "diagonal",
+    mass_matrix: str = "fisher_diag",
     hdi_prob: float = 0.94,
     seed: int = 42,
+    max_rank: int | None = None,
 ) -> dict[str, Any]: ...
 def fit_hierarchical_normal(
     y: Any,
@@ -424,8 +499,9 @@ def fit_hierarchical_normal(
     mu_prior_scale: float = 5.0,
     tau_prior_scale: float = 5.0,
     max_treedepth: int = 10,
-    mass_matrix: str = "diagonal",
+    mass_matrix: str = "fisher_diag",
     hdi_prob: float = 0.94,
+    max_rank: int | None = None,
 ) -> dict[str, Any]: ...
 def hierarchical_normal_model(
     y: Any,
@@ -482,6 +558,8 @@ __all__ = [
     "psis_loo",
     "psis_smooth_log_weights",
     "r_hat",
+    "sample_mclmc",
+    "sample_walnuts",
     "savage_dickey_bf",
     "waic",
 ]

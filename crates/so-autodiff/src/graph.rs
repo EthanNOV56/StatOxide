@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use so_core::{SoError, SoResult, validate_finite_slice};
 use so_linalg::{
-    Mat, MatRef, cholesky_packed_lower_in_place, dot, l2_norm, mat_ref_row_major, mat_to_row_major,
-    mat_vec_mul_into, mat_vec_update, packed_lower_len, symmetrize, trsv_packed_lower_in_place,
-    trsv_packed_lower_t_in_place, validate_finite_mat,
+    Mat, MatRef, PrevalidatedMat, cholesky_packed_lower_in_place, dot, l2_norm, mat_to_row_major,
+    packed_lower_len, symmetrize, trsv_packed_lower_in_place, trsv_packed_lower_t_in_place,
+    validate_finite_mat,
 };
 use so_special::NeumaierSum;
 
@@ -300,7 +300,7 @@ enum CompiledOp {
     LinearNormalLogpdfSum {
         beta_start: usize,
         sigma: usize,
-        x_start: usize,
+        x_mat_idx: usize,
         y_start: usize,
         cache_start: usize,
         n_obs: usize,
@@ -308,7 +308,7 @@ enum CompiledOp {
     },
     LinearBernoulliLogitLogpmfSum {
         beta_start: usize,
-        x_start: usize,
+        x_mat_idx: usize,
         y_start: usize,
         cache_start: usize,
         n_obs: usize,
@@ -928,6 +928,7 @@ impl GraphBuilder {
         let mut compiled_nodes = Vec::new();
         let mut var_pool = Vec::new();
         let mut f64_pool = Vec::new();
+        let mut prevalidated_mats = Vec::new();
         let mut max_vec_dim = 0usize;
         let mut max_chol_packed = 0usize;
         let mut max_linear_feat = 0usize;
@@ -1099,8 +1100,12 @@ impl GraphBuilder {
                     for &old in beta {
                         var_pool.push(map_var(old, &remap)?);
                     }
-                    let x_start = f64_pool.len();
-                    f64_pool.extend_from_slice(x_row_major);
+                    let x_mat_idx = prevalidated_mats.len();
+                    prevalidated_mats.push(PrevalidatedMat::from_row_major(
+                        x_row_major.clone(),
+                        *n_obs,
+                        *n_feat,
+                    )?);
                     let y_start = f64_pool.len();
                     f64_pool.extend_from_slice(y);
                     let cache_start = linear_cache_len;
@@ -1109,7 +1114,7 @@ impl GraphBuilder {
                     CompiledOp::LinearNormalLogpdfSum {
                         beta_start,
                         sigma: map_var(*sigma, &remap)?,
-                        x_start,
+                        x_mat_idx,
                         y_start,
                         cache_start,
                         n_obs: *n_obs,
@@ -1127,8 +1132,12 @@ impl GraphBuilder {
                     for &old in beta {
                         var_pool.push(map_var(old, &remap)?);
                     }
-                    let x_start = f64_pool.len();
-                    f64_pool.extend_from_slice(x_row_major);
+                    let x_mat_idx = prevalidated_mats.len();
+                    prevalidated_mats.push(PrevalidatedMat::from_row_major(
+                        x_row_major.clone(),
+                        *n_obs,
+                        *n_feat,
+                    )?);
                     let y_start = f64_pool.len();
                     f64_pool.extend_from_slice(y);
                     let cache_start = linear_cache_len;
@@ -1136,7 +1145,7 @@ impl GraphBuilder {
                     max_linear_feat = max_linear_feat.max(*n_feat);
                     CompiledOp::LinearBernoulliLogitLogpmfSum {
                         beta_start,
-                        x_start,
+                        x_mat_idx,
                         y_start,
                         cache_start,
                         n_obs: *n_obs,
@@ -1163,6 +1172,7 @@ impl GraphBuilder {
             nodes: compiled_nodes,
             var_pool,
             f64_pool,
+            prevalidated_mats,
             output_node,
             max_vec_dim,
             max_chol_packed,
@@ -1351,6 +1361,7 @@ pub struct CompiledGraph {
     nodes: Vec<CompiledOp>,
     var_pool: Vec<usize>,
     f64_pool: Vec<f64>,
+    prevalidated_mats: Vec<PrevalidatedMat>,
     output_node: usize,
     max_vec_dim: usize,
     max_chol_packed: usize,
@@ -1807,7 +1818,7 @@ impl CompiledGraph {
                 CompiledOp::LinearNormalLogpdfSum {
                     beta_start,
                     sigma,
-                    x_start,
+                    x_mat_idx,
                     y_start,
                     cache_start,
                     n_obs,
@@ -1820,7 +1831,7 @@ impl CompiledGraph {
                         )));
                     }
                     let beta_vars = &self.var_pool[beta_start..beta_start + n_feat];
-                    let x_data = &self.f64_pool[x_start..x_start + n_obs * n_feat];
+                    let x_mat = &self.prevalidated_mats[x_mat_idx];
                     let y_data = &self.f64_pool[y_start..y_start + n_obs];
                     let beta_buf = &mut linear_beta[..n_feat];
                     for (slot, &b_idx) in beta_buf.iter_mut().zip(beta_vars.iter()) {
@@ -1828,7 +1839,7 @@ impl CompiledGraph {
                     }
                     let cache_slice = &mut linear_cache[cache_start..cache_start + n_obs + 1];
                     let (z_cache, q_slot) = cache_slice.split_at_mut(n_obs);
-                    gemv_row_major_into(x_data, n_obs, n_feat, beta_buf, z_cache)?;
+                    gemv_row_major_into(x_mat, beta_buf, z_cache)?;
                     let inv_s = 1.0 / s;
                     let use_mul = inv_s.is_finite() && inv_s >= f64::MIN_POSITIVE;
                     let mut q_acc = NeumaierSum::new();
@@ -1845,21 +1856,21 @@ impl CompiledGraph {
                 }
                 CompiledOp::LinearBernoulliLogitLogpmfSum {
                     beta_start,
-                    x_start,
+                    x_mat_idx,
                     y_start,
                     cache_start,
                     n_obs,
                     n_feat,
                 } => {
                     let beta_vars = &self.var_pool[beta_start..beta_start + n_feat];
-                    let x_data = &self.f64_pool[x_start..x_start + n_obs * n_feat];
+                    let x_mat = &self.prevalidated_mats[x_mat_idx];
                     let y_data = &self.f64_pool[y_start..y_start + n_obs];
                     let beta_buf = &mut linear_beta[..n_feat];
                     for (slot, &b_idx) in beta_buf.iter_mut().zip(beta_vars.iter()) {
                         *slot = values[b_idx];
                     }
                     let cache = &mut linear_cache[cache_start..cache_start + n_obs];
-                    gemv_row_major_into(x_data, n_obs, n_feat, beta_buf, cache)?;
+                    gemv_row_major_into(x_mat, beta_buf, cache)?;
                     let mut acc = NeumaierSum::new();
                     for (slot, &yi) in cache.iter_mut().zip(y_data.iter()) {
                         let (ll_i, resid_i) = bernoulli_logit_logpmf_and_resid(*slot, yi);
@@ -2124,14 +2135,14 @@ impl CompiledGraph {
                 CompiledOp::LinearNormalLogpdfSum {
                     beta_start,
                     sigma,
-                    x_start,
+                    x_mat_idx,
                     y_start: _,
                     cache_start,
                     n_obs,
                     n_feat,
                 } => {
                     let beta_vars = &self.var_pool[beta_start..beta_start + n_feat];
-                    let x_data = &self.f64_pool[x_start..x_start + n_obs * n_feat];
+                    let x_mat = &self.prevalidated_mats[x_mat_idx];
                     let z_cache = &linear_cache[cache_start..cache_start + n_obs];
                     let q_z = linear_cache[cache_start + n_obs];
                     let nf = n_obs as f64;
@@ -2139,15 +2150,13 @@ impl CompiledGraph {
                     let inv_s_adj = adj / s;
                     let grad_buf = &mut linear_grad[..n_feat];
                     if inv_s_adj.is_finite() && (inv_s_adj != 0.0 || adj == 0.0) {
-                        gemv_row_major_t_into(
-                            x_data, n_obs, n_feat, -inv_s_adj, z_cache, grad_buf,
-                        )?;
+                        gemv_row_major_t_into(x_mat, -inv_s_adj, z_cache, grad_buf)?;
                         for (&b_idx, &g) in beta_vars.iter().zip(grad_buf.iter()) {
                             adjoints[b_idx] += g;
                         }
                         adjoints[sigma] += inv_s_adj * (-nf + q_z);
                     } else {
-                        gemv_row_major_t_into(x_data, n_obs, n_feat, -adj, z_cache, grad_buf)?;
+                        gemv_row_major_t_into(x_mat, -adj, z_cache, grad_buf)?;
                         for (&b_idx, &g) in beta_vars.iter().zip(grad_buf.iter()) {
                             adjoints[b_idx] += g / s;
                         }
@@ -2156,17 +2165,17 @@ impl CompiledGraph {
                 }
                 CompiledOp::LinearBernoulliLogitLogpmfSum {
                     beta_start,
-                    x_start,
+                    x_mat_idx,
                     y_start: _,
                     cache_start,
                     n_obs,
                     n_feat,
                 } => {
                     let beta_vars = &self.var_pool[beta_start..beta_start + n_feat];
-                    let x_data = &self.f64_pool[x_start..x_start + n_obs * n_feat];
+                    let x_mat = &self.prevalidated_mats[x_mat_idx];
                     let resid_cache = &linear_cache[cache_start..cache_start + n_obs];
                     let grad_buf = &mut linear_grad[..n_feat];
-                    gemv_row_major_t_into(x_data, n_obs, n_feat, adj, resid_cache, grad_buf)?;
+                    gemv_row_major_t_into(x_mat, adj, resid_cache, grad_buf)?;
                     for (&b_idx, &g) in beta_vars.iter().zip(grad_buf.iter()) {
                         adjoints[b_idx] += g;
                     }
@@ -2400,7 +2409,7 @@ impl CompiledGraph {
                 CompiledOp::LinearNormalLogpdfSum {
                     beta_start,
                     sigma,
-                    x_start,
+                    x_mat_idx,
                     y_start,
                     cache_start,
                     n_obs,
@@ -2414,7 +2423,7 @@ impl CompiledGraph {
                         )));
                     }
                     let beta_vars = &self.var_pool[beta_start..beta_start + n_feat];
-                    let x_data = &self.f64_pool[x_start..x_start + n_obs * n_feat];
+                    let x_mat = &self.prevalidated_mats[x_mat_idx];
                     let y_data = &self.f64_pool[y_start..y_start + n_obs];
                     let bv = &mut lin_beta_val[..n_feat];
                     let bd = &mut lin_beta_deriv[..n_feat];
@@ -2428,11 +2437,11 @@ impl CompiledGraph {
                         dual_lin_val[cache_start..cache_start + n_obs + 1].split_at_mut(n_obs);
                     let (zd_cache, qd_slot) =
                         dual_lin_deriv[cache_start..cache_start + n_obs + 1].split_at_mut(n_obs);
-                    gemv_row_major_into(x_data, n_obs, n_feat, bv, zv_cache)?;
+                    gemv_row_major_into(x_mat, bv, zv_cache)?;
                     if bd.iter().all(|&v| v == 0.0) {
                         zd_cache.fill(0.0);
                     } else {
-                        gemv_row_major_into(x_data, n_obs, n_feat, bd, zd_cache)?;
+                        gemv_row_major_into(x_mat, bd, zd_cache)?;
                     }
                     let inv_sv = 1.0 / s.val;
                     let use_mul = inv_sv.is_finite() && inv_sv >= f64::MIN_POSITIVE;
@@ -2467,14 +2476,14 @@ impl CompiledGraph {
                 }
                 CompiledOp::LinearBernoulliLogitLogpmfSum {
                     beta_start,
-                    x_start,
+                    x_mat_idx,
                     y_start,
                     cache_start,
                     n_obs,
                     n_feat,
                 } => {
                     let beta_vars = &self.var_pool[beta_start..beta_start + n_feat];
-                    let x_data = &self.f64_pool[x_start..x_start + n_obs * n_feat];
+                    let x_mat = &self.prevalidated_mats[x_mat_idx];
                     let y_data = &self.f64_pool[y_start..y_start + n_obs];
                     let bv = &mut lin_beta_val[..n_feat];
                     let bd = &mut lin_beta_deriv[..n_feat];
@@ -2486,11 +2495,11 @@ impl CompiledGraph {
                     }
                     let eta_v = &mut dual_lin_val[cache_start..cache_start + n_obs];
                     let eta_d = &mut dual_lin_deriv[cache_start..cache_start + n_obs];
-                    gemv_row_major_into(x_data, n_obs, n_feat, bv, eta_v)?;
+                    gemv_row_major_into(x_mat, bv, eta_v)?;
                     if bd.iter().all(|&v| v == 0.0) {
                         eta_d.fill(0.0);
                     } else {
-                        gemv_row_major_into(x_data, n_obs, n_feat, bd, eta_d)?;
+                        gemv_row_major_into(x_mat, bd, eta_d)?;
                     }
                     let mut ll_val = NeumaierSum::new();
                     let mut ll_deriv = NeumaierSum::new();
@@ -2780,14 +2789,14 @@ impl CompiledGraph {
                 CompiledOp::LinearNormalLogpdfSum {
                     beta_start,
                     sigma,
-                    x_start,
+                    x_mat_idx,
                     y_start: _,
                     cache_start,
                     n_obs,
                     n_feat,
                 } => {
                     let beta_vars = &self.var_pool[beta_start..beta_start + n_feat];
-                    let x_data = &self.f64_pool[x_start..x_start + n_obs * n_feat];
+                    let x_mat = &self.prevalidated_mats[x_mat_idx];
                     let zv = &dual_lin_val[cache_start..cache_start + n_obs];
                     let zd = &dual_lin_deriv[cache_start..cache_start + n_obs];
                     let q_z = Dual::new(
@@ -2801,9 +2810,9 @@ impl CompiledGraph {
                     let gd = &mut lin_grad_deriv[..n_feat];
                     let need_gd = adj.val != 0.0 && !zd.iter().all(|&v| v == 0.0);
                     if inv_sv.is_finite() && inv_sv >= f64::MIN_POSITIVE {
-                        gemv_row_major_t_into(x_data, n_obs, n_feat, inv_sv, zv, gv)?;
+                        gemv_row_major_t_into(x_mat, inv_sv, zv, gv)?;
                         if need_gd {
-                            gemv_row_major_t_into(x_data, n_obs, n_feat, inv_sv, zd, gd)?;
+                            gemv_row_major_t_into(x_mat, inv_sv, zd, gd)?;
                         } else {
                             gd.fill(0.0);
                         }
@@ -2814,9 +2823,9 @@ impl CompiledGraph {
                             dadjs[b_idx] -= adj * q_j;
                         }
                     } else {
-                        gemv_row_major_t_into(x_data, n_obs, n_feat, 1.0, zv, gv)?;
+                        gemv_row_major_t_into(x_mat, 1.0, zv, gv)?;
                         if need_gd {
-                            gemv_row_major_t_into(x_data, n_obs, n_feat, 1.0, zd, gd)?;
+                            gemv_row_major_t_into(x_mat, 1.0, zd, gd)?;
                         } else {
                             gd.fill(0.0);
                         }
@@ -2836,21 +2845,21 @@ impl CompiledGraph {
                 }
                 CompiledOp::LinearBernoulliLogitLogpmfSum {
                     beta_start,
-                    x_start,
+                    x_mat_idx,
                     y_start: _,
                     cache_start,
                     n_obs,
                     n_feat,
                 } => {
                     let beta_vars = &self.var_pool[beta_start..beta_start + n_feat];
-                    let x_data = &self.f64_pool[x_start..x_start + n_obs * n_feat];
+                    let x_mat = &self.prevalidated_mats[x_mat_idx];
                     let rv = &dual_lin_val[cache_start..cache_start + n_obs];
                     let rd = &dual_lin_deriv[cache_start..cache_start + n_obs];
                     let gv = &mut lin_grad_val[..n_feat];
                     let gd = &mut lin_grad_deriv[..n_feat];
-                    gemv_row_major_t_into(x_data, n_obs, n_feat, 1.0, rv, gv)?;
+                    gemv_row_major_t_into(x_mat, 1.0, rv, gv)?;
                     if adj.val != 0.0 && !rd.iter().all(|&v| v == 0.0) {
-                        gemv_row_major_t_into(x_data, n_obs, n_feat, 1.0, rd, gd)?;
+                        gemv_row_major_t_into(x_mat, 1.0, rd, gd)?;
                     } else {
                         gd.fill(0.0);
                     }
@@ -2875,9 +2884,6 @@ impl CompiledGraph {
 // =============================================================================
 // Fused linear-GLM zero-allocation GEMV & link kernels (f64 & Dual)
 // =============================================================================
-
-/// Row block size matching LinearSpan's single-pass checked AVX2+FMA stack staging limit.
-const GEMV_ROW_BLOCK: usize = 1024;
 
 /// Single-`exp`, branch-minimized, cancellation-free evaluation of both
 /// `ll_i = y_i * eta - softplus(eta)` and `resid_i = y_i - expit(eta)`.
@@ -2963,14 +2969,10 @@ fn gemv_row_major_fallback(x_data: &[f64], n_feat: usize, v: &[f64], out: &mut [
 }
 
 /// Zero-allocation contiguous row-major matrix-vector product `out = X * v`
-/// for finite row-major `x_data` (`n_obs x n_feat`) and finite `v` (`n_feat`).
-fn gemv_row_major_into(
-    x_data: &[f64],
-    n_obs: usize,
-    n_feat: usize,
-    v: &[f64],
-    out: &mut [f64],
-) -> SoResult<()> {
+/// for pre-validated row-major `x_mat` (`n_obs x n_feat`) and finite `v` (`n_feat`).
+fn gemv_row_major_into(x_mat: &PrevalidatedMat, v: &[f64], out: &mut [f64]) -> SoResult<()> {
+    let n_feat = x_mat.ncols();
+    let x_data = x_mat.as_slice();
     match n_feat {
         0 => {
             out.fill(0.0);
@@ -2997,25 +2999,14 @@ fn gemv_row_major_into(
             }
             Ok(())
         }
-        _ => {
-            let mut row_start = 0usize;
-            while row_start < n_obs {
-                let row_end = (row_start + GEMV_ROW_BLOCK).min(n_obs);
-                let chunk_rows = row_end - row_start;
-                let x_slice = &x_data[row_start * n_feat..row_end * n_feat];
-                let out_slice = &mut out[row_start..row_end];
-                let x_mat = mat_ref_row_major(x_slice, chunk_rows, n_feat)?;
-                match mat_vec_mul_into(x_mat, v, out_slice) {
-                    Ok(()) => {}
-                    Err(SoError::NumericalInstability(_)) => {
-                        gemv_row_major_fallback(x_slice, n_feat, v, out_slice);
-                    }
-                    Err(err) => return Err(err),
-                }
-                row_start = row_end;
+        _ => match x_mat.mat_vec_mul_into(v, out) {
+            Ok(()) => Ok(()),
+            Err(SoError::NumericalInstability(_)) => {
+                gemv_row_major_fallback(x_data, n_feat, v, out);
+                Ok(())
             }
-            Ok(())
-        }
+            Err(err) => Err(err),
+        },
     }
 }
 
@@ -3051,16 +3042,17 @@ fn gemv_row_major_t_fallback(
 }
 
 /// Zero-allocation contiguous row-major transposed matrix-vector product
-/// `out = alpha * X^T * w` for finite row-major `x_data` (`n_obs x n_feat`) and
+/// `out = alpha * X^T * w` for pre-validated row-major `x_mat` (`n_obs x n_feat`) and
 /// finite `w` (`n_obs`).
 fn gemv_row_major_t_into(
-    x_data: &[f64],
-    n_obs: usize,
-    n_feat: usize,
+    x_mat: &PrevalidatedMat,
     alpha: f64,
     w: &[f64],
     out: &mut [f64],
 ) -> SoResult<()> {
+    let n_obs = x_mat.nrows();
+    let n_feat = x_mat.ncols();
+    let x_data = x_mat.as_slice();
     if n_feat == 0 {
         return Ok(());
     }
@@ -3139,17 +3131,14 @@ fn gemv_row_major_t_into(
             gemv_row_major_t_fallback(x_data, n_feat, alpha, w, out);
             Ok(())
         }
-        _ => {
-            let x_mat = mat_ref_row_major(x_data, n_obs, n_feat)?;
-            match mat_vec_update(0.0, out, alpha, x_mat.transpose(), w) {
-                Ok(()) => Ok(()),
-                Err(SoError::NumericalInstability(_)) => {
-                    gemv_row_major_t_fallback(x_data, n_feat, alpha, w, out);
-                    Ok(())
-                }
-                Err(err) => Err(err),
+        _ => match x_mat.mat_vec_t_update(0.0, out, alpha, w) {
+            Ok(()) => Ok(()),
+            Err(SoError::NumericalInstability(_)) => {
+                gemv_row_major_t_fallback(x_data, n_feat, alpha, w, out);
+                Ok(())
             }
-        }
+            Err(err) => Err(err),
+        },
     }
 }
 
