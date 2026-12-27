@@ -19,7 +19,50 @@ fn quantile_type7(sorted: &[f64], prob: f64) -> f64 {
     let lo = (h.floor() as usize).min(n - 1);
     let hi = (lo + 1).min(n - 1);
     let frac = h - (lo as f64);
-    sorted[lo] + frac * (sorted[hi] - sorted[lo])
+    let diff = sorted[hi] - sorted[lo];
+    if diff.is_finite() {
+        sorted[lo] + frac * diff
+    } else {
+        (1.0 - frac) * sorted[lo] + frac * sorted[hi]
+    }
+}
+
+/// Normalize `x` relative to `[b0, b1]` without overflowing `b1 - b0` or `x - b0` on
+/// extreme finite spans (such as `[-1.5e308, 1.5e308]`).
+#[inline]
+fn normalize_to_unit_coord(x: f64, b0: f64, b1: f64) -> f64 {
+    let span = b1 - b0;
+    if span == 0.0 {
+        0.0
+    } else if span.is_finite() {
+        let d = x - b0;
+        if d.is_finite() {
+            d / span
+        } else {
+            (0.5 * x - 0.5 * b0) / (0.5 * span)
+        }
+    } else {
+        (0.5 * x - 0.5 * b0) / (0.5 * b1 - 0.5 * b0)
+    }
+}
+
+/// Verify that every evaluated spline basis entry at `row_idx` is finite.
+///
+/// Checks for `±Inf` across the whole row before `NaN` so extrapolation overflow
+/// consistently reports [`SoError::NonFiniteInput`] even if a sibling entry became `Inf * 0 = NaN`.
+fn validate_basis_row_finite(context: &str, x: f64, row_idx: usize, row: &[f64]) -> SoResult<()> {
+    if row.iter().any(|v| v.is_infinite()) {
+        return Err(SoError::NonFiniteInput {
+            name: context.to_owned(),
+            index: row_idx,
+        });
+    }
+    if row.iter().any(|v| v.is_nan()) {
+        return Err(SoError::InvalidInput(format!(
+            "{context} produced NaN from finite input {x} at row {row_idx}"
+        )));
+    }
+    Ok(())
 }
 
 /// Extract sorted data, validate strict range `[b0, b1]`, and compute `n_interior`
@@ -240,6 +283,8 @@ pub struct BSplineBasis {
     boundary_knots: [f64; 2],
     interior_knots: Vec<f64>,
     knots: Vec<f64>,
+    #[serde(default)]
+    unit_knots: Vec<f64>,
     n_full_basis: usize,
     df: usize,
 }
@@ -293,6 +338,12 @@ impl BSplineBasis {
             ));
         }
         let knots = build_clamped_knots("BSplineBasis", boundary_knots, &interior_knots, degree)?;
+        let [b0, b1] = boundary_knots;
+        let unit_interior: Vec<f64> = interior_knots
+            .iter()
+            .map(|&k| normalize_to_unit_coord(k, b0, b1).clamp(0.0, 1.0))
+            .collect();
+        let unit_knots = build_clamped_knots("BSplineBasis", [0.0, 1.0], &unit_interior, degree)?;
         let n_full_basis = interior_knots.len() + degree + 1;
         let df = if include_intercept {
             n_full_basis
@@ -308,6 +359,7 @@ impl BSplineBasis {
             boundary_knots,
             interior_knots: sorted_interior,
             knots,
+            unit_knots,
             n_full_basis,
             df,
         })
@@ -349,9 +401,21 @@ impl BSplineBasis {
         &self.knots
     }
 
-    /// Evaluate the fitted B-spline basis at a single finite scalar `x`.
+    /// Evaluate the fitted B-spline basis at a single finite scalar `x` on the normalized
+    /// dimensionless `[0, 1]` domain so extreme boundary spans never overflow knot differences.
     pub(crate) fn eval_scalar(&self, x: f64) -> Vec<f64> {
-        let full = eval_bspline_row(&self.knots, self.degree, self.n_full_basis, x);
+        let [b0, b1] = self.boundary_knots;
+        let full = if self.unit_knots.is_empty() {
+            eval_bspline_row(&self.knots, self.degree, self.n_full_basis, x)
+        } else {
+            let u_raw = normalize_to_unit_coord(x, b0, b1);
+            let u = if x >= b0 && x <= b1 {
+                u_raw.clamp(0.0, 1.0)
+            } else {
+                u_raw
+            };
+            eval_bspline_row(&self.unit_knots, self.degree, self.n_full_basis, u)
+        };
         if self.include_intercept {
             full
         } else {
@@ -359,17 +423,38 @@ impl BSplineBasis {
         }
     }
 
+    /// Evaluate the fitted B-spline basis at a single finite scalar `x`, rejecting non-finite
+    /// extrapolated outputs with typed [`SoError`] diagnostics.
+    pub(crate) fn eval_scalar_checked(
+        &self,
+        x: f64,
+        context: &str,
+        row_idx: usize,
+    ) -> SoResult<Vec<f64>> {
+        let [b0, b1] = self.boundary_knots;
+        if !self.unit_knots.is_empty() && normalize_to_unit_coord(x, b0, b1).is_infinite() {
+            return Err(SoError::NonFiniteInput {
+                name: context.to_owned(),
+                index: row_idx,
+            });
+        }
+        let row = self.eval_scalar(x);
+        validate_basis_row_finite(context, x, row_idx, &row)?;
+        Ok(row)
+    }
+
     /// Evaluate the fitted B-spline basis on `x_new`, returning a `(x_new.len(), self.df())` matrix.
     ///
     /// # Errors
     ///
-    /// Returns [`SoError::NonFiniteInput`] if any entry of `x_new` is `NaN` or infinite.
+    /// Returns [`SoError::NonFiniteInput`] if any entry of `x_new` is `NaN` or infinite, or if
+    /// evaluation overflows to `±Inf`; returns [`SoError::InvalidInput`] if evaluation produces `NaN`.
     pub fn eval(&self, x_new: &[f64]) -> SoResult<Mat<f64>> {
         validate_finite_slice("BSplineBasis::eval", x_new)?;
         let n = x_new.len();
         let mut out = Mat::<f64>::zeros(n, self.df);
         for (i, &xi) in x_new.iter().enumerate() {
-            let row = self.eval_scalar(xi);
+            let row = self.eval_scalar_checked(xi, "BSplineBasis::eval", i)?;
             for (j, &val) in row.iter().enumerate() {
                 out[(i, j)] = val;
             }
@@ -549,19 +634,33 @@ impl NaturalSplineBasis {
         project_row(&full[start_col..], &self.q2_row_major, self.df)
     }
 
+    /// Evaluate the natural cubic spline basis at a single finite scalar `x`, rejecting
+    /// non-finite extrapolated outputs with typed [`SoError`] diagnostics.
+    pub(crate) fn eval_scalar_checked(
+        &self,
+        x: f64,
+        context: &str,
+        row_idx: usize,
+    ) -> SoResult<Vec<f64>> {
+        let row = self.eval_scalar(x);
+        validate_basis_row_finite(context, x, row_idx, &row)?;
+        Ok(row)
+    }
+
     /// Evaluate the fitted natural cubic spline basis on `x_new`, returning a
     /// `(x_new.len(), self.df())` matrix with exact linear extrapolation outside
     /// `boundary_knots()`.
     ///
     /// # Errors
     ///
-    /// Returns [`SoError::NonFiniteInput`] if any entry of `x_new` is `NaN` or infinite.
+    /// Returns [`SoError::NonFiniteInput`] if any entry of `x_new` is `NaN` or infinite, or if
+    /// evaluation overflows to `±Inf`; returns [`SoError::InvalidInput`] if evaluation produces `NaN`.
     pub fn eval(&self, x_new: &[f64]) -> SoResult<Mat<f64>> {
         validate_finite_slice("NaturalSplineBasis::eval", x_new)?;
         let n = x_new.len();
         let mut out = Mat::<f64>::zeros(n, self.df);
         for (i, &xi) in x_new.iter().enumerate() {
-            let row = self.eval_scalar(xi);
+            let row = self.eval_scalar_checked(xi, "NaturalSplineBasis::eval", i)?;
             for (j, &val) in row.iter().enumerate() {
                 out[(i, j)] = val;
             }
@@ -575,7 +674,9 @@ impl NaturalSplineBasis {
     ///
     /// # Errors
     ///
-    /// Returns [`SoError::NonFiniteInput`] if any entry of `x_new` is `NaN` or infinite.
+    /// Returns [`SoError::NonFiniteInput`] if any entry of `x_new` is `NaN` or infinite, or if
+    /// scaling by `1 / span^2` overflows to `±Inf`; returns [`SoError::InvalidInput`] if
+    /// evaluation produces `NaN`.
     pub fn eval_second_deriv(&self, x_new: &[f64]) -> SoResult<Mat<f64>> {
         validate_finite_slice("NaturalSplineBasis::eval_second_deriv", x_new)?;
         let n = x_new.len();
@@ -587,18 +688,12 @@ impl NaturalSplineBasis {
             if xi < b0 || xi > b1 {
                 continue;
             }
-            let u = if span == 0.0 {
-                0.0
-            } else if span.is_finite() {
-                ((xi - b0) / span).clamp(0.0, 1.0)
-            } else {
-                ((0.5 * xi - 0.5 * b0) / (0.5 * b1 - 0.5 * b0)).clamp(0.0, 1.0)
-            };
+            let u = normalize_to_unit_coord(xi, b0, b1).clamp(0.0, 1.0);
             let (_, _, d2_u) =
                 eval_cubic_bspline_with_derivs(&self.unit_knots, self.n_full_basis, u);
             let proj = project_row(&d2_u[start_col..], &self.q2_row_major, self.df);
             for (j, &val) in proj.iter().enumerate() {
-                out[(i, j)] = if span == 0.0 {
+                let d2 = if span == 0.0 {
                     0.0
                 } else if span.is_finite() {
                     (val / span) / span
@@ -606,6 +701,18 @@ impl NaturalSplineBasis {
                     let half_span = 0.5 * b1 - 0.5 * b0;
                     ((0.25 * val) / half_span) / half_span
                 };
+                if d2.is_infinite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: "NaturalSplineBasis::eval_second_deriv".to_owned(),
+                        index: i,
+                    });
+                }
+                if d2.is_nan() {
+                    return Err(SoError::InvalidInput(format!(
+                        "NaturalSplineBasis::eval_second_deriv produced NaN from finite input {xi} at row {i}"
+                    )));
+                }
+                out[(i, j)] = d2;
             }
         }
         Ok(out)
@@ -753,6 +860,41 @@ mod tests {
         assert!(matches!(
             NaturalSplineBasis::fit(&[0.0, f64::NAN, 2.0], 2, false),
             Err(SoError::NonFiniteInput { index: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn splines_extreme_span_and_extrapolation_overflow_guards() {
+        // Extreme finite span [-1.5e308, 1.5e308]: normalized B-spline stays finite and sums to 1.
+        let x_ext = [-1.5e308, 0.0, 1e308, 1.5e308];
+        let bs = BSplineBasis::fit(&x_ext, 4, 3, true).unwrap();
+        let m_bs = bs.eval(&x_ext).unwrap();
+        for i in 0..x_ext.len() {
+            let mut sum = 0.0;
+            for j in 0..4 {
+                let v = m_bs[(i, j)];
+                assert!(v.is_finite() && v >= -1e-14, "bad bs[{i},{j}]={v}");
+                sum += v;
+            }
+            assert!((sum - 1.0).abs() < 1e-12);
+        }
+
+        // Tiny-span natural spline extrapolated to 1e200 overflows -> NonFiniteInput.
+        let ns_tiny = NaturalSplineBasis::fit(&[0.0, 1e-200, 2e-200, 3e-200], 3, false).unwrap();
+        assert!(matches!(
+            ns_tiny.eval(&[1e200]),
+            Err(SoError::NonFiniteInput { index: 0, .. })
+        ));
+        assert!(matches!(
+            ns_tiny.eval_second_deriv(&[1e-200]),
+            Err(SoError::NonFiniteInput { index: 0, .. })
+        ));
+
+        // Tiny-span B-spline extrapolated to 1e200 overflows -> NonFiniteInput.
+        let bs_tiny = BSplineBasis::fit(&[0.0, 1e-200, 2e-200, 3e-200], 4, 3, false).unwrap();
+        assert!(matches!(
+            bs_tiny.eval(&[1e200]),
+            Err(SoError::NonFiniteInput { index: 0, .. })
         ));
     }
 }

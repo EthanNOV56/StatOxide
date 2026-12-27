@@ -57,7 +57,7 @@ pub mod inference;
 pub mod policy;
 pub mod rng;
 
-pub use data::{ColumnView, OwnedColumn, Table, TableView, Weights};
+pub use data::{ColumnView, OwnedColumn, Table, TableView, WeightKind, Weights};
 pub use error::{SoError, SoResult};
 pub use inference::{
     Alternative, CoefficientRow, ConfInt, FitDiagnostics, HacKernel, HypothesisTest, SummaryTable,
@@ -738,10 +738,23 @@ mod tests {
             adj_r_squared: Some(0.7025),
             converged: true,
             iterations: 1,
+            weight_kind: WeightKind::Analytic,
+            n_raw: Some(125),
+            n_active: Some(118),
+            n_eff: Some(118.0),
         };
         let diag_json = serde_json::to_string(&diag).expect("serialize diag");
         let diag_back: FitDiagnostics = serde_json::from_str(&diag_json).expect("deserialize diag");
         assert_eq!(diag, diag_back);
+
+        // Backwards-compatible serde deserialization when ADR-005 fields are omitted.
+        let legacy_diag_json = r#"{"n_obs":120,"df_model":3.0,"df_resid":116.0,"log_likelihood":null,"aic":null,"bic":null,"r_squared":null,"adj_r_squared":null,"converged":true,"iterations":1}"#;
+        let legacy_diag: FitDiagnostics =
+            serde_json::from_str(legacy_diag_json).expect("deserialize legacy diag");
+        assert_eq!(legacy_diag.weight_kind, WeightKind::Uniform);
+        assert_eq!(legacy_diag.n_raw, None);
+        assert_eq!(legacy_diag.n_active, None);
+        assert_eq!(legacy_diag.n_eff, None);
 
         let summary = SummaryTable {
             title: "Test Summary".to_owned(),
@@ -773,5 +786,253 @@ mod tests {
         let test_json = serde_json::to_string(&test).expect("serialize test");
         let test_back: HypothesisTest = serde_json::from_str(&test_json).expect("deserialize test");
         assert_eq!(test, test_back);
+    }
+
+    #[test]
+    fn weights_adr005_frequency_equilibration_select_rows_and_ess() {
+        // WeightKind discriminant & Display/Serde.
+        assert_eq!(Weights::Uniform.kind(), WeightKind::Uniform);
+        assert_eq!(
+            Weights::frequency(vec![2.0, 0.0, 3.0])
+                .expect("freq")
+                .kind(),
+            WeightKind::Frequency
+        );
+        assert_eq!(
+            Weights::analytic(vec![1.0, 2.0]).expect("analytic").kind(),
+            WeightKind::Analytic
+        );
+        assert_eq!(
+            Weights::sampling(vec![1.0, 2.0]).expect("sampling").kind(),
+            WeightKind::Sampling
+        );
+        assert_eq!(WeightKind::default(), WeightKind::Uniform);
+        assert_eq!(WeightKind::Sampling.to_string(), "sampling");
+
+        // Zero-tolerance exact integer rule for Frequency (smart constructor AND direct enum literal).
+        assert!(matches!(
+            Weights::frequency(vec![1.0, 1.5]),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            Weights::frequency(vec![1.0 + 1e-9, 2.0]),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            Weights::Frequency(vec![1.5, 2.0]).validate(),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            Weights::Frequency(vec![1.0 + 1e-9, 2.0]).validate_len(2),
+            Err(SoError::InvalidInput(_))
+        ));
+        let max_exact = (1_u64 << 53) as f64;
+        assert!(Weights::frequency(vec![max_exact]).is_ok());
+        assert!(matches!(
+            Weights::frequency(vec![max_exact + 2.0]),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            Weights::frequency(vec![max_exact, 1.0]),
+            Err(SoError::InvalidInput(_))
+        ));
+        // Negative zero canonicalization.
+        let neg_zero_freq = Weights::frequency(vec![-0.0, 2.0]).expect("neg zero canonicalized");
+        assert_eq!(neg_zero_freq.as_slice().expect("slice")[0].to_bits(), 0);
+        assert_eq!(neg_zero_freq.n_active(2), 1);
+        assert_eq!(neg_zero_freq.active_indices(2), vec![1]);
+        assert_eq!(neg_zero_freq.n_eff(2).expect("n_eff"), 2.0);
+        assert_eq!(neg_zero_freq.kish_ess(2).expect("kish"), 2.0);
+        assert_eq!(
+            neg_zero_freq.equilibrated_active(2).expect("freq unscaled"),
+            vec![2.0]
+        );
+
+        // Uniform empty length rejected by validate_len(0).
+        assert!(matches!(
+            Weights::Uniform.validate_len(0),
+            Err(SoError::InsufficientObservations { .. })
+        ));
+
+        // Analytic/Sampling exact power-of-two equilibration across extreme scales (including subnormal & 1e308).
+        let base = Weights::analytic(vec![0.0, 1.5, 3.0, 0.75]).expect("base");
+        let scaled_dyadic =
+            Weights::analytic(vec![0.0, 1.5 * 8.0, 3.0 * 8.0, 0.75 * 8.0]).expect("dyadic");
+        assert_eq!(
+            base.equilibrated_active(4).expect("eq base"),
+            scaled_dyadic.equilibrated_active(4).expect("eq dyadic")
+        );
+        let huge = Weights::sampling(vec![1e308, 0.5e308]).expect("huge");
+        let huge_eq = huge.equilibrated_active(2).expect("huge eq");
+        assert!(huge_eq[0] >= 1.0 && huge_eq[0] < 2.0);
+        assert!((huge_eq[0] / huge_eq[1] - 2.0).abs() < 1e-15);
+        assert!((huge.kish_ess(2).expect("huge ess") - 1.8).abs() < 1e-14);
+        let huge_norm = huge.normalized(2).expect("huge norm");
+        assert!((huge_norm[0] - 4.0 / 3.0).abs() < 1e-14);
+        assert!((huge_norm[1] - 2.0 / 3.0).abs() < 1e-14);
+
+        let subnormal = Weights::analytic(vec![f64::from_bits(1), f64::from_bits(2)]).expect("sub");
+        let sub_eq = subnormal.equilibrated_active(2).expect("sub eq");
+        assert_eq!(sub_eq, vec![0.5, 1.0]);
+
+        // Extreme dynamic range > 2^1074 underflows positive weight to 0.0 -> NumericalInstability.
+        let extreme_range = Weights::analytic(vec![1e300, 1e-300]).expect("range");
+        assert!(matches!(
+            extreme_range.equilibrated_active(2),
+            Err(SoError::NumericalInstability(_))
+        ));
+
+        // select_rows catches all-zero retained weights and out-of-bounds indices.
+        let w = Weights::analytic(vec![0.0, 0.0, 5.0]).expect("w");
+        assert!(matches!(
+            w.select_rows(&[0, 1]),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            w.select_rows(&[0, 3]),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            w.select_rows(&[]),
+            Err(SoError::InsufficientObservations { .. })
+        ));
+        let kept_w = w.select_rows(&[1, 2]).expect("kept");
+        assert_eq!(kept_w.as_slice().expect("slice"), &[0.0, 5.0]);
+        assert_eq!(kept_w.n_active(2), 1);
+        assert_eq!(kept_w.n_eff(2).expect("n_eff"), 1.0);
+
+        // Round-2 Substantive #3 regressions: select_rows rejects duplicate/non-ascending indices
+        // across all variants (including Uniform) AND rejects unselected ±Inf / negative / fractional Frequency.
+        assert!(matches!(
+            Weights::frequency(vec![2.0, 3.0])
+                .expect("freq")
+                .select_rows(&[0, 0]),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            Weights::Uniform.select_rows(&[1, 1]),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            Weights::Uniform.select_rows(&[1, 0]),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert_eq!(
+            Weights::Analytic(vec![1.0, f64::INFINITY]).select_rows(&[0]),
+            Err(SoError::NonFiniteInput {
+                name: "weights".to_owned(),
+                index: 1,
+            })
+        );
+        assert!(matches!(
+            Weights::Analytic(vec![1.0, -5.0]).select_rows(&[0]),
+            Err(SoError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            Weights::Frequency(vec![2.0, 1.5]).select_rows(&[0]),
+            Err(SoError::InvalidInput(_))
+        ));
+        // Unselected NaN is permitted (omitted row), while selected NaN fails loudly.
+        let omitted_nan = Weights::Analytic(vec![1.0, f64::NAN])
+            .select_rows(&[0])
+            .expect("omitted NaN allowed");
+        assert_eq!(omitted_nan.as_slice().expect("slice"), &[1.0]);
+        assert_eq!(
+            Weights::Analytic(vec![1.0, f64::NAN]).select_rows(&[0, 1]),
+            Err(SoError::NonFiniteInput {
+                name: "weights".to_owned(),
+                index: 1,
+            })
+        );
+        // Non-ascending / duplicate slices also flag has_interior_omission.
+        assert!(MissingPolicy::has_interior_omission(&[1, 1]));
+        assert!(MissingPolicy::has_interior_omission(&[2, 1]));
+    }
+
+    #[test]
+    fn missing_policy_estimation_gate_listwise_mask_and_interior_gap() {
+        // Estimation policy gate rejects Propagate and accepts Raise/Omit.
+        assert!(
+            MissingPolicy::Raise
+                .validate_for_estimation("OlsModel")
+                .is_ok()
+        );
+        assert!(
+            MissingPolicy::Omit
+                .validate_for_estimation("OlsModel")
+                .is_ok()
+        );
+        assert!(matches!(
+            MissingPolicy::Propagate.validate_for_estimation("OlsModel"),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        let y = [1.0, f64::NAN, 3.0, 4.0, 5.0];
+        let x = [10.0, 20.0, 30.0, f64::NAN, 50.0];
+        let kept = MissingPolicy::Omit
+            .listwise_kept_rows(5, &[("y", &y), ("x", &x)])
+            .expect("omit kept");
+        assert_eq!(kept, vec![0, 2, 4]);
+        assert!(MissingPolicy::has_interior_omission(&kept));
+        assert!(!MissingPolicy::has_interior_omission(&[2, 3, 4]));
+        assert!(!MissingPolicy::has_interior_omission(&[0, 1, 2]));
+        assert!(!MissingPolicy::has_interior_omission(&[]));
+        assert!(!MissingPolicy::has_interior_omission(&[3]));
+
+        // Raise fails on NaN; Propagate fails with InvalidInput when all finite/NaN.
+        assert_eq!(
+            MissingPolicy::Raise.listwise_kept_rows(5, &[("y", &y), ("x", &x)]),
+            Err(SoError::NonFiniteInput {
+                name: "y".to_owned(),
+                index: 1,
+            })
+        );
+        assert!(matches!(
+            MissingPolicy::Propagate.listwise_kept_rows(5, &[("y", &y), ("x", &x)]),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        // ±Inf ALWAYS returns NonFiniteInput under ALL 3 policies even when another column is NaN on that row.
+        let y_nan = [1.0, f64::NAN, 3.0];
+        let x_inf = [2.0, f64::INFINITY, 4.0];
+        let x_ninf = [2.0, f64::NEG_INFINITY, 4.0];
+        for policy in [
+            MissingPolicy::Raise,
+            MissingPolicy::Omit,
+            MissingPolicy::Propagate,
+        ] {
+            assert_eq!(
+                policy.listwise_kept_rows(3, &[("y", &y_nan), ("x", &x_inf)]),
+                Err(SoError::NonFiniteInput {
+                    name: "x".to_owned(),
+                    index: 1,
+                })
+            );
+            assert_eq!(
+                policy.listwise_kept_rows(3, &[("y", &y_nan), ("x", &x_ninf)]),
+                Err(SoError::NonFiniteInput {
+                    name: "x".to_owned(),
+                    index: 1,
+                })
+            );
+        }
+
+        // Empty retained sample under Omit fails with InsufficientObservations.
+        assert!(matches!(
+            MissingPolicy::Omit.listwise_kept_rows(2, &[("y", &[f64::NAN, f64::NAN])]),
+            Err(SoError::InsufficientObservations { .. })
+        ));
+        assert!(matches!(
+            MissingPolicy::Omit.listwise_kept_rows(0, &[("y", &[])]),
+            Err(SoError::InsufficientObservations { .. })
+        ));
+        assert!(matches!(
+            MissingPolicy::Omit.listwise_kept_rows(3, &[("y", &[1.0, 2.0])]),
+            Err(SoError::DimensionMismatch {
+                expected: 3,
+                actual: 2,
+                ..
+            })
+        ));
     }
 }

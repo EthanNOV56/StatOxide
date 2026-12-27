@@ -5,6 +5,7 @@
 //! Rust slices, owned [`Table`] values, NumPy buffers, or Arrow PyCapsule arrays.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -576,30 +577,190 @@ impl Table {
     }
 }
 
-/// Validate a non-empty slice of observation weights (finite, non-negative, positive finite sum).
-fn validate_weights_slice(values: &[f64]) -> SoResult<()> {
+/// Maximum integer exactly representable in IEEE-754 `f64` (`2^53 = 9_007_199_254_740_992`).
+const MAX_EXACT_F64_INT_U64: u64 = 1_u64 << 53;
+const MAX_EXACT_F64_INT_F64: f64 = MAX_EXACT_F64_INT_U64 as f64;
+
+/// Compute exact `floor(log2(x))` for any finite strictly positive `f64` (normal or subnormal).
+#[inline]
+fn floor_log2_pos(x: f64) -> i32 {
+    let bits = x.to_bits();
+    let biased_exp = ((bits >> 52) & 0x7ff) as i32;
+    if biased_exp > 0 {
+        biased_exp - 1023
+    } else {
+        let mant = bits & ((1_u64 << 52) - 1);
+        -1074 + (63 - mant.leading_zeros() as i32)
+    }
+}
+
+/// Exact power-of-two scaling `x * 2^exp` in pure Rust (0-ULP mantissa preserving for normal results).
+#[inline]
+fn scale_by_pow2_exp(mut x: f64, mut exp: i32) -> f64 {
+    if x == 0.0 || !x.is_finite() || exp == 0 {
+        return x;
+    }
+    const POW2_POS_1023: f64 = f64::from_bits(2046_u64 << 52);
+    const POW2_NEG_1022: f64 = f64::from_bits(1_u64 << 52);
+    while exp > 1023 {
+        x *= POW2_POS_1023;
+        exp -= 1023;
+        if !x.is_finite() {
+            return x;
+        }
+    }
+    while exp < -1022 {
+        x *= POW2_NEG_1022;
+        exp += 1022;
+        if x == 0.0 {
+            return x;
+        }
+    }
+    let factor = f64::from_bits(((exp + 1023) as u64) << 52);
+    x * factor
+}
+
+/// Canonicalize `-0.0` to `+0.0` in-place after validation.
+#[inline]
+fn canonicalize_neg_zeros(values: &mut [f64]) {
+    for w in values {
+        if *w == 0.0 {
+            *w = 0.0;
+        }
+    }
+}
+
+/// Validate a non-empty slice of analytic or sampling observation weights
+/// (finite, non-negative, at least one strictly positive weight).
+fn validate_continuous_weights_slice(values: &[f64]) -> SoResult<()> {
     validate_non_empty("weights", values)?;
-    let mut total = 0.0_f64;
-    for (index, &w) in values.iter().enumerate() {
-        if !w.is_finite() {
+    let mut n_active = 0usize;
+    for (index, &raw_w) in values.iter().enumerate() {
+        if !raw_w.is_finite() {
             return Err(SoError::NonFiniteInput {
                 name: "weights".to_owned(),
                 index,
             });
         }
+        let w = if raw_w == 0.0 { 0.0 } else { raw_w };
         if w < 0.0 {
             return Err(SoError::InvalidInput(format!(
                 "weight at index {index} must be non-negative, got {w}"
             )));
         }
-        total += w;
+        if w > 0.0 {
+            n_active += 1;
+        }
     }
-    if !total.is_finite() || total <= 0.0 {
+    if n_active == 0 {
         return Err(SoError::InvalidInput(
-            "sum of weights must be strictly positive and finite".to_owned(),
+            "sum of weights must be strictly positive".to_owned(),
         ));
     }
     Ok(())
+}
+
+/// Validate a non-empty slice of frequency weights with exact zero-tolerance integer semantics.
+///
+/// Returns the exact total frequency count `N_f` in `1..=2^53`.
+fn validate_frequency_weights_slice(values: &[f64]) -> SoResult<u64> {
+    validate_non_empty("weights", values)?;
+    let mut total: u64 = 0;
+    for (index, &raw_w) in values.iter().enumerate() {
+        if !raw_w.is_finite() {
+            return Err(SoError::NonFiniteInput {
+                name: "weights".to_owned(),
+                index,
+            });
+        }
+        let w = if raw_w == 0.0 { 0.0 } else { raw_w };
+        if w < 0.0 {
+            return Err(SoError::InvalidInput(format!(
+                "frequency weight at index {index} must be non-negative, got {w}"
+            )));
+        }
+        if w.fract() != 0.0 || w > MAX_EXACT_F64_INT_F64 {
+            return Err(SoError::InvalidInput(format!(
+                "frequency weight at index {index} must be an exact non-negative integer <= 2^53, got {w}"
+            )));
+        }
+        let wi = w as u64;
+        total = total.checked_add(wi).ok_or_else(|| {
+            SoError::InvalidInput(
+                "total frequency weight sum exceeds maximum exact f64 integer 2^53".to_owned(),
+            )
+        })?;
+        if total > MAX_EXACT_F64_INT_U64 {
+            return Err(SoError::InvalidInput(format!(
+                "total frequency weight sum {total} exceeds maximum exact f64 integer 2^53"
+            )));
+        }
+    }
+    if total == 0 {
+        return Err(SoError::InvalidInput(
+            "sum of weights must be strictly positive".to_owned(),
+        ));
+    }
+    Ok(total)
+}
+
+/// Equilibrate active weights in a validated continuous weight slice by `2^(-floor(log2(w_max)))`.
+fn equilibrate_continuous_active(values: &[f64]) -> SoResult<Vec<f64>> {
+    let mut w_max = 0.0_f64;
+    let mut n_active = 0usize;
+    for &raw_w in values {
+        if raw_w > 0.0 {
+            n_active += 1;
+            if raw_w > w_max {
+                w_max = raw_w;
+            }
+        }
+    }
+    if n_active == 0 || !w_max.is_finite() || w_max <= 0.0 {
+        return Err(SoError::InvalidInput(
+            "sum of weights must be strictly positive".to_owned(),
+        ));
+    }
+    let e_w = floor_log2_pos(w_max);
+    let mut out = Vec::with_capacity(n_active);
+    for (index, &raw_w) in values.iter().enumerate() {
+        if raw_w > 0.0 {
+            let scaled = scale_by_pow2_exp(raw_w, -e_w);
+            if !scaled.is_finite() || scaled <= 0.0 {
+                return Err(SoError::NumericalInstability(format!(
+                    "weight at index {index} ({raw_w:e}) underflowed to zero under power-of-two equilibration relative to max weight {w_max:e}"
+                )));
+            }
+            out.push(scaled);
+        }
+    }
+    Ok(out)
+}
+
+/// Lightweight tag describing observation weight semantics without carrying weight values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeightKind {
+    /// Equal unit weight (`w_i = 1`) for every observation.
+    #[default]
+    Uniform,
+    /// Frequency / replication weights (`fweight`).
+    Frequency,
+    /// Analytic / inverse-variance precision weights (`aweight`).
+    Analytic,
+    /// Survey / inverse-probability sampling weights (`pweight`).
+    Sampling,
+}
+
+impl fmt::Display for WeightKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Uniform => f.write_str("uniform"),
+            Self::Frequency => f.write_str("frequency"),
+            Self::Analytic => f.write_str("analytic"),
+            Self::Sampling => f.write_str("sampling"),
+        }
+    }
 }
 
 /// Statistical observation weight semantics following Stata / R conventions.
@@ -609,7 +770,7 @@ pub enum Weights {
     /// Equal unit weight (`w_i = 1`) for every observation.
     #[default]
     Uniform,
-    /// Frequency / replication weights (`fweight`): effective sample size is `sum(w_i)`.
+    /// Frequency / replication weights (`fweight`): exact integer replication counts with `N_f = sum(w_i)`.
     Frequency(Vec<f64>),
     /// Analytic / inverse-variance precision weights (`aweight`, `w_i ∝ 1 / sigma_i^2`).
     Analytic(Vec<f64>),
@@ -618,14 +779,15 @@ pub enum Weights {
 }
 
 impl Weights {
-    /// Construct validated frequency weights.
+    /// Construct validated frequency weights (exact non-negative integers with `1 <= sum(w_i) <= 2^53`).
     ///
     /// # Errors
     ///
     /// Returns [`SoError::InsufficientObservations`], [`SoError::NonFiniteInput`], or
     /// [`SoError::InvalidInput`] if validation fails.
-    pub fn frequency(values: Vec<f64>) -> SoResult<Self> {
-        validate_weights_slice(&values)?;
+    pub fn frequency(mut values: Vec<f64>) -> SoResult<Self> {
+        validate_frequency_weights_slice(&values)?;
+        canonicalize_neg_zeros(&mut values);
         Ok(Self::Frequency(values))
     }
 
@@ -635,8 +797,9 @@ impl Weights {
     ///
     /// Returns [`SoError::InsufficientObservations`], [`SoError::NonFiniteInput`], or
     /// [`SoError::InvalidInput`] if validation fails.
-    pub fn analytic(values: Vec<f64>) -> SoResult<Self> {
-        validate_weights_slice(&values)?;
+    pub fn analytic(mut values: Vec<f64>) -> SoResult<Self> {
+        validate_continuous_weights_slice(&values)?;
+        canonicalize_neg_zeros(&mut values);
         Ok(Self::Analytic(values))
     }
 
@@ -646,12 +809,26 @@ impl Weights {
     ///
     /// Returns [`SoError::InsufficientObservations`], [`SoError::NonFiniteInput`], or
     /// [`SoError::InvalidInput`] if validation fails.
-    pub fn sampling(values: Vec<f64>) -> SoResult<Self> {
-        validate_weights_slice(&values)?;
+    pub fn sampling(mut values: Vec<f64>) -> SoResult<Self> {
+        validate_continuous_weights_slice(&values)?;
+        canonicalize_neg_zeros(&mut values);
         Ok(Self::Sampling(values))
     }
 
-    /// Validate weight values (finite, non-negative, strictly positive finite sum).
+    /// Return the lightweight [`WeightKind`] discriminant for these weights.
+    #[inline]
+    #[must_use]
+    pub const fn kind(&self) -> WeightKind {
+        match self {
+            Self::Uniform => WeightKind::Uniform,
+            Self::Frequency(_) => WeightKind::Frequency,
+            Self::Analytic(_) => WeightKind::Analytic,
+            Self::Sampling(_) => WeightKind::Sampling,
+        }
+    }
+
+    /// Validate weight values (finiteness, non-negativity, positive active weight, and exact
+    /// integer bounds for [`Weights::Frequency`]).
     ///
     /// # Errors
     ///
@@ -660,16 +837,21 @@ impl Weights {
     pub fn validate(&self) -> SoResult<()> {
         match self {
             Self::Uniform => Ok(()),
-            Self::Frequency(w) | Self::Analytic(w) | Self::Sampling(w) => validate_weights_slice(w),
+            Self::Frequency(w) => {
+                validate_frequency_weights_slice(w)?;
+                Ok(())
+            }
+            Self::Analytic(w) | Self::Sampling(w) => validate_continuous_weights_slice(w),
         }
     }
 
-    /// Validate both weight values and alignment with `expected_len` observations.
+    /// Validate both weight values and alignment with `expected_len` observations (`>= 1`).
     ///
     /// # Errors
     ///
     /// Returns [`SoError::DimensionMismatch`] if non-uniform weights have length `!= expected_len`,
-    /// or any error from [`Self::validate`].
+    /// [`SoError::InsufficientObservations`] if `expected_len == 0`, or any error from
+    /// [`Self::validate`].
     pub fn validate_len(&self, expected_len: usize) -> SoResult<()> {
         if let Some(w) = self.as_slice()
             && w.len() != expected_len
@@ -678,6 +860,13 @@ impl Weights {
                 context: "weights".to_owned(),
                 expected: expected_len,
                 actual: w.len(),
+            });
+        }
+        if expected_len == 0 {
+            return Err(SoError::InsufficientObservations {
+                context: "weights".to_owned(),
+                required: 1,
+                actual: 0,
             });
         }
         self.validate()
@@ -706,27 +895,221 @@ impl Weights {
         }
     }
 
-    /// Return weights rescaled to sum to `n_obs` (unit average weight).
+    /// Return the number of strictly positive active observations (`w_i > 0`).
+    #[must_use]
+    pub fn n_active(&self, n_obs: usize) -> usize {
+        match self {
+            Self::Uniform => n_obs,
+            Self::Frequency(w) | Self::Analytic(w) | Self::Sampling(w) => {
+                w.iter().filter(|&&v| v.is_finite() && v > 0.0).count()
+            }
+        }
+    }
+
+    /// Return the effective degrees-of-freedom sample size `n_eff`:
+    /// - `Uniform`: `n_obs`
+    /// - `Frequency`: exact integer sum `N_f = sum(w_i)`
+    /// - `Analytic` / `Sampling`: active observation count `n_active`
     ///
     /// # Errors
     ///
-    /// Returns [`SoError::InsufficientObservations`] if `n_obs == 0`, or any error
-    /// from [`Self::validate_len`].
-    pub fn normalized(&self, n_obs: usize) -> SoResult<Vec<f64>> {
-        if n_obs == 0 {
+    /// Propagates any validation error from [`Self::validate_len`].
+    pub fn n_eff(&self, n_obs: usize) -> SoResult<f64> {
+        self.validate_len(n_obs)?;
+        match self {
+            Self::Uniform => Ok(n_obs as f64),
+            Self::Frequency(w) => {
+                let total = validate_frequency_weights_slice(w)?;
+                Ok(total as f64)
+            }
+            Self::Analytic(_) | Self::Sampling(_) => Ok(self.n_active(n_obs) as f64),
+        }
+    }
+
+    /// Return the Kish effective sample size (`W_1^2 / W_2` for `Analytic`/`Sampling`,
+    /// exact `N_f` for `Frequency`, and `n_obs` for `Uniform`), computed using power-of-two
+    /// equilibrated active weights to prevent overflow or underflow at extreme weight scales.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any validation or equilibration error.
+    pub fn kish_ess(&self, n_obs: usize) -> SoResult<f64> {
+        self.validate_len(n_obs)?;
+        match self {
+            Self::Uniform => Ok(n_obs as f64),
+            Self::Frequency(w) => {
+                let total = validate_frequency_weights_slice(w)?;
+                Ok(total as f64)
+            }
+            Self::Analytic(w) | Self::Sampling(w) => {
+                let eq = equilibrate_continuous_active(w)?;
+                let mut w1 = 0.0_f64;
+                let mut w2 = 0.0_f64;
+                for &v in &eq {
+                    w1 += v;
+                    w2 += v * v;
+                }
+                let ess = (w1 * w1) / w2;
+                if !ess.is_finite() || ess <= 0.0 {
+                    return Err(SoError::NumericalInstability(
+                        "failed to compute finite positive Kish effective sample size".to_owned(),
+                    ));
+                }
+                Ok(ess)
+            }
+        }
+    }
+
+    /// Return the strictly ascending zero-based indices of all active observations (`w_i > 0`).
+    #[must_use]
+    pub fn active_indices(&self, n_obs: usize) -> Vec<usize> {
+        match self {
+            Self::Uniform => (0..n_obs).collect(),
+            Self::Frequency(w) | Self::Analytic(w) | Self::Sampling(w) => w
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &v)| (v.is_finite() && v > 0.0).then_some(idx))
+                .collect(),
+        }
+    }
+
+    /// Slice weights to strictly ascending `kept_rows` and re-validate both full-vector
+    /// invariants and retained weights.
+    ///
+    /// - Rejects empty, duplicate, non-ascending, or out-of-bounds `kept_rows` across all
+    ///   variants (including [`Weights::Uniform`]).
+    /// - Pre-scans all entries `0..w.len()` of non-uniform weights before slicing: rejects
+    ///   `±Inf` (`NonFiniteInput`), negative values (`InvalidInput`), and non-`NaN`
+    ///   fractional / `> 2^53` `Frequency` weights (`InvalidInput`) even on unselected rows,
+    ///   while permitting `NaN` on omitted rows and rejecting `NaN` on retained rows.
+    /// - Re-validates retained weights so all-zero retained samples fail loudly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InsufficientObservations`] if `kept_rows` is empty,
+    /// [`SoError::InvalidInput`] if `kept_rows` is non-ascending/duplicated/out-of-bounds or
+    /// weight domain rules fail, or [`SoError::NonFiniteInput`] on any `±Inf` or selected `NaN`.
+    pub fn select_rows(&self, kept_rows: &[usize]) -> SoResult<Self> {
+        if kept_rows.is_empty() {
             return Err(SoError::InsufficientObservations {
                 context: "weights".to_owned(),
                 required: 1,
                 actual: 0,
             });
         }
+        for pair in kept_rows.windows(2) {
+            if pair[0] >= pair[1] {
+                return Err(SoError::InvalidInput(format!(
+                    "Weights::select_rows: kept_rows must be strictly ascending without duplicates (found {} followed by {})",
+                    pair[0], pair[1]
+                )));
+            }
+        }
+        match self {
+            Self::Uniform => Ok(Self::Uniform),
+            Self::Frequency(w) | Self::Analytic(w) | Self::Sampling(w) => {
+                let is_freq = matches!(self, Self::Frequency(_));
+                for (index, &raw_w) in w.iter().enumerate() {
+                    if raw_w.is_infinite() {
+                        return Err(SoError::NonFiniteInput {
+                            name: "weights".to_owned(),
+                            index,
+                        });
+                    }
+                    if raw_w.is_nan() {
+                        continue;
+                    }
+                    let v = if raw_w == 0.0 { 0.0 } else { raw_w };
+                    if v < 0.0 {
+                        return Err(SoError::InvalidInput(format!(
+                            "weight at index {index} must be non-negative, got {v}"
+                        )));
+                    }
+                    if is_freq && (v.fract() != 0.0 || v > MAX_EXACT_F64_INT_F64) {
+                        return Err(SoError::InvalidInput(format!(
+                            "frequency weight at index {index} must be an exact non-negative integer <= 2^53, got {v}"
+                        )));
+                    }
+                }
+                let n = w.len();
+                let mut sliced = Vec::with_capacity(kept_rows.len());
+                for (pos, &r) in kept_rows.iter().enumerate() {
+                    if r >= n {
+                        return Err(SoError::InvalidInput(format!(
+                            "Weights::select_rows: row index {r} at position {pos} out of bounds for {n} weight(s)"
+                        )));
+                    }
+                    sliced.push(w[r]);
+                }
+                match self {
+                    Self::Uniform => Ok(Self::Uniform),
+                    Self::Frequency(_) => Self::frequency(sliced),
+                    Self::Analytic(_) => Self::analytic(sliced),
+                    Self::Sampling(_) => Self::sampling(sliced),
+                }
+            }
+        }
+    }
+
+    /// Return validated active weights (`w_i > 0`, aligned with [`Self::active_indices`]):
+    /// - `Uniform`: `vec![1.0; n_obs]`
+    /// - `Frequency`: unscaled positive integer replication counts (never rescaled)
+    /// - `Analytic` / `Sampling`: scaled by exact power-of-two `2^(-floor(log2(w_max)))` so
+    ///   `max(w_eq) in [1.0, 2.0)` with 0-ULP mantissa preservation.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from [`Self::validate_len`], or [`SoError::NumericalInstability`] if
+    /// any positive `Analytic`/`Sampling` weight underflows to `0.0` under equilibration.
+    pub fn equilibrated_active(&self, n_obs: usize) -> SoResult<Vec<f64>> {
         self.validate_len(n_obs)?;
-        match self.as_slice() {
-            None => Ok(vec![1.0; n_obs]),
-            Some(w) => {
-                let total: f64 = w.iter().sum();
+        match self {
+            Self::Uniform => Ok(vec![1.0; n_obs]),
+            Self::Frequency(w) => Ok(w.iter().copied().filter(|&v| v > 0.0).collect()),
+            Self::Analytic(w) | Self::Sampling(w) => equilibrate_continuous_active(w),
+        }
+    }
+
+    /// Return weights rescaled to sum to `n_obs` (unit average weight).
+    ///
+    /// Uses power-of-two equilibration internally for `Analytic`/`Sampling` so extreme weight
+    /// scales never overflow `sum(w_i)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InsufficientObservations`] if `n_obs == 0`, or any error
+    /// from [`Self::validate_len`] / equilibration.
+    pub fn normalized(&self, n_obs: usize) -> SoResult<Vec<f64>> {
+        self.validate_len(n_obs)?;
+        match self {
+            Self::Uniform => Ok(vec![1.0; n_obs]),
+            Self::Frequency(w) => {
+                let total = validate_frequency_weights_slice(w)? as f64;
                 let scale = (n_obs as f64) / total;
-                Ok(w.iter().map(|&val| val * scale).collect())
+                Ok(w.iter()
+                    .map(|&val| if val == 0.0 { 0.0 } else { val * scale })
+                    .collect())
+            }
+            Self::Analytic(w) | Self::Sampling(w) => {
+                let active_eq = equilibrate_continuous_active(w)?;
+                let total_eq: f64 = active_eq.iter().sum();
+                if !total_eq.is_finite() || total_eq <= 0.0 {
+                    return Err(SoError::NumericalInstability(
+                        "failed to normalize equilibrated weights".to_owned(),
+                    ));
+                }
+                let scale = (n_obs as f64) / total_eq;
+                let mut out = Vec::with_capacity(n_obs);
+                let mut eq_iter = active_eq.into_iter();
+                for &val in w {
+                    if val > 0.0 {
+                        let scaled = eq_iter.next().unwrap_or(0.0) * scale;
+                        out.push(scaled);
+                    } else {
+                        out.push(0.0);
+                    }
+                }
+                Ok(out)
             }
         }
     }

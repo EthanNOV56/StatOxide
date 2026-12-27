@@ -147,7 +147,7 @@ pub mod prelude {
     pub use so_core::{
         Alternative, CoefficientRow, ColumnView, ConfInt, FitDiagnostics, HacKernel,
         HypothesisTest, MissingPolicy, OwnedColumn, SoError, SoResult, SoRng, SummaryTable, Table,
-        TableView, VERSION, VcovKind, Weights,
+        TableView, VERSION, VcovKind, WeightKind, Weights,
     };
 
     #[cfg(feature = "special")]

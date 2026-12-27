@@ -157,16 +157,35 @@ impl PolyState {
         out
     }
 
+    /// Evaluate this polynomial basis at a single finite scalar `x`, rejecting non-finite
+    /// results produced from finite inputs.
+    fn eval_scalar_checked(&self, x: f64, context: &str, row_idx: usize) -> SoResult<Vec<f64>> {
+        let row = self.eval_scalar(x);
+        if row.iter().any(|v| v.is_infinite()) {
+            return Err(SoError::NonFiniteInput {
+                name: context.to_owned(),
+                index: row_idx,
+            });
+        }
+        if row.iter().any(|v| v.is_nan()) {
+            return Err(SoError::InvalidInput(format!(
+                "{context} produced NaN from finite input {x} at row {row_idx}"
+            )));
+        }
+        Ok(row)
+    }
+
     /// Evaluate this polynomial basis on `x_new`, returning a `(x_new.len(), self.degree)` matrix.
     ///
     /// # Errors
     ///
-    /// Returns [`SoError::NonFiniteInput`] if `x_new` contains non-finite values.
+    /// Returns [`SoError::NonFiniteInput`] if `x_new` contains non-finite values or polynomial
+    /// evaluation overflows to `±Inf`, or [`SoError::InvalidInput`] if evaluation produces `NaN`.
     pub fn eval(&self, x_new: &[f64]) -> SoResult<Mat<f64>> {
         validate_finite_slice("PolyState::eval", x_new)?;
         let mut out = Mat::<f64>::zeros(x_new.len(), self.degree);
         for (i, &xi) in x_new.iter().enumerate() {
-            let row = self.eval_scalar(xi);
+            let row = self.eval_scalar_checked(xi, "PolyState::eval", i)?;
             for (j, &val) in row.iter().enumerate() {
                 out[(i, j)] = val;
             }
@@ -350,6 +369,27 @@ impl FormulaEncoding {
         table: &TableView<'_>,
         missing: MissingPolicy,
     ) -> SoResult<DesignMatrix> {
+        self.transform_with_aux(table, missing, &[], &[])
+    }
+
+    /// Transform a new [`TableView`] while atomically validating and listwise-aligning auxiliary
+    /// external numeric slices (`aux_numeric`) and auxiliary table columns (`aux_table_cols`).
+    ///
+    /// Any `±Inf` in formula columns, `aux_numeric`, or `aux_table_cols` unconditionally fails
+    /// with [`SoError::NonFiniteInput`] under all [`MissingPolicy`] variants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] if required columns are missing, auxiliary slice lengths mismatch
+    /// `table.nrows()`, an unseen categorical level appears, or missing/non-finite values
+    /// violate `missing`.
+    pub fn transform_with_aux(
+        &self,
+        table: &TableView<'_>,
+        missing: MissingPolicy,
+        aux_numeric: &[(&str, &[f64])],
+        aux_table_cols: &[&str],
+    ) -> SoResult<DesignMatrix> {
         let nrows = table.nrows();
         if nrows == 0 {
             return Err(SoError::InsufficientObservations {
@@ -432,6 +472,15 @@ impl FormulaEncoding {
                 )?;
             }
         }
+
+        apply_auxiliary_validity(
+            table,
+            nrows,
+            aux_numeric,
+            aux_table_cols,
+            &mut valid,
+            missing,
+        )?;
 
         let kept_rows = finalize_kept_rows(&valid, missing, "FormulaEncoding::transform")?;
 
@@ -581,6 +630,40 @@ impl DesignMatrix {
     pub fn ncols(&self) -> usize {
         self.x.ncols()
     }
+
+    /// Return `true` iff `kept_rows` contains an interior omission gap
+    /// (`kept_rows[i + 1] - kept_rows[i] > 1`).
+    #[must_use]
+    pub fn has_interior_omission(&self) -> bool {
+        MissingPolicy::has_interior_omission(&self.kept_rows)
+    }
+}
+
+impl Formula {
+    /// Materialize this formula while atomically validating and listwise-aligning auxiliary
+    /// external numeric slices (e.g., `weights`, `offset`) and auxiliary table columns (e.g.,
+    /// survival `duration`, `event`, `strata`, `cluster`, or `time` columns).
+    ///
+    /// - Every slice in `aux_numeric` must have length `table.nrows()`.
+    /// - Any `±Inf` in formula inputs, `aux_numeric`, or numeric `aux_table_cols` unconditionally
+    ///   returns [`SoError::NonFiniteInput`] under all [`MissingPolicy`] variants.
+    /// - Under [`MissingPolicy::Omit`], rows with `NaN` or negative categorical codes (`< 0`) in
+    ///   either formula terms or auxiliary columns are omitted **before** fitting stateful
+    ///   transforms (`center`, `scale`, `poly`, `bs`, `ns`) and contiguous `fe_groups` codes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] if referenced or auxiliary columns are missing, slice lengths mismatch,
+    /// `±Inf` or finite-input transform domain errors occur, or all rows are dropped.
+    pub fn materialize_with_aux(
+        &self,
+        table: &TableView<'_>,
+        missing: MissingPolicy,
+        aux_numeric: &[(&str, &[f64])],
+        aux_table_cols: &[&str],
+    ) -> SoResult<DesignMatrix> {
+        materialize_formula_with_aux(self, table, missing, aux_numeric, aux_table_cols)
+    }
 }
 
 /// Validate that every `ColumnView::I64` column referenced numerically by `formula`
@@ -649,6 +732,16 @@ pub(crate) fn materialize_formula(
     table: &TableView<'_>,
     missing: MissingPolicy,
 ) -> SoResult<DesignMatrix> {
+    materialize_formula_with_aux(formula, table, missing, &[], &[])
+}
+
+fn materialize_formula_with_aux(
+    formula: &Formula,
+    table: &TableView<'_>,
+    missing: MissingPolicy,
+    aux_numeric: &[(&str, &[f64])],
+    aux_table_cols: &[&str],
+) -> SoResult<DesignMatrix> {
     let nrows = table.nrows();
     if nrows == 0 {
         return Err(SoError::InsufficientObservations {
@@ -660,7 +753,10 @@ pub(crate) fn materialize_formula(
 
     // 1. Resolve `.` wildcard if present in the main RHS expression.
     let (dot_vars, main_has_intercept, main_terms) = if formula.contains_dot() {
-        let excluded = collect_dot_excluded_vars(formula);
+        let mut excluded = collect_dot_excluded_vars(formula);
+        for &aux_col in aux_table_cols {
+            excluded.insert(aux_col.to_owned());
+        }
         let dot_vars: Vec<String> = table
             .column_names()
             .into_iter()
@@ -740,6 +836,15 @@ pub(crate) fn materialize_formula(
             declared,
         });
     }
+
+    apply_auxiliary_validity(
+        table,
+        nrows,
+        aux_numeric,
+        aux_table_cols,
+        &mut valid,
+        missing,
+    )?;
 
     let kept_rows = finalize_kept_rows(&valid, missing, "Formula::materialize")?;
 
@@ -1043,6 +1148,60 @@ fn raw_numeric_key(factor: &Factor) -> String {
     }
 }
 
+struct EvalNumeric {
+    values: Vec<f64>,
+    raw_missing: Vec<bool>,
+    scales: Vec<f64>,
+}
+
+fn apply_unary_guarded(name: &str, op: UnaryArithOp, input: EvalNumeric) -> SoResult<EvalNumeric> {
+    let n = input.values.len();
+    let mut out = Vec::with_capacity(n);
+    let mut scales = Vec::with_capacity(n);
+    for (idx, ((&x, &is_missing), &in_scale)) in input
+        .values
+        .iter()
+        .zip(input.raw_missing.iter())
+        .zip(input.scales.iter())
+        .enumerate()
+    {
+        if is_missing {
+            out.push(f64::NAN);
+            scales.push(f64::NAN);
+            continue;
+        }
+        let val = match op {
+            UnaryArithOp::Neg => -x,
+            UnaryArithOp::Log => x.ln(),
+            UnaryArithOp::Exp => x.exp(),
+            UnaryArithOp::Sqrt => x.sqrt(),
+            UnaryArithOp::Abs => x.abs(),
+        };
+        if val.is_infinite() {
+            return Err(SoError::NonFiniteInput {
+                name: name.to_owned(),
+                index: idx,
+            });
+        }
+        if val.is_nan() {
+            return Err(SoError::InvalidInput(format!(
+                "formula transform `{name}` produced NaN from finite input {x} at row {idx}"
+            )));
+        }
+        let sc = match op {
+            UnaryArithOp::Neg | UnaryArithOp::Abs => in_scale,
+            UnaryArithOp::Log | UnaryArithOp::Exp | UnaryArithOp::Sqrt => val.abs(),
+        };
+        out.push(val);
+        scales.push(sc);
+    }
+    Ok(EvalNumeric {
+        values: out,
+        raw_missing: input.raw_missing,
+        scales,
+    })
+}
+
 fn compute_raw_numeric_factor_with_scale(
     factor: &Factor,
     table: &TableView<'_>,
@@ -1059,29 +1218,29 @@ fn compute_raw_numeric_factor_with_scale(
         | Factor::Scale(e)
         | Factor::Poly { expr: e, .. }
         | Factor::BSpline { expr: e, .. }
-        | Factor::NaturalSpline { expr: e, .. } => eval_arith_expr_with_scale(e, table, nrows),
+        | Factor::NaturalSpline { expr: e, .. } => {
+            let ev = eval_arith_expr_guarded(e, table, nrows)?;
+            Ok((ev.values, ev.scales))
+        }
         Factor::Log(e) => {
-            let (v, _) = eval_arith_expr_with_scale(e, table, nrows)?;
-            let out: Vec<f64> = v.into_iter().map(f64::ln).collect();
-            let s = out.iter().map(|x| x.abs()).collect();
-            Ok((out, s))
+            let inner = eval_arith_expr_guarded(e, table, nrows)?;
+            let ev = apply_unary_guarded(&factor.canonical_name(), UnaryArithOp::Log, inner)?;
+            Ok((ev.values, ev.scales))
         }
         Factor::Exp(e) => {
-            let (v, _) = eval_arith_expr_with_scale(e, table, nrows)?;
-            let out: Vec<f64> = v.into_iter().map(f64::exp).collect();
-            let s = out.iter().map(|x| x.abs()).collect();
-            Ok((out, s))
+            let inner = eval_arith_expr_guarded(e, table, nrows)?;
+            let ev = apply_unary_guarded(&factor.canonical_name(), UnaryArithOp::Exp, inner)?;
+            Ok((ev.values, ev.scales))
         }
         Factor::Sqrt(e) => {
-            let (v, _) = eval_arith_expr_with_scale(e, table, nrows)?;
-            let out: Vec<f64> = v.into_iter().map(f64::sqrt).collect();
-            let s = out.iter().map(|x| x.abs()).collect();
-            Ok((out, s))
+            let inner = eval_arith_expr_guarded(e, table, nrows)?;
+            let ev = apply_unary_guarded(&factor.canonical_name(), UnaryArithOp::Sqrt, inner)?;
+            Ok((ev.values, ev.scales))
         }
         Factor::Abs(e) => {
-            let (v, s) = eval_arith_expr_with_scale(e, table, nrows)?;
-            let out: Vec<f64> = v.into_iter().map(f64::abs).collect();
-            Ok((out, s))
+            let inner = eval_arith_expr_guarded(e, table, nrows)?;
+            let ev = apply_unary_guarded(&factor.canonical_name(), UnaryArithOp::Abs, inner)?;
+            Ok((ev.values, ev.scales))
         }
         Factor::Lag { var, k } => {
             let base = column_to_f64_vec(table, var)?;
@@ -1091,7 +1250,7 @@ fn compute_raw_numeric_factor_with_scale(
         }
         Factor::Diff { var, k } => {
             let base = column_to_f64_vec(table, var)?;
-            let out = eval_diff_vec(&base, *k);
+            let out = eval_diff_vec(&base, *k, &factor.canonical_name())?;
             let s = base.iter().map(|x| x.abs()).collect();
             Ok((out, s))
         }
@@ -1105,7 +1264,17 @@ fn compute_raw_numeric_factor_with_scale(
 fn column_to_f64_vec(table: &TableView<'_>, name: &str) -> SoResult<Vec<f64>> {
     let col = table.column(name)?;
     match col {
-        ColumnView::F64(s) => Ok(s.to_vec()),
+        ColumnView::F64(s) => {
+            for (idx, &v) in s.iter().enumerate() {
+                if v.is_infinite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: name.to_owned(),
+                        index: idx,
+                    });
+                }
+            }
+            Ok(s.to_vec())
+        }
         ColumnView::I64(s) => Ok(s.iter().map(|&v| v as f64).collect()),
         ColumnView::Bool(s) => Ok(s.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect()),
         ColumnView::Categorical { .. } => Err(SoError::InvalidInput(format!(
@@ -1115,47 +1284,67 @@ fn column_to_f64_vec(table: &TableView<'_>, name: &str) -> SoResult<Vec<f64>> {
 }
 
 fn eval_arith_expr(expr: &ArithExpr, table: &TableView<'_>, nrows: usize) -> SoResult<Vec<f64>> {
-    Ok(eval_arith_expr_with_scale(expr, table, nrows)?.0)
+    Ok(eval_arith_expr_guarded(expr, table, nrows)?.values)
 }
 
-fn eval_arith_expr_with_scale(
+fn eval_arith_expr_guarded(
     expr: &ArithExpr,
     table: &TableView<'_>,
     nrows: usize,
-) -> SoResult<(Vec<f64>, Vec<f64>)> {
+) -> SoResult<EvalNumeric> {
     match expr {
         ArithExpr::Var(name) => {
-            let v = column_to_f64_vec(table, name)?;
-            let s = v.iter().map(|x| x.abs()).collect();
-            Ok((v, s))
+            let values = column_to_f64_vec(table, name)?;
+            let raw_missing = values.iter().map(|x| x.is_nan()).collect();
+            let scales = values.iter().map(|x| x.abs()).collect();
+            Ok(EvalNumeric {
+                values,
+                raw_missing,
+                scales,
+            })
         }
-        ArithExpr::Literal(val) => Ok((vec![*val; nrows], vec![val.abs(); nrows])),
-        ArithExpr::Unary { op, expr } => {
-            let (vals, inner_s) = eval_arith_expr_with_scale(expr, table, nrows)?;
-            let out: Vec<f64> = vals
-                .into_iter()
-                .map(|x| match op {
-                    UnaryArithOp::Neg => -x,
-                    UnaryArithOp::Log => x.ln(),
-                    UnaryArithOp::Exp => x.exp(),
-                    UnaryArithOp::Sqrt => x.sqrt(),
-                    UnaryArithOp::Abs => x.abs(),
-                })
-                .collect();
-            let s = match op {
-                UnaryArithOp::Neg | UnaryArithOp::Abs => inner_s,
-                UnaryArithOp::Log | UnaryArithOp::Exp | UnaryArithOp::Sqrt => {
-                    out.iter().map(|x| x.abs()).collect()
-                }
-            };
-            Ok((out, s))
+        ArithExpr::Literal(val) => {
+            if val.is_infinite() {
+                return Err(SoError::NonFiniteInput {
+                    name: expr.canonical_name(),
+                    index: 0,
+                });
+            }
+            if val.is_nan() {
+                return Err(SoError::InvalidInput(format!(
+                    "formula literal `{}` is NaN",
+                    expr.canonical_name()
+                )));
+            }
+            Ok(EvalNumeric {
+                values: vec![*val; nrows],
+                raw_missing: vec![false; nrows],
+                scales: vec![val.abs(); nrows],
+            })
+        }
+        ArithExpr::Unary { op, expr: inner } => {
+            let inner_ev = eval_arith_expr_guarded(inner, table, nrows)?;
+            apply_unary_guarded(&expr.canonical_name(), *op, inner_ev)
         }
         ArithExpr::Binary { op, lhs, rhs } => {
-            let (lv, ls) = eval_arith_expr_with_scale(lhs, table, nrows)?;
-            let (rv, rs) = eval_arith_expr_with_scale(rhs, table, nrows)?;
-            let mut out = Vec::with_capacity(lv.len());
-            let mut scales = Vec::with_capacity(lv.len());
-            for (((a, b), sa), sb) in lv.into_iter().zip(rv).zip(ls).zip(rs) {
+            let l = eval_arith_expr_guarded(lhs, table, nrows)?;
+            let r = eval_arith_expr_guarded(rhs, table, nrows)?;
+            let n = l.values.len();
+            let mut out = Vec::with_capacity(n);
+            let mut raw_missing = Vec::with_capacity(n);
+            let mut scales = Vec::with_capacity(n);
+            let canonical = expr.canonical_name();
+            for idx in 0..n {
+                if l.raw_missing[idx] || r.raw_missing[idx] {
+                    out.push(f64::NAN);
+                    raw_missing.push(true);
+                    scales.push(f64::NAN);
+                    continue;
+                }
+                let a = l.values[idx];
+                let b = r.values[idx];
+                let sa = l.scales[idx];
+                let sb = r.scales[idx];
                 let val = match op {
                     ArithOp::Add => a + b,
                     ArithOp::Sub => a - b,
@@ -1169,6 +1358,17 @@ fn eval_arith_expr_with_scale(
                         }
                     }
                 };
+                if val.is_infinite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: canonical,
+                        index: idx,
+                    });
+                }
+                if val.is_nan() {
+                    return Err(SoError::InvalidInput(format!(
+                        "formula expression `{canonical}` produced NaN from finite inputs ({a}, {b}) at row {idx}"
+                    )));
+                }
                 let sc = match op {
                     ArithOp::Add | ArithOp::Sub => sa.max(sb).max(val.abs()),
                     ArithOp::Mul => (sa * sb).max(val.abs()),
@@ -1182,9 +1382,14 @@ fn eval_arith_expr_with_scale(
                     ArithOp::Pow => val.abs(),
                 };
                 out.push(val);
+                raw_missing.push(false);
                 scales.push(sc);
             }
-            Ok((out, scales))
+            Ok(EvalNumeric {
+                values: out,
+                raw_missing,
+                scales,
+            })
         }
     }
 }
@@ -1198,17 +1403,24 @@ fn eval_lag_vec(values: &[f64], k: usize) -> Vec<f64> {
     out
 }
 
-fn eval_diff_vec(values: &[f64], k: usize) -> Vec<f64> {
+fn eval_diff_vec(values: &[f64], k: usize, name: &str) -> SoResult<Vec<f64>> {
     let mut curr = values.to_vec();
     let n = curr.len();
     for _ in 0..k {
         let mut next = vec![f64::NAN; n];
-        for (slot, win) in next.iter_mut().skip(1).zip(curr.windows(2)) {
-            *slot = win[1] - win[0];
+        for (idx, (slot, win)) in next.iter_mut().skip(1).zip(curr.windows(2)).enumerate() {
+            let diff = win[1] - win[0];
+            if !win[0].is_nan() && !win[1].is_nan() && diff.is_infinite() {
+                return Err(SoError::NonFiniteInput {
+                    name: name.to_owned(),
+                    index: idx + 1,
+                });
+            }
+            *slot = diff;
         }
         curr = next;
     }
-    curr
+    Ok(curr)
 }
 
 /// Convert any column type into optional per-row string labels plus optional declared level order.
@@ -1268,8 +1480,14 @@ fn column_to_labels(table: &TableView<'_>, name: &str) -> SoResult<LabelData> {
         ColumnView::F64(s) => {
             let mut uniq: Vec<f64> = Vec::new();
             let mut out = Vec::with_capacity(s.len());
-            for &v in s {
-                if !v.is_finite() {
+            for (idx, &v) in s.iter().enumerate() {
+                if v.is_infinite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: name.to_owned(),
+                        index: idx,
+                    });
+                }
+                if v.is_nan() {
                     out.push(None);
                 } else {
                     let norm = if v == 0.0 { 0.0 } else { v };
@@ -1336,7 +1554,13 @@ fn apply_numeric_validity(
     missing: MissingPolicy,
 ) -> SoResult<()> {
     for (idx, &v) in values.iter().enumerate() {
-        if !v.is_finite() {
+        if v.is_infinite() {
+            return Err(SoError::NonFiniteInput {
+                name: name.to_owned(),
+                index: idx,
+            });
+        }
+        if v.is_nan() {
             match missing {
                 MissingPolicy::Raise => {
                     return Err(SoError::NonFiniteInput {
@@ -1346,6 +1570,55 @@ fn apply_numeric_validity(
                 }
                 MissingPolicy::Omit => valid[idx] = false,
                 MissingPolicy::Propagate => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_auxiliary_validity(
+    table: &TableView<'_>,
+    nrows: usize,
+    aux_numeric: &[(&str, &[f64])],
+    aux_table_cols: &[&str],
+    valid: &mut [bool],
+    missing: MissingPolicy,
+) -> SoResult<()> {
+    for &(name, slice) in aux_numeric {
+        if slice.len() != nrows {
+            return Err(SoError::DimensionMismatch {
+                context: format!("auxiliary column `{name}`"),
+                expected: nrows,
+                actual: slice.len(),
+            });
+        }
+        apply_numeric_validity(name, slice, valid, missing)?;
+    }
+
+    for &col_name in aux_table_cols {
+        match table.column(col_name)? {
+            ColumnView::F64(s) => apply_numeric_validity(col_name, s, valid, missing)?,
+            ColumnView::I64(_) | ColumnView::Bool(_) => {}
+            ColumnView::Categorical { codes, levels } => {
+                for (idx, &code) in codes.iter().enumerate() {
+                    if code < 0 {
+                        match missing {
+                            MissingPolicy::Raise => {
+                                return Err(SoError::NonFiniteInput {
+                                    name: col_name.to_owned(),
+                                    index: idx,
+                                });
+                            }
+                            MissingPolicy::Omit => valid[idx] = false,
+                            MissingPolicy::Propagate => {}
+                        }
+                    } else if (code as usize) >= levels.len() {
+                        return Err(SoError::InvalidInput(format!(
+                            "categorical code {code} in `{col_name}` at row {idx} out of bounds for {} level(s)",
+                            levels.len()
+                        )));
+                    }
+                }
             }
         }
     }
@@ -1835,7 +2108,28 @@ fn eval_fitted_scalar_factor(
                     "missing fitted center state for `{key}`"
                 )));
             };
-            Ok(kept_rows.iter().map(|&r| raw[r] - mean).collect())
+            let mut out = Vec::with_capacity(kept_rows.len());
+            for &r in kept_rows {
+                let x = raw[r];
+                if x.is_nan() {
+                    out.push(f64::NAN);
+                    continue;
+                }
+                let val = x - mean;
+                if val.is_infinite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: key,
+                        index: r,
+                    });
+                }
+                if val.is_nan() {
+                    return Err(SoError::InvalidInput(format!(
+                        "formula transform `{key}` produced NaN from finite input {x} at row {r}"
+                    )));
+                }
+                out.push(val);
+            }
+            Ok(out)
         }
         Factor::Scale(_) => {
             let Some(FittedTransform::Scale { mean, std }) = transforms.get(&key) else {
@@ -1843,7 +2137,33 @@ fn eval_fitted_scalar_factor(
                     "missing fitted scale state for `{key}`"
                 )));
             };
-            Ok(kept_rows.iter().map(|&r| (raw[r] - mean) / std).collect())
+            let mut out = Vec::with_capacity(kept_rows.len());
+            for &r in kept_rows {
+                let x = raw[r];
+                if x.is_nan() {
+                    out.push(f64::NAN);
+                    continue;
+                }
+                let val = if x.abs().max(mean.abs()).max(*std) > 1e300 {
+                    (scale_by_pow2_exp(x, -512) - scale_by_pow2_exp(*mean, -512))
+                        / scale_by_pow2_exp(*std, -512)
+                } else {
+                    (x - mean) / std
+                };
+                if val.is_infinite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: key,
+                        index: r,
+                    });
+                }
+                if val.is_nan() {
+                    return Err(SoError::InvalidInput(format!(
+                        "formula transform `{key}` produced NaN from finite input {x} at row {r}"
+                    )));
+                }
+                out.push(val);
+            }
+            Ok(out)
         }
         _ => Ok(kept_rows.iter().map(|&r| raw[r]).collect()),
     }
@@ -1912,12 +2232,18 @@ fn eval_encoded_factor_cols(
             let mut cols = vec![vec![0.0_f64; n_kept]; poly.degree];
             for (out_row, &src_row) in kept_rows.iter().enumerate() {
                 let x = raw[src_row];
-                if !x.is_finite() {
+                if x.is_infinite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: key,
+                        index: src_row,
+                    });
+                }
+                if x.is_nan() {
                     for col in &mut cols {
                         col[out_row] = f64::NAN;
                     }
                 } else {
-                    let row_vals = poly.eval_scalar(x);
+                    let row_vals = poly.eval_scalar_checked(x, &key, src_row)?;
                     for (c, &val) in row_vals.iter().enumerate() {
                         cols[c][out_row] = val;
                     }
@@ -1935,12 +2261,18 @@ fn eval_encoded_factor_cols(
             let mut cols = vec![vec![0.0_f64; n_kept]; bs.df()];
             for (out_row, &src_row) in kept_rows.iter().enumerate() {
                 let x = raw[src_row];
-                if !x.is_finite() {
+                if x.is_infinite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: key,
+                        index: src_row,
+                    });
+                }
+                if x.is_nan() {
                     for col in &mut cols {
                         col[out_row] = f64::NAN;
                     }
                 } else {
-                    let row_vals = bs.eval_scalar(x);
+                    let row_vals = bs.eval_scalar_checked(x, &key, src_row)?;
                     for (c, &val) in row_vals.iter().enumerate() {
                         cols[c][out_row] = val;
                     }
@@ -1958,12 +2290,18 @@ fn eval_encoded_factor_cols(
             let mut cols = vec![vec![0.0_f64; n_kept]; ns.df()];
             for (out_row, &src_row) in kept_rows.iter().enumerate() {
                 let x = raw[src_row];
-                if !x.is_finite() {
+                if x.is_infinite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: key,
+                        index: src_row,
+                    });
+                }
+                if x.is_nan() {
                     for col in &mut cols {
                         col[out_row] = f64::NAN;
                     }
                 } else {
-                    let row_vals = ns.eval_scalar(x);
+                    let row_vals = ns.eval_scalar_checked(x, &key, src_row)?;
                     for (c, &val) in row_vals.iter().enumerate() {
                         cols[c][out_row] = val;
                     }
@@ -1993,6 +2331,12 @@ fn eval_encoded_block(
 
     for term in &block.terms {
         let mut term_cols: Vec<Vec<f64>> = vec![vec![1.0_f64; n_kept]];
+        let term_name: String = term
+            .factors
+            .iter()
+            .map(|ef| ef.factor.canonical_name())
+            .collect::<Vec<_>>()
+            .join(":");
         for (f_idx, ef) in term.factors.iter().enumerate() {
             let f_cols =
                 eval_encoded_factor_cols(ef, kept_rows, raw_cache, categorical_levels, transforms)?;
@@ -2002,11 +2346,33 @@ fn eval_encoded_block(
                 let mut next = Vec::with_capacity(term_cols.len() * f_cols.len());
                 for left in &term_cols {
                     for right in &f_cols {
-                        let prod: Vec<f64> = left
-                            .iter()
-                            .zip(right.iter())
-                            .map(|(&a, &b)| a * b)
-                            .collect();
+                        let mut prod = Vec::with_capacity(n_kept);
+                        for (out_row, (&a, &b)) in left.iter().zip(right.iter()).enumerate() {
+                            let src_row = kept_rows[out_row];
+                            if a.is_infinite() || b.is_infinite() {
+                                return Err(SoError::NonFiniteInput {
+                                    name: term_name,
+                                    index: src_row,
+                                });
+                            }
+                            if a.is_nan() || b.is_nan() {
+                                prod.push(f64::NAN);
+                                continue;
+                            }
+                            let p = a * b;
+                            if p.is_infinite() {
+                                return Err(SoError::NonFiniteInput {
+                                    name: term_name,
+                                    index: src_row,
+                                });
+                            }
+                            if p.is_nan() {
+                                return Err(SoError::InvalidInput(format!(
+                                    "interaction `{term_name}` produced NaN from finite factors ({a}, {b}) at row {src_row}"
+                                )));
+                            }
+                            prod.push(p);
+                        }
                         next.push(prod);
                     }
                 }
@@ -2040,6 +2406,12 @@ fn eval_offsets(
         let vals = eval_arith_expr(expr, table, nrows)?;
         for (out_i, &src_i) in kept_rows.iter().enumerate() {
             total[out_i] += vals[src_i];
+            if total[out_i].is_infinite() {
+                return Err(SoError::NonFiniteInput {
+                    name: "offset".to_owned(),
+                    index: src_i,
+                });
+            }
         }
     }
     Ok(Some(total))
@@ -2405,5 +2777,342 @@ mod tests {
             matches!(res, Err(SoError::SingularMatrix(_))),
             "expected SingularMatrix, got {res:?}"
         );
+    }
+
+    #[test]
+    fn adr005_infinity_is_never_omitted_and_transform_domain_errors_fail_loudly() {
+        // 1. ±Inf in y, X, or F64 FE column MUST return NonFiniteInput under Raise, Omit, AND Propagate.
+        for inf_val in [f64::INFINITY, f64::NEG_INFINITY] {
+            let tbl_y = Table::from_columns([
+                ("y", OwnedColumn::F64(vec![1.0, inf_val, 3.0])),
+                ("x", OwnedColumn::F64(vec![1.0, f64::NAN, 3.0])),
+            ])
+            .unwrap();
+            let tbl_x = Table::from_columns([
+                ("y", OwnedColumn::F64(vec![1.0, f64::NAN, 3.0])),
+                ("x", OwnedColumn::F64(vec![1.0, inf_val, 3.0])),
+            ])
+            .unwrap();
+            let tbl_fe = Table::from_columns([
+                ("y", OwnedColumn::F64(vec![1.0, 2.0, 3.0])),
+                ("x", OwnedColumn::F64(vec![1.0, 2.0, 3.0])),
+                ("fe", OwnedColumn::F64(vec![1.0, inf_val, 2.0])),
+            ])
+            .unwrap();
+
+            let f_xy = Formula::parse("y ~ x").unwrap();
+            let f_fe = Formula::parse("y ~ x | fe").unwrap();
+            for policy in [
+                MissingPolicy::Raise,
+                MissingPolicy::Omit,
+                MissingPolicy::Propagate,
+            ] {
+                assert!(matches!(
+                    f_xy.materialize(&tbl_y.as_view(), policy),
+                    Err(SoError::NonFiniteInput { index: 1, .. })
+                ));
+                assert!(matches!(
+                    f_xy.materialize(&tbl_x.as_view(), policy),
+                    Err(SoError::NonFiniteInput { index: 1, .. })
+                ));
+                assert!(matches!(
+                    f_fe.materialize(&tbl_fe.as_view(), policy),
+                    Err(SoError::NonFiniteInput { index: 1, .. })
+                ));
+            }
+        }
+
+        // 2. Finite-input transform domain errors MUST fail loudly even under MissingPolicy::Omit / Propagate.
+        let neg_tbl = Table::from_columns([
+            ("y", OwnedColumn::F64(vec![1.0, 2.0, 3.0])),
+            ("x", OwnedColumn::F64(vec![2.0, -2.0, 4.0])),
+        ])
+        .unwrap();
+        let zero_tbl = Table::from_columns([
+            ("y", OwnedColumn::F64(vec![1.0, 2.0, 3.0])),
+            ("x", OwnedColumn::F64(vec![2.0, 0.0, 4.0])),
+        ])
+        .unwrap();
+        let big_tbl = Table::from_columns([
+            ("y", OwnedColumn::F64(vec![1.0, 2.0, 3.0])),
+            ("x", OwnedColumn::F64(vec![1.0, 1000.0, 2.0])),
+        ])
+        .unwrap();
+
+        for policy in [MissingPolicy::Omit, MissingPolicy::Propagate] {
+            assert!(matches!(
+                Formula::parse("y ~ log(x)")
+                    .unwrap()
+                    .materialize(&neg_tbl.as_view(), policy),
+                Err(SoError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                Formula::parse("y ~ sqrt(x)")
+                    .unwrap()
+                    .materialize(&neg_tbl.as_view(), policy),
+                Err(SoError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                Formula::parse("y ~ log(x)")
+                    .unwrap()
+                    .materialize(&zero_tbl.as_view(), policy),
+                Err(SoError::NonFiniteInput { index: 1, .. })
+            ));
+            assert!(matches!(
+                Formula::parse("y ~ I(1 / x)")
+                    .unwrap()
+                    .materialize(&zero_tbl.as_view(), policy),
+                Err(SoError::NonFiniteInput { index: 1, .. })
+            ));
+            assert!(matches!(
+                Formula::parse("y ~ I(x / x)")
+                    .unwrap()
+                    .materialize(&zero_tbl.as_view(), policy),
+                Err(SoError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                Formula::parse("y ~ exp(x)")
+                    .unwrap()
+                    .materialize(&big_tbl.as_view(), policy),
+                Err(SoError::NonFiniteInput { index: 1, .. })
+            ));
+        }
+
+        // 3. Genuine NaN in `x` under `y ~ log(x)` with Omit still omits cleanly (not a domain error).
+        let nan_log_tbl = Table::from_columns([
+            ("y", OwnedColumn::F64(vec![1.0, 2.0, 3.0])),
+            ("x", OwnedColumn::F64(vec![1.0, f64::NAN, 4.0])),
+        ])
+        .unwrap();
+        let dm_nan_log = Formula::parse("y ~ log(x)")
+            .unwrap()
+            .materialize(&nan_log_tbl.as_view(), MissingPolicy::Omit)
+            .unwrap();
+        assert_eq!(dm_nan_log.kept_rows, vec![0, 2]);
+        assert!(dm_nan_log.has_interior_omission());
+
+        // 4. L(x, 1) lag boundary still omits row 0 cleanly under Omit (no interior gap).
+        let lag_tbl = Table::from_columns([
+            ("y", OwnedColumn::F64(vec![10.0, 20.0, 30.0, 40.0])),
+            ("x", OwnedColumn::F64(vec![1.0, 2.0, 3.0, 4.0])),
+        ])
+        .unwrap();
+        let dm_lag = Formula::parse("y ~ L(x, 1)")
+            .unwrap()
+            .materialize(&lag_tbl.as_view(), MissingPolicy::Omit)
+            .unwrap();
+        assert_eq!(dm_lag.kept_rows, vec![1, 2, 3]);
+        assert!(!dm_lag.has_interior_omission());
+    }
+
+    #[test]
+    fn adr005_materialize_with_aux_aligns_transforms_fe_and_catches_aux_inf() {
+        let tbl = Table::from_columns([
+            ("y", OwnedColumn::F64(vec![1.0, 2.0, 3.0, 4.0, 5.0])),
+            ("x", OwnedColumn::F64(vec![10.0, 20.0, 30.0, 40.0, 1000.0])),
+            ("fe", OwnedColumn::I64(vec![1, 1, 2, 2, 99])),
+            ("dur", OwnedColumn::F64(vec![5.0, 6.0, f64::NAN, 8.0, 9.0])),
+            ("unused_inf", OwnedColumn::F64(vec![f64::INFINITY; 5])),
+        ])
+        .unwrap();
+        let weights = [1.0, 2.0, 3.0, 4.0, f64::NAN];
+        let f = Formula::parse("y ~ center(x) | fe").unwrap();
+
+        // Auxiliary NaN in `dur` (row 2) and `weights` (row 4) are omitted BEFORE fitting `center(x)` and `fe`!
+        let dm = f
+            .materialize_with_aux(
+                &tbl.as_view(),
+                MissingPolicy::Omit,
+                &[("weights", &weights)],
+                &["dur"],
+            )
+            .unwrap();
+        assert_eq!(dm.kept_rows, vec![0, 1, 3]);
+        // Mean of x on kept rows [10, 20, 40] = 70/3 (NOT polluted by row 4's 1000.0!).
+        let expected_mean = 70.0 / 3.0;
+        assert!((dm.x[(0, 0)] - (10.0 - expected_mean)).abs() < 1e-12);
+        assert!((dm.x[(2, 0)] - (40.0 - expected_mean)).abs() < 1e-12);
+        // FE codes are contiguous [0, 0, 1] (level 99 at dropped row 4 never enters).
+        assert_eq!(dm.fe_groups[0].1, vec![0, 0, 1]);
+
+        // ±Inf in auxiliary slice fails immediately even under Omit.
+        let bad_w = [1.0, 2.0, f64::INFINITY, 4.0, 5.0];
+        assert!(matches!(
+            f.materialize_with_aux(
+                &tbl.as_view(),
+                MissingPolicy::Omit,
+                &[("weights", &bad_w)],
+                &["dur"]
+            ),
+            Err(SoError::NonFiniteInput { index: 2, .. })
+        ));
+
+        // Out-of-sample transform_with_aux also rejects ±Inf in auxiliary slice.
+        assert!(matches!(
+            dm.encoding.transform_with_aux(
+                &tbl.as_view(),
+                MissingPolicy::Omit,
+                &[("weights", &bad_w)],
+                &[],
+            ),
+            Err(SoError::NonFiniteInput { index: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn adr005_round2_post_transform_spline_interaction_and_dot_aux_regressions() {
+        // 1. scale(x) on extreme finite [-1.5e308, 1.5e308, 1.5e308] equilibrates cleanly to exact z-score.
+        let ext_tbl = Table::from_columns([
+            ("y", OwnedColumn::F64(vec![1.0, 2.0, 3.0])),
+            ("x", OwnedColumn::F64(vec![-1.5e308, 1.5e308, 1.5e308])),
+        ])
+        .unwrap();
+        let dm_scale = Formula::parse("y ~ scale(x)")
+            .unwrap()
+            .materialize(&ext_tbl.as_view(), MissingPolicy::Raise)
+            .unwrap();
+        let expected_z0 = -2.0 / 3.0_f64.sqrt();
+        let expected_z1 = 1.0 / 3.0_f64.sqrt();
+        assert!((dm_scale.x[(0, 1)] - expected_z0).abs() < 1e-13);
+        assert!((dm_scale.x[(1, 1)] - expected_z1).abs() < 1e-13);
+        assert!((dm_scale.x[(2, 1)] - expected_z1).abs() < 1e-13);
+
+        // Out-of-sample scale(x) overflow on huge x_new -> NonFiniteInput.
+        let tiny_tbl = Table::from_columns([
+            ("y", OwnedColumn::F64(vec![1.0, 2.0, 3.0])),
+            ("x", OwnedColumn::F64(vec![0.0, 1e-200, 2e-200])),
+        ])
+        .unwrap();
+        let enc_scale = Formula::parse("y ~ scale(x)")
+            .unwrap()
+            .materialize(&tiny_tbl.as_view(), MissingPolicy::Raise)
+            .unwrap()
+            .encoding;
+        let huge_new = Table::from_columns([("x", OwnedColumn::F64(vec![1e200]))]).unwrap();
+        assert!(matches!(
+            enc_scale.transform_with_policy(&huge_new.as_view(), MissingPolicy::Raise),
+            Err(SoError::NonFiniteInput { index: 0, .. })
+        ));
+
+        // 2. center(x) overflow on [-1.5e308, 1.5e308, 1.5e308] -> NonFiniteInput (both RHS and LHS).
+        assert!(matches!(
+            Formula::parse("y ~ center(x)")
+                .unwrap()
+                .materialize(&ext_tbl.as_view(), MissingPolicy::Raise),
+            Err(SoError::NonFiniteInput { index: 0, .. })
+        ));
+        assert!(matches!(
+            Formula::parse("center(x) ~ y")
+                .unwrap()
+                .materialize(&ext_tbl.as_view(), MissingPolicy::Omit),
+            Err(SoError::NonFiniteInput { index: 0, .. })
+        ));
+
+        // 3. poly(x, 2, raw=true) overflow, out-of-sample PolyState::eval overflow, and poly:z (+Inf)*0 guard.
+        let poly_ovf = Table::from_columns([
+            ("y", OwnedColumn::F64(vec![1.0, 2.0, 3.0])),
+            ("x", OwnedColumn::F64(vec![1.0, 2.0, 1e160])),
+            ("z", OwnedColumn::F64(vec![1.0, 1.0, 0.0])),
+        ])
+        .unwrap();
+        assert!(matches!(
+            Formula::parse("y ~ poly(x, 2, raw=true)")
+                .unwrap()
+                .materialize(&poly_ovf.as_view(), MissingPolicy::Omit),
+            Err(SoError::NonFiniteInput { index: 2, .. })
+        ));
+        assert!(matches!(
+            Formula::parse("y ~ poly(x, 2, raw=true):z")
+                .unwrap()
+                .materialize(&poly_ovf.as_view(), MissingPolicy::Raise),
+            Err(SoError::NonFiniteInput { index: 2, .. })
+        ));
+        let p_orth = PolyState::fit(&[1.0, 2.0, 3.0, 4.0], 2, false).unwrap();
+        assert!(matches!(
+            p_orth.eval(&[1e160]),
+            Err(SoError::NonFiniteInput { index: 0, .. })
+        ));
+
+        // 4. Interaction x1:x2 overflow -> NonFiniteInput.
+        let inter_ovf = Table::from_columns([
+            ("y", OwnedColumn::F64(vec![1.0, 2.0, 3.0])),
+            ("x1", OwnedColumn::F64(vec![1.0, 1e200, 3.0])),
+            ("x2", OwnedColumn::F64(vec![1.0, 1e200, 3.0])),
+        ])
+        .unwrap();
+        assert!(matches!(
+            Formula::parse("y ~ x1:x2")
+                .unwrap()
+                .materialize(&inter_ovf.as_view(), MissingPolicy::Omit),
+            Err(SoError::NonFiniteInput { index: 1, .. })
+        ));
+
+        // 5. bs(x, 4) on extreme finite [-1.5e308, 0, 1e308, 1.5e308] stays finite (no NaN);
+        //    out-of-sample ns(x, 3) extrapolation overflow -> NonFiniteInput.
+        let bs_ext = Table::from_columns([
+            ("y", OwnedColumn::F64(vec![1.0, 2.0, 3.0, 4.0])),
+            ("x", OwnedColumn::F64(vec![-1.5e308, 0.0, 1e308, 1.5e308])),
+        ])
+        .unwrap();
+        let dm_bs = Formula::parse("y ~ bs(x, 4)")
+            .unwrap()
+            .materialize(&bs_ext.as_view(), MissingPolicy::Raise)
+            .unwrap();
+        for i in 0..dm_bs.nrows() {
+            for j in 0..dm_bs.ncols() {
+                assert!(dm_bs.x[(i, j)].is_finite());
+            }
+        }
+        let ns_train = Table::from_columns([
+            ("y", OwnedColumn::F64(vec![1.0, 2.0, 3.0, 4.0])),
+            ("x", OwnedColumn::F64(vec![0.0, 1e-200, 2e-200, 3e-200])),
+        ])
+        .unwrap();
+        let enc_ns = Formula::parse("y ~ ns(x, 3)")
+            .unwrap()
+            .materialize(&ns_train.as_view(), MissingPolicy::Raise)
+            .unwrap()
+            .encoding;
+        assert!(matches!(
+            enc_ns.transform_with_policy(&huge_new.as_view(), MissingPolicy::Raise),
+            Err(SoError::NonFiniteInput { index: 0, .. })
+        ));
+
+        // 6. `.` wildcard expansion excludes `aux_table_cols` (zero leakage of survival/cluster cols).
+        let surv_tbl = Table::from_columns([
+            ("time", OwnedColumn::F64(vec![5.0, 6.0, 7.0, 8.0])),
+            ("event", OwnedColumn::F64(vec![1.0, 0.0, 1.0, 1.0])),
+            ("x1", OwnedColumn::F64(vec![1.0, 2.0, 3.0, 4.0])),
+            ("x2", OwnedColumn::F64(vec![4.0, 3.0, 2.0, 1.0])),
+        ])
+        .unwrap();
+        let dm_surv = Formula::parse("~ .")
+            .unwrap()
+            .materialize_with_aux(
+                &surv_tbl.as_view(),
+                MissingPolicy::Omit,
+                &[],
+                &["time", "event"],
+            )
+            .unwrap();
+        assert_eq!(dm_surv.col_names, vec!["(Intercept)", "x1", "x2"]);
+
+        let clust_tbl = Table::from_columns([
+            ("y", OwnedColumn::F64(vec![1.0, 2.0, 3.0, 4.0])),
+            ("x1", OwnedColumn::F64(vec![1.0, 2.0, 3.0, 4.0])),
+            ("x2", OwnedColumn::F64(vec![4.0, 3.0, 2.0, 1.0])),
+            ("cluster_id", OwnedColumn::I64(vec![10, 10, 20, 20])),
+        ])
+        .unwrap();
+        let dm_clust = Formula::parse("y ~ .")
+            .unwrap()
+            .materialize_with_aux(
+                &clust_tbl.as_view(),
+                MissingPolicy::Omit,
+                &[],
+                &["cluster_id"],
+            )
+            .unwrap();
+        assert_eq!(dm_clust.col_names, vec!["(Intercept)", "x1", "x2"]);
     }
 }

@@ -8,6 +8,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::data::WeightKind;
 use crate::error::{SoError, SoResult};
 
 /// Alternative hypothesis direction for statistical significance tests.
@@ -341,6 +342,18 @@ pub struct FitDiagnostics {
     pub converged: bool,
     /// Number of solver iterations executed (`0` or `1` for direct solvers).
     pub iterations: usize,
+    /// Observation weight semantics used in estimation.
+    #[serde(default)]
+    pub weight_kind: WeightKind,
+    /// Raw input observation count prior to [`crate::MissingPolicy::Omit`], when recorded.
+    #[serde(default)]
+    pub n_raw: Option<usize>,
+    /// Active observation count (`w_i > 0` after omission/singleton pruning), when recorded.
+    #[serde(default)]
+    pub n_active: Option<usize>,
+    /// Effective degrees-of-freedom sample size (`N_f` for frequency weights, `n_active` otherwise), when recorded.
+    #[serde(default)]
+    pub n_eff: Option<f64>,
 }
 
 /// Structured, printable, and serializable model estimation summary table.

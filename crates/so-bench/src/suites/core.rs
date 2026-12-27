@@ -2,7 +2,7 @@
 
 use std::hint::black_box;
 
-use so_core::{OwnedColumn, SoRng, Table, Weights, validate_finite_slice};
+use so_core::{MissingPolicy, OwnedColumn, SoRng, Table, Weights, validate_finite_slice};
 
 use crate::harness::{BenchCaseResult, RunConfig, matches_filter, run_case};
 
@@ -246,9 +246,65 @@ fn bench_weights_validate_and_normalize_100k(
     )
 }
 
+fn bench_weights_equilibrate_and_select_100k(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 25_000 } else { 100_000 };
+    let mut rng = SoRng::seed(606);
+    let raw_aw: Vec<f64> = (0..n)
+        .map(|i| {
+            if i % 10 == 0 {
+                0.0
+            } else {
+                (0.25 + 4.0 * rng.next_f64()) * 1e120
+            }
+        })
+        .collect();
+    let raw_y: Vec<f64> = (0..n)
+        .map(|i| {
+            if i % 20 == 3 {
+                f64::NAN
+            } else {
+                rng.standard_normal()
+            }
+        })
+        .collect();
+    let weights = Weights::analytic(raw_aw).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 13) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "weights_equilibrate_and_select_100k",
+        warmup,
+        iters,
+        || {
+            let kept = MissingPolicy::Omit
+                .listwise_kept_rows(n, &[("y", black_box(&raw_y))])
+                .map_err(|e| e.to_string())?;
+            let sub_w = black_box(&weights)
+                .select_rows(&kept)
+                .map_err(|e| e.to_string())?;
+            let eq = sub_w
+                .equilibrated_active(kept.len())
+                .map_err(|e| e.to_string())?;
+            let ess = sub_w.kish_ess(kept.len()).map_err(|e| e.to_string())?;
+            let eq_max = eq.iter().copied().fold(0.0_f64, f64::max);
+            if !(1.0..2.0).contains(&eq_max) || !ess.is_finite() || ess <= 0.0 {
+                return Err(format!(
+                    "weights_equilibrate_and_select_100k invalid output: eq_max={eq_max:.4e}, ess={ess:.4e}"
+                ));
+            }
+            black_box((eq, ess));
+            Ok(Some(0.0))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [(&str, CaseFn); 5] = [
+    let cases: [(&str, CaseFn); 6] = [
         (
             "so_rng_standard_normal_100k",
             bench_so_rng_standard_normal_100k,
@@ -265,6 +321,10 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         (
             "weights_validate_and_normalize_100k",
             bench_weights_validate_and_normalize_100k,
+        ),
+        (
+            "weights_equilibrate_and_select_100k",
+            bench_weights_equilibrate_and_select_100k,
         ),
     ];
 

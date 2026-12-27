@@ -858,7 +858,13 @@ impl Rows {
     /// Map every row of `subgroup` (in `subgroup`'s local order) to its local row index
     /// within `self` (`0..self.len()`), rejecting cross-root selections or units absent
     /// from `self`.
-    pub(crate) fn map_subgroup_to_local(&self, subgroup: &Self) -> SoResult<Vec<usize>> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if `subgroup` belongs to a different root [`Sample`]
+    /// or contains any unit not present in `self`, or [`SoError::InsufficientObservations`] if
+    /// `subgroup` is empty.
+    pub fn map_subgroup_to_local(&self, subgroup: &Self) -> SoResult<Vec<usize>> {
         if !self.same_root(subgroup) {
             return Err(SoError::InvalidInput(
                 "subgroup rows do not belong to the same root Sample as the frame Rows".to_owned(),
@@ -891,7 +897,7 @@ impl Rows {
                         for root_idx in 0..sub_len {
                             let Some(&frame_pos) = root_to_frame.get(&root_idx) else {
                                 return Err(SoError::InvalidInput(format!(
-                                    "subgroup rows are not a subset of ResamplingPlan frame rows (missing unit at subgroup position {root_idx})"
+                                    "subgroup rows are not a subset of frame Rows (missing unit at subgroup position {root_idx})"
                                 )));
                             };
                             out.push(frame_pos);
@@ -901,7 +907,7 @@ impl Rows {
                         for (sub_pos, &root_idx) in sub_roots.iter().enumerate() {
                             let Some(&frame_pos) = root_to_frame.get(&root_idx) else {
                                 return Err(SoError::InvalidInput(format!(
-                                    "subgroup rows are not a subset of ResamplingPlan frame rows (missing unit at subgroup position {sub_pos})"
+                                    "subgroup rows are not a subset of frame Rows (missing unit at subgroup position {sub_pos})"
                                 )));
                             };
                             out.push(frame_pos);
@@ -1455,6 +1461,58 @@ mod tests {
         assert!(matches!(
             s_one.rows().validate_regular_time_axis(),
             Err(SoError::InsufficientObservations { .. })
+        ));
+    }
+
+    #[test]
+    fn adr005_rows_raw_retained_active_lineage_and_subgroup_mapping() {
+        let ids = [10_i64, 20, 30, 40, 50, 60];
+        let clusters = [1_i64, 1, 2, 2, 3, 3];
+        let sample = Sample::new(&ids, Some(&clusters)).unwrap();
+        // Start with a non-identity selection `rows_raw` (reordered subset of root).
+        let rows_raw = sample.select(&[60, 20, 40, 10, 50]).unwrap();
+
+        // Step 1: MissingPolicy::Omit drops local indices 1 (id=20) and 3 (id=10).
+        let kept_rows = [0usize, 2, 4]; // ids [60, 40, 50]
+        let rows_retained = rows_raw.select_local_indices(&kept_rows).unwrap();
+        assert_eq!(rows_retained.len(), 3);
+        assert_eq!(
+            rows_raw.map_subgroup_to_local(&rows_retained).unwrap(),
+            vec![0, 2, 4]
+        );
+
+        // Step 2: Zero-weight row at retained index 1 (id=40) excluded from active set.
+        let active_rel = [0usize, 2]; // ids [60, 50]
+        let rows_active = rows_retained.select_local_indices(&active_rel).unwrap();
+        assert_eq!(rows_active.len(), 2);
+        assert_eq!(
+            rows_retained.map_subgroup_to_local(&rows_active).unwrap(),
+            vec![0, 2]
+        );
+        assert_eq!(
+            rows_raw.map_subgroup_to_local(&rows_active).unwrap(),
+            vec![0, 4]
+        );
+
+        // same_selection verifies cross-stage alignment and rejects reordered/other-root handles.
+        let rows_retained_dup = sample.select(&[60, 40, 50]).unwrap();
+        assert!(rows_retained.same_selection(&rows_retained_dup));
+        let rows_retained_reordered = sample.select(&[40, 60, 50]).unwrap();
+        assert!(!rows_retained.same_selection(&rows_retained_reordered));
+
+        let other_sample = Sample::new(&ids, Some(&clusters)).unwrap();
+        let other_rows = other_sample.select(&[60, 40, 50]).unwrap();
+        assert!(!rows_retained.same_selection(&other_rows));
+        assert!(matches!(
+            rows_raw.map_subgroup_to_local(&other_rows),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        // Unit outside `rows_raw` (id=30) fails map_subgroup_to_local loudly.
+        let outside = sample.select(&[60, 30]).unwrap();
+        assert!(matches!(
+            rows_raw.map_subgroup_to_local(&outside),
+            Err(SoError::InvalidInput(_))
         ));
     }
 }

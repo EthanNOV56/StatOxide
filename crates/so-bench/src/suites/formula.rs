@@ -205,9 +205,82 @@ fn bench_bspline_natural_spline_basis_n20k(
     )
 }
 
+fn bench_formula_omit_listwise_aux_n20k(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 5_000 } else { 20_000 };
+    let mut rng = SoRng::seed(505);
+    let y: Vec<f64> = (0..n)
+        .map(|i| {
+            if i % 29 == 0 {
+                f64::NAN
+            } else {
+                rng.standard_normal()
+            }
+        })
+        .collect();
+    let x1: Vec<f64> = (0..n)
+        .map(|i| {
+            if i % 41 == 0 {
+                f64::NAN
+            } else {
+                1.0 + rng.next_f64() * 5.0
+            }
+        })
+        .collect();
+    let x2: Vec<f64> = (0..n).map(|_| rng.standard_normal()).collect();
+    let aux_w: Vec<f64> = (0..n)
+        .map(|i| {
+            if i % 53 == 0 {
+                f64::NAN
+            } else {
+                0.5 + rng.next_f64() * 2.0
+            }
+        })
+        .collect();
+    let fe1: Vec<i64> = (0..n).map(|i| (i % 100) as i64).collect();
+    let table = Table::from_columns([
+        ("y", OwnedColumn::F64(y)),
+        ("x1", OwnedColumn::F64(x1)),
+        ("x2", OwnedColumn::F64(x2)),
+        ("fe1", OwnedColumn::I64(fe1)),
+    ])
+    .map_err(|e| e.to_string())?;
+    let view = table.as_view();
+    let formula = Formula::parse("y ~ log(x1) + center(x2) | fe1").map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "formula_omit_listwise_aux_n20k",
+        warmup,
+        iters,
+        || {
+            let dm = formula
+                .materialize_with_aux(
+                    black_box(&view),
+                    MissingPolicy::Omit,
+                    &[("weights", black_box(&aux_w))],
+                    &[],
+                )
+                .map_err(|e| e.to_string())?;
+            validate_finite_mat("dm.x", dm.x.as_ref()).map_err(|e| e.to_string())?;
+            if dm.nrows() == 0 || dm.nrows() >= n || dm.kept_rows.len() != dm.nrows() {
+                return Err(format!(
+                    "formula_omit_listwise_aux_n20k unexpected nrows={}",
+                    dm.nrows()
+                ));
+            }
+            Ok(Some(0.0))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [(&str, CaseFn); 4] = [
+    let cases: [(&str, CaseFn); 5] = [
         (
             "parse_complex_wilkinson_hdfe",
             bench_parse_complex_wilkinson_hdfe,
@@ -220,6 +293,10 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         (
             "bspline_natural_spline_basis_n20k",
             bench_bspline_natural_spline_basis_n20k,
+        ),
+        (
+            "formula_omit_listwise_aux_n20k",
+            bench_formula_omit_listwise_aux_n20k,
         ),
     ];
 
