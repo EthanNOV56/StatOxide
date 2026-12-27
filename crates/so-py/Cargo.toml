@@ -14,10 +14,12 @@ name = "_core"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+indexmap.workspace = true
 numpy.workspace = true
 pyo3.workspace = true
 rayon.workspace = true
 serde_json.workspace = true
+so-autodiff.workspace = true
 so-bayes.workspace = true
 so-causal.workspace = true
 so-core.workspace = true

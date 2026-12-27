@@ -8,14 +8,19 @@ use std::cell::Cell;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use so_autodiff::HyperDual;
 use so_core::{
-    CoefficientRow, ConfInt, FitDiagnostics, MissingPolicy, SoError, SoResult, SummaryTable,
-    TableView, TabularFit, VcovKind, WeightKind, Weights, validate_finite_slice, validate_positive,
+    CoefficientRow, ConfInt, FitDiagnostics, MissingPolicy, OwnedColumn, SoError, SoResult,
+    SummaryTable, Table, TableView, TabularFit, VcovKind, WeightKind, Weights,
+    validate_finite_slice, validate_positive,
 };
 use so_formula::{Factor, Formula, FormulaEncoding};
+use so_infer::{
+    DifferentiablePredictor, HypothesisTarget, PredictScale, SingleIndexPredictor, SlopeKind,
+};
 use so_linalg::{
     ColPivQrSolver, Mat, MatRef, Par, ProductWorkspace, SvdSolver, col_ref_from_slice, col_to_vec,
-    compensated_gemv_t_into, dot, get_global_parallelism, gram_xtx, inf_norm, map_error, mat_mul,
+    compensated_gemv_t_into, get_global_parallelism, gram_xtx, inf_norm, map_error, mat_mul,
     mat_mul_t, mat_vec_mul, mat_vec_mul_into, mat_vec_update, two_sum, validate_finite_mat,
 };
 use so_optim::{IrlsConfig, IrlsModel, solve_irls};
@@ -707,6 +712,90 @@ impl GlmLink {
         }
     }
 
+    /// Evaluate the exact **unclamped** inverse link $\mu(\eta) = g^{-1}(\eta)$ and its first
+    /// and second derivatives in [`HyperDual`] arithmetic (free of the `[1e-15, 1 - 1e-15]` IRLS
+    /// clamp used for numerical working-weight stability).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] on domain violations (e.g., $\eta = 0$ for `Inverse` or
+    /// $\eta \le 0$ for `InverseSquared` / fractional `Power`) or [`SoError::NumericalInstability`]
+    /// if evaluation overflows.
+    pub(crate) fn inv_link_hyperdual(&self, eta: HyperDual) -> SoResult<HyperDual> {
+        let out = match *self {
+            Self::Identity => eta,
+            Self::Log | Self::Power(0.0) => eta.exp(),
+            Self::Logit => eta.expit(),
+            Self::Probit => eta.norm_cdf(),
+            Self::CLogLog => {
+                // Exact unclamped 1 - exp(-exp(eta)), overflow-free in both extreme tails.
+                if eta.val > 7.0 {
+                    HyperDual::constant(1.0)
+                } else {
+                    let e = eta.val.exp();
+                    let f0 = -(-e).exp_m1();
+                    let f1 = e * (-e).exp();
+                    let f2 = f1 * (1.0 - e);
+                    HyperDual::new(
+                        f0,
+                        f1 * eta.d1,
+                        f1 * eta.d2,
+                        f1 * eta.d12 + f2 * eta.d1 * eta.d2,
+                    )
+                }
+            }
+            Self::Inverse => {
+                if eta.val == 0.0 {
+                    return Err(SoError::InvalidInput(
+                        "GlmLink::Inverse inverse link is undefined at eta == 0.0".to_owned(),
+                    ));
+                }
+                eta.recip()
+            }
+            Self::InverseSquared => {
+                if eta.val <= 0.0 {
+                    return Err(SoError::InvalidInput(format!(
+                        "GlmLink::InverseSquared inverse link requires eta > 0.0, got {}",
+                        eta.val
+                    )));
+                }
+                eta.sqrt().recip()
+            }
+            Self::Sqrt => {
+                if eta.val < 0.0 {
+                    return Err(SoError::InvalidInput(format!(
+                        "GlmLink::Sqrt inverse link requires eta >= 0.0, got {}",
+                        eta.val
+                    )));
+                }
+                eta.square()
+            }
+            Self::Power(p) => {
+                if !p.is_finite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: "GlmLink::Power".to_owned(),
+                        index: 0,
+                    });
+                }
+                let inv_p = 1.0 / p;
+                if eta.val <= 0.0 {
+                    return Err(SoError::InvalidInput(format!(
+                        "GlmLink::Power({p}) inverse link requires eta > 0.0, got {}",
+                        eta.val
+                    )));
+                }
+                eta.powf(inv_p)
+            }
+        };
+        if !out.is_finite() {
+            return Err(SoError::NumericalInstability(format!(
+                "GlmLink::{self:?} inverse link produced non-finite value or derivative at eta = {}",
+                eta.val
+            )));
+        }
+        Ok(out)
+    }
+
     /// Check whether linear predictor `eta` lies inside the strictly valid link/family domain.
     #[must_use]
     pub fn is_valid_eta_for(&self, family: GlmFamily, eta: f64) -> bool {
@@ -1316,111 +1405,44 @@ impl GlmFit {
 
     /// Compute Average Marginal Effects (AME) $\sum_{i \in \mathcal{A}} \tilde{w}_i g'(\hat{\eta}_i) \hat{\beta}_j$
     /// (weighted by normalized active observation weights $\tilde{w}_i$ and incorporating any fitted
-    /// `offset`, excluding `w_i = 0` dead rows) with exact analytical Delta-method standard errors,
-    /// $z$-statistics, $p$-values, and CIs.
+    /// `offset`, excluding `w_i = 0` dead rows) via exact unclamped `so_infer::post` `HyperDual`
+    /// differentiation with Delta-method standard errors, $z$-statistics, $p$-values, and CIs.
     ///
     /// # Errors
     ///
     /// Returns [`SoError`] if `x` dimensions mismatch or contain non-finite entries.
     pub fn average_marginal_effects(&self, x: MatRef<'_, f64>) -> SoResult<MarginalEffectsResult> {
-        let n = x.nrows();
-        let p = self.coefficients.len();
-        if n == 0 || x.ncols() != p {
-            return Err(SoError::DimensionMismatch {
-                context: "GlmFit::average_marginal_effects design matrix".to_owned(),
-                expected: p,
-                actual: x.ncols(),
-            });
-        }
-        validate_finite_mat("x", x)?;
-
-        let nw_slice = self
-            .normalized_weights
-            .as_deref()
-            .filter(|nw| nw.len() == n);
-        let off_slice = self.retained_offset.as_deref().filter(|o| o.len() == n);
-
-        let (x_eff_storage, nw_eff, off_eff): (Option<Mat<f64>>, Vec<f64>, Option<Vec<f64>>) =
-            if let Some(nw) = nw_slice {
-                let active: Vec<usize> = (0..n).filter(|&i| nw[i] > 0.0).collect();
-                if active.is_empty() {
-                    return Err(SoError::InvalidInput(
-                        "GlmFit::average_marginal_effects requires at least one positive-weight observation"
-                            .to_owned(),
-                    ));
-                }
-                if active.len() < n {
-                    let x_act = Mat::from_fn(active.len(), p, |r, j| x[(active[r], j)]);
-                    let w_act: Vec<f64> = active.iter().map(|&i| nw[i]).collect();
-                    let o_act = off_slice.map(|o| active.iter().map(|&i| o[i]).collect());
-                    (Some(x_act), w_act, o_act)
-                } else {
-                    (None, nw.to_vec(), off_slice.map(<[f64]>::to_vec))
-                }
-            } else {
-                (
-                    None,
-                    vec![1.0 / (n as f64); n],
-                    off_slice.map(<[f64]>::to_vec),
-                )
-            };
-        let x_use = x_eff_storage.as_ref().map_or(x, Mat::as_ref);
-        let m = x_use.nrows();
-
-        let mut eta = mat_vec_mul(x_use, &self.coefficients)?;
-        if let Some(ref off) = off_eff {
-            for (e, &o) in eta.iter_mut().zip(off.iter()) {
-                *e += o;
-            }
-        }
-        let mut mean_d1 = 0.0_f64;
-        let mut w_d2_vec = Vec::with_capacity(m);
-        for (&ei, &wi) in eta.iter().zip(nw_eff.iter()) {
-            mean_d1 += wi * self.link.dmu_deta(ei);
-            w_d2_vec.push(wi * self.link.d2mu_deta2(ei));
-        }
-        let mean_d2_x = mat_vec_mul(x_use.transpose(), &w_d2_vec)?;
-
-        let effects: Vec<f64> = self.coefficients.iter().map(|&b| mean_d1 * b).collect();
-        // Exact Jacobian J[j, k] = mean_d1 * delta_{jk} + beta_j * sum_i w_tilde_i * g''(eta_i) * x_{ik}.
-        let jac = Mat::from_fn(p, p, |j, k| {
-            let diag = if j == k { mean_d1 } else { 0.0 };
-            diag + self.coefficients[j] * mean_d2_x[k]
-        });
-
-        let jv = mat_mul(jac.as_ref(), self.vcov.as_ref())?;
-        let mut me_vcov = mat_mul_t(jv.as_ref(), jac.as_ref())?;
-        symmetrize(&mut me_vcov)?;
-
-        let std_errors = std_errors_from_vcov(me_vcov.as_ref());
-        let (z_values, p_values, conf_int) = normal_inference(&effects, &std_errors, self.alpha)?;
-
-        Ok(MarginalEffectsResult {
-            kind: MarginalEffectKind::Average,
-            col_names: self.col_names.clone(),
-            effects,
-            vcov: me_vcov,
-            std_errors,
-            z_values,
-            p_values,
-            conf_int,
-        })
+        self.raw_design_marginal_effects(x, MarginalEffectKind::Average)
     }
 
     /// Compute Marginal Effects at Means (MEM) $g'(\bar{x}_w^\top \hat{\beta} + \bar{o}_w) \hat{\beta}_j$
     /// (weighted by normalized active observation weights $\tilde{w}_i$ and incorporating any fitted
-    /// `offset`, excluding `w_i = 0` dead rows) with exact analytical Delta-method standard errors
-    /// and confidence intervals.
+    /// `offset`, excluding `w_i = 0` dead rows) via exact unclamped `so_infer::post` `HyperDual`
+    /// differentiation with Delta-method standard errors and confidence intervals.
     ///
     /// # Errors
     ///
     /// Returns [`SoError`] if `x` dimensions mismatch or contain non-finite entries.
     pub fn marginal_effects_at_means(&self, x: MatRef<'_, f64>) -> SoResult<MarginalEffectsResult> {
+        self.raw_design_marginal_effects(x, MarginalEffectKind::AtMeans)
+    }
+
+    /// Shared raw-design AME/MEM helper delegating all link differentiation and parameter-Jacobian
+    /// contraction directly to [`so_infer::post::DifferentiablePredictor::eval_grouped_avg_slopes_and_grad`].
+    fn raw_design_marginal_effects(
+        &self,
+        x: MatRef<'_, f64>,
+        kind: MarginalEffectKind,
+    ) -> SoResult<MarginalEffectsResult> {
+        let ctx = match kind {
+            MarginalEffectKind::Average => "GlmFit::average_marginal_effects",
+            MarginalEffectKind::AtMeans => "GlmFit::marginal_effects_at_means",
+        };
         let n = x.nrows();
         let p = self.coefficients.len();
         if n == 0 || x.ncols() != p {
             return Err(SoError::DimensionMismatch {
-                context: "GlmFit::marginal_effects_at_means design matrix".to_owned(),
+                context: format!("{ctx} design matrix"),
                 expected: p,
                 actual: x.ncols(),
             });
@@ -1433,46 +1455,72 @@ impl GlmFit {
             .filter(|nw| nw.len() == n);
         let off_slice = self.retained_offset.as_deref().filter(|o| o.len() == n);
 
-        let (x_eff_storage, nw_eff, off_eff): (Option<Mat<f64>>, Vec<f64>, Option<Vec<f64>>) =
-            if let Some(nw) = nw_slice {
-                let active: Vec<usize> = (0..n).filter(|&i| nw[i] > 0.0).collect();
-                if active.is_empty() {
-                    return Err(SoError::InvalidInput(
-                        "GlmFit::marginal_effects_at_means requires at least one positive-weight observation"
-                            .to_owned(),
-                    ));
-                }
-                if active.len() < n {
-                    let x_act = Mat::from_fn(active.len(), p, |r, j| x[(active[r], j)]);
-                    let w_act: Vec<f64> = active.iter().map(|&i| nw[i]).collect();
-                    let o_act = off_slice.map(|o| active.iter().map(|&i| o[i]).collect());
-                    (Some(x_act), w_act, o_act)
-                } else {
-                    (None, nw.to_vec(), off_slice.map(<[f64]>::to_vec))
-                }
-            } else {
-                (
-                    None,
-                    vec![1.0 / (n as f64); n],
-                    off_slice.map(<[f64]>::to_vec),
-                )
-            };
-        let x_use = x_eff_storage.as_ref().map_or(x, Mat::as_ref);
-
-        let x_bar = mat_vec_mul(x_use.transpose(), &nw_eff)?;
-        let off_bar = match off_eff {
-            Some(ref off) => dot(&nw_eff, off)?,
-            None => 0.0,
+        let (active_idx, w_norm): (Vec<usize>, Vec<f64>) = if let Some(nw) = nw_slice {
+            let active: Vec<usize> = (0..n).filter(|&i| nw[i] > 0.0).collect();
+            if active.is_empty() {
+                return Err(SoError::InvalidInput(format!(
+                    "{ctx} requires at least one positive-weight observation"
+                )));
+            }
+            let w: Vec<f64> = active.iter().map(|&i| nw[i]).collect();
+            (active, w)
+        } else {
+            ((0..n).collect(), vec![1.0 / (n as f64); n])
         };
-        let eta_bar = dot(&x_bar, &self.coefficients)? + off_bar;
-        let d1 = self.link.dmu_deta(eta_bar);
-        let d2 = self.link.d2mu_deta2(eta_bar);
 
-        let effects: Vec<f64> = self.coefficients.iter().map(|&b| d1 * b).collect();
-        let jac = Mat::from_fn(p, p, |j, k| {
-            let diag = if j == k { d1 } else { 0.0 };
-            diag + d2 * self.coefficients[j] * x_bar[k]
-        });
+        let synth_names: Vec<String> = (0..p).map(|j| format!("__col_{j}")).collect();
+        let mut eval_table = Table::new();
+        let (eval_offset, grp_idx, grp_w): (Option<Vec<f64>>, Vec<usize>, Vec<f64>) = match kind {
+            MarginalEffectKind::Average => {
+                for (j, name) in synth_names.iter().enumerate() {
+                    let col: Vec<f64> = (0..n).map(|i| x[(i, j)]).collect();
+                    eval_table.insert(name.as_str(), OwnedColumn::F64(col))?;
+                }
+                (off_slice.map(<[f64]>::to_vec), active_idx, w_norm)
+            }
+            MarginalEffectKind::AtMeans => {
+                for (j, name) in synth_names.iter().enumerate() {
+                    let mut mean_j = 0.0_f64;
+                    for (&i, &wi) in active_idx.iter().zip(w_norm.iter()) {
+                        mean_j += wi * x[(i, j)];
+                    }
+                    eval_table.insert(name.as_str(), OwnedColumn::F64(vec![mean_j]))?;
+                }
+                let off_bar = off_slice.map(|o| {
+                    let s: f64 = active_idx
+                        .iter()
+                        .zip(w_norm.iter())
+                        .map(|(&i, &wi)| wi * o[i])
+                        .sum();
+                    vec![s]
+                });
+                (off_bar, vec![0], vec![1.0])
+            }
+        };
+
+        let pred = RawGlmDesignPredictor {
+            fit: self,
+            synth_names: &synth_names,
+        };
+        let view = eval_table.as_view();
+        let mut effects = Vec::with_capacity(p);
+        let mut jac = Mat::<f64>::zeros(p, p);
+        for (j, var_name) in synth_names.iter().enumerate() {
+            let (avgs, _, _) = pred.eval_grouped_avg_slopes_and_grad(
+                &view,
+                var_name,
+                SlopeKind::DyDx,
+                PredictScale::Response,
+                MissingPolicy::Raise,
+                eval_offset.as_deref(),
+                &[(&grp_idx, &grp_w)],
+            )?;
+            let avg = &avgs[0];
+            effects.push(avg.value);
+            for k in 0..p {
+                jac[(j, k)] = avg.grad[k];
+            }
+        }
 
         let jv = mat_mul(jac.as_ref(), self.vcov.as_ref())?;
         let mut me_vcov = mat_mul_t(jv.as_ref(), jac.as_ref())?;
@@ -1482,7 +1530,7 @@ impl GlmFit {
         let (z_values, p_values, conf_int) = normal_inference(&effects, &std_errors, self.alpha)?;
 
         Ok(MarginalEffectsResult {
-            kind: MarginalEffectKind::AtMeans,
+            kind,
             col_names: self.col_names.clone(),
             effects,
             vcov: me_vcov,
@@ -1593,6 +1641,133 @@ impl TabularFit for GlmFit {
             ));
         }
         metrics
+    }
+}
+
+impl HypothesisTarget for GlmFit {
+    fn param_names(&self) -> &[String] {
+        &self.col_names
+    }
+
+    fn params(&self) -> &[f64] {
+        &self.coefficients
+    }
+
+    fn vcov(&self) -> SoResult<MatRef<'_, f64>> {
+        Ok(self.vcov.as_ref())
+    }
+
+    fn vcov_kind(&self) -> VcovKind {
+        self.vcov_kind
+    }
+
+    fn weight_kind(&self) -> WeightKind {
+        self.weight_kind
+    }
+
+    fn residual_df(&self) -> Option<f64> {
+        (self.df_resid.is_finite() && self.df_resid > 0.0).then_some(self.df_resid)
+    }
+
+    fn is_full_rank(&self) -> bool {
+        self.rank == self.coefficients.len()
+    }
+}
+
+fn validate_glm_mean_support(family: GlmFamily, mu: f64, eta: f64) -> SoResult<()> {
+    match family {
+        GlmFamily::Gaussian => Ok(()),
+        GlmFamily::Binomial | GlmFamily::QuasiBinomial => {
+            if (0.0..=1.0).contains(&mu) {
+                Ok(())
+            } else {
+                Err(SoError::InvalidInput(format!(
+                    "GLM {family:?} response prediction mu = {mu} (at eta = {eta}) lies outside valid probability support [0, 1]"
+                )))
+            }
+        }
+        GlmFamily::Gamma
+        | GlmFamily::InverseGaussian
+        | GlmFamily::Poisson
+        | GlmFamily::QuasiPoisson
+        | GlmFamily::NegativeBinomial { .. } => {
+            if mu > 0.0 {
+                Ok(())
+            } else {
+                Err(SoError::InvalidInput(format!(
+                    "GLM {family:?} response prediction mu = {mu} (at eta = {eta}) lies outside valid positive mean support (0, +inf)"
+                )))
+            }
+        }
+        GlmFamily::Tweedie { var_power } => {
+            if var_power < 1.0 || mu > 0.0 {
+                Ok(())
+            } else {
+                Err(SoError::InvalidInput(format!(
+                    "GLM Tweedie(var_power={var_power}) response prediction mu = {mu} (at eta = {eta}) lies outside valid positive mean support (0, +inf)"
+                )))
+            }
+        }
+    }
+}
+
+impl SingleIndexPredictor for GlmFit {
+    fn eval_link_hyperdual(&self, eta: HyperDual, scale: PredictScale) -> SoResult<HyperDual> {
+        match scale {
+            PredictScale::Link => Ok(eta),
+            PredictScale::Response => {
+                let hd = self.link.inv_link_hyperdual(eta)?;
+                validate_glm_mean_support(self.family, hd.val, eta.val)?;
+                Ok(hd)
+            }
+        }
+    }
+
+    fn formula_encoding(&self) -> Option<&FormulaEncoding> {
+        self.encoding.as_ref()
+    }
+}
+
+/// Internal raw-design adapter delegating `GlmFit::{average_marginal_effects, marginal_effects_at_means}`
+/// through `so_infer::post::SingleIndexPredictor` without formula re-encoding.
+struct RawGlmDesignPredictor<'a> {
+    fit: &'a GlmFit,
+    synth_names: &'a [String],
+}
+
+impl HypothesisTarget for RawGlmDesignPredictor<'_> {
+    fn param_names(&self) -> &[String] {
+        self.synth_names
+    }
+
+    fn params(&self) -> &[f64] {
+        &self.fit.coefficients
+    }
+
+    fn vcov(&self) -> SoResult<MatRef<'_, f64>> {
+        Ok(self.fit.vcov.as_ref())
+    }
+
+    fn vcov_kind(&self) -> VcovKind {
+        self.fit.vcov_kind
+    }
+
+    fn weight_kind(&self) -> WeightKind {
+        self.fit.weight_kind
+    }
+
+    fn residual_df(&self) -> Option<f64> {
+        self.fit.residual_df()
+    }
+
+    fn is_full_rank(&self) -> bool {
+        self.fit.is_full_rank()
+    }
+}
+
+impl SingleIndexPredictor for RawGlmDesignPredictor<'_> {
+    fn eval_link_hyperdual(&self, eta: HyperDual, scale: PredictScale) -> SoResult<HyperDual> {
+        self.fit.eval_link_hyperdual(eta, scale)
     }
 }
 
@@ -4403,8 +4578,8 @@ mod derivative_tests {
             .zip(noise_fit.iter())
             .map(|(&a, &b)| a - b)
             .collect();
-        let sig_norm = dot(&signal, &signal).unwrap().sqrt();
-        let noise_norm = dot(&orth_noise, &orth_noise).unwrap().sqrt();
+        let sig_norm = so_linalg::dot(&signal, &signal).unwrap().sqrt();
+        let noise_norm = so_linalg::dot(&orth_noise, &orth_noise).unwrap().sqrt();
         so_linalg::scal((2e3 * sig_norm) / noise_norm, &mut orth_noise);
         let y_unit: Vec<f64> = signal
             .iter()

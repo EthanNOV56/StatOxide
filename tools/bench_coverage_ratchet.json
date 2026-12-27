@@ -673,7 +673,6 @@
     "reg.delta_method",
     "reg.durbin_watson",
     "reg.fit_debiased_lasso",
-    "reg.fit_glm_formula",
     "reg.fit_gls",
     "reg.fit_glsar",
     "reg.fit_heckman",

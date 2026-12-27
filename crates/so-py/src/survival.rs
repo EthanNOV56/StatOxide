@@ -514,7 +514,7 @@ fn cox_ph_fit_to_dict<'py>(
 /// Frozen Cox Proportional Hazards result handle returned by `fit_cox_ph` and `fit_cox_ph_formula`.
 #[pyclass(frozen, name = "CoxPhResult", module = "statoxide.survival")]
 pub(crate) struct PyCoxPhResult {
-    fit: CoxPhFit,
+    pub(crate) fit: CoxPhFit,
     pred_ph: Option<Vec<f64>>,
     pred_lp: Option<Vec<f64>>,
     pred_surv: Option<Mat<f64>>,
@@ -1129,7 +1129,7 @@ fn aft_fit_to_dict<'py>(
 /// `fit_aft_formula`.
 #[pyclass(frozen, name = "AftResult", module = "statoxide.survival")]
 pub(crate) struct PyAftResult {
-    fit: AftFit,
+    pub(crate) fit: AftFit,
     pred_median: Option<Vec<f64>>,
     pred_exp: Option<Vec<Option<f64>>>,
     pred_surv: Option<Mat<f64>>,

@@ -15,13 +15,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use so_autodiff::HyperDual;
 use so_core::{
     Alternative, CoefficientRow, ColumnView, ConfInt, FitDiagnostics, HypothesisTest,
     MissingPolicy, SoError, SoResult, SummaryTable, TableView, TabularFit, VcovKind, WeightKind,
     Weights, validate_finite_slice, validate_non_negative, validate_positive,
 };
-use so_formula::{ArithExpr, Factor, Formula, FormulaEncoding};
-use so_infer::{CheckOutcome, Estimate, Rows, StageIdentity, UnverifiedAssumption, VerifiedCheck};
+use so_formula::{ArithExpr, DualDesignEval, Factor, Formula, FormulaEncoding};
+use so_infer::{
+    CheckOutcome, Estimate, HypothesisTarget, PredictScale, Rows, SingleIndexDesign,
+    SingleIndexPredictor, StageIdentity, UnverifiedAssumption, VerifiedCheck,
+};
 use so_linalg::{
     EquilibratedCholesky, Mat, MatRef, SymEigSolver, compensated_dot, dot, group_sum_rows_coded,
     inf_norm, invert_symmetric_spd, l2_norm, mat_mul, mat_mul_t, mat_ref_row_major, mat_vec_mul,
@@ -36,6 +40,7 @@ use crate::utils::{
     exact_pow2_scale, extract_event_column, invert_info_matrix, invert_penalized_cox_fisher,
     quad_form, resolve_col_names, safe_gram_xtx, serde_mat, solve_damped_spd, std_errors_from_vcov,
     symmetrize, validate_alpha, validate_and_factor_cox_fisher, validate_design_survival,
+    vcov_is_full_rank,
 };
 
 /// Explicit default missing-value policy for survival regression configs (`MissingPolicy::Raise`).
@@ -4210,6 +4215,307 @@ impl TabularFit for CoxPhFit {
         }
         metrics
     }
+}
+
+impl CoxPhFit {
+    /// Return the active covariance estimator tag (`Clustered`, `HC0`, or `Homoskedastic`).
+    #[must_use]
+    pub fn vcov_kind(&self) -> VcovKind {
+        if let Some(groups) = self.n_clusters {
+            VcovKind::Clustered {
+                groups,
+                small_sample_correction: false,
+            }
+        } else if self.robust {
+            VcovKind::HC0
+        } else {
+            VcovKind::Homoskedastic
+        }
+    }
+}
+
+impl HypothesisTarget for CoxPhFit {
+    fn param_names(&self) -> &[String] {
+        &self.col_names
+    }
+
+    fn params(&self) -> &[f64] {
+        &self.coefficients
+    }
+
+    fn vcov(&self) -> SoResult<MatRef<'_, f64>> {
+        Ok(self.vcov.as_ref())
+    }
+
+    fn vcov_kind(&self) -> VcovKind {
+        Self::vcov_kind(self)
+    }
+
+    fn weight_kind(&self) -> WeightKind {
+        self.weight_kind
+    }
+
+    fn residual_df(&self) -> Option<f64> {
+        None
+    }
+
+    fn is_full_rank(&self) -> bool {
+        vcov_is_full_rank(self.vcov.as_ref(), self.coefficients.len())
+    }
+}
+
+impl SingleIndexPredictor for CoxPhFit {
+    fn eval_link_hyperdual(&self, eta: HyperDual, scale: PredictScale) -> SoResult<HyperDual> {
+        match scale {
+            PredictScale::Link => Ok(eta),
+            PredictScale::Response => {
+                let hd = eta.exp();
+                if !hd.is_finite() {
+                    return Err(SoError::NumericalInstability(format!(
+                        "CoxPhFit relative hazard exp(eta) overflowed at eta = {}",
+                        eta.val
+                    )));
+                }
+                Ok(hd)
+            }
+        }
+    }
+
+    fn formula_encoding(&self) -> Option<&FormulaEncoding> {
+        self.encoding.as_ref()
+    }
+
+    fn materialize_design(
+        &self,
+        newdata: &TableView<'_>,
+        missing: MissingPolicy,
+        offset_override: Option<&[f64]>,
+    ) -> SoResult<SingleIndexDesign> {
+        missing.validate_for_estimation("CoxPhFit::materialize_design")?;
+        let n_raw = newdata.nrows();
+        if n_raw == 0 {
+            return Err(SoError::InsufficientObservations {
+                context: "CoxPhFit::materialize_design".to_owned(),
+                required: 1,
+                actual: 0,
+            });
+        }
+        if let Some(off) = offset_override {
+            if off.len() != n_raw {
+                return Err(SoError::DimensionMismatch {
+                    context: "offset override".to_owned(),
+                    expected: n_raw,
+                    actual: off.len(),
+                });
+            }
+            validate_finite_slice("offset", off)?;
+        }
+
+        let (mut x, offset, kept_rows) = if let Some(enc) = &self.encoding {
+            let pred_enc = enc.predictor_only(false, offset_override.is_none());
+            let dm = pred_enc.transform_with_policy(newdata, missing)?;
+            let strip =
+                self.dropped_intercept && dm.col_names.first().is_some_and(|c| c == "(Intercept)");
+            let x = if strip {
+                let p_eff = dm.x.ncols().saturating_sub(1);
+                Mat::from_fn(dm.x.nrows(), p_eff, |i, j| dm.x[(i, j + 1)])
+            } else {
+                dm.x
+            };
+            let offset = match offset_override {
+                Some(off) => Some(dm.kept_rows.iter().map(|&r| off[r]).collect()),
+                None => dm.offset,
+            };
+            (x, offset, dm.kept_rows)
+        } else {
+            materialize_raw_survival_design(&self.col_names, newdata, missing, offset_override)?
+        };
+
+        // Match `CoxPhFit::predict_partial_hazard`, R `predict.coxph`, and `lifelines`:
+        // evaluate centered relative hazard `exp((x_i - x_mean)^T beta)`.
+        if self.x_mean.len() == x.ncols() {
+            for j in 0..x.ncols() {
+                let m = self.x_mean[j];
+                for i in 0..x.nrows() {
+                    x[(i, j)] -= m;
+                }
+            }
+        }
+        Ok((x, offset, kept_rows))
+    }
+
+    fn materialize_dual_design(
+        &self,
+        newdata: &TableView<'_>,
+        var_name: &str,
+        missing: MissingPolicy,
+        offset_override: Option<&[f64]>,
+    ) -> SoResult<DualDesignEval> {
+        missing.validate_for_estimation("CoxPhFit::materialize_dual_design")?;
+        let n_raw = newdata.nrows();
+        if n_raw == 0 {
+            return Err(SoError::InsufficientObservations {
+                context: "CoxPhFit::materialize_dual_design".to_owned(),
+                required: 1,
+                actual: 0,
+            });
+        }
+        if let Some(off) = offset_override {
+            if off.len() != n_raw {
+                return Err(SoError::DimensionMismatch {
+                    context: "offset override".to_owned(),
+                    expected: n_raw,
+                    actual: off.len(),
+                });
+            }
+            validate_finite_slice("offset", off)?;
+        }
+
+        let mut eval = if let Some(enc) = &self.encoding {
+            let pred_enc = enc.predictor_only(false, offset_override.is_none());
+            let mut eval = pred_enc.transform_dual_wrt(newdata, var_name, missing)?;
+            if self.dropped_intercept && eval.col_names.first().is_some_and(|c| c == "(Intercept)")
+            {
+                let n = eval.x.nrows();
+                let p_eff = eval.x.ncols().saturating_sub(1);
+                eval.x = Mat::from_fn(n, p_eff, |i, j| eval.x[(i, j + 1)]);
+                eval.dx = Mat::from_fn(n, p_eff, |i, j| eval.dx[(i, j + 1)]);
+                eval.col_names = eval.col_names[1..].to_vec();
+            }
+            if let Some(off) = offset_override {
+                eval.offset = Some(eval.kept_rows.iter().map(|&r| off[r]).collect());
+                eval.doffset = Some(vec![0.0; eval.kept_rows.len()]);
+            }
+            eval
+        } else {
+            materialize_raw_survival_dual_design(
+                &self.col_names,
+                newdata,
+                var_name,
+                missing,
+                offset_override,
+            )?
+        };
+
+        // Center x by training weighted mean `self.x_mean`; leave `eval.dx` unchanged
+        // because d(x_{ij} - x_mean_j)/dx_k == dx_{ij}/dx_k.
+        if self.x_mean.len() == eval.x.ncols() {
+            for j in 0..eval.x.ncols() {
+                let m = self.x_mean[j];
+                for i in 0..eval.x.nrows() {
+                    eval.x[(i, j)] -= m;
+                }
+            }
+        }
+        Ok(eval)
+    }
+}
+
+pub(crate) fn extract_raw_numeric_col_allow_nan(
+    name: &str,
+    col: ColumnView<'_>,
+) -> SoResult<Vec<f64>> {
+    const MAX_EXACT_I64: u64 = 1_u64 << 53;
+    match col {
+        ColumnView::F64(s) => {
+            for (index, &v) in s.iter().enumerate() {
+                if v.is_infinite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: name.to_owned(),
+                        index,
+                    });
+                }
+            }
+            Ok(s.to_vec())
+        }
+        ColumnView::I64(s) => {
+            let mut out = Vec::with_capacity(s.len());
+            for (index, &v) in s.iter().enumerate() {
+                if v.unsigned_abs() > MAX_EXACT_I64 {
+                    return Err(SoError::InvalidInput(format!(
+                        "integer value {v} in column `{name}` at row {index} exceeds exact f64 precision (2^53)"
+                    )));
+                }
+                out.push(v as f64);
+            }
+            Ok(out)
+        }
+        ColumnView::Bool(s) => Ok(s.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect()),
+        ColumnView::Categorical { .. } => Err(SoError::InvalidInput(format!(
+            "raw-column survival predictor `{name}` requires numeric data; refit via fit_formula for categorical predictors"
+        ))),
+    }
+}
+
+pub(crate) fn materialize_raw_survival_design(
+    col_names: &[String],
+    newdata: &TableView<'_>,
+    missing: MissingPolicy,
+    offset_override: Option<&[f64]>,
+) -> SoResult<SingleIndexDesign> {
+    let n_raw = newdata.nrows();
+    let mut cols: Vec<(&str, Vec<f64>)> = Vec::with_capacity(col_names.len());
+    for name in col_names {
+        let col = newdata.column(name)?;
+        cols.push((name.as_str(), extract_raw_numeric_col_allow_nan(name, col)?));
+    }
+    let pairs: Vec<(&str, &[f64])> = cols.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+    let kept_rows = if pairs.is_empty() {
+        (0..n_raw).collect()
+    } else {
+        missing.listwise_kept_rows(n_raw, &pairs)?
+    };
+    let n_kept = kept_rows.len();
+    let p = col_names.len();
+    let mut x = Mat::<f64>::zeros(n_kept, p);
+    for (j, (_, vals)) in cols.iter().enumerate() {
+        for (i, &r) in kept_rows.iter().enumerate() {
+            x[(i, j)] = vals[r];
+        }
+    }
+    let offset = offset_override.map(|off| kept_rows.iter().map(|&r| off[r]).collect());
+    Ok((x, offset, kept_rows))
+}
+
+pub(crate) fn materialize_raw_survival_dual_design(
+    col_names: &[String],
+    newdata: &TableView<'_>,
+    var_name: &str,
+    missing: MissingPolicy,
+    offset_override: Option<&[f64]>,
+) -> SoResult<DualDesignEval> {
+    let target_col = newdata.column(var_name)?;
+    if matches!(
+        target_col,
+        ColumnView::Bool(_) | ColumnView::Categorical { .. }
+    ) {
+        return Err(SoError::InvalidInput(format!(
+            "slopes are undefined for non-numeric variable `{var_name}` (dtype `{}`); use comparisons() instead",
+            target_col.dtype_name()
+        )));
+    }
+    let (x, offset, kept_rows) =
+        materialize_raw_survival_design(col_names, newdata, missing, offset_override)?;
+    let n_kept = kept_rows.len();
+    let p = col_names.len();
+    let mut dx = Mat::<f64>::zeros(n_kept, p);
+    for (j, name) in col_names.iter().enumerate() {
+        if name == var_name {
+            for i in 0..n_kept {
+                dx[(i, j)] = 1.0;
+            }
+        }
+    }
+    let doffset = offset.as_ref().map(|o| vec![0.0; o.len()]);
+    Ok(DualDesignEval {
+        x,
+        dx,
+        col_names: col_names.to_vec(),
+        iv_endog: None,
+        offset,
+        doffset,
+        kept_rows,
+    })
 }
 
 /// Shared Grambsch–Therneau (1994) PH test kernel evaluated from precomputed Schoenfeld

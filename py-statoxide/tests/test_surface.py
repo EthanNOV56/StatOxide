@@ -24,6 +24,7 @@ EXPECTED_SUBMODULES = (
     "formula",
     "optim",
     "infer",
+    "post",
     "stats",
     "reg",
     "panel",

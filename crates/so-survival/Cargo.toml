@@ -14,6 +14,7 @@ keywords = ["survival-analysis", "cox", "kaplan-meier", "competing-risks", "stat
 
 [dependencies]
 serde.workspace = true
+so-autodiff.workspace = true
 so-core.workspace = true
 so-dist.workspace = true
 so-formula.workspace = true

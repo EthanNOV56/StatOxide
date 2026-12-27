@@ -835,3 +835,46 @@ pub(crate) fn log_norm_sf_deriv(z: f64) -> f64 {
 pub(crate) fn log_norm_cdf_deriv(z: f64) -> f64 {
     -log_norm_sf_deriv(-z)
 }
+
+/// Return `true` iff `vcov` is a finite, strictly positive-definite `(p, p)` covariance matrix
+/// (zero-variance, L1-zeroed, or rank-deficient covariances return `false`).
+pub(crate) fn vcov_is_full_rank(vcov: MatRef<'_, f64>, p: usize) -> bool {
+    if p == 0 || vcov.nrows() != p || vcov.ncols() != p {
+        return false;
+    }
+    if validate_finite_mat("vcov", vcov).is_err() {
+        return false;
+    }
+    let mut diag_inv_sqrt = Vec::with_capacity(p);
+    for j in 0..p {
+        let dj = vcov[(j, j)];
+        if !dj.is_finite() || dj <= 0.0 {
+            return false;
+        }
+        let inv_s = 1.0 / dj.sqrt();
+        if !inv_s.is_finite() {
+            return false;
+        }
+        diag_inv_sqrt.push(inv_s);
+    }
+    let corr = Mat::from_fn(p, p, |i, j| {
+        if i == j {
+            1.0
+        } else {
+            let s = vcov[(i, j)].midpoint(vcov[(j, i)]);
+            (s * diag_inv_sqrt[i]) * diag_inv_sqrt[j]
+        }
+    });
+    if validate_finite_mat("corr", corr.as_ref()).is_err() {
+        return false;
+    }
+    if EquilibratedCholesky::factor_strict(corr.as_ref(), "vcov_is_full_rank").is_err() {
+        return false;
+    }
+    let Ok(evs) = SymEigSolver::eigenvalues_only(corr.as_ref()) else {
+        return false;
+    };
+    let lmin = evs[0];
+    let lmax = evs[p - 1];
+    lmin.is_finite() && lmax.is_finite() && lmax > 0.0 && lmin > (p as f64) * 1e-12 * lmax
+}

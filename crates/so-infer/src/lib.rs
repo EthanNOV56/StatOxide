@@ -38,6 +38,7 @@
 mod estimate;
 mod evidence;
 mod infer;
+pub mod post;
 mod posterior;
 mod reduce;
 mod resample;
@@ -71,6 +72,18 @@ pub use evidence::{
 pub use infer::{
     DenominatorCheck, Explanation, HacBandwidth, HacSpec, Inference, InferenceRequest,
     InferenceStatus, InferenceVcov, MeanHacResult, finish_inference_from_se, hac_mean_test,
+};
+pub use post::{
+    AvgPredictionEval, ComposablePostStage, ContrastKind, DataGridOptions, DataGridResult,
+    DifferentiablePredictor, GridMode, GridValue, HypothesisOptions, HypothesisResult,
+    HypothesisRow, HypothesisTarget, InferenceDist, JointWaldTest, PostOptions, PostResult,
+    PostRow, PredictScale, PredictionEval, SingleIndexDesign, SingleIndexPredictor, SlopeEval,
+    SlopeKind, TostResult, UnitChunkedEval, VariableShift, VarianceScope, avg_comparisons,
+    avg_comparisons_bootstrap, avg_comparisons_estimates, avg_comparisons_posterior,
+    avg_predictions, avg_predictions_bootstrap, avg_predictions_estimates,
+    avg_predictions_posterior, avg_slopes, avg_slopes_bootstrap, avg_slopes_estimates,
+    avg_slopes_posterior, comparisons, datagrid, datagrid_for_model, hypotheses,
+    hypotheses_posterior, predictions, slopes,
 };
 pub use posterior::{
     PosteriorDrawPlan, PosteriorEstimate, PosteriorIntervalKind, PosteriorStatus, ess_basic_matrix,

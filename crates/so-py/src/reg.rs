@@ -758,7 +758,7 @@ fn retain_matrix_sample(
 /// `fit_wls`, and `fit_gls`.
 #[pyclass(frozen, name = "LinearResult", module = "statoxide.reg")]
 pub(crate) struct PyLinearResult {
-    fit: LinearFit,
+    pub(crate) fit: LinearFit,
     x_retained: Option<Mat<f64>>,
     kept_rows: Option<Vec<usize>>,
     predictions: Option<LinearPrediction>,
@@ -1378,7 +1378,7 @@ impl PyLinearResult {
 /// Frozen Generalized Linear Model result handle returned by `fit_glm` and `fit_glm_formula`.
 #[pyclass(frozen, name = "GlmResult", module = "statoxide.reg")]
 pub(crate) struct PyGlmResult {
-    fit: GlmFit,
+    pub(crate) fit: GlmFit,
     x_retained: Mat<f64>,
     y_retained: Vec<f64>,
     kept_rows: Option<Vec<usize>>,

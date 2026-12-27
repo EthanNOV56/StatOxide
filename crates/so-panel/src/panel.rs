@@ -9,13 +9,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
+use so_autodiff::HyperDual;
 use so_core::{
     Alternative, CoefficientRow, ConfInt, FitDiagnostics, HacKernel, HypothesisTest, MissingPolicy,
     SoError, SoResult, SummaryTable, TableView, TabularFit, VcovKind, WeightKind, Weights,
     validate_finite_slice, validate_positive,
 };
 use so_formula::{Factor, Formula, FormulaEncoding};
-use so_infer::{CheckOutcome, Estimate, Rows, StageIdentity, UnverifiedAssumption, VerifiedCheck};
+use so_infer::{
+    CheckOutcome, ComposablePostStage, Estimate, HypothesisTarget, PredictScale, Rows,
+    SingleIndexPredictor, StageIdentity, UnverifiedAssumption, VerifiedCheck,
+};
 use so_linalg::{
     ColPivQrSolver, HdfeResult, HdfeSpec, L2NormAccumulator, Mat, MatRef, ProductWorkspace,
     SvdSolver, col_ref_from_slice, col_to_vec, dot, frobenius_norm, l2_norm, mat_axpy_in_place,
@@ -586,6 +590,184 @@ impl TabularFit for FeOlsFit {
         } else {
             Vec::new()
         }
+    }
+}
+
+impl HypothesisTarget for FeOlsFit {
+    fn param_names(&self) -> &[String] {
+        &self.col_names
+    }
+
+    fn params(&self) -> &[f64] {
+        &self.coefficients
+    }
+
+    fn vcov(&self) -> SoResult<MatRef<'_, f64>> {
+        Ok(self.vcov.as_ref())
+    }
+
+    fn vcov_kind(&self) -> VcovKind {
+        self.vcov_kind
+    }
+
+    fn weight_kind(&self) -> WeightKind {
+        self.weight_kind
+    }
+
+    fn residual_df(&self) -> Option<f64> {
+        (self.df_t.is_finite() && self.df_t > 0.0).then_some(self.df_t)
+    }
+
+    fn is_full_rank(&self) -> bool {
+        self.rank == self.coefficients.len()
+    }
+}
+
+impl SingleIndexPredictor for FeOlsFit {
+    fn eval_link_hyperdual(&self, eta: HyperDual, scale: PredictScale) -> SoResult<HyperDual> {
+        match scale {
+            PredictScale::Response if self.absorbed_dof > 0 => Err(SoError::UnsupportedOperation(
+                "FeOlsFit with absorbed fixed effects (absorbed_dof > 0) does not define level predictions on PredictScale::Response because absorbed fixed-effect intercepts are not identified; use PredictScale::Link for within linear-predictor predictions, comparisons, and slopes"
+                    .to_owned(),
+            )),
+            PredictScale::Response | PredictScale::Link => Ok(eta),
+        }
+    }
+
+    fn formula_encoding(&self) -> Option<&FormulaEncoding> {
+        self.encoding.as_ref()
+    }
+}
+
+/// Fitted `Sample`-backed HDFE panel regression stage returned by [`PreparedFeOls::fit_stage`],
+/// implementing [`ComposablePostStage`] for first-order `Conditional` and `Unconditional`
+/// post-estimation inference via `so-infer::post`.
+#[derive(Debug, Clone)]
+pub struct FeOlsStage {
+    stage_id: StageIdentity,
+    active_rows: Rows,
+    coefficients: Vec<f64>,
+    vcov: Mat<f64>,
+    col_names: Vec<String>,
+    encoding: Option<FormulaEncoding>,
+    e_w: Vec<f64>,
+    prepared: PreparedFeOls,
+}
+
+impl FeOlsStage {
+    /// Attach a fitted [`FormulaEncoding`] for formula-aware post-estimation queries.
+    #[must_use]
+    pub fn with_encoding(mut self, encoding: FormulaEncoding) -> Self {
+        self.encoding = Some(encoding);
+        self
+    }
+
+    /// Return the active training [`Rows`] aligned to the root [`so_infer::Sample`].
+    #[must_use]
+    pub fn rows(&self) -> &Rows {
+        &self.active_rows
+    }
+
+    /// Return the fitted slope coefficients $\hat{\beta} \in \mathbb{R}^p$.
+    #[must_use]
+    pub fn coefficients(&self) -> &[f64] {
+        &self.coefficients
+    }
+}
+
+impl HypothesisTarget for FeOlsStage {
+    fn param_names(&self) -> &[String] {
+        &self.col_names
+    }
+
+    fn params(&self) -> &[f64] {
+        &self.coefficients
+    }
+
+    fn vcov(&self) -> SoResult<MatRef<'_, f64>> {
+        Ok(self.vcov.as_ref())
+    }
+
+    fn vcov_kind(&self) -> VcovKind {
+        VcovKind::HC0
+    }
+
+    fn weight_kind(&self) -> WeightKind {
+        self.prepared.weight_kind
+    }
+
+    fn residual_df(&self) -> Option<f64> {
+        (self.prepared.df_resid.is_finite() && self.prepared.df_resid > 0.0)
+            .then_some(self.prepared.df_resid)
+    }
+
+    fn is_full_rank(&self) -> bool {
+        self.prepared.is_full_rank()
+    }
+}
+
+impl SingleIndexPredictor for FeOlsStage {
+    fn eval_link_hyperdual(&self, eta: HyperDual, scale: PredictScale) -> SoResult<HyperDual> {
+        match scale {
+            PredictScale::Response if self.prepared.absorbed_dof() > 0 => {
+                Err(SoError::UnsupportedOperation(
+                    "FeOlsStage with absorbed fixed effects (absorbed_dof > 0) does not define level predictions on PredictScale::Response; use PredictScale::Link"
+                        .to_owned(),
+                ))
+            }
+            PredictScale::Response | PredictScale::Link => Ok(eta),
+        }
+    }
+
+    fn formula_encoding(&self) -> Option<&FormulaEncoding> {
+        self.encoding.as_ref()
+    }
+}
+
+impl ComposablePostStage for FeOlsStage {
+    fn stage_identity(&self) -> &StageIdentity {
+        &self.stage_id
+    }
+
+    fn training_rows(&self) -> &Rows {
+        &self.active_rows
+    }
+
+    fn pullback_param_gradient(&self, j_theta: &[f64]) -> SoResult<Estimate> {
+        if self.prepared.weight_kind == WeightKind::Frequency {
+            return Err(SoError::UnsupportedOperation(
+                "FeOlsStage does not support compressed Weights::Frequency in composable post-estimation; expand to unit rows or use Uniform/Analytic/Sampling weights"
+                    .to_owned(),
+            ));
+        }
+        let p = self.prepared.n_features;
+        if j_theta.len() != p {
+            return Err(SoError::DimensionMismatch {
+                context: "FeOlsStage::pullback_param_gradient".to_owned(),
+                expected: p,
+                actual: j_theta.len(),
+            });
+        }
+        validate_finite_slice("j_theta", j_theta)?;
+
+        let contrast: Vec<f64> = j_theta
+            .iter()
+            .zip(self.prepared.col_scales.iter())
+            .map(|(&g, &s)| g / s)
+            .collect();
+        let q_vec = self.prepared.qr.solve_x_xtx_inv_contrast(&contrast)?;
+        let n_active = self.e_w.len();
+        let mut c_active = Vec::with_capacity(n_active);
+        for (r, (&qr, &er)) in q_vec.iter().zip(self.e_w.iter()).enumerate() {
+            let ci = qr * er;
+            if !ci.is_finite() {
+                return Err(SoError::NumericalInstability(format!(
+                    "FeOlsStage::pullback_param_gradient: non-finite contribution at active row {r}"
+                )));
+            }
+            c_active.push(ci);
+        }
+        Estimate::from_upstream_pullback(&self.active_rows, &self.stage_id, &c_active, "fe_ols")
     }
 }
 
@@ -2112,6 +2294,146 @@ impl PreparedFeOls {
     ) -> SoResult<Estimate> {
         let mut out = self.estimate_outcome_cols(rows, y, weights, &[target_col])?;
         Ok(out.remove(0))
+    }
+
+    /// Fit an outcome `y` aligned to `rows` against this prepared HDFE design and return a
+    /// [`FeOlsStage`] implementing [`ComposablePostStage`] for first-order `so-infer::post`
+    /// post-estimation inference.
+    ///
+    /// Refuses compressed [`Weights::Frequency`] with [`SoError::UnsupportedOperation`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::UnsupportedOperation`] on compressed `Weights::Frequency`,
+    /// [`SoError::SingularMatrix`] on rank deficiency, [`SoError::DimensionMismatch`] or
+    /// [`SoError::InvalidInput`] on misaligned inputs, or propagates HDFE/numerical errors.
+    pub fn fit_stage(
+        &self,
+        rows: &Rows,
+        y: &[f64],
+        weights: Option<&[f64]>,
+    ) -> SoResult<FeOlsStage> {
+        if rows.len() != self.n_obs_input {
+            return Err(SoError::DimensionMismatch {
+                context: "PreparedFeOls::fit_stage rows".to_owned(),
+                expected: self.n_obs_input,
+                actual: rows.len(),
+            });
+        }
+        if self.weight_kind == WeightKind::Frequency {
+            return Err(SoError::UnsupportedOperation(
+                "PreparedFeOls::fit_stage does not support compressed Weights::Frequency (fweight) in composable post-estimation; expand to unit rows or use Uniform/Analytic/Sampling weights"
+                    .to_owned(),
+            ));
+        }
+        self.validate_outcome_slice("y", y)?;
+        if let Some(w_req) = weights {
+            verify_proportional_weights(
+                self.input_weights.as_slice(),
+                self.base_weight_scale,
+                Some(w_req),
+                self.n_obs_input,
+            )?;
+        }
+        let p = self.n_features;
+        if !self.is_full_rank() || self.qr.rank() < p {
+            return Err(SoError::SingularMatrix(format!(
+                "PreparedFeOls::fit_stage: demeaned design matrix is rank-deficient after FE absorption (rank {} < {p})",
+                self.rank
+            )));
+        }
+        let n_active = self.fe_state.n_active();
+        if n_active < 2 {
+            return Err(SoError::InsufficientObservations {
+                context: "PreparedFeOls::fit_stage active rows".to_owned(),
+                required: 2,
+                actual: n_active,
+            });
+        }
+        if self.df_resid <= 0.0 {
+            return Err(SoError::InsufficientObservations {
+                context: "PreparedFeOls::fit_stage residual degrees of freedom".to_owned(),
+                required: p + self.fe_state.absorbed_dof() + 1,
+                actual: n_active,
+            });
+        }
+
+        let active_rows = rows.select_local_indices(self.fe_state.active_indices())?;
+        let demeaned = self.demean_outcomes(&[y])?;
+        let y_tilde = &demeaned[0];
+        let sqrt_w: Option<Vec<f64>> = self
+            .active_weights()
+            .map(|w| w.iter().map(|&wi| wi.sqrt()).collect());
+
+        let sol_eq = if let Some(ref sw) = sqrt_w {
+            let y_solve: Vec<f64> = y_tilde
+                .iter()
+                .zip(sw.iter())
+                .map(|(&yi, &s)| s * yi)
+                .collect();
+            col_to_vec(self.qr.solve_ls(col_ref_from_slice(&y_solve))?.as_ref())
+        } else {
+            col_to_vec(self.qr.solve_ls(col_ref_from_slice(y_tilde))?.as_ref())
+        };
+        let coefficients: Vec<f64> = sol_eq
+            .into_iter()
+            .zip(self.col_scales.iter())
+            .map(|(b, &s)| b / s)
+            .collect();
+        let fitted_tilde = mat_vec_mul(self.x_tilde.as_ref(), &coefficients)?;
+        let e_w: Vec<f64> = match &sqrt_w {
+            Some(sw) => y_tilde
+                .iter()
+                .zip(fitted_tilde.iter())
+                .zip(sw.iter())
+                .map(|((&yi, &fi), &s)| s * (yi - fi))
+                .collect(),
+            None => y_tilde
+                .iter()
+                .zip(fitted_tilde.iter())
+                .map(|(&yi, &fi)| yi - fi)
+                .collect(),
+        };
+
+        // Exact HC0 covariance V_theta = U^T U aligned with Estimate signed unit contributions.
+        let mut contrib_cols: Vec<Vec<f64>> = Vec::with_capacity(p);
+        let mut contrast = vec![0.0_f64; p];
+        for j in 0..p {
+            contrast.fill(0.0);
+            contrast[j] = 1.0 / self.col_scales[j];
+            let q_col = self.qr.solve_x_xtx_inv_contrast(&contrast)?;
+            let mut c_col = Vec::with_capacity(n_active);
+            for (r, (&qr, &er)) in q_col.iter().zip(e_w.iter()).enumerate() {
+                let ci = qr * er;
+                if !ci.is_finite() {
+                    return Err(SoError::NumericalInstability(format!(
+                        "PreparedFeOls::fit_stage: non-finite contribution at active row {r}, col {j}"
+                    )));
+                }
+                c_col.push(ci);
+            }
+            contrib_cols.push(c_col);
+        }
+        let mut vcov = Mat::<f64>::zeros(p, p);
+        for j in 0..p {
+            for k in j..p {
+                let v = dot(&contrib_cols[j], &contrib_cols[k])?;
+                vcov[(j, k)] = v;
+                vcov[(k, j)] = v;
+            }
+        }
+        symmetrize(&mut vcov)?;
+
+        Ok(FeOlsStage {
+            stage_id: StageIdentity::new(),
+            active_rows,
+            coefficients,
+            vcov,
+            col_names: self.default_col_names.clone(),
+            encoding: None,
+            e_w,
+            prepared: self.clone(),
+        })
     }
 }
 

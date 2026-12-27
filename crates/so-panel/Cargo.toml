@@ -15,6 +15,7 @@ keywords = ["econometrics", "panel-data", "did", "iv", "rdd"]
 [dependencies]
 rayon.workspace = true
 serde.workspace = true
+so-autodiff.workspace = true
 so-core.workspace = true
 so-dist.workspace = true
 so-formula.workspace = true

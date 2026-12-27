@@ -10,6 +10,7 @@
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use so_autodiff::HyperDual;
 use so_core::{
     CoefficientRow, ColumnView, ConfInt, FitDiagnostics, HypothesisTest, MissingPolicy, SoError,
     SoResult, SummaryTable, TableView, TabularFit, VcovKind, WeightKind, Weights,
@@ -18,8 +19,8 @@ use so_core::{
 use so_dist::{ContinuousDist, FisherF, StudentT};
 use so_formula::{Factor, Formula, FormulaEncoding};
 use so_infer::{
-    BootstrapEstimate, BootstrapJointEstimate, Estimate, ResamplingPlan, ResamplingScheme, Rows,
-    collect_bootstrap_outcomes,
+    BootstrapEstimate, BootstrapJointEstimate, Estimate, HypothesisTarget, PredictScale,
+    ResamplingPlan, ResamplingScheme, Rows, SingleIndexPredictor, collect_bootstrap_outcomes,
 };
 use so_linalg::{
     CholeskySolver, ColPivQrSolver, Mat, MatRef, Par, ProductWorkspace, SvdSolver, Workspace,
@@ -611,6 +612,46 @@ impl TabularFit for LinearFit {
 
     fn fit_diagnostics(&self) -> FitDiagnostics {
         self.diagnostics()
+    }
+}
+
+impl HypothesisTarget for LinearFit {
+    fn param_names(&self) -> &[String] {
+        &self.col_names
+    }
+
+    fn params(&self) -> &[f64] {
+        &self.coefficients
+    }
+
+    fn vcov(&self) -> SoResult<MatRef<'_, f64>> {
+        Ok(self.vcov.as_ref())
+    }
+
+    fn vcov_kind(&self) -> VcovKind {
+        self.vcov_kind
+    }
+
+    fn weight_kind(&self) -> WeightKind {
+        self.weight_kind
+    }
+
+    fn residual_df(&self) -> Option<f64> {
+        (self.df_resid.is_finite() && self.df_resid > 0.0).then_some(self.df_resid)
+    }
+
+    fn is_full_rank(&self) -> bool {
+        self.rank == self.coefficients.len()
+    }
+}
+
+impl SingleIndexPredictor for LinearFit {
+    fn eval_link_hyperdual(&self, eta: HyperDual, _scale: PredictScale) -> SoResult<HyperDual> {
+        Ok(eta)
+    }
+
+    fn formula_encoding(&self) -> Option<&FormulaEncoding> {
+        self.encoding.as_ref()
     }
 }
 

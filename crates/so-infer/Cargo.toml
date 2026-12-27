@@ -13,8 +13,12 @@ categories = ["science", "mathematics"]
 keywords = ["statistics", "inference", "influence-function", "sandwich", "econometrics"]
 
 [dependencies]
+indexmap.workspace = true
 serde.workspace = true
+so-autodiff.workspace = true
 so-core.workspace = true
+so-dist.workspace = true
+so-formula.workspace = true
 so-linalg.workspace = true
 so-special.workspace = true
 

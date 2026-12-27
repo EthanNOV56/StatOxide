@@ -2,14 +2,18 @@
 
 use std::hint::black_box;
 
-use so_core::{HacKernel, MissingPolicy, SoRng, Weights};
+use indexmap::IndexMap;
+use so_core::{HacKernel, MissingPolicy, OwnedColumn, SoRng, Table, Weights};
 use so_infer::{
-    BootstrapCiMethod, BootstrapEstimate, BootstrapJointEstimate, Estimate, HacSpec,
-    InferenceRequest, InferenceStatus, InferenceVcov, PosteriorEstimate, ResamplingPlan,
-    ResamplingScheme, Sample, ess_bulk_chains, ess_tail_chains, hdi_samples, mcse_mean_chains,
-    r_hat_chains, weighted_mean_estimate,
+    BootstrapCiMethod, BootstrapEstimate, BootstrapJointEstimate, ContrastKind, DataGridOptions,
+    Estimate, GridMode, GridValue, HacSpec, HypothesisOptions, InferenceRequest, InferenceStatus,
+    InferenceVcov, PostOptions, PosteriorEstimate, ResamplingPlan, ResamplingScheme, Sample,
+    SlopeKind, VariableShift, avg_comparisons, avg_predictions, avg_slopes, datagrid,
+    ess_bulk_chains, ess_tail_chains, hdi_samples, hypotheses, mcse_mean_chains, r_hat_chains,
+    weighted_mean_estimate,
 };
 use so_linalg::{mat_ref_col_major, mat_ref_row_major, mat_to_row_major, max_asymmetry};
+use so_reg::{GlmConfig, GlmFamily, GlmFit, GlmLink, GlmModel};
 
 use crate::harness::{BenchCaseResult, RunConfig, matches_filter, run_case};
 
@@ -701,9 +705,201 @@ fn bench_weighted_mean_estimate(cfg: &RunConfig) -> Result<Option<BenchCaseResul
     )
 }
 
+fn make_post_glm_fixture(n: usize) -> Result<(Table, GlmFit), String> {
+    let mut rng = SoRng::seed(1206);
+    let mut treat = Vec::with_capacity(n);
+    let mut x = Vec::with_capacity(n);
+    let mut z = Vec::with_capacity(n);
+    let mut y = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = if i % 2 == 0 { 0.0 } else { 1.0 };
+        let xi = 0.5 * rng.standard_normal() + 1.0;
+        let zi = rng.standard_normal();
+        let eta = -0.6 + 0.7 * t + 0.5 * xi - 0.3 * zi + 0.25 * t * xi;
+        let p = 1.0 / (1.0 + (-eta).exp());
+        let yi = if rng.next_f64() < p { 1.0 } else { 0.0 };
+        treat.push(t);
+        x.push(xi);
+        z.push(zi);
+        y.push(yi);
+    }
+    let table = Table::from_columns([
+        ("y", OwnedColumn::F64(y)),
+        ("treat", OwnedColumn::F64(treat)),
+        ("x", OwnedColumn::F64(x)),
+        ("z", OwnedColumn::F64(z)),
+    ])
+    .map_err(|e| e.to_string())?;
+    let cfg = GlmConfig::new(GlmFamily::Binomial).with_link(GlmLink::Logit);
+    let fit = GlmModel::fit_formula(
+        "y ~ treat * x + z",
+        &table.as_view(),
+        MissingPolicy::Raise,
+        &cfg,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok((table, fit))
+}
+
+fn bench_post_avg_predictions(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 2_000 } else { 20_000 };
+    let (table, fit) = make_post_glm_fixture(n)?;
+    let view = table.as_view();
+    let opts = PostOptions::new();
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 15) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "post_avg_predictions",
+        warmup,
+        iters,
+        || {
+            let res = avg_predictions(black_box(&fit), black_box(&view), black_box(&opts))
+                .map_err(|e| e.to_string())?;
+            let est = res.estimates[0];
+            let se = res.rows[0].std_error;
+            if !est.is_finite() || !(0.0 < est && est < 1.0) || !se.is_finite() || se <= 0.0 {
+                return Err(format!("post_avg_predictions invalid: est={est}, se={se}"));
+            }
+            Ok(Some(0.0))
+        },
+    )
+}
+
+fn bench_post_avg_comparisons(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 2_000 } else { 20_000 };
+    let (table, fit) = make_post_glm_fixture(n)?;
+    let view = table.as_view();
+    let shift = VariableShift::Values(0.0, 1.0);
+    let contrast = ContrastKind::Difference;
+    let opts = PostOptions::new();
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 15) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "post_avg_comparisons",
+        warmup,
+        iters,
+        || {
+            let res = avg_comparisons(
+                black_box(&fit),
+                black_box(&view),
+                "treat",
+                black_box(&shift),
+                black_box(&contrast),
+                black_box(&opts),
+            )
+            .map_err(|e| e.to_string())?;
+            let est = res.estimates[0];
+            let se = res.rows[0].std_error;
+            if !est.is_finite() || !se.is_finite() || se <= 0.0 {
+                return Err(format!("post_avg_comparisons invalid: est={est}, se={se}"));
+            }
+            Ok(Some(0.0))
+        },
+    )
+}
+
+fn bench_post_avg_slopes(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 2_000 } else { 20_000 };
+    let (table, fit) = make_post_glm_fixture(n)?;
+    let view = table.as_view();
+    let opts = PostOptions::new();
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 15) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "post_avg_slopes",
+        warmup,
+        iters,
+        || {
+            let res = avg_slopes(
+                black_box(&fit),
+                black_box(&view),
+                "x",
+                SlopeKind::DyDx,
+                black_box(&opts),
+            )
+            .map_err(|e| e.to_string())?;
+            let est = res.estimates[0];
+            let se = res.rows[0].std_error;
+            if !est.is_finite() || !se.is_finite() || se <= 0.0 {
+                return Err(format!("post_avg_slopes invalid: est={est}, se={se}"));
+            }
+            Ok(Some(0.0))
+        },
+    )
+}
+
+fn bench_post_hypotheses(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (table, fit) = make_post_glm_fixture(2_000)?;
+    let _ = table;
+    let exprs = ["treat + 2 * treat:x = 0", "exp(x) - 1 = 0", "treat / x = 0"];
+    let opts = HypothesisOptions::new().with_equivalence(-3.0, 3.0);
+    let (warmup, iters) = if cfg.quick { (3, 15) } else { (5, 50) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "post_hypotheses",
+        warmup,
+        iters,
+        || {
+            let res = hypotheses(black_box(&fit), black_box(&exprs), black_box(&opts))
+                .map_err(|e| e.to_string())?;
+            if res.rows.len() != 3 || !res.joint.statistic.is_finite() || res.joint.statistic < 0.0
+            {
+                return Err(format!(
+                    "post_hypotheses invalid: joint={}",
+                    res.joint.statistic
+                ));
+            }
+            Ok(Some(0.0))
+        },
+    )
+}
+
+fn bench_post_datagrid(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 2_000 } else { 20_000 };
+    let (table, _fit) = make_post_glm_fixture(n)?;
+    let view = table.as_view();
+    let mut overrides = IndexMap::new();
+    overrides.insert("treat".to_owned(), GridValue::F64(vec![0.0, 1.0]));
+    overrides.insert("x".to_owned(), GridValue::F64(vec![0.0, 1.0, 2.0]));
+    let opts = DataGridOptions::new().with_mode(GridMode::MeanOrMode);
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 15) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "post_datagrid",
+        warmup,
+        iters,
+        || {
+            let res = datagrid(black_box(&view), black_box(&overrides), black_box(&opts))
+                .map_err(|e| e.to_string())?;
+            if res.table.nrows() != 6 {
+                return Err(format!(
+                    "post_datagrid expected 6 rows, got {}",
+                    res.table.nrows()
+                ));
+            }
+            Ok(Some(0.0))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [(&str, CaseFn); 10] = [
+    let cases: [(&str, CaseFn); 15] = [
         ("estimate_compose_hc0_cr0", bench_estimate_compose_hc0_cr0),
         ("estimate_hac_newey_west", bench_estimate_hac_newey_west),
         ("estimate_driscoll_kraay", bench_estimate_driscoll_kraay),
@@ -726,6 +922,11 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
             bench_posterior_matrix_diag_col_major,
         ),
         ("weighted_mean_estimate", bench_weighted_mean_estimate),
+        ("post_avg_predictions", bench_post_avg_predictions),
+        ("post_avg_comparisons", bench_post_avg_comparisons),
+        ("post_avg_slopes", bench_post_avg_slopes),
+        ("post_hypotheses", bench_post_hypotheses),
+        ("post_datagrid", bench_post_datagrid),
     ];
 
     let mut out = Vec::with_capacity(cases.len());

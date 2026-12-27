@@ -15,6 +15,7 @@ keywords = ["regression", "ols", "glm", "mixed-effects", "econometrics"]
 [dependencies]
 rayon.workspace = true
 serde.workspace = true
+so-autodiff.workspace = true
 so-core.workspace = true
 so-dist.workspace = true
 so-formula.workspace = true

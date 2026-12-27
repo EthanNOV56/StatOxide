@@ -12,19 +12,24 @@
 #[cfg(test)]
 use std::cell::Cell;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use so_core::{ColumnView, MissingPolicy, SoError, SoResult, TableView, validate_finite_slice};
-use so_formula::{Factor, Formula};
+use so_autodiff::HyperDual;
+use so_core::{
+    ColumnView, MissingPolicy, SoError, SoResult, TableView, VcovKind, WeightKind,
+    validate_finite_slice,
+};
+use so_formula::{Factor, Formula, FormulaEncoding};
 use so_infer::{
-    Estimate, GeneratedColumn, Inference, InferenceRequest, InferenceVcov, Rows, StageIdentity,
-    UpstreamPullback, finish_inference_from_se,
+    ComposablePostStage, Estimate, GeneratedColumn, HypothesisTarget, Inference, InferenceRequest,
+    InferenceVcov, PredictScale, Rows, SingleIndexPredictor, StageIdentity, UpstreamPullback,
+    finish_inference_from_se,
 };
 use so_linalg::{
     ColPivQrSolver, L2NormAccumulator, Mat, MatRef, SvdSolver, SymEigSolver,
     accurate_mean_and_residuals, col_ref_from_slice, col_to_vec, compensated_dot,
     compensated_gemv_into, compensated_gemv_t_into, dd_add_with_err, inf_norm, l2_norm,
-    mat_max_abs, mat_vec_mul, mat_vec_mul_into, neumaier_sum, validate_finite_mat,
+    mat_max_abs, mat_vec_mul, mat_vec_mul_into, neumaier_sum, symmetrize, validate_finite_mat,
 };
 use so_special::{NeumaierSum, expit, softplus};
 
@@ -646,6 +651,35 @@ struct MaterializedStageFormula {
     x: Mat<f64>,
     y: Vec<f64>,
     specs: Vec<StageColumnSpec>,
+    encoding: FormulaEncoding,
+}
+
+fn stage_param_names(specs: Option<&[StageColumnSpec]>, p: usize) -> Vec<String> {
+    if let Some(specs) = specs {
+        specs
+            .iter()
+            .map(|spec| match spec {
+                StageColumnSpec::Intercept => "(Intercept)".to_owned(),
+                StageColumnSpec::Column(name) => name.clone(),
+            })
+            .collect()
+    } else {
+        (0..p).map(|j| format!("x{j}")).collect()
+    }
+}
+
+fn hc0_vcov_from_stage_contribs(cols: &[Vec<f64>]) -> SoResult<Mat<f64>> {
+    let p = cols.len();
+    let mut vcov = Mat::<f64>::zeros(p, p);
+    for j in 0..p {
+        for k in j..p {
+            let v = compensated_dot(&cols[j], &cols[k])?;
+            vcov[(j, k)] = v;
+            vcov[(k, j)] = v;
+        }
+    }
+    symmetrize(&mut vcov)?;
+    Ok(vcov)
 }
 
 /// Shared formula validation and materialization for raw-numeric Stage-1 models.
@@ -697,6 +731,7 @@ fn materialize_stage_formula(
         x: dm.x,
         y,
         specs,
+        encoding: dm.encoding,
     })
 }
 
@@ -1125,6 +1160,7 @@ struct OlsStageInner {
     fit_rows: Rows,
     label: String,
     n_features: usize,
+    param_names: Vec<String>,
     coefficients: Box<[f64]>,
     coefficients_work: Box<[f64]>,
     coefficients_work_lo: Box<[f64]>,
@@ -1134,9 +1170,32 @@ struct OlsStageInner {
     factor: OlsStageFactor,
     cr0_state: Option<StageCr0State>,
     formula_spec: Option<Vec<StageColumnSpec>>,
+    encoding: Option<FormulaEncoding>,
+    vcov_hc0: OnceLock<SoResult<Mat<f64>>>,
 }
 
 impl OlsStageInner {
+    fn vcov_hc0(&self) -> SoResult<MatRef<'_, f64>> {
+        self.vcov_hc0
+            .get_or_init(|| {
+                let p = self.n_features;
+                let mut cols = Vec::with_capacity(p);
+                let mut e = vec![0.0_f64; p];
+                for j in 0..p {
+                    e.fill(0.0);
+                    e[j] = 1.0;
+                    cols.push(self.factor.contrast_contributions(
+                        &e,
+                        &self.residuals,
+                        "OlsStage::vcov_hc0",
+                    )?);
+                }
+                hc0_vcov_from_stage_contribs(&cols)
+            })
+            .as_ref()
+            .map(Mat::as_ref)
+            .map_err(Clone::clone)
+    }
     /// Project an upstream parameter sensitivity direction `g` ($p_1$-vector) onto root-aligned
     /// Stage-1 signed unit contributions $g^\top u_i = \mathbf{1}\{i\in F\}(X_F (X_F^\top X_F)^{-1} g)_i r_i$.
     fn pullback_contrast(&self, g: &[f64]) -> SoResult<Estimate> {
@@ -2042,12 +2101,77 @@ impl OlsStage {
     }
 }
 
+impl HypothesisTarget for OlsStage {
+    fn param_names(&self) -> &[String] {
+        &self.inner.param_names
+    }
+
+    fn params(&self) -> &[f64] {
+        &self.inner.coefficients
+    }
+
+    fn vcov(&self) -> SoResult<MatRef<'_, f64>> {
+        self.inner.vcov_hc0()
+    }
+
+    fn vcov_kind(&self) -> VcovKind {
+        VcovKind::HC0
+    }
+
+    fn weight_kind(&self) -> WeightKind {
+        WeightKind::Uniform
+    }
+
+    fn residual_df(&self) -> Option<f64> {
+        let df = self
+            .inner
+            .fit_rows
+            .len()
+            .saturating_sub(self.inner.n_features) as f64;
+        (df > 0.0).then_some(df)
+    }
+
+    fn is_full_rank(&self) -> bool {
+        true
+    }
+}
+
+impl SingleIndexPredictor for OlsStage {
+    fn eval_link_hyperdual(&self, eta: HyperDual, _scale: PredictScale) -> SoResult<HyperDual> {
+        Ok(eta)
+    }
+
+    fn formula_encoding(&self) -> Option<&FormulaEncoding> {
+        self.inner.encoding.as_ref()
+    }
+}
+
+impl ComposablePostStage for OlsStage {
+    fn stage_identity(&self) -> &StageIdentity {
+        &self.inner.stage_id
+    }
+
+    fn training_rows(&self) -> &Rows {
+        &self.inner.fit_rows
+    }
+
+    fn pullback_param_gradient(&self, j_theta: &[f64]) -> SoResult<Estimate> {
+        validate_contrast_slice(
+            "OlsStage::pullback_param_gradient",
+            j_theta,
+            self.inner.n_features,
+        )?;
+        self.inner.pullback_contrast(j_theta)
+    }
+}
+
 fn fit_ols_stage_core(
     rows: &Rows,
     x: MatRef<'_, f64>,
     y: &[f64],
     label: String,
     formula_spec: Option<Vec<StageColumnSpec>>,
+    encoding: Option<FormulaEncoding>,
 ) -> SoResult<OlsStage> {
     #[cfg(test)]
     bump_solver_count(|c| c.stage_fits += 1);
@@ -2092,6 +2216,7 @@ fn fit_ols_stage_core(
                 fit_rows: rows.clone(),
                 label,
                 n_features: 1,
+                param_names: stage_param_names(formula_spec.as_deref(), 1),
                 coefficients: vec![parts.mean].into_boxed_slice(),
                 coefficients_work: vec![parts.mean].into_boxed_slice(),
                 coefficients_work_lo: vec![parts.mean_lo].into_boxed_slice(),
@@ -2101,6 +2226,8 @@ fn fit_ols_stage_core(
                 factor: OlsStageFactor::InterceptOnly { n: m },
                 cr0_state,
                 formula_spec,
+                encoding,
+                vcov_hc0: OnceLock::new(),
             }),
         });
     }
@@ -2200,6 +2327,7 @@ fn fit_ols_stage_core(
                 fit_rows: rows.clone(),
                 label,
                 n_features: 2,
+                param_names: stage_param_names(formula_spec.as_deref(), 2),
                 coefficients: coeffs.into_boxed_slice(),
                 coefficients_work: coeffs_work.into_boxed_slice(),
                 coefficients_work_lo: coeffs_work_lo.into_boxed_slice(),
@@ -2215,6 +2343,8 @@ fn fit_ols_stage_core(
                 },
                 cr0_state,
                 formula_spec,
+                encoding,
+                vcov_hc0: OnceLock::new(),
             }),
         });
     }
@@ -2310,6 +2440,7 @@ fn fit_ols_stage_core(
             fit_rows: rows.clone(),
             label,
             n_features: p,
+            param_names: stage_param_names(formula_spec.as_deref(), p),
             coefficients: coefficients.into_boxed_slice(),
             coefficients_work: coefficients_work.into_boxed_slice(),
             coefficients_work_lo: vec![0.0_f64; p].into_boxed_slice(),
@@ -2319,6 +2450,8 @@ fn fit_ols_stage_core(
             factor,
             cr0_state,
             formula_spec,
+            encoding,
+            vcov_hc0: OnceLock::new(),
         }),
     })
 }
@@ -2338,7 +2471,7 @@ impl OlsModel {
         y: &[f64],
         label: impl Into<String>,
     ) -> SoResult<OlsStage> {
-        fit_ols_stage_core(rows, x, y, label.into(), None)
+        fit_ols_stage_core(rows, x, y, label.into(), None, None)
     }
 
     /// Fit a reusable full-column-rank OLS first-stage model from a raw-numeric two-sided
@@ -2365,6 +2498,7 @@ impl OlsModel {
             &mat.y,
             label,
             Some(mat.specs),
+            Some(mat.encoding),
         )
     }
 
@@ -2639,6 +2773,7 @@ struct LogitStageInner {
     fit_rows: Rows,
     label: String,
     n_features: usize,
+    param_names: Vec<String>,
     coefficients: Box<[f64]>,
     col_rms: Box<[f64]>,
     beta_eq: Box<[f64]>,
@@ -2646,9 +2781,29 @@ struct LogitStageInner {
     pearson_resid: Box<[f64]>,
     cr0_state: Option<StageCr0State>,
     formula_spec: Option<Vec<StageColumnSpec>>,
+    encoding: Option<FormulaEncoding>,
+    vcov_hc0: OnceLock<SoResult<Mat<f64>>>,
 }
 
 impl LogitStageInner {
+    fn vcov_hc0(&self) -> SoResult<MatRef<'_, f64>> {
+        self.vcov_hc0
+            .get_or_init(|| {
+                let p = self.n_features;
+                let mut cols = Vec::with_capacity(p);
+                let mut e = vec![0.0_f64; p];
+                for j in 0..p {
+                    e.fill(0.0);
+                    e[j] = 1.0;
+                    let g_eq = self.equilibrate_contrast(&e, "LogitStage::vcov_hc0")?;
+                    cols.push(self.scaled_contrast_contributions(&g_eq, "LogitStage::vcov_hc0")?);
+                }
+                hc0_vcov_from_stage_contribs(&cols)
+            })
+            .as_ref()
+            .map(Mat::as_ref)
+            .map_err(Clone::clone)
+    }
     /// Map raw parameter contrast $c \in \mathbb{R}^p$ to equilibrated coordinates
     /// $g_{\text{eq}} = D_{\text{rms}}^{-1} c$ checking overflow/underflow.
     fn equilibrate_contrast(&self, c: &[f64], caller: &str) -> SoResult<Vec<f64>> {
@@ -3276,7 +3431,77 @@ pub(crate) fn fit_logit_stage_with_max_iter(
     label: String,
     max_iter: usize,
 ) -> SoResult<LogitStage> {
-    fit_logit_stage_core(rows, x, y, label, None, max_iter)
+    fit_logit_stage_core(rows, x, y, label, None, None, max_iter)
+}
+
+impl HypothesisTarget for LogitStage {
+    fn param_names(&self) -> &[String] {
+        &self.inner.param_names
+    }
+
+    fn params(&self) -> &[f64] {
+        &self.inner.coefficients
+    }
+
+    fn vcov(&self) -> SoResult<MatRef<'_, f64>> {
+        self.inner.vcov_hc0()
+    }
+
+    fn vcov_kind(&self) -> VcovKind {
+        VcovKind::HC0
+    }
+
+    fn weight_kind(&self) -> WeightKind {
+        WeightKind::Uniform
+    }
+
+    fn residual_df(&self) -> Option<f64> {
+        let df = self
+            .inner
+            .fit_rows
+            .len()
+            .saturating_sub(self.inner.n_features) as f64;
+        (df > 0.0).then_some(df)
+    }
+
+    fn is_full_rank(&self) -> bool {
+        true
+    }
+}
+
+impl SingleIndexPredictor for LogitStage {
+    fn eval_link_hyperdual(&self, eta: HyperDual, scale: PredictScale) -> SoResult<HyperDual> {
+        match scale {
+            PredictScale::Link => Ok(eta),
+            PredictScale::Response => Ok(eta.expit()),
+        }
+    }
+
+    fn formula_encoding(&self) -> Option<&FormulaEncoding> {
+        self.inner.encoding.as_ref()
+    }
+}
+
+impl ComposablePostStage for LogitStage {
+    fn stage_identity(&self) -> &StageIdentity {
+        &self.inner.stage_id
+    }
+
+    fn training_rows(&self) -> &Rows {
+        &self.inner.fit_rows
+    }
+
+    fn pullback_param_gradient(&self, j_theta: &[f64]) -> SoResult<Estimate> {
+        validate_contrast_slice(
+            "LogitStage::pullback_param_gradient",
+            j_theta,
+            self.inner.n_features,
+        )?;
+        let g_eq = self
+            .inner
+            .equilibrate_contrast(j_theta, "LogitStage::pullback_param_gradient")?;
+        self.inner.pullback_scaled_contrast(&g_eq)
+    }
 }
 
 fn fit_logit_stage_core(
@@ -3285,6 +3510,7 @@ fn fit_logit_stage_core(
     y: &[f64],
     label: String,
     formula_spec: Option<Vec<StageColumnSpec>>,
+    encoding: Option<FormulaEncoding>,
     max_iter: usize,
 ) -> SoResult<LogitStage> {
     const GRAD_TOL: f64 = 1e-11;
@@ -3582,6 +3808,7 @@ fn fit_logit_stage_core(
             fit_rows: rows.clone(),
             label,
             n_features: p,
+            param_names: stage_param_names(formula_spec.as_deref(), p),
             coefficients: coefficients.into_boxed_slice(),
             col_rms: col_rms.into_boxed_slice(),
             beta_eq: beta_eq.into_boxed_slice(),
@@ -3589,6 +3816,8 @@ fn fit_logit_stage_core(
             pearson_resid: pearson_resid.into_boxed_slice(),
             cr0_state,
             formula_spec,
+            encoding,
+            vcov_hc0: OnceLock::new(),
         }),
     })
 }
@@ -3617,7 +3846,7 @@ impl LogitModel {
         y: &[f64],
         label: impl Into<String>,
     ) -> SoResult<LogitStage> {
-        fit_logit_stage_core(rows, x, y, label.into(), None, 100)
+        fit_logit_stage_core(rows, x, y, label.into(), None, None, 100)
     }
 
     /// Fit a reusable full-column-rank canonical Bernoulli logistic regression first-stage model
@@ -3645,6 +3874,7 @@ impl LogitModel {
             &mat.y,
             label,
             Some(mat.specs),
+            Some(mat.encoding),
             100,
         )
     }

@@ -10,6 +10,7 @@ publish = false
 description = "Unified pure-Rust Layer-1 benchmark runner for all 17 StatOxide kernel and domain crates."
 
 [dependencies]
+indexmap.workspace = true
 rayon.workspace = true
 so-autodiff.workspace = true
 so-bayes.workspace = true

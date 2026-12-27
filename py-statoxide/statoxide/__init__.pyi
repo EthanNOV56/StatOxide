@@ -14,6 +14,7 @@ from . import linalg as linalg
 from . import multivar as multivar
 from . import optim as optim
 from . import panel as panel
+from . import post as post
 from . import reg as reg
 from . import special as special
 from . import stats as stats
@@ -77,6 +78,7 @@ __all__ = [
     "multivar",
     "optim",
     "panel",
+    "post",
     "reg",
     "special",
     "stats",

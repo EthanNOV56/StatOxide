@@ -651,7 +651,7 @@ fn extract_panel_pred_input<'py>(
 /// `fit_fe_ols_formula`, `fit_fe_ols_multi`, and `PreparedFeOls.fit_outcome(s)`.
 #[pyclass(frozen, name = "FeOlsResult", module = "statoxide.panel")]
 pub(crate) struct PyFeOlsResult {
-    fit: FeOlsFit,
+    pub(crate) fit: FeOlsFit,
     wald_test: Option<HypothesisTest>,
 }
 
@@ -1282,7 +1282,7 @@ fn iv_fit_to_dict<'py>(
 /// Frozen Instrumental Variables result handle returned by `fit_iv` and `fit_iv_formula`.
 #[pyclass(frozen, name = "IvResult", module = "statoxide.panel")]
 pub(crate) struct PyIvResult {
-    fit: IvFit,
+    pub(crate) fit: IvFit,
     wald_test: Option<HypothesisTest>,
 }
 

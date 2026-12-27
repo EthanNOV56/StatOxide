@@ -17,13 +17,15 @@
 use std::f64::consts::{LN_2, PI};
 
 use serde::{Deserialize, Serialize};
+use so_autodiff::HyperDual;
 use so_core::{
     CoefficientRow, ConfInt, FitDiagnostics, MissingPolicy, SoError, SoResult, SummaryTable,
     TableView, TabularFit, VcovKind, WeightKind, Weights, validate_finite_slice,
     validate_non_negative, validate_positive,
 };
 use so_dist::{ContinuousDist, Exponential, LogLogistic, LogNormal, Weibull};
-use so_formula::{Formula, FormulaEncoding, NaturalSplineBasis};
+use so_formula::{DualDesignEval, Formula, FormulaEncoding, NaturalSplineBasis};
+use so_infer::{HypothesisTarget, PredictScale, SingleIndexDesign, SingleIndexPredictor};
 use so_linalg::{
     Col, ColPivQrSolver, Mat, MatRef, axpy, invert_symmetric_spd, l2_norm, mat_mul, mat_mul_t,
     mat_vec_mul, mat_vec_mul_into, mat_vec_update, validate_finite_mat,
@@ -39,14 +41,15 @@ use so_special::{
 
 use crate::cox::{
     compute_lin_wei_vcov, count_active_clusters, default_survival_missing,
-    extract_duration_column_lossless_kept, extract_event_column_kept, prepare_typed_weights,
+    extract_duration_column_lossless_kept, extract_event_column_kept,
+    materialize_raw_survival_design, materialize_raw_survival_dual_design, prepare_typed_weights,
     validate_formula_lossless_i64_excluding,
 };
 use crate::nonparametric::KaplanMeier;
 use crate::utils::{
     HALF_LN_2PI, SummarySpec, build_summary_table, build_wald_inference, check_design_full_rank,
     equilibrate_design, log_norm_cdf_deriv, log_norm_sf_deriv, resolve_col_names, serde_mat,
-    std_errors_from_vcov, symmetrize, validate_alpha, validate_design_survival,
+    std_errors_from_vcov, symmetrize, validate_alpha, validate_design_survival, vcov_is_full_rank,
 };
 
 /// Map equilibrated parameters and covariance back to original covariate coordinates via
@@ -3001,6 +3004,237 @@ impl TabularFit for AftFit {
             metrics.push(("Scale".to_owned(), self.scale));
         }
         metrics
+    }
+}
+
+impl AftFit {
+    /// Return the active covariance estimator tag (`Clustered`, `HC0`, or `Homoskedastic`).
+    #[must_use]
+    pub fn vcov_kind(&self) -> VcovKind {
+        if let Some(groups) = self.n_clusters {
+            VcovKind::Clustered {
+                groups,
+                small_sample_correction: false,
+            }
+        } else if self.robust {
+            VcovKind::HC0
+        } else {
+            VcovKind::Homoskedastic
+        }
+    }
+
+    /// Column index where covariate slope parameters `beta` begin inside `self.params`.
+    fn beta_param_offset(&self) -> usize {
+        if let Some(ref haz) = self.piecewise_log_hazards {
+            haz.len()
+        } else if self.intercept.is_some() {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Embed covariate matrix `x_cov` (shape `n x p_cov`) into full AFT parameter coordinates
+    /// matching `self.params` (`[intercept?, beta..., nuisance...]`), filling nuisance parameters
+    /// (`log(sigma)`, `q`, piecewise baseline log-hazards) with `0.0`.
+    fn embed_aft_design(&self, x_cov: MatRef<'_, f64>, include_intercept_ones: bool) -> Mat<f64> {
+        let n = x_cov.nrows();
+        let k = self.params.len();
+        let p_cov = self.coefficients.len();
+        let beta_off = self.beta_param_offset();
+        let mut full = Mat::<f64>::zeros(n, k);
+        if include_intercept_ones && self.intercept.is_some() && k > 0 {
+            for i in 0..n {
+                full[(i, 0)] = 1.0;
+            }
+        }
+        for j in 0..p_cov {
+            let dst_j = beta_off + j;
+            if dst_j < k {
+                for i in 0..n {
+                    full[(i, dst_j)] = x_cov[(i, j)];
+                }
+            }
+        }
+        full
+    }
+}
+
+impl HypothesisTarget for AftFit {
+    fn param_names(&self) -> &[String] {
+        &self.param_names
+    }
+
+    fn params(&self) -> &[f64] {
+        &self.params
+    }
+
+    fn vcov(&self) -> SoResult<MatRef<'_, f64>> {
+        Ok(self.vcov.as_ref())
+    }
+
+    fn vcov_kind(&self) -> VcovKind {
+        Self::vcov_kind(self)
+    }
+
+    fn weight_kind(&self) -> WeightKind {
+        self.weight_kind
+    }
+
+    fn residual_df(&self) -> Option<f64> {
+        None
+    }
+
+    fn is_full_rank(&self) -> bool {
+        vcov_is_full_rank(self.vcov.as_ref(), self.params.len())
+    }
+}
+
+impl SingleIndexPredictor for AftFit {
+    fn eval_link_hyperdual(&self, eta: HyperDual, scale: PredictScale) -> SoResult<HyperDual> {
+        match scale {
+            PredictScale::Link => Ok(eta),
+            PredictScale::Response => {
+                let hd = eta.exp();
+                if !hd.is_finite() {
+                    return Err(SoError::NumericalInstability(format!(
+                        "AftFit location exp(eta) overflowed at eta = {}",
+                        eta.val
+                    )));
+                }
+                Ok(hd)
+            }
+        }
+    }
+
+    fn formula_encoding(&self) -> Option<&FormulaEncoding> {
+        self.encoding.as_ref()
+    }
+
+    fn raw_predictor_names(&self) -> &[String] {
+        &self.col_names
+    }
+
+    fn materialize_design(
+        &self,
+        newdata: &TableView<'_>,
+        missing: MissingPolicy,
+        offset_override: Option<&[f64]>,
+    ) -> SoResult<SingleIndexDesign> {
+        missing.validate_for_estimation("AftFit::materialize_design")?;
+        let n_raw = newdata.nrows();
+        if n_raw == 0 {
+            return Err(SoError::InsufficientObservations {
+                context: "AftFit::materialize_design".to_owned(),
+                required: 1,
+                actual: 0,
+            });
+        }
+        if let Some(off) = offset_override {
+            if off.len() != n_raw {
+                return Err(SoError::DimensionMismatch {
+                    context: "offset override".to_owned(),
+                    expected: n_raw,
+                    actual: off.len(),
+                });
+            }
+            validate_finite_slice("offset", off)?;
+        }
+
+        let (x_cov, offset, kept_rows) = if let Some(enc) = &self.encoding {
+            let pred_enc = enc.predictor_only(false, offset_override.is_none());
+            let dm = pred_enc.transform_with_policy(newdata, missing)?;
+            let has_int = dm.col_names.first().is_some_and(|c| c == "(Intercept)");
+            let cov = if has_int {
+                let p_eff = dm.x.ncols().saturating_sub(1);
+                Mat::from_fn(dm.x.nrows(), p_eff, |i, j| dm.x[(i, j + 1)])
+            } else {
+                dm.x
+            };
+            let off = match offset_override {
+                Some(o) => Some(dm.kept_rows.iter().map(|&r| o[r]).collect()),
+                None => dm.offset,
+            };
+            (cov, off, dm.kept_rows)
+        } else {
+            materialize_raw_survival_design(&self.col_names, newdata, missing, offset_override)?
+        };
+
+        let x_full = self.embed_aft_design(x_cov.as_ref(), true);
+        Ok((x_full, offset, kept_rows))
+    }
+
+    fn materialize_dual_design(
+        &self,
+        newdata: &TableView<'_>,
+        var_name: &str,
+        missing: MissingPolicy,
+        offset_override: Option<&[f64]>,
+    ) -> SoResult<DualDesignEval> {
+        missing.validate_for_estimation("AftFit::materialize_dual_design")?;
+        let n_raw = newdata.nrows();
+        if n_raw == 0 {
+            return Err(SoError::InsufficientObservations {
+                context: "AftFit::materialize_dual_design".to_owned(),
+                required: 1,
+                actual: 0,
+            });
+        }
+        if let Some(off) = offset_override {
+            if off.len() != n_raw {
+                return Err(SoError::DimensionMismatch {
+                    context: "offset override".to_owned(),
+                    expected: n_raw,
+                    actual: off.len(),
+                });
+            }
+            validate_finite_slice("offset", off)?;
+        }
+
+        let (x_cov, dx_cov, offset, doffset, kept_rows) = if let Some(enc) = &self.encoding {
+            let pred_enc = enc.predictor_only(false, offset_override.is_none());
+            let eval = pred_enc.transform_dual_wrt(newdata, var_name, missing)?;
+            let has_int = eval.col_names.first().is_some_and(|c| c == "(Intercept)");
+            let (xc, dxc) = if has_int {
+                let n = eval.x.nrows();
+                let p_eff = eval.x.ncols().saturating_sub(1);
+                (
+                    Mat::from_fn(n, p_eff, |i, j| eval.x[(i, j + 1)]),
+                    Mat::from_fn(n, p_eff, |i, j| eval.dx[(i, j + 1)]),
+                )
+            } else {
+                (eval.x, eval.dx)
+            };
+            let (off, doff) = match offset_override {
+                Some(o) => (
+                    Some(eval.kept_rows.iter().map(|&r| o[r]).collect()),
+                    Some(vec![0.0; eval.kept_rows.len()]),
+                ),
+                None => (eval.offset, eval.doffset),
+            };
+            (xc, dxc, off, doff, eval.kept_rows)
+        } else {
+            let eval = materialize_raw_survival_dual_design(
+                &self.col_names,
+                newdata,
+                var_name,
+                missing,
+                offset_override,
+            )?;
+            (eval.x, eval.dx, eval.offset, eval.doffset, eval.kept_rows)
+        };
+
+        let x_full = self.embed_aft_design(x_cov.as_ref(), true);
+        let dx_full = self.embed_aft_design(dx_cov.as_ref(), false);
+        Ok(DualDesignEval {
+            x: x_full,
+            dx: dx_full,
+            col_names: self.param_names.clone(),
+            iv_endog: None,
+            offset,
+            doffset,
+            kept_rows,
+        })
     }
 }
 

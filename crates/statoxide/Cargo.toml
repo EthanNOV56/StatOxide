@@ -58,6 +58,7 @@ so-multivar = { workspace = true, optional = true }
 so-bayes = { workspace = true, optional = true }
 
 [dev-dependencies]
+indexmap.workspace = true
 serde_json.workspace = true
 
 [lints]

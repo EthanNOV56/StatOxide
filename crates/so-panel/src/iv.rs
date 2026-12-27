@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use so_autodiff::HyperDual;
 use so_core::{
     Alternative, CoefficientRow, ConfInt, FitDiagnostics, HacKernel, HypothesisTest, MissingPolicy,
     SoError, SoResult, SummaryTable, TableView, TabularFit, VcovKind, WeightKind, Weights,
@@ -19,6 +20,7 @@ use so_core::{
 };
 use so_dist::{ChiSquared, ContinuousDist, FisherF};
 use so_formula::{Factor, Formula, FormulaEncoding};
+use so_infer::{HypothesisTarget, PredictScale, SingleIndexPredictor};
 use so_linalg::{
     ColPivQrSolver, HdfeSpec, LuSolver, Mat, MatRef, NeumaierSum, ProductWorkspace, SvdSolver,
     SymEigSolver, col_ref_from_slice, col_to_vec, gram_xtwx, gram_xtx, group_sum_rows_coded,
@@ -40,7 +42,8 @@ use crate::utils::{
     is_fe_nested_in_cluster, mat_from_col_vecs, mat_to_col_vecs, normal_inference, quad_form,
     resolve_col_names, safe_dot, safe_gram_xtx, safe_norm_sq, serde_mat,
     solve_equilibrated_symmetric_lu, std_errors_from_vcov, symmetrize, t_inference, validate_alpha,
-    validate_panel_vcov_for_absorbed_fe, validate_panel_vcov_for_weights, wald_linear_test,
+    validate_panel_vcov_for_absorbed_fe, validate_panel_vcov_for_weights, vcov_is_full_rank,
+    wald_linear_test,
 };
 
 /// Instrumental-variables estimator family.
@@ -444,6 +447,58 @@ impl TabularFit for IvFit {
             ));
         }
         metrics
+    }
+}
+
+impl HypothesisTarget for IvFit {
+    fn param_names(&self) -> &[String] {
+        &self.col_names
+    }
+
+    fn params(&self) -> &[f64] {
+        &self.coefficients
+    }
+
+    fn vcov(&self) -> SoResult<MatRef<'_, f64>> {
+        Ok(self.vcov.as_ref())
+    }
+
+    fn vcov_kind(&self) -> VcovKind {
+        self.vcov_kind
+    }
+
+    fn weight_kind(&self) -> WeightKind {
+        self.weight_kind
+    }
+
+    fn residual_df(&self) -> Option<f64> {
+        self.df_t
+            .filter(|df| df.is_finite() && *df > 0.0)
+            .or_else(|| (self.df_resid.is_finite() && self.df_resid > 0.0).then_some(self.df_resid))
+    }
+
+    fn is_full_rank(&self) -> bool {
+        vcov_is_full_rank(self.vcov.as_ref(), self.coefficients.len())
+    }
+}
+
+impl SingleIndexPredictor for IvFit {
+    fn eval_link_hyperdual(&self, eta: HyperDual, scale: PredictScale) -> SoResult<HyperDual> {
+        match scale {
+            PredictScale::Response if self.absorbed_dof > 0 => Err(SoError::UnsupportedOperation(
+                "IvFit with absorbed fixed effects (absorbed_dof > 0) does not define level predictions on PredictScale::Response; use PredictScale::Link"
+                    .to_owned(),
+            )),
+            PredictScale::Response | PredictScale::Link => Ok(eta),
+        }
+    }
+
+    fn formula_encoding(&self) -> Option<&FormulaEncoding> {
+        self.encoding.as_ref()
+    }
+
+    fn include_iv_endog_in_predictors(&self) -> bool {
+        true
     }
 }
 

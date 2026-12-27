@@ -3,7 +3,7 @@
 //! Contains zero statistical algorithms: only audited Arrow C Data/Stream PyCapsule
 //! ingestion (`arrow_bridge`), zero-copy NumPy <-> `LinearSpan` marshaling (`numpy_bridge`),
 //! GIL release around native Rust compute, and submodule registrations for
-//! `special`, `dist`, `linalg`, `formula`, `optim`, `infer`, `stats`, `reg`, `panel`,
+//! `special`, `dist`, `linalg`, `formula`, `optim`, `infer`, `post`, `stats`, `reg`, `panel`,
 //! `tsa`, `learners`, `causal`, `survival`, `multivar`, and `bayes`.
 
 #![deny(unsafe_code)]
@@ -33,6 +33,7 @@ mod multivar;
 mod numpy_bridge;
 mod optim;
 mod panel;
+mod post;
 mod reg;
 mod result_common;
 mod special;
@@ -423,6 +424,7 @@ fn _core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     formula::register(py, m)?;
     optim::register(py, m)?;
     infer::register(py, m)?;
+    post::register(py, m)?;
     stats::register(py, m)?;
     reg::register(py, m)?;
     panel::register(py, m)?;

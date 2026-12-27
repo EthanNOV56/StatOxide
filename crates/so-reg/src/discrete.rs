@@ -5,11 +5,14 @@
 use std::cell::RefCell;
 
 use serde::{Deserialize, Serialize};
+use so_autodiff::HyperDual;
 use so_core::{
-    ConfInt, HypothesisTest, SoError, SoResult, SummaryTable, validate_finite_slice,
-    validate_non_negative,
+    ConfInt, HypothesisTest, SoError, SoResult, SummaryTable, VcovKind, WeightKind,
+    validate_finite_slice, validate_non_negative,
 };
 use so_dist::Bijector;
+use so_formula::FormulaEncoding;
+use so_infer::{HypothesisTarget, PredictScale, SingleIndexPredictor};
 use so_linalg::{
     CholeskySolver, ColPivQrSolver, Mat, MatRef, ProductWorkspace, SymEigSolver,
     accurate_mean_and_residuals, axpy, col_ref_from_slice, col_to_vec, dot, gram_xtwx, inf_norm,
@@ -154,6 +157,46 @@ impl BinaryChoiceFit {
             format!("{:.4e}", self.llr_test.p_value),
         ));
         tbl
+    }
+}
+
+impl HypothesisTarget for BinaryChoiceFit {
+    fn param_names(&self) -> &[String] {
+        self.glm.param_names()
+    }
+
+    fn params(&self) -> &[f64] {
+        self.glm.params()
+    }
+
+    fn vcov(&self) -> SoResult<MatRef<'_, f64>> {
+        self.glm.vcov()
+    }
+
+    fn vcov_kind(&self) -> VcovKind {
+        self.glm.vcov_kind()
+    }
+
+    fn weight_kind(&self) -> WeightKind {
+        self.glm.weight_kind()
+    }
+
+    fn residual_df(&self) -> Option<f64> {
+        self.glm.residual_df()
+    }
+
+    fn is_full_rank(&self) -> bool {
+        self.glm.is_full_rank()
+    }
+}
+
+impl SingleIndexPredictor for BinaryChoiceFit {
+    fn eval_link_hyperdual(&self, eta: HyperDual, scale: PredictScale) -> SoResult<HyperDual> {
+        self.glm.eval_link_hyperdual(eta, scale)
+    }
+
+    fn formula_encoding(&self) -> Option<&FormulaEncoding> {
+        self.glm.formula_encoding()
     }
 }
 
