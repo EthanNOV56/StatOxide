@@ -13,6 +13,8 @@
 //!   containers, and validated observation [`Weights`].
 //! - [`inference`] — unified [`HypothesisTest`], [`ConfInt`], [`VcovKind`], [`HacKernel`],
 //!   [`FitDiagnostics`], [`CoefficientRow`], and [`SummaryTable`] contracts with Serde support.
+//! - [`table`] — narrow [`TabularFit`] trait and multi-model publication [`ModelTable`] / [`etable`]
+//!   renderers (`Console`, `Markdown`, `Latex`, `Html`, `Typst`).
 //!
 //! # Example
 //!
@@ -56,6 +58,7 @@ pub mod error;
 pub mod inference;
 pub mod policy;
 pub mod rng;
+pub mod table;
 
 pub use data::{ColumnView, OwnedColumn, Table, TableView, WeightKind, Weights};
 pub use error::{SoError, SoResult};
@@ -68,6 +71,10 @@ pub use policy::{
     validate_positive, validate_probability,
 };
 pub use rng::SoRng;
+pub use table::{
+    FixedEffectsDisplay, InterceptPosition, ModelColumn, ModelTable, StarPreset, TableFormat,
+    TabularFit, UncertaintyDisplay, etable,
+};
 
 /// StatOxide workspace version string (SemVer, sourced from `Cargo.toml`).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

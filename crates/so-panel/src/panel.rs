@@ -10,11 +10,11 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use so_core::{
-    Alternative, ConfInt, FitDiagnostics, HacKernel, HypothesisTest, MissingPolicy, SoError,
-    SoResult, SummaryTable, TableView, VcovKind, WeightKind, Weights, validate_finite_slice,
-    validate_positive,
+    Alternative, CoefficientRow, ConfInt, FitDiagnostics, HacKernel, HypothesisTest, MissingPolicy,
+    SoError, SoResult, SummaryTable, TableView, TabularFit, VcovKind, WeightKind, Weights,
+    validate_finite_slice, validate_positive,
 };
-use so_formula::{Formula, FormulaEncoding};
+use so_formula::{Factor, Formula, FormulaEncoding};
 use so_infer::{CheckOutcome, Estimate, Rows, StageIdentity, UnverifiedAssumption, VerifiedCheck};
 use so_linalg::{
     ColPivQrSolver, HdfeResult, HdfeSpec, L2NormAccumulator, Mat, MatRef, ProductWorkspace,
@@ -359,17 +359,7 @@ impl FeOlsFit {
         self.prepared = Some(prepared);
     }
 
-    /// Recompute parameter covariance and $t$-inference degrees of freedom `(vcov, df_t)` under
-    /// an alternative [`PanelVcovSpec`] without re-running HDFE demeaning or QR factorization.
-    ///
-    /// Accepts cluster/time vectors aligned either to the original input rows (`self.n_obs_input`)
-    /// or directly to the active sample (`self.n_obs`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SoError`] if prepared state is unavailable (e.g. after deserialization), dimensions
-    /// mismatch, or the requested `Weights × PanelVcovSpec` combination is invalid.
-    pub fn recompute_vcov(&self, vcov: &PanelVcovSpec) -> SoResult<(Mat<f64>, f64)> {
+    fn recompute_vcov_inner(&self, vcov: &PanelVcovSpec) -> SoResult<(Mat<f64>, f64, VcovKind)> {
         let prepared = self.prepared.as_deref().ok_or_else(|| {
             SoError::UnsupportedOperation(
                 "FeOlsFit::recompute_vcov requires retained prepared HDFE state".to_owned(),
@@ -386,7 +376,51 @@ impl FeOlsFit {
                 .collect();
             vcov.subset(&active_indices, self.n_obs_input)?
         };
-        prepared.recompute_vcov_active(self, &active_vcov)
+        let (mat, df_t) = prepared.recompute_vcov_active(self, &active_vcov)?;
+        Ok((mat, df_t, active_vcov.to_vcov_kind()))
+    }
+
+    /// Recompute parameter covariance and $t$-inference degrees of freedom `(vcov, df_t)` under
+    /// an alternative [`PanelVcovSpec`] without re-running HDFE demeaning or QR factorization.
+    ///
+    /// Accepts cluster/time vectors aligned either to the original input rows (`self.n_obs_input`)
+    /// or directly to the active sample (`self.n_obs`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] if prepared state is unavailable (e.g. after deserialization), dimensions
+    /// mismatch, or the requested `Weights × PanelVcovSpec` combination is invalid.
+    pub fn recompute_vcov(&self, vcov: &PanelVcovSpec) -> SoResult<(Mat<f64>, f64)> {
+        let (mat, df_t, _) = self.recompute_vcov_inner(vcov)?;
+        Ok((mat, df_t))
+    }
+
+    /// Return a new [`FeOlsFit`] with covariance matrix, standard errors, $t$-statistics,
+    /// $p$-values, and confidence intervals recomputed under an alternative [`PanelVcovSpec`]
+    /// without re-running HDFE demeaning or QR factorization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] if prepared state is unavailable (e.g. after deserialization), dimensions
+    /// mismatch, or the requested `Weights × PanelVcovSpec` combination is invalid.
+    pub fn with_vcov(&self, vcov: &PanelVcovSpec) -> SoResult<Self> {
+        let (mat, df_t, vcov_kind) = self.recompute_vcov_inner(vcov)?;
+        let alpha = self
+            .conf_int
+            .first()
+            .map_or(0.05, |ci| (1.0 - ci.level).clamp(1e-12, 1.0 - 1e-12));
+        let std_errors = std_errors_from_vcov(mat.as_ref());
+        let (t_values, p_values, conf_int) =
+            t_inference(&self.coefficients, &std_errors, df_t, alpha)?;
+        let mut updated = self.clone();
+        updated.vcov = mat;
+        updated.vcov_kind = vcov_kind;
+        updated.df_t = df_t;
+        updated.std_errors = std_errors;
+        updated.t_values = t_values;
+        updated.p_values = p_values;
+        updated.conf_int = conf_int;
+        Ok(updated)
     }
     /// Return standardized [`FitDiagnostics`] including ADR-005 weight semantics and sample counts.
     #[must_use]
@@ -471,6 +505,86 @@ impl FeOlsFit {
             self.df_resid, self.df_t, self.connected_components
         )];
         build_summary_table("HDFE Panel OLS Results", metadata, &coefs, notes)
+    }
+}
+
+impl TabularFit for FeOlsFit {
+    fn model_label(&self) -> String {
+        if self.absorbed_dof == 0 && self.fe_group_counts.is_empty() {
+            if self.weight_kind != WeightKind::Uniform {
+                "WLS".to_owned()
+            } else {
+                "OLS".to_owned()
+            }
+        } else {
+            "FE-OLS".to_owned()
+        }
+    }
+
+    fn outcome_name(&self) -> Option<String> {
+        self.encoding
+            .as_ref()
+            .and_then(|enc| enc.lhs.as_ref())
+            .map(Factor::canonical_name)
+    }
+
+    fn coefficient_rows(&self) -> Vec<CoefficientRow> {
+        let p = self.coefficients.len();
+        (0..p)
+            .map(|j| CoefficientRow {
+                name: self.col_names[j].clone(),
+                estimate: self.coefficients[j],
+                std_error: self.std_errors[j],
+                statistic: self.t_values[j],
+                p_value: self.p_values[j],
+                conf_int: self.conf_int[j],
+            })
+            .collect()
+    }
+
+    fn vcov_kind(&self) -> VcovKind {
+        self.vcov_kind
+    }
+
+    fn fit_diagnostics(&self) -> FitDiagnostics {
+        let mut diag = self.diagnostics();
+        if self.absorbed_dof > 0 {
+            diag.r_squared = Some(self.overall_r2);
+            diag.adj_r_squared = None;
+        }
+        diag
+    }
+
+    fn absorbed_fixed_effects(&self) -> Vec<(String, usize)> {
+        if self.fe_group_counts.is_empty() {
+            return Vec::new();
+        }
+        if let Some(ref enc) = self.encoding
+            && enc.fe_specs.len() == self.fe_group_counts.len()
+        {
+            return enc
+                .fe_specs
+                .iter()
+                .zip(self.fe_group_counts.iter())
+                .map(|(fe, &cnt)| (fe.name.clone(), cnt))
+                .collect();
+        }
+        self.fe_group_counts
+            .iter()
+            .enumerate()
+            .map(|(idx, &cnt)| (format!("FE {}", idx + 1), cnt))
+            .collect()
+    }
+
+    fn extra_gof_metrics(&self) -> Vec<(String, f64)> {
+        if self.absorbed_dof > 0 {
+            vec![
+                ("Within R2".to_owned(), self.within_r2),
+                ("Adj. Within R2".to_owned(), self.adj_within_r2),
+            ]
+        } else {
+            Vec::new()
+        }
     }
 }
 

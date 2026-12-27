@@ -10,16 +10,22 @@
 //! - [`compute_confint_matrix`]: shared `(p, 2)` Student-$t$ / Normal confidence-interval builder.
 
 use numpy::PyArray1;
-use pyo3::exceptions::PyTypeError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyList};
-use so_core::{FitDiagnostics, SoError, SoResult, SummaryTable, WeightKind};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString};
+use so_core::{
+    FitDiagnostics, FixedEffectsDisplay, InterceptPosition, ModelColumn, SoError, SoResult,
+    StarPreset, SummaryTable, TableFormat, TabularFit, UncertaintyDisplay, WeightKind,
+    etable as core_etable,
+};
 use so_dist::{ContinuousDist, StudentT};
 use so_formula::FormulaEncoding;
 use so_linalg::Mat;
 use so_special::norm_isf;
 
 use crate::numpy_bridge::vec_f64_to_pyarray1;
+use crate::panel::{PyFeOlsResult, PyIvResult};
+use crate::reg::{PyGlmResult, PyLinearResult};
 use crate::so_err_to_py;
 
 /// Convert a [`WeightKind`] discriminant into its canonical lowercase Python label.
@@ -376,4 +382,469 @@ pub(crate) trait PyRichFit {
         let cols = self.build_tidy(py, true, 0.95)?;
         dict_to_pandas(py, &cols)
     }
+}
+
+/// Parsed refit-free covariance override passed to `statoxide.etable(..., vcov=...)`.
+#[derive(Clone)]
+pub(crate) struct ParsedVcovOverride<'py> {
+    pub(crate) vcov_kind: String,
+    pub(crate) clusters: Option<Bound<'py, PyAny>>,
+    pub(crate) max_lags: Option<usize>,
+    pub(crate) kernel: String,
+    pub(crate) small_sample_correction: Option<bool>,
+    pub(crate) time_ids: Option<Bound<'py, PyAny>>,
+    pub(crate) clip_psd: bool,
+    pub(crate) n_boot: Option<usize>,
+    pub(crate) seed: Option<u64>,
+}
+
+fn extract_strict_bool(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<bool> {
+    if !is_py_or_np_bool(obj) {
+        return Err(PyTypeError::new_err(format!("`{name}` must be a bool")));
+    }
+    obj.extract::<bool>()
+}
+
+fn parse_vcov_override<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Option<ParsedVcovOverride<'py>>> {
+    if obj.is_none() {
+        return Ok(None);
+    }
+    if let Ok(kind) = obj.extract::<String>() {
+        if kind.trim().is_empty() {
+            return Err(PyValueError::new_err("vcov kind string must not be empty"));
+        }
+        return Ok(Some(ParsedVcovOverride {
+            vcov_kind: kind,
+            clusters: None,
+            max_lags: None,
+            kernel: "bartlett".to_owned(),
+            small_sample_correction: None,
+            time_ids: None,
+            clip_psd: true,
+            n_boot: None,
+            seed: None,
+        }));
+    }
+    let Ok(dict) = obj.cast::<PyDict>() else {
+        return Err(PyTypeError::new_err(
+            "vcov override must be None, a string (e.g. 'hc3'), or a dict of vcov options",
+        ));
+    };
+
+    let mut vcov_kind: Option<String> = None;
+    let mut clusters: Option<Bound<'py, PyAny>> = None;
+    let mut max_lags: Option<usize> = None;
+    let mut max_lags_set = false;
+    let mut kernel: Option<String> = None;
+    let mut small_sample_correction: Option<bool> = None;
+    let mut ssc_set = false;
+    let mut time_ids: Option<Bound<'py, PyAny>> = None;
+    let mut clip_psd = true;
+    let mut n_boot: Option<usize> = None;
+    let mut seed: Option<u64> = None;
+
+    for (k_obj, v_obj) in dict.iter() {
+        let key = k_obj
+            .extract::<String>()
+            .map_err(|_| PyTypeError::new_err("vcov override dict keys must be strings"))?;
+        match key.as_str() {
+            "vcov_kind" | "kind" | "vcov" => {
+                if vcov_kind.is_some() {
+                    return Err(PyValueError::new_err(
+                        "vcov override dict specifies duplicate kind key ('vcov_kind'/'kind'/'vcov')",
+                    ));
+                }
+                let s = v_obj.extract::<String>().map_err(|_| {
+                    PyTypeError::new_err(format!("vcov override `{key}` must be a string"))
+                })?;
+                if s.trim().is_empty() {
+                    return Err(PyValueError::new_err(format!(
+                        "vcov override `{key}` must not be empty"
+                    )));
+                }
+                vcov_kind = Some(s);
+            }
+            "clusters" => {
+                if !v_obj.is_none() {
+                    clusters = Some(v_obj);
+                }
+            }
+            "max_lags" | "hac_lags" | "lags" => {
+                if max_lags_set {
+                    return Err(PyValueError::new_err(
+                        "vcov override dict specifies duplicate lags key ('max_lags'/'hac_lags'/'lags')",
+                    ));
+                }
+                max_lags_set = true;
+                max_lags = extract_opt_usize_no_bool(Some(&v_obj), &key)?;
+            }
+            "kernel" | "hac_kernel" => {
+                if kernel.is_some() {
+                    return Err(PyValueError::new_err(
+                        "vcov override dict specifies duplicate kernel key ('kernel'/'hac_kernel')",
+                    ));
+                }
+                if !v_obj.is_none() {
+                    kernel = Some(v_obj.extract::<String>().map_err(|_| {
+                        PyTypeError::new_err(format!("vcov override `{key}` must be a string"))
+                    })?);
+                }
+            }
+            "small_sample_correction" | "ssc" => {
+                if ssc_set {
+                    return Err(PyValueError::new_err(
+                        "vcov override dict specifies duplicate small_sample_correction/'ssc' key",
+                    ));
+                }
+                ssc_set = true;
+                if !v_obj.is_none() {
+                    small_sample_correction = Some(extract_strict_bool(&v_obj, &key)?);
+                }
+            }
+            "time_ids" => {
+                if !v_obj.is_none() {
+                    time_ids = Some(v_obj);
+                }
+            }
+            "clip_psd" => {
+                clip_psd = extract_strict_bool(&v_obj, "clip_psd")?;
+            }
+            "n_boot" => {
+                n_boot = extract_opt_usize_no_bool(Some(&v_obj), "n_boot")?;
+            }
+            "seed" => {
+                seed = extract_opt_u64_no_bool(Some(&v_obj), "seed")?;
+            }
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown vcov override key `{other}` (expected 'vcov_kind', 'clusters', 'max_lags', 'kernel', 'small_sample_correction', 'time_ids', 'clip_psd', 'n_boot', or 'seed')"
+                )));
+            }
+        }
+    }
+
+    let Some(vcov_kind) = vcov_kind else {
+        return Err(PyValueError::new_err(
+            "vcov override dict requires `'vcov_kind'` (or `'kind'` / `'vcov'`)",
+        ));
+    };
+
+    Ok(Some(ParsedVcovOverride {
+        vcov_kind,
+        clusters,
+        max_lags,
+        kernel: kernel.unwrap_or_else(|| "bartlett".to_owned()),
+        small_sample_correction,
+        time_ids,
+        clip_psd,
+        n_boot,
+        seed,
+    }))
+}
+
+fn resolve_per_model_vcov<'py>(
+    vcov: Option<&Bound<'py, PyAny>>,
+    n_models: usize,
+) -> PyResult<Vec<Option<ParsedVcovOverride<'py>>>> {
+    let Some(v_obj) = vcov else {
+        return Ok(vec![None; n_models]);
+    };
+    if v_obj.is_none() {
+        return Ok(vec![None; n_models]);
+    }
+    if v_obj.is_instance_of::<PyString>() || v_obj.is_instance_of::<PyDict>() {
+        let parsed = parse_vcov_override(v_obj)?;
+        return Ok(vec![parsed; n_models]);
+    }
+    if v_obj.is_instance_of::<PyBytes>() {
+        return Err(PyTypeError::new_err(
+            "vcov must be None, str, dict, or a sequence of per-model vcov specs, not bytes",
+        ));
+    }
+    let iter = v_obj.try_iter().map_err(|_| {
+        PyTypeError::new_err("vcov must be None, str, dict, or a sequence of per-model vcov specs")
+    })?;
+    let mut specs = Vec::with_capacity(n_models);
+    for item in iter {
+        let elem = item?;
+        specs.push(parse_vcov_override(&elem)?);
+    }
+    if specs.len() != n_models {
+        return Err(PyValueError::new_err(format!(
+            "per-model `vcov` sequence length ({}) must match number of models ({n_models})",
+            specs.len()
+        )));
+    }
+    Ok(specs)
+}
+
+#[derive(FromPyObject)]
+pub(crate) enum StarsArg {
+    Bool(bool),
+    Str(String),
+}
+
+impl Default for StarsArg {
+    fn default() -> Self {
+        Self::Str("default".to_owned())
+    }
+}
+
+fn parse_table_format(name: &str) -> PyResult<TableFormat> {
+    match name.to_ascii_lowercase().as_str() {
+        "console" | "text" | "plain" => Ok(TableFormat::Console),
+        "markdown" | "md" | "gfm" => Ok(TableFormat::Markdown),
+        "latex" | "tex" => Ok(TableFormat::Latex),
+        "html" => Ok(TableFormat::Html),
+        "typst" | "typ" => Ok(TableFormat::Typst),
+        other => Err(PyValueError::new_err(format!(
+            "invalid table format `{other}` (expected 'console', 'markdown', 'latex', 'html', or 'typst')"
+        ))),
+    }
+}
+
+fn parse_star_preset(arg: Option<StarsArg>) -> PyResult<StarPreset> {
+    match arg {
+        None | Some(StarsArg::Bool(false)) => Ok(StarPreset::None),
+        Some(StarsArg::Bool(true)) => Ok(StarPreset::RStats),
+        Some(StarsArg::Str(s)) => match s.to_ascii_lowercase().as_str() {
+            "default" | "r" | "r_stats" | "rstats" => Ok(StarPreset::RStats),
+            "econometrics" | "econ" | "fixest" | "stata" => Ok(StarPreset::Econometrics),
+            "none" | "off" | "false" => Ok(StarPreset::None),
+            other => Err(PyValueError::new_err(format!(
+                "invalid stars preset `{other}` (expected 'default', 'econometrics', 'none', bool, or None)"
+            ))),
+        },
+    }
+}
+
+fn parse_uncertainty_display(name: &str) -> PyResult<UncertaintyDisplay> {
+    match name.to_ascii_lowercase().as_str() {
+        "se" | "std_error" | "std_errors" | "stderr" => Ok(UncertaintyDisplay::StdError),
+        "stat" | "statistic" | "t" | "z" | "tstat" => Ok(UncertaintyDisplay::Statistic),
+        "ci" | "conf_int" | "confint" => Ok(UncertaintyDisplay::ConfInt),
+        "p" | "p_value" | "pvalue" | "pval" => Ok(UncertaintyDisplay::PValue),
+        other => Err(PyValueError::new_err(format!(
+            "invalid uncertainty display `{other}` (expected 'se', 'statistic', 'ci', or 'p_value')"
+        ))),
+    }
+}
+
+fn parse_intercept_position(name: &str) -> PyResult<InterceptPosition> {
+    match name.to_ascii_lowercase().as_str() {
+        "first" | "top" => Ok(InterceptPosition::First),
+        "last" | "bottom" => Ok(InterceptPosition::Last),
+        "as_seen" | "as-seen" | "preserve" | "none" => Ok(InterceptPosition::AsSeen),
+        other => Err(PyValueError::new_err(format!(
+            "invalid intercept_pos `{other}` (expected 'first', 'last', or 'as_seen')"
+        ))),
+    }
+}
+
+fn parse_fe_display(name: &str) -> PyResult<FixedEffectsDisplay> {
+    match name.to_ascii_lowercase().as_str() {
+        "checkmark" | "check" | "yes_no" | "yesno" => Ok(FixedEffectsDisplay::Check),
+        "count" | "groups" | "n_groups" => Ok(FixedEffectsDisplay::Count),
+        other => Err(PyValueError::new_err(format!(
+            "invalid fe_display `{other}` (expected 'checkmark' or 'count')"
+        ))),
+    }
+}
+
+fn is_supported_model_handle(obj: &Bound<'_, PyAny>) -> bool {
+    obj.is_instance_of::<PyLinearResult>()
+        || obj.is_instance_of::<PyGlmResult>()
+        || obj.is_instance_of::<PyFeOlsResult>()
+        || obj.is_instance_of::<PyIvResult>()
+}
+
+fn extract_model_handles<'py>(models: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    if is_supported_model_handle(models) {
+        return Ok(vec![models.clone()]);
+    }
+    if models.is_instance_of::<PyString>()
+        || models.is_instance_of::<PyBytes>()
+        || models.is_instance_of::<PyDict>()
+    {
+        return Err(PyTypeError::new_err(
+            "`models` must be a fitted model result or a sequence of fitted model results (LinearResult, GlmResult, FeOlsResult, IvResult)",
+        ));
+    }
+    let iter = models.try_iter().map_err(|_| {
+        PyTypeError::new_err(
+            "`models` must be a fitted model result or a sequence of fitted model results (LinearResult, GlmResult, FeOlsResult, IvResult)",
+        )
+    })?;
+    let mut out = Vec::new();
+    for item in iter {
+        out.push(item?);
+    }
+    Ok(out)
+}
+
+fn extract_notes_arg(notes: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<String>> {
+    let Some(obj) = notes else {
+        return Ok(Vec::new());
+    };
+    if obj.is_none() {
+        return Ok(Vec::new());
+    }
+    if let Ok(single) = obj.extract::<String>() {
+        return Ok(vec![single]);
+    }
+    if obj.is_instance_of::<PyBytes>() || obj.is_instance_of::<PyDict>() {
+        return Err(PyTypeError::new_err(
+            "`notes` must be a string or a sequence of strings",
+        ));
+    }
+    let iter = obj
+        .try_iter()
+        .map_err(|_| PyTypeError::new_err("`notes` must be a string or a sequence of strings"))?;
+    let mut out = Vec::new();
+    for item in iter {
+        let elem = item?;
+        let s = elem
+            .extract::<String>()
+            .map_err(|_| PyTypeError::new_err("each element in `notes` must be a string"))?;
+        out.push(s);
+    }
+    Ok(out)
+}
+
+fn model_to_column(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    vcov_override: Option<&ParsedVcovOverride<'_>>,
+) -> PyResult<ModelColumn> {
+    if let Ok(lin) = obj.extract::<PyRef<'_, PyLinearResult>>() {
+        return lin.to_model_column(py, vcov_override);
+    }
+    if let Ok(glm) = obj.extract::<PyRef<'_, PyGlmResult>>() {
+        return glm.to_model_column(py, vcov_override);
+    }
+    if let Ok(fe) = obj.extract::<PyRef<'_, PyFeOlsResult>>() {
+        return fe.to_model_column(py, vcov_override);
+    }
+    if let Ok(iv) = obj.extract::<PyRef<'_, PyIvResult>>() {
+        return iv.to_model_column(py, vcov_override);
+    }
+    let ty = obj
+        .get_type()
+        .name()
+        .map(|s| s.to_string())
+        .unwrap_or_else(|_| "unknown".to_owned());
+    Err(PyTypeError::new_err(format!(
+        "etable() expected LinearResult, GlmResult, FeOlsResult, or IvResult, got `{ty}`"
+    )))
+}
+
+/// Render a side-by-side multi-model publication table (`etable`) across one or more fitted
+/// models (`LinearResult`, `GlmResult`, `FeOlsResult`, `IvResult`) in console, Markdown, LaTeX,
+/// HTML, or Typst format, with optional refit-free covariance switching.
+#[pyfunction]
+#[pyo3(signature = (
+    models,
+    *,
+    names = None,
+    title = None,
+    fmt = "console",
+    stars = Some(StarsArg::default()),
+    uncertainty = "se",
+    digits = None,
+    vcov = None,
+    keep = None,
+    drop = None,
+    rename = None,
+    notes = None,
+    intercept_pos = "first",
+    fe_display = "checkmark",
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches public statoxide.etable publication-table keyword API"
+)]
+pub(crate) fn etable<'py>(
+    py: Python<'py>,
+    models: &Bound<'py, PyAny>,
+    names: Option<Vec<String>>,
+    title: Option<String>,
+    fmt: &str,
+    stars: Option<StarsArg>,
+    uncertainty: &str,
+    digits: Option<&Bound<'py, PyAny>>,
+    vcov: Option<&Bound<'py, PyAny>>,
+    keep: Option<Vec<String>>,
+    drop: Option<Vec<String>>,
+    rename: Option<&Bound<'py, PyDict>>,
+    notes: Option<&Bound<'py, PyAny>>,
+    intercept_pos: &str,
+    fe_display: &str,
+) -> PyResult<String> {
+    let table_fmt = parse_table_format(fmt)?;
+    let star_preset = parse_star_preset(stars)?;
+    let unc_display = parse_uncertainty_display(uncertainty)?;
+    let digits_val = extract_opt_usize_no_bool(digits, "digits")?.unwrap_or(4);
+    let intercept_position = parse_intercept_position(intercept_pos)?;
+    let fe_style = parse_fe_display(fe_display)?;
+    let note_list = extract_notes_arg(notes)?;
+
+    let rename_pairs: Vec<(String, String)> = match rename {
+        Some(dict) => {
+            let mut pairs = Vec::with_capacity(dict.len());
+            for (k, v) in dict.iter() {
+                let ks = k
+                    .extract::<String>()
+                    .map_err(|_| PyTypeError::new_err("`rename` keys must be strings"))?;
+                let vs = v
+                    .extract::<String>()
+                    .map_err(|_| PyTypeError::new_err("`rename` values must be strings"))?;
+                pairs.push((ks, vs));
+            }
+            pairs
+        }
+        None => Vec::new(),
+    };
+
+    let handles = extract_model_handles(models)?;
+    if handles.is_empty() {
+        let _ = core_etable(&[]).map_err(so_err_to_py)?;
+    }
+
+    let vcov_overrides = resolve_per_model_vcov(vcov, handles.len())?;
+    let mut columns = Vec::with_capacity(handles.len());
+    for (handle, ov) in handles.iter().zip(vcov_overrides.iter()) {
+        columns.push(model_to_column(py, handle, ov.as_ref())?);
+    }
+
+    let col_refs: Vec<&dyn TabularFit> = columns.iter().map(|c| c as &dyn TabularFit).collect();
+    let mut table = core_etable(&col_refs).map_err(so_err_to_py)?;
+    table = table
+        .with_digits(digits_val)
+        .map_err(so_err_to_py)?
+        .with_stars(star_preset)
+        .with_uncertainty(unc_display)
+        .with_intercept_position(intercept_position)
+        .with_fe_display(fe_style);
+
+    if let Some(ref model_names) = names {
+        let refs: Vec<&str> = model_names.iter().map(String::as_str).collect();
+        table = table.with_model_names(&refs).map_err(so_err_to_py)?;
+    }
+    if let Some(t) = title {
+        table = table.with_title(t);
+    }
+    if let Some(k) = keep {
+        table = table.with_keep(k);
+    }
+    if let Some(d) = drop {
+        table = table.with_drop(d);
+    }
+    if !rename_pairs.is_empty() {
+        table = table.with_rename(rename_pairs);
+    }
+    for note in note_list {
+        table = table.with_note(note);
+    }
+
+    Ok(py.detach(|| table.render(table_fmt)))
 }

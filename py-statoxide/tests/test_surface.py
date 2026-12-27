@@ -168,6 +168,7 @@ def test_three_place_surface_sync() -> None:
     assert init_all == {
         "StatOxideError",
         "SummaryTable",
+        "etable",
         "version",
         "ingest_table_summary",
         *EXPECTED_SUBMODULES,

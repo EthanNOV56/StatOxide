@@ -13,7 +13,7 @@ use numpy::{PyArray1, PyArray2, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
-use so_core::{HacKernel, MissingPolicy, Table, VcovKind, WeightKind};
+use so_core::{HacKernel, MissingPolicy, ModelColumn, Table, VcovKind, WeightKind};
 use so_formula::Formula;
 use so_linalg::{Mat, MatRef, col_to_vec};
 use so_optim::{CoordinateDescentConfig, GramSufficientStats, IpmConfig, OptimConfig};
@@ -39,7 +39,7 @@ use crate::numpy_bridge::{
     vec_usize_to_pyarray1, vec_vec_f64_to_pyarray2,
 };
 use crate::result_common::{
-    PyRichFit, PySummaryTable, compute_confint_matrix, extract_opt_u64_no_bool,
+    ParsedVcovOverride, PyRichFit, PySummaryTable, compute_confint_matrix, extract_opt_u64_no_bool,
     extract_opt_usize_no_bool, predictor_only_encoding, weight_kind_label,
 };
 use crate::{
@@ -754,7 +754,7 @@ fn retain_matrix_sample(
 /// Frozen linear regression result handle returned by `fit_ols`, `fit_ols_formula`,
 /// `fit_wls`, and `fit_gls`.
 #[pyclass(frozen, name = "LinearResult", module = "statoxide.reg")]
-struct PyLinearResult {
+pub(crate) struct PyLinearResult {
     fit: LinearFit,
     x_retained: Option<Mat<f64>>,
     kept_rows: Option<Vec<usize>>,
@@ -825,12 +825,12 @@ impl PyRichFit for PyLinearResult {
 impl PyLinearResult {
     #[allow(
         clippy::too_many_arguments,
-        reason = "shared refit-free covariance helper for LinearResult.vcov and LinearResult.confint"
+        reason = "shared refit-free covariance helper for LinearResult.vcov, confint, and etable"
     )]
-    fn compute_vcov_mat(
+    fn with_vcov_fit(
         &self,
         py: Python<'_>,
-        vcov_kind: Option<&str>,
+        vcov_kind: &str,
         clusters: Option<&Bound<'_, PyAny>>,
         max_lags: Option<usize>,
         kernel: &str,
@@ -839,21 +839,7 @@ impl PyLinearResult {
         clip_psd: bool,
         n_boot: Option<usize>,
         seed: Option<u64>,
-    ) -> PyResult<Mat<f64>> {
-        let Some(kind_str) = vcov_kind else {
-            if clusters.is_some()
-                || max_lags.is_some()
-                || time_ids.is_some()
-                || n_boot.is_some()
-                || seed.is_some()
-                || small_sample_correction.is_some()
-            {
-                return Err(PyValueError::new_err(
-                    "clusters, max_lags, time_ids, small_sample_correction, n_boot, and seed require `vcov_kind` to be specified",
-                ));
-            }
-            return Ok(self.fit.vcov.clone());
-        };
+    ) -> PyResult<LinearFit> {
         if self.is_gls {
             return Err(PyValueError::new_err(
                 "refit-free vcov() recomputation with a different `vcov_kind` is not supported on GLS fits; pass `vcov_kind` to `fit_gls` directly",
@@ -885,7 +871,7 @@ impl PyLinearResult {
         let n_groups = count_first_way_groups(cluster_ways.as_deref());
         let hac_k = parse_hac_kernel(kernel)?;
         let kind = parse_vcov_kind(
-            kind_str,
+            vcov_kind,
             hac_k,
             max_lags,
             n_groups,
@@ -893,7 +879,7 @@ impl PyLinearResult {
             n_boot.unwrap_or(500),
             seed.unwrap_or(42),
         )?;
-        py.detach(|| -> so_core::SoResult<Mat<f64>> {
+        py.detach(|| -> so_core::SoResult<LinearFit> {
             let mut ways_refs = Vec::new();
             let mut req = build_linear_vcov_request(
                 kind,
@@ -904,10 +890,80 @@ impl PyLinearResult {
                 clip_psd,
             )?;
             req.df_resid = self.fit.df_resid;
-            let updated = self.fit.with_vcov(x_ret.as_ref(), &req)?;
-            Ok(updated.vcov)
+            self.fit.with_vcov(x_ret.as_ref(), &req)
         })
         .map_err(so_err_to_py)
+    }
+
+    pub(crate) fn to_model_column(
+        &self,
+        py: Python<'_>,
+        vcov_override: Option<&ParsedVcovOverride<'_>>,
+    ) -> PyResult<ModelColumn> {
+        match vcov_override {
+            None => Ok(ModelColumn::from_fit(&self.fit)),
+            Some(ov) => {
+                let updated = self.with_vcov_fit(
+                    py,
+                    &ov.vcov_kind,
+                    ov.clusters.as_ref(),
+                    ov.max_lags,
+                    &ov.kernel,
+                    ov.small_sample_correction,
+                    ov.time_ids.as_ref(),
+                    ov.clip_psd,
+                    ov.n_boot,
+                    ov.seed,
+                )?;
+                Ok(ModelColumn::from_fit(&updated))
+            }
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared refit-free covariance helper for LinearResult.vcov and LinearResult.confint"
+    )]
+    fn compute_vcov_mat(
+        &self,
+        py: Python<'_>,
+        vcov_kind: Option<&str>,
+        clusters: Option<&Bound<'_, PyAny>>,
+        max_lags: Option<usize>,
+        kernel: &str,
+        small_sample_correction: Option<bool>,
+        time_ids: Option<&Bound<'_, PyAny>>,
+        clip_psd: bool,
+        n_boot: Option<usize>,
+        seed: Option<u64>,
+    ) -> PyResult<Mat<f64>> {
+        let Some(kind_str) = vcov_kind else {
+            if clusters.is_some()
+                || max_lags.is_some()
+                || time_ids.is_some()
+                || n_boot.is_some()
+                || seed.is_some()
+                || small_sample_correction.is_some()
+            {
+                return Err(PyValueError::new_err(
+                    "clusters, max_lags, time_ids, small_sample_correction, n_boot, and seed require `vcov_kind` to be specified",
+                ));
+            }
+            return Ok(self.fit.vcov.clone());
+        };
+        let updated = self.with_vcov_fit(
+            py,
+            kind_str,
+            clusters,
+            max_lags,
+            kernel,
+            small_sample_correction,
+            time_ids,
+            clip_psd,
+            n_boot,
+            seed,
+        )?;
+        Ok(updated.vcov)
     }
 }
 
@@ -1318,7 +1374,7 @@ impl PyLinearResult {
 
 /// Frozen Generalized Linear Model result handle returned by `fit_glm` and `fit_glm_formula`.
 #[pyclass(frozen, name = "GlmResult", module = "statoxide.reg")]
-struct PyGlmResult {
+pub(crate) struct PyGlmResult {
     fit: GlmFit,
     x_retained: Mat<f64>,
     y_retained: Vec<f64>,
@@ -1391,6 +1447,94 @@ impl PyRichFit for PyGlmResult {
 impl PyGlmResult {
     #[allow(
         clippy::too_many_arguments,
+        reason = "shared refit-free covariance helper for GlmResult.vcov, confint, and etable"
+    )]
+    fn with_vcov_fit(
+        &self,
+        py: Python<'_>,
+        vcov_kind: &str,
+        clusters: Option<&Bound<'_, PyAny>>,
+        max_lags: Option<usize>,
+        kernel: &str,
+        small_sample_correction: Option<bool>,
+        time_ids: Option<&Bound<'_, PyAny>>,
+        clip_psd: bool,
+        n_boot: Option<usize>,
+        seed: Option<u64>,
+    ) -> PyResult<GlmFit> {
+        let cluster_ways = match clusters {
+            Some(c) => Some(align_postfit_clusters(
+                extract_cluster_ways(c)?,
+                self.fit.n_obs,
+                self.fit.n_obs_raw,
+                self.kept_rows.as_deref(),
+            )),
+            None => None,
+        };
+        let tids = match time_ids {
+            Some(t) => Some(align_postfit_time_ids(
+                extract_usize_vec(t)?,
+                self.fit.n_obs,
+                self.fit.n_obs_raw,
+                self.kept_rows.as_deref(),
+            )),
+            None => None,
+        };
+        let n_groups = count_first_way_groups(cluster_ways.as_deref());
+        let hac_k = parse_hac_kernel(kernel)?;
+        let kind = parse_vcov_kind(
+            vcov_kind,
+            hac_k,
+            max_lags,
+            n_groups,
+            small_sample_correction,
+            n_boot.unwrap_or(500),
+            seed.unwrap_or(42),
+        )?;
+        py.detach(|| -> so_core::SoResult<GlmFit> {
+            let mut ways_refs = Vec::new();
+            let mut req = build_linear_vcov_request(
+                kind,
+                cluster_ways.as_deref(),
+                &mut ways_refs,
+                tids.as_deref(),
+                max_lags,
+                clip_psd,
+            )?;
+            req.df_resid = self.fit.df_resid;
+            self.fit
+                .with_vcov(self.x_retained.as_ref(), &self.y_retained, &req)
+        })
+        .map_err(so_err_to_py)
+    }
+
+    pub(crate) fn to_model_column(
+        &self,
+        py: Python<'_>,
+        vcov_override: Option<&ParsedVcovOverride<'_>>,
+    ) -> PyResult<ModelColumn> {
+        match vcov_override {
+            None => Ok(ModelColumn::from_fit(&self.fit)),
+            Some(ov) => {
+                let updated = self.with_vcov_fit(
+                    py,
+                    &ov.vcov_kind,
+                    ov.clusters.as_ref(),
+                    ov.max_lags,
+                    &ov.kernel,
+                    ov.small_sample_correction,
+                    ov.time_ids.as_ref(),
+                    ov.clip_psd,
+                    ov.n_boot,
+                    ov.seed,
+                )?;
+                Ok(ModelColumn::from_fit(&updated))
+            }
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
         reason = "shared refit-free covariance helper for GlmResult.vcov and GlmResult.confint"
     )]
     fn compute_vcov_mat(
@@ -1420,52 +1564,19 @@ impl PyGlmResult {
             }
             return Ok(self.fit.vcov.clone());
         };
-        let cluster_ways = match clusters {
-            Some(c) => Some(align_postfit_clusters(
-                extract_cluster_ways(c)?,
-                self.fit.n_obs,
-                self.fit.n_obs_raw,
-                self.kept_rows.as_deref(),
-            )),
-            None => None,
-        };
-        let tids = match time_ids {
-            Some(t) => Some(align_postfit_time_ids(
-                extract_usize_vec(t)?,
-                self.fit.n_obs,
-                self.fit.n_obs_raw,
-                self.kept_rows.as_deref(),
-            )),
-            None => None,
-        };
-        let n_groups = count_first_way_groups(cluster_ways.as_deref());
-        let hac_k = parse_hac_kernel(kernel)?;
-        let kind = parse_vcov_kind(
+        let updated = self.with_vcov_fit(
+            py,
             kind_str,
-            hac_k,
+            clusters,
             max_lags,
-            n_groups,
+            kernel,
             small_sample_correction,
-            n_boot.unwrap_or(500),
-            seed.unwrap_or(42),
+            time_ids,
+            clip_psd,
+            n_boot,
+            seed,
         )?;
-        py.detach(|| -> so_core::SoResult<Mat<f64>> {
-            let mut ways_refs = Vec::new();
-            let mut req = build_linear_vcov_request(
-                kind,
-                cluster_ways.as_deref(),
-                &mut ways_refs,
-                tids.as_deref(),
-                max_lags,
-                clip_psd,
-            )?;
-            req.df_resid = self.fit.df_resid;
-            let updated = self
-                .fit
-                .with_vcov(self.x_retained.as_ref(), &self.y_retained, &req)?;
-            Ok(updated.vcov)
-        })
-        .map_err(so_err_to_py)
+        Ok(updated.vcov)
     }
 }
 

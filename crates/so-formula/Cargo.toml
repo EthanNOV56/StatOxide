@@ -15,6 +15,7 @@ keywords = ["formula", "wilkinson", "splines", "design-matrix", "statistics"]
 [dependencies]
 indexmap.workspace = true
 serde.workspace = true
+so-autodiff.workspace = true
 so-core.workspace = true
 so-linalg.workspace = true
 

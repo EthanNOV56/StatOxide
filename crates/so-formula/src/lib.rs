@@ -25,6 +25,7 @@
 
 pub mod ast;
 pub mod contrasts;
+pub mod dual;
 pub mod matrix;
 pub mod parser;
 pub mod splines;
@@ -34,6 +35,7 @@ pub use ast::{
     RandomEffectTerm, Term, UnaryArithOp,
 };
 pub use contrasts::{ContrastKind, contrast_column_names, contrast_matrix};
+pub use dual::DualDesignEval;
 pub use matrix::{
     CategoricalState, DesignMatrix, EncodedBlock, EncodedCategorical, EncodedFactor,
     EncodedFixedEffect, EncodedRandomEffect, EncodedTerm, FittedTransform, FormulaEncoding,

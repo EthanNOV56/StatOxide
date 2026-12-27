@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
+use so_autodiff::Dual;
 use so_core::{
     ColumnView, MissingPolicy, SoError, SoResult, TableView, validate_finite_slice,
     validate_non_empty,
@@ -17,6 +18,7 @@ use crate::ast::{
     ArithExpr, ArithOp, ContrastRef, ContrastSpec, Factor, Formula, FormulaExpr, Term, UnaryArithOp,
 };
 use crate::contrasts::{ContrastKind, contrast_column_names, contrast_table_row_major};
+use crate::dual::{DualDesignEval, transform_encoding_dual_wrt};
 use crate::parser::expand_formula_expr;
 use crate::splines::{BSplineBasis, NaturalSplineBasis};
 
@@ -170,6 +172,56 @@ impl PolyState {
         if row.iter().any(|v| v.is_nan()) {
             return Err(SoError::InvalidInput(format!(
                 "{context} produced NaN from finite input {x} at row {row_idx}"
+            )));
+        }
+        Ok(row)
+    }
+
+    /// Evaluate this polynomial basis and its exact first derivative at a single [`Dual`] scalar
+    /// (covering both raw powers and the three-term Forsythe/Lanczos orthogonal recurrence).
+    pub(crate) fn eval_dual_scalar_checked(
+        &self,
+        x: Dual,
+        context: &str,
+        row_idx: usize,
+    ) -> SoResult<Vec<Dual>> {
+        let row: Vec<Dual> = if self.raw {
+            (1..=self.degree).map(|d| x.powi(d as i32)).collect()
+        } else {
+            let xc = x - Dual::constant(self.mean);
+            let mut out = Vec::with_capacity(self.degree);
+            let mut z_prev = Dual::constant(0.0);
+            let mut z_curr = Dual::constant(1.0);
+            for k in 0..self.degree {
+                let z_next = if k == 0 {
+                    (xc - Dual::constant(self.alpha[0])) * z_curr
+                } else {
+                    (xc - Dual::constant(self.alpha[k])) * z_curr
+                        - z_prev * (self.norm2[k] / self.norm2[k - 1])
+                };
+                out.push(z_next / self.norm2[k + 1].sqrt());
+                z_prev = z_curr;
+                z_curr = z_next;
+            }
+            out
+        };
+
+        if row.iter().any(|d| d.val.is_infinite()) {
+            return Err(SoError::NonFiniteInput {
+                name: context.to_owned(),
+                index: row_idx,
+            });
+        }
+        if row.iter().any(|d| d.val.is_nan()) {
+            return Err(SoError::InvalidInput(format!(
+                "{context} produced NaN from finite input {} at row {row_idx}",
+                x.val
+            )));
+        }
+        if row.iter().any(|d| !d.deriv.is_finite()) {
+            return Err(SoError::NumericalInstability(format!(
+                "{context} derivative overflowed or became non-finite from input {} at row {row_idx}",
+                x.val
             )));
         }
         Ok(row)
@@ -343,6 +395,60 @@ impl FormulaEncoding {
     #[must_use]
     pub fn col_names(&self) -> &[String] {
         &self.main.col_names
+    }
+
+    /// Return a predictor-only clone of this encoding suitable for out-of-sample prediction
+    /// and post-estimation (`lhs`, `fe_specs`, `iv_instruments`, and `random_effects` are cleared;
+    /// `iv_endog` and `offsets` are retained only when requested).
+    #[must_use]
+    pub fn predictor_only(&self, include_iv_endog: bool, include_offsets: bool) -> Self {
+        Self {
+            raw: self.raw.clone(),
+            lhs: None,
+            dot_vars: self.dot_vars.clone(),
+            main: self.main.clone(),
+            fe_specs: Vec::new(),
+            iv_endog: if include_iv_endog {
+                self.iv_endog.clone()
+            } else {
+                None
+            },
+            iv_instruments: None,
+            random_effects: Vec::new(),
+            offsets: if include_offsets {
+                self.offsets.clone()
+            } else {
+                Vec::new()
+            },
+            categorical_levels: self.categorical_levels.clone(),
+            transforms: self.transforms.clone(),
+            missing_policy: self.missing_policy,
+        }
+    }
+
+    /// Evaluate the predictor design matrix `X` and its exact partial derivative `∂X / ∂var_name`
+    /// (plus `offset` and `∂offset / ∂var_name` when offsets are present) using forward-mode
+    /// [`Dual`] arithmetic from `so-autodiff`.
+    ///
+    /// Strictly predictor-only: `lhs`, `fe_specs`, `iv_instruments`, and `random_effects` never
+    /// participate or omit rows. Any `±Inf` in referenced predictor or offset columns fails
+    /// unconditionally with [`SoError::NonFiniteInput`], and [`MissingPolicy::Propagate`] is
+    /// rejected with [`SoError::InvalidInput`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if `missing` is [`MissingPolicy::Propagate`], `var_name`
+    /// is categorical/boolean or absent from formula predictors/offsets, or a non-differentiable
+    /// kink (`abs(0)`, `sqrt(0)`, `u^p` with `p < 1` at `0`, or B-spline knot multiplicity
+    /// `>= degree`) is encountered; returns [`SoError::NonFiniteInput`] on non-finite inputs or
+    /// overflows; returns [`SoError::NumericalInstability`] if a derivative overflows.
+    pub fn transform_dual_wrt(
+        &self,
+        table: &TableView<'_>,
+        var_name: &str,
+        missing: MissingPolicy,
+    ) -> SoResult<DualDesignEval> {
+        transform_encoding_dual_wrt(self, table, var_name, missing)
     }
 
     /// Transform a new [`TableView`] using this fitted encoding and its recorded [`MissingPolicy`].
@@ -1065,7 +1171,7 @@ fn build_dot_addition_ast(dot_vars: &[String]) -> SoResult<FormulaExpr> {
         })
 }
 
-type LabelData = (Vec<Option<String>>, Option<Vec<String>>);
+pub(crate) type LabelData = (Vec<Option<String>>, Option<Vec<String>>);
 
 struct RawGroupLabels {
     name: String,
@@ -1261,7 +1367,9 @@ fn compute_raw_numeric_factor_with_scale(
     }
 }
 
-fn column_to_f64_vec(table: &TableView<'_>, name: &str) -> SoResult<Vec<f64>> {
+pub(crate) fn column_to_f64_vec(table: &TableView<'_>, name: &str) -> SoResult<Vec<f64>> {
+    const MAX_EXACT_F64_INT: u64 = 1_u64 << 53;
+
     let col = table.column(name)?;
     match col {
         ColumnView::F64(s) => {
@@ -1275,7 +1383,18 @@ fn column_to_f64_vec(table: &TableView<'_>, name: &str) -> SoResult<Vec<f64>> {
             }
             Ok(s.to_vec())
         }
-        ColumnView::I64(s) => Ok(s.iter().map(|&v| v as f64).collect()),
+        ColumnView::I64(s) => {
+            let mut out = Vec::with_capacity(s.len());
+            for (idx, &v) in s.iter().enumerate() {
+                if v.unsigned_abs() > MAX_EXACT_F64_INT {
+                    return Err(SoError::InvalidInput(format!(
+                        "numeric column `{name}` integer value {v} at row {idx} exceeds lossless f64 integer range ±2^53"
+                    )));
+                }
+                out.push(v as f64);
+            }
+            Ok(out)
+        }
         ColumnView::Bool(s) => Ok(s.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect()),
         ColumnView::Categorical { .. } => Err(SoError::InvalidInput(format!(
             "column `{name}` is categorical and cannot be used in a numeric expression"
@@ -1283,7 +1402,11 @@ fn column_to_f64_vec(table: &TableView<'_>, name: &str) -> SoResult<Vec<f64>> {
     }
 }
 
-fn eval_arith_expr(expr: &ArithExpr, table: &TableView<'_>, nrows: usize) -> SoResult<Vec<f64>> {
+pub(crate) fn eval_arith_expr(
+    expr: &ArithExpr,
+    table: &TableView<'_>,
+    nrows: usize,
+) -> SoResult<Vec<f64>> {
     Ok(eval_arith_expr_guarded(expr, table, nrows)?.values)
 }
 
@@ -1394,7 +1517,7 @@ fn eval_arith_expr_guarded(
     }
 }
 
-fn eval_lag_vec(values: &[f64], k: usize) -> Vec<f64> {
+pub(crate) fn eval_lag_vec(values: &[f64], k: usize) -> Vec<f64> {
     let n = values.len();
     let mut out = vec![f64::NAN; n];
     if k < n {
@@ -1403,7 +1526,7 @@ fn eval_lag_vec(values: &[f64], k: usize) -> Vec<f64> {
     out
 }
 
-fn eval_diff_vec(values: &[f64], k: usize, name: &str) -> SoResult<Vec<f64>> {
+pub(crate) fn eval_diff_vec(values: &[f64], k: usize, name: &str) -> SoResult<Vec<f64>> {
     let mut curr = values.to_vec();
     let n = curr.len();
     for _ in 0..k {
@@ -1424,7 +1547,7 @@ fn eval_diff_vec(values: &[f64], k: usize, name: &str) -> SoResult<Vec<f64>> {
 }
 
 /// Convert any column type into optional per-row string labels plus optional declared level order.
-fn column_to_labels(table: &TableView<'_>, name: &str) -> SoResult<LabelData> {
+pub(crate) fn column_to_labels(table: &TableView<'_>, name: &str) -> SoResult<LabelData> {
     let col = table.column(name)?;
     match col {
         ColumnView::Categorical { codes, levels } => {
@@ -1547,7 +1670,7 @@ fn eval_group_labels_with_declared(
     Ok((combined, None))
 }
 
-fn apply_numeric_validity(
+pub(crate) fn apply_numeric_validity(
     name: &str,
     values: &[f64],
     valid: &mut [bool],
@@ -1625,7 +1748,7 @@ fn apply_auxiliary_validity(
     Ok(())
 }
 
-fn apply_label_validity(
+pub(crate) fn apply_label_validity(
     name: &str,
     labels: &[Option<String>],
     valid: &mut [bool],
@@ -1648,7 +1771,7 @@ fn apply_label_validity(
     Ok(())
 }
 
-fn finalize_kept_rows(
+pub(crate) fn finalize_kept_rows(
     valid: &[bool],
     missing: MissingPolicy,
     context: &str,

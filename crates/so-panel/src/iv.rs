@@ -13,12 +13,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{
-    Alternative, ConfInt, FitDiagnostics, HacKernel, HypothesisTest, MissingPolicy, SoError,
-    SoResult, SummaryTable, TableView, VcovKind, WeightKind, Weights, validate_finite_slice,
-    validate_positive,
+    Alternative, CoefficientRow, ConfInt, FitDiagnostics, HacKernel, HypothesisTest, MissingPolicy,
+    SoError, SoResult, SummaryTable, TableView, TabularFit, VcovKind, WeightKind, Weights,
+    validate_finite_slice, validate_positive,
 };
 use so_dist::{ChiSquared, ContinuousDist, FisherF};
-use so_formula::{Formula, FormulaEncoding};
+use so_formula::{Factor, Formula, FormulaEncoding};
 use so_linalg::{
     ColPivQrSolver, HdfeSpec, LuSolver, Mat, MatRef, NeumaierSum, ProductWorkspace, SvdSolver,
     SymEigSolver, col_ref_from_slice, col_to_vec, gram_xtwx, gram_xtx, group_sum_rows_coded,
@@ -364,6 +364,86 @@ impl IvFit {
             notes.push("Anderson-Rubin CI: unbounded (weak instruments)".to_owned());
         }
         build_summary_table("Instrumental Variables Results", metadata, &coefs, notes)
+    }
+}
+
+impl TabularFit for IvFit {
+    fn model_label(&self) -> String {
+        match self.estimator {
+            IvEstimator::TwoSls => "2SLS".to_owned(),
+            IvEstimator::Liml => "LIML".to_owned(),
+            IvEstimator::Fuller(alpha) => format!("Fuller({alpha})"),
+            IvEstimator::Gmm { steps } => format!("IV-GMM({steps})"),
+            IvEstimator::Cue => "IV-CUE".to_owned(),
+            IvEstimator::Jive => "JIVE".to_owned(),
+            IvEstimator::Ujive => "UJIVE".to_owned(),
+        }
+    }
+
+    fn outcome_name(&self) -> Option<String> {
+        self.encoding
+            .as_ref()
+            .and_then(|enc| enc.lhs.as_ref())
+            .map(Factor::canonical_name)
+    }
+
+    fn coefficient_rows(&self) -> Vec<CoefficientRow> {
+        let p = self.coefficients.len();
+        (0..p)
+            .map(|j| CoefficientRow {
+                name: self.col_names[j].clone(),
+                estimate: self.coefficients[j],
+                std_error: self.std_errors[j],
+                statistic: self.statistics[j],
+                p_value: self.p_values[j],
+                conf_int: self.conf_int[j],
+            })
+            .collect()
+    }
+
+    fn vcov_kind(&self) -> VcovKind {
+        self.vcov_kind
+    }
+
+    fn fit_diagnostics(&self) -> FitDiagnostics {
+        self.diagnostics()
+    }
+
+    fn absorbed_fixed_effects(&self) -> Vec<(String, usize)> {
+        if self.absorbed_dof == 0 {
+            return Vec::new();
+        }
+        if let Some(ref enc) = self.encoding
+            && !enc.fe_specs.is_empty()
+        {
+            return enc
+                .fe_specs
+                .iter()
+                .map(|fe| (fe.name.clone(), fe.levels.len()))
+                .collect();
+        }
+        vec![("Absorbed FE".to_owned(), self.absorbed_dof)]
+    }
+
+    fn extra_gof_metrics(&self) -> Vec<(String, f64)> {
+        let mut metrics = Vec::new();
+        if self.diagnostics.first_stage_f.len() == 1
+            && self.diagnostics.first_stage_f[0].is_finite()
+        {
+            metrics.push((
+                "First-Stage F".to_owned(),
+                self.diagnostics.first_stage_f[0],
+            ));
+        } else if self.diagnostics.cragg_donald_f.is_finite() {
+            metrics.push(("Cragg-Donald F".to_owned(), self.diagnostics.cragg_donald_f));
+        }
+        if self.diagnostics.kleibergen_paap_rk_f.is_finite() {
+            metrics.push((
+                "Kleibergen-Paap F".to_owned(),
+                self.diagnostics.kleibergen_paap_rk_f,
+            ));
+        }
+        metrics
     }
 }
 

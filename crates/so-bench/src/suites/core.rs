@@ -2,7 +2,11 @@
 
 use std::hint::black_box;
 
-use so_core::{MissingPolicy, OwnedColumn, SoRng, Table, Weights, validate_finite_slice};
+use so_core::{
+    CoefficientRow, ConfInt, FitDiagnostics, FixedEffectsDisplay, MissingPolicy, ModelColumn,
+    OwnedColumn, SoRng, StarPreset, Table, TableFormat, TabularFit, VcovKind, WeightKind, Weights,
+    etable, validate_finite_slice,
+};
 
 use crate::harness::{BenchCaseResult, RunConfig, matches_filter, run_case};
 
@@ -302,9 +306,119 @@ fn bench_weights_equilibrate_and_select_100k(
     )
 }
 
+fn bench_model_table_render_all_formats(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let inner_loops = if cfg.quick { 50 } else { 250 };
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 13) };
+
+    let mut columns = Vec::with_capacity(6);
+    for m in 0..6 {
+        let mut coefs = Vec::with_capacity(12);
+        for k in 0..12 {
+            if k > 8 && m < 3 {
+                continue;
+            }
+            let est = 0.25 * ((k + 1) as f64) - 0.05 * (m as f64);
+            let se = 0.08 + 0.01 * (k as f64);
+            let stat = est / se;
+            let p = if k % 3 == 0 { 0.0004 } else { 0.03 };
+            let ci =
+                ConfInt::new(est - 1.96 * se, est + 1.96 * se, 0.95).map_err(|e| e.to_string())?;
+            coefs.push(CoefficientRow {
+                name: if k == 0 {
+                    "(Intercept)".to_owned()
+                } else {
+                    format!("x_{k}_var%rate")
+                },
+                estimate: est,
+                std_error: se,
+                statistic: stat,
+                p_value: p,
+                conf_int: ci,
+            });
+        }
+        columns.push(ModelColumn {
+            label: format!("({}) Model_{}", m + 1, m + 1),
+            outcome_name: Some("y_outcome".to_owned()),
+            coefficients: coefs,
+            vcov_kind: if m % 2 == 0 {
+                VcovKind::HC1
+            } else {
+                VcovKind::Clustered {
+                    groups: 50,
+                    small_sample_correction: true,
+                }
+            },
+            diagnostics: FitDiagnostics {
+                n_obs: 5_000,
+                df_model: 11.0,
+                df_resid: 4_988.0,
+                log_likelihood: Some(-3_210.5 + 10.0 * (m as f64)),
+                aic: Some(6_445.0 - 20.0 * (m as f64)),
+                bic: Some(6_520.0 - 20.0 * (m as f64)),
+                r_squared: Some(0.55 + 0.05 * (m as f64)),
+                adj_r_squared: Some(0.54 + 0.05 * (m as f64)),
+                converged: true,
+                iterations: 1,
+                weight_kind: if m >= 4 {
+                    WeightKind::Analytic
+                } else {
+                    WeightKind::Uniform
+                },
+                n_raw: Some(5_050),
+                n_active: Some(5_000),
+                n_eff: Some(5_000.0),
+            },
+            absorbed_fixed_effects: if m >= 2 {
+                vec![("firm".to_owned(), 250), ("year".to_owned(), 20)]
+            } else {
+                Vec::new()
+            },
+            extra_gof_metrics: vec![("Within R2".to_owned(), 0.28 + 0.02 * (m as f64))],
+        });
+    }
+
+    let col_refs: Vec<&dyn TabularFit> = columns.iter().map(|c| c as &dyn TabularFit).collect();
+    let table = etable(&col_refs)
+        .map_err(|e| e.to_string())?
+        .with_title("Model Comparison & Escaping Benchmark")
+        .with_stars(StarPreset::Econometrics)
+        .with_fe_display(FixedEffectsDisplay::Count);
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "model_table_render_all_formats",
+        warmup,
+        iters,
+        || {
+            let mut total_bytes = 0usize;
+            for _ in 0..inner_loops {
+                for fmt in [
+                    TableFormat::Console,
+                    TableFormat::Markdown,
+                    TableFormat::Latex,
+                    TableFormat::Html,
+                    TableFormat::Typst,
+                ] {
+                    let rendered = black_box(&table).render(fmt);
+                    total_bytes += rendered.len();
+                    black_box(rendered);
+                }
+            }
+            if total_bytes == 0 {
+                return Err("model_table_render_all_formats produced empty output".to_owned());
+            }
+            Ok(Some(0.0))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [(&str, CaseFn); 6] = [
+    let cases: [(&str, CaseFn); 7] = [
         (
             "so_rng_standard_normal_100k",
             bench_so_rng_standard_normal_100k,
@@ -325,6 +439,10 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         (
             "weights_equilibrate_and_select_100k",
             bench_weights_equilibrate_and_select_100k,
+        ),
+        (
+            "model_table_render_all_formats",
+            bench_model_table_render_all_formats,
         ),
     ];
 

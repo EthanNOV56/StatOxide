@@ -6,6 +6,7 @@
 //! ensuring identically aligned out-of-sample evaluation via `eval`.
 
 use serde::{Deserialize, Serialize};
+use so_autodiff::Dual;
 use so_core::{SoError, SoResult, validate_finite_slice, validate_non_empty};
 use so_linalg::Mat;
 
@@ -181,6 +182,74 @@ fn eval_bspline_row(knots: &[f64], degree: usize, m: usize, x: f64) -> Vec<f64> 
         curr = next;
     }
     curr
+}
+
+/// Evaluate all `m` B-spline basis functions of arbitrary `degree >= 1` together with their
+/// exact analytic first derivatives $\frac{d}{dx} B_{i, \text{degree}}(x)$ via the de Boor
+/// derivative recurrence.
+fn eval_bspline_row_with_deriv(
+    knots: &[f64],
+    degree: usize,
+    m: usize,
+    x: f64,
+) -> (Vec<f64>, Vec<f64>) {
+    let mut curr = vec![0.0_f64; m + degree];
+    if let Some(span) = find_knot_span(knots, degree, m, x) {
+        curr[span] = 1.0;
+    }
+
+    for p in 1..degree {
+        let next_len = m + degree - p;
+        let mut next = vec![0.0_f64; next_len];
+        for (i, slot) in next.iter_mut().enumerate() {
+            let left = safe_div(x - knots[i], knots[i + p] - knots[i]) * curr[i];
+            let right =
+                safe_div(knots[i + p + 1] - x, knots[i + p + 1] - knots[i + 1]) * curr[i + 1];
+            *slot = left + right;
+        }
+        curr = next;
+    }
+
+    let deg_f = degree as f64;
+    let mut vals = vec![0.0_f64; m];
+    let mut derivs = vec![0.0_f64; m];
+    for i in 0..m {
+        let left_den = knots[i + degree] - knots[i];
+        let right_den = knots[i + degree + 1] - knots[i + 1];
+        vals[i] = safe_div(x - knots[i], left_den) * curr[i]
+            + safe_div(knots[i + degree + 1] - x, right_den) * curr[i + 1];
+        derivs[i] = safe_div(deg_f, left_den) * curr[i] - safe_div(deg_f, right_den) * curr[i + 1];
+    }
+    (vals, derivs)
+}
+
+/// Compute `du / dx` scaled by `dx` for dimensionless `[0, 1]` spline coordinates without
+/// overflowing extreme spans `b1 - b0`.
+#[inline]
+fn scale_unit_deriv(dx: f64, b0: f64, b1: f64) -> f64 {
+    let span = b1 - b0;
+    if dx == 0.0 || span == 0.0 {
+        0.0
+    } else if span.is_finite() {
+        dx / span
+    } else {
+        (0.5 * dx) / (0.5 * b1 - 0.5 * b0)
+    }
+}
+
+/// Validate that every derivative entry in a spline basis row is finite.
+fn validate_basis_deriv_finite(
+    context: &str,
+    x: f64,
+    row_idx: usize,
+    derivs: &[f64],
+) -> SoResult<()> {
+    if derivs.iter().any(|d| !d.is_finite()) {
+        return Err(SoError::NumericalInstability(format!(
+            "{context} derivative overflowed or became non-finite from input {x} at row {row_idx}"
+        )));
+    }
+    Ok(())
 }
 
 /// Evaluate all `m` cubic (`degree = 3`) B-spline basis functions together with their
@@ -443,6 +512,73 @@ impl BSplineBasis {
         Ok(row)
     }
 
+    /// Evaluate the fitted B-spline basis and exact first derivative at a single [`Dual`] input,
+    /// refusing interior-knot kinks (knot multiplicity `>= degree`, including all interior knots
+    /// when `degree == 1`) with [`SoError::InvalidInput`].
+    pub(crate) fn eval_dual_scalar_checked(
+        &self,
+        x: Dual,
+        context: &str,
+        row_idx: usize,
+    ) -> SoResult<Vec<Dual>> {
+        let [b0, b1] = self.boundary_knots;
+        if x.deriv != 0.0 {
+            let mult = self
+                .interior_knots
+                .iter()
+                .filter(|&&k| k == x.val && k > b0 && k < b1)
+                .count();
+            if mult >= self.degree {
+                return Err(SoError::InvalidInput(format!(
+                    "{context}: B-spline (degree={}) is non-differentiable at interior knot {} (multiplicity {mult}) at row {row_idx}",
+                    self.degree, x.val
+                )));
+            }
+        }
+
+        let (full_val, full_deriv) = if self.unit_knots.is_empty() {
+            let (v, d1) =
+                eval_bspline_row_with_deriv(&self.knots, self.degree, self.n_full_basis, x.val);
+            let d = d1
+                .into_iter()
+                .map(|di| if x.deriv == 0.0 { 0.0 } else { di * x.deriv })
+                .collect::<Vec<_>>();
+            (v, d)
+        } else {
+            let u_raw = normalize_to_unit_coord(x.val, b0, b1);
+            if u_raw.is_infinite() {
+                return Err(SoError::NonFiniteInput {
+                    name: context.to_owned(),
+                    index: row_idx,
+                });
+            }
+            let u = if x.val >= b0 && x.val <= b1 {
+                u_raw.clamp(0.0, 1.0)
+            } else {
+                u_raw
+            };
+            let du = scale_unit_deriv(x.deriv, b0, b1);
+            let (v, d1_u) =
+                eval_bspline_row_with_deriv(&self.unit_knots, self.degree, self.n_full_basis, u);
+            let d = d1_u
+                .into_iter()
+                .map(|di| if du == 0.0 { 0.0 } else { di * du })
+                .collect::<Vec<_>>();
+            (v, d)
+        };
+
+        let start_col = usize::from(!self.include_intercept);
+        let vals = &full_val[start_col..];
+        let derivs = &full_deriv[start_col..];
+        validate_basis_row_finite(context, x.val, row_idx, vals)?;
+        validate_basis_deriv_finite(context, x.val, row_idx, derivs)?;
+        Ok(vals
+            .iter()
+            .zip(derivs.iter())
+            .map(|(&v, &d)| Dual::new(v, d))
+            .collect())
+    }
+
     /// Evaluate the fitted B-spline basis on `x_new`, returning a `(x_new.len(), self.df())` matrix.
     ///
     /// # Errors
@@ -645,6 +781,98 @@ impl NaturalSplineBasis {
         let row = self.eval_scalar(x);
         validate_basis_row_finite(context, x, row_idx, &row)?;
         Ok(row)
+    }
+
+    /// Evaluate the natural cubic spline basis and exact first derivative at a single [`Dual`]
+    /// input (interior QR-projected cubic spline derivative and exact linear boundary slope
+    /// outside `[b0, b1]`).
+    pub(crate) fn eval_dual_scalar_checked(
+        &self,
+        x: Dual,
+        context: &str,
+        row_idx: usize,
+    ) -> SoResult<Vec<Dual>> {
+        let [b0, b1] = self.boundary_knots;
+        if x.deriv != 0.0 {
+            let mult = self
+                .interior_knots
+                .iter()
+                .filter(|&&k| k == x.val && k > b0 && k < b1)
+                .count();
+            if mult >= 3 {
+                return Err(SoError::InvalidInput(format!(
+                    "{context}: natural cubic spline is non-differentiable at repeated interior knot {} (multiplicity {mult}) at row {row_idx}",
+                    x.val
+                )));
+            }
+        }
+
+        let span = b1 - b0;
+        let ratio = |num_a: f64, num_b: f64| -> f64 {
+            if span == 0.0 {
+                0.0
+            } else if span.is_finite() {
+                let d = num_a - num_b;
+                if d.is_finite() {
+                    d / span
+                } else {
+                    (0.5 * num_a - 0.5 * num_b) / (0.5 * span)
+                }
+            } else {
+                (0.5 * num_a - 0.5 * num_b) / (0.5 * b1 - 0.5 * b0)
+            }
+        };
+        let du = scale_unit_deriv(x.deriv, b0, b1);
+
+        let (vals, derivs) = if x.val < b0 {
+            let u = ratio(x.val, b0);
+            let vals: Vec<f64> = self
+                .left_val
+                .iter()
+                .zip(self.left_deriv_unit.iter())
+                .map(|(&v, &d)| v + d * u)
+                .collect();
+            let derivs: Vec<f64> = self
+                .left_deriv_unit
+                .iter()
+                .map(|&d| if du == 0.0 { 0.0 } else { d * du })
+                .collect();
+            (vals, derivs)
+        } else if x.val > b1 {
+            let u_r = ratio(x.val, b1);
+            let vals: Vec<f64> = self
+                .right_val
+                .iter()
+                .zip(self.right_deriv_unit.iter())
+                .map(|(&v, &d)| v + d * u_r)
+                .collect();
+            let derivs: Vec<f64> = self
+                .right_deriv_unit
+                .iter()
+                .map(|&d| if du == 0.0 { 0.0 } else { d * du })
+                .collect();
+            (vals, derivs)
+        } else {
+            let u = ratio(x.val, b0).clamp(0.0, 1.0);
+            let (full_v, full_d1_u) =
+                eval_bspline_row_with_deriv(&self.unit_knots, 3, self.n_full_basis, u);
+            let start_col = usize::from(!self.include_intercept);
+            let vals = project_row(&full_v[start_col..], &self.q2_row_major, self.df);
+            let d1_u = project_row(&full_d1_u[start_col..], &self.q2_row_major, self.df);
+            let derivs: Vec<f64> = d1_u
+                .into_iter()
+                .map(|d| if du == 0.0 { 0.0 } else { d * du })
+                .collect();
+            (vals, derivs)
+        };
+
+        validate_basis_row_finite(context, x.val, row_idx, &vals)?;
+        validate_basis_deriv_finite(context, x.val, row_idx, &derivs)?;
+        Ok(vals
+            .into_iter()
+            .zip(derivs)
+            .map(|(v, d)| Dual::new(v, d))
+            .collect())
     }
 
     /// Evaluate the fitted natural cubic spline basis on `x_new`, returning a

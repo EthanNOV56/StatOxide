@@ -21,6 +21,8 @@ on identical inputs, matched tolerances, both C-order (`RowMajor`) and F-order
      and `center=True, scale=True` vs `sklearn.decomposition.PCA`, C/F-order)
   9. `reg.fit_ols(..., vcov_kind="hac", small_sample_correction=True)` (`10k x 10`,
      C/F-order) vs `statsmodels.OLS(..., cov_type="HAC", use_correction=True)`
+  10. `etable` (6-model OLS publication table, console & LaTeX) vs
+     `statsmodels.iolib.summary2.summary_col`
 
 Run inside the isolated Python 3.12 oracle/rival environment (`benches/.venv`):
     uv run --project benches --no-sync python benches/bench_rivals_v080_primitives.py --threads 1
@@ -877,6 +879,132 @@ def bench_pca_and_ols_hac(rng: np.random.Generator, *, quick: bool) -> list[Benc
     return rows
 
 
+# =============================================================================
+# 7. Multi-Model Publication Table (`so.etable` vs `statsmodels.summary_col`)
+# =============================================================================
+
+
+def bench_etable(rng: np.random.Generator, *, quick: bool) -> list[BenchRow]:
+    n = 400 if quick else 1_000
+    p_max = 10
+    n_models = 6
+    repeats = 5 if quick else 9
+    inner_iters = 5 if quick else 20
+    workload_console = f"etable ({n_models} OLS models, console)"
+    workload_latex = f"etable ({n_models} OLS models, latex)"
+    oracle_name = "statsmodels.iolib.summary2.summary_col"
+
+    try:
+        import statsmodels.api as sm
+        from statsmodels.iolib.summary2 import summary_col
+    except ImportError as exc:
+        return [
+            _skip_row(workload_console, oracle_name, str(exc)),
+            _skip_row(workload_latex, oracle_name, str(exc)),
+        ]
+
+    x_full = rng.standard_normal((n, p_max))
+    beta = np.linspace(1.5, -1.2, p_max)
+    y = 0.75 + x_full @ beta + 0.5 * rng.standard_normal(n)
+
+    so_models = []
+    sm_models = []
+    names = [f"({m + 1})" for m in range(n_models)]
+    for m in range(n_models):
+        k = 3 + m
+        cols = ["(Intercept)", *(f"x{j + 1}" for j in range(k))]
+        x_m = np.ascontiguousarray(np.column_stack([np.ones(n), x_full[:, :k]]), dtype=np.float64)
+        so_models.append(so.reg.fit_ols(x_m, y, col_names=cols))
+        sm_models.append(sm.OLS(y, x_m).fit())
+
+    info_dict = {
+        "Observations": lambda r: f"{int(r.nobs)}",
+        "R2": lambda r: f"{r.rsquared:.4f}",
+    }
+
+    so_c_med, so_c_iqr, so_c_min, so_c_rss, out_so_c = _measure_ms(
+        lambda: so.etable(
+            so_models,
+            names=names,
+            title="Model Comparison",
+            fmt="console",
+            stars="econometrics",
+            digits=4,
+        ),
+        warmup=2,
+        repeats=repeats,
+        inner_iters=inner_iters,
+    )
+    or_c_med, or_c_iqr, or_c_min, or_c_rss, out_sm_c = _measure_ms(
+        lambda: summary_col(
+            sm_models,
+            model_names=names,
+            stars=True,
+            float_format="%0.4f",
+            info_dict=info_dict,
+        ).as_text(),
+        warmup=2,
+        repeats=repeats,
+        inner_iters=inner_iters,
+    )
+
+    so_l_med, so_l_iqr, so_l_min, so_l_rss, out_so_l = _measure_ms(
+        lambda: so.etable(
+            so_models,
+            names=names,
+            title="Model Comparison",
+            fmt="latex",
+            stars="econometrics",
+            digits=4,
+        ),
+        warmup=2,
+        repeats=repeats,
+        inner_iters=inner_iters,
+    )
+    or_l_med, or_l_iqr, or_l_min, or_l_rss, out_sm_l = _measure_ms(
+        lambda: summary_col(
+            sm_models,
+            model_names=names,
+            stars=True,
+            float_format="%0.4f",
+            info_dict=info_dict,
+        ).as_latex(),
+        warmup=2,
+        repeats=repeats,
+        inner_iters=inner_iters,
+    )
+
+    # Verify numerical agreement of underlying coefficients & SEs rendered into both tables.
+    max_diff = 0.0
+    for m_so, m_sm in zip(so_models, sm_models, strict=True):
+        max_diff = max(
+            max_diff,
+            float(np.max(np.abs(m_so.coefficients - m_sm.params))),
+            float(np.max(np.abs(m_so.std_errors - m_sm.bse))),
+        )
+    if not out_so_c or not out_sm_c or "\\toprule" not in out_so_l or not out_sm_l:
+        raise RuntimeError("etable benchmark produced empty or malformed table output")
+
+    return [
+        _ok_row(
+            workload=workload_console,
+            oracle_name=f"{oracle_name} (text)",
+            so_stats=(so_c_med, so_c_iqr, so_c_min, so_c_rss),
+            or_stats=(or_c_med, or_c_iqr, or_c_min, or_c_rss),
+            max_abs_diff=max_diff,
+            note=f"inner={inner_iters}; bytes so={len(out_so_c)} vs sm={len(out_sm_c)}",
+        ),
+        _ok_row(
+            workload=workload_latex,
+            oracle_name=f"{oracle_name} (latex)",
+            so_stats=(so_l_med, so_l_iqr, so_l_min, so_l_rss),
+            or_stats=(or_l_med, or_l_iqr, or_l_min, or_l_rss),
+            max_abs_diff=max_diff,
+            note=f"inner={inner_iters}; bytes so={len(out_so_l)} vs sm={len(out_sm_l)}",
+        ),
+    ]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Layer-2 mature-rival paired benchmarks for v0.8.0 Stage 1B/1C Tier-A primitives."
@@ -919,6 +1047,7 @@ def main() -> None:
         bench_r2_oos(rng, quick=quick),
         *bench_linalg_primitives(rng, quick=quick),
         *bench_pca_and_ols_hac(rng, quick=quick),
+        *bench_etable(rng, quick=quick),
     ]
 
     if args.filter:

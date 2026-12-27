@@ -9,10 +9,10 @@ use std::cell::Cell;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{
-    ConfInt, FitDiagnostics, MissingPolicy, SoError, SoResult, SummaryTable, TableView, VcovKind,
-    WeightKind, Weights, validate_finite_slice, validate_positive,
+    CoefficientRow, ConfInt, FitDiagnostics, MissingPolicy, SoError, SoResult, SummaryTable,
+    TableView, TabularFit, VcovKind, WeightKind, Weights, validate_finite_slice, validate_positive,
 };
-use so_formula::{Formula, FormulaEncoding};
+use so_formula::{Factor, Formula, FormulaEncoding};
 use so_linalg::{
     ColPivQrSolver, Mat, MatRef, Par, ProductWorkspace, SvdSolver, col_ref_from_slice, col_to_vec,
     compensated_gemv_t_into, dot, get_global_parallelism, gram_xtx, inf_norm, map_error, mat_mul,
@@ -1535,6 +1535,64 @@ impl GlmFit {
             notes.push("Warning: IRLS did not reach convergence tolerance.".to_owned());
         }
         build_summary_table("Generalized Linear Model Results", metadata, &coefs, notes)
+    }
+}
+
+impl TabularFit for GlmFit {
+    fn model_label(&self) -> String {
+        match (self.family, self.link) {
+            (GlmFamily::Binomial, GlmLink::Logit) => "Logit".to_owned(),
+            (GlmFamily::Binomial, GlmLink::Probit) => "Probit".to_owned(),
+            (GlmFamily::Poisson, GlmLink::Log) => "Poisson".to_owned(),
+            (GlmFamily::Gaussian, GlmLink::Identity) => "GLM (Gaussian)".to_owned(),
+            (GlmFamily::Gamma, _) => "Gamma GLM".to_owned(),
+            (GlmFamily::InverseGaussian, _) => "Inv. Gaussian GLM".to_owned(),
+            (GlmFamily::NegativeBinomial { .. }, _) => "NegBin GLM".to_owned(),
+            (GlmFamily::Tweedie { .. }, _) => "Tweedie GLM".to_owned(),
+            (GlmFamily::QuasiPoisson, _) => "Quasi-Poisson".to_owned(),
+            (GlmFamily::QuasiBinomial, _) => "Quasi-Binomial".to_owned(),
+            _ => format!("GLM ({:?})", self.family),
+        }
+    }
+
+    fn outcome_name(&self) -> Option<String> {
+        self.encoding
+            .as_ref()
+            .and_then(|enc| enc.lhs.as_ref())
+            .map(Factor::canonical_name)
+    }
+
+    fn coefficient_rows(&self) -> Vec<CoefficientRow> {
+        let p = self.coefficients.len();
+        (0..p)
+            .map(|j| CoefficientRow {
+                name: self.col_names[j].clone(),
+                estimate: self.coefficients[j],
+                std_error: self.std_errors[j],
+                statistic: self.z_values[j],
+                p_value: self.p_values[j],
+                conf_int: self.conf_int[j],
+            })
+            .collect()
+    }
+
+    fn vcov_kind(&self) -> VcovKind {
+        self.vcov_kind
+    }
+
+    fn fit_diagnostics(&self) -> FitDiagnostics {
+        self.diagnostics()
+    }
+
+    fn extra_gof_metrics(&self) -> Vec<(String, f64)> {
+        let mut metrics = Vec::new();
+        if self.null_deviance > 0.0 && self.null_deviance.is_finite() && self.deviance.is_finite() {
+            metrics.push((
+                "Pseudo R2".to_owned(),
+                1.0 - self.deviance / self.null_deviance,
+            ));
+        }
+        metrics
     }
 }
 

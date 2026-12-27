@@ -278,9 +278,61 @@ fn bench_formula_omit_listwise_aux_n20k(
     )
 }
 
+fn bench_formula_transform_dual_wrt_n20k(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 5_000 } else { 20_000 };
+    let table = make_formula_table(n, 606)?;
+    let view = table.as_view();
+    let formula = Formula::parse(
+        "y ~ center(x1) + scale(x1) + x1:x2 + x1:region + poly(x1, 3) + bs(x1, 5) + ns(x1, 4) + I(x1^2 + 0.5 * x2) | fe1",
+    )
+    .map_err(|e| e.to_string())?;
+    let fitted = formula
+        .materialize(&view, MissingPolicy::Raise)
+        .map_err(|e| e.to_string())?;
+    let encoding = fitted.encoding.clone();
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "formula_transform_dual_wrt_n20k",
+        warmup,
+        iters,
+        || {
+            let dual_eval = encoding
+                .transform_dual_wrt(black_box(&view), "x1", MissingPolicy::Raise)
+                .map_err(|e| e.to_string())?;
+            validate_finite_mat("dual_eval.x", dual_eval.x.as_ref()).map_err(|e| e.to_string())?;
+            validate_finite_mat("dual_eval.dx", dual_eval.dx.as_ref())
+                .map_err(|e| e.to_string())?;
+            if dual_eval.nrows() != n || dual_eval.ncols() != fitted.ncols() {
+                return Err(format!(
+                    "formula_transform_dual_wrt_n20k shape mismatch: {}x{}",
+                    dual_eval.nrows(),
+                    dual_eval.ncols()
+                ));
+            }
+            // Column 0 is `center(x1)` (no intercept because of `| fe1`) -> exact derivative 1.0.
+            let mut max_err = 0.0_f64;
+            for i in 0..n {
+                max_err = max_err.max((dual_eval.dx[(i, 0)] - 1.0).abs());
+            }
+            if !max_err.is_finite() || max_err > 1e-13 {
+                return Err(format!(
+                    "formula_transform_dual_wrt_n20k center(x1) derivative drift: {max_err:.3e}"
+                ));
+            }
+            Ok(Some(max_err))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [(&str, CaseFn); 5] = [
+    let cases: [(&str, CaseFn); 6] = [
         (
             "parse_complex_wilkinson_hdfe",
             bench_parse_complex_wilkinson_hdfe,
@@ -297,6 +349,10 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         (
             "formula_omit_listwise_aux_n20k",
             bench_formula_omit_listwise_aux_n20k,
+        ),
+        (
+            "formula_transform_dual_wrt_n20k",
+            bench_formula_transform_dual_wrt_n20k,
         ),
     ];
 

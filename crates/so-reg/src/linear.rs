@@ -11,9 +11,9 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{
-    ColumnView, ConfInt, FitDiagnostics, HypothesisTest, MissingPolicy, SoError, SoResult,
-    SummaryTable, TableView, VcovKind, WeightKind, Weights, validate_finite_slice,
-    validate_positive,
+    CoefficientRow, ColumnView, ConfInt, FitDiagnostics, HypothesisTest, MissingPolicy, SoError,
+    SoResult, SummaryTable, TableView, TabularFit, VcovKind, WeightKind, Weights,
+    validate_finite_slice, validate_positive,
 };
 use so_dist::{ContinuousDist, FisherF, StudentT};
 use so_formula::{Factor, Formula, FormulaEncoding};
@@ -570,6 +570,47 @@ impl LinearFit {
             ));
         }
         build_summary_table("Linear Regression Results", metadata, &coefs, notes)
+    }
+}
+
+impl TabularFit for LinearFit {
+    fn model_label(&self) -> String {
+        if self.whitened_scores.is_some() {
+            "GLS".to_owned()
+        } else if self.weight_kind != WeightKind::Uniform {
+            "WLS".to_owned()
+        } else {
+            "OLS".to_owned()
+        }
+    }
+
+    fn outcome_name(&self) -> Option<String> {
+        self.encoding
+            .as_ref()
+            .and_then(|enc| enc.lhs.as_ref())
+            .map(Factor::canonical_name)
+    }
+
+    fn coefficient_rows(&self) -> Vec<CoefficientRow> {
+        let p = self.coefficients.len();
+        (0..p)
+            .map(|j| CoefficientRow {
+                name: self.col_names[j].clone(),
+                estimate: self.coefficients[j],
+                std_error: self.std_errors[j],
+                statistic: self.t_values[j],
+                p_value: self.p_values[j],
+                conf_int: self.conf_int[j],
+            })
+            .collect()
+    }
+
+    fn vcov_kind(&self) -> VcovKind {
+        self.vcov_kind
+    }
+
+    fn fit_diagnostics(&self) -> FitDiagnostics {
+        self.diagnostics()
     }
 }
 

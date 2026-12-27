@@ -414,6 +414,7 @@ fn _core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", so_core::VERSION)?;
     m.add("StatOxideError", py.get_type::<StatOxideError>())?;
     m.add_class::<result_common::PySummaryTable>()?;
+    m.add_function(wrap_pyfunction!(result_common::etable, m)?)?;
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_function(wrap_pyfunction!(ingest_table_summary, m)?)?;
     special::register(py, m)?;

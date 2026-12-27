@@ -16,7 +16,7 @@ use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArr
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
-use so_core::{HypothesisTest, MissingPolicy, Table};
+use so_core::{HypothesisTest, MissingPolicy, ModelColumn, Table};
 use so_formula::Formula;
 use so_linalg::{Mat, col_to_vec, mat_vec_mul, validate_finite_mat};
 use so_panel::{
@@ -41,8 +41,8 @@ use crate::numpy_bridge::{
     mat_to_pyarray2, reject_numpy_masked, vec_f64_to_pyarray1, vec_usize_to_pyarray1,
 };
 use crate::result_common::{
-    PyRichFit, PySummaryTable, compute_confint_matrix, extract_opt_usize_no_bool,
-    predictor_only_encoding, weight_kind_label,
+    ParsedVcovOverride, PyRichFit, PySummaryTable, compute_confint_matrix,
+    extract_opt_usize_no_bool, predictor_only_encoding, weight_kind_label,
 };
 use crate::{
     conf_int_to_dict, conf_ints_to_pylist, hypothesis_test_to_dict, parse_deferred_clusters,
@@ -650,7 +650,7 @@ fn extract_panel_pred_input<'py>(
 /// Frozen multi-way HDFE Panel OLS / WLS result handle returned by `fit_fe_ols`,
 /// `fit_fe_ols_formula`, `fit_fe_ols_multi`, and `PreparedFeOls.fit_outcome(s)`.
 #[pyclass(frozen, name = "FeOlsResult", module = "statoxide.panel")]
-struct PyFeOlsResult {
+pub(crate) struct PyFeOlsResult {
     fit: FeOlsFit,
     wald_test: Option<HypothesisTest>,
 }
@@ -705,6 +705,34 @@ impl PyRichFit for PyFeOlsResult {
 }
 
 impl PyFeOlsResult {
+    pub(crate) fn to_model_column(
+        &self,
+        py: Python<'_>,
+        vcov_override: Option<&ParsedVcovOverride<'_>>,
+    ) -> PyResult<ModelColumn> {
+        let Some(ov) = vcov_override else {
+            return Ok(ModelColumn::from_fit(&self.fit));
+        };
+        if ov.n_boot.is_some() || ov.seed.is_some() {
+            return Err(PyValueError::new_err(
+                "FeOlsResult refit-free vcov override in etable() does not support `n_boot` or `seed`",
+            ));
+        }
+        let spec = parse_panel_vcov(
+            &ov.vcov_kind,
+            ov.clusters.as_ref(),
+            ov.time_ids.as_ref(),
+            ov.max_lags,
+            &ov.kernel,
+            ov.small_sample_correction.unwrap_or(true),
+            ov.clip_psd,
+        )?;
+        let updated = py
+            .detach(|| self.fit.with_vcov(&spec))
+            .map_err(so_err_to_py)?;
+        Ok(ModelColumn::from_fit(&updated))
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "shared refit-free covariance helper for FeOlsResult.vcov and FeOlsResult.confint"
@@ -1253,9 +1281,25 @@ fn iv_fit_to_dict<'py>(
 
 /// Frozen Instrumental Variables result handle returned by `fit_iv` and `fit_iv_formula`.
 #[pyclass(frozen, name = "IvResult", module = "statoxide.panel")]
-struct PyIvResult {
+pub(crate) struct PyIvResult {
     fit: IvFit,
     wald_test: Option<HypothesisTest>,
+}
+
+impl PyIvResult {
+    pub(crate) fn to_model_column(
+        &self,
+        _py: Python<'_>,
+        vcov_override: Option<&ParsedVcovOverride<'_>>,
+    ) -> PyResult<ModelColumn> {
+        if let Some(ov) = vcov_override {
+            return Err(PyValueError::new_err(format!(
+                "refit-free vcov override ({:?}) in etable() is not supported on IvResult; pass `vcov` to `fit_iv` / `fit_iv_formula` directly or pass `None` for the IV column in a per-model `vcov=[...]` sequence",
+                ov.vcov_kind
+            )));
+        }
+        Ok(ModelColumn::from_fit(&self.fit))
+    }
 }
 
 impl PyRichFit for PyIvResult {

@@ -76,7 +76,7 @@
 )]
 
 pub use so_core as core;
-pub use so_core::{MissingPolicy, SoError, SoResult, VERSION};
+pub use so_core::{MissingPolicy, SoError, SoResult, VERSION, etable};
 
 #[cfg(feature = "special")]
 #[cfg_attr(docsrs, doc(cfg(feature = "special")))]
@@ -145,9 +145,10 @@ pub use so_bayes as bayes;
 /// Curated prelude re-exporting high-frequency StatOxide kernel and domain types.
 pub mod prelude {
     pub use so_core::{
-        Alternative, CoefficientRow, ColumnView, ConfInt, FitDiagnostics, HacKernel,
-        HypothesisTest, MissingPolicy, OwnedColumn, SoError, SoResult, SoRng, SummaryTable, Table,
-        TableView, VERSION, VcovKind, WeightKind, Weights,
+        Alternative, CoefficientRow, ColumnView, ConfInt, FitDiagnostics, FixedEffectsDisplay,
+        HacKernel, HypothesisTest, InterceptPosition, MissingPolicy, ModelColumn, ModelTable,
+        OwnedColumn, SoError, SoResult, SoRng, StarPreset, SummaryTable, Table, TableFormat,
+        TableView, TabularFit, UncertaintyDisplay, VERSION, VcovKind, WeightKind, Weights, etable,
     };
 
     #[cfg(feature = "special")]
@@ -196,8 +197,8 @@ pub mod prelude {
 
     #[cfg(feature = "formula")]
     pub use so_formula::{
-        BSplineBasis, ContrastKind, DesignMatrix, Formula, FormulaEncoding, NaturalSplineBasis,
-        PolyState, contrast_matrix,
+        BSplineBasis, ContrastKind, DesignMatrix, DualDesignEval, Formula, FormulaEncoding,
+        NaturalSplineBasis, PolyState, contrast_matrix,
     };
 
     #[cfg(feature = "infer")]
@@ -1370,5 +1371,147 @@ mod tests {
             ledoit_wolf_cov_pairwise_nan_with_options(x.as_ref(), 2, 1, LowOverlapPolicy::Error)
                 .expect("lw pw");
         let _sc_lr = sample_cov_low_rank(x.as_ref(), 1).expect("sample cov lr");
+    }
+
+    #[cfg(all(feature = "formula", feature = "reg", feature = "panel"))]
+    #[test]
+    fn end_to_end_tabular_fit_and_etable_across_ols_glm_fe_and_iv() {
+        use crate::prelude::*;
+
+        let mut rng = SoRng::seed(20261227);
+        let n_firms = 12usize;
+        let n_years = 5usize;
+        let n = n_firms * n_years;
+
+        let mut firm = Vec::with_capacity(n);
+        let mut year = Vec::with_capacity(n);
+        let mut x1 = Vec::with_capacity(n);
+        let mut x2 = Vec::with_capacity(n);
+        let mut z = Vec::with_capacity(n);
+        let mut endog = Vec::with_capacity(n);
+        let mut y = Vec::with_capacity(n);
+        let mut y_bin = Vec::with_capacity(n);
+
+        for f in 0..n_firms {
+            let alpha_f = (f as f64) * 0.35;
+            for t in 0..n_years {
+                let gamma_t = (t as f64) * 0.20;
+                let v1 = rng.standard_normal();
+                let v2 = rng.standard_normal();
+                let vz = rng.standard_normal();
+                let u = 0.25 * rng.standard_normal();
+                let vend = 0.85 * vz + 0.35 * u + 0.30 * rng.standard_normal();
+                let yi = 1.5 + alpha_f + gamma_t + 2.0 * v1 - 0.8 * v2 + 1.2 * vend + u;
+                let logit_p = 1.0 / (1.0 + (-(-0.2 + 0.9 * v1 - 0.5 * v2)).exp());
+                let yb = if rng.next_f64() < logit_p { 1.0 } else { 0.0 };
+                firm.push(format!("f{f}"));
+                year.push(format!("y{t}"));
+                x1.push(v1);
+                x2.push(v2);
+                z.push(vz);
+                endog.push(vend);
+                y.push(yi);
+                y_bin.push(yb);
+            }
+        }
+
+        let firm_refs: Vec<&str> = firm.iter().map(String::as_str).collect();
+        let year_refs: Vec<&str> = year.iter().map(String::as_str).collect();
+        let table = Table::from_columns([
+            ("y", OwnedColumn::F64(y)),
+            ("y_bin", OwnedColumn::F64(y_bin)),
+            ("x1", OwnedColumn::F64(x1)),
+            ("x2", OwnedColumn::F64(x2)),
+            ("endog", OwnedColumn::F64(endog)),
+            ("z", OwnedColumn::F64(z)),
+            ("firm", OwnedColumn::from_strings(&firm_refs)),
+            ("year", OwnedColumn::from_strings(&year_refs)),
+        ])
+        .expect("build panel table");
+        let view = table.as_view();
+
+        let ols = OlsModel::fit_formula("y ~ x1 + x2", &view, MissingPolicy::Raise).expect("ols");
+        let glm = GlmModel::fit_formula(
+            "y_bin ~ x1 + x2",
+            &view,
+            MissingPolicy::Raise,
+            &GlmConfig::new(GlmFamily::Binomial),
+        )
+        .expect("glm");
+        let fe =
+            FeOlsModel::fit_formula("y ~ x1 + x2 | firm + year", &view, &FeOlsConfig::default())
+                .expect("fe_ols");
+        let fe_hc3 = fe.with_vcov(&PanelVcovSpec::HC3).expect("fe with_vcov HC3");
+        assert_eq!(fe_hc3.vcov_kind, VcovKind::HC3);
+        assert_ne!(fe_hc3.std_errors, fe.std_errors);
+
+        let iv = IvModel::fit_formula(
+            "y ~ x1 | firm + year | (endog ~ z)",
+            &view,
+            &IvConfig::default(),
+        )
+        .expect("iv");
+
+        // Verify TabularFit metadata directly across all 4 domain fits.
+        assert_eq!(ols.model_label(), "OLS");
+        assert_eq!(ols.outcome_name().as_deref(), Some("y"));
+        assert_eq!(glm.model_label(), "Logit");
+        assert_eq!(glm.outcome_name().as_deref(), Some("y_bin"));
+        assert!(
+            glm.extra_gof_metrics()
+                .iter()
+                .any(|(k, _)| k == "Pseudo R2")
+        );
+        assert_eq!(fe_hc3.model_label(), "FE-OLS");
+        assert_eq!(
+            fe_hc3.absorbed_fixed_effects(),
+            vec![("firm".to_owned(), n_firms), ("year".to_owned(), n_years),]
+        );
+        assert!(
+            fe_hc3
+                .extra_gof_metrics()
+                .iter()
+                .any(|(k, _)| k == "Within R2")
+        );
+        assert_eq!(iv.model_label(), "2SLS");
+        assert!(
+            iv.extra_gof_metrics()
+                .iter()
+                .any(|(k, _)| k == "First-Stage F")
+        );
+
+        let tbl = etable(&[&ols, &glm, &fe_hc3, &iv])
+            .expect("etable")
+            .with_title("Cross-Domain Model Comparison")
+            .with_stars(StarPreset::Econometrics)
+            .with_uncertainty(UncertaintyDisplay::StdError)
+            .with_intercept_position(InterceptPosition::First)
+            .with_fe_display(FixedEffectsDisplay::Count)
+            .with_digits(3)
+            .expect("digits");
+
+        assert_eq!(
+            tbl.aligned_param_names(),
+            vec![
+                "(Intercept)".to_owned(),
+                "x1".to_owned(),
+                "x2".to_owned(),
+                "endog".to_owned(),
+            ]
+        );
+
+        let console = tbl.render(TableFormat::Console);
+        assert!(console.contains("Cross-Domain Model Comparison"));
+        assert!(console.contains("FE: firm"));
+        assert!(console.contains("Yes (12)"));
+        assert!(console.contains("Within R2"));
+        assert!(console.contains("Pseudo R2"));
+        assert!(console.contains("First-Stage F"));
+        assert!(console.contains("HC3"));
+
+        assert!(tbl.render(TableFormat::Markdown).contains("| FE: firm |"));
+        assert!(tbl.render(TableFormat::Latex).contains("\\toprule"));
+        assert!(tbl.render(TableFormat::Html).contains("<table>"));
+        assert!(tbl.render(TableFormat::Typst).contains("#table("));
     }
 }
