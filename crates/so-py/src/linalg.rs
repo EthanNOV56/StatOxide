@@ -13,13 +13,17 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 use so_linalg::{
     CholeskyJitterPolicy, CholeskySolver, ColPivQrSolver, EquilibratedCholesky, EquilibratedLu,
-    GenSymEig, HdfeSpec, LowRankPlusDiag, LuSolver, Mat, MatMut, SparseCsc, SvdSolver,
-    SymEigSolver, Workspace, col_ref_from_slice, col_to_vec,
+    GenSymEig, HdfeSpec, LowRankPlusDiag, LuSolver, Mat, MatMut, SparseCholesky, SparseCsc,
+    SvdSolver, SymEigSolver, Workspace, col_ref_from_slice, col_to_vec,
+    sparse_spd_trace_ainv_b_with_workspace,
 };
 
 use crate::numpy_bridge::{
     Array1F64, Array2F64, ScalarOrArray1, ScalarOrSlice, extract_i64_vec, extract_usize_vec,
     mat_to_pyarray2, vec_bool_to_pyarray1, vec_f64_to_pyarray1,
+};
+use crate::result_common::{
+    extract_f64_vec_no_bool, extract_usize_no_bool_py, extract_usize_vec_no_bool,
 };
 use crate::so_err_to_py;
 
@@ -667,6 +671,43 @@ fn sparse_csc_spmv<'py>(
     Ok(vec_f64_to_pyarray1(py, out))
 }
 
+/// Compute exact trace $\operatorname{tr}(A^{-1} B)$ for sparse symmetric CSC matrices
+/// $A \succ 0$ and symmetric $B$ via sparse Cholesky + Takahashi selected inverse (`SelInv`).
+#[pyfunction]
+#[pyo3(signature = (n, a_col_ptr, a_row_idx, a_values, b_col_ptr, b_row_idx, b_values))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches CSC sparse matrix pair signature (n, a_col_ptr, a_row_idx, a_values, b_col_ptr, b_row_idx, b_values)"
+)]
+fn sparse_spd_trace_ainv_b(
+    py: Python<'_>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n: usize,
+    a_col_ptr: &Bound<'_, PyAny>,
+    a_row_idx: &Bound<'_, PyAny>,
+    a_values: &Bound<'_, PyAny>,
+    b_col_ptr: &Bound<'_, PyAny>,
+    b_row_idx: &Bound<'_, PyAny>,
+    b_values: &Bound<'_, PyAny>,
+) -> PyResult<f64> {
+    let a_cp = extract_usize_vec_no_bool(a_col_ptr, "a_col_ptr")?;
+    let a_ri = extract_usize_vec_no_bool(a_row_idx, "a_row_idx")?;
+    let a_val = extract_f64_vec_no_bool(a_values, "a_values")?;
+    let b_cp = extract_usize_vec_no_bool(b_col_ptr, "b_col_ptr")?;
+    let b_ri = extract_usize_vec_no_bool(b_row_idx, "b_row_idx")?;
+    let b_val = extract_f64_vec_no_bool(b_values, "b_values")?;
+    let a_triplets = csc_to_triplets(n, &a_cp, &a_ri, &a_val)?;
+    let b_triplets = csc_to_triplets(n, &b_cp, &b_ri, &b_val)?;
+    py.detach(|| {
+        let a = SparseCsc::from_triplets(n, n, &a_triplets)?;
+        let b = SparseCsc::from_triplets(n, n, &b_triplets)?;
+        let chol = SparseCholesky::factor(&a)?;
+        let ws_bytes = chol.selinv_workspace_bytes()?;
+        let mut ws = Workspace::with_capacity_bytes(ws_bytes).map_err(so_linalg::map_error)?;
+        sparse_spd_trace_ainv_b_with_workspace(&chol, &b, &mut ws)
+    })
+    .map_err(so_err_to_py)
+}
+
 /// Solve an SPD linear system $A x = b$ (1D or 2D RHS) via diagonally equilibrated Cholesky
 /// factorization ($A = D^{-1} L_C L_C^\top D^{-1}$).
 ///
@@ -1159,6 +1200,7 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(sparse_csc_solve_spd_cg, &sub)?)?;
     sub.add_function(wrap_pyfunction!(sparse_csc_solve_spd_cholesky, &sub)?)?;
     sub.add_function(wrap_pyfunction!(sparse_csc_spmv, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(sparse_spd_trace_ainv_b, &sub)?)?;
     sub.add_function(wrap_pyfunction!(hdfe_demean, &sub)?)?;
     parent.add_submodule(&sub)?;
     py.import("sys")?

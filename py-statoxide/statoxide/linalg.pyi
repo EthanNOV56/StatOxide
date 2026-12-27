@@ -68,6 +68,15 @@ def sparse_csc_spmv(
     values: Any,
     x: Any,
 ) -> Any: ...
+def sparse_spd_trace_ainv_b(
+    n: int,
+    a_col_ptr: Any,
+    a_row_idx: Any,
+    a_values: Any,
+    b_col_ptr: Any,
+    b_row_idx: Any,
+    b_values: Any,
+) -> float: ...
 def hdfe_demean(
     cols: Any,
     fe_groups: Any,
@@ -112,6 +121,7 @@ __all__ = [
     "sparse_csc_solve_spd_cg",
     "sparse_csc_solve_spd_cholesky",
     "sparse_csc_spmv",
+    "sparse_spd_trace_ainv_b",
     "svd",
     "svd_cond",
     "svd_pinv",

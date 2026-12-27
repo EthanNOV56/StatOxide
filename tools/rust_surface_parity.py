@@ -386,6 +386,10 @@ INTENTIONAL_RUST_ONLY_PLUMBING: dict[tuple[str, str], str] = {
     ("so-autodiff", "forward_grad"): "Rust closure-based forward-mode AD helper",
     ("so-autodiff", "forward_hessian"): "Rust closure-based forward-mode AD Hessian helper",
     ("so-autodiff", "forward_value_grad_hessian"): "Rust closure-based forward-mode AD helper",
+    (
+        "so-autodiff",
+        "powell_toint_star_coloring",
+    ): "Sparse Hessian Powell-Toint star-coloring kernel primitive (consumed by so-bayes sparse Laplace)",
     # so-dist AD graph helpers
     **{
         ("so-dist", fn): "Rust AD graph node helper (exposed via so-bayes ModelBuilder)"
@@ -446,6 +450,10 @@ INTENTIONAL_RUST_ONLY_PLUMBING: dict[tuple[str, str], str] = {
     ("so-bayes", "mcse_mean"): "Vec<Vec<f64>> wrapper; Python calls zero-copy `mcse_mean_matrix`",
     ("so-bayes", "mcse_sd"): "Vec<Vec<f64>> wrapper; Python calls zero-copy `mcse_sd_matrix`",
     ("so-bayes", "r_hat"): "Vec<Vec<f64>> wrapper; Python calls zero-copy `r_hat_matrix`",
+    (
+        "so-bayes",
+        "sbc_check",
+    ): "Generic Rust closure-taking parallel SBC runner; Python exposes `sbc_from_draws` and `sbc_from_ranks`",
 }
 
 # Subset of `INTENTIONAL_RUST_ONLY_PLUMBING` covered in Python under an equivalent entrypoint.
@@ -457,6 +465,7 @@ EQUIVALENT_COVERED_IN_PY: frozenset[tuple[str, str]] = frozenset(
         ("so-bayes", "mcse_mean"),
         ("so-bayes", "mcse_sd"),
         ("so-bayes", "r_hat"),
+        ("so-bayes", "sbc_check"),
         ("so-infer", "bca_ci_endpoints"),
         ("so-infer", "ess_bulk_chains"),
         ("so-infer", "ess_tail_chains"),

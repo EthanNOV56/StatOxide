@@ -4,10 +4,11 @@ use std::hint::black_box;
 
 use so_core::SoRng;
 use so_linalg::{
-    CholeskySolver, ColPivQrSolver, HdfeSlopeSpec, HdfeSpec, LuSolver, Mat, MatRef, SparseCsc,
-    SvdSolver, SymEigSolver, col_ref_from_slice, frobenius_norm, gram_xtx, mat_ref_col_major,
-    mat_ref_row_major, mat_to_row_major, max_asymmetry, shrink_off_diagonal_in_place,
-    solve_banded_spd,
+    CholeskySolver, ColPivQrSolver, HdfeSlopeSpec, HdfeSpec, LuSolver, Mat, MatRef, SparseCholesky,
+    SparseCsc, SparseSelInv, SvdSolver, SymEigSolver, SymbolicSparseCholesky, Workspace,
+    col_ref_from_slice, frobenius_norm, gram_xtx, mat_ref_col_major, mat_ref_row_major,
+    mat_to_row_major, max_asymmetry, shrink_off_diagonal_in_place, solve_banded_spd,
+    sparse_spd_trace_ainv_b_with_workspace,
 };
 
 use crate::harness::{BenchCaseResult, RunConfig, matches_filter, run_case};
@@ -701,9 +702,73 @@ fn bench_shrink_off_diagonal_in_place(cfg: &RunConfig) -> Result<Option<BenchCas
     )
 }
 
+fn bench_sparse_cholesky_selinv_trace(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 400 } else { 2_000 };
+    let rho = 0.6_f64;
+    let inv_omr2 = 1.0 / (1.0 - rho * rho);
+    let mut triplets_a = Vec::with_capacity(3 * n);
+    let mut triplets_b = Vec::with_capacity(n);
+    for i in 0..n {
+        let diag = if i == 0 || i + 1 == n {
+            inv_omr2 + 0.5
+        } else {
+            (1.0 + rho * rho) * inv_omr2 + 0.5
+        };
+        triplets_a.push((i, i, diag));
+        triplets_b.push((i, i, 1.0));
+        if i + 1 < n {
+            let off = -rho * inv_omr2;
+            triplets_a.push((i + 1, i, off));
+            triplets_a.push((i, i + 1, off));
+        }
+    }
+    let a = SparseCsc::from_triplets(n, n, &triplets_a).map_err(|e| e.to_string())?;
+    let b = SparseCsc::from_triplets(n, n, &triplets_b).map_err(|e| e.to_string())?;
+    let sym = SymbolicSparseCholesky::analyze(&a).map_err(|e| e.to_string())?;
+    let mut factor_ws =
+        Workspace::with_capacity_bytes(sym.factor_workspace_bytes().map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    let mut chol = SparseCholesky::factor_with_symbolic(&sym, &a, &mut factor_ws)
+        .map_err(|e| e.to_string())?;
+    let mut selinv: SparseSelInv = chol.selected_inverse().map_err(|e| e.to_string())?;
+    let mut selinv_ws =
+        Workspace::with_capacity_bytes(chol.selinv_workspace_bytes().map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 15) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "sparse_cholesky_selinv_trace",
+        warmup,
+        iters,
+        || {
+            chol.refactor_into(black_box(&a), &mut factor_ws)
+                .map_err(|e| e.to_string())?;
+            chol.selected_inverse_into(&mut selinv, &mut selinv_ws)
+                .map_err(|e| e.to_string())?;
+            let tr_inv = sparse_spd_trace_ainv_b_with_workspace(
+                black_box(&chol),
+                black_box(&b),
+                &mut selinv_ws,
+            )
+            .map_err(|e| e.to_string())?;
+            let diag_sum: f64 = (0..n).filter_map(|i| selinv.get(i, i)).sum();
+            let err = (tr_inv - diag_sum).abs();
+            if !tr_inv.is_finite() || !err.is_finite() || err > 1e-10 {
+                return Err(format!(
+                    "sparse_cholesky_selinv_trace mismatch: tr={tr_inv}, diag_sum={diag_sum}, err={err:.3e}"
+                ));
+            }
+            Ok(Some(err))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [(&str, CaseFn); 15] = [
+    let cases: [(&str, CaseFn); 16] = [
         ("gram_xtx_dense", bench_gram_xtx_dense),
         ("gram_xtx_col_major", bench_gram_xtx_col_major),
         ("gram_xtx_row_major", bench_gram_xtx_row_major),
@@ -718,6 +783,10 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         ("hdfe_xor_peeling_cascade", bench_hdfe_xor_peeling_cascade),
         ("hdfe_varying_slopes", bench_hdfe_varying_slopes),
         ("sparse_spd_cg_and_banded", bench_sparse_spd_cg_and_banded),
+        (
+            "sparse_cholesky_selinv_trace",
+            bench_sparse_cholesky_selinv_trace,
+        ),
         (
             "shrink_off_diagonal_in_place",
             bench_shrink_off_diagonal_in_place,

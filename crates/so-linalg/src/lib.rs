@@ -68,6 +68,9 @@ pub use matrix_eq::{
     khatri_rao, kronecker, solve_discrete_lyapunov, solve_discrete_sylvester, woodbury_update,
 };
 pub use sparse::{
+    SparseCholesky, SparseSelInv, SymbolicSparseCholesky, sparse_spd_trace_ainv_b_with_workspace,
+};
+pub use sparse::{
     SparseCsc, banded_spd_trace_ainv_b, pcg_op_workspace_bytes, solve_banded_spd,
     solve_spd_cg_op_unpreconditioned_into,
 };

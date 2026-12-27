@@ -9,7 +9,9 @@
 //!   `GlmResult`, `FeOlsResult`, `IvResult`, `CoxPhResult`, `AftResult`).
 //! - [`compute_confint_matrix`]: shared `(p, 2)` Student-$t$ / Normal confidence-interval builder.
 
-use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::{
+    PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods,
+};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString};
@@ -24,8 +26,7 @@ use so_linalg::Mat;
 use so_special::norm_isf;
 
 use crate::numpy_bridge::{
-    Array1F64, Array2F64, extract_design_2d, extract_usize_vec, reject_numpy_masked,
-    vec_f64_to_pyarray1,
+    Array1F64, Array2F64, extract_design_2d, reject_numpy_masked, vec_f64_to_pyarray1,
 };
 use crate::panel::{
     PyFeGlmResult, PyFeNegBinResult, PyFeOlsResult, PyFixestMultiResult, PyIvResult,
@@ -183,6 +184,114 @@ pub(crate) fn extract_opt_u64_no_bool(
     Ok(Some(val.extract::<u64>()?))
 }
 
+/// Reject masked arrays, scalar `bool`/`np.bool_`, and 1D/2D/3D boolean NumPy arrays.
+pub(crate) fn reject_bool_sequence(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<()> {
+    reject_numpy_masked(obj, name)?;
+    if is_py_or_np_bool(obj)
+        || obj.extract::<PyReadonlyArray1<'_, bool>>().is_ok()
+        || obj.extract::<PyReadonlyArray2<'_, bool>>().is_ok()
+        || obj.extract::<PyReadonlyArray3<'_, bool>>().is_ok()
+    {
+        return Err(PyTypeError::new_err(format!(
+            "`{name}` must be numeric, not bool"
+        )));
+    }
+    Ok(())
+}
+
+/// Extract a 1D `Vec<f64>` while strictly rejecting scalars, `bool`/`np.bool_`, `ndarray[bool]`,
+/// masked arrays, and Python sequences containing any boolean element.
+pub(crate) fn extract_f64_vec_no_bool(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
+    reject_bool_sequence(obj, name)?;
+    if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
+        return Err(PyTypeError::new_err(format!(
+            "`{name}` must be a numeric 1D array or sequence, not str/bytes"
+        )));
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, f64>>() {
+        return Ok(arr.as_array().iter().copied().collect());
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, f32>>() {
+        return Ok(arr.as_array().iter().map(|&v| f64::from(v)).collect());
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, i64>>() {
+        return Ok(arr.as_array().iter().map(|&v| v as f64).collect());
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, i32>>() {
+        return Ok(arr.as_array().iter().map(|&v| f64::from(v)).collect());
+    }
+    let iter = obj.try_iter().map_err(|_| {
+        PyTypeError::new_err(format!("`{name}` must be a 1D numeric array or sequence"))
+    })?;
+    let mut out = Vec::new();
+    for item in iter {
+        let elem = item?;
+        out.push(extract_f64_no_bool_py(&elem)?);
+    }
+    Ok(out)
+}
+
+/// Extract a 1D `Vec<usize>` while strictly rejecting scalars, `bool`/`np.bool_`, `ndarray[bool]`,
+/// masked arrays, negative integers, floats, and Python sequences containing any boolean element.
+pub(crate) fn extract_usize_vec_no_bool(
+    obj: &Bound<'_, PyAny>,
+    name: &str,
+) -> PyResult<Vec<usize>> {
+    reject_bool_sequence(obj, name)?;
+    if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyBytes>() {
+        return Err(PyTypeError::new_err(format!(
+            "`{name}` must be a 1D sequence of non-negative integers, not str/bytes"
+        )));
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, usize>>() {
+        return Ok(arr.as_array().iter().copied().collect());
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, i64>>() {
+        let mut out = Vec::with_capacity(arr.len());
+        for &v in arr.as_array() {
+            let u = usize::try_from(v).map_err(|_| {
+                PyValueError::new_err(format!("`{name}` requires non-negative integers, got {v}"))
+            })?;
+            out.push(u);
+        }
+        return Ok(out);
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, i32>>() {
+        let mut out = Vec::with_capacity(arr.len());
+        for &v in arr.as_array() {
+            let u = usize::try_from(v).map_err(|_| {
+                PyValueError::new_err(format!("`{name}` requires non-negative integers, got {v}"))
+            })?;
+            out.push(u);
+        }
+        return Ok(out);
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, u64>>() {
+        let mut out = Vec::with_capacity(arr.len());
+        for &v in arr.as_array() {
+            let u = usize::try_from(v).map_err(|_| {
+                PyValueError::new_err(format!("`{name}` integer {v} exceeds usize::MAX"))
+            })?;
+            out.push(u);
+        }
+        return Ok(out);
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, u32>>() {
+        return Ok(arr.as_array().iter().map(|&v| v as usize).collect());
+    }
+    let iter = obj.try_iter().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "`{name}` must be a 1D sequence of non-negative integers"
+        ))
+    })?;
+    let mut out = Vec::new();
+    for item in iter {
+        let elem = item?;
+        out.push(extract_usize_no_bool_py(&elem)?);
+    }
+    Ok(out)
+}
+
 /// PyO3 `from_py_with` extractor for `usize` rejecting Python `bool` / `np.bool_`.
 pub(crate) fn extract_usize_no_bool_py(obj: &Bound<'_, PyAny>) -> PyResult<usize> {
     if is_py_or_np_bool(obj) {
@@ -329,35 +438,6 @@ pub(crate) fn extract_design_2d_no_bool<'py>(
         }
     }
     extract_design_2d(obj)
-}
-
-/// Extract a 1D non-negative integer vector while strictly rejecting `bool` / `np.bool_`.
-pub(crate) fn extract_usize_vec_no_bool(
-    obj: &Bound<'_, PyAny>,
-    name: &str,
-) -> PyResult<Vec<usize>> {
-    reject_numpy_masked(obj, name)?;
-    if obj.extract::<PyReadonlyArray1<'_, bool>>().is_ok() || is_py_or_np_bool(obj) {
-        return Err(PyTypeError::new_err(format!(
-            "`{name}` must be a 1D non-negative integer array or sequence, not bool"
-        )));
-    }
-    if obj.extract::<PyReadonlyArray1<'_, i64>>().is_err()
-        && obj.extract::<PyReadonlyArray1<'_, i32>>().is_err()
-        && obj.extract::<PyReadonlyArray1<'_, u32>>().is_err()
-        && obj.extract::<PyReadonlyArray1<'_, u64>>().is_err()
-        && let Ok(iter) = obj.try_iter()
-    {
-        for item in iter {
-            let elem = item?;
-            if is_py_or_np_bool(&elem) {
-                return Err(PyTypeError::new_err(format!(
-                    "`{name}` elements must be non-negative integers, not bool"
-                )));
-            }
-        }
-    }
-    extract_usize_vec(obj)
 }
 
 /// PyO3 `from_py_with` extractor for `(usize, usize, usize)` rejecting Python `bool` / `np.bool_`.

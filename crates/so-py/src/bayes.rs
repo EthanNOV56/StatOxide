@@ -11,26 +11,35 @@ use numpy::{
     PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
     PyReadonlyArray3, PyUntypedArrayMethods,
 };
-use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{
+    PyImportError, PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError,
+};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyCapsule, PyDict, PyList};
 use so_bayes::{
-    AdviConfig, AdviMode, AdviResult, BayesFactorResult, BayesLinearConfig, BayesLogisticConfig,
-    BayesRegressionResult, CompiledBayesModel, HierarchicalNormalConfig, HmcConfig, InferenceData,
-    LaplaceConfig, LaplaceResult, LogDensity, MassMatrixKind, MclmcConfig, MetropolisConfig,
-    ModelBuilder, ModelComparisonResult, NutsConfig, Param, ParamSummary, PathfinderConfig,
-    PathfinderResult, PredictiveSamples, PsisLooResult, SavageDickeyResult, SigmaPrior,
-    SliceConfig, SmcConfig, SmcKernel, SmcResult, WaicResult, WalnutsConfig, WeightMethod,
+    AdviConfig, AdviMode, AdviResult, AutoScalePrior, BayesFactorResult, BayesFamily,
+    BayesFormulaConfig, BayesFormulaModel, BayesLinearConfig, BayesLogisticConfig,
+    BayesRegressionResult, BhCalibrationConfig, BhCalibrationResult, CalibrationFailure,
+    CompiledBayesModel, HierarchicalNormalConfig, HmcConfig, InferenceData, LaplaceConfig,
+    LaplaceResult, LogDensity, LooPitConfig, LooPitResult, MassMatrixKind, MclmcConfig,
+    MetropolisConfig, ModelBuilder, ModelComparisonResult, NutsConfig, Param, ParamSummary,
+    PathfinderConfig, PathfinderResult, PredictiveSamples, PsisLooResult, RandomEffectsParam,
+    ReferenceMoments, SavageDickeyResult, SbcConfig, SbcResult, SigmaPrior, SliceConfig, SmcConfig,
+    SmcKernel, SmcResult, SparseLaplaceConfig, SparseLaplaceEval, SparseLaplaceResult,
+    TestedMoment, WaicResult, WalnutsConfig, WeightMethod,
 };
 use so_core::SoRng;
 
+use crate::arrow_bridge::{export_inference_data_arrow_stream, extract_table};
 use crate::numpy_bridge::{
     Array1F64, Array2F64, extract_design_2d, extract_i64_vec, reject_numpy_masked,
     vec_f64_to_pyarray1, vec_usize_to_pyarray1, vec_vec_f64_to_pyarray2,
 };
 use crate::result_common::{
-    extract_f64_no_bool_py, extract_opt_f64_no_bool_py, extract_opt_usize_no_bool_py,
-    extract_u64_no_bool_py, extract_usize_no_bool_py, is_py_or_np_bool,
+    extract_f64_no_bool_py, extract_f64_vec_no_bool, extract_opt_f64_no_bool_py,
+    extract_opt_usize_no_bool_py, extract_strict_bool_py, extract_u64_no_bool_py,
+    extract_usize_no_bool_py, extract_usize_vec_no_bool, is_py_or_np_bool, parse_missing_policy,
+    reject_bool_sequence,
 };
 use crate::so_err_to_py;
 
@@ -125,6 +134,339 @@ fn parse_sigma_prior(name: &str, scale: f64) -> PyResult<SigmaPrior> {
         other => Err(PyValueError::new_err(format!(
             "invalid sigma_prior `{other}` (expected 'half_normal' or 'half_cauchy')"
         ))),
+    }
+}
+
+fn parse_bayes_family(name: &str) -> PyResult<BayesFamily> {
+    match name.to_ascii_lowercase().as_str() {
+        "gaussian" | "normal" => Ok(BayesFamily::Gaussian),
+        "student_t" | "student-t" | "studentt" | "t" => Ok(BayesFamily::StudentT),
+        "bernoulli" | "logit" | "logistic" => Ok(BayesFamily::Bernoulli),
+        "binomial" => Ok(BayesFamily::Binomial),
+        "poisson" => Ok(BayesFamily::Poisson),
+        "negative_binomial" | "negative-binomial" | "negbin" | "nb" | "nb2" => {
+            Ok(BayesFamily::NegativeBinomial)
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid Bayes family `{other}` (expected 'gaussian', 'student_t', 'bernoulli', 'binomial', 'poisson', or 'negative_binomial')"
+        ))),
+    }
+}
+
+fn bayes_family_label(family: BayesFamily) -> &'static str {
+    match family {
+        BayesFamily::Gaussian => "gaussian",
+        BayesFamily::StudentT => "student_t",
+        BayesFamily::Bernoulli => "bernoulli",
+        BayesFamily::Binomial => "binomial",
+        BayesFamily::Poisson => "poisson",
+        BayesFamily::NegativeBinomial => "negative_binomial",
+    }
+}
+
+fn parse_random_effects_param(name: &str) -> PyResult<RandomEffectsParam> {
+    match name.to_ascii_lowercase().as_str() {
+        "non_centered" | "non-centered" | "noncentered" | "ncp" => {
+            Ok(RandomEffectsParam::NonCentered)
+        }
+        "centered" | "cp" => Ok(RandomEffectsParam::Centered),
+        other => Err(PyValueError::new_err(format!(
+            "invalid random_effects_param `{other}` (expected 'non_centered' or 'centered')"
+        ))),
+    }
+}
+
+fn random_effects_param_label(param: RandomEffectsParam) -> &'static str {
+    match param {
+        RandomEffectsParam::NonCentered => "non_centered",
+        RandomEffectsParam::Centered => "centered",
+    }
+}
+
+fn parse_auto_scale_prior(name: &str) -> PyResult<AutoScalePrior> {
+    match name.to_ascii_lowercase().as_str() {
+        "exponential" | "exp" => Ok(AutoScalePrior::Exponential),
+        "half_normal" | "half-normal" | "halfnormal" => Ok(AutoScalePrior::HalfNormal),
+        "half_cauchy" | "half-cauchy" | "halfcauchy" => Ok(AutoScalePrior::HalfCauchy),
+        other => Err(PyValueError::new_err(format!(
+            "invalid scale_prior `{other}` (expected 'exponential', 'half_normal', or 'half_cauchy')"
+        ))),
+    }
+}
+
+fn extract_opt_f64_vec_no_bool(
+    obj: Option<&Bound<'_, PyAny>>,
+    name: &str,
+) -> PyResult<Option<Vec<f64>>> {
+    let Some(o) = obj else {
+        return Ok(None);
+    };
+    if o.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(extract_f64_vec_no_bool(o, name)?))
+}
+
+fn extract_2d_usize_no_bool(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<Vec<usize>>> {
+    reject_bool_sequence(obj, name)?;
+    if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, i64>>() {
+        let shape = arr.shape();
+        let view = arr.as_array();
+        let mut out = Vec::with_capacity(shape[0]);
+        for i in 0..shape[0] {
+            let mut row = Vec::with_capacity(shape[1]);
+            for j in 0..shape[1] {
+                let v = view[(i, j)];
+                row.push(usize::try_from(v).map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "`{name}` requires non-negative integers, got {v}"
+                    ))
+                })?);
+            }
+            out.push(row);
+        }
+        return Ok(out);
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, i32>>() {
+        let shape = arr.shape();
+        let view = arr.as_array();
+        let mut out = Vec::with_capacity(shape[0]);
+        for i in 0..shape[0] {
+            let mut row = Vec::with_capacity(shape[1]);
+            for j in 0..shape[1] {
+                let v = view[(i, j)];
+                row.push(usize::try_from(v).map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "`{name}` requires non-negative integers, got {v}"
+                    ))
+                })?);
+            }
+            out.push(row);
+        }
+        return Ok(out);
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, usize>>() {
+        let shape = arr.shape();
+        let view = arr.as_array();
+        let mut out = Vec::with_capacity(shape[0]);
+        for i in 0..shape[0] {
+            let mut row = Vec::with_capacity(shape[1]);
+            for j in 0..shape[1] {
+                row.push(view[(i, j)]);
+            }
+            out.push(row);
+        }
+        return Ok(out);
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, i64>>() {
+        let mut out = Vec::with_capacity(arr.len());
+        for &v in arr.as_array() {
+            let u = usize::try_from(v).map_err(|_| {
+                PyValueError::new_err(format!("`{name}` requires non-negative integers, got {v}"))
+            })?;
+            out.push(vec![u]);
+        }
+        return Ok(out);
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, i32>>() {
+        let mut out = Vec::with_capacity(arr.len());
+        for &v in arr.as_array() {
+            let u = usize::try_from(v).map_err(|_| {
+                PyValueError::new_err(format!("`{name}` requires non-negative integers, got {v}"))
+            })?;
+            out.push(vec![u]);
+        }
+        return Ok(out);
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, usize>>() {
+        return Ok(arr.as_array().iter().map(|&u| vec![u]).collect());
+    }
+    let items: Vec<Bound<'_, PyAny>> = obj
+        .try_iter()
+        .map_err(|_| {
+            PyTypeError::new_err(format!(
+                "`{name}` must be a 1D or 2D array/sequence of non-negative integers"
+            ))
+        })?
+        .collect::<PyResult<_>>()?;
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Check if 1D sequence of scalars vs 2D sequence of rows.
+    if items[0].try_iter().is_err() {
+        let mut out = Vec::with_capacity(items.len());
+        for item in &items {
+            out.push(vec![extract_usize_no_bool_py(item)?]);
+        }
+        return Ok(out);
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for row_obj in &items {
+        out.push(extract_usize_vec_no_bool(row_obj, name)?);
+    }
+    Ok(out)
+}
+
+fn extract_2d_f64_no_bool(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<Vec<f64>>> {
+    reject_bool_sequence(obj, name)?;
+    if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, f64>>() {
+        let shape = arr.shape();
+        let view = arr.as_array();
+        let mut out = Vec::with_capacity(shape[0]);
+        for i in 0..shape[0] {
+            let mut row = Vec::with_capacity(shape[1]);
+            for j in 0..shape[1] {
+                row.push(view[(i, j)]);
+            }
+            out.push(row);
+        }
+        return Ok(out);
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, f32>>() {
+        let shape = arr.shape();
+        let view = arr.as_array();
+        let mut out = Vec::with_capacity(shape[0]);
+        for i in 0..shape[0] {
+            let mut row = Vec::with_capacity(shape[1]);
+            for j in 0..shape[1] {
+                row.push(f64::from(view[(i, j)]));
+            }
+            out.push(row);
+        }
+        return Ok(out);
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, i64>>() {
+        let shape = arr.shape();
+        let view = arr.as_array();
+        let mut out = Vec::with_capacity(shape[0]);
+        for i in 0..shape[0] {
+            let mut row = Vec::with_capacity(shape[1]);
+            for j in 0..shape[1] {
+                row.push(view[(i, j)] as f64);
+            }
+            out.push(row);
+        }
+        return Ok(out);
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, i32>>() {
+        let shape = arr.shape();
+        let view = arr.as_array();
+        let mut out = Vec::with_capacity(shape[0]);
+        for i in 0..shape[0] {
+            let mut row = Vec::with_capacity(shape[1]);
+            for j in 0..shape[1] {
+                row.push(f64::from(view[(i, j)]));
+            }
+            out.push(row);
+        }
+        return Ok(out);
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, f64>>() {
+        return Ok(arr.as_array().iter().map(|&v| vec![v]).collect());
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, f32>>() {
+        return Ok(arr.as_array().iter().map(|&v| vec![f64::from(v)]).collect());
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, i64>>() {
+        return Ok(arr.as_array().iter().map(|&v| vec![v as f64]).collect());
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, i32>>() {
+        return Ok(arr.as_array().iter().map(|&v| vec![f64::from(v)]).collect());
+    }
+    let items: Vec<Bound<'_, PyAny>> = obj
+        .try_iter()
+        .map_err(|_| {
+            PyTypeError::new_err(format!(
+                "`{name}` must be a 1D or 2D numeric array/sequence"
+            ))
+        })?
+        .collect::<PyResult<_>>()?;
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    if items[0].try_iter().is_err() {
+        let mut out = Vec::with_capacity(items.len());
+        for item in &items {
+            out.push(vec![extract_f64_no_bool_py(item)?]);
+        }
+        return Ok(out);
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for row_obj in &items {
+        out.push(extract_f64_vec_no_bool(row_obj, name)?);
+    }
+    Ok(out)
+}
+
+fn extract_3d_f64_no_bool(
+    obj: &Bound<'_, PyAny>,
+    name: &str,
+    wrap_2d_as_1param: bool,
+) -> PyResult<Vec<Vec<Vec<f64>>>> {
+    reject_bool_sequence(obj, name)?;
+    if let Some(out) = try_extract_3d_numpy(obj) {
+        return Ok(out);
+    }
+    if let Ok(arr2) = obj.extract::<PyReadonlyArray2<'_, f64>>() {
+        let shape = arr2.shape();
+        let view = arr2.as_array();
+        if wrap_2d_as_1param {
+            let mut out = Vec::with_capacity(shape[0]);
+            for i in 0..shape[0] {
+                let mut row = Vec::with_capacity(shape[1]);
+                for j in 0..shape[1] {
+                    row.push(vec![view[(i, j)]]);
+                }
+                out.push(row);
+            }
+            return Ok(out);
+        }
+        let mut chain = Vec::with_capacity(shape[0]);
+        for i in 0..shape[0] {
+            let mut row = Vec::with_capacity(shape[1]);
+            for j in 0..shape[1] {
+                row.push(view[(i, j)]);
+            }
+            chain.push(row);
+        }
+        return Ok(vec![chain]);
+    }
+    let outer: Vec<Bound<'_, PyAny>> = obj
+        .try_iter()
+        .map_err(|_| {
+            PyTypeError::new_err(format!(
+                "`{name}` must be a 3D or 2D numeric array/sequence"
+            ))
+        })?
+        .collect::<PyResult<_>>()?;
+    if outer.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Check if nested 3D or 2D.
+    let first_inner: Vec<Bound<'_, PyAny>> = outer[0]
+        .try_iter()
+        .map_err(|_| {
+            PyTypeError::new_err(format!(
+                "`{name}` must be a 2D or 3D numeric array/sequence"
+            ))
+        })?
+        .collect::<PyResult<_>>()?;
+    let is_3d = first_inner.first().is_some_and(|el| el.try_iter().is_ok());
+    if is_3d {
+        let mut out = Vec::with_capacity(outer.len());
+        for mat_obj in &outer {
+            out.push(extract_2d_f64_no_bool(mat_obj, name)?);
+        }
+        return Ok(out);
+    }
+    let mat2 = extract_2d_f64_no_bool(obj, name)?;
+    if wrap_2d_as_1param {
+        Ok(mat2
+            .into_iter()
+            .map(|r| r.into_iter().map(|v| vec![v]).collect())
+            .collect())
+    } else {
+        Ok(vec![mat2])
     }
 }
 
@@ -588,6 +930,295 @@ fn predictive_to_dict<'py>(py: Python<'py>, p: PredictiveSamples) -> PyResult<Bo
     Ok(out)
 }
 
+fn sparse_laplace_eval_to_dict<'py>(
+    py: Python<'py>,
+    ev: SparseLaplaceEval,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("theta", vec_f64_to_pyarray1(py, ev.theta))?;
+    out.set_item("u_hat", vec_f64_to_pyarray1(py, ev.u_hat))?;
+    out.set_item("joint_logp", ev.joint_logp)?;
+    out.set_item("log_det_h_uu", ev.log_det_h_uu)?;
+    out.set_item("marginal_logp", ev.marginal_logp)?;
+    out.set_item("grad_theta", vec_f64_to_pyarray1(py, ev.grad_theta))?;
+    out.set_item("inner_grad_inf_norm", ev.inner_grad_inf_norm)?;
+    out.set_item("inner_iterations", ev.inner_iterations)?;
+    out.set_item("n_colors", ev.n_colors)?;
+    out.set_item("nnz_h_uu_lower", ev.nnz_h_uu_lower)?;
+    Ok(out)
+}
+
+fn sparse_laplace_result_to_dict<'py>(
+    py: Python<'py>,
+    res: SparseLaplaceResult,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d_theta = res.theta_hat.len();
+    let out = PyDict::new(py);
+    out.set_item("theta_hat", vec_f64_to_pyarray1(py, res.theta_hat))?;
+    out.set_item("u_hat", vec_f64_to_pyarray1(py, res.u_hat))?;
+    out.set_item("joint_logp", res.joint_logp)?;
+    out.set_item("log_det_h_uu", res.log_det_h_uu)?;
+    out.set_item("marginal_logp", res.marginal_logp)?;
+    out.set_item("grad_theta", vec_f64_to_pyarray1(py, res.grad_theta))?;
+    match res.outer_hessian_row_major {
+        Some(h) => out.set_item(
+            "outer_hessian",
+            PyArray1::from_vec(py, h).reshape([d_theta, d_theta])?,
+        )?,
+        None => out.set_item("outer_hessian", py.None())?,
+    }
+    match res.theta_cov_row_major {
+        Some(c) => out.set_item(
+            "theta_cov",
+            PyArray1::from_vec(py, c).reshape([d_theta, d_theta])?,
+        )?,
+        None => out.set_item("theta_cov", py.None())?,
+    }
+    match res.theta_se {
+        Some(se) => out.set_item("theta_se", vec_f64_to_pyarray1(py, se))?,
+        None => out.set_item("theta_se", py.None())?,
+    }
+    out.set_item(
+        "u_conditional_var",
+        vec_f64_to_pyarray1(py, res.u_conditional_var),
+    )?;
+    match res.u_marginal_var {
+        Some(v) => out.set_item("u_marginal_var", vec_f64_to_pyarray1(py, v))?,
+        None => out.set_item("u_marginal_var", py.None())?,
+    }
+    out.set_item("outer_iterations", res.outer_iterations)?;
+    out.set_item("outer_converged", res.outer_converged)?;
+    out.set_item("n_colors", res.n_colors)?;
+    out.set_item("nnz_h_uu_lower", res.nnz_h_uu_lower)?;
+    out.set_item("nnz_chol_l", res.nnz_chol_l)?;
+    Ok(out)
+}
+
+fn sbc_result_to_dict<'py>(py: Python<'py>, res: SbcResult) -> PyResult<Bound<'py, PyDict>> {
+    let params = PyList::empty(py);
+    for p in res.params {
+        let d = PyDict::new(py);
+        d.set_item("name", p.name)?;
+        d.set_item("ranks", vec_usize_to_pyarray1(py, p.ranks)?)?;
+        d.set_item("grid", vec_f64_to_pyarray1(py, p.grid))?;
+        d.set_item("ecdf_diff", vec_f64_to_pyarray1(py, p.ecdf_diff))?;
+        d.set_item("envelope_lower", vec_f64_to_pyarray1(py, p.envelope_lower))?;
+        d.set_item("envelope_upper", vec_f64_to_pyarray1(py, p.envelope_upper))?;
+        d.set_item("gamma", p.gamma)?;
+        d.set_item("gamma_obs", p.gamma_obs)?;
+        d.set_item("ecdf_p_value", p.ecdf_p_value)?;
+        d.set_item("pass_simultaneous_envelope", p.pass_simultaneous_envelope)?;
+        d.set_item("chi2_stat", p.chi2_stat)?;
+        d.set_item("chi2_df", p.chi2_df)?;
+        d.set_item("chi2_p_value", p.chi2_p_value)?;
+        d.set_item("ks_stat", p.ks_stat)?;
+        d.set_item("ks_p_value", p.ks_p_value)?;
+        params.append(d)?;
+    }
+    let out = PyDict::new(py);
+    out.set_item("n_sims", res.n_sims)?;
+    out.set_item("max_rank", res.max_rank)?;
+    out.set_item("alpha", res.alpha)?;
+    out.set_item("params", params)?;
+    out.set_item("min_p_value", res.min_p_value)?;
+    out.set_item("pass_simultaneous_envelope", res.pass_simultaneous_envelope)?;
+    out.set_item("passed", res.passed)?;
+    Ok(out)
+}
+
+fn loo_pit_result_to_dict<'py>(py: Python<'py>, res: LooPitResult) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("u_values", vec_f64_to_pyarray1(py, res.u_values))?;
+    out.set_item("pareto_k", vec_f64_to_pyarray1(py, res.pareto_k))?;
+    out.set_item("n_high_pareto_k", res.n_high_pareto_k)?;
+    out.set_item("grid", vec_f64_to_pyarray1(py, res.grid))?;
+    out.set_item("ecdf_diff", vec_f64_to_pyarray1(py, res.ecdf_diff))?;
+    out.set_item(
+        "envelope_lower",
+        vec_f64_to_pyarray1(py, res.envelope_lower),
+    )?;
+    out.set_item(
+        "envelope_upper",
+        vec_f64_to_pyarray1(py, res.envelope_upper),
+    )?;
+    out.set_item("gamma", res.gamma)?;
+    out.set_item("gamma_obs", res.gamma_obs)?;
+    out.set_item("ecdf_p_value", res.ecdf_p_value)?;
+    out.set_item("pass_simultaneous_envelope", res.pass_simultaneous_envelope)?;
+    out.set_item("ks_stat", res.ks_stat)?;
+    out.set_item("ks_p_value", res.ks_p_value)?;
+    Ok(out)
+}
+
+fn bh_calibration_result_to_dict<'py>(
+    py: Python<'py>,
+    res: BhCalibrationResult,
+) -> PyResult<Bound<'py, PyDict>> {
+    let params = PyList::empty(py);
+    for p in res.params {
+        let d = PyDict::new(py);
+        d.set_item("name", p.name)?;
+        d.set_item("mean", p.mean)?;
+        d.set_item("sd", p.sd)?;
+        d.set_item("ref_mean", p.ref_mean)?;
+        d.set_item("ref_sd", p.ref_sd)?;
+        d.set_item("r_hat", p.r_hat)?;
+        d.set_item("ess_bulk", p.ess_bulk)?;
+        d.set_item("z_mean", p.z_mean)?;
+        d.set_item("z_second_moment", p.z_second_moment)?;
+        d.set_item("p_mean", p.p_mean)?;
+        d.set_item("p_second_moment", p.p_second_moment)?;
+        d.set_item("bh_p_mean", p.bh_p_mean)?;
+        d.set_item("bh_p_second_moment", p.bh_p_second_moment)?;
+        d.set_item("mean_rejected", p.mean_rejected)?;
+        d.set_item("second_moment_rejected", p.second_moment_rejected)?;
+        params.append(d)?;
+    }
+    let failures = PyList::empty(py);
+    for f in res.failures {
+        let d = PyDict::new(py);
+        match f {
+            CalibrationFailure::RhatExceeded {
+                param,
+                r_hat,
+                max_r_hat,
+            } => {
+                d.set_item("kind", "rhat_exceeded")?;
+                d.set_item("param", param)?;
+                d.set_item("r_hat", r_hat)?;
+                d.set_item("max_r_hat", max_r_hat)?;
+            }
+            CalibrationFailure::InsufficientEss {
+                param,
+                ess_bulk,
+                min_ess,
+            } => {
+                d.set_item("kind", "insufficient_ess")?;
+                d.set_item("param", param)?;
+                d.set_item("ess_bulk", ess_bulk)?;
+                d.set_item("min_ess", min_ess)?;
+            }
+            CalibrationFailure::BhRejected {
+                param,
+                moment,
+                z_score,
+                bh_p_value,
+                q,
+            } => {
+                d.set_item("kind", "bh_rejected")?;
+                d.set_item("param", param)?;
+                d.set_item(
+                    "moment",
+                    match moment {
+                        TestedMoment::Mean => "mean",
+                        TestedMoment::SecondMoment => "second_moment",
+                    },
+                )?;
+                d.set_item("z_score", z_score)?;
+                d.set_item("bh_p_value", bh_p_value)?;
+                d.set_item("q", q)?;
+            }
+        }
+        failures.append(d)?;
+    }
+    let out = PyDict::new(py);
+    out.set_item("q", res.q)?;
+    out.set_item("params", params)?;
+    out.set_item("z_scores", vec_f64_to_pyarray1(py, res.z_scores))?;
+    out.set_item("p_values", vec_f64_to_pyarray1(py, res.p_values))?;
+    out.set_item(
+        "bh_adjusted_p_values",
+        vec_f64_to_pyarray1(py, res.bh_adjusted_p_values),
+    )?;
+    out.set_item("bh_rejected", res.bh_rejected)?;
+    out.set_item("max_r_hat", res.max_r_hat)?;
+    out.set_item("min_ess_bulk", res.min_ess_bulk)?;
+    out.set_item("r_hat_passed", res.r_hat_passed)?;
+    out.set_item("ess_passed", res.ess_passed)?;
+    out.set_item("bh_passed", res.bh_passed)?;
+    out.set_item("passed", res.passed)?;
+    out.set_item("failures", failures)?;
+    Ok(out)
+}
+
+fn advi_result_to_dict<'py>(py: Python<'py>, res: AdviResult) -> PyResult<Bound<'py, PyDict>> {
+    let d = res.mean.len();
+    let chol = PyArray1::from_vec(py, res.cov_chol_row_major).reshape([d, d])?;
+    let std_arr = vec_f64_to_pyarray1(py, res.std);
+    let mode_label = match res.mode {
+        AdviMode::MeanField => "mean_field",
+        AdviMode::FullRank => "full_rank",
+    };
+
+    let out = PyDict::new(py);
+    out.set_item(
+        "idata",
+        Py::new(py, PyInferenceData::from_idata(res.draws))?,
+    )?;
+    out.set_item("mode", mode_label)?;
+    out.set_item("elbo_history", vec_f64_to_pyarray1(py, res.elbo_history))?;
+    out.set_item("final_elbo", res.final_elbo)?;
+    out.set_item("mean", vec_f64_to_pyarray1(py, res.mean))?;
+    out.set_item("std", &std_arr)?;
+    out.set_item("cov_chol", &chol)?;
+    match res.mode {
+        AdviMode::MeanField => out.set_item("scale_or_chol", &std_arr)?,
+        AdviMode::FullRank => out.set_item("scale_or_chol", &chol)?,
+    }
+    out.set_item("iterations", res.iterations)?;
+    out.set_item("converged", res.converged)?;
+    Ok(out)
+}
+
+fn pathfinder_result_to_dict<'py>(
+    py: Python<'py>,
+    res: PathfinderResult,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item(
+        "idata",
+        Py::new(py, PyInferenceData::from_idata(res.draws))?,
+    )?;
+    out.set_item("mean", vec_f64_to_pyarray1(py, res.mean))?;
+    out.set_item("std", vec_f64_to_pyarray1(py, res.std))?;
+    out.set_item("elbo", res.best_elbo)?;
+    out.set_item("path_elbos", vec_f64_to_pyarray1(py, res.path_elbos))?;
+    out.set_item("pareto_k", res.pareto_k)?;
+    Ok(out)
+}
+
+fn laplace_result_to_dict<'py>(
+    py: Python<'py>,
+    res: LaplaceResult,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = res.mode_unconstrained.len();
+    let cov = PyArray1::from_vec(py, res.cov_row_major).reshape([d, d])?;
+
+    let out = PyDict::new(py);
+    out.set_item(
+        "idata",
+        Py::new(py, PyInferenceData::from_idata(res.draws))?,
+    )?;
+    out.set_item(
+        "map_unconstrained",
+        vec_f64_to_pyarray1(py, res.mode_unconstrained),
+    )?;
+    out.set_item(
+        "map_constrained",
+        vec_f64_to_pyarray1(py, res.mode_constrained),
+    )?;
+    out.set_item("cov_unconstrained", cov)?;
+    out.set_item(
+        "std_unconstrained",
+        vec_f64_to_pyarray1(py, res.std_unconstrained),
+    )?;
+    out.set_item("logp_at_mode", res.logp_at_mode)?;
+    out.set_item("log_marginal_likelihood", res.log_marginal_likelihood)?;
+    out.set_item("iterations", res.iterations)?;
+    out.set_item("converged", res.converged)?;
+    Ok(out)
+}
+
 fn preset_result_to_dict<'py>(
     py: Python<'py>,
     res: BayesRegressionResult,
@@ -596,12 +1227,7 @@ fn preset_result_to_dict<'py>(
     let n_div = res.summary.n_divergences;
     let bfmi = res.summary.bfmi;
     let rows = summary_rows_to_pylist(py, res.summary.params)?;
-    let idata_obj = Py::new(
-        py,
-        PyInferenceData {
-            idata: res.inference_data,
-        },
-    )?;
+    let idata_obj = Py::new(py, PyInferenceData::from_idata(res.inference_data))?;
     out.set_item("idata", idata_obj)?;
     out.set_item("summary", rows)?;
     out.set_item("psis_loo", psis_loo_to_dict(py, res.loo)?)?;
@@ -1693,7 +2319,15 @@ impl PyModelBuilder {
 /// sampler statistics, and optional pointwise log-likelihoods.
 #[pyclass(name = "InferenceData", module = "statoxide.bayes", frozen)]
 struct PyInferenceData {
-    idata: InferenceData,
+    idata: Arc<InferenceData>,
+}
+
+impl PyInferenceData {
+    fn from_idata(idata: InferenceData) -> Self {
+        Self {
+            idata: Arc::new(idata),
+        }
+    }
 }
 
 #[pymethods]
@@ -1845,6 +2479,83 @@ impl PyInferenceData {
             .detach(|| so_bayes::bfmi_per_chain(energies))
             .map_err(so_err_to_py)?;
         Ok(vec_f64_to_pyarray1(py, vals))
+    }
+
+    /// Export posterior draws via the zero-copy Apache Arrow C Stream PyCapsule protocol.
+    ///
+    /// Emits columns `chain: int64`, `draw: int64`, and one `float64` column per parameter
+    /// backed directly by `InferenceData`'s contiguous parameter-major storage.
+    #[pyo3(signature = (requested_schema = None))]
+    fn __arrow_c_stream__<'py>(
+        &self,
+        py: Python<'py>,
+        requested_schema: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        if let Some(req) = requested_schema
+            && !req.is_none()
+        {
+            return Err(PyNotImplementedError::new_err(
+                "InferenceData.__arrow_c_stream__ does not support requested_schema casting",
+            ));
+        }
+        export_inference_data_arrow_stream(py, Arc::clone(&self.idata))
+    }
+
+    /// Materialize a zero-copy `pyarrow.Table` via `__arrow_c_stream__()`.
+    ///
+    /// Raises `ImportError` if `pyarrow` is not installed.
+    fn to_arrow<'py>(slf: PyRef<'py, Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let pa = py.import("pyarrow").map_err(|_| {
+            PyImportError::new_err(
+                "pyarrow is required for InferenceData.to_arrow(); install pyarrow or consume __arrow_c_stream__() directly",
+            )
+        })?;
+        pa.getattr("table")?.call1((slf,))
+    }
+
+    /// Convert directly to an `arviz.InferenceData` populated from parameter-major posterior
+    /// draws, sampler statistics, and optional pointwise log-likelihoods.
+    ///
+    /// Raises `ImportError` if `arviz` is not installed, or `ValueError` if any parameter is
+    /// named `"chain"` or `"draw"` (which collides with reserved xarray/ArviZ coordinate dims).
+    fn to_arviz<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        for name in &self.idata.param_names {
+            if name == "chain" || name == "draw" {
+                return Err(PyValueError::new_err(format!(
+                    "parameter name `{name}` collides with reserved ArviZ/xarray coordinate dimension `{name}`; rename the parameter or use `idata.posterior()` directly"
+                )));
+            }
+        }
+        let az = py.import("arviz").map_err(|_| {
+            PyImportError::new_err("arviz is required for InferenceData.to_arviz(); install arviz")
+        })?;
+        let posterior = self.posterior(py)?;
+        let ss = &self.idata.sample_stats;
+        let sample_stats = PyDict::new(py);
+        sample_stats.set_item("lp", vec_vec_f64_to_pyarray2(py, &ss.lp)?)?;
+        sample_stats.set_item("energy", vec_vec_f64_to_pyarray2(py, &ss.energy)?)?;
+        sample_stats.set_item("diverging", vec_vec_bool_to_pyarray2(py, &ss.diverging)?)?;
+        sample_stats.set_item("tree_depth", vec_vec_usize_to_pyarray2(py, &ss.tree_depth)?)?;
+        sample_stats.set_item("step_size", vec_vec_f64_to_pyarray2(py, &ss.step_size)?)?;
+        sample_stats.set_item("accept_stat", vec_vec_f64_to_pyarray2(py, &ss.accept_stat)?)?;
+        sample_stats.set_item("n_leapfrog", vec_vec_usize_to_pyarray2(py, &ss.n_leapfrog)?)?;
+
+        let groups = PyDict::new(py);
+        groups.set_item("posterior", posterior)?;
+        groups.set_item("sample_stats", sample_stats)?;
+        if let Some(ref ll) = self.idata.log_likelihood {
+            let ll_dict = PyDict::new(py);
+            ll_dict.set_item("y", vec3_f64_to_pyarray3(py, ll)?)?;
+            groups.set_item("log_likelihood", ll_dict)?;
+        }
+        let from_dict = az.getattr("from_dict")?;
+        // ArviZ >= 1.0 takes a single positional nested group dict (`from_dict(data)`) and returns
+        // an xarray DataTree; ArviZ 0.x takes keyword group dicts (`from_dict(**groups)`).
+        match from_dict.call1((&groups,)) {
+            Ok(res) => Ok(res),
+            Err(err) if err.is_instance_of::<PyTypeError>(py) => from_dict.call((), Some(&groups)),
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -2061,7 +2772,7 @@ impl PyCompiledModel {
         let idata = py
             .detach(|| so_bayes::sample_nuts(&self.model, &cfg))
             .map_err(so_err_to_py)?;
-        Ok(PyInferenceData { idata })
+        Ok(PyInferenceData::from_idata(idata))
     }
 
     /// Sample from the posterior using Within-Orbit Adaptive Leapfrog NUTS (WALNUTS).
@@ -2127,7 +2838,7 @@ impl PyCompiledModel {
         let idata = py
             .detach(|| so_bayes::sample_walnuts(&self.model, &cfg))
             .map_err(so_err_to_py)?;
-        Ok(PyInferenceData { idata })
+        Ok(PyInferenceData::from_idata(idata))
     }
 
     /// Sample from the posterior using unadjusted Microcanonical Langevin Monte Carlo (MCLMC).
@@ -2182,7 +2893,7 @@ impl PyCompiledModel {
         let idata = py
             .detach(|| so_bayes::sample_mclmc(&self.model, &cfg))
             .map_err(so_err_to_py)?;
-        Ok(PyInferenceData { idata })
+        Ok(PyInferenceData::from_idata(idata))
     }
 
     /// Sample from the posterior using static Euclidean HMC.
@@ -2239,7 +2950,7 @@ impl PyCompiledModel {
         let idata = py
             .detach(|| so_bayes::sample_hmc(&self.model, &cfg))
             .map_err(so_err_to_py)?;
-        Ok(PyInferenceData { idata })
+        Ok(PyInferenceData::from_idata(idata))
     }
 
     /// Sample from the posterior using Neal (2003) coordinate-wise Slice Sampling.
@@ -2285,7 +2996,7 @@ impl PyCompiledModel {
         let idata = py
             .detach(|| so_bayes::sample_slice(&self.model, &cfg))
             .map_err(so_err_to_py)?;
-        Ok(PyInferenceData { idata })
+        Ok(PyInferenceData::from_idata(idata))
     }
 
     /// Sample from the posterior using Adaptive Random-Walk Metropolis-Hastings.
@@ -2331,7 +3042,7 @@ impl PyCompiledModel {
         let idata = py
             .detach(|| so_bayes::sample_metropolis(&self.model, &cfg))
             .map_err(so_err_to_py)?;
-        Ok(PyInferenceData { idata })
+        Ok(PyInferenceData::from_idata(idata))
     }
 
     /// Sample using adaptive-tempering Sequential Monte Carlo (SMC) with exact log marginal likelihood.
@@ -2391,7 +3102,10 @@ impl PyCompiledModel {
         }
 
         let out = PyDict::new(py);
-        out.set_item("idata", Py::new(py, PyInferenceData { idata: res.draws })?)?;
+        out.set_item(
+            "idata",
+            Py::new(py, PyInferenceData::from_idata(res.draws))?,
+        )?;
         out.set_item("log_marginal_likelihood", res.log_marginal_likelihood)?;
         out.set_item(
             "chain_log_marginal_likelihoods",
@@ -2450,30 +3164,7 @@ impl PyCompiledModel {
         let res: AdviResult = py
             .detach(|| so_bayes::fit_advi(&self.model, &cfg))
             .map_err(so_err_to_py)?;
-
-        let d = res.mean.len();
-        let chol = PyArray1::from_vec(py, res.cov_chol_row_major).reshape([d, d])?;
-        let std_arr = vec_f64_to_pyarray1(py, res.std);
-        let mode_label = match res.mode {
-            AdviMode::MeanField => "mean_field",
-            AdviMode::FullRank => "full_rank",
-        };
-
-        let out = PyDict::new(py);
-        out.set_item("idata", Py::new(py, PyInferenceData { idata: res.draws })?)?;
-        out.set_item("mode", mode_label)?;
-        out.set_item("elbo_history", vec_f64_to_pyarray1(py, res.elbo_history))?;
-        out.set_item("final_elbo", res.final_elbo)?;
-        out.set_item("mean", vec_f64_to_pyarray1(py, res.mean))?;
-        out.set_item("std", &std_arr)?;
-        out.set_item("cov_chol", &chol)?;
-        match res.mode {
-            AdviMode::MeanField => out.set_item("scale_or_chol", &std_arr)?,
-            AdviMode::FullRank => out.set_item("scale_or_chol", &chol)?,
-        }
-        out.set_item("iterations", res.iterations)?;
-        out.set_item("converged", res.converged)?;
-        Ok(out)
+        advi_result_to_dict(py, res)
     }
 
     /// Fit single- or multi-path Pathfinder variational approximation with PSIS resampling.
@@ -2525,15 +3216,7 @@ impl PyCompiledModel {
         let res: PathfinderResult = py
             .detach(|| so_bayes::fit_pathfinder(&self.model, &cfg))
             .map_err(so_err_to_py)?;
-
-        let out = PyDict::new(py);
-        out.set_item("idata", Py::new(py, PyInferenceData { idata: res.draws })?)?;
-        out.set_item("mean", vec_f64_to_pyarray1(py, res.mean))?;
-        out.set_item("std", vec_f64_to_pyarray1(py, res.std))?;
-        out.set_item("elbo", res.best_elbo)?;
-        out.set_item("path_elbos", vec_f64_to_pyarray1(py, res.path_elbos))?;
-        out.set_item("pareto_k", res.pareto_k)?;
-        Ok(out)
+        pathfinder_result_to_dict(py, res)
     }
 
     /// Fit an exact MAP + Laplace Gaussian posterior approximation.
@@ -2573,30 +3256,113 @@ impl PyCompiledModel {
         let res: LaplaceResult = py
             .detach(|| so_bayes::fit_laplace(&self.model, &cfg))
             .map_err(so_err_to_py)?;
+        laplace_result_to_dict(py, res)
+    }
 
-        let d = res.mode_unconstrained.len();
-        let cov = PyArray1::from_vec(py, res.cov_row_major).reshape([d, d])?;
+    /// Evaluate the TMB-grade Sparse Marginal Laplace log-likelihood and exact implicit outer
+    /// gradient at a fixed `theta` over the partition `(theta_indices, latent_indices)`.
+    #[pyo3(signature = (
+        theta,
+        theta_indices,
+        latent_indices,
+        u_init = None,
+        inner_max_iter = 50,
+        inner_grad_tol = 1e-10,
+        max_lm_damping = 1e12,
+    ))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches SparseLaplaceConfig evaluation surface"
+    )]
+    fn eval_marginal_laplace<'py>(
+        &self,
+        py: Python<'py>,
+        theta: &Bound<'py, PyAny>,
+        theta_indices: &Bound<'py, PyAny>,
+        latent_indices: &Bound<'py, PyAny>,
+        u_init: Option<&Bound<'py, PyAny>>,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] inner_max_iter: usize,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] inner_grad_tol: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] max_lm_damping: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let th = extract_f64_vec_no_bool(theta, "theta")?;
+        let t_idx = extract_usize_vec_no_bool(theta_indices, "theta_indices")?;
+        let u_idx = extract_usize_vec_no_bool(latent_indices, "latent_indices")?;
+        let u0 = extract_opt_f64_vec_no_bool(u_init, "u_init")?;
+        let cfg = SparseLaplaceConfig {
+            inner_max_iter,
+            inner_grad_tol,
+            max_lm_damping,
+            ..SparseLaplaceConfig::default()
+        };
+        let ev = py
+            .detach(|| {
+                so_bayes::eval_marginal_laplace(
+                    self.model.joint_graph(),
+                    &t_idx,
+                    &u_idx,
+                    &th,
+                    u0.as_deref(),
+                    &cfg,
+                )
+            })
+            .map_err(so_err_to_py)?;
+        sparse_laplace_eval_to_dict(py, ev)
+    }
 
-        let out = PyDict::new(py);
-        out.set_item("idata", Py::new(py, PyInferenceData { idata: res.draws })?)?;
-        out.set_item(
-            "map_unconstrained",
-            vec_f64_to_pyarray1(py, res.mode_unconstrained),
-        )?;
-        out.set_item(
-            "map_constrained",
-            vec_f64_to_pyarray1(py, res.mode_constrained),
-        )?;
-        out.set_item("cov_unconstrained", cov)?;
-        out.set_item(
-            "std_unconstrained",
-            vec_f64_to_pyarray1(py, res.std_unconstrained),
-        )?;
-        out.set_item("logp_at_mode", res.logp_at_mode)?;
-        out.set_item("log_marginal_likelihood", res.log_marginal_likelihood)?;
-        out.set_item("iterations", res.iterations)?;
-        out.set_item("converged", res.converged)?;
-        Ok(out)
+    /// Maximize the TMB-grade Sparse Marginal Laplace log-likelihood over `theta_indices`
+    /// while integrating out `latent_indices`.
+    #[pyo3(signature = (
+        theta_indices,
+        latent_indices,
+        init_theta = None,
+        init_u = None,
+        inner_max_iter = 50,
+        inner_grad_tol = 1e-10,
+        outer_max_iter = 200,
+        outer_grad_tol = 1e-6,
+        compute_outer_hessian = true,
+        fd_step = 1e-5,
+        max_lm_damping = 1e12,
+    ))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches full SparseLaplaceConfig surface for Python callers"
+    )]
+    fn fit_marginal_laplace<'py>(
+        &self,
+        py: Python<'py>,
+        theta_indices: &Bound<'py, PyAny>,
+        latent_indices: &Bound<'py, PyAny>,
+        init_theta: Option<&Bound<'py, PyAny>>,
+        init_u: Option<&Bound<'py, PyAny>>,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] inner_max_iter: usize,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] inner_grad_tol: f64,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] outer_max_iter: usize,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] outer_grad_tol: f64,
+        #[pyo3(from_py_with = extract_strict_bool_py)] compute_outer_hessian: bool,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] fd_step: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] max_lm_damping: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let t_idx = extract_usize_vec_no_bool(theta_indices, "theta_indices")?;
+        let u_idx = extract_usize_vec_no_bool(latent_indices, "latent_indices")?;
+        let cfg = SparseLaplaceConfig {
+            inner_max_iter,
+            inner_grad_tol,
+            outer_max_iter,
+            outer_grad_tol,
+            init_theta: extract_opt_f64_vec_no_bool(init_theta, "init_theta")?,
+            init_u: extract_opt_f64_vec_no_bool(init_u, "init_u")?,
+            compute_outer_hessian,
+            fd_step,
+            max_lm_damping,
+        };
+        let res = py
+            .detach(|| {
+                so_bayes::fit_marginal_laplace(self.model.joint_graph(), &t_idx, &u_idx, &cfg)
+            })
+            .map_err(so_err_to_py)?;
+        sparse_laplace_result_to_dict(py, res)
     }
 
     /// Draw ancestral prior predictive samples `(param_draws, obs_draws)`.
@@ -3263,6 +4029,1320 @@ fn savage_dickey_bf<'py>(
 }
 
 // ============================================================================
+// #[pyclass] BayesFormulaModel (brms / Bambi Formula PPL Frontend)
+// ============================================================================
+
+/// Compiled `brms`/`Bambi`-style Bayesian formula model with centered fixed effects,
+/// auto-scaled weakly informative priors, and automatic non-centered `(1 + x | group)`
+/// random effects.
+#[pyclass(name = "BayesFormulaModel", module = "statoxide.bayes", frozen)]
+struct PyBayesFormulaModel {
+    inner: BayesFormulaModel,
+}
+
+#[pymethods]
+impl PyBayesFormulaModel {
+    /// Build a compiled `BayesFormulaModel` from a Wilkinson–Rogers formula and tabular data.
+    #[new]
+    #[pyo3(signature = (
+        formula,
+        data,
+        family = "gaussian",
+        missing = "raise",
+        random_effects_param = "non_centered",
+        center_predictors = true,
+        scale_prior = "exponential",
+        prior_scale_multiplier = 2.5,
+        lkj_eta = 2.0,
+        binomial_trials_col = None,
+        binomial_trials = None,
+    ))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches full BayesFormulaConfig surface for Python callers"
+    )]
+    fn new(
+        py: Python<'_>,
+        formula: &str,
+        data: &Bound<'_, PyAny>,
+        family: &str,
+        missing: &str,
+        random_effects_param: &str,
+        #[pyo3(from_py_with = extract_strict_bool_py)] center_predictors: bool,
+        scale_prior: &str,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] prior_scale_multiplier: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] lkj_eta: f64,
+        binomial_trials_col: Option<String>,
+        binomial_trials: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let table = extract_table(py, data)?;
+        let fam = parse_bayes_family(family)?;
+        let cfg = BayesFormulaConfig {
+            missing: parse_missing_policy(missing)?,
+            random_effects_param: parse_random_effects_param(random_effects_param)?,
+            center_predictors,
+            scale_prior: parse_auto_scale_prior(scale_prior)?,
+            prior_scale_multiplier,
+            lkj_eta,
+            binomial_trials_col,
+            binomial_trials: extract_opt_f64_vec_no_bool(binomial_trials, "binomial_trials")?,
+        };
+        let inner = py
+            .detach(|| BayesFormulaModel::from_formula(formula, &table.as_view(), fam, &cfg))
+            .map_err(so_err_to_py)?;
+        Ok(Self { inner })
+    }
+
+    #[getter]
+    fn family(&self) -> &'static str {
+        bayes_family_label(self.inner.family())
+    }
+
+    #[getter]
+    fn random_effects_param(&self) -> &'static str {
+        random_effects_param_label(self.inner.random_effects_param())
+    }
+
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.n_obs()
+    }
+
+    #[getter]
+    fn kept_rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.inner.kept_rows().to_vec())
+    }
+
+    #[getter]
+    fn response<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.response().to_vec())
+    }
+
+    #[getter]
+    fn binomial_trials<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray1<i64>>>> {
+        match self.inner.binomial_trials() {
+            Some(ts) => {
+                let mut out = Vec::with_capacity(ts.len());
+                for &v in ts {
+                    out.push(i64::try_from(v).map_err(|_| {
+                        PyValueError::new_err(format!("binomial trial count {v} exceeds i64::MAX"))
+                    })?);
+                }
+                Ok(Some(PyArray1::from_vec(py, out)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    #[getter]
+    fn has_intercept(&self) -> bool {
+        self.inner.has_intercept()
+    }
+
+    #[getter]
+    fn centered_predictors(&self) -> bool {
+        self.inner.centered_predictors()
+    }
+
+    #[getter]
+    fn fixed_effect_names(&self) -> Vec<String> {
+        self.inner.fixed_effect_names().to_vec()
+    }
+
+    #[getter]
+    fn predictor_means<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.predictor_means().to_vec())
+    }
+
+    #[getter]
+    fn predictor_sds<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, self.inner.predictor_sds().to_vec())
+    }
+
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.inner.compiled().param_names().to_vec()
+    }
+
+    #[getter]
+    fn unconstrained_names(&self) -> Vec<String> {
+        self.inner.compiled().unconstrained_names().to_vec()
+    }
+
+    #[getter]
+    fn unconstrained_dim(&self) -> usize {
+        self.inner.compiled().unconstrained_dim()
+    }
+
+    #[getter]
+    fn theta_indices(&self) -> Vec<usize> {
+        self.inner.theta_indices().to_vec()
+    }
+
+    #[getter]
+    fn u_indices(&self) -> Vec<usize> {
+        self.inner.u_indices().to_vec()
+    }
+
+    #[getter]
+    fn random_effect_blocks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let list = PyList::empty(py);
+        for blk in self.inner.random_effect_blocks() {
+            let d = PyDict::new(py);
+            d.set_item("group_name", &blk.group_name)?;
+            d.set_item("group_levels", &blk.group_levels)?;
+            d.set_item("col_names", &blk.col_names)?;
+            d.set_item("correlated", blk.correlated)?;
+            d.set_item("u_indices", &blk.u_indices)?;
+            d.set_item("hyper_indices", &blk.hyper_indices)?;
+            list.append(d)?;
+        }
+        Ok(list)
+    }
+
+    /// Return a cloned `CompiledModel` handle for low-level graph/inference access.
+    fn compiled(&self) -> PyCompiledModel {
+        PyCompiledModel {
+            model: self.inner.compiled().clone(),
+        }
+    }
+
+    /// Sample from the formula model posterior using dynamic multinomial NUTS.
+    #[pyo3(signature = (
+        n_draws = 1000,
+        n_warmup = 1000,
+        n_chains = 4,
+        target_accept = 0.8,
+        max_treedepth = 10,
+        mass_matrix = "fisher_diag",
+        compute_log_lik = true,
+        seed = 42,
+        max_delta_h = 1000.0,
+        init_step_size = None,
+        init = None,
+        init_radius = 1.0,
+        max_rank = None,
+    ))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches full NutsConfig surface for Python callers"
+    )]
+    fn sample_nuts(
+        &self,
+        py: Python<'_>,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_draws: usize,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_warmup: usize,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_chains: usize,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] target_accept: f64,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] max_treedepth: usize,
+        mass_matrix: &str,
+        #[pyo3(from_py_with = extract_strict_bool_py)] compute_log_lik: bool,
+        #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] max_delta_h: f64,
+        #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] init_step_size: Option<f64>,
+        init: Option<&Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] init_radius: f64,
+        #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] max_rank: Option<usize>,
+    ) -> PyResult<PyInferenceData> {
+        let cfg = NutsConfig {
+            n_chains,
+            n_warmup,
+            n_draws,
+            target_accept,
+            max_treedepth,
+            max_delta_h,
+            mass_matrix: parse_mass_matrix(mass_matrix, max_rank)?,
+            init_step_size,
+            init: extract_opt_vec_f64(init)?,
+            init_radius,
+            compute_log_lik,
+            seed,
+        };
+        let idata = py
+            .detach(|| self.inner.sample_nuts(&cfg))
+            .map_err(so_err_to_py)?;
+        Ok(PyInferenceData::from_idata(idata))
+    }
+
+    /// Sample from the formula model posterior using WALNUTS.
+    #[pyo3(signature = (
+        n_draws = 1000,
+        n_warmup = 1000,
+        n_chains = 4,
+        target_accept = 0.8,
+        max_treedepth = 10,
+        max_halving_level = 8,
+        micro_energy_tol = 0.25,
+        max_stop_prob = 0.85,
+        mass_matrix = "fisher_diag",
+        compute_log_lik = true,
+        seed = 42,
+        max_delta_h = 1000.0,
+        init_step_size = None,
+        init = None,
+        init_radius = 1.0,
+        max_rank = None,
+    ))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches full WalnutsConfig surface for Python callers"
+    )]
+    fn sample_walnuts(
+        &self,
+        py: Python<'_>,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_draws: usize,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_warmup: usize,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_chains: usize,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] target_accept: f64,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] max_treedepth: usize,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] max_halving_level: usize,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] micro_energy_tol: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] max_stop_prob: f64,
+        mass_matrix: &str,
+        #[pyo3(from_py_with = extract_strict_bool_py)] compute_log_lik: bool,
+        #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] max_delta_h: f64,
+        #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] init_step_size: Option<f64>,
+        init: Option<&Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] init_radius: f64,
+        #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] max_rank: Option<usize>,
+    ) -> PyResult<PyInferenceData> {
+        let cfg = WalnutsConfig {
+            n_chains,
+            n_warmup,
+            n_draws,
+            target_accept,
+            max_treedepth,
+            max_delta_h,
+            max_halving_level,
+            micro_energy_tol,
+            max_stop_prob,
+            mass_matrix: parse_mass_matrix(mass_matrix, max_rank)?,
+            init_step_size,
+            init: extract_opt_vec_f64(init)?,
+            init_radius,
+            compute_log_lik,
+            seed,
+        };
+        let idata = py
+            .detach(|| self.inner.sample_walnuts(&cfg))
+            .map_err(so_err_to_py)?;
+        Ok(PyInferenceData::from_idata(idata))
+    }
+
+    /// Sample from the formula model posterior using MCLMC.
+    #[pyo3(signature = (
+        n_draws = 1000,
+        n_warmup = 1000,
+        n_chains = 4,
+        target_eevpd = 5e-4,
+        max_eevpd = 0.05,
+        adapt_mass_matrix = true,
+        compute_log_lik = true,
+        seed = 42,
+        init_step_size = None,
+        init_l = None,
+        init = None,
+        init_radius = 1.0,
+    ))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches full MclmcConfig surface for Python callers"
+    )]
+    fn sample_mclmc(
+        &self,
+        py: Python<'_>,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_draws: usize,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_warmup: usize,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_chains: usize,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] target_eevpd: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] max_eevpd: f64,
+        #[pyo3(from_py_with = extract_strict_bool_py)] adapt_mass_matrix: bool,
+        #[pyo3(from_py_with = extract_strict_bool_py)] compute_log_lik: bool,
+        #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+        #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] init_step_size: Option<f64>,
+        #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] init_l: Option<f64>,
+        init: Option<&Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] init_radius: f64,
+    ) -> PyResult<PyInferenceData> {
+        let cfg = MclmcConfig {
+            n_chains,
+            n_warmup,
+            n_draws,
+            target_eevpd,
+            max_eevpd,
+            init_step_size,
+            init_l,
+            adapt_mass_matrix,
+            init: extract_opt_vec_f64(init)?,
+            init_radius,
+            compute_log_lik,
+            seed,
+        };
+        let idata = py
+            .detach(|| self.inner.sample_mclmc(&cfg))
+            .map_err(so_err_to_py)?;
+        Ok(PyInferenceData::from_idata(idata))
+    }
+
+    /// Fit dense MAP + Laplace approximation on the formula model.
+    #[pyo3(signature = (
+        n_draws = 1000,
+        max_iter = 500,
+        seed = 42,
+        grad_tol = 1e-9,
+        min_eig = 1e-6,
+        init = None,
+        compute_log_lik = false,
+    ))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches full LaplaceConfig surface for Python callers"
+    )]
+    fn fit_laplace<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_draws: usize,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+        #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] grad_tol: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] min_eig: f64,
+        init: Option<&Bound<'py, PyAny>>,
+        #[pyo3(from_py_with = extract_strict_bool_py)] compute_log_lik: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let cfg = LaplaceConfig {
+            max_iter,
+            grad_tol,
+            min_eig,
+            n_draws,
+            init: extract_opt_vec_f64(init)?,
+            compute_log_lik,
+            seed,
+        };
+        let res = py
+            .detach(|| self.inner.fit_laplace(&cfg))
+            .map_err(so_err_to_py)?;
+        laplace_result_to_dict(py, res)
+    }
+
+    /// Fit ADVI on the formula model.
+    #[pyo3(signature = (
+        mode = "mean_field",
+        n_iter = 2000,
+        n_mc_samples = 4,
+        lr = 0.05,
+        n_draws = 1000,
+        seed = 42,
+        tol = 1e-4,
+        max_grad_norm = 100.0,
+        init = None,
+        compute_log_lik = false,
+    ))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches full AdviConfig surface for Python callers"
+    )]
+    fn fit_advi<'py>(
+        &self,
+        py: Python<'py>,
+        mode: &str,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_iter: usize,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_mc_samples: usize,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] lr: f64,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_draws: usize,
+        #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] max_grad_norm: f64,
+        init: Option<&Bound<'py, PyAny>>,
+        #[pyo3(from_py_with = extract_strict_bool_py)] compute_log_lik: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let cfg = AdviConfig {
+            mode: parse_advi_mode(mode)?,
+            max_iter: n_iter,
+            learning_rate: lr,
+            mc_samples: n_mc_samples,
+            tol,
+            max_grad_norm,
+            n_draws,
+            init: extract_opt_vec_f64(init)?,
+            compute_log_lik,
+            seed,
+        };
+        let res = py
+            .detach(|| self.inner.fit_advi(&cfg))
+            .map_err(so_err_to_py)?;
+        advi_result_to_dict(py, res)
+    }
+
+    /// Fit Pathfinder on the formula model.
+    #[pyo3(signature = (
+        n_paths = 4,
+        n_draws = 1000,
+        max_iter = 200,
+        seed = 42,
+        history_size = 6,
+        elbo_draws = 12,
+        draws_per_path = 400,
+        grad_tol = 1e-7,
+        init_radius = 2.0,
+        init = None,
+        compute_log_lik = false,
+    ))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches full PathfinderConfig surface for Python callers"
+    )]
+    fn fit_pathfinder<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_paths: usize,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_draws: usize,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+        #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] history_size: usize,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] elbo_draws: usize,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] draws_per_path: usize,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] grad_tol: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] init_radius: f64,
+        init: Option<&Bound<'py, PyAny>>,
+        #[pyo3(from_py_with = extract_strict_bool_py)] compute_log_lik: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let cfg = PathfinderConfig {
+            n_paths,
+            max_iter,
+            history_size,
+            elbo_draws,
+            draws_per_path,
+            n_draws,
+            grad_tol,
+            init_radius,
+            init: extract_opt_vec_f64(init)?,
+            compute_log_lik,
+            seed,
+        };
+        let res = py
+            .detach(|| self.inner.fit_pathfinder(&cfg))
+            .map_err(so_err_to_py)?;
+        pathfinder_result_to_dict(py, res)
+    }
+
+    /// Evaluate TMB-grade Sparse Marginal Laplace at `theta` using the model's `(theta_indices, u_indices)`.
+    #[pyo3(signature = (
+        theta,
+        theta_indices = None,
+        latent_indices = None,
+        u_init = None,
+        inner_max_iter = 50,
+        inner_grad_tol = 1e-10,
+        max_lm_damping = 1e12,
+    ))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches SparseLaplaceConfig evaluation surface"
+    )]
+    fn eval_marginal_laplace<'py>(
+        &self,
+        py: Python<'py>,
+        theta: &Bound<'py, PyAny>,
+        theta_indices: Option<&Bound<'py, PyAny>>,
+        latent_indices: Option<&Bound<'py, PyAny>>,
+        u_init: Option<&Bound<'py, PyAny>>,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] inner_max_iter: usize,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] inner_grad_tol: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] max_lm_damping: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let th = extract_f64_vec_no_bool(theta, "theta")?;
+        let t_idx = match theta_indices {
+            Some(o) if !o.is_none() => extract_usize_vec_no_bool(o, "theta_indices")?,
+            _ => self.inner.theta_indices().to_vec(),
+        };
+        let u_idx = match latent_indices {
+            Some(o) if !o.is_none() => extract_usize_vec_no_bool(o, "latent_indices")?,
+            _ => self.inner.u_indices().to_vec(),
+        };
+        let u0 = extract_opt_f64_vec_no_bool(u_init, "u_init")?;
+        let cfg = SparseLaplaceConfig {
+            inner_max_iter,
+            inner_grad_tol,
+            max_lm_damping,
+            ..SparseLaplaceConfig::default()
+        };
+        let ev = py
+            .detach(|| {
+                so_bayes::eval_marginal_laplace(
+                    self.inner.compiled().joint_graph(),
+                    &t_idx,
+                    &u_idx,
+                    &th,
+                    u0.as_deref(),
+                    &cfg,
+                )
+            })
+            .map_err(so_err_to_py)?;
+        sparse_laplace_eval_to_dict(py, ev)
+    }
+
+    /// Maximize TMB-grade Sparse Marginal Laplace using the model's `(theta_indices, u_indices)`.
+    #[pyo3(signature = (
+        theta_indices = None,
+        latent_indices = None,
+        init_theta = None,
+        init_u = None,
+        inner_max_iter = 50,
+        inner_grad_tol = 1e-10,
+        outer_max_iter = 200,
+        outer_grad_tol = 1e-6,
+        compute_outer_hessian = true,
+        fd_step = 1e-5,
+        max_lm_damping = 1e12,
+    ))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches full SparseLaplaceConfig surface for Python callers"
+    )]
+    fn fit_marginal_laplace<'py>(
+        &self,
+        py: Python<'py>,
+        theta_indices: Option<&Bound<'py, PyAny>>,
+        latent_indices: Option<&Bound<'py, PyAny>>,
+        init_theta: Option<&Bound<'py, PyAny>>,
+        init_u: Option<&Bound<'py, PyAny>>,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] inner_max_iter: usize,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] inner_grad_tol: f64,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] outer_max_iter: usize,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] outer_grad_tol: f64,
+        #[pyo3(from_py_with = extract_strict_bool_py)] compute_outer_hessian: bool,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] fd_step: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] max_lm_damping: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let t_idx = match theta_indices {
+            Some(o) if !o.is_none() => extract_usize_vec_no_bool(o, "theta_indices")?,
+            _ => self.inner.theta_indices().to_vec(),
+        };
+        let u_idx = match latent_indices {
+            Some(o) if !o.is_none() => extract_usize_vec_no_bool(o, "latent_indices")?,
+            _ => self.inner.u_indices().to_vec(),
+        };
+        let cfg = SparseLaplaceConfig {
+            inner_max_iter,
+            inner_grad_tol,
+            outer_max_iter,
+            outer_grad_tol,
+            init_theta: extract_opt_f64_vec_no_bool(init_theta, "init_theta")?,
+            init_u: extract_opt_f64_vec_no_bool(init_u, "init_u")?,
+            compute_outer_hessian,
+            fd_step,
+            max_lm_damping,
+        };
+        let res = py
+            .detach(|| {
+                so_bayes::fit_marginal_laplace(
+                    self.inner.compiled().joint_graph(),
+                    &t_idx,
+                    &u_idx,
+                    &cfg,
+                )
+            })
+            .map_err(so_err_to_py)?;
+        sparse_laplace_result_to_dict(py, res)
+    }
+
+    /// Evaluate exact pointwise observation log-likelihoods `(n_chains, n_draws, n_obs)`.
+    #[pyo3(signature = (idata,))]
+    fn eval_pointwise_log_lik<'py>(
+        &self,
+        py: Python<'py>,
+        idata: &Bound<'py, PyInferenceData>,
+    ) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        let draws = &idata.get().idata.unconstrained_draws;
+        let ll = py
+            .detach(|| self.inner.eval_pointwise_log_lik(draws))
+            .map_err(so_err_to_py)?;
+        vec3_f64_to_pyarray3(py, &ll)
+    }
+
+    /// Draw posterior predictive outcomes `(n_chains, n_draws, n_obs)` across all 6 families.
+    #[pyo3(signature = (idata, seed = 42))]
+    fn sample_posterior_predictive<'py>(
+        &self,
+        py: Python<'py>,
+        idata: &Bound<'py, PyInferenceData>,
+        #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+    ) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        let draws = &idata.get().idata.unconstrained_draws;
+        let y_rep = py
+            .detach(|| self.inner.sample_posterior_predictive(draws, seed))
+            .map_err(so_err_to_py)?;
+        vec3_f64_to_pyarray3(py, &y_rep)
+    }
+}
+
+// ============================================================================
+// Module-Level Sparse Laplace, Formula PPL & Calibration Entrypoints
+// ============================================================================
+
+/// Evaluate the TMB-grade Sparse Marginal Laplace log-likelihood and exact implicit outer
+/// gradient at `theta` on a `CompiledModel` or `BayesFormulaModel`.
+#[pyfunction]
+#[pyo3(signature = (
+    model,
+    theta,
+    theta_indices = None,
+    latent_indices = None,
+    u_init = None,
+    inner_max_iter = 50,
+    inner_grad_tol = 1e-10,
+    max_lm_damping = 1e12,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches SparseLaplaceConfig evaluation surface"
+)]
+fn eval_marginal_laplace<'py>(
+    py: Python<'py>,
+    model: &Bound<'py, PyAny>,
+    theta: &Bound<'py, PyAny>,
+    theta_indices: Option<&Bound<'py, PyAny>>,
+    latent_indices: Option<&Bound<'py, PyAny>>,
+    u_init: Option<&Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] inner_max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] inner_grad_tol: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] max_lm_damping: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    if let Ok(fm) = model.cast::<PyBayesFormulaModel>() {
+        return fm.get().eval_marginal_laplace(
+            py,
+            theta,
+            theta_indices,
+            latent_indices,
+            u_init,
+            inner_max_iter,
+            inner_grad_tol,
+            max_lm_damping,
+        );
+    }
+    if let Ok(cm) = model.cast::<PyCompiledModel>() {
+        let t_obj = theta_indices.filter(|o| !o.is_none()).ok_or_else(|| {
+            PyValueError::new_err(
+                "theta_indices is required when calling eval_marginal_laplace on CompiledModel",
+            )
+        })?;
+        let u_obj = latent_indices.filter(|o| !o.is_none()).ok_or_else(|| {
+            PyValueError::new_err(
+                "latent_indices is required when calling eval_marginal_laplace on CompiledModel",
+            )
+        })?;
+        return cm.get().eval_marginal_laplace(
+            py,
+            theta,
+            t_obj,
+            u_obj,
+            u_init,
+            inner_max_iter,
+            inner_grad_tol,
+            max_lm_damping,
+        );
+    }
+    Err(PyTypeError::new_err(
+        "model must be a CompiledModel or BayesFormulaModel",
+    ))
+}
+
+/// Maximize the TMB-grade Sparse Marginal Laplace log-likelihood over `theta_indices`
+/// while integrating out `latent_indices` on a `CompiledModel` or `BayesFormulaModel`.
+#[pyfunction]
+#[pyo3(signature = (
+    model,
+    theta_indices = None,
+    latent_indices = None,
+    init_theta = None,
+    init_u = None,
+    inner_max_iter = 50,
+    inner_grad_tol = 1e-10,
+    outer_max_iter = 200,
+    outer_grad_tol = 1e-6,
+    compute_outer_hessian = true,
+    fd_step = 1e-5,
+    max_lm_damping = 1e12,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full SparseLaplaceConfig surface for Python callers"
+)]
+fn fit_marginal_laplace<'py>(
+    py: Python<'py>,
+    model: &Bound<'py, PyAny>,
+    theta_indices: Option<&Bound<'py, PyAny>>,
+    latent_indices: Option<&Bound<'py, PyAny>>,
+    init_theta: Option<&Bound<'py, PyAny>>,
+    init_u: Option<&Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] inner_max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] inner_grad_tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] outer_max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] outer_grad_tol: f64,
+    #[pyo3(from_py_with = extract_strict_bool_py)] compute_outer_hessian: bool,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] fd_step: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] max_lm_damping: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    if let Ok(fm) = model.cast::<PyBayesFormulaModel>() {
+        return fm.get().fit_marginal_laplace(
+            py,
+            theta_indices,
+            latent_indices,
+            init_theta,
+            init_u,
+            inner_max_iter,
+            inner_grad_tol,
+            outer_max_iter,
+            outer_grad_tol,
+            compute_outer_hessian,
+            fd_step,
+            max_lm_damping,
+        );
+    }
+    if let Ok(cm) = model.cast::<PyCompiledModel>() {
+        let t_obj = theta_indices.filter(|o| !o.is_none()).ok_or_else(|| {
+            PyValueError::new_err(
+                "theta_indices is required when calling fit_marginal_laplace on CompiledModel",
+            )
+        })?;
+        let u_obj = latent_indices.filter(|o| !o.is_none()).ok_or_else(|| {
+            PyValueError::new_err(
+                "latent_indices is required when calling fit_marginal_laplace on CompiledModel",
+            )
+        })?;
+        return cm.get().fit_marginal_laplace(
+            py,
+            t_obj,
+            u_obj,
+            init_theta,
+            init_u,
+            inner_max_iter,
+            inner_grad_tol,
+            outer_max_iter,
+            outer_grad_tol,
+            compute_outer_hessian,
+            fd_step,
+            max_lm_damping,
+        );
+    }
+    Err(PyTypeError::new_err(
+        "model must be a CompiledModel or BayesFormulaModel",
+    ))
+}
+
+/// Build and fit a `BayesFormulaModel` in one ergonomic call (`method="nuts" | "walnuts" | "mclmc" | "laplace" | "marginal_laplace" | "advi" | "pathfinder"`).
+#[pyfunction]
+#[pyo3(signature = (
+    formula,
+    data,
+    family = "gaussian",
+    method = "nuts",
+    missing = "raise",
+    random_effects_param = "non_centered",
+    center_predictors = true,
+    scale_prior = "exponential",
+    prior_scale_multiplier = 2.5,
+    lkj_eta = 2.0,
+    binomial_trials_col = None,
+    binomial_trials = None,
+    n_draws = 500,
+    n_warmup = 500,
+    n_chains = 4,
+    target_accept = 0.8,
+    max_treedepth = 10,
+    mass_matrix = "fisher_diag",
+    hdi_prob = 0.94,
+    seed = 42,
+    max_rank = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches ergonomic formula + sampler convenience entrypoint"
+)]
+fn fit_bayes_formula<'py>(
+    py: Python<'py>,
+    formula: &str,
+    data: &Bound<'py, PyAny>,
+    family: &str,
+    method: &str,
+    missing: &str,
+    random_effects_param: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] center_predictors: bool,
+    scale_prior: &str,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] prior_scale_multiplier: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] lkj_eta: f64,
+    binomial_trials_col: Option<String>,
+    binomial_trials: Option<&Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_draws: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_warmup: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_chains: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] target_accept: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_treedepth: usize,
+    mass_matrix: &str,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] hdi_prob: f64,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] max_rank: Option<usize>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let parsed_mass_matrix = parse_mass_matrix(mass_matrix, max_rank)?;
+    if !hdi_prob.is_finite() || !(0.0 < hdi_prob && hdi_prob < 1.0) {
+        return Err(PyValueError::new_err(format!(
+            "hdi_prob must lie strictly in (0, 1), got {hdi_prob}"
+        )));
+    }
+    let fm = PyBayesFormulaModel::new(
+        py,
+        formula,
+        data,
+        family,
+        missing,
+        random_effects_param,
+        center_predictors,
+        scale_prior,
+        prior_scale_multiplier,
+        lkj_eta,
+        binomial_trials_col,
+        binomial_trials,
+    )?;
+    let out = PyDict::new(py);
+    let method_lower = method.to_ascii_lowercase();
+    match method_lower.as_str() {
+        "nuts" | "walnuts" | "mclmc" => {
+            let idata = match method_lower.as_str() {
+                "nuts" => {
+                    let cfg = NutsConfig {
+                        n_chains,
+                        n_warmup,
+                        n_draws,
+                        target_accept,
+                        max_treedepth,
+                        mass_matrix: parsed_mass_matrix,
+                        compute_log_lik: true,
+                        seed,
+                        ..NutsConfig::default()
+                    };
+                    py.detach(|| fm.inner.sample_nuts(&cfg))
+                        .map_err(so_err_to_py)?
+                }
+                "walnuts" => {
+                    let cfg = WalnutsConfig {
+                        n_chains,
+                        n_warmup,
+                        n_draws,
+                        target_accept,
+                        max_treedepth,
+                        mass_matrix: parsed_mass_matrix,
+                        compute_log_lik: true,
+                        seed,
+                        ..WalnutsConfig::default()
+                    };
+                    py.detach(|| fm.inner.sample_walnuts(&cfg))
+                        .map_err(so_err_to_py)?
+                }
+                _ => {
+                    let cfg = MclmcConfig {
+                        n_chains,
+                        n_warmup,
+                        n_draws,
+                        compute_log_lik: true,
+                        seed,
+                        ..MclmcConfig::default()
+                    };
+                    py.detach(|| fm.inner.sample_mclmc(&cfg))
+                        .map_err(so_err_to_py)?
+                }
+            };
+            let summ = py
+                .detach(|| so_bayes::summarize(&idata, hdi_prob))
+                .map_err(so_err_to_py)?;
+            let loo = match idata.log_likelihood.as_ref() {
+                Some(ll) => Some(py.detach(|| so_bayes::psis_loo(ll)).map_err(so_err_to_py)?),
+                None => None,
+            };
+            let waic_res = match idata.log_likelihood.as_ref() {
+                Some(ll) => Some(py.detach(|| so_bayes::waic(ll)).map_err(so_err_to_py)?),
+                None => None,
+            };
+            out.set_item("model", Py::new(py, fm)?)?;
+            out.set_item("idata", Py::new(py, PyInferenceData::from_idata(idata))?)?;
+            out.set_item("summary", summary_rows_to_pylist(py, summ.params)?)?;
+            match loo {
+                Some(r) => out.set_item("psis_loo", psis_loo_to_dict(py, r)?)?,
+                None => out.set_item("psis_loo", py.None())?,
+            }
+            match waic_res {
+                Some(r) => out.set_item("waic", waic_to_dict(py, r)?)?,
+                None => out.set_item("waic", py.None())?,
+            }
+            out.set_item("n_divergences", summ.n_divergences)?;
+            out.set_item("bfmi", vec_f64_to_pyarray1(py, summ.bfmi))?;
+        }
+        "laplace" => {
+            let cfg = LaplaceConfig {
+                n_draws,
+                seed,
+                ..LaplaceConfig::default()
+            };
+            let res = py
+                .detach(|| fm.inner.fit_laplace(&cfg))
+                .map_err(so_err_to_py)?;
+            let d = laplace_result_to_dict(py, res)?;
+            d.set_item("model", Py::new(py, fm)?)?;
+            return Ok(d);
+        }
+        "marginal_laplace" | "sparse_laplace" => {
+            let t_idx = fm.inner.theta_indices().to_vec();
+            let u_idx = fm.inner.u_indices().to_vec();
+            let cfg = SparseLaplaceConfig::default();
+            let res = py
+                .detach(|| {
+                    so_bayes::fit_marginal_laplace(
+                        fm.inner.compiled().joint_graph(),
+                        &t_idx,
+                        &u_idx,
+                        &cfg,
+                    )
+                })
+                .map_err(so_err_to_py)?;
+            let d = sparse_laplace_result_to_dict(py, res)?;
+            d.set_item("model", Py::new(py, fm)?)?;
+            return Ok(d);
+        }
+        "advi" => {
+            let cfg = AdviConfig {
+                n_draws,
+                seed,
+                ..AdviConfig::default()
+            };
+            let res = py
+                .detach(|| fm.inner.fit_advi(&cfg))
+                .map_err(so_err_to_py)?;
+            let d = advi_result_to_dict(py, res)?;
+            d.set_item("model", Py::new(py, fm)?)?;
+            return Ok(d);
+        }
+        "pathfinder" => {
+            let cfg = PathfinderConfig {
+                n_draws,
+                seed,
+                ..PathfinderConfig::default()
+            };
+            let res = py
+                .detach(|| fm.inner.fit_pathfinder(&cfg))
+                .map_err(so_err_to_py)?;
+            let d = pathfinder_result_to_dict(py, res)?;
+            d.set_item("model", Py::new(py, fm)?)?;
+            return Ok(d);
+        }
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "invalid fit_bayes_formula method `{other}` (expected 'nuts', 'walnuts', 'mclmc', 'laplace', 'marginal_laplace', 'advi', or 'pathfinder')"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+/// Evaluate Simulation-Based Calibration directly from precomputed ranks `(n_sims, n_params)`.
+#[pyfunction]
+#[pyo3(signature = (ranks, max_rank, param_names = None, alpha = 0.05, max_eval_bins = 64))]
+fn sbc_from_ranks<'py>(
+    py: Python<'py>,
+    ranks: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_rank: usize,
+    param_names: Option<Vec<String>>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_eval_bins: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let ranks_2d = extract_2d_usize_no_bool(ranks, "ranks")?;
+    let cfg = SbcConfig {
+        alpha,
+        max_eval_bins,
+        ..SbcConfig::default()
+    };
+    let res = py
+        .detach(|| so_bayes::sbc_from_ranks(&ranks_2d, max_rank, param_names, &cfg))
+        .map_err(so_err_to_py)?;
+    sbc_result_to_dict(py, res)
+}
+
+/// Evaluate Simulation-Based Calibration from prior draws `(n_sims, n_params)` and
+/// posterior draws `(n_sims, n_post_draws, n_params)` with deterministic tie-breaking.
+#[pyfunction]
+#[pyo3(signature = (
+    prior_draws,
+    posterior_draws,
+    param_names = None,
+    n_post_draws = None,
+    alpha = 0.05,
+    max_eval_bins = 64,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full SbcConfig surface for Python callers"
+)]
+fn sbc_from_draws<'py>(
+    py: Python<'py>,
+    prior_draws: &Bound<'py, PyAny>,
+    posterior_draws: &Bound<'py, PyAny>,
+    param_names: Option<Vec<String>>,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] n_post_draws: Option<usize>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_eval_bins: usize,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let prior_2d = extract_2d_f64_no_bool(prior_draws, "prior_draws")?;
+    let post_3d = extract_3d_f64_no_bool(posterior_draws, "posterior_draws", true)?;
+    let cfg = SbcConfig {
+        n_post_draws,
+        alpha,
+        max_eval_bins,
+        seed,
+        ..SbcConfig::default()
+    };
+    let res = py
+        .detach(|| so_bayes::sbc_from_draws(&prior_2d, &post_3d, param_names, &cfg))
+        .map_err(so_err_to_py)?;
+    sbc_result_to_dict(py, res)
+}
+
+/// Compute PSIS-LOO Probability Integral Transform diagnostics (continuous or randomized discrete).
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    y_rep,
+    log_lik,
+    discrete = false,
+    alpha = 0.05,
+    max_eval_bins = 64,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full LooPitConfig surface for Python callers"
+)]
+fn loo_pit<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    y_rep: &Bound<'py, PyAny>,
+    log_lik: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = extract_strict_bool_py)] discrete: bool,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_eval_bins: usize,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let y_vec = extract_f64_vec_no_bool(y, "y")?;
+    let y_rep_3d = extract_3d_f64_no_bool(y_rep, "y_rep", false)?;
+    let ll_3d = extract_3d_f64_no_bool(log_lik, "log_lik", false)?;
+    let cfg = LooPitConfig {
+        discrete,
+        alpha,
+        max_eval_bins,
+        seed,
+    };
+    let res = py
+        .detach(|| so_bayes::loo_pit(&y_vec, &y_rep_3d, &ll_3d, &cfg))
+        .map_err(so_err_to_py)?;
+    loo_pit_result_to_dict(py, res)
+}
+
+/// Compute continuous-outcome PSIS-LOO PIT diagnostics (Gabry et al. 2019).
+#[pyfunction]
+#[pyo3(signature = (y, y_rep, log_lik, alpha = 0.05))]
+fn loo_pit_continuous<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    y_rep: &Bound<'py, PyAny>,
+    log_lik: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let y_vec = extract_f64_vec_no_bool(y, "y")?;
+    let y_rep_3d = extract_3d_f64_no_bool(y_rep, "y_rep", false)?;
+    let ll_3d = extract_3d_f64_no_bool(log_lik, "log_lik", false)?;
+    let res = py
+        .detach(|| so_bayes::loo_pit_continuous(&y_vec, &y_rep_3d, &ll_3d, alpha))
+        .map_err(so_err_to_py)?;
+    loo_pit_result_to_dict(py, res)
+}
+
+/// Compute randomized discrete-outcome PSIS-LOO PIT diagnostics (Czado–Gneiting–Held 2009).
+#[pyfunction]
+#[pyo3(signature = (y, y_rep, log_lik, seed = 42, alpha = 0.05))]
+fn loo_pit_discrete<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    y_rep: &Bound<'py, PyAny>,
+    log_lik: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let y_vec = extract_f64_vec_no_bool(y, "y")?;
+    let y_rep_3d = extract_3d_f64_no_bool(y_rep, "y_rep", false)?;
+    let ll_3d = extract_3d_f64_no_bool(log_lik, "log_lik", false)?;
+    let res = py
+        .detach(|| so_bayes::loo_pit_discrete(&y_vec, &y_rep_3d, &ll_3d, seed, alpha))
+        .map_err(so_err_to_py)?;
+    loo_pit_result_to_dict(py, res)
+}
+
+/// Compute exact analytical-CDF randomized discrete PSIS-LOO PIT diagnostics.
+#[pyfunction]
+#[pyo3(signature = (cdf_lower, cdf_upper, log_lik, seed = 42, alpha = 0.05))]
+fn loo_pit_discrete_cdf<'py>(
+    py: Python<'py>,
+    cdf_lower: &Bound<'py, PyAny>,
+    cdf_upper: &Bound<'py, PyAny>,
+    log_lik: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let lo_3d = extract_3d_f64_no_bool(cdf_lower, "cdf_lower", false)?;
+    let hi_3d = extract_3d_f64_no_bool(cdf_upper, "cdf_upper", false)?;
+    let ll_3d = extract_3d_f64_no_bool(log_lik, "log_lik", false)?;
+    let res = py
+        .detach(|| so_bayes::loo_pit_discrete_cdf(&lo_3d, &hi_3d, &ll_3d, seed, alpha))
+        .map_err(so_err_to_py)?;
+    loo_pit_result_to_dict(py, res)
+}
+
+fn extract_reference_moments_entry(
+    name: String,
+    val: &Bound<'_, PyAny>,
+) -> PyResult<ReferenceMoments> {
+    if let Ok(d) = val.cast::<PyDict>() {
+        let mean_obj = d.get_item("mean")?.ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "reference entry `{name}` missing required key `mean`"
+            ))
+        })?;
+        let sd_obj = d.get_item("sd")?.ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "reference entry `{name}` missing required key `sd`"
+            ))
+        })?;
+        let mean = extract_f64_no_bool_py(&mean_obj)?;
+        let sd = extract_f64_no_bool_py(&sd_obj)?;
+        let mut rm = ReferenceMoments::exact(name, mean, sd).map_err(so_err_to_py)?;
+        if let Some(m_mcse) = d.get_item("mean_mcse")?
+            && !m_mcse.is_none()
+        {
+            rm.mean_mcse = extract_f64_no_bool_py(&m_mcse)?;
+        }
+        if let Some(m2_mcse) = d.get_item("second_moment_mcse")?
+            && !m2_mcse.is_none()
+        {
+            rm.second_moment_mcse = extract_f64_no_bool_py(&m2_mcse)?;
+        }
+        return Ok(rm);
+    }
+    let items: Vec<Bound<'_, PyAny>> = val
+        .try_iter()
+        .map_err(|_| {
+            PyTypeError::new_err(format!(
+                "reference entry for `{name}` must be a (mean, sd) tuple or dict"
+            ))
+        })?
+        .collect::<PyResult<_>>()?;
+    if items.len() != 2 {
+        return Err(PyValueError::new_err(format!(
+            "reference entry for `{name}` must have 2 elements (mean, sd), got {}",
+            items.len()
+        )));
+    }
+    let mean = extract_f64_no_bool_py(&items[0])?;
+    let sd = extract_f64_no_bool_py(&items[1])?;
+    ReferenceMoments::exact(name, mean, sd).map_err(so_err_to_py)
+}
+
+/// Run the ESS-adjusted Benjamini–Hochberg calibration test (`posteriordb` protocol)
+/// comparing candidate `InferenceData` against analytical reference moments or a reference
+/// `InferenceData` across posterior means and second moments with anti-inflation R-hat/ESS floors.
+#[pyfunction]
+#[pyo3(signature = (
+    idata,
+    reference,
+    q = 0.001,
+    max_r_hat = 1.05,
+    min_ess = 100.0,
+    param_names = None,
+))]
+fn ess_adjusted_bh_test<'py>(
+    py: Python<'py>,
+    idata: &Bound<'py, PyInferenceData>,
+    reference: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] q: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] max_r_hat: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] min_ess: f64,
+    param_names: Option<Vec<String>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let cfg = BhCalibrationConfig {
+        q,
+        max_r_hat,
+        min_ess,
+    };
+    let cand = &idata.get().idata;
+    if let Ok(ref_idata) = reference.cast::<PyInferenceData>() {
+        let ref_inner = &ref_idata.get().idata;
+        let res = py
+            .detach(|| {
+                let name_refs: Option<Vec<&str>> = param_names
+                    .as_ref()
+                    .map(|ns| ns.iter().map(String::as_str).collect());
+                so_bayes::ess_adjusted_bh_test_from_draws(
+                    cand,
+                    ref_inner,
+                    name_refs.as_deref(),
+                    &cfg,
+                )
+            })
+            .map_err(so_err_to_py)?;
+        return bh_calibration_result_to_dict(py, res);
+    }
+
+    let mut refs = Vec::new();
+    if let Ok(dict) = reference.cast::<PyDict>() {
+        for (k, v) in dict.iter() {
+            let name = k.extract::<String>()?;
+            if let Some(ref filter) = param_names
+                && !filter.iter().any(|n| n == &name)
+            {
+                continue;
+            }
+            refs.push(extract_reference_moments_entry(name, &v)?);
+        }
+    } else {
+        let iter = reference.try_iter().map_err(|_| {
+            PyTypeError::new_err(
+                "reference must be an InferenceData, dict[str, (mean, sd) | dict], or sequence of dicts",
+            )
+        })?;
+        for item in iter {
+            let elem = item?;
+            let d = elem.cast::<PyDict>().map_err(|_| {
+                PyTypeError::new_err(
+                    "each reference sequence entry must be a dict with keys 'name', 'mean', 'sd'",
+                )
+            })?;
+            let name_obj = d.get_item("name")?.ok_or_else(|| {
+                PyValueError::new_err("reference dict missing required key `name`")
+            })?;
+            let name = name_obj.extract::<String>()?;
+            if let Some(ref filter) = param_names
+                && !filter.iter().any(|n| n == &name)
+            {
+                continue;
+            }
+            refs.push(extract_reference_moments_entry(name, &elem)?);
+        }
+    }
+    let res = py
+        .detach(|| so_bayes::ess_adjusted_bh_test(cand, &refs, &cfg))
+        .map_err(so_err_to_py)?;
+    bh_calibration_result_to_dict(py, res)
+}
+
+// ============================================================================
 // Submodule registration
 // ============================================================================
 
@@ -3274,9 +5354,21 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyModelBuilder>()?;
     sub.add_class::<PyCompiledModel>()?;
     sub.add_class::<PyInferenceData>()?;
-    // Module-level MCMC entrypoints
+    sub.add_class::<PyBayesFormulaModel>()?;
+    // Module-level MCMC, Sparse Laplace & Formula PPL entrypoints
     sub.add_function(wrap_pyfunction!(sample_walnuts, &sub)?)?;
     sub.add_function(wrap_pyfunction!(sample_mclmc, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(eval_marginal_laplace, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_marginal_laplace, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_bayes_formula, &sub)?)?;
+    // Calibration diagnostics suite
+    sub.add_function(wrap_pyfunction!(sbc_from_ranks, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(sbc_from_draws, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(loo_pit, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(loo_pit_continuous, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(loo_pit_discrete, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(loo_pit_discrete_cdf, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(ess_adjusted_bh_test, &sub)?)?;
     // High-level Bayesian presets
     sub.add_function(wrap_pyfunction!(bayesian_linear_regression, &sub)?)?;
     sub.add_function(wrap_pyfunction!(bayesian_logistic_regression, &sub)?)?;

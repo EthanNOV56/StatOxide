@@ -30,11 +30,17 @@
 
 pub mod backend;
 pub mod dual;
+pub mod dual2;
 pub mod graph;
+pub mod sparse_hessian;
 
 pub use backend::{ComputeBackend, CpuBackend};
 pub use dual::{Dual, HyperDual, forward_grad, forward_hessian, forward_value_grad_hessian};
+pub use dual2::{Dual2, ThirdDirOutput, ThirdDirWorkspace};
 pub use graph::{CompiledGraph, EvalWorkspace, GraphBuilder, Var, lower_tri_index, lower_tri_len};
+pub use sparse_hessian::{
+    DirectRecoveryEntry, SparseHessianPattern, SymmetricStarColoring, powell_toint_star_coloring,
+};
 
 #[cfg(test)]
 mod tests {

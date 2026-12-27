@@ -7,12 +7,14 @@
 //! or importing `pyarrow`, `polars`, or `pandas` from Rust.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::sync::Arc;
 
 use numpy::PyReadonlyArray1;
 use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyCapsule, PyDict, PyFloat, PyInt, PyString};
+use so_bayes::InferenceData;
 use so_core::{OwnedColumn, Table};
 
 use crate::numpy_bridge::reject_numpy_masked;
@@ -1616,4 +1618,584 @@ pub(crate) fn extract_table(_py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult
     Err(PyTypeError::new_err(format!(
         "expected an Arrow PyCapsule DataFrame/Table (Polars, PyArrow, Pandas), or dict[str, array], got {ty}"
     )))
+}
+
+// ============================================================================
+// Zero-Copy Apache Arrow C Stream Export for `InferenceData`
+// ============================================================================
+
+/// `Send` transparent wrapper so `PyCapsule::new_with_destructor` carries a valid
+/// `*mut ArrowArrayStream` directly as the capsule pointer.
+#[repr(transparent)]
+struct ExportedArrowStream(ArrowArrayStream);
+
+#[allow(
+    unsafe_code,
+    reason = "ArrowArrayStream private_data holds Send Arc<InferenceData> and is exclusively owned by the capsule"
+)]
+// SAFETY: `ExportedArrowStream`'s `private_data` exclusively owns `InferenceDataStreamState`,
+// which contains only `Arc<InferenceData>` (`Send + Sync`) and `Vec<CString>` / `bool`.
+unsafe impl Send for ExportedArrowStream {}
+
+struct ExportSchemaLeafPrivate {
+    name: CString,
+    format: CString,
+}
+
+struct ExportSchemaStructPrivate {
+    name: CString,
+    format: CString,
+    children_ptrs: Box<[*mut ArrowSchema]>,
+}
+
+struct ExportArrayI64Private {
+    data: Box<[i64]>,
+    buffers: [*const c_void; 2],
+}
+
+struct ExportArrayF64SlicePrivate {
+    owner: Arc<InferenceData>,
+    buffers: [*const c_void; 2],
+}
+
+struct ExportArrayStructPrivate {
+    buffers: [*const c_void; 1],
+    children_ptrs: Box<[*mut ArrowArray]>,
+}
+
+struct InferenceDataStreamState {
+    owner: Arc<InferenceData>,
+    param_cnames: Vec<CString>,
+    emitted: bool,
+    last_error: Option<CString>,
+}
+
+#[allow(
+    unsafe_code,
+    reason = "Apache Arrow C Data Interface schema release callback with unwind barrier"
+)]
+unsafe extern "C" fn release_export_schema_leaf(schema: *mut ArrowSchema) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if schema.is_null() {
+            return;
+        }
+        // SAFETY: `schema` was created by `build_leaf_schema` and `release` is called at most once.
+        unsafe {
+            if (*schema).release.is_none() {
+                return;
+            }
+            let priv_ptr = (*schema).private_data.cast::<ExportSchemaLeafPrivate>();
+            if !priv_ptr.is_null() {
+                drop(Box::from_raw(priv_ptr));
+            }
+            (*schema).name = std::ptr::null();
+            (*schema).format = std::ptr::null();
+            (*schema).private_data = std::ptr::null_mut();
+            (*schema).release = None;
+        }
+    }));
+}
+
+#[allow(
+    unsafe_code,
+    reason = "Apache Arrow C Data Interface struct schema release callback with unwind barrier"
+)]
+unsafe extern "C" fn release_export_schema_struct(schema: *mut ArrowSchema) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if schema.is_null() {
+            return;
+        }
+        // SAFETY: `schema` was created by `idata_stream_get_schema` and owns its heap-allocated children.
+        unsafe {
+            if (*schema).release.is_none() {
+                return;
+            }
+            let priv_ptr = (*schema).private_data.cast::<ExportSchemaStructPrivate>();
+            if !priv_ptr.is_null() {
+                let priv_box = Box::from_raw(priv_ptr);
+                for &child in &priv_box.children_ptrs {
+                    if !child.is_null() {
+                        if let Some(rel) = (*child).release {
+                            rel(child);
+                        }
+                        drop(Box::from_raw(child));
+                    }
+                }
+                drop(priv_box);
+            }
+            (*schema).name = std::ptr::null();
+            (*schema).format = std::ptr::null();
+            (*schema).children = std::ptr::null_mut();
+            (*schema).private_data = std::ptr::null_mut();
+            (*schema).release = None;
+        }
+    }));
+}
+
+#[allow(
+    unsafe_code,
+    reason = "Apache Arrow C Data Interface i64 array release callback with unwind barrier"
+)]
+unsafe extern "C" fn release_export_array_i64(array: *mut ArrowArray) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if array.is_null() {
+            return;
+        }
+        // SAFETY: `array` was created by `build_i64_array` and `release` is called at most once.
+        unsafe {
+            if (*array).release.is_none() {
+                return;
+            }
+            let priv_ptr = (*array).private_data.cast::<ExportArrayI64Private>();
+            if !priv_ptr.is_null() {
+                drop(Box::from_raw(priv_ptr));
+            }
+            (*array).buffers = std::ptr::null_mut();
+            (*array).private_data = std::ptr::null_mut();
+            (*array).release = None;
+        }
+    }));
+}
+
+#[allow(
+    unsafe_code,
+    reason = "Apache Arrow C Data Interface zero-copy f64 slice array release callback with unwind barrier"
+)]
+unsafe extern "C" fn release_export_array_f64_slice(array: *mut ArrowArray) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if array.is_null() {
+            return;
+        }
+        // SAFETY: `array` was created by `build_f64_slice_array` and owns one `Arc<InferenceData>` ref.
+        unsafe {
+            if (*array).release.is_none() {
+                return;
+            }
+            let priv_ptr = (*array).private_data.cast::<ExportArrayF64SlicePrivate>();
+            if !priv_ptr.is_null() {
+                drop(Box::from_raw(priv_ptr));
+            }
+            (*array).buffers = std::ptr::null_mut();
+            (*array).private_data = std::ptr::null_mut();
+            (*array).release = None;
+        }
+    }));
+}
+
+#[allow(
+    unsafe_code,
+    reason = "Apache Arrow C Data Interface struct array release callback with unwind barrier"
+)]
+unsafe extern "C" fn release_export_array_struct(array: *mut ArrowArray) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if array.is_null() {
+            return;
+        }
+        // SAFETY: `array` was created by `idata_stream_get_next` and owns its heap-allocated child arrays.
+        unsafe {
+            if (*array).release.is_none() {
+                return;
+            }
+            let priv_ptr = (*array).private_data.cast::<ExportArrayStructPrivate>();
+            if !priv_ptr.is_null() {
+                let priv_box = Box::from_raw(priv_ptr);
+                for &child in &priv_box.children_ptrs {
+                    if !child.is_null() {
+                        if let Some(rel) = (*child).release {
+                            rel(child);
+                        }
+                        drop(Box::from_raw(child));
+                    }
+                }
+                drop(priv_box);
+            }
+            (*array).buffers = std::ptr::null_mut();
+            (*array).children = std::ptr::null_mut();
+            (*array).private_data = std::ptr::null_mut();
+            (*array).release = None;
+        }
+    }));
+}
+
+fn build_leaf_schema(name: CString, fmt: CString) -> *mut ArrowSchema {
+    let priv_ptr = Box::into_raw(Box::new(ExportSchemaLeafPrivate { name, format: fmt }));
+    #[allow(
+        unsafe_code,
+        reason = "Derive C string pointers after Box::into_raw freezes heap address and provenance"
+    )]
+    // SAFETY: `priv_ptr` was just allocated via `Box::into_raw`; deriving `name`/`format` pointers
+    // post-move preserves Stacked/Tree Borrows provenance for the entire lifetime until release.
+    let (name_ptr, fmt_ptr) = unsafe { ((*priv_ptr).name.as_ptr(), (*priv_ptr).format.as_ptr()) };
+    Box::into_raw(Box::new(ArrowSchema {
+        format: fmt_ptr,
+        name: name_ptr,
+        metadata: std::ptr::null(),
+        flags: 0,
+        n_children: 0,
+        children: std::ptr::null_mut(),
+        dictionary: std::ptr::null_mut(),
+        release: Some(release_export_schema_leaf),
+        private_data: priv_ptr.cast::<c_void>(),
+    }))
+}
+
+fn build_i64_array(data: Vec<i64>, len_i64: i64) -> *mut ArrowArray {
+    let priv_ptr = Box::into_raw(Box::new(ExportArrayI64Private {
+        data: data.into_boxed_slice(),
+        buffers: [std::ptr::null(), std::ptr::null()],
+    }));
+    #[allow(
+        unsafe_code,
+        reason = "Derive data and buffers pointers after Box::into_raw freezes heap address and provenance"
+    )]
+    // SAFETY: `priv_ptr` is exclusively owned and pinned on the heap; deriving `data.as_ptr()` and
+    // `buffers.as_mut_ptr()` post-move guarantees valid provenance until `release_export_array_i64`.
+    let buffers_ptr = unsafe {
+        let data_ptr = (*priv_ptr).data.as_ptr().cast::<c_void>();
+        (*priv_ptr).buffers[1] = data_ptr;
+        (*priv_ptr).buffers.as_mut_ptr()
+    };
+    Box::into_raw(Box::new(ArrowArray {
+        length: len_i64,
+        null_count: 0,
+        offset: 0,
+        n_buffers: 2,
+        n_children: 0,
+        buffers: buffers_ptr,
+        children: std::ptr::null_mut(),
+        dictionary: std::ptr::null_mut(),
+        release: Some(release_export_array_i64),
+        private_data: priv_ptr.cast::<c_void>(),
+    }))
+}
+
+fn build_f64_slice_array(
+    owner: Arc<InferenceData>,
+    param_idx: usize,
+    expected_len: usize,
+    len_i64: i64,
+) -> Option<*mut ArrowArray> {
+    let priv_ptr = Box::into_raw(Box::new(ExportArrayF64SlicePrivate {
+        owner,
+        buffers: [std::ptr::null(), std::ptr::null()],
+    }));
+    #[allow(
+        unsafe_code,
+        reason = "Derive zero-copy Arc<InferenceData> slice and buffers pointers post Box::into_raw"
+    )]
+    // SAFETY: `priv_ptr` is exclusively owned on the heap; deriving both the immutable parameter
+    // slice pointer from `(*priv_ptr).owner` and `(*priv_ptr).buffers.as_mut_ptr()` after
+    // `Box::into_raw` guarantees stable provenance until `release_export_array_f64_slice`.
+    let buffers_ptr = unsafe {
+        let Ok(slice) = (*priv_ptr).owner.param_slice_at(param_idx) else {
+            drop(Box::from_raw(priv_ptr));
+            return None;
+        };
+        if slice.len() != expected_len {
+            drop(Box::from_raw(priv_ptr));
+            return None;
+        }
+        (*priv_ptr).buffers[1] = slice.as_ptr().cast::<c_void>();
+        (*priv_ptr).buffers.as_mut_ptr()
+    };
+    Some(Box::into_raw(Box::new(ArrowArray {
+        length: len_i64,
+        null_count: 0,
+        offset: 0,
+        n_buffers: 2,
+        n_children: 0,
+        buffers: buffers_ptr,
+        children: std::ptr::null_mut(),
+        dictionary: std::ptr::null_mut(),
+        release: Some(release_export_array_f64_slice),
+        private_data: priv_ptr.cast::<c_void>(),
+    })))
+}
+
+#[allow(
+    unsafe_code,
+    reason = "Apache Arrow C Stream Interface get_schema FFI callback with unwind barrier"
+)]
+unsafe extern "C" fn idata_stream_get_schema(
+    stream: *mut ArrowArrayStream,
+    out: *mut ArrowSchema,
+) -> c_int {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if stream.is_null() || out.is_null() {
+            return 22; // EINVAL
+        }
+        // SAFETY: `stream` is live and `private_data` points to `InferenceDataStreamState`.
+        unsafe {
+            let state_ptr = (*stream).private_data.cast::<InferenceDataStreamState>();
+            if state_ptr.is_null() {
+                return 22;
+            }
+            let state = &mut *state_ptr;
+            let n_params = state.param_cnames.len();
+            let mut children = Vec::with_capacity(2 + n_params);
+            children.push(build_leaf_schema(
+                CString::from(c"chain"),
+                CString::from(c"l"),
+            ));
+            children.push(build_leaf_schema(
+                CString::from(c"draw"),
+                CString::from(c"l"),
+            ));
+            for cname in &state.param_cnames {
+                children.push(build_leaf_schema(cname.clone(), CString::from(c"g")));
+            }
+            let children_ptrs = children.into_boxed_slice();
+            let Ok(n_children) = i64::try_from(children_ptrs.len()) else {
+                for &child in &children_ptrs {
+                    if let Some(rel) = (*child).release {
+                        rel(child);
+                    }
+                    drop(Box::from_raw(child));
+                }
+                state.last_error = Some(CString::from(c"Arrow schema child count overflow"));
+                return 12; // ENOMEM
+            };
+            let priv_ptr = Box::into_raw(Box::new(ExportSchemaStructPrivate {
+                name: CString::from(c""),
+                format: CString::from(c"+s"),
+                children_ptrs,
+            }));
+            let root_name_ptr = (*priv_ptr).name.as_ptr();
+            let root_fmt_ptr = (*priv_ptr).format.as_ptr();
+            let children_raw = (*priv_ptr).children_ptrs.as_mut_ptr();
+            *out = ArrowSchema {
+                format: root_fmt_ptr,
+                name: root_name_ptr,
+                metadata: std::ptr::null(),
+                flags: 0,
+                n_children,
+                children: children_raw,
+                dictionary: std::ptr::null_mut(),
+                release: Some(release_export_schema_struct),
+                private_data: priv_ptr.cast::<c_void>(),
+            };
+            0
+        }
+    }));
+    result.unwrap_or(5) // EIO on unexpected unwind
+}
+
+#[allow(
+    unsafe_code,
+    reason = "Apache Arrow C Stream Interface get_next FFI callback with unwind barrier"
+)]
+unsafe extern "C" fn idata_stream_get_next(
+    stream: *mut ArrowArrayStream,
+    out: *mut ArrowArray,
+) -> c_int {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if stream.is_null() || out.is_null() {
+            return 22; // EINVAL
+        }
+        // SAFETY: `stream` is live and `private_data` points to `InferenceDataStreamState`.
+        unsafe {
+            let state_ptr = (*stream).private_data.cast::<InferenceDataStreamState>();
+            if state_ptr.is_null() {
+                return 22;
+            }
+            let state = &mut *state_ptr;
+            if state.emitted {
+                *out = ArrowArray::empty();
+                return 0;
+            }
+            state.emitted = true;
+
+            let n_chains = state.owner.n_chains;
+            let n_draws = state.owner.n_draws;
+            let Some(total_rows) = n_chains.checked_mul(n_draws) else {
+                state.last_error = Some(CString::from(c"InferenceData row count overflow"));
+                return 12; // ENOMEM
+            };
+            let Ok(total_rows_i64) = i64::try_from(total_rows) else {
+                state.last_error = Some(CString::from(c"InferenceData row count exceeds i64::MAX"));
+                return 12; // ENOMEM
+            };
+            let (Ok(n_chains_i64), Ok(n_draws_i64)) =
+                (i64::try_from(n_chains), i64::try_from(n_draws))
+            else {
+                state.last_error = Some(CString::from(
+                    c"InferenceData chain/draw index exceeds i64::MAX",
+                ));
+                return 12; // ENOMEM
+            };
+            let n_params = state.owner.param_names.len();
+
+            let mut chain_col = Vec::with_capacity(total_rows);
+            let mut draw_col = Vec::with_capacity(total_rows);
+            for c in 0..n_chains_i64 {
+                for d in 0..n_draws_i64 {
+                    chain_col.push(c);
+                    draw_col.push(d);
+                }
+            }
+
+            let mut children = Vec::with_capacity(2 + n_params);
+            children.push(build_i64_array(chain_col, total_rows_i64));
+            children.push(build_i64_array(draw_col, total_rows_i64));
+            for p_idx in 0..n_params {
+                let Some(child_ptr) = build_f64_slice_array(
+                    Arc::clone(&state.owner),
+                    p_idx,
+                    total_rows,
+                    total_rows_i64,
+                ) else {
+                    for child in children {
+                        if let Some(rel) = (*child).release {
+                            rel(child);
+                        }
+                        drop(Box::from_raw(child));
+                    }
+                    state.last_error = Some(CString::from(
+                        c"InferenceData parameter slice length mismatch",
+                    ));
+                    return 22;
+                };
+                children.push(child_ptr);
+            }
+
+            let children_ptrs = children.into_boxed_slice();
+            let Ok(n_children) = i64::try_from(children_ptrs.len()) else {
+                for &child in &children_ptrs {
+                    if let Some(rel) = (*child).release {
+                        rel(child);
+                    }
+                    drop(Box::from_raw(child));
+                }
+                state.last_error = Some(CString::from(c"Arrow struct child count overflow"));
+                return 12; // ENOMEM
+            };
+            let priv_ptr = Box::into_raw(Box::new(ExportArrayStructPrivate {
+                buffers: [std::ptr::null()],
+                children_ptrs,
+            }));
+            let root_buffers_ptr = (*priv_ptr).buffers.as_mut_ptr();
+            let children_raw = (*priv_ptr).children_ptrs.as_mut_ptr();
+            *out = ArrowArray {
+                length: total_rows_i64,
+                null_count: 0,
+                offset: 0,
+                n_buffers: 1,
+                n_children,
+                buffers: root_buffers_ptr,
+                children: children_raw,
+                dictionary: std::ptr::null_mut(),
+                release: Some(release_export_array_struct),
+                private_data: priv_ptr.cast::<c_void>(),
+            };
+            0
+        }
+    }));
+    result.unwrap_or(5) // EIO on unexpected unwind
+}
+
+#[allow(
+    unsafe_code,
+    reason = "Apache Arrow C Stream Interface get_last_error FFI callback with unwind barrier"
+)]
+unsafe extern "C" fn idata_stream_get_last_error(stream: *mut ArrowArrayStream) -> *const c_char {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if stream.is_null() {
+            return std::ptr::null();
+        }
+        // SAFETY: `stream` is live and `private_data` points to `InferenceDataStreamState`.
+        unsafe {
+            let state_ptr = (*stream).private_data.cast::<InferenceDataStreamState>();
+            if state_ptr.is_null() {
+                return std::ptr::null();
+            }
+            match &(*state_ptr).last_error {
+                Some(msg) => msg.as_ptr(),
+                None => std::ptr::null(),
+            }
+        }
+    }));
+    result.unwrap_or(std::ptr::null())
+}
+
+#[allow(
+    unsafe_code,
+    reason = "Apache Arrow C Stream Interface release FFI callback with unwind barrier"
+)]
+unsafe extern "C" fn idata_stream_release(stream: *mut ArrowArrayStream) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if stream.is_null() {
+            return;
+        }
+        // SAFETY: `stream` owns `InferenceDataStreamState` and `release` runs at most once.
+        unsafe {
+            if (*stream).release.is_none() {
+                return;
+            }
+            let state_ptr = (*stream).private_data.cast::<InferenceDataStreamState>();
+            if !state_ptr.is_null() {
+                drop(Box::from_raw(state_ptr));
+            }
+            (*stream).private_data = std::ptr::null_mut();
+            (*stream).release = None;
+        }
+    }));
+}
+
+fn destroy_exported_arrow_stream(mut exported: ExportedArrowStream, _ctx: *mut c_void) {
+    if let Some(release) = exported.0.release {
+        #[allow(
+            unsafe_code,
+            reason = "Apache Arrow C Stream PyCapsule destructor releases unconsumed stream"
+        )]
+        // SAFETY: If the consumer did not take ownership (setting `release = None`), the
+        // PyCapsule destructor owns the stream and invokes its `release` callback once.
+        unsafe {
+            release(&mut exported.0);
+        }
+    }
+}
+
+/// Export an immutable [`InferenceData`] posterior trace as a zero-copy Apache Arrow C Stream
+/// PyCapsule (`"arrow_array_stream"`).
+///
+/// The emitted table has columns `chain: int64`, `draw: int64`, and one `float64` column per
+/// constrained parameter backed directly by `InferenceData::param_slice_at` with zero copies
+/// of posterior draw values.
+pub(crate) fn export_inference_data_arrow_stream<'py>(
+    py: Python<'py>,
+    owner: Arc<InferenceData>,
+) -> PyResult<Bound<'py, PyCapsule>> {
+    let mut param_cnames = Vec::with_capacity(owner.param_names.len());
+    for name in &owner.param_names {
+        if name == "chain" || name == "draw" {
+            return Err(PyValueError::new_err(format!(
+                "parameter name `{name}` collides with reserved Arrow stream coordinate column `{name}`; rename the parameter or use `idata.posterior()` directly"
+            )));
+        }
+        let cname = CString::new(name.as_str()).map_err(|_| {
+            PyValueError::new_err(format!(
+                "parameter name `{name}` contains an interior NUL byte"
+            ))
+        })?;
+        param_cnames.push(cname);
+    }
+    let state_ptr = Box::into_raw(Box::new(InferenceDataStreamState {
+        owner,
+        param_cnames,
+        emitted: false,
+        last_error: None,
+    }));
+    let stream = ExportedArrowStream(ArrowArrayStream {
+        get_schema: Some(idata_stream_get_schema),
+        get_next: Some(idata_stream_get_next),
+        get_last_error: Some(idata_stream_get_last_error),
+        release: Some(idata_stream_release),
+        private_data: state_ptr.cast::<c_void>(),
+    });
+    PyCapsule::new_with_destructor(
+        py,
+        stream,
+        Some(CString::from(c"arrow_array_stream")),
+        destroy_exported_arrow_stream,
+    )
 }

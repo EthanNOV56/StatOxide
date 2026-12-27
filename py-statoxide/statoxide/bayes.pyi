@@ -53,6 +53,9 @@ class InferenceData:
     def psis_loo(self) -> dict[str, Any]: ...
     def waic(self) -> dict[str, Any]: ...
     def bfmi(self) -> Any: ...
+    def __arrow_c_stream__(self, requested_schema: Any | None = None) -> Any: ...
+    def to_arrow(self) -> Any: ...
+    def to_arviz(self) -> Any: ...
 
 class CompiledModel:
     """Immutable, thread-safe compiled Bayesian model for MCMC, VI, SMC, and PPC."""
@@ -211,6 +214,30 @@ class CompiledModel:
         min_eig: float = 1e-6,
         init: Any | None = None,
         compute_log_lik: bool = False,
+    ) -> dict[str, Any]: ...
+    def eval_marginal_laplace(
+        self,
+        theta: Any,
+        theta_indices: Any,
+        latent_indices: Any,
+        u_init: Any | None = None,
+        inner_max_iter: int = 50,
+        inner_grad_tol: float = 1e-10,
+        max_lm_damping: float = 1e12,
+    ) -> dict[str, Any]: ...
+    def fit_marginal_laplace(
+        self,
+        theta_indices: Any,
+        latent_indices: Any,
+        init_theta: Any | None = None,
+        init_u: Any | None = None,
+        inner_max_iter: int = 50,
+        inner_grad_tol: float = 1e-10,
+        outer_max_iter: int = 200,
+        outer_grad_tol: float = 1e-6,
+        compute_outer_hessian: bool = True,
+        fd_step: float = 1e-5,
+        max_lm_damping: float = 1e12,
     ) -> dict[str, Any]: ...
     def sample_prior_predictive(
         self,
@@ -415,6 +442,276 @@ class ModelBuilder:
     def add_potential(self, name: str, var: Var | float) -> None: ...
     def compile(self) -> CompiledModel: ...
 
+class BayesFormulaModel:
+    """Compiled `brms`/`Bambi`-style Bayesian formula model."""
+
+    def __init__(
+        self,
+        formula: str,
+        data: Any,
+        family: str = "gaussian",
+        missing: str = "raise",
+        random_effects_param: str = "non_centered",
+        center_predictors: bool = True,
+        scale_prior: str = "exponential",
+        prior_scale_multiplier: float = 2.5,
+        lkj_eta: float = 2.0,
+        binomial_trials_col: str | None = None,
+        binomial_trials: Any | None = None,
+    ) -> None: ...
+    @property
+    def family(self) -> str: ...
+    @property
+    def random_effects_param(self) -> str: ...
+    @property
+    def n_obs(self) -> int: ...
+    @property
+    def kept_rows(self) -> Any: ...
+    @property
+    def response(self) -> Any: ...
+    @property
+    def binomial_trials(self) -> Any | None: ...
+    @property
+    def has_intercept(self) -> bool: ...
+    @property
+    def centered_predictors(self) -> bool: ...
+    @property
+    def fixed_effect_names(self) -> list[str]: ...
+    @property
+    def predictor_means(self) -> Any: ...
+    @property
+    def predictor_sds(self) -> Any: ...
+    @property
+    def param_names(self) -> list[str]: ...
+    @property
+    def unconstrained_names(self) -> list[str]: ...
+    @property
+    def unconstrained_dim(self) -> int: ...
+    @property
+    def theta_indices(self) -> list[int]: ...
+    @property
+    def u_indices(self) -> list[int]: ...
+    @property
+    def random_effect_blocks(self) -> list[dict[str, Any]]: ...
+    def compiled(self) -> CompiledModel: ...
+    def sample_nuts(
+        self,
+        n_draws: int = 1000,
+        n_warmup: int = 1000,
+        n_chains: int = 4,
+        target_accept: float = 0.8,
+        max_treedepth: int = 10,
+        mass_matrix: str = "fisher_diag",
+        compute_log_lik: bool = True,
+        seed: int = 42,
+        max_delta_h: float = 1000.0,
+        init_step_size: float | None = None,
+        init: Any | None = None,
+        init_radius: float = 1.0,
+        max_rank: int | None = None,
+    ) -> InferenceData: ...
+    def sample_walnuts(
+        self,
+        n_draws: int = 1000,
+        n_warmup: int = 1000,
+        n_chains: int = 4,
+        target_accept: float = 0.8,
+        max_treedepth: int = 10,
+        max_halving_level: int = 8,
+        micro_energy_tol: float = 0.25,
+        max_stop_prob: float = 0.85,
+        mass_matrix: str = "fisher_diag",
+        compute_log_lik: bool = True,
+        seed: int = 42,
+        max_delta_h: float = 1000.0,
+        init_step_size: float | None = None,
+        init: Any | None = None,
+        init_radius: float = 1.0,
+        max_rank: int | None = None,
+    ) -> InferenceData: ...
+    def sample_mclmc(
+        self,
+        n_draws: int = 1000,
+        n_warmup: int = 1000,
+        n_chains: int = 4,
+        target_eevpd: float = 5e-4,
+        max_eevpd: float = 0.05,
+        adapt_mass_matrix: bool = True,
+        compute_log_lik: bool = True,
+        seed: int = 42,
+        init_step_size: float | None = None,
+        init_l: float | None = None,
+        init: Any | None = None,
+        init_radius: float = 1.0,
+    ) -> InferenceData: ...
+    def fit_laplace(
+        self,
+        n_draws: int = 1000,
+        max_iter: int = 500,
+        seed: int = 42,
+        grad_tol: float = 1e-9,
+        min_eig: float = 1e-6,
+        init: Any | None = None,
+        compute_log_lik: bool = False,
+    ) -> dict[str, Any]: ...
+    def fit_advi(
+        self,
+        mode: str = "mean_field",
+        n_iter: int = 2000,
+        n_mc_samples: int = 4,
+        lr: float = 0.05,
+        n_draws: int = 1000,
+        seed: int = 42,
+        tol: float = 1e-4,
+        max_grad_norm: float = 100.0,
+        init: Any | None = None,
+        compute_log_lik: bool = False,
+    ) -> dict[str, Any]: ...
+    def fit_pathfinder(
+        self,
+        n_paths: int = 4,
+        n_draws: int = 1000,
+        max_iter: int = 200,
+        seed: int = 42,
+        history_size: int = 6,
+        elbo_draws: int = 12,
+        draws_per_path: int = 400,
+        grad_tol: float = 1e-7,
+        init_radius: float = 2.0,
+        init: Any | None = None,
+        compute_log_lik: bool = False,
+    ) -> dict[str, Any]: ...
+    def eval_marginal_laplace(
+        self,
+        theta: Any,
+        theta_indices: Any | None = None,
+        latent_indices: Any | None = None,
+        u_init: Any | None = None,
+        inner_max_iter: int = 50,
+        inner_grad_tol: float = 1e-10,
+        max_lm_damping: float = 1e12,
+    ) -> dict[str, Any]: ...
+    def fit_marginal_laplace(
+        self,
+        theta_indices: Any | None = None,
+        latent_indices: Any | None = None,
+        init_theta: Any | None = None,
+        init_u: Any | None = None,
+        inner_max_iter: int = 50,
+        inner_grad_tol: float = 1e-10,
+        outer_max_iter: int = 200,
+        outer_grad_tol: float = 1e-6,
+        compute_outer_hessian: bool = True,
+        fd_step: float = 1e-5,
+        max_lm_damping: float = 1e12,
+    ) -> dict[str, Any]: ...
+    def eval_pointwise_log_lik(self, idata: InferenceData) -> Any: ...
+    def sample_posterior_predictive(self, idata: InferenceData, seed: int = 42) -> Any: ...
+
+# Module-level MCMC, Sparse Laplace & Formula PPL entrypoints
+def eval_marginal_laplace(
+    model: CompiledModel | BayesFormulaModel,
+    theta: Any,
+    theta_indices: Any | None = None,
+    latent_indices: Any | None = None,
+    u_init: Any | None = None,
+    inner_max_iter: int = 50,
+    inner_grad_tol: float = 1e-10,
+    max_lm_damping: float = 1e12,
+) -> dict[str, Any]: ...
+def fit_marginal_laplace(
+    model: CompiledModel | BayesFormulaModel,
+    theta_indices: Any | None = None,
+    latent_indices: Any | None = None,
+    init_theta: Any | None = None,
+    init_u: Any | None = None,
+    inner_max_iter: int = 50,
+    inner_grad_tol: float = 1e-10,
+    outer_max_iter: int = 200,
+    outer_grad_tol: float = 1e-6,
+    compute_outer_hessian: bool = True,
+    fd_step: float = 1e-5,
+    max_lm_damping: float = 1e12,
+) -> dict[str, Any]: ...
+def fit_bayes_formula(
+    formula: str,
+    data: Any,
+    family: str = "gaussian",
+    method: str = "nuts",
+    missing: str = "raise",
+    random_effects_param: str = "non_centered",
+    center_predictors: bool = True,
+    scale_prior: str = "exponential",
+    prior_scale_multiplier: float = 2.5,
+    lkj_eta: float = 2.0,
+    binomial_trials_col: str | None = None,
+    binomial_trials: Any | None = None,
+    n_draws: int = 500,
+    n_warmup: int = 500,
+    n_chains: int = 4,
+    target_accept: float = 0.8,
+    max_treedepth: int = 10,
+    mass_matrix: str = "fisher_diag",
+    hdi_prob: float = 0.94,
+    seed: int = 42,
+    max_rank: int | None = None,
+) -> dict[str, Any]: ...
+
+# Calibration diagnostics suite
+def sbc_from_ranks(
+    ranks: Any,
+    max_rank: int,
+    param_names: list[str] | None = None,
+    alpha: float = 0.05,
+    max_eval_bins: int = 64,
+) -> dict[str, Any]: ...
+def sbc_from_draws(
+    prior_draws: Any,
+    posterior_draws: Any,
+    param_names: list[str] | None = None,
+    n_post_draws: int | None = None,
+    alpha: float = 0.05,
+    max_eval_bins: int = 64,
+    seed: int = 42,
+) -> dict[str, Any]: ...
+def loo_pit(
+    y: Any,
+    y_rep: Any,
+    log_lik: Any,
+    discrete: bool = False,
+    alpha: float = 0.05,
+    max_eval_bins: int = 64,
+    seed: int = 42,
+) -> dict[str, Any]: ...
+def loo_pit_continuous(
+    y: Any,
+    y_rep: Any,
+    log_lik: Any,
+    alpha: float = 0.05,
+) -> dict[str, Any]: ...
+def loo_pit_discrete(
+    y: Any,
+    y_rep: Any,
+    log_lik: Any,
+    seed: int = 42,
+    alpha: float = 0.05,
+) -> dict[str, Any]: ...
+def loo_pit_discrete_cdf(
+    cdf_lower: Any,
+    cdf_upper: Any,
+    log_lik: Any,
+    seed: int = 42,
+    alpha: float = 0.05,
+) -> dict[str, Any]: ...
+def ess_adjusted_bh_test(
+    idata: InferenceData,
+    reference: Any,
+    q: float = 0.001,
+    max_r_hat: float = 1.05,
+    min_ess: float = 100.0,
+    param_names: list[str] | None = None,
+) -> dict[str, Any]: ...
+
 # Module-level MCMC entrypoints
 def sample_walnuts(
     model: CompiledModel,
@@ -538,6 +835,7 @@ def savage_dickey_bf(
 ) -> dict[str, Any]: ...
 
 __all__ = [
+    "BayesFormulaModel",
     "CompiledModel",
     "InferenceData",
     "ModelBuilder",
@@ -547,12 +845,20 @@ __all__ = [
     "bayesian_logistic_regression",
     "bfmi",
     "compare_models",
+    "ess_adjusted_bh_test",
     "ess_bulk",
     "ess_tail",
     "eti",
+    "eval_marginal_laplace",
+    "fit_bayes_formula",
     "fit_hierarchical_normal",
+    "fit_marginal_laplace",
     "hdi",
     "hierarchical_normal_model",
+    "loo_pit",
+    "loo_pit_continuous",
+    "loo_pit_discrete",
+    "loo_pit_discrete_cdf",
     "mcse_mean",
     "mcse_sd",
     "psis_loo",
@@ -561,5 +867,7 @@ __all__ = [
     "sample_mclmc",
     "sample_walnuts",
     "savage_dickey_bf",
+    "sbc_from_draws",
+    "sbc_from_ranks",
     "waic",
 ]

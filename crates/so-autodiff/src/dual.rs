@@ -56,11 +56,34 @@ pub(crate) fn log_ndtr_deriv(x: f64) -> f64 {
     }
 }
 
+/// Positive-term Laplace continued fraction for $u_1(t) = r(-t) - t = \phi(t)/\Phi(-t) - t$
+/// and its first two derivatives w.r.t. $t = -x \ge 5.5$:
+/// $u_k(t) = \frac{k}{t + u_{k+1}(t)}$ (`k = 40..=1`), yielding
+/// - $r'(-t) = -1 - u_1'(t)$ (`-1.0 - d1`), and
+/// - $r''(-t) = u_1''(t)$ (`d2`),
+///
+/// free of subtractive cancellation across the entire left tail ($< 10^{-15}$ relative error).
+#[inline]
+fn log_ndtr_tail_cf(t: f64) -> (f64, f64, f64) {
+    let (mut d0, mut d1, mut d2) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for k in (1..=40).rev() {
+        let kf = f64::from(k);
+        let inv = 1.0 / (t + d0);
+        let kp = 1.0 + d1;
+        let u0 = kf * inv;
+        let u1 = -u0 * kp * inv;
+        let u2 = u0 * (2.0 * kp * kp * inv - d2) * inv;
+        d0 = u0;
+        d1 = u1;
+        d2 = u2;
+    }
+    (d0, d1, d2)
+}
+
 /// Second derivative of $\ln \Phi(x)$: $r'(x) = -r(x)(x + r(x))$.
 ///
-/// Switches to the convergent-precision asymptotic expansion
-/// $r'(-t) = -(1 - t^{-2} + 6 t^{-4} - 50 t^{-6} + 518 t^{-8} - 6354 t^{-10})$
-/// for $x \le -100$ to eliminate catastrophic cancellation in $x + r(x)$.
+/// Uses the differentiated positive-term Laplace continued fraction for $x \le -5.5$
+/// to eliminate subtractive cancellation in $x + r(x)$ across the entire left tail.
 #[inline]
 pub(crate) fn log_ndtr_deriv2(x: f64) -> f64 {
     if x.is_nan() {
@@ -69,15 +92,35 @@ pub(crate) fn log_ndtr_deriv2(x: f64) -> f64 {
     if x == f64::INFINITY {
         return 0.0;
     }
-    if x == f64::NEG_INFINITY {
+    if x <= -1e100 {
         return -1.0;
     }
-    if x <= -100.0 {
-        let inv2 = 1.0 / (x * x);
-        -(1.0 - inv2 * (1.0 - inv2 * (6.0 - inv2 * (50.0 - inv2 * (518.0 - 6354.0 * inv2)))))
+    if x <= -5.5 {
+        -1.0 - log_ndtr_tail_cf(-x).1
     } else {
         let r = log_ndtr_deriv(x);
         -r * (x + r)
+    }
+}
+
+/// Third derivative of $\ln \Phi(x)$: $r''(x) = \frac{d^2}{dx^2}\bigl(\phi(x)/\Phi(x)\bigr)$.
+///
+/// Uses the differentiated positive-term Laplace continued fraction for $x \le -5.5$
+/// to avoid triple subtractive cancellation and seam discontinuities in the left tail.
+#[inline]
+pub(crate) fn log_ndtr_deriv3(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    if x.is_infinite() || x <= -1e100 {
+        return 0.0;
+    }
+    if x <= -5.5 {
+        log_ndtr_tail_cf(-x).2
+    } else {
+        let r = log_ndtr_deriv(x);
+        let r1 = log_ndtr_deriv2(x);
+        -r1 * (x + r) - r * (1.0 + r1)
     }
 }
 
@@ -658,6 +701,7 @@ impl<'a> Product<&'a Self> for Dual {
 ///
 /// Evaluates exact mixed second partial derivatives $\frac{\partial^2 f}{\partial x_i \partial x_j}$
 /// free of finite-difference step-size truncation or subtractive cancellation errors.
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct HyperDual {
     /// Primal value $f(x)$.
@@ -669,6 +713,10 @@ pub struct HyperDual {
     /// Mixed second partial derivative $\partial_{\varepsilon_1} \partial_{\varepsilon_2} f(x)$.
     pub d12: f64,
 }
+
+/// Alias for stack-allocated `#[repr(C)]` second-order hyper-dual numbers used in
+/// third-order Forward-over-Reverse sweeps (`CompiledGraph::eval_third_dir`).
+pub type Dual2 = HyperDual;
 
 impl HyperDual {
     /// Construct a hyper-dual number from all four components.
@@ -699,20 +747,40 @@ impl HyperDual {
 
     /// Return `true` if all derivative components are identically zero.
     #[inline]
+    #[must_use]
     fn has_zero_derivs(self) -> bool {
         self.d1 == 0.0 && self.d2 == 0.0 && self.d12 == 0.0
+    }
+
+    /// Return `true` if all four components are identically zero.
+    #[inline]
+    #[must_use]
+    pub fn is_zero(self) -> bool {
+        self.val == 0.0 && self.d1 == 0.0 && self.d2 == 0.0 && self.d12 == 0.0
     }
 
     /// Exact second-order univariate chain rule:
     /// $f(x_0 + \Delta) = f_0 + f_1 \Delta + \frac{1}{2} f_2 \Delta^2$
     /// where $\Delta^2 = 2 d_1 d_2 \varepsilon_1 \varepsilon_2$.
+    ///
+    /// Guards zero tangent components explicitly so `(±Inf) * 0.0` never produces `NaN`
+    /// along unperturbed directions in cross-directional or colored sweeps.
     #[inline]
-    fn chain_univariate(self, f0: f64, f1: f64, f2: f64) -> Self {
+    #[must_use]
+    pub(crate) fn chain_univariate(self, f0: f64, f1: f64, f2: f64) -> Self {
+        let d1 = if self.d1 == 0.0 { 0.0 } else { f1 * self.d1 };
+        let d2 = if self.d2 == 0.0 { 0.0 } else { f1 * self.d2 };
+        let t1 = if self.d12 == 0.0 { 0.0 } else { f1 * self.d12 };
+        let t2 = if self.d1 == 0.0 || self.d2 == 0.0 {
+            0.0
+        } else {
+            f2 * self.d1 * self.d2
+        };
         Self {
             val: f0,
-            d1: f1 * self.d1,
-            d2: f1 * self.d2,
-            d12: f1 * self.d12 + f2 * self.d1 * self.d2,
+            d1,
+            d2,
+            d12: t1 + t2,
         }
     }
 
@@ -902,6 +970,16 @@ impl HyperDual {
         self.chain_univariate(t, s2, -2.0 * t * s2)
     }
 
+    /// Cancellation-free $\operatorname{sech}^2(x) = 1 / \cosh^2(x)$ with exact
+    /// first and second derivatives for third-order `tanh` reverse differentiation.
+    #[inline]
+    #[must_use]
+    pub fn sech_sq_val(self) -> Self {
+        let t = self.val.tanh();
+        let s2 = sech_sq(self.val);
+        self.chain_univariate(s2, -2.0 * t * s2, 2.0 * s2 * (2.0 * t * t - s2))
+    }
+
     /// Inverse sine $\arcsin(x)$.
     #[inline]
     #[must_use]
@@ -1014,6 +1092,18 @@ impl HyperDual {
         )
     }
 
+    /// Inverse Mills ratio $r(x) = \phi(x) / \Phi(x)$ in hyper-dual arithmetic for
+    /// exact third-order reverse differentiation of $\ln \Phi(x)$.
+    #[inline]
+    #[must_use]
+    pub fn log_ndtr_deriv_val(self) -> Self {
+        self.chain_univariate(
+            log_ndtr_deriv(self.val),
+            log_ndtr_deriv2(self.val),
+            log_ndtr_deriv3(self.val),
+        )
+    }
+
     /// Log standard normal survival function $\ln \bar{\Phi}(x) = \ln \Phi(-x)$.
     #[inline]
     #[must_use]
@@ -1022,6 +1112,18 @@ impl HyperDual {
             so_special::log_norm_sf(self.val),
             -log_ndtr_deriv(-self.val),
             log_ndtr_deriv2(-self.val),
+        )
+    }
+
+    /// Derivative of $\ln \bar{\Phi}(x) = -r(-x)$ in hyper-dual arithmetic for
+    /// exact third-order reverse differentiation of $\ln \bar{\Phi}(x)$.
+    #[inline]
+    #[must_use]
+    pub fn log_norm_sf_deriv_val(self) -> Self {
+        self.chain_univariate(
+            -log_ndtr_deriv(-self.val),
+            log_ndtr_deriv2(-self.val),
+            -log_ndtr_deriv3(-self.val),
         )
     }
 }

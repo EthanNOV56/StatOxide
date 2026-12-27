@@ -1,6 +1,10 @@
 //! Sparse Compressed Sparse Column (CSC) linear algebra and exact $O(n b^2)$
 //! banded symmetric positive definite (SPD) Cholesky solvers.
 
+use linearspan::sparse::{
+    CscView, SparseCholesky as LsSparseCholesky, SparseSelInv as LsSparseSelInv,
+    SymbolicSparseCholesky as LsSymbolicSparseCholesky,
+};
 use linearspan::{CscMat, Mat, Workspace};
 use so_core::{SoError, SoResult, validate_finite_slice, validate_positive};
 
@@ -34,6 +38,51 @@ impl SparseCsc {
         }
         let inner = CscMat::from_triplets(nrows, ncols, triplets).map_err(crate::map_error)?;
         Ok(Self { inner })
+    }
+
+    /// Construct a validated owned CSC matrix from raw `col_ptr`, `row_idx`, and `values`
+    /// buffers, preserving explicit `0.0` entries on the structural pattern.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`], [`SoError::DimensionMismatch`], or
+    /// [`SoError::NonFiniteInput`] if the CSC buffers violate structural or finiteness invariants.
+    pub fn from_csc(
+        nrows: usize,
+        ncols: usize,
+        col_ptr: Vec<usize>,
+        row_idx: Vec<usize>,
+        values: Vec<f64>,
+    ) -> SoResult<Self> {
+        let inner =
+            CscMat::new(nrows, ncols, col_ptr, row_idx, values).map_err(crate::map_error)?;
+        Ok(Self { inner })
+    }
+
+    /// Scatter `(row, col, value)` entries into a pre-allocated `dst_values` buffer matching
+    /// this matrix's fixed CSC structural pattern, without altering `col_ptr` or `row_idx`.
+    ///
+    /// `dst_values` is zeroed before accumulation so unvisited pattern slots retain explicit
+    /// `0.0` values and duplicate coordinates sum deterministically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `dst_values.len() != self.nnz()`,
+    /// [`SoError::NonFiniteInput`] if any entry value is non-finite, or
+    /// [`SoError::InvalidInput`] if any `(row, col)` lies outside the fixed CSC pattern.
+    pub fn scatter_values_into(
+        &self,
+        entries: &[(usize, usize, f64)],
+        dst_values: &mut [f64],
+    ) -> SoResult<()> {
+        scatter_into_csc_pattern(
+            self.nrows(),
+            self.ncols(),
+            self.col_ptr(),
+            self.row_idx(),
+            entries,
+            dst_values,
+        )
     }
 
     /// Number of rows.
@@ -141,6 +190,694 @@ impl SparseCsc {
     pub fn solve_spd_cholesky(&self, b: &[f64]) -> SoResult<Vec<f64>> {
         self.inner.solve_spd_cholesky(b).map_err(crate::map_error)
     }
+}
+
+/// Scatter `(row, col, value)` entries into a fixed CSC value slice (`dst_values`),
+/// preserving exact structural indices (`col_ptr`, `row_idx`) and explicit `0.0`s.
+fn scatter_into_csc_pattern(
+    nrows: usize,
+    ncols: usize,
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    entries: &[(usize, usize, f64)],
+    dst_values: &mut [f64],
+) -> SoResult<()> {
+    let nnz = row_idx.len();
+    if dst_values.len() != nnz {
+        return Err(SoError::DimensionMismatch {
+            context: "scatter_values_into destination slice".to_owned(),
+            expected: nnz,
+            actual: dst_values.len(),
+        });
+    }
+    dst_values.fill(0.0);
+    for (idx, &(row, col, val)) in entries.iter().enumerate() {
+        if !val.is_finite() {
+            return Err(SoError::NonFiniteInput {
+                name: "scatter_values_into entry".to_owned(),
+                index: idx,
+            });
+        }
+        if row >= nrows || col >= ncols {
+            return Err(SoError::InvalidInput(format!(
+                "scatter_values_into: coordinate ({row}, {col}) out of bounds for {nrows}x{ncols}"
+            )));
+        }
+        let start = col_ptr[col];
+        let end = col_ptr[col + 1];
+        let rows = &row_idx[start..end];
+        let pos = rows.binary_search(&row).map_err(|_| {
+            SoError::InvalidInput(format!(
+                "scatter_values_into: coordinate ({row}, {col}) is not in the fixed CSC pattern"
+            ))
+        })?;
+        let updated = dst_values[start + pos] + val;
+        if !updated.is_finite() {
+            return Err(SoError::NumericalInstability(format!(
+                "scatter_values_into: non-finite sum at ({row}, {col})"
+            )));
+        }
+        dst_values[start + pos] = updated;
+    }
+    Ok(())
+}
+
+/// Extract the strictly lower-triangular (`row >= col`) CSC structural pattern from `col_ptr`
+/// and `row_idx`.
+fn extract_lower_pattern(
+    n: usize,
+    col_ptr: &[usize],
+    row_idx: &[usize],
+) -> (Vec<usize>, Vec<usize>) {
+    let mut lower_col_ptr = Vec::with_capacity(n + 1);
+    lower_col_ptr.push(0);
+    let mut lower_row_idx = Vec::new();
+    for col in 0..n {
+        let rows = &row_idx[col_ptr[col]..col_ptr[col + 1]];
+        let off = rows.partition_point(|&r| r < col);
+        lower_row_idx.extend_from_slice(&rows[off..]);
+        lower_col_ptr.push(lower_row_idx.len());
+    }
+    (lower_col_ptr, lower_row_idx)
+}
+
+/// Reusable fill-reducing symbolic analysis for 3-phase sparse Cholesky factorization
+/// ($P D A D P^\top = L L^\top$) backed by LinearSpan.
+///
+/// Stores the fixed lower-triangle (`row >= col`) CSC structural pattern alongside the
+/// AMD ordering and elimination tree so repeated numeric refactorizations scatter values
+/// in place without altering structural indices.
+#[derive(Debug, Clone)]
+pub struct SymbolicSparseCholesky {
+    inner: LsSymbolicSparseCholesky,
+    lower_col_ptr: Vec<usize>,
+    lower_row_idx: Vec<usize>,
+}
+
+impl SymbolicSparseCholesky {
+    /// Analyze the lower-triangle (`row >= col`) sparsity pattern of a square [`SparseCsc`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `pattern` is not square, or
+    /// [`SoError::NumericalInstability`] if symbolic allocation or nonzero counts overflow.
+    pub fn analyze(pattern: &SparseCsc) -> SoResult<Self> {
+        let n = pattern.nrows();
+        if pattern.ncols() != n {
+            return Err(SoError::DimensionMismatch {
+                context: "SymbolicSparseCholesky::analyze matrix must be square".to_owned(),
+                expected: n,
+                actual: pattern.ncols(),
+            });
+        }
+        let inner =
+            LsSymbolicSparseCholesky::analyze(pattern.inner.as_view()).map_err(crate::map_error)?;
+        let (lower_col_ptr, lower_row_idx) =
+            extract_lower_pattern(n, pattern.col_ptr(), pattern.row_idx());
+        Ok(Self {
+            inner,
+            lower_col_ptr,
+            lower_row_idx,
+        })
+    }
+
+    /// Analyze a square lower-triangular (`row >= col`) CSC structural pattern directly
+    /// from `(n, lower_col_ptr, lower_row_idx)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] or [`SoError::DimensionMismatch`] if the CSC
+    /// buffers are invalid or contain strict upper-triangle (`row < col`) entries.
+    pub fn analyze_lower_pattern(
+        n: usize,
+        lower_col_ptr: Vec<usize>,
+        lower_row_idx: Vec<usize>,
+    ) -> SoResult<Self> {
+        if lower_col_ptr.len() != n.saturating_add(1) {
+            return Err(SoError::DimensionMismatch {
+                context: "SymbolicSparseCholesky::analyze_lower_pattern col_ptr".to_owned(),
+                expected: n.saturating_add(1),
+                actual: lower_col_ptr.len(),
+            });
+        }
+        let nnz = lower_row_idx.len();
+        for col in 0..n {
+            let start = lower_col_ptr[col];
+            let end = lower_col_ptr[col + 1];
+            if end < start || end > nnz {
+                return Err(SoError::InvalidInput(format!(
+                    "SymbolicSparseCholesky::analyze_lower_pattern: invalid column range [{start}..{end}] at col {col}"
+                )));
+            }
+            for &row in &lower_row_idx[start..end] {
+                if row < col {
+                    return Err(SoError::InvalidInput(format!(
+                        "SymbolicSparseCholesky::analyze_lower_pattern: strict upper entry ({row}, {col}) not permitted"
+                    )));
+                }
+            }
+        }
+        let zeros = vec![0.0_f64; nnz];
+        let view =
+            CscView::new(n, n, &lower_col_ptr, &lower_row_idx, &zeros).map_err(crate::map_error)?;
+        let inner = LsSymbolicSparseCholesky::analyze(view).map_err(crate::map_error)?;
+        Ok(Self {
+            inner,
+            lower_col_ptr,
+            lower_row_idx,
+        })
+    }
+
+    /// Scatter lower-triangle `(row, col, value)` entries (`row >= col`) into `dst_values`
+    /// matching this symbolic factor's fixed lower-triangle CSC structural pattern.
+    ///
+    /// `dst_values` is zeroed before accumulation so explicit `0.0`s are preserved and
+    /// subsequent [`SparseCholesky::refactor_values_into`] calls never alter structural indices.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `dst_values.len() != self.lower_nnz()`,
+    /// [`SoError::NonFiniteInput`] if any value is non-finite, or [`SoError::InvalidInput`]
+    /// if any `(row, col)` has `row < col` or lies outside the fixed lower-triangle pattern.
+    pub fn scatter_values_into(
+        &self,
+        entries: &[(usize, usize, f64)],
+        dst_values: &mut [f64],
+    ) -> SoResult<()> {
+        let n = self.len();
+        scatter_into_csc_pattern(
+            n,
+            n,
+            &self.lower_col_ptr,
+            &self.lower_row_idx,
+            entries,
+            dst_values,
+        )
+    }
+
+    /// Exact [`Workspace`] byte capacity required for zero-allocation numeric factorization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NumericalInstability`] if the workspace size overflows `isize::MAX`.
+    pub fn factor_workspace_bytes(&self) -> SoResult<usize> {
+        self.inner
+            .factor_workspace_bytes()
+            .map_err(crate::map_error)
+    }
+
+    /// Matrix dimension `n`.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Returns `true` if `n == 0`.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    /// Number of stored nonzeros in the lower-triangular Cholesky factor $L$.
+    #[inline]
+    #[must_use]
+    pub fn nnz_l(&self) -> usize {
+        self.inner.nnz_l()
+    }
+
+    /// Number of stored entries in the fixed lower-triangle CSC input pattern.
+    #[inline]
+    #[must_use]
+    pub fn lower_nnz(&self) -> usize {
+        self.lower_row_idx.len()
+    }
+
+    /// Fixed lower-triangle CSC input column pointers (length `n + 1`).
+    #[inline]
+    #[must_use]
+    pub fn lower_col_ptr(&self) -> &[usize] {
+        &self.lower_col_ptr
+    }
+
+    /// Fixed lower-triangle CSC input row indices (length `lower_nnz()`).
+    #[inline]
+    #[must_use]
+    pub fn lower_row_idx(&self) -> &[usize] {
+        &self.lower_row_idx
+    }
+
+    /// Fill-reducing permutation of length `n`.
+    #[inline]
+    #[must_use]
+    pub fn perm(&self) -> &[usize] {
+        self.inner.perm()
+    }
+
+    /// Inverse permutation of length `n`.
+    #[inline]
+    #[must_use]
+    pub fn inv_perm(&self) -> &[usize] {
+        self.inner.inv_perm()
+    }
+
+    /// CSC column pointers of factor $L$ (length `n + 1`).
+    #[inline]
+    #[must_use]
+    pub fn col_ptr(&self) -> &[usize] {
+        self.inner.col_ptr()
+    }
+
+    /// Postordered elimination tree of $P A P^\top$.
+    #[inline]
+    #[must_use]
+    pub fn parent(&self) -> &[usize] {
+        self.inner.parent()
+    }
+}
+
+/// Reusable symmetric sparse selected inverse $A^{-1}$ on the filled Cholesky sparsity
+/// pattern $\operatorname{pattern}(P^\top (L + L^\top) P)$ in original coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SparseSelInv {
+    inner: LsSparseSelInv,
+}
+
+impl SparseSelInv {
+    /// Number of rows (`n`).
+    #[inline]
+    #[must_use]
+    pub fn nrows(&self) -> usize {
+        self.inner.nrows()
+    }
+
+    /// Number of columns (`n`).
+    #[inline]
+    #[must_use]
+    pub fn ncols(&self) -> usize {
+        self.inner.ncols()
+    }
+
+    /// Matrix dimension (`n`).
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Returns `true` if `n == 0`.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    /// Total number of stored symmetric entries (`2 * nnz(L) - n`).
+    #[inline]
+    #[must_use]
+    pub fn nnz(&self) -> usize {
+        self.inner.nnz()
+    }
+
+    /// Canonical CSC column pointers (length `n + 1`).
+    #[inline]
+    #[must_use]
+    pub fn col_ptr(&self) -> &[usize] {
+        self.inner.col_ptr()
+    }
+
+    /// Canonical strictly-increasing CSC row indices (length `nnz()`).
+    #[inline]
+    #[must_use]
+    pub fn row_idx(&self) -> &[usize] {
+        self.inner.row_idx()
+    }
+
+    /// Stored inverse values $(A^{-1})_{i, j}$ on the filled Cholesky pattern.
+    #[inline]
+    #[must_use]
+    pub fn values(&self) -> &[f64] {
+        self.inner.values()
+    }
+
+    /// Borrow `(row_indices, values)` for `col`, or `None` if `col >= ncols()`.
+    #[inline]
+    #[must_use]
+    pub fn col_entries(&self, col: usize) -> Option<(&[usize], &[f64])> {
+        self.inner.col_entries(col)
+    }
+
+    /// Look up $(A^{-1})_{\text{row}, \text{col}}$ if `(row, col)` lies in the filled
+    /// Cholesky sparsity pattern, returning `None` outside that pattern or out of bounds.
+    #[inline]
+    #[must_use]
+    pub fn get(&self, row: usize, col: usize) -> Option<f64> {
+        self.inner.get(row, col)
+    }
+
+    /// Convert this selected inverse into an owned symmetric [`SparseCsc`] without copying.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any CSC validation error.
+    pub fn into_csc(self) -> SoResult<SparseCsc> {
+        let inner = self.inner.into_csc().map_err(crate::map_error)?;
+        Ok(SparseCsc { inner })
+    }
+}
+
+/// Reusable 3-phase sparse Cholesky factorization $P D A D P^\top = L L^\top$ with fail-closed
+/// validity tracking and zero-allocation numeric refactorization, triangular solves, and
+/// Takahashi selected inversion.
+#[derive(Debug, Clone)]
+pub struct SparseCholesky {
+    symbolic: SymbolicSparseCholesky,
+    inner: LsSparseCholesky,
+    valid: bool,
+}
+
+impl SparseCholesky {
+    #[inline]
+    fn ensure_valid(&self) -> SoResult<()> {
+        if !self.valid {
+            return Err(SoError::SingularMatrix(
+                "SparseCholesky factor is invalid after a failed refactorization".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Factorize a symmetric positive definite [`SparseCsc`] in one shot (symbolic + numeric).
+    ///
+    /// Only the lower triangle (`row >= col`) of `a` is accessed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`], [`SoError::NonFiniteInput`],
+    /// [`SoError::SingularMatrix`] if `a` is not strictly SPD, or
+    /// [`SoError::NumericalInstability`].
+    pub fn factor(a: &SparseCsc) -> SoResult<Self> {
+        let symbolic = SymbolicSparseCholesky::analyze(a)?;
+        let mut ws = Workspace::new();
+        Self::factor_with_symbolic(&symbolic, a, &mut ws)
+    }
+
+    /// Factorize a symmetric positive definite [`SparseCsc`] reusing a precomputed
+    /// [`SymbolicSparseCholesky`] and scratch [`Workspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`], [`SoError::InvalidInput`] on pattern mismatch,
+    /// [`SoError::SingularMatrix`] if `a` is not strictly SPD, or [`SoError::NumericalInstability`].
+    pub fn factor_with_symbolic(
+        symbolic: &SymbolicSparseCholesky,
+        a: &SparseCsc,
+        ws: &mut Workspace,
+    ) -> SoResult<Self> {
+        let inner = LsSparseCholesky::factor_with_symbolic(&symbolic.inner, a.inner.as_view(), ws)
+            .map_err(crate::map_error)?;
+        Ok(Self {
+            symbolic: symbolic.clone(),
+            inner,
+            valid: true,
+        })
+    }
+
+    /// Factorize directly from a flat value slice `lower_values` matching
+    /// `symbolic.lower_col_ptr()` and `symbolic.lower_row_idx()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `lower_values.len() != symbolic.lower_nnz()`,
+    /// [`SoError::NonFiniteInput`] if any value is non-finite, [`SoError::SingularMatrix`]
+    /// if the matrix is not strictly SPD, or [`SoError::NumericalInstability`].
+    pub fn factor_values_with_symbolic(
+        symbolic: &SymbolicSparseCholesky,
+        lower_values: &[f64],
+        ws: &mut Workspace,
+    ) -> SoResult<Self> {
+        let n = symbolic.len();
+        let view = CscView::new(
+            n,
+            n,
+            &symbolic.lower_col_ptr,
+            &symbolic.lower_row_idx,
+            lower_values,
+        )
+        .map_err(crate::map_error)?;
+        let inner = LsSparseCholesky::factor_with_symbolic(&symbolic.inner, view, ws)
+            .map_err(crate::map_error)?;
+        Ok(Self {
+            symbolic: symbolic.clone(),
+            inner,
+            valid: true,
+        })
+    }
+
+    /// Refactorize a new [`SparseCsc`] in place with the same lower-triangle (`row >= col`)
+    /// sparsity pattern using reusable `ws` (zero heap allocations once `ws` is sized).
+    ///
+    /// Fail-closed: if refactorization fails (for example on a non-SPD trial matrix),
+    /// `self.is_valid()` becomes `false` and all subsequent `log_det`, `solve_into`, and
+    /// `selected_inverse_into` calls return [`SoError::SingularMatrix`] until a subsequent
+    /// refactorization succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`], [`SoError::InvalidInput`] on pattern mismatch,
+    /// [`SoError::SingularMatrix`] if `a` is not strictly SPD, or [`SoError::NumericalInstability`].
+    pub fn refactor_into(&mut self, a: &SparseCsc, ws: &mut Workspace) -> SoResult<()> {
+        self.valid = false;
+        self.inner
+            .refactor_into(a.inner.as_view(), ws)
+            .map_err(crate::map_error)?;
+        self.valid = true;
+        Ok(())
+    }
+
+    /// Refactorize directly from a flat value slice `lower_values` matching the fixed
+    /// lower-triangle CSC structural pattern in `self.symbolic()` (zero heap allocations).
+    ///
+    /// Fail-closed: any failed trial marks `self.is_valid() == false` so stale factors or
+    /// `NaN` log-determinants can never leak into downstream calls.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `lower_values.len() != self.symbolic().lower_nnz()`,
+    /// [`SoError::NonFiniteInput`] if any value is non-finite, [`SoError::SingularMatrix`] if
+    /// the matrix is not strictly SPD, or [`SoError::NumericalInstability`].
+    pub fn refactor_values_into(
+        &mut self,
+        lower_values: &[f64],
+        ws: &mut Workspace,
+    ) -> SoResult<()> {
+        self.valid = false;
+        let n = self.symbolic.len();
+        let view = CscView::new(
+            n,
+            n,
+            &self.symbolic.lower_col_ptr,
+            &self.symbolic.lower_row_idx,
+            lower_values,
+        )
+        .map_err(crate::map_error)?;
+        self.inner
+            .refactor_into(view, ws)
+            .map_err(crate::map_error)?;
+        self.valid = true;
+        Ok(())
+    }
+
+    /// Returns `true` iff the most recent factorization or refactorization succeeded.
+    #[inline]
+    #[must_use]
+    pub const fn is_valid(&self) -> bool {
+        self.valid
+    }
+
+    /// Borrow the reusable [`SymbolicSparseCholesky`] associated with this factor.
+    #[inline]
+    #[must_use]
+    pub const fn symbolic(&self) -> &SymbolicSparseCholesky {
+        &self.symbolic
+    }
+
+    /// Exact [`Workspace`] byte capacity required for zero-allocation [`Self::refactor_into`]
+    /// and [`Self::refactor_values_into`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NumericalInstability`] if the workspace byte count overflows.
+    pub fn refactor_workspace_bytes(&self) -> SoResult<usize> {
+        self.inner
+            .refactor_workspace_bytes()
+            .map_err(crate::map_error)
+    }
+
+    /// Exact [`Workspace`] byte capacity required for zero-allocation
+    /// [`Self::selected_inverse_into`], [`Self::inverse_diag_into`], and
+    /// [`sparse_spd_trace_ainv_b_with_workspace`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NumericalInstability`] if the workspace byte count overflows.
+    pub fn selinv_workspace_bytes(&self) -> SoResult<usize> {
+        self.inner
+            .selinv_workspace_bytes()
+            .map_err(crate::map_error)
+    }
+
+    /// Natural logarithm of the determinant $\ln \det(A)$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::SingularMatrix`] if this factor was invalidated by a failed
+    /// refactorization, or [`SoError::NumericalInstability`] if `log_det` is non-finite.
+    pub fn log_det(&self) -> SoResult<f64> {
+        self.ensure_valid()?;
+        let ld = self.inner.log_det();
+        if !ld.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "SparseCholesky::log_det produced non-finite value".to_owned(),
+            ));
+        }
+        Ok(ld)
+    }
+
+    /// Solve $A x = b$, returning $x$.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::SingularMatrix`] if invalidated, or propagates dimension,
+    /// finiteness, and numerical errors from LinearSpan.
+    pub fn solve(&self, b: &[f64]) -> SoResult<Vec<f64>> {
+        self.ensure_valid()?;
+        self.inner.solve(b).map_err(crate::map_error)
+    }
+
+    /// Solve $A x = b$ into `x` using caller-supplied scratch slice `work` (length `>= self.len()`),
+    /// performing zero heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::SingularMatrix`] if invalidated, or propagates dimension,
+    /// finiteness, and numerical errors from LinearSpan.
+    pub fn solve_into(&self, b: &[f64], x: &mut [f64], work: &mut [f64]) -> SoResult<()> {
+        self.ensure_valid()?;
+        self.inner.solve_into(b, x, work).map_err(crate::map_error)
+    }
+
+    /// Compute exact entries of $A^{-1}$ on the filled Cholesky sparsity pattern via
+    /// Takahashi selected inversion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::SingularMatrix`] if invalidated, or propagates numerical errors.
+    pub fn selected_inverse(&self) -> SoResult<SparseSelInv> {
+        self.ensure_valid()?;
+        let inner = self.inner.selected_inverse().map_err(crate::map_error)?;
+        Ok(SparseSelInv { inner })
+    }
+
+    /// Recompute exact entries of $A^{-1}$ on the filled Cholesky pattern into a
+    /// preallocated [`SparseSelInv`] using `ws` (zero heap allocations once `ws` is sized).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::SingularMatrix`] if invalidated, [`SoError::DimensionMismatch`] or
+    /// [`SoError::InvalidInput`] if `out` has an incompatible symbolic pattern, or
+    /// [`SoError::NumericalInstability`] on overflow/underflow.
+    pub fn selected_inverse_into(
+        &self,
+        out: &mut SparseSelInv,
+        ws: &mut Workspace,
+    ) -> SoResult<()> {
+        self.ensure_valid()?;
+        self.inner
+            .selected_inverse_into(&mut out.inner, ws)
+            .map_err(crate::map_error)
+    }
+
+    /// Compute the exact diagonal $\operatorname{diag}(A^{-1})$ via sparse selected inversion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::SingularMatrix`] if invalidated, or propagates numerical errors.
+    pub fn inverse_diag(&self) -> SoResult<Vec<f64>> {
+        self.ensure_valid()?;
+        self.inner.inverse_diag().map_err(crate::map_error)
+    }
+
+    /// Compute the exact diagonal $\operatorname{diag}(A^{-1})$ into `diag_out` using `ws`
+    /// (zero heap allocations once `ws` is sized).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::SingularMatrix`] if invalidated, [`SoError::DimensionMismatch`] on
+    /// length mismatch, or [`SoError::NumericalInstability`].
+    pub fn inverse_diag_into(&self, diag_out: &mut [f64], ws: &mut Workspace) -> SoResult<()> {
+        self.ensure_valid()?;
+        self.inner
+            .inverse_diag_into(diag_out, ws)
+            .map_err(crate::map_error)
+    }
+
+    /// Matrix dimension `n`.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Returns `true` if `n == 0`.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    /// Total number of stored nonzeros in the lower-triangular Cholesky factor $L$.
+    #[inline]
+    #[must_use]
+    pub fn nnz_l(&self) -> usize {
+        self.inner.nnz_l()
+    }
+
+    /// Fill-reducing permutation of length `n`.
+    #[inline]
+    #[must_use]
+    pub fn perm(&self) -> &[usize] {
+        self.inner.perm()
+    }
+
+    /// Inverse permutation of length `n`.
+    #[inline]
+    #[must_use]
+    pub fn inv_perm(&self) -> &[usize] {
+        self.inner.inv_perm()
+    }
+}
+
+/// Compute the exact trace $\operatorname{tr}(A^{-1} B)$ for a factored sparse SPD matrix
+/// $A$ and a symmetric matrix $B$ whose lower-triangle (`row >= col`) sparsity pattern lies
+/// inside the filled Cholesky pattern $\operatorname{pattern}(P^\top (L + L^\top) P)$,
+/// using reusable scratch `ws` (zero heap allocations once `ws` is sized).
+///
+/// # Errors
+///
+/// Returns [`SoError::SingularMatrix`] if `factor` was invalidated by a failed
+/// refactorization, [`SoError::DimensionMismatch`] if `b` is not `n x n`,
+/// [`SoError::InvalidInput`] if `b` has a lower-triangle entry outside the filled Cholesky
+/// pattern, or [`SoError::NumericalInstability`] on overflow/underflow.
+pub fn sparse_spd_trace_ainv_b_with_workspace(
+    factor: &SparseCholesky,
+    b: &SparseCsc,
+    ws: &mut Workspace,
+) -> SoResult<f64> {
+    factor.ensure_valid()?;
+    linearspan::sparse::sparse_spd_trace_ainv_b_with_workspace(&factor.inner, b.inner.as_view(), ws)
+        .map_err(crate::map_error)
 }
 
 /// Solve a banded symmetric positive definite system $A x = b$ in $O(n b^2)$ time and
@@ -519,5 +1256,165 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, SoError::InvalidInput(ref msg) if msg == "custom operator abort"));
+    }
+
+    #[test]
+    fn three_phase_cholesky_selinv_trace_and_fail_closed_guard() {
+        // 5x5 tridiagonal SPD matrix A and symmetric matrix B on the same lower pattern.
+        let n = 5;
+        let a_triplets = [
+            (0, 0, 4.0),
+            (1, 0, -1.0),
+            (1, 1, 4.0),
+            (2, 1, -1.0),
+            (2, 2, 4.0),
+            (3, 2, -1.0),
+            (3, 3, 4.0),
+            (4, 3, -1.0),
+            (4, 4, 4.0),
+        ];
+        let a_csc = SparseCsc::from_triplets(n, n, &a_triplets).unwrap();
+        let sym = SymbolicSparseCholesky::analyze(&a_csc).unwrap();
+        assert_eq!(sym.len(), n);
+        assert_eq!(sym.lower_nnz(), a_triplets.len());
+
+        let mut vals = vec![0.0_f64; sym.lower_nnz()];
+        sym.scatter_values_into(&a_triplets, &mut vals).unwrap();
+
+        let ws_bytes = sym.factor_workspace_bytes().unwrap();
+        let mut ws = Workspace::with_capacity_bytes(ws_bytes.max(1024)).unwrap();
+        let mut chol = SparseCholesky::factor_values_with_symbolic(&sym, &vals, &mut ws).unwrap();
+        assert!(chol.is_valid());
+
+        // Compare against dense Cholesky inverse, log_det, solve, and trace(A^-1 B).
+        let mut dense_a = Mat::<f64>::zeros(n, n);
+        for &(r, c, v) in &a_triplets {
+            dense_a[(r, c)] = v;
+            dense_a[(c, r)] = v;
+        }
+        let dense_chol = CholeskySolver::factor(dense_a.as_ref()).unwrap();
+        let dense_inv = dense_chol.inverse().unwrap();
+
+        assert!((chol.log_det().unwrap() - dense_chol.log_det()).abs() < 1e-13);
+
+        let b_rhs = [1.0, -2.0, 3.0, -1.5, 0.5];
+        let mut x_sp = vec![0.0; n];
+        let mut solve_work = vec![0.0; n];
+        chol.solve_into(&b_rhs, &mut x_sp, &mut solve_work).unwrap();
+        let x_dense = dense_chol.solve(col_ref_from_slice(&b_rhs)).unwrap();
+        for i in 0..n {
+            assert!((x_sp[i] - x_dense[i]).abs() < 1e-13);
+        }
+
+        let selinv_bytes = chol.selinv_workspace_bytes().unwrap();
+        let mut selinv_ws = Workspace::with_capacity_bytes(selinv_bytes).unwrap();
+        let mut selinv = chol.selected_inverse().unwrap();
+        let cap_before = selinv_ws.capacity_bytes();
+        chol.selected_inverse_into(&mut selinv, &mut selinv_ws)
+            .unwrap();
+        assert_eq!(selinv_ws.capacity_bytes(), cap_before);
+        for &(r, c, _) in &a_triplets {
+            let got = selinv.get(r, c).unwrap();
+            assert!((got - dense_inv[(r, c)]).abs() < 1e-13);
+            assert_eq!(selinv.get(r, c), selinv.get(c, r));
+        }
+
+        let b_triplets = [
+            (0, 0, 2.0),
+            (1, 0, 0.5),
+            (1, 1, 3.0),
+            (2, 1, -0.25),
+            (2, 2, 1.5),
+            (3, 2, 0.4),
+            (3, 3, 2.5),
+            (4, 3, -0.7),
+            (4, 4, 1.0),
+        ];
+        let b_csc = SparseCsc::from_triplets(n, n, &b_triplets).unwrap();
+        let tr_sp = sparse_spd_trace_ainv_b_with_workspace(&chol, &b_csc, &mut selinv_ws).unwrap();
+        let mut tr_dense = 0.0;
+        for &(r, c, v) in &b_triplets {
+            if r == c {
+                tr_dense += dense_inv[(r, r)] * v;
+            } else {
+                tr_dense += 2.0 * dense_inv[(r, c)] * v;
+            }
+        }
+        assert!((tr_sp - tr_dense).abs() < 1e-13);
+
+        // Scatter explicit 0.0 on off-diagonals (fixed structural pattern preserved!) and refactor.
+        let diag_only = [
+            (0, 0, 2.0),
+            (1, 1, 3.0),
+            (2, 2, 4.0),
+            (3, 3, 5.0),
+            (4, 4, 6.0),
+        ];
+        sym.scatter_values_into(&diag_only, &mut vals).unwrap();
+        chol.refactor_values_into(&vals, &mut ws).unwrap();
+        assert!(chol.is_valid());
+        let expected_ld = (2.0 * 3.0 * 4.0 * 5.0 * 6.0_f64).ln();
+        assert!((chol.log_det().unwrap() - expected_ld).abs() < 1e-13);
+
+        // Guard 2: Indefinite mid-elimination pivot (positive diagonals, too-large off-diagonal)
+        // must fail with SingularMatrix and leave chol invalidated across all readers!
+        let indef_triplets = [
+            (0, 0, 1.0),
+            (1, 0, 3.0),
+            (1, 1, 1.0),
+            (2, 1, 0.0),
+            (2, 2, 1.0),
+            (3, 2, 0.0),
+            (3, 3, 1.0),
+            (4, 3, 0.0),
+            (4, 4, 1.0),
+        ];
+        sym.scatter_values_into(&indef_triplets, &mut vals).unwrap();
+        assert!(matches!(
+            chol.refactor_values_into(&vals, &mut ws),
+            Err(SoError::SingularMatrix(_))
+        ));
+        assert!(!chol.is_valid());
+        assert!(matches!(chol.log_det(), Err(SoError::SingularMatrix(_))));
+        assert!(matches!(
+            chol.solve_into(&b_rhs, &mut x_sp, &mut solve_work),
+            Err(SoError::SingularMatrix(_))
+        ));
+        assert!(matches!(
+            chol.selected_inverse_into(&mut selinv, &mut selinv_ws),
+            Err(SoError::SingularMatrix(_))
+        ));
+        assert!(matches!(
+            sparse_spd_trace_ainv_b_with_workspace(&chol, &b_csc, &mut selinv_ws),
+            Err(SoError::SingularMatrix(_))
+        ));
+
+        // Recover cleanly after a valid SPD refactorization.
+        sym.scatter_values_into(&a_triplets, &mut vals).unwrap();
+        chol.refactor_values_into(&vals, &mut ws).unwrap();
+        assert!(chol.is_valid());
+        assert!((chol.log_det().unwrap() - dense_chol.log_det()).abs() < 1e-13);
+
+        // Upfront non-positive diagonal also invalidates fail-closed.
+        let neg_diag = [
+            (0, 0, -1.0),
+            (1, 1, 2.0),
+            (2, 2, 2.0),
+            (3, 3, 2.0),
+            (4, 4, 2.0),
+        ];
+        sym.scatter_values_into(&neg_diag, &mut vals).unwrap();
+        assert!(matches!(
+            chol.refactor_values_into(&vals, &mut ws),
+            Err(SoError::SingularMatrix(_))
+        ));
+        assert!(!chol.is_valid());
+        assert!(matches!(chol.log_det(), Err(SoError::SingularMatrix(_))));
+
+        // Scatter rejects coordinates outside the fixed pattern.
+        assert!(matches!(
+            sym.scatter_values_into(&[(4, 0, 1.0)], &mut vals),
+            Err(SoError::InvalidInput(_))
+        ));
     }
 }

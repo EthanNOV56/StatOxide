@@ -4,6 +4,7 @@ use std::hint::black_box;
 
 use so_autodiff::{
     GraphBuilder, HyperDual, forward_value_grad_hessian, lower_tri_index, lower_tri_len,
+    powell_toint_star_coloring,
 };
 use so_core::SoRng;
 use so_linalg::{CholeskySolver, Mat, gram_xtx};
@@ -367,9 +368,108 @@ fn bench_forward_hyperdual_hessian(cfg: &RunConfig) -> Result<Option<BenchCaseRe
     )
 }
 
+fn bench_sparse_hessian_star_color_and_third_dir(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let d_u = if cfg.quick { 200 } else { 1_000 };
+    let mut gb = GraphBuilder::new();
+    let beta0 = gb.param("beta0");
+    let log_tau = gb.param("log_tau");
+    let atanh_rho = gb.param("atanh_rho");
+    let u = gb.params("u", d_u);
+
+    let tau = gb.exp(log_tau);
+    let rho = gb.tanh(atanh_rho);
+    let c1 = gb.constant(1.0);
+    let c05 = gb.constant(0.5);
+    let neg05 = gb.constant(-0.5);
+    let rho2 = gb.square(rho);
+    let omr2 = gb.sub(c1, rho2);
+    let inv_omr2 = gb.div(c1, omr2);
+    let tau2 = gb.square(tau);
+    let inv_tau2 = gb.div(c1, tau2);
+    let inv_innov = gb.mul(inv_tau2, inv_omr2);
+
+    let mut terms = Vec::with_capacity(2 * d_u + 1);
+    let u0_sq = gb.square(u[0]);
+    let t0 = gb.mul(u0_sq, inv_tau2);
+    terms.push(gb.mul(neg05, t0));
+    for i in 1..d_u {
+        let ru = gb.mul(rho, u[i - 1]);
+        let diff = gb.sub(u[i], ru);
+        let d2 = gb.square(diff);
+        let q = gb.mul(d2, inv_innov);
+        terms.push(gb.mul(neg05, q));
+    }
+    for (i, &ui) in u.iter().enumerate() {
+        let yi = ((i % 5) + 1) as f64;
+        let eta = gb.add(beta0, ui);
+        let c_y = gb.constant(yi);
+        let y_eta = gb.mul(c_y, eta);
+        let exp_eta = gb.exp(eta);
+        terms.push(gb.sub(y_eta, exp_eta));
+    }
+    let _ = c05;
+    let out = gb.sum(&terms);
+    let graph = gb.compile(out).map_err(|e| e.to_string())?;
+    let latent_indices: Vec<usize> = (3..3 + d_u).collect();
+    let pattern = graph
+        .hessian_sparsity_subspace(&latent_indices)
+        .map_err(|e| e.to_string())?;
+    let coloring = powell_toint_star_coloring(&pattern).map_err(|e| e.to_string())?;
+    let mut ws3 = graph.new_third_dir_workspace();
+
+    let mut pt = vec![0.1_f64; 3 + d_u];
+    pt[0] = 0.2;
+    pt[1] = -0.3;
+    pt[2] = 0.4;
+    let mut v1 = vec![0.0_f64; 3 + d_u];
+    let mut v2 = vec![0.0_f64; 3 + d_u];
+    for i in 0..d_u {
+        if i % 3 == 0 {
+            v1[3 + i] = 1.0;
+        }
+        v2[3 + i] = if i % 2 == 0 { 0.5 } else { -0.25 };
+    }
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 15) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "sparse_hessian_star_color_and_third_dir",
+        warmup,
+        iters,
+        || {
+            let c_check =
+                powell_toint_star_coloring(black_box(&pattern)).map_err(|e| e.to_string())?;
+            let out3 = graph
+                .eval_third_dir(black_box(&pt), black_box(&v1), black_box(&v2), &mut ws3)
+                .map_err(|e| e.to_string())?;
+            let norm3: f64 = out3
+                .third_dir
+                .iter()
+                .map(|v| v.abs())
+                .fold(0.0_f64, f64::max);
+            if c_check.n_colors() != coloring.n_colors()
+                || c_check.n_colors() > 4
+                || !out3.value.is_finite()
+                || !norm3.is_finite()
+                || norm3 == 0.0
+            {
+                return Err(format!(
+                    "sparse_hessian_star_color_and_third_dir failed: colors={}, norm3={norm3:.3e}",
+                    c_check.n_colors()
+                ));
+            }
+            Ok(Some(0.0))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [(&str, CaseFn); 5] = [
+    let cases: [(&str, CaseFn); 6] = [
         ("graph_logistic_val_grad", bench_graph_logistic_val_grad),
         ("graph_normal_val_grad", bench_graph_normal_val_grad),
         ("graph_logistic_hvp", bench_graph_logistic_hvp),
@@ -378,6 +478,10 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
             bench_graph_cholesky_logdet_quad,
         ),
         ("forward_hyperdual_hessian", bench_forward_hyperdual_hessian),
+        (
+            "sparse_hessian_star_color_and_third_dir",
+            bench_sparse_hessian_star_color_and_third_dir,
+        ),
     ];
 
     let mut out = Vec::with_capacity(cases.len());

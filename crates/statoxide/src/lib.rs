@@ -161,12 +161,18 @@ pub mod prelude {
     pub use so_linalg::{
         CholeskySolver, Col, ColMut, ColPivQrSolver, ColRef, EquilibratedCholesky, EquilibratedLu,
         HdfeDemeanOutput, HdfeResult, HdfeSlopeSpec, HdfeSpec, LowRankWoodbury, LuSolver, Mat,
-        MatMut, MatRef, Par, PrevalidatedMat, ProductWorkspace, SparseCsc, SvdSolver, SymEigSolver,
-        get_global_parallelism, set_global_parallelism, shrink_off_diagonal_in_place,
+        MatMut, MatRef, Par, PrevalidatedMat, ProductWorkspace, SparseCholesky, SparseCsc,
+        SparseSelInv, SvdSolver, SymEigSolver, SymbolicSparseCholesky, get_global_parallelism,
+        set_global_parallelism, shrink_off_diagonal_in_place,
+        sparse_spd_trace_ainv_b_with_workspace,
     };
 
     #[cfg(feature = "autodiff")]
-    pub use so_autodiff::{CompiledGraph, Dual, EvalWorkspace, GraphBuilder, HyperDual, Var};
+    pub use so_autodiff::{
+        CompiledGraph, DirectRecoveryEntry, Dual, Dual2, EvalWorkspace, GraphBuilder, HyperDual,
+        SparseHessianPattern, SymmetricStarColoring, ThirdDirOutput, ThirdDirWorkspace, Var,
+        powell_toint_star_coloring,
+    };
 
     #[cfg(feature = "optim")]
     pub use so_optim::{
@@ -399,22 +405,28 @@ pub mod prelude {
 
     #[cfg(feature = "bayes")]
     pub use so_bayes::{
-        AdviConfig, AdviMode, AdviResult, BayesFactorResult, BayesLinearConfig,
-        BayesLogisticConfig, BayesRegressionResult, ClosureLogDensity, CompiledBayesModel,
-        HierarchicalNormalConfig, HmcConfig, InferenceData, LaplaceConfig, LaplaceResult,
-        LogDensity, LogDensityEval, MassMatrixKind, MclmcConfig, MclmcDiagnostics,
+        AdviConfig, AdviMode, AdviResult, AutoScalePrior, BayesFactorResult, BayesFamily,
+        BayesFormulaConfig, BayesFormulaModel, BayesLinearConfig, BayesLogisticConfig,
+        BayesRegressionResult, BhCalibrationConfig, BhCalibrationResult, BhParamResult,
+        CalibrationFailure, ClosureLogDensity, CompiledBayesModel, HierarchicalNormalConfig,
+        HmcConfig, InferenceData, LaplaceConfig, LaplaceResult, LogDensity, LogDensityEval,
+        LooPitConfig, LooPitResult, MassMatrixKind, MclmcConfig, MclmcDiagnostics,
         MetropolisConfig, ModelBuilder, ModelComparisonResult, ModelComparisonRow, NutsConfig,
         Param, ParamSummary, PathfinderConfig, PathfinderResult, PosteriorSummary,
-        PredictiveSamples, PsisLooResult, RvHandle, RvVecHandle, SampleStats, SavageDickeyResult,
-        SigmaPrior, SliceConfig, SmcConfig, SmcKernel, SmcResult, SmcTarget, WaicResult,
-        WalnutsConfig, WeightMethod, bayes_factor, bayesian_linear_regression,
+        PredictiveSamples, PsisLooResult, RandomEffectBlockMeta, RandomEffectsParam,
+        ReferenceMoments, RvHandle, RvVecHandle, SampleStats, SavageDickeyResult, SbcConfig,
+        SbcParamResult, SbcResult, SigmaPrior, SliceConfig, SmcConfig, SmcKernel, SmcResult,
+        SmcTarget, SparseLaplaceConfig, SparseLaplaceEval, SparseLaplaceResult, TestedMoment,
+        WaicResult, WalnutsConfig, WeightMethod, bayes_factor, bayesian_linear_regression,
         bayesian_logistic_regression, bfmi_per_chain, bfmi_per_chain_matrix, compare_models,
-        ess_bulk, ess_bulk_matrix, ess_tail, ess_tail_matrix, eti, fit_advi,
-        fit_hierarchical_normal, fit_laplace, fit_pathfinder, hdi, hierarchical_normal_model,
-        hierarchical_normal_model_configured, mcse_mean, mcse_mean_matrix, mcse_sd, mcse_sd_matrix,
-        psis_loo, psis_smooth_log_weights, r_hat, r_hat_matrix, sample_hmc, sample_mclmc,
-        sample_metropolis, sample_nuts, sample_slice, sample_smc, sample_walnuts, savage_dickey_bf,
-        summarize, waic,
+        ess_adjusted_bh_test, ess_adjusted_bh_test_from_draws, ess_bulk, ess_bulk_matrix, ess_tail,
+        ess_tail_matrix, eti, eval_marginal_laplace, fit_advi, fit_hierarchical_normal,
+        fit_laplace, fit_marginal_laplace, fit_pathfinder, hdi, hierarchical_normal_model,
+        hierarchical_normal_model_configured, loo_pit, loo_pit_continuous, loo_pit_discrete,
+        loo_pit_discrete_cdf, mcse_mean, mcse_mean_matrix, mcse_sd, mcse_sd_matrix, psis_loo,
+        psis_smooth_log_weights, r_hat, r_hat_matrix, sample_hmc, sample_mclmc, sample_metropolis,
+        sample_nuts, sample_slice, sample_smc, sample_walnuts, savage_dickey_bf, sbc_check,
+        sbc_from_draws, sbc_from_ranks, summarize, waic,
     };
 }
 

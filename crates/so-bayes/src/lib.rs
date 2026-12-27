@@ -30,6 +30,14 @@
 //!   FFT [`ess_bulk`] / [`ess_tail`], [`mcse_mean`], [`mcse_sd`], [`hdi`], [`eti`],
 //!   [`bfmi_per_chain`], [`summarize`], Zhang–Stephens GPD [`psis_loo`], [`waic`],
 //!   Bayesian Stacking & Pseudo-BMA+ [`compare_models`], and [`savage_dickey_bf`].
+//! - [`formula_model`]: `brms`/`Bambi`-style [`BayesFormulaModel`] lowering
+//!   `so-formula` specifications with internally centered fixed effects, auto-scaled
+//!   weakly informative priors, and automatic non-centered `(1 + x | group)` random effects.
+//! - [`calibration`]: Formal calibration diagnostics — Simulation-Based Calibration
+//!   ([`sbc_check`], [`sbc_from_draws`], [`sbc_from_ranks`]), PSIS-LOO Probability Integral
+//!   Transform ([`loo_pit`], [`loo_pit_continuous`], [`loo_pit_discrete`],
+//!   [`loo_pit_discrete_cdf`]), and ESS-adjusted Benjamini–Hochberg calibration testing
+//!   ([`ess_adjusted_bh_test`], [`ess_adjusted_bh_test_from_draws`]).
 //! - [`presets`]: Ergonomic [`bayesian_linear_regression`],
 //!   [`bayesian_logistic_regression`], and [`hierarchical_normal_model`]
 //!   (Eight Schools, centered and non-centered).
@@ -49,19 +57,32 @@
     )
 )]
 
+pub mod calibration;
 pub mod diagnostics;
+pub mod formula_model;
 pub mod mcmc;
 pub mod model;
 pub mod presets;
 pub mod smc;
+pub mod sparse_laplace;
 pub mod vi;
 
+pub use calibration::{
+    BhCalibrationConfig, BhCalibrationResult, BhParamResult, CalibrationFailure, LooPitConfig,
+    LooPitResult, ReferenceMoments, SbcConfig, SbcParamResult, SbcResult, TestedMoment,
+    ess_adjusted_bh_test, ess_adjusted_bh_test_from_draws, loo_pit, loo_pit_continuous,
+    loo_pit_discrete, loo_pit_discrete_cdf, sbc_check, sbc_from_draws, sbc_from_ranks,
+};
 pub use diagnostics::{
     ModelComparisonResult, ModelComparisonRow, ParamSummary, PosteriorSummary, PsisLooResult,
     SavageDickeyResult, WaicResult, WeightMethod, bfmi_per_chain, bfmi_per_chain_matrix,
     compare_models, ess_bulk, ess_bulk_matrix, ess_tail, ess_tail_matrix, eti, hdi, mcse_mean,
     mcse_mean_matrix, mcse_sd, mcse_sd_matrix, psis_loo, psis_smooth_log_weights, r_hat,
     r_hat_matrix, savage_dickey_bf, summarize, waic,
+};
+pub use formula_model::{
+    AutoScalePrior, BayesFamily, BayesFormulaConfig, BayesFormulaModel, RandomEffectBlockMeta,
+    RandomEffectsParam,
 };
 pub use mcmc::{
     HmcConfig, InferenceData, MassMatrixKind, MclmcConfig, MclmcDiagnostics, MetropolisConfig,
@@ -79,6 +100,10 @@ pub use presets::{
 };
 pub use smc::{
     BayesFactorResult, SmcConfig, SmcKernel, SmcResult, SmcTarget, bayes_factor, sample_smc,
+};
+pub use sparse_laplace::{
+    SparseLaplaceConfig, SparseLaplaceEval, SparseLaplaceResult, eval_marginal_laplace,
+    fit_marginal_laplace,
 };
 pub use vi::{
     AdviConfig, AdviMode, AdviResult, LaplaceConfig, LaplaceResult, PathfinderConfig,

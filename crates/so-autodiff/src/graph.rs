@@ -232,7 +232,7 @@ impl BuilderOp {
 
 /// Compact `Copy` compiled tape node referencing contiguous `var_pool` and `f64_pool` arenas.
 #[derive(Debug, Clone, Copy)]
-enum CompiledOp {
+pub(crate) enum CompiledOp {
     Param(usize),
     Const(f64),
     DataSlot(usize),
@@ -1354,19 +1354,19 @@ impl EvalWorkspace {
 /// while each caller owns a reusable [`EvalWorkspace`] for zero-allocation hot sweeps.
 #[derive(Debug, Clone)]
 pub struct CompiledGraph {
-    graph_id: u64,
-    param_names: Vec<String>,
-    data_names: Vec<String>,
-    data_values: Vec<f64>,
-    nodes: Vec<CompiledOp>,
-    var_pool: Vec<usize>,
-    f64_pool: Vec<f64>,
-    prevalidated_mats: Vec<PrevalidatedMat>,
-    output_node: usize,
-    max_vec_dim: usize,
-    max_chol_packed: usize,
-    max_linear_feat: usize,
-    linear_cache_len: usize,
+    pub(crate) graph_id: u64,
+    pub(crate) param_names: Vec<String>,
+    pub(crate) data_names: Vec<String>,
+    pub(crate) data_values: Vec<f64>,
+    pub(crate) nodes: Vec<CompiledOp>,
+    pub(crate) var_pool: Vec<usize>,
+    pub(crate) f64_pool: Vec<f64>,
+    pub(crate) prevalidated_mats: Vec<PrevalidatedMat>,
+    pub(crate) output_node: usize,
+    pub(crate) max_vec_dim: usize,
+    pub(crate) max_chol_packed: usize,
+    pub(crate) max_linear_feat: usize,
+    pub(crate) linear_cache_len: usize,
 }
 
 impl CompiledGraph {
@@ -2970,7 +2970,11 @@ fn gemv_row_major_fallback(x_data: &[f64], n_feat: usize, v: &[f64], out: &mut [
 
 /// Zero-allocation contiguous row-major matrix-vector product `out = X * v`
 /// for pre-validated row-major `x_mat` (`n_obs x n_feat`) and finite `v` (`n_feat`).
-fn gemv_row_major_into(x_mat: &PrevalidatedMat, v: &[f64], out: &mut [f64]) -> SoResult<()> {
+pub(crate) fn gemv_row_major_into(
+    x_mat: &PrevalidatedMat,
+    v: &[f64],
+    out: &mut [f64],
+) -> SoResult<()> {
     let n_feat = x_mat.ncols();
     let x_data = x_mat.as_slice();
     match n_feat {
@@ -3044,7 +3048,7 @@ fn gemv_row_major_t_fallback(
 /// Zero-allocation contiguous row-major transposed matrix-vector product
 /// `out = alpha * X^T * w` for pre-validated row-major `x_mat` (`n_obs x n_feat`) and
 /// finite `w` (`n_obs`).
-fn gemv_row_major_t_into(
+pub(crate) fn gemv_row_major_t_into(
     x_mat: &PrevalidatedMat,
     alpha: f64,
     w: &[f64],
