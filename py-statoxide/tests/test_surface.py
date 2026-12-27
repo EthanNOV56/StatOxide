@@ -40,15 +40,20 @@ EXPECTED_PY_SUBMODULES = ("bayes_dsl",)
 
 def _registered_pyclasses(path: Path) -> set[str]:
     source = path.read_text(encoding="utf-8")
-    rust_types = set(re.findall(r"\b(?:m|sub)\.add_class::<(\w+)>\(\)\?;", source))
-    public_by_rust = {
-        rust_type: public_name
+    rust_types = set(re.findall(r"\b(?:m|sub)\.add_class::<(?:\w+::)*(\w+)>\(\)\?;", source))
+    search_sources = [source]
+    if path.name == "lib.rs":
+        helper = path.with_name("result_common.rs")
+        if helper.is_file():
+            search_sources.append(helper.read_text(encoding="utf-8"))
+    public_by_rust: dict[str, str] = {}
+    for src in search_sources:
         for public_name, rust_type in re.findall(
             r'#\[pyclass\([^\]]*\bname = "([^"]+)"[^\]]*\)\]\s*'
             r"(?:#\[[^\]]+\]\s*)*(?:pub(?:\([^)]+\))?\s+)?struct\s+(\w+)",
-            source,
-        )
-    }
+            src,
+        ):
+            public_by_rust[rust_type] = public_name
     assert rust_types <= public_by_rust.keys(), (
         f"unmapped PyClass registrations in {path.name}: {rust_types - public_by_rust.keys()}"
     )
@@ -162,6 +167,7 @@ def test_three_place_surface_sync() -> None:
     assert pyi_all == init_all
     assert init_all == {
         "StatOxideError",
+        "SummaryTable",
         "version",
         "ingest_table_summary",
         *EXPECTED_SUBMODULES,
@@ -485,18 +491,24 @@ def test_stats_and_reg_submodules_smoke() -> None:
     X = np.column_stack([np.ones(n), x1, x2])
 
     ols = so.reg.fit_ols(X, y_lin, vcov_kind="hc3")
-    assert np.allclose(ols["coefficients"], [1.0, 2.0, -1.5], atol=0.25)
-    assert ols["vcov"].shape == (3, 3)
-    assert "Linear Regression Results" in ols["summary"]
+    assert isinstance(ols, so.reg.LinearResult)
+    assert np.allclose(ols.coefficients, [1.0, 2.0, -1.5], atol=0.25)
+    assert ols.vcov().shape == (3, 3)
+    summ = ols.summary()
+    assert isinstance(summ, so.SummaryTable)
+    assert "Linear Regression Results" in summ.to_markdown()
+    assert "Linear Regression Results" in str(summ)
 
     ols_f = so.reg.fit_ols_formula("y ~ x1 + x2", {"y": y_lin, "x1": x1, "x2": x2}, vcov_kind="hc1")
-    assert np.allclose(ols_f["coefficients"], ols["coefficients"], atol=1e-12)
-    assert ols_f["col_names"] == ["(Intercept)", "x1", "x2"]
+    assert isinstance(ols_f, so.reg.LinearResult)
+    assert np.allclose(ols_f.coefficients, ols.coefficients, atol=1e-12)
+    assert ols_f.col_names == ["(Intercept)", "x1", "x2"]
 
     y_bin = (1.0 / (1.0 + np.exp(-(0.2 + 1.2 * x1 - 0.8 * x2))) > rng.uniform(size=n)).astype(float)
     glm = so.reg.fit_glm(X, y_bin, family="binomial", link="logit")
-    assert glm["converged"]
-    assert glm["ame"] is not None
+    assert isinstance(glm, so.reg.GlmResult)
+    assert glm.converged
+    assert glm.ame is not None
 
     groups = np.arange(n) % 10
     lmm = so.reg.fit_lmm(X, y_lin, np.ones((n, 1)), groups, reml=True)
@@ -522,8 +534,10 @@ def test_panel_and_tsa_submodules_smoke() -> None:
     y = 0.5 * ent + 0.3 * tim + 2.0 * x + u
 
     fe = so.panel.fit_fe_ols(y, x[:, None], [ent, tim], vcov="clustered", clusters=ent)
-    assert abs(fe["coefficients"][0] - 2.0) < 0.25
-    assert "HDFE Panel OLS Results" in fe["summary"]
+    assert isinstance(fe, so.panel.FeOlsResult)
+    assert abs(fe.coefficients[0] - 2.0) < 0.25
+    assert isinstance(fe.summary(), so.SummaryTable)
+    assert "HDFE Panel OLS Results" in fe.summary().to_markdown()
 
     fe_f = so.panel.fit_fe_ols_formula(
         "y ~ x | ent + tim",
@@ -531,10 +545,12 @@ def test_panel_and_tsa_submodules_smoke() -> None:
         vcov="clustered",
         clusters="ent",
     )
-    assert np.allclose(fe_f["coefficients"], fe["coefficients"], atol=1e-10)
+    assert isinstance(fe_f, so.panel.FeOlsResult)
+    assert np.allclose(fe_f.coefficients, fe.coefficients, atol=1e-10)
 
     iv = so.panel.fit_iv(y, x[:, None], z[:, None], fe_groups=[ent, tim], estimator="2sls")
-    assert abs(iv["coefficients"][0] - 2.0) < 0.25
+    assert isinstance(iv, so.panel.IvResult)
+    assert abs(iv.coefficients[0] - 2.0) < 0.25
 
     r_var = np.linspace(-1.0, 1.0, 200)
     y_rdd = 1.0 + 0.5 * r_var + 2.0 * (r_var >= 0.0) + rng.normal(0.0, 0.1, size=200)
@@ -666,3 +682,407 @@ def test_wave4_and_wave5_surface_smoke() -> None:
     assert mu_row["r_hat"] < 1.15
     loo = idata.psis_loo()
     assert np.isfinite(loo["elpd_loo"])
+
+
+def test_rich_result_handles_stub_parity_and_surface_contract() -> None:
+    """Verify frozen rich result handles (`SummaryTable`, `LinearResult`, `GlmResult`,
+    `FeOlsResult`, `IvResult`): stub member parity, zero legacy `__getitem__` shim,
+    refit-free `.vcov()`/`.confint()`, formula `.predict()`, `.summary()`, `.tidy()`,
+    `.glance()`, and `.to_dict()`.
+    """
+    # 1. Exact runtime <-> .pyi member parity for all 5 new frozen result classes
+    stub_targets = [
+        (PY_ROOT / "statoxide" / "__init__.pyi", so, ("SummaryTable",)),
+        (PY_ROOT / "statoxide" / "reg.pyi", so.reg, ("LinearResult", "GlmResult")),
+        (PY_ROOT / "statoxide" / "panel.pyi", so.panel, ("FeOlsResult", "IvResult")),
+    ]
+    for pyi_path, mod, cls_names in stub_targets:
+        tree = ast.parse(pyi_path.read_text(encoding="utf-8"))
+        stub_members: dict[str, set[str]] = {}
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name in cls_names:
+                stub_members[node.name] = {
+                    item.name
+                    for item in node.body
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and not item.name.startswith("_")
+                }
+        for cls_name in cls_names:
+            cls = getattr(mod, cls_name)
+            runtime_members = {name for name in dir(cls) if not name.startswith("_")}
+            assert runtime_members == stub_members[cls_name], (
+                f"{cls_name} runtime vs {pyi_path.name} mismatch: "
+                f"extra={runtime_members - stub_members[cls_name]}, "
+                f"missing={stub_members[cls_name] - runtime_members}"
+            )
+            # No Python constructor (`result_class`, not `callable`)
+            with pytest.raises(TypeError):
+                cls()
+
+    rng = np.random.default_rng(202699)
+    n = 90
+    x1 = rng.normal(size=n)
+    x2 = rng.normal(size=n)
+    cl = np.repeat(np.arange(15, dtype=np.int64), 6)
+    y = 1.2 + 2.0 * x1 - 0.8 * x2 + rng.normal(scale=0.5, size=n)
+    w_a = rng.uniform(0.5, 2.5, size=n)
+    X = np.column_stack([np.ones(n), x1, x2])
+
+    # 2. LinearResult: zero __getitem__ shim, frozen, refit-free vcov/confint, predict intervals
+    lin = so.reg.fit_ols_formula(
+        "y ~ x1 + x2",
+        {"y": y, "x1": x1, "x2": x2},
+        weights=w_a,
+        weight_type="analytic",
+    )
+    assert isinstance(lin, so.reg.LinearResult)
+    with pytest.raises(TypeError):
+        _ = lin["coefficients"]  # type: ignore[index]
+    with pytest.raises(AttributeError):
+        lin.r_squared = 0.0  # type: ignore[misc]
+
+    lin_hc3_fresh = so.reg.fit_ols_formula(
+        "y ~ x1 + x2",
+        {"y": y, "x1": x1, "x2": x2},
+        vcov_kind="hc3",
+        weights=w_a,
+        weight_type="analytic",
+    )
+    np.testing.assert_allclose(lin.vcov("hc3"), lin_hc3_fresh.vcov(), rtol=1e-13, atol=1e-13)
+    lin_cl_fresh = so.reg.fit_ols(
+        X, y, vcov_kind="clustered", clusters=cl, weights=w_a, weight_type="analytic"
+    )
+    np.testing.assert_allclose(
+        lin.vcov("clustered", clusters=cl), lin_cl_fresh.vcov(), rtol=1e-13, atol=1e-13
+    )
+    ci95 = lin.confint(level=0.95)
+    assert ci95.shape == (3, 2)
+    np.testing.assert_allclose(
+        ci95[:, 0], [c["lower"] for c in lin.conf_int], rtol=1e-13, atol=1e-13
+    )
+    ci_hc3 = lin.confint(level=0.95, vcov_kind="hc3")
+    np.testing.assert_allclose(
+        ci_hc3[:, 1], [c["upper"] for c in lin_hc3_fresh.conf_int], rtol=1e-13, atol=1e-13
+    )
+
+    new_tbl = {"x1": np.array([0.0, 1.0, -1.0]), "x2": np.array([0.5, -0.5, 0.25])}
+    pred_pt = lin.predict(new_tbl)
+    assert pred_pt.shape == (3,)
+    pred_pi = lin.predict(
+        new_tbl, interval="prediction", level=0.95, new_weights=np.array([1.0, 2.0, 0.5])
+    )
+    assert np.allclose(pred_pi["mean"], pred_pt, atol=1e-14)
+    assert np.all(pred_pi["pi_lower"] < pred_pi["ci_lower"])
+    assert np.all(pred_pi["pi_upper"] > pred_pi["ci_upper"])
+
+    # Sampling + homoskedastic refusal parity in refit-free .vcov()
+    lin_pw = so.reg.fit_ols(X, y, vcov_kind="hc1", weights=w_a, weight_type="sampling")
+    with pytest.raises((ValueError, so.StatOxideError)):
+        lin_pw.vcov("homoskedastic")
+
+    # GLS refit-only vcov override refused cleanly
+    gls = so.reg.fit_gls(X, y, np.eye(n))
+    assert isinstance(gls, so.reg.LinearResult)
+    assert gls.vcov().shape == (3, 3)
+    with pytest.raises((ValueError, so.StatOxideError)):
+        gls.vcov("hc3")
+
+    # SummaryTable, tidy, glance, to_dict, __str__, __repr__
+    st = lin.summary()
+    assert isinstance(st, so.SummaryTable)
+    assert st.title == "Linear Regression Results"
+    assert len(st.rows) == 3
+    assert len(st.metadata) > 0
+    assert "Linear Regression Results" in st.to_markdown()
+    assert "Linear Regression Results" in str(st)
+    assert "SummaryTable(" in repr(st)
+    st_dict = st.to_dict()
+    assert set(st_dict.keys()) == {"title", "metadata", "rows", "notes"}
+    tidy = lin.tidy(conf_int=True, level=0.95)
+    assert set(tidy.keys()) == {
+        "term",
+        "estimate",
+        "std_error",
+        "statistic",
+        "p_value",
+        "conf_low",
+        "conf_high",
+    }
+    glance = lin.glance()
+    assert glance["n_obs"] == n and glance["weight_kind"] == "analytic"
+    as_dict = lin.to_dict()
+    assert np.allclose(as_dict["coefficients"], lin.coefficients)
+    assert np.allclose(as_dict["vcov"], lin.vcov())
+    assert "LinearResult(" in repr(lin) and "Linear Regression Results" in str(lin)
+
+    # 3. GlmResult: refit-free vcov + formula predict (response & link)
+    y_bin = (1.0 / (1.0 + np.exp(-(0.1 + 1.1 * x1 - 0.7 * x2))) > rng.uniform(size=n)).astype(float)
+    glm = so.reg.fit_glm_formula(
+        "y ~ x1 + x2", {"y": y_bin, "x1": x1, "x2": x2}, family="binomial", link="logit"
+    )
+    assert isinstance(glm, so.reg.GlmResult)
+    with pytest.raises(TypeError):
+        _ = glm["coefficients"]  # type: ignore[index]
+    glm_hc3 = so.reg.fit_glm_formula(
+        "y ~ x1 + x2",
+        {"y": y_bin, "x1": x1, "x2": x2},
+        family="binomial",
+        link="logit",
+        vcov_kind="hc3",
+    )
+    np.testing.assert_allclose(glm.vcov("hc3"), glm_hc3.vcov(), rtol=1e-13, atol=1e-13)
+    p_resp = glm.predict(new_tbl, kind="response")
+    p_link = glm.predict(new_tbl, kind="link")
+    np.testing.assert_allclose(p_resp, 1.0 / (1.0 + np.exp(-p_link)), rtol=1e-13, atol=1e-13)
+    assert isinstance(glm.summary(), so.SummaryTable)
+    assert "deviance" in glm.glance()
+    assert glm.to_dict()["converged"] is True
+
+    # 4. FeOlsResult: refit-free vcov on demeaned X + formula predict
+    ent = np.repeat(np.arange(15, dtype=np.int64), 6)
+    tim = np.tile(np.arange(6, dtype=np.int64), 15)
+    y_fe = 0.5 * ent - 0.3 * tim + 1.8 * x1 - 0.9 * x2 + rng.normal(scale=0.4, size=n)
+    fe = so.panel.fit_fe_ols_formula(
+        "y ~ x1 + x2 | ent + tim", {"y": y_fe, "x1": x1, "x2": x2, "ent": ent, "tim": tim}
+    )
+    assert isinstance(fe, so.panel.FeOlsResult)
+    with pytest.raises(TypeError):
+        _ = fe["coefficients"]  # type: ignore[index]
+    fe_cl = so.panel.fit_fe_ols_formula(
+        "y ~ x1 + x2 | ent + tim",
+        {"y": y_fe, "x1": x1, "x2": x2, "ent": ent, "tim": tim},
+        vcov="clustered",
+        clusters=ent,
+    )
+    np.testing.assert_allclose(
+        fe.vcov("clustered", clusters=ent), fe_cl.vcov(), rtol=1e-13, atol=1e-13
+    )
+    fe_pred = fe.predict(new_tbl)
+    np.testing.assert_allclose(
+        fe_pred,
+        np.column_stack([new_tbl["x1"], new_tbl["x2"]]) @ fe.coefficients,
+        rtol=1e-13,
+        atol=1e-13,
+    )
+    assert isinstance(fe.summary(), so.SummaryTable)
+    assert "within_r2" in fe.glance()
+    assert np.allclose(fe.to_dict()["coefficients"], fe.coefficients)
+
+    # 5. IvResult: stored vcov, refit refusal, formula & matrix predict
+    z1 = rng.normal(size=n)
+    z2 = rng.normal(size=n)
+    u_iv = rng.normal(scale=0.5, size=n)
+    endog = 0.8 * z1 - 0.6 * z2 + 0.4 * u_iv + rng.normal(scale=0.3, size=n)
+    y_iv = 1.0 + 0.7 * x1 + 2.0 * endog + u_iv
+    iv = so.panel.fit_iv_formula(
+        "y ~ x1 | (endog ~ z1 + z2)",
+        {"y": y_iv, "x1": x1, "endog": endog, "z1": z1, "z2": z2},
+    )
+    assert isinstance(iv, so.panel.IvResult)
+    with pytest.raises(TypeError):
+        _ = iv["coefficients"]  # type: ignore[index]
+    assert iv.vcov().shape == (3, 3)
+    with pytest.raises((ValueError, so.StatOxideError)):
+        iv.vcov("hc3")
+    iv_ci = iv.confint(level=0.95)
+    assert iv_ci.shape == (3, 2)
+    iv_pred_tbl = iv.predict({"x1": np.array([0.5, -0.5]), "endog": np.array([1.0, 2.0])})
+    iv_pred_mat = iv.predict(
+        np.array([[1.0, 0.5], [1.0, -0.5]]), np.array([[1.0], [2.0]])
+    )
+    np.testing.assert_allclose(iv_pred_tbl, iv_pred_mat, rtol=1e-13, atol=1e-13)
+    assert isinstance(iv.summary(), so.SummaryTable)
+    assert "cragg_donald_f" in iv.glance()
+    assert np.allclose(iv.to_dict()["coefficients"], iv.coefficients)
+
+
+def test_rich_result_handles_round1_adversarial_regressions() -> None:
+    """Permanent CI regression tests for Phase C Round 1 findings (S1, S2, S3, M1, M2)."""
+    rng = np.random.default_rng(20260711)
+    n = 60
+    x1 = rng.normal(size=n)
+    x2 = rng.normal(size=n)
+    cl = np.arange(n, dtype=np.int64) % 5
+    ent = np.repeat(np.arange(10, dtype=np.int64), 6)
+    tim = np.tile(np.arange(6, dtype=np.int64), 10)
+    z1 = rng.normal(size=n)
+    z2 = rng.normal(size=n)
+    u = rng.normal(scale=0.4, size=n)
+    endog = 0.9 * z1 - 0.7 * z2 + 0.35 * u + rng.normal(scale=0.25, size=n)
+    y = 1.2 + 1.8 * x1 - 0.9 * x2 + u
+    y_bin = (1.0 / (1.0 + np.exp(-(0.1 + 0.9 * x1 - 0.6 * x2))) > rng.uniform(size=n)).astype(float)
+    y_fe = 0.5 * ent - 0.3 * tim + 1.4 * x1 - 0.8 * x2 + u
+    y_iv = 0.5 * ent + 1.0 + 0.7 * x1 + 1.6 * endog + u
+    off = rng.uniform(-0.3, 0.3, size=n)
+
+    lin = so.reg.fit_ols_formula("y ~ x1 + x2", {"y": y, "x1": x1, "x2": x2})
+    glm = so.reg.fit_glm_formula(
+        "y ~ x1 + x2", {"y": y_bin, "x1": x1, "x2": x2}, family="binomial", link="logit"
+    )
+    glm_off = so.reg.fit_glm_formula(
+        "y ~ x1 + offset(off)",
+        {"y": y_bin, "x1": x1, "off": off},
+        family="binomial",
+        link="logit",
+    )
+    fe = so.panel.fit_fe_ols_formula(
+        "y ~ x1 + x2 | ent + tim",
+        {"y": y_fe, "x1": x1, "x2": x2, "ent": ent, "tim": tim},
+        vcov="clustered",
+        clusters=ent,
+        small_sample_correction=True,
+    )
+    iv_fe = so.panel.fit_iv_formula(
+        "y ~ x1 | ent | (endog ~ z1 + z2)",
+        {"y": y_iv, "x1": x1, "ent": ent, "endog": endog, "z1": z1, "z2": z2},
+    )
+
+    # S1: Predictor NaN must raise on all 4 formula `.predict()` handles AND `fit_*_formula(x_new=...)`
+    bad_tbl = {"x1": np.array([1.0, np.nan]), "x2": np.array([0.5, -0.5]), "endog": np.array([0.5, -0.5])}
+    with pytest.raises(so.StatOxideError):
+        lin.predict(bad_tbl)
+    with pytest.raises(so.StatOxideError):
+        lin.predict(bad_tbl, interval="prediction")
+    with pytest.raises(so.StatOxideError):
+        glm.predict(bad_tbl)
+    with pytest.raises(so.StatOxideError):
+        fe.predict(bad_tbl)
+    with pytest.raises(so.StatOxideError):
+        iv_fe.predict(bad_tbl)
+    with pytest.raises(so.StatOxideError):
+        so.reg.fit_ols_formula("y ~ x1 + x2", {"y": y, "x1": x1, "x2": x2}, x_new=bad_tbl)
+    with pytest.raises(so.StatOxideError):
+        so.reg.fit_glm_formula(
+            "y ~ x1 + x2", {"y": y_bin, "x1": x1, "x2": x2}, family="binomial", x_new=bad_tbl
+        )
+
+    # S1: Holdout table with NaN in unused `y`, unseen FE level `999`, NaN in excluded `z1`,
+    # and NaN in formula offset column overridden by explicit `offset=...` must NOT drop rows or fail.
+    holdout_y_nan = {
+        "y": np.array([np.nan, np.nan]),
+        "x1": np.array([0.5, 1.5]),
+        "x2": np.array([-0.2, 0.4]),
+    }
+    p_lin = lin.predict(holdout_y_nan)
+    assert p_lin.shape == (2,) and np.all(np.isfinite(p_lin))
+    p_glm = glm.predict(holdout_y_nan)
+    assert p_glm.shape == (2,) and np.all(np.isfinite(p_glm))
+
+    holdout_new_fe = {
+        "y": np.array([np.nan, np.nan]),
+        "x1": np.array([0.5, 1.5]),
+        "x2": np.array([-0.2, 0.4]),
+        "ent": np.array([0, 999], dtype=np.int64),
+        "tim": np.array([0, 777], dtype=np.int64),
+        "endog": np.array([0.4, 1.1]),
+        "z1": np.array([0.1, np.nan]),
+        "z2": np.array([np.nan, 0.2]),
+    }
+    p_fe = fe.predict(holdout_new_fe)
+    assert p_fe.shape == (2,) and np.all(np.isfinite(p_fe))
+    p_iv = iv_fe.predict(holdout_new_fe)
+    assert p_iv.shape == (2,) and np.all(np.isfinite(p_iv))
+
+    p_glm_off = glm_off.predict(
+        {"x1": np.array([0.5, 1.5]), "off": np.array([np.nan, np.nan])},
+        offset=np.array([0.1, -0.2]),
+    )
+    assert p_glm_off.shape == (2,) and np.all(np.isfinite(p_glm_off))
+
+    # S2: Clustered IV with G=5 (df_t=4, df_resid=57) and asymptotic small_sample=False
+    r_single = np.array([[0.0, 0.0, 1.0]])
+    q_single = np.array([0.0])
+    iv_cl = so.panel.fit_iv_formula(
+        "y ~ x1 | (endog ~ z1 + z2)",
+        {"y": y_iv, "x1": x1, "endog": endog, "z1": z1, "z2": z2},
+        vcov="clustered",
+        clusters=cl,
+        small_sample=True,
+        wald_r=r_single,
+        wald_q=q_single,
+    )
+    ci_expected = np.array([[c["lower"], c["upper"]] for c in iv_cl.conf_int])
+    np.testing.assert_allclose(iv_cl.confint(0.95), ci_expected, rtol=1e-13, atol=1e-13)
+    tidy_cl = iv_cl.tidy(conf_int=True, level=0.95)
+    np.testing.assert_allclose(
+        np.column_stack([tidy_cl["conf_low"], tidy_cl["conf_high"]]),
+        ci_expected,
+        rtol=1e-13,
+        atol=1e-13,
+    )
+    np.testing.assert_allclose(
+        iv_cl.wald_test["p_value"], iv_cl.p_values[2], rtol=1e-12, atol=1e-12
+    )
+
+    iv_z = so.panel.fit_iv_formula(
+        "y ~ x1 | (endog ~ z1 + z2)",
+        {"y": y_iv, "x1": x1, "endog": endog, "z1": z1, "z2": z2},
+        vcov="clustered",
+        clusters=cl,
+        small_sample=False,
+        wald_r=r_single,
+        wald_q=q_single,
+    )
+    ci_z_expected = np.array([[c["lower"], c["upper"]] for c in iv_z.conf_int])
+    np.testing.assert_allclose(iv_z.confint(0.95), ci_z_expected, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(
+        iv_z.wald_test["p_value"], iv_z.p_values[2], rtol=1e-12, atol=1e-12
+    )
+
+    # S3: FeOlsResult.vcov/confint reject small_sample_correction without vcov_kind, and honor override
+    with pytest.raises(ValueError):
+        fe.vcov(small_sample_correction=False)
+    with pytest.raises(ValueError):
+        fe.confint(small_sample_correction=False)
+    fe_nossc = so.panel.fit_fe_ols_formula(
+        "y ~ x1 + x2 | ent + tim",
+        {"y": y_fe, "x1": x1, "x2": x2, "ent": ent, "tim": tim},
+        vcov="clustered",
+        clusters=ent,
+        small_sample_correction=False,
+    )
+    np.testing.assert_allclose(
+        fe.vcov("clustered", clusters=ent, small_sample_correction=False),
+        fe_nossc.vcov(),
+        rtol=1e-13,
+        atol=1e-13,
+    )
+
+    # M1: Reject Python bool and np.bool_ on max_lags, n_boot, seed
+    for bad_bool in (True, np.bool_(True)):
+        with pytest.raises(TypeError):
+            lin.vcov("hac", max_lags=bad_bool)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            lin.vcov("bootstrap", n_boot=bad_bool)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            lin.vcov("bootstrap", n_boot=10, seed=bad_bool)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            lin.confint(vcov_kind="hac", max_lags=bad_bool)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            glm.vcov("hac", max_lags=bad_bool)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            fe.vcov("hac", max_lags=bad_bool)  # type: ignore[arg-type]
+
+    # M2: .to_dict() includes scalar weight/sample metadata matching properties
+    d_lin = lin.to_dict()
+    assert d_lin["weight_kind"] == lin.weight_kind == "uniform"
+    assert d_lin["n_obs_raw"] == lin.n_obs_raw
+    assert d_lin["n_active"] == lin.n_active
+    assert d_lin["n_eff"] == lin.n_eff
+
+    d_glm = glm.to_dict()
+    assert d_glm["weight_kind"] == glm.weight_kind == "uniform"
+    assert d_glm["n_obs_raw"] == glm.n_obs_raw
+    assert d_glm["n_active"] == glm.n_active
+    assert d_glm["n_eff"] == glm.n_eff
+
+    d_fe = fe.to_dict()
+    assert d_fe["weight_kind"] == fe.weight_kind == "uniform"
+    assert d_fe["n_eff"] == fe.n_eff
+
+    d_iv = iv_cl.to_dict()
+    assert d_iv["weight_kind"] == iv_cl.weight_kind == "uniform"
+    assert d_iv["n_obs_raw"] == iv_cl.n_obs_raw
+    assert d_iv["n_eff"] == iv_cl.n_eff
+
+

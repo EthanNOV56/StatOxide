@@ -343,8 +343,8 @@ def _bench_hdfe_500k(rng: np.random.Generator, *, quick: bool) -> list[BenchRow]
     )
     diff_pf_lsmr = float(
         max(
-            np.max(np.abs(r_so["coefficients"] - r_pf_lsmr.coef().values)),
-            np.max(np.abs(r_so["std_errors"] - r_pf_lsmr.se().values)),
+            np.max(np.abs(r_so.coefficients - r_pf_lsmr.coef().values)),
+            np.max(np.abs(r_so.std_errors - r_pf_lsmr.se().values)),
         )
     )
     rows.append(
@@ -367,8 +367,8 @@ def _bench_hdfe_500k(rng: np.random.Generator, *, quick: bool) -> list[BenchRow]
     )
     diff_pf_map = float(
         max(
-            np.max(np.abs(r_so["coefficients"] - r_pf_map.coef().values)),
-            np.max(np.abs(r_so["std_errors"] - r_pf_map.se().values)),
+            np.max(np.abs(r_so.coefficients - r_pf_map.coef().values)),
+            np.max(np.abs(r_so.std_errors - r_pf_map.se().values)),
         )
     )
     rows.append(
@@ -394,8 +394,8 @@ def _bench_hdfe_500k(rng: np.random.Generator, *, quick: bool) -> list[BenchRow]
         repeats=lm_repeats,
         silence_stdout=True,
     )
-    lm_coef_diff = float(np.max(np.abs(r_so["coefficients"] - r_lm.params.values)))
-    lm_se_diff = float(np.max(np.abs(r_so["std_errors"] - r_lm.std_errors.values)))
+    lm_coef_diff = float(np.max(np.abs(r_so.coefficients - r_lm.params.values)))
+    lm_se_diff = float(np.max(np.abs(r_so.std_errors - r_lm.std_errors.values)))
     rows.append(
         _ok_row(
             workload=w500,
@@ -462,8 +462,8 @@ def _bench_hdfe_1m(rng: np.random.Generator, *, quick: bool) -> list[BenchRow]:
     )
     diff_lsmr = float(
         max(
-            np.max(np.abs(r_so["coefficients"] - r_pf_lsmr.coef().values)),
-            np.max(np.abs(r_so["std_errors"] - r_pf_lsmr.se().values)),
+            np.max(np.abs(r_so.coefficients - r_pf_lsmr.coef().values)),
+            np.max(np.abs(r_so.std_errors - r_pf_lsmr.se().values)),
         )
     )
     rows.append(
@@ -486,8 +486,8 @@ def _bench_hdfe_1m(rng: np.random.Generator, *, quick: bool) -> list[BenchRow]:
     )
     diff_map = float(
         max(
-            np.max(np.abs(r_so["coefficients"] - r_pf_map.coef().values)),
-            np.max(np.abs(r_so["std_errors"] - r_pf_map.se().values)),
+            np.max(np.abs(r_so.coefficients - r_pf_map.coef().values)),
+            np.max(np.abs(r_so.std_errors - r_pf_map.se().values)),
         )
     )
     rows.append(
@@ -1434,7 +1434,7 @@ def _bench_glm_logit_dual(rng: np.random.Generator, *, quick: bool) -> list[Benc
             warmup=1,
             repeats=rep_glm,
         )
-        so_coef = np.asarray(r_so_glm["coefficients"], dtype=np.float64)
+        so_coef = np.asarray(r_so_glm.coefficients, dtype=np.float64)
 
         t_sm_glm, r_sm_glm = _measure_ms(
             lambda x_=xm_int: sm.GLM(y_bin, x_, family=sm.families.Binomial()).fit(tol=1e-10),
@@ -1444,7 +1444,7 @@ def _bench_glm_logit_dual(rng: np.random.Generator, *, quick: bool) -> list[Benc
         diff_sm = float(
             max(
                 np.max(np.abs(so_coef - r_sm_glm.params)),
-                np.max(np.abs(r_so_glm["std_errors"] - r_sm_glm.bse)),
+                np.max(np.abs(r_so_glm.std_errors - r_sm_glm.bse)),
             )
         )
         rows.append(
@@ -1536,7 +1536,7 @@ def _bench_ridge_ols_dual(rng: np.random.Generator, *, quick: bool) -> list[Benc
             warmup=1,
             repeats=rep_ols,
         )
-        so_ols_coef = np.asarray(r_so_o["coefficients"], dtype=np.float64)
+        so_ols_coef = np.asarray(r_so_o.coefficients, dtype=np.float64)
 
         t_sm_o, r_sm_o = _measure_ms(
             lambda x_=xm_int: sm.OLS(y_r, x_).fit(),
@@ -1546,7 +1546,7 @@ def _bench_ridge_ols_dual(rng: np.random.Generator, *, quick: bool) -> list[Benc
         diff_sm_ols = float(
             max(
                 np.max(np.abs(so_ols_coef - r_sm_o.params)),
-                np.max(np.abs(r_so_o["std_errors"] - r_sm_o.bse)),
+                np.max(np.abs(r_so_o.std_errors - r_sm_o.bse)),
             )
         )
         rows.append(

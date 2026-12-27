@@ -359,17 +359,17 @@ def test_nist_strd_linregress_norris_pontius_noint_wampler_filip() -> None:
     so_nor = so.reg.fit_ols(X_nor, y_nor)
     sm_nor = sm.OLS(y_nor, X_nor).fit()
     _assert_close(
-        so_nor["coefficients"], [-0.262323073774029, 1.00211681802045], rtol=1e-11, label="Norris b"
+        so_nor.coefficients, [-0.262323073774029, 1.00211681802045], rtol=1e-11, label="Norris b"
     )
     _assert_close(
-        so_nor["std_errors"],
+        so_nor.std_errors,
         [0.232818234301152, 0.429796848199937e-3],
         rtol=1e-11,
         label="Norris SE",
     )
-    _assert_close(so_nor["sigma"], 0.884796396144373, rtol=1e-11, label="Norris sigma")
-    _assert_close(so_nor["r_squared"], 0.999993745883712, rtol=1e-12, label="Norris R2")
-    _assert_close(so_nor["coefficients"], sm_nor.params, rtol=1e-12)
+    _assert_close(so_nor.sigma, 0.884796396144373, rtol=1e-11, label="Norris sigma")
+    _assert_close(so_nor.r_squared, 0.999993745883712, rtol=1e-12, label="Norris R2")
+    _assert_close(so_nor.coefficients, sm_nor.params, rtol=1e-12)
 
     # 2. Pontius (quadratic load-cell calibration)
     yp = np.array([r[0] for r in NIST_PONTIUS], dtype=np.float64)
@@ -377,21 +377,21 @@ def test_nist_strd_linregress_norris_pontius_noint_wampler_filip() -> None:
     Xp = np.column_stack([np.ones(len(xp)), xp, xp**2])
     so_p = so.reg.fit_ols(Xp, yp)
     _assert_close(
-        so_p["coefficients"],
+        so_p.coefficients,
         [0.673565789473684e-3, 0.732059160401003e-6, -0.316081871345029e-14],
         rtol=1e-11,
         atol=0.0,
         label="Pontius beta",
     )
     _assert_close(
-        so_p["std_errors"],
+        so_p.std_errors,
         [0.107938612033077e-3, 0.157817399981659e-9, 0.486652849992036e-16],
         rtol=1e-11,
         atol=0.0,
         label="Pontius SE",
     )
-    _assert_close(so_p["rss"], 0.155761768796992e-5, rtol=1e-10, label="Pontius RSS")
-    _assert_close(so_p["r_squared"], 0.999999900178537, rtol=1e-12, label="Pontius R2")
+    _assert_close(so_p.rss, 0.155761768796992e-5, rtol=1e-10, label="Pontius RSS")
+    _assert_close(so_p.r_squared, 0.999999900178537, rtol=1e-12, label="Pontius R2")
 
     # 3. NoInt1 & NoInt2 (regression through the origin) vs NIST, statsmodels, live R lm(y ~ x - 1)
     noint_cases = [
@@ -425,15 +425,15 @@ def test_nist_strd_linregress_norris_pontius_noint_wampler_filip() -> None:
             "',\"se\":', fmt_num(s$coefficients[1,2]), "
             '\',"r2":\', fmt_num(s$r.squared), "}"))'
         )
-        _assert_close(so_ni["coefficients"][0], cb, rtol=1e-13, label=f"{lbl} beta")
-        _assert_close(so_ni["std_errors"][0], cse, rtol=1e-13, label=f"{lbl} SE")
-        _assert_close(so_ni["rss"], crss, rtol=1e-12, label=f"{lbl} RSS")
-        _assert_close(so_ni["r_squared"], cr2, rtol=1e-13, label=f"{lbl} R2")
-        _assert_close(so_ni["f_statistic"], cf, rtol=1e-12, label=f"{lbl} F")
-        _assert_close(so_ni["coefficients"][0], float(sm_ni.params[0]), rtol=1e-13)
-        _assert_close(so_ni["coefficients"][0], r_ni["b"], rtol=1e-13)
-        _assert_close(so_ni["std_errors"][0], r_ni["se"], rtol=1e-13)
-        _assert_close(so_ni["r_squared"], r_ni["r2"], rtol=1e-13)
+        _assert_close(so_ni.coefficients[0], cb, rtol=1e-13, label=f"{lbl} beta")
+        _assert_close(so_ni.std_errors[0], cse, rtol=1e-13, label=f"{lbl} SE")
+        _assert_close(so_ni.rss, crss, rtol=1e-12, label=f"{lbl} RSS")
+        _assert_close(so_ni.r_squared, cr2, rtol=1e-13, label=f"{lbl} R2")
+        _assert_close(so_ni.f_statistic, cf, rtol=1e-12, label=f"{lbl} F")
+        _assert_close(so_ni.coefficients[0], float(sm_ni.params[0]), rtol=1e-13)
+        _assert_close(so_ni.coefficients[0], r_ni["b"], rtol=1e-13)
+        _assert_close(so_ni.std_errors[0], r_ni["se"], rtol=1e-13)
+        _assert_close(so_ni.r_squared, r_ni["r2"], rtol=1e-13)
 
     # 4. Wampler1..Wampler5 (degree-5 ill-conditioned polynomials)
     xw = np.arange(21, dtype=np.float64)
@@ -456,12 +456,12 @@ def test_nist_strd_linregress_norris_pontius_noint_wampler_filip() -> None:
     ]
     for name, yw, exp_b, exp_rss, exp_r2, b_rtol in wampler_specs:
         so_w = so.reg.fit_ols(Xw, yw)
-        _assert_close(so_w["coefficients"], exp_b, rtol=b_rtol, atol=1e-9, label=f"{name} beta")
+        _assert_close(so_w.coefficients, exp_b, rtol=b_rtol, atol=1e-9, label=f"{name} beta")
         if exp_rss == 0.0:
-            assert so_w["rss"] < 1e-15
+            assert so_w.rss < 1e-15
         else:
-            _assert_close(so_w["rss"], exp_rss, rtol=1e-10, label=f"{name} RSS")
-        _assert_close(so_w["r_squared"], exp_r2, rtol=1e-9, atol=1e-12, label=f"{name} R2")
+            _assert_close(so_w.rss, exp_rss, rtol=1e-10, label=f"{name} RSS")
+        _assert_close(so_w.r_squared, exp_r2, rtol=1e-9, atol=1e-12, label=f"{name} R2")
 
     # Verify Wampler5 SEs against NIST certified values and live R lm()
     so_w5 = so.reg.fit_ols(Xw, y_w1 + 10000.0 * WAMPLER_DELTA)
@@ -475,7 +475,7 @@ def test_nist_strd_linregress_norris_pontius_noint_wampler_filip() -> None:
             1123.24854679312,
         ]
     )
-    _assert_close(so_w5["std_errors"], cert_w5_se, rtol=1e-9, label="Wampler5 SE vs NIST")
+    _assert_close(so_w5.std_errors, cert_w5_se, rtol=1e-9, label="Wampler5 SE vs NIST")
 
     # 5. Filip (degree-10 extreme ill-conditioning, kappa ~ 3.4e15)
     yf = np.array([r[0] for r in NIST_FILIP], dtype=np.float64)
@@ -512,19 +512,19 @@ def test_nist_strd_linregress_norris_pontius_noint_wampler_filip() -> None:
         ]
     )
     so_filip = so.reg.fit_ols(Xf, yf)
-    assert so_filip["rank"] == 11
+    assert so_filip.rank == 11
     _assert_close(
-        so_filip["coefficients"], cert_filip_beta, rtol=1e-6, atol=0.0, label="Filip beta"
+        so_filip.coefficients, cert_filip_beta, rtol=1e-6, atol=0.0, label="Filip beta"
     )
-    _assert_close(so_filip["std_errors"], cert_filip_se, rtol=1e-6, atol=0.0, label="Filip SE")
-    _assert_close(so_filip["rss"], 0.795851382172941e-3, rtol=1e-6, label="Filip RSS")
-    _assert_close(so_filip["r_squared"], 0.996727416185620, rtol=1e-9, label="Filip R2")
+    _assert_close(so_filip.std_errors, cert_filip_se, rtol=1e-6, atol=0.0, label="Filip SE")
+    _assert_close(so_filip.rss, 0.795851382172941e-3, rtol=1e-6, label="Filip RSS")
+    _assert_close(so_filip.r_squared, 0.996727416185620, rtol=1e-9, label="Filip R2")
 
     # Centered Filip polynomial matches certified RSS and R2 to 12+ digits
     xc = xf - xf.mean()
     so_filip_c = so.reg.fit_ols(np.column_stack([xc**k for k in range(11)]), yf)
-    _assert_close(so_filip_c["rss"], 0.795851382172941e-3, rtol=1e-11, label="Filip centered RSS")
-    _assert_close(so_filip_c["r_squared"], 0.996727416185620, rtol=1e-13, label="Filip centered R2")
+    _assert_close(so_filip_c.rss, 0.795851382172941e-3, rtol=1e-11, label="Filip centered RSS")
+    _assert_close(so_filip_c.r_squared, 0.996727416185620, rtol=1e-13, label="Filip centered R2")
 
 
 # =============================================================================
@@ -1273,9 +1273,9 @@ def test_reg_classic_datasets_spector_star98_scotland_ccard_randhie_copper_fair_
         X_st, y_st[:, 0] / n_tot, family="binomial", link="logit", prior_weights=n_tot
     )
     sm_st = sm.GLM(y_st, X_st, family=sm.families.Binomial()).fit(tol=1e-14)
-    _assert_close(so_st["coefficients"], sm_st.params, rtol=1e-10, atol=1e-10, label="Star98 beta")
-    _assert_close(so_st["std_errors"], sm_st.bse, rtol=1e-10, atol=1e-10, label="Star98 SE")
-    _assert_close(so_st["deviance"], float(sm_st.deviance), rtol=1e-10, label="Star98 dev")
+    _assert_close(so_st.coefficients, sm_st.params, rtol=1e-10, atol=1e-10, label="Star98 beta")
+    _assert_close(so_st.std_errors, sm_st.bse, rtol=1e-10, atol=1e-10, label="Star98 SE")
+    _assert_close(so_st.deviance, float(sm_st.deviance), rtol=1e-10, label="Star98 dev")
 
     # 3. Scotland (Gamma log-link GLM vs statsmodels & live R glm)
     sc = sm.datasets.scotland.load_pandas()
@@ -1286,10 +1286,10 @@ def test_reg_classic_datasets_spector_star98_scotland_ccard_randhie_copper_fair_
         tol=1e-14
     )
     _assert_close(
-        so_sc["coefficients"], sm_sc.params, rtol=1e-10, atol=1e-10, label="Scotland beta"
+        so_sc.coefficients, sm_sc.params, rtol=1e-10, atol=1e-10, label="Scotland beta"
     )
-    _assert_close(so_sc["std_errors"], sm_sc.bse, rtol=1e-10, atol=1e-10, label="Scotland SE")
-    _assert_close(so_sc["deviance"], float(sm_sc.deviance), rtol=1e-11, label="Scotland dev")
+    _assert_close(so_sc.std_errors, sm_sc.bse, rtol=1e-10, atol=1e-10, label="Scotland SE")
+    _assert_close(so_sc.deviance, float(sm_sc.deviance), rtol=1e-11, label="Scotland dev")
 
     # 4. Ccard (OLS HC3 + Breusch-Pagan + White diagnostics)
     cc = sm.datasets.ccard.load_pandas()
@@ -1297,9 +1297,9 @@ def test_reg_classic_datasets_spector_star98_scotland_ccard_randhie_copper_fair_
     y_cc = cc.endog.to_numpy(dtype=np.float64)
     so_cc = so.reg.fit_ols(X_cc, y_cc, vcov_kind="hc3")
     sm_cc = sm.OLS(y_cc, X_cc).fit(cov_type="HC3")
-    _assert_close(so_cc["coefficients"], sm_cc.params, rtol=1e-10)
-    _assert_close(so_cc["std_errors"], sm_cc.bse, rtol=1e-10)
-    bp_so = so.reg.breusch_pagan_test(X_cc, so_cc["residuals"])
+    _assert_close(so_cc.coefficients, sm_cc.params, rtol=1e-10)
+    _assert_close(so_cc.std_errors, sm_cc.bse, rtol=1e-10)
+    bp_so = so.reg.breusch_pagan_test(X_cc, so_cc.residuals)
     bp_sm = smd.het_breuschpagan(sm_cc.resid, X_cc)
     _assert_close(bp_so["lm"]["statistic"], float(bp_sm[0]), rtol=1e-10)
 
@@ -1309,8 +1309,8 @@ def test_reg_classic_datasets_spector_star98_scotland_ccard_randhie_copper_fair_
     y_rh = rh.endog.to_numpy(dtype=np.float64)[:2000]
     so_rh_p = so.reg.fit_glm(X_rh, y_rh, family="poisson", link="log")
     sm_rh_p = sm.GLM(y_rh, X_rh, family=sm.families.Poisson()).fit(tol=1e-14)
-    _assert_close(so_rh_p["coefficients"], sm_rh_p.params, rtol=1e-11)
-    _assert_close(so_rh_p["deviance"], float(sm_rh_p.deviance), rtol=1e-11)
+    _assert_close(so_rh_p.coefficients, sm_rh_p.params, rtol=1e-11)
+    _assert_close(so_rh_p.deviance, float(sm_rh_p.deviance), rtol=1e-11)
     so_rh_nb = so.reg.fit_negbin(X_rh, y_rh)
     sm_rh_nb = NegativeBinomial(y_rh, X_rh).fit(disp=False)
     assert so_rh_nb["converged"]
@@ -1323,9 +1323,9 @@ def test_reg_classic_datasets_spector_star98_scotland_ccard_randhie_copper_fair_
     y_cp = cp.endog.to_numpy(dtype=np.float64)
     so_cp = so.reg.fit_ols(X_cp, y_cp)
     sm_cp = sm.OLS(y_cp, X_cp).fit()
-    _assert_close(so_cp["coefficients"], sm_cp.params, rtol=1e-9)
+    _assert_close(so_cp.coefficients, sm_cp.params, rtol=1e-9)
     _assert_close(
-        so.reg.durbin_watson(so_cp["residuals"]), float(sm_durbin_watson(sm_cp.resid)), rtol=1e-12
+        so.reg.durbin_watson(so_cp.residuals), float(sm_durbin_watson(sm_cp.resid)), rtol=1e-12
     )
 
     # 7. Fair (Tobit left-censored at 0: 300-row slice vs live R survival::survreg + full n=6366)
@@ -1393,17 +1393,17 @@ def test_reg_glm_all_remaining_families_links_options_and_formula() -> None:
     y_g = 2.0 + 1.4 * x1 - 0.9 * x2 + rng.normal(scale=0.6, size=n)
     so_gid = so.reg.fit_glm(X, y_g, family="gaussian", link="identity")
     sm_gid = sm.GLM(y_g, X, family=sm.families.Gaussian()).fit()
-    _assert_close(so_gid["coefficients"], sm_gid.params, rtol=1e-12)
-    _assert_close(so_gid["std_errors"], sm_gid.bse, rtol=1e-12)
-    _assert_close(so_gid["deviance"], float(sm_gid.deviance), rtol=1e-12)
+    _assert_close(so_gid.coefficients, sm_gid.params, rtol=1e-12)
+    _assert_close(so_gid.std_errors, sm_gid.bse, rtol=1e-12)
+    _assert_close(so_gid.deviance, float(sm_gid.deviance), rtol=1e-12)
 
     y_glog = np.exp(1.2 + 0.25 * x1 - 0.15 * x2) + rng.normal(scale=0.08, size=n)
     so_glog = so.reg.fit_glm(X, y_glog, family="gaussian", link="log")
     sm_glog = sm.GLM(y_glog, X, family=sm.families.Gaussian(link=sm.families.links.Log())).fit(
         tol=1e-14
     )
-    _assert_close(so_glog["coefficients"], sm_glog.params, rtol=1e-10)
-    _assert_close(so_glog["std_errors"], sm_glog.bse, rtol=1e-10)
+    _assert_close(so_glog.coefficients, sm_glog.params, rtol=1e-10)
+    _assert_close(so_glog.std_errors, sm_glog.bse, rtol=1e-10)
 
     # 2. NegativeBinomial GLM (fixed alpha=0.5) vs statsmodels & live R MASS::negative.binomial
     mu_nb = np.exp(0.6 + 0.4 * x1 - 0.3 * x2)
@@ -1417,10 +1417,10 @@ def test_reg_glm_all_remaining_families_links_options_and_formula() -> None:
         "control=glm.control(epsilon=1e-15)); "
         'cat(paste0(\'{"coef":\', to_json_vec(coef(f)), \',"dev":\', fmt_num(deviance(f)), "}"))'
     )
-    _assert_close(so_nb["coefficients"], sm_nb.params, rtol=1e-9)
-    _assert_close(so_nb["std_errors"], sm_nb.bse, rtol=1e-9)
-    _assert_close(so_nb["coefficients"], r_nb["coef"], rtol=1e-8)
-    _assert_close(so_nb["deviance"], r_nb["dev"], rtol=1e-10)
+    _assert_close(so_nb.coefficients, sm_nb.params, rtol=1e-9)
+    _assert_close(so_nb.std_errors, sm_nb.bse, rtol=1e-9)
+    _assert_close(so_nb.coefficients, r_nb["coef"], rtol=1e-8)
+    _assert_close(so_nb.deviance, r_nb["dev"], rtol=1e-10)
 
     # 3. Tweedie (var_power=1.5)
     y_tw = np.where(
@@ -1430,9 +1430,9 @@ def test_reg_glm_all_remaining_families_links_options_and_formula() -> None:
     sm_tw = sm.GLM(
         y_tw, X, family=sm.families.Tweedie(var_power=1.5, link=sm.families.links.Log())
     ).fit(tol=1e-14)
-    _assert_close(so_tw["coefficients"], sm_tw.params, rtol=1e-10)
-    _assert_close(so_tw["std_errors"], sm_tw.bse, rtol=1e-10)
-    _assert_close(so_tw["deviance"], float(sm_tw.deviance), rtol=1e-10)
+    _assert_close(so_tw.coefficients, sm_tw.params, rtol=1e-10)
+    _assert_close(so_tw.std_errors, sm_tw.bse, rtol=1e-10)
+    _assert_close(so_tw.deviance, float(sm_tw.deviance), rtol=1e-10)
 
     # 4. QuasiPoisson & QuasiBinomial vs statsmodels(scale="X2") & live R quasipoisson/quasibinomial
     so_qp = so.reg.fit_glm(X, y_nb, family="quasi_poisson", link="log")
@@ -1445,18 +1445,18 @@ def test_reg_glm_all_remaining_families_links_options_and_formula() -> None:
         "',\"se\":', to_json_vec(s$coefficients[,2]), "
         '\',"disp":\', fmt_num(s$dispersion), "}"))'
     )
-    _assert_close(so_qp["coefficients"], sm_qp.params, rtol=1e-11)
-    _assert_close(so_qp["std_errors"], sm_qp.bse, rtol=1e-11)
-    _assert_close(so_qp["scale"], r_qp["disp"], rtol=1e-8)
-    _assert_close(so_qp["std_errors"], r_qp["se"], rtol=1e-7)
+    _assert_close(so_qp.coefficients, sm_qp.params, rtol=1e-11)
+    _assert_close(so_qp.std_errors, sm_qp.bse, rtol=1e-11)
+    _assert_close(so_qp.scale, r_qp["disp"], rtol=1e-8)
+    _assert_close(so_qp.std_errors, r_qp["se"], rtol=1e-7)
 
     p_b = 1.0 / (1.0 + np.exp(-(0.1 + 0.8 * x1 - 0.5 * x2)))
     y_qb = rng.binomial(5, p_b) / 5.0
     so_qb = so.reg.fit_glm(X, y_qb, family="quasi_binomial", link="logit")
     sm_qb = sm.GLM(y_qb, X, family=sm.families.Binomial()).fit(scale="X2", tol=1e-14)
-    _assert_close(so_qb["coefficients"], sm_qb.params, rtol=1e-11)
-    _assert_close(so_qb["std_errors"], sm_qb.bse, rtol=1e-11)
-    _assert_close(so_qb["scale"], float(sm_qb.scale), rtol=1e-11)
+    _assert_close(so_qb.coefficients, sm_qb.params, rtol=1e-11)
+    _assert_close(so_qb.std_errors, sm_qb.bse, rtol=1e-11)
+    _assert_close(so_qb.scale, float(sm_qb.scale), rtol=1e-11)
 
     # 5. Links: cloglog, inverse_squared, sqrt
     y_bin = (rng.uniform(size=n) < p_b).astype(np.float64)
@@ -1464,24 +1464,24 @@ def test_reg_glm_all_remaining_families_links_options_and_formula() -> None:
     sm_cll = sm.GLM(y_bin, X, family=sm.families.Binomial(link=sm.families.links.CLogLog())).fit(
         tol=1e-14
     )
-    _assert_close(so_cll["coefficients"], sm_cll.params, rtol=1e-8)
-    _assert_close(so_cll["std_errors"], sm_cll.bse, rtol=1e-8)
+    _assert_close(so_cll.coefficients, sm_cll.params, rtol=1e-8)
+    _assert_close(so_cll.std_errors, sm_cll.bse, rtol=1e-8)
 
     y_ig = rng.wald(1.0 / np.sqrt(1.5 + 0.1 * x1 + 0.05 * x2), scale=8.0)
     so_ig2 = so.reg.fit_glm(X, y_ig, family="inverse_gaussian", link="inverse_squared")
     sm_ig2 = sm.GLM(
         y_ig, X, family=sm.families.InverseGaussian(link=sm.families.links.InverseSquared())
     ).fit(tol=1e-14)
-    _assert_close(so_ig2["coefficients"], sm_ig2.params, rtol=1e-10)
-    _assert_close(so_ig2["std_errors"], sm_ig2.bse, rtol=1e-10)
+    _assert_close(so_ig2.coefficients, sm_ig2.params, rtol=1e-10)
+    _assert_close(so_ig2.std_errors, sm_ig2.bse, rtol=1e-10)
 
     y_psq = rng.poisson((2.5 + 0.3 * x1 - 0.2 * x2) ** 2).astype(np.float64)
     so_psq = so.reg.fit_glm(X, y_psq, family="poisson", link="sqrt")
     sm_psq = sm.GLM(y_psq, X, family=sm.families.Poisson(link=sm.families.links.Sqrt())).fit(
         tol=1e-14
     )
-    _assert_close(so_psq["coefficients"], sm_psq.params, rtol=1e-9)
-    _assert_close(so_psq["std_errors"], sm_psq.bse, rtol=1e-9)
+    _assert_close(so_psq.coefficients, sm_psq.params, rtol=1e-9)
+    _assert_close(so_psq.std_errors, sm_psq.bse, rtol=1e-9)
 
     # 6. offset, prior_weights, scale_method ("pearson"/"deviance"), vcov_kind (hc0..hc3)
     off = rng.uniform(-0.4, 0.4, size=n)
@@ -1491,22 +1491,22 @@ def test_reg_glm_all_remaining_families_links_options_and_formula() -> None:
     sm_off = sm.GLM(y_poff, X, family=sm.families.Poisson(), offset=off, var_weights=pw).fit(
         tol=1e-14
     )
-    _assert_close(so_off["coefficients"], sm_off.params, rtol=1e-10)
-    _assert_close(so_off["std_errors"], sm_off.bse, rtol=1e-9)
-    _assert_close(so_off["deviance"], float(sm_off.deviance), rtol=1e-10)
+    _assert_close(so_off.coefficients, sm_off.params, rtol=1e-10)
+    _assert_close(so_off.std_errors, sm_off.bse, rtol=1e-9)
+    _assert_close(so_off.deviance, float(sm_off.deviance), rtol=1e-10)
 
     for smeth, sm_sc in (("pearson", "X2"), ("deviance", "dev")):
         so_sc = so.reg.fit_glm(X, y_poff, family="poisson", link="log", scale_method=smeth)
         sm_sc_fit = sm.GLM(y_poff, X, family=sm.families.Poisson()).fit(scale=sm_sc, tol=1e-14)
-        _assert_close(so_sc["scale"], float(sm_sc_fit.scale), rtol=1e-12)
-        _assert_close(so_sc["std_errors"], sm_sc_fit.bse, rtol=1e-11)
+        _assert_close(so_sc.scale, float(sm_sc_fit.scale), rtol=1e-12)
+        _assert_close(so_sc.std_errors, sm_sc_fit.bse, rtol=1e-11)
 
     # GLM HC0 vs statsmodels & HC1/HC2/HC3 vs exact weighted-hat GLM sandwich
     so_hc0 = so.reg.fit_glm(X, y_poff, family="poisson", link="log", vcov_kind="hc0")
     sm_hc0 = sm.GLM(y_poff, X, family=sm.families.Poisson()).fit(cov_type="HC0", tol=1e-14)
-    _assert_close(so_hc0["vcov"], sm_hc0.cov_params(), rtol=1e-12)
+    _assert_close(so_hc0.vcov(), sm_hc0.cov_params(), rtol=1e-12)
 
-    mu = so_hc0["mu"]
+    mu = so_hc0.mu
     bread = np.linalg.inv(X.T @ (mu[:, None] * X))
     wx = np.sqrt(mu)[:, None] * X
     h_w = np.sum((wx @ bread) * wx, axis=1)
@@ -1519,7 +1519,7 @@ def test_reg_glm_all_remaining_families_links_options_and_formula() -> None:
         s_adj = scores * scale_vec[:, None]
         v_ref = bread @ (s_adj.T @ s_adj) @ bread
         so_hc = so.reg.fit_glm(X, y_poff, family="poisson", link="log", vcov_kind=hc)
-        _assert_close(so_hc["vcov"], v_ref, rtol=1e-12, atol=1e-14, label=f"GLM {hc}")
+        _assert_close(so_hc.vcov(), v_ref, rtol=1e-12, atol=1e-14, label=f"GLM {hc}")
 
     # 7. fit_glm_formula across multiple families
     df = pl.DataFrame(
@@ -1541,7 +1541,7 @@ def test_reg_glm_all_remaining_families_links_options_and_formula() -> None:
     ]:
         rf = so.reg.fit_glm_formula(f"{col} ~ x1 + x2", df, family=fam, link=link)
         rm = so.reg.fit_glm(X, df[col].to_numpy(), family=fam, link=link)
-        _assert_close(rf["coefficients"], rm["coefficients"], rtol=1e-14, label=f"formula {fam}")
+        _assert_close(rf.coefficients, rm.coefficients, rtol=1e-14, label=f"formula {fam}")
 
 
 def test_reg_glm_clustered_vcov() -> None:
@@ -1551,7 +1551,7 @@ def test_reg_glm_clustered_vcov() -> None:
     y = rng.poisson(np.exp(0.3 + 0.4 * X[:, 1])).astype(np.float64)
     cl = np.repeat(np.arange(20), 5)
     res = so.reg.fit_glm(X, y, family="poisson", vcov_kind="clustered", clusters=cl)
-    assert np.all(res["std_errors"] > 0.0)
+    assert np.all(res.std_errors > 0.0)
 
 
 def test_reg_gee_all_structures_families_qic_and_sm_fixtures() -> None:
@@ -1657,7 +1657,7 @@ def test_reg_ols_missing_vcov_options_rank_deficient_glsar2_and_reset() -> None:
 
     # 1. Driscoll-Kraay exact formula
     so_dk = so.reg.fit_ols(X, y, vcov_kind="driscoll_kraay", time_ids=t_ids, hac_lags=2)
-    e = y - X @ so_dk["coefficients"]
+    e = y - X @ so_dk.coefficients
     bread = np.linalg.inv(X.T @ X)
     S_t = np.array([X[t_ids == t].T @ e[t_ids == t] for t in range(n_t)])
     meat = S_t.T @ S_t
@@ -1666,13 +1666,13 @@ def test_reg_ols_missing_vcov_options_rank_deficient_glsar2_and_reset() -> None:
         g = S_t[lag:].T @ S_t[:-lag]
         meat += w * (g + g.T)
     _assert_close(
-        so_dk["vcov"], bread @ meat @ bread, rtol=1e-13, atol=1e-14, label="Driscoll-Kraay"
+        so_dk.vcov(), bread @ meat @ bread, rtol=1e-13, atol=1e-14, label="Driscoll-Kraay"
     )
 
     # 2. Parzen & Quadratic Spectral HAC exact formulas + auto Andrews (hac_lags=None)
     X100, y100 = X[:100], y[:100]
     b100 = np.linalg.inv(X100.T @ X100)
-    e100 = y100 - X100 @ so.reg.fit_ols(X100, y100)["coefficients"]
+    e100 = y100 - X100 @ so.reg.fit_ols(X100, y100).coefficients
     sc = X100 * e100[:, None]
     for kern, bw, max_lag, w_fn in [
         (
@@ -1700,11 +1700,11 @@ def test_reg_ols_missing_vcov_options_rank_deficient_glsar2_and_reset() -> None:
         for lag in range(1, max_lag):
             g = sc[lag:].T @ sc[:-lag]
             m100 += w_fn(lag / bw) * (g + g.T)
-        _assert_close(so_h["vcov"], b100 @ m100 @ b100, rtol=1e-13, atol=1e-14, label=f"HAC {kern}")
+        _assert_close(so_h.vcov(), b100 @ m100 @ b100, rtol=1e-13, atol=1e-14, label=f"HAC {kern}")
 
     for kern in ("bartlett", "parzen", "quadratic_spectral"):
         so_auto = so.reg.fit_ols(X100, y100, vcov_kind="hac", hac_lags=None, hac_kernel=kern)
-        assert np.all(np.isfinite(so_auto["std_errors"])) and np.all(so_auto["std_errors"] > 0.0)
+        assert np.all(np.isfinite(so_auto.std_errors)) and np.all(so_auto.std_errors > 0.0)
 
     # 3. Clustered with small_sample_correction=False & Bootstrap OLS determinism
     cl = np.repeat(np.arange(20), 5)
@@ -1714,13 +1714,13 @@ def test_reg_ols_missing_vcov_options_rank_deficient_glsar2_and_reset() -> None:
     sm_cl = sm.OLS(y100, X100).fit(
         cov_type="cluster", cov_kwds={"groups": cl, "use_correction": False}
     )
-    _assert_close(so_cl["vcov"], sm_cl.cov_params(), rtol=1e-13, atol=1e-14, label="Cluster nossc")
+    _assert_close(so_cl.vcov(), sm_cl.cov_params(), rtol=1e-13, atol=1e-14, label="Cluster nossc")
 
     b1 = so.reg.fit_ols(X100, y100, vcov_kind="bootstrap", n_boot=400, seed=55)
     b2 = so.reg.fit_ols(X100, y100, vcov_kind="bootstrap", n_boot=400, seed=55)
-    assert np.array_equal(b1["vcov"], b2["vcov"])
+    assert np.array_equal(b1.vcov(), b2.vcov())
     _assert_close(
-        b1["std_errors"], so.reg.fit_ols(X100, y100, vcov_kind="hc0")["std_errors"], rtol=0.25
+        b1.std_errors, so.reg.fit_ols(X100, y100, vcov_kind="hc0").std_errors, rtol=0.25
     )
 
     # 4. Rank-deficient OLS vs live R lm()
@@ -1733,11 +1733,11 @@ def test_reg_ols_missing_vcov_options_rank_deficient_glsar2_and_reset() -> None:
         f"cat(paste0('{{\"rank\":', f$rank, ',\"fitted\":', to_json_vec(fitted(f)), "
         f'\',"rss":\', fmt_num(sum(resid(f)^2)), "}}"))'
     )
-    assert so_rd["rank"] == r_rd["rank"] == 3
+    assert so_rd.rank == r_rd["rank"] == 3
     _assert_close(
-        so_rd["fitted"], r_rd["fitted"], rtol=1e-12, atol=1e-12, label="Rank-def fitted vs R"
+        so_rd.fitted, r_rd["fitted"], rtol=1e-12, atol=1e-12, label="Rank-def fitted vs R"
     )
-    _assert_close(so_rd["rss"], r_rd["rss"], rtol=1e-12, label="Rank-def RSS vs R")
+    _assert_close(so_rd.rss, r_rd["rss"], rtol=1e-12, label="Rank-def RSS vs R")
 
     # 5. GLSAR(rho_order=2) vs statsmodels.GLSAR(rho=2)
     u = np.zeros(140)
@@ -1777,7 +1777,7 @@ def test_reg_cr2_and_wild_cluster_bootstrap_exact_oracles() -> None:
 
     # 1. Exact Bell-McCaffrey (2002) CR2 matrix algebra & Satterthwaite DoF
     fit = so.reg.fit_ols(X, y)
-    cr2 = so.reg.compute_cr2_vcov(X, fit["residuals"], cl)
+    cr2 = so.reg.compute_cr2_vcov(X, fit.residuals, cl)
     XtX_inv = np.linalg.inv(X.T @ X)
     M = np.eye(n) - X @ XtX_inv @ X.T
     meat = np.zeros((3, 3))
@@ -1788,7 +1788,7 @@ def test_reg_cr2_and_wild_cluster_bootstrap_exact_oracles() -> None:
         vals, vecs = np.linalg.eigh(Mgg)
         Ag = vecs @ np.diag(1.0 / np.sqrt(vals)) @ vecs.T
         A_blocks.append((idx, X[idx], Ag))
-        ug = X[idx].T @ Ag @ fit["residuals"][idx]
+        ug = X[idx].T @ Ag @ fit.residuals[idx]
         meat += np.outer(ug, ug)
     V_ref = XtX_inv @ meat @ XtX_inv
 
@@ -1805,7 +1805,7 @@ def test_reg_cr2_and_wild_cluster_bootstrap_exact_oracles() -> None:
 
     # 2. Wild cluster bootstrap (rademacher & webb) vs exact WCR reference & clustered t-stat
     cl_fit = so.reg.fit_ols(X, y, vcov_kind="clustered", clusters=cl)
-    t_ref = (cl_fit["coefficients"][1] - 2.0) / cl_fit["std_errors"][1]
+    t_ref = (cl_fit.coefficients[1] - 2.0) / cl_fit.std_errors[1]
     for wt in ("rademacher", "webb"):
         w1 = so.reg.wild_cluster_bootstrap(
             X, y, cl, coef_idx=1, null_val=2.0, n_boot=1999, seed=21, weight=wt

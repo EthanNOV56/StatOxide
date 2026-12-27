@@ -1115,14 +1115,14 @@ class TestRegLinearCertifiedFixturesAndNewApis:
         fit_cl = so.reg.fit_ols(
             x_g, y_g, vcov_kind="clustered", clusters=firm_id, small_sample_correction=True
         )
-        _assert_close(fit_cl["coefficients"], gr_mod.results_cluster.params, rtol=1e-6, atol=1e-6)
-        _assert_close(fit_cl["std_errors"], gr_mod.results_cluster.bse, rtol=1e-6, atol=1e-6)
+        _assert_close(fit_cl.coefficients, gr_mod.results_cluster.params, rtol=1e-6, atol=1e-6)
+        _assert_close(fit_cl.std_errors, gr_mod.results_cluster.bse, rtol=1e-6, atol=1e-6)
 
         fit_cl_lg = so.reg.fit_ols(
             x_g, y_g, vcov_kind="clustered", clusters=firm_id, small_sample_correction=False
         )
         _assert_close(
-            fit_cl_lg["std_errors"], gr_mod.results_cluster_large.bse, rtol=1e-6, atol=1e-6
+            fit_cl_lg.std_errors, gr_mod.results_cluster_large.bse, rtol=1e-6, atol=1e-6
         )
 
         # Macrodata certified HC0, HC1, HC2, HC3, and HAC(4) Stata/ivreg2 fixtures
@@ -1142,11 +1142,11 @@ class TestRegLinearCertifiedFixturesAndNewApis:
         fit_hac = so.reg.fit_ols(x_m, g_inv, vcov_kind="hac", hac_lags=4)
         ols_sm = sm.OLS(g_inv, x_m).fit()
 
-        _assert_close(fit_hc0["std_errors"], mac_mod.results_ivhc0_large.bse, rtol=1e-11)
-        _assert_close(fit_hc1["std_errors"], mac_mod.results_ivhc0_small.bse, rtol=1e-11)
-        _assert_close(fit_hc2["std_errors"], ols_sm.HC2_se, rtol=1e-12)
-        _assert_close(fit_hc3["std_errors"], ols_sm.HC3_se, rtol=1e-12)
-        _assert_close(fit_hac["std_errors"], mac_mod.results_ivhac4_large.bse, rtol=1e-11)
+        _assert_close(fit_hc0.std_errors, mac_mod.results_ivhc0_large.bse, rtol=1e-11)
+        _assert_close(fit_hc1.std_errors, mac_mod.results_ivhc0_small.bse, rtol=1e-11)
+        _assert_close(fit_hc2.std_errors, ols_sm.HC2_se, rtol=1e-12)
+        _assert_close(fit_hc3.std_errors, ols_sm.HC3_se, rtol=1e-12)
+        _assert_close(fit_hac.std_errors, mac_mod.results_ivhac4_large.bse, rtol=1e-11)
 
     def test_fit_recursive_ls_vs_r_stata_and_statsmodels(self) -> None:
         rls_r = pd.read_csv(_sm_root() / "regression/tests/results/results_rls_R.csv")
@@ -1211,12 +1211,12 @@ class TestRegLinearCertifiedFixturesAndNewApis:
         got_r = so.reg.fit_restricted_ls(x, g_inv, r_mat, q_vec)
         ols_u = so.reg.fit_ols(x, g_inv)
         xtx_i = np.linalg.inv(x.T @ x)
-        b_u = ols_u["coefficients"]
+        b_u = ols_u.coefficients
         s_mat = r_mat @ xtx_i @ r_mat.T
         b_r_exact = b_u - xtx_i @ r_mat.T @ np.linalg.solve(s_mat, r_mat @ b_u - q_vec)
         _assert_close(got_r["coefficients"], b_r_exact, rtol=1e-12, atol=1e-12)
         _assert_close(r_mat @ got_r["coefficients"], q_vec, rtol=1e-13, atol=1e-13)
-        f_exact = ((got_r["rss"] - ols_u["rss"]) / 2.0) / (ols_u["rss"] / (len(g_inv) - x.shape[1]))
+        f_exact = ((got_r["rss"] - ols_u.rss) / 2.0) / (ols_u.rss / (len(g_inv) - x.shape[1]))
         p_exact = float(sp_stats.f.sf(f_exact, 2, len(g_inv) - x.shape[1]))
         _assert_close(got_r["restriction_test"]["statistic"], f_exact, rtol=1e-12, atol=1e-12)
         _assert_close(got_r["restriction_test"]["p_value"], p_exact, rtol=1e-12, atol=1e-12)
@@ -1409,31 +1409,31 @@ class TestRegLinearCertifiedFixturesAndNewApis:
         ols_sm = sm.OLS(y, x).fit()
         sf = ols_sm.get_prediction(x_new).summary_frame(alpha=0.05)
         wt_sm = ols_sm.wald_test((r_w, q_w), scalar=True)
-        _assert_close(ols_so["predictions"]["mean"], sf["mean"].to_numpy(), rtol=1e-12)
-        _assert_close(ols_so["predictions"]["se_mean"], sf["mean_se"].to_numpy(), rtol=1e-12)
-        _assert_close(ols_so["predictions"]["ci_lower"], sf["mean_ci_lower"].to_numpy(), rtol=1e-12)
-        _assert_close(ols_so["predictions"]["ci_upper"], sf["mean_ci_upper"].to_numpy(), rtol=1e-12)
-        _assert_close(ols_so["predictions"]["pi_lower"], sf["obs_ci_lower"].to_numpy(), rtol=1e-12)
-        _assert_close(ols_so["predictions"]["pi_upper"], sf["obs_ci_upper"].to_numpy(), rtol=1e-12)
-        _assert_close(ols_so["wald_test"]["statistic"], float(wt_sm.fvalue), rtol=1e-12)
-        _assert_close(ols_so["wald_test"]["p_value"], float(wt_sm.pvalue), rtol=1e-12)
+        _assert_close(ols_so.predictions["mean"], sf["mean"].to_numpy(), rtol=1e-12)
+        _assert_close(ols_so.predictions["se_mean"], sf["mean_se"].to_numpy(), rtol=1e-12)
+        _assert_close(ols_so.predictions["ci_lower"], sf["mean_ci_lower"].to_numpy(), rtol=1e-12)
+        _assert_close(ols_so.predictions["ci_upper"], sf["mean_ci_upper"].to_numpy(), rtol=1e-12)
+        _assert_close(ols_so.predictions["pi_lower"], sf["obs_ci_lower"].to_numpy(), rtol=1e-12)
+        _assert_close(ols_so.predictions["pi_upper"], sf["obs_ci_upper"].to_numpy(), rtol=1e-12)
+        _assert_close(ols_so.wald_test["statistic"], float(wt_sm.fvalue), rtol=1e-12)
+        _assert_close(ols_so.wald_test["p_value"], float(wt_sm.pvalue), rtol=1e-12)
 
         # fit_ols_formula x_new (DataFrame) + wald_test
         df = pd.DataFrame({"y": y, "x1": x[:, 1], "x2": x[:, 2], "x3": x[:, 3]})
         ols_f = so.reg.fit_ols_formula(
             "y ~ x1 + x2 + x3", df, x_new=df.iloc[:6], wald_r=r_w, wald_q=q_w
         )
-        _assert_close(ols_f["predictions"]["mean"], ols_so["predictions"]["mean"], rtol=1e-12)
-        _assert_close(ols_f["wald_test"]["statistic"], ols_so["wald_test"]["statistic"], rtol=1e-12)
+        _assert_close(ols_f.predictions["mean"], ols_so.predictions["mean"], rtol=1e-12)
+        _assert_close(ols_f.wald_test["statistic"], ols_so.wald_test["statistic"], rtol=1e-12)
 
         # fit_wls with vcov_kind='hc3', 'clustered', and x_new
         w = rng.uniform(0.5, 3.0, n)
         cl = np.repeat(np.arange(15), 8)
         wls_hc3 = so.reg.fit_wls(x, y, w, vcov_kind="hc3", x_new=x_new)
         sm_wls_hc3 = sm.WLS(y, x, weights=w).fit(cov_type="HC3")
-        _assert_close(wls_hc3["coefficients"], sm_wls_hc3.params, rtol=1e-12)
-        _assert_close(wls_hc3["std_errors"], sm_wls_hc3.bse, rtol=1e-12)
-        _assert_close(wls_hc3["predictions"]["mean"], sm_wls_hc3.predict(x_new), rtol=1e-12)
+        _assert_close(wls_hc3.coefficients, sm_wls_hc3.params, rtol=1e-12)
+        _assert_close(wls_hc3.std_errors, sm_wls_hc3.bse, rtol=1e-12)
+        _assert_close(wls_hc3.predictions["mean"], sm_wls_hc3.predict(x_new), rtol=1e-12)
 
         wls_cl = so.reg.fit_wls(
             x, y, w, vcov_kind="clustered", clusters=cl, small_sample_correction=True
@@ -1441,16 +1441,16 @@ class TestRegLinearCertifiedFixturesAndNewApis:
         sm_wls_cl = sm.WLS(y, x, weights=w).fit(
             cov_type="cluster", cov_kwds={"groups": cl, "use_correction": True}
         )
-        _assert_close(wls_cl["std_errors"], sm_wls_cl.bse, rtol=1e-12)
+        _assert_close(wls_cl.std_errors, sm_wls_cl.bse, rtol=1e-12)
 
         # fit_gls homoskedastic + x_new parity
         idx = np.arange(n)
         sigma = 0.4 ** np.abs(idx[:, None] - idx[None, :])
         gls_so = so.reg.fit_gls(x, y, sigma, x_new=x_new)
         gls_sm = sm.GLS(y, x, sigma=sigma).fit()
-        _assert_close(gls_so["coefficients"], gls_sm.params, rtol=1e-12)
-        _assert_close(gls_so["std_errors"], gls_sm.bse, rtol=1e-12)
-        _assert_close(gls_so["predictions"]["mean"], gls_sm.predict(x_new), rtol=1e-12)
+        _assert_close(gls_so.coefficients, gls_sm.params, rtol=1e-12)
+        _assert_close(gls_so.std_errors, gls_sm.bse, rtol=1e-12)
+        _assert_close(gls_so.predictions["mean"], gls_sm.predict(x_new), rtol=1e-12)
 
         # fit_quantreg (single-tau x_new) & fit_quantreg_multi across multiple quantiles + x_new
         qr_single = so.reg.fit_quantreg(x, y, tau=0.5, x_new=x_new)
@@ -1475,7 +1475,7 @@ class TestRegLinearCertifiedFixturesAndNewApis:
 
         gls_hc3 = so.reg.fit_gls(x, y, sigma_diag, vcov_kind="hc3")
         sm_gls_hc3 = sm.GLS(y, x, sigma=sigma_diag).fit(cov_type="HC3")
-        _assert_close(gls_hc3["std_errors"], sm_gls_hc3.bse, rtol=1e-10, atol=1e-10)
+        _assert_close(gls_hc3.std_errors, sm_gls_hc3.bse, rtol=1e-10, atol=1e-10)
 
         gls_cl = so.reg.fit_gls(
             x, y, sigma_diag, vcov_kind="clustered", clusters=cl, small_sample_correction=True
@@ -1483,14 +1483,14 @@ class TestRegLinearCertifiedFixturesAndNewApis:
         sm_gls_cl = sm.GLS(y, x, sigma=sigma_diag).fit(
             cov_type="cluster", cov_kwds={"groups": cl, "use_correction": True}
         )
-        _assert_close(gls_cl["std_errors"], sm_gls_cl.bse, rtol=1e-10, atol=1e-10)
+        _assert_close(gls_cl.std_errors, sm_gls_cl.bse, rtol=1e-10, atol=1e-10)
 
         # Also verify non-diagonal AR(1) Sigma HC3 & clustered parity vs statsmodels.GLS
         idx = np.arange(n)
         sigma_ar1 = 0.4 ** np.abs(idx[:, None] - idx[None, :])
         gls_ar_hc3 = so.reg.fit_gls(x, y, sigma_ar1, vcov_kind="hc3")
         sm_ar_hc3 = sm.GLS(y, x, sigma=sigma_ar1).fit(cov_type="HC3")
-        _assert_close(gls_ar_hc3["std_errors"], sm_ar_hc3.bse, rtol=1e-10, atol=1e-10)
+        _assert_close(gls_ar_hc3.std_errors, sm_ar_hc3.bse, rtol=1e-10, atol=1e-10)
 
         gls_ar_cl = so.reg.fit_gls(
             x, y, sigma_ar1, vcov_kind="clustered", clusters=cl, small_sample_correction=True
@@ -1498,7 +1498,7 @@ class TestRegLinearCertifiedFixturesAndNewApis:
         sm_ar_cl = sm.GLS(y, x, sigma=sigma_ar1).fit(
             cov_type="cluster", cov_kwds={"groups": cl, "use_correction": True}
         )
-        _assert_close(gls_ar_cl["std_errors"], sm_ar_cl.bse, rtol=1e-10, atol=1e-10)
+        _assert_close(gls_ar_cl.std_errors, sm_ar_cl.bse, rtol=1e-10, atol=1e-10)
 
 
 # =============================================================================
@@ -1525,13 +1525,13 @@ class TestRegGlmDiscreteBetaAndHurdleFixtures:
             x_can, y_can, family="gamma", link="log", compute_mem=True, x_new=x_can[:5]
         )
         sm_can = sm.GLM(y_can, x_can, family=sm.families.Gamma(link=sm.families.links.Log())).fit()
-        _assert_close(so_can["coefficients"], sm_can.params, rtol=1e-8, atol=1e-8)
-        _assert_close(so_can["std_errors"], sm_can.bse, rtol=1e-8, atol=1e-8)
-        _assert_close(so_can["predicted_mean"], sm_can.predict(x_can[:5]), rtol=1e-8, atol=1e-8)
+        _assert_close(so_can.coefficients, sm_can.params, rtol=1e-8, atol=1e-8)
+        _assert_close(so_can.std_errors, sm_can.bse, rtol=1e-8, atol=1e-8)
+        _assert_close(so_can.predicted_mean, sm_can.predict(x_can[:5]), rtol=1e-8, atol=1e-8)
         # Exact MEM for log link: dE[y|x_bar]/dx_j = exp(x_bar' beta) * beta_j
         x_bar = np.mean(x_can, axis=0)
         mem_ref = float(np.exp(x_bar @ sm_can.params)) * sm_can.params
-        _assert_close(so_can["mem"]["effects"], mem_ref, rtol=1e-8, atol=1e-8)
+        _assert_close(so_can.mem["effects"], mem_ref, rtol=1e-8, atol=1e-8)
 
         # 2. stata_lbw_glm.csv (Binomial-Logit + fit_glm_formula + x_new + compute_mem)
         lbw = pd.read_csv(gm / "stata_lbw_glm.csv")
@@ -1554,8 +1554,8 @@ class TestRegGlmDiscreteBetaAndHurdleFixtures:
             x_lbw, y_lbw, family="binomial", link="logit", compute_mem=True, x_new=x_lbw[:5]
         )
         sm_lbw = sm.GLM(y_lbw, x_lbw, family=sm.families.Binomial()).fit()
-        _assert_close(so_lbw["coefficients"], sm_lbw.params, rtol=1e-11, atol=1e-11)
-        _assert_close(so_lbw["predicted_mean"], sm_lbw.predict(x_lbw[:5]), rtol=1e-11, atol=1e-11)
+        _assert_close(so_lbw.coefficients, sm_lbw.params, rtol=1e-11, atol=1e-11)
+        _assert_close(so_lbw.predicted_mean, sm_lbw.predict(x_lbw[:5]), rtol=1e-11, atol=1e-11)
         so_lbw_f = so.reg.fit_glm_formula(
             "low ~ age + lwt + race_black + race_other + smoke + ptl + ht + ui",
             lbw_df,
@@ -1563,7 +1563,7 @@ class TestRegGlmDiscreteBetaAndHurdleFixtures:
             compute_mem=True,
             x_new=lbw_df.iloc[:5],
         )
-        _assert_close(so_lbw_f["predicted_mean"], so_lbw["predicted_mean"], rtol=1e-11, atol=1e-11)
+        _assert_close(so_lbw_f.predicted_mean, so_lbw.predicted_mean, rtol=1e-11, atol=1e-11)
 
         # 3. stata_medpar1_glm.csv (InverseGaussian-Log)
         medpar = pd.read_csv(gm / "stata_medpar1_glm.csv")
@@ -1577,8 +1577,8 @@ class TestRegGlmDiscreteBetaAndHurdleFixtures:
         sm_mp = sm.GLM(
             y_mp, x_mp, family=sm.families.InverseGaussian(link=sm.families.links.Log())
         ).fit()
-        _assert_close(so_mp["coefficients"], sm_mp.params, rtol=1e-8, atol=1e-8)
-        _assert_close(so_mp["std_errors"], sm_mp.bse, rtol=1e-8, atol=1e-8)
+        _assert_close(so_mp.coefficients, sm_mp.params, rtol=1e-8, atol=1e-8)
+        _assert_close(so_mp.std_errors, sm_mp.bse, rtol=1e-8, atol=1e-8)
 
         # 4. inv_gaussian.csv (5000 obs canonical inverse-squared link)
         ig = pd.read_csv(gm / "inv_gaussian.csv").to_numpy(float)
@@ -1586,8 +1586,8 @@ class TestRegGlmDiscreteBetaAndHurdleFixtures:
         x_ig = sm.add_constant(ig[:5000, 1:], prepend=False)
         so_ig = so.reg.fit_glm(x_ig, y_ig, family="inverse_gaussian")
         sm_ig = sm.GLM(y_ig, x_ig, family=sm.families.InverseGaussian()).fit()
-        _assert_close(so_ig["coefficients"], sm_ig.params, rtol=1e-11, atol=1e-11)
-        _assert_close(so_ig["deviance"], sm_ig.deviance, rtol=1e-11, atol=1e-11)
+        _assert_close(so_ig.coefficients, sm_ig.params, rtol=1e-11, atol=1e-11)
+        _assert_close(so_ig.deviance, sm_ig.deviance, rtol=1e-11, atol=1e-11)
 
         # 5. results_tweedie_aweights_nonrobust.csv (6366 obs x 4 residual types vs R)
         rrw = _load_py_module(gm / "res_R_var_weight.py", "sm_res_r_var_weight")
@@ -1602,13 +1602,13 @@ class TestRegGlmDiscreteBetaAndHurdleFixtures:
         so_tw = so.reg.fit_glm(
             x_tw, y_tw, family="tweedie", link="log", tweedie_power=1.55, prior_weights=aw
         )
-        _assert_close(so_tw["coefficients"], ref_tw.params, rtol=1e-8, atol=1e-8)
-        _assert_close(so_tw["std_errors"], ref_tw.bse, rtol=1e-8, atol=1e-8)
-        _assert_close(so_tw["deviance"], ref_tw.deviance, rtol=1e-8, atol=1e-5)
-        _assert_close(y_tw - so_tw["mu"], tw_csv[:, 0], rtol=1e-6, atol=1e-6)
-        _assert_close(so_tw["pearson_residuals"], tw_csv[:, 1], rtol=1e-6, atol=1e-6)
-        _assert_close(so_tw["deviance_residuals"], tw_csv[:, 2], rtol=1e-6, atol=1e-6)
-        _assert_close(so_tw["working_residuals"], tw_csv[:, 3], rtol=1e-6, atol=1e-6)
+        _assert_close(so_tw.coefficients, ref_tw.params, rtol=1e-8, atol=1e-8)
+        _assert_close(so_tw.std_errors, ref_tw.bse, rtol=1e-8, atol=1e-8)
+        _assert_close(so_tw.deviance, ref_tw.deviance, rtol=1e-8, atol=1e-5)
+        _assert_close(y_tw - so_tw.mu, tw_csv[:, 0], rtol=1e-6, atol=1e-6)
+        _assert_close(so_tw.pearson_residuals, tw_csv[:, 1], rtol=1e-6, atol=1e-6)
+        _assert_close(so_tw.deviance_residuals, tw_csv[:, 2], rtol=1e-6, atol=1e-6)
+        _assert_close(so_tw.working_residuals, tw_csv[:, 3], rtol=1e-6, atol=1e-6)
 
     def test_fit_penalized_logit_on_enet_binomial_vs_sklearn_and_kkt(self) -> None:
         eb = np.loadtxt(_sm_root() / "genmod/tests/results/enet_binomial.csv", delimiter=",")
@@ -1817,10 +1817,10 @@ class TestRegGlmDiscreteBetaAndHurdleFixtures:
         sm_sh = sm.GLM(y_sh, x_sh, family=sm.families.Poisson(), offset=off_sh).fit(
             cov_type="cluster", cov_kwds={"groups": g_sh, "use_correction": True}
         )
-        _assert_close(so_sh["coefficients"], sm_sh.params, rtol=1e-11, atol=1e-11)
-        _assert_close(so_sh["std_errors"], sm_sh.bse, rtol=1e-11, atol=1e-11)
+        _assert_close(so_sh.coefficients, sm_sh.params, rtol=1e-11, atol=1e-11)
+        _assert_close(so_sh.std_errors, sm_sh.bse, rtol=1e-11, atol=1e-11)
         _assert_close(
-            so_sh["predicted_mean"],
+            so_sh.predicted_mean,
             sm_sh.predict(x_sh[:5], offset=off_sh[:5]),
             rtol=1e-11,
             atol=1e-11,
@@ -2181,7 +2181,7 @@ class TestRegNonparametricGamDiagnosticsAndMass:
         y_hills = np.asarray(r_data["hills_y"], dtype=float)
         ols_hills = so.reg.fit_ols(x_hills, y_hills)
         rlm_hills = so.reg.fit_rlm(x_hills, y_hills, norm="huber", scale_estimator="mad")
-        _assert_close(ols_hills["coefficients"], r_data["hills_ols"], rtol=1e-11, atol=1e-11)
+        _assert_close(ols_hills.coefficients, r_data["hills_ols"], rtol=1e-11, atol=1e-11)
         _assert_close(rlm_hills["coefficients"], r_data["hills_rlm"], rtol=1e-4, atol=1e-4)
 
         # 2. MASS::quine -> NB2 Negative Binomial MLE
@@ -2202,11 +2202,11 @@ class TestRegNonparametricGamDiagnosticsAndMass:
         x_c = np.asarray(r_data["cpus_x"], dtype=float)
         y_c = np.asarray(r_data["cpus_y"], dtype=float)
         ols_c = so.reg.fit_ols(x_c, y_c)
-        _assert_close(ols_c["coefficients"], r_data["cpus_coef"], rtol=1e-10, atol=1e-10)
-        _assert_close(ols_c["r_squared"], r_data["cpus_r2"], rtol=1e-11, atol=1e-11)
+        _assert_close(ols_c.coefficients, r_data["cpus_coef"], rtol=1e-10, atol=1e-10)
+        _assert_close(ols_c.r_squared, r_data["cpus_r2"], rtol=1e-11, atol=1e-11)
 
         # 5. MASS::bacteria -> Binomial Logistic GLM
         x_b = np.asarray(r_data["bact_x"], dtype=float)
         y_b = np.asarray(r_data["bact_y"], dtype=float)
         glm_b = so.reg.fit_glm(x_b, y_b, family="binomial", link="logit")
-        _assert_close(glm_b["coefficients"], r_data["bact_coef"], rtol=1e-8, atol=1e-8)
+        _assert_close(glm_b.coefficients, r_data["bact_coef"], rtol=1e-8, atol=1e-8)

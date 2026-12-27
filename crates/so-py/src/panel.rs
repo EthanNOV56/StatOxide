@@ -10,13 +10,15 @@
 //! Borusyak–Jaravel–Spiess / Event Study / HonestDiD), Synthetic Control
 //! (SCM / Synthetic DiD / Ridge-Augmented SCM), and Sharp/Fuzzy RDD + CJM density test.
 
-use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use std::sync::Arc;
+
+use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
-use so_core::{HypothesisTest, MissingPolicy};
+use so_core::{HypothesisTest, MissingPolicy, Table};
 use so_formula::Formula;
-use so_linalg::col_to_vec;
+use so_linalg::{Mat, col_to_vec, mat_vec_mul, validate_finite_mat};
 use so_panel::{
     AttGtCell, AugSynthConfig, AugSynthFit, AugmentedSynth, BetweenModel, BorusyakConfig,
     BorusyakFit, BorusyakImputation, CallawaySantAnna, CallawaySantAnnaConfig, CallawaySantAnnaFit,
@@ -36,8 +38,11 @@ use so_panel::{
 use crate::arrow_bridge::extract_table;
 use crate::numpy_bridge::{
     Array1F64, Array2F64, extract_cluster_ways, extract_design_2d, extract_usize_vec,
-    mat_to_pyarray2, reject_numpy_masked, vec_bool_to_pyarray1, vec_f64_to_pyarray1,
-    vec_usize_to_pyarray1,
+    mat_to_pyarray2, reject_numpy_masked, vec_f64_to_pyarray1, vec_usize_to_pyarray1,
+};
+use crate::result_common::{
+    PyRichFit, PySummaryTable, compute_confint_matrix, extract_opt_usize_no_bool,
+    predictor_only_encoding, weight_kind_label,
 };
 use crate::{
     conf_int_to_dict, conf_ints_to_pylist, hypothesis_test_to_dict, parse_deferred_clusters,
@@ -574,20 +579,20 @@ fn extract_system_equations<'py>(
 
 fn fe_ols_fit_to_dict<'py>(
     py: Python<'py>,
-    fit: FeOlsFit,
-    wald_test: Option<HypothesisTest>,
+    fit: &FeOlsFit,
+    wald_test: Option<&HypothesisTest>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let summary_md = fit.summary().to_markdown();
     let vcov_label = fit.vcov_kind.to_string();
     let out = PyDict::new(py);
-    out.set_item("coefficients", vec_f64_to_pyarray1(py, fit.coefficients))?;
+    out.set_item("coefficients", PyArray1::from_slice(py, &fit.coefficients))?;
     out.set_item("vcov", mat_to_pyarray2(py, fit.vcov.as_ref())?)?;
     out.set_item("vcov_kind", vcov_label)?;
-    out.set_item("std_errors", vec_f64_to_pyarray1(py, fit.std_errors))?;
-    out.set_item("t_values", vec_f64_to_pyarray1(py, fit.t_values))?;
-    out.set_item("p_values", vec_f64_to_pyarray1(py, fit.p_values))?;
+    out.set_item("std_errors", PyArray1::from_slice(py, &fit.std_errors))?;
+    out.set_item("t_values", PyArray1::from_slice(py, &fit.t_values))?;
+    out.set_item("p_values", PyArray1::from_slice(py, &fit.p_values))?;
     out.set_item("conf_int", conf_ints_to_pylist(py, &fit.conf_int)?)?;
-    out.set_item("residuals", vec_f64_to_pyarray1(py, fit.residuals))?;
+    out.set_item("residuals", PyArray1::from_slice(py, &fit.residuals))?;
     out.set_item("rss", fit.rss)?;
     out.set_item("sigma", fit.sigma)?;
     out.set_item("within_r2", fit.within_r2)?;
@@ -598,23 +603,439 @@ fn fe_ols_fit_to_dict<'py>(
     out.set_item("n_obs_input", fit.n_obs_input)?;
     out.set_item("n_obs", fit.n_obs)?;
     out.set_item("n_singletons_dropped", fit.n_singletons_dropped)?;
-    out.set_item("active_mask", vec_bool_to_pyarray1(py, fit.active_mask))?;
+    out.set_item("active_mask", PyArray1::from_slice(py, &fit.active_mask))?;
     out.set_item("rank", fit.rank)?;
     out.set_item("absorbed_dof", fit.absorbed_dof)?;
     out.set_item(
         "fe_group_counts",
-        vec_usize_to_pyarray1(py, fit.fe_group_counts)?,
+        vec_usize_to_pyarray1(py, fit.fe_group_counts.clone())?,
     )?;
     out.set_item("connected_components", fit.connected_components)?;
     out.set_item("df_resid", fit.df_resid)?;
     out.set_item("df_t", fit.df_t)?;
-    out.set_item("col_names", fit.col_names)?;
+    out.set_item(
+        "n_eff",
+        if fit.n_eff > 0.0 {
+            fit.n_eff
+        } else {
+            fit.n_obs as f64
+        },
+    )?;
+    out.set_item("weight_kind", weight_kind_label(fit.weight_kind))?;
+    out.set_item("col_names", fit.col_names.clone())?;
     out.set_item("summary", summary_md)?;
     match wald_test {
-        Some(ht) => out.set_item("wald_test", hypothesis_test_to_dict(py, ht)?)?,
+        Some(ht) => out.set_item("wald_test", hypothesis_test_to_dict(py, ht.clone())?)?,
         None => out.set_item("wald_test", py.None())?,
     }
     Ok(out)
+}
+
+enum PanelPredInput<'py> {
+    Matrix(Array2F64<'py>),
+    Table(Table),
+}
+
+fn extract_panel_pred_input<'py>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+) -> PyResult<PanelPredInput<'py>> {
+    if let Ok(m) = extract_design_2d(obj) {
+        return Ok(PanelPredInput::Matrix(m));
+    }
+    let tbl = extract_table(py, obj)?;
+    Ok(PanelPredInput::Table(tbl))
+}
+
+/// Frozen multi-way HDFE Panel OLS / WLS result handle returned by `fit_fe_ols`,
+/// `fit_fe_ols_formula`, `fit_fe_ols_multi`, and `PreparedFeOls.fit_outcome(s)`.
+#[pyclass(frozen, name = "FeOlsResult", module = "statoxide.panel")]
+struct PyFeOlsResult {
+    fit: FeOlsFit,
+    wald_test: Option<HypothesisTest>,
+}
+
+impl PyRichFit for PyFeOlsResult {
+    fn summary_table(&self) -> so_core::SummaryTable {
+        self.fit.summary()
+    }
+
+    fn fit_diagnostics(&self) -> so_core::FitDiagnostics {
+        self.fit.diagnostics()
+    }
+
+    fn term_names(&self) -> &[String] {
+        &self.fit.col_names
+    }
+
+    fn coefficients_slice(&self) -> &[f64] {
+        &self.fit.coefficients
+    }
+
+    fn std_errors_slice(&self) -> &[f64] {
+        &self.fit.std_errors
+    }
+
+    fn statistics_slice(&self) -> &[f64] {
+        &self.fit.t_values
+    }
+
+    fn p_values_slice(&self) -> &[f64] {
+        &self.fit.p_values
+    }
+
+    fn inference_df(&self) -> Option<f64> {
+        Some(self.fit.df_t)
+    }
+
+    fn extra_glance_fields<'py>(&self, _py: Python<'py>, out: &Bound<'py, PyDict>) -> PyResult<()> {
+        out.set_item("sigma", self.fit.sigma)?;
+        out.set_item("rss", self.fit.rss)?;
+        out.set_item("within_r2", self.fit.within_r2)?;
+        out.set_item("adj_within_r2", self.fit.adj_within_r2)?;
+        out.set_item("overall_r2", self.fit.overall_r2)?;
+        out.set_item("f_statistic", self.fit.f_statistic)?;
+        out.set_item("f_p_value", self.fit.f_p_value)?;
+        out.set_item("absorbed_dof", self.fit.absorbed_dof)?;
+        out.set_item("n_singletons_dropped", self.fit.n_singletons_dropped)?;
+        out.set_item("df_t", self.fit.df_t)?;
+        out.set_item("vcov_kind", self.fit.vcov_kind.to_string())?;
+        Ok(())
+    }
+}
+
+impl PyFeOlsResult {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared refit-free covariance helper for FeOlsResult.vcov and FeOlsResult.confint"
+    )]
+    fn compute_vcov_and_df(
+        &self,
+        py: Python<'_>,
+        vcov_kind: Option<&str>,
+        clusters: Option<&Bound<'_, PyAny>>,
+        max_lags: Option<usize>,
+        kernel: &str,
+        small_sample_correction: Option<bool>,
+        time_ids: Option<&Bound<'_, PyAny>>,
+        clip_psd: bool,
+    ) -> PyResult<(Mat<f64>, f64)> {
+        let Some(kind_str) = vcov_kind else {
+            if clusters.is_some()
+                || max_lags.is_some()
+                || time_ids.is_some()
+                || small_sample_correction.is_some()
+            {
+                return Err(PyValueError::new_err(
+                    "clusters, max_lags, time_ids, and small_sample_correction require `vcov_kind` to be specified",
+                ));
+            }
+            return Ok((self.fit.vcov.clone(), self.fit.df_t));
+        };
+        let spec = parse_panel_vcov(
+            kind_str,
+            clusters,
+            time_ids,
+            max_lags,
+            kernel,
+            small_sample_correction.unwrap_or(true),
+            clip_psd,
+        )?;
+        py.detach(|| self.fit.recompute_vcov(&spec))
+            .map_err(so_err_to_py)
+    }
+}
+
+#[pymethods]
+impl PyFeOlsResult {
+    #[getter]
+    fn coefficients<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.coefficients)
+    }
+    #[getter]
+    fn vcov_kind(&self) -> String {
+        self.fit.vcov_kind.to_string()
+    }
+    #[getter]
+    fn std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.std_errors)
+    }
+    #[getter]
+    fn t_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.t_values)
+    }
+    #[getter]
+    fn p_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.p_values)
+    }
+    #[getter]
+    fn conf_int<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        conf_ints_to_pylist(py, &self.fit.conf_int)
+    }
+    #[getter]
+    fn residuals<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.residuals)
+    }
+    #[getter]
+    fn rss(&self) -> f64 {
+        self.fit.rss
+    }
+    #[getter]
+    fn sigma(&self) -> f64 {
+        self.fit.sigma
+    }
+    #[getter]
+    fn within_r2(&self) -> f64 {
+        self.fit.within_r2
+    }
+    #[getter]
+    fn adj_within_r2(&self) -> f64 {
+        self.fit.adj_within_r2
+    }
+    #[getter]
+    fn overall_r2(&self) -> f64 {
+        self.fit.overall_r2
+    }
+    #[getter]
+    fn f_statistic(&self) -> f64 {
+        self.fit.f_statistic
+    }
+    #[getter]
+    fn f_p_value(&self) -> f64 {
+        self.fit.f_p_value
+    }
+    #[getter]
+    fn n_obs_input(&self) -> usize {
+        self.fit.n_obs_input
+    }
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.fit.n_obs
+    }
+    #[getter]
+    fn n_singletons_dropped(&self) -> usize {
+        self.fit.n_singletons_dropped
+    }
+    #[getter]
+    fn active_mask<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<bool>> {
+        PyArray1::from_slice(py, &self.fit.active_mask)
+    }
+    #[getter]
+    fn rank(&self) -> usize {
+        self.fit.rank
+    }
+    #[getter]
+    fn absorbed_dof(&self) -> usize {
+        self.fit.absorbed_dof
+    }
+    #[getter]
+    fn fe_group_counts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.fit.fe_group_counts.clone())
+    }
+    #[getter]
+    fn connected_components(&self) -> usize {
+        self.fit.connected_components
+    }
+    #[getter]
+    fn df_resid(&self) -> f64 {
+        self.fit.df_resid
+    }
+    #[getter]
+    fn df_t(&self) -> f64 {
+        self.fit.df_t
+    }
+    #[getter]
+    fn n_eff(&self) -> f64 {
+        if self.fit.n_eff > 0.0 {
+            self.fit.n_eff
+        } else {
+            self.fit.n_obs as f64
+        }
+    }
+    #[getter]
+    fn weight_kind(&self) -> &'static str {
+        weight_kind_label(self.fit.weight_kind)
+    }
+    #[getter]
+    fn col_names(&self) -> Vec<String> {
+        self.fit.col_names.clone()
+    }
+    #[getter]
+    fn wald_test<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.wald_test {
+            Some(ht) => Ok(hypothesis_test_to_dict(py, ht.clone())?.into_any()),
+            None => Ok(py.None().into_bound(py)),
+        }
+    }
+
+    /// Return a structured [`SummaryTable`] of HDFE panel estimation results.
+    fn summary(&self) -> PySummaryTable {
+        self.build_summary()
+    }
+
+    /// Return the parameter covariance matrix, optionally recomputing an alternative
+    /// HC/Cluster/HAC/Driscoll-Kraay covariance on the demeaned design without refitting HDFE.
+    #[pyo3(signature = (vcov_kind = None, clusters = None, max_lags = None, kernel = "bartlett", small_sample_correction = None, time_ids = None, clip_psd = true))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches refit-free panel covariance override surface"
+    )]
+    fn vcov<'py>(
+        &self,
+        py: Python<'py>,
+        vcov_kind: Option<&str>,
+        clusters: Option<&Bound<'py, PyAny>>,
+        max_lags: Option<&Bound<'py, PyAny>>,
+        kernel: &str,
+        small_sample_correction: Option<bool>,
+        time_ids: Option<&Bound<'py, PyAny>>,
+        clip_psd: bool,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let max_lags_val = extract_opt_usize_no_bool(max_lags, "max_lags")?;
+        let (mat, _) = self.compute_vcov_and_df(
+            py,
+            vcov_kind,
+            clusters,
+            max_lags_val,
+            kernel,
+            small_sample_correction,
+            time_ids,
+            clip_psd,
+        )?;
+        mat_to_pyarray2(py, mat.as_ref())
+    }
+
+    /// Return a `(p, 2)` array of Student-t confidence intervals `[lower, upper]` at coverage `level`.
+    #[pyo3(signature = (level = 0.95, vcov_kind = None, clusters = None, max_lags = None, kernel = "bartlett", small_sample_correction = None, time_ids = None, clip_psd = true))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches refit-free panel confidence interval override surface"
+    )]
+    fn confint<'py>(
+        &self,
+        py: Python<'py>,
+        level: f64,
+        vcov_kind: Option<&str>,
+        clusters: Option<&Bound<'py, PyAny>>,
+        max_lags: Option<&Bound<'py, PyAny>>,
+        kernel: &str,
+        small_sample_correction: Option<bool>,
+        time_ids: Option<&Bound<'py, PyAny>>,
+        clip_psd: bool,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let max_lags_val = extract_opt_usize_no_bool(max_lags, "max_lags")?;
+        let se_owned: Vec<f64>;
+        let (se_slice, df_t): (&[f64], f64) = if vcov_kind.is_some()
+            || clusters.is_some()
+            || max_lags_val.is_some()
+            || time_ids.is_some()
+            || small_sample_correction.is_some()
+        {
+            let (vmat, df) = self.compute_vcov_and_df(
+                py,
+                vcov_kind,
+                clusters,
+                max_lags_val,
+                kernel,
+                small_sample_correction,
+                time_ids,
+                clip_psd,
+            )?;
+            se_owned = (0..vmat.nrows())
+                .map(|j| vmat[(j, j)].max(0.0).sqrt())
+                .collect();
+            (&se_owned, df)
+        } else {
+            (&self.fit.std_errors, self.fit.df_t)
+        };
+        let ci = compute_confint_matrix(&self.fit.coefficients, se_slice, Some(df_t), level)
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, ci.as_ref())
+    }
+
+    /// Predict the linear predictor `X @ coef` from a 2D array or formula table.
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let pred_in = extract_panel_pred_input(py, x_new)?;
+        let pred_ref = match &pred_in {
+            PanelPredInput::Matrix(m) => Ok(m.as_mat_ref()?),
+            PanelPredInput::Table(t) => Err(t),
+        };
+        let preds = py
+            .detach(|| -> so_core::SoResult<Vec<f64>> {
+                let p = self.fit.coefficients.len();
+                match pred_ref {
+                    Ok(xm) => {
+                        if xm.ncols() != p {
+                            return Err(so_core::SoError::DimensionMismatch {
+                                context: "FeOlsResult.predict columns".to_owned(),
+                                expected: p,
+                                actual: xm.ncols(),
+                            });
+                        }
+                        validate_finite_mat("x_new", xm)?;
+                        mat_vec_mul(xm, &self.fit.coefficients)
+                    }
+                    Err(tbl) => {
+                        let enc = self.fit.encoding.as_ref().ok_or_else(|| {
+                            so_core::SoError::UnsupportedOperation(
+                                "FeOlsResult.predict on a table/DataFrame requires a model fit via `fit_fe_ols_formula`"
+                                    .to_owned(),
+                            )
+                        })?;
+                        let pred_enc = predictor_only_encoding(enc, false, false);
+                        let dm_new =
+                            pred_enc.transform_with_policy(&tbl.as_view(), MissingPolicy::Raise)?;
+                        mat_vec_mul(dm_new.x.as_ref(), &self.fit.coefficients)
+                    }
+                }
+            })
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, preds))
+    }
+
+    #[pyo3(signature = (conf_int = false, level = 0.95))]
+    fn tidy<'py>(
+        &self,
+        py: Python<'py>,
+        conf_int: bool,
+        level: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.build_tidy(py, conf_int, level)
+    }
+
+    fn glance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.build_glance(py)
+    }
+
+    fn to_polars<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.build_to_polars(py)
+    }
+
+    fn to_pandas<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.build_to_pandas(py)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        fe_ols_fit_to_dict(py, &self.fit, self.wald_test.as_ref())
+    }
+
+    fn __str__(&self) -> String {
+        self.fit.summary().to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FeOlsResult(n_obs={}, n_params={}, absorbed_dof={}, within_r2={:.4})",
+            self.fit.n_obs,
+            self.fit.coefficients.len(),
+            self.fit.absorbed_dof,
+            self.fit.within_r2,
+        )
+    }
 }
 
 fn re_fit_to_dict<'py>(py: Python<'py>, fit: RandomEffectsFit) -> PyResult<Bound<'py, PyDict>> {
@@ -728,47 +1149,41 @@ fn dynamic_panel_fit_to_dict<'py>(
     Ok(out)
 }
 
-fn iv_diagnostics_to_dict<'py>(py: Python<'py>, d: IvDiagnostics) -> PyResult<Bound<'py, PyDict>> {
+fn iv_diagnostics_to_dict<'py>(py: Python<'py>, d: &IvDiagnostics) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
-    out.set_item("first_stage_f", vec_f64_to_pyarray1(py, d.first_stage_f))?;
+    out.set_item("first_stage_f", PyArray1::from_slice(py, &d.first_stage_f))?;
     out.set_item(
         "first_stage_p_values",
-        vec_f64_to_pyarray1(py, d.first_stage_p_values),
+        PyArray1::from_slice(py, &d.first_stage_p_values),
     )?;
     out.set_item("cragg_donald_f", d.cragg_donald_f)?;
     out.set_item("kleibergen_paap_rk_f", d.kleibergen_paap_rk_f)?;
     out.set_item(
         "anderson_rubin_test",
-        hypothesis_test_to_dict(py, d.anderson_rubin_test)?,
+        hypothesis_test_to_dict(py, d.anderson_rubin_test.clone())?,
     )?;
     match d.anderson_rubin_ci {
         Some(ci) => out.set_item("anderson_rubin_ci", conf_int_to_dict(py, ci)?)?,
         None => out.set_item("anderson_rubin_ci", py.None())?,
     }
     out.set_item("anderson_rubin_ci_unbounded", d.anderson_rubin_ci_unbounded)?;
-    match d.overid_test {
-        Some(ht) => out.set_item("overid_test", hypothesis_test_to_dict(py, ht)?)?,
+    match &d.overid_test {
+        Some(ht) => out.set_item("overid_test", hypothesis_test_to_dict(py, ht.clone())?)?,
         None => out.set_item("overid_test", py.None())?,
     }
-    match d.centered_j_test {
-        Some(ht) => out.set_item("centered_j_test", hypothesis_test_to_dict(py, ht)?)?,
+    match &d.centered_j_test {
+        Some(ht) => out.set_item("centered_j_test", hypothesis_test_to_dict(py, ht.clone())?)?,
         None => out.set_item("centered_j_test", py.None())?,
     }
     out.set_item(
         "endogeneity_test",
-        hypothesis_test_to_dict(py, d.endogeneity_test)?,
+        hypothesis_test_to_dict(py, d.endogeneity_test.clone())?,
     )?;
     Ok(out)
 }
 
-fn iv_fit_to_dict<'py>(
-    py: Python<'py>,
-    fit: IvFit,
-    wald_test: Option<HypothesisTest>,
-) -> PyResult<Bound<'py, PyDict>> {
-    let summary_md = fit.summary().to_markdown();
-    let vcov_label = fit.vcov_kind.to_string();
-    let est_label = match fit.estimator {
+fn iv_estimator_label(est: IvEstimator) -> String {
+    match est {
         IvEstimator::TwoSls => "2sls".to_owned(),
         IvEstimator::Liml => "liml".to_owned(),
         IvEstimator::Fuller(a) => format!("fuller({a})"),
@@ -776,22 +1191,32 @@ fn iv_fit_to_dict<'py>(
         IvEstimator::Cue => "cue".to_owned(),
         IvEstimator::Jive => "jive".to_owned(),
         IvEstimator::Ujive => "ujive".to_owned(),
-    };
+    }
+}
+
+fn iv_fit_to_dict<'py>(
+    py: Python<'py>,
+    fit: &IvFit,
+    wald_test: Option<&HypothesisTest>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let summary_md = fit.summary().to_markdown();
+    let vcov_label = fit.vcov_kind.to_string();
+    let est_label = iv_estimator_label(fit.estimator);
     let out = PyDict::new(py);
-    out.set_item("coefficients", vec_f64_to_pyarray1(py, fit.coefficients))?;
+    out.set_item("coefficients", PyArray1::from_slice(py, &fit.coefficients))?;
     out.set_item("vcov", mat_to_pyarray2(py, fit.vcov.as_ref())?)?;
     out.set_item("vcov_kind", vcov_label)?;
-    out.set_item("std_errors", vec_f64_to_pyarray1(py, fit.std_errors))?;
-    out.set_item("statistics", vec_f64_to_pyarray1(py, fit.statistics))?;
-    out.set_item("p_values", vec_f64_to_pyarray1(py, fit.p_values))?;
+    out.set_item("std_errors", PyArray1::from_slice(py, &fit.std_errors))?;
+    out.set_item("statistics", PyArray1::from_slice(py, &fit.statistics))?;
+    out.set_item("p_values", PyArray1::from_slice(py, &fit.p_values))?;
     out.set_item("conf_int", conf_ints_to_pylist(py, &fit.conf_int)?)?;
-    out.set_item("residuals", vec_f64_to_pyarray1(py, fit.residuals))?;
+    out.set_item("residuals", PyArray1::from_slice(py, &fit.residuals))?;
     out.set_item("rss", fit.rss)?;
     out.set_item("sigma", fit.sigma)?;
     out.set_item("r_squared", fit.r_squared)?;
     out.set_item("kappa", fit.kappa)?;
     out.set_item("gmm_objective", fit.gmm_objective)?;
-    out.set_item("diagnostics", iv_diagnostics_to_dict(py, fit.diagnostics)?)?;
+    out.set_item("diagnostics", iv_diagnostics_to_dict(py, &fit.diagnostics)?)?;
     out.set_item("estimator", est_label)?;
     out.set_item("n_obs", fit.n_obs)?;
     out.set_item("n_singletons_dropped", fit.n_singletons_dropped)?;
@@ -800,13 +1225,389 @@ fn iv_fit_to_dict<'py>(
     out.set_item("n_endog", fit.n_endog)?;
     out.set_item("n_excl_instruments", fit.n_excl_instruments)?;
     out.set_item("df_resid", fit.df_resid)?;
-    out.set_item("col_names", fit.col_names)?;
+    out.set_item(
+        "n_obs_raw",
+        if fit.n_obs_raw > 0 {
+            fit.n_obs_raw
+        } else {
+            fit.n_obs
+        },
+    )?;
+    out.set_item(
+        "n_eff",
+        if fit.n_eff > 0.0 {
+            fit.n_eff
+        } else {
+            fit.n_obs as f64
+        },
+    )?;
+    out.set_item("weight_kind", weight_kind_label(fit.weight_kind))?;
+    out.set_item("col_names", fit.col_names.clone())?;
     out.set_item("summary", summary_md)?;
     match wald_test {
-        Some(ht) => out.set_item("wald_test", hypothesis_test_to_dict(py, ht)?)?,
+        Some(ht) => out.set_item("wald_test", hypothesis_test_to_dict(py, ht.clone())?)?,
         None => out.set_item("wald_test", py.None())?,
     }
     Ok(out)
+}
+
+/// Frozen Instrumental Variables result handle returned by `fit_iv` and `fit_iv_formula`.
+#[pyclass(frozen, name = "IvResult", module = "statoxide.panel")]
+struct PyIvResult {
+    fit: IvFit,
+    wald_test: Option<HypothesisTest>,
+}
+
+impl PyRichFit for PyIvResult {
+    fn summary_table(&self) -> so_core::SummaryTable {
+        self.fit.summary()
+    }
+
+    fn fit_diagnostics(&self) -> so_core::FitDiagnostics {
+        self.fit.diagnostics()
+    }
+
+    fn term_names(&self) -> &[String] {
+        &self.fit.col_names
+    }
+
+    fn coefficients_slice(&self) -> &[f64] {
+        &self.fit.coefficients
+    }
+
+    fn std_errors_slice(&self) -> &[f64] {
+        &self.fit.std_errors
+    }
+
+    fn statistics_slice(&self) -> &[f64] {
+        &self.fit.statistics
+    }
+
+    fn p_values_slice(&self) -> &[f64] {
+        &self.fit.p_values
+    }
+
+    fn inference_df(&self) -> Option<f64> {
+        self.fit.df_t
+    }
+
+    fn extra_glance_fields<'py>(&self, _py: Python<'py>, out: &Bound<'py, PyDict>) -> PyResult<()> {
+        out.set_item("sigma", self.fit.sigma)?;
+        out.set_item("rss", self.fit.rss)?;
+        out.set_item("estimator", iv_estimator_label(self.fit.estimator))?;
+        out.set_item("absorbed_dof", self.fit.absorbed_dof)?;
+        out.set_item("n_exog", self.fit.n_exog)?;
+        out.set_item("n_endog", self.fit.n_endog)?;
+        out.set_item("n_excl_instruments", self.fit.n_excl_instruments)?;
+        out.set_item("cragg_donald_f", self.fit.diagnostics.cragg_donald_f)?;
+        out.set_item(
+            "kleibergen_paap_rk_f",
+            self.fit.diagnostics.kleibergen_paap_rk_f,
+        )?;
+        out.set_item("vcov_kind", self.fit.vcov_kind.to_string())?;
+        Ok(())
+    }
+}
+
+#[pymethods]
+impl PyIvResult {
+    #[getter]
+    fn coefficients<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.coefficients)
+    }
+    #[getter]
+    fn vcov_kind(&self) -> String {
+        self.fit.vcov_kind.to_string()
+    }
+    #[getter]
+    fn std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.std_errors)
+    }
+    #[getter]
+    fn statistics<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.statistics)
+    }
+    #[getter]
+    fn p_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.p_values)
+    }
+    #[getter]
+    fn conf_int<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        conf_ints_to_pylist(py, &self.fit.conf_int)
+    }
+    #[getter]
+    fn residuals<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.residuals)
+    }
+    #[getter]
+    fn rss(&self) -> f64 {
+        self.fit.rss
+    }
+    #[getter]
+    fn sigma(&self) -> f64 {
+        self.fit.sigma
+    }
+    #[getter]
+    fn r_squared(&self) -> f64 {
+        self.fit.r_squared
+    }
+    #[getter]
+    fn kappa(&self) -> Option<f64> {
+        self.fit.kappa
+    }
+    #[getter]
+    fn gmm_objective(&self) -> Option<f64> {
+        self.fit.gmm_objective
+    }
+    #[getter]
+    fn diagnostics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        iv_diagnostics_to_dict(py, &self.fit.diagnostics)
+    }
+    #[getter]
+    fn estimator(&self) -> String {
+        iv_estimator_label(self.fit.estimator)
+    }
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.fit.n_obs
+    }
+    #[getter]
+    fn n_obs_raw(&self) -> usize {
+        if self.fit.n_obs_raw > 0 {
+            self.fit.n_obs_raw
+        } else {
+            self.fit.n_obs
+        }
+    }
+    #[getter]
+    fn n_eff(&self) -> f64 {
+        if self.fit.n_eff > 0.0 {
+            self.fit.n_eff
+        } else {
+            self.fit.n_obs as f64
+        }
+    }
+    #[getter]
+    fn weight_kind(&self) -> &'static str {
+        weight_kind_label(self.fit.weight_kind)
+    }
+    #[getter]
+    fn n_singletons_dropped(&self) -> usize {
+        self.fit.n_singletons_dropped
+    }
+    #[getter]
+    fn absorbed_dof(&self) -> usize {
+        self.fit.absorbed_dof
+    }
+    #[getter]
+    fn n_exog(&self) -> usize {
+        self.fit.n_exog
+    }
+    #[getter]
+    fn n_endog(&self) -> usize {
+        self.fit.n_endog
+    }
+    #[getter]
+    fn n_excl_instruments(&self) -> usize {
+        self.fit.n_excl_instruments
+    }
+    #[getter]
+    fn df_resid(&self) -> f64 {
+        self.fit.df_resid
+    }
+    #[getter]
+    fn col_names(&self) -> Vec<String> {
+        self.fit.col_names.clone()
+    }
+    #[getter]
+    fn wald_test<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.wald_test {
+            Some(ht) => Ok(hypothesis_test_to_dict(py, ht.clone())?.into_any()),
+            None => Ok(py.None().into_bound(py)),
+        }
+    }
+
+    /// Return a structured [`SummaryTable`] of IV estimation results and weak-IV diagnostics.
+    fn summary(&self) -> PySummaryTable {
+        self.build_summary()
+    }
+
+    /// Return the stored IV parameter covariance matrix.
+    ///
+    /// Rejects refit-required covariance overrides cleanly with `ValueError`.
+    #[pyo3(signature = (vcov_kind = None))]
+    fn vcov<'py>(
+        &self,
+        py: Python<'py>,
+        vcov_kind: Option<&str>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        if let Some(kind) = vcov_kind {
+            return Err(PyValueError::new_err(format!(
+                "refit-free vcov(vcov_kind={kind:?}) is not supported on IV fits; pass `vcov` to `fit_iv` / `fit_iv_formula` directly"
+            )));
+        }
+        mat_to_pyarray2(py, self.fit.vcov.as_ref())
+    }
+
+    /// Return a `(p, 2)` array of confidence intervals `[lower, upper]` at coverage `level`.
+    #[pyo3(signature = (level = 0.95))]
+    fn confint<'py>(&self, py: Python<'py>, level: f64) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let ci = compute_confint_matrix(
+            &self.fit.coefficients,
+            &self.fit.std_errors,
+            self.inference_df(),
+            level,
+        )
+        .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, ci.as_ref())
+    }
+
+    /// Predict structural linear responses `X_exog @ beta_exog + X_endog @ beta_endog`.
+    #[pyo3(signature = (x_exog, x_endog = None))]
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_exog: &Bound<'py, PyAny>,
+        x_endog: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        if let Some(endog_obj) = x_endog {
+            let ex_h = extract_design_2d(x_exog)?;
+            let en_h = extract_design_2d(endog_obj)?;
+            let ex_ref = ex_h.as_mat_ref()?;
+            let en_ref = en_h.as_mat_ref()?;
+            let preds = py
+                .detach(|| -> so_core::SoResult<Vec<f64>> {
+                    if ex_ref.ncols() != self.fit.n_exog {
+                        return Err(so_core::SoError::DimensionMismatch {
+                            context: "IvResult.predict x_exog columns".to_owned(),
+                            expected: self.fit.n_exog,
+                            actual: ex_ref.ncols(),
+                        });
+                    }
+                    if en_ref.ncols() != self.fit.n_endog {
+                        return Err(so_core::SoError::DimensionMismatch {
+                            context: "IvResult.predict x_endog columns".to_owned(),
+                            expected: self.fit.n_endog,
+                            actual: en_ref.ncols(),
+                        });
+                    }
+                    if ex_ref.nrows() != en_ref.nrows() {
+                        return Err(so_core::SoError::DimensionMismatch {
+                            context: "IvResult.predict row count".to_owned(),
+                            expected: ex_ref.nrows(),
+                            actual: en_ref.nrows(),
+                        });
+                    }
+                    validate_finite_mat("x_exog", ex_ref)?;
+                    validate_finite_mat("x_endog", en_ref)?;
+                    let b_ex = &self.fit.coefficients[..self.fit.n_exog];
+                    let b_en = &self.fit.coefficients[self.fit.n_exog..];
+                    let mut out = mat_vec_mul(ex_ref, b_ex)?;
+                    let p_en = mat_vec_mul(en_ref, b_en)?;
+                    for (slot, v) in out.iter_mut().zip(p_en) {
+                        *slot += v;
+                    }
+                    Ok(out)
+                })
+                .map_err(so_err_to_py)?;
+            return Ok(vec_f64_to_pyarray1(py, preds));
+        }
+
+        let pred_in = extract_panel_pred_input(py, x_exog)?;
+        let pred_ref = match &pred_in {
+            PanelPredInput::Matrix(m) => Ok(m.as_mat_ref()?),
+            PanelPredInput::Table(t) => Err(t),
+        };
+        let preds = py
+            .detach(|| -> so_core::SoResult<Vec<f64>> {
+                let p = self.fit.coefficients.len();
+                match pred_ref {
+                    Ok(xm) => {
+                        if xm.ncols() != p {
+                            return Err(so_core::SoError::DimensionMismatch {
+                                context: "IvResult.predict combined matrix columns".to_owned(),
+                                expected: p,
+                                actual: xm.ncols(),
+                            });
+                        }
+                        validate_finite_mat("x_exog", xm)?;
+                        mat_vec_mul(xm, &self.fit.coefficients)
+                    }
+                    Err(tbl) => {
+                        let enc = self.fit.encoding.as_ref().ok_or_else(|| {
+                            so_core::SoError::UnsupportedOperation(
+                                "IvResult.predict on a table/DataFrame requires a model fit via `fit_iv_formula`"
+                                    .to_owned(),
+                            )
+                        })?;
+                        let pred_enc = predictor_only_encoding(enc, true, false);
+                        let dm_new =
+                            pred_enc.transform_with_policy(&tbl.as_view(), MissingPolicy::Raise)?;
+                        let (ref endog_mat, _) = dm_new.iv_endog.ok_or_else(|| {
+                            so_core::SoError::FormulaError(
+                                "IvResult.predict table is missing endogenous regressor column(s)"
+                                    .to_owned(),
+                            )
+                        })?;
+                        let b_ex = &self.fit.coefficients[..self.fit.n_exog];
+                        let b_en = &self.fit.coefficients[self.fit.n_exog..];
+                        let mut out = if self.fit.n_exog > 0 {
+                            mat_vec_mul(dm_new.x.as_ref(), b_ex)?
+                        } else {
+                            vec![0.0_f64; endog_mat.nrows()]
+                        };
+                        let p_en = mat_vec_mul(endog_mat.as_ref(), b_en)?;
+                        for (slot, v) in out.iter_mut().zip(p_en) {
+                            *slot += v;
+                        }
+                        Ok(out)
+                    }
+                }
+            })
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, preds))
+    }
+
+    #[pyo3(signature = (conf_int = false, level = 0.95))]
+    fn tidy<'py>(
+        &self,
+        py: Python<'py>,
+        conf_int: bool,
+        level: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.build_tidy(py, conf_int, level)
+    }
+
+    fn glance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.build_glance(py)
+    }
+
+    fn to_polars<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.build_to_polars(py)
+    }
+
+    fn to_pandas<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.build_to_pandas(py)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        iv_fit_to_dict(py, &self.fit, self.wald_test.as_ref())
+    }
+
+    fn __str__(&self) -> String {
+        self.fit.summary().to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "IvResult(estimator={:?}, n_obs={}, n_exog={}, n_endog={}, n_excl_instruments={})",
+            iv_estimator_label(self.fit.estimator),
+            self.fit.n_obs,
+            self.fit.n_exog,
+            self.fit.n_endog,
+            self.fit.n_excl_instruments,
+        )
+    }
 }
 
 fn equation_fit_to_dict<'py>(py: Python<'py>, eq: EquationFit) -> PyResult<Bound<'py, PyDict>> {
@@ -1165,7 +1966,7 @@ fn fit_fe_ols<'py>(
     wald_q: Option<&Bound<'py, PyAny>>,
     weight_type: Option<&str>,
     missing: Option<&str>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyFeOlsResult> {
     let yh = Array1F64::extract(y)?;
     let xh = extract_design_2d(x)?;
     let ys = yh.as_slice()?;
@@ -1205,18 +2006,21 @@ fn fit_fe_ols<'py>(
         alpha,
         col_names,
     };
-    let (fit, wald) = py
-        .detach(|| -> so_core::SoResult<_> {
+    let res = py
+        .detach(|| -> so_core::SoResult<PyFeOlsResult> {
             let fe_refs: Vec<&[usize]> = fe_owned.iter().map(Vec::as_slice).collect();
             let fit = FeOlsModel::fit(ys, xref, &fe_refs, &cfg)?;
             let wald = match wald_ref {
                 Some((rm, qv)) => Some(fit.wald_test(rm, qv)?),
                 None => None,
             };
-            Ok((fit, wald))
+            Ok(PyFeOlsResult {
+                fit,
+                wald_test: wald,
+            })
         })
         .map_err(so_err_to_py)?;
-    fe_ols_fit_to_dict(py, fit, wald)
+    Ok(res)
 }
 
 /// Prepared multi-way HDFE Panel OLS / WLS design handle caching singleton pruning,
@@ -1224,7 +2028,7 @@ fn fit_fe_ols<'py>(
 /// across arbitrary outcomes (`so_panel::PreparedFeOls`).
 #[pyclass(frozen, name = "PreparedFeOls", module = "statoxide.panel")]
 struct PyPreparedFeOls {
-    inner: PreparedFeOls,
+    inner: Arc<PreparedFeOls>,
 }
 
 #[pymethods]
@@ -1305,7 +2109,7 @@ impl PyPreparedFeOls {
         clip_psd: bool,
         wald_r: Option<&Bound<'py, PyAny>>,
         wald_q: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, PyDict>> {
+    ) -> PyResult<PyFeOlsResult> {
         let yh = Array1F64::extract(y)?;
         let ys = yh.as_slice()?;
         let wald_spec = extract_wald_restriction(wald_r, wald_q)?;
@@ -1332,7 +2136,7 @@ impl PyPreparedFeOls {
                 None
             }
         };
-        let (fit, wald) = py
+        let (mut fit, wald) = py
             .detach(|| -> so_core::SoResult<_> {
                 let fit = self.inner.fit_outcome(ys, vcov_override.as_ref())?;
                 let wald = match wald_ref {
@@ -1342,7 +2146,11 @@ impl PyPreparedFeOls {
                 Ok((fit, wald))
             })
             .map_err(so_err_to_py)?;
-        fe_ols_fit_to_dict(py, fit, wald)
+        fit.attach_prepared(Arc::clone(&self.inner));
+        Ok(PyFeOlsResult {
+            fit,
+            wald_test: wald,
+        })
     }
 
     /// Fit a batch of complete outcomes `ys` (2D `(n, k)` array or sequence of 1D arrays)
@@ -1420,8 +2228,13 @@ impl PyPreparedFeOls {
             )
             .map_err(so_err_to_py)?;
         let list = PyList::empty(py);
-        for (fit, wald) in results {
-            list.append(fe_ols_fit_to_dict(py, fit, wald)?)?;
+        for (mut fit, wald) in results {
+            fit.attach_prepared(Arc::clone(&self.inner));
+            let item = PyFeOlsResult {
+                fit,
+                wald_test: wald,
+            };
+            list.append(Py::new(py, item)?)?;
         }
         Ok(list)
     }
@@ -1518,7 +2331,9 @@ fn prepare_fe_ols(
             FeOlsModel::prepare(xref, &fe_refs, &cfg)
         })
         .map_err(so_err_to_py)?;
-    Ok(PyPreparedFeOls { inner })
+    Ok(PyPreparedFeOls {
+        inner: Arc::new(inner),
+    })
 }
 
 /// Fit multi-outcome High-Dimensional Fixed-Effects (HDFE) Panel OLS / WLS reusing
@@ -1612,26 +2427,27 @@ fn fit_fe_ols_multi<'py>(
         col_names,
     };
     let results = py
-        .detach(
-            || -> so_core::SoResult<Vec<(FeOlsFit, Option<HypothesisTest>)>> {
-                let y_refs: Vec<&[f64]> = ys_owned.iter().map(Vec::as_slice).collect();
-                let fe_refs: Vec<&[usize]> = fe_owned.iter().map(Vec::as_slice).collect();
-                let fits = FeOlsModel::fit_multi(&y_refs, xref, &fe_refs, &cfg, missing_policy)?;
-                let mut pairs = Vec::with_capacity(fits.len());
-                for fit in fits {
-                    let wald = match wald_ref {
-                        Some((rm, qv)) => Some(fit.wald_test(rm, qv)?),
-                        None => None,
-                    };
-                    pairs.push((fit, wald));
-                }
-                Ok(pairs)
-            },
-        )
+        .detach(|| -> so_core::SoResult<Vec<PyFeOlsResult>> {
+            let y_refs: Vec<&[f64]> = ys_owned.iter().map(Vec::as_slice).collect();
+            let fe_refs: Vec<&[usize]> = fe_owned.iter().map(Vec::as_slice).collect();
+            let fits = FeOlsModel::fit_multi(&y_refs, xref, &fe_refs, &cfg, missing_policy)?;
+            let mut out = Vec::with_capacity(fits.len());
+            for fit in fits {
+                let wald = match wald_ref {
+                    Some((rm, qv)) => Some(fit.wald_test(rm, qv)?),
+                    None => None,
+                };
+                out.push(PyFeOlsResult {
+                    fit,
+                    wald_test: wald,
+                });
+            }
+            Ok(out)
+        })
         .map_err(so_err_to_py)?;
     let list = PyList::empty(py);
-    for (fit, wald) in results {
-        list.append(fe_ols_fit_to_dict(py, fit, wald)?)?;
+    for item in results {
+        list.append(Py::new(py, item)?)?;
     }
     Ok(list)
 }
@@ -1685,7 +2501,7 @@ fn fit_fe_ols_formula<'py>(
     wald_q: Option<&Bound<'py, PyAny>>,
     weight_type: Option<&str>,
     missing: Option<&str>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyFeOlsResult> {
     let table = extract_table(py, data)?;
     let weights_vec = match weights {
         Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
@@ -1726,8 +2542,8 @@ fn fit_fe_ols_formula<'py>(
     )
     .map_err(|e| PyValueError::new_err(e.to_string()))?;
 
-    let (fit, wald) = py
-        .detach(|| -> so_core::SoResult<_> {
+    let res = py
+        .detach(|| -> so_core::SoResult<PyFeOlsResult> {
             policy.validate_for_estimation("FeOlsModel::fit_formula")?;
             let view = table.as_view();
             let orig_nrows = view.nrows();
@@ -1827,10 +2643,13 @@ fn fit_fe_ols_formula<'py>(
                 Some((rm, qv)) => Some(fit.wald_test(rm, qv)?),
                 None => None,
             };
-            Ok((fit, wald))
+            Ok(PyFeOlsResult {
+                fit,
+                wald_test: wald,
+            })
         })
         .map_err(so_err_to_py)?;
-    fe_ols_fit_to_dict(py, fit, wald)
+    Ok(res)
 }
 
 /// Fit one-way Random Effects Panel GLS (Swamy–Arora, Wallace–Hussain, or Nerlove).
@@ -2257,7 +3076,7 @@ fn fit_iv<'py>(
     wald_q: Option<&Bound<'py, PyAny>>,
     weight_type: Option<&str>,
     missing: Option<&str>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyIvResult> {
     let yh = Array1F64::extract(y)?;
     let ys = yh.as_slice()?;
     let x_endog_h = extract_design_2d(x_endog)?;
@@ -2327,7 +3146,10 @@ fn fit_iv<'py>(
             Ok((fit, wald))
         })
         .map_err(so_err_to_py)?;
-    iv_fit_to_dict(py, fit, wald)
+    Ok(PyIvResult {
+        fit,
+        wald_test: wald,
+    })
 }
 
 /// Fit Instrumental Variables directly from an econometric formula
@@ -2391,7 +3213,7 @@ fn fit_iv_formula<'py>(
     wald_q: Option<&Bound<'py, PyAny>>,
     weight_type: Option<&str>,
     missing: Option<&str>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyIvResult> {
     let table = extract_table(py, data)?;
     let wald_spec = extract_wald_restriction(wald_r, wald_q)?;
     let wald_ref = match &wald_spec {
@@ -2555,7 +3377,10 @@ fn fit_iv_formula<'py>(
             Ok((fit, wald))
         })
         .map_err(so_err_to_py)?;
-    iv_fit_to_dict(py, fit, wald)
+    Ok(PyIvResult {
+        fit,
+        wald_test: wald,
+    })
 }
 
 /// GMM C-statistic (difference-in-Sargan / difference-in-Hansen J) test of orthogonality for
@@ -3495,6 +4320,8 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     let sub = PyModule::new(py, "panel")?;
     // Panel linear & dynamic GMM
     sub.add_class::<PyPreparedFeOls>()?;
+    sub.add_class::<PyFeOlsResult>()?;
+    sub.add_class::<PyIvResult>()?;
     sub.add_function(wrap_pyfunction!(fit_fe_ols, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_fe_ols_multi, &sub)?)?;
     sub.add_function(wrap_pyfunction!(prepare_fe_ols, &sub)?)?;

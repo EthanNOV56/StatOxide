@@ -496,14 +496,14 @@ def bench_glm_poisson_50k(rng: np.random.Generator) -> BenchRow:
         warmup=1,
         repeats=5,
     )
-    diff = float(np.max(np.abs(r_so["coefficients"] - r_sm.params)))
+    diff = float(np.max(np.abs(r_so.coefficients - r_sm.params)))
     return _ok_row(
         workload=workload,
         oracle_name=oracle_name,
         statoxide_ms=t_so,
         oracle_ms=t_or,
         max_abs_diff=diff,
-        note=f"IRLS iters={r_so['iterations']}, coef max diff",
+        note=f"IRLS iters={r_so.iterations}, coef max diff",
     )
 
 

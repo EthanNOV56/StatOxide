@@ -91,29 +91,29 @@ def test_glm_power_link_vs_statsmodels() -> None:
             ),
         ).fit()
 
-    np.testing.assert_allclose(res_c["coefficients"], sm_glm.params, rtol=1e-7, atol=1e-7)
-    np.testing.assert_allclose(res_c["std_errors"], sm_glm.bse, rtol=1e-6, atol=1e-6)
-    np.testing.assert_allclose(res_c["mu"], sm_glm.mu, rtol=1e-7, atol=1e-7)
-    assert math.isclose(res_c["deviance"], float(sm_glm.deviance), rel_tol=1e-7)
-    np.testing.assert_allclose(res_c["coefficients"], res_f["coefficients"], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(res_c.coefficients, sm_glm.params, rtol=1e-7, atol=1e-7)
+    np.testing.assert_allclose(res_c.std_errors, sm_glm.bse, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(res_c.mu, sm_glm.mu, rtol=1e-7, atol=1e-7)
+    assert math.isclose(res_c.deviance, float(sm_glm.deviance), rel_tol=1e-7)
+    np.testing.assert_allclose(res_c.coefficients, res_f.coefficients, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(
-        res_c["coefficients"], res_inline["coefficients"], rtol=1e-12, atol=1e-12
+        res_c.coefficients, res_inline.coefficients, rtol=1e-12, atol=1e-12
     )
     np.testing.assert_allclose(
-        res_c["coefficients"], res_implicit["coefficients"], rtol=1e-12, atol=1e-12
+        res_c.coefficients, res_implicit.coefficients, rtol=1e-12, atol=1e-12
     )
 
     # 2. Power(0.0) reduces exactly to Log link
     res_p0 = so.reg.fit_glm(x, y, family="gamma", link="power", link_power=0.0, compute_ame=False)
     sm_log = sm.GLM(y, x, family=sm.families.Gamma(link=sm.families.links.Log())).fit()
-    np.testing.assert_allclose(res_p0["coefficients"], sm_log.params, rtol=1e-7, atol=1e-7)
+    np.testing.assert_allclose(res_p0.coefficients, sm_log.params, rtol=1e-7, atol=1e-7)
 
     # 3. Formula GLM with power link
     df = pd.DataFrame({"y": y, "x1": x1, "x2": x2})
     res_fml = so.reg.fit_glm_formula(
         "y ~ x1 + x2", df, family="gamma", link="power", link_power=power, compute_ame=False
     )
-    np.testing.assert_allclose(res_fml["coefficients"], sm_glm.params, rtol=1e-7, atol=1e-7)
+    np.testing.assert_allclose(res_fml.coefficients, sm_glm.params, rtol=1e-7, atol=1e-7)
 
     # 4. GEE with power link vs statsmodels GEE
     groups = np.repeat(np.arange(40, dtype=np.int64), n // 40)
@@ -620,15 +620,15 @@ def test_panel_fe_ols_multi_and_prepared_vs_lsdv() -> None:
             firm[active_non_sing],
             year[active_non_sing],
         )
-        np.testing.assert_allclose(multi_c[k]["coefficients"], lsdv_b, rtol=1e-9, atol=1e-9)
-        np.testing.assert_allclose(multi_c[k]["std_errors"], lsdv_se, rtol=1e-9, atol=1e-9)
+        np.testing.assert_allclose(multi_c[k].coefficients, lsdv_b, rtol=1e-9, atol=1e-9)
+        np.testing.assert_allclose(multi_c[k].std_errors, lsdv_se, rtol=1e-9, atol=1e-9)
         np.testing.assert_allclose(
-            multi_c[k]["coefficients"], multi_f[k]["coefficients"], rtol=1e-12, atol=1e-12
+            multi_c[k].coefficients, multi_f[k].coefficients, rtol=1e-12, atol=1e-12
         )
         np.testing.assert_allclose(
-            multi_c[k]["coefficients"], multi_list[k]["coefficients"], rtol=1e-12, atol=1e-12
+            multi_c[k].coefficients, multi_list[k].coefficients, rtol=1e-12, atol=1e-12
         )
-        assert multi_c[k]["n_singletons_dropped"] == 2
+        assert multi_c[k].n_singletons_dropped == 2
 
     # 2. `fit_fe_ols_multi` with `missing="omit"` enforces joint common sample across outcomes
     ys_miss = ys_mat.copy()
@@ -640,9 +640,9 @@ def test_panel_fe_ols_multi_and_prepared_vs_lsdv() -> None:
     keep = np.array([i for i in active_non_sing if i not in (5, 22)], dtype=np.int64)
     for k in range(3):
         lsdv_b, lsdv_se = _lsdv_fit(ys_miss[keep, k], x[keep], firm[keep], year[keep])
-        np.testing.assert_allclose(multi_omit[k]["coefficients"], lsdv_b, rtol=1e-9, atol=1e-9)
-        np.testing.assert_allclose(multi_omit[k]["std_errors"], lsdv_se, rtol=1e-9, atol=1e-9)
-        assert multi_omit[k]["n_obs_input"] == n
+        np.testing.assert_allclose(multi_omit[k].coefficients, lsdv_b, rtol=1e-9, atol=1e-9)
+        np.testing.assert_allclose(multi_omit[k].std_errors, lsdv_se, rtol=1e-9, atol=1e-9)
+        assert multi_omit[k].n_obs_input == n
 
     # 3. `prepare_fe_ols` + `PreparedFeOls` (`fit_outcome`, `fit_outcomes`, vcov overrides)
     prep = so.panel.prepare_fe_ols(
@@ -662,23 +662,25 @@ def test_panel_fe_ols_multi_and_prepared_vs_lsdv() -> None:
 
     # Reuse prepared handle for default vcov, HC1 override, and clustered override
     fit0 = prep.fit_outcome(ys_mat[:, 0])
-    np.testing.assert_allclose(fit0["coefficients"], multi_c[0]["coefficients"], rtol=1e-13)
-    np.testing.assert_allclose(fit0["std_errors"], multi_c[0]["std_errors"], rtol=1e-13)
+    assert isinstance(fit0, so.panel.FeOlsResult)
+    np.testing.assert_allclose(fit0.coefficients, multi_c[0].coefficients, rtol=1e-13)
+    np.testing.assert_allclose(fit0.std_errors, multi_c[0].std_errors, rtol=1e-13)
 
     fit0_hc1 = prep.fit_outcome(ys_mat[:, 0], vcov="hc1")
     ref_hc1 = so.panel.fit_fe_ols(ys_mat[:, 0], x, fe_groups=[firm, year], vcov="hc1")
-    np.testing.assert_allclose(fit0_hc1["std_errors"], ref_hc1["std_errors"], rtol=1e-12)
+    np.testing.assert_allclose(fit0_hc1.std_errors, ref_hc1.std_errors, rtol=1e-12)
 
     fit0_cl = prep.fit_outcome(ys_mat[:, 0], vcov="clustered", clusters=firm)
     ref_cl = so.panel.fit_fe_ols(
         ys_mat[:, 0], x, fe_groups=[firm, year], vcov="clustered", clusters=firm
     )
-    np.testing.assert_allclose(fit0_cl["std_errors"], ref_cl["std_errors"], rtol=1e-12)
+    np.testing.assert_allclose(fit0_cl.std_errors, ref_cl.std_errors, rtol=1e-12)
 
     batch = prep.fit_outcomes(ys_mat)
     assert len(batch) == 3
     for k in range(3):
-        np.testing.assert_allclose(batch[k]["coefficients"], multi_c[k]["coefficients"], rtol=1e-13)
+        assert isinstance(batch[k], so.panel.FeOlsResult)
+        np.testing.assert_allclose(batch[k].coefficients, multi_c[k].coefficients, rtol=1e-13)
 
     # Precondition P1: NaN outcome rejected on PreparedFeOls::fit_outcome
     with pytest.raises(so.StatOxideError):

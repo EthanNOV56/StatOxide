@@ -7,6 +7,7 @@ import sys as _sys
 from . import bayes_dsl as bayes_dsl
 from ._core import (
     StatOxideError,
+    SummaryTable,
     bayes,
     causal,
     dist,
@@ -48,6 +49,7 @@ for _sub_name, _sub_mod in (
 
 __all__ = [
     "StatOxideError",
+    "SummaryTable",
     "bayes",
     "bayes_dsl",
     "causal",

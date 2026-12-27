@@ -89,15 +89,15 @@ def test_ols_hac_ssc_matches_statsmodels_bartlett(lags: int, use_correction: boo
         small_sample_correction=use_correction,
     )
 
-    np.testing.assert_allclose(so_fit["vcov"], sm_fit.cov_params(), rtol=1e-11, atol=1e-11)
-    np.testing.assert_allclose(so_fit["std_errors"], sm_fit.bse, rtol=1e-11, atol=1e-11)
-    np.testing.assert_allclose(so_fit["t_values"], sm_fit.tvalues, rtol=1e-11, atol=1e-11)
-    np.testing.assert_allclose(so_fit["p_values"], sm_fit.pvalues, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(so_fit.vcov(), sm_fit.cov_params(), rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(so_fit.std_errors, sm_fit.bse, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(so_fit.t_values, sm_fit.tvalues, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(so_fit.p_values, sm_fit.pvalues, rtol=1e-11, atol=1e-11)
 
     if not use_correction:
         # Omitted `small_sample_correction` (default None) matches `use_correction=False`.
         so_default = so.reg.fit_ols(x, y, vcov_kind="hac", hac_lags=lags, hac_kernel="bartlett")
-        np.testing.assert_allclose(so_default["vcov"], sm_fit.cov_params(), rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(so_default.vcov(), sm_fit.cov_params(), rtol=1e-11, atol=1e-11)
 
 
 @pytest.mark.parametrize("use_correction", [False, True])
@@ -119,7 +119,7 @@ def test_hac_ssc_parzen_and_quadratic_spectral_oracles(use_correction: bool) -> 
         hac_kernel="parzen",
         small_sample_correction=use_correction,
     )
-    np.testing.assert_allclose(so_parzen["vcov"], sm_parzen, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(so_parzen.vcov(), sm_parzen, rtol=1e-11, atol=1e-11)
 
     # 2. Quadratic Spectral kernel via independent unpruned full-series textbook formula.
     ref_qs = _textbook_qs_hac_vcov(x, sm_base.resid, lags=lags, use_correction=use_correction)
@@ -131,7 +131,7 @@ def test_hac_ssc_parzen_and_quadratic_spectral_oracles(use_correction: bool) -> 
         hac_kernel="quadratic_spectral",
         small_sample_correction=use_correction,
     )
-    np.testing.assert_allclose(so_qs["vcov"], ref_qs, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(so_qs.vcov(), ref_qs, rtol=1e-11, atol=1e-11)
 
     # 3. Auto Andrews bandwidth (`hac_lags=None`) exact `n / df_resid` scaling check.
     if use_correction:
@@ -143,7 +143,7 @@ def test_hac_ssc_parzen_and_quadratic_spectral_oracles(use_correction: bool) -> 
                 hac_lags=None,
                 hac_kernel=kernel,
                 small_sample_correction=False,
-            )["vcov"]
+            ).vcov()
             v_on = so.reg.fit_ols(
                 x,
                 y,
@@ -151,7 +151,7 @@ def test_hac_ssc_parzen_and_quadratic_spectral_oracles(use_correction: bool) -> 
                 hac_lags=None,
                 hac_kernel=kernel,
                 small_sample_correction=True,
-            )["vcov"]
+            ).vcov()
             np.testing.assert_allclose(v_on, v_off * (n / (n - p)), rtol=1e-12, atol=1e-12)
 
 
@@ -169,13 +169,13 @@ def test_hac_ssc_across_formula_wls_glm_and_sandwich_entrypoints() -> None:
     f_raw = so.reg.fit_ols_formula(
         "y ~ x1 + x2", data, vcov_kind="hac", hac_lags=lags, small_sample_correction=False
     )
-    np.testing.assert_allclose(f_adj["vcov"], sm_adj.cov_params(), rtol=1e-11, atol=1e-11)
-    np.testing.assert_allclose(f_raw["vcov"], sm_raw.cov_params(), rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(f_adj.vcov(), sm_adj.cov_params(), rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(f_raw.vcov(), sm_raw.cov_params(), rtol=1e-11, atol=1e-11)
 
     # WLS (unit weights == OLS)
     w = np.ones_like(y)
     w_adj = so.reg.fit_wls(x, y, w, vcov_kind="hac", hac_lags=lags, small_sample_correction=True)
-    np.testing.assert_allclose(w_adj["vcov"], sm_adj.cov_params(), rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(w_adj.vcov(), sm_adj.cov_params(), rtol=1e-11, atol=1e-11)
 
     # GLM Gaussian identity
     g_adj = so.reg.fit_glm(
@@ -188,7 +188,7 @@ def test_hac_ssc_across_formula_wls_glm_and_sandwich_entrypoints() -> None:
         small_sample_correction=True,
         compute_ame=False,
     )
-    np.testing.assert_allclose(g_adj["vcov"], sm_adj.cov_params(), rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(g_adj.vcov(), sm_adj.cov_params(), rtol=1e-11, atol=1e-11)
 
     # Standalone sandwich entry points
     resid = sm_adj.resid
@@ -221,8 +221,8 @@ def test_hac_ssc_across_formula_wls_glm_and_sandwich_entrypoints() -> None:
     sm_cl = sm.OLS(y, x).fit(
         cov_type="cluster", cov_kwds={"groups": clusters, "use_correction": True}
     )
-    np.testing.assert_allclose(cl_def["vcov"], cl_true["vcov"], rtol=1e-14, atol=1e-14)
-    np.testing.assert_allclose(cl_def["vcov"], sm_cl.cov_params(), rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(cl_def.vcov(), cl_true.vcov(), rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(cl_def.vcov(), sm_cl.cov_params(), rtol=1e-11, atol=1e-11)
 
 
 def test_hac_ssc_rejects_zero_or_invalid_df_resid() -> None:

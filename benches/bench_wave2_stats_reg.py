@@ -172,8 +172,8 @@ def bench_ols_50k(rng: np.random.Generator) -> list[BenchRow]:
     )
     diff_hc3 = float(
         max(
-            np.max(np.abs(r_so_hc3["coefficients"] - r_sm_hc3.params)),
-            np.max(np.abs(r_so_hc3["std_errors"] - r_sm_hc3.bse)),
+            np.max(np.abs(r_so_hc3.coefficients - r_sm_hc3.params)),
+            np.max(np.abs(r_so_hc3.std_errors - r_sm_hc3.bse)),
         )
     )
 
@@ -189,8 +189,8 @@ def bench_ols_50k(rng: np.random.Generator) -> list[BenchRow]:
     )
     diff_cl2 = float(
         max(
-            np.max(np.abs(r_so_cl2["coefficients"] - r_sm_cl2.params)),
-            np.max(np.abs(r_so_cl2["std_errors"] - r_sm_cl2.bse)),
+            np.max(np.abs(r_so_cl2.coefficients - r_sm_cl2.params)),
+            np.max(np.abs(r_so_cl2.std_errors - r_sm_cl2.bse)),
         )
     )
 
@@ -233,7 +233,7 @@ def bench_glm_logit_50k(rng: np.random.Generator) -> BenchRow:
         warmup=1,
         repeats=5,
     )
-    diff = float(np.max(np.abs(r_so["coefficients"] - r_sm.params)))
+    diff = float(np.max(np.abs(r_so.coefficients - r_sm.params)))
     return BenchRow(
         workload="reg.fit_glm Binomial Logit (N=50,000, p=15)",
         oracle_name="statsmodels.GLM (Binomial)",
@@ -241,7 +241,7 @@ def bench_glm_logit_50k(rng: np.random.Generator) -> BenchRow:
         oracle_ms=t_or,
         speedup=t_or / t_so,
         max_abs_diff=diff,
-        note=f"QR step-halving IRLS iters={r_so['iterations']}",
+        note=f"QR step-halving IRLS iters={r_so.iterations}",
     )
 
 

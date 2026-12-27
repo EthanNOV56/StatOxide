@@ -83,6 +83,23 @@ pub enum PanelVcovSpec {
 }
 
 impl PanelVcovSpec {
+    fn matches_len(&self, n: usize) -> bool {
+        match self {
+            Self::OneWayCluster { clusters, .. } => clusters.len() == n,
+            Self::MultiWayCluster { clusters, .. } => {
+                !clusters.is_empty() && clusters.iter().all(|way| way.len() == n)
+            }
+            Self::DriscollKraay { time_ids, .. } => time_ids.len() == n,
+            Self::Homoskedastic
+            | Self::HC0
+            | Self::HC1
+            | Self::HC2
+            | Self::HC3
+            | Self::HC4
+            | Self::Hac { .. } => false,
+        }
+    }
+
     /// Subset observation-indexed clustering or time identifiers by `kept_indices`.
     pub(crate) fn subset(&self, kept_indices: &[usize], expected_len: usize) -> SoResult<Self> {
         match self {
@@ -331,9 +348,46 @@ pub struct FeOlsFit {
     pub col_names: Vec<String>,
     /// Fitted formula encoding when constructed via [`FeOlsModel::fit_formula`].
     pub encoding: Option<FormulaEncoding>,
+    /// Shared prepared HDFE state enabling refit-free covariance recomputation.
+    #[serde(skip)]
+    prepared: Option<std::sync::Arc<PreparedFeOls>>,
 }
 
 impl FeOlsFit {
+    /// Attach a shared [`PreparedFeOls`] handle to enable refit-free covariance recomputation.
+    pub fn attach_prepared(&mut self, prepared: std::sync::Arc<PreparedFeOls>) {
+        self.prepared = Some(prepared);
+    }
+
+    /// Recompute parameter covariance and $t$-inference degrees of freedom `(vcov, df_t)` under
+    /// an alternative [`PanelVcovSpec`] without re-running HDFE demeaning or QR factorization.
+    ///
+    /// Accepts cluster/time vectors aligned either to the original input rows (`self.n_obs_input`)
+    /// or directly to the active sample (`self.n_obs`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] if prepared state is unavailable (e.g. after deserialization), dimensions
+    /// mismatch, or the requested `Weights × PanelVcovSpec` combination is invalid.
+    pub fn recompute_vcov(&self, vcov: &PanelVcovSpec) -> SoResult<(Mat<f64>, f64)> {
+        let prepared = self.prepared.as_deref().ok_or_else(|| {
+            SoError::UnsupportedOperation(
+                "FeOlsFit::recompute_vcov requires retained prepared HDFE state".to_owned(),
+            )
+        })?;
+        let active_vcov = if self.n_obs != self.n_obs_input && vcov.matches_len(self.n_obs) {
+            vcov.clone()
+        } else {
+            let active_indices: Vec<usize> = self
+                .active_mask
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &keep)| keep.then_some(i))
+                .collect();
+            vcov.subset(&active_indices, self.n_obs_input)?
+        };
+        prepared.recompute_vcov_active(self, &active_vcov)
+    }
     /// Return standardized [`FitDiagnostics`] including ADR-005 weight semantics and sample counts.
     #[must_use]
     pub fn diagnostics(&self) -> FitDiagnostics {
@@ -663,6 +717,118 @@ impl PreparedFeOls {
         }
     }
 
+    fn compute_vcov_from_residuals(
+        &self,
+        residuals: &[f64],
+        sigma2_unscaled: f64,
+        active_vcov: &PanelVcovSpec,
+        df_resid_vcov: f64,
+        has_interior_omission: bool,
+    ) -> SoResult<(Mat<f64>, Option<f64>)> {
+        let n_active = self.fe_state.n_active();
+        let p = self.n_features;
+        let active_weights = self.active_weights();
+
+        validate_panel_vcov_for_weights(
+            active_vcov,
+            self.weight_kind,
+            has_interior_omission,
+            self.has_zero_weight,
+        )?;
+
+        if matches!(active_vcov, PanelVcovSpec::Homoskedastic) {
+            if !sigma2_unscaled.is_finite() || sigma2_unscaled < 0.0 {
+                return Err(SoError::InvalidInput(format!(
+                    "Homoskedastic sigma2 must be finite and non-negative, got {sigma2_unscaled}"
+                )));
+            }
+            let mut out = Mat::from_fn(p, p, |i, j| sigma2_unscaled * self.bread[(i, j)]);
+            symmetrize(&mut out)?;
+            return Ok((out, Some(self.df_resid)));
+        }
+
+        // Scores for sandwich covariance: s_i = w_i * x_tilde_i * e_i.
+        let scores = Mat::from_fn(n_active, p, |i, j| {
+            let wi = active_weights.map_or(1.0, |w| w[i]);
+            wi * self.x_tilde[(i, j)] * residuals[i]
+        });
+        let unit_hat_buf: Option<Vec<f64>>;
+        let hat_diag = if matches!(
+            active_vcov,
+            PanelVcovSpec::HC2 | PanelVcovSpec::HC3 | PanelVcovSpec::HC4
+        ) {
+            let raw_hat = self.hat_diag()?;
+            if self.weight_kind == WeightKind::Frequency {
+                let w_act = active_weights.ok_or_else(|| {
+                    SoError::InvalidInput(
+                        "Frequency HC2/HC3/HC4 requires frequency weights".to_owned(),
+                    )
+                })?;
+                unit_hat_buf = Some(
+                    raw_hat
+                        .iter()
+                        .zip(w_act.iter())
+                        .map(|(&h, &wi)| h / wi)
+                        .collect(),
+                );
+                unit_hat_buf.as_deref()
+            } else {
+                Some(raw_hat)
+            }
+        } else {
+            None
+        };
+        compute_panel_vcov_weighted(
+            &SandwichInputs {
+                bread: self.bread.as_ref(),
+                scores: scores.as_ref(),
+                spec: active_vcov,
+                df_resid: df_resid_vcov,
+                sigma2: Some(sigma2_unscaled),
+                hat_diag,
+            },
+            self.weight_kind,
+            active_weights,
+            has_interior_omission,
+        )
+    }
+
+    fn recompute_vcov_active(
+        &self,
+        fit: &FeOlsFit,
+        active_vcov: &PanelVcovSpec,
+    ) -> SoResult<(Mat<f64>, f64)> {
+        let n_active = self.fe_state.n_active();
+        if fit.residuals.len() != n_active {
+            return Err(SoError::DimensionMismatch {
+                context: "PreparedFeOls::recompute_vcov_active residuals".to_owned(),
+                expected: n_active,
+                actual: fit.residuals.len(),
+            });
+        }
+        let df_resid_vcov = compute_vcov_df_resid(
+            self.n_eff,
+            self.rank,
+            &self.fe_state,
+            active_vcov,
+            self.default_nested_fe_dof_adjust,
+        )?;
+        let rss_unscaled = if let Some(w) = self.active_weights() {
+            weighted_l2_norm(&fit.residuals, w)?.powi(2)
+        } else {
+            l2_norm(&fit.residuals).powi(2)
+        };
+        let sigma2_unscaled = rss_unscaled / self.df_resid;
+        let (mat, df_t_opt) = self.compute_vcov_from_residuals(
+            &fit.residuals,
+            sigma2_unscaled,
+            active_vcov,
+            df_resid_vcov,
+            self.has_interior_omission || fit.has_interior_omission,
+        )?;
+        Ok((mat, df_t_opt.unwrap_or(self.df_resid)))
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "shared internal outcome assembly unifying fit_outcome, fit_outcome_with_config, and fit_outcomes"
@@ -679,7 +845,6 @@ impl PreparedFeOls {
         total_weight_scale: f64,
     ) -> SoResult<FeOlsFit> {
         let n_active = self.fe_state.n_active();
-        let p = self.n_features;
         let active_weights = self.active_weights();
 
         validate_panel_vcov_for_weights(
@@ -738,61 +903,13 @@ impl PreparedFeOls {
             (rss_raw, sig_raw)
         };
 
-        let (vcov, df_t_opt) = if matches!(active_vcov, PanelVcovSpec::Homoskedastic) {
-            if !sigma2_unscaled.is_finite() || sigma2_unscaled < 0.0 {
-                return Err(SoError::InvalidInput(format!(
-                    "Homoskedastic sigma2 must be finite and non-negative, got {sigma2_unscaled}"
-                )));
-            }
-            let mut out = Mat::from_fn(p, p, |i, j| sigma2_unscaled * self.bread[(i, j)]);
-            symmetrize(&mut out)?;
-            (out, Some(self.df_resid))
-        } else {
-            // Scores for sandwich covariance: s_i = w_i * x_tilde_i * e_i.
-            let scores = Mat::from_fn(n_active, p, |i, j| {
-                let wi = active_weights.map_or(1.0, |w| w[i]);
-                wi * self.x_tilde[(i, j)] * residuals[i]
-            });
-            let unit_hat_buf: Option<Vec<f64>>;
-            let hat_diag = if matches!(
-                active_vcov,
-                PanelVcovSpec::HC2 | PanelVcovSpec::HC3 | PanelVcovSpec::HC4
-            ) {
-                let raw_hat = self.hat_diag()?;
-                if self.weight_kind == WeightKind::Frequency {
-                    let w_act = active_weights.ok_or_else(|| {
-                        SoError::InvalidInput(
-                            "Frequency HC2/HC3/HC4 requires frequency weights".to_owned(),
-                        )
-                    })?;
-                    unit_hat_buf = Some(
-                        raw_hat
-                            .iter()
-                            .zip(w_act.iter())
-                            .map(|(&h, &wi)| h / wi)
-                            .collect(),
-                    );
-                    unit_hat_buf.as_deref()
-                } else {
-                    Some(raw_hat)
-                }
-            } else {
-                None
-            };
-            compute_panel_vcov_weighted(
-                &SandwichInputs {
-                    bread: self.bread.as_ref(),
-                    scores: scores.as_ref(),
-                    spec: active_vcov,
-                    df_resid: df_resid_vcov,
-                    sigma2: Some(sigma2_unscaled),
-                    hat_diag,
-                },
-                self.weight_kind,
-                active_weights,
-                self.has_interior_omission,
-            )?
-        };
+        let (vcov, df_t_opt) = self.compute_vcov_from_residuals(
+            &residuals,
+            sigma2_unscaled,
+            active_vcov,
+            df_resid_vcov,
+            self.has_interior_omission,
+        )?;
 
         let df_t = df_t_opt.unwrap_or(self.df_resid);
         let std_errors = std_errors_from_vcov(vcov.as_ref());
@@ -878,6 +995,7 @@ impl PreparedFeOls {
             has_interior_omission: self.has_interior_omission,
             col_names,
             encoding: None,
+            prepared: None,
         })
     }
 
@@ -2312,8 +2430,12 @@ impl FeOlsModel {
                 for (k, y) in ys.iter().enumerate() {
                     validate_finite_slice(&format!("y[{k}]"), y)?;
                 }
-                let prepared = Self::prepare(x, fe_groups, config)?;
-                prepared.fit_outcomes(ys, None)
+                let prepared = std::sync::Arc::new(Self::prepare(x, fe_groups, config)?);
+                let mut fits = prepared.fit_outcomes(ys, None)?;
+                for fit in &mut fits {
+                    fit.prepared = Some(std::sync::Arc::clone(&prepared));
+                }
+                Ok(fits)
             }
             MissingPolicy::Omit => {
                 if let Some(w_raw) = config.weights.as_slice()
@@ -2384,8 +2506,13 @@ impl FeOlsModel {
                     let mut cfg_ok = config.clone();
                     cfg_ok.weights = weights_kept;
                     cfg_ok.missing = MissingPolicy::Raise;
-                    let prepared = Self::prepare_inner(x, fe_groups, &cfg_ok, false)?;
-                    return prepared.fit_outcomes(ys, None);
+                    let prepared =
+                        std::sync::Arc::new(Self::prepare_inner(x, fe_groups, &cfg_ok, false)?);
+                    let mut fits = prepared.fit_outcomes(ys, None)?;
+                    for fit in &mut fits {
+                        fit.prepared = Some(std::sync::Arc::clone(&prepared));
+                    }
+                    return Ok(fits);
                 }
 
                 let n_sub = kept_rows.len();
@@ -2406,8 +2533,12 @@ impl FeOlsModel {
                 cfg_sub.missing = MissingPolicy::Raise;
                 cfg_sub.vcov = config.vcov.subset(&kept_rows, n_input)?;
 
-                let prepared =
-                    Self::prepare_inner(x_sub.as_ref(), &fe_sub_refs, &cfg_sub, has_interior)?;
+                let prepared = std::sync::Arc::new(Self::prepare_inner(
+                    x_sub.as_ref(),
+                    &fe_sub_refs,
+                    &cfg_sub,
+                    has_interior,
+                )?);
                 let mut fits = prepared.fit_outcomes(&ys_sub_refs, None)?;
                 let mut full_mask = vec![false; n_input];
                 if let Some(first) = fits.first() {
@@ -2418,6 +2549,7 @@ impl FeOlsModel {
                 for fit in &mut fits {
                     fit.n_obs_input = n_input;
                     fit.active_mask = full_mask.clone();
+                    fit.prepared = Some(std::sync::Arc::clone(&prepared));
                 }
                 Ok(fits)
             }
@@ -2507,9 +2639,15 @@ impl FeOlsModel {
     ) -> SoResult<FeOlsFit> {
         config.validate()?;
         validate_xy("FeOlsModel::fit", x, y)?;
-        let prepared = Self::prepare_inner(x, fe_groups, config, has_interior_omission)?;
+        let prepared = std::sync::Arc::new(Self::prepare_inner(
+            x,
+            fe_groups,
+            config,
+            has_interior_omission,
+        )?);
         let mut fit = prepared.fit_outcome(y, None)?;
         fit.encoding = encoding;
+        fit.prepared = Some(prepared);
         Ok(fit)
     }
 

@@ -144,8 +144,8 @@ def test_fe_ols_wage_panel_munnell_grunfeld_wls_3way_nested_dof_vcov_and_arrow_p
         weights=pd.Series(w, index=wp_idx.index),
     ).fit()
     so_wls = so.panel.fit_fe_ols(y, x_wp, [ent, yr], weights=w)
-    _assert_close(so_wls["coefficients"], lm_wls.params.values, rtol=1e-12, atol=1e-12, label="WLS")
-    _assert_close(so_wls["std_errors"], lm_wls.std_errors.values, rtol=1e-12, atol=1e-12)
+    _assert_close(so_wls.coefficients, lm_wls.params.values, rtol=1e-12, atol=1e-12, label="WLS")
+    _assert_close(so_wls.std_errors, lm_wls.std_errors.values, rtol=1e-12, atol=1e-12)
 
     # 2. Exact `nested_fe_dof_adjust=True` vs `False` DoF formula verification on `wage_panel`
     so_cl_f = so.panel.fit_fe_ols(
@@ -161,15 +161,15 @@ def test_fe_ols_wage_panel_munnell_grunfeld_wls_3way_nested_dof_vcov_and_arrow_p
         time_effects=True,
     ).fit(cov_type="clustered", cluster_entity=True, group_debias=True, debiased=True)
     _assert_close(
-        so_cl_f["std_errors"], lm_cl_f.std_errors.values, rtol=1e-12, atol=1e-12, label="cl(F)"
+        so_cl_f.std_errors, lm_cl_f.std_errors.values, rtol=1e-12, atol=1e-12, label="cl(F)"
     )
     # Entity FE is nested inside entity clusters; non-nested time FE has `n_yr` absorbed DoF
-    n_obs = so_cl_t["n_obs"]
+    n_obs = so_cl_t.n_obs
     k_reg = x_wp.shape[1]
     n_yr = len(np.unique(yr))
-    expected_se_ratio = np.sqrt((n_obs - k_reg - so_cl_f["absorbed_dof"]) / (n_obs - k_reg - n_yr))
+    expected_se_ratio = np.sqrt((n_obs - k_reg - so_cl_f.absorbed_dof) / (n_obs - k_reg - n_yr))
     _assert_close(
-        so_cl_t["std_errors"] / so_cl_f["std_errors"],
+        so_cl_t.std_errors / so_cl_f.std_errors,
         np.full(k_reg, expected_se_ratio),
         rtol=1e-12,
         atol=1e-12,
@@ -188,9 +188,9 @@ def test_fe_ols_wage_panel_munnell_grunfeld_wls_3way_nested_dof_vcov_and_arrow_p
         cov_type="unadjusted", debiased=True
     )
     so_3fe = so.panel.fit_fe_ols(y, x_wp, [ent, yr, occ])
-    assert int(so_3fe["df_resid"]) == int(als.df_resid)
-    _assert_close(so_3fe["coefficients"], als.params.values, rtol=1e-12, atol=1e-12, label="3FE")
-    _assert_close(so_3fe["std_errors"], als.std_errors.values, rtol=1e-12, atol=1e-12, label="3FE")
+    assert int(so_3fe.df_resid) == int(als.df_resid)
+    _assert_close(so_3fe.coefficients, als.params.values, rtol=1e-12, atol=1e-12, label="3FE")
+    _assert_close(so_3fe.std_errors, als.std_errors.values, rtol=1e-12, atol=1e-12, label="3FE")
 
     # 4. Classic `grunfeld` panel: `hc0..hc4` and Bartlett `hac` verification
     gr = grunfeld.load_pandas().data
@@ -211,7 +211,7 @@ def test_fe_ols_wage_panel_munnell_grunfeld_wls_3way_nested_dof_vcov_and_arrow_p
     ]:
         so_hc = so.panel.fit_fe_ols(yg, xg, [fg], vcov=vcov_name)
         _assert_close(
-            so_hc["std_errors"],
+            so_hc.std_errors,
             ref_fit.get_robustcov_results(cov_type=sm_name).bse[:2],
             rtol=1e-11,
             atol=1e-11,
@@ -222,17 +222,17 @@ def test_fe_ols_wage_panel_munnell_grunfeld_wls_3way_nested_dof_vcov_and_arrow_p
     so_hc4 = so.panel.fit_fe_ols(yg, xg, [fg], vcov="hc4")
     xtx_inv = np.linalg.inv(xt.T @ xt)
     h_ii = np.einsum("ij,jk,ik->i", xt, xtx_inv, xt)
-    e_g = yt - xt @ so_hc4["coefficients"]
+    e_g = yt - xt @ so_hc4.coefficients
     delta_i = np.minimum(4.0, len(yg) * h_ii / xt.shape[1])
     w_hc4 = (e_g**2) / ((1.0 - h_ii) ** delta_i)
     v_hc4 = xtx_inv @ ((xt * w_hc4[:, None]).T @ xt) @ xtx_inv
     _assert_close(
-        so_hc4["std_errors"], np.sqrt(np.diag(v_hc4)), rtol=1e-11, atol=1e-11, label="Grunfeld HC4"
+        so_hc4.std_errors, np.sqrt(np.diag(v_hc4)), rtol=1e-11, atol=1e-11, label="Grunfeld HC4"
     )
 
     so_hac = so.panel.fit_fe_ols(yg, xg, [fg], vcov="hac", hac_lags=3, hac_kernel="bartlett")
     sm_hac = ols_dem.get_robustcov_results(cov_type="HAC", maxlags=3, use_correction=False)
-    _assert_close(so_hac["std_errors"], sm_hac.bse, rtol=1e-11, atol=1e-11, label="Grunfeld HAC")
+    _assert_close(so_hac.std_errors, sm_hac.bse, rtol=1e-11, atol=1e-11, label="Grunfeld HAC")
 
     # 5. Classic `munnell` public-capital panel: Pandas / Polars / PyArrow formula parity
     mn = munnell.load()
@@ -258,8 +258,8 @@ def test_fe_ols_wage_panel_munnell_grunfeld_wls_3way_nested_dof_vcov_and_arrow_p
         formula_mn, pa.Table.from_pandas(mn_sub, preserve_index=False)
     )
     for lbl, fit in (("Pandas", so_pd), ("Polars", so_pl), ("PyArrow", so_pa)):
-        _assert_close(fit["coefficients"], lm_mn.params.values, rtol=1e-12, atol=1e-12, label=lbl)
-        _assert_close(fit["std_errors"], lm_mn.std_errors.values, rtol=1e-12, atol=1e-12, label=lbl)
+        _assert_close(fit.coefficients, lm_mn.params.values, rtol=1e-12, atol=1e-12, label=lbl)
+        _assert_close(fit.std_errors, lm_mn.std_errors.values, rtol=1e-12, atol=1e-12, label=lbl)
 
 
 def test_random_effects_unbalanced_wage_panel_all_methods_and_robust_clustered_vcov() -> None:
@@ -431,36 +431,36 @@ def test_iv_mroz_and_card_estimators_vcov_weights_formula_and_weak_iv_diagnostic
     so_2sls = so.panel.fit_iv(
         y_m, endog_m, z_m, exog_m, estimator="2sls", vcov="homoskedastic", small_sample=True
     )
-    _assert_close(so_2sls["coefficients"], lm_2sls.params.values, rtol=1e-11, atol=1e-11)
-    _assert_close(so_2sls["std_errors"], lm_2sls.std_errors.values, rtol=1e-11, atol=1e-11)
+    _assert_close(so_2sls.coefficients, lm_2sls.params.values, rtol=1e-11, atol=1e-11)
+    _assert_close(so_2sls.std_errors, lm_2sls.std_errors.values, rtol=1e-11, atol=1e-11)
     _assert_close(
-        so_2sls["diagnostics"]["first_stage_f"],
+        so_2sls.diagnostics["first_stage_f"],
         lm_2sls.first_stage.diagnostics["f.stat"].values,
         rtol=1e-10,
         atol=1e-10,
     )
     _assert_close(
-        so_2sls["diagnostics"]["cragg_donald_f"],
+        so_2sls.diagnostics["cragg_donald_f"],
         float(lm_2sls.first_stage.diagnostics["f.stat"].iloc[0]),
         rtol=1e-10,
         atol=1e-10,
     )
     _assert_close(
-        so_2sls["diagnostics"]["overid_test"]["statistic"],
+        so_2sls.diagnostics["overid_test"]["statistic"],
         lm_2sls.sargan.stat,
         rtol=1e-10,
         atol=1e-10,
     )
     _assert_close(
-        so_2sls["diagnostics"]["endogeneity_test"]["statistic"],
+        so_2sls.diagnostics["endogeneity_test"]["statistic"],
         lm_2sls.wu_hausman().stat,
         rtol=1e-10,
         atol=1e-10,
     )
 
     # Verify exact Anderson-Rubin CI quadratic boundaries: AR_F(lower) == AR_F(upper) == F_crit
-    ar_ci = so_2sls["diagnostics"]["anderson_rubin_ci"]
-    assert ar_ci is not None and not so_2sls["diagnostics"]["anderson_rubin_ci_unbounded"]
+    ar_ci = so_2sls.diagnostics["anderson_rubin_ci"]
+    assert ar_ci is not None and not so_2sls.diagnostics["anderson_rubin_ci_unbounded"]
     m_ex = np.eye(len(y_m)) - exog_m @ np.linalg.pinv(exog_m)
     yt_m = m_ex @ y_m
     xt_m = (m_ex @ endog_m)[:, 0]
@@ -484,7 +484,7 @@ def test_iv_mroz_and_card_estimators_vcov_weights_formula_and_weak_iv_diagnostic
     so_cl = so.panel.fit_iv(
         y_m, endog_m, z_m, exog_m, vcov="clustered", clusters=cl_m, small_sample=True
     )
-    _assert_close(so_cl["std_errors"], lm_cl.std_errors.values, rtol=1e-11, atol=1e-11)
+    _assert_close(so_cl.std_errors, lm_cl.std_errors.values, rtol=1e-11, atol=1e-11)
 
     lm_hac = IV2SLS(y_m, exog_m, endog_m, z_m).fit(
         cov_type="kernel", kernel="bartlett", bandwidth=4, debiased=False
@@ -492,27 +492,27 @@ def test_iv_mroz_and_card_estimators_vcov_weights_formula_and_weak_iv_diagnostic
     so_hac = so.panel.fit_iv(
         y_m, endog_m, z_m, exog_m, vcov="hac", hac_lags=4, hac_kernel="bartlett", small_sample=False
     )
-    _assert_close(so_hac["std_errors"], lm_hac.std_errors.values, rtol=1e-11, atol=1e-11)
+    _assert_close(so_hac.std_errors, lm_hac.std_errors.values, rtol=1e-11, atol=1e-11)
 
     lm_w = IV2SLS(y_m, exog_m, endog_m, z_m, weights=w_m).fit(cov_type="unadjusted", debiased=True)
     so_w = so.panel.fit_iv(
         y_m, endog_m, z_m, exog_m, weights=w_m, vcov="homoskedastic", small_sample=True
     )
-    _assert_close(so_w["coefficients"], lm_w.params.values, rtol=1e-11, atol=1e-11)
-    _assert_close(so_w["std_errors"], lm_w.std_errors.values, rtol=1e-11, atol=1e-11)
+    _assert_close(so_w.coefficients, lm_w.params.values, rtol=1e-11, atol=1e-11)
+    _assert_close(so_w.std_errors, lm_w.std_errors.values, rtol=1e-11, atol=1e-11)
 
     # LIML (coefs & kappa vs linearmodels; standard asymptotic X'P_ZX bread SEs analytically)
     lm_liml = IVLIML(y_m, exog_m, endog_m, z_m).fit(cov_type="unadjusted", debiased=True)
     so_liml = so.panel.fit_iv(
         y_m, endog_m, z_m, exog_m, estimator="liml", vcov="homoskedastic", small_sample=True
     )
-    _assert_close(so_liml["coefficients"], lm_liml.params.values, rtol=1e-11, atol=1e-11)
-    _assert_close(so_liml["kappa"], lm_liml.kappa, rtol=1e-11, atol=1e-11)
+    _assert_close(so_liml.coefficients, lm_liml.params.values, rtol=1e-11, atol=1e-11)
+    _assert_close(so_liml.kappa, lm_liml.kappa, rtol=1e-11, atol=1e-11)
     p_z = z_full @ np.linalg.pinv(z_full)
-    u_liml = y_m - x_full @ so_liml["coefficients"]
+    u_liml = y_m - x_full @ so_liml.coefficients
     s2_liml = float(u_liml @ u_liml) / (len(y_m) - x_full.shape[1])
     se_liml_asymp = np.sqrt(np.diag(s2_liml * np.linalg.inv(x_full.T @ p_z @ x_full)))
-    _assert_close(so_liml["std_errors"], se_liml_asymp, rtol=1e-11, atol=1e-11)
+    _assert_close(so_liml.std_errors, se_liml_asymp, rtol=1e-11, atol=1e-11)
 
     # 2-step IV-GMM vs linearmodels.IVGMM + exact Hansen J (both step-1 W and updated W)
     lm_gmm = IVGMM(y_m, exog_m, endog_m, z_m, weight_type="robust").fit(
@@ -521,15 +521,15 @@ def test_iv_mroz_and_card_estimators_vcov_weights_formula_and_weak_iv_diagnostic
     so_gmm = so.panel.fit_iv(
         y_m, endog_m, z_m, exog_m, estimator="gmm", gmm_steps=2, vcov="hc0", small_sample=False
     )
-    _assert_close(so_gmm["coefficients"], lm_gmm.params.values, rtol=1e-11, atol=1e-11)
-    _assert_close(so_gmm["std_errors"], lm_gmm.std_errors.values, rtol=1e-11, atol=1e-11)
-    _assert_close(so_gmm["gmm_objective"], lm_gmm.j_stat.stat, rtol=1e-10, atol=1e-10)
-    u_g2 = y_m - x_full @ so_gmm["coefficients"]
+    _assert_close(so_gmm.coefficients, lm_gmm.params.values, rtol=1e-11, atol=1e-11)
+    _assert_close(so_gmm.std_errors, lm_gmm.std_errors.values, rtol=1e-11, atol=1e-11)
+    _assert_close(so_gmm.gmm_objective, lm_gmm.j_stat.stat, rtol=1e-10, atol=1e-10)
+    u_g2 = y_m - x_full @ so_gmm.coefficients
     g_u2 = z_full.T @ u_g2
     s_u2 = (z_full * u_g2[:, None]).T @ (z_full * u_g2[:, None])
     j_updated = float(g_u2 @ np.linalg.solve(s_u2, g_u2))
     _assert_close(
-        so_gmm["diagnostics"]["overid_test"]["statistic"], j_updated, rtol=1e-10, atol=1e-10
+        so_gmm.diagnostics["overid_test"]["statistic"], j_updated, rtol=1e-10, atol=1e-10
     )
 
     # IV-CUE on well-scaled `mroz` covariates vs linearmodels.IVGMMCUE
@@ -546,8 +546,8 @@ def test_iv_mroz_and_card_estimators_vcov_weights_formula_and_weak_iv_diagnostic
     so_cue = so.panel.fit_iv(
         y_m, endog_m, z_m, exog_s, estimator="cue", vcov="hc0", small_sample=False
     )
-    _assert_close(so_cue["coefficients"], lm_cue.params.values, rtol=1e-4, atol=1e-5)
-    _assert_close(so_cue["std_errors"], lm_cue.std_errors.values, rtol=1e-4, atol=1e-5)
+    _assert_close(so_cue.coefficients, lm_cue.params.values, rtol=1e-4, atol=1e-5)
+    _assert_close(so_cue.std_errors, lm_cue.std_errors.values, rtol=1e-4, atol=1e-5)
 
     # Formula parity on `mroz` across Pandas, Polars, PyArrow
     mr_sub = mr[["lwage", "exper", "expersq", "educ", "fatheduc", "motheduc"]].reset_index(
@@ -565,7 +565,7 @@ def test_iv_mroz_and_card_estimators_vcov_weights_formula_and_weak_iv_diagnostic
         small_sample=True,
     )
     for fit in (so_f_pd, so_f_pl, so_f_pa):
-        _assert_close(fit["coefficients"], lm_2sls.params.values, rtol=1e-11, atol=1e-11)
+        _assert_close(fit.coefficients, lm_2sls.params.values, rtol=1e-11, atol=1e-11)
 
     # 2. Wooldridge `card` dataset: HC1 + Driscoll-Kraay SEs + KP rk F
     cd = card.load().dropna(
@@ -579,17 +579,17 @@ def test_iv_mroz_and_card_estimators_vcov_weights_formula_and_weak_iv_diagnostic
     z_c = cd[["nearc4", "nearc2"]].to_numpy(float)
     lm_cd = IV2SLS(y_c, exog_c, endog_c, z_c).fit(cov_type="robust", debiased=True)
     so_cd = so.panel.fit_iv(y_c, endog_c, z_c, exog_c, vcov="hc1", small_sample=True)
-    _assert_close(so_cd["coefficients"], lm_cd.params.values, rtol=1e-10, atol=1e-10)
-    _assert_close(so_cd["std_errors"], lm_cd.std_errors.values, rtol=1e-10, atol=1e-10)
-    assert so_cd["diagnostics"]["kleibergen_paap_rk_f"] > 5.0
-    assert so_cd["diagnostics"]["anderson_rubin_ci"] is not None
+    _assert_close(so_cd.coefficients, lm_cd.params.values, rtol=1e-10, atol=1e-10)
+    _assert_close(so_cd.std_errors, lm_cd.std_errors.values, rtol=1e-10, atol=1e-10)
+    assert so_cd.diagnostics["kleibergen_paap_rk_f"] > 5.0
+    assert so_cd.diagnostics["anderson_rubin_ci"] is not None
 
     # Driscoll-Kraay IV SEs on `card` grouped by age cohorts
     t_card = pd.factorize(cd["age"])[0]
     so_dk = so.panel.fit_iv(
         y_c, endog_c, z_c, exog_c, vcov="driscoll_kraay", time_ids=t_card, hac_lags=2
     )
-    assert np.all(np.isfinite(so_dk["std_errors"])) and np.all(so_dk["std_errors"] > 0.0)
+    assert np.all(np.isfinite(so_dk.std_errors)) and np.all(so_dk.std_errors > 0.0)
 
     # 3. Multi-endogenous (K2=2) exact Cragg-Donald minimum-eigenvalue F & AR F + weak-IV unbounded CI
     n_m = 300
@@ -611,11 +611,11 @@ def test_iv_mroz_and_card_estimators_vcov_weights_formula_and_weak_iv_diagnostic
     cd_exact = float(
         np.min(np.linalg.eigvals(np.linalg.solve(s_vv, xe_t.T @ p_z2t @ xe_t) / 3.0).real)
     )
-    _assert_close(so_2e["diagnostics"]["cragg_donald_f"], cd_exact, rtol=1e-11, atol=1e-11)
+    _assert_close(so_2e.diagnostics["cragg_donald_f"], cd_exact, rtol=1e-11, atol=1e-11)
     y2_t = m_ex2 @ y2
     ar_exact = ((y2_t @ p_z2t @ y2_t) / 3.0) / ((y2_t @ m_z2t @ y2_t) / (n_m - 5))
     _assert_close(
-        so_2e["diagnostics"]["anderson_rubin_test"]["statistic"], ar_exact, rtol=1e-11, atol=1e-11
+        so_2e.diagnostics["anderson_rubin_test"]["statistic"], ar_exact, rtol=1e-11, atol=1e-11
     )
 
     # Weak-IV regime: near-zero first stage triggers unbounded AR confidence set
@@ -624,9 +624,9 @@ def test_iv_mroz_and_card_estimators_vcov_weights_formula_and_weak_iv_diagnostic
     x_wk = (0.005 * z_wk[:, 0] + 0.8 * e_wk + rng.normal(size=200))[:, None]
     y_wk = 1.0 + 2.0 * x_wk[:, 0] + e_wk
     so_wk = so.panel.fit_iv(y_wk, x_wk, z_wk, np.ones((200, 1)))
-    assert so_wk["diagnostics"]["cragg_donald_f"] < 3.84
-    assert so_wk["diagnostics"]["anderson_rubin_ci_unbounded"] is True
-    assert so_wk["diagnostics"]["anderson_rubin_ci"] is None
+    assert so_wk.diagnostics["cragg_donald_f"] < 3.84
+    assert so_wk.diagnostics["anderson_rubin_ci_unbounded"] is True
+    assert so_wk.diagnostics["anderson_rubin_ci"] is None
 
 
 def test_iv_cue_mroz_unscaled_convergence() -> None:
@@ -642,8 +642,8 @@ def test_iv_cue_mroz_unscaled_convergence() -> None:
     so_cue = so.panel.fit_iv(
         y_m, endog_m, z_m, exog_m, estimator="cue", vcov="hc0", small_sample=False
     )
-    _assert_close(so_cue["coefficients"], lm_cue.params.values, rtol=1e-4, atol=1e-4)
-    _assert_close(so_cue["std_errors"], lm_cue.std_errors.values, rtol=1e-4, atol=1e-4)
+    _assert_close(so_cue.coefficients, lm_cue.params.values, rtol=1e-4, atol=1e-4)
+    _assert_close(so_cue.std_errors, lm_cue.std_errors.values, rtol=1e-4, atol=1e-4)
 
 
 def test_sur_and_three_sls_grunfeld_debiased_iterated_mcelroy_bp_lm() -> None:
@@ -1079,7 +1079,7 @@ def test_staggered_did_cs_sun_abraham_borusyak_event_study_and_honest_did_lp() -
     fe_sa = so.panel.fit_fe_ols(
         y_d, np.column_stack(inter_cols), [u_d, t_d], vcov="clustered", clusters=u_d
     )
-    b_int, v_int = fe_sa["coefficients"], fe_sa["vcov"]
+    b_int, v_int = fe_sa.coefficients, fe_sa.vcov()
     for est in sa["estimates"]:
         e = est["event_time"]
         idxs = [i for i, (_, ev) in enumerate(inter_keys) if ev == e]

@@ -24,7 +24,7 @@ use so_special::{expit, lgamma, log_ndtr, log_norm_sf, logit, norm_cdf, norm_ppf
 use crate::linear::EquilibratedChol;
 use crate::utils::{
     CoefTableInput, HALF_LN_2PI, build_summary_table, norm_pdf, normal_inference,
-    resolve_col_names, serde_mat, std_errors_from_vcov, symmetrize, validate_xy,
+    resolve_col_names, serde_mat, serde_opt_mat, std_errors_from_vcov, symmetrize, validate_xy,
 };
 use crate::vcov::{
     ClusterSpec, VcovRequest, compute_sandwich_vcov, equilibrate_full_weights,
@@ -1077,11 +1077,159 @@ pub struct GlmFit {
     /// Optional retained observation offset vector matching `n_obs`, used in AME/MEM.
     #[serde(default)]
     retained_offset: Option<Vec<f64>>,
+    /// Stored Fisher bread matrix $(X^\top W X)^+$ retained for refit-free [`Self::with_vcov`].
+    #[serde(default, with = "serde_opt_mat")]
+    xtwx_pinv: Option<Mat<f64>>,
+    /// Equilibrated dispersion scale $\hat{\phi}_{\text{eq}}$ matching `xtwx_pinv`.
+    #[serde(default)]
+    scale_eq: f64,
+    /// Equilibrated/normalized IRLS prior weights retained for refit-free [`Self::with_vcov`].
+    #[serde(default)]
+    irls_weights: Option<Vec<f64>>,
+    /// Whether dispersion scale was fixed (`ScaleMethod::Fixed` or `Auto` on unit-dispersion family).
+    #[serde(default)]
+    is_fixed_dispersion: bool,
     /// Significance level retained for marginal effects.
     alpha: f64,
 }
 
 impl GlmFit {
+    /// Recompute parameter covariance, standard errors, $z$-statistics, $p$-values, and
+    /// confidence intervals under an alternative covariance specification without refitting IRLS.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] if `x`/`y` dimensions mismatch, non-finite inputs are supplied,
+    /// the fitted bread matrix is absent, or the requested `Weights × VcovKind` combination is
+    /// mathematically invalid (e.g., `Sampling + Homoskedastic`, `Analytic + fixed dispersion + Homoskedastic`).
+    pub fn with_vcov(
+        &self,
+        x: MatRef<'_, f64>,
+        y: &[f64],
+        req: &VcovRequest<'_>,
+    ) -> SoResult<Self> {
+        let n = x.nrows();
+        let p = x.ncols();
+        if n != self.n_obs || p != self.coefficients.len() {
+            return Err(SoError::DimensionMismatch {
+                context: "GlmFit::with_vcov design matrix".to_owned(),
+                expected: self.n_obs,
+                actual: n,
+            });
+        }
+        if y.len() != n {
+            return Err(SoError::DimensionMismatch {
+                context: "GlmFit::with_vcov response y".to_owned(),
+                expected: n,
+                actual: y.len(),
+            });
+        }
+        validate_finite_mat("x", x)?;
+        validate_finite_slice("y", y)?;
+
+        let bread = self.xtwx_pinv.as_ref().ok_or_else(|| {
+            SoError::UnsupportedOperation(
+                "GlmFit::with_vcov requires stored Fisher bread matrix from GlmModel::fit"
+                    .to_owned(),
+            )
+        })?;
+        let has_interior = self.has_interior_omission || req.has_interior_omission;
+        let prior_weights = self.irls_weights.as_deref();
+        let has_zero_prior = prior_weights.is_some_and(|pw| pw.iter().any(|&w| w <= 0.0));
+
+        if self.weight_kind == WeightKind::Analytic
+            && self.is_fixed_dispersion
+            && matches!(req.kind, VcovKind::Homoskedastic)
+        {
+            return Err(SoError::InvalidInput(
+                "GLM with Weights::Analytic and fixed dispersion (Binomial/Poisson/NegativeBinomial with ScaleMethod::Auto, or ScaleMethod::Fixed) does not support VcovKind::Homoskedastic because analytic weights are only defined up to a positive scale; use Weights::Frequency for replicate counts, prior_weights (var_weights) for exact trial/exposure divisors, Quasi*/ScaleMethod::Pearson for estimated dispersion, or a sandwich VcovKind (HC0–HC4/Clustered)"
+                    .to_owned(),
+            ));
+        }
+        validate_weights_vcov_compatibility(
+            self.weight_kind,
+            req.kind,
+            has_interior,
+            has_zero_prior,
+        )?;
+
+        let scale_eq = if self.scale_eq > 0.0 {
+            self.scale_eq
+        } else {
+            self.scale
+        };
+        let vcov = if matches!(req.kind, VcovKind::Homoskedastic) {
+            let mut v = Mat::from_fn(p, p, |i, j| scale_eq * bread[(i, j)]);
+            symmetrize(&mut v)?;
+            v
+        } else {
+            let scores = Mat::from_fn(n, p, |i, j| {
+                let wi = prior_weights.map_or(1.0, |w| w[i]);
+                if wi <= 0.0 {
+                    return 0.0;
+                }
+                let mi = self.mu[i];
+                let dmu = self.link.dmu_deta_with_mean(self.eta[i], Some(mi));
+                let var = self.family.variance(mi).max(1e-15);
+                wi * (y[i] - mi) * (dmu / var) * x[(i, j)]
+            });
+            let need_hat = matches!(req.kind, VcovKind::HC2 | VcovKind::HC3 | VcovKind::HC4);
+            let hat_diag: Option<Vec<f64>> = if need_hat {
+                let wx = Mat::from_fn(n, p, |i, j| {
+                    let wi = prior_weights.map_or(1.0, |w| w[i]);
+                    if wi <= 0.0 {
+                        return 0.0;
+                    }
+                    let mi = self.mu[i];
+                    let dmu = self.link.dmu_deta_with_mean(self.eta[i], Some(mi));
+                    let var = self.family.variance(mi).max(1e-15);
+                    let cw = (((dmu * dmu) / var).max(1e-15)) * wi;
+                    cw.sqrt() * x[(i, j)]
+                });
+                let mut h = ColPivQrSolver::factor_equilibrated(wx.as_ref())?.hat_diag()?;
+                if let Some(pw) = prior_weights {
+                    for (hi, &wi) in h.iter_mut().zip(pw.iter()) {
+                        if wi <= 0.0 {
+                            *hi = 0.0;
+                        } else if self.weight_kind == WeightKind::Frequency {
+                            *hi /= wi;
+                        }
+                    }
+                }
+                Some(h)
+            } else {
+                None
+            };
+            let mut req_eff = req.clone();
+            if req_eff.df_resid <= 0.0 {
+                req_eff.df_resid = self.df_resid;
+            }
+            if req_eff.sigma2.is_none() {
+                req_eff.sigma2 = Some(scale_eq);
+            }
+            req_eff.weight_kind = self.weight_kind;
+            req_eff.weights = prior_weights;
+            req_eff.has_interior_omission = has_interior;
+            if let Some(ref h) = hat_diag {
+                req_eff.hat_diag = Some(h.as_slice());
+            }
+            compute_sandwich_vcov(bread.as_ref(), scores.as_ref(), &req_eff)?
+        };
+
+        let std_errors = std_errors_from_vcov(vcov.as_ref());
+        let (z_values, p_values, conf_int) =
+            normal_inference(&self.coefficients, &std_errors, self.alpha)?;
+
+        let mut updated = self.clone();
+        updated.vcov = vcov;
+        updated.vcov_kind = req.kind;
+        updated.std_errors = std_errors;
+        updated.z_values = z_values;
+        updated.p_values = p_values;
+        updated.conf_int = conf_int;
+        Ok(updated)
+    }
+
     /// Return standardized [`FitDiagnostics`] including ADR-005 weight semantics and sample counts.
     #[must_use]
     pub fn diagnostics(&self) -> FitDiagnostics {
@@ -3619,6 +3767,11 @@ impl GlmModel {
         });
         let retained_offset = offset.map(<[f64]>::to_vec);
 
+        let is_fixed_dispersion = config.prior_weights.is_none()
+            && (matches!(config.scale_method, ScaleMethod::Fixed(_))
+                || (matches!(config.scale_method, ScaleMethod::Auto)
+                    && config.family.has_unit_dispersion()));
+
         Ok(GlmFit {
             family: config.family,
             link,
@@ -3655,6 +3808,10 @@ impl GlmModel {
             encoding,
             normalized_weights,
             retained_offset,
+            xtwx_pinv: Some(bread),
+            scale_eq,
+            irls_weights: w_irls_owned,
+            is_fixed_dispersion,
             alpha: config.alpha,
         })
     }

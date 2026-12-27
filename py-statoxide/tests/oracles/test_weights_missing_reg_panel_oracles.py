@@ -101,18 +101,18 @@ def test_statsmodels_frequency_ols_and_hc_oracle() -> None:
     sm_ols = sm.OLS(y_exp, x_exp).fit()
 
     fit_f = so.reg.fit_ols(X_FIX, Y_LIN, weights=FW, weight_type="frequency")
-    np.testing.assert_allclose(fit_f["coefficients"], sm_ols.params, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(fit_f["std_errors"], sm_ols.bse, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(fit_f["df_resid"], sm_ols.df_resid, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(fit_f["log_likelihood"], sm_ols.llf, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(fit_f["aic"], sm_ols.aic, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(fit_f["bic"], sm_ols.bic, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(fit_f.coefficients, sm_ols.params, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(fit_f.std_errors, sm_ols.bse, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(fit_f.df_resid, sm_ols.df_resid, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(fit_f.log_likelihood, sm_ols.llf, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(fit_f.aic, sm_ols.aic, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(fit_f.bic, sm_ols.bic, rtol=1e-12, atol=1e-12)
 
     for hc_so, hc_sm in [("hc0", "HC0"), ("hc1", "HC1"), ("hc2", "HC2"), ("hc3", "HC3")]:
         sm_hc = sm.OLS(y_exp, x_exp).fit(cov_type=hc_sm)
         so_hc = so.reg.fit_ols(X_FIX, Y_LIN, weights=FW, weight_type="frequency", vcov_kind=hc_so)
         np.testing.assert_allclose(
-            so_hc["std_errors"], sm_hc.bse, rtol=1e-12, atol=1e-12, err_msg=f"freq {hc_so}"
+            so_hc.std_errors, sm_hc.bse, rtol=1e-12, atol=1e-12, err_msg=f"freq {hc_so}"
         )
 
     # Clustered frequency weights (with dead cluster 99 on w=0 row)
@@ -130,7 +130,7 @@ def test_statsmodels_frequency_ols_and_hc_oracle() -> None:
         clusters=cl,
         small_sample_correction=True,
     )
-    np.testing.assert_allclose(so_cl["std_errors"], sm_cl.bse, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(so_cl.std_errors, sm_cl.bse, rtol=1e-12, atol=1e-12)
 
 
 def test_statsmodels_analytic_wls_and_hc_oracle() -> None:
@@ -138,17 +138,17 @@ def test_statsmodels_analytic_wls_and_hc_oracle() -> None:
     sm_wls = sm.WLS(Y_LIN[mask], X_FIX[mask], weights=AW[mask]).fit()
     so_wls = so.reg.fit_wls(X_FIX, Y_LIN, AW, weight_type="analytic")
 
-    np.testing.assert_allclose(so_wls["coefficients"], sm_wls.params, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(so_wls["std_errors"], sm_wls.bse, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(so_wls["log_likelihood"], sm_wls.llf, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(so_wls["aic"], sm_wls.aic, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(so_wls["bic"], sm_wls.bic, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(so_wls.coefficients, sm_wls.params, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(so_wls.std_errors, sm_wls.bse, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(so_wls.log_likelihood, sm_wls.llf, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(so_wls.aic, sm_wls.aic, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(so_wls.bic, sm_wls.bic, rtol=1e-12, atol=1e-12)
 
     for hc_so, hc_sm in [("hc0", "HC0"), ("hc1", "HC1"), ("hc2", "HC2"), ("hc3", "HC3")]:
         sm_hc = sm.WLS(Y_LIN[mask], X_FIX[mask], weights=AW[mask]).fit(cov_type=hc_sm)
         so_hc = so.reg.fit_wls(X_FIX, Y_LIN, AW, weight_type="analytic", vcov_kind=hc_so)
         np.testing.assert_allclose(
-            so_hc["std_errors"], sm_hc.bse, rtol=1e-12, atol=1e-12, err_msg=f"analytic {hc_so}"
+            so_hc.std_errors, sm_hc.bse, rtol=1e-12, atol=1e-12, err_msg=f"analytic {hc_so}"
         )
 
 
@@ -171,11 +171,11 @@ def test_statsmodels_glm_freq_and_analytic_oracles() -> None:
     so_gf = so.reg.fit_glm(
         X_FIX, Y_POS, family="gamma", link="log", weights=FW, weight_type="frequency"
     )
-    np.testing.assert_allclose(so_gf["coefficients"], sm_gf.params, rtol=1e-9, atol=1e-9)
-    np.testing.assert_allclose(so_gf["std_errors"], sm_gf.bse, rtol=1e-9, atol=1e-9)
-    np.testing.assert_allclose(so_gf["scale"], sm_gf.scale, rtol=1e-9, atol=1e-9)
-    np.testing.assert_allclose(so_gf["log_likelihood"], sm_ge.llf, rtol=1e-9, atol=1e-9)
-    np.testing.assert_allclose(so_gf["aic"], sm_ge.aic, rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(so_gf.coefficients, sm_gf.params, rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(so_gf.std_errors, sm_gf.bse, rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(so_gf.scale, sm_gf.scale, rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(so_gf.log_likelihood, sm_ge.llf, rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(so_gf.aic, sm_ge.aic, rtol=1e-9, atol=1e-9)
 
     # Gamma(log) Analytic vs statsmodels var_weights
     sm_ga = sm.GLM(
@@ -187,8 +187,8 @@ def test_statsmodels_glm_freq_and_analytic_oracles() -> None:
     so_ga = so.reg.fit_glm(
         X_FIX, Y_POS, family="gamma", link="log", weights=AW, weight_type="analytic"
     )
-    np.testing.assert_allclose(so_ga["coefficients"], sm_ga.params, rtol=1e-9, atol=1e-9)
-    np.testing.assert_allclose(so_ga["std_errors"], sm_ga.bse, rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(so_ga.coefficients, sm_ga.params, rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(so_ga.std_errors, sm_ga.bse, rtol=1e-9, atol=1e-9)
 
     # Poisson(log) & Gaussian(identity) Frequency vs statsmodels freq_weights
     for fam_so, fam_sm in [
@@ -197,9 +197,9 @@ def test_statsmodels_glm_freq_and_analytic_oracles() -> None:
     ]:
         sm_f = sm.GLM(Y_POS[FW > 0], X_FIX[FW > 0], family=fam_sm, freq_weights=FW[FW > 0]).fit()
         so_f = so.reg.fit_glm(X_FIX, Y_POS, family=fam_so, weights=FW, weight_type="frequency")
-        np.testing.assert_allclose(so_f["coefficients"], sm_f.params, rtol=1e-9, atol=1e-9)
-        np.testing.assert_allclose(so_f["std_errors"], sm_f.bse, rtol=1e-9, atol=1e-9)
-        np.testing.assert_allclose(so_f["log_likelihood"], sm_f.llf, rtol=1e-9, atol=1e-9)
+        np.testing.assert_allclose(so_f.coefficients, sm_f.params, rtol=1e-9, atol=1e-9)
+        np.testing.assert_allclose(so_f.std_errors, sm_f.bse, rtol=1e-9, atol=1e-9)
+        np.testing.assert_allclose(so_f.log_likelihood, sm_f.llf, rtol=1e-9, atol=1e-9)
 
 
 # ============================================================================
@@ -229,10 +229,10 @@ cat(sprintf(
     so_gam = so.reg.fit_glm(
         X_FIX, Y_POS, family="gamma", link="log", weights=AW, weight_type="analytic"
     )
-    np.testing.assert_allclose(so_wls["coefficients"], ref["wls_coef"], rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(so_wls["std_errors"], ref["wls_se"], rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(so_gam["coefficients"], ref["gam_coef"], rtol=1e-9, atol=1e-9)
-    np.testing.assert_allclose(so_gam["std_errors"], ref["gam_se"], rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(so_wls.coefficients, ref["wls_coef"], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(so_wls.std_errors, ref["wls_se"], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(so_gam.coefficients, ref["gam_coef"], rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(so_gam.std_errors, ref["gam_se"], rtol=1e-9, atol=1e-9)
 
     if HAS_R_SANDWICH:
         r_hc = """
@@ -254,7 +254,7 @@ cat(sprintf(
         for hc in ("hc0", "hc1", "hc2", "hc3", "hc4"):
             so_hc = so.reg.fit_wls(X_FIX, Y_LIN, AW, weight_type="analytic", vcov_kind=hc)
             np.testing.assert_allclose(
-                so_hc["std_errors"], ref_hc[hc], rtol=1e-12, atol=1e-12, err_msg=f"R sandwich {hc}"
+                so_hc.std_errors, ref_hc[hc], rtol=1e-12, atol=1e-12, err_msg=f"R sandwich {hc}"
             )
 
 
@@ -290,16 +290,16 @@ def test_panel_fe_ols_compressed_fw3_singleton_and_replication() -> None:
             y, x, [fe], vcov=vcov_name, weights=fw, weight_type="frequency", **kw_f
         )
         fit_e = so.panel.fit_fe_ols(y_e, x_e, [fe_e], vcov=vcov_name, **kw_e)
-        assert fit_f["n_singletons_dropped"] == 1
-        assert fit_e["n_singletons_dropped"] == 1
-        assert fit_f["absorbed_dof"] == 3
-        np.testing.assert_allclose(fit_f["df_resid"], fit_e["df_resid"], rtol=1e-12, atol=1e-12)
+        assert fit_f.n_singletons_dropped == 1
+        assert fit_e.n_singletons_dropped == 1
+        assert fit_f.absorbed_dof == 3
+        np.testing.assert_allclose(fit_f.df_resid, fit_e.df_resid, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(
-            fit_f["coefficients"], fit_e["coefficients"], rtol=1e-12, atol=1e-12
+            fit_f.coefficients, fit_e.coefficients, rtol=1e-12, atol=1e-12
         )
         np.testing.assert_allclose(
-            fit_f["std_errors"],
-            fit_e["std_errors"],
+            fit_f.std_errors,
+            fit_e.std_errors,
             rtol=1e-12,
             atol=1e-12,
             err_msg=f"FeOls freq {vcov_name}",
@@ -311,8 +311,8 @@ def test_panel_fe_ols_compressed_fw3_singleton_and_replication() -> None:
         "y ~ x1 | fe", df_f, weights=fw, weight_type="frequency"
     )
     fit_ef = so.panel.fit_fe_ols(y_e, x_e, [fe_e])
-    np.testing.assert_allclose(fit_ff["coefficients"], fit_ef["coefficients"], rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(fit_ff["std_errors"], fit_ef["std_errors"], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(fit_ff.coefficients, fit_ef.coefficients, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(fit_ff.std_errors, fit_ef.std_errors, rtol=1e-12, atol=1e-12)
 
 
 @pytest.mark.skipif(not HAS_PYFIXEST, reason="pyfixest not installed")
@@ -340,10 +340,10 @@ def test_pyfixest_weighted_hdfe_oracle() -> None:
         hdfe_tol=1e-12,
     )
     np.testing.assert_allclose(
-        so_fit["coefficients"], pf_fit.coef().to_numpy(), rtol=1e-8, atol=1e-9
+        so_fit.coefficients, pf_fit.coef().to_numpy(), rtol=1e-8, atol=1e-9
     )
     np.testing.assert_allclose(
-        so_fit["std_errors"], pf_fit.se().to_numpy(), rtol=1e-8, atol=1e-9
+        so_fit.std_errors, pf_fit.se().to_numpy(), rtol=1e-8, atol=1e-9
     )
 
     pf_cl = pf.feols(
@@ -360,7 +360,7 @@ def test_pyfixest_weighted_hdfe_oracle() -> None:
     )
     # pyfixest stops alternating projections at default demean tol 1e-8 (~1e-9 diff).
     np.testing.assert_allclose(
-        so_cl["std_errors"], pf_cl.se().to_numpy(), rtol=1e-7, atol=1e-8
+        so_cl.std_errors, pf_cl.se().to_numpy(), rtol=1e-7, atol=1e-8
     )
 
     # Verify StatOxide's exact 1e-12 precision against explicit-dummy statsmodels WLS!
@@ -369,10 +369,10 @@ def test_pyfixest_weighted_hdfe_oracle() -> None:
     x_lsdv = np.column_stack([df["x1"].to_numpy(), df["x2"].to_numpy(), d_firm, d_year])
     sm_lsdv = sm.WLS(df["y"].to_numpy(), x_lsdv, weights=w).fit()
     np.testing.assert_allclose(
-        so_fit["coefficients"], sm_lsdv.params[:2], rtol=1e-11, atol=1e-11
+        so_fit.coefficients, sm_lsdv.params[:2], rtol=1e-11, atol=1e-11
     )
     np.testing.assert_allclose(
-        so_fit["std_errors"], sm_lsdv.bse[:2], rtol=1e-11, atol=1e-11
+        so_fit.std_errors, sm_lsdv.bse[:2], rtol=1e-11, atol=1e-11
     )
 
 
@@ -398,10 +398,10 @@ def test_panel_iv_frequency_replication_and_analytic_scale_invariance() -> None:
             y_e, d_e, z_e, x_exog=xe_e, fe_groups=[fe_e], vcov=vcov_name
         )
         np.testing.assert_allclose(
-            fit_f["coefficients"], fit_e["coefficients"], rtol=1e-11, atol=1e-11
+            fit_f.coefficients, fit_e.coefficients, rtol=1e-11, atol=1e-11
         )
         np.testing.assert_allclose(
-            fit_f["std_errors"], fit_e["std_errors"], rtol=1e-11, atol=1e-11
+            fit_f.std_errors, fit_e.std_errors, rtol=1e-11, atol=1e-11
         )
 
     # Analytic scale invariance including extreme 1e120 and exact 0-ULP dyadic 8.0
@@ -414,11 +414,11 @@ def test_panel_iv_frequency_replication_and_analytic_scale_invariance() -> None:
             weights=aw * c, weight_type="analytic",
         )
         if c == 8.0:
-            np.testing.assert_array_equal(sc["coefficients"], base["coefficients"])
-            np.testing.assert_array_equal(sc["std_errors"], base["std_errors"])
+            np.testing.assert_array_equal(sc.coefficients, base.coefficients)
+            np.testing.assert_array_equal(sc.std_errors, base.std_errors)
         else:
-            np.testing.assert_allclose(sc["coefficients"], base["coefficients"], rtol=1e-13, atol=1e-13)
-            np.testing.assert_allclose(sc["std_errors"], base["std_errors"], rtol=1e-13, atol=1e-13)
+            np.testing.assert_allclose(sc.coefficients, base.coefficients, rtol=1e-13, atol=1e-13)
+            np.testing.assert_allclose(sc.std_errors, base.std_errors, rtol=1e-13, atol=1e-13)
 
 
 # ============================================================================
@@ -431,20 +431,20 @@ def test_scale_invariance_and_zero_weight_padding_across_endpoints() -> None:
     for c in (7.5, 1e120, 8.0):
         sc = so.reg.fit_wls(X_FIX, Y_LIN, AW * c, weight_type="analytic", vcov_kind="hc3")
         if c == 8.0:
-            np.testing.assert_array_equal(sc["coefficients"], base_wls["coefficients"])
-            np.testing.assert_array_equal(sc["std_errors"], base_wls["std_errors"])
+            np.testing.assert_array_equal(sc.coefficients, base_wls.coefficients)
+            np.testing.assert_array_equal(sc.std_errors, base_wls.std_errors)
         else:
-            np.testing.assert_allclose(sc["coefficients"], base_wls["coefficients"], rtol=1e-13, atol=1e-13)
-            np.testing.assert_allclose(sc["std_errors"], base_wls["std_errors"], rtol=1e-13, atol=1e-13)
-        np.testing.assert_allclose(sc["log_likelihood"], base_wls["log_likelihood"], rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(sc.coefficients, base_wls.coefficients, rtol=1e-13, atol=1e-13)
+            np.testing.assert_allclose(sc.std_errors, base_wls.std_errors, rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(sc.log_likelihood, base_wls.log_likelihood, rtol=1e-12, atol=1e-12)
 
     # Sampling scale invariance (HC1, 0-ULP dyadic)
     base_pw = so.reg.fit_wls(X_FIX, Y_LIN, AW, weight_type="sampling", vcov_kind="hc1")
     pw_8 = so.reg.fit_wls(X_FIX, Y_LIN, AW * 8.0, weight_type="sampling", vcov_kind="hc1")
-    np.testing.assert_array_equal(pw_8["coefficients"], base_pw["coefficients"])
-    np.testing.assert_array_equal(pw_8["std_errors"], base_pw["std_errors"])
-    np.testing.assert_array_equal(pw_8["sigma"], base_pw["sigma"])
-    assert np.isnan(base_pw["log_likelihood"])
+    np.testing.assert_array_equal(pw_8.coefficients, base_pw.coefficients)
+    np.testing.assert_array_equal(pw_8.std_errors, base_pw.std_errors)
+    np.testing.assert_array_equal(pw_8.sigma, base_pw.sigma)
+    assert np.isnan(base_pw.log_likelihood)
 
     # Zero-weight dead-row & dead-cluster padding invariance
     x_pad = np.vstack([X_FIX[:5], [[1.0, 1e6], [1.0, -1e6]]])
@@ -459,9 +459,9 @@ def test_scale_invariance_and_zero_weight_padding_across_endpoints() -> None:
     fit_pad = so.reg.fit_wls(
         x_pad, y_pad, aw_pad, weight_type="analytic", vcov_kind="clustered", clusters=cl_pad
     )
-    np.testing.assert_allclose(fit_pad["coefficients"], fit_clean["coefficients"], rtol=1e-13, atol=1e-13)
-    np.testing.assert_allclose(fit_pad["std_errors"], fit_clean["std_errors"], rtol=1e-13, atol=1e-13)
-    np.testing.assert_allclose(fit_pad["log_likelihood"], fit_clean["log_likelihood"], rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(fit_pad.coefficients, fit_clean.coefficients, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(fit_pad.std_errors, fit_clean.std_errors, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(fit_pad.log_likelihood, fit_clean.log_likelihood, rtol=1e-13, atol=1e-13)
 
 
 # ============================================================================
@@ -490,10 +490,10 @@ def test_missing_omit_listwise_alignment() -> None:
         vcov_kind="clustered", clusters="cl",
     )
     np.testing.assert_allclose(
-        fit_f_omit["coefficients"], fit_f_clean["coefficients"], rtol=1e-13, atol=1e-13
+        fit_f_omit.coefficients, fit_f_clean.coefficients, rtol=1e-13, atol=1e-13
     )
     np.testing.assert_allclose(
-        fit_f_omit["std_errors"], fit_f_clean["std_errors"], rtol=1e-13, atol=1e-13
+        fit_f_omit.std_errors, fit_f_clean.std_errors, rtol=1e-13, atol=1e-13
     )
 
     # Matrix fit_wls with NaN in weights omitted
@@ -504,7 +504,7 @@ def test_missing_omit_listwise_alignment() -> None:
         x_mat, df["y"].to_numpy(), w_nan, weight_type="analytic", missing="omit"
     )
     np.testing.assert_allclose(
-        fit_m_omit["coefficients"], fit_f_clean["coefficients"], rtol=1e-13, atol=1e-13
+        fit_m_omit.coefficients, fit_f_clean.coefficients, rtol=1e-13, atol=1e-13
     )
 
     # GLM formula with NaN omitted
@@ -518,8 +518,8 @@ def test_missing_omit_listwise_alignment() -> None:
         "y ~ x", df_g.dropna().reset_index(drop=True), family="gamma", link="log",
         weights=w_clean, weight_type="analytic", missing="raise",
     )
-    np.testing.assert_allclose(g_omit["coefficients"], g_clean["coefficients"], rtol=1e-11, atol=1e-11)
-    np.testing.assert_allclose(g_omit["std_errors"], g_clean["std_errors"], rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(g_omit.coefficients, g_clean.coefficients, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(g_omit.std_errors, g_clean.std_errors, rtol=1e-11, atol=1e-11)
 
 
 # ============================================================================
@@ -567,7 +567,7 @@ def test_mandatory_refusal_matrix() -> None:
     ok_pois = so.reg.fit_glm(
         X_FIX, Y_POS, family="poisson", weights=AW, weight_type="analytic", vcov_kind="hc0"
     )
-    assert ok_pois["converged"] is True
+    assert ok_pois.converged is True
 
     # 6. GLM mutual exclusion: both non-uniform weights and prior_weights
     with pytest.raises((ValueError, so.StatOxideError)):
@@ -633,9 +633,9 @@ def test_round2_audit_s7_formula_cluster_time_omit_and_dot_expansion() -> None:
     fit_clean = so.reg.fit_ols_formula(
         "y ~ x", df_clean, vcov_kind="clustered", clusters="cl", missing="raise"
     )
-    assert fit_omit["col_names"] == ["(Intercept)", "x"]
-    np.testing.assert_allclose(fit_omit["coefficients"], fit_clean["coefficients"], rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(fit_omit["std_errors"], fit_clean["std_errors"], rtol=1e-12, atol=1e-12)
+    assert fit_omit.col_names == ["(Intercept)", "x"]
+    np.testing.assert_allclose(fit_omit.coefficients, fit_clean.coefficients, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(fit_omit.std_errors, fit_clean.std_errors, rtol=1e-12, atol=1e-12)
 
     # GLM formula with "y ~ ." + clusters="cl" + NaN cluster omitted
     df_g = pd.DataFrame(
@@ -657,9 +657,9 @@ def test_round2_audit_s7_formula_cluster_time_omit_and_dot_expansion() -> None:
         clusters="cl",
         missing="raise",
     )
-    assert g_omit["col_names"] == ["(Intercept)", "x"]
-    np.testing.assert_allclose(g_omit["coefficients"], g_clean["coefficients"], rtol=1e-10, atol=1e-10)
-    np.testing.assert_allclose(g_omit["std_errors"], g_clean["std_errors"], rtol=1e-10, atol=1e-10)
+    assert g_omit.col_names == ["(Intercept)", "x"]
+    np.testing.assert_allclose(g_omit.coefficients, g_clean.coefficients, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(g_omit.std_errors, g_clean.std_errors, rtol=1e-10, atol=1e-10)
 
     # FE-OLS formula with "y ~ . | fe" + clusters="cl" + NaN cluster omitted
     df_fe = pd.DataFrame(
@@ -676,9 +676,9 @@ def test_round2_audit_s7_formula_cluster_time_omit_and_dot_expansion() -> None:
     fe_clean = so.panel.fit_fe_ols_formula(
         "y ~ x | fe", df_fe.dropna().reset_index(drop=True), vcov="cluster", clusters="cl", missing="raise"
     )
-    assert fe_omit["col_names"] == ["x"]
-    np.testing.assert_allclose(fe_omit["coefficients"], fe_clean["coefficients"], rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(fe_omit["std_errors"], fe_clean["std_errors"], rtol=1e-12, atol=1e-12)
+    assert fe_omit.col_names == ["x"]
+    np.testing.assert_allclose(fe_omit.coefficients, fe_clean.coefficients, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(fe_omit.std_errors, fe_clean.std_errors, rtol=1e-12, atol=1e-12)
 
     # +-Inf in table cluster column still raises even under missing="omit"
     df_inf = df.copy()
@@ -696,7 +696,7 @@ def test_round2_audit_s7_formula_cluster_time_omit_and_dot_expansion() -> None:
         }
     )
     fit_big = so.reg.fit_ols_formula("y ~ .", df_big, vcov_kind="clustered", clusters="cl")
-    assert fit_big["col_names"] == ["(Intercept)", "x"]
+    assert fit_big.col_names == ["(Intercept)", "x"]
 
 
 def test_round2_audit_s2_s4_s6_m2_python_endpoints() -> None:
@@ -713,10 +713,10 @@ def test_round2_audit_s2_s4_s6_m2_python_endpoints() -> None:
     ge = so.reg.fit_glm(
         xb_e, yb_e, family="binomial", link="logit", offset=offb_e, compute_ame=True, compute_mem=True
     )
-    np.testing.assert_allclose(gf["ame"]["effects"], ge["ame"]["effects"], rtol=1e-10, atol=1e-10)
-    np.testing.assert_allclose(gf["ame"]["std_errors"], ge["ame"]["std_errors"], rtol=1e-10, atol=1e-10)
-    np.testing.assert_allclose(gf["mem"]["effects"], ge["mem"]["effects"], rtol=1e-10, atol=1e-10)
-    np.testing.assert_allclose(gf["mem"]["std_errors"], ge["mem"]["std_errors"], rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(gf.ame["effects"], ge.ame["effects"], rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(gf.ame["std_errors"], ge.ame["std_errors"], rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(gf.mem["effects"], ge.mem["effects"], rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(gf.mem["std_errors"], ge.mem["std_errors"], rtol=1e-10, atol=1e-10)
 
     # S4: fit_fe_ols_multi omits NaN weights cleanly under missing="omit"
     fe = np.array([0, 0, 1, 1, 2, 2], dtype=np.int64)
@@ -728,7 +728,7 @@ def test_round2_audit_s2_s4_s6_m2_python_endpoints() -> None:
         [y1, y2], x_fe, fe_groups=[fe], weights=w_nan, weight_type="analytic", missing="omit"
     )
     assert len(res_m) == 2
-    assert res_m[0]["n_obs_input"] == 6
+    assert res_m[0].n_obs_input == 6
 
     # S2(c): iv_c_statistic & iv_endogeneity_c_statistic weight_type & missing wiring
     rng = np.random.default_rng(314)
@@ -772,4 +772,184 @@ def test_round2_audit_s2_s4_s6_m2_python_endpoints() -> None:
     np.testing.assert_array_equal(inf_a["covratio"], inf_a8["covratio"])
     inf_s = so.reg.ols_influence_diagnostics(X_FIX, Y_LIN, weights=AW, weight_type="sampling")
     assert np.all(np.isfinite(inf_s["dfbetas"]))
+
+
+def test_wave_a1b2_rich_result_handles_oracles_vcov_predict_and_dataframes() -> None:
+    """Oracle parity for Wave A1b-2 frozen rich result handles (`SummaryTable`,
+    `LinearResult`, `GlmResult`, `FeOlsResult`, `IvResult`):
+      - `isinstance` checks covering all 5 exported result classes (Gate 1 Symbol Oracles).
+      - Refit-free `.vcov()` (`HC3`, `Clustered`) parity <= 1e-13 vs fresh fits & `statsmodels`.
+      - Refusal parity (`Sampling + homoskedastic`, GLS & IV refit-only `.vcov()`).
+      - Formula `.predict(df_new)` including `interval='prediction'` + `new_weights`.
+      - `.confint(level=0.95)`, `.summary().to_markdown()`, `.tidy(conf_int=True)`, `.glance()`,
+        `.to_dict()`, and zero-`unsafe` lazy `.to_polars()` / `.to_pandas()`.
+    """
+    import polars as pl
+
+    rng = np.random.default_rng(202688)
+    n = 120
+    x1 = rng.standard_normal(n)
+    x2 = rng.standard_normal(n)
+    cl = np.repeat(np.arange(20, dtype=np.int64), 6)
+    aw = rng.uniform(0.5, 3.0, size=n)
+    y = 1.5 + 2.2 * x1 - 1.1 * x2 + rng.normal(scale=0.6, size=n)
+    X = np.column_stack([np.ones(n), x1, x2])
+    df = pd.DataFrame({"y": y, "x1": x1, "x2": x2, "cl": cl})
+    df_new = pd.DataFrame({"x1": [0.0, 1.0, -1.5, 0.75], "x2": [0.5, -0.25, 1.0, -0.4]})
+
+    # 1. LinearResult: refit-free HC3 & clustered VCOV parity against fresh fit AND statsmodels
+    lin = so.reg.fit_ols_formula("y ~ x1 + x2", df, weights=aw, weight_type="analytic")
+    assert isinstance(lin, so.reg.LinearResult)
+    lin_hc3_fresh = so.reg.fit_ols_formula(
+        "y ~ x1 + x2", df, vcov_kind="hc3", weights=aw, weight_type="analytic"
+    )
+    sm_hc3 = sm.WLS(y, X, weights=aw).fit(cov_type="HC3")
+    v_hc3 = lin.vcov("hc3")
+    np.testing.assert_allclose(v_hc3, lin_hc3_fresh.vcov(), rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(v_hc3, sm_hc3.cov_params(), rtol=1e-11, atol=1e-11)
+
+    lin_cl_fresh = so.reg.fit_ols(
+        X, y, vcov_kind="clustered", clusters=cl, weights=aw, weight_type="analytic"
+    )
+    sm_cl = sm.WLS(y, X, weights=aw).fit(
+        cov_type="cluster", cov_kwds={"groups": cl, "use_correction": True}
+    )
+    v_cl = lin.vcov("clustered", clusters=cl)
+    np.testing.assert_allclose(v_cl, lin_cl_fresh.vcov(), rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(v_cl, sm_cl.cov_params(), rtol=1e-11, atol=1e-11)
+
+    # Confidence intervals match statsmodels conf_int(alpha=0.05)
+    sm_ci = sm.WLS(y, X, weights=aw).fit().conf_int(alpha=0.05)
+    np.testing.assert_allclose(lin.confint(level=0.95), sm_ci, rtol=1e-11, atol=1e-11)
+
+    # Formula predict + prediction intervals with new_weights vs statsmodels get_prediction
+    new_w = np.array([0.8, 2.0, 1.5, 1.2])
+    X_new = np.column_stack([np.ones(4), df_new["x1"].to_numpy(), df_new["x2"].to_numpy()])
+    pred_pi = lin.predict(df_new, interval="prediction", level=0.95, new_weights=new_w)
+    sm_pred = sm.WLS(y, X, weights=aw).fit().get_prediction(X_new, weights=new_w).summary_frame(alpha=0.05)
+    np.testing.assert_allclose(pred_pi["mean"], sm_pred["mean"].to_numpy(), rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(
+        pred_pi["pi_lower"], sm_pred["obs_ci_lower"].to_numpy(), rtol=1e-9, atol=1e-9
+    )
+    np.testing.assert_allclose(
+        pred_pi["pi_upper"], sm_pred["obs_ci_upper"].to_numpy(), rtol=1e-9, atol=1e-9
+    )
+
+    # Sampling + homoskedastic refusal parity on refit-free .vcov()
+    lin_pw = so.reg.fit_ols(X, y, vcov_kind="hc1", weights=aw, weight_type="sampling")
+    with pytest.raises((ValueError, so.StatOxideError)):
+        lin_pw.vcov("homoskedastic")
+
+    # SummaryTable, tidy, glance, to_dict, to_polars, to_pandas
+    st = lin.summary()
+    assert isinstance(st, so.SummaryTable)
+    assert "### Linear Regression Results" in st.to_markdown()
+    pl_st = st.to_polars()
+    pd_st = st.to_pandas()
+    assert isinstance(pl_st, pl.DataFrame) and pl_st.height == 3
+    assert isinstance(pd_st, pd.DataFrame) and len(pd_st) == 3
+    pl_lin = lin.to_polars()
+    pd_lin = lin.to_pandas()
+    assert isinstance(pl_lin, pl.DataFrame) and pl_lin["term"].to_list() == ["(Intercept)", "x1", "x2"]
+    assert isinstance(pd_lin, pd.DataFrame) and list(pd_lin["term"]) == ["(Intercept)", "x1", "x2"]
+    np.testing.assert_allclose(pd_lin["estimate"].to_numpy(), lin.coefficients, rtol=1e-14)
+    assert set(lin.tidy(conf_int=True).keys()) >= {"term", "estimate", "conf_low", "conf_high"}
+    assert lin.glance()["n_obs"] == n
+    assert np.allclose(lin.to_dict()["vcov"], lin.vcov())
+
+    # 2. GlmResult: refit-free HC3 & clustered VCOV parity + formula predict + Polars/Pandas
+    y_bin = (1.0 / (1.0 + np.exp(-(0.2 + 1.0 * x1 - 0.8 * x2))) > rng.uniform(size=n)).astype(float)
+    df_bin = pd.DataFrame({"y": y_bin, "x1": x1, "x2": x2})
+    glm = so.reg.fit_glm_formula("y ~ x1 + x2", df_bin, family="binomial", link="logit")
+    assert isinstance(glm, so.reg.GlmResult)
+    glm_hc3_fresh = so.reg.fit_glm_formula(
+        "y ~ x1 + x2", df_bin, family="binomial", link="logit", vcov_kind="hc3"
+    )
+    glm_cl_fresh = so.reg.fit_glm(
+        X, y_bin, family="binomial", link="logit", vcov_kind="clustered", clusters=cl
+    )
+    np.testing.assert_allclose(glm.vcov("hc3"), glm_hc3_fresh.vcov(), rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(
+        glm.vcov("clustered", clusters=cl), glm_cl_fresh.vcov(), rtol=1e-13, atol=1e-13
+    )
+    sm_glm = sm.GLM(y_bin, X, family=sm.families.Binomial()).fit(tol=1e-12)
+    np.testing.assert_allclose(glm.predict(df_new, kind="response"), sm_glm.predict(X_new), rtol=1e-9, atol=1e-10)
+    np.testing.assert_allclose(glm.confint(level=0.95), sm_glm.conf_int(alpha=0.05), rtol=1e-8, atol=1e-8)
+    assert isinstance(glm.to_polars(), pl.DataFrame) and isinstance(glm.to_pandas(), pd.DataFrame)
+    assert isinstance(glm.summary(), so.SummaryTable)
+
+    # 3. FeOlsResult: refit-free clustered & HC3 VCOV parity without refitting HDFE + formula predict
+    ent = np.repeat(np.arange(20, dtype=np.int64), 6)
+    tim = np.tile(np.arange(6, dtype=np.int64), 20)
+    y_fe = 0.6 * ent - 0.4 * tim + 1.7 * x1 - 0.9 * x2 + rng.normal(scale=0.5, size=n)
+    df_fe = pd.DataFrame({"y": y_fe, "x1": x1, "x2": x2, "ent": ent, "tim": tim})
+    fe = so.panel.fit_fe_ols_formula("y ~ x1 + x2 | ent + tim", df_fe)
+    assert isinstance(fe, so.panel.FeOlsResult)
+    fe_cl_fresh = so.panel.fit_fe_ols_formula(
+        "y ~ x1 + x2 | ent + tim", df_fe, vcov="clustered", clusters=ent
+    )
+    fe_hc3_fresh = so.panel.fit_fe_ols_formula("y ~ x1 + x2 | ent + tim", df_fe, vcov="hc3")
+    np.testing.assert_allclose(
+        fe.vcov("clustered", clusters=ent), fe_cl_fresh.vcov(), rtol=1e-13, atol=1e-13
+    )
+    np.testing.assert_allclose(fe.vcov("hc3"), fe_hc3_fresh.vcov(), rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(
+        fe.confint(level=0.95, vcov_kind="clustered", clusters=ent)[:, 0],
+        [c["lower"] for c in fe_cl_fresh.conf_int],
+        rtol=1e-13,
+        atol=1e-13,
+    )
+    np.testing.assert_allclose(
+        fe.predict(df_new),
+        np.column_stack([df_new["x1"].to_numpy(), df_new["x2"].to_numpy()]) @ fe.coefficients,
+        rtol=1e-13,
+        atol=1e-13,
+    )
+    assert isinstance(fe.to_polars(), pl.DataFrame) and isinstance(fe.to_pandas(), pd.DataFrame)
+    assert isinstance(fe.summary(), so.SummaryTable)
+
+    # 4. IvResult: stored VCOV, refit-only refusal, confint, formula predict, Polars/Pandas
+    z1 = rng.standard_normal(n)
+    z2 = rng.standard_normal(n)
+    u = rng.standard_normal(n) * 0.5
+    endog = 0.9 * z1 - 0.7 * z2 + 0.4 * u + rng.normal(scale=0.3, size=n)
+    y_iv = 1.0 + 0.8 * x1 + 2.0 * endog + u
+    df_iv = pd.DataFrame({"y": y_iv, "x1": x1, "endog": endog, "z1": z1, "z2": z2})
+    iv = so.panel.fit_iv_formula("y ~ x1 | (endog ~ z1 + z2)", df_iv, vcov="hc1")
+    assert isinstance(iv, so.panel.IvResult)
+    assert iv.vcov().shape == (3, 3)
+    with pytest.raises((ValueError, so.StatOxideError)):
+        iv.vcov("hc3")
+    df_iv_new = pd.DataFrame({"x1": [0.0, 1.0], "endog": [0.5, -0.5]})
+    np.testing.assert_allclose(
+        iv.predict(df_iv_new),
+        np.array([[1.0, 0.0, 0.5], [1.0, 1.0, -0.5]]) @ iv.coefficients,
+        rtol=1e-13,
+        atol=1e-13,
+    )
+    assert isinstance(iv.to_polars(), pl.DataFrame) and isinstance(iv.to_pandas(), pd.DataFrame)
+    assert isinstance(iv.summary(), so.SummaryTable)
+
+    # S2 regression: clustered IV with G=5 (df_t=4 vs df_resid=117) matches to_polars/to_pandas/confint
+    cl5 = np.arange(n, dtype=np.int64) % 5
+    iv_cl5 = so.panel.fit_iv_formula(
+        "y ~ x1 | (endog ~ z1 + z2)", df_iv, vcov="clustered", clusters=cl5, small_sample=True
+    )
+    ci5 = np.array([[c["lower"], c["upper"]] for c in iv_cl5.conf_int])
+    np.testing.assert_allclose(iv_cl5.confint(0.95), ci5, rtol=1e-13, atol=1e-13)
+    pd_iv5 = iv_cl5.to_pandas()
+    pl_iv5 = iv_cl5.to_polars()
+    np.testing.assert_allclose(
+        np.column_stack([pd_iv5["conf_low"].to_numpy(), pd_iv5["conf_high"].to_numpy()]),
+        ci5,
+        rtol=1e-13,
+        atol=1e-13,
+    )
+    np.testing.assert_allclose(
+        np.column_stack([pl_iv5["conf_low"].to_numpy(), pl_iv5["conf_high"].to_numpy()]),
+        ci5,
+        rtol=1e-13,
+        atol=1e-13,
+    )
+
 

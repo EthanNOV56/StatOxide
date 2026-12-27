@@ -232,6 +232,11 @@ pub struct IvFit {
     pub n_excl_instruments: usize,
     /// Residual degrees of freedom (`n_eff - rank - absorbed_dof`).
     pub df_resid: f64,
+    /// Degrees of freedom used for Student-$t$ / $F$ inference (`Some(G - 1)` under
+    /// clustered/Driscoll–Kraay with `small_sample = true`, `Some(df_resid)` for other
+    /// `small_sample = true` specifications, or `None` for asymptotic Normal / $\chi^2$).
+    #[serde(default)]
+    pub df_t: Option<f64>,
     /// Raw input observation count prior to [`MissingPolicy::Omit`].
     #[serde(default)]
     pub n_obs_raw: usize,
@@ -290,7 +295,7 @@ impl IvFit {
             self.vcov.as_ref(),
             r_mat,
             q_vec,
-            Some(self.df_resid),
+            self.df_t,
         )
     }
 
@@ -1012,9 +1017,9 @@ impl IvModel {
         };
 
         let std_errors = std_errors_from_vcov(vcov.as_ref());
-        let (statistics, p_values, conf_int) = if config.small_sample {
-            let df_t = df_t_opt.unwrap_or(df_resid);
-            t_inference(&coefficients, &std_errors, df_t, config.alpha)?
+        let df_t = config.small_sample.then(|| df_t_opt.unwrap_or(df_resid));
+        let (statistics, p_values, conf_int) = if let Some(df) = df_t {
+            t_inference(&coefficients, &std_errors, df, config.alpha)?
         } else {
             normal_inference(&coefficients, &std_errors, config.alpha)?
         };
@@ -1088,6 +1093,7 @@ impl IvModel {
             n_endog: k2,
             n_excl_instruments: l2,
             df_resid,
+            df_t,
             n_obs_raw,
             n_eff,
             weight_kind,
@@ -7355,5 +7361,67 @@ mod tests {
         let got_ovf = d_ovf_cl.eval_stat(0.75 * 2.0_f64.powi(140), 0.0).unwrap();
         assert!(got_ovf.is_finite());
         assert_rel_close(got_ovf, ref_mixed, 1e-9, "normal inv_s overflowing d_inv_s");
+    }
+
+    #[test]
+    fn iv_fit_df_t_and_wald_test_match_clustered_and_asymptotic_inference() -> SoResult<()> {
+        let n = 60_usize;
+        let clusters: Vec<usize> = (0..n).map(|i| i % 5).collect();
+        let x1: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.37).sin()).collect();
+        let z1: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.53).cos()).collect();
+        let z2: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.71).sin()).collect();
+        let u: Vec<f64> = (0..n).map(|i| 0.25 * ((i as f64) * 0.29).cos()).collect();
+        let endog: Vec<f64> = (0..n)
+            .map(|i| 0.9 * z1[i] - 0.7 * z2[i] + 0.4 * u[i])
+            .collect();
+        let y: Vec<f64> = (0..n)
+            .map(|i| 1.0 + 0.8 * x1[i] + 1.5 * endog[i] + u[i])
+            .collect();
+        let x_exog = Mat::from_fn(n, 2, |i, j| if j == 0 { 1.0 } else { x1[i] });
+        let x_endog = Mat::from_fn(n, 1, |i, _| endog[i]);
+        let z_excl = Mat::from_fn(n, 2, |i, j| if j == 0 { z1[i] } else { z2[i] });
+
+        let mut cfg_cl = IvConfig::default();
+        cfg_cl.small_sample = true;
+        cfg_cl.vcov = PanelVcovSpec::OneWayCluster {
+            clusters: clusters.clone(),
+            small_sample_correction: true,
+        };
+        let fit_cl = IvModel::fit(
+            &y,
+            Some(x_exog.as_ref()),
+            x_endog.as_ref(),
+            z_excl.as_ref(),
+            &cfg_cl,
+        )?;
+        assert_eq!(fit_cl.df_t, Some(4.0));
+        assert!((fit_cl.df_resid - 57.0).abs() < 1e-12);
+        let r = Mat::from_fn(1, 3, |_, j| if j == 2 { 1.0 } else { 0.0 });
+        let wt_cl = fit_cl.wald_test(r.as_ref(), &[0.0])?;
+        assert!(
+            (wt_cl.p_value - fit_cl.p_values[2]).abs() < 1e-12,
+            "clustered IV wald_test p={} != p_values[2]={}",
+            wt_cl.p_value,
+            fit_cl.p_values[2]
+        );
+
+        let mut cfg_z = cfg_cl;
+        cfg_z.small_sample = false;
+        let fit_z = IvModel::fit(
+            &y,
+            Some(x_exog.as_ref()),
+            x_endog.as_ref(),
+            z_excl.as_ref(),
+            &cfg_z,
+        )?;
+        assert_eq!(fit_z.df_t, None);
+        let wt_z = fit_z.wald_test(r.as_ref(), &[0.0])?;
+        assert!(
+            (wt_z.p_value - fit_z.p_values[2]).abs() < 1e-12,
+            "asymptotic IV wald_test p={} != p_values[2]={}",
+            wt_z.p_value,
+            fit_z.p_values[2]
+        );
+        Ok(())
     }
 }

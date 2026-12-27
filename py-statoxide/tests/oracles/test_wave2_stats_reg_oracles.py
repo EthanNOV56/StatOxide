@@ -682,19 +682,19 @@ def test_reg_ols_nist_longley_vs_statsmodels_and_live_r() -> None:
     sm_ols = sm.OLS(LONGLEY_Y, LONGLEY_X).fit()
     infl = sm_ols.get_influence()
 
-    _assert_close(so_ols["coefficients"], sm_ols.params, rtol=1e-10, atol=1e-10, label="Longley beta vs sm")
-    _assert_close(so_ols["std_errors"], sm_ols.bse, rtol=1e-10, atol=1e-10, label="Longley SE vs sm")
-    _assert_close(so_ols["t_values"], sm_ols.tvalues, rtol=1e-10, atol=1e-10)
-    _assert_close(so_ols["p_values"], sm_ols.pvalues, rtol=1e-9, atol=1e-11)
-    _assert_close(so_ols["r_squared"], float(sm_ols.rsquared), rtol=1e-12)
-    _assert_close(so_ols["adj_r_squared"], float(sm_ols.rsquared_adj), rtol=1e-12)
-    _assert_close(so_ols["f_statistic"], float(sm_ols.fvalue), rtol=1e-10)
-    _assert_close(so_ols["f_p_value"], float(sm_ols.f_pvalue), rtol=1e-9, atol=1e-14)
-    _assert_close(so_ols["log_likelihood"], float(sm_ols.llf), rtol=1e-11)
-    _assert_close(so_ols["aic"], float(sm_ols.aic), rtol=1e-11)
-    _assert_close(so_ols["bic"], float(sm_ols.bic), rtol=1e-11)
-    _assert_close(so_ols["hat_diag"], infl.hat_matrix_diag, rtol=1e-10, atol=1e-12)
-    _assert_close(so_ols["cooks_distance"], infl.cooks_distance[0], rtol=1e-9, atol=1e-11)
+    _assert_close(so_ols.coefficients, sm_ols.params, rtol=1e-10, atol=1e-10, label="Longley beta vs sm")
+    _assert_close(so_ols.std_errors, sm_ols.bse, rtol=1e-10, atol=1e-10, label="Longley SE vs sm")
+    _assert_close(so_ols.t_values, sm_ols.tvalues, rtol=1e-10, atol=1e-10)
+    _assert_close(so_ols.p_values, sm_ols.pvalues, rtol=1e-9, atol=1e-11)
+    _assert_close(so_ols.r_squared, float(sm_ols.rsquared), rtol=1e-12)
+    _assert_close(so_ols.adj_r_squared, float(sm_ols.rsquared_adj), rtol=1e-12)
+    _assert_close(so_ols.f_statistic, float(sm_ols.fvalue), rtol=1e-10)
+    _assert_close(so_ols.f_p_value, float(sm_ols.f_pvalue), rtol=1e-9, atol=1e-14)
+    _assert_close(so_ols.log_likelihood, float(sm_ols.llf), rtol=1e-11)
+    _assert_close(so_ols.aic, float(sm_ols.aic), rtol=1e-11)
+    _assert_close(so_ols.bic, float(sm_ols.bic), rtol=1e-11)
+    _assert_close(so_ols.hat_diag, infl.hat_matrix_diag, rtol=1e-10, atol=1e-12)
+    _assert_close(so_ols.cooks_distance, infl.cooks_distance[0], rtol=1e-9, atol=1e-11)
 
     # Also verify live against R lm() on Longley
     r_code = f"""
@@ -718,12 +718,12 @@ cat(paste0(
 ))
 """
     r_res = _run_r_json(r_code)
-    _assert_close(so_ols["coefficients"], r_res["coef"], rtol=1e-10, atol=1e-10, label="Longley beta vs R")
-    _assert_close(so_ols["std_errors"], r_res["se"], rtol=1e-10, atol=1e-10, label="Longley SE vs R")
-    _assert_close(so_ols["r_squared"], r_res["r2"], rtol=1e-12)
-    _assert_close(so_ols["adj_r_squared"], r_res["adj_r2"], rtol=1e-12)
-    _assert_close(so_ols["hat_diag"], r_res["hat"], rtol=1e-10)
-    _assert_close(so_ols["cooks_distance"], r_res["cooks"], rtol=1e-9)
+    _assert_close(so_ols.coefficients, r_res["coef"], rtol=1e-10, atol=1e-10, label="Longley beta vs R")
+    _assert_close(so_ols.std_errors, r_res["se"], rtol=1e-10, atol=1e-10, label="Longley SE vs R")
+    _assert_close(so_ols.r_squared, r_res["r2"], rtol=1e-12)
+    _assert_close(so_ols.adj_r_squared, r_res["adj_r2"], rtol=1e-12)
+    _assert_close(so_ols.hat_diag, r_res["hat"], rtol=1e-10)
+    _assert_close(so_ols.cooks_distance, r_res["cooks"], rtol=1e-9)
 
 
 def test_reg_sandwich_hc0_to_hc4_hac_and_clusters_vs_statsmodels_and_live_r() -> None:
@@ -767,34 +767,34 @@ cat(paste0(
     for hc in ("hc0", "hc1", "hc2", "hc3", "hc4"):
         so_fit = so.reg.fit_ols(X, y, vcov_kind=hc)
         if r_res is not None:
-            _assert_close(so_fit["vcov"], r_res[hc], rtol=1e-11, atol=1e-12, label=f"{hc} vs R sandwich")
+            _assert_close(so_fit.vcov(), r_res[hc], rtol=1e-11, atol=1e-12, label=f"{hc} vs R sandwich")
         if hc != "hc4":
             sm_fit = sm.OLS(y, X).fit(cov_type=hc.upper())
-            _assert_close(so_fit["vcov"], sm_fit.cov_params(), rtol=1e-11, atol=1e-12, label=f"{hc} vs sm")
+            _assert_close(so_fit.vcov(), sm_fit.cov_params(), rtol=1e-11, atol=1e-12, label=f"{hc} vs sm")
 
     # Newey-West HAC (Bartlett, lag=4)
     so_hac = so.reg.fit_ols(X, y, vcov_kind="hac", hac_lags=4, hac_kernel="bartlett")
     sm_hac = sm.OLS(y, X).fit(cov_type="HAC", cov_kwds={"maxlags": 4})
-    _assert_close(so_hac["vcov"], sm_hac.cov_params(), rtol=1e-11, atol=1e-12, label="HAC vs sm")
+    _assert_close(so_hac.vcov(), sm_hac.cov_params(), rtol=1e-11, atol=1e-12, label="HAC vs sm")
     if r_res is not None:
-        _assert_close(so_hac["vcov"], r_res["nw4"], rtol=1e-11, atol=1e-12, label="HAC vs R NeweyWest")
+        _assert_close(so_hac.vcov(), r_res["nw4"], rtol=1e-11, atol=1e-12, label="HAC vs R NeweyWest")
 
     # One-way clustered (HC1 + G/(G-1) SSC)
     so_cl1 = so.reg.fit_ols(X, y, vcov_kind="clustered", clusters=cl1)
     sm_cl1 = sm.OLS(y, X).fit(cov_type="cluster", cov_kwds={"groups": cl1})
-    _assert_close(so_cl1["vcov"], sm_cl1.cov_params(), rtol=1e-11, atol=1e-12, label="1-way CL vs sm")
+    _assert_close(so_cl1.vcov(), sm_cl1.cov_params(), rtol=1e-11, atol=1e-12, label="1-way CL vs sm")
     if r_res is not None:
-        _assert_close(so_cl1["vcov"], r_res["cl1"], rtol=1e-11, atol=1e-12, label="1-way CL vs R vcovCL")
+        _assert_close(so_cl1.vcov(), r_res["cl1"], rtol=1e-11, atol=1e-12, label="1-way CL vs R vcovCL")
 
     # Two-way clustered (CGM inclusion-exclusion)
     so_cl2 = so.reg.fit_ols(X, y, vcov_kind="clustered", clusters=[cl1, cl2], clip_psd=False)
     sm_cl2 = sm.OLS(y, X).fit(cov_type="cluster", cov_kwds={"groups": np.column_stack([cl1, cl2])})
-    _assert_close(so_cl2["vcov"], sm_cl2.cov_params(), rtol=1e-10, atol=1e-12, label="2-way CL vs sm")
+    _assert_close(so_cl2.vcov(), sm_cl2.cov_params(), rtol=1e-10, atol=1e-12, label="2-way CL vs sm")
     if r_res is not None:
-        _assert_close(so_cl2["vcov"], r_res["cl2"], rtol=1e-10, atol=1e-12, label="2-way CL vs R vcovCL")
+        _assert_close(so_cl2.vcov(), r_res["cl2"], rtol=1e-10, atol=1e-12, label="2-way CL vs R vcovCL")
 
     # CR2 and Wild cluster bootstrap sanity
-    cr2 = so.reg.compute_cr2_vcov(X, so_cl1["residuals"], cl1)
+    cr2 = so.reg.compute_cr2_vcov(X, so_cl1.residuals, cl1)
     assert cr2["n_clusters"] == 20
     assert np.all(cr2["satterthwaite_df"] > 1.0)
     wcb = so.reg.wild_cluster_bootstrap(X, y, cl1, coef_idx=1, null_val=2.0, n_boot=399, seed=7)
@@ -812,9 +812,9 @@ def test_reg_wls_gls_and_glsar_vs_statsmodels() -> None:
 
     so_wls = so.reg.fit_wls(X, y, weights)
     sm_wls = sm.WLS(y, X, weights=weights).fit()
-    _assert_close(so_wls["coefficients"], sm_wls.params, rtol=1e-11, atol=1e-12)
-    _assert_close(so_wls["std_errors"], sm_wls.bse, rtol=1e-11, atol=1e-12)
-    _assert_close(so_wls["r_squared"], float(sm_wls.rsquared), rtol=1e-11)
+    _assert_close(so_wls.coefficients, sm_wls.params, rtol=1e-11, atol=1e-12)
+    _assert_close(so_wls.std_errors, sm_wls.bse, rtol=1e-11, atol=1e-12)
+    _assert_close(so_wls.r_squared, float(sm_wls.rsquared), rtol=1e-11)
 
     # AR(1) Toeplitz covariance GLS
     rho = 0.65
@@ -822,8 +822,8 @@ def test_reg_wls_gls_and_glsar_vs_statsmodels() -> None:
     sigma = rho ** np.abs(idx[:, None] - idx[None, :])
     so_gls = so.reg.fit_gls(X, y, sigma)
     sm_gls = sm.GLS(y, X, sigma=sigma).fit()
-    _assert_close(so_gls["coefficients"], sm_gls.params, rtol=1e-10, atol=1e-11)
-    _assert_close(so_gls["std_errors"], sm_gls.bse, rtol=1e-10, atol=1e-11)
+    _assert_close(so_gls.coefficients, sm_gls.params, rtol=1e-10, atol=1e-11)
+    _assert_close(so_gls.std_errors, sm_gls.bse, rtol=1e-10, atol=1e-11)
 
     # GLSAR(1): StatOxide uses iterated Prais-Winsten (retaining obs 0 weighted by sqrt(1-rho^2)),
     # whereas statsmodels.GLSAR uses iterated Cochrane-Orcutt (dropping obs 0); verify close slopes
@@ -935,21 +935,21 @@ def test_reg_glm_families_and_ame_vs_statsmodels_and_live_r() -> None:
     ):
         so_g = so.reg.fit_glm(X, y_bin, family="binomial", link=link_name)
         sm_g = sm.GLM(y_bin, X, family=sm.families.Binomial(link=sm_link)).fit(tol=1e-14)
-        _assert_close(so_g["coefficients"], sm_g.params, rtol=1e-10, atol=1e-10, label=f"Binom({link_name}) beta")
-        _assert_close(so_g["deviance"], float(sm_g.deviance), rtol=1e-10, atol=1e-10)
-        _assert_close(so_g["std_errors"], sm_g.bse, rtol=1e-10, atol=1e-10)
-        _assert_close(so_g["log_likelihood"], float(sm_g.llf), rtol=1e-10)
+        _assert_close(so_g.coefficients, sm_g.params, rtol=1e-10, atol=1e-10, label=f"Binom({link_name}) beta")
+        _assert_close(so_g.deviance, float(sm_g.deviance), rtol=1e-10, atol=1e-10)
+        _assert_close(so_g.std_errors, sm_g.bse, rtol=1e-10, atol=1e-10)
+        _assert_close(so_g.log_likelihood, float(sm_g.llf), rtol=1e-10)
 
         # AME vs statsmodels Logit/Probit get_margeff:
         # Canonical Logit has Expected Fisher Info == Observed Hessian (exact SE parity),
         # while non-canonical Probit GLM uses Expected Fisher Info vs sm.Probit's Observed Hessian.
         sm_disc = (sm.Logit(y_bin, X) if link_name == "logit" else sm.Probit(y_bin, X)).fit(disp=False)
         me = sm_disc.get_margeff(at="overall")
-        _assert_close(so_g["ame"]["effects"][1:], me.margeff, rtol=1e-8, atol=1e-9, label=f"AME {link_name}")
+        _assert_close(so_g.ame["effects"][1:], me.margeff, rtol=1e-8, atol=1e-9, label=f"AME {link_name}")
         if link_name == "logit":
-            _assert_close(so_g["ame"]["std_errors"][1:], me.margeff_se, rtol=1e-7, atol=1e-8, label="AME SE logit")
+            _assert_close(so_g.ame["std_errors"][1:], me.margeff_se, rtol=1e-7, atol=1e-8, label="AME SE logit")
         else:
-            beta = so_g["coefficients"]
+            beta = so_g.coefficients
             eta = X @ beta
             phi = sp_stats.norm.pdf(eta)
             dphi = -eta * phi
@@ -960,8 +960,8 @@ def test_reg_glm_families_and_ame_vs_statsmodels_and_live_r() -> None:
                 ]
             )
             se_expected = np.sqrt(np.diag(jac @ sm_g.cov_params() @ jac.T))
-            _assert_close(so_g["ame"]["std_errors"], se_expected, rtol=1e-11, atol=1e-12, label="AME SE probit (expected info)")
-            _assert_close(so_g["ame"]["std_errors"][1:], me.margeff_se, rtol=2e-2, atol=1e-3, label="AME SE probit vs obs Hessian")
+            _assert_close(so_g.ame["std_errors"], se_expected, rtol=1e-11, atol=1e-12, label="AME SE probit (expected info)")
+            _assert_close(so_g.ame["std_errors"][1:], me.margeff_se, rtol=2e-2, atol=1e-3, label="AME SE probit vs obs Hessian")
 
         r_g = _run_r_json(
             f'y <- {_r_vec(y_bin)}; x1 <- {_r_vec(x1)}; x2 <- {_r_vec(x2)}; '
@@ -969,18 +969,18 @@ def test_reg_glm_families_and_ame_vs_statsmodels_and_live_r() -> None:
             f's <- summary(f); '
             f'cat(paste0(\'{{"coef":\', to_json_vec(coef(f)), \',"se":\', to_json_vec(s$coefficients[,2]), \',"dev":\', fmt_num(deviance(f)), "}}"))'
         )
-        _assert_close(so_g["coefficients"], r_g["coef"], rtol=1e-8, atol=1e-9, label=f"Binom({link_name}) vs R")
+        _assert_close(so_g.coefficients, r_g["coef"], rtol=1e-8, atol=1e-9, label=f"Binom({link_name}) vs R")
         # R's summary.glm() retains the penultimate IRLS QR weights before final step convergence (~2e-8 SE delta)
-        _assert_close(so_g["std_errors"], r_g["se"], rtol=1e-7, atol=1e-8)
-        _assert_close(so_g["deviance"], r_g["dev"], rtol=1e-10)
+        _assert_close(so_g.std_errors, r_g["se"], rtol=1e-7, atol=1e-8)
+        _assert_close(so_g.deviance, r_g["dev"], rtol=1e-10)
 
     # 2. Poisson (Log)
     y_pois = rng.poisson(np.exp(0.4 + 0.5 * x1 - 0.3 * x2)).astype(float)
     so_p = so.reg.fit_glm(X, y_pois, family="poisson", link="log")
     sm_p = sm.GLM(y_pois, X, family=sm.families.Poisson()).fit(tol=1e-14)
-    _assert_close(so_p["coefficients"], sm_p.params, rtol=1e-10, atol=1e-10, label="Poisson beta")
-    _assert_close(so_p["deviance"], float(sm_p.deviance), rtol=1e-10, atol=1e-10)
-    _assert_close(so_p["std_errors"], sm_p.bse, rtol=1e-10, atol=1e-10)
+    _assert_close(so_p.coefficients, sm_p.params, rtol=1e-10, atol=1e-10, label="Poisson beta")
+    _assert_close(so_p.deviance, float(sm_p.deviance), rtol=1e-10, atol=1e-10)
+    _assert_close(so_p.std_errors, sm_p.bse, rtol=1e-10, atol=1e-10)
 
     # 3. Gamma (Log and Inverse)
     mu_gam = np.exp(1.2 + 0.3 * x1 - 0.2 * x2)
@@ -991,9 +991,9 @@ def test_reg_glm_families_and_ame_vs_statsmodels_and_live_r() -> None:
     ):
         so_gam = so.reg.fit_glm(X, y_gam, family="gamma", link=link_name)
         sm_gam = sm.GLM(y_gam, X, family=sm.families.Gamma(link=sm_link)).fit(tol=1e-14)
-        _assert_close(so_gam["coefficients"], sm_gam.params, rtol=1e-10, atol=1e-10, label=f"Gamma({link_name}) beta")
-        _assert_close(so_gam["deviance"], float(sm_gam.deviance), rtol=1e-10, atol=1e-10)
-        _assert_close(so_gam["std_errors"], sm_gam.bse, rtol=1e-10, atol=1e-10)
+        _assert_close(so_gam.coefficients, sm_gam.params, rtol=1e-10, atol=1e-10, label=f"Gamma({link_name}) beta")
+        _assert_close(so_gam.deviance, float(sm_gam.deviance), rtol=1e-10, atol=1e-10)
+        _assert_close(so_gam.std_errors, sm_gam.bse, rtol=1e-10, atol=1e-10)
 
     # 4. InverseGaussian (Log link for positive stability & InverseSquared canonical)
     mu_ig = np.exp(0.5 + 0.2 * x1 - 0.15 * x2)
@@ -1002,9 +1002,9 @@ def test_reg_glm_families_and_ame_vs_statsmodels_and_live_r() -> None:
     sm_ig = sm.GLM(
         y_ig, X, family=sm.families.InverseGaussian(link=sm.families.links.Log())
     ).fit(tol=1e-14)
-    _assert_close(so_ig["coefficients"], sm_ig.params, rtol=1e-10, atol=1e-10, label="InvGauss beta")
-    _assert_close(so_ig["deviance"], float(sm_ig.deviance), rtol=1e-10, atol=1e-10)
-    _assert_close(so_ig["std_errors"], sm_ig.bse, rtol=1e-10, atol=1e-10)
+    _assert_close(so_ig.coefficients, sm_ig.params, rtol=1e-10, atol=1e-10, label="InvGauss beta")
+    _assert_close(so_ig.deviance, float(sm_ig.deviance), rtol=1e-10, atol=1e-10)
+    _assert_close(so_ig.std_errors, sm_ig.bse, rtol=1e-10, atol=1e-10)
 
 
 def test_reg_gee_exchangeable_and_ar1_vs_statsmodels() -> None:
@@ -1313,19 +1313,19 @@ def test_reg_polars_and_pyarrow_formula_ols_and_glm_end_to_end() -> None:
     X_ref = np.column_stack([np.ones(n), x1, x2, d_a, d_b])
     sm_ols = sm.OLS(y, X_ref).fit(cov_type="HC3")
 
-    assert ols_pl["col_names"] == ["(Intercept)", "x1", "x2", "grp[T.trt_a]", "grp[T.trt_b]"]
-    _assert_close(ols_pl["coefficients"], ols_pa["coefficients"], rtol=1e-14, atol=1e-14)
-    _assert_close(ols_pl["coefficients"], sm_ols.params, rtol=1e-11, atol=1e-11)
-    _assert_close(ols_pl["std_errors"], sm_ols.bse, rtol=1e-11, atol=1e-11)
+    assert ols_pl.col_names == ["(Intercept)", "x1", "x2", "grp[T.trt_a]", "grp[T.trt_b]"]
+    _assert_close(ols_pl.coefficients, ols_pa.coefficients, rtol=1e-14, atol=1e-14)
+    _assert_close(ols_pl.coefficients, sm_ols.params, rtol=1e-11, atol=1e-11)
+    _assert_close(ols_pl.std_errors, sm_ols.bse, rtol=1e-11, atol=1e-11)
 
     glm_pl = so.reg.fit_glm_formula("y_bin ~ x1 + x2 + grp", df_pl, family="binomial", link="logit")
     glm_pa = so.reg.fit_glm_formula("y_bin ~ x1 + x2 + grp", tbl_pa, family="binomial", link="logit")
     sm_glm = sm.GLM(y_bin, X_ref, family=sm.families.Binomial()).fit(tol=1e-14)
 
-    _assert_close(glm_pl["coefficients"], glm_pa["coefficients"], rtol=1e-14, atol=1e-14)
-    _assert_close(glm_pl["coefficients"], sm_glm.params, rtol=1e-10, atol=1e-10)
-    _assert_close(glm_pl["std_errors"], sm_glm.bse, rtol=1e-10, atol=1e-10)
-    assert glm_pl["ame"] is not None
+    _assert_close(glm_pl.coefficients, glm_pa.coefficients, rtol=1e-14, atol=1e-14)
+    _assert_close(glm_pl.coefficients, sm_glm.params, rtol=1e-10, atol=1e-10)
+    _assert_close(glm_pl.std_errors, sm_glm.bse, rtol=1e-10, atol=1e-10)
+    assert glm_pl.ame is not None
 
 
 def test_wave2_remaining_wrappers_logit_probit_zinb_mm_glmm_rw_msprt_perm() -> None:

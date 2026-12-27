@@ -500,7 +500,13 @@ impl LinearFit {
                 "LinearFit::predict_table requires a model fit via `fit_formula`".to_owned(),
             )
         })?;
-        let dm = enc.transform(table)?;
+        let mut pred_enc = enc.clone();
+        pred_enc.lhs = None;
+        pred_enc.fe_specs.clear();
+        pred_enc.iv_endog = None;
+        pred_enc.iv_instruments = None;
+        pred_enc.random_effects.clear();
+        let dm = pred_enc.transform_with_policy(table, MissingPolicy::Raise)?;
         self.predict(dm.x.as_ref())
     }
 
@@ -9105,6 +9111,36 @@ mod residual_tests {
         let err = ols_work_residuals(x.as_ref(), &[0.0], &beta, true, "test");
         assert!(matches!(err, Err(SoError::NumericalInstability(detail))
             if detail.contains("test: residual at local index 0")));
+        Ok(())
+    }
+
+    #[test]
+    fn predict_table_rejects_predictor_nan_and_ignores_unused_y_nan() -> SoResult<()> {
+        use so_core::{OwnedColumn, Table};
+
+        let y = vec![1.0, 3.1, 4.9, 7.2, 8.8, 11.1];
+        let x1 = vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+        let train = Table::from_columns(vec![
+            ("y".to_owned(), OwnedColumn::F64(y)),
+            ("x1".to_owned(), OwnedColumn::F64(x1)),
+        ])?;
+        let fit = OlsModel::fit_formula("y ~ x1", &train.as_view(), MissingPolicy::Omit)?;
+
+        // Holdout table with NaN in unused response column `y` must NOT drop rows or fail.
+        let holdout_y_nan = Table::from_columns(vec![
+            ("y".to_owned(), OwnedColumn::F64(vec![f64::NAN, f64::NAN])),
+            ("x1".to_owned(), OwnedColumn::F64(vec![1.5, 3.5])),
+        ])?;
+        let preds = fit.predict_table(&holdout_y_nan.as_view())?;
+        assert_eq!(preds.len(), 2);
+        assert!(preds.iter().all(|v| v.is_finite()));
+
+        // Predictor column with NaN must fail loudly instead of silently dropping row 1.
+        let bad_x = Table::from_columns(vec![(
+            "x1".to_owned(),
+            OwnedColumn::F64(vec![1.5, f64::NAN]),
+        )])?;
+        assert!(fit.predict_table(&bad_x.as_view()).is_err());
         Ok(())
     }
 }

@@ -9,7 +9,7 @@ import argparse
 import gc
 import statistics
 import time
-from operator import itemgetter
+from operator import attrgetter, itemgetter
 from pathlib import Path
 
 import numpy as np
@@ -27,7 +27,7 @@ def workloads(state_sizes):
     xl = x[:, :3].copy()
     yl = y + rng.normal(size=100)[g]
     zl = np.ones((n, 1))
-    coef = itemgetter("coefficients")
+    coef = attrgetter("coefficients")
     yield "ols", 10, lambda: so.reg.fit_ols(x, y, vcov_kind="hc3"), coef
     yield (
         "logit",

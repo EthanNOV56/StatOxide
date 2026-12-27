@@ -46,7 +46,9 @@ MATRIX_TAKING_CRATES: tuple[str, ...] = (
     "so-multivar",
 )
 
-EXCLUDED_SO_PY_RS_STEMS: frozenset[str] = frozenset({"lib", "arrow_bridge", "numpy_bridge"})
+EXCLUDED_SO_PY_RS_STEMS: frozenset[str] = frozenset(
+    {"lib", "arrow_bridge", "numpy_bridge", "result_common"}
+)
 EXCLUDED_PYI_STEMS: frozenset[str] = frozenset({"__init__", "_core"})
 
 # True zero-copy strided RowMajor MatRef constructors (not copying `mat_from_row_major`).

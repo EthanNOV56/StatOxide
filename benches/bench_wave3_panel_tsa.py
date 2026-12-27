@@ -105,8 +105,8 @@ def bench_fe_ols_50k(rng: np.random.Generator) -> BenchRow:
     )
     diff = float(
         max(
-            np.max(np.abs(r_so["coefficients"] - r_lm.params.values)),
-            np.max(np.abs(r_so["std_errors"] - r_lm.std_errors.values)),
+            np.max(np.abs(r_so.coefficients - r_lm.params.values)),
+            np.max(np.abs(r_so.std_errors - r_lm.std_errors.values)),
         )
     )
     return BenchRow(
@@ -150,7 +150,7 @@ def bench_iv_2sls_50k(rng: np.random.Generator) -> BenchRow:
         warmup=1,
         repeats=5,
     )
-    diff = float(np.max(np.abs(r_so["coefficients"] - r_lm.params.values)))
+    diff = float(np.max(np.abs(r_so.coefficients - r_lm.params.values)))
     return BenchRow(
         workload="panel.fit_iv 2SLS+cluster (N=50k,p=10,l=4)",
         oracle_name="linearmodels.IV2SLS",

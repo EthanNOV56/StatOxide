@@ -306,14 +306,14 @@ class TestPanelJiveAndUjiveOracles:
         term_to_idx = {name: i for i, name in enumerate(exog_cols + endog_cols)}
         ref_order = [term_to_idx[t] for t in sub["term"]]
         _assert_close(
-            so_res["coefficients"][ref_order],
+            so_res.coefficients[ref_order],
             sub["coef"].to_numpy(float),
             rtol=1e-10,
             atol=1e-10,
             label=f"JIVE coef vs reference CSV ({case_id}/{cov_type})",
         )
         _assert_close(
-            so_res["std_errors"][ref_order],
+            so_res.std_errors[ref_order],
             sub["se"].to_numpy(float),
             rtol=1e-9,
             atol=1e-9,
@@ -334,14 +334,14 @@ class TestPanelJiveAndUjiveOracles:
             fit_kw["bandwidth"] = hac_lags
         lm_res = lm_mod.fit(**fit_kw)
         _assert_close(
-            so_res["coefficients"],
+            so_res.coefficients,
             lm_res.params.to_numpy(float),
             rtol=1e-11,
             atol=1e-11,
             label=f"JIVE coef vs live IVJIVE ({case_id}/{cov_type})",
         )
         _assert_close(
-            so_res["std_errors"],
+            so_res.std_errors,
             lm_res.std_errors.to_numpy(float),
             rtol=1e-10,
             atol=1e-10,
@@ -382,7 +382,7 @@ class TestPanelJiveAndUjiveOracles:
             small_sample=False,
         )
         _assert_close(
-            so_jive["coefficients"],
+            so_jive.coefficients,
             beta_jive1_exact,
             rtol=1e-11,
             atol=1e-11,
@@ -416,15 +416,15 @@ class TestPanelJiveAndUjiveOracles:
             small_sample=False,
         )
         _assert_close(
-            so_ujive["coefficients"][len(exog_cols) :],
+            so_ujive.coefficients[len(exog_cols) :],
             beta_endog_ujive_exact,
             rtol=1e-11,
             atol=1e-11,
             label="Housing UJIVE exact Kolesar (2013) leave-one-out endogenous slope",
         )
-        assert so_ujive["estimator"] == "ujive"
-        assert np.all(np.isfinite(so_ujive["std_errors"]))
-        assert np.all(so_ujive["std_errors"] > 0.0)
+        assert so_ujive.estimator == "ujive"
+        assert np.all(np.isfinite(so_ujive.std_errors))
+        assert np.all(so_ujive.std_errors > 0.0)
 
         # Verify `fit_iv_formula` for both jive and ujive matches matrix `fit_iv`
         formula = "rent ~ 1 + pcturban | hsngval ~ faminc + regionNE + regionSouth + regionWest"
@@ -438,15 +438,15 @@ class TestPanelJiveAndUjiveOracles:
                 small_sample=False,
             )
             _assert_close(
-                f_res["coefficients"],
-                expected["coefficients"],
+                f_res.coefficients,
+                expected.coefficients,
                 rtol=1e-12,
                 atol=1e-12,
                 label=f"fit_iv_formula({est}) coef parity",
             )
             _assert_close(
-                f_res["std_errors"],
-                expected["std_errors"],
+                f_res.std_errors,
+                expected.std_errors,
                 rtol=1e-12,
                 atol=1e-12,
                 label=f"fit_iv_formula({est}) SE parity",
@@ -618,7 +618,7 @@ class TestPanelIvCStatAndCenteredJOracles:
             weights=sim["weights"] if weighted else None,
         ).fit(cov_type="robust", debiased=False)
 
-        cj_so = so_gmm["diagnostics"]["centered_j_test"]
+        cj_so = so_gmm.diagnostics["centered_j_test"]
         assert cj_so is not None
         _assert_close(
             cj_so["statistic"],
@@ -636,13 +636,13 @@ class TestPanelIvCStatAndCenteredJOracles:
         )
         # Two-step Hansen J (using step-1 weighting matrix) is returned as `gmm_objective`
         _assert_close(
-            so_gmm["gmm_objective"],
+            so_gmm.gmm_objective,
             float(row["j"]),
             rtol=1e-10,
             atol=1e-10,
             label=f"Two-step Hansen J vs centered-j-reference.csv ({case_id})",
         )
-        assert so_gmm["diagnostics"]["overid_test"]["statistic"] > 0.0
+        assert so_gmm.diagnostics["overid_test"]["statistic"] > 0.0
 
 
 class TestPanelWaldRestrictionsOracles:
@@ -681,7 +681,7 @@ class TestPanelWaldRestrictionsOracles:
             )
             lm_wald = lm_fe.wald_test(R, q)
             # StatOxide reports Wald F = W / m (with F(m, df_resid)); linearmodels reports chi2 = W
-            so_w = so_fe["wald_test"]
+            so_w = so_fe.wald_test
             assert so_w is not None
             _assert_close(
                 so_w["statistic"] * R.shape[0] * lm_hc0_scale,
@@ -692,7 +692,7 @@ class TestPanelWaldRestrictionsOracles:
             )
             _assert_close(
                 so_w["p_value"],
-                float(sp_stats.f.sf(so_w["statistic"], R.shape[0], so_fe["df_resid"])),
+                float(sp_stats.f.sf(so_w["statistic"], R.shape[0], so_fe.df_resid)),
                 rtol=1e-10,
                 atol=1e-12,
             )
@@ -707,8 +707,8 @@ class TestPanelWaldRestrictionsOracles:
             wald_q=q,
         )
         _assert_close(
-            so_fe_f["wald_test"]["statistic"],
-            so_fe["wald_test"]["statistic"],
+            so_fe_f.wald_test["statistic"],
+            so_fe.wald_test["statistic"],
             rtol=1e-12,
             atol=1e-12,
         )
@@ -740,11 +740,18 @@ class TestPanelWaldRestrictionsOracles:
         ).fit(cov_type="robust", debiased=False)
         lm_wald = lm_iv.wald_test(R, q)
         _assert_close(
-            so_iv["wald_test"]["statistic"] * R.shape[0],
+            so_iv.wald_test["statistic"],
             lm_wald.stat,
             rtol=1e-10,
             atol=1e-10,
-            label="IV 2SLS Wald stat vs linearmodels",
+            label="IV 2SLS Wald chi2 stat vs linearmodels",
+        )
+        _assert_close(
+            so_iv.wald_test["p_value"],
+            lm_wald.pval,
+            rtol=1e-10,
+            atol=1e-10,
+            label="IV 2SLS Wald chi2 p-value vs linearmodels",
         )
 
         # Also check formula interface (2-part IV formula without FE)
@@ -759,8 +766,8 @@ class TestPanelWaldRestrictionsOracles:
             wald_q=q,
         )
         _assert_close(
-            so_iv_f["wald_test"]["statistic"],
-            so_iv["wald_test"]["statistic"],
+            so_iv_f.wald_test["statistic"],
+            so_iv.wald_test["statistic"],
             rtol=1e-12,
             atol=1e-12,
         )
@@ -901,7 +908,7 @@ class TestPanelCertifiedReferenceFixturesAndEdgeCases:
         v_ref_w0 = np.zeros((2, 2))
         for _, r in sub_w0.iterrows():
             v_ref_w0[names_w.index(r["row"]), names_w.index(r["column"])] = float(r["value"])
-        _assert_close(so_fe["vcov"], v_ref_w0, rtol=1e-10, atol=1e-10, label="AC lag-0 within")
+        _assert_close(so_fe.vcov(), v_ref_w0, rtol=1e-10, atol=1e-10, label="AC lag-0 within")
 
         # Also compare Driscoll-Kraay HAC against linearmodels PanelOLS(cov_type="kernel")
         panel_idx = ac_panel.set_index(["entity", "time"])
@@ -918,12 +925,12 @@ class TestPanelCertifiedReferenceFixturesAndEdgeCases:
             hac_kernel="bartlett",
             small_sample_correction=False,
         )
-        _assert_close(so_dk["coefficients"], lm_dk.params.to_numpy(float), rtol=1e-11, atol=1e-11)
+        _assert_close(so_dk.coefficients, lm_dk.params.to_numpy(float), rtol=1e-11, atol=1e-11)
         # linearmodels PanelOLS(cov_type="kernel", debiased=False) rescales by n / (n - n_entities)
         n_obs = len(ac_panel)
         n_ent = int(ac_panel["entity"].nunique())
         _assert_close(
-            so_dk["vcov"] * (n_obs / (n_obs - n_ent)),
+            so_dk.vcov() * (n_obs / (n_obs - n_ent)),
             lm_dk.cov.to_numpy(float),
             rtol=1e-10,
             atol=1e-10,
@@ -962,10 +969,10 @@ class TestPanelCertifiedReferenceFixturesAndEdgeCases:
             clusters=e_s[:, None],
             drop_singletons=False,
         )
-        assert res_drop["n_singletons_dropped"] == 3
-        assert res_keep["n_singletons_dropped"] == 0
+        assert res_drop.n_singletons_dropped == 3
+        assert res_keep.n_singletons_dropped == 0
         # Coefficients are invariant to singleton entities (zero within-entity variation)
-        _assert_close(res_drop["coefficients"], res_keep["coefficients"], rtol=1e-11, atol=1e-11)
+        _assert_close(res_drop.coefficients, res_keep.coefficients, rtol=1e-11, atol=1e-11)
 
         # 2) Unbalanced 1D observation weights vs linearmodels PanelOLS(..., weights=...)
         w_1d = rng.uniform(0.5, 3.0, size=len(y_s))
@@ -990,8 +997,8 @@ class TestPanelCertifiedReferenceFixturesAndEdgeCases:
             weights=w_1d[mask_non_single],
             vcov="homoskedastic",
         )
-        _assert_close(so_w["coefficients"], lm_w.params.to_numpy(float), rtol=1e-10, atol=1e-10)
-        _assert_close(so_w["std_errors"], lm_w.std_errors.to_numpy(float), rtol=1e-10, atol=1e-10)
+        _assert_close(so_w.coefficients, lm_w.params.to_numpy(float), rtol=1e-10, atol=1e-10)
+        _assert_close(so_w.std_errors, lm_w.std_errors.to_numpy(float), rtol=1e-10, atol=1e-10)
 
         # 3) Degenerate / collinear effects edge case (time-invariant column absorbed by entity FE):
         #    StatOxide detects rank deficiency via pivoted QR, zeroes the absorbed column, and matches non-degenerate slopes.
@@ -1006,12 +1013,12 @@ class TestPanelCertifiedReferenceFixturesAndEdgeCases:
             X_s[mask_non_single],
             fe_groups=e_s[mask_non_single, None],
         )
-        assert so_degen["rank"] == 2
+        assert so_degen.rank == 2
         _assert_close(
-            so_degen["coefficients"][:2], so_clean["coefficients"], rtol=1e-11, atol=1e-11
+            so_degen.coefficients[:2], so_clean.coefficients, rtol=1e-11, atol=1e-11
         )
-        assert so_degen["coefficients"][2] == pytest.approx(0.0, abs=1e-12)
-        assert so_degen["std_errors"][2] == pytest.approx(0.0, abs=1e-12)
+        assert so_degen.coefficients[2] == pytest.approx(0.0, abs=1e-12)
+        assert so_degen.std_errors[2] == pytest.approx(0.0, abs=1e-12)
 
         # 4) Stata simulated-panel.dta parity (PanelOLS two-way FE, RandomEffects, SUR, IV3SLS)
         sim_panel = pd.read_stata(
@@ -1033,10 +1040,10 @@ class TestPanelCertifiedReferenceFixturesAndEdgeCases:
             clusters=firm_codes[:, None],
             nested_fe_dof_adjust=False,
         )
-        _assert_close(so_tw["coefficients"], lm_tw.params.to_numpy(float), rtol=1e-10, atol=1e-10)
+        _assert_close(so_tw.coefficients, lm_tw.params.to_numpy(float), rtol=1e-10, atol=1e-10)
         # Note: StatOxide uses exact Stata/reghdfe SSC (G/(G-1))*((n-1)/df_resid) with exact
         # connected-component FE DOF, matching linearmodels to < 5e-4 relative difference.
-        _assert_close(so_tw["std_errors"], lm_tw.std_errors.to_numpy(float), rtol=5e-4, atol=5e-5)
+        _assert_close(so_tw.std_errors, lm_tw.std_errors.to_numpy(float), rtol=5e-4, atol=5e-5)
 
         # RandomEffects parity on simulated-panel.dta
         exog_re = sim_idx[["x1", "x2", "x3"]].copy()

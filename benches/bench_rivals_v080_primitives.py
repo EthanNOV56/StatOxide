@@ -861,8 +861,8 @@ def bench_pca_and_ols_hac(rng: np.random.Generator, *, quick: bool) -> list[Benc
                 warmup=2,
                 repeats=repeats,
             )
-            vcov_diff = float(np.max(np.abs(res_so["vcov"] - res_sm.cov_params())))
-            se_diff = float(np.max(np.abs(res_so["std_errors"] - res_sm.bse)))
+            vcov_diff = float(np.max(np.abs(res_so.vcov() - res_sm.cov_params())))
+            se_diff = float(np.max(np.abs(res_so.std_errors - res_sm.bse)))
             rows.append(
                 _ok_row(
                     workload=f"reg.fit_ols ({n_ols // 1000}kx{p_ols}, HAC+SSC, {order_tag})",

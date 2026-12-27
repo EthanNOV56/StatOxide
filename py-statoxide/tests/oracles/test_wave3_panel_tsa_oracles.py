@@ -159,15 +159,15 @@ def test_fe_ols_oneway_twoway_unbalanced_and_formula_vs_linearmodels() -> None:
     # 1. One-way entity FE
     lm1 = PanelOLS(df["y"], df[["x1", "x2"]], entity_effects=True).fit()
     so1 = so.panel.fit_fe_ols(y, X, [ent])
-    _assert_close(so1["coefficients"], lm1.params.values, rtol=1e-12, atol=1e-12, label="FE1 coefs")
-    _assert_close(so1["std_errors"], lm1.std_errors.values, rtol=1e-12, atol=1e-12, label="FE1 SEs")
-    _assert_close(so1["within_r2"], lm1.rsquared_within, rtol=1e-12, atol=1e-12, label="FE1 R2")
+    _assert_close(so1.coefficients, lm1.params.values, rtol=1e-12, atol=1e-12, label="FE1 coefs")
+    _assert_close(so1.std_errors, lm1.std_errors.values, rtol=1e-12, atol=1e-12, label="FE1 SEs")
+    _assert_close(so1.within_r2, lm1.rsquared_within, rtol=1e-12, atol=1e-12, label="FE1 R2")
 
     # 2. Two-way entity + time FE
     lm2 = PanelOLS(df["y"], df[["x1", "x2"]], entity_effects=True, time_effects=True).fit()
     so2 = so.panel.fit_fe_ols(y, X, [ent, tim])
-    _assert_close(so2["coefficients"], lm2.params.values, rtol=1e-11, atol=1e-11, label="FE2 coefs")
-    _assert_close(so2["std_errors"], lm2.std_errors.values, rtol=1e-11, atol=1e-11, label="FE2 SEs")
+    _assert_close(so2.coefficients, lm2.params.values, rtol=1e-11, atol=1e-11, label="FE2 coefs")
+    _assert_close(so2.std_errors, lm2.std_errors.values, rtol=1e-11, atol=1e-11, label="FE2 SEs")
 
     # 3. Unbalanced panel with singleton entity dropped cleanly (Correia 2015)
     rng = np.random.default_rng(77)
@@ -177,23 +177,23 @@ def test_fe_ols_oneway_twoway_unbalanced_and_formula_vs_linearmodels() -> None:
     keep[0] = True
     y_u, X_u, ent_u, tim_u = y[keep], X[keep], ent[keep], tim[keep]
     so_u = so.panel.fit_fe_ols(y_u, X_u, [ent_u, tim_u], drop_singletons=True)
-    assert so_u["n_singletons_dropped"] >= 1
-    active = so_u["active_mask"]
+    assert so_u.n_singletons_dropped >= 1
+    active = so_u.active_mask
     df_u = pd.DataFrame(
         {"ent": ent_u[active], "tim": tim_u[active], "y": y_u[active], "x1": X_u[active, 0], "x2": X_u[active, 1]}
     ).set_index(["ent", "tim"])
     lm_u = PanelOLS(df_u["y"], df_u[["x1", "x2"]], entity_effects=True, time_effects=True).fit()
-    _assert_close(so_u["coefficients"], lm_u.params.values, rtol=1e-10, atol=1e-10, label="Unbal FE2 coefs")
-    _assert_close(so_u["std_errors"], lm_u.std_errors.values, rtol=1e-10, atol=1e-10, label="Unbal FE2 SEs")
+    _assert_close(so_u.coefficients, lm_u.params.values, rtol=1e-10, atol=1e-10, label="Unbal FE2 coefs")
+    _assert_close(so_u.std_errors, lm_u.std_errors.values, rtol=1e-10, atol=1e-10, label="Unbal FE2 SEs")
 
     # 4. Zero-copy Arrow PyCapsule ingestion (Polars DataFrame & PyArrow Table) -> fit_fe_ols_formula
     pl_df = pl.DataFrame({"y": y, "x1": d["x1"], "x2": d["x2"], "ent": ent, "tim": tim})
     pa_tbl = pa.table({"y": y, "x1": d["x1"], "x2": d["x2"], "ent": ent, "tim": tim})
     so_pl = so.panel.fit_fe_ols_formula("y ~ x1 + x2 | ent + tim", pl_df)
     so_pa = so.panel.fit_fe_ols_formula("y ~ x1 + x2 | ent + tim", pa_tbl)
-    _assert_close(so_pl["coefficients"], lm2.params.values, rtol=1e-11, atol=1e-11, label="Polars FE2")
-    _assert_close(so_pa["coefficients"], lm2.params.values, rtol=1e-11, atol=1e-11, label="PyArrow FE2")
-    _assert_close(so_pl["std_errors"], lm2.std_errors.values, rtol=1e-11, atol=1e-11, label="Polars FE2 SE")
+    _assert_close(so_pl.coefficients, lm2.params.values, rtol=1e-11, atol=1e-11, label="Polars FE2")
+    _assert_close(so_pa.coefficients, lm2.params.values, rtol=1e-11, atol=1e-11, label="PyArrow FE2")
+    _assert_close(so_pl.std_errors, lm2.std_errors.values, rtol=1e-11, atol=1e-11, label="Polars FE2 SE")
 
 
 def test_fe_ols_cluster_twoway_and_driscoll_kraay_vs_linearmodels_and_r() -> None:
@@ -207,7 +207,7 @@ def test_fe_ols_cluster_twoway_and_driscoll_kraay_vs_linearmodels_and_r() -> Non
     so_cl1 = so.panel.fit_fe_ols(
         y, X, [ent, tim], vcov="clustered", clusters=ent, nested_fe_dof_adjust=False
     )
-    _assert_close(so_cl1["std_errors"], lm_cl1.std_errors.values, rtol=1e-12, atol=1e-12, label="FE2 1-way cluster")
+    _assert_close(so_cl1.std_errors, lm_cl1.std_errors.values, rtol=1e-12, atol=1e-12, label="FE2 1-way cluster")
 
     # 2. Two-way entity+time cluster: StatOxide (nested_fe_dof_adjust=False) == linearmodels (group_debias=True)
     lm_cl2 = PanelOLS(df["y"], df[["x1", "x2"]], entity_effects=True, time_effects=True).fit(
@@ -220,7 +220,7 @@ def test_fe_ols_cluster_twoway_and_driscoll_kraay_vs_linearmodels_and_r() -> Non
     so_cl2 = so.panel.fit_fe_ols(
         y, X, [ent, tim], vcov="clustered", clusters=[ent, tim], nested_fe_dof_adjust=False
     )
-    _assert_close(so_cl2["std_errors"], lm_cl2.std_errors.values, rtol=1e-12, atol=1e-12, label="FE2 2-way cluster")
+    _assert_close(so_cl2.std_errors, lm_cl2.std_errors.values, rtol=1e-12, atol=1e-12, label="FE2 2-way cluster")
 
     # 3. Driscoll-Kraay SEs vs linearmodels Bartlett kernel (linearmodels scales by sqrt(n / df_resid) when debiased=True)
     lm_dk = PanelOLS(df["y"], df[["x1", "x2"]], entity_effects=True, time_effects=True).fit(
@@ -229,9 +229,9 @@ def test_fe_ols_cluster_twoway_and_driscoll_kraay_vs_linearmodels_and_r() -> Non
     so_dk = so.panel.fit_fe_ols(
         y, X, [ent, tim], vcov="driscoll_kraay", time_ids=tim, hac_lags=2
     )
-    df_scale = np.sqrt(so_dk["df_resid"] / so_dk["n_obs"])
+    df_scale = np.sqrt(so_dk.df_resid / so_dk.n_obs)
     _assert_close(
-        so_dk["std_errors"],
+        so_dk.std_errors,
         lm_dk.std_errors.values * df_scale,
         rtol=1e-11,
         atol=1e-11,
@@ -269,8 +269,8 @@ def test_fe_ols_cluster_twoway_and_driscoll_kraay_vs_linearmodels_and_r() -> Non
             clusters=ent_s,
             nested_fe_dof_adjust=False,
         )
-        _assert_close(so_r["coefficients"], r_res["coef"], rtol=1e-11, atol=1e-11, label="R lm FE2 coefs")
-        _assert_close(so_r["std_errors"], r_res["se"], rtol=1e-11, atol=1e-11, label="R sandwich vcovCL SEs")
+        _assert_close(so_r.coefficients, r_res["coef"], rtol=1e-11, atol=1e-11, label="R lm FE2 coefs")
+        _assert_close(so_r.std_errors, r_res["se"], rtol=1e-11, atol=1e-11, label="R sandwich vcovCL SEs")
 
 
 def test_random_effects_hausman_pesaran_cd_vs_linearmodels() -> None:
@@ -303,13 +303,13 @@ def test_random_effects_hausman_pesaran_cd_vs_linearmodels() -> None:
     # 2. Hausman test exact analytical verification
     so_fe = so.panel.fit_fe_ols(y, d["X"], [ent])
     h_res = so.panel.hausman_test(
-        so_fe["coefficients"],
-        so_fe["vcov"],
+        so_fe.coefficients,
+        so_fe.vcov(),
         so_re["coefficients"][1:],
         so_re["vcov"][1:, 1:],
     )
-    diff_b = so_fe["coefficients"] - so_re["coefficients"][1:]
-    diff_v = 0.5 * ((so_fe["vcov"] - so_re["vcov"][1:, 1:]) + (so_fe["vcov"] - so_re["vcov"][1:, 1:]).T)
+    diff_b = so_fe.coefficients - so_re["coefficients"][1:]
+    diff_v = 0.5 * ((so_fe.vcov() - so_re["vcov"][1:, 1:]) + (so_fe.vcov() - so_re["vcov"][1:, 1:]).T)
     evals, evecs = np.linalg.eigh(diff_v)
     pos = evals > 1e-10 * max(float(np.max(evals)), 1.0)
     pinv_psd = (evecs[:, pos] / evals[pos]) @ evecs[:, pos].T
@@ -420,17 +420,17 @@ def test_iv_2sls_liml_fuller_gmm_cue_and_hdfe_formula_vs_linearmodels() -> None:
     so_2sls = so.panel.fit_iv(
         y_iv, endog_m, z_m, exog_m, estimator="2sls", vcov="homoskedastic", small_sample=True
     )
-    _assert_close(so_2sls["coefficients"], lm_2sls.params.values, rtol=1e-11, atol=1e-11, label="2SLS coefs")
-    _assert_close(so_2sls["std_errors"], lm_2sls.std_errors.values, rtol=1e-11, atol=1e-11, label="2SLS SEs")
+    _assert_close(so_2sls.coefficients, lm_2sls.params.values, rtol=1e-11, atol=1e-11, label="2SLS coefs")
+    _assert_close(so_2sls.std_errors, lm_2sls.std_errors.values, rtol=1e-11, atol=1e-11, label="2SLS SEs")
     _assert_close(
-        so_2sls["diagnostics"]["overid_test"]["statistic"],
+        so_2sls.diagnostics["overid_test"]["statistic"],
         lm_2sls.sargan.stat,
         rtol=1e-10,
         atol=1e-10,
         label="2SLS Sargan",
     )
     _assert_close(
-        so_2sls["diagnostics"]["endogeneity_test"]["statistic"],
+        so_2sls.diagnostics["endogeneity_test"]["statistic"],
         lm_2sls.wu_hausman().stat,
         rtol=1e-10,
         atol=1e-10,
@@ -441,17 +441,17 @@ def test_iv_2sls_liml_fuller_gmm_cue_and_hdfe_formula_vs_linearmodels() -> None:
     so_2sls_hc = so.panel.fit_iv(
         y_iv, endog_m, z_m, exog_m, estimator="2sls", vcov="hc1", small_sample=True
     )
-    _assert_close(so_2sls_hc["std_errors"], lm_2sls_hc.std_errors.values, rtol=1e-11, atol=1e-11, label="2SLS HC1 SEs")
+    _assert_close(so_2sls_hc.std_errors, lm_2sls_hc.std_errors.values, rtol=1e-11, atol=1e-11, label="2SLS HC1 SEs")
 
     # 2. LIML & Fuller(1.0)
     lm_liml = IVLIML(y_iv, exog_m, endog_m, z_m).fit(cov_type="unadjusted", debiased=True)
     so_liml = so.panel.fit_iv(
         y_iv, endog_m, z_m, exog_m, estimator="liml", vcov="homoskedastic", small_sample=True
     )
-    _assert_close(so_liml["coefficients"], lm_liml.params.values, rtol=1e-11, atol=1e-11, label="LIML coefs")
-    _assert_close(so_liml["kappa"], lm_liml.kappa, rtol=1e-11, atol=1e-11, label="LIML kappa")
+    _assert_close(so_liml.coefficients, lm_liml.params.values, rtol=1e-11, atol=1e-11, label="LIML coefs")
+    _assert_close(so_liml.kappa, lm_liml.kappa, rtol=1e-11, atol=1e-11, label="LIML kappa")
     _assert_close(
-        so_liml["diagnostics"]["overid_test"]["statistic"],
+        so_liml.diagnostics["overid_test"]["statistic"],
         lm_liml.sargan.stat,
         rtol=1e-10,
         atol=1e-10,
@@ -462,23 +462,23 @@ def test_iv_2sls_liml_fuller_gmm_cue_and_hdfe_formula_vs_linearmodels() -> None:
     so_fuller = so.panel.fit_iv(
         y_iv, endog_m, z_m, exog_m, estimator="fuller", fuller_alpha=1.0, vcov="homoskedastic", small_sample=True
     )
-    _assert_close(so_fuller["coefficients"], lm_fuller.params.values, rtol=1e-11, atol=1e-11, label="Fuller coefs")
+    _assert_close(so_fuller.coefficients, lm_fuller.params.values, rtol=1e-11, atol=1e-11, label="Fuller coefs")
 
     # 3. IV-GMM (2-step) & IV-CUE
     lm_gmm = IVGMM(y_iv, exog_m, endog_m, z_m, weight_type="robust").fit(cov_type="robust", debiased=False)
     so_gmm = so.panel.fit_iv(
         y_iv, endog_m, z_m, exog_m, estimator="gmm", gmm_steps=2, vcov="hc0", small_sample=False
     )
-    _assert_close(so_gmm["coefficients"], lm_gmm.params.values, rtol=1e-11, atol=1e-11, label="IV-GMM coefs")
-    _assert_close(so_gmm["std_errors"], lm_gmm.std_errors.values, rtol=1e-11, atol=1e-11, label="IV-GMM SEs")
-    _assert_close(so_gmm["gmm_objective"], lm_gmm.j_stat.stat, rtol=1e-10, atol=1e-10, label="IV-GMM Hansen J")
+    _assert_close(so_gmm.coefficients, lm_gmm.params.values, rtol=1e-11, atol=1e-11, label="IV-GMM coefs")
+    _assert_close(so_gmm.std_errors, lm_gmm.std_errors.values, rtol=1e-11, atol=1e-11, label="IV-GMM SEs")
+    _assert_close(so_gmm.gmm_objective, lm_gmm.j_stat.stat, rtol=1e-10, atol=1e-10, label="IV-GMM Hansen J")
 
     lm_cue = IVGMMCUE(y_iv, exog_m, endog_m, z_m, weight_type="robust").fit(cov_type="robust", debiased=False)
     so_cue = so.panel.fit_iv(
         y_iv, endog_m, z_m, exog_m, estimator="cue", vcov="hc0", small_sample=False
     )
-    _assert_close(so_cue["coefficients"], lm_cue.params.values, rtol=1e-6, atol=1e-6, label="IV-CUE coefs")
-    _assert_close(so_cue["std_errors"], lm_cue.std_errors.values, rtol=1e-6, atol=1e-6, label="IV-CUE SEs")
+    _assert_close(so_cue.coefficients, lm_cue.params.values, rtol=1e-6, atol=1e-6, label="IV-CUE coefs")
+    _assert_close(so_cue.std_errors, lm_cue.std_errors.values, rtol=1e-6, atol=1e-6, label="IV-CUE SEs")
 
     # 4. HDFE IV via Polars Arrow PyCapsule formula ("y ~ ex | ent + tim | (endog ~ z1 + z2)")
     ent = np.repeat(np.arange(20), 20)
@@ -489,8 +489,8 @@ def test_iv_2sls_liml_fuller_gmm_cue_and_hdfe_formula_vs_linearmodels() -> None:
     so_fe_direct = so.panel.fit_iv(
         y_fe_iv, endog_m, np.column_stack([z1, z2]), ex[:, None], fe_groups=[ent, tim]
     )
-    _assert_close(so_fe_iv["coefficients"], so_fe_direct["coefficients"], rtol=1e-11, atol=1e-11, label="HDFE IV formula")
-    _assert_close(so_fe_iv["std_errors"], so_fe_direct["std_errors"], rtol=1e-11, atol=1e-11, label="HDFE IV formula SE")
+    _assert_close(so_fe_iv.coefficients, so_fe_direct.coefficients, rtol=1e-11, atol=1e-11, label="HDFE IV formula")
+    _assert_close(so_fe_iv.std_errors, so_fe_direct.std_errors, rtol=1e-11, atol=1e-11, label="HDFE IV formula SE")
 
 
 def test_sur_three_sls_and_fama_macbeth_vs_linearmodels() -> None:

@@ -445,9 +445,9 @@ def bench_iv_liml_gmm_20k(rng: np.random.Generator) -> list[BenchRow]:
         warmup=1,
         repeats=5,
     )
-    coef_diff_l = float(np.max(np.abs(r_so_l["coefficients"] - r_lm_l.params.values)))
-    se_diff_l = float(np.max(np.abs(r_so_l["std_errors"] - r_lm_l.std_errors.values)))
-    kap_diff_l = abs(float(r_so_l["kappa"]) - float(r_lm_l.kappa))
+    coef_diff_l = float(np.max(np.abs(r_so_l.coefficients - r_lm_l.params.values)))
+    se_diff_l = float(np.max(np.abs(r_so_l.std_errors - r_lm_l.std_errors.values)))
+    kap_diff_l = abs(float(r_so_l.kappa) - float(r_lm_l.kappa))
 
     t_so_g, r_so_g = _median_ms(
         lambda: so.panel.fit_iv(
@@ -465,8 +465,8 @@ def bench_iv_liml_gmm_20k(rng: np.random.Generator) -> list[BenchRow]:
     )
     diff_g = float(
         max(
-            np.max(np.abs(r_so_g["coefficients"] - r_lm_g.params.values)),
-            np.max(np.abs(r_so_g["std_errors"] - r_lm_g.std_errors.values)),
+            np.max(np.abs(r_so_g.coefficients - r_lm_g.params.values)),
+            np.max(np.abs(r_so_g.std_errors - r_lm_g.std_errors.values)),
         )
     )
 
