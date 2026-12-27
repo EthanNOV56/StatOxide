@@ -340,7 +340,7 @@ def test_survival_cox_ph_efron_breslow_strata_robust_formula_zph(tmp_path: Path)
     cox_ef = so.survival.fit_cox_ph(time, event, X, ties="efron", robust=True, tol=1e-12)
     cox_br = so.survival.fit_cox_ph(time, event, X, ties="breslow", robust=True, tol=1e-12)
     cox_st = so.survival.fit_cox_ph(time, event, X, ties="efron", strata=strata, tol=1e-12)
-    assert cox_ef["converged"] and cox_br["converged"] and cox_st["converged"]
+    assert cox_ef.converged and cox_br.converged and cox_st.converged
 
     # Zero-copy Polars DataFrame & PyArrow Table formula ingestion -> exact 0.0 match
     df_pl = pl.DataFrame({"T": time, "E": event, "x1": x1, "x2": x2})
@@ -351,9 +351,9 @@ def test_survival_cox_ph_efron_breslow_strata_robust_formula_zph(tmp_path: Path)
     cox_pa = so.survival.fit_cox_ph_formula(
         "~ x1 + x2", tbl_pa, time_col="T", event_col="E", ties="efron", robust=True, tol=1e-12
     )
-    _assert_close(cox_pl["coef"], cox_ef["coef"], rtol=1e-14, atol=1e-14, label="Cox Polars")
-    _assert_close(cox_pa["coef"], cox_ef["coef"], rtol=1e-14, atol=1e-14, label="Cox PyArrow")
-    _assert_close(cox_pl["robust_se"], cox_ef["robust_se"], rtol=1e-14, atol=1e-14)
+    _assert_close(cox_pl.coef, cox_ef.coef, rtol=1e-14, atol=1e-14, label="Cox Polars")
+    _assert_close(cox_pa.coef, cox_ef.coef, rtol=1e-14, atol=1e-14, label="Cox PyArrow")
+    _assert_close(cox_pl.robust_se, cox_ef.robust_se, rtol=1e-14, atol=1e-14)
 
     # lifelines CoxPHFitter parity (Efron + strata + proportional_hazard_test)
     df_pd = pd.DataFrame({"T": time, "E": event, "x1": x1, "x2": x2, "strata": strata})
@@ -363,10 +363,10 @@ def test_survival_cox_ph_efron_breslow_strata_robust_formula_zph(tmp_path: Path)
         event_col="E",
         fit_options={"precision": 1e-13},
     )
-    _assert_close(cox_ef["coef"], cph.params_.to_numpy(), rtol=1e-9, atol=1e-9, label="Cox vs ll")
-    _assert_close(cox_ef["naive_se"], cph.standard_errors_.to_numpy(), rtol=1e-9, atol=1e-9)
-    _assert_close(cox_ef["log_likelihood"], cph.log_likelihood_, rtol=1e-10, atol=1e-10)
-    _assert_close(cox_ef["concordance"], cph.concordance_index_, rtol=1e-12, atol=1e-12)
+    _assert_close(cox_ef.coef, cph.params_.to_numpy(), rtol=1e-9, atol=1e-9, label="Cox vs ll")
+    _assert_close(cox_ef.naive_se, cph.standard_errors_.to_numpy(), rtol=1e-9, atol=1e-9)
+    _assert_close(cox_ef.log_likelihood, cph.log_likelihood_, rtol=1e-10, atol=1e-10)
+    _assert_close(cox_ef.concordance, cph.concordance_index_, rtol=1e-12, atol=1e-12)
 
     cph_st = CoxPHFitter().fit(
         df_pd,
@@ -376,7 +376,7 @@ def test_survival_cox_ph_efron_breslow_strata_robust_formula_zph(tmp_path: Path)
         fit_options={"precision": 1e-13},
     )
     _assert_close(
-        cox_st["coef"], cph_st.params_.to_numpy(), rtol=1e-9, atol=1e-9, label="Strata ll"
+        cox_st.coef, cph_st.params_.to_numpy(), rtol=1e-9, atol=1e-9, label="Strata ll"
     )
 
     # Grambsch-Therneau cox_zph_test exact parity vs lifelines proportional_hazard_test
@@ -426,41 +426,41 @@ cat(sprintf(
 """,
             {"cox": df_pd},
         )
-        _assert_close(cox_ef["coef"], r_res["ef_coef"], rtol=1e-11, atol=1e-11, label="EF coef R")
-        _assert_close(cox_ef["naive_se"], r_res["ef_naive_se"], rtol=1e-11, atol=1e-11)
+        _assert_close(cox_ef.coef, r_res["ef_coef"], rtol=1e-11, atol=1e-11, label="EF coef R")
+        _assert_close(cox_ef.naive_se, r_res["ef_naive_se"], rtol=1e-11, atol=1e-11)
         _assert_close(
-            cox_ef["robust_se"], r_res["ef_robust_se"], rtol=1e-11, atol=1e-11, label="Lin-Wei R"
+            cox_ef.robust_se, r_res["ef_robust_se"], rtol=1e-11, atol=1e-11, label="Lin-Wei R"
         )
-        _assert_close(cox_ef["null_log_likelihood"], r_res["ef_ll"][0], rtol=1e-11, atol=1e-11)
-        _assert_close(cox_ef["log_likelihood"], r_res["ef_ll"][1], rtol=1e-11, atol=1e-11)
-        _assert_close(cox_ef["concordance"], r_res["ef_conc"], rtol=1e-12, atol=1e-12)
+        _assert_close(cox_ef.null_log_likelihood, r_res["ef_ll"][0], rtol=1e-11, atol=1e-11)
+        _assert_close(cox_ef.log_likelihood, r_res["ef_ll"][1], rtol=1e-11, atol=1e-11)
+        _assert_close(cox_ef.concordance, r_res["ef_conc"], rtol=1e-12, atol=1e-12)
 
-        _assert_close(cox_br["coef"], r_res["br_coef"], rtol=1e-11, atol=1e-11, label="BR coef R")
-        _assert_close(cox_br["naive_se"], r_res["br_naive_se"], rtol=1e-11, atol=1e-11)
-        _assert_close(cox_br["robust_se"], r_res["br_robust_se"], rtol=1e-11, atol=1e-11)
+        _assert_close(cox_br.coef, r_res["br_coef"], rtol=1e-11, atol=1e-11, label="BR coef R")
+        _assert_close(cox_br.naive_se, r_res["br_naive_se"], rtol=1e-11, atol=1e-11)
+        _assert_close(cox_br.robust_se, r_res["br_robust_se"], rtol=1e-11, atol=1e-11)
 
-        _assert_close(cox_st["coef"], r_res["st_coef"], rtol=1e-11, atol=1e-11, label="St coef R")
-        _assert_close(cox_st["naive_se"], r_res["st_se"], rtol=1e-11, atol=1e-11)
+        _assert_close(cox_st.coef, r_res["st_coef"], rtol=1e-11, atol=1e-11, label="St coef R")
+        _assert_close(cox_st.naive_se, r_res["st_se"], rtol=1e-11, atol=1e-11)
 
         # Baseline cumulative hazards (event times align to basehaz$time)
         r_bh_times = np.asarray(r_res["bh_times"], dtype=float)
-        ev_idx = np.searchsorted(r_bh_times, cox_ef["baseline_times"])
+        ev_idx = np.searchsorted(r_bh_times, cox_ef.baseline_times)
         _assert_close(
-            cox_ef["baseline_cum_hazard"],
+            cox_ef.baseline_cum_hazard,
             np.asarray(r_res["bh_ef"])[ev_idx],
             rtol=1e-11,
             atol=1e-11,
             label="EF basehaz R",
         )
         _assert_close(
-            cox_ef["baseline_centered_cum_hazard"],
+            cox_ef.baseline_centered_cum_hazard,
             np.asarray(r_res["bh_ef_c"])[ev_idx],
             rtol=1e-11,
             atol=1e-11,
             label="EF centered basehaz R",
         )
         _assert_close(
-            cox_br["baseline_cum_hazard"],
+            cox_br.baseline_cum_hazard,
             np.asarray(r_res["bh_br"])[ev_idx],
             rtol=1e-11,
             atol=1e-11,
@@ -470,7 +470,7 @@ cat(sprintf(
         # Schoenfeld residuals (exact match on untied / sum-by-event-time match on tied events)
         r_sch = np.asarray(r_res["sch"], dtype=float)
         _assert_close(
-            np.sum(cox_ef["schoenfeld_residuals"], axis=0),
+            np.sum(cox_ef.schoenfeld_residuals, axis=0),
             np.sum(r_sch, axis=0),
             rtol=1e-10,
             atol=1e-10,
@@ -652,13 +652,13 @@ cat(paste0("{", paste(parts, collapse = ","), "}\n"))
     ]
     for fam, ll_cls, loc_key, scale_key, is_inv_scale in ll_specs:
         a_so = so.survival.fit_aft(time, event, X, family=fam)
-        assert a_so["converged"]
+        assert a_so.converged
         if r_aft:
             ref = r_aft[fam]
-            _assert_close(a_so["intercept"], ref["intercept"], rtol=1e-8, atol=1e-8, label=fam)
-            _assert_close(a_so["coef"], ref["coef"], rtol=1e-8, atol=1e-8, label=f"{fam} coef R")
-            _assert_close(a_so["scale"], ref["scale"], rtol=1e-8, atol=1e-8, label=f"{fam} sc R")
-            _assert_close(a_so["log_likelihood"], ref["ll"], rtol=1e-10, atol=1e-10)
+            _assert_close(a_so.intercept, ref["intercept"], rtol=1e-8, atol=1e-8, label=fam)
+            _assert_close(a_so.coef, ref["coef"], rtol=1e-8, atol=1e-8, label=f"{fam} coef R")
+            _assert_close(a_so.scale, ref["scale"], rtol=1e-8, atol=1e-8, label=f"{fam} sc R")
+            _assert_close(a_so.log_likelihood, ref["ll"], rtol=1e-10, atol=1e-10)
 
         a_ll = ll_cls().fit(df, duration_col="T", event_col="E")
         ll_intercept = float(a_ll.params_.loc[(loc_key, "Intercept")])
@@ -668,10 +668,10 @@ cat(paste0("{", paste(parts, collapse = ","), "}\n"))
         ll_log_s = float(a_ll.params_.loc[(scale_key, "Intercept")])
         ll_scale = float(np.exp(-ll_log_s) if is_inv_scale else np.exp(ll_log_s))
         # lifelines BFGS stops slightly looser (~1e-4) on LogLogistic; verify log-lik & params
-        _assert_close(a_so["intercept"], ll_intercept, rtol=2e-3, atol=2e-3, label=f"{fam} ll int")
-        _assert_close(a_so["coef"], ll_coef, rtol=2e-3, atol=2e-3, label=f"{fam} ll coef")
-        _assert_close(a_so["scale"], ll_scale, rtol=2e-3, atol=2e-3, label=f"{fam} ll scale")
-        assert a_so["log_likelihood"] >= a_ll.log_likelihood_ - 1e-6
+        _assert_close(a_so.intercept, ll_intercept, rtol=2e-3, atol=2e-3, label=f"{fam} ll int")
+        _assert_close(a_so.coef, ll_coef, rtol=2e-3, atol=2e-3, label=f"{fam} ll coef")
+        _assert_close(a_so.scale, ll_scale, rtol=2e-3, atol=2e-3, label=f"{fam} ll scale")
+        assert a_so.log_likelihood >= a_ll.log_likelihood_ - 1e-6
 
 
 def test_survival_competing_risks_and_ipcw_metrics(tmp_path: Path) -> None:
@@ -796,15 +796,15 @@ def test_multivar_pca_rpca_factor_analysis_cca_vs_sklearn() -> None:
     # 1. Exact PCA vs sklearn
     pca_so = so.multivar.fit_pca(X, n_components=4)
     pca_sk = PCA(n_components=4, svd_solver="full").fit(X)
-    _assert_close(pca_so["singular_values"], pca_sk.singular_values_, rtol=1e-11, atol=1e-11)
-    _assert_close(pca_so["explained_variance"], pca_sk.explained_variance_, rtol=1e-11, atol=1e-11)
+    _assert_close(pca_so.singular_values, pca_sk.singular_values_, rtol=1e-11, atol=1e-11)
+    _assert_close(pca_so.explained_variance, pca_sk.explained_variance_, rtol=1e-11, atol=1e-11)
     _assert_close(
-        pca_so["explained_variance_ratio"],
+        pca_so.explained_variance_ratio,
         pca_sk.explained_variance_ratio_,
         rtol=1e-12,
         atol=1e-12,
     )
-    rec_so = pca_so["scores"] @ pca_so["components"].T
+    rec_so = pca_so.scores @ pca_so.components.T
     rec_sk = pca_sk.transform(X) @ pca_sk.components_
     _assert_close(rec_so, rec_sk, rtol=1e-11, atol=1e-11, label="PCA reconstruction")
 
@@ -1033,12 +1033,12 @@ def test_multivar_lavaan_sem_cfa_and_mediation() -> None:
     sem_rob = so.multivar.fit_sem(
         cfa_formula, data=X_cfa, var_names=names, estimator="ml", se="robust"
     )
-    assert sem_exp["converged"] and sem_rob["converged"]
-    assert sem_exp["df"] == 8
+    assert sem_exp.converged and sem_rob.converged
+    assert sem_exp.df == 8
 
     # Exact ML discrepancy F_ML = log|Sigma| + tr(S Sigma^{-1}) - log|S| - p
-    S = sem_exp["sample_cov"]
-    Sigma = sem_exp["implied_cov"]
+    S = sem_exp.sample_cov
+    Sigma = sem_exp.implied_cov
     p = S.shape[0]
     f_ml_exact = float(
         np.linalg.slogdet(Sigma)[1]
@@ -1046,26 +1046,26 @@ def test_multivar_lavaan_sem_cfa_and_mediation() -> None:
         - np.linalg.slogdet(S)[1]
         - p
     )
-    _assert_close(sem_exp["discrepancy"], f_ml_exact, rtol=1e-11, atol=1e-11, label="SEM F_ML")
-    _assert_close(sem_exp["chi2"], (n_cfa - 1) * f_ml_exact, rtol=1e-11, atol=1e-11)
+    _assert_close(sem_exp.discrepancy, f_ml_exact, rtol=1e-11, atol=1e-11, label="SEM F_ML")
+    _assert_close(sem_exp.chi2, (n_cfa - 1) * f_ml_exact, rtol=1e-11, atol=1e-11)
 
     # Exact RAM implied covariance identity: F (I - A)^{-1} S_ram (I - A)^{-T} F^T
-    A = sem_exp["ram_a"]
-    S_ram = sem_exp["ram_s"]
+    A = sem_exp.ram_a
+    S_ram = sem_exp.ram_s
     inv_ia = np.linalg.inv(np.eye(A.shape[0]) - A)
     sigma_ram = (inv_ia @ S_ram @ inv_ia.T)[:p, :p]
     _assert_close(Sigma, sigma_ram, rtol=1e-11, atol=1e-11, label="SEM RAM Sigma")
 
     # Fit indices under correctly specified model
-    assert sem_exp["cfi"] > 0.98
-    assert sem_exp["tli"] > 0.97
-    assert sem_exp["rmsea"] < 0.05
-    assert sem_exp["srmr"] < 0.03
+    assert sem_exp.cfi > 0.98
+    assert sem_exp.tli > 0.97
+    assert sem_exp.rmsea < 0.05
+    assert sem_exp.srmr < 0.03
 
     # Under MVN, Satorra-Bentler scaling factor c_SB ~ 1.0 and Expected vs Robust SEs align closely
-    assert 0.85 < sem_rob["sb_scaling_factor"] < 1.15
-    exp_ses = np.array([row["se"] for row in sem_exp["params"] if row["free"]])
-    rob_ses = np.array([row["se"] for row in sem_rob["params"] if row["free"]])
+    assert 0.85 < sem_rob.sb_scaling_factor < 1.15
+    exp_ses = np.array([row["se"] for row in sem_exp.params if row["free"]])
+    rob_ses = np.array([row["se"] for row in sem_rob.params if row["free"]])
     _assert_close(rob_ses, exp_ses, rtol=0.12, atol=0.01, label="SEM expected vs robust SE MVN")
 
     # 2. Mediation model (m ~ x; y ~ m + x): exact OLS path recovery & df = 0
@@ -1080,14 +1080,14 @@ def test_multivar_lavaan_sem_cfa_and_mediation() -> None:
         estimator="ml",
         se="expected",
     )
-    assert sem_med["converged"]
-    assert sem_med["df"] == 0
-    assert sem_med["chi2"] < 1e-8
+    assert sem_med.converged
+    assert sem_med.df == 0
+    assert sem_med.chi2 < 1e-8
     # Compare estimated paths directly against OLS regressions
     xm_c, mm_c, ym_c = xm - xm.mean(), mm - mm.mean(), ym - ym.mean()
     a_ols = float((xm_c @ mm_c) / (xm_c @ xm_c))
     bc_ols = np.linalg.lstsq(np.column_stack([mm_c, xm_c]), ym_c, rcond=None)[0]
-    param_map = {(r["lhs"], r["op"], r["rhs"]): r["estimate"] for r in sem_med["params"]}
+    param_map = {(r["lhs"], r["op"], r["rhs"]): r["estimate"] for r in sem_med.params}
     _assert_close(param_map[("m", "~", "x")], a_ols, rtol=1e-6, atol=1e-6, label="mediation a")
     _assert_close(param_map[("y", "~", "m")], bc_ols[0], rtol=1e-6, atol=1e-6, label="mediation b")
     _assert_close(param_map[("y", "~", "x")], bc_ols[1], rtol=1e-6, atol=1e-6, label="mediation c'")

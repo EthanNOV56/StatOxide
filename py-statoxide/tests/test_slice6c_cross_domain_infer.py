@@ -221,9 +221,9 @@ def test_slice6c_cox_ph_and_time_varying_python_surface() -> None:
         clusters=clusters.tolist(),
         tol=1e-13,
     )
-    assert math.isclose(est_efron.value, float(fit_cl["coef"][0]), rel_tol=1e-11, abs_tol=1e-12)
+    assert math.isclose(est_efron.value, float(fit_cl.coef[0]), rel_tol=1e-11, abs_tol=1e-12)
     assert math.isclose(
-        est_efron.infer("cr0").std_error, float(fit_cl["se"][0]), rel_tol=1e-11, abs_tol=1e-12
+        est_efron.infer("cr0").std_error, float(fit_cl.se[0]), rel_tol=1e-11, abs_tol=1e-12
     )
     assert math.isclose(est_formula.value, est_efron.value, rel_tol=1e-12, abs_tol=1e-12)
 

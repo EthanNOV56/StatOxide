@@ -1092,9 +1092,9 @@ fn slice6c_cox_ph_and_time_varying_efron_breslow_oracles_and_separation() {
                 Some(strata.clone())
             },
             weights: if use_weights {
-                Some(weights.clone())
+                Weights::Analytic(weights.clone())
             } else {
-                None
+                Weights::Uniform
             },
             robust: true,
             tol: 1e-13,
@@ -1234,7 +1234,7 @@ fn slice6c_cox_ph_and_time_varying_efron_breslow_oracles_and_separation() {
         &events,
         0,
         &CoxConfig {
-            weights: Some(w_base),
+            weights: Weights::Analytic(w_base),
             tol: 1e-13,
             ..CoxConfig::default()
         },
@@ -1247,7 +1247,7 @@ fn slice6c_cox_ph_and_time_varying_efron_breslow_oracles_and_separation() {
         &events,
         0,
         &CoxConfig {
-            weights: Some(w_huge),
+            weights: Weights::Analytic(w_huge),
             tol: 1e-13,
             ..CoxConfig::default()
         },

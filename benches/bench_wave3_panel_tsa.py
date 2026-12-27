@@ -183,7 +183,7 @@ def bench_garch_t_5k(rng: np.random.Generator) -> BenchRow:
         warmup=1,
         repeats=5,
     )
-    diff = float(np.max(np.abs(r_so["params"] - r_ar.params.values)))
+    diff = float(np.max(np.abs(r_so.params - r_ar.params.values)))
     return BenchRow(
         workload="tsa.fit_garch GARCH(1,1)-t (T=5,000)",
         oracle_name="arch.arch_model",
@@ -212,7 +212,7 @@ def bench_arima_21_2k(rng: np.random.Generator) -> BenchRow:
         warmup=1,
         repeats=3,
     )
-    diff = float(abs(r_so["log_likelihood"] - r_sm.llf))
+    diff = float(abs(r_so.log_likelihood - r_sm.llf))
     return BenchRow(
         workload="tsa.fit_arima ARMA(2,1) Kalman MLE (T=2,000)",
         oracle_name="statsmodels.SARIMAX",
@@ -248,8 +248,8 @@ def bench_var4_5k(rng: np.random.Generator) -> BenchRow:
     t_or, (r_sm, sm_oirf) = _median_ms(_run_sm_var, warmup=1, repeats=5)
     diff = float(
         max(
-            np.max(np.abs(r_so["coefs_ar"] - r_sm.coefs)),
-            np.max(np.abs(r_so["oirf"]["responses"] - sm_oirf)),
+            np.max(np.abs(r_so.coefs_ar - r_sm.coefs)),
+            np.max(np.abs(r_so.oirf["responses"] - sm_oirf)),
         )
     )
     return BenchRow(

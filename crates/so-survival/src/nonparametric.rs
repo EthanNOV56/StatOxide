@@ -4,9 +4,10 @@
 //! Nelson–Aalen cumulative hazard, and tie-adjusted Fleming–Harrington estimators.
 
 use serde::{Deserialize, Serialize};
-use so_core::{ConfInt, SoError, SoResult, validate_positive};
+use so_core::{ConfInt, MissingPolicy, SoError, SoResult, WeightKind, Weights, validate_positive};
 use so_special::NeumaierSum;
 
+use crate::cox::{efron_freq_moments, prepare_typed_weights};
 use crate::utils::{validate_alpha, validate_durations, validate_weights_opt, z_critical};
 
 /// Confidence interval transformation for Kaplan–Meier survival curves.
@@ -81,10 +82,107 @@ pub(crate) struct EventTable {
     pub(crate) n_at_risk: Vec<f64>,
     pub(crate) n_events: Vec<f64>,
     pub(crate) n_censored: Vec<f64>,
+    /// Squared-weight sum of active events at each time (for IJ variance under `Sampling`).
+    pub(crate) w2_events: Vec<f64>,
+    /// Squared-weight sum of active censored observations at each time.
+    pub(crate) w2_censored: Vec<f64>,
+    /// Squared-weight sum of active observations strictly after each time (`T_i > t_j`).
+    pub(crate) w2_after: Vec<f64>,
     /// Raw unweighted count of positive-weight event records at each time (for Fleming–Harrington).
     pub(crate) event_record_counts: Vec<usize>,
     pub(crate) total_weight: f64,
     pub(crate) total_events: f64,
+    pub(crate) n_obs_raw: usize,
+    pub(crate) n_obs: usize,
+    pub(crate) n_active: usize,
+    pub(crate) n_eff: f64,
+    pub(crate) weight_kind: WeightKind,
+}
+
+fn assemble_event_table(
+    durations: &[f64],
+    events: &[bool],
+    w: &[f64],
+    n_obs_raw: usize,
+    n_active: usize,
+    n_eff: f64,
+    weight_kind: WeightKind,
+) -> EventTable {
+    let n = durations.len();
+    let mut order: Vec<usize> = (0..n).filter(|&i| w[i] > 0.0).collect();
+    order.sort_by(|&a, &b| durations[a].total_cmp(&durations[b]));
+
+    let mut timeline = Vec::new();
+    let mut n_events = Vec::new();
+    let mut n_censored = Vec::new();
+    let mut w2_events = Vec::new();
+    let mut w2_censored = Vec::new();
+    let mut event_record_counts = Vec::new();
+
+    let mut idx = 0usize;
+    let m_ord = order.len();
+    while idx < m_ord {
+        let t = durations[order[idx]];
+        let mut d_sum = NeumaierSum::new();
+        let mut c_sum = NeumaierSum::new();
+        let mut w2_d_sum = NeumaierSum::new();
+        let mut w2_c_sum = NeumaierSum::new();
+        let mut d_cnt = 0usize;
+
+        while idx < m_ord && durations[order[idx]] == t {
+            let row = order[idx];
+            let wi = w[row];
+            if events[row] {
+                d_sum.add(wi);
+                w2_d_sum.add(wi * wi);
+                d_cnt += 1;
+            } else {
+                c_sum.add(wi);
+                w2_c_sum.add(wi * wi);
+            }
+            idx += 1;
+        }
+        timeline.push(t);
+        n_events.push(d_sum.sum());
+        n_censored.push(c_sum.sum());
+        w2_events.push(w2_d_sum.sum());
+        w2_censored.push(w2_c_sum.sum());
+        event_record_counts.push(d_cnt);
+    }
+
+    let k = timeline.len();
+    let mut n_at_risk = vec![0.0_f64; k];
+    let mut w2_after = vec![0.0_f64; k];
+    let mut risk_acc = NeumaierSum::new();
+    let mut total_events = NeumaierSum::new();
+    let mut w2_suffix = NeumaierSum::new();
+    for j in (0..k).rev() {
+        w2_after[j] = w2_suffix.sum();
+        risk_acc.add(n_events[j]);
+        risk_acc.add(n_censored[j]);
+        n_at_risk[j] = risk_acc.sum();
+        total_events.add(n_events[j]);
+        w2_suffix.add(w2_events[j]);
+        w2_suffix.add(w2_censored[j]);
+    }
+
+    EventTable {
+        timeline,
+        n_at_risk,
+        n_events,
+        n_censored,
+        w2_events,
+        w2_censored,
+        w2_after,
+        event_record_counts,
+        total_weight: risk_acc.sum(),
+        total_events: total_events.sum(),
+        n_obs_raw,
+        n_obs: n,
+        n_active,
+        n_eff,
+        weight_kind,
+    }
 }
 
 pub(crate) fn build_event_table(
@@ -102,59 +200,104 @@ pub(crate) fn build_event_table(
         });
     }
     let w = validate_weights_opt(n, weights)?;
+    let n_active = w.iter().filter(|&&wi| wi > 0.0).count();
+    let n_eff = if weights.is_none() {
+        n as f64
+    } else {
+        w.iter().sum()
+    };
+    let kind = if weights.is_none() {
+        WeightKind::Uniform
+    } else {
+        WeightKind::Analytic
+    };
+    Ok(assemble_event_table(
+        durations, events, &w, n, n_active, n_eff, kind,
+    ))
+}
 
-    let mut order: Vec<usize> = (0..n).filter(|&i| w[i] > 0.0).collect();
-    order.sort_by(|&a, &b| durations[a].total_cmp(&durations[b]));
-
-    let mut timeline = Vec::new();
-    let mut n_events = Vec::new();
-    let mut n_censored = Vec::new();
-    let mut event_record_counts = Vec::new();
-
-    let mut idx = 0usize;
-    let m_ord = order.len();
-    while idx < m_ord {
-        let t = durations[order[idx]];
-        let mut d_sum = NeumaierSum::new();
-        let mut c_sum = NeumaierSum::new();
-        let mut d_cnt = 0usize;
-
-        while idx < m_ord && durations[order[idx]] == t {
-            let row = order[idx];
-            if events[row] {
-                d_sum.add(w[row]);
-                d_cnt += 1;
-            } else {
-                c_sum.add(w[row]);
-            }
-            idx += 1;
-        }
-        timeline.push(t);
-        n_events.push(d_sum.sum());
-        n_censored.push(c_sum.sum());
-        event_record_counts.push(d_cnt);
+fn build_typed_event_table(
+    durations: &[f64],
+    events: &[bool],
+    weights: &Weights,
+    missing: MissingPolicy,
+    context: &str,
+) -> SoResult<EventTable> {
+    missing.validate_for_estimation(context)?;
+    let n_raw = durations.len();
+    if n_raw == 0 {
+        return Err(SoError::InsufficientObservations {
+            context: context.to_owned(),
+            required: 1,
+            actual: 0,
+        });
+    }
+    if events.len() != n_raw {
+        return Err(SoError::DimensionMismatch {
+            context: "events".to_owned(),
+            expected: n_raw,
+            actual: events.len(),
+        });
+    }
+    if let Some(w_raw) = weights.as_slice()
+        && w_raw.len() != n_raw
+    {
+        return Err(SoError::DimensionMismatch {
+            context: "weights".to_owned(),
+            expected: n_raw,
+            actual: w_raw.len(),
+        });
     }
 
-    let k = timeline.len();
-    let mut n_at_risk = vec![0.0_f64; k];
-    let mut risk_acc = NeumaierSum::new();
-    let mut total_events = NeumaierSum::new();
-    for j in (0..k).rev() {
-        risk_acc.add(n_events[j]);
-        risk_acc.add(n_censored[j]);
-        n_at_risk[j] = risk_acc.sum();
-        total_events.add(n_events[j]);
+    if missing == MissingPolicy::Raise {
+        validate_durations("durations", durations, false)?;
+        let prep_w = prepare_typed_weights(weights, n_raw)?;
+        return Ok(assemble_event_table(
+            durations,
+            events,
+            &prep_w.values,
+            n_raw,
+            prep_w.n_active,
+            prep_w.n_eff,
+            prep_w.kind,
+        ));
     }
 
-    Ok(EventTable {
-        timeline,
-        n_at_risk,
-        n_events,
-        n_censored,
-        event_record_counts,
-        total_weight: risk_acc.sum(),
-        total_events: total_events.sum(),
-    })
+    // MissingPolicy::Omit: unconditionally reject ±Inf across durations and weights,
+    // and listwise omit NaN rows before re-validating sliced weights.
+    let mut scan_cols: Vec<(&str, &[f64])> = Vec::with_capacity(2);
+    scan_cols.push(("durations", durations));
+    if let Some(w_raw) = weights.as_slice() {
+        scan_cols.push(("weights", w_raw));
+    }
+    let kept_rows = missing.listwise_kept_rows(n_raw, &scan_cols)?;
+    let w_sub = weights.select_rows(&kept_rows)?;
+    if kept_rows.len() == n_raw {
+        validate_durations("durations", durations, false)?;
+        let prep_w = prepare_typed_weights(&w_sub, n_raw)?;
+        return Ok(assemble_event_table(
+            durations,
+            events,
+            &prep_w.values,
+            n_raw,
+            prep_w.n_active,
+            prep_w.n_eff,
+            prep_w.kind,
+        ));
+    }
+    let dur_sub: Vec<f64> = kept_rows.iter().map(|&i| durations[i]).collect();
+    let ev_sub: Vec<bool> = kept_rows.iter().map(|&i| events[i]).collect();
+    validate_durations("durations", &dur_sub, false)?;
+    let prep_w = prepare_typed_weights(&w_sub, dur_sub.len())?;
+    Ok(assemble_event_table(
+        &dur_sub,
+        &ev_sub,
+        &prep_w.values,
+        n_raw,
+        prep_w.n_active,
+        prep_w.n_eff,
+        prep_w.kind,
+    ))
 }
 
 /// Kaplan–Meier product-limit survival curve estimator.
@@ -187,12 +330,33 @@ pub struct KaplanMeierFit {
     pub ci_method: KmCiMethod,
     /// Significance level $\alpha \in (0, 1)$.
     pub alpha: f64,
-    /// Number of input observations.
+    /// Number of retained observations.
     pub n_obs: usize,
+    /// Raw input observation count prior to [`MissingPolicy::Omit`].
+    #[serde(default)]
+    pub n_obs_raw: usize,
+    /// Active positive-weight observation count ($|\{i : w_i > 0\}|$).
+    #[serde(default)]
+    pub n_active: usize,
+    /// Effective sample size ($N_f$ for `Frequency`, `n_active` otherwise).
+    #[serde(default)]
+    pub n_eff: f64,
+    /// Observation weight semantics used in estimation.
+    #[serde(default)]
+    pub weight_kind: WeightKind,
     /// Total weighted observation mass.
     pub total_weight: f64,
     /// Total weighted events observed.
     pub total_events: f64,
+    /// Per-time squared active event weights for exact Horvitz–Thompson IJ RMST variance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    w2_events: Vec<f64>,
+    /// Per-time squared active censored weights for exact Horvitz–Thompson IJ RMST variance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    w2_censored: Vec<f64>,
+    /// Per-time suffix squared active weights ($T_i > t_j$) for exact IJ RMST variance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    w2_after: Vec<f64>,
 }
 
 impl KaplanMeier {
@@ -224,10 +388,46 @@ impl KaplanMeier {
         ci_method: KmCiMethod,
     ) -> SoResult<KaplanMeierFit> {
         validate_alpha(alpha)?;
-        let n_obs = durations.len();
         let tbl = build_event_table(durations, events, weights)?;
+        Ok(Self::from_event_table(tbl, alpha, ci_method))
+    }
+
+    /// Fit a Kaplan–Meier survival curve with typed ADR-005 [`Weights`] and [`MissingPolicy`].
+    ///
+    /// - `Uniform`: classical Greenwood variance.
+    /// - `Frequency`: exact integer row-replication Greenwood variance.
+    /// - `Analytic`: positive-scale-invariant normalized Greenwood variance.
+    /// - `Sampling`: $O(n \log n)$ Horvitz–Thompson infinitesimal-jackknife (IJ) variance
+    ///   (matching R `survival::survfit(weights = pw, robust = TRUE)`), strictly invariant to
+    ///   positive weight rescaling.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on `MissingPolicy::Propagate`, `±Inf` inputs, invalid weights,
+    /// mismatched dimensions, or invalid `alpha`.
+    pub fn fit_weighted(
+        durations: &[f64],
+        events: &[bool],
+        weights: &Weights,
+        missing: MissingPolicy,
+        alpha: f64,
+        ci_method: KmCiMethod,
+    ) -> SoResult<KaplanMeierFit> {
+        validate_alpha(alpha)?;
+        let tbl = build_typed_event_table(
+            durations,
+            events,
+            weights,
+            missing,
+            "KaplanMeier::fit_weighted",
+        )?;
+        Ok(Self::from_event_table(tbl, alpha, ci_method))
+    }
+
+    fn from_event_table(tbl: EventTable, alpha: f64, ci_method: KmCiMethod) -> KaplanMeierFit {
         let m = tbl.timeline.len();
         let z = z_critical(alpha);
+        let is_sampling = tbl.weight_kind == WeightKind::Sampling;
 
         let mut survival = Vec::with_capacity(m);
         let mut variance = Vec::with_capacity(m);
@@ -238,6 +438,7 @@ impl KaplanMeier {
         let mut s_curr = 1.0_f64;
         let mut log_s_curr = 0.0_f64;
         let mut greenwood_sum = NeumaierSum::new();
+        let mut ij_exited_sum = NeumaierSum::new();
         let mut hit_zero = false;
 
         for j in 0..m {
@@ -257,14 +458,27 @@ impl KaplanMeier {
             }
 
             let g_j = greenwood_sum.sum();
+            let g_eff = if is_sampling && !hit_zero {
+                if d_j > 0.0 && n_j > d_j {
+                    let v_ev = -1.0 / (n_j - d_j) + g_j;
+                    ij_exited_sum.add(tbl.w2_events[j] * v_ev * v_ev);
+                }
+                if tbl.w2_censored[j] > 0.0 {
+                    ij_exited_sum.add(tbl.w2_censored[j] * g_j * g_j);
+                }
+                (ij_exited_sum.sum() + tbl.w2_after[j] * g_j * g_j).max(0.0)
+            } else {
+                g_j
+            };
+
             let (var_j, se_j) = if hit_zero || s_curr <= 0.0 {
                 (0.0, 0.0)
             } else {
-                let v = (s_curr * s_curr * g_j).max(0.0);
+                let v = (s_curr * s_curr * g_eff).max(0.0);
                 (v, v.sqrt())
             };
 
-            let (lo, hi) = compute_km_ci(s_curr, log_s_curr, g_j, se_j, z, ci_method);
+            let (lo, hi) = compute_km_ci(s_curr, log_s_curr, g_eff, se_j, z, ci_method);
 
             survival.push(s_curr);
             variance.push(var_j);
@@ -273,7 +487,7 @@ impl KaplanMeier {
             ci_upper.push(hi);
         }
 
-        Ok(KaplanMeierFit {
+        KaplanMeierFit {
             timeline: tbl.timeline,
             n_at_risk: tbl.n_at_risk,
             n_events: tbl.n_events,
@@ -285,10 +499,29 @@ impl KaplanMeier {
             ci_upper,
             ci_method,
             alpha,
-            n_obs,
+            n_obs: tbl.n_obs,
+            n_obs_raw: tbl.n_obs_raw,
+            n_active: tbl.n_active,
+            n_eff: tbl.n_eff,
+            weight_kind: tbl.weight_kind,
             total_weight: tbl.total_weight,
             total_events: tbl.total_events,
-        })
+            w2_events: if is_sampling {
+                tbl.w2_events
+            } else {
+                Vec::new()
+            },
+            w2_censored: if is_sampling {
+                tbl.w2_censored
+            } else {
+                Vec::new()
+            },
+            w2_after: if is_sampling {
+                tbl.w2_after
+            } else {
+                Vec::new()
+            },
+        }
     }
 }
 
@@ -453,18 +686,69 @@ impl KaplanMeierFit {
         // Add leading rectangle [0, first_t] with height S(0) = 1.0.
         let rmst = suffix_area.sum() + 1.0 * right_t;
 
-        // Exact Greenwood RMST variance over all event times strictly before tau.
-        let mut var_sum = NeumaierSum::new();
-        for idx in 0..k {
-            let j = step_indices[idx];
-            let d_j = self.n_events[j];
-            let n_j = self.n_at_risk[j];
-            if d_j > 0.0 && n_j > d_j {
-                let a_j = rem_area[idx];
-                var_sum.add(a_j * a_j * d_j / (n_j * (n_j - d_j)));
+        // Compute RMST variance: exact O(k) Horvitz-Thompson IJ variance under `Sampling`,
+        // classical Greenwood variance otherwise.
+        let variance = if self.weight_kind == WeightKind::Sampling {
+            if k == 0 {
+                0.0
+            } else {
+                let m = self.timeline.len();
+                if self.w2_events.len() != m
+                    || self.w2_censored.len() != m
+                    || self.w2_after.len() != m
+                {
+                    return Err(SoError::InvalidInput(
+                        "KaplanMeierFit::rmst under WeightKind::Sampling requires squared-weight tables (missing from legacy deserialized fit)"
+                            .to_owned(),
+                    ));
+                }
+                let mut q_acc = NeumaierSum::new();
+                let mut ij_sum = NeumaierSum::new();
+                let mut hit_zero = false;
+                for idx in 0..k {
+                    let j = step_indices[idx];
+                    let d_j = self.n_events[j];
+                    let n_j = self.n_at_risk[j];
+                    let a_j = rem_area[idx];
+                    if d_j > 0.0 && d_j >= n_j {
+                        let q_prev = q_acc.sum();
+                        let w2_rem = self.w2_events[j] + self.w2_censored[j] + self.w2_after[j];
+                        ij_sum.add(w2_rem * q_prev * q_prev);
+                        hit_zero = true;
+                        break;
+                    }
+                    if d_j > 0.0 && n_j > d_j {
+                        q_acc.add(a_j * d_j / (n_j * (n_j - d_j)));
+                    }
+                    let q_j = q_acc.sum();
+                    if d_j > 0.0 && n_j > d_j {
+                        let u_ev = q_j - a_j / (n_j - d_j);
+                        ij_sum.add(self.w2_events[j] * u_ev * u_ev);
+                    }
+                    if self.w2_censored[j] > 0.0 {
+                        ij_sum.add(self.w2_censored[j] * q_j * q_j);
+                    }
+                }
+                if !hit_zero {
+                    let last_j = step_indices[k - 1];
+                    let q_last = q_acc.sum();
+                    ij_sum.add(self.w2_after[last_j] * q_last * q_last);
+                }
+                ij_sum.sum().max(0.0)
             }
-        }
-        let variance = var_sum.sum().max(0.0);
+        } else {
+            let mut var_sum = NeumaierSum::new();
+            for idx in 0..k {
+                let j = step_indices[idx];
+                let d_j = self.n_events[j];
+                let n_j = self.n_at_risk[j];
+                if d_j > 0.0 && n_j > d_j {
+                    let a_j = rem_area[idx];
+                    var_sum.add(a_j * a_j * d_j / (n_j * (n_j - d_j)));
+                }
+            }
+            var_sum.sum().max(0.0)
+        };
         let std_error = variance.sqrt();
         let z = z_critical(self.alpha);
         let conf_int = ConfInt::new(rmst - z * std_error, rmst + z * std_error, 1.0 - self.alpha)?;
@@ -528,8 +812,20 @@ pub struct NelsonAalenFit {
     pub breslow_survival: Vec<f64>,
     /// Significance level $\alpha \in (0, 1)$.
     pub alpha: f64,
-    /// Number of input observations.
+    /// Number of retained observations.
     pub n_obs: usize,
+    /// Raw input observation count prior to [`MissingPolicy::Omit`].
+    #[serde(default)]
+    pub n_obs_raw: usize,
+    /// Active positive-weight observation count ($|\{i : w_i > 0\}|$).
+    #[serde(default)]
+    pub n_active: usize,
+    /// Effective sample size ($N_f$ for `Frequency`, `n_active` otherwise).
+    #[serde(default)]
+    pub n_eff: f64,
+    /// Observation weight semantics used in estimation.
+    #[serde(default)]
+    pub weight_kind: WeightKind,
 }
 
 impl NelsonAalen {
@@ -545,10 +841,42 @@ impl NelsonAalen {
         alpha: f64,
     ) -> SoResult<NelsonAalenFit> {
         validate_alpha(alpha)?;
-        let n_obs = durations.len();
         let tbl = build_event_table(durations, events, weights)?;
+        Ok(Self::from_event_table(tbl, alpha))
+    }
+
+    /// Fit a Nelson–Aalen cumulative hazard estimator with typed ADR-005 [`Weights`] and
+    /// [`MissingPolicy`].
+    ///
+    /// Uses classical Aalen variance under `Uniform`/`Frequency`/`Analytic` and $O(n \log n)$
+    /// Horvitz–Thompson infinitesimal-jackknife variance under `Sampling`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on `MissingPolicy::Propagate`, `±Inf` inputs, invalid weights,
+    /// mismatched dimensions, or invalid `alpha`.
+    pub fn fit_weighted(
+        durations: &[f64],
+        events: &[bool],
+        weights: &Weights,
+        missing: MissingPolicy,
+        alpha: f64,
+    ) -> SoResult<NelsonAalenFit> {
+        validate_alpha(alpha)?;
+        let tbl = build_typed_event_table(
+            durations,
+            events,
+            weights,
+            missing,
+            "NelsonAalen::fit_weighted",
+        )?;
+        Ok(Self::from_event_table(tbl, alpha))
+    }
+
+    fn from_event_table(tbl: EventTable, alpha: f64) -> NelsonAalenFit {
         let m = tbl.timeline.len();
         let z = z_critical(alpha);
+        let is_sampling = tbl.weight_kind == WeightKind::Sampling;
 
         let mut cumulative_hazard = Vec::with_capacity(m);
         let mut variance = Vec::with_capacity(m);
@@ -559,6 +887,7 @@ impl NelsonAalen {
 
         let mut h_acc = NeumaierSum::new();
         let mut v_acc = NeumaierSum::new();
+        let mut ij_exited_sum = NeumaierSum::new();
 
         for j in 0..m {
             let n_j = tbl.n_at_risk[j];
@@ -568,7 +897,19 @@ impl NelsonAalen {
                 v_acc.add(d_j / (n_j * n_j));
             }
             let h = h_acc.sum();
-            let v = v_acc.sum().max(0.0);
+            let c_j = v_acc.sum().max(0.0);
+            let v = if is_sampling {
+                if d_j > 0.0 && n_j > 0.0 {
+                    let u_ev = 1.0 / n_j - c_j;
+                    ij_exited_sum.add(tbl.w2_events[j] * u_ev * u_ev);
+                }
+                if tbl.w2_censored[j] > 0.0 {
+                    ij_exited_sum.add(tbl.w2_censored[j] * c_j * c_j);
+                }
+                (ij_exited_sum.sum() + tbl.w2_after[j] * c_j * c_j).max(0.0)
+            } else {
+                c_j
+            };
             let se = v.sqrt();
             let (lo, hi) = log_hazard_ci(h, se, z);
 
@@ -580,7 +921,7 @@ impl NelsonAalen {
             breslow_survival.push((-h).exp().clamp(0.0, 1.0));
         }
 
-        Ok(NelsonAalenFit {
+        NelsonAalenFit {
             timeline: tbl.timeline,
             n_at_risk: tbl.n_at_risk,
             n_events: tbl.n_events,
@@ -592,8 +933,12 @@ impl NelsonAalen {
             ci_upper,
             breslow_survival,
             alpha,
-            n_obs,
-        })
+            n_obs: tbl.n_obs,
+            n_obs_raw: tbl.n_obs_raw,
+            n_active: tbl.n_active,
+            n_eff: tbl.n_eff,
+            weight_kind: tbl.weight_kind,
+        }
     }
 }
 
@@ -649,8 +994,20 @@ pub struct FlemingHarringtonFit {
     pub survival: Vec<f64>,
     /// Significance level $\alpha \in (0, 1)$.
     pub alpha: f64,
-    /// Number of input observations.
+    /// Number of retained observations.
     pub n_obs: usize,
+    /// Raw input observation count prior to [`MissingPolicy::Omit`].
+    #[serde(default)]
+    pub n_obs_raw: usize,
+    /// Active positive-weight observation count ($|\{i : w_i > 0\}|$).
+    #[serde(default)]
+    pub n_active: usize,
+    /// Effective sample size ($N_f$ for `Frequency`, `n_active` otherwise).
+    #[serde(default)]
+    pub n_eff: f64,
+    /// Observation weight semantics used in estimation.
+    #[serde(default)]
+    pub weight_kind: WeightKind,
 }
 
 impl FlemingHarrington {
@@ -671,10 +1028,47 @@ impl FlemingHarrington {
         alpha: f64,
     ) -> SoResult<FlemingHarringtonFit> {
         validate_alpha(alpha)?;
-        let n_obs = durations.len();
         let tbl = build_event_table(durations, events, weights)?;
+        Self::from_event_table(tbl, alpha)
+    }
+
+    /// Fit the tie-adjusted Fleming–Harrington cumulative hazard estimator with typed ADR-005
+    /// [`Weights`] and [`MissingPolicy`].
+    ///
+    /// - `Frequency`: exact row-replication tie steps over $M_j = \sum_{i \in \mathcal{E}_j} w_i$
+    ///   unit events (using $O(1)$ Euler–Maclaurin / polygamma moments for $M_j > 1024$).
+    /// - `Analytic`: positive-scale-invariant Therneau tie-adjusted increments.
+    /// - `Sampling`: positive-scale-invariant Therneau tie-adjusted increments with exact
+    ///   $O(n \log n)$ Horvitz–Thompson infinitesimal-jackknife variance (matching R
+    ///   `survival::survfit(weights = pw, robust = TRUE, stype = 2, ctype = 2)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] on `MissingPolicy::Propagate`, `±Inf` inputs, invalid weights,
+    /// mismatched dimensions, or invalid `alpha`.
+    pub fn fit_weighted(
+        durations: &[f64],
+        events: &[bool],
+        weights: &Weights,
+        missing: MissingPolicy,
+        alpha: f64,
+    ) -> SoResult<FlemingHarringtonFit> {
+        validate_alpha(alpha)?;
+        let tbl = build_typed_event_table(
+            durations,
+            events,
+            weights,
+            missing,
+            "FlemingHarrington::fit_weighted",
+        )?;
+        Self::from_event_table(tbl, alpha)
+    }
+
+    fn from_event_table(tbl: EventTable, alpha: f64) -> SoResult<FlemingHarringtonFit> {
         let m = tbl.timeline.len();
         let z = z_critical(alpha);
+        let is_frequency = tbl.weight_kind == WeightKind::Frequency;
+        let is_sampling = tbl.weight_kind == WeightKind::Sampling;
 
         let mut cumulative_hazard = Vec::with_capacity(m);
         let mut variance = Vec::with_capacity(m);
@@ -685,27 +1079,70 @@ impl FlemingHarrington {
 
         let mut h_acc = NeumaierSum::new();
         let mut v_acc = NeumaierSum::new();
+        let mut c_ij_acc = NeumaierSum::new();
+        let mut ij_exited_sum = NeumaierSum::new();
 
         for j in 0..m {
             let n_j = tbl.n_at_risk[j];
             let d_j = tbl.n_events[j];
             let m_j = tbl.event_record_counts[j];
+            let mut ev_unit_jump = 0.0_f64;
+            let mut tie_self_corr = 0.0_f64;
             if d_j > 0.0 && m_j > 0 && n_j > 0.0 {
-                let w_bar = d_j / (m_j as f64);
                 let rest = (n_j - d_j).max(0.0);
-                for l in 0..m_j {
-                    // Cancellation-free denominator: (n_j - d_j) + (1 - l / m_j) * d_j
-                    let frac_rem = ((m_j - l) as f64) / (m_j as f64);
-                    let denom = rest + frac_rem * d_j;
-                    if denom > 0.0 {
-                        let inc = w_bar / denom;
-                        h_acc.add(inc);
-                        v_acc.add(inc * inc);
+                if is_frequency {
+                    let m_freq = d_j.round() as u64;
+                    if m_freq <= 1024 {
+                        for l in 0..m_freq {
+                            let denom = rest + ((m_freq - l) as f64);
+                            if denom > 0.0 {
+                                let inc = 1.0 / denom;
+                                h_acc.add(inc);
+                                v_acc.add(inc * inc);
+                            }
+                        }
+                    } else {
+                        let mom = efron_freq_moments(rest, m_freq as f64, m_freq)?;
+                        h_acc.add(mom.j1);
+                        v_acc.add(mom.j2.max(0.0));
                     }
+                } else {
+                    let w_bar = d_j / (m_j as f64);
+                    let mut sum_inv_denom = 0.0_f64;
+                    for l in 0..m_j {
+                        // Cancellation-free denominator: (n_j - d_j) + (1 - l / m_j) * d_j
+                        let frac_l = (l as f64) / (m_j as f64);
+                        let frac_rem = ((m_j - l) as f64) / (m_j as f64);
+                        let denom = rest + frac_rem * d_j;
+                        if denom > 0.0 {
+                            let inc = w_bar / denom;
+                            h_acc.add(inc);
+                            v_acc.add(inc * inc);
+                            sum_inv_denom += 1.0 / denom;
+                            if is_sampling {
+                                let inv_d2 = w_bar / (denom * denom);
+                                c_ij_acc.add(inv_d2);
+                                tie_self_corr += frac_l * inv_d2;
+                            }
+                        }
+                    }
+                    ev_unit_jump = sum_inv_denom / (m_j as f64);
                 }
             }
             let h = h_acc.sum();
-            let v = v_acc.sum().max(0.0);
+            let v = if is_sampling {
+                let c_j = c_ij_acc.sum().max(0.0);
+                if d_j > 0.0 && n_j > 0.0 {
+                    let u_ev = ev_unit_jump + tie_self_corr - c_j;
+                    ij_exited_sum.add(tbl.w2_events[j] * u_ev * u_ev);
+                }
+                if tbl.w2_censored[j] > 0.0 {
+                    ij_exited_sum.add(tbl.w2_censored[j] * c_j * c_j);
+                }
+                (ij_exited_sum.sum() + tbl.w2_after[j] * c_j * c_j).max(0.0)
+            } else {
+                v_acc.sum().max(0.0)
+            };
             let se = v.sqrt();
             let (lo, hi) = log_hazard_ci(h, se, z);
 
@@ -729,7 +1166,11 @@ impl FlemingHarrington {
             ci_upper,
             survival,
             alpha,
-            n_obs,
+            n_obs: tbl.n_obs,
+            n_obs_raw: tbl.n_obs_raw,
+            n_active: tbl.n_active,
+            n_eff: tbl.n_eff,
+            weight_kind: tbl.weight_kind,
         })
     }
 }
@@ -765,5 +1206,31 @@ fn log_hazard_ci(h: f64, se: f64, z: f64) -> (f64, f64) {
         let lo = h * (-log_factor).exp();
         let hi = h * log_factor.exp();
         (lo, hi)
+    }
+}
+
+#[cfg(test)]
+mod rmst_sampling_tests {
+    use super::*;
+
+    #[test]
+    fn km_rmst_sampling_refuses_legacy_deserialized_fit_without_w2_moments() {
+        let time = [1.0, 2.0, 2.0, 4.0, 5.0, 7.0];
+        let event = [true, true, true, false, true, true];
+        let pw = vec![1.5, 0.7, 2.2, 1.1, 0.9, 1.8];
+        let mut km = KaplanMeier::fit_weighted(
+            &time,
+            &event,
+            &Weights::sampling(pw).expect("valid sampling weights"),
+            MissingPolicy::Raise,
+            0.05,
+            KmCiMethod::LogLog,
+        )
+        .expect("sampling KM fit");
+        // Simulate legacy serialized JSON lacking private w2_* arrays.
+        km.w2_events.clear();
+        km.w2_censored.clear();
+        km.w2_after.clear();
+        assert!(matches!(km.rmst(6.0), Err(SoError::InvalidInput(_))));
     }
 }

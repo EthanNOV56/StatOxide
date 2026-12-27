@@ -1845,16 +1845,16 @@ def test_sarima_sarimax_airpassengers_co2_lynx_macrodata_auto_arima_ets_and_thet
         ar_c_sm = SARIMAX(d_gdp, order=(1, 0, 1), trend="c").fit(disp=False)
         sx_sm = SARIMAX(d_gdp, exog=d_cons[:, None], order=(1, 0, 1), trend="c").fit(disp=False)
     ar_c_so = so.tsa.fit_arima(d_gdp, order=(1, 0, 1), include_constant=True, forecast_steps=4)
-    _assert_close(ar_c_so["log_likelihood"], ar_c_sm.llf, rtol=1e-5, atol=1e-4)
+    _assert_close(ar_c_so.log_likelihood, ar_c_sm.llf, rtol=1e-5, atol=1e-4)
     _assert_close(
-        ar_c_so["constant"],
+        ar_c_so.constant,
         float(ar_c_sm.params[0] / (1.0 - ar_c_sm.arparams[0])),
         rtol=1e-3,
         atol=1e-3,
     )
-    _assert_close(ar_c_so["ar_coefs"], ar_c_sm.arparams, rtol=1e-3, atol=1e-3)
-    _assert_close(ar_c_so["ma_coefs"], ar_c_sm.maparams, rtol=1e-3, atol=1e-3)
-    _assert_close(ar_c_so["forecast"]["mean"], ar_c_sm.forecast(4), rtol=1e-3, atol=1e-3)
+    _assert_close(ar_c_so.ar_coefs, ar_c_sm.arparams, rtol=1e-3, atol=1e-3)
+    _assert_close(ar_c_so.ma_coefs, ar_c_sm.maparams, rtol=1e-3, atol=1e-3)
+    _assert_close(ar_c_so.forecast()["mean"], ar_c_sm.forecast(4), rtol=1e-3, atol=1e-3)
 
     ex_fut = np.full((4, 1), float(np.mean(d_cons)))
     sx_so = so.tsa.fit_arima(
@@ -1865,8 +1865,8 @@ def test_sarima_sarimax_airpassengers_co2_lynx_macrodata_auto_arima_ets_and_thet
         forecast_steps=4,
         exog_future=ex_fut,
     )
-    _assert_close(sx_so["log_likelihood"], sx_sm.llf, rtol=1e-5, atol=1e-4)
-    _assert_close(sx_so["forecast"]["mean"], sx_sm.forecast(4, exog=ex_fut), rtol=1e-3, atol=1e-3)
+    _assert_close(sx_so.log_likelihood, sx_sm.llf, rtol=1e-5, atol=1e-4)
+    _assert_close(sx_so.forecast()["mean"], sx_sm.forecast(4, exog=ex_fut), rtol=1e-3, atol=1e-3)
 
     # 2. Classic R `AirPassengers`, `co2`, `lynx`, `sunspot.year` SARIMA / ARMA parity
     if HAS_RSCRIPT:
@@ -1884,15 +1884,15 @@ def test_sarima_sarimax_airpassengers_co2_lynx_macrodata_auto_arima_ets_and_thet
             include_constant=False,
             forecast_steps=12,
         )
-        _assert_close(ap_so["log_likelihood"], ap_sm.llf, rtol=1e-5, atol=1e-4)
-        _assert_close(ap_so["ma_coefs"], ap_sm.maparams, rtol=2e-3, atol=1e-3)
-        _assert_close(ap_so["sma_coefs"], ap_sm.params[1:2], rtol=2e-3, atol=1e-3)
+        _assert_close(ap_so.log_likelihood, ap_sm.llf, rtol=1e-5, atol=1e-4)
+        _assert_close(ap_so.ma_coefs, ap_sm.maparams, rtol=2e-3, atol=1e-3)
+        _assert_close(ap_so.sma_coefs, ap_sm.params[1:2], rtol=2e-3, atol=1e-3)
         fc_sm = ap_sm.get_forecast(12)
         ci_sm = fc_sm.conf_int(alpha=0.05)
-        _assert_close(ap_so["forecast"]["mean"], fc_sm.predicted_mean, rtol=1e-4, atol=1e-4)
-        _assert_close(ap_so["forecast"]["std_errors"], fc_sm.se_mean, rtol=1e-3, atol=1e-4)
-        _assert_close(ap_so["forecast"]["lower"], ci_sm[:, 0], rtol=1e-3, atol=2e-4)
-        _assert_close(ap_so["forecast"]["upper"], ci_sm[:, 1], rtol=1e-3, atol=2e-4)
+        _assert_close(ap_so.forecast()["mean"], fc_sm.predicted_mean, rtol=1e-4, atol=1e-4)
+        _assert_close(ap_so.forecast()["std_errors"], fc_sm.se_mean, rtol=1e-3, atol=1e-4)
+        _assert_close(ap_so.forecast()["lower"], ci_sm[:, 0], rtol=1e-3, atol=2e-4)
+        _assert_close(ap_so.forecast()["upper"], ci_sm[:, 1], rtol=1e-3, atol=2e-4)
 
         # Live R `stats::arima` observed-Hessian SE parity on Airline model & log(lynx) AR(2)
         r_ap = _run_r_json(
@@ -1905,10 +1905,10 @@ def test_sarima_sarimax_airpassengers_co2_lynx_macrodata_auto_arima_ets_and_thet
             """
         )
         _assert_close(
-            ap_so["params"][:2], r_ap["coef"], rtol=1e-3, atol=1e-4, label="R Airline coef"
+            ap_so.params[:2], r_ap["coef"], rtol=1e-3, atol=1e-4, label="R Airline coef"
         )
         _assert_close(
-            ap_so["std_errors"][:2], r_ap["se"], rtol=2e-3, atol=1e-4, label="R Airline SE"
+            ap_so.std_errors[:2], r_ap["se"], rtol=2e-3, atol=1e-4, label="R Airline SE"
         )
 
         lynx = np.log(_load_r_series("lynx"))
@@ -1922,16 +1922,16 @@ def test_sarima_sarimax_airpassengers_co2_lynx_macrodata_auto_arima_ets_and_thet
             """
         )
         lynx_so = so.tsa.fit_arima(lynx, order=(2, 0, 0), include_constant=True, forecast_steps=5)
-        _assert_close(lynx_so["ar_coefs"], r_lynx["coef"][:2], rtol=1e-5, atol=1e-5)
-        _assert_close(lynx_so["constant"], r_lynx["coef"][2], rtol=1e-5, atol=1e-5)
-        _assert_close(lynx_so["log_likelihood"], r_lynx["llf"], rtol=1e-8, atol=1e-8)
+        _assert_close(lynx_so.ar_coefs, r_lynx["coef"][:2], rtol=1e-5, atol=1e-5)
+        _assert_close(lynx_so.constant, r_lynx["coef"][2], rtol=1e-5, atol=1e-5)
+        _assert_close(lynx_so.log_likelihood, r_lynx["llf"], rtol=1e-8, atol=1e-8)
         _assert_close(
-            lynx_so["std_errors"][:3],
+            lynx_so.std_errors[:3],
             [r_lynx["se"][2], r_lynx["se"][0], r_lynx["se"][1]],
             rtol=1e-3,
             atol=1e-4,
         )
-        _assert_close(lynx_so["forecast"]["mean"], r_lynx["pred"], rtol=1e-5, atol=1e-5)
+        _assert_close(lynx_so.forecast()["mean"], r_lynx["pred"], rtol=1e-5, atol=1e-5)
 
         r_co2 = _load_r_series("co2")[:240]
         with warnings.catch_warnings():
@@ -1946,8 +1946,8 @@ def test_sarima_sarimax_airpassengers_co2_lynx_macrodata_auto_arima_ets_and_thet
             include_constant=False,
             forecast_steps=6,
         )
-        _assert_close(co2_so["log_likelihood"], co2_sm.llf, rtol=1e-4, atol=1e-2)
-        _assert_close(co2_so["forecast"]["mean"], co2_sm.forecast(6), rtol=1e-3, atol=5e-3)
+        _assert_close(co2_so.log_likelihood, co2_sm.llf, rtol=1e-4, atol=1e-2)
+        _assert_close(co2_so.forecast()["mean"], co2_sm.forecast(6), rtol=1e-3, atol=5e-3)
 
         # Seasonal ETS(MAM) and seasonal Theta(period=12) on `AirPassengers`
         with warnings.catch_warnings():
@@ -1988,13 +1988,13 @@ def test_sarima_sarimax_airpassengers_co2_lynx_macrodata_auto_arima_ets_and_thet
             max_models=25,
             forecast_steps=6,
         )
-        assert aa_s["seasonal_order"][3] == 12 and aa_s["log_likelihood"] >= ap_sm.llf - 1.0
-        _assert_close(aa_s["forecast"]["mean"], ap_sm.forecast(6), rtol=2e-2, atol=0.05)
+        assert aa_s.seasonal_order[3] == 12 and aa_s.log_likelihood >= ap_sm.llf - 1.0
+        _assert_close(aa_s.forecast()["mean"], ap_sm.forecast(6), rtol=2e-2, atol=0.05)
 
         # Classic R `sunspot.year` sanity check via Auto-ARIMA
         sun_yr = _load_r_series("sunspot.year")
         aa_sun = so.tsa.fit_auto_arima(sun_yr, max_p=3, max_d=1, max_q=2, criterion="bic")
-        assert aa_sun["order"][0] >= 1 and np.isfinite(aa_sun["bic"])
+        assert aa_sun.order[0] >= 1 and np.isfinite(aa_sun.bic)
 
     # 3. Non-seasonal ETS variants (`ANN`, `AAN`, `AAdN`, `MNN`, `MAN`) & Theta on `Nile`
     for code, err, tr, sm_kw in [
@@ -2039,9 +2039,9 @@ def test_sarima_sarimax_airpassengers_co2_lynx_macrodata_auto_arima_ets_and_thet
     aa_aic = so.tsa.fit_auto_arima(d_gdp, max_p=3, max_d=1, max_q=3, criterion="aic")
     aa_aicc = so.tsa.fit_auto_arima(d_gdp, max_p=3, max_d=1, max_q=3, criterion="aicc")
     aa_bic = so.tsa.fit_auto_arima(d_gdp, max_p=3, max_d=1, max_q=3, criterion="bic")
-    assert aa_aic["order"][1] == 0 and aa_aicc["order"][1] == 0 and aa_bic["order"][1] == 0
+    assert aa_aic.order[1] == 0 and aa_aicc.order[1] == 0 and aa_bic.order[1] == 0
     # BIC penalizes complexity more strongly than AIC
-    assert sum(aa_bic["order"]) <= sum(aa_aic["order"])
+    assert sum(aa_bic.order) <= sum(aa_aic.order)
 
 
 def test_ets_additive_seasonal_aaa_boundary_convergence() -> None:
@@ -2335,22 +2335,22 @@ def test_garch_sp500_vix_vol_mean_specs_dcc_realized_kernel_bns_and_spa_mcs() ->
             warnings.simplefilter("ignore")
             r_a = arch_model(r_sp, rescale=False, **kw_a).fit(disp="off")
         r_s = so.tsa.fit_garch(r_sp, **kw_s)
-        assert abs(r_s["log_likelihood"] - r_a.loglikelihood) < ll_tol, f"{label} llf diff"
-        _assert_close(r_s["params"], r_a.params.values, rtol=2e-2, atol=p_tol, label=label)
+        assert abs(r_s.log_likelihood - r_a.loglikelihood) < ll_tol, f"{label} llf diff"
+        _assert_close(r_s.params, r_a.params.values, rtol=2e-2, atol=p_tol, label=label)
 
     # EWMA (RiskMetrics lambda=0.94) vs arch.univariate.EWMAVariance
     am_ew = ConstantMean(r_sp)
     am_ew.volatility = EWMAVariance(lam=0.94)
     r_ew_a = am_ew.fit(disp="off")
     r_ew_s = so.tsa.fit_garch(r_sp, mean="constant", vol="ewma", ewma_lambda=0.94)
-    assert abs(r_ew_s["log_likelihood"] - r_ew_a.loglikelihood) < 5e-2
-    _assert_close(r_ew_s["params"][0], r_ew_a.params.values[0], rtol=1e-2, atol=5e-4)
+    assert abs(r_ew_s.log_likelihood - r_ew_a.loglikelihood) < 5e-2
+    _assert_close(r_ew_s.params[0], r_ew_a.params.values[0], rtol=1e-2, atol=5e-4)
 
     # APARCH(1,1,1): exact Ding-Granger-Engle recursion & log-likelihood verification on `sp500`
     r_ap = so.tsa.fit_garch(r_sp, mean="constant", vol="aparch", p=1, o=1, q=1)
-    mu_ap, om_ap, al_ap, ga_ap, be_ap, de_ap = r_ap["params"]
+    mu_ap, om_ap, al_ap, ga_ap, be_ap, de_ap = r_ap.params
     eps_ap = r_sp - mu_ap
-    sd_d0 = r_ap["backcast_variance"] ** (0.5 * de_ap)
+    sd_d0 = r_ap.backcast_variance ** (0.5 * de_ap)
     sd_d = np.zeros(len(r_sp))
     for t in range(len(r_sp)):
         shock = (abs(eps_ap[t - 1]) - ga_ap * eps_ap[t - 1]) ** de_ap if t > 0 else sd_d0
@@ -2358,16 +2358,16 @@ def test_garch_sp500_vix_vol_mean_specs_dcc_realized_kernel_bns_and_spa_mcs() ->
         sd_d[t] = om_ap + al_ap * shock + be_ap * lag_v
     sig_ap = sd_d ** (1.0 / de_ap)
     _assert_close(
-        r_ap["conditional_volatility"], sig_ap, rtol=1e-12, atol=1e-12, label="APARCH vol"
+        r_ap.conditional_volatility, sig_ap, rtol=1e-12, atol=1e-12, label="APARCH vol"
     )
     ll_ap_exact = -0.5 * float(
         np.sum(np.log(2.0 * np.pi) + 2.0 * np.log(sig_ap) + (eps_ap / sig_ap) ** 2)
     )
-    _assert_close(r_ap["log_likelihood"], ll_ap_exact, rtol=1e-12, atol=1e-12, label="APARCH llf")
+    _assert_close(r_ap.log_likelihood, ll_ap_exact, rtol=1e-12, atol=1e-12, label="APARCH llf")
 
     # VIX series persistence check via HAR(1,5,22)-GARCH(1,1)
     r_vix = so.tsa.fit_garch(vix_vals, mean="har", har_lags=[1, 5, 22], vol="garch", p=1, q=1)
-    assert r_vix["converged"] and np.isfinite(r_vix["log_likelihood"])
+    assert r_vix.converged and np.isfinite(r_vix.log_likelihood)
 
     # 2. DCC-GARCH(1,1) exact 2-step Engle (2002) Q_t / R_t recursion & log-likelihood on sp500+nasdaq
     r_pair = np.column_stack([r_sp[-600:], r_nq[-600:]])

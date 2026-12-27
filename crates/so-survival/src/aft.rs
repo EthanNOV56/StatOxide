@@ -18,11 +18,12 @@ use std::f64::consts::{LN_2, PI};
 
 use serde::{Deserialize, Serialize};
 use so_core::{
-    ConfInt, SoError, SoResult, SummaryTable, validate_finite_slice, validate_non_negative,
-    validate_positive,
+    CoefficientRow, ConfInt, FitDiagnostics, MissingPolicy, SoError, SoResult, SummaryTable,
+    TableView, TabularFit, VcovKind, WeightKind, Weights, validate_finite_slice,
+    validate_non_negative, validate_positive,
 };
 use so_dist::{ContinuousDist, Exponential, LogLogistic, LogNormal, Weibull};
-use so_formula::NaturalSplineBasis;
+use so_formula::{Formula, FormulaEncoding, NaturalSplineBasis};
 use so_linalg::{
     Col, ColPivQrSolver, Mat, MatRef, axpy, invert_symmetric_spd, l2_norm, mat_mul, mat_mul_t,
     mat_vec_mul, mat_vec_mul_into, mat_vec_update, validate_finite_mat,
@@ -36,12 +37,16 @@ use so_special::{
     norm_ppf, norm_sf, softplus,
 };
 
+use crate::cox::{
+    compute_lin_wei_vcov, count_active_clusters, default_survival_missing,
+    extract_duration_column_lossless_kept, extract_event_column_kept, prepare_typed_weights,
+    validate_formula_lossless_i64_excluding,
+};
 use crate::nonparametric::KaplanMeier;
 use crate::utils::{
     HALF_LN_2PI, SummarySpec, build_summary_table, build_wald_inference, check_design_full_rank,
     equilibrate_design, log_norm_cdf_deriv, log_norm_sf_deriv, resolve_col_names, serde_mat,
     std_errors_from_vcov, symmetrize, validate_alpha, validate_design_survival,
-    validate_weights_opt,
 };
 
 /// Map equilibrated parameters and covariance back to original covariate coordinates via
@@ -153,8 +158,19 @@ pub struct AftConfig {
     /// Include an intercept $\beta_0$ in location $\mu_i = \beta_0 + x_i^\top \beta$
     /// (default `true`; ignored by `PiecewiseExponential` whose interval hazards absorb the baseline).
     pub fit_intercept: bool,
-    /// Optional non-negative case weights of length `n`.
-    pub weights: Option<Vec<f64>>,
+    /// Typed observation weights (`Uniform`, `Frequency`, `Analytic`, or `Sampling`; default `Uniform`).
+    #[serde(default)]
+    pub weights: Weights,
+    /// Missing-value policy (`Raise` or `Omit`; explicit default `Raise`, refuses `Propagate`).
+    #[serde(default = "default_survival_missing")]
+    pub missing: MissingPolicy,
+    /// Use Huber–White / cluster-robust sandwich SEs as primary SEs (required for `Weights::Sampling`,
+    /// automatically `true` when `clusters` is set).
+    #[serde(default)]
+    pub robust: bool,
+    /// Optional cluster identifiers of length `n` for cluster-robust sandwich SEs.
+    #[serde(default)]
+    pub clusters: Option<Vec<usize>>,
     /// Optional $L_2$ ridge stabilization $\lambda \ge 0$ on covariate slopes $\beta$ (default `0.0`).
     pub ridge: f64,
     /// Continuous optimizer convergence configuration.
@@ -169,7 +185,10 @@ impl Default for AftConfig {
     fn default() -> Self {
         Self {
             fit_intercept: true,
-            weights: None,
+            weights: Weights::Uniform,
+            missing: MissingPolicy::Raise,
+            robust: false,
+            clusters: None,
             ridge: 0.0,
             optim: OptimConfig {
                 max_iter: 500,
@@ -191,10 +210,39 @@ impl AftConfig {
         self
     }
 
-    /// Attach non-negative case weights.
+    /// Attach typed observation weights (`Uniform`, `Frequency`, `Analytic`, or `Sampling`).
     #[must_use]
-    pub fn with_weights(mut self, weights: &[f64]) -> Self {
-        self.weights = Some(weights.to_vec());
+    pub fn with_weights(mut self, weights: Weights) -> Self {
+        self.weights = weights;
+        self
+    }
+
+    /// Set the missing-value policy (`MissingPolicy::Raise` or `MissingPolicy::Omit`).
+    #[must_use]
+    pub fn with_missing(mut self, missing: MissingPolicy) -> Self {
+        self.missing = missing;
+        self
+    }
+
+    /// Enable or disable Huber–White robust sandwich SEs.
+    #[must_use]
+    pub fn with_robust(mut self, robust: bool) -> Self {
+        self.robust = robust;
+        self
+    }
+
+    /// Attach cluster identifiers (automatically enables cluster-robust sandwich SEs).
+    #[must_use]
+    pub fn with_clusters(mut self, clusters: &[usize]) -> Self {
+        self.clusters = Some(clusters.to_vec());
+        self.robust = true;
+        self
+    }
+
+    /// Set custom covariate column names.
+    #[must_use]
+    pub fn with_col_names(mut self, col_names: Vec<String>) -> Self {
+        self.col_names = Some(col_names);
         self
     }
 
@@ -205,12 +253,48 @@ impl AftConfig {
         self
     }
 
-    fn validate(&self) -> SoResult<()> {
+    fn validate_aux_lengths(&self, n: usize) -> SoResult<()> {
+        if let Some(ref clusters) = self.clusters
+            && clusters.len() != n
+        {
+            return Err(SoError::DimensionMismatch {
+                context: "AftConfig::clusters".to_owned(),
+                expected: n,
+                actual: clusters.len(),
+            });
+        }
+        if let Some(w_raw) = self.weights.as_slice()
+            && w_raw.len() != n
+        {
+            return Err(SoError::DimensionMismatch {
+                context: "AftConfig::weights".to_owned(),
+                expected: n,
+                actual: w_raw.len(),
+            });
+        }
+        Ok(())
+    }
+
+    fn validate(&self, n: usize) -> SoResult<()> {
+        self.missing.validate_for_estimation("AftConfig")?;
         validate_alpha(self.alpha)?;
         validate_non_negative("AftConfig::ridge", self.ridge)?;
         self.optim.validate()?;
+        self.validate_aux_lengths(n)?;
+        self.weights.validate_len(n)?;
         Ok(())
     }
+}
+
+fn subset_aft_config(config: &AftConfig, kept_rows: &[usize], n_raw: usize) -> SoResult<AftConfig> {
+    config.validate_aux_lengths(n_raw)?;
+    let mut out = config.clone();
+    if let Some(ref clusters) = config.clusters {
+        out.clusters = Some(kept_rows.iter().map(|&r| clusters[r]).collect());
+    }
+    out.weights = config.weights.select_rows(kept_rows)?;
+    out.missing = MissingPolicy::Raise;
+    Ok(out)
 }
 
 /// Internal censoring representation supporting exact, right-, left-, and interval-censored lifetimes.
@@ -263,8 +347,26 @@ pub struct AftFit {
     pub bic: f64,
     /// Number of observations $n$.
     pub n_obs: usize,
-    /// Number of exact uncensored events.
+    /// Number of exact uncensored events (weighted count under `Frequency`, active count otherwise).
     pub n_events: usize,
+    /// Whether `vcov` and `std_errors` reflect Huber–White / cluster-robust sandwich SEs.
+    #[serde(default)]
+    pub robust: bool,
+    /// Number of active positive-weight clusters when cluster-robust SEs were requested (`None` if unclustered).
+    #[serde(default)]
+    pub n_clusters: Option<usize>,
+    /// Observation weight semantics used in estimation.
+    #[serde(default)]
+    pub weight_kind: WeightKind,
+    /// Raw input observation count prior to [`MissingPolicy::Omit`].
+    #[serde(default)]
+    pub n_obs_raw: usize,
+    /// Active positive-weight observation count ($|\{i : w_i > 0\}|$).
+    #[serde(default)]
+    pub n_active: usize,
+    /// Effective degrees-of-freedom sample size ($N_f$ for `Frequency`, `n_active` otherwise).
+    #[serde(default)]
+    pub n_eff: f64,
     /// Whether the optimizer converged cleanly.
     pub converged: bool,
     /// Number of optimizer iterations completed.
@@ -273,6 +375,9 @@ pub struct AftFit {
     pub col_names: Vec<String>,
     /// Significance level $\alpha$.
     pub alpha: f64,
+    /// Fitted formula encoding when constructed via [`AftModel::fit_formula`].
+    #[serde(default)]
+    pub encoding: Option<FormulaEncoding>,
 }
 
 /// Parametric Accelerated Failure Time survival model namespace.
@@ -946,6 +1051,71 @@ impl LocScaleAftObj<'_> {
         }
         Ok(ll)
     }
+
+    /// Compute unweighted per-observation score matrix $S \in \mathbb{R}^{n \times d}$ where
+    /// row $i$ is $\nabla_\theta \ell_i(\theta)$ for Huber–White / cluster-robust sandwich SEs.
+    fn unit_scores(&self, theta: &[f64]) -> SoResult<Mat<f64>> {
+        let (intercept, beta, sigma, q) = self.unpack(theta)?;
+        let n = self.x.nrows();
+        let p = self.x.ncols();
+        let d = theta.len();
+        let beta_offset = usize::from(self.fit_intercept);
+        let has_scale = self.has_scale_param();
+        let has_shape = self.has_shape_param();
+        let scale_idx = beta_offset + p;
+        let shape_idx = scale_idx + usize::from(has_scale);
+        let inv_sig = 1.0 / sigma;
+
+        let mut mu_vec = vec![intercept; n];
+        if p > 0 {
+            mat_vec_update(1.0, &mut mu_vec, 1.0, self.x, beta)?;
+        }
+
+        let mut scores = Mat::<f64>::zeros(n, d);
+        for (i, &mu) in mu_vec.iter().enumerate() {
+            if self.weights[i] == 0.0 {
+                continue;
+            }
+            let (d_mu, d_psi, d_q) = if has_shape {
+                if let CensorObs::Exact(t) = self.obs[i] {
+                    let y = t.ln();
+                    let z = (y - mu) * inv_sig;
+                    let (_, gf, df_dq) = gengamma_log_pdf_and_derivs(z, q)?;
+                    (-inv_sig * gf, -1.0 - z * gf, df_dq)
+                } else {
+                    let (ll_c, dm, dp) = obs_loc_scale_eval(self.kind, self.obs[i], mu, sigma, q)?;
+                    let h = 6e-6 * q.abs().max(1.0);
+                    let dq = match (
+                        obs_loc_scale_eval(self.kind, self.obs[i], mu, sigma, q + h),
+                        obs_loc_scale_eval(self.kind, self.obs[i], mu, sigma, q - h),
+                    ) {
+                        (Ok((lp, _, _)), Ok((lm, _, _))) => (lp - lm) / (2.0 * h),
+                        (Ok((lp, _, _)), Err(_)) => (lp - ll_c) / h,
+                        (Err(_), Ok((lm, _, _))) => (ll_c - lm) / h,
+                        (Err(e), Err(_)) => return Err(e),
+                    };
+                    (dm, dp, dq)
+                }
+            } else {
+                let (_, dm, dp) = obs_loc_scale_eval(self.kind, self.obs[i], mu, sigma, q)?;
+                (dm, dp, 0.0)
+            };
+
+            if self.fit_intercept {
+                scores[(i, 0)] = d_mu;
+            }
+            for j in 0..p {
+                scores[(i, beta_offset + j)] = d_mu * self.x[(i, j)];
+            }
+            if has_scale {
+                scores[(i, scale_idx)] = d_psi;
+            }
+            if has_shape {
+                scores[(i, shape_idx)] = d_q;
+            }
+        }
+        Ok(scores)
+    }
 }
 
 impl ScalarObjective for LocScaleAftObj<'_> {
@@ -1251,6 +1421,115 @@ impl PiecewiseExpObj<'_> {
         }
         Ok(val)
     }
+
+    /// Compute unweighted per-observation score matrix $S \in \mathbb{R}^{n \times d}$ where
+    /// row $i$ is $\nabla_\theta \ell_i(\theta)$ for Huber–White / cluster-robust sandwich SEs.
+    fn unit_scores(&self, theta: &[f64]) -> SoResult<Mat<f64>> {
+        let m_bins = self.n_intervals();
+        let p = self.x.ncols();
+        let d = m_bins + p;
+        let alpha = &theta[..m_bins];
+        let beta = &theta[m_bins..d];
+
+        let mut lam = Vec::with_capacity(m_bins);
+        for &a in alpha {
+            if !a.is_finite() || a.abs() > 50.0 {
+                return Err(SoError::NumericalInstability(
+                    "PiecewiseExponential log-hazard out of safe range".to_owned(),
+                ));
+            }
+            lam.push(a.exp());
+        }
+
+        let n = self.x.nrows();
+        let mut lin_vec = vec![0.0_f64; n];
+        if p > 0 {
+            mat_vec_mul_into(self.x, beta, &mut lin_vec)?;
+        }
+        let mut scores = Mat::<f64>::zeros(n, d);
+        for (i, &lin) in lin_vec.iter().enumerate() {
+            if self.weights[i] == 0.0 {
+                continue;
+            }
+            let mult = (-lin).exp();
+            match self.obs[i] {
+                CensorObs::Exact(t) => {
+                    let (bin, exps) = self.bin_and_exposures(t);
+                    let mut h_cum = 0.0_f64;
+                    for m in 0..m_bins {
+                        let contrib = lam[m] * exps[m] * mult;
+                        h_cum += contrib;
+                        scores[(i, m)] -= contrib;
+                    }
+                    scores[(i, bin)] += 1.0;
+                    let d_lin = -1.0 + h_cum;
+                    for j in 0..p {
+                        scores[(i, m_bins + j)] = d_lin * self.x[(i, j)];
+                    }
+                }
+                CensorObs::Right(t) => {
+                    let (_, exps) = self.bin_and_exposures(t);
+                    let mut h_cum = 0.0_f64;
+                    for m in 0..m_bins {
+                        let contrib = lam[m] * exps[m] * mult;
+                        h_cum += contrib;
+                        scores[(i, m)] -= contrib;
+                    }
+                    for j in 0..p {
+                        scores[(i, m_bins + j)] = h_cum * self.x[(i, j)];
+                    }
+                }
+                CensorObs::Left(t) => {
+                    let (_, exps) = self.bin_and_exposures(t);
+                    let mut h_cum = 0.0_f64;
+                    for m in 0..m_bins {
+                        h_cum += lam[m] * exps[m] * mult;
+                    }
+                    let ratio = if h_cum > 50.0 {
+                        0.0
+                    } else if h_cum < 1e-7 {
+                        1.0 / h_cum - 0.5
+                    } else {
+                        1.0 / h_cum.exp_m1()
+                    };
+                    for m in 0..m_bins {
+                        scores[(i, m)] = ratio * lam[m] * exps[m] * mult;
+                    }
+                    for j in 0..p {
+                        scores[(i, m_bins + j)] = -ratio * h_cum * self.x[(i, j)];
+                    }
+                }
+                CensorObs::Interval(lo, hi) => {
+                    let (_, exps_l) = self.bin_and_exposures(lo);
+                    let (_, exps_u) = self.bin_and_exposures(hi);
+                    let mut h_l = 0.0_f64;
+                    let mut h_u = 0.0_f64;
+                    for m in 0..m_bins {
+                        h_l += lam[m] * exps_l[m] * mult;
+                        h_u += lam[m] * exps_u[m] * mult;
+                    }
+                    let dh = (h_u - h_l).max(1e-300);
+                    let ratio = if dh > 50.0 {
+                        0.0
+                    } else if dh < 1e-7 {
+                        1.0 / dh - 0.5
+                    } else {
+                        1.0 / dh.exp_m1()
+                    };
+                    for m in 0..m_bins {
+                        let d_hl = lam[m] * exps_l[m] * mult;
+                        let d_dh = lam[m] * (exps_u[m] - exps_l[m]) * mult;
+                        scores[(i, m)] = -d_hl + ratio * d_dh;
+                    }
+                    let d_lin = h_l - ratio * dh;
+                    for j in 0..p {
+                        scores[(i, m_bins + j)] = d_lin * self.x[(i, j)];
+                    }
+                }
+            }
+        }
+        Ok(scores)
+    }
 }
 
 impl ScalarObjective for PiecewiseExpObj<'_> {
@@ -1448,12 +1727,44 @@ fn init_loc_scale_theta(
     theta
 }
 
+/// Reject formula clauses unsupported by [`AftModel`] (LHS response when `~` is present,
+/// `offset(...)`, absorbed `| fe`, IV `| (endog ~ z)`, and `random_effects`).
+fn validate_aft_formula_clauses(formula: &str, parsed: &Formula, caller: &str) -> SoResult<()> {
+    if formula.contains('~') && parsed.lhs.is_some() {
+        return Err(SoError::UnsupportedOperation(format!(
+            "{caller}: AFT formulas must be one-sided RHS expressions (`~ x1 + x2` or `x1 + x2`); specify survival time and event via `duration_col` and `event_col`"
+        )));
+    }
+    if !parsed.offsets.is_empty() {
+        return Err(SoError::UnsupportedOperation(format!(
+            "{caller}: `offset(...)` formula terms are not supported by AftModel"
+        )));
+    }
+    if !parsed.fe_terms.is_empty() {
+        return Err(SoError::UnsupportedOperation(format!(
+            "{caller}: absorbed fixed-effects clauses `| fe` are not supported by AftModel"
+        )));
+    }
+    if parsed.iv.is_some() {
+        return Err(SoError::UnsupportedOperation(format!(
+            "{caller}: IV formula clauses `| (endog ~ z)` are not supported by AftModel"
+        )));
+    }
+    if !parsed.random_effects.is_empty() {
+        return Err(SoError::UnsupportedOperation(format!(
+            "{caller}: mixed-effects random_effects `( ... | group )` clauses are not supported by AftModel"
+        )));
+    }
+    Ok(())
+}
+
 impl AftModel {
     /// Fit a parametric Accelerated Failure Time model to right-censored survival data.
     ///
     /// # Errors
     ///
-    /// Returns [`SoError`] on non-positive/non-finite durations, mismatched dimensions,
+    /// Returns [`SoError`] on `MissingPolicy::Propagate`, `±Inf` inputs, `Weights::Sampling`
+    /// with `robust == false` and no `clusters`, non-positive durations, mismatched dimensions,
     /// invalid configuration, or optimization / Hessian failure.
     pub fn fit(
         x: MatRef<'_, f64>,
@@ -1462,9 +1773,184 @@ impl AftModel {
         family: AftFamily,
         config: &AftConfig,
     ) -> SoResult<AftFit> {
+        config.missing.validate_for_estimation("AftModel::fit")?;
+        let n_raw = durations.len();
+        if n_raw == 0 {
+            return Err(SoError::InsufficientObservations {
+                context: "AftModel::fit".to_owned(),
+                required: 1,
+                actual: 0,
+            });
+        }
+        if events.len() != n_raw {
+            return Err(SoError::DimensionMismatch {
+                context: "events".to_owned(),
+                expected: n_raw,
+                actual: events.len(),
+            });
+        }
+        if x.nrows() != n_raw {
+            return Err(SoError::DimensionMismatch {
+                context: "design matrix rows".to_owned(),
+                expected: n_raw,
+                actual: x.nrows(),
+            });
+        }
         let allow_zero =
             config.fit_intercept || matches!(family, AftFamily::PiecewiseExponential { .. });
-        validate_design_survival(x, durations, events, true, allow_zero)?;
+        let p = x.ncols();
+        if !allow_zero && p == 0 {
+            return Err(SoError::InvalidInput(
+                "design matrix must have at least one covariate column".to_owned(),
+            ));
+        }
+        config.validate_aux_lengths(n_raw)?;
+
+        if config.missing == MissingPolicy::Raise {
+            validate_design_survival(x, durations, events, true, allow_zero)?;
+            let obs: Vec<CensorObs> = durations
+                .iter()
+                .zip(events.iter())
+                .map(|(&t, &e)| {
+                    if e {
+                        CensorObs::Exact(t)
+                    } else {
+                        CensorObs::Right(t)
+                    }
+                })
+                .collect();
+            return Self::fit_obs(x, &obs, family, config, n_raw);
+        }
+
+        // MissingPolicy::Omit: unconditionally reject ±Inf across durations, X, and weights,
+        // and omit NaN rows listwise.
+        let x_cols: Vec<Vec<f64>> = (0..p)
+            .map(|j| (0..n_raw).map(|i| x[(i, j)]).collect())
+            .collect();
+        let mut scan_cols: Vec<(&str, &[f64])> = Vec::with_capacity(p + 2);
+        scan_cols.push(("durations", durations));
+        for col in &x_cols {
+            scan_cols.push(("x", col.as_slice()));
+        }
+        if let Some(w_raw) = config.weights.as_slice() {
+            scan_cols.push(("weights", w_raw));
+        }
+        let kept_rows = config.missing.listwise_kept_rows(n_raw, &scan_cols)?;
+        let cfg_sub = subset_aft_config(config, &kept_rows, n_raw)?;
+
+        if kept_rows.len() == n_raw {
+            validate_design_survival(x, durations, events, true, allow_zero)?;
+            let obs: Vec<CensorObs> = durations
+                .iter()
+                .zip(events.iter())
+                .map(|(&t, &e)| {
+                    if e {
+                        CensorObs::Exact(t)
+                    } else {
+                        CensorObs::Right(t)
+                    }
+                })
+                .collect();
+            return Self::fit_obs(x, &obs, family, &cfg_sub, n_raw);
+        }
+
+        let n_ret = kept_rows.len();
+        let x_sub = Mat::from_fn(n_ret, p, |r, j| x[(kept_rows[r], j)]);
+        let dur_sub: Vec<f64> = kept_rows.iter().map(|&i| durations[i]).collect();
+        let ev_sub: Vec<bool> = kept_rows.iter().map(|&i| events[i]).collect();
+        validate_design_survival(x_sub.as_ref(), &dur_sub, &ev_sub, true, allow_zero)?;
+        let obs: Vec<CensorObs> = dur_sub
+            .iter()
+            .zip(ev_sub.iter())
+            .map(|(&t, &e)| {
+                if e {
+                    CensorObs::Exact(t)
+                } else {
+                    CensorObs::Right(t)
+                }
+            })
+            .collect();
+        Self::fit_obs(x_sub.as_ref(), &obs, family, &cfg_sub, n_raw)
+    }
+
+    /// Fit a parametric AFT model from a Wilkinson–Rogers RHS formula string and
+    /// a zero-copy [`TableView`].
+    ///
+    /// Uses [`Formula::materialize_with_aux`] to atomically listwise-align `duration_col`,
+    /// `event_col`, `weights`, `clusters`, and formula predictors (excluding `duration_col`
+    /// and `event_col` from `~ .` wildcard expansion and rejecting `±Inf` unconditionally).
+    ///
+    /// For location-scale families (`Weibull`, `Exponential`, `LogNormal`, `LogLogistic`,
+    /// `GeneralizedGamma`), an explicit or default formula `(Intercept)` maps onto
+    /// `AftConfig::fit_intercept = true` (and `~ 0 + ...` / `~ ... - 1` sets `fit_intercept = false`).
+    /// For `PiecewiseExponential`, any formula `(Intercept)` is stripped because interval
+    /// baseline log-hazards absorb the baseline level.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError`] if `config.missing` is `MissingPolicy::Propagate`, formula parsing,
+    /// auxiliary alignment, column extraction, or AFT estimation fails.
+    pub fn fit_formula(
+        formula: &str,
+        table: &TableView<'_>,
+        duration_col: &str,
+        event_col: &str,
+        family: AftFamily,
+        config: &AftConfig,
+    ) -> SoResult<AftFit> {
+        config
+            .missing
+            .validate_for_estimation("AftModel::fit_formula")?;
+        let n_raw = table.nrows();
+        config.validate_aux_lengths(n_raw)?;
+
+        let normalized = if formula.contains('~') {
+            formula.to_owned()
+        } else {
+            format!("~ {formula}")
+        };
+        let parsed = Formula::parse(&normalized)?;
+        validate_aft_formula_clauses(formula, &parsed, "AftModel::fit_formula")?;
+        let aux_table_cols = [duration_col, event_col];
+        validate_formula_lossless_i64_excluding(
+            &parsed,
+            table,
+            &aux_table_cols,
+            "AftModel::fit_formula",
+        )?;
+
+        let mut aux_numeric: Vec<(&str, &[f64])> = Vec::new();
+        if let Some(w_raw) = config.weights.as_slice() {
+            aux_numeric.push(("weights", w_raw));
+        }
+        let dm =
+            parsed.materialize_with_aux(table, config.missing, &aux_numeric, &aux_table_cols)?;
+
+        let durations = extract_duration_column_lossless_kept(
+            table,
+            duration_col,
+            &dm.kept_rows,
+            "AftModel::fit_formula",
+        )?;
+        let events = extract_event_column_kept(table, event_col, &dm.kept_rows)?;
+
+        let has_int = dm.col_names.first().is_some_and(|c| c == "(Intercept)");
+        let (x_mat, col_names) = if has_int {
+            let p_eff = dm.ncols().saturating_sub(1);
+            let stripped = Mat::from_fn(dm.nrows(), p_eff, |i, j| dm.x[(i, j + 1)]);
+            (stripped, dm.col_names[1..].to_vec())
+        } else {
+            (dm.x.clone(), dm.col_names.clone())
+        };
+
+        let mut eff_cfg = subset_aft_config(config, &dm.kept_rows, n_raw)?;
+        eff_cfg.col_names = Some(col_names);
+        eff_cfg.fit_intercept =
+            has_int && !matches!(family, AftFamily::PiecewiseExponential { .. });
+
+        let allow_zero =
+            eff_cfg.fit_intercept || matches!(family, AftFamily::PiecewiseExponential { .. });
+        validate_design_survival(x_mat.as_ref(), &durations, &events, true, allow_zero)?;
         let obs: Vec<CensorObs> = durations
             .iter()
             .zip(events.iter())
@@ -1476,7 +1962,9 @@ impl AftModel {
                 }
             })
             .collect();
-        Self::fit_obs(x, &obs, family, config)
+        let mut fit = Self::fit_obs(x_mat.as_ref(), &obs, family, &eff_cfg, n_raw)?;
+        fit.encoding = Some(dm.encoding);
+        Ok(fit)
     }
 
     /// Fit a parametric AFT model to arbitrary exact, right-, left-, or interval-censored lifetimes.
@@ -1497,37 +1985,129 @@ impl AftModel {
         family: AftFamily,
         config: &AftConfig,
     ) -> SoResult<AftFit> {
-        let n = lower.len();
-        if n == 0 {
+        config
+            .missing
+            .validate_for_estimation("AftModel::fit_interval")?;
+        let n_raw = lower.len();
+        if n_raw == 0 {
             return Err(SoError::InsufficientObservations {
                 context: "AftModel::fit_interval".to_owned(),
                 required: 1,
                 actual: 0,
             });
         }
-        if upper.len() != n {
+        if upper.len() != n_raw {
             return Err(SoError::DimensionMismatch {
                 context: "upper".to_owned(),
-                expected: n,
+                expected: n_raw,
                 actual: upper.len(),
             });
         }
-        if x.nrows() != n {
+        if x.nrows() != n_raw {
             return Err(SoError::DimensionMismatch {
                 context: "design matrix rows".to_owned(),
-                expected: n,
+                expected: n_raw,
                 actual: x.nrows(),
             });
         }
-        validate_finite_mat("x", x)?;
+        let allow_zero =
+            config.fit_intercept || matches!(family, AftFamily::PiecewiseExponential { .. });
+        let p = x.ncols();
+        if !allow_zero && p == 0 {
+            return Err(SoError::InvalidInput(
+                "design matrix must have at least one covariate column".to_owned(),
+            ));
+        }
+        config.validate_aux_lengths(n_raw)?;
 
+        let (x_owned, lo_vec, hi_vec, cfg_eff) = if config.missing == MissingPolicy::Omit {
+            let mut valid = vec![true; n_raw];
+            for i in 0..n_raw {
+                if lower[i].is_infinite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: "lower".to_owned(),
+                        index: i,
+                    });
+                }
+                if upper[i].is_infinite() && upper[i].is_sign_negative() {
+                    return Err(SoError::NonFiniteInput {
+                        name: "upper".to_owned(),
+                        index: i,
+                    });
+                }
+                if lower[i].is_nan() || upper[i].is_nan() {
+                    valid[i] = false;
+                }
+            }
+            for j in 0..p {
+                for (i, v_slot) in valid.iter_mut().enumerate() {
+                    let v = x[(i, j)];
+                    if v.is_infinite() {
+                        return Err(SoError::NonFiniteInput {
+                            name: "x".to_owned(),
+                            index: i,
+                        });
+                    }
+                    if v.is_nan() {
+                        *v_slot = false;
+                    }
+                }
+            }
+            if let Some(w_raw) = config.weights.as_slice() {
+                for (i, (&wi, v_slot)) in w_raw.iter().zip(valid.iter_mut()).enumerate() {
+                    if wi.is_infinite() {
+                        return Err(SoError::NonFiniteInput {
+                            name: "weights".to_owned(),
+                            index: i,
+                        });
+                    }
+                    if wi.is_nan() {
+                        *v_slot = false;
+                    }
+                }
+            }
+            let kept: Vec<usize> = valid
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, ok)| ok.then_some(i))
+                .collect();
+            if kept.is_empty() {
+                return Err(SoError::InsufficientObservations {
+                    context: "AftModel::fit_interval (all rows dropped by MissingPolicy::Omit)"
+                        .to_owned(),
+                    required: 1,
+                    actual: 0,
+                });
+            }
+            let cfg_sub = subset_aft_config(config, &kept, n_raw)?;
+            let x_sub = Mat::from_fn(kept.len(), p, |r, j| x[(kept[r], j)]);
+            let lo_sub: Vec<f64> = kept.iter().map(|&i| lower[i]).collect();
+            let hi_sub: Vec<f64> = kept.iter().map(|&i| upper[i]).collect();
+            (x_sub, lo_sub, hi_sub, cfg_sub)
+        } else {
+            validate_finite_mat("x", x)?;
+            (
+                x.to_owned_mat(),
+                lower.to_vec(),
+                upper.to_vec(),
+                config.clone(),
+            )
+        };
+
+        let n = lo_vec.len();
         let mut obs = Vec::with_capacity(n);
         for i in 0..n {
-            let lo = lower[i];
-            let hi = upper[i];
-            if lo.is_nan() || hi.is_nan() || lo.is_infinite() {
+            let lo = lo_vec[i];
+            let hi = hi_vec[i];
+            if lo.is_nan() || lo.is_infinite() {
                 return Err(SoError::NonFiniteInput {
-                    name: "lower/upper".to_owned(),
+                    name: "lower".to_owned(),
+                    index: i,
+                });
+            }
+            if hi.is_nan() || (hi.is_infinite() && hi.is_sign_negative()) {
+                return Err(SoError::NonFiniteInput {
+                    name: "upper".to_owned(),
                     index: i,
                 });
             }
@@ -1552,7 +2132,7 @@ impl AftModel {
             }
         }
 
-        Self::fit_obs(x, &obs, family, config)
+        Self::fit_obs(x_owned.as_ref(), &obs, family, &cfg_eff, n_raw)
     }
 
     fn fit_obs(
@@ -1560,20 +2140,75 @@ impl AftModel {
         obs: &[CensorObs],
         family: AftFamily,
         config: &AftConfig,
+        n_obs_raw: usize,
     ) -> SoResult<AftFit> {
         family.validate()?;
-        config.validate()?;
         let n = x.nrows();
         let p = x.ncols();
-        let weights = validate_weights_opt(n, config.weights.as_deref())?;
+        config.validate(n)?;
+
+        let use_robust = config.robust || config.clusters.is_some();
+        if config.weights.kind() == WeightKind::Sampling && !use_robust {
+            return Err(SoError::InvalidInput(
+                "AftModel with Weights::Sampling requires Huber-White robust or cluster-robust sandwich SEs (set `robust = true` or supply `clusters`); classical inverse-information SEs are invalid under sampling weights"
+                    .to_owned(),
+            ));
+        }
+
+        let prep_w = prepare_typed_weights(&config.weights, n)?;
+        let weights = prep_w.values;
+        let weight_kind = prep_w.kind;
+        let n_active = prep_w.n_active;
+        let n_eff = prep_w.n_eff;
         let col_names = resolve_col_names(p, config.col_names.as_deref())?;
-        let n_events = obs
-            .iter()
-            .filter(|o| matches!(o, CensorObs::Exact(_)))
-            .count();
+
+        // Extract strictly active rows (`w_i > 0.0`) so zero-weight dead rows never affect
+        // rank checks, column equilibration, OLS warm-start, likelihood, Hessian, or sandwich.
+        let active_idx: Vec<usize> = (0..n).filter(|&i| weights[i] > 0.0).collect();
+        let x_act = if n_active == n {
+            x.to_owned_mat()
+        } else {
+            Mat::from_fn(n_active, p, |r, j| x[(active_idx[r], j)])
+        };
+        let obs_act: Vec<CensorObs> = active_idx.iter().map(|&i| obs[i]).collect();
+        let w_act: Vec<f64> = active_idx.iter().map(|&i| weights[i]).collect();
+        let clusters_act: Option<Vec<usize>> = config
+            .clusters
+            .as_ref()
+            .map(|cl| active_idx.iter().map(|&i| cl[i]).collect());
+
+        let n_events = if weight_kind == WeightKind::Frequency {
+            let mut total: u64 = 0;
+            for (&o, &wi) in obs_act.iter().zip(w_act.iter()) {
+                if matches!(o, CensorObs::Exact(_)) {
+                    total = total.saturating_add(wi.round() as u64);
+                }
+            }
+            usize::try_from(total).unwrap_or(usize::MAX)
+        } else {
+            obs_act
+                .iter()
+                .filter(|o| matches!(o, CensorObs::Exact(_)))
+                .count()
+        };
 
         if let AftFamily::PiecewiseExponential { ref knots } = family {
-            return Self::fit_piecewise_exp(x, obs, knots, &weights, &col_names, config, n_events);
+            return Self::fit_piecewise_exp(
+                x_act.as_ref(),
+                &obs_act,
+                knots,
+                &w_act,
+                weight_kind,
+                clusters_act.as_deref(),
+                &col_names,
+                config,
+                n,
+                n_obs_raw,
+                n_active,
+                n_eff,
+                n_events,
+                use_robust,
+            );
         }
 
         let kind = match family {
@@ -1590,27 +2225,27 @@ impl AftModel {
         };
 
         if config.ridge == 0.0 {
-            check_design_full_rank(x, config.fit_intercept, "AftModel::fit")?;
+            check_design_full_rank(x_act.as_ref(), config.fit_intercept, "AftModel::fit")?;
         }
 
         let (x_opt_owned, centers, scales) = if config.ridge == 0.0 && p > 0 {
-            equilibrate_design(x, config.fit_intercept)?
+            equilibrate_design(x_act.as_ref(), config.fit_intercept)?
         } else {
-            (x.to_owned_mat(), vec![0.0; p], vec![1.0; p])
+            (x_act, vec![0.0; p], vec![1.0; p])
         };
 
         let obj = LocScaleAftObj {
             kind,
             x: x_opt_owned.as_ref(),
-            obs,
-            weights: &weights,
+            obs: &obs_act,
+            weights: &w_act,
             fit_intercept: config.fit_intercept,
             ridge: config.ridge,
         };
 
         let x0 = init_loc_scale_theta(
             x_opt_owned.as_ref(),
-            obs,
+            &obs_act,
             config.fit_intercept,
             obj.has_scale_param(),
             obj.has_shape_param(),
@@ -1641,7 +2276,19 @@ impl AftModel {
         let ll = obj.eval_unpenalized_ll(&theta_eq)?;
 
         let hess = hessian_from_grad(&obj, &theta_eq)?;
-        let vcov_eq = invert_symmetric_spd(hess.as_ref(), "AftModel::fit")?;
+        let inv_hess_eq = invert_symmetric_spd(hess.as_ref(), "AftModel::fit")?;
+        let vcov_eq = if use_robust {
+            let unit_sc = obj.unit_scores(&theta_eq)?;
+            compute_lin_wei_vcov(
+                inv_hess_eq.as_ref(),
+                unit_sc.as_ref(),
+                &w_act,
+                weight_kind,
+                clusters_act.as_deref(),
+            )?
+        } else {
+            inv_hess_eq
+        };
 
         let (theta, vcov) = if config.ridge == 0.0 && p > 0 {
             let intercept_idx: &[usize] = if config.fit_intercept { &[0] } else { &[] };
@@ -1676,8 +2323,14 @@ impl AftModel {
 
         let (intercept_val, beta_slice, sigma, q_val) = obj.unpack(&theta)?;
         let k_params = theta.len() as f64;
-        let aic = -2.0 * ll + 2.0 * k_params;
-        let bic = -2.0 * ll + k_params * (n as f64).ln();
+        let (aic, bic) = if weight_kind == WeightKind::Sampling {
+            (f64::NAN, f64::NAN)
+        } else {
+            (
+                -2.0 * ll + 2.0 * k_params,
+                -2.0 * ll + k_params * n_eff.ln(),
+            )
+        };
 
         Ok(AftFit {
             family,
@@ -1707,23 +2360,40 @@ impl AftModel {
             bic,
             n_obs: n,
             n_events,
+            robust: use_robust,
+            n_clusters: count_active_clusters(&w_act, clusters_act.as_deref()),
+            weight_kind,
+            n_obs_raw,
+            n_active,
+            n_eff,
             converged: opt.converged,
             iterations: opt.iterations,
             col_names,
             alpha: config.alpha,
+            encoding: None,
         })
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal piecewise-exponential MLE fit carrying ADR-005 weight and sample-lineage metadata"
+    )]
     fn fit_piecewise_exp(
         x: MatRef<'_, f64>,
         obs: &[CensorObs],
         knots: &[f64],
         weights: &[f64],
+        weight_kind: WeightKind,
+        clusters: Option<&[usize]>,
         col_names: &[String],
         config: &AftConfig,
+        n_obs: usize,
+        n_obs_raw: usize,
+        n_active: usize,
+        n_eff: f64,
         n_events: usize,
+        use_robust: bool,
     ) -> SoResult<AftFit> {
-        let n = x.nrows();
         let p = x.ncols();
         let m_bins = knots.len() + 1;
         if config.ridge == 0.0 {
@@ -1819,7 +2489,20 @@ impl AftModel {
         let ll = -obj_unpen.value(&theta_eq)?;
 
         let hess = hessian_from_grad(&obj, &theta_eq)?;
-        let vcov_eq = invert_symmetric_spd(hess.as_ref(), "AftModel::fit(PiecewiseExponential)")?;
+        let inv_hess_eq =
+            invert_symmetric_spd(hess.as_ref(), "AftModel::fit(PiecewiseExponential)")?;
+        let vcov_eq = if use_robust {
+            let unit_sc = obj_unpen.unit_scores(&theta_eq)?;
+            compute_lin_wei_vcov(
+                inv_hess_eq.as_ref(),
+                unit_sc.as_ref(),
+                weights,
+                weight_kind,
+                clusters,
+            )?
+        } else {
+            inv_hess_eq
+        };
 
         let (theta, vcov) = if config.ridge == 0.0 && p > 0 {
             let bin_indices: Vec<usize> = (0..m_bins).collect();
@@ -1849,8 +2532,14 @@ impl AftModel {
             build_wald_inference(&theta, &std_errors, config.alpha)?;
 
         let k_params = theta.len() as f64;
-        let aic = -2.0 * ll + 2.0 * k_params;
-        let bic = -2.0 * ll + k_params * (n as f64).ln();
+        let (aic, bic) = if weight_kind == WeightKind::Sampling {
+            (f64::NAN, f64::NAN)
+        } else {
+            (
+                -2.0 * ll + 2.0 * k_params,
+                -2.0 * ll + k_params * n_eff.ln(),
+            )
+        };
 
         Ok(AftFit {
             family: AftFamily::PiecewiseExponential {
@@ -1872,12 +2561,19 @@ impl AftModel {
             log_likelihood: ll,
             aic,
             bic,
-            n_obs: n,
+            n_obs,
             n_events,
+            robust: use_robust,
+            n_clusters: count_active_clusters(weights, clusters),
+            weight_kind,
+            n_obs_raw,
+            n_active,
+            n_eff,
             converged: opt.converged,
             iterations: opt.iterations,
             col_names: col_names.to_vec(),
             alpha: config.alpha,
+            encoding: None,
         })
     }
 }
@@ -2176,6 +2872,42 @@ impl AftFit {
         Ok(surv)
     }
 
+    /// Return standardized [`FitDiagnostics`] including ADR-005 weight semantics and sample counts.
+    #[must_use]
+    pub fn diagnostics(&self) -> FitDiagnostics {
+        let has_ll = self.weight_kind != WeightKind::Sampling && self.log_likelihood.is_finite();
+        let df_model = self.params.len() as f64;
+        let n_eff = if self.n_eff > 0.0 {
+            self.n_eff
+        } else {
+            self.n_obs as f64
+        };
+        FitDiagnostics {
+            n_obs: self.n_obs,
+            df_model,
+            df_resid: (n_eff - df_model).max(0.0),
+            log_likelihood: has_ll.then_some(self.log_likelihood),
+            aic: (has_ll && self.aic.is_finite()).then_some(self.aic),
+            bic: (has_ll && self.bic.is_finite()).then_some(self.bic),
+            r_squared: None,
+            adj_r_squared: None,
+            converged: self.converged,
+            iterations: self.iterations,
+            weight_kind: self.weight_kind,
+            n_raw: Some(if self.n_obs_raw > 0 {
+                self.n_obs_raw
+            } else {
+                self.n_obs
+            }),
+            n_active: Some(if self.n_active > 0 {
+                self.n_active
+            } else {
+                self.n_obs
+            }),
+            n_eff: Some(n_eff),
+        }
+    }
+
     /// Build a formatted [`SummaryTable`] of fitted AFT parameters and diagnostics.
     #[must_use]
     pub fn summary(&self) -> SummaryTable {
@@ -2183,16 +2915,35 @@ impl AftFit {
             ("Family".to_owned(), self.family.display_name().to_owned()),
             ("Observations".to_owned(), format!("{}", self.n_obs)),
             ("Events".to_owned(), format!("{}", self.n_events)),
-            (
+        ];
+        if self.weight_kind != WeightKind::Uniform {
+            metadata.push(("Weights".to_owned(), format!("{}", self.weight_kind)));
+            metadata.push(("Active obs".to_owned(), format!("{}", self.n_active)));
+            metadata.push(("Effective N".to_owned(), format!("{:.2}", self.n_eff)));
+        }
+        if self.weight_kind != WeightKind::Sampling {
+            metadata.push((
                 "Log-likelihood".to_owned(),
                 format!("{:.4}", self.log_likelihood),
-            ),
-            ("AIC".to_owned(), format!("{:.4}", self.aic)),
-            ("BIC".to_owned(), format!("{:.4}", self.bic)),
-            ("Scale (sigma)".to_owned(), format!("{:.4}", self.scale)),
-        ];
+            ));
+            metadata.push(("AIC".to_owned(), format!("{:.4}", self.aic)));
+            metadata.push(("BIC".to_owned(), format!("{:.4}", self.bic)));
+        }
+        metadata.push(("Scale (sigma)".to_owned(), format!("{:.4}", self.scale)));
         if let Some(q) = self.shape {
             metadata.push(("Shape (q)".to_owned(), format!("{q:.4}")));
+        }
+        let mut notes = vec![format!(
+            "Converged: {} ({} iterations)",
+            self.converged, self.iterations
+        )];
+        if self.robust {
+            notes.push("Standard errors: Huber-White / cluster-robust sandwich".to_owned());
+        } else {
+            notes.push("Standard errors: inverse observed information".to_owned());
+        }
+        if self.weight_kind == WeightKind::Sampling {
+            notes.push("Sampling weights: pseudo-likelihood; AIC/BIC omitted".to_owned());
         }
         build_summary_table(&SummarySpec {
             title: "Parametric AFT Survival Results",
@@ -2203,11 +2954,53 @@ impl AftFit {
             z_values: &self.z_values,
             p_values: &self.p_values,
             conf_int: &self.conf_int,
-            notes: vec![format!(
-                "Converged: {} ({} iterations)",
-                self.converged, self.iterations
-            )],
+            notes,
         })
+    }
+}
+
+impl TabularFit for AftFit {
+    fn model_label(&self) -> String {
+        format!("AFT ({})", self.family.display_name())
+    }
+
+    fn coefficient_rows(&self) -> Vec<CoefficientRow> {
+        let k = self.params.len();
+        (0..k)
+            .map(|j| CoefficientRow {
+                name: self.param_names[j].clone(),
+                estimate: self.params[j],
+                std_error: self.std_errors[j],
+                statistic: self.z_values[j],
+                p_value: self.p_values[j],
+                conf_int: self.conf_int[j],
+            })
+            .collect()
+    }
+
+    fn vcov_kind(&self) -> VcovKind {
+        if let Some(groups) = self.n_clusters {
+            VcovKind::Clustered {
+                groups,
+                small_sample_correction: false,
+            }
+        } else if self.robust {
+            VcovKind::HC0
+        } else {
+            VcovKind::Homoskedastic
+        }
+    }
+
+    fn fit_diagnostics(&self) -> FitDiagnostics {
+        self.diagnostics()
+    }
+
+    fn extra_gof_metrics(&self) -> Vec<(String, f64)> {
+        let mut metrics = vec![("Events".to_owned(), self.n_events as f64)];
+        if self.scale.is_finite() {
+            metrics.push(("Scale".to_owned(), self.scale));
+        }
+        metrics
     }
 }
 
@@ -2911,5 +3704,44 @@ mod tests {
             &[f64::from_bits(1)],
         );
         assert!(matches!(result, Err(SoError::NonFiniteInput { .. })));
+    }
+
+    #[test]
+    fn aft_tabular_fit_reports_active_clustered_vcov_kind() -> SoResult<()> {
+        let durations = [2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0];
+        let events = [true, true, false, true, true, true, false, true, true, true];
+        let x = Mat::from_fn(10, 1, |i, _| (i as f64) * 0.25 - 1.0);
+        // 4 clusters (0,1,2,3), where cluster 3 has strictly zero weights -> 3 active clusters.
+        let clusters = [0usize, 0, 1, 1, 1, 2, 2, 2, 3, 3];
+        let weights = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0];
+        let cfg = AftConfig::default()
+            .with_weights(Weights::analytic(weights.to_vec())?)
+            .with_clusters(&clusters);
+        let fit = AftModel::fit(x.as_ref(), &durations, &events, AftFamily::Weibull, &cfg)?;
+        assert_eq!(fit.n_clusters, Some(3));
+        assert_eq!(
+            fit.vcov_kind(),
+            VcovKind::Clustered {
+                groups: 3,
+                small_sample_correction: false,
+            }
+        );
+
+        let fit_pw = AftModel::fit(
+            x.as_ref(),
+            &durations,
+            &events,
+            AftFamily::PiecewiseExponential { knots: vec![5.0] },
+            &cfg,
+        )?;
+        assert_eq!(fit_pw.n_clusters, Some(3));
+        assert_eq!(
+            fit_pw.vcov_kind(),
+            VcovKind::Clustered {
+                groups: 3,
+                small_sample_correction: false,
+            }
+        );
+        Ok(())
     }
 }

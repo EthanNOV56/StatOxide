@@ -15,7 +15,7 @@ use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray3, PyUntypedArray
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
-use so_core::{ColumnView, SoRng, Table};
+use so_core::{CoefficientRow, ColumnView, ConfInt, MissingPolicy, SoRng, SummaryTable, Table};
 use so_linalg::{Mat, validate_finite_mat};
 use so_multivar::{
     BivariateCopula, BivariateCopulaFamily, BoxMResult, CanonicalTest, Cca, EvtMethod,
@@ -35,7 +35,12 @@ use crate::numpy_bridge::{
     reject_numpy_masked, resolve_broadcast_len, vec_f64_to_pyarray1, vec_mat_to_pyarray3,
     vec_usize_to_pyarray1,
 };
-use crate::so_err_to_py;
+use crate::result_common::{
+    PySummaryTable, build_normal_summary_table, compute_confint_matrix, dict_to_pandas,
+    dict_to_polars, extract_f64_no_bool_py, extract_opt_usize_no_bool_py, extract_usize_no_bool_py,
+    parse_opt_missing_policy, weight_kind_label,
+};
+use crate::{parse_typed_weights, so_err_to_py};
 
 // ============================================================================
 // Enum parsing & formatting helpers
@@ -478,13 +483,13 @@ fn tail_index_to_dict<'py>(py: Python<'py>, r: TailIndexEstimate) -> PyResult<Bo
     Ok(out)
 }
 
-fn sem_fit_to_dict<'py>(py: Python<'py>, fit: SemFit) -> PyResult<Bound<'py, PyDict>> {
+fn sem_params_to_pylist<'py>(py: Python<'py>, fit: &SemFit) -> PyResult<Bound<'py, PyList>> {
     let params_list = PyList::empty(py);
-    for p in fit.params {
+    for p in &fit.params {
         let d = PyDict::new(py);
-        d.set_item("lhs", p.lhs)?;
+        d.set_item("lhs", &p.lhs)?;
         d.set_item("op", sem_op_label(p.op))?;
-        d.set_item("rhs", p.rhs)?;
+        d.set_item("rhs", &p.rhs)?;
         d.set_item("free", p.free)?;
         d.set_item("param_index", p.param_index)?;
         d.set_item("estimate", p.estimate)?;
@@ -494,19 +499,25 @@ fn sem_fit_to_dict<'py>(py: Python<'py>, fit: SemFit) -> PyResult<Bound<'py, PyD
         d.set_item("std_all", p.std_all)?;
         params_list.append(d)?;
     }
+    Ok(params_list)
+}
 
+fn sem_mi_to_pylist<'py>(py: Python<'py>, fit: &SemFit) -> PyResult<Bound<'py, PyList>> {
     let mi_list = PyList::empty(py);
-    for m in fit.modification_indices {
+    for m in &fit.modification_indices {
         let d = PyDict::new(py);
-        d.set_item("lhs", m.lhs)?;
+        d.set_item("lhs", &m.lhs)?;
         d.set_item("op", sem_op_label(m.op))?;
-        d.set_item("rhs", m.rhs)?;
+        d.set_item("rhs", &m.rhs)?;
         d.set_item("mi", m.mi)?;
         d.set_item("epc", m.epc)?;
         mi_list.append(d)?;
     }
+    Ok(mi_list)
+}
 
-    let fi = fit.fit_indices;
+fn sem_fit_indices_to_dict<'py>(py: Python<'py>, fit: &SemFit) -> PyResult<Bound<'py, PyDict>> {
+    let fi = &fit.fit_indices;
     let fi_dict = PyDict::new(py);
     fi_dict.set_item("chi2", fi.chi2)?;
     fi_dict.set_item("df", fi.df)?;
@@ -525,6 +536,14 @@ fn sem_fit_to_dict<'py>(py: Python<'py>, fit: SemFit) -> PyResult<Bound<'py, PyD
     fi_dict.set_item("sb_scaling_factor", fi.sb_scaling_factor)?;
     fi_dict.set_item("sb_chi2", fi.sb_chi2)?;
     fi_dict.set_item("sb_p_value", fi.sb_p_value)?;
+    Ok(fi_dict)
+}
+
+fn sem_fit_to_dict<'py>(py: Python<'py>, fit: &SemFit) -> PyResult<Bound<'py, PyDict>> {
+    let params_list = sem_params_to_pylist(py, fit)?;
+    let mi_list = sem_mi_to_pylist(py, fit)?;
+    let fi_dict = sem_fit_indices_to_dict(py, fit)?;
+    let fi = &fit.fit_indices;
 
     let out = PyDict::new(py);
     out.set_item("n_obs", fit.n_obs)?;
@@ -533,10 +552,10 @@ fn sem_fit_to_dict<'py>(py: Python<'py>, fit: SemFit) -> PyResult<Bound<'py, PyD
     out.set_item("n_free_params", fit.n_free_params)?;
     out.set_item("estimator", sem_estimator_label(fit.estimator))?;
     out.set_item("se", sem_se_label(fit.se_kind))?;
-    out.set_item("observed_vars", fit.observed_vars)?;
-    out.set_item("latent_vars", fit.latent_vars)?;
+    out.set_item("observed_vars", fit.observed_vars.clone())?;
+    out.set_item("latent_vars", fit.latent_vars.clone())?;
     out.set_item("params", params_list)?;
-    out.set_item("free_theta", vec_f64_to_pyarray1(py, fit.free_theta))?;
+    out.set_item("free_theta", PyArray1::from_slice(py, &fit.free_theta))?;
     out.set_item("param_vcov", mat_to_pyarray2(py, fit.param_vcov.as_ref())?)?;
     out.set_item("sample_cov", mat_to_pyarray2(py, fit.sample_cov.as_ref())?)?;
     out.set_item(
@@ -570,27 +589,720 @@ fn sem_fit_to_dict<'py>(py: Python<'py>, fit: SemFit) -> PyResult<Bound<'py, PyD
     Ok(out)
 }
 
+/// Frozen Structural Equation Modeling (SEM) result handle returned by `fit_sem`.
+#[pyclass(frozen, name = "SemResult", module = "statoxide.multivar")]
+struct PySemResult {
+    fit: SemFit,
+}
+
+impl PySemResult {
+    fn build_summary_table(&self) -> SummaryTable {
+        let fi = &self.fit.fit_indices;
+        let metadata = vec![
+            (
+                "Estimator".to_owned(),
+                sem_estimator_label(self.fit.estimator).to_owned(),
+            ),
+            ("SE".to_owned(), sem_se_label(self.fit.se_kind).to_owned()),
+            ("Observations".to_owned(), format!("{}", self.fit.n_obs)),
+            (
+                "Free parameters".to_owned(),
+                format!("{}", self.fit.n_free_params),
+            ),
+            (
+                "Chi2 (df)".to_owned(),
+                format!("{:.4} ({}, p = {:.4})", fi.chi2, fi.df, fi.p_value),
+            ),
+            ("CFI".to_owned(), format!("{:.4}", fi.cfi)),
+            ("TLI".to_owned(), format!("{:.4}", fi.tli)),
+            ("RMSEA".to_owned(), format!("{:.4}", fi.rmsea)),
+            ("SRMR".to_owned(), format!("{:.4}", fi.srmr)),
+            ("AIC".to_owned(), format!("{:.4}", fi.aic)),
+            ("BIC".to_owned(), format!("{:.4}", fi.bic)),
+        ];
+        let mut names = Vec::with_capacity(self.fit.params.len());
+        let mut ests = Vec::with_capacity(self.fit.params.len());
+        let mut ses = Vec::with_capacity(self.fit.params.len());
+        let mut stats = Vec::with_capacity(self.fit.params.len());
+        let mut pvals = Vec::with_capacity(self.fit.params.len());
+        for p in &self.fit.params {
+            names.push(format!("{} {} {}", p.lhs, sem_op_label(p.op), p.rhs));
+            ests.push(p.estimate);
+            ses.push(p.std_error);
+            stats.push(p.z_value);
+            pvals.push(p.p_value);
+        }
+        let notes = vec![format!(
+            "Converged: {} ({} iterations)",
+            self.fit.converged, self.fit.iterations
+        )];
+        build_normal_summary_table(
+            "Structural Equation Model (SEM) Results",
+            metadata,
+            &names,
+            &ests,
+            &ses,
+            &stats,
+            &pvals,
+            notes,
+        )
+    }
+
+    fn build_tidy_dict<'py>(
+        &self,
+        py: Python<'py>,
+        conf_int: bool,
+        level: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let n = self.fit.params.len();
+        let mut terms = Vec::with_capacity(n);
+        let mut lhs = Vec::with_capacity(n);
+        let mut op = Vec::with_capacity(n);
+        let mut rhs = Vec::with_capacity(n);
+        let mut free = Vec::with_capacity(n);
+        let mut ests = Vec::with_capacity(n);
+        let mut ses = Vec::with_capacity(n);
+        let mut stats = Vec::with_capacity(n);
+        let mut pvals = Vec::with_capacity(n);
+        let mut std_all = Vec::with_capacity(n);
+        for p in &self.fit.params {
+            let op_s = sem_op_label(p.op);
+            terms.push(format!("{} {} {}", p.lhs, op_s, p.rhs));
+            lhs.push(p.lhs.clone());
+            op.push(op_s.to_owned());
+            rhs.push(p.rhs.clone());
+            free.push(p.free);
+            ests.push(p.estimate);
+            ses.push(p.std_error);
+            stats.push(p.z_value);
+            pvals.push(p.p_value);
+            std_all.push(p.std_all);
+        }
+        let out = PyDict::new(py);
+        out.set_item("term", terms)?;
+        out.set_item("lhs", lhs)?;
+        out.set_item("op", op)?;
+        out.set_item("rhs", rhs)?;
+        out.set_item("free", free)?;
+        out.set_item("estimate", PyArray1::from_slice(py, &ests))?;
+        out.set_item("std_error", PyArray1::from_slice(py, &ses))?;
+        out.set_item("statistic", PyArray1::from_slice(py, &stats))?;
+        out.set_item("p_value", PyArray1::from_slice(py, &pvals))?;
+        out.set_item("std_all", PyArray1::from_slice(py, &std_all))?;
+        if conf_int {
+            let ci = compute_confint_matrix(&ests, &ses, None, level).map_err(so_err_to_py)?;
+            let p = ci.nrows();
+            let lo: Vec<f64> = (0..p).map(|j| ci[(j, 0)]).collect();
+            let hi: Vec<f64> = (0..p).map(|j| ci[(j, 1)]).collect();
+            out.set_item("conf_low", vec_f64_to_pyarray1(py, lo))?;
+            out.set_item("conf_high", vec_f64_to_pyarray1(py, hi))?;
+        }
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PySemResult {
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.fit.n_obs
+    }
+    #[getter]
+    fn n_observed(&self) -> usize {
+        self.fit.n_observed
+    }
+    #[getter]
+    fn n_latent(&self) -> usize {
+        self.fit.n_latent
+    }
+    #[getter]
+    fn n_free_params(&self) -> usize {
+        self.fit.n_free_params
+    }
+    #[getter]
+    fn estimator(&self) -> &'static str {
+        sem_estimator_label(self.fit.estimator)
+    }
+    #[getter]
+    fn se(&self) -> &'static str {
+        sem_se_label(self.fit.se_kind)
+    }
+    #[getter]
+    fn observed_vars(&self) -> Vec<String> {
+        self.fit.observed_vars.clone()
+    }
+    #[getter]
+    fn latent_vars(&self) -> Vec<String> {
+        self.fit.latent_vars.clone()
+    }
+    #[getter]
+    fn params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        sem_params_to_pylist(py, &self.fit)
+    }
+    #[getter]
+    fn free_theta<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.free_theta)
+    }
+    #[getter]
+    fn param_vcov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.param_vcov.as_ref())
+    }
+    #[getter]
+    fn sample_cov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.sample_cov.as_ref())
+    }
+    #[getter]
+    fn implied_cov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.implied_cov.as_ref())
+    }
+    #[getter]
+    fn ram_a<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.ram_a.as_ref())
+    }
+    #[getter]
+    fn ram_s<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.ram_s.as_ref())
+    }
+    #[getter]
+    fn discrepancy(&self) -> f64 {
+        self.fit.discrepancy
+    }
+    #[getter]
+    fn fit_indices<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        sem_fit_indices_to_dict(py, &self.fit)
+    }
+    #[getter]
+    fn chi2(&self) -> f64 {
+        self.fit.fit_indices.chi2
+    }
+    #[getter]
+    fn df(&self) -> usize {
+        self.fit.fit_indices.df
+    }
+    #[getter]
+    fn p_value(&self) -> f64 {
+        self.fit.fit_indices.p_value
+    }
+    #[getter]
+    fn baseline_chi2(&self) -> f64 {
+        self.fit.fit_indices.baseline_chi2
+    }
+    #[getter]
+    fn baseline_df(&self) -> usize {
+        self.fit.fit_indices.baseline_df
+    }
+    #[getter]
+    fn cfi(&self) -> f64 {
+        self.fit.fit_indices.cfi
+    }
+    #[getter]
+    fn tli(&self) -> f64 {
+        self.fit.fit_indices.tli
+    }
+    #[getter]
+    fn rmsea(&self) -> f64 {
+        self.fit.fit_indices.rmsea
+    }
+    #[getter]
+    fn rmsea_ci_lower(&self) -> f64 {
+        self.fit.fit_indices.rmsea_ci_lower
+    }
+    #[getter]
+    fn rmsea_ci_upper(&self) -> f64 {
+        self.fit.fit_indices.rmsea_ci_upper
+    }
+    #[getter]
+    fn srmr(&self) -> f64 {
+        self.fit.fit_indices.srmr
+    }
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.fit.fit_indices.log_likelihood
+    }
+    #[getter]
+    fn aic(&self) -> f64 {
+        self.fit.fit_indices.aic
+    }
+    #[getter]
+    fn bic(&self) -> f64 {
+        self.fit.fit_indices.bic
+    }
+    #[getter]
+    fn sb_scaling_factor(&self) -> Option<f64> {
+        self.fit.fit_indices.sb_scaling_factor
+    }
+    #[getter]
+    fn sb_chi2(&self) -> Option<f64> {
+        self.fit.fit_indices.sb_chi2
+    }
+    #[getter]
+    fn sb_p_value(&self) -> Option<f64> {
+        self.fit.fit_indices.sb_p_value
+    }
+    #[getter]
+    fn modification_indices<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        sem_mi_to_pylist(py, &self.fit)
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.fit.converged
+    }
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.fit.iterations
+    }
+
+    fn summary(&self) -> PySummaryTable {
+        PySummaryTable::new(self.build_summary_table())
+    }
+
+    #[pyo3(signature = (conf_int = false, level = 0.95))]
+    fn tidy<'py>(
+        &self,
+        py: Python<'py>,
+        conf_int: bool,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] level: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.build_tidy_dict(py, conf_int, level)
+    }
+
+    fn glance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let fi = &self.fit.fit_indices;
+        let out = PyDict::new(py);
+        out.set_item("n_obs", self.fit.n_obs)?;
+        out.set_item("n_observed", self.fit.n_observed)?;
+        out.set_item("n_latent", self.fit.n_latent)?;
+        out.set_item("n_free_params", self.fit.n_free_params)?;
+        out.set_item("estimator", sem_estimator_label(self.fit.estimator))?;
+        out.set_item("se", sem_se_label(self.fit.se_kind))?;
+        out.set_item("discrepancy", self.fit.discrepancy)?;
+        out.set_item("chi2", fi.chi2)?;
+        out.set_item("df", fi.df)?;
+        out.set_item("p_value", fi.p_value)?;
+        out.set_item("cfi", fi.cfi)?;
+        out.set_item("tli", fi.tli)?;
+        out.set_item("rmsea", fi.rmsea)?;
+        out.set_item("srmr", fi.srmr)?;
+        out.set_item("log_likelihood", fi.log_likelihood)?;
+        out.set_item("aic", fi.aic)?;
+        out.set_item("bic", fi.bic)?;
+        out.set_item("converged", self.fit.converged)?;
+        out.set_item("iterations", self.fit.iterations)?;
+        Ok(out)
+    }
+
+    fn to_polars<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let cols = self.build_tidy_dict(py, true, 0.95)?;
+        dict_to_polars(py, &cols)
+    }
+
+    fn to_pandas<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let cols = self.build_tidy_dict(py, true, 0.95)?;
+        dict_to_pandas(py, &cols)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        sem_fit_to_dict(py, &self.fit)
+    }
+
+    fn __str__(&self) -> String {
+        self.build_summary_table().to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "SemResult(estimator='{}', n_obs={}, n_free={}, cfi={:.4}, rmsea={:.4})",
+            sem_estimator_label(self.fit.estimator),
+            self.fit.n_obs,
+            self.fit.n_free_params,
+            self.fit.fit_indices.cfi,
+            self.fit.fit_indices.rmsea,
+        )
+    }
+}
+
+/// Frozen Principal Component Analysis result handle returned by `fit_pca`.
+#[pyclass(frozen, name = "PcaResult", module = "statoxide.multivar")]
+struct PyPcaResult {
+    fit: Pca,
+    transformed: Option<Mat<f64>>,
+    reconstructed: Option<Mat<f64>>,
+    inverse_transformed: Option<Mat<f64>>,
+}
+
+impl PyPcaResult {
+    fn build_summary_table(&self) -> SummaryTable {
+        let mut table = SummaryTable::new("Principal Component Analysis (PCA) Results");
+        let n_active = if self.fit.n_active > 0 {
+            self.fit.n_active
+        } else {
+            self.fit.n_obs
+        };
+        let n_eff = if self.fit.n_eff > 0.0 {
+            self.fit.n_eff
+        } else {
+            self.fit.n_obs as f64
+        };
+        let mut metadata = vec![
+            ("Observations".to_owned(), format!("{}", self.fit.n_obs)),
+            ("Features".to_owned(), format!("{}", self.fit.n_features)),
+            (
+                "Components".to_owned(),
+                format!("{}", self.fit.n_components),
+            ),
+            ("Center".to_owned(), format!("{}", self.fit.center)),
+            (
+                "Standardize".to_owned(),
+                format!("{}", self.fit.standardize),
+            ),
+            (
+                "Total variance".to_owned(),
+                format!("{:.6}", self.fit.total_variance),
+            ),
+        ];
+        if self.fit.weight_kind != so_core::WeightKind::Uniform {
+            metadata.push((
+                "Weights".to_owned(),
+                weight_kind_label(self.fit.weight_kind).to_owned(),
+            ));
+            metadata.push(("Active obs".to_owned(), format!("{n_active}")));
+            metadata.push(("Effective N".to_owned(), format!("{n_eff:.2}")));
+        }
+        table.metadata = metadata;
+        let mut cum = 0.0_f64;
+        table.rows = (0..self.fit.n_components)
+            .map(|k| {
+                let ev = self.fit.explained_variance[k];
+                let evr = self.fit.explained_variance_ratio[k];
+                cum += evr;
+                CoefficientRow {
+                    name: format!("PC{}", k + 1),
+                    estimate: ev,
+                    std_error: self.fit.singular_values[k],
+                    statistic: evr,
+                    p_value: cum,
+                    conf_int: ConfInt {
+                        lower: f64::NAN,
+                        upper: f64::NAN,
+                        level: 0.95,
+                    },
+                }
+            })
+            .collect();
+        table.notes = vec![
+            "Columns: Estimate=explained_variance, Std.Err=singular_value, Stat=variance_ratio, p=cum_variance_ratio"
+                .to_owned(),
+        ];
+        table
+    }
+
+    fn build_tidy_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let k = self.fit.n_components;
+        let comp: Vec<String> = (1..=k).map(|i| format!("PC{i}")).collect();
+        let mut cum = Vec::with_capacity(k);
+        let mut acc = 0.0_f64;
+        for &r in &self.fit.explained_variance_ratio {
+            acc += r;
+            cum.push(acc);
+        }
+        let out = PyDict::new(py);
+        out.set_item("component", comp)?;
+        out.set_item(
+            "explained_variance",
+            PyArray1::from_slice(py, &self.fit.explained_variance),
+        )?;
+        out.set_item(
+            "explained_variance_ratio",
+            PyArray1::from_slice(py, &self.fit.explained_variance_ratio),
+        )?;
+        out.set_item("cumulative_variance_ratio", vec_f64_to_pyarray1(py, cum))?;
+        out.set_item(
+            "singular_value",
+            PyArray1::from_slice(py, &self.fit.singular_values),
+        )?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyPcaResult {
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.fit.n_obs
+    }
+    #[getter]
+    fn n_obs_raw(&self) -> usize {
+        if self.fit.n_obs_raw > 0 {
+            self.fit.n_obs_raw
+        } else {
+            self.fit.n_obs
+        }
+    }
+    #[getter]
+    fn n_active(&self) -> usize {
+        if self.fit.n_active > 0 {
+            self.fit.n_active
+        } else {
+            self.fit.n_obs
+        }
+    }
+    #[getter]
+    fn n_eff(&self) -> f64 {
+        if self.fit.n_eff > 0.0 {
+            self.fit.n_eff
+        } else {
+            self.fit.n_obs as f64
+        }
+    }
+    #[getter]
+    fn weight_kind(&self) -> &'static str {
+        weight_kind_label(self.fit.weight_kind)
+    }
+    #[getter]
+    fn kept_rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.fit.kept_rows {
+            Some(kr) => Ok(vec_usize_to_pyarray1(py, kr.clone())?.into_any()),
+            None => Ok(py.None().into_bound(py)),
+        }
+    }
+    #[getter]
+    fn n_features(&self) -> usize {
+        self.fit.n_features
+    }
+    #[getter]
+    fn n_components(&self) -> usize {
+        self.fit.n_components
+    }
+    #[getter]
+    fn center(&self) -> bool {
+        self.fit.center
+    }
+    #[getter]
+    fn standardize(&self) -> bool {
+        self.fit.standardize
+    }
+    #[getter]
+    fn components<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.components.as_ref())
+    }
+    #[getter]
+    fn explained_variance<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.explained_variance)
+    }
+    #[getter]
+    fn explained_variance_ratio<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.explained_variance_ratio)
+    }
+    #[getter]
+    fn total_variance(&self) -> f64 {
+        self.fit.total_variance
+    }
+    #[getter]
+    fn singular_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.singular_values)
+    }
+    #[getter]
+    fn scores<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.scores.as_ref())
+    }
+    #[getter]
+    fn loadings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.loadings.as_ref())
+    }
+    #[getter]
+    fn mean<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.mean)
+    }
+    #[getter]
+    fn scale<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.scale)
+    }
+    #[getter]
+    fn transformed<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.transformed {
+            Some(m) => Ok(mat_to_pyarray2(py, m.as_ref())?.into_any()),
+            None => Ok(py.None().into_bound(py)),
+        }
+    }
+    #[getter]
+    fn reconstructed<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.reconstructed {
+            Some(m) => Ok(mat_to_pyarray2(py, m.as_ref())?.into_any()),
+            None => Ok(py.None().into_bound(py)),
+        }
+    }
+    #[getter]
+    fn inverse_transformed<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.inverse_transformed {
+            Some(m) => Ok(mat_to_pyarray2(py, m.as_ref())?.into_any()),
+            None => Ok(py.None().into_bound(py)),
+        }
+    }
+
+    /// Project a new `(m, p)` matrix `x_new` onto the fitted principal axes.
+    fn transform<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let xnh = Array2F64::extract(x_new)?;
+        let xnref = xnh.as_mat_ref()?;
+        let out = py
+            .detach(|| self.fit.transform(xnref))
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, out.as_ref())
+    }
+
+    /// Reconstruct observations from `(m, K)` component scores `scores_new`.
+    fn inverse_transform<'py>(
+        &self,
+        py: Python<'py>,
+        scores_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let snh = Array2F64::extract(scores_new)?;
+        let snref = snh.as_mat_ref()?;
+        let out = py
+            .detach(|| self.fit.inverse_transform(snref))
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, out.as_ref())
+    }
+
+    fn summary(&self) -> PySummaryTable {
+        PySummaryTable::new(self.build_summary_table())
+    }
+
+    fn tidy<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.build_tidy_dict(py)
+    }
+
+    fn glance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("n_obs", self.fit.n_obs)?;
+        out.set_item("n_obs_raw", self.n_obs_raw())?;
+        out.set_item("n_active", self.n_active())?;
+        out.set_item("n_eff", self.n_eff())?;
+        out.set_item("weight_kind", self.weight_kind())?;
+        out.set_item("n_features", self.fit.n_features)?;
+        out.set_item("n_components", self.fit.n_components)?;
+        out.set_item("center", self.fit.center)?;
+        out.set_item("standardize", self.fit.standardize)?;
+        out.set_item("total_variance", self.fit.total_variance)?;
+        let ev_sum: f64 = self.fit.explained_variance.iter().sum();
+        let evr_sum: f64 = self.fit.explained_variance_ratio.iter().sum();
+        out.set_item("explained_variance_sum", ev_sum)?;
+        out.set_item("explained_variance_ratio_sum", evr_sum)?;
+        Ok(out)
+    }
+
+    fn to_polars<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let cols = self.build_tidy_dict(py)?;
+        dict_to_polars(py, &cols)
+    }
+
+    fn to_pandas<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let cols = self.build_tidy_dict(py)?;
+        dict_to_pandas(py, &cols)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("n_obs", self.fit.n_obs)?;
+        out.set_item("n_obs_raw", self.n_obs_raw())?;
+        out.set_item("n_active", self.n_active())?;
+        out.set_item("n_eff", self.n_eff())?;
+        out.set_item("weight_kind", self.weight_kind())?;
+        match &self.fit.kept_rows {
+            Some(kr) => out.set_item("kept_rows", vec_usize_to_pyarray1(py, kr.clone())?)?,
+            None => out.set_item("kept_rows", py.None())?,
+        }
+        out.set_item("n_features", self.fit.n_features)?;
+        out.set_item("n_components", self.fit.n_components)?;
+        out.set_item("center", self.fit.center)?;
+        out.set_item("standardize", self.fit.standardize)?;
+        out.set_item(
+            "components",
+            mat_to_pyarray2(py, self.fit.components.as_ref())?,
+        )?;
+        out.set_item(
+            "explained_variance",
+            PyArray1::from_slice(py, &self.fit.explained_variance),
+        )?;
+        out.set_item(
+            "explained_variance_ratio",
+            PyArray1::from_slice(py, &self.fit.explained_variance_ratio),
+        )?;
+        out.set_item("total_variance", self.fit.total_variance)?;
+        out.set_item(
+            "singular_values",
+            PyArray1::from_slice(py, &self.fit.singular_values),
+        )?;
+        out.set_item("scores", mat_to_pyarray2(py, self.fit.scores.as_ref())?)?;
+        out.set_item("loadings", mat_to_pyarray2(py, self.fit.loadings.as_ref())?)?;
+        out.set_item("mean", PyArray1::from_slice(py, &self.fit.mean))?;
+        out.set_item("scale", PyArray1::from_slice(py, &self.fit.scale))?;
+        match &self.transformed {
+            Some(m) => out.set_item("transformed", mat_to_pyarray2(py, m.as_ref())?)?,
+            None => out.set_item("transformed", py.None())?,
+        }
+        match &self.reconstructed {
+            Some(m) => out.set_item("reconstructed", mat_to_pyarray2(py, m.as_ref())?)?,
+            None => out.set_item("reconstructed", py.None())?,
+        }
+        match &self.inverse_transformed {
+            Some(m) => out.set_item("inverse_transformed", mat_to_pyarray2(py, m.as_ref())?)?,
+            None => out.set_item("inverse_transformed", py.None())?,
+        }
+        Ok(out)
+    }
+
+    fn __str__(&self) -> String {
+        self.build_summary_table().to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PcaResult(n_obs={}, n_features={}, n_components={}, total_variance={:.4})",
+            self.fit.n_obs, self.fit.n_features, self.fit.n_components, self.fit.total_variance,
+        )
+    }
+}
+
 // ============================================================================
 // PCA, Factor Analysis, and CCA
 // ============================================================================
 
-/// Fit exact thin-SVD Principal Component Analysis.
+/// Fit exact thin-SVD Principal Component Analysis with optional typed ADR-005 `weights`,
+/// `weight_type`, and `missing` policy, returning a frozen [`PcaResult`] handle.
 #[pyfunction]
-#[pyo3(signature = (x, n_components = None, center = true, scale = false, x_new = None, scores_new = None, zero_pad_rank_deficient = false))]
+#[pyo3(signature = (
+    x,
+    n_components = None,
+    center = true,
+    scale = false,
+    x_new = None,
+    scores_new = None,
+    zero_pad_rank_deficient = false,
+    weights = None,
+    weight_type = None,
+    missing = None,
+))]
 #[allow(
     clippy::too_many_arguments,
-    reason = "matches PCA Python API options (x, n_components, center, scale, x_new, scores_new, zero_pad_rank_deficient)"
+    reason = "matches PCA Python API options including typed weights and missing policy"
 )]
-fn fit_pca<'py>(
-    py: Python<'py>,
-    x: &Bound<'py, PyAny>,
-    n_components: Option<usize>,
+fn fit_pca(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] n_components: Option<usize>,
     center: bool,
     scale: bool,
-    x_new: Option<&Bound<'py, PyAny>>,
-    scores_new: Option<&Bound<'py, PyAny>>,
+    x_new: Option<&Bound<'_, PyAny>>,
+    scores_new: Option<&Bound<'_, PyAny>>,
     zero_pad_rank_deficient: bool,
-) -> PyResult<Bound<'py, PyDict>> {
+    weights: Option<&Bound<'_, PyAny>>,
+    weight_type: Option<&str>,
+    missing: Option<&str>,
+) -> PyResult<PyPcaResult> {
     let xh = Array2F64::extract(x)?;
     let xref = xh.as_mat_ref()?;
     let xnh = match x_new {
@@ -609,13 +1321,21 @@ fn fit_pca<'py>(
         Some(h) => Some(h.as_mat_ref()?),
         None => None,
     };
+    let raw_weights = match weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let typed_weights = parse_typed_weights(raw_weights, weight_type)?;
+    let policy = parse_opt_missing_policy(missing, MissingPolicy::Raise)?;
     let cfg = PcaConfig {
         n_components,
         center,
         standardize: scale,
         zero_pad_rank_deficient,
+        weights: typed_weights,
+        missing: policy,
     };
-    let (fit, transformed, reconstructed, inv_transformed) = py
+    let (fit, transformed, reconstructed, inverse_transformed) = py
         .detach(|| -> so_core::SoResult<_> {
             let fit = Pca::fit_with_config(xref, &cfg)?;
             let (tr, rec) = match xnref {
@@ -634,43 +1354,12 @@ fn fit_pca<'py>(
         })
         .map_err(so_err_to_py)?;
 
-    let out = PyDict::new(py);
-    out.set_item("n_obs", fit.n_obs)?;
-    out.set_item("n_features", fit.n_features)?;
-    out.set_item("n_components", fit.n_components)?;
-    out.set_item("center", fit.center)?;
-    out.set_item("standardize", fit.standardize)?;
-    out.set_item("components", mat_to_pyarray2(py, fit.components.as_ref())?)?;
-    out.set_item(
-        "explained_variance",
-        vec_f64_to_pyarray1(py, fit.explained_variance),
-    )?;
-    out.set_item(
-        "explained_variance_ratio",
-        vec_f64_to_pyarray1(py, fit.explained_variance_ratio),
-    )?;
-    out.set_item("total_variance", fit.total_variance)?;
-    out.set_item(
-        "singular_values",
-        vec_f64_to_pyarray1(py, fit.singular_values),
-    )?;
-    out.set_item("scores", mat_to_pyarray2(py, fit.scores.as_ref())?)?;
-    out.set_item("loadings", mat_to_pyarray2(py, fit.loadings.as_ref())?)?;
-    out.set_item("mean", vec_f64_to_pyarray1(py, fit.mean))?;
-    out.set_item("scale", vec_f64_to_pyarray1(py, fit.scale))?;
-    match transformed {
-        Some(m) => out.set_item("transformed", mat_to_pyarray2(py, m.as_ref())?)?,
-        None => out.set_item("transformed", py.None())?,
-    }
-    match reconstructed {
-        Some(m) => out.set_item("reconstructed", mat_to_pyarray2(py, m.as_ref())?)?,
-        None => out.set_item("reconstructed", py.None())?,
-    }
-    match inv_transformed {
-        Some(m) => out.set_item("inverse_transformed", mat_to_pyarray2(py, m.as_ref())?)?,
-        None => out.set_item("inverse_transformed", py.None())?,
-    }
-    Ok(out)
+    Ok(PyPcaResult {
+        fit,
+        transformed,
+        reconstructed,
+        inverse_transformed,
+    })
 }
 
 /// Convert an owned `Mat<f64>` into a C-contiguous 2D NumPy array, moving row-major
@@ -1299,19 +1988,19 @@ fn fit_fast_ica<'py>(
     clippy::too_many_arguments,
     reason = "matches full lavaan-style SemConfig plus raw-data and covariance input modes"
 )]
-fn fit_sem<'py>(
-    py: Python<'py>,
+fn fit_sem(
+    py: Python<'_>,
     formula: &str,
-    data: Option<&Bound<'py, PyAny>>,
-    sample_cov: Option<&Bound<'py, PyAny>>,
-    n_obs: Option<usize>,
+    data: Option<&Bound<'_, PyAny>>,
+    sample_cov: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] n_obs: Option<usize>,
     var_names: Option<Vec<String>>,
     estimator: &str,
     se: &str,
-    max_iter: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
     tol: f64,
     std_lv: bool,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PySemResult> {
     let spec = SemModelSpec::parse(formula).map_err(so_err_to_py)?;
     let cfg = SemConfig {
         estimator: parse_sem_estimator(estimator)?,
@@ -1402,7 +2091,7 @@ fn fit_sem<'py>(
         }
     };
 
-    sem_fit_to_dict(py, fit)
+    Ok(PySemResult { fit })
 }
 
 // ============================================================================
@@ -2672,6 +3361,9 @@ fn pickands_estimator<'py>(
 /// Register the `multivar` submodule on `parent`.
 pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(py, "multivar")?;
+    // Rich frozen model result handles
+    sub.add_class::<PyPcaResult>()?;
+    sub.add_class::<PySemResult>()?;
     // PCA, Factor Analysis, CCA, PLS, FastICA
     sub.add_function(wrap_pyfunction!(fit_pca, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_randomized_pca, &sub)?)?;

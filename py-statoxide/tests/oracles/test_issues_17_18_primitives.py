@@ -226,37 +226,38 @@ def test_fit_pca_uncentered_constant_col_and_zero_pad_vs_numpy_sklearn() -> None
     sk = PCA(n_components=3, svd_solver="full").fit(x_c)
     for x in (x_c, x_f):
         res = so.multivar.fit_pca(x, n_components=3, center=True, scale=False)
-        assert res["center"] is True
-        np.testing.assert_allclose(res["singular_values"], sk.singular_values_, rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(res["explained_variance"], sk.explained_variance_, rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(res["explained_variance_ratio"], sk.explained_variance_ratio_, rtol=1e-12, atol=1e-12)
+        assert isinstance(res, so.multivar.PcaResult)
+        assert res.center is True
+        np.testing.assert_allclose(res.singular_values, sk.singular_values_, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(res.explained_variance, sk.explained_variance_, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(res.explained_variance_ratio, sk.explained_variance_ratio_, rtol=1e-12, atol=1e-12)
         # Orthonormal principal axes V^T V = I.
-        np.testing.assert_allclose(res["components"].T @ res["components"], np.eye(3), atol=1e-12)
+        np.testing.assert_allclose(res.components.T @ res.components, np.eye(3), atol=1e-12)
 
     # 2. Uncentered PCA (center=False, scale=False & scale=True) matches direct SVD.
     _, s_ref, vt_ref = np.linalg.svd(x_c, full_matrices=False)
     res_uc = so.multivar.fit_pca(x_c, center=False, scale=False, x_new=x_c)
-    assert res_uc["center"] is False
-    np.testing.assert_array_equal(res_uc["mean"], np.zeros(4))
-    np.testing.assert_allclose(res_uc["singular_values"], s_ref, rtol=1e-12, atol=1e-12)
+    assert res_uc.center is False
+    np.testing.assert_array_equal(res_uc.mean, np.zeros(4))
+    np.testing.assert_allclose(res_uc.singular_values, s_ref, rtol=1e-12, atol=1e-12)
     # Principal axes match right singular vectors up to column sign.
     for j in range(4):
-        assert abs(abs(float(res_uc["components"][:, j] @ vt_ref[j])) - 1.0) <= 1e-12
-    np.testing.assert_allclose(res_uc["reconstructed"], x_c, rtol=1e-11, atol=1e-11)
+        assert abs(abs(float(res_uc.components[:, j] @ vt_ref[j])) - 1.0) <= 1e-12
+    np.testing.assert_allclose(res_uc.reconstructed, x_c, rtol=1e-11, atol=1e-11)
 
     rms = np.sqrt(np.sum(x_c**2, axis=0) / (x_c.shape[0] - 1))
     s_uc_sc = np.linalg.svd(x_c / rms, full_matrices=False, compute_uv=False)
     res_uc_sc = so.multivar.fit_pca(x_c, center=False, scale=True, x_new=x_c)
-    np.testing.assert_allclose(res_uc_sc["singular_values"], s_uc_sc, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(res_uc_sc["reconstructed"], x_c, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(res_uc_sc.singular_values, s_uc_sc, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(res_uc_sc.reconstructed, x_c, rtol=1e-11, atol=1e-11)
 
     # 3. Exact constant column (0.3 repeated) yields exact 0.0 trailing singular value and zero axis.
     x_const = np.column_stack([x_c[:, 0], np.full(20, 0.3), x_c[:, 2]])
     res_const = so.multivar.fit_pca(x_const, n_components=3, center=True, scale=False, zero_pad_rank_deficient=True)
-    assert res_const["mean"][1] == 0.3
-    assert res_const["singular_values"][2] == 0.0
-    assert res_const["explained_variance_ratio"][2] == 0.0
-    np.testing.assert_array_equal(res_const["components"][:, 2], np.zeros(3))
+    assert res_const.mean[1] == 0.3
+    assert res_const.singular_values[2] == 0.0
+    assert res_const.explained_variance_ratio[2] == 0.0
+    np.testing.assert_array_equal(res_const.components[:, 2], np.zeros(3))
 
     # 4. Wide rank-deficient matrix (n = 4 < p = 6): strict rejects k=6, zero_pad_rank_deficient=True pads zeros.
     x_wide = np.ascontiguousarray(rng.standard_normal((4, 6)), dtype=np.float64)
@@ -264,13 +265,13 @@ def test_fit_pca_uncentered_constant_col_and_zero_pad_vs_numpy_sklearn() -> None
         so.multivar.fit_pca(x_wide, n_components=6, zero_pad_rank_deficient=False)
 
     res_pad = so.multivar.fit_pca(x_wide, n_components=6, zero_pad_rank_deficient=True)
-    assert res_pad["components"].shape == (6, 6)
-    assert res_pad["scores"].shape == (4, 6)
+    assert res_pad.components.shape == (6, 6)
+    assert res_pad.scores.shape == (4, 6)
     # Centered 4x6 has numerical rank <= 3 -> trailing components 3..6 are identically 0.0.
-    np.testing.assert_array_equal(res_pad["singular_values"][3:], np.zeros(3))
-    np.testing.assert_array_equal(res_pad["explained_variance_ratio"][3:], np.zeros(3))
-    np.testing.assert_array_equal(res_pad["components"][:, 3:], np.zeros((6, 3)))
-    assert abs(float(np.sum(res_pad["explained_variance_ratio"])) - 1.0) <= 1e-12
+    np.testing.assert_array_equal(res_pad.singular_values[3:], np.zeros(3))
+    np.testing.assert_array_equal(res_pad.explained_variance_ratio[3:], np.zeros(3))
+    np.testing.assert_array_equal(res_pad.components[:, 3:], np.zeros((6, 3)))
+    assert abs(float(np.sum(res_pad.explained_variance_ratio)) - 1.0) <= 1e-12
 
     # Non-finite rejection.
     x_bad = x_c.copy()

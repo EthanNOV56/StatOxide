@@ -7,9 +7,10 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
-use so_core::{SoError, SoResult, validate_finite_slice};
+use so_core::{MissingPolicy, SoError, SoResult, Weights, validate_finite_slice};
 use so_linalg::{
-    dd_add_with_err, l2_norm, neumaier_sum, pow2_exponent, scale_by_pow2_exp, two_prod,
+    dd_add_with_err, l2_norm, mean_estimate_parts, neumaier_sum, pow2_exponent, scale_by_pow2_exp,
+    sterbenz_anchor, two_prod, two_sum,
 };
 
 use crate::evidence::{
@@ -2401,6 +2402,310 @@ impl Estimate {
         })
     }
 
+    /// Construct a composable Hájek weighted mean [`Estimate`] aligned to the active retained
+    /// units of `rows`.
+    ///
+    /// Computes the weighted mean $\hat{\mu}_w = W_1^{-1}\sum_{i \in \mathcal{A}} w_i y_i$ over
+    /// retained observations with $w_i > 0$ (after applying `missing`) and registers signed
+    /// unit contributions
+    /// $$c_i = \frac{w_i}{W_1}(y_i - \hat{\mu}_w), \qquad \sum_{i \in \mathcal{A}} c_i = 0,$$
+    /// on `rows_active` so omitted (`NaN`) and zero-weight ($w_i = 0$) rows are excluded from
+    /// declared support and receive exact `0.0` root contributions. Under [`crate::InferenceVcov::Hc0`]
+    /// and [`crate::InferenceVcov::Cr0`], this yields exact Taylor-linearized Horvitz–Thompson / Hájek
+    /// standard errors.
+    ///
+    /// Internally equilibrates [`Weights::Analytic`] and [`Weights::Sampling`] weights by exact
+    /// power-of-two scaling (`2^(-floor(log2(w_max)))`) so `w -> c * w` is strictly invariant
+    /// (0-ULP bit-exact for dyadic `c = 2^k`).
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - [`SoError::DimensionMismatch`] if `y.len() != rows.len()` or non-uniform `weights`
+    ///   have length `!= rows.len()`.
+    /// - [`SoError::NonFiniteInput`] if `y` or `weights` contains `±Inf` (under all policies)
+    ///   or `NaN` under [`MissingPolicy::Raise`].
+    /// - [`SoError::InvalidInput`] if `missing` is [`MissingPolicy::Propagate`], or if `weights`
+    ///   contains negative values or all-zero retained weights.
+    /// - [`SoError::UnsupportedOperation`] if `weights` is [`Weights::Frequency`], since
+    ///   compressed frequency rows cannot represent independent units in `HC0`/`CR0` reductions.
+    /// - [`SoError::InsufficientObservations`] if fewer than 2 retained units have `w_i > 0`.
+    /// - [`SoError::NumericalInstability`] if weight equilibration underflows a positive weight
+    ///   or a nonzero mean/contribution cannot be represented in finite `f64`.
+    pub fn weighted_mean(
+        rows: &Rows,
+        y: &[f64],
+        weights: &Weights,
+        missing: MissingPolicy,
+    ) -> SoResult<Self> {
+        let n_raw = rows.len();
+        if y.len() != n_raw {
+            return Err(SoError::DimensionMismatch {
+                context: "weighted_mean_estimate y".to_owned(),
+                expected: n_raw,
+                actual: y.len(),
+            });
+        }
+        if let Some(w) = weights.as_slice()
+            && w.len() != n_raw
+        {
+            return Err(SoError::DimensionMismatch {
+                context: "weighted_mean_estimate weights".to_owned(),
+                expected: n_raw,
+                actual: w.len(),
+            });
+        }
+        if n_raw == 0 {
+            return Err(SoError::InsufficientObservations {
+                context: "weighted_mean_estimate requires at least 2 active units".to_owned(),
+                required: 2,
+                actual: 0,
+            });
+        }
+
+        // Unconditional ±Inf scan under all policies before policy/weight-kind checks.
+        for (index, &v) in y.iter().enumerate() {
+            if v.is_infinite() {
+                return Err(SoError::NonFiniteInput {
+                    name: "y".to_owned(),
+                    index,
+                });
+            }
+        }
+        if let Some(w) = weights.as_slice() {
+            for (index, &v) in w.iter().enumerate() {
+                if v.is_infinite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: "weights".to_owned(),
+                        index,
+                    });
+                }
+            }
+        }
+
+        missing.validate_for_estimation("weighted_mean_estimate")?;
+
+        if matches!(weights, Weights::Frequency(_)) {
+            return Err(SoError::UnsupportedOperation(
+                "weighted_mean_estimate does not support compressed Weights::Frequency because each Sample row represents one independent unit in HC0/CR0 reductions; expand rows or use Uniform/Analytic/Sampling weights"
+                    .to_owned(),
+            ));
+        }
+
+        // Step 1: listwise MissingPolicy handling and weight slicing.
+        let (rows_ret, weights_ret, y_ret_owned): (Rows, Weights, Option<Vec<f64>>) = match missing
+        {
+            MissingPolicy::Raise => {
+                validate_finite_slice("y", y)?;
+                weights.validate_len(n_raw)?;
+                (rows.clone(), weights.clone(), None)
+            }
+            MissingPolicy::Omit => {
+                let kept_rows = match weights.as_slice() {
+                    Some(w) => missing.listwise_kept_rows(n_raw, &[("y", y), ("weights", w)])?,
+                    None => missing.listwise_kept_rows(n_raw, &[("y", y)])?,
+                };
+                if kept_rows.len() == n_raw {
+                    weights.validate_len(n_raw)?;
+                    (rows.clone(), weights.clone(), None)
+                } else {
+                    let w_sel = weights.select_rows(&kept_rows)?;
+                    let r_sel = rows.select_local_indices(&kept_rows)?;
+                    let y_sel: Vec<f64> = kept_rows.iter().map(|&idx| y[idx]).collect();
+                    (r_sel, w_sel, Some(y_sel))
+                }
+            }
+            MissingPolicy::Propagate => {
+                return Err(SoError::InvalidInput(
+                    "weighted_mean_estimate does not support MissingPolicy::Propagate; use MissingPolicy::Raise or MissingPolicy::Omit"
+                        .to_owned(),
+                ));
+            }
+        };
+
+        let y_ret: &[f64] = y_ret_owned.as_deref().unwrap_or(y);
+        let n_ret = y_ret.len();
+
+        // Step 2: filter strictly positive active units (w_i > 0).
+        let active_rel = weights_ret.active_indices(n_ret);
+        let n_act = active_rel.len();
+        if n_act < 2 {
+            return Err(SoError::InsufficientObservations {
+                context: "weighted_mean_estimate requires at least 2 active units (w_i > 0)"
+                    .to_owned(),
+                required: 2,
+                actual: n_act,
+            });
+        }
+
+        let (rows_active, y_active_owned): (Rows, Option<Vec<f64>>) = if n_act == n_ret {
+            (rows_ret, None)
+        } else {
+            let r_act = rows_ret.select_local_indices(&active_rel)?;
+            let y_act: Vec<f64> = active_rel.iter().map(|&idx| y_ret[idx]).collect();
+            (r_act, Some(y_act))
+        };
+        let y_act: &[f64] = y_active_owned.as_deref().unwrap_or(y_ret);
+
+        // Uniform fast path: reuse exact unweighted mean_estimate_parts.
+        if weights_ret.is_uniform() {
+            let parts = mean_estimate_parts(y_act).map_err(|err| match err {
+                SoError::NonFiniteInput { index, .. } => SoError::NonFiniteInput {
+                    name: "y".to_owned(),
+                    index,
+                },
+                other => other,
+            })?;
+            return Self::from_owned_contributions_two_part(
+                &rows_active,
+                parts.mean,
+                parts.mean_lo,
+                parts.err_bound,
+                parts.contributions,
+                "weighted_mean",
+            );
+        }
+
+        // Equilibrated Analytic / Sampling Hájek mean and exact Taylor-linearized contributions.
+        let w_eq = weights_ret.equilibrated_active(n_ret)?;
+        let w_sum = neumaier_sum(&w_eq)?;
+        if !w_sum.is_finite() || w_sum <= 0.0 {
+            return Err(SoError::NumericalInstability(
+                "weighted_mean_estimate: equilibrated weight sum is not finite positive".to_owned(),
+            ));
+        }
+
+        // Exact constant active sample shortcut.
+        let first_y = y_act[0];
+        if y_act.iter().all(|&v| v == first_y) {
+            return Self::from_owned_contributions_two_part(
+                &rows_active,
+                first_y,
+                0.0,
+                0.0,
+                vec![0.0_f64; n_act],
+                "weighted_mean",
+            );
+        }
+
+        let mut min_y = first_y;
+        let mut max_y = first_y;
+        let mut max_abs = first_y.abs();
+        for &v in &y_act[1..] {
+            if v < min_y {
+                min_y = v;
+            }
+            if v > max_y {
+                max_y = v;
+            }
+            let av = v.abs();
+            if av > max_abs {
+                max_abs = av;
+            }
+        }
+
+        const TINY_THRESHOLD: f64 = f64::from_bits(((1023 - 900) as u64) << 52);
+        let e_py: i32 = if max_abs > 1.0e280 {
+            -512
+        } else if max_abs > 0.0 && max_abs < TINY_THRESHOLD {
+            512
+        } else {
+            0
+        };
+        let min_s = scale_by_pow2_exp(min_y, e_py);
+        let max_s = scale_by_pow2_exp(max_y, e_py);
+        let anchor = sterbenz_anchor(min_s, max_s);
+
+        let mut terms0 = Vec::with_capacity(n_act.saturating_mul(2));
+        for (&yi, &wi) in y_act.iter().zip(w_eq.iter()) {
+            let shifted = scale_by_pow2_exp(yi, e_py) - anchor;
+            let (p_hi, p_lo) = two_prod(wi, shifted);
+            terms0.push(p_hi);
+            terms0.push(p_lo);
+        }
+        let s0 = neumaier_sum(&terms0)?;
+        let m0 = s0 / w_sum;
+        if !m0.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "weighted_mean_estimate: initial weighted mean is non-finite".to_owned(),
+            ));
+        }
+
+        let mut res_hi = Vec::with_capacity(n_act);
+        let mut res_lo = Vec::with_capacity(n_act);
+        let mut corr_terms = Vec::with_capacity(n_act.saturating_mul(4));
+        for (&yi, &wi) in y_act.iter().zip(w_eq.iter()) {
+            let shifted = scale_by_pow2_exp(yi, e_py) - anchor;
+            let (hi, lo) = two_sum(shifted, -m0);
+            if !hi.is_finite() || !lo.is_finite() {
+                return Err(SoError::NumericalInstability(
+                    "weighted_mean_estimate: residual split overflowed".to_owned(),
+                ));
+            }
+            res_hi.push(hi);
+            res_lo.push(lo);
+            let (ph1, pl1) = two_prod(wi, hi);
+            let (ph2, pl2) = two_prod(wi, lo);
+            corr_terms.push(ph1);
+            corr_terms.push(pl1);
+            corr_terms.push(ph2);
+            corr_terms.push(pl2);
+        }
+        let corr_sum = neumaier_sum(&corr_terms)?;
+        let delta = corr_sum / w_sum;
+        if !delta.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "weighted_mean_estimate: refined mean correction is non-finite".to_owned(),
+            ));
+        }
+
+        let ((s1_hi, s1_lo), e1) = dd_add_with_err(anchor, 0.0, m0, 0.0)?;
+        let ((ms_hi, ms_lo), e2) = dd_add_with_err(s1_hi, s1_lo, delta, 0.0)?;
+        let mu_hi = scale_by_pow2_exp(ms_hi, -e_py);
+        let mut mu_lo = scale_by_pow2_exp(ms_lo, -e_py);
+        let raw_delta_err = 4.0 * f64::EPSILON * delta.abs();
+        let mut err_bound = scale_by_pow2_exp(e1 + e2 + raw_delta_err, -e_py);
+        if (ms_lo != 0.0 && mu_lo == 0.0) || (delta != 0.0 && raw_delta_err == 0.0) {
+            err_bound += f64::from_bits(1);
+        }
+        if !mu_hi.is_finite() || !mu_lo.is_finite() || !err_bound.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "weighted_mean_estimate: weighted mean is non-finite".to_owned(),
+            ));
+        }
+        if mu_hi == 0.0 {
+            mu_lo = 0.0;
+        }
+
+        let (md, ed) = frexp_f64(w_sum);
+        let mut contribs = Vec::with_capacity(n_act);
+        for i in 0..n_act {
+            let r_scaled = neumaier_sum(&[res_hi[i], res_lo[i], -delta])?;
+            if r_scaled == 0.0 {
+                contribs.push(0.0);
+                continue;
+            }
+            let (mw, ew) = frexp_f64(w_eq[i]);
+            let (mr, er) = frexp_f64(r_scaled);
+            let c = scale_by_pow2_exp((mw * mr) / md, (ew + er - e_py) - ed);
+            if !c.is_finite() || c == 0.0 {
+                return Err(SoError::NumericalInstability(format!(
+                    "weighted_mean_estimate: nonzero contribution not representable at active index {i}"
+                )));
+            }
+            contribs.push(c);
+        }
+
+        Self::from_owned_contributions_two_part(
+            &rows_active,
+            mu_hi,
+            mu_lo,
+            err_bound,
+            contribs,
+            "weighted_mean",
+        )
+    }
+
     /// Compute pointwise first-order normal inference under `request`.
     ///
     /// # Errors
@@ -2493,5 +2798,349 @@ impl Estimate {
     #[inline]
     pub(crate) fn support(&self) -> &Support {
         self.inner.support()
+    }
+}
+
+#[cfg(test)]
+mod weighted_mean_tests {
+    use super::*;
+    use crate::{InferenceRequest, InferenceStatus, InferenceVcov, Sample, weighted_mean_estimate};
+
+    #[test]
+    fn hajek_weighted_mean_hc0_cr0_scale_and_dead_row_invariance() {
+        let ids = [10_i64, 20, 30, 40, 50, 60];
+        let clusters = [1_i64, 1, 2, 2, 3, 3];
+        let y = [1.2, 2.1, 2.9, 4.2, 5.1, 3.7];
+        let pw = [0.5, 1.5, 2.0, 0.8, 1.2, 1.0];
+
+        let sample = Sample::new(&ids, Some(&clusters)).unwrap();
+        let rows = sample.rows();
+        let w_samp = Weights::sampling(pw.to_vec()).unwrap();
+        let est = weighted_mean_estimate(&rows, &y, &w_samp, MissingPolicy::Raise).unwrap();
+
+        // Independent textbook Hajek mean, HC0 SE, and CR0 SE.
+        let w1: f64 = pw.iter().sum();
+        let mu_ref: f64 = y
+            .iter()
+            .zip(pw.iter())
+            .map(|(&yi, &wi)| wi * yi)
+            .sum::<f64>()
+            / w1;
+        let c_ref: Vec<f64> = y
+            .iter()
+            .zip(pw.iter())
+            .map(|(&yi, &wi)| (wi / w1) * (yi - mu_ref))
+            .collect();
+        let hc0_se_ref = c_ref.iter().map(|&c| c * c).sum::<f64>().sqrt();
+        let mut g_sums = [0.0_f64; 3];
+        for (i, &c) in c_ref.iter().enumerate() {
+            g_sums[(clusters[i] - 1) as usize] += c;
+        }
+        let cr0_se_ref = g_sums.iter().map(|&s| s * s).sum::<f64>().sqrt();
+
+        assert!((est.value() - mu_ref).abs() < 1e-14);
+        assert_eq!(est.support_len(), 6);
+        assert_eq!(est.active_clusters(), Some(3));
+        let leaf = est.leaves().next().unwrap();
+        assert!(leaf.centering_residual.abs() < 1e-15);
+        assert!(leaf.relative_centering_residual.unwrap() < 1e-14);
+
+        let hc0 = est
+            .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+            .unwrap();
+        let cr0 = est
+            .infer(&InferenceRequest::new(InferenceVcov::Cr0))
+            .unwrap();
+        assert_eq!(hc0.status, InferenceStatus::Ok);
+        assert_eq!(cr0.status, InferenceStatus::Ok);
+        assert!((hc0.std_error.unwrap() - hc0_se_ref).abs() < 1e-14);
+        assert!((cr0.std_error.unwrap() - cr0_se_ref).abs() < 1e-14);
+
+        // 0-ULP dyadic scale invariance (w -> 8.0 * w).
+        let pw_8 = Weights::sampling(pw.iter().map(|&v| v * 8.0).collect()).unwrap();
+        let est_8 = weighted_mean_estimate(&rows, &y, &pw_8, MissingPolicy::Raise).unwrap();
+        assert_eq!(est.value().to_bits(), est_8.value().to_bits());
+        assert_eq!(
+            hc0.std_error.unwrap().to_bits(),
+            est_8
+                .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+                .unwrap()
+                .std_error
+                .unwrap()
+                .to_bits()
+        );
+        assert_eq!(
+            cr0.std_error.unwrap().to_bits(),
+            est_8
+                .infer(&InferenceRequest::new(InferenceVcov::Cr0))
+                .unwrap()
+                .std_error
+                .unwrap()
+                .to_bits()
+        );
+
+        // Arbitrary positive scale invariance (w -> 7.5 * w and w -> 1e120 * w and 1e-120 * w).
+        for factor in [7.5_f64, 1e120_f64, 1e-120_f64] {
+            let w_sc = Weights::sampling(pw.iter().map(|&v| v * factor).collect()).unwrap();
+            let est_sc = weighted_mean_estimate(&rows, &y, &w_sc, MissingPolicy::Raise).unwrap();
+            assert!((est_sc.value() - est.value()).abs() <= 1e-14 * est.value().abs().max(1.0));
+            let hc_sc = est_sc
+                .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+                .unwrap()
+                .std_error
+                .unwrap();
+            let cr_sc = est_sc
+                .infer(&InferenceRequest::new(InferenceVcov::Cr0))
+                .unwrap()
+                .std_error
+                .unwrap();
+            assert!((hc_sc - hc0.std_error.unwrap()).abs() <= 1e-14);
+            assert!((cr_sc - cr0.std_error.unwrap()).abs() <= 1e-14);
+        }
+
+        // Zero-weight dead-row & dead-cluster padding invariance.
+        let ids_pad = [10_i64, 20, 30, 40, 50, 60, 70, 80];
+        let clusters_pad = [1_i64, 1, 2, 2, 3, 3, 99, 100];
+        let y_pad = [1.2, 2.1, 2.9, 4.2, 5.1, 3.7, -1.0e6, 1.0e6];
+        let pw_pad = [0.5, 1.5, 2.0, 0.8, 1.2, 1.0, 0.0, 0.0];
+        let sample_pad = Sample::new(&ids_pad, Some(&clusters_pad)).unwrap();
+        let est_pad = weighted_mean_estimate(
+            &sample_pad.rows(),
+            &y_pad,
+            &Weights::sampling(pw_pad.to_vec()).unwrap(),
+            MissingPolicy::Raise,
+        )
+        .unwrap();
+        assert_eq!(est_pad.support_len(), 6);
+        assert_eq!(est_pad.active_clusters(), Some(3));
+        assert_eq!(est_pad.value().to_bits(), est.value().to_bits());
+        assert_eq!(
+            est_pad
+                .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+                .unwrap()
+                .std_error
+                .unwrap()
+                .to_bits(),
+            hc0.std_error.unwrap().to_bits()
+        );
+        assert_eq!(
+            est_pad
+                .infer(&InferenceRequest::new(InferenceVcov::Cr0))
+                .unwrap()
+                .std_error
+                .unwrap()
+                .to_bits(),
+            cr0.std_error.unwrap().to_bits()
+        );
+        assert_eq!(est_pad.contributions()[6], 0.0);
+        assert_eq!(est_pad.contributions()[7], 0.0);
+    }
+
+    #[test]
+    fn hajek_weighted_mean_omit_composition_and_refusals() {
+        let ids = [1_i64, 2, 3, 4, 5, 6];
+        let clusters = [10_i64, 10, 20, 20, 30, 30];
+        let sample = Sample::new(&ids, Some(&clusters)).unwrap();
+        let rows = sample.rows();
+
+        // MissingPolicy::Omit drops NaN in y (row 1) and NaN in weights (row 4).
+        let y_na = [1.0, f64::NAN, 3.0, 5.0, 9.0, 7.0];
+        let w_na = Weights::Sampling(vec![1.0, 2.0, 3.0, 1.0, f64::NAN, 2.0]);
+        let est_omit = weighted_mean_estimate(&rows, &y_na, &w_na, MissingPolicy::Omit).unwrap();
+        assert_eq!(est_omit.support_len(), 4);
+        assert_eq!(est_omit.active_clusters(), Some(3));
+
+        // Matches selecting kept rows directly on the same Sample.
+        let rows_kept = sample.select(&[1, 3, 4, 6]).unwrap();
+        let est_direct = weighted_mean_estimate(
+            &rows_kept,
+            &[1.0, 3.0, 5.0, 7.0],
+            &Weights::sampling(vec![1.0, 3.0, 1.0, 2.0]).unwrap(),
+            MissingPolicy::Raise,
+        )
+        .unwrap();
+        assert_eq!(est_omit.value().to_bits(), est_direct.value().to_bits());
+        let diff = est_omit.try_sub(&est_direct).unwrap();
+        assert_eq!(diff.value(), 0.0);
+        assert!(diff.contributions().iter().all(|&c| c.abs() <= 1e-16));
+
+        // Large constant shift (+1e12) retains full two-part center and contribution accuracy.
+        let y_base = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let y_shift: Vec<f64> = y_base.iter().map(|&v| v + 1.0e12).collect();
+        let aw = Weights::analytic(vec![0.5, 1.5, 2.0, 0.8, 1.2, 1.0]).unwrap();
+        let est_base = weighted_mean_estimate(&rows, &y_base, &aw, MissingPolicy::Raise).unwrap();
+        let est_shift = weighted_mean_estimate(&rows, &y_shift, &aw, MissingPolicy::Raise).unwrap();
+        let unshifted = est_shift.try_sub_const(1.0e12).unwrap();
+        assert!((unshifted.value() - est_base.value()).abs() < 1e-13);
+        let se_base = est_base
+            .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+            .unwrap()
+            .std_error
+            .unwrap();
+        let se_shift = est_shift
+            .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+            .unwrap()
+            .std_error
+            .unwrap();
+        assert!((se_base - se_shift).abs() < 1e-13);
+
+        // Uniform parity.
+        let est_u = weighted_mean_estimate(&rows, &y_base, &Weights::Uniform, MissingPolicy::Raise)
+            .unwrap();
+        let est_u_eq = weighted_mean_estimate(
+            &rows,
+            &y_base,
+            &Weights::analytic(vec![3.0; 6]).unwrap(),
+            MissingPolicy::Raise,
+        )
+        .unwrap();
+        assert!((est_u.value() - est_u_eq.value()).abs() < 1e-15);
+
+        // Negative / refusal tests.
+        // 1. Frequency refused with UnsupportedOperation.
+        assert!(matches!(
+            weighted_mean_estimate(
+                &rows,
+                &y_base,
+                &Weights::frequency(vec![2.0, 1.0, 3.0, 1.0, 2.0, 1.0]).unwrap(),
+                MissingPolicy::Raise,
+            ),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+
+        // 2. MissingPolicy::Propagate refused with InvalidInput.
+        assert!(matches!(
+            weighted_mean_estimate(&rows, &y_base, &aw, MissingPolicy::Propagate),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        // 3. ±Inf rejected with NonFiniteInput under ALL policies (Raise, Omit, Propagate).
+        let y_inf = [1.0, f64::INFINITY, f64::NAN, 4.0, 5.0, 6.0];
+        let w_inf = Weights::Sampling(vec![1.0, 1.0, 1.0, f64::NEG_INFINITY, 1.0, 1.0]);
+        for pol in [
+            MissingPolicy::Raise,
+            MissingPolicy::Omit,
+            MissingPolicy::Propagate,
+        ] {
+            assert!(matches!(
+                weighted_mean_estimate(&rows, &y_inf, &aw, pol),
+                Err(SoError::NonFiniteInput { name, index: 1 }) if name == "y"
+            ));
+            assert!(matches!(
+                weighted_mean_estimate(&rows, &y_base, &w_inf, pol),
+                Err(SoError::NonFiniteInput { name, index: 3 }) if name == "weights"
+            ));
+        }
+
+        // 4. All-zero retained weights after Omit -> InvalidInput.
+        let y_drop_pos = [1.0, 2.0, 3.0, 4.0, 5.0, f64::NAN];
+        let w_zero_rem = Weights::Sampling(vec![0.0, 0.0, 0.0, 0.0, 0.0, 5.0]);
+        assert!(matches!(
+            weighted_mean_estimate(&rows, &y_drop_pos, &w_zero_rem, MissingPolicy::Omit),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        // 5. Fewer than 2 active units -> InsufficientObservations.
+        let w_one_act = Weights::Sampling(vec![0.0, 0.0, 2.5, 0.0, 0.0, 0.0]);
+        assert!(matches!(
+            weighted_mean_estimate(&rows, &y_base, &w_one_act, MissingPolicy::Raise),
+            Err(SoError::InsufficientObservations {
+                required: 2,
+                actual: 1,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn hajek_weighted_mean_two_prod_cancellation_and_subnormal_regressions() {
+        // S3 counterexample: w = [3*(1+2^-51), 5*(1+2^-51), 1], y = [5*2^55, -3*2^55, 9].
+        let eps = 2.0_f64.powi(-51);
+        let w_vals = [3.0 * (1.0 + eps), 5.0 * (1.0 + eps), 1.0];
+        let y_vals = [5.0 * 2.0_f64.powi(55), -3.0 * 2.0_f64.powi(55), 9.0];
+        let sample = Sample::new(&[1, 2, 3], None).unwrap();
+        let rows = sample.rows();
+        let w = Weights::analytic(w_vals.to_vec()).unwrap();
+        let est = weighted_mean_estimate(&rows, &y_vals, &w, MissingPolicy::Raise).unwrap();
+
+        let exact_num = {
+            let (p0h, p0l) = two_prod(w_vals[0], y_vals[0]);
+            let (p1h, p1l) = two_prod(w_vals[1], y_vals[1]);
+            let (p2h, p2l) = two_prod(w_vals[2], y_vals[2]);
+            neumaier_sum(&[p0h, p0l, p1h, p1l, p2h, p2l]).unwrap()
+        };
+        let exact_den = neumaier_sum(&w_vals).unwrap();
+        let exact_mu = exact_num / exact_den;
+        assert!(
+            (est.value() - exact_mu).abs() <= 1e-14,
+            "got={}, exact={exact_mu}",
+            est.value()
+        );
+        assert!(
+            (est.value() - 6.333_333_333_333_331).abs() < 1e-12,
+            "expected ~6.333333333333331, got {}",
+            est.value()
+        );
+        let leaf = est.leaves().next().unwrap();
+        assert!(leaf.relative_centering_residual.unwrap() < 1e-14);
+
+        // Multi-tier cancellation [2^100, 2^60, 1, -2^100, -2^60, 3].
+        let s6 = Sample::new(&[1, 2, 3, 4, 5, 6], None).unwrap();
+        let p100 = 2.0_f64.powi(100);
+        let p60 = 2.0_f64.powi(60);
+        let y_tier = [p100, p60, 1.0, -p100, -p60, 3.0];
+        let est_tier = weighted_mean_estimate(
+            &s6.rows(),
+            &y_tier,
+            &Weights::sampling(vec![1.0; 6]).unwrap(),
+            MissingPolicy::Raise,
+        )
+        .unwrap();
+        assert!((est_tier.value() - (4.0 / 6.0)).abs() <= 1e-15);
+
+        // Subnormal inputs (< 1e-290) scale identically with 2^512-lifted inputs.
+        let y_sub = [f64::from_bits(20), f64::from_bits(40), f64::from_bits(100)];
+        let y_up: Vec<f64> = y_sub.iter().map(|&v| scale_by_pow2_exp(v, 512)).collect();
+        let w_sub = Weights::sampling(vec![0.3, 0.7, 1.1]).unwrap();
+        let est_sub = weighted_mean_estimate(&rows, &y_sub, &w_sub, MissingPolicy::Raise).unwrap();
+        let est_up = weighted_mean_estimate(&rows, &y_up, &w_sub, MissingPolicy::Raise).unwrap();
+        assert_eq!(
+            est_sub.value().to_bits(),
+            scale_by_pow2_exp(est_up.value(), -512).to_bits()
+        );
+        for (&cs, &cu) in est_sub
+            .contributions()
+            .iter()
+            .zip(est_up.contributions().iter())
+        {
+            assert_eq!(cs.to_bits(), scale_by_pow2_exp(cu, -512).to_bits());
+        }
+
+        // Higher-mantissa subnormal (< 1e-290) also passes HC0 inference with bit-exact SE.
+        let y_sub_hi = [
+            f64::from_bits(20_u64 << 36),
+            f64::from_bits(40_u64 << 36),
+            f64::from_bits(100_u64 << 36),
+        ];
+        assert!(y_sub_hi.iter().all(|&v| v.is_subnormal()));
+        let y_up_hi: Vec<f64> = y_sub_hi
+            .iter()
+            .map(|&v| scale_by_pow2_exp(v, 512))
+            .collect();
+        let est_sub_hi =
+            weighted_mean_estimate(&rows, &y_sub_hi, &w_sub, MissingPolicy::Raise).unwrap();
+        let est_up_hi =
+            weighted_mean_estimate(&rows, &y_up_hi, &w_sub, MissingPolicy::Raise).unwrap();
+        let se_sub = est_sub_hi
+            .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+            .unwrap()
+            .std_error
+            .unwrap();
+        let se_up = est_up_hi
+            .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+            .unwrap()
+            .std_error
+            .unwrap();
+        assert_eq!(se_sub.to_bits(), scale_by_pow2_exp(se_up, -512).to_bits());
     }
 }

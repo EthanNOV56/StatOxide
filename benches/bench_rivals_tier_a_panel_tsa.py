@@ -973,8 +973,8 @@ def bench_garch_asymmetric_5k(rng: np.random.Generator) -> list[BenchRow]:
         warmup=1,
         repeats=5,
     )
-    diff_gjr = float(np.max(np.abs(r_so_gjr["params"] - r_ar_gjr.params.values)))
-    llf_gjr = abs(float(r_so_gjr["log_likelihood"]) - float(r_ar_gjr.loglikelihood))
+    diff_gjr = float(np.max(np.abs(r_so_gjr.params - r_ar_gjr.params.values)))
+    llf_gjr = abs(float(r_so_gjr.log_likelihood) - float(r_ar_gjr.loglikelihood))
 
     t_so_eg, r_so_eg = _median_ms(
         lambda: so.tsa.fit_garch(ret, mean="constant", vol="egarch", p=1, o=1, q=1, dist="normal"),
@@ -988,8 +988,8 @@ def bench_garch_asymmetric_5k(rng: np.random.Generator) -> list[BenchRow]:
         warmup=1,
         repeats=5,
     )
-    diff_eg = float(np.max(np.abs(r_so_eg["params"] - r_ar_eg.params.values)))
-    llf_eg = abs(float(r_so_eg["log_likelihood"]) - float(r_ar_eg.loglikelihood))
+    diff_eg = float(np.max(np.abs(r_so_eg.params - r_ar_eg.params.values)))
+    llf_eg = abs(float(r_so_eg.log_likelihood) - float(r_ar_eg.loglikelihood))
 
     return [
         _ok_row(

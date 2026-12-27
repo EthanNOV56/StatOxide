@@ -12,7 +12,7 @@ use numpy::{
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyFloat, PyInt};
+use pyo3::types::{PyDict, PyFloat, PyInt};
 use so_linalg::{Mat, MatRef, mat_ref_col_major, mat_ref_row_major, mat_to_row_major};
 
 use crate::so_err_to_py;
@@ -166,9 +166,34 @@ pub(crate) enum Array2F64<'py> {
     Owned(Mat<f64>),
 }
 
+/// Return `true` if `obj` is a DataFrame, Arrow table/stream, Polars LazyFrame, or Python
+/// `dict` that represents columnar tabular data rather than a numeric matrix.
+pub(crate) fn is_tabular_object(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if obj.is_instance_of::<PyDict>() {
+        return Ok(true);
+    }
+    if obj.hasattr("__arrow_c_stream__")? {
+        return Ok(true);
+    }
+    if obj.hasattr("columns")? && obj.hasattr("__getitem__")? {
+        return Ok(true);
+    }
+    if let Ok(mod_name) = obj.get_type().module()
+        && mod_name.to_str().is_ok_and(|m| m.starts_with("polars"))
+        && obj.hasattr("collect")?
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 impl<'py> Array2F64<'py> {
     /// Extract a 2D `f64` matrix from a NumPy 2D array (zero-copy for C- or Fortran-contiguous
     /// `float64`) or nested Python numeric sequences.
+    ///
+    /// Strictly rejects tabular objects (`polars.DataFrame`, `pandas.DataFrame`, `pyarrow.Table`,
+    /// Arrow C stream/array producers, and Python `dict`) so column-iterable DataFrames are never
+    /// silently transposed via `Vec<Vec<f64>>`.
     pub(crate) fn extract(obj: &Bound<'py, PyAny>) -> PyResult<Self> {
         reject_numpy_masked(obj, "matrix")?;
         if let Ok(arr) = obj.extract::<PyReadonlyArray2<'py, f64>>() {
@@ -196,6 +221,11 @@ impl<'py> Array2F64<'py> {
             let shape = arr.shape();
             let mat = Mat::from_fn(shape[0], shape[1], |i, j| f64::from(view[(i, j)]));
             return Ok(Self::Owned(mat));
+        }
+        if is_tabular_object(obj)? || obj.hasattr("__arrow_c_array__")? {
+            return Err(PyTypeError::new_err(
+                "expected a 2D numeric array/matrix, not a DataFrame, Arrow table/array, or dict; pass a 2D NumPy array or use a `*_formula` entry point",
+            ));
         }
         if let Ok(rows) = obj.extract::<Vec<Vec<f64>>>() {
             let nrows = rows.len();
@@ -550,6 +580,11 @@ pub(crate) fn extract_cluster_ways(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<u
 
 /// Extract a 2D design matrix, also accepting a 1D array as an `(n, 1)` column matrix.
 pub(crate) fn extract_design_2d<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Array2F64<'py>> {
+    if is_tabular_object(obj)? {
+        return Err(PyTypeError::new_err(
+            "expected a 1D or 2D numeric array/matrix, not a DataFrame, Arrow table, or dict; pass a NumPy array or use a `*_formula` entry point",
+        ));
+    }
     if let Ok(m) = Array2F64::extract(obj) {
         return Ok(m);
     }

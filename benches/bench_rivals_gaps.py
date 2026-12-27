@@ -318,8 +318,8 @@ def bench_randomized_pca_5k(rng: np.random.Generator) -> BenchRow:
     )
     diff = float(
         max(
-            np.max(np.abs(r_so["singular_values"] - r_sk.singular_values_)),
-            np.max(np.abs(r_so["explained_variance"] - r_sk.explained_variance_)),
+            np.max(np.abs(r_so.singular_values - r_sk.singular_values_)),
+            np.max(np.abs(r_so.explained_variance - r_sk.explained_variance_)),
         )
     )
     return _ok_row(
@@ -682,9 +682,9 @@ def bench_aft_weibull_10k(rng: np.random.Generator) -> BenchRow:
     ll_scale = float(math.exp(-float(r_ll.params_.loc[("rho_", "Intercept")])))
     diff = float(
         max(
-            abs(float(r_so["intercept"]) - ll_int),
-            np.max(np.abs(r_so["coef"] - ll_coef)),
-            abs(float(r_so["scale"]) - ll_scale),
+            abs(float(r_so.intercept) - ll_int),
+            np.max(np.abs(r_so.coef - ll_coef)),
+            abs(float(r_so.scale) - ll_scale),
         )
     )
     return _ok_row(
@@ -821,8 +821,8 @@ def bench_pca_exact_5k(rng: np.random.Generator) -> BenchRow:
     )
     diff = float(
         max(
-            np.max(np.abs(r_so["singular_values"] - r_sk.singular_values_)),
-            np.max(np.abs(r_so["explained_variance"] - r_sk.explained_variance_)),
+            np.max(np.abs(r_so.singular_values - r_sk.singular_values_)),
+            np.max(np.abs(r_so.explained_variance - r_sk.explained_variance_)),
         )
     )
     return _ok_row(

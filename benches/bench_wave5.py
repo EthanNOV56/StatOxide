@@ -92,7 +92,7 @@ def bench_cox_ph_20k(rng: np.random.Generator) -> BenchRow:
         warmup=1,
         repeats=5,
     )
-    diff = float(np.max(np.abs(r_so["coef"] - r_ll.params_.to_numpy())))
+    diff = float(np.max(np.abs(r_so.coef - r_ll.params_.to_numpy())))
     return BenchRow(
         workload="survival.fit_cox_ph Efron (N=20k, p=10)",
         oracle_name="lifelines.CoxPHFitter",

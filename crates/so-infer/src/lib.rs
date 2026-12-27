@@ -46,6 +46,24 @@ mod stage;
 mod support;
 
 pub use estimate::{Cr0Restriction, Cr0RestrictionKind, Estimate, LeafInfo};
+
+/// Construct a composable Hájek weighted mean [`Estimate`] aligned to the active retained
+/// units of `rows`.
+///
+/// Convenience entry point delegating to [`Estimate::weighted_mean`].
+///
+/// # Errors
+///
+/// Propagates all validation, missing-data, weight-kind, and numerical errors from
+/// [`Estimate::weighted_mean`].
+pub fn weighted_mean_estimate(
+    rows: &Rows,
+    y: &[f64],
+    weights: &so_core::Weights,
+    missing: so_core::MissingPolicy,
+) -> so_core::SoResult<Estimate> {
+    Estimate::weighted_mean(rows, y, weights, missing)
+}
 pub use evidence::{
     CheckOutcome, EVIDENCE_SCHEMA_VERSION, EvidenceParadigm, EvidenceReport, MethodEvidence,
     UnverifiedAssumption, VerifiedCheck,

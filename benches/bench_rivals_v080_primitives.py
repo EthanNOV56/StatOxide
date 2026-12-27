@@ -768,7 +768,7 @@ def bench_pca_and_ols_hac(rng: np.random.Generator, *, quick: bool) -> list[Benc
                     oracle_name=f"scipy.linalg.svd (RMS-scaled, {order_tag})",
                     so_stats=(so_med, so_iqr, so_min, so_rss),
                     or_stats=(or_med, or_iqr, or_min, or_rss),
-                    max_abs_diff=float(np.max(np.abs(res_so["singular_values"] - s_sp))),
+                    max_abs_diff=float(np.max(np.abs(res_so.singular_values - s_sp))),
                     note=f"k={k_pca}; max|Δsingular_values|",
                 )
             )
@@ -800,8 +800,8 @@ def bench_pca_and_ols_hac(rng: np.random.Generator, *, quick: bool) -> list[Benc
                 warmup=1,
                 repeats=repeats,
             )
-            diff_s = float(np.max(np.abs(res_so["singular_values"] - sk_fit.singular_values_)))
-            diff_ev = float(np.max(np.abs(res_so["explained_variance"] - sk_fit.explained_variance_)))
+            diff_s = float(np.max(np.abs(res_so.singular_values - sk_fit.singular_values_)))
+            diff_ev = float(np.max(np.abs(res_so.explained_variance - sk_fit.explained_variance_)))
             rows.append(
                 _ok_row(
                     workload=(
@@ -1005,6 +1005,123 @@ def bench_etable(rng: np.random.Generator, *, quick: bool) -> list[BenchRow]:
     ]
 
 
+def bench_a1c_weighted_mean_and_aft_formula(
+    rng: np.random.Generator, *, quick: bool
+) -> list[BenchRow]:
+    """Mature-rival pairs for Wave A1c callables (`weighted_mean_estimate`, `fit_aft_formula`)."""
+    rows: list[BenchRow] = []
+    repeats = 3 if quick else 5
+
+    # 1. `infer.weighted_mean_estimate` (Sampling HC0/CR0) vs `statsmodels.WLS` intercept-only
+    n_wm = 2_000 if quick else 20_000
+    n_cl = 40 if quick else 200
+    w_wm_label = f"infer.weighted_mean_estimate Sampling HC0+CR0 (N={n_wm:,})"
+    try:
+        import statsmodels.api as sm
+    except ImportError as exc:
+        rows.append(_skip_row(w_wm_label, "statsmodels.WLS (HC0+cluster)", str(exc)))
+    else:
+        ids = np.arange(1, n_wm + 1, dtype=np.int64)
+        clusters = (np.arange(n_wm, dtype=np.int64) % n_cl).astype(np.int64)
+        y_wm = 2.5 + 0.3 * (clusters % 7) + rng.standard_normal(n_wm)
+        w_wm = 0.5 + 2.0 * rng.uniform(size=n_wm)
+        ones = np.ones((n_wm, 1), dtype=np.float64)
+        samp = so.infer.sample_from_ids(ids, cluster_ids=clusters)
+
+        def _run_so_wm() -> tuple[float, float, float]:
+            est = so.infer.weighted_mean_estimate(samp, y_wm, weights=w_wm, weight_type="sampling")
+            inf_hc0 = est.infer(vcov="hc0")
+            inf_cr0 = est.infer(vcov="cr0")
+            return float(est.value), float(inf_hc0.std_error), float(inf_cr0.std_error)
+
+        def _run_sm_wm() -> tuple[float, float, float]:
+            # statsmodels.WLS(cov_type="HC0") computes (X'WX)^-1 (X'W diag(e^2) W X) (X'WX)^-1
+            # = sum_i (w_i / W1)^2 (y_i - mu_w)^2, exact Hájek Taylor variance.
+            m = sm.WLS(y_wm, ones, weights=w_wm)
+            r_hc0 = m.fit(cov_type="HC0")
+            r_cr0 = m.fit(
+                cov_type="cluster",
+                cov_kwds={"groups": clusters, "use_correction": False},
+            )
+            return float(r_hc0.params[0]), float(r_hc0.bse[0]), float(r_cr0.bse[0])
+
+        so_med, so_iqr, so_min, so_rss, (so_mu, so_hc0, so_cr0) = _measure_ms(
+            _run_so_wm,
+            warmup=1,
+            repeats=repeats,
+        )
+        or_med, or_iqr, or_min, or_rss, (sm_mu, sm_hc0, sm_cr0) = _measure_ms(
+            _run_sm_wm,
+            warmup=1,
+            repeats=repeats,
+        )
+        diff_wm = float(max(abs(so_mu - sm_mu), abs(so_hc0 - sm_hc0), abs(so_cr0 - sm_cr0)))
+        rows.append(
+            _ok_row(
+                workload=w_wm_label,
+                oracle_name="statsmodels.WLS (HC0+cluster)",
+                so_stats=(so_med, so_iqr, so_min, so_rss),
+                or_stats=(or_med, or_iqr, or_min, or_rss),
+                max_abs_diff=diff_wm,
+                note="max(|Δmean|, |ΔHC0|, |ΔCR0|)",
+            )
+        )
+
+    # 2. `survival.fit_aft_formula` Weibull vs `lifelines.WeibullAFTFitter`
+    n_aft = 1_500 if quick else 8_000
+    w_aft_label = f"survival.fit_aft_formula Weibull (N={n_aft:,}, p=5)"
+    try:
+        import pandas as pd
+        from lifelines import WeibullAFTFitter
+    except ImportError as exc:
+        rows.append(_skip_row(w_aft_label, "lifelines.WeibullAFTFitter", str(exc)))
+    else:
+        x_aft = rng.standard_normal((n_aft, 5))
+        beta_aft = np.array([0.35, -0.25, 0.20, -0.15, 0.10])
+        t_aft = np.exp(1.2 + x_aft @ beta_aft) * (rng.exponential(1.0, size=n_aft) ** 0.7)
+        e_aft = (rng.uniform(size=n_aft) < 0.75).astype(np.float64)
+        cols_aft = [f"x{j}" for j in range(5)]
+        df_aft = pd.DataFrame(x_aft, columns=cols_aft)
+        df_aft["T"] = t_aft
+        df_aft["E"] = e_aft
+        fml_aft = " + ".join(cols_aft)
+
+        so_med, so_iqr, so_min, so_rss, r_so_aft = _measure_ms(
+            lambda: so.survival.fit_aft_formula(
+                fml_aft, df_aft, time_col="T", event_col="E", family="weibull"
+            ),
+            warmup=1,
+            repeats=repeats,
+        )
+        or_med, or_iqr, or_min, or_rss, r_ll_aft = _measure_ms(
+            lambda: WeibullAFTFitter().fit(df_aft, duration_col="T", event_col="E"),
+            warmup=1,
+            repeats=repeats,
+        )
+        ll_int = float(r_ll_aft.params_.loc[("lambda_", "Intercept")])
+        ll_coef = np.array([float(r_ll_aft.params_.loc[("lambda_", c)]) for c in cols_aft])
+        ll_scale = float(math.exp(-float(r_ll_aft.params_.loc[("rho_", "Intercept")])))
+        diff_aft = float(
+            max(
+                abs(float(r_so_aft.intercept) - ll_int),
+                float(np.max(np.abs(r_so_aft.coef - ll_coef))),
+                abs(float(r_so_aft.scale) - ll_scale),
+            )
+        )
+        rows.append(
+            _ok_row(
+                workload=w_aft_label,
+                oracle_name="lifelines.WeibullAFTFitter",
+                so_stats=(so_med, so_iqr, so_min, so_rss),
+                or_stats=(or_med, or_iqr, or_min, or_rss),
+                max_abs_diff=diff_aft,
+                note="formula Weibull AFT MLE; max(|Δint|, |Δcoef|, |Δscale|)",
+            )
+        )
+
+    return rows
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Layer-2 mature-rival paired benchmarks for v0.8.0 Stage 1B/1C Tier-A primitives."
@@ -1048,6 +1165,7 @@ def main() -> None:
         *bench_linalg_primitives(rng, quick=quick),
         *bench_pca_and_ols_hac(rng, quick=quick),
         *bench_etable(rng, quick=quick),
+        *bench_a1c_weighted_mean_and_aft_formula(rng, quick=quick),
     ]
 
     if args.filter:

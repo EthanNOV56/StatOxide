@@ -7,13 +7,14 @@
 //! Independence Criterion (HSIC), QR-residualized partial correlation, and SIMD-backed
 //! covariance/correlation matrices.
 
+use std::borrow::Cow;
 use std::f64::consts::SQRT_2;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{
-    Alternative, ConfInt, HypothesisTest, SoError, SoResult, validate_finite_slice,
-    validate_positive,
+    Alternative, ConfInt, HypothesisTest, MissingPolicy, SoError, SoResult, WeightKind, Weights,
+    validate_finite_slice, validate_positive,
 };
 use so_dist::{ContinuousDist, Normal, StudentT};
 use so_linalg::{
@@ -25,8 +26,8 @@ use so_linalg::{
 use so_special::{NeumaierSum, norm_ppf};
 
 use crate::descriptive::{
-    TieMethod, equilibrated_center, quantile_sorted_unchecked, rank_data, symmetric_p_value,
-    validate_same_len_finite,
+    TieMethod, WeightedEquil, WeightedStatsConfig, equilibrated_center, quantile_sorted_unchecked,
+    rank_data, symmetric_p_value, validate_same_len_finite, weighted_center_1d_impl,
 };
 
 /// Variant of Kendall's rank correlation coefficient.
@@ -2081,6 +2082,637 @@ pub fn corr_matrix(data: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
     Ok(corr)
 }
 
+type PreparedWeighted2d<'a> = (Cow<'a, [f64]>, Cow<'a, [f64]>, Cow<'a, Weights>);
+
+/// Prepare 2-vector `(x, y, weights)` under `missing` (`Raise` zero-copy fast path; `Omit`
+/// listwise slicing; `Propagate` and `±Inf` rejected unconditionally).
+fn prepare_weighted_2d<'a>(
+    x: &'a [f64],
+    y: &'a [f64],
+    weights: &'a Weights,
+    missing: MissingPolicy,
+    context: &str,
+) -> SoResult<PreparedWeighted2d<'a>> {
+    let n_raw = x.len();
+    if y.len() != n_raw {
+        return Err(SoError::DimensionMismatch {
+            context: format!("{context} y"),
+            expected: n_raw,
+            actual: y.len(),
+        });
+    }
+    if let Some(w) = weights.as_slice()
+        && w.len() != n_raw
+    {
+        return Err(SoError::DimensionMismatch {
+            context: format!("{context} weights"),
+            expected: n_raw,
+            actual: w.len(),
+        });
+    }
+    if n_raw == 0 {
+        return Err(SoError::InsufficientObservations {
+            context: context.to_owned(),
+            required: 1,
+            actual: 0,
+        });
+    }
+    for (index, &v) in x.iter().enumerate() {
+        if v.is_infinite() {
+            return Err(SoError::NonFiniteInput {
+                name: "x".to_owned(),
+                index,
+            });
+        }
+    }
+    for (index, &v) in y.iter().enumerate() {
+        if v.is_infinite() {
+            return Err(SoError::NonFiniteInput {
+                name: "y".to_owned(),
+                index,
+            });
+        }
+    }
+    if let Some(w) = weights.as_slice() {
+        for (index, &v) in w.iter().enumerate() {
+            if v.is_infinite() {
+                return Err(SoError::NonFiniteInput {
+                    name: "weights".to_owned(),
+                    index,
+                });
+            }
+        }
+    }
+    missing.validate_for_estimation(context)?;
+
+    match missing {
+        MissingPolicy::Raise => {
+            validate_finite_slice("x", x)?;
+            validate_finite_slice("y", y)?;
+            weights.validate_len(n_raw)?;
+            Ok((Cow::Borrowed(x), Cow::Borrowed(y), Cow::Borrowed(weights)))
+        }
+        MissingPolicy::Omit => {
+            let kept_rows = match weights.as_slice() {
+                Some(w) => {
+                    missing.listwise_kept_rows(n_raw, &[("x", x), ("y", y), ("weights", w)])?
+                }
+                None => missing.listwise_kept_rows(n_raw, &[("x", x), ("y", y)])?,
+            };
+            if kept_rows.len() == n_raw {
+                weights.validate_len(n_raw)?;
+                Ok((Cow::Borrowed(x), Cow::Borrowed(y), Cow::Borrowed(weights)))
+            } else {
+                let w_sel = weights.select_rows(&kept_rows)?;
+                let x_sel: Vec<f64> = kept_rows.iter().map(|&idx| x[idx]).collect();
+                let y_sel: Vec<f64> = kept_rows.iter().map(|&idx| y[idx]).collect();
+                Ok((Cow::Owned(x_sel), Cow::Owned(y_sel), Cow::Owned(w_sel)))
+            }
+        }
+        MissingPolicy::Propagate => Err(SoError::InvalidInput(format!(
+            "{context} does not support MissingPolicy::Propagate; use MissingPolicy::Raise or MissingPolicy::Omit"
+        ))),
+    }
+}
+
+/// Scan `data` (layout-aware for both `RowMajor` and `ColMajor`) and optional `weights` for
+/// `±Inf` (rejected unconditionally under all policies) and build listwise `kept_rows` under
+/// `MissingPolicy::{Raise, Omit}`.
+fn matrix_listwise_kept_rows(
+    data: MatRef<'_, f64>,
+    weights: &Weights,
+    missing: MissingPolicy,
+    context: &str,
+) -> SoResult<Option<Vec<usize>>> {
+    let n_raw = data.nrows();
+    let p = data.ncols();
+    if p == 0 {
+        return Err(SoError::InvalidInput(format!(
+            "{context}: data must have at least one column"
+        )));
+    }
+    if let Some(w) = weights.as_slice()
+        && w.len() != n_raw
+    {
+        return Err(SoError::DimensionMismatch {
+            context: format!("{context} weights"),
+            expected: n_raw,
+            actual: w.len(),
+        });
+    }
+    if n_raw == 0 {
+        return Err(SoError::InsufficientObservations {
+            context: context.to_owned(),
+            required: 1,
+            actual: 0,
+        });
+    }
+
+    // Scan data for ±Inf unconditionally while tracking row NaN validity.
+    let mut valid = if missing == MissingPolicy::Omit {
+        vec![true; n_raw]
+    } else {
+        Vec::new()
+    };
+    let mut first_nan_idx: Option<usize> = None;
+
+    if let Some((src, row_stride)) = data.try_strided_row_major() {
+        for i in 0..n_raw {
+            let row = &src[i * row_stride..i * row_stride + p];
+            for (j, &v) in row.iter().enumerate() {
+                if v.is_infinite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: "data".to_owned(),
+                        index: i * p + j,
+                    });
+                }
+                if v.is_nan() {
+                    if missing == MissingPolicy::Omit {
+                        valid[i] = false;
+                    } else if first_nan_idx.is_none() {
+                        first_nan_idx = Some(i * p + j);
+                    }
+                }
+            }
+        }
+    } else if let Some((src, col_stride)) = data.try_strided_col_major() {
+        for j in 0..p {
+            let col = &src[j * col_stride..j * col_stride + n_raw];
+            for (i, &v) in col.iter().enumerate() {
+                if v.is_infinite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: "data".to_owned(),
+                        index: i * p + j,
+                    });
+                }
+                if v.is_nan() {
+                    if missing == MissingPolicy::Omit {
+                        valid[i] = false;
+                    } else if first_nan_idx.is_none() {
+                        first_nan_idx = Some(i * p + j);
+                    }
+                }
+            }
+        }
+    } else {
+        for i in 0..n_raw {
+            for j in 0..p {
+                let v = data[(i, j)];
+                if v.is_infinite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: "data".to_owned(),
+                        index: i * p + j,
+                    });
+                }
+                if v.is_nan() {
+                    if missing == MissingPolicy::Omit {
+                        valid[i] = false;
+                    } else if first_nan_idx.is_none() {
+                        first_nan_idx = Some(i * p + j);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(w) = weights.as_slice() {
+        for (i, &v) in w.iter().enumerate() {
+            if v.is_infinite() {
+                return Err(SoError::NonFiniteInput {
+                    name: "weights".to_owned(),
+                    index: i,
+                });
+            }
+            if v.is_nan() && missing == MissingPolicy::Omit {
+                valid[i] = false;
+            }
+        }
+    }
+
+    missing.validate_for_estimation(context)?;
+
+    match missing {
+        MissingPolicy::Raise => {
+            if let Some(index) = first_nan_idx {
+                return Err(SoError::NonFiniteInput {
+                    name: "data".to_owned(),
+                    index,
+                });
+            }
+            weights.validate_len(n_raw)?;
+            Ok(None)
+        }
+        MissingPolicy::Omit => {
+            let kept: Vec<usize> = valid
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, ok)| ok.then_some(i))
+                .collect();
+            if kept.is_empty() {
+                return Err(SoError::InsufficientObservations {
+                    context: format!("{context} (all rows dropped by MissingPolicy::Omit)"),
+                    required: 1,
+                    actual: 0,
+                });
+            }
+            if kept.len() == n_raw {
+                weights.validate_len(n_raw)?;
+                Ok(None)
+            } else {
+                Ok(Some(kept))
+            }
+        }
+        MissingPolicy::Propagate => Err(SoError::InvalidInput(format!(
+            "{context} does not support MissingPolicy::Propagate; use MissingPolicy::Raise or MissingPolicy::Omit"
+        ))),
+    }
+}
+
+impl WeightedStatsConfig {
+    /// Compute the ADR-005 typed weighted scalar covariance
+    /// $\hat{\sigma}_{xy,w} = D_{\text{var}}(\text{ddof})^{-1} \sum_{i \in \mathcal{A}} w_i (x_i - \hat{\mu}_{x,w})(y_i - \hat{\mu}_{y,w})$
+    /// with zero heap allocations on the [`MissingPolicy::Raise`] path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`], [`SoError::InsufficientObservations`],
+    /// [`SoError::NonFiniteInput`], [`SoError::InvalidInput`], or
+    /// [`SoError::NumericalInstability`].
+    pub fn covariance(&self, x: &[f64], y: &[f64]) -> SoResult<f64> {
+        let (x_ret, y_ret, w_ret) = prepare_weighted_2d(
+            x,
+            y,
+            &self.weights,
+            self.missing,
+            "WeightedStatsConfig::covariance",
+        )?;
+        if w_ret.is_uniform() {
+            if self.ddof > 1 {
+                return Err(SoError::InvalidInput(format!(
+                    "WeightedStatsConfig::covariance: weighted variance/covariance supports ddof in {{0, 1}}, got {}",
+                    self.ddof
+                )));
+            }
+            return covariance(&x_ret, &y_ret, self.ddof);
+        }
+        let eq =
+            WeightedEquil::from_validated(&w_ret, x_ret.len(), "WeightedStatsConfig::covariance")?;
+        let denom = eq.variance_denominator(self.ddof, "WeightedStatsConfig::covariance")?;
+        let cx = weighted_center_1d_impl(
+            &x_ret,
+            eq.w1,
+            |i| eq.weight_at(&w_ret, i),
+            "WeightedStatsConfig::covariance",
+        )?;
+        if cx.is_constant {
+            return Ok(0.0);
+        }
+        let cy = weighted_center_1d_impl(
+            &y_ret,
+            eq.w1,
+            |i| eq.weight_at(&w_ret, i),
+            "WeightedStatsConfig::covariance",
+        )?;
+        if cy.is_constant {
+            return Ok(0.0);
+        }
+
+        let mut sxy = NeumaierSum::new();
+        for (i, (&xi, &yi)) in x_ret.iter().zip(y_ret.iter()).enumerate() {
+            let wt = eq.weight_at(&w_ret, i);
+            if wt > 0.0 {
+                let dx = cx.deviation_prescaled(xi);
+                let dy = cy.deviation_prescaled(yi);
+                let ux = scale_by_pow2_exp(dx, -cx.e_d);
+                let uy = scale_by_pow2_exp(dy, -cy.e_d);
+                sxy.add(wt * ux * uy);
+            }
+        }
+        let exp = (cx.e_d - cx.e_px) + (cy.e_d - cy.e_px);
+        let cov = scale_by_pow2_exp(sxy.sum() / denom, exp);
+        if !cov.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "WeightedStatsConfig::covariance overflows f64 range".to_owned(),
+            ));
+        }
+        Ok(cov)
+    }
+
+    /// Compute the ADR-005 typed weighted covariance matrix ($p \times p$) via `so-linalg`
+    /// Gram accumulation (`gram_xtx`) over power-of-two equilibrated active rows, supporting
+    /// both `RowMajor` and `ColMajor` zero-copy matrix layouts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`], [`SoError::InsufficientObservations`],
+    /// [`SoError::NonFiniteInput`], [`SoError::InvalidInput`], or
+    /// [`SoError::NumericalInstability`].
+    pub fn cov_matrix(&self, data: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+        let kept_opt = matrix_listwise_kept_rows(
+            data,
+            &self.weights,
+            self.missing,
+            "WeightedStatsConfig::cov_matrix",
+        )?;
+        let p = data.ncols();
+        if self.ddof > 1 {
+            return Err(SoError::InvalidInput(format!(
+                "WeightedStatsConfig::cov_matrix: weighted variance/covariance supports ddof in {{0, 1}}, got {}",
+                self.ddof
+            )));
+        }
+
+        // Fast path for Uniform weights (delegate directly to tiled SIMD `cov_matrix`).
+        if self.weights.is_uniform() {
+            return match kept_opt {
+                None => cov_matrix(data, self.ddof),
+                Some(kept) => {
+                    let x_sub = Mat::from_fn(kept.len(), p, |r, c| data[(kept[r], c)]);
+                    cov_matrix(x_sub.as_ref(), self.ddof)
+                }
+            };
+        }
+
+        let w_ret: Cow<'_, Weights> = match &kept_opt {
+            None => Cow::Borrowed(&self.weights),
+            Some(kept) => Cow::Owned(self.weights.select_rows(kept)?),
+        };
+        let n_ret = kept_opt.as_ref().map_or(data.nrows(), Vec::len);
+        let eq = WeightedEquil::from_validated(&w_ret, n_ret, "WeightedStatsConfig::cov_matrix")?;
+        let denom = eq.variance_denominator(self.ddof, "WeightedStatsConfig::cov_matrix")?;
+
+        let active_rel = w_ret.active_indices(n_ret);
+        let n_act = active_rel.len();
+        let active_raw: Vec<usize> = match &kept_opt {
+            None => active_rel.clone(),
+            Some(kept) => active_rel.iter().map(|&r| kept[r]).collect(),
+        };
+        let sqrt_w: Vec<f64> = active_rel
+            .iter()
+            .map(|&r| eq.weight_at(&w_ret, r).sqrt())
+            .collect();
+
+        let mut b_mat = Mat::<f64>::zeros(n_act, p);
+        let mut is_const = vec![false; p];
+        let mut col_exp = vec![0_i32; p];
+        let mut col_buf = vec![0.0_f64; n_act];
+        let mut any_non_const = false;
+
+        for j in 0..p {
+            for (a, &raw_i) in active_raw.iter().enumerate() {
+                col_buf[a] = data[(raw_i, j)];
+            }
+            let c = weighted_center_1d_impl(
+                &col_buf,
+                eq.w1,
+                |a| eq.weight_at(&w_ret, active_rel[a]),
+                "WeightedStatsConfig::cov_matrix",
+            )?;
+            if c.is_constant {
+                is_const[j] = true;
+                continue;
+            }
+            any_non_const = true;
+            col_exp[j] = c.e_d - c.e_px;
+            for (a, (&v, &sw)) in col_buf.iter().zip(sqrt_w.iter()).enumerate() {
+                let d = c.deviation_prescaled(v);
+                b_mat[(a, j)] = sw * scale_by_pow2_exp(d, -c.e_d);
+            }
+        }
+
+        if !any_non_const {
+            return Ok(Mat::<f64>::zeros(p, p));
+        }
+
+        let gram = safe_cov_gram_xtx(b_mat.as_ref(), None)?;
+        let inv_denom = 1.0 / denom;
+        let mut cov = Mat::<f64>::zeros(p, p);
+        for j in 0..p {
+            if is_const[j] {
+                continue;
+            }
+            for i in j..p {
+                if is_const[i] {
+                    continue;
+                }
+                let val = scale_by_pow2_exp(gram[(i, j)] * inv_denom, col_exp[i] + col_exp[j]);
+                if !val.is_finite() {
+                    return Err(SoError::NumericalInstability(
+                        "WeightedStatsConfig::cov_matrix: covariance overflows f64 range"
+                            .to_owned(),
+                    ));
+                }
+                cov[(i, j)] = val;
+                cov[(j, i)] = val;
+            }
+        }
+        Ok(cov)
+    }
+
+    /// Compute the ADR-005 typed weighted Pearson correlation matrix ($p \times p$) via
+    /// `so-linalg::gram_xtx`, invariant to positive weight scaling (`Analytic`/`Sampling`)
+    /// and matching row-expanded `corr_matrix` under `Frequency`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`], [`SoError::InsufficientObservations`],
+    /// [`SoError::NonFiniteInput`], [`SoError::InvalidInput`] (including any zero-variance
+    /// active column), or [`SoError::NumericalInstability`].
+    pub fn corr_matrix(&self, data: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+        let kept_opt = matrix_listwise_kept_rows(
+            data,
+            &self.weights,
+            self.missing,
+            "WeightedStatsConfig::corr_matrix",
+        )?;
+        let p = data.ncols();
+        if self.weights.is_uniform() {
+            return match kept_opt {
+                None => corr_matrix(data),
+                Some(kept) => {
+                    let x_sub = Mat::from_fn(kept.len(), p, |r, c| data[(kept[r], c)]);
+                    corr_matrix(x_sub.as_ref())
+                }
+            };
+        }
+
+        let w_ret: Cow<'_, Weights> = match &kept_opt {
+            None => Cow::Borrowed(&self.weights),
+            Some(kept) => Cow::Owned(self.weights.select_rows(kept)?),
+        };
+        let n_ret = kept_opt.as_ref().map_or(data.nrows(), Vec::len);
+        let eq = WeightedEquil::from_validated(&w_ret, n_ret, "WeightedStatsConfig::corr_matrix")?;
+        // Require at least 2 effective observations (and >= 2 active observations for non-trivial corr).
+        let _ = eq.variance_denominator(1, "WeightedStatsConfig::corr_matrix")?;
+
+        let active_rel = w_ret.active_indices(n_ret);
+        let n_act = active_rel.len();
+        let active_raw: Vec<usize> = match &kept_opt {
+            None => active_rel.clone(),
+            Some(kept) => active_rel.iter().map(|&r| kept[r]).collect(),
+        };
+        let sqrt_w: Vec<f64> = active_rel
+            .iter()
+            .map(|&r| eq.weight_at(&w_ret, r).sqrt())
+            .collect();
+
+        let mut z = Mat::<f64>::zeros(n_act, p);
+        let mut col_buf = vec![0.0_f64; n_act];
+        let mut scaled_col = vec![0.0_f64; n_act];
+        for j in 0..p {
+            for (a, &raw_i) in active_raw.iter().enumerate() {
+                col_buf[a] = data[(raw_i, j)];
+            }
+            let c = weighted_center_1d_impl(
+                &col_buf,
+                eq.w1,
+                |a| eq.weight_at(&w_ret, active_rel[a]),
+                "WeightedStatsConfig::corr_matrix",
+            )?;
+            if c.is_constant {
+                return Err(SoError::InvalidInput(format!(
+                    "WeightedStatsConfig::corr_matrix: column {j} has zero active variance"
+                )));
+            }
+            for (a, (&v, &sw)) in col_buf.iter().zip(sqrt_w.iter()).enumerate() {
+                let d = c.deviation_prescaled(v);
+                scaled_col[a] = sw * scale_by_pow2_exp(d, -c.e_d);
+            }
+            let norm = l2_norm(&scaled_col);
+            if norm <= 0.0 || !norm.is_finite() {
+                return Err(SoError::InvalidInput(format!(
+                    "WeightedStatsConfig::corr_matrix: column {j} has zero active variance"
+                )));
+            }
+            let inv_norm = 1.0 / norm;
+            for (a, &val) in scaled_col.iter().enumerate() {
+                z[(a, j)] = val * inv_norm;
+            }
+        }
+
+        let mut corr = gram_xtx(z.as_ref())?;
+        for j in 0..p {
+            corr[(j, j)] = 1.0;
+            for i in (j + 1)..p {
+                let r = corr[(i, j)].clamp(-1.0, 1.0);
+                corr[(i, j)] = r;
+                corr[(j, i)] = r;
+            }
+        }
+        Ok(corr)
+    }
+
+    /// Classical weighted Pearson correlation Student-$t$ test supporting `Uniform`,
+    /// `Frequency` (exact row-replication DoF $N_f - 2$), and `Analytic` ($\text{df} = n_{\text{act}} - 2$).
+    ///
+    /// Explicitly refuses [`Weights::Sampling`] with [`SoError::UnsupportedOperation`] per
+    /// ADR-005 §1.2D.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::UnsupportedOperation`] if `self.weights` is [`Weights::Sampling`],
+    /// or propagates missing-data, validation, and zero-variance errors.
+    pub fn pearson_r(&self, x: &[f64], y: &[f64], alt: Alternative) -> SoResult<HypothesisTest> {
+        if matches!(self.weights, Weights::Sampling(_)) {
+            return Err(SoError::UnsupportedOperation(
+                "pearson_r does not support Weights::Sampling (classical Student-t correlation test assumes i.i.d. sampling)"
+                    .to_owned(),
+            ));
+        }
+        let (x_ret, y_ret, w_ret) = prepare_weighted_2d(
+            x,
+            y,
+            &self.weights,
+            self.missing,
+            "WeightedStatsConfig::pearson_r",
+        )?;
+        if w_ret.is_uniform() {
+            return pearson_r(&x_ret, &y_ret, alt);
+        }
+        let eq =
+            WeightedEquil::from_validated(&w_ret, x_ret.len(), "WeightedStatsConfig::pearson_r")?;
+        let n_df_base = match eq.kind {
+            WeightKind::Uniform => eq.n_ret as f64,
+            WeightKind::Frequency => eq.n_eff,
+            WeightKind::Analytic => eq.n_act as f64,
+            WeightKind::Sampling => {
+                return Err(SoError::UnsupportedOperation(
+                    "pearson_r does not support Weights::Sampling".to_owned(),
+                ));
+            }
+        };
+        if n_df_base < 3.0 {
+            return Err(SoError::InsufficientObservations {
+                context: "WeightedStatsConfig::pearson_r".to_owned(),
+                required: 3,
+                actual: n_df_base as usize,
+            });
+        }
+        let cx = weighted_center_1d_impl(
+            &x_ret,
+            eq.w1,
+            |i| eq.weight_at(&w_ret, i),
+            "WeightedStatsConfig::pearson_r",
+        )?;
+        if cx.is_constant {
+            return Err(SoError::InvalidInput(
+                "WeightedStatsConfig::pearson_r: correlation is undefined when x is constant across active observations"
+                    .to_owned(),
+            ));
+        }
+        let cy = weighted_center_1d_impl(
+            &y_ret,
+            eq.w1,
+            |i| eq.weight_at(&w_ret, i),
+            "WeightedStatsConfig::pearson_r",
+        )?;
+        if cy.is_constant {
+            return Err(SoError::InvalidInput(
+                "WeightedStatsConfig::pearson_r: correlation is undefined when y is constant across active observations"
+                    .to_owned(),
+            ));
+        }
+        let mut sxx = NeumaierSum::new();
+        let mut syy = NeumaierSum::new();
+        let mut sxy = NeumaierSum::new();
+        for (i, (&xi, &yi)) in x_ret.iter().zip(y_ret.iter()).enumerate() {
+            let wt = eq.weight_at(&w_ret, i);
+            if wt > 0.0 {
+                let dx = cx.deviation_prescaled(xi);
+                let dy = cy.deviation_prescaled(yi);
+                let ux = scale_by_pow2_exp(dx, -cx.e_d);
+                let uy = scale_by_pow2_exp(dy, -cy.e_d);
+                sxx.add(wt * ux * ux);
+                syy.add(wt * uy * uy);
+                sxy.add(wt * ux * uy);
+            }
+        }
+        let vx = sxx.sum();
+        let vy = syy.sum();
+        if vx <= 0.0 || vy <= 0.0 {
+            return Err(SoError::InvalidInput(
+                "WeightedStatsConfig::pearson_r: correlation is undefined when an input slice is constant"
+                    .to_owned(),
+            ));
+        }
+        let r = corr_ratio(sxy.sum(), vx, vy);
+        let df = n_df_base - 2.0;
+        let p_value = correlation_t_p_value(r, df, alt)?;
+        let conf_int = fisher_z_ci(r, n_df_base - 3.0, alt)?;
+
+        Ok(HypothesisTest {
+            test_name: "Pearson correlation".to_owned(),
+            statistic: r,
+            p_value,
+            df: Some(df),
+            alternative: alt,
+            estimate: Some(r),
+            null_value: Some(0.0),
+            conf_int,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use so_core::SoRng;
@@ -2605,6 +3237,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::panic_in_result_fn,
+        reason = "test uses `?` for fixture setup alongside assertions"
+    )]
     fn cov_matrix_tiled_c_f_parity_shifts_and_extreme_scales() -> SoResult<()> {
         let mut rng = SoRng::seed(20_265);
         let n = 2_400usize;
@@ -2764,6 +3400,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::panic_in_result_fn,
+        reason = "test uses `?` for fixture setup alongside assertions"
+    )]
     fn cov_and_corr_matrix_row_major_col_major_parity() -> SoResult<()> {
         let n = 64usize;
         let p = 5usize;
@@ -2828,5 +3468,205 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn adr005_weighted_covariance_cov_matrix_corr_matrix_and_refusals() {
+        // 6-row fixture where row 5 is a dead zero-weight extreme outlier.
+        let rows_raw = [
+            1.0, 2.5, -0.5, //
+            2.0, 4.1, 0.8, //
+            3.0, 5.9, 1.2, //
+            4.0, 8.2, -1.1, //
+            5.0, 9.8, 2.4, //
+            999.0, -999.0, 500.0,
+        ];
+        let n = 6usize;
+        let p = 3usize;
+        let x_rm = mat_ref_row_major(&rows_raw, n, p).unwrap();
+        let mut col_raw = vec![0.0_f64; n * p];
+        for j in 0..p {
+            for i in 0..n {
+                col_raw[j * n + i] = rows_raw[i * p + j];
+            }
+        }
+        let x_cm = mat_ref_col_major(&col_raw, n, p).unwrap();
+
+        let fw = [2.0, 1.0, 3.0, 2.0, 1.0, 0.0];
+        let aw = [0.5, 1.5, 2.0, 0.8, 1.2, 0.0];
+        let pw = [1.5, 0.7, 2.2, 1.1, 0.9, 0.0];
+
+        // 1. Frequency exact row-replication identity for cov_matrix, corr_matrix, covariance, pearson_r.
+        let mut exp_rows = Vec::new();
+        for i in 0..n {
+            for _ in 0..(fw[i] as usize) {
+                for j in 0..p {
+                    exp_rows.push(rows_raw[i * p + j]);
+                }
+            }
+        }
+        let n_exp = exp_rows.len() / p;
+        let x_exp = mat_ref_row_major(&exp_rows, n_exp, p).unwrap();
+        for ddof in [0usize, 1] {
+            let cfg_f = WeightedStatsConfig::new()
+                .with_weights(Weights::frequency(fw.to_vec()).unwrap())
+                .with_ddof(ddof);
+            let cov_f_rm = cfg_f.cov_matrix(x_rm).unwrap();
+            let cov_f_cm = cfg_f.cov_matrix(x_cm).unwrap();
+            let cov_exp = cov_matrix(x_exp, ddof).unwrap();
+            for a in 0..p {
+                for b in 0..p {
+                    assert!((cov_f_rm[(a, b)] - cov_exp[(a, b)]).abs() < 1e-13);
+                    assert!((cov_f_cm[(a, b)] - cov_exp[(a, b)]).abs() < 1e-13);
+                }
+            }
+            // Scalar covariance matches matrix off-diagonal.
+            let c0: Vec<f64> = (0..n).map(|i| x_rm[(i, 0)]).collect();
+            let c1: Vec<f64> = (0..n).map(|i| x_rm[(i, 1)]).collect();
+            assert!((cfg_f.covariance(&c0, &c1).unwrap() - cov_exp[(0, 1)]).abs() < 1e-13);
+        }
+        let cfg_f1 =
+            WeightedStatsConfig::new().with_weights(Weights::frequency(fw.to_vec()).unwrap());
+        let corr_f = cfg_f1.corr_matrix(x_rm).unwrap();
+        let corr_exp = corr_matrix(x_exp).unwrap();
+        for a in 0..p {
+            for b in 0..p {
+                assert!((corr_f[(a, b)] - corr_exp[(a, b)]).abs() < 1e-13);
+            }
+        }
+        let c0: Vec<f64> = (0..n).map(|i| x_rm[(i, 0)]).collect();
+        let c2: Vec<f64> = (0..n).map(|i| x_rm[(i, 2)]).collect();
+        let e0: Vec<f64> = (0..n_exp).map(|i| x_exp[(i, 0)]).collect();
+        let e2: Vec<f64> = (0..n_exp).map(|i| x_exp[(i, 2)]).collect();
+        let pr_f = cfg_f1.pearson_r(&c0, &c2, Alternative::TwoSided).unwrap();
+        let pr_e = pearson_r(&e0, &e2, Alternative::TwoSided).unwrap();
+        assert_eq!(pr_f.df, pr_e.df);
+        assert!((pr_f.statistic - pr_e.statistic).abs() < 1e-13);
+        assert!((pr_f.p_value - pr_e.p_value).abs() < 1e-13);
+
+        // 2. Analytic & Sampling: RowMajor == ColMajor, diagonal == variance, scale invariance.
+        for kind_is_sampling in [false, true] {
+            let base_w = if kind_is_sampling {
+                Weights::sampling(pw.to_vec()).unwrap()
+            } else {
+                Weights::analytic(aw.to_vec()).unwrap()
+            };
+            let cfg_base = WeightedStatsConfig::new().with_weights(base_w);
+            let cov_rm = cfg_base.cov_matrix(x_rm).unwrap();
+            let cov_cm = cfg_base.cov_matrix(x_cm).unwrap();
+            for a in 0..p {
+                let col_a: Vec<f64> = (0..n).map(|i| x_rm[(i, a)]).collect();
+                assert!((cov_rm[(a, a)] - cfg_base.variance(&col_a).unwrap()).abs() < 1e-13);
+                for b in 0..p {
+                    assert!((cov_rm[(a, b)] - cov_cm[(a, b)]).abs() < 1e-13);
+                }
+            }
+
+            // 0-ULP dyadic 8.0 * w invariance and < 1e-13 invariance for 7.5 * w, 1e120 * w.
+            let w_raw = if kind_is_sampling { &pw } else { &aw };
+            for &factor in &[8.0_f64, 7.5, 1e120] {
+                let ws: Vec<f64> = w_raw.iter().map(|&v| v * factor).collect();
+                let w_sc = if kind_is_sampling {
+                    Weights::sampling(ws).unwrap()
+                } else {
+                    Weights::analytic(ws).unwrap()
+                };
+                let cov_sc = WeightedStatsConfig::new()
+                    .with_weights(w_sc)
+                    .cov_matrix(x_rm)
+                    .unwrap();
+                for a in 0..p {
+                    for b in 0..p {
+                        if factor == 8.0 {
+                            assert_eq!(cov_sc[(a, b)].to_bits(), cov_rm[(a, b)].to_bits());
+                        } else {
+                            assert!((cov_sc[(a, b)] - cov_rm[(a, b)]).abs() < 1e-13);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. MissingPolicy::Omit drops NaN rows in matrix and weights cleanly.
+        let mut na_rows = rows_raw.to_vec();
+        na_rows[p + 1] = f64::NAN; // drop row 1
+        let x_na = mat_ref_row_major(&na_rows, n, p).unwrap();
+        let cov_omit = WeightedStatsConfig::new()
+            .with_weights(Weights::analytic(aw.to_vec()).unwrap())
+            .with_missing(MissingPolicy::Omit)
+            .cov_matrix(x_na)
+            .unwrap();
+        let clean_rows: Vec<f64> = [0usize, 2, 3, 4, 5]
+            .iter()
+            .flat_map(|&r| &rows_raw[r * p..(r + 1) * p])
+            .copied()
+            .collect();
+        let clean_aw = vec![aw[0], aw[2], aw[3], aw[4], aw[5]];
+        let cov_clean = WeightedStatsConfig::new()
+            .with_weights(Weights::analytic(clean_aw).unwrap())
+            .cov_matrix(mat_ref_row_major(&clean_rows, 5, p).unwrap())
+            .unwrap();
+        for a in 0..p {
+            for b in 0..p {
+                assert_eq!(cov_omit[(a, b)].to_bits(), cov_clean[(a, b)].to_bits());
+            }
+        }
+
+        // 4. Mandatory refusals:
+        //    - Sampling on pearson_r -> UnsupportedOperation
+        let cfg_samp =
+            WeightedStatsConfig::new().with_weights(Weights::sampling(pw.to_vec()).unwrap());
+        assert!(matches!(
+            cfg_samp.pearson_r(&c0, &c2, Alternative::TwoSided),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+        //    - ±Inf rejected under Omit and Propagate
+        let mut inf_rows = rows_raw.to_vec();
+        inf_rows[2 * p] = f64::NEG_INFINITY;
+        let x_inf = mat_ref_row_major(&inf_rows, n, p).unwrap();
+        for pol in [
+            MissingPolicy::Raise,
+            MissingPolicy::Omit,
+            MissingPolicy::Propagate,
+        ] {
+            assert!(matches!(
+                WeightedStatsConfig::new()
+                    .with_weights(Weights::analytic(aw.to_vec()).unwrap())
+                    .with_missing(pol)
+                    .cov_matrix(x_inf),
+                Err(SoError::NonFiniteInput { .. })
+            ));
+        }
+        //    - Propagate rejected with InvalidInput
+        assert!(matches!(
+            WeightedStatsConfig::new()
+                .with_missing(MissingPolicy::Propagate)
+                .cov_matrix(x_rm),
+            Err(SoError::InvalidInput(_))
+        ));
+
+        // 5. Subnormal (< 1e-290) corr_matrix and pearson_r preserve exact lifted correlation (0 distortion).
+        let x_sub = [f64::from_bits(20), f64::from_bits(40), f64::from_bits(100)];
+        let y_sub = [f64::from_bits(30), f64::from_bits(90), f64::from_bits(60)];
+        let w_sub = [0.3, 0.7, 1.1];
+        let x_up: Vec<f64> = x_sub.iter().map(|&v| scale_by_pow2_exp(v, 512)).collect();
+        let y_up: Vec<f64> = y_sub.iter().map(|&v| scale_by_pow2_exp(v, 512)).collect();
+        let cfg_sub =
+            WeightedStatsConfig::new().with_weights(Weights::analytic(w_sub.to_vec()).unwrap());
+        let r_sub = cfg_sub
+            .pearson_r(&x_sub, &y_sub, Alternative::TwoSided)
+            .unwrap()
+            .statistic;
+        let r_up = cfg_sub
+            .pearson_r(&x_up, &y_up, Alternative::TwoSided)
+            .unwrap()
+            .statistic;
+        assert_eq!(r_sub.to_bits(), r_up.to_bits());
+
+        let m_sub = Mat::from_fn(3, 2, |i, j| if j == 0 { x_sub[i] } else { y_sub[i] });
+        let m_up = Mat::from_fn(3, 2, |i, j| if j == 0 { x_up[i] } else { y_up[i] });
+        let cm_sub = cfg_sub.corr_matrix(m_sub.as_ref()).unwrap();
+        let cm_up = cfg_sub.corr_matrix(m_up.as_ref()).unwrap();
+        assert_eq!(cm_sub[(0, 1)].to_bits(), cm_up[(0, 1)].to_bits());
     }
 }

@@ -1027,7 +1027,7 @@ def _bench_cox_and_cindex(rng: np.random.Generator, *, quick: bool) -> list[Benc
         warmup=1,
         repeats=so_rep,
     )
-    so_coef = np.asarray(r_so_cox["coef"], dtype=np.float64)
+    so_coef = np.asarray(r_so_cox.coef, dtype=np.float64)
 
     t_sk_cox, r_sk_cox = _measure_ms(
         lambda: CoxPHSurvivalAnalysis(alpha=0.0, ties="breslow", tol=1e-9, n_iter=100).fit(

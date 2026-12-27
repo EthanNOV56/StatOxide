@@ -9,23 +9,28 @@
 //! - [`FactorAnalysis`]: Jöreskog profiled ML, PAF, and MinRes with Varimax, Promax, and Oblimin rotations
 //! - [`Cca`]: Regularized Canonical Correlation Analysis via whitened SVD + Wilks' $\Lambda$ Rao $F$-tests
 
+use std::borrow::Cow;
 use std::f64::consts::PI;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use so_core::{SoError, SoResult, SoRng, validate_non_negative, validate_positive};
+use so_core::{
+    MissingPolicy, SoError, SoResult, SoRng, WeightKind, Weights, validate_non_negative,
+    validate_positive,
+};
 use so_dist::{ChiSquared, ContinuousDist, FisherF};
 use so_linalg::{
     CholeskySolver, L2NormAccumulator, LowRankPlusDiag, LuSolver, Mat, MatMut, MatRef, Par,
     ProductWorkspace, SvdSolver, SymEigSolver, Workspace, accurate_mean_and_residuals,
-    frobenius_norm, gram_xtx, l2_norm, map_error, mat_axpy_in_place, mat_max_abs, mat_mul,
-    mat_mul_t, mat_scal_in_place, mat_sub, pow2_exponent, scale_by_pow2_exp, syrk_plus_diag_into,
-    two_sum, validate_finite_mat,
+    dd_add_with_err, frobenius_norm, gram_xtx, l2_norm, map_error, mat_axpy_in_place, mat_max_abs,
+    mat_mul, mat_mul_t, mat_scal_in_place, mat_sub, neumaier_sum, pow2_exponent, scale_by_pow2_exp,
+    sterbenz_anchor, syrk_plus_diag_into, two_prod, two_sum, validate_finite_mat,
 };
 use so_optim::{
     Bounds, CoordinateDescentConfig, DiffObjective, LbfgsConfig, OptimConfig, ScalarObjective,
     minimize_lbfgs_b, solve_elastic_net_cd,
 };
+use so_special::NeumaierSum;
 use so_stats::corr_matrix;
 
 use crate::utils::{
@@ -41,27 +46,44 @@ const fn default_true() -> bool {
     true
 }
 
+const fn default_missing_raise() -> MissingPolicy {
+    MissingPolicy::Raise
+}
+
 /// Configuration for exact thin-SVD Principal Component Analysis ([`Pca::fit_with_config`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Explicitly defaults `missing` to [`MissingPolicy::Raise`] (never deriving `Default`,
+/// which would inherit [`MissingPolicy::Propagate`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PcaConfig {
-    /// Number of principal components to retain (`None` defaults to `min(n, p)`).
+    /// Number of principal components to retain (`None` defaults to `min(n_active, p)`).
     pub n_components: Option<usize>,
     /// Whether to subtract training column means before SVD (default `true`).
     ///
-    /// When `true`, exact constant columns are zeroed identically (`z[:, j] = 0.0`) to prevent
-    /// floating-point rounding dust from introducing spurious singular directions.
+    /// When `true`, exact constant active columns are zeroed identically (`z_active[:, j] = 0.0`)
+    /// to prevent floating-point rounding dust from introducing spurious singular directions.
     pub center: bool,
     /// Whether to scale columns to unit sample dispersion (`ddof = 1`, default `false`).
     ///
-    /// When `center == true`, divides by sample standard deviation $\sqrt{\sum (x_{ij} - \bar{x}_j)^2 / (n - 1)}$;
-    /// when `center == false`, divides by root-mean-square $\sqrt{\sum x_{ij}^2 / (n - 1)}$
+    /// When `center == true`, divides by weighted sample standard deviation
+    /// $\sqrt{\operatorname{diag}(\hat{\Sigma}_w)}$ using ADR-005 denominator $D_{\text{var}}(1)$;
+    /// when `center == false`, divides by weighted root-mean-square
+    /// $\sqrt{\sum_{i \in \mathcal{A}} w_i x_{ij}^2 / D_{\text{var}}(1)}$
     /// (matching R `stats::prcomp(..., center = FALSE, scale. = TRUE)`).
     pub standardize: bool,
-    /// When `true`, allow `n_components <= p` even when `n < p` or `x` is rank-deficient,
+    /// When `true`, allow `n_components <= p` even when `n_active < p` or `x` is rank-deficient,
     /// zero-padding trailing components, singular values, scores, loadings, and explained variance
     /// for indices `>= r_eff` (where `r_eff` counts singular values exceeding
-    /// `max(n, p) * f64::EPSILON * sigma_0`). Default `false`.
+    /// `max(n_active, p) * f64::EPSILON * sigma_0`). Default `false`.
     pub zero_pad_rank_deficient: bool,
+    /// Typed observation weights (`Uniform`, `Frequency`, `Analytic`, or `Sampling`).
+    /// Default [`Weights::Uniform`].
+    #[serde(default)]
+    pub weights: Weights,
+    /// Missing-value handling policy (`Raise` or `Omit`; `Propagate` is rejected).
+    /// Explicitly defaults to [`MissingPolicy::Raise`].
+    #[serde(default = "default_missing_raise")]
+    pub missing: MissingPolicy,
 }
 
 impl Default for PcaConfig {
@@ -71,6 +93,8 @@ impl Default for PcaConfig {
             center: true,
             standardize: false,
             zero_pad_rank_deficient: false,
+            weights: Weights::Uniform,
+            missing: MissingPolicy::Raise,
         }
     }
 }
@@ -81,8 +105,24 @@ impl Default for PcaConfig {
 /// entry in every column is non-negative.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Pca {
-    /// Number of training observations $n$.
+    /// Number of retained training observations $n_{\text{ret}}$ (after [`MissingPolicy::Omit`]).
     pub n_obs: usize,
+    /// Raw input observation count $n_{\text{raw}}$ prior to [`MissingPolicy::Omit`].
+    #[serde(default)]
+    pub n_obs_raw: usize,
+    /// Number of strictly positive active observations $n_{\text{act}} = |\{i : w_i > 0\}|$.
+    #[serde(default)]
+    pub n_active: usize,
+    /// Effective sample size (`n_obs` for `Uniform`, $N_f$ for `Frequency`, `n_active` for `Analytic`/`Sampling`).
+    #[serde(default)]
+    pub n_eff: f64,
+    /// Observation weight semantics used in estimation.
+    #[serde(default)]
+    pub weight_kind: WeightKind,
+    /// Strictly ascending raw row indices retained when [`MissingPolicy::Omit`] dropped rows
+    /// (`None` when all input rows were retained).
+    #[serde(default)]
+    pub kept_rows: Option<Vec<usize>>,
     /// Number of input features $p$.
     pub n_features: usize,
     /// Number of retained components $K$.
@@ -92,13 +132,17 @@ pub struct Pca {
     pub center: bool,
     /// Whether columns were standardized to unit dispersion (`ddof = 1`).
     pub standardize: bool,
-    /// Training feature means $\hat{\mu} \in \mathbb{R}^p$ (`0.0` when `!center`).
+    /// Training feature means $\hat{\mu}_w \in \mathbb{R}^p$ (`0.0` when `!center`).
     pub mean: Vec<f64>,
+    /// Low-order limbs of training feature means for 106-bit centering parity across
+    /// large-offset shifts (`+1e16`) in both `scores` and [`Pca::transform`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mean_lo: Vec<f64>,
     /// Training feature scales (`1.0` when `!standardize`, sample SD/RMS when `standardize`).
     pub scale: Vec<f64>,
-    /// Retained singular values $\sigma_1 \ge \dots \ge \sigma_K \ge 0$ of centered/scaled $Z$.
+    /// Retained singular values $\sigma_1 \ge \dots \ge \sigma_K \ge 0$ scaled by $\sqrt{n_{\text{eff}} - 1}$.
     pub singular_values: Vec<f64>,
-    /// Explained variance $\lambda_k = \sigma_k^2 / (n - 1)$ per retained component.
+    /// Explained variance $\lambda_k$ (eigenvalues of $\hat{\Sigma}_w$ or $\hat{R}_w$) per retained component.
     pub explained_variance: Vec<f64>,
     /// Fraction of total variance explained by each retained component.
     pub explained_variance_ratio: Vec<f64>,
@@ -108,7 +152,8 @@ pub struct Pca {
     /// with trailing zero columns when `zero_pad_rank_deficient` is active beyond numerical rank).
     #[serde(with = "serde_mat")]
     pub components: Mat<f64>,
-    /// Principal component scores $T = Z V_K \in \mathbb{R}^{n \times K}$.
+    /// Unwhitened principal component scores $T = Z V_K \in \mathbb{R}^{n_{\text{ret}} \times K}$
+    /// (matching [`Pca::transform`] on retained rows, including zero-weight rows).
     #[serde(with = "serde_mat")]
     pub scores: Mat<f64>,
     /// Factor-style loadings $L = V_K \operatorname{diag}(\sqrt{\lambda_k}) \in \mathbb{R}^{p \times K}$.
@@ -116,24 +161,310 @@ pub struct Pca {
     pub loadings: Mat<f64>,
 }
 
-/// Preprocess design matrix `x` for [`Pca::fit_with_config`], zeroing exact constant columns
-/// identically when `center == true` so rounding dust never creates spurious singular directions.
+/// Scan `x` (layout-aware for both `RowMajor` and `ColMajor`) and optional `weights` for
+/// `±Inf` (rejected unconditionally under all policies) and build listwise `kept_rows`.
+fn pca_listwise_kept_rows(
+    x: MatRef<'_, f64>,
+    weights: &Weights,
+    missing: MissingPolicy,
+) -> SoResult<Option<Vec<usize>>> {
+    let n_raw = x.nrows();
+    let p = x.ncols();
+    if p < 1 {
+        return Err(SoError::InvalidInput(format!(
+            "Pca::fit_with_config: need at least 1 column(s), got {p}"
+        )));
+    }
+    if let Some(w) = weights.as_slice()
+        && w.len() != n_raw
+    {
+        return Err(SoError::DimensionMismatch {
+            context: "Pca::fit_with_config weights".to_owned(),
+            expected: n_raw,
+            actual: w.len(),
+        });
+    }
+    if n_raw == 0 {
+        return Err(SoError::InsufficientObservations {
+            context: "Pca::fit_with_config".to_owned(),
+            required: 2,
+            actual: 0,
+        });
+    }
+
+    let mut valid = if missing == MissingPolicy::Omit {
+        vec![true; n_raw]
+    } else {
+        Vec::new()
+    };
+    let mut first_nan_idx: Option<usize> = None;
+
+    if let Some((src, row_stride)) = x.try_strided_row_major() {
+        for i in 0..n_raw {
+            let row = &src[i * row_stride..i * row_stride + p];
+            for (j, &v) in row.iter().enumerate() {
+                if v.is_infinite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: "Pca::fit_with_config".to_owned(),
+                        index: i * p + j,
+                    });
+                }
+                if v.is_nan() {
+                    if missing == MissingPolicy::Omit {
+                        valid[i] = false;
+                    } else if first_nan_idx.is_none() {
+                        first_nan_idx = Some(i * p + j);
+                    }
+                }
+            }
+        }
+    } else if let Some((src, col_stride)) = x.try_strided_col_major() {
+        for j in 0..p {
+            let col = &src[j * col_stride..j * col_stride + n_raw];
+            for (i, &v) in col.iter().enumerate() {
+                if v.is_infinite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: "Pca::fit_with_config".to_owned(),
+                        index: i * p + j,
+                    });
+                }
+                if v.is_nan() {
+                    if missing == MissingPolicy::Omit {
+                        valid[i] = false;
+                    } else if first_nan_idx.is_none() {
+                        first_nan_idx = Some(i * p + j);
+                    }
+                }
+            }
+        }
+    } else {
+        for i in 0..n_raw {
+            for j in 0..p {
+                let v = x[(i, j)];
+                if v.is_infinite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: "Pca::fit_with_config".to_owned(),
+                        index: i * p + j,
+                    });
+                }
+                if v.is_nan() {
+                    if missing == MissingPolicy::Omit {
+                        valid[i] = false;
+                    } else if first_nan_idx.is_none() {
+                        first_nan_idx = Some(i * p + j);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(w) = weights.as_slice() {
+        for (i, &v) in w.iter().enumerate() {
+            if v.is_infinite() {
+                return Err(SoError::NonFiniteInput {
+                    name: "weights".to_owned(),
+                    index: i,
+                });
+            }
+            if v.is_nan() && missing == MissingPolicy::Omit {
+                valid[i] = false;
+            }
+        }
+    }
+
+    missing.validate_for_estimation("Pca::fit_with_config")?;
+
+    match missing {
+        MissingPolicy::Raise => {
+            if let Some(index) = first_nan_idx {
+                return Err(SoError::NonFiniteInput {
+                    name: "Pca::fit_with_config".to_owned(),
+                    index,
+                });
+            }
+            weights.validate_len(n_raw)?;
+            Ok(None)
+        }
+        MissingPolicy::Omit => {
+            let kept: Vec<usize> = valid
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, ok)| ok.then_some(i))
+                .collect();
+            if kept.is_empty() {
+                return Err(SoError::InsufficientObservations {
+                    context: "Pca::fit_with_config (all rows dropped by MissingPolicy::Omit)"
+                        .to_owned(),
+                    required: 2,
+                    actual: 0,
+                });
+            }
+            if kept.len() == n_raw {
+                weights.validate_len(n_raw)?;
+                Ok(None)
+            } else {
+                Ok(Some(kept))
+            }
+        }
+        MissingPolicy::Propagate => Err(SoError::InvalidInput(
+            "Pca::fit_with_config does not support MissingPolicy::Propagate; use MissingPolicy::Raise or MissingPolicy::Omit"
+                .to_owned(),
+        )),
+    }
+}
+
+/// Compute `(w1, d_var_1, n_eff)` from validated active equilibrated weights `w_eq` for `ddof = 1`.
+fn pca_weighted_denom_d1(
+    kind: WeightKind,
+    n_ret: usize,
+    w_eq: &[f64],
+) -> SoResult<(f64, f64, f64)> {
+    let n_act = w_eq.len();
+    match kind {
+        WeightKind::Uniform => {
+            if n_ret < 2 {
+                return Err(SoError::InsufficientObservations {
+                    context: "Pca::fit_with_config".to_owned(),
+                    required: 2,
+                    actual: n_ret,
+                });
+            }
+            let nf = n_ret as f64;
+            Ok((nf, (n_ret - 1) as f64, nf))
+        }
+        WeightKind::Frequency => {
+            let n_f: u64 = w_eq.iter().map(|&v| v as u64).sum();
+            if n_f < 2 {
+                return Err(SoError::InsufficientObservations {
+                    context: "Pca::fit_with_config".to_owned(),
+                    required: 2,
+                    actual: n_f as usize,
+                });
+            }
+            let nf = n_f as f64;
+            Ok((nf, (n_f - 1) as f64, nf))
+        }
+        WeightKind::Analytic => {
+            if n_act < 2 {
+                return Err(SoError::InsufficientObservations {
+                    context: "Pca::fit_with_config".to_owned(),
+                    required: 2,
+                    actual: n_act,
+                });
+            }
+            let mut idx_max = 0usize;
+            let mut w_max = w_eq[0];
+            let mut w1_acc = NeumaierSum::new();
+            for (a, &wt) in w_eq.iter().enumerate() {
+                w1_acc.add(wt);
+                if wt > w_max {
+                    w_max = wt;
+                    idx_max = a;
+                }
+            }
+            let w1 = w1_acc.sum();
+            let mut rem_acc = NeumaierSum::new();
+            for (a, &wt) in w_eq.iter().enumerate() {
+                if a != idx_max {
+                    rem_acc.add(wt);
+                }
+            }
+            let rem_sum = rem_acc.sum();
+            let mut rem_cross = NeumaierSum::new();
+            for (a, &wt) in w_eq.iter().enumerate() {
+                if a != idx_max {
+                    rem_cross.add(wt * (rem_sum - wt).max(0.0));
+                }
+            }
+            let d_var = ((2.0 * w_max * rem_sum) + rem_cross.sum()) / w1;
+            if !d_var.is_finite() || d_var <= 0.0 {
+                return Err(SoError::NumericalInstability(
+                    "Pca::fit_with_config: analytic variance denominator is not finite positive"
+                        .to_owned(),
+                ));
+            }
+            Ok((w1, d_var, n_act as f64))
+        }
+        WeightKind::Sampling => {
+            if n_act < 2 {
+                return Err(SoError::InsufficientObservations {
+                    context: "Pca::fit_with_config".to_owned(),
+                    required: 2,
+                    actual: n_act,
+                });
+            }
+            let mut w1_acc = NeumaierSum::new();
+            for &wt in w_eq {
+                w1_acc.add(wt);
+            }
+            let w1 = w1_acc.sum();
+            let d_var = w1 * ((n_act - 1) as f64) / (n_act as f64);
+            if !d_var.is_finite() || d_var <= 0.0 {
+                return Err(SoError::NumericalInstability(
+                    "Pca::fit_with_config: sampling variance denominator is not finite positive"
+                        .to_owned(),
+                ));
+            }
+            Ok((w1, d_var, n_act as f64))
+        }
+    }
+}
+
+/// Subnormal/tiny upscaling threshold $2^{-900}$ for PCA preprocessing.
+const PCA_TINY_THRESHOLD: f64 = f64::from_bits(((1023 - 900) as u64) << 52);
+
+/// Center (using 106-bit two-part `(mu_hi, mu_lo)`) and optionally standardize one feature
+/// entry without intermediate overflow near `±f64::MAX` or subnormal quantization below `2^-900`.
+#[inline]
+fn pca_center_entry(val: f64, mu_hi: f64, mu_lo: f64, scale: f64, standardize: bool) -> f64 {
+    if !standardize {
+        let (hi, lo) = two_sum(val, -mu_hi);
+        return hi + (lo - mu_lo);
+    }
+    let peak = val.abs().max(mu_hi.abs()).max(scale.abs());
+    let ep: i32 = if peak > 1.0e280 {
+        -512
+    } else if peak > 0.0 && peak < PCA_TINY_THRESHOLD {
+        512
+    } else {
+        0
+    };
+    let vs = scale_by_pow2_exp(val, ep);
+    let mh = scale_by_pow2_exp(mu_hi, ep);
+    let ml = scale_by_pow2_exp(mu_lo, ep);
+    let sc = scale_by_pow2_exp(scale, ep);
+    let (hi, lo) = two_sum(vs, -mh);
+    (hi + (lo - ml)) / sc
+}
+
+type PcaUniformPreprocessed = (Mat<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
+
+/// Preprocess design matrix `x` for uniform [`Pca::fit_with_config`], zeroing exact constant columns
+/// identically when `center == true` so rounding dust never creates spurious singular directions,
+/// and prescaling extreme/subnormal standardized columns to avoid `±Inf` overflow.
 fn pca_preprocess_matrix(
     x: MatRef<'_, f64>,
     center: bool,
     standardize: bool,
-) -> SoResult<(Mat<f64>, Vec<f64>, Vec<f64>)> {
+) -> SoResult<PcaUniformPreprocessed> {
     let n = x.nrows();
     let p = x.ncols();
     let denom_sqrt = ((n - 1) as f64).sqrt();
     let mut means = vec![0.0_f64; p];
+    let mut mean_lo = vec![0.0_f64; p];
     let mut scales = vec![1.0_f64; p];
     let mut z = Mat::<f64>::zeros(n, p);
     let mut col_buf = vec![0.0_f64; n];
 
     for j in 0..p {
+        let mut max_abs = 0.0_f64;
         for (i, slot) in col_buf.iter_mut().enumerate() {
-            *slot = x[(i, j)];
+            let v = x[(i, j)];
+            *slot = v;
+            let av = v.abs();
+            if av > max_abs {
+                max_abs = av;
+            }
         }
         if center {
             let first = col_buf[0];
@@ -147,18 +478,32 @@ fn pca_preprocess_matrix(
                 // Column j of `z` stays identically 0.0.
                 continue;
             }
+            let e_px: i32 = if standardize && max_abs > 1.0e280 {
+                -512
+            } else if standardize && max_abs > 0.0 && max_abs < PCA_TINY_THRESHOLD {
+                512
+            } else {
+                0
+            };
+            if e_px != 0 {
+                for slot in &mut col_buf {
+                    *slot = scale_by_pow2_exp(*slot, e_px);
+                }
+            }
             let parts = accurate_mean_and_residuals(&col_buf)?;
-            means[j] = parts.mean;
+            means[j] = scale_by_pow2_exp(parts.mean, -e_px);
+            mean_lo[j] = scale_by_pow2_exp(parts.mean_lo, -e_px);
             if standardize {
-                let sd = l2_norm(&parts.residuals) / denom_sqrt;
-                if !sd.is_finite() || sd <= 0.0 {
+                let sd_pre = l2_norm(&parts.residuals) / denom_sqrt;
+                let sd = scale_by_pow2_exp(sd_pre, -e_px);
+                if !sd_pre.is_finite() || sd_pre <= 0.0 || !sd.is_finite() || sd <= 0.0 {
                     return Err(SoError::InvalidInput(format!(
                         "Pca::fit_with_config: column {j} has zero variance and cannot be standardized"
                     )));
                 }
                 scales[j] = sd;
                 for (i, &r) in parts.residuals.iter().enumerate() {
-                    z[(i, j)] = r / sd;
+                    z[(i, j)] = r / sd_pre;
                 }
             } else {
                 for (i, &r) in parts.residuals.iter().enumerate() {
@@ -166,15 +511,28 @@ fn pca_preprocess_matrix(
                 }
             }
         } else if standardize {
-            let rms = l2_norm(&col_buf) / denom_sqrt;
-            if !rms.is_finite() || rms <= 0.0 {
+            let e_px: i32 = if max_abs > 1.0e280 {
+                -512
+            } else if max_abs > 0.0 && max_abs < PCA_TINY_THRESHOLD {
+                512
+            } else {
+                0
+            };
+            if e_px != 0 {
+                for slot in &mut col_buf {
+                    *slot = scale_by_pow2_exp(*slot, e_px);
+                }
+            }
+            let rms_pre = l2_norm(&col_buf) / denom_sqrt;
+            let rms = scale_by_pow2_exp(rms_pre, -e_px);
+            if !rms_pre.is_finite() || rms_pre <= 0.0 || !rms.is_finite() || rms <= 0.0 {
                 return Err(SoError::InvalidInput(format!(
                     "Pca::fit_with_config: column {j} has zero norm and cannot be standardized"
                 )));
             }
             scales[j] = rms;
             for (i, &v) in col_buf.iter().enumerate() {
-                z[(i, j)] = v / rms;
+                z[(i, j)] = v / rms_pre;
             }
         } else {
             for (i, &v) in col_buf.iter().enumerate() {
@@ -182,14 +540,277 @@ fn pca_preprocess_matrix(
             }
         }
     }
-    Ok((z, means, scales))
+    Ok((z, means, mean_lo, scales))
+}
+
+type PcaWeightedPreprocessed = (Mat<f64>, Mat<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
+
+/// Preprocess retained matrix rows `kept_rows` (or all rows when `None`) with active indices
+/// `active_rel` and equilibrated active weights `w_eq` for weighted PCA, returning
+/// `(z_tilde_active, z_all_retained, means, mean_lo, scales)`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal weighted PCA preprocessing shares prevalidated retained/active slices"
+)]
+fn pca_preprocess_weighted(
+    x: MatRef<'_, f64>,
+    kept_opt: Option<&[usize]>,
+    active_rel: &[usize],
+    w_eq: &[f64],
+    w1: f64,
+    d_var: f64,
+    center: bool,
+    standardize: bool,
+) -> SoResult<PcaWeightedPreprocessed> {
+    let n_ret = kept_opt.map_or(x.nrows(), |k| k.len());
+    let n_act = active_rel.len();
+    let p = x.ncols();
+    let mut means = vec![0.0_f64; p];
+    let mut mean_lo = vec![0.0_f64; p];
+    let mut scales = vec![1.0_f64; p];
+    let mut z_tilde = Mat::<f64>::zeros(n_act, p);
+    let mut z_all = Mat::<f64>::zeros(n_ret, p);
+
+    let sqrt_w_over_d: Vec<f64> = w_eq.iter().map(|&wt| (wt / d_var).sqrt()).collect();
+    let active_raw: Vec<usize> = match kept_opt {
+        None => active_rel.to_vec(),
+        Some(kept) => active_rel.iter().map(|&r| kept[r]).collect(),
+    };
+
+    let mut act_col = vec![0.0_f64; n_act];
+    for j in 0..p {
+        for (a, &raw_i) in active_raw.iter().enumerate() {
+            act_col[a] = x[(raw_i, j)];
+        }
+        if center {
+            let first = act_col[0];
+            if act_col.iter().all(|&v| v == first) {
+                means[j] = first;
+                if standardize {
+                    return Err(SoError::InvalidInput(format!(
+                        "Pca::fit_with_config: column {j} has zero active variance and cannot be standardized"
+                    )));
+                }
+                // Active rows of z_tilde stay identically 0.0; fill z_all for zero-weight rows too.
+                for r in 0..n_ret {
+                    let raw_i = kept_opt.map_or(r, |k| k[r]);
+                    let val = x[(raw_i, j)];
+                    z_all[(r, j)] = if val == first { 0.0 } else { val - first };
+                }
+                continue;
+            }
+
+            let mut min_v = first;
+            let mut max_v = first;
+            let mut max_abs = first.abs();
+            for &v in &act_col[1..] {
+                if v < min_v {
+                    min_v = v;
+                }
+                if v > max_v {
+                    max_v = v;
+                }
+                let av = v.abs();
+                if av > max_abs {
+                    max_abs = av;
+                }
+            }
+            let e_px: i32 = if max_abs > 1.0e280 {
+                -512
+            } else if max_abs > 0.0 && max_abs < PCA_TINY_THRESHOLD {
+                512
+            } else {
+                0
+            };
+            let anchor = sterbenz_anchor(
+                scale_by_pow2_exp(min_v, e_px),
+                scale_by_pow2_exp(max_v, e_px),
+            );
+
+            // Pass 1: exact two_prod with ExactAccumulator fallback on cancellation.
+            let mut s0_acc = NeumaierSum::new();
+            let mut abs0 = 0.0_f64;
+            for (&v, &wt) in act_col.iter().zip(w_eq.iter()) {
+                let shifted = scale_by_pow2_exp(v, e_px) - anchor;
+                let (p_hi, p_lo) = two_prod(wt, shifted);
+                s0_acc.add(p_hi);
+                s0_acc.add(p_lo);
+                abs0 += p_hi.abs() + p_lo.abs();
+            }
+            let s0_fast = s0_acc.sum();
+            let s0 = if !s0_fast.is_finite() || abs0 > 64.0 * s0_fast.abs() {
+                let mut terms = Vec::with_capacity(n_act.saturating_mul(2));
+                for (&v, &wt) in act_col.iter().zip(w_eq.iter()) {
+                    let shifted = scale_by_pow2_exp(v, e_px) - anchor;
+                    let (p_hi, p_lo) = two_prod(wt, shifted);
+                    terms.push(p_hi);
+                    terms.push(p_lo);
+                }
+                neumaier_sum(&terms)?
+            } else {
+                s0_fast
+            };
+            let mu0 = s0 / w1;
+
+            // Pass 2: error-free two_sum residual split + two_prod with ExactAccumulator fallback.
+            let mut s1_acc = NeumaierSum::new();
+            let mut abs1 = 0.0_f64;
+            for (&v, &wt) in act_col.iter().zip(w_eq.iter()) {
+                let shifted = scale_by_pow2_exp(v, e_px) - anchor;
+                let (r_hi, r_lo) = two_sum(shifted, -mu0);
+                let (ph1, pl1) = two_prod(wt, r_hi);
+                let (ph2, pl2) = two_prod(wt, r_lo);
+                s1_acc.add(ph1);
+                s1_acc.add(pl1);
+                s1_acc.add(ph2);
+                s1_acc.add(pl2);
+                abs1 += ph1.abs() + pl1.abs() + ph2.abs() + pl2.abs();
+            }
+            let s1_fast = s1_acc.sum();
+            let s1 = if !s1_fast.is_finite() || abs1 > 64.0 * s1_fast.abs() {
+                let mut terms = Vec::with_capacity(n_act.saturating_mul(4));
+                for (&v, &wt) in act_col.iter().zip(w_eq.iter()) {
+                    let shifted = scale_by_pow2_exp(v, e_px) - anchor;
+                    let (r_hi, r_lo) = two_sum(shifted, -mu0);
+                    let (ph1, pl1) = two_prod(wt, r_hi);
+                    let (ph2, pl2) = two_prod(wt, r_lo);
+                    terms.push(ph1);
+                    terms.push(pl1);
+                    terms.push(ph2);
+                    terms.push(pl2);
+                }
+                neumaier_sum(&terms)?
+            } else {
+                s1_fast
+            };
+            let delta_mu = s1 / w1;
+
+            let ((m_hi0, m_lo0), _) = dd_add_with_err(anchor, 0.0, mu0, 0.0)?;
+            let ((ms_hi, ms_lo), _) = dd_add_with_err(m_hi0, m_lo0, delta_mu, 0.0)?;
+            let mu = scale_by_pow2_exp(ms_hi, -e_px);
+            let mu_lo = scale_by_pow2_exp(ms_lo, -e_px);
+            if !mu.is_finite() || !mu_lo.is_finite() {
+                return Err(SoError::NumericalInstability(format!(
+                    "Pca::fit_with_config: weighted mean overflowed on column {j}"
+                )));
+            }
+            means[j] = mu;
+            mean_lo[j] = if mu == 0.0 { 0.0 } else { mu_lo };
+
+            if standardize {
+                let mut max_d = 0.0_f64;
+                for &v in &act_col {
+                    let shifted = scale_by_pow2_exp(v, e_px) - anchor;
+                    let (hi, lo) = two_sum(shifted, -mu0);
+                    let d = (hi + (lo - delta_mu)).abs();
+                    if d > max_d {
+                        max_d = d;
+                    }
+                }
+                if max_d == 0.0 || !max_d.is_finite() {
+                    return Err(SoError::InvalidInput(format!(
+                        "Pca::fit_with_config: column {j} has zero active variance and cannot be standardized"
+                    )));
+                }
+                let e_d = pow2_exponent(max_d);
+                let mut s2 = NeumaierSum::new();
+                for (&v, &wt) in act_col.iter().zip(w_eq.iter()) {
+                    let shifted = scale_by_pow2_exp(v, e_px) - anchor;
+                    let (hi, lo) = two_sum(shifted, -mu0);
+                    let d = hi + (lo - delta_mu);
+                    let u = scale_by_pow2_exp(d, -e_d);
+                    s2.add(wt * u * u);
+                }
+                let sd_prescaled = scale_by_pow2_exp((s2.sum().max(0.0) / d_var).sqrt(), e_d);
+                let sd = scale_by_pow2_exp(sd_prescaled, -e_px);
+                if !sd_prescaled.is_finite() || sd_prescaled <= 0.0 || !sd.is_finite() || sd <= 0.0
+                {
+                    return Err(SoError::InvalidInput(format!(
+                        "Pca::fit_with_config: column {j} has zero active variance and cannot be standardized"
+                    )));
+                }
+                scales[j] = sd;
+                // Divide strictly inside the `e_px`-prescaled coordinate system so `|x - mu| > f64::MAX`
+                // never overflows to ±Inf before standardization.
+                for (a, (&v, &sw)) in act_col.iter().zip(sqrt_w_over_d.iter()).enumerate() {
+                    let shifted = scale_by_pow2_exp(v, e_px) - anchor;
+                    let (hi, lo) = two_sum(shifted, -mu0);
+                    let d_pre = hi + (lo - delta_mu);
+                    z_tilde[(a, j)] = sw * (d_pre / sd_prescaled);
+                }
+                for r in 0..n_ret {
+                    let raw_i = kept_opt.map_or(r, |k| k[r]);
+                    let val = x[(raw_i, j)];
+                    let vs = scale_by_pow2_exp(val, e_px);
+                    z_all[(r, j)] = if vs.is_finite() {
+                        let shifted = vs - anchor;
+                        let (hi, lo) = two_sum(shifted, -mu0);
+                        (hi + (lo - delta_mu)) / sd_prescaled
+                    } else {
+                        pca_center_entry(val, means[j], mean_lo[j], scales[j], true)
+                    };
+                }
+            } else {
+                for (a, (&v, &sw)) in act_col.iter().zip(sqrt_w_over_d.iter()).enumerate() {
+                    let shifted = scale_by_pow2_exp(v, e_px) - anchor;
+                    let (hi, lo) = two_sum(shifted, -mu0);
+                    let d = scale_by_pow2_exp(hi + (lo - delta_mu), -e_px);
+                    z_tilde[(a, j)] = sw * d;
+                }
+                for r in 0..n_ret {
+                    let raw_i = kept_opt.map_or(r, |k| k[r]);
+                    z_all[(r, j)] =
+                        pca_center_entry(x[(raw_i, j)], means[j], mean_lo[j], 1.0, false);
+                }
+            }
+        } else if standardize {
+            let max_abs = act_col.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+            if max_abs == 0.0 || !max_abs.is_finite() {
+                return Err(SoError::InvalidInput(format!(
+                    "Pca::fit_with_config: column {j} has zero active norm and cannot be standardized"
+                )));
+            }
+            let e_s = pow2_exponent(max_abs);
+            let mut s2 = NeumaierSum::new();
+            for (&v, &wt) in act_col.iter().zip(w_eq.iter()) {
+                let u = scale_by_pow2_exp(v, -e_s);
+                s2.add(wt * u * u);
+            }
+            let rms_scaled = (s2.sum().max(0.0) / d_var).sqrt();
+            let rms = scale_by_pow2_exp(rms_scaled, e_s);
+            if !rms_scaled.is_finite() || rms_scaled <= 0.0 || !rms.is_finite() || rms <= 0.0 {
+                return Err(SoError::InvalidInput(format!(
+                    "Pca::fit_with_config: column {j} has zero active norm and cannot be standardized"
+                )));
+            }
+            scales[j] = rms;
+            for (a, (&v, &sw)) in act_col.iter().zip(sqrt_w_over_d.iter()).enumerate() {
+                z_tilde[(a, j)] = sw * (scale_by_pow2_exp(v, -e_s) / rms_scaled);
+            }
+            for r in 0..n_ret {
+                let raw_i = kept_opt.map_or(r, |k| k[r]);
+                z_all[(r, j)] = pca_center_entry(x[(raw_i, j)], 0.0, 0.0, rms, true);
+            }
+        } else {
+            for (a, (&v, &sw)) in act_col.iter().zip(sqrt_w_over_d.iter()).enumerate() {
+                z_tilde[(a, j)] = sw * v;
+            }
+            for r in 0..n_ret {
+                let raw_i = kept_opt.map_or(r, |k| k[r]);
+                z_all[(r, j)] = x[(raw_i, j)];
+            }
+        }
+    }
+
+    Ok((z_tilde, z_all, means, mean_lo, scales))
 }
 
 impl Pca {
     /// Fit exact thin-SVD PCA retaining `n_components` principal components (centered).
     ///
-    /// Delegates to [`Self::fit_with_config`] with `center = true` and
-    /// `zero_pad_rank_deficient = false`.
+    /// Delegates to [`Self::fit_with_config`] with `center = true`,
+    /// `zero_pad_rank_deficient = false`, `weights = Weights::Uniform`, and
+    /// `missing = MissingPolicy::Raise`.
     ///
     /// # Errors
     ///
@@ -204,46 +825,188 @@ impl Pca {
                 center: true,
                 standardize,
                 zero_pad_rank_deficient: false,
+                weights: Weights::Uniform,
+                missing: MissingPolicy::Raise,
             },
         )
     }
 
     /// Fit exact thin-SVD PCA with explicit [`PcaConfig`] options (`center`, `standardize`,
-    /// `n_components`, and `zero_pad_rank_deficient`).
+    /// `n_components`, `zero_pad_rank_deficient`, ADR-005 typed `weights`, and `missing`).
     ///
     /// # Errors
     ///
-    /// Returns [`SoError::InsufficientObservations`] if $n < 2$, [`SoError::InvalidInput`] if
-    /// `n_components` is out of bounds (`1..=min(n, p)` strictly, or `1..=p` when
-    /// `zero_pad_rank_deficient` is `true`) or `standardize` encounters a zero-dispersion column,
-    /// or [`SoError::NonFiniteInput`] if `x` contains non-finite values.
+    /// Returns [`SoError::DimensionMismatch`] if non-uniform weights length disagrees with
+    /// `x.nrows()`, [`SoError::InsufficientObservations`] if effective/active sample size `< 2`,
+    /// [`SoError::InvalidInput`] if `missing` is [`MissingPolicy::Propagate`], `n_components`
+    /// is out of bounds, weights violate domain rules, or `standardize` encounters a
+    /// zero-dispersion column, [`SoError::NonFiniteInput`] if `x` or `weights` contains `±Inf`
+    /// (under all policies) or `NaN` under [`MissingPolicy::Raise`], or
+    /// [`SoError::NumericalInstability`] on weight equilibration underflow.
     pub fn fit_with_config(x: MatRef<'_, f64>, config: &PcaConfig) -> SoResult<Self> {
-        validate_data_mat("Pca::fit_with_config", x, 2, 1)?;
-        let n = x.nrows();
+        let n_raw = x.nrows();
         let p = x.ncols();
+        let kept_opt = pca_listwise_kept_rows(x, &config.weights, config.missing)?;
+        let n_ret = kept_opt.as_ref().map_or(n_raw, Vec::len);
+
+        // Fast unweighted path (preserves exact legacy Uniform numerics).
+        if config.weights.is_uniform() {
+            if n_ret < 2 {
+                return Err(SoError::InsufficientObservations {
+                    context: "Pca::fit_with_config".to_owned(),
+                    required: 2,
+                    actual: n_ret,
+                });
+            }
+            let max_k = if config.zero_pad_rank_deficient {
+                p
+            } else {
+                n_ret.min(p)
+            };
+            let n_components = config.n_components.unwrap_or_else(|| n_ret.min(p));
+            if n_components == 0 || n_components > max_k {
+                return Err(SoError::InvalidInput(format!(
+                    "Pca::fit_with_config: n_components must be in 1..={max_k}, got {n_components}"
+                )));
+            }
+
+            let x_kept_owned = kept_opt
+                .as_ref()
+                .map(|kept| Mat::from_fn(kept.len(), p, |r, c| x[(kept[r], c)]));
+            let x_ref = match &x_kept_owned {
+                Some(m) => m.as_ref(),
+                None => x,
+            };
+
+            let (z, mean, mean_lo, scale) =
+                pca_preprocess_matrix(x_ref, config.center, config.standardize)?;
+            let svd = SvdSolver::factor_thin(z.as_ref())?;
+            let all_sv = svd.singular_values();
+            let denom = (n_ret - 1) as f64;
+
+            let active_rank = if config.zero_pad_rank_deficient {
+                let sigma_max = all_sv.first().copied().unwrap_or(0.0);
+                if sigma_max == 0.0 {
+                    0
+                } else {
+                    let tol = (n_ret.max(p) as f64) * f64::EPSILON * sigma_max;
+                    all_sv.iter().take_while(|&&s| s > tol).count()
+                }
+            } else {
+                all_sv.len()
+            };
+            let active_k = n_components.min(active_rank);
+
+            let total_variance: f64 = all_sv[..active_rank].iter().map(|&s| (s * s) / denom).sum();
+
+            let u_full = svd.u();
+            let v_full = svd.v();
+            let mut u_active = Mat::from_fn(n_ret, active_k, |i, j| u_full[(i, j)]);
+            let mut v_active = Mat::from_fn(p, active_k, |i, j| v_full[(i, j)]);
+            if active_k > 0 {
+                deterministic_sign_flip(&mut v_active, Some(&mut u_active));
+            }
+
+            let mut singular_values = vec![0.0_f64; n_components];
+            let mut explained_variance = vec![0.0_f64; n_components];
+            let mut explained_variance_ratio = vec![0.0_f64; n_components];
+            for j in 0..active_k {
+                let s = all_sv[j];
+                let ev = (s * s) / denom;
+                singular_values[j] = s;
+                explained_variance[j] = ev;
+                explained_variance_ratio[j] = if total_variance > 0.0 {
+                    ev / total_variance
+                } else {
+                    0.0
+                };
+            }
+
+            let components = Mat::from_fn(p, n_components, |i, j| {
+                if j < active_k { v_active[(i, j)] } else { 0.0 }
+            });
+            let scores = Mat::from_fn(n_ret, n_components, |i, j| {
+                if j < active_k {
+                    u_active[(i, j)] * singular_values[j]
+                } else {
+                    0.0
+                }
+            });
+            let loadings = Mat::from_fn(p, n_components, |i, j| {
+                if j < active_k {
+                    v_active[(i, j)] * explained_variance[j].sqrt()
+                } else {
+                    0.0
+                }
+            });
+
+            return Ok(Self {
+                n_obs: n_ret,
+                n_obs_raw: n_raw,
+                n_active: n_ret,
+                n_eff: n_ret as f64,
+                weight_kind: WeightKind::Uniform,
+                kept_rows: kept_opt,
+                n_features: p,
+                n_components,
+                center: config.center,
+                standardize: config.standardize,
+                mean,
+                mean_lo,
+                scale,
+                singular_values,
+                explained_variance,
+                explained_variance_ratio,
+                total_variance,
+                components,
+                scores,
+                loadings,
+            });
+        }
+
+        // Weighted path (Frequency / Analytic / Sampling) per ADR-005 §1.2D.
+        let weights_ret: Cow<'_, Weights> = match &kept_opt {
+            None => Cow::Borrowed(&config.weights),
+            Some(kept) => Cow::Owned(config.weights.select_rows(kept)?),
+        };
+        let weight_kind = weights_ret.kind();
+        let active_rel = weights_ret.active_indices(n_ret);
+        let n_act = active_rel.len();
+        let w_eq = weights_ret.equilibrated_active(n_ret)?;
+        let (w1, d_var, n_eff) = pca_weighted_denom_d1(weight_kind, n_ret, &w_eq)?;
+
         let max_k = if config.zero_pad_rank_deficient {
             p
         } else {
-            n.min(p)
+            n_act.min(p)
         };
-        let n_components = config.n_components.unwrap_or_else(|| n.min(p));
+        let n_components = config.n_components.unwrap_or_else(|| n_act.min(p));
         if n_components == 0 || n_components > max_k {
             return Err(SoError::InvalidInput(format!(
                 "Pca::fit_with_config: n_components must be in 1..={max_k}, got {n_components}"
             )));
         }
 
-        let (z, mean, scale) = pca_preprocess_matrix(x, config.center, config.standardize)?;
-        let svd = SvdSolver::factor_thin(z.as_ref())?;
+        let (z_tilde, z_all, mean, mean_lo, scale) = pca_preprocess_weighted(
+            x,
+            kept_opt.as_deref(),
+            &active_rel,
+            &w_eq,
+            w1,
+            d_var,
+            config.center,
+            config.standardize,
+        )?;
+
+        let svd = SvdSolver::factor_thin(z_tilde.as_ref())?;
         let all_sv = svd.singular_values();
-        let denom = (n - 1) as f64;
 
         let active_rank = if config.zero_pad_rank_deficient {
             let sigma_max = all_sv.first().copied().unwrap_or(0.0);
             if sigma_max == 0.0 {
                 0
             } else {
-                let tol = (n.max(p) as f64) * f64::EPSILON * sigma_max;
+                let tol = (n_act.max(p) as f64) * f64::EPSILON * sigma_max;
                 all_sv.iter().take_while(|&&s| s > tol).count()
             }
         } else {
@@ -251,23 +1014,22 @@ impl Pca {
         };
         let active_k = n_components.min(active_rank);
 
-        let total_variance: f64 = all_sv[..active_rank].iter().map(|&s| (s * s) / denom).sum();
+        let total_variance: f64 = all_sv[..active_rank].iter().map(|&s| s * s).sum();
 
-        let u_full = svd.u();
         let v_full = svd.v();
-        let mut u_active = Mat::from_fn(n, active_k, |i, j| u_full[(i, j)]);
         let mut v_active = Mat::from_fn(p, active_k, |i, j| v_full[(i, j)]);
         if active_k > 0 {
-            deterministic_sign_flip(&mut v_active, Some(&mut u_active));
+            deterministic_sign_flip(&mut v_active, None);
         }
 
+        let sv_scale = (n_eff - 1.0).sqrt();
         let mut singular_values = vec![0.0_f64; n_components];
         let mut explained_variance = vec![0.0_f64; n_components];
         let mut explained_variance_ratio = vec![0.0_f64; n_components];
         for j in 0..active_k {
             let s = all_sv[j];
-            let ev = (s * s) / denom;
-            singular_values[j] = s;
+            let ev = s * s;
+            singular_values[j] = s * sv_scale;
             explained_variance[j] = ev;
             explained_variance_ratio[j] = if total_variance > 0.0 {
                 ev / total_variance
@@ -279,28 +1041,30 @@ impl Pca {
         let components = Mat::from_fn(p, n_components, |i, j| {
             if j < active_k { v_active[(i, j)] } else { 0.0 }
         });
-        let scores = Mat::from_fn(n, n_components, |i, j| {
-            if j < active_k {
-                u_active[(i, j)] * singular_values[j]
-            } else {
-                0.0
-            }
-        });
+        // Unwhitened projection T = Z V_K so pca.scores == pca.transform(X_retained)
+        // for all retained rows (including zero-weight rows) and matches row-expanded Frequency PCA.
+        let scores = mat_mul(z_all.as_ref(), components.as_ref())?;
         let loadings = Mat::from_fn(p, n_components, |i, j| {
             if j < active_k {
-                v_active[(i, j)] * explained_variance[j].sqrt()
+                v_active[(i, j)] * all_sv[j]
             } else {
                 0.0
             }
         });
 
         Ok(Self {
-            n_obs: n,
+            n_obs: n_ret,
+            n_obs_raw: n_raw,
+            n_active: n_act,
+            n_eff,
+            weight_kind,
+            kept_rows: kept_opt,
             n_features: p,
             n_components,
             center: config.center,
             standardize: config.standardize,
             mean,
+            mean_lo,
             scale,
             singular_values,
             explained_variance,
@@ -328,7 +1092,8 @@ impl Pca {
         }
         validate_finite_mat("Pca::transform", x)?;
         let z = Mat::from_fn(x.nrows(), self.n_features, |i, j| {
-            (x[(i, j)] - self.mean[j]) / self.scale[j]
+            let ml = self.mean_lo.get(j).copied().unwrap_or(0.0);
+            pca_center_entry(x[(i, j)], self.mean[j], ml, self.scale[j], self.standardize)
         });
         mat_mul(z.as_ref(), self.components.as_ref())
     }
@@ -4134,6 +4899,7 @@ mod rpca_tests {
                     center: false,
                     standardize: std_flag,
                     zero_pad_rank_deficient: false,
+                    ..PcaConfig::default()
                 },
             )
             .expect("uncentered");
@@ -4165,6 +4931,7 @@ mod rpca_tests {
                 center: true,
                 standardize: false,
                 zero_pad_rank_deficient: true,
+                ..PcaConfig::default()
             },
         )
         .expect("const col");
@@ -4187,6 +4954,7 @@ mod rpca_tests {
                     center: true,
                     standardize: true,
                     zero_pad_rank_deficient: false,
+                    ..PcaConfig::default()
                 },
             ),
             Err(SoError::InvalidInput(_))
@@ -4204,6 +4972,7 @@ mod rpca_tests {
                     center: true,
                     standardize: false,
                     zero_pad_rank_deficient: false,
+                    ..PcaConfig::default()
                 },
             ),
             Err(SoError::InvalidInput(_))
@@ -4215,6 +4984,7 @@ mod rpca_tests {
                 center: true,
                 standardize: false,
                 zero_pad_rank_deficient: true,
+                ..PcaConfig::default()
             },
         )
         .expect("zero pad wide");
@@ -4246,11 +5016,536 @@ mod rpca_tests {
                 center: true,
                 standardize: false,
                 zero_pad_rank_deficient: true,
+                ..PcaConfig::default()
             },
         )
         .expect("all const");
         assert_eq!(fit_zero.total_variance, 0.0);
         assert_eq!(fit_zero.singular_values, vec![0.0; 3]);
         assert_eq!(fit_zero.explained_variance_ratio, vec![0.0; 3]);
+    }
+
+    #[test]
+    fn adr005_weighted_pca_frequency_analytic_sampling_omit_layouts_and_refusals() {
+        use so_stats::WeightedStatsConfig;
+
+        // Explicit default guard: NEVER inherit MissingPolicy::Propagate.
+        let def = PcaConfig::default();
+        assert_eq!(def.weights, Weights::Uniform);
+        assert_eq!(def.missing, MissingPolicy::Raise);
+        let legacy_json = r#"{"n_components":2,"center":true,"standardize":false,"zero_pad_rank_deficient":false}"#;
+        let parsed: PcaConfig = serde_json::from_str(legacy_json).expect("legacy PcaConfig JSON");
+        assert_eq!(parsed.weights, Weights::Uniform);
+        assert_eq!(parsed.missing, MissingPolicy::Raise);
+
+        // 6-row fixture where row 5 has w_5 = 0 with extreme outlier values.
+        let n = 6usize;
+        let p = 3usize;
+        let raw_rm = [
+            1.2, 0.4, -0.8, //
+            2.1, 1.3, 0.5, //
+            2.9, 1.9, -0.2, //
+            4.2, 3.1, 1.4, //
+            5.1, 3.7, 0.9, //
+            -1.0e5, 2.0e5, -3.0e5,
+        ];
+        let x_rm = mat_ref_row_major(&raw_rm, n, p).expect("rm");
+        let x_cm = Mat::from_fn(n, p, |i, j| raw_rm[i * p + j]);
+        let fw = [2.0, 1.0, 3.0, 2.0, 1.0, 0.0];
+        let aw = [0.5, 1.5, 2.0, 0.8, 1.2, 0.0];
+        let pw = [1.5, 0.7, 2.2, 1.1, 0.9, 0.0];
+
+        // 1. Frequency PCA matches expanded Pca::fit(X_expanded) identically (both unstandardized & standardized).
+        let mut exp_raw = Vec::new();
+        for i in 0..n {
+            for _ in 0..(fw[i] as usize) {
+                for j in 0..p {
+                    exp_raw.push(raw_rm[i * p + j]);
+                }
+            }
+        }
+        let n_exp = exp_raw.len() / p;
+        let x_exp = mat_ref_row_major(&exp_raw, n_exp, p).expect("exp");
+
+        for std_flag in [false, true] {
+            let fit_exp = Pca::fit(x_exp, p, std_flag).expect("expanded pca");
+            let fit_fw_rm = Pca::fit_with_config(
+                x_rm,
+                &PcaConfig {
+                    n_components: Some(p),
+                    center: true,
+                    standardize: std_flag,
+                    zero_pad_rank_deficient: false,
+                    weights: Weights::frequency(fw.to_vec()).expect("fw"),
+                    missing: MissingPolicy::Raise,
+                },
+            )
+            .expect("fw pca rm");
+            let fit_fw_cm = Pca::fit_with_config(
+                x_cm.as_ref(),
+                &PcaConfig {
+                    n_components: Some(p),
+                    center: true,
+                    standardize: std_flag,
+                    zero_pad_rank_deficient: false,
+                    weights: Weights::frequency(fw.to_vec()).expect("fw"),
+                    missing: MissingPolicy::Raise,
+                },
+            )
+            .expect("fw pca cm");
+
+            assert_eq!(fit_fw_rm.n_obs, n);
+            assert_eq!(fit_fw_rm.n_obs_raw, n);
+            assert_eq!(fit_fw_rm.n_active, 5);
+            assert_eq!(fit_fw_rm.n_eff, 9.0);
+            assert_eq!(fit_fw_rm.weight_kind, WeightKind::Frequency);
+            assert!(fit_fw_rm.kept_rows.is_none());
+
+            for j in 0..p {
+                assert!((fit_fw_rm.mean[j] - fit_exp.mean[j]).abs() < 1e-13);
+                assert!((fit_fw_rm.scale[j] - fit_exp.scale[j]).abs() < 1e-13);
+                assert!(
+                    (fit_fw_rm.explained_variance[j] - fit_exp.explained_variance[j]).abs() < 1e-13
+                );
+                assert!((fit_fw_rm.singular_values[j] - fit_exp.singular_values[j]).abs() < 1e-13);
+                assert!(
+                    (fit_fw_rm.explained_variance[j] - fit_fw_cm.explained_variance[j]).abs()
+                        < 1e-14
+                );
+                for i in 0..p {
+                    assert!(
+                        (fit_fw_rm.components[(i, j)] - fit_exp.components[(i, j)]).abs() < 1e-12
+                    );
+                    assert!((fit_fw_rm.loadings[(i, j)] - fit_exp.loadings[(i, j)]).abs() < 1e-12);
+                }
+            }
+
+            // Observation scores match transform(X_train) for ALL rows including zero-weight row 5,
+            // and active rows match expanded scores identically.
+            let tr = fit_fw_rm.transform(x_rm).expect("transform");
+            for i in 0..n {
+                for j in 0..p {
+                    assert!(fit_fw_rm.scores[(i, j)].is_finite());
+                    assert!((fit_fw_rm.scores[(i, j)] - tr[(i, j)]).abs() < 1e-11);
+                }
+            }
+            let mut exp_row = 0usize;
+            for i in 0..5 {
+                for _ in 0..(fw[i] as usize) {
+                    for j in 0..p {
+                        assert!(
+                            (fit_fw_rm.scores[(i, j)] - fit_exp.scores[(exp_row, j)]).abs() < 1e-12
+                        );
+                    }
+                    exp_row += 1;
+                }
+            }
+        }
+
+        // 2. Analytic & Sampling:
+        //    - Explained variance matches eigenvalues of WeightedStatsConfig::cov_matrix / corr_matrix
+        //    - 0-ULP dyadic (8.0 * w) invariance, < 1e-13 for 7.5 * w and 1e120 * w
+        //    - Zero-weight row exclusion invariance vs 5-row active-only fit
+        let x_active_5 = mat_ref_row_major(&raw_rm[..5 * p], 5, p).expect("5 rows");
+        for is_sampling in [false, true] {
+            let w_raw = if is_sampling { &pw } else { &aw };
+            let make_w = |scale: f64, len: usize| -> Weights {
+                let vals: Vec<f64> = w_raw[..len].iter().map(|&v| v * scale).collect();
+                if is_sampling {
+                    Weights::sampling(vals).expect("pw")
+                } else {
+                    Weights::analytic(vals).expect("aw")
+                }
+            };
+
+            let fit_base = Pca::fit_with_config(
+                x_rm,
+                &PcaConfig {
+                    n_components: Some(p),
+                    standardize: false,
+                    weights: make_w(1.0, n),
+                    ..PcaConfig::default()
+                },
+            )
+            .expect("base weighted pca");
+
+            // Eigenvalues of weighted covariance matrix == explained_variance.
+            let wcov = WeightedStatsConfig::new()
+                .with_weights(make_w(1.0, n))
+                .cov_matrix(x_rm)
+                .expect("wcov");
+            let eig = SymEigSolver::factor(wcov.as_ref()).expect("symeig");
+            let mut evals: Vec<f64> = eig.eigenvalues().to_vec();
+            evals.sort_by(|a, b| b.total_cmp(a));
+            for j in 0..p {
+                assert!((fit_base.explained_variance[j] - evals[j]).abs() < 1e-13);
+            }
+
+            // Dead zero-weight outlier row invariance vs 5-row fit.
+            let fit_5 = Pca::fit_with_config(
+                x_active_5,
+                &PcaConfig {
+                    n_components: Some(p),
+                    standardize: false,
+                    weights: make_w(1.0, 5),
+                    ..PcaConfig::default()
+                },
+            )
+            .expect("5-row pca");
+            for j in 0..p {
+                assert_eq!(fit_base.mean[j].to_bits(), fit_5.mean[j].to_bits());
+                assert_eq!(
+                    fit_base.explained_variance[j].to_bits(),
+                    fit_5.explained_variance[j].to_bits()
+                );
+                for i in 0..p {
+                    assert_eq!(
+                        fit_base.components[(i, j)].to_bits(),
+                        fit_5.components[(i, j)].to_bits()
+                    );
+                }
+            }
+
+            // Scale invariance: 0-ULP for 8.0 * w, < 1e-13 for 7.5 * w and 1e120 * w.
+            for &factor in &[8.0_f64, 7.5, 1e120] {
+                let fit_sc = Pca::fit_with_config(
+                    x_rm,
+                    &PcaConfig {
+                        n_components: Some(p),
+                        standardize: false,
+                        weights: make_w(factor, n),
+                        ..PcaConfig::default()
+                    },
+                )
+                .expect("scaled pca");
+                for j in 0..p {
+                    if factor == 8.0 {
+                        assert_eq!(
+                            fit_sc.explained_variance[j].to_bits(),
+                            fit_base.explained_variance[j].to_bits()
+                        );
+                        assert_eq!(
+                            fit_sc.singular_values[j].to_bits(),
+                            fit_base.singular_values[j].to_bits()
+                        );
+                        for i in 0..p {
+                            assert_eq!(
+                                fit_sc.components[(i, j)].to_bits(),
+                                fit_base.components[(i, j)].to_bits()
+                            );
+                        }
+                    } else {
+                        assert!(
+                            (fit_sc.explained_variance[j] - fit_base.explained_variance[j]).abs()
+                                < 1e-13
+                        );
+                        for i in 0..p {
+                            assert!(
+                                (fit_sc.components[(i, j)] - fit_base.components[(i, j)]).abs()
+                                    < 1e-13
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. MissingPolicy::Omit drops NaN rows in X and weights atomically, matching direct clean fit.
+        let mut na_raw = raw_rm.to_vec();
+        na_raw[p] = f64::NAN; // drop row 1 via X
+        let x_na = mat_ref_row_major(&na_raw, n, p).expect("x_na");
+        let w_na = Weights::Analytic(vec![0.5, 1.5, 2.0, f64::NAN, 1.2, 0.0]); // also drop row 3 via w
+        let fit_omit = Pca::fit_with_config(
+            x_na,
+            &PcaConfig {
+                n_components: Some(2),
+                weights: w_na,
+                missing: MissingPolicy::Omit,
+                ..PcaConfig::default()
+            },
+        )
+        .expect("omit pca");
+        assert_eq!(fit_omit.n_obs_raw, 6);
+        assert_eq!(fit_omit.n_obs, 4);
+        assert_eq!(fit_omit.n_active, 3);
+        assert_eq!(fit_omit.kept_rows.as_deref(), Some(&[0usize, 2, 4, 5][..]));
+        let clean_raw: Vec<f64> = [0usize, 2, 4, 5]
+            .iter()
+            .flat_map(|&r| &raw_rm[r * p..(r + 1) * p])
+            .copied()
+            .collect();
+        let fit_clean = Pca::fit_with_config(
+            mat_ref_row_major(&clean_raw, 4, p).expect("clean"),
+            &PcaConfig {
+                n_components: Some(2),
+                weights: Weights::analytic(vec![0.5, 2.0, 1.2, 0.0]).expect("w_clean"),
+                ..PcaConfig::default()
+            },
+        )
+        .expect("clean pca");
+        for j in 0..2 {
+            assert_eq!(
+                fit_omit.explained_variance[j].to_bits(),
+                fit_clean.explained_variance[j].to_bits()
+            );
+        }
+
+        // 4. Mandatory refusals:
+        //    - MissingPolicy::Propagate -> InvalidInput
+        assert!(matches!(
+            Pca::fit_with_config(
+                x_rm,
+                &PcaConfig {
+                    missing: MissingPolicy::Propagate,
+                    ..PcaConfig::default()
+                }
+            ),
+            Err(SoError::InvalidInput(_))
+        ));
+        //    - ±Inf in X or weights under ALL policies -> NonFiniteInput
+        let mut inf_raw = raw_rm.to_vec();
+        inf_raw[2 * p + 1] = f64::INFINITY;
+        let x_inf = mat_ref_row_major(&inf_raw, n, p).expect("x_inf");
+        let w_inf = Weights::Analytic(vec![1.0, f64::NEG_INFINITY, 1.0, 1.0, 1.0, 1.0]);
+        for pol in [
+            MissingPolicy::Raise,
+            MissingPolicy::Omit,
+            MissingPolicy::Propagate,
+        ] {
+            assert!(matches!(
+                Pca::fit_with_config(
+                    x_inf,
+                    &PcaConfig {
+                        missing: pol,
+                        ..PcaConfig::default()
+                    }
+                ),
+                Err(SoError::NonFiniteInput { .. })
+            ));
+            assert!(matches!(
+                Pca::fit_with_config(
+                    x_rm,
+                    &PcaConfig {
+                        weights: w_inf.clone(),
+                        missing: pol,
+                        ..PcaConfig::default()
+                    }
+                ),
+                Err(SoError::NonFiniteInput { name, index: 1 }) if name == "weights"
+            ));
+        }
+        //    - Fractional Frequency -> InvalidInput
+        assert!(matches!(
+            Pca::fit_with_config(
+                x_rm,
+                &PcaConfig {
+                    weights: Weights::Frequency(vec![1.0, 1.5, 2.0, 1.0, 1.0, 0.0]),
+                    ..PcaConfig::default()
+                }
+            ),
+            Err(SoError::InvalidInput(_))
+        ));
+        //    - All-zero retained weights after Omit -> InvalidInput
+        let mut drop_pos = raw_rm.to_vec();
+        for r in 0..5 {
+            drop_pos[r * p] = f64::NAN;
+        }
+        assert!(matches!(
+            Pca::fit_with_config(
+                mat_ref_row_major(&drop_pos, n, p).expect("drop_pos"),
+                &PcaConfig {
+                    weights: Weights::analytic(aw.to_vec()).expect("aw"),
+                    missing: MissingPolicy::Omit,
+                    ..PcaConfig::default()
+                }
+            ),
+            Err(SoError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn adr005_weighted_pca_shift_1e16_extreme_308_and_subnormal_regressions() {
+        // 1. S2 counterexample 1: +1e16 shifted Frequency PCA must match expanded Uniform scores
+        //    with exact zero weighted score sum and scores == transform(X_train).
+        let x_sh_raw = [
+            1.0e16,
+            1.0, //
+            1.0e16 + 2.0,
+            2.5, //
+            1.0e16 + 6.0,
+            1.5, //
+            1.0e16 + 8.0,
+            4.0,
+        ];
+        let fw = [1.0, 1.0, 1.0, 2.0];
+        let x_sh = mat_ref_row_major(&x_sh_raw, 4, 2).expect("x_sh");
+        let mut exp_raw = Vec::new();
+        for i in 0..4 {
+            for _ in 0..(fw[i] as usize) {
+                exp_raw.push(x_sh_raw[2 * i]);
+                exp_raw.push(x_sh_raw[2 * i + 1]);
+            }
+        }
+        let x_exp = mat_ref_row_major(&exp_raw, 5, 2).expect("x_exp");
+
+        let fit_exp = Pca::fit(x_exp, 2, false).expect("exp pca");
+        let fit_fw = Pca::fit_with_config(
+            x_sh,
+            &PcaConfig {
+                n_components: Some(2),
+                weights: Weights::frequency(fw.to_vec()).expect("fw"),
+                ..PcaConfig::default()
+            },
+        )
+        .expect("fw pca");
+        let tr_fw = fit_fw.transform(x_sh).expect("tr_fw");
+        for k in 0..2 {
+            assert!((fit_fw.explained_variance[k] - fit_exp.explained_variance[k]).abs() < 1e-13);
+            let mut w_score_sum = 0.0_f64;
+            for i in 0..4 {
+                w_score_sum += fw[i] * fit_fw.scores[(i, k)];
+                assert!(
+                    (fit_fw.scores[(i, k)] - tr_fw[(i, k)]).abs() < 1e-13,
+                    "scores vs transform mismatch at ({i},{k})"
+                );
+            }
+            assert!(
+                w_score_sum.abs() < 1e-12,
+                "weighted score sum non-zero for k={k}: {w_score_sum}"
+            );
+            // Match expanded row scores identically (rows 0,1,2,3 -> exp rows 0,1,2,3&4).
+            for i in 0..4 {
+                assert!(
+                    (fit_fw.scores[(i, k)] - fit_exp.scores[(i, k)]).abs() < 1e-12,
+                    "Frequency vs expanded score mismatch at ({i},{k}): {} vs {}",
+                    fit_fw.scores[(i, k)],
+                    fit_exp.scores[(i, k)]
+                );
+            }
+        }
+
+        // 2. S2 counterexample 2: near-f64::MAX standardized PCA [-1.2e308, 1.5e308, 1.5e308]
+        //    must produce finite O(1) scores matching downscaled [-1.2, 1.5, 1.5] identically.
+        let x_unit_raw = [-1.2_f64, 1.5, 1.5, -1.2, 1.5, 1.5];
+        let x_huge_raw: Vec<f64> = x_unit_raw.iter().map(|&v| v * 1.0e308).collect();
+        let x_unit = mat_ref_row_major(&x_unit_raw, 3, 2).expect("x_unit");
+        let x_huge = mat_ref_row_major(&x_huge_raw, 3, 2).expect("x_huge");
+
+        for w in [
+            Weights::Uniform,
+            Weights::analytic(vec![1.0, 1.0, 1.0]).expect("aw"),
+            Weights::sampling(vec![0.5, 1.5, 2.0]).expect("pw"),
+        ] {
+            let fit_ref = Pca::fit_with_config(
+                x_unit,
+                &PcaConfig {
+                    n_components: Some(2),
+                    center: true,
+                    standardize: true,
+                    weights: w.clone(),
+                    ..PcaConfig::default()
+                },
+            )
+            .expect("unit std pca");
+            let fit_big = Pca::fit_with_config(
+                x_huge,
+                &PcaConfig {
+                    n_components: Some(2),
+                    center: true,
+                    standardize: true,
+                    weights: w,
+                    ..PcaConfig::default()
+                },
+            )
+            .expect("huge std pca");
+            assert!((fit_big.total_variance - 2.0).abs() < 1e-12);
+            let tr_big = fit_big.transform(x_huge).expect("tr_big");
+            for j in 0..2 {
+                assert!(fit_big.explained_variance[j].is_finite());
+                assert!(
+                    (fit_big.explained_variance[j] - fit_ref.explained_variance[j]).abs() < 1e-12
+                );
+                // Symmetric 2-feature correlation matrix has |v[0, j]| == |v[1, j]| == 1/sqrt(2),
+                // so allow global column sign alignment while enforcing exact scores == transform.
+                let col_sign = if (0..3)
+                    .map(|i| (fit_big.scores[(i, j)] - fit_ref.scores[(i, j)]).abs())
+                    .fold(0.0_f64, f64::max)
+                    <= (0..3)
+                        .map(|i| (fit_big.scores[(i, j)] + fit_ref.scores[(i, j)]).abs())
+                        .fold(0.0_f64, f64::max)
+                {
+                    1.0
+                } else {
+                    -1.0
+                };
+                for i in 0..3 {
+                    assert!(fit_big.scores[(i, j)].is_finite());
+                    assert!(
+                        (fit_big.scores[(i, j)] - col_sign * fit_ref.scores[(i, j)]).abs() < 1e-12
+                    );
+                    assert!((fit_big.scores[(i, j)] - tr_big[(i, j)]).abs() < 1e-12);
+                }
+            }
+        }
+
+        // 3. S1 counterexamples inside weighted PCA: cancellation mean + subnormal standardized PCA.
+        let x_can_raw = [1.0e16, 1.0, -1.0e16, 2.0, 1.0, 4.0, 3.0, 5.0];
+        let x_can = mat_ref_row_major(&x_can_raw, 4, 2).expect("x_can");
+        let fit_can_fw = Pca::fit_with_config(
+            x_can,
+            &PcaConfig {
+                n_components: Some(2),
+                weights: Weights::frequency(vec![1.0; 4]).expect("fw1"),
+                ..PcaConfig::default()
+            },
+        )
+        .expect("can fw pca");
+        assert_eq!(fit_can_fw.mean[0], 1.0);
+
+        let x_sub_raw = [
+            f64::from_bits(20),
+            f64::from_bits(30),
+            f64::from_bits(40),
+            f64::from_bits(90),
+            f64::from_bits(100),
+            f64::from_bits(60),
+        ];
+        let x_up_raw: Vec<f64> = x_sub_raw
+            .iter()
+            .map(|&v| scale_by_pow2_exp(v, 512))
+            .collect();
+        let w_sub = Weights::analytic(vec![0.3, 0.7, 1.1]).expect("w_sub");
+        let fit_sub = Pca::fit_with_config(
+            mat_ref_row_major(&x_sub_raw, 3, 2).expect("x_sub"),
+            &PcaConfig {
+                n_components: Some(2),
+                standardize: true,
+                weights: w_sub.clone(),
+                ..PcaConfig::default()
+            },
+        )
+        .expect("sub pca");
+        let fit_up = Pca::fit_with_config(
+            mat_ref_row_major(&x_up_raw, 3, 2).expect("x_up"),
+            &PcaConfig {
+                n_components: Some(2),
+                standardize: true,
+                weights: w_sub,
+                ..PcaConfig::default()
+            },
+        )
+        .expect("up pca");
+        for j in 0..2 {
+            assert_eq!(
+                fit_sub.explained_variance[j].to_bits(),
+                fit_up.explained_variance[j].to_bits()
+            );
+            for i in 0..3 {
+                assert_eq!(
+                    fit_sub.scores[(i, j)].to_bits(),
+                    fit_up.scores[(i, j)].to_bits()
+                );
+            }
+        }
     }
 }

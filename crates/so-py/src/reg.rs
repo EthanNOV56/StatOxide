@@ -35,8 +35,8 @@ use so_reg::{
 use crate::arrow_bridge::extract_table;
 use crate::numpy_bridge::{
     Array1F64, Array2F64, extract_bool_vec, extract_cluster_ways, extract_design_2d,
-    extract_usize_vec, mat_to_pyarray2, vec_bool_to_pyarray1, vec_f64_to_pyarray1,
-    vec_usize_to_pyarray1, vec_vec_f64_to_pyarray2,
+    extract_usize_vec, is_tabular_object, mat_to_pyarray2, vec_bool_to_pyarray1,
+    vec_f64_to_pyarray1, vec_usize_to_pyarray1, vec_vec_f64_to_pyarray2,
 };
 use crate::result_common::{
     ParsedVcovOverride, PyRichFit, PySummaryTable, compute_confint_matrix, extract_opt_u64_no_bool,
@@ -414,6 +414,9 @@ fn extract_formula_pred_input<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
 ) -> PyResult<FormulaPredInput<'py>> {
+    if is_tabular_object(obj)? {
+        return Ok(FormulaPredInput::Table(extract_table(py, obj)?));
+    }
     if let Ok(m) = Array2F64::extract(obj) {
         return Ok(FormulaPredInput::Matrix(m));
     }

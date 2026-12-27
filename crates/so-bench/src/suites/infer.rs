@@ -2,12 +2,12 @@
 
 use std::hint::black_box;
 
-use so_core::{HacKernel, SoRng};
+use so_core::{HacKernel, MissingPolicy, SoRng, Weights};
 use so_infer::{
     BootstrapCiMethod, BootstrapEstimate, BootstrapJointEstimate, Estimate, HacSpec,
     InferenceRequest, InferenceStatus, InferenceVcov, PosteriorEstimate, ResamplingPlan,
     ResamplingScheme, Sample, ess_bulk_chains, ess_tail_chains, hdi_samples, mcse_mean_chains,
-    r_hat_chains,
+    r_hat_chains, weighted_mean_estimate,
 };
 use so_linalg::{mat_ref_col_major, mat_ref_row_major, mat_to_row_major, max_asymmetry};
 
@@ -626,9 +626,84 @@ fn bench_posterior_matrix_diag_col_major(
     )
 }
 
+fn bench_weighted_mean_estimate(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, n_clusters) = if cfg.quick {
+        (4_000, 100)
+    } else {
+        (25_000, 500)
+    };
+    let mut rng = SoRng::seed(909);
+    let ids: Vec<i64> = (0..n).map(|i| (i as i64) + 1).collect();
+    let clusters: Vec<i64> = (0..n).map(|i| (i % n_clusters) as i64).collect();
+    let y: Vec<f64> = (0..n)
+        .map(|i| 3.5 + 0.2 * ((i % 7) as f64) + rng.standard_normal())
+        .collect();
+    let w_raw: Vec<f64> = (0..n)
+        .map(|i| 0.5 + 2.0 * (((i * 13) % 17) as f64) / 16.0)
+        .collect();
+    let w_sum: f64 = w_raw.iter().sum();
+    let exact_mean: f64 = w_raw
+        .iter()
+        .zip(y.iter())
+        .map(|(&wi, &yi)| wi * yi)
+        .sum::<f64>()
+        / w_sum;
+    let mut exact_hc0 = 0.0_f64;
+    let mut cluster_sums = vec![0.0_f64; n_clusters];
+    for (i, (&wi, &yi)) in w_raw.iter().zip(y.iter()).enumerate() {
+        let ci = (wi / w_sum) * (yi - exact_mean);
+        exact_hc0 += ci * ci;
+        cluster_sums[i % n_clusters] += ci;
+    }
+    let exact_cr0: f64 = cluster_sums.iter().map(|&s| s * s).sum();
+
+    let sample = Sample::new(&ids, Some(&clusters)).map_err(|e| e.to_string())?;
+    let rows = sample.rows();
+    let weights = Weights::Sampling(w_raw);
+    let req_hc0 = InferenceRequest::new(InferenceVcov::Hc0);
+    let req_cr0 = InferenceRequest::new(InferenceVcov::Cr0);
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 15) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "weighted_mean_estimate",
+        warmup,
+        iters,
+        || {
+            let est = weighted_mean_estimate(
+                black_box(&rows),
+                black_box(&y),
+                black_box(&weights),
+                MissingPolicy::Raise,
+            )
+            .map_err(|e| e.to_string())?;
+            let inf_hc0 = est.infer(&req_hc0).map_err(|e| e.to_string())?;
+            let inf_cr0 = est.infer(&req_cr0).map_err(|e| e.to_string())?;
+            let se_hc0 = inf_hc0
+                .std_error
+                .ok_or_else(|| "missing weighted_mean HC0 std_error".to_owned())?;
+            let se_cr0 = inf_cr0
+                .std_error
+                .ok_or_else(|| "missing weighted_mean CR0 std_error".to_owned())?;
+            let max_err = (est.value() - exact_mean)
+                .abs()
+                .max((se_hc0 * se_hc0 - exact_hc0).abs())
+                .max((se_cr0 * se_cr0 - exact_cr0).abs());
+            if !max_err.is_finite() || max_err > 1e-11 {
+                return Err(format!(
+                    "weighted_mean_estimate accuracy failed: max_err={max_err:.3e}"
+                ));
+            }
+            Ok(Some(max_err))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [(&str, CaseFn); 9] = [
+    let cases: [(&str, CaseFn); 10] = [
         ("estimate_compose_hc0_cr0", bench_estimate_compose_hc0_cr0),
         ("estimate_hac_newey_west", bench_estimate_hac_newey_west),
         ("estimate_driscoll_kraay", bench_estimate_driscoll_kraay),
@@ -650,6 +725,7 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
             "posterior_matrix_diag_col_major",
             bench_posterior_matrix_diag_col_major,
         ),
+        ("weighted_mean_estimate", bench_weighted_mean_estimate),
     ];
 
     let mut out = Vec::with_capacity(cases.len());

@@ -1556,8 +1556,8 @@ class TestTsaCertifiedDatasetsOracles:
 
         so_var = so.tsa.fit_var(e1_diff, lags=2, trend="c")
         sm_var = SM_VAR(e1_diff).fit(maxlags=2, trend="c")
-        _assert_close(so_var["intercept"], sm_var.intercept, rtol=1e-10, atol=1e-10)
-        _assert_close(so_var["coefs_ar"], sm_var.coefs, rtol=1e-10, atol=1e-10)
+        _assert_close(so_var.intercept, sm_var.intercept, rtol=1e-10, atol=1e-10)
+        _assert_close(so_var.coefs_ar, sm_var.coefs, rtol=1e-10, atol=1e-10)
 
         # 2) `lutkepohl2.dta` Johansen & VECM parity
         lut = pd.read_stata(_pkg_path("statsmodels", "tsa", "tests", "results", "lutkepohl2.dta"))
@@ -1601,8 +1601,8 @@ class TestTsaCertifiedDatasetsOracles:
         ar_g = arch_model(rets, mean="Constant", vol="GARCH", p=1, q=1, dist="normal").fit(
             disp="off"
         )
-        _assert_close(so_g["log_likelihood"], ar_g.loglikelihood, rtol=1e-3, atol=0.5)
-        g_map = dict(zip(so_g["param_names"], so_g["params"], strict=True))
+        _assert_close(so_g.log_likelihood, ar_g.loglikelihood, rtol=1e-3, atol=0.5)
+        g_map = dict(zip(so_g.param_names, so_g.params, strict=True))
         _assert_close(g_map["alpha[1]"], ar_g.params["alpha[1]"], rtol=0.05, atol=0.01)
         _assert_close(g_map["beta[1]"], ar_g.params["beta[1]"], rtol=0.05, atol=0.01)
 
@@ -2165,13 +2165,13 @@ class TestSurvivalExtendedOracles:
                 # Unstratified
                 fit = so.survival.fit_cox_ph(time, status, exog, ties=ties)
                 _assert_close(
-                    fit["coef"],
+                    fit.coef,
                     getattr(survival_r_results, f"coef_{n_rows}_{p_cols}_{suf}"),
                     rtol=1e-5,
                     atol=1e-5,
                 )
                 _assert_close(
-                    fit["se"],
+                    fit.se,
                     getattr(survival_r_results, f"se_{n_rows}_{p_cols}_{suf}"),
                     rtol=1e-5,
                     atol=1e-5,
@@ -2179,7 +2179,7 @@ class TestSurvivalExtendedOracles:
                 # Stratified
                 fit_st = so.survival.fit_cox_ph(time, status, exog, ties=ties, strata=strata)
                 _assert_close(
-                    fit_st["coef"],
+                    fit_st.coef,
                     getattr(survival_r_results, f"coef_{n_rows}_{p_cols}_st_{suf}"),
                     rtol=1e-5,
                     atol=1e-5,
@@ -2218,11 +2218,11 @@ class TestSurvivalExtendedOracles:
             l1_ratio=1.0,
         )
         # Shrinkage norm ordering & exact sign parity with R glmnet reference (`coef_100_5_0`)
-        assert np.linalg.norm(l2_pen["coef"]) < np.linalg.norm(unpen["coef"])
-        assert np.linalg.norm(l1_pen["coef"], ord=1) < np.linalg.norm(unpen["coef"], ord=1)
-        assert np.sum(np.abs(l1_pen["coef"]) < 1e-6) >= 1
+        assert np.linalg.norm(l2_pen.coef) < np.linalg.norm(unpen.coef)
+        assert np.linalg.norm(l1_pen.coef, ord=1) < np.linalg.norm(unpen.coef, ord=1)
+        assert np.sum(np.abs(l1_pen.coef) < 1e-6) >= 1
         r_ref = survival_enet_r_results.coef_100_5_0
-        assert np.all(np.sign(unpen["coef"]) == np.sign(r_ref))
+        assert np.all(np.sign(unpen.coef) == np.sign(r_ref))
 
     def test_lifelines_left_interval_and_clinical_datasets(self, tmp_path: Path) -> None:
         ll_ds = _pkg_path("lifelines", "datasets")
@@ -2241,14 +2241,14 @@ class TestSurvivalExtendedOracles:
             ll_lc = ll_cls().fit_left_censoring(df_cuzn, "T", "E")
             ll_param_name = "lambda_" if fam == "weibull" else "mu_"
             _assert_close(
-                so_lc["coef"][0],
+                so_lc.coef[0],
                 float(ll_lc.params_.loc[(ll_param_name, "g")]),
                 rtol=1e-5,
                 atol=1e-5,
                 label=f"CuZn left-censored {fam} coef",
             )
             _assert_close(
-                so_lc["log_likelihood"],
+                so_lc.log_likelihood,
                 float(ll_lc.log_likelihood_),
                 rtol=1e-6,
                 atol=1e-6,
@@ -2267,14 +2267,14 @@ class TestSurvivalExtendedOracles:
         )
         ll_iv_w = WeibullAFTFitter().fit_interval_censoring(df_diab, "left", "right")
         _assert_close(
-            so_iv_w["coef"][0],
+            so_iv_w.coef[0],
             float(ll_iv_w.params_.loc[("lambda_", "male")]),
             rtol=1e-5,
             atol=1e-5,
             label="interval_diabetes weibull coef",
         )
         _assert_close(
-            so_iv_w["log_likelihood"],
+            so_iv_w.log_likelihood,
             float(ll_iv_w.log_likelihood_),
             rtol=1e-6,
             atol=1e-6,
@@ -2286,7 +2286,7 @@ class TestSurvivalExtendedOracles:
         so_iv_ln = so.survival.fit_aft(
             x=male[:, None], lower_time=lo_d, upper_time=hi_d, family="lognormal"
         )
-        assert so_iv_ln["converged"]
+        assert so_iv_ln.converged
         if HAS_R_SURVIVAL:
             diab_path = (ll_ds / "interval_diabetes.csv").as_posix()
             r_ln = _run_r_json(
@@ -2299,10 +2299,10 @@ f <- survreg(Surv(left, right, type = "interval2") ~ male, data = d, dist = "log
 cat(sprintf('{{"coef":%s,"scale":%s,"ll":%s}}', to_json_vec(coef(f)), fmt_num(f$scale), fmt_num(f$loglik[2])))
 """,
             )
-            _assert_close(so_iv_ln["intercept"], r_ln["coef"][0], rtol=1e-6, atol=1e-6)
-            _assert_close(so_iv_ln["coef"][0], r_ln["coef"][1], rtol=1e-6, atol=1e-6)
-            _assert_close(so_iv_ln["scale"], r_ln["scale"], rtol=1e-6, atol=1e-6)
-            _assert_close(so_iv_ln["log_likelihood"], r_ln["ll"], rtol=1e-6, atol=1e-6)
+            _assert_close(so_iv_ln.intercept, r_ln["coef"][0], rtol=1e-6, atol=1e-6)
+            _assert_close(so_iv_ln.coef[0], r_ln["coef"][1], rtol=1e-6, atol=1e-6)
+            _assert_close(so_iv_ln.scale, r_ln["scale"], rtol=1e-6, atol=1e-6)
+            _assert_close(so_iv_ln.log_likelihood, r_ln["ll"], rtol=1e-6, atol=1e-6)
 
         # 3) ACTG175.csv, kidney_transplant.csv, lymphoma.csv vs live lifelines
         actg = pd.read_csv(ll_ds / "ACTG175.csv").dropna(
@@ -2315,7 +2315,7 @@ cat(sprintf('{{"coef":%s,"scale":%s,"ll":%s}}', to_json_vec(coef(f)), fmt_num(f$
             ties="efron",
         )
         ll_actg = CoxPHFitter().fit(actg[["days", "cens", "age", "wtkg", "arms"]], "days", "cens")
-        _assert_close(so_actg["coef"], ll_actg.params_.to_numpy(float), rtol=1e-6, atol=1e-6)
+        _assert_close(so_actg.coef, ll_actg.params_.to_numpy(float), rtol=1e-6, atol=1e-6)
 
         kidney = pd.read_csv(ll_ds / "kidney_transplant.csv")
         so_kid = so.survival.fit_cox_ph(
@@ -2326,8 +2326,8 @@ cat(sprintf('{{"coef":%s,"scale":%s,"ll":%s}}', to_json_vec(coef(f)), fmt_num(f$
         )
         ll_kid = CoxPHFitter().fit(kidney, "time", "death")
         # lifelines uses a looser default Newton tol (~1e-7) than StatOxide's 1e-9
-        _assert_close(so_kid["coef"], ll_kid.params_.to_numpy(float), rtol=5e-4, atol=2e-5)
-        _assert_close(so_kid["se"], ll_kid.standard_errors_.to_numpy(float), rtol=5e-4, atol=2e-5)
+        _assert_close(so_kid.coef, ll_kid.params_.to_numpy(float), rtol=5e-4, atol=2e-5)
+        _assert_close(so_kid.se, ll_kid.standard_errors_.to_numpy(float), rtol=5e-4, atol=2e-5)
 
         lymph = pd.read_csv(ll_ds / "lymphoma.csv")
         g1 = lymph[lymph["Stage_group"] == 1]
@@ -2486,14 +2486,14 @@ cat(sprintf(
             predict_x=pred_x,
             predict_times=eval_t,
         )
-        _assert_close(so_ov["coef"], so_ov_mat["coef"], rtol=1e-13, atol=1e-13)
-        _assert_close(so_ov["coef"], r_res["ov_coef"], rtol=1e-7, atol=1e-7)
-        _assert_close(so_ov["se"], r_res["ov_se"], rtol=1e-6, atol=1e-6)
+        _assert_close(so_ov.coef, so_ov_mat.coef, rtol=1e-13, atol=1e-13)
+        _assert_close(so_ov.coef, r_res["ov_coef"], rtol=1e-7, atol=1e-7)
+        _assert_close(so_ov.se, r_res["ov_se"], rtol=1e-6, atol=1e-6)
         # Centered linear predictor & partial hazard match R predict(..., type="lp"|"risk")
-        lp_centered = so_ov["predicted_linear_predictor"] - float(so_ov["x_mean"] @ so_ov["coef"])
+        lp_centered = so_ov.predicted_linear_predictor - float(so_ov.x_mean @ so_ov.coef)
         _assert_close(lp_centered, r_res["ov_lp"], rtol=1e-6, atol=1e-6)
         _assert_close(np.exp(lp_centered), r_res["ov_risk"], rtol=1e-6, atol=1e-6)
-        _assert_close(so_ov["predicted_survival"], r_res["ov_surv"], rtol=2e-2, atol=2e-2)
+        _assert_close(so_ov.predicted_survival, r_res["ov_surv"], rtol=2e-2, atol=2e-2)
 
         # B) Therneau `colon` tied times & concordance
         col_df = pd.read_csv(tmp_path / "col.csv")
@@ -2504,15 +2504,15 @@ cat(sprintf(
         so_cb = so.survival.fit_cox_ph(
             col_df["time"].to_numpy(float), col_df["status"].to_numpy(int), x_col, ties="breslow"
         )
-        _assert_close(so_ce["coef"], r_res["col_efron"], rtol=1e-6, atol=1e-6)
-        _assert_close(so_cb["coef"], r_res["col_breslow"], rtol=1e-6, atol=1e-6)
-        risk_col = x_col @ so_ce["coef"]
+        _assert_close(so_ce.coef, r_res["col_efron"], rtol=1e-6, atol=1e-6)
+        _assert_close(so_cb.coef, r_res["col_breslow"], rtol=1e-6, atol=1e-6)
+        risk_col = x_col @ so_ce.coef
         # StatOxide concordance_index uses survival-score orientation (higher score = longer survival = -risk)
         c_so = so.survival.concordance_index(
             col_df["time"].to_numpy(float), col_df["status"].to_numpy(int), -risk_col
         )
         _assert_close(c_so, r_res["col_c"], rtol=1e-5, atol=1e-5)
-        _assert_close(so_ce["concordance"], r_res["col_c"], rtol=1e-5, atol=1e-5)
+        _assert_close(so_ce.concordance, r_res["col_c"], rtol=1e-5, atol=1e-5)
 
         # C) Therneau `pbc` competing risks Aalen-Johansen CIF
         pbc_df = pd.read_csv(tmp_path / "pbc.csv")
@@ -2636,10 +2636,10 @@ class TestMultivarExtendedOracles:
             X_tr, n_components=3, x_new=X_te, scores_new=sk_pca.transform(X_te)
         )
         _assert_close(
-            np.abs(so_pca["transformed"]), np.abs(sk_pca.transform(X_te)), rtol=1e-10, atol=1e-10
+            np.abs(so_pca.transformed), np.abs(sk_pca.transform(X_te)), rtol=1e-10, atol=1e-10
         )
         _assert_close(
-            so_pca["reconstructed"],
+            so_pca.reconstructed,
             sk_pca.inverse_transform(sk_pca.transform(X_te)),
             rtol=1e-10,
             atol=1e-10,
@@ -2825,7 +2825,7 @@ cat(sprintf(
         _assert_close(so_lda["probabilities"], r_res["lda_post"], rtol=1e-7, atol=1e-7)
         _assert_close(so_qda["probabilities"], r_res["qda_post"], rtol=1e-7, atol=1e-7)
         _assert_close(
-            np.sqrt(so_pca["explained_variance"]), r_res["pca_sdev"], rtol=1e-10, atol=1e-10
+            np.sqrt(so_pca.explained_variance), r_res["pca_sdev"], rtol=1e-10, atol=1e-10
         )
 
 

@@ -275,17 +275,17 @@ def test_survival_royston_parmar_df1_aft_equivalence_and_spline_flexibility() ->
         aft = so.survival.fit_aft(
             t_r, e_r, X_r, family=aft_family, predict_x=X_pred, predict_times=t_pred
         )
-        assert rp1["converged"] and aft["converged"]
+        assert rp1["converged"] and aft.converged
         _assert_close(
             rp1["log_likelihood"],
-            aft["log_likelihood"],
+            aft.log_likelihood,
             rtol=1e-10,
             atol=1e-10,
             label=f"RP(df=1,{rp_scale}) LL == AFT({aft_family})",
         )
         _assert_close(
             rp1["predicted_survival"],
-            aft["predicted_survival"],
+            aft.predicted_survival,
             rtol=1e-8,
             atol=1e-8,
             label=f"RP(df=1,{rp_scale}) surv == AFT({aft_family})",
@@ -375,7 +375,7 @@ dw <- read.csv(file.path(data_dir, "waltons.csv"))
 dl <- read.csv(file.path(data_dir, "lung.csv"))
 km_pl <- survfit(Surv(week, arrest) ~ 1, data = dr, conf.type = "plain")
 km_lg <- survfit(Surv(week, arrest) ~ 1, data = dr, conf.type = "log")
-km_w  <- survfit(Surv(week, arrest) ~ 1, data = dr, weights = w, robust = FALSE)
+km_w  <- survfit(Surv(week, arrest) ~ 1, data = dr, weights = w / mean(w), robust = FALSE)
 km_aml <- survfit(Surv(time, status) ~ 1, data = aml, conf.type = "log-log")
 km_wal <- survfit(Surv(T, E) ~ 1, data = dw, conf.type = "log-log")
 km_lu  <- survfit(Surv(time, status) ~ 1, data = dl, conf.type = "log-log")
@@ -452,10 +452,10 @@ def test_survival_cox_ph_exact_ties_weights_clusters_residuals_and_predictions_v
     mart_ex = e1 - np.array([r_ex, r_ex, r_ex, 1.0, 1.0, 1.0]) * np.array(
         [temp1, temp1, temp2, temp2, temp2, 1.0 + temp2]
     )
-    _assert_close(cox_t1["coef"][0], beta_ex, rtol=1e-13, atol=1e-13, label="validate.R beta")
-    _assert_close(cox_t1["log_likelihood"], ll_ex, rtol=1e-13, atol=1e-13, label="validate.R ll")
-    _assert_close(cox_t1["naive_se"][0], 1.0 / np.sqrt(h_ex), rtol=1e-13, atol=1e-13)
-    _assert_close(cox_t1["martingale_residuals"], mart_ex, rtol=1e-13, atol=1e-13)
+    _assert_close(cox_t1.coef[0], beta_ex, rtol=1e-13, atol=1e-13, label="validate.R beta")
+    _assert_close(cox_t1.log_likelihood, ll_ex, rtol=1e-13, atol=1e-13, label="validate.R ll")
+    _assert_close(cox_t1.naive_se[0], 1.0 / np.sqrt(h_ex), rtol=1e-13, atol=1e-13)
+    _assert_close(cox_t1.martingale_residuals, mart_ex, rtol=1e-13, atol=1e-13)
 
     # 2. Rossi & Larynx datasets: exact ties, weights, clusters, residuals, survival predictions
     df_rossi = lld.load_rossi()
@@ -468,7 +468,7 @@ def test_survival_cox_ph_exact_ties_weights_clusters_residuals_and_predictions_v
     cox_ex = so.survival.fit_cox_ph(t_r, e_r, X_r, ties="exact", tol=1e-12)
     cox_w = so.survival.fit_cox_ph(t_r, e_r, X_r, ties="efron", weights=w_r, tol=1e-12)
     cox_cl = so.survival.fit_cox_ph(t_r, e_r, X_r, ties="efron", clusters=cl_r, robust=True)
-    assert cox_ex["converged"] and cox_w["converged"] and cox_cl["converged"]
+    assert cox_ex.converged and cox_w.converged and cox_cl.converged
 
     df_lar = lld.load_larynx()
     cox_lar = so.survival.fit_cox_ph(
@@ -478,7 +478,7 @@ def test_survival_cox_ph_exact_ties_weights_clusters_residuals_and_predictions_v
         ties="exact",
         tol=1e-12,
     )
-    assert cox_lar["converged"]
+    assert cox_lar.converged
 
     if HAS_R_SURVIVAL and HAS_R_MASS:
         r_res = _run_r_json(
@@ -493,7 +493,7 @@ f_gehan <- coxph(Surv(time, cens) ~ I(treat == "6-MP"), data = gehan, ties = "ex
 f_aml   <- coxph(Surv(time, status) ~ I(x == "Nonmaintained"), data = aml, ties = "exact", control = ctrl)
 f_rex   <- coxph(Surv(week, arrest) ~ fin + age + prio, data = dr, ties = "exact", control = ctrl)
 f_lar   <- coxph(Surv(time, death) ~ age + Stage_II + Stage_III + Stage_IV, data = dl, ties = "exact", control = ctrl)
-f_rw    <- coxph(Surv(week, arrest) ~ fin + age + prio, data = dr, weights = w, ties = "efron", robust = FALSE, control = ctrl)
+f_rw    <- coxph(Surv(week, arrest) ~ fin + age + prio, data = dr, weights = w / mean(w), ties = "efron", robust = FALSE, control = ctrl)
 f_rcl   <- coxph(Surv(week, arrest) ~ fin + age + prio, data = dr, cluster = cl, ties = "efron", control = ctrl)
 f_ref   <- coxph(Surv(week, arrest) ~ fin + age + prio, data = dr, ties = "efron", control = ctrl)
 sf_p    <- survfit(f_ref, newdata = dr[1:4, ])
@@ -546,28 +546,28 @@ cat(sprintf(
         g_so = so.survival.fit_cox_ph(
             r_res["gt"], r_res["ge"], np.asarray(r_res["gx"])[:, None], ties="exact", tol=1e-12
         )
-        _assert_close(g_so["coef"], r_res["gc"], rtol=1e-11, atol=1e-11, label="gehan exact coef")
-        _assert_close(g_so["naive_se"], r_res["gse"], rtol=1e-11, atol=1e-11)
-        _assert_close(g_so["log_likelihood"], r_res["gll"][1], rtol=1e-11, atol=1e-11)
+        _assert_close(g_so.coef, r_res["gc"], rtol=1e-11, atol=1e-11, label="gehan exact coef")
+        _assert_close(g_so.naive_se, r_res["gse"], rtol=1e-11, atol=1e-11)
+        _assert_close(g_so.log_likelihood, r_res["gll"][1], rtol=1e-11, atol=1e-11)
 
         a_so = so.survival.fit_cox_ph(
             r_res["at"], r_res["ae"], np.asarray(r_res["ax"])[:, None], ties="exact", tol=1e-12
         )
-        _assert_close(a_so["coef"], r_res["ac"], rtol=1e-11, atol=1e-11, label="aml exact coef")
-        _assert_close(a_so["naive_se"], r_res["ase"], rtol=1e-11, atol=1e-11)
-        _assert_close(a_so["log_likelihood"], r_res["all"][1], rtol=1e-11, atol=1e-11)
+        _assert_close(a_so.coef, r_res["ac"], rtol=1e-11, atol=1e-11, label="aml exact coef")
+        _assert_close(a_so.naive_se, r_res["ase"], rtol=1e-11, atol=1e-11)
+        _assert_close(a_so.log_likelihood, r_res["all"][1], rtol=1e-11, atol=1e-11)
 
-        _assert_close(cox_ex["coef"], r_res["rexc"], rtol=1e-11, atol=1e-11, label="rossi exact")
-        _assert_close(cox_ex["naive_se"], r_res["rexse"], rtol=1e-11, atol=1e-11)
-        _assert_close(cox_ex["log_likelihood"], r_res["rexll"][1], rtol=1e-11, atol=1e-11)
-        _assert_close(cox_lar["coef"], r_res["larc"], rtol=1e-11, atol=1e-11, label="larynx exact")
+        _assert_close(cox_ex.coef, r_res["rexc"], rtol=1e-11, atol=1e-11, label="rossi exact")
+        _assert_close(cox_ex.naive_se, r_res["rexse"], rtol=1e-11, atol=1e-11)
+        _assert_close(cox_ex.log_likelihood, r_res["rexll"][1], rtol=1e-11, atol=1e-11)
+        _assert_close(cox_lar.coef, r_res["larc"], rtol=1e-11, atol=1e-11, label="larynx exact")
 
         # Weights & clusters
-        _assert_close(cox_w["coef"], r_res["rwc"], rtol=1e-11, atol=1e-11, label="rossi weights")
-        _assert_close(cox_w["naive_se"], r_res["rwse"], rtol=1e-11, atol=1e-11)
-        _assert_close(cox_w["log_likelihood"], r_res["rwll"][1], rtol=1e-11, atol=1e-11)
-        _assert_close(cox_cl["coef"], r_res["rclc"], rtol=1e-11, atol=1e-11, label="rossi cluster")
-        _assert_close(cox_cl["robust_se"], r_res["rclse"], rtol=1e-11, atol=1e-11)
+        _assert_close(cox_w.coef, r_res["rwc"], rtol=1e-11, atol=1e-11, label="rossi weights")
+        _assert_close(cox_w.naive_se, r_res["rwse"], rtol=1e-11, atol=1e-11)
+        _assert_close(cox_w.log_likelihood, r_res["rwll"][1], rtol=1e-11, atol=1e-11)
+        _assert_close(cox_cl.coef, r_res["rclc"], rtol=1e-11, atol=1e-11, label="rossi cluster")
+        _assert_close(cox_cl.robust_se, r_res["rclse"], rtol=1e-11, atol=1e-11)
 
         # Martingale/Deviance residuals & survival predictions
         pred_t = np.asarray(r_res["pt"], dtype=float)
@@ -575,13 +575,13 @@ cat(sprintf(
             t_r, e_r, X_r, ties="efron", tol=1e-12, predict_x=X_r[:4], predict_times=pred_t
         )
         _assert_close(
-            cox_pred["martingale_residuals"], r_res["mart"], rtol=1e-11, atol=1e-11, label="mart"
+            cox_pred.martingale_residuals, r_res["mart"], rtol=1e-11, atol=1e-11, label="mart"
         )
         _assert_close(
-            cox_pred["deviance_residuals"], r_res["dev"], rtol=1e-11, atol=1e-11, label="dev"
+            cox_pred.deviance_residuals, r_res["dev"], rtol=1e-11, atol=1e-11, label="dev"
         )
         _assert_close(
-            cox_pred["predicted_survival"],
+            cox_pred.predicted_survival,
             np.asarray(r_res["ps"], dtype=float).T,
             rtol=1e-11,
             atol=1e-11,
@@ -589,8 +589,8 @@ cat(sprintf(
         )
         # predicted_partial_hazard is centered exp((X - x_mean) @ coef), matching lifelines & R risk
         _assert_close(
-            cox_pred["predicted_partial_hazard"],
-            np.exp((X_r[:4] - cox_pred["x_mean"]) @ cox_pred["coef"]),
+            cox_pred.predicted_partial_hazard,
+            np.exp((X_r[:4] - cox_pred.x_mean) @ cox_pred.coef),
             rtol=1e-13,
             atol=1e-13,
         )
@@ -616,9 +616,9 @@ def test_survival_cox_ph_penalizer_elasticnet_and_time_varying_classic_datasets(
         c_ll = CoxPHFitter(penalizer=pen_ll, l1_ratio=l1).fit(
             df_std, duration_col="week", event_col="arrest"
         )
-        assert c_so["converged"]
+        assert c_so.converged
         _assert_close(
-            c_so["coef"],
+            c_so.coef,
             c_ll.params_.to_numpy(),
             rtol=5e-3,
             atol=5e-4,
@@ -626,7 +626,7 @@ def test_survival_cox_ph_penalizer_elasticnet_and_time_varying_classic_datasets(
         )
         if l1 == 1.0:
             # Pure Lasso produces exact sparsity on weak covariate `fin`
-            assert abs(c_so["coef"][0]) == 0.0
+            assert abs(c_so.coef[0]) == 0.0
 
     # 2. Classic Crowley & Hu (1977) Stanford Heart Transplants time-varying Cox vs lifelines
     df_sh = lld.load_stanford_heart_transplants()
@@ -777,31 +777,31 @@ def test_survival_aft_exponential_gengamma_piecewise_and_options_vs_r_and_glm(
     )
     aft_wb_ridge = so.survival.fit_aft(t_sim, e_sim, X, family="weibull", ridge=5.0)
     assert (
-        aft_exp["converged"]
-        and aft_exp_ni["converged"]
-        and aft_wb_w["converged"]
-        and aft_wb_ridge["converged"]
+        aft_exp.converged
+        and aft_exp_ni.converged
+        and aft_wb_w.converged
+        and aft_wb_ridge.converged
     )
-    assert aft_exp_ni["intercept"] is None
-    assert np.linalg.norm(aft_wb_ridge["coef"]) < np.linalg.norm(aft_wb_0["coef"])
+    assert aft_exp_ni.intercept is None
+    assert np.linalg.norm(aft_wb_ridge.coef) < np.linalg.norm(aft_wb_0.coef)
 
     # Exact closed-form analytical AFT predictions (median, expectation, survival)
-    eta_e = aft_exp["intercept"] + X_new @ aft_exp["coef"]
-    _assert_close(aft_exp["predicted_median"], np.exp(eta_e) * np.log(2.0), rtol=1e-12, atol=1e-12)
-    _assert_close(aft_exp["predicted_expectation"], np.exp(eta_e), rtol=1e-12, atol=1e-12)
+    eta_e = aft_exp.intercept + X_new @ aft_exp.coef
+    _assert_close(aft_exp.predicted_median, np.exp(eta_e) * np.log(2.0), rtol=1e-12, atol=1e-12)
+    _assert_close(aft_exp.predicted_expectation, np.exp(eta_e), rtol=1e-12, atol=1e-12)
     _assert_close(
-        aft_exp["predicted_survival"],
+        aft_exp.predicted_survival,
         np.exp(-t_grid[None, :] / np.exp(eta_e[:, None])),
         rtol=1e-12,
         atol=1e-12,
     )
-    eta_w = aft_wb_0["intercept"] + X_new @ aft_wb_0["coef"]
-    sw = aft_wb_0["scale"]
+    eta_w = aft_wb_0.intercept + X_new @ aft_wb_0.coef
+    sw = aft_wb_0.scale
     _assert_close(
-        aft_wb_0["predicted_median"], np.exp(eta_w) * (np.log(2.0) ** sw), rtol=1e-12, atol=1e-12
+        aft_wb_0.predicted_median, np.exp(eta_w) * (np.log(2.0) ** sw), rtol=1e-12, atol=1e-12
     )
     _assert_close(
-        aft_wb_0["predicted_expectation"],
+        aft_wb_0.predicted_expectation,
         np.exp(eta_w) * np.exp(gammaln(1.0 + sw)),
         rtol=1e-12,
         atol=1e-12,
@@ -815,7 +815,7 @@ library(survival)
 d <- read.csv(file.path(data_dir, "aft.csv"))
 f_exp <- survreg(Surv(t, e) ~ x0 + x1, data = d, dist = "exponential")
 f_ni  <- survreg(Surv(t, e) ~ x0 + x1 - 1, data = d, dist = "exponential")
-f_wbw <- survreg(Surv(t, e) ~ x0 + x1, data = d, weights = w, dist = "weibull")
+f_wbw <- survreg(Surv(t, e) ~ x0 + x1, data = d, weights = w / mean(w), dist = "weibull")
 cat(sprintf(
   '{"exp_c":%s,"exp_ll":%s,"ni_c":%s,"ni_ll":%s,"wbw_c":%s,"wbw_s":%s,"wbw_ll":%s}\n',
   to_json_vec(coef(f_exp)),
@@ -833,15 +833,15 @@ cat(sprintf(
                 )
             },
         )
-        _assert_close(aft_exp["intercept"], r_res["exp_c"][0], rtol=1e-9, atol=1e-9)
-        _assert_close(aft_exp["coef"], r_res["exp_c"][1:], rtol=1e-9, atol=1e-9)
-        _assert_close(aft_exp["log_likelihood"], r_res["exp_ll"], rtol=1e-10, atol=1e-10)
-        _assert_close(aft_exp_ni["coef"], r_res["ni_c"], rtol=1e-9, atol=1e-9)
-        _assert_close(aft_exp_ni["log_likelihood"], r_res["ni_ll"], rtol=1e-10, atol=1e-10)
-        _assert_close(aft_wb_w["intercept"], r_res["wbw_c"][0], rtol=1e-9, atol=1e-9)
-        _assert_close(aft_wb_w["coef"], r_res["wbw_c"][1:], rtol=1e-9, atol=1e-9)
-        _assert_close(aft_wb_w["scale"], r_res["wbw_s"], rtol=1e-9, atol=1e-9)
-        _assert_close(aft_wb_w["log_likelihood"], r_res["wbw_ll"], rtol=1e-10, atol=1e-10)
+        _assert_close(aft_exp.intercept, r_res["exp_c"][0], rtol=1e-9, atol=1e-9)
+        _assert_close(aft_exp.coef, r_res["exp_c"][1:], rtol=1e-9, atol=1e-9)
+        _assert_close(aft_exp.log_likelihood, r_res["exp_ll"], rtol=1e-10, atol=1e-10)
+        _assert_close(aft_exp_ni.coef, r_res["ni_c"], rtol=1e-9, atol=1e-9)
+        _assert_close(aft_exp_ni.log_likelihood, r_res["ni_ll"], rtol=1e-10, atol=1e-10)
+        _assert_close(aft_wb_w.intercept, r_res["wbw_c"][0], rtol=1e-9, atol=1e-9)
+        _assert_close(aft_wb_w.coef, r_res["wbw_c"][1:], rtol=1e-9, atol=1e-9)
+        _assert_close(aft_wb_w.scale, r_res["wbw_s"], rtol=1e-9, atol=1e-9)
+        _assert_close(aft_wb_w.log_likelihood, r_res["wbw_ll"], rtol=1e-10, atol=1e-10)
 
     # 2. Piecewise Exponential exact Poisson-offset GLM equivalence
     knots = [1.5, 4.0]
@@ -854,7 +854,7 @@ cat(sprintf(
         predict_x=X_new,
         predict_times=t_grid,
     )
-    assert aft_pw["converged"]
+    assert aft_pw.converged
     bounds = [0.0, *knots, np.inf]
     rows = []
     for i in range(n):
@@ -882,7 +882,7 @@ cat(sprintf(
         offset=df_pw["log_expo"].to_numpy(float),
     ).fit()
     _assert_close(
-        aft_pw["piecewise_log_hazards"],
+        aft_pw.piecewise_log_hazards,
         glm_pw.params[:3],
         rtol=1e-9,
         atol=1e-9,
@@ -890,7 +890,7 @@ cat(sprintf(
     )
     # AFT sign convention: log(T) = X beta => hazard = h_0(t) * exp(-X beta)
     _assert_close(
-        aft_pw["coef"],
+        aft_pw.coef,
         -glm_pw.params[3:],
         rtol=1e-9,
         atol=1e-9,
@@ -906,17 +906,17 @@ cat(sprintf(
     e_big = np.ones(n_big)
     a_wb_b = so.survival.fit_aft(t_wb_big, e_big, X_big, family="weibull")
     a_gg_wb = so.survival.fit_aft(t_wb_big, e_big, X_big, family="generalized_gamma")
-    assert a_gg_wb["converged"]
-    assert abs(a_gg_wb["shape"] - 1.0) < 0.20
-    _assert_close(a_gg_wb["coef"], a_wb_b["coef"], rtol=0.03, atol=0.02)
-    assert a_gg_wb["log_likelihood"] >= a_wb_b["log_likelihood"] - 1e-6
+    assert a_gg_wb.converged
+    assert abs(a_gg_wb.shape - 1.0) < 0.20
+    _assert_close(a_gg_wb.coef, a_wb_b.coef, rtol=0.03, atol=0.02)
+    assert a_gg_wb.log_likelihood >= a_wb_b.log_likelihood - 1e-6
 
     t_ln_big = np.exp(1.0 + 0.5 * X_big[:, 0] - 0.3 * X_big[:, 1] + 0.6 * rng.normal(size=n_big))
     a_ln_b = so.survival.fit_aft(t_ln_big, e_big, X_big, family="lognormal")
     a_gg_ln = so.survival.fit_aft(t_ln_big, e_big, X_big, family="generalized_gamma")
-    assert abs(a_gg_ln["shape"]) < 0.25
-    _assert_close(a_gg_ln["coef"], a_ln_b["coef"], rtol=0.03, atol=0.02)
-    assert a_gg_ln["log_likelihood"] >= a_ln_b["log_likelihood"] - 1e-6
+    assert abs(a_gg_ln.shape) < 0.25
+    _assert_close(a_gg_ln.coef, a_ln_b.coef, rtol=0.03, atol=0.02)
+    assert a_gg_ln.log_likelihood >= a_ln_b.log_likelihood - 1e-6
 
     df_rossi = lld.load_rossi()
     t_r = df_rossi["week"].to_numpy(float)
@@ -925,8 +925,8 @@ cat(sprintf(
     gg_r = so.survival.fit_aft(t_r, e_r, X_r, family="generalized_gamma")
     wb_r = so.survival.fit_aft(t_r, e_r, X_r, family="weibull")
     ln_r = so.survival.fit_aft(t_r, e_r, X_r, family="lognormal")
-    assert gg_r["converged"]
-    assert gg_r["log_likelihood"] >= max(wb_r["log_likelihood"], ln_r["log_likelihood"]) - 1e-5
+    assert gg_r.converged
+    assert gg_r.log_likelihood >= max(wb_r.log_likelihood, ln_r.log_likelihood) - 1e-5
 
 
 def test_survival_aft_left_and_interval_censoring_vs_r_and_lifelines(tmp_path: Path) -> None:
@@ -958,7 +958,7 @@ def test_survival_aft_left_and_interval_censoring_vs_r_and_lifelines(tmp_path: P
         for fam in ("weibull", "exponential", "lognormal", "loglogistic")
     }
     for fam, fit in fits.items():
-        assert fit["converged"], f"Interval AFT {fam} did not converge"
+        assert fit.converged, f"Interval AFT {fam} did not converge"
 
     if HAS_R_SURVIVAL:
         r_res = _run_r_json(
@@ -986,10 +986,10 @@ cat(paste0("{", paste(parts, collapse = ","), "}\n"))
         )
         for fam in ("weibull", "exponential", "lognormal", "loglogistic"):
             ref = r_res[fam]
-            _assert_close(fits[fam]["intercept"], ref["int"], rtol=1e-7, atol=1e-7, label=fam)
-            _assert_close(fits[fam]["coef"], ref["coef"], rtol=1e-7, atol=1e-7, label=f"{fam} c")
-            _assert_close(fits[fam]["scale"], ref["scale"], rtol=1e-7, atol=1e-7, label=f"{fam} s")
-            _assert_close(fits[fam]["log_likelihood"], ref["ll"], rtol=1e-9, atol=1e-9)
+            _assert_close(fits[fam].intercept, ref["int"], rtol=1e-7, atol=1e-7, label=fam)
+            _assert_close(fits[fam].coef, ref["coef"], rtol=1e-7, atol=1e-7, label=f"{fam} c")
+            _assert_close(fits[fam].scale, ref["scale"], rtol=1e-7, atol=1e-7, label=f"{fam} s")
+            _assert_close(fits[fam].log_likelihood, ref["ll"], rtol=1e-9, atol=1e-9)
 
     # 2. Pure left-censoring & interval-censoring parity vs lifelines
     ev_left = (rng.uniform(size=n) < 0.7).astype(float)
@@ -998,9 +998,9 @@ cat(paste0("{", paste(parts, collapse = ","), "}\n"))
     ln_so = so.survival.fit_aft(
         x=X, family="lognormal", lower_time=np.where(ev_left == 1.0, t_true, 0.0), upper_time=t_true
     )
-    _assert_close(ln_so["log_likelihood"], ln_ll.log_likelihood_, rtol=1e-7, atol=1e-7)
+    _assert_close(ln_so.log_likelihood, ln_ll.log_likelihood_, rtol=1e-7, atol=1e-7)
     _assert_close(
-        ln_so["coef"],
+        ln_so.coef,
         [float(ln_ll.params_.loc[("mu_", "x0")]), float(ln_ll.params_.loc[("mu_", "x1")])],
         rtol=1e-4,
         atol=1e-4,
@@ -1015,9 +1015,9 @@ cat(paste0("{", paste(parts, collapse = ","), "}\n"))
         df_int, lower_bound_col="lo", upper_bound_col="hi"
     )
     wb_so = so.survival.fit_aft(x=X, family="weibull", lower_time=lo_i, upper_time=hi_i)
-    _assert_close(wb_so["log_likelihood"], wb_ll.log_likelihood_, rtol=1e-7, atol=1e-7)
+    _assert_close(wb_so.log_likelihood, wb_ll.log_likelihood_, rtol=1e-7, atol=1e-7)
     _assert_close(
-        wb_so["coef"],
+        wb_so.coef,
         [float(wb_ll.params_.loc[("lambda_", "x0")]), float(wb_ll.params_.loc[("lambda_", "x1")])],
         rtol=1e-4,
         atol=1e-4,
@@ -1114,8 +1114,8 @@ def test_survival_censored_ipcw_metrics_exact_formulas_on_lung_and_rossi() -> No
     eval_grid = np.array([150.0, 300.0, 500.0])
 
     cox = so.survival.fit_cox_ph(t, e, X, ties="efron", predict_x=X, predict_times=eval_grid)
-    risk = cox["predicted_linear_predictor"]
-    surv_mat = cox["predicted_survival"]
+    risk = cox.predicted_linear_predictor
+    surv_mat = cox.predicted_survival
 
     km_g = so.survival.kaplan_meier(t, 1.0 - e)
 
@@ -1196,11 +1196,11 @@ def test_survival_censored_ipcw_metrics_exact_formulas_on_lung_and_rossi() -> No
     tr, er = df_r["week"].to_numpy(float), df_r["arrest"].to_numpy(float)
     Xr = df_r[["fin", "age", "prio"]].to_numpy(float)
     cox_r = so.survival.fit_cox_ph(tr, er, Xr, predict_x=Xr, predict_times=[20.0, 40.0])
-    assert 0.55 < so.survival.uno_c_index(tr, er, tr, er, cox_r["predicted_linear_predictor"]) < 0.9
+    assert 0.55 < so.survival.uno_c_index(tr, er, tr, er, cox_r.predicted_linear_predictor) < 0.9
     assert (
         0.0
         < so.survival.integrated_brier_score(
-            tr, er, tr, er, cox_r["predicted_survival"], [20.0, 40.0]
+            tr, er, tr, er, cox_r.predicted_survival, [20.0, 40.0]
         )
         < 0.25
     )
@@ -1214,7 +1214,7 @@ def test_survival_bug_aft_generalized_gamma_interval_censoring_overflow() -> Non
     lo = np.where(np.arange(80) % 3 == 0, t, np.where(np.arange(80) % 3 == 1, t * 0.7, 0.0))
     hi = np.where(np.arange(80) % 3 == 0, t, np.where(np.arange(80) % 3 == 1, np.inf, t * 1.3))
     res = so.survival.fit_aft(x=X, family="generalized_gamma", lower_time=lo, upper_time=hi)
-    assert res["converged"] and np.isfinite(res["log_likelihood"])
+    assert res.converged and np.isfinite(res.log_likelihood)
 
 
 def test_survival_bug_aft_generalized_gamma_lognormal_converged_flag() -> None:
@@ -1222,7 +1222,7 @@ def test_survival_bug_aft_generalized_gamma_lognormal_converged_flag() -> None:
     X = rng.normal(size=(800, 2))
     t = np.exp(1.0 + 0.5 * X[:, 0] - 0.3 * X[:, 1] + 0.6 * rng.normal(size=800))
     res = so.survival.fit_aft(t, np.ones(800), X, family="generalized_gamma")
-    assert res["converged"]
+    assert res.converged
 
 
 def test_survival_bug_cox_zph_test_ignores_custom_coef() -> None:
@@ -1282,7 +1282,7 @@ def test_multivar_probabilistic_pca_and_sparse_pca_vs_exact_and_sklearn() -> Non
 
     _assert_close(
         spca_0["explained_variance_ratio"],
-        pca_w["explained_variance_ratio"],
+        pca_w.explained_variance_ratio,
         rtol=1e-4,
         atol=1e-4,
         label="SparsePCA(alpha=0) matches PCA explained variance",
@@ -1303,14 +1303,14 @@ def test_multivar_pca_scale_and_center_options_vs_sklearn_and_r(tmp_path: Path) 
     # StatOxide scale=True divides by sample SD (ddof=1), matching R prcomp(scale.=TRUE)
     iris_std1 = (iris - iris.mean(axis=0)) / iris.std(axis=0, ddof=1)
     pca_sk = PCA(n_components=4, svd_solver="full").fit(iris_std1)
-    _assert_close(pca_sc["explained_variance"], pca_sk.explained_variance_, rtol=1e-12, atol=1e-12)
-    _assert_close(pca_sc["singular_values"], pca_sk.singular_values_, rtol=1e-12, atol=1e-12)
+    _assert_close(pca_sc.explained_variance, pca_sk.explained_variance_, rtol=1e-12, atol=1e-12)
+    _assert_close(pca_sc.singular_values, pca_sk.singular_values_, rtol=1e-12, atol=1e-12)
 
     pca_uc = so.multivar.fit_pca(iris, center=False)
-    assert pca_uc["center"] is False
+    assert pca_uc.center is False
     _s_uc = np.linalg.svd(iris, full_matrices=False, compute_uv=False)
-    _assert_close(pca_uc["singular_values"], _s_uc, rtol=1e-12, atol=1e-12)
-    _assert_close(pca_uc["mean"], np.zeros(iris.shape[1]), rtol=0.0, atol=0.0)
+    _assert_close(pca_uc.singular_values, _s_uc, rtol=1e-12, atol=1e-12)
+    _assert_close(pca_uc.mean, np.zeros(iris.shape[1]), rtol=0.0, atol=0.0)
 
     if HAS_RSCRIPT:
         r_res = _run_r_json(
@@ -1328,7 +1328,7 @@ cat(sprintf(
         X_usa = np.asarray(r_res["usa"], dtype=float)
         pca_usa = so.multivar.fit_pca(X_usa, scale=True)
         _assert_close(
-            np.sqrt(pca_usa["explained_variance"]),
+            np.sqrt(pca_usa.explained_variance),
             r_res["sdev"],
             rtol=1e-12,
             atol=1e-12,
@@ -1338,7 +1338,7 @@ cat(sprintf(
         rot_r = np.asarray(r_res["rot"], dtype=float)
         for j in range(4):
             _assert_close(
-                np.abs(pca_usa["components"][:, j]),
+                np.abs(pca_usa.components[:, j]),
                 np.abs(rot_r[:, j]),
                 rtol=1e-11,
                 atol=1e-11,
@@ -1833,22 +1833,22 @@ cat(sprintf(
     s_dwls = so.multivar.fit_sem(
         formula, sample_cov=R_ab, n_obs=n_ab, var_names=names, estimator="dwls", se="expected"
     )
-    assert all(s["converged"] for s in (s_ml, s_obs, s_gls, s_uls, s_dwls))
-    assert s_ml["df"] == 8 and s_obs["se"] == "observed"
+    assert all(s.converged for s in (s_ml, s_obs, s_gls, s_uls, s_dwls))
+    assert s_ml.df == 8 and s_obs.se == "observed"
 
     # Exact GLS & ULS discrepancy formulas
-    diff_gls = (s_gls["sample_cov"] - s_gls["implied_cov"]) @ np.linalg.inv(s_gls["sample_cov"])
+    diff_gls = (s_gls.sample_cov - s_gls.implied_cov) @ np.linalg.inv(s_gls.sample_cov)
     _assert_close(
-        s_gls["discrepancy"], 0.5 * float(np.trace(diff_gls @ diff_gls)), rtol=1e-11, atol=1e-11
+        s_gls.discrepancy, 0.5 * float(np.trace(diff_gls @ diff_gls)), rtol=1e-11, atol=1e-11
     )
-    diff_uls = s_uls["sample_cov"] - s_uls["implied_cov"]
+    diff_uls = s_uls.sample_cov - s_uls.implied_cov
     _assert_close(
-        s_uls["discrepancy"], 0.5 * float(np.trace(diff_uls @ diff_uls)), rtol=1e-11, atol=1e-11
+        s_uls.discrepancy, 0.5 * float(np.trace(diff_uls @ diff_uls)), rtol=1e-11, atol=1e-11
     )
     # Observed vs Expected SEs are close under ML
-    _assert_close(s_obs["chi2"], s_ml["chi2"], rtol=1e-11, atol=1e-11)
-    se_exp = np.array([r["se"] for r in s_ml["params"] if r["free"]])
-    se_obs = np.array([r["se"] for r in s_obs["params"] if r["free"]])
+    _assert_close(s_obs.chi2, s_ml.chi2, rtol=1e-11, atol=1e-11)
+    se_exp = np.array([r["se"] for r in s_ml.params if r["free"]])
+    se_obs = np.array([r["se"] for r in s_obs.params if r["free"]])
     assert np.all(se_obs > 0.0)
     _assert_close(se_obs, se_exp, rtol=0.25, atol=0.02)
 
@@ -1856,12 +1856,12 @@ cat(sprintf(
     s_std = so.multivar.fit_sem(
         formula, sample_cov=R_ab, n_obs=n_ab, var_names=names, estimator="ml", std_lv=True
     )
-    assert s_std["converged"]
-    _assert_close(s_std["chi2"], s_ml["chi2"], rtol=1e-9, atol=1e-9)
-    _assert_close(s_std["implied_cov"], s_ml["implied_cov"], rtol=1e-7, atol=1e-7)
+    assert s_std.converged
+    _assert_close(s_std.chi2, s_ml.chi2, rtol=1e-9, atol=1e-9)
+    _assert_close(s_std.implied_cov, s_ml.implied_cov, rtol=1e-7, atol=1e-7)
     lv_vars = [
         r
-        for r in s_std["params"]
+        for r in s_std.params
         if r["op"] == "~~" and r["lhs"] == r["rhs"] in ("verbal", "nonverbal")
     ]
     assert len(lv_vars) == 2 and all(
@@ -1877,20 +1877,20 @@ cat(sprintf(
     s_fix = so.multivar.fit_sem(
         formula_fix, sample_cov=R_ab, n_obs=n_ab, var_names=names, estimator="ml"
     )
-    assert s_fix["converged"] and s_fix["df"] == 9
-    fixed_row = next(r for r in s_fix["params"] if r["lhs"] == "verbal" and r["rhs"] == "reading")
+    assert s_fix.converged and s_fix.df == 9
+    fixed_row = next(r for r in s_fix.params if r["lhs"] == "verbal" and r["rhs"] == "reading")
     assert not fixed_row["free"] and abs(fixed_row["estimate"] - 0.8) < 1e-12
 
     # 4. Exact 90% RMSEA CI via noncentral chi-square inversion
-    chi2_obs, df_m = s_ml["chi2"], s_ml["df"]
-    lam_lo = df_m * (n_ab - 1) * (s_ml["rmsea_ci_lower"] ** 2)
-    lam_hi = df_m * (n_ab - 1) * (s_ml["rmsea_ci_upper"] ** 2)
-    if s_ml["rmsea_ci_lower"] > 0.0:
+    chi2_obs, df_m = s_ml.chi2, s_ml.df
+    lam_lo = df_m * (n_ab - 1) * (s_ml.rmsea_ci_lower ** 2)
+    lam_hi = df_m * (n_ab - 1) * (s_ml.rmsea_ci_upper ** 2)
+    if s_ml.rmsea_ci_lower > 0.0:
         _assert_close(sp_stats.ncx2.cdf(chi2_obs, df_m, lam_lo), 0.95, rtol=1e-8, atol=1e-8)
     _assert_close(sp_stats.ncx2.cdf(chi2_obs, df_m, lam_hi), 0.05, rtol=1e-8, atol=1e-8)
 
     # 5. Modification Indices detect omitted cross-loading `nonverbal =~ general` on ability.cov
-    top_mi = max(s_ml["modification_indices"], key=lambda m: m["mi"])
+    top_mi = max(s_ml.modification_indices, key=lambda m: m["mi"])
     assert top_mi["mi"] > 10.0
     s_freed = so.multivar.fit_sem(
         formula + f"\n{top_mi['lhs']} {top_mi['op']} {top_mi['rhs']}",
@@ -1899,7 +1899,7 @@ cat(sprintf(
         var_names=names,
         estimator="ml",
     )
-    assert s_freed["converged"] and (s_ml["chi2"] - s_freed["chi2"]) > 10.0
+    assert s_freed.converged and (s_ml.chi2 - s_freed.chi2) > 10.0
 
 
 def test_multivar_copulas_student_t_joe_indep_itau_and_c_d_vines() -> None:

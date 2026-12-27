@@ -753,6 +753,13 @@ def hac_mean_test(
     auto: str | None = None,
     small_sample_adjust: bool = False,
 ) -> dict[str, Any]: ...
+def weighted_mean_estimate(
+    sample: Sample,
+    y: Any,
+    weights: Any | None = None,
+    weight_type: str | None = None,
+    missing: str = "raise",
+) -> Estimate: ...
 
 __all__ = [
     "BootstrapEstimate",
@@ -776,4 +783,5 @@ __all__ = [
     "residual_mean_values",
     "sample",
     "sample_from_ids",
+    "weighted_mean_estimate",
 ]

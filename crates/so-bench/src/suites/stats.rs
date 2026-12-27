@@ -1,13 +1,13 @@
 use std::f64::consts::{FRAC_2_PI, SQRT_2};
 use std::hint::black_box;
 
-use so_core::{Alternative, SoRng};
+use so_core::{Alternative, MissingPolicy, SoRng, Weights};
 use so_dist::{ContinuousDist, Normal};
 use so_linalg::{Mat, MatRef, mat_ref_col_major, mat_ref_row_major, mat_to_row_major};
 use so_stats::{
-    BandwidthRule, Kde1d, KendallVariant, KernelKind, QuantileMethod, WelfordAccumulator,
-    cqr_intervals, jackknife_plus_intervals, kendall_tau, mann_whitney_u, mean, pearson_corr,
-    pearson_r, quantile_sorted, r2_oos, romano_wolf_stepdown, variance,
+    BandwidthRule, Kde1d, KendallVariant, KernelKind, QuantileMethod, WeightedStatsConfig,
+    WelfordAccumulator, cqr_intervals, jackknife_plus_intervals, kendall_tau, mann_whitney_u, mean,
+    pearson_corr, pearson_r, quantile_sorted, r2_oos, romano_wolf_stepdown, variance,
 };
 
 use crate::harness::{BenchCaseResult, RunConfig, run_case};
@@ -404,9 +404,83 @@ fn bench_r2_oos_100k(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String>
     )
 }
 
+fn bench_weighted_stats_cov_dual_layout(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p) = if cfg.quick { (2_000, 16) } else { (10_000, 32) };
+    let mut rng = SoRng::seed(909);
+    let x_mat = Mat::from_fn(n, p, |i, j| {
+        if i % 500 == 17 && j == 0 {
+            f64::NAN
+        } else {
+            0.2 * (j as f64) + rng.standard_normal()
+        }
+    });
+    let x_col_buf = mat_to_col_major(x_mat.as_ref());
+    let x_col = mat_ref_col_major(&x_col_buf, n, p).map_err(|e| e.to_string())?;
+    let x_row_buf = mat_to_row_major(x_mat.as_ref());
+    let x_row = mat_ref_row_major(&x_row_buf, n, p).map_err(|e| e.to_string())?;
+
+    let w_raw: Vec<f64> = (0..n)
+        .map(|i| {
+            if i % 25 == 0 {
+                0.0
+            } else {
+                0.5 + 2.0 * rng.next_f64()
+            }
+        })
+        .collect();
+    let cfg_aw = WeightedStatsConfig::new()
+        .with_weights(Weights::analytic(w_raw.clone()).map_err(|e| e.to_string())?)
+        .with_missing(MissingPolicy::Omit);
+    let cfg_aw_scaled = WeightedStatsConfig::new()
+        .with_weights(
+            Weights::analytic(w_raw.iter().map(|&v| v * 7.5).collect())
+                .map_err(|e| e.to_string())?,
+        )
+        .with_missing(MissingPolicy::Omit);
+    let col0: Vec<f64> = (0..n).map(|i| x_mat[(i, 1)]).collect();
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "weighted_stats_cov_dual_layout",
+        warmup,
+        iters,
+        || {
+            let cov_cm = cfg_aw
+                .cov_matrix(black_box(x_col))
+                .map_err(|e| e.to_string())?;
+            let cov_rm = cfg_aw
+                .cov_matrix(black_box(x_row))
+                .map_err(|e| e.to_string())?;
+            let var1 = cfg_aw
+                .variance(black_box(&col0))
+                .map_err(|e| e.to_string())?;
+            let var1_sc = cfg_aw_scaled
+                .variance(black_box(&col0))
+                .map_err(|e| e.to_string())?;
+            let mut max_diff = (var1 - var1_sc).abs();
+            for j in 0..p {
+                for i in 0..p {
+                    max_diff = max_diff.max((cov_cm[(i, j)] - cov_rm[(i, j)]).abs());
+                }
+            }
+            if !max_diff.is_finite() || max_diff > 1e-11 {
+                return Err(format!(
+                    "weighted_stats_cov_dual_layout failed: max_diff={max_diff:.3e}"
+                ));
+            }
+            Ok(Some(max_diff))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [CaseFn; 8] = [
+    let cases: [CaseFn; 9] = [
         bench_kendall_tau_n20k,
         bench_mann_whitney_u_n50k,
         bench_kde1d_fft_n50k,
@@ -415,6 +489,7 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         bench_romano_wolf_stepdown,
         bench_welford_accumulator_100k,
         bench_r2_oos_100k,
+        bench_weighted_stats_cov_dual_layout,
     ];
     let mut results = Vec::with_capacity(cases.len());
     for func in cases {

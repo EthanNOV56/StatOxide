@@ -1,7 +1,7 @@
 //! Comprehensive unit test suite for `so-survival` verifying exact analytical identities,
 //! numerical stability, statistical parameter recovery, and cross-estimator equivalences.
 
-use so_core::{OwnedColumn, SoError, SoRng, Table};
+use so_core::{MissingPolicy, OwnedColumn, SoError, SoRng, Table, WeightKind, Weights};
 use so_linalg::{Mat, mat_from_row_major};
 use so_special::norm_ppf;
 
@@ -10,8 +10,8 @@ use crate::{
     FineGrayConfig, FineGrayModel, FlemingHarrington, KaplanMeier, KmCiMethod, LogRankWeight,
     NelsonAalen, RoystonParmarConfig, RoystonParmarModel, RoystonParmarScale, TieMethod,
     ZphTransform, concordance_index, concordance_index_details, cox_zph_test,
-    integrated_brier_score, ipcw_brier_score, logrank_test, time_dependent_auc, uno_c_index,
-    weighted_logrank_test,
+    cox_zph_test_with_coef, integrated_brier_score, ipcw_brier_score, logrank_test,
+    time_dependent_auc, uno_c_index, weighted_logrank_test,
 };
 
 fn assert_close(got: f64, expected: f64, tol: f64, ctx: &str) {
@@ -1692,4 +1692,1716 @@ fn survival_row_major_col_major_parity() -> so_core::SoResult<()> {
     assert_close(ibs_rm, ibs_cm, 1e-14, "IBS RM vs CM");
 
     Ok(())
+}
+
+#[test]
+fn adr005_cox_efron_exact_15digit_sampling_and_frequency_fixtures() {
+    // ADR-005 §4.2 exact 15-digit Cox PH Efron fixture:
+    // time=[2,3,3,5,7,9], status=[1,1,1,0,1,1], x=[0.2,1.1,-0.5,0.8,1.5,-0.2]
+    let time = [2.0, 3.0, 3.0, 5.0, 7.0, 9.0];
+    let status = [true, true, true, false, true, true];
+    let x_vec = [0.2, 1.1, -0.5, 0.8, 1.5, -0.2];
+    let x = mat_from_row_major(&x_vec, 6, 1).unwrap();
+
+    // 1. Sampling weights: pw = [1.5, 0.7, 2.2, 1.1, 0.9, 1.8]
+    let pw = vec![1.5, 0.7, 2.2, 1.1, 0.9, 1.8];
+    let cfg_pw = CoxConfig::default()
+        .with_tie_method(TieMethod::Efron)
+        .with_weights(Weights::sampling(pw.clone()).unwrap())
+        .with_robust(true)
+        .with_col_names(vec!["x".to_owned()]);
+    let fit_pw = CoxPhModel::fit(x.as_ref(), &time, &status, &cfg_pw).unwrap();
+    assert_close(
+        fit_pw.coefficients[0],
+        -0.052077997226768,
+        1e-11,
+        "Cox Sampling Efron beta",
+    );
+    assert_close(
+        fit_pw.std_errors[0],
+        0.439358441358536,
+        1e-11,
+        "Cox Sampling Efron Lin-Wei SE",
+    );
+    let diag_pw = fit_pw.diagnostics();
+    assert_eq!(diag_pw.weight_kind, WeightKind::Sampling);
+    assert_eq!(diag_pw.n_raw, Some(6));
+    assert_eq!(diag_pw.n_active, Some(6));
+    assert_eq!(diag_pw.n_eff, Some(6.0));
+    assert_eq!(diag_pw.log_likelihood, None);
+    assert_eq!(diag_pw.aic, None);
+    assert_eq!(diag_pw.bic, None);
+    assert_eq!(fit_pw.lr_test.df, None);
+    assert_eq!(fit_pw.score_test.df, None);
+    assert!(fit_pw.lr_test.p_value.is_nan());
+    assert!(fit_pw.score_test.p_value.is_nan());
+    let summary_pw = fit_pw.summary().to_markdown();
+    assert!(!summary_pw.contains("LR test"));
+    assert!(!summary_pw.contains("Score test"));
+
+    // 2. Frequency weights: fw = [2, 1, 3, 2, 1, 2], N_f = 11, M_{t=3} = 4
+    let fw = vec![2.0, 1.0, 3.0, 2.0, 1.0, 2.0];
+    let cfg_fw_naive = CoxConfig::default()
+        .with_tie_method(TieMethod::Efron)
+        .with_weights(Weights::frequency(fw.clone()).unwrap())
+        .with_robust(false);
+    let fit_fw_naive = CoxPhModel::fit(x.as_ref(), &time, &status, &cfg_fw_naive).unwrap();
+    let cfg_fw_rob = cfg_fw_naive.clone().with_robust(true);
+    let fit_fw_rob = CoxPhModel::fit(x.as_ref(), &time, &status, &cfg_fw_rob).unwrap();
+
+    assert_close(
+        fit_fw_naive.coefficients[0],
+        -0.196920892685325,
+        1e-11,
+        "Cox Freq Efron beta",
+    );
+    assert_close(
+        fit_fw_naive.std_errors[0],
+        0.537598053932796,
+        1e-11,
+        "Cox Freq Efron naive SE",
+    );
+    assert_close(
+        fit_fw_rob.std_errors[0],
+        0.340870981802845,
+        1e-11,
+        "Cox Freq Efron Lin-Wei SE",
+    );
+    let diag_fw = fit_fw_rob.diagnostics();
+    assert_eq!(diag_fw.weight_kind, WeightKind::Frequency);
+    assert_eq!(diag_fw.n_raw, Some(6));
+    assert_eq!(diag_fw.n_active, Some(6));
+    assert_eq!(diag_fw.n_eff, Some(11.0));
+    assert_eq!(fit_fw_rob.n_events, 9);
+
+    // 3. Exact row-replication identity against expanded 11-row Uniform fit (Efron + Breslow + Clustered)
+    let mut t_exp = Vec::new();
+    let mut s_exp = Vec::new();
+    let mut x_exp = Vec::new();
+    let clusters_comp = [10_usize, 10, 20, 20, 30, 30];
+    let mut cl_exp = Vec::new();
+    for i in 0..6 {
+        let reps = fw[i] as usize;
+        for _ in 0..reps {
+            t_exp.push(time[i]);
+            s_exp.push(status[i]);
+            x_exp.push(x_vec[i]);
+            cl_exp.push(clusters_comp[i]);
+        }
+    }
+    let x_exp_mat = mat_from_row_major(&x_exp, t_exp.len(), 1).unwrap();
+
+    for tie in [TieMethod::Efron, TieMethod::Breslow] {
+        let f_comp = CoxPhModel::fit(
+            x.as_ref(),
+            &time,
+            &status,
+            &CoxConfig::default()
+                .with_tie_method(tie)
+                .with_weights(Weights::frequency(fw.clone()).unwrap())
+                .with_robust(true),
+        )
+        .unwrap();
+        let f_exp = CoxPhModel::fit(
+            x_exp_mat.as_ref(),
+            &t_exp,
+            &s_exp,
+            &CoxConfig::default().with_tie_method(tie).with_robust(true),
+        )
+        .unwrap();
+        assert_close(
+            f_comp.coefficients[0],
+            f_exp.coefficients[0],
+            1e-13,
+            "Cox Freq == Expanded beta",
+        );
+        assert_close(
+            f_comp.naive_vcov[(0, 0)],
+            f_exp.naive_vcov[(0, 0)],
+            1e-13,
+            "Cox Freq == Expanded naive_vcov",
+        );
+        assert_close(
+            f_comp.robust_vcov[(0, 0)],
+            f_exp.robust_vcov[(0, 0)],
+            1e-13,
+            "Cox Freq == Expanded robust_vcov",
+        );
+        assert_close(
+            f_comp.log_partial_likelihood,
+            f_exp.log_partial_likelihood,
+            1e-13,
+            "Cox Freq == Expanded LL",
+        );
+
+        // Clustered Frequency == Clustered Expanded
+        let fc_comp = CoxPhModel::fit(
+            x.as_ref(),
+            &time,
+            &status,
+            &CoxConfig::default()
+                .with_tie_method(tie)
+                .with_weights(Weights::frequency(fw.clone()).unwrap())
+                .with_clusters(&clusters_comp),
+        )
+        .unwrap();
+        let fc_exp = CoxPhModel::fit(
+            x_exp_mat.as_ref(),
+            &t_exp,
+            &s_exp,
+            &CoxConfig::default()
+                .with_tie_method(tie)
+                .with_clusters(&cl_exp),
+        )
+        .unwrap();
+        assert_close(
+            fc_comp.std_errors[0],
+            fc_exp.std_errors[0],
+            1e-13,
+            "Cox Freq Clustered == Expanded SE",
+        );
+    }
+}
+
+#[test]
+fn adr005_cox_freq_efron_large_count_o1_matches_expanded() {
+    // M_{t=3} = 4000 > 1024 triggers O(1) lgamma/digamma/trigamma + Euler-Maclaurin kernel.
+    let time = [2.0, 3.0, 3.0, 5.0, 7.0, 9.0];
+    let status = [true, true, true, false, true, true];
+    let x_vec = [0.2, 1.1, -0.5, 0.8, 1.5, -0.2];
+    let x = mat_from_row_major(&x_vec, 6, 1).unwrap();
+
+    let scale = 1000usize;
+    let base_fw = [2usize, 1, 3, 2, 1, 2];
+    let fw_large: Vec<f64> = base_fw.iter().map(|&c| (c * scale) as f64).collect();
+
+    let fit_o1 = CoxPhModel::fit(
+        x.as_ref(),
+        &time,
+        &status,
+        &CoxConfig::default()
+            .with_tie_method(TieMethod::Efron)
+            .with_weights(Weights::frequency(fw_large).unwrap())
+            .with_robust(true),
+    )
+    .unwrap();
+
+    // Expand to 11,000 unit rows for independent unpruned ground-truth verification.
+    let mut t_exp = Vec::with_capacity(11 * scale);
+    let mut s_exp = Vec::with_capacity(11 * scale);
+    let mut x_exp = Vec::with_capacity(11 * scale);
+    for i in 0..6 {
+        for _ in 0..(base_fw[i] * scale) {
+            t_exp.push(time[i]);
+            s_exp.push(status[i]);
+            x_exp.push(x_vec[i]);
+        }
+    }
+    let x_exp_mat = mat_from_row_major(&x_exp, t_exp.len(), 1).unwrap();
+    let fit_exp = CoxPhModel::fit(
+        x_exp_mat.as_ref(),
+        &t_exp,
+        &s_exp,
+        &CoxConfig::default()
+            .with_tie_method(TieMethod::Efron)
+            .with_robust(true),
+    )
+    .unwrap();
+
+    assert_close(
+        fit_o1.coefficients[0],
+        fit_exp.coefficients[0],
+        1e-12,
+        "O(1) large-count Efron beta vs expanded",
+    );
+    assert_close(
+        fit_o1.naive_vcov[(0, 0)],
+        fit_exp.naive_vcov[(0, 0)],
+        1e-12,
+        "O(1) large-count Efron naive_vcov vs expanded",
+    );
+    assert_close(
+        fit_o1.robust_vcov[(0, 0)],
+        fit_exp.robust_vcov[(0, 0)],
+        1e-12,
+        "O(1) large-count Efron robust_vcov vs expanded",
+    );
+    let ll_rel = (fit_o1.log_partial_likelihood - fit_exp.log_partial_likelihood).abs()
+        / fit_exp.log_partial_likelihood.abs().max(1.0);
+    assert!(
+        ll_rel < 1e-12,
+        "O(1) large-count Efron LL rel_err={ll_rel:.3e}"
+    );
+
+    // Huge count (10^7 per row -> M_{t=3} = 4e7) runs instantaneously in O(1).
+    let fw_huge: Vec<f64> = base_fw.iter().map(|&c| (c as f64) * 1e7).collect();
+    let fit_huge = CoxPhModel::fit(
+        x.as_ref(),
+        &time,
+        &status,
+        &CoxConfig::default()
+            .with_tie_method(TieMethod::Efron)
+            .with_weights(Weights::frequency(fw_huge).unwrap())
+            .with_robust(true),
+    )
+    .unwrap();
+    assert!(fit_huge.converged);
+    assert!(fit_huge.coefficients[0].is_finite());
+    assert!(fit_huge.std_errors[0].is_finite() && fit_huge.std_errors[0] > 0.0);
+}
+
+#[test]
+fn adr005_cox_scale_invariance_dead_rows_and_refusals() {
+    let time = [2.0, 3.0, 3.0, 5.0, 7.0, 9.0, 11.0, 12.0];
+    let status = [true, true, true, false, true, true, true, false];
+    let x_data = [
+        0.2, 1.0, 1.1, -0.5, -0.5, 0.4, 0.8, -1.2, 1.5, 0.7, -0.2, -0.3, 0.6, 0.9, -0.9, 0.2,
+    ];
+    let x = mat_from_row_major(&x_data, 8, 2).unwrap();
+    let base_w = vec![1.5, 0.7, 2.2, 1.1, 0.9, 1.8, 1.3, 0.6];
+    let clusters = [1usize, 1, 2, 2, 3, 3, 4, 4];
+
+    // 1. Scale invariance under w -> 8.0*w (0-ULP dyadic), 7.5*w, and 1e120*w
+    for (tie, is_sampling) in [
+        (TieMethod::Efron, true),
+        (TieMethod::Breslow, true),
+        (TieMethod::Efron, false),
+    ] {
+        let mk_w = |scale: f64| -> Weights {
+            let scaled: Vec<f64> = base_w.iter().map(|&v| v * scale).collect();
+            if is_sampling {
+                Weights::sampling(scaled).unwrap()
+            } else {
+                Weights::analytic(scaled).unwrap()
+            }
+        };
+        let fit_1 = CoxPhModel::fit(
+            x.as_ref(),
+            &time,
+            &status,
+            &CoxConfig::default()
+                .with_tie_method(tie)
+                .with_weights(mk_w(1.0))
+                .with_robust(true),
+        )
+        .unwrap();
+        let fit_8 = CoxPhModel::fit(
+            x.as_ref(),
+            &time,
+            &status,
+            &CoxConfig::default()
+                .with_tie_method(tie)
+                .with_weights(mk_w(8.0))
+                .with_robust(true),
+        )
+        .unwrap();
+        let fit_75 = CoxPhModel::fit(
+            x.as_ref(),
+            &time,
+            &status,
+            &CoxConfig::default()
+                .with_tie_method(tie)
+                .with_weights(mk_w(7.5))
+                .with_robust(true),
+        )
+        .unwrap();
+        let fit_huge = CoxPhModel::fit(
+            x.as_ref(),
+            &time,
+            &status,
+            &CoxConfig::default()
+                .with_tie_method(tie)
+                .with_weights(mk_w(1e120))
+                .with_robust(true),
+        )
+        .unwrap();
+
+        // Dyadic 8.0*w -> 0-ULP bit-exact invariance!
+        for j in 0..2 {
+            assert_eq!(
+                fit_1.coefficients[j].to_bits(),
+                fit_8.coefficients[j].to_bits()
+            );
+            assert_eq!(fit_1.std_errors[j].to_bits(), fit_8.std_errors[j].to_bits());
+        }
+        assert_eq!(
+            fit_1.log_partial_likelihood.to_bits(),
+            fit_8.log_partial_likelihood.to_bits()
+        );
+
+        for (lbl, other) in [("7.5*w", &fit_75), ("1e120*w", &fit_huge)] {
+            for j in 0..2 {
+                assert_close(
+                    other.coefficients[j],
+                    fit_1.coefficients[j],
+                    1e-13,
+                    &format!("Cox {lbl} beta[{j}]"),
+                );
+                assert_close(
+                    other.std_errors[j],
+                    fit_1.std_errors[j],
+                    1e-13,
+                    &format!("Cox {lbl} se[{j}]"),
+                );
+            }
+            assert_close(
+                other.log_partial_likelihood,
+                fit_1.log_partial_likelihood,
+                1e-12,
+                &format!("Cox {lbl} LL"),
+            );
+        }
+    }
+
+    // 2. Zero-weight dead-row & dead-cluster padding invariance (extreme covariates x = ±1e6)
+    let mut time_pad = time.to_vec();
+    time_pad.extend_from_slice(&[1.0, 4.0]);
+    let mut status_pad = status.to_vec();
+    status_pad.extend_from_slice(&[true, true]);
+    let mut x_pad_data = x_data.to_vec();
+    x_pad_data.extend_from_slice(&[1e6, -1e6, -1e6, 1e6]);
+    let x_pad = mat_from_row_major(&x_pad_data, 10, 2).unwrap();
+    let mut w_pad = base_w.clone();
+    w_pad.extend_from_slice(&[0.0, 0.0]);
+    let mut cl_pad = clusters.to_vec();
+    cl_pad.extend_from_slice(&[999, 999]);
+
+    let fit_cl_base = CoxPhModel::fit(
+        x.as_ref(),
+        &time,
+        &status,
+        &CoxConfig::default()
+            .with_weights(Weights::sampling(base_w.clone()).unwrap())
+            .with_clusters(&clusters),
+    )
+    .unwrap();
+    let fit_cl_pad = CoxPhModel::fit(
+        x_pad.as_ref(),
+        &time_pad,
+        &status_pad,
+        &CoxConfig::default()
+            .with_weights(Weights::sampling(w_pad).unwrap())
+            .with_clusters(&cl_pad),
+    )
+    .unwrap();
+    assert_eq!(fit_cl_pad.n_obs, 10);
+    assert_eq!(fit_cl_pad.n_active, 8);
+    assert_eq!(fit_cl_pad.n_eff, 8.0);
+    assert_eq!(fit_cl_pad.n_events, fit_cl_base.n_events);
+    for j in 0..2 {
+        assert_close(
+            fit_cl_pad.coefficients[j],
+            fit_cl_base.coefficients[j],
+            1e-13,
+            "Cox dead-row beta",
+        );
+        assert_close(
+            fit_cl_pad.std_errors[j],
+            fit_cl_base.std_errors[j],
+            1e-13,
+            "Cox dead-row clustered SE",
+        );
+    }
+    assert_close(
+        fit_cl_pad.concordance,
+        fit_cl_base.concordance,
+        1e-14,
+        "Cox dead-row concordance",
+    );
+
+    // 3. Single active cluster + dead all-zero cluster -> G_act == 1 MUST fail!
+    let mut cl_one_active = vec![1usize; 8];
+    cl_one_active.extend_from_slice(&[999, 999]);
+    let mut w_one_act = base_w.clone();
+    w_one_act.extend_from_slice(&[0.0, 0.0]);
+    assert!(matches!(
+        CoxPhModel::fit(
+            x_pad.as_ref(),
+            &time_pad,
+            &status_pad,
+            &CoxConfig::default()
+                .with_weights(Weights::sampling(w_one_act).unwrap())
+                .with_clusters(&cl_one_active),
+        ),
+        Err(SoError::InsufficientObservations { .. })
+    ));
+
+    // 4. Mandatory refusals:
+    // (a) TieMethod::Exact with non-unit weights -> UnsupportedOperation
+    assert!(matches!(
+        CoxPhModel::fit(
+            x.as_ref(),
+            &time,
+            &status,
+            &CoxConfig::default()
+                .with_tie_method(TieMethod::Exact)
+                .with_weights(Weights::analytic(base_w.clone()).unwrap()),
+        ),
+        Err(SoError::UnsupportedOperation(_))
+    ));
+    assert!(matches!(
+        CoxPhModel::fit(
+            x.as_ref(),
+            &time,
+            &status,
+            &CoxConfig::default()
+                .with_tie_method(TieMethod::Exact)
+                .with_weights(
+                    Weights::frequency(vec![2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]).unwrap()
+                ),
+        ),
+        Err(SoError::UnsupportedOperation(_))
+    ));
+    // All active weights == 1.0 with zero-weight dead rows IS allowed under TieMethod::Exact!
+    let mut w_exact_unit = vec![1.0; 8];
+    w_exact_unit.extend_from_slice(&[0.0, 0.0]);
+    assert!(
+        CoxPhModel::fit(
+            x_pad.as_ref(),
+            &time_pad,
+            &status_pad,
+            &CoxConfig::default()
+                .with_tie_method(TieMethod::Exact)
+                .with_weights(Weights::analytic(w_exact_unit).unwrap()),
+        )
+        .is_ok()
+    );
+
+    // (b) Sampling + robust == false (no clusters) -> InvalidInput
+    assert!(matches!(
+        CoxPhModel::fit(
+            x.as_ref(),
+            &time,
+            &status,
+            &CoxConfig::default()
+                .with_weights(Weights::sampling(base_w.clone()).unwrap())
+                .with_robust(false),
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+
+    // (c) MissingPolicy::Propagate -> InvalidInput
+    assert!(matches!(
+        CoxPhModel::fit(
+            x.as_ref(),
+            &time,
+            &status,
+            &CoxConfig::default().with_missing(MissingPolicy::Propagate),
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+
+    // (d) Direct non-integer Frequency literal -> InvalidInput
+    assert!(matches!(
+        CoxPhModel::fit(
+            x.as_ref(),
+            &time,
+            &status,
+            &CoxConfig::default().with_weights(Weights::Frequency(vec![
+                1.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0
+            ])),
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+
+    // (e) ±Inf under MissingPolicy::Omit -> NonFiniteInput
+    let mut time_inf = time;
+    time_inf[3] = f64::INFINITY;
+    assert!(matches!(
+        CoxPhModel::fit(
+            x.as_ref(),
+            &time_inf,
+            &status,
+            &CoxConfig::default().with_missing(MissingPolicy::Omit),
+        ),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+
+    // (f) All-zero retained weights after MissingPolicy::Omit -> InvalidInput
+    let mut time_nan = time;
+    time_nan[0] = f64::NAN;
+    let w_only_row0 = Weights::Analytic(vec![5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    assert!(matches!(
+        CoxPhModel::fit(
+            x.as_ref(),
+            &time_nan,
+            &status,
+            &CoxConfig::default()
+                .with_weights(w_only_row0)
+                .with_missing(MissingPolicy::Omit),
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn adr005_cox_and_aft_fit_formula_alignment_and_dot_non_leakage() {
+    // 10 rows with NaNs on rows 1 (duration), 4 (event F64), 7 (x1), 9 (weights).
+    let time_raw = vec![2.0, f64::NAN, 3.5, 4.0, 5.5, 6.0, 7.5, 8.0, 9.5, 10.0];
+    let event_raw = vec![1.0, 1.0, 1.0, 0.0, f64::NAN, 1.0, 1.0, 1.0, 0.0, 1.0];
+    let x1_raw = vec![0.2, 0.5, 1.1, -0.5, 0.3, 0.8, 1.5, f64::NAN, -0.2, 0.4];
+    let x2_raw = vec![1.0, -0.2, -0.4, 0.9, 0.1, -0.8, 0.6, 0.3, -0.5, 0.7];
+    let w_raw = vec![1.2, 0.8, 1.5, 0.9, 1.1, 2.0, 0.7, 1.3, 1.4, f64::NAN];
+    let strata_raw = vec![0usize, 1, 0, 1, 0, 1, 0, 1, 0, 1];
+    let clusters_raw = vec![10usize, 10, 10, 20, 20, 20, 30, 30, 30, 30];
+
+    let table = Table::from_columns([
+        ("time", OwnedColumn::F64(time_raw.clone())),
+        ("event", OwnedColumn::F64(event_raw.clone())),
+        ("x1", OwnedColumn::F64(x1_raw.clone())),
+        ("x2", OwnedColumn::F64(x2_raw.clone())),
+    ])
+    .unwrap();
+
+    let kept = [0usize, 2, 3, 5, 6, 8];
+    let t_k: Vec<f64> = kept.iter().map(|&i| time_raw[i]).collect();
+    let e_k: Vec<bool> = kept.iter().map(|&i| event_raw[i] == 1.0).collect();
+    let x_k_data: Vec<f64> = kept.iter().flat_map(|&i| [x1_raw[i], x2_raw[i]]).collect();
+    let x_k = mat_from_row_major(&x_k_data, kept.len(), 2).unwrap();
+    let w_k: Vec<f64> = kept.iter().map(|&i| w_raw[i]).collect();
+    let s_k: Vec<usize> = kept.iter().map(|&i| strata_raw[i]).collect();
+    let cl_k: Vec<usize> = kept.iter().map(|&i| clusters_raw[i]).collect();
+
+    // 1. CoxPhModel::fit_formula("~ .") excludes time & event and atomically aligns all aux columns!
+    let cox_f = CoxPhModel::fit_formula(
+        "~ .",
+        &table.as_view(),
+        "time",
+        "event",
+        &CoxConfig::default()
+            .with_weights(Weights::Sampling(w_raw.clone()))
+            .with_strata(&strata_raw)
+            .with_clusters(&clusters_raw)
+            .with_missing(MissingPolicy::Omit),
+    )
+    .unwrap();
+    assert_eq!(cox_f.col_names, vec!["x1", "x2"]);
+    assert_eq!(cox_f.n_obs, kept.len());
+    assert_eq!(cox_f.n_obs_raw, 10);
+    assert_eq!(cox_f.diagnostics().n_raw, Some(10));
+    assert_eq!(cox_f.diagnostics().n_active, Some(kept.len()));
+
+    let cox_ref = CoxPhModel::fit(
+        x_k.as_ref(),
+        &t_k,
+        &e_k,
+        &CoxConfig::default()
+            .with_weights(Weights::sampling(w_k.clone()).unwrap())
+            .with_strata(&s_k)
+            .with_clusters(&cl_k),
+    )
+    .unwrap();
+    for j in 0..2 {
+        assert_close(
+            cox_f.coefficients[j],
+            cox_ref.coefficients[j],
+            1e-13,
+            "Cox fit_formula ~ . beta",
+        );
+        assert_close(
+            cox_f.std_errors[j],
+            cox_ref.std_errors[j],
+            1e-13,
+            "Cox fit_formula ~ . SE",
+        );
+    }
+
+    // 2. AftModel::fit_formula("~ .") excludes time & event and matches manual filtered AftModel::fit!
+    let aft_f = AftModel::fit_formula(
+        "~ .",
+        &table.as_view(),
+        "time",
+        "event",
+        AftFamily::Weibull,
+        &AftConfig::default()
+            .with_weights(Weights::Sampling(w_raw.clone()))
+            .with_clusters(&clusters_raw)
+            .with_missing(MissingPolicy::Omit),
+    )
+    .unwrap();
+    assert_eq!(aft_f.col_names, vec!["x1", "x2"]);
+    assert_eq!(aft_f.n_obs, kept.len());
+    assert_eq!(aft_f.n_obs_raw, 10);
+    assert_eq!(aft_f.diagnostics().weight_kind, WeightKind::Sampling);
+    assert_eq!(aft_f.diagnostics().log_likelihood, None);
+    assert!(aft_f.aic.is_nan() && aft_f.bic.is_nan());
+
+    let aft_ref = AftModel::fit(
+        x_k.as_ref(),
+        &t_k,
+        &e_k,
+        AftFamily::Weibull,
+        &AftConfig::default()
+            .with_weights(Weights::sampling(w_k.clone()).unwrap())
+            .with_clusters(&cl_k),
+    )
+    .unwrap();
+    assert_close(
+        aft_f.intercept.unwrap(),
+        aft_ref.intercept.unwrap(),
+        1e-11,
+        "AFT fit_formula ~ . intercept",
+    );
+    assert_close(
+        aft_f.scale,
+        aft_ref.scale,
+        1e-11,
+        "AFT fit_formula ~ . scale",
+    );
+    for j in 0..2 {
+        assert_close(
+            aft_f.coefficients[j],
+            aft_ref.coefficients[j],
+            1e-11,
+            "AFT fit_formula ~ . beta",
+        );
+        assert_close(
+            aft_f.std_errors[j + 1],
+            aft_ref.std_errors[j + 1],
+            1e-11,
+            "AFT fit_formula ~ . SE",
+        );
+    }
+
+    // 3. ±Inf in duration_col under MissingPolicy::Omit MUST fail with NonFiniteInput!
+    let mut time_inf = time_raw;
+    time_inf[2] = f64::INFINITY;
+    let tbl_inf = Table::from_columns([
+        ("time", OwnedColumn::F64(time_inf)),
+        ("event", OwnedColumn::F64(event_raw)),
+        ("x1", OwnedColumn::F64(x1_raw)),
+        ("x2", OwnedColumn::F64(x2_raw)),
+    ])
+    .unwrap();
+    assert!(matches!(
+        CoxPhModel::fit_formula(
+            "~ .",
+            &tbl_inf.as_view(),
+            "time",
+            "event",
+            &CoxConfig::default().with_missing(MissingPolicy::Omit),
+        ),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+    assert!(matches!(
+        AftModel::fit_formula(
+            "~ .",
+            &tbl_inf.as_view(),
+            "time",
+            "event",
+            AftFamily::Weibull,
+            &AftConfig::default().with_missing(MissingPolicy::Omit),
+        ),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+}
+
+#[test]
+fn adr005_aft_weights_invariance_frequency_and_refusals() {
+    let time = [1.5, 2.2, 3.1, 4.4, 5.0, 6.3, 7.8, 9.2];
+    let event = [true, true, false, true, true, false, true, true];
+    let x_vec = [-1.2, -0.5, 0.1, 0.4, 0.9, -0.8, 1.3, 0.2];
+    let x = mat_from_row_major(&x_vec, 8, 1).unwrap();
+
+    // 1. Frequency row-replication identity (classical and robust)
+    let fw = vec![2.0, 1.0, 3.0, 2.0, 1.0, 2.0, 1.0, 3.0];
+    let mut t_exp = Vec::new();
+    let mut e_exp = Vec::new();
+    let mut x_exp = Vec::new();
+    for i in 0..8 {
+        for _ in 0..(fw[i] as usize) {
+            t_exp.push(time[i]);
+            e_exp.push(event[i]);
+            x_exp.push(x_vec[i]);
+        }
+    }
+    let x_exp_mat = mat_from_row_major(&x_exp, t_exp.len(), 1).unwrap();
+
+    for robust in [false, true] {
+        let f_comp = AftModel::fit(
+            x.as_ref(),
+            &time,
+            &event,
+            AftFamily::Weibull,
+            &AftConfig::default()
+                .with_weights(Weights::frequency(fw.clone()).unwrap())
+                .with_robust(robust),
+        )
+        .unwrap();
+        let f_exp = AftModel::fit(
+            x_exp_mat.as_ref(),
+            &t_exp,
+            &e_exp,
+            AftFamily::Weibull,
+            &AftConfig::default().with_robust(robust),
+        )
+        .unwrap();
+        assert_eq!(f_comp.n_events, f_exp.n_events);
+        assert_close(
+            f_comp.log_likelihood,
+            f_exp.log_likelihood,
+            1e-11,
+            "AFT Freq == Expanded LL",
+        );
+        assert_close(f_comp.bic, f_exp.bic, 1e-11, "AFT Freq == Expanded BIC");
+        for k in 0..f_comp.params.len() {
+            assert_close(
+                f_comp.params[k],
+                f_exp.params[k],
+                1e-9,
+                "AFT Freq == Expanded param",
+            );
+            assert_close(
+                f_comp.std_errors[k],
+                f_exp.std_errors[k],
+                1e-9,
+                "AFT Freq == Expanded SE",
+            );
+        }
+    }
+
+    // 2. Analytic scale invariance (w -> 7.5*w, 1e120*w) + dead-row padding invariance
+    let aw = vec![0.6, 1.4, 2.1, 0.9, 1.3, 0.7, 1.8, 1.2];
+    let aw_75: Vec<f64> = aw.iter().map(|&v| v * 7.5).collect();
+    let aw_huge: Vec<f64> = aw.iter().map(|&v| v * 1e120).collect();
+
+    let a_base = AftModel::fit(
+        x.as_ref(),
+        &time,
+        &event,
+        AftFamily::LogNormal,
+        &AftConfig::default().with_weights(Weights::analytic(aw.clone()).unwrap()),
+    )
+    .unwrap();
+    let a_75 = AftModel::fit(
+        x.as_ref(),
+        &time,
+        &event,
+        AftFamily::LogNormal,
+        &AftConfig::default().with_weights(Weights::analytic(aw_75).unwrap()),
+    )
+    .unwrap();
+    let a_huge = AftModel::fit(
+        x.as_ref(),
+        &time,
+        &event,
+        AftFamily::LogNormal,
+        &AftConfig::default().with_weights(Weights::analytic(aw_huge).unwrap()),
+    )
+    .unwrap();
+    for (lbl, other) in [("7.5*aw", &a_75), ("1e120*aw", &a_huge)] {
+        assert_close(
+            other.log_likelihood,
+            a_base.log_likelihood,
+            1e-11,
+            &format!("AFT {lbl} LL"),
+        );
+        for k in 0..a_base.params.len() {
+            assert_close(
+                other.params[k],
+                a_base.params[k],
+                1e-11,
+                &format!("AFT {lbl} param[{k}]"),
+            );
+            assert_close(
+                other.std_errors[k],
+                a_base.std_errors[k],
+                1e-10,
+                &format!("AFT {lbl} SE[{k}]"),
+            );
+        }
+    }
+
+    // Dead zero-weight row with extreme x = 1e6 leaves AFT fit identical.
+    let mut t_pad = time.to_vec();
+    t_pad.push(0.01);
+    let mut e_pad = event.to_vec();
+    e_pad.push(true);
+    let mut x_pad_vec = x_vec.to_vec();
+    x_pad_vec.push(1e6);
+    let x_pad = mat_from_row_major(&x_pad_vec, 9, 1).unwrap();
+    let mut aw_pad = aw.clone();
+    aw_pad.push(0.0);
+    let a_pad = AftModel::fit(
+        x_pad.as_ref(),
+        &t_pad,
+        &e_pad,
+        AftFamily::LogNormal,
+        &AftConfig::default().with_weights(Weights::analytic(aw_pad).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(a_pad.n_obs, 9);
+    assert_eq!(a_pad.n_active, 8);
+    assert_close(
+        a_pad.coefficients[0],
+        a_base.coefficients[0],
+        1e-12,
+        "AFT dead-row beta",
+    );
+    assert_close(
+        a_pad.std_errors[1],
+        a_base.std_errors[1],
+        1e-12,
+        "AFT dead-row SE",
+    );
+
+    // 3. Mandatory refusals: Sampling + !robust, Propagate
+    assert!(matches!(
+        AftModel::fit(
+            x.as_ref(),
+            &time,
+            &event,
+            AftFamily::Weibull,
+            &AftConfig::default()
+                .with_weights(Weights::sampling(aw).unwrap())
+                .with_robust(false),
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        AftModel::fit(
+            x.as_ref(),
+            &time,
+            &event,
+            AftFamily::Weibull,
+            &AftConfig::default().with_missing(MissingPolicy::Propagate),
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn adr005_nonparametric_typed_weights_and_missing_policy() {
+    let time = [1.0, 2.0, 2.0, 4.0, 5.0, 7.0];
+    let event = [true, true, true, false, true, true];
+    let fw = vec![2.0, 1.0, 3.0, 2.0, 1.0, 2.0];
+
+    let mut t_exp = Vec::new();
+    let mut e_exp = Vec::new();
+    for i in 0..6 {
+        for _ in 0..(fw[i] as usize) {
+            t_exp.push(time[i]);
+            e_exp.push(event[i]);
+        }
+    }
+
+    // 1. Frequency row-replication identity across KM, NA, FH
+    let w_freq = Weights::frequency(fw).unwrap();
+    let km_f = KaplanMeier::fit_weighted(
+        &time,
+        &event,
+        &w_freq,
+        MissingPolicy::Raise,
+        0.05,
+        KmCiMethod::LogLog,
+    )
+    .unwrap();
+    let km_e = KaplanMeier::fit_weighted(
+        &t_exp,
+        &e_exp,
+        &Weights::Uniform,
+        MissingPolicy::Raise,
+        0.05,
+        KmCiMethod::LogLog,
+    )
+    .unwrap();
+    let na_f =
+        NelsonAalen::fit_weighted(&time, &event, &w_freq, MissingPolicy::Raise, 0.05).unwrap();
+    let na_e = NelsonAalen::fit_weighted(
+        &t_exp,
+        &e_exp,
+        &Weights::Uniform,
+        MissingPolicy::Raise,
+        0.05,
+    )
+    .unwrap();
+    let fh_f = FlemingHarrington::fit_weighted(&time, &event, &w_freq, MissingPolicy::Raise, 0.05)
+        .unwrap();
+    let fh_e = FlemingHarrington::fit_weighted(
+        &t_exp,
+        &e_exp,
+        &Weights::Uniform,
+        MissingPolicy::Raise,
+        0.05,
+    )
+    .unwrap();
+
+    for j in 0..km_f.timeline.len() {
+        assert_close(
+            km_f.survival[j],
+            km_e.survival[j],
+            1e-14,
+            "KM Freq survival",
+        );
+        assert_close(
+            km_f.variance[j],
+            km_e.variance[j],
+            1e-14,
+            "KM Freq variance",
+        );
+        assert_close(
+            na_f.cumulative_hazard[j],
+            na_e.cumulative_hazard[j],
+            1e-14,
+            "NA Freq cum_hazard",
+        );
+        assert_close(
+            na_f.variance[j],
+            na_e.variance[j],
+            1e-14,
+            "NA Freq variance",
+        );
+        assert_close(
+            fh_f.cumulative_hazard[j],
+            fh_e.cumulative_hazard[j],
+            1e-14,
+            "FH Freq cum_hazard",
+        );
+        assert_close(
+            fh_f.variance[j],
+            fh_e.variance[j],
+            1e-14,
+            "FH Freq variance",
+        );
+    }
+
+    // 2. Analytic & Sampling scale invariance (8.0*w 0-ULP, 7.5*w, 1e120*w)
+    let pw = vec![1.5, 0.7, 2.2, 1.1, 0.9, 1.8];
+    let pw_8: Vec<f64> = pw.iter().map(|&v| v * 8.0).collect();
+    let pw_75: Vec<f64> = pw.iter().map(|&v| v * 7.5).collect();
+    let pw_huge: Vec<f64> = pw.iter().map(|&v| v * 1e120).collect();
+
+    let km_s1 = KaplanMeier::fit_weighted(
+        &time,
+        &event,
+        &Weights::sampling(pw.clone()).unwrap(),
+        MissingPolicy::Raise,
+        0.05,
+        KmCiMethod::LogLog,
+    )
+    .unwrap();
+    let km_s8 = KaplanMeier::fit_weighted(
+        &time,
+        &event,
+        &Weights::sampling(pw_8).unwrap(),
+        MissingPolicy::Raise,
+        0.05,
+        KmCiMethod::LogLog,
+    )
+    .unwrap();
+    let km_s75 = KaplanMeier::fit_weighted(
+        &time,
+        &event,
+        &Weights::sampling(pw_75.clone()).unwrap(),
+        MissingPolicy::Raise,
+        0.05,
+        KmCiMethod::LogLog,
+    )
+    .unwrap();
+    let km_shuge = KaplanMeier::fit_weighted(
+        &time,
+        &event,
+        &Weights::sampling(pw_huge).unwrap(),
+        MissingPolicy::Raise,
+        0.05,
+        KmCiMethod::LogLog,
+    )
+    .unwrap();
+    for j in 0..km_s1.timeline.len() {
+        assert_eq!(km_s1.survival[j].to_bits(), km_s8.survival[j].to_bits());
+        assert_eq!(km_s1.variance[j].to_bits(), km_s8.variance[j].to_bits());
+        assert_close(
+            km_s75.survival[j],
+            km_s1.survival[j],
+            1e-14,
+            "KM Sampling 7.5*w S",
+        );
+        assert_close(
+            km_s75.variance[j],
+            km_s1.variance[j],
+            1e-14,
+            "KM Sampling 7.5*w V",
+        );
+        assert_close(
+            km_shuge.survival[j],
+            km_s1.survival[j],
+            1e-14,
+            "KM Sampling 1e120*w S",
+        );
+        assert_close(
+            km_shuge.variance[j],
+            km_s1.variance[j],
+            1e-14,
+            "KM Sampling 1e120*w V",
+        );
+    }
+
+    // 3. MissingPolicy::Omit drops NaN rows, rejects ±Inf, refuses Propagate
+    let time_nan = [1.0, f64::NAN, 2.0, 4.0, 5.0, 7.0];
+    let km_omit = KaplanMeier::fit_weighted(
+        &time_nan,
+        &event,
+        &Weights::Analytic(pw.clone()),
+        MissingPolicy::Omit,
+        0.05,
+        KmCiMethod::LogLog,
+    )
+    .unwrap();
+    assert_eq!(km_omit.n_obs_raw, 6);
+    assert_eq!(km_omit.n_obs, 5);
+
+    let time_inf = [1.0, f64::INFINITY, 2.0, 4.0, 5.0, 7.0];
+    assert!(matches!(
+        KaplanMeier::fit_weighted(
+            &time_inf,
+            &event,
+            &Weights::Uniform,
+            MissingPolicy::Omit,
+            0.05,
+            KmCiMethod::LogLog,
+        ),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+    assert!(matches!(
+        NelsonAalen::fit_weighted(
+            &time,
+            &event,
+            &Weights::Uniform,
+            MissingPolicy::Propagate,
+            0.05,
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        FlemingHarrington::fit_weighted(
+            &time,
+            &event,
+            &Weights::Uniform,
+            MissingPolicy::Propagate,
+            0.05,
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn adr005_round2_s1_nonparametric_sampling_ij_rmst_and_fh_o1() {
+    let time = [1.0, 2.0, 2.0, 4.0, 5.0, 7.0];
+    let event = [true, true, true, false, true, true];
+    let pw = vec![1.5, 0.7, 2.2, 1.1, 0.9, 1.8];
+    let pw_8: Vec<f64> = pw.iter().map(|&v| v * 8.0).collect();
+
+    // S1a: Exact Horvitz-Thompson IJ SE for Fleming-Harrington under Sampling weights with ties.
+    let fh = FlemingHarrington::fit_weighted(
+        &time,
+        &event,
+        &Weights::sampling(pw.clone()).unwrap(),
+        MissingPolicy::Raise,
+        0.05,
+    )
+    .unwrap();
+    let expected_fh_se = [
+        0.166_162_026_616_919_1_f64,
+        0.353_523_909_893_205_3,
+        0.353_523_909_893_205_3,
+        0.516_363_634_559_034_7,
+        0.516_363_634_559_034_7,
+    ];
+    for (j, &exp_se) in expected_fh_se.iter().enumerate() {
+        assert_close(
+            fh.std_error[j],
+            exp_se,
+            1e-13,
+            &format!("FH Sampling IJ SE[{j}]"),
+        );
+    }
+
+    // S1b: Exact Horvitz-Thompson IJ RMST SE under Sampling weights + 8*w 0-ULP invariance.
+    let km = KaplanMeier::fit_weighted(
+        &time,
+        &event,
+        &Weights::sampling(pw).unwrap(),
+        MissingPolicy::Raise,
+        0.05,
+        KmCiMethod::LogLog,
+    )
+    .unwrap();
+    let km_8 = KaplanMeier::fit_weighted(
+        &time,
+        &event,
+        &Weights::sampling(pw_8).unwrap(),
+        MissingPolicy::Raise,
+        0.05,
+        KmCiMethod::LogLog,
+    )
+    .unwrap();
+
+    let rmst_6 = km.rmst(6.0).unwrap();
+    let rmst_6_8 = km_8.rmst(6.0).unwrap();
+    let rmst_10 = km.rmst(10.0).unwrap();
+    assert_close(
+        rmst_6.std_error,
+        0.908_665_622_128_000_6,
+        1e-13,
+        "KM RMST(6) Sampling IJ SE",
+    );
+    assert_close(
+        rmst_10.std_error,
+        1.105_215_526_458_200_9,
+        1e-13,
+        "KM RMST(10) Sampling IJ SE",
+    );
+    assert_eq!(rmst_6.rmst.to_bits(), rmst_6_8.rmst.to_bits());
+    assert_eq!(rmst_6.std_error.to_bits(), rmst_6_8.std_error.to_bits());
+
+    // S1c: FlemingHarrington Frequency O(1) large n_j >> M_j cancellation resistance.
+    let fh_huge = FlemingHarrington::fit_weighted(
+        &[1.0, 2.0],
+        &[true, false],
+        &Weights::frequency(vec![1025.0, 5e15]).unwrap(),
+        MissingPolicy::Raise,
+        0.05,
+    )
+    .unwrap();
+    let expected_h = 2.049_999_999_999_789_6e-13_f64;
+    let rel = (fh_huge.cumulative_hazard[0] - expected_h).abs() / expected_h;
+    assert!(
+        rel < 1e-13,
+        "FH Frequency O(1) large n_j >> M_j rel error = {rel:.3e}"
+    );
+}
+
+#[test]
+fn adr005_round2_s2_weighted_concordance_and_cox_zph() {
+    // ADR-005 §4.2 fixture
+    let time = [2.0, 3.0, 3.0, 5.0, 7.0, 9.0];
+    let status = [true, true, true, false, true, true];
+    let x_vec = [0.2, 1.1, -0.5, 0.8, 1.5, -0.2];
+    let x = mat_from_row_major(&x_vec, 6, 1).unwrap();
+    let fw = vec![2.0, 1.0, 3.0, 2.0, 1.0, 2.0];
+    let pw = vec![1.5, 0.7, 2.2, 1.1, 0.9, 1.8];
+
+    // Expand frequency weights to 11 unit rows.
+    let mut t_exp = Vec::new();
+    let mut s_exp = Vec::new();
+    let mut x_exp_vec = Vec::new();
+    for i in 0..6 {
+        for _ in 0..(fw[i] as usize) {
+            t_exp.push(time[i]);
+            s_exp.push(status[i]);
+            x_exp_vec.push(x_vec[i]);
+        }
+    }
+    let x_exp = mat_from_row_major(&x_exp_vec, t_exp.len(), 1).unwrap();
+
+    // 1. Frequency Cox fit: concordance == 0.6 and cox_zph_test matches expanded across all 4 transforms!
+    let fit_freq = CoxPhModel::fit(
+        x.as_ref(),
+        &time,
+        &status,
+        &CoxConfig::default().with_weights(Weights::frequency(fw).unwrap()),
+    )
+    .unwrap();
+    let fit_exp = CoxPhModel::fit(x_exp.as_ref(), &t_exp, &s_exp, &CoxConfig::default()).unwrap();
+    assert_close(fit_freq.concordance, 0.6, 1e-14, "Cox Freq concordance");
+    assert_close(
+        fit_freq.concordance,
+        fit_exp.concordance,
+        1e-14,
+        "Cox Freq == Expanded concordance",
+    );
+
+    for tf in [
+        ZphTransform::KaplanMeier,
+        ZphTransform::Rank,
+        ZphTransform::Identity,
+        ZphTransform::Log,
+    ] {
+        let z_f = cox_zph_test(&fit_freq, tf).unwrap();
+        let z_e = cox_zph_test(&fit_exp, tf).unwrap();
+        assert_close(
+            z_f.global_test.statistic,
+            z_e.global_test.statistic,
+            1e-12,
+            &format!("cox_zph Freq == Expanded global chisq ({tf:?})"),
+        );
+        assert_close(
+            z_f.covariates[0].rho,
+            z_e.covariates[0].rho,
+            1e-12,
+            &format!("cox_zph Freq == Expanded rho ({tf:?})"),
+        );
+        if tf == ZphTransform::Identity {
+            assert_close(
+                z_f.covariates[0].chisq,
+                0.923_831_658_004_697,
+                1e-12,
+                "cox_zph Freq Identity chisq",
+            );
+        }
+    }
+
+    // 2. Sampling Cox fit: weighted concordance == 0.5747025121198766; cox_zph_test & _with_coef refuse!
+    let cfg_samp = CoxConfig::default()
+        .with_weights(Weights::sampling(pw.clone()).unwrap())
+        .with_robust(true);
+    let fit_samp = CoxPhModel::fit(x.as_ref(), &time, &status, &cfg_samp).unwrap();
+    assert_close(
+        fit_samp.concordance,
+        0.574_702_512_119_876_6,
+        1e-13,
+        "Cox Sampling weighted concordance",
+    );
+    assert!(matches!(
+        cox_zph_test(&fit_samp, ZphTransform::KaplanMeier),
+        Err(SoError::UnsupportedOperation(_))
+    ));
+    assert!(matches!(
+        cox_zph_test_with_coef(
+            x.as_ref(),
+            &time,
+            &status,
+            &fit_samp.coefficients,
+            &cfg_samp,
+            ZphTransform::KaplanMeier,
+        ),
+        Err(SoError::UnsupportedOperation(_))
+    ));
+
+    // 3. Analytic 8*w 0-ULP scale invariance on concordance and cox_zph_test across all 4 transforms.
+    let pw_8: Vec<f64> = pw.iter().map(|&v| v * 8.0).collect();
+    let fit_a1 = CoxPhModel::fit(
+        x.as_ref(),
+        &time,
+        &status,
+        &CoxConfig::default().with_weights(Weights::analytic(pw.clone()).unwrap()),
+    )
+    .unwrap();
+    let fit_a8 = CoxPhModel::fit(
+        x.as_ref(),
+        &time,
+        &status,
+        &CoxConfig::default().with_weights(Weights::analytic(pw_8).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(fit_a1.concordance.to_bits(), fit_a8.concordance.to_bits());
+    for tf in [
+        ZphTransform::KaplanMeier,
+        ZphTransform::Rank,
+        ZphTransform::Identity,
+        ZphTransform::Log,
+    ] {
+        let z1 = cox_zph_test(&fit_a1, tf).unwrap();
+        let z8 = cox_zph_test(&fit_a8, tf).unwrap();
+        assert_eq!(
+            z1.global_test.statistic.to_bits(),
+            z8.global_test.statistic.to_bits()
+        );
+        assert_eq!(
+            z1.covariates[0].rho.to_bits(),
+            z8.covariates[0].rho.to_bits()
+        );
+    }
+
+    // 4. cox_zph_test_with_coef honors MissingPolicy::Omit and rejects ±Inf and Propagate.
+    let mut time_nan = time.to_vec();
+    time_nan.push(f64::NAN);
+    let mut status_nan = status.to_vec();
+    status_nan.push(true);
+    let mut x_nan_vec = x_vec.to_vec();
+    x_nan_vec.push(0.4);
+    let x_nan = mat_from_row_major(&x_nan_vec, 7, 1).unwrap();
+    let mut pw_nan = pw;
+    pw_nan.push(1.0);
+
+    let z_omit = cox_zph_test_with_coef(
+        x_nan.as_ref(),
+        &time_nan,
+        &status_nan,
+        &fit_a1.coefficients,
+        &CoxConfig::default()
+            .with_weights(Weights::Analytic(pw_nan.clone()))
+            .with_missing(MissingPolicy::Omit),
+        ZphTransform::KaplanMeier,
+    )
+    .unwrap();
+    let z_ref = cox_zph_test(&fit_a1, ZphTransform::KaplanMeier).unwrap();
+    assert_close(
+        z_omit.global_test.statistic,
+        z_ref.global_test.statistic,
+        1e-13,
+        "cox_zph_test_with_coef Omit == filtered",
+    );
+
+    time_nan[6] = f64::INFINITY;
+    assert!(matches!(
+        cox_zph_test_with_coef(
+            x_nan.as_ref(),
+            &time_nan,
+            &status_nan,
+            &fit_a1.coefficients,
+            &CoxConfig::default()
+                .with_weights(Weights::Analytic(pw_nan))
+                .with_missing(MissingPolicy::Omit),
+            ZphTransform::KaplanMeier,
+        ),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+    assert!(matches!(
+        cox_zph_test_with_coef(
+            x.as_ref(),
+            &time,
+            &status,
+            &fit_a1.coefficients,
+            &CoxConfig::default().with_missing(MissingPolicy::Propagate),
+            ZphTransform::KaplanMeier,
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn adr005_round2_s3_dead_row_extreme_covariates_cox_and_ag() {
+    let time = [2.0, 3.0, 3.0, 5.0, 7.0, 9.0];
+    let start = [0.0; 6];
+    let status = [true, true, true, false, true, true];
+    let x_vec = [0.2, 1.1, -0.5, 0.8, 1.5, -0.2];
+    let w_base = vec![1.5, 0.7, 2.2, 1.1, 0.9, 1.8];
+    let x_base = mat_from_row_major(&x_vec, 6, 1).unwrap();
+
+    // 1. Append dead zero-weight row with x = 1e6 -> identical convergence for CoxPh & CoxTimeVarying!
+    let mut t_pad = time.to_vec();
+    t_pad.push(1.0);
+    let mut s_pad = start.to_vec();
+    s_pad.push(0.0);
+    let mut e_pad = status.to_vec();
+    e_pad.push(true);
+    let mut x_pad_vec = x_vec.to_vec();
+    x_pad_vec.push(1e6);
+    let mut w_pad = w_base.clone();
+    w_pad.push(0.0);
+    let x_pad = mat_from_row_major(&x_pad_vec, 7, 1).unwrap();
+
+    let cox_base = CoxPhModel::fit(
+        x_base.as_ref(),
+        &time,
+        &status,
+        &CoxConfig::default().with_weights(Weights::analytic(w_base.clone()).unwrap()),
+    )
+    .unwrap();
+    let cox_pad = CoxPhModel::fit(
+        x_pad.as_ref(),
+        &t_pad,
+        &e_pad,
+        &CoxConfig::default().with_weights(Weights::analytic(w_pad.clone()).unwrap()),
+    )
+    .unwrap();
+    assert_close(
+        cox_pad.coefficients[0],
+        cox_base.coefficients[0],
+        1e-13,
+        "Cox dead x=1e6 beta",
+    );
+    assert_close(
+        cox_pad.std_errors[0],
+        cox_base.std_errors[0],
+        1e-13,
+        "Cox dead x=1e6 SE",
+    );
+
+    let ag_base = CoxTimeVarying::fit(
+        x_base.as_ref(),
+        &start,
+        &time,
+        &status,
+        None,
+        &CoxConfig::default().with_weights(Weights::analytic(w_base.clone()).unwrap()),
+    )
+    .unwrap();
+    let ag_pad = CoxTimeVarying::fit(
+        x_pad.as_ref(),
+        &s_pad,
+        &t_pad,
+        &e_pad,
+        None,
+        &CoxConfig::default().with_weights(Weights::analytic(w_pad.clone()).unwrap()),
+    )
+    .unwrap();
+    assert_close(
+        ag_pad.coefficients[0],
+        ag_base.coefficients[0],
+        1e-13,
+        "CoxTimeVarying dead x=1e6 beta",
+    );
+    assert_close(
+        ag_pad.std_errors[0],
+        ag_base.std_errors[0],
+        1e-13,
+        "CoxTimeVarying dead x=1e6 SE",
+    );
+
+    // 2. Extreme scale contrast: active x ~ 1e-100, dead row x = 1e250 must not overflow!
+    let mut x_ext_vec: Vec<f64> = x_vec.iter().map(|&v| v * 1e-100).collect();
+    x_ext_vec.push(1e250);
+    let x_ext = mat_from_row_major(&x_ext_vec, 7, 1).unwrap();
+    let cox_ext = CoxPhModel::fit(
+        x_ext.as_ref(),
+        &t_pad,
+        &e_pad,
+        &CoxConfig::default().with_weights(Weights::analytic(w_pad.clone()).unwrap()),
+    )
+    .unwrap();
+    let ag_ext = CoxTimeVarying::fit(
+        x_ext.as_ref(),
+        &s_pad,
+        &t_pad,
+        &e_pad,
+        None,
+        &CoxConfig::default().with_weights(Weights::analytic(w_pad).unwrap()),
+    )
+    .unwrap();
+    assert_close(
+        cox_ext.coefficients[0] * 1e-100,
+        cox_base.coefficients[0],
+        1e-12,
+        "Cox dead x=1e250 vs active 1e-100",
+    );
+    assert_close(
+        ag_ext.coefficients[0] * 1e-100,
+        ag_base.coefficients[0],
+        1e-12,
+        "CoxTimeVarying dead x=1e250 vs active 1e-100",
+    );
+}
+
+#[test]
+fn adr005_round2_s4_estimate_omit_formula_i64_and_aft_interval() {
+    use so_infer::{InferenceRequest, InferenceVcov, Sample};
+
+    // 1. CoxPhModel::{estimate_all, estimate} and CoxTimeVarying::{estimate_all, estimate} with Omit.
+    let time_raw = [2.0, f64::NAN, 3.0, 3.0, 5.0, 7.0, 9.0];
+    let start_raw = [0.0; 7];
+    let status_raw = [true, true, true, true, false, true, true];
+    let x_raw = [0.2, 0.5, 1.1, -0.5, 0.8, 1.5, -0.2];
+    let w_raw = vec![1.5, 0.8, 0.7, 2.2, 1.1, 0.9, 1.8];
+    let x_mat = mat_from_row_major(&x_raw, 7, 1).unwrap();
+    let ids: Vec<i64> = (100..107).collect();
+    let sample = Sample::new(&ids, None).unwrap();
+    let rows = sample.rows();
+
+    let kept = [0usize, 2, 3, 4, 5, 6];
+    let rows_k = rows.select_local_indices(&kept).unwrap();
+    let t_k: Vec<f64> = kept.iter().map(|&i| time_raw[i]).collect();
+    let s_k: Vec<f64> = kept.iter().map(|&i| start_raw[i]).collect();
+    let e_k: Vec<bool> = kept.iter().map(|&i| status_raw[i]).collect();
+    let x_k_vec: Vec<f64> = kept.iter().map(|&i| x_raw[i]).collect();
+    let x_k = mat_from_row_major(&x_k_vec, kept.len(), 1).unwrap();
+    let w_k: Vec<f64> = kept.iter().map(|&i| w_raw[i]).collect();
+    let ids_k: Vec<i64> = kept.iter().map(|&i| ids[i]).collect();
+
+    let cfg_omit = CoxConfig::default()
+        .with_weights(Weights::Analytic(w_raw.clone()))
+        .with_missing(MissingPolicy::Omit);
+    let cfg_ref = CoxConfig::default().with_weights(Weights::analytic(w_k).unwrap());
+
+    let est_cox_omit =
+        CoxPhModel::estimate(&rows, x_mat.as_ref(), &time_raw, &status_raw, 0, &cfg_omit).unwrap();
+    let est_cox_ref = CoxPhModel::estimate(&rows_k, x_k.as_ref(), &t_k, &e_k, 0, &cfg_ref).unwrap();
+    let inf_cox_omit = est_cox_omit
+        .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+        .unwrap();
+    let inf_cox_ref = est_cox_ref
+        .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+        .unwrap();
+    assert_close(
+        inf_cox_omit.estimate,
+        inf_cox_ref.estimate,
+        1e-13,
+        "CoxPhModel::estimate Omit beta",
+    );
+    assert_close(
+        inf_cox_omit.std_error.unwrap(),
+        inf_cox_ref.std_error.unwrap(),
+        1e-13,
+        "CoxPhModel::estimate Omit HC0 SE",
+    );
+
+    let est_ag_omit = CoxTimeVarying::estimate(
+        &rows,
+        x_mat.as_ref(),
+        &start_raw,
+        &time_raw,
+        &status_raw,
+        &ids,
+        0,
+        &cfg_omit,
+    )
+    .unwrap();
+    let est_ag_ref =
+        CoxTimeVarying::estimate(&rows, x_k.as_ref(), &s_k, &t_k, &e_k, &ids_k, 0, &cfg_ref)
+            .unwrap();
+    let inf_ag_omit = est_ag_omit
+        .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+        .unwrap();
+    let inf_ag_ref = est_ag_ref
+        .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+        .unwrap();
+    assert_close(
+        inf_ag_omit.estimate,
+        inf_ag_ref.estimate,
+        1e-13,
+        "CoxTimeVarying::estimate Omit beta",
+    );
+    assert_close(
+        inf_ag_omit.std_error.unwrap(),
+        inf_ag_ref.std_error.unwrap(),
+        1e-13,
+        "CoxTimeVarying::estimate Omit HC0 SE",
+    );
+
+    // ±Inf under Omit and Propagate fail cleanly on estimate_all for both Cox and AG.
+    let mut time_inf = time_raw;
+    time_inf[1] = f64::INFINITY;
+    assert!(matches!(
+        CoxPhModel::estimate_all(&rows, x_mat.as_ref(), &time_inf, &status_raw, &cfg_omit),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+    assert!(matches!(
+        CoxTimeVarying::estimate_all(
+            &rows,
+            x_mat.as_ref(),
+            &start_raw,
+            &time_inf,
+            &status_raw,
+            &ids,
+            &cfg_omit,
+        ),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+    assert!(matches!(
+        CoxPhModel::estimate_all(
+            &rows,
+            x_mat.as_ref(),
+            &time_raw,
+            &status_raw,
+            &CoxConfig::default().with_missing(MissingPolicy::Propagate),
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        CoxTimeVarying::estimate_all(
+            &rows,
+            x_mat.as_ref(),
+            &start_raw,
+            &time_raw,
+            &status_raw,
+            &ids,
+            &CoxConfig::default().with_missing(MissingPolicy::Propagate),
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+
+    // 2. Formula `~ . - patient_uuid - clinic_id + C(clinic_id)` with 64-bit I64 (> 2^53).
+    let base_id = 1_i64 << 60;
+    let tbl_i64 = Table::from_columns([
+        (
+            "time",
+            OwnedColumn::F64(vec![1.5, 2.2, 3.1, 4.4, 5.0, 6.3, 7.8, 9.2]),
+        ),
+        (
+            "event",
+            OwnedColumn::Bool(vec![true, true, false, true, true, false, true, true]),
+        ),
+        (
+            "x1",
+            OwnedColumn::F64(vec![-1.2, -0.5, 0.1, 0.4, 0.9, -0.8, 1.3, 0.2]),
+        ),
+        (
+            "patient_uuid",
+            OwnedColumn::I64((0..8).map(|k| base_id + k).collect()),
+        ),
+        (
+            "clinic_id",
+            OwnedColumn::I64(vec![
+                base_id,
+                base_id + 1,
+                base_id,
+                base_id + 1,
+                base_id,
+                base_id + 1,
+                base_id,
+                base_id + 1,
+            ]),
+        ),
+    ])
+    .unwrap();
+
+    let cox_cat = CoxPhModel::fit_formula(
+        "~ . - patient_uuid - clinic_id + C(clinic_id)",
+        &tbl_i64.as_view(),
+        "time",
+        "event",
+        &CoxConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(cox_cat.coefficients.len(), 2);
+
+    let aft_cat = AftModel::fit_formula(
+        "~ . - patient_uuid - clinic_id + C(clinic_id)",
+        &tbl_i64.as_view(),
+        "time",
+        "event",
+        AftFamily::Weibull,
+        &AftConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(aft_cat.coefficients.len(), 2);
+
+    // Unsubtracted `~ .` MUST still fail lossless I64 validation on `patient_uuid`.
+    assert!(matches!(
+        CoxPhModel::fit_formula(
+            "~ .",
+            &tbl_i64.as_view(),
+            "time",
+            "event",
+            &CoxConfig::default(),
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        AftModel::fit_formula(
+            "~ .",
+            &tbl_i64.as_view(),
+            "time",
+            "event",
+            AftFamily::Weibull,
+            &AftConfig::default(),
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+
+    // 3. AftModel::fit_interval: upper = -Inf -> NonFiniteInput; p == 0 && !fit_intercept -> InvalidInput.
+    let x_iv = mat_from_row_major(&[-1.0, 0.0, 1.0, 2.0], 4, 1).unwrap();
+    assert!(matches!(
+        AftModel::fit_interval(
+            x_iv.as_ref(),
+            &[1.0, 2.0, 3.0, 4.0],
+            &[2.0, f64::NEG_INFINITY, 4.0, f64::INFINITY],
+            AftFamily::Weibull,
+            &AftConfig::default(),
+        ),
+        Err(SoError::NonFiniteInput { name, .. }) if name == "upper"
+    ));
+
+    let x_empty = Mat::<f64>::zeros(4, 0);
+    assert!(matches!(
+        AftModel::fit_interval(
+            x_empty.as_ref(),
+            &[1.0, 2.0, 3.0, 4.0],
+            &[1.0, 2.0, 3.0, f64::INFINITY],
+            AftFamily::Weibull,
+            &AftConfig::default().with_intercept(false),
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
 }

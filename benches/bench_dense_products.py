@@ -82,7 +82,7 @@ def workloads(state_sizes):
         "var",
         3,
         lambda: so.tsa.fit_var(v, lags=4, trend="c", irf_steps=12),
-        itemgetter("coefs_ar"),
+        attrgetter("coefs_ar"),
     )
     xp = rng.normal(size=(1000, 32))
     yield (
@@ -97,7 +97,7 @@ def workloads(state_sizes):
         "cox",
         3,
         lambda: so.survival.fit_cox_ph(times, ev, x[:, 1:], ties="efron", tol=1e-9),
-        itemgetter("coef"),
+        attrgetter("coef"),
     )
 
 

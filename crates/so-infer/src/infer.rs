@@ -1419,6 +1419,10 @@ mod tests {
     fn make_ar1_series(n: usize, phi: f64, shift: f64) -> Vec<f64> {
         let mut out = Vec::with_capacity(n);
         let mut state = 0.0_f64;
+        #[allow(
+            clippy::approx_constant,
+            reason = "deterministic synthetic AR(1) test fixture frequency"
+        )]
         for t in 0..n {
             let eps = ((t as f64) * 0.618_033_988_75).sin()
                 + 0.4 * ((t as f64) * 1.414_213_562_37).cos()

@@ -17,7 +17,7 @@ use so_linalg::{MatRef, validate_finite_mat};
 use so_special::NeumaierSum;
 
 use crate::nonparametric::{KaplanMeier, KaplanMeierFit};
-use crate::utils::validate_durations;
+use crate::utils::{exact_pow2_scale, validate_durations};
 
 /// Detailed pair counts and value returned by [`concordance_index_details`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -69,6 +69,44 @@ impl FenwickTree {
     #[inline]
     fn point_count(&self, idx: usize) -> u64 {
         self.counts[idx]
+    }
+}
+
+/// 1-based Fenwick / Binary Indexed Tree maintaining `f64` weight prefix sums.
+struct FenwickTreeF64 {
+    tree: Vec<f64>,
+    weights: Vec<f64>,
+}
+
+impl FenwickTreeF64 {
+    fn new(size: usize) -> Self {
+        Self {
+            tree: vec![0.0; size + 1],
+            weights: vec![0.0; size + 1],
+        }
+    }
+
+    fn add(&mut self, mut idx: usize, w: f64) {
+        self.weights[idx] += w;
+        let len = self.tree.len();
+        while idx < len {
+            self.tree[idx] += w;
+            idx += idx.isolate_lowest_one();
+        }
+    }
+
+    fn prefix_sum(&self, mut idx: usize) -> f64 {
+        let mut sum = 0.0;
+        while idx > 0 {
+            sum += self.tree[idx];
+            idx -= idx.isolate_lowest_one();
+        }
+        sum
+    }
+
+    #[inline]
+    fn point_weight(&self, idx: usize) -> f64 {
+        self.weights[idx]
     }
 }
 
@@ -218,6 +256,115 @@ pub fn concordance_index(
     predicted_scores: &[f64],
 ) -> SoResult<f64> {
     Ok(concordance_index_details(durations, events, predicted_scores)?.c_index)
+}
+
+/// Compute weighted Harrell's concordance index in $O(n \log n)$ time over active rows
+/// (`weights[i] > 0.0`) with pair weights $w_i w_j$.
+///
+/// Equilibrates active weights by an exact power of two so arbitrary weight scales (`1e120`)
+/// never overflow $w_i w_j$ and dyadic rescaling (`8 * w`) is 0-ULP invariant. Matches
+/// expanded row-replicated `concordance_index` identically under `Frequency` weights (since
+/// tied events at time $t$ are queried before insertion into the Fenwick tree) and matches
+/// R `survival::coxph(..., weights = w)$concordance` under `Analytic`/`Sampling` weights.
+pub(crate) fn weighted_concordance_index(
+    durations: &[f64],
+    events: &[bool],
+    predicted_scores: &[f64],
+    weights: &[f64],
+) -> SoResult<f64> {
+    let n = durations.len();
+    if events.len() != n || predicted_scores.len() != n || weights.len() != n {
+        return Err(SoError::DimensionMismatch {
+            context: "weighted_concordance_index".to_owned(),
+            expected: n,
+            actual: weights.len(),
+        });
+    }
+    let active: Vec<usize> = (0..n).filter(|&i| weights[i] > 0.0).collect();
+    if active.is_empty() {
+        return Err(SoError::InsufficientObservations {
+            context: "weighted_concordance_index (active rows)".to_owned(),
+            required: 1,
+            actual: 0,
+        });
+    }
+    let w_max = active.iter().map(|&i| weights[i]).fold(0.0_f64, f64::max);
+    if !w_max.is_finite() || w_max <= 0.0 {
+        return Err(SoError::InvalidInput(
+            "weighted_concordance_index requires finite positive weights".to_owned(),
+        ));
+    }
+    let w_scale = exact_pow2_scale(w_max);
+    let act_scores: Vec<f64> = active.iter().map(|&i| predicted_scores[i]).collect();
+    validate_finite_slice("predicted_scores", &act_scores)?;
+    let (ranks, n_unique) = compress_scores(&act_scores);
+
+    let m = active.len();
+    let mut order: Vec<usize> = (0..m).collect();
+    order.sort_by(|&a, &b| {
+        canonicalize_zero(durations[active[b]])
+            .total_cmp(&canonicalize_zero(durations[active[a]]))
+            .then_with(|| events[active[a]].cmp(&events[active[b]]))
+    });
+
+    let mut bit = FenwickTreeF64::new(n_unique);
+    let mut total_in_tree = 0.0_f64;
+    let mut num = NeumaierSum::new();
+    let mut den = NeumaierSum::new();
+
+    let mut pos = 0usize;
+    while pos < m {
+        let t = durations[active[order[pos]]];
+        let block_start = pos;
+        while pos < m && durations[active[order[pos]]] == t {
+            pos += 1;
+        }
+        let block = &order[block_start..pos];
+
+        // 1. Insert censored subjects at time t first (comparable with events at t).
+        for &loc in block {
+            let orig = active[loc];
+            if !events[orig] {
+                let wj = weights[orig] / w_scale;
+                bit.add(ranks[loc], wj);
+                total_in_tree += wj;
+            }
+        }
+
+        // 2. Query each event subject i at time t against all j in tree (T_j > t or censored at t).
+        for &loc in block {
+            let orig = active[loc];
+            if events[orig] {
+                let wi = weights[orig] / w_scale;
+                let r = ranks[loc];
+                let less = bit.prefix_sum(r - 1);
+                let eq = bit.point_weight(r);
+                let greater = (total_in_tree - less - eq).max(0.0);
+                num.add(wi * (greater + 0.5 * eq));
+                den.add(wi * total_in_tree);
+            }
+        }
+
+        // 3. Insert event subjects at time t for strictly earlier event comparisons.
+        for &loc in block {
+            let orig = active[loc];
+            if events[orig] {
+                let wi = weights[orig] / w_scale;
+                bit.add(ranks[loc], wi);
+                total_in_tree += wi;
+            }
+        }
+    }
+
+    let denom = den.sum();
+    if denom <= 0.0 || !denom.is_finite() {
+        return Err(SoError::InsufficientObservations {
+            context: "weighted_concordance_index (comparable pairs)".to_owned(),
+            required: 1,
+            actual: 0,
+        });
+    }
+    Ok((num.sum() / denom).clamp(0.0, 1.0))
 }
 
 /// Fit the censoring distribution Kaplan–Meier curve $\hat{G}(t) = \hat{P}(C > t)$ on training data.

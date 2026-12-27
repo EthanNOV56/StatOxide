@@ -48,8 +48,9 @@ use crate::numpy_bridge::{
     reject_numpy_masked, vec_f64_to_pyarray1,
 };
 use crate::panel::extract_fe_groups_opt;
-use crate::so_err_to_py;
+use crate::result_common::parse_missing_policy;
 use crate::survival::parse_tie_method;
+use crate::{parse_typed_weights, so_err_to_py};
 
 const MAX_EXACT_F64_INT: i64 = 1_i64 << 53;
 
@@ -2666,7 +2667,7 @@ impl PySample {
         let cfg = CoxConfig {
             tie_method,
             strata: strata_vec,
-            weights: w_vec,
+            weights: w_vec.map_or(so_core::Weights::Uniform, so_core::Weights::Analytic),
             max_iter: max_iter.0,
             tol: tol.0,
             ..CoxConfig::default()
@@ -2723,7 +2724,7 @@ impl PySample {
         let mut cfg = CoxConfig {
             tie_method,
             strata: strata_vec,
-            weights: w_vec,
+            weights: w_vec.map_or(so_core::Weights::Uniform, so_core::Weights::Analytic),
             max_iter: max_iter.0,
             tol: tol.0,
             ..CoxConfig::default()
@@ -2731,7 +2732,7 @@ impl PySample {
         let est = py
             .detach(|| {
                 let base_nrows = self.rows.len();
-                if let Some(ref w) = cfg.weights
+                if let Some(w) = cfg.weights.as_slice()
                     && w.len() != base_nrows
                 {
                     return Err(SoError::DimensionMismatch {
@@ -2758,8 +2759,8 @@ impl PySample {
                         &where_spec,
                     )?;
                 if let Some(ref kept_local) = kept_local_opt {
-                    if let Some(ref w) = cfg.weights {
-                        cfg.weights = Some(kept_local.iter().map(|&i| w[i]).collect());
+                    if !cfg.weights.is_uniform() {
+                        cfg.weights = cfg.weights.select_rows(kept_local)?;
                     }
                     if let Some(ref s) = cfg.strata {
                         cfg.strata = Some(kept_local.iter().map(|&i| s[i]).collect());
@@ -2829,7 +2830,7 @@ impl PySample {
         let cfg = CoxConfig {
             tie_method,
             strata: strata_vec,
-            weights: w_vec,
+            weights: w_vec.map_or(so_core::Weights::Uniform, so_core::Weights::Analytic),
             max_iter: max_iter.0,
             tol: tol.0,
             ..CoxConfig::default()
@@ -5199,6 +5200,36 @@ fn hac_mean_test<'py>(
     Ok(out)
 }
 
+/// Construct a composable Hájek weighted mean [`Estimate`] aligned to the active retained
+/// units of `sample`, rejecting booleans, masked arrays, `Weights::Frequency`, and
+/// `MissingPolicy::Propagate`.
+#[pyfunction]
+#[pyo3(signature = (sample, y, weights = None, weight_type = None, missing = "raise"))]
+fn weighted_mean_estimate(
+    py: Python<'_>,
+    sample: &PySample,
+    y: &Bound<'_, PyAny>,
+    weights: Option<&Bound<'_, PyAny>>,
+    weight_type: Option<&str>,
+    missing: &str,
+) -> PyResult<PyEstimate> {
+    let y_arr = extract_strict_1d_f64(y, "y")?;
+    let y_slice = y_arr.as_slice()?;
+    let w_vec = match weights {
+        Some(obj) if !obj.is_none() => {
+            Some(extract_strict_1d_f64(obj, "weights")?.as_slice()?.to_vec())
+        }
+        _ => None,
+    };
+    let typed_weights = parse_typed_weights(w_vec, weight_type)?;
+    let policy = parse_missing_policy(missing)?;
+    let rows = sample.rows.clone();
+    let est = py
+        .detach(|| so_infer::weighted_mean_estimate(&rows, y_slice, &typed_weights, policy))
+        .map_err(so_err_to_py)?;
+    Ok(PyEstimate { inner: est })
+}
+
 pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(py, "infer")?;
     sub.add_class::<PySample>()?;
@@ -5222,6 +5253,7 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(residual_mean_values, &sub)?)?;
     sub.add_function(wrap_pyfunction!(ess_basic_matrix, &sub)?)?;
     sub.add_function(wrap_pyfunction!(hac_mean_test, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(weighted_mean_estimate, &sub)?)?;
     parent.add_submodule(&sub)?;
     Ok(())
 }

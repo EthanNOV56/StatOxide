@@ -6,7 +6,7 @@
 //!   `.to_dict()`, and zero-`unsafe` lazy `.to_polars()` / `.to_pandas()`.
 //! - [`PyRichFit`]: crate-private trait deduplicating `.summary()`, `.tidy()`, `.glance()`,
 //!   `.to_polars()`, and `.to_pandas()` across frozen model result classes (`LinearResult`,
-//!   `GlmResult`, `FeOlsResult`, `IvResult`).
+//!   `GlmResult`, `FeOlsResult`, `IvResult`, `CoxPhResult`, `AftResult`).
 //! - [`compute_confint_matrix`]: shared `(p, 2)` Student-$t$ / Normal confidence-interval builder.
 
 use numpy::PyArray1;
@@ -14,9 +14,9 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString};
 use so_core::{
-    FitDiagnostics, FixedEffectsDisplay, InterceptPosition, ModelColumn, SoError, SoResult,
-    StarPreset, SummaryTable, TableFormat, TabularFit, UncertaintyDisplay, WeightKind,
-    etable as core_etable,
+    CoefficientRow, ConfInt, FitDiagnostics, FixedEffectsDisplay, InterceptPosition, MissingPolicy,
+    ModelColumn, SoError, SoResult, StarPreset, SummaryTable, TableFormat, TabularFit,
+    UncertaintyDisplay, WeightKind, etable as core_etable,
 };
 use so_dist::{ContinuousDist, StudentT};
 use so_formula::FormulaEncoding;
@@ -27,6 +27,78 @@ use crate::numpy_bridge::vec_f64_to_pyarray1;
 use crate::panel::{PyFeOlsResult, PyIvResult};
 use crate::reg::{PyGlmResult, PyLinearResult};
 use crate::so_err_to_py;
+use crate::survival::{PyAftResult, PyCoxPhResult};
+
+/// Parse a missing-value policy string (`"omit"`, `"raise"`, or `"propagate"`).
+pub(crate) fn parse_missing_policy(name: &str) -> PyResult<MissingPolicy> {
+    match name.to_ascii_lowercase().as_str() {
+        "omit" | "drop" => Ok(MissingPolicy::Omit),
+        "raise" => Ok(MissingPolicy::Raise),
+        "propagate" => Ok(MissingPolicy::Propagate),
+        other => Err(PyValueError::new_err(format!(
+            "invalid missing policy `{other}` (expected 'omit', 'raise', or 'propagate')"
+        ))),
+    }
+}
+
+/// Parse an optional missing-value policy string with an explicit default.
+pub(crate) fn parse_opt_missing_policy(
+    name: Option<&str>,
+    default: MissingPolicy,
+) -> PyResult<MissingPolicy> {
+    match name {
+        Some(s) => parse_missing_policy(s),
+        None => Ok(default),
+    }
+}
+
+/// Build a [`SummaryTable`] using asymptotic Normal 95% confidence intervals for models whose
+/// Rust fit struct does not already provide a `.summary()` builder (e.g., ARIMA, GARCH, SEM).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared summary-table builder for ARIMA/GARCH/SEM rich Python result handles"
+)]
+pub(crate) fn build_normal_summary_table(
+    title: impl Into<String>,
+    metadata: Vec<(String, String)>,
+    names: &[String],
+    estimates: &[f64],
+    std_errors: &[f64],
+    statistics: &[f64],
+    p_values: &[f64],
+    notes: Vec<String>,
+) -> SummaryTable {
+    let z = norm_isf(0.025);
+    let mut table = SummaryTable::new(title);
+    table.metadata = metadata;
+    table.notes = notes;
+    let n = names
+        .len()
+        .min(estimates.len())
+        .min(std_errors.len())
+        .min(statistics.len())
+        .min(p_values.len());
+    table.rows = (0..n)
+        .map(|i| {
+            let est = estimates[i];
+            let se = std_errors[i];
+            let margin = if se.is_finite() { z * se } else { f64::NAN };
+            CoefficientRow {
+                name: names[i].clone(),
+                estimate: est,
+                std_error: se,
+                statistic: statistics[i],
+                p_value: p_values[i],
+                conf_int: ConfInt {
+                    lower: est - margin,
+                    upper: est + margin,
+                    level: 0.95,
+                },
+            }
+        })
+        .collect();
+    table
+}
 
 /// Convert a [`WeightKind`] discriminant into its canonical lowercase Python label.
 pub(crate) fn weight_kind_label(kind: WeightKind) -> &'static str {
@@ -104,6 +176,90 @@ pub(crate) fn extract_opt_u64_no_bool(
         )));
     }
     Ok(Some(val.extract::<u64>()?))
+}
+
+/// PyO3 `from_py_with` extractor for `usize` rejecting Python `bool` / `np.bool_`.
+pub(crate) fn extract_usize_no_bool_py(obj: &Bound<'_, PyAny>) -> PyResult<usize> {
+    if is_py_or_np_bool(obj) {
+        return Err(PyTypeError::new_err(
+            "expected a non-negative integer, not bool",
+        ));
+    }
+    obj.extract::<usize>()
+}
+
+/// PyO3 `from_py_with` extractor for `Option<usize>` rejecting Python `bool` / `np.bool_`.
+pub(crate) fn extract_opt_usize_no_bool_py(obj: &Bound<'_, PyAny>) -> PyResult<Option<usize>> {
+    if obj.is_none() {
+        return Ok(None);
+    }
+    if is_py_or_np_bool(obj) {
+        return Err(PyTypeError::new_err(
+            "expected a non-negative integer or None, not bool",
+        ));
+    }
+    Ok(Some(obj.extract::<usize>()?))
+}
+
+/// PyO3 `from_py_with` extractor for `u64` rejecting Python `bool` / `np.bool_`.
+pub(crate) fn extract_u64_no_bool_py(obj: &Bound<'_, PyAny>) -> PyResult<u64> {
+    if is_py_or_np_bool(obj) {
+        return Err(PyTypeError::new_err(
+            "expected a non-negative integer, not bool",
+        ));
+    }
+    obj.extract::<u64>()
+}
+
+/// PyO3 `from_py_with` extractor for `f64` rejecting Python `bool` / `np.bool_`.
+pub(crate) fn extract_f64_no_bool_py(obj: &Bound<'_, PyAny>) -> PyResult<f64> {
+    if is_py_or_np_bool(obj) {
+        return Err(PyTypeError::new_err("expected a float, not bool"));
+    }
+    obj.extract::<f64>()
+}
+
+/// PyO3 `from_py_with` extractor for `(usize, usize, usize)` rejecting Python `bool` / `np.bool_`.
+pub(crate) fn extract_usize_tuple3_no_bool_py(
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<(usize, usize, usize)> {
+    let items: Vec<Bound<'_, PyAny>> = obj
+        .try_iter()
+        .map_err(|_| PyTypeError::new_err("expected a 3-tuple of non-negative integers"))?
+        .collect::<PyResult<Vec<_>>>()?;
+    if items.len() != 3 {
+        return Err(PyValueError::new_err(format!(
+            "expected a 3-tuple of non-negative integers, got length {}",
+            items.len()
+        )));
+    }
+    Ok((
+        extract_usize_no_bool_py(&items[0])?,
+        extract_usize_no_bool_py(&items[1])?,
+        extract_usize_no_bool_py(&items[2])?,
+    ))
+}
+
+/// PyO3 `from_py_with` extractor for `(usize, usize, usize, usize)` rejecting Python `bool` / `np.bool_`.
+pub(crate) fn extract_usize_tuple4_no_bool_py(
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<(usize, usize, usize, usize)> {
+    let items: Vec<Bound<'_, PyAny>> = obj
+        .try_iter()
+        .map_err(|_| PyTypeError::new_err("expected a 4-tuple of non-negative integers"))?
+        .collect::<PyResult<Vec<_>>>()?;
+    if items.len() != 4 {
+        return Err(PyValueError::new_err(format!(
+            "expected a 4-tuple of non-negative integers, got length {}",
+            items.len()
+        )));
+    }
+    Ok((
+        extract_usize_no_bool_py(&items[0])?,
+        extract_usize_no_bool_py(&items[1])?,
+        extract_usize_no_bool_py(&items[2])?,
+        extract_usize_no_bool_py(&items[3])?,
+    ))
 }
 
 /// Lazily construct a `polars.DataFrame` from a Python column dict (zero `unsafe`).
@@ -656,6 +812,8 @@ fn is_supported_model_handle(obj: &Bound<'_, PyAny>) -> bool {
         || obj.is_instance_of::<PyGlmResult>()
         || obj.is_instance_of::<PyFeOlsResult>()
         || obj.is_instance_of::<PyIvResult>()
+        || obj.is_instance_of::<PyCoxPhResult>()
+        || obj.is_instance_of::<PyAftResult>()
 }
 
 fn extract_model_handles<'py>(models: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
@@ -667,12 +825,12 @@ fn extract_model_handles<'py>(models: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<
         || models.is_instance_of::<PyDict>()
     {
         return Err(PyTypeError::new_err(
-            "`models` must be a fitted model result or a sequence of fitted model results (LinearResult, GlmResult, FeOlsResult, IvResult)",
+            "`models` must be a fitted model result or a sequence of fitted model results (LinearResult, GlmResult, FeOlsResult, IvResult, CoxPhResult, AftResult)",
         ));
     }
     let iter = models.try_iter().map_err(|_| {
         PyTypeError::new_err(
-            "`models` must be a fitted model result or a sequence of fitted model results (LinearResult, GlmResult, FeOlsResult, IvResult)",
+            "`models` must be a fitted model result or a sequence of fitted model results (LinearResult, GlmResult, FeOlsResult, IvResult, CoxPhResult, AftResult)",
         )
     })?;
     let mut out = Vec::new();
@@ -728,19 +886,25 @@ fn model_to_column(
     if let Ok(iv) = obj.extract::<PyRef<'_, PyIvResult>>() {
         return iv.to_model_column(py, vcov_override);
     }
+    if let Ok(cox) = obj.extract::<PyRef<'_, PyCoxPhResult>>() {
+        return cox.to_model_column(vcov_override);
+    }
+    if let Ok(aft) = obj.extract::<PyRef<'_, PyAftResult>>() {
+        return aft.to_model_column(vcov_override);
+    }
     let ty = obj
         .get_type()
         .name()
         .map(|s| s.to_string())
         .unwrap_or_else(|_| "unknown".to_owned());
     Err(PyTypeError::new_err(format!(
-        "etable() expected LinearResult, GlmResult, FeOlsResult, or IvResult, got `{ty}`"
+        "etable() expected LinearResult, GlmResult, FeOlsResult, IvResult, CoxPhResult, or AftResult, got `{ty}`"
     )))
 }
 
 /// Render a side-by-side multi-model publication table (`etable`) across one or more fitted
-/// models (`LinearResult`, `GlmResult`, `FeOlsResult`, `IvResult`) in console, Markdown, LaTeX,
-/// HTML, or Typst format, with optional refit-free covariance switching.
+/// models (`LinearResult`, `GlmResult`, `FeOlsResult`, `IvResult`, `CoxPhResult`, `AftResult`)
+/// in console, Markdown, LaTeX, HTML, or Typst format, with optional refit-free covariance switching.
 #[pyfunction]
 #[pyo3(signature = (
     models,

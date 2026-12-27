@@ -569,22 +569,25 @@ def test_panel_and_tsa_submodules_smoke() -> None:
     assert so.tsa.hp_filter(ar1, lam=1600.0)["trend"].shape == (t_len,)
 
     arima = so.tsa.fit_arima(ar1, order=(1, 0, 0), forecast_steps=4)
-    assert abs(arima["ar_coefs"][0] - 0.6) < 0.25
-    assert arima["forecast"]["mean"].shape == (4,)
+    assert isinstance(arima, so.tsa.ArimaResult)
+    assert abs(arima.ar_coefs[0] - 0.6) < 0.25
+    assert arima.forecast()["mean"].shape == (4,)
 
     y_var = np.zeros((t_len, 2))
     for t in range(1, t_len):
         y_var[t, 0] = 0.5 * y_var[t - 1, 0] + 0.3 * rng.normal()
         y_var[t, 1] = 0.3 * y_var[t - 1, 0] + 0.4 * y_var[t - 1, 1] + 0.3 * rng.normal()
     vfit = so.tsa.fit_var(y_var, lags=1, irf_steps=4, fevd_steps=4, granger_pairs=[([1], [0])])
-    assert vfit["is_stable"]
-    assert vfit["oirf"]["responses"].shape == (5, 2, 2)
-    assert vfit["fevd"].shape == (4, 2, 2)
-    assert len(vfit["granger"]) == 1
+    assert isinstance(vfit, so.tsa.VarResult)
+    assert vfit.is_stable
+    assert vfit.oirf["responses"].shape == (5, 2, 2)
+    assert vfit.fevd.shape == (4, 2, 2)
+    assert len(vfit.granger) == 1
 
     garch = so.tsa.fit_garch(ar1, vol="garch", p=1, q=1, dist="normal", forecast_steps=5)
-    assert np.isfinite(garch["log_likelihood"])
-    assert garch["forecast"]["variance"].shape == (5,)
+    assert isinstance(garch, so.tsa.GarchResult)
+    assert np.isfinite(garch.log_likelihood)
+    assert garch.forecast["variance"].shape == (5,)
 
     sb = so.tsa.stationary_bootstrap_mean_ci(ar1, avg_block_len=5.0, n_boot=200, seed=42)
     assert sb["lower"] < sb["estimate"] < sb["upper"]
@@ -646,7 +649,8 @@ def test_wave4_and_wave5_surface_smoke() -> None:
     km = so.survival.kaplan_meier(t_surv, e_surv)
     assert km["survival"][0] <= 1.0 and km["survival"][-1] >= 0.0
     cox = so.survival.fit_cox_ph(t_surv, e_surv, x[:, :2])
-    assert cox["converged"] and cox["concordance"] > 0.55
+    assert isinstance(cox, so.survival.CoxPhResult)
+    assert cox.converged and cox.concordance > 0.55
     c_idx = so.survival.concordance_index(
         time=t_surv, event=e_surv, predicted_scores=-x[:, 0]
     )
@@ -657,7 +661,8 @@ def test_wave4_and_wave5_surface_smoke() -> None:
 
     # 4. Multivar: PCA + SEM + GEV
     pca = so.multivar.fit_pca(x, n_components=2)
-    assert pca["components"].shape == (3, 2)
+    assert isinstance(pca, so.multivar.PcaResult)
+    assert pca.components.shape == (3, 2)
     gev = so.multivar.fit_gev(rng.gumbel(loc=10.0, scale=2.0, size=120))
     assert abs(gev["loc"] - 10.0) < 1.0
 

@@ -792,7 +792,7 @@ def bench_cox_ph_breslow_and_stratified_20k(rng: np.random.Generator) -> list[Be
             warmup=1,
             repeats=5,
         )
-        if not r_so_br["converged"]:
+        if not r_so_br.converged:
             raise RuntimeError(f"{w_br}: StatOxide Breslow Cox PH did not converge")
 
         with tempfile.TemporaryDirectory() as td:
@@ -835,7 +835,7 @@ cat(sprintf(
             )
             r_out = json.loads(proc.stdout)
 
-        diff_br = float(np.max(np.abs(r_so_br["coef"] - np.asarray(r_out["coef"], dtype=float))))
+        diff_br = float(np.max(np.abs(r_so_br.coef - np.asarray(r_out["coef"], dtype=float))))
         rows.append(
             _ok_row(
                 workload=w_br,
@@ -871,9 +871,9 @@ cat(sprintf(
             warmup=1,
             repeats=3,
         )
-        if not r_so_st["converged"]:
+        if not r_so_st.converged:
             raise RuntimeError(f"{w_st}: StatOxide Stratified Cox PH did not converge")
-        diff_st = float(np.max(np.abs(r_so_st["coef"] - r_ll_st.params_.to_numpy())))
+        diff_st = float(np.max(np.abs(r_so_st.coef - r_ll_st.params_.to_numpy())))
         rows.append(
             _ok_row(
                 workload=w_st,
@@ -977,7 +977,7 @@ def bench_aft_lognormal_loglogistic_10k(rng: np.random.Generator) -> list[BenchR
         warmup=1,
         repeats=3,
     )
-    if not r_so_ln["converged"]:
+    if not r_so_ln.converged:
         raise RuntimeError(f"{w_ln}: StatOxide LogNormal AFT did not converge")
 
     ln_int = float(r_ll_ln.params_.loc[("mu_", "Intercept")])
@@ -985,9 +985,9 @@ def bench_aft_lognormal_loglogistic_10k(rng: np.random.Generator) -> list[BenchR
     ln_scale = float(math.exp(float(r_ll_ln.params_.loc[("sigma_", "Intercept")])))
     diff_ln = float(
         max(
-            abs(float(r_so_ln["intercept"]) - ln_int),
-            np.max(np.abs(r_so_ln["coef"] - ln_coef)),
-            abs(float(r_so_ln["scale"]) - ln_scale),
+            abs(float(r_so_ln.intercept) - ln_int),
+            np.max(np.abs(r_so_ln.coef - ln_coef)),
+            abs(float(r_so_ln.scale) - ln_scale),
         )
     )
 
@@ -1001,7 +1001,7 @@ def bench_aft_lognormal_loglogistic_10k(rng: np.random.Generator) -> list[BenchR
         warmup=1,
         repeats=3,
     )
-    if not r_so_ll["converged"]:
+    if not r_so_ll.converged:
         raise RuntimeError(f"{w_ll}: StatOxide LogLogistic AFT did not converge")
 
     ll_int = float(r_ll_ll.params_.loc[("alpha_", "Intercept")])
@@ -1009,9 +1009,9 @@ def bench_aft_lognormal_loglogistic_10k(rng: np.random.Generator) -> list[BenchR
     ll_scale = float(math.exp(-float(r_ll_ll.params_.loc[("beta_", "Intercept")])))
     diff_ll = float(
         max(
-            abs(float(r_so_ll["intercept"]) - ll_int),
-            np.max(np.abs(r_so_ll["coef"] - ll_coef)),
-            abs(float(r_so_ll["scale"]) - ll_scale),
+            abs(float(r_so_ll.intercept) - ll_int),
+            np.max(np.abs(r_so_ll.coef - ll_coef)),
+            abs(float(r_so_ll.scale) - ll_scale),
         )
     )
 

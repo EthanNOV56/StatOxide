@@ -7,14 +7,16 @@ use std::f64::consts::SQRT_2;
 
 use serde::{Deserialize, Serialize};
 use so_core::{
-    Alternative, ColumnView, SoError, SoResult, TableView, validate_finite_slice,
-    validate_non_empty, validate_positive, validate_probability,
+    Alternative, ColumnView, ConfInt, HypothesisTest, MissingPolicy, SoError, SoResult, TableView,
+    WeightKind, Weights, validate_finite_slice, validate_non_empty, validate_positive,
+    validate_probability,
 };
+use so_dist::{ContinuousDist, StudentT};
 use so_infer::{Estimate, GeneratedColumn, Rows};
 use so_linalg::{
-    accurate_mean, accurate_mean_and_residuals, compensated_dot, dd_add_with_err, inf_norm,
-    l2_norm, mean_estimate_parts, neumaier_sum, pow2_exponent, scale_by_pow2_exp, sterbenz_anchor,
-    two_sum, weighted_l2_norm,
+    accurate_mean, accurate_mean_and_residuals, dd_add_with_err, inf_norm, l2_norm,
+    mean_estimate_parts, neumaier_sum, pow2_exponent, scale_by_pow2_exp, sterbenz_anchor, two_prod,
+    two_sum,
 };
 use so_special::{NeumaierSum, norm_isf, norm_ppf};
 
@@ -888,36 +890,901 @@ pub fn residual_mean_table(
     }
 }
 
-/// Weighted arithmetic mean $\bar{x}_w = \frac{\sum w_i x_i}{\sum w_i}$.
+const fn default_missing_raise() -> MissingPolicy {
+    MissingPolicy::Raise
+}
+
+const fn default_ddof_one() -> usize {
+    1
+}
+
+/// Configuration for ADR-005 typed weighted descriptive, covariance, correlation, and
+/// parametric statistics.
+///
+/// Explicitly defaults `missing` to [`MissingPolicy::Raise`] (never deriving `Default`,
+/// which would inherit [`MissingPolicy::Propagate`]) and `ddof` to `1`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WeightedStatsConfig {
+    /// Typed observation weights (`Uniform`, `Frequency`, `Analytic`, or `Sampling`).
+    #[serde(default)]
+    pub weights: Weights,
+    /// Missing-value policy (`Raise` or `Omit`; `Propagate` is rejected).
+    #[serde(default = "default_missing_raise")]
+    pub missing: MissingPolicy,
+    /// Delta degrees of freedom (`0` or `1`, default `1`).
+    #[serde(default = "default_ddof_one")]
+    pub ddof: usize,
+}
+
+impl Default for WeightedStatsConfig {
+    fn default() -> Self {
+        Self {
+            weights: Weights::Uniform,
+            missing: MissingPolicy::Raise,
+            ddof: 1,
+        }
+    }
+}
+
+impl WeightedStatsConfig {
+    /// Construct a default configuration (`Uniform` weights, `MissingPolicy::Raise`, `ddof = 1`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set observation weights.
+    #[must_use]
+    pub fn with_weights(mut self, weights: Weights) -> Self {
+        self.weights = weights;
+        self
+    }
+
+    /// Set the missing-value policy (`Raise` or `Omit`; `Propagate` is rejected at estimation).
+    #[must_use]
+    pub const fn with_missing(mut self, missing: MissingPolicy) -> Self {
+        self.missing = missing;
+        self
+    }
+
+    /// Set delta degrees of freedom (`0` or `1`).
+    #[must_use]
+    pub const fn with_ddof(mut self, ddof: usize) -> Self {
+        self.ddof = ddof;
+        self
+    }
+}
+
+/// Zero-allocation equilibrated active weight summary shared across `so-stats` weighted
+/// descriptive, covariance, correlation, and parametric routines.
+pub(crate) struct WeightedEquil {
+    pub(crate) kind: WeightKind,
+    pub(crate) n_ret: usize,
+    pub(crate) n_act: usize,
+    pub(crate) n_eff: f64,
+    pub(crate) e_w: i32,
+    pub(crate) w1: f64,
+    pub(crate) analytic_d1: f64,
+}
+
+impl WeightedEquil {
+    pub(crate) fn from_validated(weights: &Weights, n_ret: usize, context: &str) -> SoResult<Self> {
+        weights.validate_len(n_ret)?;
+        match weights {
+            Weights::Uniform => Ok(Self {
+                kind: WeightKind::Uniform,
+                n_ret,
+                n_act: n_ret,
+                n_eff: n_ret as f64,
+                e_w: 0,
+                w1: n_ret as f64,
+                analytic_d1: (n_ret.saturating_sub(1)) as f64,
+            }),
+            Weights::Frequency(w) => {
+                let mut n_act = 0usize;
+                let mut n_f = 0_u64;
+                for &wi in w {
+                    if wi > 0.0 {
+                        n_act += 1;
+                        n_f += wi as u64;
+                    }
+                }
+                Ok(Self {
+                    kind: WeightKind::Frequency,
+                    n_ret,
+                    n_act,
+                    n_eff: n_f as f64,
+                    e_w: 0,
+                    w1: n_f as f64,
+                    analytic_d1: (n_f.saturating_sub(1)) as f64,
+                })
+            }
+            Weights::Analytic(w) | Weights::Sampling(w) => {
+                let kind = weights.kind();
+                let mut n_act = 0usize;
+                let mut w_max = 0.0_f64;
+                let mut idx_max = 0usize;
+                for (i, &wi) in w.iter().enumerate() {
+                    if wi > 0.0 {
+                        n_act += 1;
+                        if wi > w_max {
+                            w_max = wi;
+                            idx_max = i;
+                        }
+                    }
+                }
+                if n_act == 0 || !w_max.is_finite() || w_max <= 0.0 {
+                    return Err(SoError::InvalidInput(format!(
+                        "{context}: sum of weights must be strictly positive"
+                    )));
+                }
+                let e_w = pow2_exponent(w_max);
+                let w_max_eq = scale_by_pow2_exp(w_max, -e_w);
+                let mut w1_acc = NeumaierSum::new();
+                let mut rem_acc = NeumaierSum::new();
+                for (i, &wi) in w.iter().enumerate() {
+                    if wi > 0.0 {
+                        let wt = scale_by_pow2_exp(wi, -e_w);
+                        if !wt.is_finite() || wt <= 0.0 {
+                            return Err(SoError::NumericalInstability(format!(
+                                "{context}: weight at index {i} ({wi:e}) underflowed under power-of-two equilibration"
+                            )));
+                        }
+                        w1_acc.add(wt);
+                        if i != idx_max {
+                            rem_acc.add(wt);
+                        }
+                    }
+                }
+                let w1 = w1_acc.sum();
+                let rem_sum = rem_acc.sum();
+                if !w1.is_finite() || w1 <= 0.0 {
+                    return Err(SoError::NumericalInstability(format!(
+                        "{context}: equilibrated weight sum is not finite positive"
+                    )));
+                }
+                let analytic_d1 = if kind == WeightKind::Analytic && n_act >= 2 {
+                    let mut rem_cross = NeumaierSum::new();
+                    for (i, &wi) in w.iter().enumerate() {
+                        if wi > 0.0 && i != idx_max {
+                            let wt = scale_by_pow2_exp(wi, -e_w);
+                            rem_cross.add(wt * (rem_sum - wt).max(0.0));
+                        }
+                    }
+                    ((2.0 * w_max_eq * rem_sum) + rem_cross.sum()) / w1
+                } else {
+                    0.0
+                };
+                Ok(Self {
+                    kind,
+                    n_ret,
+                    n_act,
+                    n_eff: n_act as f64,
+                    e_w,
+                    w1,
+                    analytic_d1,
+                })
+            }
+        }
+    }
+
+    /// Construct from a raw validated non-negative slice treated as [`WeightKind::Analytic`]
+    /// (zero allocation for legacy `weighted_mean` / `weighted_variance` entry points).
+    fn from_raw_analytic_slice(weights: &[f64], context: &str) -> SoResult<Self> {
+        let n_ret = weights.len();
+        let mut n_act = 0usize;
+        let mut w_max = 0.0_f64;
+        let mut idx_max = 0usize;
+        for (i, &wi) in weights.iter().enumerate() {
+            if wi < 0.0 {
+                return Err(SoError::InvalidInput(format!(
+                    "{context}: weight at index {i} must be non-negative, got {wi}"
+                )));
+            }
+            if wi > 0.0 {
+                n_act += 1;
+                if wi > w_max {
+                    w_max = wi;
+                    idx_max = i;
+                }
+            }
+        }
+        if n_act == 0 {
+            return Err(SoError::InvalidInput(format!(
+                "{context}: sum of weights must be strictly positive"
+            )));
+        }
+        let e_w = pow2_exponent(w_max);
+        let w_max_eq = scale_by_pow2_exp(w_max, -e_w);
+        let mut w1_acc = NeumaierSum::new();
+        let mut rem_acc = NeumaierSum::new();
+        for (i, &wi) in weights.iter().enumerate() {
+            if wi > 0.0 {
+                let wt = scale_by_pow2_exp(wi, -e_w);
+                if !wt.is_finite() || wt <= 0.0 {
+                    return Err(SoError::NumericalInstability(format!(
+                        "{context}: weight at index {i} ({wi:e}) underflowed under power-of-two equilibration"
+                    )));
+                }
+                w1_acc.add(wt);
+                if i != idx_max {
+                    rem_acc.add(wt);
+                }
+            }
+        }
+        let w1 = w1_acc.sum();
+        let rem_sum = rem_acc.sum();
+        let analytic_d1 = if n_act >= 2 {
+            let mut rem_cross = NeumaierSum::new();
+            for (i, &wi) in weights.iter().enumerate() {
+                if wi > 0.0 && i != idx_max {
+                    let wt = scale_by_pow2_exp(wi, -e_w);
+                    rem_cross.add(wt * (rem_sum - wt).max(0.0));
+                }
+            }
+            ((2.0 * w_max_eq * rem_sum) + rem_cross.sum()) / w1
+        } else {
+            0.0
+        };
+        Ok(Self {
+            kind: WeightKind::Analytic,
+            n_ret,
+            n_act,
+            n_eff: n_act as f64,
+            e_w,
+            w1,
+            analytic_d1,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn weight_at(&self, weights: &Weights, idx: usize) -> f64 {
+        match weights {
+            Weights::Uniform => 1.0,
+            Weights::Frequency(w) => w[idx],
+            Weights::Analytic(w) | Weights::Sampling(w) => {
+                let wi = w[idx];
+                if wi > 0.0 {
+                    scale_by_pow2_exp(wi, -self.e_w)
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+
+    /// ADR-005 §1.2D variance/covariance denominator $D_{\text{var}}(\text{ddof})$ for
+    /// `ddof in {0, 1}` in the equilibrated weight coordinate system.
+    pub(crate) fn variance_denominator(&self, ddof: usize, context: &str) -> SoResult<f64> {
+        if ddof > 1 {
+            return Err(SoError::InvalidInput(format!(
+                "{context}: weighted variance/covariance supports ddof in {{0, 1}}, got {ddof}"
+            )));
+        }
+        match self.kind {
+            WeightKind::Uniform => {
+                if self.n_ret <= ddof {
+                    return Err(SoError::InsufficientObservations {
+                        context: context.to_owned(),
+                        required: ddof + 1,
+                        actual: self.n_ret,
+                    });
+                }
+                Ok((self.n_ret - ddof) as f64)
+            }
+            WeightKind::Frequency => {
+                let n_f = self.n_eff as u64;
+                if n_f <= ddof as u64 {
+                    return Err(SoError::InsufficientObservations {
+                        context: context.to_owned(),
+                        required: ddof + 1,
+                        actual: n_f as usize,
+                    });
+                }
+                Ok((n_f - ddof as u64) as f64)
+            }
+            WeightKind::Analytic => {
+                if self.n_act <= ddof {
+                    return Err(SoError::InsufficientObservations {
+                        context: context.to_owned(),
+                        required: ddof + 1,
+                        actual: self.n_act,
+                    });
+                }
+                let denom = if ddof == 0 { self.w1 } else { self.analytic_d1 };
+                if !denom.is_finite() || denom <= 0.0 {
+                    return Err(SoError::NumericalInstability(format!(
+                        "{context}: analytic variance denominator is not finite positive"
+                    )));
+                }
+                Ok(denom)
+            }
+            WeightKind::Sampling => {
+                if self.n_act <= ddof {
+                    return Err(SoError::InsufficientObservations {
+                        context: context.to_owned(),
+                        required: ddof + 1,
+                        actual: self.n_act,
+                    });
+                }
+                let denom = if ddof == 0 {
+                    self.w1
+                } else {
+                    self.w1 * ((self.n_act - 1) as f64) / (self.n_act as f64)
+                };
+                if !denom.is_finite() || denom <= 0.0 {
+                    return Err(SoError::NumericalInstability(format!(
+                        "{context}: sampling variance denominator is not finite positive"
+                    )));
+                }
+                Ok(denom)
+            }
+        }
+    }
+}
+
+/// Subnormal/tiny upscaling threshold $2^{-900}$ for weighted moments.
+const WEIGHTED_TINY_THRESHOLD: f64 = f64::from_bits(((1023 - 900) as u64) << 52);
+
+/// Centering parameters `(mean, mean_lo, e_px, anchor, mu0, delta_mu, e_d)` for zero-allocation
+/// weighted moments on active entries (`wt > 0`).
+pub(crate) struct WeightedCenter1d {
+    pub(crate) mean: f64,
+    pub(crate) e_px: i32,
+    pub(crate) anchor: f64,
+    pub(crate) mu0: f64,
+    pub(crate) delta_mu: f64,
+    pub(crate) e_d: i32,
+    pub(crate) is_constant: bool,
+}
+
+impl WeightedCenter1d {
+    /// Evaluate the prescaled centered deviation $(2^{e_{px}} x - a) - (\mu_0 + \delta_\mu)$
+    /// using error-free [`two_sum`] splitting so large-magnitude opposing observations retain
+    /// full low-order centering precision.
+    #[inline]
+    pub(crate) fn deviation_prescaled(&self, x_val: f64) -> f64 {
+        let shifted = scale_by_pow2_exp(x_val, self.e_px) - self.anchor;
+        let (hi, lo) = two_sum(shifted, -self.mu0);
+        hi + (lo - self.delta_mu)
+    }
+}
+
+/// Compute Sterbenz-anchored, two-pass compensated weighted mean and deviation scale over
+/// active observations (`weight_fn(i) > 0`).
+///
+/// Uses error-free [`two_prod`] / [`two_sum`] splitting with zero heap allocations on
+/// ordinary well-conditioned inputs, automatically falling back to `so_linalg::neumaier_sum`
+/// (2176-bit `ExactAccumulator`) whenever cancellation risk (`abs_sum > 64 * |sum|`) or
+/// intermediate overflow is detected, and power-of-two pre-scaling (`±512`) for near-`f64::MAX`
+/// and subnormal (`< 2^-900`) inputs.
+pub(crate) fn weighted_center_1d_impl<F>(
+    x: &[f64],
+    w1: f64,
+    weight_fn: F,
+    context: &str,
+) -> SoResult<WeightedCenter1d>
+where
+    F: Fn(usize) -> f64,
+{
+    let mut min_act = f64::INFINITY;
+    let mut max_act = f64::NEG_INFINITY;
+    let mut max_abs_act = 0.0_f64;
+    for (i, &xi) in x.iter().enumerate() {
+        if weight_fn(i) > 0.0 {
+            if xi < min_act {
+                min_act = xi;
+            }
+            if xi > max_act {
+                max_act = xi;
+            }
+            let ax = xi.abs();
+            if ax > max_abs_act {
+                max_abs_act = ax;
+            }
+        }
+    }
+    if min_act == max_act {
+        return Ok(WeightedCenter1d {
+            mean: min_act,
+            e_px: 0,
+            anchor: 0.0,
+            mu0: 0.0,
+            delta_mu: 0.0,
+            e_d: 0,
+            is_constant: true,
+        });
+    }
+
+    let e_px: i32 = if max_abs_act > 1.0e280 {
+        -512
+    } else if max_abs_act > 0.0 && max_abs_act < WEIGHTED_TINY_THRESHOLD {
+        512
+    } else {
+        0
+    };
+    let anchor = sterbenz_anchor(
+        scale_by_pow2_exp(min_act, e_px),
+        scale_by_pow2_exp(max_act, e_px),
+    );
+
+    // Pass 1: sum_i wt_i * shifted_i with error-free two_prod and ExactAccumulator fallback.
+    let mut s0_acc = NeumaierSum::new();
+    let mut abs0 = 0.0_f64;
+    for (i, &xi) in x.iter().enumerate() {
+        let wt = weight_fn(i);
+        if wt > 0.0 {
+            let shifted = scale_by_pow2_exp(xi, e_px) - anchor;
+            let (p_hi, p_lo) = two_prod(wt, shifted);
+            s0_acc.add(p_hi);
+            s0_acc.add(p_lo);
+            abs0 += p_hi.abs() + p_lo.abs();
+        }
+    }
+    let s0_fast = s0_acc.sum();
+    let s0 = if !s0_fast.is_finite() || abs0 > 64.0 * s0_fast.abs() {
+        let mut terms = Vec::with_capacity(x.len().saturating_mul(2));
+        for (i, &xi) in x.iter().enumerate() {
+            let wt = weight_fn(i);
+            if wt > 0.0 {
+                let shifted = scale_by_pow2_exp(xi, e_px) - anchor;
+                let (p_hi, p_lo) = two_prod(wt, shifted);
+                terms.push(p_hi);
+                terms.push(p_lo);
+            }
+        }
+        neumaier_sum(&terms)?
+    } else {
+        s0_fast
+    };
+    let mu0 = s0 / w1;
+    if !mu0.is_finite() {
+        return Err(SoError::NumericalInstability(format!(
+            "{context}: initial weighted mean is non-finite"
+        )));
+    }
+
+    // Pass 2: sum_i wt_i * (shifted_i - mu0) with two_sum + two_prod and ExactAccumulator fallback.
+    let mut s1_acc = NeumaierSum::new();
+    let mut abs1 = 0.0_f64;
+    for (i, &xi) in x.iter().enumerate() {
+        let wt = weight_fn(i);
+        if wt > 0.0 {
+            let shifted = scale_by_pow2_exp(xi, e_px) - anchor;
+            let (r_hi, r_lo) = two_sum(shifted, -mu0);
+            let (ph1, pl1) = two_prod(wt, r_hi);
+            let (ph2, pl2) = two_prod(wt, r_lo);
+            s1_acc.add(ph1);
+            s1_acc.add(pl1);
+            s1_acc.add(ph2);
+            s1_acc.add(pl2);
+            abs1 += ph1.abs() + pl1.abs() + ph2.abs() + pl2.abs();
+        }
+    }
+    let s1_fast = s1_acc.sum();
+    let s1 = if !s1_fast.is_finite() || abs1 > 64.0 * s1_fast.abs() {
+        let mut terms = Vec::with_capacity(x.len().saturating_mul(4));
+        for (i, &xi) in x.iter().enumerate() {
+            let wt = weight_fn(i);
+            if wt > 0.0 {
+                let shifted = scale_by_pow2_exp(xi, e_px) - anchor;
+                let (r_hi, r_lo) = two_sum(shifted, -mu0);
+                let (ph1, pl1) = two_prod(wt, r_hi);
+                let (ph2, pl2) = two_prod(wt, r_lo);
+                terms.push(ph1);
+                terms.push(pl1);
+                terms.push(ph2);
+                terms.push(pl2);
+            }
+        }
+        neumaier_sum(&terms)?
+    } else {
+        s1_fast
+    };
+    let delta_mu = s1 / w1;
+    if !delta_mu.is_finite() {
+        return Err(SoError::NumericalInstability(format!(
+            "{context}: refined weighted mean correction is non-finite"
+        )));
+    }
+
+    let ((s_hi, s_lo), _) = dd_add_with_err(anchor, 0.0, mu0, 0.0)?;
+    let ((ms_hi, ms_lo), _) = dd_add_with_err(s_hi, s_lo, delta_mu, 0.0)?;
+    let mean = scale_by_pow2_exp(ms_hi + ms_lo, -e_px);
+    if !mean.is_finite() {
+        return Err(SoError::NumericalInstability(format!(
+            "{context}: weighted mean overflows f64 range"
+        )));
+    }
+
+    let mut max_d = 0.0_f64;
+    for (i, &xi) in x.iter().enumerate() {
+        if weight_fn(i) > 0.0 {
+            let shifted = scale_by_pow2_exp(xi, e_px) - anchor;
+            let (hi, lo) = two_sum(shifted, -mu0);
+            let d = (hi + (lo - delta_mu)).abs();
+            if d > max_d {
+                max_d = d;
+            }
+        }
+    }
+    if max_d == 0.0 || !max_d.is_finite() {
+        return Ok(WeightedCenter1d {
+            mean,
+            e_px,
+            anchor,
+            mu0,
+            delta_mu,
+            e_d: 0,
+            is_constant: true,
+        });
+    }
+
+    Ok(WeightedCenter1d {
+        mean,
+        e_px,
+        anchor,
+        mu0,
+        delta_mu,
+        e_d: pow2_exponent(max_d),
+        is_constant: false,
+    })
+}
+
+/// Zero-allocation equilibrated weighted sum of squared deviations in scaled coordinates,
+/// returning `(mean, sse_scaled, shift_exp)` where true `SSE_w = sse_scaled * 2^(2 * shift_exp)`.
+fn weighted_mean_and_scaled_sse_impl<F>(
+    x: &[f64],
+    w1: f64,
+    weight_fn: F,
+    context: &str,
+) -> SoResult<(f64, f64, i32)>
+where
+    F: Fn(usize) -> f64,
+{
+    let c = weighted_center_1d_impl(x, w1, &weight_fn, context)?;
+    if c.is_constant {
+        return Ok((c.mean, 0.0, 0));
+    }
+    let mut s2 = NeumaierSum::new();
+    for (i, &xi) in x.iter().enumerate() {
+        let wt = weight_fn(i);
+        if wt > 0.0 {
+            let d = c.deviation_prescaled(xi);
+            let u = scale_by_pow2_exp(d, -c.e_d);
+            s2.add(wt * u * u);
+        }
+    }
+    Ok((c.mean, s2.sum().max(0.0), c.e_d - c.e_px))
+}
+
+/// Prepare 1D `(x, weights)` under `missing` (`Raise` zero-copy fast path; `Omit` listwise
+/// slicing; `Propagate` and `±Inf` rejected unconditionally).
+pub(crate) fn prepare_weighted_1d<'a>(
+    x: &'a [f64],
+    weights: &'a Weights,
+    missing: MissingPolicy,
+    context: &str,
+) -> SoResult<(std::borrow::Cow<'a, [f64]>, std::borrow::Cow<'a, Weights>)> {
+    let n_raw = x.len();
+    if let Some(w) = weights.as_slice()
+        && w.len() != n_raw
+    {
+        return Err(SoError::DimensionMismatch {
+            context: format!("{context} weights"),
+            expected: n_raw,
+            actual: w.len(),
+        });
+    }
+    if n_raw == 0 {
+        return Err(SoError::InsufficientObservations {
+            context: context.to_owned(),
+            required: 1,
+            actual: 0,
+        });
+    }
+    for (index, &v) in x.iter().enumerate() {
+        if v.is_infinite() {
+            return Err(SoError::NonFiniteInput {
+                name: "x".to_owned(),
+                index,
+            });
+        }
+    }
+    if let Some(w) = weights.as_slice() {
+        for (index, &v) in w.iter().enumerate() {
+            if v.is_infinite() {
+                return Err(SoError::NonFiniteInput {
+                    name: "weights".to_owned(),
+                    index,
+                });
+            }
+        }
+    }
+    missing.validate_for_estimation(context)?;
+
+    match missing {
+        MissingPolicy::Raise => {
+            validate_finite_slice("x", x)?;
+            weights.validate_len(n_raw)?;
+            Ok((
+                std::borrow::Cow::Borrowed(x),
+                std::borrow::Cow::Borrowed(weights),
+            ))
+        }
+        MissingPolicy::Omit => {
+            let kept_rows = match weights.as_slice() {
+                Some(w) => missing.listwise_kept_rows(n_raw, &[("x", x), ("weights", w)])?,
+                None => missing.listwise_kept_rows(n_raw, &[("x", x)])?,
+            };
+            if kept_rows.len() == n_raw {
+                weights.validate_len(n_raw)?;
+                Ok((
+                    std::borrow::Cow::Borrowed(x),
+                    std::borrow::Cow::Borrowed(weights),
+                ))
+            } else {
+                let w_sel = weights.select_rows(&kept_rows)?;
+                let x_sel: Vec<f64> = kept_rows.iter().map(|&idx| x[idx]).collect();
+                Ok((
+                    std::borrow::Cow::Owned(x_sel),
+                    std::borrow::Cow::Owned(w_sel),
+                ))
+            }
+        }
+        MissingPolicy::Propagate => Err(SoError::InvalidInput(format!(
+            "{context} does not support MissingPolicy::Propagate; use MissingPolicy::Raise or MissingPolicy::Omit"
+        ))),
+    }
+}
+
+impl WeightedStatsConfig {
+    /// Compute the ADR-005 typed weighted mean $\hat{\mu}_w = W_1^{-1}\sum_{i \in \mathcal{A}} w_i x_i$
+    /// respecting `self.weights` and `self.missing`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`], [`SoError::InsufficientObservations`],
+    /// [`SoError::NonFiniteInput`], [`SoError::InvalidInput`], or
+    /// [`SoError::NumericalInstability`].
+    pub fn mean(&self, x: &[f64]) -> SoResult<f64> {
+        let (x_ret, w_ret) =
+            prepare_weighted_1d(x, &self.weights, self.missing, "WeightedStatsConfig::mean")?;
+        if w_ret.is_uniform() {
+            return Ok(mean_unchecked(&x_ret));
+        }
+        let eq = WeightedEquil::from_validated(&w_ret, x_ret.len(), "WeightedStatsConfig::mean")?;
+        let center = weighted_center_1d_impl(
+            &x_ret,
+            eq.w1,
+            |i| eq.weight_at(&w_ret, i),
+            "WeightedStatsConfig::mean",
+        )?;
+        Ok(center.mean)
+    }
+
+    /// Compute the ADR-005 typed weighted variance
+    /// $\hat{\sigma}_w^2 = D_{\text{var}}(\text{ddof})^{-1} \sum_{i \in \mathcal{A}} w_i (x_i - \hat{\mu}_w)^2$
+    /// with `self.ddof in {0, 1}`:
+    /// - `Uniform`: $D_{\text{var}} = n_{\text{ret}} - \text{ddof}$
+    /// - `Frequency`: $D_{\text{var}} = N_f - \text{ddof}$
+    /// - `Analytic`: $D_{\text{var}} = W_1 - \text{ddof} \cdot (W_2 / W_1)$ (equilibrated)
+    /// - `Sampling`: $D_{\text{var}} = W_1 (n_{\text{act}} - \text{ddof}) / n_{\text{act}}$ (matching R `survey::svyvar`)
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`], [`SoError::InsufficientObservations`],
+    /// [`SoError::NonFiniteInput`], [`SoError::InvalidInput`], or
+    /// [`SoError::NumericalInstability`].
+    pub fn variance(&self, x: &[f64]) -> SoResult<f64> {
+        let (x_ret, w_ret) = prepare_weighted_1d(
+            x,
+            &self.weights,
+            self.missing,
+            "WeightedStatsConfig::variance",
+        )?;
+        if w_ret.is_uniform() {
+            if self.ddof > 1 {
+                return Err(SoError::InvalidInput(format!(
+                    "WeightedStatsConfig::variance: weighted variance/covariance supports ddof in {{0, 1}}, got {}",
+                    self.ddof
+                )));
+            }
+            return variance(&x_ret, self.ddof);
+        }
+        let eq =
+            WeightedEquil::from_validated(&w_ret, x_ret.len(), "WeightedStatsConfig::variance")?;
+        let denom = eq.variance_denominator(self.ddof, "WeightedStatsConfig::variance")?;
+        let (_, sse_scaled, shift_exp) = weighted_mean_and_scaled_sse_impl(
+            &x_ret,
+            eq.w1,
+            |i| eq.weight_at(&w_ret, i),
+            "WeightedStatsConfig::variance",
+        )?;
+        if sse_scaled == 0.0 {
+            return Ok(0.0);
+        }
+        let var = scale_by_pow2_exp(sse_scaled / denom, 2 * shift_exp);
+        if !var.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "WeightedStatsConfig::variance overflows f64 range".to_owned(),
+            ));
+        }
+        Ok(var.max(0.0))
+    }
+
+    /// Compute the ADR-005 typed weighted standard deviation $\sqrt{\hat{\sigma}_w^2}$,
+    /// staying finite across the full IEEE-754 range even when variance would overflow `f64::MAX`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation and numerical errors from [`Self::variance`].
+    pub fn std_dev(&self, x: &[f64]) -> SoResult<f64> {
+        let (x_ret, w_ret) = prepare_weighted_1d(
+            x,
+            &self.weights,
+            self.missing,
+            "WeightedStatsConfig::std_dev",
+        )?;
+        if w_ret.is_uniform() {
+            if self.ddof > 1 {
+                return Err(SoError::InvalidInput(format!(
+                    "WeightedStatsConfig::std_dev: weighted variance/covariance supports ddof in {{0, 1}}, got {}",
+                    self.ddof
+                )));
+            }
+            return std_dev(&x_ret, self.ddof);
+        }
+        let eq =
+            WeightedEquil::from_validated(&w_ret, x_ret.len(), "WeightedStatsConfig::std_dev")?;
+        let denom = eq.variance_denominator(self.ddof, "WeightedStatsConfig::std_dev")?;
+        let (_, sse_scaled, shift_exp) = weighted_mean_and_scaled_sse_impl(
+            &x_ret,
+            eq.w1,
+            |i| eq.weight_at(&w_ret, i),
+            "WeightedStatsConfig::std_dev",
+        )?;
+        if sse_scaled == 0.0 {
+            return Ok(0.0);
+        }
+        let sd = scale_by_pow2_exp((sse_scaled / denom).sqrt(), shift_exp);
+        if !sd.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "WeightedStatsConfig::std_dev overflows f64 range".to_owned(),
+            ));
+        }
+        Ok(sd)
+    }
+
+    /// Classical one-sample Student-$t$ test of $H_0: \mu = \mu_0$ supporting `Uniform`,
+    /// `Frequency` (exact row-replication DoF $N_f - 1$), and `Analytic` (WLS intercept
+    /// precision weights with $\text{df} = n_{\text{act}} - 1$).
+    ///
+    /// Explicitly refuses [`Weights::Sampling`] with [`SoError::UnsupportedOperation`] per
+    /// ADR-005 §1.2D (survey weights require Taylor-linearized sandwich inference via
+    /// `so_infer::weighted_mean_estimate`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::UnsupportedOperation`] if `self.weights` is [`Weights::Sampling`],
+    /// or propagates missing-data, validation, and zero-variance errors.
+    pub fn t_test_1samp(
+        &self,
+        x: &[f64],
+        popmean: f64,
+        alt: Alternative,
+    ) -> SoResult<HypothesisTest> {
+        validate_finite_scalar("popmean", popmean)?;
+        if matches!(self.weights, Weights::Sampling(_)) {
+            return Err(SoError::UnsupportedOperation(
+                "t_test_1samp does not support Weights::Sampling (classical i.i.d. Student-t test is invalid under survey sampling weights; use so_infer::weighted_mean_estimate with HC0/CR0)"
+                    .to_owned(),
+            ));
+        }
+        let (x_ret, w_ret) = prepare_weighted_1d(
+            x,
+            &self.weights,
+            self.missing,
+            "WeightedStatsConfig::t_test_1samp",
+        )?;
+        let eq = WeightedEquil::from_validated(
+            &w_ret,
+            x_ret.len(),
+            "WeightedStatsConfig::t_test_1samp",
+        )?;
+        let n_df_base = match eq.kind {
+            WeightKind::Uniform => eq.n_ret as f64,
+            WeightKind::Frequency => eq.n_eff,
+            WeightKind::Analytic => eq.n_act as f64,
+            WeightKind::Sampling => {
+                return Err(SoError::UnsupportedOperation(
+                    "t_test_1samp does not support Weights::Sampling".to_owned(),
+                ));
+            }
+        };
+        if n_df_base < 2.0 {
+            return Err(SoError::InsufficientObservations {
+                context: "WeightedStatsConfig::t_test_1samp".to_owned(),
+                required: 2,
+                actual: n_df_base as usize,
+            });
+        }
+        let df = n_df_base - 1.0;
+        let (mu, sse_scaled, shift_exp) = weighted_mean_and_scaled_sse_impl(
+            &x_ret,
+            eq.w1,
+            |i| eq.weight_at(&w_ret, i),
+            "WeightedStatsConfig::t_test_1samp",
+        )?;
+        if sse_scaled <= 0.0 {
+            return Err(SoError::InvalidInput(
+                "WeightedStatsConfig::t_test_1samp: active observations have zero variance"
+                    .to_owned(),
+            ));
+        }
+        // For Uniform/Frequency/Analytic: Var(mu_hat) = SSE_w / (df * W_1), invariant to w -> c * w.
+        let se = scale_by_pow2_exp((sse_scaled / (df * eq.w1)).sqrt(), shift_exp);
+        if !se.is_finite() || se <= 0.0 {
+            return Err(SoError::NumericalInstability(
+                "WeightedStatsConfig::t_test_1samp: standard error is not finite positive"
+                    .to_owned(),
+            ));
+        }
+        let t_stat = (mu - popmean) / se;
+        let dist = StudentT::new(df)?;
+        let p_value = symmetric_p_value(
+            dist.cdf(t_stat),
+            dist.sf(t_stat),
+            dist.sf(t_stat.abs()),
+            alt,
+        );
+        let conf_int = if alt == Alternative::TwoSided {
+            let half = dist.isf(0.025) * se;
+            Some(ConfInt::new(mu - half, mu + half, 0.95)?)
+        } else {
+            None
+        };
+        Ok(HypothesisTest {
+            test_name: "One-sample t-test".to_owned(),
+            statistic: t_stat,
+            p_value,
+            df: Some(df),
+            alternative: alt,
+            estimate: Some(mu),
+            null_value: Some(popmean),
+            conf_int,
+        })
+    }
+}
+
+/// Weighted arithmetic mean $\bar{x}_w = \frac{\sum w_i x_i}{\sum w_i}$ computed with
+/// zero heap allocations using power-of-two weight equilibration and Sterbenz-anchored
+/// two-pass compensation.
 ///
 /// # Errors
 ///
 /// Returns [`SoError::DimensionMismatch`] if `x.len() != weights.len()`,
 /// [`SoError::InsufficientObservations`] if empty, [`SoError::NonFiniteInput`]
-/// if any entry is non-finite, or [`SoError::InvalidInput`] if any weight is
-/// negative or total weight is not strictly positive.
+/// if any entry is non-finite, [`SoError::InvalidInput`] if any weight is
+/// negative or total weight is not strictly positive, or [`SoError::NumericalInstability`]
+/// if weight equilibration underflows a positive weight or the mean overflows.
 pub fn weighted_mean(x: &[f64], weights: &[f64]) -> SoResult<f64> {
     validate_same_len_finite("weighted_mean", "x", x, "weights", weights, 1)?;
-    for (idx, &w) in weights.iter().enumerate() {
-        if w < 0.0 {
-            return Err(SoError::InvalidInput(format!(
-                "weighted_mean: weight at index {idx} must be non-negative, got {w}"
-            )));
-        }
-    }
-    let total_w = neumaier_sum(weights)?;
-    if total_w <= 0.0 {
-        return Err(SoError::InvalidInput(
-            "weighted_mean: sum of weights must be strictly positive".to_owned(),
-        ));
-    }
-    let wx0 = compensated_dot(x, weights)?;
-    let m0 = wx0 / total_w;
-    let mut corr = NeumaierSum::new();
-    for (&xi, &wi) in x.iter().zip(weights.iter()) {
-        corr.add(wi * (xi - m0));
-    }
-    Ok(m0 + corr.sum() / total_w)
+    let eq = WeightedEquil::from_raw_analytic_slice(weights, "weighted_mean")?;
+    let center = weighted_center_1d_impl(
+        x,
+        eq.w1,
+        |i| {
+            let wi = weights[i];
+            if wi > 0.0 {
+                scale_by_pow2_exp(wi, -eq.e_w)
+            } else {
+                0.0
+            }
+        },
+        "weighted_mean",
+    )?;
+    Ok(center.mean)
 }
 
 /// Compensated variance $\frac{1}{n - \mathrm{ddof}} \sum_{i=1}^n (x_i - \bar{x})^2$.
@@ -974,9 +1841,11 @@ pub fn std_dev(x: &[f64], ddof: usize) -> SoResult<f64> {
     Ok(sd)
 }
 
-/// Weighted variance with optional reliability-weight unbiased denominator.
+/// Weighted variance with optional reliability-weight unbiased denominator, computed with
+/// zero heap allocations using power-of-two weight equilibration and cancellation-free
+/// Kish denominator evaluation.
 ///
-/// - When `reliability_weights == false`: population/frequency formula
+/// - When `reliability_weights == false`: population/analytic `ddof = 0` formula
 ///   $\frac{\sum w_i (x_i - \bar{x}_w)^2}{\sum w_i}$.
 /// - When `reliability_weights == true`: Kish unbiased reliability-weight formula
 ///   $\frac{\sum w_i (x_i - \bar{x}_w)^2}{V_1 - V_2 / V_1}$ where $V_1 = \sum w_i$
@@ -984,28 +1853,40 @@ pub fn std_dev(x: &[f64], ddof: usize) -> SoResult<f64> {
 ///
 /// # Errors
 ///
-/// Returns validation errors from [`weighted_mean`], or [`SoError::InvalidInput`]
-/// when `reliability_weights` is `true` and fewer than two positive weights exist.
+/// Returns validation errors from [`weighted_mean`], [`SoError::InvalidInput`]
+/// when `reliability_weights` is `true` and fewer than two positive weights exist, or
+/// [`SoError::NumericalInstability`] on overflow or weight equilibration underflow.
 pub fn weighted_variance(x: &[f64], weights: &[f64], reliability_weights: bool) -> SoResult<f64> {
-    let mu = weighted_mean(x, weights)?;
-    let s1 = neumaier_sum(weights)?;
+    validate_same_len_finite("weighted_variance", "x", x, "weights", weights, 1)?;
+    let eq = WeightedEquil::from_raw_analytic_slice(weights, "weighted_variance")?;
     let denom = if reliability_weights {
-        let w_norm = l2_norm(weights);
-        let d = s1 - (w_norm / s1) * w_norm;
-        if d <= 0.0 || !d.is_finite() {
+        if eq.n_act < 2 || eq.analytic_d1 <= 0.0 || !eq.analytic_d1.is_finite() {
             return Err(SoError::InvalidInput(
                 "weighted_variance: reliability weights require at least two positive weights"
                     .to_owned(),
             ));
         }
-        d
+        eq.analytic_d1
     } else {
-        s1
+        eq.w1
     };
-    let diffs: Vec<f64> = x.iter().map(|&xi| xi - mu).collect();
-    let w_l2 = weighted_l2_norm(&diffs, weights)?;
-    let scaled = w_l2 / denom.sqrt();
-    let var = scaled * scaled;
+    let (_, sse_scaled, shift_exp) = weighted_mean_and_scaled_sse_impl(
+        x,
+        eq.w1,
+        |i| {
+            let wi = weights[i];
+            if wi > 0.0 {
+                scale_by_pow2_exp(wi, -eq.e_w)
+            } else {
+                0.0
+            }
+        },
+        "weighted_variance",
+    )?;
+    if sse_scaled == 0.0 {
+        return Ok(0.0);
+    }
+    let var = scale_by_pow2_exp(sse_scaled / denom, 2 * shift_exp);
     if !var.is_finite() {
         return Err(SoError::NumericalInstability(
             "weighted_variance overflows f64 range".to_owned(),
@@ -3500,6 +4381,308 @@ mod tests {
         );
         assert!(
             (r2_oos(&y_big, &p_big, true).unwrap() - (1.0 - sse_ref / sst_zero_ref)).abs() < 1e-14
+        );
+    }
+
+    #[test]
+    fn adr005_weighted_stats_config_mean_variance_t_test_and_refusals() {
+        // Explicit default guard: NEVER inherit MissingPolicy::Propagate.
+        let def = WeightedStatsConfig::default();
+        assert_eq!(def.missing, MissingPolicy::Raise);
+        assert_eq!(def.weights, Weights::Uniform);
+        assert_eq!(def.ddof, 1);
+
+        // Backwards-compatible serde JSON deserialization.
+        let parsed: WeightedStatsConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed, def);
+
+        // Core fixture with dead zero-weight outlier row (index 5).
+        let x = [1.2, 2.1, 2.9, 4.2, 5.1, -500.0];
+        let fw = [2.0, 1.0, 3.0, 2.0, 1.0, 0.0];
+        let aw = [0.5, 1.5, 2.0, 0.8, 1.2, 0.0];
+        let pw = [1.5, 0.7, 2.2, 1.1, 0.9, 0.0];
+
+        // 1. Frequency exact row-replication identity (N_f = 9).
+        let mut x_exp = Vec::new();
+        for (&xi, &wi) in x.iter().zip(fw.iter()) {
+            for _ in 0..(wi as usize) {
+                x_exp.push(xi);
+            }
+        }
+        for ddof in [0usize, 1] {
+            let cfg_f = WeightedStatsConfig::new()
+                .with_weights(Weights::frequency(fw.to_vec()).unwrap())
+                .with_ddof(ddof);
+            assert!((cfg_f.mean(&x).unwrap() - mean(&x_exp).unwrap()).abs() < 1e-14);
+            assert!((cfg_f.variance(&x).unwrap() - variance(&x_exp, ddof).unwrap()).abs() < 1e-13);
+            assert!((cfg_f.std_dev(&x).unwrap() - std_dev(&x_exp, ddof).unwrap()).abs() < 1e-13);
+        }
+        // Single compressed row with fw = [3.0] matches expanded [4.5, 4.5, 4.5] (var = 0.0).
+        let cfg_f_single = WeightedStatsConfig::new()
+            .with_weights(Weights::frequency(vec![3.0]).unwrap())
+            .with_ddof(1);
+        assert_eq!(cfg_f_single.mean(&[4.5]).unwrap(), 4.5);
+        assert_eq!(cfg_f_single.variance(&[4.5]).unwrap(), 0.0);
+
+        // Frequency t_test_1samp matches expanded t_test_1samp identically.
+        let cfg_f1 =
+            WeightedStatsConfig::new().with_weights(Weights::frequency(fw.to_vec()).unwrap());
+        let tf = cfg_f1.t_test_1samp(&x, 2.5, Alternative::TwoSided).unwrap();
+        let te = crate::parametric::t_test_1samp(&x_exp, 2.5, Alternative::TwoSided).unwrap();
+        assert_eq!(tf.df, te.df);
+        assert!((tf.statistic - te.statistic).abs() < 1e-13);
+        assert!((tf.p_value - te.p_value).abs() < 1e-13);
+
+        // 2. Analytic matches np.cov(..., aweights=aw) / R cov.wt unbiased & legacy weighted_variance.
+        let w1_aw: f64 = aw[..5].iter().sum();
+        let w2_aw: f64 = aw[..5].iter().map(|&v| v * v).sum();
+        let mu_aw: f64 = x[..5]
+            .iter()
+            .zip(aw[..5].iter())
+            .map(|(&xi, &wi)| wi * xi)
+            .sum::<f64>()
+            / w1_aw;
+        let sse_aw: f64 = x[..5]
+            .iter()
+            .zip(aw[..5].iter())
+            .map(|(&xi, &wi)| wi * (xi - mu_aw).powi(2))
+            .sum();
+        let var_aw_d0 = sse_aw / w1_aw;
+        let var_aw_d1 = sse_aw / (w1_aw - w2_aw / w1_aw);
+
+        let cfg_a0 = WeightedStatsConfig::new()
+            .with_weights(Weights::analytic(aw.to_vec()).unwrap())
+            .with_ddof(0);
+        let cfg_a1 = WeightedStatsConfig::new()
+            .with_weights(Weights::analytic(aw.to_vec()).unwrap())
+            .with_ddof(1);
+        assert!((cfg_a0.mean(&x).unwrap() - mu_aw).abs() < 1e-14);
+        assert!((cfg_a0.variance(&x).unwrap() - var_aw_d0).abs() < 1e-14);
+        assert!((cfg_a1.variance(&x).unwrap() - var_aw_d1).abs() < 1e-14);
+        assert!((weighted_variance(&x, &aw, false).unwrap() - var_aw_d0).abs() < 1e-14);
+        assert!((weighted_variance(&x, &aw, true).unwrap() - var_aw_d1).abs() < 1e-14);
+
+        // Cancellation-free Kish denominator on extreme weight ratio [1.0, 1e-18]:
+        // exact D_var(1) = 2 * 1.0 * 1e-18 / (1.0 + 1e-18) = 2e-18;
+        // x = [0.0, 1.0], mu = 1e-18, SSE = 1e-18 * (1 - 1e-18) => var = 0.5!
+        let cfg_ext = WeightedStatsConfig::new()
+            .with_weights(Weights::analytic(vec![1.0, 1e-18]).unwrap())
+            .with_ddof(1);
+        assert!((cfg_ext.variance(&[0.0, 1.0]).unwrap() - 0.5).abs() < 1e-14);
+
+        // 3. Sampling matches R survey::svyvar: D_var(1) = W_1 * (n_act - 1) / n_act.
+        let w1_pw: f64 = pw[..5].iter().sum();
+        let mu_pw: f64 = x[..5]
+            .iter()
+            .zip(pw[..5].iter())
+            .map(|(&xi, &wi)| wi * xi)
+            .sum::<f64>()
+            / w1_pw;
+        let sse_pw: f64 = x[..5]
+            .iter()
+            .zip(pw[..5].iter())
+            .map(|(&xi, &wi)| wi * (xi - mu_pw).powi(2))
+            .sum();
+        let svyvar_ref = sse_pw / (w1_pw * 4.0 / 5.0);
+        let cfg_p1 = WeightedStatsConfig::new()
+            .with_weights(Weights::sampling(pw.to_vec()).unwrap())
+            .with_ddof(1);
+        assert!((cfg_p1.mean(&x).unwrap() - mu_pw).abs() < 1e-14);
+        assert!((cfg_p1.variance(&x).unwrap() - svyvar_ref).abs() < 1e-14);
+
+        // 4. Positive-scale invariance (0-ULP for 8.0*w; < 1e-13 for 7.5*w and 1e120*w).
+        let aw_8: Vec<f64> = aw.iter().map(|&v| v * 8.0).collect();
+        let pw_8: Vec<f64> = pw.iter().map(|&v| v * 8.0).collect();
+        assert_eq!(
+            cfg_a1.variance(&x).unwrap().to_bits(),
+            WeightedStatsConfig::new()
+                .with_weights(Weights::analytic(aw_8).unwrap())
+                .variance(&x)
+                .unwrap()
+                .to_bits()
+        );
+        assert_eq!(
+            cfg_p1.variance(&x).unwrap().to_bits(),
+            WeightedStatsConfig::new()
+                .with_weights(Weights::sampling(pw_8).unwrap())
+                .variance(&x)
+                .unwrap()
+                .to_bits()
+        );
+        for factor in [7.5_f64, 1e120_f64, 1e-120_f64] {
+            let aw_s: Vec<f64> = aw.iter().map(|&v| v * factor).collect();
+            let pw_s: Vec<f64> = pw.iter().map(|&v| v * factor).collect();
+            let va = WeightedStatsConfig::new()
+                .with_weights(Weights::analytic(aw_s.clone()).unwrap())
+                .variance(&x)
+                .unwrap();
+            let vp = WeightedStatsConfig::new()
+                .with_weights(Weights::sampling(pw_s).unwrap())
+                .variance(&x)
+                .unwrap();
+            assert!((va - var_aw_d1).abs() < 1e-13);
+            assert!((vp - svyvar_ref).abs() < 1e-13);
+            assert!((weighted_variance(&x, &aw_s, true).unwrap() - var_aw_d1).abs() < 1e-13);
+            assert!((weighted_mean(&x, &aw_s).unwrap() - mu_aw).abs() < 1e-13);
+        }
+
+        // 5. MissingPolicy::Omit drops NaN in x and weights cleanly.
+        let x_na = [1.2, f64::NAN, 2.9, 4.2, 5.1, -500.0];
+        let w_na = Weights::Analytic(vec![0.5, 1.5, 2.0, f64::NAN, 1.2, 0.0]);
+        let cfg_omit = WeightedStatsConfig::new()
+            .with_weights(w_na)
+            .with_missing(MissingPolicy::Omit);
+        let cfg_clean = WeightedStatsConfig::new()
+            .with_weights(Weights::analytic(vec![0.5, 2.0, 1.2, 0.0]).unwrap());
+        assert_eq!(
+            cfg_omit.mean(&x_na).unwrap().to_bits(),
+            cfg_clean.mean(&[1.2, 2.9, 5.1, -500.0]).unwrap().to_bits()
+        );
+        assert_eq!(
+            cfg_omit.variance(&x_na).unwrap().to_bits(),
+            cfg_clean
+                .variance(&[1.2, 2.9, 5.1, -500.0])
+                .unwrap()
+                .to_bits()
+        );
+
+        // 6. Mandatory refusals:
+        //    - Sampling on classical t_test_1samp -> UnsupportedOperation
+        assert!(matches!(
+            cfg_p1.t_test_1samp(&x, 0.0, Alternative::TwoSided),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+        //    - MissingPolicy::Propagate -> InvalidInput
+        assert!(matches!(
+            WeightedStatsConfig::new()
+                .with_missing(MissingPolicy::Propagate)
+                .mean(&x),
+            Err(SoError::InvalidInput(_))
+        ));
+        //    - ±Inf under ALL policies -> NonFiniteInput
+        let x_inf = [1.0, f64::INFINITY, f64::NAN, 4.0, 5.0, 6.0];
+        let w_inf = Weights::Analytic(vec![1.0, 1.0, 1.0, f64::NEG_INFINITY, 1.0, 1.0]);
+        for pol in [
+            MissingPolicy::Raise,
+            MissingPolicy::Omit,
+            MissingPolicy::Propagate,
+        ] {
+            assert!(matches!(
+                WeightedStatsConfig::new()
+                    .with_weights(Weights::analytic(aw.to_vec()).unwrap())
+                    .with_missing(pol)
+                    .variance(&x_inf),
+                Err(SoError::NonFiniteInput { name, index: 1 }) if name == "x"
+            ));
+            assert!(matches!(
+                WeightedStatsConfig::new()
+                    .with_weights(w_inf.clone())
+                    .with_missing(pol)
+                    .mean(&x),
+                Err(SoError::NonFiniteInput { name, index: 3 }) if name == "weights"
+            ));
+        }
+        //    - Fractional Frequency -> InvalidInput
+        assert!(matches!(
+            WeightedStatsConfig::new()
+                .with_weights(Weights::Frequency(vec![1.0, 1.5, 2.0, 1.0, 1.0, 0.0]))
+                .variance(&x),
+            Err(SoError::InvalidInput(_))
+        ));
+        //    - All-zero retained weights after Omit -> InvalidInput
+        assert!(matches!(
+            WeightedStatsConfig::new()
+                .with_weights(Weights::Analytic(vec![0.0, 0.0, 5.0]))
+                .with_missing(MissingPolicy::Omit)
+                .mean(&[1.0, 2.0, f64::NAN]),
+            Err(SoError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn adr005_weighted_stats_cancellation_and_subnormal_regressions() {
+        // 1. S1 counterexample 1: [1e16, -1e16, 1.0, 3.0] must match Uniform mean == 1.0 (not 1.5).
+        let x_cancel = [1.0e16, -1.0e16, 1.0, 3.0];
+        let ones4 = [1.0; 4];
+        assert_eq!(mean(&x_cancel).unwrap(), 1.0);
+        assert_eq!(weighted_mean(&x_cancel, &ones4).unwrap(), 1.0);
+        assert_eq!(
+            WeightedStatsConfig::new()
+                .with_weights(Weights::frequency(ones4.to_vec()).unwrap())
+                .mean(&x_cancel)
+                .unwrap(),
+            1.0
+        );
+        assert_eq!(
+            WeightedStatsConfig::new()
+                .with_weights(Weights::analytic(ones4.to_vec()).unwrap())
+                .mean(&x_cancel)
+                .unwrap(),
+            1.0
+        );
+
+        // 2. S1 counterexample 2: multi-tier exact cancellation [2^100, 2^60, 1, -2^100, -2^60, 3].
+        let p100 = 2.0_f64.powi(100);
+        let p60 = 2.0_f64.powi(60);
+        let x_tier = [p100, p60, 1.0, -p100, -p60, 3.0];
+        let ones6 = [1.0; 6];
+        let expected_tier = 4.0 / 6.0;
+        assert!((weighted_mean(&x_tier, &ones6).unwrap() - expected_tier).abs() <= 1e-15);
+        assert!(
+            (WeightedStatsConfig::new()
+                .with_weights(Weights::frequency(ones6.to_vec()).unwrap())
+                .mean(&x_tier)
+                .unwrap()
+                - expected_tier)
+                .abs()
+                <= 1e-15
+        );
+
+        // 3. Weighted two_prod cancellation: w = [3*(1+2^-51), 5*(1+2^-51), 1], x = [5*2^55, -3*2^55, 9].
+        let eps = 2.0_f64.powi(-51);
+        let w_prod = [3.0 * (1.0 + eps), 5.0 * (1.0 + eps), 1.0];
+        let x_prod = [5.0 * 2.0_f64.powi(55), -3.0 * 2.0_f64.powi(55), 9.0];
+        // Exact binary64 rational value: 3*(1+2^-51)*5*2^55 + 5*(1+2^-51)*(-3*2^55) + 9
+        // where 5*(1+2^-51) rounds to 5 + 3*2^-50 in binary64, leaving (9 - 24) / (9 + 8*2^-51) -> wait:
+        // verify against exact two_prod + ExactAccumulator formula directly.
+        let exact_num = {
+            let (p0h, p0l) = two_prod(w_prod[0], x_prod[0]);
+            let (p1h, p1l) = two_prod(w_prod[1], x_prod[1]);
+            let (p2h, p2l) = two_prod(w_prod[2], x_prod[2]);
+            neumaier_sum(&[p0h, p0l, p1h, p1l, p2h, p2l]).unwrap()
+        };
+        let exact_den = neumaier_sum(&w_prod).unwrap();
+        let exact_mu = exact_num / exact_den;
+        let got_wm = weighted_mean(&x_prod, &w_prod).unwrap();
+        let got_cfg = WeightedStatsConfig::new()
+            .with_weights(Weights::analytic(w_prod.to_vec()).unwrap())
+            .mean(&x_prod)
+            .unwrap();
+        assert!(
+            (got_wm - exact_mu).abs() <= 1e-14,
+            "got={got_wm}, exact={exact_mu}"
+        );
+        assert!(
+            (got_cfg - exact_mu).abs() <= 1e-14,
+            "got={got_cfg}, exact={exact_mu}"
+        );
+
+        // 4. S1 counterexample 3: subnormal (< 1e-290) upscaling preserves exact scaled std_dev.
+        let x_sub = [f64::from_bits(20), f64::from_bits(40), f64::from_bits(100)];
+        let w_sub = [0.3, 0.7, 1.1];
+        let x_lifted: Vec<f64> = x_sub.iter().map(|&v| scale_by_pow2_exp(v, 512)).collect();
+        let cfg_sub = WeightedStatsConfig::new()
+            .with_weights(Weights::analytic(w_sub.to_vec()).unwrap())
+            .with_ddof(1);
+        let sd_sub = cfg_sub.std_dev(&x_sub).unwrap();
+        let sd_lifted = cfg_sub.std_dev(&x_lifted).unwrap();
+        let expected_sd_sub = scale_by_pow2_exp(sd_lifted, -512);
+        assert_eq!(sd_sub.to_bits(), expected_sd_sub.to_bits());
+        let mu_sub = cfg_sub.mean(&x_sub).unwrap();
+        let mu_lifted = cfg_sub.mean(&x_lifted).unwrap();
+        assert_eq!(
+            mu_sub.to_bits(),
+            scale_by_pow2_exp(mu_lifted, -512).to_bits()
         );
     }
 }

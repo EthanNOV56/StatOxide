@@ -1,6 +1,6 @@
 use std::hint::black_box;
 
-use so_core::SoRng;
+use so_core::{SoRng, Weights};
 use so_linalg::{Mat, MatRef, mat_ref_col_major, mat_ref_row_major, mat_to_row_major};
 use so_survival::{
     AftConfig, AftFamily, AftModel, CoxConfig, CoxPhModel, FineGrayConfig, FineGrayModel,
@@ -387,13 +387,107 @@ fn bench_fine_gray_competing_risks(cfg: &RunConfig) -> Result<Option<BenchCaseRe
     )
 }
 
+fn bench_cox_ph_weighted_col_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p) = if cfg.quick { (1_500, 8) } else { (6_000, 12) };
+    let (x_mat, durations, events, _) = make_cox_data(n, p, 209);
+    let x_col_buf = mat_to_col_major(x_mat.as_ref());
+    let x_col = mat_ref_col_major(&x_col_buf, n, p).map_err(|e| e.to_string())?;
+    let mut rng = SoRng::seed(210);
+    let pw: Vec<f64> = (0..n).map(|_| 0.5 + 2.0 * rng.next_f64()).collect();
+    let cox_cfg = CoxConfig::default()
+        .with_tie_method(TieMethod::Efron)
+        .with_weights(Weights::sampling(pw).map_err(|e| e.to_string())?)
+        .with_robust(true);
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 9) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "cox_ph_weighted_col_major",
+        warmup,
+        iters,
+        || {
+            let fit = CoxPhModel::fit(
+                black_box(x_col),
+                black_box(&durations),
+                black_box(&events),
+                &cox_cfg,
+            )
+            .map_err(|e| e.to_string())?;
+            if !fit.converged
+                || !fit.coefficients.iter().all(|v| v.is_finite())
+                || !fit.std_errors.iter().all(|v| v.is_finite() && *v > 0.0)
+            {
+                return Err("cox_ph_weighted_col_major produced non-finite output".to_owned());
+            }
+            Ok(Some(0.0))
+        },
+    )
+}
+
+fn bench_cox_ph_weighted_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p) = if cfg.quick { (1_500, 8) } else { (6_000, 12) };
+    let (x_mat, durations, events, _) = make_cox_data(n, p, 209);
+    let x_row_buf = mat_to_row_major(x_mat.as_ref());
+    let x_row = mat_ref_row_major(&x_row_buf, n, p).map_err(|e| e.to_string())?;
+    let mut rng = SoRng::seed(210);
+    let pw: Vec<f64> = (0..n).map(|_| 0.5 + 2.0 * rng.next_f64()).collect();
+    let cox_cfg = CoxConfig::default()
+        .with_tie_method(TieMethod::Efron)
+        .with_weights(Weights::sampling(pw).map_err(|e| e.to_string())?)
+        .with_robust(true);
+    let ref_fit = CoxPhModel::fit(x_mat.as_ref(), &durations, &events, &cox_cfg)
+        .map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 9) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "cox_ph_weighted_row_major",
+        warmup,
+        iters,
+        || {
+            let fit = CoxPhModel::fit(
+                black_box(x_row),
+                black_box(&durations),
+                black_box(&events),
+                &cox_cfg,
+            )
+            .map_err(|e| e.to_string())?;
+            let coef_diff = fit
+                .coefficients
+                .iter()
+                .zip(ref_fit.coefficients.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            let se_diff = fit
+                .std_errors
+                .iter()
+                .zip(ref_fit.std_errors.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            let layout_diff = coef_diff.max(se_diff);
+            if !layout_diff.is_finite() || layout_diff > 1e-12 {
+                return Err(format!(
+                    "cox_ph_weighted_row_major layout parity failed: diff={layout_diff:.3e}"
+                ));
+            }
+            Ok(Some(layout_diff))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [CaseFn; 7] = [
+    let cases: [CaseFn; 9] = [
         bench_kaplan_meier_rmst,
         bench_cox_ph_efron,
         bench_cox_ph_col_major,
         bench_cox_ph_row_major,
+        bench_cox_ph_weighted_col_major,
+        bench_cox_ph_weighted_row_major,
         bench_aft_weibull_mle,
         bench_concordance_index_nlogn,
         bench_fine_gray_competing_risks,

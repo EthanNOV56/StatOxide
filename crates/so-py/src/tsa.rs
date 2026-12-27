@@ -11,7 +11,8 @@ use numpy::{PyArray1, PyArray2, PyArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyComplex, PyDict, PyList};
-use so_core::{HacKernel, SoError, SoRng};
+use so_core::{CoefficientRow, ConfInt, HacKernel, SoError, SoRng, SummaryTable};
+use so_dist::{ContinuousDist, StudentT};
 use so_infer::{BootstrapCiMethod, ResamplingPlan, Rows, Sample};
 use so_linalg::Mat;
 use so_stats::bootstrap_mean_with_plan;
@@ -38,6 +39,12 @@ use so_tsa::{
 use crate::numpy_bridge::{
     Array1F64, Array2F64, extract_design_2d, extract_usize_vec, mat_to_pyarray2,
     vec_f64_to_pyarray1, vec_mat_to_pyarray3, vec_usize_to_pyarray1, vec_vec_f64_to_pyarray2,
+};
+use crate::result_common::{
+    PySummaryTable, build_normal_summary_table, compute_confint_matrix, dict_to_pandas,
+    dict_to_polars, extract_f64_no_bool_py, extract_opt_usize_no_bool,
+    extract_opt_usize_no_bool_py, extract_u64_no_bool_py, extract_usize_no_bool_py,
+    extract_usize_tuple3_no_bool_py, extract_usize_tuple4_no_bool_py,
 };
 use crate::{conf_ints_to_pylist, hypothesis_test_to_dict, parse_hac_kernel, so_err_to_py};
 
@@ -676,8 +683,8 @@ fn kalman_filter_to_dict<'py>(
 
 fn arima_fit_to_dict<'py>(
     py: Python<'py>,
-    fit: ArimaFit,
-    forecast: Option<ForecastResult>,
+    fit: &ArimaFit,
+    forecast: Option<&ForecastResult>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
     out.set_item("order", (fit.order.p, fit.order.d, fit.order.q))?;
@@ -692,34 +699,330 @@ fn arima_fit_to_dict<'py>(
     )?;
     out.set_item("has_constant", fit.has_constant)?;
     out.set_item("constant", fit.constant)?;
-    out.set_item("exog_coefs", vec_f64_to_pyarray1(py, fit.exog_coefs))?;
-    out.set_item("ar_coefs", vec_f64_to_pyarray1(py, fit.ar_coefs))?;
-    out.set_item("ma_coefs", vec_f64_to_pyarray1(py, fit.ma_coefs))?;
-    out.set_item("sar_coefs", vec_f64_to_pyarray1(py, fit.sar_coefs))?;
-    out.set_item("sma_coefs", vec_f64_to_pyarray1(py, fit.sma_coefs))?;
+    out.set_item("exog_coefs", PyArray1::from_slice(py, &fit.exog_coefs))?;
+    out.set_item("ar_coefs", PyArray1::from_slice(py, &fit.ar_coefs))?;
+    out.set_item("ma_coefs", PyArray1::from_slice(py, &fit.ma_coefs))?;
+    out.set_item("sar_coefs", PyArray1::from_slice(py, &fit.sar_coefs))?;
+    out.set_item("sma_coefs", PyArray1::from_slice(py, &fit.sma_coefs))?;
     out.set_item("sigma2", fit.sigma2)?;
-    out.set_item("param_names", fit.param_names)?;
-    out.set_item("params", vec_f64_to_pyarray1(py, fit.params))?;
-    out.set_item("std_errors", vec_f64_to_pyarray1(py, fit.std_errors))?;
-    out.set_item("z_values", vec_f64_to_pyarray1(py, fit.z_values))?;
-    out.set_item("p_values", vec_f64_to_pyarray1(py, fit.p_values))?;
+    out.set_item("param_names", fit.param_names.clone())?;
+    out.set_item("params", PyArray1::from_slice(py, &fit.params))?;
+    out.set_item("std_errors", PyArray1::from_slice(py, &fit.std_errors))?;
+    out.set_item("z_values", PyArray1::from_slice(py, &fit.z_values))?;
+    out.set_item("p_values", PyArray1::from_slice(py, &fit.p_values))?;
     out.set_item("vcov", mat_to_pyarray2(py, fit.vcov.as_ref())?)?;
     out.set_item("log_likelihood", fit.log_likelihood)?;
     out.set_item("aic", fit.aic)?;
     out.set_item("aicc", fit.aicc)?;
     out.set_item("bic", fit.bic)?;
     out.set_item("n_obs", fit.n_obs)?;
-    out.set_item("residuals", vec_f64_to_pyarray1(py, fit.residuals))?;
+    out.set_item("residuals", PyArray1::from_slice(py, &fit.residuals))?;
     out.set_item(
         "standardized_residuals",
-        vec_f64_to_pyarray1(py, fit.standardized_residuals),
+        PyArray1::from_slice(py, &fit.standardized_residuals),
     )?;
     out.set_item("converged", fit.converged)?;
     match forecast {
-        Some(fc) => out.set_item("forecast", forecast_result_to_dict(py, fc)?)?,
+        Some(fc) => out.set_item("forecast", forecast_result_to_dict(py, fc.clone())?)?,
         None => out.set_item("forecast", py.None())?,
     }
     Ok(out)
+}
+
+/// Frozen ARIMA / SARIMAX result handle returned by `fit_arima` and `fit_auto_arima`.
+#[pyclass(frozen, name = "ArimaResult", module = "statoxide.tsa")]
+struct PyArimaResult {
+    fit: ArimaFit,
+    forecast_cached: Option<ForecastResult>,
+}
+
+impl PyArimaResult {
+    fn build_summary_table(&self) -> SummaryTable {
+        let metadata = vec![
+            (
+                "Order".to_owned(),
+                format!(
+                    "({}, {}, {}) x ({}, {}, {}, {})",
+                    self.fit.order.p,
+                    self.fit.order.d,
+                    self.fit.order.q,
+                    self.fit.seasonal.p,
+                    self.fit.seasonal.d,
+                    self.fit.seasonal.q,
+                    self.fit.seasonal.period
+                ),
+            ),
+            ("Observations".to_owned(), format!("{}", self.fit.n_obs)),
+            (
+                "Log-likelihood".to_owned(),
+                format!("{:.4}", self.fit.log_likelihood),
+            ),
+            ("AIC".to_owned(), format!("{:.4}", self.fit.aic)),
+            ("AICc".to_owned(), format!("{:.4}", self.fit.aicc)),
+            ("BIC".to_owned(), format!("{:.4}", self.fit.bic)),
+            ("Sigma^2".to_owned(), format!("{:.6}", self.fit.sigma2)),
+        ];
+        let notes = vec![format!("Converged: {}", self.fit.converged)];
+        build_normal_summary_table(
+            "ARIMA / SARIMAX Estimation Results",
+            metadata,
+            &self.fit.param_names,
+            &self.fit.params,
+            &self.fit.std_errors,
+            &self.fit.z_values,
+            &self.fit.p_values,
+            notes,
+        )
+    }
+
+    fn build_tidy_dict<'py>(
+        &self,
+        py: Python<'py>,
+        conf_int: bool,
+        level: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("term", self.fit.param_names.clone())?;
+        out.set_item("estimate", PyArray1::from_slice(py, &self.fit.params))?;
+        out.set_item("std_error", PyArray1::from_slice(py, &self.fit.std_errors))?;
+        out.set_item("statistic", PyArray1::from_slice(py, &self.fit.z_values))?;
+        out.set_item("p_value", PyArray1::from_slice(py, &self.fit.p_values))?;
+        if conf_int {
+            let ci = compute_confint_matrix(&self.fit.params, &self.fit.std_errors, None, level)
+                .map_err(so_err_to_py)?;
+            let p = ci.nrows();
+            let lo: Vec<f64> = (0..p).map(|j| ci[(j, 0)]).collect();
+            let hi: Vec<f64> = (0..p).map(|j| ci[(j, 1)]).collect();
+            out.set_item("conf_low", vec_f64_to_pyarray1(py, lo))?;
+            out.set_item("conf_high", vec_f64_to_pyarray1(py, hi))?;
+        }
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyArimaResult {
+    #[getter]
+    fn order(&self) -> (usize, usize, usize) {
+        (self.fit.order.p, self.fit.order.d, self.fit.order.q)
+    }
+    #[getter]
+    fn seasonal_order(&self) -> (usize, usize, usize, usize) {
+        (
+            self.fit.seasonal.p,
+            self.fit.seasonal.d,
+            self.fit.seasonal.q,
+            self.fit.seasonal.period,
+        )
+    }
+    #[getter]
+    fn has_constant(&self) -> bool {
+        self.fit.has_constant
+    }
+    #[getter]
+    fn constant(&self) -> Option<f64> {
+        self.fit.constant
+    }
+    #[getter]
+    fn exog_coefs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.exog_coefs)
+    }
+    #[getter]
+    fn ar_coefs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.ar_coefs)
+    }
+    #[getter]
+    fn ma_coefs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.ma_coefs)
+    }
+    #[getter]
+    fn sar_coefs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.sar_coefs)
+    }
+    #[getter]
+    fn sma_coefs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.sma_coefs)
+    }
+    #[getter]
+    fn sigma2(&self) -> f64 {
+        self.fit.sigma2
+    }
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.fit.param_names.clone()
+    }
+    #[getter]
+    fn params<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.params)
+    }
+    #[getter]
+    fn std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.std_errors)
+    }
+    #[getter]
+    fn z_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.z_values)
+    }
+    #[getter]
+    fn p_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.p_values)
+    }
+    #[getter]
+    fn vcov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.vcov.as_ref())
+    }
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.fit.log_likelihood
+    }
+    #[getter]
+    fn aic(&self) -> f64 {
+        self.fit.aic
+    }
+    #[getter]
+    fn aicc(&self) -> f64 {
+        self.fit.aicc
+    }
+    #[getter]
+    fn bic(&self) -> f64 {
+        self.fit.bic
+    }
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.fit.n_obs
+    }
+    #[getter]
+    fn residuals<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.residuals)
+    }
+    #[getter]
+    fn standardized_residuals<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.standardized_residuals)
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.fit.converged
+    }
+    #[getter]
+    fn forecast_result<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.forecast_cached {
+            Some(fc) => Ok(forecast_result_to_dict(py, fc.clone())?.into_any()),
+            None => Ok(py.None().into_bound(py)),
+        }
+    }
+
+    /// Return a structured [`SummaryTable`] of ARIMA/SARIMAX estimates and information criteria.
+    fn summary(&self) -> PySummaryTable {
+        PySummaryTable::new(self.build_summary_table())
+    }
+
+    /// Compute multi-step forecasts `(mean, std_errors, lower, upper, alpha)` for `steps` horizons
+    /// ahead (or return the pre-computed fit-time forecast when `steps=None` and `forecast_steps > 0`
+    /// with matching `alpha` and no new `exog_future`).
+    #[pyo3(signature = (steps = None, alpha = 0.05, exog_future = None))]
+    fn forecast<'py>(
+        &self,
+        py: Python<'py>,
+        steps: Option<&Bound<'py, PyAny>>,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+        exog_future: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let steps_opt = extract_opt_usize_no_bool(steps, "steps")?;
+        let exog_fut_h = match exog_future {
+            Some(e) if !e.is_none() => Some(extract_design_2d(e)?),
+            _ => None,
+        };
+        let exog_fut_ref = match exog_fut_h {
+            Some(ref m) => Some(m.as_mat_ref()?),
+            None => None,
+        };
+        let h = match steps_opt {
+            Some(h) => h,
+            None => {
+                let Some(ref fc) = self.forecast_cached else {
+                    return Err(PyValueError::new_err(
+                        "forecast() requires `steps >= 1` when no forecast was pre-computed at fit time",
+                    ));
+                };
+                if exog_fut_ref.is_none() && alpha.is_finite() && (alpha - fc.alpha).abs() == 0.0 {
+                    return forecast_result_to_dict(py, fc.clone());
+                }
+                fc.mean.len()
+            }
+        };
+        let fc = py
+            .detach(|| self.fit.forecast(h, exog_fut_ref, alpha))
+            .map_err(so_err_to_py)?;
+        forecast_result_to_dict(py, fc)
+    }
+
+    #[pyo3(signature = (conf_int = false, level = 0.95))]
+    fn tidy<'py>(
+        &self,
+        py: Python<'py>,
+        conf_int: bool,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] level: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.build_tidy_dict(py, conf_int, level)
+    }
+
+    fn glance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item(
+            "order",
+            (self.fit.order.p, self.fit.order.d, self.fit.order.q),
+        )?;
+        out.set_item(
+            "seasonal_order",
+            (
+                self.fit.seasonal.p,
+                self.fit.seasonal.d,
+                self.fit.seasonal.q,
+                self.fit.seasonal.period,
+            ),
+        )?;
+        out.set_item("n_obs", self.fit.n_obs)?;
+        out.set_item("sigma2", self.fit.sigma2)?;
+        out.set_item("log_likelihood", self.fit.log_likelihood)?;
+        out.set_item("aic", self.fit.aic)?;
+        out.set_item("aicc", self.fit.aicc)?;
+        out.set_item("bic", self.fit.bic)?;
+        out.set_item("converged", self.fit.converged)?;
+        Ok(out)
+    }
+
+    fn to_polars<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let cols = self.build_tidy_dict(py, true, 0.95)?;
+        dict_to_polars(py, &cols)
+    }
+
+    fn to_pandas<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let cols = self.build_tidy_dict(py, true, 0.95)?;
+        dict_to_pandas(py, &cols)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        arima_fit_to_dict(py, &self.fit, self.forecast_cached.as_ref())
+    }
+
+    fn __str__(&self) -> String {
+        self.build_summary_table().to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ArimaResult(order=({}, {}, {}), seasonal=({}, {}, {}, {}), n_obs={}, aic={:.4})",
+            self.fit.order.p,
+            self.fit.order.d,
+            self.fit.order.q,
+            self.fit.seasonal.p,
+            self.fit.seasonal.d,
+            self.fit.seasonal.q,
+            self.fit.seasonal.period,
+            self.fit.n_obs,
+            self.fit.aic,
+        )
+    }
 }
 
 fn irf_result_to_dict<'py>(py: Python<'py>, irf: IrfResult) -> PyResult<Bound<'py, PyDict>> {
@@ -772,20 +1075,42 @@ fn granger_result_to_dict<'py>(
 
 type GrangerEntry = (Vec<usize>, Vec<usize>, GrangerResult);
 
-fn var_fit_to_dict<'py>(
-    py: Python<'py>,
-    fit: VarFit,
-    forecast: Option<VarForecast>,
-    irf: Option<IrfResult>,
-    oirf: Option<IrfResult>,
-    fevd: Option<Vec<Mat<f64>>>,
-    granger: Option<Vec<GrangerEntry>>,
-) -> PyResult<Bound<'py, PyDict>> {
-    let trend_str = match fit.trend {
+fn var_trend_label(trend: VarTrend) -> &'static str {
+    match trend {
         VarTrend::None => "n",
         VarTrend::Const => "c",
         VarTrend::ConstTrend => "ct",
-    };
+    }
+}
+
+fn var_forecast_to_dict<'py>(py: Python<'py>, fc: &VarForecast) -> PyResult<Bound<'py, PyDict>> {
+    let fdict = PyDict::new(py);
+    fdict.set_item("mean", mat_to_pyarray2(py, fc.mean.as_ref())?)?;
+    fdict.set_item("covs", vec_mat_to_pyarray3(py, &fc.covs)?)?;
+    Ok(fdict)
+}
+
+fn var_granger_to_pylist<'py>(
+    py: Python<'py>,
+    items: &[GrangerEntry],
+) -> PyResult<Bound<'py, PyList>> {
+    let glist = PyList::empty(py);
+    for (caused, causing, gres) in items {
+        glist.append(granger_result_to_dict(py, gres.clone(), caused, causing)?)?;
+    }
+    Ok(glist)
+}
+
+fn var_fit_to_dict<'py>(
+    py: Python<'py>,
+    fit: &VarFit,
+    forecast: Option<&VarForecast>,
+    irf: Option<&IrfResult>,
+    oirf: Option<&IrfResult>,
+    fevd: Option<&[Mat<f64>]>,
+    granger: Option<&[GrangerEntry]>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let trend_str = var_trend_label(fit.trend);
     let eig_list = PyList::empty(py);
     for c in &fit.companion_eigenvalues {
         eig_list.append(PyComplex::from_doubles(py, c.re, c.im))?;
@@ -796,12 +1121,12 @@ fn var_fit_to_dict<'py>(
     out.set_item("trend", trend_str)?;
     out.set_item("n_obs", fit.n_obs)?;
     out.set_item("df_resid", fit.df_resid)?;
-    match fit.intercept {
-        Some(v) => out.set_item("intercept", vec_f64_to_pyarray1(py, v))?,
+    match &fit.intercept {
+        Some(v) => out.set_item("intercept", PyArray1::from_slice(py, v))?,
         None => out.set_item("intercept", py.None())?,
     }
-    match fit.trend_coefs {
-        Some(v) => out.set_item("trend_coefs", vec_f64_to_pyarray1(py, v))?,
+    match &fit.trend_coefs {
+        Some(v) => out.set_item("trend_coefs", PyArray1::from_slice(py, v))?,
         None => out.set_item("trend_coefs", py.None())?,
     }
     out.set_item("coefs_ar", vec_mat_to_pyarray3(py, &fit.coefs_ar)?)?;
@@ -822,60 +1147,423 @@ fn var_fit_to_dict<'py>(
     out.set_item("hqic", fit.hqic)?;
     out.set_item("fpe", fit.fpe)?;
     match forecast {
-        Some(fc) => {
-            let fdict = PyDict::new(py);
-            fdict.set_item("mean", mat_to_pyarray2(py, fc.mean.as_ref())?)?;
-            fdict.set_item("covs", vec_mat_to_pyarray3(py, &fc.covs)?)?;
-            out.set_item("forecast", fdict)?;
-        }
+        Some(fc) => out.set_item("forecast", var_forecast_to_dict(py, fc)?)?,
         None => out.set_item("forecast", py.None())?,
     }
     match irf {
-        Some(r) => out.set_item("irf", irf_result_to_dict(py, r)?)?,
+        Some(r) => out.set_item("irf", irf_result_to_dict(py, r.clone())?)?,
         None => out.set_item("irf", py.None())?,
     }
     match oirf {
-        Some(r) => out.set_item("oirf", irf_result_to_dict(py, r)?)?,
+        Some(r) => out.set_item("oirf", irf_result_to_dict(py, r.clone())?)?,
         None => out.set_item("oirf", py.None())?,
     }
     match fevd {
-        Some(mats) => out.set_item("fevd", vec_mat_to_pyarray3(py, &mats)?)?,
+        Some(mats) => out.set_item("fevd", vec_mat_to_pyarray3(py, mats)?)?,
         None => out.set_item("fevd", py.None())?,
     }
     match granger {
-        Some(items) => {
-            let glist = PyList::empty(py);
-            for (caused, causing, gres) in items {
-                glist.append(granger_result_to_dict(py, gres, &caused, &causing)?)?;
-            }
-            out.set_item("granger", glist)?;
-        }
+        Some(items) => out.set_item("granger", var_granger_to_pylist(py, items)?)?,
         None => out.set_item("granger", py.None())?,
     }
     Ok(out)
 }
 
+/// Frozen reduced-form VAR(p) result handle returned by `fit_var`.
+#[pyclass(frozen, name = "VarResult", module = "statoxide.tsa")]
+struct PyVarResult {
+    fit: VarFit,
+    forecast_cached: Option<VarForecast>,
+    irf_cached: Option<IrfResult>,
+    oirf_cached: Option<IrfResult>,
+    fevd_cached: Option<Vec<Mat<f64>>>,
+    granger_cached: Option<Vec<GrangerEntry>>,
+}
+
+struct VarTidyVectors {
+    terms: Vec<String>,
+    estimates: Vec<f64>,
+    std_errors: Vec<f64>,
+    statistics: Vec<f64>,
+    p_values: Vec<f64>,
+}
+
+impl PyVarResult {
+    fn regressor_names(&self) -> Vec<String> {
+        let mut names = Vec::with_capacity(self.fit.coef_matrix.nrows());
+        match self.fit.trend {
+            VarTrend::None => {}
+            VarTrend::Const => names.push("const".to_owned()),
+            VarTrend::ConstTrend => {
+                names.push("const".to_owned());
+                names.push("trend".to_owned());
+            }
+        }
+        for lag in 1..=self.fit.lags {
+            for j in 0..self.fit.n_vars {
+                names.push(format!("L{lag}.y{j}"));
+            }
+        }
+        names
+    }
+
+    fn extract_tidy_vectors(&self) -> VarTidyVectors {
+        let reg_names = self.regressor_names();
+        let n_reg = self.fit.coef_matrix.nrows();
+        let k = self.fit.n_vars;
+        let cap = n_reg * k;
+        let mut terms = Vec::with_capacity(cap);
+        let mut estimates = Vec::with_capacity(cap);
+        let mut std_errors = Vec::with_capacity(cap);
+        let mut statistics = Vec::with_capacity(cap);
+        let mut p_values = Vec::with_capacity(cap);
+        let t_dist = (self.fit.df_resid > 0)
+            .then(|| StudentT::new(self.fit.df_resid as f64).ok())
+            .flatten();
+
+        for eq in 0..k {
+            let s2 = self.fit.sigma[(eq, eq)];
+            for (r, reg) in reg_names.iter().enumerate().take(n_reg) {
+                let est = self.fit.coef_matrix[(r, eq)];
+                let v = s2 * self.fit.ztz_inv[(r, r)];
+                let se = if v.is_finite() && v >= 0.0 {
+                    v.sqrt()
+                } else {
+                    f64::NAN
+                };
+                let stat = if se.is_finite() && se > 0.0 {
+                    est / se
+                } else {
+                    f64::NAN
+                };
+                let pval = match (&t_dist, stat.is_finite()) {
+                    (Some(td), true) => 2.0 * td.sf(stat.abs()),
+                    _ => f64::NAN,
+                };
+                terms.push(format!("y{eq}:{reg}"));
+                estimates.push(est);
+                std_errors.push(se);
+                statistics.push(stat);
+                p_values.push(pval);
+            }
+        }
+        VarTidyVectors {
+            terms,
+            estimates,
+            std_errors,
+            statistics,
+            p_values,
+        }
+    }
+
+    fn build_summary_table(&self) -> SummaryTable {
+        let tv = self.extract_tidy_vectors();
+        let df_opt = (self.fit.df_resid > 0).then_some(self.fit.df_resid as f64);
+        let ci_mat = compute_confint_matrix(&tv.estimates, &tv.std_errors, df_opt, 0.95).ok();
+        let mut table = SummaryTable::new("Vector Autoregression (VAR) Results");
+        table.metadata = vec![
+            ("Variables".to_owned(), format!("{}", self.fit.n_vars)),
+            ("Lags".to_owned(), format!("{}", self.fit.lags)),
+            (
+                "Trend".to_owned(),
+                var_trend_label(self.fit.trend).to_owned(),
+            ),
+            ("Observations".to_owned(), format!("{}", self.fit.n_obs)),
+            ("df_resid".to_owned(), format!("{}", self.fit.df_resid)),
+            (
+                "Log-likelihood".to_owned(),
+                format!("{:.4}", self.fit.log_likelihood),
+            ),
+            ("AIC".to_owned(), format!("{:.4}", self.fit.aic)),
+            ("BIC".to_owned(), format!("{:.4}", self.fit.bic)),
+            ("HQIC".to_owned(), format!("{:.4}", self.fit.hqic)),
+            ("FPE".to_owned(), format!("{:.6}", self.fit.fpe)),
+            (
+                "Stable".to_owned(),
+                format!(
+                    "{} (max|λ| = {:.4})",
+                    self.fit.is_stable, self.fit.max_modulus
+                ),
+            ),
+        ];
+        table.rows = (0..tv.terms.len())
+            .map(|i| {
+                let (lo, hi) = ci_mat
+                    .as_ref()
+                    .map_or((f64::NAN, f64::NAN), |m| (m[(i, 0)], m[(i, 1)]));
+                CoefficientRow {
+                    name: tv.terms[i].clone(),
+                    estimate: tv.estimates[i],
+                    std_error: tv.std_errors[i],
+                    statistic: tv.statistics[i],
+                    p_value: tv.p_values[i],
+                    conf_int: ConfInt {
+                        lower: lo,
+                        upper: hi,
+                        level: 0.95,
+                    },
+                }
+            })
+            .collect();
+        table
+    }
+
+    fn build_tidy_dict<'py>(
+        &self,
+        py: Python<'py>,
+        conf_int: bool,
+        level: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let tv = self.extract_tidy_vectors();
+        let out = PyDict::new(py);
+        out.set_item("term", tv.terms)?;
+        out.set_item("estimate", PyArray1::from_slice(py, &tv.estimates))?;
+        out.set_item("std_error", PyArray1::from_slice(py, &tv.std_errors))?;
+        out.set_item("statistic", PyArray1::from_slice(py, &tv.statistics))?;
+        out.set_item("p_value", PyArray1::from_slice(py, &tv.p_values))?;
+        if conf_int {
+            let df_opt = (self.fit.df_resid > 0).then_some(self.fit.df_resid as f64);
+            let ci = compute_confint_matrix(&tv.estimates, &tv.std_errors, df_opt, level)
+                .map_err(so_err_to_py)?;
+            let p = ci.nrows();
+            let lo: Vec<f64> = (0..p).map(|j| ci[(j, 0)]).collect();
+            let hi: Vec<f64> = (0..p).map(|j| ci[(j, 1)]).collect();
+            out.set_item("conf_low", vec_f64_to_pyarray1(py, lo))?;
+            out.set_item("conf_high", vec_f64_to_pyarray1(py, hi))?;
+        }
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyVarResult {
+    #[getter]
+    fn n_vars(&self) -> usize {
+        self.fit.n_vars
+    }
+    #[getter]
+    fn lags(&self) -> usize {
+        self.fit.lags
+    }
+    #[getter]
+    fn trend(&self) -> &'static str {
+        var_trend_label(self.fit.trend)
+    }
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.fit.n_obs
+    }
+    #[getter]
+    fn df_resid(&self) -> usize {
+        self.fit.df_resid
+    }
+    #[getter]
+    fn intercept<'py>(&self, py: Python<'py>) -> Bound<'py, PyAny> {
+        match &self.fit.intercept {
+            Some(v) => PyArray1::from_slice(py, v).into_any(),
+            None => py.None().into_bound(py),
+        }
+    }
+    #[getter]
+    fn trend_coefs<'py>(&self, py: Python<'py>) -> Bound<'py, PyAny> {
+        match &self.fit.trend_coefs {
+            Some(v) => PyArray1::from_slice(py, v).into_any(),
+            None => py.None().into_bound(py),
+        }
+    }
+    #[getter]
+    fn coefs_ar<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, numpy::PyArray3<f64>>> {
+        vec_mat_to_pyarray3(py, &self.fit.coefs_ar)
+    }
+    #[getter]
+    fn coef_matrix<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.coef_matrix.as_ref())
+    }
+    #[getter]
+    fn ztz_inv<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.ztz_inv.as_ref())
+    }
+    #[getter]
+    fn sigma<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.sigma.as_ref())
+    }
+    #[getter]
+    fn sigma_mle<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.sigma_mle.as_ref())
+    }
+    #[getter]
+    fn residuals<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.residuals.as_ref())
+    }
+    #[getter]
+    fn companion_eigenvalues<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let eig_list = PyList::empty(py);
+        for c in &self.fit.companion_eigenvalues {
+            eig_list.append(PyComplex::from_doubles(py, c.re, c.im))?;
+        }
+        Ok(eig_list)
+    }
+    #[getter]
+    fn max_modulus(&self) -> f64 {
+        self.fit.max_modulus
+    }
+    #[getter]
+    fn is_stable(&self) -> bool {
+        self.fit.is_stable
+    }
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.fit.log_likelihood
+    }
+    #[getter]
+    fn aic(&self) -> f64 {
+        self.fit.aic
+    }
+    #[getter]
+    fn bic(&self) -> f64 {
+        self.fit.bic
+    }
+    #[getter]
+    fn hqic(&self) -> f64 {
+        self.fit.hqic
+    }
+    #[getter]
+    fn fpe(&self) -> f64 {
+        self.fit.fpe
+    }
+    #[getter]
+    fn forecast<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.forecast_cached {
+            Some(fc) => Ok(var_forecast_to_dict(py, fc)?.into_any()),
+            None => Ok(py.None().into_bound(py)),
+        }
+    }
+    #[getter]
+    fn irf<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.irf_cached {
+            Some(r) => Ok(irf_result_to_dict(py, r.clone())?.into_any()),
+            None => Ok(py.None().into_bound(py)),
+        }
+    }
+    #[getter]
+    fn oirf<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.oirf_cached {
+            Some(r) => Ok(irf_result_to_dict(py, r.clone())?.into_any()),
+            None => Ok(py.None().into_bound(py)),
+        }
+    }
+    #[getter]
+    fn fevd<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.fevd_cached {
+            Some(mats) => Ok(vec_mat_to_pyarray3(py, mats)?.into_any()),
+            None => Ok(py.None().into_bound(py)),
+        }
+    }
+    #[getter]
+    fn granger<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.granger_cached {
+            Some(items) => Ok(var_granger_to_pylist(py, items)?.into_any()),
+            None => Ok(py.None().into_bound(py)),
+        }
+    }
+
+    fn summary(&self) -> PySummaryTable {
+        PySummaryTable::new(self.build_summary_table())
+    }
+
+    #[pyo3(signature = (conf_int = false, level = 0.95))]
+    fn tidy<'py>(
+        &self,
+        py: Python<'py>,
+        conf_int: bool,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] level: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.build_tidy_dict(py, conf_int, level)
+    }
+
+    fn glance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("n_vars", self.fit.n_vars)?;
+        out.set_item("lags", self.fit.lags)?;
+        out.set_item("trend", var_trend_label(self.fit.trend))?;
+        out.set_item("n_obs", self.fit.n_obs)?;
+        out.set_item("df_resid", self.fit.df_resid)?;
+        out.set_item("log_likelihood", self.fit.log_likelihood)?;
+        out.set_item("aic", self.fit.aic)?;
+        out.set_item("bic", self.fit.bic)?;
+        out.set_item("hqic", self.fit.hqic)?;
+        out.set_item("fpe", self.fit.fpe)?;
+        out.set_item("max_modulus", self.fit.max_modulus)?;
+        out.set_item("is_stable", self.fit.is_stable)?;
+        Ok(out)
+    }
+
+    fn to_polars<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let cols = self.build_tidy_dict(py, true, 0.95)?;
+        dict_to_polars(py, &cols)
+    }
+
+    fn to_pandas<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let cols = self.build_tidy_dict(py, true, 0.95)?;
+        dict_to_pandas(py, &cols)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        var_fit_to_dict(
+            py,
+            &self.fit,
+            self.forecast_cached.as_ref(),
+            self.irf_cached.as_ref(),
+            self.oirf_cached.as_ref(),
+            self.fevd_cached.as_deref(),
+            self.granger_cached.as_deref(),
+        )
+    }
+
+    fn __str__(&self) -> String {
+        self.build_summary_table().to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "VarResult(n_vars={}, lags={}, n_obs={}, is_stable={}, aic={:.4})",
+            self.fit.n_vars, self.fit.lags, self.fit.n_obs, self.fit.is_stable, self.fit.aic,
+        )
+    }
+}
+
+fn garch_forecast_to_dict<'py>(
+    py: Python<'py>,
+    fc: &GarchForecast,
+) -> PyResult<Bound<'py, PyDict>> {
+    let fdict = PyDict::new(py);
+    fdict.set_item("variance", PyArray1::from_slice(py, &fc.variance))?;
+    fdict.set_item("volatility", PyArray1::from_slice(py, &fc.volatility))?;
+    fdict.set_item("mean", PyArray1::from_slice(py, &fc.mean))?;
+    Ok(fdict)
+}
+
 fn garch_fit_to_dict<'py>(
     py: Python<'py>,
-    fit: GarchFit,
-    forecast: Option<GarchForecast>,
+    fit: &GarchFit,
+    forecast: Option<&GarchForecast>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
-    out.set_item("param_names", fit.param_names)?;
-    out.set_item("params", vec_f64_to_pyarray1(py, fit.params))?;
-    out.set_item("mean_params", vec_f64_to_pyarray1(py, fit.mean_params))?;
-    out.set_item("vol_params", vec_f64_to_pyarray1(py, fit.vol_params))?;
-    out.set_item("dist_params", vec_f64_to_pyarray1(py, fit.dist_params))?;
+    out.set_item("param_names", fit.param_names.clone())?;
+    out.set_item("params", PyArray1::from_slice(py, &fit.params))?;
+    out.set_item("mean_params", PyArray1::from_slice(py, &fit.mean_params))?;
+    out.set_item("vol_params", PyArray1::from_slice(py, &fit.vol_params))?;
+    out.set_item("dist_params", PyArray1::from_slice(py, &fit.dist_params))?;
     out.set_item(
         "robust_std_errors",
-        vec_f64_to_pyarray1(py, fit.robust_std_errors),
+        PyArray1::from_slice(py, &fit.robust_std_errors),
     )?;
     out.set_item(
         "classical_std_errors",
-        vec_f64_to_pyarray1(py, fit.classical_std_errors),
+        PyArray1::from_slice(py, &fit.classical_std_errors),
     )?;
-    out.set_item("t_values", vec_f64_to_pyarray1(py, fit.t_values))?;
-    out.set_item("p_values", vec_f64_to_pyarray1(py, fit.p_values))?;
+    out.set_item("t_values", PyArray1::from_slice(py, &fit.t_values))?;
+    out.set_item("p_values", PyArray1::from_slice(py, &fit.p_values))?;
     out.set_item(
         "vcov_robust",
         mat_to_pyarray2(py, fit.vcov_robust.as_ref())?,
@@ -888,28 +1576,233 @@ fn garch_fit_to_dict<'py>(
     out.set_item("aic", fit.aic)?;
     out.set_item("bic", fit.bic)?;
     out.set_item("n_obs", fit.n_obs)?;
-    out.set_item("residuals", vec_f64_to_pyarray1(py, fit.residuals))?;
+    out.set_item("residuals", PyArray1::from_slice(py, &fit.residuals))?;
     out.set_item(
         "conditional_volatility",
-        vec_f64_to_pyarray1(py, fit.conditional_volatility),
+        PyArray1::from_slice(py, &fit.conditional_volatility),
     )?;
     out.set_item(
         "standardized_residuals",
-        vec_f64_to_pyarray1(py, fit.standardized_residuals),
+        PyArray1::from_slice(py, &fit.standardized_residuals),
     )?;
     out.set_item("backcast_variance", fit.backcast_variance)?;
     out.set_item("converged", fit.converged)?;
     match forecast {
-        Some(fc) => {
-            let fdict = PyDict::new(py);
-            fdict.set_item("variance", vec_f64_to_pyarray1(py, fc.variance))?;
-            fdict.set_item("volatility", vec_f64_to_pyarray1(py, fc.volatility))?;
-            fdict.set_item("mean", vec_f64_to_pyarray1(py, fc.mean))?;
-            out.set_item("forecast", fdict)?;
-        }
+        Some(fc) => out.set_item("forecast", garch_forecast_to_dict(py, fc)?)?,
         None => out.set_item("forecast", py.None())?,
     }
     Ok(out)
+}
+
+/// Frozen GARCH-family volatility result handle returned by `fit_garch`.
+#[pyclass(frozen, name = "GarchResult", module = "statoxide.tsa")]
+struct PyGarchResult {
+    fit: GarchFit,
+    forecast_cached: Option<GarchForecast>,
+}
+
+impl PyGarchResult {
+    fn build_summary_table(&self) -> SummaryTable {
+        let metadata = vec![
+            ("Observations".to_owned(), format!("{}", self.fit.n_obs)),
+            (
+                "Log-likelihood".to_owned(),
+                format!("{:.4}", self.fit.log_likelihood),
+            ),
+            ("AIC".to_owned(), format!("{:.4}", self.fit.aic)),
+            ("BIC".to_owned(), format!("{:.4}", self.fit.bic)),
+            (
+                "Backcast variance".to_owned(),
+                format!("{:.6}", self.fit.backcast_variance),
+            ),
+        ];
+        let notes = vec![
+            "Standard errors: Bollerslev-Wooldridge QML robust".to_owned(),
+            format!("Converged: {}", self.fit.converged),
+        ];
+        build_normal_summary_table(
+            "GARCH Volatility Model Results",
+            metadata,
+            &self.fit.param_names,
+            &self.fit.params,
+            &self.fit.robust_std_errors,
+            &self.fit.t_values,
+            &self.fit.p_values,
+            notes,
+        )
+    }
+
+    fn build_tidy_dict<'py>(
+        &self,
+        py: Python<'py>,
+        conf_int: bool,
+        level: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("term", self.fit.param_names.clone())?;
+        out.set_item("estimate", PyArray1::from_slice(py, &self.fit.params))?;
+        out.set_item(
+            "std_error",
+            PyArray1::from_slice(py, &self.fit.robust_std_errors),
+        )?;
+        out.set_item("statistic", PyArray1::from_slice(py, &self.fit.t_values))?;
+        out.set_item("p_value", PyArray1::from_slice(py, &self.fit.p_values))?;
+        if conf_int {
+            let ci =
+                compute_confint_matrix(&self.fit.params, &self.fit.robust_std_errors, None, level)
+                    .map_err(so_err_to_py)?;
+            let p = ci.nrows();
+            let lo: Vec<f64> = (0..p).map(|j| ci[(j, 0)]).collect();
+            let hi: Vec<f64> = (0..p).map(|j| ci[(j, 1)]).collect();
+            out.set_item("conf_low", vec_f64_to_pyarray1(py, lo))?;
+            out.set_item("conf_high", vec_f64_to_pyarray1(py, hi))?;
+        }
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyGarchResult {
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.fit.param_names.clone()
+    }
+    #[getter]
+    fn params<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.params)
+    }
+    #[getter]
+    fn mean_params<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.mean_params)
+    }
+    #[getter]
+    fn vol_params<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.vol_params)
+    }
+    #[getter]
+    fn dist_params<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.dist_params)
+    }
+    #[getter]
+    fn robust_std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.robust_std_errors)
+    }
+    #[getter]
+    fn classical_std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.classical_std_errors)
+    }
+    #[getter]
+    fn t_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.t_values)
+    }
+    #[getter]
+    fn p_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.p_values)
+    }
+    #[getter]
+    fn vcov_robust<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.vcov_robust.as_ref())
+    }
+    #[getter]
+    fn vcov_classical<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.vcov_classical.as_ref())
+    }
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.fit.log_likelihood
+    }
+    #[getter]
+    fn aic(&self) -> f64 {
+        self.fit.aic
+    }
+    #[getter]
+    fn bic(&self) -> f64 {
+        self.fit.bic
+    }
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.fit.n_obs
+    }
+    #[getter]
+    fn residuals<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.residuals)
+    }
+    #[getter]
+    fn conditional_volatility<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.conditional_volatility)
+    }
+    #[getter]
+    fn standardized_residuals<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.standardized_residuals)
+    }
+    #[getter]
+    fn backcast_variance(&self) -> f64 {
+        self.fit.backcast_variance
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.fit.converged
+    }
+    #[getter]
+    fn forecast<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.forecast_cached {
+            Some(fc) => Ok(garch_forecast_to_dict(py, fc)?.into_any()),
+            None => Ok(py.None().into_bound(py)),
+        }
+    }
+
+    fn summary(&self) -> PySummaryTable {
+        PySummaryTable::new(self.build_summary_table())
+    }
+
+    #[pyo3(signature = (conf_int = false, level = 0.95))]
+    fn tidy<'py>(
+        &self,
+        py: Python<'py>,
+        conf_int: bool,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] level: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.build_tidy_dict(py, conf_int, level)
+    }
+
+    fn glance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("n_obs", self.fit.n_obs)?;
+        out.set_item("log_likelihood", self.fit.log_likelihood)?;
+        out.set_item("aic", self.fit.aic)?;
+        out.set_item("bic", self.fit.bic)?;
+        out.set_item("backcast_variance", self.fit.backcast_variance)?;
+        out.set_item("converged", self.fit.converged)?;
+        Ok(out)
+    }
+
+    fn to_polars<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let cols = self.build_tidy_dict(py, true, 0.95)?;
+        dict_to_polars(py, &cols)
+    }
+
+    fn to_pandas<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let cols = self.build_tidy_dict(py, true, 0.95)?;
+        dict_to_pandas(py, &cols)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        garch_fit_to_dict(py, &self.fit, self.forecast_cached.as_ref())
+    }
+
+    fn __str__(&self) -> String {
+        self.build_summary_table().to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "GarchResult(n_obs={}, k={}, log_likelihood={:.4}, aic={:.4})",
+            self.fit.n_obs,
+            self.fit.params.len(),
+            self.fit.log_likelihood,
+            self.fit.aic,
+        )
+    }
 }
 
 // ============================================================================
@@ -2100,20 +2993,25 @@ fn fit_dfm<'py>(
     clippy::too_many_arguments,
     reason = "matches complete ARIMA/SARIMAX + forecast surface"
 )]
-fn fit_arima<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
-    order: (usize, usize, usize),
-    seasonal_order: (usize, usize, usize, usize),
-    exog: Option<&Bound<'py, PyAny>>,
+fn fit_arima(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_usize_tuple3_no_bool_py)] order: (usize, usize, usize),
+    #[pyo3(from_py_with = extract_usize_tuple4_no_bool_py)] seasonal_order: (
+        usize,
+        usize,
+        usize,
+        usize,
+    ),
+    exog: Option<&Bound<'_, PyAny>>,
     include_constant: Option<bool>,
     enforce_stationarity: bool,
-    max_iter: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
     compute_se: bool,
-    forecast_steps: usize,
-    exog_future: Option<&Bound<'py, PyAny>>,
-    alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] forecast_steps: usize,
+    exog_future: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+) -> PyResult<PyArimaResult> {
     let yh = Array1F64::extract(y)?;
     let ys = yh.as_slice()?;
     let exog_h = match exog {
@@ -2149,7 +3047,7 @@ fn fit_arima<'py>(
         max_iter,
         compute_se,
     };
-    let (fit, fc) = py
+    let (fit, forecast_cached) = py
         .detach(
             || -> so_core::SoResult<(ArimaFit, Option<ForecastResult>)> {
                 let f = ArimaModel::fit(ys, ord, sord, exog_ref, &cfg)?;
@@ -2162,7 +3060,10 @@ fn fit_arima<'py>(
             },
         )
         .map_err(so_err_to_py)?;
-    arima_fit_to_dict(py, fit, fc)
+    Ok(PyArimaResult {
+        fit,
+        forecast_cached,
+    })
 }
 
 /// Schur–Cohn / step-down Levinson–Durbin stationarity criterion for an AR($p$) lag
@@ -2221,23 +3122,23 @@ fn hannan_rissanen_arma<'py>(
     clippy::too_many_arguments,
     reason = "matches AutoArimaConfig stepwise search surface"
 )]
-fn fit_auto_arima<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
-    max_p: usize,
-    max_d: usize,
-    max_q: usize,
-    d: Option<usize>,
-    period: usize,
-    max_sp: usize,
-    max_sd: usize,
-    max_sq: usize,
-    sd: Option<usize>,
+fn fit_auto_arima(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_p: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_d: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_q: usize,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] d: Option<usize>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] period: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_sp: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_sd: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_sq: usize,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] sd: Option<usize>,
     criterion: &str,
-    max_models: usize,
-    forecast_steps: usize,
-    alpha: f64,
-) -> PyResult<Bound<'py, PyDict>> {
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_models: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] forecast_steps: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+) -> PyResult<PyArimaResult> {
     let yh = Array1F64::extract(y)?;
     let ys = yh.as_slice()?;
     let cfg = AutoArimaConfig {
@@ -2253,7 +3154,7 @@ fn fit_auto_arima<'py>(
         criterion: parse_auto_arima_criterion(criterion)?,
         max_models,
     };
-    let (fit, fc) = py
+    let (fit, forecast_cached) = py
         .detach(
             || -> so_core::SoResult<(ArimaFit, Option<ForecastResult>)> {
                 let f = AutoArima::fit(ys, &cfg)?;
@@ -2266,7 +3167,10 @@ fn fit_auto_arima<'py>(
             },
         )
         .map_err(so_err_to_py)?;
-    arima_fit_to_dict(py, fit, fc)
+    Ok(PyArimaResult {
+        fit,
+        forecast_cached,
+    })
 }
 
 /// Fit Innovations State-Space Exponential Smoothing (ETS) with optional multi-step forecast.
@@ -2410,19 +3314,19 @@ fn fit_theta<'py>(
     clippy::too_many_arguments,
     reason = "exposes VAR estimation together with forecast, IRF/OIRF, FEVD, and Granger tests"
 )]
-fn fit_var<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
-    lags: usize,
+fn fit_var(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] lags: usize,
     trend: &str,
-    forecast_steps: usize,
-    irf_steps: usize,
-    fevd_steps: usize,
-    irf_boot: usize,
-    irf_alpha: f64,
-    irf_seed: u64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] forecast_steps: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] irf_steps: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] fevd_steps: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] irf_boot: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] irf_alpha: f64,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] irf_seed: u64,
     granger_pairs: Option<Vec<(Vec<usize>, Vec<usize>)>>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<PyVarResult> {
     let yh = Array2F64::extract(y)?;
     let yref = yh.as_mat_ref()?;
     let tr = parse_var_trend(trend)?;
@@ -2444,8 +3348,8 @@ fn fit_var<'py>(
         Option<Vec<Mat<f64>>>,
         Option<Vec<GrangerEntry>>,
     );
-    let (fit, fc, irf, oirf, fevd, granger): VarBundle = py
-        .detach(|| -> so_core::SoResult<VarBundle> {
+    let (fit, forecast_cached, irf_cached, oirf_cached, fevd_cached, granger_cached): VarBundle =
+        py.detach(|| -> so_core::SoResult<VarBundle> {
             let f = VarModel::fit(yref, lags, tr)?;
             let fc = if forecast_steps > 0 {
                 Some(f.forecast(forecast_steps)?)
@@ -2482,7 +3386,14 @@ fn fit_var<'py>(
         })
         .map_err(so_err_to_py)?;
 
-    var_fit_to_dict(py, fit, fc, irf, oirf, fevd, granger)
+    Ok(PyVarResult {
+        fit,
+        forecast_cached,
+        irf_cached,
+        oirf_cached,
+        fevd_cached,
+        granger_cached,
+    })
 }
 
 /// Select VAR lag order over `1..=max_lags` using AIC, BIC, HQIC, and FPE on a common sample.
@@ -2592,7 +3503,7 @@ fn fit_svar<'py>(
     let out = PyDict::new(py);
     out.set_item(
         "var_fit",
-        var_fit_to_dict(py, fit.var_fit, None, None, None, None, None)?,
+        var_fit_to_dict(py, &fit.var_fit, None, None, None, None, None)?,
     )?;
     out.set_item("a_mat", mat_to_pyarray2(py, fit.a_mat.as_ref())?)?;
     out.set_item("b_mat", mat_to_pyarray2(py, fit.b_mat.as_ref())?)?;
@@ -2857,26 +3768,26 @@ fn fit_markov_switching<'py>(
     clippy::too_many_arguments,
     reason = "matches full GarchConfig (8 vol models x 4 mean specs x 4 innovation dists) + forecasts"
 )]
-fn fit_garch<'py>(
-    py: Python<'py>,
-    y: &Bound<'py, PyAny>,
+fn fit_garch(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
     mean: &str,
     vol: &str,
-    p: usize,
-    o: Option<usize>,
-    q: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] p: usize,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] o: Option<usize>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] q: usize,
     dist: &str,
-    ar_lags: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] ar_lags: usize,
     har_lags: Option<Vec<usize>>,
-    d_trunc: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] d_trunc: usize,
     ewma_lambda: f64,
-    exog: Option<&Bound<'py, PyAny>>,
-    max_iter: usize,
-    forecast_steps: usize,
+    exog: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] forecast_steps: usize,
     forecast_method: &str,
-    forecast_sims: usize,
-    forecast_seed: u64,
-) -> PyResult<Bound<'py, PyDict>> {
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] forecast_sims: usize,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] forecast_seed: u64,
+) -> PyResult<PyGarchResult> {
     let yh = Array1F64::extract(y)?;
     let ys = yh.as_slice()?;
     let exog_h = match exog {
@@ -2894,7 +3805,7 @@ fn fit_garch<'py>(
         max_iter,
     };
     let fc_method = parse_vol_forecast_method(forecast_method, forecast_sims, forecast_seed)?;
-    let (fit, fc) = py
+    let (fit, forecast_cached) = py
         .detach(|| -> so_core::SoResult<(GarchFit, Option<GarchForecast>)> {
             let f = GarchModel::fit_with_exog(ys, exog_ref, &cfg)?;
             let fc = if forecast_steps > 0 {
@@ -2905,7 +3816,10 @@ fn fit_garch<'py>(
             Ok((f, fc))
         })
         .map_err(so_err_to_py)?;
-    garch_fit_to_dict(py, fit, fc)
+    Ok(PyGarchResult {
+        fit,
+        forecast_cached,
+    })
 }
 
 /// Fit Engle (2002) two-step Dynamic Conditional Correlation (DCC-GARCH) model.
@@ -2948,7 +3862,7 @@ fn fit_dcc_garch<'py>(
         .detach(|| DccGarch::fit(rref, &cfg))
         .map_err(so_err_to_py)?;
     let marginals = PyList::empty(py);
-    for m in fit.marginals {
+    for m in &fit.marginals {
         marginals.append(garch_fit_to_dict(py, m, None)?)?;
     }
     let out = PyDict::new(py);
@@ -3387,6 +4301,10 @@ fn cscv_overfitting_test<'py>(
 /// Register the `tsa` submodule on `parent`.
 pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(py, "tsa")?;
+    // Rich frozen model result handles
+    sub.add_class::<PyArimaResult>()?;
+    sub.add_class::<PyGarchResult>()?;
+    sub.add_class::<PyVarResult>()?;
     // Autocorrelation, diagnostics, unit roots & cointegration
     sub.add_function(wrap_pyfunction!(acf, &sub)?)?;
     sub.add_function(wrap_pyfunction!(pacf, &sub)?)?;

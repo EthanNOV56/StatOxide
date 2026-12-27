@@ -1,13 +1,13 @@
 use std::hint::black_box;
 
-use so_core::SoRng;
+use so_core::{MissingPolicy, SoRng, Weights};
 use so_dist::{ContinuousDist, GeneralizedExtremeValue, GeneralizedPareto};
 use so_linalg::{
     Mat, MatRef, mat_ref_col_major, mat_ref_row_major, mat_to_row_major, max_asymmetry,
 };
 use so_multivar::{
-    EvtMethod, GaussianMixture, GevFit, GmmConfig, GmmCovType, GpdFit, Pca, RandomizedPca,
-    SemConfig, SemModel, SemModelSpec, ledoit_wolf_cov,
+    EvtMethod, GaussianMixture, GevFit, GmmConfig, GmmCovType, GpdFit, Pca, PcaConfig,
+    RandomizedPca, SemConfig, SemModel, SemModelSpec, ledoit_wolf_cov,
 };
 
 use crate::harness::{BenchCaseResult, RunConfig, run_case};
@@ -310,15 +310,121 @@ fn bench_gev_gpd_evt_mle(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, Str
     )
 }
 
+fn make_weighted_pca_fixture(n: usize, p: usize) -> (Mat<f64>, Vec<f64>) {
+    let mut x = make_factor_matrix(n, p, 606);
+    let mut rng = SoRng::seed(607);
+    let mut w = Vec::with_capacity(n);
+    for i in 0..n {
+        if i % 250 == 13 {
+            x[(i, 0)] = f64::NAN;
+        }
+        w.push(if i % 20 == 0 {
+            0.0
+        } else {
+            0.5 + 2.5 * rng.next_f64()
+        });
+    }
+    (x, w)
+}
+
+fn bench_weighted_pca_col_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p, k) = if cfg.quick {
+        (1_200, 24, 6)
+    } else {
+        (4_000, 32, 8)
+    };
+    let (x_mat, w_raw) = make_weighted_pca_fixture(n, p);
+    let x_col_buf = mat_to_col_major(x_mat.as_ref());
+    let x_col = mat_ref_col_major(&x_col_buf, n, p).map_err(|e| e.to_string())?;
+    let pca_cfg = PcaConfig {
+        n_components: Some(k),
+        center: true,
+        standardize: true,
+        zero_pad_rank_deficient: false,
+        weights: Weights::analytic(w_raw).map_err(|e| e.to_string())?,
+        missing: MissingPolicy::Omit,
+    };
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "weighted_pca_col_major",
+        warmup,
+        iters,
+        || {
+            let fit =
+                Pca::fit_with_config(black_box(x_col), &pca_cfg).map_err(|e| e.to_string())?;
+            let tot_err = (fit.total_variance - (p as f64)).abs();
+            if !tot_err.is_finite() || tot_err > 1e-10 || fit.n_components != k {
+                return Err(format!(
+                    "weighted_pca_col_major failed: total_var={:.6}, err={tot_err:.3e}",
+                    fit.total_variance
+                ));
+            }
+            Ok(Some(tot_err))
+        },
+    )
+}
+
+fn bench_weighted_pca_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p, k) = if cfg.quick {
+        (1_200, 24, 6)
+    } else {
+        (4_000, 32, 8)
+    };
+    let (x_mat, w_raw) = make_weighted_pca_fixture(n, p);
+    let x_row_buf = mat_to_row_major(x_mat.as_ref());
+    let x_row = mat_ref_row_major(&x_row_buf, n, p).map_err(|e| e.to_string())?;
+    let pca_cfg = PcaConfig {
+        n_components: Some(k),
+        center: true,
+        standardize: true,
+        zero_pad_rank_deficient: false,
+        weights: Weights::analytic(w_raw).map_err(|e| e.to_string())?,
+        missing: MissingPolicy::Omit,
+    };
+    let ref_fit = Pca::fit_with_config(x_mat.as_ref(), &pca_cfg).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "weighted_pca_row_major",
+        warmup,
+        iters,
+        || {
+            let fit =
+                Pca::fit_with_config(black_box(x_row), &pca_cfg).map_err(|e| e.to_string())?;
+            let max_diff = fit
+                .explained_variance
+                .iter()
+                .zip(ref_fit.explained_variance.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            if !max_diff.is_finite() || max_diff > 1e-11 {
+                return Err(format!(
+                    "weighted_pca_row_major layout parity failed: max_diff={max_diff:.3e}"
+                ));
+            }
+            Ok(Some(max_diff))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [CaseFn; 6] = [
+    let cases: [CaseFn; 8] = [
         bench_ledoit_wolf_cov_col_major,
         bench_ledoit_wolf_cov_row_major,
         bench_gmm_full_k3_n5k_p20,
         bench_randomized_pca_n5k_p32,
         bench_sem_cfa_ml_fit,
         bench_gev_gpd_evt_mle,
+        bench_weighted_pca_col_major,
+        bench_weighted_pca_row_major,
     ];
     let mut results = Vec::with_capacity(cases.len());
     for func in cases {

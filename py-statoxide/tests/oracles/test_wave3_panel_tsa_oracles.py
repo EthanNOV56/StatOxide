@@ -1024,12 +1024,12 @@ def test_arima_sarimax_auto_arima_ets_theta_vs_statsmodels() -> None:
     ):
         r_sm = SARIMAX(data, order=ord_, trend="n").fit(disp=False)
         r_so = so.tsa.fit_arima(data, order=ord_, include_constant=False, forecast_steps=5)
-        _assert_close(r_so["log_likelihood"], r_sm.llf, rtol=1e-5, atol=1e-5, label=f"{label} llf")
-        _assert_close(r_so["ar_coefs"], r_sm.arparams, rtol=1e-3, atol=1e-3, label=f"{label} AR")
+        _assert_close(r_so.log_likelihood, r_sm.llf, rtol=1e-5, atol=1e-5, label=f"{label} llf")
+        _assert_close(r_so.ar_coefs, r_sm.arparams, rtol=1e-3, atol=1e-3, label=f"{label} AR")
         if ord_[2] > 0:
-            _assert_close(r_so["ma_coefs"], r_sm.maparams, rtol=1e-3, atol=1e-3, label=f"{label} MA")
-        _assert_close(r_so["sigma2"], r_sm.params[-1], rtol=1e-3, atol=1e-3, label=f"{label} sigma2")
-        _assert_close(r_so["forecast"]["mean"], r_sm.forecast(5), rtol=1e-3, atol=1e-3, label=f"{label} forecast")
+            _assert_close(r_so.ma_coefs, r_sm.maparams, rtol=1e-3, atol=1e-3, label=f"{label} MA")
+        _assert_close(r_so.sigma2, r_sm.params[-1], rtol=1e-3, atol=1e-3, label=f"{label} sigma2")
+        _assert_close(r_so.forecast()["mean"], r_sm.forecast(5), rtol=1e-3, atol=1e-3, label=f"{label} forecast")
 
     # 2. SARIMAX with exogenous regressor
     ex = rng.normal(size=(t_len, 1))
@@ -1039,13 +1039,13 @@ def test_arima_sarimax_auto_arima_ets_theta_vs_statsmodels() -> None:
     r_so_sx = so.tsa.fit_arima(
         y_sx, order=(1, 0, 1), exog=ex, include_constant=False, forecast_steps=4, exog_future=ex_fut
     )
-    _assert_close(r_so_sx["log_likelihood"], r_sm_sx.llf, rtol=1e-5, atol=1e-5, label="SARIMAX llf")
-    _assert_close(r_so_sx["exog_coefs"], r_sm_sx.params[:1], rtol=1e-3, atol=1e-3, label="SARIMAX exog")
-    _assert_close(r_so_sx["forecast"]["mean"], r_sm_sx.forecast(4, exog=ex_fut), rtol=1e-3, atol=1e-3, label="SARIMAX fc")
+    _assert_close(r_so_sx.log_likelihood, r_sm_sx.llf, rtol=1e-5, atol=1e-5, label="SARIMAX llf")
+    _assert_close(r_so_sx.exog_coefs, r_sm_sx.params[:1], rtol=1e-3, atol=1e-3, label="SARIMAX exog")
+    _assert_close(r_so_sx.forecast()["mean"], r_sm_sx.forecast(4, exog=ex_fut), rtol=1e-3, atol=1e-3, label="SARIMAX fc")
 
     # 3. Auto-ARIMA on ARMA(1,1)
     aa = so.tsa.fit_auto_arima(y_arma, max_p=3, max_d=1, max_q=3, criterion="bic", forecast_steps=4)
-    assert aa["order"][1] == 0 and aa["forecast"]["mean"].shape == (4,)
+    assert aa.order[1] == 0 and aa.forecast()["mean"].shape == (4,)
 
     # 4. ETS(A,A,N) vs statsmodels ETSModel & Theta
     t_e = np.arange(100, dtype=float)
@@ -1074,19 +1074,19 @@ def test_var_svar_johansen_vecm_local_projections_vs_statsmodels() -> None:
         y_v, lags=2, trend="c", forecast_steps=6, irf_steps=6, fevd_steps=6,
         irf_boot=200, irf_seed=42, granger_pairs=[([1], [0]), ([0], [1])]
     )
-    _assert_close(v_so["intercept"], v_sm.intercept, rtol=1e-12, atol=1e-12, label="VAR intercept")
-    _assert_close(v_so["coefs_ar"], v_sm.coefs, rtol=1e-12, atol=1e-12, label="VAR coefs_ar")
-    _assert_close(v_so["sigma"], v_sm.sigma_u, rtol=1e-12, atol=1e-12, label="VAR sigma")
-    _assert_close(v_so["irf"]["responses"], v_sm.irf(6).irfs, rtol=1e-12, atol=1e-12, label="VAR IRF")
-    _assert_close(v_so["oirf"]["responses"], v_sm.irf(6).orth_irfs, rtol=1e-12, atol=1e-12, label="VAR OIRF")
-    _assert_close(np.transpose(v_so["fevd"], (1, 0, 2)), v_sm.fevd(6).decomp, rtol=1e-12, atol=1e-12, label="VAR FEVD")
-    _assert_close(v_so["forecast"]["mean"], v_sm.forecast(y_v[-2:], 6), rtol=1e-12, atol=1e-12, label="VAR forecast")
-    assert v_so["oirf"]["lower"].shape == (7, 2, 2)
-    assert np.all(v_so["oirf"]["lower"] <= v_so["oirf"]["upper"] + 1e-12)
+    _assert_close(v_so.intercept, v_sm.intercept, rtol=1e-12, atol=1e-12, label="VAR intercept")
+    _assert_close(v_so.coefs_ar, v_sm.coefs, rtol=1e-12, atol=1e-12, label="VAR coefs_ar")
+    _assert_close(v_so.sigma, v_sm.sigma_u, rtol=1e-12, atol=1e-12, label="VAR sigma")
+    _assert_close(v_so.irf["responses"], v_sm.irf(6).irfs, rtol=1e-12, atol=1e-12, label="VAR IRF")
+    _assert_close(v_so.oirf["responses"], v_sm.irf(6).orth_irfs, rtol=1e-12, atol=1e-12, label="VAR OIRF")
+    _assert_close(np.transpose(v_so.fevd, (1, 0, 2)), v_sm.fevd(6).decomp, rtol=1e-12, atol=1e-12, label="VAR FEVD")
+    _assert_close(v_so.forecast["mean"], v_sm.forecast(y_v[-2:], 6), rtol=1e-12, atol=1e-12, label="VAR forecast")
+    assert v_so.oirf["lower"].shape == (7, 2, 2)
+    assert np.all(v_so.oirf["lower"] <= v_so.oirf["upper"] + 1e-12)
 
     gc_sm = v_sm.test_causality(1, [0], kind="f")
-    _assert_close(v_so["granger"][0]["f_statistic"], gc_sm.test_statistic, rtol=1e-11, atol=1e-11, label="Granger F")
-    _assert_close(v_so["granger"][0]["f_p_value"], gc_sm.pvalue, rtol=1e-11, atol=1e-11, label="Granger p")
+    _assert_close(v_so.granger[0]["f_statistic"], gc_sm.test_statistic, rtol=1e-11, atol=1e-11, label="Granger F")
+    _assert_close(v_so.granger[0]["f_p_value"], gc_sm.pvalue, rtol=1e-11, atol=1e-11, label="Granger p")
 
     # 2. VAR lag order selection
     sel_so = so.tsa.select_var_order(y_v, max_lags=5, trend="c")
@@ -1097,7 +1097,7 @@ def test_var_svar_johansen_vecm_local_projections_vs_statsmodels() -> None:
 
     # 3. SVAR (Cholesky == OIRF, Blanchard-Quah long-run lower-triangular)
     svar_chol = so.tsa.fit_svar(y_v, lags=2, trend="c", ident="cholesky", irf_steps=6)
-    _assert_close(svar_chol["irf"], v_so["oirf"]["responses"], rtol=1e-12, atol=1e-12, label="SVAR Cholesky == OIRF")
+    _assert_close(svar_chol["irf"], v_so.oirf["responses"], rtol=1e-12, atol=1e-12, label="SVAR Cholesky == OIRF")
     svar_bq = so.tsa.fit_svar(y_v, lags=2, trend="c", ident="blanchard_quah", irf_steps=6)
     assert abs(svar_bq["long_run_mat"][0, 1]) < 1e-10
 
@@ -1174,29 +1174,29 @@ def test_garch_family_dcc_and_realized_vol_vs_arch() -> None:
     for label, kw_a, kw_s, ll_tol, p_tol in garch_cases:
         r_a = arch_model(ret, mean="Constant", rescale=False, **kw_a).fit(disp="off")
         r_s = so.tsa.fit_garch(ret, mean="constant", forecast_steps=5, **kw_s)
-        assert abs(r_s["log_likelihood"] - r_a.loglikelihood) < ll_tol, f"{label} llf diff"
-        _assert_close(r_s["params"], r_a.params.values, rtol=5e-3, atol=p_tol, label=f"{label} params")
+        assert abs(r_s.log_likelihood - r_a.loglikelihood) < ll_tol, f"{label} llf diff"
+        _assert_close(r_s.params, r_a.params.values, rtol=5e-3, atol=p_tol, label=f"{label} params")
         if label == "GARCH(1,1)-N":
             # Bollerslev-Wooldridge QML SEs & 5-step analytic forecast variance
-            _assert_close(r_s["robust_std_errors"], r_a.std_err.values, rtol=2e-3, atol=2e-4, label="GARCH QML SE")
+            _assert_close(r_s.robust_std_errors, r_a.std_err.values, rtol=2e-3, atol=2e-4, label="GARCH QML SE")
             fc_a = r_a.forecast(horizon=5).variance.iloc[-1].values
-            _assert_close(r_s["forecast"]["variance"], fc_a, rtol=1e-3, atol=1e-4, label="GARCH 5-step fc")
+            _assert_close(r_s.forecast["variance"], fc_a, rtol=1e-3, atol=1e-4, label="GARCH 5-step fc")
 
     # 2. TARCH, APARCH, ARCH, EWMA + simulation & bootstrap forecasts
     r_tarch_a = arch_model(ret, mean="Constant", vol="GARCH", p=1, o=1, q=1, power=1.0, rescale=False).fit(disp="off")
     r_tarch_s = so.tsa.fit_garch(ret, mean="constant", vol="tarch", p=1, o=1, q=1)
     # Pre-sample backcast convention differs (|e| EWMA vs sqrt(e^2 EWMA)); params still match to ~1e-3
-    _assert_close(r_tarch_s["params"], r_tarch_a.params.values, rtol=3e-2, atol=2e-3, label="TARCH params")
+    _assert_close(r_tarch_s.params, r_tarch_a.params.values, rtol=3e-2, atol=2e-3, label="TARCH params")
 
     r_sim = so.tsa.fit_garch(ret, vol="garch", p=1, q=1, forecast_steps=5, forecast_method="simulation", forecast_sims=4000, forecast_seed=42)
     r_boot = so.tsa.fit_garch(ret, vol="garch", p=1, q=1, forecast_steps=5, forecast_method="bootstrap", forecast_sims=4000, forecast_seed=42)
     r_ana = so.tsa.fit_garch(ret, vol="garch", p=1, q=1, forecast_steps=5, forecast_method="analytic")
-    _assert_close(r_sim["forecast"]["variance"], r_ana["forecast"]["variance"], rtol=0.08, atol=0.05, label="GARCH sim fc")
-    _assert_close(r_boot["forecast"]["variance"], r_ana["forecast"]["variance"], rtol=0.08, atol=0.05, label="GARCH boot fc")
+    _assert_close(r_sim.forecast["variance"], r_ana.forecast["variance"], rtol=0.08, atol=0.05, label="GARCH sim fc")
+    _assert_close(r_boot.forecast["variance"], r_ana.forecast["variance"], rtol=0.08, atol=0.05, label="GARCH boot fc")
 
-    assert np.isfinite(so.tsa.fit_garch(ret, vol="arch", q=2)["log_likelihood"])
-    assert np.isfinite(so.tsa.fit_garch(ret, vol="aparch", p=1, o=1, q=1)["log_likelihood"])
-    assert np.isfinite(so.tsa.fit_garch(ret, vol="ewma", ewma_lambda=0.94)["log_likelihood"])
+    assert np.isfinite(so.tsa.fit_garch(ret, vol="arch", q=2).log_likelihood)
+    assert np.isfinite(so.tsa.fit_garch(ret, vol="aparch", p=1, o=1, q=1).log_likelihood)
+    assert np.isfinite(so.tsa.fit_garch(ret, vol="ewma", ewma_lambda=0.94).log_likelihood)
 
     # 3. FIGARCH(1,d,1) on interior FIGARCH DGP vs arch.univariate.FIGARCH(truncation=500)
     phi_t, d_t, beta_t, om_t = 0.15, 0.40, 0.45, 0.05
@@ -1219,8 +1219,8 @@ def test_garch_family_dcc_and_realized_vol_vs_arch() -> None:
     am_fi.volatility = FIGARCH(p=1, q=1, truncation=500)
     r_fi_a = am_fi.fit(disp="off")
     r_fi_s = so.tsa.fit_garch(ret_fi, mean="constant", vol="figarch", p=1, q=1, d_trunc=500)
-    assert abs(r_fi_s["log_likelihood"] - r_fi_a.loglikelihood) < 5e-3
-    _assert_close(r_fi_s["params"], r_fi_a.params.values, rtol=1e-3, atol=5e-4, label="FIGARCH(1,1) params")
+    assert abs(r_fi_s.log_likelihood - r_fi_a.loglikelihood) < 5e-3
+    _assert_close(r_fi_s.params, r_fi_a.params.values, rtol=1e-3, atol=5e-4, label="FIGARCH(1,1) params")
 
     # 4. DCC-GARCH(1,1)
     r2 = 0.6 * ret + rng.normal(0.0, 0.8, size=t_len)
