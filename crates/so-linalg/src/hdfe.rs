@@ -1597,6 +1597,114 @@ impl HdfeResult {
         self.weight_kind
     }
 
+    /// Return `true` if any fixed-effect dimension carries continuous varying slopes
+    /// (`fe[z]` or slope-only `fe[[z]]`).
+    #[must_use]
+    pub fn has_slopes(&self) -> bool {
+        self.dim_slopes.iter().any(Option::is_some)
+    }
+
+    /// Return `true` if fixed-effect dimension `dim` absorbs a group-level intercept
+    /// (`true` for plain `fe` and `fe[z]`, `false` for slope-only `fe[[z]]` or out-of-bounds).
+    #[must_use]
+    pub fn dim_has_intercept(&self, dim: usize) -> bool {
+        dim < self.n_fe_dims
+            && self.dim_slopes[dim]
+                .as_ref()
+                .is_none_or(|sd| sd.include_intercept)
+    }
+
+    /// Return `true` if fixed-effect dimension `dim` carries continuous varying slopes.
+    #[must_use]
+    pub fn dim_has_slopes(&self, dim: usize) -> bool {
+        self.dim_slopes.get(dim).is_some_and(Option::is_some)
+    }
+
+    /// Compute absorbed fixed-effect degrees of freedom retaining only the specified
+    /// non-nested intercept dimensions plus all active varying-slope degrees of freedom
+    /// (since continuous varying slopes vary within cluster and are never nested in
+    /// cluster intercepts).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if any dimension in `non_nested_intercept_dims`
+    /// is out of bounds, duplicated, or does not carry an intercept.
+    pub fn non_nested_absorbed_dof(&self, non_nested_intercept_dims: &[usize]) -> SoResult<usize> {
+        let mut seen = vec![false; self.n_fe_dims];
+        for &d in non_nested_intercept_dims {
+            if d >= self.n_fe_dims {
+                return Err(SoError::InvalidInput(format!(
+                    "HdfeResult::non_nested_absorbed_dof: dimension {d} out of bounds (n_fe_dims={})",
+                    self.n_fe_dims
+                )));
+            }
+            if seen[d] {
+                return Err(SoError::InvalidInput(format!(
+                    "HdfeResult::non_nested_absorbed_dof: duplicate dimension {d}"
+                )));
+            }
+            if !self.dim_has_intercept(d) {
+                return Err(SoError::InvalidInput(format!(
+                    "HdfeResult::non_nested_absorbed_dof: dimension {d} is slope-only (no intercept)"
+                )));
+            }
+            seen[d] = true;
+        }
+        let full_intercept_dims: Vec<usize> = (0..self.n_fe_dims)
+            .filter(|&d| self.dim_has_intercept(d))
+            .collect();
+        let (_, _, full_intercept_dof) = compute_absorbed_dof(
+            &self.compact_groups,
+            &self.group_counts,
+            &full_intercept_dims,
+        );
+        let slope_dof = self.absorbed_dof.saturating_sub(full_intercept_dof);
+        let (_, _, non_nested_intercept_dof) = compute_absorbed_dof(
+            &self.compact_groups,
+            &self.group_counts,
+            non_nested_intercept_dims,
+        );
+        Ok(non_nested_intercept_dof + slope_dof)
+    }
+
+    /// Extract raw active varying-slope specifications subsetted to active-row positions
+    /// `keep_active_pos` (each in `0..self.n_active`), preserving dimension indices and
+    /// `include_intercept` flags for leave-one-cluster-out refitting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if any position in `keep_active_pos` is out of bounds.
+    pub fn active_slope_specs_subset(
+        &self,
+        keep_active_pos: &[usize],
+    ) -> SoResult<Vec<HdfeSlopeSpec>> {
+        for &pos in keep_active_pos {
+            if pos >= self.n_active {
+                return Err(SoError::InvalidInput(format!(
+                    "HdfeResult::active_slope_specs_subset: active position {pos} out of bounds (n_active={})",
+                    self.n_active
+                )));
+            }
+        }
+        let mut out = Vec::new();
+        for (dim, opt_sd) in self.dim_slopes.iter().enumerate() {
+            let Some(sd) = opt_sd else {
+                continue;
+            };
+            let slopes: Vec<Vec<f64>> = sd
+                .raw_active
+                .iter()
+                .map(|raw| keep_active_pos.iter().map(|&pos| raw[pos]).collect())
+                .collect();
+            out.push(HdfeSlopeSpec {
+                dim,
+                include_intercept: sd.include_intercept,
+                slopes,
+            });
+        }
+        Ok(out)
+    }
+
     /// Compute absorbed fixed-effect degrees of freedom for a subset of prepared FE dimensions
     /// over the exact active sample without re-hashing raw group labels.
     ///

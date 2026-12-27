@@ -31,14 +31,14 @@ pub mod parser;
 pub mod splines;
 
 pub use ast::{
-    ArithExpr, ArithOp, ContrastRef, ContrastSpec, Factor, FixedEffectTerm, Formula, IvSpec,
-    RandomEffectTerm, Term, UnaryArithOp,
+    ArithExpr, ArithOp, ContrastRef, ContrastSpec, Factor, FixedEffectTerm, Formula, IndicatorSpec,
+    IvSpec, MultiFormula, MultiFormulaSpec, RandomEffectTerm, SunAbSpec, Term, UnaryArithOp,
 };
 pub use contrasts::{ContrastKind, contrast_column_names, contrast_matrix};
 pub use dual::DualDesignEval;
 pub use matrix::{
     CategoricalState, DesignMatrix, EncodedBlock, EncodedCategorical, EncodedFactor,
     EncodedFixedEffect, EncodedRandomEffect, EncodedTerm, FittedTransform, FormulaEncoding,
-    PolyState, RandomEffectSpec,
+    IndicatorState, PolyState, RandomEffectSpec, SunAbCell, SunAbMetadata, SunAbState, SunAbTarget,
 };
 pub use splines::{BSplineBasis, NaturalSplineBasis};

@@ -9,7 +9,7 @@
 //!   `GlmResult`, `FeOlsResult`, `IvResult`, `CoxPhResult`, `AftResult`).
 //! - [`compute_confint_matrix`]: shared `(p, 2)` Student-$t$ / Normal confidence-interval builder.
 
-use numpy::PyArray1;
+use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString};
@@ -23,8 +23,13 @@ use so_formula::FormulaEncoding;
 use so_linalg::Mat;
 use so_special::norm_isf;
 
-use crate::numpy_bridge::vec_f64_to_pyarray1;
-use crate::panel::{PyFeOlsResult, PyIvResult};
+use crate::numpy_bridge::{
+    Array1F64, Array2F64, extract_design_2d, extract_usize_vec, reject_numpy_masked,
+    vec_f64_to_pyarray1,
+};
+use crate::panel::{
+    PyFeGlmResult, PyFeNegBinResult, PyFeOlsResult, PyFixestMultiResult, PyIvResult,
+};
 use crate::reg::{PyGlmResult, PyLinearResult};
 use crate::so_err_to_py;
 use crate::survival::{PyAftResult, PyCoxPhResult};
@@ -228,6 +233,131 @@ pub(crate) fn extract_opt_f64_no_bool_py(obj: &Bound<'_, PyAny>) -> PyResult<Opt
         return Err(PyTypeError::new_err("expected a float or None, not bool"));
     }
     Ok(Some(obj.extract::<f64>()?))
+}
+
+/// PyO3 `from_py_with` extractor for strict `bool` (accepts only Python `bool` / `np.bool_`).
+pub(crate) fn extract_strict_bool_py(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if !is_py_or_np_bool(obj) {
+        return Err(PyTypeError::new_err("expected a bool"));
+    }
+    obj.extract::<bool>()
+}
+
+/// PyO3 `from_py_with` extractor for `Option<bool>` (accepts only `bool` / `np.bool_` / `None`).
+pub(crate) fn extract_opt_strict_bool_py(obj: &Bound<'_, PyAny>) -> PyResult<Option<bool>> {
+    if obj.is_none() {
+        return Ok(None);
+    }
+    if !is_py_or_np_bool(obj) {
+        return Err(PyTypeError::new_err("expected a bool or None"));
+    }
+    Ok(Some(obj.extract::<bool>()?))
+}
+
+/// Reject 1D `bool` / `np.bool_` arrays or Python sequences containing booleans before extracting
+/// an [`Array1F64`] (zero-copy on contiguous `float64` NumPy arrays).
+pub(crate) fn extract_array1_f64_no_bool<'py>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<Array1F64<'py>> {
+    reject_numpy_masked(obj, name)?;
+    if obj.extract::<PyReadonlyArray1<'_, bool>>().is_ok() || is_py_or_np_bool(obj) {
+        return Err(PyTypeError::new_err(format!(
+            "`{name}` must be a 1D numeric float64 array or sequence, not bool"
+        )));
+    }
+    if obj.extract::<PyReadonlyArray1<'_, f64>>().is_err()
+        && obj.extract::<PyReadonlyArray1<'_, i64>>().is_err()
+        && obj.extract::<PyReadonlyArray1<'_, i32>>().is_err()
+        && obj.extract::<PyReadonlyArray1<'_, f32>>().is_err()
+        && let Ok(iter) = obj.try_iter()
+    {
+        for item in iter {
+            let elem = item?;
+            if is_py_or_np_bool(&elem) {
+                return Err(PyTypeError::new_err(format!(
+                    "`{name}` elements must be numeric, not bool"
+                )));
+            }
+        }
+    }
+    Array1F64::extract(obj)
+}
+
+/// Reject 2D `bool` / `np.bool_` arrays or nested Python sequences containing booleans before
+/// extracting an [`Array2F64`] (zero-copy on C/F-contiguous `float64` 2D NumPy arrays).
+pub(crate) fn extract_design_2d_no_bool<'py>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<Array2F64<'py>> {
+    reject_numpy_masked(obj, name)?;
+    if obj.extract::<PyReadonlyArray2<'_, bool>>().is_ok()
+        || obj.extract::<PyReadonlyArray1<'_, bool>>().is_ok()
+        || is_py_or_np_bool(obj)
+    {
+        return Err(PyTypeError::new_err(format!(
+            "`{name}` must be a numeric 2D matrix, not bool"
+        )));
+    }
+    if obj.extract::<PyReadonlyArray2<'_, f64>>().is_err()
+        && obj.extract::<PyReadonlyArray2<'_, i64>>().is_err()
+        && obj.extract::<PyReadonlyArray2<'_, i32>>().is_err()
+        && obj.extract::<PyReadonlyArray2<'_, f32>>().is_err()
+        && obj.extract::<PyReadonlyArray1<'_, f64>>().is_err()
+        && obj.extract::<PyReadonlyArray1<'_, i64>>().is_err()
+        && obj.extract::<PyReadonlyArray1<'_, i32>>().is_err()
+        && obj.extract::<PyReadonlyArray1<'_, f32>>().is_err()
+        && let Ok(iter) = obj.try_iter()
+    {
+        for item in iter {
+            let row = item?;
+            if is_py_or_np_bool(&row) {
+                return Err(PyTypeError::new_err(format!(
+                    "`{name}` elements must be numeric, not bool"
+                )));
+            }
+            if let Ok(inner) = row.try_iter() {
+                for cell in inner {
+                    let c = cell?;
+                    if is_py_or_np_bool(&c) {
+                        return Err(PyTypeError::new_err(format!(
+                            "`{name}` elements must be numeric, not bool"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    extract_design_2d(obj)
+}
+
+/// Extract a 1D non-negative integer vector while strictly rejecting `bool` / `np.bool_`.
+pub(crate) fn extract_usize_vec_no_bool(
+    obj: &Bound<'_, PyAny>,
+    name: &str,
+) -> PyResult<Vec<usize>> {
+    reject_numpy_masked(obj, name)?;
+    if obj.extract::<PyReadonlyArray1<'_, bool>>().is_ok() || is_py_or_np_bool(obj) {
+        return Err(PyTypeError::new_err(format!(
+            "`{name}` must be a 1D non-negative integer array or sequence, not bool"
+        )));
+    }
+    if obj.extract::<PyReadonlyArray1<'_, i64>>().is_err()
+        && obj.extract::<PyReadonlyArray1<'_, i32>>().is_err()
+        && obj.extract::<PyReadonlyArray1<'_, u32>>().is_err()
+        && obj.extract::<PyReadonlyArray1<'_, u64>>().is_err()
+        && let Ok(iter) = obj.try_iter()
+    {
+        for item in iter {
+            let elem = item?;
+            if is_py_or_np_bool(&elem) {
+                return Err(PyTypeError::new_err(format!(
+                    "`{name}` elements must be non-negative integers, not bool"
+                )));
+            }
+        }
+    }
+    extract_usize_vec(obj)
 }
 
 /// PyO3 `from_py_with` extractor for `(usize, usize, usize)` rejecting Python `bool` / `np.bool_`.
@@ -822,12 +952,20 @@ fn is_supported_model_handle(obj: &Bound<'_, PyAny>) -> bool {
     obj.is_instance_of::<PyLinearResult>()
         || obj.is_instance_of::<PyGlmResult>()
         || obj.is_instance_of::<PyFeOlsResult>()
+        || obj.is_instance_of::<PyFeGlmResult>()
+        || obj.is_instance_of::<PyFeNegBinResult>()
         || obj.is_instance_of::<PyIvResult>()
         || obj.is_instance_of::<PyCoxPhResult>()
         || obj.is_instance_of::<PyAftResult>()
 }
 
-fn extract_model_handles<'py>(models: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
+fn extract_model_handles<'py>(
+    py: Python<'py>,
+    models: &Bound<'py, PyAny>,
+) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    if let Ok(multi) = models.extract::<PyRef<'py, PyFixestMultiResult>>() {
+        return multi.model_handles_bound(py);
+    }
     if is_supported_model_handle(models) {
         return Ok(vec![models.clone()]);
     }
@@ -836,12 +974,12 @@ fn extract_model_handles<'py>(models: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<
         || models.is_instance_of::<PyDict>()
     {
         return Err(PyTypeError::new_err(
-            "`models` must be a fitted model result or a sequence of fitted model results (LinearResult, GlmResult, FeOlsResult, IvResult, CoxPhResult, AftResult)",
+            "`models` must be a fitted model result, FixestMultiResult, or a sequence of fitted model results (LinearResult, GlmResult, FeOlsResult, FeGlmResult, FeNegBinResult, IvResult, CoxPhResult, AftResult)",
         ));
     }
     let iter = models.try_iter().map_err(|_| {
         PyTypeError::new_err(
-            "`models` must be a fitted model result or a sequence of fitted model results (LinearResult, GlmResult, FeOlsResult, IvResult, CoxPhResult, AftResult)",
+            "`models` must be a fitted model result, FixestMultiResult, or a sequence of fitted model results (LinearResult, GlmResult, FeOlsResult, FeGlmResult, FeNegBinResult, IvResult, CoxPhResult, AftResult)",
         )
     })?;
     let mut out = Vec::new();
@@ -894,6 +1032,12 @@ fn model_to_column(
     if let Ok(fe) = obj.extract::<PyRef<'_, PyFeOlsResult>>() {
         return fe.to_model_column(py, vcov_override);
     }
+    if let Ok(feg) = obj.extract::<PyRef<'_, PyFeGlmResult>>() {
+        return feg.to_model_column(py, vcov_override);
+    }
+    if let Ok(fenb) = obj.extract::<PyRef<'_, PyFeNegBinResult>>() {
+        return fenb.to_model_column(py, vcov_override);
+    }
     if let Ok(iv) = obj.extract::<PyRef<'_, PyIvResult>>() {
         return iv.to_model_column(py, vcov_override);
     }
@@ -909,7 +1053,7 @@ fn model_to_column(
         .map(|s| s.to_string())
         .unwrap_or_else(|_| "unknown".to_owned());
     Err(PyTypeError::new_err(format!(
-        "etable() expected LinearResult, GlmResult, FeOlsResult, IvResult, CoxPhResult, or AftResult, got `{ty}`"
+        "etable() expected LinearResult, GlmResult, FeOlsResult, FeGlmResult, FeNegBinResult, IvResult, CoxPhResult, or AftResult, got `{ty}`"
     )))
 }
 
@@ -980,7 +1124,17 @@ pub(crate) fn etable<'py>(
         None => Vec::new(),
     };
 
-    let handles = extract_model_handles(models)?;
+    let default_multi_names: Option<Vec<String>> = if names.is_none() {
+        models
+            .extract::<PyRef<'_, PyFixestMultiResult>>()
+            .ok()
+            .map(|m| m.model_names_vec())
+    } else {
+        None
+    };
+    let effective_names = names.or(default_multi_names);
+
+    let handles = extract_model_handles(py, models)?;
     if handles.is_empty() {
         let _ = core_etable(&[]).map_err(so_err_to_py)?;
     }
@@ -1001,7 +1155,7 @@ pub(crate) fn etable<'py>(
         .with_intercept_position(intercept_position)
         .with_fe_display(fe_style);
 
-    if let Some(ref model_names) = names {
+    if let Some(ref model_names) = effective_names {
         let refs: Vec<&str> = model_names.iter().map(String::as_str).collect();
         table = table.with_model_names(&refs).map_err(so_err_to_py)?;
     }

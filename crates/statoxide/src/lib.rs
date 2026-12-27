@@ -197,8 +197,10 @@ pub mod prelude {
 
     #[cfg(feature = "formula")]
     pub use so_formula::{
-        BSplineBasis, ContrastKind, DesignMatrix, DualDesignEval, Formula, FormulaEncoding,
-        NaturalSplineBasis, PolyState, contrast_matrix,
+        BSplineBasis, ContrastKind, DesignMatrix, DualDesignEval, FixedEffectTerm, Formula,
+        FormulaEncoding, IndicatorSpec, IndicatorState, MultiFormula, MultiFormulaSpec,
+        NaturalSplineBasis, PolyState, SunAbCell, SunAbMetadata, SunAbSpec, SunAbState,
+        SunAbTarget, contrast_matrix,
     };
 
     #[cfg(feature = "infer")]
@@ -259,19 +261,20 @@ pub mod prelude {
         HurdleKind, HurdleModel, KernelReg, KernelRegFit, KernelRegKind, LinearFit,
         LinearPrediction, LmFTestResult, LmmConfig, LmmFit, LmmModel, LogitModel, LogitStage,
         LowessResult, MarginalEffectKind, MarginalEffectsResult, MmEstimator, MultinomialLogit,
-        NegBinModel, OlsModel, OlsStage, OrderedLink, OrderedModel, PenalizedLogitConfig,
-        PenalizedLogitFit, PenalizedLogitModel, ProbitModel, QuantRegConfig, QuantRegFit,
-        QuantRegModel, QuantRegSeMethod, RecursiveLs, RecursiveLsResult, RestrictedLsFit,
-        RestrictedLsModel, RidgeCvCriterion, RidgeCvFit, RidgeFit, RidgeGramFit, RidgeModel,
-        RlmConfig, RlmCovType, RlmFit, RlmModel, RobustNorm, RollingOls, RollingOlsConfig,
-        RollingOlsResult, ScaleEstimator, ScaleMethod, SmoothKernel, SmoothingSpline,
-        SmoothingSplineFit, TheilSenResult, TobitModel, VcovRequest, WildBootstrapConfig,
-        WildBootstrapWeight, WlsModel, WorkingCorrelation, ZeroInflatedKind, ZeroInflatedModel,
-        anova_lm_nested, breusch_godfrey_test, breusch_pagan_test, check_design_cr0_estimability,
-        chow_test, compute_cr2_vcov, compute_linear_sandwich_vcov, compute_sandwich_vcov, covratio,
-        default_ridge_lambdas, delta_method, dfbetas, durbin_watson, goldfeld_quandt_test,
-        internally_studentized_residuals, likelihood_ratio_test, lowess, ramsey_reset_test,
-        solve_ridge_gram, solve_ridge_gram_path, theil_sen_1d, white_test, wild_cluster_bootstrap,
+        Nb2LogLikEval, NegBinModel, OlsModel, OlsStage, OrderedLink, OrderedModel,
+        PenalizedLogitConfig, PenalizedLogitFit, PenalizedLogitModel, ProbitModel, QuantRegConfig,
+        QuantRegFit, QuantRegModel, QuantRegSeMethod, RecursiveLs, RecursiveLsResult,
+        RestrictedLsFit, RestrictedLsModel, RidgeCvCriterion, RidgeCvFit, RidgeFit, RidgeGramFit,
+        RidgeModel, RlmConfig, RlmCovType, RlmFit, RlmModel, RobustNorm, RollingOls,
+        RollingOlsConfig, RollingOlsResult, ScaleEstimator, ScaleMethod, SmoothKernel,
+        SmoothingSpline, SmoothingSplineFit, TheilSenResult, TobitModel, VcovRequest,
+        WildBootstrapConfig, WildBootstrapWeight, WlsModel, WorkingCorrelation, ZeroInflatedKind,
+        ZeroInflatedModel, anova_lm_nested, breusch_godfrey_test, breusch_pagan_test,
+        check_design_cr0_estimability, chow_test, compute_cr2_vcov, compute_linear_sandwich_vcov,
+        compute_sandwich_vcov, covratio, default_ridge_lambdas, delta_method, dfbetas,
+        durbin_watson, goldfeld_quandt_test, internally_studentized_residuals,
+        likelihood_ratio_test, lowess, nb2_loglik_and_derivs, ramsey_reset_test, solve_ridge_gram,
+        solve_ridge_gram_path, theil_sen_1d, white_test, wild_cluster_bootstrap,
     };
 
     #[cfg(feature = "panel")]
@@ -281,15 +284,18 @@ pub mod prelude {
         CallawaySantAnnaFit, ControlGroup, DidAggEntry, DidAggregation, DidAggregationResult,
         DidEstMethod, DynamicPanelConfig, DynamicPanelGmm, DynamicPanelGmmFit, DynamicPanelMethod,
         EquationFit, EventStudy, EventStudyConfig, EventStudyFit, EventTimeEstimate, FamaMacBeth,
-        FamaMacBethConfig, FamaMacBethFit, FamaMacBethSeMethod, FeOlsConfig, FeOlsFit, FeOlsModel,
-        FeOlsStage, FirstDifferenceModel, HonestDidMethod, HonestDidResult, HonestDidSensitivity,
-        IvConfig, IvDiagnostics, IvEstimator, IvFit, IvModel, PanelLinearConfig, PanelLinearFit,
-        PanelVcovSpec, PooledOlsModel, PreparedFeOls, RandomEffectsConfig, RandomEffectsFit,
-        RandomEffectsModel, RddConfig, RddDensityTestResult, RddFit, RddKernel, RddModel,
-        ReVarianceMethod, SdidConfig, SdidFit, SdidSeMethod, SunAbraham, SunAbrahamConfig,
+        FamaMacBethConfig, FamaMacBethFit, FamaMacBethSeMethod, FeGlmConfig, FeGlmFit, FeGlmModel,
+        FeNegBinFit, FeNegBinModel, FeOlsConfig, FeOlsFit, FeOlsModel, FeOlsStage, FePoissonModel,
+        FirstDifferenceModel, FixestMulti, HonestDidMethod, HonestDidResult, HonestDidSensitivity,
+        IvConfig, IvDiagnostics, IvEstimator, IvFit, IvModel, MultiSplitMode, PanelLinearConfig,
+        PanelLinearFit, PanelVcovSpec, PooledOlsModel, PreparedFeOls, RandomEffectsConfig,
+        RandomEffectsFit, RandomEffectsModel, RddConfig, RddDensityTestResult, RddFit, RddKernel,
+        RddModel, ReVarianceMethod, RiPermutationScheme, RiStatKind, RiTestConfig, RiTestResult,
+        SdidConfig, SdidFit, SdidSeMethod, SeparationCheck, SunAbraham, SunAbrahamConfig,
         SunAbrahamFit, SurConfig, SurFit, SurModel, SynthConfig, SynthFit, SyntheticControl,
         SyntheticDid, SystemEquation, ThreeSlsFit, ThreeSlsModel, c_statistic,
-        endogeneity_c_statistic, hausman_test, pesaran_cd_test, rdd_density_test,
+        endogeneity_c_statistic, feglm_multi, fenegbin_multi, feols_multi, fepois_multi,
+        hausman_test, pesaran_cd_test, rdd_density_test, ritest_feols, ritest_ols,
     };
 
     #[cfg(feature = "tsa")]

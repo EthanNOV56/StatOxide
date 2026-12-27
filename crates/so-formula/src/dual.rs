@@ -6,7 +6,7 @@
 //! multi-way interactions, and `offset`) in a single pass over retained rows with
 //! explicit kink and domain refusals.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use indexmap::{IndexMap, IndexSet};
 use so_autodiff::Dual;
@@ -16,9 +16,10 @@ use so_linalg::{Mat, scale_by_pow2_exp};
 use crate::ast::{ArithExpr, ArithOp, Factor, UnaryArithOp};
 use crate::contrasts::contrast_table_row_major;
 use crate::matrix::{
-    EncodedBlock, EncodedFactor, FittedTransform, FormulaEncoding, LabelData, apply_label_validity,
-    apply_numeric_validity, column_to_f64_vec, column_to_labels, eval_arith_expr, eval_diff_vec,
-    eval_lag_vec, finalize_kept_rows,
+    EncodedBlock, EncodedFactor, FittedTransform, FormulaEncoding, LabelData, apply_i64_validity,
+    apply_label_validity, apply_numeric_validity, column_to_f64_vec, column_to_labels,
+    column_to_opt_i64_vec, eval_arith_expr, eval_diff_vec, eval_lag_vec, filter_sunab_gmax_rows,
+    finalize_kept_rows, find_block_sunab_state, validate_sunab_zero_cell,
 };
 
 /// Result of differentiating a [`FormulaEncoding`] with respect to a continuous predictor.
@@ -83,16 +84,23 @@ pub(crate) fn transform_encoding_dual_wrt(
         .collect();
 
     // Validate target `var_name`: must be continuous numeric in active predictor blocks / offsets.
-    let is_cat_in_active = active_blocks.iter().any(|blk| {
+    let is_discrete_in_active = active_blocks.iter().any(|blk| {
         blk.terms.iter().any(|t| {
-            t.factors
-                .iter()
-                .any(|ef| ef.categorical.as_ref().is_some_and(|c| c.var == var_name))
+            t.factors.iter().any(|ef| {
+                ef.categorical.as_ref().is_some_and(|c| c.var == var_name)
+                    || match &ef.factor {
+                        Factor::Indicator(spec) => spec.factor_var == var_name,
+                        Factor::SunAb(spec) => {
+                            spec.cohort_var == var_name || spec.period_var == var_name
+                        }
+                        _ => false,
+                    }
+            })
         })
     });
-    if is_cat_in_active {
+    if is_discrete_in_active {
         return Err(SoError::InvalidInput(format!(
-            "cannot differentiate with respect to categorical variable `{var_name}`; use comparisons() instead"
+            "cannot differentiate with respect to categorical or discrete indicator variable `{var_name}`; use comparisons() instead"
         )));
     }
 
@@ -112,6 +120,12 @@ pub(crate) fn transform_encoding_dual_wrt(
                         }
                         referenced_numeric_vars.insert(var.clone());
                     }
+                    Factor::Indicator(spec) => {
+                        if let Some(var) = &spec.interact_var {
+                            referenced_numeric_vars.insert(var.clone());
+                        }
+                    }
+                    Factor::SunAb(_) => {}
                     other => other.referenced_vars(&mut referenced_numeric_vars),
                 }
             }
@@ -144,6 +158,7 @@ pub(crate) fn transform_encoding_dual_wrt(
     let mut valid = vec![true; nrows];
     let mut numeric_cols: IndexMap<String, Vec<f64>> = IndexMap::new();
     let mut cat_labels: IndexMap<String, LabelData> = IndexMap::new();
+    let mut i64_cols: IndexMap<String, Vec<Option<i64>>> = IndexMap::new();
     let mut lag_diff_cache: IndexMap<String, Vec<f64>> = IndexMap::new();
 
     for var in &referenced_numeric_vars {
@@ -163,14 +178,48 @@ pub(crate) fn transform_encoding_dual_wrt(
                         apply_label_validity(&cat.var, labels, &mut valid, missing)?;
                     }
                 } else {
-                    validate_numeric_factor_primal(
-                        &ef.factor,
-                        table,
-                        nrows,
-                        &mut lag_diff_cache,
-                        &mut valid,
-                        missing,
-                    )?;
+                    match &ef.factor {
+                        Factor::Indicator(spec) => {
+                            if !cat_labels.contains_key(&spec.factor_var) {
+                                let data = column_to_labels(table, &spec.factor_var)?;
+                                cat_labels.insert(spec.factor_var.clone(), data);
+                            }
+                            if let Some((labels, _)) = cat_labels.get(&spec.factor_var) {
+                                apply_label_validity(
+                                    &spec.factor_var,
+                                    labels,
+                                    &mut valid,
+                                    missing,
+                                )?;
+                            }
+                            if let Some(var) = &spec.interact_var
+                                && let Some(vals) = numeric_cols.get(var)
+                            {
+                                apply_numeric_validity(var, vals, &mut valid, missing)?;
+                            }
+                        }
+                        Factor::SunAb(spec) => {
+                            for col_name in [&spec.cohort_var, &spec.period_var] {
+                                if !i64_cols.contains_key(col_name) {
+                                    let vals = column_to_opt_i64_vec(table, col_name)?;
+                                    i64_cols.insert(col_name.clone(), vals);
+                                }
+                                if let Some(vals) = i64_cols.get(col_name) {
+                                    apply_i64_validity(col_name, vals, &mut valid, missing)?;
+                                }
+                            }
+                        }
+                        _ => {
+                            validate_numeric_factor_primal(
+                                &ef.factor,
+                                table,
+                                nrows,
+                                &mut lag_diff_cache,
+                                &mut valid,
+                                missing,
+                            )?;
+                        }
+                    }
                 }
             }
         }
@@ -181,7 +230,21 @@ pub(crate) fn transform_encoding_dual_wrt(
         apply_numeric_validity(&off.canonical_name(), &vals, &mut valid, missing)?;
     }
 
-    let kept_rows = finalize_kept_rows(&valid, missing, "FormulaEncoding::transform_dual_wrt")?;
+    let mut kept_rows = finalize_kept_rows(&valid, missing, "FormulaEncoding::transform_dual_wrt")?;
+    if let Some(sunab_state) = find_block_sunab_state(&encoding.main, &encoding.transforms) {
+        let periods = i64_cols.get(&sunab_state.spec.period_var).ok_or_else(|| {
+            SoError::FormulaError(format!(
+                "missing cached period column `{}` for `sunab(...)`",
+                sunab_state.spec.period_var
+            ))
+        })?;
+        kept_rows = filter_sunab_gmax_rows(
+            &kept_rows,
+            sunab_state,
+            periods,
+            "FormulaEncoding::transform_dual_wrt",
+        )?;
+    }
     let n_kept = kept_rows.len();
 
     // 3. Evaluate main design block and optional IV endogenous block in exact forward-mode `Dual`.
@@ -191,6 +254,7 @@ pub(crate) fn transform_encoding_dual_wrt(
         &kept_rows,
         &numeric_cols,
         &cat_labels,
+        &i64_cols,
         &lag_diff_cache,
         encoding,
     )?;
@@ -202,6 +266,7 @@ pub(crate) fn transform_encoding_dual_wrt(
             &kept_rows,
             &numeric_cols,
             &cat_labels,
+            &i64_cols,
             &lag_diff_cache,
             encoding,
         )?;
@@ -238,12 +303,17 @@ pub(crate) fn transform_encoding_dual_wrt(
     })
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal dual block evaluator threads pre-validated column caches"
+)]
 fn eval_encoded_block_dual(
     block: &EncodedBlock,
     var_name: &str,
     kept_rows: &[usize],
     numeric_cols: &IndexMap<String, Vec<f64>>,
     cat_labels: &IndexMap<String, LabelData>,
+    i64_cols: &IndexMap<String, Vec<Option<i64>>>,
     lag_diff_cache: &IndexMap<String, Vec<f64>>,
     encoding: &FormulaEncoding,
 ) -> SoResult<(Mat<f64>, Mat<f64>)> {
@@ -269,6 +339,7 @@ fn eval_encoded_block_dual(
                 kept_rows,
                 numeric_cols,
                 cat_labels,
+                i64_cols,
                 lag_diff_cache,
                 encoding,
             )?;
@@ -380,7 +451,7 @@ fn validate_numeric_factor_primal(
                 apply_numeric_validity(&key, vals, valid, missing)?;
             }
         }
-        Factor::Dot | Factor::Categorical { .. } => {
+        Factor::Dot | Factor::Categorical { .. } | Factor::Indicator(_) | Factor::SunAb(_) => {
             return Err(SoError::FormulaError(format!(
                 "`{key}` cannot be evaluated as a numeric predictor factor"
             )));
@@ -597,12 +668,17 @@ fn eval_dual_pow(a: Dual, b: Dual, name: &str, src_row: usize) -> SoResult<Dual>
     Ok(a.pow(b))
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal dual factor evaluator threads pre-validated column caches"
+)]
 fn eval_encoded_factor_dual_cols(
     ef: &EncodedFactor,
     var_name: &str,
     kept_rows: &[usize],
     numeric_cols: &IndexMap<String, Vec<f64>>,
     cat_labels: &IndexMap<String, LabelData>,
+    i64_cols: &IndexMap<String, Vec<Option<i64>>>,
     lag_diff_cache: &IndexMap<String, Vec<f64>>,
     encoding: &FormulaEncoding,
 ) -> SoResult<Vec<Vec<Dual>>> {
@@ -816,6 +892,114 @@ fn eval_encoded_factor_dual_cols(
             Ok(vec![
                 kept_rows.iter().map(|&r| Dual::constant(vals[r])).collect(),
             ])
+        }
+        Factor::Indicator(_) => {
+            let Some(FittedTransform::Indicator(state)) = encoding.transforms.get(&key) else {
+                return Err(SoError::FormulaError(format!(
+                    "missing fitted indicator state for `{key}`"
+                )));
+            };
+            let (labels, _) = cat_labels.get(&state.factor_var).ok_or_else(|| {
+                SoError::FormulaError(format!("missing cached labels for `{}`", state.factor_var))
+            })?;
+            let interact_slice = match &state.interact_var {
+                Some(v) => Some((
+                    v.as_str(),
+                    numeric_cols.get(v).ok_or_else(|| {
+                        SoError::FormulaError(format!(
+                            "missing numeric column `{v}` for indicator `{key}`"
+                        ))
+                    })?,
+                )),
+                None => None,
+            };
+            let known_set: BTreeSet<&str> = state.known_levels.iter().map(String::as_str).collect();
+            let active_idx: BTreeMap<&str, usize> = state
+                .active_levels
+                .iter()
+                .enumerate()
+                .map(|(c, lv)| (lv.as_str(), c))
+                .collect();
+
+            let mut cols = vec![vec![Dual::constant(0.0); n_kept]; state.active_levels.len()];
+            for (out_row, &src_row) in kept_rows.iter().enumerate() {
+                let lv = labels[src_row]
+                    .as_deref()
+                    .ok_or_else(|| SoError::NonFiniteInput {
+                        name: state.factor_var.clone(),
+                        index: src_row,
+                    })?;
+                if !known_set.contains(lv) {
+                    return Err(SoError::InvalidInput(format!(
+                        "unseen level `{lv}` in indicator column `{}` (known levels: {:?})",
+                        state.factor_var, state.known_levels
+                    )));
+                }
+                if let Some(&c) = active_idx.get(lv) {
+                    let val = match interact_slice {
+                        Some((v_name, slice)) => {
+                            let x = slice[src_row];
+                            let d = if v_name == var_name {
+                                Dual::variable(x)
+                            } else {
+                                Dual::constant(x)
+                            };
+                            check_dual_finite(d, &key, src_row)?;
+                            d
+                        }
+                        None => Dual::constant(1.0),
+                    };
+                    cols[c][out_row] = val;
+                }
+            }
+            Ok(cols)
+        }
+        Factor::SunAb(_) => {
+            let Some(FittedTransform::SunAb(state)) = encoding.transforms.get(&key) else {
+                return Err(SoError::FormulaError(format!(
+                    "missing fitted sunab state for `{key}`"
+                )));
+            };
+            let cohorts = i64_cols.get(&state.spec.cohort_var).ok_or_else(|| {
+                SoError::FormulaError(format!(
+                    "missing cached cohort column `{}` for `{key}`",
+                    state.spec.cohort_var
+                ))
+            })?;
+            let periods = i64_cols.get(&state.spec.period_var).ok_or_else(|| {
+                SoError::FormulaError(format!(
+                    "missing cached period column `{}` for `{key}`",
+                    state.spec.period_var
+                ))
+            })?;
+            let cell_idx: BTreeMap<(i64, i64), usize> = state
+                .cells
+                .iter()
+                .enumerate()
+                .map(|(c, &ge)| (ge, c))
+                .collect();
+            let mut cols = vec![vec![Dual::constant(0.0); n_kept]; state.cells.len()];
+            for (out_row, &src_row) in kept_rows.iter().enumerate() {
+                let g = cohorts[src_row].ok_or_else(|| SoError::NonFiniteInput {
+                    name: state.spec.cohort_var.clone(),
+                    index: src_row,
+                })?;
+                let t = periods[src_row].ok_or_else(|| SoError::NonFiniteInput {
+                    name: state.spec.period_var.clone(),
+                    index: src_row,
+                })?;
+                let e = t.checked_sub(g).ok_or_else(|| {
+                    SoError::InvalidInput(format!(
+                        "sunab(...): integer overflow computing period ({t}) - cohort ({g}) at row {src_row}"
+                    ))
+                })?;
+                if let Some(&c) = cell_idx.get(&(g, e)) {
+                    cols[c][out_row] = Dual::constant(1.0);
+                } else {
+                    validate_sunab_zero_cell(state, g, e, &key, src_row)?;
+                }
+            }
+            Ok(cols)
         }
         Factor::Dot | Factor::Categorical { .. } => Err(SoError::FormulaError(format!(
             "`{key}` cannot be differentiated as a numeric factor"

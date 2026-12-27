@@ -42,9 +42,12 @@
 )]
 
 pub mod did;
+pub mod feglm;
 pub mod iv;
+pub mod multi;
 pub mod panel;
 pub mod rdd;
+pub mod ritest;
 pub mod synth;
 pub mod systems;
 pub(crate) mod utils;
@@ -56,8 +59,14 @@ pub use did::{
     EventTimeEstimate, HonestDidMethod, HonestDidResult, HonestDidSensitivity, SunAbraham,
     SunAbrahamConfig, SunAbrahamFit,
 };
+pub use feglm::{
+    FeGlmConfig, FeGlmFit, FeGlmModel, FeNegBinFit, FeNegBinModel, FePoissonModel, SeparationCheck,
+};
 pub use iv::{
     IvConfig, IvDiagnostics, IvEstimator, IvFit, IvModel, c_statistic, endogeneity_c_statistic,
+};
+pub use multi::{
+    FixestMulti, MultiSplitMode, feglm_multi, fenegbin_multi, feols_multi, fepois_multi,
 };
 pub use panel::{
     BetweenModel, DynamicPanelConfig, DynamicPanelGmm, DynamicPanelGmmFit, DynamicPanelMethod,
@@ -66,6 +75,9 @@ pub use panel::{
     RandomEffectsFit, RandomEffectsModel, ReVarianceMethod, hausman_test, pesaran_cd_test,
 };
 pub use rdd::{RddConfig, RddDensityTestResult, RddFit, RddKernel, RddModel, rdd_density_test};
+pub use ritest::{
+    RiPermutationScheme, RiStatKind, RiTestConfig, RiTestResult, ritest_feols, ritest_ols,
+};
 pub use synth::{
     AugSynthConfig, AugSynthFit, AugmentedSynth, SdidConfig, SdidFit, SdidSeMethod, SynthConfig,
     SynthFit, SyntheticControl, SyntheticDid,

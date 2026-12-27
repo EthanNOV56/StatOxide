@@ -74,6 +74,7 @@ def fit_formula(
     data: Any,
     missing: str = "omit",
 ) -> FormulaEncoding: ...
+def parse_multi(formula: str) -> dict[str, Any]: ...
 def bspline_basis(
     x: Any,
     df: int,
@@ -126,5 +127,6 @@ __all__ = [
     "fit_poly_basis",
     "materialize_formula",
     "natural_spline_basis",
+    "parse_multi",
     "poly_basis",
 ]

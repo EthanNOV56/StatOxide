@@ -1,16 +1,20 @@
-use so_core::{HacKernel, MissingPolicy, OwnedColumn, SoError, SoRng, Table, Weights};
-use so_linalg::{ColPivQrSolver, HdfeSpec, Mat, col_ref_from_slice};
-use so_reg::{OlsModel, WlsModel};
+use so_core::{HacKernel, MissingPolicy, OwnedColumn, SoError, SoRng, Table, TabularFit, Weights};
+use so_linalg::{
+    ColPivQrSolver, HdfeSpec, Mat, Par, col_ref_from_slice, get_global_parallelism,
+    mat_ref_col_major, mat_ref_row_major, mat_to_row_major, set_global_parallelism,
+};
+use so_reg::{GlmFamily, GlmLink, OlsModel, WlsModel, nb2_loglik_and_derivs};
 
 use crate::{
     AugSynthConfig, AugmentedSynth, BetweenModel, BorusyakConfig, BorusyakImputation,
     CallawaySantAnna, CallawaySantAnnaConfig, ControlGroup, DidAggregation, DidEstMethod,
     DynamicPanelConfig, DynamicPanelGmm, DynamicPanelMethod, EventStudy, EventStudyConfig,
-    FamaMacBeth, FamaMacBethConfig, FamaMacBethSeMethod, FeOlsConfig, FeOlsFit, FeOlsModel,
-    FirstDifferenceModel, HonestDidMethod, HonestDidSensitivity, IvConfig, IvEstimator, IvModel,
-    PanelLinearConfig, PanelVcovSpec, PooledOlsModel, PreparedFeOls, RandomEffectsConfig,
-    RandomEffectsModel, RddConfig, RddKernel, RddModel, ReVarianceMethod, SdidConfig, SdidSeMethod,
-    SunAbraham, SunAbrahamConfig, SurConfig, SurModel, SynthConfig, SyntheticControl, SyntheticDid,
+    FamaMacBeth, FamaMacBethConfig, FamaMacBethSeMethod, FeGlmConfig, FeGlmModel, FeNegBinModel,
+    FeOlsConfig, FeOlsFit, FeOlsModel, FePoissonModel, FirstDifferenceModel, HonestDidMethod,
+    HonestDidSensitivity, IvConfig, IvEstimator, IvModel, PanelLinearConfig, PanelVcovSpec,
+    PooledOlsModel, PreparedFeOls, RandomEffectsConfig, RandomEffectsModel, RddConfig, RddKernel,
+    RddModel, ReVarianceMethod, SdidConfig, SdidSeMethod, SeparationCheck, SunAbraham,
+    SunAbrahamConfig, SurConfig, SurModel, SynthConfig, SyntheticControl, SyntheticDid,
     SystemEquation, ThreeSlsModel, hausman_test, pesaran_cd_test, rdd_density_test,
 };
 
@@ -3892,4 +3896,2580 @@ fn adr007_absorbed_fe_hc2_hc3_hc4_refusal_and_unabsorbed_allow() {
                 .all(|s| s.is_finite() && *s > 0.0)
         );
     }
+}
+
+// ============================================================================
+// ADR-007 §1 & §5: HDFE GLM / PPML / Negative Binomial & CGZ Separation Suite
+// ============================================================================
+
+fn assert_close_rtol(actual: f64, expected: f64, rtol: f64, atol: f64, label: &str) {
+    let tol = atol + rtol * expected.abs();
+    assert!(
+        (actual - expected).abs() <= tol,
+        "{label}: actual={actual:.15} expected={expected:.15} diff={:.3e} tol={tol:.3e}",
+        (actual - expected).abs()
+    );
+}
+
+#[test]
+fn feglm_fixture_a_ppml_separation_and_eim_vcov() {
+    // ADR-007 §5.1 Fixture A: 2-Way PPML + Separation (N = 14, firm 3 all-zero separated).
+    let firm: Vec<usize> = vec![0, 0, 0, 1, 1, 1, 2, 2, 2, 0, 1, 2, 3, 3];
+    let year: Vec<usize> = vec![0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1];
+    let x1 = vec![
+        0.5, -0.2, 1.1, -0.7, 0.4, 0.9, 1.3, -0.5, 0.2, -0.1, 0.8, -0.4, 2.0, -1.5,
+    ];
+    let x2 = vec![
+        1.0, 0.3, -0.5, 0.2, 1.4, -0.8, -0.3, 0.7, 1.2, 0.6, -0.9, 0.5, 0.5, 0.5,
+    ];
+    let y = vec![
+        2.0, 1.0, 5.0, 0.0, 3.0, 4.0, 6.0, 1.0, 2.0, 1.0, 2.0, 3.0, 0.0, 0.0,
+    ];
+    let n = y.len();
+    let x = Mat::from_fn(n, 2, |i, j| if j == 0 { x1[i] } else { x2[i] });
+
+    let rtol = 1e-10;
+    let atol = 1e-11;
+
+    let fit = FePoissonModel::fit(&y, x.as_ref(), &[&firm, &year], &FeGlmConfig::default())
+        .expect("Fixture A PPML fit");
+
+    assert!(fit.converged);
+    assert_eq!(fit.n_obs_input, 14);
+    assert_eq!(fit.n_obs, 12);
+    assert_eq!(fit.absorbed_dof, 5);
+    assert_eq!(fit.rank, 2);
+    assert!((fit.df_resid - 5.0).abs() < 1e-12);
+    assert_eq!(fit.n_separated_dropped, 2);
+    assert_eq!(fit.separated_rows, vec![12, 13]);
+    assert_eq!(fit.n_singletons_dropped, 0);
+    assert_eq!(fit.aliased, vec![false, false]);
+
+    let exp_beta = [1.099729028611996, 0.142066513255790];
+    let exp_se_iid = [0.454007463739631, 0.324879659546578];
+    let exp_se_hc0 = [0.279327255123001, 0.176908398240350];
+    let exp_se_hc1 = [0.432731921524677, 0.274065311861720];
+    let exp_se_crv1 = [0.495013068282381, 0.382514609565597];
+
+    // Exact full-dummy machine-precision reference (max grad < 1e-15) matches to 14+ digits;
+    // ADR-007 §5.1 R glm(..., epsilon=1e-8) fixture matches beta/dev/ll/HC0 to 1e-10 and
+    // se_iid/HC1/CRV1 to ~2e-9.
+    let exact_se_iid = [0.454007464666614, 0.324879659677194];
+    let exact_se_hc1 = [0.432731922893286, 0.274065312075642];
+    let exact_se_crv1 = [0.495013069744495, 0.382514609946109];
+
+    for j in 0..2 {
+        assert_close_rtol(fit.coefficients[j], exp_beta[j], rtol, atol, "PPML beta");
+        assert_close_rtol(
+            fit.std_errors[j],
+            exp_se_iid[j],
+            5e-9,
+            1e-10,
+            "PPML se_iid (R glm)",
+        );
+        assert_close_rtol(
+            fit.std_errors[j],
+            exact_se_iid[j],
+            1e-12,
+            1e-13,
+            "PPML se_iid (exact)",
+        );
+    }
+    assert_close_rtol(fit.deviance, 2.961170632661381, rtol, atol, "PPML deviance");
+    assert_close_rtol(
+        fit.log_likelihood,
+        -16.594861944220007,
+        rtol,
+        atol,
+        "PPML log_likelihood",
+    );
+    assert!(fit.mcfadden_r2 > 0.0 && fit.mcfadden_r2 < 1.0);
+    assert!(fit.within_pseudo_r2 > 0.0 && fit.within_pseudo_r2 < 1.0);
+    assert!(fit.squared_cor > 0.5 && fit.squared_cor <= 1.0);
+    assert_eq!(fit.fe_fitted.len(), 12);
+    // Verify eta = X*beta + fe_fitted on active rows.
+    for i in 0..12 {
+        let recon = x1[i] * fit.coefficients[0] + x2[i] * fit.coefficients[1] + fit.fe_fitted[i];
+        assert!((recon - fit.eta[i]).abs() < 1e-13);
+    }
+
+    // Direct fit AND refit-free .with_vcov() / .recompute_vcov() for HC0, HC1, CRV1(firm).
+    let fit_hc0 = fit.with_vcov(&PanelVcovSpec::HC0).expect("with_vcov HC0");
+    let fit_hc1 = fit.with_vcov(&PanelVcovSpec::HC1).expect("with_vcov HC1");
+    let crv1_spec = PanelVcovSpec::OneWayCluster {
+        clusters: firm.clone(),
+        small_sample_correction: true,
+    };
+    let fit_crv1 = fit.with_vcov(&crv1_spec).expect("with_vcov CRV1");
+    let direct_crv1 = FePoissonModel::fit(
+        &y,
+        x.as_ref(),
+        &[&firm, &year],
+        &FeGlmConfig::default().with_vcov(crv1_spec),
+    )
+    .expect("direct CRV1 fit");
+    // Also test active-length cluster vector on .recompute_vcov().
+    let active_firm: Vec<usize> = firm[..12].to_vec();
+    let (v_crv1_act, _) = fit
+        .recompute_vcov(&PanelVcovSpec::OneWayCluster {
+            clusters: active_firm,
+            small_sample_correction: true,
+        })
+        .expect("recompute_vcov active clusters");
+
+    for j in 0..2 {
+        assert_close_rtol(fit_hc0.std_errors[j], exp_se_hc0[j], rtol, atol, "PPML HC0");
+        assert_close_rtol(
+            fit_hc1.std_errors[j],
+            exp_se_hc1[j],
+            5e-9,
+            1e-10,
+            "PPML HC1 (R glm)",
+        );
+        assert_close_rtol(
+            fit_hc1.std_errors[j],
+            exact_se_hc1[j],
+            1e-12,
+            1e-13,
+            "PPML HC1 (exact)",
+        );
+        assert_close_rtol(
+            fit_crv1.std_errors[j],
+            exp_se_crv1[j],
+            5e-9,
+            1e-10,
+            "PPML CRV1 (R glm)",
+        );
+        assert_close_rtol(
+            fit_crv1.std_errors[j],
+            exact_se_crv1[j],
+            1e-12,
+            1e-13,
+            "PPML CRV1 (exact)",
+        );
+        assert_close_rtol(
+            direct_crv1.std_errors[j],
+            exact_se_crv1[j],
+            1e-12,
+            1e-13,
+            "PPML direct CRV1",
+        );
+        assert!((v_crv1_act[(j, j)].sqrt() - fit_crv1.std_errors[j]).abs() < 1e-14);
+    }
+
+    // Formula entry point + TabularFit + SummaryTable + Wald test.
+    let firm_i64: Vec<i64> = firm.iter().map(|&v| v as i64).collect();
+    let year_i64: Vec<i64> = year.iter().map(|&v| v as i64).collect();
+    let table = Table::from_columns([
+        ("y", OwnedColumn::F64(y.clone())),
+        ("x1", OwnedColumn::F64(x1.clone())),
+        ("x2", OwnedColumn::F64(x2.clone())),
+        ("firm", OwnedColumn::I64(firm_i64)),
+        ("year", OwnedColumn::I64(year_i64)),
+    ])
+    .expect("build Fixture A table");
+    let view = table.as_view();
+    let formula_fit =
+        FePoissonModel::fit_formula("y ~ x1 + x2 | firm + year", &view, &FeGlmConfig::default())
+            .expect("PPML fit_formula");
+    for j in 0..2 {
+        assert!((formula_fit.coefficients[j] - fit.coefficients[j]).abs() < 1e-13);
+        assert!((formula_fit.std_errors[j] - fit.std_errors[j]).abs() < 1e-13);
+    }
+    assert_eq!(formula_fit.model_label(), "FE-Poisson");
+    assert_eq!(formula_fit.outcome_name().as_deref(), Some("y"));
+    assert_eq!(formula_fit.absorbed_fixed_effects().len(), 2);
+    assert_eq!(formula_fit.summary().rows.len(), 2);
+    let r_mat = Mat::identity(2, 2);
+    let wt = formula_fit
+        .wald_test(r_mat.as_ref(), &[0.0, 0.0])
+        .expect("wald test");
+    assert!(wt.statistic.is_finite() && wt.statistic > 0.0);
+
+    // PPML accepts non-negative real y >= 0 and rejects y < 0.
+    let y_real: Vec<f64> = y.iter().map(|&v| v * 1.375).collect();
+    let real_fit = FePoissonModel::fit(
+        &y_real,
+        x.as_ref(),
+        &[&firm, &year],
+        &FeGlmConfig::default(),
+    )
+    .expect("PPML non-negative real y");
+    for j in 0..2 {
+        // Scaling y -> 1.375 * y shifts FE intercepts by ln(1.375), leaving slopes invariant!
+        assert_close_rtol(
+            real_fit.coefficients[j],
+            exp_beta[j],
+            1e-10,
+            1e-11,
+            "PPML real y",
+        );
+    }
+    let mut y_neg = y;
+    y_neg[0] = -0.1;
+    assert!(matches!(
+        FePoissonModel::fit(&y_neg, x.as_ref(), &[&firm, &year], &FeGlmConfig::default()),
+        Err(SoError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn feglm_fixture_b_logit_probit_and_negbin() {
+    // ADR-007 §5.1 Fixture B: N = 24, firm = repeat(0..4, 6), year = tile(0..6, 4).
+    let mut firm = Vec::with_capacity(24);
+    let mut year = Vec::with_capacity(24);
+    for f in 0..4usize {
+        for t in 0..6usize {
+            firm.push(f);
+            year.push(t);
+        }
+    }
+    let x1 = vec![
+        0.8, -0.5, 1.2, -0.3, 0.4, -0.9, -1.1, 0.6, -0.2, 0.9, 0.3, -0.4, 0.5, 1.3, -0.8, 0.1,
+        -0.6, 0.7, -0.4, 0.2, 0.7, -1.0, 1.1, -0.3,
+    ];
+    let x2 = vec![
+        -0.3, 0.9, 0.2, -0.7, 1.0, -0.4, 0.6, -0.4, 1.1, -0.5, 0.1, 0.8, -0.9, 0.4, 0.8, -0.2, 0.5,
+        -0.6, 1.2, -0.6, -0.1, 0.7, -0.8, 0.3,
+    ];
+    let y_bin = vec![
+        1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 1.0, 1.0, 1.0, 0.0,
+    ];
+    let y_nb = vec![
+        14.0, 0.0, 28.0, 9.0, 1.0, 0.0, 0.0, 19.0, 1.0, 2.0, 22.0, 0.0, 8.0, 35.0, 0.0, 0.0, 11.0,
+        1.0, 1.0, 0.0, 25.0, 6.0, 17.0, 0.0,
+    ];
+    let x = Mat::from_fn(24, 2, |i, j| if j == 0 { x1[i] } else { x2[i] });
+
+    // 1. 2-Way Logit (year == 5 all-zero separated -> n_act = 20).
+    let logit_cfg = FeGlmConfig::new(GlmFamily::Binomial).with_link(GlmLink::Logit);
+    let logit_fit =
+        FeGlmModel::fit(&y_bin, x.as_ref(), &[&firm, &year], &logit_cfg).expect("Fixture B Logit");
+    assert_eq!(logit_fit.n_obs, 20);
+    assert_eq!(logit_fit.n_separated_dropped, 4);
+    assert_eq!(logit_fit.separated_rows, vec![5, 11, 17, 23]);
+    let exp_logit_beta = [0.591559787515954, -1.203596266872954];
+    let exp_logit_iid = [0.932526318662671, 1.065991650073793];
+    let exp_logit_hc0 = [0.918774564250271, 1.096911472066094];
+    let exp_logit_crv1 = [0.827325607009339, 1.626783327133961];
+    let logit_hc0 = logit_fit.with_vcov(&PanelVcovSpec::HC0).expect("Logit HC0");
+    let logit_crv1 = logit_fit
+        .with_vcov(&PanelVcovSpec::OneWayCluster {
+            clusters: firm.clone(),
+            small_sample_correction: true,
+        })
+        .expect("Logit CRV1");
+    for j in 0..2 {
+        assert_close_rtol(
+            logit_fit.coefficients[j],
+            exp_logit_beta[j],
+            1e-9,
+            1e-10,
+            "Logit beta",
+        );
+        assert_close_rtol(
+            logit_fit.std_errors[j],
+            exp_logit_iid[j],
+            1e-9,
+            1e-10,
+            "Logit iid",
+        );
+        assert_close_rtol(
+            logit_hc0.std_errors[j],
+            exp_logit_hc0[j],
+            1e-9,
+            1e-10,
+            "Logit HC0",
+        );
+        assert_close_rtol(
+            logit_crv1.std_errors[j],
+            exp_logit_crv1[j],
+            1e-9,
+            1e-10,
+            "Logit CRV1",
+        );
+    }
+    assert_close_rtol(
+        logit_fit.deviance,
+        21.764_374_818_806_68,
+        1e-9,
+        1e-10,
+        "Logit dev",
+    );
+    assert_close_rtol(
+        logit_fit.log_likelihood,
+        -10.882_187_409_403_34,
+        1e-9,
+        1e-10,
+        "Logit ll",
+    );
+
+    // 2. 2-Way Probit.
+    let probit_cfg = FeGlmConfig::new(GlmFamily::Binomial).with_link(GlmLink::Probit);
+    let probit_fit = FeGlmModel::fit(&y_bin, x.as_ref(), &[&firm, &year], &probit_cfg)
+        .expect("Fixture B Probit");
+    assert_eq!(probit_fit.n_obs, 20);
+    let exp_probit_beta = [0.360418746305325, -0.738182686298960];
+    let exp_probit_hc0 = [0.562618318272313, 0.646499984422225];
+    let exp_probit_crv1 = [0.531822737031876, 0.938136963708398];
+    let probit_hc0 = probit_fit
+        .with_vcov(&PanelVcovSpec::HC0)
+        .expect("Probit HC0");
+    let probit_crv1 = probit_fit
+        .with_vcov(&PanelVcovSpec::OneWayCluster {
+            clusters: firm.clone(),
+            small_sample_correction: true,
+        })
+        .expect("Probit CRV1");
+    let exact_probit_beta = [0.360418746458855, -0.738182686887237];
+    let exact_probit_hc0 = [0.562618310403560, 0.646499990679482];
+    for j in 0..2 {
+        assert_close_rtol(
+            probit_fit.coefficients[j],
+            exp_probit_beta[j],
+            1e-8,
+            1e-9,
+            "Probit beta (R glm)",
+        );
+        assert_close_rtol(
+            probit_fit.coefficients[j],
+            exact_probit_beta[j],
+            1e-10,
+            1e-11,
+            "Probit beta (exact)",
+        );
+        assert_close_rtol(
+            probit_hc0.std_errors[j],
+            exp_probit_hc0[j],
+            2e-8,
+            1e-9,
+            "Probit HC0 (R glm)",
+        );
+        assert_close_rtol(
+            probit_hc0.std_errors[j],
+            exact_probit_hc0[j],
+            1e-10,
+            1e-11,
+            "Probit HC0 (exact)",
+        );
+        assert_close_rtol(
+            probit_crv1.std_errors[j],
+            exp_probit_crv1[j],
+            2e-8,
+            1e-9,
+            "Probit CRV1",
+        );
+    }
+    assert_close_rtol(
+        probit_fit.deviance,
+        21.657_121_962_880_62,
+        1e-9,
+        1e-10,
+        "Probit dev",
+    );
+    assert_close_rtol(
+        probit_fit.log_likelihood,
+        -10.828560981440312,
+        1e-9,
+        1e-10,
+        "Probit ll",
+    );
+
+    // 3. 2-Way NB2 (FeNegBinModel vs R MASS::glm.nb, rtol = 1e-7).
+    let nb_fit = FeNegBinModel::fit(&y_nb, x.as_ref(), &[&firm, &year], &FeGlmConfig::default())
+        .expect("Fixture B NB2");
+    assert!(!nb_fit.poisson_boundary);
+    assert!(
+        nb_fit
+            .theta_std_error
+            .is_some_and(|s| s.is_finite() && s > 0.0)
+    );
+    let exp_nb_beta = [1.285136474369478, -0.422790923182396];
+    let exp_nb_iid = [0.487582863687971, 0.532925998636098];
+    for j in 0..2 {
+        assert_close_rtol(
+            nb_fit.glm.coefficients[j],
+            exp_nb_beta[j],
+            1e-7,
+            1e-8,
+            "NB2 beta",
+        );
+        assert_close_rtol(
+            nb_fit.glm.std_errors[j],
+            exp_nb_iid[j],
+            1e-7,
+            1e-8,
+            "NB2 se_iid",
+        );
+    }
+    assert_close_rtol(nb_fit.theta, 0.878890913864794, 1e-7, 1e-8, "NB2 theta");
+    assert_close_rtol(nb_fit.alpha, 1.137797631338168, 1e-7, 1e-8, "NB2 alpha");
+    assert_close_rtol(
+        nb_fit.glm.log_likelihood,
+        -61.658485595860576,
+        1e-7,
+        1e-8,
+        "NB2 ll",
+    );
+
+    // Formula entry point + TabularFit for FeNegBinModel.
+    let firm_i64: Vec<i64> = firm.iter().map(|&v| v as i64).collect();
+    let year_i64: Vec<i64> = year.iter().map(|&v| v as i64).collect();
+    let table = Table::from_columns([
+        ("y", OwnedColumn::F64(y_nb)),
+        ("x1", OwnedColumn::F64(x1)),
+        ("x2", OwnedColumn::F64(x2)),
+        ("firm", OwnedColumn::I64(firm_i64)),
+        ("year", OwnedColumn::I64(year_i64)),
+    ])
+    .expect("NB2 table");
+    let nb_formula = FeNegBinModel::fit_formula(
+        "y ~ x1 + x2 | firm + year",
+        &table.as_view(),
+        &FeGlmConfig::default(),
+    )
+    .expect("NB2 fit_formula");
+    assert!((nb_formula.theta - nb_fit.theta).abs() < 1e-12);
+    assert_eq!(nb_formula.model_label(), "FE-NegBin");
+    assert!(
+        nb_formula
+            .extra_gof_metrics()
+            .iter()
+            .any(|(k, _)| k == "Theta")
+    );
+    let nb_hc0 = nb_formula
+        .with_vcov(&PanelVcovSpec::HC0)
+        .expect("NB2 with_vcov HC0");
+    assert!(
+        nb_hc0
+            .glm
+            .std_errors
+            .iter()
+            .all(|&s| s.is_finite() && s > 0.0)
+    );
+}
+
+#[test]
+fn feglm_invariance_i1_analytic_sampling_weight_scaling() {
+    // ADR-007 §5.2 I1: 8.0x (0-ULP) and 7.5x (<= 1e-12) invariance across Analytic & Sampling.
+    let mut firm = Vec::with_capacity(24);
+    let mut year = Vec::with_capacity(24);
+    for f in 0..4usize {
+        for t in 0..6usize {
+            firm.push(f);
+            year.push(t);
+        }
+    }
+    let x1 = vec![
+        0.8, -0.5, 1.2, -0.3, 0.4, -0.9, -1.1, 0.6, -0.2, 0.9, 0.3, -0.4, 0.5, 1.3, -0.8, 0.1,
+        -0.6, 0.7, -0.4, 0.2, 0.7, -1.0, 1.1, -0.3,
+    ];
+    let x2 = vec![
+        -0.3, 0.9, 0.2, -0.7, 1.0, -0.4, 0.6, -0.4, 1.1, -0.5, 0.1, 0.8, -0.9, 0.4, 0.8, -0.2, 0.5,
+        -0.6, 1.2, -0.6, -0.1, 0.7, -0.8, 0.3,
+    ];
+    let y_bin = vec![
+        1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 1.0, 1.0, 1.0, 0.0,
+    ];
+    let y_nb = vec![
+        14.0, 0.0, 28.0, 9.0, 1.0, 0.0, 0.0, 19.0, 1.0, 2.0, 22.0, 0.0, 8.0, 35.0, 0.0, 0.0, 11.0,
+        1.0, 1.0, 0.0, 25.0, 6.0, 17.0, 0.0,
+    ];
+    let x = Mat::from_fn(24, 2, |i, j| if j == 0 { x1[i] } else { x2[i] });
+    let w_base: Vec<f64> = (0..24)
+        .map(|i| 0.5 + 0.37 * ((i % 5) as f64) + 0.11 * ((i / 6) as f64))
+        .collect();
+    let w_8x: Vec<f64> = w_base.iter().map(|&v| 8.0 * v).collect();
+    let w_75x: Vec<f64> = w_base.iter().map(|&v| 7.5 * v).collect();
+
+    for is_sampling in [false, true] {
+        let mk_w = |v: Vec<f64>| {
+            if is_sampling {
+                Weights::Sampling(v)
+            } else {
+                Weights::Analytic(v)
+            }
+        };
+
+        // FePoissonModel (HC1)
+        let cfg1 = FeGlmConfig::default()
+            .with_vcov(PanelVcovSpec::HC1)
+            .with_weights(mk_w(w_base.clone()));
+        let cfg8 = FeGlmConfig::default()
+            .with_vcov(PanelVcovSpec::HC1)
+            .with_weights(mk_w(w_8x.clone()));
+        let cfg75 = FeGlmConfig::default()
+            .with_vcov(PanelVcovSpec::HC1)
+            .with_weights(mk_w(w_75x.clone()));
+        let f1 = FePoissonModel::fit(&y_nb, x.as_ref(), &[&firm, &year], &cfg1).expect("pois w1");
+        let f8 = FePoissonModel::fit(&y_nb, x.as_ref(), &[&firm, &year], &cfg8).expect("pois w8");
+        let f75 =
+            FePoissonModel::fit(&y_nb, x.as_ref(), &[&firm, &year], &cfg75).expect("pois w75");
+
+        for j in 0..2 {
+            assert_eq!(f1.coefficients[j].to_bits(), f8.coefficients[j].to_bits());
+            assert_eq!(f1.std_errors[j].to_bits(), f8.std_errors[j].to_bits());
+            assert!((f1.coefficients[j] - f75.coefficients[j]).abs() <= 1e-12);
+            assert!((f1.std_errors[j] - f75.std_errors[j]).abs() <= 1e-12);
+        }
+        for i in 0..f1.mu.len() {
+            assert_eq!(f1.mu[i].to_bits(), f8.mu[i].to_bits());
+            assert!((f1.mu[i] - f75.mu[i]).abs() <= 1e-11);
+        }
+        assert_eq!(f1.within_pseudo_r2.to_bits(), f8.within_pseudo_r2.to_bits());
+        assert!((f1.within_pseudo_r2 - f75.within_pseudo_r2).abs() <= 1e-12);
+
+        // FeGlmModel (Binomial + Logit, HC0)
+        let l1 = FeGlmModel::fit(
+            &y_bin,
+            x.as_ref(),
+            &[&firm, &year],
+            &FeGlmConfig::new(GlmFamily::Binomial)
+                .with_vcov(PanelVcovSpec::HC0)
+                .with_weights(mk_w(w_base.clone())),
+        )
+        .expect("logit w1");
+        let l8 = FeGlmModel::fit(
+            &y_bin,
+            x.as_ref(),
+            &[&firm, &year],
+            &FeGlmConfig::new(GlmFamily::Binomial)
+                .with_vcov(PanelVcovSpec::HC0)
+                .with_weights(mk_w(w_8x.clone())),
+        )
+        .expect("logit w8");
+        let l75 = FeGlmModel::fit(
+            &y_bin,
+            x.as_ref(),
+            &[&firm, &year],
+            &FeGlmConfig::new(GlmFamily::Binomial)
+                .with_vcov(PanelVcovSpec::HC0)
+                .with_weights(mk_w(w_75x.clone())),
+        )
+        .expect("logit w75");
+        for j in 0..2 {
+            assert_eq!(l1.coefficients[j].to_bits(), l8.coefficients[j].to_bits());
+            assert_eq!(l1.std_errors[j].to_bits(), l8.std_errors[j].to_bits());
+            assert!((l1.coefficients[j] - l75.coefficients[j]).abs() <= 1e-12);
+            assert!((l1.std_errors[j] - l75.std_errors[j]).abs() <= 1e-12);
+        }
+        assert_eq!(l1.within_pseudo_r2.to_bits(), l8.within_pseudo_r2.to_bits());
+        assert!((l1.within_pseudo_r2 - l75.within_pseudo_r2).abs() <= 1e-12);
+
+        // FeNegBinModel (HC0, theta_std_error == None)
+        let nb1 = FeNegBinModel::fit(
+            &y_nb,
+            x.as_ref(),
+            &[&firm, &year],
+            &FeGlmConfig::default()
+                .with_vcov(PanelVcovSpec::HC0)
+                .with_weights(mk_w(w_base.clone())),
+        )
+        .expect("nb w1");
+        let nb8 = FeNegBinModel::fit(
+            &y_nb,
+            x.as_ref(),
+            &[&firm, &year],
+            &FeGlmConfig::default()
+                .with_vcov(PanelVcovSpec::HC0)
+                .with_weights(mk_w(w_8x.clone())),
+        )
+        .expect("nb w8");
+        let nb75 = FeNegBinModel::fit(
+            &y_nb,
+            x.as_ref(),
+            &[&firm, &year],
+            &FeGlmConfig::default()
+                .with_vcov(PanelVcovSpec::HC0)
+                .with_weights(mk_w(w_75x.clone())),
+        )
+        .expect("nb w75");
+        assert!(nb1.theta_std_error.is_none());
+        assert!(nb8.theta_std_error.is_none());
+        assert!(nb75.theta_std_error.is_none());
+        assert_eq!(nb1.alpha.to_bits(), nb8.alpha.to_bits());
+        assert!((nb1.alpha - nb75.alpha).abs() <= 1e-10);
+        for j in 0..2 {
+            assert_eq!(
+                nb1.glm.coefficients[j].to_bits(),
+                nb8.glm.coefficients[j].to_bits()
+            );
+            assert_eq!(
+                nb1.glm.std_errors[j].to_bits(),
+                nb8.glm.std_errors[j].to_bits()
+            );
+            assert!((nb1.glm.coefficients[j] - nb75.glm.coefficients[j]).abs() <= 1e-10);
+            assert!((nb1.glm.std_errors[j] - nb75.glm.std_errors[j]).abs() <= 1e-10);
+        }
+        assert_eq!(
+            nb1.glm.within_pseudo_r2.to_bits(),
+            nb8.glm.within_pseudo_r2.to_bits()
+        );
+        assert!((nb1.glm.within_pseudo_r2 - nb75.glm.within_pseudo_r2).abs() <= 1e-10);
+    }
+
+    // Analytic + QuasiPoisson (estimated dispersion) allows Homoskedastic and is scale-invariant.
+    let q1 = FeGlmModel::fit(
+        &y_nb,
+        x.as_ref(),
+        &[&firm, &year],
+        &FeGlmConfig::new(GlmFamily::QuasiPoisson).with_weights(Weights::Analytic(w_base)),
+    )
+    .expect("QuasiPoisson analytic w1");
+    let q8 = FeGlmModel::fit(
+        &y_nb,
+        x.as_ref(),
+        &[&firm, &year],
+        &FeGlmConfig::new(GlmFamily::QuasiPoisson).with_weights(Weights::Analytic(w_8x)),
+    )
+    .expect("QuasiPoisson analytic w8");
+    let q75 = FeGlmModel::fit(
+        &y_nb,
+        x.as_ref(),
+        &[&firm, &year],
+        &FeGlmConfig::new(GlmFamily::QuasiPoisson).with_weights(Weights::Analytic(w_75x)),
+    )
+    .expect("QuasiPoisson analytic w75");
+    assert!(!q1.is_fixed_dispersion && q1.df_t.is_some());
+    for j in 0..2 {
+        assert_eq!(q1.std_errors[j].to_bits(), q8.std_errors[j].to_bits());
+        assert!((q1.std_errors[j] - q75.std_errors[j]).abs() <= 1e-12);
+    }
+}
+
+#[test]
+fn feglm_invariance_i2_frequency_weight_row_replication() {
+    // ADR-007 §5.2 I2: integer Weights::Frequency (incl. w_i = 0 dead rows & singleton semantics)
+    // matches physically expanded unit-row dataset across Homoskedastic, HC0, HC1, Clustered.
+    let mut firm = Vec::new();
+    let mut year = Vec::new();
+    for f in 0..4usize {
+        for t in 0..5usize {
+            firm.push(f);
+            year.push(t);
+        }
+    }
+    // Add one singleton row (firm 9, w = 1), one dead row (firm 8, w = 0), and one compressed
+    // non-singleton row (firm 7, year 0, w = 2).
+    firm.extend_from_slice(&[9, 8, 7]);
+    year.extend_from_slice(&[0, 1, 0]);
+    let n = firm.len();
+
+    let mut rng = SoRng::seed(777);
+    let mut x1 = Vec::with_capacity(n);
+    let mut x2 = Vec::with_capacity(n);
+    let mut y_cnt = Vec::with_capacity(n);
+    let mut y_bin = Vec::with_capacity(n);
+    let mut fw = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let a = rng.standard_normal();
+        let b = rng.standard_normal();
+        x1.push(a);
+        x2.push(b);
+        let cnt = ((1.2 + 0.5 * a - 0.3 * b + 0.4 * (firm[i] % 4) as f64)
+            .exp()
+            .round())
+        .clamp(0.0, 40.0);
+        y_cnt.push(if i == 22 { 3.0 } else { cnt });
+        y_bin.push(if (firm[i] + year[i]).is_multiple_of(2) {
+            1.0
+        } else {
+            0.0
+        });
+        let wi = if i == 20 {
+            1.0 // singleton firm 9
+        } else if i == 21 {
+            0.0 // dead row
+        } else if i == 22 {
+            2.0 // compressed non-singleton firm 7
+        } else if i == 3 {
+            0.0 // interior dead row
+        } else {
+            ((i % 3) + 1) as f64
+        };
+        fw.push(wi);
+    }
+    // Ensure firm 7 has both 0 and 1 for binary check by keeping firm 7 only in count/NB,
+    // or use a second row for firm 7 in binary so firm 7 isn't separated. Let's keep fw[22]=2
+    // and y_bin[22]=0.0 -> firm 7 is all-0 separated in BOTH compressed and expanded!
+
+    let x_comp = Mat::from_fn(n, 2, |i, j| if j == 0 { x1[i] } else { x2[i] });
+
+    // Physically expand unit rows.
+    let mut exp_firm = Vec::new();
+    let mut exp_year = Vec::new();
+    let mut exp_x1 = Vec::new();
+    let mut exp_x2 = Vec::new();
+    let mut exp_ycnt = Vec::new();
+    let mut exp_ybin = Vec::new();
+    for i in 0..n {
+        let rep = fw[i] as usize;
+        for _ in 0..rep {
+            exp_firm.push(firm[i]);
+            exp_year.push(year[i]);
+            exp_x1.push(x1[i]);
+            exp_x2.push(x2[i]);
+            exp_ycnt.push(y_cnt[i]);
+            exp_ybin.push(y_bin[i]);
+        }
+    }
+    let m = exp_firm.len();
+    let x_exp = Mat::from_fn(m, 2, |i, j| if j == 0 { exp_x1[i] } else { exp_x2[i] });
+
+    // 1. FePoissonModel
+    let p_comp = FePoissonModel::fit(
+        &y_cnt,
+        x_comp.as_ref(),
+        &[&firm, &year],
+        &FeGlmConfig::default().with_weights(Weights::Frequency(fw.clone())),
+    )
+    .expect("compressed PPML");
+    let p_exp = FePoissonModel::fit(
+        &exp_ycnt,
+        x_exp.as_ref(),
+        &[&exp_firm, &exp_year],
+        &FeGlmConfig::default(),
+    )
+    .expect("expanded PPML");
+
+    assert_eq!(p_comp.n_singletons_dropped, p_exp.n_singletons_dropped);
+    assert_eq!(p_comp.absorbed_dof, p_exp.absorbed_dof);
+    assert!((p_comp.n_eff - p_exp.n_eff).abs() < 1e-12);
+    assert!((p_comp.df_resid - p_exp.df_resid).abs() < 1e-12);
+    assert!((p_comp.deviance - p_exp.deviance).abs() <= 1e-11);
+    assert!((p_comp.log_likelihood - p_exp.log_likelihood).abs() <= 1e-11);
+
+    let vcovs_comp = [
+        PanelVcovSpec::Homoskedastic,
+        PanelVcovSpec::HC0,
+        PanelVcovSpec::HC1,
+        PanelVcovSpec::OneWayCluster {
+            clusters: firm.clone(),
+            small_sample_correction: true,
+        },
+    ];
+    let vcovs_exp = [
+        PanelVcovSpec::Homoskedastic,
+        PanelVcovSpec::HC0,
+        PanelVcovSpec::HC1,
+        PanelVcovSpec::OneWayCluster {
+            clusters: exp_firm.clone(),
+            small_sample_correction: true,
+        },
+    ];
+    for (vc_c, vc_e) in vcovs_comp.iter().zip(vcovs_exp.iter()) {
+        let fc = p_comp.with_vcov(vc_c).expect("comp vcov");
+        let fe = p_exp.with_vcov(vc_e).expect("exp vcov");
+        for j in 0..2 {
+            assert!((fc.coefficients[j] - fe.coefficients[j]).abs() <= 1e-12);
+            assert!((fc.std_errors[j] - fe.std_errors[j]).abs() <= 1e-12);
+        }
+    }
+
+    // 2. FeGlmModel (Binomial + Logit)
+    let b_comp = FeGlmModel::fit(
+        &y_bin,
+        x_comp.as_ref(),
+        &[&firm, &year],
+        &FeGlmConfig::new(GlmFamily::Binomial).with_weights(Weights::Frequency(fw.clone())),
+    )
+    .expect("compressed Logit");
+    let b_exp = FeGlmModel::fit(
+        &exp_ybin,
+        x_exp.as_ref(),
+        &[&exp_firm, &exp_year],
+        &FeGlmConfig::new(GlmFamily::Binomial),
+    )
+    .expect("expanded Logit");
+    assert_eq!(b_comp.absorbed_dof, b_exp.absorbed_dof);
+    assert!((b_comp.deviance - b_exp.deviance).abs() <= 1e-11);
+    assert!((b_comp.log_likelihood - b_exp.log_likelihood).abs() <= 1e-11);
+    for (vc_c, vc_e) in vcovs_comp.iter().zip(vcovs_exp.iter()) {
+        let fc = b_comp.with_vcov(vc_c).expect("comp logit vcov");
+        let fe = b_exp.with_vcov(vc_e).expect("exp logit vcov");
+        for j in 0..2 {
+            assert!((fc.coefficients[j] - fe.coefficients[j]).abs() <= 1e-11);
+            assert!((fc.std_errors[j] - fe.std_errors[j]).abs() <= 1e-11);
+        }
+    }
+
+    // 3. FeNegBinModel (inject overdispersion so interior NB2 MLE is active)
+    let mut y_nb_c = y_cnt.clone();
+    y_nb_c[0] = 0.0;
+    y_nb_c[1] = 32.0;
+    y_nb_c[5] = 0.0;
+    y_nb_c[6] = 28.0;
+    let mut y_nb_e = Vec::new();
+    for i in 0..n {
+        for _ in 0..(fw[i] as usize) {
+            y_nb_e.push(y_nb_c[i]);
+        }
+    }
+    let nb_comp = FeNegBinModel::fit(
+        &y_nb_c,
+        x_comp.as_ref(),
+        &[&firm, &year],
+        &FeGlmConfig::default().with_weights(Weights::Frequency(fw)),
+    )
+    .expect("compressed NB2");
+    let nb_exp = FeNegBinModel::fit(
+        &y_nb_e,
+        x_exp.as_ref(),
+        &[&exp_firm, &exp_year],
+        &FeGlmConfig::default(),
+    )
+    .expect("expanded NB2");
+    assert!(!nb_comp.poisson_boundary && !nb_exp.poisson_boundary);
+    assert!((nb_comp.theta - nb_exp.theta).abs() <= 1e-10);
+    assert!(
+        (nb_comp.theta_std_error.expect("comp theta_se")
+            - nb_exp.theta_std_error.expect("exp theta_se"))
+        .abs()
+            <= 1e-10
+    );
+    for (vc_c, vc_e) in vcovs_comp.iter().zip(vcovs_exp.iter()) {
+        let fc = nb_comp.with_vcov(vc_c).expect("comp nb vcov");
+        let fe = nb_exp.with_vcov(vc_e).expect("exp nb vcov");
+        for j in 0..2 {
+            assert!((fc.glm.coefficients[j] - fe.glm.coefficients[j]).abs() <= 1e-10);
+            assert!((fc.glm.std_errors[j] - fe.glm.std_errors[j]).abs() <= 1e-10);
+        }
+    }
+}
+
+#[test]
+fn feglm_row_major_col_major_and_1t_4t_determinism() {
+    let mut firm = Vec::with_capacity(24);
+    let mut year = Vec::with_capacity(24);
+    for f in 0..4usize {
+        for t in 0..6usize {
+            firm.push(f);
+            year.push(t);
+        }
+    }
+    let x1 = vec![
+        0.8, -0.5, 1.2, -0.3, 0.4, -0.9, -1.1, 0.6, -0.2, 0.9, 0.3, -0.4, 0.5, 1.3, -0.8, 0.1,
+        -0.6, 0.7, -0.4, 0.2, 0.7, -1.0, 1.1, -0.3,
+    ];
+    let x2 = vec![
+        -0.3, 0.9, 0.2, -0.7, 1.0, -0.4, 0.6, -0.4, 1.1, -0.5, 0.1, 0.8, -0.9, 0.4, 0.8, -0.2, 0.5,
+        -0.6, 1.2, -0.6, -0.1, 0.7, -0.8, 0.3,
+    ];
+    let y_nb = vec![
+        14.0, 0.0, 28.0, 9.0, 1.0, 0.0, 0.0, 19.0, 1.0, 2.0, 22.0, 0.0, 8.0, 35.0, 0.0, 0.0, 11.0,
+        1.0, 1.0, 0.0, 25.0, 6.0, 17.0, 0.0,
+    ];
+    let x_mat = Mat::from_fn(24, 2, |i, j| if j == 0 { x1[i] } else { x2[i] });
+    let x_row_buf = mat_to_row_major(x_mat.as_ref());
+    let mut x_col_buf = Vec::with_capacity(48);
+    for j in 0..2 {
+        for i in 0..24 {
+            x_col_buf.push(x_mat[(i, j)]);
+        }
+    }
+    let x_row = mat_ref_row_major(&x_row_buf, 24, 2).expect("row major");
+    let x_col = mat_ref_col_major(&x_col_buf, 24, 2).expect("col major");
+
+    let p_row = FePoissonModel::fit(&y_nb, x_row, &[&firm, &year], &FeGlmConfig::default())
+        .expect("pois row");
+    let p_col = FePoissonModel::fit(&y_nb, x_col, &[&firm, &year], &FeGlmConfig::default())
+        .expect("pois col");
+    for j in 0..2 {
+        assert_eq!(
+            p_row.coefficients[j].to_bits(),
+            p_col.coefficients[j].to_bits()
+        );
+        assert_eq!(p_row.std_errors[j].to_bits(), p_col.std_errors[j].to_bits());
+    }
+
+    let nb_row =
+        FeNegBinModel::fit(&y_nb, x_row, &[&firm, &year], &FeGlmConfig::default()).expect("nb row");
+    let nb_col =
+        FeNegBinModel::fit(&y_nb, x_col, &[&firm, &year], &FeGlmConfig::default()).expect("nb col");
+    assert_eq!(nb_row.theta.to_bits(), nb_col.theta.to_bits());
+    for j in 0..2 {
+        assert_eq!(
+            nb_row.glm.coefficients[j].to_bits(),
+            nb_col.glm.coefficients[j].to_bits()
+        );
+    }
+
+    // 1T == 4T determinism on a larger multi-column panel.
+    let (nf, nt, p) = (80usize, 15usize, 6usize);
+    let n = nf * nt;
+    let mut rng = SoRng::seed(909);
+    let mut f_big = Vec::with_capacity(n);
+    let mut t_big = Vec::with_capacity(n);
+    let mut x_big = Mat::<f64>::zeros(n, p);
+    let mut y_big = Vec::with_capacity(n);
+    for f in 0..nf {
+        for t in 0..nt {
+            let row = f * nt + t;
+            f_big.push(f);
+            t_big.push(t);
+            let mut eta = 0.2 * ((f % 5) as f64) - 0.1 * ((t % 4) as f64);
+            for j in 0..p {
+                let v = rng.standard_normal();
+                x_big[(row, j)] = v;
+                eta += if j.is_multiple_of(2) { 0.2 } else { -0.15 } * v;
+            }
+            y_big.push((eta.clamp(-2.0, 2.0).exp() * (0.5 + rng.next_f64())).round());
+        }
+    }
+    let prev_par = get_global_parallelism();
+    set_global_parallelism(Par::Seq);
+    let fit_1t = FePoissonModel::fit(
+        &y_big,
+        x_big.as_ref(),
+        &[&f_big, &t_big],
+        &FeGlmConfig::default(),
+    )
+    .expect("1T PPML");
+    set_global_parallelism(Par::Threads(4));
+    let fit_4t = FePoissonModel::fit(
+        &y_big,
+        x_big.as_ref(),
+        &[&f_big, &t_big],
+        &FeGlmConfig::default(),
+    )
+    .expect("4T PPML");
+    set_global_parallelism(prev_par);
+    for j in 0..p {
+        assert!((fit_1t.coefficients[j] - fit_4t.coefficients[j]).abs() <= 1e-13);
+        assert!((fit_1t.std_errors[j] - fit_4t.std_errors[j]).abs() <= 1e-13);
+    }
+}
+
+#[test]
+fn feglm_negative_refusals_n1_n2_n3_n4_n5_n8_and_hac() {
+    // Shared base 2-way panel (4 firms x 6 years = 24 rows).
+    let mut firm = Vec::with_capacity(24);
+    let mut year = Vec::with_capacity(24);
+    for f in 0..4usize {
+        for t in 0..6usize {
+            firm.push(f);
+            year.push(t);
+        }
+    }
+    let x1 = vec![
+        0.8, -0.5, 1.2, -0.3, 0.4, -0.9, -1.1, 0.6, -0.2, 0.9, 0.3, -0.4, 0.5, 1.3, -0.8, 0.1,
+        -0.6, 0.7, -0.4, 0.2, 0.7, -1.0, 1.1, -0.3,
+    ];
+    let x2 = vec![
+        -0.3, 0.9, 0.2, -0.7, 1.0, -0.4, 0.6, -0.4, 1.1, -0.5, 0.1, 0.8, -0.9, 0.4, 0.8, -0.2, 0.5,
+        -0.6, 1.2, -0.6, -0.1, 0.7, -0.8, 0.3,
+    ];
+    let y_cnt = vec![
+        14.0, 0.0, 28.0, 9.0, 1.0, 0.0, 0.0, 19.0, 1.0, 2.0, 22.0, 0.0, 8.0, 35.0, 0.0, 0.0, 11.0,
+        1.0, 1.0, 0.0, 25.0, 6.0, 17.0, 0.0,
+    ];
+    let x = Mat::from_fn(24, 2, |i, j| if j == 0 { x1[i] } else { x2[i] });
+
+    // N1: absorbed_dof > 0 + HC2/HC3/HC4 -> UnsupportedOperation across FeGlm, FePoisson, FeNegBin
+    // and .with_vcov() / .recompute_vcov(), while absorbed_dof == 0 succeeds!
+    let base_pois =
+        FePoissonModel::fit(&y_cnt, x.as_ref(), &[&firm, &year], &FeGlmConfig::default())
+            .expect("base pois");
+    let base_nb = FeNegBinModel::fit(&y_cnt, x.as_ref(), &[&firm, &year], &FeGlmConfig::default())
+        .expect("base nb");
+    for hc in [PanelVcovSpec::HC2, PanelVcovSpec::HC3, PanelVcovSpec::HC4] {
+        assert!(matches!(
+            FePoissonModel::fit(
+                &y_cnt,
+                x.as_ref(),
+                &[&firm, &year],
+                &FeGlmConfig::default().with_vcov(hc.clone())
+            ),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+        assert!(matches!(
+            FeNegBinModel::fit(
+                &y_cnt,
+                x.as_ref(),
+                &[&firm, &year],
+                &FeGlmConfig::default().with_vcov(hc.clone())
+            ),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+        assert!(matches!(
+            base_pois.with_vcov(&hc),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+        assert!(matches!(
+            base_nb.with_vcov(&hc),
+            Err(SoError::UnsupportedOperation(_))
+        ));
+    }
+    // Unabsorbed (absorbed_dof == 0) allows HC2/HC3/HC4!
+    let x_unabs = Mat::from_fn(24, 2, |i, j| if j == 0 { 1.0 } else { x1[i] });
+    for hc in [PanelVcovSpec::HC2, PanelVcovSpec::HC3, PanelVcovSpec::HC4] {
+        let ufit = FePoissonModel::fit(
+            &y_cnt,
+            x_unabs.as_ref(),
+            &[],
+            &FeGlmConfig::default().with_vcov(hc),
+        )
+        .expect("unabsorbed HC2..HC4");
+        assert_eq!(ufit.absorbed_dof, 0);
+        assert!(ufit.std_errors.iter().all(|&s| s.is_finite() && s > 0.0));
+    }
+
+    // N2: CGZ continuous separator df_cgz (z = [0..0, 1, 1], y = [>0, ..., >0, 0, 0] — no FE is all-zero).
+    let firm_cgz = vec![0, 0, 1, 1, 2, 2, 0, 1, 2, 0, 1, 2];
+    let year_cgz = vec![0, 1, 0, 1, 0, 1, 2, 2, 2, 0, 1, 2];
+    let x_cgz_col = vec![
+        0.4, -0.3, 0.9, -0.5, 0.2, 0.7, -0.8, 0.6, -0.1, 0.3, -0.4, 0.8,
+    ];
+    let z_ind = vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0];
+    let z_cont = vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.5, 2.7];
+    let y_cgz = vec![3.0, 2.0, 5.0, 1.0, 4.0, 2.0, 6.0, 3.0, 1.0, 2.0, 0.0, 0.0];
+    for z_sep in [&z_ind, &z_cont] {
+        let x_cgz = Mat::from_fn(12, 2, |i, j| if j == 0 { x_cgz_col[i] } else { z_sep[i] });
+        let cgz_fit = FePoissonModel::fit(
+            &y_cgz,
+            x_cgz.as_ref(),
+            &[&firm_cgz, &year_cgz],
+            &FeGlmConfig::default().with_separation_check(SeparationCheck::FeAndReLu),
+        )
+        .expect("CGZ ReLU fit");
+        assert_eq!(cgz_fit.n_separated_dropped, 2);
+        assert_eq!(cgz_fit.separated_rows, vec![10, 11]);
+        assert_eq!(cgz_fit.n_obs, 10);
+        assert_eq!(cgz_fit.aliased, vec![false, true]);
+        assert_eq!(cgz_fit.coefficients[1], 0.0);
+        assert_eq!(cgz_fit.std_errors[1], 0.0);
+        assert!(cgz_fit.coefficients[0].is_finite() && cgz_fit.std_errors[0] > 0.0);
+    }
+
+    // N3: Slope-separated binary FeGlmModel(Binomial, Logit) with no FE separation -> NumericalInstability.
+    let f_sep = vec![0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2];
+    let x_sep = Mat::from_fn(12, 1, |i, _| match i % 4 {
+        0 => -2.0,
+        1 => -1.0,
+        2 => 1.0,
+        _ => 2.0,
+    });
+    let y_sep = vec![0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0];
+    let sep_res = FeGlmModel::fit(
+        &y_sep,
+        x_sep.as_ref(),
+        &[&f_sep],
+        &FeGlmConfig::new(GlmFamily::Binomial).with_link(GlmLink::Logit),
+    );
+    assert!(
+        matches!(sep_res, Err(SoError::NumericalInstability(_))),
+        "expected NumericalInstability on slope-separated Logit, got {sep_res:?}"
+    );
+
+    // N4: Underdispersed / equidispersed count data (S_0 <= 0) -> poisson_boundary = true, zero NaNs.
+    let y_under: Vec<f64> = (0..24)
+        .map(|i| if (i % 3) == 0 { 4.0 } else { 5.0 })
+        .collect();
+    let nb_under = FeNegBinModel::fit(
+        &y_under,
+        x.as_ref(),
+        &[&firm, &year],
+        &FeGlmConfig::default(),
+    )
+    .expect("underdispersed NB2 boundary");
+    let pois_under = FePoissonModel::fit(
+        &y_under,
+        x.as_ref(),
+        &[&firm, &year],
+        &FeGlmConfig::default(),
+    )
+    .expect("underdispersed PPML");
+    assert!(nb_under.poisson_boundary);
+    assert_eq!(nb_under.alpha, 0.0);
+    assert!(nb_under.theta.is_infinite() && nb_under.theta.is_sign_positive());
+    assert!(nb_under.theta_std_error.is_none());
+    assert!(nb_under.glm.log_likelihood.is_finite());
+    for j in 0..2 {
+        assert!((nb_under.glm.coefficients[j] - pois_under.coefficients[j]).abs() < 1e-13);
+        assert!((nb_under.glm.std_errors[j] - pois_under.std_errors[j]).abs() < 1e-13);
+    }
+
+    // N5: Sampling + Homoskedastic and Analytic + fixed-dispersion + Homoskedastic -> InvalidInput.
+    let w_pos: Vec<f64> = (0..24).map(|i| 1.0 + 0.1 * (i as f64)).collect();
+    assert!(matches!(
+        FePoissonModel::fit(
+            &y_cnt,
+            x.as_ref(),
+            &[&firm, &year],
+            &FeGlmConfig::default().with_weights(Weights::Sampling(w_pos.clone()))
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        FePoissonModel::fit(
+            &y_cnt,
+            x.as_ref(),
+            &[&firm, &year],
+            &FeGlmConfig::default().with_weights(Weights::Analytic(w_pos.clone()))
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        FeNegBinModel::fit(
+            &y_cnt,
+            x.as_ref(),
+            &[&firm, &year],
+            &FeGlmConfig::default().with_weights(Weights::Analytic(w_pos.clone()))
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+    // Also refused via .with_vcov(Homoskedastic) after fitting with HC0!
+    let an_hc0 = FePoissonModel::fit(
+        &y_cnt,
+        x.as_ref(),
+        &[&firm, &year],
+        &FeGlmConfig::default()
+            .with_vcov(PanelVcovSpec::HC0)
+            .with_weights(Weights::Analytic(w_pos.clone())),
+    )
+    .expect("Analytic HC0");
+    assert!(matches!(
+        an_hc0.with_vcov(&PanelVcovSpec::Homoskedastic),
+        Err(SoError::InvalidInput(_))
+    ));
+
+    // N8: ±Inf under Omit -> NonFiniteInput; Propagate -> InvalidInput; NaN under Omit succeeds.
+    assert!(matches!(
+        FePoissonModel::fit(
+            &y_cnt,
+            x.as_ref(),
+            &[&firm, &year],
+            &FeGlmConfig::default().with_missing(MissingPolicy::Propagate)
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+    let mut y_inf = y_cnt.clone();
+    y_inf[3] = f64::INFINITY;
+    assert!(matches!(
+        FePoissonModel::fit(
+            &y_inf,
+            x.as_ref(),
+            &[&firm, &year],
+            &FeGlmConfig::default().with_missing(MissingPolicy::Omit)
+        ),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+    let mut off_inf = vec![0.0; 24];
+    off_inf[4] = f64::NEG_INFINITY;
+    assert!(matches!(
+        FePoissonModel::fit(
+            &y_cnt,
+            x.as_ref(),
+            &[&firm, &year],
+            &FeGlmConfig::default()
+                .with_offset(off_inf)
+                .with_missing(MissingPolicy::Omit)
+        ),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+    let mut w_inf = w_pos.clone();
+    w_inf[2] = f64::INFINITY;
+    assert!(matches!(
+        FePoissonModel::fit(
+            &y_cnt,
+            x.as_ref(),
+            &[&firm, &year],
+            &FeGlmConfig::default()
+                .with_vcov(PanelVcovSpec::HC0)
+                .with_weights(Weights::Analytic(w_inf))
+                .with_missing(MissingPolicy::Omit)
+        ),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+    // NaN under Omit drops row cleanly and remaps n_obs_input / n_obs_retained / active_mask.
+    let mut y_nan = y_cnt.clone();
+    y_nan[5] = f64::NAN;
+    let omit_fit = FePoissonModel::fit(
+        &y_nan,
+        x.as_ref(),
+        &[&firm, &year],
+        &FeGlmConfig::default().with_missing(MissingPolicy::Omit),
+    )
+    .expect("Omit NaN");
+    assert_eq!(omit_fit.n_obs_input, 24);
+    assert_eq!(omit_fit.n_obs_retained, 23);
+    assert!(!omit_fit.active_mask[5]);
+    assert!(omit_fit.has_interior_omission);
+
+    // HAC mandatory refusals: Frequency, Sampling, zero-weight, interior NaN omission, interior separation drop.
+    let hac_spec = PanelVcovSpec::Hac {
+        kernel: HacKernel::Bartlett,
+        lags: Some(2),
+    };
+    assert!(matches!(
+        omit_fit.with_vcov(&hac_spec),
+        Err(SoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        FePoissonModel::fit(
+            &y_cnt,
+            x.as_ref(),
+            &[&firm, &year],
+            &FeGlmConfig::default()
+                .with_vcov(hac_spec.clone())
+                .with_weights(Weights::Frequency(vec![2.0; 24]))
+        ),
+        Err(SoError::UnsupportedOperation(_))
+    ));
+    assert!(matches!(
+        FePoissonModel::fit(
+            &y_cnt,
+            x.as_ref(),
+            &[&firm, &year],
+            &FeGlmConfig::default()
+                .with_vcov(hac_spec.clone())
+                .with_weights(Weights::Sampling(w_pos))
+        ),
+        Err(SoError::UnsupportedOperation(_))
+    ));
+    // Interior separation drop (year == 5 on rows [5, 11, 17, 23] in Fixture B Logit) refuses HAC!
+    let y_bin = vec![
+        1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 1.0, 1.0, 1.0, 0.0,
+    ];
+    let b_fit = FeGlmModel::fit(
+        &y_bin,
+        x.as_ref(),
+        &[&firm, &year],
+        &FeGlmConfig::new(GlmFamily::Binomial),
+    )
+    .expect("logit for HAC check");
+    assert!(matches!(
+        b_fit.with_vcov(&hac_spec),
+        Err(SoError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn nb2_shared_helper_matches_finite_differences_across_regimes() {
+    let y = [0.0, 1.0, 3.0, 12.0, 0.0, 25.0];
+    let mu = [0.4, 1.2, 2.8, 9.5, 0.7, 18.0];
+    let w = [1.0, 2.0, 1.5, 0.5, 3.0, 1.0];
+
+    for phi in [-18.0, -5.0, 0.25, 2.5] {
+        let ev = nb2_loglik_and_derivs(&y, &mu, Some(&w), phi, true).expect("nb2 eval");
+        let h = 1e-5;
+        let ev_p = nb2_loglik_and_derivs(&y, &mu, Some(&w), phi + h, true).expect("nb2 +h");
+        let ev_m = nb2_loglik_and_derivs(&y, &mu, Some(&w), phi - h, true).expect("nb2 -h");
+        let fd1 = (ev_p.delta_ll - ev_m.delta_ll) / (2.0 * h);
+        let fd2 = (ev_p.d_ll_dphi - ev_m.d_ll_dphi) / (2.0 * h);
+        let scale1 = ev.d_ll_dphi.abs().max(1.0);
+        let scale2 = ev.d2_ll_dphi2.abs().max(1.0);
+        assert!(
+            (ev.d_ll_dphi - fd1).abs() <= 1e-6 * scale1,
+            "phi={phi}: grad={} fd={fd1}",
+            ev.d_ll_dphi
+        );
+        assert!(
+            (ev.d2_ll_dphi2 - fd2).abs() <= 1e-6 * scale2,
+            "phi={phi}: hess={} fd={fd2}",
+            ev.d2_ll_dphi2
+        );
+    }
+}
+
+#[test]
+fn feglm_phase_c_round1_regressions_s1_to_s4() {
+    // S1: All-FE-absorbed slope design (r = 0) on an unbalanced 2-way panel must return
+    // Err(SoError::SingularMatrix) rather than inverting ~1e-12 CG residual noise.
+    let mut firm_s1 = Vec::new();
+    let mut year_s1 = Vec::new();
+    let mut x_s1 = Vec::new();
+    let mut y_s1 = Vec::new();
+    let firm_vals = [1.5_f64, -0.7, 2.3];
+    let year_vals = [-0.4_f64, 0.8, 1.2, -1.1];
+    for f in 0..3usize {
+        for t in 0..4usize {
+            if f == 2 && t == 3 {
+                continue; // unbalanced 2-way panel (N = 11)
+            }
+            firm_s1.push(f);
+            year_s1.push(t);
+            x_s1.push(firm_vals[f] + 2.0 * year_vals[t]);
+            y_s1.push(((f + 1) * (t + 2)) as f64);
+        }
+    }
+    let x_s1_mat = Mat::from_fn(x_s1.len(), 1, |i, _| x_s1[i]);
+    assert!(
+        matches!(
+            FePoissonModel::fit(
+                &y_s1,
+                x_s1_mat.as_ref(),
+                &[&firm_s1, &year_s1],
+                &FeGlmConfig::default()
+            ),
+            Err(SoError::SingularMatrix(_))
+        ),
+        "S1: all-FE-absorbed slope design on unbalanced 2-way panel must return SingularMatrix"
+    );
+
+    // S2a: Interior-support Gaussian GLM with large |eta| ~ 100 and duplicate collinear column
+    // X = [x1, x1] must succeed with aliased = [false, true] (no false separation trigger).
+    let firm_s2: Vec<usize> = (0..12).map(|i| i % 3).collect();
+    let x1_s2: Vec<f64> = (0..12)
+        .map(|i| ((i as f64) * 0.63).sin() + 0.1 * (i as f64))
+        .collect();
+    let y_gauss: Vec<f64> = (0..12)
+        .map(|i| 100.0 + 2.0 * x1_s2[i] + 3.0 * (firm_s2[i] as f64))
+        .collect();
+    let x_dup = Mat::from_fn(12, 2, |i, _| x1_s2[i]);
+    let gauss_fit = FeGlmModel::fit(
+        &y_gauss,
+        x_dup.as_ref(),
+        &[&firm_s2],
+        &FeGlmConfig::new(GlmFamily::Gaussian).with_link(GlmLink::Identity),
+    )
+    .expect("S2a: Gaussian GLM with |eta| > 30 and duplicate column must succeed");
+    assert_eq!(gauss_fit.rank, 1);
+    assert_eq!(gauss_fit.aliased, vec![false, true]);
+    assert!((gauss_fit.coefficients[0] - 2.0).abs() < 1e-10);
+    assert_eq!(gauss_fit.coefficients[1], 0.0);
+    assert_eq!(gauss_fit.std_errors[1], 0.0);
+
+    // S2b: Gamma GLM with canonical Inverse link on small positive y ~ 1e-5 (eta ~ 1e5 > 30)
+    // must converge cleanly without false separation rejection or 1e-2 initial_mu distortion.
+    let y_gamma: Vec<f64> = (0..12)
+        .map(|i| 1.0 / (8.0e4 + 1.5e4 * (firm_s2[i] as f64) + 1.2e4 * x1_s2[i]))
+        .collect();
+    let x_g1 = Mat::from_fn(12, 1, |i, _| x1_s2[i]);
+    let gamma_fit = FeGlmModel::fit(
+        &y_gamma,
+        x_g1.as_ref(),
+        &[&firm_s2],
+        &FeGlmConfig::new(GlmFamily::Gamma).with_link(GlmLink::Inverse),
+    )
+    .expect("S2b: Gamma Inverse-link GLM on small y ~ 1e-5 must converge cleanly");
+    assert!(gamma_fit.converged);
+    assert!((gamma_fit.coefficients[0] - 1.2e4).abs() / 1.2e4 < 1e-6);
+
+    // S3: Stage 2 CGZ ReLU separation must remain invariant under extreme heterogeneous positive
+    // weights (w = 1e-12 on y > 0 vs w = 1.0 on y = 0) with a non-separated interior zero.
+    let firm_cgz = vec![0, 0, 1, 1, 2, 2, 0, 1, 2, 0, 1, 2];
+    let year_cgz = vec![0, 1, 0, 1, 0, 1, 2, 2, 2, 0, 1, 2];
+    let x_cgz_col = vec![
+        0.4, -0.3, 0.9, -0.5, 0.2, 0.7, -0.8, 0.6, -0.1, 0.3, -0.4, 0.8,
+    ];
+    let z_ind = vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0];
+    let y_cgz = vec![3.0, 2.0, 5.0, 0.0, 4.0, 2.0, 6.0, 3.0, 1.0, 2.0, 0.0, 0.0];
+    let w_het: Vec<f64> = y_cgz
+        .iter()
+        .map(|&yi| if yi > 0.0 { 1e-12 } else { 1.0 })
+        .collect();
+    let x_cgz = Mat::from_fn(12, 2, |i, j| if j == 0 { x_cgz_col[i] } else { z_ind[i] });
+    let het_fit = FePoissonModel::fit(
+        &y_cgz,
+        x_cgz.as_ref(),
+        &[&firm_cgz, &year_cgz],
+        &FeGlmConfig::default()
+            .with_vcov(PanelVcovSpec::HC0)
+            .with_weights(Weights::Analytic(w_het)),
+    )
+    .expect("S3: CGZ ReLU under 1e-12 vs 1.0 positive weights");
+    assert_eq!(het_fit.n_separated_dropped, 2);
+    assert_eq!(het_fit.separated_rows, vec![10, 11]);
+    assert_eq!(het_fit.aliased, vec![false, true]);
+
+    // S4: Small-rate 1-way FePoissonModel (y ~ 2e-5 < 1e-4) must match redundant 2-way FE-null
+    // deviance and log-likelihood without 1e-4 clamping distortion.
+    let firm_s4: Vec<usize> = (0..12).map(|i| i % 3).collect();
+    let const_fe: Vec<usize> = vec![0; 12];
+    let y_small = vec![
+        1.0e-5, 2.0e-5, 3.0e-5, 1.5e-5, 2.5e-5, 2.0e-5, 1.2e-5, 2.8e-5, 2.2e-5, 1.8e-5, 2.4e-5,
+        2.6e-5,
+    ];
+    let x_s4 = Mat::from_fn(12, 1, |i, _| ((i as f64) * 1.13).cos());
+    let fit_1way = FePoissonModel::fit(
+        &y_small,
+        x_s4.as_ref(),
+        &[&firm_s4],
+        &FeGlmConfig::default(),
+    )
+    .expect("S4 1-way small-rate PPML");
+    let fit_2way_red = FePoissonModel::fit(
+        &y_small,
+        x_s4.as_ref(),
+        &[&firm_s4, &const_fe],
+        &FeGlmConfig::default(),
+    )
+    .expect("S4 redundant 2-way small-rate PPML");
+    assert!(
+        (fit_1way.fe_null_deviance - fit_2way_red.fe_null_deviance).abs() <= 1e-12,
+        "S4: 1-way vs redundant 2-way fe_null_deviance mismatch: {} vs {}",
+        fit_1way.fe_null_deviance,
+        fit_2way_red.fe_null_deviance
+    );
+    assert!(
+        (fit_1way.ll_fe_null - fit_2way_red.ll_fe_null).abs() <= 1e-12,
+        "S4: 1-way vs redundant 2-way ll_fe_null mismatch: {} vs {}",
+        fit_1way.ll_fe_null,
+        fit_2way_red.ll_fe_null
+    );
+    assert!(
+        (fit_1way.within_pseudo_r2 - fit_2way_red.within_pseudo_r2).abs() <= 1e-10,
+        "S4: 1-way vs redundant 2-way within_pseudo_r2 mismatch: {} vs {}",
+        fit_1way.within_pseudo_r2,
+        fit_2way_red.within_pseudo_r2
+    );
+    assert!(fit_1way.fe_null_deviance >= fit_1way.deviance - 1e-14);
+}
+
+#[test]
+fn adr007_fixture_b_varying_slopes_and_feglm_slopes() {
+    let mut firm = Vec::with_capacity(24);
+    let mut year = Vec::with_capacity(24);
+    let mut year_num = Vec::with_capacity(24);
+    for f in 0..4i64 {
+        for t in 0..6i64 {
+            firm.push(f);
+            year.push(t);
+            year_num.push(t as f64);
+        }
+    }
+    let x1 = vec![
+        0.8, -0.5, 1.2, -0.3, 0.4, -0.9, -1.1, 0.6, -0.2, 0.9, 0.3, -0.4, 0.5, 1.3, -0.8, 0.1,
+        -0.6, 0.7, -0.4, 0.2, 0.7, -1.0, 1.1, -0.3,
+    ];
+    let x2 = vec![
+        -0.3, 0.9, 0.2, -0.7, 1.0, -0.4, 0.6, -0.4, 1.1, -0.5, 0.1, 0.8, -0.9, 0.4, 0.8, -0.2, 0.5,
+        -0.6, 1.2, -0.6, -0.1, 0.7, -0.8, 0.3,
+    ];
+    let y_nb = vec![
+        14.0, 0.0, 28.0, 9.0, 1.0, 0.0, 0.0, 19.0, 1.0, 2.0, 22.0, 0.0, 8.0, 35.0, 0.0, 0.0, 11.0,
+        1.0, 1.0, 0.0, 25.0, 6.0, 17.0, 0.0,
+    ];
+    let z = vec![
+        1.0, -0.5, 0.8, -1.2, 0.4, -0.3, -0.7, 1.3, 0.2, -0.9, 0.6, 0.5, 0.5, -1.1, 1.4, -0.3, 0.2,
+        -0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ];
+    let tbl = Table::from_columns([
+        ("y_nb", OwnedColumn::F64(y_nb)),
+        ("x1", OwnedColumn::F64(x1)),
+        ("x2", OwnedColumn::F64(x2)),
+        ("z", OwnedColumn::F64(z)),
+        ("firm", OwnedColumn::I64(firm)),
+        ("year", OwnedColumn::I64(year)),
+        ("year_num", OwnedColumn::F64(year_num)),
+    ])
+    .expect("fixture B table");
+
+    // Fixture B1: y_nb ~ x1 + x2 | firm[z] (firm 3 all-zero z -> 0 slope DoF for firm 3).
+    let fit1 = FeOlsModel::fit_formula(
+        "y_nb ~ x1 + x2 | firm[z]",
+        &tbl.as_view(),
+        &FeOlsConfig::default(),
+    )
+    .expect("Fixture B firm[z]");
+    assert_eq!(fit1.absorbed_dof, 7);
+    assert!((fit1.df_resid - 15.0).abs() < 1e-12);
+    assert!((fit1.coefficients[0] - 10.316_630_276_002_010).abs() < 1e-10);
+    assert!((fit1.coefficients[1] - 2.342_393_930_585_009).abs() < 1e-10);
+    assert!((fit1.std_errors[0] - 4.172_108_252_349_777).abs() < 1e-10);
+    assert!((fit1.std_errors[1] - 3.759_027_335_446_767).abs() < 1e-10);
+
+    // Fixture B2: y_nb ~ x1 | firm[year_num] + year (cross-FE collinearity -> absorbed_dof = 12).
+    let fit2 = FeOlsModel::fit_formula(
+        "y_nb ~ x1 | firm[year_num] + year",
+        &tbl.as_view(),
+        &FeOlsConfig::default(),
+    )
+    .expect("Fixture B firm[year_num] + year");
+    assert_eq!(fit2.absorbed_dof, 12);
+    assert!((fit2.df_resid - 11.0).abs() < 1e-12);
+    assert!((fit2.std_errors[0] - 3.296_673_374_770_370).abs() < 1e-10);
+
+    // Varying slopes wired into FePoissonModel, FeGlmModel, FeNegBinModel!
+    let pois_s = FePoissonModel::fit_formula(
+        "y_nb ~ x1 + x2 | firm[z]",
+        &tbl.as_view(),
+        &FeGlmConfig::default(),
+    )
+    .expect("FePoissonModel firm[z]");
+    assert!(pois_s.converged);
+    assert_eq!(pois_s.absorbed_dof, 7);
+    assert!(pois_s.coefficients.iter().all(|c| c.is_finite()));
+
+    let nb_s = FeNegBinModel::fit_formula(
+        "y_nb ~ x1 + x2 | firm[z]",
+        &tbl.as_view(),
+        &FeGlmConfig::default(),
+    )
+    .expect("FeNegBinModel firm[z]");
+    assert!(nb_s.glm.converged);
+    assert_eq!(nb_s.glm.absorbed_dof, 7);
+}
+
+#[test]
+fn adr007_fixture_c_sunab_15_digit_and_refit_free_vcov() {
+    let cohorts = [0i64, 0, 2, 2, 3, 3];
+    let mut unit = Vec::with_capacity(30);
+    let mut period = Vec::with_capacity(30);
+    let mut cohort = Vec::with_capacity(30);
+    let mut unit_us = Vec::with_capacity(30);
+    for (u, &g) in cohorts.iter().enumerate() {
+        for t in 0..5i64 {
+            unit.push(u as i64);
+            unit_us.push(u);
+            period.push(t);
+            cohort.push(g);
+        }
+    }
+    let y_sa = vec![
+        1.0, 1.5, 2.1, 2.4, 3.0, 0.8, 1.2, 1.9, 2.5, 2.8, 1.2, 1.6, 4.2, 5.1, 5.9, 0.9, 1.4, 3.8,
+        4.7, 5.4, 1.1, 1.7, 2.2, 5.3, 6.2, 1.3, 1.5, 2.4, 5.0, 6.0,
+    ];
+    let tbl = Table::from_columns([
+        ("y_sa", OwnedColumn::F64(y_sa)),
+        ("unit", OwnedColumn::I64(unit)),
+        ("period", OwnedColumn::I64(period)),
+        ("cohort", OwnedColumn::I64(cohort)),
+    ])
+    .expect("fixture C table");
+
+    let crv1 = PanelVcovSpec::OneWayCluster {
+        clusters: unit_us,
+        small_sample_correction: true,
+    };
+    let fit_crv = FeOlsModel::fit_formula(
+        "y_sa ~ sunab(cohort, period, ref_p = -1, ref_c = 0) | unit + period",
+        &tbl.as_view(),
+        &FeOlsConfig {
+            vcov: crv1.clone(),
+            ..FeOlsConfig::default()
+        },
+    )
+    .expect("Fixture C sunab CRV1");
+
+    let expected_est = [0.0, -0.025, 2.125, 2.6, 2.6];
+    let expected_se = [
+        0.0,
+        0.104_283_268_073_071,
+        0.169_666_628_144_377,
+        0.151_754_445_617_602,
+        0.159_963_231_069_260,
+    ];
+    assert_eq!(fit_crv.coefficients.len(), 5);
+    assert_eq!(
+        fit_crv.col_names,
+        vec![
+            "period::-3",
+            "period::-2",
+            "period::0",
+            "period::1",
+            "period::2"
+        ]
+    );
+    for (j, (&e, &s)) in expected_est.iter().zip(expected_se.iter()).enumerate() {
+        assert!(
+            (fit_crv.coefficients[j] - e).abs() < 1e-11,
+            "sunab est[{j}]: got {}, expected {e}",
+            fit_crv.coefficients[j]
+        );
+        if s == 0.0 {
+            assert!(
+                fit_crv.vcov[(j, j)].abs() < 1e-15 && fit_crv.std_errors[j] < 1e-8,
+                "sunab zero-var[{j}]: var={}, se={}",
+                fit_crv.vcov[(j, j)],
+                fit_crv.std_errors[j]
+            );
+        } else {
+            assert!(
+                (fit_crv.std_errors[j] - s).abs() < 1e-11,
+                "sunab se[{j}]: got {}, expected {s}",
+                fit_crv.std_errors[j]
+            );
+        }
+    }
+
+    // Refit-free `.with_vcov()` reproduces exact 15-digit Fixture C CRV1 SEs!
+    let fit_iid = FeOlsModel::fit_formula(
+        "y_sa ~ sunab(cohort, period, ref_p = -1, ref_c = 0) | unit + period",
+        &tbl.as_view(),
+        &FeOlsConfig::default(),
+    )
+    .expect("Fixture C sunab IID");
+    let fit_re = fit_iid
+        .with_vcov(&crv1)
+        .expect("refit-free sunab with_vcov");
+    for j in 0..5 {
+        assert!((fit_re.coefficients[j] - fit_crv.coefficients[j]).abs() < 1e-14);
+        assert!((fit_re.std_errors[j] - fit_crv.std_errors[j]).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn adr007_fixest_multi_i4_bit_identity_and_etable() {
+    use crate::{MultiSplitMode, feols_multi};
+    use so_core::TableFormat;
+
+    let mut rng = SoRng::seed(2026);
+    let n = 120usize;
+    let mut f1 = Vec::with_capacity(n);
+    let mut f2 = Vec::with_capacity(n);
+    let mut grp = Vec::with_capacity(n);
+    let mut x1 = Vec::with_capacity(n);
+    let mut x2 = Vec::with_capacity(n);
+    let mut x3 = Vec::with_capacity(n);
+    let mut y1 = Vec::with_capacity(n);
+    let mut y2 = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = (i % 10) as i64;
+        let b = (i / 10 % 6) as i64;
+        let g = (i % 2) as i64;
+        f1.push(a);
+        f2.push(b);
+        grp.push(g);
+        let v1 = rng.standard_normal();
+        let v2 = rng.standard_normal();
+        let v3 = rng.standard_normal();
+        x1.push(v1);
+        x2.push(v2);
+        x3.push(v3);
+        y1.push(
+            0.4 * (a as f64) - 0.3 * (b as f64) + 1.5 * v1 - 0.7 * v2
+                + 0.5 * v3
+                + 0.3 * rng.standard_normal(),
+        );
+        y2.push(
+            -0.2 * (a as f64) + 0.6 * (b as f64) - 0.9 * v1 + 1.1 * v2 - 0.4 * v3
+                + 0.3 * rng.standard_normal(),
+        );
+    }
+    // Inject ragged per-column NaNs for MissingPolicy::Omit bucket-identity test!
+    y2[3] = f64::NAN;
+    x2[7] = f64::NAN;
+    x3[11] = f64::NAN;
+    x3[65] = f64::NAN;
+
+    let tbl = Table::from_columns([
+        ("y1", OwnedColumn::F64(y1)),
+        ("y2", OwnedColumn::F64(y2)),
+        ("x1", OwnedColumn::F64(x1)),
+        ("x2", OwnedColumn::F64(x2)),
+        ("x3", OwnedColumn::F64(x3)),
+        ("f1", OwnedColumn::I64(f1)),
+        ("f2", OwnedColumn::I64(f2)),
+        ("grp", OwnedColumn::I64(grp)),
+    ])
+    .expect("multi table");
+
+    let cfg = FeOlsConfig {
+        missing: MissingPolicy::Omit,
+        vcov: PanelVcovSpec::HC1,
+        ..FeOlsConfig::default()
+    };
+    let multi = feols_multi(
+        "y1 + y2 ~ x1 + sw0(x2, x3) | csw0(f1, f2)",
+        &tbl.as_view(),
+        &cfg,
+        &MultiSplitMode::FSplit("grp".to_owned()),
+    )
+    .expect("feols_multi");
+
+    // 3 splits (Full sample, grp==0, grp==1) * 3 FE branches * 2 LHS * 3 RHS = 54 models.
+    assert_eq!(multi.len(), 54);
+    let md = multi
+        .etable(TableFormat::Markdown)
+        .expect("etable markdown");
+    assert!(md.contains("Full sample"));
+
+    // Verify exact < 1e-14 parity with standalone FeOlsModel::fit_formula on full-sample slice (first 18 models).
+    for idx in 0..18 {
+        let standalone = FeOlsModel::fit_formula(&multi.formulas[idx], &tbl.as_view(), &cfg)
+            .expect("standalone fit");
+        let mf = &multi.fits[idx];
+        assert_eq!(mf.n_obs, standalone.n_obs);
+        assert_eq!(mf.absorbed_dof, standalone.absorbed_dof);
+        for (&a, &b) in mf.coefficients.iter().zip(standalone.coefficients.iter()) {
+            assert!(
+                (a - b).abs() < 1e-14,
+                "model {idx} coef mismatch: {a} vs {b}"
+            );
+        }
+        for (&a, &b) in mf.std_errors.iter().zip(standalone.std_errors.iter()) {
+            assert!((a - b).abs() < 1e-14, "model {idx} se mismatch: {a} vs {b}");
+        }
+    }
+}
+
+#[test]
+fn adr007_feglm_fenegbin_single_index_predictor_and_hypothesis_target() {
+    use so_infer::{
+        HypothesisOptions, PostOptions, PredictScale, SlopeKind, avg_slopes, hypotheses,
+    };
+
+    let mut firm = Vec::with_capacity(24);
+    let mut year = Vec::with_capacity(24);
+    for f in 0..4i64 {
+        for t in 0..6i64 {
+            firm.push(f);
+            year.push(t);
+        }
+    }
+    let x1 = vec![
+        0.8, -0.5, 1.2, -0.3, 0.4, -0.9, -1.1, 0.6, -0.2, 0.9, 0.3, -0.4, 0.5, 1.3, -0.8, 0.1,
+        -0.6, 0.7, -0.4, 0.2, 0.7, -1.0, 1.1, -0.3,
+    ];
+    let x2 = vec![
+        -0.3, 0.9, 0.2, -0.7, 1.0, -0.4, 0.6, -0.4, 1.1, -0.5, 0.1, 0.8, -0.9, 0.4, 0.8, -0.2, 0.5,
+        -0.6, 1.2, -0.6, -0.1, 0.7, -0.8, 0.3,
+    ];
+    let y_nb = vec![
+        14.0, 0.0, 28.0, 9.0, 1.0, 0.0, 0.0, 19.0, 1.0, 2.0, 22.0, 0.0, 8.0, 35.0, 0.0, 0.0, 11.0,
+        1.0, 1.0, 0.0, 25.0, 6.0, 17.0, 0.0,
+    ];
+    let tbl = Table::from_columns([
+        ("y_nb", OwnedColumn::F64(y_nb)),
+        ("x1", OwnedColumn::F64(x1)),
+        ("x2", OwnedColumn::F64(x2)),
+        ("firm", OwnedColumn::I64(firm)),
+        ("year", OwnedColumn::I64(year)),
+    ])
+    .expect("post table");
+
+    let pois = FePoissonModel::fit_formula(
+        "y_nb ~ x1 + x2 | firm + year",
+        &tbl.as_view(),
+        &FeGlmConfig::default(),
+    )
+    .expect("pois formula");
+    let nb = FeNegBinModel::fit_formula(
+        "y_nb ~ x1 + x2 | firm + year",
+        &tbl.as_view(),
+        &FeGlmConfig::default(),
+    )
+    .expect("nb formula");
+
+    // ADR-006 §3: absorbed_dof > 0 MUST refuse PredictScale::Response!
+    let resp_opts = PostOptions {
+        scale: PredictScale::Response,
+        ..PostOptions::default()
+    };
+    assert!(matches!(
+        avg_slopes(&pois, &tbl.as_view(), "x1", SlopeKind::DyDx, &resp_opts),
+        Err(SoError::UnsupportedOperation(_))
+    ));
+    assert!(matches!(
+        avg_slopes(&nb, &tbl.as_view(), "x1", SlopeKind::DyDx, &resp_opts),
+        Err(SoError::UnsupportedOperation(_))
+    ));
+
+    // PredictScale::Link succeeds and exact slope equals beta_x1!
+    let link_opts = PostOptions {
+        scale: PredictScale::Link,
+        ..PostOptions::default()
+    };
+    let s_pois = avg_slopes(&pois, &tbl.as_view(), "x1", SlopeKind::DyDx, &link_opts)
+        .expect("pois link slope");
+    assert!((s_pois.rows[0].estimate - pois.coefficients[0]).abs() < 1e-12);
+    let s_nb =
+        avg_slopes(&nb, &tbl.as_view(), "x1", SlopeKind::DyDx, &link_opts).expect("nb link slope");
+    assert!((s_nb.rows[0].estimate - nb.glm.coefficients[0]).abs() < 1e-12);
+
+    // HypothesisTarget works on both FeGlmFit and FeNegBinFit!
+    let h_pois =
+        hypotheses(&pois, &["x1 - x2 = 0"], &HypothesisOptions::default()).expect("hyp pois");
+    assert!(
+        (h_pois.rows[0].estimate - (pois.coefficients[0] - pois.coefficients[1])).abs() < 1e-12
+    );
+    let h_nb = hypotheses(&nb, &["x1 = 0"], &HypothesisOptions::default()).expect("hyp nb");
+    assert!((h_nb.rows[0].estimate - nb.glm.coefficients[0]).abs() < 1e-12);
+
+    // Unabsorbed (absorbed_dof == 0) permits PredictScale::Response!
+    let pois_no_fe =
+        FePoissonModel::fit_formula("y_nb ~ x1 + x2", &tbl.as_view(), &FeGlmConfig::default())
+            .expect("pois no fe");
+    let s_resp = avg_slopes(
+        &pois_no_fe,
+        &tbl.as_view(),
+        "x1",
+        SlopeKind::DyDx,
+        &resp_opts,
+    )
+    .expect("pois resp slope");
+    assert!(s_resp.rows[0].estimate.is_finite() && s_resp.rows[0].std_error > 0.0);
+}
+
+#[test]
+fn adr007_phase_c_r1_s1_varying_slope_null_deviance_cluster_ssc_and_loco_cr0() {
+    use so_infer::{InferenceRequest, InferenceVcov, Sample};
+
+    // S1a: 1-way fe_null_deviance & within_pseudo_r2 honor fe[z] and fe[[z]].
+    let mut rng = SoRng::seed(12345);
+    let n_f = 4usize;
+    let n_t = 6usize;
+    let n = n_f * n_t;
+    let mut firm = Vec::with_capacity(n);
+    let mut z = Vec::with_capacity(n);
+    let mut x_tiny = Vec::with_capacity(n);
+    let mut y_vz = Vec::with_capacity(n);
+    let mut y_so = Vec::with_capacity(n);
+    for f in 0..n_f {
+        for t in 0..n_t {
+            let zv = -1.0 + 2.0 * (t as f64) / ((n_t - 1) as f64);
+            firm.push(f as i64);
+            z.push(zv);
+            x_tiny.push(1e-8 * rng.standard_normal());
+            let eta = 0.5 + 0.4 * (f as f64) + 0.6 * ((f as f64) - 1.5) * zv;
+            y_vz.push(eta.exp().round());
+            y_so.push((1.5 * (f as f64)).exp().round());
+        }
+    }
+    let tbl_vz = Table::from_columns([
+        ("y", OwnedColumn::F64(y_vz)),
+        ("x_tiny", OwnedColumn::F64(x_tiny.clone())),
+        ("firm", OwnedColumn::I64(firm.clone())),
+        ("z", OwnedColumn::F64(z.clone())),
+    ])
+    .expect("tbl_vz");
+    let fit_vz = FePoissonModel::fit_formula(
+        "y ~ x_tiny | firm[z]",
+        &tbl_vz.as_view(),
+        &FeGlmConfig::default(),
+    )
+    .expect("fit_vz");
+    // Independent full-dummy FE-only GLM (`y ~ 0 + C(firm) + C(firm):z`) oracle:
+    let fit_vz_null_ref = FePoissonModel::fit_formula(
+        "y ~ 0 + C(firm) + C(firm):z",
+        &tbl_vz.as_view(),
+        &FeGlmConfig::default(),
+    )
+    .expect("fit_vz_null_ref");
+    assert!(
+        (fit_vz.fe_null_deviance - fit_vz_null_ref.deviance).abs() < 1e-8,
+        "1-way firm[z] fe_null_deviance ({}) must match exact FE-only MLE deviance ({})",
+        fit_vz.fe_null_deviance,
+        fit_vz_null_ref.deviance
+    );
+    let expected_r2_vz = 1.0 - fit_vz.log_likelihood / fit_vz_null_ref.log_likelihood;
+    assert!(
+        (fit_vz.within_pseudo_r2 - expected_r2_vz).abs() < 1e-8,
+        "1-way firm[z] within_pseudo_r2 ({}) must match exact FE-only oracle ({expected_r2_vz})",
+        fit_vz.within_pseudo_r2
+    );
+
+    let tbl_so = Table::from_columns([
+        ("y", OwnedColumn::F64(y_so)),
+        ("x_tiny", OwnedColumn::F64(x_tiny)),
+        ("firm", OwnedColumn::I64(firm.clone())),
+        ("z", OwnedColumn::F64(z.clone())),
+    ])
+    .expect("tbl_so");
+    let fit_so = FePoissonModel::fit_formula(
+        "y ~ 0 + x_tiny | firm[[z]]",
+        &tbl_so.as_view(),
+        &FeGlmConfig::default(),
+    )
+    .expect("fit_so");
+    let fit_so_null_ref = FePoissonModel::fit_formula(
+        "y ~ 0 + C(firm):z",
+        &tbl_so.as_view(),
+        &FeGlmConfig::default(),
+    )
+    .expect("fit_so_null_ref");
+    assert!(
+        (fit_so.fe_null_deviance - fit_so_null_ref.deviance).abs() < 1e-6,
+        "1-way slope-only firm[[z]] fe_null_deviance ({}) must match exact slope-only MLE deviance ({})",
+        fit_so.fe_null_deviance,
+        fit_so_null_ref.deviance
+    );
+    assert!(
+        fit_so.within_pseudo_r2 >= -1e-6,
+        "1-way slope-only within_pseudo_r2 must not be negative, got {}",
+        fit_so.within_pseudo_r2
+    );
+
+    // S1b: Cluster SSC retains within-cluster varying-slope DoF in FeOls and FeGlm.
+    let firm_u: Vec<usize> = firm.iter().map(|&v| v as usize).collect();
+    let x1: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.7).sin()).collect();
+    let y_lin: Vec<f64> = (0..n)
+        .map(|i| {
+            0.5 * (firm[i] as f64)
+                + (0.3 * (firm[i] as f64) - 0.2) * z[i]
+                + 1.4 * x1[i]
+                + 0.2 * rng.standard_normal()
+        })
+        .collect();
+    let tbl_ssc = Table::from_columns([
+        ("y", OwnedColumn::F64(y_lin)),
+        ("x1", OwnedColumn::F64(x1.clone())),
+        ("firm", OwnedColumn::I64(firm.clone())),
+        ("z", OwnedColumn::F64(z.clone())),
+    ])
+    .expect("tbl_ssc");
+    let cl_vcov = PanelVcovSpec::OneWayCluster {
+        clusters: firm_u.clone(),
+        small_sample_correction: true,
+    };
+    let ols_adj = FeOlsModel::fit_formula(
+        "y ~ x1 | firm[z]",
+        &tbl_ssc.as_view(),
+        &FeOlsConfig {
+            vcov: cl_vcov.clone(),
+            nested_fe_dof_adjust: true,
+            ..FeOlsConfig::default()
+        },
+    )
+    .expect("ols_adj");
+    let ols_noadj = FeOlsModel::fit_formula(
+        "y ~ x1 | firm[z]",
+        &tbl_ssc.as_view(),
+        &FeOlsConfig {
+            vcov: cl_vcov.clone(),
+            nested_fe_dof_adjust: false,
+            ..FeOlsConfig::default()
+        },
+    )
+    .expect("ols_noadj");
+    // N=24, rank=1, K_int=4, K_slope=4 -> df_adj=19, df_noadj=15 -> var_ratio = 15/19.
+    let var_ratio = (ols_adj.std_errors[0] / ols_noadj.std_errors[0]).powi(2);
+    assert!(
+        (var_ratio - 15.0 / 19.0).abs() < 1e-12,
+        "expected CRV1 variance ratio 15/19, got {var_ratio}"
+    );
+    // Slope-only firm[[z]]: zero intercepts nested in clusters -> adj == noadj identically.
+    let ols_so_adj = FeOlsModel::fit_formula(
+        "y ~ 0 + x1 | firm[[z]]",
+        &tbl_ssc.as_view(),
+        &FeOlsConfig {
+            vcov: cl_vcov.clone(),
+            nested_fe_dof_adjust: true,
+            ..FeOlsConfig::default()
+        },
+    )
+    .expect("ols_so_adj");
+    let ols_so_noadj = FeOlsModel::fit_formula(
+        "y ~ 0 + x1 | firm[[z]]",
+        &tbl_ssc.as_view(),
+        &FeOlsConfig {
+            vcov: cl_vcov.clone(),
+            nested_fe_dof_adjust: false,
+            ..FeOlsConfig::default()
+        },
+    )
+    .expect("ols_so_noadj");
+    assert!((ols_so_adj.std_errors[0] - ols_so_noadj.std_errors[0]).abs() < 1e-13);
+
+    // FePoisson cluster SSC with firm[z] clustered by firm:
+    let y_cnt: Vec<f64> = (0..n)
+        .map(|i| {
+            (0.8 + 0.3 * (firm[i] as f64) + 0.4 * z[i] + 0.5 * x1[i])
+                .exp()
+                .round()
+        })
+        .collect();
+    let tbl_pois = Table::from_columns([
+        ("y", OwnedColumn::F64(y_cnt)),
+        ("x1", OwnedColumn::F64(x1)),
+        ("firm", OwnedColumn::I64(firm)),
+        ("z", OwnedColumn::F64(z)),
+    ])
+    .expect("tbl_pois");
+    let pois_adj = FePoissonModel::fit_formula(
+        "y ~ x1 | firm[z]",
+        &tbl_pois.as_view(),
+        &FeGlmConfig {
+            vcov: cl_vcov.clone(),
+            nested_fe_dof_adjust: true,
+            ..FeGlmConfig::default()
+        },
+    )
+    .expect("pois_adj");
+    let pois_noadj = FePoissonModel::fit_formula(
+        "y ~ x1 | firm[z]",
+        &tbl_pois.as_view(),
+        &FeGlmConfig {
+            vcov: cl_vcov,
+            nested_fe_dof_adjust: false,
+            ..FeGlmConfig::default()
+        },
+    )
+    .expect("pois_noadj");
+    let p_ratio = (pois_adj.std_errors[0] / pois_noadj.std_errors[0]).powi(2);
+    assert!(
+        (p_ratio - 15.0 / 19.0).abs() < 1e-12,
+        "expected FePoisson CRV1 variance ratio 15/19, got {p_ratio}"
+    );
+
+    // S1c: LOCO CR0 detects single-cluster regressor under crossed varying slope `year[z]`.
+    let n_cl = 6usize;
+    let n_yr = 4usize;
+    let n_loco = n_cl * n_yr;
+    let mut unit_id = Vec::with_capacity(n_loco);
+    let mut cl_id = Vec::with_capacity(n_loco);
+    let mut yr_id = Vec::with_capacity(n_loco);
+    let mut z_loco = Vec::with_capacity(n_loco);
+    let mut x_loco = Vec::with_capacity(n_loco);
+    let mut y_loco = Vec::with_capacity(n_loco);
+    for c in 0..n_cl {
+        for t in 0..n_yr {
+            let idx = (c * n_yr + t) as i64;
+            unit_id.push(idx);
+            cl_id.push(c as i64);
+            yr_id.push(t as i64);
+            let zv = 0.3 * (c as f64) - 0.5 * (t as f64) + ((idx as f64) * 1.1).cos();
+            // On all clusters c > 0, x == z (lies inside col(year[z])); only cluster c == 0 identifies x!
+            let xv = if c == 0 {
+                zv + 2.0 * ((t as f64) - 1.5)
+            } else {
+                zv
+            };
+            z_loco.push(zv);
+            x_loco.push(xv);
+            y_loco.push(0.5 * (t as f64) + 0.7 * zv + 1.5 * xv + 0.1 * rng.standard_normal());
+        }
+    }
+    let tbl_loco = Table::from_columns([
+        ("unit", OwnedColumn::I64(unit_id.clone())),
+        ("year", OwnedColumn::I64(yr_id)),
+        ("z", OwnedColumn::F64(z_loco)),
+        ("x", OwnedColumn::F64(x_loco)),
+        ("y", OwnedColumn::F64(y_loco)),
+    ])
+    .expect("tbl_loco");
+    let sample = Sample::new(&unit_id, Some(&cl_id)).expect("sample");
+    let rows = sample.rows();
+    let est = FeOlsModel::estimate_formula(
+        &rows,
+        "y ~ x | year[z]",
+        &tbl_loco.as_view(),
+        "unit",
+        "x",
+        &FeOlsConfig::default(),
+    )
+    .expect("estimate_formula with crossed year[z]");
+    assert!(
+        matches!(
+            est.infer(&InferenceRequest::new(InferenceVcov::Cr0)),
+            Err(SoError::InsufficientObservations { .. })
+        ),
+        "LOCO CR0 must reject single-cluster identification under crossed year[z]"
+    );
+}
+
+#[test]
+fn adr007_phase_c_r1_s2_sunab_identifiability_and_post_guards() {
+    use so_infer::{
+        HypothesisOptions, HypothesisTarget, PostOptions, PredictScale, Sample, SlopeKind,
+        hypotheses, predictions, slopes,
+    };
+
+    // Fixture C staggered panel
+    let units = [0i64, 1, 2, 3, 4, 5];
+    let cohorts = [0i64, 0, 2, 2, 3, 3];
+    let periods = [0i64, 1, 2, 3, 4];
+    let n = units.len() * periods.len();
+    let mut unit_col = Vec::with_capacity(n);
+    let mut cohort_col = Vec::with_capacity(n);
+    let mut period_col = Vec::with_capacity(n);
+    let mut period_f = Vec::with_capacity(n);
+    let mut x1 = Vec::with_capacity(n);
+    let mut y_sa = Vec::with_capacity(n);
+    for (u_idx, (&u, &g)) in units.iter().zip(cohorts.iter()).enumerate() {
+        for &t in &periods {
+            unit_col.push(u);
+            cohort_col.push(g);
+            period_col.push(t);
+            period_f.push(t as f64);
+            let idx = (u_idx * periods.len() + (t as usize)) as f64;
+            x1.push(idx.sin());
+            let treat = if g > 0 && t >= g {
+                2.0 + 0.5 * ((t - g) as f64)
+            } else {
+                0.0
+            };
+            y_sa.push(0.5 * (u as f64) + 0.3 * (t as f64) + treat + 0.05 * idx.cos());
+        }
+    }
+    let tbl_sa = Table::from_columns([
+        ("y_sa", OwnedColumn::F64(y_sa)),
+        ("unit", OwnedColumn::I64(unit_col.clone())),
+        ("cohort", OwnedColumn::I64(cohort_col)),
+        ("period", OwnedColumn::I64(period_col)),
+        ("period_f", OwnedColumn::F64(period_f)),
+        ("x1", OwnedColumn::F64(x1.clone())),
+        ("x_dup", OwnedColumn::F64(x1)),
+    ])
+    .expect("tbl_sa");
+
+    // S2a: Collinear stage-1 sunab cells under unit[period_f] + period -> SingularMatrix.
+    assert!(matches!(
+        FeOlsModel::fit_formula(
+            "y_sa ~ sunab(cohort, period, ref_p = -1, ref_c = 0) | unit[period_f] + period",
+            &tbl_sa.as_view(),
+            &FeOlsConfig::default(),
+        ),
+        Err(SoError::SingularMatrix(_))
+    ));
+
+    // S2b: Aliased control alongside full-rank sunab -> is_full_rank() == false & hypotheses refused.
+    let fit_sa_dup = FeOlsModel::fit_formula(
+        "y_sa ~ sunab(cohort, period, ref_p = -1, ref_c = 0) + x1 + x_dup | unit + period",
+        &tbl_sa.as_view(),
+        &FeOlsConfig::default(),
+    )
+    .expect("fit_sa_dup");
+    assert!(!fit_sa_dup.is_full_rank());
+    assert!(
+        hypotheses(
+            &fit_sa_dup,
+            &["x1 - x_dup = 0"],
+            &HypothesisOptions::default()
+        )
+        .is_err()
+    );
+
+    // S2c: SingleIndexPredictor and estimate_formula refuse sunab with UnsupportedOperation.
+    let fit_sa = FeOlsModel::fit_formula(
+        "y_sa ~ sunab(cohort, period, ref_p = -1, ref_c = 0) | unit + period",
+        &tbl_sa.as_view(),
+        &FeOlsConfig::default(),
+    )
+    .expect("fit_sa");
+    assert!(fit_sa.is_full_rank());
+    let link_opts = PostOptions {
+        scale: PredictScale::Link,
+        ..PostOptions::default()
+    };
+    assert!(matches!(
+        predictions(&fit_sa, &tbl_sa.as_view(), &link_opts),
+        Err(SoError::UnsupportedOperation(_))
+    ));
+    assert!(matches!(
+        slopes(
+            &fit_sa,
+            &tbl_sa.as_view(),
+            "period",
+            SlopeKind::DyDx,
+            &link_opts
+        ),
+        Err(SoError::UnsupportedOperation(_))
+    ));
+
+    let row_ids: Vec<i64> = (0..n as i64).collect();
+    let sample = Sample::new(&row_ids, None).expect("sample");
+    let rows = sample.rows();
+    let tbl_est = Table::from_columns([
+        ("row_id", OwnedColumn::I64(row_ids)),
+        ("y_sa", OwnedColumn::F64(vec![1.0; n])),
+        ("unit", OwnedColumn::I64(unit_col)),
+        ("cohort", OwnedColumn::I64(vec![0; n])),
+        ("period", OwnedColumn::I64(vec![0; n])),
+    ])
+    .expect("tbl_est");
+    // Using tbl_sa directly with unique row_id:
+    let mut cols_est = vec![("row_id", OwnedColumn::I64((0..n as i64).collect()))];
+    for name in ["y_sa", "unit", "cohort", "period"] {
+        let col = tbl_sa.as_view().column(name).expect("col");
+        let owned = match col {
+            so_core::ColumnView::F64(s) => OwnedColumn::F64(s.to_vec()),
+            so_core::ColumnView::I64(s) => OwnedColumn::I64(s.to_vec()),
+            _ => unreachable!(),
+        };
+        cols_est.push((name, owned));
+    }
+    let _ = tbl_est;
+    let tbl_sa_est = Table::from_columns(cols_est).expect("tbl_sa_est");
+    assert!(matches!(
+        FeOlsModel::estimate_formula(
+            &rows,
+            "y_sa ~ sunab(cohort, period, ref_p = -1, ref_c = 0) | unit + period",
+            &tbl_sa_est.as_view(),
+            "row_id",
+            "period::0",
+            &FeOlsConfig::default(),
+        ),
+        Err(SoError::UnsupportedOperation(_))
+    ));
+
+    // S2c: slopes() wrt variable entering absorbed firm[z] refuses on FeOls, FeGlm, FeNegBin.
+    let n_vs = 24usize;
+    let firm: Vec<i64> = (0..n_vs).map(|i| (i / 6) as i64).collect();
+    let z: Vec<f64> = (0..n_vs)
+        .map(|i| -1.0 + 2.0 * ((i % 6) as f64) / 5.0)
+        .collect();
+    let xv: Vec<f64> = (0..n_vs).map(|i| ((i as f64) * 0.9).sin()).collect();
+    let yv: Vec<f64> = (0..n_vs)
+        .map(|i| {
+            (1.0 + 0.3 * (firm[i] as f64) + 0.4 * z[i] + 0.5 * xv[i] + 0.2 * z[i] * z[i])
+                .exp()
+                .round()
+        })
+        .collect();
+    let tbl_vs = Table::from_columns([
+        ("y", OwnedColumn::F64(yv)),
+        ("x", OwnedColumn::F64(xv)),
+        ("z", OwnedColumn::F64(z)),
+        ("firm", OwnedColumn::I64(firm)),
+    ])
+    .expect("tbl_vs");
+    let f_ols = FeOlsModel::fit_formula(
+        "y ~ x + I(z^2) | firm[z]",
+        &tbl_vs.as_view(),
+        &FeOlsConfig::default(),
+    )
+    .expect("f_ols");
+    let f_pois = FePoissonModel::fit_formula(
+        "y ~ x + I(z^2) | firm[z]",
+        &tbl_vs.as_view(),
+        &FeGlmConfig::default(),
+    )
+    .expect("f_pois");
+    let f_nb = FeNegBinModel::fit_formula(
+        "y ~ x + I(z^2) | firm[z]",
+        &tbl_vs.as_view(),
+        &FeGlmConfig::default(),
+    )
+    .expect("f_nb");
+    assert!(matches!(
+        slopes(&f_ols, &tbl_vs.as_view(), "z", SlopeKind::DyDx, &link_opts),
+        Err(SoError::UnsupportedOperation(_))
+    ));
+    assert!(matches!(
+        slopes(&f_pois, &tbl_vs.as_view(), "z", SlopeKind::DyDx, &link_opts),
+        Err(SoError::UnsupportedOperation(_))
+    ));
+    assert!(matches!(
+        slopes(&f_nb, &tbl_vs.as_view(), "z", SlopeKind::DyDx, &link_opts),
+        Err(SoError::UnsupportedOperation(_))
+    ));
+    assert!(slopes(&f_ols, &tbl_vs.as_view(), "x", SlopeKind::DyDx, &link_opts).is_ok());
+}
+
+#[test]
+fn adr007_phase_c_r1_s3_multi_split_missing_hac_and_parse_multi_offset() {
+    use crate::{MultiSplitMode, feols_multi, fepois_multi};
+    use so_core::HacKernel;
+    use so_formula::Formula;
+
+    // S3a: MissingPolicy::Raise rejects NaN in F64 split column and code < 0 in Categorical split column.
+    let n = 10usize;
+    let y: Vec<f64> = (0..n).map(|i| 1.0 + 0.5 * (i as f64)).collect();
+    let x: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.7).sin()).collect();
+    let grp_f = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, f64::NAN, f64::NAN];
+    let grp_cat_codes = vec![0i32, 0, 0, 0, 1, 1, 1, 1, -1, -1];
+    let tbl_nan = Table::from_columns([
+        ("y", OwnedColumn::F64(y)),
+        ("x", OwnedColumn::F64(x)),
+        ("grp_f", OwnedColumn::F64(grp_f)),
+        (
+            "grp_cat",
+            OwnedColumn::Categorical {
+                codes: grp_cat_codes,
+                levels: vec!["a".to_owned(), "b".to_owned()],
+            },
+        ),
+    ])
+    .expect("tbl_nan");
+    let cfg_raise = FeOlsConfig {
+        missing: MissingPolicy::Raise,
+        ..FeOlsConfig::default()
+    };
+    for mode in [
+        MultiSplitMode::Split("grp_f".to_owned()),
+        MultiSplitMode::FSplit("grp_f".to_owned()),
+        MultiSplitMode::Split("grp_cat".to_owned()),
+        MultiSplitMode::FSplit("grp_cat".to_owned()),
+    ] {
+        assert!(matches!(
+            feols_multi("y ~ x", &tbl_nan.as_view(), &cfg_raise, &mode),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+    }
+
+    // S3b: HAC rejected on interleaved / non-contiguous split slices for both feols_multi and fepois_multi.
+    let n_int = 20usize;
+    let tbl_int = Table::from_columns([
+        (
+            "y",
+            OwnedColumn::F64((0..n_int).map(|i| 1.0 + (i as f64).sin()).collect()),
+        ),
+        (
+            "y_cnt",
+            OwnedColumn::F64((0..n_int).map(|i| ((i % 5) + 1) as f64).collect()),
+        ),
+        (
+            "x",
+            OwnedColumn::F64((0..n_int).map(|i| (i as f64 * 0.4).cos()).collect()),
+        ),
+        (
+            "grp",
+            OwnedColumn::I64((0..n_int).map(|i| (i % 2) as i64).collect()),
+        ),
+    ])
+    .expect("tbl_int");
+    let hac_spec = PanelVcovSpec::Hac {
+        kernel: HacKernel::Bartlett,
+        lags: Some(2),
+    };
+    assert!(matches!(
+        feols_multi(
+            "y ~ x",
+            &tbl_int.as_view(),
+            &FeOlsConfig {
+                vcov: hac_spec.clone(),
+                ..FeOlsConfig::default()
+            },
+            &MultiSplitMode::Split("grp".to_owned()),
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        fepois_multi(
+            "y_cnt ~ x",
+            &tbl_int.as_view(),
+            &FeGlmConfig {
+                vcov: hac_spec,
+                ..FeGlmConfig::default()
+            },
+            &MultiSplitMode::Split("grp".to_owned()),
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+
+    // S3c: parse_multi preserves offset(...) and random_effects in expanded raw formula strings.
+    let multi_off = Formula::parse_multi("y ~ x1 + sw0(x2) + offset(off) | f").expect("multi_off");
+    let raw_strs: Vec<&str> = multi_off
+        .specs
+        .iter()
+        .map(|s| s.formula.raw.as_str())
+        .collect();
+    assert_eq!(
+        raw_strs,
+        vec!["y ~ x1 + offset(off) | f", "y ~ x1 + x2 + offset(off) | f"]
+    );
+    for spec in &multi_off.specs {
+        let reparsed = Formula::parse(&spec.formula.raw).expect("reparse expanded offset formula");
+        assert_eq!(reparsed.offsets, spec.formula.offsets);
+    }
+
+    let multi_re = Formula::parse_multi("y ~ x1 + sw0(x2) + (1 | grp)").expect("multi_re");
+    for spec in &multi_re.specs {
+        assert!(spec.formula.raw.contains("(1 | grp)"));
+        let reparsed = Formula::parse(&spec.formula.raw).expect("reparse expanded RE formula");
+        assert_eq!(reparsed.random_effects, spec.formula.random_effects);
+    }
+}
+
+#[test]
+fn adr007_phase_c_r2_s1_nan_weights_omit_and_s2_comparisons_absorbed_fe() {
+    use crate::{MultiSplitMode, feols_multi, fepois_multi};
+    use so_core::Weights;
+    use so_infer::{
+        ContrastKind, PostOptions, PredictScale, VariableShift, avg_comparisons, comparisons,
+    };
+
+    // R2-S1: NaN in weights under MissingPolicy::Omit in unsplit & split feols_multi / fepois_multi.
+    let n = 24usize;
+    let firm: Vec<i64> = (0..n).map(|i| (i / 6) as i64).collect();
+    let grp: Vec<i64> = (0..n).map(|i| if i < 12 { 0 } else { 1 }).collect();
+    let z: Vec<f64> = (0..n)
+        .map(|i| -1.0 + 2.0 * ((i % 6) as f64) / 5.0)
+        .collect();
+    let x: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.85).sin()).collect();
+    let y: Vec<f64> = (0..n)
+        .map(|i| {
+            (0.9 + 0.25 * (firm[i] as f64) + 0.35 * z[i] + 0.6 * x[i] + 0.2 * z[i] * z[i])
+                .exp()
+                .round()
+        })
+        .collect();
+    let mut w_nan: Vec<f64> = (0..n).map(|i| 1.0 + 0.1 * ((i % 4) as f64)).collect();
+    w_nan[1] = f64::NAN;
+    w_nan[14] = f64::NAN;
+
+    let tbl = Table::from_columns([
+        ("y", OwnedColumn::F64(y)),
+        ("x", OwnedColumn::F64(x)),
+        ("z", OwnedColumn::F64(z)),
+        ("firm", OwnedColumn::I64(firm)),
+        ("grp", OwnedColumn::I64(grp)),
+    ])
+    .expect("r2 tbl");
+
+    let ols_cfg = FeOlsConfig {
+        vcov: PanelVcovSpec::HC1,
+        weights: Weights::Analytic(w_nan.clone()),
+        missing: MissingPolicy::Omit,
+        ..FeOlsConfig::default()
+    };
+    let m_unsplit = feols_multi(
+        "y ~ x | firm",
+        &tbl.as_view(),
+        &ols_cfg,
+        &MultiSplitMode::None,
+    )
+    .expect("unsplit feols_multi with NaN weights under Omit");
+    let s_ols = FeOlsModel::fit_formula("y ~ x | firm", &tbl.as_view(), &ols_cfg)
+        .expect("standalone FeOls with NaN weights under Omit");
+    assert_eq!(m_unsplit.fits[0].n_obs, s_ols.n_obs);
+    assert!((m_unsplit.fits[0].coefficients[0] - s_ols.coefficients[0]).abs() < 1e-14);
+    assert!((m_unsplit.fits[0].std_errors[0] - s_ols.std_errors[0]).abs() < 1e-14);
+
+    // Split feols_multi & fepois_multi with NaN weights under Omit succeed on both splits.
+    let m_ols_split = feols_multi(
+        "y ~ x | firm",
+        &tbl.as_view(),
+        &ols_cfg,
+        &MultiSplitMode::FSplit("grp".to_owned()),
+    )
+    .expect("fsplit feols_multi with NaN weights under Omit");
+    assert_eq!(m_ols_split.len(), 3);
+    assert_eq!(m_ols_split.fits[0].n_obs, n - 2);
+    assert_eq!(m_ols_split.fits[1].n_obs, 11);
+    assert_eq!(m_ols_split.fits[2].n_obs, 11);
+
+    let pois_cfg = FeGlmConfig {
+        vcov: PanelVcovSpec::HC1,
+        weights: Weights::Analytic(w_nan.clone()),
+        missing: MissingPolicy::Omit,
+        ..FeGlmConfig::default()
+    };
+    let m_pois_split = fepois_multi(
+        "y ~ x | firm",
+        &tbl.as_view(),
+        &pois_cfg,
+        &MultiSplitMode::Split("grp".to_owned()),
+    )
+    .expect("split fepois_multi with NaN weights under Omit");
+    assert_eq!(m_pois_split.len(), 2);
+    assert_eq!(m_pois_split.fits[0].n_obs, 11);
+    assert_eq!(m_pois_split.fits[1].n_obs, 11);
+
+    // MissingPolicy::Raise rejects NaN weights; negative/±Inf weights still rejected under Omit.
+    assert!(matches!(
+        feols_multi(
+            "y ~ x | firm",
+            &tbl.as_view(),
+            &FeOlsConfig {
+                missing: MissingPolicy::Raise,
+                ..ols_cfg.clone()
+            },
+            &MultiSplitMode::None,
+        ),
+        Err(SoError::NonFiniteInput { .. })
+    ));
+    let mut w_neg = w_nan;
+    w_neg[2] = -0.5;
+    assert!(matches!(
+        feols_multi(
+            "y ~ x | firm",
+            &tbl.as_view(),
+            &FeOlsConfig {
+                weights: Weights::Analytic(w_neg),
+                ..ols_cfg
+            },
+            &MultiSplitMode::Split("grp".to_owned()),
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+
+    // R2-S2: comparisons() and avg_comparisons() wrt variable entering absorbed firm[z] refuse.
+    let f_ols = FeOlsModel::fit_formula(
+        "y ~ x + I(z^2) | firm[z]",
+        &tbl.as_view(),
+        &FeOlsConfig::default(),
+    )
+    .expect("f_ols");
+    let f_pois = FePoissonModel::fit_formula(
+        "y ~ x + I(z^2) | firm[z]",
+        &tbl.as_view(),
+        &FeGlmConfig::default(),
+    )
+    .expect("f_pois");
+    let f_nb = FeNegBinModel::fit_formula(
+        "y ~ x + I(z^2) | firm[z]",
+        &tbl.as_view(),
+        &FeGlmConfig::default(),
+    )
+    .expect("f_nb");
+    let link_opts = PostOptions {
+        scale: PredictScale::Link,
+        ..PostOptions::default()
+    };
+    let shift = VariableShift::Unit;
+    assert!(matches!(
+        comparisons(
+            &f_ols,
+            &tbl.as_view(),
+            "z",
+            &shift,
+            &ContrastKind::Difference,
+            &link_opts
+        ),
+        Err(SoError::UnsupportedOperation(_))
+    ));
+    assert!(matches!(
+        avg_comparisons(
+            &f_ols,
+            &tbl.as_view(),
+            "z",
+            &shift,
+            &ContrastKind::Difference,
+            &link_opts
+        ),
+        Err(SoError::UnsupportedOperation(_))
+    ));
+    assert!(matches!(
+        comparisons(
+            &f_pois,
+            &tbl.as_view(),
+            "z",
+            &shift,
+            &ContrastKind::Difference,
+            &link_opts
+        ),
+        Err(SoError::UnsupportedOperation(_))
+    ));
+    assert!(matches!(
+        avg_comparisons(
+            &f_pois,
+            &tbl.as_view(),
+            "z",
+            &shift,
+            &ContrastKind::Difference,
+            &link_opts
+        ),
+        Err(SoError::UnsupportedOperation(_))
+    ));
+    assert!(matches!(
+        comparisons(
+            &f_nb,
+            &tbl.as_view(),
+            "z",
+            &shift,
+            &ContrastKind::Difference,
+            &link_opts
+        ),
+        Err(SoError::UnsupportedOperation(_))
+    ));
+    assert!(matches!(
+        avg_comparisons(
+            &f_nb,
+            &tbl.as_view(),
+            "z",
+            &shift,
+            &ContrastKind::Difference,
+            &link_opts
+        ),
+        Err(SoError::UnsupportedOperation(_))
+    ));
+    // Non-absorbed focal variable `x` still succeeds on PredictScale::Link.
+    let cmp_x = avg_comparisons(
+        &f_ols,
+        &tbl.as_view(),
+        "x",
+        &shift,
+        &ContrastKind::Difference,
+        &link_opts,
+    )
+    .expect("avg_comparisons wrt x");
+    assert!((cmp_x.rows[0].estimate - f_ols.coefficients[0]).abs() < 1e-12);
 }

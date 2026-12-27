@@ -15,16 +15,16 @@ use so_core::{
     SoError, SoResult, SummaryTable, TableView, TabularFit, VcovKind, WeightKind, Weights,
     validate_finite_slice, validate_positive,
 };
-use so_formula::{Factor, Formula, FormulaEncoding};
+use so_formula::{DualDesignEval, Factor, Formula, FormulaEncoding, SunAbMetadata};
 use so_infer::{
     CheckOutcome, ComposablePostStage, Estimate, HypothesisTarget, PredictScale, Rows,
-    SingleIndexPredictor, StageIdentity, UnverifiedAssumption, VerifiedCheck,
+    SingleIndexDesign, SingleIndexPredictor, StageIdentity, UnverifiedAssumption, VerifiedCheck,
 };
 use so_linalg::{
-    ColPivQrSolver, HdfeResult, HdfeSpec, L2NormAccumulator, Mat, MatRef, ProductWorkspace,
-    SvdSolver, col_ref_from_slice, col_to_vec, dot, frobenius_norm, l2_norm, mat_axpy_in_place,
-    mat_mul, mat_mul_t, mat_sub, mat_vec_mul, mat_vec_mul_into, mat_vec_update, syr2_into,
-    validate_finite_mat, weighted_l2_norm,
+    ColPivQrSolver, HdfeResult, HdfeSlopeSpec, HdfeSpec, L2NormAccumulator, Mat, MatRef,
+    ProductWorkspace, SvdSolver, col_ref_from_slice, col_to_vec, dot, frobenius_norm, l2_norm,
+    mat_axpy_in_place, mat_mul, mat_mul_t, mat_sub, mat_vec_mul, mat_vec_mul_into, mat_vec_update,
+    syr2_into, validate_finite_mat, weighted_l2_norm,
 };
 use so_reg::{Cr0Estimability, check_design_cr0_estimability};
 
@@ -272,7 +272,7 @@ impl Default for FeOlsConfig {
 }
 
 impl FeOlsConfig {
-    fn validate(&self) -> SoResult<()> {
+    pub(crate) fn validate(&self) -> SoResult<()> {
         self.missing.validate_for_estimation("FeOlsConfig")?;
         self.weights.validate()?;
         validate_positive("FeOlsConfig::hdfe_tol", self.hdfe_tol)?;
@@ -283,6 +283,43 @@ impl FeOlsConfig {
         }
         validate_alpha(self.alpha)?;
         Ok(())
+    }
+}
+
+/// Sparse linear cohort-share aggregation map $M_{\text{IW}}$ stored on [`FeOlsFit`] for
+/// `sunab(...)` models so `.recompute_vcov()` and `.with_vcov()` apply $M_{\text{IW}} V_1 M_{\text{IW}}^\top$
+/// refit-free.
+#[derive(Debug, Clone)]
+struct SunAbAggregation {
+    rows: Vec<Vec<(usize, f64)>>,
+    stage1_full_rank: bool,
+}
+
+impl SunAbAggregation {
+    fn transform_coef(&self, beta1: &[f64]) -> Vec<f64> {
+        self.rows
+            .iter()
+            .map(|row| row.iter().map(|&(j, w)| w * beta1[j]).sum())
+            .collect()
+    }
+
+    fn transform_vcov(&self, v1: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
+        let m = self.rows.len();
+        let mut out = Mat::<f64>::zeros(m, m);
+        for a in 0..m {
+            for b in a..m {
+                let mut sum = 0.0_f64;
+                for &(j, wj) in &self.rows[a] {
+                    for &(k, wk) in &self.rows[b] {
+                        sum += wj * wk * v1[(j, k)];
+                    }
+                }
+                out[(a, b)] = sum;
+                out[(b, a)] = sum;
+            }
+        }
+        symmetrize(&mut out)?;
+        Ok(out)
     }
 }
 
@@ -356,6 +393,9 @@ pub struct FeOlsFit {
     /// Shared prepared HDFE state enabling refit-free covariance recomputation.
     #[serde(skip)]
     prepared: Option<std::sync::Arc<PreparedFeOls>>,
+    /// Optional sparse Sun–Abraham IW cohort-share map $M_{\text{IW}}$ for refit-free `.with_vcov()`.
+    #[serde(skip)]
+    sunab_agg: Option<SunAbAggregation>,
 }
 
 impl FeOlsFit {
@@ -365,6 +405,12 @@ impl FeOlsFit {
     }
 
     fn recompute_vcov_inner(&self, vcov: &PanelVcovSpec) -> SoResult<(Mat<f64>, f64, VcovKind)> {
+        if self.has_interior_omission && matches!(vcov, PanelVcovSpec::Hac { .. }) {
+            return Err(SoError::InvalidInput(
+                "VcovKind::HAC is undefined when interior observations were omitted by MissingPolicy::Omit"
+                    .to_owned(),
+            ));
+        }
         let prepared = self.prepared.as_deref().ok_or_else(|| {
             SoError::UnsupportedOperation(
                 "FeOlsFit::recompute_vcov requires retained prepared HDFE state".to_owned(),
@@ -381,7 +427,10 @@ impl FeOlsFit {
                 .collect();
             vcov.subset(&active_indices, self.n_obs_input)?
         };
-        let (mat, df_t) = prepared.recompute_vcov_active(self, &active_vcov)?;
+        let (mut mat, df_t) = prepared.recompute_vcov_active(self, &active_vcov)?;
+        if let Some(ref agg) = self.sunab_agg {
+            mat = agg.transform_vcov(mat.as_ref())?;
+        }
         Ok((mat, df_t, active_vcov.to_vcov_kind()))
     }
 
@@ -619,12 +668,103 @@ impl HypothesisTarget for FeOlsFit {
     }
 
     fn is_full_rank(&self) -> bool {
-        self.rank == self.coefficients.len()
+        if let Some(ref agg) = self.sunab_agg {
+            agg.stage1_full_rank
+        } else {
+            self.rank == self.coefficients.len()
+        }
+    }
+}
+
+/// Refuse counterfactual `comparisons()` / `slopes()` with respect to any variable entering
+/// an absorbed fixed-effect dimension (`fe` or `fe[z]`/`fe[[z]]`), whose group-specific
+/// parameters are not identified.
+pub(crate) fn reject_absorbed_fe_slope_var(
+    model_name: &str,
+    absorbed_dof: usize,
+    encoding: Option<&FormulaEncoding>,
+    var_name: &str,
+) -> SoResult<()> {
+    if absorbed_dof > 0
+        && let Some(enc) = encoding
+    {
+        for fe in &enc.fe_specs {
+            if fe.slope_vars.iter().any(|v| v == var_name) || fe.vars.iter().any(|v| v == var_name)
+            {
+                return Err(SoError::UnsupportedOperation(format!(
+                    "{model_name} with absorbed fixed effects cannot compute comparisons or slopes with respect to `{var_name}` because `{var_name}` enters absorbed fixed-effect specification `{}` whose group-specific parameters are not identified",
+                    fe.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Zero-cost delegation wrapper invoking `so-infer`'s default [`SingleIndexPredictor`]
+/// design materializers after model-specific guard checks.
+pub(crate) struct DefaultSingleIndexProxy<'a, T>(pub(crate) &'a T);
+
+impl<T: HypothesisTarget> HypothesisTarget for DefaultSingleIndexProxy<'_, T> {
+    fn param_names(&self) -> &[String] {
+        self.0.param_names()
+    }
+
+    fn params(&self) -> &[f64] {
+        self.0.params()
+    }
+
+    fn vcov(&self) -> SoResult<MatRef<'_, f64>> {
+        self.0.vcov()
+    }
+
+    fn vcov_kind(&self) -> VcovKind {
+        self.0.vcov_kind()
+    }
+
+    fn weight_kind(&self) -> WeightKind {
+        self.0.weight_kind()
+    }
+
+    fn residual_df(&self) -> Option<f64> {
+        self.0.residual_df()
+    }
+
+    fn is_full_rank(&self) -> bool {
+        self.0.is_full_rank()
+    }
+}
+
+impl<T: SingleIndexPredictor> SingleIndexPredictor for DefaultSingleIndexProxy<'_, T> {
+    fn eval_link_hyperdual(&self, eta: HyperDual, scale: PredictScale) -> SoResult<HyperDual> {
+        self.0.eval_link_hyperdual(eta, scale)
+    }
+
+    fn formula_encoding(&self) -> Option<&FormulaEncoding> {
+        self.0.formula_encoding()
+    }
+
+    fn include_iv_endog_in_predictors(&self) -> bool {
+        self.0.include_iv_endog_in_predictors()
+    }
+
+    fn raw_predictor_names(&self) -> &[String] {
+        self.0.raw_predictor_names()
+    }
+
+    fn validate_focal_variable(&self, var_name: &str) -> SoResult<()> {
+        self.0.validate_focal_variable(var_name)
     }
 }
 
 impl SingleIndexPredictor for FeOlsFit {
     fn eval_link_hyperdual(&self, eta: HyperDual, scale: PredictScale) -> SoResult<HyperDual> {
+        if self.sunab_agg.is_some() {
+            return Err(SoError::UnsupportedOperation(
+                "FeOlsFit with `sunab(...)` two-stage IW aggregation does not support single-index predictions, comparisons, or slopes; use hypotheses() on the aggregated event-time coefficients"
+                    .to_owned(),
+            ));
+        }
         match scale {
             PredictScale::Response if self.absorbed_dof > 0 => Err(SoError::UnsupportedOperation(
                 "FeOlsFit with absorbed fixed effects (absorbed_dof > 0) does not define level predictions on PredictScale::Response because absorbed fixed-effect intercepts are not identified; use PredictScale::Link for within linear-predictor predictions, comparisons, and slopes"
@@ -635,7 +775,68 @@ impl SingleIndexPredictor for FeOlsFit {
     }
 
     fn formula_encoding(&self) -> Option<&FormulaEncoding> {
-        self.encoding.as_ref()
+        if self.sunab_agg.is_some() {
+            None
+        } else {
+            self.encoding.as_ref()
+        }
+    }
+
+    fn materialize_design(
+        &self,
+        newdata: &TableView<'_>,
+        missing: MissingPolicy,
+        offset_override: Option<&[f64]>,
+    ) -> SoResult<SingleIndexDesign> {
+        if self.sunab_agg.is_some() {
+            return Err(SoError::UnsupportedOperation(
+                "FeOlsFit with `sunab(...)` two-stage IW aggregation does not support single-index predictions, comparisons, or slopes; use hypotheses() on the aggregated event-time coefficients"
+                    .to_owned(),
+            ));
+        }
+        DefaultSingleIndexProxy(self).materialize_design(newdata, missing, offset_override)
+    }
+
+    fn materialize_dual_design(
+        &self,
+        newdata: &TableView<'_>,
+        var_name: &str,
+        missing: MissingPolicy,
+        offset_override: Option<&[f64]>,
+    ) -> SoResult<DualDesignEval> {
+        if self.sunab_agg.is_some() {
+            return Err(SoError::UnsupportedOperation(
+                "FeOlsFit with `sunab(...)` two-stage IW aggregation does not support single-index slopes; use hypotheses() on the aggregated event-time coefficients"
+                    .to_owned(),
+            ));
+        }
+        reject_absorbed_fe_slope_var(
+            "FeOlsFit",
+            self.absorbed_dof,
+            self.encoding.as_ref(),
+            var_name,
+        )?;
+        DefaultSingleIndexProxy(self).materialize_dual_design(
+            newdata,
+            var_name,
+            missing,
+            offset_override,
+        )
+    }
+
+    fn validate_focal_variable(&self, var_name: &str) -> SoResult<()> {
+        if self.sunab_agg.is_some() {
+            return Err(SoError::UnsupportedOperation(
+                "FeOlsFit with `sunab(...)` two-stage IW aggregation does not support single-index predictions, comparisons, or slopes; use hypotheses() on the aggregated event-time coefficients"
+                    .to_owned(),
+            ));
+        }
+        reject_absorbed_fe_slope_var(
+            "FeOlsFit",
+            self.absorbed_dof,
+            self.encoding.as_ref(),
+            var_name,
+        )
     }
 }
 
@@ -1295,7 +1496,41 @@ impl PreparedFeOls {
             col_names,
             encoding: None,
             prepared: None,
+            sunab_agg: None,
         })
+    }
+
+    pub(crate) fn fit_outcome_from_demeaned_y(
+        &self,
+        y_full: &[f64],
+        y_tilde: &[f64],
+    ) -> SoResult<FeOlsFit> {
+        let sol_eq = if let Some(w) = self.active_weights() {
+            let y_solve: Vec<f64> = y_tilde
+                .iter()
+                .zip(w.iter())
+                .map(|(&yi, &wi)| wi.sqrt() * yi)
+                .collect();
+            col_to_vec(self.qr.solve_ls(col_ref_from_slice(&y_solve))?.as_ref())
+        } else {
+            col_to_vec(self.qr.solve_ls(col_ref_from_slice(y_tilde))?.as_ref())
+        };
+        let coefficients: Vec<f64> = sol_eq
+            .into_iter()
+            .zip(self.col_scales.iter())
+            .map(|(b, &s)| b / s)
+            .collect();
+
+        self.assemble_outcome_fit(
+            y_full,
+            y_tilde,
+            coefficients,
+            &self.default_active_vcov,
+            self.default_df_resid_vcov,
+            self.default_alpha,
+            self.default_col_names.clone(),
+            self.base_weight_scale,
+        )
     }
 
     #[allow(
@@ -1693,95 +1928,104 @@ impl PreparedFeOls {
         let mut s_rem = vec![0.0_f64; p];
         let mut u_buf = vec![0.0_f64; p];
 
-        for &dim in &crossed_dims {
-            let compact = hdfe.compact_group_ids(dim).ok_or_else(|| {
-                SoError::InvalidInput(
-                    "PreparedFeOls: missing compact group IDs for crossed FE dimension".to_owned(),
-                )
-            })?;
-            pairs.clear();
-            for r in 0..n_active {
-                pairs.push((compact[r], local_cl[r], r as u32));
-            }
-            pairs.sort_unstable_by_key(|&(t, g, _)| (t, g));
+        let crossed_has_slopes = crossed_dims.iter().any(|&dim| hdfe.dim_has_slopes(dim));
 
-            let mut cell_start = 0usize;
-            while cell_start < n_active {
-                let cell_id = pairs[cell_start].0;
-                let mut cell_end = cell_start + 1;
-                while cell_end < n_active && pairs[cell_end].0 == cell_id {
-                    cell_end += 1;
+        if !crossed_has_slopes {
+            for &dim in &crossed_dims {
+                let compact = hdfe.compact_group_ids(dim).ok_or_else(|| {
+                    SoError::InvalidInput(
+                        "PreparedFeOls: missing compact group IDs for crossed FE dimension"
+                            .to_owned(),
+                    )
+                })?;
+                pairs.clear();
+                for r in 0..n_active {
+                    pairs.push((compact[r], local_cl[r], r as u32));
                 }
-                let cell_len = cell_end - cell_start;
+                pairs.sort_unstable_by_key(|&(t, g, _)| (t, g));
 
-                let mut w_t = 0.0_f64;
-                s_t.fill(0.0);
-                for &(_, _, r_u32) in &pairs[cell_start..cell_end] {
-                    let r = r_u32 as usize;
-                    let w_r = active_weights.map_or(1.0, |w| w[r]);
-                    w_t += w_r;
-                    for j in 0..p {
-                        s_t[j] += w_r * (self.x_tilde[(r, j)] / self.col_scales[j]);
+                let mut cell_start = 0usize;
+                while cell_start < n_active {
+                    let cell_id = pairs[cell_start].0;
+                    let mut cell_end = cell_start + 1;
+                    while cell_end < n_active && pairs[cell_end].0 == cell_id {
+                        cell_end += 1;
                     }
-                }
+                    let cell_len = cell_end - cell_start;
 
-                let mut sub_start = cell_start;
-                while sub_start < cell_end {
-                    let g = pairs[sub_start].1 as usize;
-                    let mut sub_end = sub_start + 1;
-                    while sub_end < cell_end && pairs[sub_end].1 as usize == g {
-                        sub_end += 1;
-                    }
-                    // If cluster g owns every row of cell `cell_id`, removing g leaves 0 rows
-                    // in that cell, so re-centering adds 0 leverage.
-                    if sub_end - sub_start == cell_len {
-                        sub_start = sub_end;
-                        continue;
-                    }
-
-                    let mut w_tg = 0.0_f64;
-                    s_tg.fill(0.0);
-                    for &(_, _, r_u32) in &pairs[sub_start..sub_end] {
+                    let mut w_t = 0.0_f64;
+                    s_t.fill(0.0);
+                    for &(_, _, r_u32) in &pairs[cell_start..cell_end] {
                         let r = r_u32 as usize;
                         let w_r = active_weights.map_or(1.0, |w| w[r]);
-                        w_tg += w_r;
+                        w_t += w_r;
                         for j in 0..p {
-                            s_tg[j] += w_r * (self.x_tilde[(r, j)] / self.col_scales[j]);
+                            s_t[j] += w_r * (self.x_tilde[(r, j)] / self.col_scales[j]);
                         }
                     }
 
-                    let rem_w = w_t - w_tg;
-                    if !rem_w.is_finite() || rem_w <= 1e-12 * w_t {
-                        force_candidate[g] = true;
+                    let mut sub_start = cell_start;
+                    while sub_start < cell_end {
+                        let g = pairs[sub_start].1 as usize;
+                        let mut sub_end = sub_start + 1;
+                        while sub_end < cell_end && pairs[sub_end].1 as usize == g {
+                            sub_end += 1;
+                        }
+                        // If cluster g owns every row of cell `cell_id`, removing g leaves 0 rows
+                        // in that cell, so re-centering adds 0 leverage.
+                        if sub_end - sub_start == cell_len {
+                            sub_start = sub_end;
+                            continue;
+                        }
+
+                        let mut w_tg = 0.0_f64;
+                        s_tg.fill(0.0);
+                        for &(_, _, r_u32) in &pairs[sub_start..sub_end] {
+                            let r = r_u32 as usize;
+                            let w_r = active_weights.map_or(1.0, |w| w[r]);
+                            w_tg += w_r;
+                            for j in 0..p {
+                                s_tg[j] += w_r * (self.x_tilde[(r, j)] / self.col_scales[j]);
+                            }
+                        }
+
+                        let rem_w = w_t - w_tg;
+                        if !rem_w.is_finite() || rem_w <= 1e-12 * w_t {
+                            force_candidate[g] = true;
+                            sub_start = sub_end;
+                            continue;
+                        }
+
+                        for j in 0..p {
+                            s_rem[j] = s_t[j] - s_tg[j];
+                        }
+                        if mat_vec_mul_into(m_inv_t.as_ref(), &s_rem, &mut u_buf).is_err() {
+                            force_candidate[g] = true;
+                        } else {
+                            let u_norm = l2_norm(&u_buf);
+                            extra_lev[g] += (u_norm * u_norm) / rem_w;
+                        }
+
                         sub_start = sub_end;
-                        continue;
                     }
 
-                    for j in 0..p {
-                        s_rem[j] = s_t[j] - s_tg[j];
-                    }
-                    if mat_vec_mul_into(m_inv_t.as_ref(), &s_rem, &mut u_buf).is_err() {
-                        force_candidate[g] = true;
-                    } else {
-                        let u_norm = l2_norm(&u_buf);
-                        extra_lev[g] += (u_norm * u_norm) / rem_w;
-                    }
-
-                    sub_start = sub_end;
+                    cell_start = cell_end;
                 }
-
-                cell_start = cell_end;
             }
         }
 
         // Step 3: Collect candidate clusters.
         let mut total_score = vec![0.0_f64; g_active];
         let mut is_candidate = vec![false; g_active];
-        for g in 0..g_active {
-            let total = raw_lev[g] + extra_lev[g];
-            total_score[g] = total;
-            if force_candidate[g] || !total.is_finite() || total >= LEVERAGE_MARGIN {
-                is_candidate[g] = true;
+        if crossed_has_slopes {
+            is_candidate.fill(true);
+        } else {
+            for g in 0..g_active {
+                let total = raw_lev[g] + extra_lev[g];
+                total_score[g] = total;
+                if force_candidate[g] || !total.is_finite() || total >= LEVERAGE_MARGIN {
+                    is_candidate[g] = true;
+                }
             }
         }
         // For multi-way crossed-FE designs with G <= 64, also verify the global argmax cluster
@@ -1838,7 +2082,7 @@ impl PreparedFeOls {
 
             // Form normalized LOCO whitened demeaned design X_loco_norm = W_{(-g)}^{1/2} M_{F_{(-g)}} (X_tilde_{(-g)} D^{-1})
             // where D = diag(tilde_col_norms) is full-sample post-demeaned 2-norm scaling.
-            let (x_loco_norm, svd_tol_floor) = if hdfe.n_fe_dims == 1 {
+            let (x_loco_norm, svd_tol_floor) = if hdfe.n_fe_dims == 1 && !hdfe.has_slopes() {
                 let compact = hdfe.compact_group_ids(0).ok_or_else(|| {
                     SoError::InvalidInput(
                         "PreparedFeOls: missing compact group IDs for 1-way crossed FE".to_owned(),
@@ -1896,6 +2140,9 @@ impl PreparedFeOls {
                     .with_tol(loco_tol)?
                     .with_max_iter(10_000)?
                     .with_drop_singletons(true);
+                if hdfe.has_slopes() {
+                    spec = spec.with_slopes(hdfe.active_slope_specs_subset(&keep_act)?)?;
+                }
                 if let Some(ref ws) = w_sub {
                     spec = spec.with_weights(ws)?;
                 }
@@ -2464,6 +2711,16 @@ impl FeOlsModel {
         config: &FeOlsConfig,
         has_interior_omission: bool,
     ) -> SoResult<PreparedFeOls> {
+        Self::prepare_inner_with_slopes(x, fe_groups, &[], config, has_interior_omission)
+    }
+
+    pub(crate) fn prepare_inner_with_slopes(
+        x: MatRef<'_, f64>,
+        fe_groups: &[&[usize]],
+        fe_slopes: &[HdfeSlopeSpec],
+        config: &FeOlsConfig,
+        has_interior_omission: bool,
+    ) -> SoResult<PreparedFeOls> {
         config.validate()?;
         let n_input = x.nrows();
         let p = x.ncols();
@@ -2490,6 +2747,9 @@ impl FeOlsModel {
                 .with_tol(config.hdfe_tol)?
                 .with_max_iter(config.hdfe_max_iter)?
                 .with_drop_singletons(config.drop_singletons);
+            if !fe_slopes.is_empty() {
+                spec = spec.with_slopes(fe_slopes.to_vec())?;
+            }
             if !config.weights.is_uniform() {
                 spec = spec.with_typed_weights(&config.weights)?;
             }
@@ -2561,6 +2821,70 @@ impl FeOlsModel {
                 vec![0usize; p],
             )
         };
+
+        Self::finalize_prepared(
+            x,
+            fe_state,
+            x_tilde,
+            x_demean_iterations,
+            col_names,
+            config,
+            has_interior_omission,
+        )
+    }
+
+    pub(crate) fn prepare_from_pre_demeaned_hdfe(
+        x: MatRef<'_, f64>,
+        hdfe: HdfeResult,
+        x_tilde: Mat<f64>,
+        x_demean_iterations: Vec<usize>,
+        config: &FeOlsConfig,
+        has_interior_omission: bool,
+    ) -> SoResult<PreparedFeOls> {
+        config.validate()?;
+        let n_input = x.nrows();
+        let p = x.ncols();
+        if n_input == 0 || p == 0 {
+            return Err(SoError::InvalidInput(format!(
+                "FeOlsModel::prepare: design matrix must be non-empty, got {n_input}x{p}"
+            )));
+        }
+        validate_finite_mat("x", x)?;
+        let col_names = resolve_col_names(p, config.col_names.as_deref())?;
+        config.weights.validate_len(n_input)?;
+        let weight_kind = config.weights.kind();
+        let has_zero_weight = config.weights.as_slice().is_some_and(|w| w.contains(&0.0));
+        validate_panel_vcov_for_weights(
+            &config.vcov,
+            weight_kind,
+            has_interior_omission,
+            has_zero_weight,
+        )?;
+        validate_panel_vcov_for_absorbed_fe(&config.vcov, hdfe.absorbed_dof)?;
+        Self::finalize_prepared(
+            x,
+            PreparedFeState::Absorbed(Box::new(hdfe)),
+            x_tilde,
+            x_demean_iterations,
+            col_names,
+            config,
+            has_interior_omission,
+        )
+    }
+
+    fn finalize_prepared(
+        x: MatRef<'_, f64>,
+        fe_state: PreparedFeState,
+        x_tilde: Mat<f64>,
+        x_demean_iterations: Vec<usize>,
+        col_names: Vec<String>,
+        config: &FeOlsConfig,
+        has_interior_omission: bool,
+    ) -> SoResult<PreparedFeOls> {
+        let n_input = x.nrows();
+        let p = x.ncols();
+        let weight_kind = config.weights.kind();
+        let has_zero_weight = config.weights.as_slice().is_some_and(|w| w.contains(&0.0));
 
         let n_active = fe_state.n_active();
         let (active_weights_norm, base_weight_scale, n_eff) = equilibrate_active_weights_for_panel(
@@ -3050,14 +3374,18 @@ impl FeOlsModel {
         cfg.missing = MissingPolicy::Raise;
         cfg.vcov = config.vcov.subset(&dm.kept_rows, orig_nrows)?;
 
-        let mut fit = Self::fit_with_encoding(
+        let mut fit = Self::fit_with_encoding_and_slopes(
             &y_vec,
             dm.x.as_ref(),
             &fe_refs,
+            &dm.fe_slopes,
             &cfg,
             Some(dm.encoding),
             has_interior,
         )?;
+        if let Some(ref sunab_meta) = dm.sunab {
+            apply_sunab_to_feols_fit(&mut fit, sunab_meta, &cfg.weights, cfg.alpha)?;
+        }
         if dm.kept_rows.len() != orig_nrows {
             let mut full_mask = vec![false; orig_nrows];
             for (&orig_i, &is_act) in dm.kept_rows.iter().zip(fit.active_mask.iter()) {
@@ -3077,11 +3405,32 @@ impl FeOlsModel {
         encoding: Option<FormulaEncoding>,
         has_interior_omission: bool,
     ) -> SoResult<FeOlsFit> {
-        config.validate()?;
-        validate_xy("FeOlsModel::fit", x, y)?;
-        let prepared = std::sync::Arc::new(Self::prepare_inner(
+        Self::fit_with_encoding_and_slopes(
+            y,
             x,
             fe_groups,
+            &[],
+            config,
+            encoding,
+            has_interior_omission,
+        )
+    }
+
+    fn fit_with_encoding_and_slopes(
+        y: &[f64],
+        x: MatRef<'_, f64>,
+        fe_groups: &[&[usize]],
+        fe_slopes: &[HdfeSlopeSpec],
+        config: &FeOlsConfig,
+        encoding: Option<FormulaEncoding>,
+        has_interior_omission: bool,
+    ) -> SoResult<FeOlsFit> {
+        config.validate()?;
+        validate_xy("FeOlsModel::fit", x, y)?;
+        let prepared = std::sync::Arc::new(Self::prepare_inner_with_slopes(
+            x,
+            fe_groups,
+            fe_slopes,
             config,
             has_interior_omission,
         )?);
@@ -3186,6 +3535,11 @@ impl FeOlsModel {
         }
         let dm =
             parsed.materialize_with_aux(table, MissingPolicy::Omit, &aux_numeric, &[unit_col])?;
+        if dm.sunab.is_some() {
+            return Err(SoError::UnsupportedOperation(
+                "FeOlsModel::estimate_formula does not support `sunab(...)` two-stage IW aggregation; use FeOlsModel::fit_formula".to_owned(),
+            ));
+        }
         let Some(ref y_col) = dm.y else {
             return Err(SoError::FormulaError(
                 "FeOlsModel::estimate_formula requires a two-sided formula with a response LHS"
@@ -3221,15 +3575,118 @@ impl FeOlsModel {
         cfg.weights = config.weights.select_rows(&dm.kept_rows)?;
         cfg.missing = MissingPolicy::Raise;
 
-        let prepared =
-            Self::prepare_inner(dm.x.as_ref(), &fe_refs, &cfg, dm.has_interior_omission())?;
+        let prepared = Self::prepare_inner_with_slopes(
+            dm.x.as_ref(),
+            &fe_refs,
+            &dm.fe_slopes,
+            &cfg,
+            dm.has_interior_omission(),
+        )?;
         prepared.estimate_outcome(&rows_kept, &y_vec, None, target_col)
     }
 }
 
+/// Apply Sun–Abraham (2021) stage-2 interaction-weighted (IW) cohort-share aggregation `M_IW`
+/// in-place onto a stage-1 [`FeOlsFit`], storing `M_IW` on `fit.sunab_agg` so refit-free
+/// `.recompute_vcov()` and `.with_vcov()` preserve exact IW covariance.
+pub(crate) fn apply_sunab_to_feols_fit(
+    fit: &mut FeOlsFit,
+    meta: &SunAbMetadata,
+    kept_weights: &Weights,
+    alpha: f64,
+) -> SoResult<()> {
+    let n_kept = meta.row_cohort_event.len();
+    if fit.active_mask.len() != n_kept {
+        return Err(SoError::DimensionMismatch {
+            context: "sunab active_mask alignment".to_owned(),
+            expected: n_kept,
+            actual: fit.active_mask.len(),
+        });
+    }
+    let row_weights: Vec<f64> = (0..n_kept)
+        .map(|r| {
+            if !fit.active_mask[r] {
+                0.0
+            } else if let Some(w) = kept_weights.as_slice() {
+                w[r]
+            } else {
+                1.0
+            }
+        })
+        .collect();
+    let targets = meta.compute_targets(Some(&row_weights))?;
+    let prepared = fit.prepared.as_deref().ok_or_else(|| {
+        SoError::InvalidInput(
+            "apply_sunab_to_feols_fit requires an attached PreparedFeOls factorization".to_owned(),
+        )
+    })?;
+    let indep_cols: BTreeSet<usize> = prepared.qr.independent_columns().into_iter().collect();
+    let stage1_full_rank = indep_cols.len() == fit.coefficients.len();
+    for target in &targets {
+        for &(col_idx, w) in &target.weights {
+            if w > 0.0 && !indep_cols.contains(&col_idx) {
+                let cell_name = fit
+                    .col_names
+                    .get(col_idx)
+                    .map_or("<unknown>", String::as_str);
+                return Err(SoError::SingularMatrix(format!(
+                    "sunab(...) target `{}` aggregates unidentified/collinear stage-1 cell `{cell_name}` (column {col_idx}) with positive cohort-share weight {w:.6}",
+                    target.label
+                )));
+            }
+        }
+    }
+
+    let sunab_cols: BTreeSet<usize> = meta.cells.iter().map(|c| c.design_col_idx).collect();
+    let mut out_names =
+        Vec::with_capacity(fit.col_names.len().saturating_sub(sunab_cols.len()) + targets.len());
+    let mut rows: Vec<Vec<(usize, f64)>> = Vec::with_capacity(out_names.capacity());
+    let mut emitted_sunab = false;
+
+    for (j, name) in fit.col_names.iter().enumerate() {
+        if sunab_cols.contains(&j) {
+            if !emitted_sunab {
+                for target in &targets {
+                    out_names.push(target.label.clone());
+                    rows.push(target.weights.clone());
+                }
+                emitted_sunab = true;
+            }
+        } else {
+            out_names.push(name.clone());
+            rows.push(vec![(j, 1.0)]);
+        }
+    }
+    if !emitted_sunab {
+        for target in &targets {
+            out_names.push(target.label.clone());
+            rows.push(target.weights.clone());
+        }
+    }
+
+    let agg = SunAbAggregation {
+        rows,
+        stage1_full_rank,
+    };
+    let beta_iw = agg.transform_coef(&fit.coefficients);
+    let vcov_iw = agg.transform_vcov(fit.vcov.as_ref())?;
+    let std_errors = std_errors_from_vcov(vcov_iw.as_ref());
+    let (t_values, p_values, conf_int) = t_inference(&beta_iw, &std_errors, fit.df_t, alpha)?;
+
+    fit.coefficients = beta_iw;
+    fit.vcov = vcov_iw;
+    fit.std_errors = std_errors;
+    fit.t_values = t_values;
+    fit.p_values = p_values;
+    fit.conf_int = conf_int;
+    fit.col_names = out_names;
+    fit.sunab_agg = Some(agg);
+    Ok(())
+}
+
 /// Reject formula clauses unsupported by [`FeOlsModel`] (`offset(...)`, IV `| (endog ~ z)`,
 /// and mixed-effects `random_effects`) explicitly rather than silently ignoring them.
-fn validate_fe_ols_formula_clauses(parsed: &Formula, caller: &str) -> SoResult<()> {
+pub(crate) fn validate_fe_ols_formula_clauses(parsed: &Formula, caller: &str) -> SoResult<()> {
     if !parsed.offsets.is_empty() {
         return Err(SoError::UnsupportedOperation(format!(
             "{caller}: `offset(...)` formula terms are not supported by FeOlsModel"
@@ -3458,8 +3915,11 @@ fn compute_vcov_df_resid(
         return Ok(base_df);
     }
 
-    let mut non_nested_dims: Vec<usize> = Vec::new();
+    let mut non_nested_intercept_dims: Vec<usize> = Vec::new();
     for dim in 0..hdfe.n_fe_dims {
+        if !hdfe.dim_has_intercept(dim) {
+            continue;
+        }
         let Some(fe_compact) = hdfe.compact_group_ids(dim) else {
             continue;
         };
@@ -3468,17 +3928,11 @@ fn compute_vcov_df_resid(
             .iter()
             .any(|cl| is_compact_fe_nested_in_cluster(fe_compact, k_g, cl));
         if !nested {
-            non_nested_dims.push(dim);
+            non_nested_intercept_dims.push(dim);
         }
     }
 
-    let eff_fe_dof = if non_nested_dims.is_empty() {
-        0usize
-    } else if non_nested_dims.len() == hdfe.n_fe_dims {
-        absorbed_dof
-    } else {
-        hdfe.absorbed_dof_for_dims(&non_nested_dims)?
-    };
+    let eff_fe_dof = hdfe.non_nested_absorbed_dof(&non_nested_intercept_dims)?;
 
     let df_adj = n_eff - (rank as f64) - (eff_fe_dof as f64);
     Ok(df_adj.max(1.0))

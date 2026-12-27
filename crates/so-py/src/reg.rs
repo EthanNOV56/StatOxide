@@ -98,7 +98,11 @@ fn parse_vcov_kind(
     }
 }
 
-fn parse_glm_family(name: &str, nb_alpha: f64, tweedie_power: f64) -> PyResult<GlmFamily> {
+pub(crate) fn parse_glm_family(
+    name: &str,
+    nb_alpha: f64,
+    tweedie_power: f64,
+) -> PyResult<GlmFamily> {
     match name.to_ascii_lowercase().as_str() {
         "gaussian" | "normal" => Ok(GlmFamily::Gaussian),
         "binomial" | "bernoulli" => Ok(GlmFamily::Binomial),
@@ -163,7 +167,10 @@ fn parse_glm_link(name: &str, link_power: Option<f64>) -> PyResult<GlmLink> {
     }
 }
 
-fn resolve_glm_link(link: Option<&str>, link_power: Option<f64>) -> PyResult<Option<GlmLink>> {
+pub(crate) fn resolve_glm_link(
+    link: Option<&str>,
+    link_power: Option<f64>,
+) -> PyResult<Option<GlmLink>> {
     match (link, link_power) {
         (Some(l), lp) => Ok(Some(parse_glm_link(l, lp)?)),
         (None, Some(p)) => Ok(Some(GlmLink::Power(p))),
@@ -171,7 +178,7 @@ fn resolve_glm_link(link: Option<&str>, link_power: Option<f64>) -> PyResult<Opt
     }
 }
 
-fn parse_scale_method(name: &str) -> PyResult<ScaleMethod> {
+pub(crate) fn parse_scale_method(name: &str) -> PyResult<ScaleMethod> {
     match name.to_ascii_lowercase().as_str() {
         "auto" => Ok(ScaleMethod::Auto),
         "pearson" | "x2" => Ok(ScaleMethod::Pearson),

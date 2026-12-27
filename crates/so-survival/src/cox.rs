@@ -2936,6 +2936,16 @@ fn collect_factor_vars<'a>(factor: &'a Factor, out: &mut BTreeSet<&'a str>) {
             out.insert(v.as_str());
         }
         Factor::Dot => {}
+        Factor::Indicator(spec) => {
+            out.insert(spec.factor_var.as_str());
+            if let Some(v) = &spec.interact_var {
+                out.insert(v.as_str());
+            }
+        }
+        Factor::SunAb(spec) => {
+            out.insert(spec.cohort_var.as_str());
+            out.insert(spec.period_var.as_str());
+        }
         Factor::Identity(e)
         | Factor::Log(e)
         | Factor::Exp(e)

@@ -2710,6 +2710,7 @@ fn prepare_comparison_baseline<M: DifferentiablePredictor + ?Sized>(
     by_cols: &[String],
     context: &str,
 ) -> SoResult<ComparisonBaseline> {
+    model.validate_focal_variable(variable)?;
     let pre = prepare_aux_and_groups_pre_with_by(newdata, options, by_cols, context)?;
     let eval_table = pre.filtered_table.as_ref().map(Table::as_view);
     let active_table = eval_table.as_ref().unwrap_or(newdata);

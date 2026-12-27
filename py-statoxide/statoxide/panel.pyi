@@ -95,6 +95,309 @@ class FeOlsResult:
     def to_pandas(self) -> Any: ...
     def to_dict(self) -> dict[str, Any]: ...
 
+class FeGlmResult:
+    """Frozen multi-way HDFE Panel GLM / PPML result handle."""
+
+    @property
+    def family(self) -> str: ...
+    @property
+    def link(self) -> str: ...
+    @property
+    def coefficients(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def aliased(self) -> npt.NDArray[np.bool_]: ...
+    @property
+    def vcov_kind(self) -> str: ...
+    @property
+    def std_errors(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def statistics(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def p_values(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def conf_int(self) -> list[dict[str, Any]]: ...
+    @property
+    def mu(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def eta(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def fe_fitted(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def deviance(self) -> float: ...
+    @property
+    def null_deviance(self) -> float: ...
+    @property
+    def fe_null_deviance(self) -> float: ...
+    @property
+    def log_likelihood(self) -> float: ...
+    @property
+    def ll_null(self) -> float: ...
+    @property
+    def ll_fe_null(self) -> float: ...
+    @property
+    def mcfadden_r2(self) -> float: ...
+    @property
+    def within_pseudo_r2(self) -> float: ...
+    @property
+    def squared_cor(self) -> float: ...
+    @property
+    def pearson_chi2(self) -> float: ...
+    @property
+    def scale(self) -> float: ...
+    @property
+    def is_fixed_dispersion(self) -> bool: ...
+    @property
+    def aic(self) -> float: ...
+    @property
+    def bic(self) -> float: ...
+    @property
+    def deviance_residuals(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def pearson_residuals(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def working_residuals(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def converged(self) -> bool: ...
+    @property
+    def iterations(self) -> int: ...
+    @property
+    def n_obs_input(self) -> int: ...
+    @property
+    def n_obs_retained(self) -> int: ...
+    @property
+    def n_obs(self) -> int: ...
+    @property
+    def n_eff(self) -> float: ...
+    @property
+    def n_separated_dropped(self) -> int: ...
+    @property
+    def separated_rows(self) -> npt.NDArray[np.int64]: ...
+    @property
+    def n_singletons_dropped(self) -> int: ...
+    @property
+    def active_mask(self) -> npt.NDArray[np.bool_]: ...
+    @property
+    def rank(self) -> int: ...
+    @property
+    def absorbed_dof(self) -> int: ...
+    @property
+    def fe_group_counts(self) -> npt.NDArray[np.int64]: ...
+    @property
+    def connected_components(self) -> int: ...
+    @property
+    def df_resid(self) -> float: ...
+    @property
+    def df_t(self) -> float | None: ...
+    @property
+    def weight_kind(self) -> str: ...
+    @property
+    def col_names(self) -> list[str]: ...
+    @property
+    def wald_test(self) -> dict[str, Any] | None: ...
+    def summary(self) -> SummaryTable: ...
+    def vcov(
+        self,
+        vcov_kind: str | None = None,
+        clusters: Any | None = None,
+        max_lags: int | None = None,
+        kernel: str = "bartlett",
+        small_sample_correction: bool | None = None,
+        time_ids: Any | None = None,
+        clip_psd: bool = True,
+    ) -> npt.NDArray[np.float64]: ...
+    def confint(
+        self,
+        level: float = 0.95,
+        vcov_kind: str | None = None,
+        clusters: Any | None = None,
+        max_lags: int | None = None,
+        kernel: str = "bartlett",
+        small_sample_correction: bool | None = None,
+        time_ids: Any | None = None,
+        clip_psd: bool = True,
+    ) -> npt.NDArray[np.float64]: ...
+    def tidy(self, conf_int: bool = False, level: float = 0.95) -> dict[str, Any]: ...
+    def glance(self) -> dict[str, Any]: ...
+    def to_polars(self) -> Any: ...
+    def to_pandas(self) -> Any: ...
+    def to_dict(self) -> dict[str, Any]: ...
+
+class FeNegBinResult:
+    """Frozen multi-way HDFE Panel Negative Binomial (NB2) result handle."""
+
+    @property
+    def alpha(self) -> float: ...
+    @property
+    def theta(self) -> float: ...
+    @property
+    def theta_std_error(self) -> float | None: ...
+    @property
+    def poisson_boundary(self) -> bool: ...
+    @property
+    def outer_iterations(self) -> int: ...
+    @property
+    def coefficients(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def aliased(self) -> npt.NDArray[np.bool_]: ...
+    @property
+    def vcov_kind(self) -> str: ...
+    @property
+    def std_errors(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def statistics(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def p_values(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def conf_int(self) -> list[dict[str, Any]]: ...
+    @property
+    def mu(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def eta(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def fe_fitted(self) -> npt.NDArray[np.float64]: ...
+    @property
+    def deviance(self) -> float: ...
+    @property
+    def null_deviance(self) -> float: ...
+    @property
+    def fe_null_deviance(self) -> float: ...
+    @property
+    def log_likelihood(self) -> float: ...
+    @property
+    def ll_null(self) -> float: ...
+    @property
+    def ll_fe_null(self) -> float: ...
+    @property
+    def mcfadden_r2(self) -> float: ...
+    @property
+    def within_pseudo_r2(self) -> float: ...
+    @property
+    def squared_cor(self) -> float: ...
+    @property
+    def pearson_chi2(self) -> float: ...
+    @property
+    def scale(self) -> float: ...
+    @property
+    def aic(self) -> float: ...
+    @property
+    def bic(self) -> float: ...
+    @property
+    def converged(self) -> bool: ...
+    @property
+    def iterations(self) -> int: ...
+    @property
+    def n_obs_input(self) -> int: ...
+    @property
+    def n_obs_retained(self) -> int: ...
+    @property
+    def n_obs(self) -> int: ...
+    @property
+    def n_eff(self) -> float: ...
+    @property
+    def n_separated_dropped(self) -> int: ...
+    @property
+    def separated_rows(self) -> npt.NDArray[np.int64]: ...
+    @property
+    def n_singletons_dropped(self) -> int: ...
+    @property
+    def active_mask(self) -> npt.NDArray[np.bool_]: ...
+    @property
+    def rank(self) -> int: ...
+    @property
+    def absorbed_dof(self) -> int: ...
+    @property
+    def fe_group_counts(self) -> npt.NDArray[np.int64]: ...
+    @property
+    def connected_components(self) -> int: ...
+    @property
+    def df_resid(self) -> float: ...
+    @property
+    def df_t(self) -> float | None: ...
+    @property
+    def weight_kind(self) -> str: ...
+    @property
+    def col_names(self) -> list[str]: ...
+    @property
+    def wald_test(self) -> dict[str, Any] | None: ...
+    def summary(self) -> SummaryTable: ...
+    def vcov(
+        self,
+        vcov_kind: str | None = None,
+        clusters: Any | None = None,
+        max_lags: int | None = None,
+        kernel: str = "bartlett",
+        small_sample_correction: bool | None = None,
+        time_ids: Any | None = None,
+        clip_psd: bool = True,
+    ) -> npt.NDArray[np.float64]: ...
+    def confint(
+        self,
+        level: float = 0.95,
+        vcov_kind: str | None = None,
+        clusters: Any | None = None,
+        max_lags: int | None = None,
+        kernel: str = "bartlett",
+        small_sample_correction: bool | None = None,
+        time_ids: Any | None = None,
+        clip_psd: bool = True,
+    ) -> npt.NDArray[np.float64]: ...
+    def tidy(self, conf_int: bool = False, level: float = 0.95) -> dict[str, Any]: ...
+    def glance(self) -> dict[str, Any]: ...
+    def to_polars(self) -> Any: ...
+    def to_pandas(self) -> Any: ...
+    def to_dict(self) -> dict[str, Any]: ...
+
+class FixestMultiResult:
+    """Frozen multi-estimation collection returned by `fit_feols_multi` / `fit_fe*_multi`."""
+
+    @property
+    def raw_formula(self) -> str: ...
+    @property
+    def model_names(self) -> list[str]: ...
+    @property
+    def formulas(self) -> list[str]: ...
+    @property
+    def lhs_labels(self) -> list[str]: ...
+    @property
+    def rhs_step_labels(self) -> list[str]: ...
+    @property
+    def fe_step_labels(self) -> list[str]: ...
+    @property
+    def split_labels(self) -> list[str | None]: ...
+    @property
+    def models(self) -> list[Any]: ...
+    def etable(self, fmt: str = "console") -> str: ...
+    def to_dicts(self) -> list[dict[str, Any]]: ...
+    def __len__(self) -> int: ...
+    def __getitem__(self, idx: int) -> Any: ...
+
+class RiTestResult:
+    """Frozen randomization-inference result returned by `ritest_feols` and `ritest_ols`."""
+
+    @property
+    def observed_stat(self) -> float: ...
+    @property
+    def observed_coef(self) -> float: ...
+    @property
+    def p_value(self) -> float: ...
+    @property
+    def mc_se(self) -> float: ...
+    @property
+    def p_value_ci(self) -> tuple[float, float]: ...
+    @property
+    def n_reps_requested(self) -> int: ...
+    @property
+    def n_reps_valid(self) -> int: ...
+    @property
+    def n_degenerate_skipped(self) -> int: ...
+    @property
+    def stat_kind(self) -> str: ...
+    @property
+    def null_value(self) -> float: ...
+    @property
+    def draws(self) -> npt.NDArray[np.float64] | None: ...
+    def to_dict(self) -> dict[str, Any]: ...
+
 class IvResult:
     """Frozen Instrumental Variables result handle returned by `fit_iv` and `fit_iv_formula`."""
 
@@ -622,10 +925,342 @@ def fit_rdd(
 ) -> dict[str, Any]: ...
 def rdd_density_test(running_var: Any, cutoff: float = 0.0) -> dict[str, Any]: ...
 
+# HDFE GLM / PPML / NegBin, FixestMulti & Randomization Inference (Wave A3)
+def fit_fe_glm(
+    y: Any,
+    x: Any,
+    fe_groups: Any | None = None,
+    family: str = "poisson",
+    link: str | None = None,
+    link_power: float | None = None,
+    nb_alpha: float = 1.0,
+    tweedie_power: float = 1.5,
+    offset: Any | None = None,
+    scale_method: str = "auto",
+    vcov: str = "homoskedastic",
+    clusters: Any | None = None,
+    time_ids: Any | None = None,
+    hac_lags: int | None = None,
+    hac_kernel: str = "bartlett",
+    small_sample_correction: bool = True,
+    clip_psd: bool = True,
+    weights: Any | None = None,
+    weight_type: str | None = None,
+    missing: str = "raise",
+    drop_singletons: bool = True,
+    separation_check: str = "fe_and_relu",
+    nested_fe_dof_adjust: bool = True,
+    tol: float = 1e-9,
+    max_iter: int = 50,
+    hdfe_tol: float = 1e-11,
+    hdfe_max_iter: int = 10000,
+    alpha: float = 0.05,
+    col_names: list[str] | None = None,
+    wald_r: Any | None = None,
+    wald_q: Any | None = None,
+) -> FeGlmResult: ...
+def fit_fe_glm_formula(
+    formula: str,
+    data: Any,
+    family: str = "poisson",
+    link: str | None = None,
+    link_power: float | None = None,
+    nb_alpha: float = 1.0,
+    tweedie_power: float = 1.5,
+    offset: Any | None = None,
+    scale_method: str = "auto",
+    vcov: str = "homoskedastic",
+    clusters: Any | None = None,
+    time_ids: Any | None = None,
+    hac_lags: int | None = None,
+    hac_kernel: str = "bartlett",
+    small_sample_correction: bool = True,
+    clip_psd: bool = True,
+    weights: Any | None = None,
+    weight_type: str | None = None,
+    missing: str = "omit",
+    drop_singletons: bool = True,
+    separation_check: str = "fe_and_relu",
+    nested_fe_dof_adjust: bool = True,
+    tol: float = 1e-9,
+    max_iter: int = 50,
+    hdfe_tol: float = 1e-11,
+    hdfe_max_iter: int = 10000,
+    alpha: float = 0.05,
+    wald_r: Any | None = None,
+    wald_q: Any | None = None,
+) -> FeGlmResult: ...
+def fit_fe_poisson(
+    y: Any,
+    x: Any,
+    fe_groups: Any | None = None,
+    offset: Any | None = None,
+    scale_method: str = "auto",
+    vcov: str = "homoskedastic",
+    clusters: Any | None = None,
+    time_ids: Any | None = None,
+    hac_lags: int | None = None,
+    hac_kernel: str = "bartlett",
+    small_sample_correction: bool = True,
+    clip_psd: bool = True,
+    weights: Any | None = None,
+    weight_type: str | None = None,
+    missing: str = "raise",
+    drop_singletons: bool = True,
+    separation_check: str = "fe_and_relu",
+    nested_fe_dof_adjust: bool = True,
+    tol: float = 1e-9,
+    max_iter: int = 50,
+    hdfe_tol: float = 1e-11,
+    hdfe_max_iter: int = 10000,
+    alpha: float = 0.05,
+    col_names: list[str] | None = None,
+    wald_r: Any | None = None,
+    wald_q: Any | None = None,
+) -> FeGlmResult: ...
+def fit_fe_poisson_formula(
+    formula: str,
+    data: Any,
+    offset: Any | None = None,
+    scale_method: str = "auto",
+    vcov: str = "homoskedastic",
+    clusters: Any | None = None,
+    time_ids: Any | None = None,
+    hac_lags: int | None = None,
+    hac_kernel: str = "bartlett",
+    small_sample_correction: bool = True,
+    clip_psd: bool = True,
+    weights: Any | None = None,
+    weight_type: str | None = None,
+    missing: str = "omit",
+    drop_singletons: bool = True,
+    separation_check: str = "fe_and_relu",
+    nested_fe_dof_adjust: bool = True,
+    tol: float = 1e-9,
+    max_iter: int = 50,
+    hdfe_tol: float = 1e-11,
+    hdfe_max_iter: int = 10000,
+    alpha: float = 0.05,
+    wald_r: Any | None = None,
+    wald_q: Any | None = None,
+) -> FeGlmResult: ...
+def fit_fe_negbin(
+    y: Any,
+    x: Any,
+    fe_groups: Any | None = None,
+    offset: Any | None = None,
+    vcov: str = "homoskedastic",
+    clusters: Any | None = None,
+    time_ids: Any | None = None,
+    hac_lags: int | None = None,
+    hac_kernel: str = "bartlett",
+    small_sample_correction: bool = True,
+    clip_psd: bool = True,
+    weights: Any | None = None,
+    weight_type: str | None = None,
+    missing: str = "raise",
+    drop_singletons: bool = True,
+    separation_check: str = "fe_and_relu",
+    nested_fe_dof_adjust: bool = True,
+    tol: float = 1e-9,
+    max_iter: int = 50,
+    hdfe_tol: float = 1e-11,
+    hdfe_max_iter: int = 10000,
+    alpha: float = 0.05,
+    col_names: list[str] | None = None,
+    wald_r: Any | None = None,
+    wald_q: Any | None = None,
+) -> FeNegBinResult: ...
+def fit_fe_negbin_formula(
+    formula: str,
+    data: Any,
+    offset: Any | None = None,
+    vcov: str = "homoskedastic",
+    clusters: Any | None = None,
+    time_ids: Any | None = None,
+    hac_lags: int | None = None,
+    hac_kernel: str = "bartlett",
+    small_sample_correction: bool = True,
+    clip_psd: bool = True,
+    weights: Any | None = None,
+    weight_type: str | None = None,
+    missing: str = "omit",
+    drop_singletons: bool = True,
+    separation_check: str = "fe_and_relu",
+    nested_fe_dof_adjust: bool = True,
+    tol: float = 1e-9,
+    max_iter: int = 50,
+    hdfe_tol: float = 1e-11,
+    hdfe_max_iter: int = 10000,
+    alpha: float = 0.05,
+    wald_r: Any | None = None,
+    wald_q: Any | None = None,
+) -> FeNegBinResult: ...
+def fit_feols_multi(
+    formula: str,
+    data: Any,
+    split: str | None = None,
+    fsplit: str | None = None,
+    vcov: str = "homoskedastic",
+    clusters: Any | None = None,
+    time_ids: Any | None = None,
+    hac_lags: int | None = None,
+    hac_kernel: str = "bartlett",
+    small_sample_correction: bool = True,
+    clip_psd: bool = True,
+    weights: Any | None = None,
+    weight_type: str | None = None,
+    missing: str = "omit",
+    drop_singletons: bool = True,
+    nested_fe_dof_adjust: bool = True,
+    hdfe_tol: float = 1e-10,
+    hdfe_max_iter: int = 10000,
+    alpha: float = 0.05,
+) -> FixestMultiResult: ...
+def fit_feglm_multi(
+    formula: str,
+    data: Any,
+    family: str = "poisson",
+    link: str | None = None,
+    link_power: float | None = None,
+    nb_alpha: float = 1.0,
+    tweedie_power: float = 1.5,
+    split: str | None = None,
+    fsplit: str | None = None,
+    offset: Any | None = None,
+    scale_method: str = "auto",
+    vcov: str = "homoskedastic",
+    clusters: Any | None = None,
+    time_ids: Any | None = None,
+    hac_lags: int | None = None,
+    hac_kernel: str = "bartlett",
+    small_sample_correction: bool = True,
+    clip_psd: bool = True,
+    weights: Any | None = None,
+    weight_type: str | None = None,
+    missing: str = "omit",
+    drop_singletons: bool = True,
+    separation_check: str = "fe_and_relu",
+    nested_fe_dof_adjust: bool = True,
+    tol: float = 1e-9,
+    max_iter: int = 50,
+    hdfe_tol: float = 1e-11,
+    hdfe_max_iter: int = 10000,
+    alpha: float = 0.05,
+) -> FixestMultiResult: ...
+def fit_fepois_multi(
+    formula: str,
+    data: Any,
+    split: str | None = None,
+    fsplit: str | None = None,
+    offset: Any | None = None,
+    scale_method: str = "auto",
+    vcov: str = "homoskedastic",
+    clusters: Any | None = None,
+    time_ids: Any | None = None,
+    hac_lags: int | None = None,
+    hac_kernel: str = "bartlett",
+    small_sample_correction: bool = True,
+    clip_psd: bool = True,
+    weights: Any | None = None,
+    weight_type: str | None = None,
+    missing: str = "omit",
+    drop_singletons: bool = True,
+    separation_check: str = "fe_and_relu",
+    nested_fe_dof_adjust: bool = True,
+    tol: float = 1e-9,
+    max_iter: int = 50,
+    hdfe_tol: float = 1e-11,
+    hdfe_max_iter: int = 10000,
+    alpha: float = 0.05,
+) -> FixestMultiResult: ...
+def fit_fenegbin_multi(
+    formula: str,
+    data: Any,
+    split: str | None = None,
+    fsplit: str | None = None,
+    offset: Any | None = None,
+    vcov: str = "homoskedastic",
+    clusters: Any | None = None,
+    time_ids: Any | None = None,
+    hac_lags: int | None = None,
+    hac_kernel: str = "bartlett",
+    small_sample_correction: bool = True,
+    clip_psd: bool = True,
+    weights: Any | None = None,
+    weight_type: str | None = None,
+    missing: str = "omit",
+    drop_singletons: bool = True,
+    separation_check: str = "fe_and_relu",
+    nested_fe_dof_adjust: bool = True,
+    tol: float = 1e-9,
+    max_iter: int = 50,
+    hdfe_tol: float = 1e-11,
+    hdfe_max_iter: int = 10000,
+    alpha: float = 0.05,
+) -> FixestMultiResult: ...
+def ritest_feols(
+    y: Any,
+    x: Any,
+    fe_groups: Any | None = None,
+    target_col: int = 0,
+    null_value: float = 0.0,
+    n_reps: int = 999,
+    seed: int = 0,
+    scheme: str = "unrestricted",
+    strata: Any | None = None,
+    perm_clusters: Any | None = None,
+    stat_kind: str = "t_stat",
+    vcov: str = "homoskedastic",
+    clusters: Any | None = None,
+    time_ids: Any | None = None,
+    hac_lags: int | None = None,
+    hac_kernel: str = "bartlett",
+    small_sample_correction: bool = True,
+    clip_psd: bool = True,
+    weights: Any | None = None,
+    weight_type: str | None = None,
+    missing: str = "raise",
+    drop_singletons: bool = True,
+    nested_fe_dof_adjust: bool = True,
+    hdfe_tol: float = 1e-10,
+    hdfe_max_iter: int = 10000,
+    alpha: float = 0.05,
+    store_draws: bool = False,
+) -> RiTestResult: ...
+def ritest_ols(
+    y: Any,
+    x: Any,
+    target_col: int = 0,
+    null_value: float = 0.0,
+    n_reps: int = 999,
+    seed: int = 0,
+    scheme: str = "unrestricted",
+    strata: Any | None = None,
+    perm_clusters: Any | None = None,
+    stat_kind: str = "t_stat",
+    vcov: str = "homoskedastic",
+    clusters: Any | None = None,
+    time_ids: Any | None = None,
+    hac_lags: int | None = None,
+    hac_kernel: str = "bartlett",
+    small_sample_correction: bool = True,
+    clip_psd: bool = True,
+    weights: Any | None = None,
+    weight_type: str | None = None,
+    missing: str = "raise",
+    alpha: float = 0.05,
+    store_draws: bool = False,
+) -> RiTestResult: ...
+
 __all__ = [
+    "FeGlmResult",
+    "FeNegBinResult",
     "FeOlsResult",
+    "FixestMultiResult",
     "IvResult",
     "PreparedFeOls",
+    "RiTestResult",
     "fit_augmented_synth",
     "fit_between",
     "fit_borusyak_imputation",
@@ -633,9 +1268,19 @@ __all__ = [
     "fit_dynamic_panel_gmm",
     "fit_event_study",
     "fit_fama_macbeth",
+    "fit_fe_glm",
+    "fit_fe_glm_formula",
+    "fit_fe_negbin",
+    "fit_fe_negbin_formula",
     "fit_fe_ols",
     "fit_fe_ols_formula",
     "fit_fe_ols_multi",
+    "fit_fe_poisson",
+    "fit_fe_poisson_formula",
+    "fit_feglm_multi",
+    "fit_fenegbin_multi",
+    "fit_feols_multi",
+    "fit_fepois_multi",
     "fit_first_difference",
     "fit_iv",
     "fit_iv_formula",
@@ -654,4 +1299,6 @@ __all__ = [
     "pesaran_cd_test",
     "prepare_fe_ols",
     "rdd_density_test",
+    "ritest_feols",
+    "ritest_ols",
 ]

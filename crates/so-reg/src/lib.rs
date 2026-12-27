@@ -53,7 +53,7 @@ pub use discrete::{
 pub use gee::{GeeConfig, GeeFit, GeeModel, WorkingCorrelation};
 pub use glm::{
     GlmConfig, GlmFamily, GlmFit, GlmLink, GlmModel, MarginalEffectKind, MarginalEffectsResult,
-    ScaleMethod,
+    Nb2LogLikEval, ScaleMethod, nb2_loglik_and_derivs,
 };
 pub use linear::{
     Cr0Estimability, GlsModel, GlsarFit, GlsarModel, LinearFit, LinearPrediction, OlsModel,

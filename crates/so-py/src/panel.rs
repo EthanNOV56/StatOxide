@@ -16,7 +16,10 @@ use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArr
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
-use so_core::{HypothesisTest, MissingPolicy, ModelColumn, Table};
+use so_core::{
+    ColumnView, HypothesisTest, MissingPolicy, ModelColumn, OwnedColumn, Table, TableFormat,
+    TableView, Weights,
+};
 use so_formula::Formula;
 use so_linalg::{Mat, col_to_vec, mat_vec_mul, validate_finite_mat};
 use so_panel::{
@@ -25,14 +28,16 @@ use so_panel::{
     ControlGroup, DidAggEntry, DidAggregation, DidAggregationResult, DidEstMethod,
     DynamicPanelConfig, DynamicPanelGmm, DynamicPanelGmmFit, DynamicPanelMethod, EquationFit,
     EventStudy, EventStudyConfig, EventStudyFit, EventTimeEstimate, FamaMacBeth, FamaMacBethConfig,
-    FamaMacBethFit, FamaMacBethSeMethod, FeOlsConfig, FeOlsFit, FeOlsModel, FirstDifferenceModel,
-    HonestDidMethod, HonestDidResult, HonestDidSensitivity, IvConfig, IvDiagnostics, IvEstimator,
-    IvFit, IvModel, PanelLinearConfig, PanelLinearFit, PanelVcovSpec, PooledOlsModel,
-    PreparedFeOls, RandomEffectsConfig, RandomEffectsFit, RandomEffectsModel, RddConfig,
-    RddDensityTestResult, RddFit, RddKernel, RddModel, ReVarianceMethod, SdidConfig, SdidFit,
-    SdidSeMethod, SunAbraham, SunAbrahamConfig, SunAbrahamFit, SurConfig, SurFit, SurModel,
+    FamaMacBethFit, FamaMacBethSeMethod, FeGlmConfig, FeGlmFit, FeGlmModel, FeNegBinFit,
+    FeNegBinModel, FeOlsConfig, FeOlsFit, FeOlsModel, FePoissonModel, FirstDifferenceModel,
+    FixestMulti, HonestDidMethod, HonestDidResult, HonestDidSensitivity, IvConfig, IvDiagnostics,
+    IvEstimator, IvFit, IvModel, MultiSplitMode, PanelLinearConfig, PanelLinearFit, PanelVcovSpec,
+    PooledOlsModel, PreparedFeOls, RandomEffectsConfig, RandomEffectsFit, RandomEffectsModel,
+    RddConfig, RddDensityTestResult, RddFit, RddKernel, RddModel, ReVarianceMethod,
+    RiPermutationScheme, RiStatKind, RiTestConfig, RiTestResult, SdidConfig, SdidFit, SdidSeMethod,
+    SeparationCheck, SunAbraham, SunAbrahamConfig, SunAbrahamFit, SurConfig, SurFit, SurModel,
     SynthConfig, SynthFit, SyntheticControl, SyntheticDid, SystemEquation, ThreeSlsFit,
-    ThreeSlsModel,
+    ThreeSlsModel, feglm_multi, fenegbin_multi, feols_multi, fepois_multi,
 };
 
 use crate::arrow_bridge::extract_table;
@@ -40,9 +45,14 @@ use crate::numpy_bridge::{
     Array1F64, Array2F64, extract_cluster_ways, extract_design_2d, extract_usize_vec,
     mat_to_pyarray2, reject_numpy_masked, vec_f64_to_pyarray1, vec_usize_to_pyarray1,
 };
+use crate::reg::{parse_glm_family, parse_scale_method, resolve_glm_link};
 use crate::result_common::{
     ParsedVcovOverride, PyRichFit, PySummaryTable, compute_confint_matrix,
-    extract_opt_usize_no_bool, predictor_only_encoding, weight_kind_label,
+    extract_array1_f64_no_bool, extract_design_2d_no_bool, extract_f64_no_bool_py,
+    extract_opt_f64_no_bool_py, extract_opt_strict_bool_py, extract_opt_usize_no_bool,
+    extract_opt_usize_no_bool_py, extract_strict_bool_py, extract_u64_no_bool_py,
+    extract_usize_no_bool_py, extract_usize_vec_no_bool, is_py_or_np_bool, predictor_only_encoding,
+    weight_kind_label,
 };
 use crate::{
     conf_int_to_dict, conf_ints_to_pylist, hypothesis_test_to_dict, parse_deferred_clusters,
@@ -53,6 +63,70 @@ use crate::{
 // ============================================================================
 // Parsing & marshaling helpers
 // ============================================================================
+
+/// Validate full-vector non-`NaN` ADR-005 weight invariants (`±Inf`, negative values,
+/// fractional / `> 2^53` `Frequency` weights) and slice to `aux_kept` while preserving
+/// `NaN` entries so `Formula::materialize_with_aux` handles them under `MissingPolicy`.
+fn slice_weights_preserving_nan(
+    weights: &Weights,
+    aux_kept: &[usize],
+    orig_nrows: usize,
+    context: &str,
+) -> so_core::SoResult<Weights> {
+    const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0; // 2^53
+    let Some(w) = weights.as_slice() else {
+        return Ok(Weights::Uniform);
+    };
+    if w.len() != orig_nrows {
+        return Err(so_core::SoError::DimensionMismatch {
+            context: context.to_owned(),
+            expected: orig_nrows,
+            actual: w.len(),
+        });
+    }
+    let is_freq = matches!(weights, Weights::Frequency(_));
+    for (index, &raw_w) in w.iter().enumerate() {
+        if raw_w.is_infinite() {
+            return Err(so_core::SoError::NonFiniteInput {
+                name: "weights".to_owned(),
+                index,
+            });
+        }
+        if raw_w.is_nan() {
+            continue;
+        }
+        let v = if raw_w == 0.0 { 0.0 } else { raw_w };
+        if v < 0.0 {
+            return Err(so_core::SoError::InvalidInput(format!(
+                "weight at index {index} must be non-negative, got {v}"
+            )));
+        }
+        if is_freq && (v.fract() != 0.0 || v > MAX_EXACT_F64_INT) {
+            return Err(so_core::SoError::InvalidInput(format!(
+                "frequency weight at index {index} must be an exact non-negative integer <= 2^53, got {v}"
+            )));
+        }
+    }
+    if aux_kept.len() == orig_nrows {
+        return Ok(weights.clone());
+    }
+    let mut sub = Vec::with_capacity(aux_kept.len());
+    for (pos, &r) in aux_kept.iter().enumerate() {
+        if r >= w.len() {
+            return Err(so_core::SoError::InvalidInput(format!(
+                "{context}: row index {r} at position {pos} out of bounds for {} weight(s)",
+                w.len()
+            )));
+        }
+        sub.push(w[r]);
+    }
+    Ok(match weights {
+        Weights::Uniform => Weights::Uniform,
+        Weights::Frequency(_) => Weights::Frequency(sub),
+        Weights::Analytic(_) => Weights::Analytic(sub),
+        Weights::Sampling(_) => Weights::Sampling(sub),
+    })
+}
 
 /// Fast-path cluster/group extraction for contiguous 1D `int64`/`int32` NumPy arrays,
 /// avoiding intermediate `Vec<i64>` copies and failed 2D/usize probes on the common case.
@@ -81,6 +155,279 @@ fn extract_cluster_ways_fast(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<usize>>
         return Ok(vec![out]);
     }
     extract_cluster_ways(obj)
+}
+
+fn extract_cluster_ways_no_bool(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<usize>>> {
+    reject_numpy_masked(obj, "cluster/group array")?;
+    if obj.extract::<PyReadonlyArray1<'_, bool>>().is_ok()
+        || obj.extract::<PyReadonlyArray2<'_, bool>>().is_ok()
+        || is_py_or_np_bool(obj)
+    {
+        return Err(PyTypeError::new_err(
+            "expected non-negative integer group/cluster IDs, not bool",
+        ));
+    }
+    if obj.extract::<PyReadonlyArray1<'_, i64>>().is_err()
+        && obj.extract::<PyReadonlyArray1<'_, i32>>().is_err()
+        && obj.extract::<PyReadonlyArray2<'_, i64>>().is_err()
+        && obj.extract::<PyReadonlyArray2<'_, i32>>().is_err()
+        && let Ok(iter) = obj.try_iter()
+    {
+        for item in iter {
+            let elem = item?;
+            if is_py_or_np_bool(&elem) || elem.extract::<PyReadonlyArray1<'_, bool>>().is_ok() {
+                return Err(PyTypeError::new_err(
+                    "group/cluster IDs must be non-negative integers, not bool",
+                ));
+            }
+            if elem.extract::<PyReadonlyArray1<'_, i64>>().is_err()
+                && elem.extract::<PyReadonlyArray1<'_, i32>>().is_err()
+                && let Ok(inner) = elem.try_iter()
+            {
+                for sub in inner {
+                    let s = sub?;
+                    if is_py_or_np_bool(&s) {
+                        return Err(PyTypeError::new_err(
+                            "group/cluster IDs must be non-negative integers, not bool",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    extract_cluster_ways_fast(obj)
+}
+
+fn extract_fe_groups_opt_no_bool(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<Vec<usize>>> {
+    let Some(val) = obj else {
+        return Ok(Vec::new());
+    };
+    if val.is_none() {
+        return Ok(Vec::new());
+    }
+    if is_py_or_np_bool(val) {
+        return Err(PyTypeError::new_err(
+            "`fe_groups` must be None or a sequence of integer group arrays, not bool",
+        ));
+    }
+    if let Ok(seq_len) = val.len()
+        && seq_len == 0
+    {
+        return Ok(Vec::new());
+    }
+    extract_cluster_ways_no_bool(val)
+}
+
+fn parse_separation_check(name: &str) -> PyResult<SeparationCheck> {
+    match name.to_ascii_lowercase().as_str() {
+        "none" | "off" => Ok(SeparationCheck::None),
+        "fe_only" | "fe-only" | "fe" => Ok(SeparationCheck::FeOnly),
+        "fe_and_relu" | "fe-and-relu" | "cgz" | "relu" | "default" => {
+            Ok(SeparationCheck::FeAndReLu)
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid separation_check `{other}` (expected 'none', 'fe_only', or 'fe_and_relu')"
+        ))),
+    }
+}
+
+fn parse_ri_stat_kind(name: &str) -> PyResult<RiStatKind> {
+    match name.to_ascii_lowercase().as_str() {
+        "coef" | "c" | "randomization_c" | "randomization-c" => Ok(RiStatKind::Coef),
+        "t_stat" | "t-stat" | "tstat" | "t" | "randomization_t" | "randomization-t" => {
+            Ok(RiStatKind::TStat)
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid stat_kind `{other}` (expected 'coef' or 't_stat')"
+        ))),
+    }
+}
+
+fn parse_table_format_panel(name: &str) -> PyResult<TableFormat> {
+    match name.to_ascii_lowercase().as_str() {
+        "console" | "text" | "ascii" | "plain" => Ok(TableFormat::Console),
+        "markdown" | "md" | "gfm" => Ok(TableFormat::Markdown),
+        "latex" | "tex" => Ok(TableFormat::Latex),
+        "html" => Ok(TableFormat::Html),
+        "typst" | "typ" => Ok(TableFormat::Typst),
+        other => Err(PyValueError::new_err(format!(
+            "invalid table format `{other}` (expected 'console', 'markdown', 'latex', 'html', or 'typst')"
+        ))),
+    }
+}
+
+fn parse_multi_split_mode(
+    split: Option<String>,
+    fsplit: Option<String>,
+) -> PyResult<MultiSplitMode> {
+    match (split, fsplit) {
+        (Some(_), Some(_)) => Err(PyValueError::new_err(
+            "cannot specify both `split` and `fsplit`; provide at most one",
+        )),
+        (Some(col), None) => Ok(MultiSplitMode::Split(col)),
+        (None, Some(col)) => Ok(MultiSplitMode::FSplit(col)),
+        (None, None) => Ok(MultiSplitMode::None),
+    }
+}
+
+fn subset_table_by_rows(view: &TableView<'_>, rows: &[usize]) -> so_core::SoResult<Table> {
+    let mut cols: Vec<(String, OwnedColumn)> = Vec::with_capacity(view.ncols());
+    for name in view.column_names() {
+        let col = view.column(name)?;
+        let owned = match col {
+            ColumnView::F64(s) => OwnedColumn::F64(rows.iter().map(|&i| s[i]).collect()),
+            ColumnView::I64(s) => OwnedColumn::I64(rows.iter().map(|&i| s[i]).collect()),
+            ColumnView::Bool(s) => OwnedColumn::Bool(rows.iter().map(|&i| s[i]).collect()),
+            ColumnView::Categorical { codes, levels } => OwnedColumn::Categorical {
+                codes: rows.iter().map(|&i| codes[i]).collect(),
+                levels: levels.to_vec(),
+            },
+        };
+        cols.push((name.to_owned(), owned));
+    }
+    Table::from_columns(cols)
+}
+
+/// Collect all column names explicitly referenced by a parsed [`Formula`] (LHS, terms, FEs,
+/// offsets, IV, and random effects).
+fn collect_formula_referenced_vars(parsed: &Formula, out: &mut std::collections::HashSet<String>) {
+    let mut iset = indexmap::IndexSet::new();
+    if let Some(ref lhs) = parsed.lhs {
+        lhs.referenced_vars(&mut iset);
+    }
+    for term in &parsed.terms {
+        term.referenced_vars(&mut iset);
+    }
+    for fe in &parsed.fe_terms {
+        fe.referenced_vars(&mut iset);
+    }
+    for off in &parsed.offsets {
+        off.referenced_vars(&mut iset);
+    }
+    if let Some(ref iv) = parsed.iv {
+        for t in &iv.endog {
+            t.referenced_vars(&mut iset);
+        }
+        for t in &iv.instruments {
+            t.referenced_vars(&mut iset);
+        }
+    }
+    for re in &parsed.random_effects {
+        for t in &re.terms {
+            t.referenced_vars(&mut iset);
+        }
+        for g in &re.group_vars {
+            iset.insert(g.clone());
+        }
+    }
+    for v in iset {
+        out.insert(v);
+    }
+}
+
+/// Build a zero-copy [`TableView`] excluding auxiliary cluster/time columns that are NOT
+/// explicitly referenced by `formula` (or `split_col`), preventing `~ .` wildcard leakage
+/// and false numeric-i64 errors on 64-bit cluster IDs.
+fn exclude_unreferenced_aux_from_view<'a>(
+    view: &TableView<'a>,
+    aux_cols: &[&str],
+    formula: &str,
+    is_multi: bool,
+    split_col: Option<&str>,
+) -> so_core::SoResult<TableView<'a>> {
+    if aux_cols.is_empty() {
+        return Ok(view.clone());
+    }
+    let mut referenced = std::collections::HashSet::new();
+    if let Some(sc) = split_col {
+        referenced.insert(sc.to_owned());
+    }
+    if is_multi {
+        if let Ok(mf) = Formula::parse_multi(formula) {
+            for spec in &mf.specs {
+                collect_formula_referenced_vars(&spec.formula, &mut referenced);
+            }
+        }
+    } else if let Ok(parsed) = Formula::parse(formula) {
+        collect_formula_referenced_vars(&parsed, &mut referenced);
+    }
+    let to_drop: Vec<&str> = aux_cols
+        .iter()
+        .copied()
+        .filter(|name| !referenced.contains(*name))
+        .collect();
+    if to_drop.is_empty() {
+        return Ok(view.clone());
+    }
+    let mut cols = Vec::with_capacity(view.ncols());
+    for name in view.column_names() {
+        if !to_drop.contains(&name) {
+            cols.push((name, view.column(name)?));
+        }
+    }
+    TableView::from_columns(cols)
+}
+
+/// Filter rows where auxiliary table columns (e.g. `clusters="firm"`, `time_ids="year"`)
+/// are missing, respecting `MissingPolicy::{Raise, Omit}` and zero-copy fast path when clean.
+fn filter_table_for_aux_cols(
+    view: &TableView<'_>,
+    aux_cols: &[&str],
+    policy: MissingPolicy,
+) -> so_core::SoResult<(Option<Table>, Vec<usize>, bool)> {
+    let n = view.nrows();
+    if aux_cols.is_empty() {
+        return Ok((None, (0..n).collect(), false));
+    }
+    let mut keep = vec![true; n];
+    for &col_name in aux_cols {
+        let col = view.column(col_name)?;
+        match col {
+            ColumnView::F64(vals) => {
+                for (i, &v) in vals.iter().enumerate() {
+                    if v.is_infinite() {
+                        return Err(so_core::SoError::NonFiniteInput {
+                            name: col_name.to_owned(),
+                            index: i,
+                        });
+                    }
+                    if v.is_nan() {
+                        if policy == MissingPolicy::Raise {
+                            return Err(so_core::SoError::NonFiniteInput {
+                                name: col_name.to_owned(),
+                                index: i,
+                            });
+                        }
+                        keep[i] = false;
+                    }
+                }
+            }
+            ColumnView::Categorical { codes, .. } => {
+                for (i, &c) in codes.iter().enumerate() {
+                    if c < 0 {
+                        if policy == MissingPolicy::Raise {
+                            return Err(so_core::SoError::InvalidInput(format!(
+                                "missing value in column `{col_name}` at row {i}"
+                            )));
+                        }
+                        keep[i] = false;
+                    }
+                }
+            }
+            ColumnView::I64(_) | ColumnView::Bool(_) => {}
+        }
+    }
+    let kept_rows: Vec<usize> = keep
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &k)| k.then_some(i))
+        .collect();
+    if kept_rows.len() == n {
+        return Ok((None, kept_rows, false));
+    }
+    let has_interior = MissingPolicy::has_interior_omission(&kept_rows);
+    let sub = subset_table_by_rows(view, &kept_rows)?;
+    Ok((Some(sub), kept_rows, has_interior))
 }
 
 /// Extract optional FE group dimensions (allows `None` or empty sequence for 0-way FE).
@@ -339,6 +686,48 @@ fn parse_iv_estimator(name: &str, fuller_alpha: f64, gmm_steps: usize) -> PyResu
     }
 }
 
+fn reject_bool_2d_or_1d(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<()> {
+    reject_numpy_masked(obj, name)?;
+    if obj.extract::<PyReadonlyArray2<'_, bool>>().is_ok()
+        || obj.extract::<PyReadonlyArray1<'_, bool>>().is_ok()
+        || is_py_or_np_bool(obj)
+    {
+        return Err(PyTypeError::new_err(format!(
+            "`{name}` must be numeric, not bool"
+        )));
+    }
+    if obj.extract::<PyReadonlyArray2<'_, f64>>().is_err()
+        && obj.extract::<PyReadonlyArray2<'_, i64>>().is_err()
+        && obj.extract::<PyReadonlyArray2<'_, i32>>().is_err()
+        && obj.extract::<PyReadonlyArray2<'_, f32>>().is_err()
+        && obj.extract::<PyReadonlyArray1<'_, f64>>().is_err()
+        && obj.extract::<PyReadonlyArray1<'_, i64>>().is_err()
+        && obj.extract::<PyReadonlyArray1<'_, i32>>().is_err()
+        && obj.extract::<PyReadonlyArray1<'_, f32>>().is_err()
+        && let Ok(iter) = obj.try_iter()
+    {
+        for item in iter {
+            let row = item?;
+            if is_py_or_np_bool(&row) {
+                return Err(PyTypeError::new_err(format!(
+                    "`{name}` elements must be numeric, not bool"
+                )));
+            }
+            if let Ok(inner) = row.try_iter() {
+                for cell in inner {
+                    let c = cell?;
+                    if is_py_or_np_bool(&c) {
+                        return Err(PyTypeError::new_err(format!(
+                            "`{name}` elements must be numeric, not bool"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Extract optional linear Wald restriction `(R, q)` where `R` is `(m, p)` (or 1D `(p,)` treated as
 /// `(1, p)`) and `q` is `(m,)` (or scalar, or `None` defaulting to zeros of length `m`).
 fn extract_wald_restriction<'py>(
@@ -351,10 +740,11 @@ fn extract_wald_restriction<'py>(
             "wald_q requires wald_r to be provided",
         )),
         (Some(r_obj), q_opt) => {
+            reject_bool_2d_or_1d(r_obj, "wald_r")?;
             let r_mat = if let Ok(m2) = Array2F64::extract(r_obj) {
                 m2
             } else {
-                let v1 = Array1F64::extract(r_obj)?;
+                let v1 = extract_array1_f64_no_bool(r_obj, "wald_r")?;
                 let s = v1.as_slice()?;
                 Array2F64::Owned(so_linalg::Mat::from_fn(1, s.len(), |_, j| s[j]))
             };
@@ -362,10 +752,17 @@ fn extract_wald_restriction<'py>(
             let q_vec = match q_opt {
                 None => vec![0.0_f64; m],
                 Some(q_obj) => {
-                    if let Ok(scalar) = q_obj.extract::<f64>() {
+                    if is_py_or_np_bool(q_obj) {
+                        return Err(PyTypeError::new_err(
+                            "`wald_q` must be a float or 1D numeric array, not bool",
+                        ));
+                    }
+                    if let Ok(scalar) = extract_f64_no_bool_py(q_obj) {
                         vec![scalar]
                     } else {
-                        Array1F64::extract(q_obj)?.as_slice()?.to_vec()
+                        extract_array1_f64_no_bool(q_obj, "wald_q")?
+                            .as_slice()?
+                            .to_vec()
                     }
                 }
             };
@@ -2531,16 +2928,16 @@ fn fit_fe_ols_formula<'py>(
     vcov: &str,
     clusters: Option<&Bound<'py, PyAny>>,
     time_ids: Option<&Bound<'py, PyAny>>,
-    hac_lags: Option<usize>,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] hac_lags: Option<usize>,
     hac_kernel: &str,
-    small_sample_correction: bool,
-    clip_psd: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] small_sample_correction: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] clip_psd: bool,
     weights: Option<&Bound<'py, PyAny>>,
-    drop_singletons: bool,
-    nested_fe_dof_adjust: bool,
-    hdfe_tol: f64,
-    hdfe_max_iter: usize,
-    alpha: f64,
+    #[pyo3(from_py_with = extract_strict_bool_py)] drop_singletons: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] nested_fe_dof_adjust: bool,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] hdfe_tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] hdfe_max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
     wald_r: Option<&Bound<'py, PyAny>>,
     wald_q: Option<&Bound<'py, PyAny>>,
     weight_type: Option<&str>,
@@ -2548,7 +2945,11 @@ fn fit_fe_ols_formula<'py>(
 ) -> PyResult<PyFeOlsResult> {
     let table = extract_table(py, data)?;
     let weights_vec = match weights {
-        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        Some(w) => Some(
+            extract_array1_f64_no_bool(w, "weights")?
+                .as_slice()?
+                .to_vec(),
+        ),
         None => None,
     };
     let typed_weights = parse_typed_weights(weights_vec, weight_type)?;
@@ -2566,12 +2967,14 @@ fn fit_fe_ols_formula<'py>(
         Some(c) => Some(parse_deferred_clusters(
             c,
             &table,
-            extract_cluster_ways_fast,
+            extract_cluster_ways_no_bool,
         )?),
         None => None,
     };
     let deferred_tids = match time_ids {
-        Some(t) => Some(parse_deferred_time_ids(t, &table, extract_usize_vec)?),
+        Some(t) => Some(parse_deferred_time_ids(t, &table, |o| {
+            extract_usize_vec_no_bool(o, "time_ids")
+        })?),
         None => None,
     };
     // Validate vcov name early before detaching GIL.
@@ -2610,39 +3013,31 @@ fn fit_fe_ols_formula<'py>(
                 aux_table_cols.push(name);
             }
 
-            let parsed = Formula::parse(formula)?;
-            if parsed.iv.is_some() {
-                return Err(so_core::SoError::FormulaError(
-                    "FeOlsModel::fit_formula does not accept IV clauses; use IvModel::fit_formula"
-                        .to_owned(),
-                ));
-            }
-            validate_lossless_i64_excluding(
-                &parsed,
-                "FeOlsModel::fit_formula",
-                &view,
-                &aux_table_cols,
-            )?;
-            let mut aux_numeric: Vec<(&str, &[f64])> = Vec::new();
-            if let Some(w_raw) = typed_weights.as_slice() {
-                aux_numeric.push(("weights", w_raw));
-            }
-            let dm =
-                parsed.materialize_with_aux(&view, policy, &aux_numeric, &aux_table_cols)?;
-            let Some(ref y_col) = dm.y else {
-                return Err(so_core::SoError::FormulaError(
-                    "FeOlsModel::fit_formula requires a response LHS".to_owned(),
-                ));
+            let (sub_tbl, aux_kept, aux_has_interior) =
+                filter_table_for_aux_cols(&view, &aux_table_cols, policy)?;
+            let base_view = match sub_tbl {
+                Some(ref t) => t.as_view(),
+                None => view.clone(),
             };
-            let y_vec = col_to_vec(y_col.as_ref());
-            let has_interior = dm.has_interior_omission();
-            let weights_kept = typed_weights.select_rows(&dm.kept_rows)?;
+            let eff_view = exclude_unreferenced_aux_from_view(
+                &base_view,
+                &aux_table_cols,
+                formula,
+                false,
+                None,
+            )?;
+            let weights_aux = slice_weights_preserving_nan(
+                &typed_weights,
+                &aux_kept,
+                orig_nrows,
+                "FeOlsModel::fit_formula weights",
+            )?;
             let kept_clusters = match &deferred_clusters {
-                Some(dc) => Some(dc.resolve_on_rows(&view, &dm.kept_rows, orig_nrows)?),
+                Some(dc) => Some(dc.resolve_on_rows(&view, &aux_kept, orig_nrows)?),
                 None => None,
             };
             let kept_tids = match &deferred_tids {
-                Some(dt) => Some(dt.resolve_on_rows(&view, &dm.kept_rows, orig_nrows)?),
+                Some(dt) => Some(dt.resolve_on_rows(&view, &aux_kept, orig_nrows)?),
                 None => None,
             };
             let vcov_spec = build_panel_vcov_from_resolved(
@@ -2654,35 +3049,33 @@ fn fit_fe_ols_formula<'py>(
                 small_sample_correction,
                 clip_psd,
             )?;
-            if has_interior && matches!(vcov_spec, PanelVcovSpec::Hac { .. }) {
+            if aux_has_interior && matches!(vcov_spec, PanelVcovSpec::Hac { .. }) {
                 return Err(so_core::SoError::InvalidInput(
                     "VcovKind::HAC is undefined when interior observations were omitted by MissingPolicy::Omit"
                         .to_owned(),
                 ));
             }
-            let fe_refs: Vec<&[usize]> = dm.fe_groups.iter().map(|(_, v)| v.as_slice()).collect();
             let cfg = FeOlsConfig {
                 vcov: vcov_spec,
-                weights: weights_kept,
-                missing: MissingPolicy::Raise,
+                weights: weights_aux,
+                missing: policy,
                 drop_singletons,
                 nested_fe_dof_adjust,
                 hdfe_tol,
                 hdfe_max_iter,
                 alpha,
-                col_names: Some(dm.col_names),
+                col_names: None,
             };
-            let mut fit = FeOlsModel::fit(&y_vec, dm.x.as_ref(), &fe_refs, &cfg)?;
-            if dm.kept_rows.len() != orig_nrows {
+            let mut fit = FeOlsModel::fit_formula(formula, &eff_view, &cfg)?;
+            if aux_kept.len() != orig_nrows {
                 let mut full_mask = vec![false; orig_nrows];
-                for (&orig_i, &is_act) in dm.kept_rows.iter().zip(fit.active_mask.iter()) {
+                for (&orig_i, &is_act) in aux_kept.iter().zip(fit.active_mask.iter()) {
                     full_mask[orig_i] = is_act;
                 }
                 fit.n_obs_input = orig_nrows;
                 fit.active_mask = full_mask;
+                fit.has_interior_omission = fit.has_interior_omission || aux_has_interior;
             }
-            fit.has_interior_omission = has_interior;
-            fit.encoding = Some(dm.encoding);
             let wald = match wald_ref {
                 Some((rm, qv)) => Some(fit.wald_test(rm, qv)?),
                 None => None,
@@ -4356,6 +4749,3506 @@ fn rdd_density_test<'py>(
 }
 
 // ============================================================================
+// 7. Wave A3: HDFE GLM / PPML / NegBin, FixestMulti & Randomization Inference
+// ============================================================================
+
+fn fe_glm_fit_to_dict<'py>(
+    py: Python<'py>,
+    fit: &FeGlmFit,
+    wald: Option<&HypothesisTest>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("family", format!("{:?}", fit.family))?;
+    out.set_item("link", format!("{:?}", fit.link))?;
+    out.set_item("coefficients", PyArray1::from_slice(py, &fit.coefficients))?;
+    out.set_item("aliased", PyArray1::from_slice(py, &fit.aliased))?;
+    out.set_item("vcov", mat_to_pyarray2(py, fit.vcov.as_ref())?)?;
+    out.set_item("vcov_kind", fit.vcov_kind.to_string())?;
+    out.set_item("std_errors", PyArray1::from_slice(py, &fit.std_errors))?;
+    out.set_item("statistics", PyArray1::from_slice(py, &fit.statistics))?;
+    out.set_item("p_values", PyArray1::from_slice(py, &fit.p_values))?;
+    out.set_item("conf_int", conf_ints_to_pylist(py, &fit.conf_int)?)?;
+    out.set_item("mu", PyArray1::from_slice(py, &fit.mu))?;
+    out.set_item("eta", PyArray1::from_slice(py, &fit.eta))?;
+    out.set_item("fe_fitted", PyArray1::from_slice(py, &fit.fe_fitted))?;
+    out.set_item("deviance", fit.deviance)?;
+    out.set_item("null_deviance", fit.null_deviance)?;
+    out.set_item("fe_null_deviance", fit.fe_null_deviance)?;
+    out.set_item("log_likelihood", fit.log_likelihood)?;
+    out.set_item("ll_null", fit.ll_null)?;
+    out.set_item("ll_fe_null", fit.ll_fe_null)?;
+    out.set_item("mcfadden_r2", fit.mcfadden_r2)?;
+    out.set_item("within_pseudo_r2", fit.within_pseudo_r2)?;
+    out.set_item("squared_cor", fit.squared_cor)?;
+    out.set_item("pearson_chi2", fit.pearson_chi2)?;
+    out.set_item("scale", fit.scale)?;
+    out.set_item("is_fixed_dispersion", fit.is_fixed_dispersion)?;
+    out.set_item("aic", fit.aic)?;
+    out.set_item("bic", fit.bic)?;
+    out.set_item(
+        "deviance_residuals",
+        PyArray1::from_slice(py, &fit.deviance_residuals),
+    )?;
+    out.set_item(
+        "pearson_residuals",
+        PyArray1::from_slice(py, &fit.pearson_residuals),
+    )?;
+    out.set_item(
+        "working_residuals",
+        PyArray1::from_slice(py, &fit.working_residuals),
+    )?;
+    out.set_item("converged", fit.converged)?;
+    out.set_item("iterations", fit.iterations)?;
+    out.set_item("n_obs_input", fit.n_obs_input)?;
+    out.set_item("n_obs_retained", fit.n_obs_retained)?;
+    out.set_item("n_obs", fit.n_obs)?;
+    out.set_item("n_eff", fit.n_eff)?;
+    out.set_item("n_separated_dropped", fit.n_separated_dropped)?;
+    out.set_item(
+        "separated_rows",
+        vec_usize_to_pyarray1(py, fit.separated_rows.clone())?,
+    )?;
+    out.set_item("n_singletons_dropped", fit.n_singletons_dropped)?;
+    out.set_item("active_mask", PyArray1::from_slice(py, &fit.active_mask))?;
+    out.set_item("rank", fit.rank)?;
+    out.set_item("absorbed_dof", fit.absorbed_dof)?;
+    out.set_item(
+        "fe_group_counts",
+        vec_usize_to_pyarray1(py, fit.fe_group_counts.clone())?,
+    )?;
+    out.set_item("connected_components", fit.connected_components)?;
+    out.set_item("df_resid", fit.df_resid)?;
+    match fit.df_t {
+        Some(df) => out.set_item("df_t", df)?,
+        None => out.set_item("df_t", py.None())?,
+    }
+    out.set_item("weight_kind", weight_kind_label(fit.weight_kind))?;
+    out.set_item("col_names", fit.col_names.clone())?;
+    match wald {
+        Some(ht) => out.set_item("wald_test", hypothesis_test_to_dict(py, ht.clone())?)?,
+        None => out.set_item("wald_test", py.None())?,
+    }
+    out.set_item("summary", fit.summary().to_markdown())?;
+    Ok(out)
+}
+
+fn fe_negbin_fit_to_dict<'py>(
+    py: Python<'py>,
+    fit: &FeNegBinFit,
+    wald: Option<&HypothesisTest>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = fe_glm_fit_to_dict(py, &fit.glm, wald)?;
+    out.set_item("alpha", fit.alpha)?;
+    out.set_item("theta", fit.theta)?;
+    match fit.theta_std_error {
+        Some(se) => out.set_item("theta_std_error", se)?,
+        None => out.set_item("theta_std_error", py.None())?,
+    }
+    out.set_item("poisson_boundary", fit.poisson_boundary)?;
+    out.set_item("outer_iterations", fit.outer_iterations)?;
+    out.set_item("summary", fit.summary().to_markdown())?;
+    Ok(out)
+}
+
+/// Frozen multi-way HDFE Panel GLM / PPML result handle.
+#[pyclass(frozen, name = "FeGlmResult", module = "statoxide.panel")]
+pub(crate) struct PyFeGlmResult {
+    pub(crate) fit: FeGlmFit,
+    wald_test: Option<HypothesisTest>,
+}
+
+impl PyRichFit for PyFeGlmResult {
+    fn summary_table(&self) -> so_core::SummaryTable {
+        self.fit.summary()
+    }
+
+    fn fit_diagnostics(&self) -> so_core::FitDiagnostics {
+        self.fit.diagnostics()
+    }
+
+    fn term_names(&self) -> &[String] {
+        &self.fit.col_names
+    }
+
+    fn coefficients_slice(&self) -> &[f64] {
+        &self.fit.coefficients
+    }
+
+    fn std_errors_slice(&self) -> &[f64] {
+        &self.fit.std_errors
+    }
+
+    fn statistics_slice(&self) -> &[f64] {
+        &self.fit.statistics
+    }
+
+    fn p_values_slice(&self) -> &[f64] {
+        &self.fit.p_values
+    }
+
+    fn inference_df(&self) -> Option<f64> {
+        self.fit.df_t
+    }
+
+    fn extra_glance_fields<'py>(&self, _py: Python<'py>, out: &Bound<'py, PyDict>) -> PyResult<()> {
+        out.set_item("deviance", self.fit.deviance)?;
+        out.set_item("null_deviance", self.fit.null_deviance)?;
+        out.set_item("fe_null_deviance", self.fit.fe_null_deviance)?;
+        out.set_item("mcfadden_r2", self.fit.mcfadden_r2)?;
+        out.set_item("within_pseudo_r2", self.fit.within_pseudo_r2)?;
+        out.set_item("squared_cor", self.fit.squared_cor)?;
+        out.set_item("scale", self.fit.scale)?;
+        out.set_item("absorbed_dof", self.fit.absorbed_dof)?;
+        out.set_item("n_separated_dropped", self.fit.n_separated_dropped)?;
+        out.set_item("n_singletons_dropped", self.fit.n_singletons_dropped)?;
+        out.set_item("vcov_kind", self.fit.vcov_kind.to_string())?;
+        Ok(())
+    }
+}
+
+impl PyFeGlmResult {
+    pub(crate) fn to_model_column(
+        &self,
+        py: Python<'_>,
+        vcov_override: Option<&ParsedVcovOverride<'_>>,
+    ) -> PyResult<ModelColumn> {
+        let Some(ov) = vcov_override else {
+            return Ok(ModelColumn::from_fit(&self.fit));
+        };
+        if ov.n_boot.is_some() || ov.seed.is_some() {
+            return Err(PyValueError::new_err(
+                "FeGlmResult refit-free vcov override in etable() does not support `n_boot` or `seed`",
+            ));
+        }
+        let spec = parse_panel_vcov_no_bool(
+            &ov.vcov_kind,
+            ov.clusters.as_ref(),
+            ov.time_ids.as_ref(),
+            ov.max_lags,
+            &ov.kernel,
+            ov.small_sample_correction.unwrap_or(true),
+            ov.clip_psd,
+        )?;
+        let updated = py
+            .detach(|| self.fit.with_vcov(&spec))
+            .map_err(so_err_to_py)?;
+        Ok(ModelColumn::from_fit(&updated))
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared refit-free covariance helper for FeGlmResult.vcov and FeGlmResult.confint"
+    )]
+    fn compute_vcov_and_df(
+        &self,
+        py: Python<'_>,
+        vcov_kind: Option<&str>,
+        clusters: Option<&Bound<'_, PyAny>>,
+        max_lags: Option<usize>,
+        kernel: &str,
+        small_sample_correction: Option<bool>,
+        time_ids: Option<&Bound<'_, PyAny>>,
+        clip_psd: bool,
+    ) -> PyResult<(Mat<f64>, Option<f64>)> {
+        let Some(kind_str) = vcov_kind else {
+            if clusters.is_some()
+                || max_lags.is_some()
+                || time_ids.is_some()
+                || small_sample_correction.is_some()
+            {
+                return Err(PyValueError::new_err(
+                    "clusters, max_lags, time_ids, and small_sample_correction require `vcov_kind` to be specified",
+                ));
+            }
+            return Ok((self.fit.vcov.clone(), self.fit.df_t));
+        };
+        let spec = parse_panel_vcov_no_bool(
+            kind_str,
+            clusters,
+            time_ids,
+            max_lags,
+            kernel,
+            small_sample_correction.unwrap_or(true),
+            clip_psd,
+        )?;
+        py.detach(|| self.fit.recompute_vcov(&spec))
+            .map_err(so_err_to_py)
+    }
+}
+
+#[pymethods]
+impl PyFeGlmResult {
+    #[getter]
+    fn family(&self) -> String {
+        format!("{:?}", self.fit.family)
+    }
+    #[getter]
+    fn link(&self) -> String {
+        format!("{:?}", self.fit.link)
+    }
+    #[getter]
+    fn coefficients<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.coefficients)
+    }
+    #[getter]
+    fn aliased<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<bool>> {
+        PyArray1::from_slice(py, &self.fit.aliased)
+    }
+    #[getter]
+    fn vcov_kind(&self) -> String {
+        self.fit.vcov_kind.to_string()
+    }
+    #[getter]
+    fn std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.std_errors)
+    }
+    #[getter]
+    fn statistics<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.statistics)
+    }
+    #[getter]
+    fn p_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.p_values)
+    }
+    #[getter]
+    fn conf_int<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        conf_ints_to_pylist(py, &self.fit.conf_int)
+    }
+    #[getter]
+    fn mu<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.mu)
+    }
+    #[getter]
+    fn eta<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.eta)
+    }
+    #[getter]
+    fn fe_fitted<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.fe_fitted)
+    }
+    #[getter]
+    fn deviance(&self) -> f64 {
+        self.fit.deviance
+    }
+    #[getter]
+    fn null_deviance(&self) -> f64 {
+        self.fit.null_deviance
+    }
+    #[getter]
+    fn fe_null_deviance(&self) -> f64 {
+        self.fit.fe_null_deviance
+    }
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.fit.log_likelihood
+    }
+    #[getter]
+    fn ll_null(&self) -> f64 {
+        self.fit.ll_null
+    }
+    #[getter]
+    fn ll_fe_null(&self) -> f64 {
+        self.fit.ll_fe_null
+    }
+    #[getter]
+    fn mcfadden_r2(&self) -> f64 {
+        self.fit.mcfadden_r2
+    }
+    #[getter]
+    fn within_pseudo_r2(&self) -> f64 {
+        self.fit.within_pseudo_r2
+    }
+    #[getter]
+    fn squared_cor(&self) -> f64 {
+        self.fit.squared_cor
+    }
+    #[getter]
+    fn pearson_chi2(&self) -> f64 {
+        self.fit.pearson_chi2
+    }
+    #[getter]
+    fn scale(&self) -> f64 {
+        self.fit.scale
+    }
+    #[getter]
+    fn is_fixed_dispersion(&self) -> bool {
+        self.fit.is_fixed_dispersion
+    }
+    #[getter]
+    fn aic(&self) -> f64 {
+        self.fit.aic
+    }
+    #[getter]
+    fn bic(&self) -> f64 {
+        self.fit.bic
+    }
+    #[getter]
+    fn deviance_residuals<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.deviance_residuals)
+    }
+    #[getter]
+    fn pearson_residuals<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.pearson_residuals)
+    }
+    #[getter]
+    fn working_residuals<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.working_residuals)
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.fit.converged
+    }
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.fit.iterations
+    }
+    #[getter]
+    fn n_obs_input(&self) -> usize {
+        self.fit.n_obs_input
+    }
+    #[getter]
+    fn n_obs_retained(&self) -> usize {
+        self.fit.n_obs_retained
+    }
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.fit.n_obs
+    }
+    #[getter]
+    fn n_eff(&self) -> f64 {
+        self.fit.n_eff
+    }
+    #[getter]
+    fn n_separated_dropped(&self) -> usize {
+        self.fit.n_separated_dropped
+    }
+    #[getter]
+    fn separated_rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.fit.separated_rows.clone())
+    }
+    #[getter]
+    fn n_singletons_dropped(&self) -> usize {
+        self.fit.n_singletons_dropped
+    }
+    #[getter]
+    fn active_mask<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<bool>> {
+        PyArray1::from_slice(py, &self.fit.active_mask)
+    }
+    #[getter]
+    fn rank(&self) -> usize {
+        self.fit.rank
+    }
+    #[getter]
+    fn absorbed_dof(&self) -> usize {
+        self.fit.absorbed_dof
+    }
+    #[getter]
+    fn fe_group_counts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.fit.fe_group_counts.clone())
+    }
+    #[getter]
+    fn connected_components(&self) -> usize {
+        self.fit.connected_components
+    }
+    #[getter]
+    fn df_resid(&self) -> f64 {
+        self.fit.df_resid
+    }
+    #[getter]
+    fn df_t(&self) -> Option<f64> {
+        self.fit.df_t
+    }
+    #[getter]
+    fn weight_kind(&self) -> &'static str {
+        weight_kind_label(self.fit.weight_kind)
+    }
+    #[getter]
+    fn col_names(&self) -> Vec<String> {
+        self.fit.col_names.clone()
+    }
+    #[getter]
+    fn wald_test<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.wald_test {
+            Some(ht) => Ok(hypothesis_test_to_dict(py, ht.clone())?.into_any()),
+            None => Ok(py.None().into_bound(py)),
+        }
+    }
+
+    fn summary(&self) -> PySummaryTable {
+        self.build_summary()
+    }
+
+    #[pyo3(signature = (vcov_kind = None, clusters = None, max_lags = None, kernel = "bartlett", small_sample_correction = None, time_ids = None, clip_psd = true))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches refit-free panel covariance override surface"
+    )]
+    fn vcov<'py>(
+        &self,
+        py: Python<'py>,
+        vcov_kind: Option<&str>,
+        clusters: Option<&Bound<'py, PyAny>>,
+        max_lags: Option<&Bound<'py, PyAny>>,
+        kernel: &str,
+        #[pyo3(from_py_with = extract_opt_strict_bool_py)] small_sample_correction: Option<bool>,
+        time_ids: Option<&Bound<'py, PyAny>>,
+        #[pyo3(from_py_with = extract_strict_bool_py)] clip_psd: bool,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let max_lags_val = extract_opt_usize_no_bool(max_lags, "max_lags")?;
+        let (mat, _) = self.compute_vcov_and_df(
+            py,
+            vcov_kind,
+            clusters,
+            max_lags_val,
+            kernel,
+            small_sample_correction,
+            time_ids,
+            clip_psd,
+        )?;
+        mat_to_pyarray2(py, mat.as_ref())
+    }
+
+    #[pyo3(signature = (level = 0.95, vcov_kind = None, clusters = None, max_lags = None, kernel = "bartlett", small_sample_correction = None, time_ids = None, clip_psd = true))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches refit-free panel confidence interval override surface"
+    )]
+    fn confint<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] level: f64,
+        vcov_kind: Option<&str>,
+        clusters: Option<&Bound<'py, PyAny>>,
+        max_lags: Option<&Bound<'py, PyAny>>,
+        kernel: &str,
+        #[pyo3(from_py_with = extract_opt_strict_bool_py)] small_sample_correction: Option<bool>,
+        time_ids: Option<&Bound<'py, PyAny>>,
+        #[pyo3(from_py_with = extract_strict_bool_py)] clip_psd: bool,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let max_lags_val = extract_opt_usize_no_bool(max_lags, "max_lags")?;
+        let se_owned: Vec<f64>;
+        let (se_slice, df_t): (&[f64], Option<f64>) = if vcov_kind.is_some()
+            || clusters.is_some()
+            || max_lags_val.is_some()
+            || time_ids.is_some()
+            || small_sample_correction.is_some()
+        {
+            let (vmat, df) = self.compute_vcov_and_df(
+                py,
+                vcov_kind,
+                clusters,
+                max_lags_val,
+                kernel,
+                small_sample_correction,
+                time_ids,
+                clip_psd,
+            )?;
+            se_owned = (0..vmat.nrows())
+                .map(|j| {
+                    if self.fit.aliased[j] {
+                        0.0
+                    } else {
+                        vmat[(j, j)].max(0.0).sqrt()
+                    }
+                })
+                .collect();
+            (&se_owned, df)
+        } else {
+            (&self.fit.std_errors, self.fit.df_t)
+        };
+        let ci = compute_confint_matrix(&self.fit.coefficients, se_slice, df_t, level)
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, ci.as_ref())
+    }
+
+    #[pyo3(signature = (conf_int = false, level = 0.95))]
+    fn tidy<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = extract_strict_bool_py)] conf_int: bool,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] level: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.build_tidy(py, conf_int, level)
+    }
+
+    fn glance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.build_glance(py)
+    }
+
+    fn to_polars<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.build_to_polars(py)
+    }
+
+    fn to_pandas<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.build_to_pandas(py)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        fe_glm_fit_to_dict(py, &self.fit, self.wald_test.as_ref())
+    }
+
+    fn __str__(&self) -> String {
+        self.fit.summary().to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FeGlmResult(family={:?}, link={:?}, n_obs={}, n_params={}, absorbed_dof={}, deviance={:.4})",
+            self.fit.family,
+            self.fit.link,
+            self.fit.n_obs,
+            self.fit.coefficients.len(),
+            self.fit.absorbed_dof,
+            self.fit.deviance,
+        )
+    }
+}
+
+/// Frozen multi-way HDFE Panel Negative Binomial (NB2) result handle.
+#[pyclass(frozen, name = "FeNegBinResult", module = "statoxide.panel")]
+pub(crate) struct PyFeNegBinResult {
+    pub(crate) fit: FeNegBinFit,
+    wald_test: Option<HypothesisTest>,
+}
+
+impl PyRichFit for PyFeNegBinResult {
+    fn summary_table(&self) -> so_core::SummaryTable {
+        self.fit.summary()
+    }
+
+    fn fit_diagnostics(&self) -> so_core::FitDiagnostics {
+        self.fit.diagnostics()
+    }
+
+    fn term_names(&self) -> &[String] {
+        &self.fit.glm.col_names
+    }
+
+    fn coefficients_slice(&self) -> &[f64] {
+        &self.fit.glm.coefficients
+    }
+
+    fn std_errors_slice(&self) -> &[f64] {
+        &self.fit.glm.std_errors
+    }
+
+    fn statistics_slice(&self) -> &[f64] {
+        &self.fit.glm.statistics
+    }
+
+    fn p_values_slice(&self) -> &[f64] {
+        &self.fit.glm.p_values
+    }
+
+    fn inference_df(&self) -> Option<f64> {
+        self.fit.glm.df_t
+    }
+
+    fn extra_glance_fields<'py>(&self, py: Python<'py>, out: &Bound<'py, PyDict>) -> PyResult<()> {
+        out.set_item("alpha", self.fit.alpha)?;
+        out.set_item("theta", self.fit.theta)?;
+        match self.fit.theta_std_error {
+            Some(se) => out.set_item("theta_std_error", se)?,
+            None => out.set_item("theta_std_error", py.None())?,
+        }
+        out.set_item("poisson_boundary", self.fit.poisson_boundary)?;
+        out.set_item("outer_iterations", self.fit.outer_iterations)?;
+        out.set_item("deviance", self.fit.glm.deviance)?;
+        out.set_item("within_pseudo_r2", self.fit.glm.within_pseudo_r2)?;
+        out.set_item("absorbed_dof", self.fit.glm.absorbed_dof)?;
+        out.set_item("vcov_kind", self.fit.glm.vcov_kind.to_string())?;
+        Ok(())
+    }
+}
+
+impl PyFeNegBinResult {
+    pub(crate) fn to_model_column(
+        &self,
+        py: Python<'_>,
+        vcov_override: Option<&ParsedVcovOverride<'_>>,
+    ) -> PyResult<ModelColumn> {
+        let Some(ov) = vcov_override else {
+            return Ok(ModelColumn::from_fit(&self.fit));
+        };
+        if ov.n_boot.is_some() || ov.seed.is_some() {
+            return Err(PyValueError::new_err(
+                "FeNegBinResult refit-free vcov override in etable() does not support `n_boot` or `seed`",
+            ));
+        }
+        let spec = parse_panel_vcov_no_bool(
+            &ov.vcov_kind,
+            ov.clusters.as_ref(),
+            ov.time_ids.as_ref(),
+            ov.max_lags,
+            &ov.kernel,
+            ov.small_sample_correction.unwrap_or(true),
+            ov.clip_psd,
+        )?;
+        let updated = py
+            .detach(|| self.fit.with_vcov(&spec))
+            .map_err(so_err_to_py)?;
+        Ok(ModelColumn::from_fit(&updated))
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared refit-free covariance helper for FeNegBinResult.vcov and FeNegBinResult.confint"
+    )]
+    fn compute_vcov_and_df(
+        &self,
+        py: Python<'_>,
+        vcov_kind: Option<&str>,
+        clusters: Option<&Bound<'_, PyAny>>,
+        max_lags: Option<usize>,
+        kernel: &str,
+        small_sample_correction: Option<bool>,
+        time_ids: Option<&Bound<'_, PyAny>>,
+        clip_psd: bool,
+    ) -> PyResult<(Mat<f64>, Option<f64>)> {
+        let Some(kind_str) = vcov_kind else {
+            if clusters.is_some()
+                || max_lags.is_some()
+                || time_ids.is_some()
+                || small_sample_correction.is_some()
+            {
+                return Err(PyValueError::new_err(
+                    "clusters, max_lags, time_ids, and small_sample_correction require `vcov_kind` to be specified",
+                ));
+            }
+            return Ok((self.fit.glm.vcov.clone(), self.fit.glm.df_t));
+        };
+        let spec = parse_panel_vcov_no_bool(
+            kind_str,
+            clusters,
+            time_ids,
+            max_lags,
+            kernel,
+            small_sample_correction.unwrap_or(true),
+            clip_psd,
+        )?;
+        py.detach(|| self.fit.recompute_vcov(&spec))
+            .map_err(so_err_to_py)
+    }
+}
+
+#[pymethods]
+impl PyFeNegBinResult {
+    #[getter]
+    fn alpha(&self) -> f64 {
+        self.fit.alpha
+    }
+    #[getter]
+    fn theta(&self) -> f64 {
+        self.fit.theta
+    }
+    #[getter]
+    fn theta_std_error(&self) -> Option<f64> {
+        self.fit.theta_std_error
+    }
+    #[getter]
+    fn poisson_boundary(&self) -> bool {
+        self.fit.poisson_boundary
+    }
+    #[getter]
+    fn outer_iterations(&self) -> usize {
+        self.fit.outer_iterations
+    }
+    #[getter]
+    fn coefficients<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.glm.coefficients)
+    }
+    #[getter]
+    fn aliased<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<bool>> {
+        PyArray1::from_slice(py, &self.fit.glm.aliased)
+    }
+    #[getter]
+    fn vcov_kind(&self) -> String {
+        self.fit.glm.vcov_kind.to_string()
+    }
+    #[getter]
+    fn std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.glm.std_errors)
+    }
+    #[getter]
+    fn statistics<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.glm.statistics)
+    }
+    #[getter]
+    fn p_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.glm.p_values)
+    }
+    #[getter]
+    fn conf_int<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        conf_ints_to_pylist(py, &self.fit.glm.conf_int)
+    }
+    #[getter]
+    fn mu<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.glm.mu)
+    }
+    #[getter]
+    fn eta<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.glm.eta)
+    }
+    #[getter]
+    fn fe_fitted<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.glm.fe_fitted)
+    }
+    #[getter]
+    fn deviance(&self) -> f64 {
+        self.fit.glm.deviance
+    }
+    #[getter]
+    fn null_deviance(&self) -> f64 {
+        self.fit.glm.null_deviance
+    }
+    #[getter]
+    fn fe_null_deviance(&self) -> f64 {
+        self.fit.glm.fe_null_deviance
+    }
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.fit.glm.log_likelihood
+    }
+    #[getter]
+    fn ll_null(&self) -> f64 {
+        self.fit.glm.ll_null
+    }
+    #[getter]
+    fn ll_fe_null(&self) -> f64 {
+        self.fit.glm.ll_fe_null
+    }
+    #[getter]
+    fn mcfadden_r2(&self) -> f64 {
+        self.fit.glm.mcfadden_r2
+    }
+    #[getter]
+    fn within_pseudo_r2(&self) -> f64 {
+        self.fit.glm.within_pseudo_r2
+    }
+    #[getter]
+    fn squared_cor(&self) -> f64 {
+        self.fit.glm.squared_cor
+    }
+    #[getter]
+    fn pearson_chi2(&self) -> f64 {
+        self.fit.glm.pearson_chi2
+    }
+    #[getter]
+    fn scale(&self) -> f64 {
+        self.fit.glm.scale
+    }
+    #[getter]
+    fn aic(&self) -> f64 {
+        self.fit.glm.aic
+    }
+    #[getter]
+    fn bic(&self) -> f64 {
+        self.fit.glm.bic
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.fit.glm.converged
+    }
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.fit.glm.iterations
+    }
+    #[getter]
+    fn n_obs_input(&self) -> usize {
+        self.fit.glm.n_obs_input
+    }
+    #[getter]
+    fn n_obs_retained(&self) -> usize {
+        self.fit.glm.n_obs_retained
+    }
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.fit.glm.n_obs
+    }
+    #[getter]
+    fn n_eff(&self) -> f64 {
+        self.fit.glm.n_eff
+    }
+    #[getter]
+    fn n_separated_dropped(&self) -> usize {
+        self.fit.glm.n_separated_dropped
+    }
+    #[getter]
+    fn separated_rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.fit.glm.separated_rows.clone())
+    }
+    #[getter]
+    fn n_singletons_dropped(&self) -> usize {
+        self.fit.glm.n_singletons_dropped
+    }
+    #[getter]
+    fn active_mask<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<bool>> {
+        PyArray1::from_slice(py, &self.fit.glm.active_mask)
+    }
+    #[getter]
+    fn rank(&self) -> usize {
+        self.fit.glm.rank
+    }
+    #[getter]
+    fn absorbed_dof(&self) -> usize {
+        self.fit.glm.absorbed_dof
+    }
+    #[getter]
+    fn fe_group_counts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.fit.glm.fe_group_counts.clone())
+    }
+    #[getter]
+    fn connected_components(&self) -> usize {
+        self.fit.glm.connected_components
+    }
+    #[getter]
+    fn df_resid(&self) -> f64 {
+        self.fit.glm.df_resid
+    }
+    #[getter]
+    fn df_t(&self) -> Option<f64> {
+        self.fit.glm.df_t
+    }
+    #[getter]
+    fn weight_kind(&self) -> &'static str {
+        weight_kind_label(self.fit.glm.weight_kind)
+    }
+    #[getter]
+    fn col_names(&self) -> Vec<String> {
+        self.fit.glm.col_names.clone()
+    }
+    #[getter]
+    fn wald_test<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.wald_test {
+            Some(ht) => Ok(hypothesis_test_to_dict(py, ht.clone())?.into_any()),
+            None => Ok(py.None().into_bound(py)),
+        }
+    }
+
+    fn summary(&self) -> PySummaryTable {
+        self.build_summary()
+    }
+
+    #[pyo3(signature = (vcov_kind = None, clusters = None, max_lags = None, kernel = "bartlett", small_sample_correction = None, time_ids = None, clip_psd = true))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches refit-free panel covariance override surface"
+    )]
+    fn vcov<'py>(
+        &self,
+        py: Python<'py>,
+        vcov_kind: Option<&str>,
+        clusters: Option<&Bound<'py, PyAny>>,
+        max_lags: Option<&Bound<'py, PyAny>>,
+        kernel: &str,
+        #[pyo3(from_py_with = extract_opt_strict_bool_py)] small_sample_correction: Option<bool>,
+        time_ids: Option<&Bound<'py, PyAny>>,
+        #[pyo3(from_py_with = extract_strict_bool_py)] clip_psd: bool,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let max_lags_val = extract_opt_usize_no_bool(max_lags, "max_lags")?;
+        let (mat, _) = self.compute_vcov_and_df(
+            py,
+            vcov_kind,
+            clusters,
+            max_lags_val,
+            kernel,
+            small_sample_correction,
+            time_ids,
+            clip_psd,
+        )?;
+        mat_to_pyarray2(py, mat.as_ref())
+    }
+
+    #[pyo3(signature = (level = 0.95, vcov_kind = None, clusters = None, max_lags = None, kernel = "bartlett", small_sample_correction = None, time_ids = None, clip_psd = true))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "matches refit-free panel confidence interval override surface"
+    )]
+    fn confint<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] level: f64,
+        vcov_kind: Option<&str>,
+        clusters: Option<&Bound<'py, PyAny>>,
+        max_lags: Option<&Bound<'py, PyAny>>,
+        kernel: &str,
+        #[pyo3(from_py_with = extract_opt_strict_bool_py)] small_sample_correction: Option<bool>,
+        time_ids: Option<&Bound<'py, PyAny>>,
+        #[pyo3(from_py_with = extract_strict_bool_py)] clip_psd: bool,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let max_lags_val = extract_opt_usize_no_bool(max_lags, "max_lags")?;
+        let se_owned: Vec<f64>;
+        let (se_slice, df_t): (&[f64], Option<f64>) = if vcov_kind.is_some()
+            || clusters.is_some()
+            || max_lags_val.is_some()
+            || time_ids.is_some()
+            || small_sample_correction.is_some()
+        {
+            let (vmat, df) = self.compute_vcov_and_df(
+                py,
+                vcov_kind,
+                clusters,
+                max_lags_val,
+                kernel,
+                small_sample_correction,
+                time_ids,
+                clip_psd,
+            )?;
+            se_owned = (0..vmat.nrows())
+                .map(|j| {
+                    if self.fit.glm.aliased[j] {
+                        0.0
+                    } else {
+                        vmat[(j, j)].max(0.0).sqrt()
+                    }
+                })
+                .collect();
+            (&se_owned, df)
+        } else {
+            (&self.fit.glm.std_errors, self.fit.glm.df_t)
+        };
+        let ci = compute_confint_matrix(&self.fit.glm.coefficients, se_slice, df_t, level)
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, ci.as_ref())
+    }
+
+    #[pyo3(signature = (conf_int = false, level = 0.95))]
+    fn tidy<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = extract_strict_bool_py)] conf_int: bool,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] level: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.build_tidy(py, conf_int, level)
+    }
+
+    fn glance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.build_glance(py)
+    }
+
+    fn to_polars<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.build_to_polars(py)
+    }
+
+    fn to_pandas<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.build_to_pandas(py)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        fe_negbin_fit_to_dict(py, &self.fit, self.wald_test.as_ref())
+    }
+
+    fn __str__(&self) -> String {
+        self.fit.summary().to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FeNegBinResult(n_obs={}, n_params={}, absorbed_dof={}, theta={:.4}, poisson_boundary={})",
+            self.fit.glm.n_obs,
+            self.fit.glm.coefficients.len(),
+            self.fit.glm.absorbed_dof,
+            self.fit.theta,
+            self.fit.poisson_boundary,
+        )
+    }
+}
+
+enum FixestMultiInner {
+    Ols(FixestMulti<FeOlsFit>),
+    Glm(FixestMulti<FeGlmFit>),
+    NegBin(FixestMulti<FeNegBinFit>),
+}
+
+/// Frozen collection of models returned by `fit_feols_multi`, `fit_feglm_multi`,
+/// `fit_fepois_multi`, and `fit_fenegbin_multi`.
+#[pyclass(frozen, name = "FixestMultiResult", module = "statoxide.panel")]
+pub(crate) struct PyFixestMultiResult {
+    inner: FixestMultiInner,
+}
+
+impl PyFixestMultiResult {
+    pub(crate) fn model_handles_bound<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Vec<Bound<'py, PyAny>>> {
+        let mut out = Vec::with_capacity(self.len_inner());
+        match &self.inner {
+            FixestMultiInner::Ols(m) => {
+                for fit in &m.fits {
+                    let obj = Py::new(
+                        py,
+                        PyFeOlsResult {
+                            fit: fit.clone(),
+                            wald_test: None,
+                        },
+                    )?;
+                    out.push(obj.into_bound(py).into_any());
+                }
+            }
+            FixestMultiInner::Glm(m) => {
+                for fit in &m.fits {
+                    let obj = Py::new(
+                        py,
+                        PyFeGlmResult {
+                            fit: fit.clone(),
+                            wald_test: None,
+                        },
+                    )?;
+                    out.push(obj.into_bound(py).into_any());
+                }
+            }
+            FixestMultiInner::NegBin(m) => {
+                for fit in &m.fits {
+                    let obj = Py::new(
+                        py,
+                        PyFeNegBinResult {
+                            fit: fit.clone(),
+                            wald_test: None,
+                        },
+                    )?;
+                    out.push(obj.into_bound(py).into_any());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn len_inner(&self) -> usize {
+        match &self.inner {
+            FixestMultiInner::Ols(m) => m.len(),
+            FixestMultiInner::Glm(m) => m.len(),
+            FixestMultiInner::NegBin(m) => m.len(),
+        }
+    }
+
+    pub(crate) fn model_names_vec(&self) -> Vec<String> {
+        match &self.inner {
+            FixestMultiInner::Ols(m) => m.model_names.clone(),
+            FixestMultiInner::Glm(m) => m.model_names.clone(),
+            FixestMultiInner::NegBin(m) => m.model_names.clone(),
+        }
+    }
+}
+
+#[pymethods]
+impl PyFixestMultiResult {
+    #[getter]
+    fn raw_formula(&self) -> String {
+        match &self.inner {
+            FixestMultiInner::Ols(m) => m.raw_formula.clone(),
+            FixestMultiInner::Glm(m) => m.raw_formula.clone(),
+            FixestMultiInner::NegBin(m) => m.raw_formula.clone(),
+        }
+    }
+    #[getter]
+    fn model_names(&self) -> Vec<String> {
+        match &self.inner {
+            FixestMultiInner::Ols(m) => m.model_names.clone(),
+            FixestMultiInner::Glm(m) => m.model_names.clone(),
+            FixestMultiInner::NegBin(m) => m.model_names.clone(),
+        }
+    }
+    #[getter]
+    fn formulas(&self) -> Vec<String> {
+        match &self.inner {
+            FixestMultiInner::Ols(m) => m.formulas.clone(),
+            FixestMultiInner::Glm(m) => m.formulas.clone(),
+            FixestMultiInner::NegBin(m) => m.formulas.clone(),
+        }
+    }
+    #[getter]
+    fn lhs_labels(&self) -> Vec<String> {
+        match &self.inner {
+            FixestMultiInner::Ols(m) => m.lhs_labels.clone(),
+            FixestMultiInner::Glm(m) => m.lhs_labels.clone(),
+            FixestMultiInner::NegBin(m) => m.lhs_labels.clone(),
+        }
+    }
+    #[getter]
+    fn rhs_step_labels(&self) -> Vec<String> {
+        match &self.inner {
+            FixestMultiInner::Ols(m) => m.rhs_step_labels.clone(),
+            FixestMultiInner::Glm(m) => m.rhs_step_labels.clone(),
+            FixestMultiInner::NegBin(m) => m.rhs_step_labels.clone(),
+        }
+    }
+    #[getter]
+    fn fe_step_labels(&self) -> Vec<String> {
+        match &self.inner {
+            FixestMultiInner::Ols(m) => m.fe_step_labels.clone(),
+            FixestMultiInner::Glm(m) => m.fe_step_labels.clone(),
+            FixestMultiInner::NegBin(m) => m.fe_step_labels.clone(),
+        }
+    }
+    #[getter]
+    fn split_labels(&self) -> Vec<Option<String>> {
+        match &self.inner {
+            FixestMultiInner::Ols(m) => m.split_labels.clone(),
+            FixestMultiInner::Glm(m) => m.split_labels.clone(),
+            FixestMultiInner::NegBin(m) => m.split_labels.clone(),
+        }
+    }
+    #[getter]
+    fn models<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let list = PyList::empty(py);
+        for handle in self.model_handles_bound(py)? {
+            list.append(handle)?;
+        }
+        Ok(list)
+    }
+
+    #[pyo3(signature = (fmt = "console"))]
+    fn etable(&self, py: Python<'_>, fmt: &str) -> PyResult<String> {
+        let table_fmt = parse_table_format_panel(fmt)?;
+        py.detach(|| match &self.inner {
+            FixestMultiInner::Ols(m) => m.etable(table_fmt),
+            FixestMultiInner::Glm(m) => m.etable(table_fmt),
+            FixestMultiInner::NegBin(m) => m.etable(table_fmt),
+        })
+        .map_err(so_err_to_py)
+    }
+
+    fn to_dicts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let list = PyList::empty(py);
+        match &self.inner {
+            FixestMultiInner::Ols(m) => {
+                for fit in &m.fits {
+                    list.append(fe_ols_fit_to_dict(py, fit, None)?)?;
+                }
+            }
+            FixestMultiInner::Glm(m) => {
+                for fit in &m.fits {
+                    list.append(fe_glm_fit_to_dict(py, fit, None)?)?;
+                }
+            }
+            FixestMultiInner::NegBin(m) => {
+                for fit in &m.fits {
+                    list.append(fe_negbin_fit_to_dict(py, fit, None)?)?;
+                }
+            }
+        }
+        Ok(list)
+    }
+
+    fn __len__(&self) -> usize {
+        self.len_inner()
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        idx: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if is_py_or_np_bool(idx) {
+            return Err(PyTypeError::new_err(
+                "FixestMultiResult index must be an integer, not bool",
+            ));
+        }
+        let raw_idx = idx.extract::<isize>()?;
+        let n = self.len_inner() as isize;
+        let resolved = if raw_idx < 0 { n + raw_idx } else { raw_idx };
+        if resolved < 0 || resolved >= n {
+            return Err(pyo3::exceptions::PyIndexError::new_err(format!(
+                "FixestMultiResult index {raw_idx} out of range for length {n}"
+            )));
+        }
+        let i = resolved as usize;
+        match &self.inner {
+            FixestMultiInner::Ols(m) => Ok(Py::new(
+                py,
+                PyFeOlsResult {
+                    fit: m.fits[i].clone(),
+                    wald_test: None,
+                },
+            )?
+            .into_bound(py)
+            .into_any()),
+            FixestMultiInner::Glm(m) => Ok(Py::new(
+                py,
+                PyFeGlmResult {
+                    fit: m.fits[i].clone(),
+                    wald_test: None,
+                },
+            )?
+            .into_bound(py)
+            .into_any()),
+            FixestMultiInner::NegBin(m) => Ok(Py::new(
+                py,
+                PyFeNegBinResult {
+                    fit: m.fits[i].clone(),
+                    wald_test: None,
+                },
+            )?
+            .into_bound(py)
+            .into_any()),
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FixestMultiResult(n_models={}, formula={:?})",
+            self.len_inner(),
+            self.raw_formula()
+        )
+    }
+}
+
+/// Frozen randomization-inference result handle returned by `ritest_feols` and `ritest_ols`.
+#[pyclass(frozen, name = "RiTestResult", module = "statoxide.panel")]
+pub(crate) struct PyRiTestResult {
+    inner: RiTestResult,
+}
+
+#[pymethods]
+impl PyRiTestResult {
+    #[getter]
+    fn observed_stat(&self) -> f64 {
+        self.inner.observed_stat
+    }
+    #[getter]
+    fn observed_coef(&self) -> f64 {
+        self.inner.observed_coef
+    }
+    #[getter]
+    fn p_value(&self) -> f64 {
+        self.inner.p_value
+    }
+    #[getter]
+    fn mc_se(&self) -> f64 {
+        self.inner.mc_se
+    }
+    #[getter]
+    fn p_value_ci(&self) -> (f64, f64) {
+        self.inner.p_value_ci
+    }
+    #[getter]
+    fn n_reps_requested(&self) -> usize {
+        self.inner.n_reps_requested
+    }
+    #[getter]
+    fn n_reps_valid(&self) -> usize {
+        self.inner.n_reps_valid
+    }
+    #[getter]
+    fn n_degenerate_skipped(&self) -> usize {
+        self.inner.n_degenerate_skipped
+    }
+    #[getter]
+    fn stat_kind(&self) -> &'static str {
+        match self.inner.stat_kind {
+            RiStatKind::Coef => "coef",
+            RiStatKind::TStat => "t_stat",
+        }
+    }
+    #[getter]
+    fn null_value(&self) -> f64 {
+        self.inner.null_value
+    }
+    #[getter]
+    fn draws<'py>(&self, py: Python<'py>) -> Bound<'py, PyAny> {
+        match &self.inner.draws {
+            Some(v) => PyArray1::from_slice(py, v).into_any(),
+            None => py.None().into_bound(py),
+        }
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("observed_stat", self.inner.observed_stat)?;
+        out.set_item("observed_coef", self.inner.observed_coef)?;
+        out.set_item("p_value", self.inner.p_value)?;
+        out.set_item("mc_se", self.inner.mc_se)?;
+        out.set_item("p_value_ci", self.inner.p_value_ci)?;
+        out.set_item("n_reps_requested", self.inner.n_reps_requested)?;
+        out.set_item("n_reps_valid", self.inner.n_reps_valid)?;
+        out.set_item("n_degenerate_skipped", self.inner.n_degenerate_skipped)?;
+        out.set_item("stat_kind", self.stat_kind())?;
+        out.set_item("null_value", self.inner.null_value)?;
+        match &self.inner.draws {
+            Some(v) => out.set_item("draws", PyArray1::from_slice(py, v))?,
+            None => out.set_item("draws", py.None())?,
+        }
+        Ok(out)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "RiTestResult(stat_kind={:?}, observed_stat={:.4}, p_value={:.4}, n_reps_valid={}/{})",
+            self.stat_kind(),
+            self.inner.observed_stat,
+            self.inner.p_value,
+            self.inner.n_reps_valid,
+            self.inner.n_reps_requested,
+        )
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared strict panel vcov parser for Wave A3 endpoints"
+)]
+fn parse_panel_vcov_no_bool(
+    vcov: &str,
+    clusters: Option<&Bound<'_, PyAny>>,
+    time_ids: Option<&Bound<'_, PyAny>>,
+    hac_lags: Option<usize>,
+    hac_kernel: &str,
+    small_sample_correction: bool,
+    clip_psd: bool,
+) -> PyResult<PanelVcovSpec> {
+    let kernel = parse_hac_kernel(hac_kernel)?;
+    let lower = vcov.to_ascii_lowercase();
+    let cl_ways = if matches!(
+        lower.as_str(),
+        "clustered"
+            | "cluster"
+            | "cl"
+            | "one_way_cluster"
+            | "multi_way_cluster"
+            | "twoway_cluster"
+            | "two_way_cluster"
+    ) {
+        let cl_obj = clusters.ok_or_else(|| {
+            PyValueError::new_err(
+                "vcov='clustered' requires `clusters` to be provided (1D array, 2D array, or sequence of 1D arrays)",
+            )
+        })?;
+        Some(extract_cluster_ways_no_bool(cl_obj)?)
+    } else {
+        None
+    };
+    let tids = if matches!(
+        lower.as_str(),
+        "driscoll_kraay" | "driscoll-kraay" | "dk" | "kernel"
+    ) {
+        let tids_obj = time_ids.ok_or_else(|| {
+            PyValueError::new_err("vcov='driscoll_kraay' requires `time_ids` to be provided")
+        })?;
+        Some(extract_usize_vec_no_bool(tids_obj, "time_ids")?)
+    } else {
+        None
+    };
+    build_panel_vcov_from_resolved(
+        vcov,
+        cl_ways,
+        tids,
+        hac_lags,
+        kernel,
+        small_sample_correction,
+        clip_psd,
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+/// Fit a multi-way High-Dimensional Fixed-Effects Generalized Linear Model (`fixest::feglm`).
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    x,
+    fe_groups = None,
+    family = "poisson",
+    link = None,
+    link_power = None,
+    nb_alpha = 1.0,
+    tweedie_power = 1.5,
+    offset = None,
+    scale_method = "auto",
+    vcov = "homoskedastic",
+    clusters = None,
+    time_ids = None,
+    hac_lags = None,
+    hac_kernel = "bartlett",
+    small_sample_correction = true,
+    clip_psd = true,
+    weights = None,
+    weight_type = None,
+    missing = "raise",
+    drop_singletons = true,
+    separation_check = "fe_and_relu",
+    nested_fe_dof_adjust = true,
+    tol = 1e-9,
+    max_iter = 50,
+    hdfe_tol = 1e-11,
+    hdfe_max_iter = 10000,
+    alpha = 0.05,
+    col_names = None,
+    wald_r = None,
+    wald_q = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full FeGlmConfig + PanelVcovSpec configuration surface"
+)]
+fn fit_fe_glm<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    fe_groups: Option<&Bound<'py, PyAny>>,
+    family: &str,
+    link: Option<&str>,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] link_power: Option<f64>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] nb_alpha: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tweedie_power: f64,
+    offset: Option<&Bound<'py, PyAny>>,
+    scale_method: &str,
+    vcov: &str,
+    clusters: Option<&Bound<'py, PyAny>>,
+    time_ids: Option<&Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] hac_lags: Option<usize>,
+    hac_kernel: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] small_sample_correction: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] clip_psd: bool,
+    weights: Option<&Bound<'py, PyAny>>,
+    weight_type: Option<&str>,
+    missing: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] drop_singletons: bool,
+    separation_check: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] nested_fe_dof_adjust: bool,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] hdfe_tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] hdfe_max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    col_names: Option<Vec<String>>,
+    wald_r: Option<&Bound<'py, PyAny>>,
+    wald_q: Option<&Bound<'py, PyAny>>,
+) -> PyResult<PyFeGlmResult> {
+    let yh = extract_array1_f64_no_bool(y, "y")?;
+    let xh = extract_design_2d_no_bool(x, "x")?;
+    let fe_owned = extract_fe_groups_opt_no_bool(fe_groups)?;
+    let offset_vec = match offset {
+        Some(o) => Some(
+            extract_array1_f64_no_bool(o, "offset")?
+                .as_slice()?
+                .to_vec(),
+        ),
+        None => None,
+    };
+    let weights_vec = match weights {
+        Some(w) => Some(
+            extract_array1_f64_no_bool(w, "weights")?
+                .as_slice()?
+                .to_vec(),
+        ),
+        None => None,
+    };
+    let typed_weights = parse_typed_weights(weights_vec, weight_type)?;
+    let wald_spec = extract_wald_restriction(wald_r, wald_q)?;
+    let cfg = FeGlmConfig {
+        family: parse_glm_family(family, nb_alpha, tweedie_power)?,
+        link: resolve_glm_link(link, link_power)?,
+        offset: offset_vec,
+        scale_method: parse_scale_method(scale_method)?,
+        vcov: parse_panel_vcov_no_bool(
+            vcov,
+            clusters,
+            time_ids,
+            hac_lags,
+            hac_kernel,
+            small_sample_correction,
+            clip_psd,
+        )?,
+        weights: typed_weights,
+        missing: parse_missing_policy(missing)?,
+        drop_singletons,
+        separation_check: parse_separation_check(separation_check)?,
+        nested_fe_dof_adjust,
+        tol,
+        max_iter,
+        hdfe_tol,
+        hdfe_max_iter,
+        alpha,
+        col_names,
+    };
+    let ys = yh.as_slice()?;
+    let xm = xh.as_mat_ref()?;
+    let wald_ref = match &wald_spec {
+        Some((rm, qv)) => Some((rm.as_mat_ref()?, qv.as_slice())),
+        None => None,
+    };
+    let (fit, wald) = py
+        .detach(|| -> so_core::SoResult<_> {
+            let fe_refs: Vec<&[usize]> = fe_owned.iter().map(Vec::as_slice).collect();
+            let fit = FeGlmModel::fit(ys, xm, &fe_refs, &cfg)?;
+            let wald = match wald_ref {
+                Some((rm, qv)) => Some(fit.wald_test(rm, qv)?),
+                None => None,
+            };
+            Ok((fit, wald))
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyFeGlmResult {
+        fit,
+        wald_test: wald,
+    })
+}
+
+/// Fit a multi-way HDFE GLM from a Wilkinson–Rogers econometric formula (supporting
+/// `fe[z]`, `fe[[z]]`, `fe1^fe2`, `i(...)`, and `offset(...)`) against a DataFrame or dict.
+#[pyfunction]
+#[pyo3(signature = (
+    formula,
+    data,
+    family = "poisson",
+    link = None,
+    link_power = None,
+    nb_alpha = 1.0,
+    tweedie_power = 1.5,
+    offset = None,
+    scale_method = "auto",
+    vcov = "homoskedastic",
+    clusters = None,
+    time_ids = None,
+    hac_lags = None,
+    hac_kernel = "bartlett",
+    small_sample_correction = true,
+    clip_psd = true,
+    weights = None,
+    weight_type = None,
+    missing = "omit",
+    drop_singletons = true,
+    separation_check = "fe_and_relu",
+    nested_fe_dof_adjust = true,
+    tol = 1e-9,
+    max_iter = 50,
+    hdfe_tol = 1e-11,
+    hdfe_max_iter = 10000,
+    alpha = 0.05,
+    wald_r = None,
+    wald_q = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full formula HDFE GLM configuration surface"
+)]
+fn fit_fe_glm_formula<'py>(
+    py: Python<'py>,
+    formula: &str,
+    data: &Bound<'py, PyAny>,
+    family: &str,
+    link: Option<&str>,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] link_power: Option<f64>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] nb_alpha: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tweedie_power: f64,
+    offset: Option<&Bound<'py, PyAny>>,
+    scale_method: &str,
+    vcov: &str,
+    clusters: Option<&Bound<'py, PyAny>>,
+    time_ids: Option<&Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] hac_lags: Option<usize>,
+    hac_kernel: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] small_sample_correction: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] clip_psd: bool,
+    weights: Option<&Bound<'py, PyAny>>,
+    weight_type: Option<&str>,
+    missing: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] drop_singletons: bool,
+    separation_check: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] nested_fe_dof_adjust: bool,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] hdfe_tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] hdfe_max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    wald_r: Option<&Bound<'py, PyAny>>,
+    wald_q: Option<&Bound<'py, PyAny>>,
+) -> PyResult<PyFeGlmResult> {
+    let table = extract_table(py, data)?;
+    let offset_vec = match offset {
+        Some(o) => Some(
+            extract_array1_f64_no_bool(o, "offset")?
+                .as_slice()?
+                .to_vec(),
+        ),
+        None => None,
+    };
+    let weights_vec = match weights {
+        Some(w) => Some(
+            extract_array1_f64_no_bool(w, "weights")?
+                .as_slice()?
+                .to_vec(),
+        ),
+        None => None,
+    };
+    let typed_weights = parse_typed_weights(weights_vec, weight_type)?;
+    let policy = parse_missing_policy(missing)?;
+    let parsed_family = parse_glm_family(family, nb_alpha, tweedie_power)?;
+    let parsed_link = resolve_glm_link(link, link_power)?;
+    let parsed_scale = parse_scale_method(scale_method)?;
+    let parsed_sep = parse_separation_check(separation_check)?;
+    let wald_spec = extract_wald_restriction(wald_r, wald_q)?;
+    let wald_ref = match &wald_spec {
+        Some((rm, qv)) => Some((rm.as_mat_ref()?, qv.as_slice())),
+        None => None,
+    };
+    let kernel = parse_hac_kernel(hac_kernel)?;
+    let deferred_clusters = match clusters {
+        Some(c) => Some(parse_deferred_clusters(
+            c,
+            &table,
+            extract_cluster_ways_no_bool,
+        )?),
+        None => None,
+    };
+    let deferred_tids = match time_ids {
+        Some(t) => Some(parse_deferred_time_ids(t, &table, |o| {
+            extract_usize_vec_no_bool(o, "time_ids")
+        })?),
+        None => None,
+    };
+    let _ = build_panel_vcov_from_resolved(
+        vcov,
+        deferred_clusters.as_ref().map(|_| vec![Vec::new()]),
+        deferred_tids.as_ref().map(|_| Vec::new()),
+        hac_lags,
+        kernel,
+        small_sample_correction,
+        clip_psd,
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+
+    let (fit, wald) = py
+        .detach(|| -> so_core::SoResult<_> {
+            let view = table.as_view();
+            let orig_nrows = view.nrows();
+            let mut aux_table_cols: Vec<&str> = Vec::new();
+            if let Some(ref dc) = deferred_clusters {
+                aux_table_cols.extend(dc.table_col_names().iter().map(String::as_str));
+            }
+            if let Some(ref dt) = deferred_tids
+                && let Some(name) = dt.table_col_name()
+            {
+                aux_table_cols.push(name);
+            }
+            let (sub_tbl, aux_kept, aux_has_interior) =
+                filter_table_for_aux_cols(&view, &aux_table_cols, policy)?;
+            let base_view = match sub_tbl {
+                Some(ref t) => t.as_view(),
+                None => view.clone(),
+            };
+            let eff_view = exclude_unreferenced_aux_from_view(
+                &base_view,
+                &aux_table_cols,
+                formula,
+                false,
+                None,
+            )?;
+            let weights_aux = slice_weights_preserving_nan(
+                &typed_weights,
+                &aux_kept,
+                orig_nrows,
+                "fit_fe_glm_formula weights",
+            )?;
+            let offset_aux = match &offset_vec {
+                Some(o) if aux_kept.len() != orig_nrows => {
+                    if o.len() != orig_nrows {
+                        return Err(so_core::SoError::DimensionMismatch {
+                            context: "fit_fe_glm_formula offset".to_owned(),
+                            expected: orig_nrows,
+                            actual: o.len(),
+                        });
+                    }
+                    Some(aux_kept.iter().map(|&i| o[i]).collect())
+                }
+                other => other.clone(),
+            };
+            let kept_clusters = match &deferred_clusters {
+                Some(dc) => Some(dc.resolve_on_rows(&view, &aux_kept, orig_nrows)?),
+                None => None,
+            };
+            let kept_tids = match &deferred_tids {
+                Some(dt) => Some(dt.resolve_on_rows(&view, &aux_kept, orig_nrows)?),
+                None => None,
+            };
+            let vcov_spec = build_panel_vcov_from_resolved(
+                vcov,
+                kept_clusters,
+                kept_tids,
+                hac_lags,
+                kernel,
+                small_sample_correction,
+                clip_psd,
+            )?;
+            if aux_has_interior && matches!(vcov_spec, PanelVcovSpec::Hac { .. }) {
+                return Err(so_core::SoError::InvalidInput(
+                    "VcovKind::HAC is undefined when interior observations were omitted by MissingPolicy::Omit"
+                        .to_owned(),
+                ));
+            }
+            let cfg = FeGlmConfig {
+                family: parsed_family,
+                link: parsed_link,
+                offset: offset_aux,
+                scale_method: parsed_scale,
+                vcov: vcov_spec,
+                weights: weights_aux,
+                missing: policy,
+                drop_singletons,
+                separation_check: parsed_sep,
+                nested_fe_dof_adjust,
+                tol,
+                max_iter,
+                hdfe_tol,
+                hdfe_max_iter,
+                alpha,
+                col_names: None,
+            };
+            let mut fit = FeGlmModel::fit_formula(formula, &eff_view, &cfg)?;
+            if aux_kept.len() != orig_nrows {
+                let mut full_mask = vec![false; orig_nrows];
+                for (&orig_i, &is_act) in aux_kept.iter().zip(fit.active_mask.iter()) {
+                    full_mask[orig_i] = is_act;
+                }
+                fit.n_obs_input = orig_nrows;
+                fit.active_mask = full_mask;
+                fit.separated_rows = fit.separated_rows.iter().map(|&r| aux_kept[r]).collect();
+                fit.has_interior_omission = fit.has_interior_omission || aux_has_interior;
+            }
+            let wald = match wald_ref {
+                Some((rm, qv)) => Some(fit.wald_test(rm, qv)?),
+                None => None,
+            };
+            Ok((fit, wald))
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyFeGlmResult {
+        fit,
+        wald_test: wald,
+    })
+}
+
+/// Fit a multi-way HDFE Poisson / PPML model (`fixest::fepois`, Silva & Tenreyro 2006).
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    x,
+    fe_groups = None,
+    offset = None,
+    scale_method = "auto",
+    vcov = "homoskedastic",
+    clusters = None,
+    time_ids = None,
+    hac_lags = None,
+    hac_kernel = "bartlett",
+    small_sample_correction = true,
+    clip_psd = true,
+    weights = None,
+    weight_type = None,
+    missing = "raise",
+    drop_singletons = true,
+    separation_check = "fe_and_relu",
+    nested_fe_dof_adjust = true,
+    tol = 1e-9,
+    max_iter = 50,
+    hdfe_tol = 1e-11,
+    hdfe_max_iter = 10000,
+    alpha = 0.05,
+    col_names = None,
+    wald_r = None,
+    wald_q = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full FePoissonModel + PanelVcovSpec configuration surface"
+)]
+fn fit_fe_poisson<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    fe_groups: Option<&Bound<'py, PyAny>>,
+    offset: Option<&Bound<'py, PyAny>>,
+    scale_method: &str,
+    vcov: &str,
+    clusters: Option<&Bound<'py, PyAny>>,
+    time_ids: Option<&Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] hac_lags: Option<usize>,
+    hac_kernel: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] small_sample_correction: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] clip_psd: bool,
+    weights: Option<&Bound<'py, PyAny>>,
+    weight_type: Option<&str>,
+    missing: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] drop_singletons: bool,
+    separation_check: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] nested_fe_dof_adjust: bool,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] hdfe_tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] hdfe_max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    col_names: Option<Vec<String>>,
+    wald_r: Option<&Bound<'py, PyAny>>,
+    wald_q: Option<&Bound<'py, PyAny>>,
+) -> PyResult<PyFeGlmResult> {
+    let yh = extract_array1_f64_no_bool(y, "y")?;
+    let xh = extract_design_2d_no_bool(x, "x")?;
+    let fe_owned = extract_fe_groups_opt_no_bool(fe_groups)?;
+    let offset_vec = match offset {
+        Some(o) => Some(
+            extract_array1_f64_no_bool(o, "offset")?
+                .as_slice()?
+                .to_vec(),
+        ),
+        None => None,
+    };
+    let weights_vec = match weights {
+        Some(w) => Some(
+            extract_array1_f64_no_bool(w, "weights")?
+                .as_slice()?
+                .to_vec(),
+        ),
+        None => None,
+    };
+    let typed_weights = parse_typed_weights(weights_vec, weight_type)?;
+    let wald_spec = extract_wald_restriction(wald_r, wald_q)?;
+    let cfg = FeGlmConfig {
+        offset: offset_vec,
+        scale_method: parse_scale_method(scale_method)?,
+        vcov: parse_panel_vcov_no_bool(
+            vcov,
+            clusters,
+            time_ids,
+            hac_lags,
+            hac_kernel,
+            small_sample_correction,
+            clip_psd,
+        )?,
+        weights: typed_weights,
+        missing: parse_missing_policy(missing)?,
+        drop_singletons,
+        separation_check: parse_separation_check(separation_check)?,
+        nested_fe_dof_adjust,
+        tol,
+        max_iter,
+        hdfe_tol,
+        hdfe_max_iter,
+        alpha,
+        col_names,
+        ..FeGlmConfig::default()
+    };
+    let ys = yh.as_slice()?;
+    let xm = xh.as_mat_ref()?;
+    let wald_ref = match &wald_spec {
+        Some((rm, qv)) => Some((rm.as_mat_ref()?, qv.as_slice())),
+        None => None,
+    };
+    let (fit, wald) = py
+        .detach(|| -> so_core::SoResult<_> {
+            let fe_refs: Vec<&[usize]> = fe_owned.iter().map(Vec::as_slice).collect();
+            let fit = FePoissonModel::fit(ys, xm, &fe_refs, &cfg)?;
+            let wald = match wald_ref {
+                Some((rm, qv)) => Some(fit.wald_test(rm, qv)?),
+                None => None,
+            };
+            Ok((fit, wald))
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyFeGlmResult {
+        fit,
+        wald_test: wald,
+    })
+}
+
+/// Fit a multi-way HDFE Poisson / PPML model from a formula against a DataFrame or dict.
+#[pyfunction]
+#[pyo3(signature = (
+    formula,
+    data,
+    offset = None,
+    scale_method = "auto",
+    vcov = "homoskedastic",
+    clusters = None,
+    time_ids = None,
+    hac_lags = None,
+    hac_kernel = "bartlett",
+    small_sample_correction = true,
+    clip_psd = true,
+    weights = None,
+    weight_type = None,
+    missing = "omit",
+    drop_singletons = true,
+    separation_check = "fe_and_relu",
+    nested_fe_dof_adjust = true,
+    tol = 1e-9,
+    max_iter = 50,
+    hdfe_tol = 1e-11,
+    hdfe_max_iter = 10000,
+    alpha = 0.05,
+    wald_r = None,
+    wald_q = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full formula HDFE Poisson/PPML configuration surface"
+)]
+fn fit_fe_poisson_formula<'py>(
+    py: Python<'py>,
+    formula: &str,
+    data: &Bound<'py, PyAny>,
+    offset: Option<&Bound<'py, PyAny>>,
+    scale_method: &str,
+    vcov: &str,
+    clusters: Option<&Bound<'py, PyAny>>,
+    time_ids: Option<&Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] hac_lags: Option<usize>,
+    hac_kernel: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] small_sample_correction: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] clip_psd: bool,
+    weights: Option<&Bound<'py, PyAny>>,
+    weight_type: Option<&str>,
+    missing: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] drop_singletons: bool,
+    separation_check: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] nested_fe_dof_adjust: bool,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] hdfe_tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] hdfe_max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    wald_r: Option<&Bound<'py, PyAny>>,
+    wald_q: Option<&Bound<'py, PyAny>>,
+) -> PyResult<PyFeGlmResult> {
+    fit_fe_glm_formula(
+        py,
+        formula,
+        data,
+        "poisson",
+        Some("log"),
+        None,
+        1.0,
+        1.5,
+        offset,
+        scale_method,
+        vcov,
+        clusters,
+        time_ids,
+        hac_lags,
+        hac_kernel,
+        small_sample_correction,
+        clip_psd,
+        weights,
+        weight_type,
+        missing,
+        drop_singletons,
+        separation_check,
+        nested_fe_dof_adjust,
+        tol,
+        max_iter,
+        hdfe_tol,
+        hdfe_max_iter,
+        alpha,
+        wald_r,
+        wald_q,
+    )
+}
+
+/// Fit a multi-way HDFE Negative Binomial (NB2) model (`fixest::fenegbin` / `MASS::glm.nb` + HDFE).
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    x,
+    fe_groups = None,
+    offset = None,
+    vcov = "homoskedastic",
+    clusters = None,
+    time_ids = None,
+    hac_lags = None,
+    hac_kernel = "bartlett",
+    small_sample_correction = true,
+    clip_psd = true,
+    weights = None,
+    weight_type = None,
+    missing = "raise",
+    drop_singletons = true,
+    separation_check = "fe_and_relu",
+    nested_fe_dof_adjust = true,
+    tol = 1e-9,
+    max_iter = 50,
+    hdfe_tol = 1e-11,
+    hdfe_max_iter = 10000,
+    alpha = 0.05,
+    col_names = None,
+    wald_r = None,
+    wald_q = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full FeNegBinModel + PanelVcovSpec configuration surface"
+)]
+fn fit_fe_negbin<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    fe_groups: Option<&Bound<'py, PyAny>>,
+    offset: Option<&Bound<'py, PyAny>>,
+    vcov: &str,
+    clusters: Option<&Bound<'py, PyAny>>,
+    time_ids: Option<&Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] hac_lags: Option<usize>,
+    hac_kernel: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] small_sample_correction: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] clip_psd: bool,
+    weights: Option<&Bound<'py, PyAny>>,
+    weight_type: Option<&str>,
+    missing: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] drop_singletons: bool,
+    separation_check: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] nested_fe_dof_adjust: bool,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] hdfe_tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] hdfe_max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    col_names: Option<Vec<String>>,
+    wald_r: Option<&Bound<'py, PyAny>>,
+    wald_q: Option<&Bound<'py, PyAny>>,
+) -> PyResult<PyFeNegBinResult> {
+    let yh = extract_array1_f64_no_bool(y, "y")?;
+    let xh = extract_design_2d_no_bool(x, "x")?;
+    let fe_owned = extract_fe_groups_opt_no_bool(fe_groups)?;
+    let offset_vec = match offset {
+        Some(o) => Some(
+            extract_array1_f64_no_bool(o, "offset")?
+                .as_slice()?
+                .to_vec(),
+        ),
+        None => None,
+    };
+    let weights_vec = match weights {
+        Some(w) => Some(
+            extract_array1_f64_no_bool(w, "weights")?
+                .as_slice()?
+                .to_vec(),
+        ),
+        None => None,
+    };
+    let typed_weights = parse_typed_weights(weights_vec, weight_type)?;
+    let wald_spec = extract_wald_restriction(wald_r, wald_q)?;
+    let cfg = FeGlmConfig {
+        offset: offset_vec,
+        vcov: parse_panel_vcov_no_bool(
+            vcov,
+            clusters,
+            time_ids,
+            hac_lags,
+            hac_kernel,
+            small_sample_correction,
+            clip_psd,
+        )?,
+        weights: typed_weights,
+        missing: parse_missing_policy(missing)?,
+        drop_singletons,
+        separation_check: parse_separation_check(separation_check)?,
+        nested_fe_dof_adjust,
+        tol,
+        max_iter,
+        hdfe_tol,
+        hdfe_max_iter,
+        alpha,
+        col_names,
+        ..FeGlmConfig::default()
+    };
+    let ys = yh.as_slice()?;
+    let xm = xh.as_mat_ref()?;
+    let wald_ref = match &wald_spec {
+        Some((rm, qv)) => Some((rm.as_mat_ref()?, qv.as_slice())),
+        None => None,
+    };
+    let (fit, wald) = py
+        .detach(|| -> so_core::SoResult<_> {
+            let fe_refs: Vec<&[usize]> = fe_owned.iter().map(Vec::as_slice).collect();
+            let fit = FeNegBinModel::fit(ys, xm, &fe_refs, &cfg)?;
+            let wald = match wald_ref {
+                Some((rm, qv)) => Some(fit.wald_test(rm, qv)?),
+                None => None,
+            };
+            Ok((fit, wald))
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyFeNegBinResult {
+        fit,
+        wald_test: wald,
+    })
+}
+
+/// Fit a multi-way HDFE Negative Binomial (NB2) model from a formula against a DataFrame or dict.
+#[pyfunction]
+#[pyo3(signature = (
+    formula,
+    data,
+    offset = None,
+    vcov = "homoskedastic",
+    clusters = None,
+    time_ids = None,
+    hac_lags = None,
+    hac_kernel = "bartlett",
+    small_sample_correction = true,
+    clip_psd = true,
+    weights = None,
+    weight_type = None,
+    missing = "omit",
+    drop_singletons = true,
+    separation_check = "fe_and_relu",
+    nested_fe_dof_adjust = true,
+    tol = 1e-9,
+    max_iter = 50,
+    hdfe_tol = 1e-11,
+    hdfe_max_iter = 10000,
+    alpha = 0.05,
+    wald_r = None,
+    wald_q = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full formula HDFE Negative Binomial configuration surface"
+)]
+fn fit_fe_negbin_formula<'py>(
+    py: Python<'py>,
+    formula: &str,
+    data: &Bound<'py, PyAny>,
+    offset: Option<&Bound<'py, PyAny>>,
+    vcov: &str,
+    clusters: Option<&Bound<'py, PyAny>>,
+    time_ids: Option<&Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] hac_lags: Option<usize>,
+    hac_kernel: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] small_sample_correction: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] clip_psd: bool,
+    weights: Option<&Bound<'py, PyAny>>,
+    weight_type: Option<&str>,
+    missing: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] drop_singletons: bool,
+    separation_check: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] nested_fe_dof_adjust: bool,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] hdfe_tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] hdfe_max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    wald_r: Option<&Bound<'py, PyAny>>,
+    wald_q: Option<&Bound<'py, PyAny>>,
+) -> PyResult<PyFeNegBinResult> {
+    let table = extract_table(py, data)?;
+    let offset_vec = match offset {
+        Some(o) => Some(
+            extract_array1_f64_no_bool(o, "offset")?
+                .as_slice()?
+                .to_vec(),
+        ),
+        None => None,
+    };
+    let weights_vec = match weights {
+        Some(w) => Some(
+            extract_array1_f64_no_bool(w, "weights")?
+                .as_slice()?
+                .to_vec(),
+        ),
+        None => None,
+    };
+    let typed_weights = parse_typed_weights(weights_vec, weight_type)?;
+    let policy = parse_missing_policy(missing)?;
+    let parsed_sep = parse_separation_check(separation_check)?;
+    let wald_spec = extract_wald_restriction(wald_r, wald_q)?;
+    let wald_ref = match &wald_spec {
+        Some((rm, qv)) => Some((rm.as_mat_ref()?, qv.as_slice())),
+        None => None,
+    };
+    let kernel = parse_hac_kernel(hac_kernel)?;
+    let deferred_clusters = match clusters {
+        Some(c) => Some(parse_deferred_clusters(
+            c,
+            &table,
+            extract_cluster_ways_no_bool,
+        )?),
+        None => None,
+    };
+    let deferred_tids = match time_ids {
+        Some(t) => Some(parse_deferred_time_ids(t, &table, |o| {
+            extract_usize_vec_no_bool(o, "time_ids")
+        })?),
+        None => None,
+    };
+    let _ = build_panel_vcov_from_resolved(
+        vcov,
+        deferred_clusters.as_ref().map(|_| vec![Vec::new()]),
+        deferred_tids.as_ref().map(|_| Vec::new()),
+        hac_lags,
+        kernel,
+        small_sample_correction,
+        clip_psd,
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+
+    let (fit, wald) = py
+        .detach(|| -> so_core::SoResult<_> {
+            let view = table.as_view();
+            let orig_nrows = view.nrows();
+            let mut aux_table_cols: Vec<&str> = Vec::new();
+            if let Some(ref dc) = deferred_clusters {
+                aux_table_cols.extend(dc.table_col_names().iter().map(String::as_str));
+            }
+            if let Some(ref dt) = deferred_tids
+                && let Some(name) = dt.table_col_name()
+            {
+                aux_table_cols.push(name);
+            }
+            let (sub_tbl, aux_kept, aux_has_interior) =
+                filter_table_for_aux_cols(&view, &aux_table_cols, policy)?;
+            let base_view = match sub_tbl {
+                Some(ref t) => t.as_view(),
+                None => view.clone(),
+            };
+            let eff_view = exclude_unreferenced_aux_from_view(
+                &base_view,
+                &aux_table_cols,
+                formula,
+                false,
+                None,
+            )?;
+            let weights_aux = slice_weights_preserving_nan(
+                &typed_weights,
+                &aux_kept,
+                orig_nrows,
+                "fit_fe_negbin_formula weights",
+            )?;
+            let offset_aux = match &offset_vec {
+                Some(o) if aux_kept.len() != orig_nrows => {
+                    if o.len() != orig_nrows {
+                        return Err(so_core::SoError::DimensionMismatch {
+                            context: "fit_fe_negbin_formula offset".to_owned(),
+                            expected: orig_nrows,
+                            actual: o.len(),
+                        });
+                    }
+                    Some(aux_kept.iter().map(|&i| o[i]).collect())
+                }
+                other => other.clone(),
+            };
+            let kept_clusters = match &deferred_clusters {
+                Some(dc) => Some(dc.resolve_on_rows(&view, &aux_kept, orig_nrows)?),
+                None => None,
+            };
+            let kept_tids = match &deferred_tids {
+                Some(dt) => Some(dt.resolve_on_rows(&view, &aux_kept, orig_nrows)?),
+                None => None,
+            };
+            let vcov_spec = build_panel_vcov_from_resolved(
+                vcov,
+                kept_clusters,
+                kept_tids,
+                hac_lags,
+                kernel,
+                small_sample_correction,
+                clip_psd,
+            )?;
+            if aux_has_interior && matches!(vcov_spec, PanelVcovSpec::Hac { .. }) {
+                return Err(so_core::SoError::InvalidInput(
+                    "VcovKind::HAC is undefined when interior observations were omitted by MissingPolicy::Omit"
+                        .to_owned(),
+                ));
+            }
+            let cfg = FeGlmConfig {
+                offset: offset_aux,
+                vcov: vcov_spec,
+                weights: weights_aux,
+                missing: policy,
+                drop_singletons,
+                separation_check: parsed_sep,
+                nested_fe_dof_adjust,
+                tol,
+                max_iter,
+                hdfe_tol,
+                hdfe_max_iter,
+                alpha,
+                ..FeGlmConfig::default()
+            };
+            let mut fit = FeNegBinModel::fit_formula(formula, &eff_view, &cfg)?;
+            if aux_kept.len() != orig_nrows {
+                let mut full_mask = vec![false; orig_nrows];
+                for (&orig_i, &is_act) in aux_kept.iter().zip(fit.glm.active_mask.iter()) {
+                    full_mask[orig_i] = is_act;
+                }
+                fit.glm.n_obs_input = orig_nrows;
+                fit.glm.active_mask = full_mask;
+                fit.glm.separated_rows =
+                    fit.glm.separated_rows.iter().map(|&r| aux_kept[r]).collect();
+                fit.glm.has_interior_omission = fit.glm.has_interior_omission || aux_has_interior;
+            }
+            let wald = match wald_ref {
+                Some((rm, qv)) => Some(fit.wald_test(rm, qv)?),
+                None => None,
+            };
+            Ok((fit, wald))
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyFeNegBinResult {
+        fit,
+        wald_test: wald,
+    })
+}
+
+/// Fit multiple HDFE linear panel models from a `fixest`-style multi-estimation formula
+/// (`y1 + y2 ~ x1 + sw0(x2, x3) | csw0(f1, f2)`) with optional `split` / `fsplit`.
+#[pyfunction]
+#[pyo3(signature = (
+    formula,
+    data,
+    split = None,
+    fsplit = None,
+    vcov = "homoskedastic",
+    clusters = None,
+    time_ids = None,
+    hac_lags = None,
+    hac_kernel = "bartlett",
+    small_sample_correction = true,
+    clip_psd = true,
+    weights = None,
+    weight_type = None,
+    missing = "omit",
+    drop_singletons = true,
+    nested_fe_dof_adjust = true,
+    hdfe_tol = 1e-10,
+    hdfe_max_iter = 10000,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full fixest multi-estimation HDFE OLS configuration surface"
+)]
+fn fit_feols_multi<'py>(
+    py: Python<'py>,
+    formula: &str,
+    data: &Bound<'py, PyAny>,
+    split: Option<String>,
+    fsplit: Option<String>,
+    vcov: &str,
+    clusters: Option<&Bound<'py, PyAny>>,
+    time_ids: Option<&Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] hac_lags: Option<usize>,
+    hac_kernel: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] small_sample_correction: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] clip_psd: bool,
+    weights: Option<&Bound<'py, PyAny>>,
+    weight_type: Option<&str>,
+    missing: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] drop_singletons: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] nested_fe_dof_adjust: bool,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] hdfe_tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] hdfe_max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+) -> PyResult<PyFixestMultiResult> {
+    let table = extract_table(py, data)?;
+    let split_mode = parse_multi_split_mode(split, fsplit)?;
+    let weights_vec = match weights {
+        Some(w) => Some(
+            extract_array1_f64_no_bool(w, "weights")?
+                .as_slice()?
+                .to_vec(),
+        ),
+        None => None,
+    };
+    let typed_weights = parse_typed_weights(weights_vec, weight_type)?;
+    let policy = parse_missing_policy(missing)?;
+    let kernel = parse_hac_kernel(hac_kernel)?;
+    let deferred_clusters = match clusters {
+        Some(c) => Some(parse_deferred_clusters(
+            c,
+            &table,
+            extract_cluster_ways_no_bool,
+        )?),
+        None => None,
+    };
+    let deferred_tids = match time_ids {
+        Some(t) => Some(parse_deferred_time_ids(t, &table, |o| {
+            extract_usize_vec_no_bool(o, "time_ids")
+        })?),
+        None => None,
+    };
+    let _ = build_panel_vcov_from_resolved(
+        vcov,
+        deferred_clusters.as_ref().map(|_| vec![Vec::new()]),
+        deferred_tids.as_ref().map(|_| Vec::new()),
+        hac_lags,
+        kernel,
+        small_sample_correction,
+        clip_psd,
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+
+    let multi = py
+        .detach(|| -> so_core::SoResult<FixestMulti<FeOlsFit>> {
+            let view = table.as_view();
+            let orig_nrows = view.nrows();
+            if let Some(w_raw) = typed_weights.as_slice()
+                && w_raw.len() != orig_nrows
+            {
+                return Err(so_core::SoError::DimensionMismatch {
+                    context: "fit_feols_multi weights".to_owned(),
+                    expected: orig_nrows,
+                    actual: w_raw.len(),
+                });
+            }
+            let mut aux_table_cols: Vec<&str> = Vec::new();
+            if let Some(ref dc) = deferred_clusters {
+                aux_table_cols.extend(dc.table_col_names().iter().map(String::as_str));
+            }
+            if let Some(ref dt) = deferred_tids
+                && let Some(name) = dt.table_col_name()
+            {
+                aux_table_cols.push(name);
+            }
+            let (sub_tbl, aux_kept, aux_has_interior) =
+                filter_table_for_aux_cols(&view, &aux_table_cols, policy)?;
+            let base_view = match sub_tbl {
+                Some(ref t) => t.as_view(),
+                None => view.clone(),
+            };
+            let split_col_ref = match &split_mode {
+                MultiSplitMode::None => None,
+                MultiSplitMode::Split(c) | MultiSplitMode::FSplit(c) => Some(c.as_str()),
+            };
+            let eff_view = exclude_unreferenced_aux_from_view(
+                &base_view,
+                &aux_table_cols,
+                formula,
+                true,
+                split_col_ref,
+            )?;
+            let weights_aux = slice_weights_preserving_nan(
+                &typed_weights,
+                &aux_kept,
+                orig_nrows,
+                "fit_feols_multi weights",
+            )?;
+            let kept_clusters = match &deferred_clusters {
+                Some(dc) => Some(dc.resolve_on_rows(&view, &aux_kept, orig_nrows)?),
+                None => None,
+            };
+            let kept_tids = match &deferred_tids {
+                Some(dt) => Some(dt.resolve_on_rows(&view, &aux_kept, orig_nrows)?),
+                None => None,
+            };
+            let vcov_spec = build_panel_vcov_from_resolved(
+                vcov,
+                kept_clusters,
+                kept_tids,
+                hac_lags,
+                kernel,
+                small_sample_correction,
+                clip_psd,
+            )?;
+            if aux_has_interior && matches!(vcov_spec, PanelVcovSpec::Hac { .. }) {
+                return Err(so_core::SoError::InvalidInput(
+                    "VcovKind::HAC is undefined when interior observations were omitted by MissingPolicy::Omit"
+                        .to_owned(),
+                ));
+            }
+            let cfg = FeOlsConfig {
+                vcov: vcov_spec,
+                weights: weights_aux,
+                missing: policy,
+                drop_singletons,
+                nested_fe_dof_adjust,
+                hdfe_tol,
+                hdfe_max_iter,
+                alpha,
+                col_names: None,
+            };
+            let mut multi = feols_multi(formula, &eff_view, &cfg, &split_mode)?;
+            if aux_kept.len() != orig_nrows {
+                for (fit, split_label) in multi.fits.iter_mut().zip(multi.split_labels.iter()) {
+                    if split_label.is_none() || split_label.as_deref() == Some("Full sample") {
+                        let mut full_mask = vec![false; orig_nrows];
+                        for (&orig_i, &is_act) in aux_kept.iter().zip(fit.active_mask.iter()) {
+                            full_mask[orig_i] = is_act;
+                        }
+                        fit.n_obs_input = orig_nrows;
+                        fit.active_mask = full_mask;
+                        fit.has_interior_omission =
+                            fit.has_interior_omission || aux_has_interior;
+                    }
+                }
+            }
+            Ok(multi)
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyFixestMultiResult {
+        inner: FixestMultiInner::Ols(multi),
+    })
+}
+
+/// Fit multiple HDFE GLM models from a `fixest`-style multi-estimation formula with
+/// optional `split` / `fsplit`.
+#[pyfunction]
+#[pyo3(signature = (
+    formula,
+    data,
+    family = "poisson",
+    link = None,
+    link_power = None,
+    nb_alpha = 1.0,
+    tweedie_power = 1.5,
+    split = None,
+    fsplit = None,
+    offset = None,
+    scale_method = "auto",
+    vcov = "homoskedastic",
+    clusters = None,
+    time_ids = None,
+    hac_lags = None,
+    hac_kernel = "bartlett",
+    small_sample_correction = true,
+    clip_psd = true,
+    weights = None,
+    weight_type = None,
+    missing = "omit",
+    drop_singletons = true,
+    separation_check = "fe_and_relu",
+    nested_fe_dof_adjust = true,
+    tol = 1e-9,
+    max_iter = 50,
+    hdfe_tol = 1e-11,
+    hdfe_max_iter = 10000,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full fixest multi-estimation HDFE GLM configuration surface"
+)]
+fn fit_feglm_multi<'py>(
+    py: Python<'py>,
+    formula: &str,
+    data: &Bound<'py, PyAny>,
+    family: &str,
+    link: Option<&str>,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] link_power: Option<f64>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] nb_alpha: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tweedie_power: f64,
+    split: Option<String>,
+    fsplit: Option<String>,
+    offset: Option<&Bound<'py, PyAny>>,
+    scale_method: &str,
+    vcov: &str,
+    clusters: Option<&Bound<'py, PyAny>>,
+    time_ids: Option<&Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] hac_lags: Option<usize>,
+    hac_kernel: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] small_sample_correction: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] clip_psd: bool,
+    weights: Option<&Bound<'py, PyAny>>,
+    weight_type: Option<&str>,
+    missing: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] drop_singletons: bool,
+    separation_check: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] nested_fe_dof_adjust: bool,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] hdfe_tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] hdfe_max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+) -> PyResult<PyFixestMultiResult> {
+    let table = extract_table(py, data)?;
+    let split_mode = parse_multi_split_mode(split, fsplit)?;
+    let offset_vec = match offset {
+        Some(o) => Some(
+            extract_array1_f64_no_bool(o, "offset")?
+                .as_slice()?
+                .to_vec(),
+        ),
+        None => None,
+    };
+    let weights_vec = match weights {
+        Some(w) => Some(
+            extract_array1_f64_no_bool(w, "weights")?
+                .as_slice()?
+                .to_vec(),
+        ),
+        None => None,
+    };
+    let typed_weights = parse_typed_weights(weights_vec, weight_type)?;
+    let policy = parse_missing_policy(missing)?;
+    let parsed_family = parse_glm_family(family, nb_alpha, tweedie_power)?;
+    let parsed_link = resolve_glm_link(link, link_power)?;
+    let parsed_scale = parse_scale_method(scale_method)?;
+    let parsed_sep = parse_separation_check(separation_check)?;
+    let kernel = parse_hac_kernel(hac_kernel)?;
+    let deferred_clusters = match clusters {
+        Some(c) => Some(parse_deferred_clusters(
+            c,
+            &table,
+            extract_cluster_ways_no_bool,
+        )?),
+        None => None,
+    };
+    let deferred_tids = match time_ids {
+        Some(t) => Some(parse_deferred_time_ids(t, &table, |o| {
+            extract_usize_vec_no_bool(o, "time_ids")
+        })?),
+        None => None,
+    };
+    let _ = build_panel_vcov_from_resolved(
+        vcov,
+        deferred_clusters.as_ref().map(|_| vec![Vec::new()]),
+        deferred_tids.as_ref().map(|_| Vec::new()),
+        hac_lags,
+        kernel,
+        small_sample_correction,
+        clip_psd,
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+
+    let multi = py
+        .detach(|| -> so_core::SoResult<FixestMulti<FeGlmFit>> {
+            let view = table.as_view();
+            let orig_nrows = view.nrows();
+            if let Some(w_raw) = typed_weights.as_slice()
+                && w_raw.len() != orig_nrows
+            {
+                return Err(so_core::SoError::DimensionMismatch {
+                    context: "fit_feglm_multi weights".to_owned(),
+                    expected: orig_nrows,
+                    actual: w_raw.len(),
+                });
+            }
+            if let Some(ref o) = offset_vec
+                && o.len() != orig_nrows
+            {
+                return Err(so_core::SoError::DimensionMismatch {
+                    context: "fit_feglm_multi offset".to_owned(),
+                    expected: orig_nrows,
+                    actual: o.len(),
+                });
+            }
+            let mut aux_table_cols: Vec<&str> = Vec::new();
+            if let Some(ref dc) = deferred_clusters {
+                aux_table_cols.extend(dc.table_col_names().iter().map(String::as_str));
+            }
+            if let Some(ref dt) = deferred_tids
+                && let Some(name) = dt.table_col_name()
+            {
+                aux_table_cols.push(name);
+            }
+            let (sub_tbl, aux_kept, aux_has_interior) =
+                filter_table_for_aux_cols(&view, &aux_table_cols, policy)?;
+            let base_view = match sub_tbl {
+                Some(ref t) => t.as_view(),
+                None => view.clone(),
+            };
+            let split_col_ref = match &split_mode {
+                MultiSplitMode::None => None,
+                MultiSplitMode::Split(c) | MultiSplitMode::FSplit(c) => Some(c.as_str()),
+            };
+            let eff_view = exclude_unreferenced_aux_from_view(
+                &base_view,
+                &aux_table_cols,
+                formula,
+                true,
+                split_col_ref,
+            )?;
+            let weights_aux = slice_weights_preserving_nan(
+                &typed_weights,
+                &aux_kept,
+                orig_nrows,
+                "fit_feglm_multi weights",
+            )?;
+            let offset_aux = match &offset_vec {
+                Some(o) if aux_kept.len() != orig_nrows => {
+                    Some(aux_kept.iter().map(|&i| o[i]).collect())
+                }
+                other => other.clone(),
+            };
+            let kept_clusters = match &deferred_clusters {
+                Some(dc) => Some(dc.resolve_on_rows(&view, &aux_kept, orig_nrows)?),
+                None => None,
+            };
+            let kept_tids = match &deferred_tids {
+                Some(dt) => Some(dt.resolve_on_rows(&view, &aux_kept, orig_nrows)?),
+                None => None,
+            };
+            let vcov_spec = build_panel_vcov_from_resolved(
+                vcov,
+                kept_clusters,
+                kept_tids,
+                hac_lags,
+                kernel,
+                small_sample_correction,
+                clip_psd,
+            )?;
+            if aux_has_interior && matches!(vcov_spec, PanelVcovSpec::Hac { .. }) {
+                return Err(so_core::SoError::InvalidInput(
+                    "VcovKind::HAC is undefined when interior observations were omitted by MissingPolicy::Omit"
+                        .to_owned(),
+                ));
+            }
+            let cfg = FeGlmConfig {
+                family: parsed_family,
+                link: parsed_link,
+                offset: offset_aux,
+                scale_method: parsed_scale,
+                vcov: vcov_spec,
+                weights: weights_aux,
+                missing: policy,
+                drop_singletons,
+                separation_check: parsed_sep,
+                nested_fe_dof_adjust,
+                tol,
+                max_iter,
+                hdfe_tol,
+                hdfe_max_iter,
+                alpha,
+                col_names: None,
+            };
+            let mut multi = feglm_multi(formula, &eff_view, &cfg, &split_mode)?;
+            if aux_kept.len() != orig_nrows {
+                for (fit, split_label) in multi.fits.iter_mut().zip(multi.split_labels.iter()) {
+                    if split_label.is_none() || split_label.as_deref() == Some("Full sample") {
+                        let mut full_mask = vec![false; orig_nrows];
+                        for (&orig_i, &is_act) in aux_kept.iter().zip(fit.active_mask.iter()) {
+                            full_mask[orig_i] = is_act;
+                        }
+                        fit.n_obs_input = orig_nrows;
+                        fit.active_mask = full_mask;
+                        fit.separated_rows =
+                            fit.separated_rows.iter().map(|&r| aux_kept[r]).collect();
+                        fit.has_interior_omission =
+                            fit.has_interior_omission || aux_has_interior;
+                    }
+                }
+            }
+            Ok(multi)
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyFixestMultiResult {
+        inner: FixestMultiInner::Glm(multi),
+    })
+}
+
+/// Fit multiple HDFE Poisson / PPML models from a `fixest`-style multi-estimation formula.
+#[pyfunction]
+#[pyo3(signature = (
+    formula,
+    data,
+    split = None,
+    fsplit = None,
+    offset = None,
+    scale_method = "auto",
+    vcov = "homoskedastic",
+    clusters = None,
+    time_ids = None,
+    hac_lags = None,
+    hac_kernel = "bartlett",
+    small_sample_correction = true,
+    clip_psd = true,
+    weights = None,
+    weight_type = None,
+    missing = "omit",
+    drop_singletons = true,
+    separation_check = "fe_and_relu",
+    nested_fe_dof_adjust = true,
+    tol = 1e-9,
+    max_iter = 50,
+    hdfe_tol = 1e-11,
+    hdfe_max_iter = 10000,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full fixest multi-estimation HDFE Poisson configuration surface"
+)]
+fn fit_fepois_multi<'py>(
+    py: Python<'py>,
+    formula: &str,
+    data: &Bound<'py, PyAny>,
+    split: Option<String>,
+    fsplit: Option<String>,
+    offset: Option<&Bound<'py, PyAny>>,
+    scale_method: &str,
+    vcov: &str,
+    clusters: Option<&Bound<'py, PyAny>>,
+    time_ids: Option<&Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] hac_lags: Option<usize>,
+    hac_kernel: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] small_sample_correction: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] clip_psd: bool,
+    weights: Option<&Bound<'py, PyAny>>,
+    weight_type: Option<&str>,
+    missing: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] drop_singletons: bool,
+    separation_check: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] nested_fe_dof_adjust: bool,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] hdfe_tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] hdfe_max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+) -> PyResult<PyFixestMultiResult> {
+    let table = extract_table(py, data)?;
+    let split_mode = parse_multi_split_mode(split, fsplit)?;
+    let offset_vec = match offset {
+        Some(o) => Some(
+            extract_array1_f64_no_bool(o, "offset")?
+                .as_slice()?
+                .to_vec(),
+        ),
+        None => None,
+    };
+    let weights_vec = match weights {
+        Some(w) => Some(
+            extract_array1_f64_no_bool(w, "weights")?
+                .as_slice()?
+                .to_vec(),
+        ),
+        None => None,
+    };
+    let typed_weights = parse_typed_weights(weights_vec, weight_type)?;
+    let policy = parse_missing_policy(missing)?;
+    let parsed_scale = parse_scale_method(scale_method)?;
+    let parsed_sep = parse_separation_check(separation_check)?;
+    let kernel = parse_hac_kernel(hac_kernel)?;
+    let deferred_clusters = match clusters {
+        Some(c) => Some(parse_deferred_clusters(
+            c,
+            &table,
+            extract_cluster_ways_no_bool,
+        )?),
+        None => None,
+    };
+    let deferred_tids = match time_ids {
+        Some(t) => Some(parse_deferred_time_ids(t, &table, |o| {
+            extract_usize_vec_no_bool(o, "time_ids")
+        })?),
+        None => None,
+    };
+    let _ = build_panel_vcov_from_resolved(
+        vcov,
+        deferred_clusters.as_ref().map(|_| vec![Vec::new()]),
+        deferred_tids.as_ref().map(|_| Vec::new()),
+        hac_lags,
+        kernel,
+        small_sample_correction,
+        clip_psd,
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+
+    let multi = py
+        .detach(|| -> so_core::SoResult<FixestMulti<FeGlmFit>> {
+            let view = table.as_view();
+            let orig_nrows = view.nrows();
+            if let Some(w_raw) = typed_weights.as_slice()
+                && w_raw.len() != orig_nrows
+            {
+                return Err(so_core::SoError::DimensionMismatch {
+                    context: "fit_fepois_multi weights".to_owned(),
+                    expected: orig_nrows,
+                    actual: w_raw.len(),
+                });
+            }
+            if let Some(ref o) = offset_vec
+                && o.len() != orig_nrows
+            {
+                return Err(so_core::SoError::DimensionMismatch {
+                    context: "fit_fepois_multi offset".to_owned(),
+                    expected: orig_nrows,
+                    actual: o.len(),
+                });
+            }
+            let mut aux_table_cols: Vec<&str> = Vec::new();
+            if let Some(ref dc) = deferred_clusters {
+                aux_table_cols.extend(dc.table_col_names().iter().map(String::as_str));
+            }
+            if let Some(ref dt) = deferred_tids
+                && let Some(name) = dt.table_col_name()
+            {
+                aux_table_cols.push(name);
+            }
+            let (sub_tbl, aux_kept, aux_has_interior) =
+                filter_table_for_aux_cols(&view, &aux_table_cols, policy)?;
+            let base_view = match sub_tbl {
+                Some(ref t) => t.as_view(),
+                None => view.clone(),
+            };
+            let split_col_ref = match &split_mode {
+                MultiSplitMode::None => None,
+                MultiSplitMode::Split(c) | MultiSplitMode::FSplit(c) => Some(c.as_str()),
+            };
+            let eff_view = exclude_unreferenced_aux_from_view(
+                &base_view,
+                &aux_table_cols,
+                formula,
+                true,
+                split_col_ref,
+            )?;
+            let weights_aux = slice_weights_preserving_nan(
+                &typed_weights,
+                &aux_kept,
+                orig_nrows,
+                "fit_fepois_multi weights",
+            )?;
+            let offset_aux = match &offset_vec {
+                Some(o) if aux_kept.len() != orig_nrows => {
+                    Some(aux_kept.iter().map(|&i| o[i]).collect())
+                }
+                other => other.clone(),
+            };
+            let kept_clusters = match &deferred_clusters {
+                Some(dc) => Some(dc.resolve_on_rows(&view, &aux_kept, orig_nrows)?),
+                None => None,
+            };
+            let kept_tids = match &deferred_tids {
+                Some(dt) => Some(dt.resolve_on_rows(&view, &aux_kept, orig_nrows)?),
+                None => None,
+            };
+            let vcov_spec = build_panel_vcov_from_resolved(
+                vcov,
+                kept_clusters,
+                kept_tids,
+                hac_lags,
+                kernel,
+                small_sample_correction,
+                clip_psd,
+            )?;
+            if aux_has_interior && matches!(vcov_spec, PanelVcovSpec::Hac { .. }) {
+                return Err(so_core::SoError::InvalidInput(
+                    "VcovKind::HAC is undefined when interior observations were omitted by MissingPolicy::Omit"
+                        .to_owned(),
+                ));
+            }
+            let cfg = FeGlmConfig {
+                offset: offset_aux,
+                scale_method: parsed_scale,
+                vcov: vcov_spec,
+                weights: weights_aux,
+                missing: policy,
+                drop_singletons,
+                separation_check: parsed_sep,
+                nested_fe_dof_adjust,
+                tol,
+                max_iter,
+                hdfe_tol,
+                hdfe_max_iter,
+                alpha,
+                ..FeGlmConfig::default()
+            };
+            let mut multi = fepois_multi(formula, &eff_view, &cfg, &split_mode)?;
+            if aux_kept.len() != orig_nrows {
+                for (fit, split_label) in multi.fits.iter_mut().zip(multi.split_labels.iter()) {
+                    if split_label.is_none() || split_label.as_deref() == Some("Full sample") {
+                        let mut full_mask = vec![false; orig_nrows];
+                        for (&orig_i, &is_act) in aux_kept.iter().zip(fit.active_mask.iter()) {
+                            full_mask[orig_i] = is_act;
+                        }
+                        fit.n_obs_input = orig_nrows;
+                        fit.active_mask = full_mask;
+                        fit.separated_rows =
+                            fit.separated_rows.iter().map(|&r| aux_kept[r]).collect();
+                        fit.has_interior_omission =
+                            fit.has_interior_omission || aux_has_interior;
+                    }
+                }
+            }
+            Ok(multi)
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyFixestMultiResult {
+        inner: FixestMultiInner::Glm(multi),
+    })
+}
+
+/// Fit multiple HDFE Negative Binomial (NB2) models from a `fixest`-style multi-estimation formula.
+#[pyfunction]
+#[pyo3(signature = (
+    formula,
+    data,
+    split = None,
+    fsplit = None,
+    offset = None,
+    vcov = "homoskedastic",
+    clusters = None,
+    time_ids = None,
+    hac_lags = None,
+    hac_kernel = "bartlett",
+    small_sample_correction = true,
+    clip_psd = true,
+    weights = None,
+    weight_type = None,
+    missing = "omit",
+    drop_singletons = true,
+    separation_check = "fe_and_relu",
+    nested_fe_dof_adjust = true,
+    tol = 1e-9,
+    max_iter = 50,
+    hdfe_tol = 1e-11,
+    hdfe_max_iter = 10000,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full fixest multi-estimation HDFE NegBin configuration surface"
+)]
+fn fit_fenegbin_multi<'py>(
+    py: Python<'py>,
+    formula: &str,
+    data: &Bound<'py, PyAny>,
+    split: Option<String>,
+    fsplit: Option<String>,
+    offset: Option<&Bound<'py, PyAny>>,
+    vcov: &str,
+    clusters: Option<&Bound<'py, PyAny>>,
+    time_ids: Option<&Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] hac_lags: Option<usize>,
+    hac_kernel: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] small_sample_correction: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] clip_psd: bool,
+    weights: Option<&Bound<'py, PyAny>>,
+    weight_type: Option<&str>,
+    missing: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] drop_singletons: bool,
+    separation_check: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] nested_fe_dof_adjust: bool,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] hdfe_tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] hdfe_max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+) -> PyResult<PyFixestMultiResult> {
+    let table = extract_table(py, data)?;
+    let split_mode = parse_multi_split_mode(split, fsplit)?;
+    let offset_vec = match offset {
+        Some(o) => Some(
+            extract_array1_f64_no_bool(o, "offset")?
+                .as_slice()?
+                .to_vec(),
+        ),
+        None => None,
+    };
+    let weights_vec = match weights {
+        Some(w) => Some(
+            extract_array1_f64_no_bool(w, "weights")?
+                .as_slice()?
+                .to_vec(),
+        ),
+        None => None,
+    };
+    let typed_weights = parse_typed_weights(weights_vec, weight_type)?;
+    let policy = parse_missing_policy(missing)?;
+    let parsed_sep = parse_separation_check(separation_check)?;
+    let kernel = parse_hac_kernel(hac_kernel)?;
+    let deferred_clusters = match clusters {
+        Some(c) => Some(parse_deferred_clusters(
+            c,
+            &table,
+            extract_cluster_ways_no_bool,
+        )?),
+        None => None,
+    };
+    let deferred_tids = match time_ids {
+        Some(t) => Some(parse_deferred_time_ids(t, &table, |o| {
+            extract_usize_vec_no_bool(o, "time_ids")
+        })?),
+        None => None,
+    };
+    let _ = build_panel_vcov_from_resolved(
+        vcov,
+        deferred_clusters.as_ref().map(|_| vec![Vec::new()]),
+        deferred_tids.as_ref().map(|_| Vec::new()),
+        hac_lags,
+        kernel,
+        small_sample_correction,
+        clip_psd,
+    )
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+
+    let multi = py
+        .detach(|| -> so_core::SoResult<FixestMulti<FeNegBinFit>> {
+            let view = table.as_view();
+            let orig_nrows = view.nrows();
+            if let Some(w_raw) = typed_weights.as_slice()
+                && w_raw.len() != orig_nrows
+            {
+                return Err(so_core::SoError::DimensionMismatch {
+                    context: "fit_fenegbin_multi weights".to_owned(),
+                    expected: orig_nrows,
+                    actual: w_raw.len(),
+                });
+            }
+            if let Some(ref o) = offset_vec
+                && o.len() != orig_nrows
+            {
+                return Err(so_core::SoError::DimensionMismatch {
+                    context: "fit_fenegbin_multi offset".to_owned(),
+                    expected: orig_nrows,
+                    actual: o.len(),
+                });
+            }
+            let mut aux_table_cols: Vec<&str> = Vec::new();
+            if let Some(ref dc) = deferred_clusters {
+                aux_table_cols.extend(dc.table_col_names().iter().map(String::as_str));
+            }
+            if let Some(ref dt) = deferred_tids
+                && let Some(name) = dt.table_col_name()
+            {
+                aux_table_cols.push(name);
+            }
+            let (sub_tbl, aux_kept, aux_has_interior) =
+                filter_table_for_aux_cols(&view, &aux_table_cols, policy)?;
+            let base_view = match sub_tbl {
+                Some(ref t) => t.as_view(),
+                None => view.clone(),
+            };
+            let split_col_ref = match &split_mode {
+                MultiSplitMode::None => None,
+                MultiSplitMode::Split(c) | MultiSplitMode::FSplit(c) => Some(c.as_str()),
+            };
+            let eff_view = exclude_unreferenced_aux_from_view(
+                &base_view,
+                &aux_table_cols,
+                formula,
+                true,
+                split_col_ref,
+            )?;
+            let weights_aux = slice_weights_preserving_nan(
+                &typed_weights,
+                &aux_kept,
+                orig_nrows,
+                "fit_fenegbin_multi weights",
+            )?;
+            let offset_aux = match &offset_vec {
+                Some(o) if aux_kept.len() != orig_nrows => {
+                    Some(aux_kept.iter().map(|&i| o[i]).collect())
+                }
+                other => other.clone(),
+            };
+            let kept_clusters = match &deferred_clusters {
+                Some(dc) => Some(dc.resolve_on_rows(&view, &aux_kept, orig_nrows)?),
+                None => None,
+            };
+            let kept_tids = match &deferred_tids {
+                Some(dt) => Some(dt.resolve_on_rows(&view, &aux_kept, orig_nrows)?),
+                None => None,
+            };
+            let vcov_spec = build_panel_vcov_from_resolved(
+                vcov,
+                kept_clusters,
+                kept_tids,
+                hac_lags,
+                kernel,
+                small_sample_correction,
+                clip_psd,
+            )?;
+            if aux_has_interior && matches!(vcov_spec, PanelVcovSpec::Hac { .. }) {
+                return Err(so_core::SoError::InvalidInput(
+                    "VcovKind::HAC is undefined when interior observations were omitted by MissingPolicy::Omit"
+                        .to_owned(),
+                ));
+            }
+            let cfg = FeGlmConfig {
+                offset: offset_aux,
+                vcov: vcov_spec,
+                weights: weights_aux,
+                missing: policy,
+                drop_singletons,
+                separation_check: parsed_sep,
+                nested_fe_dof_adjust,
+                tol,
+                max_iter,
+                hdfe_tol,
+                hdfe_max_iter,
+                alpha,
+                ..FeGlmConfig::default()
+            };
+            let mut multi = fenegbin_multi(formula, &eff_view, &cfg, &split_mode)?;
+            if aux_kept.len() != orig_nrows {
+                for (fit, split_label) in multi.fits.iter_mut().zip(multi.split_labels.iter()) {
+                    if split_label.is_none() || split_label.as_deref() == Some("Full sample") {
+                        let mut full_mask = vec![false; orig_nrows];
+                        for (&orig_i, &is_act) in aux_kept.iter().zip(fit.glm.active_mask.iter()) {
+                            full_mask[orig_i] = is_act;
+                        }
+                        fit.glm.n_obs_input = orig_nrows;
+                        fit.glm.active_mask = full_mask;
+                        fit.glm.separated_rows =
+                            fit.glm.separated_rows.iter().map(|&r| aux_kept[r]).collect();
+                        fit.glm.has_interior_omission =
+                            fit.glm.has_interior_omission || aux_has_interior;
+                    }
+                }
+            }
+            Ok(multi)
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyFixestMultiResult {
+        inner: FixestMultiInner::NegBin(multi),
+    })
+}
+
+fn parse_ri_scheme(
+    scheme: &str,
+    strata: Option<&Bound<'_, PyAny>>,
+    perm_clusters: Option<&Bound<'_, PyAny>>,
+) -> PyResult<RiPermutationScheme> {
+    match scheme.to_ascii_lowercase().as_str() {
+        "unrestricted" | "free" => {
+            if strata.is_some() || perm_clusters.is_some() {
+                return Err(PyValueError::new_err(
+                    "scheme='unrestricted' does not accept `strata` or `perm_clusters`",
+                ));
+            }
+            Ok(RiPermutationScheme::Unrestricted)
+        }
+        "within_strata" | "within-strata" | "strata" => {
+            if perm_clusters.is_some() {
+                return Err(PyValueError::new_err(
+                    "scheme='within_strata' does not accept `perm_clusters`; use 'within_strata_and_cluster'",
+                ));
+            }
+            let st_obj = strata
+                .ok_or_else(|| PyValueError::new_err("scheme='within_strata' requires `strata`"))?;
+            Ok(RiPermutationScheme::WithinStrata {
+                strata: extract_usize_vec_no_bool(st_obj, "strata")?,
+            })
+        }
+        "cluster" | "clustered" => {
+            if strata.is_some() {
+                return Err(PyValueError::new_err(
+                    "scheme='cluster' does not accept `strata`; use 'within_strata_and_cluster'",
+                ));
+            }
+            let cl_obj = perm_clusters.ok_or_else(|| {
+                PyValueError::new_err("scheme='cluster' requires `perm_clusters`")
+            })?;
+            Ok(RiPermutationScheme::Cluster {
+                clusters: extract_usize_vec_no_bool(cl_obj, "perm_clusters")?,
+            })
+        }
+        "within_strata_and_cluster" | "within-strata-and-cluster" | "strata_cluster" => {
+            let st_obj = strata.ok_or_else(|| {
+                PyValueError::new_err("scheme='within_strata_and_cluster' requires `strata`")
+            })?;
+            let cl_obj = perm_clusters.ok_or_else(|| {
+                PyValueError::new_err("scheme='within_strata_and_cluster' requires `perm_clusters`")
+            })?;
+            Ok(RiPermutationScheme::WithinStrataAndCluster {
+                strata: extract_usize_vec_no_bool(st_obj, "strata")?,
+                clusters: extract_usize_vec_no_bool(cl_obj, "perm_clusters")?,
+            })
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid scheme `{other}` (expected 'unrestricted', 'within_strata', 'cluster', or 'within_strata_and_cluster')"
+        ))),
+    }
+}
+
+/// Fast $O(B \cdot n)$ FWL randomization inference (`ritest`) for multi-way HDFE linear models.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    x,
+    fe_groups = None,
+    target_col = 0,
+    null_value = 0.0,
+    n_reps = 999,
+    seed = 0,
+    scheme = "unrestricted",
+    strata = None,
+    perm_clusters = None,
+    stat_kind = "t_stat",
+    vcov = "homoskedastic",
+    clusters = None,
+    time_ids = None,
+    hac_lags = None,
+    hac_kernel = "bartlett",
+    small_sample_correction = true,
+    clip_psd = true,
+    weights = None,
+    weight_type = None,
+    missing = "raise",
+    drop_singletons = true,
+    nested_fe_dof_adjust = true,
+    hdfe_tol = 1e-10,
+    hdfe_max_iter = 10000,
+    alpha = 0.05,
+    store_draws = false,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full RiTestConfig + HDFE panel permutation inference surface"
+)]
+fn ritest_feols<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    fe_groups: Option<&Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] target_col: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] null_value: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_reps: usize,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+    scheme: &str,
+    strata: Option<&Bound<'py, PyAny>>,
+    perm_clusters: Option<&Bound<'py, PyAny>>,
+    stat_kind: &str,
+    vcov: &str,
+    clusters: Option<&Bound<'py, PyAny>>,
+    time_ids: Option<&Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] hac_lags: Option<usize>,
+    hac_kernel: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] small_sample_correction: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] clip_psd: bool,
+    weights: Option<&Bound<'py, PyAny>>,
+    weight_type: Option<&str>,
+    missing: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] drop_singletons: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] nested_fe_dof_adjust: bool,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] hdfe_tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] hdfe_max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    #[pyo3(from_py_with = extract_strict_bool_py)] store_draws: bool,
+) -> PyResult<PyRiTestResult> {
+    let yh = extract_array1_f64_no_bool(y, "y")?;
+    let xh = extract_design_2d_no_bool(x, "x")?;
+    let fe_owned = extract_fe_groups_opt_no_bool(fe_groups)?;
+    let weights_vec = match weights {
+        Some(w) => Some(
+            extract_array1_f64_no_bool(w, "weights")?
+                .as_slice()?
+                .to_vec(),
+        ),
+        None => None,
+    };
+    let typed_weights = parse_typed_weights(weights_vec, weight_type)?;
+    let cfg = RiTestConfig {
+        target_col,
+        null_value,
+        n_reps,
+        seed,
+        scheme: parse_ri_scheme(scheme, strata, perm_clusters)?,
+        stat_kind: parse_ri_stat_kind(stat_kind)?,
+        vcov: parse_panel_vcov_no_bool(
+            vcov,
+            clusters,
+            time_ids,
+            hac_lags,
+            hac_kernel,
+            small_sample_correction,
+            clip_psd,
+        )?,
+        weights: typed_weights,
+        missing: parse_missing_policy(missing)?,
+        drop_singletons,
+        nested_fe_dof_adjust,
+        hdfe_tol,
+        hdfe_max_iter,
+        alpha,
+        store_draws,
+    };
+    let ys = yh.as_slice()?;
+    let xm = xh.as_mat_ref()?;
+    let res = py
+        .detach(|| {
+            let fe_refs: Vec<&[usize]> = fe_owned.iter().map(Vec::as_slice).collect();
+            so_panel::ritest_feols(ys, xm, &fe_refs, &cfg)
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyRiTestResult { inner: res })
+}
+
+/// Fast $O(B \cdot n)$ FWL randomization inference (`ritest`) for linear OLS / WLS models.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    x,
+    target_col = 0,
+    null_value = 0.0,
+    n_reps = 999,
+    seed = 0,
+    scheme = "unrestricted",
+    strata = None,
+    perm_clusters = None,
+    stat_kind = "t_stat",
+    vcov = "homoskedastic",
+    clusters = None,
+    time_ids = None,
+    hac_lags = None,
+    hac_kernel = "bartlett",
+    small_sample_correction = true,
+    clip_psd = true,
+    weights = None,
+    weight_type = None,
+    missing = "raise",
+    alpha = 0.05,
+    store_draws = false,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full RiTestConfig + OLS/WLS permutation inference surface"
+)]
+fn ritest_ols<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] target_col: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] null_value: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_reps: usize,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+    scheme: &str,
+    strata: Option<&Bound<'py, PyAny>>,
+    perm_clusters: Option<&Bound<'py, PyAny>>,
+    stat_kind: &str,
+    vcov: &str,
+    clusters: Option<&Bound<'py, PyAny>>,
+    time_ids: Option<&Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] hac_lags: Option<usize>,
+    hac_kernel: &str,
+    #[pyo3(from_py_with = extract_strict_bool_py)] small_sample_correction: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] clip_psd: bool,
+    weights: Option<&Bound<'py, PyAny>>,
+    weight_type: Option<&str>,
+    missing: &str,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    #[pyo3(from_py_with = extract_strict_bool_py)] store_draws: bool,
+) -> PyResult<PyRiTestResult> {
+    let yh = extract_array1_f64_no_bool(y, "y")?;
+    let xh = extract_design_2d_no_bool(x, "x")?;
+    let weights_vec = match weights {
+        Some(w) => Some(
+            extract_array1_f64_no_bool(w, "weights")?
+                .as_slice()?
+                .to_vec(),
+        ),
+        None => None,
+    };
+    let typed_weights = parse_typed_weights(weights_vec, weight_type)?;
+    let cfg = RiTestConfig {
+        target_col,
+        null_value,
+        n_reps,
+        seed,
+        scheme: parse_ri_scheme(scheme, strata, perm_clusters)?,
+        stat_kind: parse_ri_stat_kind(stat_kind)?,
+        vcov: parse_panel_vcov_no_bool(
+            vcov,
+            clusters,
+            time_ids,
+            hac_lags,
+            hac_kernel,
+            small_sample_correction,
+            clip_psd,
+        )?,
+        weights: typed_weights,
+        missing: parse_missing_policy(missing)?,
+        alpha,
+        store_draws,
+        ..RiTestConfig::default()
+    };
+    let ys = yh.as_slice()?;
+    let xm = xh.as_mat_ref()?;
+    let res = py
+        .detach(|| so_panel::ritest_ols(ys, xm, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyRiTestResult { inner: res })
+}
+
+// ============================================================================
 // Submodule registration
 // ============================================================================
 
@@ -4365,11 +8258,27 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     // Panel linear & dynamic GMM
     sub.add_class::<PyPreparedFeOls>()?;
     sub.add_class::<PyFeOlsResult>()?;
+    sub.add_class::<PyFeGlmResult>()?;
+    sub.add_class::<PyFeNegBinResult>()?;
+    sub.add_class::<PyFixestMultiResult>()?;
+    sub.add_class::<PyRiTestResult>()?;
     sub.add_class::<PyIvResult>()?;
     sub.add_function(wrap_pyfunction!(fit_fe_ols, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_fe_ols_multi, &sub)?)?;
     sub.add_function(wrap_pyfunction!(prepare_fe_ols, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_fe_ols_formula, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_fe_glm, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_fe_glm_formula, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_fe_poisson, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_fe_poisson_formula, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_fe_negbin, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_fe_negbin_formula, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_feols_multi, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_feglm_multi, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_fepois_multi, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_fenegbin_multi, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(ritest_feols, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(ritest_ols, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_random_effects, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_first_difference, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_between, &sub)?)?;

@@ -11,16 +11,22 @@ use so_core::{
     validate_non_empty,
 };
 use so_linalg::{
-    Col, Mat, accurate_mean, accurate_mean_and_residuals, inf_norm, l2_norm, scale_by_pow2_exp,
+    Col, HdfeSlopeSpec, Mat, accurate_mean, accurate_mean_and_residuals, inf_norm, l2_norm,
+    scale_by_pow2_exp,
 };
 
 use crate::ast::{
-    ArithExpr, ArithOp, ContrastRef, ContrastSpec, Factor, Formula, FormulaExpr, Term, UnaryArithOp,
+    ArithExpr, ArithOp, ContrastRef, ContrastSpec, Factor, Formula, FormulaExpr, IndicatorSpec,
+    SunAbSpec, Term, UnaryArithOp,
 };
 use crate::contrasts::{ContrastKind, contrast_column_names, contrast_table_row_major};
 use crate::dual::{DualDesignEval, transform_encoding_dual_wrt};
 use crate::parser::expand_formula_expr;
 use crate::splines::{BSplineBasis, NaturalSplineBasis};
+
+const fn default_true() -> bool {
+    true
+}
 
 /// Fitted state for `poly(x, degree, raw=...)` enabling leakage-free out-of-sample evaluation.
 ///
@@ -253,6 +259,286 @@ pub struct CategoricalState {
     pub levels: Vec<String>,
 }
 
+/// Fitted state for `fixest`-style `i(factor_var, [var], [ref=...], [keep=...], [drop=...])`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndicatorState {
+    /// Discrete factor variable name (`factor_var`).
+    pub factor_var: String,
+    /// Optional continuous interacting variable name (`var`).
+    pub interact_var: Option<String>,
+    /// All known training levels of `factor_var` (omitted `ref`/`drop` levels remain valid
+    /// on out-of-sample `transform` and evaluate to `0.0`; genuinely unseen levels error).
+    pub known_levels: Vec<String>,
+    /// Ordered active levels emitted as indicator columns after applying `keep`/`drop`/`ref`.
+    pub active_levels: Vec<String>,
+    /// Emitted column names (`factor_var::<lvl>` or `factor_var::<lvl>:var`).
+    pub col_names: Vec<String>,
+}
+
+/// Fitted stage-1 `(cohort, event_time)` cell dictionary for `sunab(...)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SunAbState {
+    /// Original parsed `sunab` specification.
+    pub spec: SunAbSpec,
+    /// Observed active `(cohort, event_time)` cells materialized as stage-1 indicator columns.
+    pub cells: Vec<(i64, i64)>,
+    /// Emitted stage-1 column names aligned with `cells`.
+    pub col_names: Vec<String>,
+    /// Observed never-treated control cohorts locked during training (empty if using `last_treated_control`).
+    #[serde(default)]
+    pub never_treated_cohorts: Vec<i64>,
+    /// Observed treated cohorts locked during training.
+    #[serde(default)]
+    pub treated_cohorts: Vec<i64>,
+    /// Maximum cohort `g_max` used as pre-adoption control when no never-treated units exist
+    /// (rows with `period >= g_max` are excluded from the active sample).
+    #[serde(default)]
+    pub last_treated_control: Option<i64>,
+}
+
+/// Single observed stage-1 `(cohort, event_time)` cell materialized by `sunab(...)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SunAbCell {
+    /// Treatment adoption cohort `g`.
+    pub cohort: i64,
+    /// Relative event time `e = period - cohort`.
+    pub event_time: i64,
+    /// Column index in the materialized main design matrix `X` (`0..ncols`).
+    pub design_col_idx: usize,
+    /// Stage-1 column name (e.g., `"period::-2:cohort::2"`).
+    pub col_name: String,
+}
+
+/// One row of the sparse Sun–Abraham (2021) interaction-weighted aggregation map `M_IW`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SunAbTarget {
+    /// Aggregated coefficient label (e.g., `"period::-2"` or `"ATT"` when `att == true`).
+    pub label: String,
+    /// Relative event time `Some(e)` when `att == false`, or `None` for the overall `ATT`.
+    pub event_time: Option<i64>,
+    /// Non-zero `(design_col_idx, weight)` entries summing to `1.0`.
+    pub weights: Vec<(usize, f64)>,
+}
+
+/// Structured Sun–Abraham (2021) cohort-share aggregation metadata materialized alongside
+/// [`DesignMatrix`] for two-stage interaction-weighted (IW) estimation and clustered VCOV.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SunAbMetadata {
+    /// Original parsed `sunab(...)` specification.
+    pub spec: SunAbSpec,
+    /// Observed cohort values identified as never-treated controls (empty when `last_treated_control` is used).
+    pub never_treated_cohorts: Vec<i64>,
+    /// Maximum cohort `g_max` used as pre-adoption control when no never-treated units exist
+    /// (observations with `period >= g_max` were dropped into `dropped_gmax_rows`).
+    pub last_treated_control: Option<i64>,
+    /// Original zero-based row indices dropped because `period >= g_max` in a no-never-treated panel.
+    pub dropped_gmax_rows: Vec<usize>,
+    /// Ordered treated cohort values represented in `cells`.
+    pub treated_cohorts: Vec<i64>,
+    /// Observed stage-1 `(cohort, event_time)` indicator cells in deterministic `(event_time, cohort)` order.
+    pub cells: Vec<SunAbCell>,
+    /// Per-retained-row `(cohort, event_time)` pairs (length `kept_rows.len()`), enabling exact
+    /// active-weighted `M_IW` recomputation after observation weighting or HDFE singleton peeling.
+    pub row_cohort_event: Vec<(i64, i64)>,
+    /// Default unweighted (equal-row-weight on `kept_rows`) IW aggregation targets `M_IW`.
+    pub targets: Vec<SunAbTarget>,
+}
+
+impl SunAbMetadata {
+    /// Recompute exact sparse IW cohort-share targets `M_IW` for optional per-retained-row active
+    /// weights (e.g. observation weights with `0.0` on HDFE-peeled singleton rows).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] if `row_weights` length differs from
+    /// `self.row_cohort_event.len()`, [`SoError::NonFiniteInput`] if any weight is `NaN`/`±Inf`,
+    /// or [`SoError::InvalidInput`] if any weight is negative or zero active targets remain.
+    pub fn compute_targets(&self, row_weights: Option<&[f64]>) -> SoResult<Vec<SunAbTarget>> {
+        let n = self.row_cohort_event.len();
+        if let Some(w) = row_weights {
+            if w.len() != n {
+                return Err(SoError::DimensionMismatch {
+                    context: "SunAbMetadata::compute_targets row_weights".to_owned(),
+                    expected: n,
+                    actual: w.len(),
+                });
+            }
+            for (idx, &wi) in w.iter().enumerate() {
+                if !wi.is_finite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: "sunab_row_weights".to_owned(),
+                        index: idx,
+                    });
+                }
+                if wi < 0.0 {
+                    return Err(SoError::InvalidInput(format!(
+                        "sunab row weight at index {idx} must be non-negative, got {wi}"
+                    )));
+                }
+            }
+        }
+
+        let cell_map: BTreeMap<(i64, i64), usize> = self
+            .cells
+            .iter()
+            .map(|c| ((c.cohort, c.event_time), c.design_col_idx))
+            .collect();
+
+        // Rescale active weights by `max_w` so extreme finite weight magnitudes (e.g. 1e305 or
+        // 1e-305) never overflow or underflow the cohort-share denominators.
+        let max_w = row_weights.map_or(1.0_f64, |ws| ws.iter().copied().fold(0.0_f64, f64::max));
+        let inv_scale = if max_w > 0.0 { 1.0 / max_w } else { 1.0 };
+
+        let mut cell_weights: BTreeMap<(i64, i64), f64> = BTreeMap::new();
+        for (idx, &(g, e)) in self.row_cohort_event.iter().enumerate() {
+            if cell_map.contains_key(&(g, e)) {
+                let w = row_weights.map_or(1.0, |ws| ws[idx] * inv_scale);
+                if w > 0.0 {
+                    *cell_weights.entry((g, e)).or_insert(0.0) += w;
+                }
+            }
+        }
+
+        if self.spec.att {
+            let mut entries: Vec<(usize, f64)> = Vec::new();
+            let mut denom = 0.0_f64;
+            for cell in &self.cells {
+                if cell.event_time >= 0
+                    && let Some(&w) = cell_weights.get(&(cell.cohort, cell.event_time))
+                    && w > 0.0
+                {
+                    entries.push((cell.design_col_idx, w));
+                    denom += w;
+                }
+            }
+            if denom <= 0.0 || !denom.is_finite() {
+                return Err(SoError::InvalidInput(
+                    "sunab(..., att=true) has zero active post-treatment (e >= 0) weight"
+                        .to_owned(),
+                ));
+            }
+            for (_, w) in &mut entries {
+                *w /= denom;
+            }
+            return Ok(vec![SunAbTarget {
+                label: "ATT".to_owned(),
+                event_time: None,
+                weights: entries,
+            }]);
+        }
+
+        let mut by_event: BTreeMap<i64, Vec<(usize, f64)>> = BTreeMap::new();
+        for cell in &self.cells {
+            if let Some(&w) = cell_weights.get(&(cell.cohort, cell.event_time))
+                && w > 0.0
+            {
+                by_event
+                    .entry(cell.event_time)
+                    .or_default()
+                    .push((cell.design_col_idx, w));
+            }
+        }
+
+        let mut targets = Vec::with_capacity(by_event.len());
+        for (e, mut entries) in by_event {
+            let denom: f64 = entries.iter().map(|(_, w)| *w).sum();
+            if denom <= 0.0 || !denom.is_finite() {
+                continue;
+            }
+            for (_, w) in &mut entries {
+                *w /= denom;
+            }
+            targets.push(SunAbTarget {
+                label: format!("{}::{e}", self.spec.period_var),
+                event_time: Some(e),
+                weights: entries,
+            });
+        }
+
+        if targets.is_empty() {
+            return Err(SoError::InvalidInput(
+                "sunab(...) produced zero active event-time aggregation targets".to_owned(),
+            ));
+        }
+
+        Ok(targets)
+    }
+
+    /// Build the dense IW linear aggregation map `M_IW` of shape `(n_out_cols, n_design_cols)`
+    /// together with its output column names.
+    ///
+    /// Non-`sunab` control columns are preserved with unit identity rows in their original order,
+    /// while stage-1 `(cohort, event_time)` indicator columns are mapped via cohort shares into
+    /// event-time (or `ATT`) rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`] or [`SoError::InvalidInput`] if column metadata
+    /// or `row_weights` are inconsistent.
+    pub fn aggregation_matrix(
+        &self,
+        n_design_cols: usize,
+        design_col_names: &[String],
+        row_weights: Option<&[f64]>,
+    ) -> SoResult<(Mat<f64>, Vec<String>)> {
+        if design_col_names.len() != n_design_cols {
+            return Err(SoError::DimensionMismatch {
+                context: "SunAbMetadata::aggregation_matrix design_col_names".to_owned(),
+                expected: n_design_cols,
+                actual: design_col_names.len(),
+            });
+        }
+        let mut cell_cols: BTreeSet<usize> = BTreeSet::new();
+        for cell in &self.cells {
+            if cell.design_col_idx >= n_design_cols {
+                return Err(SoError::InvalidInput(format!(
+                    "sunab cell column index {} out of bounds for {n_design_cols} design columns",
+                    cell.design_col_idx
+                )));
+            }
+            cell_cols.insert(cell.design_col_idx);
+        }
+        let first_cell_col = cell_cols.iter().next().copied().unwrap_or(0);
+        let targets = self.compute_targets(row_weights)?;
+
+        let n_non_sunab = n_design_cols - cell_cols.len();
+        let n_out = n_non_sunab + targets.len();
+        let mut mat = Mat::<f64>::zeros(n_out, n_design_cols);
+        let mut out_names = Vec::with_capacity(n_out);
+        let mut out_row = 0usize;
+        let mut inserted_targets = false;
+
+        for (col_idx, col_name) in design_col_names.iter().enumerate() {
+            if col_idx == first_cell_col && !inserted_targets {
+                for target in &targets {
+                    for &(src_col, w) in &target.weights {
+                        mat[(out_row, src_col)] = w;
+                    }
+                    out_names.push(target.label.clone());
+                    out_row += 1;
+                }
+                inserted_targets = true;
+            }
+            if !cell_cols.contains(&col_idx) {
+                mat[(out_row, col_idx)] = 1.0;
+                out_names.push(col_name.clone());
+                out_row += 1;
+            }
+        }
+        if !inserted_targets {
+            for target in &targets {
+                for &(src_col, w) in &target.weights {
+                    mat[(out_row, src_col)] = w;
+                }
+                out_names.push(target.label.clone());
+                out_row += 1;
+            }
+        }
+
+        Ok((mat, out_names))
+    }
+}
+
 /// Fitted stateful transform parameters stored inside [`FormulaEncoding`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -275,6 +561,10 @@ pub enum FittedTransform {
     BSpline(BSplineBasis),
     /// Fitted natural cubic spline basis (`ns(expr, df, intercept)`).
     NaturalSpline(NaturalSplineBasis),
+    /// Fitted indicator/interaction level dictionary (`i(factor_var, [var], ...)`).
+    Indicator(IndicatorState),
+    /// Fitted stage-1 Sun–Abraham `(cohort, event_time)` cell dictionary (`sunab(...)`).
+    SunAb(SunAbState),
 }
 
 /// Resolved categorical coding parameters for one factor occurrence inside a term.
@@ -320,12 +610,19 @@ pub struct EncodedBlock {
 /// Fitted encoding plan for a high-dimensional fixed-effect dimension.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncodedFixedEffect {
-    /// Display name (`fe1` or `fe1:fe2`).
+    /// Display name (`fe1`, `fe1:fe2`, `fe1[z]`, or `fe1[[z]]`).
     pub name: String,
     /// Source column names.
     pub vars: Vec<String>,
     /// Contiguous `0..G_k` observed level labels from training.
     pub levels: Vec<String>,
+    /// Whether this fixed-effect dimension absorbs a group intercept (`true` for `fe` and
+    /// `fe[z]`, `false` for slope-only `fe[[z]]`).
+    #[serde(default = "default_true")]
+    pub include_intercept: bool,
+    /// Continuous varying-slope column names attached to this FE dimension.
+    #[serde(default)]
+    pub slope_vars: Vec<String>,
 }
 
 /// Fitted encoding plan for a mixed-effects random-effect block.
@@ -511,10 +808,10 @@ impl FormulaEncoding {
             .as_ref()
             .is_some_and(|f| factor_columns_present(f, table));
         let has_fe = !self.fe_specs.is_empty()
-            && self
-                .fe_specs
-                .iter()
-                .all(|fe| fe.vars.iter().all(|v| table.contains_column(v)));
+            && self.fe_specs.iter().all(|fe| {
+                fe.vars.iter().all(|v| table.contains_column(v))
+                    && fe.slope_vars.iter().all(|s| table.contains_column(s))
+            });
         let has_iv_endog = self
             .iv_endog
             .as_ref()
@@ -552,10 +849,18 @@ impl FormulaEncoding {
             apply_numeric_validity(&offset_expr.canonical_name(), &vals, &mut valid, missing)?;
         }
 
+        let mut fe_raw_slopes: Vec<Vec<Vec<f64>>> = Vec::new();
         if has_fe {
             for fe in &self.fe_specs {
                 let labels = eval_group_labels(&fe.vars, table, nrows)?;
                 apply_label_validity(&fe.name, &labels, &mut valid, missing)?;
+                let mut slope_cols = Vec::with_capacity(fe.slope_vars.len());
+                for s_var in &fe.slope_vars {
+                    let s_vals = column_to_f64_vec(table, s_var)?;
+                    apply_numeric_validity(s_var, &s_vals, &mut valid, missing)?;
+                    slope_cols.push(s_vals);
+                }
+                fe_raw_slopes.push(slope_cols);
             }
         }
         if has_iv_endog && let Some(blk) = &self.iv_endog {
@@ -588,7 +893,20 @@ impl FormulaEncoding {
             missing,
         )?;
 
-        let kept_rows = finalize_kept_rows(&valid, missing, "FormulaEncoding::transform")?;
+        let mut kept_rows = finalize_kept_rows(&valid, missing, "FormulaEncoding::transform")?;
+
+        // If `main` contains a `sunab(...)` factor whose training sample used last-treated
+        // control `g_max`, enforce the identical `period < g_max` active-sample filter before
+        // materializing `y`, `x`, `fe_groups`, `fe_slopes`, and `offset`.
+        if let Some(sunab_state) = find_block_sunab_state(&self.main, &self.transforms) {
+            let periods = raw_cache.get_i64_var(&sunab_state.spec.period_var)?;
+            kept_rows = filter_sunab_gmax_rows(
+                &kept_rows,
+                sunab_state,
+                periods,
+                "FormulaEncoding::transform",
+            )?;
+        }
 
         // Materialize response if available.
         let y = if has_lhs && let Some(lhs_factor) = &self.lhs {
@@ -611,10 +929,13 @@ impl FormulaEncoding {
         // Materialize offsets.
         let offset = eval_offsets(&self.offsets, table, nrows, &kept_rows)?;
 
-        // Materialize FE groups if present.
+        // Materialize FE groups and optional varying slopes if present.
         let mut fe_groups = Vec::new();
+        let mut fe_slopes = Vec::new();
         if has_fe {
-            for fe in &self.fe_specs {
+            for (dim, (fe, raw_slope_cols)) in
+                self.fe_specs.iter().zip(fe_raw_slopes.iter()).enumerate()
+            {
                 let labels = eval_group_labels(&fe.vars, table, nrows)?;
                 let codes = map_labels_to_fitted_codes(
                     &fe.name,
@@ -624,6 +945,14 @@ impl FormulaEncoding {
                     "fixed-effect",
                 )?;
                 fe_groups.push((fe.name.clone(), codes));
+                if !fe.include_intercept || !fe.slope_vars.is_empty() {
+                    let kept_slopes: Vec<Vec<f64>> = raw_slope_cols
+                        .iter()
+                        .map(|col| kept_rows.iter().map(|&r| col[r]).collect())
+                        .collect();
+                    let slope_refs: Vec<&[f64]> = kept_slopes.iter().map(Vec::as_slice).collect();
+                    fe_slopes.push(HdfeSlopeSpec::new(dim, fe.include_intercept, &slope_refs)?);
+                }
             }
         }
 
@@ -688,6 +1017,8 @@ impl FormulaEncoding {
             x,
             col_names: self.main.col_names.clone(),
             fe_groups,
+            fe_slopes,
+            sunab: None,
             iv_endog,
             iv_instruments,
             random_effects,
@@ -710,6 +1041,12 @@ pub struct DesignMatrix {
     pub col_names: Vec<String>,
     /// Absorbed fixed-effects group codes (`(name, codes)` with contiguous `0..G_k` codes ready for `so_linalg::HdfeSpec`).
     pub fe_groups: Vec<(String, Vec<usize>)>,
+    /// Materialized continuous varying-slope specifications (`so_linalg::HdfeSlopeSpec`)
+    /// aligned with `kept_rows` and `fe_groups` dimensions (`fe[z]`, `fe[[z]]`).
+    pub fe_slopes: Vec<HdfeSlopeSpec>,
+    /// Structured Sun–Abraham (2021) metadata and `M_IW` cohort-share aggregation map when the
+    /// formula contains `sunab(...)`.
+    pub sunab: Option<SunAbMetadata>,
     /// Endogenous regressor matrix and column names when an IV block is present.
     pub iv_endog: Option<(Mat<f64>, Vec<String>)>,
     /// Excluded instrument matrix and column names when an IV block is present.
@@ -797,7 +1134,8 @@ pub(crate) fn validate_formula_lossless_numeric_i64(
         }
         let dot_ast = build_dot_addition_ast(&dot_vars)?;
         let substituted = formula.main_rhs_ast.substitute_dot(&dot_ast);
-        let expanded = expand_formula_expr(&substituted, formula.fe_terms.is_empty())?;
+        let any_fe_intercept = formula.fe_terms.iter().any(|fe| fe.include_intercept);
+        let expanded = expand_formula_expr(&substituted, !any_fe_intercept)?;
         expanded.terms
     } else {
         formula.terms.clone()
@@ -805,7 +1143,12 @@ pub(crate) fn validate_formula_lossless_numeric_i64(
 
     let mut numeric_vars: IndexSet<String> = IndexSet::new();
     let collect_numeric_factor = |factor: &Factor, out: &mut IndexSet<String>| match factor {
-        Factor::Categorical { .. } | Factor::Dot => {}
+        Factor::Categorical { .. } | Factor::Dot | Factor::SunAb(_) => {}
+        Factor::Indicator(spec) => {
+            if let Some(var) = &spec.interact_var {
+                out.insert(var.clone());
+            }
+        }
         other => other.referenced_vars(out),
     };
 
@@ -815,6 +1158,11 @@ pub(crate) fn validate_formula_lossless_numeric_i64(
     for term in &main_terms {
         for factor in &term.factors {
             collect_numeric_factor(factor, &mut numeric_vars);
+        }
+    }
+    for fe in &formula.fe_terms {
+        for slope_var in &fe.slope_vars {
+            numeric_vars.insert(slope_var.clone());
         }
     }
 
@@ -858,6 +1206,7 @@ fn materialize_formula_with_aux(
     }
 
     // 1. Resolve `.` wildcard if present in the main RHS expression.
+    let any_fe_intercept = formula.fe_terms.iter().any(|fe| fe.include_intercept);
     let (dot_vars, main_has_intercept, main_terms) = if formula.contains_dot() {
         let mut excluded = collect_dot_excluded_vars(formula);
         for &aux_col in aux_table_cols {
@@ -876,8 +1225,8 @@ fn materialize_formula_with_aux(
         }
         let dot_ast = build_dot_addition_ast(&dot_vars)?;
         let substituted = formula.main_rhs_ast.substitute_dot(&dot_ast);
-        let expanded = expand_formula_expr(&substituted, formula.fe_terms.is_empty())?;
-        let has_int = formula.fe_terms.is_empty() && expanded.has_intercept;
+        let expanded = expand_formula_expr(&substituted, !any_fe_intercept)?;
+        let has_int = !any_fe_intercept && expanded.has_intercept;
         (dot_vars, has_int, expanded.terms)
     } else {
         (Vec::new(), formula.has_intercept, formula.terms.clone())
@@ -907,6 +1256,7 @@ fn materialize_formula_with_aux(
     }
 
     let mut fe_raw_labels: Vec<RawGroupLabels> = Vec::with_capacity(formula.fe_terms.len());
+    let mut fe_raw_slopes: Vec<Vec<Vec<f64>>> = Vec::with_capacity(formula.fe_terms.len());
     for fe in &formula.fe_terms {
         let (labels, declared) = eval_group_labels_with_declared(&fe.vars, table, nrows)?;
         let name = fe.name();
@@ -916,6 +1266,13 @@ fn materialize_formula_with_aux(
             labels,
             declared,
         });
+        let mut slope_cols = Vec::with_capacity(fe.slope_vars.len());
+        for s_var in &fe.slope_vars {
+            let s_vals = column_to_f64_vec(table, s_var)?;
+            apply_numeric_validity(s_var, &s_vals, &mut valid, missing)?;
+            slope_cols.push(s_vals);
+        }
+        fe_raw_slopes.push(slope_cols);
     }
 
     if let Some(iv) = &formula.iv {
@@ -952,7 +1309,22 @@ fn materialize_formula_with_aux(
         missing,
     )?;
 
-    let kept_rows = finalize_kept_rows(&valid, missing, "Formula::materialize")?;
+    let mut kept_rows = finalize_kept_rows(&valid, missing, "Formula::materialize")?;
+
+    // 2b. If `sunab(...)` appears in `main_terms`, validate never-treated disambiguation and
+    //     apply the `t >= g_max` last-treated control drop BEFORE fitting transforms and FEs.
+    let sunab_spec_opt: Option<&SunAbSpec> = main_terms.iter().find_map(|term| {
+        term.factors.iter().find_map(|f| match f {
+            Factor::SunAb(spec) => Some(spec),
+            _ => None,
+        })
+    });
+    let mut prepared_sunab: Option<PreparedSunAb> = None;
+    if let Some(spec) = sunab_spec_opt {
+        let prep = prepare_sunab_sample(spec, &raw_cache, &kept_rows)?;
+        kept_rows = prep.kept_rows.clone();
+        prepared_sunab = Some(prep);
+    }
 
     // 3. Fit stateful transforms & categorical encodings strictly on retained rows.
     let mut categorical_levels: IndexMap<String, CategoricalState> = IndexMap::new();
@@ -962,17 +1334,21 @@ fn materialize_formula_with_aux(
         fit_factor_transform(lhs_factor, &kept_rows, &raw_cache, &mut transforms)?;
     }
 
+    let mut sunab_metadata: Option<SunAbMetadata> = None;
     let main_block = fit_encoded_block(
         main_has_intercept,
-        !formula.fe_terms.is_empty(),
+        any_fe_intercept,
         &main_terms,
         table,
         &kept_rows,
         &raw_cache,
         &mut categorical_levels,
         &mut transforms,
+        prepared_sunab.as_ref(),
+        &mut sunab_metadata,
     )?;
 
+    let mut unused_sunab_meta: Option<SunAbMetadata> = None;
     let (iv_endog_block, iv_instr_block) = if let Some(iv) = &formula.iv {
         let endog_blk = fit_encoded_block(
             false,
@@ -983,6 +1359,8 @@ fn materialize_formula_with_aux(
             &raw_cache,
             &mut categorical_levels,
             &mut transforms,
+            None,
+            &mut unused_sunab_meta,
         )?;
         let instr_blk = fit_encoded_block(
             false,
@@ -993,6 +1371,8 @@ fn materialize_formula_with_aux(
             &raw_cache,
             &mut categorical_levels,
             &mut transforms,
+            None,
+            &mut unused_sunab_meta,
         )?;
         (Some(endog_blk), Some(instr_blk))
     } else {
@@ -1001,7 +1381,14 @@ fn materialize_formula_with_aux(
 
     let mut encoded_fe_specs = Vec::with_capacity(formula.fe_terms.len());
     let mut fe_groups = Vec::with_capacity(formula.fe_terms.len());
-    for (fe, raw) in formula.fe_terms.iter().zip(fe_raw_labels.iter()) {
+    let mut fe_slopes = Vec::new();
+    for (dim, ((fe, raw), raw_slope_cols)) in formula
+        .fe_terms
+        .iter()
+        .zip(fe_raw_labels.iter())
+        .zip(fe_raw_slopes.iter())
+        .enumerate()
+    {
         let (levels, codes) = fit_contiguous_group_codes(
             &raw.name,
             &raw.labels,
@@ -1012,8 +1399,18 @@ fn materialize_formula_with_aux(
             name: raw.name.clone(),
             vars: fe.vars.clone(),
             levels,
+            include_intercept: fe.include_intercept,
+            slope_vars: fe.slope_vars.clone(),
         });
         fe_groups.push((raw.name.clone(), codes));
+        if !fe.include_intercept || !fe.slope_vars.is_empty() {
+            let kept_slopes: Vec<Vec<f64>> = raw_slope_cols
+                .iter()
+                .map(|col| kept_rows.iter().map(|&r| col[r]).collect())
+                .collect();
+            let slope_refs: Vec<&[f64]> = kept_slopes.iter().map(Vec::as_slice).collect();
+            fe_slopes.push(HdfeSlopeSpec::new(dim, fe.include_intercept, &slope_refs)?);
+        }
     }
 
     let mut encoded_re_specs = Vec::with_capacity(formula.random_effects.len());
@@ -1034,6 +1431,8 @@ fn materialize_formula_with_aux(
             &raw_cache,
             &mut categorical_levels,
             &mut transforms,
+            None,
+            &mut unused_sunab_meta,
         )?;
         let design = eval_encoded_block(
             &re_block,
@@ -1123,6 +1522,8 @@ fn materialize_formula_with_aux(
         x,
         col_names,
         fe_groups,
+        fe_slopes,
+        sunab: sunab_metadata,
         iv_endog,
         iv_instruments,
         random_effects,
@@ -1137,10 +1538,9 @@ fn collect_dot_excluded_vars(formula: &Formula) -> IndexSet<String> {
     if let Some(lhs) = &formula.lhs {
         lhs.referenced_vars(&mut excluded);
     }
+    collect_ast_dot_excluded_vars(&formula.main_rhs_ast, &mut excluded);
     for fe in &formula.fe_terms {
-        for v in &fe.vars {
-            excluded.insert(v.clone());
-        }
+        fe.referenced_vars(&mut excluded);
     }
     if let Some(iv) = &formula.iv {
         for t in &iv.endog {
@@ -1161,6 +1561,105 @@ fn collect_dot_excluded_vars(formula: &Formula) -> IndexSet<String> {
     excluded
 }
 
+fn collect_ast_dot_excluded_vars(expr: &FormulaExpr, out: &mut IndexSet<String>) {
+    match expr {
+        FormulaExpr::Atom(Factor::SunAb(spec)) => {
+            out.insert(spec.cohort_var.clone());
+            out.insert(spec.period_var.clone());
+        }
+        FormulaExpr::Atom(Factor::Indicator(spec)) => {
+            out.insert(spec.factor_var.clone());
+        }
+        FormulaExpr::Empty
+        | FormulaExpr::Intercept(_)
+        | FormulaExpr::Atom(_)
+        | FormulaExpr::Offset(_) => {}
+        FormulaExpr::RandomEffect { lhs, group, .. } => {
+            collect_ast_dot_excluded_vars(lhs, out);
+            collect_ast_dot_excluded_vars(group, out);
+        }
+        FormulaExpr::UnaryMinus(e) | FormulaExpr::Power(e, _) => {
+            collect_ast_dot_excluded_vars(e, out);
+        }
+        FormulaExpr::Add(a, b)
+        | FormulaExpr::Sub(a, b)
+        | FormulaExpr::Cross(a, b)
+        | FormulaExpr::Nest(a, b)
+        | FormulaExpr::Interact(a, b) => {
+            collect_ast_dot_excluded_vars(a, out);
+            collect_ast_dot_excluded_vars(b, out);
+        }
+    }
+}
+
+pub(crate) fn find_block_sunab_state<'a>(
+    block: &EncodedBlock,
+    transforms: &'a IndexMap<String, FittedTransform>,
+) -> Option<&'a SunAbState> {
+    for term in &block.terms {
+        for ef in &term.factors {
+            if matches!(ef.factor, Factor::SunAb(_)) {
+                let key = ef.factor.canonical_name();
+                if let Some(FittedTransform::SunAb(st)) = transforms.get(&key) {
+                    return Some(st);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn filter_sunab_gmax_rows(
+    kept_rows: &[usize],
+    state: &SunAbState,
+    periods: &[Option<i64>],
+    context: &str,
+) -> SoResult<Vec<usize>> {
+    let Some(g_max) = state.last_treated_control else {
+        return Ok(kept_rows.to_vec());
+    };
+    let filtered: Vec<usize> = kept_rows
+        .iter()
+        .copied()
+        .filter(|&r| match periods[r] {
+            Some(t) => t < g_max,
+            None => true,
+        })
+        .collect();
+    if filtered.is_empty() {
+        return Err(SoError::InsufficientObservations {
+            context: format!("{context} (all rows dropped by sunab period >= g_max ({g_max}))"),
+            required: 1,
+            actual: 0,
+        });
+    }
+    Ok(filtered)
+}
+
+pub(crate) fn validate_sunab_zero_cell(
+    state: &SunAbState,
+    cohort: i64,
+    event_time: i64,
+    key: &str,
+    src_row: usize,
+) -> SoResult<()> {
+    let is_control =
+        state.never_treated_cohorts.contains(&cohort) || state.last_treated_control == Some(cohort);
+    let is_ref_period =
+        state.treated_cohorts.contains(&cohort) && state.spec.ref_p.contains(&event_time);
+    if is_control || is_ref_period {
+        Ok(())
+    } else {
+        Err(SoError::InvalidInput(format!(
+            "unseen sunab (cohort={cohort}, event_time={event_time}) cell at row {src_row} in `{key}` (treated cohorts: {:?}, never-treated cohorts: {:?}, last-treated control: {:?}, ref_p: {:?})",
+            state.treated_cohorts,
+            state.never_treated_cohorts,
+            state.last_treated_control,
+            state.spec.ref_p
+        )))
+    }
+}
+
 fn build_dot_addition_ast(dot_vars: &[String]) -> SoResult<FormulaExpr> {
     dot_vars
         .iter()
@@ -1179,12 +1678,14 @@ struct RawGroupLabels {
     declared: Option<Vec<String>>,
 }
 
-/// Cache of raw pre-transform numeric slices, operand-magnitude reference scales, and label vectors.
+/// Cache of raw pre-transform numeric slices, operand-magnitude reference scales, label vectors,
+/// and exact integer vectors (`sunab` cohort/period).
 #[derive(Default)]
 struct RawEvalCache {
     numeric: IndexMap<String, Vec<f64>>,
     numeric_scales: IndexMap<String, Vec<f64>>,
     labels: IndexMap<String, LabelData>,
+    integers: IndexMap<String, Vec<Option<i64>>>,
 }
 
 impl RawEvalCache {
@@ -1204,6 +1705,46 @@ impl RawEvalCache {
             .get(&key)
             .map(Vec::as_slice)
             .ok_or_else(|| SoError::FormulaError(format!("missing cached numeric factor `{key}`")))
+    }
+
+    fn eval_numeric_var(&mut self, var: &str, table: &TableView<'_>) -> SoResult<&[f64]> {
+        let key = format!("factor:{var}");
+        if !self.numeric.contains_key(&key) {
+            let values = column_to_f64_vec(table, var)?;
+            let scales = values.iter().map(|x| x.abs()).collect();
+            self.numeric.insert(key.clone(), values);
+            self.numeric_scales.insert(key.clone(), scales);
+        }
+        self.numeric
+            .get(&key)
+            .map(Vec::as_slice)
+            .ok_or_else(|| SoError::FormulaError(format!("missing cached numeric var `{var}`")))
+    }
+
+    fn get_numeric_var(&self, var: &str) -> SoResult<&[f64]> {
+        let key = format!("factor:{var}");
+        self.numeric
+            .get(&key)
+            .map(Vec::as_slice)
+            .ok_or_else(|| SoError::FormulaError(format!("missing cached numeric var `{var}`")))
+    }
+
+    fn eval_i64_var(&mut self, var: &str, table: &TableView<'_>) -> SoResult<&[Option<i64>]> {
+        if !self.integers.contains_key(var) {
+            let vals = column_to_opt_i64_vec(table, var)?;
+            self.integers.insert(var.to_owned(), vals);
+        }
+        self.integers
+            .get(var)
+            .map(Vec::as_slice)
+            .ok_or_else(|| SoError::FormulaError(format!("missing cached integer var `{var}`")))
+    }
+
+    fn get_i64_var(&self, var: &str) -> SoResult<&[Option<i64>]> {
+        self.integers
+            .get(var)
+            .map(Vec::as_slice)
+            .ok_or_else(|| SoError::FormulaError(format!("missing cached integer var `{var}`")))
     }
 
     fn get_numeric_factor(&self, factor: &Factor) -> SoResult<&[f64]> {
@@ -1360,11 +1901,78 @@ fn compute_raw_numeric_factor_with_scale(
             let s = base.iter().map(|x| x.abs()).collect();
             Ok((out, s))
         }
-        Factor::Dot | Factor::Categorical { .. } => Err(SoError::FormulaError(format!(
-            "`{}` cannot be evaluated as a scalar numeric column",
-            factor.canonical_name()
-        ))),
+        Factor::Dot | Factor::Categorical { .. } | Factor::Indicator(_) | Factor::SunAb(_) => {
+            Err(SoError::FormulaError(format!(
+                "`{}` cannot be evaluated as a scalar numeric column",
+                factor.canonical_name()
+            )))
+        }
     }
+}
+
+/// Extract an exact integer column (`I64` or integer-valued `F64`), rejecting `±Inf`
+/// unconditionally and rejecting non-integer finite floats or `Bool`/`Categorical`.
+pub(crate) fn column_to_opt_i64_vec(
+    table: &TableView<'_>,
+    name: &str,
+) -> SoResult<Vec<Option<i64>>> {
+    const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0; // 2^53
+
+    let col = table.column(name)?;
+    match col {
+        ColumnView::I64(s) => Ok(s.iter().map(|&v| Some(v)).collect()),
+        ColumnView::F64(s) => {
+            let mut out = Vec::with_capacity(s.len());
+            for (idx, &v) in s.iter().enumerate() {
+                if v.is_infinite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: name.to_owned(),
+                        index: idx,
+                    });
+                }
+                if v.is_nan() {
+                    out.push(None);
+                } else {
+                    if v.fract() != 0.0 || v.abs() > MAX_EXACT_F64_INT {
+                        return Err(SoError::InvalidInput(format!(
+                            "integer column `{name}` contains non-integer or out-of-range value {v} at row {idx}"
+                        )));
+                    }
+                    out.push(Some(v as i64));
+                }
+            }
+            Ok(out)
+        }
+        ColumnView::Bool(_) | ColumnView::Categorical { .. } => {
+            Err(SoError::InvalidInput(format!(
+                "column `{name}` has dtype `{}` and cannot be used as an integer cohort/period column in `sunab(...)`",
+                col.dtype_name()
+            )))
+        }
+    }
+}
+
+pub(crate) fn apply_i64_validity(
+    name: &str,
+    values: &[Option<i64>],
+    valid: &mut [bool],
+    missing: MissingPolicy,
+) -> SoResult<()> {
+    for (idx, val) in values.iter().enumerate() {
+        if val.is_none() {
+            match missing {
+                MissingPolicy::Raise => {
+                    return Err(SoError::NonFiniteInput {
+                        name: name.to_owned(),
+                        index: idx,
+                    });
+                }
+                MissingPolicy::Omit => valid[idx] = false,
+                MissingPolicy::Propagate => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn column_to_f64_vec(table: &TableView<'_>, name: &str) -> SoResult<Vec<f64>> {
@@ -1815,13 +2423,30 @@ fn validate_terms_inputs(
 ) -> SoResult<()> {
     for term in terms {
         for factor in &term.factors {
-            if is_factor_categorical(factor, table)? {
-                let var = categorical_factor_var(factor)?;
-                let (labels, _) = raw_cache.eval_categorical_var(var, table)?;
-                apply_label_validity(var, labels, valid, missing)?;
-            } else {
-                let vals = raw_cache.eval_numeric_factor(factor, table, nrows)?;
-                apply_numeric_validity(&factor.canonical_name(), vals, valid, missing)?;
+            match factor {
+                Factor::Indicator(spec) => {
+                    let (labels, _) = raw_cache.eval_categorical_var(&spec.factor_var, table)?;
+                    apply_label_validity(&spec.factor_var, labels, valid, missing)?;
+                    if let Some(var) = &spec.interact_var {
+                        let vals = raw_cache.eval_numeric_var(var, table)?;
+                        apply_numeric_validity(var, vals, valid, missing)?;
+                    }
+                }
+                Factor::SunAb(spec) => {
+                    let cohorts = raw_cache.eval_i64_var(&spec.cohort_var, table)?;
+                    apply_i64_validity(&spec.cohort_var, cohorts, valid, missing)?;
+                    let periods = raw_cache.eval_i64_var(&spec.period_var, table)?;
+                    apply_i64_validity(&spec.period_var, periods, valid, missing)?;
+                }
+                _ if is_factor_categorical(factor, table)? => {
+                    let var = categorical_factor_var(factor)?;
+                    let (labels, _) = raw_cache.eval_categorical_var(var, table)?;
+                    apply_label_validity(var, labels, valid, missing)?;
+                }
+                _ => {
+                    let vals = raw_cache.eval_numeric_factor(factor, table, nrows)?;
+                    apply_numeric_validity(&factor.canonical_name(), vals, valid, missing)?;
+                }
             }
         }
     }
@@ -1842,8 +2467,27 @@ fn validate_encoded_block_inputs(
                 let (labels, _) = raw_cache.eval_categorical_var(&cat.var, table)?;
                 apply_label_validity(&cat.var, labels, valid, missing)?;
             } else {
-                let vals = raw_cache.eval_numeric_factor(&ef.factor, table, nrows)?;
-                apply_numeric_validity(&ef.factor.canonical_name(), vals, valid, missing)?;
+                match &ef.factor {
+                    Factor::Indicator(spec) => {
+                        let (labels, _) =
+                            raw_cache.eval_categorical_var(&spec.factor_var, table)?;
+                        apply_label_validity(&spec.factor_var, labels, valid, missing)?;
+                        if let Some(var) = &spec.interact_var {
+                            let vals = raw_cache.eval_numeric_var(var, table)?;
+                            apply_numeric_validity(var, vals, valid, missing)?;
+                        }
+                    }
+                    Factor::SunAb(spec) => {
+                        let cohorts = raw_cache.eval_i64_var(&spec.cohort_var, table)?;
+                        apply_i64_validity(&spec.cohort_var, cohorts, valid, missing)?;
+                        let periods = raw_cache.eval_i64_var(&spec.period_var, table)?;
+                        apply_i64_validity(&spec.period_var, periods, valid, missing)?;
+                    }
+                    _ => {
+                        let vals = raw_cache.eval_numeric_factor(&ef.factor, table, nrows)?;
+                        apply_numeric_validity(&ef.factor.canonical_name(), vals, valid, missing)?;
+                    }
+                }
             }
         }
     }
@@ -2059,9 +2703,332 @@ fn resolve_contrast_spec(
     }
 }
 
+/// Intermediate validated sample state for `sunab(...)` computed prior to fitting transforms/FEs.
+struct PreparedSunAb {
+    spec: SunAbSpec,
+    kept_rows: Vec<usize>,
+    never_treated_cohorts: Vec<i64>,
+    last_treated_control: Option<i64>,
+    dropped_gmax_rows: Vec<usize>,
+    treated_cohorts: Vec<i64>,
+    row_cohort_event: Vec<(i64, i64)>,
+}
+
+fn prepare_sunab_sample(
+    spec: &SunAbSpec,
+    raw_cache: &RawEvalCache,
+    initial_kept: &[usize],
+) -> SoResult<PreparedSunAb> {
+    let cohorts = raw_cache.get_i64_var(&spec.cohort_var)?;
+    let periods = raw_cache.get_i64_var(&spec.period_var)?;
+
+    let mut obs_cohorts: BTreeSet<i64> = BTreeSet::new();
+    let mut t_min = i64::MAX;
+    let mut t_max = i64::MIN;
+
+    for &r in initial_kept {
+        let g = cohorts[r].ok_or_else(|| {
+            SoError::InvalidInput(format!(
+                "sunab(...) cohort column `{}` contains missing value at row {r}",
+                spec.cohort_var
+            ))
+        })?;
+        let t = periods[r].ok_or_else(|| {
+            SoError::InvalidInput(format!(
+                "sunab(...) period column `{}` contains missing value at row {r}",
+                spec.period_var
+            ))
+        })?;
+        obs_cohorts.insert(g);
+        t_min = t_min.min(t);
+        t_max = t_max.max(t);
+    }
+
+    let ref_c_set: BTreeSet<i64> = spec.ref_c.iter().copied().collect();
+
+    // ADR-007 N7: if `cohort == min(period)` without explicit `ref_c = Some(min(period))`,
+    // reject unambiguously to prevent conflating always-treated and never-treated units.
+    if obs_cohorts.contains(&t_min) && !ref_c_set.contains(&t_min) {
+        return Err(SoError::InvalidInput(format!(
+            "sunab({}, {}): observed cohort value {t_min} equals min(period) without explicit `ref_c = {t_min}`; specify `ref_c` explicitly to disambiguate never-treated vs always-treated units",
+            spec.cohort_var, spec.period_var
+        )));
+    }
+
+    let mut never_treated_cohorts = Vec::new();
+    let mut candidate_treated = Vec::new();
+    for &g in &obs_cohorts {
+        if ref_c_set.contains(&g) || g < t_min || g > t_max {
+            never_treated_cohorts.push(g);
+        } else {
+            candidate_treated.push(g);
+        }
+    }
+
+    let (kept_rows, last_treated_control, dropped_gmax_rows, treated_cohorts) =
+        if never_treated_cohorts.is_empty() {
+            if candidate_treated.len() < 2 {
+                return Err(SoError::InvalidInput(format!(
+                    "sunab({}, {}): no never-treated units found and fewer than 2 treated cohorts ({:?})",
+                    spec.cohort_var, spec.period_var, candidate_treated
+                )));
+            }
+            let Some(&g_max) = candidate_treated.last() else {
+                return Err(SoError::InvalidInput(
+                    "sunab(...): no treated cohorts available".to_owned(),
+                ));
+            };
+            let mut next_kept = Vec::with_capacity(initial_kept.len());
+            let mut dropped = Vec::new();
+            let mut active_treated_set: BTreeSet<i64> = BTreeSet::new();
+            for &r in initial_kept {
+                let g = cohorts[r].ok_or_else(|| {
+                    SoError::InvalidInput(format!("sunab(...) missing cohort at row {r}"))
+                })?;
+                let t = periods[r].ok_or_else(|| {
+                    SoError::InvalidInput(format!("sunab(...) missing period at row {r}"))
+                })?;
+                if t >= g_max {
+                    dropped.push(r);
+                } else {
+                    next_kept.push(r);
+                    if g != g_max && !ref_c_set.contains(&g) {
+                        active_treated_set.insert(g);
+                    }
+                }
+            }
+            if next_kept.is_empty() {
+                return Err(SoError::InsufficientObservations {
+                    context: format!(
+                        "sunab({}, {}) after dropping period >= g_max ({g_max})",
+                        spec.cohort_var, spec.period_var
+                    ),
+                    required: 1,
+                    actual: 0,
+                });
+            }
+            (
+                next_kept,
+                Some(g_max),
+                dropped,
+                active_treated_set.into_iter().collect::<Vec<i64>>(),
+            )
+        } else {
+            (initial_kept.to_vec(), None, Vec::new(), candidate_treated)
+        };
+
+    if treated_cohorts.is_empty() {
+        return Err(SoError::InvalidInput(format!(
+            "sunab({}, {}): zero treated cohorts remain after control identification",
+            spec.cohort_var, spec.period_var
+        )));
+    }
+
+    let mut row_cohort_event = Vec::with_capacity(kept_rows.len());
+    for &r in &kept_rows {
+        let g = cohorts[r].ok_or_else(|| {
+            SoError::InvalidInput(format!("sunab(...) missing cohort at row {r}"))
+        })?;
+        let t = periods[r].ok_or_else(|| {
+            SoError::InvalidInput(format!("sunab(...) missing period at row {r}"))
+        })?;
+        let e = t.checked_sub(g).ok_or_else(|| {
+            SoError::InvalidInput(format!(
+                "sunab(...): integer overflow computing period ({t}) - cohort ({g}) at row {r}"
+            ))
+        })?;
+        row_cohort_event.push((g, e));
+    }
+
+    Ok(PreparedSunAb {
+        spec: spec.clone(),
+        kept_rows,
+        never_treated_cohorts,
+        last_treated_control,
+        dropped_gmax_rows,
+        treated_cohorts,
+        row_cohort_event,
+    })
+}
+
+fn fit_indicator_state(
+    spec: &IndicatorSpec,
+    kept_rows: &[usize],
+    raw_cache: &RawEvalCache,
+) -> SoResult<IndicatorState> {
+    let (labels, declared) = raw_cache.labels.get(&spec.factor_var).ok_or_else(|| {
+        SoError::FormulaError(format!("missing cached labels for `{}`", spec.factor_var))
+    })?;
+
+    let mut observed: BTreeSet<&str> = BTreeSet::new();
+    for &r in kept_rows {
+        if let Some(lv) = labels[r].as_deref() {
+            observed.insert(lv);
+        }
+    }
+
+    let known_levels: Vec<String> = if let Some(decl) = declared {
+        let mut out: Vec<String> = decl.clone();
+        for &lv in &observed {
+            if !out.iter().any(|d| d == lv) {
+                out.push(lv.to_owned());
+            }
+        }
+        out
+    } else {
+        observed.iter().map(|&s| s.to_owned()).collect()
+    };
+
+    let ordered_observed: Vec<String> = if let Some(decl) = declared {
+        decl.iter()
+            .filter(|lv| observed.contains(lv.as_str()))
+            .cloned()
+            .collect()
+    } else {
+        observed.into_iter().map(str::to_owned).collect()
+    };
+
+    if ordered_observed.is_empty() {
+        return Err(SoError::InvalidInput(format!(
+            "`i({})` has zero observed non-missing levels",
+            spec.factor_var
+        )));
+    }
+
+    for r in &spec.ref_levels {
+        if !known_levels.iter().any(|lv| lv == r) {
+            return Err(SoError::InvalidInput(format!(
+                "reference level `{r}` not found in `i({})` (known levels: {known_levels:?})",
+                spec.factor_var
+            )));
+        }
+    }
+    for k in &spec.keep_levels {
+        if !known_levels.iter().any(|lv| lv == k) {
+            return Err(SoError::InvalidInput(format!(
+                "keep level `{k}` not found in `i({})` (known levels: {known_levels:?})",
+                spec.factor_var
+            )));
+        }
+    }
+    for d in &spec.drop_levels {
+        if !known_levels.iter().any(|lv| lv == d) {
+            return Err(SoError::InvalidInput(format!(
+                "drop level `{d}` not found in `i({})` (known levels: {known_levels:?})",
+                spec.factor_var
+            )));
+        }
+    }
+
+    let active_levels: Vec<String> = ordered_observed
+        .into_iter()
+        .filter(|lv| {
+            if !spec.keep_levels.is_empty() && !spec.keep_levels.iter().any(|k| k == lv) {
+                return false;
+            }
+            if spec.drop_levels.iter().any(|d| d == lv) {
+                return false;
+            }
+            if spec.ref_levels.iter().any(|r| r == lv) {
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    if active_levels.is_empty() {
+        return Err(SoError::InvalidInput(format!(
+            "`{}` produced zero indicator columns after applying ref/keep/drop filters",
+            spec.canonical_name()
+        )));
+    }
+
+    let col_names: Vec<String> = active_levels
+        .iter()
+        .map(|lv| match &spec.interact_var {
+            Some(var) => format!("{}::{lv}:{var}", spec.factor_var),
+            None => format!("{}::{lv}", spec.factor_var),
+        })
+        .collect();
+
+    Ok(IndicatorState {
+        factor_var: spec.factor_var.clone(),
+        interact_var: spec.interact_var.clone(),
+        known_levels,
+        active_levels,
+        col_names,
+    })
+}
+
+fn fit_sunab_state_and_metadata(
+    prep: &PreparedSunAb,
+    col_start: usize,
+) -> SoResult<(SunAbState, SunAbMetadata)> {
+    let treated_set: BTreeSet<i64> = prep.treated_cohorts.iter().copied().collect();
+    let ref_p_set: BTreeSet<i64> = prep.spec.ref_p.iter().copied().collect();
+
+    // Collect observed active `(event_time, cohort)` pairs so cells are sorted deterministically
+    // by ascending `event_time` then ascending `cohort`.
+    let mut obs_cells: BTreeSet<(i64, i64)> = BTreeSet::new();
+    for &(g, e) in &prep.row_cohort_event {
+        if treated_set.contains(&g) && !ref_p_set.contains(&e) {
+            obs_cells.insert((e, g));
+        }
+    }
+
+    if obs_cells.is_empty() {
+        return Err(SoError::InvalidInput(format!(
+            "`{}` produced zero observed active (cohort, relative-period) cells",
+            prep.spec.canonical_name()
+        )));
+    }
+
+    let mut state_cells = Vec::with_capacity(obs_cells.len());
+    let mut col_names = Vec::with_capacity(obs_cells.len());
+    let mut meta_cells = Vec::with_capacity(obs_cells.len());
+
+    for (offset, (e, g)) in obs_cells.into_iter().enumerate() {
+        let name = format!(
+            "{}::{e}:{}::{g}",
+            prep.spec.period_var, prep.spec.cohort_var
+        );
+        state_cells.push((g, e));
+        col_names.push(name.clone());
+        meta_cells.push(SunAbCell {
+            cohort: g,
+            event_time: e,
+            design_col_idx: col_start + offset,
+            col_name: name,
+        });
+    }
+
+    let state = SunAbState {
+        spec: prep.spec.clone(),
+        cells: state_cells,
+        col_names,
+        never_treated_cohorts: prep.never_treated_cohorts.clone(),
+        treated_cohorts: prep.treated_cohorts.clone(),
+        last_treated_control: prep.last_treated_control,
+    };
+
+    let mut meta = SunAbMetadata {
+        spec: prep.spec.clone(),
+        never_treated_cohorts: prep.never_treated_cohorts.clone(),
+        last_treated_control: prep.last_treated_control,
+        dropped_gmax_rows: prep.dropped_gmax_rows.clone(),
+        treated_cohorts: prep.treated_cohorts.clone(),
+        cells: meta_cells,
+        row_cohort_event: prep.row_cohort_event.clone(),
+        targets: Vec::new(),
+    };
+    meta.targets = meta.compute_targets(None)?;
+
+    Ok((state, meta))
+}
+
 #[allow(
     clippy::too_many_arguments,
-    reason = "internal block fitter threads shared caches and intercept-absorption state"
+    reason = "internal block fitter threads shared caches, intercept-absorption state, and optional sunab metadata"
 )]
 fn fit_encoded_block(
     has_intercept: bool,
@@ -2072,6 +3039,8 @@ fn fit_encoded_block(
     raw_cache: &RawEvalCache,
     categorical_levels: &mut IndexMap<String, CategoricalState>,
     transforms: &mut IndexMap<String, FittedTransform>,
+    prepared_sunab: Option<&PreparedSunAb>,
+    sunab_meta_out: &mut Option<SunAbMetadata>,
 ) -> SoResult<EncodedBlock> {
     // Wilkinson–Rogers subset-coverage tracker guaranteeing full-rank categorical coding
     // matching R's `model.matrix` (e.g. `0 + a + b`, `a / b`, `1 + a:x` vs `1 + x + a:x`)
@@ -2164,8 +3133,41 @@ fn fit_encoded_block(
                     }),
                 });
             } else {
-                fit_factor_transform(factor, kept_rows, raw_cache, transforms)?;
-                let f_cols = numeric_factor_col_names(factor);
+                let f_cols = match factor {
+                    Factor::Indicator(spec) => {
+                        let key = factor.canonical_name();
+                        if !transforms.contains_key(&key) {
+                            let state = fit_indicator_state(spec, kept_rows, raw_cache)?;
+                            transforms.insert(key.clone(), FittedTransform::Indicator(state));
+                        }
+                        match transforms.get(&key) {
+                            Some(FittedTransform::Indicator(st)) => st.col_names.clone(),
+                            _ => {
+                                return Err(SoError::FormulaError(format!(
+                                    "missing fitted indicator state for `{key}`"
+                                )));
+                            }
+                        }
+                    }
+                    Factor::SunAb(_) => {
+                        let key = factor.canonical_name();
+                        let prep = prepared_sunab.ok_or_else(|| {
+                            SoError::FormulaError(format!(
+                                "`{key}` is only supported on the main formula right-hand side"
+                            ))
+                        })?;
+                        let col_start = col_names.len();
+                        let (state, meta) = fit_sunab_state_and_metadata(prep, col_start)?;
+                        let names = state.col_names.clone();
+                        transforms.insert(key, FittedTransform::SunAb(state));
+                        *sunab_meta_out = Some(meta);
+                        names
+                    }
+                    _ => {
+                        fit_factor_transform(factor, kept_rows, raw_cache, transforms)?;
+                        numeric_factor_col_names(factor)
+                    }
+                };
                 factor_name_groups.push(f_cols);
                 encoded_factors.push(EncodedFactor {
                     factor: factor.clone(),
@@ -2427,6 +3429,103 @@ fn eval_encoded_factor_cols(
                     let row_vals = ns.eval_scalar_checked(x, &key, src_row)?;
                     for (c, &val) in row_vals.iter().enumerate() {
                         cols[c][out_row] = val;
+                    }
+                }
+            }
+            Ok(cols)
+        }
+        Factor::Indicator(_) => {
+            let Some(FittedTransform::Indicator(state)) = transforms.get(&key) else {
+                return Err(SoError::FormulaError(format!(
+                    "missing fitted indicator state for `{key}`"
+                )));
+            };
+            let labels = raw_cache.get_categorical_labels(&state.factor_var)?;
+            let interact_vals = match &state.interact_var {
+                Some(var) => Some(raw_cache.get_numeric_var(var)?),
+                None => None,
+            };
+            let known_set: BTreeSet<&str> = state.known_levels.iter().map(String::as_str).collect();
+            let active_idx: BTreeMap<&str, usize> = state
+                .active_levels
+                .iter()
+                .enumerate()
+                .map(|(c, lv)| (lv.as_str(), c))
+                .collect();
+
+            let mut cols = vec![vec![0.0_f64; n_kept]; state.active_levels.len()];
+            for (out_row, &src_row) in kept_rows.iter().enumerate() {
+                let x_opt = interact_vals.map(|vs| vs[src_row]);
+                if let Some(xv) = x_opt
+                    && xv.is_infinite()
+                {
+                    return Err(SoError::NonFiniteInput {
+                        name: key,
+                        index: src_row,
+                    });
+                }
+                match &labels[src_row] {
+                    None => {
+                        for col in &mut cols {
+                            col[out_row] = f64::NAN;
+                        }
+                    }
+                    Some(lv) => {
+                        if !known_set.contains(lv.as_str()) {
+                            return Err(SoError::InvalidInput(format!(
+                                "unseen level `{lv}` in indicator column `{}` (known levels: {:?})",
+                                state.factor_var, state.known_levels
+                            )));
+                        }
+                        if let Some(xv) = x_opt
+                            && xv.is_nan()
+                        {
+                            for col in &mut cols {
+                                col[out_row] = f64::NAN;
+                            }
+                            continue;
+                        }
+                        if let Some(&c) = active_idx.get(lv.as_str()) {
+                            cols[c][out_row] = x_opt.unwrap_or(1.0);
+                        }
+                    }
+                }
+            }
+            Ok(cols)
+        }
+        Factor::SunAb(_) => {
+            let Some(FittedTransform::SunAb(state)) = transforms.get(&key) else {
+                return Err(SoError::FormulaError(format!(
+                    "missing fitted sunab state for `{key}`"
+                )));
+            };
+            let cohorts = raw_cache.get_i64_var(&state.spec.cohort_var)?;
+            let periods = raw_cache.get_i64_var(&state.spec.period_var)?;
+            let cell_idx: BTreeMap<(i64, i64), usize> = state
+                .cells
+                .iter()
+                .enumerate()
+                .map(|(c, &ge)| (ge, c))
+                .collect();
+            let mut cols = vec![vec![0.0_f64; n_kept]; state.cells.len()];
+            for (out_row, &src_row) in kept_rows.iter().enumerate() {
+                match (cohorts[src_row], periods[src_row]) {
+                    (Some(g), Some(t)) => {
+                        let e = t.checked_sub(g).ok_or_else(|| {
+                            SoError::InvalidInput(format!(
+                                "sunab(...): integer overflow computing period ({t}) - cohort ({g}) at row {src_row}"
+                            ))
+                        })?;
+                        if let Some(&c) = cell_idx.get(&(g, e)) {
+                            cols[c][out_row] = 1.0;
+                        } else {
+                            validate_sunab_zero_cell(state, g, e, &key, src_row)?;
+                        }
+                    }
+                    _ => {
+                        for col in &mut cols {
+                            col[out_row] = f64::NAN;
+                        }
                     }
                 }
             }

@@ -1031,6 +1031,16 @@ fn collect_factor_vars<'a>(factor: &'a Factor, out: &mut Vec<&'a str>) {
         | Factor::Lag { var: v, .. }
         | Factor::Diff { var: v, .. } => out.push(v.as_str()),
         Factor::Dot => {}
+        Factor::Indicator(spec) => {
+            out.push(spec.factor_var.as_str());
+            if let Some(v) = &spec.interact_var {
+                out.push(v.as_str());
+            }
+        }
+        Factor::SunAb(spec) => {
+            out.push(spec.cohort_var.as_str());
+            out.push(spec.period_var.as_str());
+        }
         Factor::Identity(e)
         | Factor::Log(e)
         | Factor::Exp(e)

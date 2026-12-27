@@ -21,7 +21,7 @@ use so_infer::{
     datagrid_for_model as core_datagrid_for_model, hypotheses as core_hypotheses,
     predictions as core_predictions, slopes as core_slopes,
 };
-use so_panel::{FeOlsFit, IvFit};
+use so_panel::{FeGlmFit, FeNegBinFit, FeOlsFit, IvFit};
 use so_reg::{GlmFit, LinearFit};
 use so_survival::{AftFit, CoxPhFit};
 
@@ -30,7 +30,7 @@ use crate::numpy_bridge::{
     Array1F64, mat_to_pyarray2, reject_numpy_masked, vec_bool_to_pyarray1, vec_f64_to_pyarray1,
     vec_i64_to_pyarray1, vec_usize_to_pyarray1,
 };
-use crate::panel::{PyFeOlsResult, PyIvResult};
+use crate::panel::{PyFeGlmResult, PyFeNegBinResult, PyFeOlsResult, PyIvResult};
 use crate::reg::{PyGlmResult, PyLinearResult};
 use crate::result_common::{
     PySummaryTable, dict_to_pandas, dict_to_polars, extract_f64_no_bool_py,
@@ -47,6 +47,8 @@ enum PostModel {
     Linear(Box<LinearFit>),
     Glm(Box<GlmFit>),
     FeOls(Box<FeOlsFit>),
+    FeGlm(Box<FeGlmFit>),
+    FeNegBin(Box<FeNegBinFit>),
     Iv(Box<IvFit>),
     CoxPh(Box<CoxPhFit>),
     Aft(Box<AftFit>),
@@ -58,6 +60,8 @@ impl PostModel {
             Self::Linear(f) => f.as_ref(),
             Self::Glm(f) => f.as_ref(),
             Self::FeOls(f) => f.as_ref(),
+            Self::FeGlm(f) => f.as_ref(),
+            Self::FeNegBin(f) => f.as_ref(),
             Self::Iv(f) => f.as_ref(),
             Self::CoxPh(f) => f.as_ref(),
             Self::Aft(f) => f.as_ref(),
@@ -69,6 +73,8 @@ impl PostModel {
             Self::Linear(f) => f.as_ref(),
             Self::Glm(f) => f.as_ref(),
             Self::FeOls(f) => f.as_ref(),
+            Self::FeGlm(f) => f.as_ref(),
+            Self::FeNegBin(f) => f.as_ref(),
             Self::Iv(f) => f.as_ref(),
             Self::CoxPh(f) => f.as_ref(),
             Self::Aft(f) => f.as_ref(),
@@ -100,6 +106,12 @@ fn extract_post_model(obj: &Bound<'_, PyAny>) -> PyResult<PostModel> {
     if let Ok(r) = obj.cast::<PyFeOlsResult>() {
         return Ok(PostModel::FeOls(Box::new(r.get().fit.clone())));
     }
+    if let Ok(r) = obj.cast::<PyFeGlmResult>() {
+        return Ok(PostModel::FeGlm(Box::new(r.get().fit.clone())));
+    }
+    if let Ok(r) = obj.cast::<PyFeNegBinResult>() {
+        return Ok(PostModel::FeNegBin(Box::new(r.get().fit.clone())));
+    }
     if let Ok(r) = obj.cast::<PyIvResult>() {
         return Ok(PostModel::Iv(Box::new(r.get().fit.clone())));
     }
@@ -110,7 +122,7 @@ fn extract_post_model(obj: &Bound<'_, PyAny>) -> PyResult<PostModel> {
         return Ok(PostModel::Aft(Box::new(r.get().fit.clone())));
     }
     Err(PyTypeError::new_err(
-        "expected a supported fitted model handle (LinearResult, GlmResult, FeOlsResult, IvResult, CoxPhResult, or AftResult)",
+        "expected a supported fitted model handle (LinearResult, GlmResult, FeOlsResult, FeGlmResult, FeNegBinResult, IvResult, CoxPhResult, or AftResult)",
     ))
 }
 
@@ -120,7 +132,7 @@ fn extract_hyp_target(obj: &Bound<'_, PyAny>) -> PyResult<HypTarget> {
     }
     extract_post_model(obj).map(HypTarget::Model).map_err(|_| {
         PyTypeError::new_err(
-            "expected a fitted model handle (LinearResult, GlmResult, FeOlsResult, IvResult, CoxPhResult, AftResult) or PostResult",
+            "expected a fitted model handle (LinearResult, GlmResult, FeOlsResult, FeGlmResult, FeNegBinResult, IvResult, CoxPhResult, AftResult) or PostResult",
         )
     })
 }

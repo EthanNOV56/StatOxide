@@ -114,6 +114,7 @@ TIER_C_FN_EXACT: frozenset[str] = frozenset(
         # so-reg grid/check helpers
         "check_design_cr0_estimability",
         "default_ridge_lambdas",
+        "nb2_loglik_and_derivs",
     }
 )
 

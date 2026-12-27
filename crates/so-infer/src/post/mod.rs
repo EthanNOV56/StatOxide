@@ -967,6 +967,17 @@ pub trait DifferentiablePredictor: HypothesisTarget {
     ) -> SoResult<Option<UnitChunkedEval>> {
         Ok(None)
     }
+
+    /// Validate whether counterfactual comparisons or slopes with respect to `var_name` are
+    /// identified for this model (default: `Ok(())`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::UnsupportedOperation`] when `var_name` enters an unidentified
+    /// absorbed fixed-effect or varying-slope specification.
+    fn validate_focal_variable(&self, _var_name: &str) -> SoResult<()> {
+        Ok(())
+    }
 }
 
 /// Fast-path trait for single-index statistical models $\mu_i = g^{-1}(x_i^\top \beta + o_i)$.
@@ -1053,6 +1064,17 @@ pub trait SingleIndexPredictor: HypothesisTarget {
             offset_override,
         )
     }
+
+    /// Validate whether counterfactual comparisons or slopes with respect to `var_name` are
+    /// identified for this single-index model (default: `Ok(())`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::UnsupportedOperation`] when `var_name` enters an unidentified
+    /// absorbed fixed-effect or varying-slope specification.
+    fn validate_focal_variable(&self, _var_name: &str) -> SoResult<()> {
+        Ok(())
+    }
 }
 
 /// Narrow capability trait connecting a `Sample`-backed fitted model stage to `so-infer`'s
@@ -1089,6 +1111,10 @@ impl<T: SingleIndexPredictor> DifferentiablePredictor for T {
 
     fn raw_predictor_names(&self) -> &[String] {
         SingleIndexPredictor::raw_predictor_names(self)
+    }
+
+    fn validate_focal_variable(&self, var_name: &str) -> SoResult<()> {
+        SingleIndexPredictor::validate_focal_variable(self, var_name)
     }
 
     fn eval_predictions_and_grad(

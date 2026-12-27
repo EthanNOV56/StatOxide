@@ -544,6 +544,36 @@ fn contrast_matrix<'py>(
     Ok(out)
 }
 
+/// Parse and expand a `fixest`-style multi-estimation formula (`y1 + y2 ~ x1 + sw0(x2, x3) | csw0(f1, f2)`),
+/// returning `{"raw", "lhs_labels", "rhs_step_labels", "fe_step_labels", "formulas", "specs"}`.
+#[pyfunction]
+fn parse_multi<'py>(py: Python<'py>, formula: &str) -> PyResult<Bound<'py, PyDict>> {
+    let multi = py
+        .detach(|| Formula::parse_multi(formula))
+        .map_err(so_err_to_py)?;
+    let out = PyDict::new(py);
+    out.set_item("raw", multi.raw)?;
+    out.set_item("lhs_labels", multi.lhs_labels)?;
+    out.set_item("rhs_step_labels", multi.rhs_step_labels)?;
+    out.set_item("fe_step_labels", multi.fe_step_labels)?;
+    let formulas: Vec<String> = multi.specs.iter().map(|s| s.formula.raw.clone()).collect();
+    out.set_item("formulas", formulas)?;
+    let specs_list = pyo3::types::PyList::empty(py);
+    for spec in multi.specs {
+        let d = PyDict::new(py);
+        d.set_item("formula", spec.formula.raw)?;
+        d.set_item("lhs_label", spec.lhs_label)?;
+        d.set_item("rhs_step_label", spec.rhs_step_label)?;
+        d.set_item("fe_step_label", spec.fe_step_label)?;
+        d.set_item("fe_branch_idx", spec.fe_branch_idx)?;
+        d.set_item("lhs_idx", spec.lhs_idx)?;
+        d.set_item("rhs_branch_idx", spec.rhs_branch_idx)?;
+        specs_list.append(d)?;
+    }
+    out.set_item("specs", specs_list)?;
+    Ok(out)
+}
+
 /// Register the `formula` submodule on `parent`.
 pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult<()> {
     let sub = PyModule::new(py, "formula")?;
@@ -553,6 +583,7 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyPolyState>()?;
     sub.add_function(wrap_pyfunction!(materialize_formula, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_formula, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(parse_multi, &sub)?)?;
     sub.add_function(wrap_pyfunction!(bspline_basis, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_bspline_basis, &sub)?)?;
     sub.add_function(wrap_pyfunction!(natural_spline_basis, &sub)?)?;

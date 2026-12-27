@@ -1,11 +1,12 @@
 //! Zero-dependency lexer, recursive-descent parser, and Wilkinson–Rogers algebraic expander.
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use so_core::{SoError, SoResult};
 
 use crate::ast::{
     ArithExpr, ArithOp, ContrastRef, ContrastSpec, Factor, FixedEffectTerm, Formula, FormulaExpr,
-    IvSpec, RandomEffectTerm, Term, UnaryArithOp,
+    IndicatorSpec, IvSpec, MultiFormula, MultiFormulaSpec, RandomEffectTerm, SunAbSpec, Term,
+    UnaryArithOp,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -24,6 +25,8 @@ enum TokenKind {
     DoublePipe,
     LParen,
     RParen,
+    LBracket,
+    RBracket,
     Comma,
     Eq,
     Dot,
@@ -34,6 +37,17 @@ struct Token {
     kind: TokenKind,
     /// 1-based column position in the formula string.
     col: usize,
+    /// Inclusive start byte offset in the source formula string.
+    start_byte: usize,
+    /// Exclusive end byte offset in the source formula string.
+    end_byte: usize,
+}
+
+fn slice_source<'a>(input: &'a str, tokens: &[Token]) -> &'a str {
+    match (tokens.first(), tokens.last()) {
+        (Some(first), Some(last)) => input[first.start_byte..last.end_byte].trim(),
+        _ => "",
+    }
 }
 
 fn formula_err(col: usize, msg: impl Into<String>) -> SoError {
@@ -47,7 +61,7 @@ fn tokenize(input: &str) -> SoResult<Vec<Token>> {
     let mut tokens = Vec::new();
 
     while i < n {
-        let (_, ch) = chars[i];
+        let (byte_pos, ch) = chars[i];
         let col = i + 1;
 
         if ch.is_ascii_whitespace() {
@@ -55,11 +69,14 @@ fn tokenize(input: &str) -> SoResult<Vec<Token>> {
             continue;
         }
 
+        let single_end = byte_pos + ch.len_utf8();
         match ch {
             '~' => {
                 tokens.push(Token {
                     kind: TokenKind::Tilde,
                     col,
+                    start_byte: byte_pos,
+                    end_byte: single_end,
                 });
                 i += 1;
             }
@@ -67,6 +84,8 @@ fn tokenize(input: &str) -> SoResult<Vec<Token>> {
                 tokens.push(Token {
                     kind: TokenKind::Plus,
                     col,
+                    start_byte: byte_pos,
+                    end_byte: single_end,
                 });
                 i += 1;
             }
@@ -74,6 +93,8 @@ fn tokenize(input: &str) -> SoResult<Vec<Token>> {
                 tokens.push(Token {
                     kind: TokenKind::Minus,
                     col,
+                    start_byte: byte_pos,
+                    end_byte: single_end,
                 });
                 i += 1;
             }
@@ -81,6 +102,8 @@ fn tokenize(input: &str) -> SoResult<Vec<Token>> {
                 tokens.push(Token {
                     kind: TokenKind::Star,
                     col,
+                    start_byte: byte_pos,
+                    end_byte: single_end,
                 });
                 i += 1;
             }
@@ -88,6 +111,8 @@ fn tokenize(input: &str) -> SoResult<Vec<Token>> {
                 tokens.push(Token {
                     kind: TokenKind::Slash,
                     col,
+                    start_byte: byte_pos,
+                    end_byte: single_end,
                 });
                 i += 1;
             }
@@ -95,6 +120,8 @@ fn tokenize(input: &str) -> SoResult<Vec<Token>> {
                 tokens.push(Token {
                     kind: TokenKind::Colon,
                     col,
+                    start_byte: byte_pos,
+                    end_byte: single_end,
                 });
                 i += 1;
             }
@@ -102,20 +129,27 @@ fn tokenize(input: &str) -> SoResult<Vec<Token>> {
                 tokens.push(Token {
                     kind: TokenKind::Caret,
                     col,
+                    start_byte: byte_pos,
+                    end_byte: single_end,
                 });
                 i += 1;
             }
             '|' => {
                 if i + 1 < n && chars[i + 1].1 == '|' {
+                    let end_b = chars[i + 1].0 + 1;
                     tokens.push(Token {
                         kind: TokenKind::DoublePipe,
                         col,
+                        start_byte: byte_pos,
+                        end_byte: end_b,
                     });
                     i += 2;
                 } else {
                     tokens.push(Token {
                         kind: TokenKind::Pipe,
                         col,
+                        start_byte: byte_pos,
+                        end_byte: single_end,
                     });
                     i += 1;
                 }
@@ -124,6 +158,8 @@ fn tokenize(input: &str) -> SoResult<Vec<Token>> {
                 tokens.push(Token {
                     kind: TokenKind::LParen,
                     col,
+                    start_byte: byte_pos,
+                    end_byte: single_end,
                 });
                 i += 1;
             }
@@ -131,6 +167,26 @@ fn tokenize(input: &str) -> SoResult<Vec<Token>> {
                 tokens.push(Token {
                     kind: TokenKind::RParen,
                     col,
+                    start_byte: byte_pos,
+                    end_byte: single_end,
+                });
+                i += 1;
+            }
+            '[' => {
+                tokens.push(Token {
+                    kind: TokenKind::LBracket,
+                    col,
+                    start_byte: byte_pos,
+                    end_byte: single_end,
+                });
+                i += 1;
+            }
+            ']' => {
+                tokens.push(Token {
+                    kind: TokenKind::RBracket,
+                    col,
+                    start_byte: byte_pos,
+                    end_byte: single_end,
                 });
                 i += 1;
             }
@@ -138,6 +194,8 @@ fn tokenize(input: &str) -> SoResult<Vec<Token>> {
                 tokens.push(Token {
                     kind: TokenKind::Comma,
                     col,
+                    start_byte: byte_pos,
+                    end_byte: single_end,
                 });
                 i += 1;
             }
@@ -145,10 +203,13 @@ fn tokenize(input: &str) -> SoResult<Vec<Token>> {
                 tokens.push(Token {
                     kind: TokenKind::Eq,
                     col,
+                    start_byte: byte_pos,
+                    end_byte: single_end,
                 });
                 i += 1;
             }
             '`' => {
+                let start_byte = byte_pos;
                 i += 1;
                 let mut name = String::new();
                 let mut closed = false;
@@ -167,12 +228,16 @@ fn tokenize(input: &str) -> SoResult<Vec<Token>> {
                 if name.is_empty() {
                     return Err(formula_err(col, "empty backtick-quoted identifier"));
                 }
+                let end_byte = if i < n { chars[i].0 } else { input.len() };
                 tokens.push(Token {
                     kind: TokenKind::Ident(name),
                     col,
+                    start_byte,
+                    end_byte,
                 });
             }
             '"' | '\'' => {
+                let start_byte = byte_pos;
                 let quote = ch;
                 i += 1;
                 let mut lit = String::new();
@@ -197,15 +262,20 @@ fn tokenize(input: &str) -> SoResult<Vec<Token>> {
                 if !closed {
                     return Err(formula_err(col, "unterminated string literal"));
                 }
+                let end_byte = if i < n { chars[i].0 } else { input.len() };
                 tokens.push(Token {
                     kind: TokenKind::StringLit(lit),
                     col,
+                    start_byte,
+                    end_byte,
                 });
             }
             '.' if !(i + 1 < n && chars[i + 1].1.is_ascii_digit()) => {
                 tokens.push(Token {
                     kind: TokenKind::Dot,
                     col,
+                    start_byte: byte_pos,
+                    end_byte: single_end,
                 });
                 i += 1;
             }
@@ -251,6 +321,8 @@ fn tokenize(input: &str) -> SoResult<Vec<Token>> {
                 tokens.push(Token {
                     kind: TokenKind::Number(val),
                     col,
+                    start_byte,
+                    end_byte,
                 });
             }
             c if c.is_ascii_alphabetic() || c == '_' => {
@@ -268,6 +340,8 @@ fn tokenize(input: &str) -> SoResult<Vec<Token>> {
                 tokens.push(Token {
                     kind: TokenKind::Ident(input[start_byte..end_byte].to_owned()),
                     col,
+                    start_byte,
+                    end_byte,
                 });
             }
             _ => {
@@ -307,28 +381,40 @@ fn unwrap_outer_parens(tokens: &[Token]) -> &[Token] {
     }
 }
 
-/// Find the first token index matching `pred` at parenthesis depth 0.
+/// Find the first token index matching `pred` at parenthesis/bracket depth 0.
 fn find_top_level(
     tokens: &[Token],
     mut pred: impl FnMut(&TokenKind) -> bool,
 ) -> SoResult<Option<usize>> {
-    let mut depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
     for (idx, tok) in tokens.iter().enumerate() {
         match tok.kind {
-            TokenKind::LParen => depth += 1,
+            TokenKind::LParen => paren_depth += 1,
             TokenKind::RParen => {
-                if depth == 0 {
+                if paren_depth == 0 {
                     return Err(formula_err(tok.col, "unmatched closing parenthesis `)`"));
                 }
-                depth -= 1;
+                paren_depth -= 1;
             }
-            _ if depth == 0 && pred(&tok.kind) => return Ok(Some(idx)),
+            TokenKind::LBracket => bracket_depth += 1,
+            TokenKind::RBracket => {
+                if bracket_depth == 0 {
+                    return Err(formula_err(tok.col, "unmatched closing bracket `]`"));
+                }
+                bracket_depth -= 1;
+            }
+            _ if paren_depth == 0 && bracket_depth == 0 && pred(&tok.kind) => return Ok(Some(idx)),
             _ => {}
         }
     }
-    if depth != 0 {
+    if paren_depth != 0 {
         let col = tokens.last().map_or(1, |t| t.col);
         return Err(formula_err(col, "unclosed opening parenthesis `(`"));
+    }
+    if bracket_depth != 0 {
+        let col = tokens.last().map_or(1, |t| t.col);
+        return Err(formula_err(col, "unclosed opening bracket `[`"));
     }
     Ok(None)
 }
@@ -336,25 +422,33 @@ fn find_top_level(
 /// Split a token slice on depth-0 single `|` tokens (rejecting depth-0 `||`).
 fn split_top_level_pipes(tokens: &[Token]) -> SoResult<Vec<&[Token]>> {
     let mut parts = Vec::new();
-    let mut depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
     let mut start = 0usize;
 
     for (idx, tok) in tokens.iter().enumerate() {
         match tok.kind {
-            TokenKind::LParen => depth += 1,
+            TokenKind::LParen => paren_depth += 1,
             TokenKind::RParen => {
-                if depth == 0 {
+                if paren_depth == 0 {
                     return Err(formula_err(tok.col, "unmatched closing parenthesis `)`"));
                 }
-                depth -= 1;
+                paren_depth -= 1;
             }
-            TokenKind::DoublePipe if depth == 0 => {
+            TokenKind::LBracket => bracket_depth += 1,
+            TokenKind::RBracket => {
+                if bracket_depth == 0 {
+                    return Err(formula_err(tok.col, "unmatched closing bracket `]`"));
+                }
+                bracket_depth -= 1;
+            }
+            TokenKind::DoublePipe if paren_depth == 0 && bracket_depth == 0 => {
                 return Err(formula_err(
                     tok.col,
                     "`||` is only valid inside a random-effects term such as `(1 + x || group)`",
                 ));
             }
-            TokenKind::Pipe if depth == 0 => {
+            TokenKind::Pipe if paren_depth == 0 && bracket_depth == 0 => {
                 if idx == start {
                     return Err(formula_err(tok.col, "empty formula section before `|`"));
                 }
@@ -365,9 +459,13 @@ fn split_top_level_pipes(tokens: &[Token]) -> SoResult<Vec<&[Token]>> {
         }
     }
 
-    if depth != 0 {
+    if paren_depth != 0 {
         let col = tokens.last().map_or(1, |t| t.col);
         return Err(formula_err(col, "unclosed opening parenthesis `(`"));
+    }
+    if bracket_depth != 0 {
+        let col = tokens.last().map_or(1, |t| t.col);
+        return Err(formula_err(col, "unclosed opening bracket `[`"));
     }
     if start >= tokens.len() {
         let col = tokens.last().map_or(1, |t| t.col);
@@ -735,6 +833,20 @@ impl<'a> Parser<'a> {
                 name_col,
                 false,
             )?)),
+            "i" => Ok(FormulaExpr::Atom(Factor::Indicator(parse_indicator_args(
+                &arg_slices,
+                name_col,
+            )?))),
+            "sunab" => Ok(FormulaExpr::Atom(Factor::SunAb(parse_sunab_args(
+                &arg_slices,
+                name_col,
+            )?))),
+            "sw" | "sw0" | "csw" | "csw0" => Err(formula_err(
+                name_col,
+                format!(
+                    "stepwise macro `{name}(...)` is only valid in `Formula::parse_multi` main RHS or fixed-effects parts"
+                ),
+            )),
             _ => Err(formula_err(
                 name_col,
                 format!("unknown formula function `{name}`"),
@@ -744,15 +856,22 @@ impl<'a> Parser<'a> {
 
     fn collect_call_arg_slices(&mut self, open_col: usize) -> SoResult<Vec<&'a [Token]>> {
         let mut args = Vec::new();
-        let mut depth = 1usize;
+        let mut paren_depth = 1usize;
+        let mut bracket_depth = 0usize;
         let mut arg_start = self.pos;
 
         while self.pos < self.tokens.len() {
             match self.tokens[self.pos].kind {
-                TokenKind::LParen => depth += 1,
+                TokenKind::LParen => paren_depth += 1,
                 TokenKind::RParen => {
-                    depth -= 1;
-                    if depth == 0 {
+                    paren_depth -= 1;
+                    if paren_depth == 0 {
+                        if bracket_depth != 0 {
+                            return Err(formula_err(
+                                self.tokens[self.pos].col,
+                                "unclosed opening bracket `[` before `)`",
+                            ));
+                        }
                         let end = self.pos;
                         self.pos += 1;
                         if end > arg_start || !args.is_empty() {
@@ -767,7 +886,17 @@ impl<'a> Parser<'a> {
                         return Ok(args);
                     }
                 }
-                TokenKind::Comma if depth == 1 => {
+                TokenKind::LBracket => bracket_depth += 1,
+                TokenKind::RBracket => {
+                    if bracket_depth == 0 {
+                        return Err(formula_err(
+                            self.tokens[self.pos].col,
+                            "unmatched closing bracket `]` inside function call",
+                        ));
+                    }
+                    bracket_depth -= 1;
+                }
+                TokenKind::Comma if paren_depth == 1 && bracket_depth == 0 => {
                     if self.pos == arg_start {
                         return Err(formula_err(
                             self.tokens[self.pos].col,
@@ -957,6 +1086,8 @@ fn token_label(kind: &TokenKind) -> String {
         TokenKind::DoublePipe => "||".to_owned(),
         TokenKind::LParen => "(".to_owned(),
         TokenKind::RParen => ")".to_owned(),
+        TokenKind::LBracket => "[".to_owned(),
+        TokenKind::RBracket => "]".to_owned(),
         TokenKind::Comma => ",".to_owned(),
         TokenKind::Eq => "=".to_owned(),
         TokenKind::Dot => ".".to_owned(),
@@ -1377,6 +1508,413 @@ fn parse_ns_args(args: &[&[Token]], col: usize) -> SoResult<Factor> {
     })
 }
 
+fn parse_signed_i64_slice(slice: &[Token], context: &str, col: usize) -> SoResult<i64> {
+    let (sign, num_tok) = match slice {
+        [tok] => (1.0_f64, tok),
+        [
+            Token {
+                kind: TokenKind::Minus,
+                ..
+            },
+            tok,
+        ] => (-1.0_f64, tok),
+        [
+            Token {
+                kind: TokenKind::Plus,
+                ..
+            },
+            tok,
+        ] => (1.0_f64, tok),
+        _ => {
+            return Err(formula_err(
+                col,
+                format!("expected signed integer for {context}"),
+            ));
+        }
+    };
+    let TokenKind::Number(raw) = num_tok.kind else {
+        return Err(formula_err(
+            num_tok.col,
+            format!(
+                "expected integer for {context}, found `{}`",
+                token_label(&num_tok.kind)
+            ),
+        ));
+    };
+    let val = sign * raw;
+    const MAX_EXACT_INT: f64 = 9_007_199_254_740_992.0; // 2^53
+    if !val.is_finite() || val.fract() != 0.0 || val.abs() > MAX_EXACT_INT {
+        return Err(formula_err(
+            num_tok.col,
+            format!("expected exact integer for {context}, got `{val}`"),
+        ));
+    }
+    Ok(val as i64)
+}
+
+fn format_canonical_num_level(val: f64) -> String {
+    let norm = if val == 0.0 { 0.0 } else { val };
+    norm.to_string()
+}
+
+fn parse_level_value_slice(slice: &[Token], context: &str, col: usize) -> SoResult<String> {
+    match slice {
+        [
+            Token {
+                kind: TokenKind::StringLit(s) | TokenKind::Ident(s),
+                ..
+            },
+        ] => Ok(s.clone()),
+        [
+            Token {
+                kind: TokenKind::Number(v),
+                ..
+            },
+        ] => Ok(format_canonical_num_level(*v)),
+        [
+            Token {
+                kind: TokenKind::Minus,
+                ..
+            },
+            Token {
+                kind: TokenKind::Number(v),
+                ..
+            },
+        ] => Ok(format_canonical_num_level(-*v)),
+        [
+            Token {
+                kind: TokenKind::Plus,
+                ..
+            },
+            Token {
+                kind: TokenKind::Number(v),
+                ..
+            },
+        ] => Ok(format_canonical_num_level(*v)),
+        _ => Err(formula_err(
+            col,
+            format!("expected a level value (string, identifier, or number) for {context}"),
+        )),
+    }
+}
+
+/// Extract elements from either a single value or a `c(v1, v2, ...)` list.
+fn unwrap_c_list<'a>(slice: &'a [Token], context: &str, col: usize) -> SoResult<Vec<&'a [Token]>> {
+    if slice.is_empty() {
+        return Err(formula_err(col, format!("empty argument for {context}")));
+    }
+    if slice.len() >= 3
+        && let TokenKind::Ident(name) = &slice[0].kind
+        && name == "c"
+        && slice[1].kind == TokenKind::LParen
+    {
+        let mut p = Parser::new(&slice[2..]);
+        let items = p.collect_call_arg_slices(slice[1].col)?;
+        p.expect_eof()?;
+        if items.is_empty() {
+            return Err(formula_err(
+                slice[0].col,
+                format!("empty `c()` list is not valid for {context}"),
+            ));
+        }
+        return Ok(items);
+    }
+    Ok(vec![slice])
+}
+
+fn parse_level_list_slice(slice: &[Token], context: &str, col: usize) -> SoResult<Vec<String>> {
+    let items = unwrap_c_list(slice, context, col)?;
+    let mut out = Vec::with_capacity(items.len());
+    let mut seen: IndexSet<String> = IndexSet::new();
+    for item in items {
+        let item_col = item.first().map_or(col, |t| t.col);
+        let lv = parse_level_value_slice(item, context, item_col)?;
+        if seen.insert(lv.clone()) {
+            out.push(lv);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_i64_list_slice(slice: &[Token], context: &str, col: usize) -> SoResult<Vec<i64>> {
+    let items = unwrap_c_list(slice, context, col)?;
+    let mut out = Vec::with_capacity(items.len());
+    let mut seen: IndexSet<i64> = IndexSet::new();
+    for item in items {
+        let item_col = item.first().map_or(col, |t| t.col);
+        let v = parse_signed_i64_slice(item, context, item_col)?;
+        if seen.insert(v) {
+            out.push(v);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_indicator_args(args: &[&[Token]], col: usize) -> SoResult<IndicatorSpec> {
+    if args.is_empty() {
+        return Err(formula_err(
+            col,
+            "`i(factor_var, [var], [ref=...], [keep=...], [drop=...])` requires at least 1 argument",
+        ));
+    }
+
+    let (first_kw, _) = split_named_arg(args[0]);
+    if first_kw.is_some() || args[0].len() != 1 {
+        return Err(formula_err(
+            args[0].first().map_or(col, |t| t.col),
+            "first argument of `i(...)` must be a variable name",
+        ));
+    }
+    let TokenKind::Ident(factor_var) = &args[0][0].kind else {
+        return Err(formula_err(
+            args[0][0].col,
+            "first argument of `i(...)` must be a variable name",
+        ));
+    };
+
+    let mut interact_var: Option<String> = None;
+    let mut ref_levels: Option<Vec<String>> = None;
+    let mut keep_levels: Option<Vec<String>> = None;
+    let mut drop_levels: Option<Vec<String>> = None;
+    let mut seen_named = false;
+
+    for (idx, arg) in args[1..].iter().enumerate() {
+        let (kw, val_slice) = split_named_arg(arg);
+        match kw {
+            Some(("ref", kcol)) => {
+                seen_named = true;
+                if ref_levels.is_some() {
+                    return Err(formula_err(kcol, "duplicate `ref` argument in `i(...)`"));
+                }
+                ref_levels = Some(parse_level_list_slice(
+                    val_slice,
+                    "`i(..., ref=...)`",
+                    kcol,
+                )?);
+            }
+            Some(("keep", kcol)) => {
+                seen_named = true;
+                if keep_levels.is_some() {
+                    return Err(formula_err(kcol, "duplicate `keep` argument in `i(...)`"));
+                }
+                keep_levels = Some(parse_level_list_slice(
+                    val_slice,
+                    "`i(..., keep=...)`",
+                    kcol,
+                )?);
+            }
+            Some(("drop", kcol)) => {
+                seen_named = true;
+                if drop_levels.is_some() {
+                    return Err(formula_err(kcol, "duplicate `drop` argument in `i(...)`"));
+                }
+                drop_levels = Some(parse_level_list_slice(
+                    val_slice,
+                    "`i(..., drop=...)`",
+                    kcol,
+                )?);
+            }
+            Some((other, kcol)) => {
+                return Err(formula_err(
+                    kcol,
+                    format!(
+                        "unknown named argument `{other}` in `i(...)`; expected `ref`, `keep`, or `drop`"
+                    ),
+                ));
+            }
+            None => {
+                let acol = val_slice.first().map_or(col, |t| t.col);
+                if seen_named {
+                    return Err(formula_err(
+                        acol,
+                        "positional argument cannot follow named arguments in `i(...)`",
+                    ));
+                }
+                if idx > 0 || interact_var.is_some() {
+                    return Err(formula_err(
+                        acol,
+                        "too many positional arguments in `i(factor_var, [var], ...)`",
+                    ));
+                }
+                if val_slice.len() != 1 {
+                    return Err(formula_err(
+                        acol,
+                        "second positional argument of `i(factor_var, var)` must be a variable name",
+                    ));
+                }
+                let TokenKind::Ident(v) = &val_slice[0].kind else {
+                    return Err(formula_err(
+                        val_slice[0].col,
+                        "second positional argument of `i(factor_var, var)` must be a variable name",
+                    ));
+                };
+                interact_var = Some(v.clone());
+            }
+        }
+    }
+
+    Ok(IndicatorSpec {
+        factor_var: factor_var.clone(),
+        interact_var,
+        ref_levels: ref_levels.unwrap_or_default(),
+        keep_levels: keep_levels.unwrap_or_default(),
+        drop_levels: drop_levels.unwrap_or_default(),
+    })
+}
+
+fn parse_sunab_args(args: &[&[Token]], col: usize) -> SoResult<SunAbSpec> {
+    if !(2..=5).contains(&args.len()) {
+        return Err(formula_err(
+            col,
+            format!(
+                "`sunab(cohort, period, [ref_p=-1], [ref_c=...], [att=false])` expects 2 to 5 arguments, got {}",
+                args.len()
+            ),
+        ));
+    }
+
+    let parse_var_arg = |arg: &[Token], label: &str| -> SoResult<String> {
+        let (kw, _) = split_named_arg(arg);
+        if kw.is_some() || arg.len() != 1 {
+            return Err(formula_err(
+                arg.first().map_or(col, |t| t.col),
+                format!("{label} argument of `sunab(...)` must be a variable name"),
+            ));
+        }
+        let TokenKind::Ident(var) = &arg[0].kind else {
+            return Err(formula_err(
+                arg[0].col,
+                format!("{label} argument of `sunab(...)` must be a variable name"),
+            ));
+        };
+        Ok(var.clone())
+    };
+
+    let cohort_var = parse_var_arg(args[0], "first (`cohort`)")?;
+    let period_var = parse_var_arg(args[1], "second (`period`)")?;
+
+    let mut ref_p: Option<Vec<i64>> = None;
+    let mut ref_c: Option<Vec<i64>> = None;
+    let mut att: Option<bool> = None;
+    let mut seen_named = false;
+
+    for (idx, arg) in args[2..].iter().enumerate() {
+        let (kw, val_slice) = split_named_arg(arg);
+        match kw {
+            Some(("ref_p" | "ref.p", kcol)) => {
+                seen_named = true;
+                if ref_p.is_some() {
+                    return Err(formula_err(
+                        kcol,
+                        "duplicate `ref_p` argument in `sunab(...)`",
+                    ));
+                }
+                ref_p = Some(parse_i64_list_slice(
+                    val_slice,
+                    "`sunab(..., ref_p=...)`",
+                    kcol,
+                )?);
+            }
+            Some(("ref_c" | "ref.c", kcol)) => {
+                seen_named = true;
+                if ref_c.is_some() {
+                    return Err(formula_err(
+                        kcol,
+                        "duplicate `ref_c` argument in `sunab(...)`",
+                    ));
+                }
+                ref_c = Some(parse_i64_list_slice(
+                    val_slice,
+                    "`sunab(..., ref_c=...)`",
+                    kcol,
+                )?);
+            }
+            Some(("att", kcol)) => {
+                seen_named = true;
+                if att.is_some() {
+                    return Err(formula_err(
+                        kcol,
+                        "duplicate `att` argument in `sunab(...)`",
+                    ));
+                }
+                att = Some(parse_bool_slice(val_slice, "`sunab(..., att=...)`", kcol)?);
+            }
+            Some((other, kcol)) => {
+                return Err(formula_err(
+                    kcol,
+                    format!(
+                        "unknown named argument `{other}` in `sunab(...)`; expected `ref_p`, `ref_c`, or `att`"
+                    ),
+                ));
+            }
+            None => {
+                let acol = val_slice.first().map_or(col, |t| t.col);
+                if seen_named {
+                    return Err(formula_err(
+                        acol,
+                        "positional argument cannot follow named arguments in `sunab(...)`",
+                    ));
+                }
+                match idx {
+                    0 => {
+                        ref_p = Some(parse_i64_list_slice(
+                            val_slice,
+                            "`sunab(..., ref_p)`",
+                            acol,
+                        )?);
+                    }
+                    1 => {
+                        ref_c = Some(parse_i64_list_slice(
+                            val_slice,
+                            "`sunab(..., ref_c)`",
+                            acol,
+                        )?);
+                    }
+                    2 => {
+                        att = Some(parse_bool_slice(val_slice, "`sunab(..., att)`", acol)?);
+                    }
+                    _ => {
+                        return Err(formula_err(
+                            acol,
+                            "too many positional arguments in `sunab(...)`",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(SunAbSpec {
+        cohort_var,
+        period_var,
+        ref_p: ref_p.unwrap_or_else(|| vec![-1]),
+        ref_c: ref_c.unwrap_or_default(),
+        att: att.unwrap_or(false),
+    })
+}
+
+fn validate_sunab_terms(terms: &[Term]) -> SoResult<()> {
+    let mut sunab_count = 0usize;
+    for term in terms {
+        let has_sunab = term.factors.iter().any(|f| matches!(f, Factor::SunAb(_)));
+        if has_sunab {
+            if term.factors.len() > 1 {
+                return Err(SoError::FormulaError(format!(
+                    "`sunab(...)` cannot be interacted with other terms in `{}`",
+                    term.name()
+                )));
+            }
+            sunab_count += 1;
+        }
+    }
+    if sunab_count > 1 {
+        return Err(SoError::FormulaError(
+            "at most one `sunab(...)` term is allowed per formula".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn parse_lag_or_diff_args(
     func: &str,
     args: &[&[Token]],
@@ -1478,6 +2016,7 @@ pub(crate) struct ExpandedExpr {
 
 fn eval_expr(expr: &FormulaExpr) -> SoResult<ExprValue> {
     match expr {
+        FormulaExpr::Empty => Ok(ExprValue::empty()),
         FormulaExpr::Intercept(include) => {
             let mut val = ExprValue::empty();
             val.intercept = if *include {
@@ -1756,21 +2295,483 @@ fn parse_lhs(tokens: &[Token]) -> SoResult<Option<Factor>> {
 }
 
 fn parse_fe_part(tokens: &[Token]) -> SoResult<Vec<FixedEffectTerm>> {
-    let mut p = Parser::new(tokens);
-    let ast = p.parse_formula_expr(false, false)?;
+    let mut p = FeParser::new(tokens);
+    let ast = p.parse_fe_expr()?;
     p.expect_eof()?;
-    let expanded = expand_formula_expr(&ast, false)?;
-    if expanded.terms.is_empty() {
+    let fe_terms = eval_fe_expr(&ast)?;
+    if fe_terms.is_empty() {
         return Err(SoError::FormulaError(
             "fixed-effects part after `|` produced zero fixed-effect terms".to_owned(),
         ));
     }
-    let mut fe_terms = Vec::with_capacity(expanded.terms.len());
-    for term in &expanded.terms {
-        let vars = extract_group_vars(term, "fixed-effects term")?;
-        fe_terms.push(FixedEffectTerm { vars });
-    }
     Ok(fe_terms)
+}
+
+/// AST for high-dimensional fixed-effects specifications (`| fe1 + firm^year + firm[z1, z2] + firm[[z]]`).
+#[derive(Debug, Clone)]
+enum FeExpr {
+    Var(String),
+    Add(Box<FeExpr>, Box<FeExpr>),
+    Sub(Box<FeExpr>, Box<FeExpr>),
+    Cross(Box<FeExpr>, Box<FeExpr>),
+    Nest(Box<FeExpr>, Box<FeExpr>),
+    Interact(Box<FeExpr>, Box<FeExpr>),
+    Power(Box<FeExpr>, usize),
+    WithSlopes {
+        base: Box<FeExpr>,
+        include_intercept: bool,
+        slope_vars: Vec<String>,
+    },
+}
+
+struct FeParser<'a> {
+    tokens: &'a [Token],
+    pos: usize,
+    eof_col: usize,
+}
+
+impl<'a> FeParser<'a> {
+    fn new(tokens: &'a [Token]) -> Self {
+        let eof_col = tokens.last().map_or(1, |t| t.col + 1);
+        Self {
+            tokens,
+            pos: 0,
+            eof_col,
+        }
+    }
+
+    fn peek(&self) -> Option<&'a Token> {
+        self.tokens.get(self.pos)
+    }
+
+    fn peek_offset(&self, offset: usize) -> Option<&'a Token> {
+        self.tokens.get(self.pos + offset)
+    }
+
+    fn expect_kind(&mut self, expected: &TokenKind, label: &str) -> SoResult<usize> {
+        match self.peek() {
+            Some(tok) if &tok.kind == expected => {
+                let col = tok.col;
+                self.pos += 1;
+                Ok(col)
+            }
+            Some(tok) => Err(formula_err(
+                tok.col,
+                format!("expected {label}, found `{}`", token_label(&tok.kind)),
+            )),
+            None => Err(formula_err(
+                self.eof_col,
+                format!("expected {label}, reached end of fixed-effects section"),
+            )),
+        }
+    }
+
+    fn expect_eof(&self) -> SoResult<()> {
+        if let Some(tok) = self.peek() {
+            return Err(formula_err(
+                tok.col,
+                format!(
+                    "unexpected token `{}` in fixed-effects section",
+                    token_label(&tok.kind)
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn parse_fe_expr(&mut self) -> SoResult<FeExpr> {
+        self.parse_fe_additive()
+    }
+
+    fn parse_fe_additive(&mut self) -> SoResult<FeExpr> {
+        let mut lhs = if let Some(tok) = self.peek()
+            && tok.kind == TokenKind::Plus
+        {
+            self.pos += 1;
+            self.parse_fe_mult_nest()?
+        } else {
+            self.parse_fe_mult_nest()?
+        };
+
+        while let Some(tok) = self.peek() {
+            match tok.kind {
+                TokenKind::Plus => {
+                    self.pos += 1;
+                    let rhs = self.parse_fe_mult_nest()?;
+                    lhs = FeExpr::Add(Box::new(lhs), Box::new(rhs));
+                }
+                TokenKind::Minus => {
+                    self.pos += 1;
+                    let rhs = self.parse_fe_mult_nest()?;
+                    lhs = FeExpr::Sub(Box::new(lhs), Box::new(rhs));
+                }
+                _ => break,
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_fe_mult_nest(&mut self) -> SoResult<FeExpr> {
+        let mut lhs = self.parse_fe_sloped()?;
+        while let Some(tok) = self.peek() {
+            match tok.kind {
+                TokenKind::Star => {
+                    self.pos += 1;
+                    let rhs = self.parse_fe_sloped()?;
+                    lhs = FeExpr::Cross(Box::new(lhs), Box::new(rhs));
+                }
+                TokenKind::Slash => {
+                    self.pos += 1;
+                    let rhs = self.parse_fe_sloped()?;
+                    lhs = FeExpr::Nest(Box::new(lhs), Box::new(rhs));
+                }
+                _ => break,
+            }
+        }
+        Ok(lhs)
+    }
+
+    /// Parse interaction chain (`firm:year`, `firm^year`) optionally followed by `[z1, z2]` or `[[z1, z2]]`.
+    fn parse_fe_sloped(&mut self) -> SoResult<FeExpr> {
+        let base = self.parse_fe_interaction()?;
+        if let Some(tok) = self.peek()
+            && tok.kind == TokenKind::LBracket
+        {
+            let open_col = tok.col;
+            let (include_intercept, slope_vars) = self.parse_slope_brackets(open_col)?;
+            if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LBracket)) {
+                return Err(formula_err(
+                    self.peek().map_or(open_col, |t| t.col),
+                    "duplicate varying-slope brackets on the same fixed-effect term",
+                ));
+            }
+            return Ok(FeExpr::WithSlopes {
+                base: Box::new(base),
+                include_intercept,
+                slope_vars,
+            });
+        }
+        Ok(base)
+    }
+
+    fn parse_fe_interaction(&mut self) -> SoResult<FeExpr> {
+        let mut lhs = self.parse_fe_primary()?;
+        while let Some(tok) = self.peek() {
+            match tok.kind {
+                TokenKind::Colon => {
+                    self.pos += 1;
+                    let rhs = self.parse_fe_primary()?;
+                    lhs = FeExpr::Interact(Box::new(lhs), Box::new(rhs));
+                }
+                TokenKind::Caret => {
+                    let caret_col = tok.col;
+                    self.pos += 1;
+                    // In `fixest`, `firm^year` is an alias for interaction `firm:year`,
+                    // whereas `(a + b)^2` with a numeric literal is crossing power.
+                    if let Some(next_tok) = self.peek()
+                        && matches!(next_tok.kind, TokenKind::Number(_))
+                    {
+                        let deg = parse_usize_token(next_tok, "crossing degree after `^`", true)?;
+                        self.pos += 1;
+                        lhs = FeExpr::Power(Box::new(lhs), deg);
+                    } else {
+                        let rhs = self.parse_fe_primary().map_err(|_| {
+                            formula_err(
+                                caret_col,
+                                "expected fixed-effect variable or crossing degree after `^`",
+                            )
+                        })?;
+                        lhs = FeExpr::Interact(Box::new(lhs), Box::new(rhs));
+                    }
+                }
+                _ => break,
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_fe_primary(&mut self) -> SoResult<FeExpr> {
+        let tok = self
+            .peek()
+            .ok_or_else(|| formula_err(self.eof_col, "expected fixed-effect term after `|`"))?;
+        let col = tok.col;
+        match &tok.kind {
+            TokenKind::LParen => {
+                self.pos += 1;
+                let inner = self.parse_fe_expr()?;
+                self.expect_kind(&TokenKind::RParen, "`)`")?;
+                Ok(inner)
+            }
+            TokenKind::Ident(name) => {
+                let name = name.clone();
+                if matches!(
+                    self.peek_offset(1).map(|t| &t.kind),
+                    Some(TokenKind::LParen)
+                ) {
+                    if matches!(name.as_str(), "sw" | "sw0" | "csw" | "csw0") {
+                        return Err(formula_err(
+                            col,
+                            format!(
+                                "stepwise macro `{name}(...)` in fixed effects requires `Formula::parse_multi`"
+                            ),
+                        ));
+                    }
+                    return Err(formula_err(
+                        col,
+                        format!(
+                            "function `{name}(...)` is not valid inside fixed-effects specification"
+                        ),
+                    ));
+                }
+                self.pos += 1;
+                Ok(FeExpr::Var(name))
+            }
+            _ => Err(formula_err(
+                col,
+                format!(
+                    "fixed-effects term must consist of variable names, interactions (`:`/`^`), or varying slopes (`fe[z]`/`fe[[z]]`), found `{}`",
+                    token_label(&tok.kind)
+                ),
+            )),
+        }
+    }
+
+    fn parse_slope_brackets(&mut self, open_col: usize) -> SoResult<(bool, Vec<String>)> {
+        self.expect_kind(&TokenKind::LBracket, "`[`")?;
+        let double_bracket = matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LBracket));
+        if double_bracket {
+            self.pos += 1;
+        }
+
+        if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::RBracket)) {
+            return Err(formula_err(
+                open_col,
+                "varying-slope fixed-effect brackets cannot be empty; specify at least one slope variable",
+            ));
+        }
+
+        let mut slope_vars = Vec::new();
+        let mut seen: IndexSet<String> = IndexSet::new();
+
+        loop {
+            let tok = self.peek().ok_or_else(|| {
+                formula_err(
+                    open_col,
+                    "unclosed varying-slope bracket `[` in fixed-effects specification",
+                )
+            })?;
+            match &tok.kind {
+                TokenKind::Ident(var) => {
+                    if matches!(
+                        self.peek_offset(1).map(|t| &t.kind),
+                        Some(TokenKind::LParen)
+                    ) {
+                        return Err(formula_err(
+                            tok.col,
+                            format!(
+                                "varying-slope variable inside `[...]` must be a plain column name, not function `{var}(...)`"
+                            ),
+                        ));
+                    }
+                    let v = var.clone();
+                    if seen.insert(v.clone()) {
+                        slope_vars.push(v);
+                    }
+                    self.pos += 1;
+                }
+                _ => {
+                    return Err(formula_err(
+                        tok.col,
+                        format!(
+                            "expected slope variable name inside varying-slope brackets, found `{}`",
+                            token_label(&tok.kind)
+                        ),
+                    ));
+                }
+            }
+
+            if let Some(next) = self.peek()
+                && next.kind == TokenKind::Comma
+            {
+                self.pos += 1;
+                continue;
+            }
+            break;
+        }
+
+        self.expect_kind(&TokenKind::RBracket, "`]`")?;
+        if double_bracket {
+            self.expect_kind(&TokenKind::RBracket, "`]]`")?;
+        }
+
+        Ok((!double_bracket, slope_vars))
+    }
+}
+
+type FeTermKey = (Vec<String>, bool, Vec<String>);
+type FeTermMap = IndexMap<FeTermKey, FixedEffectTerm>;
+
+fn fe_term_dedup_key(fe: &FixedEffectTerm) -> FeTermKey {
+    let mut vars = fe.vars.clone();
+    vars.sort();
+    vars.dedup();
+    (vars, fe.include_intercept, fe.slope_vars.clone())
+}
+
+fn fe_interact_terms(a: &FixedEffectTerm, b: &FixedEffectTerm) -> SoResult<FixedEffectTerm> {
+    if a.has_slopes() || b.has_slopes() || !a.include_intercept || !b.include_intercept {
+        return Err(SoError::FormulaError(
+            "varying-slope brackets `[...]` / `[[...]]` must follow the full fixed-effect interaction (e.g., `firm^year[z]`)"
+                .to_owned(),
+        ));
+    }
+    let mut seen: IndexSet<String> = IndexSet::new();
+    let mut vars = Vec::with_capacity(a.vars.len() + b.vars.len());
+    for v in a.vars.iter().chain(b.vars.iter()) {
+        if seen.insert(v.clone()) {
+            vars.push(v.clone());
+        }
+    }
+    Ok(FixedEffectTerm::intercept_only(vars))
+}
+
+fn eval_fe_expr_map(expr: &FeExpr) -> SoResult<FeTermMap> {
+    match expr {
+        FeExpr::Var(v) => {
+            let mut out = IndexMap::new();
+            let term = FixedEffectTerm::intercept_only(vec![v.clone()]);
+            out.insert(fe_term_dedup_key(&term), term);
+            Ok(out)
+        }
+        FeExpr::Add(a, b) => {
+            let mut va = eval_fe_expr_map(a)?;
+            let vb = eval_fe_expr_map(b)?;
+            for (k, t) in vb {
+                va.entry(k).or_insert(t);
+            }
+            Ok(va)
+        }
+        FeExpr::Sub(a, b) => {
+            let mut va = eval_fe_expr_map(a)?;
+            let vb = eval_fe_expr_map(b)?;
+            for k in vb.keys() {
+                va.shift_remove(k);
+            }
+            Ok(va)
+        }
+        FeExpr::Interact(a, b) => {
+            let va = eval_fe_expr_map(a)?;
+            let vb = eval_fe_expr_map(b)?;
+            let mut out = IndexMap::new();
+            for ta in va.values() {
+                for tb in vb.values() {
+                    let inter = fe_interact_terms(ta, tb)?;
+                    out.entry(fe_term_dedup_key(&inter)).or_insert(inter);
+                }
+            }
+            Ok(out)
+        }
+        FeExpr::Cross(a, b) => {
+            let va = eval_fe_expr_map(a)?;
+            let vb = eval_fe_expr_map(b)?;
+            cross_fe_maps(&va, &vb)
+        }
+        FeExpr::Nest(a, b) => {
+            let va = eval_fe_expr_map(a)?;
+            let vb = eval_fe_expr_map(b)?;
+            let mut out = IndexMap::new();
+            let mut lhs_union: Option<FixedEffectTerm> = None;
+            for (k, ta) in &va {
+                out.entry(k.clone()).or_insert_with(|| ta.clone());
+                lhs_union = Some(match lhs_union {
+                    None => ta.clone(),
+                    Some(acc) => fe_interact_terms(&acc, ta)?,
+                });
+            }
+            if let Some(prefix) = lhs_union {
+                for tb in vb.values() {
+                    let nested = fe_interact_terms(&prefix, tb)?;
+                    out.entry(fe_term_dedup_key(&nested)).or_insert(nested);
+                }
+            }
+            Ok(out)
+        }
+        FeExpr::Power(base, deg) => {
+            let vb = eval_fe_expr_map(base)?;
+            let mut acc = vb.clone();
+            for _ in 1..*deg {
+                let next = cross_fe_maps(&acc, &vb)?;
+                let unchanged = next.len() == acc.len();
+                acc = next;
+                if unchanged {
+                    break;
+                }
+            }
+            Ok(acc)
+        }
+        FeExpr::WithSlopes {
+            base,
+            include_intercept,
+            slope_vars,
+        } => {
+            let vb = eval_fe_expr_map(base)?;
+            let mut out = IndexMap::new();
+            for fe in vb.into_values() {
+                if fe.has_slopes() || !fe.include_intercept {
+                    return Err(SoError::FormulaError(
+                        "cannot nest varying-slope brackets on an already sloped fixed-effect term"
+                            .to_owned(),
+                    ));
+                }
+                let sloped =
+                    FixedEffectTerm::with_slopes(fe.vars, *include_intercept, slope_vars.clone());
+                out.entry(fe_term_dedup_key(&sloped)).or_insert(sloped);
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn cross_fe_maps(va: &FeTermMap, vb: &FeTermMap) -> SoResult<FeTermMap> {
+    let mut out = IndexMap::new();
+    for (k, t) in va {
+        out.entry(k.clone()).or_insert_with(|| t.clone());
+    }
+    for (k, t) in vb {
+        out.entry(k.clone()).or_insert_with(|| t.clone());
+    }
+    for ta in va.values() {
+        for tb in vb.values() {
+            let inter = fe_interact_terms(ta, tb)?;
+            out.entry(fe_term_dedup_key(&inter)).or_insert(inter);
+        }
+    }
+    Ok(out)
+}
+
+fn eval_fe_expr(expr: &FeExpr) -> SoResult<Vec<FixedEffectTerm>> {
+    let raw_terms = eval_fe_expr_map(expr)?;
+    // Consolidate fixed-effect terms sharing the same sorted grouping key (`vars`) into a
+    // single `FixedEffectTerm` so specs like `firm + firm[z]`, `csw(firm, firm[z], year)`,
+    // `firm + firm[[z]]`, and `firm[z1] + firm[z2]` produce a single canonical HDFE dimension
+    // with exact 1-pass MGS DoF and connected-component accounting.
+    let mut consolidated: IndexMap<Vec<String>, FixedEffectTerm> = IndexMap::new();
+    for fe in raw_terms.into_values() {
+        let mut group_key = fe.vars.clone();
+        group_key.sort();
+        group_key.dedup();
+        if let Some(existing) = consolidated.get_mut(&group_key) {
+            existing.include_intercept = existing.include_intercept || fe.include_intercept;
+            for slope in fe.slope_vars {
+                if !existing.slope_vars.contains(&slope) {
+                    existing.slope_vars.push(slope);
+                }
+            }
+        } else {
+            consolidated.insert(group_key, fe);
+        }
+    }
+    Ok(consolidated.into_values().collect())
 }
 
 fn parse_iv_part(tokens: &[Token]) -> SoResult<IvSpec> {
@@ -1891,9 +2892,16 @@ pub(crate) fn parse_formula(input: &str) -> SoResult<Formula> {
         }
     }
 
-    // Absorbed fixed effects span the constant; otherwise the intercept defaults to true.
-    let expanded = expand_formula_expr(&main_rhs_ast, fe_terms.is_empty())?;
-    let has_intercept = fe_terms.is_empty() && expanded.has_intercept;
+    // Absorbed fixed effects with an intercept (`include_intercept == true`) span the constant;
+    // slope-only fixed effects (`fe[[z]]`) do NOT span the constant intercept.
+    let any_fe_intercept = fe_terms.iter().any(|fe| fe.include_intercept);
+    let expanded = expand_formula_expr(&main_rhs_ast, !any_fe_intercept)?;
+    validate_sunab_terms(&expanded.terms)?;
+    let has_intercept = if any_fe_intercept {
+        false
+    } else {
+        expanded.has_intercept
+    };
 
     Ok(Formula {
         raw: input.to_owned(),
@@ -1905,6 +2913,627 @@ pub(crate) fn parse_formula(input: &str) -> SoResult<Formula> {
         random_effects: expanded.random_effects,
         offsets: expanded.offsets,
         main_rhs_ast,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepwiseKind {
+    Sw,
+    Sw0,
+    Csw,
+    Csw0,
+}
+
+impl StepwiseKind {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "sw" => Some(Self::Sw),
+            "sw0" => Some(Self::Sw0),
+            "csw" => Some(Self::Csw),
+            "csw0" => Some(Self::Csw0),
+            _ => None,
+        }
+    }
+
+    fn includes_empty(self) -> bool {
+        matches!(self, Self::Sw0 | Self::Csw0)
+    }
+
+    fn is_cumulative(self) -> bool {
+        matches!(self, Self::Csw | Self::Csw0)
+    }
+}
+
+/// Locate the unique stepwise macro call (`sw`, `sw0`, `csw`, `csw0`) inside a section token slice.
+///
+/// Rejects nested stepwise macros (`sw(a, sw(b, c))`), multiple stepwise macros in the same
+/// section (`sw(a, b) + csw(c, d)`), stepwise macros inside other function calls or random
+/// effects, and empty argument lists (`sw()`).
+struct FoundStepwise<'a> {
+    kind: StepwiseKind,
+    call_start: usize,
+    call_end: usize,
+    args: Vec<&'a [Token]>,
+}
+
+fn find_unique_stepwise<'a>(
+    tokens: &'a [Token],
+    section_name: &str,
+) -> SoResult<Option<FoundStepwise<'a>>> {
+    let mut found: Option<FoundStepwise<'a>> = None;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        match &tokens[i].kind {
+            TokenKind::LParen => {
+                paren_depth += 1;
+                i += 1;
+            }
+            TokenKind::RParen => {
+                if paren_depth == 0 {
+                    return Err(formula_err(
+                        tokens[i].col,
+                        "unmatched closing parenthesis `)`",
+                    ));
+                }
+                paren_depth -= 1;
+                i += 1;
+            }
+            TokenKind::LBracket => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            TokenKind::RBracket => {
+                if bracket_depth == 0 {
+                    return Err(formula_err(tokens[i].col, "unmatched closing bracket `]`"));
+                }
+                bracket_depth -= 1;
+                i += 1;
+            }
+            TokenKind::Ident(name)
+                if i + 1 < tokens.len() && tokens[i + 1].kind == TokenKind::LParen =>
+            {
+                if let Some(kind) = StepwiseKind::from_name(name) {
+                    let call_col = tokens[i].col;
+                    if paren_depth > 0 || bracket_depth > 0 {
+                        return Err(formula_err(
+                            call_col,
+                            format!(
+                                "stepwise macro `{name}(...)` cannot be nested inside parentheses, brackets, or another function call in {section_name}"
+                            ),
+                        ));
+                    }
+                    if found.is_some() {
+                        return Err(formula_err(
+                            call_col,
+                            format!(
+                                "at most one stepwise macro (`sw`, `sw0`, `csw`, `csw0`) is allowed in {section_name}"
+                            ),
+                        ));
+                    }
+                    let mut p = Parser::new(&tokens[i + 2..]);
+                    let args = p.collect_call_arg_slices(tokens[i + 1].col)?;
+                    if args.is_empty() {
+                        return Err(formula_err(
+                            call_col,
+                            format!("stepwise macro `{name}()` requires at least one argument"),
+                        ));
+                    }
+                    // Reject any nested stepwise call anywhere inside any argument slice.
+                    for arg in &args {
+                        reject_any_stepwise(arg, &format!("nested inside `{name}(...)`"))?;
+                    }
+                    let call_end = i + 2 + p.pos;
+                    found = Some(FoundStepwise {
+                        kind,
+                        call_start: i,
+                        call_end,
+                        args,
+                    });
+                    i = call_end;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    Ok(found)
+}
+
+fn reject_any_stepwise(tokens: &[Token], context: &str) -> SoResult<()> {
+    for i in 0..tokens.len() {
+        if let TokenKind::Ident(name) = &tokens[i].kind
+            && i + 1 < tokens.len()
+            && tokens[i + 1].kind == TokenKind::LParen
+            && StepwiseKind::from_name(name).is_some()
+        {
+            return Err(formula_err(
+                tokens[i].col,
+                format!("stepwise macro `{name}(...)` is not allowed {context}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Build the expanded token slices and labels for a section with an optional stepwise macro.
+///
+/// For `∅` (empty branch of `sw0`/`csw0`), cleanly splices out an adjacent `+` separator so
+/// `x1 + sw0(x2, x3)` -> `x1`, `sw0(x2, x3) + x1` -> `x1`, and standalone `sw0(x2, x3)` -> `[]`.
+fn expand_stepwise_section(
+    input: &str,
+    tokens: &[Token],
+    section_name: &str,
+) -> SoResult<Vec<(String, Vec<Token>)>> {
+    let Some(sw) = find_unique_stepwise(tokens, section_name)? else {
+        return Ok(vec![(String::new(), tokens.to_vec())]);
+    };
+
+    // Validate stepwise placement: when `includes_empty`, ensure it is not glued to `*`, `/`, `:`, `^`.
+    let before = &tokens[..sw.call_start];
+    let after = &tokens[sw.call_end..];
+    if sw.kind.includes_empty() {
+        if let Some(prev) = before.last()
+            && matches!(
+                prev.kind,
+                TokenKind::Star | TokenKind::Slash | TokenKind::Colon | TokenKind::Caret
+            )
+        {
+            return Err(formula_err(
+                prev.col,
+                format!(
+                    "empty-branch stepwise macro cannot follow `{}` in {section_name}",
+                    token_label(&prev.kind)
+                ),
+            ));
+        }
+        if let Some(next) = after.first()
+            && matches!(
+                next.kind,
+                TokenKind::Star
+                    | TokenKind::Slash
+                    | TokenKind::Colon
+                    | TokenKind::Caret
+                    | TokenKind::LBracket
+            )
+        {
+            return Err(formula_err(
+                next.col,
+                format!(
+                    "empty-branch stepwise macro cannot precede `{}` in {section_name}",
+                    token_label(&next.kind)
+                ),
+            ));
+        }
+    }
+
+    let mut branches: Vec<(String, Vec<Token>)> = Vec::new();
+
+    if sw.kind.includes_empty() {
+        let mut empty_tokens = Vec::with_capacity(before.len() + after.len());
+        match (
+            before.last().map(|t| &t.kind),
+            after.first().map(|t| &t.kind),
+        ) {
+            (Some(TokenKind::Plus | TokenKind::Minus), _) => {
+                empty_tokens.extend_from_slice(&before[..before.len() - 1]);
+                empty_tokens.extend_from_slice(after);
+            }
+            (None, Some(TokenKind::Plus)) => {
+                empty_tokens.extend_from_slice(&after[1..]);
+            }
+            _ => {
+                empty_tokens.extend_from_slice(before);
+                empty_tokens.extend_from_slice(after);
+            }
+        }
+        branches.push(("∅".to_owned(), empty_tokens));
+    }
+
+    let synthetic_plus = Token {
+        kind: TokenKind::Plus,
+        col: tokens[sw.call_start].col,
+        start_byte: tokens[sw.call_start].start_byte,
+        end_byte: tokens[sw.call_start].start_byte,
+    };
+
+    let mut cum_tokens: Vec<Token> = Vec::new();
+    let mut cum_labels: Vec<String> = Vec::new();
+
+    for arg in &sw.args {
+        let arg_label = slice_source(input, arg).to_owned();
+        let (step_label, step_tokens) = if sw.kind.is_cumulative() {
+            if !cum_tokens.is_empty() {
+                cum_tokens.push(synthetic_plus.clone());
+            }
+            cum_tokens.extend_from_slice(arg);
+            cum_labels.push(arg_label);
+            (cum_labels.join(" + "), cum_tokens.clone())
+        } else {
+            (arg_label, arg.to_vec())
+        };
+
+        let needs_parens = matches!(
+            before.last().map(|t| &t.kind),
+            Some(
+                TokenKind::Minus
+                    | TokenKind::Star
+                    | TokenKind::Slash
+                    | TokenKind::Colon
+                    | TokenKind::Caret
+            )
+        ) || matches!(
+            after.first().map(|t| &t.kind),
+            Some(
+                TokenKind::Star
+                    | TokenKind::Slash
+                    | TokenKind::Colon
+                    | TokenKind::Caret
+                    | TokenKind::LBracket
+            )
+        );
+
+        let mut combined = Vec::with_capacity(before.len() + step_tokens.len() + after.len() + 2);
+        combined.extend_from_slice(before);
+        if needs_parens {
+            combined.push(Token {
+                kind: TokenKind::LParen,
+                col: tokens[sw.call_start].col,
+                start_byte: tokens[sw.call_start].start_byte,
+                end_byte: tokens[sw.call_start].start_byte,
+            });
+            combined.extend_from_slice(&step_tokens);
+            combined.push(Token {
+                kind: TokenKind::RParen,
+                col: tokens[sw.call_start].col,
+                start_byte: tokens[sw.call_start].start_byte,
+                end_byte: tokens[sw.call_start].start_byte,
+            });
+        } else {
+            combined.extend_from_slice(&step_tokens);
+        }
+        combined.extend_from_slice(after);
+        branches.push((step_label, combined));
+    }
+
+    Ok(branches)
+}
+
+/// Parse multi-LHS (`y1 + y2`, `c(y1, y2)`, `sw(y1, y2)`, or single scalar including `I(y1 + y2)`).
+fn parse_multi_lhs(tokens: &[Token]) -> SoResult<Vec<(String, Option<Factor>)>> {
+    if tokens.is_empty() {
+        return Ok(vec![(String::new(), None)]);
+    }
+
+    // Check for `c(y1, y2, ...)` or `sw(y1, y2, ...)` wrapping the entire LHS.
+    if tokens.len() >= 3
+        && let TokenKind::Ident(name) = &tokens[0].kind
+        && tokens[1].kind == TokenKind::LParen
+    {
+        if matches!(name.as_str(), "sw0" | "csw" | "csw0") {
+            return Err(formula_err(
+                tokens[0].col,
+                format!(
+                    "`{name}(...)` is not valid on the left-hand side; use `y1 + y2`, `c(y1, y2)`, or `sw(y1, y2)`"
+                ),
+            ));
+        }
+        if matches!(name.as_str(), "c" | "sw") {
+            let mut p = Parser::new(&tokens[2..]);
+            let arg_slices = p.collect_call_arg_slices(tokens[1].col)?;
+            if p.peek().is_none() {
+                if arg_slices.is_empty() {
+                    return Err(formula_err(
+                        tokens[0].col,
+                        format!("empty `{name}()` on formula left-hand side"),
+                    ));
+                }
+                let mut out = Vec::with_capacity(arg_slices.len());
+                for arg in arg_slices {
+                    let Some(factor) = parse_lhs(arg)? else {
+                        return Err(formula_err(
+                            tokens[0].col,
+                            "empty response expression inside multi-LHS",
+                        ));
+                    };
+                    out.push((factor.canonical_name(), Some(factor)));
+                }
+                return Ok(out);
+            }
+            return Err(formula_err(
+                p.current_col(),
+                format!(
+                    "cannot combine `{name}(...)` with additional operators on formula left-hand side"
+                ),
+            ));
+        }
+    }
+
+    // Otherwise split on depth-0 `+` tokens (`I(y1 + y2)` has `+` at depth 1 and stays intact!).
+    let mut parts: Vec<&[Token]> = Vec::new();
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut start = 0usize;
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok.kind {
+            TokenKind::LParen => paren_depth += 1,
+            TokenKind::RParen => {
+                if paren_depth == 0 {
+                    return Err(formula_err(tok.col, "unmatched closing parenthesis `)`"));
+                }
+                paren_depth -= 1;
+            }
+            TokenKind::LBracket => bracket_depth += 1,
+            TokenKind::RBracket => {
+                if bracket_depth == 0 {
+                    return Err(formula_err(tok.col, "unmatched closing bracket `]`"));
+                }
+                bracket_depth -= 1;
+            }
+            TokenKind::Plus if paren_depth == 0 && bracket_depth == 0 => {
+                if idx == start {
+                    return Err(formula_err(
+                        tok.col,
+                        "empty response expression before `+` on left-hand side",
+                    ));
+                }
+                parts.push(&tokens[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start >= tokens.len() {
+        return Err(formula_err(
+            tokens.last().map_or(1, |t| t.col),
+            "empty response expression after `+` on left-hand side",
+        ));
+    }
+    parts.push(&tokens[start..]);
+
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        let Some(factor) = parse_lhs(part)? else {
+            return Err(formula_err(
+                part.first().map_or(1, |t| t.col),
+                "empty response expression on formula left-hand side",
+            ));
+        };
+        out.push((factor.canonical_name(), Some(factor)));
+    }
+    Ok(out)
+}
+
+fn format_expanded_formula_raw(
+    lhs_label: &str,
+    has_intercept: bool,
+    terms: &[Term],
+    offsets: &[ArithExpr],
+    random_effects: &[RandomEffectTerm],
+    fe_terms: &[FixedEffectTerm],
+    iv_source: Option<&str>,
+) -> String {
+    let mut rhs_parts: Vec<String> = Vec::new();
+    let any_fe_intercept = fe_terms.iter().any(|fe| fe.include_intercept);
+    if !has_intercept && !any_fe_intercept {
+        rhs_parts.push("0".to_owned());
+    }
+    if terms.is_empty() && has_intercept {
+        rhs_parts.push("1".to_owned());
+    } else {
+        for t in terms {
+            rhs_parts.push(t.name());
+        }
+    }
+    for off in offsets {
+        rhs_parts.push(format!("offset({})", off.canonical_name()));
+    }
+    for re in random_effects {
+        let mut re_lhs_parts: Vec<String> = Vec::new();
+        if !re.has_intercept {
+            re_lhs_parts.push("0".to_owned());
+        }
+        if re.terms.is_empty() && re.has_intercept {
+            re_lhs_parts.push("1".to_owned());
+        } else {
+            for t in &re.terms {
+                re_lhs_parts.push(t.name());
+            }
+        }
+        let re_lhs = if re_lhs_parts.is_empty() {
+            "0".to_owned()
+        } else {
+            re_lhs_parts.join(" + ")
+        };
+        let sep = if re.correlated { "|" } else { "||" };
+        rhs_parts.push(format!("({re_lhs} {sep} {})", re.group_name()));
+    }
+    let rhs_str = if rhs_parts.is_empty() {
+        "0".to_owned()
+    } else {
+        rhs_parts.join(" + ")
+    };
+
+    let mut s = if lhs_label.is_empty() {
+        format!("~ {rhs_str}")
+    } else {
+        format!("{lhs_label} ~ {rhs_str}")
+    };
+    if !fe_terms.is_empty() {
+        let fe_str = fe_terms
+            .iter()
+            .map(FixedEffectTerm::name)
+            .collect::<Vec<_>>()
+            .join(" + ");
+        s.push_str(" | ");
+        s.push_str(&fe_str);
+    }
+    if let Some(iv_s) = iv_source {
+        s.push_str(" | ");
+        s.push_str(iv_s);
+    }
+    s
+}
+
+/// Top-level entry point called by [`Formula::parse_multi`].
+pub(crate) fn parse_multi_formula(input: &str) -> SoResult<MultiFormula> {
+    let tokens = tokenize(input)?;
+    if tokens.is_empty() {
+        return Err(SoError::FormulaError("formula cannot be empty".to_owned()));
+    }
+
+    let tilde_idx = find_top_level(&tokens, |k| *k == TokenKind::Tilde)?.ok_or_else(|| {
+        formula_err(
+            tokens[0].col,
+            "formula must contain `~` separating response and predictors",
+        )
+    })?;
+
+    let lhs_slice = &tokens[..tilde_idx];
+    let rhs_slice = &tokens[tilde_idx + 1..];
+    if rhs_slice.is_empty() {
+        return Err(formula_err(
+            tokens[tilde_idx].col,
+            "expected right-hand side predictors after `~`",
+        ));
+    }
+
+    let lhs_items = parse_multi_lhs(lhs_slice)?;
+    let parts = split_top_level_pipes(rhs_slice)?;
+    if parts.len() > 3 {
+        let col = parts[3].first().map_or(1, |t| t.col);
+        return Err(formula_err(
+            col,
+            "formula supports at most 3 `|`-separated parts (`rhs | fe | (endog ~ instruments)`)",
+        ));
+    }
+
+    // Expand main RHS stepwise macro (at most 1).
+    let rhs_token_branches = expand_stepwise_section(input, parts[0], "the main right-hand side")?;
+    let mut rhs_branches: Vec<(String, FormulaExpr)> = Vec::with_capacity(rhs_token_branches.len());
+    for (label, tok_vec) in rhs_token_branches {
+        if tok_vec.is_empty() {
+            rhs_branches.push((label, FormulaExpr::Empty));
+        } else {
+            let mut mp = Parser::new(&tok_vec);
+            let ast = mp.parse_formula_expr(true, true)?;
+            mp.expect_eof()?;
+            rhs_branches.push((label, ast));
+        }
+    }
+
+    // Parse optional FE (with at most 1 stepwise macro) and optional IV part.
+    let mut fe_branches: Vec<(String, Vec<FixedEffectTerm>)> = vec![(String::new(), Vec::new())];
+    let mut iv: Option<IvSpec> = None;
+    let mut iv_source: Option<&str> = None;
+
+    if parts.len() >= 2 {
+        let p1_inner = unwrap_outer_parens(parts[1]);
+        let p1_is_iv = find_top_level(p1_inner, |k| *k == TokenKind::Tilde)?.is_some();
+        if p1_is_iv {
+            if parts.len() == 3 {
+                let col = parts[2].first().map_or(1, |t| t.col);
+                return Err(formula_err(
+                    col,
+                    "instrumental-variables block must be the final `|`-separated part",
+                ));
+            }
+            reject_any_stepwise(parts[1], "in instrumental-variables specification")?;
+            iv = Some(parse_iv_part(parts[1])?);
+            iv_source = Some(slice_source(input, parts[1]));
+        } else {
+            let fe_token_branches =
+                expand_stepwise_section(input, parts[1], "the fixed-effects section")?;
+            fe_branches.clear();
+            for (label, tok_vec) in fe_token_branches {
+                if tok_vec.is_empty() {
+                    fe_branches.push((label, Vec::new()));
+                } else {
+                    let fe_terms = parse_fe_part(&tok_vec)?;
+                    fe_branches.push((label, fe_terms));
+                }
+            }
+            if parts.len() == 3 {
+                let p2_inner = unwrap_outer_parens(parts[2]);
+                if find_top_level(p2_inner, |k| *k == TokenKind::Tilde)?.is_none() {
+                    let col = parts[2].first().map_or(1, |t| t.col);
+                    return Err(formula_err(
+                        col,
+                        "third `|`-separated formula part must be an IV block `(endog ~ instruments)`",
+                    ));
+                }
+                reject_any_stepwise(parts[2], "in instrumental-variables specification")?;
+                iv = Some(parse_iv_part(parts[2])?);
+                iv_source = Some(slice_source(input, parts[2]));
+            }
+        }
+    }
+
+    let lhs_labels: Vec<String> = lhs_items.iter().map(|(l, _)| l.clone()).collect();
+    let rhs_step_labels: Vec<String> = rhs_branches.iter().map(|(l, _)| l.clone()).collect();
+    let fe_step_labels: Vec<String> = fe_branches.iter().map(|(l, _)| l.clone()).collect();
+
+    let total = fe_branches.len() * lhs_items.len() * rhs_branches.len();
+    let mut specs = Vec::with_capacity(total);
+
+    // Deterministic Cartesian expansion: (fe_branch) × (lhs) × (rhs_branch).
+    for (fe_branch_idx, (fe_step_label, fe_terms)) in fe_branches.iter().enumerate() {
+        let any_fe_intercept = fe_terms.iter().any(|fe| fe.include_intercept);
+        for (lhs_idx, (lhs_label, lhs_factor)) in lhs_items.iter().enumerate() {
+            for (rhs_branch_idx, (rhs_step_label, rhs_ast)) in rhs_branches.iter().enumerate() {
+                let expanded = expand_formula_expr(rhs_ast, !any_fe_intercept)?;
+                validate_sunab_terms(&expanded.terms)?;
+                let has_intercept = if any_fe_intercept {
+                    false
+                } else {
+                    expanded.has_intercept
+                };
+                let raw = format_expanded_formula_raw(
+                    lhs_label,
+                    has_intercept,
+                    &expanded.terms,
+                    &expanded.offsets,
+                    &expanded.random_effects,
+                    fe_terms,
+                    iv_source,
+                );
+                let formula = Formula {
+                    raw,
+                    lhs: lhs_factor.clone(),
+                    has_intercept,
+                    terms: expanded.terms,
+                    fe_terms: fe_terms.clone(),
+                    iv: iv.clone(),
+                    random_effects: expanded.random_effects,
+                    offsets: expanded.offsets,
+                    main_rhs_ast: rhs_ast.clone(),
+                };
+                specs.push(MultiFormulaSpec {
+                    formula,
+                    lhs_label: lhs_label.clone(),
+                    rhs_step_label: rhs_step_label.clone(),
+                    fe_step_label: fe_step_label.clone(),
+                    fe_branch_idx,
+                    lhs_idx,
+                    rhs_branch_idx,
+                });
+            }
+        }
+    }
+
+    Ok(MultiFormula {
+        raw: input.to_owned(),
+        lhs_labels,
+        rhs_step_labels,
+        fe_step_labels,
+        specs,
     })
 }
 

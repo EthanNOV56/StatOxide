@@ -1755,7 +1755,7 @@ const NB2_PHI_MAX: f64 = 12.0;
 
 /// Horner evaluation of `f_1(u) = (ln(1 + u) - u / (1 + u)) / u^2` for `0 <= u < 1e-3`.
 #[inline]
-fn nb2_f1_small(u: f64) -> f64 {
+pub(crate) fn nb2_f1_small(u: f64) -> f64 {
     0.5 + u
         * (-2.0 / 3.0
             + u * (0.75
@@ -1764,26 +1764,29 @@ fn nb2_f1_small(u: f64) -> f64 {
 
 /// Horner evaluation of `f_0(u) = (u - ln(1 + u)) / u^2` for `0 <= u < 1e-3`.
 #[inline]
-fn nb2_f0_small(u: f64) -> f64 {
+pub(crate) fn nb2_f0_small(u: f64) -> f64 {
     0.5 + u
         * (-1.0 / 3.0
             + u * (0.25
                 + u * (-0.2 + u * (1.0 / 6.0 + u * (-1.0 / 7.0 + u * (0.125 + u * (-1.0 / 9.0)))))))
 }
 
-/// Per-iterate precomputed scalar dispersion terms for NB2 evaluation.
-struct Nb2DispCache {
-    alpha: f64,
-    r: f64,
-    lgamma_r: f64,
-    ln_r: f64,
-    digamma_r: f64,
-    trigamma_r: f64,
+/// Per-iterate precomputed scalar dispersion terms for cancellation-free NB2 evaluation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Nb2DispCache {
+    pub(crate) alpha: f64,
+    pub(crate) r: f64,
+    pub(crate) lgamma_r: f64,
+    pub(crate) ln_r: f64,
+    pub(crate) digamma_r: f64,
+    pub(crate) trigamma_r: f64,
 }
 
 impl Nb2DispCache {
+    /// Precompute scalar gamma/digamma/trigamma dispersion terms at overdispersion `alpha > 0`.
     #[inline]
-    fn new(alpha: f64, need_grad: bool, need_hess: bool) -> Self {
+    #[must_use]
+    pub(crate) fn new(alpha: f64, need_grad: bool, need_hess: bool) -> Self {
         let r = 1.0 / alpha;
         Self {
             alpha,
@@ -1799,7 +1802,12 @@ impl Nb2DispCache {
 /// Cancellation-free evaluation of `A(y, alpha) = lgamma(y + r) - lgamma(r) - y * ln(r)`
 /// together with `dA/d(phi)` and `d^2A/d(phi)^2` where `phi = ln(alpha)`.
 #[inline]
-fn nb2_a_terms(y: f64, cache: &Nb2DispCache, need_grad: bool, need_hess: bool) -> (f64, f64, f64) {
+pub(crate) fn nb2_a_terms(
+    y: f64,
+    cache: &Nb2DispCache,
+    need_grad: bool,
+    need_hess: bool,
+) -> (f64, f64, f64) {
     if y == 0.0 || y == 1.0 {
         return (0.0, 0.0, 0.0);
     }

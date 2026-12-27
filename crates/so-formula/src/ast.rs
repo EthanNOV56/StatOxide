@@ -13,7 +13,11 @@ use serde::{Deserialize, Serialize};
 use so_core::{MissingPolicy, SoError, SoResult, TableView};
 
 use crate::matrix::{DesignMatrix, materialize_formula, validate_formula_lossless_numeric_i64};
-use crate::parser::parse_formula;
+use crate::parser::{parse_formula, parse_multi_formula};
+
+const fn default_true() -> bool {
+    true
+}
 
 /// Binary arithmetic operator inside `I(...)` or transform arguments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -216,6 +220,121 @@ impl ContrastSpec {
     }
 }
 
+/// Specification for `fixest`-style indicator/interaction factor
+/// `i(factor_var, [var], [ref=...], [keep=...], [drop=...])`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct IndicatorSpec {
+    /// Categorical/discrete grouping variable name (`factor_var`).
+    pub factor_var: String,
+    /// Optional continuous interacting variable name (`var`).
+    pub interact_var: Option<String>,
+    /// Optional omitted reference level(s) (`ref=...`).
+    #[serde(default)]
+    pub ref_levels: Vec<String>,
+    /// Optional allowlist of levels to keep (`keep=...`).
+    #[serde(default)]
+    pub keep_levels: Vec<String>,
+    /// Optional denylist of levels to drop (`drop=...`).
+    #[serde(default)]
+    pub drop_levels: Vec<String>,
+}
+
+impl IndicatorSpec {
+    /// Deterministic canonical representation used for transform keys and diagnostics.
+    #[must_use]
+    pub fn canonical_name(&self) -> String {
+        let mut parts = vec![self.factor_var.clone()];
+        if let Some(var) = &self.interact_var {
+            parts.push(var.clone());
+        }
+        if !self.ref_levels.is_empty() {
+            parts.push(format!("ref={}", format_level_arg(&self.ref_levels)));
+        }
+        if !self.keep_levels.is_empty() {
+            parts.push(format!("keep={}", format_level_arg(&self.keep_levels)));
+        }
+        if !self.drop_levels.is_empty() {
+            parts.push(format!("drop={}", format_level_arg(&self.drop_levels)));
+        }
+        format!("i({})", parts.join(", "))
+    }
+
+    /// Collect all table column names referenced by this indicator specification.
+    pub fn referenced_vars(&self, out: &mut IndexSet<String>) {
+        out.insert(self.factor_var.clone());
+        if let Some(var) = &self.interact_var {
+            out.insert(var.clone());
+        }
+    }
+}
+
+fn format_single_level(lv: &str) -> String {
+    if lv.parse::<i64>().is_ok() {
+        lv.to_owned()
+    } else {
+        format!("{lv:?}")
+    }
+}
+
+fn format_level_arg(levels: &[String]) -> String {
+    if levels.len() == 1 {
+        format_single_level(&levels[0])
+    } else {
+        let items: Vec<String> = levels.iter().map(|lv| format_single_level(lv)).collect();
+        format!("c({})", items.join(", "))
+    }
+}
+
+/// Parsed specification for `sunab(cohort, period, [ref_p = -1], [ref_c = ...], [att = false])`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SunAbSpec {
+    /// Treatment adoption cohort column name.
+    pub cohort_var: String,
+    /// Calendar period column name.
+    pub period_var: String,
+    /// Omitted reference relative period(s) `e = period - cohort` (defaults to `[-1]`).
+    pub ref_p: Vec<i64>,
+    /// Optional explicit never-treated cohort value(s) (empty means auto-detect).
+    #[serde(default)]
+    pub ref_c: Vec<i64>,
+    /// Whether to aggregate all post-treatment (`e >= 0`) effects into a single ATT.
+    #[serde(default)]
+    pub att: bool,
+}
+
+impl SunAbSpec {
+    /// Deterministic canonical representation used for transform keys and diagnostics.
+    #[must_use]
+    pub fn canonical_name(&self) -> String {
+        let mut parts = vec![self.cohort_var.clone(), self.period_var.clone()];
+        if self.ref_p.as_slice() != [-1] {
+            parts.push(format!("ref_p={}", format_i64_arg(&self.ref_p)));
+        }
+        if !self.ref_c.is_empty() {
+            parts.push(format!("ref_c={}", format_i64_arg(&self.ref_c)));
+        }
+        if self.att {
+            parts.push("att=true".to_owned());
+        }
+        format!("sunab({})", parts.join(", "))
+    }
+
+    /// Collect all table column names referenced by this `sunab` specification.
+    pub fn referenced_vars(&self, out: &mut IndexSet<String>) {
+        out.insert(self.cohort_var.clone());
+        out.insert(self.period_var.clone());
+    }
+}
+
+fn format_i64_arg(vals: &[i64]) -> String {
+    if vals.len() == 1 {
+        vals[0].to_string()
+    } else {
+        let items: Vec<String> = vals.iter().map(i64::to_string).collect();
+        format!("c({})", items.join(", "))
+    }
+}
+
 /// Atomic predictor or response factor inside a formula term.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
@@ -288,6 +407,12 @@ pub enum Factor {
         /// Difference order ($\ge 1$).
         k: usize,
     },
+    /// `fixest`-style treatment/indicator interaction
+    /// (`i(factor_var, [var], [ref=...], [keep=...], [drop=...])`).
+    Indicator(IndicatorSpec),
+    /// Sun–Abraham (2021) interaction-weighted event-study specification
+    /// (`sunab(cohort, period, [ref_p = -1], [ref_c = ...], [att = false])`).
+    SunAb(SunAbSpec),
 }
 
 impl Factor {
@@ -347,6 +472,8 @@ impl Factor {
             }
             Self::Lag { var, k } => format!("L({var}, {k})"),
             Self::Diff { var, k } => format!("D({var}, {k})"),
+            Self::Indicator(spec) => spec.canonical_name(),
+            Self::SunAb(spec) => spec.canonical_name(),
         }
     }
 
@@ -360,6 +487,8 @@ impl Factor {
                 out.insert(v.clone());
             }
             Self::Dot => {}
+            Self::Indicator(spec) => spec.referenced_vars(out),
+            Self::SunAb(spec) => spec.referenced_vars(out),
             Self::Identity(e)
             | Self::Log(e)
             | Self::Exp(e)
@@ -441,6 +570,7 @@ impl Term {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub(crate) enum FormulaExpr {
+    Empty,
     Intercept(bool),
     Atom(Factor),
     Offset(ArithExpr),
@@ -462,7 +592,7 @@ impl FormulaExpr {
     pub(crate) fn contains_dot(&self) -> bool {
         match self {
             Self::Atom(Factor::Dot) => true,
-            Self::Intercept(_) | Self::Atom(_) | Self::Offset(_) => false,
+            Self::Empty | Self::Intercept(_) | Self::Atom(_) | Self::Offset(_) => false,
             Self::RandomEffect { lhs, group, .. } => lhs.contains_dot() || group.contains_dot(),
             Self::UnaryMinus(e) | Self::Power(e, _) => e.contains_dot(),
             Self::Add(a, b)
@@ -476,7 +606,7 @@ impl FormulaExpr {
     pub(crate) fn substitute_dot(&self, dot_replacement: &FormulaExpr) -> Self {
         match self {
             Self::Atom(Factor::Dot) => dot_replacement.clone(),
-            Self::Intercept(_) | Self::Atom(_) | Self::Offset(_) => self.clone(),
+            Self::Empty | Self::Intercept(_) | Self::Atom(_) | Self::Offset(_) => self.clone(),
             Self::RandomEffect {
                 lhs,
                 group,
@@ -513,17 +643,81 @@ impl FormulaExpr {
 }
 
 /// High-dimensional fixed-effect dimension parsed from the `| fe1 + fe2` part.
+///
+/// Supports plain and interacted dimensions (`firm`, `firm:year`, `firm^year`),
+/// varying slopes with group intercept (`firm[z1, z2]`, `include_intercept = true`),
+/// and slope-only fixed effects (`firm[[z1, z2]]`, `include_intercept = false`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FixedEffectTerm {
     /// One column name (`["firm"]`) or interacted columns (`["firm", "year"]`).
     pub vars: Vec<String>,
+    /// Whether this dimension absorbs a group-level intercept (`true` for `firm` and `firm[z]`,
+    /// `false` for slope-only `firm[[z]]`).
+    #[serde(default = "default_true")]
+    pub include_intercept: bool,
+    /// Continuous varying-slope variable names attached to this dimension (empty for intercept-only FE).
+    #[serde(default)]
+    pub slope_vars: Vec<String>,
 }
 
 impl FixedEffectTerm {
-    /// Display name joined with `:`.
+    /// Construct a plain intercept-only fixed-effect dimension.
+    #[must_use]
+    pub fn intercept_only(vars: Vec<String>) -> Self {
+        Self {
+            vars,
+            include_intercept: true,
+            slope_vars: Vec::new(),
+        }
+    }
+
+    /// Construct a fixed-effect dimension with continuous varying slopes.
+    #[must_use]
+    pub fn with_slopes(
+        vars: Vec<String>,
+        include_intercept: bool,
+        slope_vars: Vec<String>,
+    ) -> Self {
+        Self {
+            vars,
+            include_intercept,
+            slope_vars,
+        }
+    }
+
+    /// Grouping dimension name joined with `:` (excluding any slope brackets).
+    #[must_use]
+    pub fn group_name(&self) -> String {
+        self.vars.join(":")
+    }
+
+    /// Return `true` if this fixed-effect dimension carries continuous varying slopes.
+    #[must_use]
+    pub fn has_slopes(&self) -> bool {
+        !self.slope_vars.is_empty()
+    }
+
+    /// Display name preserving `:` for interactions and `[...]` / `[[...]]` for slopes.
     #[must_use]
     pub fn name(&self) -> String {
-        self.vars.join(":")
+        let base = self.group_name();
+        if self.slope_vars.is_empty() {
+            base
+        } else if self.include_intercept {
+            format!("{base}[{}]", self.slope_vars.join(", "))
+        } else {
+            format!("{base}[[{}]]", self.slope_vars.join(", "))
+        }
+    }
+
+    /// Collect all grouping and slope column names referenced by this fixed-effect dimension.
+    pub fn referenced_vars(&self, out: &mut IndexSet<String>) {
+        for v in &self.vars {
+            out.insert(v.clone());
+        }
+        for s in &self.slope_vars {
+            out.insert(s.clone());
+        }
     }
 }
 
@@ -593,6 +787,21 @@ impl Formula {
         parse_formula(input)
     }
 
+    /// Lex, parse, and expand a multi-estimation `fixest`-style formula string supporting
+    /// multi-LHS (`y1 + y2 ~ ...`, `c(y1, y2) ~ ...`, `sw(y1, y2) ~ ...`) and stepwise
+    /// RHS / FE macros (`sw`, `sw0`, `csw`, `csw0`).
+    ///
+    /// Expands deterministically in `(fe_branch) × (lhs) × (rhs_branch)` Cartesian order.
+    /// Preserves `I(y1 + y2) ~ ...` as a single scalar arithmetic sum response.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::FormulaError`] on syntax errors, nested or duplicated stepwise macros,
+    /// or invalid multi-LHS expressions.
+    pub fn parse_multi(input: &str) -> SoResult<MultiFormula> {
+        parse_multi_formula(input)
+    }
+
     /// Return `true` if the formula contains a `.` wildcard requiring table-time expansion.
     #[must_use]
     pub fn contains_dot(&self) -> bool {
@@ -646,5 +855,70 @@ impl FromStr for Formula {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::parse(s)
+    }
+}
+
+/// One expanded single-model specification inside a [`MultiFormula`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MultiFormulaSpec {
+    /// Expanded single-model [`Formula`] ready for materialization and estimation.
+    pub formula: Formula,
+    /// Human-readable LHS label (e.g., `"y1"`, `"I(y1 + y2)"`, or `""` for one-sided formulas).
+    pub lhs_label: String,
+    /// Human-readable RHS stepwise branch label (e.g., `"∅"`, `"x2"`, `"x2 + x3"`, or `""`
+    /// when no RHS stepwise macro is present).
+    pub rhs_step_label: String,
+    /// Human-readable FE stepwise branch label (e.g., `"∅"`, `"f1"`, `"f1 + f2"`, or `""`
+    /// when no FE stepwise macro is present).
+    pub fe_step_label: String,
+    /// Zero-based index of the FE branch (`0..fe_step_labels.len()`).
+    pub fe_branch_idx: usize,
+    /// Zero-based index of the LHS response (`0..lhs_labels.len()`).
+    pub lhs_idx: usize,
+    /// Zero-based index of the RHS branch (`0..rhs_step_labels.len()`).
+    pub rhs_branch_idx: usize,
+}
+
+/// Parsed and expanded multi-estimation formula returned by [`Formula::parse_multi`].
+///
+/// Expands multi-LHS (`y1 + y2`, `c(y1, y2)`, `sw(y1, y2)`) and stepwise RHS/FE macros
+/// (`sw`, `sw0`, `csw`, `csw0`) in deterministic `(fe_branch) × (lhs) × (rhs_branch)`
+/// Cartesian order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MultiFormula {
+    /// Original unexpanded multi-formula source string.
+    pub raw: String,
+    /// Expanded LHS labels in order.
+    pub lhs_labels: Vec<String>,
+    /// Expanded RHS stepwise branch labels in order (`[""]` when no RHS stepwise macro).
+    pub rhs_step_labels: Vec<String>,
+    /// Expanded FE stepwise branch labels in order (`[""]` when no FE stepwise macro).
+    pub fe_step_labels: Vec<String>,
+    /// Expanded single-model specifications in `(fe_branch) × (lhs) × (rhs_branch)` order.
+    pub specs: Vec<MultiFormulaSpec>,
+}
+
+impl MultiFormula {
+    /// Number of expanded single-model specifications.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.specs.len()
+    }
+
+    /// Return `true` if this multi-formula contains zero specifications.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.specs.is_empty()
+    }
+
+    /// Borrow an iterator over the expanded [`MultiFormulaSpec`] entries.
+    pub fn iter(&self) -> std::slice::Iter<'_, MultiFormulaSpec> {
+        self.specs.iter()
+    }
+
+    /// Borrow all expanded [`Formula`] specifications in canonical Cartesian order.
+    #[must_use]
+    pub fn formulas(&self) -> Vec<&Formula> {
+        self.specs.iter().map(|s| &s.formula).collect()
     }
 }

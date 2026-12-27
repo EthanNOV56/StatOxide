@@ -24,7 +24,9 @@ use so_linalg::{
     mat_mul_t, mat_vec_mul, mat_vec_mul_into, mat_vec_update, two_sum, validate_finite_mat,
 };
 use so_optim::{IrlsConfig, IrlsModel, solve_irls};
-use so_special::{expit, lgamma, log_ndtr, log_norm_sf, logit, norm_cdf, norm_ppf};
+use so_special::{NeumaierSum, expit, lgamma, log_ndtr, log_norm_sf, logit, norm_cdf, norm_ppf};
+
+use crate::discrete::{Nb2DispCache, nb2_a_terms, nb2_f0_small, nb2_f1_small};
 
 use crate::linear::EquilibratedChol;
 use crate::utils::{
@@ -354,7 +356,7 @@ impl GlmFamily {
     /// - [`WeightKind::Analytic`] / [`WeightKind::Uniform`] / EDM `prior_weights`: precision-scaled
     ///   exponential dispersion densities invariant under $(w, \hat{\phi}) \mapsto (c w, c \hat{\phi})$.
     #[must_use]
-    pub(crate) fn log_likelihood_typed(
+    pub fn log_likelihood_typed(
         &self,
         y: &[f64],
         mu: &[f64],
@@ -529,6 +531,7 @@ impl GlmFamily {
     }
 
     /// Safe initial mean vector $\mu_0$ strictly inside the valid domain for starting IRLS.
+    #[must_use]
     pub(crate) fn initial_mu(&self, y: &[f64]) -> Vec<f64> {
         let y_mean = y.iter().sum::<f64>() / (y.len().max(1) as f64);
         match *self {
@@ -663,7 +666,8 @@ impl GlmLink {
 
     /// IRLS already has the clamped inverse link for the same linear predictor.
     #[inline]
-    fn dmu_deta_with_mean(&self, eta: f64, mean: Option<f64>) -> f64 {
+    #[must_use]
+    pub fn dmu_deta_with_mean(&self, eta: f64, mean: Option<f64>) -> f64 {
         match *self {
             Self::Identity => 1.0,
             Self::Log | Self::Power(0.0) => mean.unwrap_or_else(|| self.inv_link(eta)),
@@ -721,7 +725,7 @@ impl GlmLink {
     /// Returns [`SoError::InvalidInput`] on domain violations (e.g., $\eta = 0$ for `Inverse` or
     /// $\eta \le 0$ for `InverseSquared` / fractional `Power`) or [`SoError::NumericalInstability`]
     /// if evaluation overflows.
-    pub(crate) fn inv_link_hyperdual(&self, eta: HyperDual) -> SoResult<HyperDual> {
+    pub fn inv_link_hyperdual(&self, eta: HyperDual) -> SoResult<HyperDual> {
         let out = match *self {
             Self::Identity => eta,
             Self::Log | Self::Power(0.0) => eta.exp(),
@@ -4148,6 +4152,161 @@ fn subset_glm_config(config: &GlmConfig, kept_rows: &[usize]) -> SoResult<GlmCon
         out.time_ids = Some(kept_rows.iter().map(|&r| tids[r]).collect());
     }
     Ok(out)
+}
+
+/// Cancellation-free NB2 log-likelihood and dispersion derivatives with respect to
+/// $\phi = \ln \alpha = -\ln \theta$ ($\operatorname{Var}(Y \mid \mu) = \mu + \alpha \mu^2$).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Nb2LogLikEval {
+    /// Exact cancellation-free log-likelihood excess $\ell_{\text{NB2}}(\mu, \alpha) - \ell_{\text{Pois}}(\mu)$.
+    pub delta_ll: f64,
+    /// Total NB2 log-likelihood $\ell_{\text{NB2}}(\mu, \alpha) = \ell_{\text{Pois}}(\mu) + \Delta \ell$.
+    pub log_likelihood: f64,
+    /// First derivative $\partial \ell_{\text{NB2}} / \partial \phi$ (`0.0` when `need_derivs == false`).
+    pub d_ll_dphi: f64,
+    /// Second derivative $\partial^2 \ell_{\text{NB2}} / \partial \phi^2$ (`0.0` when `need_derivs == false`).
+    pub d2_ll_dphi2: f64,
+}
+
+/// Evaluate the weighted NB2 log-likelihood excess $\Delta \ell_{\text{NB2}-\text{Pois}}$,
+/// total log-likelihood $\ell_{\text{NB2}}(\mu, e^\phi)$, and optional first and second
+/// derivatives $(\partial \ell / \partial \phi, \partial^2 \ell / \partial \phi^2)$ at
+/// $\phi = \ln \alpha$ using cancellation-free small-count and small-$\alpha$ expansions.
+///
+/// Shared by `so-reg` discrete NB2 MLE and `so-panel` HDFE Negative Binomial profile MLE
+/// with zero duplicated special-function math.
+///
+/// # Errors
+///
+/// Returns [`SoError::InvalidInput`], [`SoError::DimensionMismatch`], or
+/// [`SoError::NonFiniteInput`] if inputs are empty, mismatched, negative, or non-finite.
+pub fn nb2_loglik_and_derivs(
+    y: &[f64],
+    mu: &[f64],
+    weights: Option<&[f64]>,
+    phi: f64,
+    need_derivs: bool,
+) -> SoResult<Nb2LogLikEval> {
+    let n = y.len();
+    if n == 0 {
+        return Err(SoError::InvalidInput(
+            "nb2_loglik_and_derivs requires non-empty slices".to_owned(),
+        ));
+    }
+    if mu.len() != n {
+        return Err(SoError::DimensionMismatch {
+            context: "nb2_loglik_and_derivs mu".to_owned(),
+            expected: n,
+            actual: mu.len(),
+        });
+    }
+    if let Some(w) = weights
+        && w.len() != n
+    {
+        return Err(SoError::DimensionMismatch {
+            context: "nb2_loglik_and_derivs weights".to_owned(),
+            expected: n,
+            actual: w.len(),
+        });
+    }
+    if !phi.is_finite() {
+        return Err(SoError::NonFiniteInput {
+            name: "phi".to_owned(),
+            index: 0,
+        });
+    }
+
+    let phi_c = phi.clamp(-40.0, 20.0);
+    let alpha = phi_c.exp();
+    let cache = Nb2DispCache::new(alpha, need_derivs, need_derivs);
+    let r = cache.r;
+
+    let mut delta_acc = NeumaierSum::new();
+    let mut pois_acc = NeumaierSum::new();
+    let mut g_acc = NeumaierSum::new();
+    let mut h_acc = NeumaierSum::new();
+
+    for i in 0..n {
+        let wi = match weights {
+            Some(w) => {
+                let v = w[i];
+                if !v.is_finite() {
+                    return Err(SoError::NonFiniteInput {
+                        name: "weights".to_owned(),
+                        index: i,
+                    });
+                }
+                if v < 0.0 {
+                    return Err(SoError::InvalidInput(format!(
+                        "nb2_loglik_and_derivs weight at index {i} must be non-negative, got {v}"
+                    )));
+                }
+                v
+            }
+            None => 1.0,
+        };
+        if wi == 0.0 {
+            continue;
+        }
+        let yi = y[i];
+        if !yi.is_finite() {
+            return Err(SoError::NonFiniteInput {
+                name: "y".to_owned(),
+                index: i,
+            });
+        }
+        if yi < 0.0 {
+            return Err(SoError::InvalidInput(format!(
+                "nb2_loglik_and_derivs response at index {i} must be non-negative, got {yi}"
+            )));
+        }
+        let raw_mu = mu[i];
+        if !raw_mu.is_finite() {
+            return Err(SoError::NonFiniteInput {
+                name: "mu".to_owned(),
+                index: i,
+            });
+        }
+        if raw_mu <= 0.0 {
+            return Err(SoError::InvalidInput(format!(
+                "nb2_loglik_and_derivs mean at index {i} must be strictly positive, got {raw_mu}"
+            )));
+        }
+
+        let mui = raw_mu.max(1e-15);
+        let u = alpha * mui;
+        let ln1p_u = u.ln_1p();
+        let (a_val, da_dphi, d2a_dphi2) = nb2_a_terms(yi, &cache, need_derivs, need_derivs);
+        let b_plus_mu = if u < 1e-3 {
+            -yi * ln1p_u + (u * mui) * nb2_f0_small(u)
+        } else {
+            -(yi + r) * ln1p_u + mui
+        };
+        delta_acc.add(wi * (a_val + b_plus_mu));
+        pois_acc.add(wi * (yi * mui.ln() - mui - lgamma(yi + 1.0)));
+
+        if need_derivs {
+            let inv_1pu = 1.0 / (1.0 + u);
+            let f1_term = if u < 1e-3 {
+                (u * mui) * nb2_f1_small(u)
+            } else {
+                r * (ln1p_u - u * inv_1pu)
+            };
+            let db_dphi = f1_term - yi * u * inv_1pu;
+            let d2b_dphi2 = -f1_term + (mui - yi) * u * (inv_1pu * inv_1pu);
+            g_acc.add(wi * (da_dphi + db_dphi));
+            h_acc.add(wi * (d2a_dphi2 + d2b_dphi2));
+        }
+    }
+
+    let delta_ll = delta_acc.sum();
+    let log_likelihood = pois_acc.sum() + delta_ll;
+    Ok(Nb2LogLikEval {
+        delta_ll,
+        log_likelihood,
+        d_ll_dphi: if need_derivs { g_acc.sum() } else { 0.0 },
+        d2_ll_dphi2: if need_derivs { h_acc.sum() } else { 0.0 },
+    })
 }
 
 #[cfg(test)]
