@@ -57,7 +57,7 @@ uv add statoxide
 
 ## Quickstart
 
-### 1. Formula Regression with Zero-Copy Arrow Tables
+### 1. Formula Regression, Exact-AD Marginal Effects &amp; `etable` (Zero-Copy Arrow)
 
 ```python
 import polars as pl
@@ -70,8 +70,12 @@ df = pl.DataFrame({
 })
 
 fit = so.reg.fit_ols_formula("y ~ x + g", df, vcov_kind="hc3")
-print(fit["coefficients"])
-print(fit["summary"])
+print(fit.coefficients)
+print(fit.summary())
+
+ame = so.post.avg_slopes(fit, df, "x")
+print(f"AME(x) = {ame.estimates[0]:.3f} (SE = {ame.std_errors[0]:.3f})")
+print(so.etable([fit], names=["OLS (HC3)"]))
 ```
 
 ### 2. Composable Multi-Stage Inference, HAC/Driscoll-Kraay, Paired BCa &amp; `EvidenceReport` (`statoxide.infer`)
