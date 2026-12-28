@@ -118,7 +118,7 @@ Verification tolerances follow [Verification & Oracles](../../architecture/verif
 | All 33 continuous distributions | `quad_adaptive` integral $= 1$, `cdf + sf == 1`, `cdf(ppf(p)) == p`, `sf(isf(q)) == q`, MC moments, SciPy / `arch` / `lifelines` / R `evd` | $\le 10^{-6}$ (quadrature / tails), $\le 10^{-10}$ (identities) |
 | All 14 discrete distributions | $\sum \mathrm{pmf} = 1$, `cdf + sf == 1`, exact `ppf` bracket invariants, MC moments, SciPy / R `stats` / `COMPoissonReg` | $\le 10^{-8}$ (PMF sums), $\le 10^{-10}$ (CDF/SF) |
 | All 8 multivariate distributions | Univariate special cases (`d=1`), `MVN` cov vs precision, `MatrixNormal == MVN(U \otimes V)`, `LkjCorr` Cholesky vs matrix + Jacobian, MC moments | $\le 10^{-12}$ (analytic identities) |
-| All 9 `Bijector` variants | `inverse(forward(z)) == z`, 4-point central FD SVD Jacobian $\ln|\det J|$, AD graph gradients vs FD | $\le 10^{-9}$ (Jacobians), $\le 10^{-10}$ (AD grads) |
+| All 9 `Bijector` variants | `inverse(forward(z)) == z`, 4-point central FD SVD Jacobian $\ln\lvert\det J\rvert$, AD graph gradients vs FD | $\le 10^{-9}$ (Jacobians), $\le 10^{-10}$ (AD grads) |
 | All 14 `ad_logprob` primitives | Exact distribution `log_pdf`/`log_pmf` parity and 4-point central FD gradients | $\le 10^{-12}$ (values), $\le 10^{-10}$ (grads) |
 
 ---

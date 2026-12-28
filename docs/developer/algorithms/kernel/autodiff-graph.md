@@ -116,10 +116,10 @@ Let $|G|$ denote the number of live compiled nodes, $p$ the number of parameters
 | :--- | :--- | :--- | :--- |
 | `forward_grad` (`Dual`) | $O(p \cdot T_f)$ | $O(p)$ | 1 output `Vec` |
 | `forward_hessian` (`HyperDual`) | $O(\frac{1}{2} p^2 \cdot T_f)$ | $O(p + p^2)$ | 1 output `Mat` |
-| `CompiledGraph::eval_value` | $O(|G|)$ (+ fused kernels) | $O(|G| + d^2)$ | **Zero** |
-| `CompiledGraph::eval_value_and_grad` | $O(|G|)$ (+ fused kernels) | $O(|G| + p + d^2)$ | **Zero** |
-| `CompiledGraph::eval_hvp` | $O(|G|)$ (~2–3x reverse pass) | $O(|G| + p + d^2)$ | **Zero** |
-| `CompiledGraph::eval_hessian` | $O(p \cdot |G|)$ | $O(|G| + p^2 + d^2)$ | Output `(grad, hess)` |
+| `CompiledGraph::eval_value` | $O(\lvert G \rvert)$ (+ fused kernels) | $O(\lvert G \rvert + d^2)$ | **Zero** |
+| `CompiledGraph::eval_value_and_grad` | $O(\lvert G \rvert)$ (+ fused kernels) | $O(\lvert G \rvert + p + d^2)$ | **Zero** |
+| `CompiledGraph::eval_hvp` | $O(\lvert G \rvert)$ (~2–3x reverse pass) | $O(\lvert G \rvert + p + d^2)$ | **Zero** |
+| `CompiledGraph::eval_hessian` | $O(p \cdot \lvert G \rvert)$ | $O(\lvert G \rvert + p^2 + d^2)$ | Output `(grad, hess)` |
 | `normal_logpdf_sum` (per step) | $O(1)$ | $O(1)$ | **Zero** |
 | `linear_normal_logpdf_sum` (per step) | $O(N p)$ | $O(1)$ | **Zero** |
 | `sym_cholesky_logdet` / `quad_form` | $O(\frac{1}{3} d^3)$ | $O(d^2)$ scratch | **Zero** |

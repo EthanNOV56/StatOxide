@@ -92,7 +92,7 @@ $$N(x) = \begin{cases} N(b_0) + N'(b_0)(x - b_0), & x < b_0, \\ \tilde{B}(x) Q_2
 
 | Stage / Operation | Time Complexity | Working Space | Notes |
 | :--- | :--- | :--- | :--- |
-| Lexing & recursive-descent parse | $O(|\mathcal{F}|)$ | $O(|\mathcal{F}|)$ | Single-pass token stream, zero external parser crate |
+| Lexing & recursive-descent parse | $O(\lvert \mathcal{F} \rvert)$ | $O(\lvert \mathcal{F} \rvert)$ | Single-pass token stream, zero external parser crate |
 | Wilkinson–Rogers expansion | $O(M \cdot d_{\max})$ | $O(M)$ | $M$ = expanded terms; early stop on power saturation |
 | `contr_poly` (Arnoldi–MGS) | $O(K^3)$ | $O(K^2)$ | $K$ = number of factor levels; avoids Vandermonde overflow |
 | `PolyState::fit` / `eval` | $O(n d)$ | $O(n)$ / $O(d)$ | Exact 3-term recurrence; $O(d)$ per new point |

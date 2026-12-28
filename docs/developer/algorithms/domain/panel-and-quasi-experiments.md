@@ -108,7 +108,7 @@ Let $X = [X_1, X_2]$, $Z = [X_1, Z_2]$, and $\hat{X} = P_Z X$ obtained via `ColP
 | `IvModel` (2SLS/LIML/GMM/CUE) | $O(n L^2 + L^3)$ (+ L-BFGS for CUE) | $O(n L + L^2)$ | Sequential |
 | `SurModel` / `ThreeSlsModel` | $O(M^2 n K + M n K^2)$ | $O(M n K + K^2)$ | LinearSpan via `so-linalg` |
 | `CallawaySantAnna` + Bootstrap | $O(M_{\text{cells}} n p^2 + B N M_{\text{cells}})$ | $O(N M_{\text{cells}})$ | Rayon `par_iter` over `SoRng::split_streams` |
-| `BorusyakImputation` | $O(I_{\text{CG}} |\Omega_0| + |\Omega_1|)$ | $O(|\Omega_0| + U_0 + T_0)$ | Sequential (matrix-free CG) |
+| `BorusyakImputation` | $O(I_{\text{CG}} \lvert \Omega_0 \rvert + \lvert \Omega_1 \rvert)$ | $O(\lvert \Omega_0 \rvert + U_0 + T_0)$ | Sequential (matrix-free CG) |
 | `SyntheticControl` / `SyntheticDid` | $O(R \cdot (N^3 + T_{\text{pre}}^3))$ | $O(N T + N^2 + T_{\text{pre}}^2)$ | Rayon `par_iter` over placebo/bootstrap draws |
 | `RddModel` / `rdd_density_test` | $O(n \log n + n q^2)$ | $O(n)$ | Sequential |
 

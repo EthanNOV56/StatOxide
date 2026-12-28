@@ -77,10 +77,10 @@ Pre-resampling weighted covariance $\hat{\Sigma}_w$ scales the systematic-resamp
 
 | Operation | Time Complexity | Memory / Allocation Behavior |
 | :--- | :--- | :--- |
-| NUTS leapfrog step (`CompiledBayesModel`) | $O(|G| + d^2)$ (`Dense`) or $O(|G| + d)$ (`Diag`/`Unit`) | **Zero heap allocations** (`EvalWorkspace` + `NutsWorkspace` reused) |
-| Exact Laplace Hessian (`eval_hessian`) | $O(d \cdot |G|)$ Forward-over-Reverse HVP | Single pre-allocated `EvalWorkspace` |
-| ADVI iteration (`MeanField` / `FullRank`) | $O(M(|G| + d))$ / $O(M(|G| + d^2))$ | Pre-allocated gradient & Adam buffers |
-| SMC stage (tempering + rejuvenation) | $O(N \log(1/\epsilon_{\text{bisect}}) + N K |G|)$ | Parallelized across chains via Rayon |
+| NUTS leapfrog step (`CompiledBayesModel`) | $O(\lvert G \rvert + d^2)$ (`Dense`) or $O(\lvert G \rvert + d)$ (`Diag`/`Unit`) | **Zero heap allocations** (`EvalWorkspace` + `NutsWorkspace` reused) |
+| Exact Laplace Hessian (`eval_hessian`) | $O(d \cdot \lvert G \rvert)$ Forward-over-Reverse HVP | Single pre-allocated `EvalWorkspace` |
+| ADVI iteration (`MeanField` / `FullRank`) | $O(M(\lvert G \rvert + d))$ / $O(M(\lvert G \rvert + d^2))$ | Pre-allocated gradient & Adam buffers |
+| SMC stage (tempering + rejuvenation) | $O(N \log(1/\epsilon_{\text{bisect}}) + N K \lvert G \rvert)$ | Parallelized across chains via Rayon |
 | Bulk / Tail ESS (`autocovariance_fft`) | $O(M N \log N)$ | FFT-backed; exact multi-chain variogram |
 | PSIS-LOO (`N` obs, `S` draws) | $O(N S \log S + N M^{3/2})$ | Shifted relative exceedances; overflow/underflow-free |
 | Bayesian Stacking (`K` models, `N` obs) | $O(T_{\text{FISTA}} (N K + K \log K))$ | Adaptive-restart FISTA + exact simplex projection |

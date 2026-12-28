@@ -31,6 +31,7 @@ def test_workspace_policy_passes_cleanly() -> None:
         cp.check_strict_lint_ratchet(cfg, REPO_ROOT),
         cp.check_diff_guard(cfg, REPO_ROOT),
         cp.check_hygiene(REPO_ROOT),
+        cp.check_markdown_math(REPO_ROOT),
     ]
     for res in checks:
         assert res.passed, f"{res.name} failed: {res.findings}"
@@ -390,3 +391,51 @@ def test_cargo_to_pep440_prerelease_mapping() -> None:
     assert cp._cargo_to_pep440("0.3.0-alpha.1") == "0.3.0a1"
     assert cp._cargo_to_pep440("0.3.0-beta.2") == "0.3.0b2"
     assert cp._cargo_to_pep440("1.0.0-rc.3") == "1.0.0rc3"
+
+
+def test_markdown_math_catches_gfm_hazards_and_skips_code_and_currency(tmp_path: Path) -> None:
+    good = tmp_path / "good.md"
+    good.write_text(
+        """\
+# Clean GFM Math
+
+- Hypergeometric ${}_1F_1, {}_2F_1$ and Unicode ₁F₁/₂F₁.
+- Pairs $S_n, Q_n$ and $L_1$ / $L_2$ and $0.5 < z < 1$.
+- Escaped dollar \\$50 and currency $100 per unit.
+
+| Metric | Complexity |
+| :--- | :--- |
+| Graph | $O(\\lvert V \\rvert + \\lvert E \\rvert)$ and $P(y \\mid x)$ and $\\|\\beta\\|_2$ |
+
+```python
+# Code blocks are ignored: $_1F_1$/$_2F_1$ and | $O(|G|)$ | and $unbalanced
+```
+
+Inline code `$_1F_1$/$_2F_1$` and `$unbalanced` are ignored.
+
+$$
+x = |G| + 1
+$$
+""",
+        encoding="utf-8",
+    )
+    assert cp.check_markdown_math(tmp_path).passed
+
+    bad = tmp_path / "bad.md"
+    bad.write_text(
+        """\
+- Leading subscript: $_1F_1$
+- Slash dollar: $S_n$/$Q_n$
+| Table pipe | $O(|G| + d^2)$ |
+- Unbalanced: $x + y
+""",
+        encoding="utf-8",
+    )
+    res = cp.check_markdown_math(tmp_path)
+    assert not res.passed
+    joined = "\n".join(res.findings)
+    assert "[leading-subscript]" in joined
+    assert "[slash-dollar]" in joined
+    assert "[table-pipe]" in joined
+    assert "[unbalanced-dollar]" in joined
+    assert "good.md" not in joined

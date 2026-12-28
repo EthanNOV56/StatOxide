@@ -93,13 +93,13 @@ Across $S > 1$ repetitions, Chernozhukov et al. (2018) Eq. 3.10 aggregates $\til
 
 | Component | Time Complexity | Memory Profile | Parallelism |
 | :--- | :--- | :--- | :--- |
-| Bayes-Ball `is_d_separated` | $O(|V| + |E|)$ | $O(|V|)$ | Sequential |
-| Shpitser–Pearl `ID` | Polynomial in $|V|$ per c-component split | $O(|V|^2)$ | Sequential |
+| Bayes-Ball `is_d_separated` | $O(\lvert V \rvert + \lvert E \rvert)$ | $O(\lvert V \rvert)$ | Sequential |
+| Shpitser–Pearl `ID` | Polynomial in $\lvert V \rvert$ per c-component split | $O(\lvert V \rvert^2)$ | Sequential |
 | Refuters ($B$ sims) | $O(B \cdot T_{\text{est}})$ | $O(B + n p)$ | Rayon `par_iter` over draws |
 | Matching (Mahalanobis + AI SE) | $O(n^2 p^2)$ | $O(n p + p^2)$ | Rayon `par_iter` over units |
 | DoubleML ($S$ reps, $K$ folds) | $O(S \cdot K \cdot T_{\text{nuisance}})$ | $O(n p)$ | Rayon `par_iter` over folds |
 | Multiplier Bootstrap ($B, K, n$) | $O(B \cdot K \cdot n)$ | $O(B K + K n)$ | Rayon `par_iter` over draws |
-| Exact `PolicyTree` (depth $d \le 3$) | $O((p B)^{d-1} \cdot p(|I| + B))$ (pruned by UB) | $O(n p)$ | Rayon `par_iter` over root features |
+| Exact `PolicyTree` (depth $d \le 3$) | $O((p B)^{d-1} \cdot p(\lvert I \rvert + B))$ (pruned by UB) | $O(n p)$ | Rayon `par_iter` over root features |
 
 ---
 

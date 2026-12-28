@@ -24,7 +24,7 @@
    - Exact Reticular Action Model (RAM) engine $\Sigma(\theta) = F(I - A)^{-1} S (I - A)^{-\top} F^\top$ supporting arbitrary CFA, path analysis, mediation, and latent-variable SEM.
    - Four discrepancy estimators (`Ml`, `Gls`, `Uls`, `Dwls`) with exact analytical matrix-calculus gradients optimized by `so_optim::minimize_lbfgs_b`.
    - `Expected` Fisher Information, `Observed` Hessian Information, and **Satorra–Bentler (1994)** `Robust` scaled $\chi^2$ and sandwich standard errors from raw data.
-   - Full `lavaan`-grade fit indices ($\chi^2$, df, p-value, baseline $\chi^2_0$/$\text{df}_0$, CFI, TLI, RMSEA with exact 90% noncentral $\chi^2$ CI, SRMR, log-likelihood, AIC, BIC), completely standardized estimates (`std_all`), and 1-df Lagrange Multiplier **Modification Indices** (MI & EPC).
+   - Full `lavaan`-grade fit indices ($\chi^2$, df, p-value, baseline $\chi^2_0$ / $\text{df}_0$, CFI, TLI, RMSEA with exact 90% noncentral $\chi^2$ CI, SRMR, log-likelihood, AIC, BIC), completely standardized estimates (`std_all`), and 1-df Lagrange Multiplier **Modification Indices** (MI & EPC).
 3. **Multivariate Inference, Discriminant Analysis, GMM & High-Dimensional Covariance (`inference`)** —
    - `hotelling_t2_1samp` and `hotelling_t2_2samp` with exact $F$-distribution p-values.
    - `manova`: One-way MANOVA solving the symmetric whitened eigenproblem $L_E^{-1} H L_E^{-\top}$ and reporting Pillai's Trace, Wilks' $\Lambda$, Hotelling–Lawley Trace, and Roy's Largest Root with exact/Rao $F$-tests.
@@ -108,5 +108,5 @@ Following [Verification & Oracles](../../architecture/verification-and-oracles.m
 | PCA, PPCA, SparsePCA, EFA, CCA | `scikit-learn` (`PCA`, `FactorAnalysis`, `SparsePCA`), R `stats::factanal`, `psych::fa`, `CCP::p.asym` | $\le 10^{-10}$ on PCA/PPCA/CCA; $\le 10^{-5}$ on EFA ML loadings, uniquenesses & Bartlett $\chi^2$ |
 | Structural Equation Modeling (SEM) | R `lavaan` (`cfa`, `sem`, `modindices`), `semopy` | $\le 10^{-5}$ on ML parameter estimates, CFI/TLI/RMSEA (90% CI)/SRMR, Satorra–Bentler scaled $\chi^2$, and MIs |
 | MANOVA, Box's M, Mardia, HZ, GMM, Shrinkage, Glasso | R `stats::summary.manova`, `biotools::boxM`, `MVN::mvn`, `scikit-learn` (`GaussianMixture`, `LedoitWolf`, `OAS`, `GraphicalLasso`) | $\le 10^{-10}$ on MANOVA/Box's M/Mardia/HZ/Ledoit–Wolf/OAS; exact BIC/ICL parity on GMM & support/gap parity on Glasso |
-| Elliptical, Archimedean & Vine Copulas | R `VineCopula` (`BiCopPDF`, `BiCopHfunc`, `BiCopPar2Tau`, `RVineStructureSelect`, `RVineLogLik`, `RVineSim`) | $\le 10^{-11}$ on bivariate densities, $h$/$h^{-1}$, analytical $\tau$ & tail dependence; joint vine log-likelihood parity |
+| Elliptical, Archimedean & Vine Copulas | R `VineCopula` (`BiCopPDF`, `BiCopHfunc`, `BiCopPar2Tau`, `RVineStructureSelect`, `RVineLogLik`, `RVineSim`) | $\le 10^{-11}$ on bivariate densities, $h$ / $h^{-1}$, analytical $\tau$ & tail dependence; joint vine log-likelihood parity |
 | EVT (GEV, GPD, Return Levels, Hill, Pickands) | R `ismev` (`gev.fit`, `gpd.fit`, `gev.prof`), `extRemes`, `lmom`, `evir` | $\le 10^{-6}$ on GEV/GPD MLE & PWM parameters, return levels, profile CIs, Hill & Pickands |

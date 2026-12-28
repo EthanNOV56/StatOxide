@@ -113,7 +113,7 @@ using `ColPivQrSolver`, keeping condition number $\kappa_2(W^{1/2} X)$ instead o
 | `minimize_trust_region_ncg` | $O(k_{\text{cg}} \cdot \text{HVP})$ | $O(n)$ (or $O(n^2)$ dense $H$) | Cached $H$ once per outer step |
 | `minimize_levenberg_marquardt` | $O((m + p) p^2)$ | $O((m + p) p)$ | Pre-allocated augmented QR matrix |
 | `solve_irls` | $O((n + p) p^2)$ | $O((n + p) p)$ | Pre-allocated weighted QR buffer |
-| `solve_elastic_net_cd` | $O(n |\mathcal{A}|)$ active sweep | $O(n + p)$ | **Zero** inside active sweep |
+| `solve_elastic_net_cd` | $O(n \lvert \mathcal{A} \rvert)$ active sweep | $O(n + p)$ | **Zero** inside active sweep |
 | `minimize_fista` | $O(n)$ + prox | $O(n)$ | **Zero** inside loop |
 | `solve_lp` | $O(m^2 n + m^3)$ | $O(m^2 + n)$ | Reused factor for pred + corr |
 | `solve_quantile_lp` | $O(n p^2 + p^3)$ | $O(n + p^2)$ | Zero $n \times n$ matrices; reused $p \times p$ Cholesky |

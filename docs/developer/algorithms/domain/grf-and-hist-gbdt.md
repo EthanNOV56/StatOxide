@@ -84,7 +84,7 @@ gives the debiased half-sample variance estimator $\widehat{\operatorname{Var}}(
 | :--- | :--- | :--- | :--- |
 | `RidgeLearner` (SVD GCV) | $O(n p \min(n, p) + K n \min(n, p))$ | $O(n p)$ | `LinearSpan` BLAS-3 internals |
 | `ElasticNetLearner` / `PenalizedLogitLearner` CV | $O(K_{\text{folds}} K_\lambda n p \cdot I_{\text{CD}})$ | $O(n p)$ | Rayon `par_iter` over CV folds / $\lambda$ grid |
-| `DecisionTree` (Exact CART) | $O(p \cdot n \log^2 n)$ | $O(n p + |\text{nodes}|)$ | Sequential per tree (`arborsum-forest`) |
+| `DecisionTree` (Exact CART) | $O(p \cdot n \log^2 n)$ | $O(n p + \lvert \text{nodes} \rvert)$ | Sequential per tree (`arborsum-forest`) |
 | `RandomForest` / `Grf*Forest` ($B$ trees) | $O(B \cdot \text{mtry} \cdot s \log^2 s)$ | $O(n p + B \cdot s)$ | `arborsum-forest` / Rayon `par_iter` across trees & queries |
 | `HistGbdt` ($T$ trees, $L$ leaves, $M$ bins) | $O(T \cdot L \cdot p \cdot (\frac{n}{L} + M))$ (histogram subtraction in `arborsum-gbdt`) | Quantized bins and, for subsets or unsupported strides, $O(n p)$ additional storage | `arborsum` deterministic thread pool (1 thread inside Rayon workers) |
 

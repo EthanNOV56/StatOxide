@@ -2,7 +2,7 @@
 """Workspace policy guard for StatOxide.
 
 Standard checks (rustfmt, clippy, cargo-deny, ruff, pytest) run directly via
-justfile and CI. This script enforces the five workspace-specific invariants
+justfile and CI. This script enforces the six workspace-specific invariants
 that standard tools do not provide out of the box:
 
   1. arch                - Acyclic 3-tier crate DAG (`kernel <= domain <= surface`),
@@ -11,6 +11,7 @@ that standard tools do not provide out of the box:
   3. strict-lint-ratchet - Crate-root strict lint lock (`#![deny(...)]` / `cfg_attr(not(test))`)
   4. diff-guard          - Block newly added panics/unwraps/unsafe and bare `#[allow(...)]`
   5. hygiene             - SemVer/PEP-440 version parity, OSS desensitization, secrets & doc links
+  6. markdown-math       - GFM Markdown inline-math safety across tracked `.md` files
 
 Usage:
     python3 tools/check_policy.py
@@ -115,6 +116,18 @@ FORBIDDEN_TRACKED_PATH_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 RE_FENCED_CODE = re.compile(r"```.*?```|~~~.*?~~~", re.DOTALL)
 RE_INLINE_CODE = re.compile(r"`[^`\n]+`")
 RE_MD_LINK = re.compile(r'(?:\]\(|href=")([^)"#]+)')
+RE_MD_FENCE = re.compile(r"^\s*(?:>\s*)*(`{3,}|~{3,})(.*)$")
+RE_MD_INLINE_CODE = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1")
+RE_MD_ESCAPED_DOLLAR = re.compile(r"(?<!\\)((?:\\\\)*)\\\$")
+RE_MD_DISPLAY_MATH = re.compile(r"\$\$.*?\$\$")
+RE_MD_INLINE_MATH = re.compile(r"(?<!\$)\$(?!\$|\s)([^$\n]+?)(?<!\s)\$(?!\$)")
+RE_MD_LEADING_SUBSCRIPT = re.compile(r"(?<!\$)\$_")
+RE_MD_SLASH_DOLLAR = re.compile(r"\$/\$")
+RE_MD_UNESCAPED_PIPE = re.compile(r"(?<!\\)(?:\\\\)*\|")
+RE_MD_CURRENCY = re.compile(
+    r"(?<![A-Za-z0-9_\\])\$\d[\d,]*(?:\.\d+)?(?:[KMBkmb])?"
+    r"(?=(?:\s+(?![+\-*/=<>^\\])|[,.;:!?)/]|$))"
+)
 
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("private-key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
@@ -750,6 +763,126 @@ def check_hygiene(repo_root: Path = REPO_ROOT) -> CheckResult:
     )
 
 
+def scan_markdown_math(text: str, rel: str) -> list[str]:
+    """Scan one Markdown file for GFM inline-math rendering hazards."""
+    findings: list[str] = []
+    fence: tuple[str, int] | None = None
+    in_display_math = False
+
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        m_fence = RE_MD_FENCE.match(raw_line)
+        if m_fence:
+            marker, rest = m_fence.group(1), m_fence.group(2)
+            if fence is None:
+                fence = (marker[0], len(marker))
+                continue
+            if marker[0] == fence[0] and len(marker) >= fence[1] and not rest.strip():
+                fence = None
+                continue
+        if fence is not None:
+            continue
+
+        line = RE_MD_INLINE_CODE.sub("", raw_line)
+        line = RE_MD_ESCAPED_DOLLAR.sub(r"\1", line)
+
+        is_table_row = raw_line.lstrip().startswith("|")
+        if is_table_row and not in_display_math:
+            for m_dd in RE_MD_DISPLAY_MATH.finditer(line):
+                if RE_MD_UNESCAPED_PIPE.search(m_dd.group(0)):
+                    findings.append(
+                        f"{rel}:{lineno}: GFM math hazard [table-pipe] unescaped `|` inside "
+                        f"display math `{m_dd.group(0)}` on table row "
+                        r"(use `\mid`, `\|`, or `\lvert`/`\rvert`)"
+                    )
+
+        no_dd = RE_MD_DISPLAY_MATH.sub("", line)
+        if in_display_math:
+            if "$$" in no_dd:
+                in_display_math = False
+                no_dd = no_dd.split("$$", 1)[1]
+            else:
+                continue
+        elif "$$" in no_dd:
+            in_display_math = True
+            no_dd = no_dd.split("$$", 1)[0]
+
+        if RE_MD_LEADING_SUBSCRIPT.search(no_dd):
+            findings.append(
+                f"{rel}:{lineno}: GFM math hazard [leading-subscript] `$_` breaks underscore "
+                r"emphasis (use `${}_...$` or Unicode subscript)"
+            )
+
+        if RE_MD_SLASH_DOLLAR.search(no_dd):
+            findings.append(
+                f"{rel}:{lineno}: GFM math hazard [slash-dollar] `$/$` breaks inline math "
+                "boundaries (use `$a, b$` or `$a$ / $b$`)"
+            )
+
+        if is_table_row:
+            for m_math in RE_MD_INLINE_MATH.finditer(no_dd):
+                if RE_MD_UNESCAPED_PIPE.search(m_math.group(1)):
+                    findings.append(
+                        f"{rel}:{lineno}: GFM math hazard [table-pipe] unescaped `|` inside "
+                        f"inline math `{m_math.group(0)}` on table row "
+                        r"(use `\mid`, `\|`, or `\lvert`/`\rvert`)"
+                    )
+
+        if no_dd.count("$") % 2 == 1:
+            rem = RE_MD_INLINE_MATH.sub("", no_dd)
+            rem = RE_MD_CURRENCY.sub("", rem)
+            if rem.count("$") % 2 == 1:
+                findings.append(
+                    f"{rel}:{lineno}: GFM math hazard [unbalanced-dollar] odd number of "
+                    "unescaped `$` delimiters on line"
+                )
+
+    return findings
+
+
+def check_markdown_math(repo_root: Path = REPO_ROOT) -> CheckResult:
+    """Enforce GFM-safe Markdown inline-math syntax across all tracked `.md` files."""
+    t0 = time.monotonic()
+    findings: list[str] = []
+    md_files: list[Path] = []
+
+    if (repo_root / ".git").exists():
+        tracked = run_cmd(["git", "ls-files", "*.md"], cwd=repo_root)
+        if tracked.returncode == 0:
+            for line in tracked.stdout.splitlines():
+                rel = line.strip()
+                if not rel:
+                    continue
+                p = repo_root / rel
+                if p.is_file():
+                    md_files.append(p)
+    if not md_files:
+        for p in sorted(repo_root.rglob("*.md")):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(repo_root).as_posix()
+            if rel.startswith((".git/", "target/", "py-statoxide/.venv/", "benches/.venv/")):
+                continue
+            md_files.append(p)
+
+    for p in md_files:
+        try:
+            text = p.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        rel = p.relative_to(repo_root).as_posix()
+        findings.extend(scan_markdown_math(text, rel))
+
+    return CheckResult(
+        "markdown-math",
+        not findings,
+        time.monotonic() - t0,
+        f"scanned {len(md_files)} markdown file(s): 0 GFM math hazards"
+        if not findings
+        else f"{len(findings)} GFM markdown math violation(s)",
+        findings,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Workspace policy guard for StatOxide.")
     parser.add_argument("--diff", action="store_true", help="Run only git diff-guard")
@@ -766,6 +899,7 @@ def main(argv: list[str] | None = None) -> int:
             check_strict_lint_ratchet(cfg, REPO_ROOT),
             check_diff_guard(cfg, REPO_ROOT, args.base),
             check_hygiene(REPO_ROOT),
+            check_markdown_math(REPO_ROOT),
         ]
     )
 

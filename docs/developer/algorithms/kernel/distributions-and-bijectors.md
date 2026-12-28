@@ -69,7 +69,7 @@ achieving $< 10^{-25}$ seam error across $\xi = 0$. For GEV skewness and excess 
 
 ### 2.6 Unconstrained Parameter Bijectors & Exact Jacobians
 
-| Bijector | Forward Map $x = T(z)$ | Exact $\ln |\det J_T(z)|$ | Stability Safeguard |
+| Bijector | Forward Map $x = T(z)$ | Exact $\ln \lvert \det J_T(z) \rvert$ | Stability Safeguard |
 | :--- | :--- | :--- | :--- |
 | `Interval { low, high }` | $a + (b - a)\operatorname{expit}(z)$ | $\ln(b - a) - \operatorname{softplus}(z) - \operatorname{softplus}(-z)$ | Inverse uses $\ln(x - a) - \ln(b - x)$ |
 | `Ordered` | $x_0 = z_0,\ x_k = x_{k-1} + e^{z_k}$ | $\sum_{k=1}^{K-1} z_k$ | Lower-triangular Jacobian |
@@ -88,7 +88,7 @@ achieving $< 10^{-25}$ seam error across $\xi = 0$. For GEV skewness and excess 
 | `Wishart` / `InverseWishart` `log_pdf_mat` & `sample_mat` | $O(d^3)$ | Matrix-sized temporaries only |
 | `LkjCorr::sample_cholesky` / `log_pdf_cholesky` | $O(d^2)$ | One $d \times d$ matrix |
 | `MatrixNormal::log_pdf_mat` & `sample_mat` | $O(n^2 p + n p^2)$ | Zero $np \times np$ Kronecker allocation |
-| `ad_logprob` + `Bijector::forward_and_log_det_vars` | Build once $O(|G|)$; hot eval $O(|G|)$ | Zero heap allocation during compiled evaluation |
+| `ad_logprob` + `Bijector::forward_and_log_det_vars` | Build once $O(\lvert G \rvert)$; hot eval $O(\lvert G \rvert)$ | Zero heap allocation during compiled evaluation |
 
 ---
 

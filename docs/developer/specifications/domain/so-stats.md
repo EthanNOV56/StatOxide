@@ -118,7 +118,7 @@ Verification tolerances follow [Verification & Oracles](../../architecture/verif
 
 | Module | Authoritative Reference Oracles | Target Tolerance |
 | :--- | :--- | :--- |
-| `descriptive` | NumPy `quantile(method=...)`, R `quantile(type=1..9)`, SciPy `skew`/`kurtosis`/`rankdata`/`trim_mean`, R `robustbase::Sn`/`Qn`, `MASS::huber` | $\le 10^{-12}$ (moments/quantiles), $\le 10^{-6}$ ($S_n$/$Q_n$/Huber) |
+| `descriptive` | NumPy `quantile(method=...)`, R `quantile(type=1..9)`, SciPy `skew`/`kurtosis`/`rankdata`/`trim_mean`, R `robustbase::Sn`/`Qn`, `MASS::huber` | $\le 10^{-12}$ (moments/quantiles), $\le 10^{-6}$ ($S_n, Q_n$, Huber) |
 | `correlation` | SciPy `pearsonr`/`spearmanr`/`kendalltau`, R `energy::dcor`/`bcdcor`, `pingouin.partial_corr` | $\le 10^{-11}$ (coefficients), $\le 10^{-8}$ (p-values) |
 | `parametric` | SciPy `ttest_*`/`levene`/`bartlett`/`fligner`/`shapiro`/`jarque_bera`/`normaltest`/`kstest`/`ks_2samp`/`cramervonmises`/`f_oneway`/`tukey_hsd`, R `shapiro.test`/`oneway.test`/`ptukey`, `nortest::ad.test` | $\le 10^{-10}$ (statistics), $\le 10^{-5}$ (AS R94 / AD / Studentized range p-values) |
 | `nonparametric` | SciPy `mannwhitneyu`/`wilcoxon`/`kruskal`/`friedmanchisquare`/`brunnermunzel`/`median_test`/`chisquare`/`chi2_contingency`/`fisher_exact`/`binomtest`, `statsmodels` `mcnemar`/`cochrans_q` | $\le 10^{-11}$ (exact DP / hypergeometric / binomial), $\le 10^{-8}$ (asymptotic) |
