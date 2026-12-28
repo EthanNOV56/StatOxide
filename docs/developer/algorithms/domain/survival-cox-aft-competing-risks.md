@@ -25,12 +25,12 @@ At ties between failures and censoring at the same timestamp $t_j$, failures occ
 At sorted unique times $t_1 < \dots < t_m$ with weighted risk-set mass $n_j = \sum_{T_i \ge t_j} w_i$ (accumulated via reverse `NeumaierSum`) and event mass $d_j = \sum_{T_i = t_j, \delta_i = 1} w_i$:
 
 - **Product-limit survival & Greenwood variance:**
-  $$\ln \hat{S}(t_j) = \sum_{k \le j} \ln\!\left(1 - \frac{d_k}{n_k}\right), \qquad G_j = \sum_{k \le j,\, d_k < n_k} \frac{d_k}{n_k (n_k - d_k)}, \qquad \widehat{\operatorname{Var}}(\hat{S}(t_j)) = \hat{S}(t_j)^2 G_j.$$
+  $$\ln \hat{S}(t_j) = \sum_{k \le j} \ln\!\left(1 - \frac{d_k}{n_k}\right), \qquad G_j = \sum_{k \le j,\, d_k < n_k} \frac{d_k}{n_k (n_k - d_k)}, \qquad \widehat{\mathrm{Var}}(\hat{S}(t_j)) = \hat{S}(t_j)^2 G_j.$$
   Using `ln_1p(-d_k / n_k)` avoids precision loss when $d_k \ll n_k$, and explicit tracking of $d_k = n_k$ yields exact $\hat{S}(t_j) = 0$ with zero variance.
 - **Complementary log-log CI:** Applying the delta method to $g(S) = \ln(-\ln S)$ yields $\mathrm{SE}_{\mathrm{ll}} = \sqrt{G_j} / |\ln \hat{S}(t_j)|$ and bounds
   $$\bigl[L_j, U_j\bigr] = \left[\exp\!\bigl((\ln \hat{S}_j) e^{+z \mathrm{SE}_{\mathrm{ll}}}\bigr),\; \exp\!\bigl((\ln \hat{S}_j) e^{-z \mathrm{SE}_{\mathrm{ll}}}\bigr)\right] \subset [0, 1].$$
-- **Restricted Mean Survival Time (RMST):** Integrating $\widehat{\mathrm{RMST}}(\tau) = \int_0^\tau \hat{S}(t)\,dt$ and applying $\operatorname{Cov}(\hat{S}(u), \hat{S}(v)) = \hat{S}(u)\hat{S}(v) G(\min(u, v))$ gives the exact Greenwood RMST variance via suffix areas $A_j = \int_{t_j}^\tau \hat{S}(u)\,du$:
-  $$\widehat{\operatorname{Var}}\!\bigl(\widehat{\mathrm{RMST}}(\tau)\bigr) = \sum_{t_j < \tau,\, d_j > 0,\, n_j > d_j} A_j^2 \frac{d_j}{n_j (n_j - d_j)}.$$
+- **Restricted Mean Survival Time (RMST):** Integrating $\widehat{\mathrm{RMST}}(\tau) = \int_0^\tau \hat{S}(t)\,dt$ and applying $\mathrm{Cov}(\hat{S}(u), \hat{S}(v)) = \hat{S}(u)\hat{S}(v) G(\min(u, v))$ gives the exact Greenwood RMST variance via suffix areas $A_j = \int_{t_j}^\tau \hat{S}(u)\,du$:
+  $$\widehat{\mathrm{Var}}\!\bigl(\widehat{\mathrm{RMST}}(\tau)\bigr) = \sum_{t_j < \tau,\, d_j > 0,\, n_j > d_j} A_j^2 \frac{d_j}{n_j (n_j - d_j)}.$$
 - **Tie-adjusted Fleming–Harrington:** For $m_j$ tied event records at $t_j$ with mean event weight $\bar{w}_j = d_j / m_j$, the cancellation-free denominator $(n_j - d_j) + \frac{m_j - l}{m_j} d_j$ yields
   $$\Delta \hat{H}_{\mathrm{FH}}(t_j) = \sum_{l=0}^{m_j - 1} \frac{\bar{w}_j}{(n_j - d_j) + \frac{m_j - l}{m_j} d_j},$$
   reducing identically to $\sum_{l=0}^{d_j - 1} \frac{1}{n_j - l}$ (R `survfit(type = "fh")`) for unweighted data and identically to Nelson–Aalen when untied.
@@ -49,7 +49,7 @@ Covariates are centered internally as $\tilde{x}_i = x_i - \bar{x}$ (invariantly
 
 - **Cancellation-free Efron ties:** Separating strictly-after-event risk mass $S_{\mathrm{after}}^{(r)}$ from tied-event mass $D^{(r)}$ rewrites each sub-step denominator as $A_l = S_{\mathrm{after}}^{(0)} + \frac{m_j - l}{m_j} D^{(0)} > 0$, eliminating subtraction cancellation when $D_j = R_j$ at the final risk set.
 - **Overflow-free Kalbfleisch–Prentice `Exact` ties:** For $d = |D_j| \ge 2$ tied failures out of risk set $R_j$, the conditional logistic denominator is the $d$-th elementary symmetric polynomial $e_d(\{e^{\tilde{\eta}_k}\}_{k \in R_j})$. Adding risk-set member $k$ updates the DP states $(\ln Z_m, \mu_m, \Sigma_m)$ via a two-component mixture with probability $q = \exp(\tilde{\eta}_k + \ln Z_{m-1} - \ln Z_m^{\mathrm{new}}) \in [0, 1]$ and $\delta = (\mu_{m-1} + \tilde{x}_k) - \mu_m$:
-  $$\ln Z_m^{\mathrm{new}} = \operatorname{logaddexp}(\ln Z_m, \tilde{\eta}_k + \ln Z_{m-1}),$$
+  $$\ln Z_m^{\mathrm{new}} = \mathrm{logaddexp}(\ln Z_m, \tilde{\eta}_k + \ln Z_{m-1}),$$
   $$\mu_m^{\mathrm{new}} = \mu_m + q \delta, \qquad \Sigma_m^{\mathrm{new}} = (1 - q)\Sigma_m + q \Sigma_{m-1} + q(1 - q)\delta\delta^\top.$$
   This guarantees overflow-free log-probabilities, exact first and second derivatives, and positive-semidefinite observed information $\Sigma_d \succeq 0$ at every step.
 - **Exact $L_1$ / $L_2$ Proximal Newton:** For $\lambda_1 = \lambda \alpha_{\ell_1} > 0$, each outer step forms the local quadratic approximation with Hessian $H_s = I(\beta^{(k)}) + \lambda_2 I_p$, solves the $p$-dimensional convex Lasso subproblem via cyclic coordinate-descent soft-thresholding, and executes safeguarded step-halving line search on $\ell(\beta) - \frac{\lambda_2}{2}\|\beta\|_2^2 - \lambda_1 \|\beta\|_1$.

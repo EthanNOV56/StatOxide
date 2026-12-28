@@ -154,7 +154,7 @@ Standard happy-path unit tests rarely catch catastrophic cancellation, dynamic-r
 
 - **Crates:** `so-reg`, `so-optim`
 - **Mathematical hazards:**
-  1. In SVD-based Ridge regression $\hat\beta(\lambda) = V \operatorname{diag}\!\left(\frac{\sigma_j}{\sigma_j^2 + \lambda}\right) U^\top y$, retaining numerical-zero singular values ($\sigma_j \approx 10^{-16}\sigma_{\max}$) causes $\sigma_j / (\sigma_j^2 + \lambda)$ to explode to $\sim 10^{14}$ as $\lambda \to 0^+$ on rank-deficient designs.
+  1. In SVD-based Ridge regression $\hat\beta(\lambda) = V \mathrm{diag}\!\left(\frac{\sigma_j}{\sigma_j^2 + \lambda}\right) U^\top y$, retaining numerical-zero singular values ($\sigma_j \approx 10^{-16}\sigma_{\max}$) causes $\sigma_j / (\sigma_j^2 + \lambda)$ to explode to $\sim 10^{14}$ as $\lambda \to 0^+$ on rank-deficient designs.
   2. Running cross-validated ElasticNet or Ridge grids from raw $n \times p$ matrices when $n \gg p$ repeatedly scans $O(np)$ observations per `(fold, lambda)` instead of operating on $O(p^2)$ sufficient statistics.
 - **StatOxide contract:**
   - `RidgeModel` applies continuous SVD rank truncation across all $\lambda \ge 0$ alongside accurate two-part centering, eliminating the $\lambda = 0$ collinearity blow-up while preserving smooth convergence as $\lambda \to 0^+$.

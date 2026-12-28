@@ -45,8 +45,8 @@ $$q_0 = \frac{a_0}{b_0}, \qquad q_1 = \frac{a_1 - q_0 b_1}{b_0}, \qquad q_2 = \f
 Naively differentiating statistical functions produces catastrophic cancellation or $0/0$ in tails reached during MCMC warm-up or MLE line searches:
 
 1. **Inverse Mills Ratio $\frac{d}{dx}\ln \Phi(x) = \phi(x) / \Phi(x)$:**
-   For $x < -38$, both $\phi(x)$ and $\Phi(x)$ underflow IEEE-754 `f64` subnormals to `0.0`, producing `0.0 / 0.0 = NaN`. Using $\Phi(x) = \frac{1}{2} e^{-x^2/2} \operatorname{erfcx}(-x / \sqrt{2})$, the Gaussian factor $e^{-x^2/2}$ cancels analytically:
-   $$r(x) = \frac{\phi(x)}{\Phi(x)} = \frac{\sqrt{2 / \pi}}{\operatorname{erfcx}(-x / \sqrt{2})} \qquad (x < 0).$$
+   For $x < -38$, both $\phi(x)$ and $\Phi(x)$ underflow IEEE-754 `f64` subnormals to `0.0`, producing `0.0 / 0.0 = NaN`. Using $\Phi(x) = \frac{1}{2} e^{-x^2/2} \mathrm{erfcx}(-x / \sqrt{2})$, the Gaussian factor $e^{-x^2/2}$ cancels analytically:
+   $$r(x) = \frac{\phi(x)}{\Phi(x)} = \frac{\sqrt{2 / \pi}}{\mathrm{erfcx}(-x / \sqrt{2})} \qquad (x < 0).$$
    Because `so_special::erfcx` evaluates Laplace's continued fraction for large positive arguments, $r(x)$ remains finite and accurate to 14–15 digits even at $x = -10^6$. For $x \ge 0$, $\Phi(x) \in [0.5, 1]$ never underflows, so $\phi(x) / \Phi(x)$ is evaluated directly.
 
 2. **Second Derivative of $\ln \Phi(x)$:**
@@ -55,11 +55,11 @@ Naively differentiating statistical functions produces catastrophic cancellation
    whose truncation error at $t = 100$ is $\approx 6 \times 10^{-17} < \varepsilon_{\text{mach}}$.
 
 3. **Saturated Sigmoid & Hyperbolic Tangent Derivatives:**
-   - For `expit(x)`, writing $p'(x) = \operatorname{expit}(x)\operatorname{expit}(-x)$ and $p''(x) = p q (q - p)$ with $q = \operatorname{expit}(-x)$ avoids rounding $1 - p$ to `0.0` when $x > 37$.
-   - For `tanh(x)`, computing $\operatorname{sech}^2(x) = 1 / \cosh^2(x)$ when $|x| > 1$ retains full precision out to $|x| \approx 350$ instead of saturating $1 - \tanh^2(x)$ to `0.0` at $|x| \approx 20$.
+   - For `expit(x)`, writing $p'(x) = \mathrm{expit}(x)\mathrm{expit}(-x)$ and $p''(x) = p q (q - p)$ with $q = \mathrm{expit}(-x)$ avoids rounding $1 - p$ to `0.0` when $x > 37$.
+   - For `tanh(x)`, computing $\mathrm{sech}^2(x) = 1 / \cosh^2(x)$ when $|x| > 1$ retains full precision out to $|x| \approx 350$ instead of saturating $1 - \tanh^2(x)$ to `0.0` at $|x| \approx 20$.
 
 4. **Log-Sum-Exp Adjoint:**
-   Because $y = \operatorname{logsumexp}(x) \ge \max_i x_i$, the reverse-mode adjoint weights satisfy $\operatorname{softmax}_i(x) = \exp(x_i - y) \in [0, 1]$ with zero overflow and zero auxiliary scratch storage. In `Dual` arithmetic, $(x_i - y).\exp()$ automatically carries the exact softmax Jacobian $\operatorname{softmax}_i(\dot{x}_i - \sum_j \operatorname{softmax}_j \dot{x}_j)$.
+   Because $y = \mathrm{logsumexp}(x) \ge \max_i x_i$, the reverse-mode adjoint weights satisfy $\mathrm{softmax}_i(x) = \exp(x_i - y) \in [0, 1]$ with zero overflow and zero auxiliary scratch storage. In `Dual` arithmetic, $(x_i - y).\exp()$ automatically carries the exact softmax Jacobian $\mathrm{softmax}_i(\dot{x}_i - \sum_j \mathrm{softmax}_j \dot{x}_j)$.
 
 ### 2.3 Static Compiled Graph vs. Dynamic Wengert Tape
 
@@ -80,7 +80,7 @@ Constructing scalar AD nodes per observation for $N = 100{,}000$ data points pro
   $$\frac{\partial \ell}{\partial \mu} = -\frac{N(\mu - \bar{y})}{\sigma^2}, \qquad \frac{\partial \ell}{\partial \sigma} = \frac{-N + Q / \sigma^2}{\sigma}, \qquad Q = S_{yy} + N(\mu - \bar{y})^2.$$
 - **`linear_normal_logpdf_sum` ($O(N p)$ streaming, zero normal-equation squaring):** Stores $X$ contiguously in row-major order and evaluates $r_i = x_i^\top \beta - y_i$ directly, preserving condition number $\kappa(X)$ instead of squaring it to $\kappa(X)^2$ via $X^\top X$:
   $$\frac{\partial \ell}{\partial \beta} = -\frac{1}{\sigma^2} X^\top (X\beta - y), \qquad \frac{\partial \ell}{\partial \sigma} = \frac{-N + \|X\beta - y\|_2^2 / \sigma^2}{\sigma}.$$
-- **`linear_bernoulli_logit_logpmf_sum`:** Evaluates $\sum_{i=1}^N (y_i \eta_i - \operatorname{softplus}(\eta_i))$ with gradient $\sum_{i=1}^N (y_i - \operatorname{expit}(\eta_i)) x_i$ and exact Fisher-weighted HVP $-\sum_{i=1}^N p_i(1 - p_i)(x_i^\top \dot{\beta}) x_i$.
+- **`linear_bernoulli_logit_logpmf_sum`:** Evaluates $\sum_{i=1}^N (y_i \eta_i - \mathrm{softplus}(\eta_i))$ with gradient $\sum_{i=1}^N (y_i - \mathrm{expit}(\eta_i)) x_i$ and exact Fisher-weighted HVP $-\sum_{i=1}^N p_i(1 - p_i)(x_i^\top \dot{\beta}) x_i$.
 
 ### 2.5 Exact Reverse-Mode Cholesky Differentiation
 

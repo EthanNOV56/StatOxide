@@ -46,7 +46,7 @@ Introduce `pub enum WeightKind { Uniform, Frequency, Analytic, Sampling }` (`#[s
 
 ### 2. Domain Semantics &amp; `Weights × VcovKind` Matrix
 
-Let $\mathcal{A} = \{i : w_i > 0\}$, $n_{\text{act}} = |\mathcal{A}|$, $N_f = \sum_{i \in \mathcal{A}} w_i$, $r = \operatorname{rank}(W_{\mathcal{A}}^{1/2} \tilde{X}_{\mathcal{A}})$, bread $B = (\tilde{X}_{\mathcal{A}}^\top W_{\mathcal{A}} \tilde{X}_{\mathcal{A}})^+$ (or Fisher information inverse in GLM), unit residual/score scalar $u_i$, and working scalar $v_i$. Zero-weight rows ($w_i = 0$) are always excluded from $\mathcal{A}$, leverage, `df_resid`, and active cluster count $G_{\text{act}} = |\{g_i : i \in \mathcal{A}\}|$.
+Let $\mathcal{A} = \{i : w_i > 0\}$, $n_{\text{act}} = |\mathcal{A}|$, $N_f = \sum_{i \in \mathcal{A}} w_i$, $r = \mathrm{rank}(W_{\mathcal{A}}^{1/2} \tilde{X}_{\mathcal{A}})$, bread $B = (\tilde{X}_{\mathcal{A}}^\top W_{\mathcal{A}} \tilde{X}_{\mathcal{A}})^+$ (or Fisher information inverse in GLM), unit residual/score scalar $u_i$, and working scalar $v_i$. Zero-weight rows ($w_i = 0$) are always excluded from $\mathcal{A}$, leverage, `df_resid`, and active cluster count $G_{\text{act}} = |\{g_i : i \in \mathcal{A}\}|$.
 
 | `VcovKind` | `Uniform` ($w_i \equiv 1$) | `Frequency` ($w_i \in \mathbb{Z}_{\ge 0}$, $N_f = \sum w_i$) | `Analytic` ($w_i \propto 1 / \sigma_i^2$) | `Sampling` ($w_i = 1 / \pi_i$) |
 | :--- | :--- | :--- | :--- | :--- |

@@ -22,20 +22,20 @@ StatOxide already provides high-dimensional fixed-effects linear panel estimatio
 - **Supported models:**
   - `FePoissonModel` (PPML: `GlmFamily::Poisson` + `GlmLink::Log`, accepting **non-negative real** $y_i \ge 0$ per Silva &amp; Tenreyro 2006; rejecting $y_i < 0$ with `SoError::InvalidInput`).
   - `FeGlmModel` (reusing `so_reg::{GlmFamily, GlmLink, ScaleMethod}` with zero duplicated link or deviance math).
-  - `FeNegBinModel` (profiled NB2 MLE over $\phi = \ln \alpha = -\ln \theta$, $\operatorname{Var}(Y_i \mid \mu_i) = \mu_i + \alpha \mu_i^2 = \mu_i + \mu_i^2 / \theta$, $y_i \ge 0$).
+  - `FeNegBinModel` (profiled NB2 MLE over $\phi = \ln \alpha = -\ln \theta$, $\mathrm{Var}(Y_i \mid \mu_i) = \mu_i + \alpha \mu_i^2 = \mu_i + \mu_i^2 / \theta$, $y_i \ge 0$).
 - **Sample pipeline ([ADR-005](ADR-005-typed-weights-and-missing-policy.md)):**
   1. Reject `MissingPolicy::Propagate` (`SoError::InvalidInput`) and reject any `±Inf` in `y`, `X`, `offset`, or `weights` unconditionally (`SoError::NonFiniteInput` even under `Omit`). Listwise-omit `NaN` rows under `Omit` (`kept_rows`, `n_obs_retained`).
   2. Exclude zero-weight dead rows ($w_i = 0$), preserving 0-ULP zero-weight padding invariance.
   3. Run **Separation Detection + 2-Core XOR Singleton Pruning** (§1.2) to obtain the active sample $\mathcal{A}$ ($n_{\text{act}} = |\mathcal{A}|$), recording `active_mask: Vec<bool>` (length `n_obs_input`), `separated_rows: Vec<usize>` (sorted original indices), `n_separated_dropped`, and `n_singletons_dropped`.
   4. Effective sample size &amp; DoF on $\mathcal{A}$:
      - $n_{\text{eff}} = \sum_{i \in \mathcal{A}} w_i$ (`u64`-checked) for `Weights::Frequency`, and $n_{\text{eff}} = n_{\text{act}}$ for `Uniform`/`Analytic`/`Sampling`.
-     - $K_{\text{fe}} = \operatorname{rank}(D_{\mathcal{A}})$ (`HdfeResult::absorbed_dof` on $\mathcal{A}$).
-     - $r = \operatorname{rank}((\tilde{W}^\star)^{1/2} \tilde{X}^\star)$ ($r = 0 \to$ `SoError::SingularMatrix`).
+     - $K_{\text{fe}} = \mathrm{rank}(D_{\mathcal{A}})$ (`HdfeResult::absorbed_dof` on $\mathcal{A}$).
+     - $r = \mathrm{rank}((\tilde{W}^\star)^{1/2} \tilde{X}^\star)$ ($r = 0 \to$ `SoError::SingularMatrix`).
      - $\text{df}_{\text{resid}} = n_{\text{eff}} - r - K_{\text{fe}}$ (requiring $\text{df}_{\text{resid}} > 0$, else `SoError::InsufficientObservations`).
      - Pivoted collinear slope columns ($r < p$, common after CGZ separation removes a separator column's support) set `aliased[j] = true`, `coef = 0.0`, `se = 0.0`.
 - **Subspace-consistent $t = 0$ initialization &amp; concentrated FWL IRLS step (zero inner $\alpha$ solve):**
   - Let $w_i^{\text{obs}} > 0$ be equilibrated active observation weights and $\bar{y}_w = \sum_{i \in \mathcal{A}} w_i^{\text{obs}} y_i / \sum_{i \in \mathcal{A}} w_i^{\text{obs}}$.
-  - **Initialization ($t = 0$):** To guarantee $\eta^{(t)} - o \in \operatorname{col}([X, D])$ on every damped step $\lambda = 2^{-m}$ from iteration 0, initialize $\beta^{(0)} = \mathbf{0}_p$ and $\eta^{(0)} = o + P_{D, w^{\text{obs}}}(g(\mu_{\text{raw}}^{(0)}) - o)$, falling back to constant $\eta_i^{(0)} = o_i + g(\bar{y}_w) \in o + \operatorname{col}(D)$ if any row violates `is_valid_eta_pair`.
+  - **Initialization ($t = 0$):** To guarantee $\eta^{(t)} - o \in \mathrm{col}([X, D])$ on every damped step $\lambda = 2^{-m}$ from iteration 0, initialize $\beta^{(0)} = \mathbf{0}_p$ and $\eta^{(0)} = o + P_{D, w^{\text{obs}}}(g(\mu_{\text{raw}}^{(0)}) - o)$, falling back to constant $\eta_i^{(0)} = o_i + g(\bar{y}_w) \in o + \mathrm{col}(D)$ if any row violates `is_valid_eta_pair`.
   - **IRLS step $t$:** With $\mu_i^{(t)} = g^{-1}(\eta_i^{(t)})$, $\mu'_i = (g^{-1})'(\eta_i^{(t)})$, $V_i = V(\mu_i^{(t)})$:
     $$\tilde{w}_i^{(t)} = w_i^{\text{obs}} \max\!\left(\frac{(\mu'_i)^2}{\max(V_i, 10^{-300})},\; 10^{-14}\right), \qquad \nu_i^{(t)} = (\eta_i^{(t)} - o_i) + \frac{y_i - \mu_i^{(t)}}{\mu'_i}.$$
   - Update weights in-place on the already-compacted `HdfeResult` via `HdfeResult::demean_active_with_weights` (zero re-hashing/re-peeling per IRLS step, inner CG tolerance $\min(10^{-11}, 0.01 \varepsilon_{\text{irls}})$) to obtain $\tilde{\nu}^{(t)} = M_{D, \tilde{W}^{(t)}} \nu^{(t)}$ and $\tilde{X}^{(t)} = M_{D, \tilde{W}^{(t)}} X$.
@@ -78,7 +78,7 @@ StatOxide already provides high-dimensional fixed-effects linear panel estimatio
   $$S_0 = \left.\frac{\partial \ell}{\partial \alpha}\right|_{\alpha = 0^+} = \frac{1}{2} \sum_{i \in \mathcal{A}} w_i^{\text{obs}} \bigl((y_i - \hat{\mu}_i^{(0)})^2 - y_i\bigr).$$
   If $S_0 \le 0$ (or profile optimization hits $\phi \le -28.0$ with $\Delta \ell_{\text{NB2}-\text{Pois}} \le 10^{-10}$), return a clean boundary diagnostic (`poisson_boundary = true`, `alpha = 0.0`, `theta = f64::INFINITY`, `theta_std_error = None`, and exact PPML $(\hat{\beta}, \hat{V}_\beta, \ell)$) with zero `NaN`s.
 - **Alternating profile MLE &amp; Lawless (1987) Fisher orthogonality:**
-  - Initialize $\alpha^{(0)} = \operatorname{clamp}\!\left(\frac{\sum w_i^{\text{obs}}((y_i - \hat{\mu}_i^{(0)})^2 - \hat{\mu}_i^{(0)})}{\sum w_i^{\text{obs}} (\hat{\mu}_i^{(0)})^2}, 0.05, 50.0\right)$, $\phi^{(0)} = \ln \alpha^{(0)}$.
+  - Initialize $\alpha^{(0)} = \mathrm{clamp}\!\left(\frac{\sum w_i^{\text{obs}}((y_i - \hat{\mu}_i^{(0)})^2 - \hat{\mu}_i^{(0)})}{\sum w_i^{\text{obs}} (\hat{\mu}_i^{(0)})^2}, 0.05, 50.0\right)$, $\phi^{(0)} = \ln \alpha^{(0)}$.
   - Alternate warm-started HDFE-IRLS at fixed $\alpha = e^\phi$ with damped 1D Newton + bracketed safeguard on $\phi \in [-28, 12]$ maximizing $\ell_{\text{NB2}}(\hat{\mu}, e^\phi)$ until $|\Delta \ell| / (|\ell| + 0.1) \le \varepsilon$ and $|\Delta \phi| \le \varepsilon$.
   - By Lawless (1987) Fisher orthogonality ($\mathbb{E}[-\partial^2 \ell_i / \partial \eta_i \partial \theta] = 0$), the concentrated covariance $(\tilde{X}^\top \hat{W}_{\text{NB2}} \tilde{X})^+$ with $\hat{w}_i = w_i^{\text{obs}} \frac{\hat{\mu}_i}{1 + \hat{\alpha}\hat{\mu}_i}$ matches full-dummy NB2 MLE to 15 digits. Report `theta_std_error = Some(theta * (-d2_ell_dphi2).powf(-0.5))` for `Uniform`/`Frequency`, and `None` for `Analytic`/`Sampling` (preserving exact $w \mapsto c w$ invariance).
 

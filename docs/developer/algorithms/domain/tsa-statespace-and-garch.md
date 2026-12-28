@@ -44,7 +44,7 @@ For each step $t = 0, \dots, T-1$, let $O_t = \{i : y_{t, i} \text{ is not NaN}\
 2. **Backward Disturbance & State Smoother ($t = T - 1 \dots 0$, initialized $r_T = 0, N_T = 0$):**
    With $K_t = T_t K_{\text{filt}, t}$ and $L_t^{\text{DK}} = T_t - K_t Z_t^*$ (or $L_t^{\text{DK}} = T_t$ if $O_t = \emptyset$):
    $$r_{t-1} = (Z_t^*)^\top (F_t^*)^{-1} v_t^* + (L_t^{\text{DK}})^\top r_t, \qquad N_{t-1} = (Z_t^*)^\top (F_t^*)^{-1} Z_t^* + (L_t^{\text{DK}})^\top N_t L_t^{\text{DK}}$$
-   $$\hat{\alpha}_{t|T} = a_t + P_t r_{t-1}, \qquad V_{t|T} = P_t - P_t N_{t-1} P_t, \qquad \operatorname{Cov}(\alpha_t, \alpha_{t-1} \mid Y) = (I_m - P_t N_{t-1}) L_{t-1}^{\text{DK}} P_{t-1}.$$
+   $$\hat{\alpha}_{t|T} = a_t + P_t r_{t-1}, \qquad V_{t|T} = P_t - P_t N_{t-1} P_t, \qquad \mathrm{Cov}(\alpha_t, \alpha_{t-1} \mid Y) = (I_m - P_t N_{t-1}) L_{t-1}^{\text{DK}} P_{t-1}.$$
    The exact lag-one smoothed covariance directly drives monotonic EM updates in `DynamicFactorModel::fit` under arbitrary missingness.
 3. **Durbin–Koopman (2002) Simulation Smoother:** Draw an unconditional synthetic pair $(\alpha^+, Y^+)$ matching the observed `NaN` mask, compute $\hat{\alpha}^* = \mathbb{E}[\alpha \mid Y - Y^+]$ with zero intercepts and zero prior mean, and return $\tilde{\alpha} = \alpha^+ + \hat{\alpha}^* \sim p(\alpha_{0:T-1} \mid Y)$ exactly in two smoother passes.
 
@@ -52,7 +52,7 @@ For each step $t = 0, \dots, T-1$, let $O_t = \{i : y_{t, i} \text{ is not NaN}\
 
 - **Exact Stationarity / Invertibility Bijection:** Unconstrained parameters $u_k \in \mathbb{R}$ map to bounded partial autocorrelations $r_k = 0.995\, u_k / \sqrt{1 + u_k^2} \in (-0.995, 0.995)$, then through the Levinson–Durbin recursion $a_k^{(k)} = r_k$, $a_j^{(k)} = a_j^{(k-1)} - r_k a_{k-j}^{(k-1)}$, guaranteeing all polynomial roots strictly outside the unit circle (Jones 1980; Monahan 1984). MA polynomials apply the identical transform with negated coefficients.
 - **$O(r^2)$ Concentrated Scalar Filter:** For expanded orders $(p^*, q^*)$ and state dimension $r = \max(p^*, q^* + 1)$, the Harvey–Gardner transition matrix $T$ has nonzeros only in column `0` and on the superdiagonal. Evaluating $(T P)_{:, 0}$ and $T P T^\top$ directly in $O(r^2)$ per step with unit shock variance concentrates out $\hat{\sigma}^2 = \frac{1}{n} \sum_t v_t^2 / f_t$ analytically, shrinking optimization dimension and eliminating non-positive variance steps.
-- **Exact Integrated Forecast Variances:** Multiplying $\Phi_{\text{tot}}(L)$ by $(1 - L)^d (1 - L^s)^D$ yields integrated MA($\infty$) weights $\Psi_0 = 1, \Psi_1, \dots, \Psi_{h-1}$ so $\operatorname{Var}(y_{T+h} - \hat{y}_{T+h|T}) = \hat{\sigma}^2 \sum_{j=0}^{h-1} \Psi_j^2$ reproduces exact random-walk variance growth $h \hat{\sigma}^2$ automatically.
+- **Exact Integrated Forecast Variances:** Multiplying $\Phi_{\text{tot}}(L)$ by $(1 - L)^d (1 - L^s)^D$ yields integrated MA($\infty$) weights $\Psi_0 = 1, \Psi_1, \dots, \Psi_{h-1}$ so $\mathrm{Var}(y_{T+h} - \hat{y}_{T+h|T}) = \hat{\sigma}^2 \sum_{j=0}^{h-1} \Psi_j^2$ reproduces exact random-walk variance growth $h \hat{\sigma}^2$ automatically.
 
 ### 2.5 VAR Companion Eigenvalues, Blanchard–Quah SVAR & Johansen Canonical Correlations
 

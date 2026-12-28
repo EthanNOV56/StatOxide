@@ -48,34 +48,34 @@ On every GEMV (`mat_vec_mul_into`, `mat_vec_update`, `mat_vec_t_update`):
 
 #### 1.2 Exact Fisher-Divergence Diagonal &amp; Low-Rank+Diagonal Metrics (`so-bayes`)
 
-Matching `EuclideanMetric`'s parameterization $K(p) = \frac{1}{2} p^\top M^{-1} p$ ($M^{-1} \approx \operatorname{Cov}(z)$, velocity $v = M^{-1} p$, momentum $p \sim \mathcal{N}(0, M)$), given $m \ge 2$ window draws $Z = [z_1, \dots, z_m] \in \mathbb{R}^{d \times m}$ and exact score vectors $G = [g_1, \dots, g_m] \in \mathbb{R}^{d \times m}$ ($g_t = \nabla_z \ln p(z_t)$):
+Matching `EuclideanMetric`'s parameterization $K(p) = \frac{1}{2} p^\top M^{-1} p$ ($M^{-1} \approx \mathrm{Cov}(z)$, velocity $v = M^{-1} p$, momentum $p \sim \mathcal{N}(0, M)$), given $m \ge 2$ window draws $Z = [z_1, \dots, z_m] \in \mathbb{R}^{d \times m}$ and exact score vectors $G = [g_1, \dots, g_m] \in \mathbb{R}^{d \times m}$ ($g_t = \nabla_z \ln p(z_t)$):
 
 1. **Scale-Equivariant Diagonal Fisher Metric (`MassMatrixKind::FisherDiag`, new default for NUTS/HMC):**
    With Bessel sample standard deviations $s_{z,j} = \sqrt{\frac{1}{m - 1}\sum_{t=1}^m (z_{t,j} - \bar{z}_j)^2}$ and $s_{g,j} = \sqrt{\frac{1}{m - 1}\sum_{t=1}^m (g_{t,j} - \bar{g}_j)^2}$ (anchored to $z_{0,j}, g_{0,j}$ for shift invariance), minimizing symmetric Fisher divergence $\sum_{j=1}^d \bigl(\Sigma_{jj}/d_j + d_j (\Sigma^{-1})_{jj}\bigr)$ yields $d_j^\star = s_{z,j} / s_{g,j}$.
    To preserve strict per-coordinate scale equivariance across arbitrary scales ($10^{-40}..10^{+40}$), prevent premature clipping on highly anisotropic early windows ($\sigma_{\max}/\sigma_{\min} > 10^3$), and avoid runaway variance growth on flat/constant-gradient coordinates, let $g_{\max,j} = \max_t |g_{t,j}|$ and $s_{g,j}^{\text{eff}} = 0$ if $s_{g,j} \le 64\,\varepsilon_{\text{mach}}\, g_{\max,j}$ else $s_{g,j}$:
    - If $s_{z,j} > 0$:
-     - If $s_{g,j}^{\text{eff}} == 0$ (flat/constant-gradient direction): fall back to scale-equivariant sample variance $d_j = \operatorname{clamp}(s_{z,j}^2,\; 10^{-200},\; 10^{200})$ (zero per-window runaway).
-     - Else if $s_{z,j} s_{g,j}^{\text{eff}} \ge 10^{-30}$: compute directly without premature squaring $d_j = \operatorname{clamp}(s_{z,j} / s_{g,j}^{\text{eff}},\; 10^{-200},\; 10^{200})$.
-     - Else: cap via $d_j = \operatorname{clamp}\bigl(\min((10^{30} s_{z,j}) s_{z,j},\; s_{z,j} / s_{g,j}^{\text{eff}}),\; 10^{-200},\; 10^{200}\bigr)$.
+     - If $s_{g,j}^{\text{eff}} == 0$ (flat/constant-gradient direction): fall back to scale-equivariant sample variance $d_j = \mathrm{clamp}(s_{z,j}^2,\; 10^{-200},\; 10^{200})$ (zero per-window runaway).
+     - Else if $s_{z,j} s_{g,j}^{\text{eff}} \ge 10^{-30}$: compute directly without premature squaring $d_j = \mathrm{clamp}(s_{z,j} / s_{g,j}^{\text{eff}},\; 10^{-200},\; 10^{200})$.
+     - Else: cap via $d_j = \mathrm{clamp}\bigl(\min((10^{30} s_{z,j}) s_{z,j},\; s_{z,j} / s_{g,j}^{\text{eff}}),\; 10^{-200},\; 10^{200}\bigr)$.
      Under $z_j \mapsto c_j z_j$ ($g_j \mapsto c_j^{-1} g_j$), $d_j \mapsto c_j^2 d_j$ holds to $< 10^{-14}$ relative error across $c_j \in [10^{-40}, 10^{40}]$.
-   - If $s_{z,j} == 0$: if $s_{g,j}^{\text{eff}} > 0$, set $d_j = \operatorname{clamp}((1 / s_{g,j}^{\text{eff}})^2, 10^{-200}, 10^{200})$; otherwise retain $d_{j,\text{prev}}$ (initially $1.0$).
+   - If $s_{z,j} == 0$: if $s_{g,j}^{\text{eff}} > 0$, set $d_j = \mathrm{clamp}((1 / s_{g,j}^{\text{eff}})^2, 10^{-200}, 10^{200})$; otherwise retain $d_{j,\text{prev}}$ (initially $1.0$).
 
 2. **Low-Rank + Diagonal Riemannian Fisher Metric (`MassMatrixKind::LowRank { max_rank }`):**
-   Form $D = \operatorname{diag}(d_1, \dots, d_d)$ from Step 1 and whitened matrices ($m \ge 3$):
+   Form $D = \mathrm{diag}(d_1, \dots, d_d)$ from Step 1 and whitened matrices ($m \ge 3$):
    $$\tilde{Z} = \frac{1}{\sqrt{m - 1}} D^{-1/2} (Z - \bar{z}\mathbf{1}^\top), \qquad \tilde{G} = \frac{1}{\sqrt{m - 1}} D^{1/2} (G - \bar{g}\mathbf{1}^\top) \in \mathbb{R}^{d \times m}.$$
    - Extract an orthonormal subspace basis $Q \in \mathbb{R}^{d \times r}$ ($r \le \min(d, 2m)$, $Q^\top Q = I_r$) of $W = [\tilde{Z}, \tilde{G}]$ via sequential `so_linalg::SvdSolver::factor_thin_with_par` in $O(d m^2)$ (zero $O(d^3)$ operations), enforcing canonical column signs (first entry with $|v_i| > 10^{-12}$ positive).
    - Project onto $Q$ with shrinkage $\alpha = \frac{5}{m + 5} \in (0, 1)$ toward $I_r$:
      $$\tilde{A}_z = (1 - \alpha)(Q^\top \tilde{Z})(Q^\top \tilde{Z})^\top + \alpha I_r \succ 0, \qquad \tilde{A}_g = (1 - \alpha)(Q^\top \tilde{G})(Q^\top \tilde{G})^\top + \alpha I_r \succ 0.$$
-   - Solve the $r \times r$ Riccati geometric mean $S \tilde{A}_g S = \tilde{A}_z$ in closed form: Cholesky $\tilde{A}_g = L_g L_g^\top$, symmetric eigendecomposition $B = L_g^\top \tilde{A}_z L_g = V \Omega V^\top$, $X = L_g^{-\top} V$, $S^\star = X \Omega^{1/2} X^\top = W_S \operatorname{diag}(\sigma_1, \dots, \sigma_r) W_S^\top$.
+   - Solve the $r \times r$ Riccati geometric mean $S \tilde{A}_g S = \tilde{A}_z$ in closed form: Cholesky $\tilde{A}_g = L_g L_g^\top$, symmetric eigendecomposition $B = L_g^\top \tilde{A}_z L_g = V \Omega V^\top$, $X = L_g^{-\top} V$, $S^\star = X \Omega^{1/2} X^\top = W_S \mathrm{diag}(\sigma_1, \dots, \sigma_r) W_S^\top$.
    - Rank eigenvalues by $|\ln \sigma_i|$ descending (capturing both elongated $\sigma_i \gg 1$ and stiff $\sigma_i \ll 1$ directions), retain top $k = \min(\texttt{max\_rank}, r)$ with $|\ln \sigma_i| > 10^{-3}$, and set $U = Q W_{S, [:, 1:k]} \in \mathbb{R}^{d \times k}$ (canonical column signs, stored as `PrevalidatedMat`), $\gamma_i = \sigma_i - 1 > -1$, and $\beta_i = \sigma_i^{-1/2} - 1$:
-     $$M^{-1} = D^{1/2}\bigl(I_d + U \operatorname{diag}(\gamma) U^\top\bigr) D^{1/2}, \qquad M^{1/2} = D^{-1/2}\bigl(I_d + U \operatorname{diag}(\beta) U^\top\bigr).$$
+     $$M^{-1} = D^{1/2}\bigl(I_d + U \mathrm{diag}(\gamma) U^\top\bigr) D^{1/2}, \qquad M^{1/2} = D^{-1/2}\bigl(I_d + U \mathrm{diag}(\beta) U^\top\bigr).$$
    - Zero-allocation $O(dk)$ hot operations using pre-allocated `tmp_k` scratch:
      - `velocity_into(p, v)`: $w \leftarrow D^{1/2} p$; $\text{tmp}_k \leftarrow \gamma \odot (U^\top w)$; $v \leftarrow D^{1/2}(w + U\,\text{tmp}_k)$.
      - `sample_momentum_into(rng, p)`: $\xi \sim \mathcal{N}(0, I_d)$; $\text{tmp}_k \leftarrow \beta \odot (U^\top \xi)$; $p \leftarrow D^{-1/2}(\xi + U\,\text{tmp}_k)$.
 
 3. **Warmup Schedule, $\epsilon$ Coupling &amp; `SoRng` Determinism:**
    - For `FisherDiag` and `LowRank`, shorten `init_buf` from `75` to `20` when `n_warmup >= 100` (`base_win = 20` doubling `[20..40), [40..80), [80..160), [160..n_warmup-50)`, `term_buf = 50`; proportional $10\% / 80\% / 10\%$ fallback for `20 <= n_warmup < 100`). `LowRank` maintains a rolling ring buffer of at most $m_{\max} = \max(2 \cdot \texttt{max\_rank}, 80)$ `(q, grad)` pairs.
-   - At each window boundary, rescale $\bar{\epsilon}$ by $\epsilon_0 = \bar{\epsilon} \cdot \operatorname{median}_j \sqrt{d_{j,\text{old}} / d_{j,\text{new}}}$, run bounded ($\le 8$ step) local `find_reasonable_epsilon` refinement around $\epsilon_0$, and reset `DualAveraging`.
+   - At each window boundary, rescale $\bar{\epsilon}$ by $\epsilon_0 = \bar{\epsilon} \cdot \mathrm{median}_j \sqrt{d_{j,\text{old}} / d_{j,\text{new}}}$, run bounded ($\le 8$ step) local `find_reasonable_epsilon` refinement around $\epsilon_0$, and reset `DualAveraging`.
    - Per-chain streams remain isolated via `SoRng::seed(seed).split_streams(n_chains)` with sequential per-chain linear algebra for bit-identical `1T == 4T` determinism.
 
 ---
@@ -99,12 +99,12 @@ Hard greedy step-halving triggers break detailed balance across steep curvature 
 
 - **Dimension &amp; Sundman Measure Guard ($d \ge 2$ mandatory):** In preconditioned arc-length coordinates $\tilde{q} = D^{-1/2} q$, $\tilde{g} = D^{1/2} \nabla_q \ln p(q)$, $\mathrm{d}\tilde{q}/\mathrm{d}s = u \in \mathbb{S}^{d-1}$, Liouville surface measure combined with Sundman time-rescaling requires exact $c = d - 1$. Because $\mathbb{S}^0$ is disconnected and $d - 1 = 0$ for $d < 2$, `sample_mclmc` rejects `dim < 2` with `SoError::InvalidInput`.
 - **Overflow-Free, Cancellation-Free Isokinetic ESH Kick ($\delta_{\text{step}} = \epsilon / 2$):**
-  For $\|\tilde{g}\|_2 > 0$, let $e = \tilde{g} / \|\tilde{g}\|_2$, $\delta = \frac{\epsilon}{2} \frac{\|\tilde{g}\|_2}{d - 1} \ge 0$, $u_\parallel = \operatorname{clamp}(u^\top e, -1, 1)$, $u_\perp = u - u_\parallel e$, $\rho_\perp^2 = \|u_\perp\|_2^2$. Compute $(1 + u_\parallel, 1 - u_\parallel)$ without cancellation via $1 + u_\parallel = \rho_\perp^2 / (1 - u_\parallel)$ when $u_\parallel < 0$ (returning fixed point $(-e, -(d-1)\delta)$ when $\rho_\perp^2 == 0$ and $u_\parallel < 0$). With $e^{-\delta} \in (0, 1]$:
+  For $\|\tilde{g}\|_2 > 0$, let $e = \tilde{g} / \|\tilde{g}\|_2$, $\delta = \frac{\epsilon}{2} \frac{\|\tilde{g}\|_2}{d - 1} \ge 0$, $u_\parallel = \mathrm{clamp}(u^\top e, -1, 1)$, $u_\perp = u - u_\parallel e$, $\rho_\perp^2 = \|u_\perp\|_2^2$. Compute $(1 + u_\parallel, 1 - u_\parallel)$ without cancellation via $1 + u_\parallel = \rho_\perp^2 / (1 - u_\parallel)$ when $u_\parallel < 0$ (returning fixed point $(-e, -(d-1)\delta)$ when $\rho_\perp^2 == 0$ and $u_\parallel < 0$). With $e^{-\delta} \in (0, 1]$:
   $$\text{denom} = (1 + u_\parallel) + (1 - u_\parallel) e^{-2\delta}, \qquad u_{\text{new}} = \frac{2 e^{-\delta} u_\perp + \bigl((1 + u_\parallel) - (1 - u_\parallel) e^{-2\delta}\bigr) e}{\text{denom}} \quad (\text{renormalized to } \|u_{\text{new}}\|_2 = 1),$$
   $$\Delta K = (d - 1)\bigl(\delta + \ln(0.5 \cdot \text{denom})\bigr).$$
   One ESH leapfrog step executes Kick($\epsilon / 2$) $\to$ Drift $\tilde{q} \leftarrow \tilde{q} + \epsilon u_1$ $\to$ Kick($\epsilon / 2$) with virtual energy error $\Delta E = (\ell_{\text{old}} - \ell_{\text{new}}) + (\Delta K_1 + \Delta K_2)$.
 - **Haar-Preserving Partial Refreshment &amp; Warmup Tuning:**
-  After each step, draw $\xi \sim \mathcal{N}(0, I_d)$ and set $u \leftarrow (u + \nu \xi) / \|u + \nu \xi\|_2$ with dimension-scaled $\nu = \sqrt{(e^{2\epsilon / L} - 1) / d}$. Warmup adapts diagonal Fisher preconditioner $D$, step size $\epsilon$ targeting $\text{eevpd} = \operatorname{Var}(\Delta E) / d = \tau_{\text{eevpd}}$ (default `5e-4`), and momentum decoherence length $L = \max(\sqrt{d}\,\widehat{\text{SD}}(\tilde{q}), \epsilon)$.
+  After each step, draw $\xi \sim \mathcal{N}(0, I_d)$ and set $u \leftarrow (u + \nu \xi) / \|u + \nu \xi\|_2$ with dimension-scaled $\nu = \sqrt{(e^{2\epsilon / L} - 1) / d}$. Warmup adapts diagonal Fisher preconditioner $D$, step size $\epsilon$ targeting $\text{eevpd} = \mathrm{Var}(\Delta E) / d = \tau_{\text{eevpd}}$ (default `5e-4`), and momentum decoherence length $L = \max(\sqrt{d}\,\widehat{\text{SD}}(\tilde{q}), \epsilon)$.
 - **Explicit Unadjusted Caveat &amp; Refusal Contract:**
   MCLMC is unadjusted ($O(\epsilon^2)$ discretization bias, no MH correction). `InferenceData::mclmc_diagnostics` always records `MclmcDiagnostics { unadjusted: true, eevpd, l_adapted, step_size }`. If any chain's post-warmup `eevpd` is non-finite or exceeds `max_eevpd` (default `0.05`), `sample_mclmc` fails with `SoError::ConvergenceFailure`.
 
@@ -123,7 +123,7 @@ For partitioned parameters $x = (\theta, u) \in \mathbb{R}^{d_\theta + d_u}$ ($d
    - Upstream `linearspan-sparse` follow-ups to file in Slice `A4b`: (i) relax off-diagonal subnormal flush errors on long chordal fill decay chains (`> 330` hops) in `selinv_fma`, and (ii) expose public `SparseSelInv::from_symbolic(&SymbolicSparseCholesky)`.
 3. **Exact $O(C \cdot |G|)$ Implicit Outer Gradient via Static `Dual2` + `SelInv` (`so-bayes::fit_marginal_laplace`):**
    - Inner safeguarded Sparse-Newton solves $\nabla_u \ell(\theta, \hat{u}) = 0$ to $\|r_u\|_\infty \le 10^{-10}$ plus one polish step.
-   - Stack `#[repr(C)] Copy` `Dual2 { val, d1, d2, d12 }` forward-over-reverse pass contracts $\bar{Z} = \operatorname{SelInv}(H_{uu})$ across only $C$ colored sweeps to produce both $t_\theta = \frac{1}{2}\operatorname{tr}(H_{uu}^{-1} \partial_\theta H_{uu})$ and $g^{(3)}_u = \frac{1}{2}\operatorname{tr}(H_{uu}^{-1} \partial_u H_{uu})$ simultaneously.
+   - Stack `#[repr(C)] Copy` `Dual2 { val, d1, d2, d12 }` forward-over-reverse pass contracts $\bar{Z} = \mathrm{SelInv}(H_{uu})$ across only $C$ colored sweeps to produce both $t_\theta = \frac{1}{2}\mathrm{tr}(H_{uu}^{-1} \partial_\theta H_{uu})$ and $g^{(3)}_u = \frac{1}{2}\mathrm{tr}(H_{uu}^{-1} \partial_u H_{uu})$ simultaneously.
    - One sparse adjoint solve $H_{uu} v = g^{(3)}_u - r_u$ and one cross-HVP yield $\nabla_\theta \tilde{\ell}_{\text{LA}}(\theta) = \nabla_\theta \ell(\theta, \hat{u}) - t_\theta - (\nabla^2_{\theta u} \ell) v$, optimized via `so-optim` L-BFGS.
 
 ---
@@ -154,7 +154,7 @@ See [Verification &amp; Oracles](../architecture/verification-and-oracles.md) an
   - `sigma_top2 = [1.075917733522541, 0.9308351783861033]`
   - `v = M^{-1} p = [1.944645115447655, -0.1549103264932965, 25.01495861604715, 0.7888040791346738]`, `K(p) = 7.972575597579915`.
 - **Fixture F2 (TMB Sparse Marginal Laplace, $d_\theta = 3, d_u = 4$ Poisson-Log + AR(1), tol $\le 10^{-11}$, Slice `A4b`):**
-  With `x = [1.0, 0.5, 1.5, 0.8]`, `y = [3.0, 1.0, 5.0, 2.0]`, $\theta = (\beta_0, \ln\tau, \operatorname{artanh}\rho) = (0.4, 0.25, 0.5)$:
+  With `x = [1.0, 0.5, 1.5, 0.8]`, `y = [3.0, 1.0, 5.0, 2.0]`, $\theta = (\beta_0, \ln\tau, \mathrm{artanh}\rho) = (0.4, 0.25, 0.5)$:
   - `u_hat = [0.48227699711619034, 0.27764175563254082, 0.71538374887606881, 0.3461849655201764]`
   - `log_det_H_uu = 5.7273697865386049`, `tilde_ell_LA = 2.6984119388121760`
   - `grad_theta_LA = [0.29442704215860865, 1.4370440910766746, -0.39137531730035436]`.

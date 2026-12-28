@@ -439,3 +439,63 @@ $$
     assert "[table-pipe]" in joined
     assert "[unbalanced-dollar]" in joined
     assert "good.md" not in joined
+
+
+def test_markdown_math_rejects_disallowed_macros_in_math_spans_only(tmp_path: Path) -> None:
+    good = tmp_path / "good.md"
+    good.write_text(
+        """\
+# Safe Math Macros
+
+- Roman operator: $\\mathrm{diag}(x)$, $\\mathrm{Cov}(X, Y)$, $\\mathrm{Var}(X)$.
+- Non-macro prose: \\operatorname{diag} and \\def x and \\href{a}{b} outside math.
+- Longer macro names are not `\\def`: $\\define(x) + \\default(y)$ and $a \\\\operatorname$.
+- Inline code `$\\operatorname{diag}(x)$` and `$\\newcommand{\\foo}{1}$` are ignored.
+
+```latex
+$\\operatorname{diag}(x)$
+\\DeclareMathOperator{\\diag}{diag}
+```
+
+$$
+\\mathrm{tr}(A) + \\mathrm{rank}(X)
+$$
+""",
+        encoding="utf-8",
+    )
+    assert cp.check_markdown_math(tmp_path).passed
+
+    bad = tmp_path / "bad.md"
+    bad.write_text(
+        """\
+- Inline operatorname: $\\operatorname{diag}(x)$
+- Single-line display: $$\\DeclareMathOperator{\\diag}{diag}$$
+- Macro defs: $\\newcommand{\\foo}{x}$ and $\\renewcommand{\\bar}{y}$ and $\\def\\baz{z}$
+- Unsafe HTML/CSS macros: $\\href{https://example.com}{x}$, $\\url{https://example.com}$, $\\style{color:red}{x}$, $\\class{cls}{x}$
+
+$$
+\\operatorname{Cov}(X, Y)
+$$
+""",
+        encoding="utf-8",
+    )
+    res = cp.check_markdown_math(tmp_path)
+    assert not res.passed
+    joined = "\n".join(res.findings)
+    assert "good.md" not in joined
+    assert "[disallowed-macro] `\\operatorname`" in joined
+    assert r"use `\mathrm{...}` instead of `\operatorname{...}`" in joined
+    for macro in (
+        "\\DeclareMathOperator",
+        "\\newcommand",
+        "\\renewcommand",
+        "\\def",
+        "\\href",
+        "\\url",
+        "\\style",
+        "\\class",
+    ):
+        assert f"[disallowed-macro] `{macro}`" in joined
+    # Both inline (line 1) and multi-line display (line 7) `\operatorname` occurrences are caught.
+    assert "bad.md:1:" in joined
+    assert "bad.md:7:" in joined

@@ -32,7 +32,7 @@ This design note documents the mathematical derivations, stability formulations,
 2. **Knight (1966) Merge-Sort Inversion Counting:**
    Sort pairs $(x_i, y_i)$ lexicographically by $(x, y)$. Accumulate $x$-tie pairs $n_1 = \sum \binom{t_i}{2}$ and joint $(x, y)$-tie pairs $n_3 = \sum \binom{u_m}{2}$ while scanning $x$-runs. Because $y$ is already non-decreasing within every equal-$x$ run, bottom-up merge sort on $y$ counts strict inversions equal *exclusively* to discordant pairs $Q$. After sorting $y$, scan $y$-runs for $n_2 = \sum \binom{s_j}{2}$. By inclusion–exclusion:
    $$P + Q = \binom{n}{2} - n_1 - n_2 + n_3, \qquad S = P - Q = (P + Q) - 2 Q.$$
-   All pair counts use `u128`/`i128` to prevent overflow for $n > 10^5$. For untied samples ($n_1 = n_2 = 0, n \le 33$), exact Mahonian probabilities are computed via an $O(n^3)$ sliding-window probability DP (never overflowing factorials); otherwise Kendall's exact tie-corrected asymptotic variance $\operatorname{Var}(S) = (v_0 - v_t - v_u)/18 + v_1 + v_2$ is evaluated.
+   All pair counts use `u128`/`i128` to prevent overflow for $n > 10^5$. For untied samples ($n_1 = n_2 = 0, n \le 33$), exact Mahonian probabilities are computed via an $O(n^3)$ sliding-window probability DP (never overflowing factorials); otherwise Kendall's exact tie-corrected asymptotic variance $\mathrm{Var}(S) = (v_0 - v_t - v_u)/18 + v_1 + v_2$ is evaluated.
 3. **Székely–Rizzo (2014) U-Centered Distance Correlation:**
    With zero diagonal and off-diagonal $\tilde{A}_{jk} = a_{jk} - \frac{1}{n-2}a_{j\cdot} - \frac{1}{n-2}a_{\cdot k} + \frac{1}{(n-1)(n-2)}a_{\cdot\cdot}$, the U-statistic inner product $\Omega_n(X, Y) = \frac{1}{n(n-3)}\sum_{j \ne k} \tilde{A}_{jk}\tilde{B}_{jk}$ yields an unbiased estimator $\mathcal{R}_n^* = \Omega_n(X, Y) / \sqrt{\Omega_n(X, X)\Omega_n(Y, Y)}$ of $\mathcal{R}^2(X, Y)$ that eliminates the $O(1/n)$ positive bias of the V-statistic $\mathcal{R}_n^2$.
 
@@ -60,7 +60,7 @@ This design note documents the mathematical derivations, stability formulations,
 
 ### 2.5 FFT-Binned KDE & Sheather–Jones Plug-In Bandwidth
 
-- **Linear Binning + Zero-Padded FFT Convolution:** Data are linearly interpolated onto a uniform grid of spacing $\Delta$ (padded left/right when data fall outside the query interval), zero-padded to $P = \operatorname{next\_pow2}(2 M_{\mathrm{ext}})$ to eliminate circular aliasing, and convolved in $O(N + M \log M)$ time via `so_special::fft` / `ifft`.
+- **Linear Binning + Zero-Padded FFT Convolution:** Data are linearly interpolated onto a uniform grid of spacing $\Delta$ (padded left/right when data fall outside the query interval), zero-padded to $P = \mathrm{next\_pow2}(2 M_{\mathrm{ext}})$ to eliminate circular aliasing, and convolved in $O(N + M \log M)$ time via `so_special::fft` / `ifft`.
 - **Sheather & Jones (1991) STE Selector:** Bin autocorrelation $A_d = \sum_k c_k c_{k+d}$ is computed once via FFT, reducing every evaluation of $\hat{\psi}_4(\alpha)$ and $\hat{\psi}_6(\alpha)$ inside `so_optim::brent_root` to a single $O(M)$ loop solving $h - (R(\phi) / (n \hat{\psi}_4(\alpha_2(h))))^{1/5} = 0$.
 
 ### 2.6 Deterministic Resampling, Online Experimentation & Conformal Prediction

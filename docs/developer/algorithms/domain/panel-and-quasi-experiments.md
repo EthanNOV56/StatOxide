@@ -21,7 +21,7 @@
 
 ### 2.1 Multi-Way HDFE FWL Projection & Nested-FE Cluster DOF
 
-For $y = X \beta + D \alpha + u$ with multi-way fixed-effect indicator matrix $D = [D_1, \dots, D_G]$ and optional analytic weights $W = \operatorname{diag}(w_i)$, Frisch–Waugh–Lovell (FWL) reduces estimation to:
+For $y = X \beta + D \alpha + u$ with multi-way fixed-effect indicator matrix $D = [D_1, \dots, D_G]$ and optional analytic weights $W = \mathrm{diag}(w_i)$, Frisch–Waugh–Lovell (FWL) reduces estimation to:
 
 $$\tilde{y} = M_D y, \qquad \tilde{X} = M_D X, \qquad \hat{\beta} = \arg\min_\beta \|\sqrt{W}(\tilde{y} - \tilde{X} \beta)\|_2,$$
 
@@ -76,7 +76,7 @@ Let $X = [X_1, X_2]$, $Z = [X_1, Z_2]$, and $\hat{X} = P_Z X$ obtained via `ColP
 
 ### 2.5 SUR, 3SLS & Two-Pass Fama–MacBeth (Shanken + GRS)
 
-- **Cholesky-whitened SUR & 3SLS:** Factoring $\hat{\Sigma} = L L^\top$ (`CholeskySolver`) and setting $P = L^{-1}$ maps the GLS objective $(y - X\beta)^\top (\hat{\Sigma}^{-1} \otimes I_n)(y - X\beta)$ into an unweighted QR problem on $(P \otimes I_n)\operatorname{blkdiag}(X_1, \dots, X_M)$ (or $\hat{X}_m = P_Z X_m$ for 3SLS), preserving $\kappa_2(X)$.
+- **Cholesky-whitened SUR & 3SLS:** Factoring $\hat{\Sigma} = L L^\top$ (`CholeskySolver`) and setting $P = L^{-1}$ maps the GLS objective $(y - X\beta)^\top (\hat{\Sigma}^{-1} \otimes I_n)(y - X\beta)$ into an unweighted QR problem on $(P \otimes I_n)\mathrm{blkdiag}(X_1, \dots, X_M)$ (or $\hat{X}_m = P_Z X_m$ for 3SLS), preserving $\kappa_2(X)$.
 - **Fama–MacBeth, Shanken (1992) & GRS (1989):** Pass 1 estimates asset loadings $\hat{B}$ and pricing errors $\hat{\alpha}$ via batched QR; Pass 2 estimates $\hat{\lambda}_t$ across sorted chronological periods. With $1/T$-scaled MLE covariances $(\hat{\Sigma}_{e,\text{MLE}}, \hat{\Sigma}_{f,\text{MLE}})$, the exact finite-sample GRS statistic is $F_{\text{GRS}} = \frac{T - N - K}{N} \frac{\hat{\alpha}^\top \hat{\Sigma}_{e,\text{MLE}}^{-1} \hat{\alpha}}{1 + \bar{f}^\top \hat{\Sigma}_{f,\text{MLE}}^{-1} \bar{f}} \sim F(N, T - N - K)$. The Shanken EIV correction inflates cross-sectional estimation variance by $c_{\text{Shanken}} = \hat{\lambda}_f^\top \hat{\Sigma}_f^{-1} \hat{\lambda}_f$: $\widehat{V}_{\text{Shanken}} = \frac{1}{T}\bigl((1 + c_{\text{Shanken}}) A \hat{\Sigma}_e A^\top + \tilde{\Sigma}_f\bigr)$.
 
 ### 2.6 Staggered DiD, BJS Spanning-Tree Imputation & HonestDiD LP

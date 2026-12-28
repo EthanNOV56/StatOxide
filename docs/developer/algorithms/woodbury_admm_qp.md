@@ -8,7 +8,7 @@ This design note specifies the mathematical formulation, equilibration, KKT solv
 
 For $x \in \mathbb{R}^N$ ($N \ge 1$), low-rank curvature factor $B \in \mathbb{R}^{K \times N}$ ($K \ge 0$), scalar $\gamma \ge 0$, diagonal curvature $d_Q \in \mathbb{R}^N_{\ge 0}$, linear cost $c \in \mathbb{R}^N$, coordinate-wise $L_1$ penalty weights $\lambda_i = \tau_1 p_i \ge 0$, $L_1$ center $x_0 \in \mathbb{R}^N$, box bounds $l_b \le u_b \in [-\infty, +\infty]^N$, and linear band constraints $A \in \mathbb{R}^{M \times N}$ ($M \ge 0$) with $l_A \le u_A \in [-\infty, +\infty]^M$:
 
-$$\min_{x \in \mathbb{R}^N} \; J(x) = \frac{1}{2} x^\top \bigl(\operatorname{diag}(d_Q) + \gamma B^\top B\bigr) x + c^\top x + \sum_{i=1}^N \lambda_i |x_i - x_{0,i}|$$
+$$\min_{x \in \mathbb{R}^N} \; J(x) = \frac{1}{2} x^\top \bigl(\mathrm{diag}(d_Q) + \gamma B^\top B\bigr) x + c^\top x + \sum_{i=1}^N \lambda_i |x_i - x_{0,i}|$$
 $$\text{subject to} \quad l_{b,i} \le x_i \le u_{b,i} \;\;(i = 1, \dots, N), \qquad l_{A,r} \le (A x)_r \le u_{A,r} \;\;(r = 1, \dots, M).$$
 
 - **Linear-term sign convention:** `c` enters as a minimization cost $+c^\top x$, consistent with `so_optim::solve_qp` and `so_optim::solve_lp`. To maximize $\mu^\top x - \frac{1}{2} x^\top Q x$, pass `c = -mu`.
@@ -22,28 +22,28 @@ $$\text{subject to} \quad l_{b,i} \le x_i \le u_{b,i} \;\;(i = 1, \dots, N), \qq
 1. **Row Filtering:** Vacuous rows of $A$ ($l_{A,r} = -\infty, u_{A,r} = +\infty$) and zero rows of $B$ (or all of $B$ when $\gamma = 0$) are removed before scaling. Zero rows of $A$ ($\|a_r\|_2 = 0$) immediately certify `OptimStatus::PrimalInfeasible` if $0 \notin [l_{A,r}, u_{A,r}]$, and are otherwise dropped.
 2. **Single-Row Interval Farkas Precheck:** For each surviving row $a_r$, exact interval bounds $[s_r^{\min}, s_r^{\max}]$ on $a_r^\top x$ over $x \in [l_b, u_b]$ are computed (guarding $0 \cdot (\pm\infty) = 0$). If $s_r^{\max} < l_{A,r} - \varepsilon_r$ or $s_r^{\min} > u_{A,r} + \varepsilon_r$, the solver returns `OptimStatus::PrimalInfeasible` in `0` iterations.
 3. **Exact $O(N)$ Separable Fast-Path:** When $K_{\text{eff}} = 0$ and $M_{\text{eff}} = 0$, coordinates decouple and solve in closed form:
-   - $d_{Q,i} > 0$: $x_i^* = \operatorname{clip}\bigl(x_{0,i} + \mathcal{S}_{\lambda_i / d_{Q,i}}((-c_i / d_{Q,i}) - x_{0,i}),\, l_{b,i},\, u_{b,i}\bigr)$.
+   - $d_{Q,i} > 0$: $x_i^* = \mathrm{clip}\bigl(x_{0,i} + \mathcal{S}_{\lambda_i / d_{Q,i}}((-c_i / d_{Q,i}) - x_{0,i}),\, l_{b,i},\, u_{b,i}\bigr)$.
    - $d_{Q,i} = 0$: if $c_i + \lambda_i < 0$ and $u_{b,i} = +\infty$ (or $c_i - \lambda_i > 0$ and $l_{b,i} = -\infty$), immediately return `OptimStatus::DualInfeasible`; otherwise clamp to the optimal endpoint or $x_{0,i}$.
 
 ### 2.2 0-ULP Dyadic Ruiz Equilibration
 To preserve low-rank-plus-diagonal structure, coordinate separability of the box+$L_1$ block, and exact bitwise equality on tight equality rows ($l_{A,r} = u_{A,r}$), all scaling factors are exact integer powers of two:
-$$x = E \tilde{x} \;\; (E = \operatorname{diag}(2^{\sigma_i})), \qquad \tilde{A} = D_A A_{\text{eff}} E \;\; (D_A = \operatorname{diag}(2^{-\alpha_r})), \qquad \tilde{J}(\tilde{x}) = 2^{2\beta} J(E \tilde{x}).$$
+$$x = E \tilde{x} \;\; (E = \mathrm{diag}(2^{\sigma_i})), \qquad \tilde{A} = D_A A_{\text{eff}} E \;\; (D_A = \mathrm{diag}(2^{-\alpha_r})), \qquad \tilde{J}(\tilde{x}) = 2^{2\beta} J(E \tilde{x}).$$
 Constraint row norms are pre-normalized before 5 alternating Ruiz passes over $(\beta, \sigma, \alpha)$ clamped to $[-150, 150]$. Because $\theta = 2^{2\beta}$ is an even power of two, $\sqrt{\theta} = 2^\beta$ is exact in IEEE-754 binary64, so $\tilde{B}_{k,i} = 2^{\beta + \sigma_i} B_{k,i}$ introduces zero mantissa rounding.
 
 ### 2.3 Fused 2-Block Consensus Splitting & KKT Crossover
 Rather than splitting box bounds and $L_1$ penalties into separate consensus copies, both are fused into a single exact 1D proximal block:
 $$\tilde{g}_1(\tilde{z}_1) = \mathbb{I}_{[\tilde{l}_b, \tilde{u}_b]}(\tilde{z}_1) + \sum_{i=1}^N \tilde{\lambda}_i |\tilde{z}_{1,i} - \tilde{x}_{0,i}|, \qquad \tilde{g}_2(\tilde{z}_2) = \mathbb{I}_{[\tilde{l}_A, \tilde{u}_A]}(\tilde{z}_2),$$
 with consensus constraints $\tilde{x} - \tilde{z}_1 = 0$ (penalty $\rho_1 > 0$) and $\tilde{A}\tilde{x} - \tilde{z}_2 = 0$ (row penalties $\rho_{2,r} = 256 \rho_1$ for equality rows and $4 \rho_1$ for inequality rows). Because $\frac{\rho_1}{2}(z - v)^2 + \tilde{\lambda}_i |z - \tilde{x}_{0,i}|$ is strictly convex on $\mathbb{R}$, its box-constrained minimizer is identically:
-$$\operatorname{prox}_{\tilde{g}_{1,i}/\rho_1}(v_i) = \operatorname{clip}\!\Bigl(\tilde{x}_{0,i} + \mathcal{S}_{\tilde{\lambda}_i / \rho_1}(v_i - \tilde{x}_{0,i}),\; \tilde{l}_{b,i},\; \tilde{u}_{b,i}\Bigr).$$
+$$\mathrm{prox}_{\tilde{g}_{1,i}/\rho_1}(v_i) = \mathrm{clip}\!\Bigl(\tilde{x}_{0,i} + \mathcal{S}_{\tilde{\lambda}_i / \rho_1}(v_i - \tilde{x}_{0,i}),\; \tilde{l}_{b,i},\; \tilde{u}_{b,i}\Bigr).$$
 
 The primal $x$-update solves the strictly positive definite system $H_\rho \tilde{x}^{k+1} = r^{k+1}$ where
-$$H_\rho = \operatorname{diag}(d_0) + V^\top V, \qquad d_{0,i} = \tilde{d}_{Q,i} + \rho_1 \ge \rho_1 > 0, \qquad V = \begin{bmatrix} \sqrt{\gamma}\tilde{B} \\ \operatorname{diag}(\sqrt{\rho_{2,r}})\tilde{A} \end{bmatrix} \in \mathbb{R}^{P \times N}, \quad P = K_{\text{eff}} + M_{\text{eff}}.$$
+$$H_\rho = \mathrm{diag}(d_0) + V^\top V, \qquad d_{0,i} = \tilde{d}_{Q,i} + \rho_1 \ge \rho_1 > 0, \qquad V = \begin{bmatrix} \sqrt{\gamma}\tilde{B} \\ \mathrm{diag}(\sqrt{\rho_{2,r}})\tilde{A} \end{bmatrix} \in \mathbb{R}^{P \times N}, \quad P = K_{\text{eff}} + M_{\text{eff}}.$$
 - **$P = 0$:** Direct diagonal reciprocal scaling ($N$ FLOPs/iter).
 - **$1 \le P \le N / 2$:** `so_linalg::LowRankWoodbury::factor_low_rank_plus_diag` with pre-allocated `Workspace` ($4 N P + 2 P^2$ FLOPs/iter). Choosing $\rho_{2,r} = 256 \rho_1$ for normalized equality rows ($\|\tilde{a}_r\|_2^2 \le 2$) keeps capacitance ratios within the BLAS-3 Cholesky fast path, automatically falling back to stabilized Compact-WY QR inside `linearspan` if $\kappa(D_0) > 1024$.
 - **$P > N / 2$:** Dense $H_\rho$ via `so_linalg::syrk_plus_diag_into` + `CholeskySolver` ($2 N^2$ FLOPs/iter via in-place triangular solves).
 
 ### 2.4 Over-Relaxation, Unscaled KKT Stopping, Adaptive-$\rho$ Freeze & Infeasibility Certificates
-With over-relaxation $\omega \in [1.0, 1.95]$ (default `1.6`), unscaled KKT residuals $r_{\text{prim}}$, $r_{\text{dual}} = \|Q x + c + y_1 + A_{\text{eff}}^\top y_2\|_\infty$, and polished candidate violation $v_{\max}$ on $\hat{x} = \operatorname{clip}(z_1, l_b, u_b)$ are evaluated in original physical units every `5` iterations (and at `iter = 0` for warm starts, including subdifferential complementarity verification).
+With over-relaxation $\omega \in [1.0, 1.95]$ (default `1.6`), unscaled KKT residuals $r_{\text{prim}}$, $r_{\text{dual}} = \|Q x + c + y_1 + A_{\text{eff}}^\top y_2\|_\infty$, and polished candidate violation $v_{\max}$ on $\hat{x} = \mathrm{clip}(z_1, l_b, u_b)$ are evaluated in original physical units every `5` iterations (and at `iter = 0` for warm starts, including subdifferential complementarity verification).
 
 Adaptive $\rho$ balancing checks normalized scaled primal/dual residual ratios every `25` iterations, refactorizing only when $\tau \notin [0.2, 5.0]$, and freezes permanently after `max_iter / 2` iterations or `6` updates so the metric $R \succ 0$ stays strictly stationary and guarantees global Douglas–Rachford Fejér convergence.
 

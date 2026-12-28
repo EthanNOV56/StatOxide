@@ -124,6 +124,11 @@ RE_MD_INLINE_MATH = re.compile(r"(?<!\$)\$(?!\$|\s)([^$\n]+?)(?<!\s)\$(?!\$)")
 RE_MD_LEADING_SUBSCRIPT = re.compile(r"(?<!\$)\$_")
 RE_MD_SLASH_DOLLAR = re.compile(r"\$/\$")
 RE_MD_UNESCAPED_PIPE = re.compile(r"(?<!\\)(?:\\\\)*\|")
+RE_MD_DISALLOWED_MACRO = re.compile(
+    r"(?<!\\)(?:\\\\)*"
+    r"(\\(?:operatorname|DeclareMathOperator|newcommand|renewcommand|def|href|url|style|class))"
+    r"(?![A-Za-z])"
+)
 RE_MD_CURRENCY = re.compile(
     r"(?<![A-Za-z0-9_\\])\$\d[\d,]*(?:\.\d+)?(?:[KMBkmb])?"
     r"(?=(?:\s+(?![+\-*/=<>^\\])|[,.;:!?)/]|$))"
@@ -763,8 +768,26 @@ def check_hygiene(repo_root: Path = REPO_ROOT) -> CheckResult:
     )
 
 
+def _scan_disallowed_math_macros(spans: list[str], rel: str, lineno: int) -> list[str]:
+    """Flag GitHub MathJax-disallowed LaTeX macros inside extracted math spans."""
+    findings: list[str] = []
+    for span in spans:
+        for m_macro in RE_MD_DISALLOWED_MACRO.finditer(span):
+            macro = m_macro.group(1)
+            hint = (
+                r"(use `\mathrm{...}` instead of `\operatorname{...}`)"
+                if macro == r"\operatorname"
+                else "(GitHub MathJax disallows this macro)"
+            )
+            findings.append(
+                f"{rel}:{lineno}: GFM math hazard [disallowed-macro] `{macro}` inside math span "
+                f"{hint}"
+            )
+    return findings
+
+
 def scan_markdown_math(text: str, rel: str) -> list[str]:
-    """Scan one Markdown file for GFM inline-math rendering hazards."""
+    """Scan one Markdown file for GFM math rendering hazards."""
     findings: list[str] = []
     fence: tuple[str, int] | None = None
     in_display_math = False
@@ -786,25 +809,32 @@ def scan_markdown_math(text: str, rel: str) -> list[str]:
         line = RE_MD_ESCAPED_DOLLAR.sub(r"\1", line)
 
         is_table_row = raw_line.lstrip().startswith("|")
-        if is_table_row and not in_display_math:
-            for m_dd in RE_MD_DISPLAY_MATH.finditer(line):
-                if RE_MD_UNESCAPED_PIPE.search(m_dd.group(0)):
-                    findings.append(
-                        f"{rel}:{lineno}: GFM math hazard [table-pipe] unescaped `|` inside "
-                        f"display math `{m_dd.group(0)}` on table row "
-                        r"(use `\mid`, `\|`, or `\lvert`/`\rvert`)"
-                    )
+        math_spans: list[str] = []
+
+        if in_display_math:
+            if "$$" in line:
+                before_close, line = line.split("$$", 1)
+                math_spans.append(before_close)
+                in_display_math = False
+            else:
+                findings.extend(_scan_disallowed_math_macros([line], rel, lineno))
+                continue
+
+        for m_dd in RE_MD_DISPLAY_MATH.finditer(line):
+            math_spans.append(m_dd.group(0))
+            if is_table_row and RE_MD_UNESCAPED_PIPE.search(m_dd.group(0)):
+                findings.append(
+                    f"{rel}:{lineno}: GFM math hazard [table-pipe] unescaped `|` inside "
+                    f"display math `{m_dd.group(0)}` on table row "
+                    r"(use `\mid`, `\|`, or `\lvert`/`\rvert`)"
+                )
 
         no_dd = RE_MD_DISPLAY_MATH.sub("", line)
-        if in_display_math:
-            if "$$" in no_dd:
-                in_display_math = False
-                no_dd = no_dd.split("$$", 1)[1]
-            else:
-                continue
-        elif "$$" in no_dd:
+        if "$$" in no_dd:
+            before_open, after_open = no_dd.split("$$", 1)
             in_display_math = True
-            no_dd = no_dd.split("$$", 1)[0]
+            math_spans.append(after_open)
+            no_dd = before_open
 
         if RE_MD_LEADING_SUBSCRIPT.search(no_dd):
             findings.append(
@@ -818,14 +848,16 @@ def scan_markdown_math(text: str, rel: str) -> list[str]:
                 "boundaries (use `$a, b$` or `$a$ / $b$`)"
             )
 
-        if is_table_row:
-            for m_math in RE_MD_INLINE_MATH.finditer(no_dd):
-                if RE_MD_UNESCAPED_PIPE.search(m_math.group(1)):
-                    findings.append(
-                        f"{rel}:{lineno}: GFM math hazard [table-pipe] unescaped `|` inside "
-                        f"inline math `{m_math.group(0)}` on table row "
-                        r"(use `\mid`, `\|`, or `\lvert`/`\rvert`)"
-                    )
+        for m_math in RE_MD_INLINE_MATH.finditer(no_dd):
+            math_spans.append(m_math.group(1))
+            if is_table_row and RE_MD_UNESCAPED_PIPE.search(m_math.group(1)):
+                findings.append(
+                    f"{rel}:{lineno}: GFM math hazard [table-pipe] unescaped `|` inside "
+                    f"inline math `{m_math.group(0)}` on table row "
+                    r"(use `\mid`, `\|`, or `\lvert`/`\rvert`)"
+                )
+
+        findings.extend(_scan_disallowed_math_macros(math_spans, rel, lineno))
 
         if no_dd.count("$") % 2 == 1:
             rem = RE_MD_INLINE_MATH.sub("", no_dd)

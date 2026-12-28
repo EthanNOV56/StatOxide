@@ -80,9 +80,9 @@ with entry $(i, j)$ ($0 \le j \le i < d$) located at `lower_tri_index(i, j) = i 
 2. **Thread-Safe Graph Sharing:** `CompiledGraph` and `CpuBackend` are `Send + Sync`. Multiple parallel NUTS/HMC chains share a single `&CompiledGraph` while owning independent `EvalWorkspace` instances.
 3. **Stable Parameter & Data-Slot Indices Under DCE:** Dead-code elimination and constant folding prune unreachable nodes and constant subtrees while preserving registered parameter indices (`0..n_params()`) and data-slot indices (`0..n_data_slots()`). Unreachable parameters receive exact `0.0` gradients and HVP entries.
 4. **Tail-Stable Special-Function Derivatives:**
-   - $\frac{d}{dx} \ln \Phi(x) = \phi(x) / \Phi(x)$ evaluates $\sqrt{2/\pi} / \operatorname{erfcx}(-x / \sqrt{2})$ for $x < 0$, cancelling $e^{-x^2/2}$ analytically and preventing $0/0$ across extreme left tails ($x = -40, -1000, -10^6$).
+   - $\frac{d}{dx} \ln \Phi(x) = \phi(x) / \Phi(x)$ evaluates $\sqrt{2/\pi} / \mathrm{erfcx}(-x / \sqrt{2})$ for $x < 0$, cancelling $e^{-x^2/2}$ analytically and preventing $0/0$ across extreme left tails ($x = -40, -1000, -10^6$).
    - $\frac{d^2}{dx^2} \ln \Phi(x) = -r(x)(x + r(x))$ transitions to its convergent-precision asymptotic expansion for $x \le -100$ to avoid catastrophic cancellation in $x + r(x)$.
-   - $\frac{d}{dx} \operatorname{expit}(x)$ evaluates $\operatorname{expit}(x) \operatorname{expit}(-x)$ and $\frac{d}{dx} \tanh(x)$ evaluates $1 / \cosh^2(x)$ for $|x| > 1$, preventing cancellation in saturated tails.
+   - $\frac{d}{dx} \mathrm{expit}(x)$ evaluates $\mathrm{expit}(x) \mathrm{expit}(-x)$ and $\frac{d}{dx} \tanh(x)$ evaluates $1 / \cosh^2(x)$ for $|x| > 1$, preventing cancellation in saturated tails.
 5. **Cancellation-Free Fused Likelihoods:**
    - `normal_logpdf_sum` computes $(\bar{y}, S_{yy})$ via Welford's one-pass algorithm, yielding exact $O(1)$ evaluation, gradient, and HVP per leapfrog step.
    - `linear_normal_logpdf_sum` evaluates residuals $r_i = x_i^\top \beta - y_i$ directly over contiguous row-major data rather than forming normal equations $X^\top X$.

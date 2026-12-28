@@ -17,8 +17,8 @@ LinearSpan (`0.1.6`) supplies the dense, sparse and banded kernels in `so-linalg
 - **Discrete Lyapunov & Sylvester equations:** Given $A \in \mathbb{R}^{m \times m}$, $B \in \mathbb{R}^{n \times n}$, and $Q \in \mathbb{R}^{m \times m}$ (or $C \in \mathbb{R}^{m \times n}$), solve
   $$X = A X A^\top + Q \qquad \text{and} \qquad X - A X B = C.$$
 - **Banded SPD systems:** Given symmetric positive definite $A \in \mathbb{R}^{n \times n}$ with $A_{ij} = 0$ for $|i - j| > b$ and right-hand side $y \in \mathbb{R}^{n}$, solve $A x = y$.
-- **Multi-way weighted HDFE projection:** Given $G \ge 1$ categorical indicator matrices $D_0, \dots, D_{G-1}$ with $K_0, \dots, K_{G-1}$ levels over $n$ observations and diagonal positive weights $W = \operatorname{diag}(w_1, \dots, w_n)$, prune singletons, determine $\operatorname{rank}([D_0, \dots, D_{G-1}])$, and project any column $y \in \mathbb{R}^n$ onto $\bigcap_{g=0}^{G-1} \operatorname{col}(D_g)^{\perp_W}$:
-  $$e^* = \arg\min_{y - e \in \sum_g \operatorname{col}(D_g)} \|e\|_W^2, \qquad \langle u, v \rangle_W = u^\top W v.$$
+- **Multi-way weighted HDFE projection:** Given $G \ge 1$ categorical indicator matrices $D_0, \dots, D_{G-1}$ with $K_0, \dots, K_{G-1}$ levels over $n$ observations and diagonal positive weights $W = \mathrm{diag}(w_1, \dots, w_n)$, prune singletons, determine $\mathrm{rank}([D_0, \dots, D_{G-1}])$, and project any column $y \in \mathbb{R}^n$ onto $\bigcap_{g=0}^{G-1} \mathrm{col}(D_g)^{\perp_W}$:
+  $$e^* = \arg\min_{y - e \in \sum_g \mathrm{col}(D_g)} \|e\|_W^2, \qquad \langle u, v \rangle_W = u^\top W v.$$
 
 ---
 
@@ -52,7 +52,7 @@ By induction, $X_k = \sum_{j=0}^{2^k - 1} A^j Q (A^\top)^j$ and $\|X - X_k\| = O
 
 For the discrete Sylvester equation $X - A X B = C$, the analogous doubling recurrence is
 $$X_{k+1} = X_k + A_k X_k B_k, \qquad A_{k+1} = A_k^2, \qquad B_{k+1} = B_k^2.$$
-A subtle overflow hazard arises when $\rho(A) \rho(B) < 1$ yet one factor has spectral radius $> 1$ (e.g., $\|A\| = 4$, $\|B\| = 0.1$). The product $A_k X_k B_k$ is invariant under $(A_k, B_k) \mapsto (s A_k, s^{-1} B_k)$. LinearSpan uses power-of-two balancing to limit growth. If doubling fails and $m n \le 512$, a direct LU solve of $(I_{mn} - B^\top \otimes A) \operatorname{vec}(X) = \operatorname{vec}(C)$ can recover a unique solution.
+A subtle overflow hazard arises when $\rho(A) \rho(B) < 1$ yet one factor has spectral radius $> 1$ (e.g., $\|A\| = 4$, $\|B\| = 0.1$). The product $A_k X_k B_k$ is invariant under $(A_k, B_k) \mapsto (s A_k, s^{-1} B_k)$. LinearSpan uses power-of-two balancing to limit growth. If doubling fails and $m n \le 512$, a direct LU solve of $(I_{mn} - B^\top \otimes A) \mathrm{vec}(X) = \mathrm{vec}(C)$ can recover a unique solution.
 
 ### 2.3 Exact $O(n b^2)$ Banded SPD Cholesky
 
@@ -89,8 +89,8 @@ An observation belonging to a fixed-effect group of size 1 is perfectly absorbed
 
 Over the retained active sample with $K_g$ non-empty levels per dimension:
 
-- **$G = 1$:** $\operatorname{rank}(D_0) = K_0$ (exact).
-- **$G = 2$:** Form the bipartite graph with $K_0 + K_1$ vertices and one edge $(g_0(i), K_0 + g_1(i))$ per active observation. By the Abowd–Creecy–Kramarz (2002) mobility-group theorem, the nullspace of $[D_0, D_1]$ is spanned by the indicator differences on each connected component, so $\operatorname{rank}([D_0, D_1]) = K_0 + K_1 - C(0, 1)$ is **exact**, computed in $O(n \alpha(K_0 + K_1))$ via iterative path-halving Union–Find.
+- **$G = 1$:** $\mathrm{rank}(D_0) = K_0$ (exact).
+- **$G = 2$:** Form the bipartite graph with $K_0 + K_1$ vertices and one edge $(g_0(i), K_0 + g_1(i))$ per active observation. By the Abowd–Creecy–Kramarz (2002) mobility-group theorem, the nullspace of $[D_0, D_1]$ is spanned by the indicator differences on each connected component, so $\mathrm{rank}([D_0, D_1]) = K_0 + K_1 - C(0, 1)$ is **exact**, computed in $O(n \alpha(K_0 + K_1))$ via iterative path-halving Union–Find.
 - **$G \ge 3$:** Following `reghdfe` and `fixest`, redundant constraints for each additional dimension $g \ge 2$ are bounded below by $\max_{0 \le h < g} C(h, g)$, yielding
   $$\text{absorbed\_dof} = \sum_{g=0}^{G-1} K_g - \sum_{g=1}^{G-1} \max_{0 \le h < g} C(h, g).$$
   This is exact for all crossed, balanced, disconnected-block, and nested multi-way panels (where nesting manifests as $C(h, g) = K_g$), and constitutes a sharp upper bound in the presence of rare irreducible 3-way hypergraph cycles.
@@ -101,9 +101,9 @@ For each dimension $g$, let $P_g$ be the $W$-orthogonal group-mean projection an
 
 Instead, define the **symmetric** alternating projection operator (Halperin; Gaure 2013; Berge 2018):
 $$T = M_0 M_1 \cdots M_{G-2} M_{G-1} M_{G-2} \cdots M_1 M_0 = S^* S, \qquad S = M_{G-1} \cdots M_0.$$
-Because $T = S^* S$ is $W$-self-adjoint with spectrum in $[0, 1]$ and $\ker(I - T) = \mathcal{N} = \bigcap_g \operatorname{col}(D_g)^{\perp_W}$, the complementary operator $A = I - T$ is $W$-self-adjoint, positive semidefinite, and **strictly positive definite on $\mathcal{N}^\perp = \sum_g \operatorname{col}(D_g)$**. Writing $e^* = y - x$ with $x \in \mathcal{N}^\perp$, the optimality condition $(I - T) e^* = 0$ is equivalent to the symmetric positive definite linear system on $\mathcal{N}^\perp$:
+Because $T = S^* S$ is $W$-self-adjoint with spectrum in $[0, 1]$ and $\ker(I - T) = \mathcal{N} = \bigcap_g \mathrm{col}(D_g)^{\perp_W}$, the complementary operator $A = I - T$ is $W$-self-adjoint, positive semidefinite, and **strictly positive definite on $\mathcal{N}^\perp = \sum_g \mathrm{col}(D_g)$**. Writing $e^* = y - x$ with $x \in \mathcal{N}^\perp$, the optimality condition $(I - T) e^* = 0$ is equivalent to the symmetric positive definite linear system on $\mathcal{N}^\perp$:
 $$(I - T) x = (I - T) y.$$
-Initializing $e_0 = M_0 y$ (already in $\operatorname{col}(D_0)^{\perp_W}$) and running $W$-inner-product Conjugate Gradient updates $e_{k+1} = e_k - \alpha_k p_k$ directly, reducing the effective condition number from $\kappa$ to $\sqrt{\kappa}$ (superlinear / square-root acceleration: typically 5–30 iterations instead of thousands).
+Initializing $e_0 = M_0 y$ (already in $\mathrm{col}(D_0)^{\perp_W}$) and running $W$-inner-product Conjugate Gradient updates $e_{k+1} = e_k - \alpha_k p_k$ directly, reducing the effective condition number from $\kappa$ to $\sqrt{\kappa}$ (superlinear / square-root acceleration: typically 5–30 iterations instead of thousands).
 
 To prevent finite-precision drift in the CG residual recurrence $r_{k+1} = r_k - \alpha_k q_k$ on near-disconnected graphs, `HdfeResult` checks the **true orthogonality residual**
 $$\max_{0 \le g < G} \|P_g e_k\|_W = \max_{0 \le g < G} \sqrt{\sum_{c=0}^{K_g - 1} \left(\frac{S_{g, c}}{W_{g, c}}\right) S_{g, c}}, \qquad S_{g, c} = \sum_{i : g(i) = c} w_i e_{k, i}$$

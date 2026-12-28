@@ -12,11 +12,11 @@
 Statistical computing relies on scalar transcendental functions, distribution tail integrals, quantile inversions, quadrature rules, and discrete Fourier transforms across extreme parameter ranges:
 
 - **Tail probabilities & log-probabilities:** $P(a, x)$, $Q(a, x) = 1 - P(a, x)$, $I_x(a, b)$, $\Phi(x)$, $\bar{\Phi}(x) = 1 - \Phi(x)$, $\ln \Phi(x)$, and noncentral $\chi^2, t, F$ CDFs down to $10^{-300}$.
-- **Quantile inversions:** Solving $P(a, x) = p$, $Q(a, x) = q$, $I_x(a, b) = p$, $\Phi(x) = p$, $\operatorname{erf}(x) = y$, and $w e^w = x$ to near full IEEE-754 `f64` precision ($10^{-13}\text{--}10^{-15}$).
+- **Quantile inversions:** Solving $P(a, x) = p$, $Q(a, x) = q$, $I_x(a, b) = p$, $\Phi(x) = p$, $\mathrm{erf}(x) = y$, and $w e^w = x$ to near full IEEE-754 `f64` precision ($10^{-13}\text{--}10^{-15}$).
 - **Special kernels:** Polygamma $\psi^{(n)}(x)$ for MLE/GLM/Dirichlet Fisher information, modified Bessel $I_\nu(x), K_\nu(x)$ for von Mises, Generalized Hyperbolic, noncentral $\chi^2$, and Matérn covariance kernels, Owen's $T(h, a)$ for Skew-Normal CDFs, and hypergeometric ${}_1F_1, \, {}_2F_1$.
 - **Numerical integration & transforms:** Compensated summation, overflow-safe log-space reductions, Gauss-Legendre/Gauss-Hermite rules, adaptive Gauss-Kronrod G7-K15 quadrature, and $O(n \log n)$ arbitrary-length FFT / sample autocovariance.
 
-Naive textbook implementations fail catastrophically in statistical workloads due to three recurrent mechanisms: (i) **subtractive cancellation** ($1 - P$, `lgamma(a) + lgamma(b) - lgamma(a+b)` for $a, b \gg 1$, alternating series), (ii) **intermediate overflow/underflow** ($e^{x^2}\operatorname{erfc}(x)$ for $x > 26$, $e^{-\lambda/2}$ in noncentral distributions for $\lambda > 1500$, $H_n(x)$ overflow at $n > 105$), and (iii) **unbracketed root-finding divergence** in skewed small-parameter Beta/Gamma quantiles.
+Naive textbook implementations fail catastrophically in statistical workloads due to three recurrent mechanisms: (i) **subtractive cancellation** ($1 - P$, `lgamma(a) + lgamma(b) - lgamma(a+b)` for $a, b \gg 1$, alternating series), (ii) **intermediate overflow/underflow** ($e^{x^2}\mathrm{erfc}(x)$ for $x > 26$, $e^{-\lambda/2}$ in noncentral distributions for $\lambda > 1500$, $H_n(x)$ overflow at $n > 105$), and (iii) **unbracketed root-finding divergence** in skewed small-parameter Beta/Gamma quantiles.
 
 ---
 
@@ -30,7 +30,7 @@ $$\Delta(x) = \ln\Gamma(x) - \left(x - \frac{1}{2}\right)\ln x + x - \frac{1}{2}
 
 At $x = 10$, the 8th term is $\approx 3 \times 10^{-17} < \epsilon_{\text{mach}}/2$. Combining $\Delta(x)$ with the cancellation-free helper
 
-$$\operatorname{ln1p\_minus\_x}(u) = \ln(1 + u) - u = -u^2 \sum_{k=2}^{\infty} \frac{(-u)^{k-2}}{k} \quad (|u| < 0.05)$$
+$$\mathrm{ln1p\_minus\_x}(u) = \ln(1 + u) - u = -u^2 \sum_{k=2}^{\infty} \frac{(-u)^{k-2}}{k} \quad (|u| < 0.05)$$
 
 eliminates leading-digit cancellation across three critical log-prefactors:
 
@@ -56,9 +56,9 @@ eliminates leading-digit cancellation across three critical log-prefactors:
   $$Q(a, x) = \frac{x^a e^{-x}}{\Gamma(a)} \cdot \cfrac{1}{x + 1 - a - \cfrac{1(1-a)}{x + 3 - a - \cfrac{2(2-a)}{x + 5 - a - \cdots}}},$$
   returning $\exp(\ln D - \ln f)$ so small $f$ cannot cancel underflow in $D$.
 - **Temme's uniform asymptotic expansion ($a \ge 1000$, $-0.30 \le (x - a)/a \le 0.40$):**
-  With $\sigma = (x - a)/a$ and $\eta = \operatorname{sign}(\sigma)\sqrt{-2(\ln(1+\sigma)-\sigma)}$, repeated integration by parts yields
-  $$P(a, x) = \frac{1}{2}\operatorname{erfc}\!\left(-\eta\sqrt{\frac{a}{2}}\right) - \frac{e^{-\frac{1}{2}a\eta^2 - \Delta(a)}}{\sqrt{2\pi a}} \sum_{k=0}^{4} \frac{d_k(\eta)}{a^k},$$
-  where $d_0(\eta) = \frac{1}{\sigma(\eta)} - \frac{1}{\eta}$ and $\eta\, d_k(\eta) = d_{k-1}'(\eta) - d_{k-1}'(0)$ (the constants $d_{k-1}'(0)$ sum to $\Gamma^*(a) = e^{\Delta(a)}$, canceling the $1/\Gamma^*(a)$ prefactor on $\operatorname{erfc}$). This delivers $O(1)$ runtime and $\le 2 \times 10^{-15}$ relative accuracy even at $a = 10^{12}$.
+  With $\sigma = (x - a)/a$ and $\eta = \mathrm{sign}(\sigma)\sqrt{-2(\ln(1+\sigma)-\sigma)}$, repeated integration by parts yields
+  $$P(a, x) = \frac{1}{2}\mathrm{erfc}\!\left(-\eta\sqrt{\frac{a}{2}}\right) - \frac{e^{-\frac{1}{2}a\eta^2 - \Delta(a)}}{\sqrt{2\pi a}} \sum_{k=0}^{4} \frac{d_k(\eta)}{a^k},$$
+  where $d_0(\eta) = \frac{1}{\sigma(\eta)} - \frac{1}{\eta}$ and $\eta\, d_k(\eta) = d_{k-1}'(\eta) - d_{k-1}'(0)$ (the constants $d_{k-1}'(0)$ sum to $\Gamma^*(a) = e^{\Delta(a)}$, canceling the $1/\Gamma^*(a)$ prefactor on $\mathrm{erfc}$). This delivers $O(1)$ runtime and $\le 2 \times 10^{-15}$ relative accuracy even at $a = 10^{12}$.
 
 ### 2.3 Regularized Incomplete Beta & Safeguarded Halley-Newton Inversion
 
@@ -70,10 +70,10 @@ eliminates leading-digit cancellation across three critical log-prefactors:
 
 ### 2.4 Scaled Error Function, Wichura AS 241 & Owen's $T$
 
-- **`erfcx(x)`:** Uses $e^{x^2}\operatorname{erfc}(x)$ on $[0, 5)$ and Laplace's continued fraction in $z = 2x^2$,
-  $$\operatorname{erfcx}(x) = \frac{1}{\sqrt{\pi}\,x} \cfrac{1}{1 + \cfrac{1/z}{1 + \cfrac{2/z}{1 + \cdots}}},$$
+- **`erfcx(x)`:** Uses $e^{x^2}\mathrm{erfc}(x)$ on $[0, 5)$ and Laplace's continued fraction in $z = 2x^2$,
+  $$\mathrm{erfcx}(x) = \frac{1}{\sqrt{\pi}\,x} \cfrac{1}{1 + \cfrac{1/z}{1 + \cfrac{2/z}{1 + \cdots}}},$$
   for $x \ge 5$, achieving $< 10^{-15}$ relative accuracy without overflow or subnormal loss up to $x = 10^{150}$.
-- **`log_ndtr(x)`:** Evaluates $\ln(1 - \bar{\Phi}(x))$ via `ln_1p` for $x > 0$, $\ln\Phi(x)$ on $[-6, 0]$, and $-\frac{1}{2}x^2 + \ln(\frac{1}{2}\operatorname{erfcx}(-x/\sqrt{2}))$ for $x < -6$, staying accurate down to $x = -10^{150}$.
+- **`log_ndtr(x)`:** Evaluates $\ln(1 - \bar{\Phi}(x))$ via `ln_1p` for $x > 0$, $\ln\Phi(x)$ on $[-6, 0]$, and $-\frac{1}{2}x^2 + \ln(\frac{1}{2}\mathrm{erfcx}(-x/\sqrt{2}))$ for $x < -6$, staying accurate down to $x = -10^{150}$.
 - **`norm_ppf` / `norm_isf`:** Wichura AS 241 degree-(7, 7) minimax rational approximations across 3 regions ($|p - 0.5| \le 0.425$, $r \le 5$, $r > 5$ for $r = \sqrt{-\ln\min(p, 1-p)}$) followed by one Halley polish step; `norm_isf(q) = -norm_ppf(q)` avoids `1 - q` cancellation.
 - **`owens_t(h, a)`:** Reduces $|a| > 1$ to $[0, 1/|a|]$ via the cancellation-free survival form
   $$T(h, a) = \frac{1}{2}\bigl(\bar{\Phi}(h) + \bar{\Phi}(ah)\bigr) - \bar{\Phi}(h)\bar{\Phi}(ah) - T\!\left(ah, \frac{1}{a}\right),$$
@@ -104,7 +104,7 @@ For Poisson-weighted mixtures $F = \sum_{k=0}^\infty w_k(\lambda)\,G_k(y)$, star
 
 - **Gauss-Legendre & Gauss-Hermite:** Newton-Raphson on three-term recurrences from Tricomi / Abramowitz-Stegun asymptotic guesses. Gauss-Hermite uses orthonormalized $\tilde{H}_k(x) = \pi^{-1/4}(2^k k!)^{-1/2} H_k(x)$ so high orders ($n > 100$) never overflow $n!$.
 - **Adaptive G7-K15 (`quad_adaptive`):** QUADPACK `dqk15` open rule with rescaled oscillation error estimate `resasc * (200 * err / resasc)^1.5`, binary-heap panel priority queue ordered via `f64::total_cmp`, Neumaier final panel summation, and QUADPACK rational transformations for semi-infinite/infinite domains.
-- **FFT & Autocovariance (`fft`):** Iterative radix-2 Cooley-Tukey for $n = 2^m$ (exact per-stage `sin_cos` twiddles, zero phase drift) and Bluestein's chirp-z transform for arbitrary $n$ using `((k as u128) * (k as u128)) % (2 * n as u128)` before multiplying by $-\pi/n$ so quadratic phase angles retain full 53-bit precision even for large $n$. `rfft` uses length-$n/2$ complex packing for even $n$. `autocovariance_fft` centers with `NeumaierSum`, zero-pads to $M = \operatorname{next\_pow2}(2n - 1)$, and computes $\operatorname{IFFT}(|\operatorname{FFT}(y)|^2)/n$.
+- **FFT & Autocovariance (`fft`):** Iterative radix-2 Cooley-Tukey for $n = 2^m$ (exact per-stage `sin_cos` twiddles, zero phase drift) and Bluestein's chirp-z transform for arbitrary $n$ using `((k as u128) * (k as u128)) % (2 * n as u128)` before multiplying by $-\pi/n$ so quadratic phase angles retain full 53-bit precision even for large $n$. `rfft` uses length-$n/2$ complex packing for even $n$. `autocovariance_fft` centers with `NeumaierSum`, zero-pads to $M = \mathrm{next\_pow2}(2n - 1)$, and computes $\mathrm{IFFT}(|\mathrm{FFT}(y)|^2)/n$.
 
 ---
 

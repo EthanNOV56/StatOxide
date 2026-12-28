@@ -55,7 +55,7 @@ This reproduces every canonical R `model.matrix` case exactly:
 ### 2.3 Arnoldi–Gram–Schmidt Polynomial Contrasts & Three-Term `poly`
 
 #### Categorical `ContrastKind::Poly`
-Forming a raw Vandermonde matrix $[1, s, s^2, \dots, s^{K-1}]$ over centered scores $s_r = r - (K - 1)/2$ overflows IEEE-754 `f64` for large $K$ and suffers exponential condition-number growth. Instead, `contr_poly_row_major` initializes $q_0 = \mathbf{1}_K / \sqrt{K}$ and generates each successive degree via an **Arnoldi step** $v_d = s \odot q_{d-1}$, followed by **two passes of Modified Gram–Schmidt** against $\{q_0, \dots, q_{d-1}\}$ and normalization. Because $\operatorname{span}(q_0, \dots, q_{d-1}, s \odot q_{d-1}) = \operatorname{span}(1, s, \dots, s^d)$ and $q_{d-1}$ has unit norm, intermediate vectors stay $O(K)$ in magnitude and achieve $\|Q^\top Q - I\|_\infty < 10^{-14}$ even at high $K$.
+Forming a raw Vandermonde matrix $[1, s, s^2, \dots, s^{K-1}]$ over centered scores $s_r = r - (K - 1)/2$ overflows IEEE-754 `f64` for large $K$ and suffers exponential condition-number growth. Instead, `contr_poly_row_major` initializes $q_0 = \mathbf{1}_K / \sqrt{K}$ and generates each successive degree via an **Arnoldi step** $v_d = s \odot q_{d-1}$, followed by **two passes of Modified Gram–Schmidt** against $\{q_0, \dots, q_{d-1}\}$ and normalization. Because $\mathrm{span}(q_0, \dots, q_{d-1}, s \odot q_{d-1}) = \mathrm{span}(1, s, \dots, s^d)$ and $q_{d-1}$ has unit norm, intermediate vectors stay $O(K)$ in magnitude and achieve $\|Q^\top Q - I\|_\infty < 10^{-14}$ even at high $K$.
 
 #### Continuous Orthogonal Polynomials (`PolyState`)
 Given training values $x_1, \dots, x_n$ and degree $d < n$:

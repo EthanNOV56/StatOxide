@@ -53,7 +53,7 @@
 - `SoError::NonFiniteInput` — Any `NaN`/`Inf` in `X`, `y`, weights, offsets, bounds, or hyperparameters.
 - `SoError::DimensionMismatch` — Row/column mismatches across `X`, `y`, `Z`, `weights`, `groups`, `R`/`q`, or prediction matrices.
 - `SoError::InvalidInput` — Support violations (e.g., Binomial $y \notin [0, 1]$, Gamma $y \le 0$, `OrderedModel` containing an explicit constant column, `tau` $\notin (0, 1)$, `frac` $\notin (0, 1]$).
-- `SoError::InsufficientObservations` — $n \le \operatorname{rank}(X)$, fewer than 2 clusters/groups/time periods, or empty regimes in Chow/Goldfeld–Quandt/Hurdle.
+- `SoError::InsufficientObservations` — $n \le \mathrm{rank}(X)$, fewer than 2 clusters/groups/time periods, or empty regimes in Chow/Goldfeld–Quandt/Hurdle.
 - `SoError::SingularMatrix` — Zero-rank design, non-SPD covariance in GLS/Wald/Cholesky, or collinear contrast in wild bootstrap.
 - `SoError::NumericalInstability` — Unit leverage ($h_{ii} \ge 1$) under `HC2`/`HC3`/`HC4` or non-finite objective evaluation.
 

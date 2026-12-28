@@ -57,13 +57,13 @@ At query point $x$, `GrfCausalForest` solves the exact forest-weighted local Rob
 
 $$\hat{\tau}(x) = \frac{\sum_{i=1}^n \alpha_i(x) (\tilde{W}_i - \bar{W}_\alpha(x)) (\tilde{Y}_i - \bar{Y}_\alpha(x))}{\sum_{i=1}^n \alpha_i(x) (\tilde{W}_i - \bar{W}_\alpha(x))^2}, \qquad \hat{\tau}_{\text{IV}}(x) = \frac{\sum_{i=1}^n \alpha_i(x) (\tilde{Z}_i - \bar{Z}_\alpha(x)) (\tilde{Y}_i - \bar{Y}_\alpha(x))}{\sum_{i=1}^n \alpha_i(x) (\tilde{Z}_i - \bar{Z}_\alpha(x)) (\tilde{W}_i - \bar{W}_\alpha(x))}.$$
 
-To compute pointwise standard errors without an $O(n)$ jackknife over all training observations, the $B$ trees are partitioned into $G$ groups (`num_groups`), each of size $\ell_g \ge 2$ sharing a without-replacement half-sample $\mathcal{H}_g$ of size $\lfloor n / 2 \rfloor$. Because finite-population half-sampling has variance factor $(1 - \frac{n/2}{n}) \cdot \frac{n}{n/2} = 1$, the conditional variance across half-sample expectations matches $\operatorname{Var}(\hat{\theta}(x))$ with unit scale.
+To compute pointwise standard errors without an $O(n)$ jackknife over all training observations, the $B$ trees are partitioned into $G$ groups (`num_groups`), each of size $\ell_g \ge 2$ sharing a without-replacement half-sample $\mathcal{H}_g$ of size $\lfloor n / 2 \rfloor$. Because finite-population half-sampling has variance factor $(1 - \frac{n/2}{n}) \cdot \frac{n}{n/2} = 1$, the conditional variance across half-sample expectations matches $\mathrm{Var}(\hat{\theta}(x))$ with unit scale.
 
 For each tree $b$, let $\hat{\psi}_b(x)$ be the linearized influence score evaluated at $\hat{\tau}(x)$ (e.g., $\hat{\psi}_b(x) = A(x)^{-1} \sum_{i \in L_b(x)} \alpha_{b,i}(x) (\tilde{W}_i - \bar{W}_\alpha(x))[(\tilde{Y}_i - \bar{Y}_\alpha(x)) - \hat{\tau}(x)(\tilde{W}_i - \bar{W}_\alpha(x))]$), with group mean $\bar{\psi}_g = \frac{1}{\ell_g} \sum_{b \in g} \hat{\psi}_b$. Decomposing total between-group variance and within-group Monte Carlo variance:
 
 $$V_{\text{total}} = \frac{1}{G - 1} \sum_{g=1}^G (\bar{\psi}_g - \bar{\psi})^2, \qquad V_{\text{within}} = \frac{1}{G} \sum_{g=1}^G \frac{1}{\ell_g (\ell_g - 1)} \sum_{b \in g} (\hat{\psi}_b - \bar{\psi}_g)^2,$$
 
-gives the debiased half-sample variance estimator $\widehat{\operatorname{Var}}(\hat{\theta}(x)) = V_{\text{total}} - \frac{G - 1}{G} V_{\text{within}}$ (retaining both the sampling variance and the residual finite-$B$ forest variance $V_{\text{within}} / G$, floored smoothly at $V_{\text{total}} / G$ when Monte Carlo fluctuation yields a non-positive raw difference). Confidence intervals use `so_special::norm_ppf(1.0 - alpha / 2.0)`.
+gives the debiased half-sample variance estimator $\widehat{\mathrm{Var}}(\hat{\theta}(x)) = V_{\text{total}} - \frac{G - 1}{G} V_{\text{within}}$ (retaining both the sampling variance and the residual finite-$B$ forest variance $V_{\text{within}} / G$, floored smoothly at $V_{\text{total}} / G$ when Monte Carlo fluctuation yields a non-positive raw difference). Confidence intervals use `so_special::norm_ppf(1.0 - alpha / 2.0)`.
 
 ### 2.4 Histogram GBDT Adapter over `arborsum-gbdt` (`gbdt.rs`)
 
