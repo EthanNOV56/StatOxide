@@ -44,6 +44,8 @@ from sklearn.linear_model import LogisticRegression, Ridge
 
 import statoxide as so
 
+_N_JOBS = max(1, int(os.environ.get("RAYON_NUM_THREADS", "4")))
+
 
 @dataclass
 class BenchRow:
@@ -118,7 +120,7 @@ def bench_hist_gbdt_20k(rng: np.random.Generator) -> list[BenchRow]:
             learning_rate=0.1,
             num_leaves=31,
             min_child_samples=20,
-            n_jobs=4,
+            n_jobs=_N_JOBS,
             verbose=-1,
             random_state=42,
         ).fit(X, y),
@@ -192,7 +194,7 @@ def bench_random_forest_5k(rng: np.random.Generator) -> list[BenchRow]:
             n_estimators=100,
             min_samples_leaf=5,
             max_features=5,
-            n_jobs=4,
+            n_jobs=_N_JOBS,
             random_state=42,
         ).fit(X, y),
         warmup=1,
@@ -206,7 +208,7 @@ def bench_random_forest_5k(rng: np.random.Generator) -> list[BenchRow]:
     return [
         BenchRow(
             workload="learners.fit_rf_reg Breiman (5k, p=15, 100t)",
-            oracle_name="sklearn.RF (n_jobs=4)",
+            oracle_name=f"sklearn.RF (n_jobs={_N_JOBS})",
             statoxide_ms=t_so_b,
             oracle_ms=t_sk,
             speedup=t_sk / t_so_b,
@@ -215,7 +217,7 @@ def bench_random_forest_5k(rng: np.random.Generator) -> list[BenchRow]:
         ),
         BenchRow(
             workload="learners.fit_rf_reg Honest (5k, p=15, 100t)",
-            oracle_name="sklearn.RF (n_jobs=4)",
+            oracle_name=f"sklearn.RF (n_jobs={_N_JOBS})",
             statoxide_ms=t_so_h,
             oracle_ms=t_sk,
             speedup=t_sk / t_so_h,
@@ -268,7 +270,7 @@ def bench_dml_plr_5k(rng: np.random.Generator) -> list[BenchRow]:
                 n_estimators=100,
                 num_leaves=31,
                 min_child_samples=20,
-                n_jobs=4,
+                n_jobs=_N_JOBS,
                 verbose=-1,
                 random_state=42,
             ),
@@ -276,7 +278,7 @@ def bench_dml_plr_5k(rng: np.random.Generator) -> list[BenchRow]:
                 n_estimators=100,
                 num_leaves=31,
                 min_child_samples=20,
-                n_jobs=4,
+                n_jobs=_N_JOBS,
                 verbose=-1,
                 random_state=42,
             ),
@@ -422,7 +424,7 @@ def bench_causal_forest_dml_2k(rng: np.random.Generator) -> list[BenchRow]:
             model_t=Ridge(alpha=1.0),
             n_estimators=100,
             cv=5,
-            n_jobs=4,
+            n_jobs=_N_JOBS,
             random_state=42,
         ).fit(Y, D, X=X),
         warmup=1,
@@ -442,7 +444,7 @@ def bench_causal_forest_dml_2k(rng: np.random.Generator) -> list[BenchRow]:
                 n_estimators=100,
                 num_leaves=31,
                 min_child_samples=20,
-                n_jobs=4,
+                n_jobs=_N_JOBS,
                 verbose=-1,
                 random_state=42,
             ),
@@ -450,13 +452,13 @@ def bench_causal_forest_dml_2k(rng: np.random.Generator) -> list[BenchRow]:
                 n_estimators=100,
                 num_leaves=31,
                 min_child_samples=20,
-                n_jobs=4,
+                n_jobs=_N_JOBS,
                 verbose=-1,
                 random_state=42,
             ),
             n_estimators=100,
             cv=5,
-            n_jobs=4,
+            n_jobs=_N_JOBS,
             random_state=42,
         ).fit(Y, D, X=X),
         warmup=1,

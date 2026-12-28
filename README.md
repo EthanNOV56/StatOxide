@@ -231,29 +231,28 @@ Statistical computing is often split across slow scripting loops, fragile C/Fort
 
 ## Benchmarks
 
-Headline verified portable `--release` speedups (**Hardware &amp; Environment Provenance:** `Intel Core Ultra 9 285H` 16-core hybrid P/E/LP-E, runtime AVX2+FMA dispatch, `30 GiB RAM`, `Linux 7.0.0 x86_64`, `rustc 1.100.0 (0ef1bc386 2026-11-09)`, Python `3.12.12` `benches/` `uv` oracle env, portable `--release` with `lto = "thin"` and zero `-C target-cpu=native`, quiet-host load, symmetric `4T` budget `RAYON_NUM_THREADS=4`, `OMP_NUM_THREADS=4`, `OPENBLAS_NUM_THREADS=4`; reproducible via `benches/bench_wave*.py`, `benches/bench_rivals_*.py`, and `crates/so-bench/`):
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/bench/v080-headline-dark.svg">
+    <img src="assets/bench/v080-headline-light.svg" width="880" alt="StatOxide 0.8.0 Cross-Ecosystem Speedup (4T Portable Release)">
+  </picture>
+</p>
 
-| Domain | Benchmark Workload | Live Reference / Baseline | Verified Result |
-| :--- | :--- | :--- | ---: |
-| `so-linalg` | Thin SVD (`SvdSolver`, $2000 \times 38$) | Unoptimized / nested-thread dispatch (`530.6 ms`) | **~127×** speedup (`1.09–1.52 ms`) |
-| `so-reg` | Rolling OLS ($T=100\text{k}, p=8, W=250\dots 5000$) | Direct per-window QR refit | **6.4×–112.3×** speedup |
-| `so-infer` | Paired Cross-Domain Bootstrap ($m=10\text{k}, B=2\text{k}$) | Materialized $B \times m$ schedule (`156.4 MiB`) | **250.7×** lower peak RAM (`624 KiB`) |
-| `so-stats` | 1D FFT-Binned KDE ($N=100\text{k}, M=512$) | `scipy.stats.gaussian_kde` | **94×** speedup |
-| `so-bayes` | Non-Centered Eight Schools NUTS (4 chains × 1k+1k) | `pymc.sample` (PyTensor C) | **65×** wall / **35×** sampling |
-| `so-survival` | Exact Tied Harrell C-Index ($N=50\text{k}$, Fenwick Tree) | `lifelines.concordance_index` | **51×** speedup |
-| `so-reg` | Profiled REML Linear Mixed Model ($N=10\text{k}$, 200 groups) | `statsmodels.MixedLM` | **23×** speedup |
-| `so-reg` | Quantile Regression Interior-Point LP | `statsmodels.QuantReg` | **21×** speedup |
-| `so-survival` | Cox PH Efron Partial Likelihood ($N=20\text{k}, p=10$) | `lifelines.CoxPHFitter` | **21×** speedup |
-| `so-bayes` | Bayesian Linear Regression NUTS ($N=500, p=5$, 4 chains) | `pymc.sample` (PyTensor C) | **20×** wall |
-| `so-causal` | `CausalForestDML` with GBDT Nuisance ($N=2\text{k}, p=10, 100\text{t}$) | `econml.CausalForestDML` (LGBM) | **7.0×** speedup |
-| `so-infer` | Exact-AD `statoxide.post` (`avg_predictions` / `avg_slopes`) | `statsmodels` marginal effects (`bench_wave_a2.py`) | **5.9×** / **2.7×** speedup |
-| `so-panel` | Multi-Outcome 2-Way HDFE Panel OLS (`PreparedFeOls`) | Re-demeaning $X$ per outcome | **5.1×–6.0×** speedup |
-| `so-learners` | Honest Random Forest Regressor ($N=5\text{k}, p=15, 100\text{t}$) | `sklearn.RandomForestRegressor` | **5.7×** speedup |
-| `so-tsa` | Cleveland STL Decomposition ($T=10\text{k}$, period=12) | `statsmodels.STL` | **5.5×** speedup |
-| `so-tsa` | ARMA(2,1) Exact State-Space Kalman MLE ($T=2\text{k}$) | `statsmodels.SARIMAX` | **3.4×** speedup |
-| `so-bayes` | Logistic Regression NUTS (`nuts_logreg_d100`, `FisherDiag`) | `nutpie` end-to-end (Rust/Numba) | **1.59×** E2E speedup |
+| Domain | Benchmark Workload | External Rival | StatOxide (`4T`) | Rival (`4T`) | Speedup (`4T` / `1T`) | Max Abs Err |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: |
+| `so-stats` | 1D FFT-Binned KDE ($N=100\text{k}, M=512$) | `scipy.stats.gaussian_kde` | `2.61 ms` | `205.88 ms` | **78.9×** / **79.1×** | `1.34e-05` |
+| `so-bayes` | Eight Schools NC NUTS (4×2k, total wall) | `pymc.sample` (`pymc`) | `15.94 ms` | `895.67 ms` | **56.2×** / **27.9×** | `2.08e-01` (MCSE) |
+| `so-survival` | Exact Tied Harrell C-Index ($N=50\text{k}$, Fenwick) | `lifelines.concordance_index` | `4.21 ms` | `195.06 ms` | **46.3×** / **47.6×** | `0.00e+00` |
+| `so-reg` | Profiled REML LMM ($N=10\text{k}$, 200 grps) | `statsmodels.MixedLM` | `13.64 ms` | `196.35 ms` | **14.4×** / **15.1×** | `7.08e-10` |
+| `so-panel` | Multi-Est 2-Way HDFE OLS (18 models, $120\times 12$) | `pyfixest.feols` (multi) | `5.04 ms` | `69.61 ms` | **13.8×** / **18.3×** | `3.33e-16` |
+| `so-causal` | `CausalForestDML` + GBDT ($N=2\text{k}, p=10, 100\text{t}$) | `econml.CausalForestDML` (LGBM) | `99.22 ms` | `852.10 ms` | **8.6×** / **3.0×** | `2.22e-02` ($\|\Delta\text{RMSE}\|$) |
+| `so-multivar` | Exact Ledoit–Wolf Shrinkage ($N=10\text{k}, p=30$) | `sklearn.LedoitWolf` | `0.29 ms` | `1.85 ms` | **6.4×** / **1.5×** | `6.66e-16` |
+| `so-bayes` | LogReg NUTS $D=20$ ($N=1\text{k}$, 4×1k, sampling) | `nutpie.sample` (Rust NUTS) | `140.84 ms` | `297.07 ms` | **2.1×** / **1.6×** | `3.00e-03` |
 
-See the **[Public Verification Corpus](docs/verification/README.md)** for full verification details:
+**Hardware &amp; Build Provenance:** `Intel Core Ultra 9 285H` (16-core hybrid P/E/LP-E, runtime `AVX2+FMA`), `30 GiB RAM`, `Linux 7.0.0 x86_64`, `rustc 1.100.0`, Python `3.12.12` (`benches/` locked `uv` env), StatOxide `0.8.0` (`c81aac8`, `LinearSpan 0.1.6` + `ArborSum 0.3.0`).
+Strictly portable `--release` (`lto = "thin"`, zero `-C target-cpu=native`), quiet-host run (`load average: 0.38`), symmetric `4T`/`1T` budgets (`RAYON`/`OMP`/`OPENBLAS`/`MKL`/`NUMEXPR`).
+
+See the **[Full `0.8.0` Benchmark Report (`docs/BENCHMARKS.md`)](docs/BENCHMARKS.md)** (complete `4T` &amp; `1T` domain tables across Waves A2–A4 and Waves 2–5, pinned rival versions, honest *Where Rivals Tie or Lead* caveats, and `161`-case Layer-1 `so-bench` dual-layout parity) and the **[Public Verification Corpus (V1–V18)](docs/verification/README.md)** for full accuracy &amp; reproducibility details:
 
 - **[Cross-Ecosystem Parity](docs/verification/cross-ecosystem-parity.md):** NIST StRD, SciPy, statsmodels, linearmodels, arch, scikit-learn, LightGBM, DoWhy, DoubleML, EconML, lifelines, PyMC, ArviZ, live R (`stats`, `MASS`, `sandwich`, `lmtest`, `survival`), and 10-estimator `so-r2` 3-way triangulation.
 - **[Composable Inference &amp; Resampling](docs/verification/composable-inference-and-resampling.md):** Multi-stage `OlsStage`/`LogitStage`/external `PoissonStage` pullbacks (`< 1e-12` vs. stacked LU), cross-domain DML / HDFE Conley–Taber / Cox PH Efron &amp; Breslow Lin–Wei (`<= 1e-16` vs R), 0-ULP paired `ResamplingPlan` &amp; `BlockBootstrapPlan`, joint `PosteriorEstimate`, and `EvidenceReport` (`schema_version = 1`).

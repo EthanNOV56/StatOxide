@@ -2,7 +2,8 @@
 """Zero-Node pure-Python static documentation site builder for StatOxide.
 
 Renders `README.md`, `CHANGELOG.md`, crate/Python READMEs, and `docs/**`
-together with `assets/brand/*.svg` into git-ignored `target/docs-site/`,
+together with `assets/brand/*.svg` and `assets/bench/*.svg` into git-ignored
+`target/docs-site/`,
 producing responsive HTML with light/dark theme switching, instant client-side
 JSON search, syntax-tinted code blocks, callout alerts, and an automated
 `--verify` crawler asserting zero broken internal links/anchors/assets and
@@ -324,6 +325,8 @@ def collect_pages(repo_root: Path) -> list[DocPage]:
         parts = rel_in_docs.parts
         if parts[0] == "verification":
             section = "Verification Corpus"
+        elif parts[0] == "BENCHMARKS.md":
+            section = "Benchmarks"
         elif parts[0] == "user-guide":
             section = "User Guide"
         elif parts[0] == "developer":
@@ -370,6 +373,7 @@ def build_nav_groups(pages: list[DocPage]) -> list[NavGroup]:
                 [
                     ("Home", "index.html"),
                     ("Overview & Quickstarts", "overview.html"),
+                    ("Benchmarks (v0.8.0)", "docs/BENCHMARKS.html"),
                     ("User Guide", "docs/user-guide/index.html"),
                     ("Documentation Hub", "docs/index.html"),
                     ("Changelog", "changelog.html"),
@@ -456,6 +460,7 @@ def build_nav_groups(pages: list[DocPage]) -> list[NavGroup]:
             "Roadmap & Benchmarks",
             _pick(
                 [
+                    ("v0.8.0 Benchmark Report", "docs/BENCHMARKS.html"),
                     ("Master Roadmap (v0.8–v1.0+)", "docs/developer/roadmap/index.html"),
                     ("Coverage & Gap Matrix", "docs/developer/roadmap/coverage-matrix.html"),
                     ("4-Layer Benchmark Spec", "docs/developer/roadmap/benchmarks.html"),
@@ -1894,6 +1899,7 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
     </div>
 
     <div class="lp-arch-links">
+      <a class="lp-arch-chip" href="docs/BENCHMARKS.html">Benchmarks (v0.8.0)</a>
       <a class="lp-arch-chip" href="docs/developer/architecture/overview.html">Architecture Overview</a>
       <a class="lp-arch-chip" href="docs/developer/decisions/ADR-001-first-principles-statistical-workspace.html">ADR-001: Workspace</a>
       <a class="lp-arch-chip" href="docs/developer/decisions/ADR-002-r-surface-and-so-r2-compiler.html">ADR-002: R &amp; so-r2</a>
@@ -1968,6 +1974,7 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
         <ul>
           <li><a href="docs/user-guide/index.html">User Guide</a></li>
           <li><a href="overview.html">Overview &amp; Capability Matrix</a></li>
+          <li><a href="docs/BENCHMARKS.html">Benchmarks (v0.8.0)</a></li>
           <li><a href="docs/verification/index.html">Verification Corpus (V1–V18)</a></li>
           <li><a href="docs/verification/composable-inference-and-resampling.html">Composable Inference</a></li>
           <li><a href="docs/verification/reproducibility-manifest.html">Reproducibility &amp; Benchmarks</a></li>
@@ -2087,6 +2094,7 @@ def render_shell(
       </div>
       <nav class="landing-nav" aria-label="Primary navigation">
         <a href="docs/user-guide/index.html">Docs</a>
+        <a href="docs/BENCHMARKS.html">Benchmarks</a>
         <a href="docs/verification/composable-inference-and-resampling.html">Inference</a>
         <a href="docs/verification/index.html">Verification</a>
         <a href="crates/so-autodiff/index.html">so-autodiff</a>
@@ -2105,6 +2113,7 @@ def render_shell(
     </div>
     <nav class="landing-mobile-nav" id="landing-mobile-nav" aria-label="Mobile navigation" hidden>
       <a href="docs/user-guide/index.html">Docs</a>
+      <a href="docs/BENCHMARKS.html">Benchmarks</a>
       <a href="docs/verification/composable-inference-and-resampling.html">Inference</a>
       <a href="docs/verification/index.html">Verification</a>
       <a href="crates/so-autodiff/index.html">so-autodiff</a>
@@ -3693,16 +3702,17 @@ def build_site(repo_root: Path, out_dir: Path) -> tuple[int, int]:
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Copy brand SVGs and PNGs into `out_dir/assets/brand/`
-    brand_src = repo_root / "assets" / "brand"
-    brand_dst = out_dir / "assets" / "brand"
-    brand_dst.mkdir(parents=True, exist_ok=True)
+    # Copy static brand and benchmark SVGs/PNGs into `out_dir/assets/{brand,bench}/`
     brand_files: set[str] = set()
-    if brand_src.is_dir():
-        for asset in sorted(brand_src.iterdir()):
-            if asset.is_file() and asset.suffix.lower() in (".svg", ".png"):
-                shutil.copy2(asset, brand_dst / asset.name)
-                brand_files.add(f"assets/brand/{asset.name}")
+    for subdir in ("brand", "bench"):
+        asset_src = repo_root / "assets" / subdir
+        asset_dst = out_dir / "assets" / subdir
+        if asset_src.is_dir():
+            asset_dst.mkdir(parents=True, exist_ok=True)
+            for asset in sorted(asset_src.iterdir()):
+                if asset.is_file() and asset.suffix.lower() in (".svg", ".png"):
+                    shutil.copy2(asset, asset_dst / asset.name)
+                    brand_files.add(f"assets/{subdir}/{asset.name}")
 
     # Emit CSS and JS assets
     (out_dir / "assets" / "style.css").write_text(SITE_CSS, encoding="utf-8")

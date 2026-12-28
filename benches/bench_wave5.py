@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import platform
 import statistics
 import time
@@ -280,6 +281,7 @@ def _bench_nuts_pair(
     pm_wall_list: list[float] = []
     pm_samp_list: list[float] = []
     id_pm_last: Any = None
+    n_cores = min(4, max(1, int(os.environ.get("RAYON_NUM_THREADS", "4"))))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         for rep in range(repeats_pm):
@@ -289,13 +291,16 @@ def _bench_nuts_pair(
                     draws=1000,
                     tune=1000,
                     chains=4,
-                    cores=4,
+                    cores=n_cores,
                     target_accept=target_accept,
                     random_seed=42 + rep,
+                    nuts_sampler="pymc",
                     progressbar=False,
                 )
-            pm_wall_list.append((time.perf_counter() - t0) * 1000.0)
-            pm_samp_list.append(float(id_pm_last.sample_stats.attrs["sampling_time"]) * 1000.0)
+            wall_ms = (time.perf_counter() - t0) * 1000.0
+            pm_wall_list.append(wall_ms)
+            samp_s = id_pm_last.sample_stats.attrs.get("sampling_time")
+            pm_samp_list.append(float(samp_s) * 1000.0 if samp_s is not None else wall_ms)
 
     so_wall = float(statistics.median(so_wall_list))
     so_samp = float(statistics.median(so_samp_list))
