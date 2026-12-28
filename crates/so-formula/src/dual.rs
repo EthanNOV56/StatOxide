@@ -214,6 +214,7 @@ pub(crate) fn transform_encoding_dual_wrt(
                                 &ef.factor,
                                 table,
                                 nrows,
+                                &numeric_cols,
                                 &mut lag_diff_cache,
                                 &mut valid,
                                 missing,
@@ -318,19 +319,65 @@ fn eval_encoded_block_dual(
     encoding: &FormulaEncoding,
 ) -> SoResult<(Mat<f64>, Mat<f64>)> {
     let n_kept = kept_rows.len();
-    let mut columns: Vec<Vec<Dual>> = Vec::with_capacity(block.col_names.len());
+    let expected_ncols = block.col_names.len();
+    let mut x = Mat::<f64>::zeros(n_kept, expected_ncols);
+    let mut dx = Mat::<f64>::zeros(n_kept, expected_ncols);
+    let mut col_cursor = 0usize;
+
     if block.has_intercept {
-        columns.push(vec![Dual::constant(1.0); n_kept]);
+        if col_cursor >= expected_ncols {
+            return Err(SoError::DimensionMismatch {
+                context: "eval_encoded_block_dual intercept column".to_owned(),
+                expected: expected_ncols,
+                actual: col_cursor + 1,
+            });
+        }
+        for i in 0..n_kept {
+            x[(i, col_cursor)] = 1.0;
+        }
+        col_cursor += 1;
     }
 
     for term in &block.terms {
-        let term_name: String = term
-            .factors
-            .iter()
-            .map(|ef| ef.factor.canonical_name())
-            .collect::<Vec<_>>()
-            .join(":");
-        let mut term_cols: Vec<Vec<Dual>> = vec![vec![Dual::constant(1.0); n_kept]];
+        // Fast path for single-factor raw numeric variables (`Factor::Var`): write straight into
+        // `x` and `dx` without intermediate `Vec<Dual>` or `String` allocations.
+        if term.factors.len() == 1
+            && term.factors[0].categorical.is_none()
+            && let Factor::Var(name) = &term.factors[0].factor
+        {
+            if col_cursor >= expected_ncols {
+                return Err(SoError::DimensionMismatch {
+                    context: "eval_encoded_block_dual var column".to_owned(),
+                    expected: expected_ncols,
+                    actual: col_cursor + 1,
+                });
+            }
+            let col = numeric_cols.get(name).ok_or_else(|| {
+                SoError::FormulaError(format!(
+                    "missing numeric column `{name}` in dual evaluation"
+                ))
+            })?;
+            let is_target = name == var_name;
+            for (i, &r) in kept_rows.iter().enumerate() {
+                x[(i, col_cursor)] = col[r];
+                if is_target {
+                    dx[(i, col_cursor)] = 1.0;
+                }
+            }
+            col_cursor += 1;
+            continue;
+        }
+
+        let term_name = if term.factors.len() > 1 {
+            term.factors
+                .iter()
+                .map(|ef| ef.factor.canonical_name())
+                .collect::<Vec<_>>()
+                .join(":")
+        } else {
+            String::new()
+        };
+        let mut term_cols: Vec<Vec<Dual>> = Vec::new();
 
         for (f_idx, ef) in term.factors.iter().enumerate() {
             let f_cols = eval_encoded_factor_dual_cols(
@@ -362,25 +409,41 @@ fn eval_encoded_block_dual(
                 term_cols = next;
             }
         }
-        columns.extend(term_cols);
+        if col_cursor + term_cols.len() > expected_ncols {
+            return Err(SoError::DimensionMismatch {
+                context: "eval_encoded_block_dual column count".to_owned(),
+                expected: expected_ncols,
+                actual: col_cursor + term_cols.len(),
+            });
+        }
+        for col in &term_cols {
+            for (i, &d) in col.iter().enumerate() {
+                x[(i, col_cursor)] = d.val;
+                dx[(i, col_cursor)] = d.deriv;
+            }
+            col_cursor += 1;
+        }
     }
 
-    let ncols = columns.len();
-    let mut x = Mat::<f64>::zeros(n_kept, ncols);
-    let mut dx = Mat::<f64>::zeros(n_kept, ncols);
-    for (j, col) in columns.iter().enumerate() {
-        for (i, &d) in col.iter().enumerate() {
-            x[(i, j)] = d.val;
-            dx[(i, j)] = d.deriv;
-        }
+    if col_cursor != expected_ncols {
+        return Err(SoError::DimensionMismatch {
+            context: "eval_encoded_block_dual final column count".to_owned(),
+            expected: expected_ncols,
+            actual: col_cursor,
+        });
     }
     Ok((x, dx))
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal primal factor validator threads pre-extracted numeric column cache"
+)]
 fn validate_numeric_factor_primal(
     factor: &Factor,
     table: &TableView<'_>,
     nrows: usize,
+    numeric_cols: &IndexMap<String, Vec<f64>>,
     lag_diff_cache: &mut IndexMap<String, Vec<f64>>,
     valid: &mut [bool],
     missing: MissingPolicy,
@@ -388,8 +451,12 @@ fn validate_numeric_factor_primal(
     let key = factor.canonical_name();
     match factor {
         Factor::Var(name) => {
-            let vals = column_to_f64_vec(table, name)?;
-            apply_numeric_validity(&key, &vals, valid, missing)?;
+            if let Some(vals) = numeric_cols.get(name) {
+                apply_numeric_validity(&key, vals, valid, missing)?;
+            } else {
+                let vals = column_to_f64_vec(table, name)?;
+                apply_numeric_validity(&key, &vals, valid, missing)?;
+            }
         }
         Factor::Identity(e)
         | Factor::Center(e)
@@ -434,8 +501,13 @@ fn validate_numeric_factor_primal(
         }
         Factor::Lag { var, k } => {
             if !lag_diff_cache.contains_key(&key) {
-                let base = column_to_f64_vec(table, var)?;
-                lag_diff_cache.insert(key.clone(), eval_lag_vec(&base, *k));
+                let lagged = if let Some(base) = numeric_cols.get(var) {
+                    eval_lag_vec(base, *k)
+                } else {
+                    let base = column_to_f64_vec(table, var)?;
+                    eval_lag_vec(&base, *k)
+                };
+                lag_diff_cache.insert(key.clone(), lagged);
             }
             if let Some(vals) = lag_diff_cache.get(&key) {
                 apply_numeric_validity(&key, vals, valid, missing)?;
@@ -443,8 +515,12 @@ fn validate_numeric_factor_primal(
         }
         Factor::Diff { var, k } => {
             if !lag_diff_cache.contains_key(&key) {
-                let base = column_to_f64_vec(table, var)?;
-                let diff = eval_diff_vec(&base, *k, &key)?;
+                let diff = if let Some(base) = numeric_cols.get(var) {
+                    eval_diff_vec(base, *k, &key)?
+                } else {
+                    let base = column_to_f64_vec(table, var)?;
+                    eval_diff_vec(&base, *k, &key)?
+                };
                 lag_diff_cache.insert(key.clone(), diff);
             }
             if let Some(vals) = lag_diff_cache.get(&key) {

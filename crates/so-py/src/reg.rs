@@ -8,6 +8,7 @@
 //! (Ridge CV, ElasticNet CV, Debiased Lasso), and nonparametric/GAM smoothers.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use numpy::{PyArray1, PyArray2, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -765,7 +766,7 @@ fn retain_matrix_sample(
 /// `fit_wls`, and `fit_gls`.
 #[pyclass(frozen, name = "LinearResult", module = "statoxide.reg")]
 pub(crate) struct PyLinearResult {
-    pub(crate) fit: LinearFit,
+    pub(crate) fit: Arc<LinearFit>,
     x_retained: Option<Mat<f64>>,
     kept_rows: Option<Vec<usize>>,
     predictions: Option<LinearPrediction>,
@@ -776,7 +777,7 @@ pub(crate) struct PyLinearResult {
 impl From<LinearOutputs> for PyLinearResult {
     fn from(o: LinearOutputs) -> Self {
         Self {
-            fit: o.fit,
+            fit: Arc::new(o.fit),
             x_retained: o.x_retained,
             kept_rows: o.kept_rows,
             predictions: o.predictions,
@@ -911,7 +912,7 @@ impl PyLinearResult {
         vcov_override: Option<&ParsedVcovOverride<'_>>,
     ) -> PyResult<ModelColumn> {
         match vcov_override {
-            None => Ok(ModelColumn::from_fit(&self.fit)),
+            None => Ok(ModelColumn::from_fit(self.fit.as_ref())),
             Some(ov) => {
                 let updated = self.with_vcov_fit(
                     py,
@@ -1385,7 +1386,7 @@ impl PyLinearResult {
 /// Frozen Generalized Linear Model result handle returned by `fit_glm` and `fit_glm_formula`.
 #[pyclass(frozen, name = "GlmResult", module = "statoxide.reg")]
 pub(crate) struct PyGlmResult {
-    pub(crate) fit: GlmFit,
+    pub(crate) fit: Arc<GlmFit>,
     x_retained: Mat<f64>,
     y_retained: Vec<f64>,
     kept_rows: Option<Vec<usize>>,
@@ -1398,7 +1399,7 @@ pub(crate) struct PyGlmResult {
 impl From<GlmOutputs> for PyGlmResult {
     fn from(o: GlmOutputs) -> Self {
         Self {
-            fit: o.fit,
+            fit: Arc::new(o.fit),
             x_retained: o.x_retained,
             y_retained: o.y_retained,
             kept_rows: o.kept_rows,
@@ -1524,7 +1525,7 @@ impl PyGlmResult {
         vcov_override: Option<&ParsedVcovOverride<'_>>,
     ) -> PyResult<ModelColumn> {
         match vcov_override {
-            None => Ok(ModelColumn::from_fit(&self.fit)),
+            None => Ok(ModelColumn::from_fit(self.fit.as_ref())),
             Some(ov) => {
                 let updated = self.with_vcov_fit(
                     py,

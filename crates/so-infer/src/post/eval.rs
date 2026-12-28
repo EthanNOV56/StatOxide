@@ -23,7 +23,7 @@ use crate::sample::Rows;
 
 use super::{
     ComposablePostStage, ContrastKind, DifferentiablePredictor, InferenceDist, PostOptions,
-    PostResult, PostRow, SlopeKind, VariableShift, VarianceScope, compute_wald_inference,
+    PostResult, PostRow, SlopeKind, VariableShift, VarianceScope, compute_wald_inference_with_crit,
     delta_se_from_grad, extract_numeric_column_on_rows, normalized_group_weights,
     slope_kind_value_and_chain_weights, validate_hypothesis_target, variance_to_se, vcov_diag_sqrt,
 };
@@ -134,33 +134,34 @@ pub fn avg_predictions<M: DifferentiablePredictor + ?Sized>(
     let active_table = eval_table.as_ref().unwrap_or(newdata);
     let offset_slice = pre.filtered_offset.as_deref().or(options.offset.as_deref());
 
-    // First materialize kept_rows & groups cleanly, then call zero-alloc grouped GEMV/GEMM.
-    let dry = model.eval_predictions_and_grad(
+    // Single-pass materialization: build active groups once `kept_rows` is known and contract
+    // X^T u directly without running a throwaway dry evaluation pass.
+    let mut groups_plan_slot: Option<ActiveGroupsPlan> = None;
+    let (avgs, _unit_vals, kept_rows) = model.eval_grouped_weighted_predictions_with_builder(
         active_table,
         options.scale,
         options.missing,
         offset_slice,
-        false,
+        &mut |kept_rows| {
+            let mut plan =
+                build_active_groups(active_table, &pre.weights_aligned, &options.by, kept_rows)?;
+            let pairs = plan
+                .groups
+                .iter_mut()
+                .map(|g| {
+                    (
+                        std::mem::take(&mut g.local_indices),
+                        std::mem::take(&mut g.norm_weights),
+                    )
+                })
+                .collect();
+            groups_plan_slot = Some(plan);
+            Ok(pairs)
+        },
     )?;
-    let groups_plan = build_active_groups(
-        active_table,
-        &pre.weights_aligned,
-        &options.by,
-        &dry.kept_rows,
-    )?;
-
-    let group_slices: Vec<(&[usize], &[f64])> = groups_plan
-        .groups
-        .iter()
-        .map(|g| (g.local_indices.as_slice(), g.norm_weights.as_slice()))
-        .collect();
-    let (avgs, _unit_vals, _kept) = model.eval_grouped_weighted_predictions_and_grad(
-        active_table,
-        options.scale,
-        options.missing,
-        offset_slice,
-        &group_slices,
-    )?;
+    let groups_plan = groups_plan_slot.ok_or_else(|| {
+        SoError::InvalidInput("avg_predictions: group builder was not invoked".to_owned())
+    })?;
 
     let p = model.params().len();
     let k = avgs.len();
@@ -174,16 +175,18 @@ pub fn avg_predictions<M: DifferentiablePredictor + ?Sized>(
     }
     let (ses, v_post) = delta_se_and_optional_vcov(jac_g.as_ref(), vcov, true, "avg_predictions")?;
 
+    let crit = dist.two_sided_crit(options.conf_level)?;
     let mut rows = Vec::with_capacity(k);
     let mut row_names = Vec::with_capacity(k);
     for (g, grp) in groups_plan.groups.iter().enumerate() {
         let est = estimates[g];
         let se = ses[g];
-        let (stat, p_val, conf_int, equivalence) = compute_wald_inference(
+        let (stat, p_val, conf_int, equivalence) = compute_wald_inference_with_crit(
             est,
             se,
             options.null_value,
             options.conf_level,
+            crit,
             dist,
             options.equivalence,
         )?;
@@ -212,7 +215,7 @@ pub fn avg_predictions<M: DifferentiablePredictor + ?Sized>(
         dist,
         vcov_kind: model.vcov_kind(),
         weight_kind: pre.weights_aligned.kind(),
-        n_obs: dry.kept_rows.len(),
+        n_obs: kept_rows.len(),
         n_active: groups_plan.n_active,
     })
 }
@@ -257,6 +260,7 @@ pub fn comparisons<M: DifferentiablePredictor + ?Sized>(
         MissingPolicy::Raise,
     )?;
 
+    let crit = dist.two_sided_crit(options.conf_level)?;
     let p = model.params().len();
     let mut all_rows = Vec::new();
     let mut all_names = Vec::new();
@@ -297,6 +301,11 @@ pub fn comparisons<M: DifferentiablePredictor + ?Sized>(
             SoError::InvalidInput("comparisons: model did not return shifted Jacobian".to_owned())
         })?;
 
+        let name_prefix = format!("{variable}[{}][", pair.label);
+        all_rows.reserve(n_base);
+        all_names.reserve(n_base);
+        all_ests.reserve(n_base);
+        jac_rows.reserve(n_base);
         for i in 0..n_base {
             let row_id = base.raw_rows[i];
             let (val, h1, h0) = eval_contrast_dual(
@@ -316,15 +325,16 @@ pub fn comparisons<M: DifferentiablePredictor + ?Sized>(
                 g.push(gj);
             }
             let se = delta_se_from_grad(&g, vcov, "comparisons SE")?;
-            let (stat, p_val, conf_int, equivalence) = compute_wald_inference(
+            let (stat, p_val, conf_int, equivalence) = compute_wald_inference_with_crit(
                 val,
                 se,
                 options.null_value,
                 options.conf_level,
+                crit,
                 dist,
                 options.equivalence,
             )?;
-            all_names.push(format!("{variable}[{}][{row_id}]", pair.label));
+            all_names.push(format_indexed_label(&name_prefix, row_id));
             all_ests.push(val);
             all_rows.push(PostRow {
                 row_id: Some(row_id),
@@ -411,16 +421,18 @@ pub fn avg_comparisons<M: DifferentiablePredictor + ?Sized>(
     let (ses, v_post) =
         delta_se_and_optional_vcov(jac_mat.as_ref(), vcov, true, "avg_comparisons")?;
 
+    let crit = dist.two_sided_crit(options.conf_level)?;
     let mut rows = Vec::with_capacity(m);
     let mut row_names = Vec::with_capacity(m);
     for (idx, item) in computed.items.iter().enumerate() {
         let est = estimates[idx];
         let se = ses[idx];
-        let (stat, p_val, conf_int, equivalence) = compute_wald_inference(
+        let (stat, p_val, conf_int, equivalence) = compute_wald_inference_with_crit(
             est,
             se,
             options.null_value,
             options.conf_level,
+            crit,
             dist,
             options.equivalence,
         )?;
@@ -539,15 +551,24 @@ pub fn slopes<M: DifferentiablePredictor + ?Sized>(
     let slope_jac = eval.slope_jacobian.as_ref().ok_or_else(|| {
         SoError::InvalidInput("slopes: model did not return slope Jacobian".to_owned())
     })?;
-    let x_raw = extract_numeric_column_on_rows(active_table, variable, &eval.kept_rows)?;
+    let x_raw = if matches!(kind, SlopeKind::DyDx) {
+        None
+    } else {
+        Some(extract_numeric_column_on_rows(
+            active_table,
+            variable,
+            &eval.kept_rows,
+        )?)
+    };
     let raw_kept = pre.map_to_raw_rows(&eval.kept_rows);
 
     let mut vals = Vec::with_capacity(n);
     let mut jac = Mat::<f64>::zeros(n, p);
     for i in 0..n {
+        let xi = x_raw.as_ref().map_or(0.0, |v| v[i]);
         let (psi_i, du_y, dv_s) = slope_kind_value_and_chain_weights(
             kind,
-            x_raw[i],
+            xi,
             eval.predictions[i],
             eval.slopes[i],
             raw_kept[i],
@@ -610,35 +631,34 @@ pub fn avg_slopes<M: DifferentiablePredictor + ?Sized>(
     let active_table = eval_table.as_ref().unwrap_or(newdata);
     let offset_slice = pre.filtered_offset.as_deref().or(options.offset.as_deref());
 
-    let dry = model.eval_slopes_and_grad(
-        active_table,
-        variable,
-        options.scale,
-        options.missing,
-        offset_slice,
-        false,
-    )?;
-    let groups_plan = build_active_groups(
-        active_table,
-        &pre.weights_aligned,
-        &options.by,
-        &dry.kept_rows,
-    )?;
-
-    let group_slices: Vec<(&[usize], &[f64])> = groups_plan
-        .groups
-        .iter()
-        .map(|g| (g.local_indices.as_slice(), g.norm_weights.as_slice()))
-        .collect();
-    let (avgs, _unit_psi, _kept) = model.eval_grouped_avg_slopes_and_grad(
+    let mut groups_plan_slot: Option<ActiveGroupsPlan> = None;
+    let (avgs, _unit_psi, kept_rows) = model.eval_grouped_avg_slopes_with_builder(
         active_table,
         variable,
         kind,
         options.scale,
         options.missing,
         offset_slice,
-        &group_slices,
+        &mut |kept_rows| {
+            let mut plan =
+                build_active_groups(active_table, &pre.weights_aligned, &options.by, kept_rows)?;
+            let pairs = plan
+                .groups
+                .iter_mut()
+                .map(|g| {
+                    (
+                        std::mem::take(&mut g.local_indices),
+                        std::mem::take(&mut g.norm_weights),
+                    )
+                })
+                .collect();
+            groups_plan_slot = Some(plan);
+            Ok(pairs)
+        },
     )?;
+    let groups_plan = groups_plan_slot.ok_or_else(|| {
+        SoError::InvalidInput("avg_slopes: group builder was not invoked".to_owned())
+    })?;
 
     let p = model.params().len();
     let k = avgs.len();
@@ -652,16 +672,18 @@ pub fn avg_slopes<M: DifferentiablePredictor + ?Sized>(
     }
     let (ses, v_post) = delta_se_and_optional_vcov(jac_g.as_ref(), vcov, true, "avg_slopes")?;
 
+    let crit = dist.two_sided_crit(options.conf_level)?;
     let mut rows = Vec::with_capacity(k);
     let mut row_names = Vec::with_capacity(k);
     for (g, grp) in groups_plan.groups.iter().enumerate() {
         let est = estimates[g];
         let se = ses[g];
-        let (stat, p_val, conf_int, equivalence) = compute_wald_inference(
+        let (stat, p_val, conf_int, equivalence) = compute_wald_inference_with_crit(
             est,
             se,
             options.null_value,
             options.conf_level,
+            crit,
             dist,
             options.equivalence,
         )?;
@@ -694,7 +716,7 @@ pub fn avg_slopes<M: DifferentiablePredictor + ?Sized>(
         dist,
         vcov_kind: model.vcov_kind(),
         weight_kind: pre.weights_aligned.kind(),
-        n_obs: dry.kept_rows.len(),
+        n_obs: kept_rows.len(),
         n_active: groups_plan.n_active,
     })
 }
@@ -739,31 +761,37 @@ pub fn avg_predictions_estimates<S: ComposablePostStage + ?Sized>(
     let active_table = eval_table.as_ref().unwrap_or(newdata);
     let offset_slice = pre.filtered_offset.as_deref().or(options.offset.as_deref());
 
-    let dry = stage.eval_predictions_and_grad(
+    let mut groups_plan_slot: Option<ActiveGroupsPlan> = None;
+    let keep_indices = scope == VarianceScope::Unconditional;
+    let (avgs, unit_vals, kept) = stage.eval_grouped_weighted_predictions_with_builder(
         active_table,
         options.scale,
         options.missing,
         offset_slice,
-        false,
+        &mut |kept_rows| {
+            let mut plan =
+                build_active_groups(active_table, &pre.weights_aligned, &options.by, kept_rows)?;
+            let pairs = plan
+                .groups
+                .iter_mut()
+                .map(|g| {
+                    if keep_indices {
+                        (g.local_indices.clone(), std::mem::take(&mut g.norm_weights))
+                    } else {
+                        (
+                            std::mem::take(&mut g.local_indices),
+                            std::mem::take(&mut g.norm_weights),
+                        )
+                    }
+                })
+                .collect();
+            groups_plan_slot = Some(plan);
+            Ok(pairs)
+        },
     )?;
-    let groups_plan = build_active_groups(
-        active_table,
-        &pre.weights_aligned,
-        &options.by,
-        &dry.kept_rows,
-    )?;
-    let group_slices: Vec<(&[usize], &[f64])> = groups_plan
-        .groups
-        .iter()
-        .map(|g| (g.local_indices.as_slice(), g.norm_weights.as_slice()))
-        .collect();
-    let (avgs, unit_vals, kept) = stage.eval_grouped_weighted_predictions_and_grad(
-        active_table,
-        options.scale,
-        options.missing,
-        offset_slice,
-        &group_slices,
-    )?;
+    let groups_plan = groups_plan_slot.ok_or_else(|| {
+        SoError::InvalidInput("avg_predictions_estimates: group builder was not invoked".to_owned())
+    })?;
 
     let mapped_raw_rows = pre.map_to_raw_rows(&kept);
     let mut out = Vec::with_capacity(avgs.len());
@@ -926,34 +954,39 @@ pub fn avg_slopes_estimates<S: ComposablePostStage + ?Sized>(
     let active_table = eval_table.as_ref().unwrap_or(newdata);
     let offset_slice = pre.filtered_offset.as_deref().or(options.offset.as_deref());
 
-    let dry = stage.eval_slopes_and_grad(
-        active_table,
-        variable,
-        options.scale,
-        options.missing,
-        offset_slice,
-        false,
-    )?;
-    let groups_plan = build_active_groups(
-        active_table,
-        &pre.weights_aligned,
-        &options.by,
-        &dry.kept_rows,
-    )?;
-    let group_slices: Vec<(&[usize], &[f64])> = groups_plan
-        .groups
-        .iter()
-        .map(|g| (g.local_indices.as_slice(), g.norm_weights.as_slice()))
-        .collect();
-    let (avgs, unit_psi, kept) = stage.eval_grouped_avg_slopes_and_grad(
+    let mut groups_plan_slot: Option<ActiveGroupsPlan> = None;
+    let keep_indices = scope == VarianceScope::Unconditional;
+    let (avgs, unit_psi, kept) = stage.eval_grouped_avg_slopes_with_builder(
         active_table,
         variable,
         kind,
         options.scale,
         options.missing,
         offset_slice,
-        &group_slices,
+        &mut |kept_rows| {
+            let mut plan =
+                build_active_groups(active_table, &pre.weights_aligned, &options.by, kept_rows)?;
+            let pairs = plan
+                .groups
+                .iter_mut()
+                .map(|g| {
+                    if keep_indices {
+                        (g.local_indices.clone(), std::mem::take(&mut g.norm_weights))
+                    } else {
+                        (
+                            std::mem::take(&mut g.local_indices),
+                            std::mem::take(&mut g.norm_weights),
+                        )
+                    }
+                })
+                .collect();
+            groups_plan_slot = Some(plan);
+            Ok(pairs)
+        },
     )?;
+    let groups_plan = groups_plan_slot.ok_or_else(|| {
+        SoError::InvalidInput("avg_slopes_estimates: group builder was not invoked".to_owned())
+    })?;
 
     let mapped_raw_rows = pre.map_to_raw_rows(&kept);
     let mut out = Vec::with_capacity(avgs.len());
@@ -1880,49 +1913,47 @@ fn compute_avg_comparisons_core<M: DifferentiablePredictor + ?Sized>(
         let t0 = replace_column_view(base_table, variable, pair.col0.as_view())?;
         let t1 = replace_column_view(base_table, variable, pair.col1.as_view())?;
 
-        let dry0 = model.eval_predictions_and_grad(
-            &t0,
-            options.scale,
-            MissingPolicy::Raise,
-            base_offset,
-            false,
-        )?;
-        let dry1 = model.eval_predictions_and_grad(
-            &t1,
-            options.scale,
-            MissingPolicy::Raise,
-            base_offset,
-            false,
-        )?;
-        if dry0.kept_rows.len() != n_base
-            || dry1.kept_rows.len() != n_base
-            || dry0.kept_rows != dry1.kept_rows
-        {
-            return Err(SoError::InvalidInput(
-                "avg_comparisons: counterfactual shift altered retained row set".to_owned(),
-            ));
-        }
-
         if contrast.is_marginal_avg() {
-            // Marginal-of-averages h(bar_p1, bar_p0): two zero-alloc grouped GEMV/GEMMs!
-            let group_slices: Vec<(&[usize], &[f64])> = groups_plan
-                .groups
-                .iter()
-                .map(|g| (g.local_indices.as_slice(), g.norm_weights.as_slice()))
-                .collect();
-            let (avgs0, unit0, _) = model.eval_grouped_weighted_predictions_and_grad(
+            // Marginal-of-averages h(bar_p1, bar_p0): two single-pass grouped GEMV/GEMMs with
+            // pre-contraction `kept_rows` verification (prevents OOB panic if e.g. `sunab`
+            // `g_max` filtering drops rows under counterfactual shift).
+            let (avgs0, unit0, _) = model.eval_grouped_weighted_predictions_with_builder(
                 &t0,
                 options.scale,
                 MissingPolicy::Raise,
                 base_offset,
-                &group_slices,
+                &mut |kept0| {
+                    if kept0.len() != n_base || kept0 != base_kept_identity.as_slice() {
+                        return Err(SoError::InvalidInput(
+                            "avg_comparisons: counterfactual shift altered retained row set"
+                                .to_owned(),
+                        ));
+                    }
+                    Ok(groups_plan
+                        .groups
+                        .iter()
+                        .map(|g| (g.local_indices.clone(), g.norm_weights.clone()))
+                        .collect())
+                },
             )?;
-            let (avgs1, unit1, _) = model.eval_grouped_weighted_predictions_and_grad(
+            let (avgs1, unit1, _) = model.eval_grouped_weighted_predictions_with_builder(
                 &t1,
                 options.scale,
                 MissingPolicy::Raise,
                 base_offset,
-                &group_slices,
+                &mut |kept1| {
+                    if kept1.len() != n_base || kept1 != base_kept_identity.as_slice() {
+                        return Err(SoError::InvalidInput(
+                            "avg_comparisons: counterfactual shift altered retained row set"
+                                .to_owned(),
+                        ));
+                    }
+                    Ok(groups_plan
+                        .groups
+                        .iter()
+                        .map(|g| (g.local_indices.clone(), g.norm_weights.clone()))
+                        .collect())
+                },
             )?;
             for (g, grp) in groups_plan.groups.iter().enumerate() {
                 let (val, h1, h0) = eval_contrast_dual(
@@ -1966,7 +1997,123 @@ fn compute_avg_comparisons_core<M: DifferentiablePredictor + ?Sized>(
                     }),
                 });
             }
+        } else if matches!(contrast, ContrastKind::Difference) {
+            // Exact linear contrast h(p1, p0) = p1 - p0 has constant chain weights dh1 = +1,
+            // dh0 = -1: contract directly in ONE pass per counterfactual table after verifying
+            // `kept_rows` has not changed under the counterfactual shift!
+            let (grad0_res, unit0, _) = model.eval_grouped_weighted_predictions_with_builder(
+                &t0,
+                options.scale,
+                MissingPolicy::Raise,
+                base_offset,
+                &mut |kept0| {
+                    if kept0.len() != n_base || kept0 != base_kept_identity.as_slice() {
+                        return Err(SoError::InvalidInput(
+                            "avg_comparisons: counterfactual shift altered retained row set"
+                                .to_owned(),
+                        ));
+                    }
+                    Ok(groups_plan
+                        .groups
+                        .iter()
+                        .map(|g| {
+                            (
+                                g.local_indices.clone(),
+                                g.norm_weights.iter().map(|&w| -w).collect(),
+                            )
+                        })
+                        .collect())
+                },
+            )?;
+            let (grad1_res, unit1, _) = model.eval_grouped_weighted_predictions_with_builder(
+                &t1,
+                options.scale,
+                MissingPolicy::Raise,
+                base_offset,
+                &mut |kept1| {
+                    if kept1.len() != n_base || kept1 != base_kept_identity.as_slice() {
+                        return Err(SoError::InvalidInput(
+                            "avg_comparisons: counterfactual shift altered retained row set"
+                                .to_owned(),
+                        ));
+                    }
+                    Ok(groups_plan
+                        .groups
+                        .iter()
+                        .map(|g| (g.local_indices.clone(), g.norm_weights.clone()))
+                        .collect())
+                },
+            )?;
+
+            for (g, grp) in groups_plan.groups.iter().enumerate() {
+                let mut v_sum = NeumaierSum::new();
+                let mut u_vals = Vec::with_capacity(grp.local_indices.len());
+                for (&li, &w) in grp.local_indices.iter().zip(grp.norm_weights.iter()) {
+                    let (hi, _, _) = eval_contrast_dual(
+                        contrast,
+                        unit1[li],
+                        unit0[li],
+                        &format!("avg_comparisons({variable}, row {})", base.raw_rows[li]),
+                    )?;
+                    u_vals.push(hi);
+                    v_sum.add(w * hi);
+                }
+                let val = v_sum.sum();
+                if !val.is_finite() {
+                    return Err(SoError::NumericalInstability(
+                        "non-finite unit-average comparison".to_owned(),
+                    ));
+                }
+                let mut grad = Vec::with_capacity(p);
+                for j in 0..p {
+                    let gj = grad1_res[g].grad[j] + grad0_res[g].grad[j];
+                    if !gj.is_finite() {
+                        return Err(SoError::NumericalInstability(
+                            "non-finite unit-average comparison gradient".to_owned(),
+                        ));
+                    }
+                    grad.push(gj);
+                }
+                let raw_row_indices: Vec<usize> = grp
+                    .local_indices
+                    .iter()
+                    .map(|&li| base.raw_rows[li])
+                    .collect();
+                items.push(AvgComparisonItem {
+                    contrast_label: pair.label.clone(),
+                    by_values: grp.by_values.clone(),
+                    value: val,
+                    grad,
+                    raw_row_indices,
+                    norm_weights: grp.norm_weights.clone(),
+                    unit_values: u_vals,
+                    marginal_uncond_parts: None,
+                });
+            }
         } else {
+            let dry0 = model.eval_predictions_and_grad(
+                &t0,
+                options.scale,
+                MissingPolicy::Raise,
+                base_offset,
+                false,
+            )?;
+            let dry1 = model.eval_predictions_and_grad(
+                &t1,
+                options.scale,
+                MissingPolicy::Raise,
+                base_offset,
+                false,
+            )?;
+            if dry0.kept_rows.len() != n_base
+                || dry1.kept_rows.len() != n_base
+                || dry0.kept_rows != dry1.kept_rows
+            {
+                return Err(SoError::InvalidInput(
+                    "avg_comparisons: counterfactual shift altered retained row set".to_owned(),
+                ));
+            }
+
             // Unit-average sum_{i in G} w_tilde_i h(p_{1i}, p_{0i}):
             // Compute per-row (h_i, w_i * h_{1i}, w_i * h_{0i}) on active rows ONLY, then
             // contract X_1^T u_1 + X_0^T u_0 with ZERO N x p Jacobian allocation!
@@ -3221,6 +3368,30 @@ fn delta_se_and_optional_vcov(
     }
 }
 
+fn format_indexed_label(prefix: &str, row_id: usize) -> String {
+    let mut digits = [0u8; 20];
+    let mut pos = digits.len();
+    let mut n = row_id;
+    if n == 0 {
+        pos -= 1;
+        digits[pos] = b'0';
+    } else {
+        while n > 0 {
+            pos -= 1;
+            digits[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+    }
+    let digit_len = digits.len() - pos;
+    let mut out = String::with_capacity(prefix.len() + digit_len + 1);
+    out.push_str(prefix);
+    if let Ok(s) = std::str::from_utf8(&digits[pos..]) {
+        out.push_str(s);
+    }
+    out.push(']');
+    out
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "internal helper assembling PostResult for unit-level predictions and slopes"
@@ -3238,26 +3409,28 @@ fn build_unit_post_result<M: DifferentiablePredictor + ?Sized>(
     n_active: usize,
 ) -> SoResult<PostResult> {
     let n = values.len();
+    let crit = dist.two_sided_crit(options.conf_level)?;
+    let prefix = match (&term, &contrast) {
+        (Some(t), Some(c)) => format!("{t}[{c}]["),
+        (Some(t), None) => format!("{t}["),
+        _ => "row[".to_owned(),
+    };
     let mut rows = Vec::with_capacity(n);
     let mut row_names = Vec::with_capacity(n);
     for i in 0..n {
         let est = values[i];
         let se = ses[i];
-        let (stat, p_val, conf_int, equivalence) = compute_wald_inference(
+        let (stat, p_val, conf_int, equivalence) = compute_wald_inference_with_crit(
             est,
             se,
             options.null_value,
             options.conf_level,
+            crit,
             dist,
             options.equivalence,
         )?;
         let row_id = kept_rows[i];
-        let label = match (&term, &contrast) {
-            (Some(t), Some(c)) => format!("{t}[{c}][{row_id}]"),
-            (Some(t), None) => format!("{t}[{row_id}]"),
-            _ => format!("row[{row_id}]"),
-        };
-        row_names.push(label);
+        row_names.push(format_indexed_label(&prefix, row_id));
         rows.push(PostRow {
             row_id: Some(row_id),
             term: term.clone(),

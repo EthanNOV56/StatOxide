@@ -3,7 +3,10 @@
 //! `comparisons`, `avg_comparisons`, `slopes`, `avg_slopes`, `hypotheses` + Schuirmann TOST,
 //! and `datagrid`) across regression, panel, IV, and survival model handles.
 
-use indexmap::IndexMap;
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use indexmap::{IndexMap, IndexSet};
 use numpy::{PyArray1, PyArray2, PyReadonlyArray1};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -12,6 +15,7 @@ use so_autodiff::Dual;
 use so_core::{
     CoefficientRow, ColumnView, MissingPolicy, SoError, SoResult, SummaryTable, Table, TableView,
 };
+use so_formula::Factor;
 use so_infer::{
     ContrastKind, DataGridOptions, DifferentiablePredictor, GridMode, GridValue, HypothesisOptions,
     HypothesisResult, HypothesisTarget, InferenceDist, PostOptions, PostResult, PredictScale,
@@ -25,7 +29,7 @@ use so_panel::{FeGlmFit, FeNegBinFit, FeOlsFit, IvFit};
 use so_reg::{GlmFit, LinearFit};
 use so_survival::{AftFit, CoxPhFit};
 
-use crate::arrow_bridge::extract_table;
+use crate::arrow_bridge::{extract_table, extract_table_selected};
 use crate::numpy_bridge::{
     Array1F64, mat_to_pyarray2, reject_numpy_masked, vec_bool_to_pyarray1, vec_f64_to_pyarray1,
     vec_i64_to_pyarray1, vec_usize_to_pyarray1,
@@ -44,14 +48,14 @@ use crate::{parse_typed_weights, so_err_to_py};
 // ---------------------------------------------------------------------------
 
 enum PostModel {
-    Linear(Box<LinearFit>),
-    Glm(Box<GlmFit>),
-    FeOls(Box<FeOlsFit>),
-    FeGlm(Box<FeGlmFit>),
-    FeNegBin(Box<FeNegBinFit>),
-    Iv(Box<IvFit>),
-    CoxPh(Box<CoxPhFit>),
-    Aft(Box<AftFit>),
+    Linear(Arc<LinearFit>),
+    Glm(Arc<GlmFit>),
+    FeOls(Arc<FeOlsFit>),
+    FeGlm(Arc<FeGlmFit>),
+    FeNegBin(Arc<FeNegBinFit>),
+    Iv(Arc<IvFit>),
+    CoxPh(Arc<CoxPhFit>),
+    Aft(Arc<AftFit>),
 }
 
 impl PostModel {
@@ -84,7 +88,7 @@ impl PostModel {
 
 enum HypTarget {
     Model(PostModel),
-    Post(Box<PostResult>),
+    Post(Arc<PostResult>),
 }
 
 impl HypTarget {
@@ -98,28 +102,28 @@ impl HypTarget {
 
 fn extract_post_model(obj: &Bound<'_, PyAny>) -> PyResult<PostModel> {
     if let Ok(r) = obj.cast::<PyLinearResult>() {
-        return Ok(PostModel::Linear(Box::new(r.get().fit.clone())));
+        return Ok(PostModel::Linear(Arc::clone(&r.get().fit)));
     }
     if let Ok(r) = obj.cast::<PyGlmResult>() {
-        return Ok(PostModel::Glm(Box::new(r.get().fit.clone())));
+        return Ok(PostModel::Glm(Arc::clone(&r.get().fit)));
     }
     if let Ok(r) = obj.cast::<PyFeOlsResult>() {
-        return Ok(PostModel::FeOls(Box::new(r.get().fit.clone())));
+        return Ok(PostModel::FeOls(Arc::clone(&r.get().fit)));
     }
     if let Ok(r) = obj.cast::<PyFeGlmResult>() {
-        return Ok(PostModel::FeGlm(Box::new(r.get().fit.clone())));
+        return Ok(PostModel::FeGlm(Arc::clone(&r.get().fit)));
     }
     if let Ok(r) = obj.cast::<PyFeNegBinResult>() {
-        return Ok(PostModel::FeNegBin(Box::new(r.get().fit.clone())));
+        return Ok(PostModel::FeNegBin(Arc::clone(&r.get().fit)));
     }
     if let Ok(r) = obj.cast::<PyIvResult>() {
-        return Ok(PostModel::Iv(Box::new(r.get().fit.clone())));
+        return Ok(PostModel::Iv(Arc::clone(&r.get().fit)));
     }
     if let Ok(r) = obj.cast::<PyCoxPhResult>() {
-        return Ok(PostModel::CoxPh(Box::new(r.get().fit.clone())));
+        return Ok(PostModel::CoxPh(Arc::clone(&r.get().fit)));
     }
     if let Ok(r) = obj.cast::<PyAftResult>() {
-        return Ok(PostModel::Aft(Box::new(r.get().fit.clone())));
+        return Ok(PostModel::Aft(Arc::clone(&r.get().fit)));
     }
     Err(PyTypeError::new_err(
         "expected a supported fitted model handle (LinearResult, GlmResult, FeOlsResult, FeGlmResult, FeNegBinResult, IvResult, CoxPhResult, or AftResult)",
@@ -128,13 +132,75 @@ fn extract_post_model(obj: &Bound<'_, PyAny>) -> PyResult<PostModel> {
 
 fn extract_hyp_target(obj: &Bound<'_, PyAny>) -> PyResult<HypTarget> {
     if let Ok(r) = obj.cast::<PyPostResult>() {
-        return Ok(HypTarget::Post(Box::new(r.get().inner.clone())));
+        return Ok(HypTarget::Post(Arc::clone(&r.get().inner)));
     }
     extract_post_model(obj).map(HypTarget::Model).map_err(|_| {
         PyTypeError::new_err(
             "expected a fitted model handle (LinearResult, GlmResult, FeOlsResult, FeGlmResult, FeNegBinResult, IvResult, CoxPhResult, AftResult) or PostResult",
         )
     })
+}
+
+/// Collect all table column names referenced by `model`'s predictors and offsets.
+/// Returns `None` if an unresolved `.` wildcard exists so the caller falls back to full table
+/// extraction.
+fn collect_model_referenced_columns(
+    model: &dyn DifferentiablePredictor,
+    include_offsets: bool,
+) -> Option<IndexSet<String>> {
+    let mut referenced = IndexSet::new();
+    if let Some(formula_enc) = model.formula_encoding() {
+        let iv_blk = if model.include_iv_endog_in_predictors() {
+            formula_enc.iv_endog.as_ref()
+        } else {
+            None
+        };
+        for blk in std::iter::once(&formula_enc.main).chain(iv_blk) {
+            for term in &blk.terms {
+                for ef in &term.factors {
+                    if matches!(ef.factor, Factor::Dot) {
+                        return None;
+                    }
+                    if let Some(cat) = &ef.categorical {
+                        referenced.insert(cat.var.clone());
+                    } else {
+                        ef.factor.referenced_vars(&mut referenced);
+                    }
+                }
+            }
+        }
+        if include_offsets {
+            for off in &formula_enc.offsets {
+                off.referenced_vars(&mut referenced);
+            }
+        }
+    } else {
+        for name in model.raw_predictor_names() {
+            if name != "(Intercept)" {
+                referenced.insert(name.clone());
+            }
+        }
+    }
+    Some(referenced)
+}
+
+/// Extract only columns referenced by `model` plus `extra_cols` (e.g., `variable`, `by`, or
+/// `overrides.keys()`), falling back to full `extract_table` if an unresolved wildcard exists.
+fn extract_table_for_model<'a>(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    model: &dyn DifferentiablePredictor,
+    include_offsets: bool,
+    extra_cols: impl IntoIterator<Item = &'a str>,
+) -> PyResult<Table> {
+    let Some(referenced) = collect_model_referenced_columns(model, include_offsets) else {
+        return extract_table(py, obj);
+    };
+    let mut wanted: HashSet<&str> = referenced.iter().map(String::as_str).collect();
+    for col in extra_cols {
+        wanted.insert(col);
+    }
+    extract_table_selected(py, obj, &wanted)
 }
 
 // ---------------------------------------------------------------------------
@@ -1021,12 +1087,14 @@ fn variance_scope_label(scope: VarianceScope) -> &'static str {
 /// `comparisons`, `avg_comparisons`, `slopes`, and `avg_slopes`.
 #[pyclass(frozen, name = "PostResult", module = "statoxide.post")]
 pub(crate) struct PyPostResult {
-    inner: PostResult,
+    inner: Arc<PostResult>,
 }
 
 impl PyPostResult {
     fn new(inner: PostResult) -> Self {
-        Self { inner }
+        Self {
+            inner: Arc::new(inner),
+        }
     }
 
     fn build_tidy_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -1643,7 +1711,6 @@ fn predictions(
     compute_vcov: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyPostResult> {
     let model_owned = extract_post_model(model)?;
-    let table = extract_table(py, newdata)?;
     let opts = build_post_options(
         &model_owned,
         scale,
@@ -1658,6 +1725,13 @@ fn predictions(
         equivalence,
         offset,
         compute_vcov,
+    )?;
+    let table = extract_table_for_model(
+        py,
+        newdata,
+        model_owned.as_predictor(),
+        opts.offset.is_none(),
+        std::iter::empty(),
     )?;
     let res = py
         .detach(|| core_predictions(model_owned.as_predictor(), &table.as_view(), &opts))
@@ -1705,7 +1779,6 @@ fn avg_predictions(
     offset: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyPostResult> {
     let model_owned = extract_post_model(model)?;
-    let table = extract_table(py, newdata)?;
     let opts = build_post_options(
         &model_owned,
         scale,
@@ -1720,6 +1793,13 @@ fn avg_predictions(
         equivalence,
         offset,
         None,
+    )?;
+    let table = extract_table_for_model(
+        py,
+        newdata,
+        model_owned.as_predictor(),
+        opts.offset.is_none(),
+        opts.by.iter().map(String::as_str),
     )?;
     let res = py
         .detach(|| core_avg_predictions(model_owned.as_predictor(), &table.as_view(), &opts))
@@ -1773,9 +1853,6 @@ fn comparisons(
     compute_vcov: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyPostResult> {
     let model_owned = extract_post_model(model)?;
-    let table = extract_table(py, newdata)?;
-    let shift_enum = parse_shift(shift, &table.as_view(), variable)?;
-    let contrast_enum = parse_contrast_kind(contrast)?;
     let opts = build_post_options(
         &model_owned,
         scale,
@@ -1791,6 +1868,15 @@ fn comparisons(
         offset,
         compute_vcov,
     )?;
+    let table = extract_table_for_model(
+        py,
+        newdata,
+        model_owned.as_predictor(),
+        opts.offset.is_none(),
+        std::iter::once(variable),
+    )?;
+    let shift_enum = parse_shift(shift, &table.as_view(), variable)?;
+    let contrast_enum = parse_contrast_kind(contrast)?;
     let var_owned = variable.to_owned();
     let res = py
         .detach(|| {
@@ -1853,9 +1939,6 @@ fn avg_comparisons(
     offset: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyPostResult> {
     let model_owned = extract_post_model(model)?;
-    let table = extract_table(py, newdata)?;
-    let shift_enum = parse_shift(shift, &table.as_view(), variable)?;
-    let contrast_enum = parse_contrast_kind(contrast)?;
     let opts = build_post_options(
         &model_owned,
         scale,
@@ -1871,6 +1954,15 @@ fn avg_comparisons(
         offset,
         None,
     )?;
+    let table = extract_table_for_model(
+        py,
+        newdata,
+        model_owned.as_predictor(),
+        opts.offset.is_none(),
+        std::iter::once(variable).chain(opts.by.iter().map(String::as_str)),
+    )?;
+    let shift_enum = parse_shift(shift, &table.as_view(), variable)?;
+    let contrast_enum = parse_contrast_kind(contrast)?;
     let var_owned = variable.to_owned();
     let res = py
         .detach(|| {
@@ -1931,7 +2023,6 @@ fn slopes(
     compute_vcov: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyPostResult> {
     let model_owned = extract_post_model(model)?;
-    let table = extract_table(py, newdata)?;
     let kind_enum = parse_slope_kind(kind)?;
     let opts = build_post_options(
         &model_owned,
@@ -1947,6 +2038,13 @@ fn slopes(
         equivalence,
         offset,
         compute_vcov,
+    )?;
+    let table = extract_table_for_model(
+        py,
+        newdata,
+        model_owned.as_predictor(),
+        opts.offset.is_none(),
+        std::iter::once(variable),
     )?;
     let var_owned = variable.to_owned();
     let res = py
@@ -2007,7 +2105,6 @@ fn avg_slopes(
     offset: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PyPostResult> {
     let model_owned = extract_post_model(model)?;
-    let table = extract_table(py, newdata)?;
     let kind_enum = parse_slope_kind(kind)?;
     let opts = build_post_options(
         &model_owned,
@@ -2023,6 +2120,13 @@ fn avg_slopes(
         equivalence,
         offset,
         None,
+    )?;
+    let table = extract_table_for_model(
+        py,
+        newdata,
+        model_owned.as_predictor(),
+        opts.offset.is_none(),
+        std::iter::once(variable).chain(opts.by.iter().map(String::as_str)),
     )?;
     let var_owned = variable.to_owned();
     let res = py
@@ -2118,11 +2222,21 @@ fn datagrid<'py>(
     categorical_columns: Option<Vec<String>>,
     return_weights: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let table = extract_table(py, data)?;
     let ov_map = extract_grid_overrides(overrides)?;
     let model_opt = match model {
         Some(m) if !m.is_none() => Some(extract_post_model(m)?),
         _ => None,
+    };
+    let table = if let Some(ref m) = model_opt {
+        extract_table_for_model(
+            py,
+            data,
+            m.as_predictor(),
+            true,
+            ov_map.keys().map(String::as_str),
+        )?
+    } else {
+        extract_table(py, data)?
     };
     let mode_enum = parse_grid_mode(mode)?;
     let missing_enum = parse_opt_missing_policy(missing, MissingPolicy::Raise)?;

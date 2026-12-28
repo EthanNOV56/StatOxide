@@ -2314,3 +2314,316 @@ fn regression_s4_datagrid_for_model_isolation_and_override_validation() {
         Err(SoError::InvalidInput(_))
     ));
 }
+
+#[test]
+fn single_pass_avg_predictions_and_slopes_omit_by_weights_parity() {
+    // Verify single-pass `avg_predictions`, `avg_slopes` (all 4 SlopeKinds), and
+    // `avg_comparisons` (`Difference`) match direct unit-level weighted averages and exact
+    // delta-method SEs under MissingPolicy::Omit + `by` + analytic weights with dead rows
+    // (`w_i == 0`), plus verify default `DifferentiablePredictor` builder fallback.
+    let mut t_fit = Table::new();
+    let x_fit = vec![0.8, 1.4, 2.1, 2.7, 3.2, 3.9, 4.5, 5.1, 1.1, 2.4, 3.6, 4.8];
+    let z_fit = vec![
+        -0.5, 0.2, 1.0, -0.3, 0.7, -1.1, 0.4, 0.9, -0.8, 0.6, -0.2, 1.3,
+    ];
+    let y_fit: Vec<f64> = x_fit
+        .iter()
+        .zip(z_fit.iter())
+        .map(|(&xi, &zi)| 1.5 + 0.8 * xi + 0.15 * xi * xi - 0.4 * zi)
+        .collect();
+    let g_fit =
+        OwnedColumn::from_strings(&["a", "a", "a", "a", "b", "b", "b", "b", "a", "b", "a", "b"]);
+    t_fit.insert("y", OwnedColumn::F64(y_fit)).unwrap();
+    t_fit.insert("x", OwnedColumn::F64(x_fit)).unwrap();
+    t_fit.insert("z", OwnedColumn::F64(z_fit)).unwrap();
+    t_fit.insert("g", g_fit).unwrap();
+
+    let ols = TestOls::fit_formula(
+        "y ~ x + I(x^2) + z + g",
+        &t_fit.as_view(),
+        VcovKind::HC0,
+        None,
+    );
+
+    // Evaluation table with NaN in predictor, NaN in `by`, dead row (w=0) with x=0 (valid for
+    // EyEx/DyEx because dead rows are excluded!), and unequal analytic weights.
+    let mut t_eval = Table::new();
+    t_eval
+        .insert(
+            "x",
+            OwnedColumn::F64(vec![1.0, f64::NAN, 0.0, 2.5, 3.0, 4.0, 1.5, 2.0]),
+        )
+        .unwrap();
+    t_eval
+        .insert(
+            "z",
+            OwnedColumn::F64(vec![0.2, 0.3, -0.1, 0.5, -0.4, 0.1, 0.8, -0.2]),
+        )
+        .unwrap();
+    t_eval
+        .insert(
+            "g",
+            OwnedColumn::Categorical {
+                codes: vec![0, 0, 1, 1, 0, 1, -1, 0],
+                levels: vec!["a".to_owned(), "b".to_owned()],
+            },
+        )
+        .unwrap();
+    let weights = Weights::analytic(vec![2.0, 1.0, 0.0, 3.0, 1.5, 2.5, 1.0, 0.5]).unwrap();
+    let opts = PostOptions::new()
+        .with_missing(MissingPolicy::Omit)
+        .with_weights(weights)
+        .with_by(["g"]);
+
+    // 1. avg_predictions single-pass vs unit predictions weighted manual reference
+    let avg_p = avg_predictions(&ols, &t_eval.as_view(), &opts).unwrap();
+    assert_eq!(avg_p.n_obs, 6); // rows 0, 2, 3, 4, 5, 7 retained (rows 1 and 6 omitted)
+    assert_eq!(avg_p.n_active, 5); // row 2 has w == 0 -> excluded
+    assert_eq!(avg_p.row_names, vec!["prediction[g=a]", "prediction[g=b]"]);
+
+    let unit_p = predictions(
+        &ols,
+        &t_eval.as_view(),
+        &PostOptions::new()
+            .with_missing(MissingPolicy::Omit)
+            .with_compute_vcov(true),
+    )
+    .unwrap();
+    let v_unit = unit_p.vcov.as_ref().unwrap();
+    // Active rows in group "a": raw rows 0 (w=2.0), 4 (w=1.5), 7 (w=0.5) -> local indices 0, 3, 5
+    // Active rows in group "b": raw rows 3 (w=3.0), 5 (w=2.5) -> local indices 2, 4
+    let grp_a_idx = [0usize, 3, 5];
+    let grp_a_w = [2.0 / 4.0, 1.5 / 4.0, 0.5 / 4.0];
+    let grp_b_idx = [2usize, 4];
+    let grp_b_w = [3.0 / 5.5, 2.5 / 5.5];
+    for (g_i, (idxs, ws)) in [
+        (grp_a_idx.as_slice(), grp_a_w.as_slice()),
+        (grp_b_idx.as_slice(), grp_b_w.as_slice()),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let est_ref: f64 = idxs
+            .iter()
+            .zip(ws.iter())
+            .map(|(&i, &w)| w * unit_p.estimates[i])
+            .sum();
+        let mut var_ref = 0.0;
+        for (&i, &wi) in idxs.iter().zip(ws.iter()) {
+            for (&j, &wj) in idxs.iter().zip(ws.iter()) {
+                var_ref += wi * wj * v_unit[(i, j)];
+            }
+        }
+        assert_close(avg_p.estimates[g_i], est_ref, 1e-13, 1e-13, "avg_p est");
+        assert_close(
+            avg_p.rows[g_i].std_error,
+            var_ref.sqrt(),
+            1e-13,
+            1e-13,
+            "avg_p se",
+        );
+    }
+
+    // 2. avg_slopes single-pass across all 4 SlopeKinds (dead row 2 has x=0.0, must NOT error!)
+    for kind in [
+        SlopeKind::DyDx,
+        SlopeKind::DyEx,
+        SlopeKind::EyDx,
+        SlopeKind::EyEx,
+    ] {
+        let avg_s = avg_slopes(&ols, &t_eval.as_view(), "x", kind, &opts).unwrap();
+        assert_eq!(avg_s.n_obs, 6);
+        assert_eq!(avg_s.n_active, 5);
+        // Verify exact match against direct two-step eval_grouped_avg_slopes_and_grad
+        let (direct, _, _) = ols
+            .eval_grouped_avg_slopes_and_grad(
+                &t_eval.as_view(),
+                "x",
+                kind,
+                PredictScale::Response,
+                MissingPolicy::Omit,
+                None,
+                &[
+                    (grp_a_idx.as_slice(), grp_a_w.as_slice()),
+                    (grp_b_idx.as_slice(), grp_b_w.as_slice()),
+                ],
+            )
+            .unwrap();
+        for g_i in 0..2 {
+            assert_close(
+                avg_s.estimates[g_i],
+                direct[g_i].value,
+                1e-14,
+                1e-14,
+                "single-pass avg_slopes est",
+            );
+            let se_direct =
+                delta_se_from_grad(&direct[g_i].grad, ols.vcov().unwrap(), "direct").unwrap();
+            assert_close(
+                avg_s.rows[g_i].std_error,
+                se_direct,
+                1e-14,
+                1e-14,
+                "single-pass avg_slopes se",
+            );
+        }
+    }
+
+    // 3. avg_comparisons Difference single-pass matches unit comparisons weighted manual reference
+    let avg_c = avg_comparisons(
+        &ols,
+        &t_eval.as_view(),
+        "x",
+        &VariableShift::Unit,
+        &ContrastKind::Difference,
+        &opts,
+    )
+    .unwrap();
+    let unit_c = comparisons(
+        &ols,
+        &t_eval.as_view(),
+        "x",
+        &VariableShift::Unit,
+        &ContrastKind::Difference,
+        &PostOptions::new()
+            .with_missing(MissingPolicy::Omit)
+            .with_compute_vcov(true),
+    )
+    .unwrap();
+    let vc_unit = unit_c.vcov.as_ref().unwrap();
+    for (g_i, (idxs, ws)) in [
+        (grp_a_idx.as_slice(), grp_a_w.as_slice()),
+        (grp_b_idx.as_slice(), grp_b_w.as_slice()),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let est_ref: f64 = idxs
+            .iter()
+            .zip(ws.iter())
+            .map(|(&i, &w)| w * unit_c.estimates[i])
+            .sum();
+        let mut var_ref = 0.0;
+        for (&i, &wi) in idxs.iter().zip(ws.iter()) {
+            for (&j, &wj) in idxs.iter().zip(ws.iter()) {
+                var_ref += wi * wj * vc_unit[(i, j)];
+            }
+        }
+        assert_close(avg_c.estimates[g_i], est_ref, 1e-13, 1e-13, "avg_c est");
+        assert_close(
+            avg_c.rows[g_i].std_error,
+            var_ref.sqrt(),
+            1e-13,
+            1e-13,
+            "avg_c se",
+        );
+    }
+}
+
+#[test]
+fn regression_s1_sunab_counterfactual_row_drop_and_group_bounds_never_panic() {
+    // Reproducer for Phase C S1: `sunab(cohort, period)` filters `period >= g_max`, so shifting
+    // `period` by `+1` reduces `kept1.len() < n_base`. `avg_comparisons` across Difference,
+    // RatioAvg, and Ratio MUST return `SoError::InvalidInput` cleanly without panicking.
+    let mut t_sa = Table::new();
+    t_sa.insert(
+        "y",
+        OwnedColumn::F64(vec![
+            1.0, 1.2, 2.5, 3.1, 0.9, 1.1, 1.3, 2.8, 1.0, 1.1, 1.2, 3.5,
+        ]),
+    )
+    .unwrap();
+    t_sa.insert(
+        "cohort",
+        OwnedColumn::I64(vec![2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4]),
+    )
+    .unwrap();
+    t_sa.insert(
+        "period",
+        OwnedColumn::I64(vec![1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4]),
+    )
+    .unwrap();
+    t_sa.insert(
+        "x",
+        OwnedColumn::F64(vec![
+            0.5, 0.8, 1.1, 1.4, 0.4, 0.7, 1.0, 1.3, 0.6, 0.9, 1.2, 1.5,
+        ]),
+    )
+    .unwrap();
+    let ols_sa = TestOls::fit_formula(
+        "y ~ sunab(cohort, period) + x",
+        &t_sa.as_view(),
+        VcovKind::HC0,
+        None,
+    );
+
+    for contrast in [
+        ContrastKind::Difference,
+        ContrastKind::RatioAvg,
+        ContrastKind::Ratio,
+    ] {
+        let err = avg_comparisons(
+            &ols_sa,
+            &t_sa.as_view(),
+            "period",
+            &VariableShift::Step(1.0),
+            &contrast,
+            &PostOptions::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, SoError::InvalidInput(ref msg) if msg.contains("counterfactual shift altered retained row set")),
+            "expected InvalidInput on sunab shift row drop for {contrast}, got {err:?}"
+        );
+    }
+
+    // Defense-in-depth: direct out-of-bounds group indices or mismatched index/weight lengths
+    // return `SoError` cleanly (never panic) on both SingleIndexPredictor and default impl paths.
+    let oob_idx = [0usize, 99];
+    let w2 = [0.5_f64, 0.5];
+    let w1 = [1.0_f64];
+    assert!(matches!(
+        ols_sa.eval_grouped_weighted_predictions_and_grad(
+            &t_sa.as_view(),
+            PredictScale::Response,
+            MissingPolicy::Raise,
+            None,
+            &[(&oob_idx, &w2)],
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        ols_sa.eval_grouped_weighted_predictions_and_grad(
+            &t_sa.as_view(),
+            PredictScale::Response,
+            MissingPolicy::Raise,
+            None,
+            &[(&oob_idx, &w1)],
+        ),
+        Err(SoError::DimensionMismatch { .. })
+    ));
+    assert!(matches!(
+        ols_sa.eval_grouped_avg_slopes_and_grad(
+            &t_sa.as_view(),
+            "x",
+            SlopeKind::DyDx,
+            PredictScale::Response,
+            MissingPolicy::Raise,
+            None,
+            &[(&oob_idx, &w2)],
+        ),
+        Err(SoError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        ols_sa.eval_grouped_avg_slopes_and_grad(
+            &t_sa.as_view(),
+            "x",
+            SlopeKind::DyDx,
+            PredictScale::Response,
+            MissingPolicy::Raise,
+            None,
+            &[(&oob_idx, &w1)],
+        ),
+        Err(SoError::DimensionMismatch { .. })
+    ));
+}

@@ -1048,7 +1048,7 @@ fn extract_panel_pred_input<'py>(
 /// `fit_fe_ols_formula`, `fit_fe_ols_multi`, and `PreparedFeOls.fit_outcome(s)`.
 #[pyclass(frozen, name = "FeOlsResult", module = "statoxide.panel")]
 pub(crate) struct PyFeOlsResult {
-    pub(crate) fit: FeOlsFit,
+    pub(crate) fit: Arc<FeOlsFit>,
     wald_test: Option<HypothesisTest>,
 }
 
@@ -1108,7 +1108,7 @@ impl PyFeOlsResult {
         vcov_override: Option<&ParsedVcovOverride<'_>>,
     ) -> PyResult<ModelColumn> {
         let Some(ov) = vcov_override else {
-            return Ok(ModelColumn::from_fit(&self.fit));
+            return Ok(ModelColumn::from_fit(self.fit.as_ref()));
         };
         if ov.n_boot.is_some() || ov.seed.is_some() {
             return Err(PyValueError::new_err(
@@ -1679,7 +1679,7 @@ fn iv_fit_to_dict<'py>(
 /// Frozen Instrumental Variables result handle returned by `fit_iv` and `fit_iv_formula`.
 #[pyclass(frozen, name = "IvResult", module = "statoxide.panel")]
 pub(crate) struct PyIvResult {
-    pub(crate) fit: IvFit,
+    pub(crate) fit: Arc<IvFit>,
     wald_test: Option<HypothesisTest>,
 }
 
@@ -1695,7 +1695,7 @@ impl PyIvResult {
                 ov.vcov_kind
             )));
         }
-        Ok(ModelColumn::from_fit(&self.fit))
+        Ok(ModelColumn::from_fit(self.fit.as_ref()))
     }
 }
 
@@ -2456,7 +2456,7 @@ fn fit_fe_ols<'py>(
                 None => None,
             };
             Ok(PyFeOlsResult {
-                fit,
+                fit: Arc::new(fit),
                 wald_test: wald,
             })
         })
@@ -2589,7 +2589,7 @@ impl PyPreparedFeOls {
             .map_err(so_err_to_py)?;
         fit.attach_prepared(Arc::clone(&self.inner));
         Ok(PyFeOlsResult {
-            fit,
+            fit: Arc::new(fit),
             wald_test: wald,
         })
     }
@@ -2672,7 +2672,7 @@ impl PyPreparedFeOls {
         for (mut fit, wald) in results {
             fit.attach_prepared(Arc::clone(&self.inner));
             let item = PyFeOlsResult {
-                fit,
+                fit: Arc::new(fit),
                 wald_test: wald,
             };
             list.append(Py::new(py, item)?)?;
@@ -2879,7 +2879,7 @@ fn fit_fe_ols_multi<'py>(
                     None => None,
                 };
                 out.push(PyFeOlsResult {
-                    fit,
+                    fit: Arc::new(fit),
                     wald_test: wald,
                 });
             }
@@ -3081,7 +3081,7 @@ fn fit_fe_ols_formula<'py>(
                 None => None,
             };
             Ok(PyFeOlsResult {
-                fit,
+                fit: Arc::new(fit),
                 wald_test: wald,
             })
         })
@@ -3584,7 +3584,7 @@ fn fit_iv<'py>(
         })
         .map_err(so_err_to_py)?;
     Ok(PyIvResult {
-        fit,
+        fit: Arc::new(fit),
         wald_test: wald,
     })
 }
@@ -3815,7 +3815,7 @@ fn fit_iv_formula<'py>(
         })
         .map_err(so_err_to_py)?;
     Ok(PyIvResult {
-        fit,
+        fit: Arc::new(fit),
         wald_test: wald,
     })
 }
@@ -4853,7 +4853,7 @@ fn fe_negbin_fit_to_dict<'py>(
 /// Frozen multi-way HDFE Panel GLM / PPML result handle.
 #[pyclass(frozen, name = "FeGlmResult", module = "statoxide.panel")]
 pub(crate) struct PyFeGlmResult {
-    pub(crate) fit: FeGlmFit,
+    pub(crate) fit: Arc<FeGlmFit>,
     wald_test: Option<HypothesisTest>,
 }
 
@@ -4913,7 +4913,7 @@ impl PyFeGlmResult {
         vcov_override: Option<&ParsedVcovOverride<'_>>,
     ) -> PyResult<ModelColumn> {
         let Some(ov) = vcov_override else {
-            return Ok(ModelColumn::from_fit(&self.fit));
+            return Ok(ModelColumn::from_fit(self.fit.as_ref()));
         };
         if ov.n_boot.is_some() || ov.seed.is_some() {
             return Err(PyValueError::new_err(
@@ -5307,7 +5307,7 @@ impl PyFeGlmResult {
 /// Frozen multi-way HDFE Panel Negative Binomial (NB2) result handle.
 #[pyclass(frozen, name = "FeNegBinResult", module = "statoxide.panel")]
 pub(crate) struct PyFeNegBinResult {
-    pub(crate) fit: FeNegBinFit,
+    pub(crate) fit: Arc<FeNegBinFit>,
     wald_test: Option<HypothesisTest>,
 }
 
@@ -5368,7 +5368,7 @@ impl PyFeNegBinResult {
         vcov_override: Option<&ParsedVcovOverride<'_>>,
     ) -> PyResult<ModelColumn> {
         let Some(ov) = vcov_override else {
-            return Ok(ModelColumn::from_fit(&self.fit));
+            return Ok(ModelColumn::from_fit(self.fit.as_ref()));
         };
         if ov.n_boot.is_some() || ov.seed.is_some() {
             return Err(PyValueError::new_err(
@@ -5779,7 +5779,7 @@ impl PyFixestMultiResult {
                     let obj = Py::new(
                         py,
                         PyFeOlsResult {
-                            fit: fit.clone(),
+                            fit: Arc::new(fit.clone()),
                             wald_test: None,
                         },
                     )?;
@@ -5791,7 +5791,7 @@ impl PyFixestMultiResult {
                     let obj = Py::new(
                         py,
                         PyFeGlmResult {
-                            fit: fit.clone(),
+                            fit: Arc::new(fit.clone()),
                             wald_test: None,
                         },
                     )?;
@@ -5803,7 +5803,7 @@ impl PyFixestMultiResult {
                     let obj = Py::new(
                         py,
                         PyFeNegBinResult {
-                            fit: fit.clone(),
+                            fit: Arc::new(fit.clone()),
                             wald_test: None,
                         },
                     )?;
@@ -5958,7 +5958,7 @@ impl PyFixestMultiResult {
             FixestMultiInner::Ols(m) => Ok(Py::new(
                 py,
                 PyFeOlsResult {
-                    fit: m.fits[i].clone(),
+                    fit: Arc::new(m.fits[i].clone()),
                     wald_test: None,
                 },
             )?
@@ -5967,7 +5967,7 @@ impl PyFixestMultiResult {
             FixestMultiInner::Glm(m) => Ok(Py::new(
                 py,
                 PyFeGlmResult {
-                    fit: m.fits[i].clone(),
+                    fit: Arc::new(m.fits[i].clone()),
                     wald_test: None,
                 },
             )?
@@ -5976,7 +5976,7 @@ impl PyFixestMultiResult {
             FixestMultiInner::NegBin(m) => Ok(Py::new(
                 py,
                 PyFeNegBinResult {
-                    fit: m.fits[i].clone(),
+                    fit: Arc::new(m.fits[i].clone()),
                     wald_test: None,
                 },
             )?
@@ -6279,7 +6279,7 @@ fn fit_fe_glm<'py>(
         })
         .map_err(so_err_to_py)?;
     Ok(PyFeGlmResult {
-        fit,
+        fit: Arc::new(fit),
         wald_test: wald,
     })
 }
@@ -6513,7 +6513,7 @@ fn fit_fe_glm_formula<'py>(
         })
         .map_err(so_err_to_py)?;
     Ok(PyFeGlmResult {
-        fit,
+        fit: Arc::new(fit),
         wald_test: wald,
     })
 }
@@ -6645,7 +6645,7 @@ fn fit_fe_poisson<'py>(
         })
         .map_err(so_err_to_py)?;
     Ok(PyFeGlmResult {
-        fit,
+        fit: Arc::new(fit),
         wald_test: wald,
     })
 }
@@ -6867,7 +6867,7 @@ fn fit_fe_negbin<'py>(
         })
         .map_err(so_err_to_py)?;
     Ok(PyFeNegBinResult {
-        fit,
+        fit: Arc::new(fit),
         wald_test: wald,
     })
 }
@@ -7083,7 +7083,7 @@ fn fit_fe_negbin_formula<'py>(
         })
         .map_err(so_err_to_py)?;
     Ok(PyFeNegBinResult {
-        fit,
+        fit: Arc::new(fit),
         wald_test: wald,
     })
 }

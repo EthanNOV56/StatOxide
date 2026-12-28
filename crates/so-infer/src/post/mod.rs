@@ -678,6 +678,9 @@ pub type SingleIndexDesign = (Mat<f64>, Option<Vec<f64>>, Vec<usize>);
 /// Chunked unit-level values, standard errors, and retained row indices.
 pub type UnitChunkedEval = (Vec<f64>, Vec<f64>, Vec<usize>);
 
+/// Active group `(local_indices, weights)` pairs built dynamically from `kept_rows`.
+pub type ActiveGroupWeights = Vec<(Vec<usize>, Vec<f64>)>;
+
 /// Unit-level predictions and optional exact parameter Jacobian returned by [`DifferentiablePredictor`].
 #[derive(Debug, Clone)]
 pub struct PredictionEval {
@@ -799,7 +802,63 @@ pub trait DifferentiablePredictor: HypothesisTarget {
             SoError::InvalidInput("DifferentiablePredictor did not return Jacobian".to_owned())
         })?;
         let mut out = Vec::with_capacity(groups.len());
+        validate_group_slices(
+            groups,
+            eval.values.len(),
+            "eval_grouped_weighted_predictions_and_grad",
+        )?;
         for &(indices, weights) in groups {
+            let mut val_sum = NeumaierSum::new();
+            let mut w_full = vec![0.0_f64; eval.values.len()];
+            for (&idx, &w) in indices.iter().zip(weights.iter()) {
+                val_sum.add(w * eval.values[idx]);
+                w_full[idx] += w;
+            }
+            let val = val_sum.sum();
+            let grad = mat_vec_mul(jac.as_ref().transpose(), &w_full)?;
+            if !val.is_finite() || grad.len() != p || grad.iter().any(|g| !g.is_finite()) {
+                return Err(SoError::NumericalInstability(
+                    "non-finite grouped weighted prediction or gradient".to_owned(),
+                ));
+            }
+            out.push(AvgPredictionEval { value: val, grad });
+        }
+        Ok((out, eval.values, eval.kept_rows))
+    }
+
+    /// Single-pass variant of [`Self::eval_grouped_weighted_predictions_and_grad`] that invokes
+    /// `build_groups(&kept_rows)` once `kept_rows` is known, avoiding redundant design-matrix
+    /// materialization and inverse-link evaluation.
+    ///
+    /// # Errors
+    ///
+    /// Propagates evaluation, grouping, or linear-algebra errors.
+    fn eval_grouped_weighted_predictions_with_builder(
+        &self,
+        newdata: &TableView<'_>,
+        scale: PredictScale,
+        missing: MissingPolicy,
+        offset_override: Option<&[f64]>,
+        build_groups: &mut dyn FnMut(&[usize]) -> SoResult<ActiveGroupWeights>,
+    ) -> SoResult<(Vec<AvgPredictionEval>, Vec<f64>, Vec<usize>)> {
+        let eval =
+            self.eval_predictions_and_grad(newdata, scale, missing, offset_override, true)?;
+        let p = self.params().len();
+        let jac = eval.jacobian.as_ref().ok_or_else(|| {
+            SoError::InvalidInput("DifferentiablePredictor did not return Jacobian".to_owned())
+        })?;
+        let groups = build_groups(&eval.kept_rows)?;
+        let group_slices: Vec<(&[usize], &[f64])> = groups
+            .iter()
+            .map(|(idx, w)| (idx.as_slice(), w.as_slice()))
+            .collect();
+        validate_group_slices(
+            &group_slices,
+            eval.values.len(),
+            "eval_grouped_weighted_predictions_with_builder",
+        )?;
+        let mut out = Vec::with_capacity(groups.len());
+        for (indices, weights) in &groups {
             let mut val_sum = NeumaierSum::new();
             let mut w_full = vec![0.0_f64; eval.values.len()];
             for (&idx, &w) in indices.iter().zip(weights.iter()) {
@@ -888,8 +947,17 @@ pub trait DifferentiablePredictor: HypothesisTarget {
                 "DifferentiablePredictor did not return slope_jacobian".to_owned(),
             )
         })?;
-        let x_raw = extract_numeric_column_on_rows(newdata, var_name, &eval.kept_rows)?;
+        let x_raw = if matches!(kind, SlopeKind::DyDx) {
+            None
+        } else {
+            Some(extract_numeric_column_on_rows(
+                newdata,
+                var_name,
+                &eval.kept_rows,
+            )?)
+        };
 
+        validate_group_slices(groups, n_kept, "eval_grouped_avg_slopes_and_grad")?;
         let mut unit_psi = vec![0.0_f64; n_kept];
         let mut out = Vec::with_capacity(groups.len());
 
@@ -901,7 +969,104 @@ pub trait DifferentiablePredictor: HypothesisTarget {
             for (&idx, &w) in indices.iter().zip(weights.iter()) {
                 let yi = eval.predictions[idx];
                 let si = eval.slopes[idx];
-                let xi = x_raw[idx];
+                let xi = x_raw.as_ref().map_or(0.0, |v| v[idx]);
+                let (psi_i, du_i, dv_i) =
+                    slope_kind_value_and_chain_weights(kind, xi, yi, si, eval.kept_rows[idx])?;
+                unit_psi[idx] = psi_i;
+                val_sum.add(w * psi_i);
+                u_pred[idx] += w * du_i;
+                v_slope[idx] += w * dv_i;
+            }
+
+            let val = val_sum.sum();
+            let g_pred = mat_vec_mul(pred_jac.as_ref().transpose(), &u_pred)?;
+            let g_slope = mat_vec_mul(slope_jac.as_ref().transpose(), &v_slope)?;
+            let mut grad = Vec::with_capacity(p);
+            for j in 0..p {
+                let gj = g_pred[j] + g_slope[j];
+                if !gj.is_finite() {
+                    return Err(SoError::NumericalInstability(
+                        "non-finite grouped average slope gradient".to_owned(),
+                    ));
+                }
+                grad.push(gj);
+            }
+            if !val.is_finite() {
+                return Err(SoError::NumericalInstability(
+                    "non-finite grouped average slope".to_owned(),
+                ));
+            }
+            out.push(AvgPredictionEval { value: val, grad });
+        }
+
+        Ok((out, unit_psi, eval.kept_rows))
+    }
+
+    /// Single-pass variant of [`Self::eval_grouped_avg_slopes_and_grad`] that invokes
+    /// `build_groups(&kept_rows)` once `kept_rows` is known, avoiding redundant dual-design
+    /// materialization and `HyperDual` evaluation.
+    ///
+    /// # Errors
+    ///
+    /// Propagates evaluation, grouping, domain, or numerical errors.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "single-pass grouped slope evaluation needs model inputs, target variable, slope kind, scale, policy, offsets, and group builder"
+    )]
+    fn eval_grouped_avg_slopes_with_builder(
+        &self,
+        newdata: &TableView<'_>,
+        var_name: &str,
+        kind: SlopeKind,
+        scale: PredictScale,
+        missing: MissingPolicy,
+        offset_override: Option<&[f64]>,
+        build_groups: &mut dyn FnMut(&[usize]) -> SoResult<ActiveGroupWeights>,
+    ) -> SoResult<(Vec<AvgPredictionEval>, Vec<f64>, Vec<usize>)> {
+        let eval =
+            self.eval_slopes_and_grad(newdata, var_name, scale, missing, offset_override, true)?;
+        let n_kept = eval.kept_rows.len();
+        let p = self.params().len();
+        let pred_jac = eval.pred_jacobian.as_ref().ok_or_else(|| {
+            SoError::InvalidInput("DifferentiablePredictor did not return pred_jacobian".to_owned())
+        })?;
+        let slope_jac = eval.slope_jacobian.as_ref().ok_or_else(|| {
+            SoError::InvalidInput(
+                "DifferentiablePredictor did not return slope_jacobian".to_owned(),
+            )
+        })?;
+        let groups = build_groups(&eval.kept_rows)?;
+        let group_slices: Vec<(&[usize], &[f64])> = groups
+            .iter()
+            .map(|(idx, w)| (idx.as_slice(), w.as_slice()))
+            .collect();
+        validate_group_slices(
+            &group_slices,
+            n_kept,
+            "eval_grouped_avg_slopes_with_builder",
+        )?;
+        let x_raw = if matches!(kind, SlopeKind::DyDx) {
+            None
+        } else {
+            Some(extract_numeric_column_on_rows(
+                newdata,
+                var_name,
+                &eval.kept_rows,
+            )?)
+        };
+
+        let mut unit_psi = vec![0.0_f64; n_kept];
+        let mut out = Vec::with_capacity(groups.len());
+
+        for (indices, weights) in &groups {
+            let mut val_sum = NeumaierSum::new();
+            let mut u_pred = vec![0.0_f64; n_kept];
+            let mut v_slope = vec![0.0_f64; n_kept];
+
+            for (&idx, &w) in indices.iter().zip(weights.iter()) {
+                let yi = eval.predictions[idx];
+                let si = eval.slopes[idx];
+                let xi = x_raw.as_ref().map_or(0.0, |v| v[idx]);
                 let (psi_i, du_i, dv_i) =
                     slope_kind_value_and_chain_weights(kind, xi, yi, si, eval.kept_rows[idx])?;
                 unit_psi[idx] = psi_i;
@@ -1246,92 +1411,40 @@ impl<T: SingleIndexPredictor> DifferentiablePredictor for T {
         offset_override: Option<&[f64]>,
         groups: &[(&[usize], &[f64])],
     ) -> SoResult<(Vec<AvgPredictionEval>, Vec<f64>, Vec<usize>)> {
-        let (x, offset, kept_rows) = self.materialize_design(newdata, missing, offset_override)?;
-        let beta = self.params();
-        let n = x.nrows();
-        let p = beta.len();
-        if x.ncols() != p {
-            return Err(SoError::DimensionMismatch {
-                context: "SingleIndexPredictor design columns vs params".to_owned(),
-                expected: p,
-                actual: x.ncols(),
-            });
-        }
-        let mut eta = mat_vec_mul(x.as_ref(), beta)?;
-        if let Some(off) = &offset {
-            for (e, &o) in eta.iter_mut().zip(off.iter()) {
-                *e += o;
-            }
-        }
-        let mut values = Vec::with_capacity(n);
-        let mut mu_prime = Vec::with_capacity(n);
-        for (i, &ei) in eta.iter().enumerate() {
-            if !ei.is_finite() {
-                return Err(SoError::NumericalInstability(format!(
-                    "non-finite linear predictor at retained row {i}"
-                )));
-            }
-            let hd = self.eval_link_hyperdual(HyperDual::new(ei, 1.0, 0.0, 0.0), scale)?;
-            if !hd.val.is_finite() || !hd.d1.is_finite() {
-                return Err(SoError::NumericalInstability(format!(
-                    "non-finite inverse-link evaluation at retained row {i}"
-                )));
-            }
-            values.push(hd.val);
-            mu_prime.push(hd.d1);
-        }
+        let (x, values, mu_prime, kept_rows) =
+            eval_single_index_values_and_d1(self, newdata, scale, missing, offset_override)?;
+        let out = contract_single_index_grouped_predictions(
+            x.as_ref(),
+            &values,
+            &mu_prime,
+            self.params().len(),
+            groups,
+        )?;
+        Ok((out, values, kept_rows))
+    }
 
-        // Zero N x p Jacobian allocation: contract X^T u directly via BLAS-2 GEMV / BLAS-3 GEMM!
-        let k_groups = groups.len();
-        let mut group_vals = Vec::with_capacity(k_groups);
-        let mut out = Vec::with_capacity(k_groups);
-
-        if k_groups == 1 {
-            let (indices, weights) = groups[0];
-            let mut val_sum = NeumaierSum::new();
-            let mut u = vec![0.0_f64; n];
-            for (&idx, &w) in indices.iter().zip(weights.iter()) {
-                val_sum.add(w * values[idx]);
-                u[idx] += w * mu_prime[idx];
-            }
-            let val = val_sum.sum();
-            let grad = mat_vec_mul(x.as_ref().transpose(), &u)?;
-            if !val.is_finite() || grad.iter().any(|g| !g.is_finite()) {
-                return Err(SoError::NumericalInstability(
-                    "non-finite average prediction or gradient".to_owned(),
-                ));
-            }
-            out.push(AvgPredictionEval { value: val, grad });
-        } else if k_groups > 1 {
-            let mut u_mat = Mat::<f64>::zeros(n, k_groups);
-            for (g, &(indices, weights)) in groups.iter().enumerate() {
-                let mut val_sum = NeumaierSum::new();
-                for (&idx, &w) in indices.iter().zip(weights.iter()) {
-                    val_sum.add(w * values[idx]);
-                    u_mat[(idx, g)] += w * mu_prime[idx];
-                }
-                group_vals.push(val_sum.sum());
-            }
-            let grads = mat_mul(x.as_ref().transpose(), u_mat.as_ref())?;
-            for (g, &val) in group_vals.iter().enumerate() {
-                let mut grad = Vec::with_capacity(p);
-                for j in 0..p {
-                    let gj = grads[(j, g)];
-                    if !gj.is_finite() {
-                        return Err(SoError::NumericalInstability(
-                            "non-finite grouped average prediction gradient".to_owned(),
-                        ));
-                    }
-                    grad.push(gj);
-                }
-                if !val.is_finite() {
-                    return Err(SoError::NumericalInstability(
-                        "non-finite grouped average prediction".to_owned(),
-                    ));
-                }
-                out.push(AvgPredictionEval { value: val, grad });
-            }
-        }
+    fn eval_grouped_weighted_predictions_with_builder(
+        &self,
+        newdata: &TableView<'_>,
+        scale: PredictScale,
+        missing: MissingPolicy,
+        offset_override: Option<&[f64]>,
+        build_groups: &mut dyn FnMut(&[usize]) -> SoResult<ActiveGroupWeights>,
+    ) -> SoResult<(Vec<AvgPredictionEval>, Vec<f64>, Vec<usize>)> {
+        let (x, values, mu_prime, kept_rows) =
+            eval_single_index_values_and_d1(self, newdata, scale, missing, offset_override)?;
+        let owned_groups = build_groups(&kept_rows)?;
+        let group_slices: Vec<(&[usize], &[f64])> = owned_groups
+            .iter()
+            .map(|(idx, w)| (idx.as_slice(), w.as_slice()))
+            .collect();
+        let out = contract_single_index_grouped_predictions(
+            x.as_ref(),
+            &values,
+            &mu_prime,
+            self.params().len(),
+            &group_slices,
+        )?;
         Ok((out, values, kept_rows))
     }
 
@@ -1346,7 +1459,7 @@ impl<T: SingleIndexPredictor> DifferentiablePredictor for T {
     ) -> SoResult<SlopeEval> {
         let dual_eval =
             self.materialize_dual_design(newdata, var_name, missing, offset_override)?;
-        let (x, dx) = combine_dual_design_blocks(&dual_eval)?;
+        let (x, dx, offset, doffset, kept_rows) = combine_dual_design_blocks(dual_eval)?;
         let beta = self.params();
         let n = x.nrows();
         let p = beta.len();
@@ -1359,12 +1472,12 @@ impl<T: SingleIndexPredictor> DifferentiablePredictor for T {
         }
         let mut eta = mat_vec_mul(x.as_ref(), beta)?;
         let mut deta = mat_vec_mul(dx.as_ref(), beta)?;
-        if let Some(off) = &dual_eval.offset {
+        if let Some(off) = &offset {
             for (e, &o) in eta.iter_mut().zip(off.iter()) {
                 *e += o;
             }
         }
-        if let Some(doff) = &dual_eval.doffset {
+        if let Some(doff) = &doffset {
             for (de, &do_i) in deta.iter_mut().zip(doff.iter()) {
                 *de += do_i;
             }
@@ -1435,7 +1548,7 @@ impl<T: SingleIndexPredictor> DifferentiablePredictor for T {
             slopes,
             pred_jacobian,
             slope_jacobian,
-            kept_rows: dual_eval.kept_rows,
+            kept_rows,
         })
     }
 
@@ -1459,7 +1572,7 @@ impl<T: SingleIndexPredictor> DifferentiablePredictor for T {
         validate_finite_slice("theta", theta)?;
         let dual_eval =
             self.materialize_dual_design(newdata, var_name, missing, offset_override)?;
-        let (x, dx) = combine_dual_design_blocks(&dual_eval)?;
+        let (x, dx, offset, doffset, kept_rows) = combine_dual_design_blocks(dual_eval)?;
         if x.ncols() != p {
             return Err(SoError::DimensionMismatch {
                 context: "SingleIndexPredictor dual design columns vs theta".to_owned(),
@@ -1469,12 +1582,12 @@ impl<T: SingleIndexPredictor> DifferentiablePredictor for T {
         }
         let mut eta = mat_vec_mul(x.as_ref(), theta)?;
         let mut deta = mat_vec_mul(dx.as_ref(), theta)?;
-        if let Some(off) = &dual_eval.offset {
+        if let Some(off) = &offset {
             for (e, &o) in eta.iter_mut().zip(off.iter()) {
                 *e += o;
             }
         }
-        if let Some(doff) = &dual_eval.doffset {
+        if let Some(doff) = &doffset {
             for (de, &do_i) in deta.iter_mut().zip(doff.iter()) {
                 *de += do_i;
             }
@@ -1498,7 +1611,7 @@ impl<T: SingleIndexPredictor> DifferentiablePredictor for T {
             predictions.push(hd.val);
             slopes.push(s_i);
         }
-        Ok((predictions, slopes, dual_eval.kept_rows))
+        Ok((predictions, slopes, kept_rows))
     }
 
     fn eval_grouped_avg_slopes_and_grad(
@@ -1511,158 +1624,73 @@ impl<T: SingleIndexPredictor> DifferentiablePredictor for T {
         offset_override: Option<&[f64]>,
         groups: &[(&[usize], &[f64])],
     ) -> SoResult<(Vec<AvgPredictionEval>, Vec<f64>, Vec<usize>)> {
-        // Exact HyperDual O(Np) zero-N×p-Jacobian-allocation fast path:
-        // J_{beta, G} = X^T u + (dX)^T v (two BLAS-2 GEMVs or two BLAS-3 GEMMs).
-        let dual_eval =
-            self.materialize_dual_design(newdata, var_name, missing, offset_override)?;
-        let (x, dx) = combine_dual_design_blocks(&dual_eval)?;
-        let beta = self.params();
-        let n = x.nrows();
-        let p = beta.len();
-        if x.ncols() != p {
-            return Err(SoError::DimensionMismatch {
-                context: "SingleIndexPredictor dual design columns vs params".to_owned(),
-                expected: p,
-                actual: x.ncols(),
-            });
-        }
-        let mut eta = mat_vec_mul(x.as_ref(), beta)?;
-        let mut deta = mat_vec_mul(dx.as_ref(), beta)?;
-        if let Some(off) = &dual_eval.offset {
-            for (e, &o) in eta.iter_mut().zip(off.iter()) {
-                *e += o;
-            }
-        }
-        if let Some(doff) = &dual_eval.doffset {
-            for (de, &do_i) in deta.iter_mut().zip(doff.iter()) {
-                *de += do_i;
-            }
-        }
-        let x_raw = extract_numeric_column_on_rows(newdata, var_name, &dual_eval.kept_rows)?;
+        let prepared = eval_single_index_slopes_hyperdual(
+            self,
+            newdata,
+            var_name,
+            scale,
+            missing,
+            offset_override,
+        )?;
+        let x_raw = if matches!(kind, SlopeKind::DyDx) {
+            None
+        } else {
+            Some(extract_numeric_column_on_rows(
+                newdata,
+                var_name,
+                &prepared.kept_rows,
+            )?)
+        };
+        let (out, unit_psi) = contract_single_index_grouped_slopes(
+            &prepared,
+            x_raw.as_deref(),
+            kind,
+            self.params().len(),
+            groups,
+        )?;
+        Ok((out, unit_psi, prepared.kept_rows))
+    }
 
-        let mut y_vals = Vec::with_capacity(n);
-        let mut mu1 = Vec::with_capacity(n);
-        let mut mu2 = Vec::with_capacity(n);
-        for i in 0..n {
-            if !eta[i].is_finite() || !deta[i].is_finite() {
-                return Err(SoError::NumericalInstability(format!(
-                    "non-finite linear predictor or slope at retained row {i}"
-                )));
-            }
-            let hd = self.eval_link_hyperdual(HyperDual::new(eta[i], 1.0, 1.0, 0.0), scale)?;
-            if !hd.val.is_finite() || !hd.d1.is_finite() || !hd.d12.is_finite() {
-                return Err(SoError::NumericalInstability(format!(
-                    "non-finite HyperDual link derivative at retained row {i}"
-                )));
-            }
-            y_vals.push(hd.val);
-            mu1.push(hd.d1);
-            mu2.push(hd.d12);
-        }
-
-        let k_groups = groups.len();
-        let mut unit_psi = vec![0.0_f64; n];
-        let mut out = Vec::with_capacity(k_groups);
-
-        if k_groups == 1 {
-            let (indices, weights) = groups[0];
-            let mut val_sum = NeumaierSum::new();
-            let mut u = vec![0.0_f64; n];
-            let mut v = vec![0.0_f64; n];
-            for (&idx, &w) in indices.iter().zip(weights.iter()) {
-                let si = mu1[idx] * deta[idx];
-                let (psi_i, du_y, dv_s) = slope_kind_value_and_chain_weights(
-                    kind,
-                    x_raw[idx],
-                    y_vals[idx],
-                    si,
-                    dual_eval.kept_rows[idx],
-                )?;
-                unit_psi[idx] = psi_i;
-                val_sum.add(w * psi_i);
-                let u_i = w * (dv_s * mu2[idx] * deta[idx] + du_y * mu1[idx]);
-                let v_i = w * dv_s * mu1[idx];
-                if !u_i.is_finite() || !v_i.is_finite() {
-                    return Err(SoError::NumericalInstability(format!(
-                        "non-finite HyperDual slope weight at row {}",
-                        dual_eval.kept_rows[idx]
-                    )));
-                }
-                u[idx] += u_i;
-                v[idx] += v_i;
-            }
-            let val = val_sum.sum();
-            let g_x = mat_vec_mul(x.as_ref().transpose(), &u)?;
-            let g_dx = mat_vec_mul(dx.as_ref().transpose(), &v)?;
-            let mut grad = Vec::with_capacity(p);
-            for j in 0..p {
-                let gj = g_x[j] + g_dx[j];
-                if !gj.is_finite() {
-                    return Err(SoError::NumericalInstability(
-                        "non-finite HyperDual average slope gradient".to_owned(),
-                    ));
-                }
-                grad.push(gj);
-            }
-            if !val.is_finite() {
-                return Err(SoError::NumericalInstability(
-                    "non-finite average slope".to_owned(),
-                ));
-            }
-            out.push(AvgPredictionEval { value: val, grad });
-        } else if k_groups > 1 {
-            let mut group_vals = Vec::with_capacity(k_groups);
-            let mut u_mat = Mat::<f64>::zeros(n, k_groups);
-            let mut v_mat = Mat::<f64>::zeros(n, k_groups);
-            for (g, &(indices, weights)) in groups.iter().enumerate() {
-                let mut val_sum = NeumaierSum::new();
-                for (&idx, &w) in indices.iter().zip(weights.iter()) {
-                    let si = mu1[idx] * deta[idx];
-                    let (psi_i, du_y, dv_s) = slope_kind_value_and_chain_weights(
-                        kind,
-                        x_raw[idx],
-                        y_vals[idx],
-                        si,
-                        dual_eval.kept_rows[idx],
-                    )?;
-                    unit_psi[idx] = psi_i;
-                    val_sum.add(w * psi_i);
-                    let u_i = w * (dv_s * mu2[idx] * deta[idx] + du_y * mu1[idx]);
-                    let v_i = w * dv_s * mu1[idx];
-                    if !u_i.is_finite() || !v_i.is_finite() {
-                        return Err(SoError::NumericalInstability(format!(
-                            "non-finite HyperDual slope weight at row {}",
-                            dual_eval.kept_rows[idx]
-                        )));
-                    }
-                    u_mat[(idx, g)] += u_i;
-                    v_mat[(idx, g)] += v_i;
-                }
-                group_vals.push(val_sum.sum());
-            }
-            let gx = mat_mul(x.as_ref().transpose(), u_mat.as_ref())?;
-            let gdx = mat_mul(dx.as_ref().transpose(), v_mat.as_ref())?;
-            for (g, &val) in group_vals.iter().enumerate() {
-                let mut grad = Vec::with_capacity(p);
-                for j in 0..p {
-                    let gj = gx[(j, g)] + gdx[(j, g)];
-                    if !gj.is_finite() {
-                        return Err(SoError::NumericalInstability(
-                            "non-finite grouped HyperDual average slope gradient".to_owned(),
-                        ));
-                    }
-                    grad.push(gj);
-                }
-                if !val.is_finite() {
-                    return Err(SoError::NumericalInstability(
-                        "non-finite grouped average slope".to_owned(),
-                    ));
-                }
-                out.push(AvgPredictionEval { value: val, grad });
-            }
-        }
-
-        Ok((out, unit_psi, dual_eval.kept_rows))
+    fn eval_grouped_avg_slopes_with_builder(
+        &self,
+        newdata: &TableView<'_>,
+        var_name: &str,
+        kind: SlopeKind,
+        scale: PredictScale,
+        missing: MissingPolicy,
+        offset_override: Option<&[f64]>,
+        build_groups: &mut dyn FnMut(&[usize]) -> SoResult<ActiveGroupWeights>,
+    ) -> SoResult<(Vec<AvgPredictionEval>, Vec<f64>, Vec<usize>)> {
+        let prepared = eval_single_index_slopes_hyperdual(
+            self,
+            newdata,
+            var_name,
+            scale,
+            missing,
+            offset_override,
+        )?;
+        let owned_groups = build_groups(&prepared.kept_rows)?;
+        let group_slices: Vec<(&[usize], &[f64])> = owned_groups
+            .iter()
+            .map(|(idx, w)| (idx.as_slice(), w.as_slice()))
+            .collect();
+        let x_raw = if matches!(kind, SlopeKind::DyDx) {
+            None
+        } else {
+            Some(extract_numeric_column_on_rows(
+                newdata,
+                var_name,
+                &prepared.kept_rows,
+            )?)
+        };
+        let (out, unit_psi) = contract_single_index_grouped_slopes(
+            &prepared,
+            x_raw.as_deref(),
+            kind,
+            self.params().len(),
+            &group_slices,
+        )?;
+        Ok((out, unit_psi, prepared.kept_rows))
     }
 
     fn eval_unit_predictions_and_se_chunked(
@@ -1758,7 +1786,7 @@ impl<T: SingleIndexPredictor> DifferentiablePredictor for T {
         let vcov = self.vcov()?;
         let dual_eval =
             self.materialize_dual_design(newdata, var_name, missing, offset_override)?;
-        let (x, dx) = combine_dual_design_blocks(&dual_eval)?;
+        let (x, dx, offset, doffset, kept_rows) = combine_dual_design_blocks(dual_eval)?;
         let beta = self.params();
         let n = x.nrows();
         let p = beta.len();
@@ -1771,17 +1799,23 @@ impl<T: SingleIndexPredictor> DifferentiablePredictor for T {
         }
         let mut eta = mat_vec_mul(x.as_ref(), beta)?;
         let mut deta = mat_vec_mul(dx.as_ref(), beta)?;
-        if let Some(off) = &dual_eval.offset {
+        if let Some(off) = &offset {
             for (e, &o) in eta.iter_mut().zip(off.iter()) {
                 *e += o;
             }
         }
-        if let Some(doff) = &dual_eval.doffset {
+        if let Some(doff) = &doffset {
             for (de, &do_i) in deta.iter_mut().zip(doff.iter()) {
                 *de += do_i;
             }
         }
-        let x_raw = extract_numeric_column_on_rows(newdata, var_name, &dual_eval.kept_rows)?;
+        let x_raw = if matches!(kind, SlopeKind::DyDx) {
+            None
+        } else {
+            Some(extract_numeric_column_on_rows(
+                newdata, var_name, &kept_rows,
+            )?)
+        };
 
         const CHUNK: usize = 1024;
         let diag_sqrt = vcov_diag_sqrt(vcov);
@@ -1811,13 +1845,9 @@ impl<T: SingleIndexPredictor> DifferentiablePredictor for T {
                     )));
                 }
                 let si = hd.d1 * deta[row];
-                let (psi_i, du_y, dv_s) = slope_kind_value_and_chain_weights(
-                    kind,
-                    x_raw[row],
-                    hd.val,
-                    si,
-                    dual_eval.kept_rows[row],
-                )?;
+                let xi = x_raw.as_ref().map_or(0.0, |v| v[row]);
+                let (psi_i, du_y, dv_s) =
+                    slope_kind_value_and_chain_weights(kind, xi, hd.val, si, kept_rows[row])?;
                 values.push(psi_i);
                 let cx = dv_s * hd.d12 * deta[row] + du_y * hd.d1;
                 let cdx = dv_s * hd.d1;
@@ -1847,8 +1877,329 @@ impl<T: SingleIndexPredictor> DifferentiablePredictor for T {
             }
             start = end;
         }
-        Ok(Some((values, ses, dual_eval.kept_rows)))
+        Ok(Some((values, ses, kept_rows)))
     }
+}
+
+struct PreparedSingleIndexSlopes {
+    x: Mat<f64>,
+    dx: Mat<f64>,
+    deta: Vec<f64>,
+    y_vals: Vec<f64>,
+    mu1: Vec<f64>,
+    mu2: Vec<f64>,
+    kept_rows: Vec<usize>,
+}
+
+type SingleIndexValuesD1 = (Mat<f64>, Vec<f64>, Vec<f64>, Vec<usize>);
+
+fn eval_single_index_values_and_d1<T: SingleIndexPredictor>(
+    model: &T,
+    newdata: &TableView<'_>,
+    scale: PredictScale,
+    missing: MissingPolicy,
+    offset_override: Option<&[f64]>,
+) -> SoResult<SingleIndexValuesD1> {
+    let (x, offset, kept_rows) = model.materialize_design(newdata, missing, offset_override)?;
+    let beta = model.params();
+    let n = x.nrows();
+    let p = beta.len();
+    if x.ncols() != p {
+        return Err(SoError::DimensionMismatch {
+            context: "SingleIndexPredictor design columns vs params".to_owned(),
+            expected: p,
+            actual: x.ncols(),
+        });
+    }
+    let mut eta = mat_vec_mul(x.as_ref(), beta)?;
+    if let Some(off) = &offset {
+        for (e, &o) in eta.iter_mut().zip(off.iter()) {
+            *e += o;
+        }
+    }
+    let mut values = Vec::with_capacity(n);
+    let mut mu_prime = Vec::with_capacity(n);
+    for (i, &ei) in eta.iter().enumerate() {
+        if !ei.is_finite() {
+            return Err(SoError::NumericalInstability(format!(
+                "non-finite linear predictor at retained row {i}"
+            )));
+        }
+        let hd = model.eval_link_hyperdual(HyperDual::new(ei, 1.0, 0.0, 0.0), scale)?;
+        if !hd.val.is_finite() || !hd.d1.is_finite() {
+            return Err(SoError::NumericalInstability(format!(
+                "non-finite inverse-link evaluation at retained row {i}"
+            )));
+        }
+        values.push(hd.val);
+        mu_prime.push(hd.d1);
+    }
+    Ok((x, values, mu_prime, kept_rows))
+}
+
+fn validate_group_slices(groups: &[(&[usize], &[f64])], n: usize, context: &str) -> SoResult<()> {
+    for &(indices, weights) in groups {
+        if indices.len() != weights.len() {
+            return Err(SoError::DimensionMismatch {
+                context: format!("{context} group indices vs weights"),
+                expected: indices.len(),
+                actual: weights.len(),
+            });
+        }
+        for &idx in indices {
+            if idx >= n {
+                return Err(SoError::InvalidInput(format!(
+                    "{context}: group index {idx} out of bounds for {n} retained row(s)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn contract_single_index_grouped_predictions(
+    x: MatRef<'_, f64>,
+    values: &[f64],
+    mu_prime: &[f64],
+    p: usize,
+    groups: &[(&[usize], &[f64])],
+) -> SoResult<Vec<AvgPredictionEval>> {
+    // Zero N x p Jacobian allocation: contract X^T u directly via BLAS-2 GEMV / BLAS-3 GEMM!
+    let n = x.nrows();
+    validate_group_slices(groups, n, "contract_single_index_grouped_predictions")?;
+    let k_groups = groups.len();
+    let mut out = Vec::with_capacity(k_groups);
+
+    if k_groups == 1 {
+        let (indices, weights) = groups[0];
+        let mut val_sum = NeumaierSum::new();
+        let mut u = vec![0.0_f64; n];
+        for (&idx, &w) in indices.iter().zip(weights.iter()) {
+            val_sum.add(w * values[idx]);
+            u[idx] += w * mu_prime[idx];
+        }
+        let val = val_sum.sum();
+        let grad = mat_vec_mul(x.transpose(), &u)?;
+        if !val.is_finite() || grad.iter().any(|g| !g.is_finite()) {
+            return Err(SoError::NumericalInstability(
+                "non-finite average prediction or gradient".to_owned(),
+            ));
+        }
+        out.push(AvgPredictionEval { value: val, grad });
+    } else if k_groups > 1 {
+        let mut group_vals = Vec::with_capacity(k_groups);
+        let mut u_mat = Mat::<f64>::zeros(n, k_groups);
+        for (g, &(indices, weights)) in groups.iter().enumerate() {
+            let mut val_sum = NeumaierSum::new();
+            for (&idx, &w) in indices.iter().zip(weights.iter()) {
+                val_sum.add(w * values[idx]);
+                u_mat[(idx, g)] += w * mu_prime[idx];
+            }
+            group_vals.push(val_sum.sum());
+        }
+        let grads = mat_mul(x.transpose(), u_mat.as_ref())?;
+        for (g, &val) in group_vals.iter().enumerate() {
+            let mut grad = Vec::with_capacity(p);
+            for j in 0..p {
+                let gj = grads[(j, g)];
+                if !gj.is_finite() {
+                    return Err(SoError::NumericalInstability(
+                        "non-finite grouped average prediction gradient".to_owned(),
+                    ));
+                }
+                grad.push(gj);
+            }
+            if !val.is_finite() {
+                return Err(SoError::NumericalInstability(
+                    "non-finite grouped average prediction".to_owned(),
+                ));
+            }
+            out.push(AvgPredictionEval { value: val, grad });
+        }
+    }
+    Ok(out)
+}
+
+fn eval_single_index_slopes_hyperdual<T: SingleIndexPredictor>(
+    model: &T,
+    newdata: &TableView<'_>,
+    var_name: &str,
+    scale: PredictScale,
+    missing: MissingPolicy,
+    offset_override: Option<&[f64]>,
+) -> SoResult<PreparedSingleIndexSlopes> {
+    let dual_eval = model.materialize_dual_design(newdata, var_name, missing, offset_override)?;
+    let (x, dx, offset, doffset, kept_rows) = combine_dual_design_blocks(dual_eval)?;
+    let beta = model.params();
+    let n = x.nrows();
+    let p = beta.len();
+    if x.ncols() != p {
+        return Err(SoError::DimensionMismatch {
+            context: "SingleIndexPredictor dual design columns vs params".to_owned(),
+            expected: p,
+            actual: x.ncols(),
+        });
+    }
+    let mut eta = mat_vec_mul(x.as_ref(), beta)?;
+    let mut deta = mat_vec_mul(dx.as_ref(), beta)?;
+    if let Some(off) = &offset {
+        for (e, &o) in eta.iter_mut().zip(off.iter()) {
+            *e += o;
+        }
+    }
+    if let Some(doff) = &doffset {
+        for (de, &do_i) in deta.iter_mut().zip(doff.iter()) {
+            *de += do_i;
+        }
+    }
+    let mut y_vals = Vec::with_capacity(n);
+    let mut mu1 = Vec::with_capacity(n);
+    let mut mu2 = Vec::with_capacity(n);
+    for i in 0..n {
+        if !eta[i].is_finite() || !deta[i].is_finite() {
+            return Err(SoError::NumericalInstability(format!(
+                "non-finite linear predictor or slope at retained row {i}"
+            )));
+        }
+        let hd = model.eval_link_hyperdual(HyperDual::new(eta[i], 1.0, 1.0, 0.0), scale)?;
+        if !hd.val.is_finite() || !hd.d1.is_finite() || !hd.d12.is_finite() {
+            return Err(SoError::NumericalInstability(format!(
+                "non-finite HyperDual link derivative at retained row {i}"
+            )));
+        }
+        y_vals.push(hd.val);
+        mu1.push(hd.d1);
+        mu2.push(hd.d12);
+    }
+    Ok(PreparedSingleIndexSlopes {
+        x,
+        dx,
+        deta,
+        y_vals,
+        mu1,
+        mu2,
+        kept_rows,
+    })
+}
+
+fn contract_single_index_grouped_slopes(
+    prepared: &PreparedSingleIndexSlopes,
+    x_raw: Option<&[f64]>,
+    kind: SlopeKind,
+    p: usize,
+    groups: &[(&[usize], &[f64])],
+) -> SoResult<(Vec<AvgPredictionEval>, Vec<f64>)> {
+    // Exact HyperDual O(Np) zero-N×p-Jacobian-allocation fast path:
+    // J_{beta, G} = X^T u + (dX)^T v (two BLAS-2 GEMVs or two BLAS-3 GEMMs).
+    let n = prepared.x.nrows();
+    validate_group_slices(groups, n, "contract_single_index_grouped_slopes")?;
+    let k_groups = groups.len();
+    let mut unit_psi = vec![0.0_f64; n];
+    let mut out = Vec::with_capacity(k_groups);
+
+    if k_groups == 1 {
+        let (indices, weights) = groups[0];
+        let mut val_sum = NeumaierSum::new();
+        let mut u = vec![0.0_f64; n];
+        let mut v = vec![0.0_f64; n];
+        for (&idx, &w) in indices.iter().zip(weights.iter()) {
+            let si = prepared.mu1[idx] * prepared.deta[idx];
+            let xi = x_raw.map_or(0.0, |slice| slice[idx]);
+            let (psi_i, du_y, dv_s) = slope_kind_value_and_chain_weights(
+                kind,
+                xi,
+                prepared.y_vals[idx],
+                si,
+                prepared.kept_rows[idx],
+            )?;
+            unit_psi[idx] = psi_i;
+            val_sum.add(w * psi_i);
+            let u_i =
+                w * (dv_s * prepared.mu2[idx] * prepared.deta[idx] + du_y * prepared.mu1[idx]);
+            let v_i = w * dv_s * prepared.mu1[idx];
+            if !u_i.is_finite() || !v_i.is_finite() {
+                return Err(SoError::NumericalInstability(format!(
+                    "non-finite HyperDual slope weight at row {}",
+                    prepared.kept_rows[idx]
+                )));
+            }
+            u[idx] += u_i;
+            v[idx] += v_i;
+        }
+        let val = val_sum.sum();
+        let g_x = mat_vec_mul(prepared.x.as_ref().transpose(), &u)?;
+        let g_dx = mat_vec_mul(prepared.dx.as_ref().transpose(), &v)?;
+        let mut grad = Vec::with_capacity(p);
+        for j in 0..p {
+            let gj = g_x[j] + g_dx[j];
+            if !gj.is_finite() {
+                return Err(SoError::NumericalInstability(
+                    "non-finite HyperDual average slope gradient".to_owned(),
+                ));
+            }
+            grad.push(gj);
+        }
+        if !val.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "non-finite average slope".to_owned(),
+            ));
+        }
+        out.push(AvgPredictionEval { value: val, grad });
+    } else if k_groups > 1 {
+        let mut group_vals = Vec::with_capacity(k_groups);
+        let mut u_mat = Mat::<f64>::zeros(n, k_groups);
+        let mut v_mat = Mat::<f64>::zeros(n, k_groups);
+        for (g, &(indices, weights)) in groups.iter().enumerate() {
+            let mut val_sum = NeumaierSum::new();
+            for (&idx, &w) in indices.iter().zip(weights.iter()) {
+                let si = prepared.mu1[idx] * prepared.deta[idx];
+                let xi = x_raw.map_or(0.0, |slice| slice[idx]);
+                let (psi_i, du_y, dv_s) = slope_kind_value_and_chain_weights(
+                    kind,
+                    xi,
+                    prepared.y_vals[idx],
+                    si,
+                    prepared.kept_rows[idx],
+                )?;
+                unit_psi[idx] = psi_i;
+                val_sum.add(w * psi_i);
+                let u_i =
+                    w * (dv_s * prepared.mu2[idx] * prepared.deta[idx] + du_y * prepared.mu1[idx]);
+                let v_i = w * dv_s * prepared.mu1[idx];
+                if !u_i.is_finite() || !v_i.is_finite() {
+                    return Err(SoError::NumericalInstability(format!(
+                        "non-finite HyperDual slope weight at row {}",
+                        prepared.kept_rows[idx]
+                    )));
+                }
+                u_mat[(idx, g)] += u_i;
+                v_mat[(idx, g)] += v_i;
+            }
+            group_vals.push(val_sum.sum());
+        }
+        let gx = mat_mul(prepared.x.as_ref().transpose(), u_mat.as_ref())?;
+        let gdx = mat_mul(prepared.dx.as_ref().transpose(), v_mat.as_ref())?;
+        for (g, &val) in group_vals.iter().enumerate() {
+            let mut grad = Vec::with_capacity(p);
+            for j in 0..p {
+                let gj = gx[(j, g)] + gdx[(j, g)];
+                if !gj.is_finite() {
+                    return Err(SoError::NumericalInstability(
+                        "non-finite grouped HyperDual average slope gradient".to_owned(),
+                    ));
+                }
+                grad.push(gj);
+            }
+            if !val.is_finite() {
+                return Err(SoError::NumericalInstability(
+                    "non-finite grouped average slope".to_owned(),
+                ));
+            }
+            out.push(AvgPredictionEval { value: val, grad });
+        }
+    }
+
+    Ok((out, unit_psi))
 }
 
 /// Validate a [`HypothesisTarget`]'s parameter names, finiteness, full-rank status,
@@ -2050,12 +2401,18 @@ pub(crate) fn compute_tost(
     })
 }
 
-/// Build Wald statistic, two-sided p-value, confidence interval, and optional TOST result.
-pub(crate) fn compute_wald_inference(
+/// Build Wald statistic, two-sided p-value, confidence interval, and optional TOST result
+/// using a pre-validated `dist` and precomputed two-sided critical value `crit`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal Wald inference helper hoisting critical value across rows"
+)]
+pub(crate) fn compute_wald_inference_with_crit(
     estimate: f64,
     std_error: f64,
     null_value: f64,
     conf_level: f64,
+    crit: f64,
     dist: InferenceDist,
     equivalence: Option<(f64, f64)>,
 ) -> SoResult<(f64, f64, ConfInt, Option<TostResult>)> {
@@ -2070,8 +2427,6 @@ pub(crate) fn compute_wald_inference(
             index: 0,
         });
     }
-    dist.validate()?;
-    let crit = dist.two_sided_crit(conf_level)?;
     let (statistic, p_value) = if std_error == 0.0 {
         if (estimate - null_value).abs() == 0.0 {
             (0.0, 1.0)
@@ -2095,6 +2450,28 @@ pub(crate) fn compute_wald_inference(
         None => None,
     };
     Ok((statistic, p_value, conf_int, tost))
+}
+
+/// Build Wald statistic, two-sided p-value, confidence interval, and optional TOST result.
+pub(crate) fn compute_wald_inference(
+    estimate: f64,
+    std_error: f64,
+    null_value: f64,
+    conf_level: f64,
+    dist: InferenceDist,
+    equivalence: Option<(f64, f64)>,
+) -> SoResult<(f64, f64, ConfInt, Option<TostResult>)> {
+    dist.validate()?;
+    let crit = dist.two_sided_crit(conf_level)?;
+    compute_wald_inference_with_crit(
+        estimate,
+        std_error,
+        null_value,
+        conf_level,
+        crit,
+        dist,
+        equivalence,
+    )
 }
 
 /// Return `(psi_i, dpsi/dy, dpsi/ds)` for a single observation under `kind`, enforcing exact
@@ -2278,10 +2655,20 @@ pub(crate) fn normalized_group_weights(
     }
 }
 
-/// Combine main and optional `iv_endog` matrices from a [`DualDesignEval`] into `(X, dX)`.
-pub(crate) fn combine_dual_design_blocks(eval: &DualDesignEval) -> SoResult<(Mat<f64>, Mat<f64>)> {
-    match &eval.iv_endog {
-        None => Ok((eval.x.clone(), eval.dx.clone())),
+/// Combine main and optional `iv_endog` matrices from a [`DualDesignEval`] into
+/// `(X, dX, offset, doffset, kept_rows)` by value, avoiding cloning `X` and `dX` when `iv_endog`
+/// is `None`.
+type CombinedDualDesign = (
+    Mat<f64>,
+    Mat<f64>,
+    Option<Vec<f64>>,
+    Option<Vec<f64>>,
+    Vec<usize>,
+);
+
+pub(crate) fn combine_dual_design_blocks(eval: DualDesignEval) -> SoResult<CombinedDualDesign> {
+    match eval.iv_endog {
+        None => Ok((eval.x, eval.dx, eval.offset, eval.doffset, eval.kept_rows)),
         Some((x_endog, dx_endog, _)) => {
             let n = eval.x.nrows();
             let p1 = eval.x.ncols();
@@ -2300,7 +2687,7 @@ pub(crate) fn combine_dual_design_blocks(eval: &DualDesignEval) -> SoResult<(Mat
                     dx[(i, p1 + j)] = dx_endog[(i, j)];
                 }
             }
-            Ok((x, dx))
+            Ok((x, dx, eval.offset, eval.doffset, eval.kept_rows))
         }
     }
 }

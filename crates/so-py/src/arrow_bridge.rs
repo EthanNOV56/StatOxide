@@ -6,14 +6,15 @@
 //! the standard Apache Arrow C ABI directly without pulling the heavy `arrow` crate
 //! or importing `pyarrow`, `polars`, or `pandas` from Rust.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::Arc;
 
+use indexmap::IndexMap;
 use numpy::PyReadonlyArray1;
 use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyCapsule, PyDict, PyFloat, PyInt, PyString};
+use pyo3::types::{PyBool, PyCapsule, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use so_bayes::InferenceData;
 use so_core::{OwnedColumn, Table};
 
@@ -1101,8 +1102,13 @@ fn encode_optional_strings(values: Vec<Option<String>>) -> OwnedColumn {
     OwnedColumn::Categorical { codes, levels }
 }
 
-/// Parse top-level Arrow struct schema into `(column_name, ArrowColKind)` pairs.
-fn parse_struct_schema(schema: &ArrowSchema) -> PyResult<Vec<(String, ArrowColKind)>> {
+/// Parse top-level Arrow struct schema into `(column_name, Option<ArrowColKind>)` pairs.
+/// When `wanted` is `Some`, columns absent from `wanted` are marked `None` and skipped during
+/// batch decoding.
+fn parse_struct_schema(
+    schema: &ArrowSchema,
+    wanted: Option<&HashSet<&str>>,
+) -> PyResult<Vec<(String, Option<ArrowColKind>)>> {
     let fmt = cstr_opt(schema.format)
         .ok_or_else(|| PyValueError::new_err("Arrow top-level schema has invalid format"))?;
     if fmt != "+s" {
@@ -1147,7 +1153,11 @@ fn parse_struct_schema(schema: &ArrowSchema) -> PyResult<Vec<(String, ArrowColKi
         let name = cstr_opt(child.name)
             .filter(|s| !s.is_empty())
             .map_or_else(|| format!("col_{idx}"), str::to_owned);
-        let kind = parse_arrow_col_kind(child, &name)?;
+        let kind = if wanted.is_none_or(|w| w.contains(name.as_str())) {
+            Some(parse_arrow_col_kind(child, &name)?)
+        } else {
+            None
+        };
         specs.push((name, kind));
     }
     Ok(specs)
@@ -1155,8 +1165,8 @@ fn parse_struct_schema(schema: &ArrowSchema) -> PyResult<Vec<(String, ArrowColKi
 
 fn push_struct_batch(
     batch: &ArrowArray,
-    specs: &[(String, ArrowColKind)],
-    accs: &mut [ColumnAcc],
+    specs: &[(String, Option<ArrowColKind>)],
+    accs: &mut [Option<ColumnAcc>],
     total_rows: &mut usize,
 ) -> PyResult<()> {
     let batch_rows = usize::try_from(batch.length).map_err(|_| {
@@ -1200,7 +1210,7 @@ fn push_struct_batch(
     )]
     // SAFETY: `batch.children` is non-null and holds `n_children` child array pointers.
     let child_ptrs = unsafe { std::slice::from_raw_parts(batch.children, n_children) };
-    for (idx, ((name, kind), acc)) in specs.iter().zip(accs.iter_mut()).enumerate() {
+    for (idx, ((name, kind_opt), acc_opt)) in specs.iter().zip(accs.iter_mut()).enumerate() {
         let child_ptr = child_ptrs[idx];
         if child_ptr.is_null() {
             return Err(PyValueError::new_err(format!(
@@ -1213,13 +1223,54 @@ fn push_struct_batch(
         )]
         // SAFETY: `child_ptr` was verified non-null and is owned by `batch`.
         let child_arr = unsafe { &*child_ptr };
-        acc.push_chunk(child_arr, *kind, name)?;
+        let (Some(kind), Some(acc)) = (*kind_opt, acc_opt.as_mut()) else {
+            let child_len = usize::try_from(child_arr.length).map_err(|_| {
+                PyValueError::new_err(format!(
+                    "Arrow column `{name}` has negative length {}",
+                    child_arr.length
+                ))
+            })?;
+            if child_len != batch_rows {
+                return Err(PyValueError::new_err(format!(
+                    "Arrow RecordBatch child `{name}` length ({child_len}) does not match batch length ({batch_rows})"
+                )));
+            }
+            continue;
+        };
+        acc.push_chunk(child_arr, kind, name)?;
     }
     Ok(())
 }
 
+/// Preserve table row count when column pruning skipped every column (e.g. intercept-only model
+/// `y ~ 1`, or when all requested columns are absent and downstream should report `ColumnNotFound`
+/// rather than `InsufficientObservations(0)`).
+fn insert_row_anchor_if_empty(
+    table: &mut Table,
+    nrows: usize,
+    wanted: Option<&HashSet<&str>>,
+) -> PyResult<()> {
+    if !table.is_empty() || nrows == 0 {
+        return Ok(());
+    }
+    let Some(wanted_set) = wanted else {
+        return Ok(());
+    };
+    let mut anchor = "__so_row_anchor__".to_owned();
+    while wanted_set.contains(anchor.as_str()) {
+        anchor.push('_');
+    }
+    table
+        .insert(anchor, OwnedColumn::Bool(vec![false; nrows]))
+        .map_err(so_err_to_py)?;
+    Ok(())
+}
+
 /// Consume an object implementing `__arrow_c_stream__` directly into a `so_core::Table`.
-fn extract_from_arrow_c_stream(obj: &Bound<'_, PyAny>) -> PyResult<Option<Table>> {
+fn extract_from_arrow_c_stream(
+    obj: &Bound<'_, PyAny>,
+    wanted: Option<&HashSet<&str>>,
+) -> PyResult<Option<Table>> {
     if !obj.hasattr("__arrow_c_stream__")? {
         return Ok(None);
     }
@@ -1251,8 +1302,9 @@ fn extract_from_arrow_c_stream(obj: &Bound<'_, PyAny>) -> PyResult<Option<Table>
     });
 
     let schema = stream.get_schema()?;
-    let specs = parse_struct_schema(&schema.0)?;
-    let mut accs: Vec<ColumnAcc> = specs.iter().map(|(_, k)| ColumnAcc::new(*k)).collect();
+    let specs = parse_struct_schema(&schema.0, wanted)?;
+    let mut accs: Vec<Option<ColumnAcc>> =
+        specs.iter().map(|(_, k)| k.map(ColumnAcc::new)).collect();
     let mut total_rows = 0usize;
 
     while let Some(batch) = stream.get_next()? {
@@ -1261,9 +1313,12 @@ fn extract_from_arrow_c_stream(obj: &Bound<'_, PyAny>) -> PyResult<Option<Table>
     }
 
     let mut table = Table::new();
-    for ((name, _), acc) in specs.into_iter().zip(accs) {
-        table.insert(name, acc.finish()).map_err(so_err_to_py)?;
+    for ((name, _), acc_opt) in specs.into_iter().zip(accs) {
+        if let Some(acc) = acc_opt {
+            table.insert(name, acc.finish()).map_err(so_err_to_py)?;
+        }
     }
+    insert_row_anchor_if_empty(&mut table, total_rows, wanted)?;
     Ok(Some(table))
 }
 
@@ -1310,20 +1365,27 @@ fn take_arrow_c_array(obj: &Bound<'_, PyAny>) -> PyResult<(OwnedArrowSchema, Own
 }
 
 /// Consume a struct-typed `__arrow_c_array__` object directly into a `so_core::Table`.
-fn extract_from_arrow_c_array_table(obj: &Bound<'_, PyAny>) -> PyResult<Option<Table>> {
+fn extract_from_arrow_c_array_table(
+    obj: &Bound<'_, PyAny>,
+    wanted: Option<&HashSet<&str>>,
+) -> PyResult<Option<Table>> {
     if !obj.hasattr("__arrow_c_array__")? {
         return Ok(None);
     }
     let (schema, array) = take_arrow_c_array(obj)?;
-    let specs = parse_struct_schema(&schema.0)?;
-    let mut accs: Vec<ColumnAcc> = specs.iter().map(|(_, k)| ColumnAcc::new(*k)).collect();
+    let specs = parse_struct_schema(&schema.0, wanted)?;
+    let mut accs: Vec<Option<ColumnAcc>> =
+        specs.iter().map(|(_, k)| k.map(ColumnAcc::new)).collect();
     let mut total_rows = 0usize;
     push_struct_batch(&array.0, &specs, &mut accs, &mut total_rows)?;
 
     let mut table = Table::new();
-    for ((name, _), acc) in specs.into_iter().zip(accs) {
-        table.insert(name, acc.finish()).map_err(so_err_to_py)?;
+    for ((name, _), acc_opt) in specs.into_iter().zip(accs) {
+        if let Some(acc) = acc_opt {
+            table.insert(name, acc.finish()).map_err(so_err_to_py)?;
+        }
     }
+    insert_row_anchor_if_empty(&mut table, total_rows, wanted)?;
     Ok(Some(table))
 }
 
@@ -1358,7 +1420,338 @@ fn is_missing_py_scalar(val: &Bound<'_, PyAny>) -> bool {
     false
 }
 
+/// Remap discovery-order categorical codes into exact lexicographical level order matching
+/// `encode_optional_strings`.
+fn finish_indexed_strings(mut codes: Vec<i32>, level_map: IndexMap<String, i32>) -> OwnedColumn {
+    let k = level_map.len();
+    let mut order: Vec<(usize, String)> = level_map.into_keys().enumerate().collect();
+    if order.windows(2).all(|w| w[0].1 <= w[1].1) {
+        let levels: Vec<String> = order.into_iter().map(|(_, s)| s).collect();
+        return OwnedColumn::Categorical { codes, levels };
+    }
+    order.sort_by(|a, b| a.1.cmp(&b.1));
+    let mut remap = vec![0i32; k];
+    let mut levels = Vec::with_capacity(k);
+    for (new_idx, (old_idx, s)) in order.into_iter().enumerate() {
+        remap[old_idx] = new_idx as i32;
+        levels.push(s);
+    }
+    for c in &mut codes {
+        if *c >= 0 {
+            *c = remap[*c as usize];
+        }
+    }
+    OwnedColumn::Categorical { codes, levels }
+}
+
+/// Fast single-pass homogeneous exact-type sequence extractor (`PyString|None`, `PyFloat|PyInt|None`,
+/// `PyInt`, `PyBool`). Returns `Ok(None)` if any non-matching or non-exact element appears so the
+/// caller falls back seamlessly to the full mixed-type / masked-array / NAType validator.
+fn try_extract_homogeneous_seq<'py, I>(mut iter: I, len: usize) -> PyResult<Option<OwnedColumn>>
+where
+    I: Iterator<Item = Bound<'py, PyAny>>,
+{
+    if len == 0 {
+        return Ok(Some(OwnedColumn::F64(Vec::new())));
+    }
+
+    let mut leading_none = 0usize;
+    let first = loop {
+        match iter.next() {
+            None => return Ok(Some(OwnedColumn::F64(vec![f64::NAN; leading_none]))),
+            Some(item) if item.is_none() => leading_none += 1,
+            Some(item) => break item,
+        }
+    };
+
+    if first.is_exact_instance_of::<PyString>() {
+        let Ok(first_s) = first.cast::<PyString>()?.to_str() else {
+            return Ok(None);
+        };
+        let mut codes = Vec::with_capacity(len);
+        codes.resize(leading_none, -1);
+        let mut level_map: IndexMap<String, i32> = IndexMap::new();
+        level_map.insert(first_s.to_owned(), 0);
+        codes.push(0);
+        for item in iter {
+            if item.is_none() {
+                codes.push(-1);
+            } else if item.is_exact_instance_of::<PyString>() {
+                let Ok(s) = item.cast::<PyString>()?.to_str() else {
+                    return Ok(None);
+                };
+                if let Some(&code) = level_map.get(s) {
+                    codes.push(code);
+                } else {
+                    let new_code = i32::try_from(level_map.len()).map_err(|_| {
+                        PyValueError::new_err("categorical level count exceeds i32::MAX")
+                    })?;
+                    level_map.insert(s.to_owned(), new_code);
+                    codes.push(new_code);
+                }
+            } else {
+                return Ok(None);
+            }
+        }
+        return Ok(Some(finish_indexed_strings(codes, level_map)));
+    }
+
+    if first.is_exact_instance_of::<PyFloat>() {
+        let first_v = first.extract::<f64>()?;
+        let mut vals = Vec::with_capacity(len);
+        vals.resize(leading_none, f64::NAN);
+        vals.push(first_v);
+        for item in iter {
+            if item.is_exact_instance_of::<PyFloat>() {
+                vals.push(item.extract::<f64>()?);
+            } else if item.is_none() {
+                vals.push(f64::NAN);
+            } else if item.is_exact_instance_of::<PyInt>() {
+                let Ok(v) = item.extract::<f64>() else {
+                    return Ok(None);
+                };
+                vals.push(v);
+            } else {
+                return Ok(None);
+            }
+        }
+        return Ok(Some(OwnedColumn::F64(vals)));
+    }
+
+    if first.is_exact_instance_of::<PyInt>() {
+        if leading_none == 0 {
+            let Ok(first_i) = first.extract::<i64>() else {
+                return Ok(None);
+            };
+            let mut vals = Vec::with_capacity(len);
+            vals.push(first_i);
+            for item in iter {
+                if item.is_exact_instance_of::<PyInt>()
+                    && let Ok(v) = item.extract::<i64>()
+                {
+                    vals.push(v);
+                } else {
+                    return Ok(None);
+                }
+            }
+            return Ok(Some(OwnedColumn::I64(vals)));
+        }
+        let Ok(first_v) = first.extract::<f64>() else {
+            return Ok(None);
+        };
+        let mut vals = Vec::with_capacity(len);
+        vals.resize(leading_none, f64::NAN);
+        vals.push(first_v);
+        for item in iter {
+            if item.is_exact_instance_of::<PyInt>() || item.is_exact_instance_of::<PyFloat>() {
+                let Ok(v) = item.extract::<f64>() else {
+                    return Ok(None);
+                };
+                vals.push(v);
+            } else if item.is_none() {
+                vals.push(f64::NAN);
+            } else {
+                return Ok(None);
+            }
+        }
+        return Ok(Some(OwnedColumn::F64(vals)));
+    }
+
+    if first.is_exact_instance_of::<PyBool>() {
+        if leading_none == 0 {
+            let mut vals = Vec::with_capacity(len);
+            vals.push(first.is_truthy()?);
+            for item in iter {
+                if item.is_exact_instance_of::<PyBool>() {
+                    vals.push(item.is_truthy()?);
+                } else {
+                    return Ok(None);
+                }
+            }
+            return Ok(Some(OwnedColumn::Bool(vals)));
+        }
+        let mut vals = Vec::with_capacity(len);
+        vals.resize(leading_none, f64::NAN);
+        vals.push(if first.is_truthy()? { 1.0 } else { 0.0 });
+        for item in iter {
+            if item.is_exact_instance_of::<PyBool>() {
+                vals.push(if item.is_truthy()? { 1.0 } else { 0.0 });
+            } else if item.is_none() {
+                vals.push(f64::NAN);
+            } else {
+                return Ok(None);
+            }
+        }
+        return Ok(Some(OwnedColumn::F64(vals)));
+    }
+
+    Ok(None)
+}
+
+fn extract_mixed_items(items: &[Bound<'_, PyAny>], col_name: &str) -> PyResult<OwnedColumn> {
+    let mut has_str = false;
+    let mut has_float = false;
+    let mut has_int = false;
+    let mut has_bool = false;
+    let mut has_missing = false;
+
+    for item in items {
+        if item.is_none() {
+            has_missing = true;
+            continue;
+        }
+        if item.is_exact_instance_of::<PyString>() {
+            has_str = true;
+            continue;
+        }
+        if item.is_exact_instance_of::<PyFloat>() {
+            if item.extract::<f64>()?.is_nan() {
+                has_missing = true;
+            } else {
+                has_float = true;
+            }
+            continue;
+        }
+        if item.is_exact_instance_of::<PyBool>() {
+            has_bool = true;
+            continue;
+        }
+        if item.is_exact_instance_of::<PyInt>() {
+            has_int = true;
+            continue;
+        }
+
+        reject_numpy_masked(item, col_name)?;
+        if is_missing_py_scalar(item) {
+            has_missing = true;
+            continue;
+        }
+        if item.is_instance_of::<PyBool>() {
+            has_bool = true;
+        } else if item.is_instance_of::<PyInt>() {
+            has_int = true;
+        } else if item.is_instance_of::<PyFloat>() {
+            has_float = true;
+        } else if item.is_instance_of::<PyString>() {
+            has_str = true;
+        } else if item.extract::<bool>().is_ok()
+            && item
+                .get_type()
+                .name()
+                .is_ok_and(|n| n == "bool" || n == "bool_")
+        {
+            has_bool = true;
+        } else if item.extract::<i64>().is_ok()
+            && item.get_type().name().is_ok_and(|n| {
+                n.to_string().starts_with("int") || n.to_string().starts_with("uint")
+            })
+        {
+            has_int = true;
+        } else if item.extract::<f64>().is_ok() {
+            has_float = true;
+        } else {
+            has_str = true;
+        }
+    }
+
+    if !has_str && has_bool && (has_int || has_float) {
+        return Err(so_err_to_py(so_core::SoError::InvalidInput(format!(
+            "column `{col_name}` mixes boolean and numeric values; convert explicitly"
+        ))));
+    }
+
+    if has_str {
+        let mut codes = Vec::with_capacity(items.len());
+        let mut level_map: IndexMap<String, i32> = IndexMap::new();
+        for item in items {
+            if item.is_none() {
+                codes.push(-1);
+            } else if item.is_exact_instance_of::<PyString>()
+                && let Ok(s) = item.cast::<PyString>()?.to_str()
+            {
+                if let Some(&code) = level_map.get(s) {
+                    codes.push(code);
+                } else {
+                    let new_code = i32::try_from(level_map.len()).map_err(|_| {
+                        PyValueError::new_err("categorical level count exceeds i32::MAX")
+                    })?;
+                    level_map.insert(s.to_owned(), new_code);
+                    codes.push(new_code);
+                }
+            } else if is_missing_py_scalar(item) {
+                codes.push(-1);
+            } else {
+                let s_owned = item.str()?.to_string();
+                if let Some(&code) = level_map.get(s_owned.as_str()) {
+                    codes.push(code);
+                } else {
+                    let new_code = i32::try_from(level_map.len()).map_err(|_| {
+                        PyValueError::new_err("categorical level count exceeds i32::MAX")
+                    })?;
+                    level_map.insert(s_owned, new_code);
+                    codes.push(new_code);
+                }
+            }
+        }
+        Ok(finish_indexed_strings(codes, level_map))
+    } else if has_float || (has_missing && (has_int || has_bool)) {
+        let mut vals = Vec::with_capacity(items.len());
+        for item in items {
+            if item.is_none() {
+                vals.push(f64::NAN);
+            } else if item.is_exact_instance_of::<PyFloat>() {
+                vals.push(item.extract::<f64>()?);
+            } else if item.is_exact_instance_of::<PyBool>() {
+                vals.push(if item.is_truthy()? { 1.0 } else { 0.0 });
+            } else if item.is_exact_instance_of::<PyInt>() {
+                vals.push(item.extract::<f64>()?);
+            } else if is_missing_py_scalar(item) {
+                vals.push(f64::NAN);
+            } else if item.is_instance_of::<PyBool>() {
+                vals.push(if item.extract::<bool>()? { 1.0 } else { 0.0 });
+            } else {
+                vals.push(item.extract::<f64>()?);
+            }
+        }
+        Ok(OwnedColumn::F64(vals))
+    } else if has_int {
+        let mut vals = Vec::with_capacity(items.len());
+        for item in items {
+            vals.push(item.extract::<i64>()?);
+        }
+        Ok(OwnedColumn::I64(vals))
+    } else if has_bool {
+        let mut vals = Vec::with_capacity(items.len());
+        for item in items {
+            vals.push(item.extract::<bool>()?);
+        }
+        Ok(OwnedColumn::Bool(vals))
+    } else {
+        // Empty or all-missing sequence defaults to F64 (NaN for missing rows)
+        Ok(OwnedColumn::F64(vec![f64::NAN; items.len()]))
+    }
+}
+
 fn extract_column_from_py(obj: &Bound<'_, PyAny>, col_name: &str) -> PyResult<OwnedColumn> {
+    // 0. Exact Python `list` / `tuple` fast path: bypasses Arrow/Pandas/NumPy attribute probes
+    //    and runs a zero-exception single-pass exact-type encoder with seamless mixed fallback.
+    if obj.is_exact_instance_of::<PyList>() {
+        let list = obj.cast::<PyList>()?;
+        if let Some(col) = try_extract_homogeneous_seq(list.iter(), list.len())? {
+            return Ok(col);
+        }
+        let items: Vec<Bound<'_, PyAny>> = list.iter().collect();
+        return extract_mixed_items(&items, col_name);
+    }
+    if obj.is_exact_instance_of::<PyTuple>() {
+        let tuple = obj.cast::<PyTuple>()?;
+        if let Some(col) = try_extract_homogeneous_seq(tuple.iter(), tuple.len())? {
+            return Ok(col);
+        }
+        let items: Vec<Bound<'_, PyAny>> = tuple.iter().collect();
+        return extract_mixed_items(&items, col_name);
+    }
+
     reject_numpy_masked(obj, col_name)?;
 
     // 1. Direct Arrow C Array column (PyArrow Array, Polars Series, Arrow-backed Pandas Series)
@@ -1471,90 +1864,7 @@ fn extract_column_from_py(obj: &Bound<'_, PyAny>, col_name: &str) -> PyResult<Ow
         })?
         .collect::<PyResult<Vec<_>>>()?;
 
-    let mut has_str = false;
-    let mut has_float = false;
-    let mut has_int = false;
-    let mut has_bool = false;
-    let mut has_missing = false;
-
-    for item in &items {
-        reject_numpy_masked(item, col_name)?;
-        if is_missing_py_scalar(item) {
-            has_missing = true;
-            continue;
-        }
-        if item.is_instance_of::<PyBool>() {
-            has_bool = true;
-        } else if item.is_instance_of::<PyInt>() {
-            has_int = true;
-        } else if item.is_instance_of::<PyFloat>() {
-            has_float = true;
-        } else if item.is_instance_of::<PyString>() {
-            has_str = true;
-        } else if item.extract::<bool>().is_ok()
-            && item
-                .get_type()
-                .name()
-                .is_ok_and(|n| n == "bool" || n == "bool_")
-        {
-            has_bool = true;
-        } else if item.extract::<i64>().is_ok()
-            && item.get_type().name().is_ok_and(|n| {
-                n.to_string().starts_with("int") || n.to_string().starts_with("uint")
-            })
-        {
-            has_int = true;
-        } else if item.extract::<f64>().is_ok() {
-            has_float = true;
-        } else {
-            has_str = true;
-        }
-    }
-
-    if !has_str && has_bool && (has_int || has_float) {
-        return Err(so_err_to_py(so_core::SoError::InvalidInput(format!(
-            "column `{col_name}` mixes boolean and numeric values; convert explicitly"
-        ))));
-    }
-
-    if has_str {
-        let mut vals = Vec::with_capacity(items.len());
-        for item in &items {
-            if is_missing_py_scalar(item) {
-                vals.push(None);
-            } else {
-                vals.push(Some(item.str()?.to_string()));
-            }
-        }
-        Ok(encode_optional_strings(vals))
-    } else if has_float || (has_missing && (has_int || has_bool)) {
-        let mut vals = Vec::with_capacity(items.len());
-        for item in &items {
-            if is_missing_py_scalar(item) {
-                vals.push(f64::NAN);
-            } else if item.is_instance_of::<PyBool>() {
-                vals.push(if item.extract::<bool>()? { 1.0 } else { 0.0 });
-            } else {
-                vals.push(item.extract::<f64>()?);
-            }
-        }
-        Ok(OwnedColumn::F64(vals))
-    } else if has_int {
-        let mut vals = Vec::with_capacity(items.len());
-        for item in &items {
-            vals.push(item.extract::<i64>()?);
-        }
-        Ok(OwnedColumn::I64(vals))
-    } else if has_bool {
-        let mut vals = Vec::with_capacity(items.len());
-        for item in &items {
-            vals.push(item.extract::<bool>()?);
-        }
-        Ok(OwnedColumn::Bool(vals))
-    } else {
-        // Empty or all-missing sequence defaults to F64 (NaN for missing rows)
-        Ok(OwnedColumn::F64(vec![f64::NAN; items.len()]))
-    }
+    extract_mixed_items(&items, col_name)
 }
 
 /// Extract a `so_core::Table` from any supported Python tabular source:
@@ -1565,9 +1875,66 @@ fn extract_column_from_py(obj: &Bound<'_, PyAny>, col_name: &str) -> PyResult<Ow
 /// 3. Any Arrow C Data struct array (`__arrow_c_array__`).
 /// 4. Python `dict[str, np.ndarray | Sequence]` with zero-copy NumPy extraction.
 /// 5. DataFrame-like objects exposing `.columns` and `.__getitem__` (e.g. Pandas 2.x).
-pub(crate) fn extract_table(_py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Table> {
+pub(crate) fn extract_table(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Table> {
+    extract_table_inner(py, obj, None)
+}
+
+/// Extract only columns named in `wanted` from any supported Python tabular source while
+/// preserving full row-count consistency validation across all columns (rejecting ragged dicts
+/// cleanly).
+pub(crate) fn extract_table_selected(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    wanted: &HashSet<&str>,
+) -> PyResult<Table> {
+    extract_table_inner(py, obj, Some(wanted))
+}
+
+/// Validate an unreferenced column in scoped table extraction (`extract_table_selected`) in
+/// O(1) for standard dense arrays/lists/Series while preserving `MaskedArray`, scalar-`str`,
+/// and row-count consistency checks.
+fn validate_skipped_py_column(v: &Bound<'_, PyAny>, col_name: &str) -> PyResult<usize> {
+    if v.is_exact_instance_of::<PyList>() {
+        return Ok(v.cast::<PyList>()?.len());
+    }
+    if v.is_exact_instance_of::<PyTuple>() {
+        return Ok(v.cast::<PyTuple>()?.len());
+    }
+    reject_numpy_masked(v, col_name)?;
+    if v.is_instance_of::<PyString>() {
+        return Err(PyTypeError::new_err(format!(
+            "column `{col_name}` must be a 1D array or sequence, not a scalar str"
+        )));
+    }
+    if let Ok(n) = v.len() {
+        Ok(n)
+    } else {
+        Ok(extract_column_from_py(v, col_name)?.len())
+    }
+}
+
+fn check_col_len(expected_len: &mut Option<usize>, col_name: &str, len: usize) -> PyResult<()> {
+    if let Some(exp) = *expected_len {
+        if len != exp {
+            return Err(so_err_to_py(so_core::SoError::DimensionMismatch {
+                context: format!("table column '{col_name}'"),
+                expected: exp,
+                actual: len,
+            }));
+        }
+    } else {
+        *expected_len = Some(len);
+    }
+    Ok(())
+}
+
+fn extract_table_inner(
+    _py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    wanted: Option<&HashSet<&str>>,
+) -> PyResult<Table> {
     // 1. Arrow C Stream PyCapsule (Polars DataFrame, PyArrow Table/RecordBatch, Pandas 3.x, DuckDB)
-    if let Some(table) = extract_from_arrow_c_stream(obj)? {
+    if let Some(table) = extract_from_arrow_c_stream(obj, wanted)? {
         return Ok(table);
     }
 
@@ -1577,23 +1944,49 @@ pub(crate) fn extract_table(_py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult
         && obj.hasattr("collect")?
     {
         let collected = obj.call_method0("collect")?;
-        if let Some(table) = extract_from_arrow_c_stream(&collected)? {
+        if let Some(table) = extract_from_arrow_c_stream(&collected, wanted)? {
             return Ok(table);
         }
     }
 
     // 3. Arrow C Array struct PyCapsule
-    if let Some(table) = extract_from_arrow_c_array_table(obj)? {
+    if let Some(table) = extract_from_arrow_c_array_table(obj, wanted)? {
         return Ok(table);
     }
 
     // 4. Python dict[str, array | sequence]
     if let Ok(dict) = obj.cast::<PyDict>() {
         let mut table = Table::new();
+        let mut expected_len: Option<usize> = None;
         for (k, v) in dict.iter() {
-            let col_name = k.str()?.to_string();
-            let col = extract_column_from_py(&v, &col_name)?;
-            table.insert(col_name, col).map_err(so_err_to_py)?;
+            if let Some(wanted_set) = wanted {
+                let key_owned: String;
+                let col_name: &str = if k.is_exact_instance_of::<PyString>()
+                    && let Ok(s) = k.cast::<PyString>()?.to_str()
+                {
+                    s
+                } else {
+                    key_owned = k.str()?.to_string();
+                    key_owned.as_str()
+                };
+                if !wanted_set.contains(col_name) {
+                    let len = validate_skipped_py_column(&v, col_name)?;
+                    check_col_len(&mut expected_len, col_name, len)?;
+                    continue;
+                }
+                let col = extract_column_from_py(&v, col_name)?;
+                check_col_len(&mut expected_len, col_name, col.len())?;
+                table
+                    .insert(col_name.to_owned(), col)
+                    .map_err(so_err_to_py)?;
+            } else {
+                let col_name = k.str()?.to_string();
+                let col = extract_column_from_py(&v, &col_name)?;
+                table.insert(col_name, col).map_err(so_err_to_py)?;
+            }
+        }
+        if let Some(n) = expected_len {
+            insert_row_anchor_if_empty(&mut table, n, wanted)?;
         }
         return Ok(table);
     }
@@ -1602,11 +1995,59 @@ pub(crate) fn extract_table(_py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult
     if obj.hasattr("columns")? && obj.hasattr("__getitem__")? {
         let cols_attr = obj.getattr("columns")?;
         let mut table = Table::new();
+        let df_len = obj.len().ok();
+        let mut expected_len: Option<usize> = None;
         for col_any in cols_attr.try_iter()? {
-            let col_name = col_any?.str()?.to_string();
-            let series = obj.get_item(col_name.as_str())?;
-            let col = extract_column_from_py(&series, &col_name)?;
-            table.insert(col_name, col).map_err(so_err_to_py)?;
+            let col_key = col_any?;
+            if let Some(wanted_set) = wanted {
+                let key_owned: String;
+                let col_name: &str = if col_key.is_exact_instance_of::<PyString>()
+                    && let Ok(s) = col_key.cast::<PyString>()?.to_str()
+                {
+                    s
+                } else {
+                    key_owned = col_key.str()?.to_string();
+                    key_owned.as_str()
+                };
+                let series = obj.get_item(col_name)?;
+                if !wanted_set.contains(col_name) {
+                    let len = validate_skipped_py_column(&series, col_name)?;
+                    check_col_len(&mut expected_len, col_name, len)?;
+                    if let Some(dl) = df_len
+                        && len != dl
+                    {
+                        return Err(so_err_to_py(so_core::SoError::DimensionMismatch {
+                            context: format!("table column '{col_name}'"),
+                            expected: dl,
+                            actual: len,
+                        }));
+                    }
+                    continue;
+                }
+                let col = extract_column_from_py(&series, col_name)?;
+                let len = col.len();
+                check_col_len(&mut expected_len, col_name, len)?;
+                if let Some(dl) = df_len
+                    && len != dl
+                {
+                    return Err(so_err_to_py(so_core::SoError::DimensionMismatch {
+                        context: format!("table column '{col_name}'"),
+                        expected: dl,
+                        actual: len,
+                    }));
+                }
+                table
+                    .insert(col_name.to_owned(), col)
+                    .map_err(so_err_to_py)?;
+            } else {
+                let col_name = col_key.str()?.to_string();
+                let series = obj.get_item(col_name.as_str())?;
+                let col = extract_column_from_py(&series, &col_name)?;
+                table.insert(col_name, col).map_err(so_err_to_py)?;
+            }
+        }
+        if let Some(n) = expected_len.or(df_len) {
+            insert_row_anchor_if_empty(&mut table, n, wanted)?;
         }
         return Ok(table);
     }

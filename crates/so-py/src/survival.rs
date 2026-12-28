@@ -8,6 +8,8 @@
 //! Aalen–Johansen CIF, Fine & Gray subdistribution hazards, and survival metrics
 //! (Harrell's C-index, Uno IPCW C-index, IPCW Brier / IBS, time-dependent ROC-AUC).
 
+use std::sync::Arc;
+
 use numpy::{PyArray1, PyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -514,7 +516,7 @@ fn cox_ph_fit_to_dict<'py>(
 /// Frozen Cox Proportional Hazards result handle returned by `fit_cox_ph` and `fit_cox_ph_formula`.
 #[pyclass(frozen, name = "CoxPhResult", module = "statoxide.survival")]
 pub(crate) struct PyCoxPhResult {
-    pub(crate) fit: CoxPhFit,
+    pub(crate) fit: Arc<CoxPhFit>,
     pred_ph: Option<Vec<f64>>,
     pred_lp: Option<Vec<f64>>,
     pred_surv: Option<Mat<f64>>,
@@ -574,7 +576,7 @@ impl PyCoxPhResult {
                 "refit-free `vcov` override in etable() is not supported for CoxPhResult; pass `robust=True` or `clusters` to fit_cox_ph / fit_cox_ph_formula",
             ));
         }
-        Ok(ModelColumn::from_fit(&self.fit))
+        Ok(ModelColumn::from_fit(self.fit.as_ref()))
     }
 
     fn resolve_predict_matrix(&self, tbl: &Table) -> so_core::SoResult<Mat<f64>> {
@@ -1129,7 +1131,7 @@ fn aft_fit_to_dict<'py>(
 /// `fit_aft_formula`.
 #[pyclass(frozen, name = "AftResult", module = "statoxide.survival")]
 pub(crate) struct PyAftResult {
-    pub(crate) fit: AftFit,
+    pub(crate) fit: Arc<AftFit>,
     pred_median: Option<Vec<f64>>,
     pred_exp: Option<Vec<Option<f64>>>,
     pred_surv: Option<Mat<f64>>,
@@ -1190,7 +1192,7 @@ impl PyAftResult {
                 "refit-free `vcov` override in etable() is not supported for AftResult; pass `robust=True` or `clusters` to fit_aft / fit_aft_formula",
             ));
         }
-        Ok(ModelColumn::from_fit(&self.fit))
+        Ok(ModelColumn::from_fit(self.fit.as_ref()))
     }
 
     fn resolve_predict_matrix(&self, tbl: &Table) -> so_core::SoResult<Mat<f64>> {
@@ -2156,7 +2158,7 @@ fn fit_cox_ph(
         .map_err(so_err_to_py)?;
 
     Ok(PyCoxPhResult {
-        fit,
+        fit: Arc::new(fit),
         pred_ph,
         pred_lp,
         pred_surv,
@@ -2278,7 +2280,7 @@ fn fit_cox_ph_formula(
         .map_err(so_err_to_py)?;
 
     Ok(PyCoxPhResult {
-        fit,
+        fit: Arc::new(fit),
         pred_ph,
         pred_lp,
         pred_surv,
@@ -2612,7 +2614,7 @@ fn fit_aft(
     };
 
     Ok(PyAftResult {
-        fit,
+        fit: Arc::new(fit),
         pred_median,
         pred_exp,
         pred_surv,
@@ -2727,7 +2729,7 @@ fn fit_aft_formula(
         .map_err(so_err_to_py)?;
 
     Ok(PyAftResult {
-        fit,
+        fit: Arc::new(fit),
         pred_median,
         pred_exp,
         pred_surv,
