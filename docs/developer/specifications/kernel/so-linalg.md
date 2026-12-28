@@ -1,11 +1,11 @@
 # Crate Specification: `so-linalg`
 
-**Tier:** `kernel` (Rank 0) &bull; **Wave:** Wave 1 &bull; **Status:** First shipped in `0.4.0`; migrated to `LinearSpan 0.1.4` on the development branch.
+**Tier:** `kernel` (Rank 0) &bull; **Wave:** Wave 1 &bull; **Status:** Shipped (`0.4.0`–`0.8.0`); backed by `LinearSpan 0.1.6`.
 
-StatOxide routes all linear algebra through `so-linalg`. The published `0.6.0`
-crates on crates.io use `faer`; the development branch uses `LinearSpan 0.1.4`
+StatOxide routes all linear algebra through `so-linalg`. Since `0.7.0`
+(upgraded to `LinearSpan 0.1.6` in `0.8.0`), `so-linalg` uses `LinearSpan`
 for matrix storage, arithmetic, factorizations, matrix equations, sparse and
-banded solves.
+banded solves (replacing `faer` from `0.4.0`–`0.6.0`).
 The same checked views serve regression and covariance calculations. Spline
 fits use the banded trace to compute effective degrees of freedom without
 forming a dense inverse.

@@ -16,7 +16,7 @@ Pure-Rust regression, GLM/GEE, discrete choice, robust/quantile, mixed-effects, 
 
 ```toml
 [dependencies]
-so-reg = "0.7.0"
+so-reg = "0.8.0"
 ```
 
 ## Documentation

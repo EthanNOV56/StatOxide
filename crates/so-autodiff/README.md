@@ -7,10 +7,10 @@
 **Standalone pure-Rust scientific automatic differentiation** from the [StatOxide](https://github.com/EthanNOV56/StatOxide) numerical kernel.
 
 - **`#![forbid(unsafe_code)]`, zero `build.rs`, zero C++/LLVM/libtorch/tensor-runtime bloat:** Compiles cleanly as a lightweight pure-Rust crate with deterministic IEEE-754 `f64` semantics.
-- **Forward-mode `Dual` &amp; second-order `HyperDual`:** Exact first-order tangents (`forward_grad`) and exact mixed second partial derivatives / dense Hessians (`forward_hessian`, `forward_value_grad_hessian`) over elementary and tail-stable statistical primitives (`lgamma`, `digamma`, `erf`, `erfc`, `norm_cdf`, `log_ndtr`, `log_norm_sf`, `softplus`, `expit`, `logit` — accurate and finite deep into extreme tails such as $x = -1000$).
-- **Static compiled reverse-mode `CompiledGraph` + zero-allocation `EvalWorkspace`:** Build a computation DAG once with `GraphBuilder`, apply constant folding and dead-code elimination, and evaluate values and reverse-mode gradients repeatedly inside pre-allocated `EvalWorkspace` buffers with **zero heap allocation** per NUTS leapfrog or L-BFGS iteration (plus mutable `data_slot` inputs for updating data without recompiling).
+- **Forward-mode `Dual` &amp; unified second-order `HyperDual` (`Dual2`):** Exact first-order tangents (`forward_grad`) and exact mixed second partial derivatives / dense Hessians (`forward_hessian`, `forward_value_grad_hessian`) over elementary and tail-stable statistical primitives (`lgamma`, `digamma`, `erf`, `erfc`, `norm_cdf`, `log_ndtr`, `log_norm_sf`, `softplus`, `expit`, `logit`, Laplace-CF `log_ndtr_deriv3` — accurate and finite deep into extreme tails such as $x = -1000$).
+- **Static compiled reverse-mode `CompiledGraph` + zero-allocation `EvalWorkspace`:** Build a computation DAG once with `GraphBuilder`, apply constant folding and dead-code elimination, and evaluate values and reverse-mode gradients repeatedly inside pre-allocated `EvalWorkspace` buffers with **zero heap allocation** per NUTS/WALNUTS/MCLMC leapfrog or L-BFGS iteration (plus mutable `data_slot` inputs and `PrevalidatedMat` fused GLM GEMV).
 - **Fused statistical &amp; linear-algebra primitives:** Fused $N$-observation log-density nodes (`normal_logpdf_sum`, `linear_normal_logpdf_sum`, `linear_bernoulli_logit_logpmf_sum`), stable `logsumexp`, `dot`, `linear_combination`, fixed-Cholesky quadratic form (`quad_form_inv_chol`), and exact reverse-mode **packed lower-triangular Cholesky pullback** (`sym_cholesky_logdet`, `cholesky_logdet_and_quad`, Murray 2016) for covariance-parameterized multivariate likelihoods.
-- **Exact $O(|G|)$ Forward-over-Reverse Hessian-Vector Products (`eval_hvp`) &amp; dense `eval_hessian`:** Supports Trust-Region Newton-CG, Laplace approximations, and second-order diagnostics without finite-difference step tuning.
+- **Exact $O(|G|)$ Forward-over-Reverse HVP, Sparse Hessian Coloring &amp; Third-Order Directional Derivatives:** Supports Trust-Region Newton-CG, dense/sparse Laplace approximations (Bloom-filter sparsity detection + Powell–Toint symmetric star coloring + zero-alloc `eval_third_dir`), and second-order diagnostics without finite-difference step tuning.
 - **Extensible `ComputeBackend` trait:** Executes natively via zero-overhead `CpuBackend` while isolating graph representation from future SIMD/accelerator execution engines.
 
 ---
@@ -19,7 +19,7 @@
 
 ```toml
 [dependencies]
-so-autodiff = "0.7.0"
+so-autodiff = "0.8.0"
 ```
 
 ---

@@ -7,16 +7,16 @@ Pure-Rust probabilistic programming language (PPL), Hamiltonian & Sequential Mon
 
 ## Capabilities
 
-- **Compiled static AD PPL (`ModelBuilder`, `CompiledBayesModel`):** automatic unconstrained bijectors with exact log-Jacobians, scalar/vector/simplex/ordered/LKJ-Cholesky priors, fused linear-model likelihoods, and zero-allocation reverse-mode gradient evaluation.
-- **MCMC samplers:** dynamic multinomial NUTS (windowed dual-averaging & diagonal/dense mass-matrix adaptation), static HMC, coordinate-wise Slice Sampling, and Adaptive Random-Walk Metropolis-Hastings.
-- **Variational, Laplace & SMC inference:** Mean-Field & Full-Rank ADVI, multi-path Pathfinder with PSIS resampling, MAP + Laplace approximation, and adaptive-tempering Sequential Monte Carlo (SMC) with marginal likelihood estimation.
-- **ArviZ-grade diagnostics:** rank-normalized split R-hat, FFT Bulk & Tail ESS, MCSE, HDI/ETI, Energy BFMI, PSIS-LOO, WAIC, Bayesian stacking/Pseudo-BMA model comparison, Bayes factors, Savage-Dickey density ratio, and prior/posterior predictive checks.
+- **Compiled static AD PPL (`ModelBuilder`, `CompiledBayesModel`, `BayesFormulaModel`):** automatic unconstrained bijectors with exact log-Jacobians, formula-driven hierarchical PPL (`BayesFormulaModel`, 6 families, auto-scaled priors, NCP + posterior predictive), scalar/vector/simplex/ordered/LKJ-Cholesky priors, `PrevalidatedMat` fused linear-model likelihoods, and zero-allocation reverse-mode gradient evaluation.
+- **MCMC samplers:** dynamic multinomial NUTS with score-informed `FisherDiag` (default) and $O(dk)$ `LowRank` mass-matrix adaptation, randomized-halving `sample_walnuts`, unadjusted isokinetic `sample_mclmc` (`MclmcDiagnostics`), static HMC, coordinate-wise Slice Sampling, and Adaptive Random-Walk Metropolis-Hastings.
+- **Variational, Sparse Laplace &amp; SMC inference:** Mean-Field &amp; Full-Rank ADVI, multi-path Pathfinder with PSIS resampling, dense MAP + Laplace &amp; TMB-grade sparse marginal Laplace (`eval_marginal_laplace`/`fit_marginal_laplace`), and adaptive-tempering Sequential Monte Carlo (SMC) with marginal likelihood estimation.
+- **ArviZ-grade diagnostics &amp; calibration:** rank-normalized split R-hat, FFT Bulk &amp; Tail ESS, MCSE, HDI/ETI, Energy BFMI, PSIS-LOO, WAIC, Bayesian stacking/Pseudo-BMA model comparison, Bayes factors, Savage-Dickey density ratio, prior/posterior predictive checks, `sbc_check`, `loo_pit`, and `ess_adjusted_bh_test`.
 
 ## Usage
 
 ```toml
 [dependencies]
-so-bayes = "0.7.0"
+so-bayes = "0.8.0"
 ```
 
 ## Documentation

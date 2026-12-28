@@ -428,6 +428,26 @@ def build_nav_groups(pages: list[DocPage]) -> list[NavGroup]:
                         "ADR-003: so-infer",
                         "docs/developer/decisions/ADR-003-composable-inference.html",
                     ),
+                    (
+                        "ADR-004: LinearSpan",
+                        "docs/developer/decisions/ADR-004-linearspan.html",
+                    ),
+                    (
+                        "ADR-005: Weights & Missing",
+                        "docs/developer/decisions/ADR-005-typed-weights-and-missing-policy.html",
+                    ),
+                    (
+                        "ADR-006: Post-Estimation",
+                        "docs/developer/decisions/ADR-006-post-estimation-and-model-tables.html",
+                    ),
+                    (
+                        "ADR-007: fixest HDFE GLM",
+                        "docs/developer/decisions/ADR-007-fixest-hdfe-glm-and-multi-estimation.html",
+                    ),
+                    (
+                        "ADR-008: Bayes Leap",
+                        "docs/developer/decisions/ADR-008-bayes-fisher-walnuts-sparse-laplace.html",
+                    ),
                     ("Engineering Guidelines", "agents.html"),
                 ]
             ),
@@ -436,7 +456,7 @@ def build_nav_groups(pages: list[DocPage]) -> list[NavGroup]:
             "Roadmap & Benchmarks",
             _pick(
                 [
-                    ("Master Roadmap (v0.7–v1.0+)", "docs/developer/roadmap/index.html"),
+                    ("Master Roadmap (v0.8–v1.0+)", "docs/developer/roadmap/index.html"),
                     ("Coverage & Gap Matrix", "docs/developer/roadmap/coverage-matrix.html"),
                     ("4-Layer Benchmark Spec", "docs/developer/roadmap/benchmarks.html"),
                 ]
@@ -1563,7 +1583,7 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
   <div class="lp-container lp-hero-inner">
     <a class="lp-badge" href="changelog.html">
       <span class="lp-badge-dot" aria-hidden="true"></span>
-      <span>v0.7.0 &middot; MIT OR Apache-2.0 &middot; Pure Rust &middot; 19/20 #![forbid(unsafe_code)]</span>
+      <span>v0.8.0 &middot; MIT OR Apache-2.0 &middot; Pure Rust &middot; 20/21 #![forbid(unsafe_code)]</span>
       <span class="lp-badge-arrow" aria-hidden="true">&rarr;</span>
     </a>
 
@@ -1574,7 +1594,7 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
     <p class="lp-tagline">So we know more. So we know sooner.</p>
 
     <p class="lp-hero-sub">
-      An acyclic 20-crate numerical stack unifying classical statistics, econometrics, time series,
+      An acyclic 21-crate numerical stack unifying classical statistics, econometrics, time series,
       survival, causal inference, ML learners, and Bayesian PPL &mdash; exposed through zero-copy
       Rust, Python, and R surfaces plus the <code>so-r2</code> R-to-Rust compiler.
     </p>
@@ -1604,19 +1624,19 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
   <div class="lp-container">
     <div class="lp-metrics-grid">
       <div class="lp-metric">
-        <div class="lp-metric-val">20</div>
+        <div class="lp-metric-val">21</div>
         <div class="lp-metric-lbl">Workspace Crates</div>
-        <div class="lp-metric-meta">0 <code>rand</code> &middot; 19/20 no-unsafe</div>
+        <div class="lp-metric-meta">0 <code>rand</code> &middot; 20/21 no-unsafe</div>
       </div>
       <div class="lp-metric">
-        <div class="lp-metric-val">528</div>
+        <div class="lp-metric-val">944</div>
         <div class="lp-metric-lbl">Rust Tests Passing</div>
-        <div class="lp-metric-meta">19 Rust crates green</div>
+        <div class="lp-metric-meta">20 Rust crates &middot; 84.75% cov</div>
       </div>
       <div class="lp-metric">
-        <div class="lp-metric-val">607</div>
+        <div class="lp-metric-val">784</div>
         <div class="lp-metric-lbl">Live Oracles (0 xfail)</div>
-        <div class="lp-metric-meta">SciPy, statsmodels, R, PyMC</div>
+        <div class="lp-metric-meta">32 suites &middot; 679/679 symbols</div>
       </div>
       <div class="lp-metric">
         <div class="lp-metric-val">1,580</div>
@@ -1629,9 +1649,9 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
         <div class="lp-metric-meta">Executable boundary corpus</div>
       </div>
       <div class="lp-metric">
-        <div class="lp-metric-val">15</div>
-        <div class="lp-metric-lbl">Python &amp; R Submodules</div>
-        <div class="lp-metric-meta"><code>abi3</code> Arrow &amp; <code>savvy</code></div>
+        <div class="lp-metric-val">16</div>
+        <div class="lp-metric-lbl">Python Submodules</div>
+        <div class="lp-metric-meta"><code>abi3</code> Arrow &middot; incl. <code>so.post</code></div>
       </div>
     </div>
   </div>
@@ -1801,7 +1821,7 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
           Eighteen mathematically verified boundary proofs plus 31 hardened legacy numerical
           boundaries across 12 crates: TOMS 708 / Temme <code>betainc</code> up to <code>df = 1e200</code>,
           pole-guarded BCa (<code>1 - a*(z0+z) &lt;= 0</code>), 80-digit Frank copula, pure-Rust
-          RFC-8439 ChaCha8 <code>SoRng</code>, and 607 live Python/R oracles with zero <code>xfail</code>.
+          RFC-8439 ChaCha8 <code>SoRng</code>, and 784 live Python/R oracles with zero <code>xfail</code>.
         </p>
         <div class="lp-pillar-tags">
           <span>V1–V18 Corpus</span>
@@ -1878,6 +1898,11 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
       <a class="lp-arch-chip" href="docs/developer/decisions/ADR-001-first-principles-statistical-workspace.html">ADR-001: Workspace</a>
       <a class="lp-arch-chip" href="docs/developer/decisions/ADR-002-r-surface-and-so-r2-compiler.html">ADR-002: R &amp; so-r2</a>
       <a class="lp-arch-chip" href="docs/developer/decisions/ADR-003-composable-inference.html">ADR-003: so-infer</a>
+      <a class="lp-arch-chip" href="docs/developer/decisions/ADR-004-linearspan.html">ADR-004: LinearSpan</a>
+      <a class="lp-arch-chip" href="docs/developer/decisions/ADR-005-typed-weights-and-missing-policy.html">ADR-005: Weights</a>
+      <a class="lp-arch-chip" href="docs/developer/decisions/ADR-006-post-estimation-and-model-tables.html">ADR-006: Post-Est</a>
+      <a class="lp-arch-chip" href="docs/developer/decisions/ADR-007-fixest-hdfe-glm-and-multi-estimation.html">ADR-007: fixest GLM</a>
+      <a class="lp-arch-chip" href="docs/developer/decisions/ADR-008-bayes-fisher-walnuts-sparse-laplace.html">ADR-008: Bayes Leap</a>
       <a class="lp-arch-chip" href="docs/developer/specifications/index.html">All Specifications &rarr;</a>
     </div>
   </div>
@@ -1934,7 +1959,7 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
         </a>
         <p class="lp-footer-tag">So we know more. So we know sooner.</p>
         <p class="lp-footer-license">
-          v0.7.0 &middot; Pure Rust &middot; Dual-licensed under MIT OR Apache-2.0.
+          v0.8.0 &middot; Pure Rust &middot; Dual-licensed under MIT OR Apache-2.0.
         </p>
       </div>
 

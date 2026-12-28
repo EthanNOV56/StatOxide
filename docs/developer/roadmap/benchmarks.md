@@ -2,7 +2,7 @@
 
 > **Scope &amp; Baseline:** This specification defines StatOxide's unified performance benchmarking and accuracy-oracle verification architecture across the **21-crate** Rust/Python/`so-r2`/`so-bench` workspace and companion [`r-statoxide`](https://github.com/EthanNOV56/r-statoxide) package. It adheres strictly to [AGENTS.md](../../../AGENTS.md) &sect;5 (numerical and statistical red lines), &sect;7 (`CARGO_BUILD_JOBS=4`, `RAYON_NUM_THREADS=4`, strictly serialized Cargo builds), and &sect;10 verification gates.
 >
-> **Release Status:** StatOxide **`0.7.0`** (`LinearSpan 0.1.4` + `ArborSum 0.2.1`, `52` external Cargo deps) ships the unified pure-Rust Layer-1 benchmark runner **`crates/so-bench/`** (`publish = false`, **17/17** non-surface crate suites in `crates/so-bench/src/suites/*.rs` with **11/11** matrix crates exercising dual `RowMajor` + `ColMajor` layouts), the top-level Python benchmark &amp; isolated Python 3.12 `uv` oracle/rival environment **`benches/`** (`benches/pyproject.toml` + `benches/uv.lock`, `benches/harness.py`, and **11** Python benchmark scripts), the unified benchmark orchestrator (`tools/run_benchmarks.py` with OSS-clean hardware/toolchain metadata headers), the ecosystem coverage &amp; registry auditor (`tools/coverage_report.py` with locked 100% `.pyi` Symbol Oracle and 0 enum-variant gap `--verify` gates), and `justfile` / CI automation.
+> **Release Status:** StatOxide **`0.8.0`** (`LinearSpan 0.1.6` + `ArborSum 0.3.0`, `54` external Cargo packages) ships the unified pure-Rust Layer-1 benchmark runner **`crates/so-bench/`** (`publish = false`, **17/17** non-surface crate suites in `crates/so-bench/src/suites/*.rs`, **161** registered cases, with **11/11** matrix crates exercising dual `RowMajor` + `ColMajor` layouts), the top-level Python benchmark &amp; isolated Python `3.12.12` `uv` oracle/rival environment **`benches/`** (`benches/pyproject.toml` + `benches/uv.lock`, `benches/harness.py`, and **17** Python benchmark scripts: **16** rival-paired + `1` self-only regression), the unified benchmark orchestrator (`tools/run_benchmarks.py` with OSS-clean hardware/toolchain metadata headers), the ecosystem coverage &amp; registry auditor (`tools/coverage_report.py` with locked 100% `.pyi` Symbol Oracle, 0 enum-variant gap, and Gate 6 line-coverage `--verify` gates), and `justfile` / CI automation.
 
 ---
 
@@ -81,7 +81,7 @@ flowchart TD
 ### Layer 1: Pure-Rust Zero-Dependency Micro &amp; Kernel Benchmarks (`crates/so-bench/` + `just bench`)
 
 #### 3.1 Zero-Dependency Design &amp; Shared CLI / `BENCH_JSON` Contract
-- **Single unified binary, zero new Cargo dependencies:** To keep StatOxide's external dependency count at **52** and eliminate per-crate benchmark link multiplication, all 17 non-surface suites compile into one internal `publish = false` binary crate (`crates/so-bench/`, `crates/so-bench/src/suites/*.rs`) using strictly `std::time::Instant`, `std::hint::black_box`, `rayon`, and workspace crates.
+- **Single unified binary, zero new Cargo dependencies:** To keep StatOxide's external dependency count lean (**54** external Cargo packages in `0.8.0`) and eliminate per-crate benchmark link multiplication, all 17 non-surface suites compile into one internal `publish = false` binary crate (`crates/so-bench/`, `crates/so-bench/src/suites/*.rs`) using strictly `std::time::Instant`, `std::hint::black_box`, `rayon`, and workspace crates.
 - **Strict lint &amp; safety hygiene:** `crates/so-bench/src/main.rs` enforces `#![forbid(unsafe_code)]`, `no_build_rs`, zero `.unwrap()`/`.expect()`/`panic!()` (returning `std::process::ExitCode`), and explicit `reason = "..."` on `clippy::print_stdout`/`clippy::print_stderr` allows.
 - **Shared CLI contract (consumed by `tools/run_benchmarks.py` and `just bench-quick`):**
   - `--suite <all|kernel|domain|so-<crate>|<crate>>` — selects one or more registered suites.
@@ -251,8 +251,8 @@ GPU benchmarks are forbidden from reporting cherry-picked kernel-only speedups. 
     "arch": "x86_64"
   },
   "toolchain": {
-    "statoxide_version": "0.7.0",
-    "rustc_version": "rustc 1.97.0",
+    "statoxide_version": "0.8.0",
+    "rustc_version": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
     "build_profile": "release (lto=thin, strip=symbols)",
     "rustflags": "portable (unset)",
     "portable_build": true,

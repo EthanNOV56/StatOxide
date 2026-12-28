@@ -19,7 +19,7 @@
 - **Zero mandatory runtime dependencies** — ships self-contained native `abi3` wheels for Python 3.11–3.14 on Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`), and Windows (`x64`).
 - **Zero-copy data interchange** — borrows NumPy buffers directly and ingests **Polars**, **PyArrow**, and **Pandas** tables through the **Arrow PyCapsule** (`__arrow_c_array__` / `__arrow_c_stream__`) protocol.
 - **GIL-released parallel Rust kernels** — heavy numerical routines release Python's GIL and parallelize deterministically via Rayon with bit-frozen pure-Rust ChaCha8 `SoRng` reproducibility.
-- **Full `.pyi` type stubs (`py.typed`)** across **15** native submodules plus `statoxide.bayes_dsl` (**561** exported public symbols, including `statoxide.infer`).
+- **Full `.pyi` type stubs (`py.typed`)** across **16** native submodules (including `statoxide.infer` and `statoxide.post`) plus `statoxide.bayes_dsl` (**685** API symbols, **679/679** submodule Symbol Oracles, frozen rich handles, and zero-copy `to_arviz()`).
 
 ## Installation
 
@@ -42,16 +42,17 @@ uv add statoxide
 | `statoxide.linalg` | Column-pivoted QR, SVD, Cholesky, eigensolvers, Lyapunov/Sylvester, HDFE projection |
 | `statoxide.formula` | Wilkinson-Rogers, `fixest` HDFE/IV &amp; `lme4` formula compiler, contrasts, B-spline &amp; natural spline bases |
 | `statoxide.optim` | LP, quantile LP, convex QP, ElasticNet coordinate descent, and numerical optimizers |
-| `statoxide.infer` | Composable multi-stage pullbacks (`OlsStage`/`LogitStage`), `HC0`/`CR0`/`HAC`/`DriscollKraay`, paired `ResamplingPlan` BCa, `PosteriorEstimate`, and `EvidenceReport` JSON dicts |
+| `statoxide.infer` | Composable multi-stage pullbacks (`OlsStage`/`LogitStage`/`FeOlsStage`), `HC0`/`CR0`/`HAC`/`DriscollKraay`, paired `ResamplingPlan` BCa, `PosteriorEstimate`, and `EvidenceReport` JSON dicts |
+| `statoxide.post` | Model-agnostic exact-AD post-estimation (`datagrid`, `predictions`, `avg_predictions`, `comparisons`, `avg_comparisons`, `slopes`, `avg_slopes`, nonlinear `hypotheses` + TOST) &amp; multi-model `etable` |
 | `statoxide.stats` | Descriptive stats, hypothesis &amp; GoF tests, multiple testing, FFT KDE, resampling, A/B, conformal |
-| `statoxide.reg` | OLS/WLS/GLS, Rolling/Recursive LS, HC0–HC4/HAC/CR2/wild bootstrap, GLM/GEE, discrete choice, QuantReg, LMM/GLMM, GAM |
-| `statoxide.panel` | HDFE FE/RE/Dynamic GMM, 2SLS/LIML/GMM/CUE IV, SUR/3SLS, staggered DiD, SDID, RDD |
-| `statoxide.tsa` | Kalman state-space, ARIMA/SARIMAX/ETS, VAR/SVAR/VECM, Markov-Switching, GARCH/DCC, block bootstrap |
-| `statoxide.learners` | Pure-Rust CART, Honest RF, Generalized Random Forests (Causal/Quantile/IV), Histogram GBDT |
+| `statoxide.reg` | OLS/WLS/GLS, Rolling/Recursive LS, HC0–HC4/HAC/CR2/wild bootstrap, GLM/GEE, discrete choice, QuantReg, LMM/GLMM, GAM, frozen rich handles |
+| `statoxide.panel` | HDFE FE/GLM/PPML/NegBin (CGZ separation), `FixestMulti`, `ritest`, RE/Dynamic GMM, 2SLS/LIML/GMM/CUE IV, SUR/3SLS, staggered DiD, SDID, RDD |
+| `statoxide.tsa` | Kalman state-space, ARIMA/SARIMAX/ETS, VAR/SVAR/VECM, Markov-Switching, GARCH/DCC, block bootstrap, CSCV |
+| `statoxide.learners` | Pure-Rust `ArborSum 0.3.0` CART, Honest RF, Generalized Random Forests (Causal/Quantile/IV), Histogram GBDT |
 | `statoxide.causal` | ADMG/SCM Shpitser-Pearl ID, DoWhy refuters, sensitivity, IPW/AIPW/TMLE, DoubleML, CATE, PolicyTree |
 | `statoxide.survival` | Kaplan-Meier, Nelson-Aalen, weighted log-rank, Cox PH &amp; time-varying, AFT, Royston-Parmar, Fine-Gray |
 | `statoxide.multivar` | PCA/PPCA/SparsePCA, EFA, CCA, lavaan-style SEM, MANOVA, LDA/QDA, GMM, glasso, copulas, GEV/GPD |
-| `statoxide.bayes` | Native Rust PPL (`ModelBuilder`, `CompiledModel`), NUTS/HMC/Slice/MH, ADVI, Pathfinder, Laplace, SMC, ArviZ diagnostics |
+| `statoxide.bayes` | Native Rust PPL (`ModelBuilder`, `BayesFormulaModel`, `CompiledModel`), NUTS (`FisherDiag`/`LowRank`), WALNUTS, MCLMC, HMC/Slice/MH, ADVI, Pathfinder, dense &amp; TMB sparse marginal Laplace, SMC, SBC/LOO-PIT, ArviZ diagnostics &amp; zero-copy `to_arviz()` |
 | `statoxide.bayes_dsl` | Ergonomic Python `with Model() as m:` context manager directly over `statoxide.bayes` |
 
 ## Quickstart

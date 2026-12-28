@@ -7,16 +7,16 @@ Pure-Rust Wilkinson-Rogers formula compiler, categorical contrast coding, spline
 
 ## Capabilities
 
-- **Full Wilkinson-Rogers grammar:** `y ~ x1 * x2 + I(x1^2) + C(group) + bs(z, df=5) - 1 | firm + year` including interactions (`:`, `*`, `/`), fixed-effects absorption (`|`), and IV blocks.
+- **Full Wilkinson-Rogers &amp; `fixest` grammar:** `y ~ x1 * x2 + I(x1^2) + C(group) + bs(z, df=5) - 1 | firm + year` including interactions (`:`, `*`, `/`), fixed-effects absorption (`|`), varying slopes (`fe[z]`, `fe[[z]]`, `fe1^fe2`), `i()` event-study factors, `sunab()` Sun–Abraham indicators, `Formula::parse_multi` (`sw`/`sw0`/`csw`/`csw0` + multi-LHS), `lme4` random effects, and IV blocks.
 - **Categorical contrasts:** Treatment, Sum, Helmert, and Difference contrasts (`ContrastKind`).
-- **Basis expansions:** B-splines (`BSplineBasis`), natural cubic splines (`NaturalSplineBasis`), orthogonal & raw polynomials (`PolyState`).
-- **Stateful prediction encoding (`FormulaEncoding`):** apply training-set category levels, spline knots, and polynomial projections consistently to new data.
+- **Basis expansions &amp; exact AD differentiation:** B-splines (`BSplineBasis`), natural cubic splines (`NaturalSplineBasis`), orthogonal &amp; raw polynomials (`PolyState`), and `DualDesignEval` exact `Dual` differentiation with respect to continuous predictors.
+- **Stateful prediction encoding (`FormulaEncoding`):** apply training-set category levels, spline knots, and polynomial projections consistently to new data with strict finite-input transform guards.
 
 ## Usage
 
 ```toml
 [dependencies]
-so-formula = "0.7.0"
+so-formula = "0.8.0"
 ```
 
 ## Documentation

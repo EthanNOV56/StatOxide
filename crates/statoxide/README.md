@@ -6,7 +6,7 @@
 
 **StatOxide** is a pure-Rust statistical computing library covering foundational numerical kernels, composable multi-paradigm inference, classical and modern econometrics, time series, pure-Rust nuisance learners, causal inference, survival analysis, multivariate modeling, and Bayesian probabilistic programming.
 
-`statoxide` is the `#![forbid(unsafe_code)]` pure-Rust umbrella crate re-exporting all **17** `kernel` and `domain` workspace crates (`8` kernel + `9` domain) behind granular Cargo feature flags together with a curated `statoxide::prelude` (**875** symbols).
+`statoxide` is the `#![forbid(unsafe_code)]` pure-Rust umbrella crate re-exporting all **17** `kernel` and `domain` workspace crates (`8` kernel + `9` domain) behind granular Cargo feature flags together with a curated `statoxide::prelude` (**1,110** symbols).
 
 ## Quickstart
 
@@ -14,14 +14,14 @@ Add `statoxide` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-statoxide = "0.7.0"
+statoxide = "0.8.0"
 ```
 
 Or compile only the crates you need (`so-core` is always enabled):
 
 ```toml
 [dependencies]
-statoxide = { version = "0.7.0", default-features = false, features = ["reg", "stats"] }
+statoxide = { version = "0.8.0", default-features = false, features = ["reg", "stats"] }
 ```
 
 ### 1. Formula OLS on Zero-Copy `TableView`
@@ -96,21 +96,21 @@ fn main() -> SoResult<()> {
 | `kernel` | via `full` | 8 kernel crates | `so-core` (always on), `special`, `linalg`, `autodiff`, `optim`, `dist`, `formula`, `infer` |
 | `domain` | via `full` | 9 domain crates | `stats`, `reg`, `panel`, `tsa`, `learners`, `causal`, `survival`, `multivar`, `bayes` |
 | `special` | via `kernel` | [`so-special`](https://docs.rs/so-special) | Pure-Rust special functions, tail-accurate inverses, quadrature, FFT |
-| `linalg` | via `kernel` | [`so-linalg`](https://docs.rs/so-linalg) | Dense/sparse/banded linear algebra (`LinearSpan`), Lyapunov/Sylvester, HDFE demeaning |
-| `autodiff` | via `kernel` | [`so-autodiff`](https://docs.rs/so-autodiff) | Forward `Dual`/`HyperDual`, static compiled reverse `CompiledGraph`, Cholesky pullback, exact HVP |
-| `optim` | via `kernel` | [`so-optim`](https://docs.rs/so-optim) | 1D root/min, L-BFGS-B, Newton-CG, LM, IRLS, ElasticNet CD, FISTA, IPM LP/QP |
+| `linalg` | via `kernel` | [`so-linalg`](https://docs.rs/so-linalg) | Dense/sparse/banded linear algebra (`LinearSpan 0.1.6`), 3-phase `SparseCholesky`/`SparseSelInv`, `PrevalidatedMat`, Lyapunov/Sylvester, 2-core XOR peeling &amp; varying-slope HDFE |
+| `autodiff` | via `kernel` | [`so-autodiff`](https://docs.rs/so-autodiff) | Forward `Dual`/`HyperDual` (`Dual2`), static compiled reverse `CompiledGraph`, Bloom/Powell–Toint sparse Hessian coloring, `eval_third_dir`, Cholesky pullback, exact HVP |
+| `optim` | via `kernel` | [`so-optim`](https://docs.rs/so-optim) | 1D root/min, L-BFGS-B, Newton-CG, LM, IRLS, ElasticNet CD, FISTA, IPM LP/QP, Woodbury-ADMM QP, log-barrier QP |
 | `dist` | via `kernel` | [`so-dist`](https://docs.rs/so-dist) | 55 continuous, discrete, and multivariate distributions, bijectors, AD log-densities |
-| `formula` | via `kernel` | [`so-formula`](https://docs.rs/so-formula) | Wilkinson-Rogers, `fixest` HDFE/IV &amp; `lme4` formula compiler, contrasts, spline bases |
-| `infer` | via `kernel` | [`so-infer`](https://docs.rs/so-infer) | Composable multi-stage pullbacks, HC0/CR0/HAC/Driscoll–Kraay, paired `ResamplingPlan` BCa, `PosteriorEstimate`, `EvidenceReport` |
+| `formula` | via `kernel` | [`so-formula`](https://docs.rs/so-formula) | Wilkinson-Rogers, `fixest` HDFE/IV/`i()`/`sunab()`/`parse_multi` &amp; `lme4` formula compiler, contrasts, spline bases, `DualDesignEval` |
+| `infer` | via `kernel` | [`so-infer`](https://docs.rs/so-infer) | Composable multi-stage pullbacks, exact-AD `so_infer::post` (`predictions`/`comparisons`/`slopes`/`hypotheses`/`datagrid`), HC0/CR0/HAC/Driscoll–Kraay, paired `ResamplingPlan` BCa, `PosteriorEstimate`, `EvidenceReport` |
 | `stats` | via `domain` | [`so-stats`](https://docs.rs/so-stats) | Descriptive stats, hypothesis tests, multiple testing, FFT KDE, resampling, A/B, conformal |
 | `reg` | via `domain` | [`so-reg`](https://docs.rs/so-reg) | OLS/WLS/GLS, Rolling/Recursive LS, HC0–HC4/HAC/CR2, GLM/GEE, discrete choice, QuantReg, LMM/GLMM, GAM |
-| `panel` | via `domain` | [`so-panel`](https://docs.rs/so-panel) | HDFE FE (`PreparedFeOls`)/RE/Dynamic GMM, 2SLS/LIML/GMM/CUE IV, SUR/3SLS, staggered DiD, SDID, RDD |
-| `tsa` | via `domain` | [`so-tsa`](https://docs.rs/so-tsa) | Kalman state-space, ARIMA/SARIMAX/ETS, VAR/SVAR/VECM, Markov-Switching, GARCH/DCC, block bootstrap |
-| `learners` | via `domain` | [`so-learners`](https://docs.rs/so-learners) | Pure-Rust CART, Honest RF, GRF (Causal/Quantile/IV), 256-bin Histogram GBDT |
+| `panel` | via `domain` | [`so-panel`](https://docs.rs/so-panel) | HDFE FE/GLM/PPML/NegBin (2-stage CGZ separation), `FixestMulti`, `ritest`, RE/Dynamic GMM, IV, SUR/3SLS, staggered DiD, SDID, RDD |
+| `tsa` | via `domain` | [`so-tsa`](https://docs.rs/so-tsa) | Kalman state-space, ARIMA/SARIMAX/ETS, VAR/SVAR/VECM, Markov-Switching, GARCH/DCC, block bootstrap, CSCV |
+| `learners` | via `domain` | [`so-learners`](https://docs.rs/so-learners) | Pure-Rust `ArborSum 0.3.0`-backed CART, Honest RF, GRF (Causal/Quantile/IV), 256-bin Histogram GBDT |
 | `causal` | via `domain` | [`so-causal`](https://docs.rs/so-causal) | SCM/ADMG Shpitser-Pearl ID, DoWhy refuters, IPW/AIPW/TMLE, DoubleML, CATE, PolicyTree |
 | `survival` | via `domain` | [`so-survival`](https://docs.rs/so-survival) | Kaplan-Meier, Nelson-Aalen, Cox PH &amp; time-varying, AFT, Royston-Parmar, Fine-Gray |
 | `multivar` | via `domain` | [`so-multivar`](https://docs.rs/so-multivar) | PCA/PPCA/SparsePCA, EFA, CCA, lavaan-style SEM, MANOVA, GMM, glasso, copulas, EVT |
-| `bayes` | via `domain` | [`so-bayes`](https://docs.rs/so-bayes) | PPL, NUTS/HMC/Slice/MH, ADVI, Pathfinder, Laplace, SMC, ArviZ diagnostics &amp; PSIS-LOO |
+| `bayes` | via `domain` | [`so-bayes`](https://docs.rs/so-bayes) | PPL (`ModelBuilder`, `BayesFormulaModel`), NUTS (`FisherDiag`/`LowRank`), WALNUTS, MCLMC, HMC/Slice/MH, ADVI, Pathfinder, dense &amp; TMB sparse marginal Laplace, SMC, ArviZ diagnostics, SBC/LOO-PIT |
 
 ## Documentation &amp; Links
 

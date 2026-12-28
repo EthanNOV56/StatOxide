@@ -1,9 +1,9 @@
 # StatOxide User Guide
 
-Welcome to the **StatOxide `0.7.0` User Guide** ([`https://statoxide.ethannov56.dev`](https://statoxide.ethannov56.dev)). StatOxide serves Rust, Python, and R practitioners plus statistical algorithm contributors from a single pure-Rust numerical stack:
+Welcome to the **StatOxide `0.8.0` User Guide** ([`https://statoxide.ethannov56.dev`](https://statoxide.ethannov56.dev)). StatOxide serves Rust, Python, and R practitioners plus statistical algorithm contributors from a single pure-Rust numerical stack:
 
-- **Rust practitioners** consuming the pure-Rust `statoxide` umbrella crate directly (**875** curated `prelude` symbols across all 17 kernel &amp; domain crates, including composable `so-infer`).
-- **Python practitioners** consuming the thin `abi3-py311` facade (`import statoxide as so`; **15** native submodules including **`so.infer`** + `statoxide.bayes_dsl.Model`, **561** exported public symbols) with borrowed dense NumPy buffers, Arrow PyCapsule ingestion (Polars, PyArrow, Pandas), GIL-free multithreaded Rust execution, and optional scikit-learn nuisance estimator callbacks.
+- **Rust practitioners** consuming the pure-Rust `statoxide` umbrella crate directly (**1,110** curated `prelude` symbols across all 17 kernel &amp; domain crates, including composable `so-infer` &amp; `so_infer::post`).
+- **Python practitioners** consuming the thin `abi3-py311` facade (`import statoxide as so`; **16** native submodules including **`so.infer`** and **`so.post`** + `statoxide.bayes_dsl.Model`, **685** API symbols / **679/679** submodule Symbol Oracles, frozen rich handles) with borrowed dense NumPy buffers, Arrow PyCapsule ingestion (Polars, PyArrow, Pandas, and `to_arviz()`), GIL-free multithreaded Rust execution, and optional scikit-learn nuisance estimator callbacks.
 - **R practitioners** consuming the companion native R package **[`EthanNOV56/r-statoxide`](https://github.com/EthanNOV56/r-statoxide)** (`savvy` + `{nanoarrow}`; **15/15** locked domains including **`so$infer`**, **135** exports, **168** `so$` bindings, **49** user S3 methods, **1,580** `testthat` tests, `R CMD check` `0/0/0`) with zero-copy column-major R matrix borrowing, explicit R `NA` validation, single-truth `so-formula`, base S3/`{broom}` methods, and the locked `so$` namespace.
 - **Statistical contributors** running **`so-r2`** (`cargo install so-r2`) to trace unmodified R reference estimators, synthesize exact `so-autodiff` analytical gradients (`ReverseGraph` + `ForwardDual`), optionally emit `--infer-adapter` wrappers, and generate panic-free StatOxide Rust modules with standalone R-oracle parity tests.
 
@@ -23,10 +23,10 @@ Or select granular Cargo features in your `Cargo.toml` so your application compi
 
 ```toml
 # Default: enables `full` (all 8 kernel crates + all 9 domain crates)
-statoxide = "0.7.0"
+statoxide = "0.8.0"
 
 # Granular domains only:
-statoxide = { version = "0.7.0", default-features = false, features = ["reg", "panel", "causal"] }
+statoxide = { version = "0.8.0", default-features = false, features = ["reg", "panel", "causal"] }
 
 # Or track the main repository directly:
 statoxide = { git = "https://github.com/EthanNOV56/StatOxide.git" }
@@ -61,13 +61,10 @@ just sync
 just build
 ```
 
-Optional extras in `py-statoxide/pyproject.toml` (for DataFrame interop and live oracle verification):
-- `--extra oracles` (`numpy`, `scipy`, `statsmodels`, `linearmodels`, `arch`, `lifelines`, `pandas`, `polars`, `pyarrow`, `scikit-learn`)
-- `--extra causal-oracles` (`doubleml`, `econml`, `dowhy`)
-- `--extra bayes-oracles` (`pymc`, `arviz`)
+Heavy scientific-Python oracle &amp; mature-rival dependencies live in the isolated Python `3.12` `uv` environment at `benches/pyproject.toml` (`just sync-oracles`).
 
-All **15** native submodules are re-exported on `import statoxide as so`:
-`special`, `dist`, `linalg`, `formula`, `optim`, `infer`, `stats`, `reg`, `panel`, `tsa`, `learners`, `causal`, `survival`, `multivar`, `bayes` — plus the ergonomic Bayesian context manager `so.bayes_dsl.Model` (`from statoxide.bayes_dsl import Model`).
+All **16** native submodules are re-exported on `import statoxide as so`:
+`special`, `dist`, `linalg`, `formula`, `optim`, `infer`, `post`, `stats`, `reg`, `panel`, `tsa`, `learners`, `causal`, `survival`, `multivar`, `bayes` — plus the ergonomic Bayesian context manager `so.bayes_dsl.Model` (`from statoxide.bayes_dsl import Model`).
 
 ### R ([`r-statoxide`](https://github.com/EthanNOV56/r-statoxide))
 
@@ -98,7 +95,7 @@ StatOxide deliberately avoids shipping a toy DataFrame.
 
 ### LinearSpan migration
 
-The development branch after `0.6.0` uses [LinearSpan](https://github.com/EthanNOV56/LinearSpan) `0.1.4` for dense, sparse, and banded linear algebra (replacing `faer` from `0.4.0`–`0.6.0`). Continue importing
+Since `0.7.0` (upgraded to `0.1.6` in `0.8.0`), StatOxide uses [LinearSpan](https://github.com/EthanNOV56/LinearSpan) `0.1.6` for dense, sparse, and banded linear algebra (replacing `faer` from `0.4.0`–`0.6.0`). Continue importing
 matrix and solver types through `so_linalg`, `statoxide::linalg`, or `statoxide::prelude`. The matrix
 types are re-exports, so code that calls their methods directly uses the
 LinearSpan API. The Rust changes below also affect generated code. Regenerate

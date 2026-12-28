@@ -36,21 +36,18 @@ just doc-check
 # 3. Static docs site build + automated HTML link & OSS hygiene verification (target/docs-site/)
 just docs-site
 
-# 4. Rust unit and integration tests across 19 crates, excluding the so-py cdylib
+# 4. Rust unit and integration tests across 20 crates, excluding the so-py cdylib
 just test-rust
 
-# 5. Build so-py and run the Python surface, Arrow PyCapsule and stub tests
-just build-dev
+# 5. Build `--release` so-py and run Python surface, Arrow PyCapsule and stub tests
+just build
 just test-py
 
-# 6. Run live Python/R oracle parity suites in a separate environment
-just build
-export UV_PROJECT_ENVIRONMENT="$PWD/target/oracles"
-uv sync --project py-statoxide --no-install-project --all-extras --python 3.12
-uv pip install --python "$UV_PROJECT_ENVIRONMENT/bin/python" mpmath clarabel pyhdfe lightgbm
-export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMBA_NUM_THREADS=4
+# 6. Sync the isolated Python 3.12 oracle/rival environment and run live Python/R oracles + audits
+just sync-oracles
 just oracle
-unset UV_PROJECT_ENVIRONMENT
+just coverage-audit
+just cov-rust && just cov-py && just cov-check
 ```
 
 The development comparison used SciPy 1.18.1, statsmodels 0.15.0,
@@ -212,9 +209,18 @@ stationary initialization. They reach a bitwise fixed point. Their timings
 do not establish speedups for time-varying or incomplete series. These are
 local measurements. The independent oracle tests check statistical accuracy.
 
+### 3.0 StatOxide `0.8.0` Wave A2 (`statoxide.post`) Pareto Speedups
+
+**Hardware &amp; Environment Provenance:** `Intel Core Ultra 9 285H` (16-core hybrid P/E/LP-E, runtime AVX2+FMA dispatch), `30 GiB RAM`, `Linux 7.0.0 x86_64`, `rustc 1.100.0 (0ef1bc386 2026-11-09)`, Python `3.12.12` (`benches/` `uv` oracle env), portable `--release` (`lto = "thin"`, zero `-C target-cpu=native`), symmetric `1T` and `4T` thread budgets (`CARGO_BUILD_JOBS=4 RAYON_NUM_THREADS=4`), measured on a quiet host via `benches/bench_wave_a2.py` and `crates/so-bench` (`--suite infer`).
+
+- **Python `statoxide.post` vs. pre-optimization / external rivals (`1T` &amp; `4T`):** `datagrid` (`17.5×` internal -> **`1.96×`** vs `pandas`), `avg_predictions` (`11.4×` internal -> **`5.90×`** vs `statsmodels`), `avg_slopes` (`7.4×` internal -> **`2.72×`** vs `statsmodels`), `avg_comparisons` (`4.2×` internal -> **`3.63×`** vs `statsmodels`), `predictions` (`3.7×` internal -> **`2.27×`** vs `statsmodels`), `hypotheses` (**`136×`** vs rival).
+- **Pure-Rust `so-bench` (`so-infer::post`):** `post_avg_slopes` **`3.17×`**, `post_avg_predictions` **`2.07×`**, `post_avg_comparisons` **`1.71×`**.
+
 The figures below describe earlier workloads and releases.
 
-### 3.1 Kernel, Composable Inference &amp; Hot-Loop Measurements (`--release`, 4-Thread Budget)
+### 3.1 Kernel, Composable Inference &amp; Hot-Loop Measurements (Portable `--release`, 4-Thread Budget)
+
+**Hardware &amp; Environment Provenance:** Measured on `Intel Core Ultra 9 285H` (16-core hybrid P/E/LP-E, runtime AVX2+FMA dispatch), `30 GiB RAM`, `Linux x86_64`, portable `--release` (`lto = "thin"`, zero `-C target-cpu=native`), symmetric `1T`/`4T` thread budgets (`RAYON_NUM_THREADS=4`), on a quiet host.
 
 | Workload | Baseline / Naive Alternative | StatOxide Implementation | Measured Result |
 | :--- | :--- | :--- | :--- |
@@ -232,9 +238,9 @@ The figures below describe earlier workloads and releases.
 | **Low-Rank Ledoit–Wolf Shrinkage** ($T = 250, N = 3000$) | Materializing $N \times N$ sample covariance (`~72 MB+`) | Dual-Gram `ledoit_wolf_cov_low_rank` (zero $N \times N$ matrix alloc) | **`12.27 ms`**, **~6.5 MB** peak RAM |
 | **Hannan–Rissanen ARMA** ($n = 252, p = 2, q = 1$) | Full state-space Kalman MLE iteration | Two-stage least-squares + Schur–Cohn stability check | **`36.58 µs`** (1T) |
 
-### 3.2 End-to-End Python `--release` Benchmarks (4-Thread Budget)
+### 3.2 End-to-End Python Portable `--release` Benchmarks (4-Thread Budget)
 
-Reproducible after `just build` (`maturin develop --release`) and `just sync-oracles` via `uv run --project benches --no-sync python benches/bench_wave*.py` under `RAYON_NUM_THREADS=4`, `OMP_NUM_THREADS=4`, `OPENBLAS_NUM_THREADS=4`:
+**Hardware &amp; Environment Provenance:** `Intel Core Ultra 9 285H` (16-core hybrid P/E/LP-E, runtime AVX2+FMA dispatch), `30 GiB RAM`, `Linux x86_64`, `rustc 1.100.0 (0ef1bc386 2026-11-09)`, Python `3.12.12` (`benches/` `uv` oracle env), portable `--release` (`lto = "thin"`, zero `-C target-cpu=native`), quiet-host load, symmetric 4-thread budget (`RAYON_NUM_THREADS=4`, `OMP_NUM_THREADS=4`, `OPENBLAS_NUM_THREADS=4`). Reproducible after `just build` (`maturin develop --release`) and `just sync-oracles` via `uv run --project benches --no-sync python benches/bench_wave*.py`:
 
 | Domain | Benchmark Workload | Live Reference Oracle | Measured Speedup | Script |
 | :--- | :--- | :--- | ---: | :--- |

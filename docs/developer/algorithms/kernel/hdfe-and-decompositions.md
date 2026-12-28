@@ -2,7 +2,7 @@
 
 **Crates:** `so-linalg` &bull; **Specification:** [so-linalg.md](../../specifications/kernel/so-linalg.md)
 
-LinearSpan (`0.1.4`) supplies the dense, sparse and banded kernels on the development branch. StatOxide selects the solver, translates errors and implements the HDFE projection. The derivations below specify the expected results.
+LinearSpan (`0.1.6`) supplies the dense, sparse and banded kernels in `so-linalg`. StatOxide selects the solver, translates errors and implements the HDFE projection (including $O(N)$ 2-core XOR peeling and continuous varying slopes). The derivations below specify the expected results.
 
 1. Rank-revealing column-pivoted QR (`ColPivQrSolver`) and condition-preserving inverse/leverage formulas.
 2. Quadratic Smith doubling for discrete Lyapunov and norm-balanced discrete Sylvester equations.
