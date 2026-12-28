@@ -63,7 +63,7 @@ For each tree $b$, let $\hat{\psi}_b(x)$ be the linearized influence score evalu
 
 $$V_{\text{total}} = \frac{1}{G - 1} \sum_{g=1}^G (\bar{\psi}_g - \bar{\psi})^2, \qquad V_{\text{within}} = \frac{1}{G} \sum_{g=1}^G \frac{1}{\ell_g (\ell_g - 1)} \sum_{b \in g} (\hat{\psi}_b - \bar{\psi}_g)^2,$$
 
-gives the debiased half-sample variance estimator $\widehat{\mathrm{Var}}(\hat{\theta}(x)) = V_{\text{total}} - \frac{G - 1}{G} V_{\text{within}}$ (retaining both the sampling variance and the residual finite-$B$ forest variance $V_{\text{within}} / G$, floored smoothly at $V_{\text{total}} / G$ when Monte Carlo fluctuation yields a non-positive raw difference). Confidence intervals use `so_special::norm_ppf(1.0 - alpha / 2.0)`.
+gives the debiased half-sample variance estimator $\widehat{\mathrm{Var}}(\hat{\theta}(x)) = V_{\text{total}} - \frac{G - 1}{G} V_{\text{within}}$ (retaining both the sampling variance and the residual finite-*B* forest variance $V_{\text{within}} / G$, floored smoothly at $V_{\text{total}} / G$ when Monte Carlo fluctuation yields a non-positive raw difference). Confidence intervals use `so_special::norm_ppf(1.0 - alpha / 2.0)`.
 
 ### 2.4 Histogram GBDT Adapter over `arborsum-gbdt` (`gbdt.rs`)
 
@@ -95,5 +95,5 @@ gives the debiased half-sample variance estimator $\widehat{\mathrm{Var}}(\hat{\
 - **Constant or binary columns in `SplineGamLearner`:** Columns with 1 unique value are safely skipped; columns with 2–3 unique values pass linearly while continuous columns receive B-spline or natural cubic spline expansions, preventing spline knot degeneracy on mixed tabular matrices.
 - **Empty honest leaves (`I_2`):** Bottom-up pruning in `repopulate_honest_leaves` (CART/RF) and `prune_empty_grf_leaves` (GRF) guarantees zero empty leaves and zero `NaN` predictions regardless of tree depth.
 - **Weak local treatment / instrument signal in GRF:** Node splitting halts whenever parent or candidate child treatment/instrument variance drops below $10^{-12}$; query-time local Robinson/Wald equations fall back gracefully to the global ATE/LATE if local forest-weighted denominator vanishes.
-- **Non-positive finite-sample BLB variance:** When finite-$G$ Monte Carlo noise makes $V_{\text{total}} - \frac{G-1}{G} V_{\text{within}} \le 0$, the BLB variance floors smoothly at $V_{\text{total}} / G$, guaranteeing strictly finite non-negative standard errors.
+- **Non-positive finite-sample BLB variance:** When finite-*G* Monte Carlo noise makes $V_{\text{total}} - \frac{G-1}{G} V_{\text{within}} \le 0$, the BLB variance floors smoothly at $V_{\text{total}} / G$, guaranteeing strictly finite non-negative standard errors.
 - **Extreme outliers & response scale in `HistGbdt`:** `Huber` uses the majorization Hessian $h_i = 1$ and `Quantile` refits leaves to the weighted $\tau$-quantile inside `arborsum-gbdt`; because the adapter trains on normalized `f64` targets, both are equivariant to the response scale.

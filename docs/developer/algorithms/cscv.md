@@ -42,7 +42,7 @@ Rather than incremental Gray-code / revolving-door updates—which accumulate ir
   $$\tilde{\mu}_{J,n} = \frac{1}{K}\sum_{s \in J} \tilde{\mu}_{s,n}, \qquad \widetilde{SS}_{J,n} = \sum_{s \in J}\widetilde{M}_{2,s,n} + L\sum_{s \in J}(\tilde{\mu}_{s,n} - \tilde{\mu}_{J,n})^2, \qquad \tilde{s}_{J,n} = \sqrt{\frac{\widetilde{SS}_{J,n}}{m_{\text{half}} - \mathrm{ddof}}}.$$
   Every term in $\widetilde{SS}_{J,n}$ is non-negative (zero cancellation). The final ratio $(a_n + 2^{e_{d,n}}\tilde{\mu}_{J,n}) / (2^{e_{d,n}}\tilde{s}_{J,n})$ tracks numerator and denominator power-of-two exponents separately, guaranteeing 0-ULP dyadic scaling invariance.
 
-### 2.3 Mid-Rank Boundary Smoothing, Antisymmetric Logits & Odd-$N$ Null Symmetry
+### 2.3 Mid-Rank Boundary Smoothing, Antisymmetric Logits & Odd-*N* Null Symmetry
 
 For each directed split $c \in \{0, \dots, C-1\}$, let $n_c^* = \min \arg\max_n R_{\text{IS}}(n)$ (deterministic smallest-index tie-breaking) and $v^* = R_{\text{OOS}}(n_c^*)$. Partition the $N$ out-of-sample scores into $n_<, n_=, n_>$ strictly below, equal to, and strictly above $v^*$. With 1-based mid-rank $r_c = n_< + (n_= + 1)/2$, the boundary-smoothed relative rank is
 $$\bar{\omega}_c = \frac{r_c}{N + 1} = \frac{u}{2(N + 1)} \in \left[\frac{1}{N + 1},\; \frac{N}{N + 1}\right] \subset (0, 1),$$

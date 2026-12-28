@@ -36,7 +36,7 @@ To guarantee immunity to extreme scales (`2^±400`) without introducing rounding
 ### 2.2 Scale-Optimal Initialization & Dual-Metric KKT Stopping
 Setting $u_i = \sqrt{\hat{b}_i / \hat{Q}_{ii}}$ and $\hat{y}_i^{(0)} = u_i \sqrt{\hat{B}_{\text{sum}} / (u^\top \hat{Q} u)}$ satisfies the exact KKT system in `0` iterations for every diagonal $Q$. If $u^\top \hat{Q} u \le 10^{-30} \hat{B}_{\text{sum}}$, $Q$ vanishes on the positive orthant and immediately returns `SoError::SingularMatrix`.
 
-Convergence tracks `max_kkt_error = max(r_raw, r_share, r_rel)`, where $r_{\text{rel}}$ subtracts the physical IEEE-754 row dot-product rounding floor $16 n \varepsilon_{\text{mach}} \hat{y}_i \sum_j |\hat{Q}_{ij}| \hat{y}_j$ before normalizing by $\hat{b}_i$ (preserving full componentwise accuracy on tiny-$\hat{b}_i$ coordinates while avoiding false non-convergence under off-diagonal sign cancellation):
+Convergence tracks `max_kkt_error = max(r_raw, r_share, r_rel)`, where $r_{\text{rel}}$ subtracts the physical IEEE-754 row dot-product rounding floor $16 n \varepsilon_{\text{mach}} \hat{y}_i \sum_j |\hat{Q}_{ij}| \hat{y}_j$ before normalizing by $\hat{b}_i$ (preserving full componentwise accuracy on tiny $\hat{b}_i$ coordinates while avoiding false non-convergence under off-diagonal sign cancellation):
 $$r_{\text{raw}}(\hat{y}) = \max_{i=1}^n \frac{|\hat{y}_i (\hat{Q}\hat{y})_i - \hat{b}_i|}{\hat{B}_{\text{sum}}}, \qquad r_{\text{share}}(\hat{y}) = \max_{i=1}^n \left|\frac{\hat{y}_i (\hat{Q}\hat{y})_i}{\hat{y}^\top \hat{Q}\hat{y}} - \frac{\hat{b}_i}{\hat{B}_{\text{sum}}}\right|, \qquad r_{\text{rel}}(\hat{y}) = \max_{i=1}^n \frac{\max\bigl(0,\; |\hat{y}_i (\hat{Q}\hat{y})_i - \hat{b}_i| - 16 n \varepsilon_{\text{mach}} \hat{y}_i \sum_j |\hat{Q}_{ij}| \hat{y}_j\bigr)}{\hat{b}_i}.$$
 
 ### 2.3 Phase 1 — Spinu (2013) Self-Concordant Damped Newton
@@ -59,7 +59,7 @@ When `max_newton_iter > 0`, a single damped Newton acceleration step is attempte
 
 - **Phase 1 (Newton):** Typically `4–8` Cholesky-Newton steps ($O(n^3)$ per step) with quadratic tail convergence.
 - **Phase 2 (CCD):** $O(n^2)$ per sweep via contiguous column `axpy`.
-- **Memory & Allocations:** $O(n^2)$ pre-allocated working storage (`q_hat`, `h_mat`, and `6` length-$n$ scratch vectors) with `0` heap allocations inside either solver loop.
+- **Memory & Allocations:** $O(n^2)$ pre-allocated working storage (`q_hat`, `h_mat`, and `6` length-*n* scratch vectors) with `0` heap allocations inside either solver loop.
 
 ---
 

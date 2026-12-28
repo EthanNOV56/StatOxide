@@ -76,7 +76,7 @@ Thus $\mathrm{Var}(\Delta)$ includes $-2\mathrm{Cov}(a,b)$. Two disjoint subsets
 
 ### Inference
 
-For $0<\alpha<1$, use $z=-\Phi^{-1}(\alpha/2)$ and $\hat h\pm z\Vert d\Vert_2$ with unit or cluster sums as appropriate. Use the lower-tail quantile to avoid cancellation. For a two-sided point null $h_0$, use $2\,\mathrm{SF}(|\hat h-h_0|/\mathrm{SE})$. These are pointwise first-order normal approximations. Report the reference law and the lack of finite-sample correction. A standard error matching a model's HC0 does not imply equality to its Student-$t$ interval.
+For $0<\alpha<1$, use $z=-\Phi^{-1}(\alpha/2)$ and $\hat h\pm z\Vert d\Vert_2$ with unit or cluster sums as appropriate. Use the lower-tail quantile to avoid cancellation. For a two-sided point null $h_0$, use $2\,\mathrm{SF}(|\hat h-h_0|/\mathrm{SE})$. These are pointwise first-order normal approximations. Report the reference law and the lack of finite-sample correction. A standard error matching a model's HC0 does not imply equality to its Student-*t* interval.
 
 ## 3. Complexity and memory
 
@@ -264,7 +264,7 @@ Evaluating two counterfactual designs $X_E^{(1)}$ ($t \leftarrow 1$) and $X_E^{(
 
 #### Two-layer CR0 contract, tolerances & Monte Carlo coverage gate
 
-`LogitStage` reuses `StageCr0State` on $\widetilde{X}_{\text{eq}} = W_F^{1/2}\check{X}_F$ with the dynamic QR leverage pre-screen (`used_qr_fallback = true`), checking direction-wise Fisher-linearized leave-one-cluster-out estimability $g_{\text{scaled}} \in \mathrm{row}(\widetilde{X}_{\text{eq},-c})$ with zero per-cluster refits. Nonlinear combinatorial cluster-drop outcome separation at moderate weighted leverage ($\ell_c^W \ll 1$) and small-$G$ normal-approximation corrections remain explicitly outside first-order CR0 scope.
+`LogitStage` reuses `StageCr0State` on $\widetilde{X}_{\text{eq}} = W_F^{1/2}\check{X}_F$ with the dynamic QR leverage pre-screen (`used_qr_fallback = true`), checking direction-wise Fisher-linearized leave-one-cluster-out estimability $g_{\text{scaled}} \in \mathrm{row}(\widetilde{X}_{\text{eq},-c})$ with zero per-cluster refits. Nonlinear combinatorial cluster-drop outcome separation at moderate weighted leverage ($\ell_c^W \ll 1$) and small-*G* normal-approximation corrections remain explicitly outside first-order CR0 scope.
 
 | Check | Tolerance / Expected Outcome |
 | :--- | :--- |

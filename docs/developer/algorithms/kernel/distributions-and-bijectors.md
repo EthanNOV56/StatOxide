@@ -26,21 +26,21 @@ Throughout, $F(x) = P(X \le x)$ denotes the CDF, $\bar{F}(x) = P(X > x)$ the sur
 2. **Inverse Gaussian (Wald) Large $2\lambda/\mu$ Stability:**
    With $a = \sqrt{\lambda/x}(x/\mu - 1)$, $b = -\sqrt{\lambda/x}(x/\mu + 1)$, and $c = 2\lambda/\mu$, note the exact cancellation identity $c - b^2/2 = -a^2/2$. Evaluating the second term as $c + \ln\Phi(b)$ via `so_special::log_ndtr` avoids $e^c \to \infty$ overflow even when $c > 10^6$, yielding
    $$\ln F(x) = \mathrm{logaddexp}(\ln\Phi(a),\ c + \ln\Phi(b)), \qquad \ln \bar{F}(x) = \mathrm{logsubexp}(\ln\bar{\Phi}(a),\ c + \ln\Phi(b))\ (a \ge 0).$$
-3. **Noncentral-$t$ Strictly Positive Density Integral:**
+3. **Noncentral-*t* Strictly Positive Density Integral:**
    Writing $T = (Z + \delta)/\sqrt{V/\nu}$ with $V = t^2$ and completing the square in $t$ ($a = 1 + x^2/\nu$, $b = x\delta / \sqrt{\nu + x^2}$, $u = \sqrt{a}\,t$) yields
    $$f(x; \nu, \delta) = \frac{2^{1 - \nu/2}}{\sqrt{2\pi\nu}\,\Gamma(\nu/2)} a^{-(\nu+1)/2} \exp\!\left(-\frac{\delta^2\nu}{2(\nu + x^2)}\right) \int_0^\infty u^\nu e^{-\frac{1}{2}(u - b)^2}\,du.$$
    Shifting the strictly positive integrand by its exact log-mode $u^* = \frac{b + \sqrt{b^2 + 4\nu}}{2}$ produces peak height $1.0$ with Gaussian decay, converging to 14 digits via two Gauss-Kronrod panels without alternating-sign cancellation or underflow.
-4. **Noncentral-$F$ & Skellam Tail Identities:**
+4. **Noncentral-*F* & Skellam Tail Identities:**
    - `NoncentralF::log_pdf` and upper-tail `sf` expand their Poisson-Beta mixtures bidirectionally around the exact saddlepoint mode $j^*$, keeping every term strictly positive.
    - `Skellam` maps exact CDF/SF to Johnson's (1959) noncentral $\chi^2$ identity: for $k < 0$, $F(k) = F_{\chi'^2}(2\mu_2; -2k, 2\mu_1)$; for $k \ge 0$, $\bar{F}(k) = F_{\chi'^2}(2\mu_1; 2(k+1), 2\mu_2)$, eliminating all summation and upper-tail cancellation.
 5. **Safeguarded Bracketed Newton-Bisection:**
    Distributions without closed-form inverses (`NoncentralT`, `NoncentralChiSquared`, `NoncentralF`, `SkewNormal`, `InverseGaussian`, `VonMises`) invert $F(x) = p$ and $\bar{F}(x) = q$ directly via separate increasing (`invert_cdf_bracketed`) and decreasing (`invert_sf_bracketed`) safeguarded Newton-bisection solvers, preserving relative accuracy in tiny upper tails.
 
-### 2.2 Financial Volatility Innovations: Hansen (1994) Skew-$t$ & GED
+### 2.2 Financial Volatility Innovations: Hansen (1994) Skew-*t* & GED
 
-For $\nu > 2$ and $\lambda \in (-1, 1)$, Hansen's unit-variance skewed-$t$ defines
+For $\nu > 2$ and $\lambda \in (-1, 1)$, Hansen's unit-variance skewed-*t* defines
 $$c = \frac{\Gamma((\nu + 1)/2)}{\sqrt{\pi(\nu - 2)}\,\Gamma(\nu/2)}, \qquad a = 4\lambda c\frac{\nu - 2}{\nu - 1}, \qquad b = \sqrt{1 + 3\lambda^2 - a^2}.$$
-Under the piecewise change of variable $t = \sqrt{\frac{\nu}{\nu - 2}} \frac{bz + a}{1 \pm \lambda}$, the density reduces exactly to $(1 - \lambda) f_{t_\nu}(t)\,dt$ for $z < -a/b$ (total mass $\frac{1-\lambda}{2}$) and $(1 + \lambda) f_{t_\nu}(t)\,dt$ for $z \ge -a/b$ (total mass $\frac{1+\lambda}{2}$). This gives exact closed-form CDF, SF, PPF, ISF, $O(1)$ half-$t$ sampling, Jondeau-Rockinger skewness/kurtosis, and closed-form differential entropy
+Under the piecewise change of variable $t = \sqrt{\frac{\nu}{\nu - 2}} \frac{bz + a}{1 \pm \lambda}$, the density reduces exactly to $(1 - \lambda) f_{t_\nu}(t)\,dt$ for $z < -a/b$ (total mass $\frac{1-\lambda}{2}$) and $(1 + \lambda) f_{t_\nu}(t)\,dt$ for $z \ge -a/b$ (total mass $\frac{1+\lambda}{2}$). This gives exact closed-form CDF, SF, PPF, ISF, $O(1)$ half-*t* sampling, Jondeau-Rockinger skewness/kurtosis, and closed-form differential entropy
 $$h(Z) = -\ln(bc) + \frac{\nu + 1}{2}\Bigl(\psi\!\left(\tfrac{\nu+1}{2}\right) - \psi\!\left(\tfrac{\nu}{2}\right)\Bigr).$$
 
 ### 2.3 Continuous EVT Limits ($\xi \to 0$)
@@ -95,8 +95,8 @@ achieving $< 10^{-25}$ seam error across $\xi = 0$. For GEV skewness and excess 
 ## 4. Edge Cases & Degeneracies
 
 - **Non-finite / out-of-support queries:** All univariate methods propagate `NaN` consistently and return $-\infty$ for `log_pdf`/`log_pmf` outside support, `0.0`/`1.0` for `cdf`/`sf` beyond support bounds, and explicit support endpoints at $p \in \{0, 1\}$.
-- **Boundary density singularities:** Gamma, Chi-Squared, Fisher-$F$, Beta, BetaPrime, Weibull, LogLogistic, and GeneralizedGamma distinguish shape $< 1$ ($+\infty$), $= 1$ (exact finite boundary density), and $> 1$ ($-\infty$) at $x = 0$ (and $x = 1$ for Beta).
-- **Non-existent moments:** Heavy-tailed regimes (Cauchy, Student-$t$ $\nu \le k$, InverseGamma $\alpha \le k$, Pareto $\alpha \le k$, GEV $\xi \ge 1/k$, GPD $\xi \ge 1/k$, Zipf $a \le k+1$, InverseWishart $\nu \le d + 1$ / $d + 3$) explicitly return `None` rather than silent `NaN` or `inf`.
+- **Boundary density singularities:** Gamma, Chi-Squared, Fisher-*F*, Beta, BetaPrime, Weibull, LogLogistic, and GeneralizedGamma distinguish shape $< 1$ ($+\infty$), $= 1$ (exact finite boundary density), and $> 1$ ($-\infty$) at $x = 0$ (and $x = 1$ for Beta).
+- **Non-existent moments:** Heavy-tailed regimes (Cauchy, Student-*t* $\nu \le k$, InverseGamma $\alpha \le k$, Pareto $\alpha \le k$, GEV $\xi \ge 1/k$, GPD $\xi \ge 1/k$, Zipf $a \le k+1$, InverseWishart $\nu \le d + 1$ / $d + 3$) explicitly return `None` rather than silent `NaN` or `inf`.
 - **Non-SPD or invalid matrix inputs:** Matrix-variate `log_pdf_mat` validates shape and finiteness (returning `Err` on misuse) and returns `Ok(f64::NEG_INFINITY)` cleanly when a finite matrix lies outside the SPD / correlation / lower-triangular support.
 
 ---

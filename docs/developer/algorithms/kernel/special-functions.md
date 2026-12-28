@@ -95,16 +95,16 @@ For Poisson-weighted mixtures $F = \sum_{k=0}^\infty w_k(\lambda)\,G_k(y)$, star
 
 - **Noncentral $\chi^2$ ($a = \mathrm{df}/2$, $m = \lambda/2$, $y = x/2$):** $k^*(a + k^*) = m y \implies k^* = \frac{-a + \sqrt{a^2 + 4my}}{2}$ (notice $k^* = m$ identically at the mean $y = a + m$). Lower tail ($y \le a + m$) sums $P(a + k, y)$ directly; upper tail ($y > a + m$) sums $Q(a + k, y)$ directly.
 - **Noncentral $F$ ($a = \mathrm{df}_1/2$, $b = \mathrm{df}_2/2$, $m = \lambda/2$, $y = \frac{\mathrm{df}_1 x}{\mathrm{df}_1 x + \mathrm{df}_2}$):** $k^2 + (a - my)k - my(a + b - 1) = 0$.
-- **Noncentral Student-$t$:** Split cleanly across all four $(x, \delta)$ quadrants:
+- **Noncentral Student-*t*:** Split cleanly across all four $(x, \delta)$ quadrants:
   - Quadrants 1 ($x > 0, \delta > 0$) & 3 ($x < 0, \delta < 0$): All-positive saddlepoint-centered bidirectional Poisson-Beta series with $j^* = \frac{\lambda y + \sqrt{(\lambda y)^2 + 4\lambda y b}}{2}$ ($\lambda = \delta^2/2$, $y = x^2/(x^2 + \mathrm{df})$).
   - Quadrant 2 ($x < 0, \delta > 0$): Strictly positive unimodal integral $\int_0^\infty \Phi(-\delta - |x|t/\sqrt{\mathrm{df}})\,f_\chi(t; \mathrm{df})\,dt$ evaluated via `quad_adaptive` (with substitution $t = u^{1/\mathrm{df}}$ when $\mathrm{df} < 1$), eliminating the catastrophic alternating-sign cancellation of AS 243 when $x$ and $\delta$ have opposite signs. Quadrant 4 ($x > 0, \delta < 0$) uses exact symmetry $1 - F_{\mathrm{Q2}}(-x; \mathrm{df}, -\delta)$.
-- **Hypergeometric ${}_1F_1$ & ${}_2F_1$:** `hyp1f1` handles terminating polynomials ($a \in \mathbb{Z}_{\le 0}$), Kummer's transformation for $-45 \le z < 0$, and direct large-$|z|$ asymptotic expansions for $z < -45$ (avoiding $0 \cdot \infty$ in Kummer's transform) and $z > 60$. `hyp2f1` maps all $z \in (-\infty, 1)$ into $|w| \le 0.5$ via Pfaff's transformation ($z < -0.5$, passing $u = 1/(1 - z)$ directly for $z < -1$) and Euler's $1 - z$ reflection ($0.5 < z < 1$) with exact A&S 15.3.10–15.3.11 logarithmic digamma handling at integer $c - a - b$.
+- **Hypergeometric ${}_1F_1$ & ${}_2F_1$:** `hyp1f1` handles terminating polynomials ($a \in \mathbb{Z}_{\le 0}$), Kummer's transformation for $-45 \le z < 0$, and direct large $|z|$ asymptotic expansions for $z < -45$ (avoiding $0 \cdot \infty$ in Kummer's transform) and $z > 60$. `hyp2f1` maps all $z \in (-\infty, 1)$ into $|w| \le 0.5$ via Pfaff's transformation ($z < -0.5$, passing $u = 1/(1 - z)$ directly for $z < -1$) and Euler's $1 - z$ reflection ($0.5 < z < 1$) with exact A&S 15.3.10–15.3.11 logarithmic digamma handling at integer $c - a - b$.
 
 ### 2.7 Quadrature & Arbitrary-Length FFT
 
 - **Gauss-Legendre & Gauss-Hermite:** Newton-Raphson on three-term recurrences from Tricomi / Abramowitz-Stegun asymptotic guesses. Gauss-Hermite uses orthonormalized $\tilde{H}_k(x) = \pi^{-1/4}(2^k k!)^{-1/2} H_k(x)$ so high orders ($n > 100$) never overflow $n!$.
 - **Adaptive G7-K15 (`quad_adaptive`):** QUADPACK `dqk15` open rule with rescaled oscillation error estimate `resasc * (200 * err / resasc)^1.5`, binary-heap panel priority queue ordered via `f64::total_cmp`, Neumaier final panel summation, and QUADPACK rational transformations for semi-infinite/infinite domains.
-- **FFT & Autocovariance (`fft`):** Iterative radix-2 Cooley-Tukey for $n = 2^m$ (exact per-stage `sin_cos` twiddles, zero phase drift) and Bluestein's chirp-z transform for arbitrary $n$ using `((k as u128) * (k as u128)) % (2 * n as u128)` before multiplying by $-\pi/n$ so quadratic phase angles retain full 53-bit precision even for large $n$. `rfft` uses length-$n/2$ complex packing for even $n$. `autocovariance_fft` centers with `NeumaierSum`, zero-pads to $M = \mathrm{next\_pow2}(2n - 1)$, and computes $\mathrm{IFFT}(|\mathrm{FFT}(y)|^2)/n$.
+- **FFT & Autocovariance (`fft`):** Iterative radix-2 Cooley-Tukey for $n = 2^m$ (exact per-stage `sin_cos` twiddles, zero phase drift) and Bluestein's chirp-z transform for arbitrary $n$ using `((k as u128) * (k as u128)) % (2 * n as u128)` before multiplying by $-\pi/n$ so quadratic phase angles retain full 53-bit precision even for large $n$. `rfft` uses length $n/2$ complex packing for even $n$. `autocovariance_fft` centers with `NeumaierSum`, zero-pads to $M = \mathrm{next\_pow2}(2n - 1)$, and computes $\mathrm{IFFT}(|\mathrm{FFT}(y)|^2)/n$.
 
 ---
 
@@ -112,7 +112,7 @@ For Poisson-weighted mixtures $F = \sum_{k=0}^\infty w_k(\lambda)\,G_k(y)$, star
 
 | Routine Family | Time Complexity | Heap Allocations |
 | :--- | :--- | :--- |
-| Scalar special functions (`gamma`, `beta`, `erf`, `bessel`, `noncentral`) | $O(1)$ typical (5–60 iterations; Temme $O(1)$ for large $a$) | **Zero** (except `polygamma` negative-$x$ reflection polynomial $O(n)$ and `nct_cdf` Q2/Q4 adaptive heap) |
+| Scalar special functions (`gamma`, `beta`, `erf`, `bessel`, `noncentral`) | $O(1)$ typical (5–60 iterations; Temme $O(1)$ for large $a$) | **Zero** (except `polygamma` negative-*x* reflection polynomial $O(n)$ and `nct_cdf` Q2/Q4 adaptive heap) |
 | `NeumaierSum`, `logsumexp`, `logaddexp`, `logsubexp`, `softplus`, `logit`, `expit` | $O(n)$ for `logsumexp`, $O(1)$ scalar | **Zero** |
 | `gauss_legendre_nodes_weights(n)`, `gauss_hermite_nodes_weights(n)` | $O(n^2)$ (typically $n \le 128$) | $O(n)$ output vectors |
 | `quad_adaptive(..., max_subdivisions = K)` | $O(K \log K)$ panel management + $15(2K - 1)$ function evals | $O(K)$ binary heap |

@@ -125,7 +125,7 @@ Verification tolerances follow [Verification & Oracles](../../architecture/verif
 | `minimize_lbfgs_b` | Box-constrained quadratic & constrained Rosenbrock with active lower/upper faces (`scipy.optimize.minimize(method='L-BFGS-B')`) | $\le 10^{-10}$ KKT projected gradient & parameters |
 | `minimize_levenberg_marquardt` | Exponential decay nonlinear least squares (`scipy.optimize.least_squares(method='lm')`) | $\le 10^{-10}$ parameter recovery |
 | `solve_irls` | Logistic & exposure-offset Poisson GLMs (R `stats::glm.fit`, `statsmodels.GLM`) | $\le 10^{-11}$ exact score $\|X^\top (y - \mu)\|_\infty$ |
-| `solve_elastic_net_cd`, `solve_elastic_net_path` | Correlated ElasticNet single-$\lambda$ & warm-start path (R `glmnet`) | $\le 10^{-10}$ exact subgradient KKT violation |
+| `solve_elastic_net_cd`, `solve_elastic_net_path` | Correlated ElasticNet single $\lambda$ & warm-start path (R `glmnet`) | $\le 10^{-10}$ exact subgradient KKT violation |
 | `minimize_fista`, `project_simplex` | Boundary-active simplex-constrained quadratic | $\le 10^{-9}$ parameter & simplex sum $\le 10^{-13}$ |
 | `solve_lp`, `solve_quantile_lp`, `solve_qp` | Textbook LP, Quantile Regression (`quantreg::rq`, `statsmodels.QuantReg`), Synthetic Control simplex QP (`CVXPY`/`Clarabel`) | $\le 10^{-10}$ primal, dual & complementarity KKT residuals |
 

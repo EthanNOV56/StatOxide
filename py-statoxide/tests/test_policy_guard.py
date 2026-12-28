@@ -499,3 +499,52 @@ $$
     # Both inline (line 1) and multi-line display (line 7) `\operatorname` occurrences are caught.
     assert "bad.md:1:" in joined
     assert "bad.md:7:" in joined
+
+
+def test_markdown_math_enforces_cmark_gfm_boundaries_inner_space_and_extra_macros(
+    tmp_path: Path,
+) -> None:
+    good = tmp_path / "good.md"
+    good.write_text(
+        """\
+# Valid cmark-gfm Inline Math Boundaries
+
+- Start of line:
+$K$-sample test and $x$-axis.
+- Allowed opening boundaries: ($x=1$), [$x$], {$x$}, "$x$", '$x$', **$O(n)$**, *$t$*.
+- Allowed closing punctuation: $x$, $x$. $x$; $x$: $x$? $x$! $x$-test ($x$) [$x$] **$x$**.
+- Fractions, matrix scales, and pairs: $1/N$, $0.7 I$, $0, 1$, $1, \\dots, n$.
+- Standalone currency and mixed currency + math: between $100 and $200 per unit; costs $100 for $x$ units.
+
+| Col | Math |
+| :--- | :--- |
+| Quoted | |$x$| |
+""",
+        encoding="utf-8",
+    )
+    assert cp.check_markdown_math(tmp_path).passed
+
+    bad = tmp_path / "bad.md"
+    bad.write_text(
+        """\
+- Hyphen before open: Skew-$t$ and adaptive-$\\rho$
+- Slash before open: Yates/$G$-test
+- Alphanumeric after close: Cholesky $d$D KDE
+- Digit after close: $(x)$5
+- Inner spaces: $ x$ and $y $ and $ z $ and ($ a$), ($b $)
+- Extra disallowed macros: $\\htmlId{id}{x}$, $\\unicode{x2014}$, $\\require{ams}$
+""",
+        encoding="utf-8",
+    )
+    res = cp.check_markdown_math(tmp_path)
+    assert not res.passed
+    joined = "\n".join(res.findings)
+    assert "good.md" not in joined
+    assert "bad.md:1: GFM math hazard [opening-dollar-boundary] `-`" in joined
+    assert "bad.md:2: GFM math hazard [opening-dollar-boundary] `/`" in joined
+    assert "bad.md:3: GFM math hazard [closing-dollar-boundary] `D`" in joined
+    assert "bad.md:4: GFM math hazard [closing-dollar-boundary] `5`" in joined
+    assert "bad.md:5: GFM math hazard [inner-space-dollar]" in joined
+    assert sum("bad.md:5: GFM math hazard [inner-space-dollar]" in f for f in res.findings) == 5
+    for macro in ("\\htmlId", "\\unicode", "\\require"):
+        assert f"[disallowed-macro] `{macro}`" in joined

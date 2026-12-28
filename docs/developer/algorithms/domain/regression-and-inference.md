@@ -31,7 +31,7 @@ In `OlsModel::fit` and `RollingOls`, columns are equilibrated beforehand by exac
 
 ### 2.1a Hybrid `DirectLeanQr` + Anchored `TwoStackQr` Rolling OLS & Givens-QR Recursive LS
 
-Normal-equation cumulative-sum and sliding Gram downdating ($G_{s+1} = G_s + x_{s+W} x_{s+W}^\top - x_s x_s^\top$) suffer irreversible post-outlier-exit cancellation ($O(\varepsilon_{\text{mach}} M^2)$ permanent noise after a magnitude-$M$ spike exits) and square $\kappa_2(X_w)$ inside active windows.
+Normal-equation cumulative-sum and sliding Gram downdating ($G_{s+1} = G_s + x_{s+W} x_{s+W}^\top - x_s x_s^\top$) suffer irreversible post-outlier-exit cancellation ($O(\varepsilon_{\text{mach}} M^2)$ permanent noise after a magnitude-*M* spike exits) and square $\kappa_2(X_w)$ inside active windows.
 
 - **Hybrid `RollingOls` (`DirectLeanQr` + Anchored `TwoStackQr`):**
   - For short windows $W \le W^*(p) := \max(20, 2 p)$, `DirectLeanQr` solves each window directly on a zero-copy view `x.subrows(start, W)` using a single pre-allocated scratch buffer and column-equilibrated `ColPivQrSolver` without computing discarded per-window diagnostics.

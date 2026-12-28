@@ -99,7 +99,7 @@ Enforced mechanically by [tools/policy.toml](../../../../tools/policy.toml):
 2. **Scale-Invariant Relative Rank Thresholds:** Both `ColPivQrSolver::factor(a, tol)` and `SvdSolver::{rank, solve_ls, pinv}(tol)` interpret `tol` as a **relative** threshold multiplied by $\max_i |R_{ii}|$ or $\sigma_{\max}$ respectively, defaulting to $\max(m, n) \cdot \varepsilon_{\text{mach}}$ when `tol` is `None`. Rank is invariant under nonzero scalar scaling $c A$.
 3. **Basic Pivoted vs. Minimum-Norm Rank-Deficient LS:**
    - `ColPivQrSolver::solve_ls` returns the **basic pivoted solution** (aliased dependent columns receive `0.0`, matching LINPACK `dqrdc2` and R `lm.fit`) while achieving the exact minimal residual $\|A x - b\|_2$. Its `xtx_pinv` returns the matching symmetric reflexive generalized inverse $\Pi \mathrm{diag}(R_{11}^{-1} R_{11}^{-\top}, 0) \Pi^\top$ without ever forming $X^\top X$.
-   - `SvdSolver::solve_ls` returns the **minimum-$\ell_2$-norm** solution $V \Sigma^+ U^\top b$, and `SvdSolver::pinv` returns the exact Moore–Penrose pseudoinverse $A^+$.
+   - `SvdSolver::solve_ls` returns the **minimum $\ell_2$-norm** solution $V \Sigma^+ U^\top b$, and `SvdSolver::pinv` returns the exact Moore–Penrose pseudoinverse $A^+$.
 4. **Eigenvalue Ordering, Equilibration & Bitwise Symmetry:**
    - `SymEigSolver` uses the symmetric part of its input, power-of-two working scales and ascending eigenvalue order. A non-finite or negative floor for `nearest_psd` is an error.
    - `SymEigSolver::effective_rank` normalizes eigenvalues before computing entropy and returns zero for the zero matrix. The result for a nonzero matrix is bounded by $[1,n]$.

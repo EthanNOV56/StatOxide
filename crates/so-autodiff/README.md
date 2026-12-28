@@ -96,7 +96,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | :--- | :--- | :--- |
 | **Forward AD** | `Dual`, `HyperDual`, `forward_grad`, `forward_hessian`, `forward_value_grad_hessian` | Low-dimensional custom MLEs, piecewise-smooth objectives (e.g., Huber loss), exact Hessian oracle checks |
 | **Compiled Reverse AD** | `GraphBuilder`, `Var`, `CompiledGraph`, `EvalWorkspace` | Medium-to-high-dimensional gradients in HMC/NUTS, ADVI, Pathfinder, L-BFGS-B, and `so-r2`-lowered R estimators |
-| **Matrix &amp; Fused Kernels** | `sym_cholesky_logdet`, `cholesky_logdet_and_quad`, `quad_form_inv_chol`, `normal_logpdf_sum`, `linear_normal_logpdf_sum`, `linear_bernoulli_logit_logpmf_sum` | Multivariate normal / LKJ / hierarchical models and large-$N$ GLM / Bayesian likelihoods without per-observation graph blow-up |
+| **Matrix &amp; Fused Kernels** | `sym_cholesky_logdet`, `cholesky_logdet_and_quad`, `quad_form_inv_chol`, `normal_logpdf_sum`, `linear_normal_logpdf_sum`, `linear_bernoulli_logit_logpmf_sum` | Multivariate normal / LKJ / hierarchical models and large-*N* GLM / Bayesian likelihoods without per-observation graph blow-up |
 | **Second-Order HVP** | `CompiledGraph::eval_hvp`, `CompiledGraph::eval_hessian` | Trust-Region Newton-CG, Laplace covariance inversion, Fisher information checks |
 | **Execution Backend** | `ComputeBackend`, `CpuBackend` | Zero-overhead CPU tape evaluation with clean backend isolation |
 

@@ -77,7 +77,7 @@ For any `Sample`-backed `ComposablePostStage` (`OlsStage`, `LogitStage`, `Prepar
    composed as `emp_est.try_add_upstream(&stage.pullback_param_gradient(&J_G)?)?`. Under `Uniform` weights, the empirical term equals $\frac{1}{n_G}(\psi_i(\hat{\theta}) - \bar{\psi}_G(\hat{\theta}))$.
 3. **Paired `ResamplingPlan` &amp; Bayesian `PosteriorDrawPlan`:**
    - Given `BootstrapJointEstimate` parameter draws $\theta^{*(b)}$ (and LOO/LOCO jackknife vectors $\theta^{(-u)}$) on a nominal `ResamplingPlan`, evaluate $\bar{\psi}_G(\theta^{*(b)})$ (fixed $X_G$ under `Conditional`, or plan-multiplicity weighted $\tilde{w}_i^{*(b)} \psi_i(\theta^{*(b)})$ under `Unconditional`) to emit `BootstrapEstimate` (exact paired BCa on `IidUnits`/`OneWayCluster`; automatic BCa refusal on `TimeBlock`/`PanelTimeBlock`).
-   - Given $(C, D)$ parameter draws $\theta^{(c, d)}$ on a nominal `PosteriorDrawPlan`, evaluate $\bar{\psi}_G(\theta^{(c, d)})$ to emit `PosteriorEstimate` (split-$\hat{R}$, Bulk/Tail ESS, MCSE, ETI/HDI, `EvidenceReport`).
+   - Given $(C, D)$ parameter draws $\theta^{(c, d)}$ on a nominal `PosteriorDrawPlan`, evaluate $\bar{\psi}_G(\theta^{(c, d)})$ to emit `PosteriorEstimate` (split $\hat{R}$, Bulk/Tail ESS, MCSE, ETI/HDI, `EvidenceReport`).
 
 #### 1.5 Nonlinear `hypotheses()` Engine &amp; TOST Equivalence
 

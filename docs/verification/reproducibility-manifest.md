@@ -234,7 +234,7 @@ The figures below describe earlier workloads and releases.
 | **Sorted Quantile** (`quantile_sorted`, $n = 2520$) | Cloning and re-sorting slice (`O(n log n)`) | Zero-allocation $O(1)$ boundary-checked slice indexing (R1–R9) | **`25.88 ns`** (1T, 0 allocs) |
 | **Direct Pearson Correlation** (`pearson_corr`, $n = 1000$) | Constructing `corr_matrix` or multi-pass allocations | Zero-allocation equilibrated single-pass slice kernel | **`0.864 µs`** (1T, 0 allocs) |
 | **Direct Slice HAC Mean Test** (`hac_mean_test`, $n = 252, L = 5$) | Building full `Sample` + OLS + HAC pipeline | Zero-allocation shared `hac_kernel_weight` slice test | **`1.438 µs`** (1T, 0 allocs) |
-| **Gram-Matrix ElasticNet CV** (5-fold × 20-$\lambda$, $p = 10$) | Refitting from raw $n \times p$ design matrix per fold | $O(p^2)$ equilibrated `GramSufficientStats` coordinate descent | **`0.1198 ms`** (1T) |
+| **Gram-Matrix ElasticNet CV** (5-fold × 20-λ, $p = 10$) | Refitting from raw $n \times p$ design matrix per fold | $O(p^2)$ equilibrated `GramSufficientStats` coordinate descent | **`0.1198 ms`** (1T) |
 | **Low-Rank Ledoit–Wolf Shrinkage** ($T = 250, N = 3000$) | Materializing $N \times N$ sample covariance (`~72 MB+`) | Dual-Gram `ledoit_wolf_cov_low_rank` (zero $N \times N$ matrix alloc) | **`12.27 ms`**, **~6.5 MB** peak RAM |
 | **Hannan–Rissanen ARMA** ($n = 252, p = 2, q = 1$) | Full state-space Kalman MLE iteration | Two-stage least-squares + Schur–Cohn stability check | **`36.58 µs`** (1T) |
 

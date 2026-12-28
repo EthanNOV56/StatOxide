@@ -137,7 +137,7 @@ Eight cross-domain external-rival benchmarks — one per major ecosystem rival �
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `panel.fit_fe_ols` 2-way FE + 2-way CL ($N=50\text{k}, p=10$) | `linearmodels.PanelOLS` | `29.516` | `120.037` | **4.07×** | `30.367` | `122.219` | **4.02×** | `4.22e-15` |
 | `panel.fit_iv` 2SLS + cluster ($N=50\text{k}, p=10, \ell=4$) | `linearmodels.IV2SLS` | `8.432` | `91.404` | **10.84×** | `11.534` | `98.434` | **8.53×** | `2.44e-15` |
-| `tsa.fit_garch` GARCH(1,1)-$t$ ($T=5\text{k}$) | `arch.arch_model` | `1.312` | `14.352` | **10.94×** | `1.316` | `14.395` | **10.94×** | `6.46e-05` |
+| `tsa.fit_garch` GARCH(1,1)-*t* ($T=5\text{k}$) | `arch.arch_model` | `1.312` | `14.352` | **10.94×** | `1.316` | `14.395` | **10.94×** | `6.46e-05` |
 | `tsa.fit_arima` ARMA(2,1) Kalman MLE ($T=2\text{k}$) | `statsmodels.SARIMAX` | `6.575` | `31.699` | **4.82×** | `6.876` | `31.415` | **4.57×** | `1.48e-07` |
 | `tsa.fit_var` VAR(4) + 12-step OIRF ($T=5\text{k}, K=5$) | `statsmodels.VAR` | `1.178` | `4.537` | **3.85×** | `1.166` | `4.245` | **3.64×** | `8.33e-16` |
 | `tsa.stl_decompose` ($T=10\text{k}$, period=12) | `statsmodels.STL` | `5.794` | `31.813` | **5.49×** | `5.736` | `33.460` | **5.83×** | `4.26e-14` |

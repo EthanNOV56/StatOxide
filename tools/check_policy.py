@@ -120,19 +120,20 @@ RE_MD_FENCE = re.compile(r"^\s*(?:>\s*)*(`{3,}|~{3,})(.*)$")
 RE_MD_INLINE_CODE = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1")
 RE_MD_ESCAPED_DOLLAR = re.compile(r"(?<!\\)((?:\\\\)*)\\\$")
 RE_MD_DISPLAY_MATH = re.compile(r"\$\$.*?\$\$")
-RE_MD_INLINE_MATH = re.compile(r"(?<!\$)\$(?!\$|\s)([^$\n]+?)(?<!\s)\$(?!\$)")
 RE_MD_LEADING_SUBSCRIPT = re.compile(r"(?<!\$)\$_")
 RE_MD_SLASH_DOLLAR = re.compile(r"\$/\$")
 RE_MD_UNESCAPED_PIPE = re.compile(r"(?<!\\)(?:\\\\)*\|")
 RE_MD_DISALLOWED_MACRO = re.compile(
     r"(?<!\\)(?:\\\\)*"
-    r"(\\(?:operatorname|DeclareMathOperator|newcommand|renewcommand|def|href|url|style|class))"
+    r"(\\(?:operatorname|DeclareMathOperator|newcommand|renewcommand|def|href|url|style|class"
+    r"|htmlId|unicode|require))"
     r"(?![A-Za-z])"
 )
 RE_MD_CURRENCY = re.compile(
     r"(?<![A-Za-z0-9_\\])\$\d[\d,]*(?:\.\d+)?(?:[KMBkmb])?"
-    r"(?=(?:\s+(?![+\-*/=<>^\\])|[,.;:!?)/]|$))"
+    r"(?=(?:\s+(?![+\-*/=<>^\\$])|[,.;:!?)/]|$))"
 )
+OPENING_DOLLAR_ALLOWED_PREV = frozenset(" \t([{\"'*>|")
 
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("private-key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
@@ -786,6 +787,18 @@ def _scan_disallowed_math_macros(spans: list[str], rel: str, lineno: int) -> lis
     return findings
 
 
+def _is_currency_dollar(line: str, idx: int) -> bool:
+    """Return True if `$` at `idx` starts a standalone currency literal rather than math."""
+    m = RE_MD_CURRENCY.match(line, idx)
+    if not m:
+        return False
+    next_dollar = line.find("$", idx + 1)
+    if next_dollar == -1:
+        return True
+    inner = line[idx + 1 : next_dollar]
+    return not inner or inner[0].isspace() or inner[-1].isspace()
+
+
 def scan_markdown_math(text: str, rel: str) -> list[str]:
     """Scan one Markdown file for GFM math rendering hazards."""
     findings: list[str] = []
@@ -805,7 +818,7 @@ def scan_markdown_math(text: str, rel: str) -> list[str]:
         if fence is not None:
             continue
 
-        line = RE_MD_INLINE_CODE.sub("", raw_line)
+        line = RE_MD_INLINE_CODE.sub(lambda m: "`" * len(m.group(0)), raw_line)
         line = RE_MD_ESCAPED_DOLLAR.sub(r"\1", line)
 
         is_table_row = raw_line.lstrip().startswith("|")
@@ -829,7 +842,7 @@ def scan_markdown_math(text: str, rel: str) -> list[str]:
                     r"(use `\mid`, `\|`, or `\lvert`/`\rvert`)"
                 )
 
-        no_dd = RE_MD_DISPLAY_MATH.sub("", line)
+        no_dd = RE_MD_DISPLAY_MATH.sub("\x00", line)
         if "$$" in no_dd:
             before_open, after_open = no_dd.split("$$", 1)
             in_display_math = True
@@ -848,25 +861,54 @@ def scan_markdown_math(text: str, rel: str) -> list[str]:
                 "boundaries (use `$a, b$` or `$a$ / $b$`)"
             )
 
-        for m_math in RE_MD_INLINE_MATH.finditer(no_dd):
-            math_spans.append(m_math.group(1))
-            if is_table_row and RE_MD_UNESCAPED_PIPE.search(m_math.group(1)):
+        open_idx: int | None = None
+        for idx, ch in enumerate(no_dd):
+            if ch != "$":
+                continue
+            if open_idx is None:
+                if _is_currency_dollar(no_dd, idx):
+                    continue
+                open_idx = idx
+                continue
+
+            span = no_dd[open_idx : idx + 1]
+            inner = no_dd[open_idx + 1 : idx]
+            math_spans.append(inner)
+
+            if not inner or inner[0].isspace() or inner[-1].isspace():
+                findings.append(
+                    f"{rel}:{lineno}: GFM math hazard [inner-space-dollar] whitespace inside "
+                    f"inline math `{span}` (remove spaces immediately inside `$...$`)"
+                )
+            if open_idx > 0 and no_dd[open_idx - 1] not in OPENING_DOLLAR_ALLOWED_PREV:
+                prev_ch = no_dd[open_idx - 1]
+                findings.append(
+                    f"{rel}:{lineno}: GFM math hazard [opening-dollar-boundary] `{prev_ch}` "
+                    f"immediately precedes opening `$` in `{span}` "
+                    "(use a space or prose italics instead of gluing `$` after punctuation/letters)"
+                )
+            if idx + 1 < len(no_dd) and no_dd[idx + 1].isascii() and no_dd[idx + 1].isalnum():
+                next_ch = no_dd[idx + 1]
+                findings.append(
+                    f"{rel}:{lineno}: GFM math hazard [closing-dollar-boundary] `{next_ch}` "
+                    f"immediately follows closing `$` in `{span}` "
+                    "(separate closing `$` from alphanumeric text with `-`, space, or italics)"
+                )
+            if is_table_row and RE_MD_UNESCAPED_PIPE.search(inner):
                 findings.append(
                     f"{rel}:{lineno}: GFM math hazard [table-pipe] unescaped `|` inside "
-                    f"inline math `{m_math.group(0)}` on table row "
+                    f"inline math `{span}` on table row "
                     r"(use `\mid`, `\|`, or `\lvert`/`\rvert`)"
                 )
+            open_idx = None
 
         findings.extend(_scan_disallowed_math_macros(math_spans, rel, lineno))
 
-        if no_dd.count("$") % 2 == 1:
-            rem = RE_MD_INLINE_MATH.sub("", no_dd)
-            rem = RE_MD_CURRENCY.sub("", rem)
-            if rem.count("$") % 2 == 1:
-                findings.append(
-                    f"{rel}:{lineno}: GFM math hazard [unbalanced-dollar] odd number of "
-                    "unescaped `$` delimiters on line"
-                )
+        if open_idx is not None:
+            findings.append(
+                f"{rel}:{lineno}: GFM math hazard [unbalanced-dollar] odd number of "
+                "unescaped `$` delimiters on line"
+            )
 
     return findings
 

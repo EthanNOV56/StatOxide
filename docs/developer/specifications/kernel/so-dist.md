@@ -21,7 +21,7 @@
 3. **33 Continuous Distributions (`continuous`):**
    - Core & Location-Scale: `Normal`, `LogNormal`, `HalfNormal`, `TruncatedNormal`, `StudentT`, `NoncentralT`, `Cauchy`, `Laplace`, `Logistic`, `Uniform`.
    - Gamma / Beta / Sampling: `Exponential`, `Gamma` (shape-rate + `from_shape_scale`), `InverseGamma`, `ChiSquared`, `NoncentralChiSquared`, `FisherF`, `NoncentralF`, `Beta`, `BetaPrime`.
-   - Financial & Volatility (`arch`): `SkewNormal`, `HansenSkewT` (Hansen 1994 unit-variance skewed-$t$), `GeneralizedError` (GED + `unit_variance`).
+   - Financial & Volatility (`arch`): `SkewNormal`, `HansenSkewT` (Hansen 1994 unit-variance skewed-*t*), `GeneralizedError` (GED + `unit_variance`).
    - Survival & Reliability (`lifelines`): `Weibull`, `LogLogistic` (Fisk), `InverseGaussian` (Wald), `Gompertz`, `GeneralizedGamma` (Stacy + `from_scipy`), `Rayleigh`.
    - Extreme Value Theory (`EVT`): `Gumbel`, `GeneralizedExtremeValue` (GEV with continuous $\xi \to 0$ limit), `GeneralizedPareto` (GPD with continuous $\xi \to 0$ limit), `Pareto`.
    - Circular / Specialty: `VonMises`.
@@ -95,15 +95,15 @@ Enforced mechanically by [tools/policy.toml](../../../../tools/policy.toml):
    - Normal/LogNormal/HalfNormal use `erfc`/`erfcinv`/`log_norm_sf`/`norm_isf`.
    - `TruncatedNormal` normalizes via `logsubexp` on matching tail logs; `InverseGaussian` uses `logsubexp(log_norm_sf(a), 2*lambda/mu + log_ndtr(b))` so $2\lambda/\mu \gg 700$ never overflows.
    - `NoncentralT` exploits exact symmetry $\bar{F}(x; \nu, \delta) = F(-x; \nu, -\delta)$; `SkewNormal` exploits $\bar{F}(z; \alpha) = F(-z; -\alpha)$ plus compressed-tail quadrature; `NoncentralF` uses a saddlepoint-centered positive `betaincc` mixture; `Skellam` maps both tails to exact `nchisq_cdf`/`nchisq_sf`.
-2. **Exact Continuous EVT Limits:** `GeneralizedExtremeValue` and `GeneralizedPareto` evaluate $\ln(1 + \xi z)/\xi$ and $(e^{\xi y} - 1)/\xi$ through order-5 Taylor expansions around $\xi = 0$, and GEV computes small-$|\xi|$ central moments via cancellation-free $\text{Exp}(1)$ quadrature.
-3. **Deterministic Exact Sampling:** Every sampler draws strictly from `&mut SoRng` without external RNG state: Marsaglia-Tsang Gamma (+ log-space tiny-$\alpha$ Beta/Dirichlet), Knuth + Hörmann PTRD Poisson, waiting-time + Devroye $O(\log\log n)$ Beta order-statistic Binomial, Michael-Schucany-Haas Vieta InverseGaussian, Best-Fisher VonMises, Devroye Zipf, Benson-Friel exact CMP, Bartlett Wishart, inverse-free InverseWishart, and $O(d^2)$ LKJ row-ball Beta-sphere Cholesky sampling.
+2. **Exact Continuous EVT Limits:** `GeneralizedExtremeValue` and `GeneralizedPareto` evaluate $\ln(1 + \xi z)/\xi$ and $(e^{\xi y} - 1)/\xi$ through order-5 Taylor expansions around $\xi = 0$, and GEV computes small $|\xi|$ central moments via cancellation-free $\text{Exp}(1)$ quadrature.
+3. **Deterministic Exact Sampling:** Every sampler draws strictly from `&mut SoRng` without external RNG state: Marsaglia-Tsang Gamma (+ log-space tiny $\alpha$ Beta/Dirichlet), Knuth + Hörmann PTRD Poisson, waiting-time + Devroye $O(\log\log n)$ Beta order-statistic Binomial, Michael-Schucany-Haas Vieta InverseGaussian, Best-Fisher VonMises, Devroye Zipf, Benson-Friel exact CMP, Bartlett Wishart, inverse-free InverseWishart, and $O(d^2)$ LKJ row-ball Beta-sphere Cholesky sampling.
 4. **Exact Change-of-Variables Bijectors & AD Parity:** Every `Bijector` produces exact analytic $\ln |\det J_T(z)|$ matching numerical Jacobians and lowers smoothly into `so_autodiff::GraphBuilder` (using $C^\infty$ $\ln\mathrm{sech}(z) = \ln 2 - z - \mathrm{softplus}(-2z)$ for `CholeskyCorr`). Detailed derivations live in [Distributions & Bijectors Algorithm Note](../../algorithms/kernel/distributions-and-bijectors.md).
 
 ---
 
 ## 4. Surface Exposure Contract
 
-- **Kernel & Domain Consumers:** `so-stats` (hypothesis tests & p-values), `so-reg` (GLM/NB2/ZIP/ZINB/Tobit/Probit/BetaReg), `so-tsa` (GARCH Hansen Skew-$t$ and GED innovations), `so-survival` (Weibull/LogLogistic/Gompertz/GeneralizedGamma/InverseGaussian AFT), `so-multivar` (copulas, GEV/GPD EVT, multivariate models), and `so-bayes` (priors, bijectors, and compiled AD log-posterior graphs).
+- **Kernel & Domain Consumers:** `so-stats` (hypothesis tests & p-values), `so-reg` (GLM/NB2/ZIP/ZINB/Tobit/Probit/BetaReg), `so-tsa` (GARCH Hansen Skew-*t* and GED innovations), `so-survival` (Weibull/LogLogistic/Gompertz/GeneralizedGamma/InverseGaussian AFT), `so-multivar` (copulas, GEV/GPD EVT, multivariate models), and `so-bayes` (priors, bijectors, and compiled AD log-posterior graphs).
 - **Rust Umbrella (`statoxide`):** Re-exported as `statoxide::dist` behind the `dist` Cargo feature (included in `kernel` and default `full`), with traits, `Bijector`, and high-frequency distributions in `statoxide::prelude`.
 - **Python Facade (`so-py`):** Shipped as `statoxide.dist` (`so.dist`), exposing `eval_continuous`, `eval_discrete`, `eval_multivariate`, `sample_continuous`, `sample_discrete`, `sample_multivariate`, `bijector_forward`, `bijector_inverse`, and `lkj_log_normalizer` across all 55 distributions and 9 bijectors with zero duplicated statistical math.
 

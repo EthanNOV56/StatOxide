@@ -65,7 +65,7 @@
 
 - `SoError::NonFiniteInput` — Any `NaN`/`Inf` in observed data, fixed hyperparameters, initial coordinates, or diagnostic inputs.
 - `SoError::DimensionMismatch` — Mismatched design-matrix dimensions, observation lengths, chain lengths, or comparison model observation counts.
-- `SoError::InsufficientObservations` — Empty observations, fewer than 4 draws for split-$\hat{R}$ / ESS, or fewer than 5 weights for PSIS tail smoothing.
+- `SoError::InsufficientObservations` — Empty observations, fewer than 4 draws for split $\hat{R}$ / ESS, or fewer than 5 weights for PSIS tail smoothing.
 - `SoError::InvalidInput` — Empty model at `compile()`, invalid scale/rate/probability parameters, invalid `target_accept`, `max_treedepth`, or SMC `ess_threshold`.
 - `SoError::NumericalInstability` — Failure to locate a finite initial point, non-finite leapfrog/gradient states, or insufficient finite Pathfinder importance candidates.
 - `SoError::ConvergenceFailure` — SMC failing to reach $\beta = 1$ within `max_stages`.

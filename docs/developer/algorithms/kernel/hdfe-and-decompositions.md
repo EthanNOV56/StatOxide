@@ -76,7 +76,7 @@ $r=b-Ax$ with exact fallback for extreme exponents. Its `solve_refined_into`
 reuses the factor to solve $LL^\top\delta=r$ and update $x$. It stops at
 zero residual or when the correction is within machine epsilon relative to
 the updated infinity norm. Persistent corrections after four steps return
-a convergence error. Each step costs $O(nb)$ with two reusable length-$n$
+a convergence error. Each step costs $O(nb)$ with two reusable length-*n*
 workspace vectors. Unflagged systems use the ordinary solve.
 
 ### 2.4 Multi-Way Weighted HDFE: Singleton Pruning, Absorbed DOF & CG Acceleration

@@ -26,7 +26,7 @@ $$\text{subject to} \quad l_{b,i} \le x_i \le u_{b,i} \;\;(i = 1, \dots, N), \qq
    - $d_{Q,i} = 0$: if $c_i + \lambda_i < 0$ and $u_{b,i} = +\infty$ (or $c_i - \lambda_i > 0$ and $l_{b,i} = -\infty$), immediately return `OptimStatus::DualInfeasible`; otherwise clamp to the optimal endpoint or $x_{0,i}$.
 
 ### 2.2 0-ULP Dyadic Ruiz Equilibration
-To preserve low-rank-plus-diagonal structure, coordinate separability of the box+$L_1$ block, and exact bitwise equality on tight equality rows ($l_{A,r} = u_{A,r}$), all scaling factors are exact integer powers of two:
+To preserve low-rank-plus-diagonal structure, coordinate separability of the box + $L_1$ block, and exact bitwise equality on tight equality rows ($l_{A,r} = u_{A,r}$), all scaling factors are exact integer powers of two:
 $$x = E \tilde{x} \;\; (E = \mathrm{diag}(2^{\sigma_i})), \qquad \tilde{A} = D_A A_{\text{eff}} E \;\; (D_A = \mathrm{diag}(2^{-\alpha_r})), \qquad \tilde{J}(\tilde{x}) = 2^{2\beta} J(E \tilde{x}).$$
 Constraint row norms are pre-normalized before 5 alternating Ruiz passes over $(\beta, \sigma, \alpha)$ clamped to $[-150, 150]$. Because $\theta = 2^{2\beta}$ is an even power of two, $\sqrt{\theta} = 2^\beta$ is exact in IEEE-754 binary64, so $\tilde{B}_{k,i} = 2^{\beta + \sigma_i} B_{k,i}$ introduces zero mantissa rounding.
 
@@ -42,7 +42,7 @@ $$H_\rho = \mathrm{diag}(d_0) + V^\top V, \qquad d_{0,i} = \tilde{d}_{Q,i} + \rh
 - **$1 \le P \le N / 2$:** `so_linalg::LowRankWoodbury::factor_low_rank_plus_diag` with pre-allocated `Workspace` ($4 N P + 2 P^2$ FLOPs/iter). Choosing $\rho_{2,r} = 256 \rho_1$ for normalized equality rows ($\|\tilde{a}_r\|_2^2 \le 2$) keeps capacitance ratios within the BLAS-3 Cholesky fast path, automatically falling back to stabilized Compact-WY QR inside `linearspan` if $\kappa(D_0) > 1024$.
 - **$P > N / 2$:** Dense $H_\rho$ via `so_linalg::syrk_plus_diag_into` + `CholeskySolver` ($2 N^2$ FLOPs/iter via in-place triangular solves).
 
-### 2.4 Over-Relaxation, Unscaled KKT Stopping, Adaptive-$\rho$ Freeze & Infeasibility Certificates
+### 2.4 Over-Relaxation, Unscaled KKT Stopping, Adaptive $\rho$ Freeze & Infeasibility Certificates
 With over-relaxation $\omega \in [1.0, 1.95]$ (default `1.6`), unscaled KKT residuals $r_{\text{prim}}$, $r_{\text{dual}} = \|Q x + c + y_1 + A_{\text{eff}}^\top y_2\|_\infty$, and polished candidate violation $v_{\max}$ on $\hat{x} = \mathrm{clip}(z_1, l_b, u_b)$ are evaluated in original physical units every `5` iterations (and at `iter = 0` for warm starts, including subdifferential complementarity verification).
 
 Adaptive $\rho$ balancing checks normalized scaled primal/dual residual ratios every `25` iterations, refactorizing only when $\tau \notin [0.2, 5.0]$, and freezes permanently after `max_iter / 2` iterations or `6` updates so the metric $R \succ 0$ stays strictly stationary and guarantees global Douglas–Rachford Fejér convergence.
@@ -79,7 +79,7 @@ All iteration vectors, KKT workspaces, and residual scratch arrays are allocated
 3. **Caller code eliminated:** Removes manual $3N$ epigraph splitting, Woodbury KKT plumbing, Ruiz equilibration, and residual-balancing loops.
 4. **Immediate consumers:** Structured low-rank constrained convex QP workloads across `so-optim`, `statoxide::optim`, and `so-py`.
 5. **Measured/asymptotic cost:** $O(N P + P^2)$ per ADMM step with `0` hot-loop heap allocations and `0` new external dependencies.
-6. **CI oracles & invariants:** Independent epigraph-split `clarabel` and `so_optim::solve_qp` parity ($\le 10^{-6}$), constraint-row and objective-scale invariances, coordinate permutation invariance, layout parity (`RowMajor` == `ColMajor`), warm-start speedup, and Farkas/$L_1$-recession negative tests.
+6. **CI oracles & invariants:** Independent epigraph-split `clarabel` and `so_optim::solve_qp` parity ($\le 10^{-6}$), constraint-row and objective-scale invariances, coordinate permutation invariance, layout parity (`RowMajor` == `ColMajor`), warm-start speedup, and Farkas / $L_1$-recession negative tests.
 7. **Future evolution:** Physical unscaled `AdmmWarmStart` and `AdmmQpConfig` decouple callers from internal accelerations or sparse constraint backends.
 
 ---

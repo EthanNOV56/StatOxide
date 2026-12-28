@@ -94,7 +94,7 @@ flowchart LR
 
 | Workload Class | Problem Scale | Winning Backend | Quantitative Root Cause &amp; Routing Threshold |
 | :--- | :--- | :---: | :--- |
-| Classical tests, small/medium OLS/GLM/IV/Panel/Survival, single-series ARIMA/Kalman | $N < 5 \times 10^4,\; P < 100$ | **CPU (`LinearSpan` + SIMD + Rayon)** | CPU completes in $< 1\text{–}5\text{ ms}$; PCIe Gen4 H2D (~25 GB/s) + launch overhead (~5–20 &mu;s) exceeds compute. **Never regress small-$N$ latency.** |
+| Classical tests, small/medium OLS/GLM/IV/Panel/Survival, single-series ARIMA/Kalman | $N < 5 \times 10^4,\; P < 100$ | **CPU (`LinearSpan` + SIMD + Rayon)** | CPU completes in $< 1\text{–}5\text{ ms}$; PCIe Gen4 H2D (~25 GB/s) + launch overhead (~5–20 &mu;s) exceeds compute. **Never regress small-*N* latency.** |
 | Standard 4-chain dynamic NUTS (small/medium models) | $C = 4,\; d < 500,\; N < 10^4$ | **CPU (`so-bayes` + Rayon)** | Data-dependent binary trajectory trees cause severe GPU warp divergence; L1-resident `f64` loops win by 5&times;–50&times;. |
 | **Massive ensemble MCMC / SMC** (`ChEES-HMC`, `MEADS`, `MCLMC`, `SMC`) | $C \in [256, 4096]$ chains/particles, $N \ge 10^4$ or $d \ge 500$ | **GPU (10&times;–100&times;)** | Fixed-length warp-coherent trajectories with `[C, d]` device-resident state and fused log-likelihood kernels saturate SMs. |
 | **Batch multi-series forecasting &amp; volatility** (ETS/ARIMA/GARCH/Kalman) | $S \in [10^4, 10^6]$ independent series | **GPU (20&times;–200&times;)** | Embarrassingly SIMT-parallel across series; per-thread/warp register-resident state amortizes transfer. |
@@ -163,7 +163,7 @@ flowchart TB
   4. GPU HistGBDT histograms &amp; branchless `FlatTree` FIL inference (`ArborSum`/`so-learners` under `F32Explicit` / mixed accumulation).
   5. $N \ge 5 \times 10^5$ mixed-precision HDFE LSMR &amp; chunked QR (`MixedF32AccumF64` in `so-panel`/`so-reg`).
 - **Tier 2 (High ROI, Second Wave):** Large-scale GLM-IRLS / PCA-SVD / ElasticNet &amp; Coxnet paths (`so-gpu-cuda`), batched `MGWR` local Cholesky &amp; Chebyshev spatial log-determinants (`so-spatial`), $O(N^2)$ `dCor`/`HSIC`/GP/`KernelCPD` Gram kernels, device-resident $K \times R$-fold DML cross-fitting, continuous `DAGMA`, and ACS million-row survey replicate reductions.
-- **Tier 3 (Permanently CPU — Never Offload):** Small-$N$ classical &amp; exact contingency tests (`fisher`, `barnard`, `shapiro`, `mwu`), short single-series serial Kalman filtering, symbolic formula parsing &amp; ADMG graph identification, exact DP Cox tie recursion, and Fenwick-tree C-index.
+- **Tier 3 (Permanently CPU — Never Offload):** Small-*N* classical &amp; exact contingency tests (`fisher`, `barnard`, `shapiro`, `mwu`), short single-series serial Kalman filtering, symbolic formula parsing &amp; ADMG graph identification, exact DP Cox tie recursion, and Fenwick-tree C-index.
 
 ---
 

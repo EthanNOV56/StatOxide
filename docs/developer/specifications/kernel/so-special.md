@@ -184,7 +184,7 @@ Verification follows [Verification & Oracles](../../architecture/verification-an
 
 | Function Family | Authoritative Oracles | Target Tolerance |
 | :--- | :--- | :--- |
-| `lgamma`, `tgamma`, `lbeta`, `digamma`, `trigamma`, `polygamma` | `scipy.special`, Rmath (`R stats`), 50-digit `decimal`/`mpmath` | $\le 10^{-13}$ relative (interior & large-$a,b$ Stirling regime) |
+| `lgamma`, `tgamma`, `lbeta`, `digamma`, `trigamma`, `polygamma` | `scipy.special`, Rmath (`R stats`), 50-digit `decimal`/`mpmath` | $\le 10^{-13}$ relative (interior & large $a,b$ Stirling regime) |
 | `gammainc`/`gammaincc`/`gammaincinv`/`gammainccinv`, `betainc`/`betaincc`/`betaincinv` | `scipy.special`, Boost.Math reference tables | $\le 10^{-13}$ interior, $\le 10^{-11}$ extreme tails ($p, q \le 10^{-100}$) |
 | `erfcx`, `log_ndtr`, `norm_ppf`, `norm_isf`, `erfinv`, `erfcinv`, `owens_t` | `scipy.special`, R `sn`/`stats` | $\le 10^{-14}$ interior, $\le 10^{-12}$ extreme tails ($x = -10^6$) |
 | `bessel_*`, `lambert_w0`, `lambert_wm1` | `scipy.special`, Boost.Math, Wronskian identities | $\le 10^{-13}$ interior & scaled asymptotic, $\le 10^{-12}$ general $(\nu, x)$ |
