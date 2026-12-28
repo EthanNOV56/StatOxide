@@ -40,8 +40,8 @@ use crate::utils::{
     equilibrate_active_weights_for_panel, equilibrated_ls_vec, equilibrated_projected_qr_full_rank,
     equilibrated_psd_quad_form, equilibrated_xtx_inv, exact_pow2_scale, invert_symmetric,
     is_fe_nested_in_cluster, mat_from_col_vecs, mat_to_col_vecs, normal_inference, quad_form,
-    resolve_col_names, safe_dot, safe_gram_xtx, safe_norm_sq, serde_mat,
-    solve_equilibrated_symmetric_lu, std_errors_from_vcov, symmetrize, t_inference, validate_alpha,
+    resolve_col_names, safe_gram_xtx, safe_norm_sq, serde_mat, solve_equilibrated_symmetric_lu,
+    std_errors_from_vcov, symmetrize, t_inference, validate_alpha,
     validate_panel_vcov_for_absorbed_fe, validate_panel_vcov_for_weights, vcov_is_full_rank,
     wald_linear_test,
 };
@@ -2773,7 +2773,7 @@ impl IvDecomp {
             }
             let e_norm_sq = e_nrm * e_nrm;
             let be = Mat::from_fn(1, 1, |_, _| 1.0 / e_norm_sq);
-            let b2 = vec![safe_dot(e_col, y_tilde_slice)? / e_norm_sq];
+            let b2 = vec![so_linalg::dot_gradual(e_col, y_tilde_slice)? / e_norm_sq];
             (None, e_norm_sq, be, b2)
         } else {
             let e_view = proj_z2
@@ -3788,7 +3788,7 @@ impl CueObjective<'_> {
             .moment_cov(self.z, &resid, self.df_resid, false)?;
         let s_inv = invert_symmetric(s_mat.as_ref())?;
         let w = mat_vec_mul(s_inv.as_ref(), &g)?;
-        let q: f64 = safe_dot(&g, &w)?;
+        let q: f64 = so_linalg::dot_gradual(&g, &w)?;
         Ok((q.max(0.0), resid, w))
     }
 }
@@ -4054,7 +4054,7 @@ fn compute_iv_diagnostics(inp: &IvDiagInputs<'_>) -> SoResult<IvDiagnostics> {
     let center_1d_eq = if k2 == 1 {
         let px = col_slice_of(&decomp.proj_z2, 0)?;
         let x2_col = col_slice_of(&decomp.tilde_all, l2)?;
-        let num = safe_dot(px, y_tilde_eq)?;
+        let num = so_linalg::dot_gradual(px, y_tilde_eq)?;
         let den = decomp.e_norm_sq_1d;
         let x2_ss = safe_norm_sq(x2_col)?;
         if den > 1e-24 * x2_ss.max(f64::MIN_POSITIVE) && den.is_finite() {
@@ -4502,7 +4502,7 @@ fn compute_wu_hausman(
         let inv_e = 1.0 / decomp.e_norm_sq_1d;
 
         // V ⟂ col(Z) => V^T y_eq == V^T e_ar_eq (zero cancellation from P_Z y).
-        let delta_eq = safe_dot(v_col, &decomp.e_ar_eq)? * inv_v;
+        let delta_eq = so_linalg::dot_gradual(v_col, &decomp.e_ar_eq)? * inv_v;
         let gamma_eq = delta_eq - beta2_eq[0];
         let b2 = beta2_eq[0];
 
@@ -5304,10 +5304,10 @@ fn compute_anderson_rubin_ci_1d(inp: &ArCiInputs<'_>) -> SoResult<(Option<ConfIn
         let mx = col_slice_of(&decomp.v_eq, 0)?;
 
         let p_xx = decomp.e_norm_sq_1d;
-        let p_xy = safe_dot(px, py)?;
+        let p_xy = so_linalg::dot_gradual(px, py)?;
         let p_yy = safe_norm_sq(py)?;
         let m_xx = safe_norm_sq(mx)?;
-        let m_xy = safe_dot(mx, my)?;
+        let m_xy = so_linalg::dot_gradual(mx, my)?;
         let m_yy = safe_norm_sq(my)?;
 
         let a_q = p_xx - tau * m_xx;

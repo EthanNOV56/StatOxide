@@ -1590,8 +1590,8 @@ fn grf_i2_zero_leakage_invariance_regression_and_causal() {
         let reg_orig = GrfRegressionForest::fit(x.as_ref(), &y_reg, &cfg).unwrap();
         let reg_mut = GrfRegressionForest::fit(x.as_ref(), &y_reg_mut, &cfg).unwrap();
 
-        let nodes_orig = reg_orig.debug_ensemble().trees()[0].nodes();
-        let nodes_mut = reg_mut.debug_ensemble().trees()[0].nodes();
+        let nodes_orig = reg_orig.debug_ensemble().flat_trees().unwrap()[0].nodes();
+        let nodes_mut = reg_mut.debug_ensemble().flat_trees().unwrap()[0].nodes();
         assert_eq!(nodes_orig.len(), nodes_mut.len());
         assert!(nodes_orig.len() > 1, "tree must have non-trivial splits");
         for (a, b) in nodes_orig.iter().zip(nodes_mut.iter()) {
@@ -1629,8 +1629,8 @@ fn grf_i2_zero_leakage_invariance_regression_and_causal() {
         let cf_mut =
             GrfCausalForest::fit_orthogonalized(x.as_ref(), &y_tilde_mut, &w_tilde, &cfg).unwrap();
 
-        let cn_orig = cf_orig.debug_ensemble().trees()[0].nodes();
-        let cn_mut = cf_mut.debug_ensemble().trees()[0].nodes();
+        let cn_orig = cf_orig.debug_ensemble().flat_trees().unwrap()[0].nodes();
+        let cn_mut = cf_mut.debug_ensemble().flat_trees().unwrap()[0].nodes();
         assert_eq!(cn_orig.len(), cn_mut.len());
         assert!(
             cn_orig.len() > 1,

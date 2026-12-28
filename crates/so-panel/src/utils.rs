@@ -56,7 +56,7 @@ pub(crate) fn quad_form(v: &[f64], m: MatRef<'_, f64>) -> SoResult<f64> {
 }
 
 /// Symmetric Gram matrix $X^\top X$ that falls back column-by-column via [`safe_norm_sq`]
-/// and [`safe_dot`] when bounded entries (`<= 1e100`) have subnormal inner products `< 2^-1075`.
+/// and [`so_linalg::dot_gradual`] when bounded entries (`<= 1e100`) have subnormal inner products `< 2^-1075`.
 pub(crate) fn safe_gram_xtx(x: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
     match so_linalg::gram_xtx(x) {
         Ok(g) => Ok(g),
@@ -70,7 +70,7 @@ pub(crate) fn safe_gram_xtx(x: MatRef<'_, f64>) -> SoResult<Mat<f64>> {
             for j in 0..p {
                 out[(j, j)] = safe_norm_sq(&cols[j])?;
                 for i in (j + 1)..p {
-                    let val = safe_dot(&cols[i], &cols[j])?;
+                    let val = so_linalg::dot_gradual(&cols[i], &cols[j])?;
                     out[(i, j)] = val;
                     out[(j, i)] = val;
                 }
@@ -94,20 +94,6 @@ pub(crate) fn safe_norm_sq(v: &[f64]) -> SoResult<f64> {
         ));
     }
     Ok(sq)
-}
-
-/// Inner product that maps bounded subnormal underflow (`< 2^-1075`) to `Ok(0.0)`
-/// while preserving overflow and non-finite errors.
-pub(crate) fn safe_dot(a: &[f64], b: &[f64]) -> SoResult<f64> {
-    match so_linalg::dot(a, b) {
-        Ok(v) => Ok(v),
-        Err(SoError::NumericalInstability(_))
-            if so_linalg::inf_norm(a) <= 1e100 && so_linalg::inf_norm(b) <= 1e100 =>
-        {
-            Ok(0.0)
-        }
-        Err(err) => Err(err),
-    }
 }
 
 /// Strictly invert a symmetric positive-definite matrix using exact power-of-two diagonal

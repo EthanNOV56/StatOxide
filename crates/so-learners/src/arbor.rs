@@ -1,5 +1,5 @@
 //! Shared `arborsum` adapter utilities: zero-copy `MatRef` → `RowBlockView` borrowing,
-//! pool-free sequential vs parallel ensemble prediction, `.arbor` v2 serde, lossless
+//! pool-free sequential vs parallel ensemble prediction, `.arbor` binary serde, lossless
 //! power-of-two target/weight conditioning, and validated CSR leaf membership storage.
 
 use std::collections::BTreeMap;
@@ -145,10 +145,14 @@ pub(crate) fn route_forest_leaves(
     if n_queries == 0 {
         return Ok(vec![Vec::new(); n_trees]);
     }
+    let flat_trees = ensemble.flat_trees().ok_or_else(|| {
+        SoError::InvalidInput(format!(
+            "{context}: tree ensemble is not backed by flat trees"
+        ))
+    })?;
     let mut scratch = Vec::new();
     let block = feature_block(context, x, None, &mut scratch)?;
-    let per_tree: Vec<SoResult<Vec<u32>>> = ensemble
-        .trees()
+    let per_tree: Vec<SoResult<Vec<u32>>> = flat_trees
         .par_iter()
         .map(|tree| {
             let mut lids = vec![0u32; n_queries];
@@ -507,7 +511,10 @@ impl CsrLeafMembership {
                 self.tree_leaf_offsets[0]
             ));
         }
-        for (t, tree) in ensemble.trees().iter().enumerate() {
+        let flat_trees = ensemble.flat_trees().ok_or_else(|| {
+            "CsrLeafMembership: tree ensemble is not backed by flat trees".to_owned()
+        })?;
+        for (t, tree) in flat_trees.iter().enumerate() {
             let start = self.tree_leaf_offsets[t];
             let end = self.tree_leaf_offsets[t + 1];
             if end < start {

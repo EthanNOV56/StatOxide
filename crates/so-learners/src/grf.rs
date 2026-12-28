@@ -937,10 +937,13 @@ impl GrfForestCore {
         })?;
         let leaf_membership = CsrLeafMembership::from_forest_membership(&raw_mem, None, n)?;
 
-        // R `grf` depth-decayed split-frequency variable importances from `ensemble.trees()`:
+        // R `grf` depth-decayed split-frequency variable importances from `ensemble.flat_trees()`:
         // each internal node at depth `d` contributes `(d + 1)^(-2)` to its split feature.
+        let flat_trees = ensemble.flat_trees().ok_or_else(|| {
+            SoError::InvalidInput(format!("{CTX}: GRF ensemble is not backed by flat trees"))
+        })?;
         let mut imp_acc = vec![0.0_f64; p];
-        for tree in ensemble.trees() {
+        for tree in flat_trees {
             for node in tree.nodes() {
                 if !node.is_leaf() {
                     let d = usize::from(node.depth) + 1;

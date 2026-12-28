@@ -246,6 +246,18 @@ fn project_flat_tree_nodes(
     out
 }
 
+/// Borrow the unique [`FlatTree`] stored in a single-tree CART ensemble.
+fn single_flat_tree<'a>(context: &str, ensemble: &'a TreeEnsemble) -> SoResult<&'a FlatTree> {
+    let trees = ensemble.flat_trees().ok_or_else(|| {
+        SoError::InvalidInput(format!(
+            "{context}: tree ensemble is not backed by flat trees"
+        ))
+    })?;
+    trees
+        .first()
+        .ok_or_else(|| SoError::InvalidInput(format!("{context}: tree ensemble contains no trees")))
+}
+
 /// Route rows of `x` through the single-tree `ensemble`, mapping dense `leaf_id` into node
 /// indices of `nodes()` via `FlatTree::leaf_node_indices()`.
 fn apply_leaf_ids_impl(
@@ -257,7 +269,7 @@ fn apply_leaf_ids_impl(
     if n == 0 {
         return Ok(Vec::new());
     }
-    let tree = &ensemble.trees()[0];
+    let tree = single_flat_tree(context, ensemble)?;
     let leaf_to_node = tree.leaf_node_indices();
     let mut scratch = Vec::new();
     let block = feature_block(context, x, None, &mut scratch)?;
@@ -288,11 +300,20 @@ fn validate_single_tree_parts(
             ensemble.n_features()
         ));
     }
-    if nodes.len() != ensemble.trees()[0].num_nodes() {
+    let flat_trees = ensemble
+        .flat_trees()
+        .ok_or_else(|| format!("{context}: tree ensemble is not backed by flat trees"))?;
+    if flat_trees.len() != 1 {
+        return Err(format!(
+            "{context}: expected 1 flat tree in ensemble, got {}",
+            flat_trees.len()
+        ));
+    }
+    if nodes.len() != flat_trees[0].num_nodes() {
         return Err(format!(
             "{context}: nodes.len() ({}) != FlatTree::num_nodes() ({})",
             nodes.len(),
-            ensemble.trees()[0].num_nodes()
+            flat_trees[0].num_nodes()
         ));
     }
     if feature_importances.len() != n_features {
@@ -420,7 +441,8 @@ impl DecisionTreeRegressor {
             .map_err(|e| arbor_err(CTX, e))?
             .to_vec();
         let ensemble = fitted.into_ensemble();
-        let nodes = project_flat_tree_nodes(&ensemble.trees()[0], &impurities, cond, w_exp);
+        let tree = single_flat_tree(CTX, &ensemble)?;
+        let nodes = project_flat_tree_nodes(tree, &impurities, cond, w_exp);
 
         Ok(Self {
             n_features: p,
@@ -474,13 +496,19 @@ impl DecisionTreeRegressor {
     /// Maximum depth reached by the fitted tree.
     #[must_use]
     pub fn depth(&self) -> usize {
-        self.ensemble.trees()[0].max_depth() as usize
+        self.ensemble
+            .flat_trees()
+            .and_then(|trees| trees.first())
+            .map_or(0, |tree| tree.max_depth() as usize)
     }
 
     /// Number of reachable terminal leaves in the fitted tree.
     #[must_use]
     pub fn n_leaves(&self) -> usize {
-        self.ensemble.trees()[0].num_leaves() as usize
+        self.ensemble
+            .flat_trees()
+            .and_then(|trees| trees.first())
+            .map_or(0, |tree| tree.num_leaves() as usize)
     }
 
     /// Hyperparameter configuration used to fit this tree.
@@ -649,12 +677,8 @@ impl DecisionTreeClassifier {
             .map_err(|e| arbor_err(CTX, e))?
             .to_vec();
         let ensemble = fitted.into_ensemble();
-        let nodes = project_flat_tree_nodes(
-            &ensemble.trees()[0],
-            &impurities,
-            TargetConditioner::IDENTITY,
-            w_exp,
-        );
+        let tree = single_flat_tree(CTX, &ensemble)?;
+        let nodes = project_flat_tree_nodes(tree, &impurities, TargetConditioner::IDENTITY, w_exp);
 
         Ok(Self {
             n_features: p,
@@ -702,13 +726,19 @@ impl DecisionTreeClassifier {
     /// Maximum depth reached by the fitted tree.
     #[must_use]
     pub fn depth(&self) -> usize {
-        self.ensemble.trees()[0].max_depth() as usize
+        self.ensemble
+            .flat_trees()
+            .and_then(|trees| trees.first())
+            .map_or(0, |tree| tree.max_depth() as usize)
     }
 
     /// Number of reachable terminal leaves in the fitted tree.
     #[must_use]
     pub fn n_leaves(&self) -> usize {
-        self.ensemble.trees()[0].num_leaves() as usize
+        self.ensemble
+            .flat_trees()
+            .and_then(|trees| trees.first())
+            .map_or(0, |tree| tree.num_leaves() as usize)
     }
 
     /// Hyperparameter configuration used to fit this tree.

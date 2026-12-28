@@ -38,8 +38,8 @@ use so_linalg::{
 
 use crate::panel::{FeOlsConfig, PanelVcovSpec};
 use crate::utils::{
-    equilibrate_active_weights_for_panel, exact_pow2_scale, safe_dot, safe_gram_xtx,
-    validate_alpha, validate_panel_vcov_for_absorbed_fe, validate_panel_vcov_for_weights,
+    equilibrate_active_weights_for_panel, exact_pow2_scale, safe_gram_xtx, validate_alpha,
+    validate_panel_vcov_for_absorbed_fe, validate_panel_vcov_for_weights,
 };
 
 /// Domain-separation tag for counter-keyed [`SoRng::replicate_stream`] permutation draws.
@@ -1468,7 +1468,7 @@ impl FwlContext<'_> {
         }
 
         // Bounded subnormal-safe inner product on equilibrated e_y_w_scaled (never swallows overflow).
-        let a_scaled = safe_dot(&scratch.d_buf, self.e_y_w_scaled)?;
+        let a_scaled = so_linalg::dot_gradual(&scratch.d_buf, self.e_y_w_scaled)?;
         let delta_coef = (a_scaled / e_d_norm) * self.y_scale;
         if !delta_coef.is_finite() {
             return Err(SoError::NumericalInstability(

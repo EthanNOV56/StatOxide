@@ -2,7 +2,7 @@
 use crate::{auto_gemm_par, map_error};
 pub use linearspan::blas::scal;
 pub use linearspan::core::norm::{pow2_exponent, scale_by_pow2_exp};
-use linearspan::{Col, ColRef, Mat, MatMut, MatRef, Par, Workspace, blas};
+use linearspan::{Col, ColRef, Mat, MatMut, MatRef, Par, ValidatedMat, Workspace, blas};
 pub use linearspan::{L2NormAccumulator, inf_norm, l2_norm, two_prod};
 use so_core::{SoError, SoResult, validate_finite_slice};
 
@@ -163,56 +163,29 @@ pub fn mat_vec_update(
         return validate_finite_slice("updated vector", out)
             .map_err(|_| SoError::NumericalInstability("non-finite AXPY result".into()));
     }
-    // LinearSpan permits zero coefficients to mask non-finite matrix entries.
-    // Statistical products must still reject those entries.
-    if alpha == 0. {
-        validate_finite_slice("v", v)?;
-    }
-    if v.len() == a.ncols() && (alpha == 0. || v.contains(&0.0)) {
-        validate_finite_mat("a", a)?;
+    // LinearSpan permits zero coefficients or empty output to skip validating `v`/`a`.
+    // Statistical products must still reject non-finite entries.
+    if v.len() == a.ncols() && out.len() == a.nrows() && alpha.is_finite() && beta.is_finite() {
+        if alpha == 0. || out.is_empty() {
+            validate_finite_slice("v", v)?;
+        }
+        if alpha == 0. || out.is_empty() || v.contains(&0.0) {
+            validate_finite_mat("a", a)?;
+        }
     }
     blas::gemv_into(beta, out, alpha, a, v).map_err(map_error)
 }
 
-/// Ordinary IEEE-754 binary64 exponent bounds matching `linearspan-blas` (`[2^-280, 2^280)`).
-/// Products of three ordinary factors cannot overflow (`< 2^904`) or underflow to zero
-/// (`> 2^-996`), permitting direct `gemv_panel_into` execution without exact range replay.
-const ORDINARY_FIRST: u64 = (1023 - 280) << 52;
-const ORDINARY_END: u64 = (1023 + 280) << 52;
-
-#[inline]
-const fn is_ordinary_f64(v: f64) -> bool {
-    let bits = v.to_bits() & (u64::MAX >> 1);
-    (bits == 0) || (bits.wrapping_sub(ORDINARY_FIRST) < ORDINARY_END - ORDINARY_FIRST)
-}
-
-#[inline]
-fn validate_ordinary_slice(name: &str, data: &[f64]) -> SoResult<bool> {
-    let mut ordinary = true;
-    for &x in data {
-        ordinary &= is_ordinary_f64(x);
-    }
-    if !ordinary {
-        validate_finite_slice(name, data)?;
-    }
-    Ok(ordinary)
-}
-
-/// Immutable dense matrix whose entries were validated once at construction time
-/// for finiteness and IEEE-754 ordinary range (`0` or `[2^-280, 2^280)`).
+/// Immutable dense matrix validated once at construction time via
+/// [`linearspan::ValidatedMat`].
 ///
 /// Repeated matrix-vector products on immutable design or factor matrices (such as
 /// fused GLM nodes inside `so-autodiff::CompiledGraph` leapfrog loops) validate only
-/// the $O(m + n)$ input/output vectors per call and dispatch directly to
-/// `linearspan::blas::gemv_panel_into`, halving L3 memory traffic while preserving
-/// exact fallback on non-ordinary magnitudes and full non-finite rejection.
+/// the $O(m + n)$ input/output vectors per call and dispatch directly through
+/// LinearSpan's pre-validated BLAS-2 kernels with zero re-scan of `A`.
 #[derive(Debug, Clone)]
 pub struct PrevalidatedMat {
-    data: Vec<f64>,
-    nrows: usize,
-    ncols: usize,
-    row_major: bool,
-    ordinary: bool,
+    inner: ValidatedMat<f64>,
 }
 
 impl PrevalidatedMat {
@@ -221,17 +194,12 @@ impl PrevalidatedMat {
     /// # Errors
     ///
     /// Returns [`SoError::InvalidInput`] on shape overflow, [`SoError::DimensionMismatch`]
-    /// if `data.len() != nrows * ncols`, or [`SoError::NonFiniteInput`] on any non-finite entry.
+    /// if `data.len() != nrows * ncols`, or [`SoError::NonFiniteInput`] on any non-finite entry
+    /// (with canonical column-major index `col * nrows + row`).
     pub fn from_row_major(data: Vec<f64>, nrows: usize, ncols: usize) -> SoResult<Self> {
-        let _ = mat_ref_row_major(&data, nrows, ncols)?;
-        let ordinary = validate_ordinary_slice("matrix", &data)?;
-        Ok(Self {
-            data,
-            nrows,
-            ncols,
-            row_major: true,
-            ordinary,
-        })
+        let mat = Mat::from_row_major_vec(data, nrows, ncols).map_err(map_error)?;
+        let inner = ValidatedMat::new(mat).map_err(map_error)?;
+        Ok(Self { inner })
     }
 
     /// Construct a pre-validated column-major matrix from `data` of shape `(nrows, ncols)`.
@@ -241,133 +209,63 @@ impl PrevalidatedMat {
     /// Returns [`SoError::InvalidInput`] on shape overflow, [`SoError::DimensionMismatch`]
     /// if `data.len() != nrows * ncols`, or [`SoError::NonFiniteInput`] on any non-finite entry.
     pub fn from_col_major(data: Vec<f64>, nrows: usize, ncols: usize) -> SoResult<Self> {
-        let _ = mat_ref_col_major(&data, nrows, ncols)?;
-        let ordinary = validate_ordinary_slice("matrix", &data)?;
-        Ok(Self {
-            data,
-            nrows,
-            ncols,
-            row_major: false,
-            ordinary,
-        })
+        let mat = Mat::from_col_major_vec(data, nrows, ncols).map_err(map_error)?;
+        let inner = ValidatedMat::new(mat).map_err(map_error)?;
+        Ok(Self { inner })
     }
 
-    /// Construct a pre-validated column-major matrix from an existing [`Mat<f64>`].
+    /// Construct a pre-validated column-major matrix from an existing [`MatRef<f64>`].
     ///
     /// # Errors
     ///
-    /// Returns [`SoError::NonFiniteInput`] if any entry of `mat` is `NaN` or infinite.
+    /// Returns [`SoError::NonFiniteInput`] if any entry of `mat` is `NaN` or infinite, or
+    /// [`SoError::NumericalInstability`] if allocation fails.
     pub fn from_mat(mat: MatRef<'_, f64>) -> SoResult<Self> {
-        let nrows = mat.nrows();
-        let ncols = mat.ncols();
-        let len = nrows
-            .checked_mul(ncols)
-            .ok_or_else(|| SoError::InvalidInput("PrevalidatedMat dimensions overflow".into()))?;
-        let mut data = Vec::with_capacity(len);
-        for j in 0..ncols {
-            for i in 0..nrows {
-                data.push(mat[(i, j)]);
-            }
-        }
-        Self::from_col_major(data, nrows, ncols)
+        let mut owned = Mat::try_zeros(mat.nrows(), mat.ncols()).map_err(map_error)?;
+        owned.as_mut().copy_from(mat).map_err(map_error)?;
+        let inner = ValidatedMat::new(owned).map_err(map_error)?;
+        Ok(Self { inner })
     }
 
     /// Number of rows.
     #[inline]
     #[must_use]
     pub const fn nrows(&self) -> usize {
-        self.nrows
+        self.inner.nrows()
     }
 
     /// Number of columns.
     #[inline]
     #[must_use]
     pub const fn ncols(&self) -> usize {
-        self.ncols
+        self.inner.ncols()
     }
 
     /// Whether every entry of the matrix lies in the ordinary IEEE-754 range (`0` or `[2^-280, 2^280)`).
     #[inline]
     #[must_use]
     pub const fn is_ordinary(&self) -> bool {
-        self.ordinary
+        self.inner.is_ordinary()
     }
 
     /// Borrow the underlying contiguous buffer (row-major or column-major per constructor).
     #[inline]
     #[must_use]
     pub fn as_slice(&self) -> &[f64] {
-        &self.data
+        let m = self.inner.as_mat_ref();
+        m.try_as_row_major_slice()
+            .or_else(|| m.try_as_col_major_slice())
+            .unwrap_or(&[])
     }
 
     /// Borrow a zero-copy [`MatRef`] view over the validated storage.
     ///
     /// # Errors
     ///
-    /// Propagates any unexpected layout error (infallible for valid instances).
+    /// Infallible for valid instances (retained as [`SoResult`] for API stability).
     #[inline]
     pub fn as_mat_ref(&self) -> SoResult<MatRef<'_, f64>> {
-        if self.row_major {
-            mat_ref_row_major(&self.data, self.nrows, self.ncols)
-        } else {
-            mat_ref_col_major(&self.data, self.nrows, self.ncols)
-        }
-    }
-
-    #[inline]
-    fn gemv_checked_op(
-        &self,
-        op: MatRef<'_, f64>,
-        beta: f64,
-        out: &mut [f64],
-        alpha: f64,
-        v: &[f64],
-    ) -> SoResult<()> {
-        if v.len() != op.ncols() {
-            return Err(SoError::DimensionMismatch {
-                context: "prevalidated gemv x length".to_owned(),
-                expected: op.ncols(),
-                actual: v.len(),
-            });
-        }
-        if out.len() != op.nrows() {
-            return Err(SoError::DimensionMismatch {
-                context: "prevalidated gemv y length".to_owned(),
-                expected: op.nrows(),
-                actual: out.len(),
-            });
-        }
-        if !alpha.is_finite() {
-            return Err(SoError::NonFiniteInput {
-                name: "alpha".to_owned(),
-                index: 0,
-            });
-        }
-        if !beta.is_finite() {
-            return Err(SoError::NonFiniteInput {
-                name: "beta".to_owned(),
-                index: 0,
-            });
-        }
-        let v_ordinary = validate_ordinary_slice("v", v)?;
-        let out_ordinary = if beta != 0.0 {
-            validate_ordinary_slice("out", out)?
-        } else {
-            true
-        };
-        if self.ordinary
-            && is_ordinary_f64(alpha)
-            && is_ordinary_f64(beta)
-            && v_ordinary
-            && out_ordinary
-        {
-            blas::blas2::gemv_panel_into(beta, out, alpha, op, v).map_err(map_error)?;
-            validate_finite_slice("out", out).map_err(|_| {
-                SoError::NumericalInstability("non-finite prevalidated GEMV output".to_owned())
-            })
-        } else {
-            mat_vec_update(beta, out, alpha, op, v)
-        }
+        Ok(self.inner.as_mat_ref())
     }
 
     /// Compute `out = A * v` in caller-owned storage without re-scanning `A`.
@@ -395,8 +293,18 @@ impl PrevalidatedMat {
         alpha: f64,
         v: &[f64],
     ) -> SoResult<()> {
-        let a = self.as_mat_ref()?;
-        self.gemv_checked_op(a, beta, out, alpha, v)
+        if v.len() == self.ncols()
+            && out.len() == self.nrows()
+            && alpha.is_finite()
+            && beta.is_finite()
+            && (alpha == 0.0 || out.is_empty())
+        {
+            validate_finite_slice("v", v)?;
+        }
+        self.inner
+            .as_validated_ref()
+            .gemv_into(beta, out, alpha, v)
+            .map_err(map_error)
     }
 
     /// Apply `out = beta * out + alpha * A^T * v` without re-scanning `A`.
@@ -413,8 +321,89 @@ impl PrevalidatedMat {
         alpha: f64,
         v: &[f64],
     ) -> SoResult<()> {
-        let a = self.as_mat_ref()?;
-        self.gemv_checked_op(a.transpose(), beta, out, alpha, v)
+        if v.len() == self.nrows()
+            && out.len() == self.ncols()
+            && alpha.is_finite()
+            && beta.is_finite()
+            && (alpha == 0.0 || out.is_empty())
+        {
+            validate_finite_slice("v", v)?;
+        }
+        self.inner
+            .as_validated_ref()
+            .transpose()
+            .gemv_into(beta, out, alpha, v)
+            .map_err(map_error)
+    }
+
+    /// Compute `out = A * v` with IEEE-754 gradual underflow without re-scanning `A`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`], [`SoError::NonFiniteInput`], or
+    /// [`SoError::NumericalInstability`] on genuine overflow beyond `f64::MAX`.
+    #[inline]
+    pub fn mat_vec_gradual_into(&self, v: &[f64], out: &mut [f64]) -> SoResult<()> {
+        self.mat_vec_gradual_update(0.0, out, 1.0, v)
+    }
+
+    /// Apply `out = beta * out + alpha * A * v` with IEEE-754 gradual underflow without
+    /// re-scanning `A`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`], [`SoError::NonFiniteInput`], or
+    /// [`SoError::NumericalInstability`] on genuine overflow beyond `f64::MAX`.
+    #[inline]
+    pub fn mat_vec_gradual_update(
+        &self,
+        beta: f64,
+        out: &mut [f64],
+        alpha: f64,
+        v: &[f64],
+    ) -> SoResult<()> {
+        if v.len() == self.ncols()
+            && out.len() == self.nrows()
+            && alpha.is_finite()
+            && beta.is_finite()
+            && (alpha == 0.0 || out.is_empty())
+        {
+            validate_finite_slice("v", v)?;
+        }
+        self.inner
+            .as_validated_ref()
+            .gemv_gradual_into(beta, out, alpha, v)
+            .map_err(map_error)
+    }
+
+    /// Apply `out = beta * out + alpha * A^T * v` with IEEE-754 gradual underflow without
+    /// re-scanning `A`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::DimensionMismatch`], [`SoError::NonFiniteInput`], or
+    /// [`SoError::NumericalInstability`] on genuine overflow beyond `f64::MAX`.
+    #[inline]
+    pub fn mat_vec_t_gradual_update(
+        &self,
+        beta: f64,
+        out: &mut [f64],
+        alpha: f64,
+        v: &[f64],
+    ) -> SoResult<()> {
+        if v.len() == self.nrows()
+            && out.len() == self.ncols()
+            && alpha.is_finite()
+            && beta.is_finite()
+            && (alpha == 0.0 || out.is_empty())
+        {
+            validate_finite_slice("v", v)?;
+        }
+        self.inner
+            .as_validated_ref()
+            .transpose()
+            .gemv_gradual_into(beta, out, alpha, v)
+            .map_err(map_error)
     }
 }
 
@@ -564,6 +553,76 @@ pub fn sum_triple_products(terms: impl IntoIterator<Item = [f64; 3]>) -> SoResul
 /// Returns [`so_core::SoError::DimensionMismatch`] if `a.len() != b.len()`.
 pub fn dot(a: &[f64], b: &[f64]) -> SoResult<f64> {
     linearspan::blas::dot(a, b).map_err(crate::map_error)
+}
+
+/// Compute the Euclidean inner product $\sum_i a_i b_i$ with IEEE-754 gradual underflow.
+///
+/// Matches [`dot`] on all normal-range, exact-cancellation, non-finite, and overflow inputs,
+/// while accepting mathematically nonzero sums that underflow into binary64 subnormals or
+/// `±0.0` instead of returning [`SoError::NumericalInstability`].
+///
+/// # Errors
+///
+/// Returns [`SoError::DimensionMismatch`] if `a.len() != b.len()`,
+/// [`SoError::NonFiniteInput`] on non-finite entries, or
+/// [`SoError::NumericalInstability`] if the exact inner product overflows `f64::MAX`.
+#[inline]
+pub fn dot_gradual(a: &[f64], b: &[f64]) -> SoResult<f64> {
+    linearspan::dot_gradual(a, b).map_err(map_error)
+}
+
+/// Apply $y \leftarrow \beta y + \alpha A x$ in place with IEEE-754 gradual underflow.
+///
+/// Rejects non-finite matrix entries even when masked by `alpha == 0.0` or zero entries of `x`,
+/// and fails closed on genuine overflow beyond `f64::MAX`.
+///
+/// # Errors
+///
+/// Returns [`SoError::DimensionMismatch`], [`SoError::NonFiniteInput`], or
+/// [`SoError::NumericalInstability`].
+pub fn gemv_gradual_into(
+    beta: f64,
+    y: &mut [f64],
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    x: &[f64],
+) -> SoResult<()> {
+    if x.len() == a.ncols() && y.len() == a.nrows() && alpha.is_finite() && beta.is_finite() {
+        if alpha == 0.0 || y.is_empty() {
+            validate_finite_slice("x", x)?;
+        }
+        if alpha == 0.0 || y.is_empty() || x.contains(&0.0) {
+            validate_finite_mat("a", a)?;
+        }
+    }
+    linearspan::gemv_gradual_into(beta, y, alpha, a, x).map_err(map_error)
+}
+
+/// Apply $y \leftarrow \beta y + \alpha A^\top x$ in place with IEEE-754 gradual underflow.
+///
+/// Rejects non-finite matrix entries even when masked by `alpha == 0.0` or zero entries of `x`,
+/// and fails closed on genuine overflow beyond `f64::MAX`.
+///
+/// # Errors
+///
+/// Returns [`SoError::DimensionMismatch`], [`SoError::NonFiniteInput`], or
+/// [`SoError::NumericalInstability`].
+pub fn gemv_t_gradual_into(
+    beta: f64,
+    y: &mut [f64],
+    alpha: f64,
+    a: MatRef<'_, f64>,
+    x: &[f64],
+) -> SoResult<()> {
+    if x.len() == a.nrows() && y.len() == a.ncols() && alpha.is_finite() && beta.is_finite() {
+        if alpha == 0.0 || y.is_empty() {
+            validate_finite_slice("x", x)?;
+        }
+        if alpha == 0.0 || y.is_empty() || x.contains(&0.0) {
+            validate_finite_mat("a", a)?;
+        }
+    }
+    linearspan::gemv_t_gradual_into(beta, y, alpha, a, x).map_err(map_error)
 }
 
 /// Compensated inner product with exact fixed-point replay on heavy cancellation or extreme scales.
@@ -1591,12 +1650,12 @@ mod tests {
             }
         }
 
-        // Rejects NaN/Inf at construction and at call time.
+        // Rejects NaN/Inf at construction (canonical col-major index `col * nrows + row`) and at call time.
         let mut bad = raw_rm.clone();
         bad[5] = f64::NAN;
         assert!(matches!(
             PrevalidatedMat::from_row_major(bad, nrows, ncols),
-            Err(SoError::NonFiniteInput { index: 5, .. })
+            Err(SoError::NonFiniteInput { index, .. }) if index == 5 * nrows
         ));
         let mut bad_v = v.clone();
         bad_v[3] = f64::INFINITY;
@@ -1613,5 +1672,186 @@ mod tests {
         ext.mat_vec_mul_into(&[1e-200, 1e200], &mut ext_out)
             .unwrap();
         assert!((ext_out[0] - 2.0).abs() < 1e-14);
+
+        // Gradual underflow permits tiny subnormal products to flush to 0.0 while rejecting overflow.
+        let tiny = PrevalidatedMat::from_row_major(vec![1e-200; 4], 2, 2).unwrap();
+        let mut tiny_out = [1.0; 2];
+        tiny.mat_vec_gradual_into(&[1e-200, 1e-200], &mut tiny_out)
+            .unwrap();
+        assert_eq!(tiny_out, [0.0, 0.0]);
+        let mut tiny_t = [1.0; 2];
+        tiny.mat_vec_t_gradual_update(0.0, &mut tiny_t, 1.0, &[1e-200, 1e-200])
+            .unwrap();
+        assert_eq!(tiny_t, [0.0, 0.0]);
+        let huge = PrevalidatedMat::from_row_major(vec![1e200; 4], 2, 2).unwrap();
+        let mut huge_out = [0.0; 2];
+        assert!(matches!(
+            huge.mat_vec_gradual_into(&[1e200, 1e200], &mut huge_out),
+            Err(SoError::NumericalInstability(_))
+        ));
+        assert_eq!(dot_gradual(&[1e-200; 600], &[1e-200; 600]).unwrap(), 0.0);
+        assert!(matches!(
+            dot_gradual(&[1e200; 4], &[1e200; 4]),
+            Err(SoError::NumericalInstability(_))
+        ));
+    }
+
+    #[test]
+    fn gradual_gemv_and_zero_mask_finiteness_guards_across_layouts() {
+        let nrows = 5;
+        let ncols = 4;
+        let raw_rm: Vec<f64> = (0..nrows * ncols)
+            .map(|k| ((k % 11) as f64 - 5.0) * 0.5)
+            .collect();
+        let raw_cm: Vec<f64> = (0..ncols)
+            .flat_map(|j| {
+                let row_ref = raw_rm.as_slice();
+                (0..nrows).map(move |i| row_ref[i * ncols + j])
+            })
+            .collect();
+
+        let pm_rm = PrevalidatedMat::from_row_major(raw_rm.clone(), nrows, ncols).unwrap();
+        let pm_cm = PrevalidatedMat::from_col_major(raw_cm.clone(), nrows, ncols).unwrap();
+        let view_rm = mat_ref_row_major(&raw_rm, nrows, ncols).unwrap();
+        let view_cm = mat_ref_col_major(&raw_cm, nrows, ncols).unwrap();
+
+        let x = [1.25, -0.5, 2.0, -1.75];
+        let w = [0.75, -1.25, 0.5, 2.25, -0.25];
+        let y_init = [0.5, -1.0, 1.5, -2.0, 2.5];
+        let yt_init = [-0.5, 1.0, -1.5, 2.0];
+
+        // 1. Non-trivial (alpha, beta) parity across RowMajor and ColMajor for gemv_gradual_into,
+        //    gemv_t_gradual_into, PrevalidatedMat::mat_vec_gradual_update, and mat_vec_t_gradual_update.
+        let mut ref_fwd = y_init.to_vec();
+        mat_vec_update(0.75, &mut ref_fwd, -1.5, view_cm, &x).unwrap();
+        let mut ref_t = yt_init.to_vec();
+        mat_vec_update(-0.5, &mut ref_t, 1.25, view_cm.transpose(), &w).unwrap();
+
+        for (pm, view) in [(&pm_rm, view_rm), (&pm_cm, view_cm)] {
+            let mut got_g = y_init.to_vec();
+            gemv_gradual_into(0.75, &mut got_g, -1.5, view, &x).unwrap();
+            let mut got_pm = y_init.to_vec();
+            pm.mat_vec_gradual_update(0.75, &mut got_pm, -1.5, &x)
+                .unwrap();
+            for i in 0..nrows {
+                assert_eq!(got_g[i].to_bits(), ref_fwd[i].to_bits());
+                assert_eq!(got_pm[i].to_bits(), ref_fwd[i].to_bits());
+            }
+
+            let mut got_gt = yt_init.to_vec();
+            gemv_t_gradual_into(-0.5, &mut got_gt, 1.25, view, &w).unwrap();
+            let mut got_pmt = yt_init.to_vec();
+            pm.mat_vec_t_gradual_update(-0.5, &mut got_pmt, 1.25, &w)
+                .unwrap();
+            for j in 0..ncols {
+                assert_eq!(got_gt[j].to_bits(), ref_t[j].to_bits());
+                assert_eq!(got_pmt[j].to_bits(), ref_t[j].to_bits());
+            }
+        }
+
+        // 2. Subnormal underflow flushes cleanly to 0.0 (preserving beta * y), while genuine
+        //    overflow fails closed with NumericalInstability.
+        let tiny_rm = [1e-200; 4];
+        let tiny_view = mat_ref_row_major(&tiny_rm, 2, 2).unwrap();
+        let tiny_pm = PrevalidatedMat::from_row_major(tiny_rm.to_vec(), 2, 2).unwrap();
+        let mut out_sub = [2.0, -4.0];
+        gemv_gradual_into(0.5, &mut out_sub, 1.0, tiny_view, &[1e-200, 1e-200]).unwrap();
+        assert_eq!(out_sub, [1.0, -2.0]);
+        let mut out_sub_t = [2.0, -4.0];
+        gemv_t_gradual_into(0.5, &mut out_sub_t, 1.0, tiny_view, &[1e-200, 1e-200]).unwrap();
+        assert_eq!(out_sub_t, [1.0, -2.0]);
+        let mut out_sub_pm = [2.0, -4.0];
+        tiny_pm
+            .mat_vec_gradual_update(0.5, &mut out_sub_pm, 1.0, &[1e-200, 1e-200])
+            .unwrap();
+        assert_eq!(out_sub_pm, [1.0, -2.0]);
+
+        let huge_rm = [1e200; 4];
+        let huge_view = mat_ref_row_major(&huge_rm, 2, 2).unwrap();
+        let mut out_ov = [0.0; 2];
+        assert!(matches!(
+            gemv_gradual_into(0.0, &mut out_ov, 1.0, huge_view, &[1e200, 1e200]),
+            Err(SoError::NumericalInstability(_))
+        ));
+        assert!(matches!(
+            gemv_t_gradual_into(0.0, &mut out_ov, 1.0, huge_view, &[1e200, 1e200]),
+            Err(SoError::NumericalInstability(_))
+        ));
+
+        // 3. Zero-mask finiteness red line (S1): alpha == 0.0, x[j] == 0.0, and 0-row/0-col
+        //    empty-output matrices must never swallow NaN/Inf in v/x or A.
+        let mut out2 = [0.0; 2];
+        let ok_pm = PrevalidatedMat::from_row_major(vec![1.0; 4], 2, 2).unwrap();
+        let bad_v = [1.0, f64::NAN];
+        let bad_inf = [f64::NEG_INFINITY, 1.0];
+        assert!(matches!(
+            ok_pm.mat_vec_update(0.0, &mut out2, 0.0, &bad_v),
+            Err(SoError::NonFiniteInput { index: 1, .. })
+        ));
+        assert!(matches!(
+            ok_pm.mat_vec_t_update(0.0, &mut out2, 0.0, &bad_v),
+            Err(SoError::NonFiniteInput { index: 1, .. })
+        ));
+        assert!(matches!(
+            ok_pm.mat_vec_gradual_update(0.0, &mut out2, 0.0, &bad_inf),
+            Err(SoError::NonFiniteInput { index: 0, .. })
+        ));
+        assert!(matches!(
+            ok_pm.mat_vec_t_gradual_update(0.0, &mut out2, 0.0, &bad_inf),
+            Err(SoError::NonFiniteInput { index: 0, .. })
+        ));
+
+        let nan_mat_data = [1.0, f64::NAN, 2.0, 3.0];
+        let nan_mat = mat_ref_row_major(&nan_mat_data, 2, 2).unwrap();
+        assert!(matches!(
+            gemv_gradual_into(0.0, &mut out2, 1.0, nan_mat, &[1.0, 0.0]),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+        assert!(matches!(
+            gemv_t_gradual_into(0.0, &mut out2, 1.0, nan_mat, &[0.0, 1.0]),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+        assert!(matches!(
+            gemv_gradual_into(0.0, &mut out2, 0.0, nan_mat, &[1.0, 2.0]),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+        assert!(matches!(
+            gemv_t_gradual_into(0.0, &mut out2, 0.0, nan_mat, &[1.0, 2.0]),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+
+        // 0-row (forward) and 0-col (transpose) empty-output matrices must reject non-finite v/x.
+        let empty_rows_pm = PrevalidatedMat::from_row_major(vec![], 0, 2).unwrap();
+        let empty_cols_pm = PrevalidatedMat::from_row_major(vec![], 2, 0).unwrap();
+        let empty_rows_view = mat_ref_row_major(&[], 0, 2).unwrap();
+        let empty_cols_view = mat_ref_row_major(&[], 2, 0).unwrap();
+        assert!(matches!(
+            empty_rows_pm.mat_vec_mul_into(&bad_v, &mut []),
+            Err(SoError::NonFiniteInput { index: 1, .. })
+        ));
+        assert!(matches!(
+            empty_rows_pm.mat_vec_gradual_into(&bad_inf, &mut []),
+            Err(SoError::NonFiniteInput { index: 0, .. })
+        ));
+        assert!(matches!(
+            empty_cols_pm.mat_vec_t_update(0.0, &mut [], 1.0, &bad_v),
+            Err(SoError::NonFiniteInput { index: 1, .. })
+        ));
+        assert!(matches!(
+            empty_cols_pm.mat_vec_t_gradual_update(0.0, &mut [], 1.0, &bad_inf),
+            Err(SoError::NonFiniteInput { index: 0, .. })
+        ));
+        assert!(matches!(
+            mat_vec_update(0.0, &mut [], 1.0, empty_rows_view, &bad_v),
+            Err(SoError::NonFiniteInput { index: 1, .. })
+        ));
+        assert!(matches!(
+            gemv_gradual_into(0.0, &mut [], 1.0, empty_rows_view, &bad_v),
+            Err(SoError::NonFiniteInput { index: 1, .. })
+        ));
+        assert!(matches!(
+            gemv_t_gradual_into(0.0, &mut [], 1.0, empty_cols_view, &bad_inf),
+            Err(SoError::NonFiniteInput { index: 0, .. })
+        ));
     }
 }

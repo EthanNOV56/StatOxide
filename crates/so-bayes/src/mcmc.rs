@@ -3601,13 +3601,7 @@ fn esh_kick_in_place(
     }
 
     let delta = half_eps * g_norm / c;
-    let u_par = match so_linalg::dot(u, e_buf) {
-        Ok(val) => val.clamp(-1.0, 1.0),
-        // Both u and e_buf are finite unit vectors (|u^T e| <= 1), so
-        // recover_dot can only fail on benign subnormal underflow to 0.0.
-        Err(SoError::NumericalInstability(_)) => 0.0,
-        Err(err) => return Err(err),
-    };
+    let u_par = so_linalg::dot_gradual(u, e_buf)?.clamp(-1.0, 1.0);
     for ((up, &uj), &ej) in u_perp.iter_mut().zip(u.iter()).zip(e_buf.iter()) {
         *up = uj - u_par * ej;
     }

@@ -465,6 +465,23 @@ pub struct SparseSelInv {
 }
 
 impl SparseSelInv {
+    /// Preallocate a reusable [`SparseSelInv`] buffer matching the filled Cholesky sparsity
+    /// pattern $\operatorname{pattern}(P^\top (L + L^\top) P)$ of `symbolic`, without requiring
+    /// a numeric [`SparseCholesky`] factor beforehand.
+    ///
+    /// Pairing `SparseSelInv::from_symbolic(&sym)` with [`SparseCholesky::selected_inverse_into`]
+    /// and a pre-sized [`Workspace`] enables strictly zero-allocation selected inversion
+    /// starting at iteration 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::NumericalInstability`] if the symmetric nonzero count overflows `usize`
+    /// or buffer allocation fails.
+    pub fn from_symbolic(symbolic: &SymbolicSparseCholesky) -> SoResult<Self> {
+        let inner = LsSparseSelInv::from_symbolic(&symbolic.inner).map_err(crate::map_error)?;
+        Ok(Self { inner })
+    }
+
     /// Number of rows (`n`).
     #[inline]
     #[must_use]
@@ -1416,5 +1433,72 @@ mod tests {
             sym.scatter_values_into(&[(4, 0, 1.0)], &mut vals),
             Err(SoError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn selinv_from_symbolic_stationary_ar1_cycle_d1000_subnormal_fill_decay() {
+        // Stationary circulant AR(1) precision matrix Q of dimension d_u = 1000 with rho = 0.1
+        // and closing cycle entry (999, 0, -rho). Closing the 1000-ring induces chordal fill-in
+        // across >330 hops where rho^k < 2^-1075 decays into IEEE-754 subnormals/zero.
+        let n = 1000_usize;
+        let rho = 0.1_f64;
+        let diag = 1.0 + rho * rho;
+        let mut triplets = Vec::with_capacity(2 * n);
+        for i in 0..n {
+            triplets.push((i, i, diag));
+            if i + 1 < n {
+                triplets.push((i + 1, i, -rho));
+            }
+        }
+        triplets.push((n - 1, 0, -rho));
+
+        let a_csc = SparseCsc::from_triplets(n, n, &triplets).unwrap();
+        let sym = SymbolicSparseCholesky::analyze(&a_csc).unwrap();
+        let mut selinv = SparseSelInv::from_symbolic(&sym).unwrap();
+        assert_eq!(selinv.len(), n);
+        assert_eq!(selinv.nnz(), 2 * sym.nnz_l() - n);
+
+        let factor_bytes = sym.factor_workspace_bytes().unwrap();
+        let mut factor_ws = Workspace::with_capacity_bytes(factor_bytes).unwrap();
+        let chol = SparseCholesky::factor_with_symbolic(&sym, &a_csc, &mut factor_ws).unwrap();
+
+        let selinv_bytes = chol.selinv_workspace_bytes().unwrap();
+        let mut selinv_ws = Workspace::with_capacity_bytes(selinv_bytes).unwrap();
+        let cap_before = selinv_ws.capacity_bytes();
+        let ptr_before = selinv.values().as_ptr();
+        chol.selected_inverse_into(&mut selinv, &mut selinv_ws)
+            .unwrap();
+        assert_eq!(selinv_ws.capacity_bytes(), cap_before);
+        assert_eq!(selinv.values().as_ptr(), ptr_before);
+        assert!(selinv.values().iter().all(|v| v.is_finite()));
+
+        // Exact circulant AR(1) inverse entries: diag = 1 / (1 - rho^2), neighbor = rho / (1 - rho^2).
+        let exact_diag = 1.0 / (1.0 - rho * rho);
+        let exact_adj = rho / (1.0 - rho * rho);
+        for i in 0..n {
+            let d_got = selinv.get(i, i).unwrap();
+            assert!(
+                (d_got - exact_diag).abs() <= 1e-12,
+                "diag[{i}] mismatch: got {d_got}, expected {exact_diag}"
+            );
+            if i + 1 < n {
+                let adj_got = selinv.get(i + 1, i).unwrap();
+                assert!(
+                    (adj_got - exact_adj).abs() <= 1e-12,
+                    "adj({},{i}) mismatch: got {adj_got}, expected {exact_adj}",
+                    i + 1
+                );
+            }
+        }
+        let cycle_got = selinv.get(n - 1, 0).unwrap();
+        assert!((cycle_got - exact_adj).abs() <= 1e-12);
+
+        // Verify exact trace identity tr(A^-1 A) == n with zero workspace growth.
+        let tr = sparse_spd_trace_ainv_b_with_workspace(&chol, &a_csc, &mut selinv_ws).unwrap();
+        assert_eq!(selinv_ws.capacity_bytes(), cap_before);
+        assert!(
+            (tr - (n as f64)).abs() <= 1e-10,
+            "tr(A^-1 A) = {tr}, expected {n}"
+        );
     }
 }

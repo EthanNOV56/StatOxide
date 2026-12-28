@@ -234,7 +234,8 @@ struct SparseLaplaceEngine<'a> {
     symbolic: SymbolicSparseCholesky,
     diag_csc_pos: Vec<usize>,
     chol: Option<SparseCholesky>,
-    selinv: Option<SparseSelInv>,
+    selinv: SparseSelInv,
+    selinv_valid: bool,
     factor_ws: Workspace,
     selinv_ws: Workspace,
     eval_ws: EvalWorkspace,
@@ -283,6 +284,7 @@ impl<'a> SparseLaplaceEngine<'a> {
         let factor_bytes = symbolic.factor_workspace_bytes()?;
         let factor_ws =
             Workspace::with_capacity_bytes(factor_bytes).map_err(so_linalg::map_error)?;
+        let selinv = SparseSelInv::from_symbolic(&symbolic)?;
 
         let u_default = match u_init {
             Some(u0) => {
@@ -307,7 +309,8 @@ impl<'a> SparseLaplaceEngine<'a> {
             symbolic,
             diag_csc_pos,
             chol: None,
-            selinv: None,
+            selinv,
+            selinv_valid: false,
             factor_ws,
             selinv_ws: Workspace::new(),
             eval_ws: graph.new_workspace(),
@@ -342,6 +345,7 @@ impl<'a> SparseLaplaceEngine<'a> {
     }
 
     fn factor_or_refactor(&mut self, use_damped: bool) -> SoResult<()> {
+        self.selinv_valid = false;
         let vals = if use_damped {
             &self.h_damped
         } else {
@@ -692,16 +696,14 @@ impl<'a> SparseLaplaceEngine<'a> {
             return Ok((inner, marginal_logp));
         }
 
-        // Update reusable Takahashi selected inverse (zero heap allocation after first call).
+        // Update reusable Takahashi selected inverse (zero heap allocation from iter 0).
         {
+            self.selinv_valid = false;
             let chol = self.chol.as_ref().ok_or_else(|| {
                 SoError::SingularMatrix("missing valid SparseCholesky for SelInv".to_owned())
             })?;
-            if let Some(ref mut selinv) = self.selinv {
-                chol.selected_inverse_into(selinv, &mut self.selinv_ws)?;
-            } else {
-                self.selinv = Some(chol.selected_inverse()?);
-            }
+            chol.selected_inverse_into(&mut self.selinv, &mut self.selinv_ws)?;
+            self.selinv_valid = true;
         }
 
         // Accumulate [t_theta; g3_u] = -sum_{q=0}^{C-1} nabla^3 ell[., e^(q), w^(q)]
@@ -716,24 +718,19 @@ impl<'a> SparseLaplaceEngine<'a> {
             for &u in self.coloring.vertices_of_color(q) {
                 self.tangent1[self.latent_indices[u]] = 1.0;
             }
-            {
-                let selinv = self.selinv.as_ref().ok_or_else(|| {
-                    SoError::NumericalInstability("missing SparseSelInv".to_owned())
+            for entry in self.coloring.recoveries_of_color(q) {
+                let z_ij = self.selinv.get(entry.row, entry.col).ok_or_else(|| {
+                    SoError::NumericalInstability(format!(
+                        "SelInv missing pattern entry ({}, {})",
+                        entry.row, entry.col
+                    ))
                 })?;
-                for entry in self.coloring.recoveries_of_color(q) {
-                    let z_ij = selinv.get(entry.row, entry.col).ok_or_else(|| {
-                        SoError::NumericalInstability(format!(
-                            "SelInv missing pattern entry ({}, {})",
-                            entry.row, entry.col
-                        ))
-                    })?;
-                    let w_contrib = if entry.row == entry.col {
-                        0.5 * z_ij
-                    } else {
-                        z_ij
-                    };
-                    self.tangent2[self.latent_indices[entry.read_row]] += w_contrib;
-                }
+                let w_contrib = if entry.row == entry.col {
+                    0.5 * z_ij
+                } else {
+                    z_ij
+                };
+                self.tangent2[self.latent_indices[entry.read_row]] += w_contrib;
             }
 
             let out3 = self.graph.eval_third_dir(
@@ -798,15 +795,15 @@ impl<'a> SparseLaplaceEngine<'a> {
     }
 
     fn conditional_latent_variances(&self) -> SoResult<Vec<f64>> {
+        if !self.selinv_valid {
+            return Err(SoError::NumericalInstability(
+                "missing valid SparseSelInv for conditional variance".to_owned(),
+            ));
+        }
         let d_u = self.latent_indices.len();
-        let selinv = self.selinv.as_ref().ok_or_else(|| {
-            SoError::NumericalInstability(
-                "missing SparseSelInv for conditional variance".to_owned(),
-            )
-        })?;
         let mut vars = Vec::with_capacity(d_u);
         for i in 0..d_u {
-            let v = selinv.get(i, i).ok_or_else(|| {
+            let v = self.selinv.get(i, i).ok_or_else(|| {
                 SoError::NumericalInstability(format!("SelInv missing diagonal ({i}, {i})"))
             })?;
             vars.push(v);
@@ -1774,5 +1771,64 @@ mod tests {
                 &format!("d_u=1000 AR(1) grad[{k}] vs FD"),
             );
         }
+    }
+
+    #[test]
+    fn selinv_valid_fails_closed_after_factor_or_refactor_until_refreshed() {
+        let mut gb = GraphBuilder::new();
+        let theta = gb.param("theta");
+        let u0 = gb.param("u0");
+        let u1 = gb.param("u1");
+        let c_half = gb.constant(-0.5);
+        let d0 = gb.sub(u0, theta);
+        let d1 = gb.sub(u1, theta);
+        let sq0 = gb.square(d0);
+        let sq1 = gb.square(d1);
+        let s01 = gb.add(sq0, sq1);
+        let logp = gb.mul(c_half, s01);
+        let graph = gb.compile(logp).unwrap();
+
+        let theta_idx = [0_usize];
+        let latent_idx = [1_usize, 2_usize];
+        let cfg = SparseLaplaceConfig::default();
+        let mut engine = SparseLaplaceEngine::new(&graph, &theta_idx, &latent_idx, None).unwrap();
+
+        // 1. Before any selected_inverse_into call, conditional_latent_variances must fail closed.
+        assert!(matches!(
+            engine.conditional_latent_variances(),
+            Err(SoError::NumericalInstability(_))
+        ));
+
+        // 2. After eval_marginal_and_grad, selinv is populated and valid.
+        let mut grad = [0.0];
+        engine
+            .eval_marginal_and_grad(&[1.0], &cfg, &mut grad)
+            .unwrap();
+        let vars = engine.conditional_latent_variances().unwrap();
+        assert_eq!(vars.len(), 2);
+        assert_close(vars[0], 1.0, 1e-13, "cond var[0]");
+        assert_close(vars[1], 1.0, 1e-13, "cond var[1]");
+
+        // 3. Mutating self.chol via factor_or_refactor (or solve_inner_mode) must immediately
+        //    invalidate selinv so stale entries can never be read.
+        engine.factor_or_refactor(false).unwrap();
+        assert!(matches!(
+            engine.conditional_latent_variances(),
+            Err(SoError::NumericalInstability(_))
+        ));
+
+        engine.solve_inner_mode(&[2.0], false, &cfg).unwrap();
+        assert!(matches!(
+            engine.conditional_latent_variances(),
+            Err(SoError::NumericalInstability(_))
+        ));
+
+        // 4. Refreshing via eval_marginal_and_grad restores valid SelInv.
+        engine
+            .eval_marginal_and_grad(&[2.0], &cfg, &mut grad)
+            .unwrap();
+        let refreshed = engine.conditional_latent_variances().unwrap();
+        assert_close(refreshed[0], 1.0, 1e-13, "refreshed var[0]");
+        assert_close(refreshed[1], 1.0, 1e-13, "refreshed var[1]");
     }
 }

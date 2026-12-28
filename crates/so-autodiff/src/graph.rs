@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use so_core::{SoError, SoResult, validate_finite_slice};
 use so_linalg::{
-    Mat, MatRef, PrevalidatedMat, cholesky_packed_lower_in_place, dot, l2_norm, mat_to_row_major,
-    packed_lower_len, symmetrize, trsv_packed_lower_in_place, trsv_packed_lower_t_in_place,
-    validate_finite_mat,
+    Mat, MatRef, PrevalidatedMat, cholesky_packed_lower_in_place, dot_gradual, l2_norm,
+    mat_to_row_major, packed_lower_len, symmetrize, trsv_packed_lower_in_place,
+    trsv_packed_lower_t_in_place, validate_finite_mat,
 };
 use so_special::NeumaierSum;
 
@@ -2938,116 +2938,68 @@ fn bernoulli_logit_logpmf_and_resid_dual(eta: Dual, y: f64) -> (Dual, Dual) {
     (ll, resid)
 }
 
-/// Contiguous row-major fallback `out = X * v` in plain IEEE-754 arithmetic
-/// (zero `f64::mul_add`), used when LinearSpan's exact range replay rejects
-/// benign underflow of tiny nonzero products to `0.0`.
-#[cold]
-fn gemv_row_major_fallback(x_data: &[f64], n_feat: usize, v: &[f64], out: &mut [f64]) {
-    if n_feat == 0 {
-        out.fill(0.0);
-        return;
-    }
-    let (v4, v_rem) = v.as_chunks::<4>();
-    for (dst, row) in out.iter_mut().zip(x_data.chunks_exact(n_feat)) {
-        let (r4, r_rem) = row.as_chunks::<4>();
-        let mut s0 = 0.0_f64;
-        let mut s1 = 0.0_f64;
-        let mut s2 = 0.0_f64;
-        let mut s3 = 0.0_f64;
-        for (rc, vc) in r4.iter().zip(v4.iter()) {
-            s0 += rc[0] * vc[0];
-            s1 += rc[1] * vc[1];
-            s2 += rc[2] * vc[2];
-            s3 += rc[3] * vc[3];
-        }
-        let mut rem = 0.0_f64;
-        for (&xij, &vj) in r_rem.iter().zip(v_rem.iter()) {
-            rem += xij * vj;
-        }
-        *dst = ((s0 + s1) + (s2 + s3)) + rem;
-    }
-}
-
 /// Zero-allocation contiguous row-major matrix-vector product `out = X * v`
-/// for pre-validated row-major `x_mat` (`n_obs x n_feat`) and finite `v` (`n_feat`).
+/// for pre-validated row-major `x_mat` (`n_obs x n_feat`) and finite `v` (`n_feat`),
+/// using IEEE-754 gradual underflow and fail-closed overflow detection.
 pub(crate) fn gemv_row_major_into(
     x_mat: &PrevalidatedMat,
     v: &[f64],
     out: &mut [f64],
 ) -> SoResult<()> {
+    let n_obs = x_mat.nrows();
     let n_feat = x_mat.ncols();
+    if n_feat == 0 || n_obs == 0 || v.len() != n_feat || out.len() != n_obs || !x_mat.is_ordinary()
+    {
+        return x_mat.mat_vec_gradual_into(v, out);
+    }
     let x_data = x_mat.as_slice();
     match n_feat {
-        0 => {
-            out.fill(0.0);
-            Ok(())
-        }
         1 => {
             let b0 = v[0];
+            let mut all_finite = true;
             for (dst, &x0) in out.iter_mut().zip(x_data.iter()) {
-                *dst = x0 * b0;
+                let val = x0 * b0;
+                *dst = val;
+                all_finite &= val.is_finite();
+            }
+            if !all_finite {
+                return x_mat.mat_vec_gradual_into(v, out);
             }
             Ok(())
         }
         2 => {
             let (b0, b1) = (v[0], v[1]);
+            let mut all_finite = true;
             for (dst, row) in out.iter_mut().zip(x_data.as_chunks::<2>().0) {
-                *dst = row[0] * b0 + row[1] * b1;
+                let val = row[0] * b0 + row[1] * b1;
+                *dst = val;
+                all_finite &= val.is_finite();
+            }
+            if !all_finite {
+                return x_mat.mat_vec_gradual_into(v, out);
             }
             Ok(())
         }
         3 => {
             let (b0, b1, b2) = (v[0], v[1], v[2]);
+            let mut all_finite = true;
             for (dst, row) in out.iter_mut().zip(x_data.as_chunks::<3>().0) {
-                *dst = (row[0] * b0 + row[1] * b1) + row[2] * b2;
+                let val = (row[0] * b0 + row[1] * b1) + row[2] * b2;
+                *dst = val;
+                all_finite &= val.is_finite();
+            }
+            if !all_finite {
+                return x_mat.mat_vec_gradual_into(v, out);
             }
             Ok(())
         }
-        _ => match x_mat.mat_vec_mul_into(v, out) {
-            Ok(()) => Ok(()),
-            Err(SoError::NumericalInstability(_)) => {
-                gemv_row_major_fallback(x_data, n_feat, v, out);
-                Ok(())
-            }
-            Err(err) => Err(err),
-        },
-    }
-}
-
-/// Contiguous row-major transposed fallback `out = alpha * X^T * w` in plain IEEE-754
-/// arithmetic (zero `f64::mul_add`), used when `n_obs < 4` or when LinearSpan's exact
-/// range replay rejects benign underflow of tiny nonzero products to `0.0`.
-fn gemv_row_major_t_fallback(
-    x_data: &[f64],
-    n_feat: usize,
-    alpha: f64,
-    w: &[f64],
-    out: &mut [f64],
-) {
-    out.fill(0.0);
-    if n_feat == 0 || alpha == 0.0 {
-        return;
-    }
-    for (row, &wi) in x_data.chunks_exact(n_feat).zip(w.iter()) {
-        if wi == 0.0 {
-            continue;
-        }
-        let awi = alpha * wi;
-        if awi != 0.0 && awi.is_finite() {
-            for (dst, &xij) in out.iter_mut().zip(row.iter()) {
-                *dst += awi * xij;
-            }
-        } else {
-            for (dst, &xij) in out.iter_mut().zip(row.iter()) {
-                *dst += alpha * (wi * xij);
-            }
-        }
+        _ => x_mat.mat_vec_gradual_into(v, out),
     }
 }
 
 /// Zero-allocation contiguous row-major transposed matrix-vector product
 /// `out = alpha * X^T * w` for pre-validated row-major `x_mat` (`n_obs x n_feat`) and
-/// finite `w` (`n_obs`).
+/// finite `w` (`n_obs`), using IEEE-754 gradual underflow and fail-closed overflow detection.
 pub(crate) fn gemv_row_major_t_into(
     x_mat: &PrevalidatedMat,
     alpha: f64,
@@ -3056,50 +3008,34 @@ pub(crate) fn gemv_row_major_t_into(
 ) -> SoResult<()> {
     let n_obs = x_mat.nrows();
     let n_feat = x_mat.ncols();
+    if !alpha.is_finite()
+        || alpha == 0.0
+        || n_obs == 0
+        || n_feat == 0
+        || w.len() != n_obs
+        || out.len() != n_feat
+        || !x_mat.is_ordinary()
+        || !(1e-80..=1e80).contains(&alpha.abs())
+    {
+        return x_mat.mat_vec_t_gradual_update(0.0, out, alpha, w);
+    }
     let x_data = x_mat.as_slice();
-    if n_feat == 0 {
-        return Ok(());
-    }
-    if !alpha.is_finite() {
-        return Err(SoError::NumericalInstability(format!(
-            "non-finite scalar factor {alpha} in transposed linear gradient"
-        )));
-    }
-    if alpha == 0.0 || n_obs == 0 {
-        out.fill(0.0);
-        return Ok(());
-    }
     match n_feat {
-        1 => {
-            let s = match dot(x_data, w) {
-                Ok(v) => v,
-                Err(SoError::NumericalInstability(_)) => {
-                    let (x4, xr) = x_data.as_chunks::<4>();
-                    let (w4, wr) = w.as_chunks::<4>();
-                    let mut s0 = 0.0_f64;
-                    let mut s1 = 0.0_f64;
-                    let mut s2 = 0.0_f64;
-                    let mut s3 = 0.0_f64;
-                    for (xc, wc) in x4.iter().zip(w4.iter()) {
-                        s0 += xc[0] * wc[0];
-                        s1 += xc[1] * wc[1];
-                        s2 += xc[2] * wc[2];
-                        s3 += xc[3] * wc[3];
-                    }
-                    let mut rem = 0.0_f64;
-                    for (&xi, &wi) in xr.iter().zip(wr.iter()) {
-                        rem += xi * wi;
-                    }
-                    ((s0 + s1) + (s2 + s3)) + rem
+        1 => match dot_gradual(x_data, w) {
+            Ok(s) => {
+                let prod = alpha * s;
+                if prod.is_finite() {
+                    out[0] = prod;
+                    Ok(())
+                } else {
+                    x_mat.mat_vec_t_gradual_update(0.0, out, alpha, w)
                 }
-                Err(err) => return Err(err),
-            };
-            out[0] = alpha * s;
-            if !out[0].is_finite() {
-                gemv_row_major_t_fallback(x_data, n_feat, alpha, w, out);
             }
-            Ok(())
-        }
+            Err(SoError::NumericalInstability(_)) => {
+                x_mat.mat_vec_t_gradual_update(0.0, out, alpha, w)
+            }
+            Err(err) => Err(err),
+        },
         2 => {
             let mut g0 = 0.0_f64;
             let mut g1 = 0.0_f64;
@@ -3107,11 +3043,13 @@ pub(crate) fn gemv_row_major_t_into(
                 g0 += wi * row[0];
                 g1 += wi * row[1];
             }
-            out[0] = alpha * g0;
-            out[1] = alpha * g1;
-            if !out[0].is_finite() || !out[1].is_finite() {
-                gemv_row_major_t_fallback(x_data, n_feat, alpha, w, out);
+            let r0 = alpha * g0;
+            let r1 = alpha * g1;
+            if !r0.is_finite() || !r1.is_finite() {
+                return x_mat.mat_vec_t_gradual_update(0.0, out, alpha, w);
             }
+            out[0] = r0;
+            out[1] = r1;
             Ok(())
         }
         3 => {
@@ -3123,26 +3061,18 @@ pub(crate) fn gemv_row_major_t_into(
                 g1 += wi * row[1];
                 g2 += wi * row[2];
             }
-            out[0] = alpha * g0;
-            out[1] = alpha * g1;
-            out[2] = alpha * g2;
-            if !out[0].is_finite() || !out[1].is_finite() || !out[2].is_finite() {
-                gemv_row_major_t_fallback(x_data, n_feat, alpha, w, out);
+            let r0 = alpha * g0;
+            let r1 = alpha * g1;
+            let r2 = alpha * g2;
+            if !r0.is_finite() || !r1.is_finite() || !r2.is_finite() {
+                return x_mat.mat_vec_t_gradual_update(0.0, out, alpha, w);
             }
+            out[0] = r0;
+            out[1] = r1;
+            out[2] = r2;
             Ok(())
         }
-        _ if n_obs < 4 => {
-            gemv_row_major_t_fallback(x_data, n_feat, alpha, w, out);
-            Ok(())
-        }
-        _ => match x_mat.mat_vec_t_update(0.0, out, alpha, w) {
-            Ok(()) => Ok(()),
-            Err(SoError::NumericalInstability(_)) => {
-                gemv_row_major_t_fallback(x_data, n_feat, alpha, w, out);
-                Ok(())
-            }
-            Err(err) => Err(err),
-        },
+        _ => x_mat.mat_vec_t_gradual_update(0.0, out, alpha, w),
     }
 }
 
@@ -3319,5 +3249,81 @@ fn cholesky_pullback_packed_dual(
                 l_bar[row_j + k] -= t * l[row_i + k];
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod gemv_tests {
+    use super::*;
+
+    #[test]
+    fn gemv_row_major_small_p_matches_gradual_on_cancelled_overflow_and_guards() {
+        // S2 Counterexample A: cancelled intermediate overflow for n_feat = 2 and 3 matches n_feat = 4.
+        let pm2 = PrevalidatedMat::from_row_major(vec![1e200, -1e200], 1, 2).unwrap();
+        let mut out2 = [f64::NAN];
+        gemv_row_major_into(&pm2, &[1e200, 1e200], &mut out2).unwrap();
+        assert_eq!(out2, [0.0]);
+
+        let pm3 = PrevalidatedMat::from_row_major(vec![1e200, -1e200, 1.5], 1, 3).unwrap();
+        let mut out3 = [f64::NAN];
+        gemv_row_major_into(&pm3, &[1e200, 1e200, 2.0], &mut out3).unwrap();
+        assert!((out3[0] - 3.0).abs() <= 1e-14);
+
+        // S2 Counterexample B: genuine overflow, non-finite inputs, and short-slice dimensions.
+        let pm1 = PrevalidatedMat::from_row_major(vec![1e200], 1, 1).unwrap();
+        let mut out1 = [0.0];
+        assert!(matches!(
+            gemv_row_major_into(&pm1, &[1e200], &mut out1),
+            Err(SoError::NumericalInstability(_))
+        ));
+        assert!(matches!(
+            gemv_row_major_into(&pm1, &[], &mut out1),
+            Err(SoError::DimensionMismatch { .. })
+        ));
+        let pm1_ord = PrevalidatedMat::from_row_major(vec![0.0], 1, 1).unwrap();
+        assert!(matches!(
+            gemv_row_major_into(&pm1_ord, &[f64::NAN], &mut out1),
+            Err(SoError::NonFiniteInput { index: 0, .. })
+        ));
+        assert!(matches!(
+            gemv_row_major_into(&pm1_ord, &[f64::INFINITY], &mut out1),
+            Err(SoError::NonFiniteInput { index: 0, .. })
+        ));
+
+        // 0-row forward GEMV rejects non-finite v.
+        let pm_empty = PrevalidatedMat::from_row_major(vec![], 0, 2).unwrap();
+        assert!(matches!(
+            gemv_row_major_into(&pm_empty, &[1.0, f64::NAN], &mut []),
+            Err(SoError::NonFiniteInput { index: 1, .. })
+        ));
+
+        // Transposed GEMV: non-finite alpha -> NonFiniteInput; alpha == 0.0 / 0-col / 0-row
+        // still validate w finiteness and slice lengths.
+        let pm_t2 = PrevalidatedMat::from_row_major(vec![1.0, 2.0, 3.0, 4.0], 2, 2).unwrap();
+        let mut g2 = [0.0; 2];
+        assert!(matches!(
+            gemv_row_major_t_into(&pm_t2, f64::NAN, &[1.0, 1.0], &mut g2),
+            Err(SoError::NonFiniteInput { .. })
+        ));
+        assert!(matches!(
+            gemv_row_major_t_into(&pm_t2, 0.0, &[1.0, f64::NAN], &mut g2),
+            Err(SoError::NonFiniteInput { index: 1, .. })
+        ));
+        assert!(matches!(
+            gemv_row_major_t_into(&pm_t2, 0.0, &[1.0], &mut g2),
+            Err(SoError::DimensionMismatch { .. })
+        ));
+        let pm_zero_col = PrevalidatedMat::from_row_major(vec![], 2, 0).unwrap();
+        assert!(matches!(
+            gemv_row_major_t_into(&pm_zero_col, 1.0, &[f64::INFINITY, 1.0], &mut []),
+            Err(SoError::NonFiniteInput { index: 0, .. })
+        ));
+
+        // Extreme alpha * tiny X^T * tiny w avoids premature underflow via exact replay.
+        let pm_tiny = PrevalidatedMat::from_row_major(vec![1e-200, 1e-200], 1, 2).unwrap();
+        let mut g_tiny = [0.0; 2];
+        gemv_row_major_t_into(&pm_tiny, 1e200, &[1e-200], &mut g_tiny).unwrap();
+        assert!((g_tiny[0] - 1e-200).abs() <= 1e-214);
+        assert!((g_tiny[1] - 1e-200).abs() <= 1e-214);
     }
 }
