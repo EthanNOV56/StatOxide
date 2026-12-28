@@ -578,10 +578,10 @@ fn bench_bayes_formula_model(cfg: &RunConfig) -> Result<Option<BenchCaseResult>,
     let mut y = Vec::with_capacity(n);
     let mut grp = Vec::with_capacity(n);
     let group_eff: Vec<f64> = (0..n_groups).map(|_| 0.7 * rng.standard_normal()).collect();
-    for g in 0..n_groups {
+    for (g, &eff) in group_eff.iter().enumerate() {
         for _ in 0..per_group {
             let xi = rng.standard_normal();
-            let yi = 1.5 + 2.0 * xi + group_eff[g] + 0.5 * rng.standard_normal();
+            let yi = 1.5 + 2.0 * xi + eff + 0.5 * rng.standard_normal();
             x.push(xi);
             y.push(yi);
             grp.push(format!("g{g}"));

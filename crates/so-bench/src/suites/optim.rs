@@ -442,21 +442,18 @@ fn bench_irls_binomial_n10k_p15(cfg: &RunConfig) -> Result<Option<BenchCaseResul
     )
 }
 
-fn make_woodbury_admm_fixture(
-    n: usize,
-    k: usize,
-    m: usize,
-    seed: u64,
-) -> (
-    Vec<f64>,
-    Mat<f64>,
-    Vec<f64>,
-    Vec<f64>,
-    Vec<f64>,
-    Mat<f64>,
-    Vec<f64>,
-    Vec<f64>,
-) {
+struct WoodburyAdmmFixture {
+    diag_q: Vec<f64>,
+    b: Mat<f64>,
+    c: Vec<f64>,
+    lb: Vec<f64>,
+    ub: Vec<f64>,
+    a: Mat<f64>,
+    a_lo: Vec<f64>,
+    a_hi: Vec<f64>,
+}
+
+fn make_woodbury_admm_fixture(n: usize, k: usize, m: usize, seed: u64) -> WoodburyAdmmFixture {
     let mut rng = SoRng::seed(seed);
     let diag_q: Vec<f64> = (0..n).map(|i| 0.25 + 0.01 * ((i % 17) as f64)).collect();
     let b = Mat::from_fn(k, n, |_, _| 0.35 * rng.standard_normal());
@@ -474,12 +471,30 @@ fn make_woodbury_admm_fixture(
     let mut a_hi = vec![0.15_f64; m];
     a_lo[0] = 1.0;
     a_hi[0] = 1.0;
-    (diag_q, b, c, lb, ub, a, a_lo, a_hi)
+    WoodburyAdmmFixture {
+        diag_q,
+        b,
+        c,
+        lb,
+        ub,
+        a,
+        a_lo,
+        a_hi,
+    }
 }
 
 fn bench_woodbury_admm_qp_col_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
     let (n, k, m) = if cfg.quick { (128, 8, 4) } else { (512, 16, 6) };
-    let (diag_q, b_mat, c, lb, ub, a_mat, a_lo, a_hi) = make_woodbury_admm_fixture(n, k, m, 606);
+    let WoodburyAdmmFixture {
+        diag_q,
+        b: b_mat,
+        c,
+        lb,
+        ub,
+        a: a_mat,
+        a_lo,
+        a_hi,
+    } = make_woodbury_admm_fixture(n, k, m, 606);
     let b_col_buf = mat_to_col_major(b_mat.as_ref());
     let b_col = mat_ref_col_major(&b_col_buf, k, n).map_err(|e| e.to_string())?;
     let a_col_buf = mat_to_col_major(a_mat.as_ref());
@@ -528,7 +543,16 @@ fn bench_woodbury_admm_qp_col_major(cfg: &RunConfig) -> Result<Option<BenchCaseR
 
 fn bench_woodbury_admm_qp_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
     let (n, k, m) = if cfg.quick { (128, 8, 4) } else { (512, 16, 6) };
-    let (diag_q, b_mat, c, lb, ub, a_mat, a_lo, a_hi) = make_woodbury_admm_fixture(n, k, m, 606);
+    let WoodburyAdmmFixture {
+        diag_q,
+        b: b_mat,
+        c,
+        lb,
+        ub,
+        a: a_mat,
+        a_lo,
+        a_hi,
+    } = make_woodbury_admm_fixture(n, k, m, 606);
     let b_row_buf = mat_to_row_major(b_mat.as_ref());
     let b_row = mat_ref_row_major(&b_row_buf, k, n).map_err(|e| e.to_string())?;
     let a_row_buf = mat_to_row_major(a_mat.as_ref());

@@ -1877,7 +1877,7 @@ pub fn ess_adjusted_bh_test(
 
         let ref_m2_mcse_norm = ref_m
             .normalized_second_moment_mcse
-            .unwrap_or_else(|| (ref_m.second_moment_mcse / ref_m.sd) / ref_m.sd);
+            .unwrap_or((ref_m.second_moment_mcse / ref_m.sd) / ref_m.sd);
         let z_m2 = if !w_tilde_finite {
             f64::INFINITY
         } else {
