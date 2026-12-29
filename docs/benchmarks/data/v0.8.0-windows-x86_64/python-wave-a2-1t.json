@@ -1,0 +1,76 @@
+{
+  "rows": [
+    {
+      "workload": "post.predictions (Logit, N=10000)",
+      "oracle_name": "statsmodels.get_prediction",
+      "statoxide_ms": 1.7065,
+      "oracle_ms": 3.7721999999999998,
+      "speedup": 2.2104893055962496,
+      "max_abs_diff": 6.106226635438361e-16,
+      "note": ""
+    },
+    {
+      "workload": "post.avg_predictions (Logit, N=15000)",
+      "oracle_name": "statsmodels.get_prediction + delta mean",
+      "statoxide_ms": 0.6826,
+      "oracle_ms": 4.365,
+      "speedup": 6.394667447992968,
+      "max_abs_diff": 2.8796409701215e-16,
+      "note": ""
+    },
+    {
+      "workload": "post.comparisons (Logit treat 0->1, N=4000)",
+      "oracle_name": "statsmodels.get_prediction counterfactual",
+      "statoxide_ms": 1.819,
+      "oracle_ms": 6.8387,
+      "speedup": 3.75959318306762,
+      "max_abs_diff": 4.440892098500626e-16,
+      "note": ""
+    },
+    {
+      "workload": "post.avg_comparisons (Logit treat 0->1, N=15000)",
+      "oracle_name": "statsmodels.get_prediction g-comp + delta SE",
+      "statoxide_ms": 2.7814,
+      "oracle_ms": 8.797799999999999,
+      "speedup": 3.163083339325519,
+      "max_abs_diff": 5.542441505745899e-16,
+      "note": ""
+    },
+    {
+      "workload": "post.slopes (Logit dydx, N=8000)",
+      "oracle_name": "statsmodels.Logit.get_margeff(at='all')",
+      "statoxide_ms": 2.1226,
+      "oracle_ms": 0.31810000000000005,
+      "speedup": 0.14986337510600212,
+      "max_abs_diff": 1.1102230246251565e-16,
+      "note": ""
+    },
+    {
+      "workload": "post.avg_slopes (Logit dydx, N=15000)",
+      "oracle_name": "statsmodels.Logit.get_margeff(at='overall')",
+      "statoxide_ms": 1.1080999999999999,
+      "oracle_ms": 4.4885,
+      "speedup": 4.050627199711218,
+      "max_abs_diff": 6.245004513516506e-16,
+      "note": ""
+    },
+    {
+      "workload": "post.hypotheses (2-constraint Wald + TOST)",
+      "oracle_name": "statsmodels.t_test/wald_test + scipy.stats",
+      "statoxide_ms": 0.0058,
+      "oracle_ms": 1.0122,
+      "speedup": 174.51724137931035,
+      "max_abs_diff": 2.6689761511988763e-13,
+      "note": ""
+    },
+    {
+      "workload": "post.datagrid (mean_or_mode, N=20000)",
+      "oracle_name": "pandas mean/mode + MultiIndex.from_product",
+      "statoxide_ms": 0.5979,
+      "oracle_ms": 1.0759,
+      "speedup": 1.7994647934437198,
+      "max_abs_diff": 1.5178830414797062e-18,
+      "note": ""
+    }
+  ]
+}

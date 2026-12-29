@@ -180,6 +180,58 @@ def _collect_hardware_metadata() -> dict[str, Any]:
                 physical_cores = int(p_cores.stdout.strip())
         except (OSError, subprocess.TimeoutExpired):
             pass
+    elif sys.platform == "win32":
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+            ) as key:
+                val, _ = winreg.QueryValueEx(key, "ProcessorNameString")
+                if isinstance(val, str) and val.strip():
+                    cpu_model = val.strip()
+        except OSError:
+            pass
+        try:
+            import ctypes
+
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MemoryStatusEx(dwLength=ctypes.sizeof(_MemoryStatusEx))
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                ram_total_gib = round(stat.ullTotalPhys / (1024.0**3), 2)
+        except (AttributeError, OSError):
+            pass
+        try:
+            p_cores = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "(Get-CimInstance Win32_Processor | Measure-Object -Property NumberOfCores -Sum).Sum",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            if p_cores.returncode == 0 and p_cores.stdout.strip().isdigit():
+                physical_cores = int(p_cores.stdout.strip())
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
     if cpu_model == "unknown":
         proc_name = platform.processor().strip()

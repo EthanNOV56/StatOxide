@@ -1,0 +1,58 @@
+{
+  "rows": [
+    {
+      "workload": "linalg.sparse_spd_trace_ainv_b (n=600)",
+      "oracle_name": "scipy.sparse.linalg.splu trace(A^-1 B)",
+      "statoxide_ms": 0.1177,
+      "oracle_ms": 2.2345,
+      "speedup": 18.984706881903143,
+      "max_abs_diff": 5.684341886080802e-14,
+      "note": ""
+    },
+    {
+      "workload": "bayes.fit/eval_marginal_laplace (AR1 d_u=250)",
+      "oracle_name": "scipy.optimize.BFGS + scipy.sparse.splu",
+      "statoxide_ms": 15.9777,
+      "oracle_ms": 53.115,
+      "speedup": 3.324320772076081,
+      "max_abs_diff": 3.126388037344441e-13,
+      "note": ""
+    },
+    {
+      "workload": "bayes.BayesFormulaModel/fit_bayes_formula (N=400)",
+      "oracle_name": "statsmodels.GLM (Poisson)",
+      "statoxide_ms": 1.5631,
+      "oracle_ms": 2.3194,
+      "speedup": 1.4838462030580257,
+      "max_abs_diff": 0.00013532200045085485,
+      "note": ""
+    },
+    {
+      "workload": "bayes.sbc_from_ranks/draws (S=400, L=63)",
+      "oracle_name": "scipy.stats.kstest + chisquare",
+      "statoxide_ms": 331.4541,
+      "oracle_ms": 0.3558,
+      "speedup": 0.0010734517992083972,
+      "max_abs_diff": 0.0,
+      "note": ""
+    },
+    {
+      "workload": "bayes.loo_pit* (4 variants, N=120, S=1000)",
+      "oracle_name": "arviz.loo_pit (PSIS)",
+      "statoxide_ms": 136.9461,
+      "oracle_ms": 26.4757,
+      "speedup": 0.19332934636327723,
+      "max_abs_diff": 1.8227186002195417e-06,
+      "note": ""
+    },
+    {
+      "workload": "bayes.ess_adjusted_bh_test (d=8, S=2000)",
+      "oracle_name": "arviz.rhat/ess + scipy BH-FDR",
+      "statoxide_ms": 1.4759,
+      "oracle_ms": 11.404200000000001,
+      "speedup": 7.726946270072499,
+      "max_abs_diff": 0.0,
+      "note": ""
+    }
+  ]
+}

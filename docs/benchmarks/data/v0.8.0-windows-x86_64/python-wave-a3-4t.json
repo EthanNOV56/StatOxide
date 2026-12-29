@@ -1,0 +1,119 @@
+[
+  {
+    "workload": "formula.parse_multi (18 specs x100)",
+    "oracle_name": "pyfixest.DefaultFormulaParser",
+    "statoxide_ms": 3.7214,
+    "oracle_ms": 22.416900000000002,
+    "speedup": 6.023781372601709,
+    "max_abs_diff": 0.0,
+    "note": ""
+  },
+  {
+    "workload": "panel.fit_fe_poisson (200x15)",
+    "oracle_name": "pyfixest.fepois",
+    "statoxide_ms": 16.6906,
+    "oracle_ms": 11.4661,
+    "speedup": 0.6869794974416739,
+    "max_abs_diff": 2.220446049250313e-16,
+    "note": ""
+  },
+  {
+    "workload": "panel.fit_fe_poisson_formula (200x15)",
+    "oracle_name": "pyfixest.fepois",
+    "statoxide_ms": 19.049599999999998,
+    "oracle_ms": 11.4661,
+    "speedup": 0.6019076516042333,
+    "max_abs_diff": 2.220446049250313e-16,
+    "note": ""
+  },
+  {
+    "workload": "panel.fit_fe_glm (Logit 40x15)",
+    "oracle_name": "statsmodels.GLM(Binomial)",
+    "statoxide_ms": 2.9473000000000003,
+    "oracle_ms": 14.097299999999999,
+    "speedup": 4.783123536796389,
+    "max_abs_diff": 1.7208456881689926e-15,
+    "note": ""
+  },
+  {
+    "workload": "panel.fit_fe_glm_formula (Logit 40x15)",
+    "oracle_name": "statsmodels.GLM(Binomial)",
+    "statoxide_ms": 3.4198000000000004,
+    "oracle_ms": 14.097299999999999,
+    "speedup": 4.122258611614713,
+    "max_abs_diff": 1.7208456881689926e-15,
+    "note": ""
+  },
+  {
+    "workload": "panel.fit_fe_negbin (30x12)",
+    "oracle_name": "statsmodels.NegativeBinomial",
+    "statoxide_ms": 6.96545,
+    "oracle_ms": 19.1162,
+    "speedup": 2.744431443768888,
+    "max_abs_diff": 1.153523878666407e-05,
+    "note": ""
+  },
+  {
+    "workload": "panel.fit_fe_negbin_formula (30x12)",
+    "oracle_name": "statsmodels.NegativeBinomial",
+    "statoxide_ms": 7.4658500000000005,
+    "oracle_ms": 19.1162,
+    "speedup": 2.5604854102346013,
+    "max_abs_diff": 1.153523878666407e-05,
+    "note": ""
+  },
+  {
+    "workload": "panel.fit_feols_multi (18 models, 120x12)",
+    "oracle_name": "pyfixest.feols (multi)",
+    "statoxide_ms": 5.324,
+    "oracle_ms": 90.4357,
+    "speedup": 16.986419984973704,
+    "max_abs_diff": 3.3306690738754696e-16,
+    "note": ""
+  },
+  {
+    "workload": "panel.fit_fepois_multi (2 models, 120x12)",
+    "oracle_name": "pyfixest.fepois (multi)",
+    "statoxide_ms": 16.397599999999997,
+    "oracle_ms": 19.674400000000002,
+    "speedup": 1.1998341220666442,
+    "max_abs_diff": 1.1102230246251565e-16,
+    "note": ""
+  },
+  {
+    "workload": "panel.fit_feglm_multi (Logit 2 models)",
+    "oracle_name": "statsmodels.GLM (loop)",
+    "statoxide_ms": 2.9301,
+    "oracle_ms": 6.915100000000001,
+    "speedup": 2.3600218422579435,
+    "max_abs_diff": 9.43689570931383e-16,
+    "note": ""
+  },
+  {
+    "workload": "panel.fit_fenegbin_multi (NB2 2 models)",
+    "oracle_name": "statsmodels.NegativeBinomial (loop)",
+    "statoxide_ms": 10.6853,
+    "oracle_ms": 26.765400000000003,
+    "speedup": 2.5048805368122564,
+    "max_abs_diff": 1.3350960089364428e-05,
+    "note": ""
+  },
+  {
+    "workload": "panel.ritest_feols (B=499, 80x12)",
+    "oracle_name": "pyfixest.Feols.ritest",
+    "statoxide_ms": 4.6088000000000005,
+    "oracle_ms": 31.1345,
+    "speedup": 6.755446103107099,
+    "max_abs_diff": 1.3322676295501878e-15,
+    "note": ""
+  },
+  {
+    "workload": "panel.ritest_ols (B=499, N=960)",
+    "oracle_name": "scipy.stats.permutation_test",
+    "statoxide_ms": 1.8252000000000002,
+    "oracle_ms": 36.3399,
+    "speedup": 19.91009204470743,
+    "max_abs_diff": 2.220446049250313e-16,
+    "note": ""
+  }
+]
