@@ -27,6 +27,7 @@ import re
 import shutil
 import sys
 import time
+import tomllib
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -325,7 +326,7 @@ def collect_pages(repo_root: Path) -> list[DocPage]:
         parts = rel_in_docs.parts
         if parts[0] == "verification":
             section = "Verification Corpus"
-        elif parts[0] == "BENCHMARKS.md":
+        elif parts[0] in ("BENCHMARKS.md", "benchmarks"):
             section = "Benchmarks"
         elif parts[0] == "user-guide":
             section = "User Guide"
@@ -461,6 +462,7 @@ def build_nav_groups(pages: list[DocPage]) -> list[NavGroup]:
             _pick(
                 [
                     ("v0.8.0 Benchmark Report", "docs/BENCHMARKS.html"),
+                    ("v0.8.0 Windows 3-Surface Archive", "docs/benchmarks/v0.8.0-windows-x86_64.html"),
                     ("Master Roadmap (v0.8–v1.0+)", "docs/developer/roadmap/index.html"),
                     ("Coverage & Gap Matrix", "docs/developer/roadmap/coverage-matrix.html"),
                     ("4-Layer Benchmark Spec", "docs/developer/roadmap/benchmarks.html"),
@@ -1492,7 +1494,14 @@ def _render_arch_pills(items: list[tuple[str, str, str]]) -> str:
     return "".join(chips)
 
 
-def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], str]:
+def read_workspace_version(repo_root: Path) -> str:
+    """Read `[workspace.package].version` from Cargo.toml so the site stays in sync."""
+    cargo_toml = repo_root / "Cargo.toml"
+    data = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+    return str(data["workspace"]["package"]["version"])
+
+
+def render_home_content(out_rel: str, version: str) -> tuple[str, list[tuple[int, str, str]], str]:
     """Render the full-bleed StatOxide open-source product homepage."""
     install_panels = "\n".join(
         [
@@ -1588,7 +1597,7 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
   <div class="lp-container lp-hero-inner">
     <a class="lp-badge" href="changelog.html">
       <span class="lp-badge-dot" aria-hidden="true"></span>
-      <span>v0.8.0 &middot; MIT OR Apache-2.0 &middot; Pure Rust &middot; 20/21 #![forbid(unsafe_code)]</span>
+      <span>v{html.escape(version)} &middot; MIT OR Apache-2.0 &middot; Pure Rust &middot; 20/21 #![forbid(unsafe_code)]</span>
       <span class="lp-badge-arrow" aria-hidden="true">&rarr;</span>
     </a>
 
@@ -1644,9 +1653,9 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
         <div class="lp-metric-meta">32 suites &middot; 679/679 symbols</div>
       </div>
       <div class="lp-metric">
-        <div class="lp-metric-val">1,580</div>
+        <div class="lp-metric-val">4,522</div>
         <div class="lp-metric-lbl">Native R Tests</div>
-        <div class="lp-metric-meta"><code>r-statoxide</code> &middot; R CMD check 0/0/0</div>
+        <div class="lp-metric-meta"><code>r-statoxide {html.escape(version)}</code> &middot; R CMD check 0/0/0</div>
       </div>
       <div class="lp-metric">
         <div class="lp-metric-val">18</div>
@@ -1965,7 +1974,7 @@ def render_home_content(out_rel: str) -> tuple[str, list[tuple[int, str, str]], 
         </a>
         <p class="lp-footer-tag">So we know more. So we know sooner.</p>
         <p class="lp-footer-license">
-          v0.8.0 &middot; Pure Rust &middot; Dual-licensed under MIT OR Apache-2.0.
+          v{html.escape(version)} &middot; Pure Rust &middot; Dual-licensed under MIT OR Apache-2.0.
         </p>
       </div>
 
@@ -3718,6 +3727,7 @@ def build_site(repo_root: Path, out_dir: Path) -> tuple[int, int]:
     (out_dir / "assets" / "style.css").write_text(SITE_CSS, encoding="utf-8")
     (out_dir / "assets" / "site.js").write_text(SITE_JS, encoding="utf-8")
 
+    version = read_workspace_version(repo_root)
     pages = collect_pages(repo_root)
     src_to_out = {p.src_rel: p.out_rel for p in pages if p.src_rel}
     nav_groups = build_nav_groups(pages)
@@ -3725,7 +3735,7 @@ def build_site(repo_root: Path, out_dir: Path) -> tuple[int, int]:
 
     for page in pages:
         if page.is_home:
-            body_html, toc, plain_text = render_home_content(page.out_rel)
+            body_html, toc, plain_text = render_home_content(page.out_rel, version)
         else:
             md_text = (repo_root / page.src_rel).read_text(encoding="utf-8")
             body_html, toc, plain_text = render_markdown(
