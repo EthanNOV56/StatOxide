@@ -21,7 +21,9 @@ Run inside the isolated Python 3.12 oracle/rival environment (`benches/.venv`):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
+import io
 import json
 import math
 import os
@@ -404,7 +406,13 @@ def main() -> int:
     parser.add_argument("--quick", action="store_true", help="Run reduced quick smoke sizes")
     parser.add_argument("--threads", type=int, default=None, help="Symmetric thread cap")
     parser.add_argument("--filter", type=str, default=None, help="Substring workload filter")
-    parser.add_argument("--json", type=str, default=None, help="Optional JSON output path")
+    parser.add_argument(
+        "--json",
+        nargs="?",
+        const="-",
+        default=None,
+        help="Emit JSON to stdout (bare --json / '-') or write to path",
+    )
     args = parser.parse_args()
 
     suites: list[tuple[str, Callable[[bool], BenchRow]]] = [
@@ -415,11 +423,21 @@ def main() -> int:
         ("loo_pit", bench_loo_pit),
         ("ess_bh", bench_ess_bh),
     ]
-    rows: list[BenchRow] = []
-    for name, fn in suites:
-        if args.filter and args.filter.lower() not in name.lower():
-            continue
-        rows.append(fn(args.quick))
+    def _run_suites() -> list[BenchRow]:
+        out: list[BenchRow] = []
+        for name, fn in suites:
+            if args.filter and args.filter.lower() not in name.lower():
+                continue
+            out.append(fn(args.quick))
+        return out
+
+    if args.json == "-":
+        with contextlib.redirect_stdout(io.StringIO()):
+            rows = _run_suites()
+        print(json.dumps({"results": [asdict(r) for r in rows]}, indent=2))
+        return 0
+
+    rows = _run_suites()
 
     for row in rows:
         sp = f"{row.speedup:.2f}x" if row.speedup is not None else "n/a"

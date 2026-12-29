@@ -901,6 +901,85 @@ impl ResamplingPlan {
         }
     }
 
+    /// Lazily replay replicate `replicate_idx`'s per-cluster frequency multiplicities into
+    /// `cluster_counts_out` (length $G$) for [`ResamplingScheme::OneWayCluster`] in $O(G)$
+    /// time and $O(G)$ scratch memory, returning `(total_obs, n_active_rows, n_active_clusters)`.
+    ///
+    /// Consumes the exact same counter-keyed RNG draw sequence as
+    /// [`ResamplingPlan::draw_replicate_indices`] and
+    /// [`ResamplingPlan::draw_replicate_multiplicities`], preserving 0-ULP paired world
+    /// identity while enabling $O(G p^2)$ sufficient-statistic cluster resampling.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SoError::InvalidInput`] if `self.scheme()` is not
+    /// [`ResamplingScheme::OneWayCluster`] or `replicate_idx >= self.n_replicates()`,
+    /// [`SoError::DimensionMismatch`] if `cluster_counts_out.len() != G`, or
+    /// [`SoError::NumericalInstability`] on counter overflow.
+    pub fn draw_replicate_cluster_multiplicities(
+        &self,
+        replicate_idx: usize,
+        cluster_counts_out: &mut [u32],
+    ) -> SoResult<(usize, usize, usize)> {
+        if self.inner.scheme != ResamplingScheme::OneWayCluster {
+            return Err(SoError::InvalidInput(
+                "ResamplingPlan::draw_replicate_cluster_multiplicities requires OneWayCluster scheme"
+                    .to_owned(),
+            ));
+        }
+        if replicate_idx >= self.inner.n_replicates {
+            return Err(SoError::InvalidInput(format!(
+                "replicate_idx {replicate_idx} out of bounds for n_replicates {}",
+                self.inner.n_replicates
+            )));
+        }
+        let g = self.inner.group_offsets.len().saturating_sub(1);
+        if cluster_counts_out.len() != g {
+            return Err(SoError::DimensionMismatch {
+                context: "ResamplingPlan::draw_replicate_cluster_multiplicities cluster_counts_out"
+                    .to_owned(),
+                expected: g,
+                actual: cluster_counts_out.len(),
+            });
+        }
+        cluster_counts_out.fill(0);
+        let mut rng = SoRng::replicate_stream(self.inner.seed, TAG_CLUSTER, replicate_idx as u64);
+        for _ in 0..g {
+            let c = rng.gen_range_usize(g)?;
+            cluster_counts_out[c] = cluster_counts_out[c].checked_add(1).ok_or_else(|| {
+                SoError::NumericalInstability(
+                    "cluster replicate multiplicity counter overflowed u32".to_owned(),
+                )
+            })?;
+        }
+        let mut total_obs = 0usize;
+        let mut n_active_rows = 0usize;
+        let mut n_active_clusters = 0usize;
+        for (c, &kc) in cluster_counts_out.iter().enumerate() {
+            if kc == 0 {
+                continue;
+            }
+            n_active_clusters += 1;
+            let n_c = self.inner.group_offsets[c + 1] - self.inner.group_offsets[c];
+            n_active_rows = n_active_rows.checked_add(n_c).ok_or_else(|| {
+                SoError::NumericalInstability(
+                    "resampled cluster active row count overflowed usize".to_owned(),
+                )
+            })?;
+            let contrib = (kc as usize).checked_mul(n_c).ok_or_else(|| {
+                SoError::NumericalInstability(
+                    "resampled cluster total observation count overflowed usize".to_owned(),
+                )
+            })?;
+            total_obs = total_obs.checked_add(contrib).ok_or_else(|| {
+                SoError::NumericalInstability(
+                    "resampled cluster total observation count overflowed usize".to_owned(),
+                )
+            })?;
+        }
+        Ok((total_obs, n_active_rows, n_active_clusters))
+    }
+
     /// Lazily replay replicate `replicate_idx`'s per-unit frequency multiplicities into
     /// `counts_out` (length $m$), returning the total resampled observation count
     /// $M^{*(b)} = \sum_{i=0}^{m-1} m_i^{*(b)}$.
@@ -950,20 +1029,38 @@ impl ResamplingPlan {
             }
             ResamplingScheme::OneWayCluster => {
                 let g = self.inner.group_offsets.len().saturating_sub(1);
-                let mut total = 0usize;
+                let mut stack_counts = [0_u32; 256];
+                let mut heap_counts = if g > 256 { vec![0_u32; g] } else { Vec::new() };
+                let cluster_counts: &mut [u32] = if g <= 256 {
+                    &mut stack_counts[..g]
+                } else {
+                    &mut heap_counts
+                };
                 for _ in 0..g {
                     let c = rng.gen_range_usize(g)?;
+                    cluster_counts[c] = cluster_counts[c].checked_add(1).ok_or_else(|| {
+                        SoError::NumericalInstability(
+                            "replicate multiplicity counter overflowed u32".to_owned(),
+                        )
+                    })?;
+                }
+                let mut total = 0usize;
+                for (c, &kc) in cluster_counts.iter().enumerate() {
+                    if kc == 0 {
+                        continue;
+                    }
                     let start = self.inner.group_offsets[c];
                     let end = self.inner.group_offsets[c + 1];
                     let members = &self.inner.group_members[start..end];
                     for &row in members {
-                        counts_out[row] = counts_out[row].checked_add(1).ok_or_else(|| {
-                            SoError::NumericalInstability(
-                                "replicate multiplicity counter overflowed u32".to_owned(),
-                            )
-                        })?;
+                        counts_out[row] = kc;
                     }
-                    total = total.checked_add(members.len()).ok_or_else(|| {
+                    let contrib = (kc as usize).checked_mul(members.len()).ok_or_else(|| {
+                        SoError::NumericalInstability(
+                            "resampled cluster total observation count overflowed usize".to_owned(),
+                        )
+                    })?;
+                    total = total.checked_add(contrib).ok_or_else(|| {
                         SoError::NumericalInstability(
                             "resampled cluster total observation count overflowed usize".to_owned(),
                         )
@@ -3084,5 +3181,70 @@ mod tests {
         let c_cm = joint_cm.contrast(&weights).unwrap();
         assert_eq!(c_rm.estimate().to_bits(), c_cm.estimate().to_bits());
         assert_eq!(c_rm.std_error().to_bits(), c_cm.std_error().to_bits());
+    }
+
+    #[test]
+    fn draw_replicate_cluster_multiplicities_matches_unit_draws() {
+        for n_clusters in [7_usize, 260_usize] {
+            let mut ids = Vec::new();
+            let mut clusters = Vec::new();
+            let mut next_id = 1_i64;
+            for c in 0..n_clusters {
+                let sz = 1 + (c % 4);
+                for _ in 0..sz {
+                    ids.push(next_id);
+                    clusters.push((c as i64) * 3 + 10);
+                    next_id += 1;
+                }
+            }
+            let sample = Sample::new(&ids, Some(&clusters)).unwrap();
+            let rows = sample.rows();
+            let n_reps = 16_usize;
+            let plan = ResamplingPlan::one_way_cluster(&rows, n_reps, 777).unwrap();
+            let g = plan.n_clusters().unwrap();
+            assert_eq!(g, n_clusters);
+
+            let mut idx_buf = Vec::new();
+            let mut unit_counts = vec![0_u32; rows.len()];
+            let mut cluster_counts = vec![0_u32; g];
+            let mut rebuilt_unit_counts = vec![0_u32; rows.len()];
+
+            for b in 0..n_reps {
+                plan.draw_replicate_indices(b, &mut idx_buf).unwrap();
+                let total_unit = plan
+                    .draw_replicate_multiplicities(b, &mut unit_counts)
+                    .unwrap();
+                let (total_c, n_active_rows, n_active_clusters) = plan
+                    .draw_replicate_cluster_multiplicities(b, &mut cluster_counts)
+                    .unwrap();
+
+                assert_eq!(total_c, idx_buf.len());
+                assert_eq!(total_c, total_unit);
+                assert_eq!(
+                    n_active_rows,
+                    unit_counts.iter().filter(|&&v| v > 0).count()
+                );
+                assert_eq!(
+                    n_active_clusters,
+                    cluster_counts.iter().filter(|&&v| v > 0).count()
+                );
+
+                rebuilt_unit_counts.fill(0);
+                for (c, &kc) in cluster_counts.iter().enumerate() {
+                    if kc > 0 {
+                        for &row in plan.cluster_members(c).unwrap() {
+                            rebuilt_unit_counts[row] = kc;
+                        }
+                    }
+                }
+                assert_eq!(rebuilt_unit_counts, unit_counts);
+
+                let mut from_idx = vec![0_u32; rows.len()];
+                for &row in &idx_buf {
+                    from_idx[row] += 1;
+                }
+                assert_eq!(from_idx, unit_counts);
+            }
+        }
     }
 }

@@ -26,7 +26,9 @@ Run inside the isolated Python 3.12 oracle/rival environment (`benches/.venv`):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import sys
@@ -493,19 +495,31 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Wave A3 fixest/pyfixest rival benchmarks")
     parser.add_argument("--quick", action="store_true", help="Fast smoke run")
     parser.add_argument("--threads", type=int, default=None, help="Symmetric thread budget")
-    parser.add_argument("--json", action="store_true", help="Emit JSON output")
+    parser.add_argument(
+        "--json",
+        nargs="?",
+        const="-",
+        default=None,
+        help="Emit JSON to stdout (bare --json / '-') or write to path",
+    )
     args = parser.parse_args()
 
-    rows: list[BenchRow] = [bench_parse_multi(args.quick)]
-    rows.extend(bench_fe_poisson(args.quick))
-    rows.extend(bench_fe_glm_logit(args.quick))
-    rows.extend(bench_fe_negbin(args.quick))
-    rows.extend(bench_fixest_multi(args.quick))
-    rows.extend(bench_ritest(args.quick))
+    def _run_all() -> list[BenchRow]:
+        out: list[BenchRow] = [bench_parse_multi(args.quick)]
+        out.extend(bench_fe_poisson(args.quick))
+        out.extend(bench_fe_glm_logit(args.quick))
+        out.extend(bench_fe_negbin(args.quick))
+        out.extend(bench_fixest_multi(args.quick))
+        out.extend(bench_ritest(args.quick))
+        return out
 
-    if args.json:
-        print(json.dumps([asdict(r) for r in rows], indent=2))
+    if args.json == "-":
+        with contextlib.redirect_stdout(io.StringIO()):
+            rows = _run_all()
+        print(json.dumps({"results": [asdict(r) for r in rows]}, indent=2))
         return
+
+    rows = _run_all()
 
     print(f"{'Workload':<48} {'Rival':<32} {'SO (ms)':>9} {'Rival (ms)':>10} {'Speedup':>9} {'MaxDiff':>10}")
     print("-" * 124)
@@ -515,6 +529,13 @@ def main() -> None:
         so_s = f"{r.statoxide_ms:9.3f}" if r.statoxide_ms is not None else "      n/a"
         or_s = f"{r.oracle_ms:10.3f}" if r.oracle_ms is not None else "       n/a"
         print(f"{r.workload:<48} {r.oracle_name:<32} {so_s} {or_s} {sp} {md}")
+
+    if args.json:
+        out_path = Path(args.json)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps({"results": [asdict(r) for r in rows]}, indent=2), encoding="utf-8"
+        )
 
 
 if __name__ == "__main__":

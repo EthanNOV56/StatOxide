@@ -1210,6 +1210,192 @@ fn merge_cr0_restriction(
     }
 }
 
+/// Zero-temp-allocation ordinary-scale certified 4-lane compensated fast path for
+/// [`Estimate::weighted_mean`].
+///
+/// Uses an exact power-of-two weight scale factor `w_factor = 2^{-e_w}` (0-ULP identical to
+/// `Weights::equilibrated_active`), Sterbenz anchoring, 4-lane register `Dot2` accumulation,
+/// and an Ogita–Rump–Oishi cancellation gate that routes adversarial cancellations to the
+/// exact `ExactAccumulator` fallback.
+fn try_weighted_mean_fast(
+    rows_active: &Rows,
+    y_act: &[f64],
+    w_act: &[f64],
+    min_y: f64,
+    max_y: f64,
+    e_w: i32,
+) -> SoResult<Option<Estimate>> {
+    let n_act = y_act.len();
+    let w_factor = scale_by_pow2_exp(1.0, -e_w);
+    let anchor = sterbenz_anchor(min_y, max_y);
+
+    let (y_chunks, y_rem) = y_act.as_chunks::<4>();
+    let (w_chunks, w_rem) = w_act.as_chunks::<4>();
+
+    // Pass 1: 4-lane register Dot2 for weight sum and anchored weighted sum (0 heap allocs).
+    let mut ws = [0.0_f64; 4];
+    let mut wc = [0.0_f64; 4];
+    let mut s0_hi = [0.0_f64; 4];
+    let mut s0_lo = [0.0_f64; 4];
+
+    for (yc, wc_in) in y_chunks.iter().zip(w_chunks.iter()) {
+        for l in 0..4 {
+            let wi = wc_in[l] * w_factor;
+            let (nws, nwe) = two_sum(ws[l], wi);
+            ws[l] = nws;
+            wc[l] += nwe;
+            let shifted = yc[l] - anchor;
+            let (p_hi, p_lo) = two_prod(wi, shifted);
+            let (ns, ne) = two_sum(s0_hi[l], p_hi);
+            s0_hi[l] = ns;
+            s0_lo[l] += ne + p_lo;
+        }
+    }
+    for (&yi, &wi_raw) in y_rem.iter().zip(w_rem.iter()) {
+        let wi = wi_raw * w_factor;
+        let (nws, nwe) = two_sum(ws[0], wi);
+        ws[0] = nws;
+        wc[0] += nwe;
+        let shifted = yi - anchor;
+        let (p_hi, p_lo) = two_prod(wi, shifted);
+        let (ns, ne) = two_sum(s0_hi[0], p_hi);
+        s0_hi[0] = ns;
+        s0_lo[0] += ne + p_lo;
+    }
+
+    let w_sum = neumaier_sum(&[ws[0], ws[1], ws[2], ws[3], wc[0], wc[1], wc[2], wc[3]])?;
+    let s0 = neumaier_sum(&[
+        s0_hi[0], s0_hi[1], s0_hi[2], s0_hi[3], s0_lo[0], s0_lo[1], s0_lo[2], s0_lo[3],
+    ])?;
+    if !w_sum.is_finite() || w_sum <= 0.0 {
+        return Ok(None);
+    }
+    let m0 = s0 / w_sum;
+    if !m0.is_finite() {
+        return Ok(None);
+    }
+
+    // Pass 2: 4-lane register residual refinement + Ogita-Rump-Oishi error bound (0 heap allocs).
+    let neg_m0 = -m0;
+    let mut cs = [0.0_f64; 4];
+    let mut cc = [0.0_f64; 4];
+    let mut abs_hi = [0.0_f64; 4];
+    let mut abs_lo = [0.0_f64; 4];
+
+    for (yc, wc_in) in y_chunks.iter().zip(w_chunks.iter()) {
+        for l in 0..4 {
+            let wi = wc_in[l] * w_factor;
+            let shifted = yc[l] - anchor;
+            let (hi, lo) = two_sum(shifted, neg_m0);
+            let (ph1, pl1) = two_prod(wi, hi);
+            let w_lo = wi * lo;
+            let (ncs, nce) = two_sum(cs[l], ph1);
+            cs[l] = ncs;
+            cc[l] += nce + pl1 + w_lo;
+            abs_hi[l] += ph1.abs();
+            abs_lo[l] += pl1.abs() + w_lo.abs();
+        }
+    }
+    for (&yi, &wi_raw) in y_rem.iter().zip(w_rem.iter()) {
+        let wi = wi_raw * w_factor;
+        let shifted = yi - anchor;
+        let (hi, lo) = two_sum(shifted, neg_m0);
+        let (ph1, pl1) = two_prod(wi, hi);
+        let w_lo = wi * lo;
+        let (ncs, nce) = two_sum(cs[0], ph1);
+        cs[0] = ncs;
+        cc[0] += nce + pl1 + w_lo;
+        abs_hi[0] += ph1.abs();
+        abs_lo[0] += pl1.abs() + w_lo.abs();
+    }
+
+    let corr_sum = neumaier_sum(&[cs[0], cs[1], cs[2], cs[3], cc[0], cc[1], cc[2], cc[3]])?;
+    let delta = corr_sum / w_sum;
+    let k_len = n_act.div_ceil(4) as f64;
+    let g = (k_len + 3.0) * (0.5 * f64::EPSILON);
+    let abs_hi_tot = (abs_hi[0] + abs_hi[1]) + (abs_hi[2] + abs_hi[3]);
+    let abs_lo_tot = (abs_lo[0] + abs_lo[1]) + (abs_lo[2] + abs_lo[3]);
+    let delta_err = ((2.0 * g * g) * abs_hi_tot + (2.0 * g) * abs_lo_tot) / w_sum;
+
+    let ((s1_hi, s1_lo), e1) = dd_add_with_err(anchor, 0.0, m0, 0.0)?;
+    let ((mu_hi, mu_lo), e2) = dd_add_with_err(s1_hi, s1_lo, delta, 0.0)?;
+
+    if !(g < 1e-3
+        && delta.is_finite()
+        && delta_err.is_finite()
+        && mu_hi.is_finite()
+        && mu_lo.is_finite()
+        && mu_hi != 0.0
+        && delta_err <= 0.0625 * f64::EPSILON * mu_hi.abs())
+    {
+        return Ok(None);
+    }
+
+    let raw_delta_err = 4.0 * f64::EPSILON * delta.abs();
+    let base_err = if delta != 0.0 && raw_delta_err == 0.0 {
+        f64::from_bits(1)
+    } else {
+        raw_delta_err
+    };
+    let err_bound = e1 + e2 + base_err + delta_err;
+    if !err_bound.is_finite() {
+        return Ok(None);
+    }
+
+    // Pass 3: single allocation of output contributions.
+    let neg_delta = -delta;
+    let mut contribs = vec![0.0_f64; n_act];
+    let (c_chunks, c_rem) = contribs.as_chunks_mut::<4>();
+    let mut ok = true;
+
+    for ((yc, wc_in), cc_out) in y_chunks
+        .iter()
+        .zip(w_chunks.iter())
+        .zip(c_chunks.iter_mut())
+    {
+        for l in 0..4 {
+            let wi = wc_in[l] * w_factor;
+            let shifted = yc[l] - anchor;
+            let (h, lo) = two_sum(shifted, neg_m0);
+            let (a, e) = two_sum(h, neg_delta);
+            let (b, f) = two_sum(a, lo);
+            let r = b + (e + f);
+            let c = if r == 0.0 { 0.0 } else { (wi * r) / w_sum };
+            if !c.is_finite() || (r != 0.0 && c == 0.0) {
+                ok = false;
+            }
+            cc_out[l] = c;
+        }
+    }
+    for ((&yi, &wi_raw), c_out) in y_rem.iter().zip(w_rem.iter()).zip(c_rem.iter_mut()) {
+        let wi = wi_raw * w_factor;
+        let shifted = yi - anchor;
+        let (h, lo) = two_sum(shifted, neg_m0);
+        let (a, e) = two_sum(h, neg_delta);
+        let (b, f) = two_sum(a, lo);
+        let r = b + (e + f);
+        let c = if r == 0.0 { 0.0 } else { (wi * r) / w_sum };
+        if !c.is_finite() || (r != 0.0 && c == 0.0) {
+            ok = false;
+        }
+        *c_out = c;
+    }
+
+    if !ok {
+        return Ok(None);
+    }
+
+    Estimate::from_owned_contributions_two_part(
+        rows_active,
+        mu_hi,
+        mu_lo,
+        err_bound,
+        contribs,
+        "weighted_mean",
+    )
+    .map(Some)
+}
+
 impl Estimate {
     /// Construct a leaf [`Estimate`] from validated, already-scaled signed unit contributions
     /// aligned to `rows`.
@@ -2526,9 +2712,54 @@ impl Estimate {
         let y_ret: &[f64] = y_ret_owned.as_deref().unwrap_or(y);
         let n_ret = y_ret.len();
 
-        // Step 2: filter strictly positive active units (w_i > 0).
-        let active_rel = weights_ret.active_indices(n_ret);
-        let n_act = active_rel.len();
+        // Uniform fast path: reuse exact unweighted mean_estimate_parts with zero extra allocations.
+        if weights_ret.is_uniform() {
+            if n_ret < 2 {
+                return Err(SoError::InsufficientObservations {
+                    context: "weighted_mean_estimate requires at least 2 active units (w_i > 0)"
+                        .to_owned(),
+                    required: 2,
+                    actual: n_ret,
+                });
+            }
+            let parts = mean_estimate_parts(y_ret).map_err(|err| match err {
+                SoError::NonFiniteInput { index, .. } => SoError::NonFiniteInput {
+                    name: "y".to_owned(),
+                    index,
+                },
+                other => other,
+            })?;
+            return Self::from_owned_contributions_two_part(
+                &rows_ret,
+                parts.mean,
+                parts.mean_lo,
+                parts.err_bound,
+                parts.contributions,
+                "weighted_mean",
+            );
+        }
+
+        // Step 2: filter strictly positive active units (w_i > 0) without allocating when all
+        // retained weights are already positive.
+        let Some(w_ret) = weights_ret.as_slice() else {
+            return Err(SoError::InvalidInput(
+                "weighted_mean_estimate: expected explicit weight slice".to_owned(),
+            ));
+        };
+        let mut n_act = 0usize;
+        let mut min_w_pos = f64::INFINITY;
+        let mut w_max = 0.0_f64;
+        for &wv in w_ret {
+            if wv > 0.0 {
+                n_act += 1;
+                if wv < min_w_pos {
+                    min_w_pos = wv;
+                }
+                if wv > w_max {
+                    w_max = wv;
+                }
+            }
+        }
         if n_act < 2 {
             return Err(SoError::InsufficientObservations {
                 context: "weighted_mean_estimate requires at least 2 active units (w_i > 0)"
@@ -2538,60 +2769,39 @@ impl Estimate {
             });
         }
 
-        let (rows_active, y_active_owned): (Rows, Option<Vec<f64>>) = if n_act == n_ret {
-            (rows_ret, None)
+        let (rows_active, y_active_owned, w_active_owned): (
+            Rows,
+            Option<Vec<f64>>,
+            Option<Vec<f64>>,
+        ) = if n_act == n_ret {
+            (rows_ret, None, None)
         } else {
+            let mut active_rel = Vec::with_capacity(n_act);
+            let mut y_act_vec = Vec::with_capacity(n_act);
+            let mut w_act_vec = Vec::with_capacity(n_act);
+            for (idx, &wv) in w_ret.iter().enumerate() {
+                if wv > 0.0 {
+                    active_rel.push(idx);
+                    y_act_vec.push(y_ret[idx]);
+                    w_act_vec.push(wv);
+                }
+            }
             let r_act = rows_ret.select_local_indices(&active_rel)?;
-            let y_act: Vec<f64> = active_rel.iter().map(|&idx| y_ret[idx]).collect();
-            (r_act, Some(y_act))
+            (r_act, Some(y_act_vec), Some(w_act_vec))
         };
         let y_act: &[f64] = y_active_owned.as_deref().unwrap_or(y_ret);
+        let w_act: &[f64] = w_active_owned.as_deref().unwrap_or(w_ret);
 
-        // Uniform fast path: reuse exact unweighted mean_estimate_parts.
-        if weights_ret.is_uniform() {
-            let parts = mean_estimate_parts(y_act).map_err(|err| match err {
-                SoError::NonFiniteInput { index, .. } => SoError::NonFiniteInput {
-                    name: "y".to_owned(),
-                    index,
-                },
-                other => other,
-            })?;
-            return Self::from_owned_contributions_two_part(
-                &rows_active,
-                parts.mean,
-                parts.mean_lo,
-                parts.err_bound,
-                parts.contributions,
-                "weighted_mean",
-            );
-        }
-
-        // Equilibrated Analytic / Sampling Hájek mean and exact Taylor-linearized contributions.
-        let w_eq = weights_ret.equilibrated_active(n_ret)?;
-        let w_sum = neumaier_sum(&w_eq)?;
-        if !w_sum.is_finite() || w_sum <= 0.0 {
-            return Err(SoError::NumericalInstability(
-                "weighted_mean_estimate: equilibrated weight sum is not finite positive".to_owned(),
-            ));
-        }
-
-        // Exact constant active sample shortcut.
+        // Step 3: single-pass constant shortcut & scale inspection.
         let first_y = y_act[0];
-        if y_act.iter().all(|&v| v == first_y) {
-            return Self::from_owned_contributions_two_part(
-                &rows_active,
-                first_y,
-                0.0,
-                0.0,
-                vec![0.0_f64; n_act],
-                "weighted_mean",
-            );
-        }
-
+        let mut all_equal = true;
         let mut min_y = first_y;
         let mut max_y = first_y;
         let mut max_abs = first_y.abs();
         for &v in &y_act[1..] {
+            if v != first_y {
+                all_equal = false;
+            }
             if v < min_y {
                 min_y = v;
             }
@@ -2602,6 +2812,52 @@ impl Estimate {
             if av > max_abs {
                 max_abs = av;
             }
+        }
+
+        let e_w = pow2_exponent(w_max);
+        let min_w_eq = scale_by_pow2_exp(min_w_pos, -e_w);
+        if all_equal && min_w_eq > 0.0 {
+            return Self::from_owned_contributions_two_part(
+                &rows_active,
+                first_y,
+                0.0,
+                0.0,
+                vec![0.0_f64; n_act],
+                "weighted_mean",
+            );
+        }
+
+        // Step 4: zero-temp-alloc ordinary-scale certified fast path.
+        let span = max_y - min_y;
+        if (-1022..=1023).contains(&(-e_w))
+            && min_w_eq >= 1.0e-140
+            && (1.0e-140..=1.0e140).contains(&max_abs)
+            && span > 1.0e-140
+            && n_act <= 16_777_216
+            && let Some(est) =
+                try_weighted_mean_fast(&rows_active, y_act, w_act, min_y, max_y, e_w)?
+        {
+            return Ok(est);
+        }
+
+        // Exact fallback for extreme scales, subnormals, or adversarial cancellations.
+        let w_eq = weights_ret.equilibrated_active(n_ret)?;
+        let w_sum = neumaier_sum(&w_eq)?;
+        if !w_sum.is_finite() || w_sum <= 0.0 {
+            return Err(SoError::NumericalInstability(
+                "weighted_mean_estimate: equilibrated weight sum is not finite positive".to_owned(),
+            ));
+        }
+
+        if all_equal {
+            return Self::from_owned_contributions_two_part(
+                &rows_active,
+                first_y,
+                0.0,
+                0.0,
+                vec![0.0_f64; n_act],
+                "weighted_mean",
+            );
         }
 
         const TINY_THRESHOLD: f64 = f64::from_bits(((1023 - 900) as u64) << 52);
@@ -3142,5 +3398,103 @@ mod weighted_mean_tests {
             .std_error
             .unwrap();
         assert_eq!(se_sub.to_bits(), scale_by_pow2_exp(se_up, -512).to_bits());
+    }
+
+    #[test]
+    fn weighted_mean_fast_path_parity_dyadic_invariance_and_shift() {
+        use crate::infer::{InferenceRequest, InferenceVcov};
+        use crate::sample::Sample;
+
+        // Exercise both 4-lane chunks and scalar remainder (n = 35).
+        let n = 35_usize;
+        let ids: Vec<i64> = (0..n).map(|i| (i as i64) + 1).collect();
+        let sample = Sample::new(&ids, None).unwrap();
+        let rows = sample.rows();
+        let y: Vec<f64> = (0..n)
+            .map(|i| 1.5 + 0.37 * ((i as f64) * 0.7).sin() - 0.19 * (i as f64))
+            .collect();
+        let w_raw: Vec<f64> = (0..n)
+            .map(|i| 0.25 + ((i * 7 + 3) % 11) as f64 * 0.31)
+            .collect();
+        let w_8x: Vec<f64> = w_raw.iter().map(|&v| 8.0 * v).collect();
+
+        let est = weighted_mean_estimate(
+            &rows,
+            &y,
+            &Weights::analytic(w_raw.clone()).unwrap(),
+            MissingPolicy::Raise,
+        )
+        .unwrap();
+        let est_8x = weighted_mean_estimate(
+            &rows,
+            &y,
+            &Weights::analytic(w_8x).unwrap(),
+            MissingPolicy::Raise,
+        )
+        .unwrap();
+
+        // 0-ULP dyadic weight scale invariance (8 * w).
+        assert_eq!(est.value().to_bits(), est_8x.value().to_bits());
+        for (&c1, &c2) in est
+            .contributions()
+            .iter()
+            .zip(est_8x.contributions().iter())
+        {
+            assert_eq!(c1.to_bits(), c2.to_bits());
+        }
+
+        // Verify exact reference parity (<= 1e-14).
+        let mut num_terms = Vec::with_capacity(2 * n);
+        for (&yi, &wi) in y.iter().zip(w_raw.iter()) {
+            let (hi, lo) = two_prod(wi, yi);
+            num_terms.push(hi);
+            num_terms.push(lo);
+        }
+        let exact_mu = neumaier_sum(&num_terms).unwrap() / neumaier_sum(&w_raw).unwrap();
+        assert!(
+            (est.value() - exact_mu).abs() <= 1e-14,
+            "fast={}, exact={exact_mu}",
+            est.value()
+        );
+        let se = est
+            .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+            .unwrap()
+            .std_error
+            .unwrap();
+
+        // 1e12 location shift invariance on fast path: use exact shifted inputs so input
+        // quantization at ULP(1e12) = 2^-13 does not mask estimator accuracy.
+        let shift = 1.0e12_f64;
+        let y_shifted: Vec<f64> = y.iter().map(|&v| v + shift).collect();
+        let y_quant_base: Vec<f64> = y_shifted.iter().map(|&v| v - shift).collect();
+        let est_quant = weighted_mean_estimate(
+            &rows,
+            &y_quant_base,
+            &Weights::sampling(w_raw.clone()).unwrap(),
+            MissingPolicy::Raise,
+        )
+        .unwrap();
+        let est_shift = weighted_mean_estimate(
+            &rows,
+            &y_shifted,
+            &Weights::sampling(w_raw).unwrap(),
+            MissingPolicy::Raise,
+        )
+        .unwrap();
+        // Point estimate near 1e12 is exact within 1 ULP(1e12) = 2^-13 ≈ 1.22e-4,
+        // while O(1) contributions & HC0 SE stay accurate to <= 1e-12.
+        assert!(((est_shift.value() - shift) - est_quant.value()).abs() <= 2.0e-4);
+        let se_quant = est_quant
+            .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+            .unwrap()
+            .std_error
+            .unwrap();
+        let se_shift = est_shift
+            .infer(&InferenceRequest::new(InferenceVcov::Hc0))
+            .unwrap()
+            .std_error
+            .unwrap();
+        assert!((se_shift - se_quant).abs() <= 1e-12 * se_quant.max(1.0));
+        assert!(se.is_finite() && se > 0.0);
     }
 }

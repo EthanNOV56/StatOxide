@@ -29,6 +29,7 @@ pub mod view;
 pub use linearspan::blas::{givens_rotation, householder_reflector};
 pub use linearspan::{
     Col, ColMut, ColRef, Mat, MatMut, MatRef, NeumaierSum, Par, Workspace, exact_pow2_scale,
+    with_fma, with_simd,
 };
 use std::sync::RwLock;
 

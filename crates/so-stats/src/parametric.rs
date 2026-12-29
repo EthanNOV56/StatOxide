@@ -13,7 +13,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, LN_2, PI, SQRT_2};
 use serde::{Deserialize, Serialize};
 use so_core::{Alternative, ConfInt, HypothesisTest, SoError, SoResult, validate_positive};
 use so_dist::{ChiSquared, ContinuousDist, FisherF, Normal, StudentT};
-use so_linalg::{axpy, compensated_dot, l2_norm, scal};
+use so_linalg::{axpy, compensated_dot, l2_norm, pow2_exponent, scal, scale_by_pow2_exp, with_fma};
 use so_optim::brent_root_try;
 use so_special::{
     NeumaierSum, bessel_kve, erf, gauss_legendre_nodes_weights, lgamma, ln_binomial, log_ndtr,
@@ -21,9 +21,9 @@ use so_special::{
 };
 
 use crate::descriptive::{
-    QuantileMethod, kurtosis, mean_and_sse, mean_unchecked, quantile_sorted_unchecked,
-    rank_average_and_tie_sum, skewness, sorted_finite, standardize_sorted_sample,
-    symmetric_p_value, trimmed_mean, validate_alpha, validate_finite_scalar,
+    QuantileMethod, kurtosis, mean_and_sse, mean_and_sse_validated, mean_unchecked,
+    quantile_sorted_unchecked, rank_average_and_tie_sum, skewness, sorted_finite,
+    standardize_sorted_sample, symmetric_p_value, validate_alpha, validate_finite_scalar,
     validate_min_len_finite, validate_non_empty_finite, validate_same_len_finite,
 };
 
@@ -95,11 +95,10 @@ pub(crate) fn validate_groups(
 /// Returns [`SoError::InsufficientObservations`] if $n < 2$, [`SoError::NonFiniteInput`]
 /// on non-finite values, or [`SoError::InvalidInput`] if the sample has zero variance.
 pub fn t_test_1samp(x: &[f64], popmean: f64, alt: Alternative) -> SoResult<HypothesisTest> {
-    validate_min_len_finite("t_test_1samp", "x", x, 2)?;
+    let (mu, sse) = mean_and_sse_validated("t_test_1samp", "x", x, 2)?;
     validate_finite_scalar("popmean", popmean)?;
     let n = x.len() as f64;
     let df = n - 1.0;
-    let (mu, sse) = mean_and_sse(x);
     let var = sse / df;
     if var <= 0.0 {
         return Err(SoError::InvalidInput(
@@ -148,12 +147,10 @@ pub fn t_test_ind(
     equal_var: bool,
     alt: Alternative,
 ) -> SoResult<HypothesisTest> {
-    validate_min_len_finite("t_test_ind", "x", x, 2)?;
-    validate_min_len_finite("t_test_ind", "y", y, 2)?;
+    let (m1, sse1) = mean_and_sse_validated("t_test_ind", "x", x, 2)?;
+    let (m2, sse2) = mean_and_sse_validated("t_test_ind", "y", y, 2)?;
     let n1 = x.len() as f64;
     let n2 = y.len() as f64;
-    let (m1, sse1) = mean_and_sse(x);
-    let (m2, sse2) = mean_and_sse(y);
     let v1 = sse1 / (n1 - 1.0);
     let v2 = sse2 / (n2 - 1.0);
 
@@ -315,12 +312,10 @@ pub fn z_test_2samp(
 /// [`SoError::NonFiniteInput`] on non-finite values, or [`SoError::InvalidInput`] if
 /// either sample variance is zero.
 pub fn f_test_var(x: &[f64], y: &[f64], alt: Alternative) -> SoResult<HypothesisTest> {
-    validate_min_len_finite("f_test_var", "x", x, 2)?;
-    validate_min_len_finite("f_test_var", "y", y, 2)?;
+    let (_, sse1) = mean_and_sse_validated("f_test_var", "x", x, 2)?;
+    let (_, sse2) = mean_and_sse_validated("f_test_var", "y", y, 2)?;
     let df1 = (x.len() - 1) as f64;
     let df2 = (y.len() - 1) as f64;
-    let (_, sse1) = mean_and_sse(x);
-    let (_, sse2) = mean_and_sse(y);
     let v1 = sse1 / df1;
     let v2 = sse2 / df2;
     if v1 <= 0.0 || v2 <= 0.0 {
@@ -440,34 +435,417 @@ fn anova_f_from_slices(groups: &[&[f64]], test_name: &str) -> SoResult<Hypothesi
     })
 }
 
+/// Overflow-safe midpoint `(lo + hi) / 2` for `lo <= hi`.
+#[inline]
+fn lerp_midpoint(lo: f64, hi: f64) -> f64 {
+    if lo == hi {
+        lo
+    } else if (lo < 0.0) != (hi < 0.0) {
+        0.5 * lo + 0.5 * hi
+    } else {
+        lo + 0.5 * (hi - lo)
+    }
+}
+
+/// Exact $O(n)$ Hyndman–Fan `R7` median via `select_nth_unstable_by` (0-ULP identical to
+/// `quantile_sorted_unchecked(sorted, 0.5, QuantileMethod::R7)`). Caller guarantees `!buf.is_empty()`.
+#[inline]
+fn median_r7_in_place(buf: &mut [f64]) -> f64 {
+    let n = buf.len();
+    if n == 1 {
+        return buf[0];
+    }
+    if n == 2 {
+        let (lo, hi) = if buf[0] <= buf[1] {
+            (buf[0], buf[1])
+        } else {
+            (buf[1], buf[0])
+        };
+        return lerp_midpoint(lo, hi);
+    }
+    let mid = n / 2;
+    if !n.is_multiple_of(2) {
+        let (_, &mut med, _) = buf.select_nth_unstable_by(mid, f64::total_cmp);
+        med
+    } else {
+        let (left, &mut hi, _) = buf.select_nth_unstable_by(mid, f64::total_cmp);
+        let mut lo = left[0];
+        for &v in &left[1..] {
+            if v > lo {
+                lo = v;
+            }
+        }
+        lerp_midpoint(lo, hi)
+    }
+}
+
+/// 8-lane SIMD scan returning `max_i |x[i]|` on a finite slice.
+#[inline(always)]
+fn max_abs_slice_inner(x: &[f64]) -> f64 {
+    let (chunks, rem) = x.as_chunks::<8>();
+    let mut mx = [0.0_f64; 8];
+    for c in chunks {
+        for l in 0..8 {
+            let a = c[l].abs();
+            if a > mx[l] {
+                mx[l] = a;
+            }
+        }
+    }
+    let mut out = 0.0_f64;
+    for &m in &mx {
+        if m > out {
+            out = m;
+        }
+    }
+    for &v in rem {
+        let a = v.abs();
+        if a > out {
+            out = a;
+        }
+    }
+    out
+}
+
+/// 4-lane Block-256 Pass A for Levene shifted absolute deviations `u_j = |v - center| - z_offset`.
+#[inline(always)]
+fn levene_pass1_shifted_inner(g: &[f64], center: f64, z_offset: f64) -> (f64, f64, f64) {
+    let first = (g[0] - center).abs() - z_offset;
+    let (chunks, rem) = g.as_chunks::<4>();
+    let mut os = [0.0_f64; 4];
+    let mut mn = [first; 4];
+    let mut mx = [first; 4];
+
+    for block in chunks.chunks(64) {
+        let mut bs = [0.0_f64; 4];
+        for c in block {
+            let u0 = (c[0] - center).abs() - z_offset;
+            let u1 = (c[1] - center).abs() - z_offset;
+            let u2 = (c[2] - center).abs() - z_offset;
+            let u3 = (c[3] - center).abs() - z_offset;
+            bs[0] += u0;
+            bs[1] += u1;
+            bs[2] += u2;
+            bs[3] += u3;
+            mn[0] = mn[0].min(u0);
+            mn[1] = mn[1].min(u1);
+            mn[2] = mn[2].min(u2);
+            mn[3] = mn[3].min(u3);
+            mx[0] = mx[0].max(u0);
+            mx[1] = mx[1].max(u1);
+            mx[2] = mx[2].max(u2);
+            mx[3] = mx[3].max(u3);
+        }
+        os[0] += bs[0];
+        os[1] += bs[1];
+        os[2] += bs[2];
+        os[3] += bs[3];
+    }
+
+    let mut min_u = mn[0].min(mn[1]).min(mn[2].min(mn[3]));
+    let mut max_u = mx[0].max(mx[1]).max(mx[2].max(mx[3]));
+    let mut s_rem = 0.0_f64;
+    for &v in rem {
+        let u = (v - center).abs() - z_offset;
+        s_rem += u;
+        min_u = min_u.min(u);
+        max_u = max_u.max(u);
+    }
+
+    let sum_u = (os[0] + os[1]) + (os[2] + os[3]) + s_rem;
+    (sum_u, min_u, max_u)
+}
+
+/// 8-lane Block-256 Pass B for Levene centered deviations `d_j = (|v - center| - z_offset) - m0`.
+#[inline(always)]
+fn levene_pass2_centered_inner(g: &[f64], center: f64, z_offset: f64, m0: f64) -> (f64, f64) {
+    let (chunks, rem) = g.as_chunks::<8>();
+    let mut os1 = [0.0_f64; 8];
+    let mut os2 = [0.0_f64; 8];
+
+    for block in chunks.chunks(32) {
+        let mut bs1 = [0.0_f64; 8];
+        let mut bs2 = [0.0_f64; 8];
+        for c in block {
+            for l in 0..8 {
+                let d = ((c[l] - center).abs() - z_offset) - m0;
+                bs1[l] += d;
+                bs2[l] += d * d;
+            }
+        }
+        for (o1, b1) in os1.iter_mut().zip(bs1) {
+            *o1 += b1;
+        }
+        for (o2, b2) in os2.iter_mut().zip(bs2) {
+            *o2 += b2;
+        }
+    }
+
+    let mut s1_rem = 0.0_f64;
+    let mut s2_rem = 0.0_f64;
+    for &v in rem {
+        let d = ((v - center).abs() - z_offset) - m0;
+        s1_rem += d;
+        s2_rem += d * d;
+    }
+
+    let s1 =
+        ((os1[0] + os1[1]) + (os1[2] + os1[3])) + ((os1[4] + os1[5]) + (os1[6] + os1[7])) + s1_rem;
+    let s2 =
+        ((os2[0] + os2[1]) + (os2[2] + os2[3])) + ((os2[4] + os2[5]) + (os2[6] + os2[7])) + s2_rem;
+    (s1, s2)
+}
+
+/// Compensated 2-pass `(shifted_mean, sse)` for Levene deviations under folded large offsets
+/// or power-of-two equilibrated scaling (`e_scale != 0`).
+#[cold]
+#[inline(never)]
+fn levene_group_mean_and_sse_fallback(
+    g: &[f64],
+    center: f64,
+    z_offset: f64,
+    e_scale: i32,
+) -> (f64, f64) {
+    let eval_u = |v: f64| -> f64 {
+        let vs = if e_scale == 0 {
+            v
+        } else {
+            scale_by_pow2_exp(v, e_scale)
+        };
+        (vs - center).abs() - z_offset
+    };
+
+    let mut min_u = eval_u(g[0]);
+    let mut max_u = min_u;
+    for &v in &g[1..] {
+        let u = eval_u(v);
+        if u < min_u {
+            min_u = u;
+        }
+        if u > max_u {
+            max_u = u;
+        }
+    }
+    if min_u == max_u {
+        return (min_u, 0.0);
+    }
+
+    let nf = g.len() as f64;
+    let base = min_u;
+    let mut sum0 = NeumaierSum::new();
+    for &v in g {
+        sum0.add(eval_u(v) - base);
+    }
+    let d0 = sum0.sum() / nf;
+    let mut corr = NeumaierSum::new();
+    for &v in g {
+        corr.add((eval_u(v) - base) - d0);
+    }
+    let d_mean = d0 + corr.sum() / nf;
+    let mut s2 = NeumaierSum::new();
+    let mut s1 = NeumaierSum::new();
+    for &v in g {
+        let d = (eval_u(v) - base) - d_mean;
+        s2.add(d * d);
+        s1.add(d);
+    }
+    let c1 = s1.sum();
+    let sse = (s2.sum() - (c1 * c1) / nf).max(0.0);
+    (base + d_mean, sse)
+}
+
+/// Streaming zero-allocation `(shifted_mean, sse)` for Levene group deviations `|v_s - c| - z_offset`.
+#[inline]
+fn levene_group_mean_and_sse(g: &[f64], center: f64, z_offset: f64, e_scale: i32) -> (f64, f64) {
+    if e_scale != 0 {
+        return levene_group_mean_and_sse_fallback(g, center, z_offset, e_scale);
+    }
+    let (sum_u, min_u, max_u) = with_fma(
+        #[inline(always)]
+        || levene_pass1_shifted_inner(g, center, z_offset),
+    );
+    if min_u == max_u {
+        return (min_u, 0.0);
+    }
+    let max_abs_u = min_u.abs().max(max_u.abs());
+    let span_u = max_u - min_u;
+    if sum_u.is_finite() && max_abs_u <= 1.0e4_f64 * span_u {
+        let nf = g.len() as f64;
+        let m0 = sum_u / nf;
+        let (s1, s2) = with_fma(
+            #[inline(always)]
+            || levene_pass2_centered_inner(g, center, z_offset, m0),
+        );
+        let m_i = m0 + s1 / nf;
+        let sse_i = (s2 - (s1 * s1) / nf).max(0.0);
+        (m_i, sse_i)
+    } else {
+        levene_group_mean_and_sse_fallback(g, center, z_offset, 0)
+    }
+}
+
 /// Levene / Brown–Forsythe test of homogeneity of variances across $k \ge 2$ groups
 /// (matching `scipy.stats.levene`).
+///
+/// Uses $O(n)$ R7 selection median with a single reusable scratch buffer, V12 global
+/// power-of-two equilibration, and zero-extra-allocation streaming deviation ANOVA.
 ///
 /// # Errors
 ///
 /// Returns [`SoError::InsufficientObservations`], [`SoError::NonFiniteInput`], or
 /// [`SoError::InvalidInput`] on invalid group sizes, trimmed proportion, or zero dispersion.
 pub fn levene_test(groups: &[&[f64]], center: LeveneCenter) -> SoResult<HypothesisTest> {
-    let _ = validate_groups("levene_test", groups, 2, 1)?;
-    let mut z_groups: Vec<Vec<f64>> = Vec::with_capacity(groups.len());
-    for g in groups {
-        let c = match center {
-            LeveneCenter::Mean => mean_unchecked(g),
-            LeveneCenter::Median => {
-                let s = sorted_finite("group", g)?;
-                quantile_sorted_unchecked(&s, 0.5, QuantileMethod::R7)
-            }
-            LeveneCenter::Trimmed(prop) => trimmed_mean(g, prop)?,
-        };
-        z_groups.push(g.iter().map(|&v| (v - c).abs()).collect());
-    }
-    let z_refs: Vec<&[f64]> = z_groups.iter().map(Vec::as_slice).collect();
+    let total_n = validate_groups("levene_test", groups, 2, 1)?;
+    let k = groups.len();
     let name = match center {
         LeveneCenter::Mean => "Levene test (mean)",
         LeveneCenter::Median => "Brown-Forsythe / Levene test (median)",
         LeveneCenter::Trimmed(_) => "Levene test (trimmed)",
     };
-    anova_f_from_slices(&z_refs, name)
+
+    if let LeveneCenter::Trimmed(prop) = center {
+        validate_finite_scalar("proportion_to_cut", prop)?;
+        if !(0.0..0.5).contains(&prop) {
+            return Err(SoError::InvalidInput(format!(
+                "trimmed_mean: proportion_to_cut must lie in [0, 0.5), got {prop}"
+            )));
+        }
+        for g in groups {
+            let n_g = g.len();
+            let k_cut = ((n_g as f64) * prop).floor() as usize;
+            if 2 * k_cut >= n_g {
+                return Err(SoError::InsufficientObservations {
+                    context: "trimmed_mean after trimming".to_owned(),
+                    required: 2 * k_cut + 1,
+                    actual: n_g,
+                });
+            }
+        }
+    }
+
+    if total_n <= k {
+        return Err(SoError::InsufficientObservations {
+            context: format!("{name} residual df"),
+            required: k + 1,
+            actual: total_n,
+        });
+    }
+
+    let global_max_abs = with_fma(
+        #[inline(always)]
+        || {
+            let mut m = 0.0_f64;
+            for g in groups {
+                let gm = max_abs_slice_inner(g);
+                if gm > m {
+                    m = gm;
+                }
+            }
+            m
+        },
+    );
+    if global_max_abs == 0.0 {
+        return Err(SoError::InvalidInput(format!(
+            "{name}: within-group mean square is zero"
+        )));
+    }
+    let e_scale: i32 = if (1.0e-120_f64..=1.0e120_f64).contains(&global_max_abs) {
+        0
+    } else {
+        -pow2_exponent(global_max_abs)
+    };
+
+    let needs_scratch =
+        matches!(center, LeveneCenter::Median | LeveneCenter::Trimmed(_)) || e_scale != 0;
+    let max_len = if needs_scratch {
+        groups.iter().map(|g| g.len()).max().unwrap_or(0)
+    } else {
+        0
+    };
+    let mut scratch = Vec::with_capacity(max_len);
+
+    let mut group_means = Vec::with_capacity(k);
+    let mut ssw = NeumaierSum::new();
+    let mut grand_sum = NeumaierSum::new();
+    let mut z_offset = 0.0_f64;
+
+    for (idx, g) in groups.iter().enumerate() {
+        let c_i = if e_scale == 0 {
+            match center {
+                LeveneCenter::Mean => mean_unchecked(g),
+                LeveneCenter::Median => {
+                    scratch.clear();
+                    scratch.extend_from_slice(g);
+                    median_r7_in_place(&mut scratch)
+                }
+                LeveneCenter::Trimmed(prop) => {
+                    scratch.clear();
+                    scratch.extend_from_slice(g);
+                    scratch.sort_unstable_by(f64::total_cmp);
+                    let n_g = scratch.len();
+                    let k_cut = ((n_g as f64) * prop).floor() as usize;
+                    mean_unchecked(&scratch[k_cut..n_g - k_cut])
+                }
+            }
+        } else {
+            scratch.clear();
+            scratch.extend(g.iter().map(|&v| scale_by_pow2_exp(v, e_scale)));
+            match center {
+                LeveneCenter::Mean => mean_unchecked(&scratch),
+                LeveneCenter::Median => median_r7_in_place(&mut scratch),
+                LeveneCenter::Trimmed(prop) => {
+                    scratch.sort_unstable_by(f64::total_cmp);
+                    let n_g = scratch.len();
+                    let k_cut = ((n_g as f64) * prop).floor() as usize;
+                    mean_unchecked(&scratch[k_cut..n_g - k_cut])
+                }
+            }
+        };
+
+        if idx == 0 {
+            let v0 = if e_scale == 0 {
+                g[0]
+            } else {
+                scale_by_pow2_exp(g[0], e_scale)
+            };
+            z_offset = (v0 - c_i).abs();
+        }
+
+        let (m_i, sse_i) = levene_group_mean_and_sse(g, c_i, z_offset, e_scale);
+        group_means.push(m_i);
+        ssw.add(sse_i);
+        grand_sum.add(m_i * (g.len() as f64));
+    }
+
+    let grand_mean = grand_sum.sum() / (total_n as f64);
+    let mut ssb = NeumaierSum::new();
+    for (g, &m) in groups.iter().zip(group_means.iter()) {
+        let d = m - grand_mean;
+        ssb.add((g.len() as f64) * d * d);
+    }
+
+    let df1 = (k - 1) as f64;
+    let df2 = (total_n - k) as f64;
+    let msb = ssb.sum() / df1;
+    let msw = ssw.sum() / df2;
+    if msw <= 0.0 {
+        return Err(SoError::InvalidInput(format!(
+            "{name}: within-group mean square is zero"
+        )));
+    }
+    let f_stat = msb / msw;
+    let p_value = FisherF::new(df1, df2)?.sf(f_stat).clamp(0.0, 1.0);
+
+    Ok(HypothesisTest {
+        test_name: name.to_owned(),
+        statistic: f_stat,
+        p_value,
+        df: Some(df1),
+        alternative: Alternative::Greater,
+        estimate: None,
+        null_value: Some(1.0),
+        conf_int: None,
+    })
 }
 
 /// Bartlett's test for homogeneity of variances across $k \ge 2$ normal populations
@@ -479,16 +857,33 @@ pub fn levene_test(groups: &[&[f64]], center: LeveneCenter) -> SoResult<Hypothes
 /// [`SoError::NonFiniteInput`] on non-finite values, or [`SoError::InvalidInput`] if
 /// any group has zero variance.
 pub fn bartlett_test(groups: &[&[f64]]) -> SoResult<HypothesisTest> {
-    let total_n = validate_groups("bartlett_test", groups, 2, 2)?;
+    if groups.len() < 2 {
+        return Err(SoError::InsufficientObservations {
+            context: "bartlett_test groups".to_owned(),
+            required: 2,
+            actual: groups.len(),
+        });
+    }
     let k = groups.len();
+    let mut total_n = 0usize;
+    let mut group_sses = Vec::with_capacity(k);
+    for (idx, g) in groups.iter().enumerate() {
+        let (_, sse) = mean_and_sse_validated(
+            &format!("bartlett_test group {idx}"),
+            &format!("group[{idx}]"),
+            g,
+            2,
+        )?;
+        total_n += g.len();
+        group_sses.push(sse);
+    }
     let n_minus_k = (total_n - k) as f64;
 
     let mut sp2_num = NeumaierSum::new();
     let mut sum_df_ln_v = NeumaierSum::new();
     let mut inv_df_sum = NeumaierSum::new();
-    for (idx, g) in groups.iter().enumerate() {
+    for (idx, (g, sse)) in groups.iter().zip(group_sses).enumerate() {
         let df_i = (g.len() - 1) as f64;
-        let (_, sse) = mean_and_sse(g);
         let v_i = sse / df_i;
         if v_i <= 0.0 {
             return Err(SoError::InvalidInput(format!(
@@ -1797,5 +2192,118 @@ mod tests {
         assert!(gh[0].p_value > 0.5);
         assert!(gh[1].p_value < 1e-4);
         assert!(gh[2].p_value < 1e-4);
+    }
+
+    #[test]
+    fn levene_test_o_n_median_v12_scale_and_anova_parity() {
+        let mut rng = SoRng::seed(314_159);
+        // Mix odd, even, tiny, and larger group sizes (1, 2, 3, 4, 31, 64, 513).
+        let g_odd: Vec<f64> = (0..513)
+            .map(|_| rng.standard_normal() * 1.2 + 3.0)
+            .collect();
+        let g_even: Vec<f64> = (0..64).map(|_| rng.standard_normal() * 2.1 - 1.5).collect();
+        let g_small = [0.2, 1.7, 0.9, 2.4];
+        let groups: [&[f64]; 3] = [&g_odd, &g_even, &g_small];
+
+        // 1. Direct O(n) R7 median parity on n = 1, 2, 3, 4, 31, 64, 513.
+        for &n in &[1usize, 2, 3, 4, 31, 64, 513] {
+            let v: Vec<f64> = (0..n).map(|_| rng.standard_normal() * 5.0).collect();
+            let mut s = v.clone();
+            s.sort_unstable_by(f64::total_cmp);
+            let ref_med = quantile_sorted_unchecked(&s, 0.5, QuantileMethod::R7);
+            let mut buf = v;
+            let got_med = median_r7_in_place(&mut buf);
+            assert_eq!(got_med.to_bits(), ref_med.to_bits(), "n={n}");
+        }
+
+        // 2. <= 1e-14 parity against explicit anova_oneway on |x - c| across Mean/Median/Trimmed.
+        for center in [
+            LeveneCenter::Mean,
+            LeveneCenter::Median,
+            LeveneCenter::Trimmed(0.1),
+        ] {
+            let got = levene_test(&groups, center).unwrap();
+            let z_vecs: Vec<Vec<f64>> = groups
+                .iter()
+                .map(|g| {
+                    let c = match center {
+                        LeveneCenter::Mean => mean_unchecked(g),
+                        LeveneCenter::Median => {
+                            let s = sorted_finite("g", g).unwrap();
+                            quantile_sorted_unchecked(&s, 0.5, QuantileMethod::R7)
+                        }
+                        LeveneCenter::Trimmed(p) => crate::descriptive::trimmed_mean(g, p).unwrap(),
+                    };
+                    g.iter().map(|&x| (x - c).abs()).collect()
+                })
+                .collect();
+            let z_refs: Vec<&[f64]> = z_vecs.iter().map(Vec::as_slice).collect();
+            let reference = anova_oneway(&z_refs).unwrap();
+            assert!(
+                (got.statistic - reference.statistic).abs() <= 1e-14 * reference.statistic.max(1.0),
+                "center={center:?}: got={} ref={}",
+                got.statistic,
+                reference.statistic
+            );
+            assert!(
+                (got.p_value - reference.p_value).abs() <= 1e-14,
+                "center={center:?}: p got={} ref={}",
+                got.p_value,
+                reference.p_value
+            );
+        }
+
+        // 3. V12 extreme scale invariance across 1e-300..1e300.
+        let base_med = levene_test(&groups, LeveneCenter::Median).unwrap();
+        let base_mean = levene_test(&groups, LeveneCenter::Mean).unwrap();
+        let base_trim = levene_test(&groups, LeveneCenter::Trimmed(0.1)).unwrap();
+        for &scale in &[1.0e-300_f64, 1.0e-150, 1.0e150, 1.0e300] {
+            let s0: Vec<f64> = g_odd.iter().map(|&v| v * scale).collect();
+            let s1: Vec<f64> = g_even.iter().map(|&v| v * scale).collect();
+            let s2: Vec<f64> = g_small.iter().map(|&v| v * scale).collect();
+            let sg: [&[f64]; 3] = [&s0, &s1, &s2];
+
+            for (center, base) in [
+                (LeveneCenter::Median, &base_med),
+                (LeveneCenter::Mean, &base_mean),
+                (LeveneCenter::Trimmed(0.1), &base_trim),
+            ] {
+                let res = levene_test(&sg, center).unwrap();
+                assert!(
+                    (res.statistic - base.statistic).abs() <= 1e-12 * base.statistic.max(1.0),
+                    "scale={scale:e} center={center:?}: {} vs {}",
+                    res.statistic,
+                    base.statistic
+                );
+                assert!((res.p_value - base.p_value).abs() <= 1e-12);
+            }
+        }
+
+        // 4. Overflow-safe extreme span [-1.5e308, +1.5e308].
+        let huge0 = [-1.5e308, -0.5e308, 0.5e308, 1.5e308];
+        let huge1 = [-1.0e308, -0.25e308, 0.25e308, 1.0e308];
+        let unit0 = [-1.5, -0.5, 0.5, 1.5];
+        let unit1 = [-1.0, -0.25, 0.25, 1.0];
+        for center in [LeveneCenter::Median, LeveneCenter::Mean] {
+            let r_huge = levene_test(&[&huge0, &huge1], center).unwrap();
+            let r_unit = levene_test(&[&unit0, &unit1], center).unwrap();
+            assert!(r_huge.statistic.is_finite());
+            assert!(
+                (r_huge.statistic - r_unit.statistic).abs() <= 1e-13 * r_unit.statistic.max(1.0)
+            );
+            assert!((r_huge.p_value - r_unit.p_value).abs() <= 1e-13);
+        }
+
+        // 5. Folded large offset [±(1e12 + 1), ±(1e12 + 2)] around center 0.
+        let fold0 = [-(1.0e12 + 1.0), -(1.0e12 + 2.0), 1.0e12 + 1.0, 1.0e12 + 2.0];
+        let fold1 = [-(1.0e12 + 1.0), -(1.0e12 + 4.0), 1.0e12 + 1.0, 1.0e12 + 4.0];
+        let fold_res = levene_test(&[&fold0, &fold1], LeveneCenter::Median).unwrap();
+        let ref_z0 = [1.0e12 + 1.0, 1.0e12 + 2.0, 1.0e12 + 1.0, 1.0e12 + 2.0];
+        let ref_z1 = [1.0e12 + 1.0, 1.0e12 + 4.0, 1.0e12 + 1.0, 1.0e12 + 4.0];
+        let fold_ref = anova_oneway(&[&ref_z0, &ref_z1]).unwrap();
+        assert!(
+            (fold_res.statistic - fold_ref.statistic).abs() <= 1e-12 * fold_ref.statistic.max(1.0)
+        );
+        assert!((fold_res.p_value - fold_ref.p_value).abs() <= 1e-12);
     }
 }

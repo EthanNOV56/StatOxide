@@ -16,7 +16,7 @@ use so_infer::{Estimate, GeneratedColumn, Rows};
 use so_linalg::{
     accurate_mean, accurate_mean_and_residuals, dd_add_with_err, inf_norm, l2_norm,
     mean_estimate_parts, neumaier_sum, pow2_exponent, scale_by_pow2_exp, sterbenz_anchor, two_prod,
-    two_sum,
+    two_sum, with_fma,
 };
 use so_special::{NeumaierSum, norm_isf, norm_ppf};
 
@@ -244,6 +244,167 @@ const POW2_POS_512: f64 = f64::from_bits(((1023 + 512) as u64) << 52);
 
 pub(crate) use so_linalg::exact_pow2_scale as exact_pow2_scale_stats;
 
+/// Decompose `1 / s` for an exact power-of-two `s = 2^e` into `(inv_hi, inv_lo)`
+/// such that `(d * inv_hi) * inv_lo == d / s` to 0 ULP across all normal and
+/// subnormal scales (`2^-1074 ..= 2^1022`) without `1.0 / s` overflow.
+#[inline(always)]
+fn pow2_inv_pair(s: f64) -> (f64, f64) {
+    if s >= f64::MIN_POSITIVE {
+        (1.0 / s, 1.0)
+    } else {
+        (POW2_POS_512, 1.0 / (s * POW2_POS_512))
+    }
+}
+
+/// Fused 8-lane Block-256 Pass 1 computing `(plain_sum, min_x, max_x)` on a non-empty slice.
+///
+/// Any `NaN` or `±Inf` poisons `plain_sum` so `plain_sum.is_finite()` guarantees all entries
+/// are finite with zero per-element finiteness branches.
+#[inline(always)]
+fn pass1_sum_min_max_inner(x: &[f64]) -> (f64, f64, f64) {
+    let first = x[0];
+    let (chunks, rem) = x.as_chunks::<8>();
+    let mut os = [0.0_f64; 8];
+    let mut mn = [first; 8];
+    let mut mx = [first; 8];
+
+    for block in chunks.chunks(32) {
+        let mut bs = [0.0_f64; 8];
+        for c in block {
+            for l in 0..8 {
+                let v = c[l];
+                bs[l] += v;
+                if v < mn[l] {
+                    mn[l] = v;
+                }
+                if v > mx[l] {
+                    mx[l] = v;
+                }
+            }
+        }
+        for (o, b) in os.iter_mut().zip(bs) {
+            *o += b;
+        }
+    }
+
+    let mut min_x = first;
+    let mut max_x = first;
+    for &v in &mn {
+        if v < min_x {
+            min_x = v;
+        }
+    }
+    for &v in &mx {
+        if v > max_x {
+            max_x = v;
+        }
+    }
+
+    let mut s_rem = 0.0_f64;
+    for &v in rem {
+        s_rem += v;
+        if v < min_x {
+            min_x = v;
+        }
+        if v > max_x {
+            max_x = v;
+        }
+    }
+
+    let plain_sum =
+        ((os[0] + os[1]) + (os[2] + os[3])) + ((os[4] + os[5]) + (os[6] + os[7])) + s_rem;
+    (plain_sum, min_x, max_x)
+}
+
+#[inline]
+fn pass1_sum_min_max(x: &[f64]) -> (f64, f64, f64) {
+    with_fma(
+        #[inline(always)]
+        || pass1_sum_min_max_inner(x),
+    )
+}
+
+/// 8-lane Block-256 Pass 2 computing `(sum(v - center), sum((v - center)^2))`.
+#[inline(always)]
+fn pass2_s1_s2_direct_inner(x: &[f64], center: f64) -> (f64, f64) {
+    let (chunks, rem) = x.as_chunks::<8>();
+    let mut os1 = [0.0_f64; 8];
+    let mut os2 = [0.0_f64; 8];
+
+    for block in chunks.chunks(32) {
+        let mut bs1 = [0.0_f64; 8];
+        let mut bs2 = [0.0_f64; 8];
+        for c in block {
+            for l in 0..8 {
+                let d = c[l] - center;
+                bs1[l] += d;
+                bs2[l] += d * d;
+            }
+        }
+        for (o1, b1) in os1.iter_mut().zip(bs1) {
+            *o1 += b1;
+        }
+        for (o2, b2) in os2.iter_mut().zip(bs2) {
+            *o2 += b2;
+        }
+    }
+
+    let mut s1_rem = 0.0_f64;
+    let mut s2_rem = 0.0_f64;
+    for &v in rem {
+        let d = v - center;
+        s1_rem += d;
+        s2_rem += d * d;
+    }
+
+    let s1 =
+        ((os1[0] + os1[1]) + (os1[2] + os1[3])) + ((os1[4] + os1[5]) + (os1[6] + os1[7])) + s1_rem;
+    let s2 =
+        ((os2[0] + os2[1]) + (os2[2] + os2[3])) + ((os2[4] + os2[5]) + (os2[6] + os2[7])) + s2_rem;
+    (s1, s2)
+}
+
+/// 8-lane Block-256 Pass 2 computing `(sum((v - anchor) - m_y), sum(((v - anchor) - m_y)^2))`
+/// when `anchor != 0.0` (Sterbenz-exact shift).
+#[inline(always)]
+fn pass2_s1_s2_anchored_inner(x: &[f64], anchor: f64, m_y: f64) -> (f64, f64) {
+    let (chunks, rem) = x.as_chunks::<8>();
+    let mut os1 = [0.0_f64; 8];
+    let mut os2 = [0.0_f64; 8];
+
+    for block in chunks.chunks(32) {
+        let mut bs1 = [0.0_f64; 8];
+        let mut bs2 = [0.0_f64; 8];
+        for c in block {
+            for l in 0..8 {
+                let d = (c[l] - anchor) - m_y;
+                bs1[l] += d;
+                bs2[l] += d * d;
+            }
+        }
+        for (o1, b1) in os1.iter_mut().zip(bs1) {
+            *o1 += b1;
+        }
+        for (o2, b2) in os2.iter_mut().zip(bs2) {
+            *o2 += b2;
+        }
+    }
+
+    let mut s1_rem = 0.0_f64;
+    let mut s2_rem = 0.0_f64;
+    for &v in rem {
+        let d = (v - anchor) - m_y;
+        s1_rem += d;
+        s2_rem += d * d;
+    }
+
+    let s1 =
+        ((os1[0] + os1[1]) + (os1[2] + os1[3])) + ((os1[4] + os1[5]) + (os1[6] + os1[7])) + s1_rem;
+    let s2 =
+        ((os2[0] + os2[1]) + (os2[2] + os2[3])) + ((os2[4] + os2[5]) + (os2[6] + os2[7])) + s2_rem;
+    (s1, s2)
+}
+
 /// Equilibration parameters `(prescale, sterbenz_anchor, shifted_mean, pow2_scale)` for
 /// scale- and shift-invariant central moment computations on a validated non-empty finite slice.
 ///
@@ -303,21 +464,36 @@ pub(crate) fn equilibrated_center(x: &[f64]) -> Option<(f64, f64, f64, f64)> {
     Some((px, anchor, mu_t, scale))
 }
 
-/// Two-pass compensated `(mean, sum_sq_dev)` on a validated non-empty finite slice,
-/// equilibrated by an exact power of two so extreme-scale squares never poison
-/// `NeumaierSum` with `Inf - Inf = NaN`.
-#[inline]
-pub(crate) fn mean_and_sse(x: &[f64]) -> (f64, f64) {
+/// Power-of-two equilibrated fallback for `(mean, sum_sq_dev)` on extreme-scale or heavy-offset
+/// validated non-empty finite slices.
+#[cold]
+#[inline(never)]
+fn mean_and_sse_equilibrated(x: &[f64]) -> (f64, f64) {
     let Some((px, anchor, mu_t, s)) = equilibrated_center(x) else {
         return (x[0], 0.0);
     };
-    let mu = mean_unchecked(x);
+    let mu = if px == 1.0 {
+        anchor + mu_t
+    } else if anchor != 0.0 {
+        (anchor + mu_t) * POW2_POS_512
+    } else {
+        mean_unchecked(x)
+    };
+    let (inv_hi, inv_lo) = pow2_inv_pair(s);
     let mut s2 = NeumaierSum::new();
     let mut s1 = NeumaierSum::new();
-    for &v in x {
-        let u = ((v * px - anchor) - mu_t) / s;
-        s2.add(u * u);
-        s1.add(u);
+    if inv_lo == 1.0 {
+        for &v in x {
+            let u = ((v * px - anchor) - mu_t) * inv_hi;
+            s2.add(u * u);
+            s1.add(u);
+        }
+    } else {
+        for &v in x {
+            let u = (((v * px - anchor) - mu_t) * inv_hi) * inv_lo;
+            s2.add(u * u);
+            s1.add(u);
+        }
     }
     let c = s1.sum();
     let sse_scaled = (s2.sum() - (c * c) / (x.len() as f64)).max(0.0);
@@ -330,18 +506,109 @@ pub(crate) fn mean_and_sse(x: &[f64]) -> (f64, f64) {
     (mu, sse)
 }
 
-/// Compensated sample variance on a validated slice with `x.len() > ddof`.
 #[inline]
-pub(crate) fn variance_unchecked(x: &[f64], ddof: usize) -> f64 {
+fn mean_and_sse_from_pass1(x: &[f64], plain_sum: f64, min_x: f64, max_x: f64) -> (f64, f64) {
+    if min_x == max_x {
+        return (x[0], 0.0);
+    }
+    let max_abs = min_x.abs().max(max_x.abs());
+    let span = max_x - min_x;
+    if max_abs <= 1.0e140_f64 && span >= 1.0e-140_f64 && max_abs <= 1.0e4_f64 * span {
+        let nf = x.len() as f64;
+        let m0 = plain_sum / nf;
+        let anchor = sterbenz_anchor(min_x, max_x);
+        let (s1, s2, mu_fast) = if anchor == 0.0 {
+            let (s1, s2) = with_fma(
+                #[inline(always)]
+                || pass2_s1_s2_direct_inner(x, m0),
+            );
+            (s1, s2, m0 + s1 / nf)
+        } else {
+            let m_y = m0 - anchor;
+            let (s1, s2) = with_fma(
+                #[inline(always)]
+                || pass2_s1_s2_anchored_inner(x, anchor, m_y),
+            );
+            (s1, s2, anchor + (m_y + s1 / nf))
+        };
+        let sse = (s2 - (s1 * s1) / nf).max(0.0);
+        let mu = if mu_fast.abs() <= 1024.0_f64 * f64::EPSILON * max_abs {
+            mean_unchecked(x)
+        } else {
+            mu_fast
+        };
+        (mu, sse)
+    } else {
+        mean_and_sse_equilibrated(x)
+    }
+}
+
+/// Two-pass compensated `(mean, sum_sq_dev)` on a validated non-empty finite slice,
+/// using an 8-lane Block-256 SIMD fast path on ordinary scales and falling back to
+/// power-of-two equilibration on extreme scales (`1e±160`..`1e±308`, subnormals) or heavy offsets.
+#[inline]
+pub(crate) fn mean_and_sse(x: &[f64]) -> (f64, f64) {
+    let (plain_sum, min_x, max_x) = pass1_sum_min_max(x);
+    if plain_sum.is_finite() {
+        mean_and_sse_from_pass1(x, plain_sum, min_x, max_x)
+    } else {
+        mean_and_sse_equilibrated(x)
+    }
+}
+
+/// Validate `x.len() >= min_len` and finiteness (fused into Pass 1 on ordinary finite data),
+/// returning `(mean, sum_sq_dev)`.
+#[inline]
+pub(crate) fn mean_and_sse_validated(
+    context: &str,
+    name: &str,
+    x: &[f64],
+    min_len: usize,
+) -> SoResult<(f64, f64)> {
+    if x.len() < min_len {
+        return Err(SoError::InsufficientObservations {
+            context: context.to_owned(),
+            required: min_len,
+            actual: x.len(),
+        });
+    }
+    if x.is_empty() {
+        return Err(SoError::InsufficientObservations {
+            context: context.to_owned(),
+            required: 1,
+            actual: 0,
+        });
+    }
+    let (plain_sum, min_x, max_x) = pass1_sum_min_max(x);
+    if !plain_sum.is_finite() {
+        validate_finite_slice(name, x)?;
+        return Ok(mean_and_sse_equilibrated(x));
+    }
+    Ok(mean_and_sse_from_pass1(x, plain_sum, min_x, max_x))
+}
+
+/// Power-of-two equilibrated fallback for sample variance on validated slices (`x.len() > ddof`).
+#[cold]
+#[inline(never)]
+fn variance_equilibrated(x: &[f64], ddof: usize) -> f64 {
     let Some((px, anchor, mu_t, s)) = equilibrated_center(x) else {
         return 0.0;
     };
+    let (inv_hi, inv_lo) = pow2_inv_pair(s);
     let mut s2 = NeumaierSum::new();
     let mut s1 = NeumaierSum::new();
-    for &v in x {
-        let u = ((v * px - anchor) - mu_t) / s;
-        s2.add(u * u);
-        s1.add(u);
+    if inv_lo == 1.0 {
+        for &v in x {
+            let u = ((v * px - anchor) - mu_t) * inv_hi;
+            s2.add(u * u);
+            s1.add(u);
+        }
+    } else {
+        for &v in x {
+            let u = (((v * px - anchor) - mu_t) * inv_hi) * inv_lo;
+            s2.add(u * u);
+            s1.add(u);
+        }
     }
     let c = s1.sum();
     let sse_scaled = (s2.sum() - (c * c) / (x.len() as f64)).max(0.0);
@@ -351,6 +618,54 @@ pub(crate) fn variance_unchecked(x: &[f64], ddof: usize) -> f64 {
     } else {
         (var_prescaled * POW2_POS_512) * POW2_POS_512
     }
+}
+
+#[inline]
+fn variance_from_pass1(x: &[f64], ddof: usize, plain_sum: f64, min_x: f64, max_x: f64) -> f64 {
+    if min_x == max_x {
+        return 0.0;
+    }
+    let max_abs = min_x.abs().max(max_x.abs());
+    let span = max_x - min_x;
+    if max_abs <= 1.0e140_f64 && span >= 1.0e-140_f64 && max_abs <= 1.0e4_f64 * span {
+        let nf = x.len() as f64;
+        let m0 = plain_sum / nf;
+        let anchor = sterbenz_anchor(min_x, max_x);
+        let (s1, s2) = if anchor == 0.0 {
+            with_fma(
+                #[inline(always)]
+                || pass2_s1_s2_direct_inner(x, m0),
+            )
+        } else {
+            let m_y = m0 - anchor;
+            with_fma(
+                #[inline(always)]
+                || pass2_s1_s2_anchored_inner(x, anchor, m_y),
+            )
+        };
+        let sse = (s2 - (s1 * s1) / nf).max(0.0);
+        sse / ((x.len() - ddof) as f64)
+    } else {
+        variance_equilibrated(x, ddof)
+    }
+}
+
+#[inline]
+fn variance_validated(context: &str, name: &str, x: &[f64], ddof: usize) -> SoResult<f64> {
+    let min_len = ddof.saturating_add(1);
+    if x.len() < min_len {
+        return Err(SoError::InsufficientObservations {
+            context: context.to_owned(),
+            required: min_len,
+            actual: x.len(),
+        });
+    }
+    let (plain_sum, min_x, max_x) = pass1_sum_min_max(x);
+    if !plain_sum.is_finite() {
+        validate_finite_slice(name, x)?;
+        return Ok(variance_equilibrated(x, ddof));
+    }
+    Ok(variance_from_pass1(x, ddof, plain_sum, min_x, max_x))
 }
 
 /// Overflow-safe linear interpolation between `lo <= hi` at weight `gamma in [0, 1]`.
@@ -1795,8 +2110,7 @@ pub fn weighted_mean(x: &[f64], weights: &[f64]) -> SoResult<f64> {
 /// [`SoError::NonFiniteInput`] if any observation is non-finite, or
 /// [`SoError::NumericalInstability`] if the true variance overflows `f64::MAX`.
 pub fn variance(x: &[f64], ddof: usize) -> SoResult<f64> {
-    validate_min_len_finite("variance", "x", x, ddof.saturating_add(1))?;
-    let var = variance_unchecked(x, ddof);
+    let var = variance_validated("variance", "x", x, ddof)?;
     if !var.is_finite() {
         return Err(SoError::NumericalInstability(
             "variance overflows f64 range".to_owned(),
@@ -1814,16 +2128,62 @@ pub fn variance(x: &[f64], ddof: usize) -> SoResult<f64> {
 /// Propagates validation errors from [`variance`], or returns
 /// [`SoError::NumericalInstability`] if the true standard deviation overflows `f64::MAX`.
 pub fn std_dev(x: &[f64], ddof: usize) -> SoResult<f64> {
-    validate_min_len_finite("variance", "x", x, ddof.saturating_add(1))?;
+    let min_len = ddof.saturating_add(1);
+    if x.len() < min_len {
+        return Err(SoError::InsufficientObservations {
+            context: "variance".to_owned(),
+            required: min_len,
+            actual: x.len(),
+        });
+    }
+    let (plain_sum, min_x, max_x) = pass1_sum_min_max(x);
+    if plain_sum.is_finite() {
+        if min_x == max_x {
+            return Ok(0.0);
+        }
+        let max_abs = min_x.abs().max(max_x.abs());
+        let span = max_x - min_x;
+        if max_abs <= 1.0e140_f64 && span >= 1.0e-140_f64 && max_abs <= 1.0e4_f64 * span {
+            let nf = x.len() as f64;
+            let m0 = plain_sum / nf;
+            let anchor = sterbenz_anchor(min_x, max_x);
+            let (s1, s2) = if anchor == 0.0 {
+                with_fma(
+                    #[inline(always)]
+                    || pass2_s1_s2_direct_inner(x, m0),
+                )
+            } else {
+                let m_y = m0 - anchor;
+                with_fma(
+                    #[inline(always)]
+                    || pass2_s1_s2_anchored_inner(x, anchor, m_y),
+                )
+            };
+            let sse = (s2 - (s1 * s1) / nf).max(0.0);
+            return Ok((sse / ((x.len() - ddof) as f64)).sqrt());
+        }
+    } else {
+        validate_finite_slice("x", x)?;
+    }
+
     let Some((px, anchor, mu_t, s)) = equilibrated_center(x) else {
         return Ok(0.0);
     };
+    let (inv_hi, inv_lo) = pow2_inv_pair(s);
     let mut s2 = NeumaierSum::new();
     let mut s1 = NeumaierSum::new();
-    for &v in x {
-        let u = ((v * px - anchor) - mu_t) / s;
-        s2.add(u * u);
-        s1.add(u);
+    if inv_lo == 1.0 {
+        for &v in x {
+            let u = ((v * px - anchor) - mu_t) * inv_hi;
+            s2.add(u * u);
+            s1.add(u);
+        }
+    } else {
+        for &v in x {
+            let u = (((v * px - anchor) - mu_t) * inv_hi) * inv_lo;
+            s2.add(u * u);
+            s1.add(u);
+        }
     }
     let c = s1.sum();
     let sse_scaled = (s2.sum() - (c * c) / (x.len() as f64)).max(0.0);
@@ -1913,13 +2273,23 @@ pub fn skewness(x: &[f64], bias: bool) -> SoResult<f64> {
             "skewness: sample has zero variance".to_owned(),
         ));
     };
+    let (inv_hi, inv_lo) = pow2_inv_pair(s);
     let mut s2 = NeumaierSum::new();
     let mut s3 = NeumaierSum::new();
-    for &v in x {
-        let u = ((v * px - anchor) - mu_t) / s;
-        let u2 = u * u;
-        s2.add(u2);
-        s3.add(u2 * u);
+    if inv_lo == 1.0 {
+        for &v in x {
+            let u = ((v * px - anchor) - mu_t) * inv_hi;
+            let u2 = u * u;
+            s2.add(u2);
+            s3.add(u2 * u);
+        }
+    } else {
+        for &v in x {
+            let u = (((v * px - anchor) - mu_t) * inv_hi) * inv_lo;
+            let u2 = u * u;
+            s2.add(u2);
+            s3.add(u2 * u);
+        }
     }
     let n = x.len() as f64;
     let m2 = s2.sum() / n;
@@ -1956,13 +2326,23 @@ pub fn kurtosis(x: &[f64], fisher: bool, bias: bool) -> SoResult<f64> {
             "kurtosis: sample has zero variance".to_owned(),
         ));
     };
+    let (inv_hi, inv_lo) = pow2_inv_pair(s);
     let mut s2 = NeumaierSum::new();
     let mut s4 = NeumaierSum::new();
-    for &v in x {
-        let u = ((v * px - anchor) - mu_t) / s;
-        let u2 = u * u;
-        s2.add(u2);
-        s4.add(u2 * u2);
+    if inv_lo == 1.0 {
+        for &v in x {
+            let u = ((v * px - anchor) - mu_t) * inv_hi;
+            let u2 = u * u;
+            s2.add(u2);
+            s4.add(u2 * u2);
+        }
+    } else {
+        for &v in x {
+            let u = (((v * px - anchor) - mu_t) * inv_hi) * inv_lo;
+            let u2 = u * u;
+            s2.add(u2);
+            s4.add(u2 * u2);
+        }
     }
     let n = x.len() as f64;
     let m2 = s2.sum() / n;
@@ -2240,7 +2620,16 @@ pub fn zscore(x: &[f64], ddof: usize) -> SoResult<Vec<f64>> {
         ));
     };
     let nf = x.len() as f64;
-    let mut out: Vec<f64> = x.iter().map(|&v| ((v * px - anchor) - mu_t) / s).collect();
+    let (inv_hi, inv_lo) = pow2_inv_pair(s);
+    let mut out: Vec<f64> = if inv_lo == 1.0 {
+        x.iter()
+            .map(|&v| ((v * px - anchor) - mu_t) * inv_hi)
+            .collect()
+    } else {
+        x.iter()
+            .map(|&v| (((v * px - anchor) - mu_t) * inv_hi) * inv_lo)
+            .collect()
+    };
     let u_bar = neumaier_sum(&out)? / nf;
     for val in &mut out {
         *val -= u_bar;
@@ -4684,5 +5073,114 @@ mod tests {
             mu_sub.to_bits(),
             scale_by_pow2_exp(mu_lifted, -512).to_bits()
         );
+    }
+
+    #[test]
+    fn fast_path_mean_sse_variance_v12_and_equilibrated_parity() {
+        let mut rng = SoRng::seed(2026_1229);
+
+        // 1. Fast-path vs equilibrated-fallback parity across odd/even lengths & ordinary scales.
+        for &n in &[2usize, 7, 16, 257, 1025] {
+            let base: Vec<f64> = (0..n).map(|_| rng.standard_normal() * 2.5 + 10.0).collect();
+            for &scale in &[1.0e-100_f64, 1.0, 1.0e100] {
+                let x: Vec<f64> = base.iter().map(|&v| v * scale).collect();
+                let (m_fast, sse_fast) = mean_and_sse(&x);
+                let (m_eq, sse_eq) = mean_and_sse_equilibrated(&x);
+                let rel_m = (m_fast - m_eq).abs() / m_eq.abs().max(scale);
+                let rel_s = (sse_fast - sse_eq).abs() / sse_eq.max(scale * scale);
+                assert!(
+                    rel_m <= 1e-14,
+                    "n={n} scale={scale:e}: rel_m={rel_m:e} ({m_fast:e} vs {m_eq:e})"
+                );
+                assert!(
+                    rel_s <= 1e-14,
+                    "n={n} scale={scale:e}: rel_s={rel_s:e} ({sse_fast:e} vs {sse_eq:e})"
+                );
+
+                let v_fast = variance(&x, 1).unwrap();
+                let v_eq = variance_equilibrated(&x, 1);
+                let rel_v = (v_fast - v_eq).abs() / v_eq.max(scale * scale);
+                assert!(rel_v <= 1e-14, "n={n} scale={scale:e}: rel_v={rel_v:e}");
+            }
+        }
+
+        // 2. Extreme V12 scales (1e±160, 1e±300, subnormals 5e-324) route to equilibrated fallback.
+        let unit = [1.0, 2.0, 3.0, 4.0, 5.0];
+        let (m_u, sse_u) = mean_and_sse(&unit);
+        assert!((m_u - 3.0).abs() < 1e-15 && (sse_u - 10.0).abs() < 1e-15);
+        for &scale in &[1.0e-160_f64, 1.0e-300, 1.0e160, 1.0e300] {
+            let xs: Vec<f64> = unit.iter().map(|&v| v * scale).collect();
+            let (m_s, sse_s) = mean_and_sse(&xs);
+            assert!(((m_s / scale) - 3.0).abs() <= 1e-14);
+            let sd_s = std_dev(&xs, 1).unwrap();
+            let expected_sd = (2.5_f64).sqrt() * scale;
+            assert!(((sd_s - expected_sd) / expected_sd).abs() <= 1e-14);
+            if scale.abs() <= 1.0e150 && scale.abs() >= 1.0e-150 {
+                assert!(((sse_s / (scale * scale)) - 10.0).abs() <= 1e-14);
+            }
+        }
+
+        // Subnormal 5e-324 slice: pow2_inv_pair must lift without 1/s overflow.
+        let sub = [
+            f64::from_bits(1),
+            f64::from_bits(2),
+            f64::from_bits(3),
+            f64::from_bits(4),
+            f64::from_bits(5),
+        ];
+        let sd_sub = std_dev(&sub, 1).unwrap();
+        let expected_sub = (2.5_f64).sqrt() * f64::from_bits(1);
+        assert!(((sd_sub - expected_sub) / expected_sub).abs() <= 1e-14);
+        assert!(skewness(&sub, true).unwrap().abs() <= 1e-14);
+        assert!((kurtosis(&sub, true, true).unwrap() + 1.3).abs() <= 1e-14);
+        let z_sub = zscore(&sub, 1).unwrap();
+        let z_unit = zscore(&unit, 1).unwrap();
+        for (&a, &b) in z_sub.iter().zip(z_unit.iter()) {
+            assert!((a - b).abs() <= 1e-14);
+        }
+
+        // 3. Sterbenz shift (1e12 + eps), opposing cancellation ([2^60, 1, -2^60], [1e305, 1e295, -1e305]),
+        //    and constant plateau [0.1; 257].
+        let shifted: Vec<f64> = unit.iter().map(|&v| 1.0e12 + v).collect();
+        let (ms, sses) = mean_and_sse(&shifted);
+        assert!((ms - (1.0e12 + 3.0)).abs() <= 1e-15);
+        assert!((sses - 10.0).abs() <= 1e-14);
+        assert!((variance(&shifted, 1).unwrap() - 2.5).abs() <= 1e-14);
+
+        let cancel_60 = [2.0_f64.powi(60), 1.0, -2.0_f64.powi(60)];
+        let (mc60, _) = mean_and_sse(&cancel_60);
+        assert_eq!(mc60, 1.0 / 3.0);
+
+        let cancel_305 = [1.0e305, 1.0e295, -1.0e305];
+        let (mc305, _) = mean_and_sse(&cancel_305);
+        assert!(((mc305 - (1.0e295 / 3.0)) / (1.0e295 / 3.0)).abs() <= 1e-14);
+
+        let plateau = vec![0.1_f64; 257];
+        let (mp, ssep) = mean_and_sse(&plateau);
+        assert_eq!(mp.to_bits(), 0.1_f64.to_bits());
+        assert_eq!(ssep, 0.0);
+        assert_eq!(variance(&plateau, 1).unwrap(), 0.0);
+        assert_eq!(std_dev(&plateau, 1).unwrap(), 0.0);
+
+        // 4. NonFiniteInput exact index preservation via fused validation.
+        let mut bad = vec![1.0_f64; 300];
+        bad[273] = f64::NAN;
+        assert!(matches!(
+            mean_and_sse_validated("ctx", "x", &bad, 2),
+            Err(SoError::NonFiniteInput { name, index: 273 }) if name == "x"
+        ));
+        assert!(matches!(
+            variance(&bad, 1),
+            Err(SoError::NonFiniteInput { name, index: 273 }) if name == "x"
+        ));
+        assert!(matches!(
+            std_dev(&bad, 1),
+            Err(SoError::NonFiniteInput { name, index: 273 }) if name == "x"
+        ));
+        bad[11] = f64::INFINITY;
+        assert!(matches!(
+            mean_and_sse_validated("ctx", "x", &bad, 2),
+            Err(SoError::NonFiniteInput { name, index: 11 }) if name == "x"
+        ));
     }
 }

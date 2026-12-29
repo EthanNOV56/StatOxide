@@ -23,14 +23,15 @@ use so_infer::{
     ResamplingPlan, ResamplingScheme, Rows, SingleIndexPredictor, collect_bootstrap_outcomes,
 };
 use so_linalg::{
-    CholeskySolver, ColPivQrSolver, Mat, MatRef, Par, ProductWorkspace, SvdSolver, Workspace,
-    accurate_mean_and_residuals, col_ref_from_slice, col_to_vec, compensated_gemv_into,
-    compensated_gemv_t_into, dd_add_with_err, dot, frobenius_norm, get_global_parallelism,
-    givens_qr_merge_in_place, givens_qr_update_row_in_place, gram_xtx, inf_norm, l2_norm,
-    map_error, mat_mul, mat_mul_t, mat_ref_col_major, mat_ref_row_major, mat_vec_mul,
-    mat_vec_mul_into, mat_vec_update, mean_estimate_parts, pow2_exponent, scale_by_pow2_exp,
-    scale_upper_col_pow2_in_place, solve_lower_in_place, solve_lower_tri_mat, syrk_plus_diag_into,
-    two_sum, validate_finite_mat,
+    CholeskySolver, ColPivQrSolver, Mat, MatRef, Par, ProductWorkspace, SvdSolver, SymEigSolver,
+    Workspace, accurate_mean_and_residuals, cholesky_packed_lower_in_place, col_ref_from_slice,
+    col_to_vec, compensated_gemv_into, compensated_gemv_t_into, dd_add_with_err, dot,
+    frobenius_norm, get_global_parallelism, givens_qr_merge_in_place,
+    givens_qr_update_row_in_place, gram_xtx, inf_norm, l2_norm, map_error, mat_mul, mat_mul_t,
+    mat_ref_col_major, mat_ref_row_major, mat_vec_mul, mat_vec_mul_into, mat_vec_update,
+    mean_estimate_parts, pow2_exponent, scale_by_pow2_exp, scale_upper_col_pow2_in_place,
+    solve_lower_in_place, solve_lower_tri_mat, syrk_plus_diag_into, trsv_packed_lower_in_place,
+    trsv_packed_lower_t_in_place, two_sum, validate_finite_mat,
 };
 use so_special::norm_isf;
 
@@ -4749,61 +4750,29 @@ impl OlsModel {
 
         let n_boot = plan.n_replicates();
         let scheme = plan.scheme();
-        let outcomes: Vec<SoResult<Vec<f64>>> = (0..n_boot)
-            .into_par_iter()
-            .map_init(
-                || vec![0_u32; m],
-                |counts, b| {
-                    let total_obs = plan.draw_replicate_multiplicities(b, counts)?;
-                    let n_active = counts.iter().filter(|&&c| c > 0).count();
-                    if total_obs < p || n_active < p {
-                        return Err(SoError::SingularMatrix(format!(
-                            "OlsModel::bootstrap_with_plan: resampled design has {n_active} active row(s) < {p} predictor(s)"
-                        )));
-                    }
-                    let total_obs_f = total_obs as f64;
-                    let mut x_w = Mat::<f64>::zeros(n_active, p);
-                    let mut y_w = Vec::with_capacity(n_active);
-                    let mut row_out = 0usize;
-                    for (row_i, &c) in counts.iter().enumerate() {
-                        if c == 0 {
-                            continue;
-                        }
-                        // Normalized multiplicity root in (0, 1] is algebraically invariant
-                        // for WLS and bounds |sw * x| <= |x|, |sw * y| <= |y|.
-                        let sw = (f64::from(c) / total_obs_f).sqrt();
-                        y_w.push(sw * y_work[row_i]);
-                        for j in 0..p {
-                            x_w[(row_out, j)] = sw * x[(row_i, j)];
-                        }
-                        row_out += 1;
-                    }
-                    let mut beta = solve_ols_full_rank_equilibrated(
-                        x_w.as_ref(),
-                        &y_w,
-                        total_obs,
-                        "OlsModel::bootstrap_with_plan replicate",
-                    )?;
-                    if let Some((j0, shift)) = shift_restore {
-                        let restored = beta[j0] + shift;
-                        if !restored.is_finite() {
-                            return Err(SoError::NumericalInstability(
-                                "OlsModel::bootstrap_with_plan: restored replicate intercept overflowed"
-                                    .to_owned(),
-                            ));
-                        }
-                        beta[j0] = restored;
-                    }
-                    Ok(beta)
-                },
-            )
-            .collect();
 
-        let beta_reps = collect_bootstrap_outcomes("OlsModel::bootstrap_with_plan", outcomes)?;
-        let mut reps_flat = Vec::with_capacity(n_boot * p);
-        for beta_b in beta_reps {
-            reps_flat.extend_from_slice(&beta_b);
-        }
+        let cluster_gram = if scheme == ResamplingScheme::OneWayCluster
+            && let Some(g) = plan.n_clusters()
+            && g.saturating_mul(p) < m
+            && g.saturating_mul(p).saturating_mul(p) <= 2_000_000
+        {
+            try_build_cluster_gram(x, y_work, plan, g, &full_factor.scales)?
+        } else {
+            None
+        };
+
+        let reps_flat = if let Some(ref cg) = cluster_gram {
+            bootstrap_with_plan_cluster_gram_replicates(
+                x,
+                y_work,
+                plan,
+                cg,
+                &full_factor.scales,
+                shift_restore,
+            )?
+        } else {
+            bootstrap_with_plan_qr_replicates(x, y_work, plan, n_boot, shift_restore)?
+        };
 
         // Exact centered LOO (IidUnits) or LOCO (OneWayCluster, G >= 3) jackknife deltas
         // computed in working (shifted) space so constant shifts cancel identically.
@@ -4811,7 +4780,11 @@ impl OlsModel {
             ResamplingScheme::IidUnits => compute_ols_loo_jackknife_deltas(x, y_work, &full_factor),
             ResamplingScheme::OneWayCluster => {
                 if let Some(g) = plan.jackknife_units() {
-                    compute_ols_loco_jackknife_deltas(x, y_work, plan, g, &full_factor.beta)
+                    if let Some(ref cg) = cluster_gram {
+                        compute_ols_loco_jackknife_deltas_gram(x, y_work, plan, g, cg, &full_factor)
+                    } else {
+                        compute_ols_loco_jackknife_deltas(x, y_work, plan, g, &full_factor.beta)
+                    }
                 } else {
                     None
                 }
@@ -4907,6 +4880,467 @@ struct EquilibratedOlsFactor {
     beta: Vec<f64>,
     beta_eq: Vec<f64>,
     y_scale: f64,
+}
+
+/// Precomputed power-of-two equilibrated per-cluster Gram sufficient statistics
+/// $(X_c^\top X_c, X_c^\top y_c)$ in row-major packed lower-triangular layout.
+struct ClusterGramPrecomp {
+    g: usize,
+    p: usize,
+    p_sym: usize,
+    y_max: f64,
+    y_gram_scale: f64,
+    cluster_grams: Vec<f64>,
+    cluster_xty: Vec<f64>,
+    s_xx_packed: Vec<f64>,
+    s_xy: Vec<f64>,
+}
+
+/// Precompute power-of-two equilibrated per-cluster sufficient statistics and gate on
+/// full-sample spectral condition number ($\kappa_2(\tilde{X}) \le 10^5$).
+fn try_build_cluster_gram(
+    x: MatRef<'_, f64>,
+    y_work: &[f64],
+    plan: &ResamplingPlan,
+    g: usize,
+    scales: &[f64],
+) -> SoResult<Option<ClusterGramPrecomp>> {
+    let p = x.ncols();
+    let p_sym = p * (p + 1) / 2;
+    let y_max = inf_norm(y_work);
+    let y_gram_scale = if y_max == 0.0 { 1.0 } else { pow2_floor(y_max) };
+    if !y_gram_scale.is_finite() || y_gram_scale <= 0.0 {
+        return Ok(None);
+    }
+
+    let mut cluster_grams = vec![0.0_f64; g * p_sym];
+    let mut cluster_xty = vec![0.0_f64; g * p];
+    let mut s_xx_packed = vec![0.0_f64; p_sym];
+    let mut s_xy = vec![0.0_f64; p];
+    let mut x_row = vec![0.0_f64; p];
+
+    for c in 0..g {
+        let Some(members) = plan.cluster_members(c) else {
+            return Ok(None);
+        };
+        let g_slice = &mut cluster_grams[c * p_sym..(c + 1) * p_sym];
+        let xty_slice = &mut cluster_xty[c * p..(c + 1) * p];
+        for &row in members {
+            for j in 0..p {
+                x_row[j] = x[(row, j)] / scales[j];
+            }
+            let yi = y_work[row] / y_gram_scale;
+            let mut idx = 0usize;
+            for r in 0..p {
+                let xr = x_row[r];
+                xty_slice[r] += xr * yi;
+                for &x_col in &x_row[..=r] {
+                    g_slice[idx] += xr * x_col;
+                    idx += 1;
+                }
+            }
+        }
+        for idx in 0..p_sym {
+            s_xx_packed[idx] += g_slice[idx];
+        }
+        for r in 0..p {
+            s_xy[r] += xty_slice[r];
+        }
+    }
+
+    let mut s_xx_mat = Mat::<f64>::zeros(p, p);
+    let mut idx = 0usize;
+    for r in 0..p {
+        for col in 0..=r {
+            let v = s_xx_packed[idx];
+            if !v.is_finite() {
+                return Ok(None);
+            }
+            s_xx_mat[(r, col)] = v;
+            s_xx_mat[(col, r)] = v;
+            idx += 1;
+        }
+    }
+    if !s_xy.iter().all(|v| v.is_finite()) {
+        return Ok(None);
+    }
+
+    let Ok(evs) = SymEigSolver::eigenvalues_only(s_xx_mat.as_ref()) else {
+        return Ok(None);
+    };
+    if evs.len() != p
+        || !evs[0].is_finite()
+        || !evs[p - 1].is_finite()
+        || evs[p - 1] <= 0.0
+        || evs[0] < 1.0e-10 * evs[p - 1]
+    {
+        return Ok(None);
+    }
+
+    Ok(Some(ClusterGramPrecomp {
+        g,
+        p,
+        p_sym,
+        y_max,
+        y_gram_scale,
+        cluster_grams,
+        cluster_xty,
+        s_xx_packed,
+        s_xy,
+    }))
+}
+
+/// Check that a packed lower-triangular Cholesky factor `chol_packed` has strictly positive
+/// finite diagonal entries with condition bound `l_min >= 1e-5 * l_max`.
+#[inline]
+fn packed_chol_is_well_conditioned(p: usize, chol_packed: &[f64]) -> bool {
+    let mut l_min = f64::INFINITY;
+    let mut l_max = 0.0_f64;
+    for j in 0..p {
+        let diag = chol_packed[j * (j + 1) / 2 + j];
+        if !diag.is_finite() || diag <= 0.0 {
+            return false;
+        }
+        if diag < l_min {
+            l_min = diag;
+        }
+        if diag > l_max {
+            l_max = diag;
+        }
+    }
+    l_min.is_finite() && l_max.is_finite() && l_min > 0.0 && l_min >= 1.0e-5 * l_max
+}
+
+/// Exact QR fallback for a single `OneWayCluster` bootstrap replicate draw when its
+/// packed Gram Cholesky is singular or ill-conditioned.
+fn solve_ols_cluster_replicate_qr(
+    x: MatRef<'_, f64>,
+    y_work: &[f64],
+    plan: &ResamplingPlan,
+    cluster_counts: &[u32],
+    total_obs: usize,
+    n_active_rows: usize,
+    shift_restore: Option<(usize, f64)>,
+) -> SoResult<Vec<f64>> {
+    let p = x.ncols();
+    let total_obs_f = total_obs as f64;
+    let mut x_w = Mat::<f64>::zeros(n_active_rows, p);
+    let mut y_w = Vec::with_capacity(n_active_rows);
+    let mut row_out = 0usize;
+    for (c, &kc) in cluster_counts.iter().enumerate() {
+        if kc == 0 {
+            continue;
+        }
+        let Some(members) = plan.cluster_members(c) else {
+            return Err(SoError::InvalidInput(
+                "OlsModel::bootstrap_with_plan: invalid cluster index during QR fallback"
+                    .to_owned(),
+            ));
+        };
+        let sw = (f64::from(kc) / total_obs_f).sqrt();
+        for &row_i in members {
+            y_w.push(sw * y_work[row_i]);
+            for j in 0..p {
+                x_w[(row_out, j)] = sw * x[(row_i, j)];
+            }
+            row_out += 1;
+        }
+    }
+    let mut beta = solve_ols_full_rank_equilibrated(
+        x_w.as_ref(),
+        &y_w,
+        total_obs,
+        "OlsModel::bootstrap_with_plan replicate",
+    )?;
+    if let Some((j0, shift)) = shift_restore {
+        let restored = beta[j0] + shift;
+        if !restored.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "OlsModel::bootstrap_with_plan: restored replicate intercept overflowed".to_owned(),
+            ));
+        }
+        beta[j0] = restored;
+    }
+    Ok(beta)
+}
+
+/// Solve a single `OneWayCluster` bootstrap replicate `b` into `beta_out` (length `p`) using
+/// precomputed cluster Grams, falling back to exact equilibrated QR on any singular or
+/// ill-conditioned draw.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "reuses caller-owned scratch buffers across replicates for zero per-replicate allocations"
+)]
+fn eval_cluster_gram_replicate_into(
+    x: MatRef<'_, f64>,
+    y_work: &[f64],
+    plan: &ResamplingPlan,
+    cg: &ClusterGramPrecomp,
+    scales: &[f64],
+    shift_restore: Option<(usize, f64)>,
+    b: usize,
+    cluster_counts: &mut [u32],
+    gram_b: &mut [f64],
+    rhs_b: &mut [f64],
+    beta_out: &mut [f64],
+) -> SoResult<()> {
+    let p = cg.p;
+    let p_sym = cg.p_sym;
+    let (total_obs, n_active_rows, _) =
+        plan.draw_replicate_cluster_multiplicities(b, cluster_counts)?;
+    if total_obs < p || n_active_rows < p {
+        return Err(SoError::SingularMatrix(format!(
+            "OlsModel::bootstrap_with_plan: resampled design has {n_active_rows} active row(s) < {p} predictor(s)"
+        )));
+    }
+
+    gram_b.fill(0.0);
+    rhs_b.fill(0.0);
+    for (c, &kc) in cluster_counts.iter().enumerate() {
+        if kc == 0 {
+            continue;
+        }
+        let w_c = f64::from(kc);
+        let g_slice = &cg.cluster_grams[c * p_sym..(c + 1) * p_sym];
+        for (dst, &src) in gram_b.iter_mut().zip(g_slice.iter()) {
+            *dst += w_c * src;
+        }
+        let xty_slice = &cg.cluster_xty[c * p..(c + 1) * p];
+        for (dst, &src) in rhs_b.iter_mut().zip(xty_slice.iter()) {
+            *dst += w_c * src;
+        }
+    }
+
+    let chol_ok = cholesky_packed_lower_in_place(p, gram_b).is_ok()
+        && packed_chol_is_well_conditioned(p, gram_b);
+    if chol_ok
+        && trsv_packed_lower_in_place(p, gram_b, rhs_b).is_ok()
+        && trsv_packed_lower_t_in_place(p, gram_b, rhs_b).is_ok()
+    {
+        let mut unscale_ok = true;
+        for j in 0..p {
+            match unscale_coef(rhs_b[j], scales[j], cg.y_gram_scale) {
+                Ok(v) => beta_out[j] = v,
+                Err(_) => {
+                    unscale_ok = false;
+                    break;
+                }
+            }
+        }
+        if unscale_ok {
+            if let Some((j0, shift)) = shift_restore {
+                let restored = beta_out[j0] + shift;
+                if !restored.is_finite() {
+                    return Err(SoError::NumericalInstability(
+                        "OlsModel::bootstrap_with_plan: restored replicate intercept overflowed"
+                            .to_owned(),
+                    ));
+                }
+                beta_out[j0] = restored;
+            }
+            return Ok(());
+        }
+    }
+
+    // Per-replicate exact QR fallback guarantees identical SingularMatrix detection and parity.
+    let beta_qr = solve_ols_cluster_replicate_qr(
+        x,
+        y_work,
+        plan,
+        cluster_counts,
+        total_obs,
+        n_active_rows,
+        shift_restore,
+    )?;
+    beta_out.copy_from_slice(&beta_qr);
+    Ok(())
+}
+
+/// Format bootstrap replicate failure identically to `so_infer::collect_bootstrap_outcomes`.
+fn wrap_bootstrap_failure(
+    context: &str,
+    total: usize,
+    failed_count: usize,
+    b_min: usize,
+    first_err: SoError,
+) -> SoError {
+    let detail = format!(
+        "{context}: {failed_count} of {total} bootstrap replicates failed (first at replicate {b_min}: {first_err})"
+    );
+    match first_err {
+        SoError::SingularMatrix(_) => SoError::SingularMatrix(detail),
+        SoError::InvalidInput(_) => SoError::InvalidInput(detail),
+        SoError::UnsupportedOperation(_) => SoError::UnsupportedOperation(detail),
+        SoError::InsufficientObservations {
+            required, actual, ..
+        } => SoError::InsufficientObservations {
+            context: detail,
+            required,
+            actual,
+        },
+        _ => SoError::NumericalInstability(detail),
+    }
+}
+
+/// Execute all `n_boot` `OneWayCluster` bootstrap replicates via Cluster-Gram sufficient
+/// statistics, using a sequential zero-allocation loop below the Rayon dispatch threshold.
+fn bootstrap_with_plan_cluster_gram_replicates(
+    x: MatRef<'_, f64>,
+    y_work: &[f64],
+    plan: &ResamplingPlan,
+    cg: &ClusterGramPrecomp,
+    scales: &[f64],
+    shift_restore: Option<(usize, f64)>,
+) -> SoResult<Vec<f64>> {
+    let n_boot = plan.n_replicates();
+    let p = cg.p;
+    let p_sym = cg.p_sym;
+    let g = cg.g;
+    let gram_work = n_boot.saturating_mul(g).saturating_mul(p_sym + p);
+    let use_par = gram_work >= 250_000
+        && get_global_parallelism() != Par::Seq
+        && rayon::current_num_threads() > 1;
+
+    if !use_par {
+        let mut reps_flat = vec![0.0_f64; n_boot * p];
+        let mut cluster_counts = vec![0_u32; g];
+        let mut gram_b = vec![0.0_f64; p_sym];
+        let mut rhs_b = vec![0.0_f64; p];
+        let mut failed_count = 0usize;
+        let mut first_failure: Option<(usize, SoError)> = None;
+
+        for b in 0..n_boot {
+            let slot = &mut reps_flat[b * p..(b + 1) * p];
+            if let Err(err) = eval_cluster_gram_replicate_into(
+                x,
+                y_work,
+                plan,
+                cg,
+                scales,
+                shift_restore,
+                b,
+                &mut cluster_counts,
+                &mut gram_b,
+                &mut rhs_b,
+                slot,
+            ) {
+                failed_count += 1;
+                if first_failure.is_none() {
+                    first_failure = Some((b, err));
+                }
+            }
+        }
+        if let Some((b_min, first_err)) = first_failure {
+            return Err(wrap_bootstrap_failure(
+                "OlsModel::bootstrap_with_plan",
+                n_boot,
+                failed_count,
+                b_min,
+                first_err,
+            ));
+        }
+        return Ok(reps_flat);
+    }
+
+    let outcomes: Vec<SoResult<Vec<f64>>> = (0..n_boot)
+        .into_par_iter()
+        .map_init(
+            || (vec![0_u32; g], vec![0.0_f64; p_sym], vec![0.0_f64; p]),
+            |(cluster_counts, gram_b, rhs_b), b| {
+                let mut beta = vec![0.0_f64; p];
+                eval_cluster_gram_replicate_into(
+                    x,
+                    y_work,
+                    plan,
+                    cg,
+                    scales,
+                    shift_restore,
+                    b,
+                    cluster_counts,
+                    gram_b,
+                    rhs_b,
+                    &mut beta,
+                )?;
+                Ok(beta)
+            },
+        )
+        .collect();
+
+    let beta_reps = collect_bootstrap_outcomes("OlsModel::bootstrap_with_plan", outcomes)?;
+    let mut reps_flat = Vec::with_capacity(n_boot * p);
+    for beta_b in beta_reps {
+        reps_flat.extend_from_slice(&beta_b);
+    }
+    Ok(reps_flat)
+}
+
+/// Exact row-weighted equilibrated QR replicate loop used for IID/block resampling and
+/// ill-conditioned designs.
+fn bootstrap_with_plan_qr_replicates(
+    x: MatRef<'_, f64>,
+    y_work: &[f64],
+    plan: &ResamplingPlan,
+    n_boot: usize,
+    shift_restore: Option<(usize, f64)>,
+) -> SoResult<Vec<f64>> {
+    let m = x.nrows();
+    let p = x.ncols();
+    let outcomes: Vec<SoResult<Vec<f64>>> = (0..n_boot)
+        .into_par_iter()
+        .map_init(
+            || vec![0_u32; m],
+            |counts, b| {
+                let total_obs = plan.draw_replicate_multiplicities(b, counts)?;
+                let n_active = counts.iter().filter(|&&c| c > 0).count();
+                if total_obs < p || n_active < p {
+                    return Err(SoError::SingularMatrix(format!(
+                        "OlsModel::bootstrap_with_plan: resampled design has {n_active} active row(s) < {p} predictor(s)"
+                    )));
+                }
+                let total_obs_f = total_obs as f64;
+                let mut x_w = Mat::<f64>::zeros(n_active, p);
+                let mut y_w = Vec::with_capacity(n_active);
+                let mut row_out = 0usize;
+                for (row_i, &c) in counts.iter().enumerate() {
+                    if c == 0 {
+                        continue;
+                    }
+                    // Normalized multiplicity root in (0, 1] is algebraically invariant
+                    // for WLS and bounds |sw * x| <= |x|, |sw * y| <= |y|.
+                    let sw = (f64::from(c) / total_obs_f).sqrt();
+                    y_w.push(sw * y_work[row_i]);
+                    for j in 0..p {
+                        x_w[(row_out, j)] = sw * x[(row_i, j)];
+                    }
+                    row_out += 1;
+                }
+                let mut beta = solve_ols_full_rank_equilibrated(
+                    x_w.as_ref(),
+                    &y_w,
+                    total_obs,
+                    "OlsModel::bootstrap_with_plan replicate",
+                )?;
+                if let Some((j0, shift)) = shift_restore {
+                    let restored = beta[j0] + shift;
+                    if !restored.is_finite() {
+                        return Err(SoError::NumericalInstability(
+                            "OlsModel::bootstrap_with_plan: restored replicate intercept overflowed"
+                                .to_owned(),
+                        ));
+                    }
+                    beta[j0] = restored;
+                }
+                Ok(beta)
+            },
+        )
+        .collect();
+
+    let beta_reps = collect_bootstrap_outcomes("OlsModel::bootstrap_with_plan", outcomes)?;
+    let mut reps_flat = Vec::with_capacity(n_boot * p);
+    for beta_b in beta_reps {
+        reps_flat.extend_from_slice(&beta_b);
+    }
+    Ok(reps_flat)
 }
 
 /// Full-rank column-equilibrated QR OLS solve built directly on `factor_equilibrated_qr`
@@ -5050,6 +5484,176 @@ fn compute_ols_loo_jackknife_deltas(
     Some(deltas)
 }
 
+/// Direct exact equilibrated-QR LOCO delta for a single omitted cluster `drop_g`.
+fn compute_single_loco_delta_qr(
+    x: MatRef<'_, f64>,
+    y_work: &[f64],
+    members: &[usize],
+    beta_work: &[f64],
+) -> Option<Vec<f64>> {
+    let m = x.nrows();
+    let p = x.ncols();
+    let n_kept = m.checked_sub(members.len())?;
+    if n_kept < p {
+        return None;
+    }
+    let mut dropped = vec![false; m];
+    for &idx in members {
+        dropped[idx] = true;
+    }
+    let mut x_sub = Mat::<f64>::zeros(n_kept, p);
+    let mut y_sub = Vec::with_capacity(n_kept);
+    let mut dst = 0usize;
+    for src in 0..m {
+        if dropped[src] {
+            continue;
+        }
+        y_sub.push(y_work[src]);
+        for j in 0..p {
+            x_sub[(dst, j)] = x[(src, j)];
+        }
+        dst += 1;
+    }
+    let beta =
+        solve_ols_full_rank_equilibrated(x_sub.as_ref(), &y_sub, n_kept, "OlsModel LOCO jackknife")
+            .ok()?;
+    let mut delta = Vec::with_capacity(p);
+    for j in 0..p {
+        let d = beta[j] - beta_work[j];
+        if !d.is_finite() {
+            return None;
+        }
+        delta.push(d);
+    }
+    Some(delta)
+}
+
+/// $O(G p^3)$ centered leave-one-cluster-out (LOCO) OLS jackknife deltas using precomputed
+/// cluster Gram sufficient statistics, falling back per cluster to exact equilibrated QR
+/// whenever the leave-one-cluster-out Gram is singular or ill-conditioned.
+fn compute_ols_loco_jackknife_deltas_gram(
+    x: MatRef<'_, f64>,
+    y_work: &[f64],
+    plan: &ResamplingPlan,
+    g: usize,
+    cg: &ClusterGramPrecomp,
+    full_factor: &EquilibratedOlsFactor,
+) -> Option<Vec<f64>> {
+    let m = x.nrows();
+    let p = cg.p;
+    let p_sym = cg.p_sym;
+
+    let mut beta_eq_gram = vec![0.0_f64; p];
+    if cg.y_max != 0.0 {
+        if full_factor.y_scale == cg.y_gram_scale {
+            beta_eq_gram.copy_from_slice(&full_factor.beta_eq);
+        } else {
+            let ratio = full_factor.y_scale / cg.y_gram_scale;
+            if !ratio.is_finite() {
+                return compute_ols_loco_jackknife_deltas(x, y_work, plan, g, &full_factor.beta);
+            }
+            for j in 0..p {
+                let v = full_factor.beta_eq[j] * ratio;
+                if !v.is_finite() {
+                    return compute_ols_loco_jackknife_deltas(
+                        x,
+                        y_work,
+                        plan,
+                        g,
+                        &full_factor.beta,
+                    );
+                }
+                beta_eq_gram[j] = v;
+            }
+        }
+    }
+
+    let mut flat = vec![0.0_f64; g * p];
+    let mut gram_loco = vec![0.0_f64; p_sym];
+    let mut s_xy_loco = vec![0.0_f64; p];
+    let mut rhs_delta = vec![0.0_f64; p];
+
+    for drop_g in 0..g {
+        let members = plan.cluster_members(drop_g)?;
+        let n_kept = m.checked_sub(members.len())?;
+        if n_kept < p {
+            return None;
+        }
+
+        let drop_gram = &cg.cluster_grams[drop_g * p_sym..(drop_g + 1) * p_sym];
+        for idx in 0..p_sym {
+            gram_loco[idx] = cg.s_xx_packed[idx] - drop_gram[idx];
+        }
+        // Guard against catastrophic downdate cancellation when cluster `drop_g` carries >75%
+        // of any column's energy by directly summing `c != drop_g` (still O(G p^2)).
+        let heavy_downdate = (0..p).any(|j| {
+            let diag = j * (j + 1) / 2 + j;
+            gram_loco[diag] < 0.25 * cg.s_xx_packed[diag]
+        });
+        if heavy_downdate {
+            gram_loco.fill(0.0);
+            s_xy_loco.fill(0.0);
+            for c in 0..g {
+                if c == drop_g {
+                    continue;
+                }
+                let g_slice = &cg.cluster_grams[c * p_sym..(c + 1) * p_sym];
+                for (dst, &src) in gram_loco.iter_mut().zip(g_slice.iter()) {
+                    *dst += src;
+                }
+                let xty_slice = &cg.cluster_xty[c * p..(c + 1) * p];
+                for (dst, &src) in s_xy_loco.iter_mut().zip(xty_slice.iter()) {
+                    *dst += src;
+                }
+            }
+        } else {
+            let drop_xty = &cg.cluster_xty[drop_g * p..(drop_g + 1) * p];
+            for r in 0..p {
+                s_xy_loco[r] = cg.s_xy[r] - drop_xty[r];
+            }
+        }
+
+        for r in 0..p {
+            let mut g_beta = 0.0_f64;
+            for (col, &b_col) in beta_eq_gram.iter().enumerate() {
+                let idx = if r >= col {
+                    r * (r + 1) / 2 + col
+                } else {
+                    col * (col + 1) / 2 + r
+                };
+                g_beta += gram_loco[idx] * b_col;
+            }
+            rhs_delta[r] = s_xy_loco[r] - g_beta;
+        }
+
+        let slot = &mut flat[drop_g * p..(drop_g + 1) * p];
+        let mut solved_fast = false;
+        if cholesky_packed_lower_in_place(p, &mut gram_loco).is_ok()
+            && packed_chol_is_well_conditioned(p, &gram_loco)
+            && trsv_packed_lower_in_place(p, &gram_loco, &mut rhs_delta).is_ok()
+            && trsv_packed_lower_t_in_place(p, &gram_loco, &mut rhs_delta).is_ok()
+        {
+            solved_fast = true;
+            for j in 0..p {
+                match unscale_coef(rhs_delta[j], full_factor.scales[j], cg.y_gram_scale) {
+                    Ok(d) => slot[j] = d,
+                    Err(_) => {
+                        solved_fast = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !solved_fast {
+            let direct = compute_single_loco_delta_qr(x, y_work, members, &full_factor.beta)?;
+            slot.copy_from_slice(&direct);
+        }
+    }
+
+    Some(flat)
+}
+
 /// Parallel centered leave-one-cluster-out (LOCO) OLS jackknife deltas for
 /// `OneWayCluster` ($G \ge 3$).
 fn compute_ols_loco_jackknife_deltas(
@@ -5059,58 +5663,25 @@ fn compute_ols_loco_jackknife_deltas(
     g: usize,
     beta_work: &[f64],
 ) -> Option<Vec<f64>> {
-    let m = x.nrows();
-    let p = x.ncols();
     let per_cluster: Vec<Option<Vec<f64>>> = (0..g)
         .into_par_iter()
         .map(|drop_g| {
             let members = plan.cluster_members(drop_g)?;
-            let n_kept = m.checked_sub(members.len())?;
-            if n_kept < p {
-                return None;
-            }
-            let mut dropped = vec![false; m];
-            for &idx in members {
-                dropped[idx] = true;
-            }
-            let mut x_sub = Mat::<f64>::zeros(n_kept, p);
-            let mut y_sub = Vec::with_capacity(n_kept);
-            let mut dst = 0usize;
-            for src in 0..m {
-                if dropped[src] {
-                    continue;
-                }
-                y_sub.push(y_work[src]);
-                for j in 0..p {
-                    x_sub[(dst, j)] = x[(src, j)];
-                }
-                dst += 1;
-            }
-            let beta = solve_ols_full_rank_equilibrated(
-                x_sub.as_ref(),
-                &y_sub,
-                n_kept,
-                "OlsModel LOCO jackknife",
-            )
-            .ok()?;
-            let mut delta = Vec::with_capacity(p);
-            for j in 0..p {
-                let d = beta[j] - beta_work[j];
-                if !d.is_finite() {
-                    return None;
-                }
-                delta.push(d);
-            }
-            Some(delta)
+            compute_single_loco_delta_qr(x, y_work, members, beta_work)
         })
         .collect();
 
-    let mut flat = Vec::with_capacity(g * p);
+    let mut flat = Vec::with_capacity(g * p_from_beta(beta_work));
     for maybe_delta in per_cluster {
         let delta = maybe_delta?;
         flat.extend_from_slice(&delta);
     }
     Some(flat)
+}
+
+#[inline]
+fn p_from_beta(beta_work: &[f64]) -> usize {
+    beta_work.len()
 }
 
 /// Validate that `parsed` stays strictly within the first-slice raw-numeric OLS subset
@@ -9223,6 +9794,162 @@ mod residual_tests {
             OwnedColumn::F64(vec![1.5, f64::NAN]),
         )])?;
         assert!(fit.predict_table(&bad_x.as_view()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cluster_gram_bootstrap_matches_qr_across_v6_invariants() -> SoResult<()> {
+        use so_infer::{BootstrapCiMethod, Sample};
+
+        // Helper running forced-QR bootstrap_with_plan for exact parity checking.
+        let run_qr_only = |x: MatRef<'_, f64>,
+                           y: &[f64],
+                           plan: &ResamplingPlan|
+         -> SoResult<BootstrapJointEstimate> {
+            let m = x.nrows();
+            let shift_info = exact_unit_intercept_column(x).and_then(|j0| {
+                select_exact_response_shift(y).map(|(shift, y_shifted)| (j0, shift, y_shifted))
+            });
+            let (y_work, shift_restore): (&[f64], Option<(usize, f64)>) = match &shift_info {
+                Some((j0, shift, y_shifted)) => (y_shifted.as_slice(), Some((*j0, *shift))),
+                None => (y, None),
+            };
+            let full_factor = solve_ols_full_rank_equilibrated_parts(
+                x,
+                y_work,
+                m,
+                "OlsModel::bootstrap_with_plan full sample",
+            )?;
+            let mut estimates = full_factor.beta.clone();
+            if let Some((j0, shift)) = shift_restore {
+                estimates[j0] += shift;
+            }
+            let reps_flat = bootstrap_with_plan_qr_replicates(
+                x,
+                y_work,
+                plan,
+                plan.n_replicates(),
+                shift_restore,
+            )?;
+            let g = plan.jackknife_units().unwrap_or(0);
+            let jk = compute_ols_loco_jackknife_deltas(x, y_work, plan, g, &full_factor.beta);
+            BootstrapJointEstimate::from_replicates_with_deltas(
+                plan.clone(),
+                estimates,
+                reps_flat,
+                jk,
+                None,
+            )
+        };
+
+        // 1. Unbalanced clusters (variable M*) + BCa LOCO CI parity (<= 1e-11).
+        let g = 18_usize;
+        let p = 4_usize;
+        let mut ids = Vec::new();
+        let mut clusters = Vec::new();
+        let mut rows_x = Vec::new();
+        let mut y_base = Vec::new();
+        let mut next_id = 1_i64;
+        for c in 0..g {
+            let sz = 10 + (c % 5) * 4;
+            for k in 0..sz {
+                let t = (next_id as f64) * 0.13;
+                let x1 = t.sin() + 0.2 * (c as f64);
+                let x2 = (0.7 * t).cos() - 0.15 * (k as f64);
+                let x3 = (1.3 * t + 0.5).sin();
+                ids.push(next_id);
+                clusters.push(c as i64);
+                rows_x.push([1.0, x1, x2, x3]);
+                y_base.push(2.5 + 1.1 * x1 - 0.8 * x2 + 0.4 * x3 + 0.25 * (2.1 * t).sin());
+                next_id += 1;
+            }
+        }
+        let m = ids.len();
+        let x = Mat::from_fn(m, p, |i, j| rows_x[i][j]);
+        let sample = Sample::new(&ids, Some(&clusters))?;
+        let plan = ResamplingPlan::one_way_cluster(&sample.rows(), 64, 2026)?;
+
+        let fast = OlsModel::bootstrap_with_plan(x.as_ref(), &y_base, &plan)?;
+        let qr = run_qr_only(x.as_ref(), &y_base, &plan)?;
+        for j in 0..p {
+            let cf = fast.component(j)?;
+            let cq = qr.component(j)?;
+            assert!((cf.estimate() - cq.estimate()).abs() <= 1e-12);
+            for (&a, &b) in cf.replicates().iter().zip(cq.replicates().iter()) {
+                assert!((a - b).abs() <= 1e-11, "rep drift at col {j}: {a} vs {b}");
+            }
+            let ci_f = cf.ci(BootstrapCiMethod::Bca, 0.95)?;
+            let ci_q = cq.ci(BootstrapCiMethod::Bca, 0.95)?;
+            if let (Some(cf_ci), Some(cq_ci)) = (ci_f, ci_q) {
+                assert!((cf_ci.lower - cq_ci.lower).abs() <= 1e-11);
+                assert!((cf_ci.upper - cq_ci.upper).abs() <= 1e-11);
+            }
+        }
+
+        // 2. 1e15 response offset equivariance.
+        let shift = 1.0e15_f64;
+        let y_shift: Vec<f64> = y_base.iter().map(|&v| v + shift).collect();
+        let fast_sh = OlsModel::bootstrap_with_plan(x.as_ref(), &y_shift, &plan)?;
+        let qr_sh = run_qr_only(x.as_ref(), &y_shift, &plan)?;
+        for j in 0..p {
+            let cf = fast_sh.component(j)?;
+            let cq = qr_sh.component(j)?;
+            for (&a, &b) in cf.replicates().iter().zip(cq.replicates().iter()) {
+                let scale = a.abs().max(b.abs()).max(1.0);
+                assert!((a - b).abs() <= 1e-11 * scale);
+            }
+        }
+
+        // 3a. Extreme response scale: near-f64::MAX response (2^1015) with O(1) design.
+        let y_huge: Vec<f64> = y_base.iter().map(|&v| scale_by_pow2_exp(v, 1015)).collect();
+        let fast_huge = OlsModel::bootstrap_with_plan(x.as_ref(), &y_huge, &plan)?;
+        let qr_huge = run_qr_only(x.as_ref(), &y_huge, &plan)?;
+        for j in 0..p {
+            let cf = fast_huge.component(j)?;
+            let cq = qr_huge.component(j)?;
+            for (&a, &b) in cf.replicates().iter().zip(cq.replicates().iter()) {
+                let denom = a.abs().max(b.abs()).max(1.0);
+                assert!((a - b).abs() / denom <= 1e-11);
+            }
+        }
+
+        // 3b. Opposite extreme column scales (1e80 and 1e-80) with O(1) response.
+        let x_ext = Mat::from_fn(m, p, |i, j| match j {
+            0 => 1.0,
+            1 => rows_x[i][1] * 1.0e80,
+            2 => rows_x[i][2] * 1.0e-80,
+            _ => rows_x[i][3],
+        });
+        let fast_ext = OlsModel::bootstrap_with_plan(x_ext.as_ref(), &y_base, &plan)?;
+        let qr_ext = run_qr_only(x_ext.as_ref(), &y_base, &plan)?;
+        for j in 0..p {
+            let cf = fast_ext.component(j)?;
+            let cq = qr_ext.component(j)?;
+            for (&a, &b) in cf.replicates().iter().zip(cq.replicates().iter()) {
+                let denom = a.abs().max(b.abs()).max(1.0e-90);
+                assert!((a - b).abs() / denom <= 1e-11);
+            }
+        }
+
+        // 4. Rare-cluster singular draws: identical SingularMatrix (failed_count, b_min) vs QR.
+        let x_rare = Mat::from_fn(m, 3, |i, j| match j {
+            0 => 1.0,
+            1 => rows_x[i][1],
+            _ => {
+                if clusters[i] == 0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+        });
+        let err_fast = OlsModel::bootstrap_with_plan(x_rare.as_ref(), &y_base, &plan).err();
+        let err_qr = run_qr_only(x_rare.as_ref(), &y_base, &plan).err();
+        assert!(matches!(err_fast, Some(SoError::SingularMatrix(_))));
+        assert_eq!(
+            err_fast.as_ref().map(ToString::to_string),
+            err_qr.as_ref().map(ToString::to_string)
+        );
         Ok(())
     }
 }

@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use so_core::{
     SoError, SoResult, validate_finite_slice, validate_non_empty, validate_non_negative,
@@ -12,9 +13,9 @@ use so_core::{
 use so_formula::BSplineBasis;
 use so_linalg::{
     CholeskySolver, ColPivQrSolver, Mat, MatRef, Par, ProductWorkspace, SvdSolver, SymEigSolver,
-    accurate_mean_and_residuals, col_ref_from_slice, exact_pow2_scale, inf_norm, l2_norm,
-    map_error, mat_mul, mat_vec_mul, mat_vec_mul_into, mat_vec_update, solve_banded_spd,
-    solve_lower_in_place, solve_lower_transpose_in_place, two_sum,
+    accurate_mean_and_residuals, col_ref_from_slice, exact_pow2_scale, get_global_parallelism,
+    inf_norm, l2_norm, map_error, mat_mul, mat_vec_mul, mat_vec_mul_into, mat_vec_update,
+    solve_banded_spd, solve_lower_in_place, solve_lower_transpose_in_place, two_sum, with_simd,
 };
 use so_optim::{
     Bounds, DiffObjective, LbfgsConfig, OptimConfig, ScalarObjective, WolfeConfig, brent_min,
@@ -22,7 +23,7 @@ use so_optim::{
 };
 
 use crate::glm::{GlmFamily, GlmLink};
-use crate::utils::{median, norm_pdf, quad_form, symmetrize};
+use crate::utils::{median_in_place_unchecked, norm_pdf, quad_form, symmetrize};
 
 // ============================================================================
 // 1. Cleveland (1979) LOWESS (Locally Weighted Scatterplot Smoothing)
@@ -48,105 +49,407 @@ pub struct LowessResult {
 struct LocalWindow {
     left: usize,
     right: usize,
+    center: usize,
     x0: f64,
     h: f64,
+    inv_h: f64,
 }
 
-/// Evaluate local tricube-weighted polynomial fit of degree `1` or `2` at `win.x0`.
-fn local_poly_eval(xs: &[f64], ys: &[f64], rob_w: &[f64], win: LocalWindow, degree: usize) -> f64 {
-    let LocalWindow { left, right, x0, h } = win;
-    if h <= 0.0 || !h.is_finite() {
-        let mut w_sum = 0.0_f64;
-        let mut wy_sum = 0.0_f64;
-        for idx in left..=right {
-            let w = rob_w[idx];
-            w_sum += w;
-            wy_sum += w * ys[idx];
-        }
-        return if w_sum > 0.0 {
-            wy_sum / w_sum
-        } else {
-            ys[left]
-        };
-    }
+/// Minimum `n * span` work before dispatching LOWESS window evaluations across Rayon.
+const LOWESS_PAR_MIN_WORK: usize = 32_768;
 
-    if degree == 1 {
-        // Evaluate local linear regression in dimensionless coordinates u = (x - x0) / h in [-1, 1]
-        // so normal equations never suffer x^2 overflow or offset cancellation.
-        let mut s0 = 0.0_f64;
-        let mut s1 = 0.0_f64;
-        let mut s2 = 0.0_f64;
-        let mut t0 = 0.0_f64;
+/// Median of three finite scalars in at most 3 comparisons (outlier-resistant window anchor).
+#[inline(always)]
+fn median3(a: f64, b: f64, c: f64) -> f64 {
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    if c < lo {
+        lo
+    } else if c > hi {
+        hi
+    } else {
+        c
+    }
+}
+
+/// Cold 2-pass degree-1 fallback using `inv_h` when single-pass anchoring hits extreme scales
+/// or strongly skewed residual mass (`|t0_sh| > 0.9375 * abs_t0`).
+#[cold]
+#[inline(never)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "cold fallback reuses precomputed window moments (s0, s1, s2, t0_sh) without recomputing pass 1"
+)]
+fn local_linear_eval_inv_h_fallback(
+    xs: &[f64],
+    ys: &[f64],
+    rob_w: &[f64],
+    win: LocalWindow,
+    y_a: f64,
+    s0: f64,
+    s1: f64,
+    s2: f64,
+    t0_sh: f64,
+) -> f64 {
+    let LocalWindow {
+        left,
+        right,
+        x0,
+        h,
+        inv_h,
+        ..
+    } = win;
+    let y_bar = if t0_sh.is_finite() && (y_a + t0_sh / s0).is_finite() {
+        y_a + t0_sh / s0
+    } else {
+        let mut wy = 0.0_f64;
         for idx in left..=right {
-            let u_s = (xs[idx] - x0) / h;
-            let u_abs = u_s.abs().min(1.0);
-            let om = 1.0 - u_abs * u_abs * u_abs;
-            let w = rob_w[idx] * om * om * om;
-            if w <= 0.0 {
-                continue;
+            let dx = xs[idx] - x0;
+            let dx_abs = dx.abs();
+            if dx_abs < h {
+                let u_abs = (dx_abs * inv_h).min(1.0);
+                let om = 1.0 - u_abs * u_abs * u_abs;
+                let w = rob_w[idx] * om * om * om;
+                if w > 0.0 {
+                    wy += w * ys[idx];
+                }
             }
-            s0 += w;
-            s1 += w * u_s;
-            s2 += w * u_s * u_s;
-            t0 += w * ys[idx];
         }
-        if s0 <= 0.0 {
-            return ys[left];
-        }
-        let y_bar = t0 / s0;
-        let det = s0 * s2 - s1 * s1;
-        if det > 64.0 * f64::EPSILON * s0 * s2 && s2 > 0.0 {
-            let mut t1_c = 0.0_f64;
-            for idx in left..=right {
-                let u_s = (xs[idx] - x0) / h;
-                let u_abs = u_s.abs().min(1.0);
+        wy / s0
+    };
+
+    let det = s0 * s2 - s1 * s1;
+    if det > 64.0 * f64::EPSILON * s0 * s2 && s2 > 0.0 {
+        let mut t1_c = 0.0_f64;
+        for idx in left..=right {
+            let dx = xs[idx] - x0;
+            let dx_abs = dx.abs();
+            if dx_abs < h {
+                let u_s = dx * inv_h;
+                let u_abs = (dx_abs * inv_h).min(1.0);
                 let om = 1.0 - u_abs * u_abs * u_abs;
                 let w = rob_w[idx] * om * om * om;
                 if w > 0.0 {
                     t1_c += w * u_s * (ys[idx] - y_bar);
                 }
             }
-            y_bar - (s1 * t1_c) / det
-        } else {
-            y_bar
         }
+        y_bar - (s1 * t1_c) / det
     } else {
-        // Degree 2: local quadratic regression in dimensionless u = (x - x0) / h in [-1, 1].
-        let m = right - left + 1;
-        let mut a = Mat::<f64>::zeros(m, 3);
-        let mut weights = vec![0.0_f64; m];
-        let mut total_w = 0.0_f64;
-        let mut wy = 0.0_f64;
-        for r in 0..m {
-            let idx = left + r;
+        y_bar
+    }
+}
+
+/// Degree-1 local linear regression at `win.x0` using precomputed `inv_h`, outlier-resistant
+/// median-of-3 anchoring, 8-lane SIMD-friendly single-pass moment accumulation, and cold
+/// 2-pass fallback on extreme scales or strong residual skew.
+#[inline(always)]
+fn local_linear_eval_simd(xs: &[f64], ys: &[f64], rob_w: &[f64], win: LocalWindow) -> f64 {
+    let LocalWindow {
+        left,
+        right,
+        center,
+        x0,
+        h,
+        inv_h,
+    } = win;
+
+    if h <= 0.0 || !h.is_finite() {
+        return local_constant_window_eval(ys, rob_w, left, right);
+    }
+
+    if inv_h > 0.0 {
+        let q_step = ((right - left) / 4).max(1);
+        let i_lo = center.saturating_sub(q_step).max(left);
+        let i_hi = (center + q_step).min(right);
+        let y_a = median3(ys[i_lo], ys[center], ys[i_hi]);
+
+        let x_win = &xs[left..=right];
+        let y_win = &ys[left..=right];
+        let r_win = &rob_w[left..=right];
+        let (x_chunks, x_rem) = x_win.as_chunks::<8>();
+        let (y_chunks, y_rem) = y_win.as_chunks::<8>();
+        let (r_chunks, r_rem) = r_win.as_chunks::<8>();
+
+        let mut s0_v = [0.0_f64; 8];
+        let mut s1_v = [0.0_f64; 8];
+        let mut s2_v = [0.0_f64; 8];
+        let mut t0_v = [0.0_f64; 8];
+        let mut t1_v = [0.0_f64; 8];
+        let mut ab_v = [0.0_f64; 8];
+
+        for ((xc, yc), rc) in x_chunks.iter().zip(y_chunks.iter()).zip(r_chunks.iter()) {
+            for l in 0..8 {
+                let dx = xc[l] - x0;
+                let dx_abs = dx.abs();
+                let u_s = dx * inv_h;
+                let u_abs = (dx_abs * inv_h).min(1.0);
+                let om = 1.0 - u_abs * u_abs * u_abs;
+                let w = if dx_abs < h {
+                    rc[l] * om * om * om
+                } else {
+                    0.0
+                };
+                let dy = yc[l] - y_a;
+                let wu = w * u_s;
+                s0_v[l] += w;
+                s1_v[l] += wu;
+                s2_v[l] += wu * u_s;
+                t0_v[l] += w * dy;
+                t1_v[l] += wu * dy;
+                ab_v[l] += w * dy.abs();
+            }
+        }
+        for ((&xv, &yv), &rv) in x_rem.iter().zip(y_rem.iter()).zip(r_rem.iter()) {
+            let dx = xv - x0;
+            let dx_abs = dx.abs();
+            let u_s = dx * inv_h;
+            let u_abs = (dx_abs * inv_h).min(1.0);
+            let om = 1.0 - u_abs * u_abs * u_abs;
+            let w = if dx_abs < h { rv * om * om * om } else { 0.0 };
+            let dy = yv - y_a;
+            let wu = w * u_s;
+            s0_v[0] += w;
+            s1_v[0] += wu;
+            s2_v[0] += wu * u_s;
+            t0_v[0] += w * dy;
+            t1_v[0] += wu * dy;
+            ab_v[0] += w * dy.abs();
+        }
+
+        let s0 = ((s0_v[0] + s0_v[1]) + (s0_v[2] + s0_v[3]))
+            + ((s0_v[4] + s0_v[5]) + (s0_v[6] + s0_v[7]));
+        let s1 = ((s1_v[0] + s1_v[1]) + (s1_v[2] + s1_v[3]))
+            + ((s1_v[4] + s1_v[5]) + (s1_v[6] + s1_v[7]));
+        let s2 = ((s2_v[0] + s2_v[1]) + (s2_v[2] + s2_v[3]))
+            + ((s2_v[4] + s2_v[5]) + (s2_v[6] + s2_v[7]));
+        let t0_sh = ((t0_v[0] + t0_v[1]) + (t0_v[2] + t0_v[3]))
+            + ((t0_v[4] + t0_v[5]) + (t0_v[6] + t0_v[7]));
+        let t1_sh = ((t1_v[0] + t1_v[1]) + (t1_v[2] + t1_v[3]))
+            + ((t1_v[4] + t1_v[5]) + (t1_v[6] + t1_v[7]));
+        let abs_t0 = ((ab_v[0] + ab_v[1]) + (ab_v[2] + ab_v[3]))
+            + ((ab_v[4] + ab_v[5]) + (ab_v[6] + ab_v[7]));
+
+        if s0.is_finite() {
+            if s0 <= 0.0 {
+                return ys[left];
+            }
+            if abs_t0 == 0.0 {
+                return y_a;
+            }
+            let det = s0 * s2 - s1 * s1;
+            if t0_sh.is_finite()
+                && t1_sh.is_finite()
+                && abs_t0.is_finite()
+                && t0_sh.abs() <= 0.9375_f64 * abs_t0
+            {
+                let delta_y = t0_sh / s0;
+                let y_bar = y_a + delta_y;
+                if y_bar.is_finite() {
+                    return if det > 64.0 * f64::EPSILON * s0 * s2 && s2 > 0.0 {
+                        let t1_c = t1_sh - s1 * delta_y;
+                        y_a + (delta_y - (s1 * t1_c) / det)
+                    } else {
+                        y_bar
+                    };
+                }
+            }
+
+            return local_linear_eval_inv_h_fallback(xs, ys, rob_w, win, y_a, s0, s1, s2, t0_sh);
+        }
+    }
+
+    // Subnormal `h` (`inv_h == 0.0`) or non-finite weight fallback: exact 2-pass `(x - x0) / h`.
+    local_linear_eval_two_pass(xs, ys, rob_w, left, right, x0, h)
+}
+
+/// Cold weighted-mean fallback for degenerate zero-width windows (`h <= 0` or `!h.is_finite()`).
+#[cold]
+#[inline(never)]
+fn local_constant_window_eval(ys: &[f64], rob_w: &[f64], left: usize, right: usize) -> f64 {
+    let mut w_sum = 0.0_f64;
+    let mut wy_sum = 0.0_f64;
+    for idx in left..=right {
+        let w = rob_w[idx];
+        w_sum += w;
+        wy_sum += w * ys[idx];
+    }
+    if w_sum > 0.0 {
+        wy_sum / w_sum
+    } else {
+        ys[left]
+    }
+}
+
+/// Exact 2-pass degree-1 local linear regression using direct division `(x - x0) / h`.
+#[cold]
+#[inline(never)]
+fn local_linear_eval_two_pass(
+    xs: &[f64],
+    ys: &[f64],
+    rob_w: &[f64],
+    left: usize,
+    right: usize,
+    x0: f64,
+    h: f64,
+) -> f64 {
+    let mut s0 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    let mut t0 = 0.0_f64;
+    for idx in left..=right {
+        let u_s = (xs[idx] - x0) / h;
+        let u_abs = u_s.abs().min(1.0);
+        let om = 1.0 - u_abs * u_abs * u_abs;
+        let w = rob_w[idx] * om * om * om;
+        if w <= 0.0 {
+            continue;
+        }
+        s0 += w;
+        s1 += w * u_s;
+        s2 += w * u_s * u_s;
+        t0 += w * ys[idx];
+    }
+    if s0 <= 0.0 {
+        return ys[left];
+    }
+    let y_bar = t0 / s0;
+    let det = s0 * s2 - s1 * s1;
+    if det > 64.0 * f64::EPSILON * s0 * s2 && s2 > 0.0 {
+        let mut t1_c = 0.0_f64;
+        for idx in left..=right {
             let u_s = (xs[idx] - x0) / h;
             let u_abs = u_s.abs().min(1.0);
             let om = 1.0 - u_abs * u_abs * u_abs;
             let w = rob_w[idx] * om * om * om;
-            weights[r] = w;
-            total_w += w;
-            wy += w * ys[idx];
-            let sw = w.max(0.0).sqrt();
-            a[(r, 0)] = sw;
-            a[(r, 1)] = sw * u_s;
-            a[(r, 2)] = sw * u_s * u_s;
+            if w > 0.0 {
+                t1_c += w * u_s * (ys[idx] - y_bar);
+            }
         }
-        if total_w <= 0.0 {
-            return ys[left];
-        }
-        let y_bar = wy / total_w;
-        let mut b = vec![0.0_f64; m];
-        for r in 0..m {
-            let sw = weights[r].max(0.0).sqrt();
-            b[r] = sw * (ys[left + r] - y_bar);
-        }
-        if let Ok(qr) = ColPivQrSolver::factor(a.as_ref(), None)
-            && qr.rank() >= 1
-            && let Ok(coef) = qr.solve_ls(col_ref_from_slice(&b))
-        {
-            y_bar + coef[0]
+        y_bar - (s1 * t1_c) / det
+    } else {
+        y_bar
+    }
+}
+
+/// Evaluate local tricube-weighted quadratic fit (degree 2) at `win.x0`.
+fn local_quad_eval(xs: &[f64], ys: &[f64], rob_w: &[f64], win: LocalWindow) -> f64 {
+    let LocalWindow {
+        left,
+        right,
+        x0,
+        h,
+        inv_h,
+        ..
+    } = win;
+    if h <= 0.0 || !h.is_finite() {
+        return local_constant_window_eval(ys, rob_w, left, right);
+    }
+
+    // Degree 2: local quadratic regression in dimensionless u = (x - x0) / h in [-1, 1].
+    let m = right - left + 1;
+    let mut a = Mat::<f64>::zeros(m, 3);
+    let mut weights = vec![0.0_f64; m];
+    let mut total_w = 0.0_f64;
+    let mut wy = 0.0_f64;
+    for r in 0..m {
+        let idx = left + r;
+        let dx = xs[idx] - x0;
+        let (u_s, w) = if inv_h > 0.0 {
+            let dx_abs = dx.abs();
+            if dx_abs < h {
+                let u_s = dx * inv_h;
+                let u_abs = (dx_abs * inv_h).min(1.0);
+                let om = 1.0 - u_abs * u_abs * u_abs;
+                (u_s, rob_w[idx] * om * om * om)
+            } else {
+                (dx * inv_h, 0.0)
+            }
         } else {
-            y_bar
+            let u_s = dx / h;
+            let u_abs = u_s.abs().min(1.0);
+            let om = 1.0 - u_abs * u_abs * u_abs;
+            (u_s, rob_w[idx] * om * om * om)
+        };
+        weights[r] = w;
+        total_w += w;
+        wy += w * ys[idx];
+        let sw = w.max(0.0).sqrt();
+        a[(r, 0)] = sw;
+        a[(r, 1)] = sw * u_s;
+        a[(r, 2)] = sw * u_s * u_s;
+    }
+    if total_w <= 0.0 {
+        return ys[left];
+    }
+    let y_bar = wy / total_w;
+    let mut b = vec![0.0_f64; m];
+    for r in 0..m {
+        let sw = weights[r].max(0.0).sqrt();
+        b[r] = sw * (ys[left + r] - y_bar);
+    }
+    if let Ok(qr) = ColPivQrSolver::factor(a.as_ref(), None)
+        && qr.rank() >= 1
+        && let Ok(coef) = qr.solve_ls(col_ref_from_slice(&b))
+    {
+        y_bar + coef[0]
+    } else {
+        y_bar
+    }
+}
+
+/// Evaluate one full LOWESS smoothing pass over `windows` into `y_hat_sorted`, dispatching
+/// across contiguous Rayon chunks when `use_par` is enabled while hoisting `with_simd` once
+/// per chunk around the tight `#[inline(always)]` degree-1 kernel for 0-ULP `1T == 4T` determinism.
+fn lowess_eval_pass(
+    xs: &[f64],
+    ys: &[f64],
+    rob_w: &[f64],
+    windows: &[LocalWindow],
+    y_hat_sorted: &mut [f64],
+    degree: usize,
+    use_par: bool,
+) {
+    if degree == 1 {
+        if use_par {
+            let n = windows.len();
+            let min_chunk = (n / (rayon::current_num_threads().saturating_mul(4)).max(1)).max(16);
+            y_hat_sorted
+                .par_chunks_mut(min_chunk)
+                .zip(windows.par_chunks(min_chunk))
+                .for_each(|(out_chunk, win_chunk)| {
+                    with_simd(
+                        #[inline(always)]
+                        || {
+                            for (slot, &win) in out_chunk.iter_mut().zip(win_chunk.iter()) {
+                                *slot = local_linear_eval_simd(xs, ys, rob_w, win);
+                            }
+                        },
+                    );
+                });
+        } else {
+            with_simd(
+                #[inline(always)]
+                || {
+                    for (slot, &win) in y_hat_sorted.iter_mut().zip(windows.iter()) {
+                        *slot = local_linear_eval_simd(xs, ys, rob_w, win);
+                    }
+                },
+            );
+        }
+    } else if use_par {
+        let n = windows.len();
+        let min_chunk = (n / (rayon::current_num_threads().saturating_mul(4)).max(1)).max(16);
+        y_hat_sorted
+            .par_chunks_mut(min_chunk)
+            .zip(windows.par_chunks(min_chunk))
+            .for_each(|(out_chunk, win_chunk)| {
+                for (slot, &win) in out_chunk.iter_mut().zip(win_chunk.iter()) {
+                    *slot = local_quad_eval(xs, ys, rob_w, win);
+                }
+            });
+    } else {
+        for (slot, &win) in y_hat_sorted.iter_mut().zip(windows.iter()) {
+            *slot = local_quad_eval(xs, ys, rob_w, win);
         }
     }
 }
@@ -208,45 +511,75 @@ pub fn lowess(
     let mut windows = Vec::with_capacity(n);
     let mut left = 0usize;
     let mut right = span - 1;
-    for &xi in &xs {
+    for (i, &xi) in xs.iter().enumerate() {
         while right + 1 < n && (xs[right + 1] - xi) < (xi - xs[left]) {
             left += 1;
             right += 1;
         }
         let h = (xi - xs[left]).max(xs[right] - xi);
+        let inv_h = if h > 0.0 && h.is_finite() {
+            let r = 1.0 / h;
+            if r.is_finite() && r > 0.0 { r } else { 0.0 }
+        } else {
+            0.0
+        };
         windows.push(LocalWindow {
             left,
             right,
+            center: i,
             x0: xi,
             h,
+            inv_h,
         });
     }
 
+    let use_par = n >= 64
+        && n.saturating_mul(span) >= LOWESS_PAR_MIN_WORK
+        && get_global_parallelism() != Par::Seq
+        && rayon::current_thread_index().is_none()
+        && rayon::current_num_threads() > 1;
+
     let mut rob_w = vec![1.0_f64; n];
     let mut y_hat_sorted = vec![0.0_f64; n];
+    let mut abs_res = if iters > 0 {
+        vec![0.0_f64; n]
+    } else {
+        Vec::new()
+    };
+    let mut med_scratch = if iters > 0 {
+        vec![0.0_f64; n]
+    } else {
+        Vec::new()
+    };
 
     for pass in 0..=iters {
-        for (&win, slot) in windows.iter().zip(y_hat_sorted.iter_mut()) {
-            *slot = local_poly_eval(&xs, &ys, &rob_w, win, degree);
-        }
+        lowess_eval_pass(
+            &xs,
+            &ys,
+            &rob_w,
+            &windows,
+            &mut y_hat_sorted,
+            degree,
+            use_par,
+        );
 
         if pass == iters {
             break;
         }
 
-        let abs_res: Vec<f64> = ys
-            .iter()
-            .zip(y_hat_sorted.iter())
-            .map(|(&yi, &fi)| (yi - fi).abs())
-            .collect();
-        let med_res = median(&abs_res)?;
+        for ((&yi, &fi), dst) in ys.iter().zip(y_hat_sorted.iter()).zip(abs_res.iter_mut()) {
+            *dst = (yi - fi).abs();
+        }
+        med_scratch.copy_from_slice(&abs_res);
+        let med_res = median_in_place_unchecked(&mut med_scratch);
         if med_res <= 1e-12 {
             break;
         }
         let scale6 = 6.0 * med_res;
+        let inv_scale6 = 1.0 / scale6;
         for (&ar, rw) in abs_res.iter().zip(rob_w.iter_mut()) {
-            let u = ar / scale6;
-            *rw = if u < 1.0 {
+            *rw = if ar < scale6 {
+                let u = ar * inv_scale6;
                 let om = 1.0 - u * u;
                 om * om
             } else {
@@ -2519,5 +2852,138 @@ impl GamModel {
             converged: sol.converged,
             iterations: sol.iterations,
         })
+    }
+}
+
+#[cfg(test)]
+mod lowess_opt_tests {
+    use super::*;
+
+    #[test]
+    fn lowess_single_pass_matches_two_pass_and_handles_offset_and_outlier() -> SoResult<()> {
+        let n = 256_usize;
+        let xs: Vec<f64> = (0..n).map(|i| (i as f64) * 0.05).collect();
+        let ys: Vec<f64> = xs
+            .iter()
+            .map(|&x| (0.8 * x).sin() + 0.15 * (2.3 * x).cos())
+            .collect();
+        let rob_w = vec![1.0_f64; n];
+
+        let span = (((0.25 * (n as f64) + 1e-10).floor() as usize).max(2)).min(n);
+        let mut windows = Vec::with_capacity(n);
+        let mut left = 0usize;
+        let mut right = span - 1;
+        for (i, &xi) in xs.iter().enumerate() {
+            while right + 1 < n && (xs[right + 1] - xi) < (xi - xs[left]) {
+                left += 1;
+                right += 1;
+            }
+            let h = (xi - xs[left]).max(xs[right] - xi);
+            windows.push(LocalWindow {
+                left,
+                right,
+                center: i,
+                x0: xi,
+                h,
+                inv_h: 1.0 / h,
+            });
+        }
+
+        // Single-pass vs exact 2-pass parity (<= 1e-14).
+        for &win in &windows {
+            let fast = local_linear_eval_simd(&xs, &ys, &rob_w, win);
+            let ref2 =
+                local_linear_eval_two_pass(&xs, &ys, &rob_w, win.left, win.right, win.x0, win.h);
+            assert!(
+                (fast - ref2).abs() <= 1e-14,
+                "single-pass {fast} vs 2-pass {ref2} at center {}",
+                win.center
+            );
+        }
+
+        // 1e12 + sin(x) large-offset response invariance: an f64 near 1e12 has
+        // ULP(1e12) = 2^-13 ≈ 1.22e-4, so fitted values must match within 2 ULP(1e12)
+        // (whereas unanchored normal equations would lose all precision).
+        let shift = 1.0e12_f64;
+        let y_shift: Vec<f64> = ys.iter().map(|&v| shift + v).collect();
+        let fit_base = lowess(&xs, &ys, 0.25, 3, 1)?;
+        let fit_shift = lowess(&xs, &y_shift, 0.25, 3, 1)?;
+        for (&a, &b) in fit_base.fitted.iter().zip(fit_shift.fitted.iter()) {
+            assert!(
+                ((b - shift) - a).abs() <= 2.5e-4,
+                "offset drift: base={a}, shifted={}",
+                b - shift
+            );
+        }
+        // Verify anchored single-pass on y_shift matches unshifted single-pass + shift
+        // within 2 ULP(1e12) (whereas unanchored sum(w * y) accumulates ~64*ULP drift).
+        for &win in &windows {
+            let base_pt = local_linear_eval_simd(&xs, &ys, &rob_w, win);
+            let shifted_pt = local_linear_eval_simd(&xs, &y_shift, &rob_w, win);
+            assert!(
+                ((shifted_pt - shift) - base_pt).abs() <= 2.5e-4,
+                "shifted single-pass {} vs base {base_pt} at center {}",
+                shifted_pt - shift,
+                win.center
+            );
+        }
+
+        // Gross 1e12 outlier at window center on iters = 0 and iters = 3.
+        let mut y_out = ys.clone();
+        y_out[n / 2] = 1.0e12;
+        for iters in [0_usize, 3_usize] {
+            let fit_out = lowess(&xs, &y_out, 0.25, iters, 1)?;
+            assert!(fit_out.fitted.iter().all(|v| v.is_finite()));
+            if iters == 3 {
+                assert!(fit_out.robustness_weights[n / 2] == 0.0);
+                assert!((fit_out.fitted[n / 2] - fit_base.fitted[n / 2]).abs() < 0.05);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lowess_parallel_and_sequential_passes_are_bit_identical() -> SoResult<()> {
+        let n = 512_usize;
+        let xs: Vec<f64> = (0..n).map(|i| (i as f64) / (n as f64) * 10.0).collect();
+        let ys: Vec<f64> = xs
+            .iter()
+            .map(|&x| (1.3 * x).sin() + 0.2 * (3.1 * x).cos() - 0.05 * x)
+            .collect();
+        let rob_w = vec![1.0_f64; n];
+
+        let span = (((0.25 * (n as f64) + 1e-10).floor() as usize).max(2)).min(n);
+        let mut windows = Vec::with_capacity(n);
+        let mut left = 0usize;
+        let mut right = span - 1;
+        for (i, &xi) in xs.iter().enumerate() {
+            while right + 1 < n && (xs[right + 1] - xi) < (xi - xs[left]) {
+                left += 1;
+                right += 1;
+            }
+            let h = (xi - xs[left]).max(xs[right] - xi);
+            windows.push(LocalWindow {
+                left,
+                right,
+                center: i,
+                x0: xi,
+                h,
+                inv_h: 1.0 / h,
+            });
+        }
+
+        let mut out_seq = vec![0.0_f64; n];
+        let mut out_par = vec![0.0_f64; n];
+        lowess_eval_pass(&xs, &ys, &rob_w, &windows, &mut out_seq, 1, false);
+        lowess_eval_pass(&xs, &ys, &rob_w, &windows, &mut out_par, 1, true);
+        for (i, (&s, &p)) in out_seq.iter().zip(out_par.iter()).enumerate() {
+            assert_eq!(s.to_bits(), p.to_bits(), "bit mismatch at index {i}");
+        }
+
+        let full = lowess(&xs, &ys, 0.25, 0, 1)?;
+        for (i, (&f, &s)) in full.fitted.iter().zip(out_seq.iter()).enumerate() {
+            assert_eq!(f.to_bits(), s.to_bits(), "lowess bit mismatch at index {i}");
+        }
+        Ok(())
     }
 }

@@ -59,6 +59,10 @@ class BenchRow:
     note: str = ""
 
 
+def _get_field(obj: Any, key: str) -> Any:
+    return obj[key] if isinstance(obj, dict) else getattr(obj, key)
+
+
 def _median_ms(fn: Callable[[], Any], *, warmup: int = 1, repeats: int = 5) -> tuple[float, Any]:
     last: Any = None
     for _ in range(warmup):
@@ -318,8 +322,8 @@ def bench_randomized_pca_5k(rng: np.random.Generator) -> BenchRow:
     )
     diff = float(
         max(
-            np.max(np.abs(r_so.singular_values - r_sk.singular_values_)),
-            np.max(np.abs(r_so.explained_variance - r_sk.explained_variance_)),
+            np.max(np.abs(_get_field(r_so, "singular_values") - r_sk.singular_values_)),
+            np.max(np.abs(_get_field(r_so, "explained_variance") - r_sk.explained_variance_)),
         )
     )
     return _ok_row(
@@ -821,8 +825,8 @@ def bench_pca_exact_5k(rng: np.random.Generator) -> BenchRow:
     )
     diff = float(
         max(
-            np.max(np.abs(r_so.singular_values - r_sk.singular_values_)),
-            np.max(np.abs(r_so.explained_variance - r_sk.explained_variance_)),
+            np.max(np.abs(_get_field(r_so, "singular_values") - r_sk.singular_values_)),
+            np.max(np.abs(_get_field(r_so, "explained_variance") - r_sk.explained_variance_)),
         )
     )
     return _ok_row(

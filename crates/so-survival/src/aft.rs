@@ -27,8 +27,9 @@ use so_dist::{ContinuousDist, Exponential, LogLogistic, LogNormal, Weibull};
 use so_formula::{DualDesignEval, Formula, FormulaEncoding, NaturalSplineBasis};
 use so_infer::{HypothesisTarget, PredictScale, SingleIndexDesign, SingleIndexPredictor};
 use so_linalg::{
-    Col, ColPivQrSolver, Mat, MatRef, axpy, invert_symmetric_spd, l2_norm, mat_mul, mat_mul_t,
-    mat_vec_mul, mat_vec_mul_into, mat_vec_update, validate_finite_mat,
+    CholeskySolver, Col, ColPivQrSolver, Mat, MatRef, Par, PrevalidatedMat, ProductWorkspace, axpy,
+    col_ref_from_slice, inf_norm, invert_symmetric_spd, l2_norm, mat_mul, mat_mul_t, mat_vec_mul,
+    mat_vec_mul_into, mat_vec_update, validate_finite_mat,
 };
 use so_optim::{
     Bounds, DiffObjective, LbfgsConfig, OptimConfig, ScalarObjective, minimize_bfgs,
@@ -962,6 +963,666 @@ fn obs_loc_scale_eval(
     }
 }
 
+/// Unpack location-scale parameter vector `[intercept?, beta[0..p], log_sigma?, q?]`.
+fn unpack_loc_scale_theta(
+    kind: LocScaleKind,
+    p: usize,
+    fit_intercept: bool,
+    theta: &[f64],
+) -> SoResult<(f64, &[f64], f64, f64)> {
+    let beta_offset = usize::from(fit_intercept);
+    let intercept = if fit_intercept { theta[0] } else { 0.0 };
+    let beta = &theta[beta_offset..(beta_offset + p)];
+    let mut cursor = beta_offset + p;
+    let sigma = if !matches!(kind, LocScaleKind::Exponential) {
+        let psi = theta[cursor];
+        if !psi.is_finite() || psi.abs() > 20.0 {
+            return Err(SoError::NumericalInstability(
+                "AFT log(sigma) exceeded safe bounds".to_owned(),
+            ));
+        }
+        cursor += 1;
+        psi.exp()
+    } else {
+        1.0
+    };
+    let q = if matches!(kind, LocScaleKind::GeneralizedGamma) {
+        theta[cursor]
+    } else {
+        1.0
+    };
+    Ok((intercept, beta, sigma, q))
+}
+
+/// Exact LogNormal right-censored `(log_sf, d/dz log_sf, -d^2/dz^2 log_sf)` with a
+/// cancellation-free 24-term Laplace continued fraction for $z \ge 6$.
+#[inline]
+fn lognormal_right_eval(z: f64) -> SoResult<(f64, f64, f64)> {
+    let ls = log_norm_sf(z);
+    if !ls.is_finite() {
+        return Err(SoError::NumericalInstability(
+            "LogNormal log_norm_sf non-finite".to_owned(),
+        ));
+    }
+    if z >= 6.0 {
+        let mut cf = z;
+        for k in (2..=24).rev() {
+            cf = z + (k as f64) / cf;
+        }
+        let delta = 1.0 / cf;
+        let r = z + delta;
+        let c = z * delta + delta * delta;
+        Ok((ls, -r, c))
+    } else if z < -38.5 {
+        Ok((ls, 0.0, 0.0))
+    } else {
+        let r = (-HALF_LN_2PI - 0.5 * z * z - ls).exp();
+        let c = if r == 0.0 { 0.0 } else { r * (r - z) };
+        Ok((ls, -r, c))
+    }
+}
+
+/// Precomputed zero-allocation analytical value/gradient/Hessian evaluator for
+/// exact + right-censored `Weibull`, `Exponential`, `LogNormal`, and `LogLogistic` AFT models.
+struct FastLocScaleAftObj<'a> {
+    kind: LocScaleKind,
+    p: usize,
+    x_pre: Option<PrevalidatedMat>,
+    log_t: &'a [f64],
+    is_exact: &'a [bool],
+    weights: &'a [f64],
+    fit_intercept: bool,
+    ridge: f64,
+    product_ws: ProductWorkspace,
+    mu_vec: Vec<f64>,
+    g_mu: Vec<f64>,
+    w_mumu: Vec<f64>,
+    w_mupsi: Vec<f64>,
+    h_bb_buf: Mat<f64>,
+    h_int_beta_buf: Vec<f64>,
+    h_beta_psi_buf: Vec<f64>,
+}
+
+impl<'a> FastLocScaleAftObj<'a> {
+    fn new(
+        kind: LocScaleKind,
+        x: MatRef<'_, f64>,
+        log_t: &'a [f64],
+        is_exact: &'a [bool],
+        weights: &'a [f64],
+        fit_intercept: bool,
+        ridge: f64,
+    ) -> SoResult<Self> {
+        let n = log_t.len();
+        let p = x.ncols();
+        let has_scale = !matches!(kind, LocScaleKind::Exponential);
+        let x_pre = if p > 0 && n > 0 {
+            Some(PrevalidatedMat::from_mat(x)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            kind,
+            p,
+            x_pre,
+            log_t,
+            is_exact,
+            weights,
+            fit_intercept,
+            ridge,
+            product_ws: ProductWorkspace::default(),
+            mu_vec: vec![0.0_f64; n],
+            g_mu: vec![0.0_f64; n],
+            w_mumu: vec![0.0_f64; n],
+            w_mupsi: if has_scale {
+                vec![0.0_f64; n]
+            } else {
+                Vec::new()
+            },
+            h_bb_buf: Mat::<f64>::zeros(p, p),
+            h_int_beta_buf: if fit_intercept && p > 0 {
+                vec![0.0_f64; p]
+            } else {
+                Vec::new()
+            },
+            h_beta_psi_buf: if has_scale && p > 0 {
+                vec![0.0_f64; p]
+            } else {
+                Vec::new()
+            },
+        })
+    }
+
+    fn has_scale_param(&self) -> bool {
+        !matches!(self.kind, LocScaleKind::Exponential)
+    }
+
+    fn unpack_psi<'b>(&self, theta: &'b [f64]) -> SoResult<(f64, &'b [f64], f64)> {
+        let beta_offset = usize::from(self.fit_intercept);
+        let intercept = if self.fit_intercept { theta[0] } else { 0.0 };
+        let beta = &theta[beta_offset..(beta_offset + self.p)];
+        let psi = if self.has_scale_param() {
+            let v = theta[beta_offset + self.p];
+            if !v.is_finite() || v.abs() > 20.0 {
+                return Err(SoError::NumericalInstability(
+                    "AFT log(sigma) exceeded safe bounds".to_owned(),
+                ));
+            }
+            v
+        } else {
+            0.0
+        };
+        Ok((intercept, beta, psi))
+    }
+
+    /// Evaluate penalized negative log-likelihood only (for fast Armijo backtracking steps).
+    fn eval_loss_only(&mut self, theta: &[f64]) -> SoResult<f64> {
+        let (intercept, beta, psi) = self.unpack_psi(theta)?;
+        let n = self.log_t.len();
+        self.mu_vec.fill(intercept);
+        if let Some(ref x_pre) = self.x_pre
+            && n > 0
+        {
+            x_pre.mat_vec_update(1.0, &mut self.mu_vec, 1.0, beta)?;
+        }
+
+        let inv_sig = (-psi).exp();
+        let mut ll_acc = 0.0_f64;
+
+        match self.kind {
+            LocScaleKind::Weibull => {
+                for i in 0..n {
+                    let wi = self.weights[i];
+                    if wi == 0.0 {
+                        continue;
+                    }
+                    let yi = self.log_t[i];
+                    let zi = (yi - self.mu_vec[i]) * inv_sig;
+                    if !zi.is_finite() || zi > 500.0 {
+                        return Err(SoError::NumericalInstability(
+                            "Weibull standardized residual overflowed exp(z)".to_owned(),
+                        ));
+                    }
+                    let ez = zi.exp();
+                    let ell_i = if self.is_exact[i] {
+                        zi - ez - yi - psi
+                    } else {
+                        -ez
+                    };
+                    ll_acc += wi * ell_i;
+                }
+            }
+            LocScaleKind::Exponential => {
+                for i in 0..n {
+                    let wi = self.weights[i];
+                    if wi == 0.0 {
+                        continue;
+                    }
+                    let yi = self.log_t[i];
+                    let zi = yi - self.mu_vec[i];
+                    if !zi.is_finite() || zi > 500.0 {
+                        return Err(SoError::NumericalInstability(
+                            "Weibull standardized residual overflowed exp(z)".to_owned(),
+                        ));
+                    }
+                    let ez = zi.exp();
+                    let ell_i = if self.is_exact[i] { zi - ez - yi } else { -ez };
+                    ll_acc += wi * ell_i;
+                }
+            }
+            LocScaleKind::LogLogistic => {
+                for i in 0..n {
+                    let wi = self.weights[i];
+                    if wi == 0.0 {
+                        continue;
+                    }
+                    let yi = self.log_t[i];
+                    let zi = (yi - self.mu_vec[i]) * inv_sig;
+                    if !zi.is_finite() {
+                        return Err(SoError::NumericalInstability(
+                            "LogLogistic standardized residual became non-finite".to_owned(),
+                        ));
+                    }
+                    let ell_i = if self.is_exact[i] {
+                        -softplus(zi) - softplus(-zi) - yi - psi
+                    } else {
+                        -softplus(zi)
+                    };
+                    ll_acc += wi * ell_i;
+                }
+            }
+            LocScaleKind::LogNormal => {
+                for i in 0..n {
+                    let wi = self.weights[i];
+                    if wi == 0.0 {
+                        continue;
+                    }
+                    let yi = self.log_t[i];
+                    let zi = (yi - self.mu_vec[i]) * inv_sig;
+                    if !zi.is_finite() {
+                        return Err(SoError::NumericalInstability(
+                            "LogNormal standardized residual became non-finite".to_owned(),
+                        ));
+                    }
+                    let ell_i = if self.is_exact[i] {
+                        -HALF_LN_2PI - 0.5 * zi * zi - yi - psi
+                    } else {
+                        let ls = log_norm_sf(zi);
+                        if !ls.is_finite() {
+                            return Err(SoError::NumericalInstability(
+                                "LogNormal log_norm_sf non-finite".to_owned(),
+                            ));
+                        }
+                        ls
+                    };
+                    ll_acc += wi * ell_i;
+                }
+            }
+            LocScaleKind::GeneralizedGamma => {
+                return Err(SoError::UnsupportedOperation(
+                    "GeneralizedGamma is not supported by FastLocScaleAftObj".to_owned(),
+                ));
+            }
+        }
+
+        let pen = if self.ridge > 0.0 && self.p > 0 {
+            let nrm = l2_norm(beta);
+            0.5 * self.ridge * nrm * nrm
+        } else {
+            0.0
+        };
+        let loss = -ll_acc + pen;
+        if !ll_acc.is_finite() || !loss.is_finite() {
+            return Err(SoError::NumericalInstability(
+                "AFT objective became non-finite".to_owned(),
+            ));
+        }
+        Ok(loss)
+    }
+
+    /// Single-pass analytical evaluation of `(penalized_loss, unpenalized_ll)`, exact gradient,
+    /// and exact observed Hessian into caller-owned buffers with zero heap allocations.
+    fn value_grad_hess(
+        &mut self,
+        theta: &[f64],
+        grad: &mut [f64],
+        hess: &mut Mat<f64>,
+    ) -> SoResult<(f64, f64)> {
+        let (intercept, beta, psi) = self.unpack_psi(theta)?;
+        let n = self.log_t.len();
+        let p = self.p;
+        let beta_offset = usize::from(self.fit_intercept);
+        let has_scale = self.has_scale_param();
+        let scale_idx = beta_offset + p;
+
+        grad.fill(0.0);
+        self.mu_vec.fill(intercept);
+        if let Some(ref x_pre) = self.x_pre
+            && n > 0
+        {
+            x_pre.mat_vec_update(1.0, &mut self.mu_vec, 1.0, beta)?;
+        }
+
+        let inv_sig = (-psi).exp();
+        let inv_sig2 = inv_sig * inv_sig;
+
+        let mut ll_acc = 0.0_f64;
+        let mut g_mu_sum = 0.0_f64;
+        let mut w_mumu_sum = 0.0_f64;
+        let mut g_psi_sum = 0.0_f64;
+        let mut w_mupsi_sum = 0.0_f64;
+        let mut h_psipsi_sum = 0.0_f64;
+
+        match self.kind {
+            LocScaleKind::Weibull => {
+                for i in 0..n {
+                    let wi = self.weights[i];
+                    if wi == 0.0 {
+                        self.g_mu[i] = 0.0;
+                        self.w_mumu[i] = 0.0;
+                        self.w_mupsi[i] = 0.0;
+                        continue;
+                    }
+                    let yi = self.log_t[i];
+                    let zi = (yi - self.mu_vec[i]) * inv_sig;
+                    if !zi.is_finite() || zi > 500.0 {
+                        return Err(SoError::NumericalInstability(
+                            "Weibull standardized residual overflowed exp(z)".to_owned(),
+                        ));
+                    }
+                    let ez = zi.exp();
+                    let (ell_i, g1, delta_i) = if self.is_exact[i] {
+                        (zi - ez - yi - psi, 1.0 - ez, 1.0)
+                    } else {
+                        (-ez, -ez, 0.0)
+                    };
+                    let c = ez;
+                    let zg1 = if g1 == 0.0 { 0.0 } else { zi * g1 };
+                    let zc = if c == 0.0 { 0.0 } else { zi * c };
+                    let m = zc - g1;
+                    let zm = if m == 0.0 { 0.0 } else { zi * m };
+
+                    ll_acc += wi * ell_i;
+                    let gm = wi * inv_sig * g1;
+                    let wm = wi * inv_sig2 * c;
+                    let wmp = wi * inv_sig * m;
+                    self.g_mu[i] = gm;
+                    self.w_mumu[i] = wm;
+                    self.w_mupsi[i] = wmp;
+                    g_mu_sum += gm;
+                    w_mumu_sum += wm;
+                    w_mupsi_sum += wmp;
+                    g_psi_sum += wi * (delta_i + zg1);
+                    h_psipsi_sum += wi * zm;
+                }
+            }
+            LocScaleKind::Exponential => {
+                for i in 0..n {
+                    let wi = self.weights[i];
+                    if wi == 0.0 {
+                        self.g_mu[i] = 0.0;
+                        self.w_mumu[i] = 0.0;
+                        continue;
+                    }
+                    let yi = self.log_t[i];
+                    let zi = yi - self.mu_vec[i];
+                    if !zi.is_finite() || zi > 500.0 {
+                        return Err(SoError::NumericalInstability(
+                            "Weibull standardized residual overflowed exp(z)".to_owned(),
+                        ));
+                    }
+                    let ez = zi.exp();
+                    let (ell_i, g1) = if self.is_exact[i] {
+                        (zi - ez - yi, 1.0 - ez)
+                    } else {
+                        (-ez, -ez)
+                    };
+                    let c = ez;
+                    ll_acc += wi * ell_i;
+                    let gm = wi * g1;
+                    let wm = wi * c;
+                    self.g_mu[i] = gm;
+                    self.w_mumu[i] = wm;
+                    g_mu_sum += gm;
+                    w_mumu_sum += wm;
+                }
+            }
+            LocScaleKind::LogLogistic => {
+                for i in 0..n {
+                    let wi = self.weights[i];
+                    if wi == 0.0 {
+                        self.g_mu[i] = 0.0;
+                        self.w_mumu[i] = 0.0;
+                        self.w_mupsi[i] = 0.0;
+                        continue;
+                    }
+                    let yi = self.log_t[i];
+                    let zi = (yi - self.mu_vec[i]) * inv_sig;
+                    if !zi.is_finite() {
+                        return Err(SoError::NumericalInstability(
+                            "LogLogistic standardized residual became non-finite".to_owned(),
+                        ));
+                    }
+                    let p_sig = expit(zi);
+                    let q_sig = expit(-zi);
+                    let pq = p_sig * q_sig;
+                    let (ell_i, g1, c, delta_i) = if self.is_exact[i] {
+                        (
+                            -softplus(zi) - softplus(-zi) - yi - psi,
+                            q_sig - p_sig,
+                            2.0 * pq,
+                            1.0,
+                        )
+                    } else {
+                        (-softplus(zi), -p_sig, pq, 0.0)
+                    };
+                    let zg1 = if g1 == 0.0 { 0.0 } else { zi * g1 };
+                    let zc = if c == 0.0 { 0.0 } else { zi * c };
+                    let m = zc - g1;
+                    let zm = if m == 0.0 { 0.0 } else { zi * m };
+
+                    ll_acc += wi * ell_i;
+                    let gm = wi * inv_sig * g1;
+                    let wm = wi * inv_sig2 * c;
+                    let wmp = wi * inv_sig * m;
+                    self.g_mu[i] = gm;
+                    self.w_mumu[i] = wm;
+                    self.w_mupsi[i] = wmp;
+                    g_mu_sum += gm;
+                    w_mumu_sum += wm;
+                    w_mupsi_sum += wmp;
+                    g_psi_sum += wi * (delta_i + zg1);
+                    h_psipsi_sum += wi * zm;
+                }
+            }
+            LocScaleKind::LogNormal => {
+                for i in 0..n {
+                    let wi = self.weights[i];
+                    if wi == 0.0 {
+                        self.g_mu[i] = 0.0;
+                        self.w_mumu[i] = 0.0;
+                        self.w_mupsi[i] = 0.0;
+                        continue;
+                    }
+                    let yi = self.log_t[i];
+                    let zi = (yi - self.mu_vec[i]) * inv_sig;
+                    if !zi.is_finite() {
+                        return Err(SoError::NumericalInstability(
+                            "LogNormal standardized residual became non-finite".to_owned(),
+                        ));
+                    }
+                    let (ell_i, g1, c, delta_i) = if self.is_exact[i] {
+                        (-HALF_LN_2PI - 0.5 * zi * zi - yi - psi, -zi, 1.0, 1.0)
+                    } else {
+                        let (ls, g1_r, c_r) = lognormal_right_eval(zi)?;
+                        (ls, g1_r, c_r, 0.0)
+                    };
+                    let zg1 = if g1 == 0.0 { 0.0 } else { zi * g1 };
+                    let zc = if c == 0.0 { 0.0 } else { zi * c };
+                    let m = zc - g1;
+                    let zm = if m == 0.0 { 0.0 } else { zi * m };
+
+                    ll_acc += wi * ell_i;
+                    let gm = wi * inv_sig * g1;
+                    let wm = wi * inv_sig2 * c;
+                    let wmp = wi * inv_sig * m;
+                    self.g_mu[i] = gm;
+                    self.w_mumu[i] = wm;
+                    self.w_mupsi[i] = wmp;
+                    g_mu_sum += gm;
+                    w_mumu_sum += wm;
+                    w_mupsi_sum += wmp;
+                    g_psi_sum += wi * (delta_i + zg1);
+                    h_psipsi_sum += wi * zm;
+                }
+            }
+            LocScaleKind::GeneralizedGamma => {
+                return Err(SoError::UnsupportedOperation(
+                    "GeneralizedGamma is not supported by FastLocScaleAftObj".to_owned(),
+                ));
+            }
+        }
+
+        if self.fit_intercept {
+            grad[0] = g_mu_sum;
+            hess[(0, 0)] = w_mumu_sum;
+        }
+        if let Some(ref x_pre) = self.x_pre {
+            if n > 0 {
+                x_pre.mat_vec_t_update(
+                    0.0,
+                    &mut grad[beta_offset..(beta_offset + p)],
+                    1.0,
+                    &self.g_mu,
+                )?;
+                let x_ref = x_pre.as_mat_ref()?;
+                self.product_ws
+                    .weighted_into(&mut self.h_bb_buf, x_ref, &self.w_mumu)?;
+                for c in 0..p {
+                    for r in 0..p {
+                        hess[(beta_offset + r, beta_offset + c)] = self.h_bb_buf[(r, c)];
+                    }
+                }
+                if self.fit_intercept {
+                    x_pre.mat_vec_t_update(0.0, &mut self.h_int_beta_buf, 1.0, &self.w_mumu)?;
+                    for (j, &val) in self.h_int_beta_buf.iter().enumerate() {
+                        hess[(0, beta_offset + j)] = val;
+                        hess[(beta_offset + j, 0)] = val;
+                    }
+                }
+                if has_scale {
+                    x_pre.mat_vec_t_update(0.0, &mut self.h_beta_psi_buf, 1.0, &self.w_mupsi)?;
+                    for (j, &val) in self.h_beta_psi_buf.iter().enumerate() {
+                        hess[(beta_offset + j, scale_idx)] = val;
+                        hess[(scale_idx, beta_offset + j)] = val;
+                    }
+                }
+            } else {
+                for c in 0..p {
+                    for r in 0..p {
+                        hess[(beta_offset + r, beta_offset + c)] = 0.0;
+                    }
+                }
+                if self.fit_intercept {
+                    for j in 0..p {
+                        hess[(0, beta_offset + j)] = 0.0;
+                        hess[(beta_offset + j, 0)] = 0.0;
+                    }
+                }
+                if has_scale {
+                    for j in 0..p {
+                        hess[(beta_offset + j, scale_idx)] = 0.0;
+                        hess[(scale_idx, beta_offset + j)] = 0.0;
+                    }
+                }
+            }
+        }
+        if has_scale {
+            grad[scale_idx] = g_psi_sum;
+            hess[(scale_idx, scale_idx)] = h_psipsi_sum;
+            if self.fit_intercept {
+                hess[(0, scale_idx)] = w_mupsi_sum;
+                hess[(scale_idx, 0)] = w_mupsi_sum;
+            }
+        }
+
+        let mut pen = 0.0_f64;
+        if self.ridge > 0.0 && p > 0 {
+            let nrm = l2_norm(beta);
+            pen = 0.5 * self.ridge * nrm * nrm;
+            for (j, &bj) in beta.iter().enumerate() {
+                grad[beta_offset + j] += self.ridge * bj;
+                hess[(beta_offset + j, beta_offset + j)] += self.ridge;
+            }
+        }
+
+        let loss = -ll_acc + pen;
+        if !loss.is_finite()
+            || !ll_acc.is_finite()
+            || !grad.iter().all(|g| g.is_finite())
+            || validate_finite_mat("AFT analytical Hessian", hess.as_ref()).is_err()
+        {
+            return Err(SoError::NumericalInstability(
+                "AFT objective, gradient, or Hessian became non-finite".to_owned(),
+            ));
+        }
+        Ok((loss, ll_acc))
+    }
+
+    /// Compute unweighted per-observation score matrix $S \in \mathbb{R}^{n \times d}$ using
+    /// precomputed `log_t` and `is_exact` (zero repeated `t.ln()` calls).
+    fn unit_scores(&mut self, theta: &[f64]) -> SoResult<Mat<f64>> {
+        let (intercept, beta, psi) = self.unpack_psi(theta)?;
+        let n = self.log_t.len();
+        let p = self.p;
+        let d = theta.len();
+        let beta_offset = usize::from(self.fit_intercept);
+        let has_scale = self.has_scale_param();
+        let scale_idx = beta_offset + p;
+        let inv_sig = (-psi).exp();
+
+        self.mu_vec.fill(intercept);
+        if let Some(ref x_pre) = self.x_pre
+            && n > 0
+        {
+            x_pre.mat_vec_update(1.0, &mut self.mu_vec, 1.0, beta)?;
+        }
+        let x_ref_opt = match self.x_pre {
+            Some(ref xp) => Some(xp.as_mat_ref()?),
+            None => None,
+        };
+
+        let mut scores = Mat::<f64>::zeros(n, d);
+        for i in 0..n {
+            if self.weights[i] == 0.0 {
+                continue;
+            }
+            let zi = (self.log_t[i] - self.mu_vec[i]) * inv_sig;
+            let (g1, delta_i) = match self.kind {
+                LocScaleKind::Weibull | LocScaleKind::Exponential => {
+                    if !zi.is_finite() || zi > 500.0 {
+                        return Err(SoError::NumericalInstability(
+                            "Weibull standardized residual overflowed exp(z)".to_owned(),
+                        ));
+                    }
+                    let ez = zi.exp();
+                    if self.is_exact[i] {
+                        (1.0 - ez, 1.0)
+                    } else {
+                        (-ez, 0.0)
+                    }
+                }
+                LocScaleKind::LogLogistic => {
+                    if !zi.is_finite() {
+                        return Err(SoError::NumericalInstability(
+                            "LogLogistic standardized residual became non-finite".to_owned(),
+                        ));
+                    }
+                    let p_sig = expit(zi);
+                    if self.is_exact[i] {
+                        (expit(-zi) - p_sig, 1.0)
+                    } else {
+                        (-p_sig, 0.0)
+                    }
+                }
+                LocScaleKind::LogNormal => {
+                    if !zi.is_finite() {
+                        return Err(SoError::NumericalInstability(
+                            "LogNormal standardized residual became non-finite".to_owned(),
+                        ));
+                    }
+                    if self.is_exact[i] {
+                        (-zi, 1.0)
+                    } else {
+                        let (_, g1_r, _) = lognormal_right_eval(zi)?;
+                        (g1_r, 0.0)
+                    }
+                }
+                LocScaleKind::GeneralizedGamma => {
+                    return Err(SoError::UnsupportedOperation(
+                        "GeneralizedGamma is not supported by FastLocScaleAftObj".to_owned(),
+                    ));
+                }
+            };
+
+            let d_mu = -inv_sig * g1;
+            if self.fit_intercept {
+                scores[(i, 0)] = d_mu;
+            }
+            if let Some(x_ref) = x_ref_opt {
+                for j in 0..p {
+                    scores[(i, beta_offset + j)] = d_mu * x_ref[(i, j)];
+                }
+            }
+            if has_scale {
+                let zg1 = if g1 == 0.0 { 0.0 } else { zi * g1 };
+                scores[(i, scale_idx)] = -delta_i - zg1;
+            }
+        }
+        Ok(scores)
+    }
+}
+
 /// Negative log-likelihood objective for location-scale AFT families.
 struct LocScaleAftObj<'a> {
     kind: LocScaleKind,
@@ -982,29 +1643,7 @@ impl LocScaleAftObj<'_> {
     }
 
     fn unpack<'a>(&self, theta: &'a [f64]) -> SoResult<(f64, &'a [f64], f64, f64)> {
-        let p = self.x.ncols();
-        let beta_offset = usize::from(self.fit_intercept);
-        let intercept = if self.fit_intercept { theta[0] } else { 0.0 };
-        let beta = &theta[beta_offset..(beta_offset + p)];
-        let mut cursor = beta_offset + p;
-        let sigma = if self.has_scale_param() {
-            let psi = theta[cursor];
-            if !psi.is_finite() || psi.abs() > 20.0 {
-                return Err(SoError::NumericalInstability(
-                    "AFT log(sigma) exceeded safe bounds".to_owned(),
-                ));
-            }
-            cursor += 1;
-            psi.exp()
-        } else {
-            1.0
-        };
-        let q = if self.has_shape_param() {
-            theta[cursor]
-        } else {
-            1.0
-        };
-        Ok((intercept, beta, sigma, q))
+        unpack_loc_scale_theta(self.kind, self.x.ncols(), self.fit_intercept, theta)
     }
 
     fn eval_unpenalized_ll(&self, theta: &[f64]) -> SoResult<f64> {
@@ -1593,6 +2232,198 @@ fn hessian_from_grad<F: DiffObjective>(obj: &F, theta: &[f64]) -> SoResult<Mat<f
     Ok(h_mat)
 }
 
+/// Converged Levenberg–Marquardt damped Newton–Raphson solution carrying the reused
+/// inverse analytical observed Hessian at the MLE.
+struct NewtonSuccess {
+    theta: Vec<f64>,
+    ll_unpen: f64,
+    inv_hess: Mat<f64>,
+    iterations: usize,
+}
+
+/// Levenberg–Marquardt damped Newton–Raphson with scale-invariant diagonal damping,
+/// Armijo backtracking line search, and exact analytical observed Hessian reuse at the MLE.
+///
+/// Returns `None` if Newton cannot certify convergence with a strictly SPD observed Hessian,
+/// signaling the caller to fall back cleanly to [`solve_mle`].
+fn solve_mle_newton(
+    fast: &mut FastLocScaleAftObj<'_>,
+    x0: &[f64],
+    optim: &OptimConfig,
+) -> Option<NewtonSuccess> {
+    let d = x0.len();
+    if d == 0 {
+        return None;
+    }
+
+    let mut theta = x0.to_vec();
+    let mut theta_trial = vec![0.0_f64; d];
+    let mut grad = vec![0.0_f64; d];
+    let mut neg_grad = vec![0.0_f64; d];
+    let mut step = vec![0.0_f64; d];
+    let mut hess = Mat::<f64>::zeros(d, d);
+    let mut h_damped = Mat::<f64>::zeros(d, d);
+    let mut diag_scale = vec![1.0_f64; d];
+
+    let Ok((mut f, mut ll_unpen)) = fast.value_grad_hess(&theta, &mut grad, &mut hess) else {
+        return None;
+    };
+
+    let mut tau = 0.0_f64;
+    let mut stagnant_steps = 0_usize;
+
+    for iter in 0..optim.max_iter {
+        let grad_inf = inf_norm(&grad);
+        if grad_inf <= optim.grad_tol
+            && let Ok(inv_hess) = invert_symmetric_spd(hess.as_ref(), "AftModel::fit")
+        {
+            return Some(NewtonSuccess {
+                theta,
+                ll_unpen,
+                inv_hess,
+                iterations: iter,
+            });
+        }
+
+        let grad_l2 = l2_norm(&grad);
+        if !grad_l2.is_finite() || grad_l2 == 0.0 {
+            return None;
+        }
+        for j in 0..d {
+            neg_grad[j] = -grad[j];
+            diag_scale[j] = hess[(j, j)].abs().max(1.0);
+        }
+
+        // Scale-invariant Levenberg-Marquardt step: (H + mu_d * D) step = -grad
+        let mut mu_d = tau;
+        let mut accepted_step = false;
+        let mut slope = 0.0_f64;
+        for _ in 0..20 {
+            for col in 0..d {
+                for row in 0..d {
+                    h_damped[(row, col)] = hess[(row, col)];
+                }
+                h_damped[(col, col)] += mu_d * diag_scale[col];
+            }
+            if let Ok(chol) = CholeskySolver::factor_with_par(h_damped.as_ref(), Par::Seq)
+                && let Ok(sol) = chol.solve(col_ref_from_slice(&neg_grad))
+            {
+                let s_slice = sol.as_slice();
+                if s_slice.iter().all(|v| v.is_finite()) {
+                    let step_l2 = l2_norm(s_slice);
+                    let mut dot_gs = 0.0_f64;
+                    for j in 0..d {
+                        dot_gs += grad[j] * s_slice[j];
+                    }
+                    if dot_gs.is_finite() && dot_gs < -1e-12 * step_l2 * grad_l2 {
+                        step.copy_from_slice(s_slice);
+                        slope = dot_gs;
+                        accepted_step = true;
+                        break;
+                    }
+                }
+            }
+            mu_d = if mu_d == 0.0 { 1e-7 } else { mu_d * 10.0 };
+            if mu_d > 1e12 {
+                break;
+            }
+        }
+
+        if !accepted_step {
+            let inv_nrm = 1.0 / grad_l2.max(1.0);
+            let mut dot_gs = 0.0_f64;
+            for j in 0..d {
+                let sj = -grad[j] * inv_nrm;
+                step[j] = sj;
+                dot_gs += grad[j] * sj;
+            }
+            if !step.iter().all(|v| v.is_finite()) || !dot_gs.is_finite() || dot_gs >= 0.0 {
+                return None;
+            }
+            slope = dot_gs;
+        }
+
+        let step_inf_raw = inf_norm(&step);
+        if !step_inf_raw.is_finite() || step_inf_raw == 0.0 {
+            return None;
+        }
+
+        // Armijo backtracking line search with local ULP floor.
+        let theta_scale = inf_norm(&theta).max(1.0);
+        let f_scale = f.abs().max(1.0);
+        let mut alpha = 1.0_f64;
+        let mut f_trial = f64::NAN;
+        let mut ls_ok = false;
+        for _ in 0..45 {
+            for j in 0..d {
+                theta_trial[j] = theta[j] + alpha * step[j];
+            }
+            if let Ok(ft) = fast.eval_loss_only(&theta_trial)
+                && ft.is_finite()
+            {
+                let ulp_slack = if alpha * step_inf_raw <= 1e-7 * theta_scale {
+                    16.0 * f64::EPSILON * f_scale
+                } else {
+                    0.0
+                };
+                if ft <= f + 1e-4 * alpha * slope + ulp_slack {
+                    f_trial = ft;
+                    ls_ok = true;
+                    break;
+                }
+            }
+            alpha *= 0.5;
+        }
+        if !ls_ok {
+            return None;
+        }
+
+        let df = (f - f_trial).abs();
+        let step_inf = alpha * step_inf_raw;
+        theta.copy_from_slice(&theta_trial);
+
+        let Ok((f_new, ll_new)) = fast.value_grad_hess(&theta, &mut grad, &mut hess) else {
+            return None;
+        };
+        f = f_new;
+        ll_unpen = ll_new;
+
+        if alpha == 1.0 && mu_d == 0.0 {
+            tau = 0.0;
+        } else if alpha == 1.0 {
+            tau = if mu_d <= 1e-10 {
+                0.0
+            } else {
+                (mu_d * 0.1).min(1e8)
+            };
+        } else {
+            tau = (mu_d.max(1e-7) * 4.0).min(1e8);
+        }
+
+        if inf_norm(&grad) <= optim.grad_tol
+            && let Ok(inv_hess) = invert_symmetric_spd(hess.as_ref(), "AftModel::fit")
+        {
+            return Some(NewtonSuccess {
+                theta,
+                ll_unpen,
+                inv_hess,
+                iterations: iter + 1,
+            });
+        }
+
+        if step_inf <= optim.x_tol && df <= optim.f_tol * f_scale {
+            stagnant_steps += 1;
+            if stagnant_steps >= 3 {
+                return None;
+            }
+        } else {
+            stagnant_steps = 0;
+        }
+    }
+
+    None
+}
+
 /// Run L-BFGS with automatic BFGS fallback if L-BFGS terminates early or fails line search.
 fn solve_mle<F: DiffObjective>(
     obj: &F,
@@ -1651,29 +2482,22 @@ fn solve_mle_bounded<F: DiffObjective>(
     Ok(res)
 }
 
-/// QR-OLS warm-start on $\ln(T)$ for location-scale AFT initialization.
-fn init_loc_scale_theta(
+/// QR-OLS warm-start on precomputed $\ln(T)$ for location-scale AFT initialization.
+fn init_loc_scale_theta_from_log_t(
     x: MatRef<'_, f64>,
-    obs: &[CensorObs],
+    log_t: &[f64],
+    is_exact: &[bool],
     fit_intercept: bool,
     has_scale: bool,
     has_shape: bool,
 ) -> Vec<f64> {
     let n = x.nrows();
     let p = x.ncols();
-    let mut log_t = Vec::with_capacity(n);
-    let mut exact_rows = Vec::new();
-    for (i, &o) in obs.iter().enumerate() {
-        let t_rep = match o {
-            CensorObs::Exact(t) => {
-                exact_rows.push(i);
-                t
-            }
-            CensorObs::Right(t) | CensorObs::Left(t) => t,
-            CensorObs::Interval(lo, hi) => (lo * hi).sqrt(),
-        };
-        log_t.push(t_rep.ln());
-    }
+    let exact_rows: Vec<usize> = is_exact
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &ex)| ex.then_some(i))
+        .collect();
 
     let use_rows: Vec<usize> = if exact_rows.len() >= p + 2 {
         exact_rows
@@ -1728,6 +2552,29 @@ fn init_loc_scale_theta(
         theta.push(0.5);
     }
     theta
+}
+
+/// QR-OLS warm-start on $\ln(T)$ for location-scale AFT initialization.
+fn init_loc_scale_theta(
+    x: MatRef<'_, f64>,
+    obs: &[CensorObs],
+    fit_intercept: bool,
+    has_scale: bool,
+    has_shape: bool,
+) -> Vec<f64> {
+    let n = x.nrows();
+    let mut log_t = Vec::with_capacity(n);
+    let mut is_exact = Vec::with_capacity(n);
+    for &o in obs {
+        let (t_rep, ex) = match o {
+            CensorObs::Exact(t) => (t, true),
+            CensorObs::Right(t) | CensorObs::Left(t) => (t, false),
+            CensorObs::Interval(lo, hi) => ((lo * hi).sqrt(), false),
+        };
+        log_t.push(t_rep.ln());
+        is_exact.push(ex);
+    }
+    init_loc_scale_theta_from_log_t(x, &log_t, &is_exact, fit_intercept, has_scale, has_shape)
 }
 
 /// Reject formula clauses unsupported by [`AftModel`] (LHS response when `~` is present,
@@ -2237,60 +3084,164 @@ impl AftModel {
             (x_act, vec![0.0; p], vec![1.0; p])
         };
 
-        let obj = LocScaleAftObj {
-            kind,
-            x: x_opt_owned.as_ref(),
-            obs: &obs_act,
-            weights: &w_act,
-            fit_intercept: config.fit_intercept,
-            ridge: config.ridge,
-        };
+        let has_scale = !matches!(kind, LocScaleKind::Exponential);
+        let has_shape = matches!(kind, LocScaleKind::GeneralizedGamma);
+        let can_use_fast_newton = !has_shape
+            && obs_act
+                .iter()
+                .all(|o| matches!(o, CensorObs::Exact(_) | CensorObs::Right(_)));
 
-        let x0 = init_loc_scale_theta(
-            x_opt_owned.as_ref(),
-            &obs_act,
-            config.fit_intercept,
-            obj.has_scale_param(),
-            obj.has_shape_param(),
-        );
-        let opt = if obj.has_shape_param() {
-            let d_lin = p + usize::from(config.fit_intercept);
-            let mut box_spec = vec![(None, None); d_lin];
-            // Bound log(sigma) in [-12, 12] and Prentice shape q in [-20, 20] so small-sample
-            // boundary-degenerate likelihoods converge cleanly with exact KKT projected gradient.
-            box_spec.push((Some(-12.0), Some(12.0)));
-            box_spec.push((Some(-20.0), Some(20.0)));
-            let bounds = Bounds::new(box_spec)?;
-            solve_mle_bounded(&obj, &x0, &bounds, &config.optim)?
-        } else {
-            solve_mle(&obj, &x0, &config.optim)?
-        };
-        if !opt.converged {
-            return Err(SoError::ConvergenceFailure {
-                algorithm: "AftModel MLE".to_owned(),
-                iterations: opt.iterations,
-                detail: format!(
-                    "failed to converge within {} iterations (grad_norm = {:.3e})",
-                    config.optim.max_iter, opt.grad_norm
-                ),
-            });
-        }
-        let theta_eq = opt.x;
-        let ll = obj.eval_unpenalized_ll(&theta_eq)?;
+        let (theta_eq, ll, vcov_eq, converged, iterations) = if can_use_fast_newton {
+            let mut log_t = Vec::with_capacity(n_active);
+            let mut is_exact = Vec::with_capacity(n_active);
+            for &o in &obs_act {
+                match o {
+                    CensorObs::Exact(t) => {
+                        log_t.push(t.ln());
+                        is_exact.push(true);
+                    }
+                    CensorObs::Right(t) => {
+                        log_t.push(t.ln());
+                        is_exact.push(false);
+                    }
+                    CensorObs::Left(_) | CensorObs::Interval(_, _) => {
+                        return Err(SoError::UnsupportedOperation(
+                            "unexpected left/interval observation in exact/right AFT fast path"
+                                .to_owned(),
+                        ));
+                    }
+                }
+            }
 
-        let hess = hessian_from_grad(&obj, &theta_eq)?;
-        let inv_hess_eq = invert_symmetric_spd(hess.as_ref(), "AftModel::fit")?;
-        let vcov_eq = if use_robust {
-            let unit_sc = obj.unit_scores(&theta_eq)?;
-            compute_lin_wei_vcov(
-                inv_hess_eq.as_ref(),
-                unit_sc.as_ref(),
+            let x0 = init_loc_scale_theta_from_log_t(
+                x_opt_owned.as_ref(),
+                &log_t,
+                &is_exact,
+                config.fit_intercept,
+                has_scale,
+                false,
+            );
+            let mut fast = FastLocScaleAftObj::new(
+                kind,
+                x_opt_owned.as_ref(),
+                &log_t,
+                &is_exact,
                 &w_act,
-                weight_kind,
-                clusters_act.as_deref(),
-            )?
+                config.fit_intercept,
+                config.ridge,
+            )?;
+
+            let (theta_eq, ll, inv_hess_eq, converged, iterations) =
+                if let Some(ns) = solve_mle_newton(&mut fast, &x0, &config.optim) {
+                    (ns.theta, ns.ll_unpen, ns.inv_hess, true, ns.iterations)
+                } else {
+                    let obj = LocScaleAftObj {
+                        kind,
+                        x: x_opt_owned.as_ref(),
+                        obs: &obs_act,
+                        weights: &w_act,
+                        fit_intercept: config.fit_intercept,
+                        ridge: config.ridge,
+                    };
+                    let opt = solve_mle(&obj, &x0, &config.optim)?;
+                    if !opt.converged {
+                        return Err(SoError::ConvergenceFailure {
+                            algorithm: "AftModel MLE".to_owned(),
+                            iterations: opt.iterations,
+                            detail: format!(
+                                "failed to converge within {} iterations (grad_norm = {:.3e})",
+                                config.optim.max_iter, opt.grad_norm
+                            ),
+                        });
+                    }
+                    let theta_fb = opt.x;
+                    let d_fb = theta_fb.len();
+                    let mut grad_fb = vec![0.0_f64; d_fb];
+                    let mut hess_fb = Mat::<f64>::zeros(d_fb, d_fb);
+                    let (ll_fb, inv_h_fb) = if let Ok((_, ll_an)) =
+                        fast.value_grad_hess(&theta_fb, &mut grad_fb, &mut hess_fb)
+                        && let Ok(inv_an) = invert_symmetric_spd(hess_fb.as_ref(), "AftModel::fit")
+                    {
+                        (ll_an, inv_an)
+                    } else {
+                        let ll_raw = obj.eval_unpenalized_ll(&theta_fb)?;
+                        let h_fd = hessian_from_grad(&obj, &theta_fb)?;
+                        let inv_fd = invert_symmetric_spd(h_fd.as_ref(), "AftModel::fit")?;
+                        (ll_raw, inv_fd)
+                    };
+                    (theta_fb, ll_fb, inv_h_fb, opt.converged, opt.iterations)
+                };
+
+            let vcov_eq = if use_robust {
+                let unit_sc = fast.unit_scores(&theta_eq)?;
+                compute_lin_wei_vcov(
+                    inv_hess_eq.as_ref(),
+                    unit_sc.as_ref(),
+                    &w_act,
+                    weight_kind,
+                    clusters_act.as_deref(),
+                )?
+            } else {
+                inv_hess_eq
+            };
+            (theta_eq, ll, vcov_eq, converged, iterations)
         } else {
-            inv_hess_eq
+            let obj = LocScaleAftObj {
+                kind,
+                x: x_opt_owned.as_ref(),
+                obs: &obs_act,
+                weights: &w_act,
+                fit_intercept: config.fit_intercept,
+                ridge: config.ridge,
+            };
+
+            let x0 = init_loc_scale_theta(
+                x_opt_owned.as_ref(),
+                &obs_act,
+                config.fit_intercept,
+                has_scale,
+                has_shape,
+            );
+            let opt = if has_shape {
+                let d_lin = p + usize::from(config.fit_intercept);
+                let mut box_spec = vec![(None, None); d_lin];
+                // Bound log(sigma) in [-12, 12] and Prentice shape q in [-20, 20] so small-sample
+                // boundary-degenerate likelihoods converge cleanly with exact KKT projected gradient.
+                box_spec.push((Some(-12.0), Some(12.0)));
+                box_spec.push((Some(-20.0), Some(20.0)));
+                let bounds = Bounds::new(box_spec)?;
+                solve_mle_bounded(&obj, &x0, &bounds, &config.optim)?
+            } else {
+                solve_mle(&obj, &x0, &config.optim)?
+            };
+            if !opt.converged {
+                return Err(SoError::ConvergenceFailure {
+                    algorithm: "AftModel MLE".to_owned(),
+                    iterations: opt.iterations,
+                    detail: format!(
+                        "failed to converge within {} iterations (grad_norm = {:.3e})",
+                        config.optim.max_iter, opt.grad_norm
+                    ),
+                });
+            }
+            let theta_eq = opt.x;
+            let ll = obj.eval_unpenalized_ll(&theta_eq)?;
+
+            let hess = hessian_from_grad(&obj, &theta_eq)?;
+            let inv_hess_eq = invert_symmetric_spd(hess.as_ref(), "AftModel::fit")?;
+            let vcov_eq = if use_robust {
+                let unit_sc = obj.unit_scores(&theta_eq)?;
+                compute_lin_wei_vcov(
+                    inv_hess_eq.as_ref(),
+                    unit_sc.as_ref(),
+                    &w_act,
+                    weight_kind,
+                    clusters_act.as_deref(),
+                )?
+            } else {
+                inv_hess_eq
+            };
+            (theta_eq, ll, vcov_eq, opt.converged, opt.iterations)
         };
 
         let (theta, vcov) = if config.ridge == 0.0 && p > 0 {
@@ -2313,10 +3264,10 @@ impl AftModel {
             param_names.push("(Intercept)".to_owned());
         }
         param_names.extend(col_names.iter().cloned());
-        if obj.has_scale_param() {
+        if has_scale {
             param_names.push("log(sigma)".to_owned());
         }
-        if obj.has_shape_param() {
+        if has_shape {
             param_names.push("q".to_owned());
         }
 
@@ -2324,7 +3275,8 @@ impl AftModel {
         let (z_values, p_values, conf_int) =
             build_wald_inference(&theta, &std_errors, config.alpha)?;
 
-        let (intercept_val, beta_slice, sigma, q_val) = obj.unpack(&theta)?;
+        let (intercept_val, beta_slice, sigma, q_val) =
+            unpack_loc_scale_theta(kind, p, config.fit_intercept, &theta)?;
         let k_params = theta.len() as f64;
         let (aic, bic) = if weight_kind == WeightKind::Sampling {
             (f64::NAN, f64::NAN)
@@ -2345,11 +3297,7 @@ impl AftModel {
             },
             scale: sigma,
             log_scale: sigma.ln(),
-            shape: if obj.has_shape_param() {
-                Some(q_val)
-            } else {
-                None
-            },
+            shape: if has_shape { Some(q_val) } else { None },
             piecewise_log_hazards: None,
             vcov,
             param_names,
@@ -2369,8 +3317,8 @@ impl AftModel {
             n_obs_raw,
             n_active,
             n_eff,
-            converged: opt.converged,
-            iterations: opt.iterations,
+            converged,
+            iterations,
             col_names,
             alpha: config.alpha,
             encoding: None,
@@ -3976,6 +4924,397 @@ mod tests {
                 small_sample_correction: false,
             }
         );
+        Ok(())
+    }
+
+    fn make_synthetic_aft_data(
+        n: usize,
+        p: usize,
+        heavy_censor: bool,
+    ) -> (Mat<f64>, Vec<f64>, Vec<bool>, Vec<f64>) {
+        let x = Mat::from_fn(n, p, |i, j| {
+            let phase = ((i + 1) as f64) * (0.37 * ((j + 1) as f64));
+            phase.sin() + 0.15 * ((i as f64) / (n as f64) - 0.5) * ((j + 1) as f64)
+        });
+        let mut durations = Vec::with_capacity(n);
+        let mut events = Vec::with_capacity(n);
+        let mut weights = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut eta = 1.25;
+            for j in 0..p {
+                let b = if j.is_multiple_of(2) { 0.45 } else { -0.35 };
+                eta += b * x[(i, j)];
+            }
+            let u = (((i * 17 + 5) % 29) as f64 + 0.5) / 30.0;
+            let eps = (u / (1.0 - u)).ln() * 0.45;
+            let t = (eta + eps).exp().clamp(0.05, 500.0);
+            durations.push(t);
+            let is_ev = if heavy_censor {
+                i.is_multiple_of(3)
+            } else {
+                !i.is_multiple_of(4)
+            };
+            events.push(is_ev);
+            weights.push(0.5 + ((i % 5) as f64) * 0.4);
+        }
+        (x, durations, events, weights)
+    }
+
+    #[test]
+    fn analytical_hessian_matches_central_fd_across_families() -> SoResult<()> {
+        let (x, durations, events, mut weights) = make_synthetic_aft_data(48, 3, false);
+        // Include an explicit zero-weight row to verify FastLocScaleAftObj skips it cleanly.
+        weights[7] = 0.0;
+        let obs: Vec<CensorObs> = durations
+            .iter()
+            .zip(events.iter())
+            .map(|(&t, &e)| {
+                if e {
+                    CensorObs::Exact(t)
+                } else {
+                    CensorObs::Right(t)
+                }
+            })
+            .collect();
+        let log_t: Vec<f64> = durations.iter().map(|&t| t.ln()).collect();
+
+        let kinds = [
+            LocScaleKind::Weibull,
+            LocScaleKind::Exponential,
+            LocScaleKind::LogLogistic,
+            LocScaleKind::LogNormal,
+        ];
+        let configs = [
+            (true, 0.0, false),
+            (false, 0.0, false),
+            (true, 0.75, true),
+            (false, 0.25, true),
+        ];
+
+        for kind in kinds {
+            for &(fit_intercept, ridge, weighted) in &configs {
+                let w_use = if weighted {
+                    weights.clone()
+                } else {
+                    vec![1.0; durations.len()]
+                };
+                let obj = LocScaleAftObj {
+                    kind,
+                    x: x.as_ref(),
+                    obs: &obs,
+                    weights: &w_use,
+                    fit_intercept,
+                    ridge,
+                };
+                let mut fast = FastLocScaleAftObj::new(
+                    kind,
+                    x.as_ref(),
+                    &log_t,
+                    &events,
+                    &w_use,
+                    fit_intercept,
+                    ridge,
+                )?;
+
+                let mut theta = Vec::new();
+                if fit_intercept {
+                    theta.push(1.1);
+                }
+                theta.extend_from_slice(&[0.35, -0.25, 0.15]);
+                if !matches!(kind, LocScaleKind::Exponential) {
+                    theta.push(-0.35);
+                }
+                let d = theta.len();
+
+                let mut grad_an = vec![0.0; d];
+                let mut hess_an = Mat::zeros(d, d);
+                let (loss_an, ll_an) = fast.value_grad_hess(&theta, &mut grad_an, &mut hess_an)?;
+                let loss_only = fast.eval_loss_only(&theta)?;
+                assert!((loss_an - loss_only).abs() <= 1e-12 * loss_an.abs().max(1.0));
+
+                let mut grad_ref = vec![0.0; d];
+                let loss_ref = obj.value_and_grad(&theta, &mut grad_ref)?;
+                let ll_ref = obj.eval_unpenalized_ll(&theta)?;
+                let hess_fd = hessian_from_grad(&obj, &theta)?;
+
+                assert!((loss_an - loss_ref).abs() <= 1e-11 * loss_ref.abs().max(1.0));
+                assert!((ll_an - ll_ref).abs() <= 1e-11 * ll_ref.abs().max(1.0));
+                for j in 0..d {
+                    let g_diff = (grad_an[j] - grad_ref[j]).abs();
+                    assert!(
+                        g_diff <= 1e-10 * grad_ref[j].abs().max(1.0),
+                        "grad mismatch for {kind:?} idx={j}: diff={g_diff:.3e}"
+                    );
+                }
+                let mut max_h_diff = 0.0_f64;
+                for r in 0..d {
+                    for c in 0..d {
+                        let scale = hess_fd[(r, c)].abs().max(1.0);
+                        let diff = (hess_an[(r, c)] - hess_fd[(r, c)]).abs() / scale;
+                        max_h_diff = max_h_diff.max(diff);
+                    }
+                }
+                assert!(
+                    max_h_diff <= 1e-7,
+                    "Hessian mismatch for {kind:?} (int={fit_intercept}, ridge={ridge}, w={weighted}): rel_diff={max_h_diff:.3e}"
+                );
+            }
+        }
+
+        // Intercept-only (p == 0) check across all 4 families.
+        let x_empty = Mat::<f64>::zeros(durations.len(), 0);
+        let w_ones = vec![1.0; durations.len()];
+        for kind in kinds {
+            let obj = LocScaleAftObj {
+                kind,
+                x: x_empty.as_ref(),
+                obs: &obs,
+                weights: &w_ones,
+                fit_intercept: true,
+                ridge: 0.0,
+            };
+            let mut fast = FastLocScaleAftObj::new(
+                kind,
+                x_empty.as_ref(),
+                &log_t,
+                &events,
+                &w_ones,
+                true,
+                0.0,
+            )?;
+            let theta = if matches!(kind, LocScaleKind::Exponential) {
+                vec![1.2]
+            } else {
+                vec![1.2, -0.2]
+            };
+            let d = theta.len();
+            let mut grad_an = vec![0.0; d];
+            let mut hess_an = Mat::zeros(d, d);
+            let _ = fast.value_grad_hess(&theta, &mut grad_an, &mut hess_an)?;
+            let hess_fd = hessian_from_grad(&obj, &theta)?;
+            for r in 0..d {
+                for c in 0..d {
+                    let diff = (hess_an[(r, c)] - hess_fd[(r, c)]).abs();
+                    assert!(
+                        diff <= 1e-7 * hess_fd[(r, c)].abs().max(1.0),
+                        "p=0 Hessian mismatch for {kind:?}: diff={diff:.3e}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lognormal_right_tail_mills_ratio_no_cancellation() -> SoResult<()> {
+        for &z in &[6.0, 8.0, 15.0, 30.0, 50.0] {
+            let (ls, g1, c) = lognormal_right_eval(z)?;
+            assert!(ls.is_finite() && g1.is_finite() && c.is_finite());
+            // Asymptotic expansion: r(z) = z + 1/z - 2/z^3 + ..., r'(z) = 1 - 1/z^2 + 6/z^4 - ...
+            assert!(g1 < -z && g1 > -(z + 1.0 / z));
+            assert!(c > 0.0 && c < 1.0);
+            let h = 1e-4;
+            let (_, g1_p, _) = lognormal_right_eval(z + h)?;
+            let (_, g1_m, _) = lognormal_right_eval(z - h)?;
+            let c_fd = -(g1_p - g1_m) / (2.0 * h);
+            assert!(
+                (c - c_fd).abs() <= 1e-8,
+                "LogNormal tail curvature mismatch at z={z}: c={c}, c_fd={c_fd}"
+            );
+        }
+        // Extreme negative z underflows cleanly to (0, 0, 0).
+        let (ls_neg, g1_neg, c_neg) = lognormal_right_eval(-50.0)?;
+        assert_eq!(ls_neg, 0.0);
+        assert_eq!(g1_neg, 0.0);
+        assert_eq!(c_neg, 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn newton_matches_lbfgs_across_families_and_configs() -> SoResult<()> {
+        let families = [
+            (AftFamily::Weibull, LocScaleKind::Weibull),
+            (AftFamily::Exponential, LocScaleKind::Exponential),
+            (AftFamily::LogLogistic, LocScaleKind::LogLogistic),
+            (AftFamily::LogNormal, LocScaleKind::LogNormal),
+        ];
+
+        for heavy_censor in [false, true] {
+            let (x, durations, events, weights) = make_synthetic_aft_data(120, 3, heavy_censor);
+            let obs: Vec<CensorObs> = durations
+                .iter()
+                .zip(events.iter())
+                .map(|(&t, &e)| {
+                    if e {
+                        CensorObs::Exact(t)
+                    } else {
+                        CensorObs::Right(t)
+                    }
+                })
+                .collect();
+
+            let cases: Vec<(bool, f64, bool, bool)> = vec![
+                (true, 0.0, false, false),
+                (false, 0.0, false, false),
+                (true, 0.5, false, false),
+                (true, 0.0, true, true),
+            ];
+
+            for (family, kind) in &families {
+                for &(fit_intercept, ridge, weighted, robust) in &cases {
+                    let mut cfg = AftConfig::default()
+                        .with_intercept(fit_intercept)
+                        .with_ridge(ridge)
+                        .with_robust(robust);
+                    if weighted {
+                        cfg = cfg.with_weights(Weights::analytic(weights.clone())?);
+                    }
+
+                    // Newton fast path through AftModel::fit
+                    let fit = AftModel::fit(x.as_ref(), &durations, &events, family.clone(), &cfg)?;
+                    assert!(fit.converged);
+
+                    // Reference L-BFGS + FD Hessian path directly on the same equilibrated problem
+                    let prep_w = prepare_typed_weights(&cfg.weights, durations.len())?;
+                    let w_act = prep_w.values;
+                    let (x_opt, centers, scales) = if ridge == 0.0 {
+                        equilibrate_design(x.as_ref(), fit_intercept)?
+                    } else {
+                        (x.clone(), vec![0.0; x.ncols()], vec![1.0; x.ncols()])
+                    };
+                    let obj = LocScaleAftObj {
+                        kind: *kind,
+                        x: x_opt.as_ref(),
+                        obs: &obs,
+                        weights: &w_act,
+                        fit_intercept,
+                        ridge,
+                    };
+                    let x0 = init_loc_scale_theta(
+                        x_opt.as_ref(),
+                        &obs,
+                        fit_intercept,
+                        obj.has_scale_param(),
+                        false,
+                    );
+                    let opt_ref = solve_mle(&obj, &x0, &cfg.optim)?;
+                    assert!(opt_ref.converged);
+                    let ll_ref = obj.eval_unpenalized_ll(&opt_ref.x)?;
+                    let h_fd = hessian_from_grad(&obj, &opt_ref.x)?;
+                    let inv_h_ref = invert_symmetric_spd(h_fd.as_ref(), "ref")?;
+                    let vcov_eq_ref = if robust {
+                        let sc = obj.unit_scores(&opt_ref.x)?;
+                        compute_lin_wei_vcov(
+                            inv_h_ref.as_ref(),
+                            sc.as_ref(),
+                            &w_act,
+                            prep_w.kind,
+                            None,
+                        )?
+                    } else {
+                        inv_h_ref
+                    };
+                    let (theta_ref, vcov_ref) = if ridge == 0.0 {
+                        let intercept_idx: &[usize] = if fit_intercept { &[0] } else { &[] };
+                        unscale_affine_params_vcov(
+                            &opt_ref.x,
+                            vcov_eq_ref.as_ref(),
+                            intercept_idx,
+                            usize::from(fit_intercept),
+                            -1.0,
+                            &centers,
+                            &scales,
+                        )?
+                    } else {
+                        (opt_ref.x, vcov_eq_ref)
+                    };
+
+                    let d = fit.params.len();
+                    let mut max_d_theta = 0.0_f64;
+                    for j in 0..d {
+                        max_d_theta = max_d_theta.max((fit.params[j] - theta_ref[j]).abs());
+                    }
+                    let mut max_d_vcov = 0.0_f64;
+                    for r in 0..d {
+                        for c in 0..d {
+                            max_d_vcov =
+                                max_d_vcov.max((fit.vcov[(r, c)] - vcov_ref[(r, c)]).abs());
+                        }
+                    }
+                    let d_ll = (fit.log_likelihood - ll_ref).abs();
+
+                    assert!(
+                        max_d_theta <= 1e-8,
+                        "{family:?} heavy={heavy_censor} int={fit_intercept} ridge={ridge} w={weighted}: max_d_theta={max_d_theta:.3e}"
+                    );
+                    assert!(
+                        max_d_vcov <= 1e-6,
+                        "{family:?} heavy={heavy_censor} int={fit_intercept} ridge={ridge} w={weighted}: max_d_vcov={max_d_vcov:.3e}"
+                    );
+                    assert!(
+                        d_ll <= 1e-10,
+                        "{family:?} heavy={heavy_censor} int={fit_intercept} ridge={ridge} w={weighted}: d_ll={d_ll:.3e}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interval_left_and_gengamma_fallback_converge_cleanly() -> SoResult<()> {
+        let (x, durations, events, _) = make_synthetic_aft_data(60, 2, false);
+        let mut lower = Vec::with_capacity(60);
+        let mut upper = Vec::with_capacity(60);
+        for (i, &t) in durations.iter().enumerate() {
+            match i % 5 {
+                0 => {
+                    // Left-censored [0, t]
+                    lower.push(0.0);
+                    upper.push(t);
+                }
+                1 => {
+                    // Interval-censored [0.7*t, 1.4*t]
+                    lower.push(0.7 * t);
+                    upper.push(1.4 * t);
+                }
+                2 => {
+                    // Right-censored [t, +inf)
+                    lower.push(t);
+                    upper.push(f64::INFINITY);
+                }
+                _ => {
+                    // Exact
+                    lower.push(t);
+                    upper.push(t);
+                }
+            }
+        }
+        let cfg = AftConfig::default();
+        for family in [
+            AftFamily::Weibull,
+            AftFamily::Exponential,
+            AftFamily::LogLogistic,
+            AftFamily::LogNormal,
+            AftFamily::GeneralizedGamma,
+        ] {
+            let fit = AftModel::fit_interval(x.as_ref(), &lower, &upper, family.clone(), &cfg)?;
+            assert!(fit.converged, "interval fit failed for {family:?}");
+            assert!(fit.log_likelihood.is_finite());
+            assert!(fit.std_errors.iter().all(|s| s.is_finite() && *s > 0.0));
+        }
+
+        // Right-censored GeneralizedGamma must also remain on bounded L-BFGS-B fallback.
+        let fit_gg = AftModel::fit(
+            x.as_ref(),
+            &durations,
+            &events,
+            AftFamily::GeneralizedGamma,
+            &cfg,
+        )?;
+        assert!(fit_gg.converged);
+        assert!(fit_gg.shape.is_some());
+        assert!(fit_gg.log_likelihood.is_finite());
         Ok(())
     }
 }
