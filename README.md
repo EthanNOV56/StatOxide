@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <em>MIT OR Apache-2.0 &bull; v0.8.0 (<code>LinearSpan 0.1.6</code> + <code>ArborSum 0.3.0</code>) &bull; 21 Workspace Crates &bull; 944 Rust Tests &bull; 679/679 Python Symbol Oracles &bull; 784/784 Live External Oracles &bull; 0 R Tier-A Gaps</em>
+  <em>MIT OR Apache-2.0 &bull; v0.8.1 (<code>LinearSpan 0.1.6</code> + <code>ArborSum 0.3.0</code>) &bull; 21 Workspace Crates &bull; 944 Rust Tests &bull; 679/679 Python Symbol Oracles &bull; 784/784 Live External Oracles &bull; 0 R Tier-A Gaps</em>
 </p>
 
 <p align="center">

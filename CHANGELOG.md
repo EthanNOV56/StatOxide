@@ -9,6 +9,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 *(No unreleased changes yet.)*
 
+## [0.8.1] - 2026-12-29
+
+> **Benchmark Provenance:** All `0.8.1` speedups reported below were measured on `AMD Ryzen 7 7800X3D` (8C/16T, portable runtime AVX2+FMA / AVX-512 dispatch), `31.10 GiB RAM`, `Windows 11 x86_64`, `rustc 1.100.1`, Python `3.12.12` (`benches/` `uv` oracle env), portable `--release` (`lto = "thin"`, `RUSTFLAGS` unset), symmetric `1T`/`4T` thread budgets on a quiet host.
+
+### Added
+
+- **Portable Runtime SIMD Dispatch Re-export (`so-linalg`):** Re-exported `linearspan::{with_fma, with_simd}` from `so_linalg`, enabling safe portable runtime SIMD dispatch across downstream crates under `#![forbid(unsafe_code)]`.
+
+### Changed
+
+- **Analytical Newton-Raphson &amp; Precomputed `log_t` AFT Solver (`so-survival`, GH `#19`):**
+  - Replaced L-BFGS + finite-difference Hessian assembly on exact and right-censored `Weibull`, `Exponential`, `LogLogistic`, and `LogNormal` AFT fits with `PrevalidatedMat` + reusable `ProductWorkspace` zero-allocation LM-damped analytical Newton-Raphson, exact observed Hessian reuse at the MLE, and a 24-term Laplace continued-fraction Mills ratio for right-tail `LogNormal` stability (retaining L-BFGS fallback plus existing `Left`/`Interval`/`GeneralizedGamma` paths).
+  - Delivered **`5.59×`** Rust `aft_weibull_mle` speedup (`12.69 ms` -> `2.27 ms`), **`0.74×` -> `10.99×`** vs R `survival::survreg` on Weibull AFT (`N=10k, p=8`), and **`5.2×–5.7×`** Python AFT speedups (`22.3×–86.4×` vs `lifelines`).
+- **Safe Portable SIMD Statistics, $O(n)$ Levene &amp; Radix `adjust_pvalues` (`so-stats`):**
+  - Added a V12-safe 2-pass Block-256 `with_fma` variance/SSE fast path with fused finiteness checks and Sterbenz-equilibrated fallback (**`12.69×`** `t_test_ind` speedup, `0.83×` -> **`10.55×`** vs `scipy`).
+  - Rewrote `levene_test` with $O(n)$ R7 `select_nth_unstable_by` median, power-of-two equilibration, and streaming deviation ANOVA (**`7.92×`** speedup, `0.56×` -> **`4.40×`** vs `scipy`).
+  - Added $O(m)$ no-sort fast paths for `Bonferroni`/`Sidak` and safe `#![forbid(unsafe_code)]` 8-bit LSD radix sort for `adjust_pvalues` (**`1.70×`** speedup, `0.86×` -> **`1.42×`** vs `scipy`, `0.0` error).
+- **Zero-Allocation Composable Inference, Cluster-Gram OLS Bootstrap &amp; Parallel LOWESS (`so-infer`, `so-reg`):**
+  - Eliminated temporary allocations in `Estimate::weighted_mean` via 4-lane compensated `Dot2` + Ogita–Rump–Oishi certification (**`2.68×`** Rust / **`4.05×`** Python speedup, `0.65×` -> **`2.68×`** vs `statsmodels`).
+  - Added $O(G)$ cluster multiplicity draws in `ResamplingPlan` and power-of-two equilibrated per-cluster Gram Cholesky + $O(G p^3)$ LOCO jackknife deltas (with `>75%` energy downdate guard and QR fallback) in `OlsModel` (**`10.38×`** 4T / **`39.55×`** 1T speedup, `0.11×` -> **`1.09×`** vs `numpy`, `2.78e-17` error).
+  - Upgraded `lowess` and `utils::median` with $O(n)$ overflow-safe selection median, Sterbenz-anchored single-pass `with_simd` local-linear regression, and deterministic (`0-ULP` `1T == 4T`) Rayon block parallelism (**`21.71×`** 4T / **`7.18×`** 1T speedup, **`141.52×`** vs `statsmodels`).
+
+### Fixed
+
+- **Python Benchmark Harness Suites (`benches/`, GH `#20`):** Fixed dict/handle attribute access in `bench_rivals_gaps.py` and suppressed stray `pyfixest` stdout / standardized `{"results": [...]}` JSON output in `bench_wave_a2.py`, `bench_wave_a3.py`, and `bench_wave_a4.py` (`9/9` suites, `0` failures under `tools/run_benchmarks.py --layer py`).
+- **Windows Benchmarks Archive:** Added Windows hardware metadata collection to `tools/run_benchmarks.py` and archived full 3-surface `v0.8.0` Windows `x86_64` (`4T` &amp; `1T`) reports and raw JSON datasets under `docs/benchmarks/`.
+
 ## [0.8.0] - 2026-12-28
 
 > **Benchmark Provenance:** All `0.8.0` speedups and latencies reported below were measured on `Intel Core Ultra 9 285H` (16-core hybrid P/E/LP-E, runtime AVX2+FMA dispatch), `30 GiB RAM`, `Linux 7.0.0 x86_64`, `rustc 1.100.0 (0ef1bc386 2026-11-09)`, Python `3.12.12` (`benches/` `uv` oracle env), portable `--release` (`lto = "thin"`, zero `-C target-cpu=native`), symmetric `1T`/`4T` thread budgets (`CARGO_BUILD_JOBS=4 RAYON_NUM_THREADS=4`), on a quiet host.
