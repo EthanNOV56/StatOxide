@@ -1,7 +1,9 @@
 //! Pure-Rust multivariate analysis, dimension reduction, exploratory factor analysis,
 //! lavaan-style Structural Equation Modeling (SEM), multivariate inference, Gaussian mixture
 //! models, high-dimensional covariance/precision estimation, elliptical/Archimedean/vine copulas,
-//! and extreme value theory (EVT) for StatOxide.
+//! extreme value theory (EVT), Aitchison compositional data analysis (CoDA), latent class/profile
+//! analysis (LCA/LPA), correspondence analysis (CA/MCA), and multidimensional scaling (MDS)
+//! for StatOxide.
 //!
 //! `so-multivar` sits in the `domain` tier and builds strictly on StatOxide `kernel` crates
 //! (`so-core`, `so-special`, `so-linalg`, `so-dist`, `so-optim`) plus whitelisted `so-stats`,
@@ -23,11 +25,15 @@
     )
 )]
 
+pub mod coda;
 pub mod copula;
+pub mod correspondence;
 pub mod evt;
 pub mod ica;
 pub mod inference;
 pub mod irt;
+pub mod latent_class;
+pub mod mds;
 pub mod pca;
 pub mod pls;
 pub mod polychoric;
@@ -35,10 +41,17 @@ pub mod sem;
 pub mod sem_ext;
 pub(crate) mod utils;
 
+pub use coda::{
+    CompositionalPredictorFit, CompositionalRegressionFit, IlrBasis, aitchison_center,
+    aitchison_distance, alr, closure, clr, compositional_predictor_regression,
+    compositional_regression, ilr, ilr_basis_matrix, inv_alr, inv_clr, inv_ilr,
+    replace_zeros_multiplicative, variation_matrix,
+};
 pub use copula::{
     BivariateCopula, BivariateCopulaFamily, GaussianCopula, StudentTCopula, VineCopula,
     VineCriterion, VineStructure, pseudo_observations,
 };
+pub use correspondence::{CaFit, CorrespondenceAnalysis, McaFit, McaMethod};
 pub use evt::{
     EvtMethod, GevFit, GpdFit, MeanResidualLifePoint, ReturnLevelResult, TailIndexEstimate,
     hill_estimator, mean_residual_life, pickands_estimator,
@@ -58,6 +71,11 @@ pub use irt::{
     MirtAlgorithm, MirtConfig, MirtFit, MirtItemParams, MirtModel, PersonScoreResult, lr_dif,
     mantel_haenszel_dif,
 };
+pub use latent_class::{
+    BlrtResult, LcaConfig, LcaConfigBuilder, LcaFit, LcaModel, LpaConfig, LpaConfigBuilder,
+    LpaCovProfile, LpaFit, LpaModel,
+};
+pub use mds::{Mds, MdsConfig, MdsConfigBuilder, MdsFit, MdsMethod, MdsTieHandling};
 pub use pca::{
     CanonicalTest, Cca, FactorAnalysis, FactorAnalysisConfig, FactorMethod, FactorRotation,
     FactorScoreMethod, Pca, PcaConfig, ProbabilisticPca, RandomizedPca, SparsePca,

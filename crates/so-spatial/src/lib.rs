@@ -26,6 +26,9 @@
 //!   (`Spherical`, `Exponential`, `Gaussian`, `Matern { nu }`), [`OrdinaryKriging`],
 //!   [`UniversalKriging`] (with exact Dubrule LOO-CV shortcut), and 2D triangular-mesh
 //!   [`FemSpdeMatern`] GMRF inference.
+//! - [`point_process`]: 2D spatial point pattern [`ripley_k`], Besag [`ripley_l`],
+//!   unbiased `divisor = "d"` [`pair_correlation_g`], [`EdgeCorrection`], [`RectWindow`],
+//!   and Rayon-parallel CSR simulation envelopes with MAD and DCLF tests ([`csr_envelope`]).
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -47,6 +50,7 @@ pub mod esda;
 pub mod geostat;
 pub mod gwr;
 pub mod logdet;
+pub mod point_process;
 pub(crate) mod serde_util;
 pub mod weights;
 
@@ -72,4 +76,9 @@ pub use gwr::{
     GwrSigmaMode, MgwrConfig, MgwrConfigBuilder, MgwrConvergence, MgwrFit, MgwrModel,
 };
 pub use logdet::{LogDetMethod, LogDetResult, spatial_log_det};
+pub use point_process::{
+    CsrEnvelopeConfig, CsrEnvelopeResult, CsrEnvelopeSummary, CsrProcessKind, EdgeCorrection,
+    PairCorrelationResult, RectWindow, RipleyKResult, RipleyLResult, csr_envelope,
+    pair_correlation_g, ripley_k, ripley_l,
+};
 pub use weights::{Contiguity, IslandPolicy, KnnSymmetry, SpatialWeights, WeightStyle};

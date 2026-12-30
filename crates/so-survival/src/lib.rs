@@ -40,6 +40,10 @@
 //!   Aalen Additive Hazard Regression ([`AalenAdditiveModel`]).
 //! - [`interval`]: Turnbull NPMLE for interval-, left-, and right-censored survival data
 //!   ([`TurnbullNpmle`]) via hybrid EM-ICM active-set optimization.
+//! - [`multistate`]: Arbitrary-graph [`MultiStateModel`] (matrix-product Aalen–Johansen
+//!   transition probabilities, recursive Greenwood covariance, exact backward RMST variance,
+//!   and Markov Cox regression), [`RecurrentEventModel`] (`AndersenGill`, `PwpTotalTime`,
+//!   `PwpGapTime`, `WlwMarginal`), and [`mcf_nelson_aalen`] / [`mcf_ghosh_lin`].
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -64,6 +68,7 @@ pub mod cure;
 pub mod frailty;
 pub mod interval;
 pub mod metrics;
+pub mod multistate;
 pub mod nonparametric;
 pub mod rsf;
 pub mod tests_surv;
@@ -94,6 +99,12 @@ pub use interval::{TurnbullConfig, TurnbullFit, TurnbullInterval, TurnbullNpmle}
 pub use metrics::{
     ConcordanceResult, concordance_index, concordance_index_details, integrated_brier_score,
     ipcw_brier_score, time_dependent_auc, uno_c_index,
+};
+pub use multistate::{
+    McfResult, MultiStateAjFit, MultiStateCoxConfig, MultiStateCoxFit, MultiStateEpisode,
+    MultiStateModel, MultiStateRmstResult, RecurrentConfig, RecurrentEventFit, RecurrentEventModel,
+    RecurrentMethod, StateOccupationResult, TransitionCovariateMode, TransitionCoxEntry,
+    TransitionGraph, mcf_ghosh_lin, mcf_nelson_aalen,
 };
 pub use nonparametric::{
     FlemingHarrington, FlemingHarringtonFit, KaplanMeier, KaplanMeierFit, KmCiMethod, LifeTableRow,

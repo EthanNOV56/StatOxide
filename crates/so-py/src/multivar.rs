@@ -11,30 +11,43 @@
 
 use std::collections::BTreeMap;
 
-use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray3, PyUntypedArrayMethods};
+use numpy::{
+    PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray2, PyReadonlyArray3,
+    PyUntypedArrayMethods,
+};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyIterator, PyList};
-use so_core::{CoefficientRow, ColumnView, ConfInt, MissingPolicy, SoRng, SummaryTable, Table};
+use so_core::{
+    CoefficientRow, ColumnView, ConfInt, ConfigBuilder, MissingPolicy, SoRng, SummaryTable, Table,
+};
 use so_linalg::{Mat, validate_finite_mat};
 use so_multivar::{
-    BivariateCopula, BivariateCopulaFamily, BoxMResult, CanonicalTest, Cca, DifType, EtsDifFlag,
-    EvtMethod, FactorAnalysis, FactorAnalysisConfig, FactorMethod, FactorRotation,
+    BivariateCopula, BivariateCopulaFamily, BlrtResult, BoxMResult, CaFit, CanonicalTest, Cca,
+    CompositionalPredictorFit, CompositionalRegressionFit, CorrespondenceAnalysis, DifType,
+    EtsDifFlag, EvtMethod, FactorAnalysis, FactorAnalysisConfig, FactorMethod, FactorRotation,
     FactorScoreMethod, FastIca, FastIcaConfig, FimlSemFit, GaussianCopula, GaussianMixture, GevFit,
     GmmConfig, GmmCovType, GpdFit, GraphicalLassoResult, HenzeZirklerResult, HotellingResult,
-    IcaAlgorithm, IcaFun, ItemFitSChi2, ItemType, LdaModel, LowOverlapPolicy,
-    LowRankLedoitWolfResult, LrDifRow, M2FitResult, ManovaResult, ManovaStat, MantelHaenszelDifRow,
-    MardiaTestResult, MeanResidualLifePoint, MirtAlgorithm, MirtConfig, MirtFit, MirtItemParams,
-    MirtModel, Pca, PcaConfig, PersonScoreResult, PlsRegression, PolychoricMatrixResult,
-    PolychoricResult, PolyserialResult, ProbabilisticPca, QdaModel, RandomizedPca,
-    ReturnLevelResult, SemConfig, SemEstimator, SemFit, SemMissing, SemModel, SemModelSpec,
-    SemOperator, SemSeKind, ShrinkageCovResult, SparsePca, StudentTCopula, TailIndexEstimate,
-    VineCopula, VineCriterion, VineStructure, WlsmvSemFit,
-    bivariate_normal_cdf as core_bivariate_normal_cdf, fit_fiml as core_fit_fiml,
-    fit_wlsmv as core_fit_wlsmv, lr_dif as core_lr_dif,
-    mantel_haenszel_dif as core_mantel_haenszel_dif, polychoric_corr as core_polychoric_corr,
-    polychoric_matrix as core_polychoric_matrix, polychoric_matrix_from_mat,
-    polyserial_corr as core_polyserial_corr, tetrachoric_corr as core_tetrachoric_corr,
+    IcaAlgorithm, IcaFun, IlrBasis, ItemFitSChi2, ItemType, LcaConfig, LcaFit, LcaModel, LdaModel,
+    LowOverlapPolicy, LowRankLedoitWolfResult, LpaConfig, LpaCovProfile, LpaFit, LpaModel,
+    LrDifRow, M2FitResult, ManovaResult, ManovaStat, MantelHaenszelDifRow, MardiaTestResult,
+    McaFit, McaMethod, Mds, MdsConfig, MdsFit, MdsMethod, MdsTieHandling, MeanResidualLifePoint,
+    MirtAlgorithm, MirtConfig, MirtFit, MirtItemParams, MirtModel, Pca, PcaConfig,
+    PersonScoreResult, PlsRegression, PolychoricMatrixResult, PolychoricResult, PolyserialResult,
+    ProbabilisticPca, QdaModel, RandomizedPca, ReturnLevelResult, SemConfig, SemEstimator, SemFit,
+    SemMissing, SemModel, SemModelSpec, SemOperator, SemSeKind, ShrinkageCovResult, SparsePca,
+    StudentTCopula, TailIndexEstimate, VineCopula, VineCriterion, VineStructure, WlsmvSemFit,
+    aitchison_center as core_aitchison_center, aitchison_distance as core_aitchison_distance,
+    alr as core_alr, bivariate_normal_cdf as core_bivariate_normal_cdf, closure as core_closure,
+    clr as core_clr, compositional_predictor_regression as core_compositional_predictor_regression,
+    compositional_regression as core_compositional_regression, fit_fiml as core_fit_fiml,
+    fit_wlsmv as core_fit_wlsmv, ilr as core_ilr, ilr_basis_matrix as core_ilr_basis_matrix,
+    inv_alr as core_inv_alr, inv_clr as core_inv_clr, inv_ilr as core_inv_ilr,
+    lr_dif as core_lr_dif, mantel_haenszel_dif as core_mantel_haenszel_dif,
+    polychoric_corr as core_polychoric_corr, polychoric_matrix as core_polychoric_matrix,
+    polychoric_matrix_from_mat, polyserial_corr as core_polyserial_corr,
+    replace_zeros_multiplicative as core_replace_zeros_multiplicative,
+    tetrachoric_corr as core_tetrachoric_corr, variation_matrix as core_variation_matrix,
 };
 
 use crate::arrow_bridge::extract_table;
@@ -45,11 +58,11 @@ use crate::numpy_bridge::{
 };
 use crate::result_common::{
     PyReadonlyMapping, PySummaryTable, build_normal_summary_table, compute_confint_matrix,
-    dict_to_pandas, dict_to_polars, extract_f64_no_bool_py, extract_opt_f64_no_bool_py,
-    extract_opt_usize_no_bool_py, extract_u64_no_bool_py, extract_usize_no_bool_py,
-    extract_usize_vec_no_bool, mapping_contains, mapping_get, mapping_getitem, mapping_items,
-    mapping_iter, mapping_keys, mapping_len, mapping_values, parse_opt_missing_policy,
-    weight_kind_label,
+    dict_to_pandas, dict_to_polars, extract_array1_f64_no_bool, extract_design_2d_no_bool,
+    extract_f64_no_bool_py, extract_opt_f64_no_bool_py, extract_opt_usize_no_bool_py,
+    extract_u64_no_bool_py, extract_usize_no_bool_py, extract_usize_vec_no_bool, is_py_or_np_bool,
+    mapping_contains, mapping_get, mapping_getitem, mapping_items, mapping_iter, mapping_keys,
+    mapping_len, mapping_values, parse_opt_missing_policy, reject_bool_sequence, weight_kind_label,
 };
 use crate::{parse_typed_weights, so_err_to_py};
 
@@ -5317,6 +5330,2393 @@ fn lr_dif(
 }
 
 // ============================================================================
+// Track 4 Slice 4D-2: CoDA, LCA/LPA, Correspondence Analysis (CA/MCA) & MDS
+// ============================================================================
+
+fn extract_mat2_numeric_no_bool<'py>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<Array2F64<'py>> {
+    reject_bool_sequence(obj, name)?;
+    if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, i32>>() {
+        let shape = arr.shape();
+        let view = arr.as_array();
+        let mat = Mat::from_fn(shape[0], shape[1], |i, j| f64::from(view[(i, j)]));
+        return Ok(Array2F64::Owned(mat));
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, u32>>() {
+        let shape = arr.shape();
+        let view = arr.as_array();
+        let mat = Mat::from_fn(shape[0], shape[1], |i, j| f64::from(view[(i, j)]));
+        return Ok(Array2F64::Owned(mat));
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, u64>>() {
+        let shape = arr.shape();
+        let view = arr.as_array();
+        let mat = Mat::from_fn(shape[0], shape[1], |i, j| view[(i, j)] as f64);
+        return Ok(Array2F64::Owned(mat));
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, usize>>() {
+        let shape = arr.shape();
+        let view = arr.as_array();
+        let mat = Mat::from_fn(shape[0], shape[1], |i, j| view[(i, j)] as f64);
+        return Ok(Array2F64::Owned(mat));
+    }
+    extract_design_2d_no_bool(obj, name)
+}
+
+fn extract_sbp_i8(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<i8>>> {
+    reject_bool_sequence(obj, "sbp")?;
+    if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, i8>>() {
+        let shape = arr.shape();
+        let view = arr.as_array();
+        let mut rows = Vec::with_capacity(shape[0]);
+        for i in 0..shape[0] {
+            let mut row = Vec::with_capacity(shape[1]);
+            for j in 0..shape[1] {
+                row.push(view[(i, j)]);
+            }
+            rows.push(row);
+        }
+        return Ok(rows);
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, i32>>() {
+        let shape = arr.shape();
+        let view = arr.as_array();
+        let mut rows = Vec::with_capacity(shape[0]);
+        for i in 0..shape[0] {
+            let mut row = Vec::with_capacity(shape[1]);
+            for j in 0..shape[1] {
+                let v = i8::try_from(view[(i, j)]).map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "sbp entry {} at ({i}, {j}) out of i8 range",
+                        view[(i, j)]
+                    ))
+                })?;
+                row.push(v);
+            }
+            rows.push(row);
+        }
+        return Ok(rows);
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, i64>>() {
+        let shape = arr.shape();
+        let view = arr.as_array();
+        let mut rows = Vec::with_capacity(shape[0]);
+        for i in 0..shape[0] {
+            let mut row = Vec::with_capacity(shape[1]);
+            for j in 0..shape[1] {
+                let v = i8::try_from(view[(i, j)]).map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "sbp entry {} at ({i}, {j}) out of i8 range",
+                        view[(i, j)]
+                    ))
+                })?;
+                row.push(v);
+            }
+            rows.push(row);
+        }
+        return Ok(rows);
+    }
+    let outer = obj.try_iter().map_err(|_| {
+        PyTypeError::new_err("sbp must be a 2D integer matrix with entries in {-1, 0, +1}")
+    })?;
+    let mut rows = Vec::new();
+    for (i, row_res) in outer.enumerate() {
+        let row_obj = row_res?;
+        if is_py_or_np_bool(&row_obj) {
+            return Err(PyTypeError::new_err(
+                "sbp elements must be integers in {-1, 0, +1}, not bool",
+            ));
+        }
+        let inner = row_obj.try_iter().map_err(|_| {
+            PyTypeError::new_err(format!("sbp row {i} must be a 1D sequence of integers"))
+        })?;
+        let mut row = Vec::new();
+        for (j, cell_res) in inner.enumerate() {
+            let cell = cell_res?;
+            if is_py_or_np_bool(&cell) {
+                return Err(PyTypeError::new_err(format!(
+                    "sbp entry at ({i}, {j}) must be an integer, not bool"
+                )));
+            }
+            let val = cell.extract::<i64>().map_err(|_| {
+                PyTypeError::new_err(format!(
+                    "sbp entry at ({i}, {j}) must be an integer in {{-1, 0, +1}}"
+                ))
+            })?;
+            let code = i8::try_from(val).map_err(|_| {
+                PyValueError::new_err(format!("sbp entry {val} at ({i}, {j}) out of i8 range"))
+            })?;
+            row.push(code);
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+fn parse_ilr_basis(basis: &str, sbp: Option<&Bound<'_, PyAny>>) -> PyResult<IlrBasis> {
+    let has_sbp = sbp.is_some_and(|o| !o.is_none());
+    match basis.to_ascii_lowercase().as_str() {
+        "helmert" | "default" => {
+            if has_sbp {
+                return Err(PyValueError::new_err(
+                    "sbp must be None when basis='helmert'; pass basis='sbp' for a custom SBP matrix",
+                ));
+            }
+            Ok(IlrBasis::Helmert)
+        }
+        "sbp" | "custom" => {
+            let Some(obj) = sbp.filter(|o| !o.is_none()) else {
+                return Err(PyValueError::new_err(
+                    "basis='sbp' requires a 2D `sbp` sign matrix with entries in {-1, 0, +1}",
+                ));
+            };
+            Ok(IlrBasis::Sbp(extract_sbp_i8(obj)?))
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid ILR basis `{other}` (expected 'helmert' or 'sbp')"
+        ))),
+    }
+}
+
+fn ilr_basis_label(basis: &IlrBasis) -> &'static str {
+    match basis {
+        IlrBasis::Helmert => "helmert",
+        IlrBasis::Sbp(_) => "sbp",
+    }
+}
+
+fn parse_lpa_cov_profile(name: &str) -> PyResult<LpaCovProfile> {
+    match name.to_ascii_lowercase().as_str() {
+        "equal_diag" | "equal-diag" | "eei" | "model1" => Ok(LpaCovProfile::EqualDiag),
+        "free_diag" | "free-diag" | "vvi" | "model2" => Ok(LpaCovProfile::FreeDiag),
+        "equal_full" | "equal-full" | "eee" | "model3" => Ok(LpaCovProfile::EqualFull),
+        "free_full" | "free-full" | "vvv" | "model6" => Ok(LpaCovProfile::FreeFull),
+        other => Err(PyValueError::new_err(format!(
+            "invalid LPA covariance profile `{other}` (expected 'equal_diag', 'free_diag', 'equal_full', or 'free_full')"
+        ))),
+    }
+}
+
+fn lpa_cov_profile_label(profile: LpaCovProfile) -> &'static str {
+    match profile {
+        LpaCovProfile::EqualDiag => "equal_diag",
+        LpaCovProfile::FreeDiag => "free_diag",
+        LpaCovProfile::EqualFull => "equal_full",
+        LpaCovProfile::FreeFull => "free_full",
+    }
+}
+
+fn parse_mca_method(name: &str) -> PyResult<McaMethod> {
+    match name.to_ascii_lowercase().as_str() {
+        "indicator" => Ok(McaMethod::Indicator),
+        "burt" => Ok(McaMethod::Burt),
+        other => Err(PyValueError::new_err(format!(
+            "invalid MCA method `{other}` (expected 'indicator' or 'burt')"
+        ))),
+    }
+}
+
+fn mca_method_label(method: McaMethod) -> &'static str {
+    match method {
+        McaMethod::Indicator => "indicator",
+        McaMethod::Burt => "burt",
+    }
+}
+
+fn parse_mds_method(name: &str) -> PyResult<MdsMethod> {
+    match name.to_ascii_lowercase().as_str() {
+        "classical" | "torgerson" | "cmdscale" => Ok(MdsMethod::Classical),
+        "metric_smacof" | "metric-smacof" | "metric" | "smacof" => Ok(MdsMethod::MetricSmacof),
+        "non_metric_smacof" | "non-metric-smacof" | "nonmetric_smacof" | "non_metric"
+        | "non-metric" | "nonmetric" | "ordinal" => Ok(MdsMethod::NonMetricSmacof),
+        other => Err(PyValueError::new_err(format!(
+            "invalid MDS method `{other}` (expected 'classical', 'metric_smacof', or 'non_metric_smacof')"
+        ))),
+    }
+}
+
+fn mds_method_label(method: MdsMethod) -> &'static str {
+    match method {
+        MdsMethod::Classical => "classical",
+        MdsMethod::MetricSmacof => "metric_smacof",
+        MdsMethod::NonMetricSmacof => "non_metric_smacof",
+    }
+}
+
+fn parse_mds_tie_handling(name: &str) -> PyResult<MdsTieHandling> {
+    match name.to_ascii_lowercase().as_str() {
+        "primary" => Ok(MdsTieHandling::Primary),
+        "secondary" => Ok(MdsTieHandling::Secondary),
+        other => Err(PyValueError::new_err(format!(
+            "invalid MDS tie_handling `{other}` (expected 'primary' or 'secondary')"
+        ))),
+    }
+}
+
+// ---- CoDA Frozen Rich Result Handles & Functions ----
+
+const CODA_REG_KEYS: &[&str] = &[
+    "n_obs",
+    "n_parts",
+    "n_predictors",
+    "basis",
+    "kappa",
+    "ilr_coef",
+    "clr_coef",
+    "fitted_comp",
+    "residuals_ilr",
+    "r_squared_aitchison",
+    "sse_aitchison",
+    "sst_aitchison",
+];
+
+/// Frozen simplex-response compositional regression result handle returned by
+/// `fit_compositional_regression`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "CompositionalRegressionResult",
+    module = "statoxide.multivar"
+)]
+struct PyCompositionalRegressionResult {
+    fit: CompositionalRegressionFit,
+}
+
+impl PyReadonlyMapping for PyCompositionalRegressionResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(CODA_REG_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("n_obs", self.fit.n_obs)?;
+        out.set_item("n_parts", self.fit.n_parts)?;
+        out.set_item("n_predictors", self.fit.n_predictors)?;
+        out.set_item("basis", ilr_basis_label(&self.fit.basis))?;
+        out.set_item("kappa", self.fit.kappa)?;
+        out.set_item("ilr_coef", mat_to_pyarray2(py, self.fit.ilr_coef.as_ref())?)?;
+        out.set_item("clr_coef", mat_to_pyarray2(py, self.fit.clr_coef.as_ref())?)?;
+        out.set_item(
+            "fitted_comp",
+            mat_to_pyarray2(py, self.fit.fitted_comp.as_ref())?,
+        )?;
+        out.set_item(
+            "residuals_ilr",
+            mat_to_pyarray2(py, self.fit.residuals_ilr.as_ref())?,
+        )?;
+        out.set_item("r_squared_aitchison", self.fit.r_squared_aitchison)?;
+        out.set_item("sse_aitchison", self.fit.sse_aitchison)?;
+        out.set_item("sst_aitchison", self.fit.sst_aitchison)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyCompositionalRegressionResult {
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.fit.n_obs
+    }
+    #[getter]
+    fn n_parts(&self) -> usize {
+        self.fit.n_parts
+    }
+    #[getter]
+    fn n_predictors(&self) -> usize {
+        self.fit.n_predictors
+    }
+    #[getter]
+    fn basis(&self) -> &'static str {
+        ilr_basis_label(&self.fit.basis)
+    }
+    #[getter]
+    fn kappa(&self) -> f64 {
+        self.fit.kappa
+    }
+    #[getter]
+    fn ilr_coef<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.ilr_coef.as_ref())
+    }
+    #[getter]
+    fn clr_coef<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.clr_coef.as_ref())
+    }
+    #[getter]
+    fn fitted_comp<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.fitted_comp.as_ref())
+    }
+    #[getter]
+    fn residuals_ilr<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.residuals_ilr.as_ref())
+    }
+    #[getter]
+    fn r_squared_aitchison(&self) -> f64 {
+        self.fit.r_squared_aitchison
+    }
+    #[getter]
+    fn sse_aitchison(&self) -> f64 {
+        self.fit.sse_aitchison
+    }
+    #[getter]
+    fn sst_aitchison(&self) -> f64 {
+        self.fit.sst_aitchison
+    }
+
+    #[pyo3(signature = (x_new,))]
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let xh = extract_mat2_numeric_no_bool(x_new, "x_new")?;
+        let xref = xh.as_mat_ref()?;
+        let pred = py.detach(|| self.fit.predict(xref)).map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, pred.as_ref())
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "CompositionalRegressionResult(n_obs={}, n_parts={}, n_predictors={}, r_squared_aitchison={:.4})",
+            self.fit.n_obs, self.fit.n_parts, self.fit.n_predictors, self.fit.r_squared_aitchison
+        )
+    }
+}
+
+const CODA_PRED_KEYS: &[&str] = &[
+    "n_obs",
+    "n_parts",
+    "df_resid",
+    "basis",
+    "intercept",
+    "intercept_se",
+    "intercept_t",
+    "intercept_p",
+    "ilr_coef",
+    "clr_coef",
+    "clr_std_errors",
+    "clr_t_stats",
+    "clr_p_values",
+    "sigma",
+    "r_squared",
+    "adj_r_squared",
+    "f_stat",
+    "f_p_value",
+    "fitted",
+    "residuals",
+];
+
+/// Frozen real-response regression on compositional predictors handle returned by
+/// `fit_compositional_predictor_regression`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "CompositionalPredictorResult",
+    module = "statoxide.multivar"
+)]
+struct PyCompositionalPredictorResult {
+    fit: CompositionalPredictorFit,
+}
+
+impl PyReadonlyMapping for PyCompositionalPredictorResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(CODA_PRED_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("n_obs", self.fit.n_obs)?;
+        out.set_item("n_parts", self.fit.n_parts)?;
+        out.set_item("df_resid", self.fit.df_resid)?;
+        out.set_item("basis", ilr_basis_label(&self.fit.basis))?;
+        out.set_item("intercept", self.fit.intercept)?;
+        out.set_item("intercept_se", self.fit.intercept_se)?;
+        out.set_item("intercept_t", self.fit.intercept_t)?;
+        out.set_item("intercept_p", self.fit.intercept_p)?;
+        out.set_item("ilr_coef", PyArray1::from_slice(py, &self.fit.ilr_coef))?;
+        out.set_item("clr_coef", PyArray1::from_slice(py, &self.fit.clr_coef))?;
+        out.set_item(
+            "clr_std_errors",
+            PyArray1::from_slice(py, &self.fit.clr_std_errors),
+        )?;
+        out.set_item(
+            "clr_t_stats",
+            PyArray1::from_slice(py, &self.fit.clr_t_stats),
+        )?;
+        out.set_item(
+            "clr_p_values",
+            PyArray1::from_slice(py, &self.fit.clr_p_values),
+        )?;
+        out.set_item("sigma", self.fit.sigma)?;
+        out.set_item("r_squared", self.fit.r_squared)?;
+        out.set_item("adj_r_squared", self.fit.adj_r_squared)?;
+        out.set_item("f_stat", self.fit.f_stat)?;
+        out.set_item("f_p_value", self.fit.f_p_value)?;
+        out.set_item("fitted", PyArray1::from_slice(py, &self.fit.fitted))?;
+        out.set_item("residuals", PyArray1::from_slice(py, &self.fit.residuals))?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyCompositionalPredictorResult {
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.fit.n_obs
+    }
+    #[getter]
+    fn n_parts(&self) -> usize {
+        self.fit.n_parts
+    }
+    #[getter]
+    fn df_resid(&self) -> usize {
+        self.fit.df_resid
+    }
+    #[getter]
+    fn basis(&self) -> &'static str {
+        ilr_basis_label(&self.fit.basis)
+    }
+    #[getter]
+    fn intercept(&self) -> f64 {
+        self.fit.intercept
+    }
+    #[getter]
+    fn intercept_se(&self) -> f64 {
+        self.fit.intercept_se
+    }
+    #[getter]
+    fn intercept_t(&self) -> f64 {
+        self.fit.intercept_t
+    }
+    #[getter]
+    fn intercept_p(&self) -> f64 {
+        self.fit.intercept_p
+    }
+    #[getter]
+    fn ilr_coef<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.ilr_coef)
+    }
+    #[getter]
+    fn clr_coef<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.clr_coef)
+    }
+    #[getter]
+    fn clr_std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.clr_std_errors)
+    }
+    #[getter]
+    fn clr_t_stats<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.clr_t_stats)
+    }
+    #[getter]
+    fn clr_p_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.clr_p_values)
+    }
+    #[getter]
+    fn sigma(&self) -> f64 {
+        self.fit.sigma
+    }
+    #[getter]
+    fn r_squared(&self) -> f64 {
+        self.fit.r_squared
+    }
+    #[getter]
+    fn adj_r_squared(&self) -> f64 {
+        self.fit.adj_r_squared
+    }
+    #[getter]
+    fn f_stat(&self) -> f64 {
+        self.fit.f_stat
+    }
+    #[getter]
+    fn f_p_value(&self) -> f64 {
+        self.fit.f_p_value
+    }
+    #[getter]
+    fn fitted<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.fitted)
+    }
+    #[getter]
+    fn residuals<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.residuals)
+    }
+
+    #[pyo3(signature = (x_comp_new,))]
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_comp_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = extract_mat2_numeric_no_bool(x_comp_new, "x_comp_new")?;
+        let xref = xh.as_mat_ref()?;
+        let pred = py.detach(|| self.fit.predict(xref)).map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, pred))
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "CompositionalPredictorResult(n_obs={}, n_parts={}, r_squared={:.4}, sigma={:.4})",
+            self.fit.n_obs, self.fit.n_parts, self.fit.r_squared, self.fit.sigma
+        )
+    }
+}
+
+/// Close each row of a non-negative compositional matrix to constant sum `kappa > 0`.
+#[pyfunction]
+#[pyo3(signature = (x, kappa = 1.0))]
+fn closure<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] kappa: f64,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let xh = extract_mat2_numeric_no_bool(x, "x")?;
+    let xref = xh.as_mat_ref()?;
+    let res = py
+        .detach(|| core_closure(xref, kappa))
+        .map_err(so_err_to_py)?;
+    mat_to_pyarray2(py, res.as_ref())
+}
+
+/// Martín-Fernández et al. (2003) multiplicative zero replacement on the `kappa`-simplex.
+#[pyfunction]
+#[pyo3(signature = (x, detection_limits, kappa = 1.0))]
+fn replace_zeros_multiplicative<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    detection_limits: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] kappa: f64,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let xh = extract_mat2_numeric_no_bool(x, "x")?;
+    let xref = xh.as_mat_ref()?;
+    let dlh = extract_array1_f64_no_bool(detection_limits, "detection_limits")?;
+    let dl = dlh.as_slice()?;
+    let res = py
+        .detach(|| core_replace_zeros_multiplicative(xref, dl, kappa))
+        .map_err(so_err_to_py)?;
+    mat_to_pyarray2(py, res.as_ref())
+}
+
+/// Centered log-ratio transform (`clr`).
+#[pyfunction]
+#[pyo3(signature = (x,))]
+fn clr<'py>(py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let xh = extract_mat2_numeric_no_bool(x, "x")?;
+    let xref = xh.as_mat_ref()?;
+    let res = py.detach(|| core_clr(xref)).map_err(so_err_to_py)?;
+    mat_to_pyarray2(py, res.as_ref())
+}
+
+/// Inverse centered log-ratio transform (`inv_clr`) onto the `kappa`-simplex.
+#[pyfunction]
+#[pyo3(signature = (z, kappa = 1.0))]
+fn inv_clr<'py>(
+    py: Python<'py>,
+    z: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] kappa: f64,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let zh = extract_mat2_numeric_no_bool(z, "z")?;
+    let zref = zh.as_mat_ref()?;
+    let res = py
+        .detach(|| core_inv_clr(zref, kappa))
+        .map_err(so_err_to_py)?;
+    mat_to_pyarray2(py, res.as_ref())
+}
+
+/// Additive log-ratio transform (`alr`), defaulting to `ref_idx = D - 1`.
+#[pyfunction]
+#[pyo3(signature = (x, ref_idx = None))]
+fn alr<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] ref_idx: Option<usize>,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let xh = extract_mat2_numeric_no_bool(x, "x")?;
+    let xref = xh.as_mat_ref()?;
+    let res = py
+        .detach(|| core_alr(xref, ref_idx))
+        .map_err(so_err_to_py)?;
+    mat_to_pyarray2(py, res.as_ref())
+}
+
+/// Inverse additive log-ratio transform (`inv_alr`) onto the `kappa`-simplex.
+#[pyfunction]
+#[pyo3(signature = (y, ref_idx = None, kappa = 1.0))]
+fn inv_alr<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] ref_idx: Option<usize>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] kappa: f64,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let yh = extract_mat2_numeric_no_bool(y, "y")?;
+    let yref = yh.as_mat_ref()?;
+    let res = py
+        .detach(|| core_inv_alr(yref, ref_idx, kappa))
+        .map_err(so_err_to_py)?;
+    mat_to_pyarray2(py, res.as_ref())
+}
+
+/// Construct and validate the `(D - 1, D)` orthonormal ILR contrast matrix `Psi`.
+#[pyfunction]
+#[pyo3(signature = (d, basis = "helmert", sbp = None))]
+fn ilr_basis_matrix<'py>(
+    py: Python<'py>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] d: usize,
+    basis: &str,
+    sbp: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let ilr_basis = parse_ilr_basis(basis, sbp)?;
+    let psi = py
+        .detach(|| core_ilr_basis_matrix(d, &ilr_basis))
+        .map_err(so_err_to_py)?;
+    mat_to_pyarray2(py, psi.as_ref())
+}
+
+/// Isometric log-ratio transform (`ilr`) with `"helmert"` or custom `"sbp"` contrast basis.
+#[pyfunction]
+#[pyo3(signature = (x, basis = "helmert", sbp = None))]
+fn ilr<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    basis: &str,
+    sbp: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let xh = extract_mat2_numeric_no_bool(x, "x")?;
+    let xref = xh.as_mat_ref()?;
+    let ilr_basis = parse_ilr_basis(basis, sbp)?;
+    let res = py
+        .detach(|| core_ilr(xref, &ilr_basis))
+        .map_err(so_err_to_py)?;
+    mat_to_pyarray2(py, res.as_ref())
+}
+
+/// Inverse isometric log-ratio transform (`inv_ilr`) onto the `kappa`-simplex.
+#[pyfunction]
+#[pyo3(signature = (v, basis = "helmert", sbp = None, kappa = 1.0))]
+fn inv_ilr<'py>(
+    py: Python<'py>,
+    v: &Bound<'py, PyAny>,
+    basis: &str,
+    sbp: Option<&Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] kappa: f64,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let vh = extract_mat2_numeric_no_bool(v, "v")?;
+    let vref = vh.as_mat_ref()?;
+    let ilr_basis = parse_ilr_basis(basis, sbp)?;
+    let res = py
+        .detach(|| core_inv_ilr(vref, &ilr_basis, kappa))
+        .map_err(so_err_to_py)?;
+    mat_to_pyarray2(py, res.as_ref())
+}
+
+/// Exact Aitchison distance between two strictly positive compositions `x` and `y`.
+#[pyfunction]
+#[pyo3(signature = (x, y))]
+fn aitchison_distance(py: Python<'_>, x: &Bound<'_, PyAny>, y: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let xh = extract_array1_f64_no_bool(x, "x")?;
+    let yh = extract_array1_f64_no_bool(y, "y")?;
+    let xs = xh.as_slice()?;
+    let ys = yh.as_slice()?;
+    py.detach(|| core_aitchison_distance(xs, ys))
+        .map_err(so_err_to_py)
+}
+
+/// Aitchison geometric center (closed geometric mean) on the `kappa`-simplex.
+#[pyfunction]
+#[pyo3(signature = (x, kappa = 1.0))]
+fn aitchison_center<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] kappa: f64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let xh = extract_mat2_numeric_no_bool(x, "x")?;
+    let xref = xh.as_mat_ref()?;
+    let res = py
+        .detach(|| core_aitchison_center(xref, kappa))
+        .map_err(so_err_to_py)?;
+    Ok(vec_f64_to_pyarray1(py, res))
+}
+
+/// Aitchison variation matrix `T_{jk} = Var(ln(x_j / x_k))` (ddof = 1).
+#[pyfunction]
+#[pyo3(signature = (x,))]
+fn variation_matrix<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let xh = extract_mat2_numeric_no_bool(x, "x")?;
+    let xref = xh.as_mat_ref()?;
+    let res = py
+        .detach(|| core_variation_matrix(xref))
+        .map_err(so_err_to_py)?;
+    mat_to_pyarray2(py, res.as_ref())
+}
+
+/// Fit simplex-response compositional regression `ilr(Y) = [1, X] B + E`.
+#[pyfunction]
+#[pyo3(signature = (y_comp, x, basis = "helmert", sbp = None, kappa = 1.0))]
+fn fit_compositional_regression(
+    py: Python<'_>,
+    y_comp: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    basis: &str,
+    sbp: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] kappa: f64,
+) -> PyResult<PyCompositionalRegressionResult> {
+    let yh = extract_mat2_numeric_no_bool(y_comp, "y_comp")?;
+    let xh = extract_mat2_numeric_no_bool(x, "x")?;
+    let yref = yh.as_mat_ref()?;
+    let xref = xh.as_mat_ref()?;
+    let ilr_basis = parse_ilr_basis(basis, sbp)?;
+    let fit = py
+        .detach(|| core_compositional_regression(yref, xref, &ilr_basis, kappa))
+        .map_err(so_err_to_py)?;
+    Ok(PyCompositionalRegressionResult { fit })
+}
+
+/// Fit real-response regression on compositional predictors `y = alpha + ilr(X) gamma + eps`.
+#[pyfunction]
+#[pyo3(signature = (y, x_comp, basis = "helmert", sbp = None))]
+fn fit_compositional_predictor_regression(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    x_comp: &Bound<'_, PyAny>,
+    basis: &str,
+    sbp: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyCompositionalPredictorResult> {
+    let yh = extract_array1_f64_no_bool(y, "y")?;
+    let xh = extract_mat2_numeric_no_bool(x_comp, "x_comp")?;
+    let yslice = yh.as_slice()?;
+    let xref = xh.as_mat_ref()?;
+    let ilr_basis = parse_ilr_basis(basis, sbp)?;
+    let fit = py
+        .detach(|| core_compositional_predictor_regression(yslice, xref, &ilr_basis))
+        .map_err(so_err_to_py)?;
+    Ok(PyCompositionalPredictorResult { fit })
+}
+
+// ---- Latent Class Analysis (`LcaResult`), Latent Profile Analysis (`LpaResult`) & BLRT ----
+
+const BLRT_RESULT_KEYS: &[&str] = &[
+    "c_null",
+    "c_alt",
+    "ll_null",
+    "ll_alt",
+    "lr_stat",
+    "p_value",
+    "n_boot",
+    "boot_lr_stats",
+    "test_name",
+];
+
+/// Frozen Parametric Bootstrap Likelihood Ratio Test (BLRT) handle returned by
+/// `lca_blrt` and `lpa_blrt`.
+#[pyclass(frozen, mapping, name = "BlrtResult", module = "statoxide.multivar")]
+struct PyBlrtResult {
+    inner: BlrtResult,
+}
+
+impl PyReadonlyMapping for PyBlrtResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(BLRT_RESULT_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("c_null", self.inner.c_null)?;
+        out.set_item("c_alt", self.inner.c_alt)?;
+        out.set_item("ll_null", self.inner.ll_null)?;
+        out.set_item("ll_alt", self.inner.ll_alt)?;
+        out.set_item("lr_stat", self.inner.lr_stat)?;
+        out.set_item("p_value", self.inner.p_value)?;
+        out.set_item("n_boot", self.inner.n_boot)?;
+        out.set_item(
+            "boot_lr_stats",
+            PyArray1::from_slice(py, &self.inner.boot_lr_stats),
+        )?;
+        out.set_item("test_name", &self.inner.test.test_name)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyBlrtResult {
+    #[getter]
+    fn c_null(&self) -> usize {
+        self.inner.c_null
+    }
+    #[getter]
+    fn c_alt(&self) -> usize {
+        self.inner.c_alt
+    }
+    #[getter]
+    fn ll_null(&self) -> f64 {
+        self.inner.ll_null
+    }
+    #[getter]
+    fn ll_alt(&self) -> f64 {
+        self.inner.ll_alt
+    }
+    #[getter]
+    fn lr_stat(&self) -> f64 {
+        self.inner.lr_stat
+    }
+    #[getter]
+    fn p_value(&self) -> f64 {
+        self.inner.p_value
+    }
+    #[getter]
+    fn n_boot(&self) -> usize {
+        self.inner.n_boot
+    }
+    #[getter]
+    fn boot_lr_stats<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.boot_lr_stats)
+    }
+    #[getter]
+    fn test_name(&self) -> &str {
+        &self.inner.test.test_name
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "BlrtResult(c_null={}, c_alt={}, lr_stat={:.4}, p_value={:.4}, n_boot={})",
+            self.inner.c_null,
+            self.inner.c_alt,
+            self.inner.lr_stat,
+            self.inner.p_value,
+            self.inner.n_boot
+        )
+    }
+}
+
+const LCA_RESULT_KEYS: &[&str] = &[
+    "n_obs",
+    "n_items",
+    "n_classes",
+    "n_categories",
+    "class_probs",
+    "item_probs",
+    "responsibilities",
+    "predicted_class",
+    "log_likelihood",
+    "n_params",
+    "aic",
+    "bic",
+    "abic",
+    "entropy",
+    "g2_stat",
+    "pearson_chi2",
+    "df_gof",
+    "converged",
+    "iterations",
+];
+
+/// Frozen polytomous Latent Class Analysis result handle returned by `fit_lca`.
+#[pyclass(frozen, mapping, name = "LcaResult", module = "statoxide.multivar")]
+struct PyLcaResult {
+    fit: LcaFit,
+}
+
+impl PyLcaResult {
+    fn item_probs_pylist<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let list = PyList::empty(py);
+        for mat in &self.fit.item_probs {
+            list.append(mat_to_pyarray2(py, mat.as_ref())?)?;
+        }
+        Ok(list)
+    }
+}
+
+impl PyReadonlyMapping for PyLcaResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(LCA_RESULT_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("n_obs", self.fit.n_obs)?;
+        out.set_item("n_items", self.fit.n_items)?;
+        out.set_item("n_classes", self.fit.n_classes)?;
+        out.set_item(
+            "n_categories",
+            vec_usize_to_pyarray1(py, self.fit.n_categories.clone())?,
+        )?;
+        out.set_item(
+            "class_probs",
+            PyArray1::from_slice(py, &self.fit.class_probs),
+        )?;
+        out.set_item("item_probs", self.item_probs_pylist(py)?)?;
+        out.set_item(
+            "responsibilities",
+            mat_to_pyarray2(py, self.fit.responsibilities.as_ref())?,
+        )?;
+        out.set_item(
+            "predicted_class",
+            vec_usize_to_pyarray1(py, self.fit.predicted_class.clone())?,
+        )?;
+        out.set_item("log_likelihood", self.fit.log_likelihood)?;
+        out.set_item("n_params", self.fit.n_params)?;
+        out.set_item("aic", self.fit.aic)?;
+        out.set_item("bic", self.fit.bic)?;
+        out.set_item("abic", self.fit.abic)?;
+        out.set_item("entropy", self.fit.entropy)?;
+        out.set_item("g2_stat", self.fit.g2_stat)?;
+        out.set_item("pearson_chi2", self.fit.pearson_chi2)?;
+        out.set_item("df_gof", self.fit.df_gof)?;
+        out.set_item("converged", self.fit.converged)?;
+        out.set_item("iterations", self.fit.iterations)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyLcaResult {
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.fit.n_obs
+    }
+    #[getter]
+    fn n_items(&self) -> usize {
+        self.fit.n_items
+    }
+    #[getter]
+    fn n_classes(&self) -> usize {
+        self.fit.n_classes
+    }
+    #[getter]
+    fn n_categories<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.fit.n_categories.clone())
+    }
+    #[getter]
+    fn class_probs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.class_probs)
+    }
+    #[getter]
+    fn item_probs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        self.item_probs_pylist(py)
+    }
+    #[getter]
+    fn responsibilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.responsibilities.as_ref())
+    }
+    #[getter]
+    fn predicted_class<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.fit.predicted_class.clone())
+    }
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.fit.log_likelihood
+    }
+    #[getter]
+    fn n_params(&self) -> usize {
+        self.fit.n_params
+    }
+    #[getter]
+    fn aic(&self) -> f64 {
+        self.fit.aic
+    }
+    #[getter]
+    fn bic(&self) -> f64 {
+        self.fit.bic
+    }
+    #[getter]
+    fn abic(&self) -> f64 {
+        self.fit.abic
+    }
+    #[getter]
+    fn entropy(&self) -> f64 {
+        self.fit.entropy
+    }
+    #[getter]
+    fn g2_stat(&self) -> f64 {
+        self.fit.g2_stat
+    }
+    #[getter]
+    fn pearson_chi2(&self) -> f64 {
+        self.fit.pearson_chi2
+    }
+    #[getter]
+    fn df_gof(&self) -> usize {
+        self.fit.df_gof
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.fit.converged
+    }
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.fit.iterations
+    }
+
+    #[pyo3(signature = (y_new,))]
+    fn predict_proba<'py>(
+        &self,
+        py: Python<'py>,
+        y_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let yh = extract_mat2_numeric_no_bool(y_new, "y_new")?;
+        let yref = yh.as_mat_ref()?;
+        let resp = py
+            .detach(|| self.fit.predict_proba(yref))
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, resp.as_ref())
+    }
+
+    #[pyo3(signature = (y_new,))]
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        y_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        let yh = extract_mat2_numeric_no_bool(y_new, "y_new")?;
+        let yref = yh.as_mat_ref()?;
+        let cls = py.detach(|| self.fit.predict(yref)).map_err(so_err_to_py)?;
+        vec_usize_to_pyarray1(py, cls)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "LcaResult(n_obs={}, n_items={}, n_classes={}, log_likelihood={:.4}, bic={:.4}, converged={})",
+            self.fit.n_obs,
+            self.fit.n_items,
+            self.fit.n_classes,
+            self.fit.log_likelihood,
+            self.fit.bic,
+            self.fit.converged
+        )
+    }
+}
+
+const LPA_RESULT_KEYS: &[&str] = &[
+    "n_obs",
+    "n_features",
+    "n_profiles",
+    "profile",
+    "weights",
+    "means",
+    "covariances",
+    "responsibilities",
+    "predicted_profile",
+    "log_likelihood",
+    "n_params",
+    "aic",
+    "bic",
+    "abic",
+    "entropy",
+    "converged",
+    "iterations",
+];
+
+/// Frozen Gaussian Latent Profile Analysis result handle returned by `fit_lpa`.
+#[pyclass(frozen, mapping, name = "LpaResult", module = "statoxide.multivar")]
+struct PyLpaResult {
+    fit: LpaFit,
+}
+
+impl PyReadonlyMapping for PyLpaResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(LPA_RESULT_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("n_obs", self.fit.n_obs)?;
+        out.set_item("n_features", self.fit.n_features)?;
+        out.set_item("n_profiles", self.fit.n_profiles)?;
+        out.set_item("profile", lpa_cov_profile_label(self.fit.profile))?;
+        out.set_item("weights", PyArray1::from_slice(py, &self.fit.weights))?;
+        out.set_item("means", mat_to_pyarray2(py, self.fit.means.as_ref())?)?;
+        out.set_item(
+            "covariances",
+            vec_mat_to_pyarray3(py, &self.fit.covariances)?,
+        )?;
+        out.set_item(
+            "responsibilities",
+            mat_to_pyarray2(py, self.fit.responsibilities.as_ref())?,
+        )?;
+        out.set_item(
+            "predicted_profile",
+            vec_usize_to_pyarray1(py, self.fit.predicted_profile.clone())?,
+        )?;
+        out.set_item("log_likelihood", self.fit.log_likelihood)?;
+        out.set_item("n_params", self.fit.n_params)?;
+        out.set_item("aic", self.fit.aic)?;
+        out.set_item("bic", self.fit.bic)?;
+        out.set_item("abic", self.fit.abic)?;
+        out.set_item("entropy", self.fit.entropy)?;
+        out.set_item("converged", self.fit.converged)?;
+        out.set_item("iterations", self.fit.iterations)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyLpaResult {
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.fit.n_obs
+    }
+    #[getter]
+    fn n_features(&self) -> usize {
+        self.fit.n_features
+    }
+    #[getter]
+    fn n_profiles(&self) -> usize {
+        self.fit.n_profiles
+    }
+    #[getter]
+    fn profile(&self) -> &'static str {
+        lpa_cov_profile_label(self.fit.profile)
+    }
+    #[getter]
+    fn weights<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.weights)
+    }
+    #[getter]
+    fn means<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.means.as_ref())
+    }
+    #[getter]
+    fn covariances<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        vec_mat_to_pyarray3(py, &self.fit.covariances)
+    }
+    #[getter]
+    fn responsibilities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.responsibilities.as_ref())
+    }
+    #[getter]
+    fn predicted_profile<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.fit.predicted_profile.clone())
+    }
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.fit.log_likelihood
+    }
+    #[getter]
+    fn n_params(&self) -> usize {
+        self.fit.n_params
+    }
+    #[getter]
+    fn aic(&self) -> f64 {
+        self.fit.aic
+    }
+    #[getter]
+    fn bic(&self) -> f64 {
+        self.fit.bic
+    }
+    #[getter]
+    fn abic(&self) -> f64 {
+        self.fit.abic
+    }
+    #[getter]
+    fn entropy(&self) -> f64 {
+        self.fit.entropy
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.fit.converged
+    }
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.fit.iterations
+    }
+
+    #[pyo3(signature = (x_new,))]
+    fn predict_proba<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let xh = extract_mat2_numeric_no_bool(x_new, "x_new")?;
+        let xref = xh.as_mat_ref()?;
+        let resp = py
+            .detach(|| self.fit.predict_proba(xref))
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, resp.as_ref())
+    }
+
+    #[pyo3(signature = (x_new,))]
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        let xh = extract_mat2_numeric_no_bool(x_new, "x_new")?;
+        let xref = xh.as_mat_ref()?;
+        let prof = py.detach(|| self.fit.predict(xref)).map_err(so_err_to_py)?;
+        vec_usize_to_pyarray1(py, prof)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "LpaResult(n_obs={}, n_features={}, n_profiles={}, profile='{}', log_likelihood={:.4}, bic={:.4}, converged={})",
+            self.fit.n_obs,
+            self.fit.n_features,
+            self.fit.n_profiles,
+            lpa_cov_profile_label(self.fit.profile),
+            self.fit.log_likelihood,
+            self.fit.bic,
+            self.fit.converged
+        )
+    }
+}
+
+/// Fit polytomous Latent Class Analysis (`poLCA` parity) via multi-start log-space EM.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    n_classes = 2,
+    n_categories = None,
+    dirichlet_prior = 0.0,
+    n_init = 10,
+    max_iter = 500,
+    tol = 1e-8,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors full LcaConfig hyperparameter surface"
+)]
+fn fit_lca(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_classes: usize,
+    n_categories: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] dirichlet_prior: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_init: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+) -> PyResult<PyLcaResult> {
+    let yh = extract_mat2_numeric_no_bool(y, "y")?;
+    let yref = yh.as_mat_ref()?;
+    let mut builder = LcaConfig::builder()
+        .with_n_classes(n_classes)
+        .with_dirichlet_prior(dirichlet_prior)
+        .with_n_init(n_init)
+        .with_max_iter(max_iter)
+        .with_tol(tol)
+        .with_seed(seed);
+    if let Some(cats_obj) = n_categories.filter(|o| !o.is_none()) {
+        builder = builder.with_n_categories(extract_usize_vec_no_bool(cats_obj, "n_categories")?);
+    }
+    let cfg = builder.build().map_err(so_err_to_py)?;
+    let fit = py
+        .detach(|| LcaModel::fit(yref, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyLcaResult { fit })
+}
+
+/// Parametric Bootstrap Likelihood Ratio Test (BLRT) comparing `c_null` vs `c_null + 1` LCA classes.
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    c_null = 1,
+    n_boot = 50,
+    n_categories = None,
+    dirichlet_prior = 0.0,
+    n_init = 10,
+    max_iter = 500,
+    tol = 1e-8,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors full LcaConfig + BLRT hyperparameter surface"
+)]
+fn lca_blrt(
+    py: Python<'_>,
+    y: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] c_null: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_boot: usize,
+    n_categories: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] dirichlet_prior: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_init: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+) -> PyResult<PyBlrtResult> {
+    let yh = extract_mat2_numeric_no_bool(y, "y")?;
+    let yref = yh.as_mat_ref()?;
+    let mut builder = LcaConfig::builder()
+        .with_n_classes(c_null.max(1))
+        .with_dirichlet_prior(dirichlet_prior)
+        .with_n_init(n_init)
+        .with_max_iter(max_iter)
+        .with_tol(tol)
+        .with_seed(seed);
+    if let Some(cats_obj) = n_categories.filter(|o| !o.is_none()) {
+        builder = builder.with_n_categories(extract_usize_vec_no_bool(cats_obj, "n_categories")?);
+    }
+    let cfg = builder.build().map_err(so_err_to_py)?;
+    let inner = py
+        .detach(|| LcaModel::blrt(yref, c_null, n_boot, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyBlrtResult { inner })
+}
+
+/// Fit Gaussian Latent Profile Analysis (`tidyLPA` / `mclust` parity) across all four covariance profiles.
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    n_profiles = 2,
+    profile = "equal_diag",
+    reg_covar = 1e-6,
+    n_init = 10,
+    max_iter = 300,
+    tol = 1e-6,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors full LpaConfig hyperparameter surface"
+)]
+fn fit_lpa(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_profiles: usize,
+    profile: &str,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] reg_covar: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_init: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+) -> PyResult<PyLpaResult> {
+    let xh = extract_mat2_numeric_no_bool(x, "x")?;
+    let xref = xh.as_mat_ref()?;
+    let prof = parse_lpa_cov_profile(profile)?;
+    let cfg = LpaConfig::builder()
+        .with_n_profiles(n_profiles)
+        .with_profile(prof)
+        .with_reg_covar(reg_covar)
+        .with_n_init(n_init)
+        .with_max_iter(max_iter)
+        .with_tol(tol)
+        .with_seed(seed)
+        .build()
+        .map_err(so_err_to_py)?;
+    let fit = py
+        .detach(|| LpaModel::fit(xref, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyLpaResult { fit })
+}
+
+/// Parametric Bootstrap Likelihood Ratio Test (BLRT) comparing `c_null` vs `c_null + 1` LPA profiles.
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    c_null = 1,
+    n_boot = 50,
+    profile = "equal_diag",
+    reg_covar = 1e-6,
+    n_init = 10,
+    max_iter = 300,
+    tol = 1e-6,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors full LpaConfig + BLRT hyperparameter surface"
+)]
+fn lpa_blrt(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] c_null: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_boot: usize,
+    profile: &str,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] reg_covar: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_init: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+) -> PyResult<PyBlrtResult> {
+    let xh = extract_mat2_numeric_no_bool(x, "x")?;
+    let xref = xh.as_mat_ref()?;
+    let prof = parse_lpa_cov_profile(profile)?;
+    let cfg = LpaConfig::builder()
+        .with_n_profiles(c_null.max(1))
+        .with_profile(prof)
+        .with_reg_covar(reg_covar)
+        .with_n_init(n_init)
+        .with_max_iter(max_iter)
+        .with_tol(tol)
+        .with_seed(seed)
+        .build()
+        .map_err(so_err_to_py)?;
+    let inner = py
+        .detach(|| LpaModel::blrt(xref, c_null, n_boot, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyBlrtResult { inner })
+}
+
+// ---- Simple & Multiple Correspondence Analysis (`CaResult`, `McaResult`) ----
+
+const CA_RESULT_KEYS: &[&str] = &[
+    "n_rows",
+    "n_cols",
+    "n_components",
+    "total_count",
+    "row_masses",
+    "col_masses",
+    "singular_values",
+    "eigenvalues",
+    "explained_inertia_ratio",
+    "total_inertia",
+    "chi2_stat",
+    "chi2_df",
+    "chi2_p_value",
+    "row_standard_coords",
+    "col_standard_coords",
+    "row_principal_coords",
+    "col_principal_coords",
+    "row_cos2",
+    "col_cos2",
+    "row_contrib",
+    "col_contrib",
+];
+
+/// Frozen Simple Correspondence Analysis result handle returned by `fit_ca`.
+#[pyclass(frozen, mapping, name = "CaResult", module = "statoxide.multivar")]
+struct PyCaResult {
+    fit: CaFit,
+}
+
+impl PyReadonlyMapping for PyCaResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(CA_RESULT_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("n_rows", self.fit.n_rows)?;
+        out.set_item("n_cols", self.fit.n_cols)?;
+        out.set_item("n_components", self.fit.n_components)?;
+        out.set_item("total_count", self.fit.total_count)?;
+        out.set_item("row_masses", PyArray1::from_slice(py, &self.fit.row_masses))?;
+        out.set_item("col_masses", PyArray1::from_slice(py, &self.fit.col_masses))?;
+        out.set_item(
+            "singular_values",
+            PyArray1::from_slice(py, &self.fit.singular_values),
+        )?;
+        out.set_item(
+            "eigenvalues",
+            PyArray1::from_slice(py, &self.fit.eigenvalues),
+        )?;
+        out.set_item(
+            "explained_inertia_ratio",
+            PyArray1::from_slice(py, &self.fit.explained_inertia_ratio),
+        )?;
+        out.set_item("total_inertia", self.fit.total_inertia)?;
+        out.set_item("chi2_stat", self.fit.chi2_stat)?;
+        out.set_item("chi2_df", self.fit.chi2_df)?;
+        out.set_item("chi2_p_value", self.fit.chi2_p_value)?;
+        out.set_item(
+            "row_standard_coords",
+            mat_to_pyarray2(py, self.fit.row_standard_coords.as_ref())?,
+        )?;
+        out.set_item(
+            "col_standard_coords",
+            mat_to_pyarray2(py, self.fit.col_standard_coords.as_ref())?,
+        )?;
+        out.set_item(
+            "row_principal_coords",
+            mat_to_pyarray2(py, self.fit.row_principal_coords.as_ref())?,
+        )?;
+        out.set_item(
+            "col_principal_coords",
+            mat_to_pyarray2(py, self.fit.col_principal_coords.as_ref())?,
+        )?;
+        out.set_item("row_cos2", mat_to_pyarray2(py, self.fit.row_cos2.as_ref())?)?;
+        out.set_item("col_cos2", mat_to_pyarray2(py, self.fit.col_cos2.as_ref())?)?;
+        out.set_item(
+            "row_contrib",
+            mat_to_pyarray2(py, self.fit.row_contrib.as_ref())?,
+        )?;
+        out.set_item(
+            "col_contrib",
+            mat_to_pyarray2(py, self.fit.col_contrib.as_ref())?,
+        )?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyCaResult {
+    #[getter]
+    fn n_rows(&self) -> usize {
+        self.fit.n_rows
+    }
+    #[getter]
+    fn n_cols(&self) -> usize {
+        self.fit.n_cols
+    }
+    #[getter]
+    fn n_components(&self) -> usize {
+        self.fit.n_components
+    }
+    #[getter]
+    fn total_count(&self) -> f64 {
+        self.fit.total_count
+    }
+    #[getter]
+    fn row_masses<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.row_masses)
+    }
+    #[getter]
+    fn col_masses<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.col_masses)
+    }
+    #[getter]
+    fn singular_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.singular_values)
+    }
+    #[getter]
+    fn eigenvalues<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.eigenvalues)
+    }
+    #[getter]
+    fn explained_inertia_ratio<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.explained_inertia_ratio)
+    }
+    #[getter]
+    fn total_inertia(&self) -> f64 {
+        self.fit.total_inertia
+    }
+    #[getter]
+    fn chi2_stat(&self) -> f64 {
+        self.fit.chi2_stat
+    }
+    #[getter]
+    fn chi2_df(&self) -> usize {
+        self.fit.chi2_df
+    }
+    #[getter]
+    fn chi2_p_value(&self) -> f64 {
+        self.fit.chi2_p_value
+    }
+    #[getter]
+    fn row_standard_coords<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.row_standard_coords.as_ref())
+    }
+    #[getter]
+    fn col_standard_coords<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.col_standard_coords.as_ref())
+    }
+    #[getter]
+    fn row_principal_coords<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.row_principal_coords.as_ref())
+    }
+    #[getter]
+    fn col_principal_coords<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.col_principal_coords.as_ref())
+    }
+    #[getter]
+    fn row_cos2<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.row_cos2.as_ref())
+    }
+    #[getter]
+    fn col_cos2<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.col_cos2.as_ref())
+    }
+    #[getter]
+    fn row_contrib<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.row_contrib.as_ref())
+    }
+    #[getter]
+    fn col_contrib<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.col_contrib.as_ref())
+    }
+
+    #[pyo3(signature = (rows,))]
+    fn project_supplementary_rows<'py>(
+        &self,
+        py: Python<'py>,
+        rows: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let rh = extract_mat2_numeric_no_bool(rows, "rows")?;
+        let rref = rh.as_mat_ref()?;
+        let proj = py
+            .detach(|| self.fit.project_supplementary_rows(rref))
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, proj.as_ref())
+    }
+
+    #[pyo3(signature = (cols,))]
+    fn project_supplementary_cols<'py>(
+        &self,
+        py: Python<'py>,
+        cols: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let ch = extract_mat2_numeric_no_bool(cols, "cols")?;
+        let cref = ch.as_mat_ref()?;
+        let proj = py
+            .detach(|| self.fit.project_supplementary_cols(cref))
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, proj.as_ref())
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "CaResult(n_rows={}, n_cols={}, n_components={}, total_inertia={:.4})",
+            self.fit.n_rows, self.fit.n_cols, self.fit.n_components, self.fit.total_inertia
+        )
+    }
+}
+
+const MCA_RESULT_KEYS: &[&str] = &[
+    "method",
+    "n_obs",
+    "n_vars",
+    "n_categories_per_var",
+    "total_categories",
+    "n_components",
+    "singular_values",
+    "eigenvalues",
+    "indicator_eigenvalues",
+    "total_inertia",
+    "explained_inertia_ratio",
+    "benzecri_eigenvalues",
+    "benzecri_inertia_ratio",
+    "greenacre_total_inertia",
+    "greenacre_inertia_ratio",
+    "row_masses",
+    "col_masses",
+    "row_principal_coords",
+    "row_standard_coords",
+    "col_principal_coords",
+    "col_standard_coords",
+    "row_cos2",
+    "col_cos2",
+    "row_contrib",
+    "col_contrib",
+    "burt_matrix",
+];
+
+/// Frozen Multiple Correspondence Analysis result handle returned by `fit_mca`.
+#[pyclass(frozen, mapping, name = "McaResult", module = "statoxide.multivar")]
+struct PyMcaResult {
+    fit: McaFit,
+}
+
+impl PyReadonlyMapping for PyMcaResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(MCA_RESULT_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("method", mca_method_label(self.fit.method))?;
+        out.set_item("n_obs", self.fit.n_obs)?;
+        out.set_item("n_vars", self.fit.n_vars)?;
+        out.set_item(
+            "n_categories_per_var",
+            vec_usize_to_pyarray1(py, self.fit.n_categories_per_var.clone())?,
+        )?;
+        out.set_item("total_categories", self.fit.total_categories)?;
+        out.set_item("n_components", self.fit.n_components)?;
+        out.set_item(
+            "singular_values",
+            PyArray1::from_slice(py, &self.fit.singular_values),
+        )?;
+        out.set_item(
+            "eigenvalues",
+            PyArray1::from_slice(py, &self.fit.eigenvalues),
+        )?;
+        out.set_item(
+            "indicator_eigenvalues",
+            PyArray1::from_slice(py, &self.fit.indicator_eigenvalues),
+        )?;
+        out.set_item("total_inertia", self.fit.total_inertia)?;
+        out.set_item(
+            "explained_inertia_ratio",
+            PyArray1::from_slice(py, &self.fit.explained_inertia_ratio),
+        )?;
+        out.set_item(
+            "benzecri_eigenvalues",
+            PyArray1::from_slice(py, &self.fit.benzecri_eigenvalues),
+        )?;
+        out.set_item(
+            "benzecri_inertia_ratio",
+            PyArray1::from_slice(py, &self.fit.benzecri_inertia_ratio),
+        )?;
+        out.set_item("greenacre_total_inertia", self.fit.greenacre_total_inertia)?;
+        out.set_item(
+            "greenacre_inertia_ratio",
+            PyArray1::from_slice(py, &self.fit.greenacre_inertia_ratio),
+        )?;
+        out.set_item("row_masses", PyArray1::from_slice(py, &self.fit.row_masses))?;
+        out.set_item("col_masses", PyArray1::from_slice(py, &self.fit.col_masses))?;
+        out.set_item(
+            "row_principal_coords",
+            mat_to_pyarray2(py, self.fit.row_principal_coords.as_ref())?,
+        )?;
+        out.set_item(
+            "row_standard_coords",
+            mat_to_pyarray2(py, self.fit.row_standard_coords.as_ref())?,
+        )?;
+        out.set_item(
+            "col_principal_coords",
+            mat_to_pyarray2(py, self.fit.col_principal_coords.as_ref())?,
+        )?;
+        out.set_item(
+            "col_standard_coords",
+            mat_to_pyarray2(py, self.fit.col_standard_coords.as_ref())?,
+        )?;
+        out.set_item("row_cos2", mat_to_pyarray2(py, self.fit.row_cos2.as_ref())?)?;
+        out.set_item("col_cos2", mat_to_pyarray2(py, self.fit.col_cos2.as_ref())?)?;
+        out.set_item(
+            "row_contrib",
+            mat_to_pyarray2(py, self.fit.row_contrib.as_ref())?,
+        )?;
+        out.set_item(
+            "col_contrib",
+            mat_to_pyarray2(py, self.fit.col_contrib.as_ref())?,
+        )?;
+        out.set_item(
+            "burt_matrix",
+            mat_to_pyarray2(py, self.fit.burt_matrix.as_ref())?,
+        )?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyMcaResult {
+    #[getter]
+    fn method(&self) -> &'static str {
+        mca_method_label(self.fit.method)
+    }
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.fit.n_obs
+    }
+    #[getter]
+    fn n_vars(&self) -> usize {
+        self.fit.n_vars
+    }
+    #[getter]
+    fn n_categories_per_var<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.fit.n_categories_per_var.clone())
+    }
+    #[getter]
+    fn total_categories(&self) -> usize {
+        self.fit.total_categories
+    }
+    #[getter]
+    fn n_components(&self) -> usize {
+        self.fit.n_components
+    }
+    #[getter]
+    fn singular_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.singular_values)
+    }
+    #[getter]
+    fn eigenvalues<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.eigenvalues)
+    }
+    #[getter]
+    fn indicator_eigenvalues<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.indicator_eigenvalues)
+    }
+    #[getter]
+    fn total_inertia(&self) -> f64 {
+        self.fit.total_inertia
+    }
+    #[getter]
+    fn explained_inertia_ratio<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.explained_inertia_ratio)
+    }
+    #[getter]
+    fn benzecri_eigenvalues<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.benzecri_eigenvalues)
+    }
+    #[getter]
+    fn benzecri_inertia_ratio<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.benzecri_inertia_ratio)
+    }
+    #[getter]
+    fn greenacre_total_inertia(&self) -> f64 {
+        self.fit.greenacre_total_inertia
+    }
+    #[getter]
+    fn greenacre_inertia_ratio<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.greenacre_inertia_ratio)
+    }
+    #[getter]
+    fn row_masses<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.row_masses)
+    }
+    #[getter]
+    fn col_masses<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.col_masses)
+    }
+    #[getter]
+    fn row_principal_coords<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.row_principal_coords.as_ref())
+    }
+    #[getter]
+    fn row_standard_coords<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.row_standard_coords.as_ref())
+    }
+    #[getter]
+    fn col_principal_coords<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.col_principal_coords.as_ref())
+    }
+    #[getter]
+    fn col_standard_coords<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.col_standard_coords.as_ref())
+    }
+    #[getter]
+    fn row_cos2<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.row_cos2.as_ref())
+    }
+    #[getter]
+    fn col_cos2<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.col_cos2.as_ref())
+    }
+    #[getter]
+    fn row_contrib<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.row_contrib.as_ref())
+    }
+    #[getter]
+    fn col_contrib<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.col_contrib.as_ref())
+    }
+    #[getter]
+    fn burt_matrix<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.burt_matrix.as_ref())
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "McaResult(method='{}', n_obs={}, n_vars={}, total_categories={}, n_components={}, total_inertia={:.4})",
+            mca_method_label(self.fit.method),
+            self.fit.n_obs,
+            self.fit.n_vars,
+            self.fit.total_categories,
+            self.fit.n_components,
+            self.fit.total_inertia
+        )
+    }
+}
+
+/// Fit Simple Correspondence Analysis (CA) on a non-negative two-way contingency table.
+#[pyfunction]
+#[pyo3(signature = (table, n_components = None))]
+fn fit_ca(
+    py: Python<'_>,
+    table: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] n_components: Option<usize>,
+) -> PyResult<PyCaResult> {
+    let th = extract_mat2_numeric_no_bool(table, "table")?;
+    let tref = th.as_mat_ref()?;
+    let fit = py
+        .detach(|| CorrespondenceAnalysis::fit_ca(tref, n_components))
+        .map_err(so_err_to_py)?;
+    Ok(PyCaResult { fit })
+}
+
+/// Fit Multiple Correspondence Analysis (MCA) with `"indicator"` or `"burt"` parameterization.
+#[pyfunction]
+#[pyo3(signature = (categories, n_components = None, method = "indicator"))]
+fn fit_mca(
+    py: Python<'_>,
+    categories: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] n_components: Option<usize>,
+    method: &str,
+) -> PyResult<PyMcaResult> {
+    let ch = extract_mat2_numeric_no_bool(categories, "categories")?;
+    let cref = ch.as_mat_ref()?;
+    let mca_method = parse_mca_method(method)?;
+    let fit = py
+        .detach(|| CorrespondenceAnalysis::fit_mca(cref, n_components, mca_method))
+        .map_err(so_err_to_py)?;
+    Ok(PyMcaResult { fit })
+}
+
+// ---- Multidimensional Scaling (`MdsResult`) ----
+
+const MDS_RESULT_KEYS: &[&str] = &[
+    "method",
+    "n_samples",
+    "n_components",
+    "coords",
+    "eigenvalues",
+    "gof_1",
+    "gof_2",
+    "raw_stress",
+    "stress_1",
+    "disparities",
+    "stress_history",
+    "converged",
+    "iterations",
+];
+
+/// Frozen Multidimensional Scaling result handle returned by `fit_mds`.
+#[pyclass(frozen, mapping, name = "MdsResult", module = "statoxide.multivar")]
+struct PyMdsResult {
+    fit: MdsFit,
+}
+
+impl PyReadonlyMapping for PyMdsResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(MDS_RESULT_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("method", mds_method_label(self.fit.method))?;
+        out.set_item("n_samples", self.fit.n_samples)?;
+        out.set_item("n_components", self.fit.n_components)?;
+        out.set_item("coords", mat_to_pyarray2(py, self.fit.coords.as_ref())?)?;
+        match &self.fit.eigenvalues {
+            Some(ev) => out.set_item("eigenvalues", PyArray1::from_slice(py, ev))?,
+            None => out.set_item("eigenvalues", py.None())?,
+        }
+        out.set_item("gof_1", self.fit.gof_1)?;
+        out.set_item("gof_2", self.fit.gof_2)?;
+        out.set_item("raw_stress", self.fit.raw_stress)?;
+        out.set_item("stress_1", self.fit.stress_1)?;
+        match self.fit.disparities_mat() {
+            Some(d) => out.set_item("disparities", mat_to_pyarray2(py, d.as_ref())?)?,
+            None => out.set_item("disparities", py.None())?,
+        }
+        out.set_item(
+            "stress_history",
+            PyArray1::from_slice(py, &self.fit.stress_history),
+        )?;
+        out.set_item("converged", self.fit.converged)?;
+        out.set_item("iterations", self.fit.iterations)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyMdsResult {
+    #[getter]
+    fn method(&self) -> &'static str {
+        mds_method_label(self.fit.method)
+    }
+    #[getter]
+    fn n_samples(&self) -> usize {
+        self.fit.n_samples
+    }
+    #[getter]
+    fn n_components(&self) -> usize {
+        self.fit.n_components
+    }
+    #[getter]
+    fn coords<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.coords.as_ref())
+    }
+    #[getter]
+    fn eigenvalues<'py>(&self, py: Python<'py>) -> Bound<'py, PyAny> {
+        match &self.fit.eigenvalues {
+            Some(ev) => PyArray1::from_slice(py, ev).into_any(),
+            None => py.None().into_bound(py),
+        }
+    }
+    #[getter]
+    fn gof_1(&self) -> Option<f64> {
+        self.fit.gof_1
+    }
+    #[getter]
+    fn gof_2(&self) -> Option<f64> {
+        self.fit.gof_2
+    }
+    #[getter]
+    fn raw_stress(&self) -> f64 {
+        self.fit.raw_stress
+    }
+    #[getter]
+    fn stress_1(&self) -> f64 {
+        self.fit.stress_1
+    }
+    #[getter]
+    fn disparities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match self.fit.disparities_mat() {
+            Some(d) => Ok(mat_to_pyarray2(py, d.as_ref())?.into_any()),
+            None => Ok(py.None().into_bound(py)),
+        }
+    }
+    #[getter]
+    fn stress_history<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.stress_history)
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.fit.converged
+    }
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.fit.iterations
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "MdsResult(method='{}', n_samples={}, n_components={}, stress_1={:.4}, converged={})",
+            mds_method_label(self.fit.method),
+            self.fit.n_samples,
+            self.fit.n_components,
+            self.fit.stress_1,
+            self.fit.converged
+        )
+    }
+}
+
+/// Fit Classical Torgerson, Metric SMACOF, or Non-Metric SMACOF Multidimensional Scaling.
+#[pyfunction]
+#[pyo3(signature = (
+    dissimilarities,
+    n_components = 2,
+    method = "classical",
+    tie_handling = "primary",
+    weights = None,
+    n_init = 1,
+    max_iter = 300,
+    tol = 1e-7,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors full MdsConfig + optional weight matrix surface"
+)]
+fn fit_mds(
+    py: Python<'_>,
+    dissimilarities: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_components: usize,
+    method: &str,
+    tie_handling: &str,
+    weights: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_init: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+) -> PyResult<PyMdsResult> {
+    let dh = extract_mat2_numeric_no_bool(dissimilarities, "dissimilarities")?;
+    let dref = dh.as_mat_ref()?;
+    let wh = match weights.filter(|o| !o.is_none()) {
+        Some(w_obj) => Some(extract_mat2_numeric_no_bool(w_obj, "weights")?),
+        None => None,
+    };
+    let wref = match &wh {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+    let cfg = MdsConfig::builder()
+        .with_n_components(n_components)
+        .with_method(parse_mds_method(method)?)
+        .with_tie_handling(parse_mds_tie_handling(tie_handling)?)
+        .with_n_init(n_init)
+        .with_max_iter(max_iter)
+        .with_tol(tol)
+        .with_seed(seed)
+        .build()
+        .map_err(so_err_to_py)?;
+    let fit = py
+        .detach(|| Mds::fit_weighted(dref, wref, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyMdsResult { fit })
+}
+
+// ============================================================================
 // Submodule registration
 // ============================================================================
 
@@ -5333,6 +7733,15 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyFimlSemResult>()?;
     sub.add_class::<PyMirtResult>()?;
     sub.add_class::<PyDifResult>()?;
+    // Track 4 Slice 4D-2: CoDA, LCA/LPA, CA/MCA & MDS frozen handles
+    sub.add_class::<PyCompositionalRegressionResult>()?;
+    sub.add_class::<PyCompositionalPredictorResult>()?;
+    sub.add_class::<PyBlrtResult>()?;
+    sub.add_class::<PyLcaResult>()?;
+    sub.add_class::<PyLpaResult>()?;
+    sub.add_class::<PyCaResult>()?;
+    sub.add_class::<PyMcaResult>()?;
+    sub.add_class::<PyMdsResult>()?;
     // PCA, Factor Analysis, CCA, PLS, FastICA
     sub.add_function(wrap_pyfunction!(fit_pca, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_randomized_pca, &sub)?)?;
@@ -5389,6 +7798,34 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(fit_mirt, &sub)?)?;
     sub.add_function(wrap_pyfunction!(mantel_haenszel_dif, &sub)?)?;
     sub.add_function(wrap_pyfunction!(lr_dif, &sub)?)?;
+    // Track 4 Slice 4D-2: CoDA
+    sub.add_function(wrap_pyfunction!(closure, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(replace_zeros_multiplicative, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(clr, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(inv_clr, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(alr, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(inv_alr, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(ilr_basis_matrix, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(ilr, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(inv_ilr, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(aitchison_distance, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(aitchison_center, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(variation_matrix, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_compositional_regression, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(
+        fit_compositional_predictor_regression,
+        &sub
+    )?)?;
+    // Track 4 Slice 4D-2: LCA / LPA / BLRT
+    sub.add_function(wrap_pyfunction!(fit_lca, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(lca_blrt, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_lpa, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(lpa_blrt, &sub)?)?;
+    // Track 4 Slice 4D-2: CA / MCA
+    sub.add_function(wrap_pyfunction!(fit_ca, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_mca, &sub)?)?;
+    // Track 4 Slice 4D-2: MDS
+    sub.add_function(wrap_pyfunction!(fit_mds, &sub)?)?;
 
     parent.add_submodule(&sub)?;
     py.import("sys")?

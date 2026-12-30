@@ -17,30 +17,36 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyIterator, PyList};
 use so_core::{
-    ColumnView, HypothesisTest, MissingPolicy, ModelColumn, OwnedColumn, Table, TableFormat,
-    TableView, Weights,
+    ColumnView, ConfInt, HypothesisTest, MissingPolicy, ModelColumn, OwnedColumn, SoError,
+    SoResult, Table, TableFormat, TableView, Weights,
 };
 use so_formula::Formula;
-use so_linalg::{Mat, col_to_vec, mat_vec_mul, validate_finite_mat};
+use so_linalg::{Mat, MatRef, col_to_vec, mat_vec_mul, validate_finite_mat};
+use so_optim::OptimConfig;
 use so_panel::{
     AttGtCell, AugSynthConfig, AugSynthFit, AugmentedSynth, BetweenModel, BorusyakConfig,
     BorusyakFit, BorusyakImputation, CallawaySantAnna, CallawaySantAnnaConfig, CallawaySantAnnaFit,
     ControlGroup, DidAggEntry, DidAggregation, DidAggregationResult, DidEstMethod,
-    DynamicPanelConfig, DynamicPanelGmm, DynamicPanelGmmFit, DynamicPanelMethod, EquationFit,
-    EventStudy, EventStudyConfig, EventStudyFit, EventTimeEstimate, FamaMacBeth, FamaMacBethConfig,
-    FamaMacBethFit, FamaMacBethSeMethod, FeGlmConfig, FeGlmFit, FeGlmModel, FeNegBinFit,
-    FeNegBinModel, FeOlsConfig, FeOlsFit, FeOlsModel, FePoissonModel, FirstDifferenceModel,
-    FixestMulti, HonestDidMethod, HonestDidResult, HonestDidSensitivity, IvConfig, IvDiagnostics,
-    IvEstimator, IvFit, IvModel, MultiSplitMode, PanelLinearConfig, PanelLinearFit, PanelVcovSpec,
-    PooledOlsModel, PreparedFeOls, RandomEffectsConfig, RandomEffectsFit, RandomEffectsModel,
-    RddConfig, RddDensityTestResult, RddFit, RddKernel, RddModel, ReVarianceMethod,
-    RiPermutationScheme, RiStatKind, RiTestConfig, RiTestResult, SdidConfig, SdidFit, SdidSeMethod,
-    SeparationCheck, SunAbraham, SunAbrahamConfig, SunAbrahamFit, SurConfig, SurFit, SurModel,
-    SynthConfig, SynthFit, SyntheticControl, SyntheticDid, SystemEquation, ThreeSlsFit,
-    ThreeSlsModel, feglm_multi, fenegbin_multi, feols_multi, fepois_multi,
+    DynamicPanelConfig, DynamicPanelGmm, DynamicPanelGmmFit, DynamicPanelMethod, ElConfig,
+    EmpiricalLikelihoodResult, EquationFit, EventStudy, EventStudyConfig, EventStudyFit,
+    EventTimeEstimate, FamaMacBeth, FamaMacBethConfig, FamaMacBethFit, FamaMacBethSeMethod,
+    FeGlmConfig, FeGlmFit, FeGlmModel, FeNegBinFit, FeNegBinModel, FeOlsConfig, FeOlsFit,
+    FeOlsModel, FePoissonModel, FirstDifferenceModel, FixestMulti, GmmMomentCov, GmmMomentFunction,
+    GmmWeighting, HonestDidMethod, HonestDidResult, HonestDidSensitivity, IvConfig, IvDiagnostics,
+    IvEstimator, IvFit, IvModel, MultiSplitMode, NonlinearGmmConfig, NonlinearGmmFit,
+    NonlinearGmmModel, PanelLinearConfig, PanelLinearFit, PanelVcovSpec, PooledOlsModel,
+    PreparedFeOls, RandomEffectsConfig, RandomEffectsFit, RandomEffectsModel, RddConfig,
+    RddDensityTestResult, RddFit, RddKernel, RddModel, ReVarianceMethod, RiPermutationScheme,
+    RiStatKind, RiTestConfig, RiTestResult, SdidConfig, SdidFit, SdidSeMethod, SeparationCheck,
+    SunAbraham, SunAbrahamConfig, SunAbrahamFit, SurConfig, SurFit, SurModel, SynthConfig,
+    SynthFit, SyntheticControl, SyntheticDid, SystemEquation, ThreeSlsFit, ThreeSlsModel,
+    el_mean_ci as core_el_mean_ci, empirical_likelihood_estimating_eq as core_el_estimating_eq,
+    empirical_likelihood_mean as core_el_mean, empirical_likelihood_mean_1d as core_el_mean_1d,
+    feglm_multi, fenegbin_multi, feols_multi, fepois_multi,
 };
 
 use crate::arrow_bridge::extract_table;
+use crate::infer::{PyEstimateVec, PySample};
 use crate::numpy_bridge::{
     Array1F64, Array2F64, extract_cluster_ways, extract_design_2d, extract_usize_vec,
     mat_to_pyarray2, reject_numpy_masked, vec_f64_to_pyarray1, vec_usize_to_pyarray1,
@@ -8346,6 +8352,973 @@ fn ritest_ols<'py>(
 }
 
 // ============================================================================
+// Track 4 Slice 4A: Nonlinear GMM & Owen (2001) Empirical Likelihood
+// ============================================================================
+
+fn gmm_weighting_label(w: GmmWeighting) -> &'static str {
+    match w {
+        GmmWeighting::OneStep => "one_step",
+        GmmWeighting::TwoStep => "two_step",
+        GmmWeighting::Iterated { .. } => "iterated",
+        GmmWeighting::Cue => "cue",
+    }
+}
+
+fn parse_gmm_weighting(
+    name: &str,
+    iterated_max_iter: usize,
+    iterated_tol: f64,
+) -> PyResult<GmmWeighting> {
+    match name.to_ascii_lowercase().as_str() {
+        "one_step" | "one-step" | "1step" | "onestep" => Ok(GmmWeighting::OneStep),
+        "two_step" | "two-step" | "2step" | "twostep" => Ok(GmmWeighting::TwoStep),
+        "iterated" | "iterative" | "iter" => Ok(GmmWeighting::Iterated {
+            max_iter: iterated_max_iter,
+            tol: iterated_tol,
+        }),
+        "cue" | "continuous" | "continuously_updated" => Ok(GmmWeighting::Cue),
+        other => Err(PyValueError::new_err(format!(
+            "invalid GMM weighting `{other}` (expected 'one_step', 'two_step', 'iterated', or 'cue')"
+        ))),
+    }
+}
+
+fn parse_gmm_moment_cov(
+    name: &str,
+    clusters: Option<&Bound<'_, PyAny>>,
+    newey_west_lags: Option<usize>,
+) -> PyResult<GmmMomentCov> {
+    match name.to_ascii_lowercase().as_str() {
+        "hc0" | "white" | "iid" | "heteroskedastic" => Ok(GmmMomentCov::Hc0),
+        "cluster" | "clustered" | "cl" => {
+            let cl_obj = clusters.ok_or_else(|| {
+                PyValueError::new_err("moment_cov='cluster' requires `clusters` array")
+            })?;
+            let cl = extract_usize_vec_no_bool(cl_obj, "clusters")?;
+            Ok(GmmMomentCov::Cluster { clusters: cl })
+        }
+        "newey_west" | "newey-west" | "nw" | "hac" => Ok(GmmMomentCov::NeweyWest {
+            bandwidth: newey_west_lags,
+        }),
+        other => Err(PyValueError::new_err(format!(
+            "invalid GMM moment_cov `{other}` (expected 'hc0', 'cluster', or 'newey_west')"
+        ))),
+    }
+}
+
+fn extract_2d_or_1d_mat(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Mat<f64>> {
+    if let Ok(a2) = Array2F64::extract(obj) {
+        return Ok(a2.as_mat_ref()?.to_owned_mat());
+    }
+    if let Ok(a1) = Array1F64::extract(obj) {
+        let s = a1.as_slice()?;
+        return Ok(Mat::from_fn(s.len(), 1, |i, _| s[i]));
+    }
+    Err(PyTypeError::new_err(format!(
+        "{name} must be a 1D or 2D float64 array-like"
+    )))
+}
+
+/// Thread-safe Python callable adapter implementing [`GmmMomentFunction`].
+struct PyGmmMomentAdapter {
+    n_moments: usize,
+    moments_fn: Py<PyAny>,
+    jac_fn: Option<Py<PyAny>>,
+}
+
+impl GmmMomentFunction for PyGmmMomentAdapter {
+    fn n_moments(&self) -> usize {
+        self.n_moments
+    }
+
+    fn eval_moments(
+        &self,
+        data: MatRef<'_, f64>,
+        theta: &[f64],
+        g_out: &mut Mat<f64>,
+    ) -> SoResult<()> {
+        let n = data.nrows();
+        let q = self.n_moments;
+        if g_out.nrows() != n || g_out.ncols() != q {
+            return Err(SoError::DimensionMismatch {
+                context: "PyGmmMomentAdapter::eval_moments g_out".to_owned(),
+                expected: n * q,
+                actual: g_out.nrows() * g_out.ncols(),
+            });
+        }
+        Python::attach(|py| -> SoResult<()> {
+            let data_arr = mat_to_pyarray2(py, data)
+                .map_err(|e| SoError::InvalidInput(format!("moments_fn data conversion: {e}")))?;
+            let theta_arr = PyArray1::from_slice(py, theta);
+            let res = self
+                .moments_fn
+                .bind(py)
+                .call1((data_arr, theta_arr))
+                .map_err(|e| SoError::InvalidInput(format!("moments_fn raised error: {e}")))?;
+            if let Ok(a2) = Array2F64::extract(&res) {
+                let mref = a2.as_mat_ref().map_err(|e| {
+                    SoError::InvalidInput(format!("moments_fn output extraction: {e}"))
+                })?;
+                if mref.nrows() != n || mref.ncols() != q {
+                    return Err(SoError::DimensionMismatch {
+                        context: format!(
+                            "moments_fn output shape (expected ({n}, {q}), got ({}, {}))",
+                            mref.nrows(),
+                            mref.ncols()
+                        ),
+                        expected: n * q,
+                        actual: mref.nrows() * mref.ncols(),
+                    });
+                }
+                for j in 0..q {
+                    for i in 0..n {
+                        let v = mref[(i, j)];
+                        if !v.is_finite() {
+                            return Err(SoError::NumericalInstability(format!(
+                                "moments_fn returned non-finite value at ({i}, {j})"
+                            )));
+                        }
+                        g_out[(i, j)] = v;
+                    }
+                }
+                return Ok(());
+            }
+            if q == 1
+                && let Ok(a1) = Array1F64::extract(&res)
+            {
+                let s = a1.as_slice().map_err(|e| {
+                    SoError::InvalidInput(format!("moments_fn 1D output extraction: {e}"))
+                })?;
+                if s.len() != n {
+                    return Err(SoError::DimensionMismatch {
+                        context: "moments_fn 1D output length".to_owned(),
+                        expected: n,
+                        actual: s.len(),
+                    });
+                }
+                for (i, &v) in s.iter().enumerate() {
+                    if !v.is_finite() {
+                        return Err(SoError::NumericalInstability(format!(
+                            "moments_fn returned non-finite value at ({i}, 0)"
+                        )));
+                    }
+                    g_out[(i, 0)] = v;
+                }
+                return Ok(());
+            }
+            Err(SoError::InvalidInput(format!(
+                "moments_fn must return a float64 array of shape ({n}, {q})"
+            )))
+        })
+    }
+
+    fn eval_moment_jacobians(
+        &self,
+        data: MatRef<'_, f64>,
+        theta: &[f64],
+        g_out: &mut Mat<f64>,
+        g_jac_out: &mut [Mat<f64>],
+    ) -> SoResult<()> {
+        let Some(ref jf) = self.jac_fn else {
+            // Fall back to scale-adaptive central finite differences
+            let n = data.nrows();
+            let q = self.n_moments;
+            let p = theta.len();
+            if g_jac_out.len() != p {
+                return Err(SoError::DimensionMismatch {
+                    context: "PyGmmMomentAdapter::eval_moment_jacobians g_jac_out".to_owned(),
+                    expected: p,
+                    actual: g_jac_out.len(),
+                });
+            }
+            self.eval_moments(data, theta, g_out)?;
+            let scale = f64::EPSILON.cbrt();
+            let mut work = theta.to_vec();
+            let mut g_plus = Mat::<f64>::zeros(n, q);
+            let mut g_minus = Mat::<f64>::zeros(n, q);
+            for (k, jac_k) in g_jac_out.iter_mut().enumerate() {
+                let tk = theta[k];
+                let hk = scale * tk.abs().max(1.0);
+                let tp = tk + hk;
+                let tm = tk - hk;
+                let span = tp - tm;
+                work[k] = tp;
+                self.eval_moments(data, &work, &mut g_plus)?;
+                work[k] = tm;
+                self.eval_moments(data, &work, &mut g_minus)?;
+                work[k] = tk;
+                for m in 0..q {
+                    for i in 0..n {
+                        let d = (g_plus[(i, m)] - g_minus[(i, m)]) / span;
+                        if !d.is_finite() {
+                            return Err(SoError::NumericalInstability(format!(
+                                "PyGmmMomentAdapter FD Jacobian non-finite at ({i}, {m}, {k})"
+                            )));
+                        }
+                        jac_k[(i, m)] = d;
+                    }
+                }
+            }
+            return Ok(());
+        };
+
+        let n = data.nrows();
+        let q = self.n_moments;
+        let p = theta.len();
+        if g_jac_out.len() != p {
+            return Err(SoError::DimensionMismatch {
+                context: "PyGmmMomentAdapter::eval_moment_jacobians g_jac_out".to_owned(),
+                expected: p,
+                actual: g_jac_out.len(),
+            });
+        }
+        self.eval_moments(data, theta, g_out)?;
+        Python::attach(|py| -> SoResult<()> {
+            let data_arr = mat_to_pyarray2(py, data)
+                .map_err(|e| SoError::InvalidInput(format!("jac_fn data conversion: {e}")))?;
+            let theta_arr = PyArray1::from_slice(py, theta);
+            let res = jf
+                .bind(py)
+                .call1((data_arr, theta_arr))
+                .map_err(|e| SoError::InvalidInput(format!("jac_fn raised error: {e}")))?;
+            let elems: Vec<Bound<'_, PyAny>> = res
+                .try_iter()
+                .map_err(|e| {
+                    SoError::InvalidInput(format!(
+                        "jac_fn must return a sequence or 3D array of shape (p={p}, n={n}, q={q}): {e}"
+                    ))
+                })?
+                .collect::<PyResult<_>>()
+                .map_err(|e| SoError::InvalidInput(format!("jac_fn iteration error: {e}")))?;
+            if elems.len() != p {
+                return Err(SoError::DimensionMismatch {
+                    context: "jac_fn outer length (must equal n_params)".to_owned(),
+                    expected: p,
+                    actual: elems.len(),
+                });
+            }
+            for (k, elem) in elems.iter().enumerate() {
+                let a2 = Array2F64::extract(elem).map_err(|e| {
+                    SoError::InvalidInput(format!("jac_fn[{k}] must be 2D float64 ({n}, {q}): {e}"))
+                })?;
+                let mref = a2
+                    .as_mat_ref()
+                    .map_err(|e| SoError::InvalidInput(format!("jac_fn[{k}] view error: {e}")))?;
+                if mref.nrows() != n || mref.ncols() != q {
+                    return Err(SoError::DimensionMismatch {
+                        context: format!("jac_fn[{k}] shape"),
+                        expected: n * q,
+                        actual: mref.nrows() * mref.ncols(),
+                    });
+                }
+                for m in 0..q {
+                    for i in 0..n {
+                        let v = mref[(i, m)];
+                        if !v.is_finite() {
+                            return Err(SoError::NumericalInstability(format!(
+                                "jac_fn returned non-finite value at ({k}, {i}, {m})"
+                            )));
+                        }
+                        g_jac_out[k][(i, m)] = v;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Frozen Nonlinear GMM result handle returned by `fit_nonlinear_gmm`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "NonlinearGmmResult",
+    module = "statoxide.panel"
+)]
+pub(crate) struct PyNonlinearGmmResult {
+    inner: NonlinearGmmFit,
+    func: Arc<PyGmmMomentAdapter>,
+}
+
+impl PyReadonlyMapping for PyNonlinearGmmResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("params", PyArray1::from_slice(py, &self.inner.params))?;
+        out.set_item("vcov", mat_to_pyarray2(py, self.inner.vcov.as_ref())?)?;
+        out.set_item(
+            "std_errors",
+            PyArray1::from_slice(py, &self.inner.std_errors),
+        )?;
+        out.set_item("z_values", PyArray1::from_slice(py, &self.inner.z_values))?;
+        out.set_item("p_values", PyArray1::from_slice(py, &self.inner.p_values))?;
+        out.set_item("conf_int", conf_ints_to_pylist(py, &self.inner.conf_int)?)?;
+        out.set_item("objective_value", self.inner.objective_value)?;
+        match &self.inner.j_test {
+            Some(jt) => out.set_item("j_test", hypothesis_test_to_dict(py, jt.clone())?)?,
+            None => out.set_item("j_test", py.None())?,
+        }
+        out.set_item(
+            "mean_moments",
+            PyArray1::from_slice(py, &self.inner.mean_moments),
+        )?;
+        out.set_item(
+            "jacobian",
+            mat_to_pyarray2(py, self.inner.jacobian.as_ref())?,
+        )?;
+        out.set_item(
+            "moment_cov",
+            mat_to_pyarray2(py, self.inner.moment_cov.as_ref())?,
+        )?;
+        out.set_item(
+            "weight_matrix",
+            mat_to_pyarray2(py, self.inner.weight_matrix.as_ref())?,
+        )?;
+        out.set_item("n_obs", self.inner.n_obs)?;
+        out.set_item("n_moments", self.inner.n_moments)?;
+        out.set_item("weighting", gmm_weighting_label(self.inner.weighting))?;
+        out.set_item("iterations", self.inner.iterations)?;
+        out.set_item("converged", self.inner.converged)?;
+        out.set_item("param_names", self.inner.param_names.clone())?;
+        out.set_item("newey_west_lags", self.inner.newey_west_lags)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyNonlinearGmmResult {
+    #[getter]
+    fn params<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.params)
+    }
+    #[getter]
+    fn vcov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.vcov.as_ref())
+    }
+    #[getter]
+    fn std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.std_errors)
+    }
+    #[getter]
+    fn z_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.z_values)
+    }
+    #[getter]
+    fn p_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.p_values)
+    }
+    #[getter]
+    fn conf_int<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        conf_ints_to_pylist(py, &self.inner.conf_int)
+    }
+    #[getter]
+    fn objective_value(&self) -> f64 {
+        self.inner.objective_value
+    }
+    #[getter]
+    fn j_test<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        self.inner
+            .j_test
+            .as_ref()
+            .map(|jt| hypothesis_test_to_dict(py, jt.clone()))
+            .transpose()
+    }
+    #[getter]
+    fn mean_moments<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.mean_moments)
+    }
+    #[getter]
+    fn jacobian<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.jacobian.as_ref())
+    }
+    #[getter]
+    fn moment_cov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.moment_cov.as_ref())
+    }
+    #[getter]
+    fn weight_matrix<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.weight_matrix.as_ref())
+    }
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.n_obs
+    }
+    #[getter]
+    fn n_moments(&self) -> usize {
+        self.inner.n_moments
+    }
+    #[getter]
+    fn weighting(&self) -> &'static str {
+        gmm_weighting_label(self.inner.weighting)
+    }
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.inner.iterations
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.converged
+    }
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.inner.param_names.clone()
+    }
+    #[getter]
+    fn newey_west_lags(&self) -> Option<usize> {
+        self.inner.newey_west_lags
+    }
+
+    /// Difference-in-Sargan / Eichenbaum-Hansen-Singleton C-test for suspect moment indices.
+    #[pyo3(signature = (data, suspect_moment_indices, moments_fn = None, jac_fn = None))]
+    fn c_test<'py>(
+        &self,
+        py: Python<'py>,
+        data: &Bound<'py, PyAny>,
+        suspect_moment_indices: &Bound<'py, PyAny>,
+        moments_fn: Option<&Bound<'py, PyAny>>,
+        jac_fn: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let data_mat = extract_2d_or_1d_mat(data, "data")?;
+        let suspect = extract_usize_vec_no_bool(suspect_moment_indices, "suspect_moment_indices")?;
+        let adapter = match moments_fn {
+            Some(mf) => {
+                if !mf.is_callable() {
+                    return Err(PyTypeError::new_err("moments_fn must be callable"));
+                }
+                if let Some(jf) = jac_fn
+                    && !jf.is_callable()
+                {
+                    return Err(PyTypeError::new_err("jac_fn must be callable"));
+                }
+                Arc::new(PyGmmMomentAdapter {
+                    n_moments: self.inner.n_moments,
+                    moments_fn: mf.clone().unbind(),
+                    jac_fn: jac_fn.map(|j| j.clone().unbind()),
+                })
+            }
+            None => Arc::clone(&self.func),
+        };
+        let inner = &self.inner;
+        let ht = py
+            .detach(|| inner.c_test(data_mat.as_ref(), adapter.as_ref(), &suspect))
+            .map_err(so_err_to_py)?;
+        hypothesis_test_to_dict(py, ht)
+    }
+
+    /// Export parameter estimates as a composable AutoInfer 2.0 `EstimateVec` aligned to `sample`.
+    fn to_estimate_vec(&self, sample: &PySample) -> PyResult<PyEstimateVec> {
+        let root = sample.root_sample()?;
+        let ev = self.inner.to_estimate_vec(root).map_err(so_err_to_py)?;
+        Ok(PyEstimateVec::from_inner(ev))
+    }
+
+    fn summary(&self) -> PySummaryTable {
+        PySummaryTable::new(self.inner.summary())
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __str__(&self) -> String {
+        self.inner.summary().to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "NonlinearGmmResult(weighting='{}', n_obs={}, n_moments={}, n_params={}, converged={})",
+            gmm_weighting_label(self.inner.weighting),
+            self.inner.n_obs,
+            self.inner.n_moments,
+            self.inner.params.len(),
+            self.inner.converged,
+        )
+    }
+}
+
+/// Fit Nonlinear GMM (`one_step`, `two_step`, `iterated`, or `cue`) with Python callable moments.
+#[pyfunction]
+#[pyo3(signature = (
+    data,
+    moments_fn,
+    theta_init,
+    n_moments = None,
+    weighting = "two_step",
+    moment_cov = "hc0",
+    clusters = None,
+    newey_west_lags = None,
+    centered_moment_cov = false,
+    efficient_vcov = true,
+    init_weight = None,
+    jac_fn = None,
+    iterated_max_iter = 25,
+    iterated_tol = 1e-7,
+    max_iter = 400,
+    tol = 1e-9,
+    alpha = 0.05,
+    param_names = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full NonlinearGmmConfig surface with weighting, moment_cov, and callbacks"
+)]
+fn fit_nonlinear_gmm<'py>(
+    py: Python<'py>,
+    data: &Bound<'py, PyAny>,
+    moments_fn: &Bound<'py, PyAny>,
+    theta_init: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] n_moments: Option<usize>,
+    weighting: &str,
+    moment_cov: &str,
+    clusters: Option<&Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] newey_west_lags: Option<usize>,
+    #[pyo3(from_py_with = extract_strict_bool_py)] centered_moment_cov: bool,
+    #[pyo3(from_py_with = extract_strict_bool_py)] efficient_vcov: bool,
+    init_weight: Option<&Bound<'py, PyAny>>,
+    jac_fn: Option<&Bound<'py, PyAny>>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] iterated_max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] iterated_tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    param_names: Option<Vec<String>>,
+) -> PyResult<PyNonlinearGmmResult> {
+    if !moments_fn.is_callable() {
+        return Err(PyTypeError::new_err("moments_fn must be callable"));
+    }
+    if let Some(jf) = jac_fn
+        && !jf.is_callable()
+    {
+        return Err(PyTypeError::new_err("jac_fn must be callable"));
+    }
+    let data_mat = extract_2d_or_1d_mat(data, "data")?;
+    let theta_h = extract_array1_f64_no_bool(theta_init, "theta_init")?;
+    let theta_vec = theta_h.as_slice()?.to_vec();
+
+    let q_inferred = match n_moments {
+        Some(q) => q,
+        None => {
+            let probe_data = mat_to_pyarray2(py, data_mat.as_ref())?;
+            let probe_theta = PyArray1::from_slice(py, &theta_vec);
+            let probe_res = moments_fn.call1((probe_data, probe_theta))?;
+            if let Ok(a2) = Array2F64::extract(&probe_res) {
+                a2.as_mat_ref()?.ncols()
+            } else if Array1F64::extract(&probe_res).is_ok() {
+                1
+            } else {
+                return Err(PyTypeError::new_err(
+                    "moments_fn must return a 1D or 2D float64 array of moments",
+                ));
+            }
+        }
+    };
+
+    let init_w = match init_weight {
+        Some(w) => Some(
+            extract_design_2d_no_bool(w, "init_weight")?
+                .as_mat_ref()?
+                .to_owned_mat(),
+        ),
+        None => None,
+    };
+
+    let cfg = NonlinearGmmConfig {
+        weighting: parse_gmm_weighting(weighting, iterated_max_iter, iterated_tol)?,
+        moment_cov: parse_gmm_moment_cov(moment_cov, clusters, newey_west_lags)?,
+        centered_moment_cov,
+        efficient_vcov,
+        init_weight: init_w,
+        optim: OptimConfig {
+            max_iter,
+            grad_tol: tol,
+            f_tol: tol * 1e-4,
+            x_tol: tol * 1e-4,
+        },
+        alpha,
+    };
+
+    let adapter = Arc::new(PyGmmMomentAdapter {
+        n_moments: q_inferred,
+        moments_fn: moments_fn.clone().unbind(),
+        jac_fn: jac_fn.map(|j| j.clone().unbind()),
+    });
+
+    let fit = py
+        .detach(|| {
+            NonlinearGmmModel::fit(
+                data_mat.as_ref(),
+                adapter.as_ref(),
+                &theta_vec,
+                &cfg,
+                param_names.as_deref(),
+            )
+        })
+        .map_err(so_err_to_py)?;
+
+    Ok(PyNonlinearGmmResult {
+        inner: fit,
+        func: adapter,
+    })
+}
+
+/// Frozen Owen (2001) Empirical Likelihood result handle.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "EmpiricalLikelihoodResult",
+    module = "statoxide.panel"
+)]
+pub(crate) struct PyEmpiricalLikelihoodResult {
+    inner: EmpiricalLikelihoodResult,
+}
+
+impl PyReadonlyMapping for PyEmpiricalLikelihoodResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("neg_two_log_r", self.inner.neg_two_log_r)?;
+        out.set_item("neg_two_log_r_bartlett", self.inner.neg_two_log_r_bartlett)?;
+        out.set_item("bartlett_factor", self.inner.bartlett_factor)?;
+        out.set_item("p_value", self.inner.p_value)?;
+        out.set_item("df", self.inner.df)?;
+        out.set_item("lambda_", PyArray1::from_slice(py, &self.inner.lambda))?;
+        out.set_item("weights", PyArray1::from_slice(py, &self.inner.weights))?;
+        out.set_item("in_convex_hull", self.inner.in_convex_hull)?;
+        out.set_item("moment_residual", self.inner.moment_residual)?;
+        out.set_item("iterations", self.inner.iterations)?;
+        out.set_item("converged", self.inner.converged)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyEmpiricalLikelihoodResult {
+    #[getter]
+    fn neg_two_log_r(&self) -> f64 {
+        self.inner.neg_two_log_r
+    }
+    #[getter]
+    fn neg_two_log_r_bartlett(&self) -> Option<f64> {
+        self.inner.neg_two_log_r_bartlett
+    }
+    #[getter]
+    fn bartlett_factor(&self) -> Option<f64> {
+        self.inner.bartlett_factor
+    }
+    #[getter]
+    fn p_value(&self) -> f64 {
+        self.inner.p_value
+    }
+    #[getter]
+    fn df(&self) -> usize {
+        self.inner.df
+    }
+    #[getter]
+    fn lambda_<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.lambda)
+    }
+    #[getter]
+    fn weights<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.weights)
+    }
+    #[getter]
+    fn in_convex_hull(&self) -> bool {
+        self.inner.in_convex_hull
+    }
+    #[getter]
+    fn moment_residual(&self) -> f64 {
+        self.inner.moment_residual
+    }
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.inner.iterations
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.converged
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "EmpiricalLikelihoodResult(neg_two_log_r={:.6}, p_value={:.6}, df={}, in_convex_hull={}, converged={})",
+            self.inner.neg_two_log_r,
+            self.inner.p_value,
+            self.inner.df,
+            self.inner.in_convex_hull,
+            self.inner.converged,
+        )
+    }
+}
+
+/// Frozen 1D profile Empirical Likelihood confidence interval handle returned by `el_mean_ci`.
+#[pyclass(frozen, mapping, name = "ElCiResult", module = "statoxide.panel")]
+pub(crate) struct PyElCiResult {
+    inner: ConfInt,
+    bartlett: bool,
+}
+
+impl PyReadonlyMapping for PyElCiResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("lower", self.inner.lower)?;
+        out.set_item("upper", self.inner.upper)?;
+        out.set_item("level", self.inner.level)?;
+        out.set_item("bartlett", self.bartlett)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyElCiResult {
+    #[getter]
+    fn lower(&self) -> f64 {
+        self.inner.lower
+    }
+    #[getter]
+    fn upper(&self) -> f64 {
+        self.inner.upper
+    }
+    #[getter]
+    fn level(&self) -> f64 {
+        self.inner.level
+    }
+    #[getter]
+    fn bartlett(&self) -> bool {
+        self.bartlett
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ElCiResult(lower={:.6}, upper={:.6}, level={:.4}, bartlett={})",
+            self.inner.lower, self.inner.upper, self.inner.level, self.bartlett,
+        )
+    }
+}
+
+/// Evaluate Owen (2001) Empirical Likelihood for an `n x q` estimating-equation matrix `g`.
+#[pyfunction]
+#[pyo3(signature = (g, max_iter = 100, tol = 1e-11, bartlett = false))]
+fn empirical_likelihood_estimating_eq<'py>(
+    py: Python<'py>,
+    g: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    #[pyo3(from_py_with = extract_strict_bool_py)] bartlett: bool,
+) -> PyResult<PyEmpiricalLikelihoodResult> {
+    let g_mat = extract_2d_or_1d_mat(g, "g")?;
+    let cfg = ElConfig {
+        max_iter,
+        tol,
+        bartlett,
+    };
+    let res = py
+        .detach(|| core_el_estimating_eq(g_mat.as_ref(), &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyEmpiricalLikelihoodResult { inner: res })
+}
+
+/// Evaluate Owen (2001) Empirical Likelihood for multivariate mean hypothesis `E[X] = mu0`.
+#[pyfunction]
+#[pyo3(signature = (x, mu0, max_iter = 100, tol = 1e-11, bartlett = false))]
+fn empirical_likelihood_mean<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    mu0: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    #[pyo3(from_py_with = extract_strict_bool_py)] bartlett: bool,
+) -> PyResult<PyEmpiricalLikelihoodResult> {
+    let x_mat = extract_2d_or_1d_mat(x, "x")?;
+    let mu_h = extract_array1_f64_no_bool(mu0, "mu0")?;
+    let mu_s = mu_h.as_slice()?;
+    let cfg = ElConfig {
+        max_iter,
+        tol,
+        bartlett,
+    };
+    let res = py
+        .detach(|| core_el_mean(x_mat.as_ref(), mu_s, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyEmpiricalLikelihoodResult { inner: res })
+}
+
+/// Evaluate Owen (2001) Empirical Likelihood for a univariate sample mean hypothesis `E[X] = mu0`.
+#[pyfunction]
+#[pyo3(signature = (x, mu0, max_iter = 100, tol = 1e-11, bartlett = false))]
+fn empirical_likelihood_mean_1d<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] mu0: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    #[pyo3(from_py_with = extract_strict_bool_py)] bartlett: bool,
+) -> PyResult<PyEmpiricalLikelihoodResult> {
+    let xh = extract_array1_f64_no_bool(x, "x")?;
+    let xs = xh.as_slice()?;
+    let cfg = ElConfig {
+        max_iter,
+        tol,
+        bartlett,
+    };
+    let res = py
+        .detach(|| core_el_mean_1d(xs, mu0, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyEmpiricalLikelihoodResult { inner: res })
+}
+
+/// Exact 1D profile Empirical Likelihood `(1 - alpha)` confidence interval for the population mean.
+#[pyfunction]
+#[pyo3(signature = (x, alpha = 0.05, bartlett = false))]
+fn el_mean_ci<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    #[pyo3(from_py_with = extract_strict_bool_py)] bartlett: bool,
+) -> PyResult<PyElCiResult> {
+    let xh = extract_array1_f64_no_bool(x, "x")?;
+    let xs = xh.as_slice()?;
+    let ci = py
+        .detach(|| core_el_mean_ci(xs, alpha, bartlett))
+        .map_err(so_err_to_py)?;
+    Ok(PyElCiResult {
+        inner: ci,
+        bartlett,
+    })
+}
+
+// ============================================================================
 // Submodule registration
 // ============================================================================
 
@@ -8360,6 +9333,9 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyFixestMultiResult>()?;
     sub.add_class::<PyRiTestResult>()?;
     sub.add_class::<PyIvResult>()?;
+    sub.add_class::<PyNonlinearGmmResult>()?;
+    sub.add_class::<PyEmpiricalLikelihoodResult>()?;
+    sub.add_class::<PyElCiResult>()?;
     sub.add_function(wrap_pyfunction!(fit_fe_ols, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_fe_ols_multi, &sub)?)?;
     sub.add_function(wrap_pyfunction!(prepare_fe_ols, &sub)?)?;
@@ -8405,6 +9381,12 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     // Regression discontinuity design
     sub.add_function(wrap_pyfunction!(fit_rdd, &sub)?)?;
     sub.add_function(wrap_pyfunction!(rdd_density_test, &sub)?)?;
+    // Nonlinear GMM & Empirical Likelihood (Track 4 Slice 4A)
+    sub.add_function(wrap_pyfunction!(fit_nonlinear_gmm, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(empirical_likelihood_estimating_eq, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(empirical_likelihood_mean, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(empirical_likelihood_mean_1d, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(el_mean_ci, &sub)?)?;
 
     parent.add_submodule(&sub)?;
     py.import("sys")?

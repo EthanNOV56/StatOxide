@@ -41,6 +41,8 @@ dependencies = [
     "spreg",
     "mgwr",
     "pingouin",
+    "POT",
+    "hmmlearn",
 ]
 
 [tool.uv]

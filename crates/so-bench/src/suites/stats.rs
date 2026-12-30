@@ -6,23 +6,36 @@ use so_dist::{ContinuousDist, Normal};
 use so_infer::RubinConfig;
 use so_linalg::{Mat, MatRef, mat_ref_col_major, mat_ref_row_major, mat_to_row_major};
 use so_stats::{
-    AciMethod, BandwidthRule, BarnardStatistic, EnsembleAggregation, HaltonScramble,
-    HaltonSequence, IccType, Kde1d, KendallVariant, KernelKind, KrippendorffScale, LatinHypercube,
-    LhsMode, MiceConfig, MiceEngine, MiceMethod, OaxacaFold, OaxacaReference, OaxacaVcov,
-    OnlineCov, OnlineGroupBy, OnlineMeanVar, OnlineOls, OnlineQr, OnlineStat, P2Quantile,
-    PmmMatchType, QuantileMethod, RcpsBound, SobolScramble, SobolSequence, VisitSequence,
-    WeightedStatsConfig, WelfordAccumulator, aci_conformal, barnard_exact_2x2, boschloo_exact_2x2,
-    centered_discrepancy, circular_mean, circular_resultant_length, conformal_predictive_system,
-    cqr_intervals, cronbach_alpha, cv_plus_intervals, enbpi_intervals, icc,
-    jackknife_plus_after_bootstrap, jackknife_plus_intervals, jonckheere_terpstra_test,
-    kendall_tau, krippendorff_alpha, mann_whitney_u, mean, mondrian_aps,
-    mondrian_conformal_regression, oaxaca_blinder, page_trend_test, pearson_corr, pearson_r,
-    power_anova_oneway, power_chi2_gof, power_correlation, power_one_sample_mean,
-    power_paired_mean, qmc_integrate, qmc_scale, quantile_sorted, r2_oos, raps_prediction_sets,
-    rayleigh_test, rcps_threshold, rm_anova, romano_wolf_stepdown, sample_size_anova_oneway,
-    sample_size_chi2_gof, sample_size_correlation, sample_size_one_sample_mean,
-    sample_size_paired_mean, sobol_sensitivity_indices, tost_1samp, tost_correlation, tost_paired,
-    tost_two_proportions, variance, watson_williams_test, weighted_conformal_regression,
+    AciMethod, AucCiMethod, BandwidthRule, BarnardStatistic, CcdAlpha, CcdKind, CutoffCriterion,
+    DesignModel, EggerModel, EnsembleAggregation, HaltonScramble, HaltonSequence, IccType, Kde1d,
+    KendallVariant, KernelKind, KrippendorffScale, LatinHypercube, LhsMode, MetaMethod,
+    MetaRegMethod, MetaRegression, MetaRegressionConfig, MiceConfig, MiceEngine, MiceMethod,
+    MmdKernel, MmdNullMethod, NmaConfig, NmaModel, NmaSmallValues, NmaStudy, OaxacaFold,
+    OaxacaReference, OaxacaVcov, OnlineCov, OnlineGroupBy, OnlineMeanVar, OnlineOls, OnlineQr,
+    OnlineStat, OptimalDesignConfig, OptimalityCriterion, P2Quantile, PartialAucFocus,
+    PmmMatchType, PrcAucMethod, QuantileMethod, RcpsBound, RocDirection, SinkhornConfig,
+    SobolScramble, SobolSequence, SpcPhase, SpcRulePreset, TrimFillEstimator, TrimFillSide,
+    VisitSequence, WeightedStatsConfig, WelfordAccumulator, aci_conformal, barnard_exact_2x2,
+    begg_mazumdar_test, boschloo_exact_2x2, box_behnken, c_chart, centered_discrepancy,
+    central_composite, circular_mean, circular_resultant_length, conformal_predictive_system,
+    cqr_intervals, cronbach_alpha, cusum_chart, cv_plus_intervals, delong_covariance_matrix,
+    delong_roc_ci, delong_roc_test, delong_test_paired, delong_test_unpaired, egger_test,
+    enbpi_intervals, energy_distance_1d, energy_distance_test, evaluate_spc_rules, ewma_chart,
+    expand_design_model, fractional_factorial, full_factorial, full_factorial_2level,
+    gage_rr_anova, hotelling_t2_chart, i_mr_chart, icc, jackknife_plus_after_bootstrap,
+    jackknife_plus_intervals, jonckheere_terpstra_test, kendall_tau, krippendorff_alpha,
+    mann_whitney_u, mean, meta_analysis_hksj, mewma_chart, mmd_test, mmd_u2, mondrian_aps,
+    mondrian_conformal_regression, np_chart, nri_idi, oaxaca_blinder, optimal_design,
+    optimal_roc_cutoff, p_chart, page_trend_test, partial_auc, pearson_corr, pearson_r,
+    plackett_burman, power_anova_oneway, power_chi2_gof, power_correlation, power_one_sample_mean,
+    power_paired_mean, prc_auc, prc_curve, process_capability, qmc_integrate, qmc_scale,
+    quantile_sorted, r2_oos, raps_prediction_sets, rayleigh_test, rcps_threshold, rm_anova,
+    roc_curve, romano_wolf_stepdown, sample_size_anova_oneway, sample_size_chi2_gof,
+    sample_size_correlation, sample_size_one_sample_mean, sample_size_paired_mean,
+    sinkhorn_divergence, sinkhorn_ot, sobol_sensitivity_indices, spc_constants, tost_1samp,
+    tost_correlation, tost_paired, tost_two_proportions, trim_and_fill, u_chart, variance,
+    wasserstein_1d, watson_williams_test, weighted_conformal_regression, xbar_r_chart,
+    xbar_s_chart,
 };
 
 use crate::harness::{BenchCaseResult, RunConfig, run_case};
@@ -1143,9 +1156,514 @@ fn bench_applied_stats_c4_coverage(cfg: &RunConfig) -> Result<Option<BenchCaseRe
     )
 }
 
+fn bench_roc_delong_prc_nri(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 4_000 } else { 20_000 };
+    let mut rng = SoRng::seed(4101);
+    let mut labels = Vec::with_capacity(n);
+    let mut s1 = Vec::with_capacity(n);
+    let mut s2 = Vec::with_capacity(n);
+    let mut p1 = Vec::with_capacity(n);
+    let mut p2 = Vec::with_capacity(n);
+    for i in 0..n {
+        let pos = i >= n / 2;
+        labels.push(u8::from(pos));
+        let mu = if pos { 0.9 } else { -0.9 };
+        let v1 = mu + rng.standard_normal();
+        let v2 = 1.25 * mu + rng.standard_normal();
+        s1.push(v1);
+        s2.push(v2);
+        p1.push(1.0 / (1.0 + (-v1).exp()));
+        p2.push(1.0 / (1.0 + (-v2).exp()));
+    }
+    let m_small = 400usize;
+    let labels_s = &labels[(n / 2 - m_small / 2)..(n / 2 + m_small / 2)];
+    let mut smat = Mat::<f64>::zeros(m_small, 2);
+    for i in 0..m_small {
+        let idx = n / 2 - m_small / 2 + i;
+        smat[(i, 0)] = s1[idx];
+        smat[(i, 1)] = s2[idx];
+    }
+    let smat_cm_buf = mat_to_col_major(smat.as_ref());
+    let smat_cm = mat_ref_col_major(&smat_cm_buf, m_small, 2).map_err(|e| e.to_string())?;
+    let smat_rm_buf = mat_to_row_major(smat.as_ref());
+    let smat_rm = mat_ref_row_major(&smat_rm_buf, m_small, 2).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 7) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "roc_delong_prc_nri",
+        warmup,
+        iters,
+        || {
+            let rc = roc_curve(
+                black_box(&labels),
+                black_box(&s1),
+                RocDirection::ControlsLtCases,
+            )
+            .map_err(|e| e.to_string())?;
+            let ci = delong_roc_ci(
+                black_box(&labels),
+                black_box(&s1),
+                RocDirection::ControlsLtCases,
+                AucCiMethod::DeLong,
+                0.05,
+            )
+            .map_err(|e| e.to_string())?;
+            let cov_cm = delong_covariance_matrix(
+                labels_s,
+                black_box(smat_cm),
+                RocDirection::ControlsLtCases,
+            )
+            .map_err(|e| e.to_string())?;
+            let cov_rm = delong_covariance_matrix(
+                labels_s,
+                black_box(smat_rm),
+                RocDirection::ControlsLtCases,
+            )
+            .map_err(|e| e.to_string())?;
+            let tp = delong_test_paired(
+                &labels,
+                &s1,
+                &s2,
+                RocDirection::ControlsLtCases,
+                Alternative::TwoSided,
+                0.05,
+            )
+            .map_err(|e| e.to_string())?;
+            let tu = delong_test_unpaired(
+                labels_s,
+                &s1[(n / 2 - m_small / 2)..(n / 2 + m_small / 2)],
+                labels_s,
+                &s2[(n / 2 - m_small / 2)..(n / 2 + m_small / 2)],
+                RocDirection::ControlsLtCases,
+                Alternative::TwoSided,
+                0.05,
+            )
+            .map_err(|e| e.to_string())?;
+            let td = delong_roc_test(
+                labels_s,
+                &s1[(n / 2 - m_small / 2)..(n / 2 + m_small / 2)],
+                None,
+                &s2[(n / 2 - m_small / 2)..(n / 2 + m_small / 2)],
+                true,
+                RocDirection::ControlsLtCases,
+                Alternative::TwoSided,
+                0.05,
+            )
+            .map_err(|e| e.to_string())?;
+            let pauc = partial_auc(
+                labels_s,
+                &s1[(n / 2 - m_small / 2)..(n / 2 + m_small / 2)],
+                RocDirection::ControlsLtCases,
+                PartialAucFocus::Specificity,
+                (0.8, 1.0),
+                true,
+            )
+            .map_err(|e| e.to_string())?;
+            let prc = prc_curve(
+                labels_s,
+                &s1[(n / 2 - m_small / 2)..(n / 2 + m_small / 2)],
+                RocDirection::ControlsLtCases,
+            )
+            .map_err(|e| e.to_string())?;
+            let pa = prc_auc(
+                labels_s,
+                &s1[(n / 2 - m_small / 2)..(n / 2 + m_small / 2)],
+                RocDirection::ControlsLtCases,
+                PrcAucMethod::DavisGoadrich,
+            )
+            .map_err(|e| e.to_string())?;
+            let cut = optimal_roc_cutoff(
+                labels_s,
+                &s1[(n / 2 - m_small / 2)..(n / 2 + m_small / 2)],
+                RocDirection::ControlsLtCases,
+                CutoffCriterion::Youden,
+            )
+            .map_err(|e| e.to_string())?;
+            let nri = nri_idi(
+                labels_s,
+                &p1[(n / 2 - m_small / 2)..(n / 2 + m_small / 2)],
+                &p2[(n / 2 - m_small / 2)..(n / 2 + m_small / 2)],
+                None,
+                0.05,
+            )
+            .map_err(|e| e.to_string())?;
+
+            let diff = (rc.auc - ci.auc)
+                .abs()
+                .max((cov_cm.covariance[(0, 1)] - cov_rm.covariance[(0, 1)]).abs())
+                .max((prc.auc_davis_goadrich - pa).abs());
+            if !tp.p_value.is_finite()
+                || !tu.p_value.is_finite()
+                || !td.p_value.is_finite()
+                || !pauc.partial_auc.is_finite()
+                || !cut.threshold.is_finite()
+                || !nri.idi.is_finite()
+                || diff > 1e-12
+            {
+                return Err(format!("roc_delong_prc_nri failed: diff={diff:.3e}"));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
+fn bench_meta_ext_and_nma(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let k = if cfg.quick { 24 } else { 60 };
+    let mut rng = SoRng::seed(4102);
+    let mut effects = Vec::with_capacity(k);
+    let mut variances = Vec::with_capacity(k);
+    let mut mods = Mat::<f64>::zeros(k, 2);
+    for i in 0..k {
+        let m0 = (i as f64) / (k as f64);
+        let m1 = rng.standard_normal();
+        mods[(i, 0)] = m0;
+        mods[(i, 1)] = m1;
+        let v = 0.02 + 0.08 * rng.next_f64();
+        variances.push(v);
+        effects.push(0.3 + 0.8 * m0 - 0.2 * m1 + (v + 0.04).sqrt() * rng.standard_normal());
+    }
+    let mods_cm_buf = mat_to_col_major(mods.as_ref());
+    let mods_cm = mat_ref_col_major(&mods_cm_buf, k, 2).map_err(|e| e.to_string())?;
+    let mods_rm_buf = mat_to_row_major(mods.as_ref());
+    let mods_rm = mat_ref_row_major(&mods_rm_buf, k, 2).map_err(|e| e.to_string())?;
+
+    let studies = vec![
+        NmaStudy::from_arms("m1", &[(0, 1.0, 0.04), (1, 0.5, 0.05), (2, 0.1, 0.04)])
+            .map_err(|e| e.to_string())?,
+        NmaStudy::two_arm("s1", 0, 1, 0.45, 0.20),
+        NmaStudy::two_arm("s2", 1, 2, 0.35, 0.22),
+        NmaStudy::two_arm("s3", 0, 2, 0.85, 0.24),
+        NmaStudy::two_arm("s4", 2, 3, 0.25, 0.18),
+        NmaStudy::two_arm("s5", 0, 3, 1.15, 0.25),
+    ];
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 7) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "meta_ext_and_nma",
+        warmup,
+        iters,
+        || {
+            let hksj = meta_analysis_hksj(
+                black_box(&effects),
+                &variances,
+                MetaMethod::Reml,
+                0.05,
+                false,
+            )
+            .map_err(|e| e.to_string())?;
+            let mcfg = MetaRegressionConfig::new()
+                .with_method(MetaRegMethod::Reml)
+                .with_knha(true);
+            let mr_cm = MetaRegression::fit(&effects, &variances, black_box(mods_cm), &mcfg)
+                .map_err(|e| e.to_string())?;
+            let mr_rm = MetaRegression::fit(&effects, &variances, black_box(mods_rm), &mcfg)
+                .map_err(|e| e.to_string())?;
+            let preds = mr_cm.predict(mods_rm).map_err(|e| e.to_string())?;
+            let egg = egger_test(&effects, &variances, EggerModel::ClassicalLm, 0.05)
+                .map_err(|e| e.to_string())?;
+            let bm = begg_mazumdar_test(&effects, &variances).map_err(|e| e.to_string())?;
+            let tf = trim_and_fill(
+                &effects,
+                &variances,
+                MetaMethod::DerSimonianLaird,
+                TrimFillEstimator::L0,
+                TrimFillSide::Auto,
+                0.05,
+            )
+            .map_err(|e| e.to_string())?;
+            let nma = NmaModel::fit(
+                black_box(&studies),
+                &NmaConfig::new().with_small_values(NmaSmallValues::Undesirable),
+            )
+            .map_err(|e| e.to_string())?;
+
+            let diff = (mr_cm.coefficients[1] - mr_rm.coefficients[1])
+                .abs()
+                .max((preds[0] - mr_cm.fitted_values[0]).abs());
+            if !hksj.p_value.is_finite()
+                || !egg.p_value.is_finite()
+                || !bm.p_value.is_finite()
+                || !tf.filled.effect.is_finite()
+                || nma.n_treatments != 4
+                || diff > 1e-11
+            {
+                return Err(format!("meta_ext_and_nma failed: diff={diff:.3e}"));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
+fn bench_doe_and_optimal_design(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let cand_f = full_factorial(&[3, 3, 3]).map_err(|e| e.to_string())?;
+    let cand_f_cm_buf = mat_to_col_major(cand_f.as_ref());
+    let cand_f_cm = mat_ref_col_major(&cand_f_cm_buf, cand_f.nrows(), cand_f.ncols())
+        .map_err(|e| e.to_string())?;
+    let cand_f_rm_buf = mat_to_row_major(cand_f.as_ref());
+    let cand_f_rm = mat_ref_row_major(&cand_f_rm_buf, cand_f.nrows(), cand_f.ncols())
+        .map_err(|e| e.to_string())?;
+    let cand_m =
+        expand_design_model(cand_f_cm, DesignModel::Quadratic).map_err(|e| e.to_string())?;
+    let cand_m_cm_buf = mat_to_col_major(cand_m.as_ref());
+    let cand_m_cm = mat_ref_col_major(&cand_m_cm_buf, cand_m.nrows(), cand_m.ncols())
+        .map_err(|e| e.to_string())?;
+    let cand_m_rm_buf = mat_to_row_major(cand_m.as_ref());
+    let cand_m_rm = mat_ref_row_major(&cand_m_rm_buf, cand_m.nrows(), cand_m.ncols())
+        .map_err(|e| e.to_string())?;
+    let n_starts = if cfg.quick { 4 } else { 8 };
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "doe_and_optimal_design",
+        warmup,
+        iters,
+        || {
+            let ff2 = full_factorial_2level(4).map_err(|e| e.to_string())?;
+            let frac = fractional_factorial(8, 4, None).map_err(|e| e.to_string())?;
+            let pb = plackett_burman(19).map_err(|e| e.to_string())?;
+            let ccd = central_composite(4, CcdKind::Circumscribed(CcdAlpha::Rotatable), 4, 0)
+                .map_err(|e| e.to_string())?;
+            let bb = box_behnken(6, 4).map_err(|e| e.to_string())?;
+            let xm_r = expand_design_model(black_box(cand_f_rm), DesignModel::Quadratic)
+                .map_err(|e| e.to_string())?;
+
+            let ocfg_d = OptimalDesignConfig::new(12)
+                .with_criterion(OptimalityCriterion::D)
+                .with_n_starts(n_starts);
+            let opt_cm =
+                optimal_design(black_box(cand_m_cm), &ocfg_d, None).map_err(|e| e.to_string())?;
+            let opt_rm =
+                optimal_design(black_box(cand_m_rm), &ocfg_d, None).map_err(|e| e.to_string())?;
+            let opt_a = optimal_design(
+                black_box(cand_m_cm),
+                &ocfg_d.with_criterion(OptimalityCriterion::A),
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+
+            let diff = (opt_cm.log_det - opt_rm.log_det)
+                .abs()
+                .max((xm_r[(0, 1)] - cand_m[(0, 1)]).abs());
+            if ff2.nrows() != 16
+                || frac.resolution != 4
+                || pb.nrows() != 20
+                || ccd.design.nrows() != 28
+                || bb.nrows() != 52
+                || !opt_a.a_eff.is_finite()
+                || diff > 1e-10
+            {
+                return Err(format!("doe_and_optimal_design failed: diff={diff:.3e}"));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
+fn bench_spc_charts_capability_grr(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let mut rng = SoRng::seed(4104);
+    let m_sub = if cfg.quick { 40 } else { 100 };
+    let sub = Mat::from_fn(m_sub, 5, |_, _| 10.0 + rng.standard_normal());
+    let sub_cm_buf = mat_to_col_major(sub.as_ref());
+    let sub_cm = mat_ref_col_major(&sub_cm_buf, m_sub, 5).map_err(|e| e.to_string())?;
+    let sub_rm_buf = mat_to_row_major(sub.as_ref());
+    let sub_rm = mat_ref_row_major(&sub_rm_buf, m_sub, 5).map_err(|e| e.to_string())?;
+
+    let mv = Mat::from_fn(m_sub, 4, |_, _| rng.standard_normal());
+    let mv_cm_buf = mat_to_col_major(mv.as_ref());
+    let mv_cm = mat_ref_col_major(&mv_cm_buf, m_sub, 4).map_err(|e| e.to_string())?;
+    let mv_rm_buf = mat_to_row_major(mv.as_ref());
+    let mv_rm = mat_ref_row_major(&mv_rm_buf, m_sub, 4).map_err(|e| e.to_string())?;
+    let eye4 = Mat::from_fn(4, 4, |r, c| if r == c { 1.0 } else { 0.0 });
+
+    let indiv: Vec<f64> = (0..m_sub).map(|_| 10.0 + rng.standard_normal()).collect();
+    let grr_data: Vec<f64> = (0..60)
+        .map(|i| 5.0 + ((i / 6) as f64) + 0.1 * rng.standard_normal())
+        .collect();
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 7) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "spc_charts_capability_grr",
+        warmup,
+        iters,
+        || {
+            let cst = spc_constants(10).map_err(|e| e.to_string())?;
+            let xr_c = xbar_r_chart(black_box(sub_cm)).map_err(|e| e.to_string())?;
+            let xr_r = xbar_r_chart(black_box(sub_rm)).map_err(|e| e.to_string())?;
+            let xs_c = xbar_s_chart(black_box(sub_cm)).map_err(|e| e.to_string())?;
+            let xs_r = xbar_s_chart(black_box(sub_rm)).map_err(|e| e.to_string())?;
+            let imr = i_mr_chart(&indiv).map_err(|e| e.to_string())?;
+            let pc = p_chart(&[2, 3, 1, 2, 4], &[50, 50, 40, 60, 50]).map_err(|e| e.to_string())?;
+            let npc = np_chart(&[2, 3, 1, 2, 4], 50).map_err(|e| e.to_string())?;
+            let cc = c_chart(&[3, 4, 2, 5, 3]).map_err(|e| e.to_string())?;
+            let uc =
+                u_chart(&[3, 4, 2, 5, 3], &[1.0, 1.2, 0.8, 1.5, 1.0]).map_err(|e| e.to_string())?;
+            let rules = evaluate_spc_rules(
+                &xr_c.primary.values,
+                &vec![xr_c.primary.center; m_sub],
+                &vec![xr_c.primary.sigma_hat / 5.0_f64.sqrt(); m_sub],
+                SpcRulePreset::Nelson,
+            )
+            .map_err(|e| e.to_string())?;
+            let ew = ewma_chart(&indiv, 0.2, 3.0, None, None).map_err(|e| e.to_string())?;
+            let cu = cusum_chart(&indiv, 0.5, 5.0, None, None).map_err(|e| e.to_string())?;
+            let t2_c = hotelling_t2_chart(black_box(mv_cm), 1, SpcPhase::PhaseI, 0.05, None)
+                .map_err(|e| e.to_string())?;
+            let t2_r = hotelling_t2_chart(black_box(mv_rm), 1, SpcPhase::PhaseI, 0.05, None)
+                .map_err(|e| e.to_string())?;
+            let mew_c = mewma_chart(black_box(mv_cm), 0.2, &[0.0; 4], eye4.as_ref(), None, 0.05)
+                .map_err(|e| e.to_string())?;
+            let mew_r = mewma_chart(black_box(mv_rm), 0.2, &[0.0; 4], eye4.as_ref(), None, 0.05)
+                .map_err(|e| e.to_string())?;
+            let cap = process_capability(&indiv, 6.0, 14.0, Some(10.0), None, 0.05)
+                .map_err(|e| e.to_string())?;
+            let grr = gage_rr_anova(&grr_data, 10, 2, 3, Some(0.25)).map_err(|e| e.to_string())?;
+
+            let diff = (xr_c.primary.sigma_hat - xr_r.primary.sigma_hat)
+                .abs()
+                .max((xs_c.primary.sigma_hat - xs_r.primary.sigma_hat).abs())
+                .max((t2_c.t2[0] - t2_r.t2[0]).abs())
+                .max((mew_c.t2[0] - mew_r.t2[0]).abs());
+            if !cst.d3.is_finite()
+                || !imr.primary.center.is_finite()
+                || !pc.center.is_finite()
+                || !npc.center.is_finite()
+                || !cc.center.is_finite()
+                || !uc.center.is_finite()
+                || rules.len() > m_sub * 8
+                || !ew.sigma.is_finite()
+                || !cu.sigma.is_finite()
+                || !cap.cpk_ci_exact_nct.lower.is_finite()
+                || !grr.pct_grr.is_finite()
+                || diff > 1e-12
+            {
+                return Err(format!("spc_charts_capability_grr failed: diff={diff:.3e}"));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
+fn bench_ot_energy_mmd_wasserstein_sinkhorn(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let mut rng = SoRng::seed(4105);
+    let n_1d = if cfg.quick { 2_000 } else { 10_000 };
+    let u_1d: Vec<f64> = (0..n_1d).map(|_| rng.standard_normal()).collect();
+    let v_1d: Vec<f64> = (0..n_1d).map(|_| 0.4 + rng.standard_normal()).collect();
+
+    let (n_ot, d_ot, perms) = if cfg.quick { (32, 3, 99) } else { (60, 4, 199) };
+    let x_mat = Mat::from_fn(n_ot, d_ot, |_, _| rng.standard_normal());
+    let y_mat = Mat::from_fn(n_ot, d_ot, |_, _| 0.5 + rng.standard_normal());
+    let x_cm_buf = mat_to_col_major(x_mat.as_ref());
+    let x_cm = mat_ref_col_major(&x_cm_buf, n_ot, d_ot).map_err(|e| e.to_string())?;
+    let x_rm_buf = mat_to_row_major(x_mat.as_ref());
+    let x_rm = mat_ref_row_major(&x_rm_buf, n_ot, d_ot).map_err(|e| e.to_string())?;
+    let y_cm_buf = mat_to_col_major(y_mat.as_ref());
+    let y_cm = mat_ref_col_major(&y_cm_buf, n_ot, d_ot).map_err(|e| e.to_string())?;
+    let y_rm_buf = mat_to_row_major(y_mat.as_ref());
+    let y_rm = mat_ref_row_major(&y_rm_buf, n_ot, d_ot).map_err(|e| e.to_string())?;
+
+    let m_sink = if cfg.quick { 24 } else { 48 };
+    let a = vec![1.0 / (m_sink as f64); m_sink];
+    let b = vec![1.0 / (m_sink as f64); m_sink];
+    let pa: Vec<f64> = (0..m_sink).map(|i| (i as f64) / (m_sink as f64)).collect();
+    let pb: Vec<f64> = (0..m_sink)
+        .map(|i| 0.2 + (i as f64) / (m_sink as f64))
+        .collect();
+    let c_ab = Mat::from_fn(m_sink, m_sink, |i, j| (pa[i] - pb[j]).powi(2));
+    let c_aa = Mat::from_fn(m_sink, m_sink, |i, j| (pa[i] - pa[j]).powi(2));
+    let c_bb = Mat::from_fn(m_sink, m_sink, |i, j| (pb[i] - pb[j]).powi(2));
+    let cab_cm_buf = mat_to_col_major(c_ab.as_ref());
+    let cab_cm = mat_ref_col_major(&cab_cm_buf, m_sink, m_sink).map_err(|e| e.to_string())?;
+    let cab_rm_buf = mat_to_row_major(c_ab.as_ref());
+    let cab_rm = mat_ref_row_major(&cab_rm_buf, m_sink, m_sink).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "ot_energy_mmd_wasserstein_sinkhorn",
+        warmup,
+        iters,
+        || {
+            let ed = energy_distance_1d(black_box(&u_1d), black_box(&v_1d), None, None)
+                .map_err(|e| e.to_string())?;
+            let w1 = wasserstein_1d(black_box(&u_1d), black_box(&v_1d), 1.0, None, None)
+                .map_err(|e| e.to_string())?;
+            let et_c = energy_distance_test(black_box(x_cm), black_box(y_cm), perms, 11)
+                .map_err(|e| e.to_string())?;
+            let et_r = energy_distance_test(black_box(x_rm), black_box(y_rm), perms, 11)
+                .map_err(|e| e.to_string())?;
+            let u2_c = mmd_u2(
+                black_box(x_cm),
+                black_box(y_cm),
+                MmdKernel::Rbf { sigma: None },
+            )
+            .map_err(|e| e.to_string())?;
+            let u2_r = mmd_u2(
+                black_box(x_rm),
+                black_box(y_rm),
+                MmdKernel::Rbf { sigma: None },
+            )
+            .map_err(|e| e.to_string())?;
+            let mt_g = mmd_test(
+                black_box(x_cm),
+                black_box(y_cm),
+                MmdKernel::Rbf { sigma: None },
+                MmdNullMethod::GammaApprox,
+            )
+            .map_err(|e| e.to_string())?;
+            let scfg = SinkhornConfig::new(0.05)
+                .with_tol(1e-8)
+                .with_max_iter(1_000);
+            let ot_c = sinkhorn_ot(&a, &b, black_box(cab_cm), &scfg).map_err(|e| e.to_string())?;
+            let ot_r = sinkhorn_ot(&a, &b, black_box(cab_rm), &scfg).map_err(|e| e.to_string())?;
+            let sdiv = sinkhorn_divergence(
+                &a,
+                &b,
+                black_box(cab_cm),
+                c_aa.as_ref(),
+                c_bb.as_ref(),
+                &scfg,
+            )
+            .map_err(|e| e.to_string())?;
+
+            let diff = (et_c.t_statistic - et_r.t_statistic)
+                .abs()
+                .max((u2_c - u2_r).abs())
+                .max((ot_c.transport_cost - ot_r.transport_cost).abs());
+            if !ed.is_finite()
+                || !w1.is_finite()
+                || !mt_g.p_value.is_finite()
+                || !ot_c.converged
+                || !sdiv.converged
+                || diff > 1e-11
+            {
+                return Err(format!(
+                    "ot_energy_mmd_wasserstein_sinkhorn failed: diff={diff:.3e}"
+                ));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [CaseFn; 17] = [
+    let cases: [CaseFn; 22] = [
         bench_kendall_tau_n20k,
         bench_mann_whitney_u_n50k,
         bench_kde1d_fft_n50k,
@@ -1163,6 +1681,11 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         bench_online_ols_qr_n1m_p32,
         bench_sobol_owen_d32_n65k,
         bench_applied_stats_c4_coverage,
+        bench_roc_delong_prc_nri,
+        bench_meta_ext_and_nma,
+        bench_doe_and_optimal_design,
+        bench_spc_charts_capability_grr,
+        bench_ot_energy_mmd_wasserstein_sinkhorn,
     ];
     let mut results = Vec::with_capacity(cases.len());
     for func in cases {

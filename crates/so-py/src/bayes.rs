@@ -24,22 +24,23 @@ use so_autodiff::{
 };
 use so_bayes::{
     AbcDistance, AbcKernel, AdviConfig, AdviMode, AdviResult, ArdBaseKernel, AutoScalePrior,
-    BayesFactorResult, BayesFamily, BayesFormulaConfig, BayesFormulaModel, BayesLinearConfig,
-    BayesLogisticConfig, BayesRegressionResult, BhCalibrationConfig, BhCalibrationResult,
-    CalibrationFailure, ClosureAbcTarget, CompiledBayesModel, CompoundInferenceData,
-    CompoundNutsGibbsConfig, CompoundTarget, DiscreteDomain, DiscreteGibbsConfig,
-    DiscreteGibbsResult, DiscreteGibbsTarget, DiscreteKernelKind, DiscreteParamDiagnostics,
-    DiscreteScanOrder, ExactGp, ExactGpConfig, ExactGpFit, GpKernel, GpPrediction,
-    HierarchicalNormalConfig, HmcConfig, HsgpConfig, HsgpFit, HsgpHandle, HsgpKernel, HsgpModel,
-    HsgpPriorSpec, InferenceData, LaplaceConfig, LaplaceResult, LogDensity, LooPitConfig,
-    LooPitResult, MarkovKernel1d, MassMatrixKind, MclmcConfig, MetropolisConfig, ModelBuilder,
-    ModelComparisonResult, NutsConfig, Param, ParamSummary, PathfinderConfig, PathfinderResult,
-    PredictiveSamples, PsisLooResult, QuasiseparableGp1d, QuasiseparableGp1dConfig,
-    QuasiseparableGp1dFit, RandomEffectsParam, ReferenceMoments, SavageDickeyResult, SbcConfig,
-    SbcResult, SigmaPrior, SliceConfig, SmcAbcConfig, SmcAbcResult, SmcAbcStopReason, SmcConfig,
-    SmcKernel, SmcResult, SparseGp, SparseGpConfig, SparseGpFit, SparseGpMethod,
-    SparseLaplaceConfig, SparseLaplaceEval, SparseLaplaceResult, TestedMoment, WaicResult,
-    WalnutsConfig, WeightMethod, sample_compound_nuts_gibbs as core_sample_compound_nuts_gibbs,
+    BartConfig, BartFit, BartKind, BartModel, BartPrediction, BayesFactorResult, BayesFamily,
+    BayesFormulaConfig, BayesFormulaModel, BayesLinearConfig, BayesLogisticConfig,
+    BayesRegressionResult, BhCalibrationConfig, BhCalibrationResult, CalibrationFailure,
+    ClosureAbcTarget, CompiledBayesModel, CompoundInferenceData, CompoundNutsGibbsConfig,
+    CompoundTarget, DiscreteDomain, DiscreteGibbsConfig, DiscreteGibbsResult, DiscreteGibbsTarget,
+    DiscreteKernelKind, DiscreteParamDiagnostics, DiscreteScanOrder, ExactGp, ExactGpConfig,
+    ExactGpFit, GpKernel, GpPrediction, HierarchicalNormalConfig, HmcConfig, HsgpConfig, HsgpFit,
+    HsgpHandle, HsgpKernel, HsgpModel, HsgpPriorSpec, InferenceData, LaplaceConfig, LaplaceResult,
+    LogDensity, LooPitConfig, LooPitResult, MarkovKernel1d, MassMatrixKind, MclmcConfig,
+    MetropolisConfig, ModelBuilder, ModelComparisonResult, NutsConfig, Param, ParamSummary,
+    PathfinderConfig, PathfinderResult, PredictiveSamples, PsisLooResult, QuasiseparableGp1d,
+    QuasiseparableGp1dConfig, QuasiseparableGp1dFit, RandomEffectsParam, ReferenceMoments,
+    SavageDickeyResult, SbcConfig, SbcResult, SigmaPrior, SliceConfig, SmcAbcConfig, SmcAbcResult,
+    SmcAbcStopReason, SmcConfig, SmcKernel, SmcResult, SparseGp, SparseGpConfig, SparseGpFit,
+    SparseGpMethod, SparseLaplaceConfig, SparseLaplaceEval, SparseLaplaceResult, TestedMoment,
+    WaicResult, WalnutsConfig, WeightMethod,
+    sample_compound_nuts_gibbs as core_sample_compound_nuts_gibbs,
     sample_discrete_gibbs as core_sample_discrete_gibbs, sample_smc_abc as core_sample_smc_abc,
 };
 use so_core::{ConfigBuilder, SoError, SoResult, SoRng};
@@ -52,12 +53,12 @@ use crate::numpy_bridge::{
     vec_f64_to_pyarray1, vec_i64_to_pyarray1, vec_usize_to_pyarray1, vec_vec_f64_to_pyarray2,
 };
 use crate::result_common::{
-    PyReadonlyMapping, PySummaryTable, extract_design_2d_no_bool, extract_f64_no_bool_py,
-    extract_f64_vec_no_bool, extract_opt_f64_no_bool_py, extract_opt_usize_no_bool_py,
-    extract_strict_bool_py, extract_u64_no_bool_py, extract_usize_no_bool_py,
-    extract_usize_vec_no_bool, is_py_or_np_bool, mapping_contains, mapping_get, mapping_getitem,
-    mapping_items, mapping_iter, mapping_keys, mapping_len, mapping_values, parse_missing_policy,
-    reject_bool_sequence,
+    PyReadonlyMapping, PySummaryTable, extract_array1_f64_no_bool, extract_design_2d_no_bool,
+    extract_f64_no_bool_py, extract_f64_vec_no_bool, extract_opt_f64_no_bool_py,
+    extract_opt_u64_no_bool, extract_opt_usize_no_bool_py, extract_strict_bool_py,
+    extract_u64_no_bool_py, extract_usize_no_bool_py, extract_usize_vec_no_bool, is_py_or_np_bool,
+    mapping_contains, mapping_get, mapping_getitem, mapping_items, mapping_iter, mapping_keys,
+    mapping_len, mapping_values, parse_missing_policy, reject_bool_sequence,
 };
 use crate::so_err_to_py;
 
@@ -9613,6 +9614,427 @@ fn ode_rk45_adjoint(
 }
 
 // ============================================================================
+// Track 4 Slice 4D-2: Chipman-George-McCulloch BART (`BartModel`)
+// ============================================================================
+
+fn parse_bart_kind(name: &str) -> PyResult<BartKind> {
+    match name.to_ascii_lowercase().as_str() {
+        "regression" | "gaussian" | "normal" => Ok(BartKind::Regression),
+        "probit" | "binary" | "classification" => Ok(BartKind::Probit),
+        other => Err(PyValueError::new_err(format!(
+            "invalid BART kind `{other}` (expected 'regression' or 'probit')"
+        ))),
+    }
+}
+
+fn bart_kind_label(kind: BartKind) -> &'static str {
+    match kind {
+        BartKind::Regression => "regression",
+        BartKind::Probit => "probit",
+    }
+}
+
+fn bart_prediction_to_dict<'py>(
+    py: Python<'py>,
+    pred: BartPrediction,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("mean", vec_f64_to_pyarray1(py, pred.mean))?;
+    out.set_item("latent_mean", vec_f64_to_pyarray1(py, pred.latent_mean))?;
+    out.set_item("sd", vec_f64_to_pyarray1(py, pred.sd))?;
+    out.set_item(
+        "credible_lower",
+        vec_f64_to_pyarray1(py, pred.credible_lower),
+    )?;
+    out.set_item(
+        "credible_upper",
+        vec_f64_to_pyarray1(py, pred.credible_upper),
+    )?;
+    out.set_item("pred_lower", vec_f64_to_pyarray1(py, pred.pred_lower))?;
+    out.set_item("pred_upper", vec_f64_to_pyarray1(py, pred.pred_upper))?;
+    out.set_item("alpha", pred.alpha)?;
+    Ok(out)
+}
+
+const BART_RESULT_KEYS: &[&str] = &[
+    "kind",
+    "n_obs",
+    "n_features",
+    "n_trees",
+    "n_chains",
+    "n_warmup",
+    "n_draws",
+    "thin",
+    "y_shift",
+    "y_scale",
+    "sigma_mu",
+    "sigma_hat_rough",
+    "prior_lambda",
+    "constant_y",
+    "vip",
+    "accept_rate",
+    "f_hat_train",
+    "sigma_draws",
+    "sigma_mean",
+    "idata",
+];
+
+/// Frozen Chipman–George–McCulloch BART posterior ensemble handle returned by `fit_bart`.
+#[pyclass(frozen, mapping, name = "BartResult", module = "statoxide.bayes")]
+struct PyBartResult {
+    fit: BartFit,
+}
+
+impl PyBartResult {
+    fn compute_sigma_mean(&self) -> f64 {
+        if self.fit.sigma_draws.is_empty() {
+            return match self.fit.kind {
+                BartKind::Regression => 0.0,
+                BartKind::Probit => 1.0,
+            };
+        }
+        let sum: f64 = self.fit.sigma_draws.iter().sum();
+        sum / (self.fit.sigma_draws.len() as f64)
+    }
+}
+
+impl PyReadonlyMapping for PyBartResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(BART_RESULT_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("kind", bart_kind_label(self.fit.kind))?;
+        out.set_item("n_obs", self.fit.n_obs)?;
+        out.set_item("n_features", self.fit.n_features)?;
+        out.set_item("n_trees", self.fit.config.n_trees)?;
+        out.set_item("n_chains", self.fit.config.n_chains)?;
+        out.set_item("n_warmup", self.fit.config.n_warmup)?;
+        out.set_item("n_draws", self.fit.config.n_draws)?;
+        out.set_item("thin", self.fit.config.thin)?;
+        out.set_item("y_shift", self.fit.y_shift)?;
+        out.set_item("y_scale", self.fit.y_scale)?;
+        out.set_item("sigma_mu", self.fit.sigma_mu)?;
+        out.set_item("sigma_hat_rough", self.fit.sigma_hat_rough)?;
+        out.set_item("prior_lambda", self.fit.lambda)?;
+        out.set_item("constant_y", self.fit.constant_y)?;
+        out.set_item("vip", PyArray1::from_slice(py, &self.fit.vip))?;
+        out.set_item(
+            "accept_rate",
+            PyArray1::from_slice(py, &self.fit.accept_rate),
+        )?;
+        out.set_item(
+            "f_hat_train",
+            PyArray1::from_slice(py, &self.fit.f_hat_train),
+        )?;
+        out.set_item(
+            "sigma_draws",
+            PyArray1::from_slice(py, &self.fit.sigma_draws),
+        )?;
+        out.set_item("sigma_mean", self.compute_sigma_mean())?;
+        out.set_item(
+            "idata",
+            Py::new(
+                py,
+                PyInferenceData::from_idata(self.fit.inference_data.clone()),
+            )?,
+        )?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyBartResult {
+    #[getter]
+    fn kind(&self) -> &'static str {
+        bart_kind_label(self.fit.kind)
+    }
+
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.fit.n_obs
+    }
+
+    #[getter]
+    fn n_features(&self) -> usize {
+        self.fit.n_features
+    }
+
+    #[getter]
+    fn n_trees(&self) -> usize {
+        self.fit.config.n_trees
+    }
+
+    #[getter]
+    fn n_chains(&self) -> usize {
+        self.fit.config.n_chains
+    }
+
+    #[getter]
+    fn n_warmup(&self) -> usize {
+        self.fit.config.n_warmup
+    }
+
+    #[getter]
+    fn n_draws(&self) -> usize {
+        self.fit.config.n_draws
+    }
+
+    #[getter]
+    fn thin(&self) -> usize {
+        self.fit.config.thin
+    }
+
+    #[getter]
+    fn y_shift(&self) -> f64 {
+        self.fit.y_shift
+    }
+
+    #[getter]
+    fn y_scale(&self) -> f64 {
+        self.fit.y_scale
+    }
+
+    #[getter]
+    fn sigma_mu(&self) -> f64 {
+        self.fit.sigma_mu
+    }
+
+    #[getter]
+    fn sigma_hat_rough(&self) -> f64 {
+        self.fit.sigma_hat_rough
+    }
+
+    #[getter]
+    fn prior_lambda(&self) -> f64 {
+        self.fit.lambda
+    }
+
+    #[getter]
+    fn constant_y(&self) -> bool {
+        self.fit.constant_y
+    }
+
+    #[getter]
+    fn vip<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.vip)
+    }
+
+    #[getter]
+    fn accept_rate<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.accept_rate)
+    }
+
+    #[getter]
+    fn f_hat_train<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.f_hat_train)
+    }
+
+    #[getter]
+    fn sigma_draws<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.sigma_draws)
+    }
+
+    #[getter]
+    fn sigma_mean(&self) -> f64 {
+        self.compute_sigma_mean()
+    }
+
+    #[getter]
+    fn idata(&self) -> PyInferenceData {
+        PyInferenceData::from_idata(self.fit.inference_data.clone())
+    }
+
+    /// Compute posterior predictive means, SDs, credible intervals, and predictive intervals.
+    #[pyo3(signature = (x_new, alpha = 0.05, seed = None))]
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+        seed: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let xh = extract_design_2d_no_bool(x_new, "x_new")?;
+        let xref = xh.as_mat_ref()?;
+        let rng_seed = extract_opt_u64_no_bool(seed, "seed")?
+            .unwrap_or_else(|| self.fit.config.seed.wrapping_add(0x9E37_79B9_7F4A_7C15));
+        let pred = py
+            .detach(|| {
+                let mut rng = SoRng::seed(rng_seed);
+                self.fit.predict(xref, alpha, &mut rng)
+            })
+            .map_err(so_err_to_py)?;
+        bart_prediction_to_dict(py, pred)
+    }
+
+    /// Compute deterministic posterior mean predictions on `x_new`.
+    #[pyo3(signature = (x_new,))]
+    fn predict_mean<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = extract_design_2d_no_bool(x_new, "x_new")?;
+        let xref = xh.as_mat_ref()?;
+        let vals = py
+            .detach(|| self.fit.predict_mean(xref))
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, vals))
+    }
+
+    /// Evaluate all retained posterior predictive draws on `x_new`, shape `(n_chains * n_draws, n_new)`.
+    #[pyo3(signature = (x_new,))]
+    fn predict_draws<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let xh = extract_design_2d_no_bool(x_new, "x_new")?;
+        let xref = xh.as_mat_ref()?;
+        let draws = py
+            .detach(|| self.fit.predict_draws(xref))
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, draws.as_ref())
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "BartResult(kind='{}', n_obs={}, n_features={}, n_trees={}, n_chains={}, n_draws={}, sigma_mean={:.4})",
+            bart_kind_label(self.fit.kind),
+            self.fit.n_obs,
+            self.fit.n_features,
+            self.fit.config.n_trees,
+            self.fit.config.n_chains,
+            self.fit.config.n_draws,
+            self.compute_sigma_mean(),
+        )
+    }
+}
+
+/// Fit Chipman–George–McCulloch (2010) Bayesian Additive Regression Trees (BART)
+/// for Gaussian regression (`kind="regression"`) or Albert–Chib binary probit
+/// classification (`kind="probit"`).
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    kind = "regression",
+    n_trees = 200,
+    n_chains = 4,
+    n_warmup = 500,
+    n_draws = 500,
+    thin = 1,
+    alpha = 0.95,
+    beta = 2.0,
+    k = 2.0,
+    nu = 3.0,
+    q = 0.90,
+    numcut = 100,
+    min_leaf_obs = 5,
+    compute_log_lik = true,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors full BartConfig hyperparameter surface"
+)]
+fn fit_bart(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    y: &Bound<'_, PyAny>,
+    kind: &str,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_trees: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_chains: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_warmup: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_draws: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] thin: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] beta: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] k: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] nu: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] q: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] numcut: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] min_leaf_obs: usize,
+    #[pyo3(from_py_with = extract_strict_bool_py)] compute_log_lik: bool,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+) -> PyResult<PyBartResult> {
+    let xh = extract_design_2d_no_bool(x, "x")?;
+    let xref = xh.as_mat_ref()?;
+    let yh = extract_array1_f64_no_bool(y, "y")?;
+    let yslice = yh.as_slice()?;
+    let bart_kind = parse_bart_kind(kind)?;
+    let cfg = BartConfig::builder()
+        .with_kind(bart_kind)
+        .with_n_trees(n_trees)
+        .with_n_chains(n_chains)
+        .with_n_warmup(n_warmup)
+        .with_n_draws(n_draws)
+        .with_thin(thin)
+        .with_alpha(alpha)
+        .with_beta(beta)
+        .with_k(k)
+        .with_nu(nu)
+        .with_q(q)
+        .with_numcut(numcut)
+        .with_min_leaf_obs(min_leaf_obs)
+        .with_compute_log_lik(compute_log_lik)
+        .with_seed(seed)
+        .build()
+        .map_err(so_err_to_py)?;
+    let fit = py
+        .detach(|| BartModel::fit(xref, yslice, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyBartResult { fit })
+}
+
+// ============================================================================
 // Submodule registration
 // ============================================================================
 
@@ -9641,6 +10063,8 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyOdeSolution>()?;
     sub.add_class::<PyOdeForwardSensResult>()?;
     sub.add_class::<PyOdeAdjointResult>()?;
+    // Track 4 Slice 4D-2 BART classes
+    sub.add_class::<PyBartResult>()?;
     // Module-level MCMC, Sparse Laplace & Formula PPL entrypoints
     sub.add_function(wrap_pyfunction!(sample_walnuts, &sub)?)?;
     sub.add_function(wrap_pyfunction!(sample_mclmc, &sub)?)?;
@@ -9694,6 +10118,8 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(ode_rk45, &sub)?)?;
     sub.add_function(wrap_pyfunction!(ode_rk45_forward_sens, &sub)?)?;
     sub.add_function(wrap_pyfunction!(ode_rk45_adjoint, &sub)?)?;
+    // Track 4 Slice 4D-2 BART entrypoints
+    sub.add_function(wrap_pyfunction!(fit_bart, &sub)?)?;
 
     parent.add_submodule(&sub)?;
     py.import("sys")?

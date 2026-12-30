@@ -3,13 +3,14 @@ use std::hint::black_box;
 use so_core::{ConfigBuilder, SoRng};
 use so_linalg::{Mat, MatRef, mat_ref_col_major, mat_ref_row_major, mat_to_row_major};
 use so_spatial::{
-    Contiguity, EsdaConfig, FemSpdeMatern, GwrConfig, GwrKernel, GwrModel, IslandPolicy,
-    JoinSampling, KnnSymmetry, LisaConfig, LogDetMethod, MgwrConfig, MgwrModel, OrdinaryKriging,
-    SarModel, SararModel, SdmModel, SemModel, SlxModel, SpatialGmConfig, SpatialGmMethod,
-    SpatialGmModel, SpatialMlConfig, SpatialWeights, TriangularMesh2d, UniversalKriging,
-    VariogramEstimator, VariogramFit, VariogramModelKind, WeightStyle, bivariate_moran,
-    empirical_variogram, fit_variogram, geary_c, getis_ord_g, getis_ord_gi_star, join_counts,
-    local_moran_lisa, moran_i, spatial_lm_tests, spatial_log_det,
+    Contiguity, CsrEnvelopeConfig, EdgeCorrection, EsdaConfig, FemSpdeMatern, GwrConfig, GwrKernel,
+    GwrModel, IslandPolicy, JoinSampling, KnnSymmetry, LisaConfig, LogDetMethod, MgwrConfig,
+    MgwrModel, OrdinaryKriging, RectWindow, SarModel, SararModel, SdmModel, SemModel, SlxModel,
+    SpatialGmConfig, SpatialGmMethod, SpatialGmModel, SpatialMlConfig, SpatialWeights,
+    TriangularMesh2d, UniversalKriging, VariogramEstimator, VariogramFit, VariogramModelKind,
+    WeightStyle, bivariate_moran, csr_envelope, empirical_variogram, fit_variogram, geary_c,
+    getis_ord_g, getis_ord_gi_star, join_counts, local_moran_lisa, moran_i, pair_correlation_g,
+    ripley_k, ripley_l, spatial_lm_tests, spatial_log_det,
 };
 
 use crate::harness::{BenchCaseResult, RunConfig, run_case};
@@ -563,9 +564,153 @@ fn bench_geostat_variogram_uk_spde_coverage(
     )
 }
 
+fn bench_point_process_k_l_g_col_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 400usize } else { 1_500usize };
+    let mut rng = SoRng::seed(815);
+    let coords = Mat::from_fn(n, 2, |_, _| rng.next_f64());
+    let col_buf = mat_to_col_major(coords.as_ref());
+    let c_col = mat_ref_col_major(&col_buf, n, 2).map_err(|e| e.to_string())?;
+    let win = RectWindow::unit_square();
+    let radii: Vec<f64> = (1..=20).map(|k| 0.01 * (k as f64)).collect();
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 9) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "point_process_k_l_g_col_major",
+        warmup,
+        iters,
+        || {
+            let k_res = ripley_k(
+                black_box(c_col),
+                &win,
+                black_box(&radii),
+                EdgeCorrection::Isotropic,
+            )
+            .map_err(|e| e.to_string())?;
+            let l_res = ripley_l(
+                black_box(c_col),
+                &win,
+                black_box(&radii),
+                EdgeCorrection::Translation,
+            )
+            .map_err(|e| e.to_string())?;
+            let g_res = pair_correlation_g(
+                black_box(c_col),
+                &win,
+                black_box(&radii),
+                EdgeCorrection::Isotropic,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            if !k_res.k_hat.iter().all(|v| v.is_finite())
+                || !l_res.l_centered.iter().all(|v| v.is_finite())
+                || !g_res.g_hat.iter().all(|v| v.is_finite())
+            {
+                return Err("point_process_k_l_g_col_major non-finite output".to_owned());
+            }
+            Ok(Some(0.0))
+        },
+    )
+}
+
+fn bench_point_process_k_l_g_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 400usize } else { 1_500usize };
+    let mut rng = SoRng::seed(815);
+    let coords = Mat::from_fn(n, 2, |_, _| rng.next_f64());
+    let row_buf = mat_to_row_major(coords.as_ref());
+    let c_row = mat_ref_row_major(&row_buf, n, 2).map_err(|e| e.to_string())?;
+    let win = RectWindow::unit_square();
+    let radii: Vec<f64> = (1..=20).map(|k| 0.01 * (k as f64)).collect();
+    let ref_k = ripley_k(coords.as_ref(), &win, &radii, EdgeCorrection::Isotropic)
+        .map_err(|e| e.to_string())?;
+    let ref_g = pair_correlation_g(
+        coords.as_ref(),
+        &win,
+        &radii,
+        EdgeCorrection::Isotropic,
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 9) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "point_process_k_l_g_row_major",
+        warmup,
+        iters,
+        || {
+            let k_res = ripley_k(
+                black_box(c_row),
+                &win,
+                black_box(&radii),
+                EdgeCorrection::Isotropic,
+            )
+            .map_err(|e| e.to_string())?;
+            let g_res = pair_correlation_g(
+                black_box(c_row),
+                &win,
+                black_box(&radii),
+                EdgeCorrection::Isotropic,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            let k_diff = k_res
+                .k_hat
+                .iter()
+                .zip(ref_k.k_hat.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            let g_diff = g_res
+                .g_hat
+                .iter()
+                .zip(ref_g.g_hat.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            let diff = k_diff.max(g_diff);
+            if !diff.is_finite() || diff > 1e-12 {
+                return Err(format!(
+                    "point_process_k_l_g_row_major layout parity failed: diff={diff:.3e}"
+                ));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
+fn bench_csr_envelope_rayon(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, n_sim) = if cfg.quick { (150, 39) } else { (400, 99) };
+    let mut rng = SoRng::seed(817);
+    let coords = Mat::from_fn(n, 2, |_, _| rng.next_f64());
+    let win = RectWindow::unit_square();
+    let radii: Vec<f64> = (1..=15).map(|k| 0.015 * (k as f64)).collect();
+    let env_cfg = CsrEnvelopeConfig::default().with_n_sim(n_sim).with_seed(42);
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "csr_envelope_rayon",
+        warmup,
+        iters,
+        || {
+            let env = csr_envelope(black_box(coords.as_ref()), &win, &radii, &env_cfg)
+                .map_err(|e| e.to_string())?;
+            if !env.mad_test.p_value.is_finite() || !env.dclf_test.p_value.is_finite() {
+                return Err("csr_envelope_rayon non-finite p-value".to_owned());
+            }
+            Ok(Some(0.0))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [CaseFn; 10] = [
+    let cases: [CaseFn; 13] = [
         bench_lisa_perm999_n10k,
         bench_sar_ml_sparse_sym_col_major,
         bench_sar_ml_sparse_sym_row_major,
@@ -576,6 +721,9 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         bench_esda_and_logdet_coverage,
         bench_econometrics_and_gwr_coverage,
         bench_geostat_variogram_uk_spde_coverage,
+        bench_point_process_k_l_g_col_major,
+        bench_point_process_k_l_g_row_major,
+        bench_csr_envelope_rayon,
     ];
     let mut results = Vec::with_capacity(cases.len());
     for func in cases {

@@ -5,9 +5,11 @@ use so_linalg::{Mat, MatRef, mat_ref_col_major, mat_ref_row_major, mat_to_row_ma
 use so_survival::{
     AalenAdditiveModel, AalenConfig, AftConfig, AftFamily, AftModel, CoxConfig, CoxPhModel,
     CoxnetConfig, CoxnetModel, CureLatency, CvCoxnetConfig, FineGrayConfig, FineGrayModel,
-    FrailtyDist, KaplanMeier, MixtureCureConfig, MixtureCureModel, RandomSurvivalForest,
-    RsfSplitRule, SharedFrailtyConfig, SharedFrailtyCox, SurvCalibMethod, TieMethod,
-    TurnbullConfig, TurnbullNpmle, concordance_index, cv_coxnet, survival_calibration,
+    FrailtyDist, KaplanMeier, MixtureCureConfig, MixtureCureModel, MultiStateCoxConfig,
+    MultiStateEpisode, MultiStateModel, RandomSurvivalForest, RecurrentConfig, RecurrentEventModel,
+    RecurrentMethod, RsfSplitRule, SharedFrailtyConfig, SharedFrailtyCox, SurvCalibMethod,
+    TieMethod, TransitionCovariateMode, TransitionGraph, TurnbullConfig, TurnbullNpmle,
+    concordance_index, cv_coxnet, mcf_ghosh_lin, mcf_nelson_aalen, survival_calibration,
 };
 
 use crate::harness::{BenchCaseResult, RunConfig, run_case};
@@ -781,9 +783,264 @@ fn bench_wave_c4_survival_coverage(cfg: &RunConfig) -> Result<Option<BenchCaseRe
     )
 }
 
+fn make_multistate_data(n_subj: usize, seed: u64) -> (Vec<MultiStateEpisode>, Mat<f64>) {
+    let mut rng = SoRng::seed(seed);
+    let mut episodes = Vec::with_capacity(n_subj * 2);
+    let mut rows = Vec::with_capacity(n_subj * 2);
+    for sid in 0..n_subj {
+        let x0 = rng.standard_normal();
+        let x1: f64 = if sid.is_multiple_of(2) { 1.0 } else { -1.0 };
+        let t_ill = rng.standard_exponential() / (0.3 + 0.35 * x0).exp();
+        let t_die0 = rng.standard_exponential() / (-0.5_f64 + 0.25 * x1).exp();
+        let c = 2.0 + 3.0 * rng.next_f64();
+        if t_ill < t_die0 && t_ill < c {
+            episodes.push(MultiStateEpisode::new(sid, 0.0, t_ill, 0, Some(1)));
+            rows.push([x0, x1]);
+            let dt_die1 = rng.standard_exponential() / (0.2 + 0.3 * x0).exp();
+            if t_ill + dt_die1 < c {
+                episodes.push(MultiStateEpisode::new(
+                    sid,
+                    t_ill,
+                    t_ill + dt_die1,
+                    1,
+                    Some(2),
+                ));
+            } else {
+                episodes.push(MultiStateEpisode::new(sid, t_ill, c, 1, None));
+            }
+            rows.push([x0, x1]);
+        } else if t_die0 < c {
+            episodes.push(MultiStateEpisode::new(sid, 0.0, t_die0, 0, Some(2)));
+            rows.push([x0, x1]);
+        } else {
+            episodes.push(MultiStateEpisode::new(sid, 0.0, c, 0, None));
+            rows.push([x0, x1]);
+        }
+    }
+    let x = Mat::from_fn(rows.len(), 2, |r, c| rows[r][c]);
+    (episodes, x)
+}
+
+fn bench_multistate_aj_and_cox_col_major(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let n_subj = if cfg.quick { 100 } else { 300 };
+    let (episodes, x_mat) = make_multistate_data(n_subj, 709);
+    let graph = TransitionGraph::illness_death(false);
+    let col_buf = mat_to_col_major(x_mat.as_ref());
+    let x_col = mat_ref_col_major(&col_buf, x_mat.nrows(), 2).map_err(|e| e.to_string())?;
+    let cox_cfg =
+        MultiStateCoxConfig::default().with_mode(TransitionCovariateMode::TransitionSpecific);
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "multistate_aj_and_cox_col_major",
+        warmup,
+        iters,
+        || {
+            let aj = MultiStateModel::fit_aalen_johansen(black_box(&episodes), &graph, 0.0)
+                .map_err(|e| e.to_string())?;
+            let occ = aj
+                .state_occupation(&[1.0, 0.0, 0.0], 2.0)
+                .map_err(|e| e.to_string())?;
+            let rmst = aj.rmst(2.0, 0.05).map_err(|e| e.to_string())?;
+            let mcox =
+                MultiStateModel::fit_cox(black_box(&episodes), black_box(x_col), &graph, &cox_cfg)
+                    .map_err(|e| e.to_string())?;
+            let p_pred = mcox
+                .predict_transition_probs(&[0.2, 0.5], 0.0, 2.0)
+                .map_err(|e| e.to_string())?;
+            let err = (occ.probs.iter().sum::<f64>() - 1.0)
+                .abs()
+                .max((rmst.rmst[(0, 0)] + rmst.rmst[(0, 1)] + rmst.rmst[(0, 2)] - 2.0).abs())
+                .max((p_pred[(0, 0)] + p_pred[(0, 1)] + p_pred[(0, 2)] - 1.0).abs());
+            if !err.is_finite() || err > 1e-11 {
+                return Err(format!(
+                    "multistate_aj_and_cox_col_major invariant failed: err={err:.3e}"
+                ));
+            }
+            Ok(Some(err))
+        },
+    )
+}
+
+fn bench_multistate_aj_and_cox_row_major(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let n_subj = if cfg.quick { 100 } else { 300 };
+    let (episodes, x_mat) = make_multistate_data(n_subj, 709);
+    let graph = TransitionGraph::illness_death(false);
+    let row_buf = mat_to_row_major(x_mat.as_ref());
+    let x_row = mat_ref_row_major(&row_buf, x_mat.nrows(), 2).map_err(|e| e.to_string())?;
+    let cox_cfg = MultiStateCoxConfig::default().with_mode(TransitionCovariateMode::Shared);
+    let ref_fit = MultiStateModel::fit_cox(&episodes, x_mat.as_ref(), &graph, &cox_cfg)
+        .map_err(|e| e.to_string())?;
+    let ref_p = ref_fit
+        .predict_transition_probs(&[0.2, 0.5], 0.0, 2.0)
+        .map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "multistate_aj_and_cox_row_major",
+        warmup,
+        iters,
+        || {
+            let fit =
+                MultiStateModel::fit_cox(black_box(&episodes), black_box(x_row), &graph, &cox_cfg)
+                    .map_err(|e| e.to_string())?;
+            let p_pred = fit
+                .predict_transition_probs(&[0.2, 0.5], 0.0, 2.0)
+                .map_err(|e| e.to_string())?;
+            let mut diff = 0.0_f64;
+            for i in 0..3 {
+                for j in 0..3 {
+                    diff = diff.max((p_pred[(i, j)] - ref_p[(i, j)]).abs());
+                }
+            }
+            if !diff.is_finite() || diff > 1e-11 {
+                return Err(format!(
+                    "multistate_aj_and_cox_row_major layout parity failed: diff={diff:.3e}"
+                ));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
+fn bench_recurrent_and_mcf_coverage(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n_subj = if cfg.quick { 80 } else { 200 };
+    let mut rng = SoRng::seed(711);
+    let mut sids = Vec::new();
+    let mut start = Vec::new();
+    let mut stop = Vec::new();
+    let mut ev = Vec::new();
+    let mut x_rows = Vec::new();
+    let mut followups = Vec::with_capacity(n_subj);
+    let mut deaths = Vec::with_capacity(n_subj);
+    let mut rec_lists = Vec::with_capacity(n_subj);
+
+    for sid in 0..n_subj {
+        let x0 = rng.standard_normal();
+        let x1 = if sid.is_multiple_of(2) { 1.0 } else { 0.0 };
+        let rate = (0.5 * x0 - 0.3 * x1).exp() * 0.4;
+        let t_death = rng.standard_exponential() / 0.15;
+        let c = 2.0 + 3.0 * rng.next_f64();
+        let fu = t_death.min(c);
+        let died = t_death <= c;
+        let mut t = 0.0_f64;
+        let mut recs = Vec::new();
+        while recs.len() < 3 {
+            let dt = rng.standard_exponential() / rate;
+            if t + dt < fu {
+                sids.push(sid);
+                start.push(t);
+                stop.push(t + dt);
+                ev.push(true);
+                x_rows.push([x0, x1]);
+                t += dt;
+                recs.push(t);
+            } else {
+                break;
+            }
+        }
+        sids.push(sid);
+        start.push(t);
+        stop.push(fu);
+        ev.push(false);
+        x_rows.push([x0, x1]);
+        followups.push(fu);
+        deaths.push(died);
+        rec_lists.push(recs);
+    }
+
+    let x_mat = Mat::from_fn(x_rows.len(), 2, |r, c| x_rows[r][c]);
+    let row_buf = mat_to_row_major(x_mat.as_ref());
+    let x_row = mat_ref_row_major(&row_buf, x_rows.len(), 2).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "recurrent_and_mcf_coverage",
+        warmup,
+        iters,
+        || {
+            let ag = RecurrentEventModel::fit(
+                black_box(x_mat.as_ref()),
+                &sids,
+                &start,
+                &stop,
+                &ev,
+                &RecurrentConfig::new(RecurrentMethod::AndersenGill),
+            )
+            .map_err(|e| e.to_string())?;
+            let ag_row = RecurrentEventModel::fit(
+                black_box(x_row),
+                &sids,
+                &start,
+                &stop,
+                &ev,
+                &RecurrentConfig::new(RecurrentMethod::AndersenGill),
+            )
+            .map_err(|e| e.to_string())?;
+            let pwp_tt = RecurrentEventModel::fit(
+                black_box(x_mat.as_ref()),
+                &sids,
+                &start,
+                &stop,
+                &ev,
+                &RecurrentConfig::new(RecurrentMethod::PwpTotalTime).with_max_order(Some(3)),
+            )
+            .map_err(|e| e.to_string())?;
+            let pwp_gt = RecurrentEventModel::fit(
+                black_box(x_mat.as_ref()),
+                &sids,
+                &start,
+                &stop,
+                &ev,
+                &RecurrentConfig::new(RecurrentMethod::PwpGapTime).with_max_order(Some(3)),
+            )
+            .map_err(|e| e.to_string())?;
+            let wlw = RecurrentEventModel::fit(
+                black_box(x_mat.as_ref()),
+                &sids,
+                &start,
+                &stop,
+                &ev,
+                &RecurrentConfig::new(RecurrentMethod::WlwMarginal).with_max_order(Some(3)),
+            )
+            .map_err(|e| e.to_string())?;
+            let na =
+                mcf_nelson_aalen(&sids, &start, &stop, &ev, 0.05).map_err(|e| e.to_string())?;
+            let gl =
+                mcf_ghosh_lin(&followups, &deaths, &rec_lists, 0.05).map_err(|e| e.to_string())?;
+            let diff = (ag.coefficients[0] - ag_row.coefficients[0]).abs();
+            if !pwp_tt.converged
+                || !pwp_gt.converged
+                || !wlw.converged
+                || na.mcf.is_empty()
+                || gl.mcf.is_empty()
+                || diff > 1e-12
+            {
+                return Err(format!(
+                    "recurrent_and_mcf_coverage failed: diff={diff:.3e}"
+                ));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [CaseFn; 14] = [
+    let cases: [CaseFn; 17] = [
         bench_kaplan_meier_rmst,
         bench_cox_ph_efron,
         bench_cox_ph_col_major,
@@ -798,6 +1055,9 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         bench_coxnet_path50_n5k_p50_col_major,
         bench_coxnet_path50_n5k_p50_row_major,
         bench_wave_c4_survival_coverage,
+        bench_multistate_aj_and_cox_col_major,
+        bench_multistate_aj_and_cox_row_major,
+        bench_recurrent_and_mcf_coverage,
     ];
     let mut results = Vec::with_capacity(cases.len());
     for func in cases {

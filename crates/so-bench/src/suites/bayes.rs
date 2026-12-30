@@ -3,25 +3,25 @@ use std::hint::black_box;
 
 use so_autodiff::GraphBuilder;
 use so_bayes::{
-    AbcDistance, AbcKernel, AdviConfig, AdviMode, BayesFamily, BayesFormulaConfig,
-    BayesFormulaModel, BayesLinearConfig, BhCalibrationConfig, ClosureAbcTarget, ClosureLogDensity,
-    CompiledBayesModel, CompoundNutsGibbsConfig, CompoundTarget, DiscreteDomain,
-    DiscreteGibbsConfig, DiscreteGibbsTarget, DiscreteKernelKind, ExactGp, ExactGpConfig, GpKernel,
-    HsgpConfig, HsgpKernel, HsgpModel, HsgpPriorSpec, LaplaceConfig, LooPitConfig, MarkovKernel1d,
-    MassMatrixKind, MclmcConfig, ModelBuilder, NutsConfig, PathfinderConfig, QuasiseparableGp1d,
-    QuasiseparableGp1dConfig, ReferenceMoments, SbcConfig, SmcAbcConfig, SparseGp, SparseGpConfig,
-    SparseGpMethod, SparseLaplaceConfig, WalnutsConfig, bayesian_linear_regression,
-    ess_adjusted_bh_test, ess_adjusted_bh_test_from_draws, eval_marginal_laplace, fit_advi,
-    fit_laplace, fit_marginal_laplace, fit_pathfinder, hierarchical_normal_model,
-    hsgp_rq_spectral_density_quad, hsgp_spectral_density, loo_pit, loo_pit_continuous,
-    loo_pit_discrete, loo_pit_discrete_cdf, r_hat, sample_compound_nuts_gibbs,
-    sample_discrete_gibbs, sample_mclmc, sample_nuts, sample_smc_abc, sample_walnuts, sbc_check,
-    sbc_from_draws, sbc_from_ranks,
+    AbcDistance, AbcKernel, AdviConfig, AdviMode, BartConfig, BartKind, BartModel, BayesFamily,
+    BayesFormulaConfig, BayesFormulaModel, BayesLinearConfig, BhCalibrationConfig,
+    ClosureAbcTarget, ClosureLogDensity, CompiledBayesModel, CompoundNutsGibbsConfig,
+    CompoundTarget, DiscreteDomain, DiscreteGibbsConfig, DiscreteGibbsTarget, DiscreteKernelKind,
+    ExactGp, ExactGpConfig, GpKernel, HsgpConfig, HsgpKernel, HsgpModel, HsgpPriorSpec,
+    LaplaceConfig, LooPitConfig, MarkovKernel1d, MassMatrixKind, MclmcConfig, ModelBuilder,
+    NutsConfig, PathfinderConfig, QuasiseparableGp1d, QuasiseparableGp1dConfig, ReferenceMoments,
+    SbcConfig, SmcAbcConfig, SparseGp, SparseGpConfig, SparseGpMethod, SparseLaplaceConfig,
+    WalnutsConfig, bayesian_linear_regression, ess_adjusted_bh_test,
+    ess_adjusted_bh_test_from_draws, eval_marginal_laplace, fit_advi, fit_laplace,
+    fit_marginal_laplace, fit_pathfinder, hierarchical_normal_model, hsgp_rq_spectral_density_quad,
+    hsgp_spectral_density, loo_pit, loo_pit_continuous, loo_pit_discrete, loo_pit_discrete_cdf,
+    r_hat, sample_compound_nuts_gibbs, sample_discrete_gibbs, sample_mclmc, sample_nuts,
+    sample_smc_abc, sample_walnuts, sbc_check, sbc_from_draws, sbc_from_ranks,
 };
 use so_core::{OwnedColumn, SoResult, SoRng, Table};
 use so_dist::{ContinuousDist, Normal};
 use so_linalg::{Mat, MatRef, mat_ref_col_major, mat_ref_row_major, mat_to_row_major};
-use so_special::expit;
+use so_special::{expit, norm_cdf};
 
 use crate::harness::{BenchCaseResult, RunConfig, run_case};
 
@@ -1501,9 +1501,249 @@ fn bench_compound_nuts_gibbs_changepoint(
     )
 }
 
+fn make_bart_regression_data(n: usize, p: usize, seed: u64) -> (Mat<f64>, Vec<f64>, Vec<f64>) {
+    let mut rng = SoRng::seed(seed);
+    let x = Mat::from_fn(n, p, |_, _| rng.next_f64());
+    let f_true: Vec<f64> = (0..n)
+        .map(|i| {
+            let x0 = x[(i, 0)];
+            let x1 = x[(i, 1)];
+            let x2 = x[(i, 2)];
+            10.0 * (PI * x0 * x1).sin() + 15.0 * (x2 - 0.5) * (x2 - 0.5) + 5.0 * x[(i, 3)]
+        })
+        .collect();
+    let y: Vec<f64> = f_true.iter().map(|&f| f + rng.standard_normal()).collect();
+    (x, y, f_true)
+}
+
+fn bench_bart_regression_col_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p, n_trees, n_warmup, n_draws) = if cfg.quick {
+        (140, 6, 30, 60, 60)
+    } else {
+        (300, 8, 50, 120, 120)
+    };
+    let (x_mat, y, f_true) = make_bart_regression_data(n, p, 3301);
+    let x_col_buf = mat_to_col_major(x_mat.as_ref());
+    let x_col = mat_ref_col_major(&x_col_buf, n, p).map_err(|e| e.to_string())?;
+    let bart_cfg = BartConfig {
+        kind: BartKind::Regression,
+        n_trees,
+        n_chains: 2,
+        n_warmup,
+        n_draws,
+        numcut: 40,
+        min_leaf_obs: 5,
+        compute_log_lik: true,
+        seed: 42,
+        ..BartConfig::default()
+    };
+    let (warmup, iters) = if cfg.quick { (1, 2) } else { (1, 4) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "bart_regression_col_major",
+        warmup,
+        iters,
+        || {
+            let fit = BartModel::fit(black_box(x_col), black_box(&y), &bart_cfg)
+                .map_err(|e| e.to_string())?;
+            let mut prng = SoRng::seed(99);
+            let pred = fit
+                .predict(black_box(x_col), 0.05, &mut prng)
+                .map_err(|e| e.to_string())?;
+            let mean_only = fit
+                .predict_mean(black_box(x_col))
+                .map_err(|e| e.to_string())?;
+            let draws = fit
+                .predict_draws(black_box(x_col))
+                .map_err(|e| e.to_string())?;
+            let rmse = (pred
+                .mean
+                .iter()
+                .zip(f_true.iter())
+                .map(|(&p_i, &t_i)| (p_i - t_i) * (p_i - t_i))
+                .sum::<f64>()
+                / (n as f64))
+                .sqrt();
+            if !rmse.is_finite() || rmse > 3.0 || mean_only.len() != n || draws.ncols() != n {
+                return Err(format!("bart_regression_col_major failed: rmse={rmse:.3}"));
+            }
+            Ok(Some(rmse))
+        },
+    )
+}
+
+fn bench_bart_regression_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p, n_trees, n_warmup, n_draws) = if cfg.quick {
+        (140, 6, 30, 60, 60)
+    } else {
+        (300, 8, 50, 120, 120)
+    };
+    let (x_mat, y, _) = make_bart_regression_data(n, p, 3301);
+    let x_row_buf = mat_to_row_major(x_mat.as_ref());
+    let x_row = mat_ref_row_major(&x_row_buf, n, p).map_err(|e| e.to_string())?;
+    let bart_cfg = BartConfig {
+        kind: BartKind::Regression,
+        n_trees,
+        n_chains: 2,
+        n_warmup,
+        n_draws,
+        numcut: 40,
+        min_leaf_obs: 5,
+        compute_log_lik: true,
+        seed: 42,
+        ..BartConfig::default()
+    };
+    let ref_fit = BartModel::fit(x_mat.as_ref(), &y, &bart_cfg).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 2) } else { (1, 4) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "bart_regression_row_major",
+        warmup,
+        iters,
+        || {
+            let fit = BartModel::fit(black_box(x_row), black_box(&y), &bart_cfg)
+                .map_err(|e| e.to_string())?;
+            let max_diff = fit
+                .f_hat_train
+                .iter()
+                .zip(ref_fit.f_hat_train.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            if !max_diff.is_finite() || max_diff > 1e-11 {
+                return Err(format!(
+                    "bart_regression_row_major layout parity failed: diff={max_diff:.3e}"
+                ));
+            }
+            Ok(Some(max_diff))
+        },
+    )
+}
+
+fn make_bart_probit_data(n: usize, p: usize, seed: u64) -> (Mat<f64>, Vec<f64>) {
+    let mut rng = SoRng::seed(seed);
+    let x = Mat::from_fn(n, p, |_, _| 2.0 * rng.next_f64() - 1.0);
+    let y: Vec<f64> = (0..n)
+        .map(|i| {
+            let eta = 1.8 * x[(i, 0)] - 1.4 * x[(i, 1)] + 1.2 * x[(i, 0)] * x[(i, 1)];
+            if rng.next_f64() < norm_cdf(eta) {
+                1.0
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    (x, y)
+}
+
+fn bench_bart_probit_col_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p, n_trees, n_warmup, n_draws) = if cfg.quick {
+        (120, 4, 25, 50, 50)
+    } else {
+        (240, 6, 40, 100, 100)
+    };
+    let (x_mat, y) = make_bart_probit_data(n, p, 3302);
+    let x_col_buf = mat_to_col_major(x_mat.as_ref());
+    let x_col = mat_ref_col_major(&x_col_buf, n, p).map_err(|e| e.to_string())?;
+    let bart_cfg = BartConfig {
+        kind: BartKind::Probit,
+        n_trees,
+        n_chains: 2,
+        n_warmup,
+        n_draws,
+        numcut: 35,
+        min_leaf_obs: 5,
+        compute_log_lik: true,
+        seed: 77,
+        ..BartConfig::default()
+    };
+    let (warmup, iters) = if cfg.quick { (1, 2) } else { (1, 4) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "bart_probit_col_major",
+        warmup,
+        iters,
+        || {
+            let fit = BartModel::fit(black_box(x_col), black_box(&y), &bart_cfg)
+                .map_err(|e| e.to_string())?;
+            let probs = fit
+                .predict_mean(black_box(x_col))
+                .map_err(|e| e.to_string())?;
+            let acc = probs
+                .iter()
+                .zip(y.iter())
+                .filter(|&(&pr, &yi)| ((pr >= 0.5) as u8 as f64 - yi).abs() < 1e-12)
+                .count() as f64
+                / (n as f64);
+            if !acc.is_finite() || acc < 0.72 {
+                return Err(format!("bart_probit_col_major accuracy too low: {acc:.3}"));
+            }
+            Ok(Some(1.0 - acc))
+        },
+    )
+}
+
+fn bench_bart_probit_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, p, n_trees, n_warmup, n_draws) = if cfg.quick {
+        (120, 4, 25, 50, 50)
+    } else {
+        (240, 6, 40, 100, 100)
+    };
+    let (x_mat, y) = make_bart_probit_data(n, p, 3302);
+    let x_row_buf = mat_to_row_major(x_mat.as_ref());
+    let x_row = mat_ref_row_major(&x_row_buf, n, p).map_err(|e| e.to_string())?;
+    let bart_cfg = BartConfig {
+        kind: BartKind::Probit,
+        n_trees,
+        n_chains: 2,
+        n_warmup,
+        n_draws,
+        numcut: 35,
+        min_leaf_obs: 5,
+        compute_log_lik: true,
+        seed: 77,
+        ..BartConfig::default()
+    };
+    let ref_fit = BartModel::fit(x_mat.as_ref(), &y, &bart_cfg).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 2) } else { (1, 4) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "bart_probit_row_major",
+        warmup,
+        iters,
+        || {
+            let fit = BartModel::fit(black_box(x_row), black_box(&y), &bart_cfg)
+                .map_err(|e| e.to_string())?;
+            let max_diff = fit
+                .f_hat_train
+                .iter()
+                .zip(ref_fit.f_hat_train.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            if !max_diff.is_finite() || max_diff > 1e-11 {
+                return Err(format!(
+                    "bart_probit_row_major layout parity failed: diff={max_diff:.3e}"
+                ));
+            }
+            Ok(Some(max_diff))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [CaseFn; 23] = [
+    let cases: [CaseFn; 27] = [
         bench_nuts_linear_regression,
         bench_nuts_eight_schools_ncp,
         bench_nuts_logreg_fisher_diag,
@@ -1527,6 +1767,10 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         bench_hsgp_standalone_spectral_n500,
         bench_smc_abc_normal_p500,
         bench_compound_nuts_gibbs_changepoint,
+        bench_bart_regression_col_major,
+        bench_bart_regression_row_major,
+        bench_bart_probit_col_major,
+        bench_bart_probit_row_major,
     ];
     let mut results = Vec::with_capacity(cases.len());
     for func in cases {

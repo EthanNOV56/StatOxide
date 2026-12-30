@@ -15,28 +15,49 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyIterator, PyList};
 use so_core::{
-    ConfigBuilder, FitDiagnostics, HacKernel, MissingPolicy, ModelColumn, SummaryTable, Table,
-    TabularFit, VcovKind, WeightKind,
+    ConfigBuilder, FitDiagnostics, HacKernel, MissingPolicy, ModelColumn, SoError, SoResult, SoRng,
+    SummaryTable, Table, TabularFit, VcovKind, WeightKind,
 };
 use so_formula::Formula;
 use so_linalg::{Mat, MatRef, col_to_vec};
-use so_optim::{CoordinateDescentConfig, GramSufficientStats, IpmConfig, OptimConfig};
+use so_optim::{Bounds, CoordinateDescentConfig, GramSufficientStats, IpmConfig, OptimConfig};
 use so_reg::{
     BamConfig, BamFit, BamModel, BetaLink, BetaRegConfig, BetaRegModel, BinaryChoiceFit,
-    ClusterSpec, DebiasedLasso, DebiasedLassoConfig, DiscreteConfig, ElasticNetModel, GamConfig,
-    GamFit, GamModel, GamSmoothingMethod, GamSpec, GamTermPrediction, GeeConfig, GeeModel,
+    ClusterSpec, DebiasedLasso, DebiasedLassoConfig, DiscreteConfig, ElasticNetModel,
+    FixedXKnockoffs, FosrConfig, FosrFit, FosrPredictorFit, Fpca, FpcaConfig, FpcaFit,
+    FunctionOnScalarReg, FunctionalEffectFit, FunctionalPredictor, FusedLasso, FusedLassoConfig,
+    FusedLassoFit, FusedLassoSolver, GamConfig, GamFit, GamModel, GamSmoothingMethod, GamSpec,
+    GamTermPrediction, GamlssAlgorithm, GamlssConfig, GamlssFamily, GamlssFit, GamlssModel,
+    GamlssParamDesign, GamlssParamFit, GamlssParamSpec, GamlssPrediction, GeeConfig, GeeModel,
     GlmConfig, GlmFamily, GlmFit, GlmLink, GlmModel, GlmmApprox, GlmmConfig, GlmmFamily, GlmmFit,
-    GlmmModel, GlmmRandomTerm, GlmmSpec, GlsModel, GlsarModel, HeckmanTwoStep, HurdleKind,
-    HurdleModel, KernelReg, KernelRegKind, LinearFit, LinearPrediction, LmFTestResult, LmmConfig,
-    LmmFit, LmmModel, LmmSpec, LogitModel, MarginalEffectsResult, MmEstimator, MultinomialLogit,
-    NegBinModel, OlsModel, OrderedLink, OrderedModel, PenalizedLogitConfig, PenalizedLogitModel,
-    ProbitModel, QuantRegConfig, QuantRegFit, QuantRegModel, QuantRegSeMethod, RandomCovStructure,
-    RePcaReport, RecursiveLs, RestrictedLsModel, RidgeCvCriterion, RidgeModel, RlmConfig,
-    RlmCovType, RlmFit, RlmModel, RobustNorm, RollingOls, RollingOlsConfig, ScaleEstimator,
-    ScaleMethod, SmoothBasis, SmoothKernel, SmoothTerm, SmoothTestRow, SmoothingSpline, TobitModel,
-    VcovRequest, WildBootstrapConfig, WildBootstrapWeight, WlsModel, WorkingCorrelation,
-    ZeroInflatedFit, ZeroInflatedKind, ZeroInflatedModel,
-    parse_gam_formula as core_parse_gam_formula,
+    GlmmModel, GlmmRandomTerm, GlmmSpec, GlsModel, GlsarModel, GroupLasso, GroupLassoConfig,
+    GroupLassoCvFit, GroupLassoFit, GroupLassoPathFit, HeckmanTwoStep, HurdleKind, HurdleModel,
+    KernelReg, KernelRegKind, KnockoffConfig, KnockoffFdrMode, KnockoffMethod, KnockoffResult,
+    KnockoffStat, LassoLambdaScale, LinearFit, LinearPrediction, LmFTestResult, LmmConfig, LmmFit,
+    LmmModel, LmmSpec, LogitModel, MarginalEffectsResult, McpRegression, MixedLogitConfig,
+    MixedLogitFit, MixedLogitModel, MmEstimator, ModelXKnockoffs, MultinomialLogit, NegBinModel,
+    NestIiaDiagnostic, NestedLogitConfig, NestedLogitFit, NestedLogitModel, NlmeConfig, NlmeFit,
+    NlmeFunction, NlmeMethod, NlmeModel, NlsConfig, NlsFit, NlsFunction, NlsModel, NlsPrediction,
+    NlsProfileCi, NonconvexConfig, NonconvexCvFit, NonconvexFit, NonconvexMethod, NonconvexPathFit,
+    NonconvexPenalty, OlsModel, OrderedLink, OrderedModel, PaceConfig, PaceFit,
+    PenalizedLogitConfig, PenalizedLogitModel, PenalizedLoss, PolyhedralInferenceResult,
+    PriceParam, ProbitModel, QuadratureRule, QuantRegConfig, QuantRegFit, QuantRegModel,
+    QuantRegSeMethod, RandomCoefDist, RandomCovStructure, RePcaReport, RecursiveLs,
+    RegistrationResult, RestrictedLsModel, RidgeCvCriterion, RidgeModel, RlmConfig, RlmCovType,
+    RlmFit, RlmModel, RobustNorm, RollingOls, RollingOlsConfig, ScadRegression,
+    ScalarOnFunctionReg, ScaleEstimator, ScaleMethod, SelectiveInferenceConfig,
+    SelectiveInferenceResult, SelectiveInferenceRow, SmoothBasis, SmoothKernel, SmoothTerm,
+    SmoothTestRow, SmoothingSpline, SofrConfig, SofrFit, SparseCurve, SparseGroupLasso,
+    SparseGroupLassoConfig, SparseGroupLassoCvFit, SparseGroupLassoFit, SparseGroupLassoPathFit,
+    SrvfConfig, TobitModel, VcovRequest, WildBootstrapConfig, WildBootstrapWeight, WlsModel,
+    WorkingCorrelation, WtpEntry, WtpReport, ZeroInflatedFit, ZeroInflatedKind, ZeroInflatedModel,
+    flsa_1d as core_flsa_1d, fraiman_muniz_depth as core_fraiman_muniz_depth,
+    knockoff_threshold as core_knockoff_threshold, modified_band_depth as core_modified_band_depth,
+    parse_gam_formula as core_parse_gam_formula, quadrature_weights as core_quadrature_weights,
+    register_landmark as core_register_landmark, register_srvf as core_register_srvf,
+    selective_inference_lasso as core_selective_inference_lasso,
+    selective_inference_polyhedral as core_selective_inference_polyhedral,
+    solve_knockoff_s as core_solve_knockoff_s,
 };
 
 use crate::arrow_bridge::extract_table;
@@ -8564,6 +8585,6635 @@ fn fit_beta_reg<'py>(
 }
 
 // ============================================================================
+// Track 4 Slice 4A: NLS, NLME, GAMLSS, Nested Logit, Mixed Logit
+// ============================================================================
+
+fn extract_mat_2d_or_1d(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Mat<f64>> {
+    if let Ok(a2) = Array2F64::extract(obj) {
+        return Ok(a2.as_mat_ref()?.to_owned_mat());
+    }
+    if let Ok(a1) = Array1F64::extract(obj) {
+        let s = a1.as_slice()?;
+        return Ok(Mat::from_fn(s.len(), 1, |i, _| s[i]));
+    }
+    Err(PyTypeError::new_err(format!(
+        "{name} must be a 1D or 2D float64 array-like"
+    )))
+}
+
+fn parse_bounds_opt(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Bounds>> {
+    let Some(b_obj) = obj else {
+        return Ok(None);
+    };
+    if b_obj.is_none() {
+        return Ok(None);
+    }
+    let mut pairs: Vec<(Option<f64>, Option<f64>)> = Vec::new();
+    for item in b_obj
+        .try_iter()
+        .map_err(|_| PyTypeError::new_err("bounds must be a sequence of (low, high) pairs"))?
+    {
+        let elem = item?;
+        let parts: Vec<Bound<'_, PyAny>> = elem
+            .try_iter()
+            .map_err(|_| PyTypeError::new_err("each bound entry must be a 2-tuple (low, high)"))?
+            .collect::<PyResult<_>>()?;
+        if parts.len() != 2 {
+            return Err(PyValueError::new_err(format!(
+                "each bound entry must have length 2, got {}",
+                parts.len()
+            )));
+        }
+        let lo = if parts[0].is_none() {
+            None
+        } else {
+            Some(parts[0].extract::<f64>()?)
+        };
+        let hi = if parts[1].is_none() {
+            None
+        } else {
+            Some(parts[1].extract::<f64>()?)
+        };
+        pairs.push((lo, hi));
+    }
+    let bounds = Bounds::new(pairs).map_err(so_err_to_py)?;
+    Ok(Some(bounds))
+}
+
+fn parse_nls_vcov(name: &str) -> PyResult<VcovKind> {
+    match name.to_ascii_lowercase().as_str() {
+        "homoskedastic" | "classical" | "nonrobust" | "iid" => Ok(VcovKind::Homoskedastic),
+        "hc0" => Ok(VcovKind::HC0),
+        "hc1" => Ok(VcovKind::HC1),
+        "hc2" => Ok(VcovKind::HC2),
+        "hc3" => Ok(VcovKind::HC3),
+        "hc4" => Ok(VcovKind::HC4),
+        other => Err(PyValueError::new_err(format!(
+            "invalid NLS vcov `{other}` (expected 'homoskedastic' or 'hc0'..'hc4')"
+        ))),
+    }
+}
+
+fn parse_nlme_method(name: &str) -> PyResult<NlmeMethod> {
+    match name.to_ascii_lowercase().as_str() {
+        "lindstrom_bates" | "lindstrom-bates" | "lb" | "pnls" => Ok(NlmeMethod::LindstromBates),
+        "laplace" => Ok(NlmeMethod::Laplace),
+        other => Err(PyValueError::new_err(format!(
+            "invalid NLME method `{other}` (expected 'lindstrom_bates' or 'laplace')"
+        ))),
+    }
+}
+
+fn nlme_method_str(method: NlmeMethod) -> &'static str {
+    match method {
+        NlmeMethod::LindstromBates => "lindstrom_bates",
+        NlmeMethod::Laplace => "laplace",
+    }
+}
+
+fn parse_gamlss_family(name: &str) -> PyResult<GamlssFamily> {
+    match name.to_ascii_lowercase().as_str() {
+        "normal" | "no" | "gaussian" => Ok(GamlssFamily::Normal),
+        "log_normal" | "log-normal" | "lognormal" | "logno" => Ok(GamlssFamily::LogNormal),
+        "gamma" | "ga" => Ok(GamlssFamily::Gamma),
+        "beta" | "be" => Ok(GamlssFamily::Beta),
+        "neg_bin2" | "neg-bin2" | "negbin2" | "nbi" | "nb2" | "negative_binomial" => {
+            Ok(GamlssFamily::NegBin2)
+        }
+        "student_t" | "student-t" | "tf" | "t" => Ok(GamlssFamily::StudentT),
+        other => Err(PyValueError::new_err(format!(
+            "invalid GAMLSS family `{other}` (expected 'normal', 'log_normal', 'gamma', 'beta', 'neg_bin2', or 'student_t')"
+        ))),
+    }
+}
+
+fn gamlss_family_str(f: GamlssFamily) -> &'static str {
+    match f {
+        GamlssFamily::Normal => "normal",
+        GamlssFamily::LogNormal => "log_normal",
+        GamlssFamily::Gamma => "gamma",
+        GamlssFamily::Beta => "beta",
+        GamlssFamily::NegBin2 => "neg_bin2",
+        GamlssFamily::StudentT => "student_t",
+    }
+}
+
+fn parse_gamlss_algorithm(name: &str) -> PyResult<GamlssAlgorithm> {
+    match name.to_ascii_lowercase().as_str() {
+        "rs" => Ok(GamlssAlgorithm::Rs),
+        "cg" => Ok(GamlssAlgorithm::Cg),
+        other => Err(PyValueError::new_err(format!(
+            "invalid GAMLSS algorithm `{other}` (expected 'rs' or 'cg')"
+        ))),
+    }
+}
+
+fn gamlss_algorithm_str(a: GamlssAlgorithm) -> &'static str {
+    match a {
+        GamlssAlgorithm::Rs => "rs",
+        GamlssAlgorithm::Cg => "cg",
+    }
+}
+
+fn parse_random_coef_dist(name: &str) -> PyResult<RandomCoefDist> {
+    match name.to_ascii_lowercase().as_str() {
+        "normal" | "n" | "gaussian" => Ok(RandomCoefDist::Normal),
+        "log_normal" | "log-normal" | "lognormal" | "ln" => Ok(RandomCoefDist::LogNormal),
+        "triangular" | "t" | "tri" => Ok(RandomCoefDist::Triangular),
+        other => Err(PyValueError::new_err(format!(
+            "invalid random_coef_dist `{other}` (expected 'normal', 'log_normal', or 'triangular')"
+        ))),
+    }
+}
+
+fn random_coef_dist_str(d: RandomCoefDist) -> &'static str {
+    match d {
+        RandomCoefDist::Normal => "normal",
+        RandomCoefDist::LogNormal => "log_normal",
+        RandomCoefDist::Triangular => "triangular",
+    }
+}
+
+fn extract_usize_nested_list(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<Vec<usize>>> {
+    let mut out = Vec::new();
+    for item in obj.try_iter().map_err(|_| {
+        PyTypeError::new_err(format!("{name} must be a sequence of index sequences"))
+    })? {
+        let elem = item?;
+        out.push(extract_usize_vec(&elem)?);
+    }
+    Ok(out)
+}
+
+/// Thread-safe Python callable adapter implementing [`NlsFunction`].
+struct PyNlsFunctionAdapter {
+    func: Py<PyAny>,
+    jac_fn: Option<Py<PyAny>>,
+}
+
+impl NlsFunction for PyNlsFunctionAdapter {
+    fn eval(&self, x: MatRef<'_, f64>, theta: &[f64], f_out: &mut [f64]) -> SoResult<()> {
+        let n = x.nrows();
+        if f_out.len() != n {
+            return Err(SoError::DimensionMismatch {
+                context: "PyNlsFunctionAdapter::eval f_out".to_owned(),
+                expected: n,
+                actual: f_out.len(),
+            });
+        }
+        Python::attach(|py| -> SoResult<()> {
+            let x_arr = mat_to_pyarray2(py, x)
+                .map_err(|e| SoError::InvalidInput(format!("NLS func x conversion: {e}")))?;
+            let th_arr = PyArray1::from_slice(py, theta);
+            let res = self
+                .func
+                .bind(py)
+                .call1((x_arr, th_arr))
+                .map_err(|e| SoError::InvalidInput(format!("NLS func raised error: {e}")))?;
+            let a1 = Array1F64::extract(&res).map_err(|e| {
+                SoError::InvalidInput(format!("NLS func must return 1D float64: {e}"))
+            })?;
+            let s = a1
+                .as_slice()
+                .map_err(|e| SoError::InvalidInput(format!("NLS func slice error: {e}")))?;
+            if s.len() != n {
+                return Err(SoError::DimensionMismatch {
+                    context: "NLS func output length".to_owned(),
+                    expected: n,
+                    actual: s.len(),
+                });
+            }
+            for (i, &v) in s.iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(SoError::NumericalInstability(format!(
+                        "NLS func returned non-finite value at index {i}"
+                    )));
+                }
+                f_out[i] = v;
+            }
+            Ok(())
+        })
+    }
+
+    fn jacobian(&self, x: MatRef<'_, f64>, theta: &[f64], jac_out: &mut Mat<f64>) -> SoResult<()> {
+        let Some(ref jf) = self.jac_fn else {
+            let n = x.nrows();
+            let p = theta.len();
+            let scale = f64::EPSILON.cbrt();
+            let mut work = theta.to_vec();
+            let mut f_plus = vec![0.0_f64; n];
+            let mut f_minus = vec![0.0_f64; n];
+            for j in 0..p {
+                let tj = theta[j];
+                let h = scale * tj.abs().max(1.0);
+                let tp = tj + h;
+                let tm = tj - h;
+                let span = tp - tm;
+                work[j] = tp;
+                self.eval(x, &work, &mut f_plus)?;
+                work[j] = tm;
+                self.eval(x, &work, &mut f_minus)?;
+                work[j] = tj;
+                for i in 0..n {
+                    let d = (f_plus[i] - f_minus[i]) / span;
+                    if !d.is_finite() {
+                        return Err(SoError::NumericalInstability(format!(
+                            "NLS FD Jacobian non-finite at ({i}, {j})"
+                        )));
+                    }
+                    jac_out[(i, j)] = d;
+                }
+            }
+            return Ok(());
+        };
+        let n = x.nrows();
+        let p = theta.len();
+        Python::attach(|py| -> SoResult<()> {
+            let x_arr = mat_to_pyarray2(py, x)
+                .map_err(|e| SoError::InvalidInput(format!("NLS jac x conversion: {e}")))?;
+            let th_arr = PyArray1::from_slice(py, theta);
+            let res = jf
+                .bind(py)
+                .call1((x_arr, th_arr))
+                .map_err(|e| SoError::InvalidInput(format!("NLS jac raised error: {e}")))?;
+            let a2 = Array2F64::extract(&res).map_err(|e| {
+                SoError::InvalidInput(format!("NLS jac must return 2D float64: {e}"))
+            })?;
+            let mref = a2
+                .as_mat_ref()
+                .map_err(|e| SoError::InvalidInput(format!("NLS jac view error: {e}")))?;
+            if mref.nrows() != n || mref.ncols() != p {
+                return Err(SoError::DimensionMismatch {
+                    context: format!("NLS jac shape (expected ({n}, {p}))"),
+                    expected: n * p,
+                    actual: mref.nrows() * mref.ncols(),
+                });
+            }
+            for j in 0..p {
+                for i in 0..n {
+                    let v = mref[(i, j)];
+                    if !v.is_finite() {
+                        return Err(SoError::NumericalInstability(format!(
+                            "NLS jac returned non-finite value at ({i}, {j})"
+                        )));
+                    }
+                    jac_out[(i, j)] = v;
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Thread-safe Python callable adapter implementing [`NlmeFunction`].
+struct PyNlmeFunctionAdapter {
+    func: Py<PyAny>,
+    jac_fn: Option<Py<PyAny>>,
+}
+
+impl NlmeFunction for PyNlmeFunctionAdapter {
+    fn eval(
+        &self,
+        x_g: MatRef<'_, f64>,
+        beta: &[f64],
+        b_g: &[f64],
+        f_out: &mut [f64],
+    ) -> SoResult<()> {
+        let ng = x_g.nrows();
+        if f_out.len() != ng {
+            return Err(SoError::DimensionMismatch {
+                context: "PyNlmeFunctionAdapter::eval f_out".to_owned(),
+                expected: ng,
+                actual: f_out.len(),
+            });
+        }
+        Python::attach(|py| -> SoResult<()> {
+            let x_arr = mat_to_pyarray2(py, x_g)
+                .map_err(|e| SoError::InvalidInput(format!("NLME func x conversion: {e}")))?;
+            let beta_arr = PyArray1::from_slice(py, beta);
+            let b_arr = PyArray1::from_slice(py, b_g);
+            let res = self
+                .func
+                .bind(py)
+                .call1((x_arr, beta_arr, b_arr))
+                .map_err(|e| SoError::InvalidInput(format!("NLME func raised error: {e}")))?;
+            let a1 = Array1F64::extract(&res).map_err(|e| {
+                SoError::InvalidInput(format!("NLME func must return 1D float64: {e}"))
+            })?;
+            let s = a1
+                .as_slice()
+                .map_err(|e| SoError::InvalidInput(format!("NLME func slice error: {e}")))?;
+            if s.len() != ng {
+                return Err(SoError::DimensionMismatch {
+                    context: "NLME func output length".to_owned(),
+                    expected: ng,
+                    actual: s.len(),
+                });
+            }
+            for (i, &v) in s.iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(SoError::NumericalInstability(format!(
+                        "NLME func returned non-finite value at index {i}"
+                    )));
+                }
+                f_out[i] = v;
+            }
+            Ok(())
+        })
+    }
+
+    fn jacobians(
+        &self,
+        x_g: MatRef<'_, f64>,
+        beta: &[f64],
+        b_g: &[f64],
+        x_jac: &mut Mat<f64>,
+        z_jac: &mut Mat<f64>,
+    ) -> SoResult<()> {
+        let Some(ref jf) = self.jac_fn else {
+            let ng = x_g.nrows();
+            let p = beta.len();
+            let q = b_g.len();
+            let scale = f64::EPSILON.cbrt();
+            let mut f_plus = vec![0.0_f64; ng];
+            let mut f_minus = vec![0.0_f64; ng];
+            let mut b_work = beta.to_vec();
+            for j in 0..p {
+                let bj = beta[j];
+                let h = scale * bj.abs().max(1.0);
+                let bp = bj + h;
+                let bm = bj - h;
+                let span = bp - bm;
+                b_work[j] = bp;
+                self.eval(x_g, &b_work, b_g, &mut f_plus)?;
+                b_work[j] = bm;
+                self.eval(x_g, &b_work, b_g, &mut f_minus)?;
+                b_work[j] = bj;
+                for i in 0..ng {
+                    let d = (f_plus[i] - f_minus[i]) / span;
+                    if !d.is_finite() {
+                        return Err(SoError::NumericalInstability(format!(
+                            "NLME FD d/dbeta non-finite at ({i}, {j})"
+                        )));
+                    }
+                    x_jac[(i, j)] = d;
+                }
+            }
+            let mut r_work = b_g.to_vec();
+            for k in 0..q {
+                let rk = b_g[k];
+                let h = scale * rk.abs().max(1.0);
+                let rp = rk + h;
+                let rm = rk - h;
+                let span = rp - rm;
+                r_work[k] = rp;
+                self.eval(x_g, beta, &r_work, &mut f_plus)?;
+                r_work[k] = rm;
+                self.eval(x_g, beta, &r_work, &mut f_minus)?;
+                r_work[k] = rk;
+                for i in 0..ng {
+                    let d = (f_plus[i] - f_minus[i]) / span;
+                    if !d.is_finite() {
+                        return Err(SoError::NumericalInstability(format!(
+                            "NLME FD d/db non-finite at ({i}, {k})"
+                        )));
+                    }
+                    z_jac[(i, k)] = d;
+                }
+            }
+            return Ok(());
+        };
+        let ng = x_g.nrows();
+        let p = beta.len();
+        let q = b_g.len();
+        Python::attach(|py| -> SoResult<()> {
+            let x_arr = mat_to_pyarray2(py, x_g)
+                .map_err(|e| SoError::InvalidInput(format!("NLME jac x conversion: {e}")))?;
+            let beta_arr = PyArray1::from_slice(py, beta);
+            let b_arr = PyArray1::from_slice(py, b_g);
+            let res = jf
+                .bind(py)
+                .call1((x_arr, beta_arr, b_arr))
+                .map_err(|e| SoError::InvalidInput(format!("NLME jac raised error: {e}")))?;
+            let pair: Vec<Bound<'_, PyAny>> = res
+                .try_iter()
+                .map_err(|e| {
+                    SoError::InvalidInput(format!(
+                        "NLME jac must return a 2-tuple (x_jac, z_jac): {e}"
+                    ))
+                })?
+                .collect::<PyResult<_>>()
+                .map_err(|e| SoError::InvalidInput(format!("NLME jac unpack error: {e}")))?;
+            if pair.len() != 2 {
+                return Err(SoError::InvalidInput(format!(
+                    "NLME jac must return a 2-tuple (x_jac, z_jac), got len {}",
+                    pair.len()
+                )));
+            }
+            let xja = Array2F64::extract(&pair[0])
+                .map_err(|e| SoError::InvalidInput(format!("NLME x_jac extract: {e}")))?;
+            let zja = Array2F64::extract(&pair[1])
+                .map_err(|e| SoError::InvalidInput(format!("NLME z_jac extract: {e}")))?;
+            let xm = xja
+                .as_mat_ref()
+                .map_err(|e| SoError::InvalidInput(format!("NLME x_jac view: {e}")))?;
+            let zm = zja
+                .as_mat_ref()
+                .map_err(|e| SoError::InvalidInput(format!("NLME z_jac view: {e}")))?;
+            if xm.nrows() != ng || xm.ncols() != p || zm.nrows() != ng || zm.ncols() != q {
+                return Err(SoError::DimensionMismatch {
+                    context: "NLME jac shapes".to_owned(),
+                    expected: ng * (p + q),
+                    actual: xm.nrows() * xm.ncols() + zm.nrows() * zm.ncols(),
+                });
+            }
+            for j in 0..p {
+                for i in 0..ng {
+                    x_jac[(i, j)] = xm[(i, j)];
+                }
+            }
+            for k in 0..q {
+                for i in 0..ng {
+                    z_jac[(i, k)] = zm[(i, k)];
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+fn nls_profile_ci_to_pylist<'py>(
+    py: Python<'py>,
+    cis: &[NlsProfileCi],
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for c in cis {
+        let d = PyDict::new(py);
+        d.set_item("param_name", &c.param_name)?;
+        d.set_item("lower", c.lower)?;
+        d.set_item("upper", c.upper)?;
+        d.set_item("level", c.level)?;
+        d.set_item("unbounded_lower", c.unbounded_lower)?;
+        d.set_item("unbounded_upper", c.unbounded_upper)?;
+        list.append(d)?;
+    }
+    Ok(list)
+}
+
+fn nls_prediction_to_pydict<'py>(
+    py: Python<'py>,
+    pred: NlsPrediction,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("mean", vec_f64_to_pyarray1(py, pred.mean))?;
+    out.set_item("se_mean", vec_f64_to_pyarray1(py, pred.se_mean))?;
+    out.set_item("se_pred", vec_f64_to_pyarray1(py, pred.se_pred))?;
+    out.set_item("mean_ci", conf_ints_to_pylist(py, &pred.mean_ci)?)?;
+    out.set_item("pred_ci", conf_ints_to_pylist(py, &pred.pred_ci)?)?;
+    Ok(out)
+}
+
+/// Frozen Nonlinear Least Squares result handle returned by `fit_nls`.
+#[pyclass(frozen, mapping, name = "NlsResult", module = "statoxide.reg")]
+pub(crate) struct PyNlsResult {
+    inner: NlsFit,
+    func: Arc<PyNlsFunctionAdapter>,
+}
+
+impl PyReadonlyMapping for PyNlsResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("params", PyArray1::from_slice(py, &self.inner.params))?;
+        out.set_item("vcov", mat_to_pyarray2(py, self.inner.vcov.as_ref())?)?;
+        out.set_item("bread", mat_to_pyarray2(py, self.inner.bread.as_ref())?)?;
+        out.set_item(
+            "std_errors",
+            PyArray1::from_slice(py, &self.inner.std_errors),
+        )?;
+        out.set_item("t_values", PyArray1::from_slice(py, &self.inner.t_values))?;
+        out.set_item("p_values", PyArray1::from_slice(py, &self.inner.p_values))?;
+        out.set_item("conf_int", conf_ints_to_pylist(py, &self.inner.conf_int)?)?;
+        out.set_item("fitted", PyArray1::from_slice(py, &self.inner.fitted))?;
+        out.set_item("residuals", PyArray1::from_slice(py, &self.inner.residuals))?;
+        out.set_item("rss", self.inner.rss)?;
+        out.set_item("sigma2", self.inner.sigma2)?;
+        out.set_item("sigma", self.inner.sigma)?;
+        out.set_item("df_resid", self.inner.df_resid)?;
+        out.set_item("relative_offset", self.inner.relative_offset)?;
+        out.set_item("log_likelihood", self.inner.log_likelihood)?;
+        out.set_item("aic", self.inner.aic)?;
+        out.set_item("bic", self.inner.bic)?;
+        out.set_item("vcov_kind", self.inner.vcov_kind.to_string())?;
+        out.set_item("n_obs", self.inner.n_obs)?;
+        out.set_item("iterations", self.inner.iterations)?;
+        out.set_item("converged", self.inner.converged)?;
+        out.set_item("param_names", self.inner.param_names.clone())?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyNlsResult {
+    #[getter]
+    fn params<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.params)
+    }
+    #[getter]
+    fn vcov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.vcov.as_ref())
+    }
+    #[getter]
+    fn bread<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.bread.as_ref())
+    }
+    #[getter]
+    fn std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.std_errors)
+    }
+    #[getter]
+    fn t_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.t_values)
+    }
+    #[getter]
+    fn p_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.p_values)
+    }
+    #[getter]
+    fn conf_int<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        conf_ints_to_pylist(py, &self.inner.conf_int)
+    }
+    #[getter]
+    fn fitted<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.fitted)
+    }
+    #[getter]
+    fn residuals<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.residuals)
+    }
+    #[getter]
+    fn rss(&self) -> f64 {
+        self.inner.rss
+    }
+    #[getter]
+    fn sigma2(&self) -> f64 {
+        self.inner.sigma2
+    }
+    #[getter]
+    fn sigma(&self) -> f64 {
+        self.inner.sigma
+    }
+    #[getter]
+    fn df_resid(&self) -> f64 {
+        self.inner.df_resid
+    }
+    #[getter]
+    fn relative_offset(&self) -> f64 {
+        self.inner.relative_offset
+    }
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.inner.log_likelihood
+    }
+    #[getter]
+    fn aic(&self) -> f64 {
+        self.inner.aic
+    }
+    #[getter]
+    fn bic(&self) -> f64 {
+        self.inner.bic
+    }
+    #[getter]
+    fn vcov_kind(&self) -> String {
+        self.inner.vcov_kind.to_string()
+    }
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.n_obs
+    }
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.inner.iterations
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.converged
+    }
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.inner.param_names.clone()
+    }
+
+    #[pyo3(signature = (x_new, func = None))]
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+        func: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let x_mat = extract_mat_2d_or_1d(x_new, "x_new")?;
+        let adapter = match func {
+            Some(f) => {
+                if !f.is_callable() {
+                    return Err(PyTypeError::new_err("func must be callable"));
+                }
+                Arc::new(PyNlsFunctionAdapter {
+                    func: f.clone().unbind(),
+                    jac_fn: None,
+                })
+            }
+            None => Arc::clone(&self.func),
+        };
+        let inner = &self.inner;
+        let preds = py
+            .detach(|| inner.predict_values(x_mat.as_ref(), adapter.as_ref()))
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, preds))
+    }
+
+    #[pyo3(signature = (x_new, weights_new = None, alpha = 0.05, func = None, jac = None))]
+    fn predict_with_se<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+        weights_new: Option<&Bound<'py, PyAny>>,
+        alpha: f64,
+        func: Option<&Bound<'py, PyAny>>,
+        jac: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let x_mat = extract_mat_2d_or_1d(x_new, "x_new")?;
+        let wn_vec = match weights_new {
+            Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+            None => None,
+        };
+        let adapter = match func {
+            Some(f) => {
+                if !f.is_callable() {
+                    return Err(PyTypeError::new_err("func must be callable"));
+                }
+                Arc::new(PyNlsFunctionAdapter {
+                    func: f.clone().unbind(),
+                    jac_fn: jac.map(|j| j.clone().unbind()),
+                })
+            }
+            None => Arc::clone(&self.func),
+        };
+        let inner = &self.inner;
+        let pred = py
+            .detach(|| {
+                inner.predict_with_se(x_mat.as_ref(), adapter.as_ref(), wn_vec.as_deref(), alpha)
+            })
+            .map_err(so_err_to_py)?;
+        nls_prediction_to_pydict(py, pred)
+    }
+
+    #[pyo3(signature = (x, y, alpha = 0.05, func = None, jac = None))]
+    fn profile_ci<'py>(
+        &self,
+        py: Python<'py>,
+        x: &Bound<'py, PyAny>,
+        y: &Bound<'py, PyAny>,
+        alpha: f64,
+        func: Option<&Bound<'py, PyAny>>,
+        jac: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let x_mat = extract_mat_2d_or_1d(x, "x")?;
+        let yh = Array1F64::extract(y)?;
+        let ys = yh.as_slice()?;
+        let adapter = match func {
+            Some(f) => {
+                if !f.is_callable() {
+                    return Err(PyTypeError::new_err("func must be callable"));
+                }
+                Arc::new(PyNlsFunctionAdapter {
+                    func: f.clone().unbind(),
+                    jac_fn: jac.map(|j| j.clone().unbind()),
+                })
+            }
+            None => Arc::clone(&self.func),
+        };
+        let inner = &self.inner;
+        let cis = py
+            .detach(|| inner.profile_confint(x_mat.as_ref(), ys, adapter.as_ref(), alpha))
+            .map_err(so_err_to_py)?;
+        nls_profile_ci_to_pylist(py, &cis)
+    }
+
+    fn to_estimate_vec(&self, sample: &PySample) -> PyResult<PyEstimateVec> {
+        let root = sample.root_sample()?;
+        let ev = self.inner.to_estimate_vec(root).map_err(so_err_to_py)?;
+        Ok(PyEstimateVec::from_inner(ev))
+    }
+
+    fn summary(&self) -> PySummaryTable {
+        PySummaryTable::new(self.inner.summary())
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __str__(&self) -> String {
+        self.inner.summary().to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "NlsResult(n_obs={}, n_params={}, rss={:.6}, converged={})",
+            self.inner.n_obs,
+            self.inner.params.len(),
+            self.inner.rss,
+            self.inner.converged,
+        )
+    }
+}
+
+/// Fit Nonlinear Least Squares (Bates & Watts 1988; R `stats::nls` parity).
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    func,
+    theta_init,
+    jac = None,
+    weights = None,
+    bounds = None,
+    vcov = "homoskedastic",
+    conv_tol = 1e-5,
+    max_gn_iter = 100,
+    max_iter = 500,
+    tol = 1e-9,
+    alpha = 0.05,
+    param_names = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full NlsConfig surface with callbacks, bounds, weights, and VCOV"
+)]
+fn fit_nls<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    func: &Bound<'py, PyAny>,
+    theta_init: &Bound<'py, PyAny>,
+    jac: Option<&Bound<'py, PyAny>>,
+    weights: Option<&Bound<'py, PyAny>>,
+    bounds: Option<&Bound<'py, PyAny>>,
+    vcov: &str,
+    conv_tol: f64,
+    max_gn_iter: usize,
+    max_iter: usize,
+    tol: f64,
+    alpha: f64,
+    param_names: Option<Vec<String>>,
+) -> PyResult<PyNlsResult> {
+    if !func.is_callable() {
+        return Err(PyTypeError::new_err("func must be callable"));
+    }
+    if let Some(jf) = jac
+        && !jf.is_callable()
+    {
+        return Err(PyTypeError::new_err("jac must be callable"));
+    }
+    let x_mat = extract_mat_2d_or_1d(x, "x")?;
+    let yh = Array1F64::extract(y)?;
+    let ys = yh.as_slice()?;
+    let th_h = Array1F64::extract(theta_init)?;
+    let th_vec = th_h.as_slice()?.to_vec();
+    let w_vec = match weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let parsed_bounds = parse_bounds_opt(bounds)?;
+    let cfg = NlsConfig {
+        optim: OptimConfig {
+            max_iter,
+            grad_tol: tol,
+            f_tol: tol * 1e-4,
+            x_tol: tol * 1e-4,
+        },
+        conv_tol,
+        max_gn_iter,
+        weights: w_vec,
+        vcov: parse_nls_vcov(vcov)?,
+        bounds: parsed_bounds,
+        alpha,
+    };
+    let adapter = Arc::new(PyNlsFunctionAdapter {
+        func: func.clone().unbind(),
+        jac_fn: jac.map(|j| j.clone().unbind()),
+    });
+    let fit = py
+        .detach(|| {
+            NlsModel::fit(
+                x_mat.as_ref(),
+                ys,
+                adapter.as_ref(),
+                &th_vec,
+                &cfg,
+                param_names.as_deref(),
+            )
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyNlsResult {
+        inner: fit,
+        func: adapter,
+    })
+}
+
+/// Frozen Nonlinear Mixed-Effects result handle returned by `fit_nlme`.
+#[pyclass(frozen, mapping, name = "NlmeResult", module = "statoxide.reg")]
+pub(crate) struct PyNlmeResult {
+    inner: NlmeFit,
+    func: Arc<PyNlmeFunctionAdapter>,
+}
+
+impl PyReadonlyMapping for PyNlmeResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("beta", PyArray1::from_slice(py, &self.inner.beta))?;
+        out.set_item(
+            "vcov_beta",
+            mat_to_pyarray2(py, self.inner.vcov_beta.as_ref())?,
+        )?;
+        out.set_item(
+            "std_errors",
+            PyArray1::from_slice(py, &self.inner.std_errors),
+        )?;
+        out.set_item("t_values", PyArray1::from_slice(py, &self.inner.t_values))?;
+        out.set_item("p_values", PyArray1::from_slice(py, &self.inner.p_values))?;
+        out.set_item("conf_int", conf_ints_to_pylist(py, &self.inner.conf_int)?)?;
+        out.set_item(
+            "random_cov",
+            mat_to_pyarray2(py, self.inner.random_cov.as_ref())?,
+        )?;
+        out.set_item(
+            "lambda_rel",
+            mat_to_pyarray2(py, self.inner.lambda_rel.as_ref())?,
+        )?;
+        out.set_item("sigma2", self.inner.sigma2)?;
+        out.set_item(
+            "random_effects",
+            mat_to_pyarray2(py, self.inner.random_effects.as_ref())?,
+        )?;
+        out.set_item(
+            "group_ids",
+            vec_usize_to_pyarray1(py, self.inner.group_ids.clone())?,
+        )?;
+        out.set_item(
+            "fitted_fixed",
+            PyArray1::from_slice(py, &self.inner.fitted_fixed),
+        )?;
+        out.set_item(
+            "fitted_conditional",
+            PyArray1::from_slice(py, &self.inner.fitted_conditional),
+        )?;
+        out.set_item("residuals", PyArray1::from_slice(py, &self.inner.residuals))?;
+        out.set_item("log_likelihood", self.inner.log_likelihood)?;
+        out.set_item("deviance", self.inner.deviance)?;
+        out.set_item("aic", self.inner.aic)?;
+        out.set_item("bic", self.inner.bic)?;
+        out.set_item("method", nlme_method_str(self.inner.method))?;
+        out.set_item(
+            "cov_structure",
+            random_cov_structure_str(self.inner.cov_structure),
+        )?;
+        out.set_item("reml", self.inner.reml)?;
+        out.set_item("n_obs", self.inner.n_obs)?;
+        out.set_item("n_groups", self.inner.n_groups)?;
+        out.set_item("iterations", self.inner.iterations)?;
+        out.set_item("converged", self.inner.converged)?;
+        out.set_item("param_names", self.inner.param_names.clone())?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyNlmeResult {
+    #[getter]
+    fn beta<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.beta)
+    }
+    #[getter]
+    fn vcov_beta<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.vcov_beta.as_ref())
+    }
+    #[getter]
+    fn std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.std_errors)
+    }
+    #[getter]
+    fn t_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.t_values)
+    }
+    #[getter]
+    fn p_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.p_values)
+    }
+    #[getter]
+    fn conf_int<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        conf_ints_to_pylist(py, &self.inner.conf_int)
+    }
+    #[getter]
+    fn random_cov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.random_cov.as_ref())
+    }
+    #[getter]
+    fn lambda_rel<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.lambda_rel.as_ref())
+    }
+    #[getter]
+    fn sigma2(&self) -> f64 {
+        self.inner.sigma2
+    }
+    #[getter]
+    fn random_effects<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.random_effects.as_ref())
+    }
+    #[getter]
+    fn group_ids<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.inner.group_ids.clone())
+    }
+    #[getter]
+    fn fitted_fixed<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.fitted_fixed)
+    }
+    #[getter]
+    fn fitted_conditional<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.fitted_conditional)
+    }
+    #[getter]
+    fn residuals<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.residuals)
+    }
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.inner.log_likelihood
+    }
+    #[getter]
+    fn deviance(&self) -> f64 {
+        self.inner.deviance
+    }
+    #[getter]
+    fn aic(&self) -> f64 {
+        self.inner.aic
+    }
+    #[getter]
+    fn bic(&self) -> f64 {
+        self.inner.bic
+    }
+    #[getter]
+    fn method(&self) -> &'static str {
+        nlme_method_str(self.inner.method)
+    }
+    #[getter]
+    fn cov_structure(&self) -> &'static str {
+        random_cov_structure_str(self.inner.cov_structure)
+    }
+    #[getter]
+    fn reml(&self) -> bool {
+        self.inner.reml
+    }
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.n_obs
+    }
+    #[getter]
+    fn n_groups(&self) -> usize {
+        self.inner.n_groups
+    }
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.inner.iterations
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.converged
+    }
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.inner.param_names.clone()
+    }
+
+    #[pyo3(signature = (x_new, func = None))]
+    fn predict_fixed<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+        func: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let x_mat = extract_mat_2d_or_1d(x_new, "x_new")?;
+        let adapter = match func {
+            Some(f) => {
+                if !f.is_callable() {
+                    return Err(PyTypeError::new_err("func must be callable"));
+                }
+                Arc::new(PyNlmeFunctionAdapter {
+                    func: f.clone().unbind(),
+                    jac_fn: None,
+                })
+            }
+            None => Arc::clone(&self.func),
+        };
+        let inner = &self.inner;
+        let preds = py
+            .detach(|| inner.predict_fixed(x_mat.as_ref(), adapter.as_ref()))
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, preds))
+    }
+
+    #[pyo3(signature = (x_new, groups_new, func = None))]
+    fn predict_conditional<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+        groups_new: &Bound<'py, PyAny>,
+        func: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let x_mat = extract_mat_2d_or_1d(x_new, "x_new")?;
+        let grp = extract_usize_vec(groups_new)?;
+        let adapter = match func {
+            Some(f) => {
+                if !f.is_callable() {
+                    return Err(PyTypeError::new_err("func must be callable"));
+                }
+                Arc::new(PyNlmeFunctionAdapter {
+                    func: f.clone().unbind(),
+                    jac_fn: None,
+                })
+            }
+            None => Arc::clone(&self.func),
+        };
+        let inner = &self.inner;
+        let preds = py
+            .detach(|| inner.predict_conditional(x_mat.as_ref(), &grp, adapter.as_ref()))
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, preds))
+    }
+
+    fn to_estimate_vec(&self, sample: &PySample) -> PyResult<PyEstimateVec> {
+        let root = sample.root_sample()?;
+        let ev = self.inner.to_estimate_vec(root).map_err(so_err_to_py)?;
+        Ok(PyEstimateVec::from_inner(ev))
+    }
+
+    fn summary(&self) -> PySummaryTable {
+        PySummaryTable::new(self.inner.summary())
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __str__(&self) -> String {
+        self.inner.summary().to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "NlmeResult(method='{}', n_obs={}, n_groups={}, n_beta={}, converged={})",
+            nlme_method_str(self.inner.method),
+            self.inner.n_obs,
+            self.inner.n_groups,
+            self.inner.beta.len(),
+            self.inner.converged,
+        )
+    }
+}
+
+/// Fit Nonlinear Mixed-Effects Model (Lindstrom–Bates PNLS/LME or profiled Laplace).
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    groups,
+    func,
+    beta_init,
+    q_random = 1,
+    jac = None,
+    method = "lindstrom_bates",
+    reml = true,
+    cov_structure = "unstructured",
+    rank = None,
+    heterogeneous = false,
+    time_coords = None,
+    max_iter = 50,
+    pnls_max_iter = 50,
+    tol = 1e-6,
+    alpha = 0.05,
+    param_names = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full NlmeConfig surface with method, cov_structure, and callbacks"
+)]
+fn fit_nlme<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    groups: &Bound<'py, PyAny>,
+    func: &Bound<'py, PyAny>,
+    beta_init: &Bound<'py, PyAny>,
+    q_random: usize,
+    jac: Option<&Bound<'py, PyAny>>,
+    method: &str,
+    reml: bool,
+    cov_structure: &str,
+    rank: Option<usize>,
+    heterogeneous: bool,
+    time_coords: Option<&Bound<'py, PyAny>>,
+    max_iter: usize,
+    pnls_max_iter: usize,
+    tol: f64,
+    alpha: f64,
+    param_names: Option<Vec<String>>,
+) -> PyResult<PyNlmeResult> {
+    if !func.is_callable() {
+        return Err(PyTypeError::new_err("func must be callable"));
+    }
+    if let Some(jf) = jac
+        && !jf.is_callable()
+    {
+        return Err(PyTypeError::new_err("jac must be callable"));
+    }
+    let x_mat = extract_mat_2d_or_1d(x, "x")?;
+    let yh = Array1F64::extract(y)?;
+    let ys = yh.as_slice()?;
+    let grp = extract_usize_vec(groups)?;
+    let b_h = Array1F64::extract(beta_init)?;
+    let b_vec = b_h.as_slice()?.to_vec();
+    let tc_vec = match time_coords {
+        Some(tc) => Some(Array1F64::extract(tc)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let cfg = NlmeConfig {
+        method: parse_nlme_method(method)?,
+        reml,
+        cov_structure: parse_random_cov_structure(cov_structure, rank, heterogeneous)?,
+        time_coords: tc_vec,
+        max_iter,
+        pnls_max_iter,
+        tol,
+        optim: OptimConfig {
+            max_iter: 250,
+            grad_tol: 1e-7,
+            f_tol: 1e-12,
+            x_tol: 1e-12,
+        },
+        alpha,
+    };
+    let adapter = Arc::new(PyNlmeFunctionAdapter {
+        func: func.clone().unbind(),
+        jac_fn: jac.map(|j| j.clone().unbind()),
+    });
+    let fit = py
+        .detach(|| {
+            NlmeModel::fit(
+                x_mat.as_ref(),
+                ys,
+                &grp,
+                adapter.as_ref(),
+                &b_vec,
+                q_random,
+                &cfg,
+                param_names.as_deref(),
+            )
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyNlmeResult {
+        inner: fit,
+        func: adapter,
+    })
+}
+
+fn gamlss_param_fit_to_pydict<'py>(
+    py: Python<'py>,
+    pf: &GamlssParamFit,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("param_label", &pf.param_label)?;
+    d.set_item("link", format!("{:?}", pf.link))?;
+    d.set_item("has_intercept", pf.has_intercept)?;
+    d.set_item("n_param_external", pf.n_param_external)?;
+    d.set_item("coefficients", PyArray1::from_slice(py, &pf.coefficients))?;
+    d.set_item("std_errors", PyArray1::from_slice(py, &pf.std_errors))?;
+    d.set_item("z_values", PyArray1::from_slice(py, &pf.z_values))?;
+    d.set_item("p_values", PyArray1::from_slice(py, &pf.p_values))?;
+    d.set_item("conf_int", conf_ints_to_pylist(py, &pf.conf_int)?)?;
+    d.set_item("vcov", mat_to_pyarray2(py, pf.vcov.as_ref())?)?;
+    d.set_item("param_names", pf.param_names.clone())?;
+    d.set_item("lambdas", PyArray1::from_slice(py, &pf.lambdas))?;
+    d.set_item("edf", pf.edf)?;
+    d.set_item("fitted_eta", PyArray1::from_slice(py, &pf.fitted_eta))?;
+    d.set_item("fitted_theta", PyArray1::from_slice(py, &pf.fitted_theta))?;
+    Ok(d)
+}
+
+fn gamlss_prediction_to_pydict<'py>(
+    py: Python<'py>,
+    pred: GamlssPrediction,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("mu", vec_f64_to_pyarray1(py, pred.mu))?;
+    out.set_item("sigma", vec_f64_to_pyarray1(py, pred.sigma))?;
+    match pred.nu {
+        Some(v) => out.set_item("nu", vec_f64_to_pyarray1(py, v))?,
+        None => out.set_item("nu", py.None())?,
+    }
+    let eta_list = PyList::empty(py);
+    for e in pred.eta {
+        eta_list.append(vec_f64_to_pyarray1(py, e))?;
+    }
+    out.set_item("eta", eta_list)?;
+    Ok(out)
+}
+
+/// Frozen GAMLSS result handle returned by `fit_gamlss`.
+#[pyclass(frozen, mapping, name = "GamlssResult", module = "statoxide.reg")]
+pub(crate) struct PyGamlssResult {
+    inner: GamlssFit,
+}
+
+impl PyReadonlyMapping for PyGamlssResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("family", gamlss_family_str(self.inner.family))?;
+        out.set_item("algorithm", gamlss_algorithm_str(self.inner.algorithm))?;
+        let plist = PyList::empty(py);
+        for pf in &self.inner.params {
+            plist.append(gamlss_param_fit_to_pydict(py, pf)?)?;
+        }
+        out.set_item("params", plist)?;
+        out.set_item(
+            "mu",
+            PyArray1::from_slice(py, &self.inner.params[0].fitted_theta),
+        )?;
+        out.set_item(
+            "sigma",
+            PyArray1::from_slice(py, &self.inner.params[1].fitted_theta),
+        )?;
+        match self.inner.params.get(2) {
+            Some(pf) => out.set_item("nu", PyArray1::from_slice(py, &pf.fitted_theta))?,
+            None => out.set_item("nu", py.None())?,
+        }
+        out.set_item("log_likelihood", self.inner.log_likelihood)?;
+        out.set_item("global_deviance", self.inner.global_deviance)?;
+        out.set_item("edf_total", self.inner.edf_total)?;
+        out.set_item("aic", self.inner.aic)?;
+        out.set_item("bic", self.inner.bic)?;
+        out.set_item("n_obs", self.inner.n_obs)?;
+        out.set_item("iterations", self.inner.iterations)?;
+        out.set_item("converged", self.inner.converged)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyGamlssResult {
+    #[getter]
+    fn family(&self) -> &'static str {
+        gamlss_family_str(self.inner.family)
+    }
+    #[getter]
+    fn algorithm(&self) -> &'static str {
+        gamlss_algorithm_str(self.inner.algorithm)
+    }
+    #[getter]
+    fn params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let plist = PyList::empty(py);
+        for pf in &self.inner.params {
+            plist.append(gamlss_param_fit_to_pydict(py, pf)?)?;
+        }
+        Ok(plist)
+    }
+    #[getter]
+    fn mu<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.params[0].fitted_theta)
+    }
+    #[getter]
+    fn sigma<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.params[1].fitted_theta)
+    }
+    #[getter]
+    fn nu<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<f64>>> {
+        self.inner
+            .params
+            .get(2)
+            .map(|pf| PyArray1::from_slice(py, &pf.fitted_theta))
+    }
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.inner.log_likelihood
+    }
+    #[getter]
+    fn global_deviance(&self) -> f64 {
+        self.inner.global_deviance
+    }
+    #[getter]
+    fn edf_total(&self) -> f64 {
+        self.inner.edf_total
+    }
+    #[getter]
+    fn aic(&self) -> f64 {
+        self.inner.aic
+    }
+    #[getter]
+    fn bic(&self) -> f64 {
+        self.inner.bic
+    }
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.n_obs
+    }
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.inner.iterations
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.converged
+    }
+
+    #[pyo3(signature = (penalty_k = 2.0))]
+    fn gaic(&self, penalty_k: f64) -> f64 {
+        self.inner.gaic(penalty_k)
+    }
+
+    #[pyo3(signature = (
+        x_mu = None,
+        x_sigma = None,
+        x_nu = None,
+        x_smooth_mu = None,
+        x_smooth_sigma = None,
+        x_smooth_nu = None,
+    ))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors per-parameter distributional design inputs of fit_gamlss"
+    )]
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_mu: Option<&Bound<'py, PyAny>>,
+        x_sigma: Option<&Bound<'py, PyAny>>,
+        x_nu: Option<&Bound<'py, PyAny>>,
+        x_smooth_mu: Option<&Bound<'py, PyAny>>,
+        x_smooth_sigma: Option<&Bound<'py, PyAny>>,
+        x_smooth_nu: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let xm = x_mu.map(|o| extract_mat_2d_or_1d(o, "x_mu")).transpose()?;
+        let xs = x_sigma
+            .map(|o| extract_mat_2d_or_1d(o, "x_sigma"))
+            .transpose()?;
+        let xn = x_nu.map(|o| extract_mat_2d_or_1d(o, "x_nu")).transpose()?;
+        let xsm = x_smooth_mu
+            .map(|o| extract_mat_2d_or_1d(o, "x_smooth_mu"))
+            .transpose()?;
+        let xss = x_smooth_sigma
+            .map(|o| extract_mat_2d_or_1d(o, "x_smooth_sigma"))
+            .transpose()?;
+        let xsn = x_smooth_nu
+            .map(|o| extract_mat_2d_or_1d(o, "x_smooth_nu"))
+            .transpose()?;
+        let k_fam = self.inner.params.len();
+        let inner = &self.inner;
+        let pred = py
+            .detach(|| {
+                let mut designs = Vec::with_capacity(k_fam);
+                designs.push(GamlssParamDesign {
+                    x_param: xm.as_ref().map(Mat::as_ref),
+                    x_smooth: xsm.as_ref().map(Mat::as_ref),
+                    param_names: None,
+                });
+                designs.push(GamlssParamDesign {
+                    x_param: xs.as_ref().map(Mat::as_ref),
+                    x_smooth: xss.as_ref().map(Mat::as_ref),
+                    param_names: None,
+                });
+                if k_fam >= 3 {
+                    designs.push(GamlssParamDesign {
+                        x_param: xn.as_ref().map(Mat::as_ref),
+                        x_smooth: xsn.as_ref().map(Mat::as_ref),
+                        param_names: None,
+                    });
+                }
+                inner.predict_params(&designs)
+            })
+            .map_err(so_err_to_py)?;
+        gamlss_prediction_to_pydict(py, pred)
+    }
+
+    #[pyo3(signature = (y, seed = None))]
+    fn rq_residuals<'py>(
+        &self,
+        py: Python<'py>,
+        y: &Bound<'py, PyAny>,
+        seed: Option<u64>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let yh = Array1F64::extract(y)?;
+        let ys = yh.as_slice()?;
+        let inner = &self.inner;
+        let rq = py
+            .detach(|| {
+                let mut rng = seed.map(SoRng::seed);
+                inner.rq_residuals(ys, rng.as_mut())
+            })
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, rq))
+    }
+
+    fn summary(&self) -> PySummaryTable {
+        PySummaryTable::new(self.inner.summary())
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __str__(&self) -> String {
+        self.inner.summary().to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "GamlssResult(family='{}', algorithm='{}', n_obs={}, edf_total={:.3}, converged={})",
+            gamlss_family_str(self.inner.family),
+            gamlss_algorithm_str(self.inner.algorithm),
+            self.inner.n_obs,
+            self.inner.edf_total,
+            self.inner.converged,
+        )
+    }
+}
+
+/// Fit Generalized Additive Model for Location, Scale, and Shape (GAMLSS; Rigby & Stasinopoulos 2005).
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    family = "normal",
+    algorithm = "rs",
+    x_mu = None,
+    x_sigma = None,
+    x_nu = None,
+    x_smooth_mu = None,
+    x_smooth_sigma = None,
+    x_smooth_nu = None,
+    smooth_terms_mu = None,
+    smooth_terms_sigma = None,
+    smooth_terms_nu = None,
+    link_mu = None,
+    link_sigma = None,
+    link_nu = None,
+    include_intercept_mu = true,
+    include_intercept_sigma = true,
+    include_intercept_nu = true,
+    smoothing_method = "reml",
+    fixed_lambdas_mu = None,
+    fixed_lambdas_sigma = None,
+    fixed_lambdas_nu = None,
+    param_names_mu = None,
+    param_names_sigma = None,
+    param_names_nu = None,
+    weights = None,
+    max_outer_iter = 100,
+    max_inner_iter = 25,
+    tol = 1e-6,
+    alpha = 0.05,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full GamlssConfig multi-parameter parametric + smooth specification"
+)]
+fn fit_gamlss<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    family: &str,
+    algorithm: &str,
+    x_mu: Option<&Bound<'py, PyAny>>,
+    x_sigma: Option<&Bound<'py, PyAny>>,
+    x_nu: Option<&Bound<'py, PyAny>>,
+    x_smooth_mu: Option<&Bound<'py, PyAny>>,
+    x_smooth_sigma: Option<&Bound<'py, PyAny>>,
+    x_smooth_nu: Option<&Bound<'py, PyAny>>,
+    smooth_terms_mu: Option<&Bound<'py, PyAny>>,
+    smooth_terms_sigma: Option<&Bound<'py, PyAny>>,
+    smooth_terms_nu: Option<&Bound<'py, PyAny>>,
+    link_mu: Option<&str>,
+    link_sigma: Option<&str>,
+    link_nu: Option<&str>,
+    include_intercept_mu: bool,
+    include_intercept_sigma: bool,
+    include_intercept_nu: bool,
+    smoothing_method: &str,
+    fixed_lambdas_mu: Option<&Bound<'py, PyAny>>,
+    fixed_lambdas_sigma: Option<&Bound<'py, PyAny>>,
+    fixed_lambdas_nu: Option<&Bound<'py, PyAny>>,
+    param_names_mu: Option<Vec<String>>,
+    param_names_sigma: Option<Vec<String>>,
+    param_names_nu: Option<Vec<String>>,
+    weights: Option<&Bound<'py, PyAny>>,
+    max_outer_iter: usize,
+    max_inner_iter: usize,
+    tol: f64,
+    alpha: f64,
+) -> PyResult<PyGamlssResult> {
+    let yh = Array1F64::extract(y)?;
+    let ys = yh.as_slice()?;
+    let fam = parse_gamlss_family(family)?;
+    let alg = parse_gamlss_algorithm(algorithm)?;
+    let sm_method = parse_gam_smoothing_method(smoothing_method)?;
+    let k_fam = fam.n_params();
+
+    let build_spec = |link_s: Option<&str>,
+                      inc_int: bool,
+                      terms_opt: Option<&Bound<'py, PyAny>>,
+                      fl_opt: Option<&Bound<'py, PyAny>>|
+     -> PyResult<GamlssParamSpec> {
+        let link = link_s.map(|s| parse_glm_link(s, None)).transpose()?;
+        let smooths = match terms_opt {
+            Some(t) if !t.is_none() => parse_smooth_terms(t)?,
+            _ => Vec::new(),
+        };
+        let fl = match fl_opt {
+            Some(l) if !l.is_none() => Some(Array1F64::extract(l)?.as_slice()?.to_vec()),
+            _ => None,
+        };
+        Ok(GamlssParamSpec {
+            link,
+            include_intercept: inc_int,
+            smooths,
+            smoothing_method: if fl.is_some() {
+                GamSmoothingMethod::Fixed
+            } else {
+                sm_method
+            },
+            fixed_lambdas: fl,
+        })
+    };
+
+    let mut specs = Vec::with_capacity(k_fam);
+    specs.push(build_spec(
+        link_mu,
+        include_intercept_mu,
+        smooth_terms_mu,
+        fixed_lambdas_mu,
+    )?);
+    specs.push(build_spec(
+        link_sigma,
+        include_intercept_sigma,
+        smooth_terms_sigma,
+        fixed_lambdas_sigma,
+    )?);
+    if k_fam >= 3 {
+        specs.push(build_spec(
+            link_nu,
+            include_intercept_nu,
+            smooth_terms_nu,
+            fixed_lambdas_nu,
+        )?);
+    }
+
+    let xm = x_mu.map(|o| extract_mat_2d_or_1d(o, "x_mu")).transpose()?;
+    let xs = x_sigma
+        .map(|o| extract_mat_2d_or_1d(o, "x_sigma"))
+        .transpose()?;
+    let xn = x_nu.map(|o| extract_mat_2d_or_1d(o, "x_nu")).transpose()?;
+    let xsm = x_smooth_mu
+        .map(|o| extract_mat_2d_or_1d(o, "x_smooth_mu"))
+        .transpose()?;
+    let xss = x_smooth_sigma
+        .map(|o| extract_mat_2d_or_1d(o, "x_smooth_sigma"))
+        .transpose()?;
+    let xsn = x_smooth_nu
+        .map(|o| extract_mat_2d_or_1d(o, "x_smooth_nu"))
+        .transpose()?;
+    let w_vec = match weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+
+    let cfg = GamlssConfig {
+        family: fam,
+        algorithm: alg,
+        param_specs: specs,
+        max_outer_iter,
+        max_inner_iter,
+        tol,
+        weights: w_vec,
+        alpha,
+    };
+
+    let fit = py
+        .detach(|| {
+            let mut designs = Vec::with_capacity(k_fam);
+            designs.push(GamlssParamDesign {
+                x_param: xm.as_ref().map(Mat::as_ref),
+                x_smooth: xsm.as_ref().map(Mat::as_ref),
+                param_names: param_names_mu.as_deref(),
+            });
+            designs.push(GamlssParamDesign {
+                x_param: xs.as_ref().map(Mat::as_ref),
+                x_smooth: xss.as_ref().map(Mat::as_ref),
+                param_names: param_names_sigma.as_deref(),
+            });
+            if k_fam >= 3 {
+                designs.push(GamlssParamDesign {
+                    x_param: xn.as_ref().map(Mat::as_ref),
+                    x_smooth: xsn.as_ref().map(Mat::as_ref),
+                    param_names: param_names_nu.as_deref(),
+                });
+            }
+            GamlssModel::fit(ys, &designs, &cfg)
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyGamlssResult { inner: fit })
+}
+
+fn nest_iia_diagnostics_to_pylist<'py>(
+    py: Python<'py>,
+    diags: &[NestIiaDiagnostic],
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for d in diags {
+        let dict = PyDict::new(py);
+        dict.set_item("nest_index", d.nest_index)?;
+        dict.set_item("label", &d.label)?;
+        dict.set_item("lambda_", d.lambda)?;
+        dict.set_item("std_error", d.std_error)?;
+        dict.set_item("z_stat_vs_one", d.z_stat_vs_one)?;
+        dict.set_item("p_value_vs_one", d.p_value_vs_one)?;
+        dict.set_item("rum_consistent", d.rum_consistent)?;
+        list.append(dict)?;
+    }
+    Ok(list)
+}
+
+/// Frozen Nested Logit discrete-choice result handle returned by `fit_nested_logit`.
+#[pyclass(frozen, mapping, name = "NestedLogitResult", module = "statoxide.reg")]
+pub(crate) struct PyNestedLogitResult {
+    inner: NestedLogitFit,
+}
+
+impl PyReadonlyMapping for PyNestedLogitResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("beta", PyArray1::from_slice(py, &self.inner.beta))?;
+        out.set_item("lambdas", PyArray1::from_slice(py, &self.inner.lambdas))?;
+        out.set_item("params", PyArray1::from_slice(py, &self.inner.params))?;
+        out.set_item("param_names", self.inner.param_names.clone())?;
+        out.set_item("vcov", mat_to_pyarray2(py, self.inner.vcov.as_ref())?)?;
+        out.set_item(
+            "vcov_sandwich",
+            mat_to_pyarray2(py, self.inner.vcov_sandwich.as_ref())?,
+        )?;
+        out.set_item(
+            "std_errors",
+            PyArray1::from_slice(py, &self.inner.std_errors),
+        )?;
+        out.set_item("z_values", PyArray1::from_slice(py, &self.inner.z_values))?;
+        out.set_item("p_values", PyArray1::from_slice(py, &self.inner.p_values))?;
+        out.set_item("conf_int", conf_ints_to_pylist(py, &self.inner.conf_int)?)?;
+        out.set_item("nests", self.inner.nests.clone())?;
+        out.set_item("n_alts", self.inner.n_alts)?;
+        out.set_item("n_obs", self.inner.n_obs)?;
+        out.set_item("log_likelihood", self.inner.log_likelihood)?;
+        out.set_item("ll_mnl", self.inner.ll_mnl)?;
+        match &self.inner.iia_lr_test {
+            Some(ht) => out.set_item("iia_lr_test", hypothesis_test_to_dict(py, ht.clone())?)?,
+            None => out.set_item("iia_lr_test", py.None())?,
+        }
+        out.set_item(
+            "nest_diagnostics",
+            nest_iia_diagnostics_to_pylist(py, &self.inner.nest_diagnostics)?,
+        )?;
+        out.set_item("rum_consistent", self.inner.rum_consistent)?;
+        out.set_item("aic", self.inner.aic)?;
+        out.set_item("bic", self.inner.bic)?;
+        out.set_item("iterations", self.inner.iterations)?;
+        out.set_item("converged", self.inner.converged)?;
+        out.set_item("single_lambda", self.inner.single_lambda)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyNestedLogitResult {
+    #[getter]
+    fn beta<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.beta)
+    }
+    #[getter]
+    fn lambdas<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.lambdas)
+    }
+    #[getter]
+    fn params<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.params)
+    }
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.inner.param_names.clone()
+    }
+    #[getter]
+    fn vcov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.vcov.as_ref())
+    }
+    #[getter]
+    fn vcov_sandwich<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.vcov_sandwich.as_ref())
+    }
+    #[getter]
+    fn std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.std_errors)
+    }
+    #[getter]
+    fn z_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.z_values)
+    }
+    #[getter]
+    fn p_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.p_values)
+    }
+    #[getter]
+    fn conf_int<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        conf_ints_to_pylist(py, &self.inner.conf_int)
+    }
+    #[getter]
+    fn nests(&self) -> Vec<Vec<usize>> {
+        self.inner.nests.clone()
+    }
+    #[getter]
+    fn n_alts(&self) -> usize {
+        self.inner.n_alts
+    }
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.n_obs
+    }
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.inner.log_likelihood
+    }
+    #[getter]
+    fn ll_mnl(&self) -> f64 {
+        self.inner.ll_mnl
+    }
+    #[getter]
+    fn iia_lr_test<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        self.inner
+            .iia_lr_test
+            .as_ref()
+            .map(|ht| hypothesis_test_to_dict(py, ht.clone()))
+            .transpose()
+    }
+    #[getter]
+    fn nest_diagnostics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        nest_iia_diagnostics_to_pylist(py, &self.inner.nest_diagnostics)
+    }
+    #[getter]
+    fn rum_consistent(&self) -> bool {
+        self.inner.rum_consistent
+    }
+    #[getter]
+    fn aic(&self) -> f64 {
+        self.inner.aic
+    }
+    #[getter]
+    fn bic(&self) -> f64 {
+        self.inner.bic
+    }
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.inner.iterations
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.converged
+    }
+    #[getter]
+    fn single_lambda(&self) -> bool {
+        self.inner.single_lambda
+    }
+
+    fn predict_proba<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let xh = Array2F64::extract(x_new)?;
+        let xref = xh.as_mat_ref()?;
+        let inner = &self.inner;
+        let probs = py
+            .detach(|| inner.predict_proba(xref))
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, probs.as_ref())
+    }
+
+    fn summary(&self) -> PySummaryTable {
+        PySummaryTable::new(self.inner.summary())
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __str__(&self) -> String {
+        self.inner.summary().to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "NestedLogitResult(n_obs={}, n_alts={}, n_nests={}, rum_consistent={}, converged={})",
+            self.inner.n_obs,
+            self.inner.n_alts,
+            self.inner.nests.len(),
+            self.inner.rum_consistent,
+            self.inner.converged,
+        )
+    }
+}
+
+/// Fit Nested Logit discrete-choice model (McFadden 1978; Train 2009 Ch. 4; R `mlogit` parity).
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    choices,
+    nests,
+    single_lambda = false,
+    max_iter = 400,
+    tol = 1e-8,
+    alpha = 0.05,
+    col_names = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches NestedLogitConfig surface"
+)]
+fn fit_nested_logit<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    choices: &Bound<'py, PyAny>,
+    nests: &Bound<'py, PyAny>,
+    single_lambda: bool,
+    max_iter: usize,
+    tol: f64,
+    alpha: f64,
+    col_names: Option<Vec<String>>,
+) -> PyResult<PyNestedLogitResult> {
+    let xh = Array2F64::extract(x)?;
+    let xref = xh.as_mat_ref()?;
+    let ch = extract_usize_vec(choices)?;
+    let nest_vecs = extract_usize_nested_list(nests, "nests")?;
+    let cfg = NestedLogitConfig {
+        single_lambda,
+        optim: OptimConfig {
+            max_iter,
+            grad_tol: tol,
+            f_tol: tol * 1e-4,
+            x_tol: tol * 1e-4,
+        },
+        alpha,
+    };
+    let fit = py
+        .detach(|| NestedLogitModel::fit(xref, &ch, &nest_vecs, &cfg, col_names.as_deref()))
+        .map_err(so_err_to_py)?;
+    Ok(PyNestedLogitResult { inner: fit })
+}
+
+fn wtp_report_to_pydict<'py>(py: Python<'py>, rep: WtpReport) -> PyResult<Bound<'py, PyDict>> {
+    let entries = PyList::empty(py);
+    for e in rep.entries {
+        let WtpEntry {
+            name,
+            mean,
+            std_error,
+            median,
+            sd,
+            q05,
+            q95,
+        } = e;
+        let d = PyDict::new(py);
+        d.set_item("name", name)?;
+        d.set_item("mean", mean)?;
+        d.set_item("std_error", std_error)?;
+        d.set_item("median", median)?;
+        d.set_item("sd", sd)?;
+        d.set_item("q05", q05)?;
+        d.set_item("q95", q95)?;
+        entries.append(d)?;
+    }
+    let out = PyDict::new(py);
+    out.set_item("entries", entries)?;
+    out.set_item(
+        "individual_wtp",
+        mat_to_pyarray2(py, rep.individual_wtp.as_ref())?,
+    )?;
+    Ok(out)
+}
+
+/// Frozen Mixed Logit (Random-Parameters Logit) result handle returned by `fit_mixed_logit`.
+#[pyclass(frozen, mapping, name = "MixedLogitResult", module = "statoxide.reg")]
+pub(crate) struct PyMixedLogitResult {
+    inner: MixedLogitFit,
+}
+
+impl PyReadonlyMapping for PyMixedLogitResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item(
+            "fixed_coefs",
+            PyArray1::from_slice(py, &self.inner.fixed_coefs),
+        )?;
+        out.set_item(
+            "random_means",
+            PyArray1::from_slice(py, &self.inner.random_means),
+        )?;
+        out.set_item(
+            "cholesky_l",
+            mat_to_pyarray2(py, self.inner.cholesky_l.as_ref())?,
+        )?;
+        out.set_item(
+            "random_cov",
+            mat_to_pyarray2(py, self.inner.random_cov.as_ref())?,
+        )?;
+        out.set_item("params", PyArray1::from_slice(py, &self.inner.params))?;
+        out.set_item("param_names", self.inner.param_names.clone())?;
+        out.set_item("vcov", mat_to_pyarray2(py, self.inner.vcov.as_ref())?)?;
+        out.set_item(
+            "vcov_sandwich",
+            mat_to_pyarray2(py, self.inner.vcov_sandwich.as_ref())?,
+        )?;
+        out.set_item(
+            "std_errors",
+            PyArray1::from_slice(py, &self.inner.std_errors),
+        )?;
+        out.set_item("z_values", PyArray1::from_slice(py, &self.inner.z_values))?;
+        out.set_item("p_values", PyArray1::from_slice(py, &self.inner.p_values))?;
+        out.set_item("conf_int", conf_ints_to_pylist(py, &self.inner.conf_int)?)?;
+        out.set_item(
+            "individual_means",
+            mat_to_pyarray2(py, self.inner.individual_means.as_ref())?,
+        )?;
+        out.set_item(
+            "individual_sds",
+            mat_to_pyarray2(py, self.inner.individual_sds.as_ref())?,
+        )?;
+        out.set_item(
+            "individual_ids",
+            vec_usize_to_pyarray1(py, self.inner.individual_ids.clone())?,
+        )?;
+        let dist_names: Vec<&'static str> = self
+            .inner
+            .random_dists
+            .iter()
+            .map(|&d| random_coef_dist_str(d))
+            .collect();
+        out.set_item("random_dists", dist_names)?;
+        out.set_item("correlated", self.inner.correlated)?;
+        out.set_item("n_alts", self.inner.n_alts)?;
+        out.set_item("n_individuals", self.inner.n_individuals)?;
+        out.set_item("n_occasions", self.inner.n_occasions)?;
+        out.set_item("n_draws", self.inner.n_draws)?;
+        out.set_item("log_likelihood", self.inner.log_likelihood)?;
+        out.set_item("aic", self.inner.aic)?;
+        out.set_item("bic", self.inner.bic)?;
+        out.set_item("iterations", self.inner.iterations)?;
+        out.set_item("converged", self.inner.converged)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyMixedLogitResult {
+    #[getter]
+    fn fixed_coefs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.fixed_coefs)
+    }
+    #[getter]
+    fn random_means<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.random_means)
+    }
+    #[getter]
+    fn cholesky_l<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.cholesky_l.as_ref())
+    }
+    #[getter]
+    fn random_cov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.random_cov.as_ref())
+    }
+    #[getter]
+    fn params<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.params)
+    }
+    #[getter]
+    fn param_names(&self) -> Vec<String> {
+        self.inner.param_names.clone()
+    }
+    #[getter]
+    fn vcov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.vcov.as_ref())
+    }
+    #[getter]
+    fn vcov_sandwich<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.vcov_sandwich.as_ref())
+    }
+    #[getter]
+    fn std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.std_errors)
+    }
+    #[getter]
+    fn z_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.z_values)
+    }
+    #[getter]
+    fn p_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.p_values)
+    }
+    #[getter]
+    fn conf_int<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        conf_ints_to_pylist(py, &self.inner.conf_int)
+    }
+    #[getter]
+    fn individual_means<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.individual_means.as_ref())
+    }
+    #[getter]
+    fn individual_sds<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.individual_sds.as_ref())
+    }
+    #[getter]
+    fn individual_ids<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.inner.individual_ids.clone())
+    }
+    #[getter]
+    fn random_dists(&self) -> Vec<&'static str> {
+        self.inner
+            .random_dists
+            .iter()
+            .map(|&d| random_coef_dist_str(d))
+            .collect()
+    }
+    #[getter]
+    fn correlated(&self) -> bool {
+        self.inner.correlated
+    }
+    #[getter]
+    fn n_alts(&self) -> usize {
+        self.inner.n_alts
+    }
+    #[getter]
+    fn n_individuals(&self) -> usize {
+        self.inner.n_individuals
+    }
+    #[getter]
+    fn n_occasions(&self) -> usize {
+        self.inner.n_occasions
+    }
+    #[getter]
+    fn n_draws(&self) -> usize {
+        self.inner.n_draws
+    }
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.inner.log_likelihood
+    }
+    #[getter]
+    fn aic(&self) -> f64 {
+        self.inner.aic
+    }
+    #[getter]
+    fn bic(&self) -> f64 {
+        self.inner.bic
+    }
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.inner.iterations
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.converged
+    }
+
+    #[pyo3(signature = (x_rand_new, x_fixed_new = None))]
+    fn predict_proba<'py>(
+        &self,
+        py: Python<'py>,
+        x_rand_new: &Bound<'py, PyAny>,
+        x_fixed_new: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let xrh = Array2F64::extract(x_rand_new)?;
+        let xr_ref = xrh.as_mat_ref()?;
+        let xfh = match x_fixed_new {
+            Some(xf) => Some(Array2F64::extract(xf)?),
+            None => None,
+        };
+        let xf_ref = match &xfh {
+            Some(h) => Some(h.as_mat_ref()?),
+            None => None,
+        };
+        let inner = &self.inner;
+        let probs = py
+            .detach(|| inner.predict_proba(xf_ref, xr_ref))
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, probs.as_ref())
+    }
+
+    #[pyo3(signature = (price_kind = "fixed", price_index = 0))]
+    fn wtp<'py>(
+        &self,
+        py: Python<'py>,
+        price_kind: &str,
+        price_index: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let pp = match price_kind.to_ascii_lowercase().as_str() {
+            "fixed" => PriceParam::Fixed(price_index),
+            "random" => PriceParam::Random(price_index),
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "invalid price_kind `{other}` (expected 'fixed' or 'random')"
+                )));
+            }
+        };
+        let inner = &self.inner;
+        let rep = py.detach(|| inner.wtp(pp)).map_err(so_err_to_py)?;
+        wtp_report_to_pydict(py, rep)
+    }
+
+    fn summary(&self) -> PySummaryTable {
+        PySummaryTable::new(self.inner.summary())
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+
+    fn __str__(&self) -> String {
+        self.inner.summary().to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "MixedLogitResult(n_individuals={}, n_occasions={}, n_alts={}, correlated={}, converged={})",
+            self.inner.n_individuals,
+            self.inner.n_occasions,
+            self.inner.n_alts,
+            self.inner.correlated,
+            self.inner.converged,
+        )
+    }
+}
+
+/// Fit Mixed Logit (Random-Parameters Logit) via Halton QMC Simulated Maximum Likelihood (Train 2009).
+#[pyfunction]
+#[pyo3(signature = (
+    x_rand,
+    choices,
+    n_alts,
+    x_fixed = None,
+    individual_ids = None,
+    random_dists = None,
+    correlated = false,
+    n_draws = 200,
+    drop_init = 10,
+    scramble_seed = None,
+    max_iter = 400,
+    tol = 1e-7,
+    alpha = 0.05,
+    fixed_names = None,
+    rand_names = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full MixedLogitConfig surface"
+)]
+fn fit_mixed_logit<'py>(
+    py: Python<'py>,
+    x_rand: &Bound<'py, PyAny>,
+    choices: &Bound<'py, PyAny>,
+    n_alts: usize,
+    x_fixed: Option<&Bound<'py, PyAny>>,
+    individual_ids: Option<&Bound<'py, PyAny>>,
+    random_dists: Option<Vec<String>>,
+    correlated: bool,
+    n_draws: usize,
+    drop_init: usize,
+    scramble_seed: Option<u64>,
+    max_iter: usize,
+    tol: f64,
+    alpha: f64,
+    fixed_names: Option<Vec<String>>,
+    rand_names: Option<Vec<String>>,
+) -> PyResult<PyMixedLogitResult> {
+    let xrh = Array2F64::extract(x_rand)?;
+    let xr_ref = xrh.as_mat_ref()?;
+    let xfh = match x_fixed {
+        Some(xf) => Some(Array2F64::extract(xf)?),
+        None => None,
+    };
+    let xf_ref = match &xfh {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+    let ch = extract_usize_vec(choices)?;
+    let ind_ids = match individual_ids {
+        Some(ids) => Some(extract_usize_vec(ids)?),
+        None => None,
+    };
+    let dists: Vec<RandomCoefDist> = match random_dists {
+        Some(ds) => ds
+            .iter()
+            .map(|s| parse_random_coef_dist(s))
+            .collect::<PyResult<Vec<_>>>()?,
+        None => Vec::new(),
+    };
+    let cfg = MixedLogitConfig {
+        random_dists: dists,
+        correlated,
+        n_draws,
+        drop_init,
+        scramble_seed,
+        optim: OptimConfig {
+            max_iter,
+            grad_tol: tol,
+            f_tol: tol * 1e-4,
+            x_tol: tol * 1e-4,
+        },
+        alpha,
+    };
+    let fit = py
+        .detach(|| {
+            MixedLogitModel::fit(
+                xf_ref,
+                xr_ref,
+                &ch,
+                n_alts,
+                ind_ids.as_deref(),
+                &cfg,
+                fixed_names.as_deref(),
+                rand_names.as_deref(),
+            )
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyMixedLogitResult { inner: fit })
+}
+
+// ============================================================================
+// Track 4 Slice 4B: High-Dimensional (GroupLasso, SGL, FusedLasso, SCAD/MCP,
+//                   Fixed-X/Model-X Knockoffs, Polyhedral Selective Inference)
+//                   & Functional Data Analysis (FPCA, PACE, SoFR, FoSR,
+//                   Functional Depth, Landmark & SRVF Registration)
+// ============================================================================
+
+fn parse_penalized_loss(name: &str) -> PyResult<PenalizedLoss> {
+    match name.to_ascii_lowercase().as_str() {
+        "squared" | "gaussian" | "ls" | "mse" => Ok(PenalizedLoss::Squared),
+        "logistic" | "binomial" | "logit" => Ok(PenalizedLoss::Logistic),
+        other => Err(PyValueError::new_err(format!(
+            "invalid penalized loss `{other}` (expected 'squared' or 'logistic')"
+        ))),
+    }
+}
+
+fn penalized_loss_str(loss: PenalizedLoss) -> &'static str {
+    match loss {
+        PenalizedLoss::Squared => "squared",
+        PenalizedLoss::Logistic => "logistic",
+    }
+}
+
+fn parse_fused_lasso_solver(name: &str) -> PyResult<FusedLassoSolver> {
+    match name.to_ascii_lowercase().as_str() {
+        "admm" => Ok(FusedLassoSolver::Admm),
+        "fista" => Ok(FusedLassoSolver::Fista),
+        other => Err(PyValueError::new_err(format!(
+            "invalid fused lasso solver `{other}` (expected 'admm' or 'fista')"
+        ))),
+    }
+}
+
+fn parse_nonconvex_method(name: &str) -> PyResult<NonconvexMethod> {
+    match name.to_ascii_lowercase().as_str() {
+        "cd" | "coordinate_descent" | "coordinate-descent" => {
+            Ok(NonconvexMethod::CoordinateDescent)
+        }
+        "lla" => Ok(NonconvexMethod::Lla),
+        other => Err(PyValueError::new_err(format!(
+            "invalid nonconvex method `{other}` (expected 'coordinate_descent' or 'lla')"
+        ))),
+    }
+}
+
+fn nonconvex_penalty_str(p: NonconvexPenalty) -> &'static str {
+    match p {
+        NonconvexPenalty::Scad => "scad",
+        NonconvexPenalty::Mcp => "mcp",
+    }
+}
+
+fn parse_knockoff_method(name: &str) -> PyResult<KnockoffMethod> {
+    match name.to_ascii_lowercase().as_str() {
+        "equi" => Ok(KnockoffMethod::Equi),
+        "sdp" => Ok(KnockoffMethod::Sdp),
+        "asdp" => Ok(KnockoffMethod::Asdp),
+        other => Err(PyValueError::new_err(format!(
+            "invalid knockoff method `{other}` (expected 'equi', 'sdp', or 'asdp')"
+        ))),
+    }
+}
+
+fn parse_knockoff_stat(name: &str) -> PyResult<KnockoffStat> {
+    match name.to_ascii_lowercase().as_str() {
+        "lasso_coef_diff" | "lasso-coef-diff" | "lcd" => Ok(KnockoffStat::LassoCoefDiff),
+        "lasso_signed_max" | "lasso-signed-max" | "lsm" => Ok(KnockoffStat::LassoSignedMax),
+        other => Err(PyValueError::new_err(format!(
+            "invalid knockoff stat `{other}` (expected 'lasso_coef_diff' or 'lasso_signed_max')"
+        ))),
+    }
+}
+
+fn parse_knockoff_fdr_mode(name: &str) -> PyResult<KnockoffFdrMode> {
+    match name.to_ascii_lowercase().as_str() {
+        "knockoff" => Ok(KnockoffFdrMode::Knockoff),
+        "knockoff_plus" | "knockoff+" | "knockoff-plus" | "plus" => {
+            Ok(KnockoffFdrMode::KnockoffPlus)
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid knockoff fdr_mode `{other}` (expected 'knockoff' or 'knockoff_plus')"
+        ))),
+    }
+}
+
+fn knockoff_fdr_mode_str(m: KnockoffFdrMode) -> &'static str {
+    match m {
+        KnockoffFdrMode::Knockoff => "knockoff",
+        KnockoffFdrMode::KnockoffPlus => "knockoff_plus",
+    }
+}
+
+fn parse_lasso_lambda_scale(name: &str) -> PyResult<LassoLambdaScale> {
+    match name.to_ascii_lowercase().as_str() {
+        "normalized_over_n" | "normalized-over-n" | "glmnet" | "over_n" => {
+            Ok(LassoLambdaScale::NormalizedOverN)
+        }
+        "unnormalized_sum_sq" | "unnormalized-sum-sq" | "raw" | "sum_sq" => {
+            Ok(LassoLambdaScale::UnnormalizedSumSq)
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid lambda_scale `{other}` (expected 'normalized_over_n' or 'unnormalized_sum_sq')"
+        ))),
+    }
+}
+
+fn parse_quadrature_rule(name: &str) -> PyResult<QuadratureRule> {
+    match name.to_ascii_lowercase().as_str() {
+        "trapezoidal" | "trapz" | "trapezoid" => Ok(QuadratureRule::Trapezoidal),
+        "simpson" | "simpsons" => Ok(QuadratureRule::Simpson),
+        other => Err(PyValueError::new_err(format!(
+            "invalid quadrature rule `{other}` (expected 'trapezoidal' or 'simpson')"
+        ))),
+    }
+}
+
+/// Extract feature groups from either a partition of index lists (`[[0, 1], [2, 3]]`)
+/// or a 1D per-feature integer group-label vector (`[0, 0, 1, 1]` or `[1, 1, 2, 2]`).
+fn extract_group_partition(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<usize>>> {
+    if let Ok(labels) = extract_usize_vec(obj) {
+        let mut map: std::collections::BTreeMap<usize, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (j, &lbl) in labels.iter().enumerate() {
+            map.entry(lbl).or_default().push(j);
+        }
+        return Ok(map.into_values().collect());
+    }
+    extract_usize_nested_list(obj, "groups")
+}
+
+/// Frozen Group Lasso result handle returned by `fit_group_lasso`.
+#[derive(Clone)]
+#[pyclass(
+    frozen,
+    mapping,
+    skip_from_py_object,
+    name = "GroupLassoResult",
+    module = "statoxide.reg"
+)]
+pub(crate) struct PyGroupLassoResult {
+    inner: GroupLassoFit,
+}
+
+impl PyReadonlyMapping for PyGroupLassoResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("intercept", self.inner.intercept)?;
+        out.set_item(
+            "coefficients",
+            PyArray1::from_slice(py, &self.inner.coefficients),
+        )?;
+        out.set_item("lambda_", self.inner.lambda)?;
+        out.set_item("loss", penalized_loss_str(self.inner.loss))?;
+        out.set_item("groups", self.inner.groups.clone())?;
+        out.set_item("objective", self.inner.objective)?;
+        out.set_item("max_kkt_violation", self.inner.max_kkt_violation)?;
+        out.set_item("iterations", self.inner.iterations)?;
+        out.set_item("converged", self.inner.converged)?;
+        out.set_item(
+            "active_groups",
+            vec_usize_to_pyarray1(py, self.inner.active_groups())?,
+        )?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyGroupLassoResult {
+    #[getter]
+    fn intercept(&self) -> f64 {
+        self.inner.intercept
+    }
+    #[getter]
+    fn coefficients<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.coefficients)
+    }
+    #[getter]
+    fn lambda_(&self) -> f64 {
+        self.inner.lambda
+    }
+    #[getter]
+    fn loss(&self) -> &'static str {
+        penalized_loss_str(self.inner.loss)
+    }
+    #[getter]
+    fn groups(&self) -> Vec<Vec<usize>> {
+        self.inner.groups.clone()
+    }
+    #[getter]
+    fn objective(&self) -> f64 {
+        self.inner.objective
+    }
+    #[getter]
+    fn max_kkt_violation(&self) -> f64 {
+        self.inner.max_kkt_violation
+    }
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.inner.iterations
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.converged
+    }
+    #[getter]
+    fn active_groups<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.inner.active_groups())
+    }
+
+    fn predict_linear<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = Array2F64::extract(x_new)?;
+        let xref = xh.as_mat_ref()?;
+        let inner = &self.inner;
+        let preds = py
+            .detach(|| inner.predict_linear(xref))
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, preds))
+    }
+
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = Array2F64::extract(x_new)?;
+        let xref = xh.as_mat_ref()?;
+        let inner = &self.inner;
+        let preds = py.detach(|| inner.predict(xref)).map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, preds))
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "GroupLassoResult(lambda_={:.6}, loss='{}', n_groups={}, active={}, converged={})",
+            self.inner.lambda,
+            penalized_loss_str(self.inner.loss),
+            self.inner.groups.len(),
+            self.inner.active_groups().len(),
+            self.inner.converged,
+        )
+    }
+}
+
+/// Frozen Group Lasso path result handle returned by `fit_group_lasso_path`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "GroupLassoPathResult",
+    module = "statoxide.reg"
+)]
+pub(crate) struct PyGroupLassoPathResult {
+    inner: GroupLassoPathFit,
+}
+
+impl PyReadonlyMapping for PyGroupLassoPathResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("lambdas", PyArray1::from_slice(py, &self.inner.lambdas))?;
+        let flist = PyList::empty(py);
+        for f in &self.inner.fits {
+            flist.append(Py::new(py, PyGroupLassoResult { inner: f.clone() })?)?;
+        }
+        out.set_item("fits", flist)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyGroupLassoPathResult {
+    #[getter]
+    fn lambdas<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.lambdas)
+    }
+    #[getter]
+    fn fits<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let flist = PyList::empty(py);
+        for f in &self.inner.fits {
+            flist.append(Py::new(py, PyGroupLassoResult { inner: f.clone() })?)?;
+        }
+        Ok(flist)
+    }
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "GroupLassoPathResult(n_lambdas={})",
+            self.inner.lambdas.len()
+        )
+    }
+}
+
+/// Frozen Group Lasso cross-validation result handle returned by `fit_group_lasso_cv`.
+#[pyclass(frozen, mapping, name = "GroupLassoCvResult", module = "statoxide.reg")]
+pub(crate) struct PyGroupLassoCvResult {
+    inner: GroupLassoCvFit,
+}
+
+impl PyReadonlyMapping for PyGroupLassoCvResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("lambdas", PyArray1::from_slice(py, &self.inner.lambdas))?;
+        out.set_item(
+            "mean_cv_loss",
+            PyArray1::from_slice(py, &self.inner.mean_cv_loss),
+        )?;
+        out.set_item(
+            "se_cv_loss",
+            PyArray1::from_slice(py, &self.inner.se_cv_loss),
+        )?;
+        out.set_item("lambda_min", self.inner.lambda_min)?;
+        out.set_item("lambda_1se", self.inner.lambda_1se)?;
+        out.set_item(
+            "best_fit",
+            Py::new(
+                py,
+                PyGroupLassoResult {
+                    inner: self.inner.best_fit.clone(),
+                },
+            )?,
+        )?;
+        out.set_item(
+            "fit_1se",
+            Py::new(
+                py,
+                PyGroupLassoResult {
+                    inner: self.inner.fit_1se.clone(),
+                },
+            )?,
+        )?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyGroupLassoCvResult {
+    #[getter]
+    fn lambdas<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.lambdas)
+    }
+    #[getter]
+    fn mean_cv_loss<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.mean_cv_loss)
+    }
+    #[getter]
+    fn se_cv_loss<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.se_cv_loss)
+    }
+    #[getter]
+    fn lambda_min(&self) -> f64 {
+        self.inner.lambda_min
+    }
+    #[getter]
+    fn lambda_1se(&self) -> f64 {
+        self.inner.lambda_1se
+    }
+    #[getter]
+    fn best_fit(&self) -> PyGroupLassoResult {
+        PyGroupLassoResult {
+            inner: self.inner.best_fit.clone(),
+        }
+    }
+    #[getter]
+    fn fit_1se(&self) -> PyGroupLassoResult {
+        PyGroupLassoResult {
+            inner: self.inner.fit_1se.clone(),
+        }
+    }
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "GroupLassoCvResult(lambda_min={:.6}, lambda_1se={:.6}, n_lambdas={})",
+            self.inner.lambda_min,
+            self.inner.lambda_1se,
+            self.inner.lambdas.len(),
+        )
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    groups,
+    loss = "squared",
+    group_weights = None,
+    fit_intercept = true,
+    orthonormalize = false,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches GroupLassoConfig lambda_max surface"
+)]
+fn group_lasso_lambda_max<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    groups: &Bound<'py, PyAny>,
+    loss: &str,
+    group_weights: Option<&Bound<'py, PyAny>>,
+    fit_intercept: bool,
+    orthonormalize: bool,
+) -> PyResult<f64> {
+    let xh = Array2F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let grp = extract_group_partition(groups)?;
+    let gw = match group_weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let cfg = GroupLassoConfig {
+        loss: parse_penalized_loss(loss)?,
+        group_weights: gw,
+        fit_intercept,
+        orthonormalize,
+        ..GroupLassoConfig::default()
+    };
+    let xref = xh.as_mat_ref()?;
+    let ys = yh.as_slice()?;
+    py.detach(|| GroupLasso::lambda_max(xref, ys, &grp, &cfg))
+        .map_err(so_err_to_py)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    groups,
+    lambda_,
+    loss = "squared",
+    group_weights = None,
+    fit_intercept = true,
+    orthonormalize = false,
+    max_iter = 10000,
+    tol = 1e-8,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches GroupLassoConfig surface"
+)]
+fn fit_group_lasso<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    groups: &Bound<'py, PyAny>,
+    lambda_: f64,
+    loss: &str,
+    group_weights: Option<&Bound<'py, PyAny>>,
+    fit_intercept: bool,
+    orthonormalize: bool,
+    max_iter: usize,
+    tol: f64,
+) -> PyResult<PyGroupLassoResult> {
+    let xh = Array2F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let grp = extract_group_partition(groups)?;
+    let gw = match group_weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let cfg = GroupLassoConfig {
+        loss: parse_penalized_loss(loss)?,
+        group_weights: gw,
+        fit_intercept,
+        orthonormalize,
+        max_iter,
+        tol,
+    };
+    let xref = xh.as_mat_ref()?;
+    let ys = yh.as_slice()?;
+    let fit = py
+        .detach(|| GroupLasso::fit(xref, ys, &grp, lambda_, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyGroupLassoResult { inner: fit })
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    groups,
+    lambdas = None,
+    n_lambdas = 40,
+    loss = "squared",
+    group_weights = None,
+    fit_intercept = true,
+    orthonormalize = false,
+    max_iter = 10000,
+    tol = 1e-8,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches GroupLasso::fit_path surface"
+)]
+fn fit_group_lasso_path<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    groups: &Bound<'py, PyAny>,
+    lambdas: Option<&Bound<'py, PyAny>>,
+    n_lambdas: usize,
+    loss: &str,
+    group_weights: Option<&Bound<'py, PyAny>>,
+    fit_intercept: bool,
+    orthonormalize: bool,
+    max_iter: usize,
+    tol: f64,
+) -> PyResult<PyGroupLassoPathResult> {
+    let xh = Array2F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let grp = extract_group_partition(groups)?;
+    let lams = match lambdas {
+        Some(l) => Some(Array1F64::extract(l)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let gw = match group_weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let cfg = GroupLassoConfig {
+        loss: parse_penalized_loss(loss)?,
+        group_weights: gw,
+        fit_intercept,
+        orthonormalize,
+        max_iter,
+        tol,
+    };
+    let xref = xh.as_mat_ref()?;
+    let ys = yh.as_slice()?;
+    let path = py
+        .detach(|| GroupLasso::fit_path(xref, ys, &grp, lams.as_deref(), n_lambdas, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyGroupLassoPathResult { inner: path })
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    groups,
+    lambdas = None,
+    n_folds = 5,
+    seed = 42,
+    loss = "squared",
+    group_weights = None,
+    fit_intercept = true,
+    orthonormalize = false,
+    max_iter = 10000,
+    tol = 1e-8,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches GroupLasso::fit_cv surface"
+)]
+fn fit_group_lasso_cv<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    groups: &Bound<'py, PyAny>,
+    lambdas: Option<&Bound<'py, PyAny>>,
+    n_folds: usize,
+    seed: u64,
+    loss: &str,
+    group_weights: Option<&Bound<'py, PyAny>>,
+    fit_intercept: bool,
+    orthonormalize: bool,
+    max_iter: usize,
+    tol: f64,
+) -> PyResult<PyGroupLassoCvResult> {
+    let xh = Array2F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let grp = extract_group_partition(groups)?;
+    let lams = match lambdas {
+        Some(l) => Some(Array1F64::extract(l)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let gw = match group_weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let cfg = GroupLassoConfig {
+        loss: parse_penalized_loss(loss)?,
+        group_weights: gw,
+        fit_intercept,
+        orthonormalize,
+        max_iter,
+        tol,
+    };
+    let xref = xh.as_mat_ref()?;
+    let ys = yh.as_slice()?;
+    let cv = py
+        .detach(|| GroupLasso::fit_cv(xref, ys, &grp, lams.as_deref(), n_folds, seed, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyGroupLassoCvResult { inner: cv })
+}
+
+/// Frozen Sparse Group Lasso result handle returned by `fit_sparse_group_lasso`.
+#[derive(Clone)]
+#[pyclass(
+    frozen,
+    mapping,
+    skip_from_py_object,
+    name = "SparseGroupLassoResult",
+    module = "statoxide.reg"
+)]
+pub(crate) struct PySparseGroupLassoResult {
+    inner: SparseGroupLassoFit,
+}
+
+impl PyReadonlyMapping for PySparseGroupLassoResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("intercept", self.inner.intercept)?;
+        out.set_item(
+            "coefficients",
+            PyArray1::from_slice(py, &self.inner.coefficients),
+        )?;
+        out.set_item("lambda_", self.inner.lambda)?;
+        out.set_item("alpha", self.inner.alpha)?;
+        out.set_item("loss", penalized_loss_str(self.inner.loss))?;
+        out.set_item("groups", self.inner.groups.clone())?;
+        out.set_item("objective", self.inner.objective)?;
+        out.set_item("max_kkt_violation", self.inner.max_kkt_violation)?;
+        out.set_item("iterations", self.inner.iterations)?;
+        out.set_item("converged", self.inner.converged)?;
+        out.set_item(
+            "active_groups",
+            vec_usize_to_pyarray1(py, self.inner.active_groups())?,
+        )?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PySparseGroupLassoResult {
+    #[getter]
+    fn intercept(&self) -> f64 {
+        self.inner.intercept
+    }
+    #[getter]
+    fn coefficients<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.coefficients)
+    }
+    #[getter]
+    fn lambda_(&self) -> f64 {
+        self.inner.lambda
+    }
+    #[getter]
+    fn alpha(&self) -> f64 {
+        self.inner.alpha
+    }
+    #[getter]
+    fn loss(&self) -> &'static str {
+        penalized_loss_str(self.inner.loss)
+    }
+    #[getter]
+    fn groups(&self) -> Vec<Vec<usize>> {
+        self.inner.groups.clone()
+    }
+    #[getter]
+    fn objective(&self) -> f64 {
+        self.inner.objective
+    }
+    #[getter]
+    fn max_kkt_violation(&self) -> f64 {
+        self.inner.max_kkt_violation
+    }
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.inner.iterations
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.converged
+    }
+    #[getter]
+    fn active_groups<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.inner.active_groups())
+    }
+
+    fn predict_linear<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = Array2F64::extract(x_new)?;
+        let xref = xh.as_mat_ref()?;
+        let inner = &self.inner;
+        let preds = py
+            .detach(|| inner.predict_linear(xref))
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, preds))
+    }
+
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = Array2F64::extract(x_new)?;
+        let xref = xh.as_mat_ref()?;
+        let inner = &self.inner;
+        let preds = py.detach(|| inner.predict(xref)).map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, preds))
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "SparseGroupLassoResult(lambda_={:.6}, alpha={:.3}, loss='{}', active={}, converged={})",
+            self.inner.lambda,
+            self.inner.alpha,
+            penalized_loss_str(self.inner.loss),
+            self.inner.active_groups().len(),
+            self.inner.converged,
+        )
+    }
+}
+
+/// Frozen Sparse Group Lasso path result handle.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "SparseGroupLassoPathResult",
+    module = "statoxide.reg"
+)]
+pub(crate) struct PySparseGroupLassoPathResult {
+    inner: SparseGroupLassoPathFit,
+}
+
+impl PyReadonlyMapping for PySparseGroupLassoPathResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("lambdas", PyArray1::from_slice(py, &self.inner.lambdas))?;
+        let flist = PyList::empty(py);
+        for f in &self.inner.fits {
+            flist.append(Py::new(py, PySparseGroupLassoResult { inner: f.clone() })?)?;
+        }
+        out.set_item("fits", flist)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PySparseGroupLassoPathResult {
+    #[getter]
+    fn lambdas<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.lambdas)
+    }
+    #[getter]
+    fn fits<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let flist = PyList::empty(py);
+        for f in &self.inner.fits {
+            flist.append(Py::new(py, PySparseGroupLassoResult { inner: f.clone() })?)?;
+        }
+        Ok(flist)
+    }
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "SparseGroupLassoPathResult(n_lambdas={})",
+            self.inner.lambdas.len()
+        )
+    }
+}
+
+/// Frozen Sparse Group Lasso cross-validation result handle.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "SparseGroupLassoCvResult",
+    module = "statoxide.reg"
+)]
+pub(crate) struct PySparseGroupLassoCvResult {
+    inner: SparseGroupLassoCvFit,
+}
+
+impl PyReadonlyMapping for PySparseGroupLassoCvResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("lambdas", PyArray1::from_slice(py, &self.inner.lambdas))?;
+        out.set_item(
+            "mean_cv_loss",
+            PyArray1::from_slice(py, &self.inner.mean_cv_loss),
+        )?;
+        out.set_item(
+            "se_cv_loss",
+            PyArray1::from_slice(py, &self.inner.se_cv_loss),
+        )?;
+        out.set_item("lambda_min", self.inner.lambda_min)?;
+        out.set_item("lambda_1se", self.inner.lambda_1se)?;
+        out.set_item(
+            "best_fit",
+            Py::new(
+                py,
+                PySparseGroupLassoResult {
+                    inner: self.inner.best_fit.clone(),
+                },
+            )?,
+        )?;
+        out.set_item(
+            "fit_1se",
+            Py::new(
+                py,
+                PySparseGroupLassoResult {
+                    inner: self.inner.fit_1se.clone(),
+                },
+            )?,
+        )?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PySparseGroupLassoCvResult {
+    #[getter]
+    fn lambdas<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.lambdas)
+    }
+    #[getter]
+    fn mean_cv_loss<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.mean_cv_loss)
+    }
+    #[getter]
+    fn se_cv_loss<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.se_cv_loss)
+    }
+    #[getter]
+    fn lambda_min(&self) -> f64 {
+        self.inner.lambda_min
+    }
+    #[getter]
+    fn lambda_1se(&self) -> f64 {
+        self.inner.lambda_1se
+    }
+    #[getter]
+    fn best_fit(&self) -> PySparseGroupLassoResult {
+        PySparseGroupLassoResult {
+            inner: self.inner.best_fit.clone(),
+        }
+    }
+    #[getter]
+    fn fit_1se(&self) -> PySparseGroupLassoResult {
+        PySparseGroupLassoResult {
+            inner: self.inner.fit_1se.clone(),
+        }
+    }
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "SparseGroupLassoCvResult(lambda_min={:.6}, lambda_1se={:.6}, n_lambdas={})",
+            self.inner.lambda_min,
+            self.inner.lambda_1se,
+            self.inner.lambdas.len(),
+        )
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    groups,
+    alpha = 0.5,
+    loss = "squared",
+    group_weights = None,
+    fit_intercept = true,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches SparseGroupLassoConfig lambda_max surface"
+)]
+fn sparse_group_lasso_lambda_max<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    groups: &Bound<'py, PyAny>,
+    alpha: f64,
+    loss: &str,
+    group_weights: Option<&Bound<'py, PyAny>>,
+    fit_intercept: bool,
+) -> PyResult<f64> {
+    let xh = Array2F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let grp = extract_group_partition(groups)?;
+    let gw = match group_weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let cfg = SparseGroupLassoConfig {
+        loss: parse_penalized_loss(loss)?,
+        alpha,
+        group_weights: gw,
+        fit_intercept,
+        ..SparseGroupLassoConfig::default()
+    };
+    let xref = xh.as_mat_ref()?;
+    let ys = yh.as_slice()?;
+    py.detach(|| SparseGroupLasso::lambda_max(xref, ys, &grp, &cfg))
+        .map_err(so_err_to_py)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    groups,
+    lambda_,
+    alpha = 0.5,
+    loss = "squared",
+    group_weights = None,
+    fit_intercept = true,
+    max_iter = 5000,
+    tol = 1e-8,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches SparseGroupLassoConfig surface"
+)]
+fn fit_sparse_group_lasso<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    groups: &Bound<'py, PyAny>,
+    lambda_: f64,
+    alpha: f64,
+    loss: &str,
+    group_weights: Option<&Bound<'py, PyAny>>,
+    fit_intercept: bool,
+    max_iter: usize,
+    tol: f64,
+) -> PyResult<PySparseGroupLassoResult> {
+    let xh = Array2F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let grp = extract_group_partition(groups)?;
+    let gw = match group_weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let cfg = SparseGroupLassoConfig {
+        loss: parse_penalized_loss(loss)?,
+        alpha,
+        group_weights: gw,
+        fit_intercept,
+        max_iter,
+        tol,
+    };
+    let xref = xh.as_mat_ref()?;
+    let ys = yh.as_slice()?;
+    let fit = py
+        .detach(|| SparseGroupLasso::fit(xref, ys, &grp, lambda_, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PySparseGroupLassoResult { inner: fit })
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    groups,
+    lambdas = None,
+    n_lambdas = 30,
+    alpha = 0.5,
+    loss = "squared",
+    group_weights = None,
+    fit_intercept = true,
+    max_iter = 5000,
+    tol = 1e-8,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches SparseGroupLasso::fit_path surface"
+)]
+fn fit_sparse_group_lasso_path<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    groups: &Bound<'py, PyAny>,
+    lambdas: Option<&Bound<'py, PyAny>>,
+    n_lambdas: usize,
+    alpha: f64,
+    loss: &str,
+    group_weights: Option<&Bound<'py, PyAny>>,
+    fit_intercept: bool,
+    max_iter: usize,
+    tol: f64,
+) -> PyResult<PySparseGroupLassoPathResult> {
+    let xh = Array2F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let grp = extract_group_partition(groups)?;
+    let lams = match lambdas {
+        Some(l) => Some(Array1F64::extract(l)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let gw = match group_weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let cfg = SparseGroupLassoConfig {
+        loss: parse_penalized_loss(loss)?,
+        alpha,
+        group_weights: gw,
+        fit_intercept,
+        max_iter,
+        tol,
+    };
+    let xref = xh.as_mat_ref()?;
+    let ys = yh.as_slice()?;
+    let path = py
+        .detach(|| SparseGroupLasso::fit_path(xref, ys, &grp, lams.as_deref(), n_lambdas, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PySparseGroupLassoPathResult { inner: path })
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    groups,
+    lambdas = None,
+    n_folds = 5,
+    seed = 42,
+    alpha = 0.5,
+    loss = "squared",
+    group_weights = None,
+    fit_intercept = true,
+    max_iter = 5000,
+    tol = 1e-8,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches SparseGroupLasso::fit_cv surface"
+)]
+fn fit_sparse_group_lasso_cv<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    groups: &Bound<'py, PyAny>,
+    lambdas: Option<&Bound<'py, PyAny>>,
+    n_folds: usize,
+    seed: u64,
+    alpha: f64,
+    loss: &str,
+    group_weights: Option<&Bound<'py, PyAny>>,
+    fit_intercept: bool,
+    max_iter: usize,
+    tol: f64,
+) -> PyResult<PySparseGroupLassoCvResult> {
+    let xh = Array2F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let grp = extract_group_partition(groups)?;
+    let lams = match lambdas {
+        Some(l) => Some(Array1F64::extract(l)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let gw = match group_weights {
+        Some(w) => Some(Array1F64::extract(w)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let cfg = SparseGroupLassoConfig {
+        loss: parse_penalized_loss(loss)?,
+        alpha,
+        group_weights: gw,
+        fit_intercept,
+        max_iter,
+        tol,
+    };
+    let xref = xh.as_mat_ref()?;
+    let ys = yh.as_slice()?;
+    let cv = py
+        .detach(|| SparseGroupLasso::fit_cv(xref, ys, &grp, lams.as_deref(), n_folds, seed, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PySparseGroupLassoCvResult { inner: cv })
+}
+
+/// Exact O(n) 1D Fused Lasso Signal Approximator (Condat 2013 taut-string DP + soft-thresholding).
+#[pyfunction]
+#[pyo3(signature = (y, lambda_1 = 0.0, lambda_2 = 0.1))]
+fn flsa_1d<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    lambda_1: f64,
+    lambda_2: f64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let yh = Array1F64::extract(y)?;
+    let ys = yh.as_slice()?;
+    let res = py
+        .detach(|| core_flsa_1d(ys, lambda_1, lambda_2))
+        .map_err(so_err_to_py)?;
+    Ok(vec_f64_to_pyarray1(py, res))
+}
+
+/// Frozen Fused Lasso regression result handle.
+#[pyclass(frozen, mapping, name = "FusedLassoResult", module = "statoxide.reg")]
+pub(crate) struct PyFusedLassoResult {
+    inner: FusedLassoFit,
+}
+
+impl PyReadonlyMapping for PyFusedLassoResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("intercept", self.inner.intercept)?;
+        out.set_item(
+            "coefficients",
+            PyArray1::from_slice(py, &self.inner.coefficients),
+        )?;
+        out.set_item("lambda_1", self.inner.lambda_1)?;
+        out.set_item("lambda_2", self.inner.lambda_2)?;
+        out.set_item("objective", self.inner.objective)?;
+        out.set_item("primal_residual", self.inner.primal_residual)?;
+        out.set_item("dual_residual", self.inner.dual_residual)?;
+        out.set_item("iterations", self.inner.iterations)?;
+        out.set_item("converged", self.inner.converged)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyFusedLassoResult {
+    #[getter]
+    fn intercept(&self) -> f64 {
+        self.inner.intercept
+    }
+    #[getter]
+    fn coefficients<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.coefficients)
+    }
+    #[getter]
+    fn lambda_1(&self) -> f64 {
+        self.inner.lambda_1
+    }
+    #[getter]
+    fn lambda_2(&self) -> f64 {
+        self.inner.lambda_2
+    }
+    #[getter]
+    fn objective(&self) -> f64 {
+        self.inner.objective
+    }
+    #[getter]
+    fn primal_residual(&self) -> f64 {
+        self.inner.primal_residual
+    }
+    #[getter]
+    fn dual_residual(&self) -> f64 {
+        self.inner.dual_residual
+    }
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.inner.iterations
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.converged
+    }
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = Array2F64::extract(x_new)?;
+        let xref = xh.as_mat_ref()?;
+        let inner = &self.inner;
+        let preds = py.detach(|| inner.predict(xref)).map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, preds))
+    }
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "FusedLassoResult(lambda_1={:.6}, lambda_2={:.6}, p={}, converged={})",
+            self.inner.lambda_1,
+            self.inner.lambda_2,
+            self.inner.coefficients.len(),
+            self.inner.converged,
+        )
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    lambda_1 = 0.0,
+    lambda_2 = 0.1,
+    fit_intercept = true,
+    solver = "admm",
+    rho = None,
+    max_iter = 5000,
+    tol = 1e-8,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches FusedLassoConfig surface"
+)]
+fn fit_fused_lasso<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    lambda_1: f64,
+    lambda_2: f64,
+    fit_intercept: bool,
+    solver: &str,
+    rho: Option<f64>,
+    max_iter: usize,
+    tol: f64,
+) -> PyResult<PyFusedLassoResult> {
+    let xh = Array2F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let cfg = FusedLassoConfig {
+        lambda_1,
+        lambda_2,
+        fit_intercept,
+        solver: parse_fused_lasso_solver(solver)?,
+        rho,
+        max_iter,
+        tol,
+    };
+    let xref = xh.as_mat_ref()?;
+    let ys = yh.as_slice()?;
+    let fit = py
+        .detach(|| FusedLasso::fit(xref, ys, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyFusedLassoResult { inner: fit })
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    penalty_matrix,
+    lambda_1 = 0.0,
+    lambda_2 = 0.1,
+    fit_intercept = true,
+    rho = None,
+    max_iter = 5000,
+    tol = 1e-8,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches FusedLasso::fit_graph surface"
+)]
+fn fit_fused_lasso_graph<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    penalty_matrix: &Bound<'py, PyAny>,
+    lambda_1: f64,
+    lambda_2: f64,
+    fit_intercept: bool,
+    rho: Option<f64>,
+    max_iter: usize,
+    tol: f64,
+) -> PyResult<PyFusedLassoResult> {
+    let xh = Array2F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let dh = Array2F64::extract(penalty_matrix)?;
+    let cfg = FusedLassoConfig {
+        lambda_1,
+        lambda_2,
+        fit_intercept,
+        solver: FusedLassoSolver::Admm,
+        rho,
+        max_iter,
+        tol,
+    };
+    let xref = xh.as_mat_ref()?;
+    let ys = yh.as_slice()?;
+    let dref = dh.as_mat_ref()?;
+    let fit = py
+        .detach(|| FusedLasso::fit_graph(xref, ys, dref, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyFusedLassoResult { inner: fit })
+}
+
+/// Frozen nonconvex penalized regression (SCAD / MCP) result handle.
+#[derive(Clone)]
+#[pyclass(
+    frozen,
+    mapping,
+    skip_from_py_object,
+    name = "NonconvexResult",
+    module = "statoxide.reg"
+)]
+pub(crate) struct PyNonconvexResult {
+    inner: NonconvexFit,
+}
+
+impl PyReadonlyMapping for PyNonconvexResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("penalty", nonconvex_penalty_str(self.inner.penalty))?;
+        out.set_item("intercept", self.inner.intercept)?;
+        out.set_item(
+            "coefficients",
+            PyArray1::from_slice(py, &self.inner.coefficients),
+        )?;
+        out.set_item("lambda_", self.inner.lambda)?;
+        out.set_item("gamma", self.inner.gamma)?;
+        out.set_item("alpha", self.inner.alpha)?;
+        out.set_item("loss", penalized_loss_str(self.inner.loss))?;
+        out.set_item("objective", self.inner.objective)?;
+        out.set_item("is_locally_convex", self.inner.is_locally_convex)?;
+        out.set_item("min_active_hessian_eig", self.inner.min_active_hessian_eig)?;
+        out.set_item("hbic", self.inner.hbic)?;
+        out.set_item("iterations", self.inner.iterations)?;
+        out.set_item("converged", self.inner.converged)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyNonconvexResult {
+    #[getter]
+    fn penalty(&self) -> &'static str {
+        nonconvex_penalty_str(self.inner.penalty)
+    }
+    #[getter]
+    fn intercept(&self) -> f64 {
+        self.inner.intercept
+    }
+    #[getter]
+    fn coefficients<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.coefficients)
+    }
+    #[getter]
+    fn lambda_(&self) -> f64 {
+        self.inner.lambda
+    }
+    #[getter]
+    fn gamma(&self) -> f64 {
+        self.inner.gamma
+    }
+    #[getter]
+    fn alpha(&self) -> f64 {
+        self.inner.alpha
+    }
+    #[getter]
+    fn loss(&self) -> &'static str {
+        penalized_loss_str(self.inner.loss)
+    }
+    #[getter]
+    fn objective(&self) -> f64 {
+        self.inner.objective
+    }
+    #[getter]
+    fn is_locally_convex(&self) -> bool {
+        self.inner.is_locally_convex
+    }
+    #[getter]
+    fn min_active_hessian_eig(&self) -> f64 {
+        self.inner.min_active_hessian_eig
+    }
+    #[getter]
+    fn hbic(&self) -> f64 {
+        self.inner.hbic
+    }
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.inner.iterations
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.converged
+    }
+    fn predict_linear<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = Array2F64::extract(x_new)?;
+        let xref = xh.as_mat_ref()?;
+        let inner = &self.inner;
+        let preds = py
+            .detach(|| inner.predict_linear(xref))
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, preds))
+    }
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let xh = Array2F64::extract(x_new)?;
+        let xref = xh.as_mat_ref()?;
+        let inner = &self.inner;
+        let preds = py.detach(|| inner.predict(xref)).map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, preds))
+    }
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "NonconvexResult(penalty='{}', lambda_={:.6}, gamma={:.3}, hbic={:.4}, converged={})",
+            nonconvex_penalty_str(self.inner.penalty),
+            self.inner.lambda,
+            self.inner.gamma,
+            self.inner.hbic,
+            self.inner.converged,
+        )
+    }
+}
+
+/// Frozen nonconvex regularization path result handle (SCAD / MCP).
+#[pyclass(
+    frozen,
+    mapping,
+    name = "NonconvexPathResult",
+    module = "statoxide.reg"
+)]
+pub(crate) struct PyNonconvexPathResult {
+    inner: NonconvexPathFit,
+}
+
+impl PyReadonlyMapping for PyNonconvexPathResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("lambdas", PyArray1::from_slice(py, &self.inner.lambdas))?;
+        let flist = PyList::empty(py);
+        for f in &self.inner.fits {
+            flist.append(Py::new(py, PyNonconvexResult { inner: f.clone() })?)?;
+        }
+        out.set_item("fits", flist)?;
+        out.set_item("convex_min_idx", self.inner.convex_min_idx)?;
+        out.set_item("hbic_best_idx", self.inner.hbic_best_idx)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyNonconvexPathResult {
+    #[getter]
+    fn lambdas<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.lambdas)
+    }
+    #[getter]
+    fn fits<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let flist = PyList::empty(py);
+        for f in &self.inner.fits {
+            flist.append(Py::new(py, PyNonconvexResult { inner: f.clone() })?)?;
+        }
+        Ok(flist)
+    }
+    #[getter]
+    fn convex_min_idx(&self) -> Option<usize> {
+        self.inner.convex_min_idx
+    }
+    #[getter]
+    fn hbic_best_idx(&self) -> usize {
+        self.inner.hbic_best_idx
+    }
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "NonconvexPathResult(n_lambdas={}, hbic_best_idx={})",
+            self.inner.lambdas.len(),
+            self.inner.hbic_best_idx,
+        )
+    }
+}
+
+/// Frozen nonconvex cross-validation result handle (SCAD / MCP).
+#[pyclass(frozen, mapping, name = "NonconvexCvResult", module = "statoxide.reg")]
+pub(crate) struct PyNonconvexCvResult {
+    inner: NonconvexCvFit,
+}
+
+impl PyReadonlyMapping for PyNonconvexCvResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("lambdas", PyArray1::from_slice(py, &self.inner.lambdas))?;
+        out.set_item(
+            "mean_cv_loss",
+            PyArray1::from_slice(py, &self.inner.mean_cv_loss),
+        )?;
+        out.set_item(
+            "se_cv_loss",
+            PyArray1::from_slice(py, &self.inner.se_cv_loss),
+        )?;
+        out.set_item("lambda_min", self.inner.lambda_min)?;
+        out.set_item("lambda_1se", self.inner.lambda_1se)?;
+        out.set_item(
+            "best_fit",
+            Py::new(
+                py,
+                PyNonconvexResult {
+                    inner: self.inner.best_fit.clone(),
+                },
+            )?,
+        )?;
+        out.set_item(
+            "fit_1se",
+            Py::new(
+                py,
+                PyNonconvexResult {
+                    inner: self.inner.fit_1se.clone(),
+                },
+            )?,
+        )?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyNonconvexCvResult {
+    #[getter]
+    fn lambdas<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.lambdas)
+    }
+    #[getter]
+    fn mean_cv_loss<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.mean_cv_loss)
+    }
+    #[getter]
+    fn se_cv_loss<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.se_cv_loss)
+    }
+    #[getter]
+    fn lambda_min(&self) -> f64 {
+        self.inner.lambda_min
+    }
+    #[getter]
+    fn lambda_1se(&self) -> f64 {
+        self.inner.lambda_1se
+    }
+    #[getter]
+    fn best_fit(&self) -> PyNonconvexResult {
+        PyNonconvexResult {
+            inner: self.inner.best_fit.clone(),
+        }
+    }
+    #[getter]
+    fn fit_1se(&self) -> PyNonconvexResult {
+        PyNonconvexResult {
+            inner: self.inner.fit_1se.clone(),
+        }
+    }
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "NonconvexCvResult(lambda_min={:.6}, lambda_1se={:.6}, n_lambdas={})",
+            self.inner.lambda_min,
+            self.inner.lambda_1se,
+            self.inner.lambdas.len(),
+        )
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared NonconvexConfig builder for SCAD and MCP bindings"
+)]
+fn build_nonconvex_config(
+    loss: &str,
+    method: &str,
+    gamma: Option<f64>,
+    alpha: f64,
+    fit_intercept: bool,
+    max_iter: usize,
+    lla_steps: usize,
+    tol: f64,
+) -> PyResult<NonconvexConfig> {
+    Ok(NonconvexConfig {
+        loss: parse_penalized_loss(loss)?,
+        method: parse_nonconvex_method(method)?,
+        gamma,
+        alpha,
+        fit_intercept,
+        max_iter,
+        lla_steps,
+        tol,
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (x, y, loss = "squared", alpha = 1.0, fit_intercept = true))]
+fn scad_lambda_max<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    loss: &str,
+    alpha: f64,
+    fit_intercept: bool,
+) -> PyResult<f64> {
+    let xh = Array2F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let cfg = NonconvexConfig {
+        loss: parse_penalized_loss(loss)?,
+        alpha,
+        fit_intercept,
+        ..NonconvexConfig::default()
+    };
+    let xref = xh.as_mat_ref()?;
+    let ys = yh.as_slice()?;
+    py.detach(|| ScadRegression::lambda_max(xref, ys, &cfg))
+        .map_err(so_err_to_py)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    lambda_,
+    loss = "squared",
+    method = "coordinate_descent",
+    gamma = None,
+    alpha = 1.0,
+    fit_intercept = true,
+    max_iter = 10000,
+    lla_steps = 3,
+    tol = 1e-8,
+))]
+#[allow(clippy::too_many_arguments, reason = "matches NonconvexConfig surface")]
+fn fit_scad<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    lambda_: f64,
+    loss: &str,
+    method: &str,
+    gamma: Option<f64>,
+    alpha: f64,
+    fit_intercept: bool,
+    max_iter: usize,
+    lla_steps: usize,
+    tol: f64,
+) -> PyResult<PyNonconvexResult> {
+    let xh = Array2F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let cfg = build_nonconvex_config(
+        loss,
+        method,
+        gamma,
+        alpha,
+        fit_intercept,
+        max_iter,
+        lla_steps,
+        tol,
+    )?;
+    let xref = xh.as_mat_ref()?;
+    let ys = yh.as_slice()?;
+    let fit = py
+        .detach(|| ScadRegression::fit(xref, ys, lambda_, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyNonconvexResult { inner: fit })
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    lambdas = None,
+    n_lambdas = 50,
+    loss = "squared",
+    method = "coordinate_descent",
+    gamma = None,
+    alpha = 1.0,
+    fit_intercept = true,
+    max_iter = 10000,
+    lla_steps = 3,
+    tol = 1e-8,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches ScadRegression::fit_path surface"
+)]
+fn fit_scad_path<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    lambdas: Option<&Bound<'py, PyAny>>,
+    n_lambdas: usize,
+    loss: &str,
+    method: &str,
+    gamma: Option<f64>,
+    alpha: f64,
+    fit_intercept: bool,
+    max_iter: usize,
+    lla_steps: usize,
+    tol: f64,
+) -> PyResult<PyNonconvexPathResult> {
+    let xh = Array2F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let lams = match lambdas {
+        Some(l) => Some(Array1F64::extract(l)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let cfg = build_nonconvex_config(
+        loss,
+        method,
+        gamma,
+        alpha,
+        fit_intercept,
+        max_iter,
+        lla_steps,
+        tol,
+    )?;
+    let xref = xh.as_mat_ref()?;
+    let ys = yh.as_slice()?;
+    let path = py
+        .detach(|| ScadRegression::fit_path(xref, ys, lams.as_deref(), n_lambdas, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyNonconvexPathResult { inner: path })
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    lambdas = None,
+    n_folds = 5,
+    seed = 42,
+    loss = "squared",
+    method = "coordinate_descent",
+    gamma = None,
+    alpha = 1.0,
+    fit_intercept = true,
+    max_iter = 10000,
+    lla_steps = 3,
+    tol = 1e-8,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches ScadRegression::fit_cv surface"
+)]
+fn fit_scad_cv<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    lambdas: Option<&Bound<'py, PyAny>>,
+    n_folds: usize,
+    seed: u64,
+    loss: &str,
+    method: &str,
+    gamma: Option<f64>,
+    alpha: f64,
+    fit_intercept: bool,
+    max_iter: usize,
+    lla_steps: usize,
+    tol: f64,
+) -> PyResult<PyNonconvexCvResult> {
+    let xh = Array2F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let lams = match lambdas {
+        Some(l) => Some(Array1F64::extract(l)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let cfg = build_nonconvex_config(
+        loss,
+        method,
+        gamma,
+        alpha,
+        fit_intercept,
+        max_iter,
+        lla_steps,
+        tol,
+    )?;
+    let xref = xh.as_mat_ref()?;
+    let ys = yh.as_slice()?;
+    let cv = py
+        .detach(|| ScadRegression::fit_cv(xref, ys, lams.as_deref(), n_folds, seed, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyNonconvexCvResult { inner: cv })
+}
+
+#[pyfunction]
+#[pyo3(signature = (x, y, loss = "squared", alpha = 1.0, fit_intercept = true))]
+fn mcp_lambda_max<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    loss: &str,
+    alpha: f64,
+    fit_intercept: bool,
+) -> PyResult<f64> {
+    let xh = Array2F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let cfg = NonconvexConfig {
+        loss: parse_penalized_loss(loss)?,
+        alpha,
+        fit_intercept,
+        ..NonconvexConfig::default()
+    };
+    let xref = xh.as_mat_ref()?;
+    let ys = yh.as_slice()?;
+    py.detach(|| McpRegression::lambda_max(xref, ys, &cfg))
+        .map_err(so_err_to_py)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    lambda_,
+    loss = "squared",
+    method = "coordinate_descent",
+    gamma = None,
+    alpha = 1.0,
+    fit_intercept = true,
+    max_iter = 10000,
+    lla_steps = 3,
+    tol = 1e-8,
+))]
+#[allow(clippy::too_many_arguments, reason = "matches NonconvexConfig surface")]
+fn fit_mcp<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    lambda_: f64,
+    loss: &str,
+    method: &str,
+    gamma: Option<f64>,
+    alpha: f64,
+    fit_intercept: bool,
+    max_iter: usize,
+    lla_steps: usize,
+    tol: f64,
+) -> PyResult<PyNonconvexResult> {
+    let xh = Array2F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let cfg = build_nonconvex_config(
+        loss,
+        method,
+        gamma,
+        alpha,
+        fit_intercept,
+        max_iter,
+        lla_steps,
+        tol,
+    )?;
+    let xref = xh.as_mat_ref()?;
+    let ys = yh.as_slice()?;
+    let fit = py
+        .detach(|| McpRegression::fit(xref, ys, lambda_, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyNonconvexResult { inner: fit })
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    lambdas = None,
+    n_lambdas = 50,
+    loss = "squared",
+    method = "coordinate_descent",
+    gamma = None,
+    alpha = 1.0,
+    fit_intercept = true,
+    max_iter = 10000,
+    lla_steps = 3,
+    tol = 1e-8,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches McpRegression::fit_path surface"
+)]
+fn fit_mcp_path<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    lambdas: Option<&Bound<'py, PyAny>>,
+    n_lambdas: usize,
+    loss: &str,
+    method: &str,
+    gamma: Option<f64>,
+    alpha: f64,
+    fit_intercept: bool,
+    max_iter: usize,
+    lla_steps: usize,
+    tol: f64,
+) -> PyResult<PyNonconvexPathResult> {
+    let xh = Array2F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let lams = match lambdas {
+        Some(l) => Some(Array1F64::extract(l)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let cfg = build_nonconvex_config(
+        loss,
+        method,
+        gamma,
+        alpha,
+        fit_intercept,
+        max_iter,
+        lla_steps,
+        tol,
+    )?;
+    let xref = xh.as_mat_ref()?;
+    let ys = yh.as_slice()?;
+    let path = py
+        .detach(|| McpRegression::fit_path(xref, ys, lams.as_deref(), n_lambdas, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyNonconvexPathResult { inner: path })
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    lambdas = None,
+    n_folds = 5,
+    seed = 42,
+    loss = "squared",
+    method = "coordinate_descent",
+    gamma = None,
+    alpha = 1.0,
+    fit_intercept = true,
+    max_iter = 10000,
+    lla_steps = 3,
+    tol = 1e-8,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches McpRegression::fit_cv surface"
+)]
+fn fit_mcp_cv<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    lambdas: Option<&Bound<'py, PyAny>>,
+    n_folds: usize,
+    seed: u64,
+    loss: &str,
+    method: &str,
+    gamma: Option<f64>,
+    alpha: f64,
+    fit_intercept: bool,
+    max_iter: usize,
+    lla_steps: usize,
+    tol: f64,
+) -> PyResult<PyNonconvexCvResult> {
+    let xh = Array2F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let lams = match lambdas {
+        Some(l) => Some(Array1F64::extract(l)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let cfg = build_nonconvex_config(
+        loss,
+        method,
+        gamma,
+        alpha,
+        fit_intercept,
+        max_iter,
+        lla_steps,
+        tol,
+    )?;
+    let xref = xh.as_mat_ref()?;
+    let ys = yh.as_slice()?;
+    let cv = py
+        .detach(|| McpRegression::fit_cv(xref, ys, lams.as_deref(), n_folds, seed, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyNonconvexCvResult { inner: cv })
+}
+
+/// Frozen Fixed-X / Model-X Knockoff selection result handle.
+#[pyclass(frozen, mapping, name = "KnockoffResult", module = "statoxide.reg")]
+pub(crate) struct PyKnockoffResult {
+    inner: KnockoffResult,
+}
+
+impl PyReadonlyMapping for PyKnockoffResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item(
+            "selected",
+            vec_usize_to_pyarray1(py, self.inner.selected.clone())?,
+        )?;
+        out.set_item("w_stats", PyArray1::from_slice(py, &self.inner.w_stats))?;
+        out.set_item("threshold", self.inner.threshold)?;
+        out.set_item("s_vec", PyArray1::from_slice(py, &self.inner.s_vec))?;
+        out.set_item("x_tilde", mat_to_pyarray2(py, self.inner.x_tilde.as_ref())?)?;
+        out.set_item("fdr", self.inner.fdr)?;
+        out.set_item("fdr_mode", knockoff_fdr_mode_str(self.inner.fdr_mode))?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyKnockoffResult {
+    #[getter]
+    fn selected<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.inner.selected.clone())
+    }
+    #[getter]
+    fn w_stats<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.w_stats)
+    }
+    #[getter]
+    fn threshold(&self) -> f64 {
+        self.inner.threshold
+    }
+    #[getter]
+    fn s_vec<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.s_vec)
+    }
+    #[getter]
+    fn x_tilde<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.x_tilde.as_ref())
+    }
+    #[getter]
+    fn fdr(&self) -> f64 {
+        self.inner.fdr
+    }
+    #[getter]
+    fn fdr_mode(&self) -> &'static str {
+        knockoff_fdr_mode_str(self.inner.fdr_mode)
+    }
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "KnockoffResult(n_selected={}, p={}, fdr={:.3}, fdr_mode='{}')",
+            self.inner.selected.len(),
+            self.inner.w_stats.len(),
+            self.inner.fdr,
+            knockoff_fdr_mode_str(self.inner.fdr_mode),
+        )
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (sigma, method = "sdp", asdp_max_block = 100))]
+fn solve_knockoff_s<'py>(
+    py: Python<'py>,
+    sigma: &Bound<'py, PyAny>,
+    method: &str,
+    asdp_max_block: usize,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let sh = Array2F64::extract(sigma)?;
+    let sref = sh.as_mat_ref()?;
+    let m = parse_knockoff_method(method)?;
+    let res = py
+        .detach(|| core_solve_knockoff_s(sref, m, asdp_max_block))
+        .map_err(so_err_to_py)?;
+    Ok(vec_f64_to_pyarray1(py, res))
+}
+
+#[pyfunction]
+#[pyo3(signature = (w_stats, fdr = 0.1, fdr_mode = "knockoff_plus"))]
+fn knockoff_threshold<'py>(
+    py: Python<'py>,
+    w_stats: &Bound<'py, PyAny>,
+    fdr: f64,
+    fdr_mode: &str,
+) -> PyResult<f64> {
+    let wh = Array1F64::extract(w_stats)?;
+    let ws = wh.as_slice()?;
+    let mode = parse_knockoff_fdr_mode(fdr_mode)?;
+    py.detach(|| core_knockoff_threshold(ws, fdr, mode))
+        .map_err(so_err_to_py)
+}
+
+type KnockoffConstructOut<'py> = (Bound<'py, PyArray2<f64>>, Bound<'py, PyArray1<f64>>);
+
+#[pyfunction]
+#[pyo3(signature = (x, method = "sdp", fit_intercept = true, asdp_max_block = 100, seed = 42))]
+fn construct_fixed_x_knockoffs<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    method: &str,
+    fit_intercept: bool,
+    asdp_max_block: usize,
+    seed: u64,
+) -> PyResult<KnockoffConstructOut<'py>> {
+    let xh = Array2F64::extract(x)?;
+    let xref = xh.as_mat_ref()?;
+    let m = parse_knockoff_method(method)?;
+    let (xt, s) = py
+        .detach(|| FixedXKnockoffs::construct(xref, m, fit_intercept, asdp_max_block, seed))
+        .map_err(so_err_to_py)?;
+    Ok((
+        mat_to_pyarray2(py, xt.as_ref())?,
+        vec_f64_to_pyarray1(py, s),
+    ))
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    method = "sdp",
+    stat = "lasso_coef_diff",
+    fdr_mode = "knockoff_plus",
+    fdr = 0.1,
+    fit_intercept = true,
+    asdp_max_block = 100,
+    n_folds = 5,
+    seed = 42,
+))]
+#[allow(clippy::too_many_arguments, reason = "matches KnockoffConfig surface")]
+fn fixed_x_knockoffs<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    method: &str,
+    stat: &str,
+    fdr_mode: &str,
+    fdr: f64,
+    fit_intercept: bool,
+    asdp_max_block: usize,
+    n_folds: usize,
+    seed: u64,
+) -> PyResult<PyKnockoffResult> {
+    let xh = Array2F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let cfg = KnockoffConfig {
+        method: parse_knockoff_method(method)?,
+        stat: parse_knockoff_stat(stat)?,
+        fdr_mode: parse_knockoff_fdr_mode(fdr_mode)?,
+        fdr,
+        fit_intercept,
+        asdp_max_block,
+        n_folds,
+        seed,
+    };
+    let xref = xh.as_mat_ref()?;
+    let ys = yh.as_slice()?;
+    let res = py
+        .detach(|| FixedXKnockoffs::select(xref, ys, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyKnockoffResult { inner: res })
+}
+
+#[pyfunction]
+#[pyo3(signature = (x, mu = None, sigma = None, method = "sdp", asdp_max_block = 100, seed = 42))]
+fn construct_model_x_knockoffs<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    mu: Option<&Bound<'py, PyAny>>,
+    sigma: Option<&Bound<'py, PyAny>>,
+    method: &str,
+    asdp_max_block: usize,
+    seed: u64,
+) -> PyResult<KnockoffConstructOut<'py>> {
+    let xh = Array2F64::extract(x)?;
+    let xref = xh.as_mat_ref()?;
+    let mu_vec = match mu {
+        Some(m) => Some(Array1F64::extract(m)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let sig_h = match sigma {
+        Some(s) => Some(Array2F64::extract(s)?),
+        None => None,
+    };
+    let sig_ref = match &sig_h {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+    let m = parse_knockoff_method(method)?;
+    let (xt, s) = py
+        .detach(|| {
+            ModelXKnockoffs::construct(xref, mu_vec.as_deref(), sig_ref, m, asdp_max_block, seed)
+        })
+        .map_err(so_err_to_py)?;
+    Ok((
+        mat_to_pyarray2(py, xt.as_ref())?,
+        vec_f64_to_pyarray1(py, s),
+    ))
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    mu = None,
+    sigma = None,
+    method = "sdp",
+    stat = "lasso_coef_diff",
+    fdr_mode = "knockoff_plus",
+    fdr = 0.1,
+    fit_intercept = true,
+    asdp_max_block = 100,
+    n_folds = 5,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches ModelXKnockoffs::select surface"
+)]
+fn model_x_knockoffs<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    mu: Option<&Bound<'py, PyAny>>,
+    sigma: Option<&Bound<'py, PyAny>>,
+    method: &str,
+    stat: &str,
+    fdr_mode: &str,
+    fdr: f64,
+    fit_intercept: bool,
+    asdp_max_block: usize,
+    n_folds: usize,
+    seed: u64,
+) -> PyResult<PyKnockoffResult> {
+    let xh = Array2F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let mu_vec = match mu {
+        Some(m) => Some(Array1F64::extract(m)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let sig_h = match sigma {
+        Some(s) => Some(Array2F64::extract(s)?),
+        None => None,
+    };
+    let sig_ref = match &sig_h {
+        Some(h) => Some(h.as_mat_ref()?),
+        None => None,
+    };
+    let cfg = KnockoffConfig {
+        method: parse_knockoff_method(method)?,
+        stat: parse_knockoff_stat(stat)?,
+        fdr_mode: parse_knockoff_fdr_mode(fdr_mode)?,
+        fdr,
+        fit_intercept,
+        asdp_max_block,
+        n_folds,
+        seed,
+    };
+    let xref = xh.as_mat_ref()?;
+    let ys = yh.as_slice()?;
+    let res = py
+        .detach(|| ModelXKnockoffs::select(xref, ys, mu_vec.as_deref(), sig_ref, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyKnockoffResult { inner: res })
+}
+
+fn selective_rows_to_pylist<'py>(
+    py: Python<'py>,
+    rows: &[SelectiveInferenceRow],
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for r in rows {
+        let d = PyDict::new(py);
+        d.set_item("feature", r.feature)?;
+        d.set_item("estimate", r.estimate)?;
+        d.set_item("lasso_coef", r.lasso_coef)?;
+        d.set_item("std_error", r.std_error)?;
+        d.set_item("v_minus", r.v_minus)?;
+        d.set_item("v_plus", r.v_plus)?;
+        d.set_item("p_value", r.p_value)?;
+        d.set_item("conf_int", conf_int_to_dict(py, r.conf_int)?)?;
+        list.append(d)?;
+    }
+    Ok(list)
+}
+
+/// Frozen polyhedral selective inference result handle for Lasso (`selective_inference_lasso`).
+#[pyclass(
+    frozen,
+    mapping,
+    name = "SelectiveInferenceResult",
+    module = "statoxide.reg"
+)]
+pub(crate) struct PySelectiveInferenceResult {
+    inner: SelectiveInferenceResult,
+}
+
+impl PyReadonlyMapping for PySelectiveInferenceResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item(
+            "active_set",
+            vec_usize_to_pyarray1(py, self.inner.active_set.clone())?,
+        )?;
+        out.set_item("signs", PyArray1::from_slice(py, &self.inner.signs))?;
+        out.set_item("lambda_raw", self.inner.lambda_raw)?;
+        out.set_item("sigma", self.inner.sigma)?;
+        out.set_item("rows", selective_rows_to_pylist(py, &self.inner.rows)?)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PySelectiveInferenceResult {
+    #[getter]
+    fn active_set<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        vec_usize_to_pyarray1(py, self.inner.active_set.clone())
+    }
+    #[getter]
+    fn signs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<i8>> {
+        PyArray1::from_slice(py, &self.inner.signs)
+    }
+    #[getter]
+    fn lambda_raw(&self) -> f64 {
+        self.inner.lambda_raw
+    }
+    #[getter]
+    fn sigma(&self) -> f64 {
+        self.inner.sigma
+    }
+    #[getter]
+    fn rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        selective_rows_to_pylist(py, &self.inner.rows)
+    }
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "SelectiveInferenceResult(n_active={}, lambda_raw={:.6}, sigma={:.4})",
+            self.inner.active_set.len(),
+            self.inner.lambda_raw,
+            self.inner.sigma,
+        )
+    }
+}
+
+/// Frozen general polyhedral selective inference result handle (`selective_inference_polyhedral`).
+#[pyclass(
+    frozen,
+    mapping,
+    name = "PolyhedralInferenceResult",
+    module = "statoxide.reg"
+)]
+pub(crate) struct PyPolyhedralInferenceResult {
+    inner: PolyhedralInferenceResult,
+}
+
+impl PyReadonlyMapping for PyPolyhedralInferenceResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("estimate", self.inner.estimate)?;
+        out.set_item("std_error", self.inner.std_error)?;
+        out.set_item("v_minus", self.inner.v_minus)?;
+        out.set_item("v_plus", self.inner.v_plus)?;
+        out.set_item("p_value", self.inner.p_value)?;
+        out.set_item("conf_int", conf_int_to_dict(py, self.inner.conf_int)?)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyPolyhedralInferenceResult {
+    #[getter]
+    fn estimate(&self) -> f64 {
+        self.inner.estimate
+    }
+    #[getter]
+    fn std_error(&self) -> f64 {
+        self.inner.std_error
+    }
+    #[getter]
+    fn v_minus(&self) -> f64 {
+        self.inner.v_minus
+    }
+    #[getter]
+    fn v_plus(&self) -> f64 {
+        self.inner.v_plus
+    }
+    #[getter]
+    fn p_value(&self) -> f64 {
+        self.inner.p_value
+    }
+    #[getter]
+    fn conf_int<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        conf_int_to_dict(py, self.inner.conf_int)
+    }
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "PolyhedralInferenceResult(estimate={:.6}, std_error={:.6}, p_value={:.6})",
+            self.inner.estimate, self.inner.std_error, self.inner.p_value,
+        )
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (y, a_mat, b_vec, eta, sigma, alpha = 0.05))]
+fn selective_inference_polyhedral<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    a_mat: &Bound<'py, PyAny>,
+    b_vec: &Bound<'py, PyAny>,
+    eta: &Bound<'py, PyAny>,
+    sigma: f64,
+    alpha: f64,
+) -> PyResult<PyPolyhedralInferenceResult> {
+    let yh = Array1F64::extract(y)?;
+    let ah = Array2F64::extract(a_mat)?;
+    let bh = Array1F64::extract(b_vec)?;
+    let eh = Array1F64::extract(eta)?;
+    let ys = yh.as_slice()?;
+    let aref = ah.as_mat_ref()?;
+    let bs = bh.as_slice()?;
+    let es = eh.as_slice()?;
+    let res = py
+        .detach(|| core_selective_inference_polyhedral(ys, aref, bs, es, sigma, alpha))
+        .map_err(so_err_to_py)?;
+    Ok(PyPolyhedralInferenceResult { inner: res })
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    y,
+    lambda_,
+    sigma,
+    beta_hat = None,
+    lambda_scale = "normalized_over_n",
+    fit_intercept = true,
+    alpha = 0.05,
+    active_tol = 1e-8,
+    kkt_tol = 1e-4,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches SelectiveInferenceConfig surface"
+)]
+fn selective_inference_lasso<'py>(
+    py: Python<'py>,
+    x: &Bound<'py, PyAny>,
+    y: &Bound<'py, PyAny>,
+    lambda_: f64,
+    sigma: f64,
+    beta_hat: Option<&Bound<'py, PyAny>>,
+    lambda_scale: &str,
+    fit_intercept: bool,
+    alpha: f64,
+    active_tol: f64,
+    kkt_tol: f64,
+) -> PyResult<PySelectiveInferenceResult> {
+    let xh = Array2F64::extract(x)?;
+    let yh = Array1F64::extract(y)?;
+    let b_vec = match beta_hat {
+        Some(b) => Some(Array1F64::extract(b)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let cfg = SelectiveInferenceConfig {
+        lambda_scale: parse_lasso_lambda_scale(lambda_scale)?,
+        fit_intercept,
+        alpha,
+        active_tol,
+        kkt_tol,
+    };
+    let xref = xh.as_mat_ref()?;
+    let ys = yh.as_slice()?;
+    let res = py
+        .detach(|| core_selective_inference_lasso(xref, ys, lambda_, sigma, b_vec.as_deref(), &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PySelectiveInferenceResult { inner: res })
+}
+
+// ---------- Functional Data Analysis (FDA) ----------
+
+#[pyfunction]
+#[pyo3(signature = (grid, rule = "trapezoidal"))]
+fn quadrature_weights<'py>(
+    py: Python<'py>,
+    grid: &Bound<'py, PyAny>,
+    rule: &str,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let gh = Array1F64::extract(grid)?;
+    let gs = gh.as_slice()?;
+    let r = parse_quadrature_rule(rule)?;
+    let w = py
+        .detach(|| core_quadrature_weights(gs, r))
+        .map_err(so_err_to_py)?;
+    Ok(vec_f64_to_pyarray1(py, w))
+}
+
+/// Frozen dense FPCA result handle returned by `fit_fpca`.
+#[pyclass(frozen, mapping, name = "FpcaResult", module = "statoxide.reg")]
+pub(crate) struct PyFpcaResult {
+    inner: FpcaFit,
+}
+
+impl PyReadonlyMapping for PyFpcaResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("grid", PyArray1::from_slice(py, &self.inner.grid))?;
+        out.set_item("weights", PyArray1::from_slice(py, &self.inner.weights))?;
+        out.set_item("mean", PyArray1::from_slice(py, &self.inner.mean))?;
+        out.set_item(
+            "eigenvalues",
+            PyArray1::from_slice(py, &self.inner.eigenvalues),
+        )?;
+        out.set_item(
+            "variance_ratio",
+            PyArray1::from_slice(py, &self.inner.variance_ratio),
+        )?;
+        out.set_item(
+            "cumulative_variance_ratio",
+            PyArray1::from_slice(py, &self.inner.cumulative_variance_ratio),
+        )?;
+        out.set_item(
+            "eigenfunctions",
+            mat_to_pyarray2(py, self.inner.eigenfunctions.as_ref())?,
+        )?;
+        out.set_item("scores", mat_to_pyarray2(py, self.inner.scores.as_ref())?)?;
+        out.set_item(
+            "covariance",
+            mat_to_pyarray2(py, self.inner.covariance.as_ref())?,
+        )?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyFpcaResult {
+    #[getter]
+    fn grid<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.grid)
+    }
+    #[getter]
+    fn weights<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.weights)
+    }
+    #[getter]
+    fn mean<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.mean)
+    }
+    #[getter]
+    fn eigenvalues<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.eigenvalues)
+    }
+    #[getter]
+    fn variance_ratio<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.variance_ratio)
+    }
+    #[getter]
+    fn cumulative_variance_ratio<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.cumulative_variance_ratio)
+    }
+    #[getter]
+    fn eigenfunctions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.eigenfunctions.as_ref())
+    }
+    #[getter]
+    fn scores<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.scores.as_ref())
+    }
+    #[getter]
+    fn covariance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.covariance.as_ref())
+    }
+    fn project<'py>(
+        &self,
+        py: Python<'py>,
+        curves: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let ch = Array2F64::extract(curves)?;
+        let cref = ch.as_mat_ref()?;
+        let inner = &self.inner;
+        let sc = py.detach(|| inner.project(cref)).map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, sc.as_ref())
+    }
+    fn reconstruct<'py>(
+        &self,
+        py: Python<'py>,
+        scores: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let sh = Array2F64::extract(scores)?;
+        let sref = sh.as_mat_ref()?;
+        let inner = &self.inner;
+        let rec = py
+            .detach(|| inner.reconstruct(sref))
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, rec.as_ref())
+    }
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "FpcaResult(n_grid={}, n_components={}, n_obs={})",
+            self.inner.grid.len(),
+            self.inner.eigenvalues.len(),
+            self.inner.scores.nrows(),
+        )
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    curves,
+    grid,
+    n_components = None,
+    variance_explained = 0.95,
+    smoothing_lambda = 0.0,
+    quadrature = "trapezoidal",
+))]
+fn fit_fpca<'py>(
+    py: Python<'py>,
+    curves: &Bound<'py, PyAny>,
+    grid: &Bound<'py, PyAny>,
+    n_components: Option<usize>,
+    variance_explained: f64,
+    smoothing_lambda: f64,
+    quadrature: &str,
+) -> PyResult<PyFpcaResult> {
+    let ch = Array2F64::extract(curves)?;
+    let gh = Array1F64::extract(grid)?;
+    let cfg = FpcaConfig {
+        n_components,
+        variance_explained,
+        smoothing_lambda,
+        quadrature: parse_quadrature_rule(quadrature)?,
+    };
+    let cref = ch.as_mat_ref()?;
+    let gs = gh.as_slice()?;
+    let fit = py
+        .detach(|| Fpca::fit(cref, gs, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyFpcaResult { inner: fit })
+}
+
+/// Frozen PACE sparse irregular FPCA result handle returned by `fit_pace_fpca`.
+#[pyclass(frozen, mapping, name = "PaceResult", module = "statoxide.reg")]
+pub(crate) struct PyPaceResult {
+    inner: PaceFit,
+}
+
+impl PyReadonlyMapping for PyPaceResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("grid", PyArray1::from_slice(py, &self.inner.grid))?;
+        out.set_item("weights", PyArray1::from_slice(py, &self.inner.weights))?;
+        out.set_item("mean", PyArray1::from_slice(py, &self.inner.mean))?;
+        out.set_item(
+            "eigenvalues",
+            PyArray1::from_slice(py, &self.inner.eigenvalues),
+        )?;
+        out.set_item(
+            "variance_ratio",
+            PyArray1::from_slice(py, &self.inner.variance_ratio),
+        )?;
+        out.set_item(
+            "eigenfunctions",
+            mat_to_pyarray2(py, self.inner.eigenfunctions.as_ref())?,
+        )?;
+        out.set_item(
+            "covariance_psd",
+            mat_to_pyarray2(py, self.inner.covariance_psd.as_ref())?,
+        )?;
+        out.set_item("noise_variance", self.inner.noise_variance)?;
+        out.set_item("scores", mat_to_pyarray2(py, self.inner.scores.as_ref())?)?;
+        let covs = PyList::empty(py);
+        for c in &self.inner.score_covs {
+            covs.append(mat_to_pyarray2(py, c.as_ref())?)?;
+        }
+        out.set_item("score_covs", covs)?;
+        out.set_item(
+            "reconstructed",
+            mat_to_pyarray2(py, self.inner.reconstructed.as_ref())?,
+        )?;
+        out.set_item(
+            "reconstructed_se",
+            mat_to_pyarray2(py, self.inner.reconstructed_se.as_ref())?,
+        )?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyPaceResult {
+    #[getter]
+    fn grid<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.grid)
+    }
+    #[getter]
+    fn weights<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.weights)
+    }
+    #[getter]
+    fn mean<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.mean)
+    }
+    #[getter]
+    fn eigenvalues<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.eigenvalues)
+    }
+    #[getter]
+    fn variance_ratio<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.variance_ratio)
+    }
+    #[getter]
+    fn eigenfunctions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.eigenfunctions.as_ref())
+    }
+    #[getter]
+    fn covariance_psd<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.covariance_psd.as_ref())
+    }
+    #[getter]
+    fn noise_variance(&self) -> f64 {
+        self.inner.noise_variance
+    }
+    #[getter]
+    fn scores<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.scores.as_ref())
+    }
+    #[getter]
+    fn score_covs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let covs = PyList::empty(py);
+        for c in &self.inner.score_covs {
+            covs.append(mat_to_pyarray2(py, c.as_ref())?)?;
+        }
+        Ok(covs)
+    }
+    #[getter]
+    fn reconstructed<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.reconstructed.as_ref())
+    }
+    #[getter]
+    fn reconstructed_se<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.reconstructed_se.as_ref())
+    }
+
+    fn predict_subject<'py>(
+        &self,
+        py: Python<'py>,
+        times: &Bound<'py, PyAny>,
+        values: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let curve = SparseCurve {
+            times: Array1F64::extract(times)?.as_slice()?.to_vec(),
+            values: Array1F64::extract(values)?.as_slice()?.to_vec(),
+        };
+        let inner = &self.inner;
+        let (scores, cov, rec, se) = py
+            .detach(|| inner.predict_subject(&curve))
+            .map_err(so_err_to_py)?;
+        let out = PyDict::new(py);
+        out.set_item("scores", vec_f64_to_pyarray1(py, scores))?;
+        out.set_item("score_cov", mat_to_pyarray2(py, cov.as_ref())?)?;
+        out.set_item("reconstructed", vec_f64_to_pyarray1(py, rec))?;
+        out.set_item("reconstructed_se", vec_f64_to_pyarray1(py, se))?;
+        Ok(out)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "PaceResult(n_grid={}, n_components={}, n_subjects={}, noise_variance={:.6})",
+            self.inner.grid.len(),
+            self.inner.eigenvalues.len(),
+            self.inner.scores.nrows(),
+            self.inner.noise_variance,
+        )
+    }
+}
+
+fn extract_sparse_curves(obj: &Bound<'_, PyAny>) -> PyResult<Vec<SparseCurve>> {
+    let mut out = Vec::new();
+    for item in obj.try_iter().map_err(|_| {
+        PyTypeError::new_err("subjects must be a sequence of (times, values) or dicts")
+    })? {
+        let elem = item?;
+        if let Ok(d) = elem.cast::<PyDict>() {
+            let t_obj = d
+                .get_item("times")?
+                .ok_or_else(|| PyValueError::new_err("subject dict missing key 'times'"))?;
+            let v_obj = d
+                .get_item("values")?
+                .ok_or_else(|| PyValueError::new_err("subject dict missing key 'values'"))?;
+            out.push(SparseCurve {
+                times: Array1F64::extract(&t_obj)?.as_slice()?.to_vec(),
+                values: Array1F64::extract(&v_obj)?.as_slice()?.to_vec(),
+            });
+        } else {
+            let parts: Vec<Bound<'_, PyAny>> = elem
+                .try_iter()
+                .map_err(|_| {
+                    PyTypeError::new_err("each subject must be a (times, values) pair or dict")
+                })?
+                .collect::<PyResult<_>>()?;
+            if parts.len() != 2 {
+                return Err(PyValueError::new_err(format!(
+                    "subject tuple must have length 2 (times, values), got {}",
+                    parts.len()
+                )));
+            }
+            out.push(SparseCurve {
+                times: Array1F64::extract(&parts[0])?.as_slice()?.to_vec(),
+                values: Array1F64::extract(&parts[1])?.as_slice()?.to_vec(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    subjects,
+    grid = None,
+    grid_size = 51,
+    n_components = None,
+    variance_explained = 0.95,
+    mean_n_basis = 10,
+    cov_n_basis = 8,
+))]
+#[allow(clippy::too_many_arguments, reason = "matches PaceConfig surface")]
+fn fit_pace_fpca<'py>(
+    py: Python<'py>,
+    subjects: &Bound<'py, PyAny>,
+    grid: Option<&Bound<'py, PyAny>>,
+    grid_size: usize,
+    n_components: Option<usize>,
+    variance_explained: f64,
+    mean_n_basis: usize,
+    cov_n_basis: usize,
+) -> PyResult<PyPaceResult> {
+    let curves = extract_sparse_curves(subjects)?;
+    let g_vec = match grid {
+        Some(g) => Some(Array1F64::extract(g)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let cfg = PaceConfig {
+        grid: g_vec,
+        grid_size,
+        n_components,
+        variance_explained,
+        mean_n_basis,
+        cov_n_basis,
+    };
+    let fit = py
+        .detach(|| Fpca::fit_sparse(&curves, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyPaceResult { inner: fit })
+}
+
+fn functional_effect_to_pydict<'py>(
+    py: Python<'py>,
+    eff: &FunctionalEffectFit,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("grid", PyArray1::from_slice(py, &eff.grid))?;
+    d.set_item("weights", PyArray1::from_slice(py, &eff.weights))?;
+    d.set_item("curve_mean", PyArray1::from_slice(py, &eff.curve_mean))?;
+    d.set_item("basis_coefs", PyArray1::from_slice(py, &eff.basis_coefs))?;
+    d.set_item("beta", PyArray1::from_slice(py, &eff.beta))?;
+    d.set_item("std_errors", PyArray1::from_slice(py, &eff.std_errors))?;
+    d.set_item(
+        "pointwise_lower",
+        PyArray1::from_slice(py, &eff.pointwise_lower),
+    )?;
+    d.set_item(
+        "pointwise_upper",
+        PyArray1::from_slice(py, &eff.pointwise_upper),
+    )?;
+    d.set_item(
+        "simultaneous_lower",
+        PyArray1::from_slice(py, &eff.simultaneous_lower),
+    )?;
+    d.set_item(
+        "simultaneous_upper",
+        PyArray1::from_slice(py, &eff.simultaneous_upper),
+    )?;
+    d.set_item("simultaneous_crit", eff.simultaneous_crit)?;
+    d.set_item("edf", eff.edf)?;
+    d.set_item("lambda_", eff.lambda)?;
+    let td = PyDict::new(py);
+    td.set_item("term_label", &eff.test.term_label)?;
+    td.set_item("edf", eff.test.edf)?;
+    td.set_item("ref_df", eff.test.ref_df)?;
+    td.set_item("stat", eff.test.stat)?;
+    td.set_item("p_value", eff.test.p_value)?;
+    td.set_item("is_f_test", eff.test.is_f_test)?;
+    d.set_item("test", td)?;
+    Ok(d)
+}
+
+/// Frozen Scalar-on-Function Regression (`SoFR`) result handle returned by `fit_sofr`.
+#[pyclass(frozen, mapping, name = "SofrResult", module = "statoxide.reg")]
+pub(crate) struct PySofrResult {
+    inner: SofrFit,
+}
+
+impl PyReadonlyMapping for PySofrResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("intercept", self.inner.intercept)?;
+        out.set_item(
+            "scalar_coefs",
+            PyArray1::from_slice(py, &self.inner.scalar_coefs),
+        )?;
+        out.set_item(
+            "scalar_std_errors",
+            PyArray1::from_slice(py, &self.inner.scalar_std_errors),
+        )?;
+        let elist = PyList::empty(py);
+        for eff in &self.inner.functional_effects {
+            elist.append(functional_effect_to_pydict(py, eff)?)?;
+        }
+        out.set_item("functional_effects", elist)?;
+        out.set_item("fitted", PyArray1::from_slice(py, &self.inner.fitted))?;
+        out.set_item(
+            "linear_predictor",
+            PyArray1::from_slice(py, &self.inner.linear_predictor),
+        )?;
+        out.set_item("residuals", PyArray1::from_slice(py, &self.inner.residuals))?;
+        out.set_item("scale", self.inner.scale)?;
+        out.set_item("edf_total", self.inner.edf_total)?;
+        out.set_item("family", format!("{:?}", self.inner.family))?;
+        out.set_item("link", format!("{:?}", self.inner.link))?;
+        out.set_item("method", gam_smoothing_method_str(self.inner.method))?;
+        out.set_item("converged", self.inner.converged)?;
+        Ok(out)
+    }
+}
+
+fn extract_sofr_pred_mats(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Mat<f64>>> {
+    if let Ok(a2) = Array2F64::extract(obj) {
+        return Ok(vec![a2.as_mat_ref()?.to_owned_mat()]);
+    }
+    let mut out = Vec::new();
+    for item in obj.try_iter().map_err(|_| {
+        PyTypeError::new_err("functional_x must be a 2D array or sequence of 2D arrays")
+    })? {
+        let elem = item?;
+        out.push(Array2F64::extract(&elem)?.as_mat_ref()?.to_owned_mat());
+    }
+    Ok(out)
+}
+
+#[pymethods]
+impl PySofrResult {
+    #[getter]
+    fn intercept(&self) -> f64 {
+        self.inner.intercept
+    }
+    #[getter]
+    fn scalar_coefs<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.scalar_coefs)
+    }
+    #[getter]
+    fn scalar_std_errors<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.scalar_std_errors)
+    }
+    #[getter]
+    fn functional_effects<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let elist = PyList::empty(py);
+        for eff in &self.inner.functional_effects {
+            elist.append(functional_effect_to_pydict(py, eff)?)?;
+        }
+        Ok(elist)
+    }
+    #[getter]
+    fn fitted<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.fitted)
+    }
+    #[getter]
+    fn linear_predictor<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.linear_predictor)
+    }
+    #[getter]
+    fn residuals<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.residuals)
+    }
+    #[getter]
+    fn scale(&self) -> f64 {
+        self.inner.scale
+    }
+    #[getter]
+    fn edf_total(&self) -> f64 {
+        self.inner.edf_total
+    }
+    #[getter]
+    fn family(&self) -> String {
+        format!("{:?}", self.inner.family)
+    }
+    #[getter]
+    fn link(&self) -> String {
+        format!("{:?}", self.inner.link)
+    }
+    #[getter]
+    fn method(&self) -> &'static str {
+        gam_smoothing_method_str(self.inner.method)
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.converged
+    }
+
+    #[pyo3(signature = (functional_x, scalar_x = None))]
+    fn predict_linear<'py>(
+        &self,
+        py: Python<'py>,
+        functional_x: &Bound<'py, PyAny>,
+        scalar_x: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let fmats = extract_sofr_pred_mats(functional_x)?;
+        let smat = scalar_x
+            .map(|o| extract_mat_2d_or_1d(o, "scalar_x"))
+            .transpose()?;
+        let inner = &self.inner;
+        let preds = py
+            .detach(|| {
+                let refs: Vec<MatRef<'_, f64>> = fmats.iter().map(Mat::as_ref).collect();
+                inner.predict_linear(smat.as_ref().map(Mat::as_ref), &refs)
+            })
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, preds))
+    }
+
+    #[pyo3(signature = (functional_x, scalar_x = None))]
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        functional_x: &Bound<'py, PyAny>,
+        scalar_x: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let fmats = extract_sofr_pred_mats(functional_x)?;
+        let smat = scalar_x
+            .map(|o| extract_mat_2d_or_1d(o, "scalar_x"))
+            .transpose()?;
+        let inner = &self.inner;
+        let preds = py
+            .detach(|| {
+                let refs: Vec<MatRef<'_, f64>> = fmats.iter().map(Mat::as_ref).collect();
+                inner.predict(smat.as_ref().map(Mat::as_ref), &refs)
+            })
+            .map_err(so_err_to_py)?;
+        Ok(vec_f64_to_pyarray1(py, preds))
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "SofrResult(family={:?}, n_functional={}, edf_total={:.3}, converged={})",
+            self.inner.family,
+            self.inner.functional_effects.len(),
+            self.inner.edf_total,
+            self.inner.converged,
+        )
+    }
+}
+
+struct OwnedFunctionalPredictor {
+    curves: Mat<f64>,
+    grid: Vec<f64>,
+    n_basis: usize,
+    degree: usize,
+    pen_order: usize,
+}
+
+fn parse_one_functional_predictor(elem: &Bound<'_, PyAny>) -> PyResult<OwnedFunctionalPredictor> {
+    if let Ok(d) = elem.cast::<PyDict>() {
+        let c_obj = d
+            .get_item("curves")?
+            .ok_or_else(|| PyValueError::new_err("functional predictor dict missing 'curves'"))?;
+        let g_obj = d
+            .get_item("grid")?
+            .ok_or_else(|| PyValueError::new_err("functional predictor dict missing 'grid'"))?;
+        let n_basis: usize = match d.get_item("n_basis")? {
+            Some(v) => v.extract()?,
+            None => 15,
+        };
+        let degree: usize = match d.get_item("degree")? {
+            Some(v) => v.extract()?,
+            None => 3,
+        };
+        let pen_order: usize = match d.get_item("pen_order")? {
+            Some(v) => v.extract()?,
+            None => 2,
+        };
+        return Ok(OwnedFunctionalPredictor {
+            curves: Array2F64::extract(&c_obj)?.as_mat_ref()?.to_owned_mat(),
+            grid: Array1F64::extract(&g_obj)?.as_slice()?.to_vec(),
+            n_basis,
+            degree,
+            pen_order,
+        });
+    }
+    let parts: Vec<Bound<'_, PyAny>> = elem
+        .try_iter()
+        .map_err(|_| {
+            PyTypeError::new_err(
+                "functional predictor must be a dict or tuple (curves, grid[, n_basis[, degree[, pen_order]]])",
+            )
+        })?
+        .collect::<PyResult<_>>()?;
+    if parts.len() < 2 || parts.len() > 5 {
+        return Err(PyValueError::new_err(format!(
+            "functional predictor tuple must have 2..=5 elements, got {}",
+            parts.len()
+        )));
+    }
+    let curves = Array2F64::extract(&parts[0])?.as_mat_ref()?.to_owned_mat();
+    let grid = Array1F64::extract(&parts[1])?.as_slice()?.to_vec();
+    let n_basis = if parts.len() >= 3 {
+        parts[2].extract::<usize>()?
+    } else {
+        15
+    };
+    let degree = if parts.len() >= 4 {
+        parts[3].extract::<usize>()?
+    } else {
+        3
+    };
+    let pen_order = if parts.len() >= 5 {
+        parts[4].extract::<usize>()?
+    } else {
+        2
+    };
+    Ok(OwnedFunctionalPredictor {
+        curves,
+        grid,
+        n_basis,
+        degree,
+        pen_order,
+    })
+}
+
+fn extract_functional_predictors(
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<Vec<OwnedFunctionalPredictor>> {
+    if obj.cast::<PyDict>().is_ok() {
+        return Ok(vec![parse_one_functional_predictor(obj)?]);
+    }
+    let parts: Vec<Bound<'_, PyAny>> = obj
+        .try_iter()
+        .map_err(|_| {
+            PyTypeError::new_err(
+                "functional_x must be a (curves, grid) spec or sequence of predictor specs",
+            )
+        })?
+        .collect::<PyResult<_>>()?;
+    // Detect single tuple (curves, grid, ...) where parts[0] is a 2D array and parts[1] is a 1D array
+    if parts.len() >= 2
+        && parts.len() <= 5
+        && Array2F64::extract(&parts[0]).is_ok()
+        && Array1F64::extract(&parts[1]).is_ok()
+    {
+        return Ok(vec![parse_one_functional_predictor(obj)?]);
+    }
+    parts.iter().map(parse_one_functional_predictor).collect()
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    y,
+    functional_x,
+    scalar_x = None,
+    family = "gaussian",
+    link = None,
+    method = "reml",
+    alpha = 0.05,
+    n_sim_draws = 2000,
+    seed = 42,
+    max_iter = 100,
+))]
+#[allow(clippy::too_many_arguments, reason = "matches SofrConfig surface")]
+fn fit_sofr<'py>(
+    py: Python<'py>,
+    y: &Bound<'py, PyAny>,
+    functional_x: &Bound<'py, PyAny>,
+    scalar_x: Option<&Bound<'py, PyAny>>,
+    family: &str,
+    link: Option<&str>,
+    method: &str,
+    alpha: f64,
+    n_sim_draws: usize,
+    seed: u64,
+    max_iter: usize,
+) -> PyResult<PySofrResult> {
+    let yh = Array1F64::extract(y)?;
+    let ys = yh.as_slice()?;
+    let owned_preds = extract_functional_predictors(functional_x)?;
+    let smat = scalar_x
+        .map(|o| extract_mat_2d_or_1d(o, "scalar_x"))
+        .transpose()?;
+    let cfg = SofrConfig {
+        family: parse_glm_family(family, 1.0, 1.5)?,
+        link: link.map(|s| parse_glm_link(s, None)).transpose()?,
+        method: parse_gam_smoothing_method(method)?,
+        alpha,
+        n_sim_draws,
+        seed,
+        max_iter,
+    };
+    let fit = py
+        .detach(|| {
+            let fp: Vec<FunctionalPredictor<'_>> = owned_preds
+                .iter()
+                .map(|p| FunctionalPredictor {
+                    curves: p.curves.as_ref(),
+                    grid: &p.grid,
+                    n_basis: p.n_basis,
+                    degree: p.degree,
+                    pen_order: p.pen_order,
+                })
+                .collect();
+            ScalarOnFunctionReg::fit(ys, smat.as_ref().map(Mat::as_ref), &fp, &cfg)
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PySofrResult { inner: fit })
+}
+
+fn fosr_predictor_to_pydict<'py>(
+    py: Python<'py>,
+    pf: &FosrPredictorFit,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("predictor", pf.predictor)?;
+    d.set_item("basis_coefs", PyArray1::from_slice(py, &pf.basis_coefs))?;
+    d.set_item("beta", PyArray1::from_slice(py, &pf.beta))?;
+    d.set_item("std_errors", PyArray1::from_slice(py, &pf.std_errors))?;
+    d.set_item(
+        "pointwise_lower",
+        PyArray1::from_slice(py, &pf.pointwise_lower),
+    )?;
+    d.set_item(
+        "pointwise_upper",
+        PyArray1::from_slice(py, &pf.pointwise_upper),
+    )?;
+    d.set_item(
+        "simultaneous_lower",
+        PyArray1::from_slice(py, &pf.simultaneous_lower),
+    )?;
+    d.set_item(
+        "simultaneous_upper",
+        PyArray1::from_slice(py, &pf.simultaneous_upper),
+    )?;
+    d.set_item("simultaneous_crit", pf.simultaneous_crit)?;
+    d.set_item("lambda_", pf.lambda)?;
+    Ok(d)
+}
+
+/// Frozen Function-on-Scalar Regression (`FoSR`) result handle returned by `fit_fosr`.
+#[pyclass(frozen, mapping, name = "FosrResult", module = "statoxide.reg")]
+pub(crate) struct PyFosrResult {
+    inner: FosrFit,
+}
+
+impl PyReadonlyMapping for PyFosrResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item("grid", PyArray1::from_slice(py, &self.inner.grid))?;
+        let plist = PyList::empty(py);
+        for pf in &self.inner.predictors {
+            plist.append(fosr_predictor_to_pydict(py, pf)?)?;
+        }
+        out.set_item("predictors", plist)?;
+        out.set_item("theta", mat_to_pyarray2(py, self.inner.theta.as_ref())?)?;
+        out.set_item(
+            "beta_matrix",
+            mat_to_pyarray2(py, self.inner.beta_matrix.as_ref())?,
+        )?;
+        out.set_item("fitted", mat_to_pyarray2(py, self.inner.fitted.as_ref())?)?;
+        out.set_item(
+            "residuals",
+            mat_to_pyarray2(py, self.inner.residuals.as_ref())?,
+        )?;
+        out.set_item("dispersion", self.inner.dispersion)?;
+        out.set_item("residual_nugget", self.inner.residual_nugget)?;
+        out.set_item("edf_total", self.inner.edf_total)?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyFosrResult {
+    #[getter]
+    fn grid<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.grid)
+    }
+    #[getter]
+    fn predictors<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let plist = PyList::empty(py);
+        for pf in &self.inner.predictors {
+            plist.append(fosr_predictor_to_pydict(py, pf)?)?;
+        }
+        Ok(plist)
+    }
+    #[getter]
+    fn theta<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.theta.as_ref())
+    }
+    #[getter]
+    fn beta_matrix<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.beta_matrix.as_ref())
+    }
+    #[getter]
+    fn fitted<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.fitted.as_ref())
+    }
+    #[getter]
+    fn residuals<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.residuals.as_ref())
+    }
+    #[getter]
+    fn dispersion(&self) -> f64 {
+        self.inner.dispersion
+    }
+    #[getter]
+    fn residual_nugget(&self) -> f64 {
+        self.inner.residual_nugget
+    }
+    #[getter]
+    fn edf_total(&self) -> f64 {
+        self.inner.edf_total
+    }
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let xh = Array2F64::extract(x_new)?;
+        let xref = xh.as_mat_ref()?;
+        let inner = &self.inner;
+        let pred = py.detach(|| inner.predict(xref)).map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, pred.as_ref())
+    }
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "FosrResult(n_predictors={}, n_grid={}, edf_total={:.3})",
+            self.inner.predictors.len(),
+            self.inner.grid.len(),
+            self.inner.edf_total,
+        )
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    y_curves,
+    x,
+    grid,
+    n_basis = 15,
+    degree = 3,
+    pen_order = 2,
+    fpca_variance_explained = 0.99,
+    alpha = 0.05,
+    n_sim_draws = 2000,
+    seed = 42,
+))]
+#[allow(clippy::too_many_arguments, reason = "matches FosrConfig surface")]
+fn fit_fosr<'py>(
+    py: Python<'py>,
+    y_curves: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+    grid: &Bound<'py, PyAny>,
+    n_basis: usize,
+    degree: usize,
+    pen_order: usize,
+    fpca_variance_explained: f64,
+    alpha: f64,
+    n_sim_draws: usize,
+    seed: u64,
+) -> PyResult<PyFosrResult> {
+    let yh = Array2F64::extract(y_curves)?;
+    let xmat = extract_mat_2d_or_1d(x, "x")?;
+    let gh = Array1F64::extract(grid)?;
+    let cfg = FosrConfig {
+        n_basis,
+        degree,
+        pen_order,
+        fpca_variance_explained,
+        alpha,
+        n_sim_draws,
+        seed,
+    };
+    let yref = yh.as_mat_ref()?;
+    let gs = gh.as_slice()?;
+    let fit = py
+        .detach(|| FunctionOnScalarReg::fit(yref, xmat.as_ref(), gs, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyFosrResult { inner: fit })
+}
+
+#[pyfunction]
+#[pyo3(signature = (curves, grid = None))]
+fn modified_band_depth<'py>(
+    py: Python<'py>,
+    curves: &Bound<'py, PyAny>,
+    grid: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let ch = Array2F64::extract(curves)?;
+    let g_vec = match grid {
+        Some(g) => Some(Array1F64::extract(g)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let cref = ch.as_mat_ref()?;
+    let res = py
+        .detach(|| core_modified_band_depth(cref, g_vec.as_deref()))
+        .map_err(so_err_to_py)?;
+    Ok(vec_f64_to_pyarray1(py, res))
+}
+
+#[pyfunction]
+#[pyo3(signature = (curves, grid = None))]
+fn fraiman_muniz_depth<'py>(
+    py: Python<'py>,
+    curves: &Bound<'py, PyAny>,
+    grid: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let ch = Array2F64::extract(curves)?;
+    let g_vec = match grid {
+        Some(g) => Some(Array1F64::extract(g)?.as_slice()?.to_vec()),
+        None => None,
+    };
+    let cref = ch.as_mat_ref()?;
+    let res = py
+        .detach(|| core_fraiman_muniz_depth(cref, g_vec.as_deref()))
+        .map_err(so_err_to_py)?;
+    Ok(vec_f64_to_pyarray1(py, res))
+}
+
+/// Frozen functional curve registration result handle returned by `register_landmark` / `register_srvf`.
+#[pyclass(frozen, mapping, name = "RegistrationResult", module = "statoxide.reg")]
+pub(crate) struct PyRegistrationResult {
+    inner: RegistrationResult,
+}
+
+impl PyReadonlyMapping for PyRegistrationResult {
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        out.set_item(
+            "registered",
+            mat_to_pyarray2(py, self.inner.registered.as_ref())?,
+        )?;
+        out.set_item("warps", mat_to_pyarray2(py, self.inner.warps.as_ref())?)?;
+        out.set_item("grid", PyArray1::from_slice(py, &self.inner.grid))?;
+        out.set_item("template", PyArray1::from_slice(py, &self.inner.template))?;
+        Ok(out)
+    }
+}
+
+#[pymethods]
+impl PyRegistrationResult {
+    #[getter]
+    fn registered<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.registered.as_ref())
+    }
+    #[getter]
+    fn warps<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.warps.as_ref())
+    }
+    #[getter]
+    fn grid<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.grid)
+    }
+    #[getter]
+    fn template<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.template)
+    }
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default)
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "RegistrationResult(n_curves={}, n_grid={})",
+            self.inner.registered.nrows(),
+            self.inner.grid.len(),
+        )
+    }
+}
+
+#[pyfunction]
+fn register_landmark<'py>(
+    py: Python<'py>,
+    curves: &Bound<'py, PyAny>,
+    grid: &Bound<'py, PyAny>,
+    landmarks: &Bound<'py, PyAny>,
+) -> PyResult<PyRegistrationResult> {
+    let ch = Array2F64::extract(curves)?;
+    let gh = Array1F64::extract(grid)?;
+    let lmat = extract_mat_2d_or_1d(landmarks, "landmarks")?;
+    let cref = ch.as_mat_ref()?;
+    let gs = gh.as_slice()?;
+    let res = py
+        .detach(|| core_register_landmark(cref, gs, lmat.as_ref()))
+        .map_err(so_err_to_py)?;
+    Ok(PyRegistrationResult { inner: res })
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    curves,
+    grid,
+    lambda_warp = 0.0,
+    max_karcher_iter = 4,
+    dp_nbhd = 5,
+    tol = 1e-4,
+))]
+fn register_srvf<'py>(
+    py: Python<'py>,
+    curves: &Bound<'py, PyAny>,
+    grid: &Bound<'py, PyAny>,
+    lambda_warp: f64,
+    max_karcher_iter: usize,
+    dp_nbhd: usize,
+    tol: f64,
+) -> PyResult<PyRegistrationResult> {
+    let ch = Array2F64::extract(curves)?;
+    let gh = Array1F64::extract(grid)?;
+    let cfg = SrvfConfig {
+        lambda_warp,
+        max_karcher_iter,
+        dp_nbhd,
+        tol,
+    };
+    let cref = ch.as_mat_ref()?;
+    let gs = gh.as_slice()?;
+    let res = py
+        .detach(|| core_register_srvf(cref, gs, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyRegistrationResult { inner: res })
+}
+
+// ============================================================================
 // Submodule registration
 // ============================================================================
 
@@ -8577,6 +15227,30 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyBamResult>()?;
     sub.add_class::<PyLmmResult>()?;
     sub.add_class::<PyGlmmResult>()?;
+    // Track 4 Slice 4A & 4B rich result handles
+    sub.add_class::<PyNlsResult>()?;
+    sub.add_class::<PyNlmeResult>()?;
+    sub.add_class::<PyGamlssResult>()?;
+    sub.add_class::<PyNestedLogitResult>()?;
+    sub.add_class::<PyMixedLogitResult>()?;
+    sub.add_class::<PyGroupLassoResult>()?;
+    sub.add_class::<PyGroupLassoPathResult>()?;
+    sub.add_class::<PyGroupLassoCvResult>()?;
+    sub.add_class::<PySparseGroupLassoResult>()?;
+    sub.add_class::<PySparseGroupLassoPathResult>()?;
+    sub.add_class::<PySparseGroupLassoCvResult>()?;
+    sub.add_class::<PyFusedLassoResult>()?;
+    sub.add_class::<PyNonconvexResult>()?;
+    sub.add_class::<PyNonconvexPathResult>()?;
+    sub.add_class::<PyNonconvexCvResult>()?;
+    sub.add_class::<PyKnockoffResult>()?;
+    sub.add_class::<PySelectiveInferenceResult>()?;
+    sub.add_class::<PyPolyhedralInferenceResult>()?;
+    sub.add_class::<PyFpcaResult>()?;
+    sub.add_class::<PyPaceResult>()?;
+    sub.add_class::<PySofrResult>()?;
+    sub.add_class::<PyFosrResult>()?;
+    sub.add_class::<PyRegistrationResult>()?;
     // Linear models & covariance
     sub.add_function(wrap_pyfunction!(fit_ols, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_ols_formula, &sub)?)?;
@@ -8644,6 +15318,49 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(ols_influence_diagnostics, &sub)?)?;
     sub.add_function(wrap_pyfunction!(anova_lm_nested, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_beta_reg, &sub)?)?;
+    // Track 4 Slice 4A: NLS, NLME, GAMLSS, Nested Logit, Mixed Logit
+    sub.add_function(wrap_pyfunction!(fit_nls, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_nlme, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_gamlss, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_nested_logit, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_mixed_logit, &sub)?)?;
+    // Track 4 Slice 4B: High-Dimensional Penalized, Knockoffs, Selective Inference & FDA
+    sub.add_function(wrap_pyfunction!(group_lasso_lambda_max, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_group_lasso, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_group_lasso_path, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_group_lasso_cv, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(sparse_group_lasso_lambda_max, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_sparse_group_lasso, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_sparse_group_lasso_path, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_sparse_group_lasso_cv, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(flsa_1d, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_fused_lasso, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_fused_lasso_graph, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(scad_lambda_max, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_scad, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_scad_path, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_scad_cv, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(mcp_lambda_max, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_mcp, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_mcp_path, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_mcp_cv, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(solve_knockoff_s, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(knockoff_threshold, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(construct_fixed_x_knockoffs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fixed_x_knockoffs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(construct_model_x_knockoffs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(model_x_knockoffs, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(selective_inference_polyhedral, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(selective_inference_lasso, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(quadrature_weights, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_fpca, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_pace_fpca, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_sofr, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_fosr, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(modified_band_depth, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fraiman_muniz_depth, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(register_landmark, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(register_srvf, &sub)?)?;
 
     parent.add_submodule(&sub)?;
     py.import("sys")?

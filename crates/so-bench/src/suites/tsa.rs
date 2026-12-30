@@ -6,13 +6,14 @@ use so_linalg::{Mat, MatRef, mat_ref_col_major, mat_ref_row_major, mat_to_row_ma
 use so_tsa::{
     ArdlCase, ArdlConfig, ArdlModel, ArimaConfig, ArimaModel, ArimaOrder, BatchModelSpec,
     BocpdModel, CpdCost, CpdPenalty, CscvConfig, CscvMetric, DfmMqConfig, DmLoss, DynamicFactorMq,
-    ForecastRunner, ForecastRunnerConfig, GarchConfig, GarchModel, HierarchyMatrix, MidasConfig,
-    MidasModel, MidasWeight, MinTraceMethod, PanelSeries, ReconcileMethod, SeasonalOrder,
-    StateInit, StateSpaceSpec, StlConfig, VarModel, VarTrend, binseg_detect, bocpd_detect,
-    clark_west_test, cscv_overfitting_test, diebold_mariano_test, es_acerbi_szekely_test,
-    es_mcneil_frey_test, kalman_filter, kalman_smoother, kernel_cpd_detect, pelt_detect,
-    politis_white_block_length, reconcile_forecasts, reconcile_permbu, seasonal_naive_forecast,
-    stl_decompose, var_christoffersen_test, var_kupiec_test,
+    ForecastRunner, ForecastRunnerConfig, GarchConfig, GarchModel, HawkesConfig, HawkesDecaySpec,
+    HawkesProcess, HierarchyMatrix, HmmConfig, HmmEmission, HmmModel, MidasConfig, MidasModel,
+    MidasWeight, MinTraceMethod, PanelSeries, ReconcileMethod, SeasonalOrder, StateInit,
+    StateSpaceSpec, StlConfig, VarModel, VarTrend, binseg_detect, bocpd_detect, clark_west_test,
+    cscv_overfitting_test, diebold_mariano_test, es_acerbi_szekely_test, es_mcneil_frey_test,
+    kalman_filter, kalman_smoother, kernel_cpd_detect, pelt_detect, politis_white_block_length,
+    reconcile_forecasts, reconcile_permbu, seasonal_naive_forecast, stl_decompose,
+    var_christoffersen_test, var_kupiec_test,
 };
 
 use crate::harness::{BenchCaseResult, RunConfig, run_case};
@@ -884,9 +885,170 @@ fn bench_macro_fin_midas_ardl_and_risk_tests(
     )
 }
 
+fn make_hmm_data(t_len: usize, seed: u64) -> Mat<f64> {
+    let mut rng = SoRng::seed(seed);
+    let mut state = 0usize;
+    let mut y = Mat::<f64>::zeros(t_len, 2);
+    for t in 0..t_len {
+        if t > 0 && rng.next_f64() < 0.08 {
+            state = 1 - state;
+        }
+        let mu = if state == 0 { -2.0 } else { 2.0 };
+        let z0 = rng.standard_normal();
+        let z1 = rng.standard_normal();
+        y[(t, 0)] = mu + 0.7 * z0;
+        y[(t, 1)] = 0.8 * mu + 0.3 * z0 + 0.6 * z1;
+    }
+    y
+}
+
+fn bench_hmm_gaussian_full_col_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let t_len = if cfg.quick { 400 } else { 1_500 };
+    let y_mat = make_hmm_data(t_len, 1404);
+    let col_buf = mat_to_col_major(y_mat.as_ref());
+    let y_col = mat_ref_col_major(&col_buf, t_len, 2).map_err(|e| e.to_string())?;
+    let hmm_cfg = HmmConfig::new(2, HmmEmission::GaussianFull { dim: 2 })
+        .with_n_init(2)
+        .with_max_iter(80)
+        .with_tol(1e-6)
+        .with_seed(42);
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "hmm_gaussian_full_col_major",
+        warmup,
+        iters,
+        || {
+            let fit = HmmModel::fit(black_box(y_col), &hmm_cfg).map_err(|e| e.to_string())?;
+            let path = fit.predict(black_box(y_col)).map_err(|e| e.to_string())?;
+            let proba = fit
+                .predict_proba(black_box(y_col))
+                .map_err(|e| e.to_string())?;
+            let scored = fit.score(black_box(y_col)).map_err(|e| e.to_string())?;
+            let diff = (scored - fit.log_likelihood).abs();
+            if !fit.log_likelihood.is_finite()
+                || path.len() != t_len
+                || proba.nrows() != t_len
+                || diff > 1e-9
+            {
+                return Err(format!(
+                    "hmm_gaussian_full_col_major failed: diff={diff:.3e}"
+                ));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
+fn bench_hmm_gaussian_full_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let t_len = if cfg.quick { 400 } else { 1_500 };
+    let y_mat = make_hmm_data(t_len, 1404);
+    let row_buf = mat_to_row_major(y_mat.as_ref());
+    let y_row = mat_ref_row_major(&row_buf, t_len, 2).map_err(|e| e.to_string())?;
+    let hmm_cfg = HmmConfig::new(2, HmmEmission::GaussianFull { dim: 2 })
+        .with_n_init(2)
+        .with_max_iter(80)
+        .with_tol(1e-6)
+        .with_seed(42);
+    let ref_fit = HmmModel::fit(y_mat.as_ref(), &hmm_cfg).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "hmm_gaussian_full_row_major",
+        warmup,
+        iters,
+        || {
+            let fit = HmmModel::fit(black_box(y_row), &hmm_cfg).map_err(|e| e.to_string())?;
+            let cat = HmmModel::fit_concatenated(
+                black_box(y_row),
+                &[t_len / 2, t_len - t_len / 2],
+                &hmm_cfg,
+            )
+            .map_err(|e| e.to_string())?;
+            let diff = (fit.log_likelihood - ref_fit.log_likelihood).abs();
+            if !diff.is_finite() || diff > 1e-10 || !cat.log_likelihood.is_finite() {
+                return Err(format!(
+                    "hmm_gaussian_full_row_major layout parity failed: diff={diff:.3e}"
+                ));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
+fn bench_hawkes_mle_and_ogata_ks(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let horizon = if cfg.quick { 400.0 } else { 1_200.0 };
+    let mu_true = [0.6, 0.5];
+    let alpha_true = vec![Mat::from_fn(2, 2, |i, j| if i == j { 0.7 } else { 0.2 })];
+    let beta_true = [1.8];
+    let sim = HawkesProcess::simulate(&mu_true, &alpha_true, &beta_true, horizon, 25_000, 1505)
+        .map_err(|e| e.to_string())?;
+    let uni_times: Vec<f64> = sim
+        .times
+        .iter()
+        .zip(sim.dims.iter())
+        .filter_map(|(&t, &d)| (d == 0).then_some(t))
+        .collect();
+    let h_cfg_uni = HawkesConfig::default().with_n_restarts(2).with_seed(17);
+    let h_cfg_bi = HawkesConfig::default()
+        .with_decay(HawkesDecaySpec::Fixed(vec![1.8]))
+        .with_n_restarts(2)
+        .with_seed(17);
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "hawkes_mle_and_ogata_ks",
+        warmup,
+        iters,
+        || {
+            let uni =
+                HawkesProcess::fit_univariate(black_box(&uni_times), Some(sim.t_end), &h_cfg_uni)
+                    .map_err(|e| e.to_string())?;
+            let bi = HawkesProcess::fit(
+                black_box(&sim.times),
+                black_box(&sim.dims),
+                2,
+                Some(sim.t_end),
+                &h_cfg_bi,
+            )
+            .map_err(|e| e.to_string())?;
+            let gof = bi
+                .ks_goodness_of_fit(&sim.times, &sim.dims)
+                .map_err(|e| e.to_string())?;
+            let (ll_chk, _, _, _) = HawkesProcess::log_likelihood_and_grad(
+                &sim.times,
+                &sim.dims,
+                sim.t_end,
+                &bi.baseline,
+                &bi.alpha,
+                &bi.beta,
+            )
+            .map_err(|e| e.to_string())?;
+            let err = (ll_chk - bi.log_likelihood).abs();
+            if !uni.log_likelihood.is_finite()
+                || !bi.is_stable
+                || !gof.pooled.p_value.is_finite()
+                || err > 1e-10
+            {
+                return Err(format!("hawkes_mle_and_ogata_ks failed: err={err:.3e}"));
+            }
+            Ok(Some(err))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [CaseFn; 16] = [
+    let cases: [CaseFn; 19] = [
         bench_kalman_filter_smoother,
         bench_arima_101_mle,
         bench_garch_11_mle,
@@ -903,6 +1065,9 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         bench_changepoint_suite_binseg_kernel_bocpd,
         bench_reconcile_permbu_and_seasonal_naive,
         bench_macro_fin_midas_ardl_and_risk_tests,
+        bench_hmm_gaussian_full_col_major,
+        bench_hmm_gaussian_full_row_major,
+        bench_hawkes_mle_and_ogata_ks,
     ];
     let mut results = Vec::with_capacity(cases.len());
     for func in cases {

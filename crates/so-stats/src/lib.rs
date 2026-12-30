@@ -27,18 +27,23 @@ pub mod applied;
 pub mod conformal;
 pub mod correlation;
 pub mod descriptive;
+pub mod doe;
 pub mod entropy;
 pub mod experiments;
 pub mod extended_tests;
 pub mod kde;
 pub mod meta;
+pub mod meta_ext;
 pub mod mice;
 pub mod multiple_testing;
 pub mod nonparametric;
 pub mod online;
+pub mod ot;
 pub mod parametric;
 pub mod qmc;
 pub mod resampling;
+pub mod roc;
+pub mod spc;
 pub mod transform;
 
 pub use agreement::{KappaResult, KappaWeights, cohens_kappa, fleiss_kappa};
@@ -74,6 +79,11 @@ pub use descriptive::{
     trimmed_mean, variance, weighted_mean, weighted_variance, weighted_zscore, winsorize,
     winsorize_bounds, zscore,
 };
+pub use doe::{
+    CcdAlpha, CcdKind, CcdResult, DesignModel, FractionalFactorialResult, OptimalDesignConfig,
+    OptimalDesignResult, OptimalityCriterion, box_behnken, central_composite, expand_design_model,
+    fractional_factorial, full_factorial, full_factorial_2level, optimal_design, plackett_burman,
+};
 pub use entropy::{DiffEntropyMethod, differential_entropy, shannon_entropy};
 pub use experiments::{
     AlphaSpending, CupedResult, GroupSequentialBound, LogRankSampleSize, MsprtResult,
@@ -91,6 +101,12 @@ pub use extended_tests::{
 };
 pub use kde::{BandwidthRule, Kde1d, KdeNd, KernelKind};
 pub use meta::{MetaAnalysisResult, MetaMethod, meta_analysis};
+pub use meta_ext::{
+    EggerModel, EggerTestResult, HksjResult, MetaRegMethod, MetaRegression, MetaRegressionConfig,
+    MetaRegressionResult, NetSplitRow, NmaConfig, NmaContrast, NmaModel, NmaResult, NmaSmallValues,
+    NmaStudy, TrimFillEstimator, TrimFillResult, TrimFillSide, begg_mazumdar_test, egger_test,
+    meta_analysis_hksj, trim_and_fill,
+};
 pub use mice::{
     FittedColumnImputer, MiceConfig, MiceConfigBuilder, MiceEngine, MiceImputer, MiceMethod,
     MiceResult, MiceTrace, PmmMatchType, RfDonorNode, VisitSequence,
@@ -106,6 +122,11 @@ pub use nonparametric::{
 pub use online::{
     OnlineCov, OnlineGroupBy, OnlineMeanVar, OnlineOls, OnlineOlsResult, OnlineQr, OnlineStat,
     P2Quantile,
+};
+pub use ot::{
+    EnergyTestResult, MmdKernel, MmdNullMethod, MmdTestResult, SinkhornConfig,
+    SinkhornDivergenceResult, SinkhornResult, energy_distance_1d, energy_distance_test, mmd_test,
+    mmd_u2, sinkhorn_divergence, sinkhorn_ot, wasserstein_1d,
 };
 pub use parametric::{
     LeveneCenter, PostHocComparison, anderson_darling_normal, anova_oneway, bartlett_test,
@@ -124,6 +145,20 @@ pub use resampling::{
     bootstrap_mean_with_plan, bootstrap_sd_with_plan, bootstrap_subgroup_mean_with_plan,
     bootstrap_subgroup_sd_with_plan, bootstrap_subgroup_with_plan, bootstrap_with_plan, jackknife,
     permutation_test,
+};
+pub use roc::{
+    AucCiMethod, CutoffCriterion, DeLongCiResult, DeLongCovResult, DeLongTestResult, NriIdiResult,
+    OptimalCutoffResult, PartialAucFocus, PartialAucResult, PrcAucMethod, PrcCurveResult,
+    RocCurveResult, RocDirection, delong_covariance_matrix, delong_roc_ci, delong_roc_test,
+    delong_test_paired, delong_test_unpaired, nri_idi, optimal_roc_cutoff, partial_auc, prc_auc,
+    prc_curve, roc_curve,
+};
+pub use spc::{
+    CapabilityResult, CusumChartResult, DualShewhartResult, EwmaChartResult, GageRrResult,
+    HotellingT2Result, MewmaChartResult, ShewhartChartResult, SpcConstants, SpcPhase,
+    SpcRulePreset, SpcRuleViolation, c_chart, cusum_chart, evaluate_spc_rules, ewma_chart,
+    gage_rr_anova, hotelling_t2_chart, i_mr_chart, mewma_chart, np_chart, p_chart,
+    process_capability, spc_constants, u_chart, xbar_r_chart, xbar_s_chart,
 };
 pub use transform::{
     BoxCoxResult, boxcox_llf, boxcox_transform, yeojohnson_llf, yeojohnson_transform,

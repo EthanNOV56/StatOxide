@@ -7,7 +7,10 @@
 //! VAR/SVAR/Johansen/VECM/Local Projections, Markov regime-switching, GARCH/DCC
 //! volatility & realized measures, and stationary bootstrap / Hansen SPA / MCS tests.
 
-use numpy::{PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray3};
+use numpy::{
+    PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
+    PyReadonlyArray3, PyUntypedArrayMethods,
+};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyComplex, PyDict, PyIterator, PyList, PyString, PyType};
@@ -30,8 +33,10 @@ use so_tsa::{
     DynamicFactorMq, EngleGrangerResult, ErmVariant, EsAcerbiSzekelyResult, EsMcNeilFreyResult,
     EtsConfig, EtsError, EtsFit, EtsModel, EtsSeasonal, EtsSpec, EtsTrend, ForecastPanelResult,
     ForecastResult, ForecastRunner, ForecastRunnerConfig, GarchConfig, GarchFit, GarchForecast,
-    GarchModel, GrangerResult, HamiltonFilterResult, HannanRissanenFit, HierarchyMatrix, Imapa,
-    InnovationDist, IntermittentFit, IrfBootstrapConfig, IrfResult, JohansenDetOrder,
+    GarchModel, GrangerResult, HamiltonFilterResult, HannanRissanenFit, HawkesConfig,
+    HawkesDecaySpec, HawkesFit, HawkesGoodnessOfFit, HawkesProcess, HawkesSimulation,
+    HierarchyMatrix, HmmConfig, HmmEmission, HmmEmissionParams, HmmFit, HmmInitMethod, HmmModel,
+    Imapa, InnovationDist, IntermittentFit, IrfBootstrapConfig, IrfResult, JohansenDetOrder,
     JohansenResult, KalmanFilterResult, KalmanSmootherResult, KpssCriticalValues, KpssResult,
     KpssTrend, LagSelection, LocalProjections, LocalProjectionsResult, MarkovSwitchingConfig,
     MarkovSwitchingFit, MarkovSwitchingModel, McsConfig, McsResult, McsStat, MeanSpec, MidasConfig,
@@ -53,12 +58,13 @@ use crate::numpy_bridge::{
 };
 use crate::result_common::{
     PyReadonlyMapping, PySummaryTable, build_normal_summary_table, compute_confint_matrix,
-    dict_to_pandas, dict_to_polars, extract_f64_no_bool_py, extract_f64_vec_no_bool,
-    extract_opt_f64_no_bool_py, extract_opt_strict_bool_py, extract_opt_usize_no_bool,
-    extract_opt_usize_no_bool_py, extract_strict_bool_py, extract_u64_no_bool_py,
-    extract_usize_no_bool_py, extract_usize_tuple3_no_bool_py, extract_usize_tuple4_no_bool_py,
-    extract_usize_vec_no_bool, is_py_or_np_bool, mapping_contains, mapping_get, mapping_getitem,
-    mapping_items, mapping_iter, mapping_keys, mapping_len, mapping_values,
+    dict_to_pandas, dict_to_polars, extract_array1_f64_no_bool, extract_design_2d_no_bool,
+    extract_f64_no_bool_py, extract_f64_vec_no_bool, extract_opt_f64_no_bool_py,
+    extract_opt_strict_bool_py, extract_opt_usize_no_bool, extract_opt_usize_no_bool_py,
+    extract_strict_bool_py, extract_u64_no_bool_py, extract_usize_no_bool_py,
+    extract_usize_tuple3_no_bool_py, extract_usize_tuple4_no_bool_py, extract_usize_vec_no_bool,
+    is_py_or_np_bool, mapping_contains, mapping_get, mapping_getitem, mapping_items, mapping_iter,
+    mapping_keys, mapping_len, mapping_values, reject_bool_sequence,
 };
 use crate::{conf_ints_to_pylist, hypothesis_test_to_dict, parse_hac_kernel, so_err_to_py};
 
@@ -8755,6 +8761,1159 @@ fn fit_dfm_mq(
 }
 
 // ============================================================================
+// Track 4 Slice 4D-1: Hidden Markov Models (`HmmResult`, `fit_hmm`) &
+// Exponential / Sum-of-Exponentials Hawkes Processes (`HawkesResult`, `fit_hawkes`,
+// `hawkes_log_likelihood_and_grad`, `simulate_hawkes`)
+// ============================================================================
+
+fn parse_hmm_init_method(name: &str) -> PyResult<HmmInitMethod> {
+    match name.to_ascii_lowercase().as_str() {
+        "kmeans" | "k_means" | "k-means" | "kmeans++" => Ok(HmmInitMethod::KMeans),
+        "quantile" | "quantiles" => Ok(HmmInitMethod::Quantile),
+        "random" => Ok(HmmInitMethod::Random),
+        other => Err(PyValueError::new_err(format!(
+            "invalid HMM init_method `{other}` (expected 'kmeans', 'quantile', or 'random')"
+        ))),
+    }
+}
+
+fn hmm_emission_label(emission: HmmEmission) -> &'static str {
+    match emission {
+        HmmEmission::Discrete { .. } => "discrete",
+        HmmEmission::GaussianDiag { .. } => "gaussian_diag",
+        HmmEmission::GaussianFull { .. } => "gaussian_full",
+        HmmEmission::Poisson { .. } => "poisson",
+    }
+}
+
+fn hmm_emission_n_symbols(emission: HmmEmission) -> Option<usize> {
+    match emission {
+        HmmEmission::Discrete { n_symbols } => Some(n_symbols),
+        HmmEmission::GaussianDiag { .. }
+        | HmmEmission::GaussianFull { .. }
+        | HmmEmission::Poisson { .. } => None,
+    }
+}
+
+fn hmm_emission_params_to_dict<'py>(
+    py: Python<'py>,
+    params: &HmmEmissionParams,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    match params {
+        HmmEmissionParams::Discrete { probs } => {
+            d.set_item("kind", "discrete")?;
+            d.set_item("probs", mat_to_pyarray2(py, probs.as_ref())?)?;
+        }
+        HmmEmissionParams::GaussianDiag { means, variances } => {
+            d.set_item("kind", "gaussian_diag")?;
+            d.set_item("means", mat_to_pyarray2(py, means.as_ref())?)?;
+            d.set_item("variances", mat_to_pyarray2(py, variances.as_ref())?)?;
+        }
+        HmmEmissionParams::GaussianFull { means, covariances } => {
+            d.set_item("kind", "gaussian_full")?;
+            d.set_item("means", mat_to_pyarray2(py, means.as_ref())?)?;
+            d.set_item("covariances", vec_mat_to_pyarray3(py, covariances)?)?;
+        }
+        HmmEmissionParams::Poisson { rates } => {
+            d.set_item("kind", "poisson")?;
+            d.set_item("rates", mat_to_pyarray2(py, rates.as_ref())?)?;
+        }
+    }
+    Ok(d)
+}
+
+fn is_numeric_ndarray(obj: &Bound<'_, PyAny>) -> bool {
+    obj.extract::<PyReadonlyArray2<'_, f64>>().is_ok()
+        || obj.extract::<PyReadonlyArray2<'_, f32>>().is_ok()
+        || obj.extract::<PyReadonlyArray2<'_, i64>>().is_ok()
+        || obj.extract::<PyReadonlyArray2<'_, i32>>().is_ok()
+        || obj.extract::<PyReadonlyArray1<'_, f64>>().is_ok()
+        || obj.extract::<PyReadonlyArray1<'_, f32>>().is_ok()
+        || obj.extract::<PyReadonlyArray1<'_, i64>>().is_ok()
+        || obj.extract::<PyReadonlyArray1<'_, i32>>().is_ok()
+}
+
+/// Extract either a single `(T, D)` matrix (1D arrays promoted to `(T, 1)`) or a sequence of
+/// independent `(T_r, D)` observation matrices for `fit_hmm` / `HmmResult.score`.
+fn extract_hmm_sequences(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<Mat<f64>>> {
+    reject_bool_sequence(obj, name)?;
+    if obj.is_instance_of::<PyString>() || obj.is_instance_of::<PyDict>() {
+        return Err(PyTypeError::new_err(format!(
+            "`{name}` must be a 1D/2D numeric array or sequence of observation arrays"
+        )));
+    }
+    // Single NumPy array fast path.
+    if is_numeric_ndarray(obj) {
+        let m = extract_design_2d_no_bool(obj, name)?;
+        return Ok(vec![m.as_mat_ref()?.to_owned_mat()]);
+    }
+    // Python list/tuple: distinguish list-of-sequences from a single 1D/2D numeric list.
+    if let Ok(iter) = obj.try_iter() {
+        let items: Vec<Bound<'_, PyAny>> = iter.collect::<PyResult<Vec<_>>>()?;
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let first = &items[0];
+        let is_multi_seq = if is_numeric_ndarray(first) {
+            true
+        } else if !first.is_instance_of::<PyString>()
+            && let Ok(mut inner) = first.try_iter()
+            && let Some(Ok(first_inner)) = inner.next()
+        {
+            // Nested 3D-like list: list of 2D sequences.
+            !first_inner.is_instance_of::<PyString>() && first_inner.try_iter().is_ok()
+        } else {
+            false
+        };
+        if is_multi_seq {
+            let mut seqs = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let m = extract_design_2d_no_bool(item, &format!("{name}[{idx}]"))?;
+                seqs.push(m.as_mat_ref()?.to_owned_mat());
+            }
+            return Ok(seqs);
+        }
+    }
+    let m = extract_design_2d_no_bool(obj, name)?;
+    Ok(vec![m.as_mat_ref()?.to_owned_mat()])
+}
+
+fn infer_discrete_n_symbols(seqs: &[Mat<f64>]) -> PyResult<usize> {
+    let mut max_sym: Option<usize> = None;
+    for seq in seqs {
+        for r in 0..seq.nrows() {
+            for c in 0..seq.ncols() {
+                let v = seq[(r, c)];
+                if !v.is_finite() {
+                    return Err(PyValueError::new_err(
+                        "Discrete HMM observations must be finite non-negative integers",
+                    ));
+                }
+                let rounded = v.round();
+                if (v - rounded).abs() > 1e-9 || rounded < 0.0 {
+                    return Err(PyValueError::new_err(format!(
+                        "Discrete HMM observation must be a non-negative integer, got {v}"
+                    )));
+                }
+                let sym = rounded as usize;
+                max_sym = Some(max_sym.map_or(sym, |cur| cur.max(sym)));
+            }
+        }
+    }
+    Ok(max_sym.map_or(0, |m| m + 1))
+}
+
+const HMM_MAPPING_KEYS: &[&str] = &[
+    "n_states",
+    "emission",
+    "obs_dim",
+    "n_symbols",
+    "start_prob",
+    "trans_mat",
+    "emission_params",
+    "emission_probs",
+    "means",
+    "variances",
+    "covariances",
+    "rates",
+    "log_likelihood",
+    "map_objective",
+    "n_free_params",
+    "n_obs",
+    "n_sequences",
+    "aic",
+    "bic",
+    "n_iter",
+    "converged",
+    "log_likelihood_history",
+];
+
+/// Return tuple `(observations, states)` for `HmmResult.sample`.
+type HmmSampleTuple<'py> = (Bound<'py, PyArray2<f64>>, Bound<'py, PyArray1<i64>>);
+
+/// Frozen Hidden Markov Model result handle returned by `fit_hmm`.
+#[pyclass(frozen, mapping, name = "HmmResult", module = "statoxide.tsa")]
+struct PyHmmResult {
+    inner: HmmFit,
+}
+
+impl PyReadonlyMapping for PyHmmResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(HMM_MAPPING_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("n_states", self.inner.n_states)?;
+        d.set_item("emission", hmm_emission_label(self.inner.emission))?;
+        d.set_item("obs_dim", self.inner.emission.obs_dim())?;
+        d.set_item("n_symbols", hmm_emission_n_symbols(self.inner.emission))?;
+        d.set_item(
+            "start_prob",
+            PyArray1::from_slice(py, &self.inner.start_prob),
+        )?;
+        d.set_item(
+            "trans_mat",
+            mat_to_pyarray2(py, self.inner.trans_mat.as_ref())?,
+        )?;
+        d.set_item(
+            "emission_params",
+            hmm_emission_params_to_dict(py, &self.inner.emission_params)?,
+        )?;
+        match &self.inner.emission_params {
+            HmmEmissionParams::Discrete { probs } => {
+                d.set_item("emission_probs", mat_to_pyarray2(py, probs.as_ref())?)?;
+                d.set_item("means", py.None())?;
+                d.set_item("variances", py.None())?;
+                d.set_item("covariances", py.None())?;
+                d.set_item("rates", py.None())?;
+            }
+            HmmEmissionParams::GaussianDiag { means, variances } => {
+                d.set_item("emission_probs", py.None())?;
+                d.set_item("means", mat_to_pyarray2(py, means.as_ref())?)?;
+                d.set_item("variances", mat_to_pyarray2(py, variances.as_ref())?)?;
+                d.set_item("covariances", py.None())?;
+                d.set_item("rates", py.None())?;
+            }
+            HmmEmissionParams::GaussianFull { means, covariances } => {
+                d.set_item("emission_probs", py.None())?;
+                d.set_item("means", mat_to_pyarray2(py, means.as_ref())?)?;
+                d.set_item("variances", py.None())?;
+                d.set_item("covariances", vec_mat_to_pyarray3(py, covariances)?)?;
+                d.set_item("rates", py.None())?;
+            }
+            HmmEmissionParams::Poisson { rates } => {
+                d.set_item("emission_probs", py.None())?;
+                d.set_item("means", py.None())?;
+                d.set_item("variances", py.None())?;
+                d.set_item("covariances", py.None())?;
+                d.set_item("rates", mat_to_pyarray2(py, rates.as_ref())?)?;
+            }
+        }
+        d.set_item("log_likelihood", self.inner.log_likelihood)?;
+        d.set_item("map_objective", self.inner.map_objective)?;
+        d.set_item("n_free_params", self.inner.n_free_params)?;
+        d.set_item("n_obs", self.inner.n_obs)?;
+        d.set_item("n_sequences", self.inner.n_sequences)?;
+        d.set_item("aic", self.inner.aic)?;
+        d.set_item("bic", self.inner.bic)?;
+        d.set_item("n_iter", self.inner.n_iter)?;
+        d.set_item("converged", self.inner.converged)?;
+        d.set_item(
+            "log_likelihood_history",
+            PyArray1::from_slice(py, &self.inner.log_likelihood_history),
+        )?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyHmmResult {
+    #[getter]
+    fn n_states(&self) -> usize {
+        self.inner.n_states
+    }
+    #[getter]
+    fn emission(&self) -> &'static str {
+        hmm_emission_label(self.inner.emission)
+    }
+    #[getter]
+    fn obs_dim(&self) -> usize {
+        self.inner.emission.obs_dim()
+    }
+    #[getter]
+    fn n_symbols(&self) -> Option<usize> {
+        hmm_emission_n_symbols(self.inner.emission)
+    }
+    #[getter]
+    fn start_prob<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.start_prob)
+    }
+    #[getter]
+    fn trans_mat<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.trans_mat.as_ref())
+    }
+    #[getter]
+    fn emission_params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        hmm_emission_params_to_dict(py, &self.inner.emission_params)
+    }
+    #[getter]
+    fn emission_probs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.inner.emission_params {
+            HmmEmissionParams::Discrete { probs } => {
+                Ok(mat_to_pyarray2(py, probs.as_ref())?.into_any())
+            }
+            _ => Ok(py.None().into_bound(py)),
+        }
+    }
+    #[getter]
+    fn means<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.inner.emission_params {
+            HmmEmissionParams::GaussianDiag { means, .. }
+            | HmmEmissionParams::GaussianFull { means, .. } => {
+                Ok(mat_to_pyarray2(py, means.as_ref())?.into_any())
+            }
+            _ => Ok(py.None().into_bound(py)),
+        }
+    }
+    #[getter]
+    fn variances<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.inner.emission_params {
+            HmmEmissionParams::GaussianDiag { variances, .. } => {
+                Ok(mat_to_pyarray2(py, variances.as_ref())?.into_any())
+            }
+            _ => Ok(py.None().into_bound(py)),
+        }
+    }
+    #[getter]
+    fn covariances<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.inner.emission_params {
+            HmmEmissionParams::GaussianFull { covariances, .. } => {
+                Ok(vec_mat_to_pyarray3(py, covariances)?.into_any())
+            }
+            _ => Ok(py.None().into_bound(py)),
+        }
+    }
+    #[getter]
+    fn rates<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.inner.emission_params {
+            HmmEmissionParams::Poisson { rates } => {
+                Ok(mat_to_pyarray2(py, rates.as_ref())?.into_any())
+            }
+            _ => Ok(py.None().into_bound(py)),
+        }
+    }
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.inner.log_likelihood
+    }
+    #[getter]
+    fn map_objective(&self) -> f64 {
+        self.inner.map_objective
+    }
+    #[getter]
+    fn n_free_params(&self) -> usize {
+        self.inner.n_free_params
+    }
+    #[getter]
+    fn n_obs(&self) -> usize {
+        self.inner.n_obs
+    }
+    #[getter]
+    fn n_sequences(&self) -> usize {
+        self.inner.n_sequences
+    }
+    #[getter]
+    fn aic(&self) -> f64 {
+        self.inner.aic
+    }
+    #[getter]
+    fn bic(&self) -> f64 {
+        self.inner.bic
+    }
+    #[getter]
+    fn n_iter(&self) -> usize {
+        self.inner.n_iter
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.converged
+    }
+    #[getter]
+    fn log_likelihood_history<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.log_likelihood_history)
+    }
+
+    /// Evaluate the exact marginal log-likelihood of a single sequence, concatenated sequence
+    /// with `lengths`, or list of independent sequences.
+    #[pyo3(signature = (x, lengths = None))]
+    fn score(
+        &self,
+        py: Python<'_>,
+        x: &Bound<'_, PyAny>,
+        lengths: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<f64> {
+        if let Some(len_obj) = lengths {
+            let mat_h = extract_design_2d_no_bool(x, "x")?;
+            let mat_ref = mat_h.as_mat_ref()?;
+            let lens = extract_usize_vec_no_bool(len_obj, "lengths")?;
+            let mut total = 0usize;
+            for (idx, &l) in lens.iter().enumerate() {
+                if l == 0 {
+                    return Err(PyValueError::new_err(format!(
+                        "lengths[{idx}] must be >= 1"
+                    )));
+                }
+                total = total
+                    .checked_add(l)
+                    .ok_or_else(|| PyValueError::new_err("sum(lengths) overflowed usize"))?;
+            }
+            if total != mat_ref.nrows() {
+                return Err(PyValueError::new_err(format!(
+                    "sum(lengths)={} does not match x.shape[0]={}",
+                    total,
+                    mat_ref.nrows()
+                )));
+            }
+            let d = mat_ref.ncols();
+            let mut owned = Vec::with_capacity(lens.len());
+            let mut off = 0usize;
+            for &l in &lens {
+                owned.push(Mat::from_fn(l, d, |r, c| mat_ref[(off + r, c)]));
+                off += l;
+            }
+            let fit = &self.inner;
+            return py
+                .detach(|| {
+                    let refs: Vec<_> = owned.iter().map(Mat::as_ref).collect();
+                    fit.score_sequences(&refs)
+                })
+                .map_err(so_err_to_py);
+        }
+        let seqs = extract_hmm_sequences(x, "x")?;
+        let fit = &self.inner;
+        py.detach(|| {
+            if seqs.len() == 1 {
+                fit.score(seqs[0].as_ref())
+            } else {
+                let refs: Vec<_> = seqs.iter().map(Mat::as_ref).collect();
+                fit.score_sequences(&refs)
+            }
+        })
+        .map_err(so_err_to_py)
+    }
+
+    /// Decode the globally most likely hidden state sequence via exact log-space Viterbi DP.
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray1<i64>>> {
+        let mh = extract_design_2d_no_bool(x, "x")?;
+        let mref = mh.as_mat_ref()?;
+        let fit = &self.inner;
+        let path = py.detach(|| fit.predict(mref)).map_err(so_err_to_py)?;
+        vec_usize_to_pyarray1(py, path)
+    }
+
+    /// Compute smoothed state posterior probabilities `(T, n_states)` via forward-backward.
+    fn predict_proba<'py>(
+        &self,
+        py: Python<'py>,
+        x: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let mh = extract_design_2d_no_bool(x, "x")?;
+        let mref = mh.as_mat_ref()?;
+        let fit = &self.inner;
+        let gamma = py
+            .detach(|| fit.predict_proba(mref))
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, gamma.as_ref())
+    }
+
+    /// Deterministically simulate `(observations, states)` of length `n_steps`.
+    #[pyo3(signature = (n_steps, seed = 42))]
+    fn sample<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] n_steps: usize,
+        #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+    ) -> PyResult<HmmSampleTuple<'py>> {
+        let fit = &self.inner;
+        let (obs, states) = py
+            .detach(|| fit.sample(n_steps, seed))
+            .map_err(so_err_to_py)?;
+        Ok((
+            mat_to_pyarray2(py, obs.as_ref())?,
+            vec_usize_to_pyarray1(py, states)?,
+        ))
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "HmmResult(n_states={}, emission='{}', n_obs={}, log_likelihood={:.4}, converged={})",
+            self.inner.n_states,
+            hmm_emission_label(self.inner.emission),
+            self.inner.n_obs,
+            self.inner.log_likelihood,
+            self.inner.converged,
+        )
+    }
+}
+
+/// Fit a single- or multi-sequence multivariate Hidden Markov Model (`discrete`,
+/// `gaussian_diag`, `gaussian_full`, or `poisson`) via parallel multi-start Baum–Welch EM.
+#[pyfunction]
+#[pyo3(signature = (
+    x,
+    n_states = 2,
+    emission = "gaussian_diag",
+    n_symbols = None,
+    lengths = None,
+    max_iter = 200,
+    tol = 1e-6,
+    n_init = 5,
+    init_method = "kmeans",
+    cov_reg = 1e-6,
+    dirichlet_prior = 0.0,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full HmmConfig hyperparameters and multi-sequence input conventions"
+)]
+fn fit_hmm(
+    py: Python<'_>,
+    x: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_states: usize,
+    emission: &str,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] n_symbols: Option<usize>,
+    lengths: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_init: usize,
+    init_method: &str,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] cov_reg: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] dirichlet_prior: f64,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+) -> PyResult<PyHmmResult> {
+    let init_m = parse_hmm_init_method(init_method)?;
+
+    if let Some(len_obj) = lengths {
+        let mh = extract_design_2d_no_bool(x, "x")?;
+        let mref = mh.as_mat_ref()?;
+        let lens = extract_usize_vec_no_bool(len_obj, "lengths")?;
+        let dim = mref.ncols();
+        let em = match emission.to_ascii_lowercase().as_str() {
+            "discrete" | "categorical" => {
+                let m = match n_symbols {
+                    Some(v) => v,
+                    None => infer_discrete_n_symbols(&[mref.to_owned_mat()])?,
+                };
+                HmmEmission::Discrete { n_symbols: m }
+            }
+            "gaussian_diag" | "gaussian-diag" | "diag" | "gaussian" => {
+                HmmEmission::GaussianDiag { dim }
+            }
+            "gaussian_full" | "gaussian-full" | "full" => HmmEmission::GaussianFull { dim },
+            "poisson" => HmmEmission::Poisson { dim },
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "invalid HMM emission `{other}` (expected 'discrete', 'gaussian_diag', 'gaussian_full', or 'poisson')"
+                )));
+            }
+        };
+        let cfg = HmmConfig::new(n_states, em)
+            .with_max_iter(max_iter)
+            .with_tol(tol)
+            .with_n_init(n_init)
+            .with_init_method(init_m)
+            .with_cov_reg(cov_reg)
+            .with_dirichlet_prior(dirichlet_prior)
+            .with_seed(seed);
+        let inner = py
+            .detach(|| HmmModel::fit_concatenated(mref, &lens, &cfg))
+            .map_err(so_err_to_py)?;
+        return Ok(PyHmmResult { inner });
+    }
+
+    let seqs = extract_hmm_sequences(x, "x")?;
+    let dim = seqs.first().map_or(0, Mat::ncols);
+    let em = match emission.to_ascii_lowercase().as_str() {
+        "discrete" | "categorical" => {
+            let m = match n_symbols {
+                Some(v) => v,
+                None => infer_discrete_n_symbols(&seqs)?,
+            };
+            HmmEmission::Discrete { n_symbols: m }
+        }
+        "gaussian_diag" | "gaussian-diag" | "diag" | "gaussian" => {
+            HmmEmission::GaussianDiag { dim }
+        }
+        "gaussian_full" | "gaussian-full" | "full" => HmmEmission::GaussianFull { dim },
+        "poisson" => HmmEmission::Poisson { dim },
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "invalid HMM emission `{other}` (expected 'discrete', 'gaussian_diag', 'gaussian_full', or 'poisson')"
+            )));
+        }
+    };
+    let cfg = HmmConfig::new(n_states, em)
+        .with_max_iter(max_iter)
+        .with_tol(tol)
+        .with_n_init(n_init)
+        .with_init_method(init_m)
+        .with_cov_reg(cov_reg)
+        .with_dirichlet_prior(dirichlet_prior)
+        .with_seed(seed);
+    let inner = py
+        .detach(|| {
+            let refs: Vec<_> = seqs.iter().map(Mat::as_ref).collect();
+            HmmModel::fit_sequences(&refs, &cfg)
+        })
+        .map_err(so_err_to_py)?;
+    Ok(PyHmmResult { inner })
+}
+
+fn extract_f64_scalar_or_vec(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
+    reject_bool_sequence(obj, name)?;
+    if let Ok(v) = extract_f64_no_bool_py(obj) {
+        return Ok(vec![v]);
+    }
+    extract_f64_vec_no_bool(obj, name)
+}
+
+/// Extract Hawkes excitation matrices `alpha` from a 3D `(M, D, D)` array, a 2D `(D, D)` array
+/// (`M = 1`), a sequence of `M` 2D `(D, D)` matrices, or a scalar float (`M = 1, D = 1`).
+fn extract_hawkes_alpha(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Mat<f64>>> {
+    reject_bool_sequence(obj, "alpha")?;
+    if let Ok(v) = extract_f64_no_bool_py(obj) {
+        return Ok(vec![Mat::from_fn(1, 1, |_, _| v)]);
+    }
+    if let Ok(arr3) = obj.extract::<PyReadonlyArray3<'_, f64>>() {
+        let shape = arr3.shape();
+        let (m_exp, nrows, ncols) = (shape[0], shape[1], shape[2]);
+        let view = arr3.as_array();
+        let mut out = Vec::with_capacity(m_exp);
+        for m in 0..m_exp {
+            out.push(Mat::from_fn(nrows, ncols, |i, j| view[(m, i, j)]));
+        }
+        return Ok(out);
+    }
+    if let Ok(arr2) = Array2F64::extract(obj) {
+        return Ok(vec![arr2.as_mat_ref()?.to_owned_mat()]);
+    }
+    let iter = obj.try_iter().map_err(|_| {
+        PyTypeError::new_err(
+            "`alpha` must be a scalar, 2D (D, D) array, 3D (M, D, D) array, or sequence of 2D matrices",
+        )
+    })?;
+    let mut out = Vec::new();
+    for (idx, item) in iter.enumerate() {
+        let elem = item?;
+        let m2 = extract_design_2d_no_bool(&elem, &format!("alpha[{idx}]"))?;
+        out.push(m2.as_mat_ref()?.to_owned_mat());
+    }
+    Ok(out)
+}
+
+fn hawkes_sim_to_dict<'py>(py: Python<'py>, sim: HawkesSimulation) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("times", vec_f64_to_pyarray1(py, sim.times))?;
+    d.set_item("dims", vec_usize_to_pyarray1(py, sim.dims)?)?;
+    d.set_item("t_end", sim.t_end)?;
+    d.set_item("truncated", sim.truncated)?;
+    Ok(d)
+}
+
+fn hawkes_gof_to_dict<'py>(
+    py: Python<'py>,
+    gof: HawkesGoodnessOfFit,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("pooled", hypothesis_test_to_dict(py, gof.pooled)?)?;
+    let per_dim = PyList::empty(py);
+    for ht in gof.per_dim {
+        per_dim.append(hypothesis_test_to_dict(py, ht)?)?;
+    }
+    d.set_item("per_dim", per_dim)?;
+    let taus = PyList::empty(py);
+    for vec in gof.rescaled_interarrivals {
+        taus.append(vec_f64_to_pyarray1(py, vec))?;
+    }
+    d.set_item("rescaled_interarrivals", taus)?;
+    Ok(d)
+}
+
+fn resolve_hawkes_dims(
+    dims: Option<&Bound<'_, PyAny>>,
+    n_events: usize,
+    n_dims: usize,
+    name: &str,
+) -> PyResult<Vec<usize>> {
+    match dims {
+        Some(obj) => extract_usize_vec_no_bool(obj, name),
+        None => {
+            if n_dims != 1 {
+                return Err(PyValueError::new_err(format!(
+                    "`{name}` is required for multivariate Hawkes processes with n_dims={n_dims}"
+                )));
+            }
+            Ok(vec![0usize; n_events])
+        }
+    }
+}
+
+const HAWKES_MAPPING_KEYS: &[&str] = &[
+    "n_dims",
+    "n_exp",
+    "n_events",
+    "t_end",
+    "baseline",
+    "alpha",
+    "beta",
+    "branching_matrix",
+    "branching_ratio",
+    "is_stable",
+    "log_likelihood",
+    "aic",
+    "bic",
+    "n_free_params",
+    "converged",
+    "iterations",
+    "grad_norm",
+];
+
+/// Frozen univariate/multivariate exponential Hawkes process result handle returned by `fit_hawkes`.
+#[pyclass(frozen, mapping, name = "HawkesResult", module = "statoxide.tsa")]
+struct PyHawkesResult {
+    inner: HawkesFit,
+}
+
+impl PyReadonlyMapping for PyHawkesResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(HAWKES_MAPPING_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("n_dims", self.inner.n_dims)?;
+        d.set_item("n_exp", self.inner.n_exp)?;
+        d.set_item("n_events", self.inner.n_events)?;
+        d.set_item("t_end", self.inner.t_end)?;
+        d.set_item("baseline", PyArray1::from_slice(py, &self.inner.baseline))?;
+        d.set_item("alpha", vec_mat_to_pyarray3(py, &self.inner.alpha)?)?;
+        d.set_item("beta", PyArray1::from_slice(py, &self.inner.beta))?;
+        d.set_item(
+            "branching_matrix",
+            mat_to_pyarray2(py, self.inner.branching_matrix.as_ref())?,
+        )?;
+        d.set_item("branching_ratio", self.inner.branching_ratio)?;
+        d.set_item("is_stable", self.inner.is_stable)?;
+        d.set_item("log_likelihood", self.inner.log_likelihood)?;
+        d.set_item("aic", self.inner.aic)?;
+        d.set_item("bic", self.inner.bic)?;
+        d.set_item("n_free_params", self.inner.n_free_params)?;
+        d.set_item("converged", self.inner.converged)?;
+        d.set_item("iterations", self.inner.iterations)?;
+        d.set_item("grad_norm", self.inner.grad_norm)?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyHawkesResult {
+    #[getter]
+    fn n_dims(&self) -> usize {
+        self.inner.n_dims
+    }
+    #[getter]
+    fn n_exp(&self) -> usize {
+        self.inner.n_exp
+    }
+    #[getter]
+    fn n_events(&self) -> usize {
+        self.inner.n_events
+    }
+    #[getter]
+    fn t_end(&self) -> f64 {
+        self.inner.t_end
+    }
+    #[getter]
+    fn baseline<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.baseline)
+    }
+    #[getter]
+    fn alpha<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        vec_mat_to_pyarray3(py, &self.inner.alpha)
+    }
+    #[getter]
+    fn beta<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.beta)
+    }
+    #[getter]
+    fn branching_matrix<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.inner.branching_matrix.as_ref())
+    }
+    #[getter]
+    fn branching_ratio(&self) -> f64 {
+        self.inner.branching_ratio
+    }
+    #[getter]
+    fn is_stable(&self) -> bool {
+        self.inner.is_stable
+    }
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.inner.log_likelihood
+    }
+    #[getter]
+    fn aic(&self) -> f64 {
+        self.inner.aic
+    }
+    #[getter]
+    fn bic(&self) -> f64 {
+        self.inner.bic
+    }
+    #[getter]
+    fn n_free_params(&self) -> usize {
+        self.inner.n_free_params
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.inner.converged
+    }
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.inner.iterations
+    }
+    #[getter]
+    fn grad_norm(&self) -> f64 {
+        self.inner.grad_norm
+    }
+
+    /// Evaluate the exact log-likelihood of an event stream under the fitted parameters.
+    #[pyo3(signature = (times, dims = None, t_end = None))]
+    fn log_likelihood_at(
+        &self,
+        py: Python<'_>,
+        times: &Bound<'_, PyAny>,
+        dims: Option<&Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] t_end: Option<f64>,
+    ) -> PyResult<f64> {
+        let th = extract_array1_f64_no_bool(times, "times")?;
+        let ts = th.as_slice()?;
+        let ds = resolve_hawkes_dims(dims, ts.len(), self.inner.n_dims, "dims")?;
+        let fit = &self.inner;
+        py.detach(|| fit.log_likelihood_at(ts, &ds, t_end))
+            .map_err(so_err_to_py)
+    }
+
+    /// Evaluate left-continuous conditional intensity `(len(query_times), n_dims)` at `query_times`.
+    #[pyo3(signature = (query_times, history_times, history_dims = None))]
+    fn intensity_at<'py>(
+        &self,
+        py: Python<'py>,
+        query_times: &Bound<'py, PyAny>,
+        history_times: &Bound<'py, PyAny>,
+        history_dims: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let qh = extract_array1_f64_no_bool(query_times, "query_times")?;
+        let qs = qh.as_slice()?;
+        let hh = extract_array1_f64_no_bool(history_times, "history_times")?;
+        let hs = hh.as_slice()?;
+        let hd = resolve_hawkes_dims(history_dims, hs.len(), self.inner.n_dims, "history_dims")?;
+        let fit = &self.inner;
+        let mat = py
+            .detach(|| fit.intensity_at(qs, hs, &hd))
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, mat.as_ref())
+    }
+
+    /// Compute exact Ogata (1988) time-rescaled compensator inter-arrival increments per dimension.
+    #[pyo3(signature = (times, dims = None))]
+    fn compensator<'py>(
+        &self,
+        py: Python<'py>,
+        times: &Bound<'py, PyAny>,
+        dims: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let th = extract_array1_f64_no_bool(times, "times")?;
+        let ts = th.as_slice()?;
+        let ds = resolve_hawkes_dims(dims, ts.len(), self.inner.n_dims, "dims")?;
+        let fit = &self.inner;
+        let taus = py
+            .detach(|| fit.compensator(ts, &ds))
+            .map_err(so_err_to_py)?;
+        let out = PyList::empty(py);
+        for vec in taus {
+            out.append(vec_f64_to_pyarray1(py, vec))?;
+        }
+        Ok(out)
+    }
+
+    /// Run Ogata (1988) time-rescaling Kolmogorov–Smirnov goodness-of-fit diagnostics.
+    #[pyo3(signature = (times, dims = None))]
+    fn ks_goodness_of_fit<'py>(
+        &self,
+        py: Python<'py>,
+        times: &Bound<'py, PyAny>,
+        dims: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let th = extract_array1_f64_no_bool(times, "times")?;
+        let ts = th.as_slice()?;
+        let ds = resolve_hawkes_dims(dims, ts.len(), self.inner.n_dims, "dims")?;
+        let fit = &self.inner;
+        let gof = py
+            .detach(|| fit.ks_goodness_of_fit(ts, &ds))
+            .map_err(so_err_to_py)?;
+        hawkes_gof_to_dict(py, gof)
+    }
+
+    /// Simulate a fresh trajectory from the fitted Hawkes parameters on `(0, t_end]`.
+    #[pyo3(signature = (t_end, max_events = 100_000, seed = 42))]
+    fn simulate<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] t_end: f64,
+        #[pyo3(from_py_with = extract_usize_no_bool_py)] max_events: usize,
+        #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let fit = &self.inner;
+        let sim = py
+            .detach(|| fit.simulate(t_end, max_events, seed))
+            .map_err(so_err_to_py)?;
+        hawkes_sim_to_dict(py, sim)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "HawkesResult(n_dims={}, n_exp={}, n_events={}, branching_ratio={:.4}, log_likelihood={:.4}, converged={})",
+            self.inner.n_dims,
+            self.inner.n_exp,
+            self.inner.n_events,
+            self.inner.branching_ratio,
+            self.inner.log_likelihood,
+            self.inner.converged,
+        )
+    }
+}
+
+/// Fit a univariate or $D$-variate exponential / sum-of-exponentials Hawkes process via
+/// box-constrained L-BFGS-B with exact $O(N D^2 M)$ recursive log-likelihood and analytic gradient.
+#[pyfunction]
+#[pyo3(signature = (
+    times,
+    dims = None,
+    n_dims = None,
+    t_end = None,
+    decay = "estimated",
+    n_exp = 1,
+    fixed_beta = None,
+    max_iter = 500,
+    tol = 1e-8,
+    n_restarts = 3,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full HawkesConfig and univariate/multivariate event input surface"
+)]
+fn fit_hawkes(
+    py: Python<'_>,
+    times: &Bound<'_, PyAny>,
+    dims: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] n_dims: Option<usize>,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] t_end: Option<f64>,
+    decay: &str,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_exp: usize,
+    fixed_beta: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_restarts: usize,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+) -> PyResult<PyHawkesResult> {
+    let th = extract_array1_f64_no_bool(times, "times")?;
+    let ts = th.as_slice()?;
+    let decay_spec = match decay.to_ascii_lowercase().as_str() {
+        "estimated" => {
+            if fixed_beta.is_some() {
+                return Err(PyValueError::new_err(
+                    "`fixed_beta` may only be passed when decay='fixed'",
+                ));
+            }
+            HawkesDecaySpec::Estimated { n_exp }
+        }
+        "fixed" => {
+            let fb_obj = fixed_beta.ok_or_else(|| {
+                PyValueError::new_err("decay='fixed' requires `fixed_beta` to be provided")
+            })?;
+            let fb = extract_f64_scalar_or_vec(fb_obj, "fixed_beta")?;
+            HawkesDecaySpec::Fixed(fb)
+        }
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "invalid Hawkes decay `{other}` (expected 'estimated' or 'fixed')"
+            )));
+        }
+    };
+    let cfg = HawkesConfig::default()
+        .with_decay(decay_spec)
+        .with_max_iter(max_iter)
+        .with_tol(tol)
+        .with_n_restarts(n_restarts)
+        .with_seed(seed);
+
+    let inner = match dims {
+        None => {
+            if let Some(d) = n_dims
+                && d != 1
+            {
+                return Err(PyValueError::new_err(format!(
+                    "`dims` is required when n_dims={d} > 1"
+                )));
+            }
+            py.detach(|| HawkesProcess::fit_univariate(ts, t_end, &cfg))
+                .map_err(so_err_to_py)?
+        }
+        Some(dims_obj) => {
+            let ds = extract_usize_vec_no_bool(dims_obj, "dims")?;
+            let resolved_d =
+                n_dims.unwrap_or_else(|| ds.iter().copied().max().map_or(1, |m| m + 1));
+            py.detach(|| HawkesProcess::fit(ts, &ds, resolved_d, t_end, &cfg))
+                .map_err(so_err_to_py)?
+        }
+    };
+    Ok(PyHawkesResult { inner })
+}
+
+/// Evaluate exact $O(N D^2 M)$ Hawkes recursive log-likelihood and analytic gradients.
+#[pyfunction]
+#[pyo3(signature = (times, t_end, baseline, alpha, beta, dims = None))]
+fn hawkes_log_likelihood_and_grad<'py>(
+    py: Python<'py>,
+    times: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] t_end: f64,
+    baseline: &Bound<'py, PyAny>,
+    alpha: &Bound<'py, PyAny>,
+    beta: &Bound<'py, PyAny>,
+    dims: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let th = extract_array1_f64_no_bool(times, "times")?;
+    let ts = th.as_slice()?;
+    let mu = extract_f64_scalar_or_vec(baseline, "baseline")?;
+    let a_mats = extract_hawkes_alpha(alpha)?;
+    let b_vec = extract_f64_scalar_or_vec(beta, "beta")?;
+    let ds = resolve_hawkes_dims(dims, ts.len(), mu.len(), "dims")?;
+
+    let (ll, g_mu, g_alpha, g_beta) = py
+        .detach(|| HawkesProcess::log_likelihood_and_grad(ts, &ds, t_end, &mu, &a_mats, &b_vec))
+        .map_err(so_err_to_py)?;
+
+    let out = PyDict::new(py);
+    out.set_item("log_likelihood", ll)?;
+    out.set_item("grad_baseline", vec_f64_to_pyarray1(py, g_mu))?;
+    out.set_item("grad_alpha", vec_mat_to_pyarray3(py, &g_alpha)?)?;
+    out.set_item("grad_beta", vec_f64_to_pyarray1(py, g_beta))?;
+    Ok(out)
+}
+
+/// Simulate a $D$-variate $M$-exponential Hawkes process via exact $O(N_{\mathrm{sim}} D M)$
+/// Markov-state Ogata thinning.
+#[pyfunction]
+#[pyo3(signature = (baseline, alpha, beta, t_end, max_events = 100_000, seed = 42))]
+fn simulate_hawkes<'py>(
+    py: Python<'py>,
+    baseline: &Bound<'py, PyAny>,
+    alpha: &Bound<'py, PyAny>,
+    beta: &Bound<'py, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] t_end: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_events: usize,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let mu = extract_f64_scalar_or_vec(baseline, "baseline")?;
+    let a_mats = extract_hawkes_alpha(alpha)?;
+    let b_vec = extract_f64_scalar_or_vec(beta, "beta")?;
+    let sim = py
+        .detach(|| HawkesProcess::simulate(&mu, &a_mats, &b_vec, t_end, max_events, seed))
+        .map_err(so_err_to_py)?;
+    hawkes_sim_to_dict(py, sim)
+}
+
+// ============================================================================
 // Submodule registration
 // ============================================================================
 
@@ -8785,6 +9944,9 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyEsMcNeilFreyResult>()?;
     sub.add_class::<PyEsAcerbiSzekelyResult>()?;
     sub.add_class::<PyDfmMqResult>()?;
+    // Track 4 Slice 4D-1 rich frozen handles
+    sub.add_class::<PyHmmResult>()?;
+    sub.add_class::<PyHawkesResult>()?;
     // Autocorrelation, diagnostics, unit roots & cointegration
     sub.add_function(wrap_pyfunction!(acf, &sub)?)?;
     sub.add_function(wrap_pyfunction!(pacf, &sub)?)?;
@@ -8885,6 +10047,11 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(es_mcneil_frey_test, &sub)?)?;
     sub.add_function(wrap_pyfunction!(es_acerbi_szekely_test, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_dfm_mq, &sub)?)?;
+    // Track 4 Slice 4D-1: HMM & Hawkes point processes
+    sub.add_function(wrap_pyfunction!(fit_hmm, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_hawkes, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(hawkes_log_likelihood_and_grad, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(simulate_hawkes, &sub)?)?;
 
     parent.add_submodule(&sub)?;
     py.import("sys")?

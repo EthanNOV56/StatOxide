@@ -22,21 +22,25 @@ use pyo3::types::{PyBytes, PyDict, PyIterator, PyList, PyString};
 use so_core::{Alternative, FitDiagnostics, MissingPolicy, SummaryTable, TabularFit};
 use so_linalg::SparseCsc;
 use so_spatial::{
-    Contiguity, EmpiricalVariogram, EsdaConfig, FemSpdeMatern, GearyResult, GetisOrdGResult,
+    Contiguity, CsrEnvelopeConfig, CsrEnvelopeResult, CsrEnvelopeSummary, CsrProcessKind,
+    EdgeCorrection, EmpiricalVariogram, EsdaConfig, FemSpdeMatern, GearyResult, GetisOrdGResult,
     GetisOrdLocalResult, GwrConfig, GwrCriterion, GwrFit, GwrKernel, GwrModel, GwrSigmaMode,
     IslandPolicy, JoinCountStat, JoinCountsResult, JoinSampling, KnnSymmetry, KrigingLooCv,
     KrigingPrediction, LisaConfig, LisaQuadrant, LisaResult, LogDetMethod, LogDetResult,
-    MgwrConfig, MgwrConvergence, MgwrFit, MgwrModel, MoranResult, OrdinaryKriging, SarFit,
-    SarModel, SararFit, SararModel, SdmFit, SdmModel, SemFit, SemModel, SlxFit, SlxModel,
-    SpatialGmConfig, SpatialGmFit, SpatialGmMethod, SpatialGmModel, SpatialImpactRow,
-    SpatialImpacts, SpatialLmTests, SpatialMlConfig, SpatialWeights, SpdePosterior,
-    TriangularMesh2d, UniversalKriging, VarianceAssumption, VariogramEstimator, VariogramFit,
-    VariogramModelKind, WeightStyle, bivariate_moran as core_bivariate_moran,
+    MgwrConfig, MgwrConvergence, MgwrFit, MgwrModel, MoranResult, OrdinaryKriging,
+    PairCorrelationResult, RectWindow, RipleyKResult, RipleyLResult, SarFit, SarModel, SararFit,
+    SararModel, SdmFit, SdmModel, SemFit, SemModel, SlxFit, SlxModel, SpatialGmConfig,
+    SpatialGmFit, SpatialGmMethod, SpatialGmModel, SpatialImpactRow, SpatialImpacts,
+    SpatialLmTests, SpatialMlConfig, SpatialWeights, SpdePosterior, TriangularMesh2d,
+    UniversalKriging, VarianceAssumption, VariogramEstimator, VariogramFit, VariogramModelKind,
+    WeightStyle, bivariate_moran as core_bivariate_moran, csr_envelope as core_csr_envelope,
     empirical_variogram as core_empirical_variogram, fit_variogram as core_fit_variogram,
     geary_c as core_geary_c, getis_ord_g as core_getis_ord_g,
     getis_ord_gi_star as core_getis_ord_gi_star, join_counts as core_join_counts,
     local_moran_lisa as core_local_moran_lisa, moran_i as core_moran_i,
-    spatial_lm_tests as core_spatial_lm_tests, spatial_log_det as core_spatial_log_det,
+    pair_correlation_g as core_pair_correlation_g, ripley_k as core_ripley_k,
+    ripley_l as core_ripley_l, spatial_lm_tests as core_spatial_lm_tests,
+    spatial_log_det as core_spatial_log_det,
 };
 
 use crate::arrow_bridge::extract_table;
@@ -7487,6 +7491,828 @@ fn fit_fem_spde(
 }
 
 // ============================================================================
+// Track 4 Slice 4D-1: 2D Spatial Point Processes (Ripley K/L, PCF g, CSR Envelopes)
+// ============================================================================
+
+fn parse_edge_correction(name: &str) -> PyResult<EdgeCorrection> {
+    match name.to_ascii_lowercase().as_str() {
+        "isotropic" | "iso" | "ripley" => Ok(EdgeCorrection::Isotropic),
+        "translation" | "trans" => Ok(EdgeCorrection::Translation),
+        "border" => Ok(EdgeCorrection::Border),
+        "none" | "uncorrected" => Ok(EdgeCorrection::None),
+        other => Err(PyValueError::new_err(format!(
+            "invalid edge correction `{other}` (expected 'isotropic', 'translation', 'border', or 'none')"
+        ))),
+    }
+}
+
+fn edge_correction_str(corr: EdgeCorrection) -> &'static str {
+    match corr {
+        EdgeCorrection::Isotropic => "isotropic",
+        EdgeCorrection::Translation => "translation",
+        EdgeCorrection::Border => "border",
+        EdgeCorrection::None => "none",
+    }
+}
+
+fn parse_csr_summary(name: &str) -> PyResult<CsrEnvelopeSummary> {
+    match name.to_ascii_lowercase().as_str() {
+        "k" | "ripley_k" | "ripley-k" => Ok(CsrEnvelopeSummary::RipleyK),
+        "l" | "ripley_l" | "ripley-l" => Ok(CsrEnvelopeSummary::RipleyL),
+        "centered_l" | "centered-l" | "l_centered" | "l-centered" | "l_r" | "l-r" => {
+            Ok(CsrEnvelopeSummary::CenteredL)
+        }
+        "g" | "pcf" | "pair_correlation_g" | "pair-correlation-g" => {
+            Ok(CsrEnvelopeSummary::PairCorrelationG)
+        }
+        other => Err(PyValueError::new_err(format!(
+            "invalid CSR envelope summary `{other}` (expected 'k', 'l', 'centered_l', or 'g')"
+        ))),
+    }
+}
+
+fn csr_summary_str(summary: CsrEnvelopeSummary) -> &'static str {
+    match summary {
+        CsrEnvelopeSummary::RipleyK => "k",
+        CsrEnvelopeSummary::RipleyL => "l",
+        CsrEnvelopeSummary::CenteredL => "centered_l",
+        CsrEnvelopeSummary::PairCorrelationG => "g",
+    }
+}
+
+fn parse_csr_process(name: &str) -> PyResult<CsrProcessKind> {
+    match name.to_ascii_lowercase().as_str() {
+        "binomial_fixed_n" | "binomial-fixed-n" | "binomial" | "fixed_n" | "fixed-n" => {
+            Ok(CsrProcessKind::BinomialFixedN)
+        }
+        "poisson" => Ok(CsrProcessKind::Poisson),
+        other => Err(PyValueError::new_err(format!(
+            "invalid CSR null process `{other}` (expected 'binomial_fixed_n' or 'poisson')"
+        ))),
+    }
+}
+
+fn rect_window_to_dict<'py>(py: Python<'py>, w: RectWindow) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("x_min", w.x_min)?;
+    d.set_item("x_max", w.x_max)?;
+    d.set_item("y_min", w.y_min)?;
+    d.set_item("y_max", w.y_max)?;
+    d.set_item("width", w.width())?;
+    d.set_item("height", w.height())?;
+    d.set_item("area", w.area())?;
+    Ok(d)
+}
+
+fn extract_rect_window(
+    window: Option<&Bound<'_, PyAny>>,
+    coords: so_linalg::MatRef<'_, f64>,
+) -> PyResult<RectWindow> {
+    let Some(obj) = window else {
+        return RectWindow::from_points_padded(coords, 0.0).map_err(so_err_to_py);
+    };
+    if obj.is_none() {
+        return RectWindow::from_points_padded(coords, 0.0).map_err(so_err_to_py);
+    }
+    if let Ok(d) = obj.cast::<PyDict>() {
+        let get_f = |k: &str| -> PyResult<f64> {
+            let val = d.get_item(k)?.ok_or_else(|| {
+                PyValueError::new_err(format!("window dict missing required key `{k}`"))
+            })?;
+            extract_f64_no_bool_py(&val)
+        };
+        return RectWindow::new(
+            get_f("x_min")?,
+            get_f("x_max")?,
+            get_f("y_min")?,
+            get_f("y_max")?,
+        )
+        .map_err(so_err_to_py);
+    }
+    reject_bool_sequence(obj, "window")?;
+    if let Ok(flat) = extract_f64_vec_no_bool(obj, "window") {
+        if flat.len() == 4 {
+            return RectWindow::new(flat[0], flat[1], flat[2], flat[3]).map_err(so_err_to_py);
+        }
+        return Err(PyValueError::new_err(format!(
+            "`window` must be (x_min, x_max, y_min, y_max), ((x_min, x_max), (y_min, y_max)), or dict; got length {}",
+            flat.len()
+        )));
+    }
+    let items: Vec<Bound<'_, PyAny>> = obj
+        .try_iter()
+        .map_err(|_| {
+            PyTypeError::new_err(
+                "`window` must be (x_min, x_max, y_min, y_max), ((x_min, x_max), (y_min, y_max)), or dict",
+            )
+        })?
+        .collect::<PyResult<Vec<_>>>()?;
+    if items.len() == 2 {
+        let (x_min, x_max) = extract_bounds_pair(&items[0], "window[0]")?;
+        let (y_min, y_max) = extract_bounds_pair(&items[1], "window[1]")?;
+        return RectWindow::new(x_min, x_max, y_min, y_max).map_err(so_err_to_py);
+    }
+    Err(PyValueError::new_err(
+        "`window` must be (x_min, x_max, y_min, y_max), ((x_min, x_max), (y_min, y_max)), or dict",
+    ))
+}
+
+const RIPLEY_K_MAPPING_KEYS: &[&str] = &[
+    "radii",
+    "k_hat",
+    "k_theo",
+    "correction",
+    "intensity",
+    "n_points",
+    "window",
+];
+
+/// Frozen Ripley's $K(r)$ result handle returned by `ripley_k`.
+#[pyclass(frozen, mapping, name = "RipleyKResult", module = "statoxide.spatial")]
+struct PyRipleyKResult {
+    inner: RipleyKResult,
+}
+
+impl PyReadonlyMapping for PyRipleyKResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(RIPLEY_K_MAPPING_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("radii", PyArray1::from_slice(py, &self.inner.radii))?;
+        d.set_item("k_hat", PyArray1::from_slice(py, &self.inner.k_hat))?;
+        d.set_item("k_theo", PyArray1::from_slice(py, &self.inner.k_theo))?;
+        d.set_item("correction", edge_correction_str(self.inner.correction))?;
+        d.set_item("intensity", self.inner.intensity)?;
+        d.set_item("n_points", self.inner.n_points)?;
+        d.set_item("window", rect_window_to_dict(py, self.inner.window)?)?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyRipleyKResult {
+    #[getter]
+    fn radii<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.radii)
+    }
+    #[getter]
+    fn k_hat<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.k_hat)
+    }
+    #[getter]
+    fn k_theo<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.k_theo)
+    }
+    #[getter]
+    fn correction(&self) -> &'static str {
+        edge_correction_str(self.inner.correction)
+    }
+    #[getter]
+    fn intensity(&self) -> f64 {
+        self.inner.intensity
+    }
+    #[getter]
+    fn n_points(&self) -> usize {
+        self.inner.n_points
+    }
+    #[getter]
+    fn window<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        rect_window_to_dict(py, self.inner.window)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "RipleyKResult(n_points={}, n_radii={}, correction='{}', intensity={:.4})",
+            self.inner.n_points,
+            self.inner.radii.len(),
+            edge_correction_str(self.inner.correction),
+            self.inner.intensity,
+        )
+    }
+}
+
+const RIPLEY_L_MAPPING_KEYS: &[&str] = &[
+    "radii",
+    "l_hat",
+    "l_centered",
+    "k_hat",
+    "correction",
+    "intensity",
+    "n_points",
+    "window",
+];
+
+/// Frozen Besag's $L(r)$ result handle returned by `ripley_l`.
+#[pyclass(frozen, mapping, name = "RipleyLResult", module = "statoxide.spatial")]
+struct PyRipleyLResult {
+    inner: RipleyLResult,
+}
+
+impl PyReadonlyMapping for PyRipleyLResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(RIPLEY_L_MAPPING_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("radii", PyArray1::from_slice(py, &self.inner.radii))?;
+        d.set_item("l_hat", PyArray1::from_slice(py, &self.inner.l_hat))?;
+        d.set_item(
+            "l_centered",
+            PyArray1::from_slice(py, &self.inner.l_centered),
+        )?;
+        d.set_item("k_hat", PyArray1::from_slice(py, &self.inner.k_hat))?;
+        d.set_item("correction", edge_correction_str(self.inner.correction))?;
+        d.set_item("intensity", self.inner.intensity)?;
+        d.set_item("n_points", self.inner.n_points)?;
+        d.set_item("window", rect_window_to_dict(py, self.inner.window)?)?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyRipleyLResult {
+    #[getter]
+    fn radii<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.radii)
+    }
+    #[getter]
+    fn l_hat<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.l_hat)
+    }
+    #[getter]
+    fn l_centered<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.l_centered)
+    }
+    #[getter]
+    fn k_hat<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.k_hat)
+    }
+    #[getter]
+    fn correction(&self) -> &'static str {
+        edge_correction_str(self.inner.correction)
+    }
+    #[getter]
+    fn intensity(&self) -> f64 {
+        self.inner.intensity
+    }
+    #[getter]
+    fn n_points(&self) -> usize {
+        self.inner.n_points
+    }
+    #[getter]
+    fn window<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        rect_window_to_dict(py, self.inner.window)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "RipleyLResult(n_points={}, n_radii={}, correction='{}', intensity={:.4})",
+            self.inner.n_points,
+            self.inner.radii.len(),
+            edge_correction_str(self.inner.correction),
+            self.inner.intensity,
+        )
+    }
+}
+
+const PAIR_CORRELATION_MAPPING_KEYS: &[&str] = &[
+    "radii",
+    "g_hat",
+    "g_theo",
+    "bandwidth",
+    "correction",
+    "intensity",
+    "n_points",
+    "window",
+];
+
+/// Frozen kernel pair-correlation function $g(r)$ result handle returned by `pair_correlation_g`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "PairCorrelationResult",
+    module = "statoxide.spatial"
+)]
+struct PyPairCorrelationResult {
+    inner: PairCorrelationResult,
+}
+
+impl PyReadonlyMapping for PyPairCorrelationResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(PAIR_CORRELATION_MAPPING_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("radii", PyArray1::from_slice(py, &self.inner.radii))?;
+        d.set_item("g_hat", PyArray1::from_slice(py, &self.inner.g_hat))?;
+        d.set_item("g_theo", PyArray1::from_slice(py, &self.inner.g_theo))?;
+        d.set_item("bandwidth", self.inner.bandwidth)?;
+        d.set_item("correction", edge_correction_str(self.inner.correction))?;
+        d.set_item("intensity", self.inner.intensity)?;
+        d.set_item("n_points", self.inner.n_points)?;
+        d.set_item("window", rect_window_to_dict(py, self.inner.window)?)?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyPairCorrelationResult {
+    #[getter]
+    fn radii<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.radii)
+    }
+    #[getter]
+    fn g_hat<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.g_hat)
+    }
+    #[getter]
+    fn g_theo<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.g_theo)
+    }
+    #[getter]
+    fn bandwidth(&self) -> f64 {
+        self.inner.bandwidth
+    }
+    #[getter]
+    fn correction(&self) -> &'static str {
+        edge_correction_str(self.inner.correction)
+    }
+    #[getter]
+    fn intensity(&self) -> f64 {
+        self.inner.intensity
+    }
+    #[getter]
+    fn n_points(&self) -> usize {
+        self.inner.n_points
+    }
+    #[getter]
+    fn window<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        rect_window_to_dict(py, self.inner.window)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PairCorrelationResult(n_points={}, n_radii={}, bandwidth={:.4}, correction='{}')",
+            self.inner.n_points,
+            self.inner.radii.len(),
+            self.inner.bandwidth,
+            edge_correction_str(self.inner.correction),
+        )
+    }
+}
+
+const CSR_ENVELOPE_MAPPING_KEYS: &[&str] = &[
+    "radii",
+    "observed",
+    "theoretical",
+    "sim_mean",
+    "pointwise_lower",
+    "pointwise_upper",
+    "global_lower",
+    "global_upper",
+    "mad_test",
+    "dclf_test",
+    "n_sim",
+    "rank",
+    "summary",
+];
+
+/// Frozen Complete Spatial Randomness (CSR) Monte Carlo envelope result handle returned by `csr_envelope`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "CsrEnvelopeResult",
+    module = "statoxide.spatial"
+)]
+struct PyCsrEnvelopeResult {
+    inner: CsrEnvelopeResult,
+}
+
+impl PyReadonlyMapping for PyCsrEnvelopeResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(CSR_ENVELOPE_MAPPING_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("radii", PyArray1::from_slice(py, &self.inner.radii))?;
+        d.set_item("observed", PyArray1::from_slice(py, &self.inner.observed))?;
+        d.set_item(
+            "theoretical",
+            PyArray1::from_slice(py, &self.inner.theoretical),
+        )?;
+        d.set_item("sim_mean", PyArray1::from_slice(py, &self.inner.sim_mean))?;
+        d.set_item(
+            "pointwise_lower",
+            PyArray1::from_slice(py, &self.inner.pointwise_lower),
+        )?;
+        d.set_item(
+            "pointwise_upper",
+            PyArray1::from_slice(py, &self.inner.pointwise_upper),
+        )?;
+        d.set_item(
+            "global_lower",
+            PyArray1::from_slice(py, &self.inner.global_lower),
+        )?;
+        d.set_item(
+            "global_upper",
+            PyArray1::from_slice(py, &self.inner.global_upper),
+        )?;
+        d.set_item(
+            "mad_test",
+            hypothesis_test_to_dict(py, self.inner.mad_test.clone())?,
+        )?;
+        d.set_item(
+            "dclf_test",
+            hypothesis_test_to_dict(py, self.inner.dclf_test.clone())?,
+        )?;
+        d.set_item("n_sim", self.inner.n_sim)?;
+        d.set_item("rank", self.inner.rank)?;
+        d.set_item("summary", csr_summary_str(self.inner.summary))?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyCsrEnvelopeResult {
+    #[getter]
+    fn radii<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.radii)
+    }
+    #[getter]
+    fn observed<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.observed)
+    }
+    #[getter]
+    fn theoretical<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.theoretical)
+    }
+    #[getter]
+    fn sim_mean<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.sim_mean)
+    }
+    #[getter]
+    fn pointwise_lower<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.pointwise_lower)
+    }
+    #[getter]
+    fn pointwise_upper<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.pointwise_upper)
+    }
+    #[getter]
+    fn global_lower<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.global_lower)
+    }
+    #[getter]
+    fn global_upper<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.global_upper)
+    }
+    #[getter]
+    fn mad_test<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        hypothesis_test_to_dict(py, self.inner.mad_test.clone())
+    }
+    #[getter]
+    fn dclf_test<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        hypothesis_test_to_dict(py, self.inner.dclf_test.clone())
+    }
+    #[getter]
+    fn n_sim(&self) -> usize {
+        self.inner.n_sim
+    }
+    #[getter]
+    fn rank(&self) -> usize {
+        self.inner.rank
+    }
+    #[getter]
+    fn summary(&self) -> &'static str {
+        csr_summary_str(self.inner.summary)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "CsrEnvelopeResult(summary='{}', n_sim={}, rank={}, mad_p={:.4}, dclf_p={:.4})",
+            csr_summary_str(self.inner.summary),
+            self.inner.n_sim,
+            self.inner.rank,
+            self.inner.mad_test.p_value,
+            self.inner.dclf_test.p_value,
+        )
+    }
+}
+
+/// Estimate Ripley's $K(r)$ function for a 2D spatial point pattern (`isotropic`, `translation`,
+/// `border`, or `none` edge correction).
+#[pyfunction]
+#[pyo3(signature = (coords, radii, window = None, *, correction = "isotropic"))]
+fn ripley_k(
+    py: Python<'_>,
+    coords: &Bound<'_, PyAny>,
+    radii: &Bound<'_, PyAny>,
+    window: Option<&Bound<'_, PyAny>>,
+    correction: &str,
+) -> PyResult<PyRipleyKResult> {
+    let c_mat = extract_design_2d_no_bool(coords, "coords")?;
+    let c_ref = c_mat.as_mat_ref()?;
+    let r_arr = extract_array1_f64_no_bool(radii, "radii")?;
+    let r_slice = r_arr.as_slice()?;
+    let win = extract_rect_window(window, c_ref)?;
+    let corr = parse_edge_correction(correction)?;
+    let inner = py
+        .detach(|| core_ripley_k(c_ref, &win, r_slice, corr))
+        .map_err(so_err_to_py)?;
+    Ok(PyRipleyKResult { inner })
+}
+
+/// Estimate Besag's variance-stabilized $L(r)$ and centered $L(r) - r$ for a 2D spatial point pattern.
+#[pyfunction]
+#[pyo3(signature = (coords, radii, window = None, *, correction = "isotropic"))]
+fn ripley_l(
+    py: Python<'_>,
+    coords: &Bound<'_, PyAny>,
+    radii: &Bound<'_, PyAny>,
+    window: Option<&Bound<'_, PyAny>>,
+    correction: &str,
+) -> PyResult<PyRipleyLResult> {
+    let c_mat = extract_design_2d_no_bool(coords, "coords")?;
+    let c_ref = c_mat.as_mat_ref()?;
+    let r_arr = extract_array1_f64_no_bool(radii, "radii")?;
+    let r_slice = r_arr.as_slice()?;
+    let win = extract_rect_window(window, c_ref)?;
+    let corr = parse_edge_correction(correction)?;
+    let inner = py
+        .detach(|| core_ripley_l(c_ref, &win, r_slice, corr))
+        .map_err(so_err_to_py)?;
+    Ok(PyRipleyLResult { inner })
+}
+
+/// Estimate the Epanechnikov kernel pair-correlation function $g(r)$ (`divisor = "d"` with exact
+/// origin reflection-mass correction so $\mathbb{E}[\hat{g}(r)] \equiv 1$ under CSR).
+#[pyfunction]
+#[pyo3(signature = (coords, radii, window = None, *, correction = "isotropic", bandwidth = None))]
+fn pair_correlation_g(
+    py: Python<'_>,
+    coords: &Bound<'_, PyAny>,
+    radii: &Bound<'_, PyAny>,
+    window: Option<&Bound<'_, PyAny>>,
+    correction: &str,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] bandwidth: Option<f64>,
+) -> PyResult<PyPairCorrelationResult> {
+    let c_mat = extract_design_2d_no_bool(coords, "coords")?;
+    let c_ref = c_mat.as_mat_ref()?;
+    let r_arr = extract_array1_f64_no_bool(radii, "radii")?;
+    let r_slice = r_arr.as_slice()?;
+    let win = extract_rect_window(window, c_ref)?;
+    let corr = parse_edge_correction(correction)?;
+    let inner = py
+        .detach(|| core_pair_correlation_g(c_ref, &win, r_slice, corr, bandwidth))
+        .map_err(so_err_to_py)?;
+    Ok(PyPairCorrelationResult { inner })
+}
+
+/// Compute deterministic Rayon-parallel CSR pointwise & simultaneous global envelopes plus
+/// exact Monte Carlo MAD and DCLF goodness-of-fit tests.
+#[pyfunction]
+#[pyo3(signature = (
+    coords,
+    radii,
+    window = None,
+    *,
+    n_sim = 99,
+    rank = 1,
+    summary = "centered_l",
+    correction = "isotropic",
+    process = "binomial_fixed_n",
+    bandwidth = None,
+    use_theoretical_mean = false,
+    seed = 42,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full CsrEnvelopeConfig hyperparameters for CSR envelope testing"
+)]
+fn csr_envelope(
+    py: Python<'_>,
+    coords: &Bound<'_, PyAny>,
+    radii: &Bound<'_, PyAny>,
+    window: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_sim: usize,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] rank: usize,
+    summary: &str,
+    correction: &str,
+    process: &str,
+    #[pyo3(from_py_with = extract_opt_f64_no_bool_py)] bandwidth: Option<f64>,
+    #[pyo3(from_py_with = extract_strict_bool_py)] use_theoretical_mean: bool,
+    #[pyo3(from_py_with = extract_u64_no_bool_py)] seed: u64,
+) -> PyResult<PyCsrEnvelopeResult> {
+    let c_mat = extract_design_2d_no_bool(coords, "coords")?;
+    let c_ref = c_mat.as_mat_ref()?;
+    let r_arr = extract_array1_f64_no_bool(radii, "radii")?;
+    let r_slice = r_arr.as_slice()?;
+    let win = extract_rect_window(window, c_ref)?;
+    let cfg = CsrEnvelopeConfig::default()
+        .with_n_sim(n_sim)
+        .with_rank(rank)
+        .with_summary(parse_csr_summary(summary)?)
+        .with_correction(parse_edge_correction(correction)?)
+        .with_process(parse_csr_process(process)?)
+        .with_bandwidth(bandwidth)
+        .with_use_theoretical_mean(use_theoretical_mean)
+        .with_seed(seed);
+    let inner = py
+        .detach(|| core_csr_envelope(c_ref, &win, r_slice, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyCsrEnvelopeResult { inner })
+}
+
+// ============================================================================
 // Submodule registration
 // ============================================================================
 
@@ -7519,6 +8345,11 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyTriangularMesh2d>()?;
     sub.add_class::<PyFemSpdeResult>()?;
     sub.add_class::<PySpdePosteriorResult>()?;
+    // Track 4 Slice 4D-1: 2D Spatial Point Processes
+    sub.add_class::<PyRipleyKResult>()?;
+    sub.add_class::<PyRipleyLResult>()?;
+    sub.add_class::<PyPairCorrelationResult>()?;
+    sub.add_class::<PyCsrEnvelopeResult>()?;
 
     sub.add_function(wrap_pyfunction!(spatial_log_det, &sub)?)?;
     sub.add_function(wrap_pyfunction!(moran_i, &sub)?)?;
@@ -7550,6 +8381,11 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(fit_ordinary_kriging, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_universal_kriging, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_fem_spde, &sub)?)?;
+    // Track 4 Slice 4D-1: 2D Spatial Point Processes
+    sub.add_function(wrap_pyfunction!(ripley_k, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(ripley_l, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(pair_correlation_g, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(csr_envelope, &sub)?)?;
 
     parent.add_submodule(&sub)?;
     Ok(())

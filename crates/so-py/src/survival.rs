@@ -10,8 +10,11 @@
 
 use std::sync::Arc;
 
-use numpy::{PyArray1, PyArray2};
-use pyo3::exceptions::PyValueError;
+use numpy::{
+    PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
+    PyUntypedArrayMethods,
+};
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyIterator, PyList};
 use so_core::{ColumnView, MissingPolicy, ModelColumn, SoError, Table};
@@ -22,25 +25,32 @@ use so_survival::{
     CoxTimeVarying, CoxTimeVaryingFit, CoxZphResult, CoxnetConfig, CoxnetModel, CureLatency,
     CvCoxnetConfig, CvCoxnetResult, FineGrayConfig, FineGrayFit, FineGrayModel, FlemingHarrington,
     FlemingHarringtonFit, FrailtyDist, KaplanMeier, KaplanMeierFit, KmCiMethod, LogRankTestResult,
-    LogRankWeight, MixtureCureConfig, MixtureCureFit, MixtureCureModel, NelsonAalen,
-    NelsonAalenFit, RandomSurvivalForest, RmstResult, RoystonParmarConfig, RoystonParmarFit,
-    RoystonParmarModel, RoystonParmarScale, RsfConfig, RsfSampleMode, RsfSplitRule, RsfSplitSearch,
-    SharedFrailtyConfig, SharedFrailtyCox, SharedFrailtyFit, StratumBaseline, SurvCalibMethod,
-    SurvivalCalibrationResult, TieMethod, TurnbullConfig, TurnbullFit, TurnbullNpmle, ZphTransform,
-    cv_coxnet as core_cv_coxnet, survival_calibration as core_survival_calibration,
+    LogRankWeight, McfResult, MixtureCureConfig, MixtureCureFit, MixtureCureModel, MultiStateAjFit,
+    MultiStateCoxConfig, MultiStateCoxFit, MultiStateEpisode, MultiStateModel,
+    MultiStateRmstResult, NelsonAalen, NelsonAalenFit, RandomSurvivalForest, RecurrentConfig,
+    RecurrentEventFit, RecurrentEventModel, RecurrentMethod, RmstResult, RoystonParmarConfig,
+    RoystonParmarFit, RoystonParmarModel, RoystonParmarScale, RsfConfig, RsfSampleMode,
+    RsfSplitRule, RsfSplitSearch, SharedFrailtyConfig, SharedFrailtyCox, SharedFrailtyFit,
+    StateOccupationResult, StratumBaseline, SurvCalibMethod, SurvivalCalibrationResult, TieMethod,
+    TransitionCovariateMode, TransitionCoxEntry, TransitionGraph, TurnbullConfig, TurnbullFit,
+    TurnbullNpmle, ZphTransform, cv_coxnet as core_cv_coxnet, mcf_ghosh_lin as core_mcf_ghosh_lin,
+    mcf_nelson_aalen as core_mcf_nelson_aalen, survival_calibration as core_survival_calibration,
 };
 
 use crate::arrow_bridge::extract_table;
 use crate::numpy_bridge::{
     Array1F64, Array2F64, extract_bool_vec, extract_design_2d, extract_usize_vec,
-    is_tabular_object, mat_to_pyarray2, vec_f64_to_pyarray1, vec_usize_to_pyarray1,
+    is_tabular_object, mat_to_pyarray2, vec_f64_to_pyarray1, vec_mat_to_pyarray3,
+    vec_usize_to_pyarray1, vec_vec_f64_to_pyarray2,
 };
 use crate::result_common::{
     ParsedVcovOverride, PyReadonlyMapping, PyRichFit, PySummaryTable, compute_confint_matrix,
-    extract_f64_no_bool_py, extract_opt_f64_no_bool_py, extract_opt_usize_no_bool,
-    extract_opt_usize_no_bool_py, extract_u64_no_bool_py, extract_usize_no_bool_py,
-    mapping_contains, mapping_get, mapping_getitem, mapping_items, mapping_iter, mapping_keys,
-    mapping_len, mapping_values, parse_opt_missing_policy, predictor_only_encoding,
+    extract_array1_f64_no_bool, extract_design_2d_no_bool, extract_f64_no_bool_py,
+    extract_f64_vec_no_bool, extract_opt_f64_no_bool_py, extract_opt_usize_no_bool,
+    extract_opt_usize_no_bool_py, extract_strict_bool_py, extract_u64_no_bool_py,
+    extract_usize_no_bool_py, extract_usize_vec_no_bool, is_py_or_np_bool, mapping_contains,
+    mapping_get, mapping_getitem, mapping_items, mapping_iter, mapping_keys, mapping_len,
+    mapping_values, parse_opt_missing_policy, predictor_only_encoding, reject_bool_sequence,
     weight_kind_label,
 };
 use crate::{
@@ -5680,6 +5690,1383 @@ fn survival_calibration(
 }
 
 // ============================================================================
+// Track 4 Slice 4D-1: Multi-State Survival (Aalen–Johansen & Markov Cox),
+// Recurrent Event Regression (AG / PWP-TT / PWP-GT / WLW), and
+// Mean Cumulative Function (Lawless–Nadeau & Ghosh–Lin)
+// ============================================================================
+
+fn parse_transition_covariate_mode(name: &str) -> PyResult<TransitionCovariateMode> {
+    match name.to_ascii_lowercase().as_str() {
+        "transition_specific" | "transition-specific" | "specific" => {
+            Ok(TransitionCovariateMode::TransitionSpecific)
+        }
+        "shared" | "common" => Ok(TransitionCovariateMode::Shared),
+        other => Err(PyValueError::new_err(format!(
+            "invalid transition covariate mode `{other}` (expected 'transition_specific' or 'shared')"
+        ))),
+    }
+}
+
+fn transition_covariate_mode_str(mode: TransitionCovariateMode) -> &'static str {
+    match mode {
+        TransitionCovariateMode::TransitionSpecific => "transition_specific",
+        TransitionCovariateMode::Shared => "shared",
+    }
+}
+
+fn parse_recurrent_method(name: &str) -> PyResult<RecurrentMethod> {
+    match name.to_ascii_lowercase().as_str() {
+        "andersen_gill" | "andersen-gill" | "ag" => Ok(RecurrentMethod::AndersenGill),
+        "pwp_total_time" | "pwp-total-time" | "pwp_tt" | "pwp-tt" => {
+            Ok(RecurrentMethod::PwpTotalTime)
+        }
+        "pwp_gap_time" | "pwp-gap-time" | "pwp_gt" | "pwp-gt" => Ok(RecurrentMethod::PwpGapTime),
+        "wlw_marginal" | "wlw-marginal" | "wlw" => Ok(RecurrentMethod::WlwMarginal),
+        other => Err(PyValueError::new_err(format!(
+            "invalid recurrent event method `{other}` (expected 'andersen_gill', 'pwp_total_time', 'pwp_gap_time', or 'wlw_marginal')"
+        ))),
+    }
+}
+
+fn recurrent_method_str(method: RecurrentMethod) -> &'static str {
+    match method {
+        RecurrentMethod::AndersenGill => "andersen_gill",
+        RecurrentMethod::PwpTotalTime => "pwp_total_time",
+        RecurrentMethod::PwpGapTime => "pwp_gap_time",
+        RecurrentMethod::WlwMarginal => "wlw_marginal",
+    }
+}
+
+/// Extract optional destination state vector (`None` / `-1` / `NaN` = right-censored).
+fn extract_to_state_vec(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Option<usize>>> {
+    reject_bool_sequence(obj, "to_state")?;
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, i64>>() {
+        let mut out = Vec::with_capacity(arr.len());
+        for &v in arr.as_array() {
+            if v == -1 {
+                out.push(None);
+            } else if v < 0 {
+                return Err(PyValueError::new_err(format!(
+                    "`to_state` requires non-negative state indices or -1/None for censored, got {v}"
+                )));
+            } else {
+                out.push(Some(usize::try_from(v).map_err(|_| {
+                    PyValueError::new_err(format!("`to_state` value {v} exceeds usize::MAX"))
+                })?));
+            }
+        }
+        return Ok(out);
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, i32>>() {
+        let mut out = Vec::with_capacity(arr.len());
+        for &v in arr.as_array() {
+            if v == -1 {
+                out.push(None);
+            } else if v < 0 {
+                return Err(PyValueError::new_err(format!(
+                    "`to_state` requires non-negative state indices or -1/None for censored, got {v}"
+                )));
+            } else {
+                out.push(Some(v as usize));
+            }
+        }
+        return Ok(out);
+    }
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, f64>>() {
+        let mut out = Vec::with_capacity(arr.len());
+        for &v in arr.as_array() {
+            if v.is_nan() {
+                out.push(None);
+            } else if !v.is_finite() || v < 0.0 || v.fract() != 0.0 {
+                return Err(PyValueError::new_err(format!(
+                    "`to_state` float array requires non-negative integer values or NaN, got {v}"
+                )));
+            } else {
+                out.push(Some(v as usize));
+            }
+        }
+        return Ok(out);
+    }
+    let iter = obj.try_iter().map_err(|_| {
+        PyTypeError::new_err("`to_state` must be a 1D sequence of non-negative ints or None/-1")
+    })?;
+    let mut out = Vec::new();
+    for item in iter {
+        let elem = item?;
+        if elem.is_none() {
+            out.push(None);
+        } else if is_py_or_np_bool(&elem) {
+            return Err(PyTypeError::new_err(
+                "`to_state` elements must be int or None, not bool",
+            ));
+        } else if let Ok(v) = elem.extract::<i64>() {
+            if v == -1 {
+                out.push(None);
+            } else if v < 0 {
+                return Err(PyValueError::new_err(format!(
+                    "`to_state` requires non-negative state indices or -1/None for censored, got {v}"
+                )));
+            } else {
+                out.push(Some(usize::try_from(v).map_err(|_| {
+                    PyValueError::new_err(format!("`to_state` value {v} exceeds usize::MAX"))
+                })?));
+            }
+        } else if let Ok(f) = elem.extract::<f64>() {
+            if f.is_nan() {
+                out.push(None);
+            } else {
+                return Err(PyTypeError::new_err(format!(
+                    "`to_state` elements must be non-negative int or None, got {f}"
+                )));
+            }
+        } else {
+            return Err(PyTypeError::new_err(
+                "`to_state` elements must be non-negative int or None",
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn extract_transition_graph(
+    n_states: usize,
+    transitions: &Bound<'_, PyAny>,
+    state_names: Option<Vec<String>>,
+) -> PyResult<TransitionGraph> {
+    let mut graph = if let Ok(preset) = transitions.extract::<String>() {
+        match preset.to_ascii_lowercase().as_str() {
+            "illness_death" | "illness-death" => {
+                if n_states != 3 {
+                    return Err(PyValueError::new_err(format!(
+                        "preset 'illness_death' requires n_states=3, got {n_states}"
+                    )));
+                }
+                TransitionGraph::illness_death(false)
+            }
+            "illness_death_reversible" | "illness-death-reversible" => {
+                if n_states != 3 {
+                    return Err(PyValueError::new_err(format!(
+                        "preset 'illness_death_reversible' requires n_states=3, got {n_states}"
+                    )));
+                }
+                TransitionGraph::illness_death(true)
+            }
+            "complete" => TransitionGraph::complete(n_states).map_err(so_err_to_py)?,
+            "competing_risks" | "competing-risks" => {
+                if n_states < 2 {
+                    return Err(PyValueError::new_err(format!(
+                        "preset 'competing_risks' requires n_states >= 2, got {n_states}"
+                    )));
+                }
+                TransitionGraph::competing_risks(n_states - 1).map_err(so_err_to_py)?
+            }
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "invalid transitions preset `{other}` (expected sequence of (from, to) pairs or 'illness_death', 'illness_death_reversible', 'complete', 'competing_risks')"
+                )));
+            }
+        }
+    } else {
+        reject_bool_sequence(transitions, "transitions")?;
+        let mut edges = Vec::new();
+        if let Ok(arr2) = transitions.extract::<PyReadonlyArray2<'_, i64>>() {
+            let shape = arr2.shape();
+            if shape[1] != 2 {
+                return Err(PyValueError::new_err(format!(
+                    "`transitions` 2D array must have shape (m, 2), got ({}, {})",
+                    shape[0], shape[1]
+                )));
+            }
+            let view = arr2.as_array();
+            for r in 0..shape[0] {
+                let u = usize::try_from(view[(r, 0)]).map_err(|_| {
+                    PyValueError::new_err("`transitions` requires non-negative state indices")
+                })?;
+                let v = usize::try_from(view[(r, 1)]).map_err(|_| {
+                    PyValueError::new_err("`transitions` requires non-negative state indices")
+                })?;
+                edges.push((u, v));
+            }
+        } else {
+            let iter = transitions.try_iter().map_err(|_| {
+                PyTypeError::new_err(
+                    "`transitions` must be a sequence of (from_state, to_state) pairs or preset string",
+                )
+            })?;
+            for (idx, item) in iter.enumerate() {
+                let elem = item?;
+                let pair = extract_usize_vec_no_bool(&elem, &format!("transitions[{idx}]"))?;
+                if pair.len() != 2 {
+                    return Err(PyValueError::new_err(format!(
+                        "`transitions[{idx}]` must be a (from_state, to_state) pair, got length {}",
+                        pair.len()
+                    )));
+                }
+                edges.push((pair[0], pair[1]));
+            }
+        }
+        TransitionGraph::new(n_states, &edges).map_err(so_err_to_py)?
+    };
+    if let Some(names) = state_names {
+        graph = graph.with_state_names(names).map_err(so_err_to_py)?;
+    }
+    Ok(graph)
+}
+
+fn build_multistate_episodes(
+    subject_id: &Bound<'_, PyAny>,
+    start: &Bound<'_, PyAny>,
+    stop: &Bound<'_, PyAny>,
+    from_state: &Bound<'_, PyAny>,
+    to_state: &Bound<'_, PyAny>,
+    weights: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Vec<MultiStateEpisode>> {
+    let sids = extract_usize_vec_no_bool(subject_id, "subject_id")?;
+    let starts = extract_f64_vec_no_bool(start, "start")?;
+    let stops = extract_f64_vec_no_bool(stop, "stop")?;
+    let froms = extract_usize_vec_no_bool(from_state, "from_state")?;
+    let tos = extract_to_state_vec(to_state)?;
+    let n = sids.len();
+    if starts.len() != n || stops.len() != n || froms.len() != n || tos.len() != n {
+        return Err(PyValueError::new_err(format!(
+            "multistate episode arrays must have equal length (subject_id={}, start={}, stop={}, from_state={}, to_state={})",
+            n,
+            starts.len(),
+            stops.len(),
+            froms.len(),
+            tos.len(),
+        )));
+    }
+    let ws = match weights {
+        Some(obj) if !obj.is_none() => {
+            let v = extract_f64_vec_no_bool(obj, "weights")?;
+            if v.len() != n {
+                return Err(PyValueError::new_err(format!(
+                    "`weights` length ({}) must match episode count ({n})",
+                    v.len()
+                )));
+            }
+            Some(v)
+        }
+        _ => None,
+    };
+    let mut eps = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut ep = MultiStateEpisode::new(sids[i], starts[i], stops[i], froms[i], tos[i]);
+        if let Some(ref wv) = ws {
+            ep = ep.with_weight(wv[i]);
+        }
+        eps.push(ep);
+    }
+    Ok(eps)
+}
+
+fn vec_mat_to_pyarray3_shaped<'py>(
+    py: Python<'py>,
+    mats: &[Mat<f64>],
+    nrows: usize,
+    ncols: usize,
+) -> PyResult<Bound<'py, PyArray3<f64>>> {
+    if mats.is_empty() {
+        return PyArray1::from_vec(py, Vec::<f64>::new()).reshape([0, nrows, ncols]);
+    }
+    vec_mat_to_pyarray3(py, mats)
+}
+
+fn vec_vec_f64_to_pyarray2_shaped<'py>(
+    py: Python<'py>,
+    rows: &[Vec<f64>],
+    ncols: usize,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    if rows.is_empty() {
+        return PyArray1::from_vec(py, Vec::<f64>::new()).reshape([0, ncols]);
+    }
+    vec_vec_f64_to_pyarray2(py, rows)
+}
+
+fn state_occupation_to_dict<'py>(
+    py: Python<'py>,
+    res: StateOccupationResult,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("time", res.time)?;
+    d.set_item("probs", vec_f64_to_pyarray1(py, res.probs))?;
+    d.set_item("cov", mat_to_pyarray2(py, res.cov.as_ref())?)?;
+    d.set_item("std_errors", vec_f64_to_pyarray1(py, res.std_errors))?;
+    Ok(d)
+}
+
+fn multistate_rmst_to_dict<'py>(
+    py: Python<'py>,
+    res: MultiStateRmstResult,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("start_time", res.start_time)?;
+    d.set_item("tau", res.tau)?;
+    d.set_item("rmst", mat_to_pyarray2(py, res.rmst.as_ref())?)?;
+    d.set_item("variance", mat_to_pyarray2(py, res.variance.as_ref())?)?;
+    d.set_item("std_errors", mat_to_pyarray2(py, res.std_errors.as_ref())?)?;
+    d.set_item("ci_lower", mat_to_pyarray2(py, res.ci_lower.as_ref())?)?;
+    d.set_item("ci_upper", mat_to_pyarray2(py, res.ci_upper.as_ref())?)?;
+    d.set_item("alpha", res.alpha)?;
+    Ok(d)
+}
+
+const MULTISTATE_AJ_MAPPING_KEYS: &[&str] = &[
+    "n_states",
+    "start_time",
+    "timeline",
+    "transition_probs",
+    "cov_matrices",
+    "std_errors",
+    "cum_hazards",
+    "d_hazards",
+    "n_at_risk",
+    "n_transitions",
+];
+
+/// Frozen non-parametric matrix-product Aalen–Johansen multi-state handle returned by `fit_multistate_aj`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "MultiStateAjResult",
+    module = "statoxide.survival"
+)]
+struct PyMultiStateAjResult {
+    fit: MultiStateAjFit,
+}
+
+impl PyReadonlyMapping for PyMultiStateAjResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(MULTISTATE_AJ_MAPPING_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let s = self.fit.n_states;
+        let s2 = s * s;
+        let d = PyDict::new(py);
+        d.set_item("n_states", s)?;
+        d.set_item("start_time", self.fit.start_time)?;
+        d.set_item("timeline", PyArray1::from_slice(py, &self.fit.timeline))?;
+        d.set_item(
+            "transition_probs",
+            vec_mat_to_pyarray3_shaped(py, &self.fit.transition_probs, s, s)?,
+        )?;
+        d.set_item(
+            "cov_matrices",
+            vec_mat_to_pyarray3_shaped(py, &self.fit.cov_matrices, s2, s2)?,
+        )?;
+        d.set_item(
+            "std_errors",
+            vec_mat_to_pyarray3_shaped(py, &self.fit.std_errors, s, s)?,
+        )?;
+        d.set_item(
+            "cum_hazards",
+            vec_mat_to_pyarray3_shaped(py, &self.fit.cum_hazards, s, s)?,
+        )?;
+        d.set_item(
+            "d_hazards",
+            vec_mat_to_pyarray3_shaped(py, &self.fit.d_hazards, s, s)?,
+        )?;
+        d.set_item(
+            "n_at_risk",
+            vec_vec_f64_to_pyarray2_shaped(py, &self.fit.n_at_risk, s)?,
+        )?;
+        d.set_item(
+            "n_transitions",
+            vec_mat_to_pyarray3_shaped(py, &self.fit.n_transitions, s, s)?,
+        )?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyMultiStateAjResult {
+    #[getter]
+    fn n_states(&self) -> usize {
+        self.fit.n_states
+    }
+    #[getter]
+    fn start_time(&self) -> f64 {
+        self.fit.start_time
+    }
+    #[getter]
+    fn timeline<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.timeline)
+    }
+    #[getter]
+    fn transition_probs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        let s = self.fit.n_states;
+        vec_mat_to_pyarray3_shaped(py, &self.fit.transition_probs, s, s)
+    }
+    #[getter]
+    fn cov_matrices<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        let s2 = self.fit.n_states * self.fit.n_states;
+        vec_mat_to_pyarray3_shaped(py, &self.fit.cov_matrices, s2, s2)
+    }
+    #[getter]
+    fn std_errors<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        let s = self.fit.n_states;
+        vec_mat_to_pyarray3_shaped(py, &self.fit.std_errors, s, s)
+    }
+    #[getter]
+    fn cum_hazards<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        let s = self.fit.n_states;
+        vec_mat_to_pyarray3_shaped(py, &self.fit.cum_hazards, s, s)
+    }
+    #[getter]
+    fn d_hazards<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        let s = self.fit.n_states;
+        vec_mat_to_pyarray3_shaped(py, &self.fit.d_hazards, s, s)
+    }
+    #[getter]
+    fn n_at_risk<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        vec_vec_f64_to_pyarray2_shaped(py, &self.fit.n_at_risk, self.fit.n_states)
+    }
+    #[getter]
+    fn n_transitions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        let s = self.fit.n_states;
+        vec_mat_to_pyarray3_shaped(py, &self.fit.n_transitions, s, s)
+    }
+
+    /// Evaluate the right-continuous transition probability matrix $\hat{P}(s, t)$.
+    #[pyo3(signature = (t))]
+    fn transition_prob_at<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] t: f64,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let m = self.fit.transition_prob_at(t);
+        mat_to_pyarray2(py, m.as_ref())
+    }
+
+    /// Evaluate the pointwise Greenwood standard error matrix at time `t`.
+    #[pyo3(signature = (t))]
+    fn std_error_at<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] t: f64,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let m = self.fit.std_error_at(t);
+        mat_to_pyarray2(py, m.as_ref())
+    }
+
+    /// Evaluate the full $S^2 \times S^2$ Greenwood covariance matrix $V(t)$ at time `t`.
+    #[pyo3(signature = (t))]
+    fn cov_at<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] t: f64,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let m = self.fit.cov_at(t);
+        mat_to_pyarray2(py, m.as_ref())
+    }
+
+    /// Compute state occupation probabilities $\hat{\pi}(t)$ and exact Greenwood covariance.
+    #[pyo3(signature = (initial_probs, t))]
+    fn state_occupation<'py>(
+        &self,
+        py: Python<'py>,
+        initial_probs: &Bound<'py, PyAny>,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] t: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let init_arr = extract_array1_f64_no_bool(initial_probs, "initial_probs")?;
+        let init_s = init_arr.as_slice()?;
+        let fit = &self.fit;
+        let res = py
+            .detach(|| fit.state_occupation(init_s, t))
+            .map_err(so_err_to_py)?;
+        state_occupation_to_dict(py, res)
+    }
+
+    /// Compute Restricted Mean Time in State $\operatorname{RMST}_{ih}(s, \tau)$ with exact Greenwood SEs.
+    #[pyo3(signature = (tau, alpha = 0.05))]
+    fn rmst<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] tau: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let fit = &self.fit;
+        let res = py.detach(|| fit.rmst(tau, alpha)).map_err(so_err_to_py)?;
+        multistate_rmst_to_dict(py, res)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "MultiStateAjResult(n_states={}, start_time={:.4}, n_times={})",
+            self.fit.n_states,
+            self.fit.start_time,
+            self.fit.timeline.len(),
+        )
+    }
+}
+
+/// Fit a general-graph non-parametric matrix-product Aalen–Johansen multi-state model.
+#[pyfunction]
+#[pyo3(signature = (
+    subject_id,
+    start,
+    stop,
+    from_state,
+    to_state,
+    n_states,
+    transitions,
+    start_time = 0.0,
+    weights = None,
+    state_names = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches MultiStateEpisode columns, TransitionGraph specification, and landmark time"
+)]
+fn fit_multistate_aj(
+    py: Python<'_>,
+    subject_id: &Bound<'_, PyAny>,
+    start: &Bound<'_, PyAny>,
+    stop: &Bound<'_, PyAny>,
+    from_state: &Bound<'_, PyAny>,
+    to_state: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_states: usize,
+    transitions: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] start_time: f64,
+    weights: Option<&Bound<'_, PyAny>>,
+    state_names: Option<Vec<String>>,
+) -> PyResult<PyMultiStateAjResult> {
+    let eps = build_multistate_episodes(subject_id, start, stop, from_state, to_state, weights)?;
+    let graph = extract_transition_graph(n_states, transitions, state_names)?;
+    let fit = py
+        .detach(|| MultiStateModel::fit_aalen_johansen(&eps, &graph, start_time))
+        .map_err(so_err_to_py)?;
+    Ok(PyMultiStateAjResult { fit })
+}
+
+fn transition_cox_entry_to_dict<'py>(
+    py: Python<'py>,
+    entry: &TransitionCoxEntry,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("from_state", entry.from_state)?;
+    d.set_item("to_state", entry.to_state)?;
+    d.set_item("transition_id", entry.transition_id)?;
+    d.set_item("n_events", entry.n_events)?;
+    d.set_item("n_at_risk_episodes", entry.n_at_risk_episodes)?;
+    match &entry.fit {
+        Some(f) => d.set_item("fit", cox_tv_fit_to_dict(py, f.clone())?)?,
+        None => d.set_item("fit", py.None())?,
+    }
+    Ok(d)
+}
+
+const MULTISTATE_COX_MAPPING_KEYS: &[&str] = &[
+    "n_states",
+    "mode",
+    "n_covariates",
+    "state_names",
+    "allowed_transitions",
+    "shared_fit",
+    "transitions",
+];
+
+/// Frozen Markov Cox multi-state regression handle returned by `fit_multistate_cox`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "MultiStateCoxResult",
+    module = "statoxide.survival"
+)]
+struct PyMultiStateCoxResult {
+    fit: MultiStateCoxFit,
+}
+
+impl PyReadonlyMapping for PyMultiStateCoxResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(MULTISTATE_COX_MAPPING_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("n_states", self.fit.graph.n_states)?;
+        d.set_item("mode", transition_covariate_mode_str(self.fit.mode))?;
+        d.set_item("n_covariates", self.fit.n_covariates)?;
+        d.set_item("state_names", self.fit.graph.state_names.clone())?;
+        d.set_item("allowed_transitions", self.fit.graph.transitions())?;
+        match &self.fit.shared_fit {
+            Some(sf) => d.set_item("shared_fit", cox_tv_fit_to_dict(py, sf.clone())?)?,
+            None => d.set_item("shared_fit", py.None())?,
+        }
+        let trans_list = PyList::empty(py);
+        for entry in &self.fit.transitions {
+            trans_list.append(transition_cox_entry_to_dict(py, entry)?)?;
+        }
+        d.set_item("transitions", trans_list)?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyMultiStateCoxResult {
+    #[getter]
+    fn n_states(&self) -> usize {
+        self.fit.graph.n_states
+    }
+    #[getter]
+    fn mode(&self) -> &'static str {
+        transition_covariate_mode_str(self.fit.mode)
+    }
+    #[getter]
+    fn n_covariates(&self) -> usize {
+        self.fit.n_covariates
+    }
+    #[getter]
+    fn state_names(&self) -> Option<Vec<String>> {
+        self.fit.graph.state_names.clone()
+    }
+    #[getter]
+    fn allowed_transitions(&self) -> Vec<(usize, usize)> {
+        self.fit.graph.transitions()
+    }
+    #[getter]
+    fn shared_fit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.fit.shared_fit {
+            Some(sf) => Ok(cox_tv_fit_to_dict(py, sf.clone())?.into_any()),
+            None => Ok(py.None().into_bound(py)),
+        }
+    }
+    #[getter]
+    fn transitions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let trans_list = PyList::empty(py);
+        for entry in &self.fit.transitions {
+            trans_list.append(transition_cox_entry_to_dict(py, entry)?)?;
+        }
+        Ok(trans_list)
+    }
+
+    /// Predict the subject-specific Markov transition probability matrix $\hat{P}(s, t \mid x_{\mathrm{new}})$.
+    #[pyo3(signature = (x_new, s, t))]
+    fn predict_transition_probs<'py>(
+        &self,
+        py: Python<'py>,
+        x_new: &Bound<'py, PyAny>,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] s: f64,
+        #[pyo3(from_py_with = extract_f64_no_bool_py)] t: f64,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let xh = extract_array1_f64_no_bool(x_new, "x_new")?;
+        let xs = xh.as_slice()?;
+        let fit = &self.fit;
+        let mat = py
+            .detach(|| fit.predict_transition_probs(xs, s, t))
+            .map_err(so_err_to_py)?;
+        mat_to_pyarray2(py, mat.as_ref())
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "MultiStateCoxResult(n_states={}, mode='{}', n_transitions={}, n_covariates={})",
+            self.fit.graph.n_states,
+            transition_covariate_mode_str(self.fit.mode),
+            self.fit.transitions.len(),
+            self.fit.n_covariates,
+        )
+    }
+}
+
+/// Fit a Markov Cox multi-state regression model (`transition_specific` or `shared` covariates).
+#[pyfunction]
+#[pyo3(signature = (
+    subject_id,
+    start,
+    stop,
+    from_state,
+    to_state,
+    x,
+    n_states,
+    transitions,
+    mode = "transition_specific",
+    ties = "efron",
+    weights = None,
+    alpha = 0.05,
+    l1_ratio = 0.0,
+    penalizer = 0.0,
+    max_iter = 100,
+    tol = 1e-9,
+    feature_names = None,
+    state_names = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches MultiStateCoxConfig and CoxConfig hyperparameters"
+)]
+fn fit_multistate_cox(
+    py: Python<'_>,
+    subject_id: &Bound<'_, PyAny>,
+    start: &Bound<'_, PyAny>,
+    stop: &Bound<'_, PyAny>,
+    from_state: &Bound<'_, PyAny>,
+    to_state: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] n_states: usize,
+    transitions: &Bound<'_, PyAny>,
+    mode: &str,
+    ties: &str,
+    weights: Option<&Bound<'_, PyAny>>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] l1_ratio: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] penalizer: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    feature_names: Option<Vec<String>>,
+    state_names: Option<Vec<String>>,
+) -> PyResult<PyMultiStateCoxResult> {
+    let eps = build_multistate_episodes(subject_id, start, stop, from_state, to_state, weights)?;
+    let xh = extract_design_2d_no_bool(x, "x")?;
+    let xref = xh.as_mat_ref()?;
+    let graph = extract_transition_graph(n_states, transitions, state_names)?;
+    let cox_cfg = CoxConfig {
+        tie_method: parse_tie_method(ties)?,
+        penalizer,
+        l1_ratio,
+        robust: true,
+        max_iter,
+        tol,
+        alpha,
+        col_names: feature_names,
+        ..CoxConfig::default()
+    };
+    let cfg = MultiStateCoxConfig::default()
+        .with_mode(parse_transition_covariate_mode(mode)?)
+        .with_cox(cox_cfg);
+    let fit = py
+        .detach(|| MultiStateModel::fit_cox(&eps, xref, &graph, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyMultiStateCoxResult { fit })
+}
+
+const RECURRENT_EVENT_MAPPING_KEYS: &[&str] = &[
+    "method",
+    "coef",
+    "hazard_ratios",
+    "se",
+    "naive_se",
+    "vcov",
+    "naive_vcov",
+    "z_stats",
+    "p_values",
+    "conf_int",
+    "log_likelihood",
+    "null_log_likelihood",
+    "wald_test",
+    "baseline_hazards",
+    "feature_names",
+    "n_subjects",
+    "n_intervals",
+    "n_events",
+    "n_strata",
+    "converged",
+    "iterations",
+    "alpha",
+];
+
+/// Frozen recurrent-event Cox regression handle returned by `fit_recurrent_events`.
+#[pyclass(
+    frozen,
+    mapping,
+    name = "RecurrentEventResult",
+    module = "statoxide.survival"
+)]
+struct PyRecurrentEventResult {
+    fit: RecurrentEventFit,
+}
+
+impl PyReadonlyMapping for PyRecurrentEventResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(RECURRENT_EVENT_MAPPING_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let naive_se = diag_se_from_mat(&self.fit.naive_vcov);
+        let d = PyDict::new(py);
+        d.set_item("method", recurrent_method_str(self.fit.method))?;
+        d.set_item("coef", PyArray1::from_slice(py, &self.fit.coefficients))?;
+        d.set_item(
+            "hazard_ratios",
+            PyArray1::from_slice(py, &self.fit.hazard_ratios),
+        )?;
+        d.set_item("se", PyArray1::from_slice(py, &self.fit.std_errors))?;
+        d.set_item("naive_se", vec_f64_to_pyarray1(py, naive_se))?;
+        d.set_item("vcov", mat_to_pyarray2(py, self.fit.vcov.as_ref())?)?;
+        d.set_item(
+            "naive_vcov",
+            mat_to_pyarray2(py, self.fit.naive_vcov.as_ref())?,
+        )?;
+        d.set_item("z_stats", PyArray1::from_slice(py, &self.fit.z_values))?;
+        d.set_item("p_values", PyArray1::from_slice(py, &self.fit.p_values))?;
+        d.set_item("conf_int", conf_ints_to_pylist(py, &self.fit.conf_int)?)?;
+        d.set_item("log_likelihood", self.fit.log_partial_likelihood)?;
+        d.set_item("null_log_likelihood", self.fit.null_log_partial_likelihood)?;
+        d.set_item(
+            "wald_test",
+            hypothesis_test_to_dict(py, self.fit.wald_test.clone())?,
+        )?;
+        d.set_item(
+            "baseline_hazards",
+            baselines_to_pylist(py, &self.fit.baseline_hazards)?,
+        )?;
+        d.set_item("feature_names", self.fit.col_names.clone())?;
+        d.set_item("n_subjects", self.fit.n_subjects)?;
+        d.set_item("n_intervals", self.fit.n_intervals)?;
+        d.set_item("n_events", self.fit.n_events)?;
+        d.set_item("n_strata", self.fit.n_strata)?;
+        d.set_item("converged", self.fit.converged)?;
+        d.set_item("iterations", self.fit.iterations)?;
+        d.set_item("alpha", self.fit.alpha)?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyRecurrentEventResult {
+    #[getter]
+    fn method(&self) -> &'static str {
+        recurrent_method_str(self.fit.method)
+    }
+    #[getter]
+    fn coef<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.coefficients)
+    }
+    #[getter]
+    fn hazard_ratios<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.hazard_ratios)
+    }
+    #[getter]
+    fn se<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.std_errors)
+    }
+    #[getter]
+    fn naive_se<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vec_f64_to_pyarray1(py, diag_se_from_mat(&self.fit.naive_vcov))
+    }
+    #[getter]
+    fn vcov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.vcov.as_ref())
+    }
+    #[getter]
+    fn naive_vcov<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        mat_to_pyarray2(py, self.fit.naive_vcov.as_ref())
+    }
+    #[getter]
+    fn z_stats<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.z_values)
+    }
+    #[getter]
+    fn p_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.fit.p_values)
+    }
+    #[getter]
+    fn conf_int<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        conf_ints_to_pylist(py, &self.fit.conf_int)
+    }
+    #[getter]
+    fn log_likelihood(&self) -> f64 {
+        self.fit.log_partial_likelihood
+    }
+    #[getter]
+    fn null_log_likelihood(&self) -> f64 {
+        self.fit.null_log_partial_likelihood
+    }
+    #[getter]
+    fn wald_test<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        hypothesis_test_to_dict(py, self.fit.wald_test.clone())
+    }
+    #[getter]
+    fn baseline_hazards<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        baselines_to_pylist(py, &self.fit.baseline_hazards)
+    }
+    #[getter]
+    fn feature_names(&self) -> Vec<String> {
+        self.fit.col_names.clone()
+    }
+    #[getter]
+    fn n_subjects(&self) -> usize {
+        self.fit.n_subjects
+    }
+    #[getter]
+    fn n_intervals(&self) -> usize {
+        self.fit.n_intervals
+    }
+    #[getter]
+    fn n_events(&self) -> usize {
+        self.fit.n_events
+    }
+    #[getter]
+    fn n_strata(&self) -> usize {
+        self.fit.n_strata
+    }
+    #[getter]
+    fn converged(&self) -> bool {
+        self.fit.converged
+    }
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.fit.iterations
+    }
+    #[getter]
+    fn alpha(&self) -> f64 {
+        self.fit.alpha
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "RecurrentEventResult(method='{}', n_subjects={}, n_events={}, n_strata={}, converged={})",
+            recurrent_method_str(self.fit.method),
+            self.fit.n_subjects,
+            self.fit.n_events,
+            self.fit.n_strata,
+            self.fit.converged,
+        )
+    }
+}
+
+/// Fit a recurrent-event Cox regression model (`andersen_gill`, `pwp_total_time`,
+/// `pwp_gap_time`, or `wlw_marginal`) with subject-clustered Lin–Wei sandwich variance.
+#[pyfunction]
+#[pyo3(signature = (
+    subject_id,
+    start,
+    stop,
+    event,
+    x,
+    method = "andersen_gill",
+    max_order = None,
+    stratum_specific_coefs = false,
+    ties = "efron",
+    weights = None,
+    weight_type = None,
+    alpha = 0.05,
+    l1_ratio = 0.0,
+    penalizer = 0.0,
+    max_iter = 100,
+    tol = 1e-9,
+    feature_names = None,
+))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches full RecurrentConfig and CoxConfig hyperparameters"
+)]
+fn fit_recurrent_events(
+    py: Python<'_>,
+    subject_id: &Bound<'_, PyAny>,
+    start: &Bound<'_, PyAny>,
+    stop: &Bound<'_, PyAny>,
+    event: &Bound<'_, PyAny>,
+    x: &Bound<'_, PyAny>,
+    method: &str,
+    #[pyo3(from_py_with = extract_opt_usize_no_bool_py)] max_order: Option<usize>,
+    #[pyo3(from_py_with = extract_strict_bool_py)] stratum_specific_coefs: bool,
+    ties: &str,
+    weights: Option<&Bound<'_, PyAny>>,
+    weight_type: Option<&str>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] l1_ratio: f64,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] penalizer: f64,
+    #[pyo3(from_py_with = extract_usize_no_bool_py)] max_iter: usize,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] tol: f64,
+    feature_names: Option<Vec<String>>,
+) -> PyResult<PyRecurrentEventResult> {
+    let sids = extract_usize_vec_no_bool(subject_id, "subject_id")?;
+    let sh = extract_array1_f64_no_bool(start, "start")?;
+    let eh = extract_array1_f64_no_bool(stop, "stop")?;
+    let ss = sh.as_slice()?;
+    let es = eh.as_slice()?;
+    let ev = extract_bool_vec(event)?;
+    let xh = extract_design_2d_no_bool(x, "x")?;
+    let xref = xh.as_mat_ref()?;
+    let typed_weights = extract_opt_typed_weights(weights, weight_type, None)?;
+    let cox_cfg = CoxConfig {
+        tie_method: parse_tie_method(ties)?,
+        weights: typed_weights,
+        penalizer,
+        l1_ratio,
+        robust: true,
+        max_iter,
+        tol,
+        alpha,
+        col_names: feature_names,
+        ..CoxConfig::default()
+    };
+    let cfg = RecurrentConfig::new(parse_recurrent_method(method)?)
+        .with_cox(cox_cfg)
+        .with_max_order(max_order)
+        .with_stratum_specific_coefs(stratum_specific_coefs);
+    let fit = py
+        .detach(|| RecurrentEventModel::fit(xref, &sids, ss, es, &ev, &cfg))
+        .map_err(so_err_to_py)?;
+    Ok(PyRecurrentEventResult { fit })
+}
+
+const MCF_MAPPING_KEYS: &[&str] = &[
+    "timeline",
+    "mcf",
+    "variance",
+    "std_error",
+    "ci_lower",
+    "ci_upper",
+    "n_at_risk",
+    "n_events",
+    "n_terminal_events",
+    "terminal_survival",
+    "alpha",
+    "n_subjects",
+];
+
+/// Frozen Mean Cumulative Function (MCF) handle returned by `mcf_nelson_aalen` and `mcf_ghosh_lin`.
+#[pyclass(frozen, mapping, name = "McfResult", module = "statoxide.survival")]
+struct PyMcfResult {
+    inner: McfResult,
+}
+
+impl PyReadonlyMapping for PyMcfResult {
+    fn mapping_keys(&self) -> Option<&'static [&'static str]> {
+        Some(MCF_MAPPING_KEYS)
+    }
+
+    fn mapping_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("timeline", PyArray1::from_slice(py, &self.inner.timeline))?;
+        d.set_item("mcf", PyArray1::from_slice(py, &self.inner.mcf))?;
+        d.set_item("variance", PyArray1::from_slice(py, &self.inner.variance))?;
+        d.set_item("std_error", PyArray1::from_slice(py, &self.inner.std_error))?;
+        d.set_item("ci_lower", PyArray1::from_slice(py, &self.inner.ci_lower))?;
+        d.set_item("ci_upper", PyArray1::from_slice(py, &self.inner.ci_upper))?;
+        d.set_item("n_at_risk", PyArray1::from_slice(py, &self.inner.n_at_risk))?;
+        d.set_item("n_events", PyArray1::from_slice(py, &self.inner.n_events))?;
+        match &self.inner.n_terminal_events {
+            Some(v) => d.set_item("n_terminal_events", PyArray1::from_slice(py, v))?,
+            None => d.set_item("n_terminal_events", py.None())?,
+        }
+        match &self.inner.terminal_survival {
+            Some(v) => d.set_item("terminal_survival", PyArray1::from_slice(py, v))?,
+            None => d.set_item("terminal_survival", py.None())?,
+        }
+        d.set_item("alpha", self.inner.alpha)?;
+        d.set_item("n_subjects", self.inner.n_subjects)?;
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyMcfResult {
+    #[getter]
+    fn timeline<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.timeline)
+    }
+    #[getter]
+    fn mcf<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.mcf)
+    }
+    #[getter]
+    fn variance<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.variance)
+    }
+    #[getter]
+    fn std_error<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.std_error)
+    }
+    #[getter]
+    fn ci_lower<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.ci_lower)
+    }
+    #[getter]
+    fn ci_upper<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.ci_upper)
+    }
+    #[getter]
+    fn n_at_risk<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.n_at_risk)
+    }
+    #[getter]
+    fn n_events<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        PyArray1::from_slice(py, &self.inner.n_events)
+    }
+    #[getter]
+    fn n_terminal_events<'py>(&self, py: Python<'py>) -> Bound<'py, PyAny> {
+        match &self.inner.n_terminal_events {
+            Some(v) => PyArray1::from_slice(py, v).into_any(),
+            None => py.None().into_bound(py),
+        }
+    }
+    #[getter]
+    fn terminal_survival<'py>(&self, py: Python<'py>) -> Bound<'py, PyAny> {
+        match &self.inner.terminal_survival {
+            Some(v) => PyArray1::from_slice(py, v).into_any(),
+            None => py.None().into_bound(py),
+        }
+    }
+    #[getter]
+    fn alpha(&self) -> f64 {
+        self.inner.alpha
+    }
+    #[getter]
+    fn n_subjects(&self) -> usize {
+        self.inner.n_subjects
+    }
+
+    /// Evaluate the right-continuous step-function MCF $\hat{M}(t)$ at time `t`.
+    #[pyo3(signature = (t))]
+    fn mcf_at(&self, #[pyo3(from_py_with = extract_f64_no_bool_py)] t: f64) -> f64 {
+        self.inner.mcf_at(t)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.mapping_dict(py)
+    }
+
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_getitem(self, py, key)
+    }
+
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        mapping_contains(self, py, key)
+    }
+
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        mapping_len(self, py)
+    }
+
+    fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {
+        mapping_iter(self, py)
+    }
+
+    fn keys<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_keys(self, py)
+    }
+
+    fn values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_values(self, py)
+    }
+
+    fn items<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        mapping_items(self, py)
+    }
+
+    #[pyo3(signature = (key, default = None))]
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &Bound<'py, PyAny>,
+        default: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        mapping_get(self, py, key, default.as_ref())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "McfResult(n_subjects={}, n_times={}, terminal_aware={})",
+            self.inner.n_subjects,
+            self.inner.timeline.len(),
+            self.inner.n_terminal_events.is_some(),
+        )
+    }
+}
+
+/// Estimate the Nelson–Aalen Mean Cumulative Function (MCF) with Lawless & Nadeau (1995) variance.
+#[pyfunction]
+#[pyo3(signature = (subject_id, start, stop, event, alpha = 0.05))]
+fn mcf_nelson_aalen(
+    py: Python<'_>,
+    subject_id: &Bound<'_, PyAny>,
+    start: &Bound<'_, PyAny>,
+    stop: &Bound<'_, PyAny>,
+    event: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+) -> PyResult<PyMcfResult> {
+    let sids = extract_usize_vec_no_bool(subject_id, "subject_id")?;
+    let sh = extract_array1_f64_no_bool(start, "start")?;
+    let eh = extract_array1_f64_no_bool(stop, "stop")?;
+    let ss = sh.as_slice()?;
+    let es = eh.as_slice()?;
+    let ev = extract_bool_vec(event)?;
+    let inner = py
+        .detach(|| core_mcf_nelson_aalen(&sids, ss, es, &ev, alpha))
+        .map_err(so_err_to_py)?;
+    Ok(PyMcfResult { inner })
+}
+
+/// Estimate the Ghosh & Lin (2000) Mean Cumulative Function (MCF) with competing terminal event.
+#[pyfunction]
+#[pyo3(signature = (followup, terminal_event, recurrent_times, alpha = 0.05))]
+fn mcf_ghosh_lin(
+    py: Python<'_>,
+    followup: &Bound<'_, PyAny>,
+    terminal_event: &Bound<'_, PyAny>,
+    recurrent_times: &Bound<'_, PyAny>,
+    #[pyo3(from_py_with = extract_f64_no_bool_py)] alpha: f64,
+) -> PyResult<PyMcfResult> {
+    let fh = extract_array1_f64_no_bool(followup, "followup")?;
+    let fs = fh.as_slice()?;
+    let term_ev = extract_bool_vec(terminal_event)?;
+    let iter = recurrent_times.try_iter().map_err(|_| {
+        PyTypeError::new_err(
+            "`recurrent_times` must be a sequence of 1D float sequences (one per subject)",
+        )
+    })?;
+    let mut rec_vecs = Vec::new();
+    for (idx, item) in iter.enumerate() {
+        let elem = item?;
+        rec_vecs.push(extract_f64_vec_no_bool(
+            &elem,
+            &format!("recurrent_times[{idx}]"),
+        )?);
+    }
+    let inner = py
+        .detach(|| core_mcf_ghosh_lin(fs, &term_ev, &rec_vecs, alpha))
+        .map_err(so_err_to_py)?;
+    Ok(PyMcfResult { inner })
+}
+
+// ============================================================================
 // Submodule registration
 // ============================================================================
 
@@ -5697,6 +7084,11 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_class::<PyAalenResult>()?;
     sub.add_class::<PyTurnbullResult>()?;
     sub.add_class::<PySurvivalCalibrationResult>()?;
+    // Track 4 Slice 4D-1: Multi-state, recurrent events & MCF
+    sub.add_class::<PyMultiStateAjResult>()?;
+    sub.add_class::<PyMultiStateCoxResult>()?;
+    sub.add_class::<PyRecurrentEventResult>()?;
+    sub.add_class::<PyMcfResult>()?;
     // Non-parametric estimators & K-sample tests
     sub.add_function(wrap_pyfunction!(kaplan_meier, &sub)?)?;
     sub.add_function(wrap_pyfunction!(kaplan_meier_life_table, &sub)?)?;
@@ -5732,6 +7124,12 @@ pub(crate) fn register(py: Python<'_>, parent: &Bound<'_, PyModule>) -> PyResult
     sub.add_function(wrap_pyfunction!(fit_aalen_additive, &sub)?)?;
     sub.add_function(wrap_pyfunction!(fit_turnbull, &sub)?)?;
     sub.add_function(wrap_pyfunction!(survival_calibration, &sub)?)?;
+    // Track 4 Slice 4D-1: Multi-state, recurrent events & MCF
+    sub.add_function(wrap_pyfunction!(fit_multistate_aj, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_multistate_cox, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(fit_recurrent_events, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(mcf_nelson_aalen, &sub)?)?;
+    sub.add_function(wrap_pyfunction!(mcf_ghosh_lin, &sub)?)?;
 
     parent.add_submodule(&sub)?;
     py.import("sys")?

@@ -6,11 +6,15 @@ use so_linalg::{
     Mat, MatRef, mat_ref_col_major, mat_ref_row_major, mat_to_row_major, max_asymmetry,
 };
 use so_multivar::{
-    DifType, EvtMethod, GaussianMixture, GevFit, GmmConfig, GmmCovType, GpdFit, ItemType,
-    MirtConfig, MirtModel, Pca, PcaConfig, RandomizedPca, SemConfig, SemEstimator, SemMissing,
-    SemModel, SemModelSpec, bivariate_normal_cdf, fit_fiml, fit_wlsmv, ledoit_wolf_cov, lr_dif,
-    mantel_haenszel_dif, polychoric_corr, polychoric_matrix, polychoric_matrix_from_mat,
-    polyserial_corr, tetrachoric_corr,
+    CorrespondenceAnalysis, DifType, EvtMethod, GaussianMixture, GevFit, GmmConfig, GmmCovType,
+    GpdFit, IlrBasis, ItemType, LcaConfig, LcaModel, LpaConfig, LpaCovProfile, LpaModel, McaMethod,
+    Mds, MdsConfig, MdsMethod, MdsTieHandling, MirtConfig, MirtModel, Pca, PcaConfig,
+    RandomizedPca, SemConfig, SemEstimator, SemMissing, SemModel, SemModelSpec, aitchison_center,
+    aitchison_distance, alr, bivariate_normal_cdf, closure, clr,
+    compositional_predictor_regression, compositional_regression, fit_fiml, fit_wlsmv, ilr,
+    ilr_basis_matrix, inv_alr, inv_clr, inv_ilr, ledoit_wolf_cov, lr_dif, mantel_haenszel_dif,
+    polychoric_corr, polychoric_matrix, polychoric_matrix_from_mat, polyserial_corr,
+    replace_zeros_multiplicative, tetrachoric_corr, variation_matrix,
 };
 
 use crate::harness::{BenchCaseResult, RunConfig, run_case};
@@ -752,9 +756,479 @@ fn bench_wave_c4_multivar_coverage(cfg: &RunConfig) -> Result<Option<BenchCaseRe
     )
 }
 
+fn make_coda_fixture(n: usize, d: usize, seed: u64) -> (Mat<f64>, Mat<f64>, Vec<f64>) {
+    let mut rng = SoRng::seed(seed);
+    let raw = Mat::from_fn(n, d, |_, _| 0.5 + 3.0 * rng.next_f64());
+    let x_cov = Mat::from_fn(n, 3, |_, _| rng.standard_normal());
+    let y_real: Vec<f64> = (0..n)
+        .map(|i| 1.2 + 0.8 * (raw[(i, 0)] / raw[(i, 1)]).ln() + 0.3 * rng.standard_normal())
+        .collect();
+    (raw, x_cov, y_real)
+}
+
+fn run_coda_pipeline(
+    comp: MatRef<'_, f64>,
+    x_cov: MatRef<'_, f64>,
+    y_real: &[f64],
+) -> Result<f64, String> {
+    let d = comp.ncols();
+    let cl = closure(comp, 1.0).map_err(|e| e.to_string())?;
+    let dl = vec![1e-3; d];
+    let rep = replace_zeros_multiplicative(cl.as_ref(), &dl, 1.0).map_err(|e| e.to_string())?;
+    let c = clr(rep.as_ref()).map_err(|e| e.to_string())?;
+    let _ic = inv_clr(c.as_ref(), 1.0).map_err(|e| e.to_string())?;
+    let a = alr(rep.as_ref(), None).map_err(|e| e.to_string())?;
+    let _ia = inv_alr(a.as_ref(), None, 1.0).map_err(|e| e.to_string())?;
+    let _psi = ilr_basis_matrix(d, &IlrBasis::Helmert).map_err(|e| e.to_string())?;
+    let il = ilr(rep.as_ref(), &IlrBasis::Helmert).map_err(|e| e.to_string())?;
+    let _iil = inv_ilr(il.as_ref(), &IlrBasis::Helmert, 1.0).map_err(|e| e.to_string())?;
+    let r0: Vec<f64> = (0..d).map(|j| rep[(0, j)]).collect();
+    let r1: Vec<f64> = (0..d).map(|j| rep[(1, j)]).collect();
+    let da = aitchison_distance(&r0, &r1).map_err(|e| e.to_string())?;
+    let cen = aitchison_center(rep.as_ref(), 1.0).map_err(|e| e.to_string())?;
+    let t_mat = variation_matrix(rep.as_ref()).map_err(|e| e.to_string())?;
+    let reg_y = compositional_regression(rep.as_ref(), x_cov, &IlrBasis::Helmert, 1.0)
+        .map_err(|e| e.to_string())?;
+    let _py = reg_y.predict(x_cov).map_err(|e| e.to_string())?;
+    let reg_x = compositional_predictor_regression(y_real, rep.as_ref(), &IlrBasis::Helmert)
+        .map_err(|e| e.to_string())?;
+    let _px = reg_x.predict(rep.as_ref()).map_err(|e| e.to_string())?;
+    if !da.is_finite()
+        || !cen[0].is_finite()
+        || !t_mat[(0, 1)].is_finite()
+        || !reg_y.r_squared_aitchison.is_finite()
+        || !reg_x.r_squared.is_finite()
+    {
+        return Err("coda pipeline produced non-finite result".to_owned());
+    }
+    Ok(reg_y.r_squared_aitchison + reg_x.r_squared)
+}
+
+fn bench_coda_suite_col_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, d) = if cfg.quick { (300, 6) } else { (1_500, 10) };
+    let (raw, x_cov, y_real) = make_coda_fixture(n, d, 901);
+    let col_buf = mat_to_col_major(raw.as_ref());
+    let x_col = mat_ref_col_major(&col_buf, n, d).map_err(|e| e.to_string())?;
+    let cov_buf = mat_to_col_major(x_cov.as_ref());
+    let cov_col = mat_ref_col_major(&cov_buf, n, 3).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "coda_suite_col_major",
+        warmup,
+        iters,
+        || {
+            let score =
+                run_coda_pipeline(black_box(x_col), black_box(cov_col), black_box(&y_real))?;
+            Ok(Some(score))
+        },
+    )
+}
+
+fn bench_coda_suite_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, d) = if cfg.quick { (300, 6) } else { (1_500, 10) };
+    let (raw, x_cov, y_real) = make_coda_fixture(n, d, 901);
+    let row_buf = mat_to_row_major(raw.as_ref());
+    let x_row = mat_ref_row_major(&row_buf, n, d).map_err(|e| e.to_string())?;
+    let cov_buf = mat_to_row_major(x_cov.as_ref());
+    let cov_row = mat_ref_row_major(&cov_buf, n, 3).map_err(|e| e.to_string())?;
+    let ref_score = run_coda_pipeline(raw.as_ref(), x_cov.as_ref(), &y_real)?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "coda_suite_row_major",
+        warmup,
+        iters,
+        || {
+            let score =
+                run_coda_pipeline(black_box(x_row), black_box(cov_row), black_box(&y_real))?;
+            let diff = (score - ref_score).abs();
+            if !diff.is_finite() || diff > 1e-11 {
+                return Err(format!(
+                    "coda_suite_row_major parity failed: diff={diff:.3e}"
+                ));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
+fn make_lca_lpa_fixtures(n: usize, seed: u64) -> (Mat<f64>, Vec<Vec<usize>>, Mat<f64>) {
+    let mut rng = SoRng::seed(seed);
+    let mut y_cat = Mat::<f64>::zeros(n, 4);
+    let mut rows_cat = Vec::with_capacity(n);
+    let mut x_cont = Mat::<f64>::zeros(n, 3);
+    for i in 0..n {
+        let cls = if i.is_multiple_of(2) { 0 } else { 1 };
+        let mut r = Vec::with_capacity(4);
+        for j in 0..4 {
+            let p_hi = if cls == 0 { 0.82 } else { 0.18 };
+            let c = if rng.next_f64() < p_hi { 0 } else { 1 };
+            y_cat[(i, j)] = c as f64;
+            r.push(c);
+        }
+        rows_cat.push(r);
+        let shift = if cls == 0 { -2.5 } else { 2.5 };
+        for j in 0..3 {
+            x_cont[(i, j)] = shift + 0.8 * rng.standard_normal();
+        }
+    }
+    (y_cat, rows_cat, x_cont)
+}
+
+fn bench_lca_lpa_col_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, n_boot) = if cfg.quick { (200, 5) } else { (600, 11) };
+    let (y_mat, y_rows, x_mat) = make_lca_lpa_fixtures(n, 902);
+    let y_buf = mat_to_col_major(y_mat.as_ref());
+    let y_col = mat_ref_col_major(&y_buf, n, 4).map_err(|e| e.to_string())?;
+    let x_buf = mat_to_col_major(x_mat.as_ref());
+    let x_col = mat_ref_col_major(&x_buf, n, 3).map_err(|e| e.to_string())?;
+    let lca_cfg = LcaConfig {
+        n_classes: 2,
+        n_init: 3,
+        max_iter: 100,
+        seed: 42,
+        ..LcaConfig::default()
+    };
+    let lpa_cfg = LpaConfig {
+        n_profiles: 2,
+        profile: LpaCovProfile::FreeFull,
+        n_init: 3,
+        max_iter: 100,
+        seed: 42,
+        ..LpaConfig::default()
+    };
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "lca_lpa_col_major",
+        warmup,
+        iters,
+        || {
+            let lca = LcaModel::fit(black_box(y_col), &lca_cfg).map_err(|e| e.to_string())?;
+            let _lca_c = LcaModel::fit_categories(&y_rows, &lca_cfg).map_err(|e| e.to_string())?;
+            let _lca_p = lca.predict(black_box(y_col)).map_err(|e| e.to_string())?;
+            let blrt_lca =
+                LcaModel::blrt(black_box(y_col), 1, n_boot, &lca_cfg).map_err(|e| e.to_string())?;
+            let lpa = LpaModel::fit(black_box(x_col), &lpa_cfg).map_err(|e| e.to_string())?;
+            let _lpa_p = lpa.predict(black_box(x_col)).map_err(|e| e.to_string())?;
+            let blrt_lpa =
+                LpaModel::blrt(black_box(x_col), 1, n_boot, &lpa_cfg).map_err(|e| e.to_string())?;
+            if !lca.pearson_chi2.is_finite()
+                || !lpa.bic.is_finite()
+                || !blrt_lca.p_value.is_finite()
+                || !blrt_lpa.p_value.is_finite()
+            {
+                return Err("lca_lpa_col_major non-finite output".to_owned());
+            }
+            Ok(Some(lca.entropy))
+        },
+    )
+}
+
+fn bench_lca_lpa_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 200 } else { 600 };
+    let (y_mat, _, x_mat) = make_lca_lpa_fixtures(n, 902);
+    let y_buf = mat_to_row_major(y_mat.as_ref());
+    let y_row = mat_ref_row_major(&y_buf, n, 4).map_err(|e| e.to_string())?;
+    let x_buf = mat_to_row_major(x_mat.as_ref());
+    let x_row = mat_ref_row_major(&x_buf, n, 3).map_err(|e| e.to_string())?;
+    let lca_cfg = LcaConfig {
+        n_classes: 2,
+        n_init: 3,
+        max_iter: 100,
+        seed: 42,
+        ..LcaConfig::default()
+    };
+    let lpa_cfg = LpaConfig {
+        n_profiles: 2,
+        profile: LpaCovProfile::FreeFull,
+        n_init: 3,
+        max_iter: 100,
+        seed: 42,
+        ..LpaConfig::default()
+    };
+    let ref_lca = LcaModel::fit(y_mat.as_ref(), &lca_cfg).map_err(|e| e.to_string())?;
+    let ref_lpa = LpaModel::fit(x_mat.as_ref(), &lpa_cfg).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "lca_lpa_row_major",
+        warmup,
+        iters,
+        || {
+            let lca = LcaModel::fit(black_box(y_row), &lca_cfg).map_err(|e| e.to_string())?;
+            let lpa = LpaModel::fit(black_box(x_row), &lpa_cfg).map_err(|e| e.to_string())?;
+            let diff = (lca.log_likelihood - ref_lca.log_likelihood)
+                .abs()
+                .max((lpa.log_likelihood - ref_lpa.log_likelihood).abs());
+            if !diff.is_finite() || diff > 1e-10 {
+                return Err(format!("lca_lpa_row_major parity failed: diff={diff:.3e}"));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
+fn make_ca_mca_fixtures(n_mca: usize, seed: u64) -> (Mat<f64>, Mat<f64>, Vec<Vec<usize>>) {
+    let mut rng = SoRng::seed(seed);
+    let ca_tbl = Mat::from_fn(8, 6, |i, j| {
+        let diag = if i == j { 35.0 } else { 5.0 };
+        diag + (15.0 * rng.next_f64()).round()
+    });
+    let mut mca_mat = Mat::<f64>::zeros(n_mca, 4);
+    let mut mca_rows = Vec::with_capacity(n_mca);
+    for i in 0..n_mca {
+        let c0 = i % 3;
+        let c1 = (i + (i / 5)) % 3;
+        let c2 = if rng.next_f64() < 0.7 {
+            c0
+        } else {
+            (c0 + 1) % 3
+        };
+        let c3 = i % 2;
+        mca_mat[(i, 0)] = c0 as f64;
+        mca_mat[(i, 1)] = c1 as f64;
+        mca_mat[(i, 2)] = c2 as f64;
+        mca_mat[(i, 3)] = c3 as f64;
+        mca_rows.push(vec![c0, c1, c2, c3]);
+    }
+    (ca_tbl, mca_mat, mca_rows)
+}
+
+fn bench_correspondence_ca_mca_col_major(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let n_mca = if cfg.quick { 200 } else { 1_000 };
+    let (ca_mat, mca_mat, mca_rows) = make_ca_mca_fixtures(n_mca, 903);
+    let ca_buf = mat_to_col_major(ca_mat.as_ref());
+    let ca_col = mat_ref_col_major(&ca_buf, 8, 6).map_err(|e| e.to_string())?;
+    let mca_buf = mat_to_col_major(mca_mat.as_ref());
+    let mca_col = mat_ref_col_major(&mca_buf, n_mca, 4).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "correspondence_ca_mca_col_major",
+        warmup,
+        iters,
+        || {
+            let ca = CorrespondenceAnalysis::fit_ca(black_box(ca_col), None)
+                .map_err(|e| e.to_string())?;
+            let _sr = ca
+                .project_supplementary_rows(black_box(ca_col))
+                .map_err(|e| e.to_string())?;
+            let _sc = ca
+                .project_supplementary_cols(black_box(ca_col))
+                .map_err(|e| e.to_string())?;
+            let mca_i =
+                CorrespondenceAnalysis::fit_mca(black_box(mca_col), Some(3), McaMethod::Indicator)
+                    .map_err(|e| e.to_string())?;
+            let mca_b =
+                CorrespondenceAnalysis::fit_mca(black_box(mca_col), Some(3), McaMethod::Burt)
+                    .map_err(|e| e.to_string())?;
+            let _mca_c = CorrespondenceAnalysis::fit_mca_categories(
+                &mca_rows,
+                Some(3),
+                McaMethod::Indicator,
+            )
+            .map_err(|e| e.to_string())?;
+            if !ca.total_inertia.is_finite()
+                || !mca_i.greenacre_total_inertia.is_finite()
+                || !mca_b.total_inertia.is_finite()
+            {
+                return Err("correspondence_ca_mca_col_major non-finite output".to_owned());
+            }
+            Ok(Some(ca.total_inertia))
+        },
+    )
+}
+
+fn bench_correspondence_ca_mca_row_major(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let n_mca = if cfg.quick { 200 } else { 1_000 };
+    let (ca_mat, mca_mat, _) = make_ca_mca_fixtures(n_mca, 903);
+    let ca_buf = mat_to_row_major(ca_mat.as_ref());
+    let ca_row = mat_ref_row_major(&ca_buf, 8, 6).map_err(|e| e.to_string())?;
+    let mca_buf = mat_to_row_major(mca_mat.as_ref());
+    let mca_row = mat_ref_row_major(&mca_buf, n_mca, 4).map_err(|e| e.to_string())?;
+    let ref_ca =
+        CorrespondenceAnalysis::fit_ca(ca_mat.as_ref(), None).map_err(|e| e.to_string())?;
+    let ref_mca = CorrespondenceAnalysis::fit_mca(mca_mat.as_ref(), Some(3), McaMethod::Indicator)
+        .map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "correspondence_ca_mca_row_major",
+        warmup,
+        iters,
+        || {
+            let ca = CorrespondenceAnalysis::fit_ca(black_box(ca_row), None)
+                .map_err(|e| e.to_string())?;
+            let mca =
+                CorrespondenceAnalysis::fit_mca(black_box(mca_row), Some(3), McaMethod::Indicator)
+                    .map_err(|e| e.to_string())?;
+            let diff = (ca.total_inertia - ref_ca.total_inertia)
+                .abs()
+                .max((mca.greenacre_total_inertia - ref_mca.greenacre_total_inertia).abs());
+            if !diff.is_finite() || diff > 1e-12 {
+                return Err(format!(
+                    "correspondence_ca_mca_row_major parity failed: diff={diff:.3e}"
+                ));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
+fn make_mds_fixture(n: usize, seed: u64) -> (Mat<f64>, Mat<f64>) {
+    let mut rng = SoRng::seed(seed);
+    let pts = Mat::from_fn(n, 2, |_, _| 2.0 * rng.standard_normal());
+    let mut dissim = Mat::<f64>::zeros(n, n);
+    let mut weights = Mat::<f64>::zeros(n, n);
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let dx = pts[(i, 0)] - pts[(j, 0)];
+            let dy = pts[(i, 1)] - pts[(j, 1)];
+            let d = (dx * dx + dy * dy).sqrt();
+            let warped = d + 0.15 * d * d;
+            dissim[(i, j)] = warped;
+            dissim[(j, i)] = warped;
+            let w = 1.0 + ((i + j) % 3) as f64;
+            weights[(i, j)] = w;
+            weights[(j, i)] = w;
+        }
+    }
+    (dissim, weights)
+}
+
+fn bench_mds_classical_smacof_col_major(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 25 } else { 55 };
+    let (d_mat, w_mat) = make_mds_fixture(n, 904);
+    let d_buf = mat_to_col_major(d_mat.as_ref());
+    let d_col = mat_ref_col_major(&d_buf, n, n).map_err(|e| e.to_string())?;
+    let w_buf = mat_to_col_major(w_mat.as_ref());
+    let w_col = mat_ref_col_major(&w_buf, n, n).map_err(|e| e.to_string())?;
+    let cfg_cl = MdsConfig {
+        n_components: 2,
+        method: MdsMethod::Classical,
+        ..MdsConfig::default()
+    };
+    let cfg_m = MdsConfig {
+        n_components: 2,
+        method: MdsMethod::MetricSmacof,
+        max_iter: 100,
+        tol: 1e-6,
+        ..MdsConfig::default()
+    };
+    let cfg_nm_p = MdsConfig {
+        n_components: 2,
+        method: MdsMethod::NonMetricSmacof,
+        tie_handling: MdsTieHandling::Primary,
+        max_iter: 100,
+        tol: 1e-6,
+        ..MdsConfig::default()
+    };
+    let cfg_nm_s = MdsConfig {
+        tie_handling: MdsTieHandling::Secondary,
+        ..cfg_nm_p.clone()
+    };
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (2, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "mds_classical_smacof_col_major",
+        warmup,
+        iters,
+        || {
+            let f_cl = Mds::fit(black_box(d_col), &cfg_cl).map_err(|e| e.to_string())?;
+            let f_mw = Mds::fit_weighted(black_box(d_col), Some(black_box(w_col)), &cfg_m)
+                .map_err(|e| e.to_string())?;
+            let f_nmp = Mds::fit(black_box(d_col), &cfg_nm_p).map_err(|e| e.to_string())?;
+            let f_nms = Mds::fit(black_box(d_col), &cfg_nm_s).map_err(|e| e.to_string())?;
+            if !f_cl.stress_1.is_finite()
+                || !f_mw.stress_1.is_finite()
+                || !f_nmp.stress_1.is_finite()
+                || !f_nms.stress_1.is_finite()
+                || f_nmp.stress_1 > 0.15
+            {
+                return Err(format!(
+                    "mds_classical_smacof_col_major failed: nm_stress={:.4}",
+                    f_nmp.stress_1
+                ));
+            }
+            Ok(Some(f_nmp.stress_1))
+        },
+    )
+}
+
+fn bench_mds_classical_smacof_row_major(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 25 } else { 55 };
+    let (d_mat, w_mat) = make_mds_fixture(n, 904);
+    let d_buf = mat_to_row_major(d_mat.as_ref());
+    let d_row = mat_ref_row_major(&d_buf, n, n).map_err(|e| e.to_string())?;
+    let w_buf = mat_to_row_major(w_mat.as_ref());
+    let w_row = mat_ref_row_major(&w_buf, n, n).map_err(|e| e.to_string())?;
+    let cfg_nm = MdsConfig {
+        n_components: 2,
+        method: MdsMethod::NonMetricSmacof,
+        tie_handling: MdsTieHandling::Primary,
+        max_iter: 100,
+        tol: 1e-6,
+        ..MdsConfig::default()
+    };
+    let ref_fit = Mds::fit_weighted(d_mat.as_ref(), Some(w_mat.as_ref()), &cfg_nm)
+        .map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (2, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "mds_classical_smacof_row_major",
+        warmup,
+        iters,
+        || {
+            let fit = Mds::fit_weighted(black_box(d_row), Some(black_box(w_row)), &cfg_nm)
+                .map_err(|e| e.to_string())?;
+            let diff = (fit.stress_1 - ref_fit.stress_1).abs();
+            if !diff.is_finite() || diff > 1e-11 {
+                return Err(format!(
+                    "mds_classical_smacof_row_major parity failed: diff={diff:.3e}"
+                ));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [CaseFn; 13] = [
+    let cases: [CaseFn; 21] = [
         bench_ledoit_wolf_cov_col_major,
         bench_ledoit_wolf_cov_row_major,
         bench_gmm_full_k3_n5k_p20,
@@ -768,6 +1242,14 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         bench_mirt_2pl_2d_n2k_j20_col_major,
         bench_mirt_2pl_2d_n2k_j20_row_major,
         bench_wave_c4_multivar_coverage,
+        bench_coda_suite_col_major,
+        bench_coda_suite_row_major,
+        bench_lca_lpa_col_major,
+        bench_lca_lpa_row_major,
+        bench_correspondence_ca_mca_col_major,
+        bench_correspondence_ca_mca_row_major,
+        bench_mds_classical_smacof_col_major,
+        bench_mds_classical_smacof_row_major,
     ];
     let mut results = Vec::with_capacity(cases.len());
     for func in cases {

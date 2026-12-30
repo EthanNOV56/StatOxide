@@ -31,6 +31,8 @@ pub mod coint;
 pub mod cscv;
 pub mod decomp;
 pub mod garch;
+pub mod hawkes;
+pub mod hmm;
 pub mod intermittent;
 pub mod macro_fin;
 pub mod reconcile;
@@ -73,6 +75,11 @@ pub use garch::{
     GarchModel, InnovationDist, MeanSpec, VolForecastMethod, VolSpec, bipower_variation,
     bns_jump_test, realized_kernel, realized_variance,
 };
+pub use hawkes::{
+    HawkesConfig, HawkesDecaySpec, HawkesFit, HawkesGoodnessOfFit, HawkesLogLikGrad, HawkesProcess,
+    HawkesSimulation,
+};
+pub use hmm::{HmmConfig, HmmEmission, HmmEmissionParams, HmmFit, HmmInitMethod, HmmModel};
 pub use intermittent::{
     Adida, AutoCes, AutoCesConfig, AutoCesConfigBuilder, AutoCesFit, CesSeasonality,
     CrostonClassic, CrostonSba, Imapa, IntermittentFit, Tbats, TbatsConfig, TbatsConfigBuilder,

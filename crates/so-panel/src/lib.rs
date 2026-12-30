@@ -42,7 +42,9 @@
 )]
 
 pub mod did;
+pub mod emp_lik;
 pub mod feglm;
+pub mod gmm_nl;
 pub mod iv;
 pub mod multi;
 pub mod panel;
@@ -59,8 +61,16 @@ pub use did::{
     EventTimeEstimate, HonestDidMethod, HonestDidResult, HonestDidSensitivity, SunAbraham,
     SunAbrahamConfig, SunAbrahamFit,
 };
+pub use emp_lik::{
+    ElConfig, ElConfigBuilder, EmpiricalLikelihoodResult, el_mean_ci,
+    empirical_likelihood_estimating_eq, empirical_likelihood_mean, empirical_likelihood_mean_1d,
+};
 pub use feglm::{
     FeGlmConfig, FeGlmFit, FeGlmModel, FeNegBinFit, FeNegBinModel, FePoissonModel, SeparationCheck,
+};
+pub use gmm_nl::{
+    AdGmmMoments, GmmMomentCov, GmmMomentFunction, GmmWeighting, NonlinearGmmConfig,
+    NonlinearGmmConfigBuilder, NonlinearGmmFit, NonlinearGmmModel,
 };
 pub use iv::{
     IvConfig, IvDiagnostics, IvEstimator, IvFit, IvModel, c_statistic, endogeneity_c_statistic,

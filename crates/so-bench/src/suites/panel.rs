@@ -1,12 +1,15 @@
 use std::hint::black_box;
 
+use so_autodiff::Dual;
 use so_core::{OwnedColumn, SoRng, Table, Weights};
 use so_linalg::{Mat, MatRef, mat_ref_col_major, mat_ref_row_major, mat_to_row_major};
 use so_panel::{
-    CallawaySantAnna, CallawaySantAnnaConfig, DidAggregation, FeGlmConfig, FeGlmModel,
-    FeNegBinModel, FeOlsConfig, FeOlsModel, FePoissonModel, IvConfig, IvEstimator, IvModel,
-    MultiSplitMode, PanelVcovSpec, RddConfig, RddModel, RiPermutationScheme, RiStatKind,
-    RiTestConfig, feglm_multi, fenegbin_multi, feols_multi, fepois_multi, ritest_feols, ritest_ols,
+    AdGmmMoments, CallawaySantAnna, CallawaySantAnnaConfig, DidAggregation, ElConfig, FeGlmConfig,
+    FeGlmModel, FeNegBinModel, FeOlsConfig, FeOlsModel, FePoissonModel, GmmWeighting, IvConfig,
+    IvEstimator, IvModel, MultiSplitMode, NonlinearGmmConfig, NonlinearGmmModel, PanelVcovSpec,
+    RddConfig, RddModel, RiPermutationScheme, RiStatKind, RiTestConfig, el_mean_ci,
+    empirical_likelihood_estimating_eq, empirical_likelihood_mean, empirical_likelihood_mean_1d,
+    feglm_multi, fenegbin_multi, feols_multi, fepois_multi, ritest_feols, ritest_ols,
 };
 use so_reg::{GlmFamily, GlmLink};
 
@@ -1078,9 +1081,388 @@ fn bench_feglm_multi_stepwise(cfg: &RunConfig) -> Result<Option<BenchCaseResult>
     )
 }
 
+fn make_nonlinear_gmm_data(n: usize, seed: u64) -> (Mat<f64>, [f64; 2]) {
+    let mut rng = SoRng::seed(seed);
+    let true_theta = [0.4_f64, 0.65];
+    let mut data = Mat::<f64>::zeros(n, 5);
+    for i in 0..n {
+        let z1 = rng.standard_normal();
+        let z2 = rng.standard_normal();
+        let z3 = rng.standard_normal();
+        let eps = 0.4 * rng.standard_normal();
+        let x = 0.6 * z1 - 0.5 * z2 + 0.4 * z3 + 0.4 * eps + 0.5 * rng.standard_normal();
+        let y = (true_theta[0] + true_theta[1] * x).exp() + eps;
+        data[(i, 0)] = y;
+        data[(i, 1)] = x;
+        data[(i, 2)] = z1;
+        data[(i, 3)] = z2;
+        data[(i, 4)] = z3;
+    }
+    (data, true_theta)
+}
+
+fn bench_nonlinear_gmm_twostep_col_major(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 400 } else { 1_500 };
+    let (data_mat, true_theta) = make_nonlinear_gmm_data(n, 801);
+    let col_buf = mat_to_col_major(data_mat.as_ref());
+    let data_col = mat_ref_col_major(&col_buf, n, 5).map_err(|e| e.to_string())?;
+    let moments = AdGmmMoments::new(4, |row: &[f64], th: &[Dual], out: &mut [Dual]| {
+        let resid = Dual::constant(row[0]) - (th[0] + th[1] * Dual::constant(row[1])).exp();
+        out[0] = resid;
+        out[1] = resid * row[2];
+        out[2] = resid * row[3];
+        out[3] = resid * row[4];
+    });
+    let gmm_cfg = NonlinearGmmConfig {
+        weighting: GmmWeighting::TwoStep,
+        ..NonlinearGmmConfig::default()
+    };
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 7) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "nonlinear_gmm_twostep_col_major",
+        warmup,
+        iters,
+        || {
+            let fit =
+                NonlinearGmmModel::fit(black_box(data_col), &moments, &[0.1, 0.2], &gmm_cfg, None)
+                    .map_err(|e| e.to_string())?;
+            let err = (fit.params[0] - true_theta[0])
+                .abs()
+                .max((fit.params[1] - true_theta[1]).abs());
+            if !fit.converged || !err.is_finite() || err > 0.25 {
+                return Err(format!(
+                    "nonlinear_gmm_twostep_col_major accuracy failed: err={err:.3e}"
+                ));
+            }
+            Ok(Some(err))
+        },
+    )
+}
+
+fn bench_nonlinear_gmm_twostep_row_major(
+    cfg: &RunConfig,
+) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 400 } else { 1_500 };
+    let (data_mat, _) = make_nonlinear_gmm_data(n, 801);
+    let row_buf = mat_to_row_major(data_mat.as_ref());
+    let data_row = mat_ref_row_major(&row_buf, n, 5).map_err(|e| e.to_string())?;
+    let moments = AdGmmMoments::new(4, |row: &[f64], th: &[Dual], out: &mut [Dual]| {
+        let resid = Dual::constant(row[0]) - (th[0] + th[1] * Dual::constant(row[1])).exp();
+        out[0] = resid;
+        out[1] = resid * row[2];
+        out[2] = resid * row[3];
+        out[3] = resid * row[4];
+    });
+    let gmm_cfg = NonlinearGmmConfig {
+        weighting: GmmWeighting::TwoStep,
+        ..NonlinearGmmConfig::default()
+    };
+    let ref_fit = NonlinearGmmModel::fit(data_mat.as_ref(), &moments, &[0.1, 0.2], &gmm_cfg, None)
+        .map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 5) } else { (2, 7) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "nonlinear_gmm_twostep_row_major",
+        warmup,
+        iters,
+        || {
+            let fit =
+                NonlinearGmmModel::fit(black_box(data_row), &moments, &[0.1, 0.2], &gmm_cfg, None)
+                    .map_err(|e| e.to_string())?;
+            let diff = fit
+                .params
+                .iter()
+                .zip(ref_fit.params.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            if !diff.is_finite() || diff > 1e-10 {
+                return Err(format!(
+                    "nonlinear_gmm_twostep_row_major parity failed: diff={diff:.3e}"
+                ));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
+fn bench_nonlinear_gmm_cue_col_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 300 } else { 1_000 };
+    let (data_mat, true_theta) = make_nonlinear_gmm_data(n, 802);
+    let col_buf = mat_to_col_major(data_mat.as_ref());
+    let data_col = mat_ref_col_major(&col_buf, n, 5).map_err(|e| e.to_string())?;
+    let moments = AdGmmMoments::new(4, |row: &[f64], th: &[Dual], out: &mut [Dual]| {
+        let resid = Dual::constant(row[0]) - (th[0] + th[1] * Dual::constant(row[1])).exp();
+        out[0] = resid;
+        out[1] = resid * row[2];
+        out[2] = resid * row[3];
+        out[3] = resid * row[4];
+    });
+    let gmm_cfg = NonlinearGmmConfig {
+        weighting: GmmWeighting::Cue,
+        ..NonlinearGmmConfig::default()
+    };
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "nonlinear_gmm_cue_col_major",
+        warmup,
+        iters,
+        || {
+            let fit =
+                NonlinearGmmModel::fit(black_box(data_col), &moments, &[0.1, 0.2], &gmm_cfg, None)
+                    .map_err(|e| e.to_string())?;
+            let err = (fit.params[0] - true_theta[0])
+                .abs()
+                .max((fit.params[1] - true_theta[1]).abs());
+            if !fit.converged || !err.is_finite() || err > 0.25 {
+                return Err(format!(
+                    "nonlinear_gmm_cue_col_major accuracy failed: err={err:.3e}"
+                ));
+            }
+            Ok(Some(err))
+        },
+    )
+}
+
+fn bench_nonlinear_gmm_cue_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 300 } else { 1_000 };
+    let (data_mat, _) = make_nonlinear_gmm_data(n, 802);
+    let row_buf = mat_to_row_major(data_mat.as_ref());
+    let data_row = mat_ref_row_major(&row_buf, n, 5).map_err(|e| e.to_string())?;
+    let moments = AdGmmMoments::new(4, |row: &[f64], th: &[Dual], out: &mut [Dual]| {
+        let resid = Dual::constant(row[0]) - (th[0] + th[1] * Dual::constant(row[1])).exp();
+        out[0] = resid;
+        out[1] = resid * row[2];
+        out[2] = resid * row[3];
+        out[3] = resid * row[4];
+    });
+    let gmm_cfg = NonlinearGmmConfig {
+        weighting: GmmWeighting::Cue,
+        ..NonlinearGmmConfig::default()
+    };
+    let ref_fit = NonlinearGmmModel::fit(data_mat.as_ref(), &moments, &[0.1, 0.2], &gmm_cfg, None)
+        .map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (1, 3) } else { (1, 5) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "nonlinear_gmm_cue_row_major",
+        warmup,
+        iters,
+        || {
+            let fit =
+                NonlinearGmmModel::fit(black_box(data_row), &moments, &[0.1, 0.2], &gmm_cfg, None)
+                    .map_err(|e| e.to_string())?;
+            let diff = fit
+                .params
+                .iter()
+                .zip(ref_fit.params.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            if !diff.is_finite() || diff > 1e-10 {
+                return Err(format!(
+                    "nonlinear_gmm_cue_row_major parity failed: diff={diff:.3e}"
+                ));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
+fn bench_emp_lik_mean_col_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, q) = if cfg.quick { (500, 4) } else { (2_000, 6) };
+    let mut rng = SoRng::seed(803);
+    let x_mat = Mat::from_fn(n, q, |_, _| rng.standard_normal());
+    let col_buf = mat_to_col_major(x_mat.as_ref());
+    let x_col = mat_ref_col_major(&col_buf, n, q).map_err(|e| e.to_string())?;
+    let mu0 = vec![0.05_f64; q];
+    let el_cfg = ElConfig {
+        bartlett: true,
+        ..ElConfig::default()
+    };
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "empirical_likelihood_mean_col_major",
+        warmup,
+        iters,
+        || {
+            let res = empirical_likelihood_mean(black_box(x_col), &mu0, &el_cfg)
+                .map_err(|e| e.to_string())?;
+            if !res.in_convex_hull || !res.neg_two_log_r.is_finite() || res.moment_residual > 1e-8 {
+                return Err("empirical_likelihood_mean_col_major failed".to_owned());
+            }
+            Ok(Some(res.neg_two_log_r))
+        },
+    )
+}
+
+fn bench_emp_lik_mean_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, q) = if cfg.quick { (500, 4) } else { (2_000, 6) };
+    let mut rng = SoRng::seed(803);
+    let x_mat = Mat::from_fn(n, q, |_, _| rng.standard_normal());
+    let row_buf = mat_to_row_major(x_mat.as_ref());
+    let x_row = mat_ref_row_major(&row_buf, n, q).map_err(|e| e.to_string())?;
+    let mu0 = vec![0.05_f64; q];
+    let el_cfg = ElConfig {
+        bartlett: true,
+        ..ElConfig::default()
+    };
+    let ref_res =
+        empirical_likelihood_mean(x_mat.as_ref(), &mu0, &el_cfg).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "empirical_likelihood_mean_row_major",
+        warmup,
+        iters,
+        || {
+            let res = empirical_likelihood_mean(black_box(x_row), &mu0, &el_cfg)
+                .map_err(|e| e.to_string())?;
+            let diff = (res.neg_two_log_r - ref_res.neg_two_log_r).abs();
+            if !diff.is_finite() || diff > 1e-10 {
+                return Err(format!(
+                    "empirical_likelihood_mean_row_major parity failed: diff={diff:.3e}"
+                ));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
+fn bench_emp_lik_ee_col_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, q) = if cfg.quick { (500, 4) } else { (2_000, 6) };
+    let mut rng = SoRng::seed(804);
+    let g_mat = Mat::from_fn(n, q, |_, _| rng.standard_normal() - 0.03);
+    let col_buf = mat_to_col_major(g_mat.as_ref());
+    let g_col = mat_ref_col_major(&col_buf, n, q).map_err(|e| e.to_string())?;
+    let el_cfg = ElConfig::default();
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "empirical_likelihood_ee_col_major",
+        warmup,
+        iters,
+        || {
+            let res = empirical_likelihood_estimating_eq(black_box(g_col), &el_cfg)
+                .map_err(|e| e.to_string())?;
+            if !res.in_convex_hull || !res.neg_two_log_r.is_finite() {
+                return Err("empirical_likelihood_ee_col_major failed".to_owned());
+            }
+            Ok(Some(res.neg_two_log_r))
+        },
+    )
+}
+
+fn bench_emp_lik_ee_row_major(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let (n, q) = if cfg.quick { (500, 4) } else { (2_000, 6) };
+    let mut rng = SoRng::seed(804);
+    let g_mat = Mat::from_fn(n, q, |_, _| rng.standard_normal() - 0.03);
+    let row_buf = mat_to_row_major(g_mat.as_ref());
+    let g_row = mat_ref_row_major(&row_buf, n, q).map_err(|e| e.to_string())?;
+    let el_cfg = ElConfig::default();
+    let ref_res =
+        empirical_likelihood_estimating_eq(g_mat.as_ref(), &el_cfg).map_err(|e| e.to_string())?;
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "empirical_likelihood_ee_row_major",
+        warmup,
+        iters,
+        || {
+            let res = empirical_likelihood_estimating_eq(black_box(g_row), &el_cfg)
+                .map_err(|e| e.to_string())?;
+            let diff = (res.neg_two_log_r - ref_res.neg_two_log_r).abs();
+            if !diff.is_finite() || diff > 1e-10 {
+                return Err(format!(
+                    "empirical_likelihood_ee_row_major parity failed: diff={diff:.3e}"
+                ));
+            }
+            Ok(Some(diff))
+        },
+    )
+}
+
+fn bench_el_mean_ci_1d(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 400 } else { 2_000 };
+    let mut rng = SoRng::seed(805);
+    let x: Vec<f64> = (0..n).map(|_| 1.5 + 0.8 * rng.standard_normal()).collect();
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "el_mean_ci_1d",
+        warmup,
+        iters,
+        || {
+            let ci = el_mean_ci(black_box(&x), 0.05, true).map_err(|e| e.to_string())?;
+            if !ci.lower.is_finite() || !ci.upper.is_finite() || ci.lower >= ci.upper {
+                return Err("el_mean_ci_1d produced invalid interval".to_owned());
+            }
+            Ok(Some(ci.width()))
+        },
+    )
+}
+
+fn bench_emp_lik_mean_1d(cfg: &RunConfig) -> Result<Option<BenchCaseResult>, String> {
+    let n = if cfg.quick { 500 } else { 2_000 };
+    let mut rng = SoRng::seed(806);
+    let x: Vec<f64> = (0..n).map(|_| 1.5 + 0.8 * rng.standard_normal()).collect();
+    let el_cfg = ElConfig {
+        bartlett: true,
+        ..ElConfig::default()
+    };
+    let (warmup, iters) = if cfg.quick { (2, 7) } else { (3, 11) };
+
+    run_case(
+        cfg,
+        CRATE_NAME,
+        BENCH_NAME,
+        "empirical_likelihood_mean_1d",
+        warmup,
+        iters,
+        || {
+            let res = empirical_likelihood_mean_1d(black_box(&x), 1.55, &el_cfg)
+                .map_err(|e| e.to_string())?;
+            if !res.in_convex_hull || !res.neg_two_log_r.is_finite() {
+                return Err("empirical_likelihood_mean_1d failed".to_owned());
+            }
+            Ok(Some(res.neg_two_log_r))
+        },
+    )
+}
+
 pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
     type CaseFn = fn(&RunConfig) -> Result<Option<BenchCaseResult>, String>;
-    let cases: [CaseFn; 19] = [
+    let cases: [CaseFn; 29] = [
         bench_fe_ols_two_way_hdfe,
         bench_fe_ols_col_major,
         bench_fe_ols_row_major,
@@ -1100,6 +1482,16 @@ pub(crate) fn run(cfg: &RunConfig) -> Result<Vec<BenchCaseResult>, String> {
         bench_iv_2sls_clustered,
         bench_did_callaway_santanna,
         bench_rdd_sharp_cct,
+        bench_nonlinear_gmm_twostep_col_major,
+        bench_nonlinear_gmm_twostep_row_major,
+        bench_nonlinear_gmm_cue_col_major,
+        bench_nonlinear_gmm_cue_row_major,
+        bench_emp_lik_mean_col_major,
+        bench_emp_lik_mean_row_major,
+        bench_emp_lik_ee_col_major,
+        bench_emp_lik_ee_row_major,
+        bench_emp_lik_mean_1d,
+        bench_el_mean_ci_1d,
     ];
     let mut results = Vec::with_capacity(cases.len());
     for func in cases {

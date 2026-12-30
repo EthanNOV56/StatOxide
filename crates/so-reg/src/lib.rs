@@ -25,11 +25,16 @@
 pub mod betareg;
 pub mod diagnostics;
 pub mod discrete;
+pub mod discrete_ext;
+pub mod fda;
 pub mod gam;
+pub mod gamlss;
 pub mod gee;
 pub mod glm;
+pub mod highdim;
 pub mod linear;
 pub mod mixed;
+pub mod nls;
 pub mod nonparametric;
 pub mod penalized;
 pub mod quantile;
@@ -51,6 +56,17 @@ pub use discrete::{
     OrderedFit, OrderedLink, OrderedModel, ProbitModel, TobitFit, TobitModel, ZeroInflatedFit,
     ZeroInflatedKind, ZeroInflatedModel,
 };
+pub use discrete_ext::{
+    MixedLogitConfig, MixedLogitConfigBuilder, MixedLogitFit, MixedLogitModel, NestIiaDiagnostic,
+    NestedLogitConfig, NestedLogitConfigBuilder, NestedLogitFit, NestedLogitModel, PriceParam,
+    RandomCoefDist, WtpEntry, WtpReport,
+};
+pub use fda::{
+    FosrConfig, FosrFit, FosrPredictorFit, Fpca, FpcaConfig, FpcaFit, FunctionOnScalarReg,
+    FunctionalEffectFit, FunctionalPredictor, PaceConfig, PaceFit, QuadratureRule,
+    RegistrationResult, ScalarOnFunctionReg, SofrConfig, SofrFit, SparseCurve, SrvfConfig,
+    fraiman_muniz_depth, modified_band_depth, quadrature_weights, register_landmark, register_srvf,
+};
 pub use gam::{
     BamConfig, BamConfigBuilder, BamFit, BamModel, FittedCyclicCubic, FittedPSpline,
     FittedSmoothBlock, FittedSmoothKind, FittedTensorMarginal, FittedTensorProduct,
@@ -58,10 +74,25 @@ pub use gam::{
     GamSmoothingMethod, GamSpec, GamSpecBuilder, GamTermPrediction, ParsedGamFormula, SmoothBasis,
     SmoothTerm, SmoothTestRow, fit_smooth_block, parse_gam_formula,
 };
+pub use gamlss::{
+    GamlssAlgorithm, GamlssConfig, GamlssConfigBuilder, GamlssFamily, GamlssFit, GamlssModel,
+    GamlssParamDesign, GamlssParamFit, GamlssParamSpec, GamlssPrediction,
+};
 pub use gee::{GeeConfig, GeeFit, GeeModel, WorkingCorrelation};
 pub use glm::{
     GlmConfig, GlmFamily, GlmFit, GlmLink, GlmModel, MarginalEffectKind, MarginalEffectsResult,
     Nb2LogLikEval, ScaleMethod, nb2_loglik_and_derivs,
+};
+pub use highdim::{
+    FixedXKnockoffs, FusedLasso, FusedLassoConfig, FusedLassoFit, FusedLassoSolver, GroupLasso,
+    GroupLassoConfig, GroupLassoCvFit, GroupLassoFit, GroupLassoPathFit, KnockoffConfig,
+    KnockoffFdrMode, KnockoffMethod, KnockoffResult, KnockoffStat, LassoLambdaScale, McpRegression,
+    ModelXKnockoffs, NonconvexConfig, NonconvexCvFit, NonconvexFit, NonconvexMethod,
+    NonconvexPathFit, NonconvexPenalty, PenalizedLoss, PolyhedralInferenceResult, ScadRegression,
+    SelectiveInferenceConfig, SelectiveInferenceResult, SelectiveInferenceRow, SparseGroupLasso,
+    SparseGroupLassoConfig, SparseGroupLassoCvFit, SparseGroupLassoFit, SparseGroupLassoPathFit,
+    flsa_1d, knockoff_threshold, selective_inference_lasso, selective_inference_polyhedral,
+    solve_knockoff_s,
 };
 pub use linear::{
     Cr0Estimability, GlsModel, GlsarFit, GlsarModel, LinearFit, LinearPrediction, OlsModel,
@@ -72,6 +103,11 @@ pub use mixed::{
     DEFAULT_REPCA_TOL, GlmmApprox, GlmmConfig, GlmmConfigBuilder, GlmmFamily, GlmmFit, GlmmModel,
     GlmmRandomTerm, GlmmSpec, GlmmSpecBuilder, LmmConfig, LmmConfigBuilder, LmmFit, LmmModel,
     LmmSpec, LmmSpecBuilder, RandomCovStructure, RePcaReport, compute_re_pca,
+};
+pub use nls::{
+    AdNlmeFunction, AdNlsFunction, NlmeConfig, NlmeConfigBuilder, NlmeFit, NlmeFunction,
+    NlmeMethod, NlmeModel, NlsConfig, NlsConfigBuilder, NlsFit, NlsFunction, NlsModel,
+    NlsPrediction, NlsProfileCi,
 };
 pub use nonparametric::{
     KernelReg, KernelRegFit, KernelRegKind, LowessResult, SmoothKernel, SmoothingSpline,

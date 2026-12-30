@@ -48,6 +48,11 @@
 //!   with exact analytic derivatives, $O(N^3)$ [`ExactGp`], Solin–Särkkä [`HsgpModel`]
 //!   and non-centered [`ModelBuilder::add_hsgp`] lowering, exact $O(N)$ 1D Markov SDE
 //!   [`QuasiseparableGp1d`], and $O(N M^2)$ inducing-point [`SparseGp`] (`Vfe`/`Dtc`/`Fitc`).
+//! - [`bart`]: Chipman–George–McCulloch (2010) Bayesian Additive Regression Trees
+//!   ([`BartModel`], [`BartKind::Regression`] and Albert–Chib [`BartKind::Probit`])
+//!   with quantized routing, exact MH `GROW`/`PRUNE`/`CHANGE`/`SWAP` moves, multi-chain
+//!   Rayon parallelism, `InferenceData` + `psis_loo`/`waic` integration, variable
+//!   inclusion proportions, and credible/prediction intervals.
 //! - [`presets`]: Ergonomic [`bayesian_linear_regression`],
 //!   [`bayesian_logistic_regression`], and [`hierarchical_normal_model`]
 //!   (Eight Schools, centered and non-centered).
@@ -67,6 +72,7 @@
     )
 )]
 
+pub mod bart;
 pub mod calibration;
 pub mod compound;
 pub mod diagnostics;
@@ -80,6 +86,9 @@ pub mod smc_abc;
 pub mod sparse_laplace;
 pub mod vi;
 
+pub use bart::{
+    BartConfig, BartConfigBuilder, BartFit, BartKind, BartModel, BartNode, BartPrediction, BartTree,
+};
 pub use calibration::{
     BhCalibrationConfig, BhCalibrationResult, BhParamResult, CalibrationFailure, LooPitConfig,
     LooPitResult, ReferenceMoments, SbcConfig, SbcParamResult, SbcResult, TestedMoment,
